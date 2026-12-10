@@ -145,7 +145,7 @@ TEST(Records, large_blob_event_macro_args_test) {
   auto expected = fbl::StringPrintf(
       "String(index: 1, \"%s\")\n"
       "String(index: 2, \"process\")\n"
-      "KernelObject(koid: <>, type: thread, name: \"initial-thread\", {process: koid(<>)})\n"
+      "KernelObject(koid: <>, type: thread, name: \"initial-thread\", {process: koid(<>)}, ts: <>)\n"
       "Thread(index: 1, <>)\n"
       "String(index: 3, \"%s\")\n"
       "String(index: 4, \"arg1\")\n"
@@ -176,7 +176,7 @@ TEST(Records, large_blob_event_macro_small_test) {
   auto expected = fbl::StringPrintf(
       "String(index: 1, \"%s\")\n"
       "String(index: 2, \"process\")\n"
-      "KernelObject(koid: <>, type: thread, name: \"initial-thread\", {process: koid(<>)})\n"
+      "KernelObject(koid: <>, type: thread, name: \"initial-thread\", {process: koid(<>)}, ts: <>)\n"
       "Thread(index: 1, <>)\n"
       "String(index: 3, \"%s\")\n"
       "LargeRecord(Blob(format: blob_event, category: \"%s\", name: \"%s\", ts: <>, pt: <>, {}, "
@@ -205,7 +205,7 @@ TEST(Records, large_blob_event_macro_medium_test) {
   auto expected = fbl::StringPrintf(
       "String(index: 1, \"%s\")\n"
       "String(index: 2, \"process\")\n"
-      "KernelObject(koid: <>, type: thread, name: \"initial-thread\", {process: koid(<>)})\n"
+      "KernelObject(koid: <>, type: thread, name: \"initial-thread\", {process: koid(<>)}, ts: <>)\n"
       "Thread(index: 1, <>)\n"
       "String(index: 3, \"%s\")\n"
       "LargeRecord(Blob(format: blob_event, category: \"%s\", name: \"%s\", ts: <>, pt: <>, {}, "
@@ -234,7 +234,7 @@ TEST(Records, large_blob_event_macro_big_test) {
   auto expected = fbl::StringPrintf(
       "String(index: 1, \"%s\")\n"
       "String(index: 2, \"process\")\n"
-      "KernelObject(koid: <>, type: thread, name: \"initial-thread\", {process: koid(<>)})\n"
+      "KernelObject(koid: <>, type: thread, name: \"initial-thread\", {process: koid(<>)}, ts: <>)\n"
       "Thread(index: 1, <>)\n"
       "String(index: 3, \"%s\")\n"
       "LargeRecord(Blob(format: blob_event, category: \"%s\", name: \"%s\", ts: <>, pt: <>, {}, "
@@ -263,7 +263,7 @@ TEST(Records, large_blob_event_macro_rejected_test) {
   auto expected = fbl::StringPrintf(
       "String(index: 1, \"%s\")\n"
       "String(index: 2, \"process\")\n"
-      "KernelObject(koid: <>, type: thread, name: \"initial-thread\", {process: koid(<>)})\n"
+      "KernelObject(koid: <>, type: thread, name: \"initial-thread\", {process: koid(<>)}, ts: <>)\n"
       "Thread(index: 1, <>)\n"
       "String(index: 3, \"%s\")\n",
       category, name);
@@ -294,7 +294,7 @@ TEST(Records, arg_value_null_ending_test) {
       records, 1, 6,
       "String(index: 1, \"+enabled\")\n"
       "String(index: 2, \"process\")\n"
-      "KernelObject(koid: <>, type: thread, name: \"initial-thread\", {process: koid(<>)})\n"
+      "KernelObject(koid: <>, type: thread, name: \"initial-thread\", {process: koid(<>)}, ts: <>)\n"
       "Thread(index: 1, <>)\n"
       "String(index: 3, \"name\")\n"
       "String(index: 4, \"key\")\n"));
@@ -338,7 +338,7 @@ TEST(Records, multiple_categories_fixture_contents_test) {
       records, 1, 6,
       "String(index: 1, \"test_category_1\")\n"
       "String(index: 2, \"process\")\n"
-      "KernelObject(koid: <>, type: thread, name: \"initial-thread\", {process: koid(<>)})\n"
+      "KernelObject(koid: <>, type: thread, name: \"initial-thread\", {process: koid(<>)}, ts: <>)\n"
       "Thread(index: 1, <>)\n"
       "String(index: 3, \"name\")\n"
       "String(index: 4, \"key\")\n"));
@@ -423,7 +423,7 @@ TEST(Records, duration_macro_temporary_argument_safety_test) {
   auto expected = fbl::StringPrintf(
       "String(index: 1, \"+enabled\")\n"
       "String(index: 2, \"process\")\n"
-      "KernelObject(koid: <>, type: thread, name: \"initial-thread\", {process: koid(<>)})\n"
+      "KernelObject(koid: <>, type: thread, name: \"initial-thread\", {process: koid(<>)}, ts: <>)\n"
       "Thread(index: 1, <>)\n"
       "String(index: 3, \"duration_name\")\n"
       "String(index: 4, \"key\")\n"

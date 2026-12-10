@@ -76,7 +76,7 @@ TEST(EventThreadTests, TestVthreadDurationBegin) {
       fixture.CompareBuffer("\
 String(index: 1, \"+enabled\")\n\
 String(index: 2, \"process\")\n\
-KernelObject(koid: <>, type: thread, name: \"virtual-thread\", {process: koid(<>)})\n\
+KernelObject(koid: <>, type: thread, name: \"virtual-thread\", {process: koid(<>)}, ts: <>)\n\
 Thread(index: 1, <>)\n\
 String(index: 3, \"name\")\n\
 Event(ts: <>, pt: <>, category: \"+enabled\", name: \"name\", DurationBegin, {})\n\
@@ -106,7 +106,7 @@ TEST(EventThreadTests, TestVthreadDurationEnd) {
       fixture.CompareBuffer("\
 String(index: 1, \"+enabled\")\n\
 String(index: 2, \"process\")\n\
-KernelObject(koid: <>, type: thread, name: \"virtual-thread\", {process: koid(<>)})\n\
+KernelObject(koid: <>, type: thread, name: \"virtual-thread\", {process: koid(<>)}, ts: <>)\n\
 Thread(index: 1, <>)\n\
 String(index: 3, \"name\")\n\
 Event(ts: <>, pt: <>, category: \"+enabled\", name: \"name\", DurationEnd, {})\n\
@@ -136,7 +136,7 @@ TEST(EventThreadTests, TestVthreadFlowBegin) {
       fixture.CompareBuffer("\
 String(index: 1, \"+enabled\")\n\
 String(index: 2, \"process\")\n\
-KernelObject(koid: <>, type: thread, name: \"virtual-thread\", {process: koid(<>)})\n\
+KernelObject(koid: <>, type: thread, name: \"virtual-thread\", {process: koid(<>)}, ts: <>)\n\
 Thread(index: 1, <>)\n\
 String(index: 3, \"name\")\n\
 Event(ts: <>, pt: <>, category: \"+enabled\", name: \"name\", FlowBegin(id: 2), {})\n\
@@ -166,7 +166,7 @@ TEST(EventThreadTests, TestVthreadFlowStep) {
       fixture.CompareBuffer("\
 String(index: 1, \"+enabled\")\n\
 String(index: 2, \"process\")\n\
-KernelObject(koid: <>, type: thread, name: \"virtual-thread\", {process: koid(<>)})\n\
+KernelObject(koid: <>, type: thread, name: \"virtual-thread\", {process: koid(<>)}, ts: <>)\n\
 Thread(index: 1, <>)\n\
 String(index: 3, \"name\")\n\
 Event(ts: <>, pt: <>, category: \"+enabled\", name: \"name\", FlowStep(id: 2), {})\n\
@@ -196,7 +196,7 @@ TEST(EventThreadTests, TestVthreadFlowEnd) {
       fixture.CompareBuffer("\
 String(index: 1, \"+enabled\")\n\
 String(index: 2, \"process\")\n\
-KernelObject(koid: <>, type: thread, name: \"virtual-thread\", {process: koid(<>)})\n\
+KernelObject(koid: <>, type: thread, name: \"virtual-thread\", {process: koid(<>)}, ts: <>)\n\
 Thread(index: 1, <>)\n\
 String(index: 3, \"name\")\n\
 Event(ts: <>, pt: <>, category: \"+enabled\", name: \"name\", FlowEnd(id: 2), {})\n\
@@ -226,7 +226,7 @@ TEST(EventThreadTests, TestVthreadCounter) {
       fixture.CompareBuffer("\
 String(index: 1, \"+enabled\")\n\
 String(index: 2, \"process\")\n\
-KernelObject(koid: <>, type: thread, name: \"virtual-thread\", {process: koid(<>)})\n\
+KernelObject(koid: <>, type: thread, name: \"virtual-thread\", {process: koid(<>)}, ts: <>)\n\
 Thread(index: 1, <>)\n\
 String(index: 3, \"name\")\n\
 Event(ts: <>, pt: <>, category: \"+enabled\", name: \"name\", Counter(id: 2), {})\n\

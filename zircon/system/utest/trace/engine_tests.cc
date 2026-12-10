@@ -321,7 +321,7 @@ TEST(EngineTests, TestRegisterCurrentThread) {
   EXPECT_EQ(t1.encoded_value, t2.encoded_value);
 
   ASSERT_RECORDS(R"X(String(index: 1, "process")
-KernelObject(koid: <>, type: thread, name: "initial-thread", {process: koid(<>)})
+KernelObject(koid: <>, type: thread, name: "initial-thread", {process: koid(<>)}, ts: <>)
 Thread(index: 1, <>)
 )X",
                  "");
@@ -378,6 +378,7 @@ TEST(EngineTests, TestRegisterCurrentThreadMultipleThreads) {
   EXPECT_EQ(records[2].type(), trace::RecordType::kKernelObject);
   EXPECT_EQ(records[2].GetKernelObject().object_type, ZX_OBJ_TYPE_THREAD);
   EXPECT_EQ(records[2].GetKernelObject().koid, t1_koid);
+  EXPECT_TRUE(records[2].GetKernelObject().timestamp.has_value());
 
   EXPECT_EQ(records[3].type(), trace::RecordType::kThread);
   EXPECT_EQ(records[3].GetThread().index, 1);
@@ -385,6 +386,7 @@ TEST(EngineTests, TestRegisterCurrentThreadMultipleThreads) {
   EXPECT_EQ(records[4].type(), trace::RecordType::kKernelObject);
   EXPECT_EQ(records[4].GetKernelObject().object_type, ZX_OBJ_TYPE_THREAD);
   EXPECT_EQ(records[4].GetKernelObject().koid, t2_koid);
+  EXPECT_TRUE(records[4].GetKernelObject().timestamp.has_value());
 
   EXPECT_EQ(records[5].type(), trace::RecordType::kThread);
   EXPECT_EQ(records[5].GetThread().index, 2);
@@ -598,7 +600,7 @@ TEST(EngineTests, TestCircularMode) {
       "\
 String(index: 1, \"+enabled\")\n\
 String(index: 2, \"process\")\n\
-KernelObject(koid: <>, type: thread, name: \"initial-thread\", {process: koid(<>)})\n\
+KernelObject(koid: <>, type: thread, name: \"initial-thread\", {process: koid(<>)}, ts: <>)\n\
 Thread(index: 1, <>)\n\
 String(index: 3, \"name\")\n\
 String(index: 4, \"k1\")\n\
@@ -729,7 +731,7 @@ TEST(EngineTests, TestStreamingMode) {
       "\
 String(index: 1, \"+enabled\")\n\
 String(index: 2, \"process\")\n\
-KernelObject(koid: <>, type: thread, name: \"initial-thread\", {process: koid(<>)})\n\
+KernelObject(koid: <>, type: thread, name: \"initial-thread\", {process: koid(<>)}, ts: <>)\n\
 Thread(index: 1, <>)\n\
 String(index: 3, \"name\")\n\
 String(index: 4, \"k1\")\n\

@@ -767,30 +767,38 @@ mod ktrace_tests {
             let (raw_hdr, payload) = unwrap_some!(iter.next());
             let hdr = KernelObjectRecordHeader::from(raw_hdr.bits());
             assert_eq!(RecordType::KernelObject, hdr.record_type());
-            assert_eq!(3, hdr.record_size());
+            assert_eq!(4, hdr.record_size());
+            assert_true!(hdr.has_timestamp());
             assert_eq!(expected_obj_type, hdr.obj_type());
             assert_eq!(1, hdr.arg_count());
             assert_eq!(expected_koid, payload[0]);
-            assert_true!(check_u32_args(&payload[1..], &[expected_val]));
+            assert_true!(check_u32_args(&payload[1..2], &[expected_val]));
+            assert_ge!(payload[2], last_auto_ts);
+            assert_le!(payload[2], t_after);
+            last_auto_ts = payload[2];
         }
 
         // KernelObject with dynamic inline name and Koid argument
         let (ko_raw, ko_payload) = unwrap_some!(iter.next());
         let ko_hdr = KernelObjectRecordHeader::from(ko_raw.bits());
         assert_eq!(RecordType::KernelObject, ko_hdr.record_type());
-        assert_eq!(6, ko_hdr.record_size());
+        assert_eq!(7, ko_hdr.record_size());
+        assert_true!(ko_hdr.has_timestamp());
         assert_eq!(1, ko_hdr.obj_type());
         assert_eq!(StringRefHeader::inline(12).bits(), ko_hdr.name_ref());
         assert_eq!(1, ko_hdr.arg_count());
         assert_eq!(116, ko_payload[0]);
         assert_true!(ko_payload[1..3].as_bytes() == b"dynamic_proc\0\0\0\0");
-        let mut ko_args = FxtArgIter(&ko_payload[3..]);
+        let mut ko_args = FxtArgIter(&ko_payload[3..5]);
         let (ko_arg, ko_arg_payload) = unwrap_some!(ko_args.next());
         assert_eq!(ArgumentType::Koid, ko_arg.arg_type());
         assert_ne!(0, ko_arg.name_ref());
         assert_eq!(117, ko_arg_payload[0]);
         assert_true!(ko_args.next().is_none());
         assert_true!(ko_args.is_empty());
+        assert_ge!(ko_payload[5], last_auto_ts);
+        assert_le!(ko_payload[5], t_after);
+        last_auto_ts = ko_payload[5];
 
         // Cpu DurationComplete with 1 initial + 2 completion arguments
         let (sc_raw, sc_payload) = unwrap_some!(iter.next());
@@ -856,11 +864,13 @@ mod ktrace_tests {
         ktrace.init(percpu_size * max_num_cpus(), KTRACE_GRP_META);
         let cpu_koid_base = ktrace.cpu_koid_for_test(0);
 
+        let t_before = KTrace::timestamp().0 as u64;
         let target_cpu = {
             let _irqd = InterruptDisableGuard::new();
             ktrace.emit_starting_records(cpu_koid_base);
             curr_cpu_num() as usize
         };
+        let t_after = KTrace::timestamp().0 as u64;
 
         let mut words_buf =
             unwrap_some!(Box::<[u64]>::try_new_zeroed_slice((percpu_size as usize) / 8).ok());
@@ -899,8 +909,12 @@ mod ktrace_tests {
                 string_count += 1;
             } else if hdr.record_type() == RecordType::KernelObject {
                 let ko = KernelObjectRecordHeader::from(hdr.bits());
+                assert_true!(ko.has_timestamp());
                 assert_eq!(ZX_OBJ_TYPE_THREAD as u8, ko.obj_type());
                 assert_eq!(cpu_koid_from_base(cpu_koid_base, cpu_obj_count), payload[0]);
+                let ts = *unwrap_some!(payload.last());
+                assert_ge!(ts, t_before);
+                assert_le!(ts, t_after);
                 cpu_obj_count += 1;
             } else {
                 assert_true!(false, "unexpected starting metadata record type");

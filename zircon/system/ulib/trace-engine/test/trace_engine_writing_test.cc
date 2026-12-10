@@ -44,11 +44,11 @@ struct TestTraceHandler : trace_handler_t {
                  .trace_started = [](trace_handler_t*) {},
                  .trace_stopped = [](trace_handler_t*, zx_status_t) {},
                  .trace_terminated = [](trace_handler_t*) {},
-                 .notify_buffer_full =
-                     [](trace_handler_t* handler, uint32_t wrapped_count, uint64_t durable_data) {
-                       static_cast<TestTraceHandler*>(handler)->notify_buffer_full(wrapped_count,
-                                                                                   durable_data);
-                     },
+                 .notify_buffer_full = [](trace_handler_t* handler, uint32_t wrapped_count,
+                                          uint64_t durable_data) {
+                   static_cast<TestTraceHandler*>(handler)->notify_buffer_full(wrapped_count,
+                                                                               durable_data);
+                 },
                  .send_alert = [](trace_handler_t*, const char*) {}} {}
 
   void notify_buffer_full(uint32_t wrapped_count, uint64_t durable_data) {
@@ -421,7 +421,7 @@ TEST(TraceEngineWritingTest, StreamingDurableOverflowUsesRollingBuffersAndRecove
   auto restore_name = fit::defer([&original_name] {
     zx_object_set_property(zx_thread_self(), ZX_PROP_NAME, original_name, strlen(original_name));
   });
-  constexpr char kMainThreadName[] = "test_main_thread";
+  constexpr char kMainThreadName[] = "test_main_thread1";
   ASSERT_EQ(zx_object_set_property(zx_thread_self(), ZX_PROP_NAME, kMainThreadName,
                                    strlen(kMainThreadName)),
             ZX_OK);
@@ -436,29 +436,36 @@ TEST(TraceEngineWritingTest, StreamingDurableOverflowUsesRollingBuffersAndRecove
   ASSERT_EQ(start, ZX_OK);
   loop.RunUntilIdle();
 
-  // Fill 240 of the 256 bytes in the dedicated durable buffer (16-byte init record + 7 * 32-byte
-  // string records), leaving 16 bytes of unallocated tail space in the durable buffer.
-  unsigned char durable_strings[7][24];
+  // Fill 232 of the 256 bytes in the dedicated durable buffer (16-byte init record + 6 * 32-byte
+  // string records + 1 * 24-byte string record), leaving 24 bytes of unallocated tail space in the
+  // durable buffer.
+  unsigned char durable_strings[6][24];
+  unsigned char durable_tail_string[16];
   {
     trace_context_t* context = trace_acquire_context();
     ASSERT_TRUE(context);
-    for (size_t i = 0; i < 7; ++i) {
+    for (size_t i = 0; i < 6; ++i) {
       memset(durable_strings[i], 'A' + static_cast<char>(i), sizeof(durable_strings[i]));
       trace_string_ref_t ref;
       trace_context_register_bytestring(context, durable_strings[i], sizeof(durable_strings[i]),
                                         &ref);
       EXPECT_TRUE(trace_is_indexed_string_ref(&ref));
     }
+    memset(durable_tail_string, 'G', sizeof(durable_tail_string));
+    trace_string_ref_t tail_ref;
+    trace_context_register_bytestring(context, durable_tail_string, sizeof(durable_tail_string),
+                                      &tail_ref);
+    EXPECT_TRUE(trace_is_indexed_string_ref(&tail_ref));
     trace_release_context(context);
   }
 
   // Register 64 additional 24-byte strings (> 2048 bytes of kString records) and 3 vthreads
   // (leaving 1 of the 4 thread-local ContextCache::thread_table slots free for
   // kTransientVThreadId below) across rolling buffer saves, verifying they overflow into rolling
-  // buffers and still get indexed references. On the first overflow string, also write a 16-byte
-  // process info record referencing that overflowed string to verify that latching
-  // durable_overflowed_ prevents the 16-byte record from allocating in the 16-byte tail of
-  // durable_buffer_ ahead of the string.
+  // buffers and still get indexed references. On the first overflow string, also write a 24-byte
+  // process info record (8 header + 8 koid + 8 timestamp) referencing that overflowed string to
+  // verify that latching durable_overflowed_ prevents the 24-byte record from allocating in the
+  // 24-byte tail of durable_buffer_ ahead of the string.
   constexpr zx_koid_t kProcessKoid = 777;
   constexpr size_t kNumOverflowStrings = 64;
   unsigned char overflow_strings[kNumOverflowStrings][24];
@@ -500,7 +507,7 @@ TEST(TraceEngineWritingTest, StreamingDurableOverflowUsesRollingBuffersAndRecove
   // Now exhaust both rolling buffers using valid events without running the dispatcher loop so
   // buffer saves are pending, then verify that transient registration failures recover once the
   // loop services the rolling buffers.
-  const char* kTransientStr = "transient_full_string_25b";
+  const char* kTransientStr = "transient_full_string_49_bytes_for_64_byte_record";
   constexpr trace_vthread_id_t kTransientVThreadId = 555;
   constexpr trace_vthread_id_t kRollbackVThreadId = 556;
   {
@@ -516,11 +523,12 @@ TEST(TraceEngineWritingTest, StreamingDurableOverflowUsesRollingBuffersAndRecove
                                    &existing_vthread_ref);
     ASSERT_TRUE(trace_is_indexed_thread_ref(&existing_vthread_ref));
 
-    // Write 48-byte kInstant events (8 header + 8 timestamp + 24 inline name + 8 scope) until one
-    // is dropped. Because each rolling buffer is 1856 bytes (38 * 48 + 32), wrapping into the
-    // second rolling buffer and writing 38 48-byte events leaves exactly 32 bytes free in the
+    // Write 72-byte kInstant events (8 header + 8 timestamp + 48 inline name + 8 scope) until one
+    // is dropped. Because each rolling buffer is 1856 bytes (25 * 72 + 56), wrapping into the
+    // second rolling buffer and writing 25 72-byte events leaves exactly 56 bytes free in the
     // active rolling buffer while the first rolling buffer is full (pending service).
-    trace_string_ref_t filler_name_ref = trace_make_inline_c_string_ref("filler_event_name_17chr");
+    trace_string_ref_t filler_name_ref =
+        trace_make_inline_c_string_ref("filler_event_name_41_bytes_for_72b_record");
     ASSERT_EQ(context->num_records_dropped(), 0u);
     while (context->num_records_dropped() == 0u) {
       trace_context_write_instant_event_record(context, 3000, &existing_vthread_ref, &cat_ref,
@@ -528,8 +536,8 @@ TEST(TraceEngineWritingTest, StreamingDurableOverflowUsesRollingBuffersAndRecove
     }
     EXPECT_EQ(context->num_records_dropped(), 1u);
 
-    // With 32 bytes remaining in the active rolling buffer:
-    // 1) kTransientStr (25 bytes -> 40-byte kString record) cannot fit, returns an inline ref
+    // With 56 bytes remaining in the active rolling buffer:
+    // 1) kTransientStr (49 bytes -> 64-byte kString record) cannot fit, returns an inline ref
     //    without latching in the cache, and releases its allocated string index.
     trace_string_ref_t transient_str_ref;
     trace_context_register_string_literal(context, kTransientStr, &transient_str_ref);
@@ -537,16 +545,16 @@ TEST(TraceEngineWritingTest, StreamingDurableOverflowUsesRollingBuffersAndRecove
     EXPECT_EQ(context->num_records_dropped(), 2u);
 
     // 2) RegisterVThread claims the 4th thread-local ThreadEntry slot for kTransientVThreadId;
-    //    WriteThreadInfoRecord (56 bytes) cannot fit, drops once (not twice), marks
+    //    WriteThreadInfoRecord (64 bytes) cannot fit, drops once (not twice), marks
     //    entry->retry_pending, and skips the 24-byte WriteThreadRecord that would otherwise fit in
-    //    the remaining 32 bytes without a thread name record.
+    //    the remaining 56 bytes without a thread name record.
     trace_thread_ref_t transient_vthread_ref;
     trace_context_register_vthread(context, ZX_KOID_INVALID, "transient_vthread",
                                    kTransientVThreadId, &transient_vthread_ref);
     EXPECT_TRUE(trace_is_inline_thread_ref(&transient_vthread_ref));
     EXPECT_EQ(context->num_records_dropped(), 3u);
 
-    // 3) trace_context_register_current_thread's WriteThreadInfoRecord (48 bytes) likewise cannot
+    // 3) trace_context_register_current_thread's WriteThreadInfoRecord (64 bytes) likewise cannot
     //    fit, drops once, and skips the 24-byte WriteThreadRecord without latching in the cache.
     trace_thread_ref_t transient_thread_ref;
     trace_context_register_current_thread(context, &transient_thread_ref);
@@ -554,20 +562,20 @@ TEST(TraceEngineWritingTest, StreamingDurableOverflowUsesRollingBuffersAndRecove
     EXPECT_EQ(context->num_records_dropped(), 4u);
 
     // 4) kRollbackVThreadId exceeds the 4-entry thread-local cache (entry == nullptr) and uses an
-    //    empty name, so its 32-byte WriteThreadInfoRecord (8 header + 8 koid + 16 process koid
-    //    arg) succeeds and consumes the exact 32 remaining bytes (confirming neither earlier
+    //    empty name, so its 40-byte WriteThreadInfoRecord (8 header + 8 koid + 16 process koid
+    //    arg + 8 timestamp) succeeds and leaves 16 remaining bytes (confirming neither earlier
     //    failed thread registration wrote a 24-byte kThread record), while the subsequent 24-byte
-    //    WriteThreadRecord fails on 0 remaining bytes and rolls back its allocated thread index.
+    //    WriteThreadRecord fails on 16 remaining bytes and rolls back its allocated thread index.
     trace_thread_ref_t rollback_vthread_ref;
     trace_context_register_vthread(context, ZX_KOID_INVALID, "", kRollbackVThreadId,
                                    &rollback_vthread_ref);
     EXPECT_TRUE(trace_is_inline_thread_ref(&rollback_vthread_ref));
     EXPECT_EQ(context->num_records_dropped(), 5u);
 
-    // With 0 bytes left, uncached string copy and explicit thread registrations also fall back to
-    // inline references and release their indices.
+    // With 16 bytes left, uncached 24-byte string copy and explicit thread registrations also fall
+    // back to inline references and release their indices.
     trace_string_ref_t copy_ref;
-    trace_context_register_string_copy(context, "copy_str", 8, &copy_ref);
+    trace_context_register_string_copy(context, "copy_str_9", 10, &copy_ref);
     EXPECT_TRUE(trace_is_inline_string_ref(&copy_ref));
     trace_thread_ref_t explicit_thread_ref;
     trace_context_register_thread(context, kProcessKoid, 888, &explicit_thread_ref);
@@ -641,10 +649,10 @@ TEST(TraceEngineWritingTest, StreamingDurableOverflowUsesRollingBuffersAndRecove
   loop.RunUntilIdle();
 
   trace_buffer_header* header = reinterpret_cast<trace_buffer_header*>(handler.buffer);
-  // durable_overflowed_ latched at 240 bytes (16-byte init + 7 * 32-byte durable strings), so
-  // subsequent 16-byte durable records did not allocate in the remaining 16-byte tail of the
-  // 256-byte durable buffer.
-  EXPECT_EQ(header->durable_data_end, 240u);
+  // durable_overflowed_ latched at 232 bytes (16-byte init + 6 * 32-byte + 1 * 24-byte durable
+  // strings), so the subsequent 24-byte process info record did not allocate in the remaining
+  // 24-byte tail of the 256-byte durable buffer.
+  EXPECT_EQ(header->durable_data_end, 232u);
   EXPECT_LT(header->durable_data_end, header->durable_buffer_size);
   ASSERT_FALSE(handler.streamed_data.empty());
 
@@ -921,4 +929,62 @@ TEST(TraceEngineWritingTest, StreamingClearNondurableRetainsDurableWhenNotOverfl
   EXPECT_TRUE(saw_new_event);
   EXPECT_TRUE(saw_vt1);
   EXPECT_TRUE(saw_vt2);
+}
+
+TEST(TraceEngineWritingTest, KernelObjectRecordsIncludeTimestamp) {
+  async::Loop loop(&kAsyncLoopConfigAttachToCurrentThread);
+  constexpr size_t kBufSize = 4096;
+  alignas(uint64_t) uint8_t buffer[kBufSize];
+  trace_handler_t handler{&ops};
+  ASSERT_EQ(trace_engine_initialize(loop.dispatcher(), &handler, TRACE_BUFFERING_MODE_ONESHOT,
+                                    buffer, sizeof(buffer)),
+            ZX_OK);
+  loop.RunUntilIdle();
+
+  ASSERT_EQ(trace_engine_start(TRACE_START_CLEAR_ENTIRE_BUFFER), ZX_OK);
+  loop.RunUntilIdle();
+
+  const trace_ticks_t t_before = zx_ticks_get_boot();
+  {
+    trace_context_t* context = trace_acquire_context();
+    ASSERT_TRUE(context);
+
+    trace_string_ref_t proc_name = trace_make_inline_c_string_ref("test_proc");
+    trace_context_write_process_info_record(context, 42, &proc_name);
+
+    trace_thread_ref_t thread_ref;
+    trace_context_register_current_thread(context, &thread_ref);
+
+    trace_thread_ref_t vthread_ref;
+    trace_context_register_vthread(context, ZX_KOID_INVALID, "test_vthread", 7, &vthread_ref);
+
+    trace_release_context(context);
+  }
+  const trace_ticks_t t_after = zx_ticks_get_boot();
+
+  trace_engine_stop(ZX_OK);
+  trace_engine_terminate();
+  loop.RunUntilIdle();
+
+  auto* header = reinterpret_cast<trace_buffer_header*>(buffer);
+  std::vector<std::string> errors;
+  size_t kobj_count = 0;
+  trace::TraceReader reader(
+      [&](const trace::Record& record) {
+        if (record.type() == trace::RecordType::kKernelObject) {
+          ++kobj_count;
+          const auto& kobj = record.GetKernelObject();
+          ASSERT_TRUE(kobj.timestamp.has_value());
+          EXPECT_GE(*kobj.timestamp, t_before);
+          EXPECT_LE(*kobj.timestamp, t_after);
+        }
+      },
+      [&errors](std::string_view err) { errors.emplace_back(err); });
+
+  uint8_t* rolling_ptr = buffer + sizeof(trace_buffer_header);
+  trace::Chunk chunk(reinterpret_cast<const uint64_t*>(rolling_ptr),
+                     header->rolling_data_end[0] / sizeof(uint64_t));
+  EXPECT_TRUE(reader.ReadRecords(chunk));
+  EXPECT_TRUE(errors.empty());
+  EXPECT_EQ(kobj_count, 3u);
 }

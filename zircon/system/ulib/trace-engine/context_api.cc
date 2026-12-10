@@ -543,9 +543,10 @@ bool WriteThreadRecord(trace_context_t* context, trace_thread_index_t index, zx_
 bool WriteKernelObjectRecord(trace_context_t* context, bool use_durable, zx_koid_t koid,
                              zx_obj_type_t type, const trace_string_ref_t* name_ref,
                              const trace_arg_t* args, size_t num_args) {
+  const trace_ticks_t timestamp = zx_ticks_get_boot();
   const size_t record_size = sizeof(trace::RecordHeader) + trace::WordsToBytes(1) +
                              trace::SizeOfEncodedStringRef(name_ref) +
-                             trace::SizeOfEncodedArgs(args, num_args);
+                             trace::SizeOfEncodedArgs(args, num_args) + trace::WordsToBytes(1);
   trace::Payload payload(context, use_durable, record_size);
   if (unlikely(!payload && use_durable &&
                context->buffering_mode() == TRACE_BUFFERING_MODE_CIRCULAR)) {
@@ -559,10 +560,12 @@ bool WriteKernelObjectRecord(trace_context_t* context, bool use_durable, zx_koid
         .WriteUint64(trace::MakeRecordHeader(trace::RecordType::kKernelObject, record_size) |
                      trace::KernelObjectRecordFields::ObjectType::Make(type) |
                      trace::KernelObjectRecordFields::NameStringRef::Make(name_ref->encoded_value) |
-                     trace::KernelObjectRecordFields::ArgumentCount::Make(num_args))
+                     trace::KernelObjectRecordFields::ArgumentCount::Make(num_args) |
+                     trace::KernelObjectRecordFields::HasTimestamp::Make(1))
         .WriteUint64(koid)
         .WriteStringRef(name_ref)
-        .WriteArgs(args, num_args);
+        .WriteArgs(args, num_args)
+        .WriteInt64(timestamp);
     return true;
   }
   return false;

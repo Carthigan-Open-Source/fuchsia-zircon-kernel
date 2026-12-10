@@ -175,7 +175,7 @@ TEST(TEST_SUITE, test_instant) {
       "\
 String(index: 1, \"+enabled\")\n\
 String(index: 2, \"process\")\n\
-KernelObject(koid: <>, type: thread, name: \"initial-thread\", {process: koid(<>)})\n\
+KernelObject(koid: <>, type: thread, name: \"initial-thread\", {process: koid(<>)}, ts: <>)\n\
 Thread(index: 1, <>)\n\
 String(index: 3, \"name\")\n\
 Event(ts: <>, pt: <>, category: \"+enabled\", name: \"name\", Instant(scope: global), {})\n\
@@ -205,7 +205,7 @@ TEST(TEST_SUITE, test_counter) {
       "\
 String(index: 1, \"+enabled\")\n\
 String(index: 2, \"process\")\n\
-KernelObject(koid: <>, type: thread, name: \"initial-thread\", {process: koid(<>)})\n\
+KernelObject(koid: <>, type: thread, name: \"initial-thread\", {process: koid(<>)}, ts: <>)\n\
 Thread(index: 1, <>)\n\
 String(index: 3, \"name\")\n\
 String(index: 4, \"k1\")\n\
@@ -235,7 +235,7 @@ TEST(TEST_SUITE, test_duration) {
       "\
 String(index: 1, \"+enabled\")\n\
 String(index: 2, \"process\")\n\
-KernelObject(koid: <>, type: thread, name: \"initial-thread\", {process: koid(<>)})\n\
+KernelObject(koid: <>, type: thread, name: \"initial-thread\", {process: koid(<>)}, ts: <>)\n\
 Thread(index: 1, <>)\n\
 String(index: 3, \"name\")\n\
 String(index: 4, \"k1\")\n\
@@ -264,7 +264,7 @@ TEST(TEST_SUITE, test_duration_begin) {
       "\
 String(index: 1, \"+enabled\")\n\
 String(index: 2, \"process\")\n\
-KernelObject(koid: <>, type: thread, name: \"initial-thread\", {process: koid(<>)})\n\
+KernelObject(koid: <>, type: thread, name: \"initial-thread\", {process: koid(<>)}, ts: <>)\n\
 Thread(index: 1, <>)\n\
 String(index: 3, \"name\")\n\
 Event(ts: <>, pt: <>, category: \"+enabled\", name: \"name\", DurationBegin, {})\n\
@@ -293,7 +293,7 @@ TEST(TEST_SUITE, test_duration_end) {
       "\
 String(index: 1, \"+enabled\")\n\
 String(index: 2, \"process\")\n\
-KernelObject(koid: <>, type: thread, name: \"initial-thread\", {process: koid(<>)})\n\
+KernelObject(koid: <>, type: thread, name: \"initial-thread\", {process: koid(<>)}, ts: <>)\n\
 Thread(index: 1, <>)\n\
 String(index: 3, \"name\")\n\
 Event(ts: <>, pt: <>, category: \"+enabled\", name: \"name\", DurationEnd, {})\n\
@@ -322,7 +322,7 @@ TEST(TEST_SUITE, test_async_begin) {
       "\
 String(index: 1, \"+enabled\")\n\
 String(index: 2, \"process\")\n\
-KernelObject(koid: <>, type: thread, name: \"initial-thread\", {process: koid(<>)})\n\
+KernelObject(koid: <>, type: thread, name: \"initial-thread\", {process: koid(<>)}, ts: <>)\n\
 Thread(index: 1, <>)\n\
 String(index: 3, \"name\")\n\
 Event(ts: <>, pt: <>, category: \"+enabled\", name: \"name\", AsyncBegin(id: 1), {})\n\
@@ -351,7 +351,7 @@ TEST(TEST_SUITE, test_async_instant) {
       "\
 String(index: 1, \"+enabled\")\n\
 String(index: 2, \"process\")\n\
-KernelObject(koid: <>, type: thread, name: \"initial-thread\", {process: koid(<>)})\n\
+KernelObject(koid: <>, type: thread, name: \"initial-thread\", {process: koid(<>)}, ts: <>)\n\
 Thread(index: 1, <>)\n\
 String(index: 3, \"name\")\n\
 Event(ts: <>, pt: <>, category: \"+enabled\", name: \"name\", AsyncInstant(id: 1), {})\n\
@@ -380,7 +380,7 @@ TEST(TEST_SUITE, test_async_end) {
       "\
 String(index: 1, \"+enabled\")\n\
 String(index: 2, \"process\")\n\
-KernelObject(koid: <>, type: thread, name: \"initial-thread\", {process: koid(<>)})\n\
+KernelObject(koid: <>, type: thread, name: \"initial-thread\", {process: koid(<>)}, ts: <>)\n\
 Thread(index: 1, <>)\n\
 String(index: 3, \"name\")\n\
 Event(ts: <>, pt: <>, category: \"+enabled\", name: \"name\", AsyncEnd(id: 1), {})\n\
@@ -409,7 +409,7 @@ TEST(TEST_SUITE, test_flow_begin) {
       "\
 String(index: 1, \"+enabled\")\n\
 String(index: 2, \"process\")\n\
-KernelObject(koid: <>, type: thread, name: \"initial-thread\", {process: koid(<>)})\n\
+KernelObject(koid: <>, type: thread, name: \"initial-thread\", {process: koid(<>)}, ts: <>)\n\
 Thread(index: 1, <>)\n\
 String(index: 3, \"name\")\n\
 Event(ts: <>, pt: <>, category: \"+enabled\", name: \"name\", FlowBegin(id: 1), {})\n\
@@ -438,7 +438,7 @@ TEST(TEST_SUITE, test_flow_step) {
       "\
 String(index: 1, \"+enabled\")\n\
 String(index: 2, \"process\")\n\
-KernelObject(koid: <>, type: thread, name: \"initial-thread\", {process: koid(<>)})\n\
+KernelObject(koid: <>, type: thread, name: \"initial-thread\", {process: koid(<>)}, ts: <>)\n\
 Thread(index: 1, <>)\n\
 String(index: 3, \"name\")\n\
 Event(ts: <>, pt: <>, category: \"+enabled\", name: \"name\", FlowStep(id: 1), {})\n\
@@ -467,7 +467,7 @@ TEST(TEST_SUITE, test_flow_end) {
       "\
 String(index: 1, \"+enabled\")\n\
 String(index: 2, \"process\")\n\
-KernelObject(koid: <>, type: thread, name: \"initial-thread\", {process: koid(<>)})\n\
+KernelObject(koid: <>, type: thread, name: \"initial-thread\", {process: koid(<>)}, ts: <>)\n\
 Thread(index: 1, <>)\n\
 String(index: 3, \"name\")\n\
 Event(ts: <>, pt: <>, category: \"+enabled\", name: \"name\", FlowEnd(id: 1), {})\n\
@@ -497,13 +497,13 @@ TEST(TEST_SUITE, test_kernel_object) {
 
   ASSERT_RECORDS(
       "\
-KernelObject(koid: <>, type: event, name: \"\", {})\n\
+KernelObject(koid: <>, type: event, name: \"\", {}, ts: <>)\n\
 String(index: 1, \"k1\")\n\
-KernelObject(koid: <>, type: event, name: \"\", {k1: string(\"v1\")})\n\
+KernelObject(koid: <>, type: event, name: \"\", {k1: string(\"v1\")}, ts: <>)\n\
 String(index: 2, \"k2\")\n\
 String(index: 3, \"k3\")\n\
 String(index: 4, \"k4\")\n\
-KernelObject(koid: <>, type: event, name: \"\", {k1: string(\"v1\"), k2: string(\"v2\"), k3: string(\"v3\"), k4: string(\"v4\")})\n\
+KernelObject(koid: <>, type: event, name: \"\", {k1: string(\"v1\"), k2: string(\"v2\"), k3: string(\"v3\"), k4: string(\"v4\")}, ts: <>)\n\
 ",
       "");
 
@@ -527,7 +527,7 @@ TEST(TEST_SUITE, test_null_arguments) {
       "\
 String(index: 1, \"+enabled\")\n\
 String(index: 2, \"process\")\n\
-KernelObject(koid: <>, type: thread, name: \"initial-thread\", {process: koid(<>)})\n\
+KernelObject(koid: <>, type: thread, name: \"initial-thread\", {process: koid(<>)}, ts: <>)\n\
 Thread(index: 1, <>)\n\
 String(index: 3, \"name\")\n\
 String(index: 4, \"key\")\n\
@@ -557,7 +557,7 @@ TEST(TEST_SUITE, test_bool_arguments) {
       "\
 String(index: 1, \"+enabled\")\n\
 String(index: 2, \"process\")\n\
-KernelObject(koid: <>, type: thread, name: \"initial-thread\", {process: koid(<>)})\n\
+KernelObject(koid: <>, type: thread, name: \"initial-thread\", {process: koid(<>)}, ts: <>)\n\
 Thread(index: 1, <>)\n\
 String(index: 3, \"name\")\n\
 String(index: 4, \"key\")\n\
@@ -597,7 +597,7 @@ TEST(TEST_SUITE, test_int32_arguments) {
       "\
 String(index: 1, \"+enabled\")\n\
 String(index: 2, \"process\")\n\
-KernelObject(koid: <>, type: thread, name: \"initial-thread\", {process: koid(<>)})\n\
+KernelObject(koid: <>, type: thread, name: \"initial-thread\", {process: koid(<>)}, ts: <>)\n\
 Thread(index: 1, <>)\n\
 String(index: 3, \"name\")\n\
 String(index: 4, \"key\")\n\
@@ -641,7 +641,7 @@ TEST(TEST_SUITE, test_uint32_arguments) {
       "\
 String(index: 1, \"+enabled\")\n\
 String(index: 2, \"process\")\n\
-KernelObject(koid: <>, type: thread, name: \"initial-thread\", {process: koid(<>)})\n\
+KernelObject(koid: <>, type: thread, name: \"initial-thread\", {process: koid(<>)}, ts: <>)\n\
 Thread(index: 1, <>)\n\
 String(index: 3, \"name\")\n\
 String(index: 4, \"key\")\n\
@@ -679,7 +679,7 @@ TEST(TEST_SUITE, test_int64_arguments) {
       "\
 String(index: 1, \"+enabled\")\n\
 String(index: 2, \"process\")\n\
-KernelObject(koid: <>, type: thread, name: \"initial-thread\", {process: koid(<>)})\n\
+KernelObject(koid: <>, type: thread, name: \"initial-thread\", {process: koid(<>)}, ts: <>)\n\
 Thread(index: 1, <>)\n\
 String(index: 3, \"name\")\n\
 String(index: 4, \"key\")\n\
@@ -713,7 +713,7 @@ TEST(TEST_SUITE, test_uint64_arguments) {
       "\
 String(index: 1, \"+enabled\")\n\
 String(index: 2, \"process\")\n\
-KernelObject(koid: <>, type: thread, name: \"initial-thread\", {process: koid(<>)})\n\
+KernelObject(koid: <>, type: thread, name: \"initial-thread\", {process: koid(<>)}, ts: <>)\n\
 Thread(index: 1, <>)\n\
 String(index: 3, \"name\")\n\
 String(index: 4, \"key\")\n\
@@ -787,7 +787,7 @@ TEST(TEST_SUITE, test_enum_arguments) {
       "\
 String(index: 1, \"+enabled\")\n\
 String(index: 2, \"process\")\n\
-KernelObject(koid: <>, type: thread, name: \"initial-thread\", {process: koid(<>)})\n\
+KernelObject(koid: <>, type: thread, name: \"initial-thread\", {process: koid(<>)}, ts: <>)\n\
 Thread(index: 1, <>)\n\
 String(index: 3, \"name\")\n\
 String(index: 4, \"key\")\n\
@@ -845,7 +845,7 @@ TEST(TEST_SUITE, test_double_arguments) {
       "\
 String(index: 1, \"+enabled\")\n\
 String(index: 2, \"process\")\n\
-KernelObject(koid: <>, type: thread, name: \"initial-thread\", {process: koid(<>)})\n\
+KernelObject(koid: <>, type: thread, name: \"initial-thread\", {process: koid(<>)}, ts: <>)\n\
 Thread(index: 1, <>)\n\
 String(index: 3, \"name\")\n\
 String(index: 4, \"key\")\n\
@@ -880,7 +880,7 @@ TEST(TEST_SUITE, test_char_array_arguments) {
       "\
 String(index: 1, \"+enabled\")\n\
 String(index: 2, \"process\")\n\
-KernelObject(koid: <>, type: thread, name: \"initial-thread\", {process: koid(<>)})\n\
+KernelObject(koid: <>, type: thread, name: \"initial-thread\", {process: koid(<>)}, ts: <>)\n\
 Thread(index: 1, <>)\n\
 String(index: 3, \"name\")\n\
 String(index: 4, \"key\")\n\
@@ -926,7 +926,7 @@ TEST(TEST_SUITE, test_string_arguments) {
       "\
 String(index: 1, \"+enabled\")\n\
 String(index: 2, \"process\")\n\
-KernelObject(koid: <>, type: thread, name: \"initial-thread\", {process: koid(<>)})\n\
+KernelObject(koid: <>, type: thread, name: \"initial-thread\", {process: koid(<>)}, ts: <>)\n\
 Thread(index: 1, <>)\n\
 String(index: 3, \"name\")\n\
 String(index: 4, \"key\")\n\
@@ -964,7 +964,7 @@ TEST(TEST_SUITE, test_string_literal_arguments) {
       "\
 String(index: 1, \"+enabled\")\n\
 String(index: 2, \"process\")\n\
-KernelObject(koid: <>, type: thread, name: \"initial-thread\", {process: koid(<>)})\n\
+KernelObject(koid: <>, type: thread, name: \"initial-thread\", {process: koid(<>)}, ts: <>)\n\
 Thread(index: 1, <>)\n\
 String(index: 3, \"name\")\n\
 String(index: 4, \"key\")\n\
@@ -1015,7 +1015,7 @@ TEST(TEST_SUITE, test_pointer_arguments) {
       "\
 String(index: 1, \"+enabled\")\n\
 String(index: 2, \"process\")\n\
-KernelObject(koid: <>, type: thread, name: \"initial-thread\", {process: koid(<>)})\n\
+KernelObject(koid: <>, type: thread, name: \"initial-thread\", {process: koid(<>)}, ts: <>)\n\
 Thread(index: 1, <>)\n\
 String(index: 3, \"name\")\n\
 String(index: 4, \"key\")\n\
@@ -1053,7 +1053,7 @@ TEST(TEST_SUITE, test_koid_arguments) {
       "\
 String(index: 1, \"+enabled\")\n\
 String(index: 2, \"process\")\n\
-KernelObject(koid: <>, type: thread, name: \"initial-thread\", {process: koid(<>)})\n\
+KernelObject(koid: <>, type: thread, name: \"initial-thread\", {process: koid(<>)}, ts: <>)\n\
 Thread(index: 1, <>)\n\
 String(index: 3, \"name\")\n\
 String(index: 4, \"key\")\n\
@@ -1077,7 +1077,7 @@ TEST(TEST_SUITE, test_all_argument_counts) {
       "\
 String(index: 1, \"+enabled\")\n\
 String(index: 2, \"process\")\n\
-KernelObject(koid: <>, type: thread, name: \"initial-thread\", {process: koid(<>)})\n\
+KernelObject(koid: <>, type: thread, name: \"initial-thread\", {process: koid(<>)}, ts: <>)\n\
 Thread(index: 1, <>)\n\
 String(index: 3, \"name\")\n\
 Event(ts: <>, pt: <>, category: \"+enabled\", name: \"name\", DurationBegin, {})\n\
@@ -1161,7 +1161,7 @@ TEST(TEST_SUITE, test_declare_args) {
       "\
 String(index: 1, \"+enabled\")\n\
 String(index: 2, \"process\")\n\
-KernelObject(koid: <>, type: thread, name: \"initial-thread\", {process: koid(<>)})\n\
+KernelObject(koid: <>, type: thread, name: \"initial-thread\", {process: koid(<>)}, ts: <>)\n\
 Thread(index: 1, <>)\n\
 String(index: 3, \"name\")\n\
 Event(ts: <>, pt: <>, category: \"+enabled\", name: \"name\", DurationBegin, {})\n\

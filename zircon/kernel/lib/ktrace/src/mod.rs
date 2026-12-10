@@ -819,21 +819,30 @@ impl<'a> ActiveCpuBuffer<'a> {
 
     fn write_kernel_object(
         &mut self,
+        timestamp: InstantBootTicks,
         koid: u64,
         obj_type: u32,
         name: StringRef<'_>,
         args: &[Argument<'_>],
     ) {
         let (name_ref, name_bytes) = name.into_parts();
-        self.write_record(&[koid], name_bytes, args, &[], None, |total_words, arg_count| {
-            let mut header = KernelObjectRecordHeader::default();
-            header
-                .set_record_size(total_words)
-                .set_obj_type(obj_type as u8)
-                .set_name_ref(name_ref)
-                .set_arg_count(arg_count);
-            header.bits()
-        });
+        self.write_record(
+            &[koid],
+            name_bytes,
+            args,
+            &[],
+            Some(timestamp.0 as u64),
+            |total_words, arg_count| {
+                let mut header = KernelObjectRecordHeader::default();
+                header
+                    .set_record_size(total_words)
+                    .set_obj_type(obj_type as u8)
+                    .set_name_ref(name_ref)
+                    .set_arg_count(arg_count)
+                    .set_has_timestamp(true);
+                header.bits()
+            },
+        );
     }
 }
 
@@ -1437,6 +1446,7 @@ impl KTrace {
         let name_bytes = kprint::kformat!(&mut name_buf, "cpu-{}", cpu);
 
         buf.write_kernel_object(
+            Self::timestamp(),
             cpu_koid_from_base(cpu_koid_base, cpu),
             ZX_OBJ_TYPE_THREAD,
             StringRef::from_bytes(name_bytes),
@@ -1644,7 +1654,7 @@ impl KTrace {
             // `ActiveCpuBuffer::write_record` commits every `Reservation` before returning, and no
             // NMI/exception handler invokes ktrace producers.
             if let Ok(mut buf) = unsafe { ktrace.active_cpu_buffer(&irqd) } {
-                buf.write_kernel_object(koid, obj_type, name, args);
+                buf.write_kernel_object(Self::timestamp(), koid, obj_type, name, args);
             }
         });
     }

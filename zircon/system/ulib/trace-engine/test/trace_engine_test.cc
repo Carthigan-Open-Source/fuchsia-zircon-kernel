@@ -633,8 +633,8 @@ TEST(TraceEngineTest, RegisterVThreadDeduplicatesAcrossThreadsAndCacheOverflow) 
   // With an 8192-byte buffer in CIRCULAR mode, ComputeBufferSizes() sets the durable buffer to
   // 512 bytes (8064 / 16 = 504, rounded up by 8 for 16-byte alignment of the remaining rolling
   // buffer space). Starting the engine and registering 6 virtual threads (> kMaxThreadEntries = 4)
-  // writes one 16-byte kInitialization record, one 16-byte kString("process"), 6 40-byte
-  // kKernelObject records, and 6 24-byte kThread records into the durable buffer (416 bytes
+  // writes one 16-byte kInitialization record, one 16-byte kString("process"), 6 48-byte
+  // kKernelObject records, and 6 24-byte kThread records into the durable buffer (464 bytes
   // total). Without process-wide vthread deduplication, re-registering vthreads 5 and 6 on the
   // same thread (when entry == nullptr) would repeatedly call
   // trace_context_write_thread_info_record (emitting kKernelObject) and degrade to inline thread
