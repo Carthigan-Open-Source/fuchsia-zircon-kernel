@@ -3,6 +3,7 @@
 # found in the LICENSE file.
 
 load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load("//build/bazel/rules/testing:fx_bootfs_test.bzl", "fx_bootfs_test")
 
 package(default_applicable_licenses = ["//:license"])
 
@@ -17,4 +18,10 @@ fx_cc_test_binary(
         "//sdk/lib/component/incoming/cpp",
         "//zircon/system/ulib/zxtest",
     ],
+)
+
+fx_bootfs_test(
+    name = "paver-bootfs-test",
+    binary = ":paver",
+    test_name = "paversvc-test",
 )

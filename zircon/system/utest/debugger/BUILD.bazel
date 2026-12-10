@@ -13,6 +13,7 @@ load(
     "//build/bazel/rules/packages:fx_packaged_binary.bzl",
     "fx_packaged_binary",
 )
+load("//build/bazel/rules/testing:fx_bootfs_test.bzl", "fx_bootfs_test")
 load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
 
 package(default_applicable_licenses = ["//:license"])
@@ -95,4 +96,10 @@ fx_package(
 fx_test(
     name = "debugger-tests",
     package = ":debugger-test-pkg",
+)
+
+fx_bootfs_test(
+    name = "debugger-bootfs-test",
+    binary = ":debugger-test",
+    test_name = "debugger-test",
 )

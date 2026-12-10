@@ -14,6 +14,11 @@ bazel_test_suite("bazel_tests") {
   exclude_tests = [
     # Packaged into bringup bootfs via GN //src/bringup/tests:bootfs-tests,
     # not core/minimal images.
+    "//zircon/system/utest/debugger:debugger-bootfs-test",
+    "//zircon/system/utest/namespace:namespace-bootfs-test",
+    "//zircon/system/utest/paver:paver-bootfs-test",
+    "//zircon/system/utest/psutils:ps-bootfs-test",
+    "//zircon/system/utest/race-tests:race-tests-bootfs-test",
     "//zircon/system/utest/task-utils:task-utils-bootfs-test",
     "//zircon/system/utest/trace:trace-bootfs-test",
     "//zircon/system/utest/utc-procargs:utc-procargs-bootfs-test",

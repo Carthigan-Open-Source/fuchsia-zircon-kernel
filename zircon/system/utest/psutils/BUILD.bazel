@@ -13,6 +13,7 @@ load(
     "//build/bazel/rules/packages:fx_packaged_binary.bzl",
     "fx_packaged_binary",
 )
+load("//build/bazel/rules/testing:fx_bootfs_test.bzl", "fx_bootfs_test")
 load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
 load(
     "//build/bazel/rules/testing:fx_unittest_package.bzl",
@@ -103,4 +104,10 @@ fx_package(
 fx_test(
     name = "memgraph-test",
     package = ":memgraph-test-pkg",
+)
+
+fx_bootfs_test(
+    name = "ps-bootfs-test",
+    binary = ":ps",
+    test_name = "ps-test",
 )

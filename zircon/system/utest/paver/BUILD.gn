@@ -4,7 +4,8 @@
 
 import("//build/testing/bootfs_test.gni")
 
-# bootfs_test() cannot be expressed in Bazel yet.
+# Kept in GN for //src/bringup/tests:bootfs-tests (fx_bootfs_test is
+# noGNEquivalent in bazel2gn).
 bootfs_test("paver-bootfs-test") {
   name = "paversvc-test"
   deps = [ ":paver" ]

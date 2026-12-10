@@ -7,7 +7,8 @@ import("//build/testing/bootfs_test.gni")
 # To run this test, either
 #   * add debugger-test-pkg to your universe and run `fx test` (preferred).
 #   * add debugger-bootfs-test to dev_bootfs_labels and run `fx shell /boot/test/debugger-test`.
-# bootfs_test() cannot be expressed in Bazel yet.
+# Kept in GN for //src/bringup/tests:bootfs-tests (fx_bootfs_test is
+# noGNEquivalent in bazel2gn).
 bootfs_test("debugger-bootfs-test") {
   name = "debugger-test"
   deps = [ ":debugger-test" ]
