@@ -53,9 +53,13 @@ if (current_toolchain == default_toolchain) {
         "//build/config/zircon:static-pie-link",
       ]
 
-      # Always enable frame pointers. This works because frame_pointers
-      # is added as part of :phys_config below.
-      remove_common_configs = [ "//build/config:default_frame_pointers" ]
+      # Always enable frame pointers and level-2 asserts. This works because
+      # frame_pointers and assert_level_2 are added as part of :phys_config
+      # below.
+      remove_common_configs = [
+        "//build/config:default_frame_pointers",
+        "//build/config/zircon:default_assert_level",
+      ]
 
       exclude_variant_tags = [
         # There is no GCC toolchain for phys, only Clang.
@@ -87,6 +91,13 @@ if (current_toolchain == default_toolchain) {
       # any bug to be unusually dangerous.  So compile with minimal
       # undefined behavior checking in all builds, regardless of variant.
       "//build/config/zircon/instrumentation:ubsan-trap",
+
+      # For the same hardening reasons, always enable level-2 assertions
+      # (matching LK_DEBUGLEVEL=2 in :defines) regardless of the build-wide
+      # zx_assert_level. Keeping C++ ZX_DEBUG_ASSERT and Rust debug_assert!
+      # enabled ensures early-boot bugs fail fast rather than silently
+      # corrupting boot state.
+      "//build/config/zircon:assert_level_2",
 
       # Always enable frame pointers.
       "//build/config:frame_pointers",

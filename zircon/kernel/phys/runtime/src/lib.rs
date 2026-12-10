@@ -14,6 +14,11 @@
 
 #![no_std]
 
+// kernel.phys always compiles with assert_level_2 so Rust debug assertions
+// remain enabled regardless of the build-wide zx_assert_level.
+#[cfg(not(debug_assertions))]
+compile_error!("kernel.phys must always enable debug_assertions");
+
 mod panic;
 
 /// Re-exported since it appears in the signature of every phys executable's

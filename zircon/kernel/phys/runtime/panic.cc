@@ -17,6 +17,15 @@
 #include <phys/runtime/stack.h>
 #include <phys/runtime/symbolize.h>
 
+// kernel.phys always compiles with LK_DEBUGLEVEL=2 and assert_level_2 so
+// assertions remain enabled regardless of the build-wide zx_assert_level.
+static_assert(LK_DEBUGLEVEL == 2);
+static_assert(ZX_ASSERT_LEVEL == 2);
+static_assert(ZX_DEBUG_ASSERT_IMPLEMENTED);
+#ifdef NDEBUG
+#error "NDEBUG must not be defined in kernel.phys"
+#endif
+
 namespace {
 
 [[noreturn, gnu::format(printf, 1, 0)]]
