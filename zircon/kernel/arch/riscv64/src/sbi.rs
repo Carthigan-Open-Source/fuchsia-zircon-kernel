@@ -382,6 +382,7 @@ static SBI_POWER_OPS: PdevPowerOps = PdevPowerOps {
     opp_get: None,
     opp_get_domain_count: None,
     system_resume: None,
+    system_suspend: None,
 };
 
 /// Secondary initialization of SBI: dump specs and probed capabilities.

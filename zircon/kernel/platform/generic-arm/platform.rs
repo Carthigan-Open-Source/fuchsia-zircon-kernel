@@ -40,7 +40,7 @@ use crate::pdev_interrupt::{
 };
 use crate::pdev_power::{
     PowerCpuState, PowerRebootFlags, power_cpu_off, power_cpu_on, power_get_cpu_state,
-    power_reboot, power_shutdown, power_system_resume,
+    power_reboot, power_shutdown, power_system_resume, power_system_suspend,
 };
 use crate::persistent_debuglog_rs::{
     PERSISTENT_RAM_ALLOCATION_GRANULARITY, TARGET_PERSISTENT_DEBUGLOG_SIZE,
@@ -450,6 +450,14 @@ pub unsafe fn platform_suspend_system() -> Result<(), Status> {
     // SAFETY: System suspend is enabled only by `platform_init`, which runs after
     // `driver_handoff_post_vm`, where the interrupt controller driver registers its ops.
     let _ = unsafe { suspend_interrupts_curr_cpu() };
+
+    if let Err(status) = power_system_suspend() {
+        dprintf!(
+            CRITICAL,
+            "platform_suspend_system: power_system_suspend failed: {}\n",
+            status.into_raw()
+        );
+    }
 
     ltracef!(
         "platform_suspend_system for cpu-{}, current_boot_time={}, suspending...\n",

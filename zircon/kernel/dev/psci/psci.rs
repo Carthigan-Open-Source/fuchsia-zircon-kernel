@@ -1098,6 +1098,7 @@ static PSCI_OPS: PdevPowerOps = PdevPowerOps {
     opp_get: None,
     opp_get_domain_count: None,
     system_resume: None,
+    system_suspend: None,
 };
 
 /// Initializes the PSCI driver.

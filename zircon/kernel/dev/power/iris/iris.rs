@@ -709,6 +709,7 @@ static IRIS_POWER_OPS: PdevPowerOps = PdevPowerOps {
     opp_get: Some(iris_opp_get),
     opp_get_domain_count: Some(iris_opp_get_domain_count),
     system_resume: Some(iris_system_resume),
+    system_suspend: None,
 };
 
 /// Early initialization hook for Iris power management and OPP register bank.

@@ -103,13 +103,16 @@ pub struct PdevPowerOps {
     /// suspended. Called on the boot CPU, with interrupts disabled, immediately after returning
     /// from system suspend.
     pub system_resume: Option<extern "C" fn() -> Result<(), Status>>,
+    /// Prepares platform power state prior to entering system suspend. Called on the boot CPU,
+    /// with interrupts disabled, immediately before entering system suspend.
+    pub system_suspend: Option<extern "C" fn() -> Result<(), Status>>,
 }
 
 zr::static_assert!(core::mem::size_of::<PowerRebootFlags>() == 4);
 zr::static_assert!(core::mem::align_of::<PowerRebootFlags>() == 4);
 zr::static_assert!(core::mem::size_of::<PowerCpuState>() == 4);
 zr::static_assert!(core::mem::align_of::<PowerCpuState>() == 4);
-zr::static_assert!(core::mem::size_of::<PdevPowerOps>() == 72);
+zr::static_assert!(core::mem::size_of::<PdevPowerOps>() == 80);
 zr::static_assert!(core::mem::align_of::<PdevPowerOps>() == 8);
 
 /// Registers the provided power domain configurations and energy models with the kernel scheduler.
@@ -152,6 +155,7 @@ static DEFAULT_OPS: PdevPowerOps = PdevPowerOps {
     opp_get: None,
     opp_get_domain_count: None,
     system_resume: None,
+    system_suspend: None,
 };
 
 static POWER_OPS: AtomicConstPtr<PdevPowerOps> =
@@ -278,6 +282,12 @@ pub fn power_system_resume() -> Result<(), Status> {
     if let Some(system_resume_fn) = ops.system_resume { system_resume_fn() } else { Ok(()) }
 }
 
+/// Prepares platform power state prior to entering system suspend, if supported.
+pub fn power_system_suspend() -> Result<(), Status> {
+    let ops = get_ops();
+    if let Some(system_suspend_fn) = ops.system_suspend { system_suspend_fn() } else { Ok(()) }
+}
+
 /// In-kernel unit tests for the platform power subsystem.
 #[cfg(ktest)]
 #[unittest::suite(name = "pdev_power")]
@@ -286,7 +296,7 @@ mod tests {
         PdevPowerOps, PowerCpuState, PowerRebootFlags, pdev_swap_power_for_test, power_cpu_off,
         power_cpu_on, power_get_cpu_state, power_management_register_domains,
         power_management_set_rate_limits, power_opp_get, power_opp_get_domain_count, power_opp_set,
-        power_reboot, power_shutdown, power_system_resume,
+        power_reboot, power_shutdown, power_system_resume, power_system_suspend,
     };
     use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
     use unittest::{assert_eq, assert_err, assert_ok};
@@ -299,6 +309,7 @@ mod tests {
     static TEST_OPP_SET_DOMAIN: AtomicU32 = AtomicU32::new(0);
     static TEST_OPP_SET_VALUE: AtomicU64 = AtomicU64::new(0);
     static TEST_SYSTEM_RESUME_CALLED: AtomicU32 = AtomicU32::new(0);
+    static TEST_SYSTEM_SUSPEND_CALLED: AtomicU32 = AtomicU32::new(0);
 
     extern "C" fn test_reboot(flags: PowerRebootFlags) -> Result<(), Status> {
         TEST_REBOOT_CALLED.store(flags as u32 + 1, Ordering::Relaxed);
@@ -368,6 +379,11 @@ mod tests {
         Ok(())
     }
 
+    extern "C" fn test_system_suspend() -> Result<(), Status> {
+        TEST_SYSTEM_SUSPEND_CALLED.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+
     static TEST_OPS: PdevPowerOps = PdevPowerOps {
         reboot: Some(test_reboot),
         shutdown: Some(test_shutdown),
@@ -378,6 +394,7 @@ mod tests {
         opp_get: Some(test_opp_get),
         opp_get_domain_count: Some(test_opp_get_domain_count),
         system_resume: Some(test_system_resume),
+        system_suspend: Some(test_system_suspend),
     };
 
     struct TestOpsGuard {
@@ -413,6 +430,7 @@ mod tests {
         assert_err!(power_opp_get(0), Status::NOT_SUPPORTED);
         assert_err!(power_opp_get_domain_count(), Status::NOT_SUPPORTED);
         assert_ok!(power_system_resume());
+        assert_ok!(power_system_suspend());
     }
 
     /// Tests that registered power ops are dispatched correctly.
@@ -460,6 +478,10 @@ mod tests {
         TEST_SYSTEM_RESUME_CALLED.store(0, Ordering::Relaxed);
         assert_ok!(power_system_resume());
         assert_eq!(TEST_SYSTEM_RESUME_CALLED.load(Ordering::Relaxed), 1);
+
+        TEST_SYSTEM_SUSPEND_CALLED.store(0, Ordering::Relaxed);
+        assert_ok!(power_system_suspend());
+        assert_eq!(TEST_SYSTEM_SUSPEND_CALLED.load(Ordering::Relaxed), 1);
     }
 
     /// Tests registering an empty domain slice with power_management_register_domains.
