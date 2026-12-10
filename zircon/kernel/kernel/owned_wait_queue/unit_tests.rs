@@ -26,7 +26,9 @@ mod tests {
     use core::ffi::c_void;
     use core::sync::atomic::{AtomicBool, Ordering};
     use pin_init::stack_pin_init;
-    use unittest::{assert_eq, assert_err, assert_true, expect_eq, expect_true, unwrap_ok};
+    use unittest::{
+        assert_eq, assert_err, assert_ok, assert_true, expect_eq, expect_true, unwrap_ok,
+    };
     use zx_status::Status;
 
     #[derive(Default)]
@@ -363,8 +365,9 @@ mod tests {
     ///
     /// # Safety
     ///
-    /// The returned `Waiter` must be dropped or joined before `ctx` is destroyed, and
-    /// `cleanup_queues` must contain every queue which the waiter may block in.
+    /// The returned `Waiter` must be dropped or joined before `ctx` is destroyed, `cleanup_queues`
+    /// must contain every queue which the waiter may block in, and `ctx.new_owner` (if `Some`)
+    /// must remain a live, unjoined `Thread` until the returned `Waiter` has been joined.
     unsafe fn spawn_waiter<'a>(
         ctx: &WaiterContext<'_>,
         cleanup_queues: &'a [&'a OwnedWaitQueue],
@@ -678,6 +681,192 @@ mod tests {
         assert_eq!(unwrap_ok!(waiter_a.join()), 0);
         assert_eq!(unwrap_ok!(waiter_b.join()), 0);
         assert_eq!(unwrap_ok!(waiter_c.join()), 0);
+    }
+
+    /// Verifies `wake_and_requeue` when waking the unchanged existing owner of `requeue_target`.
+    #[test]
+    fn wake_and_requeue_waking_existing_requeue_target_owner() {
+        stack_pin_init!(let owq1 = OwnedWaitQueue::init());
+        stack_pin_init!(let owq2 = OwnedWaitQueue::init());
+        let owq1_ref: &OwnedWaitQueue = &owq1;
+        let owq2_ref: &OwnedWaitQueue = &owq2;
+        let queues = [owq1_ref, owq2_ref];
+
+        // Block `waiter_a` in `owq1` (unowned), then block `waiter_c` in `owq2` with `waiter_a` as
+        // `owq2`'s owner (acyclic chain: `waiter_c -> owq2 -> waiter_a -> owq1`).
+        let ctx_a = WaiterContext::new(owq1_ref, None);
+        // SAFETY: `waiter_a` is dropped (or joined) before `ctx_a`, and only blocks in `owq1` or
+        // `owq2`.
+        let waiter_a = unwrap_ok!(unsafe { spawn_waiter(&ctx_a, &queues) });
+        let ctx_c = WaiterContext::new(owq2_ref, Some(waiter_a.thread()));
+        // SAFETY: `waiter_c` is dropped (or joined) before `ctx_c` and `waiter_a`, and only blocks
+        // in `owq1` or `owq2`.
+        let waiter_c = unwrap_ok!(unsafe { spawn_waiter(&ctx_c, &queues) });
+        assert_true!(observe_owner(owq1_ref).is_none());
+        assert_true!(observe_owner(owq2_ref) == Some(waiter_a.thread()));
+
+        // Wake `waiter_a` from `owq1` while proposing `waiter_a` (unchanged) as `owq2`'s owner.
+        // Because `waiter_a` is locked in `wake_threads`, `new_requeue_target_owner_stop_point`
+        // equals `waiter_a`, and `wake_and_requeue_internal` must not unlock its PI chain early.
+        let mut wake_hook = CountHook::default();
+        let mut requeue_hook = CountHook::default();
+        let res = owq1_ref.wake_and_requeue(
+            owq2_ref,
+            // SAFETY: `waiter_a` is a joinable test thread that stays alive until joined below.
+            Some(unsafe { waiter_a.thread().as_ref() }),
+            1,
+            0,
+            &mut wake_hook,
+            &mut requeue_hook,
+            WakeOption::None,
+        );
+        assert_true!(res == WakeThreadsResult { woken: 1, still_waiting: 0, owner: None });
+        assert_eq!(wake_hook.wake_count, 1);
+        assert_true!(wake_hook.last_thread == Some(waiter_a.thread()));
+        assert_eq!(requeue_hook.wake_count, 0);
+
+        let mut hook = CountHook::default();
+        let res = owq2_ref.wake_threads(u32::MAX, &mut hook);
+        assert_true!(res == WakeThreadsResult { woken: 1, still_waiting: 0, owner: None });
+        assert_eq!(hook.wake_count, 1);
+        assert_true!(hook.last_thread == Some(waiter_c.thread()));
+
+        assert_eq!(unwrap_ok!(waiter_c.join()), 0);
+        assert_eq!(unwrap_ok!(waiter_a.join()), 0);
+        assert_true!(observe_owner(owq1_ref).is_none());
+        assert_true!(observe_owner(owq2_ref).is_none());
+        expect_true!(owq1_ref.lock().is_unlocked());
+        expect_true!(owq2_ref.lock().is_unlocked());
+    }
+
+    /// Verifies `assign_owner` when the old owner lies on the new owner's downstream PI chain.
+    #[test]
+    fn assign_owner_overlapping_old_owner_chain() {
+        stack_pin_init!(let owq1 = OwnedWaitQueue::init());
+        stack_pin_init!(let owq2 = OwnedWaitQueue::init());
+        let owq1_ref: &OwnedWaitQueue = &owq1;
+        let owq2_ref: &OwnedWaitQueue = &owq2;
+        let queues = [owq1_ref, owq2_ref];
+        // SAFETY: Called from a running kernel thread.
+        let current = unsafe { ThreadPtr::current() };
+
+        // Block `waiter_a` in `owq1` and `waiter_b` in `owq2`, both owned by `current`.
+        let ctx_a = WaiterContext::new(owq1_ref, Some(current));
+        // SAFETY: `waiter_a` is dropped (or joined) before `ctx_a`, `current` outlives it, and it
+        // only blocks in `owq1`.
+        let waiter_a = unwrap_ok!(unsafe { spawn_waiter(&ctx_a, &queues) });
+        let ctx_b = WaiterContext::new(owq2_ref, Some(current));
+        // SAFETY: `waiter_b` is dropped (or joined) before `ctx_b`, `current` outlives it, and it
+        // only blocks in `owq2`.
+        let waiter_b = unwrap_ok!(unsafe { spawn_waiter(&ctx_b, &queues) });
+        assert_true!(observe_owner(owq1_ref) == Some(current));
+        assert_true!(observe_owner(owq2_ref) == Some(current));
+
+        // Reassign `owq1`'s owner from `current` to `waiter_b`, forming the acyclic chain
+        // `waiter_a -> owq1 -> waiter_b -> owq2 -> current`. Because `current` is already locked
+        // as part of `waiter_b`'s PI chain, `details.stop_point` equals `current`.
+        // SAFETY: `waiter_b` is a joinable test thread that stays alive until joined below.
+        assert_ok!(owq1_ref.assign_owner(Some(unsafe { waiter_b.thread().as_ref() })));
+        assert_true!(observe_owner(owq1_ref) == Some(waiter_b.thread()));
+        assert_true!(observe_owner(owq2_ref) == Some(current));
+
+        let res = owq1_ref.wake_threads(u32::MAX, &mut DefaultWakeHooks);
+        assert_true!(res == WakeThreadsResult { woken: 1, still_waiting: 0, owner: None });
+        let res = owq2_ref.wake_threads(u32::MAX, &mut DefaultWakeHooks);
+        assert_true!(res == WakeThreadsResult { woken: 1, still_waiting: 0, owner: None });
+
+        assert_eq!(unwrap_ok!(waiter_a.join()), 0);
+        assert_eq!(unwrap_ok!(waiter_b.join()), 0);
+        assert_true!(observe_owner(owq1_ref).is_none());
+        assert_true!(observe_owner(owq2_ref).is_none());
+        expect_true!(owq1_ref.lock().is_unlocked());
+        expect_true!(owq2_ref.lock().is_unlocked());
+    }
+
+    /// Verifies `cancel_baao_operation_locked` when the old owner is on the new owner's PI chain.
+    #[test]
+    fn cancel_baao_overlapping_old_owner_chain() {
+        stack_pin_init!(let owq1 = OwnedWaitQueue::init());
+        stack_pin_init!(let owq2 = OwnedWaitQueue::init());
+        stack_pin_init!(let owq3 = OwnedWaitQueue::init());
+        let owq1_ref: &OwnedWaitQueue = &owq1;
+        let owq2_ref: &OwnedWaitQueue = &owq2;
+        let owq3_ref: &OwnedWaitQueue = &owq3;
+        let queues = [owq1_ref, owq2_ref, owq3_ref];
+        // SAFETY: Called from a running kernel thread.
+        let current_ptr = unsafe { ThreadPtr::current() };
+
+        // Keep `waiter_old` blocked in `owq3` so it stays alive as an owner distinct from
+        // `current`, then make `waiter_old` the owner of both `owq1` and `owq2`.
+        let ctx_old = WaiterContext::new(owq3_ref, None);
+        // SAFETY: `waiter_old` is dropped (or joined) before `ctx_old`, and only blocks in `owq3`.
+        let waiter_old = unwrap_ok!(unsafe { spawn_waiter(&ctx_old, &queues) });
+        let ctx_a = WaiterContext::new(owq1_ref, Some(waiter_old.thread()));
+        // SAFETY: `waiter_a` is dropped (or joined) before `ctx_a` and `waiter_old`, and only
+        // blocks in `owq1`.
+        let waiter_a = unwrap_ok!(unsafe { spawn_waiter(&ctx_a, &queues) });
+        let ctx_new = WaiterContext::new(owq2_ref, Some(waiter_old.thread()));
+        // SAFETY: `waiter_new` is dropped (or joined) before `ctx_new` and `waiter_old`, and only
+        // blocks in `owq2`.
+        let waiter_new = unwrap_ok!(unsafe { spawn_waiter(&ctx_new, &queues) });
+        assert_true!(observe_owner(owq1_ref) == Some(waiter_old.thread()));
+        assert_true!(observe_owner(owq2_ref) == Some(waiter_old.thread()));
+        assert_true!(observe_owner(owq3_ref).is_none());
+
+        let waiter_new_ptr = waiter_new.thread();
+        let mut details_owner = None;
+        ChainLockTransaction::until_done(
+            IRQ_SAVE_OPTION,
+            clt_tag!("owq_rust_test_cancel_baao_overlap"),
+            |token| -> TransactionResult<()> {
+                // SAFETY: `current_ptr` is the currently executing thread.
+                let current = unsafe { current_ptr.as_ref() };
+                // SAFETY: `waiter_new_ptr` stays alive until joined below.
+                let waiter_new_ref = unsafe { waiter_new_ptr.as_ref() };
+                // SAFETY: The transaction holds no locks, `current` is the current thread, and
+                // `waiter_new_ref` is live. `waiter_new_ref`'s PI chain (`waiter_new -> owq2 ->
+                // waiter_old -> owq3`) includes `owq1`'s existing owner `waiter_old`, so
+                // `details.stop_point` equals `waiter_old`.
+                let Some((details, owq1_guard, current_guard)) = (unsafe {
+                    owq1_ref.lock_for_baao_operation_or_backoff(
+                        current,
+                        Some(waiter_new_ref),
+                        token,
+                    )
+                }) else {
+                    return Action::Backoff.into();
+                };
+                details_owner = details.new_owner();
+                ChainLockTransaction::finalize(token);
+                // SAFETY: `details`, `owq1_guard`, and `current_guard` were produced by
+                // `lock_for_baao_operation_or_backoff` above and the transaction is finalized.
+                unsafe {
+                    OwnedWaitQueue::cancel_baao_operation_locked(
+                        owq1_guard,
+                        current_guard,
+                        &details,
+                        token,
+                    );
+                }
+                DONE.into()
+            },
+        );
+        assert_true!(details_owner == Some(waiter_new_ptr));
+        assert_true!(observe_owner(owq1_ref) == Some(waiter_old.thread()));
+        expect_true!(owq1_ref.lock().is_unlocked());
+        expect_true!(owq2_ref.lock().is_unlocked());
+        expect_true!(owq3_ref.lock().is_unlocked());
+
+        for owq in queues {
+            let res = owq.wake_threads(u32::MAX, &mut DefaultWakeHooks);
+            assert_eq!(res.woken, 1);
+        }
+        assert_eq!(unwrap_ok!(waiter_a.join()), 0);
+        assert_eq!(unwrap_ok!(waiter_new.join()), 0);
+        assert_eq!(unwrap_ok!(waiter_old.join()), 0);
+        for owq in queues {
+            assert_true!(observe_owner(owq).is_none());
+        }
     }
 
     /// Verifies `cancel_baao_operation_locked` and waking waiters via locked wake operations.

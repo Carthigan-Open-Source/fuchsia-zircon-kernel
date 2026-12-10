@@ -16,7 +16,7 @@
 class FutexId {
  public:
   explicit constexpr FutexId(uintptr_t id) : id_(id) {}
-  uintptr_t get() const { return id_; }
+  constexpr uintptr_t get() const { return id_; }
 
   static inline constexpr FutexId Null() {
     // Since user address spaces always start above 0, 0 is never a legal

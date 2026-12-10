@@ -1791,63 +1791,52 @@ impl OwnedWaitQueue {
             unsafe { raw_lock(t) }.release(clt_token);
         }
 
-        // Step #4, if we have a new owner for the requeue target, assign it now and
-        // drop the locking chain starting from the new owner.  Otherwise, if our
-        // owner didn't change, we still need to drop the locking chain starting from
-        // the old owner (we had been holding it in order to propagate the PI
-        // consequences of adding the newly requeued threads).
+        // Step #4, if we have a new owner for the requeue target, assign it now (if
+        // it changed) and drop the locking chain starting from the requeue-target
+        // owner (which we had been holding in order to assign it or to propagate the
+        // PI consequences of adding the newly requeued threads).
         if requeue_owner_changed {
             debug_assert!(requeue_target_guard.proof().owner_thread().is_none());
-            if let Some(new_requeue_target_owner) = *details.new_requeue_target_owner {
-                // SAFETY: The new requeue owner's chain is locked, so it is live.
-                let new_owner: &Thread = unsafe { new_requeue_target_owner.as_ref() };
-                // If there is no one waiting in the requeue target, then it is not
-                // allowed to have an owner.
-                if !requeue_target_guard.proof().is_empty() {
-                    new_owner.lock().assert_held(clt_token);
-                    // SAFETY: The new requeue owner's chain is locked (per the caller).
-                    unsafe {
-                        requeue_target_guard.proof().assign_owner_internal(
-                            Some(new_owner),
-                            clt_token,
-                            preempt_disabled_token,
-                        );
-                    }
-                }
-
-                // Only unlock the new requeue-target owner chain if the new owner != the
-                // chain's unlock stopping point.  This can happen when the new requeue
-                // target owner specified is a thread which already exists in the
-                // wake-queue.  These threads (and the wake queue itself) are already
-                // locked, and the locks will be dropped during the final wake operation
-                // (below).
-                if thread_stop_point(Some(new_requeue_target_owner))
-                    != *details.new_requeue_target_owner_stop_point
-                {
-                    new_owner.lock().assert_acquired(clt_token);
-                    // SAFETY: The new requeue owner's chain is locked up to its stop point.
-                    unsafe {
-                        Self::unlock_pi_chain_common(
-                            new_owner,
-                            *details.new_requeue_target_owner_stop_point,
-                            clt_token,
-                        );
-                    }
+        } else {
+            debug_assert!(
+                requeue_target_guard.proof().owner_thread() == *details.new_requeue_target_owner
+            );
+        }
+        if let Some(new_requeue_target_owner) = *details.new_requeue_target_owner {
+            // SAFETY: The requeue owner's lock is held (either in its own PI chain or in
+            // `wake_threads`), so it is live.
+            let new_owner: &Thread = unsafe { new_requeue_target_owner.as_ref() };
+            // If there is no one waiting in the requeue target, then it is not
+            // allowed to have an owner.
+            if requeue_owner_changed && !requeue_target_guard.proof().is_empty() {
+                new_owner.lock().assert_held(clt_token);
+                // SAFETY: The new requeue owner's chain is locked (per the caller).
+                unsafe {
+                    requeue_target_guard.proof().assign_owner_internal(
+                        Some(new_owner),
+                        clt_token,
+                        preempt_disabled_token,
+                    );
                 }
             }
-        } else if let Some(owner) = requeue_target_guard.proof().owner_thread() {
-            // The owner did not change, so it is the (validated) new requeue target owner.
-            debug_assert!(Some(owner) == *details.new_requeue_target_owner);
-            // SAFETY: The requeue owner's chain is locked, so it is live.
-            let new_owner: &Thread = unsafe { owner.as_ref() };
-            new_owner.lock().assert_acquired(clt_token);
-            // SAFETY: The requeue owner's chain is locked up to its stop point.
-            unsafe {
-                Self::unlock_pi_chain_common(
-                    new_owner,
-                    *details.new_requeue_target_owner_stop_point,
-                    clt_token,
-                );
+
+            // Only unlock the requeue-target owner chain if the owner != the
+            // chain's unlock stopping point.  This can happen when the requeue
+            // target owner is a thread which already exists in the wake-queue.
+            // These threads (and the wake queue itself) are already locked, and
+            // the locks will be dropped during the final wake operation (below).
+            if thread_stop_point(Some(new_requeue_target_owner))
+                != *details.new_requeue_target_owner_stop_point
+            {
+                new_owner.lock().assert_acquired(clt_token);
+                // SAFETY: The requeue owner's chain is locked up to its stop point.
+                unsafe {
+                    Self::unlock_pi_chain_common(
+                        new_owner,
+                        *details.new_requeue_target_owner_stop_point,
+                        clt_token,
+                    );
+                }
             }
         }
 

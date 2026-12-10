@@ -647,10 +647,10 @@ impl ChainLockProof<'_, OwnedWaitQueue> {
         // Go ahead and perform the assignment.  Start by removing any current
         // owner we have, dropping the locks along that path immediately after we
         // are done.
-        if let Some(old_owner) = self.owner_thread() {
+        if let Some(old_owner_ptr) = self.owner_thread() {
             // SAFETY: The owner of a queue is a live thread which cannot change while this
             // queue's lock is held.
-            let old_owner: &Thread = unsafe { old_owner.as_ref() };
+            let old_owner: &Thread = unsafe { old_owner_ptr.as_ref() };
             old_owner.lock().assert_held(clt_token);
             // SAFETY: `old_owner` is this queue's current owner, and the PI chain starting from
             // it was locked (up to `details.stop_point`) by `lock_for_owner_replacement`.
@@ -663,10 +663,18 @@ impl ChainLockProof<'_, OwnedWaitQueue> {
                     preempt_disabled_token,
                 );
             }
-            // SAFETY: The chain starting from `old_owner` is still locked up to
-            // `details.stop_point`, and no proofs or guards for its nodes are live.
-            unsafe {
-                OwnedWaitQueue::unlock_pi_chain_common(old_owner, details.stop_point, clt_token);
+            // Do not unlock the old owner chain if `old_owner` itself is the stop point (it lies
+            // on `new_owner`'s locked PI chain and will be unlocked along with `new_owner` below).
+            if thread_stop_point(Some(old_owner_ptr)) != details.stop_point {
+                // SAFETY: The chain starting from `old_owner` is still locked up to
+                // `details.stop_point`, and no proofs or guards for its nodes are live.
+                unsafe {
+                    OwnedWaitQueue::unlock_pi_chain_common(
+                        old_owner,
+                        details.stop_point,
+                        clt_token,
+                    );
+                }
             }
         }
 
@@ -1356,7 +1364,6 @@ impl OwnedWaitQueue {
         clt_token: &ChainLockTransactionToken,
     ) {
         assert_transaction_active(clt_token);
-        let current_thread_ptr = Some(ThreadPtr::from(current_thread_guard.owner()));
 
         // If there is a current owner, handle unlocking the current owner chain.
         // There are a few special cases to consider here.
@@ -1364,23 +1371,23 @@ impl OwnedWaitQueue {
         // 1) We don't need to unlock starting from here if the owner wasn't going to
         //    change.  If the existing owner == the proposed new owner, we are going
         //    to unconditionally unlock the new owner chain anyway.
-        // 2) If the new owner is the same as the current thread (trying to block)
-        //    thread, then the owner must have changed (the blocking thread cannot be the
-        //    owning thread), but we don't want to drop the locks yet.  There cannot
-        //    be anything downstream of the current thread (it is currently running),
-        //    and we are going to unconditionally drop the current thread's lock on
-        //    our way out of this method.
-        // 3) If we are going to unlock starting from the existing owner's chain, we
-        //    need to remember to stop at the stop-point provided by our details.  It
-        //    is possible that our old owner, and a proposed new owner, have chains
-        //    that intersect down-the-line, and we don't want to try to double release
-        //    any of the locks held on the shared path between the two.
+        // 2) If the old owner is the current thread (trying to block), or lies on
+        //    the proposed new owner's locked PI chain, `details.stop_point` equals
+        //    the old owner (`lock_for_owner_replacement` sets `stop_point` to the
+        //    blocking thread when `old_owner == blocking_thread`, and to the first
+        //    already-locked node otherwise). In either case there is nothing unique
+        //    to unlock here: the current thread's lock and the new owner's chain are
+        //    dropped below.
+        // 3) Otherwise, when unlocking starting from the existing owner's chain, we
+        //    need to stop at `details.stop_point` in case the old owner and proposed
+        //    new owner chains intersect downstream, so we don't double-release any
+        //    locks held on the shared suffix.
         //
         let owner = guard.proof().owner_thread();
         let owner_changed = owner != details.new_owner;
-        if let Some(owner) =
-            owner.filter(|owner| owner_changed && (current_thread_ptr != Some(*owner)))
-        {
+        if let Some(owner) = owner.filter(|owner| {
+            owner_changed && (thread_stop_point(Some(*owner)) != details.stop_point)
+        }) {
             // SAFETY: The owner's chain is locked, so it is live.
             let owner: &Thread = unsafe { owner.as_ref() };
             owner.lock().assert_acquired(clt_token);

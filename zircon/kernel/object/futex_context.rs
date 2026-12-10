@@ -180,7 +180,9 @@ impl ThreadDispatcher {
     ///
     /// There is no good (cost free) way to statically express that this thread belongs to a
     /// specific process/futex-context, and therefore that the thread's futex-context lock can be
-    /// used to guard this futex ID, so no [`LockToken`] is required here.
+    /// used to guard this futex ID, so no [`LockToken`] is required here. The underlying field
+    /// uses relaxed atomics so concurrent reads under another futex's state lock or alongside a
+    /// timeout/kill/suspend clear are not C++ data races.
     ///
     /// # Safety
     ///
@@ -1139,12 +1141,15 @@ impl FutexContext {
                 //    threads from the Futex's OWQ before this thread manages to become
                 //    blocked.
                 new_owner_observation.release();
-                futex_state_guard.as_mut().release();
 
-                // Record the futex ID of the thread we are about to block on.
-                // SAFETY: `current_thread` is the running thread and its ChainLock and the wait
-                // queue's ChainLock are held.
+                // Record the futex ID of the thread we are about to block on before dropping
+                // `futex_state_guard`, so concurrent `futex_wait` and `futex_requeue` owner checks
+                // that acquire this futex's state lock are guaranteed to observe it.
+                // SAFETY: `current_thread` is the running thread, and its ChainLock, the wait
+                // queue's ChainLock, and `futex_state_guard` are held.
                 unsafe { current_thread.set_blocking_futex_id(futex_id.get()) };
+
+                futex_state_guard.as_mut().release();
 
                 // Mark that we are now blocked-by-futex.
                 let _by = AutoBlocked::new(Blocked::FUTEX);

@@ -9,6 +9,7 @@
 
 #include <arch.h>
 #include <lib/object-constants.h>
+#include <lib/relaxed_atomic.h>
 #include <sys/types.h>
 #include <zircon/compiler.h>
 #include <zircon/syscalls/debug.h>
@@ -22,7 +23,6 @@
 #include <fbl/ref_ptr.h>
 #include <kernel/ffi.h>
 #include <kernel/thread.h>
-#include <ktl/atomic.h>
 #include <ktl/string_view.h>
 #include <object/dispatcher.h>
 #include <object/futex_context.h>
@@ -213,11 +213,15 @@ class ThreadDispatcher final : public Dispatcher, public fbl::Recyclable<ThreadD
 
   // Accessors for `blocking_futex_id_`, the ID of the futex this thread is currently waiting on.
   // These are guarded by FutexContext's own locking protocol, which cannot be expressed with
-  // static thread-safety annotations (see the comment on `blocking_futex_id_`).
+  // static thread-safety annotations (see the comment on `blocking_futex_id_`). Relaxed atomics
+  // avoid data races when another thread inspects a proposed owner under a different futex's
+  // `FutexState` lock or concurrently with a timeout/kill/suspend clear; happens-before ordering
+  // for operations on the same futex is established by that futex's `FutexState` lock and
+  // `OwnedWaitQueue` chain locks.
   //
   // Only intended for use by FutexContext; see the WARNING above.
-  FutexId blocking_futex_id() const { return blocking_futex_id_; }
-  void set_blocking_futex_id(FutexId id) { blocking_futex_id_ = id; }
+  FutexId blocking_futex_id() const { return FutexId(blocking_futex_id_.load()); }
+  void set_blocking_futex_id(FutexId id) { blocking_futex_id_.store(id.get()); }
 
   // Exposes this thread's dispatcher lock so that FutexContext can acquire it (as a "null-able"
   // guard on a potential futex owner) through FFI shims. The lock itself is supplied by the Rust
@@ -267,12 +271,12 @@ class ThreadDispatcher final : public Dispatcher, public fbl::Recyclable<ThreadD
   // The ID of the futex we are currently waiting on, or 0 if we are not
   // waiting on any futex at the moment.
   //
-  // TODO(johngro): figure out some way to apply clang static thread analysis
-  // to this.  Right now, there is no good (cost free) way for the compiler to
-  // figure out that this thread belongs to a specific process/futex-context,
-  // and therefor the thread's futex-context lock can be used to guard this
-  // futex ID.
-  FutexId blocking_futex_id_{FutexId::Null()};
+  // Guarded by FutexContext's locking protocol: writes for a normal wait/wake
+  // cycle occur under the owning futex's `FutexState` lock (or while holding
+  // the `OwnedWaitQueue` chain lock), while timeout/kill/suspend clears and
+  // cross-futex owner checks may access this concurrently without holding that
+  // lock. Relaxed atomics avoid C++ data races across those paths.
+  RelaxedAtomic<uintptr_t> blocking_futex_id_{FutexId::Null().get()};
 
   // Stores the Rust ThreadDispatcherState instance. It currently holds the canary, parent
   // process reference, state machine, runtime stats, blocked reason, exceptionate, exception
