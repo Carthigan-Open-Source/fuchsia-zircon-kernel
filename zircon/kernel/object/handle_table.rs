@@ -53,16 +53,6 @@ fn map_value_to_handle(value: zx_handle_t, mixer: u32) -> Option<NonNull<Handle>
     Handle::from_u32(handle_id)
 }
 
-/// Drops a [`RefPtr<Dispatcher>`] out-of-line on cold handle-lookup error paths.
-///
-/// Passing `disp` by value keeps it in a register instead of forcing a stack slot on the hot
-/// lookup path.
-#[cold]
-#[inline(never)]
-fn drop_dispatcher(disp: RefPtr<Dispatcher>) {
-    drop(disp);
-}
-
 /// `HandleCursor` is used to reduce lock duration while iterating over a handle table.
 ///
 /// It allows iteration over the handle table to be broken up into multiple critical sections while
@@ -632,34 +622,37 @@ impl HandleTable {
     /// WRONG_TYPE is returned before ACCESS_DENIED, because if the
     /// wrong handle was passed, evaluating its rights does not have
     /// much meaning and also this aids in debugging.
+    ///
+    /// The type and rights checks are performed on the borrowed dispatcher while the lock is
+    /// held, and the `RefPtr` is only cloned once both succeed, so error paths never touch the
+    /// dispatcher's reference count.
     pub fn get_dispatcher_and_rights_opt<T: DispatcherOps + HasRefCount + Recyclable>(
         &self,
         caller: Option<&ProcessDispatcher>,
         handle_value: zx_handle_t,
         desired_rights: Option<zx_rights_t>,
     ) -> Result<(RefPtr<T>, zx_rights_t), Status> {
-        let (generic_disp, rights, has_desired_rights) = {
+        let (generic_disp, rights) = {
             // Scope utilized to reduce lock duration.
             ksync::lock!(let guard = self.read_lock());
             let handle_ref = self
                 .get_handle_locked_internal(caller, handle_value, guard.token())
                 .ok_or(Status::BAD_HANDLE)?;
-            let has_desired_rights = desired_rights.is_none_or(|r| handle_ref.has_rights(r));
-            (handle_ref.dispatcher(), handle_ref.rights(), has_desired_rights)
+
+            // Wrong type takes precedence over access denied.
+            if !handle_ref.dispatcher_ref().is::<T>() {
+                return Err(Status::WRONG_TYPE);
+            }
+
+            if !desired_rights.is_none_or(|r| handle_ref.has_rights(r)) {
+                return Err(Status::ACCESS_DENIED);
+            }
+
+            (handle_ref.dispatcher(), handle_ref.rights())
         };
 
-        // Wrong type takes precedence over access denied.
-        if !generic_disp.is::<T>() {
-            drop_dispatcher(generic_disp);
-            return Err(Status::WRONG_TYPE);
-        }
-
-        if !has_desired_rights {
-            drop_dispatcher(generic_disp);
-            return Err(Status::ACCESS_DENIED);
-        }
-
-        // SAFETY: By `DispatcherOps`'s safety contract and `generic_disp.is::<T>()`, `T` is a
+        // SAFETY: By `DispatcherOps`'s safety contract and the `is::<T>()` check above on this same
+        // dispatcher (`generic_disp` was cloned from `handle_ref` under the lock), `T` is a
         // zero-sized `#[repr(C)]` facade layout-compatible with `Dispatcher` that describes this
         // dispatcher (`Dispatcher` itself when `T::TYPE` is `None`, or a facade matching its object
         // type).
