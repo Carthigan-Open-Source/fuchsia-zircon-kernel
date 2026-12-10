@@ -304,6 +304,15 @@ unsafe fn racy_zero(page_dst: *mut u8, len: usize) {
     }
 }
 
+/// What `VmObjectPaged::commit_range_internal` does with the range.
+#[derive(Clone, Copy)]
+enum CommitMode {
+    /// Commit the range.
+    Commit,
+    /// Commit and pin the range, and if `write`, also mark it dirty.
+    Pin { write: bool },
+}
+
 /// Tag for a paged VMO's intrusive reference list (`VmObjectPaged::reference_list`),
 /// binary-compatible with C++ `VmObjectPaged::ReferenceList`
 /// (`fbl::DoublyLinkedListCustomTraits<VmObjectPaged*, ReferenceListTraits>`).
@@ -1340,6 +1349,421 @@ impl VmObjectPaged {
         .0
     }
 
+    /// Unified function that implements both `commit_range` and `commit_range_pinned`.
+    #[inline(never)]
+    fn commit_range_internal(
+        &self,
+        mut offset: u64,
+        mut len: u64,
+        mode: CommitMode,
+    ) -> Result<(), Status> {
+        /// How an iteration of `VmObjectPaged::commit_range_internal` that committed under the lock
+        /// continues once the lock is dropped.
+        enum CommitStep {
+            /// Handle `status` and advance over `committed_len`. If pinning, `committed_len` is the
+            /// length pinned from `offset`.
+            Advance { status: Result<(), Status>, committed_len: u64 },
+            /// Dirty this many pinned bytes from `offset` before advancing.
+            Dirty(u64),
+            /// Nothing is left to commit.
+            Done,
+            /// Return this error.
+            Fail(Status),
+        }
+
+        /// Commits `[offset, offset + *len)` of `this` under its lock and, if `mode` is
+        /// `CommitMode::Pin`, pins what it committed, for one iteration of
+        /// `commit_range_internal`. If `mode` is `CommitMode::Commit`, trims `*len` to the size of
+        /// the VMO.
+        ///
+        /// Out of line so that the lock and `deferred` are released through one epilogue, and are
+        /// not on `commit_range_internal`'s stack while it waits on `page_request`.
+        ///
+        /// # Safety
+        ///
+        /// - `offset` and `*len` must be page-aligned.
+        /// - `page_request` must not hold an active request.
+        #[inline(never)]
+        unsafe fn commit_and_pin_step(
+            this: &VmObjectPaged,
+            offset: u64,
+            len: &mut u64,
+            mode: CommitMode,
+            page_request: Pin<&MultiPageRequest>,
+        ) -> CommitStep {
+            let (pin, write) = match mode {
+                CommitMode::Commit => (false, false),
+                CommitMode::Pin { write } => (true, write),
+            };
+            stack_pin_init!(let deferred = this.make_deferred_ops());
+            ksync::lock!(let mut guard = this.lock_ordered());
+            'locked: {
+                let token = guard.as_mut().token_mut();
+                // SAFETY: `token` witnesses `this`'s own VMO lock.
+                let size = unsafe { this.size_locked(token) };
+                let Some(new_len) = ::range_check::trim_range_offset_len(offset, *len, size) else {
+                    core::hint::cold_path();
+                    break 'locked if pin {
+                        CommitStep::Fail(Status::OUT_OF_RANGE)
+                    } else {
+                        CommitStep::Done
+                    };
+                };
+                if new_len != *len {
+                    core::hint::cold_path();
+                    if pin {
+                        break 'locked CommitStep::Fail(Status::OUT_OF_RANGE);
+                    }
+                    *len = new_len;
+                    if *len == 0 {
+                        break 'locked CommitStep::Done;
+                    }
+                }
+
+                let cow_range =
+                    this.get_cow_range(offset, *len).expect("commit range must be in range");
+                // SAFETY: `token` witnesses `this`'s own VMO lock (`this.cow_pages`'s lock) via
+                // `lock_ordered()`, `cow_range` is page-aligned (`offset` and `*len` are per
+                // `# Safety`, and so is `this.cow_range.offset`), `deferred` was constructed for
+                // `this.cow_pages`, `page_request` has no active request per `# Safety`,
+                // `this.cow_pages` is `LifeCycle::Alive` and not a hidden node by
+                // `this.cow_pages`'s safety invariant, and no reference into `this.cow_pages`'s
+                // page list is live across the call nor is this called from a callback of a raw
+                // traversal of that page list (this function acquired `this`'s lock itself).
+                let (mut status, mut committed_len) = unsafe {
+                    this.cow_pages.commit_range_locked(
+                        token,
+                        cow_range,
+                        deferred.as_mut(),
+                        page_request,
+                    )
+                };
+                debug_assert!(committed_len <= *len);
+
+                // If we're required to pin, try to pin the committed range before waiting
+                // on the `page_request`, which has been populated to request pages beyond
+                // the committed range. Even though the `page_request` has already been
+                // initialized, we choose to first completely process the committed range,
+                // which could end up canceling the already initialized page request. This
+                // allows us to keep making forward progress as we will potentially pin a
+                // few pages before trying to fault in further pages, thereby preventing
+                // the already committed (and pinned) pages from being evicted while we
+                // wait with the lock dropped.
+                if pin && committed_len > 0 {
+                    let non_loaned_len;
+                    if this.cow_pages.can_borrow()
+                        && PhysicalPageBorrowingConfig::get().is_loaning_enabled()
+                    {
+                        // We need to replace any loaned pages in the committed range with
+                        // non-loaned pages first, since pinning expects all pages to be
+                        // non-loaned. Replacing loaned pages requires a page request too.
+                        // At any time we'll only be able to wait on a single page request,
+                        // and after the wait the conditions that resulted in the previous
+                        // request might have changed, so we can just cancel and reuse the
+                        // existing `page_request`.
+                        // TODO: consider not canceling this and the other request below.
+                        // The issue with not canceling is that without early wake support,
+                        // i.e. being able to reinitialize an existing initialized request,
+                        // I think this code will not work without canceling.
+                        page_request.cancel_requests();
+                        // `committed_len <= len`, so this is the start of `cow_range`.
+                        let replace_range = VmCowRange::new(cow_range.offset, committed_len);
+                        // SAFETY: `anonymous` is only passed to
+                        // `replace_pages_with_non_loaned_locked` below and not used after it
+                        // returns, and `page_request` is not passed to that call, so it is not
+                        // accessed while `anonymous` is live.
+                        let anonymous = unsafe { page_request.get_anonymous() };
+                        // SAFETY: `token` witnesses `this`'s own VMO lock, which is
+                        // `this.cow_pages`'s lock. No reference or cursor into
+                        // `this.cow_pages`'s page list is live, and `deferred` was
+                        // constructed for `this.cow_pages`.
+                        (status, non_loaned_len) = unsafe {
+                            this.cow_pages.replace_pages_with_non_loaned_locked(
+                                token,
+                                replace_range,
+                                deferred.as_mut(),
+                                anonymous,
+                            )
+                        };
+                        debug_assert!(non_loaned_len <= committed_len);
+                    } else {
+                        // Either the VMO does not support borrowing, or loaning is not
+                        // enabled so we know there are no loaned pages.
+                        non_loaned_len = committed_len;
+                    }
+
+                    // We can safely pin the non-loaned range before waiting on the page
+                    // request.
+                    if non_loaned_len > 0 {
+                        // `non_loaned_len <= committed_len <= len`, so this is the start
+                        // of `cow_range`.
+                        let pin_range = VmCowRange::new(cow_range.offset, non_loaned_len);
+                        // SAFETY: `token` witnesses `this`'s own VMO lock, which is
+                        // `this.cow_pages`'s lock.
+                        if let Err(err) =
+                            unsafe { this.cow_pages.pin_range_locked(token, pin_range) }
+                        {
+                            core::hint::cold_path();
+                            break 'locked CommitStep::Fail(err);
+                        }
+                    }
+                    // At this point we have successfully committed and pinned
+                    // `non_loaned_len`.
+                    let pinned_len = non_loaned_len;
+
+                    // If this is a write and the VMO supports dirty tracking, we also need
+                    // to mark the pinned pages Dirty.
+                    // We pin the pages first before marking them dirty in order to
+                    // guarantee forward progress. Pinning the pages will prevent them from
+                    // getting decommitted while we are waiting on the dirty page request
+                    // without the lock held.
+                    if write && pinned_len > 0 && this.is_dirty_tracked() {
+                        // Prepare the committed range for writing. We need a page request
+                        // for this too, so cancel any existing one and reuse it.
+                        page_request.cancel_requests();
+
+                        // We want to dirty the entire pinned range.
+                        break 'locked CommitStep::Dirty(pinned_len);
+                    }
+                    committed_len = pinned_len;
+                }
+                CommitStep::Advance { status, committed_len }
+            }
+        }
+
+        /// Unpins `[pinned_start_offset, pinned_end_offset)` after `commit_range_internal` failed
+        /// to commit and pin its whole range.
+        #[cold]
+        #[inline(never)]
+        fn unpin_on_commit_failure(
+            this: &VmObjectPaged,
+            pinned_start_offset: u64,
+            pinned_end_offset: u64,
+        ) {
+            let cow_range = this
+                .get_cow_range(pinned_start_offset, pinned_end_offset - pinned_start_offset)
+                .expect("pinned range must fit in cow_range");
+            ksync::lock!(let mut guard = this.lock_ordered());
+            // SAFETY: `guard` holds `this`'s own VMO lock, which is `this.cow_pages`'s lock.
+            unsafe { this.cow_pages.unpin_locked(guard.as_mut().token_mut(), cow_range, None) };
+        }
+
+        /// Marks `this` modified after `commit_range_internal` pinned its whole range for writing.
+        #[inline(never)]
+        fn mark_modified_after_pin(this: &VmObjectPaged) {
+            ksync::lock!(let mut guard = this.lock_ordered());
+            // SAFETY: `guard` holds `this`'s own VMO lock.
+            unsafe { this.mark_modified_locked(guard.as_mut().token_mut()) };
+        }
+
+        /// Marks `[offset, offset + to_dirty_len)` dirty under `this`'s lock for one iteration
+        /// of `commit_range_internal`, and returns the status and the length dirtied from
+        /// `offset`. Out of line so the lock guard is not kept on `commit_range_internal`'s stack
+        /// while it waits on `page_request`.
+        #[inline(never)]
+        fn prepare_for_write_step(
+            this: &VmObjectPaged,
+            offset: u64,
+            to_dirty_len: u64,
+            page_request: Pin<&MultiPageRequest>,
+        ) -> (Result<(), Status>, u64) {
+            ksync::lock!(let guard = this.lock_ordered());
+            let token = guard.token();
+            // The `to_dirty_len` *must* be within range, even though we just grabbed the lock and
+            // a resize could have happened, since the dirtied range is pinned. As such, any resize
+            // could not have removed the in progress dirty range.
+            // SAFETY: `token` witnesses `this`'s own VMO lock.
+            debug_assert!(::range_check::in_range_max(offset, to_dirty_len, unsafe {
+                this.size_locked(token)
+            }));
+            let cow_range =
+                this.get_cow_range(offset, to_dirty_len).expect("dirty range must be in range");
+            // SAFETY: `token` witnesses `this`'s own VMO lock, which is `this.cow_pages`'s lock.
+            match unsafe {
+                this.cow_pages.prepare_for_write_locked(
+                    token,
+                    cow_range,
+                    page_request.get_lazy_dirty_request(),
+                )
+            } {
+                Ok(dirty_len) => {
+                    debug_assert!(dirty_len <= to_dirty_len);
+                    (Ok(()), dirty_len)
+                }
+                Err(err) => {
+                    core::hint::cold_path();
+                    if err == Status::SHOULD_WAIT {
+                        page_request.made_dirty_request();
+                    }
+                    (Err(err), 0)
+                }
+            }
+        }
+
+        self.vmo.assert_canary();
+        ltracef!("offset {:#x}, len {:#x}\n", offset, len);
+
+        if self.can_block_on_page_requests() {
+            lockdep::assert_no_locks_held();
+        }
+
+        let (pin, write) = match mode {
+            CommitMode::Commit => (false, false),
+            CommitMode::Pin { write } => (true, write),
+        };
+
+        // Child slices of VMOs are currently not resizable, nor can they be made
+        // from resizable parents.  If this ever changes, the logic surrounding what
+        // to do if a VMO gets resized during a Commit or Pin operation will need to
+        // be revisited.  Right now, we can just rely on the fact that the initial
+        // vetting/trimming of the offset and length of the operation will never
+        // change if the operation is being executed against a child slice.
+        debug_assert!(!self.is_resizable() || !self.is_slice());
+
+        // Round offset and len to be page aligned. Use a sub-scope to validate that temporary end
+        // calculations cannot be accidentally used later on.
+        {
+            let Some(end) = offset.checked_add(len) else {
+                core::hint::cold_path();
+                return Err(Status::OUT_OF_RANGE);
+            };
+            let end_page = ::page::round_up(end as usize) as u64;
+            if end_page < end {
+                core::hint::cold_path();
+                return Err(Status::OUT_OF_RANGE);
+            }
+            debug_assert!(end_page >= offset);
+            offset = ::page::round_down(offset as usize) as u64;
+            len = end_page - offset;
+        }
+
+        // Although the length, for the non-pin ranges, is allowed to end up outside the VMO range
+        // during the operation, at least initially it must be within range.
+        let size = {
+            ksync::lock!(let guard = self.lock());
+            // SAFETY: `guard` holds `self`'s own VMO lock.
+            unsafe { self.size_locked(guard.token()) }
+        };
+        if !::range_check::in_range_max(offset, len, size) {
+            core::hint::cold_path();
+            return Err(Status::OUT_OF_RANGE);
+        }
+
+        if len == 0 {
+            // If pinning we explicitly forbid zero length pins as we cannot guarantee consistent
+            // semantics. For example pinning a zero length range outside the range of the VMO is an
+            // error, and so pinning a zero length range inside the vmo and then resizing the VMO
+            // smaller than the pin region should also be an error. To enforce this without having
+            // to have new metadata to track zero length pin regions is to just forbid them. Note
+            // that the user entry points for pinning already forbid zero length ranges.
+            if pin {
+                core::hint::cold_path();
+                return Err(Status::INVALID_ARGS);
+            }
+            return Ok(());
+        }
+
+        // Tracks the end of the pinned range to unpin in case of failure. The `offset` might lag
+        // behind the pinned range, as it tracks the range that has been completely processed, which
+        // would also include dirtying the page after pinning in case of a write.
+        // Should any errors occur we need to unpin everything. If we were asked to write, we need
+        // to mark the VMO modified if any pages were committed.
+        let pinned_start_offset = offset;
+        let mut pinned_end_offset = offset;
+
+        // A single exit, so that the cleanup below runs once. `page_request` is declared inside, so
+        // that, as in C++, it is dropped (and any request it holds canceled) before the cleanup
+        // below takes the lock.
+        let result = 'run: {
+            stack_pin_init!(let page_request = MultiPageRequest::new());
+
+            // As we may need to wait on arbitrary page requests we just keep running this as long
+            // as there is a non-zero range to process.
+            let mut to_dirty_len = 0u64;
+            while len > 0 {
+                let (status, committed_len) = if to_dirty_len > 0 {
+                    let (status, dirty_len) =
+                        prepare_for_write_step(self, offset, to_dirty_len, page_request.as_ref());
+                    // Account for the pages that were dirtied during this attempt.
+                    to_dirty_len -= dirty_len;
+                    (status, dirty_len)
+                } else {
+                    // SAFETY: `offset` and `len` are page-aligned: they were rounded above, `len`
+                    // is only trimmed by `commit_and_pin_step` to the page-aligned size of the
+                    // VMO, and both are only advanced by `committed_len`, which is a multiple of
+                    // `page::SIZE` by the `# Safety-usable invariant`s of `commit_range_locked`,
+                    // `replace_pages_with_non_loaned_locked` (which bounds the pinned length) and
+                    // `prepare_for_write_locked`. `page_request` has no active request: it was
+                    // initialized by `MultiPageRequest::new` (by its `# Safety-usable invariant`),
+                    // and every request made by an iteration is gone before the next one. An
+                    // iteration either ended in `Ok(())` (the invariants of the three callees above
+                    // leave `page_request` without an active request), or in `SHOULD_WAIT` followed
+                    // by `wait(true)` returning `Ok(())` (by `MultiPageRequest::wait`'s
+                    // `# Safety-usable invariant`, as `page_request` does not early wake), or
+                    // `CommitStep::Dirty`, which is only returned after `cancel_requests`. Any
+                    // other outcome leaves the loop.
+                    match unsafe {
+                        commit_and_pin_step(self, offset, &mut len, mode, page_request.as_ref())
+                    } {
+                        CommitStep::Advance { status, committed_len } => {
+                            if pin && committed_len > 0 {
+                                // Verify that we are starting the pin after the previously pinned
+                                // range, as we do not want to repeatedly pin the same pages.
+                                assert!(pinned_end_offset == offset);
+                                pinned_end_offset = offset + committed_len;
+                            }
+                            (status, committed_len)
+                        }
+                        CommitStep::Dirty(dirty_len) => {
+                            assert!(pinned_end_offset == offset);
+                            pinned_end_offset = offset + dirty_len;
+                            to_dirty_len = dirty_len;
+                            continue;
+                        }
+                        CommitStep::Done => break,
+                        CommitStep::Fail(err) => {
+                            core::hint::cold_path();
+                            break 'run Err(err);
+                        }
+                    }
+                };
+                match status {
+                    Ok(()) => {}
+                    Err(Status::SHOULD_WAIT) => {
+                        if let Err(err) = page_request.as_ref().wait(true) {
+                            core::hint::cold_path();
+                            if err == Status::TIMED_OUT {
+                                self.dump(0, false);
+                            }
+                            break 'run Err(err);
+                        }
+                    }
+                    Err(err) => {
+                        core::hint::cold_path();
+                        break 'run Err(err);
+                    }
+                }
+                offset += committed_len;
+                len -= committed_len;
+            }
+            Ok(())
+        };
+        // If we were not able to pin the entire range, i.e. len is not 0, we need to unpin
+        // everything. Regardless of any resizes or other things that may have happened any pinned
+        // pages *must* still be within a valid range, and so we know unpin should succeed. The edge
+        // case is if we had failed to pin *any* pages and so our original offset may be outside the
+        // current range of the vmo. Additionally, as pinning a zero length range is invalid, so is
+        // unpinning, and so we must avoid.
+        if pinned_end_offset > pinned_start_offset {
+            if len > 0 {
+                unpin_on_commit_failure(self, pinned_start_offset, pinned_end_offset);
+            } else if write {
+                mark_modified_after_pin(self);
+            }
+        }
+        result
+    }
+
     /// Internal helper for `zero_range` and `zero_range_untracked`.
     fn zero_range_internal(
         &self,
@@ -2316,18 +2740,11 @@ impl VmObjectInterface for VmObjectPaged {
     }
 
     fn commit_range(&self, offset: u64, len: u64) -> Result<(), Status> {
-        // SAFETY: `self.as_raw()` returns a valid `VmObjectPaged` pointer.
-        let status =
-            unsafe { bindings::cpp_vm_object_paged_commit_range(self.as_raw(), offset, len) };
-        Status::ok(status)
+        self.commit_range_internal(offset, len, CommitMode::Commit)
     }
 
     fn commit_range_pinned(&self, offset: u64, len: u64, write: bool) -> Result<(), Status> {
-        // SAFETY: `self.as_raw()` returns a valid `VmObjectPaged` pointer.
-        let status = unsafe {
-            bindings::cpp_vm_object_paged_commit_range_pinned(self.as_raw(), offset, len, write)
-        };
-        Status::ok(status)
+        self.commit_range_internal(offset, len, CommitMode::Pin { write })
     }
 
     #[inline(never)]
@@ -3522,6 +3939,27 @@ unsafe extern "C" fn rust_vm_object_paged_unpin_always_pinned_on_destroy(vmo: &V
     vmo.unpin_always_pinned_on_destroy();
 }
 
+/// Commits and pins `[offset, offset + len)` of `vmo` (`VmObjectPaged::CreateCommon`).
+///
+/// # Safety
+///
+/// `vmo` must point to a live `VmObjectPaged` that the caller holds a reference to, with no locks
+/// held.
+// TODO(https://fxbug.dev/531878642): Remove once `VmObjectPaged::CreateCommon` is ported.
+// SAFETY: Symbol name is globally unique and matches the `extern "C"` declaration in
+// `zircon/kernel/vm/vm_object_paged.cc`.
+#[unsafe(no_mangle)]
+#[cold]
+#[inline(never)]
+unsafe extern "C" fn rust_vm_object_paged_commit_range_pinned(
+    vmo: &VmObjectPaged,
+    offset: u64,
+    len: u64,
+    write: bool,
+) -> Result<(), Status> {
+    vmo.commit_range_pinned(offset, len, write)
+}
+
 /// Writes `vmo`'s attributed memory counts for `[offset_bytes, offset_bytes + len_bytes)` into
 /// `*out` (`VmObjectPaged::GetAttributedMemoryInRange`).
 ///
@@ -3907,7 +4345,7 @@ mod tests {
 
         // Exercise `rust_vm_object_paged_unpin_always_pinned_on_destroy` on both paths: a non-empty
         // `ALWAYS_PINNED` VMO (which unpins its pages on drop) and a zero-sized `ALWAYS_PINNED`
-        // creation whose `CommitRangePinned(0, 0, true)` fails and tears down the newly created
+        // creation whose `commit_range_pinned(0, 0, true)` fails and tears down the newly created
         // VMO via the zero-pinned-pages path.
         let always_pinned = unwrap_ok!(VmObjectPaged::create(
             ALLOC_FLAG_ANY,

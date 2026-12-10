@@ -81,9 +81,6 @@ define_kcounter!(PGREQ_OVERLAP_4, "vm.page_request.overlap_4", Sum);
 define_kcounter!(PGREQ_OVERLAP_5_TO_10, "vm.page_request.overlap_5_to_10", Sum);
 define_kcounter!(PGREQ_OVERLAP_MORE_THAN_10, "vm.page_request.overlap_more_than_10", Sum);
 
-zr::static_assert!(size_of::<MultiPageRequest>() == vm_constants_rs::kMultiPageRequestSize);
-zr::static_assert!(align_of::<MultiPageRequest>() == vm_constants_rs::kMultiPageRequestAlign);
-
 /// Debug information identifying the VMO a page request is for.
 pub type VmoDebugInfo = bindings::VmoDebugInfo;
 
@@ -2085,7 +2082,6 @@ impl PageSource {
 /// PageRequest needs to be allocated eagerly in case it is used, even if the common case is that
 /// it will not be needed.
 #[pin_data(PinnedDrop)]
-#[repr(C)]
 pub struct LazyPageRequest {
     #[pin]
     request: UnsafeCell<MaybeUninit<PageRequest>>,
@@ -2214,7 +2210,6 @@ impl LazyPageRequest {
 /// and callers are expected to use the correct method.
 /// TODO(adanis): Implement an enforcement strategy.
 #[pin_data]
-#[repr(C)]
 pub struct MultiPageRequest {
     /// Declared before `anonymous` so that it is dropped (and cancelled) first.
     #[pin]
@@ -2230,6 +2225,11 @@ pub struct MultiPageRequest {
 impl MultiPageRequest {
     /// Returns an in-place initializer for a `MultiPageRequest` that does not support early
     /// waking.
+    ///
+    /// # Safety-usable invariant
+    ///
+    /// The initialized `MultiPageRequest` does not support early waking, and has no active
+    /// request.
     pub fn new() -> impl PinInit<Self, Infallible> {
         Self::with_early_wake(false)
     }
@@ -2252,6 +2252,15 @@ impl MultiPageRequest {
     }
 
     /// Wait on the currently active page request. The waiting thread is suspendable by default.
+    ///
+    /// # Safety-usable invariant
+    ///
+    /// If `self` does not support early waking (it was initialized by [`Self::new`]) and this
+    /// returns `Ok(())`, then no request is active on `self` on return. (An anonymous request is
+    /// deactivated by `AnonymousPageRequest::allocate` however it returns, and otherwise the
+    /// `read_active` and `dirty_active` flags are cleared before waiting on the lazy request,
+    /// which per `PageRequest::wait`'s `# Safety-usable invariant` is no longer queued on a
+    /// `PageSource` on `Ok`.)
     pub fn wait(self: Pin<&Self>, suspendable: bool) -> Result<(), Status> {
         let this = self.get_ref();
         // SAFETY: `MultiPageRequest` is `!Sync`, so only the owning thread accesses `anonymous`,
@@ -2334,17 +2343,6 @@ impl MultiPageRequest {
         }
         this.read_active.set(false);
         this.dirty_active.set(false);
-    }
-
-    /// Returns a raw pointer to the `MultiPageRequest` for passing to C++.
-    ///
-    /// C++ never reads or writes the storage itself and only passes this pointer back to the
-    /// `rust_multi_page_request_*` shims as `Pin<&MultiPageRequest>`, through which every mutation
-    /// goes via `Cell` / `UnsafeCell`, so a `*mut` derived from a shared reference is never written
-    /// outside interior mutability. Callers must not use the returned raw pointer to move the
-    /// object in memory.
-    pub fn as_raw(self: Pin<&Self>) -> *mut bindings::MultiPageRequest {
-        (self.get_ref() as *const Self).cast_mut().cast()
     }
 
     /// Returns whether the inner `PageRequest` currently holds a `RefPtr<PageSource>`.
@@ -2451,82 +2449,6 @@ pub extern "C" fn rust_page_source_get_provider_koid(
         }
         None => false,
     }
-}
-
-/// FFI for `LazyPageRequest::get`.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_lazy_page_request_get(req: Pin<&LazyPageRequest>) -> Pin<&PageRequest> {
-    req.get()
-}
-
-/// Constructs a `MultiPageRequest` in place.
-///
-/// # Safety
-///
-/// `req` must point to uninitialized, suitably sized and aligned storage that will not move.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_multi_page_request_init(
-    req: *mut MultiPageRequest,
-    early_wake: bool,
-) {
-    // SAFETY: The caller guarantees `req` is valid storage that will not move. The initializer is
-    // infallible.
-    let Ok(()) = unsafe { MultiPageRequest::with_early_wake(early_wake).__pinned_init(req) };
-}
-
-/// Destroys a `MultiPageRequest` in place.
-///
-/// # Safety
-///
-/// `req` must point to a live `MultiPageRequest` that is not used again.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_multi_page_request_destroy(req: *mut MultiPageRequest) {
-    // SAFETY: The caller guarantees `req` is live and not used again.
-    unsafe { core::ptr::drop_in_place(req) };
-}
-
-/// FFI for `MultiPageRequest::wait`.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_multi_page_request_wait(
-    req: Pin<&MultiPageRequest>,
-    suspendable: bool,
-) -> zx_status_t {
-    Status::result_into_raw(req.wait(suspendable))
-}
-
-/// FFI for `MultiPageRequest::get_anonymous`.
-///
-/// # Safety
-///
-/// The returned pointer must not be used after `req` is next passed to any
-/// `rust_multi_page_request_*` function (see `MultiPageRequest::get_anonymous`).
-#[unsafe(no_mangle)]
-#[allow(clippy::mut_from_ref)]
-pub unsafe extern "C" fn rust_multi_page_request_get_anonymous(
-    req: Pin<&MultiPageRequest>,
-) -> &mut AnonymousPageRequest {
-    // SAFETY: The caller upholds the contract of `MultiPageRequest::get_anonymous`.
-    unsafe { req.get_anonymous() }
-}
-
-/// FFI for `MultiPageRequest::get_lazy_dirty_request`.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_multi_page_request_get_lazy_dirty_request(
-    req: Pin<&MultiPageRequest>,
-) -> Pin<&LazyPageRequest> {
-    req.get_lazy_dirty_request()
-}
-
-/// FFI for `MultiPageRequest::made_dirty_request`.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_multi_page_request_made_dirty_request(req: Pin<&MultiPageRequest>) {
-    req.made_dirty_request();
-}
-
-/// FFI for `MultiPageRequest::cancel_requests`.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_multi_page_request_cancel_requests(req: Pin<&MultiPageRequest>) {
-    req.cancel_requests();
 }
 
 /// Kernel console `vm_page_source` command implementation.

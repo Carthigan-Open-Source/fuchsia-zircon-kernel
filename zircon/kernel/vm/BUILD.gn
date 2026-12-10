@@ -85,7 +85,6 @@ kernel_bindgen_crate("vm-constants-rs") {
   var_allowlist = [
     "kRefCountedAdoptionValidator",
     "kVmCowPagesState.*",
-    "kMultiPageRequest.*",
     "kVmPageList.*",
     "kPmmNodeIndexZeroBits",
     "kVmMappingProtectionRanges.*",
@@ -395,21 +394,14 @@ kernel_bindgen_crate("page-source-bindings") {
   edition = "2024"
   notice_year = 2026
   type_allowlist = [
-    "MultiPageRequest",
     "PageSource",
     "PageSourceProperties",
     "VmoDebugInfo",
     "page_request_type",
   ]
-  opaque_types = [
-    "MultiPageRequest",
-    "PageSource",
-  ]
+  opaque_types = [ "PageSource" ]
   rustified_enum = [ "page_request_type" ]
-  function_blocklist = [
-    "MultiPageRequest_.*",
-    "PageSource_.*",
-  ]
+  function_blocklist = [ "PageSource_.*" ]
   additional_bindgen_flags = [ "--no-recursive-allowlist" ]
   raw_lines = [ "#![no_std]" ]
   expect_lints = [ "non_camel_case_types" ]
@@ -551,8 +543,6 @@ kernel_bindgen_crate("vm-object-paged-bindings") {
 
   notice_year = 2026
   function_allowlist = [
-    "cpp_vm_object_paged_commit_range",
-    "cpp_vm_object_paged_commit_range_pinned",
     "cpp_vm_object_paged_create",
     "cpp_vm_object_paged_create_child_reference",
     "cpp_vm_object_paged_create_child_slice",

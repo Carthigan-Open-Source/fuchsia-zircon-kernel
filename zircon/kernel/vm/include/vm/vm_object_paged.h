@@ -130,12 +130,6 @@ class VmObjectPaged final : private VmObject {
   bool is_resizable() const { return (options_ & kResizable); }
   // Returns true if the VMO was created via CreatePagerVmo().
   bool is_user_pager_backed() const { return cow_pages_->is_root_source_user_pager_backed(); }
-  // Returns true if the VMO's pages require dirty bit tracking.
-  bool is_dirty_tracked() const { return cow_pages_->is_dirty_tracked(); }
-
-  // Marks the VMO as modified if the VMO tracks modified state (only supported for pager-backed
-  // VMOs).
-  void mark_modified_locked() TA_REQ(lock()) { cow_pages_locked()->mark_modified_locked(); }
   ChildType child_type() const {
     // Slices are implemented as references internally so for the purposes of reporting the
     // expected type back to the user the slice check must be done before the plain reference check.
@@ -180,20 +174,6 @@ class VmObjectPaged final : private VmObject {
     // pages, so we need to check for all types of children, both children represented in the CoW
     // tree, and also the reference list.
     return reference_list_.is_empty() && cow_pages_locked()->has_no_children_locked();
-  }
-
-  // find physical pages to back the range of the object
-  // May block on user pager requests and must be called without locks held.
-  zx_status_t CommitRange(uint64_t offset, uint64_t len) {
-    return CommitRangeInternal(offset, len, /*pin=*/false, /*write=*/false);
-  }
-
-  // find physical pages to back the range of the object and pin them.
-  // |len| must be non-zero. |write| indicates whether the range is being pinned for a write or a
-  // read.
-  // May block on user pager requests and must be called without locks held.
-  zx_status_t CommitRangePinned(uint64_t offset, uint64_t len, bool write) {
-    return CommitRangeInternal(offset, len, /*pin=*/true, write);
   }
 
   void Dump(uint depth, bool verbose) const {
@@ -257,9 +237,6 @@ class VmObjectPaged final : private VmObject {
   zx_status_t CreateChildReferenceCommon(uint32_t options, VmCowRange range, bool allow_uncached,
                                          bool copy_name, bool* first_child,
                                          fbl::RefPtr<VmObject>* child_vmo);
-
-  // Unified function that implements both CommitRange and CommitRangePinned
-  zx_status_t CommitRangeInternal(uint64_t offset, uint64_t len, bool pin, bool write);
 
   // Internal implementations that assume lock is already held.
   void DumpLocked(uint depth, bool verbose) const TA_REQ(lock());

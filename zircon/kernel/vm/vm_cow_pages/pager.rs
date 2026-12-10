@@ -129,6 +129,13 @@ impl VmCowPages {
     /// # Safety
     ///
     /// The caller must ensure `token` witnesses ownership of `self`'s own `VmCowPages` lock.
+    ///
+    /// # Safety-usable invariant
+    ///
+    /// On `Ok(dirty_len)`, `dirty_len` is a multiple of `page::SIZE` and `<= range.len`, and no
+    /// request was queued on `page_request`: a DIRTY request is only queued when this returns an
+    /// `Err`.
+    #[inline(never)]
     pub unsafe fn prepare_for_write_locked(
         &self,
         token: &LockToken<'_, VmCowPagesLockClass>,

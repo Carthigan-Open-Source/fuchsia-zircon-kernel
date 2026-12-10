@@ -30,11 +30,6 @@ VmObjectPaged* cpp_vm_object_paged_create_external(PageSource* src, uint32_t opt
 VmObjectPaged* cpp_vm_object_paged_create_from_wired_pages(const void* data, size_t size,
                                                            bool exclusive, zx_status_t* out_status);
 
-FFI_ALWAYS_INLINE zx_status_t cpp_vm_object_paged_commit_range(VmObjectPaged* vmo, uint64_t offset,
-                                                               uint64_t len);
-FFI_ALWAYS_INLINE zx_status_t cpp_vm_object_paged_commit_range_pinned(VmObjectPaged* vmo,
-                                                                      uint64_t offset, uint64_t len,
-                                                                      bool write);
 void cpp_vm_object_paged_dump(const VmObjectPaged* vmo, uint32_t depth, bool verbose);
 FFI_ALWAYS_INLINE VmObject* cpp_vm_object_paged_create_clone(
     VmObjectPaged* vmo, Resizability resizable, SnapshotType snapshot_type, uint64_t offset,

@@ -511,6 +511,12 @@ impl VmCowPages {
     /// * No reference into `self.page_list` may be live across the call, and this must not be
     ///   called from a callback of a raw traversal of `self.page_list` (see
     ///   [`Self::begin_add_page_locked`]).
+    ///
+    /// # Safety-usable invariant
+    ///
+    /// The returned length is a multiple of `page::SIZE` and `<= range.len`. If the status is
+    /// `Ok(())`, the length is `range.len` and `page_request` holds no active request.
+    #[inline(never)]
     pub unsafe fn commit_range_locked(
         &self,
         token: &mut LockToken<'_, VmCowPagesLockClass>,

@@ -4803,12 +4803,19 @@ impl VmCowPages {
     /// * `token` must be for the lock of `self`.
     /// * No reference or cursor into `self.page_list` may be live across the call.
     /// * `deferred` must have been constructed for `self`.
+    ///
+    /// # Safety-usable invariant
+    ///
+    /// The returned length is a multiple of `page::SIZE` and `<= range.len`. If the status is
+    /// `Ok(())`, `page_request` was not made active by this call (it is only made active when an
+    /// allocation fails with `Status::SHOULD_WAIT`, which this function returns).
+    #[inline(never)]
     pub unsafe fn replace_pages_with_non_loaned_locked(
         &self,
         token: &mut LockToken<'_, VmCowPagesLockClass>,
         range: VmCowRange,
         mut deferred: Pin<&mut DeferredOps<'_>>,
-        mut page_request: Option<&mut AnonymousPageRequest>,
+        page_request: &mut AnonymousPageRequest,
     ) -> (Result<(), Status>, u64) {
         self.assert_canary();
 
@@ -4847,11 +4854,6 @@ impl VmCowPages {
                         unsafe { Self::is_page_clean(page) }
                     }
                 );
-                debug_assert!(page_request.is_some());
-                let Some(req) = page_request.as_deref_mut() else {
-                    core::hint::cold_path();
-                    return Status::BAD_STATE;
-                };
                 // SAFETY: Per `# Safety`, `token` is for `self`'s lock and `deferred` was
                 // constructed for `self`. `off` is the offset of a slot handed out by the
                 // traversal, so it is page aligned. No reference into `self.page_list` is live
@@ -4862,7 +4864,7 @@ impl VmCowPages {
                         token,
                         page,
                         off,
-                        ReplaceTarget::NonLoaned(req),
+                        ReplaceTarget::NonLoaned(&mut *page_request),
                         deferred.as_mut(),
                     )
                 } {
@@ -8590,36 +8592,6 @@ unsafe extern "C" fn rust_vm_cow_pages_add_new_pages_locked(
 /// # Safety
 ///
 /// * `this` must point to a valid `VmCowPages`, and the caller must hold `this.lock()`.
-/// * `page_request` must point to a valid `LazyPageRequest` that no other code accesses until
-///   this call either returns or queues its inner `PageRequest` with the page source (which it
-///   does when returning `ZX_ERR_SHOULD_WAIT`), after which the page source may access it from
-///   other threads. The `LazyPageRequest` must not be moved until it is destroyed.
-/// * `dirty_len_out` must be non-null, properly aligned, and valid for writing a `u64`.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn rust_vm_cow_pages_prepare_for_write_locked(
-    this: &VmCowPages,
-    range: VmCowRange,
-    page_request: Pin<&LazyPageRequest>,
-    dirty_len_out: &mut MaybeUninit<u64>,
-) -> Result<(), Status> {
-    // SAFETY: The C++ caller holds `this.lock()` (TA_REQ).
-    let token = unsafe { LockToken::new() };
-    // SAFETY: Per `# Safety`, `token` witnesses `this.lock()`.
-    match unsafe { this.prepare_for_write_locked(&token, range, page_request) } {
-        Ok(dirty_len) => {
-            dirty_len_out.write(dirty_len);
-            Ok(())
-        }
-        Err(status) => {
-            dirty_len_out.write(0);
-            Err(status)
-        }
-    }
-}
-
-/// # Safety
-///
-/// * `this` must point to a valid `VmCowPages`, and the caller must hold `this.lock()`.
 #[unsafe(no_mangle)]
 unsafe extern "C" fn rust_vm_cow_pages_pin_range_locked(
     this: &VmCowPages,
@@ -8629,27 +8601,6 @@ unsafe extern "C" fn rust_vm_cow_pages_pin_range_locked(
     let mut token = unsafe { LockToken::new() };
     // SAFETY: Per `# Safety`, `token` witnesses `this.lock()`.
     unsafe { this.pin_range_locked(&mut token, range) }
-}
-
-/// # Safety
-///
-/// * `this` must point to a valid `VmCowPages`, and the caller must hold `this.lock()`.
-/// * `deferred` must be null or point to an initialized `DeferredOps` constructed for `this`,
-///   exclusively accessed for the duration of the call, and pinned in memory until
-///   `rust_vm_cow_pages_deferred_ops_destroy` runs on it.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn rust_vm_cow_pages_unpin_locked(
-    this: &VmCowPages,
-    range: VmCowRange,
-    deferred: Option<Pin<&mut DeferredOps<'_>>>,
-) {
-    // SAFETY: The C++ caller holds `this.lock()` (TA_REQ).
-    let mut token = unsafe { LockToken::new() };
-    // SAFETY: Per `# Safety`, `token` witnesses `this.lock()`, and `deferred`, if any, was
-    // constructed for `this`.
-    unsafe {
-        this.unpin_locked(&mut token, range, deferred);
-    }
 }
 
 /// # Safety
@@ -8761,33 +8712,6 @@ unsafe extern "C" fn rust_vm_cow_pages_page_source_type(
     cow.page_source_type().into()
 }
 
-/// # Safety
-///
-/// * `cow` must point to a valid `VmCowPages`.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn rust_vm_cow_pages_can_borrow(cow: &VmCowPages) -> bool {
-    cow.can_borrow()
-}
-
-/// # Safety
-///
-/// * `cow` must point to a valid `VmCowPages`.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn rust_vm_cow_pages_is_dirty_tracked(cow: &VmCowPages) -> bool {
-    cow.is_dirty_tracked()
-}
-
-/// # Safety
-///
-/// * `cow` must point to a valid `VmCowPages`, and the caller must hold `cow.lock()` exclusively
-///   with no conflicting Rust borrow of the state it guards live.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn rust_vm_cow_pages_mark_modified_locked(cow: &VmCowPages) {
-    // SAFETY: Per `# Safety`, the caller holds `cow.lock()` with no conflicting borrow live.
-    let mut token = unsafe { LockToken::new() };
-    cow.mark_modified_locked(&mut token);
-}
-
 /// Returns an owned pointer to the parent (null if there is none), which the caller must adopt
 /// with `fbl::ImportFromRawPtr`.
 ///
@@ -8856,75 +8780,4 @@ unsafe extern "C" fn rust_vm_cow_pages_release_owned_pages_range_locked(
             freed_list,
         );
     }
-}
-
-/// Attempts to commit `range` in `cow`, writing the committed length to `committed_len`.
-///
-/// May acquire the lock of each ancestor of `cow` in turn, so callers must uphold
-/// [`VmCowPages::get_lookup_cursor_locked`]'s locking rules.
-///
-/// # Safety
-///
-/// * `cow` must point to a valid `VmCowPages`, and the caller must hold `cow.lock()` exclusively
-///   with no conflicting Rust borrow of the state it guards live.
-/// * `cow` must be `LifeCycle::Alive` and must not be a hidden node.
-/// * `range` must be page-aligned.
-/// * `deferred` must point to a valid, pinned `DeferredOps` constructed for `cow`.
-/// * `committed_len` must be valid for writes.
-/// * `page_request` must point to a valid, pinned `MultiPageRequest` with no active request.
-/// * This must not be called from a callback of a raw traversal of the page list of `cow` (see
-///   `VmCowPages::begin_add_page_locked`).
-#[unsafe(no_mangle)]
-unsafe extern "C" fn rust_vm_cow_pages_commit_range_locked(
-    cow: &VmCowPages,
-    range: VmCowRange,
-    deferred: Pin<&mut DeferredOps<'_>>,
-    committed_len: &mut MaybeUninit<u64>,
-    page_request: Pin<&MultiPageRequest>,
-) -> Result<(), Status> {
-    // SAFETY: Per `# Safety`, the caller holds `cow.lock()` with no conflicting borrow live.
-    let mut token = unsafe { LockToken::new() };
-    // SAFETY: `token` is for `cow.lock()`, and per `# Safety` the caller upholds `range`,
-    // `deferred`, `page_request`, and `cow` (`LifeCycle::Alive` and not hidden). Its clause on the
-    // page list is upheld by the first bullet (no Rust borrow of the state the lock guards, which
-    // includes the page list, is live) and the last bullet.
-    let (status, len) =
-        unsafe { cow.commit_range_locked(&mut token, range, deferred, page_request) };
-    committed_len.write(len);
-    status
-}
-
-/// Replaces any loaned pages in `range` of `cow` with non-loaned pages, writing the prefix length
-/// of non-loaned pages to `non_loaned_len` on both success and failure.
-///
-/// # Safety
-///
-/// * `cow` must be non-null, aligned and point to a valid `VmCowPages`, and the caller must hold
-///   `cow.lock()` exclusively with no conflicting Rust borrow of the state it guards live.
-/// * No reference or cursor into `cow`'s page list may be live across the call.
-/// * `deferred` must be non-null, aligned and point to a valid `DeferredOps` constructed for
-///   `cow`. No other code may access it for the duration of the call, and it must stay pinned (it
-///   is not moved) until `rust_vm_cow_pages_deferred_ops_destroy` runs on it.
-/// * `page_request` must be null, or be aligned and point to a valid `AnonymousPageRequest` that
-///   no other code accesses for the duration of the call.
-/// * `non_loaned_len` must be non-null, aligned for a `u64` and valid for a write of a `u64`, and
-///   no other code may access it for the duration of the call.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn rust_vm_cow_pages_replace_pages_with_non_loaned_locked(
-    cow: &VmCowPages,
-    range: VmCowRange,
-    deferred: Pin<&mut DeferredOps<'_>>,
-    page_request: Option<&mut AnonymousPageRequest>,
-    non_loaned_len: &mut MaybeUninit<u64>,
-) -> Result<(), Status> {
-    // SAFETY: Per `# Safety`, the caller holds `cow.lock()` with no conflicting borrow live.
-    let mut token = unsafe { LockToken::new() };
-    // SAFETY: `token` was created just above for `cow.lock()`, which the caller holds. Per
-    // `# Safety` no reference or cursor into `cow`'s page list is live and `deferred` was
-    // constructed for `cow`.
-    let (status, len) = unsafe {
-        cow.replace_pages_with_non_loaned_locked(&mut token, range, deferred, page_request)
-    };
-    non_loaned_len.write(len);
-    status
 }

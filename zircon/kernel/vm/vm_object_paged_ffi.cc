@@ -50,17 +50,6 @@ FFI_ALWAYS_INLINE VmObjectPaged* cpp_vm_object_paged_create_from_wired_pages(
   return fbl::ExportToRawPtr(&vmo);
 }
 
-FFI_ALWAYS_INLINE zx_status_t cpp_vm_object_paged_commit_range(VmObjectPaged* vmo, uint64_t offset,
-                                                               uint64_t len) {
-  return vmo->CommitRange(offset, len);
-}
-
-FFI_ALWAYS_INLINE zx_status_t cpp_vm_object_paged_commit_range_pinned(VmObjectPaged* vmo,
-                                                                      uint64_t offset, uint64_t len,
-                                                                      bool write) {
-  return vmo->CommitRangePinned(offset, len, write);
-}
-
 FFI_ALWAYS_INLINE void cpp_vm_object_paged_dump(const VmObjectPaged* vmo, uint32_t depth,
                                                 bool verbose) {
   vmo->Dump(depth, verbose);

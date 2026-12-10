@@ -12,10 +12,8 @@
 
 #include <fbl/recycler.h>
 #include <fbl/ref_counted.h>
-#include <kernel/ffi.h>
 #include <kernel/mutex.h>
 #include <ktl/optional.h>
-#include <vm/vm_constants.h>
 
 // At the high level the goal of the objects here is to
 // 1. Trigger external entities to do work based on VMO operations, such as asking a pager to supply
@@ -57,14 +55,12 @@
 // refer to out of scope stack variables.
 //
 // PageSource, PageRequest, LazyPageRequest and MultiPageRequest are implemented in Rust (see
-// page_source.rs). The C++ classes below are shells that forward to the Rust implementation.
+// page_source.rs). The C++ PageSource class below is a shell that forwards to the Rust
+// implementation.
 // PageProvider is a Rust trait and has no C++ counterpart.
 
-class AnonymousPageRequest;
 class PageRequest;
 class PageSource;
-class LazyPageRequest;
-class MultiPageRequest;
 
 struct VmoDebugInfo {
   uint64_t vmo_id;
@@ -117,16 +113,6 @@ PageSourceProperties rust_page_source_properties(const PageSource* src) __PURE;
 void rust_page_source_dump(const PageSource* src, uint depth, uint32_t max_items);
 Lock<Mutex>* rust_page_source_paged_vmo_lock(PageSource* src);
 bool rust_page_source_get_provider_koid(const PageSource* src, zx_koid_t* out_koid);
-
-// Rust LazyPageRequest and MultiPageRequest methods exposed to C++.
-PageRequest* rust_lazy_page_request_get(LazyPageRequest* req);
-void rust_multi_page_request_init(MultiPageRequest* req, bool early_wake);
-void rust_multi_page_request_destroy(MultiPageRequest* req);
-zx_status_t rust_multi_page_request_wait(MultiPageRequest* req, bool suspendable);
-AnonymousPageRequest* rust_multi_page_request_get_anonymous(MultiPageRequest* req);
-LazyPageRequest* rust_multi_page_request_get_lazy_dirty_request(MultiPageRequest* req);
-void rust_multi_page_request_made_dirty_request(MultiPageRequest* req);
-void rust_multi_page_request_cancel_requests(MultiPageRequest* req);
 }
 
 // A page source is responsible for fulfilling page requests from a VMO with backing pages.
@@ -229,67 +215,5 @@ class PageSource final : public fbl::RefCounted<PageSource>, public fbl::Recycla
   // The object is allocated and freed by Rust once the last reference is dropped.
   void fbl_recycle() { rust_page_source_recycle(this); }
 };
-
-// Wrapper around PageRequest that performs construction on first access. This is useful when a
-// PageRequest needs to be allocated eagerly in case it is used, even if the common case is that it
-// will not be needed.
-class LazyPageRequest {
- public:
-  LazyPageRequest() = delete;
-  ~LazyPageRequest() = delete;
-  DISALLOW_COPY_ASSIGN_AND_MOVE(LazyPageRequest);
-
-  // Initialize and return the internal PageRequest.
-  PageRequest* get() { return rust_lazy_page_request_get(this); }
-};
-
-// Wrapper around tracking multiple different page requests that might need waiting. Only one
-// individual request is allowed to considered 'active' at a time as the one that next needs waiting
-// on. Tracking whether a request is active is, depending on the request type, partially automatic
-// and partially requiring additional input from the user.
-// The PageRequest and LazyPageRequest access methods do not currently have a way to enforce that
-// those specific types of requests are made with the returned objects, however this could change
-// and callers are expected to use the correct method.
-// TODO(adanis): Implement an enforcement strategy.
-class MultiPageRequest {
- public:
-  MultiPageRequest() : MultiPageRequest(false) {}
-  explicit MultiPageRequest(bool early_wake) { rust_multi_page_request_init(this, early_wake); }
-  ~MultiPageRequest() { rust_multi_page_request_destroy(this); }
-
-  // Wait on the currently active page request. The waiting thread is suspendable by default.
-  zx_status_t Wait(bool suspendable = true) {
-    return rust_multi_page_request_wait(this, suspendable);
-  }
-
-  // Retrieve the anonymous page request. The caller may or may not arm the AnonymousPageRequest, if
-  // it does the anonymous request becomes considered active and no other request may be retrieved.
-  AnonymousPageRequest* GetAnonymous() { return rust_multi_page_request_get_anonymous(this); }
-
-  // Retrieve a lazy accessor to page request. If a dirty request is generated the caller must
-  // then call MadeDirtyRequest so that this helper knows that the page request is active and
-  // should be waited on.
-  LazyPageRequest* GetLazyDirtyRequest() {
-    return rust_multi_page_request_get_lazy_dirty_request(this);
-  }
-
-  // Indicate that the page request retrieved by GetLazyDirtyRequest was used and should be waited
-  // on.
-  void MadeDirtyRequest() { rust_multi_page_request_made_dirty_request(this); }
-
-  // Cancel all requests and have no active request.
-  void CancelRequests() { rust_multi_page_request_cancel_requests(this); }
-
-  DISALLOW_COPY_ASSIGN_AND_MOVE(MultiPageRequest);
-
- private:
-  // Storage for the Rust MultiPageRequest. The Rust functions are passed |this|, which is the
-  // address of this (only) member.
-  [[maybe_unused]] OpaqueStorage<kMultiPageRequestSize, kMultiPageRequestAlign> storage_;
-};
-
-// The C++ shell is only storage for the Rust object, which lives at offset 0.
-static_assert(sizeof(MultiPageRequest) == kMultiPageRequestSize);
-static_assert(alignof(MultiPageRequest) == kMultiPageRequestAlign);
 
 #endif  // ZIRCON_KERNEL_VM_INCLUDE_VM_PAGE_SOURCE_H_

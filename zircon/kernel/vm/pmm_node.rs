@@ -1903,7 +1903,8 @@ impl PmmNode {
         // Why default and not "yes"?  The primary reason to delay reuse is to mitigate "bad DMA"
         // involving previously pinned pages.  Because the pages we're about to free had been on
         // loan and because we do not pin loaned pages (see
-        // |VmCowPages::ReplacePagesWithNonLoanedLocked|) we have no reason to delay their reuse.
+        // `VmCowPages::replace_pages_with_non_loaned_locked`) we have no reason to delay their
+        // reuse.
         let delay_reuse = PmmOptDelayReuse::Default;
 
         // SAFETY: `flph` is `!Sync` and `loaned_list_lock` is held, so this thread has exclusive

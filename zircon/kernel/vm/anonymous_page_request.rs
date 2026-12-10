@@ -25,7 +25,6 @@ static DUMP_INFO_BEFORE_PANIC_TOKEN: AtomicBool = AtomicBool::new(true);
 /// provide a consistent interface. Users are unlikely to want to use this directly, and instead
 /// probably want a MultiPageRequest.
 /// This class is not thread safe.
-#[repr(C)]
 #[derive(Default)]
 pub struct AnonymousPageRequest {
     active: bool,

@@ -147,18 +147,6 @@ fn ppb_init_func(_level: init::LkInitLevel) {
 
 init::lk_init_hook!(ppb_init, ppb_init_func, init::LK_INIT_LEVEL_VM);
 
-// C FFI exports
-
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_ppb_config_set_loaning_enabled(enabled: bool) {
-    PhysicalPageBorrowingConfig::get().set_loaning_enabled(enabled);
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_ppb_config_is_loaning_enabled() -> bool {
-    PhysicalPageBorrowingConfig::get().is_loaning_enabled()
-}
-
 #[cfg(ktest)]
 /// Unit tests for `PhysicalPageBorrowingConfig`.
 #[unittest::suite(name = "physical_page_borrowing_config")]
