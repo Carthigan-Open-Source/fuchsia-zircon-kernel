@@ -10,7 +10,9 @@
 mod slab_rs {
     use crate::vm::page::VmPage;
     use crate::vm::page_slab_allocator::{
-        BaseSlabProvider, IdSlabAllocator, PageSlabAllocator, SlabAllocationError, SlabProvider,
+        BaseSlabProvider, FixedIdSlabAllocator, FixedIdSlabProvider, IdSlabAllocator,
+        IdSlabProvider, PageSlabAllocator, SlabAllocationError, SlabProvider,
+        TwoLevelIdSlabAllocator,
     };
     use crate::vm_unittests::test_helper::TestRand;
     use core::convert::Infallible;
@@ -18,10 +20,11 @@ mod slab_rs {
     use core::mem::size_of;
     use core::pin::Pin;
     use core::ptr::NonNull;
+    use kalloc::Box;
     use pin_init::{PinInit, pin_data, pin_init, stack_pin_init};
     use rand::RngExt as _;
     use rand::seq::SliceRandom;
-    use unittest::{expect_eq, expect_le, expect_lt, expect_true, unwrap_ok};
+    use unittest::{expect_eq, expect_le, expect_lt, expect_true, unwrap_ok, unwrap_some};
 
     struct TestObject {
         _data: [u64; 32],
@@ -104,7 +107,8 @@ mod slab_rs {
     #[pin_init::pinned_drop]
     impl PinnedDrop for TestSlabAllocator {
         fn drop(self: Pin<&mut Self>) {
-            self.project().allocator.debug_free_all_slabs();
+            // SAFETY: `self` is being dropped, so no allocation from it is used again.
+            unsafe { self.project().allocator.debug_free_all_slabs() };
         }
     }
 
@@ -224,53 +228,171 @@ mod slab_rs {
     /// Tests ID allocation and exhaustion in an IdSlabAllocator.
     #[test]
     fn slab_max_id_test() {
-        // To satisfy the requirement that the number of objects completely fill any slabs we
-        // need to cause sufficient top level slabs to be allocated and used. Every top level
-        // slab requires an allocation in the bottom level slab. To completely fill one bottom
-        // level slab then requires `page::SIZE / size_of::<NonNull<VmPage>>()` top level slabs,
-        // each requiring `page::SIZE / size_of::<TestObject>()` objects to fill.
+        // Every top level slab requires an allocation in the bottom level slab. To completely
+        // fill one bottom level slab then requires `page::SIZE / size_of::<NonNull<VmPage>>()`
+        // top level slabs, each requiring `page::SIZE / size_of::<TestObject>()` objects to fill.
         //
         // For this test we want enough objects for two bottom level slabs.
-        const NUM_OBJECTS: usize = (page::SIZE * 2 / size_of::<NonNull<VmPage>>())
-            * (page::SIZE / size_of::<TestObject>());
-        const SLABS_REQUIRED: usize = PageSlabAllocator::<
-            { size_of::<TestObject>() },
-            BaseSlabProvider,
-        >::slabs_required(NUM_OBJECTS);
-        const SLAB_ID_SLABS_REQUIRED: usize = PageSlabAllocator::<
-            { size_of::<NonNull<VmPage>>() },
-            BaseSlabProvider,
-        >::slabs_required(SLABS_REQUIRED);
+        type TestIdAllocator = IdSlabAllocator<{ size_of::<TestObject>() }, FixedIdSlabProvider<2>>;
+        const NUM_OBJECTS: usize = TestIdAllocator::MAX_ALLOCS;
 
-        stack_pin_init!(
-            let alloc = IdSlabAllocator::<
-                { size_of::<TestObject>() },
-                NUM_OBJECTS,
-                SLABS_REQUIRED,
-                SLAB_ID_SLABS_REQUIRED,
-            >::new()
-        );
+        stack_pin_init!(let alloc = TestIdAllocator::new());
+
+        // Track every allocation so that they can be freed without their IDs if any ID is invalid.
+        let mut objects =
+            unwrap_some!(Box::<[NonNull<c_void>]>::try_new_uninit_slice(NUM_OBJECTS).ok());
+        let mut by_id =
+            unwrap_some!(Box::<[Option<NonNull<c_void>>]>::try_new_zeroed_slice(NUM_OBJECTS).ok());
+        let mut ids_valid = true;
+        let mut allocated = 0;
 
         // Allocate all the objects we are supposed to be able to have.
-        for _ in 0..NUM_OBJECTS {
-            let object: NonNull<c_void> = unwrap_ok!(alloc.as_mut().allocate_bytes());
-            let id = alloc.alloc_to_id(object);
-            expect_lt!(id as usize, NUM_OBJECTS);
+        for slot in objects.iter_mut() {
+            let Ok(object) = alloc.as_mut().allocate_bytes() else {
+                expect_true!(false, "allocate_bytes failed before reaching MAX_ALLOCS");
+                break;
+            };
+            slot.write(object);
+            allocated += 1;
+            // SAFETY: `object` was just allocated by `alloc` and has not been freed.
+            let id = unsafe { alloc.alloc_to_id(object) } as usize;
+            expect_lt!(id, NUM_OBJECTS);
+            if id < NUM_OBJECTS {
+                let is_new = by_id[id].is_none();
+                expect_true!(is_new);
+                by_id[id].get_or_insert(object);
+                ids_valid &= is_new;
+            } else {
+                ids_valid = false;
+            }
         }
 
         // Attempting another allocation should fail, as we are out of IDs.
-        {
+        if allocated == NUM_OBJECTS {
             let object: Result<NonNull<TestObject>, _> = alloc.as_mut().allocate_object();
             expect_true!(object.is_err());
+            if let Ok(extra) = object {
+                // SAFETY: `extra` was just allocated by `alloc` and has not been freed.
+                unsafe {
+                    alloc.as_mut().deallocate_object(extra);
+                }
+            }
         }
 
-        // Free all the objects.
-        for i in 0..NUM_OBJECTS {
-            let object: NonNull<c_void> = alloc.id_to_alloc(i as u32);
-            // SAFETY: `object` was allocated by `alloc`.
-            unsafe {
-                alloc.as_mut().deallocate_object(object);
+        // Verify `id_to_alloc` for all live IDs before freeing, if every ID was valid.
+        if ids_valid && allocated == NUM_OBJECTS {
+            for (i, expected) in by_id.iter().enumerate() {
+                // SAFETY: `ids_valid` verified that every ID is below `NUM_OBJECTS` and distinct
+                // across all `NUM_OBJECTS` live allocations, so `i` is a live ID.
+                let resolved: NonNull<c_void> = unsafe { alloc.id_to_alloc(i as u32) };
+                expect_true!(Some(resolved) == *expected);
             }
+        }
+
+        // Free all the objects using the tracked pointers, so that a bad `id_to_alloc` result
+        // cannot corrupt deallocation.
+        for slot in &objects[..allocated] {
+            // SAFETY: `objects[..allocated]` were all written in the allocation loop above.
+            let tracked = unsafe { slot.assume_init() };
+            // SAFETY: `tracked` was allocated by `alloc` and is freed once.
+            unsafe {
+                alloc.as_mut().deallocate_bytes(tracked);
+            }
+        }
+    }
+
+    /// Tests slab exhaustion, slab reuse and `debug_free_all_slabs` in a FixedIdSlabAllocator.
+    #[test]
+    fn slab_fixed_id_test() {
+        type TestFixedIdAllocator = FixedIdSlabAllocator<{ size_of::<TestObject>() }, 3>;
+        const NUM_OBJECTS: usize = TestFixedIdAllocator::MAX_ALLOCS;
+        const ALLOCS_PER_SLAB: usize = TestFixedIdAllocator::ALLOCS_PER_SLAB;
+
+        stack_pin_init!(let alloc = TestFixedIdAllocator::new());
+        let mut objects: [NonNull<c_void>; NUM_OBJECTS] = [NonNull::dangling(); NUM_OBJECTS];
+        let mut allocated = 0;
+
+        // Allocate all the objects we are supposed to be able to have.
+        for object in &mut objects {
+            let Ok(new_object) = alloc.as_mut().allocate_bytes() else {
+                expect_true!(false, "allocate_bytes failed before reaching MAX_ALLOCS");
+                break;
+            };
+            *object = new_object;
+            allocated += 1;
+        }
+        expect_eq!(alloc.allocated_slabs(), 3);
+
+        // Attempting another allocation should fail, as we are out of slabs.
+        expect_true!(alloc.as_mut().allocate_bytes().is_err());
+
+        if allocated == NUM_OBJECTS {
+            // Free all the objects in the first slab and ensure the slab was returned.
+            for object in &objects[..ALLOCS_PER_SLAB] {
+                // SAFETY: `*object` was allocated by `alloc` and is freed once.
+                unsafe {
+                    alloc.as_mut().deallocate_bytes(*object);
+                }
+            }
+            expect_eq!(alloc.allocated_slabs(), 2);
+
+            // Allocate them again, which reallocates the slab.
+            let mut reallocated = 0;
+            for object in &mut objects[..ALLOCS_PER_SLAB] {
+                let Ok(new_object) = alloc.as_mut().allocate_bytes() else {
+                    expect_true!(false, "allocate_bytes failed after a slab was freed");
+                    break;
+                };
+                *object = new_object;
+                reallocated += 1;
+            }
+            expect_eq!(alloc.allocated_slabs(), 3);
+
+            // Check that the ID of every object resolves back to it.
+            if reallocated == ALLOCS_PER_SLAB {
+                for object in &objects {
+                    // SAFETY: `*object` is a live allocation of `alloc`.
+                    let id = unsafe { alloc.alloc_to_id(*object) };
+                    expect_lt!(id as usize, NUM_OBJECTS);
+                    // SAFETY: `id` was returned by `alloc_to_id` for the live allocation `*object`.
+                    let resolved: NonNull<c_void> = unsafe { alloc.id_to_alloc(id) };
+                    expect_true!(resolved == *object);
+                }
+            }
+        }
+
+        // Free all the slabs without freeing the objects.
+        // SAFETY: No allocation from `alloc` is used after this call.
+        unsafe { alloc.as_mut().debug_free_all_slabs() };
+        expect_eq!(alloc.allocated_slabs(), 0);
+    }
+
+    /// Smoke test allocating, converting and freeing an object in a TwoLevelIdSlabAllocator.
+    #[test]
+    fn slab_two_level_id_smoke_test() {
+        type TestTwoLevelIdAllocator = TwoLevelIdSlabAllocator<{ size_of::<TestObject>() }, 1>;
+
+        stack_pin_init!(
+            let alloc = TestTwoLevelIdAllocator::new_with(
+                IdSlabProvider::new_with(IdSlabAllocator::new())
+            )
+        );
+
+        // Allocate and free twice, so that the slabs at every level are freed and reallocated.
+        for _ in 0..2 {
+            let object: NonNull<c_void> = unwrap_ok!(alloc.as_mut().allocate_bytes());
+            expect_eq!(alloc.allocated_slabs(), 1);
+            // SAFETY: `object` was just allocated by `alloc` and has not been freed.
+            let id = unsafe { alloc.alloc_to_id(object) };
+            expect_lt!(id as usize, TestTwoLevelIdAllocator::MAX_ALLOCS);
+            // SAFETY: `id` was returned by `alloc_to_id` for the live allocation `object`.
+            let resolved: NonNull<c_void> = unsafe { alloc.id_to_alloc(id) };
+            expect_true!(resolved == object);
+            // SAFETY: `object` was allocated by `alloc` and is freed once.
+            unsafe {
+                alloc.as_mut().deallocate_bytes(object);
+            }
+            expect_eq!(alloc.memory_usage(), 0);
         }
     }
 }

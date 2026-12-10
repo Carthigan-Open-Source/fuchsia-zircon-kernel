@@ -7,8 +7,8 @@
 use crate::ksync_kernel::TrackedCriticalMutex;
 use crate::vm::compression::{MemoryUsage, VmCompressedStorage};
 use crate::vm::compressor::CompressedRef;
-use crate::vm::page::{VmPage, VmPageDoublyLinkedList, VmPagePtr};
-use crate::vm::page_slab_allocator::{BaseSlabProvider, IdSlabAllocator, PageSlabAllocator};
+use crate::vm::page::{VmPageDoublyLinkedList, VmPagePtr};
+use crate::vm::page_slab_allocator::{FixedIdSlabProvider, IdSlabAllocator};
 use crate::vm::page_state::VmPageState;
 use crate::vm::physmap::paddr_to_physmap;
 use crate::vm::pmm;
@@ -46,25 +46,10 @@ const SLOT_SIZE_BITS: usize = SLOT_SIZE.ilog2() as usize;
 // meaningful, and is potentially wasting memory if not storing that many items.
 const MAX_STORAGE_ITEMS: usize = 1 << 24;
 
-/// Number of slabs needed by the `IdSlabAllocator` to store `MAX_STORAGE_ITEMS` allocations.
-const SLABS_REQUIRED: usize = PageSlabAllocator::<
-    { core::mem::size_of::<Allocation>() },
-    BaseSlabProvider,
->::slabs_required(MAX_STORAGE_ITEMS);
-
-/// Number of slabs needed by the `IdSlabAllocator` to track the IDs of `SLABS_REQUIRED` slabs.
-const SLAB_ID_SLABS_REQUIRED: usize = PageSlabAllocator::<
-    { core::mem::size_of::<NonNull<VmPage>>() },
-    BaseSlabProvider,
->::slabs_required(SLABS_REQUIRED);
-
 /// Slab allocator used to allocate the `Allocation` metadata.
-type AllocationSlabAllocator = IdSlabAllocator<
-    { core::mem::size_of::<Allocation>() },
-    MAX_STORAGE_ITEMS,
-    SLABS_REQUIRED,
-    SLAB_ID_SLABS_REQUIRED,
->;
+type AllocationSlabAllocator =
+    IdSlabAllocator<{ core::mem::size_of::<Allocation>() }, FixedIdSlabProvider<128>>;
+zr::static_assert!(AllocationSlabAllocator::MAX_ALLOCS == MAX_STORAGE_ITEMS);
 
 // The following helper methods are used for manipulating the free_block_mask. Slots are tracked
 // where a bit being set indicates the block is not allocated, and being clear means it is
@@ -345,15 +330,32 @@ impl VmSlotPageStorage {
 }
 
 impl VmSlotPageStorageLockGuard<'_> {
-    fn alloc_to_ref_locked(&self, alloc: NonNull<Allocation>) -> CompressedRef {
+    /// Converts a live `alloc` into a `CompressedRef` whose `value()` is
+    /// `alloc_to_id(alloc) << CompressedRef::ALIGN_BITS`.
+    ///
+    /// # Safety
+    ///
+    /// `alloc` must point to a live allocation of `self`'s allocator.
+    unsafe fn alloc_to_ref_locked(&self, alloc: NonNull<Allocation>) -> CompressedRef {
         zr::static_assert!(
             (usize::BITS - MAX_STORAGE_ITEMS.leading_zeros()) + CompressedRef::ALIGN_BITS <= 32
         );
-        CompressedRef::new(self.allocator().alloc_to_id(alloc) << CompressedRef::ALIGN_BITS)
+        // SAFETY: The caller guarantees `alloc` is a live allocation of `self`'s allocator.
+        let id = unsafe { self.allocator().alloc_to_id(alloc) };
+        CompressedRef::new(id << CompressedRef::ALIGN_BITS)
     }
 
-    fn ref_to_alloc_locked(&self, reference: CompressedRef) -> NonNull<Allocation> {
-        self.allocator().id_to_alloc(reference.value() >> CompressedRef::ALIGN_BITS)
+    /// # Safety
+    ///
+    /// `reference` must be a live `CompressedRef` returned by `alloc_to_ref_locked` on this
+    /// storage's allocator and not yet freed.
+    unsafe fn ref_to_alloc_locked(&self, reference: CompressedRef) -> NonNull<Allocation> {
+        // SAFETY: By this method's `# Safety` precondition, `reference` is live. A live reference
+        // of this storage was returned by `store` from `alloc_to_ref_locked`, which built it by
+        // shifting an ID from `alloc_to_id` for a live allocation of `self.allocator()` left by
+        // `ALIGN_BITS`, and that allocation is not freed while the reference is live. So shifting
+        // `ALIGN_BITS` back out recovers the ID of that live allocation.
+        unsafe { self.allocator().id_to_alloc(reference.value() >> CompressedRef::ALIGN_BITS) }
     }
 
     fn get_internal_memory_usage_locked(&self) -> InternalMemoryUsage {
@@ -443,7 +445,8 @@ unsafe impl VmCompressedStorage for VmSlotPageStorage {
             }
             *fields.data_pages += 1;
             // We have consumed `page`, so do not return it to the caller.
-            return (Some(guard.alloc_to_ref_locked(data)), None);
+            // SAFETY: `data` is a live allocation of `guard`'s allocator.
+            return (Some(unsafe { guard.alloc_to_ref_locked(data) }), None);
         };
 
         // Found a non-empty list, remove a page from it under the assumption that its max
@@ -496,7 +499,8 @@ unsafe impl VmCompressedStorage for VmSlotPageStorage {
                 .push_front_raw(target_page.as_non_null());
         }
         // We copied out of `page` so return it to the caller.
-        (Some(guard.alloc_to_ref_locked(data)), Some(page))
+        // SAFETY: `data` is a live allocation of `guard`'s allocator.
+        (Some(unsafe { guard.alloc_to_ref_locked(data) }), Some(page))
     }
 
     /// # Safety
@@ -506,7 +510,10 @@ unsafe impl VmCompressedStorage for VmSlotPageStorage {
         self.canary.assert();
         let page = ksync::with_lock(self.lock_lock(), |mut guard| {
             // Lookup the metadata for this allocation.
-            let data = guard.ref_to_alloc_locked(reference);
+            // SAFETY: By this method's `# Safety` precondition, `reference` is a live reference
+            // returned by `store` on this storage, which built it with `alloc_to_ref_locked` on
+            // `guard`'s allocator, and it has not been freed.
+            let data = unsafe { guard.ref_to_alloc_locked(reference) };
             // SAFETY: By this method's `# Safety` precondition, `reference` is live and not used
             // again, so `data` points to an initialized `Allocation`, which is only accessed with
             // `lock` held, and which is moved out here before `data` is released below.
@@ -573,7 +580,10 @@ unsafe impl VmCompressedStorage for VmSlotPageStorage {
     unsafe fn compressed_data(&self, reference: CompressedRef) -> (&[u8], u32) {
         self.canary.assert();
         ksync::lock!(let guard = self.lock_lock());
-        let data = guard.ref_to_alloc_locked(reference);
+        // SAFETY: By this method's `# Safety` precondition, `reference` is a live reference
+        // returned by `store` on this storage, which built it with `alloc_to_ref_locked` on
+        // `guard`'s allocator, and it has not been freed.
+        let data = unsafe { guard.ref_to_alloc_locked(reference) };
         // SAFETY: By this method's `# Safety` precondition, `reference` is live, so `data` points
         // to an initialized `Allocation`, which is only accessed with `lock` held.
         let data = unsafe { data.as_ref() };
@@ -592,8 +602,10 @@ unsafe impl VmCompressedStorage for VmSlotPageStorage {
     unsafe fn get_metadata(&self, reference: CompressedRef) -> u32 {
         self.canary.assert();
         ksync::lock!(let guard = self.lock_lock());
-        // SAFETY: By this method's `# Safety` precondition, `reference` is live, so the returned
-        // pointer points to an initialized `Allocation`, which is only accessed with `lock` held.
+        // SAFETY: By this method's `# Safety` precondition, `reference` is a live reference
+        // returned by `store` on this storage, which built it with `alloc_to_ref_locked` on
+        // `guard`'s allocator, and it has not been freed, so the returned pointer points to an
+        // initialized `Allocation`, which is only accessed with `lock` held.
         unsafe { guard.ref_to_alloc_locked(reference).as_ref().metadata }
     }
 
@@ -603,8 +615,10 @@ unsafe impl VmCompressedStorage for VmSlotPageStorage {
     unsafe fn set_metadata(&self, reference: CompressedRef, metadata: u32) {
         self.canary.assert();
         ksync::lock!(let guard = self.lock_lock());
-        // SAFETY: By this method's `# Safety` precondition, `reference` is live, so the returned
-        // pointer points to an initialized `Allocation`, which is only accessed with `lock` held.
+        // SAFETY: By this method's `# Safety` precondition, `reference` is a live reference
+        // returned by `store` on this storage, which built it with `alloc_to_ref_locked` on
+        // `guard`'s allocator, and it has not been freed, so the returned pointer points to an
+        // initialized `Allocation`, which is only accessed with `lock` held.
         unsafe { (*guard.ref_to_alloc_locked(reference).as_ptr()).metadata = metadata };
     }
 

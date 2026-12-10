@@ -45,11 +45,11 @@ impl From<SlabAllocationError> for Status {
 ///
 /// - Each `Ok(slab)` returned by `alloc_slab` points to a valid, exclusively owned, unlinked
 ///   `VmPage` in the [`vm_page_state::SLAB`] state.
-/// - Until `slab` is passed back to `free_slab`, the `VmPage` (including its intrusive list node
-///   and the allocator's `state_union.slab` fields: `free_slot`, `peak_allocated`, and `allocated`)
-///   and its entire `page::SIZE`-byte physmap backing page at
-///   `physmap::paddr_to_physmap(slab.paddr())` remain valid and exclusively usable by the caller,
-///   with `pmm::paddr_to_vm_page(slab.paddr())` resolving back to `slab`.
+/// - Until `slab` is passed back to `free_slab`, the `VmPage` remains valid, and its `queue_node`,
+///   the allocator's `state_union.slab` fields (`free_slot`, `peak_allocated` and `allocated`) and
+///   its entire `page::SIZE`-byte physmap backing page at `physmap::paddr_to_physmap(slab.paddr())`
+///   remain valid and exclusively usable by the caller, with `pmm::paddr_to_vm_page(slab.paddr())`
+///   resolving back to `slab`.
 /// - If `Self: Send`, any slab returned by `alloc_slab` must remain usable as above and safe to
 ///   pass to `free_slab` from any thread after `self` is moved across threads.
 pub unsafe trait SlabProvider {
@@ -57,16 +57,21 @@ pub unsafe trait SlabProvider {
     /// # Safety
     ///
     /// The argument `slab` must have been previously returned by `alloc_slab` on `self`, must not
-    /// have been freed already, and must not be linked into any intrusive list.
+    /// have been freed already, and must not be linked into any intrusive list. Its state must
+    /// still be `vm_page_state::SLAB`, and the caller must have written only the `state_union.slab`
+    /// fields that `self` makes usable by the caller.
     unsafe fn free_slab(self: Pin<&mut Self>, slab: NonNull<VmPage>);
 }
 
+/// A [`SlabProvider`] that allocates each slab as a page from the `pmm`. Besides the fields that
+/// [`SlabProvider`] makes usable by the caller, the caller may also use `state_union.slab.id`.
 pub struct BaseSlabProvider {}
 
 // SAFETY: `alloc_slab` allocates a fresh, unlinked PMM page via `pmm::alloc_page(0)`, sets its
 // state to `SLAB`, and transfers exclusive ownership of the `VmPage` and its physmap backing page
-// to the caller until `free_slab` returns it to `pmm::free_page`. PMM pages and `pmm::free_page`
-// are thread-agnostic, so slabs remain usable and freeable from any thread.
+// to the caller until `free_slab` returns it to `pmm::free_page`. It reads only `profile_cookie`
+// back, so callers may also use `page.id`. PMM pages and `pmm::free_page` are thread-agnostic, so
+// slabs remain usable and freeable from any thread.
 unsafe impl SlabProvider for BaseSlabProvider {
     fn alloc_slab(self: Pin<&mut Self>) -> Result<NonNull<VmPage>, SlabAllocationError> {
         let (page, _pa) = pmm::alloc_page(0).map_err(|_status| SlabAllocationError(()))?;
@@ -163,7 +168,7 @@ impl<const ALLOC_SIZE: usize, A> PageSlabAllocator<ALLOC_SIZE, A> {
     pub fn new_with(inner: impl PinInit<A, Infallible>) -> impl PinInit<Self, Infallible> {
         const {
             assert!(mem::size_of::<Entry<ALLOC_SIZE>>() == ALLOC_SIZE);
-            assert!(ALLOC_SIZE < page::SIZE);
+            assert!(ALLOC_SIZE <= page::SIZE / 2);
         }
 
         pin_init!(Self {
@@ -209,12 +214,15 @@ impl<const ALLOC_SIZE: usize, A> PageSlabAllocator<ALLOC_SIZE, A> {
     ///
     /// # Safety
     ///
-    /// `ptr` must be a pointer obtained from this allocator that has not already been deallocated.
+    /// `ptr` must be the base pointer of a live allocation obtained from this allocator and not
+    /// yet deallocated. No references to the allocation may exist, and no pointer or ID for the
+    /// allocation may be used or freed during or after this call.
     pub unsafe fn deallocate_bytes(self: Pin<&mut Self>, ptr: NonNull<c_void>)
     where
         A: SlabProvider,
     {
-        // SAFETY: Caller guarantees `ptr` was allocated by this allocator and not yet freed.
+        // SAFETY: Caller guarantees `ptr` is the base pointer of a live, unfreed allocation of
+        // this allocator with no active references and no concurrent or subsequent uses.
         unsafe {
             self.free(ptr);
         }
@@ -225,13 +233,16 @@ impl<const ALLOC_SIZE: usize, A> PageSlabAllocator<ALLOC_SIZE, A> {
     ///
     /// # Safety
     ///
-    /// `ptr` must be a pointer obtained from this allocator that has not already been deallocated.
+    /// `ptr` must be the base pointer of a live allocation obtained from this allocator and not
+    /// yet deallocated. No references to the allocation may exist, and no pointer or ID for the
+    /// allocation may be used or freed during or after this call.
     pub unsafe fn deallocate_object<T>(self: Pin<&mut Self>, ptr: NonNull<T>)
     where
         A: SlabProvider,
     {
         let ptr: NonNull<c_void> = ptr.cast();
-        // SAFETY: Caller attests to the preconditions for free.
+        // SAFETY: `ptr.cast()` preserves the base address of the allocation, and the caller
+        // guarantees it is live, unfreed, unreferenced, and unused during or after this call.
         unsafe {
             self.free(ptr);
         }
@@ -251,13 +262,18 @@ impl<const ALLOC_SIZE: usize, A> PageSlabAllocator<ALLOC_SIZE, A> {
         1usize << mem::size_of::<Entry<ALLOC_SIZE>>().trailing_zeros()
     }
 
-    fn alloc_to_slab<T>(ptr: NonNull<T>) -> (NonNull<VmPage>, u32) {
+    /// # Safety
+    ///
+    /// `ptr` must be the base pointer of a live allocation obtained from this allocator and not
+    /// yet deallocated.
+    unsafe fn alloc_to_slab<T>(ptr: NonNull<T>) -> (NonNull<VmPage>, u32) {
         let ptr: usize = ptr.addr().into();
         let offset = ptr % page::SIZE;
         let page = pmm::paddr_to_vm_page(physmap::physmap_to_paddr(VAddr(ptr)))
             .expect("allocated pointer maps to valid vm_page");
         let page: NonNull<VmPage> = page.as_non_null();
-        // SAFETY: `page` is a valid page allocated by this allocator.
+        // SAFETY: By the caller's guarantee, `ptr` is a live allocation of this allocator, so it
+        // lies in a slab of this allocator, and `page`, the `vm_page` of that slab, is valid.
         let page_ref = unsafe { page.as_ref() };
         // Use `assert!` rather than `assert_eq!`, which takes the address of its operands and
         // forces a stack spill on this hot path.
@@ -272,9 +288,10 @@ impl<const ALLOC_SIZE: usize, A> PageSlabAllocator<ALLOC_SIZE, A> {
 
     /// # Safety
     ///
-    /// `slab` must have come from this allocator.
+    /// `slab` must be a live slab of this allocator in the `SLAB` state, and
+    /// `(index as usize) < Self::ALLOCS_PER_SLAB`.
     unsafe fn get_entry(slab: NonNull<VmPage>, index: u32) -> NonNull<Entry<ALLOC_SIZE>> {
-        // SAFETY: Caller guarantees `slab` came from this allocator.
+        // SAFETY: Caller guarantees `slab` is a live slab of this allocator, so it is valid.
         let page = unsafe { slab.as_ref() };
         // Use `assert!` rather than `assert_eq!`, which takes the address of its operands and
         // forces a stack spill on this hot path.
@@ -285,7 +302,9 @@ impl<const ALLOC_SIZE: usize, A> PageSlabAllocator<ALLOC_SIZE, A> {
         debug_assert!((index as usize) < Self::ALLOCS_PER_SLAB);
         let ptr = physmap::paddr_to_physmap(page.paddr());
         let ptr = ptr::with_exposed_provenance_mut::<Entry<ALLOC_SIZE>>(ptr.0);
-        // SAFETY: `slab` has been allocated in the physmap and `index` is within the slab bounds.
+        // SAFETY: The caller guarantees `slab` is a live slab in the `SLAB` state, so its page is
+        // mapped in the physmap, and `index < ALLOCS_PER_SLAB`, so the `index`th entry, which is
+        // `ALLOC_SIZE` bytes, lies within that page and the result is non-null.
         unsafe { NonNull::new_unchecked(ptr.add(index as usize)) }
     }
 
@@ -342,7 +361,10 @@ impl<const ALLOC_SIZE: usize, A> PageSlabAllocator<ALLOC_SIZE, A> {
             let peak = unsafe { (*slab_state_mut(page)).peak_allocated };
             debug_assert!((peak as usize) < Self::ALLOCS_PER_SLAB);
 
-            // SAFETY: `page` is valid for entry lookup and `peak` is within bounds.
+            // SAFETY: `page` is the front of `available_slabs`, so it is a live slab of this
+            // allocator in the `SLAB` state, and `peak < ALLOCS_PER_SLAB` because a slab whose free
+            // list is empty and whose `peak_allocated` reached `ALLOCS_PER_SLAB` is moved to
+            // `full_slabs` below.
             entry = unsafe { Self::get_entry(page, peak) };
 
             // SAFETY: `page` is valid for writes.
@@ -350,7 +372,9 @@ impl<const ALLOC_SIZE: usize, A> PageSlabAllocator<ALLOC_SIZE, A> {
                 (*slab_state_mut(page)).peak_allocated += 1;
             }
         } else {
-            // SAFETY: `page` is valid for entry lookup and `free_slot` is within bounds.
+            // SAFETY: `page` is a live slab in the `SLAB` state as above, and `free_slot`, which is
+            // not `END_OF_LIST`, is the index of an entry that `free` previously released in this
+            // slab, so it is below `ALLOCS_PER_SLAB`.
             entry = unsafe { Self::get_entry(page, free_slot) };
 
             // SAFETY: `page` is valid for writes and `entry` is valid for reads.
@@ -385,6 +409,11 @@ impl<const ALLOC_SIZE: usize, A> PageSlabAllocator<ALLOC_SIZE, A> {
         Ok(entry)
     }
 
+    /// # Safety
+    ///
+    /// `ptr` must be the base pointer of a live allocation obtained from this allocator and not
+    /// yet deallocated. No references to the allocation may exist, and no pointer or ID for the
+    /// allocation may be used or freed during or after this call.
     unsafe fn free(mut self: Pin<&mut Self>, ptr: NonNull<c_void>)
     where
         A: SlabProvider,
@@ -394,7 +423,8 @@ impl<const ALLOC_SIZE: usize, A> PageSlabAllocator<ALLOC_SIZE, A> {
         let full_slabs = this.full_slabs;
 
         // Lookup the slab this was allocated in.
-        let (slab, index) = Self::alloc_to_slab(ptr);
+        // SAFETY: Caller guarantees `ptr` is a live allocation of this allocator.
+        let (slab, index) = unsafe { Self::alloc_to_slab(ptr) };
 
         // SAFETY: `slab` is valid for reads.
         let free_slot = unsafe { (*slab_state_mut(slab)).free_slot };
@@ -411,7 +441,8 @@ impl<const ALLOC_SIZE: usize, A> PageSlabAllocator<ALLOC_SIZE, A> {
             // line of the common case.
             core::hint::cold_path();
             // Slab has become empty, can free it.
-            // SAFETY: `slab` is valid for removal and present in `available_slabs`.
+            // SAFETY: `slab` is valid for removal, and it is in `available_slabs` because it holds
+            // one allocation and `new_with` ensures `ALLOCS_PER_SLAB >= 2`.
             unsafe {
                 available_slabs.as_mut().erase(slab.as_ref());
             }
@@ -437,7 +468,8 @@ impl<const ALLOC_SIZE: usize, A> PageSlabAllocator<ALLOC_SIZE, A> {
 
         // Update the free list for this slab.
 
-        // SAFETY: `slab` is valid for entry lookup and `index` is within bounds.
+        // SAFETY: `slab` is the live slab of this allocator containing `ptr`, in the `SLAB`
+        // state, and `index` is the index of `ptr`'s entry in it, so it is below `ALLOCS_PER_SLAB`.
         let entry = unsafe { Self::get_entry(slab, index) };
 
         // SAFETY: `slab_state` and `entry` are valid for writes.
@@ -452,28 +484,44 @@ impl<const ALLOC_SIZE: usize, A> PageSlabAllocator<ALLOC_SIZE, A> {
 
     /// Support for assigning a numerical ID to each allocation in lieu of a pointer, and
     /// converting between them. These conversion methods are available when provider `A`
-    /// implements [`IdToSlab`], under the precondition that the provider assigns each allocated
-    /// slab a unique ID such that `id * Self::ALLOCS_PER_SLAB` fits within a `u32`.
+    /// implements [`IdToSlab`], whose slab IDs are in `[0, A::MAX_SLABS)`, so every ID is below
+    /// `Self::MAX_ALLOCS`, which the conversion methods assert at compile time fits in a `u32`.
     ///
     /// The size of the ID is fixed at 32 bits, and not variable, since a 16-bit limit is
     /// unlikely to be useful in practice, and a 64-bit limit has no value since the pointer is
     /// already a 64-bit ID.
-    pub fn alloc_to_id<T>(&self, ptr: NonNull<T>) -> u32
+    ///
+    /// # Safety
+    ///
+    /// `ptr` must be the base pointer of a live allocation obtained from this allocator and not
+    /// yet deallocated.
+    pub unsafe fn alloc_to_id<T>(&self, ptr: NonNull<T>) -> u32
     where
-        A: IdToSlab<ALLOC_SIZE>,
+        A: IdToSlab,
     {
-        let (slab, slab_index) = Self::alloc_to_slab(ptr);
-        // SAFETY: `slab` is valid for reads.
+        const { assert!(Self::MAX_ALLOCS <= 1usize << 32) };
+        // SAFETY: Caller guarantees `ptr` is a live allocation of this allocator.
+        let (slab, slab_index) = unsafe { Self::alloc_to_slab(ptr) };
+        // SAFETY: The caller guarantees `ptr` is a live allocation of `self`, so `slab` is a live
+        // slab of `self` in the `SLAB` state and valid for reads. `PageSlabAllocator` is `!Sync`
+        // and `&self` excludes `&mut self`, so no concurrent writes race with this read.
         let page = unsafe { &*slab_state_mut(slab) };
         (page.id * Self::ALLOCS_PER_SLAB as u32) + slab_index
     }
 
-    pub fn id_to_alloc<T>(&self, id: u32) -> NonNull<T>
+    /// # Safety
+    ///
+    /// `id` must be an ID that `alloc_to_id` returned for a live allocation of this allocator.
+    pub unsafe fn id_to_alloc<T>(&self, id: u32) -> NonNull<T>
     where
-        A: IdToSlab<ALLOC_SIZE>,
+        A: IdToSlab,
     {
-        let slab = self.inner.id_to_slab(id / Self::ALLOCS_PER_SLAB as u32);
-        // SAFETY: `slab` is valid for entry lookup.
+        const { assert!(Self::MAX_ALLOCS <= 1usize << 32) };
+        // SAFETY: The caller guarantees `id` is live, so `id / Self::ALLOCS_PER_SLAB` is the ID of
+        // a slab that `self.inner` returned from `alloc_slab` and has not freed.
+        let slab = unsafe { self.inner.id_to_slab(id / Self::ALLOCS_PER_SLAB as u32) };
+        // SAFETY: `slab` is the live slab of `self` that holds `id`, which is in the `SLAB` state,
+        // and `id % Self::ALLOCS_PER_SLAB` is below `Self::ALLOCS_PER_SLAB`.
         let alloc = unsafe { Self::get_entry(slab, id % Self::ALLOCS_PER_SLAB as u32) };
         alloc.cast()
     }
@@ -482,24 +530,34 @@ impl<const ALLOC_SIZE: usize, A> PageSlabAllocator<ALLOC_SIZE, A> {
         &self.inner
     }
 
-    pub fn debug_free_all_slabs(self: Pin<&mut Self>) {
-        let this = self.project();
-        for p in this.full_slabs.iter() {
-            // SAFETY: `p` is valid for reads.
-            let slab = unsafe { &*slab_state_mut(NonNull::from(p)) };
-            heap::profile_track_free(slab.profile_cookie, page::SIZE);
+    /// Frees all slabs owned by this allocator through its provider, without deallocating
+    /// individual objects.
+    ///
+    /// # Safety
+    ///
+    /// No references to any allocation from this allocator may exist, and no allocation pointer
+    /// or ID from this allocator may be used or freed during or after calling this method.
+    #[cfg(ktest)]
+    pub unsafe fn debug_free_all_slabs(self: Pin<&mut Self>)
+    where
+        A: SlabProvider,
+    {
+        let mut this = self.project();
+        for mut list in [this.full_slabs, this.available_slabs] {
+            while let Some(slab) = list.as_mut().cursor_front_mut().erase() {
+                // SAFETY: `slab` was allocated by `this.inner`, was just erased from `list`, and
+                // the caller guarantees nothing uses its allocations afterwards.
+                unsafe { this.inner.as_mut().free_slab(slab) };
+            }
         }
-        for p in this.available_slabs.iter() {
-            // SAFETY: `p` is valid for reads.
-            let slab = unsafe { &*slab_state_mut(NonNull::from(p)) };
-            heap::profile_track_free(slab.profile_cookie, page::SIZE);
-        }
-        // SAFETY: Slabs in full_slabs and available_slabs are valid allocated PMM pages.
-        unsafe {
-            pmm::free_list(this.full_slabs);
-            pmm::free_list(this.available_slabs);
-        }
+        *this.allocated_slabs = 0;
     }
+}
+
+impl<const ALLOC_SIZE: usize, A: IdToSlab> PageSlabAllocator<ALLOC_SIZE, A> {
+    /// Every ID handed out by this allocator is in `[0, MAX_ALLOCS)`, so at most `MAX_ALLOCS`
+    /// allocations can be live at once.
+    pub const MAX_ALLOCS: usize = A::MAX_SLABS * Self::ALLOCS_PER_SLAB;
 }
 
 #[pin_init::pinned_drop]
@@ -510,72 +568,59 @@ impl<const ALLOC_SIZE: usize, A> PinnedDrop for PageSlabAllocator<ALLOC_SIZE, A>
     }
 }
 
-pub trait IdToSlab<const ALLOC_SIZE: usize> {
-    fn id_to_slab(&self, slab_id: u32) -> NonNull<VmPage>;
+/// # Safety
+///
+/// Implementors must ensure that:
+///
+/// - For every slab returned by `SlabProvider::alloc_slab`, `self` initializes `page.id` to an
+///   ID in `[0, MAX_SLABS)` before returning it, does not mutate `page.id` while the slab is
+///   live, and returns that same slab from `id_to_slab` for that ID until `free_slab`.
+/// - Every slab ID written to a slab's `page.id` is in `[0, MAX_SLABS)`.
+pub unsafe trait IdToSlab {
+    /// Every slab ID this provider produces is in `[0, MAX_SLABS)`.
+    const MAX_SLABS: usize;
+
+    /// Returns the live slab that `self` assigned `slab_id`.
+    ///
+    /// # Safety
+    ///
+    /// `slab_id` must be the ID of a slab that `self` returned from `alloc_slab` and has not freed.
+    unsafe fn id_to_slab(&self, slab_id: u32) -> NonNull<VmPage>;
 }
 
 /// A [`SlabProvider`] and [`IdToSlab`] implementation that supports a fixed number of slabs,
-/// as determined by `MAX_ALLOCS`, and statically pre-allocates an array of `SLABS_REQUIRED`
-/// slab pointers (8 bytes per slab).
-///
-/// The caller must specify `SLABS_REQUIRED` even though it's a function of `MAX_ALLOCS` and
-/// `ALLOC_SIZE`. Specifically, it must be `MAX_ALLOCS.div_ceil(page::SIZE / ALLOC_SIZE)`. We will
-/// be able to compute the size of this array using an expression over the generic parameters with
-/// the `generic_const_exprs` feature, when it becomes available.
+/// statically pre-allocating an array of `MAX_SLABS` slab pointers (8 bytes per slab).
 #[pin_data(PinnedDrop)]
-pub struct FixedIdSlabProvider<
-    const ALLOC_SIZE: usize,
-    const MAX_ALLOCS: usize,
-    const SLABS_REQUIRED: usize,
-    A = BaseSlabProvider,
-> {
-    slabs: [Option<NonNull<VmPage>>; SLABS_REQUIRED],
+pub struct FixedIdSlabProvider<const MAX_SLABS: usize> {
+    slabs: [Option<NonNull<VmPage>>; MAX_SLABS],
     #[pin]
-    inner: A,
+    inner: BaseSlabProvider,
 }
 
-impl<const ALLOC_SIZE: usize, const MAX_ALLOCS: usize, const SLABS_REQUIRED: usize>
-    FixedIdSlabProvider<ALLOC_SIZE, MAX_ALLOCS, SLABS_REQUIRED, BaseSlabProvider>
-{
+impl<const MAX_SLABS: usize> FixedIdSlabProvider<MAX_SLABS> {
     pub fn new() -> impl PinInit<Self, Infallible> {
-        const {
-            assert!(ALLOC_SIZE < page::SIZE);
-            assert!(mem::size_of::<Entry<ALLOC_SIZE>>() == ALLOC_SIZE);
-            assert!(ALLOC_SIZE >= mem::size_of::<u32>());
-
-            let allocs_per_slab = page::SIZE / ALLOC_SIZE;
-            let slabs_required =
-                PageSlabAllocator::<ALLOC_SIZE, BaseSlabProvider>::slabs_required(MAX_ALLOCS);
-            assert!(MAX_ALLOCS.is_multiple_of(allocs_per_slab));
-            assert!(SLABS_REQUIRED == slabs_required);
-        }
-
         pin_init::pin_init!(Self {
-            slabs: [None; SLABS_REQUIRED],
+            slabs: [None; MAX_SLABS],
             inner <- pin_init::init!(BaseSlabProvider {}),
         })
     }
 }
 
-// SAFETY: Delegates allocation and deallocation to `A: SlabProvider`, preserving the returned
+// SAFETY: Delegates allocation and deallocation to `BaseSlabProvider`, preserving the returned
 // `VmPage`'s `SLAB` state, unlinked status, and exclusive ownership of its list node, allocator
-// `slab` fields, and physmap backing page until `free_slab` (only setting `page.id` and recording
-// the pointer in `self.slabs` without dereferencing it in between). `FixedIdSlabProvider` is
-// `!Send` due to its `NonNull<VmPage>` array, so the `Self: Send` clause holds vacuously.
-unsafe impl<const ALLOC_SIZE: usize, const MAX_ALLOCS: usize, const SLABS_REQUIRED: usize, A>
-    SlabProvider for FixedIdSlabProvider<ALLOC_SIZE, MAX_ALLOCS, SLABS_REQUIRED, A>
-where
-    A: SlabProvider,
-{
+// `slab` fields, and physmap backing page until `free_slab` (only setting `page.id`, which
+// `BaseSlabProvider` leaves to its caller, and recording the pointer in `self.slabs` without
+// dereferencing it in between). `free_slab` callers preserve the `SLAB` state and `page.id`.
+// `FixedIdSlabProvider` is `!Send` due to its `NonNull<VmPage>` array, so the `Self: Send` clause
+// holds vacuously.
+unsafe impl<const MAX_SLABS: usize> SlabProvider for FixedIdSlabProvider<MAX_SLABS> {
     fn alloc_slab(self: Pin<&mut Self>) -> Result<NonNull<VmPage>, SlabAllocationError> {
+        // `id as u32` below must not truncate.
+        const { assert!(MAX_SLABS <= 1usize << 32) };
         let this = self.project();
         // Find an unused slot/id.
         let id = this.slabs.iter().position(|p| p.is_none()).ok_or(SlabAllocationError(()))?;
         let slab = this.inner.alloc_slab()?;
-
-        // SAFETY: We own this freshly allocated page.
-        let page = unsafe { slab.as_ref() };
-        unsafe { page.set_state(VmPageState(vm_page_state::SLAB)) };
 
         // SAFETY: `slab` is valid for writes.
         let page = unsafe { &mut *slab_state_mut(slab) };
@@ -604,111 +649,65 @@ where
 }
 
 #[pin_init::pinned_drop]
-impl<const ALLOC_SIZE: usize, const MAX_ALLOCS: usize, const SLABS_REQUIRED: usize, A> PinnedDrop
-    for FixedIdSlabProvider<ALLOC_SIZE, MAX_ALLOCS, SLABS_REQUIRED, A>
-{
+impl<const MAX_SLABS: usize> PinnedDrop for FixedIdSlabProvider<MAX_SLABS> {
     fn drop(self: Pin<&mut Self>) {
         let all_free = self.slabs.iter().all(|slab| slab.is_none());
         assert!(all_free);
     }
 }
 
-impl<const ALLOC_SIZE: usize, const MAX_ALLOCS: usize, const SLABS_REQUIRED: usize, A>
-    IdToSlab<ALLOC_SIZE> for FixedIdSlabProvider<ALLOC_SIZE, MAX_ALLOCS, SLABS_REQUIRED, A>
-{
-    fn id_to_slab(&self, slab_id: u32) -> NonNull<VmPage> {
+// SAFETY: `alloc_slab` sets `page.id` to the position `id` of a free entry of the `MAX_SLABS`-entry
+// `slabs` array, so it is in `[0, MAX_SLABS)`, before returning the slab, and records the slab at
+// `slabs[id]`. `SlabProvider` callers may not write `page.id`, so nothing else writes it while the
+// slab is live, and `free_slab` clears `slabs[id]` only when freeing it, so `id_to_slab` returns
+// that slab for that ID until then.
+unsafe impl<const MAX_SLABS: usize> IdToSlab for FixedIdSlabProvider<MAX_SLABS> {
+    const MAX_SLABS: usize = MAX_SLABS;
+
+    unsafe fn id_to_slab(&self, slab_id: u32) -> NonNull<VmPage> {
         let slab = self.slabs[slab_id as usize];
         slab.expect("slab for id is allocated")
     }
 }
 
 /// A [`PageSlabAllocator`] backed by [`FixedIdSlabProvider`] that guarantees all allocated IDs
-/// are within `[0, MAX_ALLOCS)`.
-///
-/// To achieve this, `MAX_ALLOCS` must be an exact multiple of the number of allocations per slab
-/// (`Self::ALLOCS_PER_SLAB`).
+/// are within `[0, Self::MAX_ALLOCS)`.
 ///
 /// Due to the static overhead per potential slab required by [`FixedIdSlabProvider`], this object
-/// can become quite large as `MAX_ALLOCS` grows. Users should check the resulting size of the
-/// allocator based on `ALLOC_SIZE` and `MAX_ALLOCS` to ensure it is within acceptable limits.
+/// can become quite large as `MAX_SLABS` grows. Users should check the resulting size of the
+/// allocator based on `MAX_SLABS` to ensure it is within acceptable limits.
 ///
 /// In most cases [`IdSlabAllocator`] is preferable, as it allocates slab metadata dynamically.
-pub type FixedIdSlabAllocator<
-    const ALLOC_SIZE: usize,
-    const MAX_ALLOCS: usize,
-    const SLABS_REQUIRED: usize,
-    A = BaseSlabProvider,
-> = PageSlabAllocator<ALLOC_SIZE, FixedIdSlabProvider<ALLOC_SIZE, MAX_ALLOCS, SLABS_REQUIRED, A>>;
+pub type FixedIdSlabAllocator<const ALLOC_SIZE: usize, const MAX_SLABS: usize> =
+    PageSlabAllocator<ALLOC_SIZE, FixedIdSlabProvider<MAX_SLABS>>;
 
-impl<const ALLOC_SIZE: usize, const MAX_ALLOCS: usize, const SLABS_REQUIRED: usize>
-    FixedIdSlabAllocator<ALLOC_SIZE, MAX_ALLOCS, SLABS_REQUIRED>
-{
+impl<const ALLOC_SIZE: usize, const MAX_SLABS: usize> FixedIdSlabAllocator<ALLOC_SIZE, MAX_SLABS> {
     pub fn new() -> impl PinInit<Self, Infallible> {
         PageSlabAllocator::new_with(FixedIdSlabProvider::new())
     }
 }
 
-/// See the comment over [`FixedIdSlabProvider`] for more about the only permissible values of
-/// `SLABS_REQUIRED` and `SLAB_ID_SLABS_REQUIRED`.
 #[pin_data]
-pub struct IdSlabProvider<
-    const ALLOC_SIZE: usize,
-    const MAX_ALLOCS: usize,
-    const SLABS_REQUIRED: usize,
-    const SLAB_ID_SLABS_REQUIRED: usize,
-    Slab = FixedIdSlabProvider<
-        { mem::size_of::<NonNull<VmPage>>() },
-        SLABS_REQUIRED,
-        SLAB_ID_SLABS_REQUIRED,
-        BaseSlabProvider,
-    >,
-    A = BaseSlabProvider,
-> {
+pub struct IdSlabProvider<Slab> {
     #[pin]
-    base: A,
+    base: BaseSlabProvider,
     /// The slab id allocator both allocates our unique slab ids, and provides the storage / mapping
-    /// from slab_id -> NonNull<VmPage>. Importantly it guarantees that its IDs are from
-    /// [0, SLABS_REQUIRED), which we need to then guarantee that our final IDs are from
-    /// [0, MAX_ALLOCS).
+    /// from slab_id -> NonNull<VmPage>. Importantly it guarantees that its IDs are in
+    /// `[0, Self::MAX_SLABS)`, which `PageSlabAllocator` needs to guarantee that its final IDs
+    /// are in `[0, PageSlabAllocator::MAX_ALLOCS)`.
     #[pin]
     slab_id_allocator: PageSlabAllocator<{ mem::size_of::<NonNull<VmPage>>() }, Slab>,
 }
 
-impl<
-    const ALLOC_SIZE: usize,
-    const MAX_ALLOCS: usize,
-    const SLABS_REQUIRED: usize,
-    const SLAB_ID_SLABS_REQUIRED: usize,
-    Slab,
-    A,
-> IdSlabProvider<ALLOC_SIZE, MAX_ALLOCS, SLABS_REQUIRED, SLAB_ID_SLABS_REQUIRED, Slab, A>
-{
+impl<Slab> IdSlabProvider<Slab> {
     pub fn new_with(
-        base: impl PinInit<A, Infallible>,
         slab_id_allocator: impl PinInit<
             PageSlabAllocator<{ mem::size_of::<NonNull<VmPage>>() }, Slab>,
             Infallible,
         >,
     ) -> impl PinInit<Self, Infallible> {
-        const {
-            let allocs_per_slab = page::SIZE / ALLOC_SIZE;
-            let slabs_required =
-                PageSlabAllocator::<ALLOC_SIZE, BaseSlabProvider>::slabs_required(MAX_ALLOCS);
-            assert!(MAX_ALLOCS.is_multiple_of(allocs_per_slab));
-            assert!(SLABS_REQUIRED == slabs_required);
-
-            let id_alloc_size = mem::size_of::<NonNull<VmPage>>();
-            let id_allocs_per_slab = page::SIZE / id_alloc_size;
-            let id_slabs_required = PageSlabAllocator::<
-                { mem::size_of::<NonNull<VmPage>>() },
-                BaseSlabProvider,
-            >::slabs_required(SLABS_REQUIRED);
-            assert!(SLABS_REQUIRED.is_multiple_of(id_allocs_per_slab));
-            assert!(SLAB_ID_SLABS_REQUIRED == id_slabs_required);
-        }
-
         pin_init::pin_init!(Self {
-            base <- base,
+            base <- pin_init::init!(BaseSlabProvider {}),
             slab_id_allocator <- slab_id_allocator,
         })
     }
@@ -720,44 +719,37 @@ impl<
     }
 }
 
-impl<
-    const ALLOC_SIZE: usize,
-    const MAX_ALLOCS: usize,
-    const SLABS_REQUIRED: usize,
-    const SLAB_ID_SLABS_REQUIRED: usize,
-    Slab,
-    A,
-> IdToSlab<ALLOC_SIZE>
-    for IdSlabProvider<ALLOC_SIZE, MAX_ALLOCS, SLABS_REQUIRED, SLAB_ID_SLABS_REQUIRED, Slab, A>
+// SAFETY: `alloc_slab` sets `page.id` to the ID of the `slab_id_allocator` slot that it stores the
+// slab in, before returning the slab. That ID is below `slab_id_allocator`'s `MAX_ALLOCS`, which is
+// `MAX_SLABS`, because `Slab` upholds `IdToSlab`. `SlabProvider` callers may not write `page.id`,
+// so nothing else writes it while the slab is live, and `free_slab` releases the slot only when
+// freeing the slab, so `id_to_slab` reads the slot and returns that slab for that ID until then.
+unsafe impl<Slab> IdToSlab for IdSlabProvider<Slab>
 where
-    Slab: IdToSlab<{ mem::size_of::<NonNull<VmPage>>() }>,
+    Slab: IdToSlab,
 {
-    fn id_to_slab(&self, slab_id: u32) -> NonNull<VmPage> {
-        let ptr: NonNull<NonNull<VmPage>> = self.slab_id_allocator.id_to_alloc(slab_id);
+    const MAX_SLABS: usize =
+        PageSlabAllocator::<{ mem::size_of::<NonNull<VmPage>>() }, Slab>::MAX_ALLOCS;
+
+    unsafe fn id_to_slab(&self, slab_id: u32) -> NonNull<VmPage> {
+        // SAFETY: The caller guarantees `slab_id` is live, which is a live slot ID.
+        let ptr: NonNull<NonNull<VmPage>> = unsafe { self.slab_id_allocator.id_to_alloc(slab_id) };
         // SAFETY: `slab_id_allocator` stores NonNull<VmPage> at this slot.
         unsafe { ptr.read() }
     }
 }
 
-// SAFETY: Delegates slab allocation and deallocation to `A: SlabProvider`, preserving the returned
+// SAFETY: Delegates slab allocation and deallocation to `BaseSlabProvider`, preserving the returned
 // `VmPage`'s `SLAB` state, unlinked status, and exclusive ownership of its list node, allocator
-// `slab` fields, and physmap backing page until `free_slab` (only writing `page.id` and storing the
-// pointer value in `slab_id_allocator` without dereferencing it in between). `IdSlabProvider` is
-// `Send` only when both `A: Send` and `slab_id_allocator: Send` (i.e. `Slab: Send`), in which case
-// `A`'s `SlabProvider` contract guarantees slabs are usable and freeable from any thread and
-// `slab_id_allocator` can deallocate the ID slot on any thread.
-unsafe impl<
-    const ALLOC_SIZE: usize,
-    const MAX_ALLOCS: usize,
-    const SLABS_REQUIRED: usize,
-    const SLAB_ID_SLABS_REQUIRED: usize,
-    Slab,
-    A,
-> SlabProvider
-    for IdSlabProvider<ALLOC_SIZE, MAX_ALLOCS, SLABS_REQUIRED, SLAB_ID_SLABS_REQUIRED, Slab, A>
+// `slab` fields, and physmap backing page until `free_slab` (only writing `page.id`, which
+// `BaseSlabProvider` leaves to its caller, and storing the pointer value in `slab_id_allocator`
+// without dereferencing it in between). `free_slab` callers preserve the `SLAB` state and
+// `page.id`. `IdSlabProvider` is `Send` only when `slab_id_allocator: Send` (i.e. `Slab: Send`), in
+// which case `BaseSlabProvider`'s `SlabProvider` contract guarantees slabs are usable and freeable
+// from any thread and `slab_id_allocator` can deallocate the ID slot on any thread.
+unsafe impl<Slab> SlabProvider for IdSlabProvider<Slab>
 where
-    A: SlabProvider,
-    Slab: SlabProvider + IdToSlab<{ mem::size_of::<NonNull<VmPage>>() }>,
+    Slab: SlabProvider + IdToSlab,
 {
     fn alloc_slab(self: Pin<&mut Self>) -> Result<NonNull<VmPage>, SlabAllocationError> {
         let mut this = self.project();
@@ -774,7 +766,8 @@ where
         }
         // The object id of our slot is our slab id, allowing us to go from id -> NonNull<VmPage>
         // later.
-        let slab_id = this.slab_id_allocator.as_mut().alloc_to_id(slab_ref);
+        // SAFETY: `slab_ref` is a live allocation of `this.slab_id_allocator`.
+        let slab_id = unsafe { this.slab_id_allocator.as_mut().alloc_to_id(slab_ref) };
         // SAFETY: `slab` is valid for writes.
         let page = unsafe { &mut *slab_state_mut(slab) };
         page.id = slab_id;
@@ -788,10 +781,13 @@ where
         let slab_id = page.id;
 
         let mut this = self.project();
-        let slab_ref: NonNull<NonNull<VmPage>> = this.slab_id_allocator.id_to_alloc(slab_id);
+        // SAFETY: `slab` is live, so its ID is a live slot of `slab_id_allocator`.
+        let slab_ref: NonNull<NonNull<VmPage>> =
+            unsafe { this.slab_id_allocator.id_to_alloc(slab_id) };
         // SAFETY: `slab_ref` is valid for reads.
         debug_assert_eq!(unsafe { slab_ref.read() }, slab);
-        // SAFETY: `slab_ref` was allocated by `this.slab_id_allocator`.
+        // SAFETY: `slab_ref` is the base pointer of a live, unfreed slot of
+        // `this.slab_id_allocator` with no active references and is not used after this call.
         unsafe {
             this.slab_id_allocator.as_mut().deallocate_object(slab_ref);
         }
@@ -802,17 +798,17 @@ where
     }
 }
 
-/// Slab allocator that can convert each allocation to/from a numerical ID, with the added guarantee
-/// that all IDs fall within `[0, MAX_ALLOCS)`. This implies that only up to `MAX_ALLOCS` can be
-/// allocated at one time. To achieve this it is a restriction that the maximum number of requested
-/// allocations be a common multiple of the number of allocations per slab and per ID slab.
+/// Slab allocator that can convert each allocation to/from a numerical ID, with the guarantee
+/// that all IDs fall within `[0, Self::MAX_ALLOCS)`, where `MAX_ALLOCS` is derived from
+/// `Slab::MAX_SLABS` and `ALLOC_SIZE`. Only up to `Self::MAX_ALLOCS` allocations can be live at
+/// once.
 ///
 /// The properties of this allocator are otherwise the same as the `PageSlabAllocator`, with the
 /// only dependency being direct PMM allocations, and slabs able to be cleaned up if they become
 /// fully free.
 ///
-/// This slab allocator uses the `FixedIdSlabAllocator` internally to allocate slab IDs by default.
-/// This works as follows:
+/// This slab allocator uses the `FixedIdSlabAllocator` internally to allocate slab IDs when built
+/// with `new()`. This works as follows:
 ///
 /// 1. Whenever this slab allocator allocates a slab, the `NonNull<VmPage>` pointing to that slab is
 ///    stored in the `FixedIdSlabAllocator`.
@@ -832,65 +828,20 @@ where
 /// `(size_of::<NonNull<VmPage>>() * ALLOC_SIZE) / (page::SIZE * page::SIZE)` bytes per allocation
 /// added.
 ///
-/// The rate of growth of the static metadata can be further reduced by adding additional levels of
-/// indirection for the slab id allocation by overriding the `Slab` generic argument.
-///
-/// See the comment over [`FixedIdSlabProvider`] for more about the only permissible values of
-/// `SLABS_REQUIRED` and `SLAB_ID_SLABS_REQUIRED`.
-pub type IdSlabAllocator<
-    const ALLOC_SIZE: usize,
-    const MAX_ALLOCS: usize,
-    const SLABS_REQUIRED: usize,
-    const SLAB_ID_SLABS_REQUIRED: usize,
-    Slab = FixedIdSlabProvider<
-        { mem::size_of::<NonNull<VmPage>>() },
-        SLABS_REQUIRED,
-        SLAB_ID_SLABS_REQUIRED,
-        BaseSlabProvider,
-    >,
-    A = BaseSlabProvider,
-> = PageSlabAllocator<
-    ALLOC_SIZE,
-    IdSlabProvider<ALLOC_SIZE, MAX_ALLOCS, SLABS_REQUIRED, SLAB_ID_SLABS_REQUIRED, Slab, A>,
->;
+/// The rate of growth of the static metadata can be further reduced by adding additional levels
+/// of indirection by nesting `IdSlabProvider`, as demonstrated by [`TwoLevelIdSlabAllocator`].
+pub type IdSlabAllocator<const ALLOC_SIZE: usize, Slab> =
+    PageSlabAllocator<ALLOC_SIZE, IdSlabProvider<Slab>>;
 
-impl<
-    const ALLOC_SIZE: usize,
-    const MAX_ALLOCS: usize,
-    const SLABS_REQUIRED: usize,
-    const SLAB_ID_SLABS_REQUIRED: usize,
->
-    IdSlabAllocator<
-        ALLOC_SIZE,
-        MAX_ALLOCS,
-        SLABS_REQUIRED,
-        SLAB_ID_SLABS_REQUIRED,
-        FixedIdSlabProvider<
-            { mem::size_of::<NonNull<VmPage>>() },
-            SLABS_REQUIRED,
-            SLAB_ID_SLABS_REQUIRED,
-            BaseSlabProvider,
-        >,
-        BaseSlabProvider,
-    >
+impl<const ALLOC_SIZE: usize, const MAX_ID_SLABS: usize>
+    IdSlabAllocator<ALLOC_SIZE, FixedIdSlabProvider<MAX_ID_SLABS>>
 {
     pub fn new() -> impl PinInit<Self, Infallible> {
-        PageSlabAllocator::new_with(IdSlabProvider::new_with(
-            pin_init::init!(BaseSlabProvider {}),
-            FixedIdSlabAllocator::new(),
-        ))
+        PageSlabAllocator::new_with(IdSlabProvider::new_with(FixedIdSlabAllocator::new()))
     }
 }
 
-impl<
-    const ALLOC_SIZE: usize,
-    const MAX_ALLOCS: usize,
-    const SLABS_REQUIRED: usize,
-    const SLAB_ID_SLABS_REQUIRED: usize,
-    Slab,
-    A,
-> IdSlabAllocator<ALLOC_SIZE, MAX_ALLOCS, SLABS_REQUIRED, SLAB_ID_SLABS_REQUIRED, Slab, A>
-{
+impl<const ALLOC_SIZE: usize, Slab> IdSlabAllocator<ALLOC_SIZE, Slab> {
     /// Total memory usage, in bytes, including any unused portions of slabs, not including the size
     /// of `self`.
     pub fn memory_usage(&self) -> usize {
@@ -899,38 +850,7 @@ impl<
     }
 }
 
-/// An example of overriding the `Slab` argument to provide an additional level of indirection for
+/// An example of nesting `IdSlabProvider` to provide an additional level of indirection for
 /// the ID allocation, limiting the growth of metadata by another multiple of the `page::SIZE`.
-///
-/// See the comment over [`FixedIdSlabProvider`] for more about the only permissible values of
-/// `SLABS_REQUIRED`, `LEVEL2_SLABS_REQUIRED` and `LEVEL2_SLAB_ID_SLABS_REQUIRED`.
-pub type TwoLevelIdSlabAllocator<
-    const ALLOC_SIZE: usize,
-    const MAX_ALLOCS: usize,
-    const SLABS_REQUIRED: usize,
-    const LEVEL2_SLABS_REQUIRED: usize,
-    const LEVEL2_SLAB_ID_SLABS_REQUIRED: usize,
-    A = BaseSlabProvider,
-> = PageSlabAllocator<
-    ALLOC_SIZE,
-    IdSlabProvider<
-        ALLOC_SIZE,
-        MAX_ALLOCS,
-        SLABS_REQUIRED,
-        LEVEL2_SLABS_REQUIRED,
-        IdSlabProvider<
-            { mem::size_of::<NonNull<VmPage>>() },
-            SLABS_REQUIRED,
-            LEVEL2_SLABS_REQUIRED,
-            LEVEL2_SLAB_ID_SLABS_REQUIRED,
-            FixedIdSlabProvider<
-                { mem::size_of::<NonNull<VmPage>>() },
-                LEVEL2_SLABS_REQUIRED,
-                LEVEL2_SLAB_ID_SLABS_REQUIRED,
-                BaseSlabProvider,
-            >,
-            BaseSlabProvider,
-        >,
-        A,
-    >,
->;
+pub type TwoLevelIdSlabAllocator<const ALLOC_SIZE: usize, const MAX_L2_ID_SLABS: usize> =
+    IdSlabAllocator<ALLOC_SIZE, IdSlabProvider<FixedIdSlabProvider<MAX_L2_ID_SLABS>>>;
