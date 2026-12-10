@@ -92,10 +92,6 @@ pub const ARCH_UNMAP_OPTION_ENLARGE: ArchUnmapOptions = 1 << 0;
 /// Requests that the accessed bit be harvested, and the page queues updated.
 pub const ARCH_UNMAP_OPTION_HARVEST: ArchUnmapOptions = 1 << 1;
 
-zr::static_assert!(ARCH_UNMAP_OPTION_NONE == bindings::ArchVmAspace_ArchUnmapOptions_None);
-zr::static_assert!(ARCH_UNMAP_OPTION_ENLARGE == bindings::ArchVmAspace_ArchUnmapOptions_Enlarge);
-zr::static_assert!(ARCH_UNMAP_OPTION_HARVEST == bindings::ArchVmAspace_ArchUnmapOptions_Harvest);
-
 /// Returns true if the MMU flags specify an uncached memory type.
 #[inline]
 pub const fn arch_mmu_flags_uncached(mmu_flags: ArchMmuFlags) -> bool {
@@ -940,28 +936,6 @@ zr::static_assert!(
 zr::static_assert!(
     core::mem::align_of::<ArchMmuFlags>() == core::mem::align_of::<bindings::arch_mmu_flags_t>()
 );
-
-/// C++ FFI entry point for `ArchVmAspace::Unmap`.
-///
-/// Only called by `zircon/kernel/vm/vm_object_paged.cc`.
-///
-/// # Safety
-///
-/// - `aspace` must be a valid, non-null, properly aligned reference to a live `ArchVmAspace` that
-///   is not concurrently destroyed for the duration of this call.
-/// - Caller must uphold [`ArchVmAspace::unmap`]'s preconditions on `aspace`, `vaddr`, `count`, and
-///   `enlarge`.
-// SAFETY: `rust_arch_vm_aspace_unmap` is a unique linker symbol matching `<vm/arch_vm_aspace.h>`.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn rust_arch_vm_aspace_unmap(
-    aspace: &ArchVmAspace,
-    vaddr: usize,
-    count: usize,
-    enlarge: ArchUnmapOptions,
-) -> zx_types::zx_status_t {
-    // SAFETY: Caller upholds `ArchVmAspace::unmap` preconditions.
-    Status::result_into_raw(unsafe { aspace.unmap(vaddr, count, enlarge) })
-}
 
 /// C++ FFI entry point for `ArchVmAspace::Query`.
 ///

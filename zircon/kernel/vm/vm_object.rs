@@ -524,6 +524,7 @@ pub trait VmObjectInterface: sealed::Sealed {
     unsafe fn set_mapping_cache_policy(&self, cache_policy: ArchMmuFlags) -> Result<(), Status>;
 
     /// Creates a copy-on-write clone VMO at the page-aligned offset and length.
+    /// Note: it is okay to start or extend past the size of the parent.
     fn create_clone(
         &self,
         _resizable: Resizability,

@@ -23,6 +23,13 @@
 // fbl::RefPtr<VmObject> and fbl::RefPtr<VmObjectPaged> and observe parent_vmo->num_children()
 // to verify when the child destructor actually runs.
 
+// Test-only functions in zircon/kernel/vm/vm_object_paged.rs. VMOs are created in Rust; each of
+// these returns an owned pointer, or null on failure.
+extern "C" {
+VmObjectPaged* rust_vm_object_paged_test_create(uint64_t size);
+VmObject* rust_vm_object_paged_test_create_clone(const VmObjectPaged* parent, uint64_t size);
+}
+
 namespace {
 
 template <typename RefType>
@@ -49,17 +56,18 @@ template <typename RefType>
 bool DropInScopeDefersToScopeExit() {
   BEGIN_TEST;
 
-  fbl::RefPtr<VmObjectPaged> parent;
-  ASSERT_EQ(ZX_OK, VmObjectPaged::Create(/*pmm_alloc_flags=*/0u, 0u, kPageSize, &parent));
+  fbl::RefPtr<VmObjectPaged> parent =
+      fbl::ImportFromRawPtr(rust_vm_object_paged_test_create(kPageSize));
+  ASSERT_NONNULL(parent);
   fbl::RefPtr<VmObject> parent_vmo = VmObjectPaged::into_vm_object(parent);
   ASSERT_EQ(0u, parent_vmo->num_children());
 
   {
     DeferredDeleteScope scope;
 
-    fbl::RefPtr<VmObject> child_vmo;
-    ASSERT_EQ(ZX_OK, parent->CreateClone(Resizability::NonResizable, SnapshotType::Full, 0,
-                                         kPageSize, false, &child_vmo));
+    fbl::RefPtr<VmObject> child_vmo =
+        fbl::ImportFromRawPtr(rust_vm_object_paged_test_create_clone(parent.get(), kPageSize));
+    ASSERT_NONNULL(child_vmo);
     fbl::RefPtr<RefType> child = ConvertChildRef<RefType>(ktl::move(child_vmo));
     ASSERT_NONNULL(child);
     ASSERT_EQ(1u, parent_vmo->num_children());
@@ -80,14 +88,15 @@ template <typename RefType>
 bool DropWithoutScopeDestroysSynchronously() {
   BEGIN_TEST;
 
-  fbl::RefPtr<VmObjectPaged> parent;
-  ASSERT_EQ(ZX_OK, VmObjectPaged::Create(/*pmm_alloc_flags=*/0u, 0u, kPageSize, &parent));
+  fbl::RefPtr<VmObjectPaged> parent =
+      fbl::ImportFromRawPtr(rust_vm_object_paged_test_create(kPageSize));
+  ASSERT_NONNULL(parent);
   fbl::RefPtr<VmObject> parent_vmo = VmObjectPaged::into_vm_object(parent);
   ASSERT_EQ(0u, parent_vmo->num_children());
 
-  fbl::RefPtr<VmObject> child_vmo;
-  ASSERT_EQ(ZX_OK, parent->CreateClone(Resizability::NonResizable, SnapshotType::Full, 0, kPageSize,
-                                       false, &child_vmo));
+  fbl::RefPtr<VmObject> child_vmo =
+      fbl::ImportFromRawPtr(rust_vm_object_paged_test_create_clone(parent.get(), kPageSize));
+  ASSERT_NONNULL(child_vmo);
   fbl::RefPtr<RefType> child = ConvertChildRef<RefType>(ktl::move(child_vmo));
   ASSERT_NONNULL(child);
   ASSERT_EQ(1u, parent_vmo->num_children());

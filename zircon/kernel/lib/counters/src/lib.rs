@@ -7,7 +7,7 @@
 use core::cell::UnsafeCell;
 use core::cmp::{max, min};
 use core::mem::{offset_of, size_of_val};
-use core::ptr;
+use core::ptr::{self, NonNull};
 use core::sync::atomic::{AtomicI64, Ordering};
 
 use crate::kernel::percpu::PerCpu;
@@ -117,12 +117,13 @@ impl CounterDesc {
         (end - begin) / size_of::<Descriptor>()
     }
 
-    pub fn vmo_data(&self) -> &'static [u8] {
-        let size = ptr::addr_of!(k_counter_desc_vmo_end) as usize
-            - ptr::addr_of!(k_counter_desc_vmo_begin) as usize;
-        // SAFETY: `k_counter_desc_vmo_begin` and `k_counter_desc_vmo_end` bound the static,
-        // page-aligned counter descriptor VMO region defined by `kernel.ld`.
-        unsafe { zr::slice_from_raw_parts(ptr::addr_of!(k_counter_desc_vmo_begin), size) }
+    /// Returns the start and the size in bytes of the static, page-aligned counter descriptor
+    /// VMO region defined by `kernel.ld`.
+    pub fn vmo_data(&self) -> (NonNull<u8>, usize) {
+        let begin = ptr::addr_of!(k_counter_desc_vmo_begin);
+        let size = ptr::addr_of!(k_counter_desc_vmo_end) as usize - begin as usize;
+        // SAFETY: The address of a static is not null.
+        (unsafe { NonNull::new_unchecked(begin.cast_mut()) }, size)
     }
 
     pub fn vmo_stream_size(&self) -> usize {
@@ -146,12 +147,13 @@ impl CounterArena {
             .wrapping_add(idx * CounterDesc::new().size())
     }
 
-    pub fn vmo_data(&self) -> &'static [u8] {
-        let size = ptr::addr_of!(kcounters_arena_page_end) as usize
-            - ptr::addr_of!(kcounters_arena) as usize;
-        // SAFETY: `kcounters_arena` and `kcounters_arena_page_end` bound the static,
-        // page-aligned counter arena VMO region defined by `kernel.ld`.
-        unsafe { zr::slice_from_raw_parts(ptr::addr_of!(kcounters_arena).cast::<u8>(), size) }
+    /// Returns the start and the size in bytes of the static, page-aligned counter arena VMO
+    /// region defined by `kernel.ld`.
+    pub fn vmo_data(&self) -> (NonNull<u8>, usize) {
+        let begin = ptr::addr_of!(kcounters_arena).cast::<u8>();
+        let size = ptr::addr_of!(kcounters_arena_page_end) as usize - begin as usize;
+        // SAFETY: The address of a static is not null.
+        (unsafe { NonNull::new_unchecked(begin.cast_mut()) }, size)
     }
 
     pub fn vmo_stream_size(&self) -> usize {

@@ -13,7 +13,7 @@ use super::*;
 /// transfer the reference and the held lock between slots with
 /// [`LockedRefPtr::move_into_empty`].
 #[pin_data]
-pub(super) struct LockedRefPtr {
+struct LockedRefPtr {
     /// Underlying object reference and lock.
     ///
     /// `guard` is declared before `ptr` as fields are dropped in declaration order: the lock has
@@ -73,7 +73,7 @@ unsafe impl PinInit<LockedRefPtr, Infallible> for AcquireLockedRefPtrInit {
 impl LockedRefPtr {
     /// Creates an empty `LockedRefPtr` that holds no reference and no lock.
     #[inline]
-    pub(super) fn empty() -> impl PinInit<Self> {
+    fn empty() -> impl PinInit<Self> {
         pin_init!(Self { guard <- CowLockGuard::empty(), ptr: None })
     }
 
@@ -132,7 +132,7 @@ impl LockedRefPtr {
     ///
     /// Must not be empty.
     #[inline]
-    pub(super) fn locked_mut<'s>(
+    fn locked_mut<'s>(
         self: Pin<&'s mut Self>,
     ) -> (&'s VmCowPages, &'s mut LockToken<'s, VmCowPagesLockClass>) {
         let this = self.project();
@@ -144,16 +144,24 @@ impl LockedRefPtr {
         (cow, unsafe { this.guard.token_mut_unchecked() }.reborrow())
     }
 
-    /// Returns the raw `VmCowPages` pointer held by `self`, without forming an intermediate
-    /// `&VmCowPages`.
+    /// Returns a new reference to the underlying `VmCowPages`, cloned from the one held here, and
+    /// an exclusive `LockToken` for its lock.
     ///
-    /// # Panics
-    ///
-    /// Panics if `self` is empty.
+    /// Must not be empty.
     #[inline]
-    pub(super) fn as_raw(&self) -> *const VmCowPages {
-        let ptr = self.ptr.as_ref().expect("LockedRefPtr::as_raw called on empty LockedRefPtr");
-        RefPtr::as_ptr(ptr)
+    fn clone_ptr_locked_mut<'s>(
+        self: Pin<&'s mut Self>,
+    ) -> (RefPtr<VmCowPages>, &'s mut LockToken<'s, VmCowPagesLockClass>) {
+        let this = self.project();
+        let cow = this
+            .ptr
+            .as_ref()
+            .expect("LockedRefPtr::clone_ptr_locked_mut called on empty LockedRefPtr")
+            .clone();
+        // SAFETY: `ptr` is `Some`, so per the struct invariant `guard` holds the lock of `*cow`,
+        // which is what `token_mut_unchecked` requires. The token is reborrowed for the borrow
+        // `'s` of `self`, during which `self` keeps holding that lock.
+        (cow, unsafe { this.guard.token_mut_unchecked() }.reborrow())
     }
 }
 
@@ -1129,50 +1137,65 @@ impl VmCowPages {
     /// Creates a copy-on-write clone with the desired parameters. This can fail due to various
     /// internal states not being correct.
     ///
-    /// On success the new clone, with its lock held, is moved into `cow_clone`, which must be
-    /// empty.
-    ///
     /// This may acquire the lock of each ancestor of `self` in turn, under the locking rules of
     /// [`LockedPtr::acquire_raw`]: the calling thread must be in a blockable context with no
     /// spinlocks held and no active `ChainLockTransaction`, must hold none of those locks, and
     /// under lockdep every `VmCowPages` lock it holds must have a lock order below that of each
     /// ancestor. As there, these are locking rules rather than `# Safety` obligations.
     ///
+    /// Invokes `on_created` with `&*token` (`self`'s lock token), the new clone, and an
+    /// exclusive `LockToken` for the clone's lock while both locks are held, releasing the clone's
+    /// lock when `on_created` returns.
+    ///
     /// # Safety
     ///
-    /// * `_token` must be for the lock of `self`, with no conflicting borrow of its page list live.
+    /// * `token` must be for the lock of `self`, with no conflicting borrow of its page list live.
     /// * `self` must be a visible node that is alive.
     /// * `range` must be page aligned.
     /// * `ops` must have been constructed for `self`.
-    #[inline(always)]
-    pub(super) unsafe fn create_clone_locked(
+    /// * `on_created` must transition the clone to `Alive` before it returns, which is while the
+    ///   lock of the clone is still held, and must pass the `RefPtr` it is given on to an owner
+    ///   that unlinks the clone via `dead_transition` / `maybe_dead_transition` before the final
+    ///   reference to it is dropped.
+    #[inline]
+    pub(in crate::vm) unsafe fn create_clone_locked<R, F>(
         &self,
-        _token: &mut LockToken<'_, VmCowPagesLockClass>,
+        token: &mut LockToken<'_, VmCowPagesLockClass>,
         snapshot_type: SnapshotType,
         require_unidirectional: bool,
         range: VmCowRange,
         ops: &DeferredOps<'_>,
-        cow_clone: Pin<&mut LockedRefPtr>,
-    ) -> Result<(), Status> {
-        // SAFETY: Forwarded from `# Safety`; `_token` witnesses an exclusive hold on `self.lock()`.
+        on_created: F,
+    ) -> Result<R, Status>
+    where
+        F: FnOnce(
+            &LockToken<'_, VmCowPagesLockClass>,
+            RefPtr<VmCowPages>,
+            &mut LockToken<'_, VmCowPagesLockClass>,
+        ) -> R,
+    {
+        ksync::lock!(let mut cow_clone = LockedRefPtr::empty());
+        // SAFETY: Forwarded from `# Safety`; `token` witnesses an exclusive hold on `self.lock()`.
         unsafe {
             self.create_clone_locked_impl(
                 snapshot_type,
                 require_unidirectional,
                 range,
                 ops,
-                cow_clone,
-            )
+                cow_clone.as_mut(),
+            )?;
         }
+        let (child_cow, child_token) = cow_clone.as_mut().clone_ptr_locked_mut();
+        Ok(on_created(token, child_cow, child_token))
     }
 
-    /// Outlined body of [`Self::create_clone_locked`], with the same locking rules.
+    /// Outlined body of [`Self::create_clone_locked`], with the same locking and panic rules.
     ///
     /// # Safety
     ///
     /// Same as [`Self::create_clone_locked`], with the calling thread holding the lock of `self`
     /// exclusively with no conflicting borrow of its locked state or page list live.
-    // Kept out of line: this keeps the clone creation out of the FFI entry point.
+    // Kept out of line: keeps clone creation out of the generic `create_clone_locked` wrapper.
     #[inline(never)]
     unsafe fn create_clone_locked_impl(
         &self,

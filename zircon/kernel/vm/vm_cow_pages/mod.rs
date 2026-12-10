@@ -234,7 +234,6 @@ enum PageSourceType {
 /// Controls the type of `VmPageOrMarker` slot in `self`'s `page_list` that can be overwritten by
 /// the `add_[new_]page[s]_locked` functions. It is the caller's responsibility to ensure that the
 /// previous content is dealt with correctly (e.g. any pages and compressed references are freed).
-#[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CanOverwriteSlot {
     /// Only overwrite empty slots.
@@ -248,25 +247,6 @@ pub enum CanOverwriteSlot {
     /// markers, zero markers and intervals), i.e. can overwrite all VmPageOrMarker types.
     PageOrRef = 3,
 }
-::zr::static_assert_size_and_align!(
-    CanOverwriteSlot,
-    core::mem::size_of::<bindings::VmCowPages_CanOverwriteSlot>(),
-    core::mem::align_of::<bindings::VmCowPages_CanOverwriteSlot>(),
-);
-::zr::static_assert!(
-    CanOverwriteSlot::Empty as u8 == bindings::VmCowPages_CanOverwriteSlot::Empty as u8
-);
-::zr::static_assert!(
-    CanOverwriteSlot::EmptyOrParent as u8
-        == bindings::VmCowPages_CanOverwriteSlot::EmptyOrParent as u8
-);
-::zr::static_assert!(
-    CanOverwriteSlot::ZeroMarkerOrInterval as u8
-        == bindings::VmCowPages_CanOverwriteSlot::ZeroMarkerOrInterval as u8
-);
-::zr::static_assert!(
-    CanOverwriteSlot::PageOrRef as u8 == bindings::VmCowPages_CanOverwriteSlot::PageOrRef as u8
-);
 
 #[derive(Debug, Copy, Clone)]
 pub struct VmCowPagesLockClass;
@@ -2635,7 +2615,7 @@ const _: () = {
 // and was never in a cursor list, as a cursor only moves to a node that is alive, and unless clone
 // creation made it, it was never in a child list either. Clone creation does link a new node,
 // still in `Init`, into the child list of its parent, but the caller that it hands the node to
-// makes it `Alive` before the lock of the node is released (`VmObjectPaged::CreateClone`), so the
+// makes it `Alive` before the lock of the node is released (`VmObjectPaged::create_clone`), so the
 // final reference to such a node is only released after its dead transition has unlinked it; and
 // `PinnedDrop::drop` asserts in all builds that a node that is destroyed has no parent, so a node
 // that is still linked is never freed. `PhysicalPageProvider::init_ptrs` requires the node to
@@ -8026,49 +8006,6 @@ unsafe fn unlink_discardable_tracker(cow: &VmCowPages, tracker: Pin<&Discardable
     unsafe { tracker.remove_from_discardable_list_locked(guard.as_mut().token_mut()) };
 }
 
-/// See `VmCowPages::create`. On success, an owned pointer to the new `VmCowPages` is written to
-/// `out_cow`, which the caller must adopt with `fbl::ImportFromRawPtr`.
-///
-/// This allocates from the kernel heap, so the caller must be in a blockable thread context.
-#[unsafe(no_mangle)]
-extern "C" fn rust_vm_cow_pages_create(
-    options: u32,
-    pmm_alloc_flags: u32,
-    size: u64,
-    discardable: bool,
-    out_cow: &mut *const VmCowPages,
-) -> Result<(), Status> {
-    let options = VmCowPagesOptions::from_bits(options).expect("invalid VmCowPagesOptions");
-    let cow = VmCowPages::create(options, pmm_alloc_flags, size, discardable)?;
-    *out_cow = RefPtr::into_raw(cow);
-    Ok(())
-}
-
-/// See `VmCowPages::create_external`. On success, an owned pointer to the new `VmCowPages` is
-/// written to `out_cow`, which the caller must adopt with `fbl::ImportFromRawPtr`.
-///
-/// This allocates from the kernel heap, so the caller must be in a blockable thread context.
-///
-/// # Safety
-///
-/// `src` must be an owned raw `PageSource` pointer exported via `fbl::ExportToRawPtr`, whose
-/// reference is transferred to this function.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn rust_vm_cow_pages_create_external(
-    src: NonNull<page_source_bindings::PageSource>,
-    options: u32,
-    size: u64,
-    out_cow: &mut *const VmCowPages,
-) -> Result<(), Status> {
-    // SAFETY: Per `# Safety`, `src` is an exported `RefPtr<PageSource>`, whose reference the
-    // `RefPtr` made here takes over.
-    let src = unsafe { RefPtr::from_raw(src.as_ptr().cast_const().cast::<PageSource>()) };
-    let options = VmCowPagesOptions::from_bits(options).expect("invalid VmCowPagesOptions");
-    let cow = VmCowPages::create_external(src, options, size)?;
-    *out_cow = RefPtr::into_raw(cow);
-    Ok(())
-}
-
 /// Destroys and frees `cow`, on behalf of the `fbl::RefPtr` that released the last reference to
 /// it.
 ///
@@ -8094,58 +8031,6 @@ unsafe extern "C" fn rust_vm_cow_pages_recycle(cow: NonNull<VmCowPages>) {
 #[inline]
 extern "C" fn rust_vm_cow_pages_lock(this: &VmCowPages) -> *mut VmCowPagesLock {
     this.lock_raw()
-}
-
-/// See `VmCowPages::set_paged_backlink_locked`.
-///
-/// # Safety
-///
-/// * The caller must hold `this.lock()` with no conflicting Rust borrow of the state it guards
-///   live.
-/// * `paged` must be null, or point to a live `VmObjectPaged` whose cow pages is `this` and whose
-///   full allocation provenance was exposed, and which clears the backlink again, with
-///   `this.lock()` held, before it is freed.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn rust_vm_cow_pages_set_paged_backlink_locked(
-    this: &VmCowPages,
-    paged: Option<NonNull<vm_object_paged_bindings::VmObjectPaged>>,
-) {
-    // SAFETY: Per `# Safety`, the caller holds `this.lock()` with no conflicting borrow live.
-    let mut token = unsafe { LockToken::new() };
-    // SAFETY: `token` was created just above for `this.lock()`, and `paged` is as
-    // `set_paged_backlink_locked` requires per `# Safety`.
-    unsafe { this.set_paged_backlink_locked(&mut token, paged) };
-}
-
-/// Returns the `VmObjectPaged` backlink of `this` (null if there is none), as it was passed to
-/// `rust_vm_cow_pages_set_paged_backlink_locked`.
-///
-/// # Safety
-///
-/// The caller must hold `this.lock()` with no conflicting Rust borrow of the state it guards
-/// live.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn rust_vm_cow_pages_get_paged_backlink_locked(
-    this: &VmCowPages,
-) -> Option<NonNull<vm_object_paged_bindings::VmObjectPaged>> {
-    // SAFETY: Per `# Safety`, the caller holds `this.lock()` with no conflicting borrow live.
-    let token = unsafe { LockToken::new() };
-    // SAFETY: `token` was created just above for `this.lock()`, which guards the backlink.
-    *unsafe { this.paged_ref.get(&token) }
-}
-
-/// See `VmCowPages::dump_locked`.
-///
-/// # Safety
-///
-/// The caller must hold `this.lock()` with no conflicting Rust borrow of the state it guards
-/// live.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn rust_vm_cow_pages_dump_locked(this: &VmCowPages, depth: u32, verbose: bool) {
-    // SAFETY: Per `# Safety`, the caller holds `this.lock()` with no conflicting borrow live.
-    let token = unsafe { LockToken::new() };
-    // SAFETY: `token` was created just above for `this.lock()`.
-    unsafe { this.dump_locked(&token, depth, verbose) };
 }
 
 /// See `VmCowPages::debug_dump_tree`.
@@ -8175,17 +8060,6 @@ unsafe extern "C" fn rust_vm_cow_pages_has_no_children_locked(this: &VmCowPages)
     // SAFETY: the C++ caller holds the lock (TA_REQ).
     let token = unsafe { LockToken::new() };
     this.has_no_children_locked(&token)
-}
-
-/// # Safety
-///
-/// * `this` must point to a valid `VmCowPages`.
-/// * The C++ caller must hold `lock()`.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn rust_vm_cow_pages_transition_to_alive_locked(this: &VmCowPages) {
-    // SAFETY: the C++ caller holds the lock (TA_REQ).
-    let mut token = unsafe { LockToken::new() };
-    this.transition_to_alive_locked(&mut token)
 }
 
 /// Returns the size in bytes of this cow pages range. This will always be a multiple of the page
@@ -8226,84 +8100,15 @@ unsafe fn copy_vmo_name_locked(
 }
 
 /// Returns the valid UTF-8 prefix of `buf` up to the first NUL byte.
-#[inline(always)]
-fn vmo_name_str(buf: &[u8; zx_types::ZX_MAX_NAME_LEN]) -> &str {
+#[cold]
+#[inline(never)]
+pub(in crate::vm) fn vmo_name_str(buf: &[u8; zx_types::ZX_MAX_NAME_LEN]) -> &str {
     let len = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
     let slice = &buf[..len];
     match core::str::from_utf8(slice) {
         Ok(s) => s,
         Err(e) => core::str::from_utf8(&slice[..e.valid_up_to()]).unwrap_or(""),
     }
-}
-
-/// See `VmCowPages::create_clone_locked`. On success, `on_created` is called once with `ctx` and a
-/// borrowed pointer to the new clone, whose lock is held for the duration of the callback and
-/// released before this returns. The callback is not called on failure.
-///
-/// TODO(https://fxbug.dev/531878739): Remove once `VmObjectPaged::CreateClone` is ported to Rust.
-///
-/// # Safety
-///
-/// * `cow` must point to a valid `VmCowPages` that is a visible node and is alive, and the caller
-///   must hold `cow.lock()` with no conflicting Rust borrow of the state it guards live.
-/// * `snapshot_type` must be a valid `SnapshotType` discriminant.
-/// * `range` must be page aligned.
-/// * `deferred` must point to a valid `DeferredOps` constructed for `cow`.
-/// * This may acquire the lock of each ancestor of `cow` in turn, and acquires the lock of each
-///   node it creates, so the caller must hold none of the locks of the ancestors of `cow` and must
-///   be in a blockable thread context, with no spinlocks held and no active
-///   `ChainLockTransaction`.
-/// * `on_created` must be safe to call with `ctx` and a pointer to the new clone, which is live
-///   for the duration of the callback. Because the clone is already linked into its parent's
-///   children list, `on_created` must take its own reference to the clone and ensure it is
-///   transitioned to `Alive` and unlinked via `DeadTransition` / `MaybeDeadTransition` before its
-///   final reference is dropped. It is called in the blockable thread context of the caller, with
-///   both `cow.lock()` and the lock of the clone held. It may re-enter the `rust_vm_cow_pages_*`
-///   functions that require the lock of the clone to be held on the clone: no Rust borrow of the
-///   state that either lock guards is live across the callback. It must not release either lock,
-///   and must not adopt the lock of the clone: this function owns that lock, and releases it after
-///   the callback has returned.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn rust_vm_cow_pages_create_clone_locked(
-    cow: &VmCowPages,
-    snapshot_type: SnapshotType,
-    require_unidirectional: bool,
-    range: VmCowRange,
-    deferred: &DeferredOps<'_>,
-    on_created: unsafe extern "C" fn(*mut c_void, *const VmCowPages),
-    ctx: *mut c_void,
-) -> Result<(), Status> {
-    // `child` keeps the new clone alive and its lock held until the callback has returned. It
-    // then releases the lock before it drops its reference.
-    ksync::lock!(let mut child = clone::LockedRefPtr::empty());
-    // SAFETY: Per `# Safety`, the caller holds `cow.lock()` exclusively with no conflicting borrow
-    // of the state it guards (which includes its page list) live.
-    let mut token = unsafe { LockToken::new() };
-    // SAFETY: `token` is for `cow.lock()`, `cow` is a visible node that is alive, `range` is page
-    // aligned, `deferred` was constructed for `cow`, and the calling thread may acquire the locks
-    // of the ancestors of `cow`.
-    let result = unsafe {
-        cow.create_clone_locked(
-            &mut token,
-            snapshot_type,
-            require_unidirectional,
-            range,
-            deferred,
-            child.as_mut(),
-        )
-    };
-    if result.is_ok() {
-        // `result` is `Ok`, so `child` holds the new clone and its lock. `as_raw` extracts the
-        // raw pointer from `RefPtr` without forming an intermediate `&VmCowPages`.
-        let child_ptr = child.as_raw();
-        // SAFETY: Per `# Safety`, `on_created` may be called with `ctx` and a pointer to the new
-        // clone, which `child_ptr` is: `child` keeps its reference to the clone, and the lock of
-        // the clone, until after the callback has returned. The caller holds `cow.lock()`.
-        // Nothing here borrows the state that either lock guards, so the callback may call back
-        // into the `rust_vm_cow_pages_*` functions for the clone.
-        unsafe { on_created(ctx, child_ptr) };
-    }
-    result
 }
 
 /// # Safety
@@ -8336,88 +8141,6 @@ unsafe extern "C" fn rust_vm_cow_pages_deferred_ops_destroy(ops: *mut DeferredOp
     unsafe {
         ptr::drop_in_place(ops);
     }
-}
-
-/// # Safety
-///
-/// * `this` must point to a valid `VmCowPages`, and the caller must hold `this.lock()`.
-/// * `page` must satisfy [`VmCowPages::add_new_page_locked`]'s preconditions: a valid non-null
-///   `VmPage` in the `ALLOC` state, exclusively owned, not in any page queue or container, with
-///   the physmap access `zero` requires.
-/// * `overwrite` must be a valid `CanOverwriteSlot` discriminant.
-/// * `released_page` must be null or point to an initialized `VmPageOrMarker` not holding a page
-///   or reference, with exclusive access for the duration of the call.
-/// * `deferred` must be null or point to an initialized `DeferredOps` constructed for `this`,
-///   exclusively accessed for the duration of the call, and pinned in memory until
-///   `rust_vm_cow_pages_deferred_ops_destroy` runs on it.
-/// * No Rust reference into the page list of `this` may be live, and this must not be called from
-///   a callback of a raw traversal of that page list (see `VmCowPages::begin_add_page_locked`).
-#[unsafe(no_mangle)]
-unsafe extern "C" fn rust_vm_cow_pages_add_new_page_locked(
-    this: &VmCowPages,
-    offset: u64,
-    page: VmPagePtr,
-    overwrite: CanOverwriteSlot,
-    released_page: Option<&mut VmPageOrMarker>,
-    zero: bool,
-    deferred: Option<Pin<&mut DeferredOps<'_>>>,
-) -> Result<(), Status> {
-    // SAFETY: The C++ caller holds `this.lock()` (TA_REQ).
-    let mut token = unsafe { LockToken::new() };
-    // SAFETY: Caller upholds `add_new_page_locked` safety preconditions; `token` was created just
-    // above for `this.lock()`, so it is for the lock of `this`.
-    let old =
-        unsafe { this.add_new_page_locked(&mut token, offset, page, overwrite, zero, deferred)? };
-    // The C++ caller may pass a null `released_page` only when `overwrite` cannot release a page.
-    if let Some(released_page) = released_page {
-        *released_page = old;
-    } else {
-        debug_assert!(!old.is_page_or_ref());
-    }
-    Ok(())
-}
-
-/// # Safety
-///
-/// * `this` must point to a valid `VmCowPages`, and the caller must hold `this.lock()`.
-/// * `pages` must point to a valid pinned `VmPageDoublyLinkedList`, exclusively accessed for the
-///   duration of the call, whose pages satisfy [`VmCowPages::add_new_pages_locked`]'s
-///   preconditions (`ALLOC` state, exclusively owned, not in any page queue or container, with the
-///   physmap access `zero` requires).
-/// * `overwrite` must be a valid `CanOverwriteSlot` discriminant.
-/// * `deferred` must be null or point to an initialized `DeferredOps` constructed for `this`,
-///   exclusively accessed for the duration of the call, and pinned in memory until
-///   `rust_vm_cow_pages_deferred_ops_destroy` runs on it.
-/// * No Rust reference into the page list of `this` may be live, and this must not be called from
-///   a callback of a raw traversal of that page list (see `VmCowPages::begin_add_page_locked`).
-#[unsafe(no_mangle)]
-unsafe extern "C" fn rust_vm_cow_pages_add_new_pages_locked(
-    this: &VmCowPages,
-    start_offset: u64,
-    pages: Pin<&mut VmPageDoublyLinkedList>,
-    overwrite: CanOverwriteSlot,
-    zero: bool,
-    deferred: Option<Pin<&mut DeferredOps<'_>>>,
-) -> Result<(), Status> {
-    // SAFETY: The C++ caller holds `this.lock()` (TA_REQ).
-    let mut token = unsafe { LockToken::new() };
-    // SAFETY: Caller upholds `add_new_pages_locked` safety preconditions; `token` was created just
-    // above for `this.lock()`, so it is for the lock of `this`.
-    unsafe { this.add_new_pages_locked(&mut token, start_offset, pages, overwrite, zero, deferred) }
-}
-
-/// # Safety
-///
-/// * `this` must point to a valid `VmCowPages`, and the caller must hold `this.lock()`.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn rust_vm_cow_pages_pin_range_locked(
-    this: &VmCowPages,
-    range: VmCowRange,
-) -> Result<(), Status> {
-    // SAFETY: The C++ caller holds `this.lock()` (TA_REQ).
-    let mut token = unsafe { LockToken::new() };
-    // SAFETY: Per `# Safety`, `token` witnesses `this.lock()`.
-    unsafe { this.pin_range_locked(&mut token, range) }
 }
 
 /// # Safety

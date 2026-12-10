@@ -228,17 +228,11 @@ kernel_bindgen_crate("arch-vm-aspace-bindings") {
     "ARCH_ASPACE_FLAG_.*",
     "ARCH_MMU_FLAG_.*",
   ]
-  type_allowlist = [
-    "ArchVmAspace_ArchUnmapOptions",
-    "arch_mmu_flags_t",
-  ]
+  type_allowlist = [ "arch_mmu_flags_t" ]
   explicit_padding = false
   additional_bindgen_flags = [ "--no-recursive-allowlist" ]
   raw_lines = [ "#![no_std]" ]
-  expect_lints = [
-    "non_camel_case_types",
-    "non_upper_case_globals",
-  ]
+  expect_lints = [ "non_camel_case_types" ]
 }
 
 kernel_bindgen_crate("vm-aspace-bindings") {
@@ -537,24 +531,16 @@ kernel_bindgen_crate("vm-object-paged-bindings") {
 
   notice_year = 2026
   function_allowlist = [
-    "cpp_vm_object_paged_create",
-    "cpp_vm_object_paged_create_clone",
-    "cpp_vm_object_paged_create_contiguous",
-    "cpp_vm_object_paged_create_external",
-    "cpp_vm_object_paged_create_from_wired_pages",
-    "cpp_vm_object_paged_dump",
+    "cpp_vm_object_paged_alloc_uninit",
     "cpp_vm_object_paged_free",
+    "cpp_vm_object_paged_free_uninit",
+    "cpp_vm_object_paged_init_in_place",
     "cpp_vm_object_paged_new",
   ]
   type_allowlist = [ "VmObjectPaged" ]
   type_blocklist = [
-    "PageSource",
-    "Resizability",
-    "SnapshotType",
     "VmCowPages",
-    "VmObject",
     "VmObjectPaged_.*",
-    "zx_status_t",
   ]
 
   # vm_object_paged.rs asserts that its VmObjectPaged matches the layout of
@@ -574,18 +560,10 @@ kernel_bindgen_crate("vm-object-paged-bindings") {
   function_blocklist = [ "VmObjectPaged_.*" ]
   additional_bindgen_flags = [ "--no-recursive-allowlist" ]
   expect_lints = [ "non_upper_case_globals" ]
-  deps = [
-    ":page-source-bindings",
-    ":vm-object-bindings",
-    "//sdk/rust/zx-types",
-  ]
 
   raw_lines = [
     "#![no_std]",
     "pub type VmCowPages = core::ffi::c_void;",
-    "use page_source_bindings::PageSource;",
-    "use vm_object_bindings::{Resizability, SnapshotType, VmObject};",
-    "use zx_types::zx_status_t;",
   ]
 }
 
@@ -652,7 +630,6 @@ kernel_bindgen_crate("vm-cow-pages-bindings") {
 
   notice_year = 2026
   type_allowlist = [
-    "VmCowPages_CanOverwriteSlot",
     "VmCowPages_DeferredOps",
     "VmCowPagesOptions",
     "VmCowRange",
@@ -663,16 +640,12 @@ kernel_bindgen_crate("vm-cow-pages-bindings") {
     "kVmCowPagesRefCounted.*",
   ]
   opaque_types = [ "VmCowPages_DeferredOps" ]
-  rustified_enum = [ "VmCowPages_CanOverwriteSlot" ]
   function_blocklist = [
     "VmCowPages_.*",
     "VmCowRange_.*",
   ]
   additional_bindgen_flags = [ "--no-recursive-allowlist" ]
-  expect_lints = [
-    "non_camel_case_types",
-    "non_upper_case_globals",
-  ]
+  expect_lints = [ "non_upper_case_globals" ]
 
   raw_lines = [ "#![no_std]" ]
 }

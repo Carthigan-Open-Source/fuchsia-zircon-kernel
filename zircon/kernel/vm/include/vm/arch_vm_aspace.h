@@ -11,7 +11,6 @@
 #include <sys/types.h>
 #include <zircon/types.h>
 
-#include <fbl/enum_bits.h>
 #include <fbl/macros.h>
 
 using arch_mmu_flags_t = uint8_t;
@@ -41,24 +40,10 @@ constexpr bool arch_mmu_flags_uncached(arch_mmu_flags_t mmu_flags) {
 
 // Opaque handle to the Rust-owned `ArchVmAspace` (zircon/kernel/vm/arch_vm_aspace.rs).
 //
-// Only the methods still called from C++ are exposed here (`Unmap` in
-// `zircon/kernel/vm/vm_object_paged.cc` and `Query` in `zircon/kernel/arch/riscv64/mp.cc`).
+// Only the methods still called from C++ are exposed here (`Query` in
+// `zircon/kernel/arch/riscv64/mp.cc`).
 class ArchVmAspace {
  public:
-  // Options for unmapping the given virtual address range.
-  // ArchUnmapOptions::Enlarge controls whether the unmap region can be extended to be larger, or if
-  // only the exact region may be unmapped. The unmap region might be extended, even if only
-  // temporarily, if large pages need to be split.
-  //
-  // ArchUnmapOptions::Harvest requests that the accessed bit be harvested, and the page queues
-  // updated.
-  enum class ArchUnmapOptions : uint8_t {
-    None = 0,
-    Enlarge = (1u << 0),
-    Harvest = (1u << 1),
-  };
-
-  zx_status_t Unmap(vaddr_t vaddr, size_t count, ArchUnmapOptions enlarge);
 #ifdef __riscv
   zx_status_t Query(vaddr_t vaddr, paddr_t* paddr, arch_mmu_flags_t* mmu_flags);
 #endif
@@ -70,21 +55,12 @@ class ArchVmAspace {
   DISALLOW_COPY_ASSIGN_AND_MOVE(ArchVmAspace);
 };
 
-FBL_ENABLE_ENUM_BITS(ArchVmAspace::ArchUnmapOptions)
-
-extern "C" {
-zx_status_t rust_arch_vm_aspace_unmap(ArchVmAspace* aspace, vaddr_t vaddr, size_t count,
-                                      uint8_t enlarge);
 #ifdef __riscv
+extern "C" {
 zx_status_t rust_arch_vm_aspace_query(ArchVmAspace* aspace, vaddr_t vaddr, paddr_t* paddr,
                                       arch_mmu_flags_t* mmu_flags);
-#endif
 }  // extern "C"
 
-inline zx_status_t ArchVmAspace::Unmap(vaddr_t vaddr, size_t count, ArchUnmapOptions enlarge) {
-  return rust_arch_vm_aspace_unmap(this, vaddr, count, static_cast<uint8_t>(enlarge));
-}
-#ifdef __riscv
 inline zx_status_t ArchVmAspace::Query(vaddr_t vaddr, paddr_t* paddr, arch_mmu_flags_t* mmu_flags) {
   return rust_arch_vm_aspace_query(this, vaddr, paddr, mmu_flags);
 }
