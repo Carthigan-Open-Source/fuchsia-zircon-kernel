@@ -13,6 +13,7 @@ load(
     "//build/bazel/rules/packages:fx_packaged_binary.bzl",
     "fx_packaged_binary",
 )
+load("//build/bazel/rules/testing:fx_bootfs_test.bzl", "fx_bootfs_test")
 load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
 
 package(default_applicable_licenses = ["//:license"])
@@ -77,4 +78,10 @@ fx_package(
 fx_test(
     name = "zx-test-package",
     package = ":zx-test-package-pkg",
+)
+
+fx_bootfs_test(
+    name = "zx-bootfs-test",
+    binary = ":zx-test",
+    test_name = "zx-test",
 )

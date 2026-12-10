@@ -20,6 +20,7 @@ bazel_test_suite("bazel_tests") {
     # Packaged into bringup bootfs via GN //src/bringup/tests:bootfs-tests,
     # not core/minimal images.
     "//zircon/system/ulib/test-utils/test:test-utils-bootfs-test",
+    "//zircon/system/ulib/zx/test:zx-bootfs-test",
   ]
 }
 
