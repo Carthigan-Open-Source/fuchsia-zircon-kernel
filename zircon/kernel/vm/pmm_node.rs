@@ -2960,12 +2960,6 @@ unsafe extern "C" fn rust_pmm_node_index_to_page(
     unsafe { node.index_to_page(index) }.as_ffi()
 }
 
-/// FFI wrapper for [`PmmNode::get_page_compression`]; see `PmmNode::GetPageCompression()`.
-#[unsafe(no_mangle)]
-extern "C" fn rust_pmm_node_get_page_compression(node: &PmmNode) -> *mut VmCompression {
-    node.page_compression_ptr().map_or(ptr::null_mut(), NonNull::as_ptr)
-}
-
 #[unsafe(no_mangle)]
 unsafe extern "C" fn rust_pmm_node_alloc_page(
     node: *mut PmmNode,

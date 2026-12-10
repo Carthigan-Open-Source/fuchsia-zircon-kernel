@@ -19,22 +19,6 @@
 // fbl::RefCounted in RegionOrMappingCommon, VmAspace, and VmObject must make the same choice.
 constexpr bool kRefCountedAdoptionValidator = ZX_DEBUG_ASSERT_IMPLEMENTED;
 
-// Size and alignment for VmCowPages state stored in C++ OpaqueStorage.
-#if WITH_LOCK_DEP
-#if EXPERIMENTAL_CONTINUOUS_PER_VMO_ATTRIBUTION_ENABLED
-constexpr size_t kVmCowPagesStateSize = 160;
-#else
-constexpr size_t kVmCowPagesStateSize = 152;
-#endif
-#else  // !WITH_LOCK_DEP
-#if EXPERIMENTAL_CONTINUOUS_PER_VMO_ATTRIBUTION_ENABLED
-constexpr size_t kVmCowPagesStateSize = 152;
-#else
-constexpr size_t kVmCowPagesStateSize = 144;
-#endif
-#endif  // WITH_LOCK_DEP
-constexpr size_t kVmCowPagesStateAlign = 8;
-
 // Size and alignment for VmAddressRegionSubregions stored in Rust.
 constexpr size_t kVmAddressRegionSubregionsSize = 8;
 constexpr size_t kVmAddressRegionSubregionsAlign = 8;

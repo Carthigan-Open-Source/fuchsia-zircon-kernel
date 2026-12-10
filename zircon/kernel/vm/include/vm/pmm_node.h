@@ -44,7 +44,6 @@ enum class PmmOptDelayReuse : bool { Default, Yes };
 
 class FreeLoanedPagesHolder;
 class PmmNode;
-class VmCompression;
 
 // Per numa node collection of pmm arenas and worker threads.
 //
@@ -89,10 +88,6 @@ class PmmNode {
   // destructed. Once this method is called on a given |flph| that object is effectively 'dead' and
   // is not allowed to be passed to any PmmNode methods.
   void FinishFreeLoanedPages(FreeLoanedPagesHolder& flph);
-
-  // Retrieve any page compression instance. If this returns non-null then it's return value will
-  // not change and the result can be cached.
-  VmCompression* GetPageCompression();
 };
 
 // Object for managing freeing of loaned pages via a temporary holding object. Can be instantiated

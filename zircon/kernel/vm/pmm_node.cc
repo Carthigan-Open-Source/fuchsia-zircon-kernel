@@ -12,8 +12,6 @@ vm_page_t* PmmNode::PaddrToPage(paddr_t addr) { return rust_pmm_node_paddr_to_pa
 
 vm_page_t* PmmNode::IndexToPage(uint32_t index) { return rust_pmm_node_index_to_page(this, index); }
 
-VmCompression* PmmNode::GetPageCompression() { return rust_pmm_node_get_page_compression(this); }
-
 zx::result<vm_page_t*> PmmNode::AllocPage(uint alloc_flags) {
   vm_page_t* page = nullptr;
   zx_status_t status = rust_pmm_node_alloc_page(this, alloc_flags, &page);

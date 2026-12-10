@@ -1282,11 +1282,19 @@ impl VmCowPages {
         // [new_pages_start, new_pages_start + new_pages_len) tracks the current run of
         // consecutive new pages added to this vmo.
         //
-        // All three counters are `Cell`s because `handle_add_page_error`, `handle_gap` and the
-        // callback given to `remove_pages_and_iterate_gaps` below share them.
-        let new_pages_start = Cell::new(start);
-        let new_pages_len = Cell::new(0u64);
-        let supplied_pages_len = Cell::new(0u64);
+        // Bundled into a single struct of `Cell`s so `handle_gap`, the callback given to
+        // `remove_pages_and_iterate_gaps`, and the outlined `handle_add_page_error` helper can
+        // share them through one pointer.
+        struct SupplyCounters {
+            new_pages_start: Cell<u64>,
+            new_pages_len: Cell<u64>,
+            supplied_pages_len: Cell<u64>,
+        }
+        let counters = SupplyCounters {
+            new_pages_start: Cell::new(start),
+            new_pages_len: Cell::new(0),
+            supplied_pages_len: Cell::new(0),
+        };
 
         let initial_list_position = pages.position();
         debug_assert_eq!(initial_list_position, 0);
@@ -1387,42 +1395,90 @@ impl VmCowPages {
             }
         };
 
-        let handle_add_page_error = |token: &LockToken<'_, VmCowPagesLockClass>,
-                                     deferred: Pin<&mut DeferredOps<'_>>,
-                                     status: Status,
-                                     offset: u64|
-         -> Status {
-            if self.node_has_parent_content_markers() {
+        /// Outlined error handler for `add_page_locked` / `add_new_page_locked` failures during
+        /// `supply_pages_locked`, so LTO does not duplicate it into `handle_gap` and the main loop.
+        ///
+        /// # Safety
+        ///
+        /// * `token` must be for `cow.lock()`, with no live reference or cursor into
+        ///   `cow.page_list`.
+        /// * `deferred` must have been constructed for `cow`.
+        /// * `[counters.new_pages_start, counters.new_pages_start + counters.new_pages_len)` must
+        ///   be a page-aligned subrange of `range` that satisfies the range clause of
+        ///   `VmCowPages::range_change_update_locked` for `cow` with a `deferred`: no unpinned
+        ///   subrange of it in `cow` or in a descendant of `cow` may include a page mapped in the
+        ///   kernel address space without `VMAR_FLAG_DEBUG_DYNAMIC_KERNEL_MAPPING`. Its slots need
+        ///   not have been empty before they were supplied: `SupplyOptions::TransferData` can
+        ///   overwrite a page or a reference.
+        #[inline(always)]
+        unsafe fn handle_add_page_error(
+            cow: &VmCowPages,
+            token: &LockToken<'_, VmCowPagesLockClass>,
+            deferred: Pin<&mut DeferredOps<'_>>,
+            status: Status,
+            offset: u64,
+            options: SupplyOptions,
+            counters: &SupplyCounters,
+        ) -> Status {
+            // `ALREADY_EXISTS` is handled, in the body, only for a node that takes no parent
+            // content markers, and `TransferData` must not get it for such a node.
+            debug_assert!(
+                status != Status::ALREADY_EXISTS
+                    || options != SupplyOptions::TransferData
+                    || cow.node_has_parent_content_markers()
+            );
+            // SAFETY: The contract of `handle_add_page_error_impl` is this function's.
+            unsafe { handle_add_page_error_impl(cow, token, deferred, status, offset, counters) }
+        }
+
+        /// Outlined body of `handle_add_page_error`.
+        ///
+        /// `token` is the reference that the caller has, passed on as it is: a token made here
+        /// would need a stack slot for its address to be passed to `range_change_update_locked`.
+        ///
+        /// # Safety
+        ///
+        /// Same as `handle_add_page_error`.
+        #[inline(never)]
+        unsafe fn handle_add_page_error_impl(
+            cow: &VmCowPages,
+            token: &LockToken<'_, VmCowPagesLockClass>,
+            deferred: Pin<&mut DeferredOps<'_>>,
+            status: Status,
+            offset: u64,
+            counters: &SupplyCounters,
+        ) -> Status {
+            if cow.node_has_parent_content_markers() {
                 return status;
             }
 
             if status == Status::ALREADY_EXISTS {
-                debug_assert!(options != SupplyOptions::TransferData);
                 // We hit the end of a run of absent pages, so notify the page source
                 // of any new pages that were added and reset the tracking variables.
-                let cur_new_len = new_pages_len.get();
+                let cur_new_len = counters.new_pages_len.get();
                 if cur_new_len > 0 {
-                    let cur_new_start = new_pages_start.get();
-                    // SAFETY: Per `# Safety`, `token` witnesses ownership of `self`'s own lock,
-                    // `[cur_new_start, cur_new_start + cur_new_len)` is a page-aligned subrange of
-                    // `range`, and these newly supplied slots were previously empty so no
-                    // kernel-mapped pages are in this subrange. Per `# Safety`, `deferred` was
-                    // constructed for `self`.
+                    let cur_new_start = counters.new_pages_start.get();
+                    // SAFETY: Per `# Safety`, `token` is for `cow.lock()`, `deferred` was
+                    // constructed for `cow`, and `[cur_new_start, cur_new_start + cur_new_len)`
+                    // is a page-aligned subrange of `range` that satisfies the range clause of
+                    // `range_change_update_locked` for `cow` and its descendants.
                     unsafe {
-                        self.range_change_update_locked(
+                        cow.range_change_update_locked(
                             token,
                             VmCowRange::new(cur_new_start, cur_new_len),
                             RangeChangeOp::Unmap,
                             Some(deferred),
                         );
                     }
-                    if let Some(ps) = self.page_source() {
+                    if let Some(ps) = cow.page_source() {
                         ps.on_pages_supplied(cur_new_start, cur_new_len);
                     }
                 }
-                new_pages_start.set(offset + (::page::SIZE as u64));
-                new_pages_len.set(0);
-                supplied_pages_len.set(supplied_pages_len.get() + (::page::SIZE as u64));
+                counters.new_pages_start.set(offset + (::page::SIZE as u64));
+                counters.new_pages_len.set(0);
+                counters
+                    .supplied_pages_len
+                    .set(counters.supplied_pages_len.get() + (::page::SIZE as u64));
                 Status::NEXT
             } else {
                 core::hint::cold_path();
@@ -1431,7 +1487,7 @@ impl VmCowPages {
                 assert!(status == Status::NO_MEMORY);
                 status
             }
-        };
+        }
 
         // Handles a gap `[gap_start, gap_end)` in the splice list. Not `#[inline(always)]`, unlike
         // the closure given to `remove_pages_and_iterate_gaps` below, which calls this for a gap:
@@ -1467,8 +1523,12 @@ impl VmCowPages {
                         deferred.as_mut().freed_list(self),
                     );
                 }
-                supplied_pages_len.set(supplied_pages_len.get() + (gap_dst_end - gap_dst_start));
-                new_pages_len.set(new_pages_len.get() + (gap_dst_end - gap_dst_start));
+                counters
+                    .supplied_pages_len
+                    .set(counters.supplied_pages_len.get() + (gap_dst_end - gap_dst_start));
+                counters
+                    .new_pages_len
+                    .set(counters.new_pages_len.get() + (gap_dst_end - gap_dst_start));
             } else {
                 // The pager API does not allow the source VMO of supply pages to have a page
                 // source, so we can assume that any empty pages are zeroes and insert explicit
@@ -1494,12 +1554,31 @@ impl VmCowPages {
                         )
                     } {
                         Err(status) => {
-                            let add_status = handle_add_page_error(
-                                token,
-                                deferred.as_mut(),
-                                status,
-                                zero_offset,
-                            );
+                            // SAFETY: Per `# Safety`, `token` is for `self.lock()` and `deferred`
+                            // was constructed for `self`. No reference or cursor into
+                            // `self.page_list` is live: this closure holds none, and the
+                            // traversal that it is called from is over the page list of `pages`.
+                            // `counters` tracks the current run of slots of `self` that this
+                            // call supplied, a page-aligned subrange of `range`. They were empty
+                            // before, except under `TransferData`, which can overwrite a page or
+                            // a reference and for which `any_pages_pinned_locked` found no pinned
+                            // page in `range` at the top of this function. What this call put in
+                            // them is not pinned either, and by the pinning invariants on
+                            // `VmCowPages` a page mapped in the kernel address space without
+                            // `VMAR_FLAG_DEBUG_DYNAMIC_KERNEL_MAPPING` is pinned through the node
+                            // it is mapped from, so no unpinned subrange of the run in `self` or
+                            // in a descendant includes such a page.
+                            let add_status = unsafe {
+                                handle_add_page_error(
+                                    self,
+                                    &*token,
+                                    deferred.as_mut(),
+                                    status,
+                                    zero_offset,
+                                    options,
+                                    &counters,
+                                )
+                            };
                             if add_status != Status::NEXT {
                                 core::hint::cold_path();
                                 return add_status;
@@ -1512,9 +1591,12 @@ impl VmCowPages {
                                 &mut old_page,
                                 zero_offset,
                             );
-                            new_pages_len.set(new_pages_len.get() + (::page::SIZE as u64));
-                            supplied_pages_len
-                                .set(supplied_pages_len.get() + (::page::SIZE as u64));
+                            counters
+                                .new_pages_len
+                                .set(counters.new_pages_len.get() + (::page::SIZE as u64));
+                            counters
+                                .supplied_pages_len
+                                .set(counters.supplied_pages_len.get() + (::page::SIZE as u64));
                         }
                     }
                 }
@@ -1604,12 +1686,25 @@ impl VmCowPages {
                                 let list = unsafe { deferred.as_mut().freed_list(self).list() };
                                 // SAFETY: `page` is a valid `VmPage` not in any list.
                                 unsafe { list.push_back_raw(page.as_non_null()) };
-                                return handle_add_page_error(
-                                    token,
-                                    deferred.as_mut(),
-                                    status,
-                                    dst_offset,
-                                );
+                                // SAFETY: Per `# Safety`, `token` is for `self.lock()` and
+                                // `deferred` was constructed for `self`. No reference or cursor
+                                // into `self.page_list` is live: this closure holds none, and the
+                                // traversal that it is called from is over the page list of
+                                // `pages`. `counters` tracks the current run of slots of `self`
+                                // that were empty and that this call supplied, a page-aligned
+                                // subrange of the range that is supplied. What it put in them is
+                                // not pinned, so it is not mapped in the kernel.
+                                return unsafe {
+                                    handle_add_page_error(
+                                        self,
+                                        &*token,
+                                        deferred.as_mut(),
+                                        status,
+                                        dst_offset,
+                                        options,
+                                        &counters,
+                                    )
+                                };
                             }
                         };
                         // Can't free pages from PhysicalPageProvider.
@@ -1638,12 +1733,28 @@ impl VmCowPages {
                             Ok(result) => result,
                             Err(status) => {
                                 core::hint::cold_path();
-                                return handle_add_page_error(
-                                    token,
-                                    deferred.as_mut(),
-                                    status,
-                                    dst_offset,
-                                );
+                                // SAFETY: As for the call to `handle_add_page_error` in
+                                // `handle_gap`: `token` is for `self.lock()`, `deferred` was
+                                // constructed for `self`, no reference or cursor into
+                                // `self.page_list` is live, and `counters` tracks the current run
+                                // of slots of `self` that this call supplied. They were empty
+                                // before, except under `TransferData`, which can overwrite a page
+                                // or a reference and which found no pinned page in `range`. No
+                                // unpinned subrange of the run in `self` or in a descendant
+                                // includes a page mapped in the kernel address space without
+                                // `VMAR_FLAG_DEBUG_DYNAMIC_KERNEL_MAPPING`, as such a page is
+                                // pinned through the node it is mapped from.
+                                return unsafe {
+                                    handle_add_page_error(
+                                        self,
+                                        &*token,
+                                        deferred.as_mut(),
+                                        status,
+                                        dst_offset,
+                                        options,
+                                        &counters,
+                                    )
+                                };
                             }
                         };
                         // If the content overwrite policy was `Empty`, the old page should be
@@ -1654,9 +1765,15 @@ impl VmCowPages {
                         handle_add_page_result(token, deferred.as_mut(), &mut result, dst_offset);
                     }
 
-                    new_pages_len.set(new_pages_len.get() + (::page::SIZE as u64));
-                    debug_assert!(new_pages_start.get() + new_pages_len.get() <= end);
-                    supplied_pages_len.set(supplied_pages_len.get() + (::page::SIZE as u64));
+                    counters
+                        .new_pages_len
+                        .set(counters.new_pages_len.get() + (::page::SIZE as u64));
+                    debug_assert!(
+                        counters.new_pages_start.get() + counters.new_pages_len.get() <= end
+                    );
+                    counters
+                        .supplied_pages_len
+                        .set(counters.supplied_pages_len.get() + (::page::SIZE as u64));
                     Status::NEXT
                 }
                 SplicePageOrGap::Gap(gap_start, gap_end) => {
@@ -1667,11 +1784,11 @@ impl VmCowPages {
 
         // Unless there was an error and we exited the loop early, then there should have been the
         // correct number of pages in the splice list.
-        debug_assert!((start + supplied_pages_len.get()) == end || status.is_err());
+        debug_assert!((start + counters.supplied_pages_len.get()) == end || status.is_err());
 
-        let final_new_len = new_pages_len.get();
+        let final_new_len = counters.new_pages_len.get();
         if final_new_len > 0 {
-            let final_new_start = new_pages_start.get();
+            let final_new_start = counters.new_pages_start.get();
             if options != SupplyOptions::TransferData {
                 // SAFETY: Per `# Safety`, `token` witnesses ownership of `self`'s own lock,
                 // `[final_new_start, final_new_start + final_new_len)` is a page-aligned subrange
@@ -1700,7 +1817,7 @@ impl VmCowPages {
         // In the case of `Ok(())` we should have supplied exactly as many pages as we
         // processed. In any other case the value is undefined.
         debug_assert!(
-            ((pages.position() - initial_list_position) == supplied_pages_len.get())
+            ((pages.position() - initial_list_position) == counters.supplied_pages_len.get())
                 || status.is_err()
         );
         status

@@ -15,8 +15,6 @@ source_set("vm") {
     "compression.cc",
     "pmm_node.cc",
     "vm_address_region_ffi.cc",
-    "vm_cow_pages.cc",
-    "vm_cow_pages_ffi.cc",
     "vm_mapping_ffi.cc",
     "vm_object.cc",
     "vm_object_ffi.cc",
@@ -84,7 +82,6 @@ kernel_bindgen_crate("vm-constants-rs") {
   notice_year = 2026
   var_allowlist = [
     "kRefCountedAdoptionValidator",
-    "kVmCowPagesState.*",
     "kVmPageList.*",
     "kPmmNodeIndexZeroBits",
     "kVmMappingProtectionRanges.*",
@@ -649,50 +646,24 @@ kernel_bindgen_crate("compressor-bindings") {
 
 kernel_bindgen_crate("vm-cow-pages-bindings") {
   visibility = [ ":*" ]
-  headers = [ "include/vm/vm_cow_pages_ffi.h" ]
+  headers = [ "include/vm/vm_cow_pages.h" ]
   non_rust_deps = [ ":vm" ]
   cpp = true
 
   notice_year = 2026
-  function_allowlist = [
-    "cpp_vm_cow_pages_state",
-    "cpp_vm_cow_pages_create",
-    "cpp_vm_cow_pages_free",
-    "cpp_vm_cow_pages_get_ref_counted",
-    "cpp_vm_cow_pages_lock_is_held",
-    "cpp_vm_cow_pages_discardable_tracker",
-    "cpp_vm_cow_pages_get_lock",
-    "cpp_vm_cow_pages_call_descendant_fn",
-    "cpp_vm_cow_pages_upgrade_from_raw",
-    "cpp_vm_cow_pages_get_paged_backlink_locked",
-    "cpp_vm_cow_pages_set_paged_backlink_locked",
-  ]
   type_allowlist = [
-    "PageSourceType",
-    "VmCowPages",
     "VmCowPages_CanOverwriteSlot",
     "VmCowPages_DeferredOps",
     "VmCowPagesOptions",
     "VmCowRange",
-    "DiscardableVmoTracker",
-    "VmCowPages_DiscardablePageCounts",
   ]
-  type_blocklist = [
-    "VmObjectPaged",
-    "VmPageDoublyLinkedList",
-    "zx_status_t",
-    "VmCowPages_DeferredOps_.*",
+  var_allowlist = [
+    "VmCowPagesOptions_.*",
+    "kVmCowPagesLock.*",
+    "kVmCowPagesRefCounted.*",
   ]
-  var_allowlist = [ "VmCowPagesOptions_.*" ]
-  opaque_types = [
-    "DiscardableVmoTracker",
-    "VmCowPages",
-    "VmCowPages_DeferredOps",
-  ]
-  rustified_enum = [
-    "PageSourceType",
-    "VmCowPages_CanOverwriteSlot",
-  ]
+  opaque_types = [ "VmCowPages_DeferredOps" ]
+  rustified_enum = [ "VmCowPages_CanOverwriteSlot" ]
   function_blocklist = [
     "VmCowPages_.*",
     "VmCowRange_.*",
@@ -703,14 +674,7 @@ kernel_bindgen_crate("vm-cow-pages-bindings") {
     "non_upper_case_globals",
   ]
 
-  deps = [ "//sdk/rust/zx-types" ]
-
-  raw_lines = [
-    "#![no_std]",
-    "use zx_types::zx_status_t;",
-    "pub type VmPageDoublyLinkedList = core::ffi::c_void;",
-    "pub type VmObjectPaged = core::ffi::c_void;",
-  ]
+  raw_lines = [ "#![no_std]" ]
 }
 
 kernel_rust_mod("vm-rs") {

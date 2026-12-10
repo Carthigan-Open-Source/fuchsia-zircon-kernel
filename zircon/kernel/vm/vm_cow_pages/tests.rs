@@ -15,8 +15,8 @@ use super::*;
 mod vm_cow_pages_rs {
     use super::clone::BATCH_PQ_UPDATE_BACKLINK_MAX_PAGES;
     use super::{
-        DeferredOps, LockedPtr, PAGE_CACHE, ScopedPageFreedList, SupplyOptions, VmCowPages,
-        VmCowRange,
+        DeferredOps, LifeCycle, LockedPtr, PAGE_CACHE, ScopedPageFreedList, SupplyOptions,
+        VmCowPages, VmCowPagesOptions, VmCowRange,
     };
     use crate::arch_rs::curr_cpu_num;
     use crate::kernel::thread::{AutoPreemptDisabler, ThreadPtr};
@@ -39,6 +39,28 @@ mod vm_cow_pages_rs {
         assert_ok, expect_eq, expect_err, expect_false, expect_true, unwrap_ok, unwrap_some,
     };
     use zx_status::Status;
+
+    /// Tests dropping a `VmCowPages` that never left `Init`.
+    #[test]
+    fn create_test() {
+        let page_size = ::page::SIZE as u64;
+
+        // A discardable node that never leaves `Init`, as when the creation of its
+        // `VmObjectPaged` fails, can be dropped: its tracker was never locked, so it is in no
+        // discardable list.
+        let cow = unwrap_ok!(VmCowPages::create(
+            VmCowPagesOptions::NONE,
+            pmm::ALLOC_FLAG_ANY,
+            page_size,
+            true
+        ));
+        expect_true!(cow.is_discardable());
+        {
+            ksync::lock!(let guard = cow.lock());
+            expect_true!(cow.life_cycle_locked(guard.token()) == LifeCycle::Init);
+        }
+        drop(cow);
+    }
 
     /// Tests various methods of VmCowRange.
     #[test]
@@ -751,7 +773,7 @@ mod vm_cow_pages_rs {
         drop(vmo);
     }
 
-    /// Tests `TreeWalkCursor` traversal/skip/reset and `debug_for_each_descendant`.
+    /// Tests `TreeWalkCursor` traversal/skip/reset and `debug_dump_tree`.
     #[test]
     fn tree_walk_cursor_and_descendants_test() {
         let _scanner_disable = AutoVmScannerDisable::new();
@@ -785,66 +807,52 @@ mod vm_cow_pages_rs {
         // Walk up to the hidden root of the hierarchy.
         let root_ref = hierarchy_root(&vmo);
 
-        // `debug_for_each_descendant` on the alive root visits all 5 nodes with max depth 2.
+        // `TreeWalkCursor::with` full pre-order walk visits all 5 nodes (root + 4 descendants)
+        // with max depth 2 and 3 leaves, tracking cumulative parent offsets and depths accurately
+        // across sibling subtrees.
+        let clone_b_paged = unwrap_some!(VmObject::downcast_paged(clone_b.clone()));
         let mut visited_count = 0usize;
-        let mut max_depth = 0u32;
+        let mut max_depth = 0i32;
         let mut leaf_count = 0usize;
-        assert_ok!(root_ref.debug_for_each_descendant(|node, tok, depth| {
-            visited_count += 1;
-            if depth > max_depth {
-                max_depth = depth;
-            }
-            if node.children_list_len_locked(tok) == 0 {
-                leaf_count += 1;
-            }
-            Ok(())
-        }));
-        expect_eq!(visited_count, 5);
-        expect_eq!(max_depth, 2);
-        expect_eq!(leaf_count, 3);
-
-        // `debug_for_each_descendant` stops early on `Err` and cleanly tears down the cursor.
-        let mut early_visits = 0usize;
-        expect_err!(
-            root_ref.debug_for_each_descendant(|_node, _tok, _depth| {
-                early_visits += 1;
-                if early_visits == 2 { Err(Status::STOP) } else { Ok(()) }
-            }),
-            Status::STOP
-        );
-        expect_eq!(early_visits, 2);
-
-        // `TreeWalkCursor::with` full pre-order walk visits the 4 non-root descendants, tracking
-        // cumulative parent offsets and depths accurately across sibling subtrees.
-        let clone_b_paged = VmObject::downcast_paged(clone_b.clone()).expect("clone is paged");
-        let mut walk_count = 0usize;
         let mut clone_b_offset = None;
         let mut clone_b_depth = None;
         let mut vmo_depth = None;
         let mut other_bad = false;
         TreeWalkCursor::with(&root_ref, |mut cursor| {
-            while cursor.as_mut().next_child() {
-                walk_count += 1;
-                let (cur, _tok) = cursor.cur();
-                let offset = cursor.current_offset();
+            loop {
+                visited_count += 1;
                 let depth = cursor.debug_depth();
-                if ptr::eq(cur, clone_b_paged.cow_pages()) {
+                if depth > max_depth {
+                    max_depth = depth;
+                }
+                let (node, tok) = cursor.cur();
+                let offset = cursor.current_offset();
+                if ptr::eq(node, &*root_ref) {
+                    other_bad |= offset != 0 || depth != 0;
+                } else if ptr::eq(node, clone_b_paged.cow_pages()) {
                     clone_b_offset = Some(offset);
                     clone_b_depth = Some(depth);
-                } else if ptr::eq(cur, vmo.cow_pages()) {
+                } else if ptr::eq(node, vmo.cow_pages()) {
                     other_bad |= offset != 0;
                     vmo_depth = Some(depth);
                 } else {
                     other_bad |= offset != 0 || depth != 1;
                 }
+                if node.children_list_len_locked(tok) == 0 {
+                    leaf_count += 1;
+                }
+                if !cursor.as_mut().next_child() {
+                    break;
+                }
             }
         });
-        expect_eq!(walk_count, 4);
+        expect_eq!(visited_count, 5);
+        expect_eq!(max_depth, 2);
+        expect_eq!(leaf_count, 3);
         expect_true!(clone_b_offset == Some(page_size));
         expect_true!(clone_b_depth == Some(2));
         expect_true!(vmo_depth == Some(2));
         expect_false!(other_bad);
-
         // `TreeWalkCursor::next_sibling` skips a node's subtree: descending once from the root and
         // then calling `next_sibling` visits only the 2 direct children of `root_ref`.
         let mut direct_children = 0usize;
@@ -878,8 +886,8 @@ mod vm_cow_pages_rs {
         drop(vmo);
         drop(root_ref);
 
-        // `debug_for_each_descendant` on a non-`Alive` (`Dead`) node takes the cold path without
-        // panicking in `TreeWalkCursor::with_locked` and invokes `visit` once at depth 0.
+        // `debug_dump_tree` on a non-`Alive` (`Dead`) node takes the cold path without panicking
+        // in `TreeWalkCursor::with_locked`.
         let dead_vmo = unwrap_ok!(VmObjectPaged::create(pmm::ALLOC_FLAG_ANY, 0, page_size));
         let dead_cow = RefPtr::from_ref(dead_vmo.cow_pages());
         drop(dead_vmo);
@@ -887,18 +895,7 @@ mod vm_cow_pages_rs {
             ksync::lock!(let guard = dead_cow.lock());
             expect_eq!(dead_cow.life_cycle_locked(guard.token()), LifeCycle::Dead);
         }
-        let mut dead_visits = 0usize;
-        let mut dead_depth = u32::MAX;
-        let mut dead_same_node = false;
-        assert_ok!(dead_cow.debug_for_each_descendant(|node, _tok, depth| {
-            dead_same_node = ptr::eq(node, &*dead_cow);
-            dead_visits += 1;
-            dead_depth = depth;
-            Ok(())
-        }));
-        expect_true!(dead_same_node);
-        expect_eq!(dead_visits, 1);
-        expect_eq!(dead_depth, 0);
+        dead_cow.debug_dump_tree();
     }
 
     /// Tests bidirectional clone page backlink updates across a `BatchPQUpdateBacklink` flush.

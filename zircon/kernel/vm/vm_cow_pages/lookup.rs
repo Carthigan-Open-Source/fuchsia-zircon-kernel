@@ -114,7 +114,7 @@ trait OwnedHierarchyWalk {
     ///
     /// If `Self` mutates slots in `cow`'s page list (`MutEntry` or `RefEntry`):
     ///
-    /// * `per_page_fn` and `per_gap_fn` must not access `cow.state().page_list` (other than through
+    /// * `per_page_fn` and `per_gap_fn` must not access `cow.page_list` (other than through
     ///   the `Self::Entry` passed to `per_page_fn`).
     /// * No reference or cursor into `cow`'s page list may be live across the call (obtained before
     ///   it and used during or after it). The traversal reads the page list and gives
@@ -179,7 +179,7 @@ impl OwnedHierarchyWalk for MutEntry {
     /// # Safety
     ///
     /// * `token` must be for the lock of `cow`.
-    /// * Neither `per_page_fn` nor `per_gap_fn` may access `cow.state().page_list` other than
+    /// * Neither `per_page_fn` nor `per_gap_fn` may access `cow.page_list` other than
     ///   through the `&mut VmPageOrMarker` passed to `per_page_fn`.
     /// * No reference or cursor into `cow`'s page list may be live across the call (obtained before
     ///   it and used during or after it).
@@ -215,7 +215,7 @@ impl OwnedHierarchyWalk for MutEntry {
         // one derived from `list`, and the only nodes removed are those it erases.
         let list = unsafe { cow.page_list_locked_ptr_unchecked(token) };
         // SAFETY: Contract of `remove_pages_and_iterate_gaps_ptr`: `list` points to the page list
-        // inside `cow.state()`, whose lock is held, so it is valid and no other thread accesses
+        // inside `cow`, whose lock is held, so it is valid and no other thread accesses
         // it. `list` comes from the `KCell`'s `UnsafeCell`, not from a `&VmPageList` or
         // `&mut VmPageList`, and no reference into the list is live across the call (`# Safety`).
         // The callbacks reach the list only through the slot handed to `per_page` (`# Safety`),
@@ -246,7 +246,7 @@ impl OwnedHierarchyWalk for RefEntry {
     /// # Safety
     ///
     /// * `token` must be for the lock of `cow`.
-    /// * Neither `per_page_fn` nor `per_gap_fn` may access `cow.state().page_list` other than
+    /// * Neither `per_page_fn` nor `per_gap_fn` may access `cow.page_list` other than
     ///   through the `VmPageOrMarkerRef` passed to `per_page_fn`.
     /// * No reference or cursor into `cow`'s page list may be live across the call (obtained before
     ///   it and used during or after it).
@@ -281,7 +281,7 @@ impl OwnedHierarchyWalk for RefEntry {
         // or cursor into it from before the call is in use.
         let list = unsafe { cow.page_list_locked_ptr_unchecked(token) };
         // SAFETY: Contract of `for_every_page_and_gap_in_range_raw`: `list` points to the page
-        // list inside `cow.state()`, whose lock is held, so it is valid and no other thread
+        // list inside `cow`, whose lock is held, so it is valid and no other thread
         // accesses it. `list` comes from the `KCell`'s `UnsafeCell`, not from a `&VmPageList` or
         // `&mut VmPageList`, and no reference into the list is live across the call (`# Safety`).
         // The callbacks reach the list only through the slot handed to `per_page` (`# Safety`),

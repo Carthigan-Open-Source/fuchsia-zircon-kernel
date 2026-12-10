@@ -18,10 +18,6 @@ void VmCompression::Decompress(CompressedRef ref, void* page_dest, uint32_t* met
 
 void VmCompression::Free(CompressedRef ref) { rust_vm_compression_free(this, ref.value()); }
 
-uint32_t VmCompression::GetMetadata(CompressedRef ref) {
-  return rust_vm_compression_get_metadata(this, ref.value());
-}
-
 void VmCompression::SetMetadata(CompressedRef ref, uint32_t metadata) {
   rust_vm_compression_set_metadata(this, ref.value(), metadata);
 }

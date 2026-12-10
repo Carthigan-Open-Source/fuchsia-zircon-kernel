@@ -47,11 +47,6 @@ class VmCompression final : public fbl::RefCounted<VmCompression>,
   // that the temporary reference was placed into is held.
   void Free(CompressedRef ref);
 
-  // Retrieve the metadata for the original page referred to by ref.
-  //
-  // This may only be called if the VMO lock for the VMO that ref was placed into is held.
-  uint32_t GetMetadata(CompressedRef ref);
-
   // Set the metadata for the original page referred to by ref.
   //
   // This may only be called if the VMO lock for the VMO that ref was placed into is held.

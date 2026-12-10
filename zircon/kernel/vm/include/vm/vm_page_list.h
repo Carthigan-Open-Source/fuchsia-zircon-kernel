@@ -98,11 +98,6 @@ class VmPageOrMarker {
     return ReferenceValue(raw_ & ~BIT_MASK32(ReferenceValue::kAlignBits));
   }
 
-  uint32_t GetMarkerShareCount() const {
-    DEBUG_ASSERT(IsMarker());
-    return raw_ >> kMarkerShareCountShift;
-  }
-
   bool IsPage() const { return !IsEmpty() && (GetType() == kPageType); }
   bool IsMarker() const { return GetType() == kZeroMarkerType; }
   bool IsEmpty() const {
@@ -111,8 +106,6 @@ class VmPageOrMarker {
   }
   bool IsReference() const { return GetType() == kReferenceType; }
   bool IsPageOrRef() const { return IsPage() || IsReference(); }
-  bool IsInterval() const { return GetType() == kIntervalType; }
-  bool IsParentContent() const { return GetType() == kParentContentType; }
 
   VmPageOrMarker& operator=(VmPageOrMarker&& other) noexcept {
     // Forbid overriding content, as that would leak it.
@@ -124,30 +117,6 @@ class VmPageOrMarker {
   bool operator==(const VmPageOrMarker& other) const { return raw_ == other.raw_; }
 
   bool operator!=(const VmPageOrMarker& other) const { return raw_ != other.raw_; }
-
-  // Interval type full bit allocation, from LSB to MSB:
-  // Type: 2b = 11 | SentinelType: 2b | IntervalType: 2b | DirtyState: 2b | Length: 24b
-  // note: Length is only valid when the DirtyState is Dirty.
-
-  // Sentinel types that are used to represent a sparse page interval.
-  enum class SentinelType : uint32_t {
-    // Represents a single page interval.
-    Slot = 0,
-    // The first page of a multi-page interval.
-    Start,
-    // The last page of a multi-page interval.
-    End,
-    NumSentinels,
-  };
-
-  // Getters and setters for the interval type.
-  bool IsIntervalStart() const {
-    return IsInterval() && GetIntervalSentinel() == SentinelType::Start;
-  }
-  bool IsIntervalEnd() const { return IsInterval() && GetIntervalSentinel() == SentinelType::End; }
-  bool IsIntervalSlot() const {
-    return IsInterval() && GetIntervalSentinel() == SentinelType::Slot;
-  }
 
  private:
   explicit VmPageOrMarker(uint32_t raw) : raw_(raw) {}
@@ -162,24 +131,11 @@ class VmPageOrMarker {
   static constexpr uint32_t kIntervalType = 0b011;
   static constexpr uint32_t kParentContentType = 0b100;
 
-  static constexpr uint32_t kMarkerShareCountShift = kTypeBits;
-  static_assert(kMarkerShareCountShift == kVmPageListTypeBits);
-
   // Ensure the reference values have alignment such the type bits can be set without overlapping
   // actual ref being stored. Unlike the page type, which does not allow the 0 value to be stored, a
   // ref value of 0 is valid and may be stored.
   static_assert(ReferenceValue::kAlignBits == kTypeBits);
 
-  // In addition to storing the type for an interval, we also need to track the type of interval
-  // sentinel: the start, the end, or a single slot marker.
-  static constexpr int kIntervalSentinelBits = 2;
-  static_assert(static_cast<int>(SentinelType::NumSentinels) <= (1 << kIntervalSentinelBits));
-  static constexpr int kIntervalSentinelShift = kTypeBits;
-  SentinelType GetIntervalSentinel() const {
-    return static_cast<SentinelType>(
-        (raw_ & (BIT_MASK(kIntervalSentinelBits) << kIntervalSentinelShift)) >>
-        kIntervalSentinelShift);
-  }
   uint32_t GetType() const { return raw_ & BIT_MASK(kTypeBits); }
 
   uint32_t Release() {
@@ -220,24 +176,6 @@ class VmPageListNode final {
   // Creates a new VmPageListNode. Must be deleted using the specified deleter.
   static VmPlnOwner Create();
 
-  static uint64_t end_offset(uint64_t base_offset) {
-    DEBUG_ASSERT(NodeOffset(base_offset) == base_offset);
-    const uint64_t end = base_offset + (kPageFanOut * kPageSize);
-    // By construction the node cannot overflow, but the compiler does not know this. By explicitly
-    // telling it some checks can be avoided as the compiler does not have to consider the case
-    // where end wrapped.
-    if (end <= base_offset) {
-      __builtin_unreachable();
-    }
-    return end;
-  }
-
-  // for every page or marker in the node call the passed in function.
-  template <typename PTR_TYPE, typename F>
-  zx_status_t ForEveryPage(uint64_t base, F func) const {
-    return ForEveryPageInRange<PTR_TYPE>(this, base, func, base, end_offset(base));
-  }
-
   // Returns true if there are no pages or references owned by this node. Meant to check whether the
   // node has any resource that needs to be returned.
   bool HasNoPageOrRef() const {
@@ -271,26 +209,6 @@ class VmPageListNode final {
   }
 
  private:
-  template <typename PTR_TYPE, typename S, typename F>
-  static zx_status_t ForEveryPageInRange(S self, uint64_t base, F func, uint64_t start_offset,
-                                         uint64_t end_offset) {
-    // Assert that the requested range is sensible and falls within our nodes actual offset range.
-    DEBUG_ASSERT(end_offset >= start_offset);
-    DEBUG_ASSERT(start_offset >= base);
-    DEBUG_ASSERT(end_offset <= VmPageListNode::end_offset(base));
-    const size_t start = (start_offset - base) / kPageSize;
-    const size_t end = (end_offset - base) / kPageSize;
-    for (size_t i = start; i < end; i++) {
-      if (!self->pages_[i].IsEmpty()) {
-        zx_status_t status = func(PTR_TYPE{&self->pages_[i]}, base + i * kPageSize);
-        if (status != ZX_ERR_NEXT) {
-          return status;
-        }
-      }
-    }
-    return ZX_ERR_NEXT;
-  }
-
   VmPageOrMarker pages_[kPageFanOut];
 };
 
@@ -321,12 +239,6 @@ class VmPageList final {
 
   DISALLOW_COPY_AND_ASSIGN_ALLOW_MOVE(VmPageList);
 
-  // walk the page tree, calling the passed in function on every tree node.
-  template <typename F>
-  zx_status_t ForEveryPage(F per_page_func) const {
-    return ForEveryPage<const VmPageOrMarker*>(this, per_page_func);
-  }
-
   // Returns true if the page list does not own any pages or references. Meant to check whether the
   // page list has any resource that needs to be returned.
   bool HasNoPageOrRef() const;
@@ -340,20 +252,6 @@ class VmPageList final {
 
  private:
   static uint64_t NodeOffset(uint64_t offset) { return VmPageListNode::NodeOffset(offset); }
-
-  template <typename PTR_TYPE, typename S, typename F>
-  static zx_status_t ForEveryPage(S self, F per_page_func) {
-    for (auto [node_offset, node] : self->list_) {
-      zx_status_t status = node->template ForEveryPage<PTR_TYPE>(node_offset, per_page_func);
-      if (status != ZX_ERR_NEXT) {
-        if (status == ZX_ERR_STOP) {
-          break;
-        }
-        return status;
-      }
-    }
-    return ZX_OK;
-  }
 
   using NodeList = btree::BTree<uint64_t, VmPlnOwner>;
   NodeList list_;

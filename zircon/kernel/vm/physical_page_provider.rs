@@ -32,7 +32,6 @@ use fbl::{DoublyLinkedList, DoublyLinkedListContainable, Recyclable, RefPtr, ref
 use ksync::{KMutex, LockToken, guarded, kcell_init};
 use page_bindings::vm_page_state;
 use pin_init::{pin_data, pinned_drop, stack_pin_init};
-use vm_cow_pages_bindings::VmCowPages as CppVmCowPages;
 use zx_status::Status;
 use zx_types::{ZX_OK, zx_status_t};
 
@@ -108,7 +107,7 @@ pub struct PhysicalPageProvider {
     /// `wait_on_event`, each document why it is live there. It must never be dereferenced in
     /// `drop`: a `PageRequest` can keep our `PageSource` (and hence us) alive past the
     /// `VmCowPages` lifetime (https://fxbug.dev/565516649).
-    cow_pages: AtomicPtr<CppVmCowPages>,
+    cow_pages: AtomicPtr<VmCowPages>,
 
     /// Same write-once discipline as `phys_base`.
     page_source: AtomicPtr<PageSource>,
@@ -199,7 +198,7 @@ impl PhysicalPageProvider {
     /// dropped.
     unsafe fn init_ptrs(
         &self,
-        cow_pages: *mut CppVmCowPages,
+        cow_pages: *mut VmCowPages,
         page_source: *mut PageSource,
         phys_base: u64,
     ) {
@@ -1043,7 +1042,7 @@ pub extern "C" fn rust_physical_page_provider_create_page_source(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_physical_page_provider_init_ptrs(
     provider: &PhysicalPageProvider,
-    cow_pages: *mut CppVmCowPages,
+    cow_pages: *mut VmCowPages,
     page_source: *mut PageSource,
     phys_base: u64,
 ) {

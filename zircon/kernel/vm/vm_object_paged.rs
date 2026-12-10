@@ -1565,9 +1565,13 @@ impl VmObjectPaged {
             debug_assert!(unsafe { self.cow_pages.get_paged_backlink_locked(token) }.is_none());
             let paged_backlink = popped.get_ref();
             // SAFETY: Per `# Safety`, `token` witnesses `self.cow_pages`'s lock. `paged_backlink`
-            // is a reference sharing `self.cow_pages`, and clears or replaces the backlink in its
-            // own `destroy` before it is freed.
-            unsafe { self.cow_pages.set_paged_backlink_locked(token, Some(paged_backlink)) };
+            // is a reference sharing `self.cow_pages`, `as_raw` recovers its exposed allocation
+            // provenance, and it clears or replaces the backlink in its own `destroy` before it is
+            // freed.
+            unsafe {
+                self.cow_pages
+                    .set_paged_backlink_locked(token, NonNull::new(paged_backlink.as_raw()))
+            };
             // SAFETY: `paged_backlink` shares `self.cow_pages`, so `token` witnesses the lock
             // guarding its live, initialized reference list, and nothing else borrows that list
             // while it is held. It is a pinned heap object distinct from `self` (it was linked in

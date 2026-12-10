@@ -31,13 +31,13 @@ impl LockClass for TreeWalkCursorLockClass {
 /// Guard holding the `lock` of a [`TreeWalkCursorNode`].
 type TreeWalkCursorGuard<'a> = KMutexGuard<'a, TreeWalkCursorLockClass, TrackedCriticalMutex>;
 
-/// Tag for the `root_cursor_list` of a `VmCowPages` (`VmCowPagesState::root_cursor_list`).
+/// Tag for the `root_cursor_list` of a `VmCowPages` (`VmCowPages::root_cursor_list`).
 // Safety invariant: Private to this module. A `TreeWalkCursorNode::root_node` is linked in at most
 // one `root_cursor_list`, that of the root of the cursor, and is only accessed with the lock of
 // that `VmCowPages` held.
 pub(super) struct RootListTag;
 
-/// Tag for the `cur_cursor_list` of a `VmCowPages` (`VmCowPagesState::cur_cursor_list`).
+/// Tag for the `cur_cursor_list` of a `VmCowPages` (`VmCowPages::cur_cursor_list`).
 // Safety invariant: Private to this module. A `TreeWalkCursorNode::cur_node` is linked in at most
 // one `cur_cursor_list`, that of the current node of the cursor, and is only accessed with the
 // lock of that `VmCowPages` held.
@@ -244,9 +244,7 @@ impl TreeWalkCursorNode {
     /// Returns the pointer that the `root` and `cur` backlinks of a cursor store for `cow`.
     #[inline]
     fn backlink(cow: &VmCowPages) -> NonNull<VmCowPages> {
-        // SAFETY: `as_raw` returns the address of `cow`, which is not null. It gives a pointer to
-        // the whole object, rather than one that is derived from the shared reference.
-        unsafe { NonNull::new_unchecked(cow.as_raw().cast::<VmCowPages>()) }
+        NonNull::from(cow)
     }
 
     /// Returns the root of the cursor, or `None` if the cursor was erased.
@@ -1411,10 +1409,10 @@ impl<'c> TreeWalkCursor<'c> {
                 // SAFETY: `cur_token` is for the lock of `cur`, which `cur_locked` holds.
                 let child = unsafe { cur.first_child_locked(cur_token) }
                     .expect("a node with a non-zero child count has a first child");
-                let child = child.as_raw().cast::<VmCowPages>();
+                let child = child.as_raw();
                 // SAFETY: `child` is in the child list of `cur`, whose lock is held, so it is live
                 // for the duration of the call. It is a `VmCowPages`, a reference-counted object
-                // that `VmCowPages::recycle` frees. `as_raw` gives a pointer to the whole object.
+                // that `VmCowPages::recycle` frees through any pointer to it.
                 unsafe { RefPtr::make_ref_ptr_upgrade_from_raw(child) }
                     .expect("a child in the child list of its parent must be live")
             };
@@ -1622,7 +1620,7 @@ impl<'c> TreeWalkCursor<'c> {
         let mut cur_locked = this.cur_locked;
         // Declared before `guard` so any `RefPtr<VmCowPages>` is dropped after `node.lock` is
         // released (and prior iterations' references are dropped inside `call_unlocked`), avoiding
-        // running `~VmCowPages()` under `node.lock`.
+        // running `VmCowPages::recycle` under `node.lock`.
         let mut cur_ref: Option<RefPtr<VmCowPages>> = None;
         let result = {
             // We must do this loop as the lock ordering is vmo->cursor and so in between dropping

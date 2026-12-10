@@ -20,7 +20,6 @@ void rust_vm_compression_recycle(VmCompression* compression);
 void rust_vm_compression_decompress(const VmCompression* compression, uint32_t ref, void* page_dest,
                                     uint32_t* metadata_dest);
 void rust_vm_compression_free(const VmCompression* compression, uint32_t ref);
-uint32_t rust_vm_compression_get_metadata(const VmCompression* compression, uint32_t ref);
 void rust_vm_compression_set_metadata(const VmCompression* compression, uint32_t ref,
                                       uint32_t metadata);
 void rust_vm_compression_acquire_compressor(const VmCompression* compression,

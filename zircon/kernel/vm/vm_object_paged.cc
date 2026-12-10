@@ -20,7 +20,6 @@
 
 #include <fbl/alloc_checker.h>
 #include <ktl/utility.h>
-#include <vm/discardable_vmo_tracker.h>
 #include <vm/page_source.h>
 #include <vm/physical_page_provider.h>
 #include <vm/physmap.h>
@@ -95,25 +94,16 @@ zx_status_t VmObjectPaged::CreateCommon(uint32_t pmm_alloc_flags, uint32_t optio
     return ZX_ERR_OUT_OF_RANGE;
   }
 
-  fbl::AllocChecker ac;
-
-  ktl::unique_ptr<DiscardableVmoTracker> discardable = nullptr;
-  if (options & kDiscardable) {
-    discardable = ktl::make_unique<DiscardableVmoTracker>(&ac);
-    if (!ac.check()) {
-      return ZX_ERR_NO_MEMORY;
-    }
-  }
-
   // This function isn't used to create slices or pager-backed VMOs, so VmCowPageOptions can be
   // kNone.
   fbl::RefPtr<VmCowPages> cow_pages;
   zx_status_t status = VmCowPages::Create(VmCowPagesOptions::kNone, pmm_alloc_flags, size,
-                                          ktl::move(discardable), &cow_pages);
+                                          (options & kDiscardable) != 0, &cow_pages);
   if (status != ZX_OK) {
     return status;
   }
 
+  fbl::AllocChecker ac;
   auto vmo = fbl::AdoptRef<VmObjectPaged>(new (&ac) VmObjectPaged(options, ktl::move(cow_pages)));
   if (!ac.check()) {
     return ZX_ERR_NO_MEMORY;

@@ -53,9 +53,10 @@ use crate::vm::page::{VmPageDoublyLinkedList, VmPagePtr};
 use crate::vm::vm::{
     oom_ktrace_duration, vm_ktrace_duration, vm_ktrace_flow_begin, vm_ktrace_flow_end,
 };
+use crate::vm::vm_address_region::{allocate_exposed, free_exposed};
 use core::cell::{Cell, UnsafeCell};
 use core::convert::Infallible;
-use core::ffi::{c_char, c_uint};
+use core::ffi::c_char;
 use core::fmt;
 use core::mem::MaybeUninit;
 use core::pin::Pin;
@@ -63,7 +64,8 @@ use core::ptr::NonNull;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use fbl::{
     BoxRecyclable, Canary, DoublyLinkedList, DoublyLinkedListContainable, DoublyLinkedListNode,
-    HasRefCount, Recyclable, RefPtr, WavlTree, WavlTreeContainable, WavlTreeNode, ref_counted,
+    HasRefCount, Recyclable, RefPtr, UninitRecyclable, WavlTree, WavlTreeContainable, WavlTreeNode,
+    ref_counted,
 };
 use ksync::{KMutex, LockToken, guarded};
 use page_source_bindings as bindings;
@@ -946,7 +948,6 @@ type RequestTree = WavlTree<u64, NonNull<PageRequest>>;
 /// Object which provides pages to a vm_object.
 #[guarded]
 #[ref_counted]
-#[derive(Recyclable)]
 #[pin_data(PinnedDrop)]
 #[repr(C)]
 pub struct PageSource {
@@ -993,6 +994,55 @@ pub struct PageSource {
 unsafe impl Send for PageSource {}
 // SAFETY: See the `Send` implementation above.
 unsafe impl Sync for PageSource {}
+
+// SAFETY: `allocate` is not overridden (so it returns `Err(AllocError)`). A `PageSource` is only
+// constructed in place by `PageSource::create_inner` via `fbl::pin_make_ref_counted!`, in
+// storage that `allocate_exposed` returned (which exposes the full allocation provenance for later
+// `free_exposed` via `kalloc::DefaultAllocator`, which is thread-safe), so every `PageSource` that
+// `recycle` is given was allocated that way and is not dropped while any reference remains.
+unsafe impl Recyclable for PageSource {
+    /// Destroys and frees a `PageSource` whose final reference has been released.
+    ///
+    /// Kept cold and out of line so destruction is not inlined into every `RefPtr` drop.
+    ///
+    /// # Safety
+    ///
+    /// See [`Recyclable::recycle`], with one requirement relaxed: `ptr` may have any provenance,
+    /// such as that of a pointer derived from a shared reference (`RefPtr::from_ref`), as the
+    /// `PageSource` is dropped and freed through the provenance that `allocate_exposed` exposed for
+    /// its allocation.
+    #[cold]
+    #[inline(never)]
+    unsafe fn recycle(ptr: NonNull<Self>) {
+        // SAFETY: Per `Recyclable::recycle`, `ptr` points to a valid, initialized `PageSource` in
+        // storage returned by `allocate_exposed`, with no remaining references, and is not used
+        // afterwards.
+        unsafe { free_exposed(ptr) };
+    }
+}
+
+// SAFETY: As for `Recyclable` above: `allocate_uninit` allocates via `allocate_exposed`
+// (`kalloc::Box::try_new_uninit`), and `recycle_uninit` reclaims that uninitialized `kalloc::Box`
+// without dropping `Self`.
+unsafe impl UninitRecyclable for PageSource {
+    fn allocate_uninit() -> Result<NonNull<MaybeUninit<Self>>, kalloc::AllocError> {
+        allocate_exposed()
+    }
+
+    /// Reclaims uninitialized storage returned by [`Self::allocate_uninit`] without dropping
+    /// `Self`.
+    ///
+    /// # Safety
+    ///
+    /// See [`UninitRecyclable::recycle_uninit`]: `ptr` must have been returned by
+    /// [`Self::allocate_uninit`], must have no remaining references, and must not be used
+    /// afterwards.
+    unsafe fn recycle_uninit(ptr: NonNull<MaybeUninit<Self>>) {
+        // SAFETY: Per `UninitRecyclable::recycle_uninit`, `ptr` was allocated as a `kalloc::Box` by
+        // `allocate_uninit` and has no remaining references.
+        drop(unsafe { kalloc::Box::from_non_null(ptr) });
+    }
+}
 
 #[pinned_drop]
 impl PinnedDrop for PageSource {
@@ -2433,12 +2483,6 @@ pub extern "C" fn rust_page_source_close(src: &PageSource) {
 #[unsafe(no_mangle)]
 pub extern "C" fn rust_page_source_properties(src: &PageSource) -> PageSourceProperties {
     src.properties()
-}
-
-/// FFI for `PageSource::dump`.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_page_source_dump(src: &PageSource, depth: c_uint, max_items: u32) {
-    src.dump(depth, max_items);
 }
 
 /// FFI for `PageSource::paged_vmo_lock`.

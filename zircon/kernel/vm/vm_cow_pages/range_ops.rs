@@ -217,7 +217,7 @@ impl VmCowPages {
         // of `self`, which is a multiple of the page size and is where the range ends. For the last
         // clause: the range runs to the end of `self`, so afterwards no part of it can see the
         // parent, as `parent_limit` is at most the size of `self` (the invariant of
-        // `VmCowPagesState::parent_limit`).
+        // `VmCowPages::parent_limit`).
         unsafe {
             self.release_owned_pages_range_locked(token, start, len, parent, freed_list);
         }
@@ -283,7 +283,7 @@ impl VmCowPages {
         let _do_record = ::zr::defer(|| {
             let removed = populated_slots_removed_from_this.get();
             if removed > 0 {
-                // SAFETY: `tracker_ptr` points to `self.state().continuous_attribution_tracker`
+                // SAFETY: `tracker_ptr` points to `self.continuous_attribution_tracker`
                 // (obtained up front so `_do_record` does not borrow `token` across the body),
                 // `self`'s lock is held for the entire duration of this function, and no other
                 // reference to `self`'s tracker is live when this deferred closure runs on return.

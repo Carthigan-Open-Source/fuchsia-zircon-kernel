@@ -1083,22 +1083,6 @@ pub unsafe extern "C" fn rust_vm_compression_free(compression: &VmCompression, r
     }
 }
 
-/// Retrieves metadata for `raw_ref`.
-///
-/// # Safety
-///
-/// The caller must ensure that `compression` is a valid shared reference and uphold the `# Safety`
-/// contract of [`VmCompression::get_metadata`].
-// SAFETY: Globally unique symbol name matching the C declaration in `vm/compression_ffi.h`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_vm_compression_get_metadata(
-    compression: &VmCompression,
-    raw_ref: u32,
-) -> u32 {
-    // SAFETY: Discharged by caller's `# Safety` precondition.
-    unsafe { compression.get_metadata(CompressedRef::new(raw_ref)) }
-}
-
 /// Sets metadata for `raw_ref`.
 ///
 /// # Safety

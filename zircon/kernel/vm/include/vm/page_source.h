@@ -110,7 +110,6 @@ zx_status_t rust_page_source_request_dirty_transition(PageSource* src, PageReque
 void rust_page_source_detach(PageSource* src);
 void rust_page_source_close(PageSource* src);
 PageSourceProperties rust_page_source_properties(const PageSource* src) __PURE;
-void rust_page_source_dump(const PageSource* src, uint depth, uint32_t max_items);
 Lock<Mutex>* rust_page_source_paged_vmo_lock(PageSource* src);
 bool rust_page_source_get_provider_koid(const PageSource* src, zx_koid_t* out_koid);
 }
@@ -194,10 +193,6 @@ class PageSource final : public fbl::RefCounted<PageSource>, public fbl::Recycla
   // The returned properties can assumed to be const and never change. As such the caller may cache
   // them.
   PageSourceProperties properties() const { return rust_page_source_properties(this); }
-
-  // Prints state of the page source and any pending requests. The maximum number of requests
-  // printed is capped by |max_items|.
-  void Dump(uint depth, uint32_t max_items) const { rust_page_source_dump(this, depth, max_items); }
 
   // Method for the VmCowPages to retrieve the lock for paged VMOs.
   // See VmCowPages::DeferredOps.

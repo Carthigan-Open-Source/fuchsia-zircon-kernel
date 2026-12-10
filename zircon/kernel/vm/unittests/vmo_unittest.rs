@@ -36,8 +36,8 @@ mod vmo_rs {
     use crate::vm::scanner::AutoVmScannerDisable;
     use crate::vm::vm_aspace::{Type, VmAspace, vmm_flag};
     use crate::vm::vm_cow_pages::{
-        DeferredOps, EvictionAction, RangeChangeOp, ReplaceTarget, VmCowPages, VmCowRange,
-        VmCowReclaimFailure,
+        DeferredOps, EvictionAction, RangeChangeOp, ReplaceTarget, VmCowPages, VmCowPagesOptions,
+        VmCowRange, VmCowReclaimFailure,
     };
     use crate::vm::vm_object::{
         EvictionHint, Resizability, SnapshotType, SupplyOptions, VmObject, VmObjectInterface,
@@ -3203,7 +3203,7 @@ mod vmo_rs {
             drop(vmo);
         }
         // Cancelling (and then dropping) page_request releases the last PageSource reference and
-        // runs ~PhysicalPageProvider after ~VmCowPages.
+        // drops PhysicalPageProvider after `VmCowPages::recycle`.
         page_request.as_ref().cancel_requests();
     }
 
@@ -8669,5 +8669,48 @@ mod vmo_rs {
         expect_eq!(unsafe { root_page.get_share_count() }, before_root_sc);
         // SAFETY: As above.
         expect_eq!(unsafe { uni_page.get_share_count() }, before_uni_sc);
+    }
+
+    /// Tests `VmCowPages::create_external` holds and releases a `PageSource` reference.
+    #[test]
+    fn vmo_create_external_test() {
+        let provider = unwrap_ok!(StubPageProvider::new(false, false));
+        // A `PageSource` must be closed before it is dropped, on every way out of the test.
+        let src = DropGuard::new(unwrap_ok!(PageSource::create(provider)), |src| src.close());
+        expect_eq!(1, src.ref_count().ref_count_debug());
+
+        // Valid creation holds a reference to `src` and releases it when dropped.
+        let cow = unwrap_ok!(VmCowPages::create_external(
+            src.clone(),
+            VmCowPagesOptions::PAGE_SOURCE_ROOT | VmCowPagesOptions::USER_PAGER_BACKED_ROOT,
+            PAGE_SIZE,
+        ));
+        expect_eq!(2, src.ref_count().ref_count_debug());
+        drop(cow);
+        expect_eq!(1, src.ref_count().ref_count_debug());
+    }
+
+    /// Smoke-tests `VmCowPages::debug_dump_tree` and verbose `dump_locked` on a hierarchy.
+    #[test]
+    fn vmo_dump_tree_test() {
+        let root_vmo = unwrap_ok!(VmObjectPaged::create(pmm::ALLOC_FLAG_ANY, 0, PAGE_SIZE));
+        unwrap_ok!(root_vmo.commit_range(0, PAGE_SIZE));
+        let _child_vmo = unwrap_ok!(root_vmo.create_clone(
+            Resizability::NonResizable,
+            SnapshotType::OnWrite,
+            0,
+            PAGE_SIZE,
+            false,
+        ));
+        let mut root_cow = unwrap_some!(root_vmo.debug_get_cow_pages());
+        while let Some(parent) = root_cow.debug_get_parent() {
+            root_cow = parent;
+        }
+        root_cow.debug_dump_tree();
+        {
+            ksync::lock!(let guard = root_cow.lock());
+            // SAFETY: `guard` holds `root_cow`'s lock.
+            unsafe { root_cow.dump_locked(guard.token(), 0, true) };
+        }
     }
 }

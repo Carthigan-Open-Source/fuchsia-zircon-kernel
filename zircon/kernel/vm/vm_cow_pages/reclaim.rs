@@ -87,26 +87,12 @@ pub struct VmCowReclaimSuccess {
     pub num_loaned_pages: u64,
 }
 
-/// See DiscardableVmoTracker::DebugDiscardablePageCounts().
-#[repr(C)]
+/// See [`DiscardableVmoTracker::debug_discardable_page_counts`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct DiscardablePageCounts {
     pub locked: u64,
     pub unlocked: u64,
 }
-::zr::static_assert_size_and_align!(
-    DiscardablePageCounts,
-    core::mem::size_of::<bindings::VmCowPages_DiscardablePageCounts>(),
-    core::mem::align_of::<bindings::VmCowPages_DiscardablePageCounts>(),
-);
-::zr::static_assert!(
-    core::mem::offset_of!(DiscardablePageCounts, locked)
-        == core::mem::offset_of!(bindings::VmCowPages_DiscardablePageCounts, locked)
-);
-::zr::static_assert!(
-    core::mem::offset_of!(DiscardablePageCounts, unlocked)
-        == core::mem::offset_of!(bindings::VmCowPages_DiscardablePageCounts, unlocked)
-);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EvictionAction {
@@ -1254,10 +1240,9 @@ impl VmCowPages {
                     // SAFETY: Per the same invariant, `owner_ptr` is the back pointer of a page in
                     // the page list of its owner, so it points to that owner, a `VmCowPages`: it
                     // is not null and is aligned. The owner's lock is held as above, and a node
-                    // whose lock is held is live. `VmCowPages` wraps an `Opaque`, whose content is
-                    // in an `UnsafeCell`, and no `&mut VmCowPages` is ever created, so the shared
-                    // reference conflicts with no other access. The reference is not used after
-                    // this expression.
+                    // whose lock is held is live. No `&mut VmCowPages` is created while a node is
+                    // live, so the shared reference conflicts with no other access. The reference
+                    // is not used after this expression.
                     unsafe { owner_ptr.as_ref_unchecked() }.page_source().is_some()
                 };
                 if owner_has_page_source
@@ -1433,10 +1418,9 @@ impl VmCowPages {
                                 // of a page in the page list of its owner, so it points to that
                                 // owner, a `VmCowPages`: it is not null and is aligned. The
                                 // owner's lock is held as above, and a node whose lock is held is
-                                // live. `VmCowPages` wraps an `Opaque`, whose content is in an
-                                // `UnsafeCell`, and no `&mut VmCowPages` is ever created, so the
-                                // shared reference conflicts with no other access. The reference
-                                // is not used after this expression.
+                                // live. No `&mut VmCowPages` is created while a node is live,
+                                // so the shared reference conflicts with no other access. The
+                                // reference is not used after this expression.
                                 unsafe { owner_ptr.as_ref_unchecked() }.page_source().is_some()
                             };
                         if owner_has_page_source {

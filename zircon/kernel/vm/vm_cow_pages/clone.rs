@@ -144,16 +144,16 @@ impl LockedRefPtr {
         (cow, unsafe { this.guard.token_mut_unchecked() }.reborrow())
     }
 
-    /// Returns the raw C++ `VmCowPages` pointer held by `self`, without forming an intermediate
+    /// Returns the raw `VmCowPages` pointer held by `self`, without forming an intermediate
     /// `&VmCowPages`.
     ///
     /// # Panics
     ///
     /// Panics if `self` is empty.
     #[inline]
-    pub(super) fn as_raw(&self) -> *mut bindings::VmCowPages {
+    pub(super) fn as_raw(&self) -> *const VmCowPages {
         let ptr = self.ptr.as_ref().expect("LockedRefPtr::as_raw called on empty LockedRefPtr");
-        RefPtr::as_ptr(ptr).cast_mut().cast()
+        RefPtr::as_ptr(ptr)
     }
 }
 
@@ -1183,6 +1183,11 @@ impl VmCowPages {
         mut cow_clone: Pin<&mut LockedRefPtr>,
     ) -> Result<(), Status> {
         self.assert_canary();
+        // Clones of discardable VMOs are not supported (also ensuring a discardable node never
+        // becomes a parent, which `VmCowPages::recycle` relies on).
+        if self.is_discardable() {
+            return Err(Status::NOT_SUPPORTED);
+        }
         // SAFETY: Per `# Safety`, the calling thread holds the lock of `self` exclusively.
         let mut token = unsafe { LockToken::<VmCowPagesLockClass>::new() };
 
@@ -1868,13 +1873,10 @@ impl VmCowPages {
                     debug_assert!(!ptr::eq(first_child, self));
                     // SAFETY: `first_child` is in the child list of `parent_cow`, whose lock is
                     // held, so it is live for the duration of the call. It is a `VmCowPages`, a
-                    // reference-counted object that `VmCowPages::recycle` frees. `as_raw` gives a
-                    // pointer to the whole object.
-                    let sibling = unsafe {
-                        RefPtr::make_ref_ptr_upgrade_from_raw(
-                            first_child.as_raw().cast::<VmCowPages>(),
-                        )
-                    };
+                    // reference-counted object that `VmCowPages::recycle` frees through any
+                    // pointer to it.
+                    let sibling =
+                        unsafe { RefPtr::make_ref_ptr_upgrade_from_raw(first_child.as_raw()) };
                     let sibling: &VmCowPages = sibling_ref
                         .insert(sibling.expect("a child in the child list of its parent is live"));
                     ControlFlow::Continue((sibling, NonNull::from(parent_cow)))

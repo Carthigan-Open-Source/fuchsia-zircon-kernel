@@ -178,11 +178,7 @@ void DumpVmObjectCowTree(zx_koid_t id) {
   while (auto parent = cow_pages->DebugGetParent()) {
     cow_pages = parent;
   }
-  cow_pages->DebugForEachDescendant([](VmCowPages* cur, uint depth) {
-    AssertHeld(cur->lock_ref());
-    cur->DumpLocked(depth, false);
-    return ZX_OK;
-  });
+  cow_pages->DebugDumpTree();
 }
 
 }  // namespace

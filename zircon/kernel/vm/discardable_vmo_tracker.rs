@@ -9,12 +9,11 @@ use core::cell::UnsafeCell;
 use core::convert::Infallible;
 use core::marker::PhantomPinned;
 use core::pin::{Pin, pin};
-use core::ptr;
+use core::ptr::{self, NonNull};
 use fbl::{DoublyLinkedList, DoublyLinkedListNode, is_sentinel_ptr};
 use ksync::{KCell, LockToken};
 use lazy_init::{LazyInit, NoCheck};
 use pin_init::{PinInit, pin_data, pin_init};
-use vm_cow_pages_bindings as bindings;
 
 use crate::platform_rs::timer::current_mono_time;
 pub use crate::vm::vm_cow_pages::DiscardablePageCounts;
@@ -48,13 +47,6 @@ pub(crate) enum DiscardableState {
     Discarded = 3,
 }
 
-// Ensure DiscardableState discriminant values match C++ DiscardableVmoTracker::DiscardableState.
-zr::static_assert!(core::mem::size_of::<DiscardableState>() == 1);
-zr::static_assert!(DiscardableState::Unset as u8 == 0);
-zr::static_assert!(DiscardableState::Reclaimable as u8 == 1);
-zr::static_assert!(DiscardableState::Unreclaimable as u8 == 2);
-zr::static_assert!(DiscardableState::Discarded as u8 == 3);
-
 /// The result of a successful [`DiscardableVmoTracker::lock_discardable_locked`].
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) struct LockOutcome {
@@ -71,11 +63,6 @@ pub(crate) struct LockOutcome {
 /// All state that is mutated after construction lives in `UnsafeCell`s (directly, or via
 /// `KCell` / `DoublyLinkedListNode`), so it is sound to hold a shared reference to a tracker
 /// while its state is concurrently mutated (under the appropriate locks) by other threads.
-//
-// TODO(https://fxbug.dev/531878739): Once VmCowPages is ported to Rust, tie the `KCell`s below to
-// the owning VmCowPages' lock *instance* (e.g. with `#[guarded]` / `#[guarded_by]`), rather than
-// only to `VmCowPagesLockClass`, so that the `_locked` methods no longer need to be `unsafe`.
-#[repr(C)]
 #[derive(fbl::DoublyLinkedListContainable)]
 pub struct DiscardableVmoTracker {
     #[dll_node]
@@ -99,8 +86,6 @@ pub struct DiscardableVmoTracker {
     // has been discarded. See `DiscardableState` for the state transitions.
     discardable_state: KCell<DiscardableState, VmCowPagesLockClass>,
 
-    _padding: [u8; 7],
-
     // Back reference to the owning VmCowPages. Set at creation time.
     //
     // This is written only by `init_cow_pages` (before the tracker is on any discardable list,
@@ -108,29 +93,10 @@ pub struct DiscardableVmoTracker {
     // (with *both* the owning VmCowPages' lock and `DiscardableVmosLock` held). It may therefore
     // be read while holding either of those locks; in particular `debug_discardable_page_counts`
     // reads it holding only `DiscardableVmosLock`.
-    cow: UnsafeCell<*mut bindings::VmCowPages>,
+    cow: UnsafeCell<Option<NonNull<VmCowPages>>>,
 
     _pin: PhantomPinned,
 }
-
-// Memory layout static assertions. The C++ facade (`discardable_vmo_tracker.h`) reserves
-// `OpaqueStorage<48, 8>` for this struct; tie the Rust layout to the bindgen view of that facade.
-zr::static_assert!(
-    core::mem::size_of::<DiscardableVmoTracker>()
-        == core::mem::size_of::<bindings::DiscardableVmoTracker>()
-);
-zr::static_assert!(
-    core::mem::align_of::<DiscardableVmoTracker>()
-        == core::mem::align_of::<bindings::DiscardableVmoTracker>()
-);
-zr::static_assert!(core::mem::size_of::<DiscardableVmoTracker>() == 48);
-zr::static_assert!(core::mem::align_of::<DiscardableVmoTracker>() == 8);
-zr::static_assert!(core::mem::offset_of!(DiscardableVmoTracker, node) == 0);
-zr::static_assert!(core::mem::offset_of!(DiscardableVmoTracker, lock_count) == 16);
-zr::static_assert!(core::mem::offset_of!(DiscardableVmoTracker, last_unlock_timestamp) == 24);
-zr::static_assert!(core::mem::offset_of!(DiscardableVmoTracker, discardable_state) == 32);
-zr::static_assert!(core::mem::offset_of!(DiscardableVmoTracker, _padding) == 33);
-zr::static_assert!(core::mem::offset_of!(DiscardableVmoTracker, cow) == 40);
 
 // SAFETY: DiscardableVmoTracker can be transferred across threads while owned by VmCowPages.
 unsafe impl Send for DiscardableVmoTracker {}
@@ -398,8 +364,7 @@ impl DiscardableVmoTracker {
             lock_count: KCell::new(0),
             last_unlock_timestamp: KCell::new(ZX_TIME_INFINITE),
             discardable_state: KCell::new(DiscardableState::Unset),
-            _padding: [0; 7],
-            cow: UnsafeCell::new(ptr::null_mut()),
+            cow: UnsafeCell::new(None),
             _pin: PhantomPinned,
         }
     }
@@ -412,14 +377,13 @@ impl DiscardableVmoTracker {
     /// (or until `self` is unlinked via `remove_from_discardable_list_locked`). `self` must not
     /// yet be on a discardable list (i.e. it must never have been locked), so that no other
     /// thread can concurrently access the back reference.
-    pub(crate) unsafe fn init_cow_pages(&self, cow: *mut bindings::VmCowPages) {
+    pub(crate) unsafe fn init_cow_pages(&self, cow: NonNull<VmCowPages>) {
         // SAFETY: The caller guarantees that `self` is not yet published on any discardable list,
         // so nothing else can be accessing `self.cow`.
         let self_cow = unsafe { &mut *self.cow.get() };
         // Should be initializing the back reference exactly once.
-        assert!(self_cow.is_null());
-        assert!(!cow.is_null());
-        *self_cow = cow;
+        assert!(self_cow.is_none());
+        *self_cow = Some(cow);
     }
 
     // Returns the back reference to the owning VmCowPages.
@@ -429,13 +393,13 @@ impl DiscardableVmoTracker {
     // The caller must hold the owning VmCowPages' lock or `DiscardableVmosLock`, or otherwise
     // guarantee that `remove_from_discardable_list_locked` cannot run concurrently (see the
     // comment on the `cow` field).
-    unsafe fn cow(&self) -> *mut bindings::VmCowPages {
+    unsafe fn cow(&self) -> Option<NonNull<VmCowPages>> {
         // SAFETY: Per the caller's guarantee, there is no concurrent write to `self.cow`.
         unsafe { *self.cow.get() }
     }
 
     /// Remove a discardable object from whichever global discardable list it is in.
-    /// Called from the VmCowPages destructor. Also resets the `cow` back reference.
+    /// Called from `VmCowPages::recycle`. Also resets the `cow` back reference.
     ///
     /// # Safety
     ///
@@ -473,7 +437,7 @@ impl DiscardableVmoTracker {
         }
 
         // SAFETY: We hold both the owning VmCowPages' lock and `DiscardableVmosLock`.
-        debug_assert!(!unsafe { self.cow() }.is_null());
+        debug_assert!(unsafe { self.cow() }.is_some());
         debug_assert!(self.node.in_container());
 
         let lists = get_lists(guard.token_mut());
@@ -498,7 +462,7 @@ impl DiscardableVmoTracker {
         // SAFETY: We hold both the owning VmCowPages' lock and `DiscardableVmosLock`, which is
         // what writing `cow` requires.
         unsafe {
-            *self.cow.get() = ptr::null_mut();
+            *self.cow.get() = None;
         }
     }
 
@@ -670,7 +634,7 @@ impl DiscardableVmoTracker {
 
         debug_assert!(state != DiscardableState::Unset);
         // SAFETY: We hold both the owning VmCowPages' lock and `DiscardableVmosLock`.
-        debug_assert!(!unsafe { self.cow() }.is_null());
+        debug_assert!(unsafe { self.cow() }.is_some());
 
         if state == cur_state {
             return false;
@@ -745,7 +709,7 @@ impl DiscardableVmoTracker {
         lists: Pin<&mut DiscardableVmoLists>,
     ) {
         // SAFETY: We hold `DiscardableVmosLock` (proven by `lists`).
-        debug_assert!(!unsafe { self.cow() }.is_null());
+        debug_assert!(unsafe { self.cow() }.is_some());
         debug_assert!(self.node.in_container());
 
         advance_cursors(&lists, self.get_ref());
@@ -758,8 +722,8 @@ impl DiscardableVmoTracker {
 
         // SAFETY: `self` is pinned, so it has a stable address and will not be moved before it is
         // dropped, and it is not currently in any list. It is removed from the discardable lists
-        // (by `remove_from_discardable_list_locked`, called from the owning VmCowPages'
-        // destructor) before it is dropped. The list only writes through the pointer to
+        // (by `remove_from_discardable_list_locked`, called from `VmCowPages::recycle` for the
+        // owning VmCowPages) before it is dropped. The list only writes through the pointer to
         // `self.node`, whose fields are `UnsafeCell`s.
         unsafe {
             lists.reclaim_candidates.push_back_raw(ptr::from_ref(self.get_ref()).cast_mut());
@@ -780,7 +744,7 @@ impl DiscardableVmoTracker {
         new_candidate: bool,
     ) {
         // SAFETY: We hold `DiscardableVmosLock` (proven by `lists`).
-        debug_assert!(!unsafe { self.cow() }.is_null());
+        debug_assert!(unsafe { self.cow() }.is_some());
         if new_candidate {
             debug_assert!(!self.node.in_container());
         } else {
@@ -795,8 +759,8 @@ impl DiscardableVmoTracker {
 
         // SAFETY: `self` is pinned, so it has a stable address and will not be moved before it is
         // dropped, and it is not currently in any list. It is removed from the discardable lists
-        // (by `remove_from_discardable_list_locked`, called from the owning VmCowPages'
-        // destructor) before it is dropped. The list only writes through the pointer to
+        // (by `remove_from_discardable_list_locked`, called from `VmCowPages::recycle` for the
+        // owning VmCowPages) before it is dropped. The list only writes through the pointer to
         // `self.node`, whose fields are `UnsafeCell`s.
         unsafe {
             lists
@@ -828,7 +792,7 @@ impl DiscardableVmoTracker {
         }
 
         // SAFETY: We hold both the owning VmCowPages' lock and `DiscardableVmosLock`.
-        debug_assert!(!unsafe { self.cow() }.is_null());
+        debug_assert!(unsafe { self.cow() }.is_some());
         debug_assert!(self.node.in_container());
 
         let lists = get_lists(guard.token_mut());
@@ -893,9 +857,12 @@ impl DiscardableVmoTracker {
                 // SAFETY: `discardable` is a live tracker on a discardable list, and we hold
                 // `DiscardableVmosLock`.
                 let cow_ptr = unsafe { (*discardable).cow() };
+                debug_assert!(cow_ptr.is_some());
                 // SAFETY: Per the above, `cow_ptr` points to a `VmCowPages` that has not yet been
                 // freed, since we hold `DiscardableVmosLock`.
-                if let Some(cow) = unsafe { VmCowPages::upgrade_from_raw(cow_ptr) } {
+                if let Some(cow_ptr) = cow_ptr
+                    && let Some(cow) = unsafe { VmCowPages::upgrade_from_raw(cow_ptr.as_ptr()) }
+                {
                     // Get page counts for each vmo outside of `DiscardableVmosLock`, since
                     // `debug_get_discardable_page_counts()` will acquire the VmCowPages lock.
                     // Holding the `DiscardableVmosLock` while acquiring the VmCowPages lock
@@ -923,42 +890,16 @@ impl DiscardableVmoTracker {
         total_counts
     }
 
-    /// Domain-specific conversion: returns raw pointer for `DiscardableVmoTracker`.
-    pub fn as_raw(&self) -> *const bindings::DiscardableVmoTracker {
-        ptr::from_ref(self).cast::<bindings::DiscardableVmoTracker>()
-    }
-
-    /// Domain-specific conversion: constructs a `&DiscardableVmoTracker` from a raw pointer.
-    ///
-    /// It is sound to hold the returned reference while the tracker's state is concurrently
-    /// mutated, since all such state is in `UnsafeCell`s.
-    ///
-    /// # Safety
-    ///
-    /// `ptr` must be a valid, non-null pointer to `DiscardableVmoTracker` with lifetime `'a`.
-    pub unsafe fn from_raw_ref<'a>(ptr: *const bindings::DiscardableVmoTracker) -> &'a Self {
-        let ptr: *const Self = ptr.cast();
-        // SAFETY: bindings::DiscardableVmoTracker is layout-compatible with DiscardableVmoTracker,
-        // and the caller guarantees `ptr` is valid for `'a`.
-        unsafe { ptr.as_ref_unchecked() }
-    }
-
     // Returns the owning VmCowPages' lock.
     fn cow_lock(&self) -> &VmCowPagesLock {
         // SAFETY: The debug accessors that call this are reached through a reference to the
         // tracker, which is owned by the VmCowPages, so the VmCowPages is not being destroyed and
         // `remove_from_discardable_list_locked` (the only post-initialization writer of `cow`)
         // cannot be running concurrently.
-        let cow = unsafe { self.cow() };
-        // The owning VmCowPages must have been set via `init_cow_pages`.
-        assert!(!cow.is_null());
+        let cow = unsafe { self.cow() }.expect("the back reference was set by `init_cow_pages`");
         // SAFETY: `cow` was set via `init_cow_pages`, whose caller contract guarantees it points
-        // to an initialized, live `VmCowPages`.
-        let lock = unsafe { bindings::cpp_vm_cow_pages_get_lock(cow) };
-        let lock: *mut VmCowPagesLock = lock.cast();
-        // SAFETY: `lock` points to the `VmCowPages`'s mutex, which remains valid as long as
-        // `cow` is valid per `init_cow_pages`'s safety contract.
-        unsafe { lock.as_ref_unchecked() }
+        // to an initialized `VmCowPages` that is live for as long as the tracker is.
+        unsafe { VmCowPages::from_raw_ref(cow.as_ptr()) }.lock_ref()
     }
 
     // Acquires the owning VmCowPages' lock and calls `f` with the token for that lock.
@@ -1034,157 +975,16 @@ impl Default for DiscardableVmoTracker {
 
 impl Drop for DiscardableVmoTracker {
     fn drop(&mut self) {
-        // The tracker must already have been removed from the discardable lists, which the owning
-        // VmCowPages' destructor does via `remove_from_discardable_list_locked`.
+        // The tracker must already have been removed from the discardable lists, which
+        // `VmCowPages::recycle` does via `remove_from_discardable_list_locked`.
         debug_assert!(!self.node.in_container());
         debug_assert!(*self.discardable_state.get_inner_mut() == DiscardableState::Unset);
     }
 }
 
-// C FFI exports
-
-/// Constructs and initializes a `DiscardableVmoTracker` in uninitialized storage.
-///
-/// # Safety
-///
-/// `tracker` must be a valid, writable pointer to `DiscardableVmoTracker` storage.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn rust_discardable_vmo_tracker_init(tracker: *mut DiscardableVmoTracker) {
-    // SAFETY: `tracker` is valid for writes.
-    unsafe {
-        tracker.write(DiscardableVmoTracker::new());
-    }
-}
-
-/// Destroys a `DiscardableVmoTracker`.
-///
-/// # Safety
-///
-/// `tracker` must be a valid, aligned, dereferenceable pointer to an initialized
-/// `DiscardableVmoTracker` that is not on a discardable list.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn rust_discardable_vmo_tracker_destroy(tracker: *mut DiscardableVmoTracker) {
-    // SAFETY: `tracker` is valid for dropping in place.
-    unsafe {
-        ptr::drop_in_place(tracker);
-    }
-}
-
-/// Initializes the back reference to the owning `VmCowPages`.
-///
-/// # Safety
-///
-/// `tracker` must point to a live `DiscardableVmoTracker` that is not yet on a discardable list.
-/// `cow` must point to an initialized, live `VmCowPages` whose lifetime outlives `tracker`
-/// (or until `tracker` is unlinked via `remove_from_discardable_list_locked`).
-#[unsafe(no_mangle)]
-unsafe extern "C" fn rust_discardable_vmo_tracker_init_cow_pages(
-    tracker: *const DiscardableVmoTracker,
-    cow: *mut bindings::VmCowPages,
-) {
-    // SAFETY: The caller guarantees `tracker` points to a live instance that is not yet on any
-    // list, and that `cow` points to an initialized, live `VmCowPages` meeting the lifetime
-    // requirements.
-    unsafe {
-        (*tracker).init_cow_pages(cow);
-    }
-}
-
-/// Returns the back reference to the owning `VmCowPages`. Used by the C++ facade to assert that
-/// the lock it was passed is the owning `VmCowPages`' lock.
-///
-/// # Safety
-///
-/// `tracker` must point to a live `DiscardableVmoTracker`, and the caller must hold the owning
-/// `VmCowPages`' lock or otherwise guarantee that the tracker is not concurrently being removed
-/// from the discardable lists.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn rust_discardable_vmo_tracker_debug_get_cow(
-    tracker: *const DiscardableVmoTracker,
-) -> *mut bindings::VmCowPages {
-    // SAFETY: The caller guarantees `tracker` is live and that `cow` is not concurrently written.
-    unsafe { (*tracker).cow() }
-}
-
-/// Returns whether this tracker has been discarded.
-///
-/// # Safety
-///
-/// `tracker` must point to a live `DiscardableVmoTracker`, and the caller must hold the owning
-/// `VmCowPages`' lock.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn rust_discardable_vmo_tracker_was_discarded_locked(
-    tracker: *const DiscardableVmoTracker,
-) -> bool {
-    // SAFETY: The C++ facade is annotated with TA_REQ(cow_lock) and DEBUG_ASSERTs that `cow_lock`
-    // is the owning VmCowPages' lock, so that lock is held for the duration of this call.
-    let token = unsafe { LockToken::<VmCowPagesLockClass>::new() };
-    // SAFETY: The caller guarantees `tracker` is live, and `token` is for its owning
-    // VmCowPages' lock, per the above.
-    unsafe { (*tracker).was_discarded_locked(&token) }
-}
-
-/// Calculates the aggregate page counts across all discardable VMOs.
-#[unsafe(no_mangle)]
-extern "C" fn rust_discardable_vmo_tracker_debug_discardable_page_counts(
-    out_counts: &mut DiscardablePageCounts,
-) {
-    *out_counts = DiscardableVmoTracker::debug_discardable_page_counts();
-}
-
-/// Returns the current state of a discardable tracker.
-///
-/// # Safety
-///
-/// `tracker` must point to a live `DiscardableVmoTracker`, and the caller must hold the owning
-/// `VmCowPages`' lock.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn rust_discardable_vmo_tracker_discardable_state_locked(
-    tracker: *const DiscardableVmoTracker,
-) -> u8 {
-    // SAFETY: The C++ facade is annotated with TA_REQ(cow_lock) and DEBUG_ASSERTs that `cow_lock`
-    // is the owning VmCowPages' lock, so that lock is held for the duration of this call.
-    let token = unsafe { LockToken::<VmCowPagesLockClass>::new() };
-    // SAFETY: The caller guarantees `tracker` is live, and `token` is for its owning
-    // VmCowPages' lock, per the above.
-    unsafe { (*tracker).discardable_state_locked(&token) as u8 }
-}
-
-/// Returns the lock count of a discardable tracker.
-#[unsafe(no_mangle)]
-extern "C" fn rust_discardable_vmo_tracker_debug_get_lock_count(
-    tracker: &DiscardableVmoTracker,
-) -> u64 {
-    tracker.debug_get_lock_count()
-}
-
-/// Returns whether the tracker is in the reclaimable list.
-#[unsafe(no_mangle)]
-extern "C" fn rust_discardable_vmo_tracker_debug_is_reclaimable(
-    tracker: &DiscardableVmoTracker,
-) -> bool {
-    tracker.debug_is_reclaimable()
-}
-
-/// Returns whether the tracker is in the non-reclaimable list with unreclaimable state.
-#[unsafe(no_mangle)]
-extern "C" fn rust_discardable_vmo_tracker_debug_is_unreclaimable(
-    tracker: &DiscardableVmoTracker,
-) -> bool {
-    tracker.debug_is_unreclaimable()
-}
-
-/// Returns whether the tracker is in the non-reclaimable list with discarded state.
-#[unsafe(no_mangle)]
-extern "C" fn rust_discardable_vmo_tracker_debug_is_discarded(
-    tracker: &DiscardableVmoTracker,
-) -> bool {
-    tracker.debug_is_discarded()
-}
-
 #[cfg(ktest)]
 /// Unit tests for `DiscardableVmoTracker`.
-#[unittest::suite(name = "discardable_vmo_tracker_rust")]
+#[unittest::suite(name = "discardable_vmo_tracker")]
 mod tests {
     use super::{
         Cursor, DiscardablePageCounts, DiscardableState, DiscardableVmoTracker,
@@ -1251,8 +1051,8 @@ mod tests {
         f(guard.token_mut())
     }
 
-    // Removes `tracker` from the discardable lists when dropped, as the owning `VmCowPages`'
-    // destructor does, so that the tracker is never dropped while still on a list.
+    // Removes `tracker` from the discardable lists when dropped, as `VmCowPages::recycle` does
+    // for the owning `VmCowPages`, so that the tracker is never dropped while still on a list.
     struct RemoveOnDrop<'a> {
         cow: &'a VmCowPages,
         tracker: Pin<&'a DiscardableVmoTracker>,
@@ -1271,7 +1071,7 @@ mod tests {
     fn init_tracker(t: &TestCow, tracker: Pin<&DiscardableVmoTracker>) {
         // SAFETY: `tracker` has never been locked, so it is not on any list, and `t.cow` outlives
         // it in all tests (`TestCow` is always declared before the tracker).
-        unsafe { tracker.init_cow_pages(t.cow.as_raw()) };
+        unsafe { tracker.init_cow_pages(ptr::NonNull::from(&*t.cow)) };
     }
 
     // The helpers below perform the corresponding tracker operation with `cow`'s lock held.
