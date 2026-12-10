@@ -107,6 +107,7 @@ if (is_fuchsia) {
     ]
     visibility = [
       ":*",
+      "//src/lib/trace/rust:*",
       "//src/performance/trace/tests:*",
     ]
     runtime_deps = [ "//sdk/lib/fdio" ]

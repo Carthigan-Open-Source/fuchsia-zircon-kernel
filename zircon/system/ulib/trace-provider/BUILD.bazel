@@ -114,7 +114,10 @@ idk_cc_shared_library_zx(
         "//sdk/lib/fdio",
     ],
     target_compatible_with = ["@platforms//os:fuchsia"],
-    visibility = ["//src/performance/trace/tests:__pkg__"],
+    visibility = [
+        "//src/lib/trace/rust:__pkg__",
+        "//src/performance/trace/tests:__pkg__",
+    ],
     runtime_deps = ["//sdk/lib/fdio"],
     deps = [
         # <trace-provider/provider.h> has #include <lib/async/dispatcher.h>.
