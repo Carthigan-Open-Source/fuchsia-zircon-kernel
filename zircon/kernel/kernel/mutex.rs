@@ -188,11 +188,51 @@ impl KTracer {
     }
 }
 
+/// Controls whether `acquire_common` uses the default [`Mutex::SPIN_MAX_DURATION`] (allowing it to
+/// branch to a minimal-argument cold trampoline without materializing the duration immediate at
+/// every call site) or a caller-supplied duration.
+trait SpinDuration: Copy {
+    fn value(self) -> DurationMono;
+}
+
+#[derive(Clone, Copy)]
+struct DefaultSpinDuration;
+
+impl SpinDuration for DefaultSpinDuration {
+    #[inline(always)]
+    fn value(self) -> DurationMono {
+        Mutex::SPIN_MAX_DURATION
+    }
+}
+
+#[derive(Clone, Copy)]
+struct CustomSpinDuration(DurationMono);
+
+impl SpinDuration for CustomSpinDuration {
+    #[inline(always)]
+    fn value(self) -> DurationMono {
+        self.0
+    }
+}
+
 /// `TimesliceExtension` is used to control whether a timeslice extension will be
 /// set and if so, what value will be used.
 trait TimesliceExtension: Copy {
     /// Whether a timeslice extension will be set.
     const ENABLED: bool;
+
+    /// Compact rollback flag passed to [`Mutex::acquire_contended_cold`] (zero-sized when
+    /// `ENABLED` is false so the trampoline ABI omits the argument).
+    type Rollback: Copy;
+
+    /// Constructs the extension matching `duration` when `ENABLED` is true.
+    fn from_duration(duration: DurationMono) -> Self;
+
+    /// Encodes whether an optimistic timeslice extension was set on the fast path.
+    fn encode_rollback(set: bool) -> Self::Rollback;
+
+    /// Decodes the rollback flag for [`Mutex::acquire_contended_mutex`].
+    fn decode_rollback(rollback: Self::Rollback) -> bool;
 
     /// The timeslice extension to set. Only meaningful when `ENABLED` is true.
     fn value(self) -> DurationMono;
@@ -204,6 +244,20 @@ struct NoTimesliceExtension;
 
 impl TimesliceExtension for NoTimesliceExtension {
     const ENABLED: bool = false;
+    type Rollback = ();
+
+    #[inline(always)]
+    fn from_duration(_duration: DurationMono) -> Self {
+        Self
+    }
+
+    #[inline(always)]
+    fn encode_rollback(_set: bool) {}
+
+    #[inline(always)]
+    fn decode_rollback((): ()) -> bool {
+        false
+    }
 
     #[inline(always)]
     fn value(self) -> DurationMono {
@@ -219,6 +273,22 @@ struct WithTimesliceExtension {
 
 impl TimesliceExtension for WithTimesliceExtension {
     const ENABLED: bool = true;
+    type Rollback = bool;
+
+    #[inline(always)]
+    fn from_duration(duration: DurationMono) -> Self {
+        Self { value: duration }
+    }
+
+    #[inline(always)]
+    fn encode_rollback(set: bool) -> bool {
+        set
+    }
+
+    #[inline(always)]
+    fn decode_rollback(rollback: bool) -> bool {
+        rollback
+    }
 
     #[inline(always)]
     fn value(self) -> DurationMono {
@@ -355,7 +425,20 @@ impl Mutex {
     #[inline(always)]
     pub unsafe fn acquire(&self, spin_max_duration: DurationMono) {
         // SAFETY: Forwarded from the caller.
-        unsafe { self.acquire_common(spin_max_duration, NoTimesliceExtension) };
+        unsafe {
+            self.acquire_common::<_, NoTimesliceExtension>(CustomSpinDuration(spin_max_duration))
+        };
+    }
+
+    /// Acquire the mutex using [`Mutex::SPIN_MAX_DURATION`].
+    ///
+    /// # Safety
+    ///
+    /// As for [`Mutex::acquire`].
+    #[inline(always)]
+    unsafe fn acquire_default(&self) {
+        // SAFETY: Forwarded from the caller.
+        unsafe { self.acquire_common::<_, NoTimesliceExtension>(DefaultSpinDuration) };
     }
 
     /// Release the mutex. Must be held by the current thread.
@@ -377,6 +460,20 @@ impl Mutex {
     /// returned, which waits for a contended release to stop accessing it.
     #[inline(always)]
     pub unsafe fn release(this: NonNull<Self>) {
+        // SAFETY: Forwarded from the caller.
+        let _ = unsafe { Self::release_returning_thread(this) };
+    }
+
+    /// Release the mutex and return the current thread pointer (`thread::current_get()`).
+    ///
+    /// Callers such as [`CriticalMutex::release`] use the returned pointer to avoid reloading the
+    /// current thread after releasing the mutex.
+    ///
+    /// # Safety
+    ///
+    /// As for [`Mutex::release`].
+    #[inline(always)]
+    unsafe fn release_returning_thread(this: NonNull<Self>) -> *const Thread {
         let val_ptr = {
             // SAFETY: The caller guarantees `this` is live, and the release has not yet been
             // published. The reference does not outlive this scope.
@@ -396,9 +493,12 @@ impl Mutex {
 
         // Try the fast path.  Assume that we are locked, but uncontested.
         //
-        // Success memory order is release: makes sure the lock state is ordered so the next thread
-        // sees the content. Failure memory order is acquire: makes sure we re-observe the state of
-        // the mutex before we try to wake up threads and unwind the state.
+        // Success ordering is `Release` so prior critical-section accesses happen-before the next
+        // acquirer. Failure ordering is `Relaxed`, paired with an `Acquire` fence inside the cold
+        // failure branch (synchronizing with either a waiter's `AcqRel` `fetch_or` of
+        // `STATE_FLAG_CONTESTED` or the prior owner's `Release` `compare_exchange` on a contested
+        // hand-off), so weakly ordered architectures emit a release-only CAS (e.g. arm64
+        // `__aarch64_cas8_rel` rather than `__aarch64_cas8_acq_rel`) on the hot path.
         //
         // SAFETY: The caller guarantees `this` is live until the release is published. No
         // reference to the whole `Mutex` is formed, and the reference to `val` is a temporary,
@@ -407,20 +507,23 @@ impl Mutex {
             Self::state_for_thread(current_thread_ptr),
             ptr::null_mut(),
             Ordering::Release,
-            Ordering::Acquire,
+            Ordering::Relaxed,
         );
         if let Err(old_mutex_state) = result {
             // The mutex is contended.
             core::hint::cold_path();
-            // SAFETY: The current thread is live while it runs, and holds the mutex `this`,
-            // whose state was observed to be the contested `old_mutex_state`. The remaining
-            // requirements are forwarded from the caller.
+            // SAFETY: The current thread is live while it runs, and holds the mutex `this`, whose
+            // contested `old_mutex_state` was just observed by the failed atomic `compare_exchange`
+            // on `this.val` above. The remaining requirements are forwarded from the caller. The
+            // pairing `Acquire` fence runs at the entry of `release_contended_cold` so it is not
+            // duplicated in every caller stub.
             unsafe {
-                Self::release_contended_mutex(this, current_thread_ptr, old_mutex_state.addr())
-            };
+                Self::release_contended_cold(this, old_mutex_state.addr());
+            }
         }
         // Otherwise we're done.  Since this mutex was uncontested, we know that we were not
         // receiving any priority pressure from the wait queue, and there is nothing further to do.
+        current_thread_ptr
     }
 
     /// Does the current thread hold the mutex?
@@ -628,10 +731,9 @@ impl Mutex {
     /// runs), hold no spinlocks, have no `ChainLockTransaction` active on the current CPU, and not
     /// already hold this mutex.
     #[inline(always)]
-    unsafe fn acquire_common<T: TimesliceExtension>(
+    unsafe fn acquire_common<S: SpinDuration, T: TimesliceExtension>(
         &self,
-        spin_max_duration: DurationMono,
-        timeslice_extension: T,
+        spin_max_duration: S,
     ) -> bool {
         self.magic().assert();
         debug_assert!(!blocking_disallowed());
@@ -648,8 +750,9 @@ impl Mutex {
                 // To ensure there is no gap between acquiring the mutex, and setting the timeslice
                 // extension, we optimistically set the timeslice extension first. Should acquiring
                 // the mutex fail we will roll it back.
-                set_extension =
-                    thread::preempt_set_timeslice_extension(timeslice_extension.value());
+                set_extension = thread::preempt_set_timeslice_extension(
+                    T::from_duration(spin_max_duration.value()).value(),
+                );
             }
 
             // Fast path: The mutex is unlocked and uncontested. Try to acquire it immediately.
@@ -683,19 +786,76 @@ impl Mutex {
             core::hint::cold_path();
 
             // Any timeslice extension set above is rolled back by `acquire_contended_mutex`, which
-            // keeps the rollback out of this inlined fast path.
+            // keeps the rollback out of this inlined fast path. Route through thin `#[cold]`
+            // trampolines so callers keep contended call stubs compact while
+            // `acquire_contended_mutex` itself stays optimized for speed rather than size.
             //
-            // SAFETY: Forwarded from the caller; `current_thread_ptr` is the current thread, and
-            // `set_extension` is true only if a timeslice extension was set above.
+            // SAFETY: Forwarded from the caller; `set_extension` is true only if a timeslice
+            // extension was set above. `T` is constructed from `spin_max_duration` inside the
+            // trampoline rather than passed by value so `WithTimesliceExtension` does not add an
+            // extra argument register to caller stubs.
             unsafe {
-                self.acquire_contended_mutex(
+                self.acquire_contended_cold::<S, T>(
                     spin_max_duration,
-                    current_thread_ptr,
-                    timeslice_extension,
-                    set_extension,
+                    T::encode_rollback(set_extension),
                 )
             }
         }
+    }
+
+    /// Cold trampoline for [`Mutex::acquire_common`], keeping contended call stubs compact while
+    /// forwarding to [`Mutex::acquire_contended_mutex`].
+    ///
+    /// # Safety
+    ///
+    /// The caller must be in blockable thread context (so `thread::current_get()` points to the
+    /// live current thread), hold no spinlocks, have no `ChainLockTransaction` active on the
+    /// current CPU, and not already hold this mutex. If `T::ENABLED` and
+    /// `T::decode_rollback(rollback_extension)` are true, the current thread must have a timeslice
+    /// extension that it set itself and has not yet cleared.
+    #[cold]
+    #[inline(never)]
+    unsafe fn acquire_contended_cold<S: SpinDuration, T: TimesliceExtension>(
+        &self,
+        spin_max_duration: S,
+        rollback_extension: T::Rollback,
+    ) -> bool {
+        let duration = spin_max_duration.value();
+        // SAFETY: Forwarded from the caller; `thread::current_get()` is the current thread.
+        unsafe {
+            self.acquire_contended_mutex(
+                duration,
+                thread::current_get(),
+                T::from_duration(duration),
+                T::decode_rollback(rollback_extension),
+            )
+        }
+    }
+
+    /// Cold trampoline for [`Mutex::release_returning_thread`], pairing the relaxed fast-path CAS
+    /// failure with an `Acquire` fence before forwarding to [`Mutex::release_contended_mutex`].
+    ///
+    /// # Safety
+    ///
+    /// - `this` must point to a live `Mutex` held by the current thread, and must remain live until
+    ///   the mutex's inner `OwnedWaitQueue` lock is released or the queue is detached; it may be
+    ///   destroyed (by another thread) after that, even before this function returns.
+    /// - The caller must have observed the contested `old_mutex_state` via an atomic load of
+    ///   `this.val` sequenced-before this call, so the entry `fence(Ordering::Acquire)`
+    ///   synchronizes-with either a waiter's `AcqRel` `fetch_or(STATE_FLAG_CONTESTED)` or, after a
+    ///   contested hand-off with `still_waiting > 0`, the prior owner's `Release`
+    ///   `compare_exchange`.
+    /// - The caller must be in blockable thread context (so `thread::current_get()` points to the
+    ///   live current thread), and no `ChainLockTransaction` may be active on the current CPU.
+    #[cold]
+    #[inline(never)]
+    unsafe fn release_contended_cold(this: NonNull<Self>, old_mutex_state: usize) {
+        // Pair with the atomic load of `this.val` sequenced-before this call, synchronizing with
+        // either a waiter's `AcqRel` `fetch_or(STATE_FLAG_CONTESTED)` or the prior owner's
+        // `Release` `compare_exchange` on a contested hand-off.
+        core::sync::atomic::fence(Ordering::Acquire);
+        // SAFETY: Forwarded from the caller; `thread::current_get()` is the current thread.
+        unsafe { Self::release_contended_mutex(this, thread::current_get(), old_mutex_state) };
     }
 
     /// Acquire a lock held by another thread.
@@ -1634,9 +1794,26 @@ impl CriticalMutex {
     pub unsafe fn acquire(&self, spin_max_duration: DurationMono) -> bool {
         // TODO(maniscalco): What's the right duration here?  Is it a function of
         // spin_max_duration?
-        let timeslice_extension = WithTimesliceExtension { value: spin_max_duration };
         // SAFETY: Forwarded from the caller.
-        unsafe { self.mutex.acquire_common(spin_max_duration, timeslice_extension) }
+        unsafe {
+            self.mutex
+                .acquire_common::<_, WithTimesliceExtension>(CustomSpinDuration(spin_max_duration))
+        }
+    }
+
+    /// Acquire the mutex using [`Mutex::SPIN_MAX_DURATION`].
+    ///
+    /// Returns whether or not a time slice extension was set, and must be subsequently cleared on
+    /// release. More simply, the return value must be passed into [`CriticalMutex::release`].
+    ///
+    /// # Safety
+    ///
+    /// As for [`Mutex::acquire`].
+    #[must_use]
+    #[inline(always)]
+    unsafe fn acquire_default(&self) -> bool {
+        // SAFETY: Forwarded from the caller.
+        unsafe { self.mutex.acquire_common::<_, WithTimesliceExtension>(DefaultSpinDuration) }
     }
 
     /// Release the mutex. Must be held by the current thread. `should_clear` is the return value
@@ -1653,10 +1830,15 @@ impl CriticalMutex {
         // SAFETY: `CriticalMutex` is a `repr(transparent)` wrapper around a `Mutex`, so `this`
         // points to the underlying `Mutex`. The remaining requirements are forwarded from the
         // caller.
-        unsafe { Mutex::release(this.cast::<Mutex>()) };
+        let current_thread_ptr = unsafe { Mutex::release_returning_thread(this.cast::<Mutex>()) };
 
         if should_clear {
-            thread::preempt_clear_timeslice_extension();
+            // SAFETY: `current_thread_ptr` is the executing thread, which remains live and
+            // invariant across preemption and CPU migration. `PreemptionState` holds only
+            // relaxed atomics, and `clear_timeslice_extension` runs on the current thread.
+            unsafe {
+                (*Thread::preemption_state_ptr(current_thread_ptr)).clear_timeslice_extension();
+            }
         }
     }
 
@@ -1695,10 +1877,10 @@ unsafe impl LockPolicy<Mutex> for Mutex {
     ///
     /// `lock` must be initialized, the calling thread must not already hold `lock`, and the
     /// caller must be in a thread context where blocking on a kernel mutex is permitted.
-    #[inline]
+    #[inline(always)]
     unsafe fn acquire(lock: &Mutex, _state: &mut Self::GuardState, _args: ()) {
         // SAFETY: Caller upholds the `LockPolicy::acquire` contract.
-        unsafe { lock.acquire(Mutex::SPIN_MAX_DURATION) };
+        unsafe { lock.acquire_default() };
     }
 
     /// # Safety
@@ -1904,11 +2086,10 @@ unsafe impl LockPolicy<Mutex> for CriticalMutexPolicy {
     ///
     /// `lock` must be initialized, the calling thread must not already hold `lock`, and the
     /// caller must be in a thread context where blocking on a kernel critical mutex is permitted.
-    #[inline]
+    #[inline(always)]
     unsafe fn acquire(lock: &Mutex, should_clear: &mut Self::GuardState, _args: ()) {
         // SAFETY: Caller upholds the `LockPolicy::acquire` contract.
-        *should_clear =
-            unsafe { CriticalMutex::from_mutex(lock).acquire(Mutex::SPIN_MAX_DURATION) };
+        *should_clear = unsafe { CriticalMutex::from_mutex(lock).acquire_default() };
     }
 
     /// # Safety
@@ -1971,10 +2152,10 @@ unsafe impl LockPolicy<CriticalMutex> for CriticalMutex {
     ///
     /// `lock` must be initialized, the calling thread must not already hold `lock`, and the
     /// caller must be in a thread context where blocking on a kernel critical mutex is permitted.
-    #[inline]
+    #[inline(always)]
     unsafe fn acquire(lock: &CriticalMutex, should_clear: &mut Self::GuardState, _args: ()) {
         // SAFETY: Caller upholds the `LockPolicy::acquire` contract.
-        *should_clear = unsafe { lock.acquire(Mutex::SPIN_MAX_DURATION) };
+        *should_clear = unsafe { lock.acquire_default() };
     }
 
     /// # Safety
