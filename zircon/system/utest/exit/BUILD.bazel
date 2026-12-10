@@ -23,5 +23,4 @@ fx_cc_binary(
 fx_unittest_package(
     name = "exit-test",
     unit_tests = [":exit"],
-    visibility = ["//zircon/system/utest:__pkg__"],
 )

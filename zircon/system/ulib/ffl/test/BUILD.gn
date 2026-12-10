@@ -58,8 +58,4 @@ fuchsia_unittest_package("ffl-test-pkg") {
   package_name = "ffl-test-gn"
   component_name = "ffl-test"
   deps = [ ":ffl" ]
-  visibility = [
-    ":*",
-    "//zircon/system/ulib:*",
-  ]
 }

@@ -31,7 +31,6 @@ fidlgentest_go_test(
     srcs = ["zxgen_curry_test.go"],
     embed = [":zxgen_curry"],
     target_compatible_with = HOST_OS_CONSTRAINTS,
-    visibility = ["//zircon/tools/zither:__subpackages__"],
     deps = [
         "//third_party/golibs:github.com/google/go-cmp/cmp",
     ],

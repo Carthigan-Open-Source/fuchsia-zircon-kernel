@@ -22,5 +22,4 @@ fx_cc_binary(
 fx_unittest_package(
     name = "errno-test",
     unit_tests = [":errno"],
-    visibility = ["//zircon/system/utest:__pkg__"],
 )

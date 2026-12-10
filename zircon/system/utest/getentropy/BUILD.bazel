@@ -21,5 +21,4 @@ fx_cc_binary(
 fx_unittest_package(
     name = "getentropy-test",
     unit_tests = [":getentropy"],
-    visibility = ["//zircon/system/utest:__pkg__"],
 )

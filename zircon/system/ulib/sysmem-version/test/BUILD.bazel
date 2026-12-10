@@ -25,5 +25,4 @@ fx_unittest_package(
     name = "sysmem-version-test-pkg",
     package_name = "sysmem-version-test",
     unit_tests = [":sysmem-version-test"],
-    visibility = ["//zircon/system/ulib:__pkg__"],
 )

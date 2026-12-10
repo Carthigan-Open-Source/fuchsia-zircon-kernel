@@ -52,10 +52,6 @@ if (is_host) {
   fidlgentest_go_test("zxgen_curry_test") {
     sources = [ "zxgen_curry_test.go" ]
     embed = [ ":zxgen_curry" ]
-    visibility = [
-      ":*",
-      "//zircon/tools/zither/*",
-    ]
     deps = [ "//third_party/golibs:github.com/google/go-cmp/cmp" ]
   }
 }

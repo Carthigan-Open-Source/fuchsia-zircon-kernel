@@ -46,8 +46,4 @@ fuchsia_unittest_package("sysmem-version-test-pkg") {
   package_name = "sysmem-version-test-gn"
   component_name = "sysmem-version-test"
   deps = [ ":sysmem-version-test" ]
-  visibility = [
-    ":*",
-    "//zircon/system/ulib:*",
-  ]
 }

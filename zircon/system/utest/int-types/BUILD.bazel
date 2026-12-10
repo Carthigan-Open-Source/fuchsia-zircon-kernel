@@ -38,5 +38,4 @@ fx_cc_binary(
 fx_unittest_package(
     name = "int-types-test",
     unit_tests = [":int-types"],
-    visibility = ["//zircon/system/utest:__pkg__"],
 )

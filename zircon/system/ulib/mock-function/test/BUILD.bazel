@@ -25,5 +25,4 @@ fx_unittest_package(
     name = "mock-function-test-pkg",
     package_name = "mock-function-test",
     unit_tests = [":mock-function-test"],
-    visibility = ["//zircon/system/ulib:__pkg__"],
 )

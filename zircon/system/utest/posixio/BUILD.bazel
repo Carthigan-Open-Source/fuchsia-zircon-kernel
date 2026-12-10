@@ -21,5 +21,4 @@ fx_cc_binary(
 fx_unittest_package(
     name = "posixio-test",
     unit_tests = [":posixio"],
-    visibility = ["//zircon/system/utest:__pkg__"],
 )

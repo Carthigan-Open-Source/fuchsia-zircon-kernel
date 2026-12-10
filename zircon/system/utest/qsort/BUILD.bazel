@@ -21,5 +21,4 @@ fx_cc_binary(
 fx_unittest_package(
     name = "qsort-test",
     unit_tests = [":qsort"],
-    visibility = ["//zircon/system/utest:__pkg__"],
 )

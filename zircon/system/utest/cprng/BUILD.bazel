@@ -21,5 +21,4 @@ fx_cc_binary(
 fx_unittest_package(
     name = "cprng-test",
     unit_tests = [":cprng"],
-    visibility = ["//zircon/system/utest:__pkg__"],
 )

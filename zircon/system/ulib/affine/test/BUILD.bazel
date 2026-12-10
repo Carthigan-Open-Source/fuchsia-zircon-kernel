@@ -27,5 +27,4 @@ fx_cc_test_binary(
 fx_unittest_package(
     name = "affine-test-pkg",
     unit_tests = [":affine"],
-    visibility = ["//visibility:private"],
 )

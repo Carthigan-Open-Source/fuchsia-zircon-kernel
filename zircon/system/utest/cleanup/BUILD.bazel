@@ -22,5 +22,4 @@ fx_cc_binary(
 fx_unittest_package(
     name = "cleanup-test",
     unit_tests = [":cleanup"],
-    visibility = ["//zircon/system/utest:__pkg__"],
 )

@@ -35,5 +35,4 @@ fx_cc_binary(
 fx_unittest_package(
     name = "compiler-test",
     unit_tests = [":compiler"],
-    visibility = ["//zircon/system/utest:__pkg__"],
 )

@@ -22,5 +22,4 @@ fx_cc_binary(
 fx_unittest_package(
     name = "fpu-test",
     unit_tests = [":fpu"],
-    visibility = ["//zircon/system/utest:__pkg__"],
 )
