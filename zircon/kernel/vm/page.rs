@@ -4,7 +4,7 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-use super::page_state::VmPageState;
+use super::page_state::{VmPageCounts, VmPageState};
 use crate::kernel::percpu::PerCpu;
 use crate::kernel::types::PAddr;
 use bitflags::bitflags;
@@ -425,7 +425,7 @@ impl VmPage {
         })
     }
 
-    /// Sets the VmPageState of this page. Although the implementation of this method is just
+    /// Sets the `VmPageState` of this page. Although the implementation of this method is just
     /// modifying an atomic, the state value is assumed to be 'correct' elsewhere in the code and
     /// so incorrect modifications will result in memory safety errors.
     ///
@@ -436,12 +436,155 @@ impl VmPage {
     #[inline]
     pub unsafe fn set_state(&self, new_state: VmPageState) {
         let old_state = self.state();
+        // SAFETY: The caller guarantees ownership or holding the necessary locks, and `old_state`
+        // was just observed from `self`.
+        unsafe { self.set_state_from_unchecked(old_state, new_state) };
+    }
+
+    /// Sets the `VmPageState` of this page from a known `old_state` to `new_state`.
+    ///
+    /// Prefer this over [`Self::set_state`] when `old_state` is already known so release builds
+    /// avoid an extra load of `state_priv` and can constant-fold the counter indices.
+    ///
+    /// # Safety
+    ///
+    /// - The caller must ensure that it owns the page or holds the necessary locks to modify its
+    ///   state.
+    /// - The page must currently be in `old_state`. A mismatch will cause per-CPU `vm_page_counts`
+    ///   to drift and, when `old_state == new_state`, skips storing `state_priv` entirely (leaving
+    ///   a stale state/union discriminant).
+    #[inline]
+    pub unsafe fn set_state_from(&self, old_state: VmPageState, new_state: VmPageState) {
+        debug_assert!(self.state() == old_state);
+        // SAFETY: The caller guarantees ownership or holding the necessary locks and that `self`
+        // is currently in `old_state`.
+        unsafe { self.set_state_from_unchecked(old_state, new_state) };
+    }
+
+    /// Shared implementation for [`Self::set_state`] and [`Self::set_state_from`] that avoids
+    /// re-reading `self.state()` in debug builds when `old_state` was just loaded by `set_state`.
+    ///
+    /// # Safety
+    ///
+    /// - The caller must own the page or hold the necessary locks to modify its state.
+    /// - `old_state` must match `self.state()`.
+    #[inline]
+    unsafe fn set_state_from_unchecked(&self, old_state: VmPageState, new_state: VmPageState) {
+        // SAFETY: The caller guarantees ownership or holding the necessary locks and that
+        // `old_state` matches `self.state()`.
+        unsafe {
+            self.set_state_from_to_counts(
+                old_state,
+                new_state,
+                &PerCpu::get_current().vm_page_counts,
+            );
+        }
+    }
+
+    /// Internal helper updating `self.state_priv` and `counts` for a known `old_state -> new_state`
+    /// transition. Factored out so unit tests can verify exact counter deltas deterministically
+    /// against a stack-local [`VmPageCounts`].
+    ///
+    /// # Safety
+    ///
+    /// - The caller must own the page or hold the necessary locks to modify its state.
+    /// - `old_state` must match `self.state()`.
+    #[inline]
+    unsafe fn set_state_from_to_counts(
+        &self,
+        old_state: VmPageState,
+        new_state: VmPageState,
+        counts: &VmPageCounts,
+    ) {
+        assert!(old_state.index() < VmPageState::COUNT);
+        assert!(new_state.index() < VmPageState::COUNT);
+        if old_state == new_state {
+            core::hint::cold_path();
+            return;
+        }
         self.state_priv.store(new_state.as_raw(), Ordering::Relaxed);
 
-        // See comment at percpu::vm_page_counts
-        let p = PerCpu::get_current();
-        p.vm_page_counts.by_state[old_state.index()].fetch_sub(1);
-        p.vm_page_counts.by_state[new_state.index()].fetch_add(1);
+        // See comment at `percpu::vm_page_counts`.
+        counts.by_state[old_state.index()].fetch_sub(1);
+        counts.by_state[new_state.index()].fetch_add(1);
+    }
+
+    /// Sets the `VmPageState` of every page yielded by `pages` to `new_state`, batching the
+    /// per-CPU `vm_page_counts` atomic RMW updates across the entire sequence.
+    ///
+    /// Returns the number of pages visited.
+    ///
+    /// Prefer [`Self::set_states_from`] when every page in `pages` is known to share the same
+    /// initial state.
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure that it owns every page yielded by `pages` or holds the necessary
+    /// locks to modify their states.
+    #[inline]
+    pub unsafe fn set_states<'a>(
+        pages: impl IntoIterator<Item = &'a VmPage>,
+        new_state: VmPageState,
+    ) -> usize {
+        let mut batch = Self::batch_set_state(new_state);
+        for page in pages {
+            // SAFETY: The caller guarantees ownership or locks for every page in `pages`.
+            unsafe { batch.set_state(page) };
+        }
+        batch.flush()
+    }
+
+    /// Sets the `VmPageState` of every page yielded by `pages` from a known `old_state` to
+    /// `new_state`, batching the per-CPU `vm_page_counts` atomic RMW updates into a single pair
+    /// of operations.
+    ///
+    /// Returns the number of pages visited.
+    ///
+    /// # Safety
+    ///
+    /// - The caller must ensure that it owns every page yielded by `pages` or holds the necessary
+    ///   locks to modify their states.
+    /// - Every page yielded by `pages` must currently be in `old_state` (otherwise per-CPU
+    ///   `vm_page_counts` will drift).
+    /// - When `old_state != new_state`, `pages` must not yield the same [`VmPage`] more than once
+    ///   (a duplicate entry would observe `new_state` rather than `old_state`).
+    #[inline]
+    pub unsafe fn set_states_from<'a>(
+        pages: impl IntoIterator<Item = &'a VmPage>,
+        old_state: VmPageState,
+        new_state: VmPageState,
+    ) -> usize {
+        let mut batch = Self::batch_set_state_from(old_state, new_state);
+        for page in pages {
+            // SAFETY: The caller guarantees ownership or locks and that every distinct page is
+            // currently in `old_state`.
+            unsafe { batch.set_state(page) };
+        }
+        batch.flush()
+    }
+
+    /// Creates a [`VmPageStateBatch`] that transitions pages from arbitrary states to `new_state`
+    /// and flushes the per-CPU `vm_page_counts` atomic RMW updates once when flushed or dropped.
+    ///
+    /// Use this in single-pass loops that perform additional per-page work alongside the state
+    /// transition; for pure state transitions, prefer [`Self::set_states`].
+    #[inline]
+    pub fn batch_set_state(new_state: VmPageState) -> VmPageStateBatch {
+        VmPageStateBatch::new(new_state)
+    }
+
+    /// Creates a [`VmPageStateTransition`] that transitions pages from a known `old_state` to
+    /// `new_state` and flushes the per-CPU `vm_page_counts` atomic RMW updates in a single pair
+    /// of operations when flushed or dropped.
+    ///
+    /// Use this in single-pass loops that perform additional per-page work alongside the state
+    /// transition; for pure state transitions, prefer [`Self::set_states_from`].
+    #[inline]
+    pub fn batch_set_state_from(
+        old_state: VmPageState,
+        new_state: VmPageState,
+    ) -> VmPageStateTransition {
+        VmPageStateTransition::new(old_state, new_state)
     }
 
     /// Returns a raw pointer to the `object` union variant.
@@ -1173,6 +1316,228 @@ impl VmPagePtr {
 
 pub type VmPageDoublyLinkedList = fbl::DoublyLinkedList<NonNull<VmPage>>;
 
+/// Batches `VmPage` state transitions from arbitrary states to a single `new_state`, deferring
+/// the per-CPU `vm_page_counts` atomic RMW updates until [`Self::flush`] or drop.
+///
+/// At most one `fetch_sub` per distinct observed old state (excluding `new_state`) and one
+/// `fetch_add` for `new_state` are executed when flushed.
+#[derive(Debug)]
+#[must_use]
+pub struct VmPageStateBatch {
+    new_state: VmPageState,
+    // Sized to `COUNT + 1` because `bindings::vm_page_state` includes `COUNT_` as its final
+    // discriminant; this lets the compiler prove `old_state.index() < old_counts.len()` and
+    // eliminate per-page bounds checks in hot loops without `unsafe`.
+    old_counts: [i64; VmPageState::COUNT + 1],
+    total: i64,
+}
+
+impl VmPageStateBatch {
+    /// Creates an empty batch targeting `new_state`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `new_state` is not a valid page state (`new_state.index() >= VmPageState::COUNT`).
+    #[inline]
+    pub fn new(new_state: VmPageState) -> Self {
+        assert!(new_state.index() < VmPageState::COUNT);
+        Self { new_state, old_counts: [0; VmPageState::COUNT + 1], total: 0 }
+    }
+
+    /// Transitions `page` to this batch's `new_state` and records its previous state for the
+    /// deferred per-CPU count update.
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure that it owns `page` or holds the necessary locks to modify its
+    /// state.
+    #[inline]
+    pub unsafe fn set_state(&mut self, page: &VmPage) {
+        let old_state = page.state();
+        debug_assert!(old_state.index() < VmPageState::COUNT);
+        page.state_priv.store(self.new_state.as_raw(), Ordering::Relaxed);
+        self.old_counts[old_state.index()] += 1;
+        self.total += 1;
+    }
+
+    /// Returns the number of unflushed pages passed to [`Self::set_state`] since construction or
+    /// the last [`Self::flush`].
+    #[inline]
+    pub fn count(&self) -> usize {
+        self.total as usize
+    }
+
+    /// Flushes the accumulated per-CPU page state count updates, resets the batch to empty, and
+    /// returns the number of pages flushed.
+    #[inline(always)]
+    pub fn flush(&mut self) -> usize {
+        // Take `&mut self` rather than `self` by value so the batch is never copied into a second
+        // stack slot before calling `flush_counts`, and reset `self.total = 0` so `Drop::drop`
+        // folds away cleanly.
+        let total = self.total;
+        if total != 0 {
+            Self::flush_counts(&mut self.old_counts, self.new_state, total);
+            self.total = 0;
+        } else {
+            core::hint::cold_path();
+        }
+        total as usize
+    }
+
+    /// Flushes the accumulated deltas to `counts` and resets the batch to empty (used by tests to
+    /// avoid SMP interference with live `PerCpu::vm_page_counts`).
+    #[cfg(ktest)]
+    fn flush_to(&mut self, counts: &VmPageCounts) -> usize {
+        let total = self.total;
+        if total != 0 {
+            Self::flush_counts_to(&mut self.old_counts, self.new_state, total, counts);
+            self.total = 0;
+        }
+        total as usize
+    }
+
+    #[inline(never)]
+    fn flush_counts(
+        old_counts: &mut [i64; VmPageState::COUNT + 1],
+        new_state: VmPageState,
+        total: i64,
+    ) {
+        // See comment at `percpu::vm_page_counts`.
+        Self::flush_counts_to(old_counts, new_state, total, &PerCpu::get_current().vm_page_counts);
+    }
+
+    #[inline]
+    fn flush_counts_to(
+        old_counts: &mut [i64; VmPageState::COUNT + 1],
+        new_state: VmPageState,
+        total: i64,
+        counts: &VmPageCounts,
+    ) {
+        debug_assert!(old_counts[VmPageState::COUNT] == 0);
+        if total == 0 {
+            core::hint::cold_path();
+            return;
+        }
+        let new_idx = new_state.index();
+        let added = total - old_counts[new_idx];
+        old_counts[new_idx] = 0;
+        if added == 0 {
+            core::hint::cold_path();
+            return;
+        }
+        for (idx, count) in old_counts[..VmPageState::COUNT].iter_mut().enumerate() {
+            let c = *count;
+            if c != 0 {
+                *count = 0;
+                counts.by_state[idx].fetch_sub(c);
+            }
+        }
+        counts.by_state[new_idx].fetch_add(added);
+    }
+}
+
+impl Drop for VmPageStateBatch {
+    #[inline]
+    fn drop(&mut self) {
+        self.flush();
+    }
+}
+
+/// Batches `VmPage` state transitions from a known `old_state` to a known `new_state`, deferring
+/// the per-CPU `vm_page_counts` atomic RMW updates into a single `fetch_sub` / `fetch_add` pair
+/// executed on [`Self::flush`] or drop.
+#[derive(Debug)]
+#[must_use]
+pub struct VmPageStateTransition {
+    old_state: VmPageState,
+    new_state: VmPageState,
+    count: i64,
+}
+
+impl VmPageStateTransition {
+    /// Creates an empty batch transitioning pages from `old_state` to `new_state`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `old_state` or `new_state` is not a valid page state
+    /// (`index() >= VmPageState::COUNT`).
+    #[inline]
+    pub fn new(old_state: VmPageState, new_state: VmPageState) -> Self {
+        assert!(old_state.index() < VmPageState::COUNT);
+        assert!(new_state.index() < VmPageState::COUNT);
+        Self { old_state, new_state, count: 0 }
+    }
+
+    /// Transitions `page` from `old_state` to `new_state` and increments the deferred count.
+    ///
+    /// # Safety
+    ///
+    /// - The caller must ensure that it owns `page` or holds the necessary locks to modify its
+    ///   state.
+    /// - `page` must currently be in `old_state` (otherwise per-CPU `vm_page_counts` will drift).
+    #[inline]
+    pub unsafe fn set_state(&mut self, page: &VmPage) {
+        debug_assert!(page.state() == self.old_state);
+        page.state_priv.store(self.new_state.as_raw(), Ordering::Relaxed);
+        self.count += 1;
+    }
+
+    /// Returns the number of unflushed pages passed to [`Self::set_state`] since construction or
+    /// the last [`Self::flush`].
+    #[inline]
+    pub fn count(&self) -> usize {
+        self.count as usize
+    }
+
+    /// Flushes the accumulated per-CPU page state count updates, resets the batch to empty, and
+    /// returns the number of pages flushed.
+    #[inline(always)]
+    pub fn flush(&mut self) -> usize {
+        let count = self.count;
+        Self::flush_to_counts(
+            self.old_state,
+            self.new_state,
+            count,
+            &PerCpu::get_current().vm_page_counts,
+        );
+        self.count = 0;
+        count as usize
+    }
+
+    /// Flushes the accumulated deltas to `counts` and resets the batch to empty (used by tests to
+    /// avoid SMP interference with live `PerCpu::vm_page_counts`).
+    #[cfg(ktest)]
+    fn flush_to(&mut self, counts: &VmPageCounts) -> usize {
+        let count = self.count;
+        Self::flush_to_counts(self.old_state, self.new_state, count, counts);
+        self.count = 0;
+        count as usize
+    }
+
+    #[inline]
+    fn flush_to_counts(
+        old_state: VmPageState,
+        new_state: VmPageState,
+        count: i64,
+        counts: &VmPageCounts,
+    ) {
+        if count == 0 || old_state == new_state {
+            core::hint::cold_path();
+            return;
+        }
+        // See comment at `percpu::vm_page_counts`.
+        counts.by_state[old_state.index()].fetch_sub(count);
+        counts.by_state[new_state.index()].fetch_add(count);
+    }
+}
+
+impl Drop for VmPageStateTransition {
+    #[inline]
+    fn drop(&mut self) {
+        self.flush();
+    }
+}
+
 /// Return the approximate number of pages in state |state|.
 ///
 /// When called concurrently with |set_state|, the count may be off by a small amount.
@@ -1303,3 +1668,223 @@ static_command!(
     cmd_vm_page,
     CMD_AVAIL_NORMAL
 );
+
+/// Unit tests for `VmPage` state transition and batching helpers.
+#[cfg(ktest)]
+#[unittest::suite(name = "vm_page_rust")]
+mod tests {
+    use super::{VmPage, VmPageDoublyLinkedList};
+    use crate::vm::page_state::{VmPageCounts, VmPageState};
+    use core::ptr::NonNull;
+    use pin_init::stack_pin_init;
+    use unittest::{expect_eq, expect_true};
+
+    fn snapshot_counts(counts: &VmPageCounts) -> [i64; VmPageState::COUNT] {
+        core::array::from_fn(|i| counts.by_state[i].load())
+    }
+
+    /// Verifies `set_state_from` updates counts and treats same-state transitions as no-ops.
+    #[test]
+    fn set_state_from_updates_counts() {
+        let counts = VmPageCounts::default();
+        let page = VmPage::default();
+        let zeros = [0i64; VmPageState::COUNT];
+
+        // SAFETY: `page` is owned exclusively by this test and starts in `FREE`.
+        unsafe {
+            page.set_state_from_to_counts(VmPageState::FREE, VmPageState::ALLOC, &counts);
+        }
+        expect_true!(page.state() == VmPageState::ALLOC);
+        let after_alloc = snapshot_counts(&counts);
+        expect_eq!(after_alloc[VmPageState::FREE.index()], -1);
+        expect_eq!(after_alloc[VmPageState::ALLOC.index()], 1);
+
+        // Same-state transition must leave counts unchanged.
+        // SAFETY: `page` is owned exclusively by this test and is currently in `ALLOC`.
+        unsafe {
+            page.set_state_from_to_counts(VmPageState::ALLOC, VmPageState::ALLOC, &counts);
+        }
+        expect_true!(page.state() == VmPageState::ALLOC);
+        expect_true!(snapshot_counts(&counts) == after_alloc);
+
+        // Restore to `FREE` and verify net delta returns to zero.
+        // SAFETY: `page` is owned exclusively by this test and is currently in `ALLOC`.
+        unsafe {
+            page.set_state_from_to_counts(VmPageState::ALLOC, VmPageState::FREE, &counts);
+        }
+        expect_true!(page.state() == VmPageState::FREE);
+        expect_true!(snapshot_counts(&counts) == zeros);
+    }
+
+    /// Verifies `VmPageStateTransition` defers flushes, handles no-ops, and updates lists cleanly.
+    #[test]
+    fn set_states_from_batches_counts() {
+        let counts = VmPageCounts::default();
+        let pages: [VmPage; 5] = core::array::from_fn(|_| VmPage::default());
+        let zeros = [0i64; VmPageState::COUNT];
+
+        // Empty batch must be a no-op.
+        let mut empty = VmPage::batch_set_state_from(VmPageState::FREE, VmPageState::ALLOC);
+        expect_eq!(empty.flush_to(&counts), 0);
+        expect_true!(snapshot_counts(&counts) == zeros);
+
+        // Verify incremental batch defers counter updates until flushed and resets cleanly for
+        // reuse across multiple flushes.
+        let mut batch = VmPage::batch_set_state_from(VmPageState::FREE, VmPageState::ALLOC);
+        for (i, page) in pages[..2].iter().enumerate() {
+            // SAFETY: `pages` are exclusively owned by this test and start in `FREE`.
+            unsafe { batch.set_state(page) };
+            expect_true!(page.state() == VmPageState::ALLOC);
+            expect_eq!(batch.count(), i + 1);
+            expect_true!(snapshot_counts(&counts) == zeros);
+        }
+        expect_eq!(batch.flush_to(&counts), 2);
+        expect_eq!(batch.count(), 0);
+        expect_eq!(batch.flush_to(&counts), 0);
+        for (i, page) in pages[2..].iter().enumerate() {
+            // SAFETY: `pages[2..]` are exclusively owned by this test and start in `FREE`.
+            unsafe { batch.set_state(page) };
+            expect_true!(page.state() == VmPageState::ALLOC);
+            expect_eq!(batch.count(), i + 1);
+        }
+        expect_eq!(batch.flush_to(&counts), pages.len() - 2);
+        expect_eq!(batch.count(), 0);
+
+        let after_alloc = snapshot_counts(&counts);
+        expect_eq!(after_alloc[VmPageState::FREE.index()], -(pages.len() as i64));
+        expect_eq!(after_alloc[VmPageState::ALLOC.index()], pages.len() as i64);
+
+        // Same-state batch must be a no-op on counts.
+        let mut same_batch = VmPage::batch_set_state_from(VmPageState::ALLOC, VmPageState::ALLOC);
+        for page in &pages {
+            // SAFETY: `pages` are exclusively owned by this test and are all in `ALLOC`.
+            unsafe { same_batch.set_state(page) };
+        }
+        expect_eq!(same_batch.flush_to(&counts), pages.len());
+        expect_true!(snapshot_counts(&counts) == after_alloc);
+
+        // Exercise the public `PerCpu`-backed `set_states_from` / `Drop` path via a
+        // `VmPageDoublyLinkedList`, restoring pages to `ALLOC` so global counts have zero net
+        // delta.
+        stack_pin_init!(let list = VmPageDoublyLinkedList::new());
+        for page in &pages {
+            // SAFETY: Each `page` in `pages` is live for this scope and not in any list.
+            unsafe { list.as_mut().push_back_raw(NonNull::from(page)) };
+        }
+        // SAFETY: `list` holds only our distinct test pages, all currently in `ALLOC`.
+        let wired_count =
+            unsafe { VmPage::set_states_from(list.iter(), VmPageState::ALLOC, VmPageState::WIRED) };
+        expect_eq!(wired_count, pages.len());
+        for page in &pages {
+            expect_true!(page.state() == VmPageState::WIRED);
+        }
+        {
+            let mut drop_batch =
+                VmPage::batch_set_state_from(VmPageState::WIRED, VmPageState::ALLOC);
+            for page in list.iter() {
+                // SAFETY: `list` holds only our test pages, all currently in `WIRED`.
+                unsafe { drop_batch.set_state(page) };
+            }
+        }
+        while list.as_mut().pop_front().is_some() {}
+
+        let mut restore = VmPage::batch_set_state_from(VmPageState::ALLOC, VmPageState::FREE);
+        for page in &pages {
+            // SAFETY: `pages` are exclusively owned by this test and are all in `ALLOC`.
+            unsafe { restore.set_state(page) };
+        }
+        expect_eq!(restore.flush_to(&counts), pages.len());
+        for page in &pages {
+            expect_true!(page.state() == VmPageState::FREE);
+        }
+        expect_true!(snapshot_counts(&counts) == zeros);
+    }
+
+    /// Verifies `set_states` and `VmPageStateBatch` batch mixed old states and defer flushes.
+    #[test]
+    fn set_states_batches_mixed_old_states() {
+        let counts = VmPageCounts::default();
+        let pages: [VmPage; 6] = core::array::from_fn(|_| VmPage::default());
+        let zeros = [0i64; VmPageState::COUNT];
+
+        // Empty batch must be a no-op.
+        let mut empty = VmPage::batch_set_state(VmPageState::FREE);
+        expect_eq!(empty.flush_to(&counts), 0);
+        expect_true!(snapshot_counts(&counts) == zeros);
+
+        // Put pages into a mix of states: 2 OBJECT, 1 ALLOC, 1 WIRED, 1 MMU, 1 already FREE.
+        // SAFETY: `pages` are exclusively owned by this test and start in `FREE`.
+        unsafe {
+            pages[0].set_state_from_to_counts(VmPageState::FREE, VmPageState::OBJECT, &counts);
+            pages[1].set_state_from_to_counts(VmPageState::FREE, VmPageState::OBJECT, &counts);
+            pages[2].set_state_from_to_counts(VmPageState::FREE, VmPageState::ALLOC, &counts);
+            pages[3].set_state_from_to_counts(VmPageState::FREE, VmPageState::WIRED, &counts);
+            pages[4].set_state_from_to_counts(VmPageState::FREE, VmPageState::MMU, &counts);
+        }
+        let mixed = snapshot_counts(&counts);
+        expect_eq!(mixed[VmPageState::FREE.index()], -5);
+        expect_eq!(mixed[VmPageState::OBJECT.index()], 2);
+        expect_eq!(mixed[VmPageState::ALLOC.index()], 1);
+        expect_eq!(mixed[VmPageState::WIRED.index()], 1);
+        expect_eq!(mixed[VmPageState::MMU.index()], 1);
+
+        // Batch-transition all 6 back to `FREE` across two flushes on the same batch, checking
+        // that counts flush only on `flush_to()` and that flushed `old_counts` are reset cleanly.
+        let mut batch = VmPage::batch_set_state(VmPageState::FREE);
+        for (i, page) in pages[..3].iter().enumerate() {
+            // SAFETY: `pages` are exclusively owned by this test.
+            unsafe { batch.set_state(page) };
+            expect_true!(page.state() == VmPageState::FREE);
+            expect_eq!(batch.count(), i + 1);
+            expect_true!(snapshot_counts(&counts) == mixed);
+        }
+        expect_eq!(batch.flush_to(&counts), 3);
+        expect_eq!(batch.count(), 0);
+        expect_eq!(batch.flush_to(&counts), 0);
+        for (i, page) in pages[3..].iter().enumerate() {
+            // SAFETY: `pages` are exclusively owned by this test.
+            unsafe { batch.set_state(page) };
+            expect_true!(page.state() == VmPageState::FREE);
+            expect_eq!(batch.count(), i + 1);
+        }
+        expect_eq!(batch.flush_to(&counts), pages.len() - 3);
+        expect_eq!(batch.count(), 0);
+        expect_true!(snapshot_counts(&counts) == zeros);
+
+        // Transitioning when all pages are already in the target state must be a no-op and reset
+        // `old_counts[new_state]` so subsequent reuse does not drift.
+        let mut noop_batch = VmPage::batch_set_state(VmPageState::FREE);
+        for page in &pages {
+            // SAFETY: `pages` are exclusively owned by this test.
+            unsafe { noop_batch.set_state(page) };
+        }
+        expect_eq!(noop_batch.flush_to(&counts), pages.len());
+        expect_true!(snapshot_counts(&counts) == zeros);
+        // SAFETY: `pages[0]` is exclusively owned by this test and currently in `FREE`.
+        unsafe {
+            pages[0].set_state_from_to_counts(VmPageState::FREE, VmPageState::ALLOC, &counts);
+            noop_batch.set_state(&pages[0]);
+        }
+        expect_eq!(noop_batch.flush_to(&counts), 1);
+        expect_true!(snapshot_counts(&counts) == zeros);
+
+        // Smoke-test the public `PerCpu`-backed `set_states` and `Drop` paths, restoring all pages
+        // back to `FREE` so global per-CPU counts experience zero net delta.
+        // SAFETY: `pages` are exclusively owned by this test.
+        let obj_count = unsafe { VmPage::set_states(pages.iter(), VmPageState::OBJECT) };
+        expect_eq!(obj_count, pages.len());
+        for page in &pages {
+            expect_true!(page.state() == VmPageState::OBJECT);
+        }
+        {
+            let mut drop_batch = VmPage::batch_set_state(VmPageState::FREE);
+            for page in &pages {
+                // SAFETY: `pages` are exclusively owned by this test.
+                unsafe { drop_batch.set_state(page) };
+            }
+        }
+        for page in &pages {
+            expect_true!(page.state() == VmPageState::FREE);
+        }
+    }
+}
