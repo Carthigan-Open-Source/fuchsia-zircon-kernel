@@ -8,7 +8,6 @@
 
 #include <fbl/alloc_checker.h>
 #include <vm/vm_address_region.h>
-#include <vm/vm_object_paged.h>
 
 extern "C" {
 void rust_io_buffer_shared_region_dispatcher_state_init(void* state,

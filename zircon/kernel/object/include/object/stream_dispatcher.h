@@ -32,6 +32,13 @@ Lock<CriticalMutex>* rust_stream_dispatcher_state_get_lock(const void* state);
 
 class StreamDispatcher final : public Dispatcher, public fbl::Recyclable<StreamDispatcher> {
  public:
+  // Ownership of the caller's reference to `vmo` transfers to the dispatcher only on success. If
+  // the allocation fails, the caller still owns it and releases it. The size manager's reference
+  // is released if the allocation fails.
+  static zx_status_t Create(uint32_t options, VmObjectPaged* vmo,
+                            fbl::RefPtr<StreamSizeManager> stream_size_manager, zx_off_t seek,
+                            ffi::Uninitialized<KernelHandle<StreamDispatcher>>* handle_out);
+
   ~StreamDispatcher() final;
 
   zx_koid_t get_related_koid() const final { return ZX_KOID_INVALID; }
@@ -49,11 +56,7 @@ class StreamDispatcher final : public Dispatcher, public fbl::Recyclable<StreamD
   friend class fbl::Recyclable<StreamDispatcher>;
   void fbl_recycle() { Dispatcher::fbl_recycle(); }
 
-  friend zx_status_t cpp_stream_dispatcher_create(
-      uint32_t, VmObjectPaged*, StreamSizeManager*, zx_off_t,
-      ffi::Uninitialized<KernelHandle<StreamDispatcher>>*);
-
-  explicit StreamDispatcher(uint32_t options, fbl::RefPtr<VmObjectPaged> vmo,
+  explicit StreamDispatcher(uint32_t options, VmObjectPaged* vmo,
                             fbl::RefPtr<StreamSizeManager> stream_size_manager, zx_off_t seek);
 
   OpaqueStorage<kStreamDispatcherStateSize, kStreamDispatcherStateAlign> opaque_storage_;

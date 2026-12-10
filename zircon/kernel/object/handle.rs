@@ -728,12 +728,19 @@ where
     ///
     /// The caller must ensure that `init` initializes the memory at `*out` with a valid
     /// `KernelHandle<T>` whenever it returns `ZX_OK` (0).
+    ///
+    /// `create` calls `init` exactly once and returns `Ok` if and only if `init` returns `ZX_OK`.
+    /// Callers rely on this to release on `Err` what `init` takes only on `ZX_OK`.
+    #[inline]
     pub unsafe fn create(
         init: impl FnOnce(&mut MaybeUninit<Self>) -> zx_status_t,
     ) -> Result<Self, Status> {
         let mut handle = MaybeUninit::<Self>::uninit();
         let status = init(&mut handle);
-        Status::ok(status)?;
+        if let Err(status) = Status::ok(status) {
+            core::hint::cold_path();
+            return Err(status);
+        }
         // SAFETY: `init` succeeded and initialized `handle`.
         unsafe { Ok(handle.assume_init()) }
     }
@@ -745,6 +752,7 @@ where
     ///
     /// The caller must ensure that `init` initializes the memory at `*handle_out` and
     /// `*rights_out` whenever it returns `ZX_OK` (0).
+    #[inline]
     pub unsafe fn create_with_rights(
         init: impl FnOnce(&mut MaybeUninit<Self>, &mut MaybeUninit<zx_rights_t>) -> zx_status_t,
     ) -> Result<(Self, zx_rights_t), Status> {

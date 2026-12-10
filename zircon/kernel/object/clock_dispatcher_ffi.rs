@@ -22,10 +22,16 @@ unsafe extern "C" {
     ///
     /// # Safety
     ///
-    /// `handle_out` must point to writable, uninitialized memory for a
-    /// `KernelHandle<ClockDispatcher>`. If `vmo` is non-null, it must be a
-    /// reference exported from an `fbl::RefPtr<VmObjectPaged>`, ownership of
-    /// which is transferred to the new dispatcher.
+    /// The caller must ensure that:
+    ///
+    /// - `handle_out` must be a non-null, aligned pointer to writable,
+    ///   uninitialized memory for a `KernelHandle<ClockDispatcher>`. On `ZX_OK`,
+    ///   `*handle_out` is initialized with a valid handle.
+    /// - If `vmo` is non-null, it must meet [`VmObjectPaged::from_raw`]'s
+    ///   contract and transfer one reference count. The new dispatcher takes
+    ///   that reference if the function returns `ZX_OK`; otherwise it stays with
+    ///   the caller. Furthermore, `vmo` must be an `ALWAYS_PINNED` VMO of at least
+    ///   `ClockDispatcher::MAPPED_SIZE` bytes with no conflicting writable mappings.
     #[allow(improper_ctypes)]
     pub(crate) fn cpp_clock_dispatcher_create(
         options: u64,
@@ -46,7 +52,7 @@ unsafe extern "C" {
 /// - If `vmo` is non-null, it must satisfy [`VmObjectPaged::from_raw`]'s safety contract (a
 ///   properly aligned pointer to a live, fully initialized C++-heap-allocated `VmObjectPaged`
 ///   with exposed allocation provenance, transferring ownership of one already-adopted reference
-///   count).
+///   count), and meet [`ClockDispatcherState::init`]'s `# Safety`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_clock_dispatcher_state_init(
     ptr: *mut ClockDispatcherState,
@@ -58,7 +64,8 @@ pub unsafe extern "C" fn rust_clock_dispatcher_state_init(
     // SAFETY: Forwarded from `# Safety`; `vmo` is either null or satisfies
     // `VmObjectPaged::from_raw`'s contract.
     let vmo_ref = unsafe { VmObjectPaged::from_raw(vmo) };
-    // SAFETY: `ptr` is valid uninitialized memory for `ClockDispatcherState`.
+    // SAFETY: Per `# Safety`, `ptr` is valid uninitialized memory for `ClockDispatcherState`,
+    // and a non-null `vmo` meets `ClockDispatcherState::init`'s `# Safety`.
     unsafe {
         let _ = pin_init::PinInit::__pinned_init(
             ClockDispatcherState::init(dispatcher, options, backstop_time, vmo_ref),

@@ -11,13 +11,12 @@
 #include <zircon/rights.h>
 #include <zircon/types.h>
 
-#include <fbl/ref_ptr.h>
 #include <kernel/ffi.h>
 #include <object/dispatcher.h>
 #include <object/handle.h>
-#include <vm/vm_object_paged.h>
 
 class ClockDispatcher;
+class VmObjectPaged;
 
 extern "C" {
 zx_status_t cpp_clock_dispatcher_create(
@@ -34,6 +33,11 @@ zx_status_t rust_clock_dispatcher_set_name(ClockDispatcher& disp, const char* na
 
 class ClockDispatcher final : public Dispatcher, public fbl::Recyclable<ClockDispatcher> {
  public:
+  // Ownership of the caller's reference to `vmo` transfers to the dispatcher only on success. If
+  // the allocation fails, the caller still owns it and releases it.
+  static zx_status_t Create(uint64_t options, zx_time_t backstop_time, VmObjectPaged* vmo,
+                            ffi::Uninitialized<KernelHandle<ClockDispatcher>>* handle_out);
+
   ~ClockDispatcher() final;
   zx_koid_t get_related_koid() const final { return ZX_KOID_INVALID; }
   bool is_waitable() const final { return ZX_DEFAULT_CLOCK_RIGHTS & ZX_RIGHT_WAIT; }
@@ -59,11 +63,7 @@ class ClockDispatcher final : public Dispatcher, public fbl::Recyclable<ClockDis
   friend class fbl::Recyclable<ClockDispatcher>;
   void fbl_recycle() { Dispatcher::fbl_recycle(); }
 
-  friend zx_status_t cpp_clock_dispatcher_create(
-      uint64_t options, zx_time_t backstop_time, VmObjectPaged* vmo,
-      ffi::Uninitialized<KernelHandle<ClockDispatcher>>* handle_out);
-
-  ClockDispatcher(uint64_t options, zx_time_t backstop_time, fbl::RefPtr<VmObjectPaged> vmo);
+  ClockDispatcher(uint64_t options, zx_time_t backstop_time, VmObjectPaged* vmo);
 
   OpaqueStorage<kClockDispatcherStateSize, kClockDispatcherStateAlign> opaque_storage_;
 };

@@ -654,7 +654,12 @@ pub struct ClockDispatcherState {
 
 impl ClockDispatcherState {
     /// Initializes the `ClockDispatcherState`.
-    pub(crate) fn init(
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure that if `vmo` is `Some`, it is an `ALWAYS_PINNED` VMO of at least
+    /// `ClockDispatcher::MAPPED_SIZE` bytes with no conflicting writable mappings.
+    pub(super) unsafe fn init(
         dispatcher: &ClockDispatcher,
         options: u64,
         backstop_time: zx_time_t,
@@ -668,8 +673,9 @@ impl ClockDispatcherState {
             // should be no possible way for this to fail, so unconditionally assert
             // that everything goes as we expect.
             //
-            // SAFETY: `vmo` was just allocated with `ALWAYS_PINNED` and a single page,
-            // and `page_request` is `None`.
+            // SAFETY: Per `# Safety`, `vmo` is `ALWAYS_PINNED` and at least
+            // `ClockDispatcher::MAPPED_SIZE` bytes, so page 0 is committed, and
+            // `page_request` is `None`.
             let (_, pa) = match unsafe { vmo.get_page(0, 0, None) } {
                 Ok(res) => res,
                 Err(res) => {
@@ -833,12 +839,29 @@ impl ClockDispatcher {
         };
 
         let raw_vmo = vmo.map(VmObjectPaged::into_raw).unwrap_or(core::ptr::null_mut());
-        // SAFETY: `cpp_clock_dispatcher_create` initializes `out` on ZX_OK.
+        // SAFETY: `cpp_clock_dispatcher_create` initializes `*out` whenever it returns `ZX_OK`.
+        // `out` is the writable, uninitialized handle that `KernelHandle::create` passes in.
+        // `raw_vmo` is null or came from `VmObjectPaged::into_raw` above, so it meets
+        // `VmObjectPaged::from_raw`'s contract and transfers one reference count, which the new
+        // dispatcher takes only on `ZX_OK`.
         let handle = unsafe {
             KernelHandle::create(|out| {
                 cpp_clock_dispatcher_create(options, create_args.backstop_time, raw_vmo, out)
             })
-        }?;
+        };
+        let handle = match handle {
+            Ok(handle) => handle,
+            Err(status) => {
+                core::hint::cold_path();
+                // SAFETY: `raw_vmo` is null or came from `VmObjectPaged::into_raw` above, which
+                // meets `from_raw`'s contract. `KernelHandle::create` calls its closure exactly
+                // once and returns `Err` only when the closure does not return `ZX_OK` (see its
+                // `# Safety`), so `cpp_clock_dispatcher_create` did not return `ZX_OK` and did not
+                // take the reference count, which is released here once.
+                drop(unsafe { VmObjectPaged::from_raw(raw_vmo) });
+                return Err(status);
+            }
+        };
 
         // The new clock instance should have the default rights, plus the "map" right
         // if the clock was created as map-able.

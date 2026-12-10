@@ -10,6 +10,9 @@
 #include <lib/fasttime/clock.h>
 #include <lib/page/size.h>
 
+#include <fbl/alloc_checker.h>
+#include <fbl/ref_ptr.h>
+#include <ktl/utility.h>
 #include <platform/timer.h>
 
 #include <ktl/enforce.h>
@@ -69,12 +72,21 @@ struct ClockTransformationLayoutCheck {
 
 }  // namespace fasttime
 
-ClockDispatcher::ClockDispatcher(uint64_t options, zx_time_t backstop_time,
-                                 fbl::RefPtr<VmObjectPaged> vmo)
+zx_status_t ClockDispatcher::Create(uint64_t options, zx_time_t backstop_time, VmObjectPaged* vmo,
+                                    ffi::Uninitialized<KernelHandle<ClockDispatcher>>* handle_out) {
+  fbl::AllocChecker ac;
+  auto disp = fbl::AdoptRef(new (&ac) ClockDispatcher(options, backstop_time, vmo));
+  if (!ac.check()) {
+    return ZX_ERR_NO_MEMORY;
+  }
+  handle_out->Initialize(ktl::move(disp));
+  return ZX_OK;
+}
+
+ClockDispatcher::ClockDispatcher(uint64_t options, zx_time_t backstop_time, VmObjectPaged* vmo)
     : Dispatcher(DispatcherKind::kClock, 0) {
   DISPATCHER_VERIFY_OFFSET(ClockDispatcher, kClockDispatcherStateOffset);
-  rust_clock_dispatcher_state_init(&opaque_storage_, *this, options, backstop_time,
-                                   fbl::ExportToRawPtr(&vmo));
+  rust_clock_dispatcher_state_init(&opaque_storage_, *this, options, backstop_time, vmo);
 }
 
 IMPLEMENT_DISPATCHER_RUST_STATE(ClockDispatcher, rust_clock_dispatcher_state_get_lock,

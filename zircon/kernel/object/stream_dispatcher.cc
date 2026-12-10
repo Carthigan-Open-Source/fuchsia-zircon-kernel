@@ -10,18 +10,24 @@
 
 #include <fbl/alloc_checker.h>
 #include <fbl/ref_ptr.h>
+#include <kernel/ffi.h>
 #include <ktl/utility.h>
 #include <vm/stream_size_manager.h>
-#include <vm/vm_object_paged.h>
 
-extern "C" zx_status_t cpp_stream_dispatcher_create(
+// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
+extern "C" FFI_ALWAYS_INLINE zx_status_t cpp_stream_dispatcher_create(
     uint32_t options, VmObjectPaged* raw_vmo, StreamSizeManager* raw_ssm, zx_off_t seek,
     ffi::Uninitialized<KernelHandle<StreamDispatcher>>* handle_out) {
-  fbl::RefPtr<VmObjectPaged> vmo = fbl::ImportFromRawPtr(raw_vmo);
-  fbl::RefPtr<StreamSizeManager> ssm = fbl::ImportFromRawPtr(raw_ssm);
+  return StreamDispatcher::Create(options, raw_vmo, fbl::ImportFromRawPtr(raw_ssm), seek,
+                                  handle_out);
+}
+
+zx_status_t StreamDispatcher::Create(
+    uint32_t options, VmObjectPaged* vmo, fbl::RefPtr<StreamSizeManager> stream_size_manager,
+    zx_off_t seek, ffi::Uninitialized<KernelHandle<StreamDispatcher>>* handle_out) {
   fbl::AllocChecker ac;
   auto dispatcher =
-      fbl::AdoptRef(new (&ac) StreamDispatcher(options, ktl::move(vmo), ktl::move(ssm), seek));
+      fbl::AdoptRef(new (&ac) StreamDispatcher(options, vmo, ktl::move(stream_size_manager), seek));
   if (!ac.check()) {
     return ZX_ERR_NO_MEMORY;
   }
@@ -30,12 +36,12 @@ extern "C" zx_status_t cpp_stream_dispatcher_create(
   return ZX_OK;
 }
 
-StreamDispatcher::StreamDispatcher(uint32_t options, fbl::RefPtr<VmObjectPaged> vmo,
+StreamDispatcher::StreamDispatcher(uint32_t options, VmObjectPaged* vmo,
                                    fbl::RefPtr<StreamSizeManager> stream_size_manager,
                                    zx_off_t seek)
     : Dispatcher(DispatcherKind::kStream, options) {
   DISPATCHER_VERIFY_OFFSET(StreamDispatcher, kStreamDispatcherStateOffset);
-  rust_stream_dispatcher_state_init(&opaque_storage_, options, seek, fbl::ExportToRawPtr(&vmo),
+  rust_stream_dispatcher_state_init(&opaque_storage_, options, seek, vmo,
                                     fbl::ExportToRawPtr(&stream_size_manager));
 }
 

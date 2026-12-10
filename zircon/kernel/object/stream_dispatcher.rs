@@ -168,19 +168,37 @@ impl StreamDispatcher {
         let ssm = vmo_dispatcher.stream_size_manager()?;
         let vmo = VmObject::downcast_paged(vmo_dispatcher.vmo().clone())
             .expect("stream VMO must be paged");
-        // SAFETY: `vmo` and `ssm` transfer ownership of one RefPtr count to C++, and
-        // `cpp_stream_dispatcher_create` initializes `handle` on success.
+        let raw_vmo = VmObjectPaged::into_raw(vmo);
+        // SAFETY: `cpp_stream_dispatcher_create` initializes `*out` whenever it returns `ZX_OK`.
+        // `out` is the writable, uninitialized handle that `KernelHandle::create` passes in.
+        // `raw_vmo` came from `VmObjectPaged::into_raw`, so it is non-null, meets
+        // `VmObjectPaged::from_raw`'s contract and transfers one reference count, which the new
+        // dispatcher takes only on `ZX_OK`. `RefPtr::into_raw(ssm)` is non-null and transfers one
+        // `RefPtr<StreamSizeManager>` count to C++ unconditionally.
         let handle = unsafe {
             KernelHandle::create(|out| {
                 cpp_stream_dispatcher_create(
                     options.bits(),
-                    VmObjectPaged::into_raw(vmo),
+                    raw_vmo,
                     RefPtr::into_raw(ssm).cast_mut(),
                     seek,
                     out,
                 )
             })
-        }?;
+        };
+        let handle = match handle {
+            Ok(handle) => handle,
+            Err(status) => {
+                core::hint::cold_path();
+                // SAFETY: `raw_vmo` came from `VmObjectPaged::into_raw` above, which meets
+                // `from_raw`'s contract. `KernelHandle::create` calls its closure exactly once and
+                // returns `Err` only when the closure does not return `ZX_OK` (see its `# Safety`),
+                // so `cpp_stream_dispatcher_create` did not return `ZX_OK` and did not take the
+                // reference count, which is released here once.
+                drop(unsafe { VmObjectPaged::from_raw(raw_vmo) });
+                return Err(status);
+            }
+        };
         Ok((handle, rights))
     }
 

@@ -16,6 +16,20 @@ use core::mem::MaybeUninit;
 // C++ FFI declarations
 #[allow(improper_ctypes)]
 unsafe extern "C" {
+    /// Allocates a C++ `StreamDispatcher` around a Rust `StreamDispatcherState`.
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure that:
+    ///
+    /// - `vmo` must be non-null, meet [`VmObjectPaged::from_raw`]'s contract and transfer one
+    ///   reference count. The new dispatcher takes that reference if the function returns
+    ///   `ZX_OK`; otherwise it stays with the caller.
+    /// - `stream_size_manager` must be a non-null pointer exported from a
+    ///   `RefPtr<StreamSizeManager>`, whose reference count it transfers to C++ unconditionally.
+    /// - `handle_out` must be a non-null, aligned pointer to writable, uninitialized memory for a
+    ///   `KernelHandle<StreamDispatcher>`. On `ZX_OK`, `*handle_out` is initialized with a valid
+    ///   handle.
     pub(crate) fn cpp_stream_dispatcher_create(
         options: u32,
         vmo: *mut VmObjectPaged,
