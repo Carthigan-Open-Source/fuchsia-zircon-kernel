@@ -112,8 +112,9 @@ point.  It is here, just before returning to user mode, that the thread checks
 its signals once more and acts on them by calling
 [`arch_iframe_process_pending_signals()`] or
 [`x86_syscall_process_pending_signals()`].  Both of these end up in
-[`Thread::Current::ProcessPendingSignals()`], which handles kill before suspend
-and keeps going until there are no signals left.
+[`process_pending_signals()`], which handles kill before suspend
+and keeps going until there are no signals left.  See
+[Processing pending thread signals] for its invariants and detailed operation.
 
 One thing worth noting about the blocked case is that unblocking a thread
 requires locking the entire priority inheritance chain that the thread is part
@@ -369,10 +370,11 @@ The key points to take away are:
 [`Thread::Suspend`]: https://cs.opensource.google/fuchsia/fuchsia/+/main:zircon/kernel/include/kernel/thread.h;l=858;drc=f16b887f4148eb346aec8ed4abc5d8825de154f4
 [`Thread::Kill`]: https://cs.opensource.google/fuchsia/fuchsia/+/main:zircon/kernel/include/kernel/thread.h;l=868;drc=f16b887f4148eb346aec8ed4abc5d8825de154f4
 [`Thread::SuspendOrKillInternal`]: https://cs.opensource.google/fuchsia/fuchsia/+/main:zircon/kernel/kernel/thread.cc;l=512;drc=f16b887f4148eb346aec8ed4abc5d8825de154f4
-[`Thread::Current::ProcessPendingSignals()`]: https://cs.opensource.google/fuchsia/fuchsia/+/main:zircon/kernel/kernel/thread.cc;l=1380;drc=f16b887f4148eb346aec8ed4abc5d8825de154f4
+[`process_pending_signals()`]: /zircon/kernel/kernel/thread/signals.rs
 [`Thread::check_kill_or_suspend_signal()`]: https://cs.opensource.google/fuchsia/fuchsia/+/main:zircon/kernel/kernel/thread.rs;l=1083;drc=f16b887f4148eb346aec8ed4abc5d8825de154f4
 [`arch_iframe_process_pending_signals()`]: https://cs.opensource.google/fuchsia/fuchsia/+/main:zircon/kernel/arch/arm64/exceptions_c.cc;l=615;drc=b07c2008ea00c1854c66fc30648e518a27b6fd34
 [`x86_syscall_process_pending_signals()`]: https://cs.opensource.google/fuchsia/fuchsia/+/main:zircon/kernel/arch/x86/exceptions_c.cc;l=607;drc=80c3a245853c67fc4dfdc68e6470f26951f506c1
+[Processing pending thread signals]: /zircon/kernel/docs/process_pending_signals.md
 [`zx_task_suspend()`]: /reference/syscalls/task_suspend.md
 [`zx_task_kill()`]: /reference/syscalls/task_kill.md
 [`zx_port_wait()`]: /reference/syscalls/port_wait.md

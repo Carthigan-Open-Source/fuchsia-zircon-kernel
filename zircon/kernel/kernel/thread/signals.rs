@@ -910,8 +910,8 @@ pub unsafe fn process_pending_signals(
     // Prior to calling this method, interrupts must be disabled.  This method may enable
     // interrupts, but if it does, it will disable them prior to returning.
     //
-    // TODO(maniscalco): Refer the reader to the to-be-written theory of operations documentation
-    // for kernel thread signals.
+    // See //zircon/kernel/docs/process_pending_signals.md for the invariants and detailed
+    // operation of this function.
     debug_assert!(crate::arch_rs::ints_disabled());
     if current_is_signaled() {
         core::hint::cold_path();
