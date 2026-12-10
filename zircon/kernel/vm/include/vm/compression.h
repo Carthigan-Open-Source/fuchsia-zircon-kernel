@@ -14,7 +14,6 @@
 #include <fbl/ref_counted.h>
 #include <fbl/ref_ptr.h>
 #include <kernel/ffi.h>
-#include <ktl/optional.h>
 #include <vm/compressor.h>
 #include <vm/page.h>
 #include <vm/vm_page_list.h>
@@ -38,42 +37,15 @@ class VmCompression final : public fbl::RefCounted<VmCompression>,
   // fail and always produces kPageSize worth of data. After calling this the reference is no longer
   // valid.
   //
-  // Note that the temporary reference may be passed into here, however the same locking
-  // requirements as |MoveReference| must be observed.
+  // Note that the temporary reference may be passed into here only if the VMO lock for the VMO
+  // that the temporary reference was placed into is held.
   void Decompress(CompressedRef ref, void* page_dest, uint32_t* metadata_dest);
 
   // Free the compressed reference without decompressing it.
   //
-  // Note that the temporary reference may be passed into here, however the same locking
-  // requirements as |MoveReference| must be observed.
+  // Note that the temporary reference may be passed into here only if the VMO lock for the VMO
+  // that the temporary reference was placed into is held.
   void Free(CompressedRef ref);
-
-  // Must be called if a reference is being moved in or from a VmPageList. Will return a nullopt if
-  // the reference is safe to move without being converted to a page. Otherwise returns a vm_page_t
-  // along with associated metadata which is now owned by the caller and should be used to replace
-  // the reference before moving.
-  //
-  // For performance reasons the check is performed inline here, with the unlikely case handled by a
-  // separate method.
-  //
-  // This may only be called if the VMO lock for the VMO that the temporary reference was placed
-  // into is held.
-  //
-  // See |VmCompressor| for a full explanation of temporary references and why this is needed.
-  using PageAndMetadata = VmCompressor::PageAndMetadata;
-  ktl::optional<PageAndMetadata> MoveReference(CompressedRef ref) {
-    if (unlikely(IsTempReference(ref))) {
-      return MoveTempReference(ref);
-    }
-    return ktl::nullopt;
-  }
-
-  // Returns whether or not the provided reference is a temporary reference.
-  //
-  // See |VmCompressor| for a full explanation of temporary references.
-  bool IsTempReference(const CompressedRef& ref) const {
-    return ref.value() == kTempReferenceValue;
-  }
 
   // Retrieve the metadata for the original page referred to by ref.
   //
@@ -119,14 +91,6 @@ class VmCompression final : public fbl::RefCounted<VmCompression>,
   VmCompression() = default;
   ~VmCompression() = default;
   DISALLOW_COPY_ASSIGN_AND_MOVE(VmCompression);
-
-  // Currently only a single VmCompressor instance is supported, so only a single temporary
-  // reference is needed.
-  // It is the responsibility of each underlying storage to not return this.
-  static constexpr uint64_t kTempReferenceValue = UINT32_MAX & ~BIT_MASK(CompressedRef::kAlignBits);
-
-  // Internal helper to operate on the temporary references.
-  PageAndMetadata MoveTempReference(CompressedRef ref);
 };
 
 #endif  // ZIRCON_KERNEL_VM_INCLUDE_VM_COMPRESSION_H_

@@ -1346,6 +1346,11 @@ impl PageSource {
 
     /// Closes the source. Will call `detach()` if the source is not already detached. All pending
     /// transactions will be aborted and all future calls will fail.
+    ///
+    /// # Safety-usable invariant
+    ///
+    /// When this returns the provider of the source is detached: `PageProvider::on_detach` has
+    /// been called on it, by this call or by an earlier `detach` or `close`, and has returned.
     pub fn close(&self) {
         self.canary.assert();
         debug::ltracef!("{:p}\n", self);

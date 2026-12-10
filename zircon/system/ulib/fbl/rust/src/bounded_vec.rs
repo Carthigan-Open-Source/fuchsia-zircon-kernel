@@ -9,18 +9,20 @@ use core::ops::{Deref, DerefMut};
 use core::{fmt, slice};
 
 /// A vector of at most `N` elements stored inline.
+// `repr(C)` keeps `len` ahead of `buf`, so that it stays at a small offset when `N` is large.
+#[repr(C)]
 pub struct BoundedVec<T, const N: usize> {
-    buf: [MaybeUninit<T>; N],
     /// # Safety
     ///
     /// `len <= N`, and `buf[..len]` is initialized and owned by `self`.
     len: usize,
+    buf: [MaybeUninit<T>; N],
 }
 
 impl<T, const N: usize> BoundedVec<T, N> {
     pub const fn new() -> Self {
         // `len` is 0 and `buf[..0]` is empty.
-        Self { buf: [const { MaybeUninit::uninit() }; N], len: 0 }
+        Self { len: 0, buf: [const { MaybeUninit::uninit() }; N] }
     }
 
     /// # Safety-usable invariant
@@ -62,7 +64,8 @@ impl<T, const N: usize> BoundedVec<T, N> {
     /// `self` is not full: `self.len() < N`.
     #[inline]
     pub const unsafe fn push_unchecked(&mut self, value: T) {
-        debug_assert!(self.len < N);
+        // SAFETY: Per `# Safety`, `self.len < N`.
+        unsafe { core::hint::assert_unchecked(self.len < N) };
         // SAFETY: The caller guarantees `self.len < N`, so the slot is in bounds of `buf`.
         let slot = unsafe { &mut *self.buf.as_mut_ptr().add(self.len) };
         // Only `buf[..len]` is initialized, so writing `buf[len]` overwrites nothing that needs

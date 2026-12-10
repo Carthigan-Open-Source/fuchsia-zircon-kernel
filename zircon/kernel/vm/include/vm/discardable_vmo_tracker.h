@@ -22,8 +22,6 @@ void rust_discardable_vmo_tracker_init(DiscardableVmoTracker* tracker);
 void rust_discardable_vmo_tracker_destroy(DiscardableVmoTracker* tracker);
 void rust_discardable_vmo_tracker_init_cow_pages(DiscardableVmoTracker* tracker, VmCowPages* cow);
 VmCowPages* rust_discardable_vmo_tracker_debug_get_cow(const DiscardableVmoTracker* tracker);
-void rust_discardable_vmo_tracker_remove_from_discardable_list_locked(
-    DiscardableVmoTracker* tracker);
 bool rust_discardable_vmo_tracker_was_discarded_locked(const DiscardableVmoTracker* tracker);
 void rust_discardable_vmo_tracker_debug_discardable_page_counts(
     VmCowPages::DiscardablePageCounts* out_counts);
@@ -70,13 +68,6 @@ class DiscardableVmoTracker final {
   // owns this tracker (i.e. |cow_->lock()| in the original C++ implementation). TA_REQ(cow_lock)
   // only proves that the caller holds the lock it passed in, so each method additionally
   // DEBUG_ASSERTs that it is the owning VmCowPages' lock.
-
-  // Remove a discardable object from whichever global discardable list it is in.
-  // Called from the VmCowPages destructor. Also resets the cow_ back reference.
-  void RemoveFromDiscardableListLocked(Lock<CriticalMutex>& cow_lock) TA_REQ(cow_lock) {
-    AssertIsCowLock(cow_lock);
-    rust_discardable_vmo_tracker_remove_from_discardable_list_locked(this);
-  }
 
   // Whether the VMO has been discarded and not locked again yet.
   bool WasDiscardedLocked(Lock<CriticalMutex>& cow_lock) const TA_REQ(cow_lock) {

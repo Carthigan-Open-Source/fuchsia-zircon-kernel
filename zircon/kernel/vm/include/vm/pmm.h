@@ -110,9 +110,6 @@ inline void pmm_free_page(vm_page_t* page, PmmOptDelayReuse delay_reuse) {
   rust_pmm_free_page(page, delay_reuse == PmmOptDelayReuse::Yes);
 }
 
-// Return the PageQueues.
-inline PageQueues* pmm_page_queues() { return Pmm::Node().GetPageQueues(); }
-
 // paddr to vm_page_t
 inline vm_page_t* paddr_to_vm_page(paddr_t addr) { return Pmm::Node().PaddrToPage(addr); }
 

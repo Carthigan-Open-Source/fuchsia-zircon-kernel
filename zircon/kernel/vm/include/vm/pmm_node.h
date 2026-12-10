@@ -17,7 +17,6 @@
 #include <kernel/lockdep.h>
 #include <kernel/mutex.h>
 #include <ktl/span.h>
-#include <vm/page_queues.h>
 #include <vm/pmm_arena.h>
 
 // flags for allocation routines below
@@ -47,12 +46,6 @@ class FreeLoanedPagesHolder;
 class PmmNode;
 class VmCompression;
 
-// Implemented in Rust (see pmm_node.rs). Declared here, rather than in <vm/pmm_node_ffi.h>, so that
-// PmmNode::PageToIndex() can be defined inline.
-__BEGIN_CDECLS
-uint32_t rust_pmm_node_page_to_index(PmmNode* node, const vm_page_t* page);
-__END_CDECLS
-
 // Per numa node collection of pmm arenas and worker threads.
 //
 // This is an opaque handle to a PmmNode that is implemented, and owned, by Rust (see pmm_node.rs).
@@ -69,26 +62,11 @@ class PmmNode {
 
   static constexpr int kIndexZeroBits = 3;
 
-  // Returns compressed representation a page_t*, with the following characteristics:
-  // - zeros in the last kIndexZeroBits bits, used by clients to store metadata.
-  // - The value 0 is never returned, it can be used as "no page" marker.
-  // |page| must not be null. If |page| is not part of any arena then 0 is returned.
+  // Converts the number returned by `PmmNode::page_to_index` back to a page_t* pointer.
+  // |index| must be a non-zero value previously returned by `PmmNode::page_to_index`. Invalid
+  // indexes, such as 0, are not checked for.
   //
-  // Note: This method needs to traverse (up to) all the memory pools so it's cost is
-  //       low but not trivial.
-  uint32_t PageToIndex(const vm_page_t* page) {
-    // This is on the hot path of encoding pages into a VmPageOrMarker, so force the Rust
-    // implementation to be inlined (via LTO) into the caller.
-#ifdef __clang__
-    [[clang::always_inline]]
-#endif
-    return rust_pmm_node_page_to_index(this, page);
-  }
-  // Converts the number returned by PageToIndex() back to a page_t* pointer.
-  // |index| must be a non-zero value previously returned by PageToIndex(). Invalid indexes, such
-  // as 0, are not checked for.
-  //
-  // Note: This method is faster than PageToIndex(), about the cost of some basic math
+  // Note: This method is faster than `page_to_index`, about the cost of some basic math
   //       and bit manipulation.
   vm_page_t* IndexToPage(uint32_t index);
 
@@ -111,20 +89,6 @@ class PmmNode {
   // destructed. Once this method is called on a given |flph| that object is effectively 'dead' and
   // is not allowed to be passed to any PmmNode methods.
   void FinishFreeLoanedPages(FreeLoanedPagesHolder& flph);
-
-  // Begins freeing multiple pages that were allocated by `PmmNode::alloc_loaned_page` by moving
-  // into a holding object. It is an error to attempt to free any non loaned pages. When this
-  // method is called all pages in the array must have a valid backlink (i.e. be in the OBJECT
-  // state with an owner set), and the |release_list| method must remove the backlink from all
-  // pages, and place them in the provided list in the same order.
-  // The caller *must*, at some point in the future, complete the page freeing process by passing
-  // the provided |flph| into a |FinishFreeLoanedPages| call.
-  void BeginFreeLoanedArray(
-      vm_page_t** pages, size_t count,
-      fit::inline_function<void(vm_page_t**, size_t, VmPageDoublyLinkedList*)> release_list,
-      FreeLoanedPagesHolder& flph);
-
-  PageQueues* GetPageQueues();
 
   // Retrieve any page compression instance. If this returns non-null then it's return value will
   // not change and the result can be cached.

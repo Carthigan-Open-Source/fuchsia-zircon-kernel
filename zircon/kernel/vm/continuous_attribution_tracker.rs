@@ -8,7 +8,6 @@
 ///
 /// This struct is not thread safe and should only be accessed under the lock of the associated
 /// `VmCowPages`.
-#[repr(C)]
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct ContinuousAttributionTracker {
     /// The number of populated slots in the local page list.
@@ -77,7 +76,6 @@ impl ContinuousAttributionTracker {
 
 /// The stub continuous attribution tracker. This object stores no data. Intended to be used in
 /// place of the regular continuous attribution tracker, unless users opt-in to its existence.
-#[repr(C)]
 #[derive(Default, Debug, PartialEq, Eq)]
 pub struct StubContinuousAttributionTracker;
 
@@ -106,65 +104,6 @@ impl StubContinuousAttributionTracker {
 
     /// Decrements the count by `by`.
     pub fn decrement(&mut self, _by: u32) {}
-}
-
-// C FFI exports
-
-/// # Safety
-///
-/// `tracker` must be a valid, writable pointer to `ContinuousAttributionTracker` storage.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_continuous_attribution_tracker_move_init(
-    tracker: *mut ContinuousAttributionTracker,
-    source: &mut ContinuousAttributionTracker,
-) {
-    // SAFETY: `tracker` is valid for writes.
-    unsafe {
-        tracker.write(core::mem::take(source));
-    }
-}
-
-/// Assigns data from `source` to `tracker`, zeroing `source`.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_continuous_attribution_tracker_move_assign(
-    tracker: &mut ContinuousAttributionTracker,
-    source: &mut ContinuousAttributionTracker,
-) {
-    tracker.take_from(source);
-}
-
-/// Returns the tracked count of populated slots.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_continuous_attribution_tracker_fetch_current(
-    tracker: &ContinuousAttributionTracker,
-) -> u32 {
-    tracker.fetch_current()
-}
-
-/// Resets the high-water mark and returns the previous value.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_continuous_attribution_tracker_fetch_hwm_and_reset(
-    tracker: &mut ContinuousAttributionTracker,
-) -> u32 {
-    tracker.fetch_hwm_and_reset()
-}
-
-/// Increments the populated slot count by `by`.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_continuous_attribution_tracker_increment(
-    tracker: &mut ContinuousAttributionTracker,
-    by: u32,
-) {
-    tracker.increment(by);
-}
-
-/// Decrements the populated slot count by `by`.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_continuous_attribution_tracker_decrement(
-    tracker: &mut ContinuousAttributionTracker,
-    by: u32,
-) {
-    tracker.decrement(by);
 }
 
 #[cfg(feature = "experimental_continuous_per_vmo_attribution_enabled")]

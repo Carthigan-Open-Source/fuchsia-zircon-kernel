@@ -439,13 +439,32 @@ impl DiscardableVmoTracker {
     ///
     /// # Safety
     ///
-    /// The caller must hold the owning VMO lock (`cow.lock()`) and `token` must be the token for
+    /// The caller must hold the owning VMO lock (`cow.lock()`) and `_token` must be the token for
     /// that lock instance; a `LockToken<VmCowPagesLockClass>` alone only proves that *some* lock
     /// of that class is held.
+    #[inline(always)]
     pub(crate) unsafe fn remove_from_discardable_list_locked(
         self: Pin<&Self>,
-        token: &mut LockToken<'_, VmCowPagesLockClass>,
+        _token: &mut LockToken<'_, VmCowPagesLockClass>,
     ) {
+        // SAFETY: Per `# Safety`, the caller holds the owning VMO lock exclusively.
+        unsafe { self.remove_from_discardable_list_locked_impl() };
+    }
+
+    /// Out-of-line implementation of [`Self::remove_from_discardable_list_locked`].
+    ///
+    /// Kept separate from the token-taking wrapper so callers do not pass an interior ZST
+    /// `&mut LockToken` pointer across an out-of-line call boundary (which would otherwise spill
+    /// the caller's lock guard to the stack / SafeStack).
+    ///
+    /// # Safety
+    ///
+    /// The caller must hold the owning VMO lock (`cow.lock()`) exclusively.
+    #[inline(never)]
+    unsafe fn remove_from_discardable_list_locked_impl(self: Pin<&Self>) {
+        // SAFETY: Per `# Safety`, the caller holds the owning VMO lock exclusively.
+        let mut token = unsafe { LockToken::<VmCowPagesLockClass>::new() };
+        let token = &mut token;
         ksync::lock!(let mut guard = DiscardableVmosLock::lock());
         // SAFETY: The caller guarantees that `token` is for the owning VmCowPages' lock.
         let state = unsafe { self.discardable_state.get_mut(token) };
@@ -1085,26 +1104,6 @@ unsafe extern "C" fn rust_discardable_vmo_tracker_debug_get_cow(
 ) -> *mut bindings::VmCowPages {
     // SAFETY: The caller guarantees `tracker` is live and that `cow` is not concurrently written.
     unsafe { (*tracker).cow() }
-}
-
-/// Removes a tracker from the global discardable lists.
-///
-/// # Safety
-///
-/// `tracker` must point to a live, pinned `DiscardableVmoTracker`, and the caller must hold the
-/// owning `VmCowPages`' lock.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn rust_discardable_vmo_tracker_remove_from_discardable_list_locked(
-    tracker: *const DiscardableVmoTracker,
-) {
-    // SAFETY: The caller guarantees `tracker` points to a live instance. The C++ facade object is
-    // neither copyable nor movable, so its address is stable.
-    let tracker = unsafe { Pin::new_unchecked(&*tracker) };
-    // SAFETY: The C++ facade is annotated with TA_REQ(cow_lock) and DEBUG_ASSERTs that `cow_lock`
-    // is the owning VmCowPages' lock, so that lock is held for the duration of this call.
-    let mut token = unsafe { LockToken::<VmCowPagesLockClass>::new() };
-    // SAFETY: `token` is for the owning VmCowPages' lock, per the above.
-    unsafe { tracker.remove_from_discardable_list_locked(&mut token) };
 }
 
 /// Returns whether this tracker has been discarded.

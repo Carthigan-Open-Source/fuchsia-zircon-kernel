@@ -358,17 +358,18 @@ impl TreeWalkCursorNode {
     ///
     /// * `cur_token` must be for the lock of `cur` and `sibling_token` for the lock of `sibling`.
     /// * `sibling` must be alive, and not `cur`.
-    #[inline]
+    #[inline(always)]
     pub(super) unsafe fn move_all_to_sibling(
         cur: &VmCowPages,
         cur_token: &mut LockToken<'_, VmCowPagesLockClass>,
         sibling: &VmCowPages,
-        sibling_token: &mut LockToken<'_, VmCowPagesLockClass>,
+        _sibling_token: &mut LockToken<'_, VmCowPagesLockClass>,
     ) {
         // SAFETY: Per `# Safety`, `cur_token` is for the lock of `cur`.
         if unsafe { cur.has_cur_cursors_locked(cur_token) } {
-            // SAFETY: The clauses are those of `# Safety`.
-            unsafe { Self::move_all_to_sibling_slow(cur, cur_token, sibling, sibling_token) };
+            // SAFETY: Per `# Safety`, the caller holds the locks of `cur` and `sibling`
+            // exclusively with no conflicting borrow live, and `sibling` is alive and not `cur`.
+            unsafe { Self::move_all_to_sibling_slow(cur, sibling) };
         }
     }
 
@@ -376,20 +377,23 @@ impl TreeWalkCursorNode {
     ///
     /// # Safety
     ///
-    /// Same as [`Self::move_all_to_sibling`].
+    /// Same as [`Self::move_all_to_sibling`], with the calling thread holding the locks of `cur`
+    /// and `sibling` exclusively with no conflicting borrow live.
     #[cold]
     #[inline(never)]
-    unsafe fn move_all_to_sibling_slow(
-        cur: &VmCowPages,
-        cur_token: &mut LockToken<'_, VmCowPagesLockClass>,
-        sibling: &VmCowPages,
-        sibling_token: &mut LockToken<'_, VmCowPagesLockClass>,
-    ) {
-        // SAFETY: Per `# Safety`, `cur_token` is for the lock of `cur`.
-        while let Some(cursor) = unsafe { cur.first_cur_cursor_locked(cur_token) } {
+    unsafe fn move_all_to_sibling_slow(cur: &VmCowPages, sibling: &VmCowPages) {
+        // SAFETY: Per `# Safety`, the caller holds `cur.lock()` exclusively.
+        let mut cur_token = unsafe { LockToken::<VmCowPagesLockClass>::new() };
+        // SAFETY: Per `# Safety`, the caller holds `sibling.lock()` (distinct from `cur`)
+        // exclusively.
+        let mut sibling_token = unsafe { LockToken::<VmCowPagesLockClass>::new() };
+        // SAFETY: `cur_token` is for the lock of `cur`.
+        while let Some(cursor) = unsafe { cur.first_cur_cursor_locked(&cur_token) } {
             // SAFETY: `cursor` is in the `cur_cursor_list` of `cur`. The other clauses are those
             // of `# Safety`.
-            unsafe { Self::move_to_sibling(cursor, cur, cur_token, sibling, sibling_token) };
+            unsafe {
+                Self::move_to_sibling(cursor, cur, &mut cur_token, sibling, &mut sibling_token)
+            };
         }
     }
 
@@ -401,19 +405,18 @@ impl TreeWalkCursorNode {
     ///
     /// * `cur_token` must be for the lock of `cur` and `parent_token` for the lock of `parent`.
     /// * `parent` must be alive, and not `cur`.
-    #[inline]
+    #[inline(always)]
     pub(super) unsafe fn move_all_to_sibling_of_parent(
         cur: &VmCowPages,
         cur_token: &mut LockToken<'_, VmCowPagesLockClass>,
         parent: &VmCowPages,
-        parent_token: &mut LockToken<'_, VmCowPagesLockClass>,
+        _parent_token: &mut LockToken<'_, VmCowPagesLockClass>,
     ) {
         // SAFETY: Per `# Safety`, `cur_token` is for the lock of `cur`.
         if unsafe { cur.has_cur_cursors_locked(cur_token) } {
-            // SAFETY: The clauses are those of `# Safety`.
-            unsafe {
-                Self::move_all_to_sibling_of_parent_slow(cur, cur_token, parent, parent_token)
-            };
+            // SAFETY: Per `# Safety`, the caller holds the locks of `cur` and `parent`
+            // exclusively with no conflicting borrow live, and `parent` is alive and not `cur`.
+            unsafe { Self::move_all_to_sibling_of_parent_slow(cur, parent) };
         }
     }
 
@@ -421,21 +424,28 @@ impl TreeWalkCursorNode {
     ///
     /// # Safety
     ///
-    /// Same as [`Self::move_all_to_sibling_of_parent`].
+    /// Same as [`Self::move_all_to_sibling_of_parent`], with the calling thread holding the locks
+    /// of `cur` and `parent` exclusively with no conflicting borrow live.
     #[cold]
     #[inline(never)]
-    unsafe fn move_all_to_sibling_of_parent_slow(
-        cur: &VmCowPages,
-        cur_token: &mut LockToken<'_, VmCowPagesLockClass>,
-        parent: &VmCowPages,
-        parent_token: &mut LockToken<'_, VmCowPagesLockClass>,
-    ) {
-        // SAFETY: Per `# Safety`, `cur_token` is for the lock of `cur`.
-        while let Some(cursor) = unsafe { cur.first_cur_cursor_locked(cur_token) } {
+    unsafe fn move_all_to_sibling_of_parent_slow(cur: &VmCowPages, parent: &VmCowPages) {
+        // SAFETY: Per `# Safety`, the caller holds `cur.lock()` exclusively.
+        let mut cur_token = unsafe { LockToken::<VmCowPagesLockClass>::new() };
+        // SAFETY: Per `# Safety`, the caller holds `parent.lock()` (distinct from `cur`)
+        // exclusively.
+        let mut parent_token = unsafe { LockToken::<VmCowPagesLockClass>::new() };
+        // SAFETY: `cur_token` is for the lock of `cur`.
+        while let Some(cursor) = unsafe { cur.first_cur_cursor_locked(&cur_token) } {
             // SAFETY: `cursor` is in the `cur_cursor_list` of `cur`. The other clauses are those
             // of `# Safety`.
             unsafe {
-                Self::move_to_sibling_of_parent(cursor, cur, cur_token, parent, parent_token)
+                Self::move_to_sibling_of_parent(
+                    cursor,
+                    cur,
+                    &mut cur_token,
+                    parent,
+                    &mut parent_token,
+                )
             };
         }
     }
@@ -450,15 +460,16 @@ impl TreeWalkCursorNode {
     /// * `leaf_token` must be for the lock of `leaf`.
     /// * Every cursor whose root is `leaf` must currently be at `leaf`, which is the case when
     ///   `leaf` has no children.
-    #[inline]
+    #[inline(always)]
     pub(super) unsafe fn erase_all(
         leaf: &VmCowPages,
         leaf_token: &mut LockToken<'_, VmCowPagesLockClass>,
     ) {
         // SAFETY: Per `# Safety`, `leaf_token` is for the lock of `leaf`.
         if unsafe { leaf.has_root_cursors_locked(leaf_token) } {
-            // SAFETY: The clauses are those of `# Safety`.
-            unsafe { Self::erase_all_slow(leaf, leaf_token) };
+            // SAFETY: Per `# Safety`, the caller holds `leaf.lock()` exclusively with no
+            // conflicting borrow live, and every cursor whose root is `leaf` is at `leaf`.
+            unsafe { Self::erase_all_slow(leaf) };
         }
     }
 
@@ -466,18 +477,18 @@ impl TreeWalkCursorNode {
     ///
     /// # Safety
     ///
-    /// Same as [`Self::erase_all`].
+    /// Same as [`Self::erase_all`], with the calling thread holding `leaf.lock()` exclusively with
+    /// no conflicting borrow live.
     #[cold]
     #[inline(never)]
-    unsafe fn erase_all_slow(
-        leaf: &VmCowPages,
-        leaf_token: &mut LockToken<'_, VmCowPagesLockClass>,
-    ) {
-        // SAFETY: Per `# Safety`, `leaf_token` is for the lock of `leaf`.
-        while let Some(cursor) = unsafe { leaf.first_root_cursor_locked(leaf_token) } {
+    unsafe fn erase_all_slow(leaf: &VmCowPages) {
+        // SAFETY: Per `# Safety`, the caller holds `leaf.lock()` exclusively.
+        let mut leaf_token = unsafe { LockToken::<VmCowPagesLockClass>::new() };
+        // SAFETY: `leaf_token` is for the lock of `leaf`.
+        while let Some(cursor) = unsafe { leaf.first_root_cursor_locked(&leaf_token) } {
             // SAFETY: `cursor` is in the `root_cursor_list` of `leaf`. The other clauses are those
             // of `# Safety`.
-            unsafe { Self::erase(cursor, leaf, leaf_token) };
+            unsafe { Self::erase(cursor, leaf, &mut leaf_token) };
         }
     }
 

@@ -667,28 +667,23 @@ kernel_bindgen_crate("vm-cow-pages-bindings") {
   ]
   type_allowlist = [
     "PageSourceType",
-    "ScopedPageFreedList",
     "VmCowPages",
     "VmCowPages_CanOverwriteSlot",
     "VmCowPages_DeferredOps",
-    "VmCowPages_LifeCycle",
     "VmCowPagesOptions",
     "VmCowRange",
     "DiscardableVmoTracker",
     "VmCowPages_DiscardablePageCounts",
   ]
   type_blocklist = [
-    "ScopedPageFreedList_.*",
     "VmObjectPaged",
     "VmPageDoublyLinkedList",
     "zx_status_t",
     "VmCowPages_DeferredOps_.*",
-    "VmCowPages_LockedPtr",
   ]
   var_allowlist = [ "VmCowPagesOptions_.*" ]
   opaque_types = [
     "DiscardableVmoTracker",
-    "ScopedPageFreedList",
     "VmCowPages",
     "VmCowPages_DeferredOps",
   ]
@@ -697,7 +692,6 @@ kernel_bindgen_crate("vm-cow-pages-bindings") {
     "VmCowPages_CanOverwriteSlot",
   ]
   function_blocklist = [
-    "ScopedPageFreedList_.*",
     "VmCowPages_.*",
     "VmCowRange_.*",
   ]

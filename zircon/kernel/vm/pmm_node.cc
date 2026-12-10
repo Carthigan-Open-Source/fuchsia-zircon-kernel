@@ -12,8 +12,6 @@ vm_page_t* PmmNode::PaddrToPage(paddr_t addr) { return rust_pmm_node_paddr_to_pa
 
 vm_page_t* PmmNode::IndexToPage(uint32_t index) { return rust_pmm_node_index_to_page(this, index); }
 
-PageQueues* PmmNode::GetPageQueues() { return rust_pmm_node_get_page_queues(this); }
-
 VmCompression* PmmNode::GetPageCompression() { return rust_pmm_node_get_page_compression(this); }
 
 zx::result<vm_page_t*> PmmNode::AllocPage(uint alloc_flags) {
@@ -41,19 +39,6 @@ void PmmNode::FinishFreeLoanedPages(FreeLoanedPagesHolder& flph) {
 
 void PmmNode::FreePage(vm_page* page, PmmOptDelayReuse delay_reuse) {
   rust_pmm_node_free_page(this, page, delay_reuse);
-}
-
-void PmmNode::BeginFreeLoanedArray(
-    vm_page_t** pages, size_t count,
-    fit::inline_function<void(vm_page_t**, size_t, VmPageDoublyLinkedList*)> release_list,
-    FreeLoanedPagesHolder& flph) {
-  auto cb = [](vm_page_t** pages, size_t count, VmPageDoublyLinkedList* list, void* cookie) {
-    auto* fn =
-        reinterpret_cast<fit::inline_function<void(vm_page_t**, size_t, VmPageDoublyLinkedList*)>*>(
-            cookie);
-    (*fn)(pages, count, list);
-  };
-  rust_pmm_node_begin_free_loaned_array(this, pages, count, cb, &release_list, &flph);
 }
 
 void PmmNode::FreeList(VmPageDoublyLinkedList* list, PmmOptDelayReuse delay_reuse) {

@@ -30,9 +30,9 @@ class VmPageList;
 // states
 //  * Empty       - Contains nothing.
 //  * Page p      - Contains a vm_page 'p'. This 'p' is considered owned by this wrapper and
-//                  `ReleasePage` must be called to give up ownership.
+//                  ownership must be transferred out before destruction.
 //  * Reference r - Contains a reference 'r' to some content. This 'r' is considered owned by this
-//                  wrapper and `ReleaseReference` must be called to give up ownership.
+//                  wrapper and ownership must be transferred out before destruction.
 //  * Marker      - Indicates that whilst not a page, it is also not empty. Markers can be used to
 //                  separate the distinction between "there's no page because we've deduped to the
 //                  zero page" (a `Marker` is inserted) and "there's no page because our parent
@@ -98,31 +98,6 @@ class VmPageOrMarker {
     return ReferenceValue(raw_ & ~BIT_MASK32(ReferenceValue::kAlignBits));
   }
 
-  // If this is a page, moves the underlying vm_page* out and returns it. After this IsPage will
-  // be false and IsEmpty will be true.
-  [[nodiscard]] vm_page* ReleasePage() {
-    DEBUG_ASSERT(IsPage());
-    // Do not need to mask any bits out of the Release since Page has 0's for the type
-    // anyway.
-    static_assert(kPageType == 0);
-    return Pmm::Node().IndexToPage(Release());
-  }
-
-  [[nodiscard]] ReferenceValue ReleaseReference() {
-    DEBUG_ASSERT(IsReference());
-    return ReferenceValue(Release() & ~BIT_MASK32(ReferenceValue::kAlignBits));
-  }
-
-  // Changes the content from a reference to a page and returns the original reference.
-  [[nodiscard]] VmPageOrMarker::ReferenceValue SwapReferenceForPage(vm_page_t* p) {
-    DEBUG_ASSERT(p);
-
-    VmPageOrMarker::ReferenceValue ref = ReleaseReference();
-    *this = VmPageOrMarker::Page(p);
-
-    return ref;
-  }
-
   uint32_t GetMarkerShareCount() const {
     DEBUG_ASSERT(IsMarker());
     return raw_ >> kMarkerShareCountShift;
@@ -149,26 +124,6 @@ class VmPageOrMarker {
   bool operator==(const VmPageOrMarker& other) const { return raw_ == other.raw_; }
 
   bool operator!=(const VmPageOrMarker& other) const { return raw_ != other.raw_; }
-
-  // A PageType that otherwise holds a null pointer is considered to be Empty.
-  static VmPageOrMarker Empty() { return VmPageOrMarker{kPageType}; }
-
-  [[nodiscard]] static VmPageOrMarker Page(vm_page* p) {
-    // Ensure the pmm page-to-index has enough zero bits.
-    static_assert(kTypeBits <= PmmNode::kIndexZeroBits);
-    static_assert(kPmmNodeIndexZeroBits == PmmNode::kIndexZeroBits);
-    // A null page is incorrect for two reasons
-    // 1. It's a violation of the API of this method
-    // 2. A null page cannot be represented internally as this is used to represent Empty
-    DEBUG_ASSERT(p);
-    const uint32_t raw = Pmm::Node().PageToIndex(p);
-    // Getting zero in |raw| means that |p| lives on the stack or the heap. This is not supported.
-    DEBUG_ASSERT(raw != 0u);
-    // A pointer should be aligned by definition, and hence the low bits should always be zero, but
-    // assert this anyway just in case kTypeBits is increased or someone passed an invalid pointer.
-    DEBUG_ASSERT((raw & BIT_MASK32(kTypeBits)) == 0);
-    return VmPageOrMarker{raw | kPageType};
-  }
 
   // Interval type full bit allocation, from LSB to MSB:
   // Type: 2b = 11 | SentinelType: 2b | IntervalType: 2b | DirtyState: 2b | Length: 24b
@@ -279,32 +234,8 @@ class VmPageListNode final {
 
   // for every page or marker in the node call the passed in function.
   template <typename PTR_TYPE, typename F>
-  zx_status_t ForEveryPage(uint64_t base, F func) {
-    return ForEveryPageInRange<PTR_TYPE>(this, base, func, base, end_offset(base));
-  }
-
-  // for every page or marker in the node call the passed in function.
-  template <typename PTR_TYPE, typename F>
   zx_status_t ForEveryPage(uint64_t base, F func) const {
     return ForEveryPageInRange<PTR_TYPE>(this, base, func, base, end_offset(base));
-  }
-
-  // for every page or marker in the node in the range call the passed in function. The range is
-  // assumed to be within the nodes object range.
-  template <typename PTR_TYPE, typename F>
-  zx_status_t ForEveryPageInRange(uint64_t base, F func, uint64_t start_offset,
-                                  uint64_t end_offset) {
-    return ForEveryPageInRange<PTR_TYPE>(this, base, func, start_offset, end_offset);
-  }
-
-  // A node is empty if it contains no pages, page interval sentinels, references, or markers.
-  bool IsEmpty() const {
-    for (const auto& p : pages_) {
-      if (!p.IsEmpty()) {
-        return false;
-      }
-    }
-    return true;
   }
 
   // Returns true if there are no pages or references owned by this node. Meant to check whether the
@@ -327,33 +258,6 @@ class VmPageListNode final {
       }
     }
     return true;
-  }
-
-  // Returns true if there are no interval sentinels owned by this node.
-  bool HasNoIntervalSentinel() const {
-    for (const auto& p : pages_) {
-      if (p.IsInterval()) {
-        return false;
-      }
-    }
-    return true;
-  }
-
-  template <typename F>
-  void MergeRangeOnto(uint64_t base, uint64_t other_base, F migrate_fn, VmPageListNode& other,
-                      uint64_t start_offset, uint64_t end_offset, uint64_t other_start_offset) {
-    DEBUG_ASSERT(other_start_offset >= other_base);
-    DEBUG_ASSERT(other_start_offset + (end_offset - start_offset) <=
-                 VmPageListNode::end_offset(other_base));
-    ForEveryPageInRange<VmPageOrMarker*>(
-        base,
-        [&](VmPageOrMarker* slot, uint64_t offset) {
-          const uint64_t other_offset = offset - start_offset + other_start_offset;
-          DEBUG_ASSERT(NodeOffset(other_offset) == other_base);
-          migrate_fn(slot, &other.pages_[NodeIndex(other_offset)], other_offset);
-          return ZX_ERR_NEXT;
-        },
-        start_offset, end_offset);
   }
 
   // Converts the supplied offset into a VmPageListNode base offset.
@@ -423,114 +327,12 @@ class VmPageList final {
     return ForEveryPage<const VmPageOrMarker*>(this, per_page_func);
   }
 
-  // Release and call free_content_fn on every item in the page list. Gives free_content_fn
-  // ownership of the content. After calling this method, all slots in the page list are empty.
-  template <typename T>
-  void RemoveAllContent(T free_content_fn) {
-    // per page get a reference to the page pointer inside the page list node
-    auto per_page_func = [&free_content_fn](VmPageOrMarker* p, uint64_t offset) {
-      free_content_fn(ktl::move(*p));
-      *p = VmPageOrMarker::Empty();
-      return ZX_ERR_NEXT;
-    };
-
-    // walk the tree in order, freeing all the pages on every node
-    ForEveryPage<VmPageOrMarker*>(this, per_page_func);
-
-    // empty the tree
-    Clear();
-  }
-
-  // Clears the tree of any remaining slots, leaving it in the initially allocated state. It is an
-  // error, and will trigger a panic, for any of the slots to hold pages or references, as clearing
-  // them would otherwise result in a memory leak.
-  void Clear() { list_.clear(); }
-
-  // Returns true if there are no pages, references, markers, or intervals in the page list.
-  bool IsEmpty() const { return list_.is_empty(); }
-
   // Returns true if the page list does not own any pages or references. Meant to check whether the
   // page list has any resource that needs to be returned.
   bool HasNoPageOrRef() const;
 
   // Similar to `HasNoPageOrRef` but returns false if there is a marker.
   bool HasNoPageRefOrMarker() const;
-
-  // Merges the pages in the specified range in |this| onto the |other| with |offset| in this
-  // mapping to the offset of 0 in |other|.
-  //
-  // For any offset in |this| that is not empty then the given |migrate_fn| is called with a
-  // reference to |this| and the corresponding slot in |other| and has the signature of:
-  // void migrate_fn(VmPageOrMarker* this_slot, VmPageOrMarker* other_slot, uint64_t other_offset);
-  //
-  // If this returns |true| then migrate_fn was called on everything in range of |offset| to
-  // |end_offset|. If false is returned then merging did not complete due to inability to allocates
-  // nodes in |other|. The partial merge is not rolled back and is up to the caller to deal with.
-  template <typename F>
-  bool MergeRangeOnto(F migrate_fn, VmPageList& other, uint64_t offset, uint64_t end_offset) {
-    // Iterate the range in this we are merging.
-    for (auto iter = list_.lower_bound(NodeOffset(offset)); iter && (*iter).first < end_offset;) {
-      auto [node_obj_offset, node] = *iter;
-
-      DEBUG_ASSERT(node->HasNoIntervalSentinel());
-      // Calculate start and end in |node|
-      uint64_t node_start_off = ktl::max(node_obj_offset, offset);
-      const uint64_t node_end_off =
-          ktl::min(VmPageListNode::end_offset(node_obj_offset), end_offset);
-
-      // If offset is not a multiple of kNodeSize then items in this node will need to be split
-      // across two different nodes in other.
-      while (node_start_off < node_end_off) {
-        // Translate the start in |node| to an offset in |other|
-        const uint64_t other_start_off = node_start_off - offset;
-
-        // Find the node in |other| that contains the start address.
-        const uint64_t other_obj_offset = NodeOffset(other_start_off);
-        auto cur_other = other.list_.lower_bound(other_obj_offset);
-
-        // Allocate a new node if none was found.
-        if (!cur_other || (*cur_other).first != other_obj_offset) {
-          fbl::AllocChecker ac;
-          VmPlnOwner pl = VmPageListNode::Create();
-          if (!pl) {
-            return false;
-          }
-          cur_other = other.list_.insert(cur_other, other_obj_offset, ktl::move(pl));
-          if (!cur_other) {
-            return false;
-          }
-        }
-        VmPageListNode* cur_other_node = (*cur_other).second;
-
-        // Cap the range to the end of |cur_other|, which could be less than length of the range in
-        // |node|.
-        const uint64_t other_end_off =
-            ktl::min(VmPageListNode::end_offset(other_obj_offset), node_end_off - offset);
-
-        const uint64_t len = other_end_off - other_start_off;
-
-        node->MergeRangeOnto(node_obj_offset, other_obj_offset, migrate_fn, *cur_other_node,
-                             node_start_off, node_start_off + len, other_start_off);
-
-        // If either nothing was transferred, or all existing content was removed, then remove
-        // |cur_other|.
-        if (cur_other_node->IsEmpty()) {
-          other.list_.erase(cur_other);
-        }
-
-        node_start_off += len;
-      }
-      // If all the content was moved out of |node| then remove it. |node| could still have content
-      // if |migrate_fn| chose to leave it, or if the range being processed only partially covered
-      // |node|.
-      if (node->IsEmpty()) {
-        iter = list_.erase(iter);
-      } else {
-        iter++;
-      }
-    }
-    return true;
-  }
 
   // Allow the implementation to use a one-past-the-end for VmPageListNode offsets.
   static constexpr uint64_t MAX_SIZE =

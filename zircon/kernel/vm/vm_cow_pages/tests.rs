@@ -466,7 +466,7 @@ mod vm_cow_pages_rs {
         }
 
         for pin in [false, true] {
-            // `release_owned_pages_locked` (used by `DeadTransitionLocked` and `ResizeLocked`).
+            // `release_owned_pages_locked` (used by `dead_transition_locked` and `resize`).
             {
                 let (vmo, _clone) = make_vmos!(pin);
                 let cow = vmo.cow_pages();

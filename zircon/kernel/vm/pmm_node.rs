@@ -443,7 +443,7 @@ pub struct PmmNode {
     mem_signal_upper_bound: u64,
 
     #[pin]
-    page_queues: UnsafeCell<PageQueues>,
+    page_queues: PageQueues,
 
     #[pin]
     evictor: UnsafeCell<Evictor>,
@@ -544,7 +544,7 @@ impl PmmNode {
             mem_signal: core::ptr::null_mut::<Event>().into(),
             mem_signal_lower_bound: 0.into(),
             mem_signal_upper_bound: 0.into(),
-            page_queues <- UnsafeCell::pin_init(PageQueues::init()),
+            page_queues <- PageQueues::init(),
             evictor <- UnsafeCell::pin_init(Evictor::init()),
             compression_lock <- KMutex::init(),
             page_compression: None.into(),
@@ -779,8 +779,7 @@ impl PmmNode {
         // (`search_hint`), so forming shared references here never aliases a `&mut`.
         // `used_arena_count` never exceeds `ARENA_COUNT` as `init_arena` refuses to add more arenas
         // than that, so the range is in bounds. Using an unchecked range avoids inlining a panic
-        // path into every caller, including the C++ callers of `PmmNode::PaddrToPage()` and
-        // `PmmNode::PageToIndex()`.
+        // path into every caller, including the C++ callers of `PmmNode::PaddrToPage()`.
         unsafe {
             let used = *self.used_arena_count.get();
             debug_assert!(used <= Self::ARENA_COUNT);
@@ -2032,8 +2031,7 @@ impl PmmNode {
     /// Retrieve access to the page queues.
     #[inline]
     pub fn page_queues(&self) -> &PageQueues {
-        // SAFETY: page_queues is valid for the lifetime of PmmNode.
-        unsafe { &*self.page_queues.get() }
+        &self.page_queues
     }
 
     fn free_list_locked(
@@ -2948,29 +2946,11 @@ extern "C" fn rust_pmm_node_paddr_to_page(
     node.paddr_to_page(PAddr(addr)).map_or(core::ptr::null_mut(), VmPagePtr::as_ffi)
 }
 
-/// FFI wrapper for [`PmmNode::page_to_index`]; see `PmmNode::PageToIndex()`.
-///
-/// # Safety
-///
-/// `page` must be a non-null, valid pointer to a `vm_page_t`.
-// This is on the hot path of encoding pages into a `VmPageOrMarker`, so the inline C++
-// `PmmNode::PageToIndex()` forces it to be inlined (via LTO) into its callers. `page_to_index` is
-// `#[inline(always)]` so that this function contains the whole implementation.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn rust_pmm_node_page_to_index(
-    node: &PmmNode,
-    page: *const page_bindings::vm_page_t,
-) -> u32 {
-    debug_assert!(!page.is_null());
-    // SAFETY: The caller guarantees `page` is a non-null, valid page.
-    node.page_to_index(unsafe { VmPagePtr::from_ffi_unchecked(page.cast_mut()) })
-}
-
 /// FFI wrapper for [`PmmNode::index_to_page`]; see `PmmNode::IndexToPage()`.
 ///
 /// # Safety
 ///
-/// `index` must be a non-zero value previously returned by [`rust_pmm_node_page_to_index`].
+/// `index` must be a non-zero value previously returned by [`PmmNode::page_to_index`].
 #[unsafe(no_mangle)]
 unsafe extern "C" fn rust_pmm_node_index_to_page(
     node: &PmmNode,
@@ -2978,14 +2958,6 @@ unsafe extern "C" fn rust_pmm_node_index_to_page(
 ) -> *mut page_bindings::vm_page_t {
     // SAFETY: The caller guarantees `index` is a non-zero value returned by `page_to_index`.
     unsafe { node.index_to_page(index) }.as_ffi()
-}
-
-/// FFI wrapper for [`PmmNode::page_queues`]; see `PmmNode::GetPageQueues()`.
-#[unsafe(no_mangle)]
-extern "C" fn rust_pmm_node_get_page_queues(node: &PmmNode) -> *mut PageQueues {
-    // Return the `UnsafeCell` pointer directly, rather than round tripping through `&PageQueues`,
-    // so that the pointer handed to C++ retains the provenance of the cell.
-    node.page_queues.get()
 }
 
 /// FFI wrapper for [`PmmNode::get_page_compression`]; see `PmmNode::GetPageCompression()`.
@@ -3094,67 +3066,6 @@ unsafe extern "C" fn rust_pmm_node_finish_free_loaned_pages(
     // `FreeLoanedPagesHolder` with no conflicting `&mut` borrow.
     let flph = unsafe { Pin::new_unchecked(&*flph) };
     node.finish_free_loaned_pages(flph);
-}
-
-/// # Safety
-///
-/// * `node` must point to a valid, initialized `PmmNode`.
-/// * When `count > 0`, `pages` must point to `count` distinct, valid, loaned `vm_page_t*` entries
-///   in `VmPageState::OBJECT` owned by the caller.
-/// * `release_list` must be a valid callback that accepts `(pages, count, free_list, cookie)`,
-///   populates `free_list` exclusively with those distinct released pages while leaving each in
-///   `VmPageState::OBJECT`, and does not access `flph` reentrantly.
-/// * `flph` must be non-null, aligned, and point to a valid, pinned `FreeLoanedPagesHolder` that
-///   has not already been passed to `rust_pmm_node_finish_free_loaned_pages`, accessed only on this
-///   thread (other than `waiters` under `loaned_list_lock`), with no `&mut FreeLoanedPagesHolder`
-///   created while pages remain held in `flph` before `rust_pmm_node_finish_free_loaned_pages`
-///   completes and before `flph` is dropped.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn rust_pmm_node_begin_free_loaned_array(
-    node: *mut PmmNode,
-    pages: *mut *mut page_bindings::vm_page_t,
-    count: usize,
-    release_list: unsafe extern "C" fn(
-        *mut *mut page_bindings::vm_page_t,
-        usize,
-        *mut VmPageDoublyLinkedList,
-        *mut core::ffi::c_void,
-    ),
-    cookie: *mut core::ffi::c_void,
-    flph: *mut FreeLoanedPagesHolder,
-) {
-    // SAFETY: Per `# Safety`, `node` points to a valid, initialized `PmmNode`.
-    let node = unsafe { &*node };
-    // SAFETY: Per `# Safety`, when `count > 0`, `pages` points to `count` valid (non-null)
-    // `vm_page_t*` entries, each of which is a valid `VmPagePtr` because `VmPagePtr` is
-    // `#[repr(transparent)]` over `NonNull<VmPage>`; `zr::slice_from_raw_parts` handles
-    // `count == 0` (including null `pages`).
-    let ptr_slice: &[VmPagePtr] =
-        unsafe { zr::slice_from_raw_parts(pages.cast::<VmPagePtr>(), count) };
-    // SAFETY: Per `# Safety`, `flph` is non-null, aligned, and points to a valid, pinned
-    // `FreeLoanedPagesHolder` with no conflicting `&mut` borrow.
-    let flph = unsafe { Pin::new_unchecked(&*flph) };
-    // SAFETY: Per `# Safety`, all pages in `ptr_slice` are distinct, valid, loaned, in
-    // `VmPageState::OBJECT`, and owned by the caller; `release_list` is valid with `cookie`,
-    // populates `free_list` exclusively with those pages while preserving `VmPageState::OBJECT`,
-    // and does not reenter `flph`; and the caller finishes freeing `flph` before dropping it.
-    unsafe {
-        node.begin_free_loaned_array(
-            ptr_slice,
-            |pages_slice, free_list| {
-                // SAFETY: Per `# Safety`, `release_list` is valid for `(pages, len, free_list,
-                // cookie)`, and `free_list` is a pinned `VmPageDoublyLinkedList` that
-                // `release_list` mutates in place without moving.
-                release_list(
-                    pages,
-                    pages_slice.len(),
-                    (free_list.get_unchecked_mut() as *mut VmPageDoublyLinkedList).cast(),
-                    cookie,
-                );
-            },
-            flph,
-        );
-    }
 }
 
 /// Unit tests for PmmNode.
@@ -4677,57 +4588,6 @@ mod pmm_node_rust {
             node.node().free_page(pages[0], PmmOptDelayReuse::Default);
             node.node().free_page(pages[1], PmmOptDelayReuse::Default);
         }
-    }
-
-    /// `release_list` callback for `rust_pmm_node_begin_free_loaned_array` that records `count`.
-    ///
-    /// # Safety
-    ///
-    /// `cookie` must point to a live `Cell<Option<usize>>` that only the calling thread accesses.
-    unsafe extern "C" fn record_release_list_count(
-        _pages: *mut *mut page_bindings::vm_page_t,
-        count: usize,
-        _free_list: *mut VmPageDoublyLinkedList,
-        cookie: *mut core::ffi::c_void,
-    ) {
-        // SAFETY: Per `# Safety`, `cookie` points to a live `Cell<Option<usize>>`.
-        let seen_count = unsafe { &*cookie.cast::<Cell<Option<usize>>>() };
-        seen_count.set(Some(count));
-    }
-
-    /// Verifies `rust_pmm_node_begin_free_loaned_array` is a no-op for a null, zero-length array.
-    #[test]
-    fn node_begin_free_loaned_array_ffi_empty() {
-        stack_try_pin_init!(let node = ManagedPmmNode::init());
-        let mut node = unwrap_ok!(node);
-        assert_ok!(node.as_mut().setup());
-
-        stack_pin_init!(let flph = FreeLoanedPagesHolder::init());
-        let flph = flph.as_ref();
-
-        let seen_count = Cell::new(None::<usize>);
-        // SAFETY: `node.node()` is a valid, initialized `PmmNode`. `count` is 0, so the null
-        // `pages` is never read. `record_release_list_count` is valid with the `seen_count` cookie
-        // and does not access `flph`, which is a valid pinned holder that has not been finished
-        // and has no `&mut` borrow.
-        unsafe {
-            super::rust_pmm_node_begin_free_loaned_array(
-                ptr::from_ref(node.node()).cast_mut(),
-                ptr::null_mut(),
-                0,
-                record_release_list_count,
-                ptr::from_ref(&seen_count).cast_mut().cast(),
-                ptr::from_ref(flph.get_ref()).cast_mut(),
-            );
-        }
-
-        // `release_list` saw an empty array and `flph` was left untouched, so `flph` is dropped
-        // below without `finish_free_loaned_pages` (`FreeLoanedPagesHolder`'s drop asserts that it
-        // holds no pages or waiters).
-        expect_true!(seen_count.get() == Some(0));
-        expect_false!(flph.used.get());
-        // SAFETY: Only this thread accesses `flph.pages`.
-        expect_true!(unsafe { (*flph.pages.get()).is_empty() });
     }
 
     struct PmmSlabWaiterArgs {

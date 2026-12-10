@@ -1083,22 +1083,6 @@ pub unsafe extern "C" fn rust_vm_compression_free(compression: &VmCompression, r
     }
 }
 
-/// Moves the temporary reference `raw_ref` by copying its page into the spare page.
-///
-/// # Safety
-///
-/// The caller must ensure that `compression` is a valid shared reference and uphold the `# Safety`
-/// contract of [`VmCompression::move_reference`] for a temporary reference.
-// SAFETY: Globally unique symbol name matching the C declaration in `vm/compression_ffi.h`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_vm_compression_move_temp_reference(
-    compression: &VmCompression,
-    raw_ref: u32,
-) -> PageAndMetadata {
-    // SAFETY: Discharged by caller's `# Safety` precondition.
-    unsafe { compression.move_temp_reference(CompressedRef::new(raw_ref)) }
-}
-
 /// Retrieves metadata for `raw_ref`.
 ///
 /// # Safety

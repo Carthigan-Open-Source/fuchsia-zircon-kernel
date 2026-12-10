@@ -30,7 +30,7 @@ use debug::kernel_oops;
 use fbl::{BoundedVec, DoublyLinkedListContainable, RefPtr};
 use kprint::{kformat, kprintln};
 use ksync::{KMutex, LockToken, guarded, kcell_init};
-use page_bindings::{vm_page_state, vm_page_t};
+use page_bindings::vm_page_state;
 use pin_init::{PinInit, pin_data, pin_init_array_from_fn};
 use zx_types::ZX_TIME_INFINITE_PAST;
 
@@ -3295,87 +3295,6 @@ impl PageQueues {
             assert!(status.is_ok());
         }
     }
-}
-
-/// Converts a raw pointer and count into a slice, returning an empty slice when `count == 0`.
-///
-/// # Safety
-///
-/// `ptr` must be non-null. If `count > 0`, `ptr` must be properly aligned and valid for reads of
-/// `count` elements of type `T` for lifetime `'a`.
-#[inline]
-unsafe fn slice_from_raw_parts_or_empty<'a, T>(ptr: *const T, count: usize) -> &'a [T] {
-    debug_assert!(!ptr.is_null());
-    if count == 0 {
-        &[]
-    } else {
-        // SAFETY: Caller guarantees `ptr` is valid for `count` elements when `count > 0`.
-        unsafe { core::slice::from_raw_parts(ptr, count) }
-    }
-}
-
-/// FFI wrapper for [`PageQueues::change_object_offset_array`].
-///
-/// # Safety
-///
-/// `pages` and `offsets` must be valid for `count` elements and `cow` must be a valid
-/// `VmCowPages` pointer meeting the preconditions of [`PageQueues::change_object_offset_array`].
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_page_queues_change_object_offset_array(
-    queues: &PageQueues,
-    pages: *mut *mut vm_page_t,
-    cow: *const VmCowPages,
-    offsets: *const u64,
-    count: usize,
-) {
-    debug_assert!(!cow.is_null());
-    // SAFETY: `VmPagePtr` is `#[repr(transparent)]` over `NonNull<VmPage>`, and caller
-    // guarantees `cow`, `pages`, and `offsets` are valid non-null pointers upholding
-    // `change_object_offset_array` preconditions.
-    unsafe {
-        debug_assert!(slice_from_raw_parts_or_empty(pages, count).iter().all(|x| !x.is_null()));
-        let pages_slice = slice_from_raw_parts_or_empty(pages as *const VmPagePtr, count);
-        let offsets_slice = slice_from_raw_parts_or_empty(offsets, count);
-        queues.change_object_offset_array(pages_slice, &*cow, offsets_slice);
-    }
-}
-
-/// FFI wrapper for [`PageQueues::remove_array_into_list`].
-///
-/// # Safety
-///
-/// `pages` must be valid for `count` elements and `out_list` must be a valid
-/// `VmPageDoublyLinkedList` pointer meeting the preconditions of
-/// [`PageQueues::remove_array_into_list`].
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_page_queues_remove_array_into_list(
-    queues: &PageQueues,
-    pages: *mut *mut vm_page_t,
-    count: usize,
-    out_list: *mut VmPageDoublyLinkedList,
-) {
-    debug_assert!(!out_list.is_null());
-    // SAFETY: `VmPagePtr` is `#[repr(transparent)]` over `NonNull<VmPage>`, and caller
-    // guarantees `pages` and `out_list` are valid non-null pointers upholding
-    // `remove_array_into_list` preconditions.
-    unsafe {
-        debug_assert!(slice_from_raw_parts_or_empty(pages, count).iter().all(|x| !x.is_null()));
-        let pages_slice = slice_from_raw_parts_or_empty(pages as *const VmPagePtr, count);
-        let list_ref = Pin::new_unchecked(&mut *out_list);
-        queues.remove_array_into_list(pages_slice, list_ref);
-    }
-}
-/// FFI wrapper for [`PageQueues::mark_accessed`].
-///
-/// # Safety
-///
-/// `page` must be a valid pointer meeting the preconditions of [`PageQueues::mark_accessed`].
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_page_queues_mark_accessed(queues: &PageQueues, page: *mut vm_page_t) {
-    // SAFETY: Caller guarantees `page` is a valid `vm_page_t` pointer.
-    let page_ptr = unsafe { VmPagePtr::from_ffi_unchecked(page) };
-    // SAFETY: Caller upholds `mark_accessed` preconditions.
-    unsafe { queues.mark_accessed(page_ptr) };
 }
 
 // ------------------------------------------------------------------------------------------------

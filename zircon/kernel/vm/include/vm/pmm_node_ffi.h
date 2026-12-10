@@ -16,7 +16,6 @@ __BEGIN_CDECLS
 
 vm_page_t* rust_pmm_node_paddr_to_page(PmmNode* node, paddr_t addr);
 vm_page_t* rust_pmm_node_index_to_page(PmmNode* node, uint32_t index);
-PageQueues* rust_pmm_node_get_page_queues(PmmNode* node);
 VmCompression* rust_pmm_node_get_page_compression(PmmNode* node);
 zx_status_t rust_pmm_node_alloc_page(PmmNode* node, uint32_t alloc_flags, vm_page_t** out_page);
 void rust_pmm_node_free_page(PmmNode* node, vm_page_t* page, PmmOptDelayReuse delay_reuse);
@@ -26,11 +25,6 @@ void rust_pmm_node_begin_free_loaned_page(PmmNode* node, vm_page_t* page,
                                           void (*release_page)(vm_page_t*, void* cookie),
                                           void* cookie, FreeLoanedPagesHolder* flph);
 void rust_pmm_node_finish_free_loaned_pages(PmmNode* node, FreeLoanedPagesHolder* flph);
-void rust_pmm_node_begin_free_loaned_array(PmmNode* node, vm_page_t** pages, size_t count,
-                                           void (*release_list)(vm_page_t**, size_t,
-                                                                VmPageDoublyLinkedList*,
-                                                                void* cookie),
-                                           void* cookie, FreeLoanedPagesHolder* flph);
 
 __END_CDECLS
 
