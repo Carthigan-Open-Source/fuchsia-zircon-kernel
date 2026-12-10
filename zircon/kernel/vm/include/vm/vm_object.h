@@ -20,6 +20,7 @@
 #include <fbl/ref_counted.h>
 #include <fbl/ref_counted_upgradeable.h>
 #include <fbl/ref_ptr.h>
+#include <kernel/deferred_deleter.h>
 #include <kernel/ffi.h>
 #include <kernel/lockdep.h>
 #include <kernel/mutex.h>
@@ -66,28 +67,6 @@ enum class SnapshotType : uint8_t {
 namespace internal {
 struct ChildListTag {};
 }  // namespace internal
-
-// Helper for opting a VmObject into a deferred deletion strategy that allows for object chains to
-// be deleted without causing unbounded recursion due to dropping refptrs in destructors.
-// LINT.IfChange(VmDeferredDeleterLayout)
-class VmDeferredDeleter {
- public:
-  VmDeferredDeleter();
-  ~VmDeferredDeleter();
-  DISALLOW_COPY_ASSIGN_AND_MOVE(VmDeferredDeleter);
-
-  // Drops the refptr to the given VmObject by either placing it on the deferred delete list for
-  // another thread already running deferred delete to drop, or dropping it itself.
-  // This can be used to avoid unbounded recursion when dropping chained refptrs, as found in
-  // vmo parent_ refs.
-  static void DoDeferredDelete(fbl::RefPtr<VmObject> vmo);
-
- private:
-  // Node state for the Rust-owned deferred delete list (`VmDeferredDeleter` in
-  // //zircon/kernel/vm/vm_object.rs), initialized and destroyed in Rust.
-  [[maybe_unused]] OpaqueStorage<sizeof(void*), alignof(void*)> deferred_delete_state_;
-};
-// LINT.ThenChange(//zircon/kernel/vm/vm_object.rs:VmDeferredDeleterLayout)
 
 extern "C" void* cpp_vm_object_child_list_lock();
 extern "C" void rust_vm_object_expose_provenance(void* vmo);
@@ -251,14 +230,13 @@ class VmObject : public fbl::ContainableBaseClasses<
   // `kPaged` clear). See the invariant above.
   explicit VmObject(uint32_t options);
 
-  // Private destructor; in C++, runs as the base subobject destructor of `VmObjectPaged`, whose
-  // deletion is driven by `fbl_recycle()`.
+  // Private destructor; in C++, runs as the base subobject destructor of `VmObjectPaged` once
+  // drained by `DeferredDeleter`.
   ~VmObject();
-  // Deletes the enclosing `VmObjectPaged` or Rust `VmObjectPhysical` via `rust_vm_object_recycle`.
-  // This must stay equivalent to `cpp_vm_object_paged_free` (and to the plain `delete` done by
-  // `fbl::RefPtr<VmObjectPaged>`) and Rust `VmObjectPhysical::recycle`, which destroy the concrete
-  // type directly. Kept out of line so that the (cold) last-reference path does not bloat every
-  // RefPtr<VmObject> release site, in C++ or (via cross-language LTO) in Rust.
+  // Enqueues this VMO onto the current thread's `DeferredDeleteScope` via
+  // `rust_vm_object_recycle` (`<VmObject as Recyclable>::recycle`) so concrete subtype destruction
+  // unwinds iteratively. Kept out of line so that the (cold) last-reference path does not bloat
+  // every `RefPtr<VmObject>` release site.
   [[gnu::noinline]] void fbl_recycle();
   friend class fbl::Recyclable<VmObject>;
   friend void* ::cpp_vm_object_child_list_lock();
@@ -325,7 +303,8 @@ class VmObject : public fbl::ContainableBaseClasses<
   // Rust-owned singleton `VmObject::ChildObserverLock`.
   VmObjectChildObserver* child_observer_ = nullptr;
 
-  VmDeferredDeleter deferred_deleter_;
+  // Singly-linked node used by unified deferred object destruction.
+  DeferredDeleteNode delete_node_;
 
   // Node for the Rust-owned global VMO list (`AllVmosList` in //zircon/kernel/vm/vm_object.rs),
   // initialized and destroyed in Rust.

@@ -296,7 +296,7 @@ impl StreamDispatcher {
 
         // SAFETY: Forwarded from `# Safety`; `stream_size_guard` was dropped above and `seek_lock`
         // is an untracked outer mutex (`LOCK_FLAGS_ACTIVE_LIST_DISABLED`) disjoint from VMO,
-        // VM-fault, and page-request locks.
+        // VM-fault, page-request, and queued deferred-deletion object destructor locks.
         let (status, read_bytes) =
             unsafe { self.state().vmo.read_user_vector(user_data, offset, length) };
         *seek_guard.as_mut().fields_mut().seek += read_bytes as u64;
@@ -393,8 +393,8 @@ impl StreamDispatcher {
 
         let (status, written) = if let Some(prev) = prev_stream_size {
             // SAFETY: Forwarded from `# Safety`; `seek_lock` is an untracked outer mutex
-            // (`LOCK_FLAGS_ACTIVE_LIST_DISABLED`) disjoint from VMO, VM-fault, and page-request
-            // locks.
+            // (`LOCK_FLAGS_ACTIVE_LIST_DISABLED`) disjoint from VMO, VM-fault, page-request, and
+            // queued deferred-deletion object destructor locks.
             unsafe {
                 self.state().vmo.write_user_vector_with_progress(
                     user_data,
@@ -409,8 +409,8 @@ impl StreamDispatcher {
             }
         } else {
             // SAFETY: Forwarded from `# Safety`; `seek_lock` is an untracked outer mutex
-            // (`LOCK_FLAGS_ACTIVE_LIST_DISABLED`) disjoint from VMO, VM-fault, and page-request
-            // locks.
+            // (`LOCK_FLAGS_ACTIVE_LIST_DISABLED`) disjoint from VMO, VM-fault, page-request, and
+            // queued deferred-deletion object destructor locks.
             unsafe { self.state().vmo.write_user_vector(user_data, seek, length as usize) }
         };
 
@@ -563,7 +563,7 @@ impl StreamDispatcher {
 
         // SAFETY: Forwarded from `# Safety`; `stream_size_guard` was dropped above and `seek_lock`
         // is an untracked outer mutex (`LOCK_FLAGS_ACTIVE_LIST_DISABLED`) disjoint from VMO,
-        // VM-fault, and page-request locks.
+        // VM-fault, page-request, and queued deferred-deletion object destructor locks.
         let (status, written) = unsafe {
             self.state().vmo.write_user_vector_with_progress(
                 user_data,

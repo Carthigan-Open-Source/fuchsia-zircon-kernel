@@ -38,6 +38,7 @@ use zr::{static_assert, static_assert_size_and_align};
 
 use crate::kernel::thread;
 use crate::object::Dispatcher;
+use crate::vm::vm_object::VmObject;
 
 static_assert_size_and_align!(
     Option<NonNull<DeferredDeleteScope>>,
@@ -115,6 +116,15 @@ const ALIGN_MASK: usize = 0b111;
 /// *base subobject* (the `this` that `Dispatcher::fbl_recycle` passes to
 /// `DeferredDeleter::EnqueueDispatcher`) of an object allocated with a C++ new-expression, not the
 /// address of the most-derived object.
+///
+/// For [`DeferredDeleteKind::VmObject`] the pointer is the offset-0 `VmObject` base-subobject
+/// pointer of a live, initialized heap-allocated `VmObjectPaged` (allocated via C++ `new` with
+/// full enclosing allocation provenance exposed via `rust_vm_object_expose_provenance`) or
+/// `VmObjectPhysical` (allocated via `allocate_exposed`), and any concurrent accesses prior to
+/// subtype destructor unlinking use only shared references and synchronized interior-mutable
+/// fields without mutating immutable fields (`options`, `canary`, `VmObjectPaged` immutable
+/// fields/padding, or `VmObjectPhysical` immutable `size`, `base`, `is_slice`, `parent_user_id`,
+/// and padding) or calling `AddRef`.
 type TaggedEntry = NonNull<u8>;
 
 /// Sentinel stored in [`DeferredDeleteNode::next`] whenever a node is *not* linked in a scope.
@@ -132,6 +142,9 @@ enum DeferredDeleteKind {
     /// C++ `Dispatcher` subclass, queued by the address of its `Dispatcher` base subobject and
     /// destroyed through the virtual `~Dispatcher` via [`Dispatcher::destroy_deferred`].
     Dispatcher = 0,
+    /// `VmObject` (`VmObjectPaged` or `VmObjectPhysical`) destroyed via
+    /// [`VmObject::destroy_deferred`].
+    VmObject = 1,
     /// Unit-test `Recyclable` object destroyed via `TestDeferredHeader::destroy`.
     #[cfg(ktest)]
     TestObject = 2,
@@ -141,8 +154,11 @@ static_assert!((TAG_MASK & !ALIGN_MASK) == 0);
 static_assert!((TAG_MASK & (1 << 2)) == 0);
 static_assert!((usize::MAX & (ALIGN_MASK & !TAG_MASK)) != 0);
 static_assert!((DeferredDeleteKind::Dispatcher as usize) <= TAG_MASK);
+static_assert!((DeferredDeleteKind::VmObject as usize) <= TAG_MASK);
 #[cfg(ktest)]
 static_assert!((DeferredDeleteKind::TestObject as usize) <= TAG_MASK);
+static_assert!(core::mem::align_of::<Dispatcher>() > ALIGN_MASK);
+static_assert!(core::mem::align_of::<VmObject>() > ALIGN_MASK);
 #[cfg(ktest)]
 static_assert!(core::mem::align_of::<TestDeferredHeader>() > ALIGN_MASK);
 
@@ -735,8 +751,13 @@ pub(crate) unsafe fn drain_current_on(
 /// leaving the scope installed on the thread.
 ///
 /// Used before blocking waits without a time limit (exception handler responses, thread suspension,
-/// pager-backed page requests) so that queued destructors and their side effects (`PEER_CLOSED`,
-/// `on_zero_handles`) are not held back for the length of the wait.
+/// pager-backed page requests in `PageRequest::wait`, PMM page reclamation in
+/// `AnonymousPageRequest::allocate`, `FutexContext::futex_wait` after `soft_fault`, blocking
+/// syscalls that copy in from user memory before waiting (`sys_object_wait_many`,
+/// `channel_call_noretry` / `channel_call_finish`, `sys_debug_write` / `sys_debug_send_command`),
+/// and hypervisor `Vcpu::enter` guest-entry loops) so that queued destructors and their side
+/// effects (`PEER_CLOSED`, `on_zero_handles`, `ZX_VMO_ZERO_CHILDREN`, page reclamation) are not
+/// held back for the length of the wait.
 ///
 /// # Safety
 ///
@@ -851,7 +872,15 @@ pub(crate) unsafe fn drain_and_detach_current() {
 ///   - For `Dispatcher`, `ptr` is the address of the C++ `Dispatcher` *base subobject* (the `this`
 ///     that `Dispatcher::fbl_recycle` passes to `DeferredDeleter::EnqueueDispatcher`) of an object
 ///     allocated with a C++ new-expression, not the address of the most-derived object;
-///     `destroy_entry` later frees it with `delete` through that base pointer.
+///     [`destroy_entry`] later frees it via [`Dispatcher::destroy_deferred`] (running `delete`
+///     through that base pointer).
+///   - For `VmObject`, `ptr` is the offset-0 `VmObject` base-subobject pointer of a live,
+///     initialized heap-allocated `VmObjectPaged` (allocated via C++ `new` with full enclosing
+///     allocation provenance exposed via `rust_vm_object_expose_provenance`) or `VmObjectPhysical`
+///     (allocated via `allocate_exposed`), and any concurrent accesses prior to subtype destructor
+///     unlinking use only shared references and synchronized interior-mutable fields without
+///     mutating immutable fields or calling `AddRef`; [`destroy_entry`] later destroys it via
+///     [`VmObject::destroy_deferred`].
 ///   - For `TestObject`, `ptr` is an allocation with an initialized `TestDeferredHeader` at offset
 ///     0 upholding its `destroy` safety invariant.
 #[inline]
@@ -1127,6 +1156,12 @@ unsafe fn entry_delete_node(entry: TaggedEntry) -> NonNull<DeferredDeleteNode> {
             // reference count is zero.
             unsafe { Dispatcher::delete_node_raw(ptr.cast::<Dispatcher>()) }
         }
+        x if x == DeferredDeleteKind::VmObject as usize => {
+            // SAFETY: By the `TaggedEntry` invariant upheld by the caller, a `VmObject` tag makes
+            // `ptr` the offset-0 `VmObject` base-subobject pointer of a live object whose
+            // reference count is zero.
+            unsafe { VmObject::delete_node_raw(ptr.cast::<VmObject>()) }
+        }
         #[cfg(ktest)]
         x if x == DeferredDeleteKind::TestObject as usize => {
             // SAFETY: Caller guarantees `entry` upholds `TaggedEntry`, so `TestObject` identifies
@@ -1185,6 +1220,23 @@ unsafe fn destroy_entry(entry: TaggedEntry) {
             // is consumed here.
             unsafe { Dispatcher::destroy_deferred(ptr.cast::<Dispatcher>()) };
         }
+        x if x == DeferredDeleteKind::VmObject as usize => {
+            // SAFETY: By the `TaggedEntry` invariant upheld by the caller, a `VmObject` tag makes
+            // `ptr` the offset-0 `VmObject` base-subobject pointer of a live, initialized,
+            // uniquely owned (`refcount == 0`) heap-allocated `VmObjectPaged` (allocated via C++
+            // `new` with full enclosing provenance exposed via `rust_vm_object_expose_provenance`)
+            // or `VmObjectPhysical` (allocated via `allocate_exposed`), with no concurrent
+            // accesses mutating immutable fields (`options`, `canary`, `VmObjectPaged` immutable
+            // fields/padding, or `VmObjectPhysical` immutable `size`, `base`, `is_slice`,
+            // `parent_user_id`, and padding) or calling `AddRef`. This function's preconditions
+            // supply the rest of `VmObject::destroy_deferred`'s contract verbatim: the embedded
+            // `DeferredDeleteNode` is already unlinked, the calling CPU's current `Thread` pointer
+            // is initialized in blockable thread context (`!blocking_disallowed()`) with
+            // interrupts enabled (once the scheduler is active on the calling CPU), no spinlocks,
+            // `ChainLockTransaction`, or conflicting locks held, and no aliasing Rust references
+            // to any installed `DeferredDeleteScope`, and ownership is consumed here.
+            unsafe { VmObject::destroy_deferred(ptr.cast::<VmObject>()) };
+        }
         #[cfg(ktest)]
         x if x == DeferredDeleteKind::TestObject as usize => {
             // SAFETY: Caller guarantees `entry` upholds `TaggedEntry`, so `TestObject` identifies
@@ -1206,6 +1258,43 @@ unsafe fn destroy_entry(entry: TaggedEntry) {
             unsafe { core::hint::unreachable_unchecked() }
         }
     }
+}
+
+/// Enqueues `vmo` for deferred destruction using its embedded `node`.
+///
+/// # Safety
+///
+/// The caller must ensure:
+///
+/// * `vmo` is the valid, 8-byte-aligned offset-0 `VmObject` base-subobject pointer of a live,
+///   initialized heap-allocated `VmObjectPaged` (allocated via C++ `new` with full enclosing
+///   allocation provenance exposed via `rust_vm_object_expose_provenance`) or `VmObjectPhysical`
+///   (allocated via `allocate_exposed`) whose final strong reference count has reached zero; `node`
+///   points to `vmo`'s embedded, unqueued [`DeferredDeleteNode`]; any concurrent accesses prior to
+///   subtype destructor unlinking use only shared references and synchronized interior-mutable
+///   fields without mutating immutable fields (`options`, `canary`, `VmObjectPaged` immutable
+///   fields/padding, or `VmObjectPhysical` immutable `size`, `base`, `is_slice`, `parent_user_id`,
+///   and padding) or calling `AddRef`; and ownership of `vmo` and `node` transfers to the deferred
+///   deletion queue.
+/// * The calling CPU's current `Thread` pointer is initialized (after `construct_first_thread` /
+///   `create_idle_thread`) in blockable thread context (`!blocking_disallowed()`), and any
+///   installed [`DeferredDeleteScope`] has no aliasing Rust references.
+/// * If no [`DeferredDeleteScope`] is installed on the calling thread, interrupts are enabled (once
+///   the scheduler is active on the calling CPU) and no spinlocks, `ChainLockTransaction`, or locks
+///   conflicting with `vmo`'s destructor are held.
+#[inline]
+pub(crate) unsafe fn enqueue_vm_object(vmo: NonNull<VmObject>, node: NonNull<DeferredDeleteNode>) {
+    // SAFETY: Caller guarantees `vmo` is a valid, 8-byte-aligned, uniquely owned (`refcount == 0`)
+    // offset-0 `VmObject` base-subobject pointer of a live, initialized heap-allocated
+    // `VmObjectPaged` (C++ `new` + `rust_vm_object_expose_provenance`) or `VmObjectPhysical`
+    // (`allocate_exposed`) with no concurrent accesses mutating immutable fields or calling
+    // `AddRef`.
+    let entry = unsafe { tag_ptr(vmo.cast::<u8>(), DeferredDeleteKind::VmObject) };
+    // SAFETY: Caller transfers unique ownership of `vmo` (`entry`, upholding `TaggedEntry`) and
+    // its embedded unqueued `node`, runs on an initialized `Thread` in blockable thread context
+    // with no aliasing references to any installed `DeferredDeleteScope`, and satisfies the
+    // synchronous-fallback interrupt and lock preconditions if no scope is active.
+    unsafe { enqueue_entry(entry, node) };
 }
 
 // ============================================================================
@@ -1311,8 +1400,10 @@ unsafe extern "C" fn rust_deferred_delete_enqueue_dispatcher(
     disp: NonNull<Dispatcher>,
     node: NonNull<DeferredDeleteNode>,
 ) {
-    // SAFETY: Caller guarantees `disp` is the valid, 8-byte-aligned, uniquely owned
-    // (`refcount == 0`) `Dispatcher` base-subobject pointer of a C++ new-expression allocation.
+    // SAFETY: Upholds the `tag_ptr` preconditions for `DeferredDeleteKind::Dispatcher` (the
+    // `VmObject` and `TestObject` requirements apply only to those kinds): caller guarantees
+    // `disp` is the valid, 8-byte-aligned, uniquely owned (`refcount == 0`) `Dispatcher`
+    // base-subobject pointer of a C++ new-expression allocation.
     let entry = unsafe { tag_ptr(disp.cast::<u8>(), DeferredDeleteKind::Dispatcher) };
     // SAFETY: Caller transfers unique ownership of `disp` (`entry`) and its embedded unqueued
     // `node`, runs on an initialized `Thread` in blockable thread context, and satisfies
@@ -1352,14 +1443,18 @@ mod tests {
     use crate::object::{
         ChannelDispatcher, EventDispatcher, HandleOwner, KernelHandle, MessagePacket,
     };
-    use crate::vm::fault;
+    use crate::vm::anonymous_page_request::AnonymousPageRequest;
+    use crate::vm::arch_vm_aspace::{ARCH_MMU_FLAG_PERM_READ, ARCH_MMU_FLAG_PERM_USER};
+    use crate::vm::fault::{self, flag as pf_flag};
     use crate::vm::page_source::MultiPageRequest;
     use crate::vm::physical_page_borrowing_config::ScopedLoaningEnabled;
-    use crate::vm::pmm::ALLOC_FLAG_ANY;
+    use crate::vm::pmm::{self, ALLOC_FLAG_ANY};
     use crate::vm::scanner::AutoVmScannerDisable;
-    use crate::vm::vm_object::VmObjectInterface;
+    use crate::vm::vm_aspace::{Type as AspaceType, VmAspace};
+    use crate::vm::vm_object::{Resizability, SnapshotType, VmObjectInterface};
     use crate::vm::vm_object_paged::VmObjectPaged;
-    use core::mem::MaybeUninit;
+    use crate::vm::vm_object_physical::VmObjectPhysical;
+    use core::mem::{DropGuard, MaybeUninit};
     use core::ptr::NonNull;
     use core::sync::atomic::{AtomicUsize, Ordering};
     use fbl::{HasRefCount, Recyclable, RefCounted, RefPtr};
@@ -1367,7 +1462,7 @@ mod tests {
     use pin_init::stack_pin_init;
     use unittest::{
         assert_err, assert_false, assert_ok, assert_true, expect_eq, expect_false, expect_ok,
-        expect_true, unwrap_ok,
+        expect_true, unwrap_ok, unwrap_some,
     };
     use zx_status::Status;
     use zx_types::ZX_KOID_INVALID;
@@ -1498,11 +1593,11 @@ mod tests {
 
         unsafe fn recycle(ptr: NonNull<Self>) {
             // SAFETY: Upholds the `tag_ptr` preconditions for `DeferredDeleteKind::TestObject`
-            // (the `Dispatcher` requirements apply only to that kind). `ChainNode` is
-            // `#[repr(C, align(8))]`, so `ptr` is 8-byte aligned and has an initialized
-            // `TestDeferredHeader` at offset 0 whose `destroy` (`Self::destroy_raw`) frees the
-            // `Box` made by `allocate`, and `recycle` holds unique ownership (`refcount == 0`) of
-            // the live object.
+            // (the `Dispatcher` and `VmObject` requirements apply only to those kinds).
+            // `ChainNode` is `#[repr(C, align(8))]`, so `ptr` is 8-byte aligned and has an
+            // initialized `TestDeferredHeader` at offset 0 whose `destroy` (`Self::destroy_raw`)
+            // frees the `Box` made by `allocate`, and `recycle` holds unique ownership
+            // (`refcount == 0`) of the live object.
             let entry = unsafe { tag_ptr(ptr.cast::<u8>(), DeferredDeleteKind::TestObject) };
             // SAFETY: `ptr` is uniquely owned (`refcount == 0`) and `header.delete_node` is its
             // embedded node within the live `ChainNode` allocation.
@@ -1944,5 +2039,260 @@ mod tests {
         }
         expect_eq!(destroyed_count(), 2);
         expect_false!(has_active_scope());
+    }
+
+    /// Verifies unified deferred destruction of VMOs and dispatchers in one scope.
+    #[test]
+    fn unified_vmo_and_dispatcher_deferred_destruction() {
+        assert_false!(has_active_scope());
+        const CHAIN_LEN: usize = 256;
+        const PAGE_SIZE: u64 = page::SIZE as u64;
+
+        // Create two `VmObjectPaged` COW clones while retaining `root_paged` to observe child
+        // removal: one kept as `RefPtr<VmObject>` (`<VmObject as Recyclable>::recycle`) and one
+        // downcast to `RefPtr<VmObjectPaged>` (`<VmObjectPaged as Recyclable>::recycle`).
+        let root_paged = unwrap_ok!(VmObjectPaged::create(ALLOC_FLAG_ANY, 0, PAGE_SIZE));
+        let paged_clone = unwrap_ok!(root_paged.create_clone(
+            Resizability::NonResizable,
+            SnapshotType::Full,
+            0,
+            PAGE_SIZE,
+            false,
+        ));
+        let typed_paged_clone =
+            unwrap_some!(VmObject::downcast_paged(unwrap_ok!(root_paged.create_clone(
+                Resizability::NonResizable,
+                SnapshotType::Full,
+                0,
+                PAGE_SIZE,
+                false,
+            ))));
+        expect_eq!(root_paged.vmo().num_children(), 2);
+
+        // Build a 256-deep `VmObjectPhysical` child-slice chain where each slice holds a `RefPtr`
+        // to its parent (`VmObjectPhysical::parent`), keeping all 256 slices alive until
+        // `tip_phys` is dropped, plus a direct child slice held at static type
+        // `RefPtr<VmObjectPhysical>` to exercise `<VmObjectPhysical as Recyclable>::recycle` inside
+        // the active scope.
+        let (vm_page, pa) = unwrap_ok!(pmm::alloc_page(0));
+        // MUST remain declared before `root_phys` and `tip_phys` so LIFO drop order destroys all
+        // `VmObjectPhysical` references to `pa` before returning `vm_page` to the PMM (including on
+        // early `unwrap_ok!` returns).
+        let _free_vm_page = zr::defer(move || {
+            // SAFETY: `vm_page` was allocated via `pmm::alloc_page` above and all
+            // `VmObjectPhysical` references to `pa` declared after `_free_vm_page` have already
+            // been destroyed.
+            unsafe { pmm::free_page(vm_page) };
+        });
+        let root_phys = unwrap_ok!(VmObjectPhysical::create(pa, page::SIZE));
+        let mut tip_phys = VmObjectPhysical::into_vm_object(root_phys.clone());
+        for _ in 0..CHAIN_LEN {
+            tip_phys = unwrap_ok!(tip_phys.create_child_slice(0, PAGE_SIZE, false));
+        }
+        let typed_phys_slice = {
+            let slice = unwrap_ok!(root_phys.create_child_slice(0, PAGE_SIZE, false));
+            RefPtr::from_ref(unwrap_some!(slice.as_physical()))
+        };
+        expect_eq!(root_phys.vmo().num_children(), 2);
+
+        // Build a channel endpoint whose queued message owns the sole handle to `event` so
+        // `event.current_handle_count()` observes exact dispatcher destruction timing alongside
+        // the VMOs in one scope.
+        let (channel, event) = unwrap_ok!(channel_owning_event_handle());
+        expect_eq!(event.current_handle_count(), 1);
+
+        {
+            let mut scope = MaybeUninit::<DeferredDeleteScope>::uninit();
+            // SAFETY: `guard` is dropped normally at block exit (not leaked) on the same thread in
+            // blockable thread context with interrupts enabled and no locks held.
+            let guard = unsafe { DeferredDeleteGuard::enter(&mut scope) };
+            drop(paged_clone);
+            drop(typed_paged_clone);
+            drop(tip_phys);
+            drop(typed_phys_slice);
+            drop(channel);
+            // While still inside `guard`, the VMOs and channel dispatcher are queued on the
+            // unified scope and none of their destructors have run yet.
+            // SAFETY: `guard.0` remains initialized and owned by the current thread.
+            expect_true!(unsafe { DeferredDeleteScope::head_slot(guard.0).read() }.is_some());
+            expect_eq!(root_paged.vmo().num_children(), 2);
+            expect_eq!(root_phys.vmo().num_children(), 2);
+            expect_eq!(event.current_handle_count(), 1);
+        }
+
+        expect_false!(has_active_scope());
+        expect_eq!(root_paged.vmo().num_children(), 0);
+        expect_eq!(root_phys.vmo().num_children(), 0);
+        expect_eq!(event.current_handle_count(), 0);
+
+        // Also verify dropping base and concrete-typed `VmObjectPaged` clones and
+        // `VmObjectPhysical` slices with no entry-point `DeferredDeleteScope` installed:
+        // `enqueue_without_scope` installs a temporary scope so parent `RefPtr` drops in
+        // `RehomeChildrenOnDestroy` and `VmObjectPhysical::destroy_deferred` still enqueue
+        // iteratively and complete synchronously.
+        let fallback_paged_clone = unwrap_ok!(root_paged.create_clone(
+            Resizability::NonResizable,
+            SnapshotType::Full,
+            0,
+            PAGE_SIZE,
+            false,
+        ));
+        let fallback_typed_paged_clone =
+            unwrap_some!(VmObject::downcast_paged(unwrap_ok!(root_paged.create_clone(
+                Resizability::NonResizable,
+                SnapshotType::Full,
+                0,
+                PAGE_SIZE,
+                false,
+            ))));
+        expect_eq!(root_paged.vmo().num_children(), 2);
+        let mut fallback_tip_phys = VmObjectPhysical::into_vm_object(root_phys.clone());
+        for _ in 0..CHAIN_LEN {
+            fallback_tip_phys =
+                unwrap_ok!(fallback_tip_phys.create_child_slice(0, PAGE_SIZE, false));
+        }
+        let fallback_typed_phys_slice = {
+            let slice = unwrap_ok!(root_phys.create_child_slice(0, PAGE_SIZE, false));
+            RefPtr::from_ref(unwrap_some!(slice.as_physical()))
+        };
+        expect_eq!(root_phys.vmo().num_children(), 2);
+
+        expect_false!(has_active_scope());
+        drop(fallback_paged_clone);
+        expect_false!(has_active_scope());
+        expect_eq!(root_paged.vmo().num_children(), 1);
+        drop(fallback_typed_paged_clone);
+        expect_false!(has_active_scope());
+        expect_eq!(root_paged.vmo().num_children(), 0);
+        drop(fallback_tip_phys);
+        expect_false!(has_active_scope());
+        expect_eq!(root_phys.vmo().num_children(), 1);
+        drop(fallback_typed_phys_slice);
+        expect_false!(has_active_scope());
+        expect_eq!(root_phys.vmo().num_children(), 0);
+
+        drop(root_paged);
+        drop(root_phys);
+    }
+
+    /// Verifies `AnonymousPageRequest::allocate` drains queued `VmObject`s before blocking on PMM.
+    #[test]
+    fn anonymous_page_request_allocate_drains_scope() {
+        assert_false!(has_active_scope());
+        const PAGE_SIZE: u64 = page::SIZE as u64;
+
+        let root_paged = unwrap_ok!(VmObjectPaged::create(ALLOC_FLAG_ANY, 0, PAGE_SIZE));
+        {
+            let mut scope = MaybeUninit::<DeferredDeleteScope>::uninit();
+            // SAFETY: `scope` is fresh stack storage that is not active on any thread, and
+            // `_guard` is dropped normally at block exit (not leaked) on the same thread in
+            // blockable thread context with interrupts enabled and no locks held.
+            let _guard = unsafe { DeferredDeleteGuard::enter(&mut scope) };
+
+            let clone = unwrap_ok!(root_paged.create_clone(
+                Resizability::NonResizable,
+                SnapshotType::Full,
+                0,
+                PAGE_SIZE,
+                false,
+            ));
+            expect_eq!(root_paged.vmo().num_children(), 1);
+            drop(clone);
+            expect_eq!(root_paged.vmo().num_children(), 1);
+
+            let mut req = AnonymousPageRequest::new();
+            req.make_active();
+            expect_ok!(req.allocate(false));
+
+            // `AnonymousPageRequest::allocate` drained the queued VMO while leaving `scope`
+            // installed on the calling thread.
+            expect_eq!(root_paged.vmo().num_children(), 0);
+            expect_true!(has_active_scope());
+        }
+        expect_false!(has_active_scope());
+        drop(root_paged);
+    }
+
+    /// Verifies `page_fault_internal` drains only on wait, not on non-waiting faults.
+    #[test]
+    fn page_fault_internal_drains_only_on_wait() {
+        assert_false!(has_active_scope());
+        const PAGE_SIZE: u64 = page::SIZE as u64;
+
+        let _scanner_disable = AutoVmScannerDisable::new();
+        let _loaning_enabled = ScopedLoaningEnabled::new(true);
+        let root_paged = unwrap_ok!(VmObjectPaged::create(ALLOC_FLAG_ANY, 0, PAGE_SIZE));
+        let contig = unwrap_ok!(VmObjectPaged::create_contiguous(ALLOC_FLAG_ANY, 4 * PAGE_SIZE, 0));
+        assert_ok!(contig.decommit_range(0, PAGE_SIZE));
+
+        let user = DropGuard::new(
+            unwrap_some!(VmAspace::create(AspaceType::User, b"dd_pf_drain")),
+            |aspace| {
+                let _ = aspace.destroy();
+            },
+        );
+        let mapping = unwrap_ok!(unwrap_some!(user.root_vmar()).create_vm_mapping_no_overwrite(
+            0,
+            page::SIZE,
+            0,
+            0,
+            VmObjectPaged::into_vm_object(root_paged.clone()),
+            0,
+            ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_USER,
+        ));
+        let contig_mapping =
+            unwrap_ok!(unwrap_some!(user.root_vmar()).create_vm_mapping_no_overwrite(
+                0,
+                page::SIZE,
+                0,
+                0,
+                VmObjectPaged::into_vm_object(contig.clone()),
+                0,
+                ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_USER,
+            ));
+
+        {
+            let mut scope = MaybeUninit::<DeferredDeleteScope>::uninit();
+            // SAFETY: `scope` is fresh stack storage that is not active on any thread, and
+            // `_guard` is dropped normally at block exit (not leaked) on the same thread in
+            // blockable thread context with interrupts enabled and no locks held.
+            let _guard = unsafe { DeferredDeleteGuard::enter(&mut scope) };
+
+            // A non-waiting `soft_fault` must not drain an enclosing scope (so usercopy faults do
+            // not prematurely drain the enclosing syscall root scope under inner frames/locks).
+            let clone_nowait = unwrap_ok!(root_paged.create_clone(
+                Resizability::NonResizable,
+                SnapshotType::Full,
+                0,
+                PAGE_SIZE,
+                false,
+            ));
+            expect_eq!(root_paged.vmo().num_children(), 1);
+            drop(clone_nowait);
+            expect_eq!(root_paged.vmo().num_children(), 1);
+
+            // SAFETY: `user` is an unused test user aspace, and this kernel unittest runs on an
+            // initialized `Thread` in blockable thread context (`!blocking_disallowed()`) with
+            // interrupts enabled, no locks or `ChainLockTransaction` held, and `_guard`'s
+            // `DeferredDeleteScope` unaliased.
+            expect_ok!(unsafe { user.soft_fault(mapping.base, pf_flag::USER) });
+            expect_eq!(root_paged.vmo().num_children(), 1);
+            expect_true!(has_active_scope());
+
+            // Faulting a decommitted loaned page in `contig_mapping` hits `Status::SHOULD_WAIT`
+            // and waits on `MultiPageRequest::wait`, which drains the queued VMO while leaving
+            // `scope` installed.
+            // SAFETY: Same preconditions as `soft_fault` above.
+            expect_ok!(unsafe { user.soft_fault(contig_mapping.base, pf_flag::USER) });
+            expect_eq!(root_paged.vmo().num_children(), 0);
+            expect_true!(has_active_scope());
+        }
+
+        expect_false!(has_active_scope());
+        drop(contig_mapping);
+        drop(mapping);
+        drop(user);
+        drop(contig);
+        drop(root_paged);
     }
 }

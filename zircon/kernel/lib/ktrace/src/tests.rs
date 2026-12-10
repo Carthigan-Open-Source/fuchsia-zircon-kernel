@@ -478,9 +478,11 @@ mod ktrace_tests {
 
         let user_mem = unwrap_some!(UserMemory::create(total_bufsize));
         let call_read_user = |ptr: UserOutPtr<u8>, len: usize| {
-            // SAFETY: Kernel unit tests run in blockable thread context on a dedicated kernel test
-            // thread with a standalone non-unified `Type::User` `VmAspace` (`user_mem`) attached
-            // and zero locks held across all calls in this test.
+            // SAFETY: Kernel unit tests run in blockable thread context (`!ints_disabled()`,
+            // `!blocking_disallowed()`) on a dedicated `THREAD_RUNNING` kernel test thread with a
+            // standalone non-unified `Type::User` `VmAspace` (`user_mem`) attached, zero locks or
+            // `ChainLockTransaction`s held, and no aliasing Rust references to any
+            // `DeferredDeleteScope` across all calls in this test.
             unsafe { ktrace.read_user_impl(ptr, len) }
         };
 

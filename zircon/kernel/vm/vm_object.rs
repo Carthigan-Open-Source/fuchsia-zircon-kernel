@@ -15,6 +15,7 @@ use super::vm_object_paged::VmObjectPaged;
 use super::vm_object_physical::VmObjectPhysical;
 use super::vm_page_list::VmPageSpliceList;
 use crate::arch_rs::ops as arch_ops;
+use crate::kernel::deferred_deleter::{DeferredDeleteNode, enqueue_vm_object};
 use crate::kernel::relaxed_atomic::RelaxedAtomicU64;
 use crate::kernel::types::PAddr;
 use crate::ksync_kernel::{TrackedCriticalMutex, TrackedMutex};
@@ -267,11 +268,16 @@ pub trait VmObjectInterface: sealed::Sealed {
     ///
     /// # Safety
     ///
-    /// - Must be called from thread context (`thread::current_get()` non-null and initialized) with
-    ///   interrupts enabled, blocking permitted, and no spinlocks or locks held other than an
-    ///   untracked outer mutex disjoint from VMO, VM-fault, and page-request locks (for
-    ///   `arch_copy_to_user_capture_faults(..., CopyContext::BlockingAllowed)` and
-    ///   `thread::soft_fault_in_range`).
+    /// - Must uphold the `# Safety` contract of
+    ///   [`thread::soft_fault_in_range`](crate::kernel::thread::soft_fault_in_range) (for
+    ///   non-`ACCESS` faults) and `arch_copy_to_user_capture_faults(...,
+    ///   CopyContext::BlockingAllowed)`: called from thread context (`THREAD_RUNNING`,
+    ///   `thread::current_get()` non-null and initialized) with interrupts enabled (once the
+    ///   scheduler is active on the calling CPU), blocking permitted (`!blocking_disallowed()`),
+    ///   no spinlocks, active `ChainLockTransaction`, or locks held other than an untracked outer
+    ///   mutex disjoint from VMO, VM-fault, page-request, and queued deferred-deletion object
+    ///   destructor locks, and no aliasing Rust references to any installed `DeferredDeleteScope`
+    ///   on the calling thread.
     /// - If `buffer` can fault on a non-kernel address, the current thread must either be a user
     ///   thread or a kernel thread with an attached initialized, non-unified `Type::User`
     ///   `VmAspace`.
@@ -289,11 +295,16 @@ pub trait VmObjectInterface: sealed::Sealed {
     ///
     /// # Safety
     ///
-    /// - Must be called from thread context (`thread::current_get()` non-null and initialized) with
-    ///   interrupts enabled, blocking permitted, and no spinlocks or locks held other than an
-    ///   untracked outer mutex disjoint from VMO, VM-fault, and page-request locks (for
-    ///   `arch_copy_from_user_capture_faults(..., CopyContext::BlockingAllowed)` and
-    ///   `thread::soft_fault_in_range`).
+    /// - Must uphold the `# Safety` contract of
+    ///   [`thread::soft_fault_in_range`](crate::kernel::thread::soft_fault_in_range) (for
+    ///   non-`ACCESS` faults) and `arch_copy_from_user_capture_faults(...,
+    ///   CopyContext::BlockingAllowed)`: called from thread context (`THREAD_RUNNING`,
+    ///   `thread::current_get()` non-null and initialized) with interrupts enabled (once the
+    ///   scheduler is active on the calling CPU), blocking permitted (`!blocking_disallowed()`),
+    ///   no spinlocks, active `ChainLockTransaction`, or locks held other than an untracked outer
+    ///   mutex disjoint from VMO, VM-fault, page-request, and queued deferred-deletion object
+    ///   destructor locks, and no aliasing Rust references to any installed `DeferredDeleteScope`
+    ///   on the calling thread.
     /// - If `buffer` can fault on a non-kernel address, the current thread must either be a user
     ///   thread or a kernel thread with an attached initialized, non-unified `Type::User`
     ///   `VmAspace`.
@@ -1398,23 +1409,24 @@ impl MappingTree {
 ///
 /// Same layout as the C++ `VmObject` (asserted against `bindings::VmObject` and `VmObjectLayout`
 /// below). `VmObjectPaged` instances are allocated and destroyed by C++, which delegates
-/// `deferred_deleter` and `global_list_node` initialization and destruction to Rust via FFI while
+/// `delete_node` and `global_list_node` initialization and destruction to Rust via FFI while
 /// managing the remaining base fields in C++; `VmObjectPhysical` instances are allocated and
 /// destroyed entirely in Rust via [`VmObject::init`] and `PinnedDrop`. Every field mutated while
 /// the object is live uses interior mutability (`KCell`, intrusive list nodes' internal
-/// `UnsafeCell`s, or atomics). `canary`, `options`, and struct padding are immutable while live;
-/// `VmObject::recycle` and `VmObject::into_raw` recover exposed allocation provenance after all
-/// `&VmObject` borrows end so concrete-subtype teardown (`VmObjectPaged::recycle` /
-/// `VmObjectPhysical::recycle`, including `Canary` zeroing and deallocation) cannot conflict with
-/// narrowed `&VmObject`-derived references.
+/// `UnsafeCell`s, `DeferredDeleteNode`'s `UnsafeCell`, or atomics). `canary`, `options`, and
+/// struct padding are immutable while live; `VmObject::destroy_deferred` and `VmObject::into_raw`
+/// recover exposed allocation provenance after all `&VmObject` borrows end so concrete-subtype
+/// teardown (`VmObjectPaged::destroy_deferred` / `VmObjectPhysical::destroy_deferred`, including
+/// `Canary` zeroing and deallocation) cannot conflict with narrowed `&VmObject`-derived
+/// references.
 ///
 /// None of the locks guarding `VmObject` state are stored in it: the VMO lock is owned by the
 /// enclosing subtype (see `VmObjectInterface::lock_ref`) and the rest are singletons. Each guarded
-/// field is therefore wrapped in a `KCell<_, LockClass>` (or, for `child_list_node`,
-/// `deferred_deleter`, and `global_list_node`, private intrusive list nodes accessed only under
-/// `VmObjectChildListLockClass`, `DeferredDeleteLockClass`, and `VmObjectAllVmosLockClass`,
-/// respectively) so that the Rust type system mirrors the C++ `TA_GUARDED` annotations while
-/// keeping `VmObject` FFI-safe.
+/// field is therefore wrapped in a `KCell<_, LockClass>` (or, for `child_list_node` and
+/// `global_list_node`, private intrusive list nodes accessed only under
+/// `VmObjectChildListLockClass` and `VmObjectAllVmosLockClass`, respectively, while `delete_node`
+/// is mutated only under exclusive ownership once `ref_count` reaches zero) so that the Rust type
+/// system mirrors the C++ `TA_GUARDED` annotations while keeping `VmObject` FFI-safe.
 ///
 /// # Invariants
 ///
@@ -1429,7 +1441,7 @@ impl MappingTree {
 /// `VmObjectPaged::VmObjectPaged` exposes its full enclosing allocation provenance via
 /// `rust_vm_object_expose_provenance`, and `VmObjectPhysical` exposes its full enclosing
 /// allocation provenance via `allocate_exposed`, before the object is published. Every field of
-/// `VmObject` mutated while live resides inside `UnsafeCell` (`KCell`, `SinglyLinkedListNode`,
+/// `VmObject` mutated while live resides inside `UnsafeCell` (`KCell`, `DeferredDeleteNode`,
 /// `DoublyLinkedListNode`, or atomics), while `canary`, `options`, and struct padding bytes are
 /// immutable for the lifetime of the object, so recovering full enclosing allocation provenance
 /// via `core::ptr::with_exposed_provenance` does not conflict with active shared references.
@@ -1492,9 +1504,12 @@ pub struct VmObject {
     // `OnZeroChild()` invocations while `CHILD_OBSERVER_LOCK` is held until cleared via
     // `set_child_observer(null_mut())` or until `self` is destroyed.
     child_observer: KCell<*mut VmObjectChildObserver, VmObjectChildObserverLockClass>,
-    /// Deferred deletion state, guarded internally by `DeferredDeleteLockClass`.
+    /// Singly-linked node used by unified deferred object destruction.
+    // Safety invariant: Stays `UNQUEUED` while `self` is live, is enqueued at most once on the
+    // `1 -> 0` reference-count transition under exclusive teardown ownership, and is unlinked
+    // before `VmObject::destroy_deferred` runs concrete subtype teardown.
     #[pin]
-    deferred_deleter: VmDeferredDeleter,
+    delete_node: DeferredDeleteNode,
     /// Node for the global VMO list (`AllVmosList`), guarded by `VmObjectAllVmosLockClass`.
     // Safety invariant: All reads and writes to `global_list_node` (including `in_container()`)
     // must occur while holding `VmObjectAllVmosLockClass`, except initialization
@@ -1613,15 +1628,12 @@ zr::static_assert!(
 zr::static_assert!(
     field_align(|v: &VmObject| &v.child_observer) == bindings::VmObjectLayout_kChildObserverAlign
 );
+zr::static_assert!(offset_of!(VmObject, delete_node) == bindings::VmObjectLayout_kDeleteNodeOffset);
 zr::static_assert!(
-    offset_of!(VmObject, deferred_deleter) == bindings::VmObjectLayout_kDeferredDeleterOffset
+    field_size(|v: &VmObject| &v.delete_node) == bindings::VmObjectLayout_kDeleteNodeSize
 );
 zr::static_assert!(
-    field_size(|v: &VmObject| &v.deferred_deleter) == bindings::VmObjectLayout_kDeferredDeleterSize
-);
-zr::static_assert!(
-    field_align(|v: &VmObject| &v.deferred_deleter)
-        == bindings::VmObjectLayout_kDeferredDeleterAlign
+    field_align(|v: &VmObject| &v.delete_node) == bindings::VmObjectLayout_kDeleteNodeAlign
 );
 zr::static_assert!(
     offset_of!(VmObject, global_list_node) == bindings::VmObjectLayout_kGlobalListNodeOffset
@@ -1656,6 +1668,94 @@ impl PinnedDrop for VmObject {
         // `AllVmosList::lock`.
     }
 }
+
+// Manual `Send` and `Sync` impls are required because `child_list_node`, `mapping_list`,
+// `children_list`, `child_observer`, and `global_list_node` contain raw pointers or opaque C++
+// container storage that do not auto-implement `Send + Sync`.
+//
+// SAFETY: Transferring ownership of, or destroying, a `VmObject` (including via
+// `RefPtr<VmObject>`) across kernel threads is sound because standalone `VmObject`s cannot be
+// safely constructed (`<VmObject as Recyclable>::allocate` always fails and `VmObject::init` is
+// `pub(super) unsafe`, called only by `VmObjectPhysical`), so every `VmObject` is the offset-0
+// base subobject of a kernel-heap-allocated `VmObjectPaged` (C++ heap) or `VmObjectPhysical`
+// (Rust heap), neither of which has thread-local affinity:
+// - `child_list_node`, `global_list_node`: Private intrusive doubly-linked list nodes linking into
+//   parent `children_list` and `ALL_VMOS` with no thread-local affinity.
+// - `ref_count`, `canary`, `options`, `user_id`, `delete_node`: All `Send`, using atomic
+//   operations, immutable metadata, or exclusive teardown ownership.
+// - `cache_policy`, `mapping_list_len`, `children_list_len`, `name`: `KCell` wrappers over plain
+//   `Send` values with no thread-local affinity.
+// - `mapping_list`, `children_list`: `KCell` wrappers over intrusive / B-tree containers holding
+//   non-owning pointers to kernel-heap `VmMapping` / `VmObject` instances with no thread-local
+//   affinity.
+// - `child_observer`: `KCell` holding an optional raw pointer to a live kernel-heap
+//   `VmObjectChildObserver` (`VmObjectDispatcher` or `IoBufferDispatcher`) with no thread-local
+//   affinity.
+// - Atomic refcounting and cross-thread `recycle`: `RefCounted::release` performs a `Release`
+//   atomic decrement paired with an `Acquire` fence on the last reference so all prior accesses on
+//   other threads happen-before `VmObject::recycle` -> `DeferredDeleter` ->
+//   `VmObject::destroy_deferred`, which dispatches concrete subtype teardown valid on any kernel
+//   thread in blockable thread context.
+unsafe impl Send for VmObject {}
+
+// SAFETY: Sharing `&VmObject` concurrently across multiple kernel threads cannot cause data races
+// or unsynchronized interior mutation:
+// - `canary`, `options`, and struct padding are immutable while live; `ref_count`
+//   (`fbl::RefCounted`) and `user_id` (`RelaxedAtomicU64`) use atomic operations.
+// - `child_list_node` and `global_list_node` are private intrusive list nodes backed by internal
+//   `UnsafeCell`s and accessed only under the singleton `VmObject::ChildListLock` and
+//   `ALL_VMOS.lock` (`VmObjectAllVmosLockClass`), respectively, except during exclusive
+//   construction and destruction.
+// - `delete_node` (`DeferredDeleteNode`) is `Sync` and mutated only under exclusive ownership
+//   after `ref_count` reaches zero.
+// - Every remaining live-mutated field (`cache_policy`, `mapping_list`, `mapping_list_len`, and
+//   `name` under this VMO's lock; `children_list` and `children_list_len` under the singleton
+//   `VmObject::ChildListLock`; and `child_observer` under the singleton `CHILD_OBSERVER_LOCK`)
+//   lives inside `KCell` (`UnsafeCell`) and is accessed only while holding its respective mutex.
+// - Concurrent `RefPtr::from_ref`, `Clone`, and `Drop` operations across threads synchronize via
+//   `ref_count`'s atomic counter, ensuring `VmObject::recycle` runs only after the final strong
+//   reference is released. Non-owning list walkers (`ALL_VMOS`, `ChildListLock`, and `VmCowPages`
+//   `paged_ref_`/`reference_list_`) may still form shared borrows concurrently after
+//   `ref_count == 0` until `destroy_deferred` unlinks under those locks; they only read immutable
+//   fields or access synchronized interior-mutable fields (`UnsafeCell`/atomics), never mutating
+//   immutable fields or calling `AddRef`.
+unsafe impl Sync for VmObject {}
+
+// Compile-time check that `VmObject` and `RefPtr<VmObject>` implement `Send + Sync`, and
+// exhaustive field destructure forcing any newly added field to be audited against the manual
+// `Send`/`Sync` impls above.
+const _: () = {
+    const fn assert_send_sync<T: Send + Sync>(_: &T) {}
+    const _: fn(&VmObject, &RefPtr<VmObject>) = |vmo, ref_ptr| {
+        assert_send_sync(vmo);
+        assert_send_sync(ref_ptr);
+        let VmObject {
+            child_list_node: _,
+            ref_count,
+            canary,
+            options,
+            cache_policy,
+            mapping_list: _,
+            children_list: _,
+            user_id,
+            mapping_list_len,
+            children_list_len,
+            name,
+            child_observer: _,
+            delete_node,
+            global_list_node: _,
+        } = vmo;
+        assert_send_sync(ref_count);
+        assert_send_sync(canary);
+        assert_send_sync(options);
+        assert_send_sync(cache_policy);
+        assert_send_sync(user_id);
+        assert_send_sync(mapping_list_len);
+        assert_send_sync(children_list_len);
+        assert_send_sync(name);
+        assert_send_sync(delete_node);
+    };
+};
 
 /// Exposes the full allocation provenance of a freshly constructed C++ `VmObjectPaged` so Rust can
 /// later recover it from a narrowed `&VmObject` or `RefPtr<VmObject>` via
@@ -1834,7 +1934,7 @@ impl VmObject {
     ///
     /// Leaves `ref_count` unadopted (`fbl::RefCounted::new()`), `cache_policy` set to the given
     /// `cache_policy`, empty `mapping_list` and `children_list`, zero `user_id` and empty `name`,
-    /// null `child_observer`, and unlinked `child_list_node`, `deferred_deleter`, and
+    /// null `child_observer`, and unlinked `child_list_node`, `delete_node`, and
     /// `global_list_node`.
     ///
     /// # Safety
@@ -1845,8 +1945,9 @@ impl VmObject {
     ///   kernel-heap-allocated (post-`LK_INIT_LEVEL_HEAP`) `VmObjectPaged` allocated via C++
     ///   `operator new` (if `options & Self::PAGED != 0`) or `VmObjectPhysical` allocated via
     ///   `allocate_exposed::<VmObjectPhysical>()` / `kalloc::DefaultAllocator` (if
-    ///   `options & Self::PAGED == 0`), matching the deallocator invoked by [`VmObject::recycle`],
-    ///   with `options` containing only valid bits for that enclosing subtype.
+    ///   `options & Self::PAGED == 0`), matching the deallocator invoked by
+    ///   [`VmObject::destroy_deferred`], with `options` containing only valid bits for that
+    ///   enclosing subtype.
     /// - The full enclosing allocation's provenance must be exposed (via
     ///   `rust_vm_object_expose_provenance` or `allocate_exposed`) before publishing any
     ///   `&VmObject` or `RefPtr<VmObject>`.
@@ -1856,7 +1957,7 @@ impl VmObject {
     ///   `VmObject::cache_policy`'s safety invariant (an authorized policy for this VMO's backing
     ///   memory, such as the default unmapped policy for the concrete subtype).
     /// - Before this `VmObject` is dropped, it must have no active mappings or children, and must
-    ///   not be linked in `ALL_VMOS`, any parent's `children_list`, or `DEFERRED_DELETER`.
+    ///   not be linked in `ALL_VMOS`, any parent's `children_list`, or any `DeferredDeleteScope`.
     pub(super) unsafe fn init(options: u32, cache_policy: ArchMmuFlags) -> impl PinInit<Self> {
         debug_assert!(cache_policy & !(ZX_CACHE_POLICY_MASK as ArchMmuFlags) == 0);
         pin_init!(&this in Self {
@@ -1872,7 +1973,7 @@ impl VmObject {
             children_list_len: KCell::new(0),
             name: KCell::new([0; ZX_MAX_NAME_LEN]),
             child_observer: KCell::new(core::ptr::null_mut()),
-            deferred_deleter: VmDeferredDeleter::new(),
+            delete_node: DeferredDeleteNode::new(),
             global_list_node: {
                 ltracef!("{:p}\n", this.as_ptr());
                 DoublyLinkedListNode::new()
@@ -1996,7 +2097,8 @@ impl VmObject {
         // properly aligned for `VmObjectPaged`, and points to the offset-0 private base subobject
         // of a live `VmObjectPaged` whose full allocation provenance was exposed at construction.
         // `RefPtr::into_raw` transferred ownership of the shared reference count without dropping
-        // it, and `VmObjectPaged::recycle` frees the same allocation as `VmObject::recycle`.
+        // it, and `VmObjectPaged::recycle` forwards to `VmObject::recycle` (enqueuing the same
+        // allocation onto `DeferredDeleter` for `VmObjectPaged::destroy_deferred`).
         Some(unsafe { RefPtr::from_raw(paged) })
     }
 
@@ -2037,8 +2139,8 @@ impl VmObject {
         // base subobject of a live `VmObjectPhysical` valid for the lifetime of `self`, whose full
         // enclosing allocation provenance was exposed at construction. Every field of `VmObject`
         // and `VmObjectPhysical` mutated while live uses interior mutability (`UnsafeCell`), and
-        // their remaining fields (including `canary`, `options`, and struct padding) are immutable
-        // while live.
+        // their remaining fields (`canary`, `options`, `size`, `base`, `is_slice`,
+        // `parent_user_id`, and struct padding) are immutable while live.
         unsafe { ptr.as_ref_unchecked() }
     }
 
@@ -3617,6 +3719,81 @@ mod console {
     );
 }
 
+impl VmObject {
+    /// Returns a pointer to `vmo`'s embedded [`DeferredDeleteNode`].
+    ///
+    /// # Safety
+    ///
+    /// `vmo` must point to a valid, live `VmObject` base subobject.
+    #[inline]
+    pub(crate) unsafe fn delete_node_raw(vmo: NonNull<Self>) -> NonNull<DeferredDeleteNode> {
+        // SAFETY: Caller guarantees `vmo` points to a valid, live `VmObject`, so its embedded
+        // `delete_node` field is in-bounds and non-null.
+        unsafe { NonNull::new_unchecked(&raw mut (*vmo.as_ptr()).delete_node) }
+    }
+
+    /// Destroys and frees the enclosing `VmObjectPaged` or `VmObjectPhysical` after `vmo` has been
+    /// unlinked from the deferred deletion queue.
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure:
+    ///
+    /// - `vmo` points to the offset-0 `VmObject` base subobject of a live, initialized
+    ///   heap-allocated `VmObjectPaged` (allocated via C++ `new` with full enclosing allocation
+    ///   provenance exposed via `rust_vm_object_expose_provenance`) or `VmObjectPhysical`
+    ///   (allocated via `allocate_exposed`) whose final strong reference count has reached zero
+    ///   and whose embedded [`DeferredDeleteNode`] is unqueued.
+    /// - Any concurrent accesses prior to subtype destructor unlinking (such as `ALL_VMOS`
+    ///   enumeration, `VmCowPages` backlink queries, or sibling `ChildListLock` updates) use only
+    ///   shared references and synchronized interior-mutable fields without mutating immutable
+    ///   fields (`options`, `canary`, `VmObjectPaged` immutable fields/padding, or
+    ///   `VmObjectPhysical` immutable `size`, `base`, `is_slice`, `parent_user_id`, and padding)
+    ///   or calling `AddRef`.
+    /// - The calling CPU's current `Thread` pointer is initialized (after `construct_first_thread`
+    ///   / `create_idle_thread`) in blockable thread context (`!blocking_disallowed()`), with
+    ///   interrupts enabled (once the scheduler is active on the calling CPU), no spinlocks,
+    ///   `ChainLockTransaction`, or locks conflicting with `vmo`'s destructor held, and no
+    ///   aliasing Rust references to any installed `DeferredDeleteScope` on the calling thread
+    ///   (because concrete subtype destructors may drop parent `RefPtr`s and transitively enqueue
+    ///   deferred deletions).
+    /// - Ownership is consumed: `vmo` must not be used after this call.
+    #[inline]
+    pub(crate) unsafe fn destroy_deferred(vmo: NonNull<Self>) {
+        // SAFETY: Caller guarantees `vmo` is uniquely owned (`refcount == 0`), unqueued, and
+        // points to a live, initialized `VmObject` base subobject with no concurrent access
+        // mutating `options`. The short-lived shared borrow ends before subtype teardown begins.
+        let is_paged = unsafe { vmo.as_ref().is_paged() };
+        if is_paged {
+            let paged = NonNull::<VmObjectPaged>::with_exposed_provenance(vmo.addr());
+            // SAFETY: `is_paged` is true, so by `# Safety` `paged` points to the enclosing live,
+            // initialized C++-heap-allocated `VmObjectPaged` whose last strong reference was
+            // dropped, whose `delete_node` is unqueued, and whose full enclosing read/write/dealloc
+            // allocation provenance was exposed via `rust_vm_object_expose_provenance` and
+            // recovered above. By `# Safety`, any concurrent accesses prior to destructor unlinking
+            // use only shared references and synchronized interior-mutable fields without mutating
+            // immutable fields (`vmo.options`, `vmo.canary`, `cow_pages`, `cow_range`, padding) or
+            // calling `AddRef`; caller also upholds the initialized-`Thread`,
+            // `!blocking_disallowed()`, unaliased-`DeferredDeleteScope`, interrupt, lock, and
+            // ownership-consumption preconditions.
+            unsafe { VmObjectPaged::destroy_deferred(paged) };
+        } else {
+            core::hint::cold_path();
+            let physical = NonNull::<VmObjectPhysical>::with_exposed_provenance(vmo.addr());
+            // SAFETY: `is_paged` is false, so by `# Safety` `physical` points to the enclosing
+            // live, initialized `VmObjectPhysical` allocated via `allocate_exposed` whose last
+            // strong reference was dropped, whose `delete_node` is unqueued, and whose concurrent
+            // accesses prior to unlinking use only shared references and synchronized
+            // interior-mutable fields without mutating immutable fields (`options`, `canary`,
+            // `size`, `base`, `is_slice`, `parent_user_id`, and padding) or calling `AddRef`;
+            // caller also upholds the initialized-`Thread`, `!blocking_disallowed()`,
+            // unaliased-`DeferredDeleteScope`, interrupt, lock, and ownership-consumption
+            // preconditions.
+            unsafe { VmObjectPhysical::destroy_deferred(physical) };
+        }
+    }
+}
+
 impl HasRefCount for VmObject {
     #[inline]
     fn ref_count(&self) -> &fbl::RefCounted {
@@ -3625,50 +3802,54 @@ impl HasRefCount for VmObject {
 }
 
 // SAFETY: `allocate` always fails (`Err(AllocError)`), so standalone `VmObject`s are never
-// allocated. `VmObject` dispatches destruction directly to `VmObjectPaged::recycle` (when
-// `is_paged()`) or `VmObjectPhysical::recycle` (otherwise). `ptr` may only carry provenance for
-// the `VmObject` base subobject (e.g., when it came from `RefPtr::from_ref`, which carries
-// read-only provenance on `Freeze` bytes such as `canary`, `options`, and struct padding, and
-// spatial bounds of `size_of::<VmObject>()`). Reading `is_paged()` ends its short-lived shared
-// borrow before recovering the enclosing allocation's exposed provenance and delegating to the
-// subtype's `recycle`, allowing `VmObjectPaged::recycle` (C++ `delete`) or
-// `VmObjectPhysical::recycle` (Rust `free_exposed`) to soundly destroy and deallocate the
-// enclosing object even under cross-language LTO.
+// allocated. `VmObject::recycle` enqueues `ptr` onto the current thread's `DeferredDeleteScope`
+// via `deferred_deleter::enqueue_vm_object`, which later dispatches concrete teardown via
+// `VmObject::destroy_deferred` to `VmObjectPaged::destroy_deferred` (when `is_paged()`) or
+// `VmObjectPhysical::destroy_deferred` (otherwise), recovering full enclosing allocation
+// provenance before subtype teardown.
 unsafe impl Recyclable for VmObject {
-    /// Deletes the enclosing `VmObjectPaged` or `VmObjectPhysical`. This must stay equivalent to
-    /// `VmObjectPaged::recycle` (and the plain `delete` done by C++ `fbl::RefPtr<VmObjectPaged>`)
-    /// and `VmObjectPhysical::recycle`, which destroy the concrete type directly. Kept out of line
-    /// so that the (cold) last-reference path does not bloat every `RefPtr<VmObject>` release
-    /// site, in Rust or (via cross-language LTO) in C++.
+    /// Enqueues the `VmObject` whose final reference has been released onto the current thread's
+    /// `DeferredDeleteScope`. Kept out of line so that the (cold) last-reference path does not
+    /// bloat every `RefPtr<VmObject>` release site.
     ///
     /// # Safety
     ///
-    /// See [`Recyclable::recycle`]: the final strong reference count on `ptr` was just dropped,
-    /// `ptr` points to a live, initialized `VmObject` allocated on the kernel heap as the offset-0
-    /// base subobject of a `VmObjectPaged` or `VmObjectPhysical`, and any concurrent accesses
-    /// prior to subtype destructor unlinking (such as `ALL_VMOS` enumeration or child list updates
-    /// under `ChildListLock`) use only shared references and synchronized interior-mutable fields
-    /// without mutating immutable fields (`options`, `canary`).
+    /// See [`Recyclable::recycle`].
+    ///
+    /// # Panics
+    ///
+    /// Panics in all build configurations if called when `blocking_disallowed()` (for example,
+    /// from interrupt context). When no `DeferredDeleteScope` is installed on the calling thread,
+    /// the synchronous fallback drains immediately and requires interrupts enabled (once the
+    /// scheduler is active on the calling CPU) and no spinlocks, `ChainLockTransaction`, or locks
+    /// conflicting with the VMO's destructor held; violating these requirements panics in debug
+    /// builds or may deadlock.
     #[cold]
     #[inline(never)]
     unsafe fn recycle(ptr: NonNull<Self>) {
-        // SAFETY: Caller guarantees the final strong reference count on `ptr` was just dropped,
-        // `ptr` points to a live, initialized `VmObject` base subobject, and no concurrent access
-        // mutates `options` or holds a mutable borrow. The short-lived shared borrow ends before
-        // subtype teardown begins.
-        let is_paged = unsafe { ptr.as_ref().is_paged() };
-        if is_paged {
-            let paged = NonNull::<VmObjectPaged>::with_exposed_provenance(ptr.addr());
-            // SAFETY: `is_paged` is true, so `paged` points to the enclosing live `VmObjectPaged`
-            // whose last reference was just dropped, with full enclosing allocation provenance.
-            unsafe { VmObjectPaged::recycle(paged) };
-        } else {
-            let physical = NonNull::<VmObjectPhysical>::with_exposed_provenance(ptr.addr());
-            // SAFETY: `is_paged` is false, so `physical` points to the enclosing live
-            // `VmObjectPhysical` whose last reference was just dropped, with full enclosing
-            // allocation provenance.
-            unsafe { VmObjectPhysical::recycle(physical) };
-        }
+        // SAFETY: By `Recyclable::recycle`, `ptr` points to a live, initialized `VmObject` base
+        // subobject whose final strong reference was just released, and `canary` is immutable
+        // while live (so any concurrent zero-refcount list walker only forms shared references).
+        // The short-lived shared borrow ends before enqueuing.
+        unsafe { ptr.as_ref().assert_canary() };
+        // SAFETY: `ptr` points to a valid, live `VmObject`.
+        let node = unsafe { Self::delete_node_raw(ptr) };
+        // SAFETY: By `Recyclable::recycle` and `VmObject`'s type invariants, `ptr` is a valid,
+        // 8-byte-aligned, uniquely owned (`refcount == 0`) offset-0 `VmObject` base-subobject
+        // pointer of a live, initialized heap-allocated `VmObjectPaged` (C++ `new` +
+        // `rust_vm_object_expose_provenance`) or `VmObjectPhysical` (`allocate_exposed`) whose
+        // concurrent zero-refcount list/backlink walkers use only shared references and
+        // synchronized interior-mutable fields without mutating immutable fields (`options`,
+        // `canary`, `VmObjectPaged` immutable fields/padding, or `VmObjectPhysical` immutable
+        // `size`, `base`, `is_slice`, `parent_user_id`, and padding) or calling `AddRef`, and
+        // `node` is its embedded `UNQUEUED` `DeferredDeleteNode` whose ownership transfers to the
+        // deferred deletion queue. Live `RefPtr<VmObject>` drops run on an initialized `Thread`
+        // (after `construct_first_thread` / `create_idle_thread`), `enqueue_entry` enforces
+        // `!blocking_disallowed()` via a release `assert!`, any active `DeferredDeleteScope` has
+        // no aliasing Rust references (upheld by scope-entry contracts), and no-scope drops run in
+        // drain-safe thread context (interrupts enabled once the scheduler is active and no
+        // spinlocks, `ChainLockTransaction`, or conflicting locks held).
+        unsafe { enqueue_vm_object(ptr, node) };
     }
 
     fn allocate(_value: Self) -> Result<NonNull<Self>, AllocError> {
@@ -3680,20 +3861,35 @@ unsafe impl Recyclable for VmObject {
 ///
 /// # Safety
 ///
-/// `vmo` must be non-null, properly aligned for its concrete enclosing subtype (`VmObjectPaged` or
-/// `VmObjectPhysical`), and point to the offset-0 `VmObject` base subobject of a live
-/// heap-allocated VMO whose final strong reference count was just dropped (any remaining
-/// concurrent accesses before destructor unlinking use only shared references and synchronized
-/// interior-mutable fields without mutating `options` or `canary`).
+/// The C++ caller must ensure:
+///
+/// - `vmo` points to the offset-0 `VmObject` base subobject of a live, initialized heap-allocated
+///   `VmObjectPaged` (allocated via C++ `new` with full enclosing allocation provenance exposed
+///   via `rust_vm_object_expose_provenance`) or `VmObjectPhysical` (allocated via
+///   `allocate_exposed`) whose final strong reference count has just dropped to zero, whose
+///   embedded `delete_node` is unqueued, and that is not accessed again after this call.
+/// - Any concurrent accesses prior to subtype destructor unlinking (such as `ALL_VMOS`
+///   enumeration, `VmCowPages` backlink queries, or sibling `ChildListLock` updates) use only
+///   shared references and synchronized interior-mutable fields without mutating immutable fields
+///   (`options`, `canary`, `VmObjectPaged` immutable fields/padding, or `VmObjectPhysical`
+///   immutable `size`, `base`, `is_slice`, `parent_user_id`, and padding) or calling `AddRef`.
+/// - The calling CPU's current `Thread` pointer is initialized (after `construct_first_thread` /
+///   `create_idle_thread`) in blockable thread context (`!blocking_disallowed()`), and any
+///   installed `DeferredDeleteScope` has no aliasing Rust references.
+/// - If no `DeferredDeleteScope` is installed on the calling thread, interrupts are enabled (once
+///   the scheduler is active on the calling CPU) and no spinlocks, `ChainLockTransaction`, or
+///   locks conflicting with `vmo`'s destructor are held.
 // SAFETY: Symbol name is globally unique and matches the `extern "C"` declaration in
 // `zircon/kernel/vm/vm_object.cc`.
 #[unsafe(no_mangle)]
-unsafe extern "C" fn rust_vm_object_recycle(vmo: *mut VmObject) {
-    // SAFETY: Per `# Safety`, `vmo` is non-null.
-    let ptr = unsafe { NonNull::new_unchecked(vmo) };
-    // SAFETY: Forwarded from `# Safety`; `<VmObject as Recyclable>::recycle` dispatches directly
-    // to `VmObjectPaged::recycle` or `VmObjectPhysical::recycle`.
-    unsafe { VmObject::recycle(ptr) };
+#[expect(unused_attributes, reason = "emit LLVM inlinehint for cross-language ThinLTO")]
+#[inline]
+unsafe extern "C" fn rust_vm_object_recycle(vmo: NonNull<VmObject>) {
+    // SAFETY: Caller guarantees `vmo` is a valid, uniquely owned (`refcount == 0`), initialized
+    // offset-0 `VmObject` base subobject of a live `VmObjectPaged` / `VmObjectPhysical` with
+    // exposed allocation provenance and unqueued `delete_node`, in blockable thread context with
+    // no aliasing scope references and drain-safe no-scope context, and is not used afterwards.
+    unsafe { VmObject::recycle(vmo) };
 }
 
 /// Returns true if `vmo` has a registered child observer (`VmObject::is_child_observer_valid`).
@@ -3993,418 +4189,14 @@ extern "C" fn rust_vm_object_get_maximal_mapped_range(
     }
 }
 
-pub use deferred_deleter::VmDeferredDeleter;
-
-mod deferred_deleter {
-    use super::{VmObject, bindings, field_align, field_size};
-    use crate::ksync_kernel::TrackedCriticalMutex;
-    use core::ffi::c_void;
-    use core::marker::{PhantomData, PhantomPinned};
-    use core::mem::{align_of, offset_of, size_of};
-    use core::pin::Pin;
-    use fbl::{RefPtr, SinglyLinkedList, SinglyLinkedListContainable, SinglyLinkedListNode};
-    use ksync::{KMutex, LockClass, LockToken};
-    use lazy_init::{LazyInit, NoCheck};
-    use pin_init::pin_init;
-
-    /// Lock class for the singleton [`VmDeferredDeleter`] lock.
-    #[derive(Debug, Copy, Clone)]
-    struct DeferredDeleteLockClass;
-
-    ksync::declare_interned_string!(
-        DEFERRED_DELETE_LOCK_STRING_REG,
-        "VmDeferredDeleter::DeferredDeleteLock"
-    );
-
-    // SAFETY: `kernel.ld` places `KEEP(*(rust_lock_classes))` in writable `.data`;
-    // `LockClassRegistration` matches `RustLockClassRegistrar`'s expected layout and alignment
-    // (asserted in `lockdep`), with interior-mutable `state_storage` for C++ placement-new during
-    // `call_constructors()`, and `DEFERRED_DELETE_LOCK_STRING_REG` is a `'static`
-    // `InternedString`.
-    #[unsafe(link_section = "rust_lock_classes")]
-    #[used]
-    static DEFERRED_DELETE_LOCK_REGISTRATION: ksync::LockClassRegistration =
-        ksync::LockClassRegistration::with_flags(
-            DEFERRED_DELETE_LOCK_STRING_REG,
-            <DeferredDeleteLockClass as LockClass>::FLAGS,
-        );
-
-    impl LockClass for DeferredDeleteLockClass {
-        const ID: *mut c_void = DEFERRED_DELETE_LOCK_REGISTRATION.get();
-        const FLAGS: ksync::LockFlags =
-            TrackedCriticalMutex::LOCK_FLAGS | ksync::LOCK_FLAGS_SINGLETON_LOCK;
-    }
-
-    /// Tag for the global deferred VMO delete list (`DeferredDeleterState`).
-    ///
-    /// # Invariants
-    ///
-    /// Private to `mod deferred_deleter` and used exclusively by the singleton
-    /// `DEFERRED_DELETER.delete_list` (no other list may use `DeferredDeleteTag`, so
-    /// `deferred_delete_state.in_container()` under `DEFERRED_DELETER.lock` proves membership in
-    /// `DEFERRED_DELETER.delete_list`).
-    struct DeferredDeleteTag;
-
-    impl SinglyLinkedListContainable<VmObject, DeferredDeleteTag> for VmObject {
-        #[inline]
-        fn get_node(&self) -> &SinglyLinkedListNode<VmObject> {
-            &self.deferred_deleter.deferred_delete_state
-        }
-    }
-
-    /// Intrusive list wrapper for queued deferred VMO deletions.
-    ///
-    /// Intentionally exposes only `new`, `push_front`, and `pop_front` (omitting
-    /// `SinglyLinkedList::front_mut`, which does not require `fbl::MutPtr` or `Pin`, as well as
-    /// `clear`/`swap`), so `DeferredDeleterState` can never hand out aliasing `&mut VmObject`
-    /// references or drop queued `RefPtr<VmObject>`s while holding `DEFERRED_DELETER.lock`.
-    struct DeleteList(SinglyLinkedList<RefPtr<VmObject>, DeferredDeleteTag>);
-
-    impl DeleteList {
-        #[inline]
-        const fn new() -> Self {
-            Self(SinglyLinkedList::new())
-        }
-
-        #[inline]
-        fn push_front(&mut self, vmo: RefPtr<VmObject>) {
-            self.0.push_front(vmo);
-        }
-
-        #[inline]
-        fn pop_front(&mut self) -> Option<RefPtr<VmObject>> {
-            self.0.pop_front()
-        }
-    }
-
-    /// Singleton state holding the global deferred VMO delete list, active-deletion flag, and
-    /// guarding lock.
-    ///
-    /// # Invariants
-    ///
-    /// Only ever instantiated once in the singleton `DEFERRED_DELETER` static; no other
-    /// `DeferredDeleterState` or `KMutex<DeferredDeleteLockClass, _>` instance may be created.
-    #[ksync::guarded]
-    struct DeferredDeleterState {
-        /// Mutex that protects the global delete list.
-        #[mutex(DeferredDeleteLockClass)]
-        lock: KMutex<TrackedCriticalMutex>,
-
-        /// VMOs queued for deferred deletion.
-        // Safety invariant: Every entry owns a strong `RefPtr<VmObject>` to a live, pinned,
-        // heap-allocated `VmObject`; `DeleteList` never exposes mutable element accessors
-        // (`front_mut`).
-        #[guarded_by(lock)]
-        delete_list: DeleteList,
-
-        /// True while a thread is draining `delete_list`.
-        #[guarded_by(lock)]
-        running_delete: bool,
-    }
-
-    // Compile-time check that every non-list field of `DeferredDeleterState` is `Sync`.
-    const _: fn(&DeferredDeleterState) = |s| {
-        fn assert_sync<T: Sync>(_: &T) {}
-        let DeferredDeleterState { lock, delete_list: _, running_delete } = s;
-        assert_sync(lock);
-        assert_sync(running_delete);
-    };
-
-    // SAFETY: `DeferredDeleterState` is private to `mod deferred_deleter` and only constructed
-    // once in `DEFERRED_DELETER`. Its `lock` and `running_delete` fields are `Sync` (asserted
-    // above), and all accesses to `delete_list` (and to each queued `VmObject`'s
-    // `deferred_delete_state` node) are serialized by acquiring `lock`. `DeleteList` never exposes
-    // mutable element accessors (`front_mut`). Every `RefPtr<VmObject>` stored in `delete_list`
-    // owns a reference count to a live, pinned, heap-allocated `VmObject` whose live-mutated
-    // fields, along with those of its enclosing concrete subtype (`VmObjectPaged` /
-    // `VmObjectPhysical`), are internally synchronized through locks or atomics, and whose final
-    // destruction (`VmObject::recycle`) is safe to run on any thread.
-    unsafe impl Sync for DeferredDeleterState {}
-
-    /// Singleton state guarding deferred VMO deletion.
-    ///
-    /// # Invariants
-    ///
-    /// Initialized at `LK_INIT_LEVEL_EARLIEST` by `vm_deferred_deleter_init`, before SMP bringup
-    /// or any `VmObject` / `VmDeferredDeleter` use.
-    static DEFERRED_DELETER: LazyInit<DeferredDeleterState, NoCheck> = LazyInit::uninit();
-
-    impl DeferredDeleterState {
-        /// Returns a shared reference to the initialized deferred deleter singleton.
-        ///
-        /// # Safety
-        ///
-        /// The caller must ensure that `DEFERRED_DELETER` has been initialized (i.e. this call
-        /// runs after `LK_INIT_LEVEL_EARLIEST` completes).
-        #[inline]
-        unsafe fn get() -> &'static Self {
-            // SAFETY: Per `# Safety`, `DEFERRED_DELETER` has already been initialized at
-            // `LK_INIT_LEVEL_EARLIEST` by `vm_deferred_deleter_init`.
-            unsafe { DEFERRED_DELETER.get_unchecked() }
-        }
-    }
-
-    const _: () = {
-        fn initialize_deferred_deleter(_level: init::LkInitLevel) {
-            let init = pin_init!(DeferredDeleterState {
-                lock <- KMutex::init(),
-                delete_list: DeleteList::new().into(),
-                running_delete: false.into(),
-            });
-            // SAFETY: `vm_deferred_deleter_init` is unreachable outside this anonymous const block
-            // and runs once on the boot CPU with interrupts disabled at `LK_INIT_LEVEL_EARLIEST`
-            // (after `call_constructors()` registers `rust_lock_classes` and before SMP bringup or
-            // any `VmObject` / deferred delete use), so initialization is strictly serialized
-            // against all other accesses.
-            let Ok(()) = unsafe { Pin::static_ref(&DEFERRED_DELETER).init_pin(init) };
-        }
-
-        init::lk_init_hook!(
-            vm_deferred_deleter_init,
-            initialize_deferred_deleter,
-            init::LK_INIT_LEVEL_EARLIEST
-        );
-    };
-
-    /// Helper for opting a `VmObject` into a deferred deletion strategy that allows for object
-    /// chains to be deleted without causing unbounded recursion due to dropping `RefPtr`s in
-    /// destructors.
-    ///
-    /// The layout matches `bindings::VmDeferredDeleter` (checked below), which is embedded in the
-    /// C++ `VmObject` as `deferred_deleter_` with opaque storage initialized and destroyed by Rust
-    /// via [`super::rust_vm_deferred_deleter_init`] and
-    /// [`super::rust_vm_deferred_deleter_destroy`].
-    // LINT.IfChange(VmDeferredDeleterLayout)
-    #[repr(C)]
-    pub struct VmDeferredDeleter {
-        /// Intrusive list node linking the owning `VmObject` into `DEFERRED_DELETER.delete_list`,
-        /// guarded by the singleton `DEFERRED_DELETER.lock`.
-        // Safety invariant: All reads and writes to `deferred_delete_state` (including
-        // `in_container()`) must occur while holding the singleton `DEFERRED_DELETER.lock`, except
-        // initialization (`rust_vm_deferred_deleter_init` / `VmDeferredDeleter::new`) and
-        // destruction (`rust_vm_deferred_deleter_destroy` / `VmDeferredDeleter` drop) when
-        // exclusively owned and unlinked.
-        deferred_delete_state: SinglyLinkedListNode<VmObject>,
-        /// Intrusive links point to the owning `VmObject` while queued, so it must not move
-        /// (`!Unpin` while keeping `VmDeferredDeleter` FFI-safe).
-        _pin: PhantomData<PhantomPinned>,
-    }
-    // LINT.ThenChange(//zircon/kernel/vm/include/vm/vm_object.h:VmDeferredDeleterLayout)
-
-    // Compile-time layout assertions against the C++ VmDeferredDeleter type via bindgen.
-    zr::static_assert!(size_of::<VmDeferredDeleter>() == size_of::<bindings::VmDeferredDeleter>());
-    zr::static_assert!(
-        align_of::<VmDeferredDeleter>() == align_of::<bindings::VmDeferredDeleter>()
-    );
-    zr::static_assert!(offset_of!(VmDeferredDeleter, deferred_delete_state) == 0);
-    zr::static_assert!(
-        field_size(|d: &VmDeferredDeleter| &d.deferred_delete_state)
-            == size_of::<VmDeferredDeleter>()
-    );
-    zr::static_assert!(
-        field_align(|d: &VmDeferredDeleter| &d.deferred_delete_state)
-            == align_of::<VmDeferredDeleter>()
-    );
-
-    impl VmDeferredDeleter {
-        /// Creates an unlinked [`VmDeferredDeleter`] node.
-        #[inline]
-        pub(super) const fn new() -> Self {
-            Self { deferred_delete_state: SinglyLinkedListNode::new(), _pin: PhantomData }
-        }
-
-        /// Returns true if the owning `VmObject` is currently queued in
-        /// `DEFERRED_DELETER.delete_list`.
-        ///
-        /// # Safety
-        ///
-        /// The caller must ensure `_token` witnesses ownership of the singleton
-        /// `DEFERRED_DELETER.lock` (not another `KMutex<DeferredDeleteLockClass, _>` instance).
-        ///
-        /// # Safety-usable invariant
-        ///
-        /// Because `DeferredDeleteTag` is private to `mod deferred_deleter` and used exclusively
-        /// by `DEFERRED_DELETER.delete_list`, returning `true` guarantees
-        /// `DEFERRED_DELETER.delete_list` holds a strong `RefPtr<VmObject>` to the owning VMO.
-        #[inline]
-        unsafe fn in_container_locked(
-            &self,
-            _token: &LockToken<'_, DeferredDeleteLockClass>,
-        ) -> bool {
-            self.deferred_delete_state.in_container()
-        }
-
-        /// Drops the `RefPtr` to the given `VmObject` by either placing it on the deferred delete
-        /// list for another thread already running deferred delete to drop, or dropping it itself.
-        ///
-        /// This can be used to avoid unbounded recursion when dropping chained `RefPtr`s, as found
-        /// in VMO parent refs. Acquires the deferred delete lock; must not be called with it held.
-        pub fn do_deferred_delete(vmo: RefPtr<VmObject>) {
-            // SAFETY: `vmo: RefPtr<VmObject>` points to a live, heap-allocated `VmObject` (its
-            // existence guarantees post-`LK_INIT_LEVEL_HEAP` boot phase, strictly after
-            // `LK_INIT_LEVEL_EARLIEST` initialized `DEFERRED_DELETER`).
-            let state = unsafe { DeferredDeleterState::get() };
-            ksync::lock!(let mut guard = state.lock_lock());
-            // If a parent has multiple children then it's possible for a given object to already
-            // be queued for deletion.
-            // SAFETY: `guard` holds the singleton `DEFERRED_DELETER.lock`.
-            if !unsafe { vmo.deferred_deleter.in_container_locked(guard.token()) } {
-                guard.as_mut().delete_list_mut().push_front(vmo);
-            } else {
-                core::hint::cold_path();
-                // By `in_container_locked`'s `# Safety-usable invariant`, `delete_list` holds a
-                // distinct strong `RefPtr<VmObject>` while we hold `DEFERRED_DELETER.lock`, so
-                // `vmo`'s reference count is at least 2 and `drop(vmo)` cannot destroy the VMO or
-                // re-enter `do_deferred_delete` under the lock.
-                drop(vmo);
-            }
-            if !*guard.running_delete() {
-                *guard.as_mut().running_delete_mut() = true;
-                while let Some(ptr) = guard.as_mut().delete_list_mut().pop_front() {
-                    guard.as_mut().call_unlocked(|| drop(ptr));
-                }
-                *guard.as_mut().running_delete_mut() = false;
-            }
-        }
-
-        /// Returns true if the owning `VmObject` is currently queued in
-        /// `DEFERRED_DELETER.delete_list`.
-        #[cfg(ktest)]
-        pub(super) fn in_delete_list(&self) -> bool {
-            // SAFETY: Kernel unit tests run after boot (`LK_INIT_LEVEL_EARLIEST` has completed).
-            let state = unsafe { DeferredDeleterState::get() };
-            ksync::lock!(let guard = state.lock_lock());
-            // SAFETY: `guard` holds the singleton `DEFERRED_DELETER.lock`.
-            unsafe { self.in_container_locked(guard.token()) }
-        }
-
-        /// Waits until no thread is actively draining `DEFERRED_DELETER.delete_list`.
-        #[cfg(ktest)]
-        pub(super) fn wait_for_idle() {
-            // SAFETY: Kernel unit tests run after boot (`LK_INIT_LEVEL_EARLIEST` has completed).
-            let state = unsafe { DeferredDeleterState::get() };
-            ksync::lock!(let mut guard = state.lock_lock());
-            while *guard.running_delete() {
-                guard.as_mut().call_unlocked(crate::kernel::thread::r#yield);
-            }
-        }
-
-        /// Assumes the active-deleter role (`running_delete = true`) so subsequent
-        /// `do_deferred_delete` calls enqueue without draining until the returned guard is
-        /// dropped, at which point all queued VMOs are drained cleanly.
-        #[cfg(ktest)]
-        pub(super) fn pause_draining() -> impl Drop {
-            // SAFETY: Kernel unit tests run after boot (`LK_INIT_LEVEL_EARLIEST` has completed).
-            let state = unsafe { DeferredDeleterState::get() };
-            {
-                ksync::lock!(let mut guard = state.lock_lock());
-                while *guard.running_delete() {
-                    guard.as_mut().call_unlocked(crate::kernel::thread::r#yield);
-                }
-                *guard.as_mut().running_delete_mut() = true;
-            }
-            zr::defer(move || {
-                ksync::lock!(let mut guard = state.lock_lock());
-                while let Some(ptr) = guard.as_mut().delete_list_mut().pop_front() {
-                    guard.as_mut().call_unlocked(|| drop(ptr));
-                }
-                *guard.as_mut().running_delete_mut() = false;
-            })
-        }
-    }
-}
-
-/// Initializes `*deleter` in place during `VmDeferredDeleter::VmDeferredDeleter`, leaving it
-/// initialized and unlinked from the deferred delete list.
-///
-/// # Safety
-///
-/// The caller must ensure that:
-///
-/// - `deleter` is non-null, properly aligned for `VmDeferredDeleter`, and points to a single live
-///   allocation of at least `size_of::<VmDeferredDeleter>()` bytes valid for writes to `*deleter`.
-/// - `*deleter` is uninitialized and no other thread or reference accesses it for the duration of
-///   this call.
-/// - The allocation remains pinned at its address (never moved, overwritten, repurposed, or
-///   deallocated) until [`rust_vm_deferred_deleter_destroy`] completes.
-// SAFETY: Symbol name is globally unique and matches the `extern "C"` declaration in
-// `zircon/kernel/vm/vm_object.cc`.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn rust_vm_deferred_deleter_init(deleter: *mut VmDeferredDeleter) {
-    // SAFETY: Per `# Safety`, `deleter` is non-null, aligned, and points to a single live
-    // allocation of at least `size_of::<VmDeferredDeleter>()` bytes exclusively write-valid for
-    // `*deleter`, which remains pinned until `rust_vm_deferred_deleter_destroy` completes. Leaves
-    // `*deleter` initialized and unlinked from the deferred delete list.
-    unsafe {
-        deleter.write(VmDeferredDeleter::new());
-    }
-}
-
-/// Destroys `*deleter` in place during `VmDeferredDeleter::~VmDeferredDeleter`, leaving it dropped
-/// and uninitialized.
-///
-/// # Safety
-///
-/// The caller must ensure that:
-///
-/// - `deleter` is non-null, properly aligned for `VmDeferredDeleter`, and points to a single live
-///   allocation of at least `size_of::<VmDeferredDeleter>()` bytes valid for reads and writes of
-///   `*deleter`, which was initialized by [`rust_vm_deferred_deleter_init`] and has not yet been
-///   destroyed.
-/// - `*deleter` is not linked in the deferred delete list, and the caller has exclusive teardown
-///   access to `*deleter` with no concurrent readers or writers, and does not access or destroy it
-///   again after this call returns.
-// SAFETY: Symbol name is globally unique and matches the `extern "C"` declaration in
-// `zircon/kernel/vm/vm_object.cc`.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn rust_vm_deferred_deleter_destroy(deleter: *mut VmDeferredDeleter) {
-    // SAFETY: Per `# Safety`, `deleter` is non-null, aligned, and points to a single live
-    // allocation of at least `size_of::<VmDeferredDeleter>()` bytes with an initialized,
-    // exclusively-owned, read/write-valid `VmDeferredDeleter` that is no longer linked in the
-    // deferred delete list. Drops `*deleter` in place, leaving its storage uninitialized.
-    unsafe {
-        core::ptr::drop_in_place(deleter);
-    }
-}
-
-/// Adopts the reference count carried by `vmo` and drops it via
-/// [`VmDeferredDeleter::do_deferred_delete`].
-///
-/// # Safety
-///
-/// The caller must ensure that:
-///
-/// - This call runs in blockable thread context with no spinlocks held, no active
-///   `ChainLockTransaction` on the current CPU, and without holding
-///   `VmDeferredDeleter::DeferredDeleteLock`.
-/// - `vmo` upholds [`VmObject::from_raw`]'s `# Safety` contract (when non-null, aligned for its
-///   concrete enclosing subtype, pointing to the offset-0 `VmObject` base subobject of a live,
-///   heap-allocated `VmObjectPaged` or `VmObjectPhysical` with exposed enclosing allocation
-///   provenance, transferring ownership of one already-adopted reference count).
-///
-/// # Panics
-///
-/// Panics if `vmo` is null.
-// SAFETY: Symbol name is globally unique and matches the `extern "C"` declaration in
-// `zircon/kernel/vm/vm_object.cc`.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn rust_vm_deferred_deleter_do_deferred_delete(vmo: *mut bindings::VmObject) {
-    // SAFETY: Per `# Safety`, `vmo` satisfies `VmObject::from_raw`'s `# Safety` contract,
-    // transferring ownership of one already-adopted reference count when non-null.
-    let vmo = unsafe { VmObject::from_raw(vmo) }
-        .expect("rust_vm_deferred_deleter_do_deferred_delete called with null VmObject");
-    VmDeferredDeleter::do_deferred_delete(vmo);
-}
-
 /// Kernel unit tests for `VmObject`.
 #[cfg(ktest)]
 #[unittest::suite(name = "vm_object_tests")]
 mod tests {
     use super::{
         ArchVmICacheConsistencyManager, CacheOpType, ChildType, RangeChangeOp, Resizability,
-        SnapshotType, VmDeferredDeleter, VmObject, VmObjectInterface, VmObjectInterfaceExt,
-        VmObjectPaged, VmObjectPhysical, VmObjectReadWriteOptions, bindings,
-        rust_vm_deferred_deleter_do_deferred_delete, rust_vm_object_for_each,
+        SnapshotType, VmObject, VmObjectInterface, VmObjectInterfaceExt, VmObjectPaged,
+        VmObjectPhysical, VmObjectReadWriteOptions, bindings, rust_vm_object_for_each,
         rust_vm_object_get_name, rust_vm_object_get_name_locked,
     };
     use crate::kernel::types::PAddr;
@@ -4709,8 +4501,8 @@ mod tests {
         drop(downcast);
 
         // Physical VMO: form a `RefPtr<VmObject>` from `&VmObject`, drop the original so the last
-        // reference recycles through `VmObject::recycle` -> `VmObjectPhysical::recycle` ->
-        // `free_exposed`.
+        // reference recycles through `VmObject::recycle` -> `VmObject::destroy_deferred` ->
+        // `VmObjectPhysical::destroy_deferred` -> `free_exposed`.
         let (vm_page, pa) = unwrap_ok!(pmm::alloc_page(0));
         let _page_guard = DropGuard::new(vm_page, |page| {
             // SAFETY: `page` was allocated via `alloc_page` above and declared before `physical`
@@ -4730,115 +4522,53 @@ mod tests {
         expect_true!(VmObject::downcast_paged(from_ref_phys).is_none());
     }
 
-    /// Tests non-final, duplicate, narrowed-provenance, FFI, and chained deferred deletes.
+    /// Tests non-final, narrowed-provenance, and chained deferred deletes.
     #[test]
     fn vmo_deferred_delete_test() {
         let _scanner_disable = AutoVmScannerDisable::new();
-        // Delete twice to check that a completed deferred delete leaves the deleter reusable.
         let parent = unwrap_ok!(VmObjectPaged::create(ALLOC_FLAG_ANY, 0, PAGE_SIZE));
         for _ in 0..2 {
             let child = unwrap_ok!(parent.create_child_slice(0, PAGE_SIZE, false));
             expect_eq!(parent.vmo().num_children(), 1);
             let extra = child.clone();
-            VmDeferredDeleter::do_deferred_delete(extra);
+            drop(extra);
             expect_eq!(parent.vmo().num_children(), 1);
-            VmDeferredDeleter::do_deferred_delete(child);
-            VmDeferredDeleter::wait_for_idle();
+            drop(child);
             expect_eq!(parent.vmo().num_children(), 0);
         }
 
-        // Exercise duplicate queueing (the `in_container` `else` branch) by assuming the
-        // active-deleter role cleanly and draining all queued VMOs before clearing
-        // `running_delete`.
-        {
-            let dup = VmObjectPaged::into_vm_object(unwrap_ok!(VmObjectPaged::create(
-                ALLOC_FLAG_ANY,
-                0,
-                PAGE_SIZE,
-            )));
-            let v1 = dup.clone();
-            let v2 = dup.clone();
-            let v3 = dup.clone();
-            expect_eq!(dup.ref_count().ref_count_debug(), 4);
-
-            let drain = VmDeferredDeleter::pause_draining();
-
-            // First call enqueues `dup` without draining because `running_delete` is true.
-            VmDeferredDeleter::do_deferred_delete(v1);
-            expect_true!(dup.deferred_deleter.in_delete_list());
-            expect_eq!(dup.ref_count().ref_count_debug(), 4);
-
-            // Second call sees `dup` already in `delete_list` and drops `v2` immediately.
-            VmDeferredDeleter::do_deferred_delete(v2);
-            expect_true!(dup.deferred_deleter.in_delete_list());
-            expect_eq!(dup.ref_count().ref_count_debug(), 3);
-
-            // Third call exercises the FFI trampoline hitting the same already-queued branch.
-            // SAFETY: Running in blockable test thread context with no spinlocks,
-            // `ChainLockTransaction`, or `DeferredDeleteLock` held. `VmObject::into_raw` returns
-            // a non-null pointer aligned for `VmObjectPaged` carrying full enclosing C++-heap
-            // allocation provenance and transfers ownership of `v3`'s already-adopted reference
-            // count.
-            unsafe {
-                rust_vm_deferred_deleter_do_deferred_delete(VmObject::into_raw(v3));
-            }
-            expect_true!(dup.deferred_deleter.in_delete_list());
-            expect_eq!(dup.ref_count().ref_count_debug(), 2);
-
-            // Drain pops and drops the queued ref, leaving only `dup` unlinked.
-            drop(drain);
-            expect_false!(dup.deferred_deleter.in_delete_list());
-            expect_eq!(dup.ref_count().ref_count_debug(), 1);
-        }
-
         // Drop a narrowed-provenance `RefPtr::from_ref` as the final reference to exercise
-        // enclosing allocation provenance recovery through `do_deferred_delete`.
+        // enclosing allocation provenance recovery through deferred deletion.
         let from_ref = fbl::RefPtr::from_ref(parent.vmo());
         drop(parent);
-        VmDeferredDeleter::do_deferred_delete(from_ref);
-
-        // Also drop a narrowed-provenance `RefPtr::from_ref` as the final reference through the
-        // C++ FFI trampoline `rust_vm_deferred_deleter_do_deferred_delete`.
-        let ffi_vmo = unwrap_ok!(VmObjectPaged::create(ALLOC_FLAG_ANY, 0, PAGE_SIZE));
-        let ffi_from_ref = fbl::RefPtr::from_ref(ffi_vmo.vmo());
-        drop(ffi_vmo);
-        // SAFETY: Running in blockable test thread context with no spinlocks,
-        // `ChainLockTransaction`, or `DeferredDeleteLock` held. `VmObject::into_raw` recovers
-        // full enclosing C++-heap `VmObjectPaged` allocation provenance and transfers ownership of
-        // `ffi_from_ref`'s final already-adopted reference count to
-        // `rust_vm_deferred_deleter_do_deferred_delete`.
-        unsafe {
-            rust_vm_deferred_deleter_do_deferred_delete(VmObject::into_raw(ffi_from_ref));
-        }
+        drop(from_ref);
 
         // Multi-level paged slice chain (`paged_root -> paged_child -> paged_grandchild`): keep
-        // each parent alive while deleting its descendant via `do_deferred_delete` so C++
-        // `VmObjectPaged::RehomeChildrenOnDestroy` upgrades `parent_` and re-enters C++
-        // `VmDeferredDeleter::DoDeferredDelete` while `running_delete` is true.
+        // each parent alive while dropping its descendant so C++
+        // `VmObjectPaged::RehomeChildrenOnDestroy` upgrades `parent_` and drops `maybe_parent`
+        // inside the active deferred-delete scope.
         {
             let paged_root = unwrap_ok!(VmObjectPaged::create(ALLOC_FLAG_ANY, 0, PAGE_SIZE));
             let paged_child = unwrap_ok!(paged_root.create_child_slice(0, PAGE_SIZE, false));
             let paged_grandchild = unwrap_ok!(paged_child.create_child_slice(0, PAGE_SIZE, false));
             expect_eq!(paged_root.vmo().num_children(), 1);
             expect_eq!(paged_child.num_children(), 1);
-            VmDeferredDeleter::do_deferred_delete(paged_grandchild);
-            VmDeferredDeleter::wait_for_idle();
+            drop(paged_grandchild);
             expect_eq!(paged_child.num_children(), 0);
-            VmDeferredDeleter::do_deferred_delete(paged_child);
-            VmDeferredDeleter::wait_for_idle();
+            drop(paged_child);
             expect_eq!(paged_root.vmo().num_children(), 0);
-            VmDeferredDeleter::do_deferred_delete(VmObjectPaged::into_vm_object(paged_root));
+            drop(paged_root);
         }
 
         // Cascading final deletion of a multi-level physical slice chain
         // (`root -> child -> grandchild`), where each physical slice holds a strong `RefPtr` to
-        // its parent and exercises `VmObjectPhysical::recycle` ->
-        // `VmDeferredDeleter::do_deferred_delete`.
+        // its parent and exercises `VmObjectPhysical::destroy_deferred` dropping `parent_ptr`
+        // inside the active deferred-delete scope.
         let (vm_page, pa) = unwrap_ok!(pmm::alloc_page(0));
         let _page_guard = DropGuard::new(vm_page, |page| {
             // SAFETY: `page` was allocated via `alloc_page` above, declared before the VMOs, and
-            // `wait_for_idle` below guarantees all queued physical slices have been destroyed
-            // before freeing.
+            // dropping `grandchild` below runs the missing-scope synchronous drain before
+            // `_page_guard` drops.
             unsafe { pmm::free_page(page) };
         });
         let root = unwrap_ok!(VmObjectPhysical::create(pa, PAGE_SIZE_USIZE));
@@ -4850,8 +4580,7 @@ mod tests {
         expect_eq!(child.ref_count().ref_count_debug(), 2);
         drop(root);
         drop(child);
-        VmDeferredDeleter::do_deferred_delete(grandchild);
-        VmDeferredDeleter::wait_for_idle();
+        drop(grandchild);
     }
 
     /// Tests that `read_user` respects `TRIM_LENGTH` when straddling the end of a VMO.
@@ -4869,8 +4598,10 @@ mod tests {
         let size = PAGE_SIZE_USIZE;
         let expected_trimmed = (PAGE_SIZE - offset) as usize;
 
-        // SAFETY: Unittest runs in blockable thread context with interrupts enabled, no locks
-        // held, and `user_memory` attaches an initialized, non-unified `Type::User` `VmAspace`.
+        // SAFETY: Unittest runs on an initialized `THREAD_RUNNING` thread in blockable context
+        // with interrupts enabled, no locks or `ChainLockTransaction` held, no aliasing Rust
+        // references to any `DeferredDeleteScope`, and `user_memory` attaches an initialized,
+        // non-unified `Type::User` `VmAspace`.
         let (res, actual) = unsafe {
             vmo.read_user(
                 user_memory.user_out::<u8>(),
@@ -5708,8 +5439,9 @@ mod tests {
         drop(handle);
         expect_false!(parent.is_child_observer_valid());
 
-        // Physical VMO: dropping the last slice through `VmObjectPhysical::recycle` must also
-        // invoke `remove_child` and re-assert `ZX_VMO_ZERO_CHILDREN` on the parent dispatcher.
+        // Physical VMO: dropping the last slice through `VmObject::recycle` ->
+        // `VmObjectPhysical::destroy_deferred` must also invoke `remove_child` and re-assert
+        // `ZX_VMO_ZERO_CHILDREN` on the parent dispatcher.
         let phys_parent = VmObjectPhysical::into_vm_object(unwrap_ok!(VmObjectPhysical::create(
             PAddr(4 * PAGE_SIZE_USIZE),
             2 * PAGE_SIZE_USIZE,
@@ -5747,8 +5479,9 @@ mod tests {
         expect_eq!(phys_parent.num_children(), 1);
         expect_eq!(phys_handle.dispatcher().poll_signals() & ZX_VMO_ZERO_CHILDREN, 0);
 
-        // Dropping the final slice recycles it via `VmObjectPhysical::recycle` -> `remove_child`
-        // and re-asserts `ZX_VMO_ZERO_CHILDREN`.
+        // Dropping the final slice recycles it via `VmObject::recycle` ->
+        // `VmObjectPhysical::destroy_deferred` -> `remove_child` and re-asserts
+        // `ZX_VMO_ZERO_CHILDREN`.
         drop(phys_slice2);
         expect_eq!(phys_parent.num_children(), 0);
         expect_eq!(
@@ -5926,7 +5659,10 @@ mod tests {
 
         // Map the shared zero page into `m3` via a read-only soft fault, then verify
         // `UnmapZeroPage` unmaps it and `DebugUnpin` runs cleanly.
-        // SAFETY: No locks are held, and `user` is an unused user aspace.
+        // SAFETY: `user` is an unused user aspace, and this kernel unittest runs on an initialized
+        // `Thread` in blockable thread context (`!blocking_disallowed()`) with interrupts enabled,
+        // no locks or `ChainLockTransaction` held, and no aliasing references to any installed
+        // `DeferredDeleteScope`.
         expect_ok!(unsafe { user.soft_fault(m3.base, pf_flag::USER) });
         expect_ok!(user.arch_aspace().query(m3.base).map(|_| ()));
         {

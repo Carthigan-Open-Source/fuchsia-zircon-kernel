@@ -724,7 +724,9 @@ unsafe fn dispatch_fatal_user_page_fault(
 ///   `X86_PFR_RUN_FAULT_HANDLER_BIT` set, the current thread is constructed and in `THREAD_RUNNING`
 ///   state (with an attached user `VmAspace` for user-accessible `cr2`) in a context where blocking
 ///   is permitted once interrupts are enabled, with no spinlocks, thread lock, dispatcher locks,
-///   lockdep-tracked locks, conflicting VM locks, or active `ChainLockTransaction` held.
+///   lockdep-tracked locks, untracked locks conflicting with fault resolution or queued
+///   deferred-deletion object destructors, conflicting VM locks, or active `ChainLockTransaction`
+///   held, and no aliasing Rust references to any already-installed `DeferredDeleteScope`.
 unsafe fn x86_pfe_handler(frame: *mut Iframe, cr2: u64) -> Result<(), Status> {
     // Handle a page fault exception.
     // SAFETY: `frame` is non-null and points to a valid, initialized `Iframe`.
@@ -819,8 +821,10 @@ unsafe fn x86_pfe_handler(frame: *mut Iframe, cr2: u64) -> Result<(), Status> {
     // Call the high level page fault handler.
     // SAFETY: By `# Safety` and the state transitions above, the current CPU has a running
     // `Thread` (with an attached user `VmAspace` for user addresses), interrupts are enabled,
-    // blocking is permitted, and no spinlocks, lockdep-tracked locks, conflicting VM locks, or
-    // active `ChainLockTransaction` are held.
+    // blocking is permitted, no spinlocks, lockdep-tracked locks, untracked locks conflicting with
+    // fault resolution or queued deferred-deletion object destructors, conflicting VM locks, or
+    // active `ChainLockTransaction` are held, and any already-installed `DeferredDeleteScope` has
+    // no aliasing Rust references.
     let Err(pf_err) = (unsafe { crate::vm::page_fault_handler(va, flags) }) else {
         return Ok(());
     };
@@ -1042,9 +1046,11 @@ unsafe fn handle_exception_types(frame: *mut Iframe, vector: u64) {
 ///   `X86_PFR_RUN_FAULT_HANDLER_BIT` set, or occurs with preemption/rescheduling enabled on exit,
 ///   the current thread is in `THREAD_RUNNING` state (with an attached user `VmAspace` for user
 ///   page-fault addresses) in a context where blocking/rescheduling is permitted (with no
-///   `PreemptDisabledToken` live across blocking user/user-copy faults) and no spinlocks, thread
-///   lock, dispatcher locks, lockdep-tracked locks, conflicting VM locks, or active
-///   `ChainLockTransaction` are held once interrupts are re-enabled or pending signals run.
+///   `PreemptDisabledToken` live across blocking user/user-copy faults), no spinlocks, thread
+///   lock, dispatcher locks, lockdep-tracked locks, untracked locks conflicting with fault
+///   resolution or queued deferred-deletion object destructors, conflicting VM locks, or active
+///   `ChainLockTransaction` are held once interrupts are re-enabled or pending signals run, and
+///   any already-installed `DeferredDeleteScope` has no aliasing Rust references.
 #[inline(always)]
 pub(super) unsafe fn exception_handler(frame: *mut Iframe) {
     // SAFETY: `frame` is non-null and points to a valid, initialized `Iframe`.
@@ -1174,8 +1180,7 @@ pub(super) unsafe fn iframe_process_pending_signals(iframe: *mut Iframe) {
 ///     kernel stack, `[frame, min(frame + 256, stack_top))` is mapped with no conflicting active
 ///     `&mut` borrows.
 ///   - If `(*context.frame).cs != CODE_64_SELECTOR` (any non-kernel / user-space code segment),
-///     the calling thread is in a context where `arch_copy_from_user` (blocking) is permitted, with
-///     no spinlocks or lockdep-tracked locks held.
+///     all non-buffer preconditions of [`arch_copy_from_user`] hold on the calling thread.
 #[cold]
 #[inline(never)]
 pub unsafe fn arch_dump_exception_context(context: &ArchExceptionContext) {
@@ -1204,7 +1209,8 @@ pub unsafe fn arch_dump_exception_context(context: &ArchExceptionContext) {
     if cs != u64::from(CODE_64_SELECTOR) && vm::is_user_accessible(user_sp as usize) {
         let mut buf = core::mem::MaybeUninit::<[u8; 256]>::uninit();
         // SAFETY: `buf` is a 256-byte stack buffer, `user_sp` is passed with exposed provenance,
-        // and by `# Safety` blocking is permitted with no spinlocks or lockdep locks held.
+        // and this function's `# Safety` contract upholds all non-buffer preconditions of
+        // `arch_copy_from_user` when `cs != CODE_64_SELECTOR`.
         let res = unsafe {
             arch_copy_from_user(
                 buf.as_mut_ptr().cast::<c_void>(),

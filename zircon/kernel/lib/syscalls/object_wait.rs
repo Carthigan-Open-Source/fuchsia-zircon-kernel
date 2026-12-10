@@ -5,6 +5,7 @@
 // https://opensource.org/licenses/MIT
 
 use crate::kernel::deadline::Deadline;
+use crate::kernel::deferred_deleter::drain_current;
 use crate::kernel::event::Event;
 use crate::kernel::thread::Interruptible;
 use crate::object::{
@@ -171,6 +172,18 @@ pub fn sys_object_wait_many(
         }
         return Err(err);
     }
+
+    // Drain any `VmObject` queued during a non-waiting page fault in `copy_slice_from_user` above
+    // so its destructor (and side effects such as `ZX_VMO_ZERO_CHILDREN` or page reclamation) is
+    // not held back for the duration of `event.wait`.
+    lockdep::assert_no_locks_held();
+    // SAFETY: Syscalls execute in blockable user thread context (`!blocking_disallowed()`) with
+    // interrupts enabled and no aliasing Rust references to `do_syscall`'s installed
+    // `DeferredDeleteScope`. `handle_table.read_lock()` has been released,
+    // `lockdep::assert_no_locks_held()` above checks no lockdep-tracked locks are held (when
+    // lockdep is enabled), and `sys_object_wait_many` holds no spinlocks, `ChainLockTransaction`,
+    // or untracked locks.
+    unsafe { drain_current() };
 
     // Event::Wait() will return ZX_OK if already signaled,
     // even if deadline has passed. It will return ZX_ERR_TIMED_OUT

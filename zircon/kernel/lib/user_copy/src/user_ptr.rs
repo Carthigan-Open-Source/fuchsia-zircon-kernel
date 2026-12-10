@@ -75,7 +75,11 @@ impl<T> UserInPtr<T> {
     where
         T: FromBytes,
     {
-        // SAFETY: `dst.as_mut_ptr()` points to `size_of::<T>()` bytes of valid kernel memory.  If
+        // SAFETY: `dst.as_mut_ptr()` points to `size_of::<T>()` bytes of valid kernel memory, and
+        // `UserInPtr` copies execute in blockable thread context with an attached user `VmAspace`,
+        // interrupts enabled, no spinlocks, `ChainLockTransaction`, lockdep-tracked locks, or
+        // conflicting untracked locks held, and no aliasing Rust references to any installed
+        // `DeferredDeleteScope` (safe Rust cannot form references to a `DeferredDeleteScope`). If
         // `arch_copy_from_user` succeeds, `dst` is fully initialized with bytes from user memory.
         // Since `T: FromBytes`, any bit pattern of size `size_of::<T>()` is a valid representation
         // of `T`, making `assume_init_mut()` safe to call.
@@ -140,10 +144,14 @@ impl<T> UserInPtr<T> {
         T: FromBytes,
     {
         let len_bytes = core::mem::size_of_val(dst);
-        // SAFETY: `dst.as_mut_ptr()` points to `len_bytes` of valid kernel memory buffer space.
-        // Upon successful return, all elements in `dst` are initialized with bytes from user
-        // memory. Since `T: FromBytes`, converting the raw pointer to a mutable slice of `T` with
-        // length `dst.len()` is safe.
+        // SAFETY: `dst.as_mut_ptr()` points to `len_bytes` of valid kernel memory buffer space,
+        // and `UserInPtr` copies execute in blockable thread context with an attached user
+        // `VmAspace`, interrupts enabled, no spinlocks, `ChainLockTransaction`, lockdep-tracked
+        // locks, or conflicting untracked locks held, and no aliasing Rust references to any
+        // installed `DeferredDeleteScope` (safe Rust cannot form references to a
+        // `DeferredDeleteScope`). Upon successful return, all elements in `dst` are initialized
+        // with bytes from user memory. Since `T: FromBytes`, converting the raw pointer to a
+        // mutable slice of `T` with length `dst.len()` is safe.
         unsafe {
             arch_copy_from_user(
                 dst.as_mut_ptr() as *mut core::ffi::c_void,
@@ -278,7 +286,12 @@ impl<T> UserOutPtr<T> {
         T: IntoBytes + Immutable,
     {
         let src_bytes = src.as_bytes();
-        // SAFETY: `src_bytes.as_ptr()` points to `src_bytes.len()` bytes of valid kernel memory.
+        // SAFETY: `src_bytes.as_ptr()` points to `src_bytes.len()` bytes of valid kernel memory,
+        // and `UserOutPtr` copies execute in blockable thread context with an attached user
+        // `VmAspace`, interrupts enabled, no spinlocks, `ChainLockTransaction`, lockdep-tracked
+        // locks, or conflicting untracked locks held, and no aliasing Rust references to any
+        // installed `DeferredDeleteScope` (safe Rust cannot form references to a
+        // `DeferredDeleteScope`).
         unsafe {
             arch_copy_to_user(
                 self.ptr as *mut core::ffi::c_void,
@@ -327,7 +340,11 @@ impl<T> UserOutPtr<T> {
     {
         let src_bytes = src.as_bytes();
         // SAFETY: `src_bytes.as_ptr()` points to `src_bytes.len()` bytes of valid kernel memory
-        // slice.
+        // slice, and `UserOutPtr` copies execute in blockable thread context with an attached user
+        // `VmAspace`, interrupts enabled, no spinlocks, `ChainLockTransaction`, lockdep-tracked
+        // locks, or conflicting untracked locks held, and no aliasing Rust references to any
+        // installed `DeferredDeleteScope` (safe Rust cannot form references to a
+        // `DeferredDeleteScope`).
         unsafe {
             arch_copy_to_user(
                 self.ptr as *mut core::ffi::c_void,

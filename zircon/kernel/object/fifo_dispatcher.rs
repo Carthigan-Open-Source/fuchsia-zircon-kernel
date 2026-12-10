@@ -199,7 +199,10 @@ impl FifoDispatcher {
                 Err(UserCopyCaptureFaultsError { fault_info: Some(fault), .. }) => {
                     // If we have a fault the original status is irrelevant and we replace it with
                     // the result of the fault.
-                    // SAFETY: Called in user thread context after dropping the FIFO lock.
+                    // SAFETY: Called in blockable user thread context (`!blocking_disallowed()`)
+                    // with interrupts enabled after dropping the FIFO lock, with no locks or
+                    // `ChainLockTransaction` held and no aliasing Rust references to the active
+                    // `DeferredDeleteScope`.
                     if unsafe { soft_fault(fault.pf_va, fault.pf_flags) }.is_err() {
                         // Regardless of why the copy or fault failed it means the underlying
                         // pointer is somehow bad, which we report to the user as an invalid
@@ -335,7 +338,10 @@ impl FifoDispatcher {
                 Err(UserCopyCaptureFaultsError { fault_info: Some(fault), .. }) => {
                     // If we have a fault the original status is irrelevant and we replace it with
                     // the result of the fault.
-                    // SAFETY: Called in user thread context after dropping the FIFO lock.
+                    // SAFETY: Called in blockable user thread context (`!blocking_disallowed()`)
+                    // with interrupts enabled after dropping the FIFO lock, with no locks or
+                    // `ChainLockTransaction` held and no aliasing Rust references to the active
+                    // `DeferredDeleteScope`.
                     if unsafe { soft_fault(fault.pf_va, fault.pf_flags) }.is_err() {
                         // Regardless of why the copy or fault failed it means the underlying
                         // pointer is somehow bad, which we report to the user as an invalid

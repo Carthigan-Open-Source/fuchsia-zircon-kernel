@@ -626,16 +626,22 @@ unsafe fn current_fault(
 /// # Safety
 ///
 /// * Must be called from thread context (`current_get()` non-null, initialized, and in
-///   `THREAD_RUNNING`) with interrupts enabled (`!ints_disabled()`), blocking permitted
-///   (`!blocking_disallowed()`), and no spinlocks or active `ChainLockTransaction` held.
+///   `THREAD_RUNNING`) with interrupts enabled (`!ints_disabled()`, once the scheduler is active on
+///   the calling CPU), blocking permitted (`!blocking_disallowed()`), and no spinlocks or active
+///   `ChainLockTransaction` held.
 /// * If `va` is not a kernel address (`!is_kernel_address(va)`), the current thread must either be
 ///   a user thread or a kernel thread with an attached initialized, non-unified `Type::User`
 ///   `VmAspace` (calling this on a pure kernel thread with no `aspace` for a non-kernel address is
 ///   undefined behavior).
 /// * Unless `flags` contains [`fault::flag::ACCESS`](crate::vm::fault::flag::ACCESS), may block on
-///   page requests and must be called without locks held. An access fault only updates the
-///   accessed flag (see [`VmAspace::accessed_fault`]) and never blocks on page requests, so it
-///   only requires that no locks that conflict with `ArchVmAspace`'s internal lock are held.
+///   page requests and drain any installed
+///   [`DeferredDeleteScope`](crate::kernel::deferred_deleter::DeferredDeleteScope): must be called
+///   without lockdep-tracked locks or untracked locks conflicting with fault resolution or queued
+///   deferred-deletion object destructors (no `VmObject` lock, spinlock, `ChainLockTransaction`, or
+///   conflicting lock), and any installed `DeferredDeleteScope` on the calling thread must have no
+///   aliasing Rust references. An access fault only updates the accessed flag (see
+///   [`VmAspace::accessed_fault`]) and never blocks on page requests or drains deferred deletions,
+///   so it only requires that no locks conflicting with `ArchVmAspace`'s internal lock are held.
 #[inline]
 pub unsafe fn page_fault(va: usize, flags: u32) -> Result<(), Status> {
     let resolve = |aspace: &VmAspace| {
@@ -643,12 +649,14 @@ pub unsafe fn page_fault(va: usize, flags: u32) -> Result<(), Status> {
         // initialized, non-unified `Type::User` `VmAspace` (`aspace_at(va)` / `restricted_aspace`
         // for user threads, or the caller's attached initialized, non-unified `Type::User`
         // `VmAspace` for kernel threads). The caller upholds the thread-state, interrupt,
-        // blocking, and locking preconditions of `VmAspace::page_fault`.
+        // blocking, locking (including queued deferred-deletion destructor locks on non-`ACCESS`
+        // faults), and unaliased-`DeferredDeleteScope` preconditions of `VmAspace::page_fault`.
         unsafe { aspace.page_fault(va, flags) }
     };
     // SAFETY: Discharged by the caller: called from thread context on a valid running `Thread`,
     // with an attached initialized, non-unified `Type::User` `VmAspace` if a kernel thread faults
-    // on a non-kernel address, and satisfying `resolve`'s locking/blocking preconditions.
+    // on a non-kernel address, and satisfying `resolve`'s locking, blocking, and
+    // `DeferredDeleteScope` preconditions.
     unsafe { current_fault(va, resolve) }
 }
 
@@ -659,17 +667,37 @@ pub unsafe fn page_fault(va: usize, flags: u32) -> Result<(), Status> {
 ///
 /// # Safety
 ///
-/// * Must be called from thread context (`current_get()` non-null and initialized).
+/// * Must be called from thread context (`current_get()` non-null, initialized, and in
+///   `THREAD_RUNNING`) with interrupts enabled (`!ints_disabled()`, once the scheduler is active on
+///   the calling CPU), blocking permitted (`!blocking_disallowed()`), and no spinlocks or active
+///   `ChainLockTransaction` held.
 /// * If `va` is not a kernel address (`!is_kernel_address(va)`), the current thread must either be
 ///   a user thread or a kernel thread with an attached initialized, non-unified `Type::User`
 ///   `VmAspace` (calling this on a pure kernel thread with no `aspace` for a non-kernel address is
 ///   undefined behavior).
-/// * May block on page requests and must be called without locks held.
+/// * Must be called without locks held (no `VmObject` lock, spinlock, `ChainLockTransaction`,
+///   lockdep-tracked lock, or lock conflicting with fault resolution or queued deferred-deletion
+///   object destructors), even if `flags` contains
+///   [`fault::flag::ACCESS`](crate::vm::fault::flag::ACCESS). Unless `flags` contains `ACCESS`,
+///   may block on page requests and drain any installed
+///   [`DeferredDeleteScope`](crate::kernel::deferred_deleter::DeferredDeleteScope), so any
+///   installed `DeferredDeleteScope` on the calling thread must have no aliasing Rust references.
 #[cold]
 pub unsafe fn soft_fault(va: usize, flags: u32) -> Result<(), Status> {
     lockdep::assert_no_locks_held();
-    // SAFETY: Upheld by the caller.
-    unsafe { current_fault(va, |aspace| aspace.soft_fault(va, flags)) }
+    let resolve = |aspace: &VmAspace| {
+        // SAFETY: `current_fault` returns early on kernel addresses and selects a live,
+        // initialized, non-unified `Type::User` `VmAspace`. The caller upholds the thread-state,
+        // interrupt, blocking, locking (including queued deferred-deletion destructor locks on
+        // non-`ACCESS` faults), and unaliased-`DeferredDeleteScope` preconditions of
+        // `VmAspace::soft_fault`.
+        unsafe { aspace.soft_fault(va, flags) }
+    };
+    // SAFETY: Discharged by the caller: called from thread context on a valid running `Thread`,
+    // with an attached initialized, non-unified `Type::User` `VmAspace` if a kernel thread faults
+    // on a non-kernel address, and satisfying `resolve`'s locking, blocking, and
+    // `DeferredDeleteScope` preconditions.
+    unsafe { current_fault(va, resolve) }
 }
 
 /// Handles a soft fault in `[va, va + len)` on the address space containing `va` for the current
@@ -680,19 +708,37 @@ pub unsafe fn soft_fault(va: usize, flags: u32) -> Result<(), Status> {
 ///
 /// # Safety
 ///
-/// * Must be called from thread context (`current_get()` non-null and initialized).
+/// * Must be called from thread context (`current_get()` non-null, initialized, and in
+///   `THREAD_RUNNING`) with interrupts enabled (`!ints_disabled()`, once the scheduler is active on
+///   the calling CPU), blocking permitted (`!blocking_disallowed()`), and no spinlocks or active
+///   `ChainLockTransaction` held.
 /// * If `va` is not a kernel address (`!is_kernel_address(va)`), the current thread must either be
 ///   a user thread or a kernel thread with an attached initialized, non-unified `Type::User`
 ///   `VmAspace` (calling this on a pure kernel thread with no `aspace` for a non-kernel address is
 ///   undefined behavior).
-/// * Interrupts must be enabled and blocking must be permitted; may block on page requests and
-///   must not be called with locks held other than an untracked outer mutex disjoint from VM fault
-///   and page-request locks.
+/// * Must not be called with locks held other than an untracked outer mutex disjoint from VM
+///   fault, page-request, and queued deferred-deletion object destructor locks (no `VmObject`
+///   lock, spinlock, `ChainLockTransaction`, lockdep-tracked lock, or conflicting lock), even if
+///   `flags` contains [`fault::flag::ACCESS`](crate::vm::fault::flag::ACCESS). Unless `flags`
+///   contains `ACCESS`, may block on page requests and drain any installed
+///   [`DeferredDeleteScope`](crate::kernel::deferred_deleter::DeferredDeleteScope), so any
+///   installed `DeferredDeleteScope` on the calling thread must have no aliasing Rust references.
 #[inline]
 pub unsafe fn soft_fault_in_range(va: usize, flags: u32, len: usize) -> Result<(), Status> {
     lockdep::assert_no_locks_held();
-    // SAFETY: Upheld by the caller.
-    unsafe { current_fault(va, |aspace| aspace.soft_fault_in_range(va, flags, len)) }
+    let resolve = |aspace: &VmAspace| {
+        // SAFETY: `current_fault` returns early on kernel addresses and selects a live,
+        // initialized, non-unified `Type::User` `VmAspace`. The caller upholds the thread-state,
+        // interrupt, blocking, locking (including queued deferred-deletion destructor locks on
+        // non-`ACCESS` faults), and unaliased-`DeferredDeleteScope` preconditions of
+        // `VmAspace::soft_fault_in_range`.
+        unsafe { aspace.soft_fault_in_range(va, flags, len) }
+    };
+    // SAFETY: Discharged by the caller: called from thread context on a valid running `Thread`,
+    // with an attached initialized, non-unified `Type::User` `VmAspace` if a kernel thread faults
+    // on a non-kernel address, and satisfying `resolve`'s locking, blocking, and
+    // `DeferredDeleteScope` preconditions.
+    unsafe { current_fault(va, resolve) }
 }
 
 /// Handles an accessed fault on the address space containing `va` for the current thread.

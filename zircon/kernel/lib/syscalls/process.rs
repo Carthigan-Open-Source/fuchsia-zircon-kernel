@@ -260,8 +260,10 @@ pub fn sys_process_read_memory(
     let buffer_size =
         core::cmp::min(buffer_size, vm_mapping.size() - (vaddr - vm_mapping.base().0));
 
-    // SAFETY: Syscall entry runs on an active user thread with interrupts enabled, blocking
-    // permitted, and no locks held.
+    // SAFETY: Syscall entry runs in blockable thread context (`!ints_disabled()`,
+    // `!blocking_disallowed()`) on an initialized `THREAD_RUNNING` user `Thread`, with no locks,
+    // spinlocks, or `ChainLockTransaction`s held and no aliasing Rust references to the syscall's
+    // installed root `DeferredDeleteScope`.
     let (res, out_actual) = unsafe {
         vmo.read_user(buffer, offset, buffer_size, VmObjectReadWriteOptions::TRIM_LENGTH)
     };
@@ -325,8 +327,10 @@ pub fn sys_process_write_memory(
     let buffer_size =
         core::cmp::min(buffer_size, vm_mapping.size() - (vaddr - vm_mapping.base().0));
 
-    // SAFETY: Syscall entry runs on an active user thread with interrupts enabled, blocking
-    // permitted, and no locks held.
+    // SAFETY: Syscall entry runs in blockable thread context (`!ints_disabled()`,
+    // `!blocking_disallowed()`) on an initialized `THREAD_RUNNING` user `Thread`, with no locks,
+    // spinlocks, or `ChainLockTransaction`s held and no aliasing Rust references to the syscall's
+    // installed root `DeferredDeleteScope`.
     let (res, out_actual) = unsafe {
         vmo.write_user(buffer, offset, buffer_size, VmObjectReadWriteOptions::TRIM_LENGTH)
     };

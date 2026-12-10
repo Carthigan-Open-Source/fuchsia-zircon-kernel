@@ -9,6 +9,8 @@
 
 #include <stddef.h>
 
+#include <fbl/recycler.h>
+#include <ktl/type_traits.h>
 #include <vm/vm_object.h>
 #include <vm/vm_object_paged.h>
 
@@ -33,6 +35,7 @@ struct VmObjectPagedLayout {
   // without tail-padding reuse.
   static constexpr size_t kVmoSize = sizeof(VmObject);
   static constexpr size_t kVmoAlign = alignof(VmObject);
+  static_assert(ktl::is_empty_v<fbl::Recyclable<VmObjectPaged>>);
   static_assert(offsetof(VmObject, contained_nodes_) == 0);
   static_assert(offsetof(VmObjectPaged, contained_nodes_) == 0,
                 "VmObject base subobject must be at offset 0 of VmObjectPaged");

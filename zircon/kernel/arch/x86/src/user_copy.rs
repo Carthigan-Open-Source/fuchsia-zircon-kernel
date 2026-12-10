@@ -92,7 +92,12 @@ fn can_access(base: *const c_void, len: usize) -> bool {
 /// `x86_percpu` with a valid `current_thread`, and that the kernel-side buffer (`dst` for
 /// `CopyDirection::FromUser`, `src` for `CopyDirection::ToUser`) is valid for writes or reads of
 /// `len` initialized bytes without concurrent conflicting accesses. When
-/// `FAULT_RETURN_MASK == X86_USER_COPY_DO_FAULTS`, blocking must be allowed with no spinlocks held.
+/// `FAULT_RETURN_MASK == X86_USER_COPY_DO_FAULTS`, the caller must also uphold the non-`ACCESS`
+/// preconditions of [`crate::vm::page_fault_handler`] for a user address (interrupts enabled,
+/// blocking permitted, no spinlocks, active `ChainLockTransaction`, lockdep-tracked locks, or
+/// untracked locks conflicting with fault resolution or queued deferred-deletion object
+/// destructors held, and no aliasing Rust references to any already-installed
+/// `DeferredDeleteScope`).
 #[inline(always)]
 unsafe fn copy_to_from_user<const FAULT_RETURN_MASK: u64>(
     dst: *mut c_void,
@@ -152,8 +157,10 @@ unsafe fn copy_to_from_user<const FAULT_RETURN_MASK: u64>(
     // - `_x86_copy_to_or_from_user`: The user range was validated by `can_access` (serialized by
     //   `lfence`), the caller guarantees the kernel buffer is valid for reads/writes of `len`
     //   bytes, and `fault_return` points to the current thread's `page_fault_resume` field.
-    //   The `const { assert!(...) }` block guarantees `FAULT_RETURN_MASK` is valid, and SMAP `AC`
-    //   is clear on entry.
+    //   The `const { assert!(...) }` block guarantees `FAULT_RETURN_MASK` is valid, SMAP `AC` is
+    //   clear on entry, and when `FAULT_RETURN_MASK == X86_USER_COPY_DO_FAULTS`, the caller
+    //   discharges the non-`ACCESS` `crate::vm::page_fault_handler` preconditions for any user
+    //   page fault.
     let ret = unsafe {
         let arch = thread_arch(thread);
         _x86_copy_to_or_from_user(
@@ -197,9 +204,13 @@ unsafe fn copy_to_from_user<const FAULT_RETURN_MASK: u64>(
 /// # Safety
 ///
 /// The caller must ensure that `%gs.base` is initialized and points to the current CPU's
-/// `x86_percpu` with a valid `current_thread`, blocking is allowed, no spinlocks are held,
-/// and `dst` is valid for writes of `len` bytes in kernel memory without concurrent
-/// conflicting accesses.
+/// `x86_percpu` with a valid `current_thread`, `dst` is valid for writes of `len` bytes in kernel
+/// memory without concurrent conflicting accesses, and the non-`ACCESS` preconditions of
+/// [`crate::vm::page_fault_handler`] hold for a user address (running user thread or kernel thread
+/// with an attached initialized, non-unified `Type::User` `VmAspace`, interrupts enabled, blocking
+/// permitted, no spinlocks, active `ChainLockTransaction`, lockdep-tracked locks, or untracked
+/// locks conflicting with fault resolution or queued deferred-deletion object destructors held,
+/// and no aliasing Rust references to any already-installed `DeferredDeleteScope`).
 #[inline]
 pub unsafe fn arch_copy_from_user(
     dst: *mut c_void,
@@ -217,8 +228,9 @@ pub unsafe fn arch_copy_from_user(
     // The DO_FAULTS version of the copy routine will never return fault information, so it's
     // safe to discard the `fault_info` by mapping the error back to its `status`.
     // SAFETY: The caller guarantees `%gs.base` is initialized with a valid `current_thread`,
-    // the kernel-side buffer `dst` is valid for writes of `len` initialized bytes without
-    // concurrent conflicting accesses, and blocking is allowed with no spinlocks held.
+    // the kernel-side buffer `dst` is valid for writes of `len` bytes without concurrent
+    // conflicting accesses, and the non-`ACCESS` `crate::vm::page_fault_handler` preconditions
+    // hold for a user address.
     unsafe {
         copy_to_from_user::<X86_USER_COPY_DO_FAULTS>(dst, src, len, CopyDirection::FromUser)
             .map_err(|e| e.status)
@@ -248,8 +260,9 @@ pub unsafe fn arch_copy_from_user_capture_faults(
             || context == crate::arch_rs::CopyContext::BlockingNotAllowed
     );
     // SAFETY: The caller guarantees `%gs.base` is initialized with a valid `current_thread`,
-    // and the kernel-side buffer `dst` is valid for writes of `len` initialized bytes without
-    // concurrent conflicting accesses.
+    // and the kernel-side buffer `dst` is valid for writes of `len` bytes without concurrent
+    // conflicting accesses; `X86_USER_COPY_CAPTURE_FAULTS` captures faults without running
+    // `page_fault_handler`.
     unsafe {
         copy_to_from_user::<X86_USER_COPY_CAPTURE_FAULTS>(dst, src, len, CopyDirection::FromUser)
     }
@@ -267,9 +280,14 @@ pub unsafe fn arch_copy_from_user_capture_faults(
 /// # Safety
 ///
 /// The caller must ensure that `%gs.base` is initialized and points to the current CPU's
-/// `x86_percpu` with a valid `current_thread`, blocking is allowed, no spinlocks are held,
-/// and `src` is valid for reads of `len` initialized bytes in kernel memory
-/// without concurrent conflicting mutations.
+/// `x86_percpu` with a valid `current_thread`, `src` is valid for reads of `len` initialized bytes
+/// in kernel memory without concurrent conflicting mutations, and the non-`ACCESS` preconditions
+/// of [`crate::vm::page_fault_handler`] hold for a user address (running user thread or kernel
+/// thread with an attached initialized, non-unified `Type::User` `VmAspace`, interrupts enabled,
+/// blocking permitted, no spinlocks, active `ChainLockTransaction`, lockdep-tracked locks, or
+/// untracked locks conflicting with fault resolution or queued deferred-deletion object
+/// destructors held, and no aliasing Rust references to any already-installed
+/// `DeferredDeleteScope`).
 #[inline]
 pub unsafe fn arch_copy_to_user(
     dst: *mut c_void,
@@ -283,7 +301,8 @@ pub unsafe fn arch_copy_to_user(
 
     // SAFETY: The caller guarantees `%gs.base` is initialized with a valid `current_thread`,
     // the kernel-side buffer `src` is valid for reads of `len` initialized bytes without
-    // concurrent conflicting accesses, and blocking is allowed with no spinlocks held.
+    // concurrent conflicting accesses, and the non-`ACCESS` `crate::vm::page_fault_handler`
+    // preconditions hold for a user address.
     unsafe {
         copy_to_from_user::<X86_USER_COPY_DO_FAULTS>(dst, src, len, CopyDirection::ToUser)
             .map_err(|e| e.status)
@@ -314,7 +333,8 @@ pub unsafe fn arch_copy_to_user_capture_faults(
     );
     // SAFETY: The caller guarantees `%gs.base` is initialized with a valid `current_thread`,
     // and the kernel-side buffer `src` is valid for reads of `len` initialized bytes without
-    // concurrent conflicting accesses.
+    // concurrent conflicting accesses; `X86_USER_COPY_CAPTURE_FAULTS` captures faults without
+    // running `page_fault_handler`.
     unsafe {
         copy_to_from_user::<X86_USER_COPY_CAPTURE_FAULTS>(dst, src, len, CopyDirection::ToUser)
     }

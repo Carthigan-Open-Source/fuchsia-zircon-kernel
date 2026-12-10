@@ -47,6 +47,7 @@ use crate::kconcurrent::{
     single_chain_lock_guard_owned,
 };
 use crate::kernel::auto_preempt_disabler::AutoPreemptDisabler;
+use crate::kernel::deferred_deleter::drain_current;
 use crate::kernel::mp::{MpIpiTarget, cpu_num_to_mask, interrupt as mp_interrupt};
 use crate::kernel::scheduler_state::ThreadStateKind;
 use crate::kernel::stats::guest_stats_inc;
@@ -1138,6 +1139,17 @@ impl Vcpu {
                 core::hint::cold_path();
                 return Err(err);
             }
+            // Drain any deferred deletions queued before entry or during a prior `vmexit_handler`
+            // iteration before re-entering the guest indefinitely or blocking in `handle_wfi`.
+            lockdep::assert_no_locks_held();
+            // SAFETY: `enter_our_thread` verified an initialized `Thread` in blockable thread
+            // context (`!blocking_disallowed()`) with interrupts enabled and no spinlocks or
+            // `ChainLockTransaction` held (and any prior iteration's `_auto_gich` has dropped);
+            // `lockdep::assert_no_locks_held()` above checks no lockdep-tracked locks are held
+            // (when lockdep is enabled), and `Vcpu::enter` is a top-level guest-entry loop called
+            // without locks conflicting with queued destructors; any active `DeferredDeleteScope`
+            // has no aliasing Rust references (the temporary `&Thread` above has already ended).
+            unsafe { drain_current() };
 
             // SAFETY: By `Vcpu::el2_state_ptr`'s `# Safety-usable invariant`, `el2_state` points
             // to `self.el2_state`'s live, initialized, `MAX_CACHE_LINE`-aligned `El2State` with

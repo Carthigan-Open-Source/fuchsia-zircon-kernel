@@ -76,8 +76,12 @@ fn copy_to_slice<T>(
     }
     let bytes_to_copy = count.checked_mul(size_of::<T>()).ok_or(Status::INVALID_ARGS)?;
     // SAFETY: `out` has at least `count` elements, so `out.as_mut_ptr()` has enough space for
-    // `bytes_to_copy`. `T` is layout-compatible with `zx_iovec_t`, and any bit pattern is valid
-    // for its pointer and length fields. On success, `count` elements are initialized.
+    // `bytes_to_copy`, and `UserInVector` copies execute in blockable thread context with an
+    // attached user `VmAspace`, interrupts enabled, no spinlocks, `ChainLockTransaction`,
+    // lockdep-tracked locks, or conflicting untracked locks held, and no aliasing Rust references
+    // to any installed `DeferredDeleteScope` (safe Rust cannot form references to a
+    // `DeferredDeleteScope`). `T` is layout-compatible with `zx_iovec_t`, and any bit pattern is
+    // valid for its pointer and length fields. On success, `count` elements are initialized.
     unsafe {
         arch_copy_from_user(
             out.as_mut_ptr() as *mut core::ffi::c_void,

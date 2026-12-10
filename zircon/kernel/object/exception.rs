@@ -570,7 +570,12 @@ pub unsafe fn dispatch_user_exception(
                 // diagnostics to assist in debugging.
                 kprintln!("KERN: fatal exception in process critical to root job!");
                 let pname = get_task_name(process);
-                // SAFETY: Caller guarantees `arch_context` is valid for the current thread.
+                // SAFETY: Upholds the [`arch_dump_exception_context`] preconditions: this
+                // function's `# Safety` contract gives a valid `arch_context` on a running user
+                // thread with interrupts enabled, blocking permitted, and no locks or
+                // `ChainLockTransaction` held, nothing above remains locked here, and
+                // `delete_scope` is only reached through `_deferred_delete`'s raw pointer so no
+                // Rust reference aliases the active `DeferredDeleteScope`.
                 unsafe {
                     dump_exception_context(exception_type, &thread, &pname, arch_context);
                 }
@@ -584,7 +589,12 @@ pub unsafe fn dispatch_user_exception(
                 // exception and make a smarter decision about what to do with it, but in case it
                 // didn't, dump some info to the kernel logs.
                 kprintln!("KERN: exception_handler_worker returned {}", status.into_raw());
-                // SAFETY: Caller guarantees `arch_context` is valid for the current thread.
+                // SAFETY: Upholds the [`arch_dump_exception_context`] preconditions: this
+                // function's `# Safety` contract gives a valid `arch_context` on a running user
+                // thread with interrupts enabled, blocking permitted, and no locks or
+                // `ChainLockTransaction` held, nothing above remains locked here, and
+                // `delete_scope` is only reached through `_deferred_delete`'s raw pointer so no
+                // Rust reference aliases the active `DeferredDeleteScope`.
                 unsafe {
                     dump_exception_context(exception_type, &thread, &pname, arch_context);
                 }

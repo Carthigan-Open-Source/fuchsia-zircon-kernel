@@ -266,9 +266,14 @@ pub unsafe fn setup_percpu(cpu_num: cpu_num_t, percpu: *mut PerCpu) {
 ///
 /// # Safety
 ///
-/// Caller must ensure that the current CPU per-CPU and thread context are initialized, blocking is
-/// allowed, no spinlocks are held, and `dst` is valid for writes of `len` bytes in kernel memory
-/// without concurrent conflicting accesses.
+/// Caller must ensure that the current CPU per-CPU and thread context are initialized, `dst` is
+/// valid for writes of `len` bytes in kernel memory without concurrent conflicting accesses, and
+/// the non-`ACCESS` preconditions of [`crate::vm::page_fault_handler`] hold for a user address
+/// (running user thread or kernel thread with an attached initialized, non-unified `Type::User`
+/// `VmAspace`, interrupts enabled, blocking permitted, no spinlocks, active
+/// `ChainLockTransaction`, lockdep-tracked locks, or untracked locks conflicting with fault
+/// resolution or queued deferred-deletion object destructors held, and no aliasing Rust references
+/// to any already-installed `DeferredDeleteScope`).
 #[inline(always)]
 pub unsafe fn arch_copy_from_user(
     dst: *mut core::ffi::c_void,
@@ -277,17 +282,17 @@ pub unsafe fn arch_copy_from_user(
 ) -> Result<(), Status> {
     #[cfg(target_arch = "aarch64")]
     {
-        // SAFETY: Caller guarantees valid pointers and safety invariants.
+        // SAFETY: Discharged by this function's `# Safety` contract.
         unsafe { arm64::arch_copy_from_user(dst, src, len) }
     }
     #[cfg(target_arch = "riscv64")]
     {
-        // SAFETY: Caller upholds the `arch_copy_from_user` safety preconditions.
+        // SAFETY: Discharged by this function's `# Safety` contract.
         unsafe { riscv64::arch_copy_from_user(dst, src, len) }
     }
     #[cfg(target_arch = "x86_64")]
     {
-        // SAFETY: Caller upholds the `arch_copy_from_user` safety preconditions.
+        // SAFETY: Discharged by this function's `# Safety` contract.
         unsafe { x86::arch_copy_from_user(dst, src, len) }
     }
 }
@@ -300,9 +305,14 @@ pub unsafe fn arch_copy_from_user(
 ///
 /// # Safety
 ///
-/// Caller must ensure that the current CPU per-CPU and thread context are initialized, blocking is
-/// allowed, no spinlocks are held, and `src` is valid for reads of `len` initialized bytes in
-/// kernel memory without concurrent conflicting mutations.
+/// Caller must ensure that the current CPU per-CPU and thread context are initialized, `src` is
+/// valid for reads of `len` initialized bytes in kernel memory without concurrent conflicting
+/// mutations, and the non-`ACCESS` preconditions of [`crate::vm::page_fault_handler`] hold for a
+/// user address (running user thread or kernel thread with an attached initialized, non-unified
+/// `Type::User` `VmAspace`, interrupts enabled, blocking permitted, no spinlocks, active
+/// `ChainLockTransaction`, lockdep-tracked locks, or untracked locks conflicting with fault
+/// resolution or queued deferred-deletion object destructors held, and no aliasing Rust references
+/// to any already-installed `DeferredDeleteScope`).
 #[inline(always)]
 pub unsafe fn arch_copy_to_user(
     dst: *mut core::ffi::c_void,
@@ -311,17 +321,17 @@ pub unsafe fn arch_copy_to_user(
 ) -> Result<(), Status> {
     #[cfg(target_arch = "aarch64")]
     {
-        // SAFETY: Caller guarantees valid pointers and safety invariants.
+        // SAFETY: Discharged by this function's `# Safety` contract.
         unsafe { arm64::arch_copy_to_user(dst, src, len) }
     }
     #[cfg(target_arch = "riscv64")]
     {
-        // SAFETY: Caller upholds the `arch_copy_to_user` safety preconditions.
+        // SAFETY: Discharged by this function's `# Safety` contract.
         unsafe { riscv64::arch_copy_to_user(dst, src, len) }
     }
     #[cfg(target_arch = "x86_64")]
     {
-        // SAFETY: Caller upholds the `arch_copy_to_user` safety preconditions.
+        // SAFETY: Discharged by this function's `# Safety` contract.
         unsafe { x86::arch_copy_to_user(dst, src, len) }
     }
 }

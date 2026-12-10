@@ -587,8 +587,10 @@ unsafe fn arm64_fpu_handler(iframe: *mut Iframe, exception_flags: u32, esr: u32)
 ///
 /// As for [`exception_die`] and [`arm64_sync_exception`]: interrupts are disabled, `iframe` is
 /// writable and unaliased, and on EL0 aborts the current CPU has a `THREAD_RUNNING` user thread
-/// with blocking permitted once interrupts are enabled and no spinlocks, lockdep-tracked locks,
-/// conflicting VM locks, or active `ChainLockTransaction` held.
+/// with blocking permitted once interrupts are enabled, no spinlocks, lockdep-tracked locks,
+/// untracked locks conflicting with fault resolution or queued deferred-deletion object
+/// destructors, conflicting VM locks, or active `ChainLockTransaction` held, and no aliasing Rust
+/// references to any already-installed `DeferredDeleteScope`.
 unsafe fn arm64_instruction_abort_handler(iframe: *mut Iframe, _exception_flags: u32, esr: u32) {
     let mut far = FAR_EL1.read();
     let ec = (esr >> 26) & 0x3f;
@@ -645,9 +647,10 @@ unsafe fn arm64_instruction_abort_handler(iframe: *mut Iframe, _exception_flags:
         EXCEPTIONS_PAGE.add(1);
     }
     // SAFETY: On an EL0 instruction abort, the current CPU has a running user `Thread` (with an
-    // attached user `VmAspace`), interrupts are enabled, blocking is permitted, and no spinlocks,
-    // disallowed lockdep-tracked locks, conflicting VM locks, or active `ChainLockTransaction` are
-    // held.
+    // attached user `VmAspace`), interrupts are enabled, blocking is permitted, no spinlocks,
+    // disallowed lockdep-tracked locks, untracked locks conflicting with fault resolution or queued
+    // deferred-deletion object destructors, conflicting VM locks, or active `ChainLockTransaction`
+    // are held, and any already-installed `DeferredDeleteScope` has no aliasing Rust references.
     let err = unsafe { crate::vm::page_fault_handler(far as usize, pf_flags) };
     disable_ints();
     if err.is_ok() {
@@ -685,8 +688,12 @@ unsafe fn arm64_instruction_abort_handler(iframe: *mut Iframe, _exception_flags:
 /// As for [`exception_die`] and [`arm64_sync_exception`]: interrupts are disabled, `iframe` is
 /// writable and unaliased, and whenever `invoke_page_fault_handler` or EL0 exception dispatch runs,
 /// the current CPU has a `THREAD_RUNNING` thread (with an attached user `VmAspace` for user
-/// addresses), blocking is permitted once interrupts are enabled, and no spinlocks, disallowed
-/// lockdep-tracked locks, conflicting VM locks, or active `ChainLockTransaction` are held.
+/// addresses), blocking is permitted once interrupts are enabled, no spinlocks, active
+/// `ChainLockTransaction`, or conflicting `ArchVmAspace`/`VmObject` locks are held, and whenever
+/// the fault is not an access fault (`pf_flags & flag::ACCESS == 0`) or runs EL0 exception
+/// dispatch, no lockdep-tracked locks or untracked locks conflicting with fault resolution or
+/// queued deferred-deletion object destructors are held and any already-installed
+/// `DeferredDeleteScope` has no aliasing Rust references.
 unsafe fn arm64_data_abort_handler(iframe: *mut Iframe, _exception_flags: u32, esr: u32) {
     // read the FAR register
     let far = FAR_EL1.read();
@@ -792,9 +799,11 @@ unsafe fn arm64_data_abort_handler(iframe: *mut Iframe, _exception_flags: u32, e
         debug_assert!(num_spinlocks_held() == 0);
         enable_ints();
         // SAFETY: The current CPU has a running `Thread` (with an attached user `VmAspace` for
-        // user addresses), interrupts are enabled, blocking is permitted, and the caller holds no
-        // spinlocks, disallowed lockdep-tracked locks, conflicting VM locks, or active
-        // `ChainLockTransaction`.
+        // user addresses), interrupts are enabled, blocking is permitted, the caller holds no
+        // spinlocks, active `ChainLockTransaction`, or conflicting `ArchVmAspace`/`VmObject` locks,
+        // and when `pf_flags & flag::ACCESS == 0` holds no lockdep-tracked locks or untracked
+        // locks conflicting with fault resolution or queued deferred-deletion object destructors
+        // and no aliasing Rust references to any already-installed `DeferredDeleteScope`.
         err = unsafe { crate::vm::page_fault_handler(detag_ptr(far as usize), pf_flags) };
         disable_ints();
         if err.is_ok() {
@@ -862,9 +871,12 @@ unsafe fn arm64_data_abort_handler(iframe: *mut Iframe, _exception_flags: u32, e
 /// Whenever the exception came from EL0 or reaches the page fault handler via an EL1 user copy
 /// (`data_fault_resume` set with `ARM64_DFR_RUN_FAULT_HANDLER_BIT` or access fault), the current
 /// CPU has a `THREAD_RUNNING` thread (`ConstructFirstThread` completed, with an attached user
-/// `VmAspace` for user addresses), blocking is permitted once interrupts are enabled, and no
-/// spinlocks, thread/dispatcher locks, disallowed lockdep-tracked locks, conflicting VM locks, or
-/// active `ChainLockTransaction` are held.
+/// `VmAspace` for user addresses), blocking is permitted once interrupts are enabled, no
+/// spinlocks, thread/dispatcher locks, active `ChainLockTransaction`, or conflicting
+/// `ArchVmAspace`/`VmObject` locks are held, and whenever the exception is from EL0 or is a
+/// non-`ACCESS` fault (`pf_flags & flag::ACCESS == 0`), no lockdep-tracked locks or untracked
+/// locks conflicting with fault resolution or queued deferred-deletion object destructors are
+/// held and any already-installed `DeferredDeleteScope` has no aliasing Rust references.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn arm64_sync_exception(iframe: *mut Iframe, exception_flags: u32, esr: u32) {
     let esr_reg = ExceptionSyndromeRegister::from(u64::from(esr));
@@ -894,12 +906,14 @@ pub unsafe extern "C" fn arm64_sync_exception(iframe: *mut Iframe, exception_fla
         }
         Ok(ExceptionClass::InstructionAbortLowerEl | ExceptionClass::InstructionAbortSameEl) => {
             inc_page_faults();
-            // SAFETY: See above.
+            // SAFETY: Upheld by [`arm64_sync_exception`]'s `# Safety` contract (satisfies all
+            // [`arm64_instruction_abort_handler`] preconditions).
             unsafe { arm64_instruction_abort_handler(iframe, exception_flags, esr) };
         }
         Ok(ExceptionClass::DataAbortLowerEl | ExceptionClass::DataAbortSameEl) => {
             inc_page_faults();
-            // SAFETY: See above.
+            // SAFETY: Upheld by [`arm64_sync_exception`]'s `# Safety` contract (satisfies all
+            // [`arm64_data_abort_handler`] preconditions).
             unsafe { arm64_data_abort_handler(iframe, exception_flags, esr) };
         }
         Ok(ExceptionClass::BreakpointLowerEl | ExceptionClass::BreakpointSameEl) => {
@@ -1119,8 +1133,7 @@ pub unsafe extern "C" fn arch_iframe_process_pending_signals(iframe: *mut Iframe
 /// - The calling CPU is executing at EL1 with a constructed current `Thread`.
 /// - `context.frame` is null or points to the current thread's valid, aligned, initialized
 ///   [`Iframe`] with no conflicting mutable references.
-/// - Blocking is permitted and no spinlocks or lockdep-tracked locks are held, as
-///   `arch_copy_from_user` requires.
+/// - All non-buffer preconditions of [`arch_copy_from_user`] hold.
 #[cold]
 #[inline(never)]
 pub unsafe fn arch_dump_exception_context(context: &ArchExceptionContext) {
@@ -1185,9 +1198,9 @@ pub unsafe fn arch_dump_exception_context(context: &ArchExceptionContext) {
     // try to dump the user stack
     if is_user_accessible(frame.usp as usize) {
         let mut buf = [0u8; 256];
-        // SAFETY: `buf` is a live local of the length passed. `arch_copy_from_user` checks that
-        // the source is a user range and catches a fault in it. The caller guarantees the context
-        // a fault there may block in.
+        // SAFETY: `buf` is a live local of the length passed with no other references,
+        // `arch_copy_from_user` checks that the source is a user range, and this function's
+        // `# Safety` contract upholds all non-buffer preconditions of `arch_copy_from_user`.
         if unsafe {
             arch_copy_from_user(
                 buf.as_mut_ptr().cast(),

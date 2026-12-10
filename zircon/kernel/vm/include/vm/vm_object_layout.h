@@ -67,7 +67,7 @@ struct VmObjectLayout {
   static constexpr size_t kChildrenListLenOffset = offsetof(VmObject, children_list_len_);
   static constexpr size_t kNameOffset = offsetof(VmObject, name_);
   static constexpr size_t kChildObserverOffset = offsetof(VmObject, child_observer_);
-  static constexpr size_t kDeferredDeleterOffset = offsetof(VmObject, deferred_deleter_);
+  static constexpr size_t kDeleteNodeOffset = offsetof(VmObject, delete_node_);
   static constexpr size_t kGlobalListNodeOffset = offsetof(VmObject, global_list_node_);
 
   // Member sizes and alignments checked against the Rust VmObject fields.
@@ -91,8 +91,8 @@ struct VmObjectLayout {
   static constexpr size_t kNameAlign = alignof(decltype(VmObject::name_));
   static constexpr size_t kChildObserverSize = sizeof(decltype(VmObject::child_observer_));
   static constexpr size_t kChildObserverAlign = alignof(decltype(VmObject::child_observer_));
-  static constexpr size_t kDeferredDeleterSize = sizeof(VmObject::deferred_deleter_);
-  static constexpr size_t kDeferredDeleterAlign = alignof(decltype(VmObject::deferred_deleter_));
+  static constexpr size_t kDeleteNodeSize = sizeof(VmObject::delete_node_);
+  static constexpr size_t kDeleteNodeAlign = alignof(decltype(VmObject::delete_node_));
   static constexpr size_t kGlobalListNodeSize = sizeof(VmObject::global_list_node_);
   static constexpr size_t kGlobalListNodeAlign = alignof(decltype(VmObject::global_list_node_));
 

@@ -9,7 +9,6 @@
 #include <trace.h>
 #include <zircon/types.h>
 
-#include <fbl/ref_ptr.h>
 #include <kernel/lockdep.h>
 #include <kernel/mutex.h>
 #include <ktl/optional.h>
@@ -22,14 +21,10 @@
 #define LOCAL_TRACE VM_GLOBAL_TRACE(0)
 
 extern "C" {
-void rust_vm_deferred_deleter_init(VmDeferredDeleter* deleter);
-void rust_vm_deferred_deleter_destroy(VmDeferredDeleter* deleter);
-void rust_vm_deferred_deleter_do_deferred_delete(VmObject* vmo);
 void rust_vm_object_global_list_node_init(VmObject* vmo);
 void rust_vm_object_global_list_node_destroy(VmObject* vmo);
 void rust_vm_object_add_to_global_list(VmObject* vmo);
 void rust_vm_object_remove_from_global_list(VmObject* vmo);
-
 void rust_vm_object_recycle(VmObject* vmo);
 bool rust_vm_object_is_child_observer_valid(const VmObject* vmo);
 void rust_vm_object_get_name(const VmObject* vmo, char* out_name, size_t len);
@@ -50,14 +45,6 @@ bool rust_vm_object_get_maximal_mapped_range(const VmObject* vmo, uint64_t* out_
                                              uint64_t* out_max);
 }
 
-VmDeferredDeleter::VmDeferredDeleter() { rust_vm_deferred_deleter_init(this); }
-
-VmDeferredDeleter::~VmDeferredDeleter() { rust_vm_deferred_deleter_destroy(this); }
-
-void VmDeferredDeleter::DoDeferredDelete(fbl::RefPtr<VmObject> vmo) {
-  rust_vm_deferred_deleter_do_deferred_delete(fbl::ExportToRawPtr(&vmo));
-}
-
 VmObject::VmObject(uint32_t options) : options_(options) {
   LTRACEF("%p\n", this);
   rust_vm_object_global_list_node_init(this);
@@ -74,6 +61,11 @@ VmObject::~VmObject() {
   rust_vm_object_global_list_node_destroy(this);
 }
 
+// The final strong refcount of this VMO has reached zero in blockable thread context (and in
+// drain-safe context if no DeferredDeleteScope is active), with `delete_node_` unqueued and full
+// enclosing allocation provenance exposed: forward to `rust_vm_object_recycle` (`<VmObject as
+// Recyclable>::recycle`), which checks the canary and enqueues `this` onto the current thread's
+// deferred deletion queue.
 void VmObject::fbl_recycle() { rust_vm_object_recycle(this); }
 
 uint32_t VmObject::DebugLookupDepth() const { return rust_vm_object_debug_lookup_depth(this); }

@@ -76,14 +76,16 @@ pub unsafe extern "C" fn x86_syscall_process_pending_signals(gregs: *mut Syscall
 ///   `X86_PFR_RUN_FAULT_HANDLER_BIT` set, or occurs with preemption/rescheduling enabled on exit,
 ///   the current thread is in `THREAD_RUNNING` state (with an attached user `VmAspace` for user
 ///   page-fault addresses) in a context where blocking/rescheduling is permitted (with no
-///   `PreemptDisabledToken` live across blocking user/user-copy faults) and no spinlocks, thread
-///   lock, dispatcher locks, lockdep-tracked locks, conflicting VM locks, or active
-///   `ChainLockTransaction` are held once interrupts are re-enabled or pending signals run.
+///   `PreemptDisabledToken` live across blocking user/user-copy faults), no spinlocks, thread
+///   lock, dispatcher locks, lockdep-tracked locks, untracked locks conflicting with fault
+///   resolution or queued deferred-deletion object destructors, conflicting VM locks, or active
+///   `ChainLockTransaction` are held once interrupts are re-enabled or pending signals run, and
+///   any already-installed `DeferredDeleteScope` has no aliasing Rust references.
 // SAFETY: The symbol name is unique and matches the assembly call in `exceptions.S`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn x86_exception_handler(frame: *mut Iframe) {
-    // SAFETY: Discharged by this function's `# Safety` contract, which matches
-    // `exceptions::exception_handler` verbatim.
+    // SAFETY: Discharged by this function's `# Safety` contract, which upholds all
+    // [`exceptions::exception_handler`] preconditions.
     unsafe { exceptions::exception_handler(frame) }
 }
 

@@ -91,7 +91,11 @@ unsafe fn arm64_disable_pan() {
 /// # Safety
 ///
 /// The kernel side of the copy is valid for `len` bytes, the user side lies in the user half of
-/// the address space, and `fault_return` is the current thread's `data_fault_resume`.
+/// the address space, and `fault_return` is the current thread's `data_fault_resume`. When
+/// `fault_return_mask == ARM64_USER_COPY_DO_FAULTS`, the caller upholds the non-`ACCESS`
+/// preconditions of [`crate::vm::page_fault_handler`] for a user address; when
+/// `fault_return_mask == ARM64_USER_COPY_CAPTURE_PAGE_FAULTS`, the caller holds no spinlock and
+/// may resolve `ACCESS` faults.
 #[inline(always)]
 unsafe fn arm64_user_copy_pan_wrapped(
     dst: *mut c_void,
@@ -106,8 +110,10 @@ unsafe fn arm64_user_copy_pan_wrapped(
         // SAFETY: `ARM64_MMU_FEATURES.pan` was just checked.
         unsafe { arm64_disable_pan() };
     }
-    // SAFETY: The caller guarantees the buffers and `fault_return`. A fault on the user side is
-    // resolved by the fault handler or resumes at `fault_return`.
+    // SAFETY: The caller guarantees the buffers, `fault_return`, and the fault-handler
+    // preconditions for `fault_return_mask` (`crate::vm::page_fault_handler` when
+    // `ARM64_USER_COPY_DO_FAULTS`). A fault on the user side is resolved by the fault handler or
+    // resumes at `fault_return`.
     let ret = unsafe { _arm64_user_copy(dst, src, len, fault_return, fault_return_mask) };
     // SAFETY: As above.
     if unsafe { ARM64_MMU_FEATURES.pan } {
@@ -124,8 +130,13 @@ unsafe fn arm64_user_copy_pan_wrapped(
 ///
 /// # Safety
 ///
-/// `dst` is valid for writes of `len` bytes. The caller must be able to block, and must hold no
-/// spinlock and no lock that lockdep tracks: a page fault on `src` may block.
+/// `dst` is valid for writes of `len` bytes, and the caller upholds the non-`ACCESS` preconditions
+/// of [`crate::vm::page_fault_handler`] for a user address (running user thread or kernel thread
+/// with an attached initialized, non-unified `Type::User` `VmAspace`, interrupts enabled, blocking
+/// permitted, no spinlocks, active `ChainLockTransaction`, lockdep-tracked locks, or untracked
+/// locks conflicting with fault resolution or queued deferred-deletion object destructors held,
+/// and no aliasing Rust references to any already-installed `DeferredDeleteScope`): a page fault
+/// on `src` may block and run [`crate::vm::page_fault_handler`].
 pub unsafe fn arch_copy_from_user(
     dst: *mut c_void,
     mut src: *const c_void,
@@ -154,7 +165,8 @@ pub unsafe fn arch_copy_from_user(
     // SAFETY: `current_get()` is the running thread, a live `Thread`, and taking the field's
     // address reads nothing.
     let data_fault_resume = unsafe { &raw mut (*thread_arch(current_get())).data_fault_resume };
-    // SAFETY: The caller guarantees `dst`, `{src, len}` is confined to the user half, and
+    // SAFETY: The caller guarantees `dst` and the non-`ACCESS` `crate::vm::page_fault_handler`
+    // preconditions for a user address, `{src, len}` is confined to the user half, and
     // `data_fault_resume` is the current thread's.
     let ret = unsafe {
         arm64_user_copy_pan_wrapped(dst, src, len, data_fault_resume, ARM64_USER_COPY_DO_FAULTS)
@@ -171,8 +183,14 @@ pub unsafe fn arch_copy_from_user(
 ///
 /// # Safety
 ///
-/// `src` is valid for reads of `len` initialized bytes. The caller must be able to block, and must
-/// hold no spinlock and no lock that lockdep tracks: a page fault on `dst` may block.
+/// `src` is valid for reads of `len` initialized bytes, and the caller upholds the non-`ACCESS`
+/// preconditions of [`crate::vm::page_fault_handler`] for a user address (running user thread or
+/// kernel thread with an attached initialized, non-unified `Type::User` `VmAspace`, interrupts
+/// enabled, blocking permitted, no spinlocks, active `ChainLockTransaction`, lockdep-tracked
+/// locks, or untracked locks conflicting with fault resolution or queued deferred-deletion object
+/// destructors held, and no aliasing Rust references to any already-installed
+/// `DeferredDeleteScope`): a page fault on `dst` may block and run
+/// [`crate::vm::page_fault_handler`].
 pub unsafe fn arch_copy_to_user(
     mut dst: *mut c_void,
     src: *const c_void,
@@ -196,7 +214,8 @@ pub unsafe fn arch_copy_to_user(
     // SAFETY: `current_get()` is the running thread, a live `Thread`, and taking the field's
     // address reads nothing.
     let data_fault_resume = unsafe { &raw mut (*thread_arch(current_get())).data_fault_resume };
-    // SAFETY: The caller guarantees `src`, `{dst, len}` is confined to the user half, and
+    // SAFETY: The caller guarantees `src` and the non-`ACCESS` `crate::vm::page_fault_handler`
+    // preconditions for a user address, `{dst, len}` is confined to the user half, and
     // `data_fault_resume` is the current thread's.
     let ret = unsafe {
         arm64_user_copy_pan_wrapped(dst, src, len, data_fault_resume, ARM64_USER_COPY_DO_FAULTS)
@@ -246,7 +265,9 @@ pub unsafe fn arch_copy_from_user_capture_faults(
     // SAFETY: `current_get()` is the running thread, a live `Thread`, and taking the field's
     // address reads nothing.
     let data_fault_resume = unsafe { &raw mut (*thread_arch(current_get())).data_fault_resume };
-    // SAFETY: The caller guarantees `dst`, `{src, len}` is confined to the user half, and
+    // SAFETY: The caller guarantees `dst` and holds no spinlock unless
+    // `context == CopyContext::BlockingNotAllowed` (which uses
+    // `ARM64_USER_COPY_CAPTURE_ALL_FAULTS`), `{src, len}` is confined to the user half, and
     // `data_fault_resume` is the current thread's.
     let ret =
         unsafe { arm64_user_copy_pan_wrapped(dst, src, len, data_fault_resume, fault_return_mask) };
@@ -301,7 +322,9 @@ pub unsafe fn arch_copy_to_user_capture_faults(
     // SAFETY: `current_get()` is the running thread, a live `Thread`, and taking the field's
     // address reads nothing.
     let data_fault_resume = unsafe { &raw mut (*thread_arch(current_get())).data_fault_resume };
-    // SAFETY: The caller guarantees `src`, `{dst, len}` is confined to the user half, and
+    // SAFETY: The caller guarantees `src` and holds no spinlock unless
+    // `context == CopyContext::BlockingNotAllowed` (which uses
+    // `ARM64_USER_COPY_CAPTURE_ALL_FAULTS`), `{dst, len}` is confined to the user half, and
     // `data_fault_resume` is the current thread's.
     let ret =
         unsafe { arm64_user_copy_pan_wrapped(dst, src, len, data_fault_resume, fault_return_mask) };

@@ -5,6 +5,7 @@
 // https://opensource.org/licenses/MIT
 
 use crate::kernel::deadline::{Deadline, TimerSlack};
+use crate::kernel::deferred_deleter::drain_current;
 use crate::kernel::thread::ScopedMemoryStall;
 use crate::platform_rs::timer::DurationMono;
 use crate::vm::page::VmPagePtr;
@@ -81,6 +82,25 @@ impl AnonymousPageRequest {
         // achieve this. Therefore blanket require no locks here to ensure no accidental lock
         // dependencies. This can be relaxed in the future if necessary.
         lockdep::assert_no_locks_held();
+
+        // Waiting for free pages may stall up to 30 seconds before panicking, and any `VmObject`s
+        // queued on the calling thread's deferred-deletion scope may themselves hold reclaimable
+        // pages. Drain the active scope before blocking on PMM reclamation, except when interrupts
+        // are still disabled (on x86 VMX/SVM exits where `AutoVmcs::invalidate` /
+        // `AutoVmcb::invalidate` leaves interrupts disabled until the guard drops; those paths
+        // drain at the `VmxVcpu::enter` / `SvmVcpu::enter` loop boundary once interrupts are
+        // re-enabled).
+        if !crate::arch_rs::ints_disabled() {
+            // SAFETY: Waiting for PMM pages blocks, so the caller is already required to be on an
+            // initialized `Thread` in blockable thread context (`!blocking_disallowed()`) with no
+            // spinlocks, `ChainLockTransaction`, lockdep-tracked locks (asserted above when
+            // lockdep is enabled), or untracked locks conflicting with queued object destructors
+            // held (outer untracked mutexes such as `StreamDispatcher::seek_lock` and
+            // `KTraceControl::lock` do not conflict with destructors). Interrupts were just
+            // checked enabled above, and the storage of an installed `DeferredDeleteScope` is only
+            // reached through raw pointers, so no Rust reference aliases the active scope.
+            unsafe { drain_current() };
+        }
 
         // Time spent waiting is regarded as a memory stall.
         let _memory_stall = ScopedMemoryStall::new();

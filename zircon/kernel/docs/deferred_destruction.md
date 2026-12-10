@@ -13,14 +13,13 @@ Destroying such graphs recursively at the point where a reference count drops to
 zero risks overflowing the kernel stack, and runs destructors deep inside call
 stacks where locks may still be held. `Dispatcher` used to bound the recursion
 with a per-thread list that was drained at the first `fbl_recycle()` call, which
-still ran destructors wherever that call happened to be. `VmObject` defers
-deletion through a separate lock-guarded global `VmDeferredDeleter` list.
+still ran destructors wherever that call happened to be. `VmObject` used to
+defer deletion through a separate lock-guarded global deferred-deleter list.
 
 Unified deferred destruction (`zircon/kernel/kernel/deferred_deleter.rs` and
 `zircon/kernel/include/kernel/deferred_deleter.h`) is a single lock-free,
 per-thread FIFO scope installed at kernel entry points and drained iteratively
-as the stack unwinds. `Dispatcher` uses it. `VmObject` does not yet; the last
-section of this document records how it is expected to join.
+as the stack unwinds. Both `Dispatcher` and `VmObject` use it.
 
 ## Data Structures
 
@@ -28,7 +27,7 @@ section of this document records how it is expected to join.
 
 `DeferredDeleteNode` is defined in Rust as an 8-byte, 8-byte-aligned
 singly-linked node embedded in each participating reference-counted base class
-(`Dispatcher`), with an `OpaqueStorage`-backed C++ wrapper in
+(`Dispatcher` and `VmObject`), with an `OpaqueStorage`-backed C++ wrapper in
 `zircon/kernel/include/kernel/deferred_deleter.h` representing its inline
 allocation in C++ classes. It contains a single `next` word:
 
@@ -37,19 +36,20 @@ allocation in C++ classes. It contains a single `next` word:
 * A tagged pointer to the next queued object otherwise.
 
 In `Dispatcher` the node occupies the word that the list node of the previous
-per-thread deleter used, so `sizeof(Dispatcher)` is unchanged. Debug assertions
-verify that nodes are never double-enqueued or destroyed while still linked.
+per-thread deleter used, and in `VmObject` it replaces the embedded word of the
+previous deferred deleter, so `sizeof(Dispatcher)` and `sizeof(VmObject)` are
+unchanged. Debug assertions verify that nodes are never double-enqueued or
+destroyed while still linked.
 
 ### Pointer Tagging (`DeferredDeleteKind`)
 
 Because participating heap objects are at least 8-byte aligned, the low two bits
 of each queued object pointer encode `DeferredDeleteKind` (`Dispatcher = 0`,
-and `TestObject = 2` in kernel unit tests; the value `1` is unassigned and
-reserved for `VmObject`). Low-bit tagging allows heterogeneous objects to share
-one queue and dispatch node lookup and destruction without storing a vtable or
-function pointer in `DeferredDeleteNode`. Because bit 2 is always `0` on valid
-tagged pointers, `UNQUEUED` (`usize::MAX`) cannot collide with any valid queue
-entry.
+`VmObject = 1`, and `TestObject = 2` in kernel unit tests). Low-bit tagging
+allows heterogeneous objects to share one queue and dispatch node lookup and
+destruction without storing a vtable or function pointer in
+`DeferredDeleteNode`. Because bit 2 is always `0` on valid tagged pointers,
+`UNQUEUED` (`usize::MAX`) cannot collide with any valid queue entry.
 
 ### `DeferredDeleteScope` and Thread-Local Discovery
 
@@ -100,6 +100,8 @@ asynchronous work items:
   `zircon/kernel/lib/syscalls/syscalls.rs`), using the root scope embedded in
   `Thread`. `do_syscall_post` only tests whether the scope is empty; draining a
   non-empty scope is delegated to the out-of-line `do_syscall_post_drain`.
+* Hardware page faults (`vmm::page_fault_handler` in `zircon/kernel/vm/vmm.rs`,
+  for non-access user-address faults).
 * User exceptions (`dispatch_user_exception` in
   `zircon/kernel/object/exception.rs`).
 * DPC worker callbacks (`DpcQueue::do_work` in `zircon/kernel/kernel/dpc.rs`).
@@ -112,6 +114,12 @@ asynchronous work items:
   `ZX_EXCP_THREAD_STARTING` notifications).
 * Thread exit (`thread::current_exit` in `zircon/kernel/kernel/thread/lifecycle.rs`,
   around `ThreadDispatcher::exiting_current`).
+* x86 hypervisor guest entry (`VmxVcpu::enter` in
+  `zircon/kernel/arch/x86/hypervisor/vmx/vcpu.rs` and `SvmVcpu::enter` in
+  `zircon/kernel/arch/x86/hypervisor/svm/vcpu.rs`), ensuring a scope is active
+  across the loop (nested no-op under `zx_vcpu_enter`) so drops while
+  `AutoVmcs` or `AutoVmcb` keeps interrupts disabled always enqueue rather than
+  invoking the synchronous fallback.
 
 If an outer `DeferredDeleteScope` is already installed on the current thread
 (for example, when `thread::current_exit` is reached from `zx_thread_exit` under
@@ -122,13 +130,24 @@ released.
 
 ### 2. Enqueue at Reference Count Zero
 
-When the last reference to a `Dispatcher` is dropped from either C++
-(`fbl::RefPtr<T>`, `KernelHandle<T>`) or Rust (`fbl::RefPtr<T>`),
-`Dispatcher::fbl_recycle()` invokes `DeferredDeleter::EnqueueDispatcher`. All
+When the last reference to a `Dispatcher` or `VmObject` is dropped from either
+C++ (`fbl::RefPtr<T>`, `KernelHandle<T>`) or Rust (`fbl::RefPtr<T>`),
+`Dispatcher::fbl_recycle()` invokes `DeferredDeleter::EnqueueDispatcher` and
+`VmObject::fbl_recycle()` forwards via `rust_vm_object_recycle` to
+`<VmObject as Recyclable>::recycle` (`deferred_deleter::enqueue_vm_object`). All
 C++ `Dispatcher` subclasses (verified at compile time by
 `DISPATCHER_VERIFY_OFFSET`) inherit `fbl::Recyclable<Derived>` and forward
 `fbl_recycle()` to the base class so typed `RefPtr<Derived>` drops always route
-through deferred recycling.
+through deferred recycling. For `VmObject`, C++ `VmObjectPaged` inherits
+privately (non-virtually) from `VmObject` (whose `~VmObject()` is private and
+non-virtual) and Rust `VmObjectPhysical` embeds `VmObject` at offset 0, both
+sharing its single reference count; because private inheritance does not expose
+`fbl::Recyclable<VmObject>` to typed `RefPtr<VmObjectPaged>` in C++,
+`VmObjectPaged` must also inherit `fbl::Recyclable<VmObjectPaged>` (forwarding
+`fbl_recycle()` to `VmObject::fbl_recycle()`), and both concrete types' Rust
+`Recyclable` implementations forward to `<VmObject as Recyclable>::recycle` so
+typed derived drops enqueue through a single cold entry point rather than
+destroying directly.
 
 Because only the `1 -> 0` reference-count transition enqueues an object, the
 caller holds unique ownership of the object and its `DeferredDeleteNode`.
@@ -160,7 +179,9 @@ from `head` one by one while keeping the scope registered on `Thread`:
 2. Destroy the object according to the pointer's `DeferredDeleteKind` tag. A
    `Dispatcher` is destroyed by `Dispatcher::destroy_deferred`, which runs a
    C++ `delete` through the `Dispatcher` base pointer and its virtual
-   destructor.
+   destructor. A `VmObject` is destroyed by `VmObject::destroy_deferred`, which
+   dispatches by `is_paged()` to `VmObjectPaged::destroy_deferred` or
+   `VmObjectPhysical::destroy_deferred` without re-entering `fbl_recycle()`.
 3. Any child or peer references dropped by that destructor append to `tail` and
    are processed by subsequent iterations of the same flat loop.
 
@@ -194,11 +215,12 @@ path drains and detaches it explicitly:
   the scope of `dispatch_user_exception`). On empty kernel-only bootstrap exit
   paths such as `secondary_cpu_entry`, `drain_and_detach_current()` is a no-op
   even with interrupts disabled.
-* `restricted_enter` calls `drain_current_on()` before disabling interrupts; if
-  a thread signal is pending, it re-enables interrupts and returns normally
-  through `do_syscall` with the syscall's scope still attached. Otherwise, once
-  committed to entering restricted mode, it calls `detach_empty_on()` before
-  resetting the kernel stack.
+* `restricted_enter` (`zircon/kernel/kernel/restricted.rs`) calls
+  `drain_current_on()` before disabling interrupts; if a thread signal is
+  pending, it re-enables interrupts and returns normally through `do_syscall`
+  with the syscall's scope still attached. Otherwise, once committed to
+  entering restricted mode, it calls `detach_empty_on()` before resetting the
+  kernel stack.
 
 ### 6. Unbounded Waits
 
@@ -209,9 +231,11 @@ as long as the wait lasts. Paths that block indefinitely under an entry-point
 scope therefore call `drain_current()` at a point where no locks are held,
 before blocking:
 
-* `ExceptionHandlerIterator::next` (`zircon/kernel/object/exception.rs`) before
-  offering an exception to each handler, and
-  `ThreadDispatcher::handle_single_shot_exception` before sending
+* `ExceptionHandlerIterator::next` and
+  `dispatch_to_all_job_debugger_channels_until_handled`
+  (`zircon/kernel/object/exception.rs`) before offering an exception to each
+  handler, and `ThreadDispatcher::handle_single_shot_exception`
+  (`zircon/kernel/object/thread_dispatcher.rs`) before sending
   `ZX_EXCP_THREAD_STARTING`, `ZX_EXCP_THREAD_EXITING`, and job-debugger
   notifications. A handler channel found peer-closed by
   `Exceptionate::send_exception` is thus destroyed before the next handler is
@@ -220,16 +244,73 @@ before blocking:
   `ThreadDispatcher::suspending()` and before the thread is descheduled.
 * `PageRequest::wait` (`zircon/kernel/vm/page_source.rs`) before waiting for a
   page provider, which for a user pager may take arbitrarily long or never
-  respond. Every user copy (`copy_to_user` / `copy_from_user`, and the handle
-  and result writeback at the end of a syscall) that faults on a pager-backed
-  VMO waits here, so a syscall that drops a `Dispatcher` and then touches user
-  memory needs no drain of its own. A destructor run by this drain may close
-  the very page source being waited on; the wait then fails instead of
-  blocking.
+  respond, and `AnonymousPageRequest::allocate`
+  (`zircon/kernel/vm/anonymous_page_request.rs`) before blocking on PMM page
+  reclamation (which may stall up to 30 seconds before panicking, and queued
+  `VmObject`s may themselves hold reclaimable pages). Every user copy
+  (`copy_to_user` / `copy_from_user`, and the handle and result writeback at
+  the end of a syscall) and every VM operation (`VmAspace::page_fault_internal`,
+  `VmAddressRegion::range_op`, `VmAddressRegion::commit_high_memory_priority`,
+  `sys_process_write_memory`) that blocks on a `MultiPageRequest` waits through
+  one of these two primitives, so dropping a `Dispatcher` or `VmObject` before
+  the wait does not delay its destructor's side effects (`PEER_CLOSED`,
+  `on_zero_handles`, `ZX_VMO_ZERO_CHILDREN`, page reclamation). In
+  `VmAspace::page_fault_internal`, local `(object, mapping)` references are
+  dropped before `MultiPageRequest::wait` so a VMO concurrently unmapped during
+  the current `Status::SHOULD_WAIT` iteration is also destroyed before waiting.
+  A destructor run by `PageRequest::wait` may close the very page source being
+  waited on; the wait then fails instead of blocking.
+* `FutexContext::futex_wait` (`zircon/kernel/object/futex_context.rs`) after a
+  `soft_fault` retry on the user futex pointer (once all futex locks are
+  released and interrupts are re-enabled), so any VMO dropped during fault
+  resolution is destroyed before looping back to re-acquire locks and block
+  indefinitely on the futex wait queue.
+* Blocking syscalls that copy in from user memory before waiting:
+  * `sys_object_wait_many` (`zircon/kernel/lib/syscalls/object_wait.rs`) after
+    `copy_slice_from_user` and releasing `handle_table.read_lock()`, before
+    `event.wait`.
+  * `channel_call_noretry` and `channel_call_finish`
+    (`zircon/kernel/lib/syscalls/channel.rs`, covering `zx_channel_call*` and
+    `zx_channel_call_etc*`) after copying call arguments, message bytes, and
+    handles from user memory, before `ChannelDispatcher::call` or
+    `ChannelDispatcher::resume_interrupted_call`.
+  * `sys_debug_write` and `sys_debug_send_command`
+    (`zircon/kernel/lib/syscalls/debug.rs`) after `copy_slice_from_user`, before
+    `dlog_serial_write_interruptible` (which blocks while serial output is
+    suspended) or `console_run_script`.
 
-Syscalls whose purpose is to wait (`zx_object_wait_one`, `zx_port_wait`,
-`zx_futex_wait`, `zx_nanosleep`, and similar) do not drain before they block.
-An object whose last reference such a syscall releases before blocking stays
+  Because `vmm::page_fault_handler`'s `DeferredDeleteGuard` is a nested no-op
+  under the syscall root scope and non-waiting faults do not drain, draining
+  after the last user copy-in ensures that a `VmObject` whose last reference was
+  dropped during fault resolution (for example, when another thread atomically
+  replaced the mapping) is not held queued across the wait.
+* Hypervisor guest-entry loops at each loop iteration boundary before entering
+  the guest indefinitely or running the next VM exit:
+  * `VmxVcpu::enter` (`zircon/kernel/arch/x86/hypervisor/vmx/vcpu.rs`), outside
+    `AutoVmcs`.
+  * `SvmVcpu::enter` (`zircon/kernel/arch/x86/hypervisor/svm/vcpu.rs`), outside
+    `AutoVmcb`.
+  * `Vcpu::enter` (`zircon/kernel/arch/arm64/hypervisor/vcpu.rs`), outside
+    `AutoGich`.
+
+  On x86 VMX and SVM, `AutoVmcs::invalidate` and `AutoVmcb::invalidate` leave
+  interrupts disabled until the guard is dropped at the end of the loop
+  iteration (and a multi-iteration `GuestPhysicalAspace::page_fault` can
+  enqueue a `PortDispatcher` inside `PageRequest::wait` before a subsequent
+  wait). `PageRequest::wait` and `AnonymousPageRequest::allocate` therefore
+  skip draining when `ints_disabled()` holds; `VmxVcpu::enter` and
+  `SvmVcpu::enter` keep a `DeferredDeleteScope` installed across the loop so
+  drops inside `vmexit_handler` (such as `pv_clock_*` or `PageRequest::wait`)
+  never hit `enqueue_without_scope` with interrupts disabled, and drain the
+  scope outside `AutoVmcs` or `AutoVmcb` (with interrupts enabled) at each loop
+  boundary and on exit.
+
+Pure wait syscalls that perform no user copy-in before blocking
+(`zx_object_wait_one`, `zx_object_wait_many` with `count == 0`, `zx_port_wait`,
+`zx_interrupt_wait`, `zx_futex_wait` on its non-faulting path, `zx_nanosleep`,
+and similar) do not drain before they block. Any object whose last reference
+such a syscall releases on its non-faulting path (for example, a dying owner
+`ThreadDispatcher` dropped by `validate_futex_owner` in `zx_futex_wait`) stays
 queued until the syscall returns.
 
 ## Execution Context and Locking Invariants
@@ -254,18 +335,3 @@ queued until the syscall returns.
   !scheduler::peek_is_active(curr_cpu_num())`, permitting pre-scheduler early
   boot initialization hooks). In `do_syscall_post`, draining runs before
   `disable_ints()`.
-
-## Planned `VmObject` Migration
-
-`VmObject` is not on this queue: it still defers deletion through
-`VmDeferredDeleter` (`zircon/kernel/vm/vm_object.rs`). It is expected to embed a
-`DeferredDeleteNode` and be queued under the tag value `1`. Two constraints
-shape that change:
-
-* C++ `VmObjectPaged` inherits privately from `VmObject`, so a typed
-  `RefPtr<VmObjectPaged>` does not see `fbl::Recyclable<VmObject>`. The concrete
-  paged and physical types will each need a recycle hook that enqueues the
-  object instead of destroying it directly.
-* The drain loop will have to destroy a queued `VmObject` through a deletion
-  helper that does not enqueue (choosing the concrete type with `is_paged()`),
-  rather than by re-entering `VmObject::fbl_recycle()`.

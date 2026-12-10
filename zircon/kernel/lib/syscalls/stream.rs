@@ -72,12 +72,16 @@ pub fn sys_stream_writev(
     })?;
     let user_data = make_user_in_iovec(vector, vector_count);
     let (status, actual) = if (options & ZX_STREAM_APPEND) != 0 {
-        // SAFETY: Syscall entry runs on an active user thread with interrupts enabled, blocking
-        // permitted, and no locks held.
+        // SAFETY: Syscall entry runs in blockable thread context (`!ints_disabled()`,
+        // `!blocking_disallowed()`) on an initialized `THREAD_RUNNING` user `Thread`, with no
+        // locks, spinlocks, or `ChainLockTransaction`s held and no aliasing Rust references to the
+        // syscall's installed root `DeferredDeleteScope`.
         unsafe { stream.append_vector(user_data) }
     } else {
-        // SAFETY: Syscall entry runs on an active user thread with interrupts enabled, blocking
-        // permitted, and no locks held.
+        // SAFETY: Syscall entry runs in blockable thread context (`!ints_disabled()`,
+        // `!blocking_disallowed()`) on an initialized `THREAD_RUNNING` user `Thread`, with no
+        // locks, spinlocks, or `ChainLockTransaction`s held and no aliasing Rust references to the
+        // syscall's installed root `DeferredDeleteScope`.
         unsafe { stream.write_vector(user_data) }
     };
     status?;
@@ -109,8 +113,10 @@ pub fn sys_stream_writev_at(
     let stream = ProcessDispatcher::with_current(|up| {
         up.handle_table().get_dispatcher_with_rights::<StreamDispatcher>(up, handle, ZX_RIGHT_WRITE)
     })?;
-    // SAFETY: Syscall entry runs on an active user thread with interrupts enabled, blocking
-    // permitted, and no locks held.
+    // SAFETY: Syscall entry runs in blockable thread context (`!ints_disabled()`,
+    // `!blocking_disallowed()`) on an initialized `THREAD_RUNNING` user `Thread`, with no locks,
+    // spinlocks, or `ChainLockTransaction`s held and no aliasing Rust references to the syscall's
+    // installed root `DeferredDeleteScope`.
     let (status, actual) =
         unsafe { stream.write_vector_at(make_user_in_iovec(vector, vector_count), offset) };
     status?;
@@ -141,8 +147,10 @@ pub fn sys_stream_readv(
     let stream = ProcessDispatcher::with_current(|up| {
         up.handle_table().get_dispatcher_with_rights::<StreamDispatcher>(up, handle, ZX_RIGHT_READ)
     })?;
-    // SAFETY: Syscall entry runs on an active user thread with interrupts enabled, blocking
-    // permitted, and no locks held.
+    // SAFETY: Syscall entry runs in blockable thread context (`!ints_disabled()`,
+    // `!blocking_disallowed()`) on an initialized `THREAD_RUNNING` user `Thread`, with no locks,
+    // spinlocks, or `ChainLockTransaction`s held and no aliasing Rust references to the syscall's
+    // installed root `DeferredDeleteScope`.
     let (status, actual) = unsafe { stream.read_vector(make_user_out_iovec(vector, vector_count)) };
     status?;
 
@@ -173,8 +181,10 @@ pub fn sys_stream_readv_at(
     let stream = ProcessDispatcher::with_current(|up| {
         up.handle_table().get_dispatcher_with_rights::<StreamDispatcher>(up, handle, ZX_RIGHT_READ)
     })?;
-    // SAFETY: Syscall entry runs on an active user thread with interrupts enabled, blocking
-    // permitted, and no locks held.
+    // SAFETY: Syscall entry runs in blockable thread context (`!ints_disabled()`,
+    // `!blocking_disallowed()`) on an initialized `THREAD_RUNNING` user `Thread`, with no locks,
+    // spinlocks, or `ChainLockTransaction`s held and no aliasing Rust references to the syscall's
+    // installed root `DeferredDeleteScope`.
     let (status, actual) =
         unsafe { stream.read_vector_at(make_user_out_iovec(vector, vector_count), offset) };
     status?;

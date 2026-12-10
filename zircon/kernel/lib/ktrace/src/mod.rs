@@ -1187,13 +1187,17 @@ impl KTrace {
     ///
     /// The caller must ensure that:
     ///
-    /// - Interrupts are enabled and blocking is permitted (`!ints_disabled()`), and the calling
-    ///   CPU is executing in blockable kernel thread context with a valid, initialized current
+    /// - Interrupts are enabled (`!ints_disabled()`) and blocking is permitted
+    ///   (`!blocking_disallowed()`), and the calling CPU is executing in blockable kernel thread
+    ///   context with a valid, initialized `THREAD_RUNNING` current
     ///   [`Thread`](crate::kernel::thread::Thread) that is either a user thread or a kernel thread
     ///   with an attached initialized, non-unified `Type::User` `VmAspace`.
     /// - Zero locks of any kind are held by the caller on entry (including untracked spinlocks
     ///   (`arch_num_spinlocks_held() == 0`), untracked mutexes, and active `ChainLockTransaction`s,
     ///   not only lockdep-tracked locks checked by `lockdep::assert_no_locks_held()`).
+    /// - Any installed
+    ///   [`DeferredDeleteScope`](crate::kernel::deferred_deleter::DeferredDeleteScope) on the
+    ///   calling thread has no aliasing Rust references.
     pub unsafe fn read_user(ptr: UserOutPtr<u8>, len: usize) -> Result<usize, Status> {
         // SAFETY: Discharged directly by the caller's `# Safety` preconditions.
         unsafe { GLOBAL_KTRACE.read_user_impl(ptr, len) }
@@ -1493,13 +1497,17 @@ impl KTrace {
     ///
     /// The caller must ensure that:
     ///
-    /// - Interrupts are enabled and blocking is permitted (`!ints_disabled()`), and the calling
-    ///   CPU is executing in blockable kernel thread context with a valid, initialized current
+    /// - Interrupts are enabled (`!ints_disabled()`) and blocking is permitted
+    ///   (`!blocking_disallowed()`), and the calling CPU is executing in blockable kernel thread
+    ///   context with a valid, initialized `THREAD_RUNNING` current
     ///   [`Thread`](crate::kernel::thread::Thread) that is either a user thread or a kernel thread
     ///   with an attached initialized, non-unified `Type::User` `VmAspace`.
     /// - Zero locks of any kind are held by the caller on entry (including untracked spinlocks
     ///   (`arch_num_spinlocks_held() == 0`), untracked mutexes, and active `ChainLockTransaction`s,
     ///   not only lockdep-tracked locks checked by `lockdep::assert_no_locks_held()`).
+    /// - Any installed
+    ///   [`DeferredDeleteScope`](crate::kernel::deferred_deleter::DeferredDeleteScope) on the
+    ///   calling thread has no aliasing Rust references.
     unsafe fn read_user_impl(&self, ptr: UserOutPtr<u8>, len: usize) -> Result<usize, Status> {
         // User-copy fault resolution may block while holding `KTraceControl::lock` untracked
         // (an outermost control mutex never acquired on any page-fault path), so ensure the caller
@@ -1533,7 +1541,7 @@ impl KTrace {
         // Coalesce potential user page faults across all currently readable per-CPU data into a
         // single bulk soft-fault before copying out. Safe to perform user-copy fault resolution
         // while holding `KTraceControl::lock` because it is an outermost control mutex never
-        // acquired on any page-fault path.
+        // acquired on any page-fault or deferred-deletion destructor path.
         let initial_available =
             buffers.iter().map(|buf| buf.available_bytes() as usize).sum::<usize>().min(len);
         let (bytes_read, copy_err) = guard.as_mut().call_untracked(|_| {
@@ -1541,12 +1549,16 @@ impl KTrace {
             let prefault_to = |prefaulted_len: &mut usize, target_len: usize| {
                 let fault_len = target_len - *prefaulted_len;
                 let fault_va = untagged_user_vaddr(ptr.element_offset(*prefaulted_len));
-                // SAFETY: By `# Safety`, interrupts are enabled and blocking is permitted in
-                // thread context on either a user thread or a kernel thread with an attached
-                // initialized, non-unified `Type::User` `VmAspace`, holding zero caller locks of
-                // any kind, and `KTraceControl::lock` is an untracked outer mutex disjoint from VM
-                // fault and page-request locks. `fault_len > 0` because callers ensure
-                // `target_len > *prefaulted_len`.
+                // SAFETY: By `# Safety`, interrupts are enabled (`!ints_disabled()`) and blocking
+                // is permitted (`!blocking_disallowed()`) in `THREAD_RUNNING` thread context on
+                // either a user thread or a kernel thread with an attached initialized, non-unified
+                // `Type::User` `VmAspace`, zero caller locks of any kind (including spinlocks,
+                // lockdep-tracked locks, and `ChainLockTransaction`s) are held, and any installed
+                // `DeferredDeleteScope` on the calling thread has no aliasing Rust references.
+                // `KTraceControl::lock` is an untracked outermost control mutex acquired only by
+                // `KTrace` init/control/read operations and never by VM fault, page-request, or
+                // queued deferred-deletion object destructors. `fault_len > 0` because callers
+                // ensure `target_len > *prefaulted_len`.
                 let _ = unsafe {
                     crate::kernel::thread::soft_fault_in_range(
                         fault_va,

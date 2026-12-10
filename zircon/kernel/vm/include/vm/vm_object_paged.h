@@ -17,6 +17,7 @@
 #include <fbl/canary.h>
 #include <fbl/intrusive_double_list.h>
 #include <fbl/macros.h>
+#include <fbl/recycler.h>
 #include <fbl/ref_counted.h>
 #include <fbl/ref_ptr.h>
 #include <kernel/mutex.h>
@@ -35,7 +36,8 @@ extern "C" void cpp_vm_object_paged_free(VmObjectPaged* vmo);
 
 // the main VM object type, based on a copy-on-write set of pages.
 // LINT.IfChange
-class VmObjectPaged final : private VmObject {
+// NOLINTNEXTLINE(misc-multiple-inheritance)
+class VmObjectPaged final : private VmObject, public fbl::Recyclable<VmObjectPaged> {
   // LINT.ThenChange(
   //   //zircon/kernel/vm/include/vm/vm_object_paged_layout.h:VmObjectPagedLayout,
   //   //zircon/kernel/vm/vm_object_paged.rs:VmObjectPagedLayout,
@@ -216,9 +218,11 @@ class VmObjectPaged final : private VmObject {
                                             uint32_t options, uint64_t size,
                                             fbl::RefPtr<VmObjectPaged>* obj);
 
-  // private destructor, only called from refptr / VmObject::fbl_recycle
+  // private destructor, only called via deferred deletion (`cpp_vm_object_paged_free`) after
+  // `fbl_recycle` enqueues the VMO.
   ~VmObjectPaged();
-  friend fbl::RefPtr<VmObjectPaged>;
+  friend class fbl::Recyclable<VmObjectPaged>;
+  void fbl_recycle() { VmObject::fbl_recycle(); }
   friend class VmObject;
   friend void ::cpp_vm_object_paged_free(VmObjectPaged* vmo);
   // The Rust `VmObjectPaged` mirrors this layout (see vm_object_paged_layout.h).

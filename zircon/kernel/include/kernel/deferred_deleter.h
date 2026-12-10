@@ -29,8 +29,8 @@ void rust_deferred_delete_enqueue_dispatcher(Dispatcher* disp, DeferredDeleteNod
 
 }  // extern "C"
 
-// Singly-linked list node embedded in reference-counted kernel objects (such as Dispatcher) whose
-// destruction is deferred until the kernel stack unwinds to a kernel entry point.
+// Singly-linked list node embedded in reference-counted kernel objects (such as Dispatcher and
+// VmObject) whose destruction is deferred until the kernel stack unwinds to a kernel entry point.
 //
 // Invariant: Must be unqueued (not currently linked in any DeferredDeleteScope, with no live scope
 // pointers referencing storage_) when destroyed.

@@ -576,9 +576,10 @@ mod aspace_rs {
         harvest_access_bits(NonTerminalAction::Retain, TerminalAction::UpdateAgeAndHarvest);
 
         // Read from the VMO into the mapping that has been harvested.
-        // SAFETY: Unit tests run in blockable thread context with interrupts enabled and no locks
-        // held, and `mem` (`UserMemory`) attaches an initialized, non-unified `Type::User`
-        // `VmAspace` to the current thread.
+        // SAFETY: Unit tests run on an initialized `THREAD_RUNNING` thread in blockable context
+        // with interrupts enabled, no locks or `ChainLockTransaction` held, no aliasing Rust
+        // references to any `DeferredDeleteScope`, and `mem` (`UserMemory`) attaches an
+        // initialized, non-unified `Type::User` `VmAspace` to the current thread.
         let (res, read_actual) = unsafe {
             vmo.read_user(mem.user_out::<u8>(), 0, size_of::<u8>(), VmObjectReadWriteOptions::NONE)
         };
@@ -2224,8 +2225,11 @@ mod aspace_rs {
             expect_true!(unsafe { verify_mapped_page_range(mapping.base(), ALLOC_SIZE, 0) });
 
             // Fault a two page range should only give two pages.
-            // SAFETY: Called from a valid kernel thread with an attached user address space and no
-            // locks held.
+            // SAFETY: Unit tests run on an initialized `THREAD_RUNNING` kernel thread with an
+            // attached initialized, non-unified `Type::User` `VmAspace`, interrupts enabled
+            // (`!ints_disabled()`), blocking permitted (`!blocking_disallowed()`), no locks or
+            // `ChainLockTransaction` held, and no aliasing Rust references to any
+            // `DeferredDeleteScope`.
             expect_ok!(unsafe {
                 thread::soft_fault_in_range(mapping.base(), READ_FLAGS, PAGE_SIZE_USIZE * 2)
             });
@@ -2240,8 +2244,11 @@ mod aspace_rs {
             // SAFETY: Unit tests run on an initialized kernel thread with a valid active
             // `VmAspace`.
             expect_true!(unsafe { verify_mapped_page_range(mapping.base(), ALLOC_SIZE, 0) });
-            // SAFETY: Called from a valid kernel thread with an attached user address space and no
-            // locks held.
+            // SAFETY: Unit tests run on an initialized `THREAD_RUNNING` kernel thread with an
+            // attached initialized, non-unified `Type::User` `VmAspace`, interrupts enabled
+            // (`!ints_disabled()`), blocking permitted (`!blocking_disallowed()`), no locks or
+            // `ChainLockTransaction` held, and no aliasing Rust references to any
+            // `DeferredDeleteScope`.
             expect_ok!(unsafe {
                 thread::soft_fault_in_range(mapping.base(), READ_FLAGS, PAGE_SIZE_USIZE)
             });
@@ -2269,8 +2276,11 @@ mod aspace_rs {
             );
 
             // Read faulting the range should map without allocating.
-            // SAFETY: Called from a valid kernel thread with an attached user address space and no
-            // locks held.
+            // SAFETY: Unit tests run on an initialized `THREAD_RUNNING` kernel thread with an
+            // attached initialized, non-unified `Type::User` `VmAspace`, interrupts enabled
+            // (`!ints_disabled()`), blocking permitted (`!blocking_disallowed()`), no locks or
+            // `ChainLockTransaction` held, and no aliasing Rust references to any
+            // `DeferredDeleteScope`.
             expect_ok!(unsafe {
                 thread::soft_fault_in_range(mapping.base(), READ_FLAGS, ALLOC_SIZE)
             });
@@ -2297,8 +2307,11 @@ mod aspace_rs {
             );
 
             // Write faulting the range should both map and allocate the pages.
-            // SAFETY: Called from a valid kernel thread with an attached user address space and no
-            // locks held.
+            // SAFETY: Unit tests run on an initialized `THREAD_RUNNING` kernel thread with an
+            // attached initialized, non-unified `Type::User` `VmAspace`, interrupts enabled
+            // (`!ints_disabled()`), blocking permitted (`!blocking_disallowed()`), no locks or
+            // `ChainLockTransaction` held, and no aliasing Rust references to any
+            // `DeferredDeleteScope`.
             expect_ok!(unsafe {
                 thread::soft_fault_in_range(mapping.base(), WRITE_FLAGS, ALLOC_SIZE)
             });
@@ -2323,8 +2336,11 @@ mod aspace_rs {
 
             // Write faulting the range should both map and allocate the requested pages, but no
             // more.
-            // SAFETY: Called from a valid kernel thread with an attached user address space and no
-            // locks held.
+            // SAFETY: Unit tests run on an initialized `THREAD_RUNNING` kernel thread with an
+            // attached initialized, non-unified `Type::User` `VmAspace`, interrupts enabled
+            // (`!ints_disabled()`), blocking permitted (`!blocking_disallowed()`), no locks or
+            // `ChainLockTransaction` held, and no aliasing Rust references to any
+            // `DeferredDeleteScope`.
             expect_ok!(unsafe {
                 thread::soft_fault_in_range(mapping.base(), WRITE_FLAGS, ALLOC_SIZE / 2)
             });
@@ -2349,8 +2365,11 @@ mod aspace_rs {
             expect_true!(unsafe { verify_mapped_page_range(mapping.base(), ALLOC_SIZE, 0) });
 
             // Attempt to fault the entire mapping range, which is now larger than the VMO.
-            // SAFETY: Called from a valid kernel thread with an attached user address space and no
-            // locks held.
+            // SAFETY: Unit tests run on an initialized `THREAD_RUNNING` kernel thread with an
+            // attached initialized, non-unified `Type::User` `VmAspace`, interrupts enabled
+            // (`!ints_disabled()`), blocking permitted (`!blocking_disallowed()`), no locks or
+            // `ChainLockTransaction` held, and no aliasing Rust references to any
+            // `DeferredDeleteScope`.
             expect_ok!(unsafe {
                 thread::soft_fault_in_range(mapping.base(), WRITE_FLAGS, ALLOC_SIZE)
             });
@@ -2376,8 +2395,11 @@ mod aspace_rs {
             expect_ok!(mapping.protect(ARCH_MMU_FLAG_PERM_READ, ALLOC_SIZE / 2));
 
             // Attempt to write fault the entire mapping.
-            // SAFETY: Called from a valid kernel thread with an attached user address space and no
-            // locks held.
+            // SAFETY: Unit tests run on an initialized `THREAD_RUNNING` kernel thread with an
+            // attached initialized, non-unified `Type::User` `VmAspace`, interrupts enabled
+            // (`!ints_disabled()`), blocking permitted (`!blocking_disallowed()`), no locks or
+            // `ChainLockTransaction` held, and no aliasing Rust references to any
+            // `DeferredDeleteScope`.
             expect_ok!(unsafe {
                 thread::soft_fault_in_range(mapping.base(), WRITE_FLAGS, ALLOC_SIZE)
             });
@@ -2481,8 +2503,11 @@ mod aspace_rs {
             // Read fault the entire range. Everything should get mapped with the child's memory
             // attribution being unchanged.
             let original_counts = child_vmo.get_attributed_memory();
-            // SAFETY: Called from a valid kernel thread with an attached user address space and no
-            // locks held.
+            // SAFETY: Unit tests run on an initialized `THREAD_RUNNING` kernel thread with an
+            // attached initialized, non-unified `Type::User` `VmAspace`, interrupts enabled
+            // (`!ints_disabled()`), blocking permitted (`!blocking_disallowed()`), no locks or
+            // `ChainLockTransaction` held, and no aliasing Rust references to any
+            // `DeferredDeleteScope`.
             expect_ok!(unsafe {
                 thread::soft_fault_in_range(child_mapping.base(), READ_FLAGS, ALLOC_SIZE)
             });
@@ -2507,9 +2532,10 @@ mod aspace_rs {
             // `VmAspace`.
             assert_true!(unsafe { verify_mapped_page_range(mapping.base(), ALLOC_SIZE, 0) });
 
-            // SAFETY: Unit tests run in blockable thread context with interrupts enabled and no
-            // locks held, and `mapping` (`UserMemory`) attaches an initialized, non-unified
-            // `Type::User` `VmAspace` to the current thread.
+            // SAFETY: Unit tests run on an initialized `THREAD_RUNNING` thread in blockable
+            // context with interrupts enabled, no locks or `ChainLockTransaction` held, no
+            // aliasing Rust references to any `DeferredDeleteScope`, and `mapping` (`UserMemory`)
+            // attaches an initialized, non-unified `Type::User` `VmAspace` to the current thread.
             let (status, read_actual) = unsafe {
                 vmo.read_user(
                     mapping.user_out::<u8>(),

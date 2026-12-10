@@ -62,8 +62,14 @@ unsafe extern "C" {
 /// - The kernel side of the copy is valid for `len` bytes (initialized ones when it is `src`),
 ///   with no live Rust references into it and no concurrent non-atomic Rust accesses to it.
 /// - The user side lies in the user half of the address space.
-/// - Unless `capture_faults`, the caller can block and holds no spinlock and no lock that lockdep
-///   tracks: a fault on the user side runs `page_fault_handler`.
+/// - Unless `capture_faults`, the caller upholds the non-`ACCESS` preconditions of
+///   [`crate::vm::page_fault_handler`] for a user address (running user thread or kernel thread
+///   with an attached initialized, non-unified `Type::User` `VmAspace`, interrupts enabled,
+///   blocking permitted, no spinlocks, active `ChainLockTransaction`, lockdep-tracked locks, or
+///   untracked locks conflicting with fault resolution or queued deferred-deletion object
+///   destructors held, and no aliasing Rust references to any already-installed
+///   `DeferredDeleteScope` on the calling thread): a fault on the user side runs
+///   [`crate::vm::page_fault_handler`].
 #[inline(always)]
 unsafe fn riscv64_user_copy(
     dst: *mut c_void,
@@ -80,8 +86,9 @@ unsafe fn riscv64_user_copy(
         unsafe { &raw mut (*thread_arch(current_get().cast())).data_fault_resume };
     // SAFETY: The caller guarantees the kernel buffer and the user range, and `data_fault_resume`
     // is the current thread's. A fault on the user side either resumes at the copy's fault label
-    // with the fault captured, or runs `page_fault_handler`, which the caller guarantees may block
-    // when not capturing.
+    // with the fault captured, or runs `crate::vm::page_fault_handler`, whose non-`ACCESS`
+    // preconditions for a user address are discharged by this function's `# Safety` contract when
+    // not capturing.
     unsafe { _riscv64_user_copy(dst, src, len, data_fault_resume, capture_faults_mask) }
 }
 
@@ -108,10 +115,15 @@ fn capture_faults_result(ret: Riscv64UserCopyRet) -> Result<(), UserCopyCaptureF
 ///
 /// # Safety
 ///
-/// `ConstructFirstThread` has completed, and `dst` is valid for writes of `len` bytes with no live
-/// Rust references into it and no concurrent non-atomic Rust accesses to it. The caller must be
-/// able to block, and must hold no spinlock and no lock that lockdep tracks: a page fault on `src`
-/// may block.
+/// `ConstructFirstThread` has completed, `dst` is valid for writes of `len` bytes with no live
+/// Rust references into it and no concurrent non-atomic Rust accesses to it, and the caller
+/// upholds the non-`ACCESS` preconditions of [`crate::vm::page_fault_handler`] for a user address
+/// (running user thread or kernel thread with an attached initialized, non-unified `Type::User`
+/// `VmAspace`, interrupts enabled, blocking permitted, no spinlocks, active
+/// `ChainLockTransaction`, lockdep-tracked locks, or untracked locks conflicting with fault
+/// resolution or queued deferred-deletion object destructors held, and no aliasing Rust references
+/// to any already-installed `DeferredDeleteScope`): a page fault on `src` may block and run
+/// [`crate::vm::page_fault_handler`].
 pub unsafe fn arch_copy_from_user(
     dst: *mut c_void,
     src: *const c_void,
@@ -133,8 +145,9 @@ pub unsafe fn arch_copy_from_user(
         return Err(Status::INVALID_ARGS);
     }
 
-    // SAFETY: The caller guarantees the thread, `dst` and the blocking context, and `{src, len}`
-    // lies in the user half.
+    // SAFETY: The caller guarantees the thread, `dst`, and the non-`ACCESS`
+    // `crate::vm::page_fault_handler` preconditions for a user address, and `{src, len}` lies in
+    // the user half.
     Status::ok(unsafe { riscv64_user_copy(dst, src, len, false) }.status)
 }
 
@@ -145,10 +158,15 @@ pub unsafe fn arch_copy_from_user(
 ///
 /// # Safety
 ///
-/// `ConstructFirstThread` has completed, and `src` is valid for reads of `len` initialized bytes
-/// with no live `&mut` references into it and no concurrent non-atomic Rust writes to it. The
-/// caller must be able to block, and must hold no spinlock and no lock that lockdep tracks: a page
-/// fault on `dst` may block.
+/// `ConstructFirstThread` has completed, `src` is valid for reads of `len` initialized bytes with
+/// no live `&mut` references into it and no concurrent non-atomic Rust writes to it, and the
+/// caller upholds the non-`ACCESS` preconditions of [`crate::vm::page_fault_handler`] for a user
+/// address (running user thread or kernel thread with an attached initialized, non-unified
+/// `Type::User` `VmAspace`, interrupts enabled, blocking permitted, no spinlocks, active
+/// `ChainLockTransaction`, lockdep-tracked locks, or untracked locks conflicting with fault
+/// resolution or queued deferred-deletion object destructors held, and no aliasing Rust references
+/// to any already-installed `DeferredDeleteScope`): a page fault on `dst` may block and run
+/// [`crate::vm::page_fault_handler`].
 pub unsafe fn arch_copy_to_user(
     dst: *mut c_void,
     src: *const c_void,
@@ -164,8 +182,9 @@ pub unsafe fn arch_copy_to_user(
         return Err(Status::INVALID_ARGS);
     }
 
-    // SAFETY: The caller guarantees the thread, `src` and the blocking context, and `{dst, len}`
-    // lies in the user half.
+    // SAFETY: The caller guarantees the thread, `src`, and the non-`ACCESS`
+    // `crate::vm::page_fault_handler` preconditions for a user address, and `{dst, len}` lies in
+    // the user half.
     Status::ok(unsafe { riscv64_user_copy(dst, src, len, false) }.status)
 }
 
@@ -196,7 +215,7 @@ pub unsafe fn arch_copy_from_user_capture_faults(
     }
 
     // SAFETY: The caller guarantees the thread and `dst`, `{src, len}` lies in the user half, and
-    // the copy captures every fault, so it never blocks.
+    // `capture_faults` is `true`, so every fault is captured and `page_fault_handler` never runs.
     capture_faults_result(unsafe { riscv64_user_copy(dst, src, len, true) })
 }
 
@@ -227,7 +246,7 @@ pub unsafe fn arch_copy_to_user_capture_faults(
     }
 
     // SAFETY: The caller guarantees the thread and `src`, `{dst, len}` lies in the user half, and
-    // the copy captures every fault, so it never blocks.
+    // `capture_faults` is `true`, so every fault is captured and `page_fault_handler` never runs.
     capture_faults_result(unsafe { riscv64_user_copy(dst, src, len, true) })
 }
 

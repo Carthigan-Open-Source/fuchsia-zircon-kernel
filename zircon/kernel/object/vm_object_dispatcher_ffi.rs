@@ -38,12 +38,9 @@ unsafe extern "C" {
 /// - `state` must be non-null, properly aligned for `VmObjectDispatcherState`, and point to
 ///   uninitialized memory of at least `size_of::<VmObjectDispatcherState>()` bytes with exclusive
 ///   write access for the duration of the call, and must remain pinned until destroyed.
-/// - `vmo` must be a non-null pointer upholding [`VmObject::from_raw`]'s `# Safety` contract
-///   (properly aligned for its concrete enclosing subtype, pointing to the offset-0 `VmObject`
-///   base subobject of a live heap-allocated `VmObjectPaged` (C++ heap) or `VmObjectPhysical`
-///   (Rust heap) whose enclosing allocation provenance was exposed at construction and that is
-///   recyclable via [`VmObject::recycle`](crate::vm::vm_object::VmObject), with ownership of one
-///   reference count transferred).
+/// - `vmo` must be a non-null pointer upholding the [`VmObject::from_raw`] preconditions
+///   (transferring ownership of one already-adopted reference count to a live, heap-allocated
+///   `VmObjectPaged` or `VmObjectPhysical`).
 /// - `stream_size_mgr` must be either null or a valid aligned pointer with ownership of one
 ///   `RefPtr` count transferred.
 #[allow(improper_ctypes_definitions)]

@@ -114,6 +114,8 @@ void VmObjectPaged::ClearOrMoveReferencesOnDestroyLocked() {
 }
 
 void VmObjectPaged::RehomeChildrenOnDestroy() {
+  // MUST remain declared outside child_guard's scope so any final parent reference is dropped and
+  // queued after releasing ChildListLock.
   fbl::RefPtr<VmObjectPaged> maybe_parent;
 
   // Re-home all our children with any parent that we have.
@@ -148,12 +150,12 @@ void VmObjectPaged::RehomeChildrenOnDestroy() {
       }
     }
   }
-  if (maybe_parent) {
-    // As we constructed a RefPtr to our parent, and we are in our own destructor, there is now
-    // the potential for recursive destruction if we need to delete the parent due to holding the
-    // last ref, hit this same path, etc.
-    VmDeferredDeleter::DoDeferredDelete(VmObjectPaged::into_vm_object(ktl::move(maybe_parent)));
-  }
+  // Drop maybe_parent outside ChildListLock. RehomeChildrenOnDestroy is only called from
+  // ~VmObjectPaged via DeferredDeleter's drain loop, which keeps an active DeferredDeleteScope
+  // installed on the current thread (including during enqueue_without_scope's synchronous fallback
+  // when no entry-point scope was present), so a 1->0 downref always appends to that scope rather
+  // than recursing into ~VmObjectPaged.
+  maybe_parent.reset();
 }
 
 void VmObjectPaged::DestructorHelper() {

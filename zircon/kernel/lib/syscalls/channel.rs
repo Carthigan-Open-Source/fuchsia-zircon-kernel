@@ -6,6 +6,7 @@
 
 use crate::counters::define_kcounter;
 use crate::kernel::deadline::{Deadline, InstantUnknown};
+use crate::kernel::deferred_deleter::drain_current;
 use crate::object::{
     ChannelDispatcher, HandleValue, MessagePacket, MessagePacketPtr, ProcessDispatcher,
     ReadHandles, ThreadDispatcher, WriteHandles,
@@ -436,6 +437,18 @@ fn channel_call_noretry<W: WriteHandles, R: ReadHandles>(
         size_of::<zx_txid_t>(),
     )?;
 
+    // Drain any `VmObject` queued during a non-waiting page fault in `args.read()` or
+    // `prepare_write` (message bytes, iovecs, or handle arrays) so its destructor is not held back
+    // for the duration of `ChannelDispatcher::call`.
+    lockdep::assert_no_locks_held();
+    // SAFETY: Syscalls execute in blockable user thread context (`!blocking_disallowed()`) with
+    // interrupts enabled and no aliasing Rust references to `do_syscall`'s installed
+    // `DeferredDeleteScope` (`proc` is a raw-pointer `CurrentProcessDispatcher`, not a `&Thread`
+    // borrow). `lockdep::assert_no_locks_held()` above checks no lockdep-tracked locks are held
+    // (when lockdep is enabled), and `channel_call_noretry` holds no spinlocks,
+    // `ChainLockTransaction`, or untracked locks after `prepare_write` returns.
+    unsafe { drain_current() };
+
     let deadline = Deadline::new(InstantUnknown(deadline), proc.get_timer_slack_policy());
 
     // Write message and wait for reply, deadline, or cancellation.
@@ -451,6 +464,16 @@ fn channel_call_finish<R: ReadHandles>(
     actual_bytes: UserOutPtr<u32>,
     actual_handles: UserOutPtr<u32>,
 ) -> Result<(), Status> {
+    // Drain any `VmObject` queued during a non-waiting page fault in `args.read()` so its
+    // destructor is not held back for the duration of `ChannelDispatcher::resume_interrupted_call`.
+    lockdep::assert_no_locks_held();
+    // SAFETY: Syscalls execute in blockable user thread context (`!blocking_disallowed()`) with
+    // interrupts enabled and no aliasing Rust references to `do_syscall`'s installed
+    // `DeferredDeleteScope`. `lockdep::assert_no_locks_held()` above checks no lockdep-tracked
+    // locks are held (when lockdep is enabled), and `channel_call_finish` holds no spinlocks,
+    // `ChainLockTransaction`, or untracked locks.
+    unsafe { drain_current() };
+
     let waiter = ThreadDispatcher::get_current_message_waiter();
     let proc = ProcessDispatcher::get_current();
     let deadline = Deadline::new(InstantUnknown(deadline), proc.get_timer_slack_policy());

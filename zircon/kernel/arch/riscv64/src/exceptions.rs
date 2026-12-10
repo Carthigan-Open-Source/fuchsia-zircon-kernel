@@ -321,8 +321,10 @@ unsafe fn try_dispatch_user_exception(
 /// `VmAspace` for user addresses), `frame` is null (only on fatal kernel faults) or points to a
 /// valid, writable, unaliased [`Iframe`] on the current stack, and whenever `user` or non-capturing
 /// `data_fault_resume` holds, blocking is permitted once interrupts are enabled with no spinlocks,
-/// thread/dispatcher/lockdep-tracked locks, conflicting VM locks, or active `ChainLockTransaction`
-/// held.
+/// thread/dispatcher/lockdep-tracked locks, untracked locks conflicting with fault resolution or
+/// queued deferred-deletion object destructors, conflicting VM locks, or active
+/// `ChainLockTransaction` held, and no aliasing Rust references to any already-installed
+/// `DeferredDeleteScope`.
 unsafe fn riscv64_page_fault_handler(cause: i64, tval: u64, frame: *mut Iframe, user: bool) {
     let mut pf_flags = VMM_PF_FLAG_NOT_PRESENT;
     if cause == RISCV64_EXCEPTION_STORE_PAGE_FAULT {
@@ -407,8 +409,10 @@ unsafe fn riscv64_page_fault_handler(cause: i64, tval: u64, frame: *mut Iframe, 
     super::arch::arch_enable_ints();
     crate::kernel::stats::inc_page_faults();
     // SAFETY: The current CPU has a running `Thread` (with an attached user `VmAspace` for user
-    // addresses), interrupts are enabled, blocking is permitted, and no spinlocks, lockdep-tracked
-    // locks, conflicting VM locks, or active `ChainLockTransaction` are held.
+    // addresses), interrupts are enabled, blocking is permitted, no spinlocks, lockdep-tracked
+    // locks, untracked locks conflicting with fault resolution or queued deferred-deletion object
+    // destructors, conflicting VM locks, or active `ChainLockTransaction` are held, and any
+    // already-installed `DeferredDeleteScope` has no aliasing Rust references.
     let pf_status = unsafe { crate::vm::page_fault_handler(tval as usize, pf_flags) };
     super::arch::arch_disable_ints();
     let Err(pf_status) = pf_status else {
@@ -625,8 +629,10 @@ unsafe fn riscv64_syscall_handler(frame: *mut Iframe) {
 /// `pc` and `status` on the current stack, and whenever `status` indicates a U-mode trap or
 /// kernel user-copy fault (or rescheduling/pending-signal handling runs on exit),
 /// `ConstructFirstThread` has completed (`THREAD_RUNNING` thread with an attached user `VmAspace`
-/// for user addresses), blocking is permitted, and no spinlocks, thread/dispatcher/lockdep-tracked
-/// locks, conflicting VM locks, or active `ChainLockTransaction` are held.
+/// for user addresses), blocking is permitted, no spinlocks, thread/dispatcher/lockdep-tracked
+/// locks, untracked locks conflicting with fault resolution or queued deferred-deletion object
+/// destructors, conflicting VM locks, or active `ChainLockTransaction` are held, and any
+/// already-installed `DeferredDeleteScope` has no aliasing Rust references.
 unsafe fn riscv64_exception_handler(frame: *mut Iframe, pc: u64, status: u64, cause: i64) {
     // SAFETY: the trap stub passes the frame it just built along with copies of pc
     // and status taken from the same trap; these assertions check they agree.
@@ -677,8 +683,9 @@ unsafe fn riscv64_exception_handler(frame: *mut Iframe, pc: u64, status: u64, ca
             | RISCV64_EXCEPTION_LOAD_PAGE_FAULT
             | RISCV64_EXCEPTION_STORE_PAGE_FAULT => {
                 EXCEPTIONS_PAGE_FAULT.add(1);
-                // SAFETY: `frame` is the live trap frame the stub passed in, and `user`
-                // records whether the trap came from user mode.
+                // SAFETY: Upholds the [`riscv64_page_fault_handler`] preconditions via
+                // [`riscv64_exception_handler`]'s `# Safety` contract: `frame` is the live trap
+                // frame the stub passed in, and `user` records whether the trap came from U-mode.
                 unsafe { riscv64_page_fault_handler(cause, tval, frame, user) };
             }
             RISCV64_EXCEPTION_IADDR_MISALIGN
@@ -861,7 +868,7 @@ pub unsafe extern "C" fn arch_iframe_process_pending_signals(iframe: *mut Iframe
 /// - The calling CPU is executing in S-mode with `ConstructFirstThread` completed.
 /// - If `context.frame` is non-null, it is aligned and points to a valid, initialized [`Iframe`]
 ///   with no conflicting mutable references, and when `is_user_accessible(frame.regs.sp)` holds,
-///   blocking is permitted with no spinlocks or lockdep-tracked locks held.
+///   all non-buffer preconditions of [`arch_copy_from_user`] hold.
 #[cold]
 #[inline(never)]
 pub unsafe fn arch_dump_exception_context(context: &ArchExceptionContext) {
@@ -883,9 +890,9 @@ pub unsafe fn arch_dump_exception_context(context: &ArchExceptionContext) {
     if is_user_accessible(usp) {
         let mut buf = [0u8; 256];
         // SAFETY: `buf` is a live local sized for the read with no other references. This
-        // function's contract guarantees `ConstructFirstThread` has completed and, since
-        // `usp` is user-accessible, that blocking is permitted with no spinlocks or
-        // lockdep-tracked locks held. `arch_copy_from_user` checks the user range itself.
+        // function's `# Safety` contract guarantees `ConstructFirstThread` has completed and,
+        // since `usp` is user-accessible, upholds all non-buffer preconditions of
+        // `arch_copy_from_user`. `arch_copy_from_user` checks the user range itself.
         if unsafe {
             arch_copy_from_user(
                 buf.as_mut_ptr().cast::<core::ffi::c_void>(),

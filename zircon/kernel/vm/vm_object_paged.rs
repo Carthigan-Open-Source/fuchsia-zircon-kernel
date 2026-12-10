@@ -325,17 +325,17 @@ struct ReferenceListTag;
 /// Same layout as the C++ `VmObjectPaged` (asserted against `bindings::VmObjectPaged` and
 /// `VmObjectPagedLayout` below). Embeds `vmo` (`VmObject`) at offset 0 so `&VmObjectPaged` /
 /// `RefPtr<VmObjectPaged>` can upcast to `&VmObject` / `RefPtr<VmObject>`, and
-/// `VmObject::as_paged` / `VmObject::downcast_paged` / `VmObject::recycle` can downcast back when
-/// `is_paged()`.
+/// `VmObject::as_paged` / `VmObject::downcast_paged` / `VmObject::destroy_deferred` can downcast
+/// back when `is_paged()`.
 ///
 /// Instances are allocated and destroyed by C++ (`VmObjectPaged::Create*`, `CreateClone`,
 /// `CreateChild*`, and `~VmObjectPaged()`). Every field mutated while the object is live resides
-/// inside `UnsafeCell` (`KCell`, `DoublyLinkedListNode`, `SinglyLinkedListNode`, or atomics),
-/// while `vmo.canary`, `vmo.options`, `cow_pages`, `cow_range`, and struct padding are immutable
-/// while live. `VmObjectPaged::VmObjectPaged` exposes full enclosing allocation provenance via
+/// inside `UnsafeCell` (`KCell`, `DoublyLinkedListNode`, `DeferredDeleteNode`, or atomics), while
+/// `vmo.canary`, `vmo.options`, `cow_pages`, `cow_range`, and struct padding are immutable while
+/// live. `VmObjectPaged::VmObjectPaged` exposes full enclosing allocation provenance via
 /// `rust_vm_object_expose_provenance` before publication, and [`VmObjectPaged::as_raw`] and
-/// [`VmObjectPaged::recycle`] recover that exposed provenance so C++ methods and teardown never
-/// write or deallocate through read-only `&VmObjectPaged` provenance.
+/// [`VmObject::destroy_deferred`] recover that exposed provenance so C++ methods and teardown
+/// never write or deallocate through read-only `&VmObjectPaged` provenance.
 // LINT.IfChange(VmObjectPagedLayout)
 #[derive(DoublyLinkedListContainable)]
 #[repr(C)]
@@ -475,7 +475,7 @@ zr::static_assert!(
         == bindings::VmObjectPagedLayout_kUserStreamSizeAlign
 );
 
-// Manual `Send` and `Sync` impls are required because `vmo`, `reference_list_node_state`,
+// Manual `Send` and `Sync` impls are required because `reference_list_node_state`,
 // `reference_list`, `parent`, `cow_pages`, and `user_stream_size` contain raw pointers or
 // opaque/FFI-bridged refcounted types that do not auto-implement `Send + Sync`.
 //
@@ -487,8 +487,8 @@ zr::static_assert!(
 // - `vmo`: Embedded at offset 0 of a heap-allocated `VmObjectPaged`. Its `ref_count`
 //   (`fbl::RefCounted`) and `user_id` (`RelaxedAtomicU64`) are atomic, `canary` and `options` are
 //   plain data immutable while live, and its intrusive list nodes, `MappingTree`, raw pointers,
-//   metadata, and `deferred_deleter` reference only kernel-global lists and heap allocations with
-//   no per-thread state.
+//   metadata, and `delete_node` reference only kernel-global lists and heap allocations with
+//   no per-thread state (until `delete_node` is exclusively owned during deferred deletion).
 // - `reference_list_node_state`, `reference_list`: Intrusive doubly-linked list node and list
 //   storing non-owning pointers to other kernel-heap `VmObjectPaged` instances sharing the same
 //   `VmCowPages` lock, with no thread-local affinity.
@@ -506,18 +506,20 @@ zr::static_assert!(
 // - Atomic refcounting and cross-thread `recycle`: `HasRefCount::ref_count` delegates to
 //   `vmo.ref_count()`, whose `RefCounted::release` performs a `Release` atomic decrement paired
 //   with an `Acquire` fence on the last reference so all prior accesses on other threads
-//   happen-before `VmObjectPaged::recycle` -> `cpp_vm_object_paged_free` (`delete vmo`), which is
-//   valid on any kernel thread in thread context.
+//   happen-before `VmObjectPaged::recycle` -> `DeferredDeleter` ->
+//   `VmObjectPaged::destroy_deferred` -> `cpp_vm_object_paged_free` (`delete vmo`), which is valid
+//   on any kernel thread in thread context.
 unsafe impl Send for VmObjectPaged {}
 
 // SAFETY: Sharing `&VmObjectPaged` concurrently across multiple kernel threads cannot cause data
 // races or unsynchronized interior mutation:
 // - `vmo`: `canary`, `options`, and struct padding are immutable while live; `ref_count`
 //   (`fbl::RefCounted`) and `user_id` (`RelaxedAtomicU64`) use atomic operations;
-//   `child_list_node`, `global_list_node`, and `deferred_deleter` are private intrusive list nodes
-//   backed by internal `UnsafeCell`s and accessed only under `VmObject::ChildListLock`,
-//   `ALL_VMOS.lock`, and `DEFERRED_DELETER`, respectively; and every remaining live-mutated field
-//   lives inside `KCell` (`UnsafeCell`) and is accessed only while holding its respective mutex.
+//   `child_list_node` and `global_list_node` are private intrusive list nodes backed by internal
+//   `UnsafeCell`s and accessed only under `VmObject::ChildListLock` and `ALL_VMOS.lock`,
+//   respectively; `delete_node` (`DeferredDeleteNode`) is `Sync` and only mutated under exclusive
+//   ownership after `ref_count` reaches zero; and every remaining live-mutated field lives inside
+//   `KCell` (`UnsafeCell`) and is accessed only while holding its respective mutex.
 // - `reference_list_node_state`, `reference_list`: Backed by internal `UnsafeCell`s
 //   (`DoublyLinkedListNode` and `KCell`) and accessed only while holding the shared `VmCowPages`
 //   lock (`self.cow_pages.lock_ref()`), except during exclusive construction/destruction.
@@ -535,8 +537,12 @@ unsafe impl Send for VmObjectPaged {}
 //   operations via its `KMutex<TrackedMutex>` and `AtomicU64` (`get_stream_size`).
 // - Atomic refcounting and cross-thread `recycle`: Concurrent `RefPtr::from_ref`, `Clone`, and
 //   `Drop` operations across threads synchronize via `vmo.ref_count()`'s atomic counter, ensuring
-//   `VmObjectPaged::recycle` runs only after the final reference is released and all shared
-//   borrows across threads have ended.
+//   `VmObjectPaged::recycle` runs only after the final strong reference is released. Non-owning
+//   list walkers (`ALL_VMOS`, `ChildListLock`, and `VmCowPages` `paged_ref_`/`reference_list_`)
+//   may still form shared borrows concurrently after `ref_count == 0` until
+//   `VmObjectPaged::destroy_deferred` unlinks under those locks; they only read immutable fields
+//   or access synchronized interior-mutable fields (`UnsafeCell`/atomics), never mutating
+//   immutable fields or calling `AddRef`.
 unsafe impl Sync for VmObjectPaged {}
 
 // Compile-time check that `VmObjectPaged` and `RefPtr<VmObjectPaged>` implement `Send + Sync`, and
@@ -548,7 +554,7 @@ const _: () = {
         assert_send_sync(vmo_paged);
         assert_send_sync(ref_ptr);
         let VmObjectPaged {
-            vmo: _,
+            vmo,
             reference_list_node_state: _,
             reference_list: _,
             parent: _,
@@ -556,6 +562,7 @@ const _: () = {
             cow_range,
             user_stream_size: _,
         } = vmo_paged;
+        assert_send_sync(vmo);
         assert_send_sync(cow_range);
     };
 };
@@ -1988,12 +1995,16 @@ impl VmObjectPaged {
     ///   `!write`), and only with atomic accesses or out-of-line assembly, since the page may be
     ///   concurrently accessed through user, kernel, or device mappings.
     /// - If `copyfunc` can return `Err(UserCopyCaptureFaultsError { fault_info: Some(_), .. })`,
-    ///   the caller must be in thread context (`thread::current_get()` non-null and initialized)
-    ///   with interrupts enabled, blocking permitted, no spinlocks or locks held other than an
-    ///   untracked outer mutex disjoint from VMO, VM-fault, and page-request locks, and (for
-    ///   non-kernel fault addresses) either a user thread or a kernel thread with an attached
-    ///   initialized, non-unified `Type::User` `VmAspace` (the `# Safety` contract of
-    ///   `thread::soft_fault_in_range`).
+    ///   the caller must uphold the `# Safety` contract of
+    ///   [`thread::soft_fault_in_range`](crate::kernel::thread::soft_fault_in_range) (for
+    ///   non-`ACCESS` faults): called from thread context (`THREAD_RUNNING`,
+    ///   `thread::current_get()` non-null and initialized) with interrupts enabled (once the
+    ///   scheduler is active on the calling CPU), blocking permitted (`!blocking_disallowed()`),
+    ///   no spinlocks, active `ChainLockTransaction`, or locks held other than an untracked outer
+    ///   mutex disjoint from VMO, VM-fault, page-request, and queued deferred-deletion object
+    ///   destructor locks, no aliasing Rust references to any installed `DeferredDeleteScope` on
+    ///   the calling thread, and (for non-kernel fault addresses) either a user thread or a kernel
+    ///   thread with an attached initialized, non-unified `Type::User` `VmAspace`.
     ///
     /// # Safety-usable invariant
     ///
@@ -2202,9 +2213,10 @@ impl VmObjectPaged {
             if let Err(UserCopyCaptureFaultsError { fault_info: Some(info), .. }) = copy_result {
                 core::hint::cold_path();
                 let to_fault = len - dest_offset;
-                // SAFETY: The VMO lock guard was just dropped, and per `# Safety`, callers whose
-                // `copyfunc` returns `fault_info: Some(_)` uphold `thread::soft_fault_in_range`'s
-                // preconditions.
+                // SAFETY: The VMO lock guard was just dropped, and per `read_write_internal`'s
+                // `# Safety` contract, callers whose `copyfunc` returns `fault_info: Some(_)`
+                // uphold all preconditions of `thread::soft_fault_in_range` (including
+                // non-`ACCESS` deferred-deletion locking and unaliased `DeferredDeleteScope`).
                 status =
                     unsafe { thread::soft_fault_in_range(info.pf_va, info.pf_flags, to_fault) };
             } else if status == Err(Status::SHOULD_WAIT) {
@@ -2244,10 +2256,10 @@ impl VmObjectPaged {
     pub fn into_vm_object(this: RefPtr<Self>) -> RefPtr<VmObject> {
         // SAFETY: `VmObject` is the offset-0 private base subobject of `VmObjectPaged` and shares
         // the exact same `RefCountedUpgradeable` counter (`VmObjectPaged::ref_count` forwards to
-        // `VmObject::ref_count`). `VmObject::recycle` dispatches directly to
-        // `VmObjectPaged::recycle` when `is_paged()` is true, deleting the derived `VmObjectPaged`.
-        // `RefPtr::cast` consumes `this` without dereferencing, preserving the full
-        // `VmObjectPaged` allocation provenance.
+        // `VmObject::ref_count`). `VmObject::recycle` enqueues onto `DeferredDeleter`, which later
+        // dispatches via `VmObject::destroy_deferred` to `VmObjectPaged::destroy_deferred` when
+        // `is_paged()` is true, deleting the derived `VmObjectPaged`. `RefPtr::cast` consumes
+        // `this` without dereferencing, preserving the full `VmObjectPaged` allocation provenance.
         unsafe { this.cast::<VmObject>() }
     }
 
@@ -2961,7 +2973,7 @@ impl VmObjectInterface for VmObjectPaged {
         lockdep::assert_no_locks_held();
 
         // SAFETY: `read_routine` only reads `[src, src + copy_len)`, and all
-        // `thread::soft_fault_in_range` preconditions are forwarded from
+        // `read_write_internal` / `thread::soft_fault_in_range` preconditions are forwarded from
         // `VmObjectInterface::read_user_bytes`'s `# Safety` contract.
         unsafe { self.read_write_internal(offset, size, false, options, read_routine) }
     }
@@ -3012,7 +3024,7 @@ impl VmObjectInterface for VmObjectPaged {
         lockdep::assert_no_locks_held();
 
         // SAFETY: `write_routine` only writes `[dst, dst + copy_len)`, and all
-        // `thread::soft_fault_in_range` preconditions are forwarded from
+        // `read_write_internal` / `thread::soft_fault_in_range` preconditions are forwarded from
         // `VmObjectInterface::write_user_bytes`'s `# Safety` contract.
         unsafe { self.read_write_internal(offset, size, true, options, write_routine) }
     }
@@ -3877,44 +3889,71 @@ impl HasRefCount for VmObjectPaged {
     }
 }
 
-// SAFETY: `VmObjectPaged` instances are only allocated by C++ `new` (`allocate` always fails, so
-// every pointer passed to `recycle` came from C++). `HasRefCount::ref_count` is the single
-// `RefCountedUpgradeable` counter of the private `VmObject` base, shared with every
-// `RefPtr<VmObject>` to it, so all `RefPtr`s to the object agree on which release is the last and
-// `recycle` runs exactly once per object. `cpp_vm_object_paged_free` deletes the complete
-// `VmObjectPaged`, which is the same path `VmObject::recycle` dispatches to when the last
-// reference is a `RefPtr<VmObject>`.
-unsafe impl Recyclable for VmObjectPaged {
-    /// Destroys and frees a C++-heap-allocated `VmObjectPaged` whose final reference has been
-    /// released.
-    ///
-    /// Kept cold and out of line so destruction is not inlined into every `RefPtr<VmObjectPaged>`
-    /// drop site.
+impl VmObjectPaged {
+    /// Destroys and frees a C++-heap-allocated `VmObjectPaged` once popped from
+    /// [`DeferredDeleteScope`](crate::kernel::deferred_deleter::DeferredDeleteScope).
     ///
     /// # Safety
     ///
-    /// See [`Recyclable::recycle`]: the final strong reference count on `ptr` was just dropped,
-    /// `ptr` points to a live, initialized C++-heap-allocated `VmObjectPaged` whose full enclosing
-    /// allocation provenance was exposed via `rust_vm_object_expose_provenance`, and any
-    /// concurrent accesses prior to destructor unlinking (such as `ALL_VMOS` enumeration,
-    /// `VmCowPages` backlink queries, or sibling `ChildListLock` updates) use only shared
-    /// references and synchronized interior-mutable fields without mutating immutable fields
-    /// (`vmo.options`, `vmo.canary`, `cow_pages`, `cow_range`, or padding) or calling `AddRef`.
-    #[cold]
-    #[inline(never)]
-    unsafe fn recycle(ptr: NonNull<Self>) {
-        // Recover full read/write/dealloc allocation provenance exposed at `VmObjectPaged`
-        // construction, in case the final `RefPtr<VmObjectPaged>` was created via
-        // `RefPtr::from_ref(&paged)` (whose `NonNull` carries shared/read-only provenance over
-        // immutable fields such as `vmo.canary`, `cow_pages`, `cow_range`, and struct padding).
-        let raw =
-            core::ptr::with_exposed_provenance_mut::<bindings::VmObjectPaged>(ptr.addr().get());
-        // SAFETY: Caller guarantees `ptr` is the last reference to a live C++-heap-allocated
-        // `VmObjectPaged` whose full enclosing allocation provenance was exposed at construction
-        // via `rust_vm_object_expose_provenance`.
+    /// The caller must ensure:
+    ///
+    /// - `ptr` points to a live, initialized C++-heap-allocated `VmObjectPaged` carrying full
+    ///   enclosing read/write/dealloc allocation provenance (recovered via
+    ///   `NonNull::with_exposed_provenance` from `rust_vm_object_expose_provenance`), whose final
+    ///   strong reference count has reached zero and whose embedded `delete_node` is unqueued.
+    /// - Any concurrent accesses prior to destructor unlinking (such as `ALL_VMOS` enumeration,
+    ///   `VmCowPages` backlink queries, or sibling `ChildListLock` updates) use only shared
+    ///   references and synchronized interior-mutable fields without mutating immutable fields
+    ///   (`vmo.options`, `vmo.canary`, `cow_pages`, `cow_range`, or padding) or calling `AddRef`.
+    /// - The calling CPU's current `Thread` pointer is initialized (after `construct_first_thread`
+    ///   / `create_idle_thread`) in blockable thread context (`!blocking_disallowed()`), with
+    ///   interrupts enabled (once the scheduler is active on the calling CPU), no spinlocks,
+    ///   `ChainLockTransaction`, or locks conflicting with `~VmObjectPaged()` held, and no
+    ///   aliasing Rust references to any installed `DeferredDeleteScope` on the calling thread
+    ///   (because `~VmObjectPaged()` drops parent `RefPtr`s and transitively enqueues deferred
+    ///   deletions).
+    /// - Ownership is consumed: `ptr` must not be used after this call.
+    pub(super) unsafe fn destroy_deferred(ptr: NonNull<Self>) {
+        // SAFETY: Caller guarantees `ptr` points to a live C++-heap-allocated `VmObjectPaged`
+        // carrying full enclosing read/write/dealloc provenance, uniquely owned (`refcount == 0`)
+        // and unqueued, with no concurrent mutation of immutable fields or `AddRef` prior to
+        // unlinking, on an initialized `Thread` in blockable context with interrupts enabled, no
+        // spinlocks/`ChainLockTransaction`/conflicting locks held, and no aliasing Rust references
+        // to any installed `DeferredDeleteScope` (as required when `~VmObjectPaged()` drops parent
+        // `RefPtr`s).
         unsafe {
-            bindings::cpp_vm_object_paged_free(raw);
+            bindings::cpp_vm_object_paged_free(ptr.as_ptr().cast::<bindings::VmObjectPaged>());
         }
+    }
+}
+
+// SAFETY: `VmObjectPaged` instances are only allocated by C++ `new` (`allocate` always fails, so
+// every pointer passed to `recycle` came from C++). `HasRefCount::ref_count` is the single
+// `RefCountedUpgradeable` counter of the private `VmObject` base at offset 0, shared with every
+// `RefPtr<VmObject>` to it, so all `RefPtr`s to the object agree on which release is the last and
+// `recycle` runs exactly once per object. Forwarding to `VmObject::recycle` enqueues the object on
+// `DeferredDeleter`, which later invokes `VmObjectPaged::destroy_deferred` ->
+// `cpp_vm_object_paged_free` to delete the complete `VmObjectPaged`.
+unsafe impl Recyclable for VmObjectPaged {
+    /// Enqueues a C++-heap-allocated `VmObjectPaged` whose final reference has been released onto
+    /// the current thread's `DeferredDeleteScope`.
+    ///
+    /// # Safety
+    ///
+    /// See [`Recyclable::recycle`].
+    ///
+    /// # Panics
+    ///
+    /// Same execution-context and panic conditions as [`<VmObject as Recyclable>::recycle`]:
+    /// panics in all builds if `blocking_disallowed()`, and when no `DeferredDeleteScope` is
+    /// installed on the calling thread requires interrupts enabled (once the scheduler is active)
+    /// and no spinlocks, `ChainLockTransaction`, or conflicting locks held.
+    #[inline]
+    unsafe fn recycle(ptr: NonNull<Self>) {
+        // SAFETY: `vmo` is at offset 0 of `VmObjectPaged` (asserted above) and shares its single
+        // reference count with `RefPtr<VmObject>`, so `Recyclable::recycle`'s contract on `ptr`
+        // discharges `<VmObject as Recyclable>::recycle`.
+        unsafe { VmObject::recycle(ptr.cast::<VmObject>()) };
     }
 
     fn allocate(_value: Self) -> Result<NonNull<Self>, AllocError> {

@@ -53,30 +53,34 @@ impl Drop for ContentionTimer<'_> {
 /// Charges the time between `start_ticks` (passed at construction) and its drop to the page
 /// fault runtime statistics of the given thread's `ThreadDispatcher`, if it has one.
 ///
+/// Stores a raw [`ThreadPtr`] rather than `&Thread` so no whole-struct shared reference to
+/// `Thread` stays live across blocking page fault resolution or per-thread raw-pointer updates
+/// (such as `Thread::syscall_deferred_delete_scope`).
+///
 /// This guard is `!Send` and `!Sync` because it must be dropped on `current_thread`.
-pub struct PageFaultTimer<'a> {
-    current_thread: &'a Thread,
+pub struct PageFaultTimer {
+    current_thread: ThreadPtr,
     start_ticks: InstantMonoTicks,
     _marker: PhantomData<*mut ()>,
 }
 
-impl<'a> PageFaultTimer<'a> {
+impl PageFaultTimer {
     /// Starts timing a page fault for `current_thread` from `start_ticks`.
     ///
     /// # Safety
     ///
-    /// `current_thread` must be the current thread, and the timer must be dropped on it.
-    pub unsafe fn new(current_thread: &'a Thread, start_ticks: InstantMonoTicks) -> Self {
+    /// `current_thread` must point to the live current thread, and the timer must be dropped on it
+    /// before that thread exits.
+    pub unsafe fn new(current_thread: ThreadPtr, start_ticks: InstantMonoTicks) -> Self {
         Self { current_thread, start_ticks, _marker: PhantomData }
     }
 }
 
-impl Drop for PageFaultTimer<'_> {
+impl Drop for PageFaultTimer {
     fn drop(&mut self) {
-        // SAFETY: `current_thread` is a live `Thread`, borrowed for the lifetime of `self`, and
-        // is the current thread (guaranteed by the caller of `new`), so its `user_thread` is not
-        // changing concurrently.
-        let user_thread = unsafe { ThreadPtr::from(self.current_thread).user_thread_raw() };
+        // SAFETY: `current_thread` points to the live current thread (guaranteed by the caller of
+        // `new`), so its `user_thread` is not changing concurrently.
+        let user_thread = unsafe { self.current_thread.user_thread_raw() };
         // SAFETY: A non-null `user_thread` is the `ThreadDispatcher` of the current thread, which
         // outlives the `Thread` it is bound to.
         if let Some(user_thread) = unsafe { user_thread.as_ref() } {
@@ -104,14 +108,15 @@ mod tests {
         // SAFETY: `current_get()` returns the non-null current kernel thread, which remains alive
         // for the duration of this test.
         let current = unsafe { &*current_get() };
-        // SAFETY: `current` is the current thread.
-        expect_true!(unsafe { ThreadPtr::from(current).user_thread_raw() }.is_null());
+        let current_ptr = ThreadPtr::from(current);
+        // SAFETY: `current_ptr` is the current thread.
+        expect_true!(unsafe { current_ptr.user_thread_raw() }.is_null());
 
         let start = timer_current_mono_ticks();
-        // SAFETY: `current` is the current thread and the timers are dropped on it.
+        // SAFETY: `current` / `current_ptr` is the current thread and the timers are dropped on it.
         unsafe {
             let _contention = ContentionTimer::new(current, start);
-            let _page_fault = PageFaultTimer::new(current, start);
+            let _page_fault = PageFaultTimer::new(current_ptr, start);
         }
     }
 }

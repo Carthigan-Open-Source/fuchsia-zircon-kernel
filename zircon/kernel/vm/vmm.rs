@@ -7,13 +7,15 @@
 
 use crate::arch_rs::vm::is_user_accessible;
 use crate::arch_rs::{InterruptDisableGuard, blocking_disallowed, ints_disabled};
+use crate::kernel::deferred_deleter::{DeferredDeleteGuard, DeferredDeleteScope};
 use crate::kernel::task_runtime_timers::PageFaultTimer;
-use crate::kernel::thread::{self, Thread};
+use crate::kernel::thread::{self, Thread, ThreadPtr};
 use crate::ktrace::{ArgValue, KTrace};
 use crate::platform_rs::timer::timer_current_mono_ticks;
 use crate::vm::arch_vm_aspace::ArchVmAspace;
 use crate::vm::fault::{self, flag};
 use crate::vm::vm_aspace::VmAspace;
+use core::mem::MaybeUninit;
 use core::ptr::NonNull;
 use debug::{ltracef, tracef};
 use zx_status::Status;
@@ -111,29 +113,44 @@ pub unsafe fn context_switch(oldspace: Option<&VmAspace>, newaspace: Option<&VmA
 /// - Interrupts are enabled (`!ints_disabled()`) and blocking is permitted
 ///   (`!blocking_disallowed()`).
 /// - No spinlocks, active `ChainLockTransaction`, conflicting `ArchVmAspace`/`VmObject` locks, or
-///   (when `pf_flags & flag::ACCESS == 0`) lockdep-tracked locks are held on the calling CPU.
+///   (when `pf_flags & flag::ACCESS == 0`) lockdep-tracked locks or untracked locks conflicting
+///   with fault resolution or queued deferred-deletion object destructors are held on the calling
+///   CPU.
+/// - When `pf_flags & flag::ACCESS == 0`, any already-installed [`DeferredDeleteScope`] on the
+///   calling thread (for example, a syscall's root scope during a kernel usercopy fault) has no
+///   aliasing Rust references.
 #[inline(never)]
 pub unsafe fn page_fault_handler(addr: zx_types::zx_vaddr_t, pf_flags: u32) -> Result<(), Status> {
     debug_assert!(!ints_disabled());
     debug_assert!(!blocking_disallowed());
 
+    // Declared before `_timer` so `_timer` drops (and stops charging page-fault time) before any
+    // installed `_deferred_delete` guard drains queued destructors, while `delete_scope` outlives
+    // `_deferred_delete`. Only entered below once `is_user_accessible(addr)` holds and
+    // `pf_flags & flag::ACCESS == 0`.
+    let mut delete_scope = MaybeUninit::<DeferredDeleteScope>::uninit();
+    let mut _deferred_delete = None;
+
     // hardware fault, mark it as such
     let flags = pf_flags | flag::HW_FAULT;
 
-    let current_thread: *mut Thread = thread::current_get();
-    // SAFETY: The caller guarantees the calling CPU has a constructed, running current `Thread`,
-    // which stays alive while it runs this function.
-    let current_thread: &Thread = unsafe { &*current_thread };
+    let current_thread_raw: *mut Thread = thread::current_get();
+    debug_assert!(!current_thread_raw.is_null());
+    // SAFETY: The caller guarantees the calling CPU has a constructed, running current `Thread`
+    // (non-null), which stays alive while it runs this function.
+    let current_thread = unsafe { ThreadPtr::from_raw(current_thread_raw).unwrap_unchecked() };
     let start_time = timer_current_mono_ticks();
     let trace_start_time = KTrace::timestamp();
-    // SAFETY: `current_thread` is the current thread, and `_timer` is dropped on it before this
-    // function returns.
+    // SAFETY: `current_thread` points to the live current thread, and `_timer` is dropped on it
+    // before this function returns.
     let _timer = unsafe { PageFaultTimer::new(current_thread, start_time) };
 
     if TRACE_PAGE_FAULT != 0 || LOCAL_TRACE != 0 {
+        // SAFETY: `current_thread` points to the live current `Thread`.
+        let thread_name = unsafe { current_thread.name() };
         tracef!(
             "thread {} va {:#x}, flags {:#x} ({})\n",
-            current_thread.name(),
+            thread_name,
             addr,
             flags,
             fault::flags_to_string(flags)
@@ -148,14 +165,29 @@ pub unsafe fn page_fault_handler(addr: zx_types::zx_vaddr_t, pf_flags: u32) -> R
         return Err(Status::NOT_FOUND);
     }
 
+    if pf_flags & flag::ACCESS == 0 {
+        // SAFETY: `delete_scope` is fresh stack storage and `_deferred_delete` drops normally at
+        // function exit on the same thread (before `delete_scope`); by `# Safety`, the calling CPU
+        // has a constructed running `Thread` in blockable thread context (`!blocking_disallowed()`)
+        // with interrupts enabled, no spinlocks, `ChainLockTransaction`, lockdep-tracked locks, or
+        // untracked locks conflicting with fault resolution or queued object destructors held
+        // (since `pf_flags & flag::ACCESS == 0`), and no aliasing Rust references to any
+        // already-installed `DeferredDeleteScope`.
+        _deferred_delete = Some(unsafe { DeferredDeleteGuard::enter(&mut delete_scope) });
+    }
+
     // page fault it
-    // SAFETY: Discharged by this function's `# Safety` contract: `is_user_accessible(addr)`
-    // returned `true` (so `!is_kernel_address(addr)`), the calling CPU has a valid running
-    // `Thread` (with an attached initialized, non-unified `Type::User` `VmAspace` for user
-    // addresses), interrupts are enabled, blocking is allowed, and no spinlocks or active
-    // `ChainLockTransaction` are held. Unless `flags` contains `flag::ACCESS`, no locks are held,
-    // so blocking on page requests is allowed; if it does, no locks conflicting with
-    // `ArchVmAspace`'s internal lock are held.
+    // SAFETY: Discharged by this function's `# Safety` contract and `_deferred_delete` above:
+    // `is_user_accessible(addr)` returned `true` (so `!is_kernel_address(addr)`), the calling CPU
+    // has a valid running `Thread` (with an attached initialized, non-unified `Type::User`
+    // `VmAspace` for user addresses), interrupts are enabled, blocking is allowed, and no spinlocks
+    // or active `ChainLockTransaction` are held. When `flags & flag::ACCESS == 0` (`flag::HW_FAULT`
+    // does not set `flag::ACCESS`), no lockdep-tracked locks or untracked locks conflicting with
+    // fault resolution or queued deferred-deletion object destructors are held, and the active
+    // `DeferredDeleteScope` on the calling thread (either `delete_scope` installed above with no
+    // aliasing Rust references, or an enclosing scope guaranteed unaliased by `# Safety`, with no
+    // whole-struct `&Thread` borrow live here) has no aliasing Rust references; if `flag::ACCESS`
+    // is set, no locks conflicting with `ArchVmAspace`'s internal lock are held.
     let status = translate_page_fault_status(unsafe { thread::page_fault(addr, flags) }, flags);
 
     crate::ktrace::complete!(

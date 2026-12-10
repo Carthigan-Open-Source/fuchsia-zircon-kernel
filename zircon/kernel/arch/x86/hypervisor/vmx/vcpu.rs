@@ -7,7 +7,7 @@
 //! Intel VMX virtual CPU implementation (`VmxVcpu`).
 
 use core::cell::{Cell, UnsafeCell};
-use core::mem::{align_of, size_of};
+use core::mem::{MaybeUninit, align_of, size_of};
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicBool, Ordering};
 use debug::dprintf;
@@ -85,6 +85,7 @@ use crate::hypervisor::ktrace::{VcpuExit, ktrace_vcpu_enter, ktrace_vcpu_exit};
 use crate::kconcurrent::{
     ChainLockProof, NO_IRQ_SAVE_OPTION, clt_tag, single_chain_lock_guard_owned,
 };
+use crate::kernel::deferred_deleter::{DeferredDeleteGuard, DeferredDeleteScope, drain_current};
 use crate::kernel::mp::{self, INVALID_CPU, MpIpiTarget, cpu_num_to_mask};
 use crate::kernel::percpu::PerCpu;
 use crate::kernel::thread::{ContextSwitchFn, MigrateFn, MigrateStage, Thread};
@@ -1182,6 +1183,24 @@ impl VmxVcpu {
         let local_apic_state = vcpu.local_apic_state();
         let pv_clock_state = vcpu.pv_clock_state();
         let (_in_use, current_thread) = common.enter_our_thread()?;
+        lockdep::assert_no_locks_held();
+        // Ensure a `DeferredDeleteScope` is active across the loop (a no-op when nested inside the
+        // `zx_vcpu_enter` syscall root scope) so any `RefPtr` dropped inside `vmexit_handler` while
+        // `AutoVmcs` keeps `ints_disabled()` (for example `pv_clock_*` or `PageRequest::wait`)
+        // appends to the scope instead of hitting `enqueue_without_scope` with interrupts disabled.
+        // Declared before `_defer` and outside the loop so `AutoVmcs` drops (re-enabling
+        // interrupts) and `_defer` restores host MSRs before `_deferred_delete` drains if
+        // outermost.
+        let mut delete_scope = MaybeUninit::<DeferredDeleteScope>::uninit();
+        // SAFETY: `delete_scope` is fresh stack storage that is not active on any thread, and
+        // `_deferred_delete` drops normally at function exit on the same thread after any inner
+        // `AutoVmcs` has dropped (restoring interrupts) and `_defer` has restored host MSRs.
+        // `enter_our_thread` verified an initialized `Thread` in blockable thread context
+        // (`!blocking_disallowed()`) with interrupts enabled and no spinlocks or
+        // `ChainLockTransaction` held, `lockdep::assert_no_locks_held()` checks no lockdep-tracked
+        // locks are held, and `VmxVcpu::enter` is a top-level guest-entry loop called without
+        // locks conflicting with queued destructors.
+        let _deferred_delete = unsafe { DeferredDeleteGuard::enter(&mut delete_scope) };
 
         let msrs_loaded = Cell::new(false);
         let _defer = zr::defer(|| {
@@ -1207,6 +1226,20 @@ impl VmxVcpu {
                 core::hint::cold_path();
                 return Err(err);
             }
+            // Drain any deferred deletions (such as `VmObject`s dropped by `pv_clock_*` or
+            // `PageRequest::wait` during a prior VM exit) outside `AutoVmcs` with interrupts
+            // enabled before entering the guest indefinitely or running the next VM exit (where
+            // `AutoVmcs::invalidate` leaves interrupts disabled until `AutoVmcs` drops).
+            lockdep::assert_no_locks_held();
+            // SAFETY: `_in_use` (`enter_our_thread()`'s runtime `assert!`) verified an initialized
+            // `Thread` in blockable thread context (`!blocking_disallowed()`) with interrupts
+            // enabled and no spinlocks or `ChainLockTransaction` held (and any prior iteration's
+            // `AutoVmcs` has dropped); `lockdep::assert_no_locks_held()` above checks no
+            // lockdep-tracked locks are held (when lockdep is enabled), and `VmxVcpu::enter` is a
+            // top-level guest-entry loop called without locks conflicting with queued destructors;
+            // any active `DeferredDeleteScope` has no aliasing Rust references (the temporary
+            // `&Thread` above has already ended).
+            unsafe { drain_current() };
             // SAFETY: `finish_create` initialized `vmcs_page` (tracked on `last_cpu` and kept
             // allocated until drop), `_in_use` (`enter_our_thread()`'s runtime `assert!`) verified
             // `!ints_disabled()`, `!blocking_disallowed()`, and `num_spinlocks_held() == 0` (which

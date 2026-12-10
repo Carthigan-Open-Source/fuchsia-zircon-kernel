@@ -1345,17 +1345,27 @@ impl VmAspace {
     /// # Safety
     ///
     /// The calling thread must hold no locks (other than an untracked outer mutex disjoint from VM
-    /// fault and page-request locks). If `flags` contains
-    /// [`fault::flag::ACCESS`](super::fault::flag::ACCESS), the arch aspace is initialized and
-    /// this aspace is not unified; otherwise this is a user or guest-physical aspace.
+    /// fault, page-request, and queued deferred-deletion object destructor locks). If `flags`
+    /// contains [`fault::flag::ACCESS`](super::fault::flag::ACCESS), the arch aspace is
+    /// initialized and this aspace is not unified. Otherwise:
+    ///
+    /// * `self` is a user or guest-physical aspace.
+    /// * The calling CPU's current `Thread` pointer is initialized in blockable thread context
+    ///   (`!blocking_disallowed()`), with interrupts enabled (once the scheduler is active on the
+    ///   calling CPU).
+    /// * The calling thread holds no `VmObject` lock, spinlock, `ChainLockTransaction`, or lock
+    ///   conflicting with fault resolution or queued deferred-deletion object destructors.
+    /// * Any installed
+    ///   [`DeferredDeleteScope`](crate::kernel::deferred_deleter::DeferredDeleteScope) on the
+    ///   calling thread has no aliasing Rust references.
     pub unsafe fn soft_fault(&self, va: usize, flags: u32) -> Result<(), Status> {
         // Soft faults may need to take arbitrary locks and wait on page requests, so ensure our
         // caller is not holding any locks even if this particular fault is an access fault.
         lockdep::assert_no_locks_held();
         // With the current implementation we can just reuse the internal `page_fault` mechanism.
-        // SAFETY: The calling thread holds no locks (other than an untracked disjoint outer
-        // mutex). If `flags` contains `pf_flag::ACCESS`, the arch aspace is initialized and this
-        // aspace is not unified; otherwise this is a user or guest-physical aspace.
+        // SAFETY: Caller upholds all `# Safety` preconditions of `Self::page_fault` for both the
+        // `pf_flag::ACCESS` and non-`pf_flag::ACCESS` paths (`pf_flag::SW_FAULT` does not alter
+        // `pf_flag::ACCESS`).
         unsafe { self.page_fault(va, flags | pf_flag::SW_FAULT) }
     }
 
@@ -1371,9 +1381,19 @@ impl VmAspace {
     /// # Safety
     ///
     /// The calling thread must hold no locks (other than an untracked outer mutex disjoint from VM
-    /// fault and page-request locks). If `flags` contains
-    /// [`fault::flag::ACCESS`](super::fault::flag::ACCESS), the arch aspace is initialized and
-    /// this aspace is not unified; otherwise this is a user or guest-physical aspace.
+    /// fault, page-request, and queued deferred-deletion object destructor locks). If `flags`
+    /// contains [`fault::flag::ACCESS`](super::fault::flag::ACCESS), the arch aspace is
+    /// initialized and this aspace is not unified. Otherwise:
+    ///
+    /// * `self` is a user or guest-physical aspace.
+    /// * The calling CPU's current `Thread` pointer is initialized in blockable thread context
+    ///   (`!blocking_disallowed()`), with interrupts enabled (once the scheduler is active on the
+    ///   calling CPU).
+    /// * The calling thread holds no `VmObject` lock, spinlock, `ChainLockTransaction`, or lock
+    ///   conflicting with fault resolution or queued deferred-deletion object destructors.
+    /// * Any installed
+    ///   [`DeferredDeleteScope`](crate::kernel::deferred_deleter::DeferredDeleteScope) on the
+    ///   calling thread has no aliasing Rust references.
     pub unsafe fn soft_fault_in_range(
         &self,
         va: usize,
@@ -1411,9 +1431,12 @@ impl VmAspace {
         let va_page_base = kernel_page::round_down(va);
         let last_page_base = kernel_page::round_down(range_end);
         let extra_pages = last_page_base.wrapping_sub(va_page_base) / kernel_page::SIZE;
-        // SAFETY: The calling thread holds no locks (other than an untracked disjoint outer
-        // mutex), `va_page_base` is page-aligned, and `extra_pages` is less than `usize::MAX`.
-        // This is a user or guest-physical aspace.
+        // SAFETY: `va_page_base` is page-aligned and `extra_pages` is less than `usize::MAX`.
+        // Since `pf_flag::ACCESS` is not set, `# Safety` guarantees `self` is a user or
+        // guest-physical aspace, the calling CPU has an initialized `Thread` in blockable thread
+        // context (`!blocking_disallowed()`) with interrupts enabled (once the scheduler is active
+        // on the calling CPU), no locks are held (other than an untracked disjoint outer mutex),
+        // and any installed `DeferredDeleteScope` is unaliased.
         unsafe { self.page_fault_internal(va_page_base, flags, extra_pages) }
     }
 
@@ -1442,9 +1465,18 @@ impl VmAspace {
     /// # Safety
     ///
     /// If `flags` contains [`fault::flag::ACCESS`](super::fault::flag::ACCESS), the arch aspace is
-    /// initialized and this aspace is not unified. Otherwise may block on page requests and the
-    /// calling thread must hold no locks (other than an untracked outer mutex disjoint from VM
-    /// fault and page-request locks), and this is a user or guest-physical aspace.
+    /// initialized and this aspace is not unified. Otherwise may block on page requests and:
+    ///
+    /// * `self` is a user or guest-physical aspace.
+    /// * The calling CPU's current `Thread` pointer is initialized in blockable thread context
+    ///   (`!blocking_disallowed()`), with interrupts enabled (once the scheduler is active on the
+    ///   calling CPU).
+    /// * The calling thread holds no locks (other than an untracked outer mutex disjoint from VM
+    ///   fault, page-request, and queued deferred-deletion object destructor locks), including no
+    ///   `VmObject` lock, spinlock, or `ChainLockTransaction`.
+    /// * Any installed
+    ///   [`DeferredDeleteScope`](crate::kernel::deferred_deleter::DeferredDeleteScope) on the
+    ///   calling thread has no aliasing Rust references.
     pub unsafe fn page_fault(&self, mut va: usize, flags: u32) -> Result<(), Status> {
         // If the fault was actually an access fault, handle that and return.
         if flags & pf_flag::ACCESS != 0 {
@@ -1460,9 +1492,12 @@ impl VmAspace {
         // suitable for passing to `page_fault_internal`.
         va = kernel_page::round_down(va);
 
-        // SAFETY: The calling thread holds no locks (other than an untracked disjoint outer
-        // mutex), `va` is page-aligned, and `additional_pages` is 0. This is a user or
-        // guest-physical aspace.
+        // SAFETY: `va` is page-aligned and `additional_pages` is 0. Since `pf_flag::ACCESS` is not
+        // set, `# Safety` guarantees `self` is a user or guest-physical aspace, the calling CPU has
+        // an initialized `Thread` in blockable thread context (`!blocking_disallowed()`) with
+        // interrupts enabled (once the scheduler is active on the calling CPU), no locks are held
+        // (other than an untracked disjoint outer mutex), and any installed `DeferredDeleteScope`
+        // is unaliased.
         unsafe { self.page_fault_internal(va, flags, 0) }
     }
 
@@ -1470,9 +1505,17 @@ impl VmAspace {
     ///
     /// # Safety
     ///
-    /// The calling thread must hold no locks (other than an untracked outer mutex disjoint from VM
-    /// fault and page-request locks), `va` is page-aligned, and `additional_pages` is less than
-    /// `usize::MAX`. This is a user or guest-physical aspace.
+    /// * `self` is a user or guest-physical aspace, `va` is page-aligned, and `additional_pages` is
+    ///   less than `usize::MAX`.
+    /// * The calling CPU's current `Thread` pointer is initialized in blockable thread context
+    ///   (`!blocking_disallowed()`), with interrupts enabled (once the scheduler is active on the
+    ///   calling CPU).
+    /// * The calling thread holds no locks (other than an untracked outer mutex disjoint from VM
+    ///   fault, page-request, and queued deferred-deletion object destructor locks), including no
+    ///   `VmObject` lock, spinlock, or `ChainLockTransaction`.
+    /// * Any installed
+    ///   [`DeferredDeleteScope`](crate::kernel::deferred_deleter::DeferredDeleteScope) on the
+    ///   calling thread has no aliasing Rust references.
     #[inline(never)]
     unsafe fn page_fault_internal(
         &self,
@@ -1546,6 +1589,11 @@ impl VmAspace {
                     page_request.as_ref(),
                 )
             };
+            // Drop `object` and `mapping` before `page_request.wait` so a VMO concurrently
+            // unmapped during this iteration is enqueued and destroyed before blocking on a
+            // pager or PMM allocation (`PageRequest::wait` and `AnonymousPageRequest::allocate`
+            // both drain the active `DeferredDeleteScope` before waiting).
+            drop((object, mapping));
             if status == Err(Status::SHOULD_WAIT) {
                 hint::cold_path();
                 // If the page fault originated in kernel mode (usercopy), we cannot safely suspend

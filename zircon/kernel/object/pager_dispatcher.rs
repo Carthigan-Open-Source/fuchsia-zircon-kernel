@@ -423,8 +423,13 @@ impl PagerDispatcher {
                 Ok(()) => break,
                 Err(Status::SHOULD_WAIT) => {
                     debug_assert!(info.captured_fault_info);
-                    // SAFETY: Called in user thread context with no locks held
-                    // (`lockdep::assert_no_locks_held()` checked on entry).
+                    // SAFETY: Called in blockable user thread context (`!blocking_disallowed()`)
+                    // with interrupts enabled, no spinlocks, `ChainLockTransaction`,
+                    // lockdep-tracked locks (`lockdep::assert_no_locks_held()` checked on entry
+                    // when lockdep is enabled), or untracked locks conflicting with fault
+                    // resolution or queued object destructors held (callers are the top-level
+                    // `zx_pager_query_dirty_ranges` syscall and unit tests), and no aliasing Rust
+                    // references to any active `DeferredDeleteScope`.
                     if unsafe { thread::soft_fault(info.pf_va, info.pf_flags) }.is_err() {
                         return Err(Status::INVALID_ARGS);
                     }
@@ -486,8 +491,12 @@ impl PagerDispatcher {
             let Some(fault_info) = copy_err.fault_info else {
                 return Err(copy_err.status);
             };
-            // SAFETY: Called in user thread context with no locks held
-            // (`lockdep::assert_no_locks_held()` checked on entry).
+            // SAFETY: Called in blockable user thread context (`!blocking_disallowed()`) with
+            // interrupts enabled, no spinlocks, `ChainLockTransaction`, lockdep-tracked locks
+            // (`lockdep::assert_no_locks_held()` checked on entry when lockdep is enabled), or
+            // untracked locks conflicting with fault resolution or queued object destructors held
+            // (callers are the top-level `zx_pager_query_pager_vmo_stats` syscall and unit tests),
+            // and no aliasing Rust references to any active `DeferredDeleteScope`.
             if unsafe { thread::soft_fault(fault_info.pf_va, fault_info.pf_flags) }.is_err() {
                 return Err(Status::INVALID_ARGS);
             }

@@ -82,8 +82,10 @@ pub fn sys_vmo_read(
         )
     })?;
 
-    // SAFETY: Syscall entry runs on an active user thread with interrupts enabled, blocking
-    // permitted, and no locks held.
+    // SAFETY: Syscall entry runs in blockable thread context (`!ints_disabled()`,
+    // `!blocking_disallowed()`) on an initialized `THREAD_RUNNING` user `Thread`, with no locks,
+    // spinlocks, or `ChainLockTransaction`s held and no aliasing Rust references to the syscall's
+    // installed root `DeferredDeleteScope`.
     unsafe { vmo.read(data, offset, len)? };
     Ok(())
 }
@@ -112,8 +114,10 @@ pub fn sys_vmo_write(
         )
     })?;
 
-    // SAFETY: Syscall entry runs on an active user thread with interrupts enabled, blocking
-    // permitted, and no locks held.
+    // SAFETY: Syscall entry runs in blockable thread context (`!ints_disabled()`,
+    // `!blocking_disallowed()`) on an initialized `THREAD_RUNNING` user `Thread`, with no locks,
+    // spinlocks, or `ChainLockTransaction`s held and no aliasing Rust references to the syscall's
+    // installed root `DeferredDeleteScope`.
     unsafe { vmo.write(data, offset, len)? };
     Ok(())
 }

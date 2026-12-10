@@ -26,8 +26,8 @@ pub type ArchExceptionContext = crate::arch_rs::exceptions::ArchExceptionContext
 ///   with no conflicting mutable references (and on x86-64, if it is a kernel-mode frame within the
 ///   current thread's kernel stack, `[frame, min(frame + 256, stack_top))` is mapped with no
 ///   conflicting active `&mut` borrows).
-/// - Blocking is permitted and no spinlocks or lockdep-tracked locks are held when user stack
-///   dumping (`arch_copy_from_user`) runs (unconditionally required on ARM64).
+/// - All non-buffer preconditions of [`crate::arch_rs::arch_copy_from_user`] hold when user stack
+///   dumping runs (unconditionally required on ARM64).
 #[inline]
 pub unsafe fn arch_dump_exception_context(context: &ArchExceptionContext) {
     // SAFETY: Discharged by this function's `# Safety` contract.

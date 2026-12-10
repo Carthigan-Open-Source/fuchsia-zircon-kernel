@@ -2557,7 +2557,9 @@ mod tests {
 
         // Faults on kernel addresses always return ZX_ERR_NOT_FOUND.
         let kernel_va = core::ptr::from_ref(&prev_flow) as usize;
-        // SAFETY: Called from an initialized thread context with no locks held; `kernel_va` is a
+        // SAFETY: Unit tests run on an initialized `THREAD_RUNNING` thread in blockable context
+        // (`!blocking_disallowed()`) with interrupts enabled, no locks or `ChainLockTransaction`
+        // held, and no aliasing Rust references to any `DeferredDeleteScope`; `kernel_va` is a
         // kernel address.
         unsafe {
             expect_err!(page_fault(kernel_va, 0), Status::NOT_FOUND);

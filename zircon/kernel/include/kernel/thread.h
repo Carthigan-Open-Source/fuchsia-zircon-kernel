@@ -518,9 +518,15 @@ struct Thread : public ChainLockable {
     // This function handles faults on the address space containing va. If there is no
     // aspace that contains va, or we don't have access to it, a ZX_ERR_NOT_FOUND is returned.
     //
-    // Calling this method on a pure kernel thread (i.e. one without an associated
-    // `ThreadDispatcher`) is a programming error.
-    // May block on page requests and must be called without locks held.
+    // Must be called in blockable thread context (`!arch_blocking_disallowed()`) with interrupts
+    // enabled (once the scheduler is active on the calling CPU) and no spinlocks or active
+    // `ChainLockTransaction` held. Calling this for a non-kernel `va` on a pure kernel thread
+    // (one without an associated user `VmAspace`) is undefined behavior.
+    //
+    // Unless `flags` contains `VMM_PF_FLAG_ACCESS`, may block on page requests and drain any
+    // installed `DeferredDeleteScope`: must not be called with locks held other than an untracked
+    // outer mutex disjoint from VM fault, page-request, and queued deferred-deletion object
+    // destructor locks, and any installed `DeferredDeleteScope` must remain unaliased.
     static zx_status_t SoftFaultInRange(vaddr_t va, uint flags, size_t len) {
       return rust_thread_current_soft_fault_in_range(va, flags, len);
     }

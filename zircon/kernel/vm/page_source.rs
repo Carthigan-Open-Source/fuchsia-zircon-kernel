@@ -555,17 +555,25 @@ impl PageRequest {
         // The provider can take arbitrarily long to respond (a user pager may never respond), so
         // first destroy anything this thread has queued for deferred destruction. Every user copy
         // that faults on a pager-backed VMO waits here, so a syscall that dropped a `Dispatcher`
-        // before the copy does not hold back its destructor's side effects (`PEER_CLOSED`,
-        // `on_zero_handles`) for the length of the wait. A destructor run here may close or detach
-        // the `PageSource` this request is queued on; `wait_on_request` tolerates that.
-        // SAFETY: Waiting on a page request blocks, so the caller is already required to be on an
-        // initialized `Thread` in blockable thread context (`!blocking_disallowed()`) with
-        // interrupts enabled and no spinlocks, `ChainLockTransaction`, or other locks held
-        // (asserted above when lockdep is enabled). The storage of an installed
-        // `DeferredDeleteScope` is only reached through raw pointers (the `enter_raw` /
-        // `DeferredDeleteGuard::enter` / `enter_syscall_root` contracts), so no Rust reference
-        // aliases the active scope.
-        unsafe { drain_current() };
+        // or `VmObject` before the copy does not hold back its destructor's side effects
+        // (`PEER_CLOSED`, `on_zero_handles`, `ZX_VMO_ZERO_CHILDREN`) for the length of the wait.
+        // A destructor run here may close or detach the `PageSource` this request is queued on;
+        // `wait_on_request` tolerates that. Skip draining when interrupts are still disabled (the
+        // x86 VMX/SVM exit exception where `AutoVmcs::invalidate` / `AutoVmcb::invalidate` leaves
+        // interrupts disabled until the guard drops; those paths drain at the `VmxVcpu::enter` /
+        // `SvmVcpu::enter` loop boundary once interrupts are re-enabled).
+        if !crate::arch_rs::ints_disabled() {
+            // SAFETY: Waiting on a page request blocks, so the caller is already required to be on
+            // an initialized `Thread` in blockable thread context (`!blocking_disallowed()`) with
+            // no spinlocks, `ChainLockTransaction`, lockdep-tracked locks (asserted above when
+            // lockdep is enabled), or untracked locks conflicting with queued object destructors
+            // held (outer untracked mutexes such as `StreamDispatcher::seek_lock` and
+            // `KTraceControl::lock` do not conflict with destructors). Interrupts were just
+            // checked enabled above, and the storage of an installed `DeferredDeleteScope` is only
+            // reached through raw pointers (the `enter_raw` / `DeferredDeleteGuard::enter` /
+            // `enter_syscall_root` contracts), so no Rust reference aliases the active scope.
+            unsafe { drain_current() };
+        }
         let this = self.get_ref();
         let (status, clear_src) = {
             // SAFETY: `PageRequest` is `!Sync`, and `src` is only modified by the thread that owns

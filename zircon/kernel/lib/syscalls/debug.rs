@@ -13,6 +13,7 @@ use syscalls_macro::syscall;
 use zx_status::Status;
 use zx_types::{ZX_RSRC_SYSTEM_DEBUG_BASE, ZX_RSRC_SYSTEM_TRACING_BASE};
 
+use crate::kernel::deferred_deleter::drain_current;
 use crate::ktrace::KTrace;
 use crate::object::{HandleValue, validate_system_resource};
 use crate::platform_rs::debug::{
@@ -148,6 +149,17 @@ pub fn sys_debug_write(ptr: UserInPtr<u8>, mut len: usize) -> Result<(), Status>
     let mut buf = [core::mem::MaybeUninit::<u8>::uninit(); MAX_DEBUG_WRITE_SIZE];
     let slice = ptr.copy_slice_from_user(&mut buf[..len]).map_err(|_| Status::INVALID_ARGS)?;
 
+    // Drain any `VmObject` queued during a non-waiting page fault in `copy_slice_from_user` above
+    // so its destructor is not held back if `dlog_serial_write_interruptible` blocks indefinitely
+    // while serial output is suspended.
+    lockdep::assert_no_locks_held();
+    // SAFETY: Syscalls execute in blockable user thread context (`!blocking_disallowed()`) with
+    // interrupts enabled and no aliasing Rust references to `do_syscall`'s installed
+    // `DeferredDeleteScope`. `lockdep::assert_no_locks_held()` above checks no lockdep-tracked
+    // locks are held (when lockdep is enabled), and `sys_debug_write` holds no spinlocks,
+    // `ChainLockTransaction`, or untracked locks.
+    unsafe { drain_current() };
+
     // This path to serial out arbitrates with the debug log
     // drainer and/or kernel ll debug path to minimize interleaving
     // of serial output between various sources.
@@ -206,6 +218,16 @@ pub fn sys_debug_send_command(
     let cmd_str = core::str::from_utf8(slice).map_err(|_| Status::INVALID_ARGS)?;
     cfg_select! {
         console_enabled => {
+            // Drain any `VmObject` queued during a non-waiting page fault in
+            // `copy_slice_from_user` above before running a potentially blocking console command.
+            lockdep::assert_no_locks_held();
+            // SAFETY: Syscalls execute in blockable user thread context
+            // (`!blocking_disallowed()`) with interrupts enabled and no aliasing Rust references
+            // to `do_syscall`'s installed `DeferredDeleteScope`.
+            // `lockdep::assert_no_locks_held()` above checks no lockdep-tracked locks are held
+            // (when lockdep is enabled), and `sys_debug_send_command` holds no spinlocks,
+            // `ChainLockTransaction`, or untracked locks.
+            unsafe { drain_current() };
             let status = crate::console::console_run_script(cmd_str);
             Status::ok(status)
         }
@@ -228,9 +250,11 @@ pub fn sys_ktrace_read(
 ) -> Result<(), Status> {
     validate_system_resource(handle, ZX_RSRC_SYSTEM_TRACING_BASE)?;
 
-    // SAFETY: Syscall handlers execute in blockable kernel thread context on a valid, initialized
-    // user `Thread` (whose `ProcessDispatcher` user `VmAspace` is resolved by `current_fault`),
-    // and no locks are held on entry to `KTrace::read_user`.
+    // SAFETY: Syscall handlers execute in blockable kernel thread context (`!ints_disabled()`,
+    // `!blocking_disallowed()`) on a valid, initialized `THREAD_RUNNING` user `Thread` (whose
+    // `ProcessDispatcher` user `VmAspace` is resolved by `current_fault`), with zero locks or
+    // `ChainLockTransaction`s held on entry and no aliasing Rust references to the syscall's
+    // installed root `DeferredDeleteScope`.
     let actual = unsafe { KTrace::read_user(data, len) }?;
     out_actual.copy_to_user(&actual)?;
     Ok(())
