@@ -284,15 +284,12 @@ pub struct DLog {
     #[guarded_by(lock)]
     tail: usize,
 
-    /// Used to signal an event from a "safe" context. `set_deadline` calls are serialized by
-    /// `lock` while `lifecycle == Running`, and `cancel` is called in `shutdown` (after
-    /// transitioning `lifecycle` and draining `lock`) and `drop`. See `write` for details.
+    /// Used to signal an event from a "safe" context. `set_oneshot_or_rearm` calls are gated by
+    /// `lock` while `lifecycle == Running` (and synchronized across CPUs and with any in-flight
+    /// callback under `TimerLock`), and `cancel` is called in `shutdown` (after transitioning
+    /// `lifecycle` and draining `lock`) and `drop`. See `write` for details.
     #[pin]
     deferred_signal_timer: Timer,
-
-    /// Indicates there is a pending `deferred_signal_timer`. Used to reduce the
-    /// number of unnecessary timers.
-    pending_deferred_signal: RelaxedAtomicBool,
 
     /// Indicates that the system has begun to panic. When true, `write` will
     /// immediately return an error.
@@ -387,7 +384,6 @@ impl DLog {
             head: KCell::new(0),
             tail: KCell::new(0),
             deferred_signal_timer <- Timer::init(ZX_CLOCK_MONOTONIC),
-            pending_deferred_signal: RelaxedAtomicBool::new(false),
             panic: RelaxedAtomicBool::new(false),
             lifecycle: AtomicU32::new(Lifecycle::Running as u32),
             readers <- ksync::kcell_init(DoublyLinkedList::new()),
@@ -682,26 +678,26 @@ impl DLog {
             // have an active chainlock transaction with interrupts enabled.
             if ChainLockTransaction::active().is_some() {
                 do_signal = false;
-                // As an optimization, we track whether or not there's a pending timer.
-                // This check may race with the timer firing (and clearing the bool),
-                // but that's OK. The worst case is that we observed false and set an
-                // "extra" timer.
-                if !self.pending_deferred_signal.load() {
-                    self.pending_deferred_signal.store(true);
-                    // SAFETY: `deferred_signal_timer` is structurally pinned inside `self` (which
-                    // is `!Unpin` and only constructed via `PinInit`), and `DLog::shutdown` and
-                    // `DLog::drop` cancel it before `self` (the callback's `arg`) is destroyed.
-                    // Holding `lock` while `lifecycle == Running` serializes this with any other
-                    // `set_deadline` and with `cancel` in `DLog::shutdown` (which transitions
-                    // `lifecycle` away from `Running` and acquires/releases `lock` before calling
-                    // `cancel`) and `DLog::drop`.
-                    unsafe {
-                        Pin::new_unchecked(&self.deferred_signal_timer).set_deadline(
-                            &Deadline::no_slack(InstantMono::INFINITE_PAST.into()),
-                            Self::deferred_signal_callback,
-                            core::ptr::from_ref(self).cast_mut().cast::<c_void>(),
-                        );
-                    }
+                // Synchronize with `TimerLock` via `set_oneshot_or_rearm` rather than tracking a
+                // separate pending boolean: if the timer is already queued we coalesce with it,
+                // and if its callback is currently executing (or returning before clearing
+                // `active_cpu`) on another CPU, `TimerQueue::tick_internal` re-arms it once the
+                // callback finishes. This avoids both the cross-CPU `Timer::set` active-timer
+                // panic and lost wakeups if `notifier_thread` drains before the callback returns.
+                //
+                // SAFETY: `deferred_signal_timer` is structurally pinned inside `self` (which is
+                // `!Unpin` and only constructed via `PinInit`), and `DLog::shutdown` and
+                // `DLog::drop` cancel it before `self` (the callback's `arg`) is destroyed.
+                // Holding `lock` while `lifecycle == Running` prevents `set_oneshot_or_rearm`
+                // from racing with `cancel` in `DLog::shutdown` (which transitions `lifecycle`
+                // away from `Running` and acquires/releases `lock` before calling `cancel`) and
+                // `DLog::drop`.
+                unsafe {
+                    Pin::new_unchecked(&self.deferred_signal_timer).set_oneshot_or_rearm(
+                        InstantMono::INFINITE_PAST.0,
+                        Self::deferred_signal_callback,
+                        core::ptr::from_ref(self).cast_mut().cast::<c_void>(),
+                    );
                 }
             }
 
@@ -1232,13 +1228,12 @@ impl DLog {
     /// `arg` must be a valid pointer to `DLog`.
     unsafe extern "C" fn deferred_signal_callback(_timer: *mut Timer, _now: i64, arg: *mut c_void) {
         let dlog = arg.cast::<Self>();
-        // SAFETY: `arg` is a pointer to `DLog` passed to `Timer::set_deadline` in `write`, and
-        // `DLog::shutdown` and `DLog`'s `PinnedDrop` cancel `deferred_signal_timer` before `DLog`
-        // is destroyed. Place-projecting to the individual fields avoids forming `&DLog` across
+        // SAFETY: `arg` is a pointer to `DLog` passed to `Timer::set_oneshot_or_rearm` in `write`,
+        // and `DLog::shutdown` and `DLog`'s `PinnedDrop` cancel `deferred_signal_timer` before
+        // `DLog` is destroyed. Place-projecting to `notifier_state` avoids forming `&DLog` across
         // the entire struct.
         unsafe {
             (*dlog).notifier_state.event.signal();
-            (*dlog).pending_deferred_signal.store(false);
         }
     }
 }
@@ -1732,6 +1727,9 @@ init::lk_init_hook!(debuglog, debuglog_init, init::LK_INIT_LEVEL_PLATFORM);
 #[unittest::suite(name = "debuglog_tests")]
 mod tests {
     use crate::kconcurrent::{ChainLock, IRQ_SAVE_OPTION, clt_tag, single_chain_lock_guard};
+    use crate::kernel::mp::{cpu_num_to_mask, get_online_mask};
+    use crate::kernel::thread::DEFAULT_PRIORITY;
+    use crate::kernel::types::cpu_num_t;
     use zx_types::ZX_KOID_INVALID;
 
     struct DLogOutputTestBuffer {
@@ -2456,6 +2454,187 @@ mod tests {
         let got = res.unwrap();
         unittest::assert_eq!(size_of::<DlogHeader>() + msg.len(), got);
         unittest::assert_err!(reader.read(0, &mut rec).map(|_| ()), Status::SHOULD_WAIT);
+    }
+
+    /// Stress concurrent `DLog::write` calls under active `ChainLockTransaction`s across CPUs.
+    #[test]
+    fn write_with_active_chainlock_transaction_concurrent() {
+        const ITERATIONS_PER_THREAD: usize = 200;
+
+        let test_log = DLogOutputTest::new();
+        unittest::assert_true!(test_log.is_ok());
+        let test_log = test_log.unwrap();
+
+        // Register a reader before starting threads so every record written below triggers a
+        // notification via `notifier_thread`.
+        pin_init::stack_pin_init!(let notify_event = AutounsignalEvent::init(false));
+        let notify_event = notify_event.into_ref();
+        /// # Safety
+        ///
+        /// `cookie` must be a non-null, properly aligned pointer to a live, initialized
+        /// `AutounsignalEvent` (as returned by [`AutounsignalEvent::as_raw`]) with no active
+        /// mutable references for the duration of the call.
+        unsafe fn notify_reader(cookie: *mut c_void) {
+            // SAFETY: Caller guarantees `cookie` is a valid pointer returned by
+            // `AutounsignalEvent::as_raw` pointing to a live `AutounsignalEvent` with no active
+            // mutable references for the duration of the call.
+            unsafe { AutounsignalEvent::from_raw_ref(cookie.cast()) }.signal();
+        }
+        pin_init::stack_pin_init!(let reader = DlogReader::new());
+        let reader = reader.into_ref();
+        // SAFETY: `test_log.log` and `notify_event` outlive `reader`, which is disconnected before
+        // drop.
+        unsafe {
+            reader.initialize(
+                Some(notify_reader),
+                notify_event.as_raw().cast::<c_void>(),
+                Some(&test_log.log),
+            );
+        }
+        let _disconnect = zr::defer(|| reader.disconnect());
+
+        // SAFETY: `_shutdown` joins `notifier_thread` and `dumper_thread` before `test_log` drops.
+        unsafe { test_log.log.start_threads() };
+        let _shutdown = zr::defer(|| {
+            let _ = test_log.log.shutdown(InstantMono::INFINITE);
+        });
+
+        struct WorkerArgs {
+            log: *const DLog,
+            start: AtomicBool,
+            writes_ok: AtomicUsize,
+        }
+
+        extern "C" fn clt_writer_worker(arg: *mut c_void) -> i32 {
+            let args = arg.cast::<WorkerArgs>();
+            // SAFETY: `arg` points to the parent's live, initialized `WorkerArgs`, which stays
+            // live until after `worker.join`; `log` is immutable after initialization and points
+            // to `test_log.log`, which outlives this worker thread.
+            let log = unsafe { &*(&raw const (*args).log).read() };
+            // SAFETY: `arg` points to the parent's live, initialized `WorkerArgs` with no active
+            // mutable references; transient place projections avoid holding a whole-struct
+            // `&WorkerArgs` across concurrent accesses.
+            while !unsafe { &(*args).start }.load(Ordering::Acquire) {
+                libarch::r#yield();
+            }
+
+            let msg = b"CLT worker message";
+            pin_init::stack_pin_init!(let lock = ChainLock::new());
+            let mut ok_count = 0usize;
+            for _ in 0..ITERATIONS_PER_THREAD {
+                single_chain_lock_guard!(
+                    _guard,
+                    IRQ_SAVE_OPTION,
+                    &*lock,
+                    clt_tag!("DebuglogTestsWorker")
+                );
+                if log.write(DEBUGLOG_WARNING, 0, msg).is_ok() {
+                    ok_count += 1;
+                }
+            }
+            // SAFETY: Same as above.
+            unsafe { &(*args).writes_ok }.store(ok_count, Ordering::Release);
+            0
+        }
+
+        // Pin the two writer threads to distinct CPUs when at least 2 CPUs are online.
+        let mask = get_online_mask();
+        let cpu_pair = if mask.count_ones() >= 2 {
+            let cpu_a = mask.trailing_zeros() as cpu_num_t;
+            let cpu_b = (mask & !cpu_num_to_mask(cpu_a)).trailing_zeros() as cpu_num_t;
+            Some((cpu_a, cpu_b))
+        } else {
+            None
+        };
+
+        // SAFETY: Kernel unit tests run on a live thread after `LK_INIT_LEVEL_THREADING`.
+        let current = unsafe { ThreadPtr::current() };
+        // SAFETY: No locks or `ChainLockTransaction` are active.
+        let prev_affinity = unsafe { current.get_cpu_affinity() };
+        let _restore_affinity = zr::defer(move || {
+            // SAFETY: Restores affinity on the live current thread with no locks held.
+            let _ = unsafe { current.set_cpu_affinity(prev_affinity) };
+        });
+        if let Some((cpu_a, _)) = cpu_pair {
+            // SAFETY: No locks or `ChainLockTransaction` are active.
+            let _ = unsafe { current.set_cpu_affinity(cpu_num_to_mask(cpu_a)) };
+        }
+
+        let mut worker_args = WorkerArgs {
+            log: core::ptr::from_ref(&test_log.log),
+            start: AtomicBool::new(false),
+            writes_ok: AtomicUsize::new(0),
+        };
+        // Derive the thread argument from the `worker_args` place itself rather than from a
+        // shared reference, so the pointer is not narrowed to read-only provenance.
+        let worker_args_typed: *mut WorkerArgs = &raw mut worker_args;
+        let worker_args_ptr = worker_args_typed.cast::<c_void>();
+        // SAFETY: `clt_writer_worker` is a valid thread entry point and `worker_args` stays live
+        // until after `worker.join` completes below.
+        let worker = unsafe {
+            create_with_priority(
+                c"dlog-clt-writer".as_ptr(),
+                clt_writer_worker,
+                worker_args_ptr,
+                DEFAULT_PRIORITY,
+            )
+        };
+        unittest::assert_true!(worker.is_ok());
+        let worker = worker.unwrap();
+        if let Some((_, cpu_b)) = cpu_pair {
+            // SAFETY: `worker` was just created and not yet resumed; no locks or CLT held.
+            let _ = unsafe { worker.set_cpu_affinity(cpu_num_to_mask(cpu_b)) };
+        }
+        // SAFETY: `worker` was just created and not yet resumed.
+        unsafe { worker.resume() };
+
+        // SAFETY: `worker_args_typed` points to the live, initialized `worker_args` local; access
+        // through `worker_args_typed` until `worker.join()` returns so `worker_args_ptr`'s
+        // provenance remains valid.
+        unsafe { &(*worker_args_typed).start }.store(true, Ordering::Release);
+        let msg = b"CLT main message";
+        pin_init::stack_pin_init!(let lock = ChainLock::new());
+        let mut main_writes_ok = 0usize;
+        for _ in 0..ITERATIONS_PER_THREAD {
+            single_chain_lock_guard!(
+                _guard,
+                IRQ_SAVE_OPTION,
+                &*lock,
+                clt_tag!("DebuglogTestsMain")
+            );
+            if test_log.log.write(DEBUGLOG_WARNING, 0, msg).is_ok() {
+                main_writes_ok += 1;
+            }
+        }
+
+        // Soundness requires joining `worker` before `worker_args` and `test_log` go out of scope.
+        // SAFETY: `worker` was resumed above and is joined once here.
+        let join_res = unsafe { worker.join(InstantMono::INFINITE) };
+        assert!(join_res.is_ok(), "failed to join dlog-clt-writer");
+
+        unittest::expect_eq!(ITERATIONS_PER_THREAD, main_writes_ok);
+        unittest::expect_eq!(ITERATIONS_PER_THREAD, worker_args.writes_ok.load(Ordering::Acquire));
+
+        // Verify all written records are delivered via notifications without any lost wakeup.
+        let expected_total = ITERATIONS_PER_THREAD * 2;
+        let mut read_count = 0usize;
+        let mut rec = DlogRecord::new_zeroed();
+        while read_count < expected_total {
+            match reader.read(0, &mut rec) {
+                Ok(_) => read_count += 1,
+                Err(Status::SHOULD_WAIT) => {
+                    let wait_res = notify_event.wait(&Deadline::after_mono(
+                        DurationMono::from_seconds(5),
+                        TimerSlack::none(),
+                    ));
+                    unittest::assert_ok!(wait_res);
+                }
+                Err(err) => {
+                    unittest::assert_ok!(Err::<(), Status>(err));
+                }
+            }
+        }
+        unittest::expect_eq!(expected_total, read_count);
     }
 
     struct DLogPersistTestBuffer {

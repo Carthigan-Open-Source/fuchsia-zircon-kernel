@@ -279,9 +279,10 @@ pub struct Timer {
     /// Stores the applied slack adjustment from the ideal `scheduled_time`.
     slack: KCell<Cell<DurationUnknown>, TimerLock>,
 
-    /// `callback` and `arg` are written under [`TimerLock`] by [`Timer::set_deadline`], but are
-    /// read without the lock while the callback runs and are cleared without the lock at the end
-    /// of [`Timer::cancel`], so they are relaxed atomics.
+    /// `callback` and `arg` are written under [`TimerLock`] by [`Timer::set_deadline`] and
+    /// [`Timer::set_oneshot_or_rearm`], snapshotted under [`TimerLock`] in
+    /// [`TimerQueue::tick_internal`], and cleared without the lock at the end of [`Timer::cancel`],
+    /// so they are relaxed atomics.
     callback: AtomicCallback,
     arg: AtomicPtr<c_void>,
 
@@ -293,6 +294,10 @@ pub struct Timer {
 
     /// true if cancel is pending
     cancel: TimerSyncVar<AtomicBool>,
+
+    /// True if a concurrent [`Timer::set_oneshot_or_rearm`] requested that this timer be re-armed
+    /// once its currently executing callback returns.
+    rearm: KCell<Cell<bool>, TimerLock>,
 }
 
 // `struct percpu` reserves `OpaqueStorage<72, 8>` for its `Timer` fields; `percpu.rs` also checks
@@ -301,24 +306,24 @@ static_assert!(size_of::<Timer>() == 72);
 static_assert!(align_of::<Timer>() == 8);
 
 // SAFETY: All interior mutability in `Timer` is synchronized across CPUs by `TimerLock`
-// (`node`, `scheduled_time`, `slack`) or atomic operations (`callback`, `arg`, `active_cpu`,
-// `cancel`), so transferring a `Timer` across threads is safe.
+// (`node`, `scheduled_time`, `slack`, `rearm`) or atomic operations (`callback`, `arg`,
+// `active_cpu`, `cancel`), so transferring a `Timer` across threads is safe.
 unsafe impl Send for Timer {}
 
 // SAFETY: All interior mutability accessible through a shared `&Timer` reference is
-// synchronized across CPUs: `scheduled_time` and `slack` are `KCell`s guarded by `TimerLock`;
-// `callback`, `arg`, `active_cpu`, and `cancel` are atomics; `magic` and `clock_id` are immutable
-// after initialization; and `node` (whose `UnsafeCell`s make `Timer` `!Sync` by default) is
-// private, with a private `TimerQueueTag` so external code cannot invoke
+// synchronized across CPUs: `scheduled_time`, `slack`, and `rearm` are `KCell`s guarded by
+// `TimerLock`; `callback`, `arg`, `active_cpu`, and `cancel` are atomics; `magic` and `clock_id`
+// are immutable after initialization; and `node` (whose `UnsafeCell`s make `Timer` `!Sync` by
+// default) is private, with a private `TimerQueueTag` so external code cannot invoke
 // `DoublyLinkedListContainable::get_node(&timer)` to access `node` outside `TimerLock`. Within
 // this module, `node` is only modified or traversed under `TimerLock`, except for the
 // `in_container()` reads during destruction in `PinnedDrop::drop` and the immediately following
 // `DoublyLinkedListNode::drop`. Those drop-time reads cannot race with a remote CPU traversing
 // `node` through a raw `NonNull<Timer>` in a `TimerList` because safe callers cannot link `node`,
-// and `set_deadline`/`set_oneshot`'s `# Safety` contract forbids dropping a scheduled or active
-// `Timer` until `Timer::cancel` called from outside the callback completes (which establishes a
-// happens-before edge from `TimerLock` unlinking and the `active_cpu` Release->Acquire
-// synchronization). All public safe `&Timer` methods (`cancel` and `#[cfg(ktest)]
+// and `set_deadline`/`set_oneshot`/`set_oneshot_or_rearm`'s `# Safety` contract forbids dropping a
+// scheduled or active `Timer` until `Timer::cancel` called from outside the callback completes
+// (which establishes a happens-before edge from `TimerLock` unlinking and the `active_cpu`
+// Release->Acquire synchronization). All public safe `&Timer` methods (`cancel` and `#[cfg(ktest)]
 // scheduled_time_and_slack_for_test`) therefore synchronize all shared state accesses via
 // `TimerLock` or atomics.
 unsafe impl Sync for Timer {}
@@ -336,6 +341,7 @@ impl Timer {
             clock_id,
             active_cpu: TimerSyncVar::new(AtomicU32::new(INVALID_CPU)),
             cancel: TimerSyncVar::new(AtomicBool::new(false)),
+            rearm: KCell::new(Cell::new(false)),
         })
     }
 
@@ -359,6 +365,70 @@ impl Timer {
         // SAFETY: `TimerLock` is a singleton, so `token` proves that the lock guarding `slack` is
         // held.
         unsafe { self.slack.get(token) }
+    }
+
+    #[inline]
+    fn rearm<'a>(&'a self, token: &'a LockToken<'_, TimerLock>) -> &'a Cell<bool> {
+        // SAFETY: `TimerLock` is a singleton, so `token` proves that the lock guarding `rearm` is
+        // held.
+        unsafe { self.rearm.get(token) }
+    }
+
+    /// Programs `self` and inserts it into the current CPU's [`TimerQueue`] while holding
+    /// [`TimerLock`].
+    ///
+    /// # Safety
+    ///
+    /// - `self` must be pinned in memory and not currently linked in any timer list.
+    /// - Interrupts must be disabled (guaranteed by `TimerLock::lock`).
+    /// - The caller must uphold the lifetime, pinning, callback, and cancellation preconditions
+    ///   documented on [`Self::set_deadline`].
+    unsafe fn enqueue_locked(
+        &self,
+        token: &mut LockToken<'_, TimerLock>,
+        when: InstantUnknown,
+        earliest_deadline: InstantUnknown,
+        latest_deadline: InstantUnknown,
+        callback: Callback,
+        arg: *mut c_void,
+    ) {
+        // Set up the structure.
+        self.scheduled_time(token).set(when);
+        self.callback.store(Some(callback), Ordering::Relaxed);
+        self.arg.store(arg, Ordering::Relaxed);
+        self.cancel.store_locked(false, token);
+        self.rearm(token).set(false);
+        // We don't need to modify active_cpu because it is managed by timer_tick().
+
+        ltracef!("scheduled time {}\n", self.scheduled_time(token).get().0);
+
+        let timer_queue = &PerCpu::get_current().timer_queue;
+        // SAFETY: `self` is not in any list, and the caller's `# Safety` contract guarantees that
+        // it remains pinned, initialized, live, and free of `&mut Timer` aliases until
+        // `Timer::cancel` called from outside `callback` returns (which cannot happen while `self`
+        // is still linked in a list).
+        unsafe { timer_queue.insert(token, self, earliest_deadline, latest_deadline) };
+
+        match self.clock_id {
+            ZX_CLOCK_MONOTONIC => {
+                let timer_list = TimerQueue::list(&timer_queue.monotonic_timer_list, token);
+                if timer_list.front().is_some_and(|t| ptr::eq(t, self)) {
+                    // SAFETY: `timer_queue` is the current CPU's queue, and the caller guarantees
+                    // interrupts are disabled while `TimerLock` is held.
+                    unsafe { timer_queue.update_platform_timer_mono(InstantMono(when.0)) };
+                }
+            }
+            ZX_CLOCK_BOOT => {
+                let timer_list = TimerQueue::list(&timer_queue.boot_timer_list, token);
+                if timer_list.front().is_some_and(|t| ptr::eq(t, self)) {
+                    // SAFETY: `timer_queue` is the current CPU's queue, and the caller guarantees
+                    // interrupts are disabled while `TimerLock` is held.
+                    unsafe { timer_queue.update_platform_timer_boot(InstantBoot(when.0)) };
+                }
+            }
+            _ => {}
+        }
+        TIMER_CREATED_COUNTER.add(1);
     }
 
     /// Set up a timer that executes once
@@ -443,46 +513,18 @@ impl Timer {
             panic!("timer {:p} currently active on a different cpu {}\n", this, active_cpu);
         }
 
-        // Set up the structure.
-        this.scheduled_time(token).set(deadline.when());
-        this.callback.store(Some(callback), Ordering::Relaxed);
-        this.arg.store(arg, Ordering::Relaxed);
-        this.cancel.store_locked(false, token);
-        // We don't need to modify active_cpu because it is managed by timer_tick().
-
-        ltracef!("scheduled time {}\n", this.scheduled_time(token).get().0);
-
-        let timer_queue = &PerCpu::get_current().timer_queue;
-        // SAFETY: `this` is not in any list (checked above), and the caller's `# Safety` contract
-        // guarantees that it remains pinned, initialized, live, and free of `&mut Timer` aliases
-        // until `Timer::cancel` called from outside `callback` returns (which cannot happen while
-        // `this` is still linked in a list).
-        unsafe { timer_queue.insert(token, this, earliest_deadline, latest_deadline) };
-
-        match this.clock_id {
-            ZX_CLOCK_MONOTONIC => {
-                let timer_list = TimerQueue::list(&timer_queue.monotonic_timer_list, token);
-                if timer_list.front().is_some_and(|t| ptr::eq(t, this)) {
-                    // SAFETY: `timer_queue` is the current CPU's queue, and holding `TimerLock`
-                    // (acquired with `IrqSavePolicy`) keeps interrupts disabled.
-                    unsafe {
-                        timer_queue.update_platform_timer_mono(InstantMono(deadline.when().0))
-                    };
-                }
-            }
-            ZX_CLOCK_BOOT => {
-                let timer_list = TimerQueue::list(&timer_queue.boot_timer_list, token);
-                if timer_list.front().is_some_and(|t| ptr::eq(t, this)) {
-                    // SAFETY: `timer_queue` is the current CPU's queue, and holding `TimerLock`
-                    // (acquired with `IrqSavePolicy`) keeps interrupts disabled.
-                    unsafe {
-                        timer_queue.update_platform_timer_boot(InstantBoot(deadline.when().0))
-                    };
-                }
-            }
-            _ => {}
-        }
-        TIMER_CREATED_COUNTER.add(1);
+        // SAFETY: `this` is pinned (`Pin<&Self>`), not in any list (checked above), `TimerLock`
+        // keeps interrupts disabled, and the caller upholds `set_deadline`'s `# Safety` contract.
+        unsafe {
+            this.enqueue_locked(
+                token,
+                deadline.when(),
+                earliest_deadline,
+                latest_deadline,
+                callback,
+                arg,
+            )
+        };
     }
 
     /// Equivalent to [`Self::set_deadline`] with no slack.
@@ -508,6 +550,83 @@ impl Timer {
         }
     }
 
+    /// Arms a oneshot timer with no slack if it is idle, coalesces if it is already queued, or
+    /// records a deferred re-arm under [`TimerLock`] if its callback is currently active on any
+    /// CPU.
+    ///
+    /// Unlike [`Self::set_deadline`] and [`Self::set_oneshot`], this method is safe to call
+    /// concurrently from multiple CPUs or while `callback` is executing (or returning) on another
+    /// CPU:
+    ///
+    /// - If `self` is already queued in a [`TimerQueue`], the pending firing is guaranteed to run
+    ///   after this call returns, so this call is a no-op (preserving the existing queued deadline,
+    ///   callback, and argument).
+    /// - If `self` is currently active on any CPU (`active_cpu != INVALID_CPU`), `TimerQueue`
+    ///   re-queues `self` under [`TimerLock`] as soon as the active callback returns (unless
+    ///   canceled first), clamping any already-elapsed deadline to `now + 1` so the current tick
+    ///   loop can exit and reprogram the platform timer. If another re-arm is already pending, the
+    ///   earlier deadline is retained.
+    /// - Otherwise (`self` is idle), `self` is queued on the current CPU's [`TimerQueue`].
+    ///
+    /// # Safety
+    ///
+    /// The caller must uphold the lifetime, pinning, and `(callback, arg)` preconditions of
+    /// [`Self::set_deadline`] (extending across any deferred re-arm until [`Self::cancel`] called
+    /// from outside `callback` returns). Multiple concurrent calls to
+    /// [`Self::set_oneshot_or_rearm`] on `self` are permitted, but neither [`Self::set_deadline`],
+    /// [`Self::set_oneshot`], nor [`Self::cancel`] (from outside `callback`) may be called
+    /// concurrently with [`Self::set_oneshot_or_rearm`] on `self`.
+    pub unsafe fn set_oneshot_or_rearm(
+        self: Pin<&Self>,
+        deadline: i64,
+        callback: Callback,
+        arg: *mut c_void,
+    ) {
+        let this = self.get_ref();
+        ltracef!(
+            "timer {:p} rearm deadline {} callback {} arg {:p}\n",
+            this,
+            deadline,
+            PrintfPtr((callback as *const ()).addr()),
+            arg
+        );
+        debug_assert!(this.magic == MAGIC);
+
+        ksync::lock!(let mut guard = TimerLock::lock(source_tag!()));
+        let token = guard.as_mut().token_mut();
+
+        if this.node.in_container() {
+            // Already queued and has not started executing yet; coalesce with the pending firing.
+            return;
+        }
+
+        if this.active_cpu.load_locked(token) != INVALID_CPU {
+            // The callback is currently executing (or returning to `tick_internal` before clearing
+            // `active_cpu`). Request a re-arm once it returns, unless the timer is being canceled.
+            if this.cancel.load_locked(token) {
+                return;
+            }
+            if this.rearm(token).get() {
+                let prev = this.scheduled_time(token).get().0;
+                if deadline < prev {
+                    this.scheduled_time(token).set(InstantUnknown(deadline));
+                }
+            } else {
+                this.scheduled_time(token).set(InstantUnknown(deadline));
+                this.callback.store(Some(callback), Ordering::Relaxed);
+                this.arg.store(arg, Ordering::Relaxed);
+                this.rearm(token).set(true);
+            }
+            return;
+        }
+
+        let when = InstantUnknown(deadline);
+        // SAFETY: `this` is pinned (`Pin<&Self>`), not in any list, and inactive (`active_cpu ==
+        // INVALID_CPU`); `TimerLock` keeps interrupts disabled, and the caller upholds
+        // `set_oneshot_or_rearm`'s `# Safety` contract.
+        unsafe { this.enqueue_locked(token, when, when, when, callback, arg) };
+    }
+
     /// Cancel a pending timer
     ///
     /// Returns true if the timer was canceled before it was scheduled in a cpu and false otherwise
@@ -520,10 +639,11 @@ impl Timer {
 
         let cpu = curr_cpu_num();
 
-        // Mark the timer as canceled. This visible state change allows other CPUs
-        // (e.g., in trylock_or_cancel) to detect that the timer is being cancelled and
-        // abort operations early.
+        // Mark the timer as canceled and suppress any pending re-arm. This visible state change
+        // allows other CPUs (e.g., in trylock_or_cancel) to detect that the timer is being
+        // cancelled and abort operations early.
         self.cancel.store_locked(true, token);
+        self.rearm(token).set(false);
         // TODO(https://fxbug.dev/42142666): Consider whether this DeviceMemoryBarrier
         // is required
         device_memory_barrier();
@@ -1284,6 +1404,13 @@ impl TimerQueue {
             // SAFETY: `timer` is a member of `timer_list`.
             let _ = unsafe { Self::list_mut(timer_list, token).erase(timer) };
 
+            // Snapshot `callback` and `arg` under `TimerLock` before releasing the lock, so a
+            // concurrent `Timer::set_oneshot_or_rearm` updating them for a subsequent re-arm
+            // cannot race with invoking this callback.
+            let callback =
+                timer.callback.load(Ordering::Relaxed).expect("timer fired with no callback");
+            let arg = timer.arg.load(Ordering::Relaxed);
+
             // Mark the timer busy.
             timer.active_cpu.store_locked(cpu, token);
             // Unlocking the spinlock in call_unlocked acts as a release fence.
@@ -1299,22 +1426,41 @@ impl TimerQueue {
                 ltracef!(
                     "timer {:p} firing callback {}, arg {:p}\n",
                     timer,
-                    PrintfPtr(timer.callback.addr(Ordering::Relaxed)),
-                    timer.arg.load(Ordering::Relaxed)
+                    PrintfPtr((callback as *const ()).addr()),
+                    arg
                 );
-                let callback =
-                    timer.callback.load(Ordering::Relaxed).expect("timer fired with no callback");
                 // SAFETY: `callback` and `arg` were provided together by the timer's owner, which
                 // guarantees that the callback is safe to invoke with them until the timer is
                 // canceled, and `Timer::cancel` waits for this callback to finish.
-                unsafe {
-                    callback(timer.as_ptr().as_ptr(), now.0, timer.arg.load(Ordering::Relaxed))
-                };
+                unsafe { callback(timer.as_ptr().as_ptr(), now.0, arg) };
 
                 debug_assert!(ints_disabled());
             });
 
             let token = guard.as_mut().token_mut();
+            if timer.rearm(token).replace(false)
+                && !timer.cancel.load_locked(token)
+                && !timer.node.in_container()
+            {
+                // Clamp the re-armed deadline to at least `now + 1` so `tick_internal` exits the
+                // current loop (upholding the `front.scheduled_time > now` invariant and avoiding
+                // IRQ livelock under continuous cross-CPU re-arms); `TimerQueue::tick` reprograms
+                // the platform timer immediately after `tick_internal` returns.
+                let rearm_time = InstantUnknown(
+                    timer.scheduled_time(token).get().0.max(now.0.saturating_add(1)),
+                );
+                timer.scheduled_time(token).set(rearm_time);
+                // SAFETY: `timer` is not in any list (checked above), `active_cpu` is still `cpu`
+                // (so `Timer::cancel` has not completed), and `set_oneshot_or_rearm`'s `# Safety`
+                // contract guarantees `timer` remains pinned, initialized, live, and free of
+                // `&mut Timer` aliases until `Timer::cancel` called from outside `callback`
+                // returns.
+                unsafe {
+                    Self::insert_into_timer_list(token, timer_list, timer, rearm_time, rearm_time)
+                };
+                TIMER_CREATED_COUNTER.add(1);
+            }
+
             // Mark it not busy.
             timer.active_cpu.store_locked(INVALID_CPU, token);
             // TODO(https://fxbug.dev/42142666): Consider whether this DeviceMemoryBarrier is
@@ -1547,29 +1693,31 @@ crate::console::static_command!(
 #[cfg(ktest)]
 #[unittest::suite(name = "timer")]
 mod tests {
+    use crate::arch_rs::InterruptDisableGuard;
     use crate::kernel::deadline::{SlackMode, TimerSlack};
+    use crate::kernel::mp::{cpu_num_to_mask, get_online_mask};
+    use crate::kernel::thread::{
+        AutoPreemptDisabler, DEFAULT_PRIORITY, ThreadPtr, create_with_priority, sleep_relative,
+    };
     use crate::platform_rs::timer::{
         CurrentTicksObservation, DurationMono, DurationUnknown, current_boot_time,
         current_mono_time, timer_current_boot_ticks, timer_current_mono_and_boot_ticks,
         timer_current_mono_ticks, zx_hour, zx_msec, zx_usec,
     };
     use core::mem::MaybeUninit;
-    use core::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+    use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
     use kprint::kprintln;
     use pin_init::{InPlaceWrite, stack_pin_init};
-    use unittest::{assert_eq, assert_false, assert_ge, assert_le, assert_lt, assert_true};
+    use unittest::{
+        assert_eq, assert_false, assert_ge, assert_le, assert_lt, assert_true, expect_eq,
+        expect_false, expect_true, subtest,
+    };
     use zx_types::{ZX_TIME_INFINITE, ZX_TIME_INFINITE_PAST};
 
     #[cfg(not(target_arch = "x86_64"))]
-    use {
-        crate::arch_rs::InterruptDisableGuard,
-        crate::kconcurrent::{
-            ChainLock, ChainLockTransaction, IRQ_SAVE_OPTION, NO_IRQ_SAVE_OPTION,
-            TransactionResult, clt_tag, single_chain_lock_guard,
-        },
-        crate::kernel::mp::{cpu_num_to_mask, get_online_mask},
-        crate::kernel::thread::ThreadPtr,
-        unittest::{expect_eq, expect_false, subtest},
+    use crate::kconcurrent::{
+        ChainLock, ChainLockTransaction, IRQ_SAVE_OPTION, NO_IRQ_SAVE_OPTION, TransactionResult,
+        clt_tag, single_chain_lock_guard,
     };
 
     #[derive(Default)]
@@ -2162,5 +2310,266 @@ mod tests {
         // interrupts enabled and no thread lock, scheduler queue lock, or `ChainLockTransaction`
         // active.
         assert_true!(unsafe { run_trylock_or_cancel_test("trylock_or_cancel_get_lock", false) });
+    }
+
+    struct RearmTimerArgs {
+        timer: *const Timer,
+        expected_worker_cpu: cpu_num_t,
+        cancel_while_active: bool,
+        worker_ready: AtomicBool,
+        in_first_cb: AtomicBool,
+        release_first_cb: AtomicBool,
+        fire_count: AtomicU32,
+        worker_on_other_cpu: AtomicBool,
+        cancel_result: AtomicBool,
+    }
+
+    /// Timer callback that counts invocations and, on the first firing, blocks until either
+    /// `release_first_cb` is set or `timer` is canceled.
+    ///
+    /// # Safety
+    ///
+    /// `t` must point to the currently firing pinned `Timer` and `void_arg` must point to a live,
+    /// initialized `RearmTimerArgs` with no active mutable references for the duration of the
+    /// callback.
+    unsafe extern "C" fn rearm_test_cb(t: *mut Timer, _now: i64, void_arg: *mut c_void) {
+        let arg = void_arg.cast::<RearmTimerArgs>();
+        // SAFETY: Caller guarantees `t` points to the live firing `Timer`.
+        let timer = unsafe { &*t };
+        // SAFETY: Caller guarantees `void_arg` points to a live, initialized `RearmTimerArgs` with
+        // no active mutable references; transient place projections avoid holding a whole-struct
+        // `&RearmTimerArgs` across concurrent accesses.
+        let prev = unsafe { &(*arg).fire_count }.fetch_add(1, Ordering::AcqRel);
+        if prev == 0 {
+            // SAFETY: Same as above.
+            unsafe { &(*arg).in_first_cb }.store(true, Ordering::Release);
+            // SAFETY: Same as above.
+            while !unsafe { &(*arg).release_first_cb }.load(Ordering::Acquire)
+                && !timer.cancel_pending()
+            {
+                libarch::r#yield();
+            }
+        }
+    }
+
+    /// Worker thread that runs on a different CPU from the timer callback and invokes
+    /// `Timer::set_oneshot_or_rearm` (and optionally `Timer::cancel`) while the callback is active.
+    extern "C" fn rearm_worker_thread(void_arg: *mut c_void) -> core::ffi::c_int {
+        let arg = void_arg.cast::<RearmTimerArgs>();
+        // Disable preemption across the short handshake so this CPU cannot be preempted while the
+        // peer CPU is spinning in interrupt context inside `rearm_test_cb`.
+        let _preempt_disable = AutoPreemptDisabler::new();
+        // SAFETY: `void_arg` points to the parent test's live, initialized `RearmTimerArgs`, which
+        // stays live until after this thread is joined; transient place projections avoid holding
+        // a whole-struct `&RearmTimerArgs` across concurrent accesses.
+        unsafe { &(*arg).worker_ready }.store(true, Ordering::Release);
+
+        // SAFETY: Same as above.
+        while !unsafe { &(*arg).in_first_cb }.load(Ordering::Acquire) {
+            libarch::r#yield();
+        }
+
+        // SAFETY: Same as above; `expected_worker_cpu` is immutable after initialization.
+        let expected_worker_cpu = unsafe { (&raw const (*arg).expected_worker_cpu).read() };
+        // SAFETY: Same as above.
+        unsafe { &(*arg).worker_on_other_cpu }
+            .store(curr_cpu_num() == expected_worker_cpu, Ordering::Release);
+        // SAFETY: `arg.timer` is immutable after initialization and points to the parent test's
+        // pinned `Timer`, which stays live and unmoved until after this thread is joined and the
+        // timer is canceled.
+        let timer = unsafe { core::pin::Pin::new_unchecked(&*(&raw const (*arg).timer).read()) };
+        // Call `set_oneshot_or_rearm` twice while the timer is active on another CPU to exercise
+        // both setting `rearm = true` and coalescing into an already-pending re-arm.
+        // SAFETY: `timer` is pinned and canceled before drop; `rearm_test_cb` and `void_arg`
+        // uphold `set_oneshot_or_rearm`'s contract.
+        unsafe {
+            timer.set_oneshot_or_rearm(ZX_TIME_INFINITE_PAST, rearm_test_cb, void_arg);
+            timer.set_oneshot_or_rearm(ZX_TIME_INFINITE_PAST, rearm_test_cb, void_arg);
+        }
+
+        // SAFETY: Same as above; `cancel_while_active` is immutable after initialization.
+        if unsafe { (&raw const (*arg).cancel_while_active).read() } {
+            // `cancel()` clears `rearm`, sets `cancel = true` (unblocking `rearm_test_cb`), and
+            // waits for `active_cpu == INVALID_CPU`.
+            // SAFETY: Same as above.
+            unsafe { &(*arg).cancel_result }.store(timer.cancel(), Ordering::Release);
+        } else {
+            // SAFETY: Same as above.
+            unsafe { &(*arg).release_first_cb }.store(true, Ordering::Release);
+        }
+        0
+    }
+
+    fn find_two_online_cpus() -> Option<(cpu_num_t, cpu_num_t)> {
+        let mask = get_online_mask();
+        if mask.count_ones() < 2 {
+            return None;
+        }
+        let cpu_a = mask.trailing_zeros() as cpu_num_t;
+        let remaining = mask & !cpu_num_to_mask(cpu_a);
+        let cpu_b = remaining.trailing_zeros() as cpu_num_t;
+        Some((cpu_a, cpu_b))
+    }
+
+    fn run_cross_cpu_rearm_test(cancel_while_active: bool) -> bool {
+        let Some((cpu_a, cpu_b)) = find_two_online_cpus() else {
+            kprintln!("skipping cross-CPU rearm test, not enough online cpus");
+            return true;
+        };
+
+        (subtest!(|| {
+            // Pin the test thread to `cpu_a` and restore its affinity on exit.
+            // SAFETY: Kernel unit tests run on a live thread after `LK_INIT_LEVEL_THREADING` with
+            // no thread lock, scheduler queue lock, or `ChainLockTransaction` active.
+            let current = unsafe { ThreadPtr::current() };
+            // SAFETY: Same as above.
+            let prev_affinity = unsafe { current.get_cpu_affinity() };
+            let _restore_affinity = zr::defer(move || {
+                // SAFETY: Restores affinity on the live current thread with no locks held.
+                let _ = unsafe { current.set_cpu_affinity(prev_affinity) };
+            });
+            // SAFETY: Same as above.
+            let _ = unsafe { current.set_cpu_affinity(cpu_num_to_mask(cpu_a)) };
+
+            stack_pin_init!(let timer = Timer::init(ZX_CLOCK_MONOTONIC));
+            let timer = timer.into_ref();
+            let mut arg = RearmTimerArgs {
+                timer: ptr::from_ref(timer.get_ref()),
+                expected_worker_cpu: cpu_b,
+                cancel_while_active,
+                worker_ready: AtomicBool::new(false),
+                in_first_cb: AtomicBool::new(false),
+                release_first_cb: AtomicBool::new(false),
+                fire_count: AtomicU32::new(0),
+                worker_on_other_cpu: AtomicBool::new(false),
+                cancel_result: AtomicBool::new(true),
+            };
+            // Derive the worker and callback argument from the `arg` place itself rather than
+            // from a shared reference, so the pointer is not narrowed to read-only provenance.
+            let arg_typed: *mut RearmTimerArgs = &raw mut arg;
+            let arg_ptr: *mut c_void = arg_typed.cast();
+
+            // SAFETY: `rearm_worker_thread` is a valid thread entry point and `arg` stays live
+            // until after `worker.join` completes below.
+            let worker = unsafe {
+                create_with_priority(
+                    c"timer-rearm-worker".as_ptr(),
+                    rearm_worker_thread,
+                    arg_ptr,
+                    DEFAULT_PRIORITY,
+                )
+            };
+            assert_true!(worker.is_ok());
+            let worker = worker.unwrap();
+            // SAFETY: `worker` was just created and is not yet resumed; no locks or CLT held.
+            let _ = unsafe { worker.set_cpu_affinity(cpu_num_to_mask(cpu_b)) };
+            // SAFETY: `worker` was just created and is not yet resumed.
+            unsafe { worker.resume() };
+
+            // SAFETY: `arg_typed` points to the live, initialized `arg` local; access through
+            // `arg_typed` until `worker.join()` and `timer.cancel()` return so `arg_ptr`'s
+            // provenance remains valid.
+            while !unsafe { &(*arg_typed).worker_ready }.load(Ordering::Acquire) {
+                libarch::r#yield();
+            }
+
+            // Arm the timer on `cpu_a`. When it fires, `rearm_test_cb` runs on `cpu_a` while the
+            // worker on `cpu_b` calls `set_oneshot_or_rearm` (and optionally `cancel`).
+            // SAFETY: `timer` is pinned on the stack and canceled below before `timer` and `arg`
+            // are dropped; `rearm_test_cb` and `arg_ptr` uphold `set_oneshot_or_rearm`'s contract.
+            unsafe {
+                timer.set_oneshot_or_rearm(ZX_TIME_INFINITE_PAST, rearm_test_cb, arg_ptr);
+            }
+
+            // Soundness requires joining `worker` before `arg` and `timer` go out of scope.
+            // SAFETY: `worker` was resumed above and is joined once here.
+            let join_res = unsafe { worker.join(InstantMono::INFINITE) };
+            assert!(join_res.is_ok(), "failed to join timer-rearm-worker");
+
+            if cancel_while_active {
+                // Give the system a brief window to confirm no spurious second firing occurs.
+                let _ = sleep_relative(DurationMono::from_millis(1));
+                expect_false!(timer.cancel());
+                expect_true!(arg.worker_on_other_cpu.load(Ordering::Acquire));
+                expect_false!(arg.cancel_result.load(Ordering::Acquire));
+                expect_eq!(1u32, arg.fire_count.load(Ordering::Acquire));
+            } else {
+                let mut saw_second = false;
+                for _ in 0..1000 {
+                    // SAFETY: `arg_typed` points to the live, initialized `arg` local; access
+                    // through `arg_typed` until `timer.cancel()` returns so `arg_ptr`'s provenance
+                    // remains valid while `rearm_test_cb` may still run.
+                    if unsafe { &(*arg_typed).fire_count }.load(Ordering::Acquire) >= 2 {
+                        saw_second = true;
+                        break;
+                    }
+                    let _ = sleep_relative(DurationMono::from_millis(1));
+                }
+                let _ = timer.cancel();
+                expect_true!(arg.worker_on_other_cpu.load(Ordering::Acquire));
+                expect_true!(saw_second);
+                expect_eq!(2u32, arg.fire_count.load(Ordering::Acquire));
+            }
+        }))()
+    }
+
+    /// Verifies that `Timer::set_oneshot_or_rearm` coalesces when the timer is already queued.
+    #[test]
+    fn set_oneshot_or_rearm_coalesces_while_queued() {
+        let mut fire_count = AtomicU32::new(0);
+        // Derive the callback argument from the `fire_count` place itself rather than from a
+        // shared reference, so the pointer is not narrowed to read-only provenance.
+        let fire_count_ptr: *mut c_void = (&raw mut fire_count).cast();
+        /// Timer callback that increments the atomic counter passed via `void_arg`.
+        ///
+        /// # Safety
+        ///
+        /// `void_arg` must point to a live, properly aligned `AtomicU32` with no active mutable
+        /// references for the duration of the callback.
+        unsafe extern "C" fn count_cb(_timer: *mut Timer, _now: i64, void_arg: *mut c_void) {
+            // SAFETY: Caller guarantees `void_arg` points to a live, aligned `AtomicU32` with no
+            // active mutable references for the duration of the callback.
+            let count = unsafe { &*void_arg.cast::<AtomicU32>() };
+            count.fetch_add(1, Ordering::AcqRel);
+        }
+
+        stack_pin_init!(let timer = Timer::init(ZX_CLOCK_MONOTONIC));
+        let timer = timer.into_ref();
+        {
+            let _irq_guard = InterruptDisableGuard::new();
+            // SAFETY: `timer` is pinned on the stack and canceled below before drop; `count_cb`
+            // only performs an atomic fetch_add on `fire_count`.
+            unsafe {
+                timer.set_oneshot_or_rearm(ZX_TIME_INFINITE_PAST, count_cb, fire_count_ptr);
+                timer.set_oneshot_or_rearm(ZX_TIME_INFINITE_PAST, count_cb, fire_count_ptr);
+            }
+        }
+
+        let mut fired = false;
+        for _ in 0..1000 {
+            // SAFETY: `fire_count_ptr` points to the live, initialized `fire_count` local; access
+            // through `fire_count_ptr` until `timer.cancel()` returns so `count_cb`'s pointer
+            // provenance remains valid.
+            if unsafe { &*fire_count_ptr.cast::<AtomicU32>() }.load(Ordering::Acquire) >= 1 {
+                fired = true;
+                break;
+            }
+            let _ = sleep_relative(DurationMono::from_millis(1));
+        }
+        let _ = timer.cancel();
+        assert_true!(fired);
+        assert_eq!(1u32, fire_count.load(Ordering::Acquire));
+    }
+
+    /// Verifies `set_oneshot_or_rearm` defers re-arming across CPUs while a callback is active.
+    #[test]
+    fn set_oneshot_or_rearm_cross_cpu_while_active() {
+        assert_true!(run_cross_cpu_rearm_test(false));
+    }
+
+    /// Verifies `cancel` suppresses a pending cross-CPU re-arm requested during an active callback.
+    #[test]
+    fn set_oneshot_or_rearm_canceled_while_active() {
+        assert_true!(run_cross_cpu_rearm_test(true));
     }
 }
