@@ -1,3 +1,4 @@
+#include <errno.h>
 #include <string.h>
 
 #include "stdio_impl.h"
@@ -6,11 +7,19 @@
 
 size_t fread(void* restrict destv, size_t size, size_t nmemb, FILE* restrict f) {
   unsigned char* dest = destv;
-  size_t len = size * nmemb, l = len, k;
+  size_t len, l, k;
   if (!size)
     nmemb = 0;
 
   FLOCK(f);
+
+  if (__builtin_mul_overflow(size, nmemb, &len)) {
+    f->flags |= F_ERR;
+    errno = EOVERFLOW;
+    FUNLOCK(f);
+    return 0;
+  }
+  l = len;
 
   f->mode |= f->mode - 1;
 

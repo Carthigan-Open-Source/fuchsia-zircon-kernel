@@ -1,3 +1,4 @@
+#include <errno.h>
 #include <string.h>
 
 #include "stdio_impl.h"
@@ -30,10 +31,16 @@ size_t __fwritex(const unsigned char* restrict s, size_t l, FILE* restrict f) {
 }
 
 size_t fwrite(const void* restrict src, size_t size, size_t nmemb, FILE* restrict f) {
-  size_t k, l = size * nmemb;
+  size_t k, l;
   if (!size)
     nmemb = 0;
   FLOCK(f);
+  if (__builtin_mul_overflow(size, nmemb, &l)) {
+    f->flags |= F_ERR;
+    errno = EOVERFLOW;
+    FUNLOCK(f);
+    return 0;
+  }
   k = __fwritex(src, l, f);
   FUNLOCK(f);
   return k == l ? nmemb : k / size;
