@@ -65,6 +65,9 @@ zx_status_t FetchTable(const fidl::ClientEnd<Tables>& channel, const TableInfo& 
   if (!result.ok()) {
     return result.status();
   }
+  if (result->is_error()) {
+    return result->error_value();
+  }
 
   // Copy the data into memory.
   uint32_t size = result->value()->size;
@@ -136,13 +139,17 @@ bool IsAemuBoard() {
     return false;
   }
 
+  return IsAemuBoard(channel.value());
+}
+
+bool IsAemuBoard(const fidl::ClientEnd<Tables>& acpi_tables) {
   // Look for |GFSH0002| in ACPI table.
   constexpr size_t kAemuAcpiKeywordLen = 8;
   constexpr uint8_t kAemuAcpiKeyword[] = "GFSH0002";
   fbl::Array<uint8_t> aemu_acpi_keyword(new uint8_t[kAemuAcpiKeywordLen], kAemuAcpiKeywordLen);
   memcpy(aemu_acpi_keyword.data(), kAemuAcpiKeyword, kAemuAcpiKeywordLen);
 
-  return AcpiTableHasKeyword(channel.value(), kAcpiDsdtTableName, aemu_acpi_keyword);
+  return AcpiTableHasKeyword(acpi_tables, kAcpiDsdtTableName, aemu_acpi_keyword);
 }
 
 }  // namespace device_enumeration

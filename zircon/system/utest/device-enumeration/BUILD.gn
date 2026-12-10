@@ -134,9 +134,17 @@ foreach(board_info, _boards) {
 }
 
 test("device-enumeration-lib-test-bin") {
-  sources = [ "common-test.cc" ]
+  sources = [
+    "aemu-test.cc",
+    "aemu.cc",
+    "aemu.h",
+    "common-test.cc",
+  ]
   deps = [
     ":common",
+    "//sdk/fidl/fuchsia.acpi.tables:fuchsia.acpi.tables_cpp",
+    "//sdk/lib/async-loop:async-loop-cpp",
+    "//sdk/lib/async-loop:async-loop-default",
     "//zircon/system/ulib/zxtest",
   ]
 }
