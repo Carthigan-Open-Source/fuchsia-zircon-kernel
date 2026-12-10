@@ -9,7 +9,10 @@ import("//zircon/kernel/kernel_rust_mod.gni")
 kernel_rust_mod("iris-rs") {
   output_name = "power_iris"
   source_root = "iris.rs"
-  sources = [ "iris.rs" ]
+  sources = [
+    "iris.rs",
+    "tests.rs",
+  ]
   deps = [
     "//sdk/rust/zbi",
     "//sdk/rust/zx-status",
