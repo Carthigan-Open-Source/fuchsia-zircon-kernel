@@ -98,8 +98,7 @@ impl<'w, 'a> LockedParentWalker<'w, 'a> {
     }
 }
 
-/// Selects the entry type (the `P` template parameter of the C++
-/// `ForEveryOwnedHierarchyPageInRange`) handed to the callbacks of
+/// Selects the entry type handed to the callbacks of
 /// `VmCowPages::for_every_owned_hierarchy_page_in_range`, and the matching page list traversal.
 trait OwnedHierarchyWalk {
     /// The entry type handed to the callback for each slot.

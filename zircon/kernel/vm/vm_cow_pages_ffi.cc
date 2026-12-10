@@ -9,6 +9,8 @@
 #include <zircon/compiler.h>
 #include <zircon/types.h>
 
+#include <fbl/alloc_checker.h>
+#include <fbl/ref_ptr.h>
 #include <kernel/ffi.h>
 
 #include "vm/vm_cow_pages.h"
@@ -19,6 +21,19 @@ extern "C" {
 FFI_ALWAYS_INLINE void* cpp_vm_cow_pages_get_ref_counted(const VmCowPages* cow) {
   return const_cast<fbl::RefCountedUpgradeable<VmCowPages>*>(
       static_cast<const fbl::RefCountedUpgradeable<VmCowPages>*>(cow));
+}
+
+// TODO(https://fxbug.dev/531878739): Remove once VmCowPages creation is ported to Rust.
+FFI_ALWAYS_INLINE VmCowPages* cpp_vm_cow_pages_create(uint32_t options, uint32_t pmm_alloc_flags,
+                                                      uint64_t size, uint64_t lock_order) {
+  fbl::AllocChecker ac;
+  auto cow = fbl::AdoptRef<VmCowPages>(new (&ac) VmCowPages(static_cast<VmCowPagesOptions>(options),
+                                                            pmm_alloc_flags, size, nullptr, nullptr,
+                                                            lock_order));
+  if (!ac.check()) {
+    return nullptr;
+  }
+  return fbl::ExportToRawPtr(&cow);
 }
 
 FFI_ALWAYS_INLINE void cpp_vm_cow_pages_free(VmCowPages* cow) { delete cow; }

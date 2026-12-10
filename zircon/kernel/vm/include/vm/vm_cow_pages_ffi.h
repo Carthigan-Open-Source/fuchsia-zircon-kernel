@@ -27,6 +27,11 @@ static_assert(offsetof(VmCowRange, offset) == 0);
 static_assert(offsetof(VmCowRange, len) == 8);
 
 void* cpp_vm_cow_pages_get_ref_counted(const VmCowPages* cow);
+// Allocates a new VmCowPages with no page source and no discardable tracker, in the Init state.
+// Returns an owned pointer, which the caller must adopt, or nullptr if the allocation fails.
+// TODO(https://fxbug.dev/531878739): Remove once VmCowPages creation is ported to Rust.
+VmCowPages* cpp_vm_cow_pages_create(uint32_t options, uint32_t pmm_alloc_flags, uint64_t size,
+                                    uint64_t lock_order);
 void cpp_vm_cow_pages_free(VmCowPages* cow);
 bool cpp_vm_cow_pages_lock_is_held(const VmCowPages* cow);
 __PURE DiscardableVmoTracker* cpp_vm_cow_pages_discardable_tracker(const VmCowPages* cow);

@@ -8619,4 +8619,55 @@ mod vmo_rs {
                 == make_private_attribution_counts(3 * PAGE_SIZE, 0)
         );
     }
+
+    /// Tests that clone creation rolls back share counts on `NOT_SUPPORTED`.
+    #[test]
+    fn vmo_clone_share_count_rollback_test() {
+        let _scanner_disable = AutoVmScannerDisable::new();
+
+        // Create a pager-backed root VMO with one committed page, a unidirectional clone `uni`
+        // that forks its own page, and a child of `uni`. Attempting `SnapshotType::Modified` on
+        // `uni` requires a bidirectional clone, increments share counts first, then fails
+        // `can_bidirectional_clone_locked` (`children_list_len != 0`) with `NOT_SUPPORTED` and
+        // rolls back the share count.
+        let (root_vmo, [root_page]) = unwrap_ok!(make_committed_pager_vmo::<1>(false, false));
+        let uni = unwrap_ok!(root_vmo.create_clone(
+            Resizability::NonResizable,
+            SnapshotType::OnWrite,
+            0,
+            PAGE_SIZE,
+            false,
+        ));
+        let uni = unwrap_some!(uni.as_paged());
+        let val: u32 = 0x55;
+        assert_ok!(uni.write(0, &val.to_le_bytes()));
+        let _grandchild = unwrap_ok!(uni.create_clone(
+            Resizability::NonResizable,
+            SnapshotType::OnWrite,
+            0,
+            PAGE_SIZE,
+            false,
+        ));
+
+        let uni_page = unwrap_some!(uni.debug_get_page(0));
+        // SAFETY: `root_page` and `uni_page` are attached to `root_vmo` and `uni`, and no other
+        // thread is mutating these test VMOs.
+        let before_root_sc = unsafe { root_page.get_share_count() };
+        // SAFETY: As above.
+        let before_uni_sc = unsafe { uni_page.get_share_count() };
+
+        let res = uni.create_clone(
+            Resizability::NonResizable,
+            SnapshotType::Modified,
+            0,
+            PAGE_SIZE,
+            false,
+        );
+        expect_eq!(Status::result_into_raw(res.map(|_| ())), Status::NOT_SUPPORTED.into_raw());
+
+        // SAFETY: As above.
+        expect_eq!(unsafe { root_page.get_share_count() }, before_root_sc);
+        // SAFETY: As above.
+        expect_eq!(unsafe { uni_page.get_share_count() }, before_uni_sc);
+    }
 }

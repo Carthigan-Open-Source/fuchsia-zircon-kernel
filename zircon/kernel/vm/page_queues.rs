@@ -2230,9 +2230,12 @@ impl PageQueues {
     ///
     /// # Safety
     ///
-    /// The caller must guarantee `pages` are owned by a VMO, assigned to this PageQueue, and that
-    /// `pages` and `offsets` have matching lengths.
-    #[inline]
+    /// The caller must guarantee `pages` are currently owned by a VMO whose lock is held,
+    /// `object`'s lock is also held and remains held until `pages` are moved into `object`'s page
+    /// list at `offsets`, all `pages` are assigned to this `PageQueues`, and `pages` and `offsets`
+    /// have matching lengths.
+    // Deliberately not `#[inline]`: this processes up to a full batch per call, so the call is
+    // amortized, and inlining would duplicate the `list_lock` (`KMutex`) loop into every caller.
     pub unsafe fn change_object_offset_array(
         &self,
         pages: &[VmPagePtr],
@@ -2240,14 +2243,19 @@ impl PageQueues {
         offsets: &[u64],
     ) {
         debug_assert_eq!(pages.len(), offsets.len());
-        let count = pages.len();
+        // Both slices are cut to the same length up front, so that indexing them in the loop below
+        // needs no bounds check with `list_lock` held.
+        let count = pages.len().min(offsets.len());
+        let pages = &pages[..count];
+        let offsets = &offsets[..count];
         let mut i = 0;
         while i < count {
             ksync::lock!(let guard = self.lock_list_lock());
             // Use a do/while structure for the inner loop to ensure we at least make some progress
             // before checking again for a lock drop.
             loop {
-                // SAFETY: Caller guarantees `pages[i]` is owned by `object` and `guard` holds
+                // SAFETY: Caller guarantees each `pages[i]`'s current owner lock and `object`'s
+                // lock are held while `object` takes ownership of `pages[i]`, and `guard` holds
                 // `list_lock`.
                 unsafe {
                     self.change_object_offset_locked_list(
@@ -2314,9 +2322,9 @@ impl PageQueues {
     /// # Safety
     ///
     /// The caller must guarantee `pages` are owned by a VMO and assigned to this PageQueue.
-    ///
-    /// Deliberately not `#[inline]`: this processes up to a full batch per call, so the call is
-    /// amortized, and inlining duplicated the spinlock/LRU body into every `BatchPQRemove` user.
+    // Deliberately not `#[inline]`: this processes up to a full batch per call, so the call is
+    // amortized, and inlining duplicated the `list_lock` (`KMutex`)/LRU body into every
+    // `BatchPQRemove` user.
     pub unsafe fn remove_array_into_list(
         &self,
         pages: &[VmPagePtr],

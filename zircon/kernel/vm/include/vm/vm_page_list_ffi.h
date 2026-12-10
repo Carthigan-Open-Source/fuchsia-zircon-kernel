@@ -16,18 +16,10 @@
 #include <kernel/ffi.h>
 #include <vm/vm_page_list.h>
 
-// VmPageListBtree and VmPageListBtreeCursor are defined in vm_page_list.h, because
-// VmPageList::BatchInserter stores a cursor.
-
 static_assert(sizeof(VmPageListBtree) == sizeof(VmPageList));
 static_assert(alignof(VmPageListBtree) == alignof(VmPageList));
 static_assert(sizeof(VmPageOrMarker) == sizeof(uint32_t));
 static_assert(alignof(VmPageOrMarker) == alignof(uint32_t));
-// The Rust BatchInserter is #[repr(C)] with the same two members in the same order (a
-// VmPageListBtree reference, which is also the address of the enclosing VmPageList, then a
-// VmPageListBtreeCursor) and asserts the same layout.
-static_assert(sizeof(VmPageList::BatchInserter) == sizeof(void*) + sizeof(VmPageListBtreeCursor));
-static_assert(alignof(VmPageList::BatchInserter) == alignof(void*));
 
 struct VmPageListBtreeUtilization {
   uint64_t nodes_in_bytes;

@@ -680,7 +680,7 @@ zx_status_t VmObjectPaged::CreateClone(Resizability resizable, SnapshotType type
 
   {
     VmCowPages::DeferredOps deferred(cow_pages_.get());
-    Guard<CriticalMutex> guard{lock()};
+    Guard<CriticalMutex> guard{AssertOrderedLock, lock(), cow_pages_->lock_order()};
     // check that we're not uncached in some way
     if (self_locked()->GetMappingCachePolicyLocked() != ARCH_MMU_FLAG_CACHED) {
       return ZX_ERR_BAD_STATE;
@@ -689,42 +689,46 @@ zx_status_t VmObjectPaged::CreateClone(Resizability resizable, SnapshotType type
     // If we are a slice we require a unidirection clone, as performing a bi-directional clone
     // through a slice does not yet have defined semantics.
     const bool require_unidirection = is_slice();
-    auto result =
-        cow_pages_locked()->CreateCloneLocked(type, require_unidirection, *cow_range, deferred);
-    if (result.is_error()) {
-      return result.error_value();
-    }
+    // On success the callback runs with the lock of the new child held, which is released once it
+    // returns.
+    zx_status_t status = cow_pages_locked()->CreateCloneLocked(
+        type, require_unidirection, *cow_range, deferred, [&](fbl::RefPtr<VmCowPages> child) {
+          AssertHeld(lock_ref());
 
-    uint32_t options = 0;
-    if (resizable == Resizability::Resizable) {
-      options |= kResizable;
-    }
-    if (can_block_on_page_requests()) {
-      options |= kCanBlockOnPageRequests;
-    }
-    auto [child, child_lock] = (*result).take();
-    free_vmo_mem.cancel();
-    vmo = fbl::AdoptRef<VmObjectPaged>(new (vmo_mem) VmObjectPaged(options, ktl::move(child)));
-    Guard<CriticalMutex> child_guard{AdoptLock, vmo->lock(), ktl::move(child_lock)};
-    DEBUG_ASSERT(vmo->self_locked()->GetMappingCachePolicyLocked() == ARCH_MMU_FLAG_CACHED);
+          uint32_t options = 0;
+          if (resizable == Resizability::Resizable) {
+            options |= kResizable;
+          }
+          if (can_block_on_page_requests()) {
+            options |= kCanBlockOnPageRequests;
+          }
+          free_vmo_mem.cancel();
+          vmo =
+              fbl::AdoptRef<VmObjectPaged>(new (vmo_mem) VmObjectPaged(options, ktl::move(child)));
+          AssertHeld(vmo->lock_ref());
+          DEBUG_ASSERT(vmo->self_locked()->GetMappingCachePolicyLocked() == ARCH_MMU_FLAG_CACHED);
 
-    // Now that everything has succeeded we can wire up cow pages references. VMO will be placed in
-    // the global list later once lock has been dropped.
-    vmo->cow_pages_locked()->set_paged_backlink_locked(vmo.get());
-    vmo->cow_pages_locked()->TransitionToAliveLocked();
+          // Now that everything has succeeded we can wire up cow pages references. VMO will be
+          // placed in the global list later once lock has been dropped.
+          vmo->cow_pages_locked()->set_paged_backlink_locked(vmo.get());
+          vmo->cow_pages_locked()->TransitionToAliveLocked();
 
-    // Install the parent.
-    {
-      Guard<CriticalMutex> list_guard{VmObject::ChildListLock::Get()};
-      vmo->parent_ = this;
+          // Install the parent.
+          {
+            Guard<CriticalMutex> list_guard{VmObject::ChildListLock::Get()};
+            vmo->parent_ = this;
 
-      // add the new vmo as a child before we do anything, since its
-      // dtor expects to find it in its parent's child list
-      AddChildLocked(vmo.get());
-    }
+            // add the new vmo as a child before we do anything, since its
+            // dtor expects to find it in its parent's child list
+            AddChildLocked(vmo.get());
+          }
 
-    if (copy_name) {
-      vmo->self_locked()->CopyNameLocked(self_locked());
+          if (copy_name) {
+            vmo->self_locked()->CopyNameLocked(self_locked());
+          }
+        });
+    if (status != ZX_OK) {
+      return status;
     }
   }
 

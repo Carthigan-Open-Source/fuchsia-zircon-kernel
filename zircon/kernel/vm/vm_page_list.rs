@@ -1453,28 +1453,10 @@ impl<'a> VmPageListCursor<'a> {
 /// Helper object for performing repeated `lookup_or_allocate` operations that are likely to be
 /// close to each other. While using this object other (modifying) methods on this `VmPageList` must
 /// not be performed, if they are the `reset` method needs to be used before continuing.
-///
-/// This is `#[repr(C)]` with the same two members, in the same order, as the C++
-/// `VmPageList::BatchInserter`, so that the C++ `this` pointer can be reinterpreted as a
-/// `BatchInserter` by `rust_vm_page_list_batch_inserter_lookup_or_allocate`. The layout is asserted
-/// on both sides. The C++ member is a `VmPageListBtree&`, i.e. the address of `VmPageList::list_`;
-/// it reads as a valid `&mut VmPageList` here because `list` is the sole, first member of the
-/// `#[repr(C)]` `VmPageList`.
-#[repr(C)]
 pub struct BatchInserter<'a> {
     list: &'a mut VmPageList,
     node: Opaque<bindings::VmPageListBtreeCursor>,
 }
-
-zr::static_assert!(core::mem::offset_of!(VmPageList, list) == 0);
-zr::static_assert!(
-    core::mem::size_of::<BatchInserter<'_>>()
-        == core::mem::size_of::<*mut VmPageList>()
-            + core::mem::size_of::<bindings::VmPageListBtreeCursor>()
-);
-zr::static_assert!(
-    core::mem::align_of::<BatchInserter<'_>>() == core::mem::align_of::<*mut VmPageList>()
-);
 
 impl<'a> BatchInserter<'a> {
     /// Construct a `BatchInserter` for the specified `VmPageList`. The list must be kept alive for
@@ -5390,21 +5372,6 @@ extern "C" fn rust_vm_page_list_has_no_page_or_ref(list: &VmPageList) -> bool {
 #[unsafe(no_mangle)]
 extern "C" fn rust_vm_page_list_has_no_page_ref_or_marker(list: &VmPageList) -> bool {
     list.has_no_page_ref_or_marker()
-}
-
-#[unsafe(no_mangle)]
-extern "C" fn rust_vm_page_list_is_offset_in_interval(list: &VmPageList, offset: u64) -> bool {
-    list.is_offset_in_interval(offset)
-}
-
-/// The C++ `VmPageList::BatchInserter` has the same layout as the Rust `BatchInserter`, so, as for
-/// `VmPageList` above, C++ passes its `this` pointer straight through.
-#[unsafe(no_mangle)]
-extern "C" fn rust_vm_page_list_batch_inserter_lookup_or_allocate(
-    inserter: &mut BatchInserter<'_>,
-    offset: u64,
-) -> *mut VmPageOrMarker {
-    inserter.lookup_or_allocate(offset).map_or(core::ptr::null_mut(), core::ptr::from_mut)
 }
 
 /// Allocates uninitialized storage for a [`VmPageListNode`] from the global page list node slab,

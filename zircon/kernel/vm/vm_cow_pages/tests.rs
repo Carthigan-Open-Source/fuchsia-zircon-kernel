@@ -11,8 +11,9 @@ use super::*;
 
 #[cfg(ktest)]
 #[unittest::suite]
-/// Tests for `VmCowRange`, `LockedPtr`, and `LookupCursor`.
+/// Tests for `VmCowRange`, `LockedPtr`, `LookupCursor`, and clone creation.
 mod vm_cow_pages_rs {
+    use super::clone::BATCH_PQ_UPDATE_BACKLINK_MAX_PAGES;
     use super::{
         DeferredOps, LockedPtr, PAGE_CACHE, ScopedPageFreedList, SupplyOptions, VmCowPages,
         VmCowRange,
@@ -34,7 +35,9 @@ mod vm_cow_pages_rs {
     use core::num::NonZeroUsize;
     use core::ptr;
     use pin_init::{stack_pin_init, stack_try_pin_init};
-    use unittest::{assert_ok, expect_eq, expect_err, expect_false, expect_true, unwrap_ok};
+    use unittest::{
+        assert_ok, expect_eq, expect_err, expect_false, expect_true, unwrap_ok, unwrap_some,
+    };
     use zx_status::Status;
 
     /// Tests various methods of VmCowRange.
@@ -408,8 +411,8 @@ mod vm_cow_pages_rs {
 
         // Creates a VMO and a full snapshot, optionally pinning and unpinning the page first, and
         // forks the page in the snapshot so the hidden parent's page is only visible to `vmo`.
-        // `CloneNewHiddenParentLocked` moves `ever_pinned` to the hidden parent and clears it on
-        // `vmo`.
+        // `clone_new_hidden_parent_locked` moves `ever_pinned` to the hidden parent and clears it
+        // on `vmo`.
         macro_rules! make_vmos {
             ($pin:expr) => {{
                 let vmo = unwrap_ok!(VmObjectPaged::create(pmm::ALLOC_FLAG_ANY, 0, page_size));
@@ -896,5 +899,57 @@ mod vm_cow_pages_rs {
         expect_true!(dead_same_node);
         expect_eq!(dead_visits, 1);
         expect_eq!(dead_depth, 0);
+    }
+
+    /// Tests bidirectional clone page backlink updates across a `BatchPQUpdateBacklink` flush.
+    #[test]
+    fn clone_new_hidden_parent_backlink_test() {
+        let _scanner_disable = AutoVmScannerDisable::new();
+        let page_size = ::page::SIZE as u64;
+        // More pages than fit in one batch, and not a whole number of batches, so that both the
+        // flush of a full batch and the final flush of a partial one are exercised.
+        let page_count = BATCH_PQ_UPDATE_BACKLINK_MAX_PAGES as u64 + 3;
+        let vmo_size = page_count * page_size;
+        let vmo = unwrap_ok!(VmObjectPaged::create(pmm::ALLOC_FLAG_ANY, 0, vmo_size));
+        assert_ok!(vmo.commit_range(0, vmo_size));
+        let cow = vmo.cow_pages();
+
+        let clone = unwrap_ok!(vmo.create_clone(
+            Resizability::NonResizable,
+            SnapshotType::Full,
+            0,
+            vmo_size,
+            false,
+        ));
+        let clone = unwrap_some!(VmObject::downcast_paged(clone));
+        let clone_cow = clone.cow_pages();
+        let hidden_parent = unwrap_some!(cow.debug_get_parent());
+        expect_true!(clone_cow.debug_get_parent().is_some_and(|p| ptr::eq(&*p, &*hidden_parent)));
+
+        for i in 0..page_count {
+            let offset = i * page_size;
+            // Both leaf nodes are left with a parent content marker for the page.
+            expect_true!(cow.debug_is_parent_content(offset));
+            expect_true!(clone_cow.debug_is_parent_content(offset));
+
+            // No other `VmCowPages` lock is acquired while held, so unordered locking is valid.
+            ksync::lock!(let guard = hidden_parent.lock());
+            let page = hidden_parent.debug_get_page_locked(guard.token(), offset);
+            expect_true!(page.is_some());
+            if let Some(page) = page {
+                // SAFETY: `page` is in the page list of `hidden_parent`, so it is in the `OBJECT`
+                // state, and `guard` holds the lock of `hidden_parent`, which every writer of the
+                // backlink and of the share count of the page holds.
+                let object = unsafe { page.get_object() };
+                // SAFETY: As above.
+                let page_offset = unsafe { page.get_page_offset() };
+                // SAFETY: As above.
+                let share_count = unsafe { page.get_share_count() };
+                expect_eq!(object, hidden_parent.as_raw().cast::<core::ffi::c_void>());
+                expect_eq!(page_offset, offset);
+                // The page is shared between the two leaf nodes.
+                expect_eq!(share_count, 1);
+            }
+        }
     }
 }
