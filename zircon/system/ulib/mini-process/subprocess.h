@@ -36,6 +36,12 @@ typedef struct {
   __typeof(zx_vmo_write)* vmo_write;
   __typeof(zx_debug_read)* debug_read;
   __typeof(zx_debug_write)* debug_write;
+  __typeof(zx_vmo_create)* vmo_create;
+  __typeof(zx_vmar_map)* vmar_map;
+  __typeof(zx_vmar_protect)* vmar_protect;
+  __typeof(zx_vmar_map_iob)* vmar_map_iob;
+  __typeof(zx_iob_create)* iob_create;
+  __typeof(zx_handle_duplicate)* handle_duplicate;
 } minip_ctx_t;
 
 // Subsequent messages and replies are of this format. The |what| parameter is

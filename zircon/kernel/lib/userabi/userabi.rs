@@ -251,10 +251,10 @@ impl Userboot {
             .dispatcher()
             .map(
                 PAGE_SIZE,
-                VmObjectPaged::into_vm_object(stack_vmo.clone()),
                 0,
                 stack_size,
                 ZX_VM_PERM_READ | ZX_VM_PERM_WRITE | ZX_VM_SPECIFIC,
+                || Ok((VmObjectPaged::into_vm_object(stack_vmo.clone()), 0)),
             )?
             .base;
         let sp = initial_stack_pointer(stack_base, stack_size);

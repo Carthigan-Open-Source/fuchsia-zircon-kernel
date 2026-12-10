@@ -103,10 +103,9 @@ TEST(Iob, Create) {
       .access = kIoBufferEpRwMap,
       .size = page_size,
       .discipline = zx_iob_discipline_t{.type = ZX_IOB_DISCIPLINE_TYPE_NONE},
-      .private_region =
-          {
-              .options = 0,
-          },
+      .private_region = {
+          .options = 0,
+      },
   };
   EXPECT_OK(zx_iob_create(0, &config, 1, &ep0, &ep1));
   EXPECT_OK(zx_handle_close(ep0));
@@ -125,10 +124,9 @@ TEST(Iob, Create) {
       .access = 0,
       .size = page_size,
       .discipline = zx_iob_discipline_t{.type = ZX_IOB_DISCIPLINE_TYPE_NONE},
-      .private_region =
-          {
-              .options = 0,
-          },
+      .private_region = {
+          .options = 0,
+      },
   };
   EXPECT_EQ(ZX_ERR_INVALID_ARGS, zx_iob_create(0, &no_access_config, 1, &ep0, &ep1));
 }
@@ -141,10 +139,9 @@ TEST(Iob, CreateHuge) {
       .access = kIoBufferEpRwMap,
       .size = 0xFFFF'FFFF'FFFF'FFFF,
       .discipline = zx_iob_discipline_t{.type = ZX_IOB_DISCIPLINE_TYPE_NONE},
-      .private_region =
-          {
-              .options = 0,
-          },
+      .private_region = {
+          .options = 0,
+      },
   };
   EXPECT_EQ(ZX_ERR_OUT_OF_RANGE, zx::iob::create(0, &config, 1, &ep0, &ep1));
 }
@@ -158,10 +155,9 @@ TEST(Iob, BadVmOptions) {
       .access = kIoBufferEpRwMap,
       .size = page_size,
       .discipline = zx_iob_discipline_t{.type = ZX_IOB_DISCIPLINE_TYPE_NONE},
-      .private_region =
-          {
-              .options = 0xFFF,
-          },
+      .private_region = {
+          .options = 0xFFF,
+      },
   };
   EXPECT_EQ(ZX_ERR_INVALID_ARGS, zx::iob::create(0, &config, 1, &ep0, &ep1));
 }
@@ -175,10 +171,9 @@ TEST(Iob, PeerClosed) {
       .access = kIoBufferEpRwMap,
       .size = page_size,
       .discipline = zx_iob_discipline_t{.type = ZX_IOB_DISCIPLINE_TYPE_NONE},
-      .private_region =
-          {
-              .options = 0,
-          },
+      .private_region = {
+          .options = 0,
+      },
   };
   EXPECT_OK(zx::iob::create(0, &config, 1, &ep0, &ep1));
   zx_signals_t observed;
@@ -210,10 +205,9 @@ TEST(Iob, RegionMap) {
       .access = kIoBufferEpRwMap,
       .size = page_size,
       .discipline = zx_iob_discipline_t{.type = ZX_IOB_DISCIPLINE_TYPE_NONE},
-      .private_region =
-          {
-              .options = 0,
-          },
+      .private_region = {
+          .options = 0,
+      },
   }};
 
   ASSERT_OK(zx::iob::create(0, config, 1, &ep0, &ep1));
@@ -255,30 +249,27 @@ TEST(Iob, MappingRights) {
           .access = ZX_IOB_ACCESS_EP0_CAN_MEDIATED_WRITE,
           .size = page_size,
           .discipline = zx_iob_discipline_t{.type = ZX_IOB_DISCIPLINE_TYPE_ID_ALLOCATOR},
-          .private_region =
-              {
-                  .options = 0,
-              },
+          .private_region = {
+              .options = 0,
+          },
       },
       {
           .type = ZX_IOB_REGION_TYPE_PRIVATE,
           .access = kIoBufferEp0OnlyRwMap,
           .size = page_size,
           .discipline = zx_iob_discipline_t{.type = ZX_IOB_DISCIPLINE_TYPE_NONE},
-          .private_region =
-              {
-                  .options = 0,
-              },
+          .private_region = {
+              .options = 0,
+          },
       },
       {
           .type = ZX_IOB_REGION_TYPE_PRIVATE,
           .access = kIoBufferRdOnlyMap | ZX_IOB_ACCESS_EP0_CAN_MEDIATED_WRITE,
           .size = page_size,
           .discipline = zx_iob_discipline_t{.type = ZX_IOB_DISCIPLINE_TYPE_ID_ALLOCATOR},
-          .private_region =
-              {
-                  .options = 0,
-              },
+          .private_region = {
+              .options = 0,
+          },
       }};
 
   // Let's create some regions with varying r/w/map options
@@ -306,7 +297,7 @@ TEST(Iob, MappingRights) {
 
   // And if a region is set to only be mappable by one endpoint, ensure it is.
   zx::result<MappingHelper> map3 =
-      MappingHelper::Create(ZX_VM_PERM_READ | ZX_VM_PERM_WRITE, 0, ep1, onlyEp0Idx, 0, 0);
+      MappingHelper::Create(ZX_VM_PERM_READ | ZX_VM_PERM_WRITE, 0, ep1, onlyEp0Idx, 0, page_size);
   EXPECT_EQ(ZX_ERR_ACCESS_DENIED, map3.status_value());
 
   zx::result<MappingHelper> map4 =
@@ -320,11 +311,11 @@ TEST(Iob, MappingRights) {
 
   // We shouldn't be able to request more rights than the region has
   zx::result<MappingHelper> map5 =
-      MappingHelper::Create(ZX_VM_PERM_READ | ZX_VM_PERM_WRITE, 0, ep0, rdOnlyIdx, 0, 0);
+      MappingHelper::Create(ZX_VM_PERM_READ | ZX_VM_PERM_WRITE, 0, ep0, rdOnlyIdx, 0, page_size);
   EXPECT_EQ(ZX_ERR_ACCESS_DENIED, map5.status_value());
 
   zx::result<MappingHelper> map6 =
-      MappingHelper::Create(ZX_VM_PERM_READ | ZX_VM_PERM_WRITE, 0, ep1, rdOnlyIdx, 0, 0);
+      MappingHelper::Create(ZX_VM_PERM_READ | ZX_VM_PERM_WRITE, 0, ep1, rdOnlyIdx, 0, page_size);
   EXPECT_EQ(ZX_ERR_ACCESS_DENIED, map6.status_value());
 }
 
@@ -338,10 +329,9 @@ TEST(Iob, PeerClosedMappedReferences) {
       .access = kIoBufferEpRwMap,
       .size = page_size,
       .discipline = zx_iob_discipline_t{.type = ZX_IOB_DISCIPLINE_TYPE_NONE},
-      .private_region =
-          {
-              .options = 0,
-          },
+      .private_region = {
+          .options = 0,
+      },
   };
   EXPECT_OK(zx::iob::create(0, &config, 1, &ep0, &ep1));
   zx::unowned_vmar vmar = zx::vmar::root_self();
@@ -400,30 +390,27 @@ TEST(Iob, GetInfoIob) {
           .access = kIoBufferEpRwMap,
           .size = page_size,
           .discipline = zx_iob_discipline_t{.type = ZX_IOB_DISCIPLINE_TYPE_NONE},
-          .private_region =
-              {
-                  .options = 0,
-              },
+          .private_region = {
+              .options = 0,
+          },
       },
       {
           .type = ZX_IOB_REGION_TYPE_PRIVATE,
           .access = kIoBufferEpRwMap,
           .size = 2 * page_size,
           .discipline = zx_iob_discipline_t{.type = ZX_IOB_DISCIPLINE_TYPE_NONE},
-          .private_region =
-              {
-                  .options = 0,
-              },
+          .private_region = {
+              .options = 0,
+          },
       },
       {
           .type = ZX_IOB_REGION_TYPE_PRIVATE,
           .access = kIoBufferEpRwMap,
           .size = 3 * page_size,
           .discipline = zx_iob_discipline_t{.type = ZX_IOB_DISCIPLINE_TYPE_NONE},
-          .private_region =
-              {
-                  .options = 0,
-              },
+          .private_region = {
+              .options = 0,
+          },
       }};
 
   ASSERT_OK(zx::iob::create(0, config, 3, &ep0, &ep1));
@@ -460,10 +447,9 @@ TEST(Iob, RegionInfoSwappedAccess) {
           .access = kIoBufferEp0OnlyRwMap,
           .size = page_size,
           .discipline = zx_iob_discipline_t{.type = ZX_IOB_DISCIPLINE_TYPE_NONE},
-          .private_region =
-              {
-                  .options = 0,
-              },
+          .private_region = {
+              .options = 0,
+          },
       },
   };
 
@@ -495,30 +481,27 @@ TEST(Iob, GetInfoIobRegions) {
           .access = kIoBufferEpRwMap,
           .size = page_size,
           .discipline = zx_iob_discipline_t{.type = ZX_IOB_DISCIPLINE_TYPE_NONE},
-          .private_region =
-              {
-                  .options = 0,
-              },
+          .private_region = {
+              .options = 0,
+          },
       },
       {
           .type = ZX_IOB_REGION_TYPE_PRIVATE,
           .access = kIoBufferEpRwMap,
           .size = 2 * page_size,
           .discipline = zx_iob_discipline_t{.type = ZX_IOB_DISCIPLINE_TYPE_NONE},
-          .private_region =
-              {
-                  .options = 0,
-              },
+          .private_region = {
+              .options = 0,
+          },
       },
       {
           .type = ZX_IOB_REGION_TYPE_PRIVATE,
           .access = kIoBufferEpRwMap,
           .size = 3 * page_size,
           .discipline = zx_iob_discipline_t{.type = ZX_IOB_DISCIPLINE_TYPE_NONE},
-          .private_region =
-              {
-                  .options = 0,
-              },
+          .private_region = {
+              .options = 0,
+          },
       }};
 
   ASSERT_OK(zx::iob::create(0, config, 3, &ep0, &ep1));
@@ -543,30 +526,27 @@ TEST(Iob, RoundedSizes) {
           .access = kIoBufferEpRwMap,
           .size = page_size,
           .discipline = zx_iob_discipline_t{.type = ZX_IOB_DISCIPLINE_TYPE_NONE},
-          .private_region =
-              {
-                  .options = 0,
-              },
+          .private_region = {
+              .options = 0,
+          },
       },
       {
           .type = ZX_IOB_REGION_TYPE_PRIVATE,
           .access = kIoBufferEpRwMap,
           .size = page_size + 1,
           .discipline = zx_iob_discipline_t{.type = ZX_IOB_DISCIPLINE_TYPE_NONE},
-          .private_region =
-              {
-                  .options = 0,
-              },
+          .private_region = {
+              .options = 0,
+          },
       },
       {
           .type = ZX_IOB_REGION_TYPE_PRIVATE,
           .access = kIoBufferEpRwMap,
           .size = page_size - 1,
           .discipline = zx_iob_discipline_t{.type = ZX_IOB_DISCIPLINE_TYPE_NONE},
-          .private_region =
-              {
-                  .options = 0,
-              },
+          .private_region = {
+              .options = 0,
+          },
       }};
 
   ASSERT_OK(zx::iob::create(0, config, 3, &ep0, &ep1));
@@ -588,10 +568,9 @@ TEST(Iob, GetSetNames) {
           .access = kIoBufferEpRwMap,
           .size = page_size,
           .discipline = zx_iob_discipline_t{.type = ZX_IOB_DISCIPLINE_TYPE_NONE},
-          .private_region =
-              {
-                  .options = 0,
-              },
+          .private_region = {
+              .options = 0,
+          },
       },
   };
   ASSERT_OK(zx::iob::create(0, config, 1, &ep0, &ep1));
@@ -645,30 +624,27 @@ TEST(Iob, GetInfoProcessVmos) {
           .access = kIoBufferEp0OnlyRwMap,
           .size = page_size,
           .discipline = zx_iob_discipline_t{.type = ZX_IOB_DISCIPLINE_TYPE_NONE},
-          .private_region =
-              {
-                  .options = 0,
-              },
+          .private_region = {
+              .options = 0,
+          },
       },
       {
           .type = ZX_IOB_REGION_TYPE_PRIVATE,
           .access = kIoBufferEp0OnlyRwMap,
           .size = 2 * page_size,
           .discipline = zx_iob_discipline_t{.type = ZX_IOB_DISCIPLINE_TYPE_NONE},
-          .private_region =
-              {
-                  .options = 0,
-              },
+          .private_region = {
+              .options = 0,
+          },
       },
       {
           .type = ZX_IOB_REGION_TYPE_PRIVATE,
           .access = kIoBufferEp0OnlyRwMap,
           .size = 3 * page_size,
           .discipline = zx_iob_discipline_t{.type = ZX_IOB_DISCIPLINE_TYPE_NONE},
-          .private_region =
-              {
-                  .options = 0,
-              },
+          .private_region = {
+              .options = 0,
+          },
       }};
 
   // Create the IOB and set the name we will use to identify the VMOs it creates.
@@ -784,10 +760,9 @@ TEST(Iob, GetInfoProcessMaps) {
       .access = kIoBufferEpRwMap,
       .size = page_size,
       .discipline = zx_iob_discipline_t{.type = ZX_IOB_DISCIPLINE_TYPE_NONE},
-      .private_region =
-          {
-              .options = 0,
-          },
+      .private_region = {
+          .options = 0,
+      },
   }};
 
   ASSERT_OK(zx::iob::create(0, config, 1, &ep0, &ep1));
@@ -1002,10 +977,9 @@ TEST(Iob, MapWhenPeerClosed) {
       .access = kIoBufferEpRwMap,
       .size = page_size,
       .discipline = zx_iob_discipline_t{.type = ZX_IOB_DISCIPLINE_TYPE_NONE},
-      .private_region =
-          {
-              .options = 0,
-          },
+      .private_region = {
+          .options = 0,
+      },
   };
   ASSERT_OK(zx::iob::create(0, &config, 1, &ep0, &ep1));
   ep1.reset();
@@ -1904,6 +1878,13 @@ TEST(Iob, VmarMapIobWithFaultBeyondStreamSizeReturnsError) {
   zx_status_t status = zx::vmar::root_self()->map_iob(
       ZX_VM_PERM_READ | ZX_VM_MAP_RANGE | ZX_VM_FAULT_BEYOND_STREAM_SIZE | ZX_VM_ALLOW_FAULTS, 0,
       ep0, 0, 0, 0x1000, &addr);
+
+  EXPECT_EQ(ZX_ERR_INVALID_ARGS, status);
+
+  // The option is rejected before the rights are checked, even though ep1 cannot map the region.
+  status = zx::vmar::root_self()->map_iob(
+      ZX_VM_PERM_READ | ZX_VM_FAULT_BEYOND_STREAM_SIZE | ZX_VM_ALLOW_FAULTS, 0, ep1, 0, 0, 0x1000,
+      &addr);
 
   EXPECT_EQ(ZX_ERR_INVALID_ARGS, status);
 }

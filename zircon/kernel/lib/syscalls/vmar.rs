@@ -10,6 +10,7 @@ use crate::object::{
     VmObjectDispatcher,
 };
 use crate::user_copy::{UserInOutPtr, UserOutPtr};
+use crate::vm::vm_address_region::flag as vmar_flag;
 use crate::vm::vm_mapping::VmMapping;
 use crate::vm::vm_object::{VmObject, VmObjectInterface};
 use core::mem::DropGuard;
@@ -17,11 +18,11 @@ use fbl::RefPtr;
 use syscalls_macro::syscall;
 use zx_status::Status;
 use zx_types::{
-    ZX_RIGHT_EXECUTE, ZX_RIGHT_MAP, ZX_RIGHT_OP_CHILDREN, ZX_RIGHT_READ, ZX_RIGHT_WRITE,
-    ZX_VM_ALLOW_FAULTS, ZX_VM_CAN_MAP_EXECUTE, ZX_VM_CAN_MAP_READ, ZX_VM_CAN_MAP_WRITE,
-    ZX_VM_FAULT_BEYOND_STREAM_SIZE, ZX_VM_FEATURE_CAN_MAP_XOM, ZX_VM_MAP_RANGE, ZX_VM_PERM_EXECUTE,
-    ZX_VM_PERM_READ, ZX_VM_PERM_READ_IF_XOM_UNSUPPORTED, ZX_VM_PERM_WRITE,
-    ZX_VM_SPECIFIC_OVERWRITE, zx_rights_t, zx_vaddr_t, zx_vm_option_t,
+    ZX_POL_VMAR_WX, ZX_RIGHT_EXECUTE, ZX_RIGHT_MAP, ZX_RIGHT_OP_CHILDREN, ZX_RIGHT_READ,
+    ZX_RIGHT_WRITE, ZX_VM_ALLOW_FAULTS, ZX_VM_CAN_MAP_EXECUTE, ZX_VM_CAN_MAP_READ,
+    ZX_VM_CAN_MAP_WRITE, ZX_VM_FAULT_BEYOND_STREAM_SIZE, ZX_VM_FEATURE_CAN_MAP_XOM,
+    ZX_VM_MAP_RANGE, ZX_VM_PERM_EXECUTE, ZX_VM_PERM_READ, ZX_VM_PERM_READ_IF_XOM_UNSUPPORTED,
+    ZX_VM_PERM_WRITE, ZX_VM_SPECIFIC_OVERWRITE, zx_rights_t, zx_vaddr_t, zx_vm_option_t,
 };
 
 #[syscall]
@@ -90,8 +91,29 @@ enum MapVmo<'a> {
     /// A VMO backed by a [`VmObjectDispatcher`], which can lazily allocate a
     /// `StreamSizeManager` when `ZX_VM_FAULT_BEYOND_STREAM_SIZE` is requested.
     Dispatcher(&'a VmObjectDispatcher),
-    /// A raw [`VmObject`] from a non-`VmObjectDispatcher` source (such as an IOBuffer or clock).
+    /// A raw [`VmObject`] from a non-`VmObjectDispatcher` source (such as a clock).
     Object(RefPtr<VmObject>),
+    /// A region of an IOBuffer, by index. The VMO that maps it is created after the argument,
+    /// policy and rights checks pass.
+    Iob(&'a IoBufferDispatcher, usize),
+}
+
+#[cold]
+#[inline(never)]
+fn enforce_vmar_wx_policy() -> Result<(), Status> {
+    ProcessDispatcher::with_current(|up| up.enforce_basic_policy(ZX_POL_VMAR_WX))
+}
+
+/// Applies the caller's `ZX_POL_VMAR_WX` policy if `options` request both write and execute.
+#[inline(always)]
+fn check_vmar_wx_policy(options: zx_vm_option_t) -> Result<(), Status> {
+    if (options & (ZX_VM_PERM_WRITE | ZX_VM_PERM_EXECUTE))
+        == (ZX_VM_PERM_WRITE | ZX_VM_PERM_EXECUTE)
+    {
+        core::hint::cold_path();
+        return enforce_vmar_wx_policy();
+    }
+    Ok(())
 }
 
 /// Validates common `zx_vmar_map*` rights and options and maps `vmo` into `vmar`.
@@ -107,19 +129,10 @@ fn vmar_map_common(
     len: usize,
     mapped_addr: UserOutPtr<zx_vaddr_t>,
 ) -> Result<(), Status> {
-    // Test to see if we should even be able to map this.
-    if (vmo_rights & ZX_RIGHT_MAP) == 0 {
-        return Err(Status::ACCESS_DENIED);
-    }
-
     if (options & ZX_VM_PERM_READ_IF_XOM_UNSUPPORTED) != 0
         && (crate::arch_rs::ops::arch_vm_features() & ZX_VM_FEATURE_CAN_MAP_XOM) == 0
     {
         options |= ZX_VM_PERM_READ;
-    }
-
-    if !VmAddressRegionDispatcher::is_valid_mapping_protection(options) {
-        return Err(Status::INVALID_ARGS);
     }
 
     let mut do_map_range = false;
@@ -132,75 +145,84 @@ fn vmar_map_common(
         return Err(Status::INVALID_ARGS);
     }
 
-    // Usermode is not allowed to specify these flags on mappings, though we may
-    // set them below.
-    if (options & (ZX_VM_CAN_MAP_READ | ZX_VM_CAN_MAP_WRITE | ZX_VM_CAN_MAP_EXECUTE)) != 0 {
+    // Allow faults flag must be used if creating a mapping that can fault.
+    if (options & ZX_VM_FAULT_BEYOND_STREAM_SIZE) != 0 && (options & ZX_VM_ALLOW_FAULTS) == 0 {
         return Err(Status::INVALID_ARGS);
     }
 
-    // Permissions allowed by both the VMO and the VMAR.
-    let can_read = (vmo_rights & ZX_RIGHT_READ) != 0 && (vmar_rights & ZX_RIGHT_READ) != 0;
-    let can_write = (vmo_rights & ZX_RIGHT_WRITE) != 0 && (vmar_rights & ZX_RIGHT_WRITE) != 0;
-    let can_exec = (vmo_rights & ZX_RIGHT_EXECUTE) != 0 && (vmar_rights & ZX_RIGHT_EXECUTE) != 0;
+    let enforce = || {
+        check_vmar_wx_policy(options)?;
 
-    // Test to see if the requested mapping protections are allowed.
-    if (options & ZX_VM_PERM_READ) != 0 && !can_read {
-        return Err(Status::ACCESS_DENIED);
-    }
-    if (options & ZX_VM_PERM_WRITE) != 0 && !can_write {
-        return Err(Status::ACCESS_DENIED);
-    }
-    if (options & ZX_VM_PERM_EXECUTE) != 0 && !can_exec {
-        return Err(Status::ACCESS_DENIED);
-    }
-
-    // If a permission is allowed by both the VMO and the VMAR, add it to the
-    // flags for the new mapping, so that the VMO's rights as of now can be used
-    // to constrain future permission changes via protect().
-    if can_read {
-        options |= ZX_VM_CAN_MAP_READ;
-    }
-    if can_write {
-        options |= ZX_VM_CAN_MAP_WRITE;
-    }
-    if can_exec {
-        options |= ZX_VM_CAN_MAP_EXECUTE;
-    }
-
-    if (options & ZX_VM_FAULT_BEYOND_STREAM_SIZE) != 0 {
-        // Allow faults flag must be used if creating a mapping that can fault.
-        if (options & ZX_VM_ALLOW_FAULTS) == 0 {
-            return Err(Status::INVALID_ARGS);
+        // Test to see if we should even be able to map this.
+        if (vmo_rights & ZX_RIGHT_MAP) == 0 {
+            return Err(Status::ACCESS_DENIED);
         }
 
-        match &vmo {
-            MapVmo::Dispatcher(disp) => {
-                // Allocate SSM if creating a fault-beyond-stream-size mapping.
-                disp.ensure_stream_size_manager()?;
+        // Permissions allowed by both the VMO and the VMAR.
+        let can_read = (vmo_rights & ZX_RIGHT_READ) != 0 && (vmar_rights & ZX_RIGHT_READ) != 0;
+        let can_write = (vmo_rights & ZX_RIGHT_WRITE) != 0 && (vmar_rights & ZX_RIGHT_WRITE) != 0;
+        let can_exec =
+            (vmo_rights & ZX_RIGHT_EXECUTE) != 0 && (vmar_rights & ZX_RIGHT_EXECUTE) != 0;
+
+        // Test to see if the requested mapping protections are allowed.
+        if (options & ZX_VM_PERM_READ) != 0 && !can_read {
+            return Err(Status::ACCESS_DENIED);
+        }
+        if (options & ZX_VM_PERM_WRITE) != 0 && !can_write {
+            return Err(Status::ACCESS_DENIED);
+        }
+        if (options & ZX_VM_PERM_EXECUTE) != 0 && !can_exec {
+            return Err(Status::ACCESS_DENIED);
+        }
+
+        // If a permission is allowed by both the VMO and the VMAR, add it to the
+        // flags for the new mapping, so that the VMO's rights as of now can be used
+        // to constrain future permission changes via protect().
+        let mut can_map_flags = 0;
+        if can_read {
+            can_map_flags |= vmar_flag::CAN_MAP_READ;
+        }
+        if can_write {
+            can_map_flags |= vmar_flag::CAN_MAP_WRITE;
+        }
+        if can_exec {
+            can_map_flags |= vmar_flag::CAN_MAP_EXECUTE;
+        }
+
+        let (disp, vmo) = match vmo {
+            MapVmo::Dispatcher(disp) => (Some(disp), disp.vmo().clone()),
+            MapVmo::Object(vmo) => (None, vmo),
+            MapVmo::Iob(iob, region_index) => {
+                (None, iob.create_mappable_vmo_for_region(region_index)?)
             }
-            MapVmo::Object(vmo) => {
-                // If fault beyond stream size has been requested, verify that the underlying VMO
-                // is stream compatible and has a user stream size. This might be false if the
-                // mapping is being created from a non-VmObjectDispatcher source.
-                if !vmo.is_stream_compatible() {
-                    return Err(Status::INVALID_ARGS);
+        };
+
+        if (options & ZX_VM_FAULT_BEYOND_STREAM_SIZE) != 0 {
+            match disp {
+                Some(disp) => {
+                    // Allocate SSM if creating a fault-beyond-stream-size mapping.
+                    disp.ensure_stream_size_manager()?;
                 }
-                let Some(paged) = vmo.as_paged() else {
-                    return Err(Status::INVALID_ARGS);
-                };
-                if paged.user_stream_size().is_none() {
-                    return Err(Status::INVALID_ARGS);
+                None => {
+                    // If fault beyond stream size has been requested, verify that the underlying
+                    // VMO is stream compatible and has a user stream size. This might be false if
+                    // the mapping is being created from a non-VmObjectDispatcher source.
+                    if !vmo.is_stream_compatible() {
+                        return Err(Status::INVALID_ARGS);
+                    }
+                    let Some(paged) = vmo.as_paged() else {
+                        return Err(Status::INVALID_ARGS);
+                    };
+                    if paged.user_stream_size().is_none() {
+                        return Err(Status::INVALID_ARGS);
+                    }
                 }
             }
         }
-    }
 
-    let vmo = match vmo {
-        MapVmo::Dispatcher(disp) => disp.vmo().clone(),
-        MapVmo::Object(vmo) => vmo,
+        Ok((vmo, can_map_flags))
     };
-
-    let map_result = vmar.map(vmar_offset, vmo, vmo_offset, len, options)?;
+    let map_result = vmar.map(vmar_offset, vmo_offset, len, options, enforce)?;
 
     // Setup a handler to destroy the new mapping if the syscall is unsuccessful.
     let mapping = DropGuard::new(map_result.mapping, |mapping| {
@@ -297,23 +319,23 @@ pub fn sys_vmar_protect(
     }
 
     // lookup the dispatcher from handle
-    let (vmar, vmar_rights) = ProcessDispatcher::with_current(|up| {
-        up.handle_table().get_dispatcher_with_rights_and_actual::<VmAddressRegionDispatcher>(
-            up,
-            handle,
-            vmar_rights,
-        )
+    let (vmar, actual_rights) = ProcessDispatcher::with_current(|up| {
+        up.handle_table().get_dispatcher_and_rights::<VmAddressRegionDispatcher>(up, handle)
     })?;
-
-    if !VmAddressRegionDispatcher::is_valid_mapping_protection(options) {
-        return Err(Status::INVALID_ARGS);
-    }
 
     vmar.protect(
         VAddr(addr),
         len,
         options,
-        VmAddressRegionDispatcher::op_children_from_rights(vmar_rights),
+        VmAddressRegionDispatcher::op_children_from_rights(actual_rights),
+        || {
+            check_vmar_wx_policy(options)?;
+            if (actual_rights & vmar_rights) != vmar_rights {
+                core::hint::cold_path();
+                return Err(Status::ACCESS_DENIED);
+            }
+            Ok(())
+        },
     )
 }
 
@@ -357,7 +379,11 @@ pub fn sys_vmar_map_iob(
         return Err(Status::OUT_OF_RANGE);
     }
 
-    let vmo = iob.create_mappable_vmo_for_region(region_index as usize)?;
+    // IOBuffer regions have no stream size.
+    if (options & ZX_VM_FAULT_BEYOND_STREAM_SIZE) != 0 {
+        return Err(Status::INVALID_ARGS);
+    }
+
     let region_rights = iob.get_map_rights(iob_rights, region_index as usize);
 
     vmar_map_common(
@@ -365,7 +391,7 @@ pub fn sys_vmar_map_iob(
         vmar,
         vmar_offset,
         vmar_rights,
-        MapVmo::Object(vmo),
+        MapVmo::Iob(&iob, region_index as usize),
         region_offset,
         region_rights,
         region_length,

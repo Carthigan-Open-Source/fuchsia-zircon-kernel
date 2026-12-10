@@ -91,18 +91,24 @@ kernel-mediated operations within a region:
   multiple clients and a single userspace reader (for example, high-efficiency
   system logging).
 
-### Mapping via VMAR
+### Mapping via VMAR {#mapping-via-vmar}
 
 The system maps IOBuffer regions into a VMAR via `zx_vmar_map_iob`. Only the
 following VMAR options are supported:
+
 - `ZX_VM_SPECIFIC`
 - `ZX_VM_SPECIFIC_OVERWRITE`
 - `ZX_VM_OFFSET_IS_UPPER_LIMIT`
 - `ZX_VM_PERM_READ`
 - `ZX_VM_PERM_WRITE`
+- `ZX_VM_PERM_READ_IF_XOM_UNSUPPORTED`
 - `ZX_VM_MAP_RANGE`
+- `ZX_VM_ALLOW_FAULTS`
+- `ZX_VM_REQUIRE_NON_RESIZABLE`
+- `ZX_VM_ALIGN_*`
 
-Any other VMAR options return `ZX_ERR_INVALID_ARGS`.
+IOBuffer regions do not allow execute mappings, so `ZX_VM_PERM_EXECUTE` fails
+(see [`zx_vmar_map_iob()`]). Any other VMAR option returns `ZX_ERR_INVALID_ARGS`.
 
 ### Querying object properties and regions
 

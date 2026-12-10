@@ -101,6 +101,10 @@ pub mod flag {
 
     /// Mask of read, write, and execute permission flags.
     pub const CAN_RWX_FLAGS: u32 = bindings::VMAR_CAN_RWX_FLAGS;
+
+    /// The flags a user mapping request may set on the mapping.
+    pub const USER_MAPPING_FLAGS: u32 =
+        SPECIFIC | SPECIFIC_OVERWRITE | OFFSET_IS_UPPER_LIMIT | FAULT_BEYOND_STREAM_SIZE;
 }
 
 /// Memory priorities that can be applied to VMARs and mappings to propagate to VMOs and page
@@ -1501,12 +1505,7 @@ impl VmAddressRegion {
 
         // Check that only allowed flags have been set
         if vmar_flags
-            & !(flag::SPECIFIC
-                | flag::SPECIFIC_OVERWRITE
-                | flag::CAN_RWX_FLAGS
-                | flag::OFFSET_IS_UPPER_LIMIT
-                | flag::DEBUG_DYNAMIC_KERNEL_MAPPING
-                | flag::FAULT_BEYOND_STREAM_SIZE)
+            & !(flag::USER_MAPPING_FLAGS | flag::CAN_RWX_FLAGS | flag::DEBUG_DYNAMIC_KERNEL_MAPPING)
             != 0
         {
             hint::cold_path();

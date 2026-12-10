@@ -58,6 +58,12 @@ static zx_status_t write_ctx_message(zx_handle_t channel, uintptr_t vdso_base,
       .vmo_write = get_syscall_addr(&zx_vmo_write, vdso_base),
       .debug_read = get_syscall_addr(&zx_debug_read, vdso_base),
       .debug_write = get_syscall_addr(&zx_debug_write, vdso_base),
+      .vmo_create = get_syscall_addr(&zx_vmo_create, vdso_base),
+      .vmar_map = get_syscall_addr(&zx_vmar_map, vdso_base),
+      .vmar_protect = get_syscall_addr(&zx_vmar_protect, vdso_base),
+      .vmar_map_iob = get_syscall_addr(&zx_vmar_map_iob, vdso_base),
+      .iob_create = get_syscall_addr(&zx_iob_create, vdso_base),
+      .handle_duplicate = get_syscall_addr(&zx_handle_duplicate, vdso_base),
   };
   uint32_t actual_handles = (transferred_handle == ZX_HANDLE_INVALID) ? 0u : 1u;
   return zx_channel_write(channel, 0u, &ctx, sizeof(ctx), &transferred_handle, actual_handles);
@@ -214,8 +220,10 @@ zx_status_t start_mini_process_etc(zx_handle_t process, zx_handle_t thread, zx_h
   zx_vaddr_t stack_base = 0;
   zx_vaddr_t sp = 0;
   zx_status_t status = mini_process_load_stack(vmar, true, &stack_base, &sp);
-  if (status != ZX_OK)
+  if (status != ZX_OK) {
+    zx_handle_close(transferred_handle);
     return status;
+  }
 
   zx_handle_t chn[2] = {ZX_HANDLE_INVALID, ZX_HANDLE_INVALID};
 

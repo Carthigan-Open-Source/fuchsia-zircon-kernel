@@ -145,8 +145,10 @@ closed protocol Job {
     ///   `ZX_ERR_BAD_HANDLE`.
     /// + `ZX_POL_WRONG_OBJECT` a process under this job is attempting to
     ///   issue a syscall with a handle that does not support such operation.
-    /// + `ZX_POL_VMAR_WX` a process under this job is attempting to map an
-    ///   address region with write-execute access.
+    /// + `ZX_POL_VMAR_WX` a process under this job is attempting to map or
+    ///   protect an address region with both `ZX_VM_PERM_WRITE` and
+    ///   `ZX_VM_PERM_EXECUTE` access (via [`zx_vmar_map()`],
+    ///   [`zx_vmar_map_iob()`] or [`zx_vmar_protect()`]).
     /// + `ZX_POL_NEW_VMO` a process under this job is attempting to create
     ///   a new vm object.
     /// + `ZX_POL_NEW_CHANNEL` a process under this job is attempting to create
@@ -284,6 +286,9 @@ closed protocol Job {
     /// [`zx_job_create()`]: job_create.md
     /// [`zx_object_get_info()`]: object_get_info.md
     /// [`zx_process_create()`]: process_create.md
+    /// [`zx_vmar_map()`]: vmar_map.md
+    /// [`zx_vmar_map_iob()`]: vmar_map_iob.md
+    /// [`zx_vmar_protect()`]: vmar_protect.md
     /// [`zx_vmo_replace_as_executable()`]: vmo_replace_as_executable.md
     strict SetPolicy(resource struct {
         handle Handle:JOB;

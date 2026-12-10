@@ -85,6 +85,18 @@ __BEGIN_CDECLS
 // The process writes a single newline character with |zx_debug_write|.
 // The return value is the result of that syscall.
 #define MINIP_CMD_DEBUG_WRITE (1 << 25)
+// The process attempts to map a VMO with READ|WRITE|EXECUTE into |transferred_handle| (a VMAR).
+// The return value is the result of |zx_vmar_map|. The low 32 bits of |data|, if not zero,
+// replace the options, and the high 32 bits are rights removed from the VMO handle.
+#define MINIP_CMD_VMAR_MAP_WX (1u << 26u)
+// The process maps a VMO with READ|WRITE into |transferred_handle| (a VMAR) and then attempts
+// to protect it with READ|WRITE|EXECUTE. The return value is the result of |zx_vmar_protect|.
+// The low 32 bits of |data|, if not zero, replace the protect options, and the high 32 bits are
+// rights removed from the VMAR handle used to protect.
+#define MINIP_CMD_VMAR_PROTECT_WX (1u << 27u)
+// The process attempts to map region 0 of a new IOBuffer with READ|WRITE|EXECUTE into
+// |transferred_handle| (a VMAR). The return value is the result of |zx_vmar_map_iob|.
+#define MINIP_CMD_VMAR_MAP_IOB_WX (1u << 28u)
 #define MINIP_THREAD_POINTER_CHECK_VALUE (0xdeadbeeffeedfaceUL)
 
 // Create and run a minimal process with one thread that blocks forever.

@@ -156,7 +156,7 @@ pub fn map_handoff_elf(
             (elf_vmo.clone(), mapping.paddr as u64)
         };
         let map_base = vmar
-            .map(mapping.vaddr, vmo, vmo_offset, mapping.size, map_flags)
+            .map(mapping.vaddr, vmo_offset, mapping.size, map_flags, || Ok((vmo, 0)))
             .inspect_err(|status| {
                 dprintf!(
                     CRITICAL,

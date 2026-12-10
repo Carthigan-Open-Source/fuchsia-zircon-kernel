@@ -1723,7 +1723,7 @@ TEST(VmoTestCase, Rights) {
   ASSERT_NO_FATAL_FAILURE(
       RightsTestMapHelper(vmo2, len, ZX_VM_PERM_READ, false, ZX_ERR_ACCESS_DENIED));
   ASSERT_NO_FATAL_FAILURE(
-      RightsTestMapHelper(vmo2, len, ZX_VM_PERM_WRITE, false, ZX_ERR_ACCESS_DENIED));
+      RightsTestMapHelper(vmo2, len, ZX_VM_PERM_WRITE, false, ZX_ERR_INVALID_ARGS));
   ASSERT_NO_FATAL_FAILURE(RightsTestMapHelper(vmo2, len, ZX_VM_PERM_READ | ZX_VM_PERM_WRITE, false,
                                               ZX_ERR_ACCESS_DENIED));
   zx_handle_close(vmo2);
@@ -1843,7 +1843,7 @@ TEST(VmoTestCase, RightsExec) {
   ASSERT_NO_FATAL_FAILURE(
       RightsTestMapHelper(vmo2, len, ZX_VM_PERM_READ, false, ZX_ERR_ACCESS_DENIED));
   ASSERT_NO_FATAL_FAILURE(
-      RightsTestMapHelper(vmo2, len, ZX_VM_PERM_WRITE, false, ZX_ERR_ACCESS_DENIED));
+      RightsTestMapHelper(vmo2, len, ZX_VM_PERM_WRITE, false, ZX_ERR_INVALID_ARGS));
   ASSERT_NO_FATAL_FAILURE(RightsTestMapHelper(vmo2, len, ZX_VM_PERM_READ | ZX_VM_PERM_WRITE, false,
                                               ZX_ERR_ACCESS_DENIED));
   ASSERT_NO_FATAL_FAILURE(

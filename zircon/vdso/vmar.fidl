@@ -309,6 +309,9 @@ closed protocol Vmar {
     ///
     /// *vmo* must be of type `ZX_OBJ_TYPE_VMO`.
     ///
+    /// If *options* includes both `ZX_VM_PERM_WRITE` and `ZX_VM_PERM_EXECUTE`, caller job policy
+    /// must allow `ZX_POL_VMAR_WX`.
+    ///
     /// ## Return value
     ///
     /// `zx_vmar_map()` returns `ZX_OK` and the absolute base address of the
@@ -340,7 +343,8 @@ closed protocol Vmar {
     ///
     /// `ZX_ERR_NO_RESOURCES` If a spot could not be found in the VMAR to create the mapping.
     ///
-    /// `ZX_ERR_ACCESS_DENIED`  Insufficient privileges to make the requested mapping.
+    /// `ZX_ERR_ACCESS_DENIED`  Insufficient privileges to make the requested mapping, or caller job
+    /// policy denies `ZX_POL_VMAR_WX`.
     ///
     /// `ZX_ERR_NOT_SUPPORTED` If the vmo is resizable, discardable, or backed by a pager but
     /// `ZX_VM_ALLOW_FAULTS` is not set.
@@ -503,6 +507,9 @@ closed protocol Vmar {
     ///
     /// If *options* & `ZX_VM_PERM_EXECUTE`, *handle* must be of type `ZX_OBJ_TYPE_VMAR` and have `ZX_RIGHT_EXECUTE`.
     ///
+    /// If *options* includes both `ZX_VM_PERM_WRITE` and `ZX_VM_PERM_EXECUTE`, caller job policy
+    /// must allow `ZX_POL_VMAR_WX`.
+    ///
     /// ## Return value
     ///
     /// `zx_vmar_protect()` returns `ZX_OK` on success.
@@ -522,9 +529,9 @@ closed protocol Vmar {
     ///
     /// `ZX_ERR_ACCESS_DENIED`  *handle* does not have the proper rights for the
     /// requested change, the original VMO handle used to create the mapping did not
-    /// have the rights for the requested change, or the VMAR itself does not allow
-    /// the requested change, or there is a mapping in a sub-region that would have
-    /// its mapping permissions increased.
+    /// have the rights for the requested change, the VMAR itself does not allow
+    /// the requested change, there is a mapping in a sub-region that would have
+    /// its mapping permissions increased, or caller job policy denies `ZX_POL_VMAR_WX`.
     ///
     /// `ZX_ERR_NO_MEMORY`  Failure due to lack of memory.
     /// There is no good way for userspace to handle this (unlikely) error.
@@ -707,7 +714,7 @@ closed protocol Vmar {
     /// zx_status_t zx_vmar_map_iob(zx_handle_t handle,
     ///                              zx_vm_option_t options,
     ///                              size_t vmar_offset,
-    ///                              zx_handle_t iob_ep,
+    ///                              zx_handle_t ep,
     ///                              uint32_t region_index,
     ///                              size_t region_len,
     ///                              zx_vaddr_t* addr_out);
@@ -720,7 +727,9 @@ closed protocol Vmar {
     /// region, which means closing the endpoint that mapped the region does not
     /// remove the mapping added by this function.
     ///
-    ///  *options* is equivalent to the *options* parameter of `zx_vmar_map`
+    ///  *options* is equivalent to the *options* parameter of `zx_vmar_map`, limited to the options
+    ///  the [IOBuffer documentation](/docs/reference/kernel_objects/io_buffer.md#mapping-via-vmar)
+    ///  lists.
     ///
     ///  *vmar_offset* is equivalent to the *vmar_offset* parameter of `zx_vmar_map`.
     ///
@@ -734,6 +743,19 @@ closed protocol Vmar {
     ///  *region_len* is equivalent to the *len* parameter of `zx_vmar_map`. It
     ///  must by non-zero and page-aligned
     ///
+    /// ## Rights
+    ///
+    /// *handle* must be of type `ZX_OBJ_TYPE_VMAR`.
+    ///
+    /// *ep* must be of type `ZX_OBJ_TYPE_IOB` and have `ZX_RIGHT_MAP`, and the region's access
+    /// must allow *ep* to map it.
+    ///
+    /// *handle*, *ep* and the region must allow the permissions requested in *options*. IOBuffer
+    /// regions do not allow `ZX_VM_PERM_EXECUTE`.
+    ///
+    /// If *options* includes both `ZX_VM_PERM_WRITE` and `ZX_VM_PERM_EXECUTE`, caller job policy
+    /// must allow `ZX_POL_VMAR_WX`.
+    ///
     /// ## Return value
     ///
     /// `zx_vmar_map_iob()` returns `ZX_OK` and the absolute base address of the
@@ -742,9 +764,9 @@ closed protocol Vmar {
     ///
     /// ## Errors
     ///
-    /// `ZX_ERR_BAD_HANDLE`  *handle* or *iob_ep* is not a valid handle.
+    /// `ZX_ERR_BAD_HANDLE`  *handle* or *ep* is not a valid handle.
     ///
-    /// `ZX_ERR_WRONG_TYPE`  *handle* or *iob_ep* is not a VMAR or IOB handle, respectively.
+    /// `ZX_ERR_WRONG_TYPE`  *handle* or *ep* is not a VMAR or IOB handle, respectively.
     ///
     /// `ZX_ERR_BAD_STATE`  *handle* refers to a destroyed VMAR.
     ///
@@ -766,7 +788,8 @@ closed protocol Vmar {
     ///
     /// `ZX_ERR_NO_RESOURCES` If a spot could not be found in the VMAR to create the mapping.
     ///
-    /// `ZX_ERR_ACCESS_DENIED`  Insufficient privileges to make the requested mapping.
+    /// `ZX_ERR_ACCESS_DENIED`  Insufficient privileges to make the requested mapping, or caller job
+    /// policy denies `ZX_POL_VMAR_WX`.
     ///
     /// `ZX_ERR_NOT_SUPPORTED` If the region is resizable, discardable, or backed by a pager but
     /// `ZX_VM_ALLOW_FAULTS` is not set.

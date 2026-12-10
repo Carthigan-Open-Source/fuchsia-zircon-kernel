@@ -18,6 +18,7 @@ use crate::vm::vm_address_region::{
     MapResult, RangeOpType, VmAddressRegion, VmAddressRegionOpChildren, flag as vmar_flag,
 };
 use crate::vm::vm_object::{VmObject, VmObjectInterface};
+use core::hint;
 use fbl::{Canary, RefPtr};
 use ksync::{KMutex, guarded};
 use object_constants_rs as object_constants;
@@ -234,14 +235,31 @@ impl VmAddressRegionDispatcher {
     }
 
     /// Maps a VMO into this VMAR.
+    ///
+    /// After checking the arguments, calls `enforce`, which checks the request and returns the VMO
+    /// to map and the VMAR flags to add to the mapping.
     pub fn map(
         &self,
         vmar_offset: usize,
-        vmo: RefPtr<VmObject>,
         vmo_offset: u64,
         len: usize,
         flags: u32,
+        enforce: impl FnOnce() -> Result<(RefPtr<VmObject>, u32), Status>,
     ) -> Result<MapResult, Status> {
+        let split_flags = self.check_map_args(vmar_offset, vmo_offset, len, flags)?;
+        let (vmo, enforced_flags) = enforce()?;
+        self.map_checked(vmar_offset, vmo, vmo_offset, len, split_flags, enforced_flags)
+    }
+
+    /// Checks the arguments of a `map` request and splits `flags` into the VMAR flags, the arch
+    /// MMU flags and the alignment.
+    fn check_map_args(
+        &self,
+        vmar_offset: usize,
+        vmo_offset: u64,
+        len: usize,
+        flags: u32,
+    ) -> Result<(u32, ArchMmuFlags, u8), Status> {
         let state = self.state();
         state.canary.assert();
 
@@ -250,8 +268,53 @@ impl VmAddressRegionDispatcher {
         }
 
         // Split flags into vmar_flags and arch_mmu_flags
-        let (mut vmar_flags, arch_mmu_flags, alignment) =
+        let (vmar_flags, arch_mmu_flags, alignment) =
             split_syscall_flags(flags, state.base_arch_mmu_flags)?;
+
+        if vmar_flags
+            & !(vmar_flag::USER_MAPPING_FLAGS
+                | vmar_flag::REQUIRE_NON_RESIZABLE
+                | vmar_flag::ALLOW_FAULTS)
+            != 0
+            || !page::is_aligned(vmo_offset as usize)
+        {
+            hint::cold_path();
+            return Err(Status::INVALID_ARGS);
+        }
+        let mapping_len = page::round_up(len);
+        if mapping_len < len || vmo_offset.checked_add(mapping_len as u64).is_none() {
+            hint::cold_path();
+            return Err(Status::OUT_OF_RANGE);
+        }
+        let is_specific = vmar_flags & (vmar_flag::SPECIFIC | vmar_flag::SPECIFIC_OVERWRITE) != 0;
+        let is_upper_bound = vmar_flags & vmar_flag::OFFSET_IS_UPPER_LIMIT != 0;
+        if len == 0
+            || (is_specific && is_upper_bound)
+            || (!is_specific && !is_upper_bound && vmar_offset != 0)
+            || !page::is_aligned(vmar_offset)
+            || (is_upper_bound && mapping_len > vmar_offset)
+        {
+            hint::cold_path();
+            return Err(Status::INVALID_ARGS);
+        }
+
+        Ok((vmar_flags, arch_mmu_flags, alignment))
+    }
+
+    /// Maps `vmo` for a `map` request that has passed its checks, adding `enforced_flags` to the
+    /// VMAR flags in `split_flags`.
+    fn map_checked(
+        &self,
+        vmar_offset: usize,
+        vmo: RefPtr<VmObject>,
+        vmo_offset: u64,
+        len: usize,
+        split_flags: (u32, ArchMmuFlags, u8),
+        enforced_flags: u32,
+    ) -> Result<MapResult, Status> {
+        let state = self.state();
+        let (mut vmar_flags, arch_mmu_flags, alignment) = split_flags;
+        vmar_flags |= enforced_flags;
 
         if (vmar_flags & vmar_flag::REQUIRE_NON_RESIZABLE) != 0 {
             vmar_flags &= !vmar_flag::REQUIRE_NON_RESIZABLE;
@@ -287,17 +350,21 @@ impl VmAddressRegionDispatcher {
     }
 
     /// Changes protections on a subset of the region of memory in the containing address space.
+    ///
+    /// Calls `enforce` after checking the arguments and before changing any protections.
     pub fn protect(
         &self,
         base: VAddr,
         len: usize,
         flags: u32,
         op_children: VmAddressRegionOpChildren,
+        enforce: impl FnOnce() -> Result<(), Status>,
     ) -> Result<(), Status> {
         let state = self.state();
         state.canary.assert();
 
-        if !page::is_aligned(base.0) {
+        if !page::is_aligned(base.0) || page::round_up(len) == 0 {
+            hint::cold_path();
             return Err(Status::INVALID_ARGS);
         }
 
@@ -312,6 +379,8 @@ impl VmAddressRegionDispatcher {
         if vmar_flags != 0 || alignment != 0 {
             return Err(Status::INVALID_ARGS);
         }
+
+        enforce()?;
 
         // SAFETY: `VmAddressRegionDispatcher` only wraps user or guest address regions, so
         // changing permissions or unmapping addresses within it cannot invalidate active kernel

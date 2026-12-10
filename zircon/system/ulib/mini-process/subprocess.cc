@@ -50,8 +50,8 @@
     if ((status != ZX_OK) || (actual != sizeof(ctx)))
       __builtin_trap();
 
-    // The received handle in the |ctx| message does not have any use other than
-    // keeping it alive until the process ends. We basically leak it.
+    // The received handle in the |ctx| message is used by some commands and is
+    // kept alive until the process ends. We basically leak it.
 
     // Acknowledge the initial message.
     uint32_t ack[2] = {actual, actual_handles};
@@ -324,6 +324,81 @@
           // read-only data, so the message must live on the stack.
           char newline = '\n';
           cmd.status = ctx.debug_write(&newline, 1);
+          goto reply;
+        }
+        if (what & MINIP_CMD_VMAR_MAP_WX) {
+          what &= ~MINIP_CMD_VMAR_MAP_WX;
+
+          const uint32_t page_size = ctx.system_get_page_size();
+          zx_handle_t vmo = ZX_HANDLE_INVALID;
+          if (ctx.vmo_create(page_size, 0u, &vmo) != ZX_OK)
+            __builtin_trap();
+          if (ctx.vmo_replace_as_executable(vmo, ZX_HANDLE_INVALID, &vmo) != ZX_OK)
+            __builtin_trap();
+          zx_vm_option_t options = static_cast<zx_vm_option_t>(cmd.data);
+          if (options == 0)
+            options = ZX_VM_PERM_READ | ZX_VM_PERM_WRITE | ZX_VM_PERM_EXECUTE;
+          zx_info_handle_basic_t info;
+          if (ctx.object_get_info(vmo, ZX_INFO_HANDLE_BASIC, &info, sizeof(info), nullptr,
+                                  nullptr) != ZX_OK)
+            __builtin_trap();
+          zx_handle_t vmo_dup = ZX_HANDLE_INVALID;
+          if (ctx.handle_duplicate(vmo, info.rights & ~static_cast<zx_rights_t>(cmd.data >> 32u),
+                                   &vmo_dup) != ZX_OK)
+            __builtin_trap();
+          zx_vaddr_t addr = 0;
+          cmd.status = ctx.vmar_map(original_handle, options, 0u, vmo_dup, 0u, page_size, &addr);
+          ctx.handle_close(vmo_dup);
+          ctx.handle_close(vmo);
+          goto reply;
+        }
+        if (what & MINIP_CMD_VMAR_PROTECT_WX) {
+          what &= ~MINIP_CMD_VMAR_PROTECT_WX;
+
+          const uint32_t page_size = ctx.system_get_page_size();
+          zx_handle_t vmo = ZX_HANDLE_INVALID;
+          if (ctx.vmo_create(page_size, 0u, &vmo) != ZX_OK)
+            __builtin_trap();
+          if (ctx.vmo_replace_as_executable(vmo, ZX_HANDLE_INVALID, &vmo) != ZX_OK)
+            __builtin_trap();
+          zx_vaddr_t addr = 0;
+          if (ctx.vmar_map(original_handle, ZX_VM_PERM_READ | ZX_VM_PERM_WRITE, 0u, vmo, 0u,
+                           page_size, &addr) != ZX_OK)
+            __builtin_trap();
+          zx_vm_option_t options = static_cast<zx_vm_option_t>(cmd.data);
+          if (options == 0)
+            options = ZX_VM_PERM_READ | ZX_VM_PERM_WRITE | ZX_VM_PERM_EXECUTE;
+          zx_info_handle_basic_t info;
+          if (ctx.object_get_info(original_handle, ZX_INFO_HANDLE_BASIC, &info, sizeof(info),
+                                  nullptr, nullptr) != ZX_OK)
+            __builtin_trap();
+          zx_handle_t vmar = ZX_HANDLE_INVALID;
+          if (ctx.handle_duplicate(original_handle,
+                                   info.rights & ~static_cast<zx_rights_t>(cmd.data >> 32u),
+                                   &vmar) != ZX_OK)
+            __builtin_trap();
+          cmd.status = ctx.vmar_protect(vmar, options, addr, page_size);
+          ctx.handle_close(vmar);
+          ctx.handle_close(vmo);
+          goto reply;
+        }
+        if (what & MINIP_CMD_VMAR_MAP_IOB_WX) {
+          what &= ~MINIP_CMD_VMAR_MAP_IOB_WX;
+
+          const uint32_t page_size = ctx.system_get_page_size();
+          zx_iob_region_t region = {};
+          region.access = ZX_IOB_ACCESS_EP0_CAN_MAP_READ | ZX_IOB_ACCESS_EP0_CAN_MAP_WRITE;
+          region.size = page_size;
+          zx_handle_t ep0 = ZX_HANDLE_INVALID;
+          zx_handle_t ep1 = ZX_HANDLE_INVALID;
+          if (ctx.iob_create(0u, &region, 1u, &ep0, &ep1) != ZX_OK)
+            __builtin_trap();
+          zx_vaddr_t addr = 0;
+          cmd.status = ctx.vmar_map_iob(original_handle,
+                                        ZX_VM_PERM_READ | ZX_VM_PERM_WRITE | ZX_VM_PERM_EXECUTE, 0u,
+                                        ep0, 0u, 0u, page_size, &addr);
+          ctx.handle_close(ep0);
+          ctx.handle_close(ep1);
           goto reply;
         }
 
