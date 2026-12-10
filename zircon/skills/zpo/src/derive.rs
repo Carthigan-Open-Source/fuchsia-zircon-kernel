@@ -81,7 +81,7 @@ impl ProfileProposal {
 
 /// The step capacities are proposed in, and the smallest capacity proposed.
 /// Zircon writes deadline parameters into traces in 10 us units, clamped to at
-/// least one unit (`get_weight_or_packed_deadline_params` in the kernel's
+/// least one unit (`get_weight_or_packed_deadline_params_raw` in the kernel's
 /// `scheduler/profile.rs`), so 10 us steps are the finest a trace can show: proposals
 /// then compare exactly with the capacities read back from traces. The kernel
 /// itself keeps nanoseconds and only requires 0 < capacity <= period.
