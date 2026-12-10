@@ -65,7 +65,7 @@ class __OWNER(T) RingBuffer {
   void emplace(Args&&... args) {
     ZX_DEBUG_ASSERT(size_ < N);
 
-    new (GetIndex(tail_)) T(std::forward<Args...>(args)...);
+    new (GetIndex(tail_)) T(std::forward<Args>(args)...);
 
     tail_ = Next(tail_);
     size_++;
