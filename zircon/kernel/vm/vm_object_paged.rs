@@ -36,12 +36,12 @@ use crate::user_copy::{UserInIovec, UserInPtr, UserOutIovec, UserOutPtr};
 use core::convert::Infallible;
 use core::mem::{DropGuard, MaybeUninit, align_of, offset_of, size_of};
 use core::pin::Pin;
-use core::ptr::NonNull;
+use core::ptr::{self, NonNull};
 use core::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use debug::ltracef;
 use fbl::{
-    DoublyLinkedList, DoublyLinkedListContainable, DoublyLinkedListNode, HasRefCount, Recyclable,
-    RefPtr,
+    DoublyLinkedList, DoublyLinkedListContainable, DoublyLinkedListNode, HasRefCount,
+    HasRefCountUpgradeable, PtrTraits, Recyclable, RefPtr,
 };
 use kalloc::AllocError;
 use ksync::{KCell, KMutexGuard, LockToken};
@@ -364,19 +364,22 @@ pub struct VmObjectPaged {
     >,
     /// Parent pointer (may be `None`). This is a raw pointer as we have no need to hold our parent
     /// alive once they want to go away.
-    // Safety invariant: Whenever `Some(p)` (observed while holding `VmObject::ChildListLock`),
-    // `p` points to a live, pinned, fully initialized C++-heap-allocated `VmObjectPaged` carrying
-    // full enclosing allocation provenance whose fields and `vmo` base subobject remain valid for
-    // at least the duration of the `VmObject::ChildListLock` hold (parent teardown acquires
-    // `VmObject::ChildListLock` in `RehomeChildrenOnDestroy` to update every child's `parent`
+    // Safety invariant: Prior to `self`'s `rehome_children_on_destroy` unlinking `self` from its
+    // parent, whenever `Some(p)` (observed while holding `VmObject::ChildListLock`), `p` points to
+    // a live, pinned, fully initialized C++-heap-allocated `VmObjectPaged` carrying full enclosing
+    // allocation provenance whose fields and `vmo` base subobject remain valid for at least the
+    // duration of the `VmObject::ChildListLock` hold (parent teardown acquires
+    // `VmObject::ChildListLock` in `rehome_children_on_destroy` to update every child's `parent`
     // pointer before running member destructors or freeing `p`), with no conflicting mutable
     // borrows. Note that `p`'s refcount may already be zero if `p` is entering `~VmObjectPaged()`,
-    // so callers must not call `AddRef` on `p` (use `MakeRefPtrUpgradeFromRaw` if upgrading).
+    // so callers must not call `AddRef` on `p` (use `RefPtr::make_ref_ptr_upgrade_from_raw` if
+    // upgrading). Until `self`'s `rehome_children_on_destroy` unlinks it, `self.vmo` is linked in
+    // `p`'s child list.
     parent: KCell<Option<NonNull<VmObjectPaged>>, VmObjectChildListLockClass>,
     /// Backing copy-on-write page hierarchy. Immutable after construction (always non-null).
     // Safety invariant: Immutable after construction; for every `&VmObjectPaged` (including
-    // zero-refcount references formed via `from_raw_ref`) prior to `DestructorHelper()` calling
-    // `cow_pages_->MaybeDeadTransition()`, `cow_pages` is a non-hidden `VmCowPages` in
+    // zero-refcount references formed via `from_raw_ref`) prior to `VmObjectPaged::destroy`
+    // calling `cow_pages.maybe_dead_transition()`, `cow_pages` is a non-hidden `VmCowPages` in
     // `LifeCycle::Alive`.
     cow_pages: RefPtr<VmCowPages>,
     /// The range in `cow_pages` that this `VmObject` references.
@@ -647,7 +650,7 @@ impl VmObjectPaged {
     /// padding). Either the pointee must have a non-zero reference count for `'a`, or the caller
     /// must ensure nothing calls `RefPtr::from_ref` or `RefPtr::add_ref` on the returned
     /// `&VmObjectPaged` and that, for `'a`, its `cow_pages` remains in `LifeCycle::Alive` (i.e.
-    /// `'a` ends before `DestructorHelper()` calls `cow_pages_->MaybeDeadTransition()`, as holding
+    /// `'a` ends before `destroy` calls `cow_pages.maybe_dead_transition()`, as holding
     /// the `cow_pages` lock before the paged backlink is cleared guarantees).
     #[inline]
     pub(super) unsafe fn from_raw_ref<'a>(ptr: *const bindings::VmObjectPaged) -> &'a Self {
@@ -1233,10 +1236,256 @@ impl VmObjectPaged {
         self.cow_pages.get_attributed_memory_in_range_locked(token, cow_range)
     }
 
-    /// Unpins pages of an `ALWAYS_PINNED` VMO during destruction if any pages were pinned.
+    /// Tears down `self` after its last reference was released and before its members are
+    /// destroyed. Must be called without locks held.
     ///
-    /// Only called from the cold `rust_vm_object_paged_unpin_always_pinned_on_destroy` trampoline,
-    /// into which it is allowed to inline.
+    /// # Safety
+    ///
+    /// Must be called once, by `~VmObjectPaged()`. `self`'s reference count is zero, and nothing
+    /// may call `RefPtr::from_ref` or `RefPtr::add_ref` on `self`. After `destroy` returns, nothing
+    /// but the destructors of `self`'s members reads `self`: in particular, nothing reads
+    /// `self.parent` or `self.vmo`'s `children_list_len`, and `~VmObject()` only checks that the
+    /// child list is empty.
+    ///
+    /// `rust_vm_object_paged_destroy` (called from `~VmObjectPaged()`) is the only caller, so this
+    /// is inlined into it to avoid an extra call and stack frame.
+    #[inline(always)]
+    unsafe fn destroy(&self) {
+        self.vmo.assert_canary();
+
+        ltracef!("{:p}\n", self);
+
+        // VmObjectPaged initialize must always complete and is not allowed to fail, as such it
+        // should always end up in the global list (asserted by `remove_from_global_list()` below).
+        self.vmo.remove_from_global_list();
+
+        if (self.vmo.options() & Self::ALWAYS_PINNED) != 0 {
+            core::hint::cold_path();
+            self.unpin_always_pinned_on_destroy();
+        }
+
+        {
+            ksync::lock!(let mut guard = self.lock());
+            let token = guard.as_mut().token_mut();
+            // SAFETY: `token` witnesses `self`'s own VMO lock, which guards `self.reference_list`.
+            if !self.is_reference() && unsafe { self.reference_list.get(token) }.is_empty() {
+                // SAFETY: `token` witnesses `self.cow_pages`'s lock, and the backlink is cleared.
+                unsafe { self.cow_pages.set_paged_backlink_locked(token, None) };
+            } else {
+                core::hint::cold_path();
+                // SAFETY: `token` witnesses `self`'s own VMO lock, and `self` is being destroyed
+                // per `# Safety`.
+                unsafe { self.clear_or_move_references_on_destroy_locked(token) };
+            }
+            // SAFETY: `token` witnesses `self`'s own VMO lock, which guards `self.reference_list`.
+            debug_assert!(unsafe { self.reference_list.get(token) }.is_empty());
+        }
+        // The backlink no longer points to `self`, and every other `VmObjectPaged` sharing
+        // `self.cow_pages` is reachable from the backlink: either it was before, or
+        // `clear_or_move_references_on_destroy_locked` moved `self`'s reference list to the new
+        // backlink.
+        self.cow_pages.maybe_dead_transition();
+
+        // SAFETY: Per `# Safety`, `destroy` runs once at reference count zero, and nothing reads
+        // `self.parent` or `self.vmo`'s `children_list_len` afterwards.
+        unsafe { self.rehome_children_on_destroy() };
+    }
+
+    /// Clears or moves the paged backlink and the reference list of `self` while it is destroyed.
+    ///
+    /// # Safety
+    ///
+    /// - `token` must witness `self`'s own VMO lock.
+    /// - `self` must be in [`Self::destroy`].
+    #[inline(never)]
+    unsafe fn clear_or_move_references_on_destroy_locked(
+        &self,
+        token: &mut LockToken<'_, VmObjectLockClass>,
+    ) {
+        // Only clear the backlink if we are not a reference. A reference does not "own" the
+        // VmCowPages, so in the typical case, the VmCowPages will not have its backlink set to a
+        // reference. There does exist an edge case where the backlink can be a reference, which is
+        // handled by the else block below.
+        if !self.is_reference() {
+            // SAFETY: Per `# Safety`, `token` witnesses `self.cow_pages`'s lock, and the backlink
+            // is cleared.
+            unsafe { self.cow_pages.set_paged_backlink_locked(token, None) };
+        } else {
+            // If this is a reference, we need to remove it from the original (parent) VMO's
+            // reference list.
+            // SAFETY: Per `# Safety`, `token` witnesses `self.cow_pages`'s lock, and nothing calls
+            // `RefPtr::from_ref` or `RefPtr::add_ref` on `root_ref`.
+            let root_ref = unsafe { self.cow_pages.get_paged_backlink_locked(token) };
+            // The VmCowPages will have a valid backlink, either to the original VmObjectPaged or a
+            // reference VmObjectPaged, as long as there is a reference that is alive. We know that
+            // this is a reference.
+            debug_assert!(root_ref.is_some());
+            match root_ref {
+                Some(root_ref) if !ptr::eq(root_ref, self) => {
+                    // SAFETY: `root_ref` is `self.cow_pages`'s backlink, so `token` witnesses the
+                    // lock guarding `root_ref.reference_list`, and nothing else borrows that list
+                    // while it is held: `root_ref` is distinct from `self`, and only shared
+                    // references to it exist. `as_ptr` points into the `UnsafeCell` of the live,
+                    // initialized list, so writing through it is allowed. `root_ref` is a pinned
+                    // heap object, so the list is pinned.
+                    let list = unsafe {
+                        Pin::new_unchecked(&mut *root_ref.reference_list.as_ptr(token).cast_mut())
+                    };
+                    // SAFETY: A reference is linked in the backlink's reference list from its
+                    // creation, and the list moves with the backlink, so `self` is in `list`.
+                    let removed = unsafe { list.erase(self) };
+                    debug_assert!(removed.is_some_and(|r| ptr::eq(r.get_ref(), self)));
+                }
+                _ => {
+                    core::hint::cold_path();
+                    // It is possible for the backlink to point to `self` if the original parent
+                    // went away at some point and the rest of the reference list had to be
+                    // re-homed to `self`, and the backlink set to `self`. The VmCowPages was
+                    // pointing to us, so clear the backlink. The backlink will get reset below if
+                    // other references remain.
+                    // SAFETY: Per `# Safety`, `token` witnesses `self.cow_pages`'s lock, and the
+                    // backlink is cleared.
+                    unsafe { self.cow_pages.set_paged_backlink_locked(token, None) };
+                }
+            }
+        }
+
+        // If this VMO had references, pick one of the references as the paged backlink from the
+        // shared VmCowPages. Also, move the remainder of the reference list to the chosen
+        // reference. Note that we're only moving the reference list over without adding the
+        // references to the children list; we do not want these references to be counted as
+        // children of the chosen VMO. We simply want a safe way to propagate mapping updates and
+        // VmCowPages changes on hidden node addition.
+        // SAFETY: Per `# Safety`, `token` witnesses `self`'s own VMO lock, which guards
+        // `self.reference_list`, and `self` is a pinned heap object.
+        let popped = unsafe { self.reference_list.get_pinned_mut_locked(token) }.pop_front();
+        if let Some(popped) = popped {
+            // We should only be attempting to reset the backlink if the owner is going away and
+            // has reset the backlink above.
+            // SAFETY: Per `# Safety`, `token` witnesses `self.cow_pages`'s lock, and nothing
+            // calls `RefPtr::from_ref` or `RefPtr::add_ref` on the returned reference.
+            debug_assert!(unsafe { self.cow_pages.get_paged_backlink_locked(token) }.is_none());
+            let paged_backlink = popped.get_ref();
+            // SAFETY: Per `# Safety`, `token` witnesses `self.cow_pages`'s lock. `paged_backlink`
+            // is a reference sharing `self.cow_pages`, and clears or replaces the backlink in its
+            // own `destroy` before it is freed.
+            unsafe { self.cow_pages.set_paged_backlink_locked(token, Some(paged_backlink)) };
+            // SAFETY: `paged_backlink` shares `self.cow_pages`, so `token` witnesses the lock
+            // guarding its live, initialized reference list, and nothing else borrows that list
+            // while it is held. It is a pinned heap object distinct from `self` (it was linked in
+            // `self`'s list), so the two lists do not alias.
+            let dst = unsafe {
+                Pin::new_unchecked(&mut *paged_backlink.reference_list.as_mut_ptr(token))
+            };
+            // SAFETY: Per `# Safety`, `token` witnesses `self`'s own VMO lock, which guards
+            // `self.reference_list`, and `self` is a pinned heap object.
+            dst.splice(unsafe { self.reference_list.get_pinned_mut_locked(token) });
+        }
+    }
+
+    /// Re-homes all children of `self` with its parent and removes `self` from its parent, while
+    /// `self` is destroyed.
+    ///
+    /// # Safety
+    ///
+    /// Must be called only from [`Self::destroy`]: `destroy` runs once at reference count zero,
+    /// and nothing reads `self.parent` or `self.vmo`'s `children_list_len` afterwards. That is why
+    /// this may unlink `self` from its parent without clearing `self.parent`, and drain the child
+    /// list without updating `children_list_len`.
+    #[inline(never)]
+    unsafe fn rehome_children_on_destroy(&self) {
+        // Re-home all our children with any parent that we have.
+        // SAFETY: Per `# Safety`, this is called only from `Self::destroy`, whose teardown contract
+        // `rehome_children_locked` requires.
+        if let Some((maybe_parent, zero_children)) = unsafe { self.rehome_children_locked() } {
+            if zero_children {
+                // The observer may call back into the parent, so `VmObject::ChildListLock` is
+                // released first, as in `remove_child`.
+                maybe_parent.vmo.notify_zero_children();
+            }
+            // Drop `maybe_parent` outside `VmObject::ChildListLock`. `destroy` is only reached from
+            // `~VmObjectPaged` via `DeferredDeleter`'s drain loop, which keeps an active
+            // `DeferredDeleteScope` installed on the current thread, so a 1->0 downref always
+            // appends to that scope rather than recursing into `~VmObjectPaged`.
+            drop(maybe_parent);
+        }
+    }
+
+    /// Re-homes `self`'s children with its parent and unlinks `self` from its parent, under
+    /// `VmObject::ChildListLock`. Returns a reference to the parent, if there is one and it could
+    /// be upgraded, and whether the parent was left with zero children.
+    ///
+    /// Out of line so that `VmObject::ChildListLock` is released through one epilogue, and so that
+    /// [`Self::rehome_children_on_destroy`] drops the parent reference after that lock is released.
+    ///
+    /// # Safety
+    ///
+    /// Must be called only from [`Self::rehome_children_on_destroy`], within [`Self::destroy`]:
+    /// `destroy` runs once at reference count zero, and nothing reads `self.parent` or
+    /// `self.vmo`'s `children_list_len` afterwards. That is why this may unlink `self` from its
+    /// parent without clearing `self.parent`, and drain the child list without updating
+    /// `children_list_len`.
+    #[inline(never)]
+    unsafe fn rehome_children_locked(&self) -> Option<(RefPtr<VmObjectPaged>, bool)> {
+        ksync::lock!(let mut child_guard = self.vmo.child_list_lock().lock());
+        let token = child_guard.as_mut().token_mut();
+        // SAFETY: `token` witnesses the singleton `VmObject::ChildListLock`, which guards
+        // `self.parent`.
+        let parent = *unsafe { self.parent.get(token) };
+        // SAFETY: `token` witnesses the singleton `VmObject::ChildListLock`. Per `# Safety`, `self`
+        // is being destroyed, and nothing reads `self.vmo`'s `children_list_len` afterwards.
+        while let Some(child_vmo_ptr) = unsafe { self.vmo.pop_front_child_locked(token) } {
+            // SAFETY: Per `pop_front_child_locked`, `child_vmo_ptr` points to the live
+            // offset-0 `VmObject` of a VMO while `VmObject::ChildListLock` is held, and only
+            // shared references to it are formed.
+            debug_assert!(unsafe { child_vmo_ptr.as_ref() }.is_paged());
+            // SAFETY: Per `pop_front_child_locked`, `child_vmo_ptr` is the offset-0 `VmObject`
+            // of a live VMO of the same concrete subtype as `self`, a `VmObjectPaged`, and
+            // carries the full provenance of its allocation. So it is aligned for and points
+            // to a `VmObjectPaged` that stays live while `VmObject::ChildListLock` is held,
+            // and only shared references to it are formed.
+            let child = unsafe { child_vmo_ptr.cast::<VmObjectPaged>().as_ref() };
+            // SAFETY: `token` witnesses the singleton `VmObject::ChildListLock`, which guards
+            // `child.parent`. `parent` stays valid for `child`: `parent` re-homes or drops its
+            // children under the same lock before it is freed.
+            *unsafe { child.parent.get_mut(token) } = parent;
+            if let Some(parent) = parent {
+                // Ignore the return since `self` is a child so we know we are not
+                // transitioning from 0->1 children.
+                // SAFETY: `token` witnesses the singleton `VmObject::ChildListLock`. By
+                // `self.parent`'s safety invariant, `parent` is a live `VmObjectPaged` while
+                // it is held. `child` is a `VmObjectPaged` distinct from `parent`, in no child
+                // list, and stays live until its own `destroy` removes it from `parent`.
+                // `parent`'s own `rehome_children_on_destroy` removes all its children before
+                // `parent` is freed.
+                let notify = unsafe { parent.as_ref().vmo.add_child_locked(token, &child.vmo) };
+                debug_assert!(!notify);
+            }
+        }
+
+        let parent = parent?;
+        // As `parent` is a raw pointer we must ensure that if we call a method on it that
+        // it lives long enough. To do so we attempt to upgrade it to a refptr, which could
+        // fail if it's already slated for deletion.
+        // SAFETY: By `self.parent`'s safety invariant, `parent` is a live `VmObjectPaged`
+        // while `VmObject::ChildListLock` is held, and is freed by
+        // `VmObjectPaged::recycle`.
+        let maybe_parent = unsafe { RefPtr::make_ref_ptr_upgrade_from_raw(parent.as_ptr()) };
+        // SAFETY: `token` witnesses the singleton `VmObject::ChildListLock`. By
+        // `self.parent`'s safety invariant, `parent` is a live `VmObjectPaged` while it is
+        // held, and `self.vmo` is linked in its child list.
+        let empty =
+            unsafe { parent.as_ref().vmo.drop_child_and_check_empty_locked(token, &self.vmo) };
+        // Holding refptr, so the parent's child observer is notified as `remove_child`
+        // would, once `child_guard` is released. Otherwise, parent is up for deletion and
+        // so there's no need to notify since there is no user dispatcher to notify anyway
+        // and so just drop ourselves to keep the hierarchy correct.
+        maybe_parent.map(|parent| (parent, empty))
+    }
+
+    /// Unpins pages of an `ALWAYS_PINNED` VMO during destruction if any pages were pinned.
+    #[cold]
+    #[inline(never)]
     fn unpin_always_pinned_on_destroy(&self) {
         // It's possible that the final stage of construction of an always pinned vmo can fail, in
         // which case it might not have any pinned pages. To avoid unpinning a range that has no
@@ -3447,8 +3696,8 @@ impl VmObjectInterface for VmObjectPaged {
             // SAFETY: By `VmObjectPaged::parent`'s safety invariant, while
             // `VmObject::ChildListLock` is held, `parent` points to a live, pinned, fully
             // initialized `VmObjectPaged` whose `vmo` base subobject and `user_id` atomic remain
-            // valid (parent teardown acquires `ChildListLock` in `RehomeChildrenOnDestroy` before
-            // running member destructors or freeing `parent`), with no conflicting mutable
+            // valid (parent teardown acquires `ChildListLock` in `rehome_children_on_destroy`
+            // before running member destructors or freeing `parent`), with no conflicting mutable
             // borrows.
             return unsafe { parent.as_ref() }.vmo.user_id();
         }
@@ -3889,6 +4138,8 @@ impl HasRefCount for VmObjectPaged {
     }
 }
 
+impl HasRefCountUpgradeable for VmObjectPaged {}
+
 impl VmObjectPaged {
     /// Destroys and frees a C++-heap-allocated `VmObjectPaged` once popped from
     /// [`DeferredDeleteScope`](crate::kernel::deferred_deleter::DeferredDeleteScope).
@@ -3961,21 +4212,22 @@ unsafe impl Recyclable for VmObjectPaged {
     }
 }
 
-/// Unpins pages of an `ALWAYS_PINNED` `VmObjectPaged` during destruction
-/// (`VmObjectPaged::DestructorHelper`).
+/// Tears down `vmo` in `~VmObjectPaged()` (`VmObjectPaged::destroy`).
 ///
 /// # Safety
 ///
-/// `vmo` must point to a `VmObjectPaged` in `~VmObjectPaged()` whose members have not yet been
-/// destroyed, with no locks held. This function never calls `RefPtr::from_ref` or
-/// `RefPtr::add_ref` on `vmo`.
+/// Must be called once on `vmo`, from `~VmObjectPaged()` as its last statement, before `vmo`'s
+/// members are destroyed and with no locks held. `vmo`'s reference count must be zero, and nothing
+/// may call `RefPtr::from_ref` or `RefPtr::add_ref` on `vmo`.
 // SAFETY: Symbol name is globally unique and matches the `extern "C"` declaration in
 // `zircon/kernel/vm/vm_object_paged.cc`.
 #[unsafe(no_mangle)]
-#[cold]
-#[inline(never)]
-unsafe extern "C" fn rust_vm_object_paged_unpin_always_pinned_on_destroy(vmo: &VmObjectPaged) {
-    vmo.unpin_always_pinned_on_destroy();
+unsafe extern "C" fn rust_vm_object_paged_destroy(vmo: &VmObjectPaged) {
+    // SAFETY: Per `# Safety`, this is called once from `~VmObjectPaged()` with zero refcount,
+    // no locks held, and no `RefPtr::from_ref` / `RefPtr::add_ref` on `vmo`. It is the last
+    // statement of `~VmObjectPaged()`, so after this returns only the destructors of `vmo`'s
+    // members run.
+    unsafe { vmo.destroy() };
 }
 
 /// Commits and pins `[offset, offset + len)` of `vmo` (`VmObjectPaged::CreateCommon`).
@@ -4382,7 +4634,7 @@ mod tests {
             }
         }
 
-        // Exercise `rust_vm_object_paged_unpin_always_pinned_on_destroy` on both paths: a non-empty
+        // Exercise `unpin_always_pinned_on_destroy` on both paths: a non-empty
         // `ALWAYS_PINNED` VMO (which unpins its pages on drop) and a zero-sized `ALWAYS_PINNED`
         // creation whose `commit_range_pinned(0, 0, true)` fails and tears down the newly created
         // VMO via the zero-pinned-pages path.

@@ -2128,7 +2128,7 @@ mod tests {
         // Also verify dropping base and concrete-typed `VmObjectPaged` clones and
         // `VmObjectPhysical` slices with no entry-point `DeferredDeleteScope` installed:
         // `enqueue_without_scope` installs a temporary scope so parent `RefPtr` drops in
-        // `RehomeChildrenOnDestroy` and `VmObjectPhysical::destroy_deferred` still enqueue
+        // `rehome_children_on_destroy` and `VmObjectPhysical::destroy_deferred` still enqueue
         // iteratively and complete synchronously.
         let fallback_paged_clone = unwrap_ok!(root_paged.create_clone(
             Resizability::NonResizable,

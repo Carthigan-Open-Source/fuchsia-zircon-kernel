@@ -19,7 +19,6 @@
 #include <fbl/recycler.h>
 #include <fbl/ref_counted.h>
 #include <fbl/ref_counted_upgradeable.h>
-#include <fbl/ref_ptr.h>
 #include <kernel/deferred_deleter.h>
 #include <kernel/ffi.h>
 #include <kernel/lockdep.h>
@@ -148,14 +147,6 @@ class VmObject : public fbl::ContainableBaseClasses<
   // user_id should be notified about the first child being added.
   bool AddChildLocked(VmObject* child) TA_REQ(ChildListLock::Get());
 
-  // Removes the child |child| from this VMO and notifies the child observer if the new child count
-  // is zero. The |adopt| guard must hold |ChildListLock::Get()|.
-  void RemoveChild(VmObject* child, Guard<CriticalMutex>::Adoptable adopt);
-
-  // Drops |c| from the child list without going through the full removal
-  // process. ::RemoveChild is probably what you want here.
-  void DropChildLocked(VmObject* c) TA_REQ(ChildListLock::Get());
-
   uint32_t num_children() const;
 
   // Calls the provided |func(const VmObject&)| on every VMO in the system,
@@ -246,11 +237,10 @@ class VmObject : public fbl::ContainableBaseClasses<
 
   DISALLOW_COPY_ASSIGN_AND_MOVE(VmObject);
 
-  // Adds or removes this VMO from the Rust-owned global VMO list (`AllVmosList`). Both acquire
+  // Adds this VMO to the Rust-owned global VMO list (`AllVmosList`). Acquires
   // `AllVmosList::lock` (ordered before `lock()`, `ChildListLock`, and `ChildObserverLock`) and
   // must be called in blockable thread context without holding any of those locks.
   void AddToGlobalList();
-  void RemoveFromGlobalList();
 
   // Copies `src`'s name into this VMO while both object locks are held.
   void CopyNameLocked(const VmObject* src) TA_REQ(lock()) TA_REQ(src->lock());

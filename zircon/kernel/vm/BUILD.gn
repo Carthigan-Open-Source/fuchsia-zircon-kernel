@@ -664,6 +664,7 @@ kernel_bindgen_crate("vm-cow-pages-bindings") {
     "cpp_vm_cow_pages_call_descendant_fn",
     "cpp_vm_cow_pages_upgrade_from_raw",
     "cpp_vm_cow_pages_get_paged_backlink_locked",
+    "cpp_vm_cow_pages_set_paged_backlink_locked",
   ]
   type_allowlist = [
     "PageSourceType",

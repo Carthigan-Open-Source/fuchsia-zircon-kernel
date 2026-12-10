@@ -5439,6 +5439,26 @@ impl VmCowPages {
         !unsafe { bindings::cpp_vm_cow_pages_get_paged_backlink_locked(self.as_raw()) }.is_null()
     }
 
+    /// Sets the `VmObjectPaged` backlink for this copy-on-write node.
+    ///
+    /// # Safety
+    ///
+    /// - `_token` must witness ownership of `self`'s own `VmCowPages` lock.
+    /// - If `paged` is `Some`, its `cow_pages` must be `self`, and it must stay live until the
+    ///   backlink is cleared or replaced under `self`'s lock.
+    #[inline]
+    pub(super) unsafe fn set_paged_backlink_locked(
+        &self,
+        _token: &mut LockToken<'_, VmCowPagesLockClass>,
+        paged: Option<&VmObjectPaged>,
+    ) {
+        let paged = paged.map_or(ptr::null_mut(), |paged| paged.as_raw().cast::<c_void>());
+        // SAFETY: `self.as_raw()` is a valid `VmCowPages` pointer, `_token` witnesses `self`'s
+        // lock, and `paged` is null or a `VmObjectPaged` that meets the backlink requirements per
+        // `# Safety`.
+        unsafe { bindings::cpp_vm_cow_pages_set_paged_backlink_locked(self.as_raw(), paged) }
+    }
+
     /// Moves an existing page to the wired queue as a consequence of the page being pinned.
     ///
     /// # Safety
@@ -7691,22 +7711,6 @@ unsafe extern "C" fn rust_vm_cow_pages_destruct(cow: *mut VmCowPages) {
     // `cow`, which do not touch its state). `Canary::drop` inside `VmCowPagesState` checks the
     // canary on every destruction path.
     unsafe { ptr::drop_in_place(state.cast::<VmCowPagesState>()) };
-}
-
-/// See `VmCowPages::maybe_dead_transition`.
-///
-/// TODO(https://fxbug.dev/531878739): Remove once `VmObjectPaged::DestructorHelper` is ported to
-/// Rust.
-///
-/// # Safety
-///
-/// * `cow` must point to a valid `VmCowPages`.
-/// * This acquires `cow.lock()` and may acquire the locks of other nodes of the hierarchy of
-///   `cow`, so the caller must hold none of them and must be in a blockable thread context, with
-///   no spinlocks held and no active `ChainLockTransaction`.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn rust_vm_cow_pages_maybe_dead_transition(cow: &VmCowPages) {
-    cow.maybe_dead_transition();
 }
 
 /// # Safety

@@ -1842,18 +1842,6 @@ unsafe extern "C" fn rust_vm_object_add_to_global_list(vmo: &VmObject) {
     }
 }
 
-/// Removes `vmo` from the global VMO list for C++.
-///
-/// Must be called in blockable thread context with no spinlocks held, no active
-/// `ChainLockTransaction` on the current CPU, and without holding `ALL_VMOS.lock`
-/// (`VmObjectAllVmosLockClass`) or any lock ordered after it.
-// SAFETY: Symbol name is globally unique and matches the `extern "C"` declaration in
-// `zircon/kernel/vm/vm_object.cc`.
-#[unsafe(no_mangle)]
-extern "C" fn rust_vm_object_remove_from_global_list(vmo: &VmObject) {
-    vmo.remove_from_global_list();
-}
-
 /// Callback signature invoked by [`rust_vm_object_for_each`] for each VMO in the global list.
 type VmObjectForEachCallback =
     unsafe extern "C" fn(vmo: *mut bindings::VmObject, ctx: *mut c_void) -> zx_types::zx_status_t;
@@ -2539,11 +2527,12 @@ impl VmObject {
     ///   (obtained from [`VmObject::child_list_lock`], not another
     ///   `KMutex<VmObjectChildListLockClass, _>` instance).
     /// - `self` and `child` have the same concrete subtype (`self.is_paged() == child.is_paged()`),
-    ///   because `VmObjectPaged::RehomeChildrenOnDestroy()` downcasts every entry in
-    ///   `children_list_` via `VmObjectPaged::FromVmObject()`.
+    ///   because `VmObjectPaged::rehome_children_on_destroy` downcasts every entry in
+    ///   `children_list`.
     /// - `child` is distinct from `self` (`!core::ptr::eq(self, child)`), is not currently in any
     ///   VMO's child list, and remains pinned and live at its address until removed via
-    ///   [`Self::remove_child`] / [`Self::drop_child_locked`].
+    ///   [`Self::remove_child`] / [`Self::drop_child_and_check_empty_locked`] /
+    ///   [`Self::pop_front_child_locked`].
     /// - `child` is removed from `self`'s child list before `self` is destroyed, and `self`
     ///   remains pinned and live at its address until then (the intrusive list stores a sentinel
     ///   derived from `&self.children_list`).
@@ -2555,9 +2544,8 @@ impl VmObject {
     ) -> bool {
         self.assert_canary();
         // Recover full enclosing allocation provenance exposed at `VmObjectPaged` /
-        // `VmObjectPhysical` construction (per `VmObject`'s `# Invariants`) so C++
-        // `VmObjectPaged::RehomeChildrenOnDestroy` can soundly downcast entries via
-        // `VmObjectPaged::FromVmObject`.
+        // `VmObjectPhysical` construction (per `VmObject`'s `# Invariants`) so
+        // `VmObjectPaged::rehome_children_on_destroy` can soundly downcast entries.
         let ptr = UnmanagedVmoPtr::from_exposed(child);
         // SAFETY: Per `# Safety`, `token` witnesses exclusive ownership of the singleton
         // `VmObject::ChildListLock` guarding `self.children_list`, and `self` is pinned in place
@@ -2588,7 +2576,7 @@ impl VmObject {
     ///   `KMutex<VmObjectChildListLockClass, _>` instance).
     /// - `child` is currently linked in `self`'s `children_list`.
     #[inline]
-    unsafe fn drop_child_and_check_empty_locked(
+    pub(super) unsafe fn drop_child_and_check_empty_locked(
         &self,
         token: &mut LockToken<'_, VmObjectChildListLockClass>,
         child: &VmObject,
@@ -2611,24 +2599,34 @@ impl VmObject {
         *len == 0
     }
 
-    /// Drops `c` from the child list without going through the full removal process.
-    /// [`Self::remove_child`] is probably what you want here.
+    /// Unlinks and returns the first entry of the child list, or `None` if it is empty. Does not
+    /// update the child count.
     ///
     /// # Safety
     ///
-    /// The caller must ensure that:
-    ///
-    /// - `token` witnesses exclusive ownership of the singleton `VmObject::ChildListLock`
+    /// - `token` must witness exclusive ownership of the singleton `VmObject::ChildListLock`
     ///   (obtained from [`VmObject::child_list_lock`], not another
     ///   `KMutex<VmObjectChildListLockClass, _>` instance).
-    /// - `c` is currently linked in `self`'s `children_list`.
-    pub(super) unsafe fn drop_child_locked(
+    /// - `self` must be being destroyed, and nothing may subsequently read
+    ///   `self.children_list_len` or call [`Self::drop_child_and_check_empty_locked`] on `self`.
+    ///
+    /// # Postconditions
+    ///
+    /// Any returned `Some(ptr)` points to the offset-0 `VmObject` base subobject of a live,
+    /// pinned, fully initialized `VmObjectPaged` or `VmObjectPhysical` of the same concrete
+    /// subtype as `self`, properly aligned for that subtype, carrying full enclosing allocation
+    /// provenance, with no conflicting `&mut` borrows or writes to `Freeze` fields while
+    /// `VmObject::ChildListLock` is held.
+    #[inline]
+    pub(super) unsafe fn pop_front_child_locked(
         &self,
         token: &mut LockToken<'_, VmObjectChildListLockClass>,
-        c: &VmObject,
-    ) {
-        // SAFETY: Forwarded from `# Safety`.
-        let _ = unsafe { self.drop_child_and_check_empty_locked(token, c) };
+    ) -> Option<NonNull<VmObject>> {
+        // SAFETY: Per `# Safety`, `token` witnesses exclusive ownership of the singleton
+        // `VmObject::ChildListLock` guarding `self.children_list`, and `self` is pinned in place
+        // on the kernel heap (see `VmObject`'s `# Invariants`).
+        let list = unsafe { self.children_list.get_pinned_mut_locked(token) };
+        list.pop_front().map(|c| c.0)
     }
 
     /// Acquires `CHILD_OBSERVER_LOCK` and notifies `self`'s child observer (if any) that `self`
@@ -2636,7 +2634,8 @@ impl VmObject {
     ///
     /// Must be called without holding `VmObject::ChildListLock` or any lock ordered after
     /// `VmObject::ChildObserverLock` (including any VMO object lock).
-    fn notify_zero_children(&self) {
+    #[inline(never)]
+    pub(super) fn notify_zero_children(&self) {
         ksync::lock!(let observer_guard = self.child_observer_lock().lock());
 
         // Signal the dispatcher that there are no more child VMOs.
@@ -4093,68 +4092,6 @@ unsafe extern "C" fn rust_vm_object_add_child_locked(vmo: &VmObject, child: &VmO
     unsafe { vmo.add_child_locked(&mut token, child) }
 }
 
-/// Unlinks `child` from `vmo`'s child list while `VmObject::ChildListLock` is held and returns
-/// `true` if `vmo` now has zero children (first half of `VmObject::RemoveChild`).
-///
-/// # Safety
-///
-/// The calling thread must hold the singleton `VmObject::ChildListLock` exclusively (with no
-/// active Rust `&` or `&mut` borrows derived from another `ChildListLock` token), and `child` must
-/// currently be linked in `vmo`'s `children_list`.
-// SAFETY: Symbol name is globally unique and matches the `extern "C"` declaration in
-// `zircon/kernel/vm/vm_object.cc`.
-#[unsafe(no_mangle)]
-#[expect(unused_attributes, reason = "emit LLVM inlinehint for cross-language ThinLTO")]
-#[inline]
-unsafe extern "C" fn rust_vm_object_drop_child_and_check_empty_locked(
-    vmo: &VmObject,
-    child: &VmObject,
-) -> bool {
-    // SAFETY: Per `# Safety`, the calling thread exclusively holds `VmObject::ChildListLock` with
-    // no overlapping Rust borrows.
-    let mut token = unsafe { LockToken::<VmObjectChildListLockClass>::new() };
-    // SAFETY: `token` witnesses `VmObject::ChildListLock`, and `child` membership is forwarded
-    // from `# Safety`.
-    unsafe { vmo.drop_child_and_check_empty_locked(&mut token, child) }
-}
-
-/// Acquires `CHILD_OBSERVER_LOCK` and notifies `vmo`'s child observer (if any) that `vmo` reached
-/// zero children (second half of `VmObject::RemoveChild`).
-///
-/// Callers must keep `vmo` alive (e.g. via an owning `RefPtr`) across this call after releasing
-/// `ChildListLock`, and must not hold `ChildListLock` or any lock ordered after
-/// `VmObject::ChildObserverLock`.
-// SAFETY: Symbol name is globally unique and matches the `extern "C"` declaration in
-// `zircon/kernel/vm/vm_object.cc`.
-#[unsafe(no_mangle)]
-extern "C" fn rust_vm_object_notify_zero_children(vmo: &VmObject) {
-    vmo.notify_zero_children();
-}
-
-/// Drops `c` from `vmo`'s child list while `VmObject::ChildListLock` is held
-/// (`VmObject::DropChildLocked`).
-///
-/// # Safety
-///
-/// The calling thread must hold the singleton `VmObject::ChildListLock` exclusively (with no
-/// active Rust `&` or `&mut` borrows derived from another `ChildListLock` token), and `c` must
-/// currently be linked in `vmo`'s `children_list`.
-// SAFETY: Symbol name is globally unique and matches the `extern "C"` declaration in
-// `zircon/kernel/vm/vm_object.cc`.
-#[unsafe(no_mangle)]
-#[expect(unused_attributes, reason = "emit LLVM inlinehint for cross-language ThinLTO")]
-#[inline]
-unsafe extern "C" fn rust_vm_object_drop_child_locked(vmo: &VmObject, c: &VmObject) {
-    // SAFETY: Per `# Safety`, the calling thread exclusively holds `VmObject::ChildListLock` with
-    // no overlapping Rust borrows.
-    let mut token = unsafe { LockToken::<VmObjectChildListLockClass>::new() };
-    // SAFETY: `token` witnesses `VmObject::ChildListLock`, and `c` membership is forwarded from
-    // `# Safety`.
-    unsafe {
-        vmo.drop_child_locked(&mut token, c);
-    }
-}
-
 /// Returns the number of children of `vmo` (`VmObject::num_children`).
 // SAFETY: Symbol name is globally unique and matches the `extern "C"` declaration in
 // `zircon/kernel/vm/vm_object.cc`.
@@ -4544,8 +4481,8 @@ mod tests {
         drop(from_ref);
 
         // Multi-level paged slice chain (`paged_root -> paged_child -> paged_grandchild`): keep
-        // each parent alive while dropping its descendant so C++
-        // `VmObjectPaged::RehomeChildrenOnDestroy` upgrades `parent_` and drops `maybe_parent`
+        // each parent alive while dropping its descendant so
+        // `VmObjectPaged::rehome_children_on_destroy` upgrades `parent` and drops `maybe_parent`
         // inside the active deferred-delete scope.
         {
             let paged_root = unwrap_ok!(VmObjectPaged::create(ALLOC_FLAG_ANY, 0, PAGE_SIZE));
@@ -4954,7 +4891,8 @@ mod tests {
         expect_lt!(unwrap_some!(idx3), unwrap_some!(idx1));
 
         // Explicitly drop `vmo3` (`VmObjectPaged`) and verify `~VmObjectPaged()` ->
-        // `DestructorHelper()` -> `RemoveFromGlobalList()` unlinked it in release builds too.
+        // `VmObjectPaged::destroy` -> `remove_from_global_list` unlinked it in release builds
+        // too.
         let vmo3_addr = core::ptr::from_ref(vmo3.vmo()).addr();
         drop(vmo3);
 
@@ -5258,8 +5196,8 @@ mod tests {
             false,
         ));
         expect_eq!(grandchild.debug_lookup_depth(), 2);
-        // Drop the intermediate `clone` before `grandchild` to exercise C++
-        // `RehomeChildrenOnDestroy` popping a Rust-linked entry from `children_list`.
+        // Drop the intermediate `clone` before `grandchild` to exercise
+        // `rehome_children_on_destroy` popping an entry from `children_list`.
         drop(clone);
         expect_eq!(root_vmo.num_children(), 1);
         drop(grandchild);

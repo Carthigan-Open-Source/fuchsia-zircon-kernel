@@ -1616,7 +1616,7 @@ impl VmCowPages {
     /// This acquires the lock of `self` and, if `self` has a parent, the locks of that parent and
     /// of a sibling of `self`, and then those of each ancestor that becomes unreachable in turn.
     /// The caller must hold none of the locks of the hierarchy of `self`.
-    pub(super) fn maybe_dead_transition(&self) {
+    pub(in crate::vm) fn maybe_dead_transition(&self) {
         ksync::lock!(let mut guard = self
             .lock_ref()
             .lock_policy_with::<CriticalMutexOrderedPolicy>(self.lock_order() as usize));

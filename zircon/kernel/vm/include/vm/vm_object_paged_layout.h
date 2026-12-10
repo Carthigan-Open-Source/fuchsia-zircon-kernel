@@ -44,6 +44,7 @@ struct VmObjectPagedLayout {
   static constexpr size_t kReferenceListNodeStateOffset =
       offsetof(VmObjectPaged, reference_list_node_state_);
   static constexpr size_t kReferenceListOffset = offsetof(VmObjectPaged, reference_list_);
+  // `parent_` is the Rust `parent` field, a `KCell<Option<NonNull<VmObjectPaged>>, _>`.
   static constexpr size_t kParentOffset = offsetof(VmObjectPaged, parent_);
   static constexpr size_t kCowPagesOffset = offsetof(VmObjectPaged, cow_pages_);
   static constexpr size_t kCowRangeOffset = offsetof(VmObjectPaged, cow_range_);

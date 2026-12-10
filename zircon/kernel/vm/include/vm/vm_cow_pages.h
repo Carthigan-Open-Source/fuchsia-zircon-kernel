@@ -276,13 +276,6 @@ class VmCowPages final : public fbl::RefCountedUpgradeable<VmCowPages> {
   // directly accessed externally, but this exposed specifically for tests.
   fbl::RefPtr<VmCowPages> DebugGetParent() const TA_EXCL(lock());
 
-  // Potentially transitions from Alive->Dead if the cow pages is unreachable (i.e. has no
-  // paged_ref_ and no children), iteratively transitioning any newly unreachable ancestors. Used by
-  // VmObjectPaged when it unlinks the paged_ref_, prior to dropping the RefPtr.
-  // TODO(https://fxbug.dev/531878739): Remove once VmObjectPaged::DestructorHelper is ported to
-  // Rust.
-  void MaybeDeadTransition() TA_EXCL(lock());
-
   // Returns an appropriate PmmOptDelayReuse value for use when freeing pages from this object.
   PmmOptDelayReuse should_delay_reuse_on_free() const;
 
@@ -426,8 +419,6 @@ extern "C" {
 void rust_vm_cow_pages_state_init(void* storage, uint32_t pmm_alloc_flags, uint32_t options,
                                   uint64_t size, PageSource* page_source, uint64_t lock_order);
 void rust_vm_cow_pages_destruct(VmCowPages* cow);
-// TODO(https://fxbug.dev/531878739): Remove once VmObjectPaged::DestructorHelper is ported to Rust.
-void rust_vm_cow_pages_maybe_dead_transition(VmCowPages* cow);
 void rust_vm_cow_pages_assert_canary(const VmCowPages* cow);
 __PURE uint32_t rust_vm_cow_pages_options(const VmCowPages* cow);
 __PURE uint64_t rust_vm_cow_pages_size_locked(const VmCowPages* cow);
@@ -510,7 +501,6 @@ inline bool VmCowPages::ever_pinned() const { return rust_vm_cow_pages_ever_pinn
 inline void VmCowPages::TransitionToAliveLocked() {
   rust_vm_cow_pages_transition_to_alive_locked(this);
 }
-inline void VmCowPages::MaybeDeadTransition() { rust_vm_cow_pages_maybe_dead_transition(this); }
 inline bool VmCowPages::has_no_children_locked() const {
   return rust_vm_cow_pages_has_no_children_locked(this);
 }

@@ -13,7 +13,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include <trace.h>
-#include <zircon/compiler.h>
 #include <zircon/errors.h>
 #include <zircon/types.h>
 
@@ -35,7 +34,7 @@
 #define LOCAL_TRACE VM_GLOBAL_TRACE(0)
 
 extern "C" {
-void rust_vm_object_paged_unpin_always_pinned_on_destroy(const VmObjectPaged* vmo);
+void rust_vm_object_paged_destroy(VmObjectPaged* vmo);
 zx_status_t rust_vm_object_paged_commit_range_pinned(const VmObjectPaged* vmo, uint64_t offset,
                                                      uint64_t len, bool write);
 void rust_vm_object_paged_get_attributed_memory_in_range(const VmObjectPaged* vmo,
@@ -59,125 +58,7 @@ VmObjectPaged::VmObjectPaged(uint32_t options, fbl::RefPtr<VmCowPages> cow_pages
 VmObjectPaged::VmObjectPaged(uint32_t options, fbl::RefPtr<VmCowPages> cow_pages)
     : VmObjectPaged(options, ktl::move(cow_pages), VmCowRange(0, UINT64_MAX)) {}
 
-VmObjectPaged::~VmObjectPaged() {
-  canary_.Assert();
-
-  LTRACEF("%p\n", this);
-
-  // VmObjectPaged initialize must always complete and is not allowed to fail, as such it should
-  // always end up in the global list (asserted by RemoveFromGlobalList() in DestructorHelper()).
-  DestructorHelper();
-}
-
-void VmObjectPaged::ClearOrMoveReferencesOnDestroyLocked() {
-  // Only clear the backlink if we are not a reference. A reference does not "own" the VmCowPages,
-  // so in the typical case, the VmCowPages will not have its backlink set to a reference. There
-  // does exist an edge case where the backlink can be a reference, which is handled by the else
-  // block below.
-  if (!is_reference()) {
-    cow_pages_locked()->set_paged_backlink_locked(nullptr);
-  } else {
-    // If this is a reference, we need to remove it from the original (parent) VMO's reference
-    // list.
-    VmObjectPaged* root_ref = cow_pages_locked()->get_paged_backlink_locked();
-    // The VmCowPages will have a valid backlink, either to the original VmObjectPaged or a
-    // reference VmObjectPaged, as long as there is a reference that is alive. We know that this
-    // is a reference.
-    DEBUG_ASSERT(root_ref);
-    if (likely(root_ref != this)) {
-      AssertHeld(root_ref->lock_ref());
-      VmObjectPaged* removed = root_ref->reference_list_.erase(*this);
-      DEBUG_ASSERT(removed == this);
-    } else {
-      // It is possible for the backlink to point to |this| if the original parent went away at
-      // some point and the rest of the reference list had to be re-homed to |this|, and the
-      // backlink set to |this|. The VmCowPages was pointing to us, so clear the backlink. The
-      // backlink will get reset below if other references remain.
-      cow_pages_locked()->set_paged_backlink_locked(nullptr);
-    }
-  }
-
-  // If this VMO had references, pick one of the references as the paged backlink from the shared
-  // VmCowPages. Also, move the remainder of the reference list to the chosen reference. Note that
-  // we're only moving the reference list over without adding the references to the children list;
-  // we do not want these references to be counted as children of the chosen VMO. We simply want a
-  // safe way to propagate mapping updates and VmCowPages changes on hidden node addition.
-  if (!reference_list_.is_empty()) {
-    // We should only be attempting to reset the backlink if the owner is going away and has reset
-    // the backlink above.
-    DEBUG_ASSERT(cow_pages_locked()->get_paged_backlink_locked() == nullptr);
-    VmObjectPaged* paged_backlink = reference_list_.pop_front();
-    cow_pages_locked()->set_paged_backlink_locked(paged_backlink);
-    AssertHeld(paged_backlink->lock_ref());
-    paged_backlink->reference_list_.splice(paged_backlink->reference_list_.end(), reference_list_);
-  }
-}
-
-void VmObjectPaged::RehomeChildrenOnDestroy() {
-  // MUST remain declared outside child_guard's scope so any final parent reference is dropped and
-  // queued after releasing ChildListLock.
-  fbl::RefPtr<VmObjectPaged> maybe_parent;
-
-  // Re-home all our children with any parent that we have.
-  {
-    Guard<CriticalMutex> child_guard{VmObject::ChildListLock::Get()};
-    while (!children_list_.is_empty()) {
-      VmObject* c = &children_list_.front();
-      children_list_.pop_front();
-      VmObjectPaged* child = VmObjectPaged::FromVmObject(c);
-      child->parent_ = parent_;
-      if (parent_) {
-        // Ignore the return since 'this' is a child so we know we are not transitioning from 0->1
-        // children.
-        [[maybe_unused]] bool notify = parent_->AddChildLocked(c);
-        DEBUG_ASSERT(!notify);
-      }
-    }
-
-    if (parent_) {
-      // As parent_ is a raw pointer we must ensure that if we call a method on it that it lives
-      // long enough. To do so we attempt to upgrade it to a refptr, which could fail if it's
-      // already slated for deletion.
-      maybe_parent = fbl::MakeRefPtrUpgradeFromRaw(parent_, child_guard);
-      if (maybe_parent) {
-        // Holding refptr, can safely pass in the guard to RemoveChild.
-        parent_->RemoveChild(this, child_guard.take());
-      } else {
-        // parent is up for deletion and so there's no need to use RemoveChild since there is no
-        // user dispatcher to notify anyway and so just drop ourselves to keep the hierarchy
-        // correct.
-        parent_->DropChildLocked(this);
-      }
-    }
-  }
-  // Drop maybe_parent outside ChildListLock. RehomeChildrenOnDestroy is only called from
-  // ~VmObjectPaged via DeferredDeleter's drain loop, which keeps an active DeferredDeleteScope
-  // installed on the current thread (including during enqueue_without_scope's synchronous fallback
-  // when no entry-point scope was present), so a 1->0 downref always appends to that scope rather
-  // than recursing into ~VmObjectPaged.
-  maybe_parent.reset();
-}
-
-void VmObjectPaged::DestructorHelper() {
-  RemoveFromGlobalList();
-
-  if (unlikely(options_ & kAlwaysPinned)) {
-    rust_vm_object_paged_unpin_always_pinned_on_destroy(this);
-  }
-
-  {
-    Guard<CriticalMutex> guard{lock()};
-    if (!is_reference() && reference_list_.is_empty()) {
-      cow_pages_locked()->set_paged_backlink_locked(nullptr);
-    } else {
-      ClearOrMoveReferencesOnDestroyLocked();
-    }
-    DEBUG_ASSERT(reference_list_.is_empty());
-  }
-  cow_pages_->MaybeDeadTransition();
-
-  RehomeChildrenOnDestroy();
-}
+VmObjectPaged::~VmObjectPaged() { rust_vm_object_paged_destroy(this); }
 
 VmObject::AttributionCounts VmObjectPaged::GetAttributedMemoryInRange(uint64_t offset_bytes,
                                                                       uint64_t len_bytes) const {

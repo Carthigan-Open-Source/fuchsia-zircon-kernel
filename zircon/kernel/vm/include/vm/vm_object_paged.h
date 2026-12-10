@@ -230,14 +230,6 @@ class VmObjectPaged final : private VmObject, public fbl::Recyclable<VmObjectPag
 
   DISALLOW_COPY_ASSIGN_AND_MOVE(VmObjectPaged);
 
-  // Helper for the destructor as by default destructors do not require locks to be held under the
-  // assumption the destructor runs when no other entities can see the object. This is not true here
-  // and locking is still relevant, so having the cleanup logic in a separate method allows for full
-  // static analysis to happen while still inlining into ~VmObjectPaged() to avoid an extra frame.
-  __ALWAYS_INLINE void DestructorHelper();
-  __NO_INLINE void ClearOrMoveReferencesOnDestroyLocked() TA_REQ(lock());
-  __NO_INLINE void RehomeChildrenOnDestroy();
-
   zx_status_t CreateChildReferenceCommon(uint32_t options, VmCowRange range, bool allow_uncached,
                                          bool copy_name, bool* first_child,
                                          fbl::RefPtr<VmObject>* child_vmo);
@@ -296,7 +288,8 @@ class VmObjectPaged final : private VmObject, public fbl::Recyclable<VmObjectPag
   ReferenceList reference_list_ TA_GUARDED(lock());
 
   // parent pointer (may be null). This is a raw pointer as we have no need to hold our parent alive
-  // once they want to go away.
+  // once they want to go away. While non-null, this object is linked in the parent's child list
+  // until this object's Rust `rehome_children_on_destroy` unlinks it.
   VmObjectPaged* parent_ TA_GUARDED(VmObject::ChildListLock::Get()) = nullptr;
 
   const fbl::RefPtr<VmCowPages> cow_pages_;

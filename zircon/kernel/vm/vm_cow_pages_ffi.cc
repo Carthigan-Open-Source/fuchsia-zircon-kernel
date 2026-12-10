@@ -66,6 +66,11 @@ FFI_ALWAYS_INLINE VmObjectPaged* cpp_vm_cow_pages_get_paged_backlink_locked(cons
   return cow->get_paged_backlink_locked();
 }
 
+FFI_ALWAYS_INLINE void cpp_vm_cow_pages_set_paged_backlink_locked(
+    VmCowPages* cow, VmObjectPaged* ref) TA_NO_THREAD_SAFETY_ANALYSIS {
+  cow->set_paged_backlink_locked(ref);
+}
+
 FFI_ALWAYS_INLINE void* cpp_vm_cow_pages_state(VmCowPages* cow) { return &cow->opaque_storage_; }
 
 }  // extern "C"

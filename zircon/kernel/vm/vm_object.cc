@@ -9,8 +9,6 @@
 #include <trace.h>
 #include <zircon/types.h>
 
-#include <kernel/lockdep.h>
-#include <kernel/mutex.h>
 #include <ktl/optional.h>
 #include <ktl/utility.h>
 
@@ -24,7 +22,6 @@ extern "C" {
 void rust_vm_object_global_list_node_init(VmObject* vmo);
 void rust_vm_object_global_list_node_destroy(VmObject* vmo);
 void rust_vm_object_add_to_global_list(VmObject* vmo);
-void rust_vm_object_remove_from_global_list(VmObject* vmo);
 void rust_vm_object_recycle(VmObject* vmo);
 bool rust_vm_object_is_child_observer_valid(const VmObject* vmo);
 void rust_vm_object_get_name(const VmObject* vmo, char* out_name, size_t len);
@@ -37,9 +34,6 @@ uint32_t rust_vm_object_num_mappings(const VmObject* vmo);
 bool rust_vm_object_is_mapped_by_user(const VmObject* vmo);
 uint32_t rust_vm_object_share_count(const VmObject* vmo);
 bool rust_vm_object_add_child_locked(VmObject* vmo, VmObject* child);
-bool rust_vm_object_drop_child_and_check_empty_locked(VmObject* vmo, VmObject* child);
-void rust_vm_object_notify_zero_children(VmObject* vmo);
-void rust_vm_object_drop_child_locked(VmObject* vmo, VmObject* c);
 uint32_t rust_vm_object_num_children(const VmObject* vmo);
 bool rust_vm_object_get_maximal_mapped_range(const VmObject* vmo, uint64_t* out_min,
                                              uint64_t* out_max);
@@ -72,8 +66,6 @@ uint32_t VmObject::DebugLookupDepth() const { return rust_vm_object_debug_lookup
 
 void VmObject::AddToGlobalList() { rust_vm_object_add_to_global_list(this); }
 
-void VmObject::RemoveFromGlobalList() { rust_vm_object_remove_from_global_list(this); }
-
 void VmObject::get_name(char* out_name, size_t len) const {
   rust_vm_object_get_name(this, out_name, len);
 }
@@ -102,19 +94,6 @@ bool VmObject::is_child_observer_valid() const {
 
 bool VmObject::AddChildLocked(VmObject* child) {
   return rust_vm_object_add_child_locked(this, child);
-}
-
-void VmObject::DropChildLocked(VmObject* c) { rust_vm_object_drop_child_locked(this, c); }
-
-void VmObject::RemoveChild(VmObject* child, Guard<CriticalMutex>::Adoptable adopt) {
-  bool zero_children = false;
-  {
-    Guard<CriticalMutex> guard{AdoptLock, ChildListLock::Get(), ktl::move(adopt)};
-    zero_children = rust_vm_object_drop_child_and_check_empty_locked(this, child);
-  }
-  if (zero_children) {
-    rust_vm_object_notify_zero_children(this);
-  }
 }
 
 uint32_t VmObject::num_children() const { return rust_vm_object_num_children(this); }

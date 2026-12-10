@@ -40,6 +40,7 @@ void* cpp_vm_cow_pages_get_lock(const VmCowPages* cow);
 zx_status_t cpp_vm_cow_pages_call_descendant_fn(void* visit_fn, VmCowPages* cow, uint32_t depth);
 VmCowPages* cpp_vm_cow_pages_upgrade_from_raw(VmCowPages* cow);
 __PURE VmObjectPaged* cpp_vm_cow_pages_get_paged_backlink_locked(const VmCowPages* cow);
+void cpp_vm_cow_pages_set_paged_backlink_locked(VmCowPages* cow, VmObjectPaged* ref);
 
 __END_CDECLS
 
