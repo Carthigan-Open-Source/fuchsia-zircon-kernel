@@ -13,6 +13,7 @@ use crate::vm::pmm_node::PmmNode;
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicU64, Ordering};
 use debug::{dprintf, ltracef};
+use fbl::NameArray;
 use kprint::kprintln;
 use page_bindings::{self, vm_page_state};
 use pmm_arena_bindings as bindings;
@@ -29,7 +30,7 @@ define_kcounter!(COUNTER_MAX_RUNS_EXAMINED, "vm.pmm.max_runs_examined", Max);
 #[repr(C)]
 #[derive(Debug, Clone)]
 pub struct PmmArenaInfo {
-    pub name: [u8; 16],
+    pub name: NameArray<16>,
     pub flags: u32,
     pub base: PAddr,
     pub size: usize,
@@ -61,7 +62,7 @@ zr::static_assert!(
 
 impl PmmArenaInfo {
     pub const DEFAULT: PmmArenaInfo =
-        PmmArenaInfo { name: [0; 16], flags: 0, base: PAddr(0), size: 0 };
+        PmmArenaInfo { name: NameArray::EMPTY, flags: 0, base: PAddr(0), size: 0 };
 }
 
 pub type PmmStateCount = [usize; VmPageState::COUNT];
@@ -147,13 +148,8 @@ impl PmmArena {
             selected_bookkeeping_base + selected_bookkeeping_size
         );
 
-        let mut name = [0; 16];
-        name[0] = b'r';
-        name[1] = b'a';
-        name[2] = b'm';
-
         self.info = PmmArenaInfo {
-            name,
+            name: const { NameArray::from_bytes(b"ram") },
             flags: 0,
             base: PAddr(selected_arena_base as usize),
             size: selected_arena_size as usize,
@@ -237,12 +233,9 @@ impl PmmArena {
         &self.info
     }
 
-    /// Returns the name of the arena as a string slice.
-    pub fn name(&self) -> &str {
-        // SAFETY: `self.info.name` is a fixed 16-byte buffer.
-        let bytes = unsafe { core::slice::from_raw_parts(self.info.name.as_ptr(), 16) };
-        let len = bytes.iter().position(|&b| b == 0).unwrap_or(16);
-        core::str::from_utf8(&bytes[..len]).unwrap_or("<invalid utf8>")
+    /// Returns the name of the arena.
+    pub const fn name(&self) -> &NameArray<16> {
+        &self.info.name
     }
 
     /// Returns the base physical address of the arena.
@@ -533,7 +526,7 @@ mod pmm_arena_rust {
     use crate::vm::page_state::VmPageState;
     use ::page as kernel_page;
     use core::ptr::NonNull;
-    use fbl::Vector;
+    use fbl::{NameArray, Vector};
     use page_bindings::vm_page_state;
     use unittest::{assert_true, expect_true, unwrap_ok};
     use zx_status::Status;
@@ -552,10 +545,8 @@ mod pmm_arena_rust {
     fn find_free_contiguous() {
         const K_NUM_PAGES: usize = 8;
         let base = 0x1001000;
-        let mut name = [0u8; 16];
-        name[..10].copy_from_slice(b"test arena");
         let info = PmmArenaInfo {
-            name,
+            name: NameArray::from_bytes(b"test arena"),
             flags: 0,
             base: PAddr(base),
             size: K_NUM_PAGES * kernel_page::SIZE,
@@ -642,10 +633,8 @@ mod pmm_arena_rust {
         const ARENA_PAGES: usize = SLAB_PAGES * 2;
         const BASE: usize = 0x2000000;
 
-        let mut name = [0u8; 16];
-        name[..9].copy_from_slice(b"frag test");
         let info = PmmArenaInfo {
-            name,
+            name: NameArray::from_bytes(b"frag test"),
             flags: 0,
             base: PAddr(BASE),
             size: ARENA_PAGES * kernel_page::SIZE,
