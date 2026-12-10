@@ -8,6 +8,9 @@
 
 #include <zircon/types.h>
 
+#include <new>
+
+#include <fbl/alloc_checker.h>
 #include <kernel/ffi.h>
 
 #include "vm/vm_object_paged.h"
@@ -16,6 +19,19 @@
 extern "C" {
 
 FFI_ALWAYS_INLINE void cpp_vm_object_paged_free(VmObjectPaged* vmo) { delete vmo; }
+
+FFI_ALWAYS_INLINE VmObjectPaged* cpp_vm_object_paged_new(uint32_t options, VmCowPages* cow_pages,
+                                                         uint64_t range_offset,
+                                                         uint64_t range_len) {
+  // The new VmObjectPaged takes a reference to `cow_pages` only if the allocation succeeds.
+  fbl::AllocChecker ac;
+  auto vmo = fbl::AdoptRef<VmObjectPaged>(new (&ac) VmObjectPaged(
+      options, fbl::RefPtr<VmCowPages>(cow_pages), VmCowRange(range_offset, range_len)));
+  if (!ac.check()) {
+    return nullptr;
+  }
+  return fbl::ExportToRawPtr(&vmo);
+}
 
 FFI_ALWAYS_INLINE VmObjectPaged* cpp_vm_object_paged_create(uint32_t pmm_alloc_flags,
                                                             uint32_t options, uint64_t size,
@@ -60,24 +76,6 @@ FFI_ALWAYS_INLINE VmObject* cpp_vm_object_paged_create_clone(
     uint64_t size, bool copy_name, zx_status_t* out_status) {
   fbl::RefPtr<VmObject> child;
   *out_status = vmo->CreateClone(resizable, snapshot_type, offset, size, copy_name, &child);
-  return fbl::ExportToRawPtr(&child);
-}
-
-FFI_ALWAYS_INLINE VmObject* cpp_vm_object_paged_create_child_slice(VmObjectPaged* vmo,
-                                                                   uint64_t offset, uint64_t size,
-                                                                   bool copy_name,
-                                                                   zx_status_t* out_status) {
-  fbl::RefPtr<VmObject> child;
-  *out_status = vmo->CreateChildSlice(offset, size, copy_name, &child);
-  return fbl::ExportToRawPtr(&child);
-}
-
-FFI_ALWAYS_INLINE VmObject* cpp_vm_object_paged_create_child_reference(
-    VmObjectPaged* vmo, Resizability resizable, uint64_t offset, uint64_t size, bool copy_name,
-    bool* out_first_child, zx_status_t* out_status) {
-  fbl::RefPtr<VmObject> child;
-  *out_status =
-      vmo->CreateChildReference(resizable, offset, size, copy_name, out_first_child, &child);
   return fbl::ExportToRawPtr(&child);
 }
 

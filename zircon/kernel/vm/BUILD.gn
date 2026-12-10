@@ -541,20 +541,20 @@ kernel_bindgen_crate("vm-object-paged-bindings") {
   notice_year = 2026
   function_allowlist = [
     "cpp_vm_object_paged_create",
-    "cpp_vm_object_paged_create_child_reference",
-    "cpp_vm_object_paged_create_child_slice",
     "cpp_vm_object_paged_create_clone",
     "cpp_vm_object_paged_create_contiguous",
     "cpp_vm_object_paged_create_external",
     "cpp_vm_object_paged_create_from_wired_pages",
     "cpp_vm_object_paged_dump",
     "cpp_vm_object_paged_free",
+    "cpp_vm_object_paged_new",
   ]
   type_allowlist = [ "VmObjectPaged" ]
   type_blocklist = [
     "PageSource",
     "Resizability",
     "SnapshotType",
+    "VmCowPages",
     "VmObject",
     "VmObjectPaged_.*",
     "zx_status_t",
@@ -585,6 +585,7 @@ kernel_bindgen_crate("vm-object-paged-bindings") {
 
   raw_lines = [
     "#![no_std]",
+    "pub type VmCowPages = core::ffi::c_void;",
     "use page_source_bindings::PageSource;",
     "use vm_object_bindings::{Resizability, SnapshotType, VmObject};",
     "use zx_types::zx_status_t;",

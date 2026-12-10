@@ -34,6 +34,9 @@
 class VmObjectPaged;
 extern "C" void cpp_vm_object_paged_free(VmObjectPaged* vmo);
 
+extern "C" VmObjectPaged* cpp_vm_object_paged_new(uint32_t options, VmCowPages* cow_pages,
+                                                  uint64_t range_offset, uint64_t range_len);
+
 // the main VM object type, based on a copy-on-write set of pages.
 // LINT.IfChange
 // NOLINTNEXTLINE(misc-multiple-inheritance)
@@ -128,8 +131,6 @@ class VmObjectPaged final : private VmObject, public fbl::Recyclable<VmObjectPag
   // Returns true if the object is backed by a contiguous range of physical
   // memory.
   bool is_contiguous() const { return (options_ & kContiguous); }
-  // Returns true if the object size can be changed.
-  bool is_resizable() const { return (options_ & kResizable); }
   // Returns true if the VMO was created via CreatePagerVmo().
   bool is_user_pager_backed() const { return cow_pages_->is_root_source_user_pager_backed(); }
   ChildType child_type() const {
@@ -188,19 +189,6 @@ class VmObjectPaged final : private VmObject, public fbl::Recyclable<VmObjectPag
   zx_status_t CreateClone(Resizability resizable, SnapshotType type, uint64_t offset, uint64_t size,
                           bool copy_name, fbl::RefPtr<VmObject>* child_vmo);
 
-  arch_mmu_flags_t GetMappingCachePolicyLocked() const TA_REQ(lock()) {
-    return self_locked()->GetMappingCachePolicyLocked();
-  }
-
-  zx_status_t CreateChildSlice(uint64_t offset, uint64_t size, bool copy_name,
-                               fbl::RefPtr<VmObject>* child_vmo);
-
-  // TODO(adanis): use a zx::result return instead of multiple out parameters and be consistent with
-  // the other Create* methods.
-  zx_status_t CreateChildReference(Resizability resizable, uint64_t offset, uint64_t size,
-                                   bool copy_name, bool* first_child,
-                                   fbl::RefPtr<VmObject>* child_vmo);
-
   // Exposed for testing.
   fbl::RefPtr<VmCowPages> DebugGetCowPages() const {
     Guard<CriticalMutex> guard{lock()};
@@ -224,15 +212,13 @@ class VmObjectPaged final : private VmObject, public fbl::Recyclable<VmObjectPag
   friend class fbl::Recyclable<VmObjectPaged>;
   void fbl_recycle() { VmObject::fbl_recycle(); }
   friend class VmObject;
+  friend VmObjectPaged* ::cpp_vm_object_paged_new(uint32_t options, VmCowPages* cow_pages,
+                                                  uint64_t range_offset, uint64_t range_len);
   friend void ::cpp_vm_object_paged_free(VmObjectPaged* vmo);
   // The Rust `VmObjectPaged` mirrors this layout (see vm_object_paged_layout.h).
   friend struct VmObjectPagedLayout;
 
   DISALLOW_COPY_ASSIGN_AND_MOVE(VmObjectPaged);
-
-  zx_status_t CreateChildReferenceCommon(uint32_t options, VmCowRange range, bool allow_uncached,
-                                         bool copy_name, bool* first_child,
-                                         fbl::RefPtr<VmObject>* child_vmo);
 
   // Internal implementations that assume lock is already held.
   void DumpLocked(uint depth, bool verbose) const TA_REQ(lock());
@@ -250,15 +236,6 @@ class VmObjectPaged final : private VmObject, public fbl::Recyclable<VmObjectPag
   // should not be referenced by this VmObject (e.g., if this VmObject is a slice reference).
   ktl::optional<VmCowRange> GetCowRange(uint64_t offset, uint64_t len) const {
     if (likely(InRange(offset, len, cow_range_.len))) {
-      return VmCowRange(offset + cow_range_.offset, len);
-    }
-    return ktl::nullopt;
-  }
-
-  // Similar to GetCowRange, but also checks for being within the range of the cow pages size.
-  ktl::optional<VmCowRange> GetCowRangeSizeCheckLocked(uint64_t offset, uint64_t len) const
-      TA_REQ(lock()) {
-    if (likely(InRange(offset, len, size_locked()))) {
       return VmCowRange(offset + cow_range_.offset, len);
     }
     return ktl::nullopt;

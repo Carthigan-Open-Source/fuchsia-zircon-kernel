@@ -58,7 +58,8 @@ bool DropInScopeDefersToScopeExit() {
     DeferredDeleteScope scope;
 
     fbl::RefPtr<VmObject> child_vmo;
-    ASSERT_EQ(ZX_OK, parent->CreateChildSlice(0, kPageSize, false, &child_vmo));
+    ASSERT_EQ(ZX_OK, parent->CreateClone(Resizability::NonResizable, SnapshotType::Full, 0,
+                                         kPageSize, false, &child_vmo));
     fbl::RefPtr<RefType> child = ConvertChildRef<RefType>(ktl::move(child_vmo));
     ASSERT_NONNULL(child);
     ASSERT_EQ(1u, parent_vmo->num_children());
@@ -85,7 +86,8 @@ bool DropWithoutScopeDestroysSynchronously() {
   ASSERT_EQ(0u, parent_vmo->num_children());
 
   fbl::RefPtr<VmObject> child_vmo;
-  ASSERT_EQ(ZX_OK, parent->CreateChildSlice(0, kPageSize, false, &child_vmo));
+  ASSERT_EQ(ZX_OK, parent->CreateClone(Resizability::NonResizable, SnapshotType::Full, 0, kPageSize,
+                                       false, &child_vmo));
   fbl::RefPtr<RefType> child = ConvertChildRef<RefType>(ktl::move(child_vmo));
   ASSERT_NONNULL(child);
   ASSERT_EQ(1u, parent_vmo->num_children());

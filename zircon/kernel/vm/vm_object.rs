@@ -879,6 +879,23 @@ impl UnmanagedVmoPtr<VmObject> {
     }
 }
 
+impl UnmanagedVmoPtr<VmObjectPaged> {
+    /// Wraps `vmo` in an [`UnmanagedVmoPtr`] carrying the full `VmObjectPaged` allocation
+    /// provenance exposed at construction.
+    ///
+    /// # Safety
+    ///
+    /// * `vmo` must be a pinned, heap-allocated `VmObjectPaged` whose allocation provenance was
+    ///   exposed at construction.
+    /// * `vmo` must stay live, with no conflicting mutable borrows, for as long as the returned
+    ///   `UnmanagedVmoPtr` can be dereferenced, including via `fbl::PtrTraits::get_ref` or by an
+    ///   enclosing `DoublyLinkedList`.
+    #[inline]
+    pub(super) unsafe fn from_exposed_paged(vmo: &VmObjectPaged) -> Self {
+        Self(vmo.non_null_exposed())
+    }
+}
+
 // SAFETY: `UnmanagedVmoPtr<T>` is a transparent wrapper around `NonNull<T>` with identity
 // `into_raw`/`from_raw` conversions, no lifecycle management (`IS_MANAGED = false`), and
 // shared-only `get_ref`.

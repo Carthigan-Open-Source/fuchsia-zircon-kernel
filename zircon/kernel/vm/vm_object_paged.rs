@@ -329,10 +329,10 @@ struct ReferenceListTag;
 /// back when `is_paged()`.
 ///
 /// Instances are allocated and destroyed by C++ (`VmObjectPaged::Create*`, `CreateClone`,
-/// `CreateChild*`, and `~VmObjectPaged()`). Every field mutated while the object is live resides
-/// inside `UnsafeCell` (`KCell`, `DoublyLinkedListNode`, `DeferredDeleteNode`, or atomics), while
-/// `vmo.canary`, `vmo.options`, `cow_pages`, `cow_range`, and struct padding are immutable while
-/// live. `VmObjectPaged::VmObjectPaged` exposes full enclosing allocation provenance via
+/// `cpp_vm_object_paged_new`, and `~VmObjectPaged()`). Every field mutated while the object is live
+/// resides inside `UnsafeCell` (`KCell`, `DoublyLinkedListNode`, `DeferredDeleteNode`, or atomics),
+/// while `vmo.canary`, `vmo.options`, `cow_pages`, `cow_range`, and struct padding are immutable
+/// while live. `VmObjectPaged::VmObjectPaged` exposes full enclosing allocation provenance via
 /// `rust_vm_object_expose_provenance` before publication, and [`VmObjectPaged::as_raw`] and
 /// [`VmObject::destroy_deferred`] recover that exposed provenance so C++ methods and teardown
 /// never write or deallocate through read-only `&VmObjectPaged` provenance.
@@ -597,6 +597,12 @@ impl VmObjectPaged {
         // fields (`vmo.canary`, `vmo.options`, `cow_pages`, `cow_range`, and struct padding) are
         // never mutated while live.
         core::ptr::with_exposed_provenance_mut(core::ptr::from_ref(self).addr())
+    }
+
+    /// Returns a `NonNull<Self>` carrying the full allocation provenance exposed at construction.
+    #[inline]
+    pub(super) fn non_null_exposed(&self) -> NonNull<Self> {
+        NonNull::with_exposed_provenance(NonNull::from(self).addr())
     }
 
     /// Domain-specific conversion: constructs a `RefPtr<VmObjectPaged>` from a raw FFI pointer.
@@ -1162,6 +1168,198 @@ impl VmObjectPaged {
             core::hint::cold_path();
             None
         }
+    }
+
+    /// Allocates a `VmObjectPaged` with `options` over `range` of `cow_pages`, which it takes a
+    /// reference to only if the allocation succeeds.
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure that:
+    /// - `cow_pages` is not hidden and is in `LifeCycle::Alive`, as
+    ///   [`VmObjectPaged::cow_pages`]'s safety invariant requires.
+    /// - `options` contains only `VmObjectPaged` option bits, consistent with `cow_pages`.
+    /// - Before the returned `VmObjectPaged` is published to another thread or dropped, its cache
+    ///   policy is initialized, its parent and child-list links are set, it is in the reference
+    ///   list of `cow_pages`'s paged backlink if it is a reference, and that backlink reaches it.
+    unsafe fn new(
+        options: u32,
+        cow_pages: &VmCowPages,
+        range: VmCowRange,
+    ) -> Result<RefPtr<VmObjectPaged>, Status> {
+        // `range` must uphold `cow_range`'s safety invariant.
+        assert!(
+            range == VmCowRange::new(0, u64::MAX)
+                || (range.is_page_aligned() && range.offset.checked_add(range.len).is_some())
+        );
+        // SAFETY: `cow_pages.as_raw()` points to a live `VmCowPages`, which the shared borrow
+        // keeps alive for the call. `cpp_vm_object_paged_new` takes its own reference to it only
+        // if the allocation succeeds.
+        let raw = unsafe {
+            bindings::cpp_vm_object_paged_new(
+                options,
+                cow_pages.as_raw().cast(),
+                range.offset,
+                range.len,
+            )
+        };
+        // SAFETY: A non-null `raw` is aligned for and points to a freshly C++-heap-allocated,
+        // initialized `VmObjectPaged` (whose full allocation provenance was exposed by
+        // `VmObjectPaged::VmObjectPaged` via `rust_vm_object_expose_provenance` and that is
+        // recyclable via `cpp_vm_object_paged_free`), and `cpp_vm_object_paged_new` transfers
+        // ownership of its one adopted reference count.
+        unsafe { Self::from_raw(raw.cast()) }.ok_or(Status::NO_MEMORY)
+    }
+
+    /// Creates a reference child of `self`, returning it and whether it is the first child of
+    /// `self`. If `is_slice` is true, the child is a slice over `(offset, size)`; otherwise it
+    /// spans all of `self.cow_pages`.
+    fn create_child_reference_common(
+        &self,
+        mut options: u32,
+        is_slice: bool,
+        offset: u64,
+        size: u64,
+        copy_name: bool,
+    ) -> Result<(RefPtr<VmObject>, bool), Status> {
+        // If this VMO is contiguous then we allow creating an uncached slice. When zeroing pages
+        // that are reclaimed from having been loaned from a contiguous VMO, we will zero the pages
+        // and flush the zeroes to RAM.
+        let allow_uncached = (options & Self::CONTIGUOUS) != 0;
+        options |= Self::REFERENCE;
+
+        if self.can_block_on_page_requests() {
+            options |= Self::CAN_BLOCK_ON_PAGE_REQUESTS;
+        }
+
+        // Reference shares the same VmCowPages as the parent.
+        let result = {
+            // Bound outside `'locked` so that every exit releases the lock through one epilogue.
+            ksync::lock!(let mut guard = self.lock());
+            let token = guard.as_mut().token_mut();
+
+            'locked: {
+                let range = if is_slice {
+                    // Slice must be wholly contained. `get_cow_range_size_check_locked` reads the
+                    // size under the lock, which is held until the slice is created.
+                    // SAFETY: `token` witnesses `self`'s own VMO lock.
+                    let range =
+                        unsafe { self.get_cow_range_size_check_locked(token, offset, size) };
+                    let Some(range) = range else {
+                        break 'locked Err(Status::INVALID_ARGS);
+                    };
+                    // Forbid creating children of resizable VMOs. This restriction may be lifted
+                    // in the future.
+                    if self.is_resizable() {
+                        break 'locked Err(Status::NOT_SUPPORTED);
+                    }
+                    range
+                } else {
+                    VmCowRange::new(0, u64::MAX)
+                };
+
+                // SAFETY: `token` witnesses `self`'s own VMO lock.
+                let cache_policy = unsafe { self.vmo.get_mapping_cache_policy_locked(token) };
+                // We know that we are not contiguous so we should not be uncached either.
+                if cache_policy != ARCH_MMU_FLAG_CACHED && !allow_uncached {
+                    break 'locked Err(Status::BAD_STATE);
+                }
+
+                // Once all fallible checks are performed, construct the VmObjectPaged.
+                // SAFETY: By `self.cow_pages`'s safety invariant, it is not hidden and is alive.
+                // `options` holds only the `REFERENCE`, `CAN_BLOCK_ON_PAGE_REQUESTS`, `SLICE`,
+                // `CONTIGUOUS` and `RESIZABLE` bits, each set only when `self`, which shares
+                // `self.cow_pages`, has the matching property. Below, before `vmo` is published or
+                // dropped, its cache policy is initialized, its parent and child-list links are
+                // set, and it is pushed onto the reference list of `self.cow_pages`'s paged
+                // backlink, which reaches it through that list.
+                let vmo = match unsafe { Self::new(options, &self.cow_pages, range) } {
+                    Ok(vmo) => vmo,
+                    Err(status) => {
+                        break 'locked Err(status);
+                    }
+                };
+
+                // SAFETY: `vmo.as_raw()` carries the write provenance of the whole new allocation,
+                // and `vmo` is at offset 0 of it. `vmo` is not yet published to any other thread,
+                // and no Rust borrow of its `cache_policy` exists. `cache_policy` came from
+                // `get_mapping_cache_policy_locked`, so it is within `ZX_CACHE_POLICY_MASK`, and it
+                // is `self`'s policy, which the shared `VmCowPages` memory allows.
+                unsafe {
+                    VmObject::init_cache_policy(vmo.as_raw().cast::<VmObject>(), cache_policy)
+                };
+                let first_child = {
+                    ksync::lock!(let mut child_guard = self.vmo.child_list_lock().lock());
+                    let token = child_guard.as_mut().token_mut();
+                    // SAFETY: `token` witnesses the singleton `VmObject::ChildListLock`, which
+                    // guards `vmo.parent`. `self` is a live `VmObjectPaged` that re-homes or drops
+                    // its children under that lock before it is freed.
+                    *unsafe { vmo.parent.get_mut(token) } = Some(self.non_null_exposed());
+                    // SAFETY: `token` witnesses the singleton `VmObject::ChildListLock`. `self` and
+                    // `vmo` are both `VmObjectPaged`, and `vmo` is distinct from `self` and in no
+                    // child list. `vmo`'s own `destroy` removes it from its parent, and `self`'s
+                    // `destroy` re-homes it under this lock, so it is unlinked from `self` before
+                    // either is freed.
+                    unsafe { self.vmo.add_child_locked(token, &vmo.vmo) }
+                };
+
+                // Also insert into the reference list. The reference should only be inserted in the
+                // list of the object that `self.cow_pages` has the backlink to, i.e. the notional
+                // "owner" of the VmCowPages. As a consequence of this, in the case of nested
+                // references, the reference relationship can look different from the parent->child
+                // relationship, which instead mirrors the child creation calls as specified by the
+                // user (this is true for all child types).
+                // SAFETY: `token` witnesses `self.cow_pages`'s lock, and nothing calls
+                // `RefPtr::from_ref` or `RefPtr::add_ref` on the result.
+                let paged_owner = unsafe { self.cow_pages.get_paged_backlink_locked(token) };
+                // The VmCowPages we point to should have a valid backlink, either to us or to our
+                // parent (if we are a reference).
+                let paged_owner = paged_owner
+                    .expect("live VmObjectPaged must have a paged backlink on its VmCowPages");
+                // If this object is not a reference, the `paged_owner` we computed should be the
+                // same as `self`.
+                debug_assert!(self.is_reference() || ptr::eq(paged_owner, self));
+                // SAFETY: `paged_owner` is the `Some(paged)` backlink of `self.cow_pages`, which by
+                // `VmCowPages::set_paged_backlink_locked`'s `# Safety` has
+                // `paged.cow_pages == self.cow_pages`. So `paged_owner` shares `self.cow_pages`,
+                // and `token` witnesses the lock guarding `paged_owner.reference_list`.
+                let list_ptr = unsafe { paged_owner.reference_list.as_ptr(token) }.cast_mut();
+                // SAFETY: `list_ptr` comes from `KCell::as_ptr`, so it is non-null, aligned, and
+                // carries write provenance to the live, initialized list in `paged_owner`. Nothing
+                // else borrows that list while `token`'s lock is held. `paged_owner` is a pinned
+                // heap object, so the list is pinned.
+                let list = unsafe { Pin::new_unchecked(&mut *list_ptr) };
+                // SAFETY: `vmo` is a new `VmObjectPaged` sharing `paged_owner`'s `VmCowPages` lock
+                // and in no reference list, and its own `destroy` removes it from the list it is in
+                // before it is freed. For `from_exposed_paged`, `vmo` is a new pinned heap object
+                // whose allocation provenance was exposed at construction, and its `destroy`
+                // removes it from the list under the shared `VmCowPages` lock before it is freed,
+                // so it stays live for as long as the list can dereference the returned pointer.
+                unsafe { list.push_back_raw(UnmanagedVmoPtr::from_exposed_paged(&vmo)) };
+
+                if copy_name {
+                    // SAFETY: `vmo` shares `self.cow_pages`, so `token` witnesses both `self`'s and
+                    // `vmo`'s own VMO locks.
+                    unsafe { vmo.vmo.copy_name_locked(&self.vmo, token) };
+                }
+                Ok((vmo, first_child))
+            }
+        };
+        let (vmo, first_child) = match result {
+            Ok(created) => created,
+            Err(status) => {
+                core::hint::cold_path();
+                return Err(status);
+            }
+        };
+
+        // Add to the global list now that fully initialized.
+        // SAFETY: `vmo` is in no global list, and only this function adds it to one. The local
+        // `RefPtr` keeps it alive, so its `destroy` cannot run before it is added. It is a fully
+        // initialized, pinned heap object that `destroy` removes from the list before it is freed.
+        unsafe { vmo.vmo.add_to_global_list() };
+
+        Ok((VmObjectPaged::into_vm_object(vmo), first_child))
     }
 
     /// This is a debug only state that is used to simplify assertions and validations around
@@ -3946,25 +4144,33 @@ impl VmObjectInterface for VmObjectPaged {
         size: u64,
         copy_name: bool,
     ) -> Result<RefPtr<VmObject>, Status> {
-        let mut status = 0;
-        // SAFETY: `self.as_raw()` returns a valid `VmObjectPaged` pointer and `status` is valid for
-        // writing.
-        let raw = unsafe {
-            bindings::cpp_vm_object_paged_create_child_slice(
-                self.as_raw(),
-                offset,
-                size,
-                copy_name,
-                &mut status,
-            )
-        };
-        Status::ok(status)?;
-        // SAFETY: On `ZX_OK`, `cpp_vm_object_paged_create_child_slice` exports a non-null,
-        // properly aligned pointer to the offset-0 `VmObject` base subobject of a live
-        // heap-allocated `VmObjectPaged` (whose enclosing provenance was exposed at construction)
-        // and transfers ownership of one reference count.
-        let slice = unsafe { VmObject::from_raw(raw) };
-        Ok(slice.expect("create_child_slice returned ZX_OK; must be non-null"))
+        ltracef!("vmo {:p} offset {:#x} size {:#x}\n", self, offset, size);
+
+        self.vmo.assert_canary();
+
+        // Offset must be page aligned.
+        if !::page::is_page_rounded(offset as usize) {
+            core::hint::cold_path();
+            return Err(Status::INVALID_ARGS);
+        }
+
+        // Make sure size is page aligned.
+        if !::page::is_page_rounded(size as usize) {
+            core::hint::cold_path();
+            return Err(Status::INVALID_ARGS);
+        }
+        if size > VmObject::MAX_SIZE {
+            core::hint::cold_path();
+            return Err(Status::OUT_OF_RANGE);
+        }
+
+        let mut options = Self::SLICE;
+        if self.is_contiguous() {
+            options |= Self::CONTIGUOUS;
+        }
+
+        self.create_child_reference_common(options, true, offset, size, copy_name)
+            .map(|(child, _)| child)
     }
 
     fn create_child_reference(
@@ -3974,28 +4180,46 @@ impl VmObjectInterface for VmObjectPaged {
         size: u64,
         copy_name: bool,
     ) -> Result<(RefPtr<VmObject>, bool), Status> {
-        let mut status = 0;
-        let mut first_child = false;
-        // SAFETY: `self.as_raw()` points to a live `VmObjectPaged`, and `first_child` and `status`
-        // are valid pointers to local stack memory for writing.
-        let raw = unsafe {
-            bindings::cpp_vm_object_paged_create_child_reference(
-                self.as_raw(),
-                resizable,
-                offset,
-                size,
-                copy_name,
-                &mut first_child,
-                &mut status,
-            )
-        };
-        Status::ok(status)?;
-        // SAFETY: On `ZX_OK`, `cpp_vm_object_paged_create_child_reference` exports a non-null,
-        // properly aligned pointer to the offset-0 `VmObject` base subobject of a live
-        // heap-allocated `VmObjectPaged` (whose enclosing provenance was exposed at construction)
-        // and transfers ownership of one reference count.
-        let child = unsafe { VmObject::from_raw(raw) };
-        Ok((child.expect("create_child_reference returned ZX_OK; must be non-null"), first_child))
+        ltracef!("vmo {:p} offset {:#x} size {:#x}\n", self, offset, size);
+
+        self.vmo.assert_canary();
+
+        // A reference spans the entirety of the parent. The specified range has no meaning,
+        // require it to be zero.
+        if offset != 0 || size != 0 {
+            core::hint::cold_path();
+            return Err(Status::INVALID_ARGS);
+        }
+
+        if self.is_slice() {
+            core::hint::cold_path();
+            return Err(Status::NOT_SUPPORTED);
+        }
+        assert!(self.cow_range.offset == 0);
+
+        // Not supported for contiguous VMOs. Can use slices instead as contiguous VMOs are
+        // non-resizable and support slices.
+        if self.is_contiguous() {
+            core::hint::cold_path();
+            return Err(Status::NOT_SUPPORTED);
+        }
+
+        if resizable == Resizability::Resizable {
+            // Cannot create a resizable reference from a non-resizable VMO.
+            if !self.is_resizable() {
+                core::hint::cold_path();
+                return Err(Status::NOT_SUPPORTED);
+            }
+        }
+
+        let mut options = 0;
+
+        // Reference inherits resizability from parent.
+        if self.is_resizable() {
+            options |= Self::RESIZABLE;
+        }
+
+        self.create_child_reference_common(options, false, 0, 0, copy_name)
     }
 
     fn child_type(&self) -> ChildType {
