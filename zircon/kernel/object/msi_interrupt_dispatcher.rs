@@ -11,9 +11,7 @@ use debug::ltracef;
 use fbl::RefPtr;
 use ksync::lock;
 use zx_status::Status;
-use zx_types::{
-    ZX_CACHE_POLICY_UNCACHED_DEVICE, ZX_MSI_MODE_MSI_X, zx_off_t, zx_paddr_t, zx_rights_t,
-};
+use zx_types::{ZX_CACHE_POLICY_UNCACHED_DEVICE, ZX_MSI_MODE_MSI_X, zx_paddr_t, zx_rights_t};
 
 use super::handle::KernelHandle;
 use super::interrupt_dispatcher::{InterruptDispatcher, InterruptKind};
@@ -144,12 +142,15 @@ unsafe impl Sync for MsiInterruptDispatcher {}
 
 impl Drop for MsiInterruptDispatcher {
     fn drop(&mut self) {
-        // Run derived MSI-X cleanup first (matching C++ `~MsixInterruptDispatcherImpl()` before
-        // `~MsiInterruptDispatcher()`) while `self.msi_id` is still reserved in `self.alloc`
+        // Run derived MSI-X cleanup first while `self.msi_id` is still reserved in `self.alloc`
         // and `self.mapping` is still alive.
         if let MsiVariant::Msix(msix) = &mut self.variant {
             msix.cleanup();
         }
+
+        // Destroy the kernel mapping after all MMIO accesses and barriers complete so its VA
+        // range, PTEs, and VMO reference are released before dropping `self.mapping`.
+        let _ = self.mapping.destroy();
 
         let st = self.alloc.release_id(self.msi_id);
         if let Err(st) = st {
@@ -212,6 +213,46 @@ impl MsiInterruptDispatcher {
         }
         let base_irq_id = alloc.block().base_irq_id;
 
+        let (access_start, access_end) = if is_msix {
+            // Most validation for MSI-X is done in the PCI driver since it can confirm that the
+            // Table Structure is appropriately large for the number of interrupts, and the
+            // allocation by now has already been made.
+            if !vmo_offset.is_multiple_of(align_of::<MsixTableEntry>()) {
+                return Err(Status::INVALID_ARGS);
+            }
+            let Some(start) = vmo_offset.checked_add(msix_table_offset(msi_id)) else {
+                return Err(Status::INVALID_ARGS);
+            };
+            let Some(end) = start.checked_add(size_of::<MsixTableEntry>()) else {
+                return Err(Status::INVALID_ARGS);
+            };
+            (start, end)
+        } else {
+            // MSI capabilities fit within a given device's configuration space which is either 256
+            // or 4096 bytes. But in most cases the VMO containing config space is going to be at
+            // least the size of a full PCI bus's worth of devices, and physical VMOs cannot be
+            // sliced into children. We can validate that the capability fits within the offset
+            // given and is properly aligned, but otherwise cannot rely on the VMO's size for
+            // validation.
+            if !vmo_offset.is_multiple_of(align_of::<MsiCapability>()) {
+                return Err(Status::INVALID_ARGS);
+            }
+            let Some(end) = vmo_offset.checked_add(size_of::<MsiCapability>()) else {
+                return Err(Status::INVALID_ARGS);
+            };
+            (vmo_offset, end)
+        };
+        if access_end as u64 > vmo_size {
+            return Err(Status::INVALID_ARGS);
+        }
+
+        // Physical VMO sizes are page-rounded, so `access_end <= vmo_size` guarantees
+        // `page::round_up(access_end)` does not wrap and stays within `vmo_size`. Map only the
+        // 1 or 2 pages covering `[access_start, access_end)`.
+        let map_vmo_offset = page::round_down(access_start);
+        let map_size = page::round_up(access_end) - map_vmo_offset;
+        let in_mapping_offset = access_start - map_vmo_offset;
+
         if let Err(status) = alloc.reserve_id(msi_id) {
             ltracef!("failed to reserve msi_id {}: {}\n", msi_id, status.into_raw());
             return Err(status);
@@ -221,22 +262,20 @@ impl MsiInterruptDispatcher {
             let _ = alloc_cleanup.release_id(msi_id);
         });
 
-        // To handle MSI masking we need to create a kernel mapping for the VMO handed
-        // to us, this will provide access to the register controlling the given MSI.
-        // The VMO must be a contiguous VMO with the cache policy already configured.
-        // Size checks will come into play when we know what type of capability we're
-        // working with.
+        // To handle MSI masking we need to create a kernel mapping for the page-aligned subrange
+        // of the VMO covering the capability or table entry for this vector. The VMO must be a
+        // physical VMO with the cache policy already configured.
         let vmar = VmAspace::kernel_aspace()
             .root_vmar()
             .expect("kernel aspace root VMAR must be initialized");
         let vector = base_irq_id + msi_id;
         let mapping_result = match vmar.create_vm_mapping_no_overwrite(
             0,
-            vmo_size as usize,
+            map_size,
             0,
             0,
             vmo.clone(),
-            0,
+            map_vmo_offset as u64,
             ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE,
         ) {
             Ok(res) => res,
@@ -246,18 +285,25 @@ impl MsiInterruptDispatcher {
             }
         };
         let mapping = mapping_result.mapping;
+        let mapping_cleanup = mapping.clone();
+        let mut mapping_defer = zr::defer(move || {
+            let _ = mapping_cleanup.destroy();
+        });
 
-        if let Err(status) = mapping.map_range(0, vmo_size as usize, true, false) {
-            ltracef!("Falled to MapRange for the mapping: {}\n", status.into_raw());
+        if let Err(status) = mapping.map_range(0, map_size, true, false) {
+            ltracef!("Failed to MapRange for the mapping: {}\n", status.into_raw());
             return Err(status);
         }
 
         ltracef!(
-            "Mapping mapped at {:#x}, size {:x}, vmo size {:x}, vmo_offset = {:#x}\n",
+            "Mapping mapped at {:#x}, size {:x}, vmo size {:x}, vmo_offset = {:#x}, \
+             map_vmo_offset = {:#x}, in_mapping_offset = {:#x}\n",
             mapping_result.base,
             mapping.size(),
             vmo_size,
-            vmo_offset
+            vmo_offset,
+            map_vmo_offset,
+            in_mapping_offset
         );
 
         // MSI lives inside a device's config space within an MSI Capability. MSI-X has a similar
@@ -266,62 +312,41 @@ impl MsiInterruptDispatcher {
         // bits are handled by this dispatcher. So in the event of MSI-X there is no capability id
         // to check, since we don't touch the capability at all at this level.
         let disp = if is_msix {
-            // Most validation for MSI-X is done in the PCI driver since it can confirm that the
-            // Table Structure is appropriately large for the number of interrupts, and the
-            // allocation by now has already been made.
-            if !vmo_offset.is_multiple_of(align_of::<MsixTableEntry>())
-                || vmo_offset
-                    .checked_add(msix_table_offset(msi_id + 1))
-                    .is_none_or(|add_result| add_result as u64 > vmo_size)
-            {
-                return Err(Status::INVALID_ARGS);
-            }
-
             InterruptDispatcher::create_raw(FLAGS, 0, || {
                 let variant = MsiVariant::Msix(MsixInterruptDispatcherImpl::new(
                     &alloc,
                     msi_id,
                     &mapping,
-                    vmo_offset as zx_off_t,
+                    in_mapping_offset,
                 ));
                 Self::new(alloc, mapping, msi_id, register_int_fn, variant)
             })
         } else {
-            // MSI capabilities fit within a given device's configuration space which is either 256
-            // or 4096 bytes. But in most cases the VMO containing config space is going to be at
-            // least the size of a full PCI bus's worth of devices, and physical VMOs cannot be
-            // sliced into children. We can validate that the capability fits within the offset
-            // given and is properly aligned, but otherwise cannot rely on the VMO's size for
-            // validation.
-            if !vmo_offset.is_multiple_of(align_of::<MsiCapability>())
-                || vmo_offset
-                    .checked_add(size_of::<MsiCapability>())
-                    .is_none_or(|add_result| add_result as u64 > vmo_size)
-            {
-                return Err(Status::INVALID_ARGS);
-            }
-
-            let cap =
-                with_exposed_provenance_mut::<MsiCapability>(mapping_result.base + vmo_offset);
-            // SAFETY: `mapping_result.base` is page-aligned and `vmo_offset` is aligned to
-            // `align_of::<MsiCapability>()`, so `cap` and its fields are properly aligned.
-            // `vmo_offset + size_of::<MsiCapability>() <= vmo_size` was verified above, `vmo` is
-            // physical (downcast via `as_physical()` above) so its size cannot change from
-            // `vmo_size`, and `mapping` covers all `vmo_size` bytes of `vmo`.
+            let cap = with_exposed_provenance_mut::<MsiCapability>(
+                mapping_result.base + in_mapping_offset,
+            );
+            // SAFETY: `mapping_result.base` is page-aligned and `in_mapping_offset` is aligned to
+            // `align_of::<MsiCapability>()` (`vmo_offset` is 4-byte aligned and `map_vmo_offset`
+            // is page-aligned), so `cap` and its fields are properly aligned.
+            // `in_mapping_offset + size_of::<MsiCapability>() <= map_size` and
+            // `map_vmo_offset + map_size <= vmo_size` were verified above, `vmo` is physical
+            // (downcast via `as_physical()` above) so its size cannot change, and `mapping` has
+            // `[0, map_size)` mapped via `map_range`.
             if unsafe { read_volatile(&raw const (*cap).id) } != MSI_CAPABILITY_ID {
                 return Err(Status::INVALID_ARGS);
             }
 
-            // SAFETY: As above, `cap` is aligned for `MsiCapability` (so `&raw const (*cap).control`
-            // is aligned for `u16`), `vmo_offset + size_of::<MsiCapability>() <= vmo_size`, `vmo`
-            // is physical so its size cannot change, and `mapping` covers all `vmo_size` bytes.
+            // SAFETY: As above, `cap` is aligned for `MsiCapability` (so
+            // `&raw const (*cap).control` is aligned for `u16`),
+            // `in_mapping_offset + size_of::<MsiCapability>() <= map_size`, `vmo` is physical so
+            // its size cannot change, and `mapping` has `[0, map_size)` mapped via `map_range`.
             let ctrl_val: u16 = unsafe { read_volatile(&raw const (*cap).control) };
             let has_pvm = (ctrl_val & MSI_PVM_SUPPORTED) != 0;
             let has_64bit = (ctrl_val & MSI_64BIT_SUPPORTED) != 0;
             InterruptDispatcher::create_raw(FLAGS, 0, || {
                 let variant = MsiVariant::Msi(MsiInterruptDispatcherImpl::new(
                     &mapping,
-                    vmo_offset as zx_off_t,
+                    in_mapping_offset,
                     has_pvm,
                     has_64bit,
                     register_int_fn,
@@ -334,8 +359,9 @@ impl MsiInterruptDispatcher {
             ltracef!("Failed to allocate MsiInterruptDispatcher\n");
             return Err(Status::NO_MEMORY);
         };
-        // If we allocated MsiInterruptDispatcher successfully then its dtor will release
-        // the id if necessary.
+        // If we allocated MsiInterruptDispatcher successfully then its Drop impl will destroy the
+        // mapping and release the id.
+        mapping_defer.cancel();
         cleanup.cancel();
 
         let InterruptKind::Msi(msi) = disp.state().kind() else {
@@ -454,7 +480,7 @@ struct MsiInterruptDispatcherImpl {
 impl MsiInterruptDispatcherImpl {
     fn new(
         mapping: &RefPtr<VmMapping>,
-        reg_offset: zx_off_t,
+        in_mapping_offset: usize,
         has_cap_pvm: bool,
         has_64bit: bool,
         register_int_fn: RegisterIntFn,
@@ -462,8 +488,11 @@ impl MsiInterruptDispatcherImpl {
         let has_platform_pvm = fn_addr_eq(register_int_fn, msi_register_handler as RegisterIntFn)
             && msi_supports_masking();
         let cap =
-            with_exposed_provenance_mut::<MsiCapability>(mapping.base().0 + reg_offset as usize);
-        // SAFETY: `cap` points to a mapped `MsiCapability` region (validated in `create`).
+            with_exposed_provenance_mut::<MsiCapability>(mapping.base().0 + in_mapping_offset);
+        // SAFETY: `mapping.base()` is page-aligned, `in_mapping_offset` is aligned to
+        // `align_of::<MsiCapability>()`, and `in_mapping_offset + size_of::<MsiCapability>() <=
+        // mapping.size()` with `[0, mapping.size())` mapped (validated in `create`), so `cap`
+        // points to a mapped `MsiCapability`.
         let mask_reg_ptr = unsafe {
             if has_64bit { &raw mut (*cap).mask_bits_64 } else { &raw mut (*cap).mask_bits_32 }
         };
@@ -484,7 +513,8 @@ impl MsiInterruptDispatcherImpl {
             let mask: u32 = 1 << msi_id;
             let mask_reg = self.mask_reg.as_ptr();
             // SAFETY: `mask_reg` is a valid mapped `MsiCapability` mask register pointer
-            // synchronized by `alloc.lock()` held via `_guard` above.
+            // (`MsiInterruptDispatcher::mapping` stays alive until `Drop`), synchronized by
+            // `alloc.lock()` held via `_guard` above.
             unsafe {
                 write_volatile(mask_reg, read_volatile(mask_reg) | mask);
             }
@@ -504,7 +534,8 @@ impl MsiInterruptDispatcherImpl {
             let mask: u32 = !(1 << msi_id);
             let mask_reg = self.mask_reg.as_ptr();
             // SAFETY: `mask_reg` is a valid mapped `MsiCapability` mask register pointer
-            // synchronized by `alloc.lock()` held via `_guard` above.
+            // (`MsiInterruptDispatcher::mapping` stays alive until `Drop`), synchronized by
+            // `alloc.lock()` held via `_guard` above.
             unsafe {
                 write_volatile(mask_reg, read_volatile(mask_reg) & mask);
             }
@@ -522,12 +553,11 @@ impl MsixInterruptDispatcherImpl {
         alloc: &MsiAllocation,
         msi_id: u32,
         mapping: &RefPtr<VmMapping>,
-        table_offset: zx_off_t,
+        in_mapping_offset: usize,
     ) -> Self {
-        let table_entries =
-            with_exposed_provenance_mut::<MsixTableEntry>(mapping.base().0 + table_offset as usize);
-        let entry = NonNull::new(table_entries.wrapping_add(msi_id as usize))
-            .expect("kernel VmMapping address must be non-null");
+        let entry_ptr =
+            with_exposed_provenance_mut::<MsixTableEntry>(mapping.base().0 + in_mapping_offset);
+        let entry = NonNull::new(entry_ptr).expect("kernel VmMapping address must be non-null");
         let this = Self { entry };
 
         // Disable the vector, set up the address and data registers, then re-enable
@@ -542,7 +572,10 @@ impl MsixInterruptDispatcherImpl {
         this.mask_interrupt();
         let tgt_addr = alloc.block().tgt_addr;
         let tgt_data = alloc.block().tgt_data;
-        // SAFETY: `this.entry` points to the mapped `msi_id` entry (validated in `create`).
+        // SAFETY: `mapping.base()` is page-aligned, `in_mapping_offset` is aligned to
+        // `align_of::<MsixTableEntry>()`, and `in_mapping_offset + size_of::<MsixTableEntry>() <=
+        // mapping.size()` with `[0, mapping.size())` mapped (validated in `create`), so
+        // `this.entry` points to the mapped `MsixTableEntry` for `msi_id`.
         unsafe {
             let entry = this.entry.as_ptr();
             write_volatile(&raw mut (*entry).msg_addr, (tgt_addr & u32::MAX as u64) as u32);
@@ -555,7 +588,9 @@ impl MsixInterruptDispatcherImpl {
 
     fn mask_interrupt(&self) {
         DISPATCHER_MSI_MASK_COUNT.add(1);
-        // SAFETY: `self.entry` points to the mapped `MsixTableEntry` for this vector.
+        // SAFETY: `self.entry` points to the mapped `MsixTableEntry` for this vector (validated in
+        // `create`), and `MsiInterruptDispatcher::mapping` stays alive until after `cleanup()` in
+        // `Drop`.
         unsafe {
             let reg_ptr = &raw mut (*self.entry.as_ptr()).vector_control;
             let mut reg = read_volatile(reg_ptr);
@@ -567,7 +602,9 @@ impl MsixInterruptDispatcherImpl {
 
     fn unmask_interrupt(&self) {
         DISPATCHER_MSI_UNMASK_COUNT.add(1);
-        // SAFETY: `self.entry` points to the mapped `MsixTableEntry` for this vector.
+        // SAFETY: `self.entry` points to the mapped `MsixTableEntry` for this vector (validated in
+        // `create`), and `MsiInterruptDispatcher::mapping` stays alive until after `cleanup()` in
+        // `Drop`.
         unsafe {
             let reg_ptr = &raw mut (*self.entry.as_ptr()).vector_control;
             let mut reg = read_volatile(reg_ptr);
@@ -582,7 +619,8 @@ impl MsixInterruptDispatcherImpl {
     fn cleanup(&mut self) {
         self.mask_interrupt();
         // SAFETY: `self.entry` points to the mapped `MsixTableEntry` while
-        // `MsiInterruptDispatcher::mapping` is still alive and `msi_id` is still reserved.
+        // `MsiInterruptDispatcher::mapping` is still alive (destroyed after `cleanup()` in `Drop`)
+        // and `msi_id` is still reserved.
         unsafe {
             let entry = self.entry.as_ptr();
             write_volatile(&raw mut (*entry).msg_addr, 0);
@@ -598,13 +636,14 @@ impl MsixInterruptDispatcherImpl {
 #[unittest::suite(name = "msi")]
 mod tests {
     use core::mem::size_of;
-    use core::ptr::{NonNull, read_volatile, with_exposed_provenance_mut, write_volatile};
+    use core::pin::Pin;
+    use core::ptr::{self, NonNull, read_volatile, with_exposed_provenance_mut, write_volatile};
     use core::sync::atomic::{AtomicU32, Ordering};
     use fbl::RefPtr;
     use kprint::kprint;
     use ksync::lock;
     use unittest::{
-        assert_eq, assert_err, assert_ok, assert_true, expect_eq, expect_ge, unwrap_ok,
+        assert_eq, assert_err, assert_ok, assert_true, expect_eq, expect_ge, unwrap_ok, unwrap_some,
     };
     use zx_status::Status;
     use zx_types::ZX_PORT_BIND_TO_INTERRUPT;
@@ -615,12 +654,14 @@ mod tests {
         InterruptHandler, MSI_64BIT_SUPPORTED, MSI_CAPABILITY_ID, MSI_PVM_SUPPORTED,
         MSIX_VECTOR_CONTROL_MASK_BIT, MsiAllocation, MsiBlock, MsiCapability,
         MsiInterruptDispatcher, MsixTableEntry, VmAspace, VmMapping, VmObject, ZX_MSI_MODE_MSI_X,
+        msix_table_offset,
     };
     use crate::kernel::types::PAddr;
     use crate::vm::arch_vm_aspace::{
         ARCH_MMU_FLAG_PERM_READ, ARCH_MMU_FLAG_PERM_WRITE, ARCH_MMU_FLAG_UNCACHED_DEVICE,
     };
     use crate::vm::pmm;
+    use crate::vm::vm_address_region::{VmAddressRegion, VmAspaceGuard, VmEnumerator};
     use crate::vm::vm_object_paged::VmObjectPaged;
     use crate::vm::vm_object_physical::VmObjectPhysical;
     use boot_options::BootOptions;
@@ -669,19 +710,79 @@ mod tests {
         MsiAllocation::create_with_fns(cnt, msi_allocate, msi_free, msi_is_supported_true)
     }
 
-    type ValidMsiVmo = (RefPtr<VmObject>, RefPtr<VmMapping>, NonNull<MsiCapability>);
+    struct OwnedMapping(RefPtr<VmMapping>);
 
-    // Helper function to create a valid vmo / mapping / capability tuple to cut down
-    // on the duplication within tests.
-    fn create_valid_msi_vmo() -> Result<ValidMsiVmo, Status> {
+    impl Drop for OwnedMapping {
+        fn drop(&mut self) {
+            let _ = self.0.destroy();
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    struct MappingSpan {
+        object_offset: u64,
+        size: usize,
+    }
+
+    struct VmoMappingCollector<'a> {
+        vmo: &'a RefPtr<VmObject>,
+        exclude: Option<*const VmMapping>,
+        count: usize,
+        spans: [Option<MappingSpan>; 8],
+    }
+
+    impl<'a> VmoMappingCollector<'a> {
+        fn collect(
+            vmo: &'a RefPtr<VmObject>,
+            exclude: Option<&OwnedMapping>,
+        ) -> Result<Self, Status> {
+            let mut collector = Self {
+                vmo,
+                exclude: exclude.map(|m| RefPtr::as_ptr(&m.0)),
+                count: 0,
+                spans: [None; 8],
+            };
+            let root_vmar = VmAspace::kernel_aspace().root_vmar().ok_or(Status::INTERNAL)?;
+            root_vmar.enumerate_children(&mut collector)?;
+            Ok(collector)
+        }
+    }
+
+    impl VmEnumerator for VmoMappingCollector<'_> {
+        fn on_vm_mapping(
+            &mut self,
+            map: &VmMapping,
+            _vmar: &VmAddressRegion,
+            _depth: u32,
+            guard: Pin<&mut VmAspaceGuard<'_>>,
+        ) -> Status {
+            if self.exclude.is_some_and(|ex| ptr::eq(map as *const VmMapping, ex)) {
+                return Status::NEXT;
+            }
+            if RefPtr::ptr_eq(map.live_object_locked(guard.token()), self.vmo) {
+                if self.count < self.spans.len() {
+                    self.spans[self.count] =
+                        Some(MappingSpan { object_offset: map.object_offset(), size: map.size() });
+                }
+                self.count += 1;
+            }
+            Status::NEXT
+        }
+    }
+
+    fn create_test_phys_vmo(
+        vmo_size: usize,
+    ) -> Result<(RefPtr<VmObject>, OwnedMapping, usize), Status> {
         let boot_options::AutoOr::Some(reserve) = &BootOptions::get().test_ram_reserve else {
             return Err(Status::NOT_SUPPORTED);
         };
         let boot_options::AutoOr::Some(paddr) = reserve.paddr else {
             return Err(Status::NOT_SUPPORTED);
         };
+        if reserve.size < vmo_size as u64 {
+            return Err(Status::NOT_SUPPORTED);
+        }
 
-        let vmo_size = page::SIZE;
         let vmo = VmObjectPhysical::create(PAddr(paddr as usize), vmo_size)?;
         let vmo = VmObjectPhysical::into_vm_object(vmo);
         // SAFETY: `vmo` has no mappings yet.
@@ -701,20 +802,28 @@ mod tests {
                 /*vmo_offset=*/ 0,
                 ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE,
             )?;
+        let mapping = OwnedMapping(mapping_result.mapping);
 
         // Prepopulate the mapping so no page faults are needed in kernel mode.
-        mapping_result
-            .mapping
-            .map_range(/*offset=*/ 0, vmo_size, /*commit=*/ true, false)?;
+        mapping.0.map_range(/*offset=*/ 0, vmo_size, /*commit=*/ true, false)?;
 
-        let cap = NonNull::new(with_exposed_provenance_mut::<MsiCapability>(mapping_result.base))
+        Ok((vmo, mapping, mapping_result.base))
+    }
+
+    type ValidMsiVmo = (RefPtr<VmObject>, OwnedMapping, NonNull<MsiCapability>);
+
+    // Helper function to create a valid vmo / mapping / capability tuple to cut down
+    // on the duplication within tests.
+    fn create_valid_msi_vmo() -> Result<ValidMsiVmo, Status> {
+        let (vmo, mapping, base) = create_test_phys_vmo(page::SIZE)?;
+        let cap = NonNull::new(with_exposed_provenance_mut::<MsiCapability>(base))
             .ok_or(Status::INTERNAL)?;
         // SAFETY: `cap` points to a mapped `page::SIZE` region that fits `MsiCapability`.
         unsafe {
             write_volatile(&raw mut (*cap.as_ptr()).id, MSI_CAPABILITY_ID);
         }
 
-        Ok((vmo, mapping_result.mapping, cap))
+        Ok((vmo, mapping, cap))
     }
 
     /// Test that create() and get_info() operate properly
@@ -1336,6 +1445,374 @@ mod tests {
             write_mask_bits(0u32);
             assert_ok!(disp.destroy());
             expect_eq!(read_mask_bits() & 1u32, 1u32);
+        }
+    }
+
+    /// Test that MSI and MSI-X dispatchers destroy their kernel mappings on drop and error paths.
+    #[test]
+    fn interrupt_mapping_lifecycle_test() {
+        let alloc = unwrap_ok!(create_allocation(MSI_ALLOCATION_COUNT_MAX));
+        let vmo_res = create_valid_msi_vmo();
+        if vmo_res.as_ref().is_err_and(|&st| st == Status::NOT_SUPPORTED) {
+            kprint!("reserved region not available, skipping test");
+            return true;
+        }
+        let (vmo, test_mapping, cap) = unwrap_ok!(vmo_res);
+        let cap_ptr = cap.as_ptr();
+
+        let baseline_mappings = vmo.num_mappings();
+        assert_eq!(baseline_mappings, 1u32);
+        assert_eq!(unwrap_ok!(VmoMappingCollector::collect(&vmo, None)).count, 1usize);
+        assert_eq!(
+            unwrap_ok!(VmoMappingCollector::collect(&vmo, Some(&test_mapping))).count,
+            0usize
+        );
+
+        // Repeated MSI create/drop cycles must return mappings to baseline.
+        // SAFETY: `cap_ptr` points to the mapped `page::SIZE` region kept live by `test_mapping`.
+        unsafe {
+            write_volatile(&raw mut (*cap_ptr).id, MSI_CAPABILITY_ID);
+            write_volatile(&raw mut (*cap_ptr).control, MSI_PVM_SUPPORTED);
+        }
+        for _ in 0..4 {
+            let (handle, _rights) = unwrap_ok!(MsiInterruptDispatcher::create(
+                alloc.clone(),
+                /*msi_id=*/ 0,
+                &vmo,
+                /*vmo_offset=*/ 0,
+                /*options=*/ 0,
+                Some(register_fn),
+            ));
+            assert_eq!(vmo.num_mappings(), baseline_mappings + 1);
+            assert_eq!(unwrap_ok!(VmoMappingCollector::collect(&vmo, None)).count, 2usize);
+            drop(handle);
+            assert_eq!(vmo.num_mappings(), baseline_mappings);
+            assert_eq!(unwrap_ok!(VmoMappingCollector::collect(&vmo, None)).count, 1usize);
+        }
+
+        // Repeated MSI-X create/drop cycles must return mappings to baseline.
+        for _ in 0..4 {
+            let (handle, _rights) = unwrap_ok!(MsiInterruptDispatcher::create(
+                alloc.clone(),
+                /*msi_id=*/ 0,
+                &vmo,
+                /*vmo_offset=*/ 0,
+                ZX_MSI_MODE_MSI_X,
+                Some(register_fn),
+            ));
+            assert_eq!(vmo.num_mappings(), baseline_mappings + 1);
+            assert_eq!(unwrap_ok!(VmoMappingCollector::collect(&vmo, None)).count, 2usize);
+            drop(handle);
+            assert_eq!(vmo.num_mappings(), baseline_mappings);
+            assert_eq!(unwrap_ok!(VmoMappingCollector::collect(&vmo, None)).count, 1usize);
+        }
+
+        // Post-mapping error (invalid MSI capability ID) must destroy the temporary kernel mapping
+        // and release `msi_id`.
+        // SAFETY: `cap_ptr` points to the mapped `page::SIZE` region kept live by `test_mapping`.
+        unsafe {
+            write_volatile(&raw mut (*cap_ptr).id, MSI_CAPABILITY_ID ^ 0xff);
+        }
+        assert_err!(
+            MsiInterruptDispatcher::create(
+                alloc.clone(),
+                /*msi_id=*/ 0,
+                &vmo,
+                /*vmo_offset=*/ 0,
+                /*options=*/ 0,
+                Some(register_fn),
+            ),
+            Status::INVALID_ARGS
+        );
+        assert_eq!(vmo.num_mappings(), baseline_mappings);
+        assert_eq!(unwrap_ok!(VmoMappingCollector::collect(&vmo, None)).count, 1usize);
+
+        // Pre-mapping alignment and bounds rejections must not leak mappings or reserve `msi_id`.
+        assert_err!(
+            MsiInterruptDispatcher::create(
+                alloc.clone(),
+                /*msi_id=*/ 0,
+                &vmo,
+                /*vmo_offset=*/ 1,
+                /*options=*/ 0,
+                Some(register_fn),
+            ),
+            Status::INVALID_ARGS
+        );
+        assert_err!(
+            MsiInterruptDispatcher::create(
+                alloc.clone(),
+                /*msi_id=*/ 0,
+                &vmo,
+                /*vmo_offset=*/ page::SIZE - size_of::<MsiCapability>() + 4,
+                /*options=*/ 0,
+                Some(register_fn),
+            ),
+            Status::INVALID_ARGS
+        );
+        assert_err!(
+            MsiInterruptDispatcher::create(
+                alloc.clone(),
+                /*msi_id=*/ 0,
+                &vmo,
+                /*vmo_offset=*/ page::SIZE - size_of::<MsixTableEntry>() + 4,
+                ZX_MSI_MODE_MSI_X,
+                Some(register_fn),
+            ),
+            Status::INVALID_ARGS
+        );
+        assert_eq!(vmo.num_mappings(), baseline_mappings);
+        assert_eq!(unwrap_ok!(VmoMappingCollector::collect(&vmo, None)).count, 1usize);
+
+        // Confirm `msi_id = 0` was released by creating and dropping an MSI-X dispatcher.
+        let (handle, _rights) = unwrap_ok!(MsiInterruptDispatcher::create(
+            alloc,
+            /*msi_id=*/ 0,
+            &vmo,
+            /*vmo_offset=*/ 0,
+            ZX_MSI_MODE_MSI_X,
+            Some(register_fn),
+        ));
+        drop(handle);
+        assert_eq!(vmo.num_mappings(), baseline_mappings);
+
+        // Dropping the test helper mapping removes the final kernel mapping for `vmo`.
+        drop(test_mapping);
+        assert_eq!(vmo.num_mappings(), 0u32);
+        assert_eq!(unwrap_ok!(VmoMappingCollector::collect(&vmo, None)).count, 0usize);
+    }
+
+    /// Test that multi-page physical VMOs map only the 1 or 2 pages covering the accessed struct.
+    #[test]
+    fn interrupt_bounded_mapping_test() {
+        let alloc = unwrap_ok!(create_allocation(MSI_ALLOCATION_COUNT_MAX));
+        let vmo_size = 3 * page::SIZE;
+        let vmo_res = create_test_phys_vmo(vmo_size);
+        if vmo_res.as_ref().is_err_and(|&st| st == Status::NOT_SUPPORTED) {
+            kprint!("reserved region not available, skipping test");
+            return true;
+        }
+        let (vmo, test_mapping, base) = unwrap_ok!(vmo_res);
+        let mask_bit = 1u32 << MSIX_VECTOR_CONTROL_MASK_BIT;
+
+        // 1. Page-contained MSI capability on page 1 -> maps exactly 1 page at `page::SIZE`.
+        {
+            let msi_id = 3u32;
+            let vmo_offset = page::SIZE + 0x100;
+            let cap = with_exposed_provenance_mut::<MsiCapability>(base + vmo_offset);
+            // SAFETY: `vmo_offset + size_of::<MsiCapability>() <= vmo_size` in the R/W region
+            // kept live by `test_mapping`, and `vmo_offset` is 4-byte aligned.
+            unsafe {
+                write_volatile(&raw mut (*cap).id, MSI_CAPABILITY_ID);
+                write_volatile(&raw mut (*cap).control, MSI_PVM_SUPPORTED | MSI_64BIT_SUPPORTED);
+                write_volatile(&raw mut (*cap).mask_bits_32, 0xaaaa_5555);
+                write_volatile(&raw mut (*cap).mask_bits_64, u32::MAX);
+            }
+
+            let (handle, _rights) = unwrap_ok!(MsiInterruptDispatcher::create(
+                alloc.clone(),
+                msi_id,
+                &vmo,
+                vmo_offset,
+                /*options=*/ 0,
+                Some(register_fn),
+            ));
+            let collector = unwrap_ok!(VmoMappingCollector::collect(&vmo, Some(&test_mapping)));
+            assert_eq!(collector.count, 1usize);
+            let span = unwrap_some!(collector.spans[0]);
+            assert_eq!(span.object_offset, page::SIZE as u64);
+            assert_eq!(span.size, page::SIZE);
+
+            // SAFETY: `cap` points to the mapped `MsiCapability` kept live by `test_mapping`.
+            let (val_32, val_64) = unsafe {
+                (
+                    read_volatile(&raw const (*cap).mask_bits_32),
+                    read_volatile(&raw const (*cap).mask_bits_64),
+                )
+            };
+            expect_eq!(val_32, 0xaaaa_5555u32);
+            expect_eq!(val_64, !(1u32 << msi_id));
+
+            assert_ok!(handle.dispatcher().destroy());
+            // SAFETY: `cap` points to the mapped `MsiCapability` kept live by `test_mapping`.
+            expect_eq!(unsafe { read_volatile(&raw const (*cap).mask_bits_64) }, u32::MAX);
+            drop(handle);
+            assert_eq!(vmo.num_mappings(), 1u32);
+        }
+
+        // 2. Page-boundary-straddling MSI capability across page 0 -> page 1 (`id`/`control` on
+        // page 0, `mask_bits_32`/`mask_bits_64` on page 1) -> maps exactly 2 pages at offset 0.
+        {
+            let msi_id = 2u32;
+            let vmo_offset = page::SIZE - 12;
+            let cap = with_exposed_provenance_mut::<MsiCapability>(base + vmo_offset);
+            // SAFETY: `vmo_offset + size_of::<MsiCapability>() <= vmo_size` in the R/W region
+            // kept live by `test_mapping`, and `vmo_offset` is 4-byte aligned.
+            unsafe {
+                write_volatile(&raw mut (*cap).id, MSI_CAPABILITY_ID);
+                write_volatile(&raw mut (*cap).control, MSI_PVM_SUPPORTED | MSI_64BIT_SUPPORTED);
+                write_volatile(&raw mut (*cap).mask_bits_32, 0x5555_aaaa);
+                write_volatile(&raw mut (*cap).mask_bits_64, u32::MAX);
+            }
+
+            let (handle, _rights) = unwrap_ok!(MsiInterruptDispatcher::create(
+                alloc.clone(),
+                msi_id,
+                &vmo,
+                vmo_offset,
+                /*options=*/ 0,
+                Some(register_fn),
+            ));
+            let collector = unwrap_ok!(VmoMappingCollector::collect(&vmo, Some(&test_mapping)));
+            assert_eq!(collector.count, 1usize);
+            let span = unwrap_some!(collector.spans[0]);
+            assert_eq!(span.object_offset, 0u64);
+            assert_eq!(span.size, 2 * page::SIZE);
+
+            // SAFETY: `cap` points to the mapped `MsiCapability` kept live by `test_mapping`.
+            let (val_32, val_64) = unsafe {
+                (
+                    read_volatile(&raw const (*cap).mask_bits_32),
+                    read_volatile(&raw const (*cap).mask_bits_64),
+                )
+            };
+            expect_eq!(val_32, 0x5555_aaaau32);
+            expect_eq!(val_64, !(1u32 << msi_id));
+
+            assert_ok!(handle.dispatcher().destroy());
+            // SAFETY: `cap` points to the mapped `MsiCapability` kept live by `test_mapping`.
+            expect_eq!(unsafe { read_volatile(&raw const (*cap).mask_bits_64) }, u32::MAX);
+            drop(handle);
+            assert_eq!(vmo.num_mappings(), 1u32);
+        }
+
+        // 3. Page-contained MSI-X table entry on page 2 with non-zero `msi_id` -> maps exactly 1
+        // page at `2 * page::SIZE`.
+        {
+            let msi_id = 3u32;
+            let vmo_offset = 2 * page::SIZE + 0x40;
+            let entry0 = with_exposed_provenance_mut::<MsixTableEntry>(base + vmo_offset);
+            let entry = with_exposed_provenance_mut::<MsixTableEntry>(
+                base + vmo_offset + msix_table_offset(msi_id),
+            );
+            // SAFETY: Both `entry0` and `entry` lie within the R/W `vmo_size` region kept live by
+            // `test_mapping` and are 4-byte aligned.
+            unsafe {
+                write_volatile(&raw mut (*entry0).msg_addr, 0);
+                write_volatile(&raw mut (*entry).msg_addr, 0);
+                write_volatile(&raw mut (*entry).msg_upper_addr, 0);
+                write_volatile(&raw mut (*entry).msg_data, 0);
+                write_volatile(&raw mut (*entry).vector_control, mask_bit);
+            }
+
+            let (handle, _rights) = unwrap_ok!(MsiInterruptDispatcher::create(
+                alloc.clone(),
+                msi_id,
+                &vmo,
+                vmo_offset,
+                ZX_MSI_MODE_MSI_X,
+                Some(register_fn),
+            ));
+            let collector = unwrap_ok!(VmoMappingCollector::collect(&vmo, Some(&test_mapping)));
+            assert_eq!(collector.count, 1usize);
+            let span = unwrap_some!(collector.spans[0]);
+            assert_eq!(span.object_offset, (2 * page::SIZE) as u64);
+            assert_eq!(span.size, page::SIZE);
+
+            // SAFETY: `entry0` and `entry` point to the mapped region kept live by `test_mapping`.
+            let (entry0_addr, msg_addr, msg_upper_addr, msg_data, vector_control) = unsafe {
+                (
+                    read_volatile(&raw const (*entry0).msg_addr),
+                    read_volatile(&raw const (*entry).msg_addr),
+                    read_volatile(&raw const (*entry).msg_upper_addr),
+                    read_volatile(&raw const (*entry).msg_data),
+                    read_volatile(&raw const (*entry).vector_control),
+                )
+            };
+            expect_eq!(entry0_addr, 0u32);
+            expect_eq!(msg_addr, 0x4321u32);
+            expect_eq!(msg_upper_addr, 0u32);
+            expect_eq!(msg_data, alloc.block().tgt_data + msi_id);
+            expect_eq!(vector_control & mask_bit, 0u32);
+
+            drop(handle);
+            // SAFETY: `entry` points to the mapped region kept live by `test_mapping`.
+            let (msg_addr, msg_upper_addr, msg_data, vector_control) = unsafe {
+                (
+                    read_volatile(&raw const (*entry).msg_addr),
+                    read_volatile(&raw const (*entry).msg_upper_addr),
+                    read_volatile(&raw const (*entry).msg_data),
+                    read_volatile(&raw const (*entry).vector_control),
+                )
+            };
+            expect_eq!(msg_addr, 0u32);
+            expect_eq!(msg_upper_addr, 0u32);
+            expect_eq!(msg_data, 0u32);
+            expect_eq!(vector_control & mask_bit, mask_bit);
+            assert_eq!(vmo.num_mappings(), 1u32);
+        }
+
+        // 4. Page-boundary-straddling MSI-X table entry across page 1 -> page 2 (`msg_addr` and
+        // `msg_upper_addr` on page 1, `msg_data` and `vector_control` on page 2) -> maps exactly 2
+        // pages at `page::SIZE`.
+        {
+            let msi_id = 2u32;
+            let entry_offset = 2 * page::SIZE - 8;
+            let vmo_offset = entry_offset - msix_table_offset(msi_id);
+            let entry = with_exposed_provenance_mut::<MsixTableEntry>(base + entry_offset);
+            // SAFETY: `entry_offset + size_of::<MsixTableEntry>() <= vmo_size` in the R/W region
+            // kept live by `test_mapping`, and `entry_offset` is 4-byte aligned.
+            unsafe {
+                write_volatile(&raw mut (*entry).msg_addr, 0);
+                write_volatile(&raw mut (*entry).msg_upper_addr, 0);
+                write_volatile(&raw mut (*entry).msg_data, 0);
+                write_volatile(&raw mut (*entry).vector_control, mask_bit);
+            }
+
+            let expected_data = alloc.block().tgt_data + msi_id;
+            let (handle, _rights) = unwrap_ok!(MsiInterruptDispatcher::create(
+                alloc,
+                msi_id,
+                &vmo,
+                vmo_offset,
+                ZX_MSI_MODE_MSI_X,
+                Some(register_fn),
+            ));
+            let collector = unwrap_ok!(VmoMappingCollector::collect(&vmo, Some(&test_mapping)));
+            assert_eq!(collector.count, 1usize);
+            let span = unwrap_some!(collector.spans[0]);
+            assert_eq!(span.object_offset, page::SIZE as u64);
+            assert_eq!(span.size, 2 * page::SIZE);
+
+            // SAFETY: `entry` points to the mapped region kept live by `test_mapping`.
+            let (msg_addr, msg_upper_addr, msg_data, vector_control) = unsafe {
+                (
+                    read_volatile(&raw const (*entry).msg_addr),
+                    read_volatile(&raw const (*entry).msg_upper_addr),
+                    read_volatile(&raw const (*entry).msg_data),
+                    read_volatile(&raw const (*entry).vector_control),
+                )
+            };
+            expect_eq!(msg_addr, 0x4321u32);
+            expect_eq!(msg_upper_addr, 0u32);
+            expect_eq!(msg_data, expected_data);
+            expect_eq!(vector_control & mask_bit, 0u32);
+
+            drop(handle);
+            // SAFETY: `entry` points to the mapped region kept live by `test_mapping`.
+            let (msg_addr, msg_upper_addr, msg_data, vector_control) = unsafe {
+                (
+                    read_volatile(&raw const (*entry).msg_addr),
+                    read_volatile(&raw const (*entry).msg_upper_addr),
+                    read_volatile(&raw const (*entry).msg_data),
+                    read_volatile(&raw const (*entry).vector_control),
+                )
+            };
+            expect_eq!(msg_addr, 0u32);
+            expect_eq!(msg_upper_addr, 0u32);
+            expect_eq!(msg_data, 0u32);
+            expect_eq!(vector_control & mask_bit, mask_bit);
+            assert_eq!(vmo.num_mappings(), 1u32);
         }
     }
 }
