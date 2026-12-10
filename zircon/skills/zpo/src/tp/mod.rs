@@ -12,6 +12,8 @@
 //! message is capped at 64 MiB.
 
 pub mod client;
+#[cfg(test)]
+pub(crate) mod fake_tp;
 pub mod queries;
 pub mod session;
 

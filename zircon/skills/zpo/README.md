@@ -469,5 +469,28 @@ each capture once into a warm `server unix` session and runs every query with
 proves too limited, `tp/client.rs` is the one place to switch to the shell's
 `server stdio` RPC.
 
+A warm session is a background process that holds the whole capture in memory
+and exits after 30 idle minutes. The UI server stops the ones it started when
+it is stopped in one of these ways:
+
+*   `zpo ui stop`, `zpo ui restart`, a `zpo ui start` that replaces it, or
+    `kill` (SIGTERM);
+*   the red X in the page;
+*   Ctrl-C on a `--foreground` server (SIGINT; a second Ctrl-C ends it at
+    once, without the cleanup);
+*   its terminal closing (SIGHUP). A server started under `nohup`, or as a
+    shell's background job, ignores the hang-up or the Ctrl-C as before and
+    keeps running.
+
+From the moment it is asked to stop, the server starts no new job (the request
+is answered with HTTP 503 and the reason) and loads no further capture; the
+jobs that are running are cancelled.
+
+It leaves alone a session that another zpo process started, even if it used
+it. Sessions are left behind, until their idle timeout, when the server is
+killed (SIGKILL, also by `zpo ui stop` when the server does not exit within
+15 s) or crashes, and when a capture is still loading 3 s after the server's
+jobs have stopped: a load cannot be interrupted.
+
 The screenshots in `docs/` show the real UI, rendered by headless Chrome at 2×
 scale, on example sessions with a generic device and agent.

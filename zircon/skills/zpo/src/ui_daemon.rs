@@ -418,8 +418,8 @@ pub enum Stopped {
     OtherBuild(ServerState, PathBuf),
     /// Stopped by SIGTERM.
     Terminated(ServerState),
-    /// Still running `wait` after SIGTERM, so killed.
-    Killed(ServerState),
+    /// Still running this long after SIGTERM, so killed.
+    Killed(ServerState, Duration),
 }
 
 impl Stopped {
@@ -427,7 +427,7 @@ impl Stopped {
     /// when none was (no server, a stale record, or another build's).
     pub fn server(&self) -> Option<&ServerState> {
         match self {
-            Stopped::Terminated(s) | Stopped::Killed(s) => Some(s),
+            Stopped::Terminated(s) | Stopped::Killed(s, _) => Some(s),
             Stopped::NotRunning | Stopped::NotZpo(_) | Stopped::OtherBuild(..) => None,
         }
     }
@@ -454,7 +454,7 @@ pub fn stop_server(dir: &Path, probe: &dyn Probe, wait: Duration) -> Stopped {
     while probe.alive(s.pid) {
         if t0.elapsed() >= wait {
             probe.signal("KILL", s.pid);
-            return Stopped::Killed(s);
+            return Stopped::Killed(s, wait);
         }
         std::thread::sleep(POLL);
     }
@@ -590,10 +590,13 @@ pub fn stopped_message(stopped: &Stopped) -> String {
         Stopped::Terminated(s) => {
             format!("Stopped the zpo UI server (pid {}, port {}).", s.pid, s.port)
         }
-        Stopped::Killed(s) => format!(
-            "The zpo UI server (pid {}, port {}) did not stop within 5 s of SIGTERM, so it was \
-             killed.",
-            s.pid, s.port
+        Stopped::Killed(s, wait) => format!(
+            "The zpo UI server (pid {}, port {}) did not stop within {} s of SIGTERM, so it was \
+             killed. Trace processors it started may still be running; they exit once idle for {}.",
+            s.pid,
+            s.port,
+            wait.as_secs_f64(),
+            crate::tp::session::IDLE_TIMEOUT
         ),
         Stopped::NotZpo(s) => format!(
             "The recorded zpo UI server (pid {}, port {}) no longer answers, and the pid may \
@@ -682,7 +685,14 @@ mod tests {
         let t = Stopped::Terminated(state(7));
         assert_eq!(stopped_message(&t), "Stopped the zpo UI server (pid 7, port 8765).");
         assert_eq!(restart_preamble(&t), stopped_message(&t));
-        assert!(stopped_message(&Stopped::Killed(state(7))).contains("so it was killed"));
+        // The wait it names is the one that was used.
+        let killed = stopped_message(&Stopped::Killed(state(7), Duration::from_secs(15)));
+        assert!(
+            killed.contains("did not stop within 15 s of SIGTERM, so it was killed"),
+            "{killed}"
+        );
+        let killed = stopped_message(&Stopped::Killed(state(7), Duration::from_millis(200)));
+        assert!(killed.contains("within 0.2 s of SIGTERM"), "{killed}");
         assert_eq!(
             already_running(&state(7)),
             "A zpo UI server is already running on this machine (pid 7, port 8765, started \
@@ -902,7 +912,7 @@ mod tests {
         let f = Fake::new(&[7], &[8765], "none");
         assert_eq!(
             stop_server(d.path(), &f, Duration::from_millis(200)),
-            Stopped::Killed(s.clone())
+            Stopped::Killed(s.clone(), Duration::from_millis(200))
         );
         assert_eq!(*f.signals.borrow(), vec!["TERM 7", "KILL 7"]);
         // A recorded pid that no longer answers as zpo is not signalled.

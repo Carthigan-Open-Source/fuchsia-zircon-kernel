@@ -30,8 +30,8 @@ use zpo::{
 };
 
 /// How long `zpo ui stop` waits after SIGTERM before SIGKILL: long enough
-/// for the server to answer the requests it is answering.
-const UI_STOP_WAIT: Duration = Duration::from_secs(5);
+/// for the server to stop its jobs and the trace processors it started.
+const UI_STOP_WAIT: Duration = zpo::server::SIGNAL_EXIT_MAX;
 /// How long `zpo ui start` waits for the new server to answer: starting
 /// reads the checkout and the agent backend.
 const UI_START_WAIT: Duration = Duration::from_secs(30);
@@ -334,8 +334,8 @@ impl UiServeArgs {
     }
 }
 
-/// Stops the recorded server. 5 s after SIGTERM is long enough for it to
-/// answer what it is answering.
+/// Stops the recorded server, which stops its jobs and the trace processors
+/// it started when it gets SIGTERM (see [`UI_STOP_WAIT`]).
 fn ui_stop() -> anyhow::Result<ui_daemon::Stopped> {
     Ok(ui_daemon::stop_server(&ui_daemon::state_dir()?, &ui_daemon::SystemProbe, UI_STOP_WAIT))
 }

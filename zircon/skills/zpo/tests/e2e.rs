@@ -16,6 +16,7 @@ mod fxt_writer;
 use fxt_writer::{BLOCKED, IDLE, Writer};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 use zpo::attribution::Bucket;
 use zpo::proc::HostRunner;
 use zpo::tp::queries;
@@ -267,9 +268,20 @@ fn warm_sessions_start_and_stop() {
     let e = env(100_000);
     let name = e.sessions.ensure(&e.trace, &|_| {}).unwrap();
     assert!(e.sessions.alive(&name));
+    // The real trace processor reports a session it started with exit code
+    // 0, which is how a session counts as this process's own to stop.
+    assert_eq!(e.sessions.started(), std::slice::from_ref(&name));
     assert_eq!(e.sessions.ensure(&e.trace, &|_| {}).unwrap(), name);
+    assert_eq!(e.sessions.started(), std::slice::from_ref(&name));
+    // Another process that finds the session alive did not start it.
+    let other = Sessions::new(Arc::new(HostRunner), e.sessions.tp_bin().to_path_buf());
+    assert_eq!(other.ensure(&e.trace, &|_| {}).unwrap(), name);
+    assert!(other.started().is_empty());
+    other.stop_started(Duration::from_secs(5), Duration::from_secs(5));
+    assert!(e.sessions.alive(&name));
     e.sessions.kill(&name);
     assert!(!e.sessions.alive(&name));
+    assert!(e.sessions.started().is_empty());
 }
 
 #[test]

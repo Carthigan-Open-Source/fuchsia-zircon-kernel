@@ -35,6 +35,7 @@ _LIB_SRCS = [
     "src/tasks.rs",
     "src/topology.rs",
     "src/tp/client.rs",
+    "src/tp/fake_tp.rs",
     "src/tp/mod.rs",
     "src/tp/queries.rs",
     "src/tp/session.rs",
@@ -53,6 +54,7 @@ _LIB_DEPS = [
     "//third_party/rust_crates/vendor:serde",
     "//third_party/rust_crates/vendor:serde_json",
     "//third_party/rust_crates/vendor:sha2",
+    "//third_party/rust_crates/vendor:signal-hook",
     "//third_party/rust_crates/vendor:tempfile",
 ]
 

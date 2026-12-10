@@ -20,6 +20,8 @@ use anyhow::{Context as _, bail};
 use indexmap::IndexMap;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
+use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
+use signal_hook::iterator::Signals;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
@@ -221,8 +223,11 @@ pub struct State {
     pub agent: Option<Agent>,
     jobs: Mutex<IndexMap<String, Arc<Job>>>,
     models_cache: Mutex<Option<(Instant, Value)>>,
-    /// Set by `POST /api/shutdown`; [`serve`] then exits.
-    stop: AtomicBool,
+    /// Why the server was asked to stop; [`serve`] then exits.
+    stop: std::sync::OnceLock<StopReason>,
+    /// When the first of [`STOP_SIGNALS`] arrived: its sender waits
+    /// [`SIGNAL_EXIT_MAX`] from then, whatever asked the server to stop.
+    signalled: std::sync::OnceLock<Instant>,
     /// Requests being answered, so a shutdown can let them finish.
     inflight: AtomicUsize,
     /// This machine's name as links use it (set by [`serve`]), for the page's
@@ -256,6 +261,91 @@ const KEEP_FINISHED_JOBS: usize = 50;
 /// answers 409: a capture stops within a few seconds of a cancel.
 const STOP_WAIT: Duration = Duration::from_secs(30);
 
+/// How long a server stopped by a signal waits for its cancelled jobs.
+/// Shorter than [`STOP_WAIT`]: whoever sent the signal is waiting for the
+/// process to exit.
+const SIGNAL_STOP_WAIT: Duration = Duration::from_secs(10);
+
+/// How long a stopping server waits for the captures its trace processors
+/// are still loading, so that it can stop those sessions too (a load takes
+/// a few seconds, and cannot be interrupted).
+const TP_LOAD_WAIT: Duration = Duration::from_secs(3);
+
+/// How long a stopping server gives its warm trace processors to stop. They
+/// are stopped at the same time, and each takes a few milliseconds.
+const TP_KILL_WAIT: Duration = Duration::from_secs(1);
+
+/// What a server stopped by a signal may take after its jobs:
+/// [`TP_LOAD_WAIT`], [`TP_KILL_WAIT`], and a moment to exit.
+const TP_STOP_MARGIN: Duration = Duration::from_secs(5);
+const _: () =
+    assert!(TP_LOAD_WAIT.as_millis() + TP_KILL_WAIT.as_millis() < TP_STOP_MARGIN.as_millis());
+
+/// How long a server may take to exit after a signal: [`SIGNAL_STOP_WAIT`]
+/// for its jobs, then [`TP_STOP_MARGIN`]. `zpo ui stop` waits this long
+/// before it kills the server, which would leave its trace processors
+/// running.
+pub const SIGNAL_EXIT_MAX: Duration = SIGNAL_STOP_WAIT.saturating_add(TP_STOP_MARGIN);
+
+/// The signals that stop the server as `POST /api/shutdown` does: SIGTERM
+/// (`zpo ui stop`, a `zpo ui start` that replaces the server, `kill`), SIGINT
+/// (Ctrl-C on a foreground server) and SIGHUP (its terminal closed).
+const STOP_SIGNALS: [i32; 3] = [SIGHUP, SIGINT, SIGTERM];
+
+/// Whether `status`, the text of `/proc/<pid>/status`, says that the process
+/// ignores `signal`.
+fn ignores(status: &str, signal: i32) -> bool {
+    status
+        .lines()
+        .find_map(|l| l.strip_prefix("SigIgn:"))
+        .and_then(|mask| u64::from_str_radix(mask.trim(), 16).ok())
+        .is_some_and(|mask| (1..=64).contains(&signal) && mask & (1 << (signal - 1)) != 0)
+}
+
+/// The signals to watch: [`STOP_SIGNALS`], without a SIGHUP or SIGINT that
+/// the server was started ignoring (`nohup`, or a shell's background job).
+/// Whoever set that wants the server to outlive the terminal, and watching
+/// the signal would undo it. Where `/proc` cannot tell, all are watched.
+fn watched_signals(status: Option<&str>) -> Vec<i32> {
+    STOP_SIGNALS
+        .into_iter()
+        .filter(|&s| s == SIGTERM || !status.is_some_and(|status| ignores(status, s)))
+        .collect()
+}
+
+/// Why the server is stopping.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum StopReason {
+    /// `POST /api/shutdown`: the red X in the page.
+    Request,
+    /// One of [`STOP_SIGNALS`].
+    Signal(i32),
+}
+
+impl std::fmt::Display for StopReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match *self {
+            StopReason::Request => f.write_str("POST /api/shutdown"),
+            StopReason::Signal(SIGHUP) => f.write_str("SIGHUP"),
+            StopReason::Signal(SIGINT) => f.write_str("SIGINT"),
+            StopReason::Signal(SIGTERM) => f.write_str("SIGTERM"),
+            StopReason::Signal(n) => write!(f, "signal {n}"),
+        }
+    }
+}
+
+/// The server is stopping and starts no more jobs (see [`State::start`]).
+#[derive(Debug)]
+pub struct Stopping;
+
+impl std::fmt::Display for Stopping {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the zpo UI server is stopping, so the job was not started")
+    }
+}
+
+impl std::error::Error for Stopping {}
+
 /// The answer when a session's jobs did not stop within [`STOP_WAIT`].
 fn still_stopping() -> Response {
     Response::Json(
@@ -284,7 +374,8 @@ impl State {
             agent,
             jobs: Mutex::new(IndexMap::new()),
             models_cache: Mutex::new(None),
-            stop: AtomicBool::new(false),
+            stop: std::sync::OnceLock::new(),
+            signalled: std::sync::OnceLock::new(),
             inflight: AtomicUsize::new(0),
             host: std::sync::OnceLock::new(),
             instance: std::sync::OnceLock::new(),
@@ -293,6 +384,11 @@ impl State {
 
     fn sdir(&self, name: &str) -> PathBuf {
         self.sessions_dir.join(name)
+    }
+
+    /// Asks [`serve`] to stop. The first reason given is the one kept.
+    fn request_stop(&self, why: StopReason) {
+        let _ = self.stop.set(why);
     }
 
     pub fn cancel_session_jobs(&self, session: &str) -> usize {
@@ -358,14 +454,27 @@ impl State {
         Ok(())
     }
 
-    /// Runs `f` on a background thread as a job.
-    pub fn start<F>(self: &Arc<Self>, kind: &str, session: Option<String>, f: F) -> Arc<Job>
+    /// Runs `f` on a background thread as a job, unless the server was asked
+    /// to stop: nothing would cancel or wait for a job that starts then.
+    pub fn start<F>(
+        self: &Arc<Self>,
+        kind: &str,
+        session: Option<String>,
+        f: F,
+    ) -> Result<Arc<Job>, Stopping>
     where
         F: FnOnce(Arc<Job>) -> anyhow::Result<Value> + Send + 'static,
     {
         let job = Job::new(kind, session);
         {
             let mut jobs = lock(&self.jobs);
+            // Checked under the lock that `stop_when_asked` takes, after the
+            // stop was asked for, to list the jobs it cancels. So a job is
+            // either in that list or refused here: one that locks first is
+            // listed, and one that locks later sees the stop.
+            if self.stop.get().is_some() {
+                return Err(Stopping);
+            }
             let finished: Vec<String> =
                 jobs.values().filter(|j| j.state() != "running").map(|j| j.id.clone()).collect();
             // Oldest first: the map keeps insertion order.
@@ -398,7 +507,7 @@ impl State {
                 *lock(&j.state) = "error".into();
             }
         });
-        job
+        Ok(job)
     }
 
     pub fn list_sessions(&self) -> Value {
@@ -812,8 +921,12 @@ fn respond(st: &Arc<State>, access: &Access, req: &Request, headers: &Headers) -
         } else {
             &req.body
         }) {
-            Ok(body) => post(st, req, &body)
-                .unwrap_or_else(|e| Response::Json(500, json!({"error": format!("{e:#}")}))),
+            Ok(body) => post(st, req, &body).unwrap_or_else(|e| {
+                // A refused job is not a server error: 503, as for any
+                // request the server cannot take right now.
+                let code = if e.is::<Stopping>() { 503 } else { 500 };
+                Response::Json(code, json!({"error": format!("{e:#}")}))
+            }),
             Err(e) => Response::Json(400, json!({"error": format!("bad JSON: {e}")})),
         },
         _ => Response::NotFound,
@@ -1113,7 +1226,7 @@ fn post(st: &Arc<State>, req: &Request, body: &Value) -> anyhow::Result<Response
     if path == "/api/shutdown" {
         // [`serve`] lets the requests in flight (this reply included) finish,
         // removes its state file and exits.
-        st.stop.store(true, Ordering::SeqCst);
+        st.request_stop(StopReason::Request);
         return Ok(Response::Json(200, json!({"ok": true})));
     }
     if path == "/api/sessions/validate" {
@@ -1229,7 +1342,7 @@ fn post(st: &Arc<State>, req: &Request, body: &Value) -> anyhow::Result<Response
                 .unwrap_or_else(|| st2.llm_models()["default"].as_str().unwrap_or("").to_string());
             let text = crate::llm::discover_task(&agent, &desc, &facts, &model)?;
             Ok(json!({"discover_md": text, "facts": facts, "trace": out.display().to_string()}))
-        });
+        })?;
         return Ok(Response::Json(200, json!({"job": job.id})));
     }
     Ok(Response::Json(404, json!({"error": "unknown endpoint"})))
@@ -1301,16 +1414,9 @@ fn session_action(
                             Some(Arc::new(move || jc.check_cancel())),
                         )
                     });
-                    // A measurement cancelled before its summary was written
-                    // is not kept, whether it stopped recording or analyzing.
-                    if let Err(e) = &res
-                        && e.downcast_ref::<Cancelled>().is_some()
-                        && !sdir2.join(&m2).join("summary.json").exists()
-                    {
-                        let _ = std::fs::remove_dir_all(sdir2.join(&m2));
-                    }
+                    discard_if_cancelled(&res, &job, &sdir2.join(&m2));
                     res
-                });
+                })?;
             Ok(Response::Json(200, json!({"job": job.id})))
         }
         "rename" => {
@@ -1365,7 +1471,7 @@ fn session_action(
                         job.log_fn(),
                         Some(Arc::new(move || jc.check_cancel())),
                     )
-                });
+                })?;
             Ok(Response::Json(200, json!({"job": job.id})))
         }
         "upload-trace" => {
@@ -1420,7 +1526,7 @@ fn session_action(
                     return dev.ota(600);
                 }
                 Ok(json!({"written": true}))
-            });
+            })?;
             Ok(Response::Json(200, json!({"job": job.id})))
         }
         "ota" => {
@@ -1436,7 +1542,7 @@ fn session_action(
                 // Never flash after a cancel.
                 job.check_cancel()?;
                 dev.ota(600)
-            });
+            })?;
             Ok(Response::Json(200, json!({"job": job.id})))
         }
         "explain" => {
@@ -1515,7 +1621,7 @@ fn session_action(
                         .as_bytes(),
                     )?;
                     Ok(json!({"explain_md": text, "model": model}))
-                });
+                })?;
             Ok(Response::Json(200, json!({"job": job.id})))
         }
         "resolve-roles" => {
@@ -1575,10 +1681,23 @@ fn session_action(
                 }
                 runner::write_atomic(&sp, serde_json::to_string_pretty(&summ)?.as_bytes())?;
                 Ok(json!({"mapping": mapping}))
-            });
+            })?;
             Ok(Response::Json(200, json!({"job": job.id})))
         }
         _ => Ok(Response::Json(404, json!({"error": "unknown endpoint"}))),
+    }
+}
+
+/// Removes the directory of a measurement that was cancelled before its
+/// summary was written, whether it stopped recording or analyzing: it is not
+/// kept. A cancelled job can also fail with another error (a stopping server
+/// refuses to load its captures), so the job is asked as well.
+fn discard_if_cancelled(res: &anyhow::Result<Value>, job: &Job, dir: &Path) {
+    if let Err(e) = res
+        && (e.is::<Cancelled>() || job.check_cancel().is_err())
+        && !dir.join("summary.json").exists()
+    {
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
 
@@ -1641,7 +1760,74 @@ impl std::fmt::Debug for ServeOptions {
     }
 }
 
-/// Runs the UI server until `POST /api/shutdown`.
+/// Asks the server to stop on the first of `signals`, as `POST /api/shutdown`
+/// does. A second SIGINT means that stopping takes too long for whoever is
+/// at the keyboard (a second Ctrl-C): `force` then ends the process. Other
+/// repeats do not: a SIGHUP or SIGTERM can arrive twice without anyone
+/// asking twice (from the terminal and from the shell, say), and must not
+/// cut the cleanup short.
+fn stop_on_signals(st: &State, signals: impl IntoIterator<Item = i32>, force: &dyn Fn(i32)) {
+    let mut interrupted = false;
+    for signal in signals {
+        if signal == SIGINT {
+            if interrupted {
+                force(signal);
+            }
+            interrupted = true;
+        }
+        let _ = st.signalled.set(Instant::now());
+        st.request_stop(StopReason::Signal(signal));
+    }
+}
+
+/// Waits until the server is asked to stop, then stops what it started and
+/// returns why; the caller exits. Every way to stop the server ends here, so
+/// each of them cancels its jobs and stops its warm trace processors.
+fn stop_when_asked(st: &State, state_dir: &Path) -> StopReason {
+    let why = loop {
+        if let Some(why) = st.stop.get() {
+            break *why;
+        }
+        std::thread::sleep(POLL);
+    };
+    // A shutdown request is answered first, with the other requests in
+    // flight. A signal has no reply to wait for, and its sender is waiting:
+    // from the signal on, also one that follows a shutdown request, the
+    // waits are the shorter ones.
+    let (drain, job_wait) = match why {
+        StopReason::Request => (SHUTDOWN_DRAIN, STOP_WAIT),
+        StopReason::Signal(_) => (Duration::ZERO, SIGNAL_STOP_WAIT),
+    };
+    let signalled = || st.signalled.get().map(Instant::elapsed);
+    let t0 = Instant::now();
+    while st.inflight.load(Ordering::SeqCst) > 0 && t0.elapsed() < drain && signalled().is_none() {
+        std::thread::sleep(DRAIN_POLL);
+    }
+    ServerState::remove(state_dir);
+    // The caller's `exit` skips destructors: stop the jobs (a capture stops
+    // its stress load and trace on cancel) and then the warm trace processors
+    // this server started, which would otherwise hold their memory until
+    // their idle timeout.
+    let jobs: Vec<Arc<Job>> = lock(&st.jobs).values().cloned().collect();
+    for j in &jobs {
+        j.cancel();
+    }
+    // A cancelled job can go on to its next capture before it looks at the
+    // cancel. Refused from here, and not only after the wait below, so that
+    // no load starts late in that wait and outlasts `TP_LOAD_WAIT`.
+    st.ctx.sessions.refuse_loads();
+    let t0 = Instant::now();
+    while jobs.iter().any(|j| j.state() == "running")
+        && t0.elapsed() < job_wait
+        && !signalled().is_some_and(|since| since >= SIGNAL_STOP_WAIT)
+    {
+        std::thread::sleep(POLL);
+    }
+    st.ctx.sessions.stop_started(TP_LOAD_WAIT, TP_KILL_WAIT);
+    why
+}
+
+/// Runs the UI server until `POST /api/shutdown` or one of [`STOP_SIGNALS`].
 pub fn serve(opts: ServeOptions, st: Arc<State>) -> anyhow::Result<()> {
     let listener = match TcpListener::bind((opts.bind.as_str(), opts.port)) {
         Ok(l) => l,
@@ -1659,6 +1845,22 @@ pub fn serve(opts: ServeOptions, st: Arc<State>) -> anyhow::Result<()> {
         }
         Err(e) => return Err(e.into()),
     };
+    // Without this a signal ends the process at once, and the trace
+    // processors it started stay.
+    let status = std::fs::read_to_string("/proc/self/status").ok();
+    let mut signals =
+        Signals::new(watched_signals(status.as_deref())).context("could not watch for signals")?;
+    {
+        let st = st.clone();
+        std::thread::spawn(move || {
+            stop_on_signals(&st, signals.forever(), &|signal| {
+                // The signal's default action ends the process. Should that
+                // fail, exit with the status a shell reports for the signal.
+                let _ = signal_hook::low_level::emulate_default_handler(signal);
+                std::process::exit(128 + signal);
+            });
+        });
+    }
     let record = ServerState {
         pid: std::process::id(),
         port: opts.port,
@@ -1683,39 +1885,24 @@ pub fn serve(opts: ServeOptions, st: Arc<State>) -> anyhow::Result<()> {
     } else {
         format!("Port {}; open the link `zpo ui start` printed.", opts.port)
     };
-    println!(
+    // Not `println!`, which panics when stdout is gone (a terminal that hung
+    // up, a closed pipe): the signals are watched and the record is written,
+    // so the panic would leave the record behind.
+    let _ = writeln!(
+        std::io::stdout(),
         "\nzpo UI is running. {open}\nFuchsia checkout: {} (from {})\n(sessions in {})\n",
         co.path,
         co.source,
         st.sessions_dir.display()
     );
     {
-        // Exits once a shutdown was requested and the requests in flight are
-        // answered, or after 5 s.
         let st = st.clone();
         let state_dir = opts.state_dir.clone();
         std::thread::spawn(move || {
-            while !st.stop.load(Ordering::SeqCst) {
-                std::thread::sleep(POLL);
-            }
-            let t0 = Instant::now();
-            while st.inflight.load(Ordering::SeqCst) > 0 && t0.elapsed() < SHUTDOWN_DRAIN {
-                std::thread::sleep(DRAIN_POLL);
-            }
-            ServerState::remove(&state_dir);
-            // `exit` skips destructors: stop the jobs (a capture stops its
-            // stress load and trace on cancel) and the warm trace processors
-            // first.
-            let jobs: Vec<Arc<Job>> = lock(&st.jobs).values().cloned().collect();
-            for j in &jobs {
-                j.cancel();
-            }
-            let t0 = Instant::now();
-            while jobs.iter().any(|j| j.state() == "running") && t0.elapsed() < STOP_WAIT {
-                std::thread::sleep(POLL);
-            }
-            st.ctx.sessions.kill_started();
-            println!("zpo UI server stopped (POST /api/shutdown).");
+            let why = stop_when_asked(&st, &state_dir);
+            // Not `println!` (see above): this thread would end before the
+            // exit, and the server would go on without its record.
+            let _ = writeln!(std::io::stdout(), "zpo UI server stopped ({why}).");
             std::process::exit(0);
         });
     }
@@ -1754,6 +1941,8 @@ fn report_download(st: &Arc<State>, path: &str) -> Option<Response> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tp::fake_tp::FakeTp;
+    use crate::tp::session::Sessions;
 
     fn state(dir: &Path) -> Arc<State> {
         let ctx = Ctx {
@@ -1933,12 +2122,13 @@ mod tests {
     fn finished_jobs_are_pruned() {
         let d = tempfile::tempdir().unwrap();
         let st = state(d.path());
-        let jobs: Vec<Arc<Job>> =
-            (0..KEEP_FINISHED_JOBS + 10).map(|_| st.start("t", None, |_| Ok(json!({})))).collect();
+        let jobs: Vec<Arc<Job>> = (0..KEEP_FINISHED_JOBS + 10)
+            .map(|_| st.start("t", None, |_| Ok(json!({}))).unwrap())
+            .collect();
         while jobs.iter().any(|j| j.state() == "running") {
             std::thread::sleep(Duration::from_millis(10));
         }
-        let last = st.start("t", None, |_| Ok(json!({})));
+        let last = st.start("t", None, |_| Ok(json!({}))).unwrap();
         let kept = st.jobs.lock().unwrap();
         assert!(kept.len() <= KEEP_FINISHED_JOBS + 1, "{}", kept.len());
         assert!(kept.contains_key(&last.id));
@@ -1954,10 +2144,271 @@ mod tests {
             code(respond(&st, &a, &req("POST", "/api/shutdown", "{}"), &headers("", true))),
             403
         );
-        assert!(!st.stop.load(Ordering::SeqCst));
+        assert_eq!(st.stop.get(), None);
         let r = respond(&st, &a, &req("POST", "/api/shutdown", "{}"), &headers(TOKEN, true));
         assert_eq!(json_of(r), (200, json!({"ok": true})));
-        assert!(st.stop.load(Ordering::SeqCst));
+        assert_eq!(st.stop.get(), Some(&StopReason::Request));
+    }
+
+    /// A server whose trace processor is `fake`, with a warm session it
+    /// started (returned), a session another process started, and a record
+    /// in `dir`.
+    fn serving(dir: &Path, fake: &Arc<FakeTp>) -> (Arc<State>, String) {
+        let mut st = state(dir);
+        let sessions = Sessions::new(fake.clone(), dir.join("tp"));
+        Arc::get_mut(&mut st).unwrap().ctx.sessions = Arc::new(sessions);
+        let ours = st.ctx.sessions.ensure(Path::new("/traces/a.fxt"), &|_| {}).unwrap();
+        fake.add_foreign("someone-elses");
+        let record = ServerState {
+            pid: std::process::id(),
+            port: 1,
+            bind: "127.0.0.1".into(),
+            host: "localhost".into(),
+            sessions: st.sessions_dir.display().to_string(),
+            started: String::new(),
+            instance: "i".into(),
+            fuchsia_dir: None,
+        };
+        record.write(dir).unwrap();
+        (st, ours)
+    }
+
+    /// `zpo ui stop` and a replacing `zpo ui start` send SIGTERM, Ctrl-C
+    /// sends SIGINT: each must stop the trace processors the server started,
+    /// as the shutdown request does, and no others.
+    #[test]
+    fn every_way_to_stop_the_server_stops_its_trace_processors() {
+        fn no_force(signal: i32) {
+            panic!("signal {signal} must not end the process");
+        }
+        type Stop<'a> = &'a dyn Fn(&Arc<State>);
+        let ways: [(Stop<'_>, StopReason); 4] = [
+            (&|st| st.request_stop(StopReason::Request), StopReason::Request),
+            (&|st| stop_on_signals(st, [SIGTERM], &no_force), StopReason::Signal(SIGTERM)),
+            (&|st| stop_on_signals(st, [SIGINT], &no_force), StopReason::Signal(SIGINT)),
+            (&|st| stop_on_signals(st, [SIGHUP], &no_force), StopReason::Signal(SIGHUP)),
+        ];
+        for (stop, why) in ways {
+            let d = tempfile::tempdir().unwrap();
+            let fake = FakeTp::new("Perfetto v59.1-1e9c61e98");
+            let (st, ours) = serving(d.path(), &fake);
+            assert_eq!(fake.live(), ["someone-elses", ours.as_str()], "{why}");
+            stop(&st);
+            assert_eq!(st.stop.get(), Some(&why));
+            assert_eq!(stop_when_asked(&st, d.path()), why);
+            assert_eq!(fake.live(), ["someone-elses"], "{why}");
+            assert!(ServerState::read(d.path()).is_none(), "{why}");
+        }
+    }
+
+    #[test]
+    fn a_signal_does_not_wait_for_the_requests_in_flight() {
+        let d = tempfile::tempdir().unwrap();
+        let fake = FakeTp::new("Perfetto v59.1-1e9c61e98");
+        let (st, _) = serving(d.path(), &fake);
+        // A connection that never sends its request (a browser keeps some
+        // open) would hold a shutdown request for all of `SHUTDOWN_DRAIN`.
+        st.inflight.fetch_add(1, Ordering::SeqCst);
+        stop_on_signals(&st, [SIGTERM], &|_| {});
+        assert_eq!(st.stop.get(), Some(&StopReason::Signal(SIGTERM)));
+        let t0 = Instant::now();
+        stop_when_asked(&st, d.path());
+        assert!(t0.elapsed() < SHUTDOWN_DRAIN, "{:?}", t0.elapsed());
+        assert_eq!(fake.live(), ["someone-elses"]);
+    }
+
+    #[test]
+    fn a_signal_gives_a_running_job_time_to_stop() {
+        let d = tempfile::tempdir().unwrap();
+        let fake = FakeTp::new("Perfetto v59.1-1e9c61e98");
+        let (st, _) = serving(d.path(), &fake);
+        // A job that stops when cancelled, as a capture does.
+        let job = st
+            .start("t", None, |job| {
+                while job.check_cancel().is_ok() {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                job.check_cancel()?;
+                Ok(json!({}))
+            })
+            .unwrap();
+        stop_on_signals(&st, [SIGTERM], &|_| {});
+        assert_eq!(st.stop.get(), Some(&StopReason::Signal(SIGTERM)));
+        stop_when_asked(&st, d.path());
+        assert_eq!(job.state(), "cancelled");
+        assert_eq!(fake.live(), ["someone-elses"]);
+    }
+
+    #[test]
+    fn only_a_second_ctrl_c_ends_the_process_at_once() {
+        let d = tempfile::tempdir().unwrap();
+        let st = state(d.path());
+        let forced = Mutex::new(vec![]);
+        let force = |signal| lock(&forced).push(signal);
+        stop_on_signals(&st, [SIGINT, SIGTERM, SIGHUP, SIGINT, SIGINT], &force);
+        // The second and the third SIGINT, and nothing else.
+        assert_eq!(*lock(&forced), [SIGINT, SIGINT]);
+        assert_eq!(st.stop.get(), Some(&StopReason::Signal(SIGINT)));
+        // Repeats of the other signals (a terminal and a shell that both
+        // send SIGHUP, two `kill`s) leave the cleanup alone.
+        let st = state(d.path());
+        let no_force = |signal| panic!("signal {signal} was forced");
+        stop_on_signals(&st, [SIGHUP, SIGHUP, SIGTERM, SIGTERM, SIGINT], &no_force);
+        assert_eq!(st.stop.get(), Some(&StopReason::Signal(SIGHUP)));
+        // A signal after a shutdown request (`zpo ui stop` after the red X)
+        // is the first signal: the server goes on stopping what it started.
+        let st = state(d.path());
+        st.request_stop(StopReason::Request);
+        stop_on_signals(&st, [SIGTERM], &no_force);
+        assert_eq!(st.stop.get(), Some(&StopReason::Request));
+    }
+
+    #[test]
+    fn a_signal_shortens_the_waits_of_a_shutdown_request() {
+        let d = tempfile::tempdir().unwrap();
+        let fake = FakeTp::new("Perfetto v59.1-1e9c61e98");
+        let (st, _) = serving(d.path(), &fake);
+        // The red X, with a connection that never sends its request, then
+        // `zpo ui stop`, which waits `SIGNAL_EXIT_MAX` and not the drain.
+        st.inflight.fetch_add(1, Ordering::SeqCst);
+        st.request_stop(StopReason::Request);
+        stop_on_signals(&st, [SIGTERM], &|_| {});
+        let t0 = Instant::now();
+        assert_eq!(stop_when_asked(&st, d.path()), StopReason::Request);
+        assert!(t0.elapsed() < SHUTDOWN_DRAIN, "{:?}", t0.elapsed());
+        assert_eq!(fake.live(), ["someone-elses"]);
+    }
+
+    #[test]
+    fn a_stopping_server_starts_no_job() {
+        let d = tempfile::tempdir().unwrap();
+        let st = state(d.path());
+        let before = st.start("t", None, |_| Ok(json!({}))).unwrap();
+        st.request_stop(StopReason::Request);
+        let ran = Arc::new(AtomicBool::new(false));
+        let r2 = ran.clone();
+        let refused = st.start("t", None, move |_| {
+            r2.store(true, Ordering::SeqCst);
+            Ok(json!({}))
+        });
+        assert!(refused.is_err());
+        // Only the job from before the stop is there to cancel.
+        assert_eq!(lock(&st.jobs).keys().collect::<Vec<_>>(), [&before.id]);
+        // The request is answered 503 with the reason, and starts nothing.
+        let a = Access { token: TOKEN.into() };
+        let body = r#"{"build": false}"#;
+        let r = respond(&st, &a, &req("POST", "/api/session/s/ota", body), &headers(TOKEN, true));
+        let (c, v) = json_of(r);
+        assert_eq!(c, 503, "{v}");
+        assert!(v["error"].as_str().unwrap().contains("is stopping"), "{v}");
+        assert_eq!(lock(&st.jobs).len(), 1);
+        assert!(!ran.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn a_stopping_server_loads_no_capture_while_it_waits_for_its_jobs() {
+        let d = tempfile::tempdir().unwrap();
+        let fake = FakeTp::new("Perfetto v59.1-1e9c61e98");
+        let (st, _) = serving(d.path(), &fake);
+        // A job that does not look at the cancel between its captures. It
+        // only ends when it is refused one, here the capture that is loaded.
+        let st2 = st.clone();
+        let job = st
+            .start("t", None, move |_| {
+                loop {
+                    st2.ctx.sessions.ensure(Path::new("/traces/a.fxt"), &|_| {})?;
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+            })
+            .unwrap();
+        let starts = fake.starts().len();
+        stop_on_signals(&st, [SIGTERM], &|_| {});
+        let t0 = Instant::now();
+        stop_when_asked(&st, d.path());
+        // Refused before the wait for the jobs, not after it.
+        assert!(t0.elapsed() < SIGNAL_STOP_WAIT, "{:?}", t0.elapsed());
+        assert_eq!(finish(&job), "error");
+        let e = job.to_json(None)["error"].as_str().unwrap().to_string();
+        assert!(e.contains("zpo is stopping"), "{e}");
+        assert_eq!(fake.starts().len(), starts);
+        assert_eq!(fake.live(), ["someone-elses"]);
+    }
+
+    #[test]
+    fn a_cancelled_measurement_without_a_summary_is_not_kept() {
+        let d = tempfile::tempdir().unwrap();
+        let st = state(d.path());
+        let cancelled = Job::new("t", None);
+        cancelled.cancel();
+        let running = Job::new("t", None);
+        let refused = || -> anyhow::Result<Value> { Err(anyhow::anyhow!("zpo is stopping")) };
+        let dir = |name: &str| {
+            let m = st.sdir("s").join(name);
+            std::fs::create_dir_all(&m).unwrap();
+            std::fs::write(m.join("idle-1.fxt"), b"").unwrap();
+            m
+        };
+        // Cancelled, however the job then failed: removed.
+        let m = dir("cancelled");
+        discard_if_cancelled(&Err(Cancelled.into()), &running, &m);
+        assert!(!m.exists());
+        let m = dir("refused-its-capture");
+        discard_if_cancelled(&refused(), &cancelled, &m);
+        assert!(!m.exists());
+        // Failed without a cancel: kept, to look into.
+        let m = dir("failed");
+        discard_if_cancelled(&refused(), &running, &m);
+        assert!(m.exists());
+        // With a summary, or without an error: kept.
+        let m = dir("analyzed");
+        std::fs::write(m.join("summary.json"), b"{}").unwrap();
+        discard_if_cancelled(&Err(Cancelled.into()), &cancelled, &m);
+        assert!(m.exists());
+        let m = dir("done");
+        discard_if_cancelled(&Ok(json!({})), &cancelled, &m);
+        assert!(m.exists());
+    }
+
+    #[test]
+    fn a_capture_still_loading_is_stopped_too() {
+        let d = tempfile::tempdir().unwrap();
+        let fake = FakeTp::new("Perfetto v59.1-1e9c61e98");
+        let (st, _) = serving(d.path(), &fake);
+        std::thread::scope(|scope| {
+            let _release = fake.hold_loads();
+            let sessions = st.ctx.sessions.clone();
+            let load = scope.spawn(move || sessions.ensure(Path::new("/traces/b.fxt"), &|_| {}));
+            fake.wait_for_starts(2);
+            stop_on_signals(&st, [SIGTERM], &|_| {});
+            let stop = scope.spawn(|| stop_when_asked(&st, d.path()));
+            // The load ends while the server waits for it.
+            std::thread::sleep(Duration::from_millis(50));
+            assert!(!stop.is_finished());
+            fake.finish_loads();
+            stop.join().unwrap();
+            assert!(load.join().unwrap().is_err());
+        });
+        assert_eq!(fake.live(), ["someone-elses"]);
+    }
+
+    #[test]
+    fn a_signal_ignored_at_start_is_not_watched() {
+        // SigIgn is a hex mask; bit n-1 is signal n. SIGHUP is 1, SIGINT 2.
+        let status = |mask: &str| format!("Name:\tzpo\nSigBlk:\t0\nSigIgn:\t{mask}\n");
+        assert!(ignores(&status("0000000000000001"), SIGHUP));
+        assert!(!ignores(&status("0000000000000001"), SIGINT));
+        assert!(ignores(&status("0000000000001006"), SIGINT));
+        assert!(!ignores("Name:\tzpo\n", SIGHUP));
+        assert!(!ignores(&status("not hex"), SIGHUP));
+        // Under `nohup` a hang-up does not stop the server.
+        let nohup = status("0000000000000001");
+        assert_eq!(watched_signals(Some(&nohup)), [SIGINT, SIGTERM]);
+        // A shell's background job ignores SIGINT.
+        assert_eq!(watched_signals(Some(&status("0000000000000002"))), [SIGHUP, SIGTERM]);
+        // SIGTERM is how `zpo ui stop` asks, so it is always watched.
+        assert_eq!(watched_signals(Some(&status("0000000000004003"))), [SIGTERM]);
+        assert_eq!(watched_signals(Some(&status("0000000000000000"))), STOP_SIGNALS);
+        assert_eq!(watched_signals(None), STOP_SIGNALS);
     }
 
     #[test]
@@ -2001,13 +2452,15 @@ mod tests {
     fn jobs_prompt_ack_and_cancel() {
         let d = tempfile::tempdir().unwrap();
         let st = state(d.path());
-        let job = st.start("t", Some("s".into()), |job| {
-            job.logf("PROGRESS: 1/3 Doing things");
-            job.logf("CAPTURE: idle-1 start");
-            job.ask("Swipe now")?;
-            job.logf("STATUS: Recording for 15 s");
-            Ok(json!({"done": 1}))
-        });
+        let job = st
+            .start("t", Some("s".into()), |job| {
+                job.logf("PROGRESS: 1/3 Doing things");
+                job.logf("CAPTURE: idle-1 start");
+                job.ask("Swipe now")?;
+                job.logf("STATUS: Recording for 15 s");
+                Ok(json!({"done": 1}))
+            })
+            .unwrap();
         for _ in 0..200 {
             if job.to_json(None)["prompt"] == "Swipe now" {
                 break;
@@ -2030,10 +2483,12 @@ mod tests {
         assert_eq!(job.state(), "done");
         assert_eq!(job.to_json(None)["status"], "Recording for 15 s");
 
-        let job = st.start("t", Some("s".into()), |job| {
-            job.ask("Wait")?;
-            Ok(json!({}))
-        });
+        let job = st
+            .start("t", Some("s".into()), |job| {
+                job.ask("Wait")?;
+                Ok(json!({}))
+            })
+            .unwrap();
         std::thread::sleep(Duration::from_millis(50));
         assert_eq!(st.cancel_session_jobs("s"), 1);
         for _ in 0..200 {
@@ -2049,10 +2504,14 @@ mod tests {
     fn errors_with_fix_it_text_keep_their_info() {
         let d = tempfile::tempdir().unwrap();
         let st = state(d.path());
-        let job = st.start("t", None, |_| {
-            Err(UserFacingError::new(json!({"title": "Nothing to flash", "reason": "no bundle"}))
+        let job = st
+            .start("t", None, |_| {
+                Err(UserFacingError::new(
+                    json!({"title": "Nothing to flash", "reason": "no bundle"}),
+                )
                 .into())
-        });
+            })
+            .unwrap();
         for _ in 0..200 {
             if job.state() != "running" {
                 break;
@@ -2163,13 +2622,15 @@ mod tests {
         let st = state(d.path());
         let release = Arc::new(AtomicBool::new(false));
         let r2 = release.clone();
-        let job = st.start("t", Some("s".into()), move |job| {
-            while !r2.load(Ordering::SeqCst) {
-                job.check_cancel()?;
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            Ok(json!({}))
-        });
+        let job = st
+            .start("t", Some("s".into()), move |job| {
+                while !r2.load(Ordering::SeqCst) {
+                    job.check_cancel()?;
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Ok(json!({}))
+            })
+            .unwrap();
         for action in ["explain", "resolve-roles"] {
             let path = format!("/api/session/s/{action}");
             let body = json!({"name": "baseline"});
