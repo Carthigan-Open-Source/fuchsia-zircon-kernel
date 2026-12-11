@@ -533,16 +533,20 @@ pub struct SubtreeInvariants {
 /// `time_slice_ns`, `time_slice_used_ns`, `activation_count`, the run queue
 /// node, and `subtree_invariants`) are guarded by the owning scheduler's
 /// `queue_lock_`, while `base_profile`, `inherited_profile_values`, and the
-/// `effective_profile` dirty flags are written under the thread's lock (not `queue_lock_`).
-/// A `&SchedulerState` (or `&EffectiveProfile`) may therefore only be formed
-/// while the thread's lock is held; with only `queue_lock_` held, read the
-/// queue-guarded fields and the stable `effective_profile` parameters through
-/// a raw pointer (`(*state_ptr).field`, `EffectiveProfile::discipline_raw`,
-/// `EffectiveProfile::deadline_raw`, `SchedulerState::get_effective_cpu_mask_raw`),
-/// since another CPU holding the thread's lock may concurrently write the
-/// thread-locked fields of the same object. This is the Rust counterpart of
-/// the C++ `MarkHasOwnedThreadAccess` idiom, with the reference restriction
-/// that Rust's aliasing rules additionally require.
+/// `effective_profile` dirty flags are written under the thread's lock (not `queue_lock_`);
+/// for a thread blocked in a wait queue, its `effective_profile` (dirty flags included) is
+/// written with that queue's lock held as well. A `&SchedulerState` (or `&EffectiveProfile`)
+/// may therefore only be formed while the thread's lock is held (for a `&SchedulerState` of a
+/// `Ready` or `Running` thread, which also covers the queue-related fields, together with the
+/// owning scheduler's `queue_lock_`), or, for the `effective_profile` of a thread blocked in a
+/// wait queue, under that queue's lock (through `WaitQueueEffectiveProfile`; see
+/// `Thread::effective_profile_in_wait_queue`); with only `queue_lock_` held, read the
+/// queue-guarded fields and the stable `effective_profile` parameters through a raw pointer
+/// (`(*state_ptr).field`, `EffectiveProfile::discipline_raw`, `EffectiveProfile::deadline_raw`,
+/// `SchedulerState::get_effective_cpu_mask_raw`), since another CPU holding the thread's lock
+/// may concurrently write the thread-locked fields of the same object. This is the Rust
+/// counterpart of the C++ `MarkHasOwnedThreadAccess` idiom, with the reference restriction that
+/// Rust's aliasing rules additionally require.
 #[pin_init::pin_data]
 #[repr(C)]
 pub struct SchedulerState {

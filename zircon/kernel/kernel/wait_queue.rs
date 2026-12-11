@@ -174,13 +174,13 @@ impl fbl::WavlTreeAugmentedInvariantObserverTraits for MinRelativeDeadlineTraits
     type Value = DurationMono;
 
     unsafe fn get_node_value(node: &Self::Target) -> Self::Value {
-        // SAFETY: Per this hook's contract, `node` is either blocked in the queue being operated
-        // on (whose lock is held) or its own thread lock is held; either excludes concurrent
-        // mutation of its effective profile. The reference is only used with the
-        // `effective_profile_*` accessors and does not escape this function.
-        let scheduler_state = unsafe { node.scheduler_state_unchecked() };
-        if scheduler_state.effective_profile_is_deadline() {
-            return scheduler_state.effective_profile_deadline_ns();
+        // SAFETY: Per this hook's contract, for the duration of this call `node` is either blocked
+        // in the queue being operated on (whose lock is held) or its own thread lock is held; in
+        // unit tests it may instead be in a `WaitQueueCollection` with no enclosing wait queue
+        // that the test accesses exclusively, as `WaitQueueCollection`'s safety invariant allows.
+        let effective_profile = unsafe { node.effective_profile_in_wait_queue() };
+        if effective_profile.is_deadline() {
+            return effective_profile.deadline_ns();
         }
         DurationMono::INFINITE
     }

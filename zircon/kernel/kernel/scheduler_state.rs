@@ -6,7 +6,7 @@
 
 //! Types and structures for kernel scheduler state (`include/kernel/scheduler_state.h`).
 
-use crate::kernel::scheduler::{BaseProfile, SchedDeadlineParams, SchedDuration};
+use crate::kernel::scheduler::{BaseProfile, EffectiveProfile, SchedDeadlineParams, SchedDuration};
 use crate::kernel::types::{cpu_mask_t, cpu_num_t};
 use crate::platform_rs::timer::{DurationMono, InstantMono};
 use object_constants_rs as object_constants;
@@ -63,26 +63,15 @@ impl TryFrom<u8> for ThreadStateKind {
 /// # Safety Invariant
 ///
 /// Only shared references to `SchedulerState` are formed, and any `&SchedulerState` must point to
-/// a valid, initialized C++ `SchedulerState` instance and be formed in one of two ways:
-/// - With the owning [`Thread`](crate::kernel::thread::Thread)'s lock held for the lifetime of the
-///   reference. Every accessor may be used on such a reference (subject to its own `# Safety`).
-/// - For a thread blocked in a wait queue, with that wait queue's lock held for the lifetime of
-///   the reference (the WAVL tree hooks of the queue's collection). A blocked thread's
-///   `effective_profile` is only written with both locks held, so this excludes writers of
-///   `effective_profile` but not of the other fields: such a reference may only be used with the
-///   `effective_profile_*` accessors and must not reach code that uses any other accessor.
-///
-/// [`Self::curr_cpu`], [`Self::last_cpu`], and [`Self::hard_affinity`] are safe functions that rely
-/// on the first form. The restriction on the second form is upheld by the code that forms such
-/// references (callers of `Thread::scheduler_state_unchecked`), not by the type system.
+/// a valid, initialized C++ `SchedulerState` instance whose owning
+/// [`Thread`](crate::kernel::thread::Thread)'s lock is held for the lifetime of the reference.
 #[repr(transparent)]
 pub struct SchedulerState {
     // Safety invariant: `_storage` is private so safe code cannot construct a `SchedulerState` by
-    // value; any reference points to a live, initialized `SchedulerState` and is formed as the
-    // type's safety invariant describes. Spanning the whole mirrored struct gives a
-    // `&SchedulerState` provenance over every field the accessors below read, and `Opaque` marks
-    // `SchedulerState` as `!Freeze` and `!Unpin`, since the scheduler mutates the fields under its
-    // own locks.
+    // value; any reference points to a live, initialized `SchedulerState` whose owning `Thread`'s
+    // lock is held. Spanning the whole mirrored struct gives a `&SchedulerState` provenance over
+    // every field the accessors below read, and `Opaque` marks `SchedulerState` as `!Freeze` and
+    // `!Unpin`, since the scheduler mutates the fields under its own locks.
     _storage: zr::Opaque<crate::kernel::scheduler::SchedulerState>,
 }
 
@@ -100,23 +89,17 @@ impl SchedulerState {
 
     /// Returns the CPU the thread is currently assigned to, or `INVALID_CPU` if it is not
     /// currently assigned to a CPU.
-    ///
-    /// Requires a reference formed with the owning thread's lock held (see the type's safety
-    /// invariant).
     #[inline]
     pub fn curr_cpu(&self) -> cpu_num_t {
         // SAFETY: `self.raw()` points to the underlying `SchedulerState` that `self` spans, and
         // `&raw const` projects the `curr_cpu` field place without forming a reference to the
-        // whole struct. By `SchedulerState`'s safety invariant, a reference used with this
-        // accessor was formed with the owning thread's lock held, and `curr_cpu` is only written
-        // with that lock held exclusively, so the read does not race with a write.
+        // whole struct. By `SchedulerState`'s safety invariant the owning thread's lock is held,
+        // and `curr_cpu` is only written with that lock held exclusively, so the read does not
+        // race with a write.
         unsafe { (&raw const (*self.raw()).curr_cpu).read() }
     }
 
     /// Returns the CPU the thread last ran on, or `INVALID_CPU` if it has never run.
-    ///
-    /// Requires a reference formed with the owning thread's lock held (see the type's safety
-    /// invariant).
     #[inline]
     pub fn last_cpu(&self) -> cpu_num_t {
         // SAFETY: As in `curr_cpu`; `last_cpu` is likewise only written with the owning thread's
@@ -125,21 +108,69 @@ impl SchedulerState {
     }
 
     /// Returns the hard CPU affinity mask of the thread.
-    ///
-    /// Requires a reference formed with the owning thread's lock held (see the type's safety
-    /// invariant).
     #[inline]
     pub fn hard_affinity(&self) -> cpu_mask_t {
-        // SAFETY: By `SchedulerState`'s safety invariant, a reference used with this accessor was
-        // formed with the owning thread's lock held, which guards `hard_affinity`, and only that
-        // field place is projected.
+        // SAFETY: By `SchedulerState`'s safety invariant the owning thread's lock is held, which
+        // guards `hard_affinity`, and only that field place is projected.
         unsafe { (&raw const (*self.raw()).hard_affinity).read() }
     }
 
-    /// Raw place of the `effective_profile` field of this scheduler state without forming a
-    /// reference to the whole `crate::kernel::scheduler::SchedulerState`.
+    /// Returns the virtual finish time of the thread (`finish_time()`).
+    ///
+    /// # Safety
+    ///
+    /// The thread must not be in a scheduler run queue, or the caller must also hold that
+    /// scheduler's `queue_lock_`: while the thread is enqueued, `finish_time` is written under
+    /// `queue_lock_` rather than the thread's lock that this type's invariant requires.
     #[inline]
-    fn effective_profile_ptr(&self) -> *const crate::kernel::scheduler::EffectiveProfile {
+    pub unsafe fn finish_time(&self) -> InstantMono {
+        // SAFETY: The thread's lock is held (type invariant), and the thread is not in a run queue
+        // or its scheduler's `queue_lock_` is held (caller's contract), so nothing writes
+        // `finish_time` concurrently; only that field place is projected.
+        InstantMono(unsafe { (&raw const (*self.raw()).finish_time).read() }.raw_value())
+    }
+}
+
+/// View of the scheduler state of a thread that may be blocked in a wait queue, for the wait
+/// queue's WAVL hooks, which may hold only that queue's lock. Its only accessors read the
+/// thread's `effective_profile`.
+///
+/// # Safety Invariant
+///
+/// Only shared references to `WaitQueueEffectiveProfile` are formed, and any such reference points
+/// to a valid, initialized C++ `SchedulerState` for whose lifetime one of these holds:
+/// - the owning [`Thread`](crate::kernel::thread::Thread)'s lock is held;
+/// - the thread is blocked in a wait queue whose lock is held; or
+/// - in unit tests, the thread is in a `WaitQueueCollection` with no enclosing wait queue and the
+///   test has exclusive access to that collection and the threads in it, as
+///   `WaitQueueCollection`'s safety invariant allows.
+///
+/// The other fields of a blocked thread's `SchedulerState` are guarded by its lock or by a
+/// scheduler's `queue_lock_`, so nothing but `effective_profile` is read through this type. A
+/// blocked thread's `effective_profile` (including `dirty_flags`, present only when
+/// `scheduler_extra_invariant_validation` is enabled) is only written with both the thread's lock
+/// and the lock of the queue it is blocked in held, so either lock excludes concurrent writers of
+/// it.
+#[repr(transparent)]
+pub(super) struct WaitQueueEffectiveProfile {
+    // Safety invariant: `_storage` is private so safe code cannot construct a
+    // `WaitQueueEffectiveProfile` by value; any reference is formed as the type's safety invariant
+    // describes. `Opaque` marks the type `!Freeze` and `!Unpin`, so a shared reference to it does
+    // not assert that the fields it does not read are unchanging.
+    _storage: zr::Opaque<crate::kernel::scheduler::SchedulerState>,
+}
+
+impl WaitQueueEffectiveProfile {
+    /// Raw pointer to the mirrored `crate::kernel::scheduler::SchedulerState` this view stands for.
+    #[inline]
+    fn raw(&self) -> *const crate::kernel::scheduler::SchedulerState {
+        self._storage.get().cast_const()
+    }
+
+    /// Raw place of the `effective_profile` field without forming a reference to the whole
+    /// `crate::kernel::scheduler::SchedulerState`.
+    #[inline]
+    fn effective_profile_ptr(&self) -> *const EffectiveProfile {
         // SAFETY: `self.raw()` points to the underlying `SchedulerState` that `self` spans, and
         // `&raw const` projects the `effective_profile` field place without forming a reference
         // to the whole struct.
@@ -149,43 +180,25 @@ impl SchedulerState {
     /// Returns whether the effective profile is a deadline profile
     /// (`effective_profile().IsDeadline()`).
     #[inline]
-    pub fn effective_profile_is_deadline(&self) -> bool {
-        // SAFETY: Either form of reference in `SchedulerState`'s safety invariant excludes
-        // concurrent mutation of `effective_profile` (the owning thread's lock, or the lock of the
-        // wait queue the thread is blocked in), and only the `effective_profile` field is
-        // referenced.
+    pub(super) fn is_deadline(&self) -> bool {
+        // SAFETY: The type's safety invariant excludes concurrent writers of `effective_profile`,
+        // and only that field is referenced.
         unsafe { (*self.effective_profile_ptr()).is_deadline() }
     }
 
     /// Returns the relative deadline of the effective profile
     /// (`effective_profile().deadline().deadline_ns`); only meaningful when
-    /// [`Self::effective_profile_is_deadline`] is `true`.
+    /// [`Self::is_deadline`] is `true`.
     ///
     /// # Panics
     ///
     /// Debug builds will panic (`debug_assert!`) if the effective profile is not a deadline
-    /// profile. Callers must check [`Self::effective_profile_is_deadline`] first.
+    /// profile. Callers must check [`Self::is_deadline`] first.
     #[inline]
-    pub fn effective_profile_deadline_ns(&self) -> DurationMono {
-        // SAFETY: As in `effective_profile_is_deadline`.
+    pub(super) fn deadline_ns(&self) -> DurationMono {
+        // SAFETY: As in `is_deadline`.
         let deadline = unsafe { (*self.effective_profile_ptr()).deadline() };
         DurationMono(deadline.deadline_ns.raw_value())
-    }
-
-    /// Returns the virtual finish time of the thread (`finish_time()`).
-    ///
-    /// # Safety
-    ///
-    /// `self` must have been formed with the owning thread's lock held (see the type's safety
-    /// invariant), and the thread must not be in a scheduler run queue, or the caller must also
-    /// hold that scheduler's `queue_lock_`: while the thread is enqueued, `finish_time` is written
-    /// under `queue_lock_` rather than the thread's lock.
-    #[inline]
-    pub unsafe fn finish_time(&self) -> InstantMono {
-        // SAFETY: The thread's lock is held, and the thread is not in a run queue or its
-        // scheduler's `queue_lock_` is held (caller's contract), so nothing writes `finish_time`
-        // concurrently; only that field place is projected.
-        InstantMono(unsafe { (&raw const (*self.raw()).finish_time).read() }.raw_value())
     }
 }
 

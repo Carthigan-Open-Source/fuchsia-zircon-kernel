@@ -36,7 +36,9 @@ use crate::kernel::owned_wait_queue::OwnedWaitQueue;
 use crate::kernel::relaxed_atomic::{RelaxedAtomicU32, RelaxedAtomicU64};
 use crate::kernel::restricted_state::RestrictedState;
 use crate::kernel::scheduler;
-use crate::kernel::scheduler_state::{SchedulerState, SchedulerStateBaseProfile, ThreadStateKind};
+use crate::kernel::scheduler_state::{
+    SchedulerState, SchedulerStateBaseProfile, ThreadStateKind, WaitQueueEffectiveProfile,
+};
 use crate::kernel::types::{cpu_mask_t, cpu_num_t};
 use crate::kernel::wait_queue::{
     ResourceOwnership, ThreadState, WaitQueue, WaitQueueBase, WaitQueueLockClass,
@@ -808,10 +810,17 @@ pub struct Thread {
     signals: RelaxedAtomicU32,
     // Guard: split (see `scheduler::SchedulerState`). `state`, `base_profile`,
     // `inherited_profile_values` and the `effective_profile` dirty flags are written under
-    // `get_lock()`; the queue-related members (`start_time`, `finish_time`, time slices,
-    // `activation_count`, the run-queue node, `subtree_invariants`) under the owning scheduler's
-    // `queue_lock_`; `curr_cpu`/`last_cpu` are read lock-free. Read through
-    // `ChainLockProof::<Thread>::scheduler_state`.
+    // `get_lock()`; for a thread blocked in a wait queue, its `effective_profile` (dirty flags
+    // included) is written with that queue's lock held as well, and for a `Ready` or `Running`
+    // thread, its `effective_profile` parameters are written with the owning scheduler's
+    // `queue_lock_` held as well. The queue-related members
+    // (`start_time`, `finish_time`, time slices, `activation_count`, the run-queue node,
+    // `subtree_invariants`) are written under the owning scheduler's `queue_lock_`. `curr_cpu`
+    // and `last_cpu` are written with both the thread's lock and the scheduler's `queue_lock_`
+    // held once the thread is associated with a scheduler (under the thread's lock alone during
+    // initialization), so either lock is enough to read them. Read through
+    // `ChainLockProof::<Thread>::scheduler_state`; the `effective_profile` of a thread blocked in
+    // a wait queue may also be read under that queue's lock (`effective_profile_in_wait_queue`).
     #[pin]
     scheduler_state: Opaque<layout::ThreadSchedulerStateStorage>,
     // Guard: `scheduler_variable_lock_` (a `fbl::NullLock`), i.e. the scheduler's own discipline.
@@ -2137,23 +2146,39 @@ impl Thread {
         unsafe { (&raw const (*p).state).read() }
     }
 
+    /// Returns a [`WaitQueueEffectiveProfile`] view of this thread's scheduler state. The view
+    /// reads only the effective profile, and the wait queue's WAVL hooks use it while holding only
+    /// the queue's lock.
+    ///
+    /// # Safety
+    ///
+    /// For the lifetime of the returned reference, the caller must hold this thread's lock; or, if
+    /// the thread is blocked in a wait queue, that queue's lock; or, in unit tests, have exclusive
+    /// access to the `WaitQueueCollection` (with no enclosing wait queue) that the thread is in and
+    /// to the threads in it (see [`WaitQueueEffectiveProfile`]'s safety invariant).
+    #[inline]
+    pub(super) unsafe fn effective_profile_in_wait_queue(&self) -> &WaitQueueEffectiveProfile {
+        // SAFETY: `scheduler_state` is the storage of the thread's `SchedulerState`, which is
+        // live for as long as `self` is. `WaitQueueEffectiveProfile` is a `#[repr(transparent)]`
+        // `Opaque<scheduler::SchedulerState>`, with the same size and alignment as
+        // `scheduler::SchedulerState`, asserted against the storage above, so the reference stays
+        // in bounds. The caller upholds `WaitQueueEffectiveProfile`'s safety invariant.
+        unsafe { &*self.scheduler_state.get().cast::<WaitQueueEffectiveProfile>() }
+    }
+
     /// Returns the [`SchedulerState`] facade over this thread's `scheduler_state` member.
     ///
     /// # Safety
     ///
-    /// The caller must either hold this thread's lock for the lifetime of the returned reference,
-    /// or, if this thread is blocked in a wait queue, hold that queue's lock for the lifetime of
-    /// the reference (as the WAVL tree hooks of a wait queue do), use the reference only with the
-    /// `effective_profile_*` accessors, and not let it reach code that uses any other accessor (see
+    /// The caller must hold this thread's lock for the lifetime of the returned reference (see
     /// [`SchedulerState`]'s safety invariant).
     #[inline]
     pub(super) unsafe fn scheduler_state_unchecked(&self) -> &SchedulerState {
         // SAFETY: `scheduler_state` is the storage of the thread's `SchedulerState`, which is
         // live for as long as `self` is. `SchedulerState` is a `#[repr(transparent)]`
         // `Opaque<scheduler::SchedulerState>` with the same size as that storage (asserted above),
-        // so the reference stays in bounds and covers every field. The caller holds one of the
-        // locks that `SchedulerState`'s safety invariant requires and restricts its use
-        // accordingly.
+        // so the reference stays in bounds and covers every field. The caller holds this
+        // thread's lock, as `SchedulerState`'s safety invariant requires.
         unsafe { &*self.scheduler_state.get().cast::<SchedulerState>() }
     }
 
@@ -2202,17 +2227,17 @@ impl Thread {
     ///
     /// Never dereference this pointer into a whole-struct `&scheduler::SchedulerState` or
     /// `&mut scheduler::SchedulerState` on a live/scheduled or `thread_list`-published thread:
-    /// `SchedulerState` has split lock guardianship (`Thread::lock` vs. `Scheduler::queue_lock_`
-    /// vs. lock-free `curr_cpu` and `last_cpu` reads). Forming a whole-struct reference is only
-    /// sound on an unscheduled, unqueued, unpublished test-only `Thread` when no other references
-    /// to its `SchedulerState` or any of its fields exist. Threads created via
-    /// [`create_with_priority`] are already published on the global `thread_list` (where
-    /// concurrent walkers such as `Thread::dump_all` may acquire `Thread::lock` and read
-    /// `Thread`-locked fields as well as `time_slice_ns` and `time_slice_used_ns` via
-    /// `dump_thread_full_raw`), so on such unstarted, unqueued test threads only raw-pointer field
-    /// projections to `queue_lock_`-guarded fields not read by `thread_list` walkers (such as
-    /// `start_time`, `finish_time`, and `subtree_invariants`) or `Thread`-locked fields with
-    /// `Thread::lock` held are free of concurrent `thread_list` readers.
+    /// `SchedulerState` has split lock guardianship (`Thread::lock` vs. `Scheduler::queue_lock_`).
+    /// Forming a whole-struct reference is only sound on an unscheduled, unqueued, unpublished
+    /// test-only `Thread` when no other references to its `SchedulerState` or any of its fields
+    /// exist. Threads created via [`create_with_priority`] are already published on the global
+    /// `thread_list` (where concurrent walkers such as `Thread::dump_all` may acquire
+    /// `Thread::lock` and read `Thread`-locked fields as well as `time_slice_ns` and
+    /// `time_slice_used_ns` via `dump_thread_full_raw`), so on such unstarted, unqueued test
+    /// threads only raw-pointer field projections to `queue_lock_`-guarded fields not read by
+    /// `thread_list` walkers (such as `start_time`, `finish_time`, and `subtree_invariants`) or
+    /// `Thread`-locked fields with `Thread::lock` held are free of concurrent `thread_list`
+    /// readers.
     ///
     /// # Safety-usable invariant
     ///

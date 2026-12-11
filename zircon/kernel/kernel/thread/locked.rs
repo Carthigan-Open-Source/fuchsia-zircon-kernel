@@ -41,8 +41,8 @@ impl<'p> ChainLockProof<'p, Thread> {
     /// Never dereferenced into a reference to the whole `scheduler::SchedulerState`: some of its
     /// fields (`start_time`, `finish_time`, `time_slice_*`, `activation_count`, and
     /// `subtree_invariants`) are guarded by the owning scheduler's `queue_lock_` rather than by
-    /// the thread's lock, and `curr_cpu`/`last_cpu` are read lock-free. Use the field-projecting
-    /// accessors below to reach the fields guarded by the thread's lock.
+    /// the thread's lock. Use the field-projecting accessors below to reach the fields readable
+    /// under the thread's lock.
     #[inline]
     fn scheduler_state_ptr(&self) -> *mut scheduler::SchedulerState {
         self.owner().scheduler_state.get().cast::<scheduler::SchedulerState>()
@@ -52,8 +52,8 @@ impl<'p> ChainLockProof<'p, Thread> {
     ///
     /// Only the single field is projected: a reference covering the whole struct would also
     /// cover members guarded by the scheduler's `queue_lock_` (`start_time`, `finish_time`,
-    /// `activation_count`, `subtree_invariants`, the run-queue node) and members read lock-free
-    /// (`curr_cpu`/`last_cpu`), none of which the thread lock alone may touch.
+    /// `activation_count`, `subtree_invariants`, the run-queue node), which the thread lock alone
+    /// may not touch.
     #[inline]
     fn state_ptr(&self) -> *mut ThreadStateKind {
         let p = self.scheduler_state_ptr();
