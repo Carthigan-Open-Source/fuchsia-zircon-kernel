@@ -120,13 +120,6 @@ asynchronous work items:
   across the loop (nested no-op under `zx_vcpu_enter`) so drops while
   `AutoVmcs` or `AutoVmcb` keeps interrupts disabled always enqueue rather than
   invoking the synchronous fallback.
-* Normal kernel console commands (`command_loop` in
-  `zircon/kernel/lib/console/mod.rs`, outside `COMMAND_LOCK` so destructors run
-  after the command finishes and releases the console lock; the panic shell
-  does not install a scope).
-* Standalone kernel diagnostics/boot paths that walk the job tree
-  (`mwd_thread` in `zircon/kernel/object/diagnostics.rs` and `ktrace_init_hook`
-  in `zircon/kernel/lib/ktrace/src/mod.rs`).
 
 If an outer `DeferredDeleteScope` is already installed on the current thread
 (for example, when `thread::current_exit` is reached from `zx_thread_exit` under

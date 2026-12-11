@@ -181,6 +181,15 @@ pub extern "C" fn rust_process_dispatcher_shareable_state(
     RefPtr::as_ptr(&process.state().shareable_state).cast_mut()
 }
 
+/// Looks up a process anywhere in the job tree by koid, returning an acquired reference or null.
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_process_dispatcher_lookup_process_by_id(
+    koid: zx_koid_t,
+) -> *mut ProcessDispatcher {
+    ProcessDispatcher::lookup_process_by_id(koid)
+        .map_or(core::ptr::null_mut(), |proc| RefPtr::into_raw(proc).cast_mut())
+}
+
 /// Notifies attached job debuggers that `thread` is starting `process`.
 ///
 /// # Safety

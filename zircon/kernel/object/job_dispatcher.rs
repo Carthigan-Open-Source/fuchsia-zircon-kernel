@@ -16,7 +16,6 @@ use super::root_job_observer::RootJobObserver;
 use super::singleton::get_root_job_dispatcher;
 use crate::counters::define_kcounter;
 use crate::kernel::deadline::{DurationUnknown, SlackMode, TimerSlack};
-use crate::kernel::deferred_deleter;
 use crate::kernel::task_runtime_stats::TaskRuntimeStats;
 use crate::ksync_kernel::{CriticalMutexOrderedPolicy, TrackedCriticalMutex};
 use core::cell::UnsafeCell;
@@ -607,22 +606,16 @@ impl JobDispatcher {
     }
 
     /// Calls the provided `func` on all live elements of `children`, which must be one of `jobs`
-    /// or `procs`. Either `func` must retain each `RefPtr` until after the lock (and any ancestor
-    /// job locks) is released, or a [`deferred_deleter::DeferredDeleteScope`] must be active on
-    /// the current thread so dropping a last `RefPtr` only enqueues destruction in O(1) without
-    /// running the destructor under the lock. Stops iterating early if `func` returns an error,
+    /// or `procs`. The callback must retain the `RefPtr` and not destroy it until after this
+    /// method returns and the lock is dropped. Stops iterating early if `func` returns an error,
     /// returning that error from this method.
     ///
     /// # Safety
     ///
     /// `children` must be the `jobs` or `procs` list of a `JobDispatcherState` whose `lock` the
     /// caller holds (projected from a live guard of that lock), and `func` must keep that `lock`
-    /// continuously held and must not mutate `children`. In addition, either `func` must retain
-    /// each `RefPtr` passed to it until after that `lock` (and any ancestor job locks) is
-    /// released, or a [`deferred_deleter::DeferredDeleteScope`] must be active on the current
-    /// thread so that dropping a last `RefPtr` only performs an O(1) deferred-delete enqueue and
-    /// does not invoke `T`'s destructor (which would unlink from `children` or acquire a job
-    /// lock) while `lock` is held.
+    /// continuously held, must not mutate `children`, and must retain each `RefPtr` passed to it
+    /// until after that `lock` is released.
     unsafe fn take_each_child_locked<T, Tag>(
         children: &DoublyLinkedList<NonNull<T>, Tag, TrackingSize>,
         mut func: impl FnMut(RefPtr<T>) -> Result<(), Status>,
@@ -659,9 +652,10 @@ impl JobDispatcher {
                 continue;
             };
 
-            // `cref` might be the last reference at this point. Pass ownership to `func`, which
-            // either keeps `cref` alive until after `lock` is released or runs under an active
-            // `DeferredDeleteScope` so dropping `cref` only enqueues destruction in O(1).
+            // `cref` might be the last reference at this point. If so,
+            // when we drop it in the next iteration the object dtor
+            // would be called here with the `lock` held. To avoid that we pass
+            // ownership of the refptr to the callback who is required to keep it alive.
             func(cref)?;
         }
 
@@ -1305,76 +1299,49 @@ impl JobDispatcher {
     /// locks held. Returns false if any methods of `je` return false; returns true
     /// otherwise.
     ///
-    /// Must not be called with any `JobDispatcher` lock held, and requires an
-    /// active [`deferred_deleter::DeferredDeleteScope`] on the current thread so
-    /// dropping visited child references only enqueues teardown in O(1) while
-    /// ancestor job locks are held.
+    /// Must not be called with this job's lock held.
     pub fn enumerate_children_recursive(&self, je: &mut dyn JobEnumerator) -> bool {
-        // SAFETY: `JobDispatcher` instances only exist post-boot (after `construct_first_thread` /
-        // `create_idle_thread` on every CPU), and `JobDispatcher` operations execute on an
-        // initialized `Thread` in blockable thread context (`!blocking_disallowed()`).
-        assert!(
-            unsafe { deferred_deleter::has_active_scope() },
-            "JobDispatcher::enumerate_children_recursive requires an active DeferredDeleteScope",
-        );
-        // SAFETY: The release-build assertion above verified that a `DeferredDeleteScope` is
-        // active on the current thread, and the `# Safety` contracts of
-        // `DeferredDeleteGuard::enter`, `leave_raw`, `detach_empty_on`, and
-        // `drain_and_detach_current` forbid dropping or detaching an active outermost scope (even
-        // when empty) while an inner operation relies on it, so no `je` callback can detach the
-        // enclosing scope during the recursive walk.
-        unsafe { self.enumerate_children_recursive_inner(je) }
-    }
-
-    /// Recursive body of [`Self::enumerate_children_recursive`].
-    ///
-    /// # Safety
-    ///
-    /// A [`deferred_deleter::DeferredDeleteScope`] must be active on the current thread for the
-    /// entire recursive walk so that dropping a child `RefPtr` inside
-    /// [`Self::take_each_child_locked`] only performs an O(1) deferred-delete enqueue instead of
-    /// invoking `~ProcessDispatcher` / `~JobDispatcher` while ancestor `JobDispatcher` locks are
-    /// held.
-    unsafe fn enumerate_children_recursive_inner(&self, je: &mut dyn JobEnumerator) -> bool {
         self.state().canary.assert();
 
-        // As `enumerate_children_recursive_inner` will recurse we need to give a lock order to the
-        // guard.
-        ksync::lock!(
-            let guard = self.state().lock_lock_policy_with::<CriticalMutexOrderedPolicy>(
-                self.lock_order()
-            )
-        );
+        // Snapshot references are returned out of the lock block so they drop after `guard`.
+        let (proc_refs, jobs_refs, result) = {
+            // As enumerate_children_recursive will recurse we need to give a lock order to the
+            // guard.
+            ksync::lock!(
+                let guard = self.state().lock_lock_policy_with::<CriticalMutexOrderedPolicy>(
+                    self.lock_order()
+                )
+            );
 
-        let mut visit_proc = |proc: RefPtr<ProcessDispatcher>| {
-            if je.on_process(&proc) { Ok(()) } else { Err(Status::STOP) }
-        };
-        // SAFETY: `guard` holds `lock`, from which `procs` is projected; `visit_proc` keeps
-        // `guard` continuously held without mutating `procs`; and the caller guarantees an active
-        // `DeferredDeleteScope` on this thread, so dropping `proc` at the end of `visit_proc`
-        // only enqueues destruction in O(1) without running `~ProcessDispatcher` under any job
-        // lock.
-        if unsafe { Self::take_each_child_locked(guard.procs(), &mut visit_proc) }.is_err() {
-            return false;
-        }
-
-        let mut visit_job = |job: RefPtr<JobDispatcher>| {
-            if !je.on_job(&job) {
-                return Err(Status::STOP);
-            }
-            // TODO(kulakowski): This recursive call can overflow the stack.
-            // SAFETY: The caller guarantees a `DeferredDeleteScope` is active on this thread.
-            if unsafe { job.enumerate_children_recursive_inner(je) } {
-                Ok(())
+            // SAFETY: `guard` holds `lock`, from which `procs` is projected.
+            let (proc_refs, status) = unsafe {
+                Self::for_each_child_in_locked(guard.procs(), |proc| {
+                    if je.on_process(proc) { Ok(()) } else { Err(Status::STOP) }
+                })
+            };
+            if status.is_ok() {
+                // SAFETY: `guard` holds `lock`, from which `jobs` is projected.
+                let (jobs_refs, status) = unsafe {
+                    Self::for_each_child_in_locked(guard.jobs(), |job| {
+                        if !je.on_job(job) {
+                            return Err(Status::STOP);
+                        }
+                        // TODO(kulakowski): This recursive call can overflow the stack.
+                        if job.enumerate_children_recursive(je) {
+                            Ok(())
+                        } else {
+                            Err(Status::STOP)
+                        }
+                    })
+                };
+                (proc_refs, jobs_refs, status)
             } else {
-                Err(Status::STOP)
+                (proc_refs, LiveRefsArray::new(), status)
             }
         };
-        // SAFETY: `guard` holds `lock`, from which `jobs` is projected; `visit_job` keeps `guard`
-        // continuously held without mutating `jobs`; and the caller guarantees an active
-        // `DeferredDeleteScope` on this thread, so dropping `job` at the end of `visit_job` only
-        // enqueues destruction in O(1) without running `~JobDispatcher` under any job lock.
-        unsafe { Self::take_each_child_locked(guard.jobs(), &mut visit_job) }.is_ok()
+
+        drop((proc_refs, jobs_refs));
+        result.is_ok()
     }
 
     /// Looks up a direct child process of this job given its koid.
@@ -1664,7 +1631,6 @@ impl JobDispatcher {
 #[unittest::suite(name = "job_dispatcher_tests")]
 mod job_dispatcher_tests {
     use super::super::channel_dispatcher::ChannelDispatcher;
-    use super::super::event_dispatcher::EventDispatcher;
     use super::super::handle::KernelHandle;
     use super::{
         DEBUG_EXCEPTIONATE_INLINE_COUNT, JobDispatcher, JobEnumerator, OOM_BIT_JOB_ARRAY_SIZE,
@@ -1673,25 +1639,21 @@ mod job_dispatcher_tests {
     };
     use crate::arch_rs::UserEntryState;
     use crate::kernel::deadline::{DurationUnknown, SlackMode, TimerSlack};
-    use crate::kernel::deferred_deleter::tests::channel_owning_event_handle;
-    use crate::kernel::deferred_deleter::{DeferredDeleteGuard, DeferredDeleteScope};
     use crate::kernel::event::AutounsignalEvent;
     use crate::kernel::task_runtime_stats::TaskRuntimeStats;
     use crate::kernel::thread;
-    use crate::kernel::wait_queue::Interruptible;
     use crate::object::{
         Dispatcher, ProcessDispatcher, ProcessState, ThreadDispatcher, get_root_job_dispatcher,
     };
-    use crate::platform_rs::timer::{DurationMono, InstantMono, current_mono_time};
+    use crate::platform_rs::timer::InstantMono;
     use core::cell::UnsafeCell;
     use core::ffi::c_void;
-    use core::mem::MaybeUninit;
     use core::sync::atomic::{AtomicBool, Ordering};
     use fbl::RefPtr;
     use pin_init::{PinInit, pin_data, pin_init, stack_pin_init};
     use unittest::{
-        assert_eq, assert_false, assert_gt, assert_ok, assert_true, expect_eq, expect_err,
-        expect_false, expect_ok, expect_true, unwrap_ok,
+        assert_eq, assert_false, assert_gt, assert_true, expect_eq, expect_err, expect_false,
+        expect_ok, expect_true, unwrap_ok,
     };
     use zx_status::Status;
     use zx_types::{
@@ -1824,20 +1786,6 @@ mod job_dispatcher_tests {
         }
     }
 
-    /// Calls `enumerate_children_recursive` inside a fresh `DeferredDeleteScope` so unit tests
-    /// running without an entry-point scope satisfy its active-scope requirement.
-    fn enumerate_children_recursive_scoped(
-        job: &JobDispatcher,
-        je: &mut dyn JobEnumerator,
-    ) -> bool {
-        let mut scope = MaybeUninit::<DeferredDeleteScope>::uninit();
-        // SAFETY: `scope` is fresh stack storage not active on any thread, and `_guard` drops at
-        // function exit on this test thread in blockable context with interrupts enabled and no
-        // locks held.
-        let _guard = unsafe { DeferredDeleteGuard::enter(&mut scope) };
-        job.enumerate_children_recursive(je)
-    }
-
     /// JobDispatcherJobEnumerator
     #[test]
     fn test_job_enumerator() {
@@ -1845,7 +1793,7 @@ mod job_dispatcher_tests {
         let root_job = get_root_job_dispatcher();
         // Enumerating the children will not add the root job itself. Add it explicitly.
         job_enumerator.add_entry(root_job.get_koid(), ZX_KOID_INVALID);
-        enumerate_children_recursive_scoped(root_job, &mut job_enumerator);
+        root_job.enumerate_children_recursive(&mut job_enumerator);
 
         assert_false!(job_enumerator.badness, "A pointer was unexpectedly null.");
         assert_false!(job_enumerator.called_after_stop, "Return false didn't halt Enumeration.");
@@ -1953,7 +1901,7 @@ mod job_dispatcher_tests {
             action: ZX_POL_ACTION_ALLOW,
         };
 
-        expect_true!(enumerate_children_recursive_scoped(parent_job.dispatcher(), &mut enumerator));
+        expect_true!(parent_job.dispatcher().enumerate_children_recursive(&mut enumerator));
         expect_true!(enumerator.visited);
         expect_eq!(enumerator.action, ZX_POL_ACTION_DENY);
 
@@ -2459,7 +2407,7 @@ mod job_dispatcher_tests {
 
         // Full walk visits processes before child jobs at each level and returns `true`.
         let mut full = EnumState::new(ZX_KOID_INVALID, ZX_KOID_INVALID);
-        expect_true!(enumerate_children_recursive_scoped(&root, &mut full));
+        expect_true!(root.enumerate_children_recursive(&mut full));
         expect_false!(full.called_after_stop);
         expect_eq!(full.proc_count, 3);
         expect_true!(full.procs[..3] == [p1_koid, p2_koid, c1_p_koid]);
@@ -2469,7 +2417,7 @@ mod job_dispatcher_tests {
         // Returning `false` from `on_process` on a direct child stops before sibling processes and
         // child jobs.
         let mut stop_direct_proc = EnumState::new(ZX_KOID_INVALID, p1_koid);
-        expect_false!(enumerate_children_recursive_scoped(&root, &mut stop_direct_proc));
+        expect_false!(root.enumerate_children_recursive(&mut stop_direct_proc));
         expect_false!(stop_direct_proc.called_after_stop);
         expect_eq!(stop_direct_proc.proc_count, 1);
         expect_true!(stop_direct_proc.procs[..1] == [p1_koid]);
@@ -2478,7 +2426,7 @@ mod job_dispatcher_tests {
         // Returning `false` from `on_process` inside a child job propagates out without visiting
         // deeper jobs or remaining sibling jobs.
         let mut stop_nested_proc = EnumState::new(ZX_KOID_INVALID, c1_p_koid);
-        expect_false!(enumerate_children_recursive_scoped(&root, &mut stop_nested_proc));
+        expect_false!(root.enumerate_children_recursive(&mut stop_nested_proc));
         expect_false!(stop_nested_proc.called_after_stop);
         expect_eq!(stop_nested_proc.proc_count, 3);
         expect_true!(stop_nested_proc.procs[..3] == [p1_koid, p2_koid, c1_p_koid]);
@@ -2487,7 +2435,7 @@ mod job_dispatcher_tests {
 
         // Returning `false` from `on_job` skips recursing into that job and skips sibling jobs.
         let mut stop_job = EnumState::new(j1_koid, ZX_KOID_INVALID);
-        expect_false!(enumerate_children_recursive_scoped(&root, &mut stop_job));
+        expect_false!(root.enumerate_children_recursive(&mut stop_job));
         expect_false!(stop_job.called_after_stop);
         expect_eq!(stop_job.proc_count, 2);
         expect_true!(stop_job.procs[..2] == [p1_koid, p2_koid]);
@@ -2850,292 +2798,6 @@ mod job_dispatcher_tests {
             let retcode = unwrap_ok!(unsafe { worker.join(InstantMono::INFINITE) });
             expect_eq!(retcode, 0);
         }
-    }
-
-    /// Timeout for cross-thread waits in `test_enumerate_children_recursive_defers_drops`.
-    const DROP_RACE_TIMEOUT: DurationMono = DurationMono::from_seconds(10);
-
-    /// Shared context for concurrently dropping external references to a visited child process and
-    /// grandchild job during `enumerate_children_recursive`.
-    #[pin_data]
-    struct EnumDropRaceCtx {
-        /// Signaled from `on_process` so the worker drops its `KernelHandle<ProcessDispatcher>`.
-        #[pin]
-        drop_proc_start: AutounsignalEvent,
-        /// Signaled by the worker after dropping `proc_handle`.
-        #[pin]
-        drop_proc_done: AutounsignalEvent,
-        /// Signaled from `on_job` on the grandchild job so the worker drops its `RefPtr`.
-        #[pin]
-        drop_job_start: AutounsignalEvent,
-        /// Signaled by the worker after dropping `grandchild_job`.
-        #[pin]
-        drop_job_done: AutounsignalEvent,
-        /// Set on early test exit so the worker wakes and returns promptly.
-        aborted: AtomicBool,
-        /// Worker's external handle to the child process, written before `drop_proc_start`.
-        proc_handle: UnsafeCell<Option<KernelHandle<ProcessDispatcher>>>,
-        /// Worker's external reference to the grandchild job, written before `drop_job_start`.
-        grandchild_job: UnsafeCell<Option<RefPtr<JobDispatcher>>>,
-    }
-
-    // SAFETY: All non-`UnsafeCell` fields (`AutounsignalEvent`s and `AtomicBool`) are `Sync`. The
-    // `UnsafeCell` fields (`proc_handle` and `grandchild_job`) are initialized by the test thread
-    // before spawning `enum_drop_race_worker`, accessed exclusively by that single worker thread
-    // after synchronizing through `drop_proc_start` / `drop_job_start`, and only dropped by the
-    // test thread after `worker.join` completes.
-    unsafe impl Sync for EnumDropRaceCtx {}
-
-    impl EnumDropRaceCtx {
-        /// Initializes an `EnumDropRaceCtx` in-place.
-        fn init(
-            proc_handle: KernelHandle<ProcessDispatcher>,
-            grandchild_job: RefPtr<JobDispatcher>,
-        ) -> impl PinInit<Self, core::convert::Infallible> {
-            pin_init!(Self {
-                drop_proc_start <- AutounsignalEvent::init(false),
-                drop_proc_done <- AutounsignalEvent::init(false),
-                drop_job_start <- AutounsignalEvent::init(false),
-                drop_job_done <- AutounsignalEvent::init(false),
-                aborted: AtomicBool::new(false),
-                proc_handle: UnsafeCell::new(Some(proc_handle)),
-                grandchild_job: UnsafeCell::new(Some(grandchild_job)),
-            })
-        }
-
-        /// Wakes any main-thread waiter with an error and returns a nonzero worker exit code.
-        fn fail_worker(&self) -> i32 {
-            self.drop_proc_done.signal_result(Status::INTERNAL);
-            self.drop_job_done.signal_result(Status::INTERNAL);
-            1
-        }
-    }
-
-    /// Worker entry point that drops the external child process handle and grandchild job
-    /// reference while `enumerate_children_recursive` is walking the tree.
-    extern "C" fn enum_drop_race_worker(arg: *mut c_void) -> i32 {
-        // SAFETY: `arg` was produced by `core::ptr::from_ref(ctx).cast_mut().cast()` for a `Sync`
-        // stack-pinned `EnumDropRaceCtx` that outlives this worker thread because the test joins
-        // it before returning.
-        let ctx: &EnumDropRaceCtx = unsafe { &*arg.cast_const().cast::<EnumDropRaceCtx>() };
-        let deadline = current_mono_time() + DROP_RACE_TIMEOUT;
-
-        if ctx.drop_proc_start.wait_deadline(deadline, Interruptible::No).is_err() {
-            return ctx.fail_worker();
-        }
-        if ctx.aborted.load(Ordering::Relaxed) {
-            return 0;
-        }
-        // SAFETY: `drop_proc_start` synchronized-with the main thread after `proc_handle` was
-        // initialized, and only this worker touches `proc_handle`.
-        let proc_handle = unsafe { (*ctx.proc_handle.get()).take() };
-        let Some(proc_handle) = proc_handle else {
-            return ctx.fail_worker();
-        };
-        drop(proc_handle);
-        ctx.drop_proc_done.signal();
-
-        if ctx.drop_job_start.wait_deadline(deadline, Interruptible::No).is_err() {
-            return ctx.fail_worker();
-        }
-        if ctx.aborted.load(Ordering::Relaxed) {
-            return 0;
-        }
-        // SAFETY: `drop_job_start` synchronized-with the main thread after `grandchild_job` was
-        // initialized, and only this worker touches `grandchild_job`.
-        let grandchild_job = unsafe { (*ctx.grandchild_job.get()).take() };
-        let Some(grandchild_job) = grandchild_job else {
-            return ctx.fail_worker();
-        };
-        drop(grandchild_job);
-        ctx.drop_job_done.signal();
-
-        0
-    }
-
-    /// Recursive enumeration defers dropped child process and job destructors past all job locks.
-    #[test]
-    fn test_enumerate_children_recursive_defers_drops() {
-        /// Walks `root`, triggering concurrent worker drops of `child_proc` and `grandchild_job`
-        /// and checking while `root`'s lock is still held that neither destructor has run yet.
-        struct DropObserver<'a> {
-            /// Shared synchronization context with the worker thread.
-            ctx: &'a EnumDropRaceCtx,
-            /// Koid of the visited child process.
-            child_proc_koid: zx_koid_t,
-            /// Koid of the visited grandchild job.
-            grandchild_koid: zx_koid_t,
-            /// Koid of the trailing sibling job visited after both subtrees return.
-            sibling_koid: zx_koid_t,
-            /// Event owned by `proc_job`'s exceptionate; handle count drops to 0 on
-            /// `~ProcessDispatcher` -> `~JobDispatcher`.
-            proc_event: &'a RefPtr<EventDispatcher>,
-            /// Event owned by `grandchild_job`'s exceptionate; handle count drops to 0 on
-            /// `~JobDispatcher`.
-            job_event: &'a RefPtr<EventDispatcher>,
-            /// Extra reference held across `proc_job`'s unlock so the worker's
-            /// `remove_child_process` completes and leaves this as the sole remaining ref.
-            held_proc: Option<RefPtr<ProcessDispatcher>>,
-            /// Whether `on_process` saw `child_proc`.
-            saw_proc: bool,
-            /// Whether `on_job` saw `grandchild_job`.
-            saw_grandchild: bool,
-            /// Whether `on_job` saw `sibling`.
-            saw_sibling: bool,
-            /// Whether the worker waits succeeded before timeout.
-            worker_waits_ok: bool,
-            /// `proc_event.current_handle_count()` observed under `root`'s lock after `held_proc`
-            /// was dropped.
-            proc_event_handles_under_lock: u32,
-            /// `job_event.current_handle_count()` observed under `root`'s lock after
-            /// `grandchild_job`'s parent frame returned.
-            job_event_handles_under_lock: u32,
-        }
-
-        impl JobEnumerator for DropObserver<'_> {
-            fn on_process(&mut self, proc: &ProcessDispatcher) -> bool {
-                if proc.get_koid() == self.child_proc_koid {
-                    self.saw_proc = true;
-                    self.held_proc = Some(RefPtr::from_ref(proc));
-                    self.ctx.drop_proc_start.signal();
-                }
-                true
-            }
-
-            fn on_job(&mut self, job: &JobDispatcher) -> bool {
-                let koid = job.get_koid();
-                let deadline = current_mono_time() + DROP_RACE_TIMEOUT;
-                if koid == self.grandchild_koid {
-                    self.saw_grandchild = true;
-                    self.ctx.drop_job_start.signal();
-                    if self.ctx.drop_job_done.wait_deadline(deadline, Interruptible::No).is_err() {
-                        self.worker_waits_ok = false;
-                        return false;
-                    }
-                } else if koid == self.sibling_koid {
-                    self.saw_sibling = true;
-                    if self.ctx.drop_proc_done.wait_deadline(deadline, Interruptible::No).is_err() {
-                        self.worker_waits_ok = false;
-                        return false;
-                    }
-                    // Drop the sole remaining reference to `child_proc` while `root`'s lock is
-                    // still held; `~ProcessDispatcher` must be deferred until `root`'s lock drops.
-                    drop(self.held_proc.take());
-                    self.proc_event_handles_under_lock = self.proc_event.current_handle_count();
-                    self.job_event_handles_under_lock = self.job_event.current_handle_count();
-                }
-                true
-            }
-        }
-
-        let root = make_job();
-        let _kill_root = zr::defer(|| {
-            root.kill(0);
-        });
-
-        // Place `proc_job` one level below `proc_parent` so `root` does not retain a reference to
-        // `proc_job` while visiting `sibling`; `child_proc` is therefore the sole reference
-        // keeping `proc_job` (and `proc_event`'s channel) alive.
-        let proc_parent = make_child(&root);
-        let proc_job = make_child(&proc_parent);
-        let proc_job_koid = proc_job.get_koid();
-        let (proc_ch, proc_event) = unwrap_ok!(channel_owning_event_handle());
-        assert_ok!(proc_job.exceptionate().set_channel(proc_ch, 0, 0));
-        let (child_proc_handle, _rights, vmar_handle, _vmar_rights) = unwrap_ok!(
-            ProcessDispatcher::create(proc_job.clone(), b"enum-defer-proc", 0),
-            "process created"
-        );
-        drop(vmar_handle);
-        let child_proc_koid = child_proc_handle.dispatcher().get_koid();
-        drop(proc_job);
-
-        let job_parent = make_child(&root);
-        let grandchild_job = make_child(&job_parent);
-        let grandchild_koid = grandchild_job.get_koid();
-        let (job_ch, job_event) = unwrap_ok!(channel_owning_event_handle());
-        assert_ok!(grandchild_job.exceptionate().set_channel(job_ch, 0, 0));
-
-        let sibling = make_child(&root);
-        let sibling_koid = sibling.get_koid();
-
-        expect_eq!(proc_event.current_handle_count(), 1);
-        expect_eq!(job_event.current_handle_count(), 1);
-
-        stack_pin_init!(let ctx = EnumDropRaceCtx::init(child_proc_handle, grandchild_job));
-        let ctx: &EnumDropRaceCtx = &ctx;
-        // SAFETY: `EnumDropRaceCtx: Sync`, `enum_drop_race_worker` only forms a shared
-        // `&EnumDropRaceCtx` from `arg`, and `abort_worker` (or the normal `join` below) joins
-        // `worker` before `ctx` goes out of scope.
-        let worker = unwrap_ok!(unsafe {
-            thread::spawn(
-                c"job_enum_drop".as_ptr(),
-                enum_drop_race_worker,
-                core::ptr::from_ref(ctx).cast_mut().cast(),
-            )
-        });
-        let mut abort_worker = zr::defer(|| {
-            ctx.aborted.store(true, Ordering::Relaxed);
-            ctx.drop_proc_start.signal();
-            ctx.drop_job_start.signal();
-            // SAFETY: `abort_worker` is cancelled immediately after the normal `join` below
-            // succeeds, so it only runs on early return before `worker` has been joined
-            // (including if the timed `join` returns `Err`, which leaves `worker` valid).
-            let _ = unsafe { worker.join(InstantMono::INFINITE) };
-        });
-
-        let mut enumerator = DropObserver {
-            ctx,
-            child_proc_koid,
-            grandchild_koid,
-            sibling_koid,
-            proc_event: &proc_event,
-            job_event: &job_event,
-            held_proc: None,
-            saw_proc: false,
-            saw_grandchild: false,
-            saw_sibling: false,
-            worker_waits_ok: true,
-            proc_event_handles_under_lock: 0,
-            job_event_handles_under_lock: 0,
-        };
-
-        let walk_ok = {
-            let mut outer_scope = MaybeUninit::<DeferredDeleteScope>::uninit();
-            // SAFETY: `outer_scope` is fresh stack storage not active on any thread, and
-            // `_outer_guard` drops at block exit on this thread in blockable thread context with
-            // interrupts enabled and no locks held.
-            let _outer_guard = unsafe { DeferredDeleteGuard::enter(&mut outer_scope) };
-
-            let walk_ok = root.enumerate_children_recursive(&mut enumerator);
-
-            // Both dispatchers must remain queued on the caller's `DeferredDeleteScope` until
-            // `_outer_guard` unwinds.
-            expect_eq!(proc_event.current_handle_count(), 1);
-            expect_eq!(job_event.current_handle_count(), 1);
-
-            walk_ok
-        };
-
-        // SAFETY: `worker` has not been joined yet, and `abort_worker` only runs if this `join`
-        // returns `Err` (which leaves `worker` unjoined and valid) before `abort_worker.cancel()`
-        // below.
-        let retcode = unwrap_ok!(unsafe { worker.join(current_mono_time() + DROP_RACE_TIMEOUT) });
-        abort_worker.cancel();
-        expect_eq!(retcode, 0);
-
-        expect_true!(walk_ok);
-        expect_true!(enumerator.saw_proc);
-        expect_true!(enumerator.saw_grandchild);
-        expect_true!(enumerator.saw_sibling);
-        expect_true!(enumerator.worker_waits_ok);
-        expect_eq!(enumerator.proc_event_handles_under_lock, 1);
-        expect_eq!(enumerator.job_event_handles_under_lock, 1);
-
-        // Once the caller's scope has unwound, both dispatchers are destroyed and unlinked.
-        expect_eq!(proc_event.current_handle_count(), 0);
-        expect_eq!(job_event.current_handle_count(), 0);
-        expect_true!(proc_parent.lookup_job_by_id(proc_job_koid).is_none());
-        expect_true!(job_parent.lookup_job_by_id(grandchild_koid).is_none());
     }
 }
 

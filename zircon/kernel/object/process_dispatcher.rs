@@ -1805,9 +1805,6 @@ impl ProcessDispatcher {
 
     /// Looks up a process given its koid.
     /// Returns `None` if not found.
-    ///
-    /// Requires an active `DeferredDeleteScope` on the current thread (as required by
-    /// [`JobDispatcher::enumerate_children_recursive`]).
     pub fn lookup_process_by_id(koid: zx_koid_t) -> Option<RefPtr<Self>> {
         let mut finder = FindProcessByKoid::new(koid);
         get_root_job_dispatcher().enumerate_children_recursive(&mut finder);
@@ -2254,10 +2251,8 @@ mod tests {
     use super::super::singleton::get_root_job_dispatcher;
     use super::{PRIVATE_ASPACE_BASE, ProcessDispatcher, ProcessState, SHARED_ASPACE_BASE};
     use crate::kernel::deadline::SlackMode;
-    use crate::kernel::deferred_deleter::{DeferredDeleteGuard, DeferredDeleteScope};
-    use core::mem::MaybeUninit;
     use fbl::RefPtr;
-    use unittest::{expect_eq, expect_false, expect_ok, expect_true, unwrap_ok, unwrap_some};
+    use unittest::{expect_eq, expect_false, expect_ok, expect_true, unwrap_ok};
     use zx_status::Status;
     use zx_types::{
         ZX_INFO_PROCESS_FLAG_EXITED, ZX_INFO_PROCESS_FLAG_STARTED, ZX_JOB_POL_ABSOLUTE,
@@ -2478,12 +2473,6 @@ mod tests {
     /// lookup_process_by_id walks the singleton root job tree and stops finding dead processes.
     #[test]
     fn test_lookup_process_by_id() {
-        let mut scope = MaybeUninit::<DeferredDeleteScope>::uninit();
-        // SAFETY: `scope` is fresh stack storage not active on any thread, and `_guard` drops at
-        // function exit on this test thread in blockable context with interrupts enabled and no
-        // locks held.
-        let _guard = unsafe { DeferredDeleteGuard::enter(&mut scope) };
-
         let private_job = make_job();
         let (private_proc, _rights, _vmar, _vmar_rights) = unwrap_ok!(
             ProcessDispatcher::create(private_job, b"k-ut-proc-priv", 0),
@@ -2504,8 +2493,7 @@ mod tests {
         );
         let koid = process.dispatcher().get_koid();
 
-        let found =
-            unwrap_some!(ProcessDispatcher::lookup_process_by_id(koid), "found in root job tree");
+        let found = ProcessDispatcher::lookup_process_by_id(koid).expect("found in root job tree");
         expect_true!(RefPtr::ptr_eq(&found, process.dispatcher()));
         drop(found);
 

@@ -228,11 +228,7 @@ pub fn sys_debug_send_command(
             // (when lockdep is enabled), and `sys_debug_send_command` holds no spinlocks,
             // `ChainLockTransaction`, or untracked locks.
             unsafe { drain_current() };
-            // SAFETY: Syscall handlers execute after `LK_INIT_LEVEL_HEAP` (`console_init`) on an
-            // initialized user `Thread` in blockable thread context (`!blocking_disallowed()`)
-            // with interrupts enabled and no spinlocks, `ChainLockTransaction`, or other locks
-            // held.
-            let status = unsafe { crate::console::console_run_script(cmd_str) };
+            let status = crate::console::console_run_script(cmd_str);
             Status::ok(status)
         }
         _ => {

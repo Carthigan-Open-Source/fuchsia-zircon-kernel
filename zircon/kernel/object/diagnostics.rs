@@ -60,8 +60,6 @@ use crate::console::{CMD_AVAIL_NORMAL, CmdArgs, static_command};
 #[cfg(console_enabled)]
 use crate::kernel::deadline::SlackMode;
 #[cfg(console_enabled)]
-use crate::kernel::deferred_deleter::{DeferredDeleteGuard, DeferredDeleteScope};
-#[cfg(console_enabled)]
 use crate::kernel::thread;
 #[cfg(console_enabled)]
 use crate::platform_rs::timer::DurationMono;
@@ -69,8 +67,6 @@ use crate::platform_rs::timer::DurationMono;
 use crate::vm::vm_object::ChildType;
 #[cfg(console_enabled)]
 use core::ffi::{c_int, c_void};
-#[cfg(console_enabled)]
-use core::mem::MaybeUninit;
 #[cfg(console_enabled)]
 use core::ptr;
 #[cfg(console_enabled)]
@@ -1443,12 +1439,6 @@ extern "C" fn hwd_thread(_arg: *mut c_void) -> i32 {
 extern "C" fn mwd_thread(_arg: *mut c_void) -> i32 {
     loop {
         let _ = thread::sleep_relative(DurationMono::from_seconds(1));
-        let mut delete_scope = MaybeUninit::<DeferredDeleteScope>::uninit();
-        // SAFETY: `delete_scope` is fresh stack storage not active on any thread, and
-        // `_deferred_delete` drops at loop-body exit before the next sleep. `mwd_thread` runs on
-        // an initialized kernel `Thread` in blockable thread context (`!blocking_disallowed()`)
-        // with interrupts enabled and no locks held.
-        let _deferred_delete = unsafe { DeferredDeleteGuard::enter(&mut delete_scope) };
         dump_process_memory_usage("MemoryHog! ", MWD_LIMIT_BYTES.load(Ordering::Relaxed));
     }
 }

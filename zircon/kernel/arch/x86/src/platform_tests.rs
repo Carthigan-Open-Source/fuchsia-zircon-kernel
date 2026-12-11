@@ -169,31 +169,25 @@ mod tests {
         }
     }
 
-    #[cfg(console_enabled)]
-    fn run_script_locked(script: &str) -> i32 {
-        // SAFETY: `x64_platform_tests` execute on a dedicated unittest `Thread` spawned by
-        // `run_unittests` (which holds `COMMAND_LOCK` on its parent thread), in blockable thread
-        // context (`!blocking_disallowed()`) with interrupts enabled and no spinlocks,
-        // `ChainLockTransaction`, or conflicting locks held.
-        unsafe { console_run_script_locked(script) }
-    }
-
     /// Tests kernel `cpu` console commands.
     #[test]
     fn test_x64_msrs_k_commands() {
         #[cfg(console_enabled)]
         {
-            expect_eq!(ZX_OK, run_script_locked("cpu features"));
-            expect_eq!(ZX_OK, run_script_locked("cpu rdmsr 0 0x10"));
-            expect_eq!(Status::BAD_STATE.into_raw(), run_script_locked("cpu rdmsr 9999 0x10"));
+            expect_eq!(ZX_OK, console_run_script_locked("cpu features"));
+            expect_eq!(ZX_OK, console_run_script_locked("cpu rdmsr 0 0x10"));
+            expect_eq!(
+                Status::BAD_STATE.into_raw(),
+                console_run_script_locked("cpu rdmsr 9999 0x10")
+            );
             expect_eq!(
                 Status::INVALID_ARGS.into_raw(),
-                run_script_locked("cpu rdmsr 0 0x100000000")
+                console_run_script_locked("cpu rdmsr 0 0x100000000")
             );
             // Verify that reading an unimplemented MSR via the debug console does not panic the
             // kernel with #GP(0) (on TCG this returns 0, while on hardware/KVM
             // `read_msr_safe_on_cpu` catches the #GP fault and returns an error status).
-            let _ = run_script_locked("cpu rdmsr 0 0xdeadbeef");
+            let _ = console_run_script_locked("cpu rdmsr 0 0xdeadbeef");
         }
     }
 
@@ -207,36 +201,36 @@ mod tests {
             if boot_opts.x86_hwp {
                 // If we don't support HWP, expect every command to just return "not supported".
                 if !intel_hwp_supported(&RealCpuId) {
-                    expect_eq!(Status::NOT_SUPPORTED.into_raw(), run_script_locked("hwp"));
+                    expect_eq!(Status::NOT_SUPPORTED.into_raw(), console_run_script_locked("hwp"));
                 } else {
                     let err_invalid_args = Status::INVALID_ARGS.into_raw();
 
                     // Test top-level parsing.
-                    expect_eq!(err_invalid_args, run_script_locked("hwp"));
-                    expect_eq!(err_invalid_args, run_script_locked("hwp invalid"));
-                    expect_eq!(err_invalid_args, run_script_locked("hwp 3"));
+                    expect_eq!(err_invalid_args, console_run_script_locked("hwp"));
+                    expect_eq!(err_invalid_args, console_run_script_locked("hwp invalid"));
+                    expect_eq!(err_invalid_args, console_run_script_locked("hwp 3"));
 
                     // Set policy.
-                    expect_eq!(err_invalid_args, run_script_locked("hwp set-policy"));
+                    expect_eq!(err_invalid_args, console_run_script_locked("hwp set-policy"));
                     expect_eq!(
                         err_invalid_args,
-                        run_script_locked("hwp set-policy invalid-policy")
+                        console_run_script_locked("hwp set-policy invalid-policy")
                     );
-                    expect_eq!(err_invalid_args, run_script_locked("hwp set-policy 3"));
+                    expect_eq!(err_invalid_args, console_run_script_locked("hwp set-policy 3"));
                     expect_eq!(
                         err_invalid_args,
-                        run_script_locked("hwp set-policy performance 42")
+                        console_run_script_locked("hwp set-policy performance 42")
                     );
-                    expect_eq!(ZX_OK, run_script_locked("hwp set-policy performance"));
-                    expect_eq!(ZX_OK, run_script_locked("hwp set-policy power-save"));
+                    expect_eq!(ZX_OK, console_run_script_locked("hwp set-policy performance"));
+                    expect_eq!(ZX_OK, console_run_script_locked("hwp set-policy power-save"));
 
                     // Set Freq.
-                    expect_eq!(err_invalid_args, run_script_locked("hwp set-freq"));
-                    expect_eq!(err_invalid_args, run_script_locked("hwp set-freq 0"));
-                    expect_eq!(err_invalid_args, run_script_locked("hwp set-freq 256"));
-                    expect_eq!(err_invalid_args, run_script_locked("hwp set-freq 10 10"));
-                    expect_eq!(ZX_OK, run_script_locked("hwp set-freq 100"));
-                    expect_eq!(ZX_OK, run_script_locked("hwp set-freq 255"));
+                    expect_eq!(err_invalid_args, console_run_script_locked("hwp set-freq"));
+                    expect_eq!(err_invalid_args, console_run_script_locked("hwp set-freq 0"));
+                    expect_eq!(err_invalid_args, console_run_script_locked("hwp set-freq 256"));
+                    expect_eq!(err_invalid_args, console_run_script_locked("hwp set-freq 10 10"));
+                    expect_eq!(ZX_OK, console_run_script_locked("hwp set-freq 100"));
+                    expect_eq!(ZX_OK, console_run_script_locked("hwp set-freq 255"));
 
                     // Restore the policy to default across all CPUs.
                     let policy = boot_opts.x86_hwp_policy;

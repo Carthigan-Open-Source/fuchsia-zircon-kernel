@@ -5,7 +5,6 @@
 // https://opensource.org/licenses/MIT
 
 use crate::arch_rs::{InterruptDisableGuard, curr_cpu_num, max_num_cpus};
-use crate::kernel::deferred_deleter::{DeferredDeleteGuard, DeferredDeleteScope};
 use crate::kernel::mp::{self, MpIpiTarget, cpu_num_to_mask, sync_exec};
 use crate::kernel::thread::{FxtRef, ThreadPtr, current_get};
 use crate::kernel::types::BOOT_CPU_ID;
@@ -17,7 +16,7 @@ use crate::user_copy::UserOutPtr;
 use boot_options::BootOptions;
 use core::convert::Infallible;
 use core::ffi::CStr;
-use core::mem::{ManuallyDrop, MaybeUninit};
+use core::mem::ManuallyDrop;
 use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicUsize, Ordering};
 use core::{fmt, ptr, slice};
@@ -1996,12 +1995,6 @@ fn ktrace_init_hook(_level: init::LkInitLevel) {
         dprintf!(INFO, "ktrace: delaying buffer allocation\n");
     }
 
-    let mut delete_scope = MaybeUninit::<DeferredDeleteScope>::uninit();
-    // SAFETY: `delete_scope` is fresh stack storage not active on any thread, and
-    // `_deferred_delete` drops normally at function exit. `ktrace_init_hook` runs at
-    // `LK_INIT_LEVEL_USER - 1` on the initialized `bootstrap2` thread in blockable thread context
-    // (`!blocking_disallowed()`) with interrupts enabled and no locks held.
-    let _deferred_delete = unsafe { DeferredDeleteGuard::enter(&mut delete_scope) };
     GLOBAL_KTRACE.init(bufsize, initial_grpmask);
 }
 

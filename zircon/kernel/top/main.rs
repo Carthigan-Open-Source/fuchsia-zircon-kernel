@@ -356,12 +356,7 @@ extern "C" fn bootstrap2(_arg: *mut c_void) -> i32 {
 
     // Give the kernel shell an opportunity to run. If it exits this function, continue booting.
     #[cfg(console_enabled)]
-    // SAFETY: `bootstrap2` runs after `LK_INIT_LEVEL_HEAP` (`console_init`) on an initialized
-    // kernel `Thread` in blockable thread context (`!blocking_disallowed()`) with interrupts
-    // enabled and no spinlocks, `ChainLockTransaction`, or other locks held.
-    unsafe {
-        crate::console::kernel_shell_init();
-    }
+    crate::console::kernel_shell_init();
 
     dprintf!(SPEW, "starting user space\n");
     userboot_init(handoff_end);

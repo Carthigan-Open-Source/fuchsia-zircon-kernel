@@ -104,20 +104,16 @@ fn capture_output_helper(f: impl FnOnce() -> c_int) -> (c_int, &'static core::ff
 #[cfg(all(console_enabled, ktest))]
 #[unittest::suite(name = "console_rust")]
 mod console_tests {
-    use super::SyncUnsafeCell;
     use crate::console::{
         CMD_AVAIL_ALWAYS, CMD_AVAIL_NORMAL, CMD_AVAIL_PANIC, CMD_FLAG_PANIC, Cmd, CmdArgs, ECHO,
         EXIT_CONSOLE, boot_test_success, console_run_script_locked, match_command, parse_bool,
         parse_c_style_int, static_command, tokenize_command,
     };
-    use crate::kernel::deferred_deleter::tests::channel_owning_event_handle;
-    use crate::object::{ChannelDispatcher, DispatcherOps, EventDispatcher, KernelHandle};
     use core::ffi::CStr;
-    use core::sync::atomic::{AtomicI32, AtomicU32, Ordering};
-    use fbl::RefPtr;
+    use core::sync::atomic::{AtomicI32, Ordering};
     use unittest::{
         assert_eq, assert_true, expect_eq, expect_false, expect_lt, expect_ne, expect_true,
-        unwrap_ok, unwrap_some,
+        unwrap_some,
     };
     use zx_status::Status;
 
@@ -160,43 +156,6 @@ mod console_tests {
         CMD_AVAIL_PANIC
     );
 
-    static_command!(
-        CMD_MOCK_DROP_DISPATCHER,
-        c"mock_drop_dispatcher".as_ptr(),
-        core::ptr::null(),
-        mock_drop_dispatcher_callback,
-        CMD_AVAIL_NORMAL
-    );
-
-    static_command!(
-        CMD_MOCK_PANIC_DROP_DISPATCHER,
-        c"mock_panic_drop_dispatcher".as_ptr(),
-        core::ptr::null(),
-        mock_drop_dispatcher_callback,
-        CMD_AVAIL_PANIC
-    );
-
-    static MOCK_DROP_SLOT: SyncUnsafeCell<
-        Option<(KernelHandle<ChannelDispatcher>, RefPtr<EventDispatcher>)>,
-    > = SyncUnsafeCell(core::cell::UnsafeCell::new(None));
-    static MOCK_DROP_HANDLES_IN_CMD: AtomicU32 = AtomicU32::new(u32::MAX);
-
-    unsafe extern "C" fn mock_drop_dispatcher_callback(
-        _argc: c_int,
-        _argv: *const CmdArgs,
-        _flags: u32,
-    ) -> c_int {
-        // SAFETY: `console_rust` tests run sequentially on the unittest thread and only this
-        // callback and `console_defers_dispatcher_drops_test` access `MOCK_DROP_SLOT`.
-        let slot = unsafe { (*MOCK_DROP_SLOT.0.get()).take() };
-        let Some((channel, event)) = slot else {
-            return Status::BAD_STATE.into_raw();
-        };
-        drop(channel);
-        MOCK_DROP_HANDLES_IN_CMD.store(event.current_handle_count(), Ordering::Relaxed);
-        zx_status::sys::ZX_OK
-    }
-
     static MOCK_CALL_COUNT: AtomicI32 = AtomicI32::new(0);
 
     unsafe extern "C" fn mock_success_callback(
@@ -230,15 +189,6 @@ mod console_tests {
 
     fn cmd_arg(arg: &'static CStr) -> CmdArgs {
         CmdArgs { arg_str: arg.as_ptr(), ..Default::default() }
-    }
-
-    /// Runs `script` in normal console mode without acquiring `COMMAND_LOCK`.
-    fn run_script_locked(script: &str) -> i32 {
-        // SAFETY: `console_rust` tests execute on a dedicated unittest `Thread` spawned by
-        // `run_unittests` (which holds `COMMAND_LOCK` on its parent thread), in blockable thread
-        // context (`!blocking_disallowed()`) with interrupts enabled and no spinlocks,
-        // `ChainLockTransaction`, or conflicting locks held.
-        unsafe { console_run_script_locked(script) }
     }
 
     fn contains_command_help(output: &[u8], name: &[u8], help: &[u8]) -> bool {
@@ -294,46 +244,46 @@ mod console_tests {
         let original_echo = ECHO.load(Ordering::Relaxed);
 
         // Set echo setting to false.
-        let res = run_script_locked("echo false");
+        let res = console_run_script_locked("echo false");
         expect_eq!(res, zx_status::sys::ZX_OK);
         expect_false!(ECHO.load(Ordering::Relaxed));
 
         // Set echo setting to true.
-        let res = run_script_locked("echo true");
+        let res = console_run_script_locked("echo true");
         expect_eq!(res, zx_status::sys::ZX_OK);
         expect_true!(ECHO.load(Ordering::Relaxed));
 
         // Set echo setting using off and on keywords.
-        run_script_locked("echo off");
+        console_run_script_locked("echo off");
         expect_false!(ECHO.load(Ordering::Relaxed));
-        run_script_locked("echo on");
+        console_run_script_locked("echo on");
         expect_true!(ECHO.load(Ordering::Relaxed));
 
         // Set echo setting using case-insensitive keywords and integers.
-        run_script_locked("echo OFF");
+        console_run_script_locked("echo OFF");
         expect_false!(ECHO.load(Ordering::Relaxed));
-        run_script_locked("echo TRUE");
+        console_run_script_locked("echo TRUE");
         expect_true!(ECHO.load(Ordering::Relaxed));
-        run_script_locked("echo 0");
+        console_run_script_locked("echo 0");
         expect_false!(ECHO.load(Ordering::Relaxed));
-        run_script_locked("echo 1");
+        console_run_script_locked("echo 1");
         expect_true!(ECHO.load(Ordering::Relaxed));
-        run_script_locked("echo -1");
+        console_run_script_locked("echo -1");
         expect_true!(ECHO.load(Ordering::Relaxed));
 
         // Invalid argument should not modify the echo setting and return an error.
-        let res = run_script_locked("echo invalid_text");
+        let res = console_run_script_locked("echo invalid_text");
         expect_eq!(res, Status::INVALID_ARGS.into_raw());
         expect_true!(ECHO.load(Ordering::Relaxed));
 
         // Missing argument should return an error.
-        let res = run_script_locked("echo");
+        let res = console_run_script_locked("echo");
         expect_eq!(res, Status::INVALID_ARGS.into_raw());
         expect_true!(ECHO.load(Ordering::Relaxed));
 
         // Restore original.
         let cmd = if original_echo { "echo true" } else { "echo false" };
-        run_script_locked(cmd);
+        console_run_script_locked(cmd);
     }
 
     /// Test exit command callback in Rust
@@ -342,7 +292,7 @@ mod console_tests {
         let original_exit = EXIT_CONSOLE.load(Ordering::Relaxed);
 
         EXIT_CONSOLE.store(false, Ordering::Relaxed);
-        let res = run_script_locked("exit");
+        let res = console_run_script_locked("exit");
         expect_eq!(res, zx_status::sys::ZX_OK);
         expect_false!(EXIT_CONSOLE.load(Ordering::Relaxed));
 
@@ -353,7 +303,7 @@ mod console_tests {
     /// Test `test` command callback in Rust
     #[test]
     fn command_test_cmd_test() {
-        let res = run_script_locked("test foo 123 0x456 true");
+        let res = console_run_script_locked("test foo 123 0x456 true");
         expect_eq!(res, zx_status::sys::ZX_OK);
     }
 
@@ -364,7 +314,7 @@ mod console_tests {
         const MOCK_FAILURE_STRING: &CStr = c"***Mock-boot-test-failed!***";
 
         // Test success.
-        run_script_locked("mock_success");
+        console_run_script_locked("mock_success");
         let (res, output) =
             capture_output_helper(|| boot_test_success(MOCK_SUCCESS_STRING, MOCK_FAILURE_STRING));
         expect_eq!(res, zx_status::sys::ZX_OK);
@@ -373,7 +323,7 @@ mod console_tests {
         );
 
         // Test failure.
-        let some_failure = run_script_locked("mock_failure");
+        let some_failure = console_run_script_locked("mock_failure");
         let (res, output) =
             capture_output_helper(|| boot_test_success(MOCK_SUCCESS_STRING, MOCK_FAILURE_STRING));
         expect_eq!(res, some_failure);
@@ -382,35 +332,35 @@ mod console_tests {
         );
 
         // Restore to success state.
-        run_script_locked("mock_success");
+        console_run_script_locked("mock_success");
     }
 
     /// Test and command callback in Rust
     #[test]
     fn command_and_test() {
         // If lastresult != zx_status::sys::ZX_OK, it should return lastresult immediately.
-        let some_failure = run_script_locked("mock_failure");
-        let res = run_script_locked("and mock_success");
+        let some_failure = console_run_script_locked("mock_failure");
+        let res = console_run_script_locked("and mock_success");
         expect_eq!(res, some_failure);
 
         // If lastresult == zx_status::sys::ZX_OK, it should execute the command.
-        run_script_locked("mock_success");
-        let res = run_script_locked("and mock_success");
+        console_run_script_locked("mock_success");
+        let res = console_run_script_locked("and mock_success");
         expect_eq!(res, zx_status::sys::ZX_OK);
 
         // Invalid args (< 2)
-        run_script_locked("mock_success");
-        let res = run_script_locked("and");
+        console_run_script_locked("mock_success");
+        let res = console_run_script_locked("and");
         expect_eq!(res, Status::INVALID_ARGS.into_raw());
 
         // Command not found
-        run_script_locked("mock_success");
-        let res = run_script_locked("and nonexistent_cmd_xyz");
+        console_run_script_locked("mock_success");
+        let res = console_run_script_locked("and nonexistent_cmd_xyz");
         expect_eq!(res, Status::NOT_FOUND.into_raw());
 
         // Command available only in the panic shell
         MOCK_PANIC_FLAGS.store(-1, Ordering::Relaxed);
-        let res = run_script_locked("mock_success; and mock_avail_panic");
+        let res = console_run_script_locked("mock_success; and mock_avail_panic");
         expect_eq!(res, Status::NOT_FOUND.into_raw());
         expect_eq!(MOCK_PANIC_FLAGS.load(Ordering::Relaxed), -1);
     }
@@ -421,28 +371,28 @@ mod console_tests {
         MOCK_CALL_COUNT.store(0, Ordering::Relaxed);
 
         // Repeat mock_success.
-        let res = run_script_locked("repeat 3 mock_success");
+        let res = console_run_script_locked("repeat 3 mock_success");
         expect_eq!(res, zx_status::sys::ZX_OK);
         expect_eq!(MOCK_CALL_COUNT.load(Ordering::Relaxed), 3);
 
         MOCK_CALL_COUNT.store(0, Ordering::Relaxed);
 
         // Repeat with early failure.
-        let res = run_script_locked("repeat 3 mock_failure");
+        let res = console_run_script_locked("repeat 3 mock_failure");
         expect_ne!(res, zx_status::sys::ZX_OK);
         expect_eq!(MOCK_CALL_COUNT.load(Ordering::Relaxed), 1);
 
         // Invalid args (< 3)
-        let res = run_script_locked("repeat 3");
+        let res = console_run_script_locked("repeat 3");
         expect_eq!(res, Status::INVALID_ARGS.into_raw());
 
         // Command not found
-        let res = run_script_locked("repeat 3 nonexistent_cmd_xyz");
+        let res = console_run_script_locked("repeat 3 nonexistent_cmd_xyz");
         expect_eq!(res, Status::NOT_FOUND.into_raw());
 
         // Command available only in the panic shell
         MOCK_PANIC_FLAGS.store(-1, Ordering::Relaxed);
-        let res = run_script_locked("repeat 1 mock_avail_panic");
+        let res = console_run_script_locked("repeat 1 mock_avail_panic");
         expect_eq!(res, Status::NOT_FOUND.into_raw());
         expect_eq!(MOCK_PANIC_FLAGS.load(Ordering::Relaxed), -1);
     }
@@ -458,7 +408,7 @@ mod console_tests {
         };
 
         // Normal-only command: not found, not run.
-        run_script_locked("mock_success");
+        console_run_script_locked("mock_success");
         MOCK_CALL_COUNT.store(0, Ordering::Relaxed);
         let argv = [cmd_arg(c"and"), cmd_arg(c"mock_success")];
         let (res, output) = capture_output_helper(|| run_and(&argv));
@@ -467,7 +417,7 @@ mod console_tests {
         expect_eq!(MOCK_CALL_COUNT.load(Ordering::Relaxed), 0);
 
         // Panic-only command: runs and sees the panic flag.
-        run_script_locked("mock_success");
+        console_run_script_locked("mock_success");
         MOCK_PANIC_FLAGS.store(0, Ordering::Relaxed);
         let argv = [cmd_arg(c"and"), cmd_arg(c"mock_avail_panic")];
         let res = run_and(&argv);
@@ -475,7 +425,7 @@ mod console_tests {
         expect_eq!(MOCK_PANIC_FLAGS.load(Ordering::Relaxed), CMD_FLAG_PANIC as i32);
 
         // Command available in both shells: runs.
-        run_script_locked("mock_success");
+        console_run_script_locked("mock_success");
         MOCK_CALL_COUNT.store(0, Ordering::Relaxed);
         let argv = [cmd_arg(c"and"), cmd_arg(c"mock_avail_always")];
         let res = run_and(&argv);
@@ -749,7 +699,8 @@ mod console_tests {
     #[test]
     fn console_run_script_multiline_test() {
         MOCK_CALL_COUNT.store(0, Ordering::Relaxed);
-        let res = run_script_locked("mock_success \"arg1;arg2\"; mock_success\nmock_success");
+        let res =
+            console_run_script_locked("mock_success \"arg1;arg2\"; mock_success\nmock_success");
         expect_eq!(res, zx_status::sys::ZX_OK);
         expect_eq!(MOCK_CALL_COUNT.load(Ordering::Relaxed), 3);
     }
@@ -822,49 +773,6 @@ mod console_tests {
         for pair in commands.windows(2) {
             expect_true!(pair[0].name() <= pair[1].name());
         }
-    }
-
-    /// Normal console commands defer Dispatcher drops until return; panic commands do not.
-    #[test]
-    fn console_defers_dispatcher_drops_test() {
-        let _clear_slot = zr::defer(|| {
-            // SAFETY: `console_rust` tests run sequentially on the unittest thread.
-            unsafe {
-                *MOCK_DROP_SLOT.0.get() = None;
-            }
-        });
-
-        // Normal command via `command_loop`: dropping the channel inside the command callback
-        // defers `~ChannelDispatcher` until after the command finishes.
-        let (channel, event) = unwrap_ok!(channel_owning_event_handle());
-        expect_eq!(event.current_handle_count(), 1);
-        MOCK_DROP_HANDLES_IN_CMD.store(u32::MAX, Ordering::Relaxed);
-        // SAFETY: `console_rust` tests run sequentially on the unittest thread.
-        unsafe {
-            *MOCK_DROP_SLOT.0.get() = Some((channel, event.clone()));
-        }
-        let res = run_script_locked("mock_drop_dispatcher");
-        expect_eq!(res, zx_status::sys::ZX_OK);
-        expect_eq!(MOCK_DROP_HANDLES_IN_CMD.load(Ordering::Relaxed), 1);
-        expect_eq!(event.current_handle_count(), 0);
-
-        // Panic-shell path (`CMD_FLAG_PANIC` via `and`): no `DeferredDeleteScope` is installed,
-        // so dropping the channel destroys it synchronously inside the callback.
-        let (panic_channel, panic_event) = unwrap_ok!(channel_owning_event_handle());
-        expect_eq!(panic_event.current_handle_count(), 1);
-        MOCK_DROP_HANDLES_IN_CMD.store(u32::MAX, Ordering::Relaxed);
-        // SAFETY: `console_rust` tests run sequentially on the unittest thread.
-        unsafe {
-            *MOCK_DROP_SLOT.0.get() = Some((panic_channel, panic_event.clone()));
-        }
-        expect_eq!(run_script_locked("mock_success"), zx_status::sys::ZX_OK);
-        let and_cb = unwrap_some!(match_command("and", CMD_AVAIL_PANIC)).cmd_callback;
-        let argv = [cmd_arg(c"and"), cmd_arg(c"mock_panic_drop_dispatcher")];
-        // SAFETY: `argv` points to `argv.len()` initialized `CmdArgs` with `'static` C strings.
-        let res = unsafe { and_cb(argv.len() as c_int, argv.as_ptr(), CMD_FLAG_PANIC) };
-        expect_eq!(res, zx_status::sys::ZX_OK);
-        expect_eq!(MOCK_DROP_HANDLES_IN_CMD.load(Ordering::Relaxed), 0);
-        expect_eq!(panic_event.current_handle_count(), 0);
     }
 }
 
