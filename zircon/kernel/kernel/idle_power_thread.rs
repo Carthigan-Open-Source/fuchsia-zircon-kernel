@@ -334,10 +334,12 @@ impl StateMachineAtomic {
 /// Note: `suspend_system` also acquires [`mp::HotplugLock`] (before `TransitionLock`) to
 /// serialize secondary CPU offline and [`platform_mp_cpu_hotplug`] resume transitions with
 /// [`mp::hotplug_cpu_mask`] and [`mp::unplug_cpu_mask`]. Because `platform_suspend_system`
-/// requires that all secondary CPUs be powered off, if a secondary CPU started before
-/// `HotplugLock` was acquired finishes coming online concurrently with `suspend_system`,
-/// `platform_suspend_system` will fail with `Status::BAD_STATE` and the boot CPU will fall
-/// back to `platform_suspend_cpu`.
+/// requires that all secondary CPUs be powered off, if a secondary CPU is still coming online
+/// concurrently with `suspend_system`, `platform_suspend_system` will fail with
+/// `Status::BAD_STATE` and the boot CPU will fall back to `platform_suspend_cpu`. Since
+/// `mp::hotplug_cpu_mask` holds `HotplugLock` until the CPUs it started have finished starting
+/// up, that can only happen to a CPU started at boot, or left over from a hotplug or resume that
+/// timed out.
 #[ksync::guarded]
 struct TransitionLock {
     #[mutex]
@@ -1681,40 +1683,31 @@ impl IdlePowerThread {
                 cpus_started |= cpu_num_to_mask(cpu_id);
             }
 
-            // Wait for each started CPU to complete its transition to `Active`.
-            while cpus_started != 0 {
-                let cpu_id = highest_cpu_set(cpus_started);
-                cpus_started &= !cpu_num_to_mask(cpu_id);
+            // Wait for the started CPUs to finish starting up, exactly as `mp::hotplug_cpu_mask`
+            // does, but only until the resume timeout. Until a CPU has finished starting up, it
+            // cannot be unplugged.
+            let mut cpus_not_started = mp::wait_for_cpus_started(
+                cpus_started,
+                InstantMono(resume_timeout_at.when().0),
+                hotplug_token,
+            );
+            while cpus_not_started != 0 {
+                core::hint::cold_path();
+                let cpu_id = highest_cpu_set(cpus_not_started);
+                cpus_not_started &= !cpu_num_to_mask(cpu_id);
 
-                // SAFETY: `cpus_started` is a subset of `cpus_to_resume` (and thus of
-                // `peek_active_mask()`), whose set bits are `< PerCpu::processor_count()`, and
-                // `cpus_started` was non-zero above.
-                let idle_power_thread = &unsafe { PerCpu::get(cpu_id) }.idle_power_thread;
-                // `Acquire` synchronizes with `cpu_id` completing its transition to `ACTIVE`.
-                while idle_power_thread.state.load(Ordering::Acquire) != StateMachine::ACTIVE {
-                    let now = current_mono_time().0;
-                    if now >= resume_timeout_at.when().0 {
-                        // If the platform reports that the CPU is (still) powered off, it never
-                        // started, so it is safe to migrate its timers. Otherwise, it may yet come
-                        // online.
-                        let cpu_state = platform_get_cpu_state(cpu_id);
-                        let powered_off = matches!(
-                            cpu_state,
-                            Ok(PowerCpuState::Off) | Ok(PowerCpuState::Stopped)
-                        );
-                        kernel_oops!(
-                            "Timed out waiting for CPU {} to become active (powered off: {})\n",
-                            cpu_id,
-                            powered_off as i32,
-                        );
-                        if powered_off {
-                            migrate_timers_off(cpu_id);
-                        }
-                        break;
-                    }
-                    let _ = sleep(InstantMono(
-                        now.saturating_add(CPU_STATE_POLL_INTERVAL).min(resume_timeout_at.when().0),
-                    ));
+                // If the platform reports that the CPU is (still) powered off, it never started,
+                // so it is safe to migrate its timers. Otherwise, it may yet come online.
+                let cpu_state = platform_get_cpu_state(cpu_id);
+                let powered_off =
+                    matches!(cpu_state, Ok(PowerCpuState::Off) | Ok(PowerCpuState::Stopped));
+                kernel_oops!(
+                    "Timed out waiting for CPU {} to finish starting up (powered off: {})\n",
+                    cpu_id,
+                    powered_off as i32,
+                );
+                if powered_off {
+                    migrate_timers_off(cpu_id);
                 }
             }
         } else {
@@ -2223,15 +2216,18 @@ mod tests {
                 }
             }
 
-            // `suspend_all_active` waits for each CPU's idle/power thread to become active again,
-            // but the online and scheduler active masks may be updated slightly later, so allow
-            // some time for them to catch up.
-            let deadline = Deadline::after_mono(DurationMono(zx_sec(10)), TimerSlack::none());
-            while (mp::get_online_mask() != online_before || peek_active_mask() != active_before)
-                && current_mono_time().0 < deadline.when().0
-            {
-                let _ = sleep_relative(DurationMono(zx_usec(200)));
+            // `suspend_all_active` waits for each CPU that it brought back online to finish
+            // starting up, so they must all be ready again as soon as it returns.
+            let mut ready_after: cpu_mask_t = 0;
+            for cpu in 0..(PerCpu::processor_count() as cpu_num_t) {
+                if mp::is_cpu_ready(cpu) {
+                    ready_after |= cpu_num_to_mask(cpu);
+                }
             }
+            expect_eq!(active_before, ready_after & active_before);
+
+            // A CPU is only ready once it is online and active, so the online and scheduler active
+            // masks are back as well.
             expect_eq!(online_before, mp::get_online_mask());
             expect_eq!(active_before, peek_active_mask());
 

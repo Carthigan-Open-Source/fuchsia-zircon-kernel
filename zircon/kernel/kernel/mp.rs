@@ -26,7 +26,7 @@ use crate::platform_rs::power::{
     PanicStartHaltOtherCpus, PlatformHaltAction, ZirconCrashReason, platform_halt,
     platform_panic_start_with_option,
 };
-use crate::platform_rs::timer::{DurationMono, InstantMono};
+use crate::platform_rs::timer::{DurationMono, InstantMono, current_mono_time};
 use core::convert::Infallible;
 use core::ffi::c_void;
 use core::fmt::Write as _;
@@ -34,7 +34,7 @@ use core::mem::MaybeUninit;
 use core::pin::Pin;
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use debug::ltracef;
+use debug::{dprintf, ltracef};
 use fbl::{DoublyLinkedList, DoublyLinkedListContainable, DoublyLinkedListNode, StringBuffer};
 use ksync::{KCell, KMutex, KMutexGuard, LockToken};
 use lazy_init::{LazyInit, NoCheck};
@@ -129,6 +129,10 @@ pub struct HotplugMutex {
 }
 
 /// Lock for serializing CPU hotplug, unplug, and system-suspend CPU offline/online operations.
+///
+/// `hotplug_cpu_mask` holds this lock while it waits for the CPUs it started to finish starting
+/// up, and so does system suspend when it resumes, so nothing on a CPU's bring-up path may
+/// acquire it.
 pub type HotplugLock = HotplugMutexLockClass;
 
 static HOTPLUG_LOCK: LazyInit<HotplugMutex, NoCheck> = LazyInit::uninit();
@@ -149,6 +153,16 @@ impl HotplugLock {
     }
 }
 
+// How often `wait_for_cpus_started` checks whether the CPUs it is waiting for have finished
+// starting up, and how often it logs while it is still waiting for them.  Both
+// `hotplug_cpu_mask` and system-suspend resume wait there.
+const CPU_STARTUP_POLL_INTERVAL: DurationMono = DurationMono::from_micros(200);
+const CPU_STARTUP_WAIT_LOG_INTERVAL: DurationMono = DurationMono::from_seconds(5);
+
+// How long a CPU may take to finish starting up, at boot (see `mp_all_cpu_startup_sync_hook`) and
+// after `hotplug_cpu_mask` has started it.
+const CPU_STARTUP_TIMEOUT: DurationMono = DurationMono::from_seconds(30);
+
 // Global mp state to track what the cpus are up to.
 #[repr(C)]
 struct MpState {
@@ -168,11 +182,14 @@ struct MpState {
     // `IpiTaskLock` on every spin and starve the CPUs that need it to pop or drain tasks.
     ipi_task_pending: [AtomicBool; SMP_MAX_CPUS],
 
-    // Tracks the CPUs that are "ready".
-    // Used below in signal_curr_cpu_ready and wait_for_all_cpus_ready.
+    // Tracks the CPUs that are currently "ready".  A CPU's bit is set when it signals that it is
+    // ready (see signal_curr_cpu_ready) and cleared when it goes offline, or when an unplug fails
+    // to shut down its DPC threads (see clear_cpu_ready).  Used below in signal_curr_cpu_ready and
+    // is_cpu_ready.
     ready_cpu_mask: AtomicU32,
 
-    // Signals when all CPUs are ready.
+    // Signaled once all CPUs have been ready (see wait_for_all_cpus_ready).  It is never
+    // unsignaled, so it remains signaled even if a CPU is later unplugged.
     ready_cpu_event: LazyInit<Event>,
 }
 
@@ -649,6 +666,10 @@ pub unsafe fn unplug_current_cpu() -> ! {
     // may only be scheduled on active CPUs.
     debug_assert!(blocking_disallowed());
 
+    // This CPU is no longer ready.  It will be again once it has been started again (by a hotplug
+    // or a resume) and has finished starting up (see `signal_curr_cpu_ready`).
+    clear_cpu_ready(curr_cpu_num());
+
     // Mark this CPU as offline and drain any synchronous tasks that were queued for it after it
     // stopped accepting interrupts, signaling to their `sync_exec` callers that this CPU is done.
     // SAFETY: The caller guarantees interrupts are disabled and the current CPU is not mid-task.
@@ -671,8 +692,91 @@ pub unsafe fn unplug_current_cpu() -> ! {
     unsafe { PerCpu::get_current().idle_power_thread.flush_and_halt() }
 }
 
-/// Hotplug the given cpus.  Blocks until the CPUs are up, or a failure is
+/// Returns true if `cpu` has finished starting up, i.e. it is ready (see [`is_cpu_ready`]) and its
+/// idle/power thread has completed its transition to `Active`.
+///
+/// A CPU signals that it is ready once it is online and active and has created its DPC threads.
+/// Its idle/power thread completes its transition to `Active` independently, either before or
+/// after that.  Unplugging a CPU needs both: it shuts down the CPU's DPC threads, and it
+/// transitions the CPU's idle/power thread from `Active` to `Offline`.
+fn is_cpu_started(cpu: cpu_num_t) -> bool {
+    if !is_cpu_ready(cpu) {
+        return false;
+    }
+    // SAFETY: Only a CPU that is running can signal that it is ready, so `cpu` is less than
+    // `PerCpu::processor_count()`.
+    let power = unsafe { PerCpu::get(cpu) }.idle_power_thread.pending_power_work();
+    power.is_settled_in(IdlePowerThreadState::Active)
+}
+
+/// Waits until `deadline` for every CPU in `cpus` to finish starting up, i.e. to be ready (see
+/// [`is_cpu_ready`]) and for its idle/power thread to be `Active`.  Logs periodically while
+/// waiting.
+///
+/// Returns the CPUs that had not finished starting up by `deadline`, so `0` means that all of
+/// them did.
+///
+/// A CPU becomes online and active before it has created its DPC threads, and it must not be
+/// unplugged before then (see [`unplug_cpu_mask`]).  Anything that starts a CPU and may later
+/// unplug it should wait here first.
+///
+/// This should be called in a thread context.  The caller holds `HotplugLock`, as `_token`
+/// proves, so that no CPU in `cpus` can be unplugged while it is being waited for.  System suspend
+/// also holds the idle/power thread's `TransitionLock` here.  Nothing on a CPU's bring-up path may
+/// acquire either lock.
+pub(crate) fn wait_for_cpus_started(
+    cpus: cpu_mask_t,
+    deadline: InstantMono,
+    _token: &LockToken<'_, HotplugLock>,
+) -> cpu_mask_t {
+    let mut cpus_starting = cpus;
+    let start = current_mono_time();
+    let mut log_at = start + CPU_STARTUP_WAIT_LOG_INTERVAL;
+    loop {
+        let mut remaining = cpus_starting;
+        while remaining != 0 {
+            let cpu_id = highest_cpu_set(remaining);
+            remaining &= !cpu_num_to_mask(cpu_id);
+            if is_cpu_started(cpu_id) {
+                cpus_starting &= !cpu_num_to_mask(cpu_id);
+            }
+        }
+        if cpus_starting == 0 {
+            return 0;
+        }
+
+        let now = current_mono_time();
+        if now >= deadline {
+            core::hint::cold_path();
+            return cpus_starting;
+        }
+        if now >= log_at {
+            core::hint::cold_path();
+            dprintf!(
+                INFO,
+                "Still waiting for CPUs {:#x} to finish starting up after {} ms\n",
+                cpus_starting,
+                (now - start).into_millis(),
+            );
+            log_at = now + CPU_STARTUP_WAIT_LOG_INTERVAL;
+        }
+        let _ = thread::sleep((now + CPU_STARTUP_POLL_INTERVAL).min(deadline));
+    }
+}
+
+/// Hotplug the given cpus.  Blocks until the CPUs have finished starting up, or a failure is
 /// detected.
+///
+/// A CPU has finished starting up once it is ready (see [`is_cpu_ready`]) and its idle/power
+/// thread is `Active`, so it may be unplugged again (see [`unplug_cpu_mask`]) as soon as this
+/// returns.
+///
+/// If starting a CPU fails, no more CPUs are started, but the CPUs that were already started are
+/// still waited for before the failure is returned.
+///
+/// This waits at most `CPU_STARTUP_TIMEOUT` (30 seconds) for the CPUs.  If one of them has not
+/// finished starting up by then, this returns `Status::TIMED_OUT`, unless starting a CPU failed, in
+/// which case that error is returned.  Such a CPU may still finish starting up later.
 ///
 /// This should be called in a thread context
 pub fn hotplug_cpu_mask(mut cpu_mask: cpu_mask_t) -> Result<(), Status> {
@@ -684,6 +788,9 @@ pub fn hotplug_cpu_mask(mut cpu_mask: cpu_mask_t) -> Result<(), Status> {
         return Err(Status::BAD_STATE);
     }
 
+    // Start all of the CPUs first, and then wait for all of them, so that their bring-up overlaps.
+    let mut result = Ok(());
+    let mut cpus_starting: cpu_mask_t = 0;
     while cpu_mask != 0 {
         let cpu_id = highest_cpu_set(cpu_mask);
         cpu_mask &= !cpu_num_to_mask(cpu_id);
@@ -691,13 +798,44 @@ pub fn hotplug_cpu_mask(mut cpu_mask: cpu_mask_t) -> Result<(), Status> {
         // SAFETY: `cpu_id` was verified offline under `HotplugLock` above. Hotplug requests
         // (the hotplug syscall, the console command and tests) only arrive once boot has
         // completed `platform_early_init` and `platform_init`.
-        unsafe { platform_mp_cpu_hotplug(cpu_id, lock.token()) }?;
+        result = unsafe { platform_mp_cpu_hotplug(cpu_id, lock.token()) };
+        if result.is_err() {
+            break;
+        }
+        cpus_starting |= cpu_num_to_mask(cpu_id);
     }
 
-    Ok(())
+    // Wait for each started CPU to finish starting up, so that it can be unplugged again as soon
+    // as this returns.
+    //
+    // `HotplugLock` is held throughout, so the wait is bounded: waiting forever would also wedge
+    // `suspend_system`, which takes `HotplugLock` first, and a graceful halt, which unplugs the
+    // secondary CPUs (`platform_halt_secondary_cpus`).  A CPU that finishes starting up late is
+    // still safe, since `unplug_cpu_mask` refuses a CPU that is not ready, so `Status::TIMED_OUT`
+    // only means that a CPU did not finish in time.
+    let not_started = wait_for_cpus_started(
+        cpus_starting,
+        current_mono_time() + CPU_STARTUP_TIMEOUT,
+        lock.token(),
+    );
+    if not_started != 0 {
+        core::hint::cold_path();
+        debug::kernel_oops!(
+            "Hotplugged CPUs {:#x} did not finish starting up within {} ms\n",
+            not_started,
+            CPU_STARTUP_TIMEOUT.into_millis(),
+        );
+        // A failure to start a CPU takes precedence.
+        if result.is_ok() {
+            result = Err(Status::TIMED_OUT);
+        }
+    }
+
+    result
 }
 
-/// Hotplugs a single CPU by ID, blocking until it is online or an error occurs.
+/// Hotplugs a single CPU by ID, blocking until it has finished starting up or an error occurs (see
+/// [`hotplug_cpu_mask`]).
 pub fn hotplug_cpu(cpu: cpu_num_t) -> Result<(), Status> {
     hotplug_cpu_mask(cpu_num_to_mask(cpu))
 }
@@ -762,6 +900,13 @@ fn mp_unplug_cpu_mask_single_locked(
         // A DPC thread that did not stop in time may still be running, and the handle needed to
         // wait for it is gone, so the DPC threads cannot be restored: that could leave two threads
         // serving one queue.  The CPU stays online, but the DPCs queued on it may never run.
+        //
+        // So mark the CPU not ready, and `unplug_cpu_mask` refuses it from now on rather than
+        // shutting down its DPC threads a second time, which would panic.  It keeps running its
+        // threads and timers.  A system suspend that takes it offline and starts it again marks it
+        // ready again without restarting its DPC threads (its `DpcRunner` is still initialized),
+        // so this does not cover an unplug after that.  See https://fxbug.dev/593579306.
+        clear_cpu_ready(cpu_id);
         debug::kernel_oops!(
             "Failed to stop the DPC threads of CPU {}: {}.  Its DPCs may not run.\n",
             cpu_id,
@@ -824,6 +969,9 @@ fn mp_unplug_cpu_mask_single_locked(
 
 /// Unplug the given cpus.  Blocks until the CPUs are removed or `deadline` has been reached.
 ///
+/// Returns `Status::BAD_STATE`, without unplugging any CPU, if a CPU in `cpu_mask` is not online or
+/// not ready (see [`is_cpu_ready`]), e.g. because it is still starting up.
+///
 /// Partial failure may occur (in which some CPUs are removed but not others).
 ///
 /// This should be called in a thread context.
@@ -837,6 +985,30 @@ pub fn unplug_cpu_mask(
     // Make sure all of the requested CPUs are online
     if (cpu_mask & !get_online_mask()) != 0 {
         return Err(Status::BAD_STATE);
+    }
+
+    // Make sure all of the requested CPUs are ready.  A ready CPU has its DPC threads, which must
+    // exist to be shut down below: a CPU signals that it is ready only once it has created them,
+    // and an unplug that fails after shutting them down restores the DPC threads.  An unplug that
+    // cannot shut them down cannot restore them either, so it marks the CPU not ready instead (see
+    // `mp_unplug_cpu_mask_single_locked`, also for the one way such a CPU becomes ready again).
+    // `hotplug_cpu_mask` waits for a CPU to be ready, so this only refuses a CPU that is still
+    // starting up (one started at boot, or left over from a hotplug or resume that timed out), or
+    // one whose DPC threads could not be shut down.
+    //
+    // This deliberately does not check the CPU's idle/power thread.  A suspend in
+    // `SuspendMode::Cpu` moves it to `Suspend` and back while holding `TransitionLock` but not
+    // `HotplugLock`, so checking it here could refuse a CPU that is only suspended for a moment.
+    // `transition_active_to_offline` checks it below, under `TransitionLock`.  If that finds the
+    // CPU still coming online (`Offline`-to-`Active`), the unplug fails with `Status::BAD_STATE`
+    // and restores the CPU's DPC threads.
+    let mut cpus = cpu_mask;
+    while cpus != 0 {
+        let cpu_id = highest_cpu_set(cpus);
+        cpus &= !cpu_num_to_mask(cpu_id);
+        if !is_cpu_ready(cpu_id) {
+            return Err(Status::BAD_STATE);
+        }
     }
 
     while cpu_mask != 0 {
@@ -953,7 +1125,8 @@ pub unsafe fn platform_mp_cpu_hotplug(
 /// synchronization based on all CPUs reaching this state.
 ///
 /// This function is expected to be called once - and only once - within each
-/// CPU's start-up, after it has been set as active.
+/// CPU's start-up (including when it is hotplugged), after it has been set as
+/// active.
 pub fn signal_curr_cpu_ready() {
     let num = curr_cpu_num();
     debug_assert!(
@@ -969,6 +1142,19 @@ pub fn signal_curr_cpu_ready() {
     if ready_count == max_count {
         MP.ready_cpu_event.signal();
     }
+}
+
+/// Clears `cpu`'s ready bit (see [`is_cpu_ready`]): as `cpu` goes offline, and when an unplug
+/// fails to shut down `cpu`'s DPC threads.
+fn clear_cpu_ready(cpu: cpu_num_t) {
+    MP.ready_cpu_mask.fetch_and(!cpu_num_to_mask(cpu), Ordering::SeqCst);
+}
+
+/// Returns true if `cpu` is ready, i.e. it has called [`signal_curr_cpu_ready`] since it was last
+/// started, and since then has neither gone offline nor had an unplug fail to shut down its DPC
+/// threads.
+pub fn is_cpu_ready(cpu: cpu_num_t) -> bool {
+    (MP.ready_cpu_mask.load(Ordering::SeqCst) & cpu_num_to_mask(cpu)) != 0
 }
 
 /// Wait until all of the CPUs in the system are ready (i.e., once all CPUs have
@@ -995,7 +1181,6 @@ fn mp_all_cpu_startup_sync_hook(_rl: init::LkInitLevel) {
     // needed to work around certain errata presented in only some revisions of
     // the CPU silicon (something which can only be determined by the core itself
     // as it comes up).
-    const CPU_STARTUP_TIMEOUT: DurationMono = DurationMono::from_seconds(30);
     let status =
         wait_for_all_cpus_ready(Deadline::after_mono(CPU_STARTUP_TIMEOUT, TimerSlack::none()));
     if status.is_ok() {

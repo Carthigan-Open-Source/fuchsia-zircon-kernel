@@ -17,8 +17,8 @@ mod mp_hotplug_tests {
     use kprint::kprintln;
     use pin_init::{pin_data, pin_init, pin_init_array_from_fn, stack_pin_init};
     use unittest::{
-        assert_eq, assert_false, assert_ok, expect_eq, expect_ge, expect_gt, expect_ne,
-        expect_true, unwrap_ok, unwrap_some,
+        assert_eq, assert_false, assert_ok, expect_eq, expect_false, expect_ge, expect_gt,
+        expect_ne, expect_true, unwrap_ok, unwrap_some,
     };
     use zx_status::Status;
     use zx_types::{ZX_OK, ZX_TIME_INFINITE};
@@ -161,27 +161,8 @@ mod mp_hotplug_tests {
         }
     }
 
-    fn wait_for_cpu_active(i: cpu_num_t) {
-        let mut print_time: InstantMono = current_mono_time() + DurationMono::from_seconds(5);
-        loop {
-            if scheduler::peek_is_active(i) {
-                return;
-            }
-            if current_mono_time() > print_time {
-                print_time = current_mono_time() + DurationMono::from_seconds(5);
-                kprintln!("Still waiting for CPU {i} to become active, waiting 5 more seconds");
-            }
-            let _ = sleep_relative(DurationMono::from_micros(200));
-        }
-    }
-
-    /// Wait until `i`'s `DpcRunner` is running, by queuing a `Dpc` on each of `i`'s `Dpc` queues
+    /// Checks that `i`'s `Dpc` threads run `Dpc`s, by queuing a `Dpc` on each of `i`'s `Dpc` queues
     /// and waiting for them to execute.
-    ///
-    /// A hotplugged core becomes active (see `wait_for_cpu_active`) before it has created its `Dpc`
-    /// threads, and a core must not be unplugged before then (`mp::unplug_cpu_mask` shuts down its
-    /// `Dpc` threads). The general queue's thread is created (and may start executing `Dpc`s)
-    /// before the low latency queue's thread, so both queues must be checked.
     ///
     /// # Safety
     ///
@@ -311,18 +292,6 @@ mod mp_hotplug_tests {
                         i,
                         Status::result_into_raw(status),
                     );
-                    wait_for_cpu_active(i);
-                    // SAFETY: `_restore_cores` runs at test exit after `LK_INIT_LEVEL_THREADING` in
-                    // normal thread context where blocking is permitted with interrupts enabled and
-                    // no spinlocks, thread list lock, scheduler queue locks, or active
-                    // `ChainLockTransaction` held.
-                    let dpc_status = unsafe { wait_for_cpu_dpc_runner(i) };
-                    assert!(
-                        dpc_status.is_ok(),
-                        "waiting for core {}'s dpc runner failed: {}",
-                        i,
-                        Status::result_into_raw(dpc_status),
-                    );
                 }
             }
         });
@@ -336,16 +305,6 @@ mod mp_hotplug_tests {
             assert_ok!(wait_for_cpu_offline(i), "waiting for core to go offline failed");
             // Hotplug this core.
             assert_ok!(hotplug_core(i), "hotplugging core failed");
-            // Wait until the core is active.
-            wait_for_cpu_active(i);
-            // Unplug shuts down DPC threads, which start after the core becomes active.
-            assert_ok!(
-                // SAFETY: Runs after `LK_INIT_LEVEL_THREADING` in normal thread context where
-                // blocking is permitted with interrupts enabled and no spinlocks, thread list lock,
-                // scheduler queue locks, or active `ChainLockTransaction` held.
-                unsafe { wait_for_cpu_dpc_runner(i) },
-                "waiting for core's dpc runner failed"
-            );
             // Create a thread, affine it to the core just hotplugged
             // and make sure the thread does get scheduled there.
             let mut running_core: cpu_num_t = INVALID_CPU;
@@ -428,19 +387,6 @@ mod mp_hotplug_tests {
                     "hotplugging core {} failed: {}",
                     target_cpu,
                     Status::result_into_raw(status),
-                );
-                wait_for_cpu_active(target_cpu);
-                // Unplug shuts down DPC threads, which start after the core becomes active.
-                // SAFETY: `_restore_target_cpu` runs at test exit after `LK_INIT_LEVEL_THREADING`
-                // in normal thread context where blocking is permitted with interrupts enabled and
-                // no spinlocks, thread list lock, scheduler queue locks, or active
-                // `ChainLockTransaction` held.
-                let dpc_status = unsafe { wait_for_cpu_dpc_runner(target_cpu) };
-                assert!(
-                    dpc_status.is_ok(),
-                    "waiting for core {}'s dpc runner failed: {}",
-                    target_cpu,
-                    Status::result_into_raw(dpc_status),
                 );
             }
         });
@@ -529,15 +475,6 @@ mod mp_hotplug_tests {
             );
             assert_ok!(wait_for_cpu_offline(target_cpu), "waiting for core to go offline failed");
             assert_ok!(hotplug_core(target_cpu), "hotplugging core failed");
-            wait_for_cpu_active(target_cpu);
-            // Unplug shuts down DPC threads, which start after the core becomes active.
-            assert_ok!(
-                // SAFETY: Runs after `LK_INIT_LEVEL_THREADING` in normal thread context where
-                // blocking is permitted with interrupts enabled and no spinlocks, thread list
-                // lock, scheduler queue locks, or active `ChainLockTransaction` held.
-                unsafe { wait_for_cpu_dpc_runner(target_cpu) },
-                "waiting for core's dpc runner failed"
-            );
         }
 
         stop_sender.call();
@@ -724,19 +661,6 @@ mod mp_hotplug_tests {
                     "hotplugging core {} failed: {}",
                     target_cpu,
                     Status::result_into_raw(status),
-                );
-                wait_for_cpu_active(target_cpu);
-                // Unplug shuts down DPC threads, which start after the core becomes active.
-                // SAFETY: `_restore_target_cpu` runs at test exit after `LK_INIT_LEVEL_THREADING`
-                // in normal thread context where blocking is permitted with interrupts enabled and
-                // no spinlocks, thread list lock, scheduler queue locks, or active
-                // `ChainLockTransaction` held.
-                let dpc_status = unsafe { wait_for_cpu_dpc_runner(target_cpu) };
-                assert!(
-                    dpc_status.is_ok(),
-                    "waiting for core {}'s dpc runner failed: {}",
-                    target_cpu,
-                    Status::result_into_raw(dpc_status),
                 );
             }
         });
@@ -994,15 +918,6 @@ mod mp_hotplug_tests {
 
         // Hotplug `target_cpu` back online and verify that all queued pinned threads execute on it.
         assert_ok!(hotplug_core(target_cpu), "hotplugging core failed");
-        wait_for_cpu_active(target_cpu);
-        // Unplug shuts down DPC threads, which start after the core becomes active.
-        assert_ok!(
-            // SAFETY: Runs after `LK_INIT_LEVEL_THREADING` in normal thread context where
-            // blocking is permitted with interrupts enabled and no spinlocks, thread list lock,
-            // scheduler queue locks, or active `ChainLockTransaction` held.
-            unsafe { wait_for_cpu_dpc_runner(target_cpu) },
-            "waiting for core's dpc runner failed"
-        );
 
         let holder_thread = unwrap_some!(mutex_holder.get());
         assert_ok!(
@@ -1257,19 +1172,6 @@ mod mp_hotplug_tests {
                     "hotplugging core {} failed: {}",
                     target_cpu,
                     Status::result_into_raw(status),
-                );
-                wait_for_cpu_active(target_cpu);
-                // Unplug shuts down DPC threads, which start after the core becomes active.
-                // SAFETY: `_restore_target_cpu` runs at test exit after `LK_INIT_LEVEL_THREADING`
-                // in normal thread context where blocking is permitted with interrupts enabled and
-                // no spinlocks, thread list lock, scheduler queue locks, or active
-                // `ChainLockTransaction` held.
-                let dpc_status = unsafe { wait_for_cpu_dpc_runner(target_cpu) };
-                assert!(
-                    dpc_status.is_ok(),
-                    "waiting for core {}'s dpc runner failed: {}",
-                    target_cpu,
-                    Status::result_into_raw(dpc_status),
                 );
             }
         });
@@ -1527,15 +1429,6 @@ mod mp_hotplug_tests {
         expect_true!(state_ref.pinned_enqueued_migrate_ok.load(Ordering::Relaxed));
 
         assert_ok!(hotplug_core(target_cpu), "hotplugging core failed");
-        wait_for_cpu_active(target_cpu);
-        // Unplug shuts down DPC threads, which start after the core becomes active.
-        assert_ok!(
-            // SAFETY: Runs after `LK_INIT_LEVEL_THREADING` in normal thread context where
-            // blocking is permitted with interrupts enabled and no spinlocks, thread list lock,
-            // scheduler queue locks, or active `ChainLockTransaction` held.
-            unsafe { wait_for_cpu_dpc_runner(target_cpu) },
-            "waiting for core's dpc runner failed"
-        );
 
         // Phase 2: Repeatedly unplug and hotplug `target_cpu` while unpinned workers with
         // migration functions block on `target_cpu` and are woken concurrently from `BOOT_CPU_ID`.
@@ -1725,15 +1618,6 @@ mod mp_hotplug_tests {
             );
             assert_ok!(wait_for_cpu_offline(target_cpu), "waiting for core to go offline failed");
             assert_ok!(hotplug_core(target_cpu), "hotplugging core failed");
-            wait_for_cpu_active(target_cpu);
-            // Unplug shuts down DPC threads, which start after the core becomes active.
-            assert_ok!(
-                // SAFETY: Runs after `LK_INIT_LEVEL_THREADING` in normal thread context where
-                // blocking is permitted with interrupts enabled and no spinlocks, thread list
-                // lock, scheduler queue locks, or active `ChainLockTransaction` held.
-                unsafe { wait_for_cpu_dpc_runner(target_cpu) },
-                "waiting for core's dpc runner failed"
-            );
         }
 
         cleanup_threads.call();
@@ -1832,19 +1716,6 @@ mod mp_hotplug_tests {
                     target_cpu,
                     Status::result_into_raw(status),
                 );
-                wait_for_cpu_active(target_cpu);
-                // Unplug shuts down DPC threads, which start after the core becomes active.
-                // SAFETY: `_restore_target_cpu` runs at test exit after `LK_INIT_LEVEL_THREADING`
-                // in normal thread context where blocking is permitted with interrupts enabled and
-                // no spinlocks, thread list lock, scheduler queue locks, or active
-                // `ChainLockTransaction` held.
-                let dpc_status = unsafe { wait_for_cpu_dpc_runner(target_cpu) };
-                assert!(
-                    dpc_status.is_ok(),
-                    "waiting for core {}'s dpc runner failed: {}",
-                    target_cpu,
-                    Status::result_into_raw(dpc_status),
-                );
             }
         });
 
@@ -1899,15 +1770,6 @@ mod mp_hotplug_tests {
             );
             assert_ok!(wait_for_cpu_offline(target_cpu), "waiting for core to go offline failed");
             assert_ok!(hotplug_core(target_cpu), "hotplugging core failed");
-            wait_for_cpu_active(target_cpu);
-            // Unplug shuts down DPC threads, which start after the core becomes active.
-            assert_ok!(
-                // SAFETY: Runs after `LK_INIT_LEVEL_THREADING` in normal thread context where
-                // blocking is permitted with interrupts enabled and no spinlocks, thread list
-                // lock, scheduler queue locks, or active `ChainLockTransaction` held.
-                unsafe { wait_for_cpu_dpc_runner(target_cpu) },
-                "waiting for core's dpc runner failed"
-            );
         }
 
         stop_workers.call();
@@ -2034,19 +1896,6 @@ mod mp_hotplug_tests {
                     "hotplugging core {} failed: {}",
                     target_cpu,
                     Status::result_into_raw(status),
-                );
-                wait_for_cpu_active(target_cpu);
-                // Unplug shuts down DPC threads, which start after the core becomes active.
-                // SAFETY: `_restore_target_cpu` runs at test exit after `LK_INIT_LEVEL_THREADING`
-                // in normal thread context where blocking is permitted with interrupts enabled and
-                // no spinlocks, thread list lock, scheduler queue locks, or active
-                // `ChainLockTransaction` held.
-                let dpc_status = unsafe { wait_for_cpu_dpc_runner(target_cpu) };
-                assert!(
-                    dpc_status.is_ok(),
-                    "waiting for core {}'s dpc runner failed: {}",
-                    target_cpu,
-                    Status::result_into_raw(dpc_status),
                 );
             }
         });
@@ -2185,15 +2034,6 @@ mod mp_hotplug_tests {
             state_ref.probe_target.store(false, Ordering::Relaxed);
             assert_ok!(wait_for_cpu_offline(target_cpu), "waiting for core to go offline failed");
             assert_ok!(hotplug_core(target_cpu), "hotplugging core failed");
-            wait_for_cpu_active(target_cpu);
-            // Unplug shuts down DPC threads, which start after the core becomes active.
-            assert_ok!(
-                // SAFETY: Runs after `LK_INIT_LEVEL_THREADING` in normal thread context where
-                // blocking is permitted with interrupts enabled and no spinlocks, thread list
-                // lock, scheduler queue locks, or active `ChainLockTransaction` held.
-                unsafe { wait_for_cpu_dpc_runner(target_cpu) },
-                "waiting for core's dpc runner failed"
-            );
         }
 
         stop_workers.call();
@@ -2295,19 +2135,6 @@ mod mp_hotplug_tests {
                     "hotplugging core {} failed: {}",
                     target_cpu,
                     Status::result_into_raw(status),
-                );
-                wait_for_cpu_active(target_cpu);
-                // Unplug shuts down DPC threads, which start after the core becomes active.
-                // SAFETY: `_restore_target_cpu` runs at test exit after `LK_INIT_LEVEL_THREADING`
-                // in normal thread context where blocking is permitted with interrupts enabled and
-                // no spinlocks, thread list lock, scheduler queue locks, or active
-                // `ChainLockTransaction` held.
-                let dpc_status = unsafe { wait_for_cpu_dpc_runner(target_cpu) };
-                assert!(
-                    dpc_status.is_ok(),
-                    "waiting for core {}'s dpc runner failed: {}",
-                    target_cpu,
-                    Status::result_into_raw(dpc_status),
                 );
             }
         });
@@ -2427,15 +2254,6 @@ mod mp_hotplug_tests {
             );
             assert_ok!(wait_for_cpu_offline(target_cpu), "waiting for core to go offline failed");
             assert_ok!(hotplug_core(target_cpu), "hotplugging core failed");
-            wait_for_cpu_active(target_cpu);
-            // Unplug shuts down DPC threads, which start after the core becomes active.
-            assert_ok!(
-                // SAFETY: Runs after `LK_INIT_LEVEL_THREADING` in normal thread context where
-                // blocking is permitted with interrupts enabled and no spinlocks, thread list
-                // lock, scheduler queue locks, or active `ChainLockTransaction` held.
-                unsafe { wait_for_cpu_dpc_runner(target_cpu) },
-                "waiting for core's dpc runner failed"
-            );
         }
 
         cleanup_threads.call();
@@ -2566,18 +2384,6 @@ mod mp_hotplug_tests {
                     cpu,
                     Status::result_into_raw(status),
                 );
-                wait_for_cpu_active(cpu);
-                // SAFETY: `_restore_cpu` runs at test exit after `LK_INIT_LEVEL_THREADING` in
-                // normal thread context where blocking is permitted with interrupts enabled and no
-                // spinlocks, thread list lock, scheduler queue locks, or active
-                // `ChainLockTransaction` held.
-                let dpc_status = unsafe { wait_for_cpu_dpc_runner(cpu) };
-                assert!(
-                    dpc_status.is_ok(),
-                    "waiting for core {}'s dpc runner failed: {}",
-                    cpu,
-                    Status::result_into_raw(dpc_status),
-                );
             }
         });
 
@@ -2635,6 +2441,8 @@ mod mp_hotplug_tests {
         QUEUE_DPCS_ON_STOPPED_CORE.store(true, Ordering::SeqCst);
         expect_true!(queued_while_stopped);
         expect_true!(mp::is_cpu_online(cpu));
+        // It is still ready, since its `Dpc` threads were restored.
+        expect_true!(mp::is_cpu_ready(cpu));
 
         // The restored `Dpc` threads ran the `Dpc`s queued while the unplug had them shut down, on
         // `cpu`. If they did not, `queuer` waits forever, so stop waiting for it after a while.
@@ -2681,5 +2489,66 @@ mod mp_hotplug_tests {
         // And the core can be unplugged now.
         assert_ok!(mp::unplug_cpu(cpu), "unplugging core failed");
         assert_ok!(wait_for_cpu_offline(cpu), "waiting for core to go offline failed");
+    }
+
+    /// test hotplug then immediately unplug a core
+    #[test]
+    fn mp_hotplug_then_unplug_test() {
+        // Repeatedly unplug a core and hotplug it, immediately unplugging it again.
+        // `mp::hotplug_cpu_mask` waits for the core to finish starting up (in particular, to
+        // create its DPC threads), so the core can be unplugged again as soon as it returns,
+        // without waiting for the core to become active or for its DPC threads to start.
+
+        // TODO(https://fxbug.dev/42086046): Re-enable test on RISC-V.
+        if cfg!(target_arch = "riscv64") {
+            kprintln!(
+                "skipping test mp_hotplug_then_unplug, hotplug only supported on x64 and arm64"
+            );
+            return true;
+        }
+
+        let online_secondaries: cpu_mask_t = mp::get_online_mask() & !cpu_num_to_mask(BOOT_CPU_ID);
+        if online_secondaries == 0 {
+            kprintln!("skipping test mp_hotplug_then_unplug, not enough online cpus");
+            return true;
+        }
+        let cpu: cpu_num_t = highest_cpu_set(online_secondaries);
+
+        // SAFETY: Kernel unit tests run after `LK_INIT_LEVEL_THREADING` in normal thread context
+        // with no thread lock, scheduler queue lock, or `ChainLockTransaction` held.
+        let previous_affinity =
+            unsafe { ThreadPtr::current().set_cpu_affinity(cpu_num_to_mask(BOOT_CPU_ID)) };
+        let _restore_affinity = zr::defer(move || {
+            // SAFETY: Runs after `LK_INIT_LEVEL_THREADING` on the current test thread before
+            // returning, with no thread lock, scheduler queue lock, or `ChainLockTransaction` held.
+            let _ = unsafe { ThreadPtr::current().set_cpu_affinity(previous_affinity) };
+        });
+
+        // If an assertion below fails while `cpu` is unplugged, hotplug it again so that
+        // subsequent tests run with the same set of cores.
+        let _restore_cpu = zr::defer(move || {
+            if !mp::is_cpu_online(cpu) {
+                let status = hotplug_core(cpu);
+                assert!(
+                    status.is_ok(),
+                    "hotplugging core {} failed: {}",
+                    cpu,
+                    Status::result_into_raw(status),
+                );
+            }
+        });
+
+        const ITERATIONS: i32 = 10;
+        for _ in 0..ITERATIONS {
+            assert_ok!(
+                mp::unplug_cpu_mask(cpu_num_to_mask(cpu), ZX_TIME_INFINITE),
+                "unplugging core failed"
+            );
+            expect_false!(mp::is_cpu_ready(cpu));
+            assert_ok!(wait_for_cpu_offline(cpu), "waiting for core to go offline failed");
+            assert_ok!(hotplug_core(cpu), "hotplugging core failed");
+            expect_true!(mp::is_cpu_ready(cpu));
+            expect_true!(scheduler::peek_is_active(cpu));
+        }
     }
 }
