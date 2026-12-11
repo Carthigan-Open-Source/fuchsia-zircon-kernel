@@ -109,7 +109,8 @@ pub enum QueueType {
 /// executes them in order.
 ///
 /// A `DpcQueue` must be initialized (`init`) prior to use. A `DpcQueue` that's been initialized
-/// must be `shutdown` before it may be reinitialized.
+/// must be `shutdown`, and then either emptied with `take_from_locked` or re-armed with `rearm`,
+/// before it may be reinitialized.
 #[ksync::guarded]
 #[pin_data]
 #[repr(C)]
@@ -205,7 +206,13 @@ impl DpcQueue {
         {
             // SAFETY: `DpcLock` is the global lock protecting all `DpcQueue` instances.
             ksync::lock!(let mut guard = unsafe { self.lock_lock(DpcLock::get()) });
-            *guard.as_mut().thread_mut() = Some(thread);
+            let fields = guard.as_mut().fields_mut();
+            // A queue that already has a thread has been started twice.
+            debug_assert!(fields.thread.is_none());
+            // A queue that is still stopping was not re-armed (see `rearm`) or emptied (see
+            // `take_from_locked`), so its new worker thread would exit at once.
+            debug_assert!(!*fields.stop);
+            *fields.thread = Some(thread);
         }
 
         // SAFETY: `thread` is a valid newly created thread that has not been resumed or joined.
@@ -214,9 +221,9 @@ impl DpcQueue {
         }
     }
 
-    /// Begins the shutdown process for this `DpcQueue`. After a successful `shutdown`, this
-    /// `DpcQueue`'s remaining contents should be moved into elsewhere by calling
-    /// `take_from_locked` on another `DpcQueue`.
+    /// Begins the shutdown process for this `DpcQueue`. After a successful `shutdown`, either move
+    /// this `DpcQueue`'s remaining contents elsewhere by calling `take_from_locked` on another
+    /// `DpcQueue`, or keep them here and re-arm this `DpcQueue` with `rearm`.
     ///
     /// Signals the worker thread to terminate and waits until it has terminated or `deadline` is
     /// reached. If shutdown fails, the object is left in an inconsistent state.
@@ -278,6 +285,27 @@ impl DpcQueue {
         self_guard.list_mut().splice(source_list);
 
         moved
+    }
+
+    /// Re-arms this `DpcQueue` after a successful `shutdown`, without moving its `Dpc`s elsewhere,
+    /// so that `init` can start a new worker thread for it. The `Dpc`s queued before or after the
+    /// shutdown stay queued, and the new worker thread executes them.
+    fn rearm(&self) {
+        // SAFETY: `DpcLock` is the global lock protecting all `DpcQueue` instances.
+        ksync::lock!(let mut guard = unsafe { self.lock_lock(DpcLock::get()) });
+        let fields = guard.as_mut().fields_mut();
+
+        // The thread must have already been stopped by a call to |shutdown|.
+        debug_assert!(*fields.stop);
+        debug_assert!(fields.thread.is_none());
+        *fields.stop = false;
+
+        // `shutdown` left the event signaled. Keep it signaled if there are `Dpc`s to execute, so
+        // that the new worker thread executes them, and unsignal it otherwise. A `Dpc` queued
+        // after this signals the event itself.
+        if fields.list.is_empty() {
+            let _ = self.event.unsignal();
+        }
     }
 
     /// Enqueues `dpc` at the tail of `self.list`.
@@ -437,6 +465,11 @@ impl DpcRunner {
             *fields.initialized = true;
         }
 
+        self.start_queues(cpu);
+    }
+
+    /// Starts the worker threads of this DpcRunner's queues, pinned to `cpu`.
+    fn start_queues(&'static self, cpu: cpu_num_t) {
         self.queue_general.init(
             cpu,
             "dpcg-",
@@ -447,6 +480,32 @@ impl DpcRunner {
             PROFILE_LOW_LATENCY_DEADLINE,
         );
         self.queue_low_latency.init(cpu, "dpcll-", &profile_low_latency);
+    }
+
+    /// Restores the DPC threads that a successful |shutdown| stopped, for when the owning cpu stays
+    /// online after all (e.g. because taking it offline failed). Call this instead of
+    /// |transition_off_cpu|.
+    ///
+    /// The new threads are pinned to the owning cpu, like the ones |shutdown| stopped. The DPCs
+    /// queued before or after the shutdown stay queued, and execute on the owning cpu, late.
+    ///
+    /// This must only be called after |shutdown| has completed successfully. It may be called on
+    /// any cpu.
+    ///
+    /// Like |init_for_current_cpu| when an unplugged cpu is hotplugged again, this panics if it
+    /// cannot create a DPC thread (e.g. when out of memory).
+    pub fn restore_threads(&'static self) {
+        let cpu = {
+            // SAFETY: `DpcLock` is the global lock protecting all `DpcRunner` instances.
+            ksync::lock!(let mut guard = unsafe { self.lock_lock(DpcLock::get()) });
+            let fields = guard.as_mut().fields_mut();
+            assert!(*fields.initialized);
+            *fields.cpu
+        };
+
+        self.queue_general.rearm();
+        self.queue_low_latency.rearm();
+        self.start_queues(cpu);
     }
 
     /// Begins the DpcRunner shutdown process.
@@ -464,13 +523,14 @@ impl DpcRunner {
     ///
     /// Upon successful completion, this DpcRunner may contain unexecuted DPCs and new ones may be
     /// added by |enqueue|. However, they will not execute (on any cpu) until |transition_off_cpu|
-    /// is called.
+    /// or |restore_threads| is called.
     ///
     /// Once |shutdown| has completed successfully, finish the shutdown process by calling
-    /// |transition_off_cpu| on some cpu other than the owning cpu.
+    /// |transition_off_cpu| on some cpu other than the owning cpu, or, if the owning cpu stays
+    /// online, call |restore_threads|.
     ///
-    /// If |shutdown| fails, this DpcRunner is left in an undefined state and
-    /// |transition_off_cpu| must not be called.
+    /// If |shutdown| fails, this DpcRunner is left in an undefined state and neither
+    /// |transition_off_cpu| nor |restore_threads| may be called.
     pub fn shutdown(&self, deadline: InstantMono) -> Result<(), Status> {
         self.queue_general.shutdown(deadline)?;
         self.queue_low_latency.shutdown(deadline)

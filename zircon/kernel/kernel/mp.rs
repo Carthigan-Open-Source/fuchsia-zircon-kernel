@@ -702,6 +702,42 @@ pub fn hotplug_cpu(cpu: cpu_num_t) -> Result<(), Status> {
     hotplug_cpu_mask(cpu_num_to_mask(cpu))
 }
 
+/// If not null, the `fn()` that [`unplug_failure_for_test`] calls before it makes an unplug fail.
+///
+/// Safety invariant: only ever holds null or a pointer cast from a `fn()`.
+#[cfg(ktest)]
+static BEFORE_FAILING_UNPLUG_FOR_TEST: core::sync::atomic::AtomicPtr<()> =
+    core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+
+/// Makes later unplugs fail with `Status::BAD_STATE` once they have shut down the CPU's DPC
+/// threads, as if the CPU could not be taken offline, or stops doing so if `before_failing` is
+/// `None`. `before_failing` runs at that point, on the unplugging thread, with `HotplugLock` held.
+///
+/// For tests only: nothing a test can do makes taking a CPU offline fail on purpose.
+#[cfg(ktest)]
+pub fn unplug_fail_after_dpc_shutdown_for_testing(before_failing: Option<fn()>) {
+    let before_failing = before_failing.map_or(core::ptr::null_mut(), |f| f as *mut ());
+    BEFORE_FAILING_UNPLUG_FOR_TEST.store(before_failing, Ordering::SeqCst);
+}
+
+/// Returns the failure that a test asked `mp_unplug_cpu_mask_single_locked` to fake instead of
+/// taking the CPU offline (see [`unplug_fail_after_dpc_shutdown_for_testing`]), if any, after
+/// running the function the test gave.
+fn unplug_failure_for_test() -> Option<Status> {
+    #[cfg(ktest)]
+    {
+        let before_failing = BEFORE_FAILING_UNPLUG_FOR_TEST.load(Ordering::SeqCst);
+        if !before_failing.is_null() {
+            // SAFETY: By `BEFORE_FAILING_UNPLUG_FOR_TEST`'s safety invariant, a non-null value was
+            // cast from a `fn()`.
+            let before_failing = unsafe { core::mem::transmute::<*mut (), fn()>(before_failing) };
+            before_failing();
+            return Some(Status::BAD_STATE);
+        }
+    }
+    None
+}
+
 // Unplug a single CPU.  Must be called while holding the hotplug lock
 fn mp_unplug_cpu_mask_single_locked(
     cpu_id: cpu_num_t,
@@ -712,16 +748,37 @@ fn mp_unplug_cpu_mask_single_locked(
     // SAFETY: `cpu_id < PerCpu::processor_count()` is verified above.
     let percpu_to_unplug = unsafe { PerCpu::get(cpu_id) };
 
-    // Wait for |percpu_to_unplug| to complete any in-progress DPCs and terminate its DPC thread.
-    // Later, once nothing is running on it, we'll migrate its queued DPCs to another CPU.
-    percpu_to_unplug.dpc_runner.shutdown(InstantMono(deadline))?;
-
+    // Let the platform refuse (e.g. the boot CPU) before anything is shut down, so that a refusal
+    // has no side effects.
     crate::arch_rs::platform_mp_prep_cpu_unplug(cpu_id)?;
 
+    // Wait for |percpu_to_unplug| to complete any in-progress DPCs and terminate its DPC thread.
+    // Later, once nothing is running on it, we'll migrate its queued DPCs to another CPU.
+    if let Err(err) = percpu_to_unplug.dpc_runner.shutdown(InstantMono(deadline)) {
+        core::hint::cold_path();
+        // TODO(https://fxbug.dev/593579306): The queues are left with `stop` set and no thread, so
+        // shutting the DPC threads down again panics in `DpcRunner::shutdown`.
+        //
+        // A DPC thread that did not stop in time may still be running, and the handle needed to
+        // wait for it is gone, so the DPC threads cannot be restored: that could leave two threads
+        // serving one queue.  The CPU stays online, but the DPCs queued on it may never run.
+        debug::kernel_oops!(
+            "Failed to stop the DPC threads of CPU {}: {}.  Its DPCs may not run.\n",
+            cpu_id,
+            err.into_raw(),
+        );
+        return Err(err);
+    }
+
     // Request to take the target offline.
-    // SAFETY: `HotplugLock` is held (proven by `_token`), and `TransitionLock` is not held.
-    let status =
-        unsafe { percpu_to_unplug.idle_power_thread.transition_active_to_offline(deadline) }.status;
+    let status = match unplug_failure_for_test() {
+        Some(err) => Err(err),
+        // SAFETY: `HotplugLock` is held (proven by `_token`), and `TransitionLock` is not held.
+        None => {
+            unsafe { percpu_to_unplug.idle_power_thread.transition_active_to_offline(deadline) }
+                .status
+        }
+    };
 
     // The request may fail after the target has already gone offline (e.g. if the
     // platform did not report that it was powered off before |deadline|).  Once
@@ -730,15 +787,18 @@ fn mp_unplug_cpu_mask_single_locked(
     //
     // Note that if the transition itself timed out, the request remains pending
     // and the target may still go offline after the check below, in which case
-    // its TimerQueue and DpcRunner are not migrated.  This is not expected in
-    // practice, since it requires the target's idle/power thread to be unable to
-    // run before |deadline|.
+    // its TimerQueue is not migrated, and the DPC threads restored below stay
+    // with it.  This is not expected in practice, since it requires the target's
+    // idle/power thread to be unable to run before |deadline|.
     //
     // Only an idle/power thread that has settled in `Offline` counts.  One that is
     // `Offline`-to-`Active` belongs to a CPU that is coming online and already running.
     let power = percpu_to_unplug.idle_power_thread.pending_power_work();
     let offline = power.is_settled_in(IdlePowerThreadState::Offline);
     if status.is_err() && !offline {
+        // The target stays online, so restore its DPC threads.  The DPCs queued on it since they
+        // were shut down run late, but they run.
+        percpu_to_unplug.dpc_runner.restore_threads();
         return status;
     }
 
