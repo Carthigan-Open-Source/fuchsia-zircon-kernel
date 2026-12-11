@@ -215,87 +215,6 @@ impl SpinDuration for CustomSpinDuration {
     }
 }
 
-/// `TimesliceExtension` is used to control whether a timeslice extension will be
-/// set and if so, what value will be used.
-trait TimesliceExtension: Copy {
-    /// Whether a timeslice extension will be set.
-    const ENABLED: bool;
-
-    /// Compact rollback flag passed to [`Mutex::acquire_contended_cold`] (zero-sized when
-    /// `ENABLED` is false so the trampoline ABI omits the argument).
-    type Rollback: Copy;
-
-    /// Constructs the extension matching `duration` when `ENABLED` is true.
-    fn from_duration(duration: DurationMono) -> Self;
-
-    /// Encodes whether an optimistic timeslice extension was set on the fast path.
-    fn encode_rollback(set: bool) -> Self::Rollback;
-
-    /// Decodes the rollback flag for [`Mutex::acquire_contended_mutex`].
-    fn decode_rollback(rollback: Self::Rollback) -> bool;
-
-    /// The timeslice extension to set. Only meaningful when `ENABLED` is true.
-    fn value(self) -> DurationMono;
-}
-
-/// No timeslice extension.
-#[derive(Clone, Copy)]
-struct NoTimesliceExtension;
-
-impl TimesliceExtension for NoTimesliceExtension {
-    const ENABLED: bool = false;
-    type Rollback = ();
-
-    #[inline(always)]
-    fn from_duration(_duration: DurationMono) -> Self {
-        Self
-    }
-
-    #[inline(always)]
-    fn encode_rollback(_set: bool) {}
-
-    #[inline(always)]
-    fn decode_rollback((): ()) -> bool {
-        false
-    }
-
-    #[inline(always)]
-    fn value(self) -> DurationMono {
-        DurationMono(0)
-    }
-}
-
-/// A timeslice extension of `value` nanoseconds.
-#[derive(Clone, Copy)]
-struct WithTimesliceExtension {
-    value: DurationMono,
-}
-
-impl TimesliceExtension for WithTimesliceExtension {
-    const ENABLED: bool = true;
-    type Rollback = bool;
-
-    #[inline(always)]
-    fn from_duration(duration: DurationMono) -> Self {
-        Self { value: duration }
-    }
-
-    #[inline(always)]
-    fn encode_rollback(set: bool) -> bool {
-        set
-    }
-
-    #[inline(always)]
-    fn decode_rollback(rollback: bool) -> bool {
-        rollback
-    }
-
-    #[inline(always)]
-    fn value(self) -> DurationMono {
-        self.value
-    }
-}
-
 /// Kernel mutex support.
 ///
 /// The C++ `Mutex` is a facade over opaque storage holding a Rust `Mutex` in place, whose size
@@ -425,9 +344,7 @@ impl Mutex {
     #[inline(always)]
     pub unsafe fn acquire(&self, spin_max_duration: DurationMono) {
         // SAFETY: Forwarded from the caller.
-        unsafe {
-            self.acquire_common::<_, NoTimesliceExtension>(CustomSpinDuration(spin_max_duration))
-        };
+        unsafe { self.acquire_common::<_, false>(CustomSpinDuration(spin_max_duration)) };
     }
 
     /// Acquire the mutex using [`Mutex::SPIN_MAX_DURATION`].
@@ -438,7 +355,7 @@ impl Mutex {
     #[inline(always)]
     unsafe fn acquire_default(&self) {
         // SAFETY: Forwarded from the caller.
-        unsafe { self.acquire_common::<_, NoTimesliceExtension>(DefaultSpinDuration) };
+        unsafe { self.acquire_common::<_, false>(DefaultSpinDuration) };
     }
 
     /// Release the mutex. Must be held by the current thread.
@@ -718,9 +635,9 @@ impl Mutex {
 
     /// Used by both [`Mutex`] and [`CriticalMutex`].
     ///
-    /// If `T::ENABLED` is true, attempt to set the timeslice
-    /// extension after acquiring the mutex and return true if the extension was
-    /// set.  Otherwise, return false.
+    /// If `ENABLE_TIMESLICE_EXTENSION` is true, attempt to set a timeslice extension of
+    /// `spin_max_duration` after acquiring the mutex and return true if the extension was set.
+    /// Otherwise, return false.
     ///
     /// By parametrizing on whether we're going to set a timeslice extension or not
     /// we can shave a few cycles.
@@ -731,7 +648,7 @@ impl Mutex {
     /// runs), hold no spinlocks, have no `ChainLockTransaction` active on the current CPU, and not
     /// already hold this mutex.
     #[inline(always)]
-    unsafe fn acquire_common<S: SpinDuration, T: TimesliceExtension>(
+    unsafe fn acquire_common<S: SpinDuration, const ENABLE_TIMESLICE_EXTENSION: bool>(
         &self,
         spin_max_duration: S,
     ) -> bool {
@@ -746,13 +663,11 @@ impl Mutex {
             // Record whether we set a timeslice extension for later return/rollback. Is unused for
             // when there is no timeslice extension.
             let mut set_extension = false;
-            if T::ENABLED {
+            if ENABLE_TIMESLICE_EXTENSION {
                 // To ensure there is no gap between acquiring the mutex, and setting the timeslice
                 // extension, we optimistically set the timeslice extension first. Should acquiring
                 // the mutex fail we will roll it back.
-                set_extension = thread::preempt_set_timeslice_extension(
-                    T::from_duration(spin_max_duration.value()).value(),
-                );
+                set_extension = thread::preempt_set_timeslice_extension(spin_max_duration.value());
             }
 
             // Fast path: The mutex is unlocked and uncontested. Try to acquire it immediately.
@@ -791,44 +706,54 @@ impl Mutex {
             // `acquire_contended_mutex` itself stays optimized for speed rather than size.
             //
             // SAFETY: Forwarded from the caller; `set_extension` is true only if a timeslice
-            // extension was set above. `T` is constructed from `spin_max_duration` inside the
-            // trampoline rather than passed by value so `WithTimesliceExtension` does not add an
-            // extra argument register to caller stubs.
+            // extension was set above.
             unsafe {
-                self.acquire_contended_cold::<S, T>(
-                    spin_max_duration,
-                    T::encode_rollback(set_extension),
-                )
+                if ENABLE_TIMESLICE_EXTENSION {
+                    self.acquire_contended_critical_cold(spin_max_duration, set_extension)
+                } else {
+                    self.acquire_contended_cold(spin_max_duration);
+                    false
+                }
             }
         }
     }
 
-    /// Cold trampoline for [`Mutex::acquire_common`], keeping contended call stubs compact while
-    /// forwarding to [`Mutex::acquire_contended_mutex`].
+    /// Cold trampoline for [`Mutex::acquire_common`] without a timeslice extension, keeping
+    /// contended call stubs compact while forwarding to [`Mutex::acquire_contended_mutex`].
     ///
     /// # Safety
     ///
     /// The caller must be in blockable thread context (so `thread::current_get()` points to the
     /// live current thread), hold no spinlocks, have no `ChainLockTransaction` active on the
-    /// current CPU, and not already hold this mutex. If `T::ENABLED` and
-    /// `T::decode_rollback(rollback_extension)` are true, the current thread must have a timeslice
-    /// extension that it set itself and has not yet cleared.
+    /// current CPU, and not already hold this mutex.
     #[cold]
     #[inline(never)]
-    unsafe fn acquire_contended_cold<S: SpinDuration, T: TimesliceExtension>(
+    unsafe fn acquire_contended_cold<S: SpinDuration>(&self, spin_max_duration: S) {
+        // SAFETY: Forwarded from the caller.
+        unsafe {
+            let _ = self.acquire_contended_mutex::<false>(spin_max_duration.value(), false);
+        }
+    }
+
+    /// Cold trampoline for [`Mutex::acquire_common`] with a timeslice extension, keeping contended
+    /// call stubs compact while forwarding to [`Mutex::acquire_contended_mutex`].
+    ///
+    /// # Safety
+    ///
+    /// The caller must be in blockable thread context (so `thread::current_get()` points to the
+    /// live current thread), hold no spinlocks, have no `ChainLockTransaction` active on the
+    /// current CPU, and not already hold this mutex. If `rollback_extension` is true, the current
+    /// thread must have a timeslice extension that it set itself and has not yet cleared.
+    #[cold]
+    #[inline(never)]
+    unsafe fn acquire_contended_critical_cold<S: SpinDuration>(
         &self,
         spin_max_duration: S,
-        rollback_extension: T::Rollback,
+        rollback_extension: bool,
     ) -> bool {
-        let duration = spin_max_duration.value();
-        // SAFETY: Forwarded from the caller; `thread::current_get()` is the current thread.
+        // SAFETY: Forwarded from the caller.
         unsafe {
-            self.acquire_contended_mutex(
-                duration,
-                thread::current_get(),
-                T::from_duration(duration),
-                T::decode_rollback(rollback_extension),
-            )
+            self.acquire_contended_mutex::<true>(spin_max_duration.value(), rollback_extension)
         }
     }
 
@@ -863,9 +788,9 @@ impl Mutex {
     /// This is a slowpath taken by [`Mutex::acquire_common`] if the mutex is found to already be
     /// held by another thread.
     ///
-    /// If `T::ENABLED` is true, attempt to set the timeslice
-    /// extension after acquiring the mutex and return true if the extension was
-    /// set.  Otherwise, return false.
+    /// If `ENABLE_TIMESLICE_EXTENSION` is true, attempt to set a timeslice extension of
+    /// `spin_max_duration` after acquiring the mutex and return true if the extension was set.
+    /// Otherwise, return false.
     ///
     /// If `rollback_extension` is true, the timeslice extension optimistically set by
     /// [`Mutex::acquire_common`] is cleared first.
@@ -875,23 +800,24 @@ impl Mutex {
     ///
     /// # Safety
     ///
-    /// `current_thread_ptr` must be the current thread. The caller must be in blockable thread
-    /// context, hold no spinlocks, have no `ChainLockTransaction` active on the current CPU, and
-    /// not already hold this mutex. If `rollback_extension` is true, the current thread must have
-    /// a timeslice extension which it set itself and has not yet cleared.
+    /// The caller must be in blockable thread context (so the current thread is live while it
+    /// runs), hold no spinlocks, have no `ChainLockTransaction` active on the current CPU, and not
+    /// already hold this mutex. If `rollback_extension` is true, the current thread must have a
+    /// timeslice extension which it set itself and has not yet cleared.
     #[inline(never)]
-    unsafe fn acquire_contended_mutex<T: TimesliceExtension>(
+    unsafe fn acquire_contended_mutex<const ENABLE_TIMESLICE_EXTENSION: bool>(
         &self,
         spin_max_duration: DurationMono,
-        current_thread_ptr: *const Thread,
-        timeslice_extension: T,
         rollback_extension: bool,
     ) -> bool {
-        if T::ENABLED && rollback_extension {
+        // Load the current thread inside this frame rather than taking it as an argument so LLVM
+        // can reuse the `nomem` TLS read across subsequent current-thread accesses here.
+        let current_thread_ptr = thread::current_get();
+        if ENABLE_TIMESLICE_EXTENSION && rollback_extension {
             // Roll back the timeslice extension optimistically set by `acquire_common`.
             //
-            // SAFETY: The caller guarantees `current_thread_ptr` is the current thread, which is
-            // live while it runs, and `clear_timeslice_extension` is called on the current thread.
+            // SAFETY: `current_thread_ptr` is the executing thread, which is live while it runs,
+            // and `clear_timeslice_extension` is called on the current thread.
             unsafe { (*current_thread_ptr).preemption_state().clear_timeslice_extension() };
         }
 
@@ -953,75 +879,87 @@ impl Mutex {
         // pending while spinning, we'll briefly enable then disable preemption to
         // allow a reschedule.
         let mut preempt_disabler = AutoPreemptDisabler::new_deferred();
-        if T::ENABLED {
-            preempt_disabler.disable();
-        }
 
         // Remember the last call to current_ticks.
         let mut now_ticks = timer_current_mono_ticks();
         let spin_tracer = SpinTracer::from_raw_ticks(now_ticks.0);
 
-        let time_to_ticks = timer_get_ticks_to_time_ratio().inverse();
-        let spin_until_ticks = InstantMonoTicks(affine::clamp_add(
-            now_ticks.0,
-            time_to_ticks.scale::<{ Round::DOWN }>(spin_max_duration.0),
-        ));
-        loop {
-            // Attempt to acquire the mutex by swapping out "STATE_FREE" for our current thread.
-            //
-            // We use the strong form of compare exchange here because strong is easier
-            // to reason about and we're already in the slow path so any performance
-            // advantage of weak is negligible.
-            //
-            // There is deliberately no `cold_path()` hint on the failure arm: failing is the
-            // expected outcome while spinning, and the loop body falls through on it.
-            let old_mutex_state = match self.val.compare_exchange(
-                ptr::null_mut(),
-                new_mutex_state,
-                Ordering::Acquire,
-                Ordering::Relaxed,
-            ) {
-                Ok(_) => {
-                    spin_tracer.finish(FinishType::LockAcquired, self.encoded_lock_id());
-                    self.record_initial_assigned_cpu();
-
-                    // Same as above in the fastest path: leave accounting to later contending
-                    // threads.
-                    KTracer::new().kernel_mutex_uncontested_acquire(Self::id(NonNull::from(self)));
-
-                    if T::ENABLED {
-                        return thread::preempt_set_timeslice_extension(
-                            timeslice_extension.value(),
-                        );
-                    }
-                    return false;
-                }
-                Err(old_mutex_state) => old_mutex_state,
-            };
-
-            // Stop spinning if the mutex is or becomes contested. All spinners convert
-            // to blocking when the first one reaches the max spin duration.
-            if (old_mutex_state.addr() & STATE_FLAG_CONTESTED) != 0 {
-                break;
+        // Skip disabling preemption for spinning and the 128-bit tick-ratio scaling when we will
+        // immediately fall through to blocking (zero spin budget, already contested, or holder
+        // last recorded on this CPU). Use test-and-test-and-set inside the spin loop to keep the
+        // mutex cache line in Shared state while held instead of issuing an unconditional atomic
+        // RMW every iteration.
+        let mut old_mutex_state = self.val.load(Ordering::Relaxed);
+        if spin_max_duration.0 > 0
+            && (old_mutex_state.addr() & STATE_FLAG_CONTESTED) == 0
+            && curr_cpu_num() != self.maybe_acquired_on_cpu.load(Ordering::Relaxed)
+        {
+            if ENABLE_TIMESLICE_EXTENSION {
+                preempt_disabler.disable();
             }
+            let time_to_ticks = timer_get_ticks_to_time_ratio().inverse();
+            let spin_until_ticks = InstantMonoTicks(affine::clamp_add(
+                now_ticks.0,
+                time_to_ticks.scale::<{ Round::DOWN }>(spin_max_duration.0),
+            ));
+            loop {
+                if old_mutex_state.addr() == STATE_FREE {
+                    match self.val.compare_exchange_weak(
+                        ptr::null_mut(),
+                        new_mutex_state,
+                        Ordering::Acquire,
+                        Ordering::Relaxed,
+                    ) {
+                        Ok(_) => {
+                            spin_tracer.finish(FinishType::LockAcquired, self.encoded_lock_id());
+                            self.record_initial_assigned_cpu();
 
-            {
-                // Stop spinning if it looks like we might be running on the same CPU which
-                // was assigned to the owner of the mutex.
+                            // Same as above in the fastest path: leave accounting to later
+                            // contending threads.
+                            KTracer::new()
+                                .kernel_mutex_uncontested_acquire(Self::id(NonNull::from(self)));
+
+                            if ENABLE_TIMESLICE_EXTENSION {
+                                return thread::preempt_set_timeslice_extension(spin_max_duration);
+                            }
+                            return false;
+                        }
+                        Err(observed) => old_mutex_state = observed,
+                    }
+                    if (old_mutex_state.addr() & STATE_FLAG_CONTESTED) != 0 {
+                        break;
+                    }
+                }
+
+                // Give the arch a chance to relax the CPU.
+                libarch::r#yield();
+                now_ticks = timer_current_mono_ticks();
+                if now_ticks >= spin_until_ticks {
+                    break;
+                }
+
+                // Stop spinning if the mutex becomes contested. All spinners convert to blocking
+                // when the first one reaches the max spin duration.
+                old_mutex_state = self.val.load(Ordering::Relaxed);
+                if (old_mutex_state.addr() & STATE_FLAG_CONTESTED) != 0 {
+                    break;
+                }
+
+                // Stop spinning if it looks like we might be running on the same CPU which was
+                // assigned to the owner of the mutex.
                 //
-                // Note: The accuracy of |current_cpu| depends on whether preemption is
-                // currently enabled or not and whether we re-enable it below.
-                let current_cpu: cpu_num_t = curr_cpu_num();
                 // Ordering: `Relaxed`; `maybe_acquired_on_cpu` is only a best-effort hint (see
                 // above).
+                let current_cpu: cpu_num_t = curr_cpu_num();
                 if current_cpu == self.maybe_acquired_on_cpu.load(Ordering::Relaxed) {
                     break;
                 }
 
-                if T::ENABLED {
-                    // If this CPU has a preemption pending, briefly enable then disable
-                    // preemption to give this CPU a chance to reschedule.
-                    let current_cpu_mask = cpu_num_to_mask(curr_cpu_num());
+                if ENABLE_TIMESLICE_EXTENSION {
+                    // If this CPU has a preemption pending, briefly enable then disable preemption
+                    // to give this CPU a chance to reschedule. Preemption is disabled here, so
+                    // `current_cpu` read above cannot be stale.
+                    let current_cpu_mask = cpu_num_to_mask(current_cpu);
                     if (current_thread.preemption_state().preempts_pending() & current_cpu_mask)
                         != 0
                     {
@@ -1032,13 +970,6 @@ impl Mutex {
                         preempt_disabler.disable();
                     }
                 }
-            }
-
-            // Give the arch a chance to relax the CPU.
-            libarch::r#yield();
-            now_ticks = timer_current_mono_ticks();
-            if now_ticks >= spin_until_ticks {
-                break;
             }
         }
 
@@ -1098,7 +1029,6 @@ impl Mutex {
             // is just an optimization and allows us to avoid redundantly doing the atomic OR.
             let mut old_mutex_state = self.val.load(Ordering::Relaxed);
             if (old_mutex_state.addr() & STATE_FLAG_CONTESTED) == 0 {
-                core::hint::cold_path();
                 // Set the queued flag to indicate that we're blocking.
                 //
                 // We may find the old state was |STATE_FREE| if we raced with the
@@ -1153,9 +1083,9 @@ impl Mutex {
                         spin_end_ts,
                     );
 
-                    if T::ENABLED {
+                    if ENABLE_TIMESLICE_EXTENSION {
                         return TransactionResult::Value(thread::preempt_set_timeslice_extension(
-                            timeslice_extension.value(),
+                            spin_max_duration,
                         ));
                     }
 
@@ -1273,9 +1203,9 @@ impl Mutex {
             // re-scheduled.
             current_thread_guard.release();
 
-            if T::ENABLED {
+            if ENABLE_TIMESLICE_EXTENSION {
                 return TransactionResult::Value(thread::preempt_set_timeslice_extension(
-                    timeslice_extension.value(),
+                    spin_max_duration,
                 ));
             }
             TransactionResult::Value(false)
@@ -1795,10 +1725,7 @@ impl CriticalMutex {
         // TODO(maniscalco): What's the right duration here?  Is it a function of
         // spin_max_duration?
         // SAFETY: Forwarded from the caller.
-        unsafe {
-            self.mutex
-                .acquire_common::<_, WithTimesliceExtension>(CustomSpinDuration(spin_max_duration))
-        }
+        unsafe { self.mutex.acquire_common::<_, true>(CustomSpinDuration(spin_max_duration)) }
     }
 
     /// Acquire the mutex using [`Mutex::SPIN_MAX_DURATION`].
@@ -1813,7 +1740,7 @@ impl CriticalMutex {
     #[inline(always)]
     unsafe fn acquire_default(&self) -> bool {
         // SAFETY: Forwarded from the caller.
-        unsafe { self.mutex.acquire_common::<_, WithTimesliceExtension>(DefaultSpinDuration) }
+        unsafe { self.mutex.acquire_common::<_, true>(DefaultSpinDuration) }
     }
 
     /// Release the mutex. Must be held by the current thread. `should_clear` is the return value
