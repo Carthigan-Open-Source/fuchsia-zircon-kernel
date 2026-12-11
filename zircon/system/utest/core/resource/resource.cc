@@ -2,6 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+#include <inttypes.h>
 #include <lib/standalone-test/standalone.h>
 #include <lib/zx/channel.h>
 #include <lib/zx/debuglog.h>
@@ -16,6 +17,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <zircon/errors.h>
+#include <zircon/status.h>
 #include <zircon/syscalls.h>
 #include <zircon/syscalls/log.h>
 #include <zircon/syscalls/object.h>
@@ -29,7 +31,6 @@
 constexpr zx_rsrc_kind_t kDeprecatedRootKind = 3;
 
 static const size_t mmio_test_size = (zx_system_get_page_size() * 4);
-static uint64_t mmio_test_base;
 
 const zx::unowned_resource get_ioport() { return standalone::GetIoportResource(); }
 
@@ -38,49 +39,94 @@ const zx::unowned_resource get_mmio() { return standalone::GetMmioResource(); }
 const zx::unowned_resource get_system() { return standalone::GetSystemResource(); }
 
 // Physical memory is reserved during boot and its location varies based on
-// system and architecture. Scan MMIO space in 4 GiB steps for the first region
-// the root MMIO resource allows, ensuring the only errors seen are
-// ZX_ERR_NOT_FOUND (missing from the region allocator) or
-// ZX_ERR_ACCESS_DENIED (RAM or another kernel-reserved range).
+// system and architecture. Scan MMIO space for the first region the root MMIO
+// resource allows, ensuring the only errors seen are ZX_ERR_NOT_FOUND (missing
+// from the region allocator) or ZX_ERR_ACCESS_DENIED (RAM or another
+// kernel-reserved range).
+//
+// The scan takes 4 GiB steps up to 4 TiB, then 1 TiB steps, so that a machine
+// with 4 TiB of RAM or more still finds a base above its RAM. It stops at
+// 256 TiB, after 1276 steps. It then tries 0x80000000 and 0xC0000000, in the PCI hole below
+// 4 GiB, for a machine whose address space ends below 4 TiB (the 4 GiB steps never touch those two
+// bases), and fails with ZX_ERR_NOT_FOUND. The 256 TiB limit is the lowest
+// address the kernel refuses as unaddressable on any architecture (1 << 48, on
+// arm64), above which every step would be ZX_ERR_ACCESS_DENIED.
 //
 // TODO(https://fxbug.dev/42107339): Figure out a way to test IRQs in the same manner, without
 // hardcoding target-specific IRQ vectors in these tests. That information is
 // stored in the kernel and is not exposed to userspace, so we can't simply
 // guess/probe valid vectors like we can MMIO and still assume the tests are
 // valid.
+constexpr uint64_t kMmioProbeStep = uint64_t{1} << 32u;
+constexpr uint64_t kMmioCoarseProbeBase = uint64_t{1} << 42u;
+constexpr uint64_t kMmioCoarseProbeStep = uint64_t{1} << 40u;
+constexpr uint64_t kMmioProbeLimit = uint64_t{1} << 48u;
+
 static zx_status_t FindMmioTestBase(uint64_t* out_base) {
-  constexpr uint64_t kStep = 0x100000000;
-  for (uint64_t base = 0; base < UINT64_MAX - kStep; base += kStep) {
+  auto try_base = [out_base](uint64_t base) -> zx_status_t {
     zx::resource handle;
     zx_status_t status = zx::resource::create(*get_mmio(), ZX_RSRC_KIND_MMIO, base, mmio_test_size,
                                               nullptr, 0, &handle);
     if (status == ZX_OK) {
       *out_base = base;
-      return ZX_OK;
     }
-    if (status != ZX_ERR_NOT_FOUND && status != ZX_ERR_ACCESS_DENIED) {
+    return status;
+  };
+  for (uint64_t base = 0; base < kMmioProbeLimit;
+       base += base < kMmioCoarseProbeBase ? kMmioProbeStep : kMmioCoarseProbeStep) {
+    zx_status_t status = try_base(base);
+    if (status == ZX_OK || (status != ZX_ERR_NOT_FOUND && status != ZX_ERR_ACCESS_DENIED)) {
+      return status;
+    }
+  }
+  // Fallback for a machine whose physical address space is smaller than 4 TiB (x86 sizes the
+  // MMIO allocator from the CPU's physical address bits) and whose slots at and above 4 GiB are
+  // all RAM: look for free space in the PCI hole below 4 GiB.
+  for (uint64_t base : {uint64_t{0x80000000}, uint64_t{0xC0000000}}) {
+    zx_status_t status = try_base(base);
+    if (status == ZX_OK || (status != ZX_ERR_NOT_FOUND && status != ZX_ERR_ACCESS_DENIED)) {
       return status;
     }
   }
   return ZX_ERR_NOT_FOUND;
 }
 
-TEST(Resource, ProbeAddressSpace) { ASSERT_OK(FindMmioTestBase(&mmio_test_base)); }
+namespace {
+
+// Finds the MMIO range before every test that uses it, so that a test does not depend
+// on which other tests a filter selects. The tests that do not use the range are
+// TEST(Resource, ...), so that a failed probe does not stop them.
+class Resource : public zxtest::Test {
+ public:
+  void SetUp() override {
+    ASSERT_OK(FindMmioTestBase(&mmio_test_base_), "no MMIO range for the tests below %#" PRIx64,
+              kMmioProbeLimit);
+  }
+
+ protected:
+  // The base of a range of mmio_test_size bytes that the root MMIO resource allows.
+  uint64_t mmio_test_base() const { return mmio_test_base_; }
+
+ private:
+  uint64_t mmio_test_base_ = 0;
+};
+
+}  // namespace
 
 // This is a basic smoketest for creating resources and verifying the internals
 // returned by zx_object_get_info match what the caller passed for creation.
-TEST(Resource, BasicActions) {
+TEST_F(Resource, BasicActions) {
   zx::resource new_resource;
   zx_info_resource_t info;
   char resource_name[] = "resource";
 
   // Create a resource and verify the fields are still zero, but the name matches.
-  EXPECT_EQ(zx::resource::create(*get_mmio(), ZX_RSRC_KIND_MMIO, mmio_test_base, mmio_test_size,
+  EXPECT_EQ(zx::resource::create(*get_mmio(), ZX_RSRC_KIND_MMIO, mmio_test_base(), mmio_test_size,
                                  resource_name, sizeof(resource_name), &new_resource),
             ZX_OK);
   ASSERT_EQ(new_resource.get_info(ZX_INFO_RESOURCE, &info, sizeof(info), NULL, NULL), ZX_OK);
   EXPECT_EQ(info.kind, ZX_RSRC_KIND_MMIO);
-  EXPECT_EQ(info.base, mmio_test_base);
+  EXPECT_EQ(info.base, mmio_test_base());
   EXPECT_EQ(info.size, mmio_test_size);
   EXPECT_EQ(info.flags, 0u);
   EXPECT_EQ(0, strncmp(resource_name, info.name, ZX_MAX_NAME_LEN));
@@ -90,36 +136,36 @@ TEST(Resource, BasicActions) {
   zx::resource mmio;
   uint32_t kind = ZX_RSRC_KIND_MMIO;
   char mmio_name[] = "test_resource_name";
-  ASSERT_EQ(zx::resource::create(new_resource, kind, mmio_test_base, mmio_test_size, mmio_name,
+  ASSERT_EQ(zx::resource::create(new_resource, kind, mmio_test_base(), mmio_test_size, mmio_name,
                                  sizeof(mmio_name), &mmio),
             ZX_OK);
   ASSERT_EQ(mmio.get_info(ZX_INFO_RESOURCE, &info, sizeof(info), NULL, NULL), ZX_OK);
   EXPECT_EQ(info.kind, kind);
   EXPECT_EQ(info.flags, 0u);
-  EXPECT_EQ(info.base, mmio_test_base);
+  EXPECT_EQ(info.base, mmio_test_base());
   EXPECT_EQ(info.size, mmio_test_size);
   EXPECT_EQ(0, strncmp(info.name, mmio_name, ZX_MAX_NAME_LEN));
 }
 
 // This test covers every path that returns ZX_ERR_INVALID_ARGS from the syscall.
-TEST(Resource, InvalidArgs) {
+TEST_F(Resource, InvalidArgs) {
   zx::resource temp;
   zx::resource fail_hnd;
   // test privilege inversion by seeing if an MMIO resource can create other resources.
-  EXPECT_EQ(zx::resource::create(*get_mmio(), ZX_RSRC_KIND_MMIO, mmio_test_base, mmio_test_size,
+  EXPECT_EQ(zx::resource::create(*get_mmio(), ZX_RSRC_KIND_MMIO, mmio_test_base(), mmio_test_size,
                                  NULL, 0, &temp),
             ZX_OK);
   EXPECT_EQ(zx::resource::create(temp, ZX_RSRC_KIND_IRQ, 0, 0, NULL, 0, &fail_hnd),
             ZX_ERR_ACCESS_DENIED);
 
   // test invalid kind
-  EXPECT_EQ(zx::resource::create(*get_mmio(), kDeprecatedRootKind, mmio_test_base, mmio_test_size,
+  EXPECT_EQ(zx::resource::create(*get_mmio(), kDeprecatedRootKind, mmio_test_base(), mmio_test_size,
                                  NULL, 0, &temp),
             ZX_ERR_INVALID_ARGS);
-  EXPECT_EQ(zx::resource::create(*get_mmio(), ZX_RSRC_KIND_COUNT, mmio_test_base, mmio_test_size,
+  EXPECT_EQ(zx::resource::create(*get_mmio(), ZX_RSRC_KIND_COUNT, mmio_test_base(), mmio_test_size,
                                  NULL, 0, &temp),
             ZX_ERR_INVALID_ARGS);
-  EXPECT_EQ(zx::resource::create(*get_mmio(), ZX_RSRC_KIND_COUNT + 1, mmio_test_base,
+  EXPECT_EQ(zx::resource::create(*get_mmio(), ZX_RSRC_KIND_COUNT + 1, mmio_test_base(),
                                  mmio_test_size, NULL, 0, &temp),
             ZX_ERR_INVALID_ARGS);
 
@@ -130,75 +176,75 @@ TEST(Resource, InvalidArgs) {
   EXPECT_EQ(zx::resource::create(*get_mmio(), ZX_RSRC_KIND_MMIO, 1024, UINT64_MAX, NULL, 0, &temp),
             ZX_ERR_INVALID_ARGS);
   // test invalid options
-  EXPECT_EQ(zx::resource::create(*get_mmio(), ZX_RSRC_KIND_MMIO | 0xFF0000, mmio_test_base,
+  EXPECT_EQ(zx::resource::create(*get_mmio(), ZX_RSRC_KIND_MMIO | 0xFF0000, mmio_test_base(),
                                  mmio_test_size, NULL, 0, &temp),
             ZX_ERR_INVALID_ARGS);
   // MMIO resources must have page-aligned base and size.
   const size_t page_size = zx_system_get_page_size();
-  EXPECT_EQ(zx::resource::create(*get_mmio(), ZX_RSRC_KIND_MMIO, mmio_test_base + (page_size / 2),
+  EXPECT_EQ(zx::resource::create(*get_mmio(), ZX_RSRC_KIND_MMIO, mmio_test_base() + (page_size / 2),
                                  page_size, NULL, 0, &temp),
             ZX_ERR_INVALID_ARGS);
-  EXPECT_EQ(zx::resource::create(*get_mmio(), ZX_RSRC_KIND_MMIO, mmio_test_base,
+  EXPECT_EQ(zx::resource::create(*get_mmio(), ZX_RSRC_KIND_MMIO, mmio_test_base(),
                                  page_size + (page_size / 2), NULL, 0, &temp),
             ZX_ERR_INVALID_ARGS);
-  EXPECT_EQ(zx::resource::create(*get_mmio(), ZX_RSRC_KIND_MMIO, mmio_test_base + (page_size / 2),
+  EXPECT_EQ(zx::resource::create(*get_mmio(), ZX_RSRC_KIND_MMIO, mmio_test_base() + (page_size / 2),
                                  page_size + (page_size / 2), NULL, 0, &temp),
             ZX_ERR_INVALID_ARGS);
   EXPECT_EQ(
-      zx::resource::create(*get_mmio(), ZX_RSRC_KIND_MMIO, mmio_test_base, 128, NULL, 0, &temp),
+      zx::resource::create(*get_mmio(), ZX_RSRC_KIND_MMIO, mmio_test_base(), 128, NULL, 0, &temp),
       ZX_ERR_INVALID_ARGS);
 }
 
-TEST(Resource, ExclusiveShared) {
+TEST_F(Resource, ExclusiveShared) {
   // Try to create a shared  resource and ensure it blocks an exclusive
   // resource.
   zx::resource mmio_1, mmio_2;
   EXPECT_EQ(zx::resource::create(*get_mmio(), ZX_RSRC_KIND_MMIO | ZX_RSRC_FLAG_EXCLUSIVE,
-                                 mmio_test_base, mmio_test_size, NULL, 0, &mmio_1),
+                                 mmio_test_base(), mmio_test_size, NULL, 0, &mmio_1),
             ZX_OK);
-  EXPECT_EQ(zx::resource::create(*get_mmio(), ZX_RSRC_KIND_MMIO, mmio_test_base, mmio_test_size,
+  EXPECT_EQ(zx::resource::create(*get_mmio(), ZX_RSRC_KIND_MMIO, mmio_test_base(), mmio_test_size,
                                  NULL, 0, &mmio_2),
             ZX_ERR_NOT_FOUND);
 }
 
-TEST(Resource, SharedExclusive) {
+TEST_F(Resource, SharedExclusive) {
   // Try to create a shared resource and ensure it blocks an exclusive
   // resource.
   zx::resource mmio_1, mmio_2;
-  EXPECT_EQ(zx::resource::create(*get_mmio(), ZX_RSRC_KIND_MMIO, mmio_test_base, mmio_test_size,
+  EXPECT_EQ(zx::resource::create(*get_mmio(), ZX_RSRC_KIND_MMIO, mmio_test_base(), mmio_test_size,
                                  NULL, 0, &mmio_1),
             ZX_OK);
   EXPECT_EQ(zx::resource::create(*get_mmio(), ZX_RSRC_KIND_MMIO | ZX_RSRC_FLAG_EXCLUSIVE,
-                                 mmio_test_base, mmio_test_size, NULL, 0, &mmio_2),
+                                 mmio_test_base(), mmio_test_size, NULL, 0, &mmio_2),
             ZX_ERR_NOT_FOUND);
 }
 
-TEST(Resource, CreateFromRangedRoot) {
+TEST_F(Resource, CreateFromRangedRoot) {
   // Try to create an exclusive resource from a ranged resource.
   zx::resource mmio, mmio_dup;
   EXPECT_EQ(zx::resource::create(*get_mmio(), ZX_RSRC_KIND_MMIO | ZX_RSRC_FLAG_EXCLUSIVE,
-                                 mmio_test_base, mmio_test_size, NULL, 0, &mmio),
+                                 mmio_test_base(), mmio_test_size, NULL, 0, &mmio),
             ZX_OK);
   // Try to duplicate a ranged resource.
   EXPECT_EQ(get_mmio()->duplicate(ZX_RIGHT_SAME_RIGHTS, &mmio_dup), ZX_OK);
 }
 
-TEST(Resource, VmoCreation) {
+TEST_F(Resource, VmoCreation) {
   // Attempt to create a resource and then a vmo using that resource.
   zx::resource mmio;
   zx::vmo vmo;
-  ASSERT_EQ(zx::resource::create(*get_mmio(), ZX_RSRC_KIND_MMIO, mmio_test_base, mmio_test_size,
+  ASSERT_EQ(zx::resource::create(*get_mmio(), ZX_RSRC_KIND_MMIO, mmio_test_base(), mmio_test_size,
                                  NULL, 0, &mmio),
             ZX_OK);
-  EXPECT_EQ(zx_vmo_create_physical(mmio.get(), mmio_test_base, zx_system_get_page_size(),
+  EXPECT_EQ(zx_vmo_create_physical(mmio.get(), mmio_test_base(), zx_system_get_page_size(),
                                    vmo.reset_and_get_address()),
             ZX_OK);
 }
 
 // Addresses with bits set above the physical address width could alias lower physical addresses
 // once mapped. Even the root MMIO resource must not grant access to them.
-TEST(Resource, MmioBeyondPhysicalAddressSpaceDenied) {
-  const uint64_t alias = mmio_test_base | (uint64_t{1} << 63);
+TEST_F(Resource, MmioBeyondPhysicalAddressSpaceDenied) {
+  const uint64_t alias = mmio_test_base() | (uint64_t{1} << 63u);
   zx::resource mmio;
   zx::vmo vmo;
   EXPECT_STATUS(zx::resource::create(*get_mmio(), ZX_RSRC_KIND_MMIO, alias, mmio_test_size, nullptr,
@@ -300,16 +346,10 @@ static void MapNonRamPageExecutable(const zx::vmar& vmar, uint64_t paddr, zx_sta
 // Regression test for https://fxbug.dev/505914854: making a non-RAM physical VMO
 // executable panicked the kernel because the instruction cache sync assumed every
 // mapped page has a physmap alias.
-TEST(Resource, NonRamPhysicalVmoExecutableMapping) {
-  if (!get_mmio()->is_valid() || !get_system()->is_valid()) {
-    ZXTEST_SKIP("MMIO or system resource not available");
+TEST_F(Resource, NonRamPhysicalVmoExecutableMapping) {
+  if (!get_system()->is_valid()) {
+    ZXTEST_SKIP("System resource not available");
   }
-
-  // The root MMIO resource denies all RAM, so whatever the probe finds has no physmap
-  // alias. Probe here instead of relying on Resource.ProbeAddressSpace having run first,
-  // which is not the case under --gtest_filter.
-  uint64_t base = 0;
-  ASSERT_OK(FindMmioTestBase(&base));
 
   // Map into a process that is never started, so its address space is never active on
   // any CPU and nothing can touch the non-RAM pages, not even speculatively.
@@ -320,7 +360,9 @@ TEST(Resource, NonRamPhysicalVmoExecutableMapping) {
                                 &process, &vmar));
 
   zx_status_t status = ZX_ERR_INTERNAL;
-  ASSERT_NO_FATAL_FAILURE(MapNonRamPageExecutable(vmar, base, &status));
+  // The root MMIO resource denies all RAM, so the page at mmio_test_base() has no physmap
+  // alias.
+  ASSERT_NO_FATAL_FAILURE(MapNonRamPageExecutable(vmar, mmio_test_base(), &status));
   ASSERT_OK(status);
 
   // The address from the bug report, far above the end of RAM, takes the kernel's
@@ -332,26 +374,26 @@ TEST(Resource, NonRamPhysicalVmoExecutableMapping) {
   constexpr uint64_t kBeyondRamPaddr = 0xFFFFFF0000;
   ASSERT_NO_FATAL_FAILURE(MapNonRamPageExecutable(vmar, kBeyondRamPaddr, &status));
   EXPECT_TRUE(status == ZX_OK || status == ZX_ERR_ACCESS_DENIED || status == ZX_ERR_INVALID_ARGS,
-              "status %d", status);
+              "status %s", zx_status_get_string(status));
 }
 
-TEST(Resource, CreateResourceSlice) {
+TEST_F(Resource, CreateResourceSlice) {
   {
     zx::resource mmio, smaller_mmio;
-    ASSERT_EQ(ZX_OK, zx::resource::create(*get_mmio(), ZX_RSRC_KIND_MMIO, mmio_test_base,
+    ASSERT_EQ(ZX_OK, zx::resource::create(*get_mmio(), ZX_RSRC_KIND_MMIO, mmio_test_base(),
                                           zx_system_get_page_size(), NULL, 0, &mmio));
     // Creating an identically sized resource with the wrong kind should fail.
     EXPECT_EQ(ZX_ERR_ACCESS_DENIED,
-              zx::resource::create(mmio, ZX_RSRC_KIND_IRQ, mmio_test_base,
+              zx::resource::create(mmio, ZX_RSRC_KIND_IRQ, mmio_test_base(),
                                    zx_system_get_page_size(), NULL, 0, &smaller_mmio));
     // Creating a resource with a different base and the same size should fail.
     EXPECT_EQ(
         ZX_ERR_ACCESS_DENIED,
-        zx::resource::create(mmio, ZX_RSRC_KIND_MMIO, mmio_test_base + zx_system_get_page_size(),
+        zx::resource::create(mmio, ZX_RSRC_KIND_MMIO, mmio_test_base() + zx_system_get_page_size(),
                              zx_system_get_page_size(), NULL, 0, &smaller_mmio));
     // Creating a resource with the same base and a different size should fail.
     EXPECT_EQ(ZX_ERR_ACCESS_DENIED,
-              zx::resource::create(mmio, ZX_RSRC_KIND_MMIO, mmio_test_base,
+              zx::resource::create(mmio, ZX_RSRC_KIND_MMIO, mmio_test_base(),
                                    zx_system_get_page_size() * 2u, NULL, 0, &smaller_mmio));
   }
   {
@@ -359,55 +401,57 @@ TEST(Resource, CreateResourceSlice) {
     zx::resource mmio, smaller_mmio;
     ASSERT_EQ(ZX_OK,
               zx::resource::create(*get_mmio(), ZX_RSRC_KIND_MMIO | ZX_RSRC_FLAG_EXCLUSIVE,
-                                   mmio_test_base, zx_system_get_page_size(), NULL, 0, &mmio));
+                                   mmio_test_base(), zx_system_get_page_size(), NULL, 0, &mmio));
     EXPECT_EQ(ZX_ERR_INVALID_ARGS,
-              zx::resource::create(mmio, ZX_RSRC_KIND_MMIO, mmio_test_base,
+              zx::resource::create(mmio, ZX_RSRC_KIND_MMIO, mmio_test_base(),
                                    zx_system_get_page_size(), NULL, 0, &smaller_mmio));
   }
   {
     // Try to make a slice going from shared -> exclusive. This should fail.
     zx::resource mmio, smaller_mmio;
-    ASSERT_EQ(ZX_OK, zx::resource::create(*get_mmio(), ZX_RSRC_KIND_MMIO, mmio_test_base,
+    ASSERT_EQ(ZX_OK, zx::resource::create(*get_mmio(), ZX_RSRC_KIND_MMIO, mmio_test_base(),
                                           zx_system_get_page_size(), NULL, 0, &mmio));
-    EXPECT_EQ(ZX_ERR_INVALID_ARGS,
-              zx::resource::create(mmio, ZX_RSRC_KIND_MMIO | ZX_RSRC_FLAG_EXCLUSIVE, mmio_test_base,
-                                   zx_system_get_page_size(), NULL, 0, &smaller_mmio));
+    EXPECT_EQ(
+        ZX_ERR_INVALID_ARGS,
+        zx::resource::create(mmio, ZX_RSRC_KIND_MMIO | ZX_RSRC_FLAG_EXCLUSIVE, mmio_test_base(),
+                             zx_system_get_page_size(), NULL, 0, &smaller_mmio));
   }
   {
     // Try to make a slice going from exclusive -> exclusive. This should fail.
     zx::resource mmio, smaller_mmio;
     ASSERT_EQ(ZX_OK,
               zx::resource::create(*get_mmio(), ZX_RSRC_KIND_MMIO | ZX_RSRC_FLAG_EXCLUSIVE,
-                                   mmio_test_base, zx_system_get_page_size(), NULL, 0, &mmio));
-    EXPECT_EQ(ZX_ERR_INVALID_ARGS,
-              zx::resource::create(mmio, ZX_RSRC_KIND_MMIO | ZX_RSRC_FLAG_EXCLUSIVE, mmio_test_base,
-                                   zx_system_get_page_size(), NULL, 0, &smaller_mmio));
+                                   mmio_test_base(), zx_system_get_page_size(), NULL, 0, &mmio));
+    EXPECT_EQ(
+        ZX_ERR_INVALID_ARGS,
+        zx::resource::create(mmio, ZX_RSRC_KIND_MMIO | ZX_RSRC_FLAG_EXCLUSIVE, mmio_test_base(),
+                             zx_system_get_page_size(), NULL, 0, &smaller_mmio));
   }
   {
     // Creating a identically sized resource should succeed.
     zx::resource mmio, smaller_mmio;
-    ASSERT_EQ(ZX_OK, zx::resource::create(*get_mmio(), ZX_RSRC_KIND_MMIO, mmio_test_base,
+    ASSERT_EQ(ZX_OK, zx::resource::create(*get_mmio(), ZX_RSRC_KIND_MMIO, mmio_test_base(),
                                           zx_system_get_page_size(), NULL, 0, &mmio));
-    EXPECT_EQ(ZX_OK, zx::resource::create(mmio, ZX_RSRC_KIND_MMIO, mmio_test_base,
+    EXPECT_EQ(ZX_OK, zx::resource::create(mmio, ZX_RSRC_KIND_MMIO, mmio_test_base(),
                                           zx_system_get_page_size(), NULL, 0, &smaller_mmio));
   }
   {
     // Creating an smaller resource should succeed.
     zx::vmo vmo;
     zx::resource mmio, smaller_mmio;
-    EXPECT_EQ(ZX_OK, zx::resource::create(*get_mmio(), ZX_RSRC_KIND_MMIO, mmio_test_base,
+    EXPECT_EQ(ZX_OK, zx::resource::create(*get_mmio(), ZX_RSRC_KIND_MMIO, mmio_test_base(),
                                           zx_system_get_page_size() * 2, NULL, 0, &mmio));
     // This will succeed at creating an MMIO resource that is a single page size.
-    EXPECT_EQ(ZX_OK, zx::resource::create(mmio, ZX_RSRC_KIND_MMIO, mmio_test_base,
+    EXPECT_EQ(ZX_OK, zx::resource::create(mmio, ZX_RSRC_KIND_MMIO, mmio_test_base(),
                                           zx_system_get_page_size(), NULL, 0, &smaller_mmio));
     // Trying to create a VMO of the original size will fail
     EXPECT_EQ(ZX_ERR_OUT_OF_RANGE,
-              zx_vmo_create_physical(smaller_mmio.get(), mmio_test_base,
+              zx_vmo_create_physical(smaller_mmio.get(), mmio_test_base(),
                                      zx_system_get_page_size() * 2, vmo.reset_and_get_address()));
     // Trying to create VMO that fits in the resource will succeed.
     EXPECT_EQ(ZX_OK,
-              zx_vmo_create_physical(smaller_mmio.get(), mmio_test_base, zx_system_get_page_size(),
-                                     vmo.reset_and_get_address()));
+              zx_vmo_create_physical(smaller_mmio.get(), mmio_test_base(),
+                                     zx_system_get_page_size(), vmo.reset_and_get_address()));
   }
 }
 
@@ -490,27 +534,27 @@ TEST(Resource, PcInterruptVectorPoolLeak) {
 
 #endif  // defined(__x86_64__)
 
-TEST(Resource, CreateParentMissingWriteRightsReturnsAccessDenied) {
+TEST_F(Resource, CreateParentMissingWriteRightsReturnsAccessDenied) {
   zx::resource reduced;
   ASSERT_OK(get_mmio()->duplicate(ZX_DEFAULT_RESOURCE_RIGHTS & ~ZX_RIGHT_WRITE, &reduced));
 
   zx::resource out;
-  EXPECT_STATUS(zx::resource::create(reduced, ZX_RSRC_KIND_MMIO, mmio_test_base, mmio_test_size,
+  EXPECT_STATUS(zx::resource::create(reduced, ZX_RSRC_KIND_MMIO, mmio_test_base(), mmio_test_size,
                                      nullptr, 0, &out),
                 ZX_ERR_ACCESS_DENIED);
 }
 
 TEST(Resource, CreateInvalidParentReturnsBadHandle) {
   zx::resource out;
-  EXPECT_STATUS(zx_resource_create(ZX_HANDLE_INVALID, ZX_RSRC_KIND_MMIO, mmio_test_base,
-                                   mmio_test_size, nullptr, 0, out.reset_and_get_address()),
+  EXPECT_STATUS(zx_resource_create(ZX_HANDLE_INVALID, ZX_RSRC_KIND_MMIO, 0, mmio_test_size, nullptr,
+                                   0, out.reset_and_get_address()),
                 ZX_ERR_BAD_HANDLE);
 }
 
-TEST(Resource, CreateBadNamePointerReturnsInvalidArgs) {
+TEST_F(Resource, CreateBadNamePointerReturnsInvalidArgs) {
   zx::resource out;
   const char* bad_name = reinterpret_cast<const char*>(1);
-  EXPECT_STATUS(zx_resource_create(get_mmio()->get(), ZX_RSRC_KIND_MMIO, mmio_test_base,
+  EXPECT_STATUS(zx_resource_create(get_mmio()->get(), ZX_RSRC_KIND_MMIO, mmio_test_base(),
                                    mmio_test_size, bad_name, 8, out.reset_and_get_address()),
                 ZX_ERR_INVALID_ARGS);
 }
@@ -535,11 +579,11 @@ TEST(Resource, ValidateResourceKindBaseWithWrongTypeOrKindReturnsError) {
                 ZX_ERR_WRONG_TYPE);
 }
 
-TEST(Resource, ValidateRangedResourceWithWrongKindReturnsAccessDenied) {
+TEST_F(Resource, ValidateRangedResourceWithWrongKindReturnsAccessDenied) {
   // Trying to slice a resource using a parent of a different kind returns ZX_ERR_WRONG_TYPE in
   // validate_ranged_resource, which sys_resource_create translates to ZX_ERR_ACCESS_DENIED.
   zx::resource parent_mmio;
-  ASSERT_OK(zx::resource::create(*get_mmio(), ZX_RSRC_KIND_MMIO, mmio_test_base, mmio_test_size,
+  ASSERT_OK(zx::resource::create(*get_mmio(), ZX_RSRC_KIND_MMIO, mmio_test_base(), mmio_test_size,
                                  nullptr, 0, &parent_mmio));
 
   zx::resource out;
@@ -564,98 +608,99 @@ TEST(Resource, CreateArithmeticOverflow) {
                 ZX_ERR_INVALID_ARGS);
 }
 
-TEST(Resource, CreateParentHandleValidation) {
+TEST_F(Resource, CreateParentHandleValidation) {
   zx::resource out;
 
   // 1. Non-resource handles should return ZX_ERR_WRONG_TYPE.
   zx::event event;
   ASSERT_OK(zx::event::create(0, &event));
-  EXPECT_STATUS(zx_resource_create(event.get(), ZX_RSRC_KIND_MMIO, mmio_test_base, mmio_test_size,
+  EXPECT_STATUS(zx_resource_create(event.get(), ZX_RSRC_KIND_MMIO, mmio_test_base(), mmio_test_size,
                                    nullptr, 0, out.reset_and_get_address()),
                 ZX_ERR_WRONG_TYPE);
 
   zx::channel ch1, ch2;
   ASSERT_OK(zx::channel::create(0, &ch1, &ch2));
-  EXPECT_STATUS(zx_resource_create(ch1.get(), ZX_RSRC_KIND_MMIO, mmio_test_base, mmio_test_size,
+  EXPECT_STATUS(zx_resource_create(ch1.get(), ZX_RSRC_KIND_MMIO, mmio_test_base(), mmio_test_size,
                                    nullptr, 0, out.reset_and_get_address()),
                 ZX_ERR_WRONG_TYPE);
 
   zx::vmo vmo;
   ASSERT_OK(zx::vmo::create(zx_system_get_page_size(), 0, &vmo));
-  EXPECT_STATUS(zx_resource_create(vmo.get(), ZX_RSRC_KIND_MMIO, mmio_test_base, mmio_test_size,
+  EXPECT_STATUS(zx_resource_create(vmo.get(), ZX_RSRC_KIND_MMIO, mmio_test_base(), mmio_test_size,
                                    nullptr, 0, out.reset_and_get_address()),
                 ZX_ERR_WRONG_TYPE);
 
   // 2. Parent resource handle with ONLY ZX_RIGHT_WRITE should succeed.
   zx::resource write_only_parent;
   ASSERT_OK(get_mmio()->duplicate(ZX_RIGHT_WRITE, &write_only_parent));
-  EXPECT_OK(zx_resource_create(write_only_parent.get(), ZX_RSRC_KIND_MMIO, mmio_test_base,
+  EXPECT_OK(zx_resource_create(write_only_parent.get(), ZX_RSRC_KIND_MMIO, mmio_test_base(),
                                mmio_test_size, nullptr, 0, out.reset_and_get_address()));
 }
 
-TEST(Resource, CreateInvalidOptionsAndFlags) {
+TEST_F(Resource, CreateInvalidOptionsAndFlags) {
   zx::resource out;
 
   // Invalid kind values.
-  EXPECT_STATUS(zx_resource_create(get_mmio()->get(), ZX_RSRC_KIND_COUNT, mmio_test_base,
+  EXPECT_STATUS(zx_resource_create(get_mmio()->get(), ZX_RSRC_KIND_COUNT, mmio_test_base(),
                                    mmio_test_size, nullptr, 0, out.reset_and_get_address()),
                 ZX_ERR_INVALID_ARGS);
-  EXPECT_STATUS(zx_resource_create(get_mmio()->get(), ZX_RSRC_KIND_COUNT + 5, mmio_test_base,
+  EXPECT_STATUS(zx_resource_create(get_mmio()->get(), ZX_RSRC_KIND_COUNT + 5, mmio_test_base(),
                                    mmio_test_size, nullptr, 0, out.reset_and_get_address()),
                 ZX_ERR_INVALID_ARGS);
-  EXPECT_STATUS(zx_resource_create(get_mmio()->get(), 0x0000FFFF, mmio_test_base, mmio_test_size,
+  EXPECT_STATUS(zx_resource_create(get_mmio()->get(), 0x0000FFFF, mmio_test_base(), mmio_test_size,
                                    nullptr, 0, out.reset_and_get_address()),
                 ZX_ERR_INVALID_ARGS);
 
   // Invalid flag values outside ZX_RSRC_FLAGS_MASK (0x00010000).
   EXPECT_STATUS(
-      zx_resource_create(get_mmio()->get(), ZX_RSRC_KIND_MMIO | 0x00020000, mmio_test_base,
+      zx_resource_create(get_mmio()->get(), ZX_RSRC_KIND_MMIO | 0x00020000, mmio_test_base(),
                          mmio_test_size, nullptr, 0, out.reset_and_get_address()),
       ZX_ERR_INVALID_ARGS);
   EXPECT_STATUS(
-      zx_resource_create(get_mmio()->get(), ZX_RSRC_KIND_MMIO | 0x00040000, mmio_test_base,
+      zx_resource_create(get_mmio()->get(), ZX_RSRC_KIND_MMIO | 0x00040000, mmio_test_base(),
                          mmio_test_size, nullptr, 0, out.reset_and_get_address()),
       ZX_ERR_INVALID_ARGS);
   EXPECT_STATUS(
-      zx_resource_create(get_mmio()->get(), ZX_RSRC_KIND_MMIO | 0x80000000, mmio_test_base,
+      zx_resource_create(get_mmio()->get(), ZX_RSRC_KIND_MMIO | 0x80000000, mmio_test_base(),
                          mmio_test_size, nullptr, 0, out.reset_and_get_address()),
       ZX_ERR_INVALID_ARGS);
 
   // Valid exclusive flag should succeed.
   EXPECT_OK(zx_resource_create(get_mmio()->get(), ZX_RSRC_KIND_MMIO | ZX_RSRC_FLAG_EXCLUSIVE,
-                               mmio_test_base, mmio_test_size, nullptr, 0,
+                               mmio_test_base(), mmio_test_size, nullptr, 0,
                                out.reset_and_get_address()));
 }
 
-TEST(Resource, CreateNameHandlingAndTruncation) {
+TEST_F(Resource, CreateNameHandlingAndTruncation) {
   zx::resource out;
   zx_info_resource_t info;
   char prop_name[ZX_MAX_NAME_LEN];
 
   // 1. name_size == 0 with nullptr name -> empty name.
-  ASSERT_OK(zx_resource_create(get_mmio()->get(), ZX_RSRC_KIND_MMIO, mmio_test_base, mmio_test_size,
-                               nullptr, 0, out.reset_and_get_address()));
+  ASSERT_OK(zx_resource_create(get_mmio()->get(), ZX_RSRC_KIND_MMIO, mmio_test_base(),
+                               mmio_test_size, nullptr, 0, out.reset_and_get_address()));
   ASSERT_OK(out.get_info(ZX_INFO_RESOURCE, &info, sizeof(info), nullptr, nullptr));
   EXPECT_EQ(0, strcmp(info.name, ""));
   ASSERT_OK(out.get_property(ZX_PROP_NAME, prop_name, sizeof(prop_name)));
   EXPECT_EQ(0, strcmp(prop_name, ""));
 
   // 2. name_size == 0 with non-null name -> empty name.
-  ASSERT_OK(zx_resource_create(get_mmio()->get(), ZX_RSRC_KIND_MMIO, mmio_test_base, mmio_test_size,
-                               "ignored", 0, out.reset_and_get_address()));
+  ASSERT_OK(zx_resource_create(get_mmio()->get(), ZX_RSRC_KIND_MMIO, mmio_test_base(),
+                               mmio_test_size, "ignored", 0, out.reset_and_get_address()));
   ASSERT_OK(out.get_info(ZX_INFO_RESOURCE, &info, sizeof(info), nullptr, nullptr));
   EXPECT_EQ(0, strcmp(info.name, ""));
 
   // 3. name_size > 0 with nullptr name -> ZX_ERR_INVALID_ARGS.
-  EXPECT_STATUS(zx_resource_create(get_mmio()->get(), ZX_RSRC_KIND_MMIO, mmio_test_base,
+  EXPECT_STATUS(zx_resource_create(get_mmio()->get(), ZX_RSRC_KIND_MMIO, mmio_test_base(),
                                    mmio_test_size, nullptr, 10, out.reset_and_get_address()),
                 ZX_ERR_INVALID_ARGS);
 
   // 4. Exact 31-character name (ZX_MAX_NAME_LEN - 1).
   const char name_31[] = "1234567890123456789012345678901";
   static_assert(sizeof(name_31) - 1 == ZX_MAX_NAME_LEN - 1);
-  ASSERT_OK(zx_resource_create(get_mmio()->get(), ZX_RSRC_KIND_MMIO, mmio_test_base, mmio_test_size,
-                               name_31, sizeof(name_31) - 1, out.reset_and_get_address()));
+  ASSERT_OK(zx_resource_create(get_mmio()->get(), ZX_RSRC_KIND_MMIO, mmio_test_base(),
+                               mmio_test_size, name_31, sizeof(name_31) - 1,
+                               out.reset_and_get_address()));
   ASSERT_OK(out.get_info(ZX_INFO_RESOURCE, &info, sizeof(info), nullptr, nullptr));
   EXPECT_EQ(0, strcmp(info.name, name_31));
   ASSERT_OK(out.get_property(ZX_PROP_NAME, prop_name, sizeof(prop_name)));
@@ -663,17 +708,18 @@ TEST(Resource, CreateNameHandlingAndTruncation) {
 
   // 5. Name longer than ZX_MAX_NAME_LEN is truncated to 31 chars.
   const char long_name[] = "1234567890123456789012345678901_THIS_SHOULD_BE_TRUNCATED";
-  ASSERT_OK(zx_resource_create(get_mmio()->get(), ZX_RSRC_KIND_MMIO, mmio_test_base, mmio_test_size,
-                               long_name, sizeof(long_name), out.reset_and_get_address()));
+  ASSERT_OK(zx_resource_create(get_mmio()->get(), ZX_RSRC_KIND_MMIO, mmio_test_base(),
+                               mmio_test_size, long_name, sizeof(long_name),
+                               out.reset_and_get_address()));
   ASSERT_OK(out.get_info(ZX_INFO_RESOURCE, &info, sizeof(info), nullptr, nullptr));
   EXPECT_EQ(0, strncmp(info.name, long_name, ZX_MAX_NAME_LEN - 1));
   EXPECT_EQ('\0', info.name[ZX_MAX_NAME_LEN - 1]);
 }
 
-TEST(Resource, CreatedHandlePropertiesAndRights) {
+TEST_F(Resource, CreatedHandlePropertiesAndRights) {
   zx::resource res;
   char name[] = "test_props";
-  ASSERT_OK(zx::resource::create(*get_mmio(), ZX_RSRC_KIND_MMIO, mmio_test_base, mmio_test_size,
+  ASSERT_OK(zx::resource::create(*get_mmio(), ZX_RSRC_KIND_MMIO, mmio_test_base(), mmio_test_size,
                                  name, sizeof(name), &res));
 
   // Basic handle info checks.
@@ -705,10 +751,10 @@ TEST(Resource, CreatedHandlePropertiesAndRights) {
                 ZX_ERR_ACCESS_DENIED);
 }
 
-TEST(Resource, GetInfoResourceValidation) {
+TEST_F(Resource, GetInfoResourceValidation) {
   zx::resource res;
   char name[] = "info_test";
-  ASSERT_OK(zx::resource::create(*get_mmio(), ZX_RSRC_KIND_MMIO, mmio_test_base, mmio_test_size,
+  ASSERT_OK(zx::resource::create(*get_mmio(), ZX_RSRC_KIND_MMIO, mmio_test_base(), mmio_test_size,
                                  name, sizeof(name), &res));
 
   // Full buffer returns full struct.
@@ -719,7 +765,7 @@ TEST(Resource, GetInfoResourceValidation) {
   EXPECT_EQ(avail, 1u);
   EXPECT_EQ(info.kind, ZX_RSRC_KIND_MMIO);
   EXPECT_EQ(info.flags, 0u);
-  EXPECT_EQ(info.base, mmio_test_base);
+  EXPECT_EQ(info.base, mmio_test_base());
   EXPECT_EQ(info.size, mmio_test_size);
   EXPECT_EQ(0, strcmp(info.name, name));
 
@@ -735,10 +781,10 @@ TEST(Resource, GetInfoResourceValidation) {
                 ZX_ERR_ACCESS_DENIED);
 }
 
-TEST(Resource, CreateFromRangedRootKinds) {
+TEST_F(Resource, CreateFromRangedRootKinds) {
   // MMIO resource can create MMIO child.
   zx::resource mmio_child;
-  EXPECT_OK(zx::resource::create(*get_mmio(), ZX_RSRC_KIND_MMIO, mmio_test_base, mmio_test_size,
+  EXPECT_OK(zx::resource::create(*get_mmio(), ZX_RSRC_KIND_MMIO, mmio_test_base(), mmio_test_size,
                                  nullptr, 0, &mmio_child));
 
   // IRQ resource can create IRQ child.
@@ -778,56 +824,56 @@ TEST(Resource, CreateFromRangedRootKinds) {
                 ZX_ERR_INVALID_ARGS);
 }
 
-TEST(Resource, HierarchySlicingBoundaries) {
+TEST_F(Resource, HierarchySlicingBoundaries) {
   const size_t page_size = zx_system_get_page_size();
   zx::resource parent;
-  ASSERT_OK(zx::resource::create(*get_mmio(), ZX_RSRC_KIND_MMIO, mmio_test_base, page_size * 4,
+  ASSERT_OK(zx::resource::create(*get_mmio(), ZX_RSRC_KIND_MMIO, mmio_test_base(), page_size * 4,
                                  nullptr, 0, &parent));
 
   zx::resource child;
   // Slicing exact range -> OK.
-  EXPECT_OK(zx::resource::create(parent, ZX_RSRC_KIND_MMIO, mmio_test_base, page_size * 4, nullptr,
-                                 0, &child));
+  EXPECT_OK(zx::resource::create(parent, ZX_RSRC_KIND_MMIO, mmio_test_base(), page_size * 4,
+                                 nullptr, 0, &child));
 
   // Sub-slice at start -> OK.
-  EXPECT_OK(zx::resource::create(parent, ZX_RSRC_KIND_MMIO, mmio_test_base, page_size, nullptr, 0,
+  EXPECT_OK(zx::resource::create(parent, ZX_RSRC_KIND_MMIO, mmio_test_base(), page_size, nullptr, 0,
                                  &child));
 
   // Sub-slice in middle -> OK.
-  EXPECT_OK(zx::resource::create(parent, ZX_RSRC_KIND_MMIO, mmio_test_base + page_size,
+  EXPECT_OK(zx::resource::create(parent, ZX_RSRC_KIND_MMIO, mmio_test_base() + page_size,
                                  page_size * 2, nullptr, 0, &child));
 
   // Sub-slice at end -> OK.
-  EXPECT_OK(zx::resource::create(parent, ZX_RSRC_KIND_MMIO, mmio_test_base + page_size * 3,
+  EXPECT_OK(zx::resource::create(parent, ZX_RSRC_KIND_MMIO, mmio_test_base() + page_size * 3,
                                  page_size, nullptr, 0, &child));
 
   // Zero-sized slice of a non-root parent returns ZX_ERR_ACCESS_DENIED.
   EXPECT_STATUS(
-      zx::resource::create(parent, ZX_RSRC_KIND_MMIO, mmio_test_base, 0, nullptr, 0, &child),
+      zx::resource::create(parent, ZX_RSRC_KIND_MMIO, mmio_test_base(), 0, nullptr, 0, &child),
       ZX_ERR_ACCESS_DENIED);
-  EXPECT_STATUS(zx::resource::create(parent, ZX_RSRC_KIND_MMIO, mmio_test_base + page_size * 4, 0,
+  EXPECT_STATUS(zx::resource::create(parent, ZX_RSRC_KIND_MMIO, mmio_test_base() + page_size * 4, 0,
                                      nullptr, 0, &child),
                 ZX_ERR_ACCESS_DENIED);
 
   // Multi-tier hierarchy: Parent -> Child -> Grandchild -> Great-Grandchild.
   zx::resource tier1_child, tier2_grandchild, tier3_great_grandchild;
-  ASSERT_OK(zx::resource::create(parent, ZX_RSRC_KIND_MMIO, mmio_test_base, page_size * 3, nullptr,
-                                 0, &tier1_child));
+  ASSERT_OK(zx::resource::create(parent, ZX_RSRC_KIND_MMIO, mmio_test_base(), page_size * 3,
+                                 nullptr, 0, &tier1_child));
 
   // Slice extending past parent end -> ZX_ERR_ACCESS_DENIED.
-  EXPECT_STATUS(zx::resource::create(parent, ZX_RSRC_KIND_MMIO, mmio_test_base + page_size * 3,
+  EXPECT_STATUS(zx::resource::create(parent, ZX_RSRC_KIND_MMIO, mmio_test_base() + page_size * 3,
                                      page_size * 2, nullptr, 0, &child),
                 ZX_ERR_ACCESS_DENIED);
 
   // Slice completely outside parent -> ZX_ERR_ACCESS_DENIED.
-  EXPECT_STATUS(zx::resource::create(parent, ZX_RSRC_KIND_MMIO, mmio_test_base + page_size * 10,
+  EXPECT_STATUS(zx::resource::create(parent, ZX_RSRC_KIND_MMIO, mmio_test_base() + page_size * 10,
                                      page_size, nullptr, 0, &child),
                 ZX_ERR_ACCESS_DENIED);
 
-  ASSERT_OK(zx::resource::create(tier1_child, ZX_RSRC_KIND_MMIO, mmio_test_base + page_size,
+  ASSERT_OK(zx::resource::create(tier1_child, ZX_RSRC_KIND_MMIO, mmio_test_base() + page_size,
                                  page_size * 2, nullptr, 0, &tier2_grandchild));
   ASSERT_OK(zx::resource::create(tier2_grandchild, ZX_RSRC_KIND_MMIO,
-                                 mmio_test_base + page_size * 2, page_size, nullptr, 0,
+                                 mmio_test_base() + page_size * 2, page_size, nullptr, 0,
                                  &tier3_great_grandchild));
 
   // Slicing must be validated against the immediate parent's range, not any ancestor's.
@@ -835,28 +881,28 @@ TEST(Resource, HierarchySlicingBoundaries) {
   // outside tier3_great_grandchild, so slicing it from tier3_great_grandchild should fail.
   zx::resource out_of_bounds;
   EXPECT_STATUS(
-      zx::resource::create(tier3_great_grandchild, ZX_RSRC_KIND_MMIO, mmio_test_base + page_size,
+      zx::resource::create(tier3_great_grandchild, ZX_RSRC_KIND_MMIO, mmio_test_base() + page_size,
                            page_size, nullptr, 0, &out_of_bounds),
       ZX_ERR_ACCESS_DENIED);
 }
 
-TEST(Resource, ExclusiveRegionReleaseLifecycle) {
+TEST_F(Resource, ExclusiveRegionReleaseLifecycle) {
   const size_t page_size = zx_system_get_page_size();
 
   // 1. Allocate exclusive region A.
   zx::resource res_a;
   ASSERT_OK(zx::resource::create(*get_mmio(), ZX_RSRC_KIND_MMIO | ZX_RSRC_FLAG_EXCLUSIVE,
-                                 mmio_test_base, page_size, nullptr, 0, &res_a));
+                                 mmio_test_base(), page_size, nullptr, 0, &res_a));
 
   // 2. Allocate adjacent disjoint exclusive region B -> OK.
   zx::resource res_b;
   EXPECT_OK(zx::resource::create(*get_mmio(), ZX_RSRC_KIND_MMIO | ZX_RSRC_FLAG_EXCLUSIVE,
-                                 mmio_test_base + page_size, page_size, nullptr, 0, &res_b));
+                                 mmio_test_base() + page_size, page_size, nullptr, 0, &res_b));
 
   // 3. Attempt to allocate overlapping exclusive region C -> ZX_ERR_NOT_FOUND.
   zx::resource res_c;
   EXPECT_STATUS(zx::resource::create(*get_mmio(), ZX_RSRC_KIND_MMIO | ZX_RSRC_FLAG_EXCLUSIVE,
-                                     mmio_test_base, page_size, nullptr, 0, &res_c),
+                                     mmio_test_base(), page_size, nullptr, 0, &res_c),
                 ZX_ERR_NOT_FOUND);
 
   // 4. Release region A by closing its handle.
@@ -864,15 +910,15 @@ TEST(Resource, ExclusiveRegionReleaseLifecycle) {
 
   // 5. Now allocating region C succeeds because region A was returned to the allocator.
   EXPECT_OK(zx::resource::create(*get_mmio(), ZX_RSRC_KIND_MMIO | ZX_RSRC_FLAG_EXCLUSIVE,
-                                 mmio_test_base, page_size, nullptr, 0, &res_c));
+                                 mmio_test_base(), page_size, nullptr, 0, &res_c));
 
   // 6. Release region C.
   res_c.reset();
 
   // 7. Allocating shared region D in the same space succeeds.
   zx::resource res_d;
-  EXPECT_OK(zx::resource::create(*get_mmio(), ZX_RSRC_KIND_MMIO, mmio_test_base, page_size, nullptr,
-                                 0, &res_d));
+  EXPECT_OK(zx::resource::create(*get_mmio(), ZX_RSRC_KIND_MMIO, mmio_test_base(), page_size,
+                                 nullptr, 0, &res_d));
 }
 
 TEST(Resource, SystemResourceSubBasesAndSyscallValidation) {
