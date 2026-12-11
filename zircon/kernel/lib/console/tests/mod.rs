@@ -5,6 +5,8 @@
 // https://opensource.org/licenses/MIT
 
 use core::ffi::c_int;
+use core::slice;
+
 use libc::stdio::{FILE, stdout};
 
 struct CapturerState {
@@ -733,7 +735,7 @@ mod console_tests {
     #[test]
     fn test_command_visibility_in_rust() {
         // This test verifies that a command registered in Rust (via the `static_command!` macro)
-        // is correctly placed in the `.data.rel.ro.commands` linker section and is visible.
+        // is correctly placed in a `.data.rel.ro.commands.*` linker section and is visible.
         let mut found = false;
         // SAFETY: `__start_commands` and `__stop_commands` bound the valid linker section of `Cmd`
         // entries.
@@ -741,7 +743,7 @@ mod console_tests {
             let start = &__start_commands as *const Cmd;
             let stop = &__stop_commands as *const Cmd;
             let len = stop.offset_from(start) as usize;
-            core::slice::from_raw_parts(start, len)
+            slice::from_raw_parts(start, len)
         };
 
         for cmd in commands {
@@ -754,6 +756,23 @@ mod console_tests {
         }
 
         assert_true!(found);
+    }
+
+    /// Test that the linker script sorted the registered commands by name.
+    #[test]
+    fn commands_sorted_by_name_test() {
+        // SAFETY: `__start_commands` and `__stop_commands` bound the valid linker section of `Cmd`
+        // entries.
+        let commands = unsafe {
+            let start = &__start_commands as *const Cmd;
+            let stop = &__stop_commands as *const Cmd;
+            let len = stop.offset_from(start) as usize;
+            slice::from_raw_parts(start, len)
+        };
+
+        for pair in commands.windows(2) {
+            expect_true!(pair[0].name() <= pair[1].name());
+        }
     }
 }
 

@@ -106,21 +106,23 @@ zr::static_assert!(core::mem::align_of::<CmdArgs>() == 8);
 zr::static_assert!(core::mem::size_of::<Cmd>() == 32);
 zr::static_assert!(core::mem::align_of::<Cmd>() == 8);
 
-#[macro_export]
-macro_rules! commands_section {
-    () => {
-        ".data.rel.ro.commands"
-    };
-}
-pub(crate) use commands_section;
-
+/// Registers a console command named by the C string literal `$cmd`.
+///
+/// Each command is placed in its own `.data.rel.ro.commands.<name>` section. The kernel linker
+/// script collects these sections sorted by section name, so the resulting command table is
+/// sorted by command name at link time.
+///
+/// TODO(https://fxbug.dev/595726532): The section suffix is currently the stringified `$cmd`
+/// literal rather than the plain command name (e.g., `.data.rel.ro.commands.c"echo"` instead of
+/// `.data.rel.ro.commands.echo`)! This will soon be fixed once we move to plain string literals,
+/// and this of course doesn't affect the desired order in the meantime.
 #[macro_export]
 macro_rules! static_command {
-    ($var_name:ident, $cmd:expr, $help:expr, $func:expr, $mask:expr) => {
+    ($var_name:ident, $cmd:literal.as_ptr(), $help:expr, $func:expr, $mask:expr) => {
         #[used]
-        #[unsafe(link_section = $crate::console::commands_section!())]
+        #[unsafe(link_section = concat!(".data.rel.ro.commands.", stringify!($cmd)))]
         pub static $var_name: $crate::console::Cmd = $crate::console::Cmd {
-            cmd_str: $cmd,
+            cmd_str: $cmd.as_ptr(),
             help_str: $help,
             cmd_callback: $func,
             availability_mask: $mask,
@@ -361,7 +363,8 @@ unsafe fn get_commands() -> &'static [Cmd] {
     let start = unsafe { &__start_commands as *const Cmd };
     let stop = unsafe { &__stop_commands as *const Cmd };
     let count = (stop as usize - start as usize) / core::mem::size_of::<Cmd>();
-    // SAFETY: The linker script defines `__start_commands` and `__stop_commands` bounding a contiguous array of `Cmd` structs.
+    // SAFETY: The linker script defines `__start_commands` and `__stop_commands` bounding a
+    // contiguous array of `Cmd` structs, sorted by command name.
     unsafe { core::slice::from_raw_parts(start, count) }
 }
 
@@ -450,42 +453,19 @@ unsafe extern "C" fn cmd_repeat(argc: c_int, argv: *const CmdArgs, flags: u32) -
 }
 
 unsafe extern "C" fn cmd_help(_argc: c_int, _argv: *const CmdArgs, flags: u32) -> c_int {
+    // SAFETY: `get_commands()` returns a static slice of registered commands from the linker
+    // section.
     let commands = unsafe { get_commands() };
-    let count = commands.len();
 
     // Filter out commands based on if we're called at normal or panic time.
     let availability_mask = availability_mask_for_flags(flags);
 
     kprintln!("command list:");
 
-    // If we're not panicking (and are free to allocate memory), sort the
-    // commands alphabetically before printing.
-    if (flags & CMD_FLAG_PANIC) != 0 {
-        for cmd in commands {
-            if (availability_mask & cmd.availability_mask) != 0 && !cmd.help_str.is_null() {
-                kprintln!("\t{:<16s}: {:s}", cmd.name(), cmd.help());
-            }
-        }
-    } else {
-        let mut ptrs_slice = match kalloc::Box::<[*const Cmd]>::try_new_zeroed_slice(count) {
-            Ok(s) => s,
-            Err(_) => return Status::NO_MEMORY.into_raw(),
-        };
-        for (i, cmd) in commands.iter().enumerate() {
-            ptrs_slice[i] = cmd;
-        }
-
-        ptrs_slice.sort_unstable_by(|&a, &b| {
-            let a_cmd = unsafe { &*a };
-            let b_cmd = unsafe { &*b };
-            a_cmd.name().cmp(b_cmd.name())
-        });
-
-        for &cmd_ptr in ptrs_slice.iter() {
-            let cmd = unsafe { &*cmd_ptr };
-            if (availability_mask & cmd.availability_mask) != 0 && !cmd.help_str.is_null() {
-                kprintln!("\t{:<16s}: {:s}", cmd.name(), cmd.help());
-            }
+    // The linker script sorts the commands by name, so they print alphabetically as is.
+    for cmd in commands {
+        if (availability_mask & cmd.availability_mask) != 0 && !cmd.help_str.is_null() {
+            kprintln!("\t{:<16s}: {:s}", cmd.name(), cmd.help());
         }
     }
 

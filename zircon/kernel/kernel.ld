@@ -168,8 +168,13 @@ SECTIONS {
    * all the special RELRO sections have to be merged into one output section.
    */
   .data.rel.ro : {
+    /*
+     * Each console command is in its own section named by this prefix
+     * followed by its name, so sorting by section name sorts the table by
+     * command name.
+     */
     PROVIDE_HIDDEN(__start_commands = .);
-    *(.data.rel.ro.commands)
+    *(SORT_BY_NAME(.data.rel.ro.commands.*))
     PROVIDE_HIDDEN(__stop_commands = .);
 
     PROVIDE_HIDDEN(__start_lk_init = .);
