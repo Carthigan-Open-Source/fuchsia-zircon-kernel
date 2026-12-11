@@ -129,6 +129,73 @@ fn setup_cntkctl_el1() {
     isb();
 }
 
+/// Sets up the calling CPU's PMU, if FEAT_PMUv3 is implemented: the cycle counter counts as a
+/// 64-bit counter, and EL0 may read it.
+///
+/// `arm64_cpu_early_init` calls this as each CPU starts. A CPU that powers down loses this setup,
+/// and the path it resumes on skips `arm64_cpu_early_init`, so the PSCI driver calls this again
+/// whenever a CPU resumes from a powerdown state.
+///
+/// Does nothing on the boot CPU until its `arm64_feature_init` has run.
+pub fn arm64_pmu_init() {
+    // SAFETY: Only the boot CPU's `arm64_feature_init` writes `FEAT_PMUV3_ENABLED`, before any
+    // other CPU starts, so no write races with this read.
+    if unsafe { FEAT_PMUV3_ENABLED } {
+        PMCR_EL0.write(PMCR_EL0_ENABLE_BIT | PMCR_EL0_LONG_COUNTER_BIT);
+        isb();
+        PMCNTENSET_EL0.write(PMCNTENSET_EL0_ENABLE);
+        isb();
+
+        // Enable user space access to cycle counter.
+        PMUSERENR_EL0.write(PMUSERENR_EL0_CR_ENABLE);
+        isb();
+    }
+}
+
+/// The part of a CPU's PMU setup that [`arm64_pmu_init`] determines, so that tests can check that
+/// a CPU has the setup it had at boot.
+#[cfg(ktest)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Arm64PmuSetup {
+    /// The PMCR_EL0 bits that `arm64_pmu_init` sets.
+    pub pmcr_el0: u64,
+    /// The PMCNTENSET_EL0 bit that `arm64_pmu_init` sets. It leaves the other bits as they are.
+    pub pmcntenset_el0: u64,
+    /// PMUSERENR_EL0, which `arm64_pmu_init` writes in full.
+    pub pmuserenr_el0: u64,
+}
+
+#[cfg(ktest)]
+impl Arm64PmuSetup {
+    /// Returns the setup that [`arm64_pmu_init`] establishes, or `None` if FEAT_PMUv3 is not
+    /// implemented, in which case it establishes none.
+    pub fn expected() -> Option<Self> {
+        // SAFETY: As in `arm64_pmu_init`.
+        if !unsafe { FEAT_PMUV3_ENABLED } {
+            return None;
+        }
+        Some(Self {
+            pmcr_el0: PMCR_EL0_ENABLE_BIT | PMCR_EL0_LONG_COUNTER_BIT,
+            pmcntenset_el0: PMCNTENSET_EL0_ENABLE,
+            pmuserenr_el0: PMUSERENR_EL0_CR_ENABLE,
+        })
+    }
+
+    /// Returns the calling CPU's setup, or `None` if FEAT_PMUv3 is not implemented. The caller
+    /// must not migrate to another CPU while this runs.
+    pub fn current() -> Option<Self> {
+        // SAFETY: As in `arm64_pmu_init`.
+        if !unsafe { FEAT_PMUV3_ENABLED } {
+            return None;
+        }
+        Some(Self {
+            pmcr_el0: PMCR_EL0.read() & (PMCR_EL0_ENABLE_BIT | PMCR_EL0_LONG_COUNTER_BIT),
+            pmcntenset_el0: PMCNTENSET_EL0.read() & PMCNTENSET_EL0_ENABLE,
+            pmuserenr_el0: PMUSERENR_EL0.read(),
+        })
+    }
+}
+
 fn arm64_select_vbar_via_smccc11(function: ArmSmcccFunction) -> usize {
     let no_workaround = || -> usize {
         // No mitigation is needed on this CPU.
@@ -398,18 +465,7 @@ pub(super) unsafe fn arm64_cpu_early_init() {
     }
 
     // Enable cycle counter, if FEAT_PMUv3 is enabled.
-    // SAFETY: Only the boot CPU's `arm64_feature_init` writes `FEAT_PMUV3_ENABLED`, before any
-    // other CPU starts. On the boot CPU, that call just returned.
-    if unsafe { FEAT_PMUV3_ENABLED } {
-        PMCR_EL0.write(PMCR_EL0_ENABLE_BIT | PMCR_EL0_LONG_COUNTER_BIT);
-        isb();
-        PMCNTENSET_EL0.write(PMCNTENSET_EL0_ENABLE);
-        isb();
-
-        // Enable user space access to cycle counter.
-        PMUSERENR_EL0.write(PMUSERENR_EL0_CR_ENABLE);
-        isb();
-    }
+    arm64_pmu_init();
 
     // Enable Debug Exceptions by Disabling the OS Lock. The OSLAR_EL1 is a WO
     // register with only the low bit defined as OSLK. Write 0 to disable.

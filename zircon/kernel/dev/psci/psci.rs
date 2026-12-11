@@ -13,7 +13,8 @@
 
 use crate::arch_rs::arm64::smccc::{arm_smccc_hvc, arm_smccc_smc};
 use crate::arch_rs::arm64::{
-    arch_curr_cpu_num, arch_max_num_cpus, arm64_get_boot_el, arm64_secondary_resume_start_paddr,
+    arch_curr_cpu_num, arch_max_num_cpus, arm64_get_boot_el, arm64_pmu_init,
+    arm64_secondary_resume_start_paddr,
 };
 use crate::arch_rs::ints_disabled;
 use crate::counters;
@@ -796,7 +797,9 @@ pub unsafe fn psci_cpu_suspend(power_state: u32) -> Result<CpuPoweredDown, Statu
     let result = unsafe { psci_do_suspend(psci_call, power_state, entry_pa, &raw mut context) };
 
     if result > 0 {
-        // We took the "long way" and restored CPU context from a powerdown state.
+        // We took the "long way" and restored CPU context from a powerdown state. The context does
+        // not hold the PMU setup, which the powerdown lost, so set it up again.
+        arm64_pmu_init();
         COUNTER_PSCI_CPU_SUSPEND_POWERED_DOWN.add(1);
         return Ok(CpuPoweredDown::Yes);
     }
@@ -895,7 +898,9 @@ pub unsafe fn psci_system_suspend() -> Result<(), Status> {
     let result = unsafe { psci_do_system_suspend(psci_call, entry_pa, &raw mut context) };
 
     if result > 0 {
-        // We took the "long way" and restored CPU context from a powerdown state.
+        // We took the "long way" and restored CPU context from a powerdown state. The context does
+        // not hold the PMU setup, which the powerdown lost, so set it up again.
+        arm64_pmu_init();
         COUNTER_PSCI_SYSTEM_SUSPEND_POWERED_DOWN.add(1);
         return Ok(());
     }

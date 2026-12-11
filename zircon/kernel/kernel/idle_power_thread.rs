@@ -2241,6 +2241,8 @@ mod tests {
                 //   would observe it clear as well.
                 // - The OS lock is clear. A cold reset sets it, and while set it disables
                 //   breakpoint, watchpoint and software step exceptions.
+                // - The PMU is set up as at boot (when FEAT_PMUv3 is implemented), so that the
+                //   cycle counter counts and EL0 may read it.
                 // SAFETY: Called from normal thread context with no spinlocks held.
                 let previous_affinity = unsafe { ThreadPtr::current().get_cpu_affinity() };
                 let _restore = zr::defer(move || {
@@ -2268,6 +2270,14 @@ mod tests {
                         kprintln!("The OS lock is set on CPU {}", cpu);
                     }
                     expect_false!(os_lock);
+                    let (boot, now) = (
+                        crate::arch_rs::arm64::Arm64PmuSetup::expected(),
+                        crate::arch_rs::arm64::Arm64PmuSetup::current(),
+                    );
+                    if now != boot {
+                        dprintf!(ALWAYS, "PMU on CPU {}: {:?}, at boot {:?}\n", cpu, now, boot);
+                    }
+                    expect_true!(now == boot);
                 }
             }
         }
