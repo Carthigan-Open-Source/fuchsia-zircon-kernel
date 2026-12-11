@@ -4,16 +4,21 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
+#include <inttypes.h>
 #include <lib/arch/x86/descriptor-regs.h>
+#include <lib/arch/x86/descriptor.h>
 #include <lib/arch/x86/interrupt.h>
 #include <lib/arch/x86/msr.h>
 #include <lib/arch/x86/standard-segments.h>
 #include <lib/arch/x86/system.h>
 #include <lib/fit/defer.h>
+#include <stddef.h>
 #include <stdint.h>
+#include <zircon/assert.h>
 #include <zircon/tls.h>
 
 #include <ktl/array.h>
+#include <ktl/span.h>
 #include <ktl/utility.h>
 #include <phys/runtime/exception.h>
 #include <phys/runtime/main.h>

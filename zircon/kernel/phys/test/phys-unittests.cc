@@ -6,12 +6,7 @@
 
 #include "phys-unittests.h"
 
-#include <stdio.h>
-
-#include <ktl/span.h>
-
 #include "phys-unittest.h"
-#include "test-main.h"
 
 #include <ktl/enforce.h>
 

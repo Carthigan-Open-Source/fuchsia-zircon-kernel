@@ -6,6 +6,8 @@
 
 #include <stddef.h>
 
+#include <iterator>
+
 #include <hwreg/asm.h>
 #include <phys/runtime/arm64/info.h>
 

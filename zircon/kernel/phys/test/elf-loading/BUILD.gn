@@ -50,8 +50,9 @@ source_set("basic-elf-loading-test.cpp") {
     "get-int.h",
   ]
   deps = [
+    "..:test-main",
     "..:zbi-test-main",
-    "//src/lib/elfldltl",
+    "//sdk/lib/zbi-format",
     "//src/lib/zbitl",
     "//zircon/kernel/lib/ktl",
     "//zircon/kernel/lib/libc",
@@ -59,8 +60,9 @@ source_set("basic-elf-loading-test.cpp") {
     "//zircon/kernel/phys/allocation",
     "//zircon/kernel/phys/elf",
     "//zircon/kernel/phys/kernel-package",
+    "//zircon/kernel/phys/lib/memalloc",
     "//zircon/kernel/phys/memory:headers",
-    "//zircon/kernel/phys/zbi-runtime",
+    "//zircon/kernel/phys/runtime",
   ]
 }
 
@@ -105,19 +107,23 @@ source_set("virtual-address-loading-test.cpp") {
     "virtual-address-test.cc",
   ]
   deps = [
+    "..:test-main",
     "..:zbi-test-main",
-    "//src/lib/elfldltl",
+    "//sdk/lib/zbi-format",
     "//src/lib/zbitl",
-    "//zircon/kernel/lib/arch",
     "//zircon/kernel/lib/ktl",
     "//zircon/kernel/lib/libc",
     "//zircon/kernel/phys/address-space",
     "//zircon/kernel/phys/allocation",
     "//zircon/kernel/phys/elf",
     "//zircon/kernel/phys/kernel-package",
+    "//zircon/kernel/phys/lib/memalloc",
     "//zircon/kernel/phys/memory:headers",
-    "//zircon/kernel/phys/zbi-runtime",
+    "//zircon/kernel/phys/runtime",
   ]
+  if (current_cpu == "arm64") {
+    deps += [ "//zircon/kernel/lib/arch" ]
+  }
 }
 
 kernel_elf_interp("virtual-address-loading-test.interp") {

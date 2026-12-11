@@ -8,7 +8,6 @@
 #include <lib/uart/qemu.h>
 #include <stdio.h>
 
-#include <ktl/utility.h>
 #include <phys/output/stdout.h>
 #include <phys/runtime/main.h>
 

@@ -11,8 +11,15 @@
 #include <lib/zbi-format/driver-config.h>
 #include <lib/zbi-format/zbi.h>
 #include <lib/zbitl/image.h>
+#include <lib/zx/time.h>
 
+#include <array>
+#include <cstddef>
+#include <cstdint>
 #include <optional>
+#include <span>
+#include <utility>
+#include <vector>
 
 #include <zxtest/zxtest.h>
 

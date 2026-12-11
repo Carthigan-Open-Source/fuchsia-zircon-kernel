@@ -4,13 +4,18 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-#ifndef ZIRCON_KERNEL_PHYS_LIB_MEMALLOC_INCLUDE_LIB_MEMALLOC_TESTING_COMPARE_H_
-#define ZIRCON_KERNEL_PHYS_LIB_MEMALLOC_INCLUDE_LIB_MEMALLOC_TESTING_COMPARE_H_
+#ifndef ZIRCON_KERNEL_PHYS_LIB_MEMALLOC_INCLUDE_LIB_MEMALLOC_TESTING_RANGE_H_
+#define ZIRCON_KERNEL_PHYS_LIB_MEMALLOC_INCLUDE_LIB_MEMALLOC_TESTING_RANGE_H_
 
 #include <lib/memalloc/range.h>
+#include <stddef.h>
+#include <stdint.h>
 #include <stdio.h>
 
 #include <algorithm>
+#include <ios>
+#include <limits>
+#include <ostream>
 #include <span>
 #include <sstream>
 #include <string>
@@ -79,4 +84,4 @@ inline void CompareRanges(std::span<const memalloc::Range> expected,
 }  // namespace testing
 }  // namespace memalloc
 
-#endif  // ZIRCON_KERNEL_PHYS_LIB_MEMALLOC_INCLUDE_LIB_MEMALLOC_TESTING_COMPARE_H_
+#endif  // ZIRCON_KERNEL_PHYS_LIB_MEMALLOC_INCLUDE_LIB_MEMALLOC_TESTING_RANGE_H_

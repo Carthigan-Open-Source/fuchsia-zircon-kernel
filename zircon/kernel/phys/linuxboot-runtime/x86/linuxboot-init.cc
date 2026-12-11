@@ -7,15 +7,16 @@
 #include <lib/zbi-format/memory.h>
 #include <lib/zircon-internal/e820.h>
 #include <stdio.h>
+#include <zircon/assert.h>
 
 #include <ktl/algorithm.h>
 #include <ktl/byte.h>
 #include <ktl/span.h>
+#include <ktl/string_view.h>
 #include <phys/address-space/address-space.h>
 #include <phys/linuxboot-runtime/x86/legacy-boot.h>
 #include <phys/memory/init.h>
 #include <phys/runtime/main.h>
-#include <phys/runtime/symbolize.h>
 
 #include "linuxboot.h"
 

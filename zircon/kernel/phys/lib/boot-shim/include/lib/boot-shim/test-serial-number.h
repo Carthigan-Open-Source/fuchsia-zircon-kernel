@@ -9,7 +9,7 @@
 
 #include <lib/fit/result.h>
 
-#include <string_view>
+#include <cstddef>
 
 #include "item-base.h"
 

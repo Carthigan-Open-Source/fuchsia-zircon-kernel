@@ -7,11 +7,8 @@
 #include <lib/boot-shim/devicetree.h>
 #include <lib/boot-shim/item-base.h>
 #include <lib/devicetree/matcher.h>
-#include <lib/fit/defer.h>
-#include <lib/fit/internal/result.h>
 #include <lib/zbi-format/secure-entropy.h>
 #include <lib/zbi-format/zbi.h>
-#include <lib/zbitl/image.h>
 
 #include <explicit-memory/bytes.h>
 

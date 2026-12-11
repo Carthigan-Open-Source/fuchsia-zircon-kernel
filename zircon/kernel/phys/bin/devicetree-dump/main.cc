@@ -5,8 +5,14 @@
 // https://opensource.org/licenses/MIT
 
 #include <lib/devicetree/devicetree.h>
+#include <lib/memalloc/range.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
 
 #include <fbl/alloc_checker.h>
+#include <ktl/limits.h>
 #include <phys/address-space/address-space.h>
 #include <phys/allocation/allocation.h>
 #include <phys/memory/init.h>
@@ -43,7 +49,7 @@ void CppPhysMain(void* flat_devicetree_blob, arch::EarlyTicks ticks) {
 
   // At this point UART should be available, and we should just encode.
   devicetree::ByteView fdt_blob(static_cast<const uint8_t*>(flat_devicetree_blob),
-                                std::numeric_limits<uintptr_t>::max());
+                                ktl::numeric_limits<uintptr_t>::max());
   devicetree::Devicetree fdt(fdt_blob);
 
   size_t base64_size = Base64EncodeLen(fdt.size_bytes()) + 1;

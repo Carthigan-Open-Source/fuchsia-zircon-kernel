@@ -37,12 +37,8 @@
 
 #ifndef __ASSEMBLER__
 
-#include <cstddef>
-#include <cstdint>
-
-#include <ktl/byte.h>
-#include <ktl/span.h>
-#include <ktl/string_view.h>
+#include <stddef.h>
+#include <stdint.h>
 
 constexpr uint32_t kAddOneCaseId = CASE_ID_ADD_ONE;
 constexpr size_t kAddOnePatchSize = PATCH_SIZE_ADD_ONE;

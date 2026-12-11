@@ -10,9 +10,16 @@
 #include <lib/boot-shim/boot-shim.h>
 #include <lib/fit/defer.h>
 #include <lib/linux-boot-config/linux-boot-config.h>
+#include <lib/zbi-format/reboot.h>
+#include <lib/zbi-format/zbi.h>
 #include <lib/zbitl/image.h>
+#include <lib/zbitl/storage-traits.h>
 
+#include <algorithm>
 #include <array>
+#include <cstddef>
+#include <cstdio>
+#include <span>
 #include <string>
 #include <string_view>
 

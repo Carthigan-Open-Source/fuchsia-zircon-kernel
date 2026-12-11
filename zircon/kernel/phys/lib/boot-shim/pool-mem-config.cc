@@ -7,11 +7,11 @@
 #include <lib/boot-shim/pool-mem-config.h>
 #include <lib/memalloc/pool-mem-config.h>
 #include <lib/zbi-format/memory.h>
-#include <stdio.h>
-#include <zircon/assert.h>
+#include <lib/zbi-format/zbi.h>
 
 #include <algorithm>
-#include <optional>
+#include <cstdint>
+#include <iterator>
 #include <span>
 
 namespace {

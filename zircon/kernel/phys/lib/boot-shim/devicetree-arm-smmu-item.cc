@@ -9,6 +9,7 @@
 #include <lib/devicetree/matcher.h>
 
 #include <algorithm>
+#include <limits>
 #include <type_traits>
 
 namespace boot_shim {

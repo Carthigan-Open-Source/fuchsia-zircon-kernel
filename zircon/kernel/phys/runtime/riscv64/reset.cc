@@ -5,6 +5,7 @@
 // https://opensource.org/licenses/MIT
 
 #include <lib/arch/riscv64/sbi-call.h>
+#include <lib/arch/riscv64/sbi.h>
 
 #include <phys/runtime/main.h>
 

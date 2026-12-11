@@ -5,26 +5,15 @@
 // https://opensource.org/licenses/MIT
 
 #include <lib/boot-options/boot-options.h>
-#include <lib/boot-shim/devicetree-boot-shim.h>
 #include <lib/boot-shim/devicetree.h>
 #include <lib/devicetree/devicetree.h>
 #include <lib/devicetree/matcher.h>
-#include <lib/memalloc/pool.h>
-#include <lib/memalloc/range.h>
-#include <lib/zbi-format/driver-config.h>
-#include <lib/zbi-format/zbi.h>
-#include <lib/zbitl/storage-traits.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <zircon/assert.h>
 
-#include <ktl/array.h>
 #include <ktl/limits.h>
-#include <ktl/span.h>
-#include <ktl/type_traits.h>
-#include <phys/address-space/address-space.h>
-#include <phys/allocation/allocation.h>
 #include <phys/boot-options.h>
-#include <phys/linuxboot-runtime/devicetree.h>
 #include <phys/output/stdout.h>
 #include <phys/runtime/main.h>
 
@@ -37,7 +26,7 @@ void CppPhysMain(void* flat_devicetree_blob, arch::EarlyTicks ticks) {
   // devicetree before anything. There is no harm in reinitializing the
   // uart later if the test chooses to call InitMemory.
   devicetree::ByteView fdt_blob(static_cast<const uint8_t*>(flat_devicetree_blob),
-                                std::numeric_limits<uintptr_t>::max());
+                                ktl::numeric_limits<uintptr_t>::max());
   devicetree::Devicetree fdt(fdt_blob);
   boot_shim::DevicetreeChosenNodeMatcher<> chosen("devicetree-test-main", stdout);
   ZX_ASSERT(devicetree::Match(fdt, chosen));

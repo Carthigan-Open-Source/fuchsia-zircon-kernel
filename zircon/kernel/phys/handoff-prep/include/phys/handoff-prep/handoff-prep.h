@@ -7,12 +7,14 @@
 #ifndef ZIRCON_KERNEL_PHYS_HANDOFF_PREP_INCLUDE_PHYS_HANDOFF_PREP_HANDOFF_PREP_H_
 #define ZIRCON_KERNEL_PHYS_HANDOFF_PREP_INCLUDE_PHYS_HANDOFF_PREP_HANDOFF_PREP_H_
 
-#include <lib/fit/function.h>
+#include <lib/memalloc/range.h>
 #include <lib/trivial-allocator/basic-leaky-allocator.h>
 #include <lib/trivial-allocator/new.h>
 #include <lib/trivial-allocator/page-allocator.h>
 #include <lib/zbi-format/zbi.h>
-#include <lib/zbitl/image.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <zircon/assert.h>
 
 #include <fbl/alloc_checker.h>
 #include <fbl/intrusive_single_list.h>
@@ -22,10 +24,12 @@
 #include <ktl/initializer_list.h>
 #include <ktl/optional.h>
 #include <ktl/span.h>
+#include <ktl/string_view.h>
 #include <ktl/tuple.h>
+#include <ktl/type_traits.h>
 #include <ktl/utility.h>
 #include <phys/address-space/address-space.h>
-#include <phys/allocation/zbitl.h>
+#include <phys/allocation/allocation.h>
 #include <phys/elf/image.h>
 #include <phys/handoff/handoff.h>
 #include <phys/handoff/ptr.h>

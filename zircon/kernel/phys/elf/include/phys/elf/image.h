@@ -10,18 +10,23 @@
 #include <lib/arch/cache.h>
 #include <lib/arch/paging.h>
 #include <lib/code-patching/code-patching.h>
+#include <lib/elfldltl/constants.h>
 #include <lib/elfldltl/init-fini.h>
+#include <lib/elfldltl/layout.h>
 #include <lib/elfldltl/load.h>
 #include <lib/elfldltl/memory.h>
 #include <lib/elfldltl/note.h>
+#include <lib/elfldltl/phdr.h>
 #include <lib/elfldltl/static-vector.h>
 #include <lib/fit/function.h>
 #include <lib/fit/result.h>
+#include <lib/memalloc/range.h>
+#include <lib/zbi-format/internal/bootfs.h>
 #include <lib/zbitl/items/bootfs.h>
-#include <lib/zbitl/view.h>
+#include <stddef.h>
+#include <stdint.h>
 #include <zircon/assert.h>
 
-#include <ktl/array.h>
 #include <ktl/byte.h>
 #include <ktl/initializer_list.h>
 #include <ktl/optional.h>

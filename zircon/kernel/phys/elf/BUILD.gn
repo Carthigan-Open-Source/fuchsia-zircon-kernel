@@ -12,33 +12,41 @@ library_headers("headers") {
     "//zircon/kernel/lib/ktl:headers",
     "//zircon/kernel/lib/libc:headers",
 
-    # <phys/elf/image.h> has #include <lib/arch/cache.h>
-    # <phys/elf/image.h> has #include <lib/arch/paging.h>
+    # <phys/elf/image.h> has #include <lib/arch/cache.h>.
+    # <phys/elf/image.h> has #include <lib/arch/paging.h>.
     "//zircon/kernel/lib/arch:headers",
 
-    # <phys/elf/image.h> has #include <lib/code-patching/code-patching.h>
+    # <phys/elf/image.h> has #include <lib/code-patching/code-patching.h>.
     "//zircon/kernel/lib/code-patching:headers",
 
-    # <phys/elf/image.h> has #include <lib/elfldltl/init-fini.h>
-    # <phys/elf/image.h> has #include <lib/elfldltl/load.h>
-    # <phys/elf/image.h> has #include <lib/elfldltl/memory.h>
-    # <phys/elf/image.h> has #include <lib/elfldltl/note.h>
-    # <phys/elf/image.h> has #include <lib/elfldltl/static-vector.h>
+    # <phys/elf/image.h> has #include <lib/elfldltl/constants.h>.
+    # <phys/elf/image.h> has #include <lib/elfldltl/init-fini.h>.
+    # <phys/elf/image.h> has #include <lib/elfldltl/layout.h>.
+    # <phys/elf/image.h> has #include <lib/elfldltl/load.h>.
+    # <phys/elf/image.h> has #include <lib/elfldltl/memory.h>.
+    # <phys/elf/image.h> has #include <lib/elfldltl/note.h>.
+    # <phys/elf/image.h> has #include <lib/elfldltl/phdr.h>.
+    # <phys/elf/image.h> has #include <lib/elfldltl/static-vector.h>.
     "//src/lib/elfldltl:headers",
 
-    # <phys/elf/image.h> has #include <lib/fit/function.h>
-    # <phys/elf/image.h> has #include <lib/fit/result.h>
+    # <phys/elf/image.h> has #include <lib/fit/function.h>.
+    # <phys/elf/image.h> has #include <lib/fit/result.h>.
     "//sdk/lib/fit:headers",
 
-    # <phys/elf/image.h> has #include <lib/zbitl/items/bootfs.h>
-    # <phys/elf/image.h> has #include <lib/zbitl/view.h>
+    # <phys/elf/image.h> has #include <lib/zbi-format/internal/bootfs.h>.
+    "//sdk/lib/zbi-format:internal",
+
+    # <phys/elf/image.h> has #include <lib/zbitl/items/bootfs.h>.
     "//src/lib/zbitl:headers",
 
-    # <phys/elf/image.h> has #include <phys/address-space/address-space.h>
+    # <phys/elf/image.h> has #include <phys/address-space/address-space.h>.
     "//zircon/kernel/phys/address-space:headers",
 
-    # <phys/elf/image.h> has #include <phys/allocation/allocation.h>
+    # <phys/elf/image.h> has #include <phys/allocation/allocation.h>.
     "//zircon/kernel/phys/allocation:headers",
+
+    # <phys/elf/image.h> has #include <lib/memalloc/range.h>.
+    "//zircon/kernel/phys/lib/memalloc:range.headers",
   ]
 }
 
@@ -61,6 +69,6 @@ static_library("elf") {
     "//zircon/kernel/lib/libc",
     "//zircon/kernel/phys/address-space:headers",
     "//zircon/kernel/phys/allocation",
-    "//zircon/system/ulib/zx",
+    "//zircon/system/ulib/fbl",
   ]
 }

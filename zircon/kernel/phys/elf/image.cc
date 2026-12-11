@@ -11,17 +11,19 @@
 #include <lib/elfldltl/diagnostics.h>
 #include <lib/elfldltl/dynamic.h>
 #include <lib/elfldltl/link.h>
+#include <lib/elfldltl/relocation.h>
 #include <lib/fit/defer.h>
 #include <lib/zbitl/error-stdio.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
 #include <zircon/assert.h>
 
+#include <fbl/alloc_checker.h>
 #include <ktl/algorithm.h>
 #include <ktl/atomic.h>
 #include <ktl/bit.h>
 #include <ktl/span.h>
-#include <ktl/utility.h>
 #include <ktl/variant.h>
 #include <phys/allocation/allocation.h>
 

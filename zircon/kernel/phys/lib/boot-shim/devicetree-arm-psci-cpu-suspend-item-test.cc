@@ -4,17 +4,31 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
+#include <lib/arch/arm64/system.h>
 #include <lib/boot-shim/devicetree-boot-shim.h>
 #include <lib/boot-shim/devicetree.h>
 #include <lib/boot-shim/testing/devicetree-test-fixture.h>
+#include <lib/devicetree/devicetree.h>
 #include <lib/fit/defer.h>
+#include <lib/zbi-format/cpu.h>
+#include <lib/zbi-format/driver-config.h>
+#include <lib/zbi-format/zbi.h>
 #include <lib/zbitl/image.h>
 
 #include <algorithm>
+#include <array>
 #include <cinttypes>
+#include <cstddef>
+#include <cstdint>
+#include <initializer_list>
 #include <new>
 #include <optional>
+#include <span>
+#include <utility>
 #include <vector>
+
+#include <fbl/alloc_checker.h>
+#include <zxtest/zxtest.h>
 
 namespace {
 

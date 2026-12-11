@@ -10,6 +10,23 @@
 #include <lib/boot-shim/testing/test-helper.h>
 #include <lib/fit/defer.h>
 #include <lib/fit/result.h>
+#include <lib/zbi-format/driver-config.h>
+#include <lib/zbi-format/zbi.h>
+#include <lib/zbitl/image.h>
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <initializer_list>
+#include <span>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include <fbl/alloc_checker.h>
+#include <zxtest/zxtest.h>
 
 namespace {
 

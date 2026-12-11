@@ -5,10 +5,12 @@
 // https://opensource.org/licenses/MIT
 
 #include <lib/arch/x86/descriptor-regs.h>
+#include <lib/arch/x86/descriptor.h>
 #include <lib/arch/x86/msr.h>
 #include <lib/code-patching/code-patches.h>
 #include <lib/zbi-format/zbi.h>
 #include <zircon/assert.h>
+#include <zircon/compiler.h>
 
 #include <ktl/byte.h>
 #include <ktl/span.h>

@@ -7,11 +7,17 @@
 #ifndef ZIRCON_KERNEL_PHYS_TEST_PHYS_UNITTEST_H_
 #define ZIRCON_KERNEL_PHYS_TEST_PHYS_UNITTEST_H_
 
+#include <lib/arch/ticks.h>
+#include <stddef.h>
 #include <stdio.h>
+#include <zircon/assert.h>
 
 #include <ktl/array.h>
+#include <ktl/optional.h>
 #include <ktl/span.h>
 #include <ktl/string_view.h>
+#include <phys/runtime/early-boot.h>
+#include <phys/runtime/symbolize.h>
 
 #include "test-main.h"
 

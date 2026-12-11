@@ -7,7 +7,7 @@
 #ifndef ZIRCON_KERNEL_PHYS_HANDOFF_INCLUDE_PHYS_HANDOFF_RISCV64_HEAP_H_
 #define ZIRCON_KERNEL_PHYS_HANDOFF_INCLUDE_PHYS_HANDOFF_RISCV64_HEAP_H_
 
-#include <cstddef>
+#include <stddef.h>
 
 // Align the heap to 2MiB to optionally support large page mappings in it.
 constexpr size_t kArchHeapAlignmentBits = 21;

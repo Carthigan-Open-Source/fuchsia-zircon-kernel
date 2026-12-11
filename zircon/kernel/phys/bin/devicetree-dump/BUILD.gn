@@ -20,9 +20,11 @@ if (have_devicetree) {
     sources = [ "main.cc" ]
     deps = [
       "//sdk/lib/devicetree",
+      "//zircon/kernel/lib/ktl",
       "//zircon/kernel/lib/libc",
       "//zircon/kernel/phys/address-space",
       "//zircon/kernel/phys/allocation",
+      "//zircon/kernel/phys/lib/memalloc",
       "//zircon/kernel/phys/linuxboot-runtime",
       "//zircon/kernel/phys/memory:headers",
       "//zircon/kernel/phys/runtime",

@@ -617,12 +617,11 @@ fit::result<DevicetreeCpuTopologyItem::DataZbi::Error> DevicetreeCpuTopologyItem
         // Add an empty entry for thread entries to fill up.
         node.entity = {
             .discriminant = ZBI_TOPOLOGY_ENTITY_PROCESSOR,
-            .processor =
-                {
-                    .flags = 0,
-                    .logical_ids = {},
-                    .logical_id_count = 0,
-                },
+            .processor = {
+                .flags = 0,
+                .logical_ids = {},
+                .logical_id_count = 0,
+            },
         };
         entry.topology_node_index = current_node;
         break;

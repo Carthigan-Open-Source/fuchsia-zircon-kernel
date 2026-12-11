@@ -4,7 +4,6 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-#include <lib/devicetree/matcher.h>
 #include <lib/fit/function.h>
 #include <lib/fit/result.h>
 #include <lib/zbi-format/driver-config.h>

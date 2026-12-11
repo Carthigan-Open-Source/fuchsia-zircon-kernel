@@ -14,10 +14,10 @@
 #include <ktl/memory.h>
 
 extern "C" __LOCAL uint64_t __executable_start[];  // NOLINT(bugprone-reserved-identifier)
-extern "C" __LOCAL std::byte _end[];
+extern "C" __LOCAL ktl::byte _end[];
 
 size_t GetLinuxbootLinkMemorySize() {
-  return _end - reinterpret_cast<std::byte*>(__executable_start);
+  return _end - reinterpret_cast<ktl::byte*>(__executable_start);
 }
 
 size_t GetLinuxbootHeaderMemorySize() { return __executable_start[2]; }
@@ -42,7 +42,7 @@ ktl::span<ktl::byte> GetLinuxbootEmbeddedImage() {
                   "than link-time size %#zx but leaves no space for a"
                   " 4-byte aligned payload",
                   header_size, header_size - link_size, link_size);
-    image = {static_cast<std::byte*>(ptr), space};
+    image = {static_cast<ktl::byte*>(ptr), space};
   }
   return image;
 }

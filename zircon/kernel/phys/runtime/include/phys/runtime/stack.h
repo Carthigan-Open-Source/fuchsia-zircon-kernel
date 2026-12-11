@@ -7,8 +7,6 @@
 #ifndef ZIRCON_KERNEL_PHYS_RUNTIME_INCLUDE_PHYS_RUNTIME_STACK_H_
 #define ZIRCON_KERNEL_PHYS_RUNTIME_INCLUDE_PHYS_RUNTIME_STACK_H_
 
-#include <zircon/compiler.h>
-
 #define BOOT_STACK_ALIGN 16
 #define BOOT_STACK_SIZE 16384
 
@@ -20,6 +18,7 @@
 
 #ifndef __ASSEMBLER__
 #include <lib/arch/backtrace.h>
+#include <stdint.h>
 
 #include <ktl/iterator.h>
 

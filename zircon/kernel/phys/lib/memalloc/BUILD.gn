@@ -17,9 +17,12 @@ if (zircon_toolchain == false) {
 library_headers("range.headers") {
   headers = [ "lib/memalloc/range.h" ]
   public_deps = [
-    # <lib/memalloc/range.h> has #include <lib/zbi-format/zbi.h>.
+    # <lib/memalloc/range.h> has #include <lib/zbi-format/memory.h>.
     "//sdk/lib/zbi-format",
   ]
+  if (is_kernel) {
+    public_deps += [ "//zircon/kernel/lib/libc:headers" ]
+  }
 }
 
 kernel_bindgen_crate("bindings") {
@@ -88,17 +91,22 @@ library_headers("headers") {
   ]
 
   public_deps = [
+    # <lib/memalloc/pool-mem-config.h> has #include <lib/memalloc/range.h>.
+    # <lib/memalloc/pool.h> has #include <lib/memalloc/range.h>.
     ":range.headers",
 
     # <lib/memalloc/pool.h> has #include <lib/fit/function.h>.
     "//sdk/lib/fit$_headers",
 
+    # <lib/memalloc/pool-mem-config.h> has #include <lib/zbi-format/memory.h>.
+    "//sdk/lib/zbi-format",
+
     # <lib/memalloc/pool.h> has #include <fbl/intrusive_double_list.h>.
     "//zircon/system/ulib/fbl$_headers",
-
-    # <lib/memalloc/pool.h> has #include <lib/fit/result.h>.
-    "//zircon/system/ulib/zx$_headers",
   ]
+  if (is_kernel) {
+    public_deps += [ "//zircon/kernel/lib/libc:headers" ]
+  }
 }
 
 rustc_library("memalloc-rs") {
@@ -152,7 +160,6 @@ static_library("memalloc") {
     ":range",
     "//sdk/lib/fit",
     "//zircon/system/ulib/fbl",
-    "//zircon/system/ulib/zx",
   ]
   if (is_kernel) {
     deps += [ "//zircon/kernel/lib/libc" ]
@@ -163,7 +170,10 @@ library_headers("testing") {
   testonly = true
   headers = [ "lib/memalloc/testing/range.h" ]
   public_deps = [
+    # <lib/memalloc/testing/range.h> has #include <lib/memalloc/range.h>.
     ":range.headers",
+
+    # <lib/memalloc/testing/range.h> has #include <gtest/gtest.h>.
     "//third_party/googletest:gtest",
   ]
 }
@@ -183,10 +193,11 @@ if (!is_kernel) {
     ]
     deps = [
       ":memalloc",
+      ":range",
       ":testing",
       "//sdk/lib/fit",
+      "//sdk/lib/zbi-format",
       "//src/lib/fxl/test:gtest_main",
-      "//third_party/googletest:gmock",
       "//third_party/googletest:gtest",
     ]
   }
@@ -230,6 +241,7 @@ if (!is_kernel) {
     sources = [ "find-fuzzer.cc" ]
     deps = [
       ":memalloc",
+      ":range",
       ":testing",
     ]
   }
@@ -238,6 +250,7 @@ if (!is_kernel) {
     sources = [ "pool-fuzzer.cc" ]
     deps = [
       ":memalloc",
+      ":range",
       ":testing",
     ]
   }

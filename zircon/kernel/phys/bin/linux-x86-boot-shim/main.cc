@@ -4,12 +4,11 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-#include <lib/boot-shim/boot-shim.h>
+#include <lib/boot-shim/uart.h>
 #include <lib/fit/defer.h>
 #include <lib/memalloc/pool.h>
 #include <lib/uart/all.h>
 #include <lib/zbi-format/zbi.h>
-#include <lib/zbitl/items/kernel.h>
 #include <stdlib.h>
 
 #include <ktl/optional.h>

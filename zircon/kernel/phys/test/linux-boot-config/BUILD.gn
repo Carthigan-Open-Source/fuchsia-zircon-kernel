@@ -230,8 +230,14 @@ foreach(file, boot_config_filenames) {
     sources = [ "zbi-boot-config-test.cc" ]
     deps = [
       ":$file.ramdisk.cpp",
+      "..:test-main",
       "..:zbi-test-main",
       "//sdk/lib/fit",
+      "//sdk/lib/zbi-format",
+      "//src/lib/zbitl",
+      "//zircon/kernel/lib/ktl",
+      "//zircon/kernel/lib/libc",
+      "//zircon/kernel/phys/runtime",
     ]
   }
 
@@ -316,11 +322,15 @@ if (have_devicetree) {
       ]
       deps = [
         ":$test_case.ramdisk.cpp",
+        "//sdk/lib/zbi-format",
+        "//src/lib/zbitl",
         "//zircon/kernel/lib/ktl",
         "//zircon/kernel/lib/libc",
         "//zircon/kernel/phys/address-space",
+        "//zircon/kernel/phys/lib/linux-boot-config",
         "//zircon/kernel/phys/linuxboot-runtime",
         "//zircon/kernel/phys/memory:headers",
+        "//zircon/kernel/phys/runtime",
         "//zircon/kernel/phys/test:test-main",
       ]
     }

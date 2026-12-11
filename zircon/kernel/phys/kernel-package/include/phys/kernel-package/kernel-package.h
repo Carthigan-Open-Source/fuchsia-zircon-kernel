@@ -8,6 +8,7 @@
 #define ZIRCON_KERNEL_PHYS_KERNEL_PACKAGE_INCLUDE_PHYS_KERNEL_PACKAGE_KERNEL_PACKAGE_H_
 
 #include <lib/arch/ticks.h>
+#include <lib/zbi-format/zbi.h>
 #include <lib/zbitl/items/bootfs.h>
 #include <lib/zbitl/view.h>
 

@@ -7,15 +7,18 @@
 #ifndef ZIRCON_KERNEL_PHYS_BIN_LINUX_X86_BOOT_SHIM_LEGACY_BOOT_SHIM_H_
 #define ZIRCON_KERNEL_PHYS_BIN_LINUX_X86_BOOT_SHIM_LEGACY_BOOT_SHIM_H_
 
+#include <inttypes.h>
 #include <lib/boot-shim/acpi.h>
 #include <lib/boot-shim/boot-shim.h>
+#include <lib/boot-shim/item-base.h>
 #include <lib/boot-shim/pool-mem-config.h>
 #include <lib/boot-shim/test-serial-number.h>
 #include <lib/boot-shim/uart.h>
-#include <lib/uart/all.h>
+#include <lib/memalloc/pool.h>
+#include <lib/zbi-format/zbi.h>
+#include <stdint.h>
 #include <stdio.h>
 
-#include <optional>
 #include <span>
 
 #include <phys/linuxboot-runtime/x86/legacy-boot.h>

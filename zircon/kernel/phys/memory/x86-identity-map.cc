@@ -5,8 +5,11 @@
 // https://opensource.org/licenses/MIT
 
 #include <inttypes.h>
-#include <lib/arch/x86/system.h>
+#include <lib/arch/x86/feature.h>
 #include <lib/memalloc/pool.h>
+#include <lib/memalloc/range.h>
+#include <stddef.h>
+#include <stdint.h>
 #include <string.h>
 #include <zircon/assert.h>
 #include <zircon/limits.h>

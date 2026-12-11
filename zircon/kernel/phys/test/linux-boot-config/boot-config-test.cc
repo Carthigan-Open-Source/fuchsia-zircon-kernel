@@ -5,10 +5,17 @@
 // https://opensource.org/licenses/MIT
 
 #include <boot-config-contents.h>
+#include <lib/zbi-format/zbi.h>
+#include <lib/zbitl/view.h>
+#include <stdio.h>
 #include <string.h>
 
+#include <ktl/byte.h>
+#include <ktl/span.h>
+#include <ktl/utility.h>
 #include <phys/address-space/address-space.h>
 #include <phys/memory/init.h>
+#include <phys/runtime/symbolize.h>
 
 #include "../test-main.h"
 #include "linux-boot-config.h"

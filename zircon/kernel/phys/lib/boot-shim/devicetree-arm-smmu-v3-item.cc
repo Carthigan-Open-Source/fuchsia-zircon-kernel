@@ -11,10 +11,8 @@
 #include <algorithm>
 #include <cinttypes>
 #include <cstring>
-#include <limits>
 #include <new>
 #include <string_view>
-#include <type_traits>
 
 namespace boot_shim {
 

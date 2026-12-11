@@ -53,21 +53,15 @@ if (toolchain_environment == "kernel.phys") {
       ":linuxboot.h",
       "..:headers.x86",
       "//sdk/lib/zbi-format",
-      "//src/lib/zbitl",
       "//zircon/kernel/lib/acpi_lite",
-      "//zircon/kernel/lib/arch",
       "//zircon/kernel/lib/ktl",
       "//zircon/kernel/lib/libc",
       "//zircon/kernel/phys/address-space",
-      "//zircon/kernel/phys/allocation",
-      "//zircon/kernel/phys/lib/boot-shim",
       "//zircon/kernel/phys/lib/memalloc",
       "//zircon/kernel/phys/memory",
       "//zircon/kernel/phys/output",
       "//zircon/kernel/phys/runtime",
       "//zircon/system/ulib/fbl",
-      "//zircon/system/ulib/hwreg",
-      "//zircon/system/ulib/pretty",
       "//zircon/system/ulib/uart",
       "//zircon/system/ulib/zircon-internal",
       "//zircon/system/ulib/zx",
@@ -88,5 +82,8 @@ hwreg_asm_header("linuxboot-asm") {
   visibility = [ ":*" ]
   output_name = "linuxboot-asm.h"
   sources = [ "linuxboot-asm-gen.cc" ]
-  deps = [ ":linuxboot.h" ]
+  deps = [
+    ":linuxboot.h",
+    "//zircon/system/ulib/zircon-internal:headers",
+  ]
 }

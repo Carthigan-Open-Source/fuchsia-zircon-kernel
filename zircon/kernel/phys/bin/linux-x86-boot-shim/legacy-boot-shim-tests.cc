@@ -6,10 +6,17 @@
 
 #include <lib/boot-shim/testing/test-helper.h>
 #include <lib/uart/ns8250.h>
-#include <stdio.h>
+#include <lib/uart/uart.h>
+#include <lib/zbi-format/driver-config.h>
+#include <lib/zbi-format/zbi.h>
+#include <lib/zbitl/storage-traits.h>
+#include <stddef.h>
+#include <stdint.h>
 
 #include <initializer_list>
+#include <string_view>
 
+#include <phys/linuxboot-runtime/x86/legacy-boot.h>
 #include <zxtest/zxtest.h>
 
 #include "legacy-boot-shim.h"

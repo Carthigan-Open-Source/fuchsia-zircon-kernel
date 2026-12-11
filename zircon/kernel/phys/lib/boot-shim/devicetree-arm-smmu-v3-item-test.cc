@@ -6,15 +6,25 @@
 
 #include <lib/boot-shim/devicetree-boot-shim.h>
 #include <lib/boot-shim/devicetree.h>
+#include <lib/boot-shim/item-base.h>
 #include <lib/boot-shim/testing/devicetree-test-fixture.h>
 #include <lib/boot-shim/testing/test-helper.h>
 #include <lib/fit/defer.h>
-#include <lib/fit/result.h>
+#include <lib/zbi-format/driver-config.h>
+#include <lib/zbi-format/zbi.h>
+#include <lib/zbitl/image.h>
 
 #include <array>
+#include <cstddef>
+#include <cstdint>
 #include <new>
 #include <span>
+#include <string>
+#include <utility>
 #include <vector>
+
+#include <fbl/alloc_checker.h>
+#include <zxtest/zxtest.h>
 
 namespace {
 

@@ -10,9 +10,8 @@
 #include <lib/arch/ticks.h>
 
 #include <ktl/optional.h>
-#include <ktl/variant.h>
+#include <phys/runtime/early-boot.h>
 #include <phys/runtime/main.h>
-#include <phys/runtime/symbolize.h>
 
 class AddressSpace;
 

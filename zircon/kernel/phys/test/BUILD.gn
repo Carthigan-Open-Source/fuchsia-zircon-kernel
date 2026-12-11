@@ -12,9 +12,6 @@ import("//build/testing/environments.gni")
 import("//build/zbi/kernel_cmdline.gni")
 import("//build/zbi/zbi_input.gni")
 import("//build/zircon/zircon_cpu.gni")
-import("//zircon/kernel/lib/code-patching/code-patching.gni")
-import("//zircon/kernel/params.gni")
-import("//zircon/kernel/phys/elf/kernel_elf_binary.gni")
 import("//zircon/kernel/phys/linuxboot-runtime/devicetree.gni")
 import("//zircon/kernel/phys/qemu.gni")
 import("//zircon/kernel/phys/zbi-runtime/zbi_executable.gni")
@@ -41,11 +38,10 @@ source_set("qemu-test-main") {
   sources = [ "qemu-test-main.cc" ]
   defines = [ "BOOT_TEST_SUCCESS_STRING=\"$boot_test_success_string\"" ]
   deps = [
-    "..:boot-options",
     "../output",
     "../runtime",
-    "//zircon/kernel/lib/arch",
     "//zircon/kernel/lib/boot-options",
+    "//zircon/kernel/lib/ktl",
     "//zircon/kernel/lib/libc",
     "//zircon/system/ulib/uart",
   ]
@@ -64,16 +60,13 @@ source_set("devicetree-test-main") {
   defines = [ "BOOT_TEST_SUCCESS_STRING=\"$boot_test_success_string\"" ]
   deps = [
     "..:boot-options",
-    "../address-space",
-    "../linuxboot-runtime",
     "../output",
     "../runtime",
-    "//zircon/kernel/lib/arch",
+    "//sdk/lib/devicetree",
     "//zircon/kernel/lib/boot-options",
+    "//zircon/kernel/lib/ktl",
     "//zircon/kernel/lib/libc",
-    "//zircon/kernel/phys/allocation",
     "//zircon/kernel/phys/lib/boot-shim",
-    "//zircon/system/ulib/uart",
   ]
   public_deps = [
     # This is public to propagate its public_deps so dependents
@@ -88,7 +81,9 @@ source_set("zbi-test-main") {
   defines = [ "BOOT_TEST_SUCCESS_STRING=\"$boot_test_success_string\"" ]
   public_deps = [ ":test-main" ]
   deps = [
+    "../runtime",
     "../zbi-runtime:headers",
+    "//zircon/kernel/lib/ktl",
     "//zircon/kernel/lib/libc",
   ]
 }
@@ -98,7 +93,13 @@ source_set("test-main") {
   public = [ "test-main.h" ]
   public_configs = [ ":includes" ]
   public_deps = [
+    "//zircon/kernel/lib/ktl",
+
+    # "test-main.h" has #include <phys/runtime/early-boot.h>.
+    # "test-main.h" has #include <phys/runtime/main.h>.
     "../runtime",
+
+    # "test-main.h" has #include <lib/arch/ticks.h>.
     "//zircon/kernel/lib/arch:headers",
   ]
 }
@@ -108,10 +109,19 @@ source_set("phys-unittest") {
   public = [ "phys-unittest.h" ]
   public_configs = [ ":includes" ]
   public_deps = [
-    ":test-main",
     "//zircon/kernel/lib/ktl",
+    "//zircon/kernel/lib/libc",
+
+    # "phys-unittest.h" has #include "test-main.h".
+    ":test-main",
+
+    # "phys-unittest.h" has #include <phys/runtime/early-boot.h>.
+    # "phys-unittest.h" has #include <phys/runtime/symbolize.h>.
+    "../runtime",
+
+    # "phys-unittest.h" has #include <lib/arch/ticks.h>.
+    "//zircon/kernel/lib/arch:headers",
   ]
-  deps = [ "//zircon/kernel/lib/libc" ]
 }
 
 # Build a qemu_kernel_test(), devicetree_boot_test(), and zbi_test() from the
@@ -160,8 +170,16 @@ source_set("hello-world-test.cpp") {
   defines = [ "LIB_ARCH_PRINTERS" ]
   deps = [
     ":test-main",
+    "../runtime",
+    "//zircon/kernel/lib/ktl",
     "//zircon/kernel/lib/libc",
   ]
+  if (current_cpu == "x64") {
+    deps += [
+      "//zircon/kernel/lib/arch",
+      "//zircon/system/ulib/hwreg",
+    ]
+  }
 }
 
 common_test("backtrace-test") {
@@ -177,8 +195,9 @@ source_set("backtrace-test.cpp") {
   ]
   deps = [
     ":test-main",
-    "//sdk/lib/zbi-format",
+    "../runtime",
     "//zircon/kernel/lib/arch",
+    "//zircon/kernel/lib/ktl",
     "//zircon/kernel/lib/libc",
   ]
 }
@@ -202,8 +221,6 @@ source_set("phys-unittests.cpp") {
   ]
   deps = [
     ":phys-unittest",
-    ":test-main",
-    "//src/lib/zbitl",
     "//zircon/kernel/lib/arch/test:kernel-tests",
     "//zircon/kernel/lib/crypto:crypto-entropy-test",
     "//zircon/kernel/lib/ktl",
@@ -233,9 +250,12 @@ source_set("memory-test.cpp") {
     ":test-main",
     "../address-space",
     "../allocation",
+    "../lib/memalloc",
     "../memory:headers",
+    "../runtime",
     "//zircon/kernel/lib/ktl",
     "//zircon/kernel/lib/libc",
+    "//zircon/system/ulib/fbl",
   ]
 }
 
@@ -265,12 +285,14 @@ source_set("decompress-test.cpp") {
     ":test-main",
     "../address-space",
     "../allocation",
+    "../lib/memalloc",
     "../memory:headers",
-    "../zbi-runtime",
+    "../runtime",
+    "//sdk/lib/zbi-format",
     "//src/lib/zbitl",
     "//zircon/kernel/lib/ktl",
     "//zircon/kernel/lib/libc",
-    "//zircon/system/ulib/zx",
+    "//zircon/system/ulib/fbl",
   ]
 }
 
@@ -289,17 +311,18 @@ source_set("boot-zbi-load-test.cpp") {
   sources = [ "boot-zbi-load-test.cc" ]
   deps = [
     #":physboot-test-data.zbi",
-    ":test-main",
     ":turducken",
     "../address-space",
     "../allocation",
     "../boot-zbi",
-    "../zbi-runtime",
+    "../lib/memalloc",
+    "//sdk/lib/fit",
+    "//sdk/lib/zbi-format",
     "//src/lib/zbitl",
     "//zircon/kernel/lib/ktl",
     "//zircon/kernel/lib/libc",
     "//zircon/kernel/lib/unittest",
-    "//zircon/system/ulib/zx",
+    "//zircon/system/ulib/fbl",
   ]
 }
 
@@ -320,24 +343,34 @@ source_set("turducken") {
   public = [ "turducken.h" ]
   public_configs = [ ":includes" ]
   public_deps = [
-    "../allocation",
-    "../boot-zbi",
-    "../runtime",
-    "//sdk/lib/zbi-format",
-    "//src/lib/zbitl",
-    "//zircon/kernel/lib/arch",
     "//zircon/kernel/lib/ktl",
     "//zircon/kernel/lib/libc",
+
+    # "turducken.h" has #include <phys/allocation/allocation.h>.
+    "../allocation",
+
+    # "turducken.h" has #include <lib/zbi-format/zbi.h>.
+    "//sdk/lib/zbi-format",
+
+    # "turducken.h" has #include <lib/zbitl/image.h>.
+    "//src/lib/zbitl",
+
+    # "turducken.h" has #include <lib/arch/ticks.h>.
+    "//zircon/kernel/lib/arch",
   ]
   sources = [ "turducken.cc" ]
   deps = [
+    ":test-main",
     ":zbi-test-main",
     "../address-space",
+    "../boot-zbi",
+    "../lib/memalloc",
     "../memory:headers",
-    "../zbi-runtime",
+    "../runtime",
     "//zircon/kernel/lib/boot-options",
     "//zircon/kernel/lib/ktl",
     "//zircon/kernel/lib/libc",
+    "//zircon/system/ulib/fbl",
   ]
 }
 
@@ -353,7 +386,10 @@ source_set("chain-load-test.cpp") {
   visibility = [ ":*" ]
   testonly = true
   sources = [ "chain-load-test.cc" ]
-  deps = [ ":turducken" ]
+  deps = [
+    ":turducken",
+    "//zircon/kernel/lib/ktl",
+  ]
 }
 
 turducken_zbi_test("zbi-chain-load-hello-world-test") {
@@ -401,7 +437,10 @@ source_set("debugdata-boot-shim-test.cpp") {
     ":turducken",
     "../elf",
     "../lib/boot-shim",
-    "//zircon/kernel/lib/arch",
+    "../runtime",
+    "//src/lib/zbitl",
+    "//zircon/kernel/lib/ktl",
+    "//zircon/kernel/lib/libc",
   ]
 }
 
@@ -463,7 +502,12 @@ source_set("turducken-test.cpp") {
   visibility = [ ":*" ]
   testonly = true
   sources = [ "turducken-test.cc" ]
-  deps = [ ":turducken" ]
+  deps = [
+    ":turducken",
+    "//src/lib/zbitl",
+    "//zircon/kernel/lib/ktl",
+    "//zircon/kernel/lib/libc",
+  ]
 }
 
 kernel_cmdline("turducken-cmdline") {
@@ -514,12 +558,16 @@ source_set("trampoline-boot-test.cpp") {
     ":turducken",
     "../allocation",
     "../boot-zbi",
+    "../lib/memalloc",
     "../memory:headers",
+    "../runtime",
+    "//sdk/lib/zbi-format",
     "//src/lib/zbitl",
+    "//zircon/kernel/lib/arch",
     "//zircon/kernel/lib/boot-options",
+    "//zircon/kernel/lib/ktl",
     "//zircon/kernel/lib/libc",
-    "//zircon/system/ulib/pretty",
-    "//zircon/system/ulib/zx",
+    "//zircon/system/ulib/fbl",
   ]
 }
 

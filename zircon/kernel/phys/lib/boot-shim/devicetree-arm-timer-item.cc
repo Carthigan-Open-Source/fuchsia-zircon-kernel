@@ -7,7 +7,6 @@
 #include <lib/boot-shim/devicetree.h>
 #include <lib/devicetree/devicetree.h>
 #include <lib/devicetree/matcher.h>
-#include <lib/fit/defer.h>
 
 #include <algorithm>
 

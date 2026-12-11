@@ -35,25 +35,27 @@ source_set("physboot.cpp") {
   deps = [
     "../../address-space",
     "../../allocation",
-    "../../boot-zbi",
     "../../elf",
     "../../handoff",
     "../../handoff-prep",
     "../../kernel-package",
+    "../../lib/memalloc:range.headers",
     "../../memory:headers",
     "../../output",
     "../../runtime",
     "../../zbi-runtime:headers",
     "//sdk/lib/fit",
+    "//sdk/lib/zbi-format",
     "//src/lib/elfldltl",
     "//src/lib/zbitl",
     "//zircon/kernel/arch/$zircon_cpu/code-patches",
-    "//zircon/kernel/lib/arch",
     "//zircon/kernel/lib/code-patching",
     "//zircon/kernel/lib/ktl",
     "//zircon/kernel/lib/libc",
-    "//zircon/system/ulib/zircon-internal",
   ]
+  if (current_cpu == "arm64") {
+    deps += [ "//zircon/kernel/lib/arch" ]
+  }
 
   # Defines the maximum support kernel image size.
   configs += [ "//zircon/kernel/switch:kernel_image_max_size" ]
@@ -95,8 +97,11 @@ kernel_elf_binary("physboot-hello-world-test") {
     ":physboot.kernel",
     "../../address-space:headers",
     "../../handoff",
+    "//src/lib/elfldltl:headers",
+    "//zircon/kernel/lib/arch:headers",
     "//zircon/kernel/lib/boot-options",
     "//zircon/kernel/lib/code-patching:self-test",
+    "//zircon/kernel/lib/libc:headers",
     "//zircon/system/ulib/uart",
   ]
 

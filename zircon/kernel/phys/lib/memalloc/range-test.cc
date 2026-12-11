@@ -7,6 +7,9 @@
 #include <lib/memalloc/range.h>
 #include <lib/memalloc/testing/range.h>
 
+#include <cstddef>
+#include <cstdint>
+#include <optional>
 #include <span>
 #include <vector>
 

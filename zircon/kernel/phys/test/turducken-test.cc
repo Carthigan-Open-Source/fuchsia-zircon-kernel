@@ -7,11 +7,14 @@
 #include "turducken.h"
 
 #include <lib/zbitl/error-stdio.h>
+#include <lib/zbitl/item.h>
+#include <stddef.h>
+#include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <zircon/assert.h>
 
 #include <ktl/string_view.h>
-#include <phys/runtime/symbolize.h>
 
 #include <ktl/enforce.h>
 

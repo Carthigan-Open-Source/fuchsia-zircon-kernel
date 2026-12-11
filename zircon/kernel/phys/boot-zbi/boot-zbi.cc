@@ -7,13 +7,13 @@
 #include "phys/boot-zbi/boot-zbi.h"
 
 #include <inttypes.h>
-#include <lib/fit/defer.h>
 #include <lib/memalloc/range.h>
-#include <lib/zbi-format/kernel.h>
 #include <lib/zbi-format/zbi.h>
+#include <lib/zbitl/checking.h>
 #include <lib/zbitl/item.h>
 #include <lib/zbitl/items/kernel.h>
 #include <stdio.h>
+#include <string.h>
 #include <zircon/assert.h>
 
 #include <fbl/algorithm.h>

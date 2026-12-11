@@ -10,9 +10,13 @@
 #include <lib/memalloc/testing/range.h>
 #include <zircon/assert.h>
 
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <iterator>
+#include <limits>
 #include <random>
 #include <span>
-#include <string>
 #include <vector>
 
 #include <gtest/gtest.h>

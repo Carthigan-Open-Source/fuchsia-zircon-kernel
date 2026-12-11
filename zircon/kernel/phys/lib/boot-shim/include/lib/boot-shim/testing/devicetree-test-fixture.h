@@ -5,11 +5,13 @@
 // https://opensource.org/licenses/MIT
 
 #include <lib/boot-shim/devicetree-boot-shim.h>
+#include <lib/devicetree/devicetree.h>
 #include <lib/devicetree/testing/loaded-dtb.h>
 #include <lib/zbi-format/cpu.h>
 
 #include <optional>
 #include <span>
+#include <utility>
 
 #include <zxtest/zxtest.h>
 

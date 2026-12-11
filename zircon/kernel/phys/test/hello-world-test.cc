@@ -6,12 +6,14 @@
 
 #include <stdio.h>
 
-#include <string_view>
+#include <ktl/string_view.h>
+#include <phys/runtime/symbolize.h>
 
 #include "test-main.h"
 
 #if defined(__x86_64__)
 #include <lib/arch/x86/boot-cpuid.h>
+#include <lib/arch/x86/cpuid.h>
 #include <lib/arch/x86/feature.h>
 
 #include <hwreg/x86msr.h>
@@ -27,13 +29,13 @@ int TestMain(void* bootloader_data, ktl::optional<EarlyBootZbi> zbi, arch::Early
 
   {
     arch::ProcessorName processor(io);
-    std::string_view name = processor.name();
+    ktl::string_view name = processor.name();
     printf("Processor: %.*s\n", static_cast<int>(name.size()), name.data());
   }
 
   {
     arch::HypervisorName hypervisor(io);
-    std::string_view name = hypervisor.name();
+    ktl::string_view name = hypervisor.name();
     name = name.empty() ? "None" : name;
     printf("Hypervisor: %.*s\n", static_cast<int>(name.size()), name.data());
   }

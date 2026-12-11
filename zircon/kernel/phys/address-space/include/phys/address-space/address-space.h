@@ -7,16 +7,21 @@
 #ifndef ZIRCON_KERNEL_PHYS_ADDRESS_SPACE_INCLUDE_PHYS_ADDRESS_SPACE_ADDRESS_SPACE_H_
 #define ZIRCON_KERNEL_PHYS_ADDRESS_SPACE_INCLUDE_PHYS_ADDRESS_SPACE_ADDRESS_SPACE_H_
 
+#include <inttypes.h>
 #include <lib/arch/paging-traits.h>
+#include <lib/arch/paging.h>
 #include <lib/fit/function.h>
+#include <lib/fit/result.h>
 #include <lib/memalloc/range.h>
+#include <stddef.h>
+#include <stdint.h>
 #include <zircon/assert.h>
 
 #include <hwreg/array.h>
 #include <ktl/array.h>
-#include <ktl/byte.h>
 #include <ktl/functional.h>
 #include <ktl/optional.h>
+#include <ktl/string_view.h>
 #include <ktl/type_traits.h>
 #include <ktl/utility.h>
 
@@ -83,7 +88,7 @@ class AddressSpace {
   static_assert(UpperPaging::kNumTableEntries == kNumTableEntries);
 
   using TableEntryValueType = LowerPaging::EntryValueType;
-  static_assert(std::is_same_v<TableEntryValueType, UpperPaging::EntryValueType>);
+  static_assert(ktl::is_same_v<TableEntryValueType, UpperPaging::EntryValueType>);
 
   using PageTable = hwreg::AlignedTableStorage<TableEntryValueType, kNumTableEntries>;
   using PageTableDirectIo = decltype(PageTable{}.direct_io());

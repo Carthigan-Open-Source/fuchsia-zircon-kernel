@@ -4,12 +4,20 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-#include <lib/boot-shim/devicetree-boot-shim.h>
 #include <lib/boot-shim/devicetree.h>
 #include <lib/boot-shim/testing/devicetree-test-fixture.h>
-#include <lib/zbitl/image.h>
+#include <lib/devicetree/devicetree.h>
+#include <lib/devicetree/matcher.h>
+#include <lib/memalloc/range.h>
 
+#include <algorithm>
+#include <array>
+#include <cstdio>
 #include <optional>
+#include <utility>
+#include <vector>
+
+#include <zxtest/zxtest.h>
 
 namespace {
 using boot_shim::testing::LoadDtb;

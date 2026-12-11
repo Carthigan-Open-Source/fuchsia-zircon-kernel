@@ -10,6 +10,7 @@
 #include <lib/zbi-format/reboot.h>
 #include <stdint.h>
 
+#include <ktl/byte.h>
 #include <ktl/type_traits.h>
 #include <phys/handoff/ptr.h>
 
@@ -67,7 +68,7 @@ struct BootConstants {
 
   // This is the kernel's ELF build ID as raw bytes, pointing directly into the
   // ELF note in the kernel's own RODATA.
-  PhysHandoffKernelImageSpan<const std::byte> elf_build_id;
+  PhysHandoffKernelImageSpan<const ktl::byte> elf_build_id;
 };
 static_assert(ktl::is_trivially_destructible_v<BootConstants>);
 static_assert(ktl::is_standard_layout_v<BootConstants>);

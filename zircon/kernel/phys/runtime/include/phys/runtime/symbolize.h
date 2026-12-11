@@ -9,13 +9,10 @@
 
 #include <lib/arch/backtrace.h>
 #include <lib/symbolizer-markup/writer.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
-#include <zircon/assert.h>
 
-#include <ktl/algorithm.h>
-#include <ktl/byte.h>
-#include <ktl/declval.h>
 #include <ktl/optional.h>
 #include <ktl/span.h>
 #include <ktl/string_view.h>
@@ -48,7 +45,7 @@ class Symbolize {
   template <class BootStackType>
   struct Stack {
     BootStackType& boot_stack;
-    std::string_view name;
+    ktl::string_view name;
   };
 
   struct IsOnStackFunction {

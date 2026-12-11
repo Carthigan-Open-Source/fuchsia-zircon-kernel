@@ -14,26 +14,23 @@
 #include <lib/zbitl/error-stdio.h>
 #include <lib/zbitl/item.h>
 #include <lib/zbitl/items/kernel.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string-file.h>
+#include <string.h>
 #include <zircon/assert.h>
 
 #include <fbl/alloc_checker.h>
 #include <ktl/algorithm.h>
 #include <ktl/array.h>
-#include <ktl/iterator.h>
-#include <ktl/limits.h>
 #include <ktl/string_view.h>
-#include <ktl/unique_ptr.h>
 #include <phys/allocation/allocation.h>
 #include <phys/boot-zbi/boot-zbi.h>
 #include <phys/memory/new.h>
 #include <phys/runtime/main.h>
 #include <phys/runtime/self.h>
-#include <phys/runtime/symbolize.h>
-#include <pretty/cpp/sizes.h>
 
 #include "turducken.h"
 

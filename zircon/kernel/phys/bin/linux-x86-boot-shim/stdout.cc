@@ -7,7 +7,6 @@
 #include "stdout.h"
 
 #include <lib/boot-options/boot-options.h>
-#include <lib/boot-options/word-view.h>
 #include <lib/boot-shim/tty.h>
 #include <lib/uart/all.h>
 

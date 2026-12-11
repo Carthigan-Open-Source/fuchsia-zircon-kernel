@@ -7,9 +7,10 @@
 #ifndef ZIRCON_KERNEL_PHYS_ALLOCATION_INCLUDE_PHYS_ALLOCATION_ALLOCATION_H_
 #define ZIRCON_KERNEL_PHYS_ALLOCATION_INCLUDE_PHYS_ALLOCATION_ALLOCATION_H_
 
-#include <lib/fit/result.h>
 #include <lib/memalloc/pool.h>
 #include <lib/memalloc/range.h>
+#include <stddef.h>
+#include <stdint.h>
 #include <zircon/assert.h>
 
 #include <fbl/alloc_checker.h>
@@ -17,7 +18,6 @@
 #include <ktl/byte.h>
 #include <ktl/optional.h>
 #include <ktl/span.h>
-#include <ktl/string_view.h>
 #include <ktl/utility.h>
 
 // This object represents one memory allocation, and owns that allocation so
@@ -129,7 +129,7 @@ class AllocationMemory {
   size_t page_size() const { return page_size_; }
 
   template <memalloc::Type MemoryType>
-  std::pair<void*, Capability> Allocate(size_t size) {
+  ktl::pair<void*, Capability> Allocate(size_t size) {
     fbl::AllocChecker ac;
     auto alloc = Capability::New(ac, MemoryType, size);
     if (!ac.check()) {
@@ -137,7 +137,7 @@ class AllocationMemory {
       return {};
     }
     ZX_DEBUG_ASSERT(alloc);
-    return {alloc->data(), std::move(alloc)};
+    return {alloc->data(), ktl::move(alloc)};
   }
 
   void Deallocate(Capability capability, void* address, size_t size) { capability.reset(); }
@@ -156,7 +156,7 @@ class TypedMemoryAllocation : public AllocationMemory {
  public:
   using AllocationMemory::AllocationMemory;
 
-  std::pair<void*, Capability> Allocate(size_t size) {
+  ktl::pair<void*, Capability> Allocate(size_t size) {
     return AllocationMemory::template Allocate<MemoryType>(size);
   }
 };

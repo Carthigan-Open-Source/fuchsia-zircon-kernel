@@ -11,8 +11,11 @@
 #include <lib/stdcompat/inplace_vector.h>
 #include <lib/zbi-format/zbi.h>
 #include <lib/zbitl/image.h>
+#include <lib/zbitl/item.h>
+#include <lib/zbitl/storage-traits.h>
 #include <lib/zbitl/view.h>
 
+#include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <span>

@@ -8,14 +8,19 @@
 #include <lib/arch/paging.h>
 #include <lib/boot-options/boot-options.h>
 #include <lib/elfldltl/machine.h>
+#include <lib/fit/result.h>
+#include <lib/memalloc/pool.h>
 #include <lib/memalloc/range.h>
-#include <zircon/tls.h>
+#include <lib/uart/uart.h>
+#include <stdio.h>
+#include <string.h>
+#include <zircon/compiler.h>
 
 #include <fbl/algorithm.h>
 #include <ktl/algorithm.h>
-#include <ktl/bit.h>
 #include <ktl/inplace_vector.h>
 #include <ktl/iterator.h>
+#include <ktl/limits.h>
 #include <ktl/string_view.h>
 #include <phys/address-space/address-space.h>
 #include <phys/allocation/allocation.h>

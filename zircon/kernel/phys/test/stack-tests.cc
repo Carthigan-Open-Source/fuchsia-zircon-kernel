@@ -8,6 +8,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "phys-unittests.h"
+
 namespace {
 
 constexpr size_t kStackAlignment = 16;

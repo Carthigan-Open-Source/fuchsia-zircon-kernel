@@ -15,7 +15,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <span>
-#include <string_view>
+#include <utility>
 
 namespace memalloc {
 

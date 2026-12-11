@@ -8,12 +8,15 @@
 #define ZIRCON_KERNEL_PHYS_BOOT_ZBI_INCLUDE_PHYS_BOOT_ZBI_BOOT_ZBI_H_
 
 #include <lib/fit/result.h>
+#include <lib/zbi-format/kernel.h>
 #include <lib/zbitl/image.h>
 #include <lib/zbitl/items/kernel.h>
+#include <lib/zbitl/storage-traits.h>
 #include <lib/zbitl/view.h>
+#include <stddef.h>
+#include <stdint.h>
 
-#include <cstdint>
-
+#include <ktl/byte.h>
 #include <ktl/optional.h>
 #include <ktl/span.h>
 #include <phys/allocation/allocation.h>
@@ -30,7 +33,7 @@
 
 class BootZbi {
  public:
-  using Bytes = ktl::span<std::byte>;
+  using Bytes = ktl::span<ktl::byte>;
   using InputZbi = zbitl::View<zbitl::ByteView>;
   using Zbi = zbitl::Image<Bytes>;
   using Error = InputZbi::CopyError<Bytes>;

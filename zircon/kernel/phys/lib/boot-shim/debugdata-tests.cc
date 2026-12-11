@@ -8,12 +8,14 @@
 #include <lib/boot-shim/debugdata.h>
 #include <lib/boot-shim/testing/test-helper.h>
 #include <lib/zbi-format/internal/debugdata.h>
-#include <lib/zbi-format/reboot.h>
 #include <lib/zbi-format/zbi.h>
 #include <lib/zbitl/item.h>
 #include <lib/zbitl/items/debugdata.h>
 
-#include <cstring>
+#include <cstddef>
+#include <cstdint>
+#include <string>
+#include <string_view>
 
 #include <zxtest/zxtest.h>
 

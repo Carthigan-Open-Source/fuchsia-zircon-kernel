@@ -7,10 +7,12 @@
 #include "lib/boot-shim/debugdata.h"
 
 #include <lib/zbi-format/internal/debugdata.h>
+#include <lib/zbi-format/zbi.h>
 #include <lib/zbitl/item.h>
 #include <zircon/assert.h>
 
-#include <limits>
+#include <cstdint>
+#include <initializer_list>
 
 namespace boot_shim {
 

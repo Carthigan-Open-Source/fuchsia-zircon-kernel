@@ -10,6 +10,7 @@
 #include <lib/fit/function.h>
 #include <lib/fit/result.h>
 #include <stdio.h>
+#include <zircon/assert.h>
 
 #include <array>
 #include <bit>
@@ -20,6 +21,8 @@
 #include <optional>
 #include <span>
 #include <string_view>
+#include <type_traits>
+#include <utility>
 
 #include <fbl/intrusive_container_utils.h>
 #include <fbl/intrusive_double_list.h>

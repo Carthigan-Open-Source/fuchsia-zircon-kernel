@@ -26,37 +26,68 @@ library_headers("headers") {
 
   public_deps = [
     # <lib/boot-shim/acpi.h> has #include <lib/zbi-format/driver-config.h>.
+    # <lib/boot-shim/boot-shim.h> has #include <lib/zbi-format/zbi.h>.
+    # <lib/boot-shim/bootloader-file.h> has #include <lib/zbi-format/zbi.h>.
+    # <lib/boot-shim/devicetree.h> has #include <lib/zbi-format/cpu.h>.
     # <lib/boot-shim/item-base.h> has #include <lib/zbi-format/zbi.h>.
+    # <lib/boot-shim/reboot-reason.h> has #include <lib/zbi-format/reboot.h>.
+    # <lib/boot-shim/watchdog.h> has #include <lib/zbi-format/driver-config.h>.
     "//sdk/lib/zbi-format",
 
+    # <lib/boot-shim/devicetree-boot-shim.h> has #include <lib/uart/uart.h>.
+    # <lib/boot-shim/devicetree.h> has #include <lib/uart/all.h>.
     # <lib/boot-shim/uart.h> has #include <lib/uart/all.h>.
     "//zircon/system/ulib/uart",
 
+    # <lib/boot-shim/bootloader-file.h> has #include <lib/zbitl/item.h>.
+    # <lib/boot-shim/devicetree.h> has #include <lib/zbitl/storage-traits.h>.
     # <lib/boot-shim/item-base.h> has #include <lib/zbitl/image.h>.
     "//src/lib/zbitl",
 
     # <lib/boot-shim/boot-shim.h> has #include <lib/elfldltl/note.h>.
     "//src/lib/elfldltl",
 
-    # <lib/boot-shim/item-base.h> has #include <lib/fit/result.h>
+    # <lib/boot-shim/boot-shim.h> has #include <lib/fit/function.h>.
+    # <lib/boot-shim/bootloader-file.h> has #include <lib/fit/result.h>.
+    # <lib/boot-shim/debugdata.h> has #include <lib/fit/result.h>.
+    # <lib/boot-shim/devicetree-boot-shim.h> has #include <lib/fit/function.h>.
+    # <lib/boot-shim/devicetree.h> has #include <lib/fit/function.h>.
+    # <lib/boot-shim/item-base.h> has #include <lib/fit/result.h>.
+    # <lib/boot-shim/pool-mem-config.h> has #include <lib/fit/result.h>.
+    # <lib/boot-shim/test-serial-number.h> has #include <lib/fit/result.h>.
+    # <lib/boot-shim/uart.h> has #include <lib/fit/result.h>.
+    "//sdk/lib/fit",
+
+    # <lib/boot-shim/boot-properties.h> has #include <lib/zx/result.h>.
+    # <lib/boot-shim/watchdog.h> has #include <lib/zx/time.h>.
     "//zircon/system/ulib/zx",
 
-    # <lib/boot-shim/devicetree-boot-shim> has #include
-    # <lib/devictree/matcher.h> <lib/boot-shim/devicetree-boot-shim> has
-    # #include <lib/devicetree/devicetree.h>
+    # <lib/boot-shim/devicetree-boot-shim.h> has #include
+    # <lib/devicetree/matcher.h>. <lib/boot-shim/devicetree.h> has #include
+    # <lib/devicetree/devicetree.h>. <lib/boot-shim/watchdog.h> has #include
+    # <lib/devicetree/devicetree.h>.
     "//sdk/lib/devicetree",
 
-    # <lib/boot-shim/devicetree-boot-shim> has #include <fbl/macros.h>
-    # <lib/boot-shim/devicetree.h> has #include <fbl/intrusive_hash_table.h>
-    # <lib/boot-shim/devicetree.h> has #include <fbl/intrusive_single_list.h>
+    # <lib/boot-shim/boot-shim.h> has #include <fbl/alloc_checker.h>.
+    # <lib/boot-shim/devicetree.h> has #include <fbl/intrusive_hash_table.h>.
     "//zircon/system/ulib/fbl",
 
     # <lib/boot-shim/boot-properties.h> has #include
-    # <lib/linux-boot-config/linux-boot-config.h>
+    # <lib/linux-boot-config/linux-boot-config.h>. <lib/boot-shim/boot-shim.h>
+    # has #include <lib/linux-boot-config/linux-boot-config.h>.
     "//zircon/kernel/phys/lib/linux-boot-config:headers",
 
-    # <lib/boot-shim/devicetree.h> exposes memalloc::Range.
+    # <lib/boot-shim/devicetree.h> has #include <lib/memalloc/range.h>.
     "//zircon/kernel/phys/lib/memalloc:range.headers",
+
+    # <lib/boot-shim/devicetree.h> has #include <lib/arch/arm64/system.h>.
+    "//zircon/kernel/lib/arch:headers",
+
+    # <lib/boot-shim/item-base.h> has #include <hwreg/internal.h>.
+    "//zircon/system/ulib/hwreg:headers",
+
+    # <lib/boot-shim/item-base.h> has #include <lib/stdcompat/inplace_vector.h>.
+    "//sdk/lib/stdcompat",
   ]
 }
 
@@ -104,7 +135,6 @@ static_library("boot-shim") {
     "//zircon/system/ulib/explicit-memory",
     "//zircon/system/ulib/fbl",
     "//zircon/system/ulib/pretty",
-    "//zircon/system/ulib/uart",
   ]
 }
 
@@ -131,9 +161,25 @@ if (!is_kernel) {
     ]
 
     public_deps = [
+      # <lib/boot-shim/testing/devicetree-test-fixture.h> has #include
+      # <lib/boot-shim/devicetree-boot-shim.h>.
       ":headers",
+
+      # <lib/boot-shim/testing/devicetree-test-fixture.h> has #include
+      # <lib/devicetree/devicetree.h>.
+      "//sdk/lib/devicetree",
+
+      # <lib/boot-shim/testing/devicetree-test-fixture.h> has #include
+      # <lib/devicetree/testing/loaded-dtb.h>.
       "//sdk/lib/devicetree/testing",
+
+      # <lib/boot-shim/testing/devicetree-test-fixture.h> has #include
+      # <lib/zbi-format/cpu.h>.
       "//sdk/lib/zbi-format",
+
+      # <lib/boot-shim/testing/devicetree-test-fixture.h> has #include
+      # <zxtest/zxtest.h>.
+      "//zircon/system/ulib/zxtest",
     ]
   }
 
@@ -178,8 +224,16 @@ if (!is_kernel) {
     deps = [
       ":boot-shim",
       ":boot-shim-test",
+      "//sdk/lib/devicetree",
+      "//sdk/lib/devicetree/testing",
       "//sdk/lib/fit",
+      "//sdk/lib/zbi-format",
       "//src/lib/zbitl",
+      "//zircon/kernel/lib/arch",
+      "//zircon/kernel/phys/lib/memalloc:range",
+      "//zircon/system/ulib/fbl",
+      "//zircon/system/ulib/uart",
+      "//zircon/system/ulib/zx",
       "//zircon/system/ulib/zxtest",
     ]
   }
@@ -200,11 +254,15 @@ if (!is_kernel) {
     deps = [
       ":boot-shim",
       ":boot-shim-test",
-      "//sdk/lib/devicetree/testing",
+      "//sdk/lib/fit",
+      "//sdk/lib/zbi-format",
       "//sdk/lib/zbi-format:internal",
+      "//src/lib/zbitl",
       "//zircon/kernel/lib/acpi_lite",
       "//zircon/kernel/phys/lib/linux-boot-config",
       "//zircon/kernel/phys/lib/memalloc",
+      "//zircon/kernel/phys/lib/memalloc:range",
+      "//zircon/system/ulib/uart",
       "//zircon/system/ulib/zxtest",
     ]
   }

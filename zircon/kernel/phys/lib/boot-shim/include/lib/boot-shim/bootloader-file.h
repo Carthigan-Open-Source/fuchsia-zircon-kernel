@@ -8,8 +8,15 @@
 #define ZIRCON_KERNEL_PHYS_LIB_BOOT_SHIM_INCLUDE_LIB_BOOT_SHIM_BOOTLOADER_FILE_H_
 
 #include <lib/fit/result.h>
+#include <lib/zbi-format/zbi.h>
 #include <lib/zbitl/item.h>
 #include <lib/zbitl/items/bootloader-file.h>
+
+#include <cassert>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <span>
 
 #include "item-base.h"
 

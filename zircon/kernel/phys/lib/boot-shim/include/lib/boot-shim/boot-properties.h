@@ -9,13 +9,13 @@
 
 #include <lib/linux-boot-config/linux-boot-config.h>
 #include <lib/zx/result.h>
-#include <zircon/errors.h>
-#include <zircon/types.h>
 
 #include <array>
+#include <concepts>
 #include <optional>
 #include <span>
 #include <string_view>
+#include <tuple>
 
 namespace boot_shim {
 

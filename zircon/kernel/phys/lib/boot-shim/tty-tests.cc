@@ -7,6 +7,7 @@
 #include <lib/boot-shim/tty.h>
 
 #include <array>
+#include <string_view>
 
 #include <zxtest/zxtest.h>
 

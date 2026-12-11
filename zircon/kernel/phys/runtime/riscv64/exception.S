@@ -8,7 +8,6 @@
 #include <lib/arch/riscv64/exception-asm.h>
 #include <phys/runtime/exception.h>
 #include <phys/runtime/stack.h>
-#include <zircon/tls.h>
 
 #include "riscv64.h"
 

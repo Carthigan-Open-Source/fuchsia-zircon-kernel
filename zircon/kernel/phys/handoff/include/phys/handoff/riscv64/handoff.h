@@ -7,15 +7,12 @@
 #ifndef ZIRCON_KERNEL_PHYS_HANDOFF_INCLUDE_PHYS_HANDOFF_RISCV64_HANDOFF_H_
 #define ZIRCON_KERNEL_PHYS_HANDOFF_INCLUDE_PHYS_HANDOFF_RISCV64_HANDOFF_H_
 
-// Note: we refrain from using the ktl namespace as <phys/handoff/handoff.h> is
-// expected to be compiled in the userboot toolchain.
-
 #include <lib/arch/riscv64/feature.h>
 #include <lib/stdbind/optional.h>
 #include <lib/zbi-format/driver-config.h>
+#include <stddef.h>
+#include <stdint.h>
 #include <zircon/tls.h>
-
-#include <cstdint>
 
 // The minimal memory region needed to encapsulate the C++ compiler thread ABI.
 struct ArchTempThreadAbi {

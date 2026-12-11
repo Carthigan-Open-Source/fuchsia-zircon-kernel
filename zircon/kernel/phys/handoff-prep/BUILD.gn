@@ -14,53 +14,41 @@ library_headers("headers") {
     "//zircon/kernel/lib/ktl:headers",
     "//zircon/kernel/lib/libc:headers",
 
-    # <phys/handoff-prep/handoff-prep.h> has #include <lib/fit/function.h>
-    "//sdk/lib/fit:headers",
-
-    # <phys/handoff-prep/handoff-prep.h> has #include <lib/zbi-format/zbi.h>
+    # <phys/handoff-prep/handoff-prep.h> has #include <lib/zbi-format/zbi.h>.
     "//sdk/lib/zbi-format",
 
-    # <phys/handoff-prep/handoff-prep.h> has
-    #   #include <lib/trivial-allocator/basic-leaky-allocator.h>
-    # <phys/handoff-prep/handoff-prep.h> has
-    #   #include <lib/trivial-allocator/new.h>
-    # <phys/handoff-prep/handoff-prep.h> has
-    #   #include <lib/trivial-allocator/page-allocator.h>
+    # <phys/handoff-prep/handoff-prep.h> has #include
+    # <lib/trivial-allocator/basic-leaky-allocator.h>.
     "//src/lib/trivial-allocator:headers",
 
-    # <phys/handoff-prep/handoff-prep.h> has #include <lib/zbitl/image.h>
-    "//src/lib/zbitl:headers",
-
     # <phys/handoff-prep/handoff-prep.h> has #include
-    # <phys/address-space/address-space.h>
+    # <phys/address-space/address-space.h>.
     "//zircon/kernel/phys/address-space:headers",
 
-    # <phys/handoff-prep/handoff-prep.h> has #include <phys/elf/image.h>
+    # <phys/handoff-prep/handoff-prep.h> has #include <phys/elf/image.h>.
     "//zircon/kernel/phys/elf:headers",
 
-    # <phys/handoff-prep/handoff-prep.h> has #include <phys/output/uart.h>
+    # <phys/handoff-prep/handoff-prep.h> has #include <phys/output/uart.h>.
     "//zircon/kernel/phys/output:headers",
 
     # <phys/handoff-prep/handoff-prep.h> has #include
-    # <phys/allocation/zbitl.h>
+    # <phys/allocation/allocation.h>.
     "//zircon/kernel/phys/allocation",
 
-    # <phys/handoff-prep/handoff-prep.h> has #include <phys/memory/new.h>
+    # <phys/handoff-prep/handoff-prep.h> has #include <lib/memalloc/range.h>.
+    "//zircon/kernel/phys/lib/memalloc:range.headers",
+
+    # <phys/handoff-prep/handoff-prep.h> has #include <phys/memory/new.h>.
     "//zircon/kernel/phys/memory:headers",
 
-    # <phys/handoff-prep/handoff-prep.h> has #include <phys/handoff/handoff.h>
-    # <phys/handoff-prep/handoff-prep.h> has #include <phys/handoff/ptr.h>
-    # <phys/handoff-prep/handoff-prep.h> has #include
-    # <phys/handoff/zircon-abi-spec.h>
+    # <phys/handoff-prep/handoff-prep.h> has #include <phys/handoff/handoff.h>.
     "//zircon/kernel/phys/handoff:headers",
 
     # <phys/handoff-prep/handoff-prep.h> has #include
-    # <phys/kernel-package/kernel-package.h>
+    # <phys/kernel-package/kernel-package.h>.
     "//zircon/kernel/phys/kernel-package:headers",
 
-    # <phys/handoff-prep/handoff-prep.h> has #include <fbl/alloc_checker.h>
-    # <phys/handoff-prep/handoff-prep.h> has #include
-    # <fbl/intrusive_single_list.h>
+    # <phys/handoff-prep/handoff-prep.h> has #include <fbl/alloc_checker.h>.
     "//zircon/system/ulib/fbl:headers",
   ]
 }
@@ -77,17 +65,20 @@ source_set("handoff-prep") {
   ]
   public_deps = [ ":headers" ]
   deps = [
+    "//sdk/lib/fit",
     "//sdk/lib/zbi-format",
     "//src/lib/elfldltl",
     "//src/lib/llvm-profdata",
+    "//src/lib/stdbind",
+    "//src/lib/symbolizer-markup:headers",
     "//src/lib/zbitl",
+    "//zircon/kernel/lib/arch",
     "//zircon/kernel/lib/boot-options",
     "//zircon/kernel/lib/code-patching",
     "//zircon/kernel/lib/crypto:crypto-entropy-src",
     "//zircon/kernel/lib/instrumentation",
     "//zircon/kernel/lib/ktl",
     "//zircon/kernel/lib/libc",
-    "//zircon/kernel/phys:boot-options",
     "//zircon/kernel/phys/address-space",
     "//zircon/kernel/phys/allocation",
     "//zircon/kernel/phys/elf",
@@ -98,6 +89,7 @@ source_set("handoff-prep") {
     "//zircon/system/ulib/explicit-memory",
     "//zircon/system/ulib/fbl",
     "//zircon/system/ulib/region-alloc:headers",
+    "//zircon/system/ulib/uart",
   ]
 }
 
@@ -121,9 +113,7 @@ source_set("handoff-entropy-test.cpp") {
     "//zircon/kernel/lib/libc",
     "//zircon/kernel/lib/unittest",
     "//zircon/kernel/phys/output",
-    "//zircon/kernel/phys/runtime",
     "//zircon/kernel/phys/test:phys-unittest",
-    "//zircon/kernel/phys/test:test-main",
     "//zircon/system/ulib/explicit-memory",
   ]
 }

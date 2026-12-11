@@ -6,7 +6,6 @@
 
 #include <lib/boot-options/boot-options.h>
 #include <lib/devicetree/matcher.h>
-#include <lib/fit/defer.h>
 
 #include <span>
 

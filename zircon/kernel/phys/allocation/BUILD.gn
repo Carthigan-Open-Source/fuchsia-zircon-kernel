@@ -5,7 +5,6 @@
 # https://opensource.org/licenses/MIT
 
 import("//build/cpp/library_headers.gni")
-import("//build/toolchain/toolchain_environment.gni")
 import("//build/zircon/zircon_cpu.gni")
 
 library_headers("headers") {
@@ -25,11 +24,11 @@ library_headers("headers") {
     "//zircon/kernel/phys/lib/memalloc:headers",
 
     # <phys/allocation/allocation.h> has #include <fbl/alloc_checker.h>.
+    # <phys/allocation/zbitl.h> has #include <fbl/alloc_checker.h>.
     "//zircon/system/ulib/fbl",
 
-    # <phys/allocation/allocation.h> and <phys/allocation/zbitl.h>
-    # have #include <lib/fit/result.h>.
-    "//zircon/system/ulib/zx",
+    # <phys/allocation/zbitl.h> has #include <lib/fit/result.h>.
+    "//sdk/lib/fit:headers",
 
     # <phys/allocation/zbitl.h> has #include
     # <lib/zbitl/storage-traits.h>.

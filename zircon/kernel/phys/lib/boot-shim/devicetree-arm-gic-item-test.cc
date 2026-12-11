@@ -7,10 +7,16 @@
 #include <lib/boot-shim/devicetree-boot-shim.h>
 #include <lib/boot-shim/devicetree.h>
 #include <lib/boot-shim/testing/devicetree-test-fixture.h>
+#include <lib/zbi-format/driver-config.h>
+#include <lib/zbi-format/zbi.h>
 #include <lib/zbitl/image.h>
 
 #include <array>
+#include <cstddef>
 #include <span>
+#include <vector>
+
+#include <zxtest/zxtest.h>
 
 namespace {
 

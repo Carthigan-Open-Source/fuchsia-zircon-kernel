@@ -4,6 +4,10 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
+#include <lib/memalloc/range.h>
+#include <zircon/assert.h>
+
+#include <fbl/alloc_checker.h>
 #include <phys/address-space/address-space.h>
 #include <phys/output/log.h>
 

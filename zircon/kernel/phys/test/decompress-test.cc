@@ -5,20 +5,22 @@
 // https://opensource.org/licenses/MIT
 
 #include <inttypes.h>
-#include <lib/fit/result.h>
 #include <lib/memalloc/range.h>
+#include <lib/zbi-format/zbi.h>
 #include <lib/zbitl/error-stdio.h>
+#include <lib/zbitl/item.h>
 #include <lib/zbitl/view.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <string.h>
-#include <zircon/assert.h>
 
-#include <ktl/byte.h>
-#include <ktl/span.h>
+#include <fbl/alloc_checker.h>
+#include <ktl/utility.h>
 #include <phys/address-space/address-space.h>
 #include <phys/allocation/allocation.h>
 #include <phys/allocation/zbitl.h>
 #include <phys/memory/init.h>
+#include <phys/runtime/symbolize.h>
 
 #include "test-main.h"
 

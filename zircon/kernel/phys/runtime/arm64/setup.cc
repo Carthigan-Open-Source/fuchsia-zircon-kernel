@@ -7,13 +7,12 @@
 #include <lib/arch/arm64/system.h>
 #include <lib/zbi-format/driver-config.h>
 #include <lib/zbi-format/zbi.h>
-#include <lib/zbitl/view.h>
-#include <stdio.h>
+#include <zircon/assert.h>
 
+#include <ktl/span.h>
 #include <phys/runtime/arm64/info.h>
 #include <phys/runtime/exception.h>
 #include <phys/runtime/main.h>
-#include <phys/runtime/stack.h>
 
 #include "psci.h"
 

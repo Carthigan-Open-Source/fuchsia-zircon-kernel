@@ -5,18 +5,20 @@
 // https://opensource.org/licenses/MIT
 
 #include <lib/fit/defer.h>
-#include <lib/stdcompat/source_location.h>
+#include <lib/memalloc/range.h>
 #include <lib/unittest/unittest.h>
 #include <lib/zbi-format/kernel.h>
 #include <lib/zbi-format/zbi.h>
 #include <lib/zbitl/items/kernel.h>
 #include <lib/zbitl/view.h>
+#include <stddef.h>
+#include <stdint.h>
 #include <stdio.h>
+#include <string.h>
 #include <zircon/assert.h>
 
-#include <cstdint>
-
 #include <fbl/algorithm.h>
+#include <fbl/alloc_checker.h>
 #include <ktl/iterator.h>
 #include <phys/address-space/address-space.h>
 #include <phys/allocation/allocation.h>

@@ -5,17 +5,19 @@
 // https://opensource.org/licenses/MIT
 
 #include <lib/memalloc/range.h>
+#include <stddef.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 #include <zircon/assert.h>
 
-#include <fbl/algorithm.h>
-#include <ktl/byte.h>
-#include <ktl/span.h>
+#include <fbl/alloc_checker.h>
+#include <ktl/utility.h>
 #include <phys/address-space/address-space.h>
 #include <phys/allocation/allocation.h>
 #include <phys/memory/init.h>
 #include <phys/memory/new.h>
+#include <phys/runtime/symbolize.h>
 
 #include "test-main.h"
 

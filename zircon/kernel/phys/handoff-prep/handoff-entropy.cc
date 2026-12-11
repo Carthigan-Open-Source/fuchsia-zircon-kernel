@@ -7,15 +7,13 @@
 #include "handoff-entropy.h"
 
 #include <ctype.h>
-#include <lib/zbi-format/zbi.h>
+#include <stddef.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <zircon/assert.h>
 
-#include <cstdint>
-
 #include <explicit-memory/bytes.h>
 #include <ktl/algorithm.h>
-#include <ktl/array.h>
 #include <ktl/optional.h>
 #include <ktl/string_view.h>
 #include <ktl/utility.h>

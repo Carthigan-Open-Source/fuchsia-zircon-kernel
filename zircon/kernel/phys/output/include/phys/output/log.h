@@ -7,7 +7,7 @@
 #ifndef ZIRCON_KERNEL_PHYS_OUTPUT_INCLUDE_PHYS_OUTPUT_LOG_H_
 #define ZIRCON_KERNEL_PHYS_OUTPUT_INCLUDE_PHYS_OUTPUT_LOG_H_
 
-#include <stdio.h>
+#include <stddef.h>
 
 #include <ktl/span.h>
 #include <ktl/string_view.h>

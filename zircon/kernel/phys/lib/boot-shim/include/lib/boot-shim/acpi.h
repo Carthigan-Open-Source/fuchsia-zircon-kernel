@@ -8,6 +8,8 @@
 #define ZIRCON_KERNEL_PHYS_LIB_BOOT_SHIM_INCLUDE_LIB_BOOT_SHIM_ACPI_H_
 
 #include <lib/zbi-format/driver-config.h>
+#include <lib/zbi-format/zbi.h>
+#include <stdint.h>
 #include <stdio.h>
 
 #include "item-base.h"

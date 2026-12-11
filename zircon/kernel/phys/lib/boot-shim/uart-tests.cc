@@ -9,10 +9,13 @@
 #include <lib/uart/ns8250.h>
 #include <lib/uart/null.h>
 #include <lib/zbi-format/driver-config.h>
+#include <lib/zbi-format/zbi.h>
 #include <lib/zbitl/image.h>
 #include <lib/zbitl/item.h>
 
 #include <array>
+#include <cstddef>
+#include <span>
 
 #include <zxtest/zxtest.h>
 

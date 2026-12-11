@@ -6,17 +6,21 @@
 
 #include "handoff-entropy.h"
 
+#include <lib/boot-options/boot-options.h>
+#include <lib/crypto/entropy_pool.h>
 #include <lib/unittest/unittest.h>
-#include <lib/zbi-format/zbi.h>
 #include <lib/zbitl/image.h>
+#include <lib/zbitl/item.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
 
 #include <ktl/array.h>
+#include <ktl/byte.h>
 #include <ktl/span.h>
 #include <ktl/utility.h>
-#include <phys/runtime/symbolize.h>
 
 #include "../test/phys-unittest.h"
-#include "../test/test-main.h"
 
 #include <ktl/enforce.h>
 

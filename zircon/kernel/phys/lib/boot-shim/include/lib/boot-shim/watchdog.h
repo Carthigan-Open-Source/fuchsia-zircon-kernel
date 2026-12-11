@@ -8,11 +8,15 @@
 #include <lib/devicetree/devicetree.h>
 #include <lib/zbi-format/driver-config.h>
 #include <lib/zx/time.h>
-#include <zircon/errors.h>
 
 #include <array>
+#include <concepts>
+#include <cstddef>
+#include <cstdint>
 #include <optional>
+#include <ranges>
 #include <string_view>
+#include <type_traits>
 
 #ifndef ZIRCON_KERNEL_PHYS_LIB_BOOT_SHIM_INCLUDE_LIB_BOOT_SHIM_WATCHDOG_H_
 #define ZIRCON_KERNEL_PHYS_LIB_BOOT_SHIM_INCLUDE_LIB_BOOT_SHIM_WATCHDOG_H_
@@ -86,24 +90,21 @@ struct QualcomMsmWatchdog {
     });
 
     return zbi_dcfg_generic32_watchdog_t{
-        .pet_action =
-            {
-                .addr = decoded_node->addr + kResetOffset,
-                .clr_mask = 0xffffffff,
-                .set_mask = 0x1,
-            },
-        .enable_action =
-            {
-                .addr = decoded_node->addr + kEnableOffset,
-                .clr_mask = 0xffffffff,
-                .set_mask = 0x1,
-            },
-        .disable_action =
-            {
-                .addr = decoded_node->addr + kEnableOffset,
-                .clr_mask = 0xffffffff,
-                .set_mask = 0x0,
-            },
+        .pet_action = {
+            .addr = decoded_node->addr + kResetOffset,
+            .clr_mask = 0xffffffff,
+            .set_mask = 0x1,
+        },
+        .enable_action = {
+            .addr = decoded_node->addr + kEnableOffset,
+            .clr_mask = 0xffffffff,
+            .set_mask = 0x1,
+        },
+        .disable_action = {
+            .addr = decoded_node->addr + kEnableOffset,
+            .clr_mask = 0xffffffff,
+            .set_mask = 0x0,
+        },
         .watchdog_period_nsec = zx::msec(decoded_node->pet_time_ms).to_nsecs(),
         .flags = 0,
     };

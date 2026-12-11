@@ -5,15 +5,25 @@
 // https://opensource.org/licenses/MIT
 
 #include <inttypes.h>
+#include <lib/code-patching/code-patching.h>
+#include <lib/fit/result.h>
+#include <lib/memalloc/range.h>
+#include <lib/zbi-format/zbi.h>
 #include <lib/zbitl/error-stdio.h>
 #include <lib/zbitl/view.h>
+#include <stddef.h>
+#include <stdint.h>
 #include <stdio.h>
+#include <zircon/assert.h>
 
 #include <fbl/no_destructor.h>
 #include <ktl/byte.h>
+#include <ktl/initializer_list.h>
 #include <ktl/span.h>
 #include <ktl/string_view.h>
+#include <ktl/utility.h>
 #include <phys/address-space/address-space.h>
+#include <phys/allocation/allocation.h>
 #include <phys/elf/image.h>
 #include <phys/kernel-package/kernel-package.h>
 #include <phys/memory/init.h>

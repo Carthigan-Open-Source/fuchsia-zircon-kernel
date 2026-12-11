@@ -10,6 +10,7 @@
 #include <lib/arch/ticks.h>
 
 #include <phys/runtime/early-boot.h>
+#include <phys/runtime/main.h>
 
 // In ZBI executables, PhysMain is defined to set up the console on stdout and
 // then hand off to ZbiMain.  So ZbiMain is the main entry point that a ZBI

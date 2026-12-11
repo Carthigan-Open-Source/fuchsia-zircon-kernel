@@ -7,6 +7,9 @@
 #include <lib/boot-shim/testing/test-helper.h>
 #include <lib/zbitl/image.h>
 #include <stdio.h>
+#include <stdlib.h>
+
+#include <algorithm>
 
 #include <zxtest/zxtest.h>
 

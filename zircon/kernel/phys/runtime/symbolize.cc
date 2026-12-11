@@ -12,10 +12,10 @@
 #include <stdint.h>
 #include <zircon/assert.h>
 
+#include <ktl/algorithm.h>
 #include <ktl/iterator.h>
 #include <ktl/span.h>
 #include <ktl/string_view.h>
-#include <ktl/utility.h>
 #include <phys/elf/image.h>
 #include <phys/runtime/exception.h>
 #include <phys/runtime/main.h>

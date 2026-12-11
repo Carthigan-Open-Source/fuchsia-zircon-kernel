@@ -21,9 +21,7 @@
 
 #ifndef __ASSEMBLER__
 
-#include <lib/arch/arm64/system.h>
 #include <stddef.h>
-#include <stdint.h>
 
 #include <phys/runtime/exception.h>
 #include <phys/runtime/stack.h>

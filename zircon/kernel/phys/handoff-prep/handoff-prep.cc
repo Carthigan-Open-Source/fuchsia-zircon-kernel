@@ -4,20 +4,23 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-#include "phys/handoff-prep/handoff-prep.h"
-
+#include <inttypes.h>
 #include <lib/boot-options/boot-options.h>
+#include <lib/boot-options/types.h>
+#include <lib/elfldltl/constants.h>
 #include <lib/instrumentation/debugdata.h>
 #include <lib/llvm-profdata/llvm-profdata.h>
-#include <lib/memalloc/pool-mem-config.h>
 #include <lib/memalloc/pool.h>
 #include <lib/memalloc/range.h>
-#include <lib/trivial-allocator/new.h>
+#include <lib/stdbind/optional.h>
 #include <lib/zbitl/error-stdio.h>
 #include <stdio.h>
-#include <string-file.h>
+#include <stdlib.h>
+#include <string.h>
 #include <zircon/assert.h>
+#include <zircon/types.h>
 
+#include <ktl/new.h>
 #include <ktl/tuple.h>
 #include <ktl/utility.h>
 #include <phys/address-space/address-space.h>

@@ -4,14 +4,19 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
+#include <inttypes.h>
 #include <lib/arch/arm64/feature.h>
+#include <lib/arch/arm64/smccc.h>
 #include <lib/arch/arm64/system.h>
+#include <lib/boot-options/arm64.h>
 #include <lib/boot-options/boot-options.h>
 #include <lib/code-patching/code-patches.h>
 #include <lib/zbi-format/driver-config.h>
 #include <lib/zbi-format/zbi.h>
 #include <stdio.h>
+#include <string.h>
 #include <zircon/assert.h>
+#include <zircon/compiler.h>
 
 #include <ktl/byte.h>
 #include <ktl/optional.h>

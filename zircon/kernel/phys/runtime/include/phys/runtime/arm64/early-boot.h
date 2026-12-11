@@ -8,9 +8,8 @@
 #define ZIRCON_KERNEL_PHYS_RUNTIME_INCLUDE_PHYS_RUNTIME_ARM64_EARLY_BOOT_H_
 
 #include <lib/arch/cache.h>
-
-#include <cstddef>
-#include <cstdint>
+#include <stddef.h>
+#include <stdint.h>
 
 // Synchronize a range of boot-time data between the data cache and main
 // memory. Intended to be read in early boot while the data cache is off (i.e.,

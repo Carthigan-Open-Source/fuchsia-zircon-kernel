@@ -7,6 +7,8 @@
 #include <lib/boot-shim/boot-shim.h>
 #include <zircon/assert.h>
 
+#include <algorithm>
+#include <cstdint>
 #include <optional>
 
 namespace boot_shim {

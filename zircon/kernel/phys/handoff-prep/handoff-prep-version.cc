@@ -9,11 +9,12 @@
 #include <stdio.h>
 #include <zircon/assert.h>
 
-#include <ktl/ref.h>
 #include <ktl/string_view.h>
 #include <phys/handoff-prep/handoff-prep.h>
 #include <phys/handoff/boot-constants.h>
+#include <phys/output/log.h>
 #include <phys/output/stdout.h>
+#include <phys/runtime/main.h>
 #include <phys/runtime/symbolize.h>
 
 #include <ktl/enforce.h>

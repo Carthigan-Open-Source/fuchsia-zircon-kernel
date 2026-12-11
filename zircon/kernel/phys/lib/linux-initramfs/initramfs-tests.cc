@@ -6,6 +6,14 @@
 
 #include <lib/linux-initramfs/initramfs.h>
 
+#include <cstddef>
+#include <ranges>
+#include <span>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 

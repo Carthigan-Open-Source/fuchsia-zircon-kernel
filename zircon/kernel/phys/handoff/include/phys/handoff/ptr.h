@@ -7,19 +7,19 @@
 #ifndef ZIRCON_KERNEL_PHYS_HANDOFF_INCLUDE_PHYS_HANDOFF_PTR_H_
 #define ZIRCON_KERNEL_PHYS_HANDOFF_INCLUDE_PHYS_HANDOFF_PTR_H_
 
-// Note: we refrain from using the ktl namespace as <phys/handoff/handoff.h> is
-// expected to be compiled in the userboot toolchain.
-
 #include <assert.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <zircon/assert.h>
 
-#include <concepts>
-#include <span>
-#include <string_view>
-#include <type_traits>
-#include <utility>
+#include <compare>
+
+#include <ktl/byte.h>
+#include <ktl/concepts.h>
+#include <ktl/span.h>
+#include <ktl/string_view.h>
+#include <ktl/type_traits.h>
+#include <ktl/utility.h>
 
 struct PhysHandoff;
 extern PhysHandoff* gPhysHandoff;
@@ -80,10 +80,10 @@ struct PhysHandoffKernelImageLifetime {};
 struct PhysHandoffPhysicalLifetime {};
 
 template <typename Lifetime>
-concept PhysHandoffPtrLifetime = std::same_as<Lifetime, PhysHandoffTemporaryLifetime> ||
-                                 std::same_as<Lifetime, PhysHandoffPermanentLifetime> ||
-                                 std::same_as<Lifetime, PhysHandoffKernelImageLifetime> ||
-                                 std::same_as<Lifetime, PhysHandoffPhysicalLifetime>;
+concept PhysHandoffPtrLifetime = ktl::same_as<Lifetime, PhysHandoffTemporaryLifetime> ||
+                                 ktl::same_as<Lifetime, PhysHandoffPermanentLifetime> ||
+                                 ktl::same_as<Lifetime, PhysHandoffKernelImageLifetime> ||
+                                 ktl::same_as<Lifetime, PhysHandoffPhysicalLifetime>;
 
 // Forward declaration; see below.
 template <typename T, PhysHandoffPtrLifetime Lifetime>
@@ -91,16 +91,16 @@ class PhysHandoffSpan;
 
 template <typename T, PhysHandoffPtrLifetime Lifetime>
 consteval bool PhysHandoffPtrValidType() {
-  if constexpr (std::same_as<Lifetime, PhysHandoffTemporaryLifetime> ||
-                std::same_as<Lifetime, PhysHandoffPermanentLifetime>) {
+  if constexpr (ktl::same_as<Lifetime, PhysHandoffTemporaryLifetime> ||
+                ktl::same_as<Lifetime, PhysHandoffPermanentLifetime>) {
     // Handoff "heap" pointers are always pointers to const.
-    return std::is_const_v<T>;
-  } else if constexpr (std::same_as<Lifetime, PhysHandoffKernelImageLifetime>) {
+    return ktl::is_const_v<T>;
+  } else if constexpr (ktl::same_as<Lifetime, PhysHandoffKernelImageLifetime>) {
     return true;
   } else {
     // Physical pointers are never const: the virtual mappings are always
     // writable, so they can be dereferenced freely in phys as in the kernel proper.
-    return !std::is_const_v<T>;
+    return !ktl::is_const_v<T>;
   }
 }
 
@@ -122,11 +122,11 @@ class PhysHandoffPtr {
   using value_type = T;
 
   static constexpr bool kCanDeref =
-      kPhysHandoffPtrCanDeref || std::same_as<Lifetime, PhysHandoffPhysicalLifetime>;
+      kPhysHandoffPtrCanDeref || ktl::same_as<Lifetime, PhysHandoffPhysicalLifetime>;
 
   // Default-constructible, movable but not copyable (use .get() instead).
   constexpr PhysHandoffPtr() = default;
-  constexpr PhysHandoffPtr(PhysHandoffPtr&& other) noexcept : ptr_(std::exchange(other.ptr_, {})) {}
+  constexpr PhysHandoffPtr(PhysHandoffPtr&& other) noexcept : ptr_(ktl::exchange(other.ptr_, {})) {}
 
   constexpr PhysHandoffPtr(const PhysHandoffPtr&)
     requires(kCanDeref)  // It's copyable when kCanDeref, move-only otherwise.
@@ -135,11 +135,11 @@ class PhysHandoffPtr {
   // In the kernel proper, pointers that are definitely into the image itself
   // can be initialized as constinit.
   consteval explicit PhysHandoffPtr(T& ref)
-    requires(kCanDeref && std::same_as<Lifetime, PhysHandoffKernelImageLifetime>)
+    requires(kCanDeref && ktl::same_as<Lifetime, PhysHandoffKernelImageLifetime>)
       : ptr_{&ref} {}
 
   constexpr PhysHandoffPtr& operator=(PhysHandoffPtr&& other) noexcept {
-    ptr_ = std::exchange(other.ptr_, {});
+    ptr_ = ktl::exchange(other.ptr_, {});
     return *this;
   }
 
@@ -154,7 +154,7 @@ class PhysHandoffPtr {
   constexpr value_type* get() const
     requires(kCanDeref)
   {
-    if constexpr (std::same_as<Lifetime, PhysHandoffTemporaryLifetime>) {
+    if constexpr (ktl::same_as<Lifetime, PhysHandoffTemporaryLifetime>) {
       ZX_ASSERT_MSG(gPhysHandoff, "Pointer no longer valid; phys hand-off has already ended!");
     }
     return ptr_;
@@ -166,7 +166,7 @@ class PhysHandoffPtr {
   [[nodiscard]] value_type* release()
     requires(kCanDeref)
   {
-    return std::exchange(ptr_, {});
+    return ktl::exchange(ptr_, {});
   }
 
   value_type& operator*() const
@@ -188,7 +188,7 @@ class PhysHandoffPtr {
   }
 
   template <typename Other>  // as if reinterpret_cast<Other*>(get())
-    requires(std::is_const_v<Other> == std::is_const_v<T>)
+    requires(ktl::is_const_v<Other> == ktl::is_const_v<T>)
   PhysHandoffPtr<Other, Lifetime> Reinterpret() const {
     using OtherPtr = PhysHandoffPtr<Other, Lifetime>;
     OtherPtr other;
@@ -197,7 +197,7 @@ class PhysHandoffPtr {
   }
 
   template <typename Other>
-    requires std::same_as<std::remove_const_t<Other>, std::remove_const_t<T>>
+    requires ktl::same_as<ktl::remove_const_t<Other>, ktl::remove_const_t<T>>
   PhysHandoffPtr<Other, Lifetime> ConstCast() const {
     using OtherPtr = PhysHandoffPtr<Other, Lifetime>;
     OtherPtr other;
@@ -215,8 +215,8 @@ class PhysHandoffPtr {
   value_type* ptr_ = nullptr;
 };
 
-// PhysHandoffSpan<T> is to std::span<T> as PhysHandoffPtr<T> is to T*.  It has
-// get() and release() methods that return std::span<T>.
+// PhysHandoffSpan<T> is to ktl::span<T> as PhysHandoffPtr<T> is to T*.  It has
+// get() and release() methods that return ktl::span<T>.
 template <typename T, PhysHandoffPtrLifetime Lifetime>
 class PhysHandoffSpan {
  public:
@@ -227,7 +227,7 @@ class PhysHandoffSpan {
   constexpr PhysHandoffSpan(const PhysHandoffSpan&) = default;
   constexpr PhysHandoffSpan(PhysHandoffSpan&&) noexcept = default;
 
-  constexpr PhysHandoffSpan(Ptr ptr, size_t size) : ptr_(std::move(ptr)), size_(size) {}
+  constexpr PhysHandoffSpan(Ptr ptr, size_t size) : ptr_(ktl::move(ptr)), size_(size) {}
 
   constexpr PhysHandoffSpan& operator=(const PhysHandoffSpan&) noexcept = default;
   constexpr PhysHandoffSpan& operator=(PhysHandoffSpan&&) noexcept = default;
@@ -246,16 +246,16 @@ class PhysHandoffSpan {
     return ptr_.get();
   }
 
-  constexpr std::span<value_type> get() const
+  constexpr ktl::span<value_type> get() const
     requires(Ptr::kCanDeref)
   {
     return force_get();
   }
 
   // This is allowed for debugging purposes in physboot.
-  constexpr std::span<value_type> force_get() const { return {ptr_.force_get(), size_}; }
+  constexpr ktl::span<value_type> force_get() const { return {ptr_.force_get(), size_}; }
 
-  [[nodiscard]] constexpr std::span<value_type> release()
+  [[nodiscard]] constexpr ktl::span<value_type> release()
     requires(Ptr::kCanDeref)
   {
     return {ptr_.release(), size_};
@@ -279,7 +279,7 @@ class PhysHandoffSpan {
 };
 
 // PhysHandoffString is stored just the same as PhysHandoffSpan<const char>,
-// but its get() and release() methods yield std::string_view.
+// but its get() and release() methods yield ktl::string_view.
 template <PhysHandoffPtrLifetime Lifetime>
 class PhysHandoffString : public PhysHandoffSpan<const char, Lifetime> {
  public:
@@ -301,16 +301,16 @@ class PhysHandoffString : public PhysHandoffSpan<const char, Lifetime> {
     return result;
   }
 
-  constexpr std::string_view get() const
+  constexpr ktl::string_view get() const
     requires(Base::Ptr::kCanDeref)
   {
     return {data(), Base::size()};
   }
 
-  [[nodiscard]] constexpr std::string_view release()
+  [[nodiscard]] constexpr ktl::string_view release()
     requires(Base::Ptr::kCanDeref)
   {
-    std::span str = Base::release();
+    ktl::span str = Base::release();
     return {str.data(), str.size()};
   }
 };
@@ -359,7 +359,7 @@ class MappedMmioRange {
   // Sort only by paddr.
   constexpr auto operator<=>(const MappedMmioRange& other) const { return paddr_ <=> other.paddr_; }
 
-  constexpr volatile std::byte* data() const { return span_.data(); }
+  constexpr volatile ktl::byte* data() const { return span_.data(); }
 
   constexpr size_t size() const { return span_.size(); }
 
@@ -367,7 +367,7 @@ class MappedMmioRange {
 
   constexpr bool empty() const { return span_.empty(); }
 
-  constexpr std::span<volatile std::byte> get() const { return span_.get(); }
+  constexpr ktl::span<volatile ktl::byte> get() const { return span_.get(); }
 
   constexpr uint64_t paddr() const { return paddr_; }
 
@@ -388,7 +388,7 @@ class MappedMmioRange {
  private:
   friend class HandoffPrep;
 
-  PhysHandoffPhysicalSpan<volatile std::byte> span_;
+  PhysHandoffPhysicalSpan<volatile ktl::byte> span_;
   uint64_t paddr_ = 0;
 };
 

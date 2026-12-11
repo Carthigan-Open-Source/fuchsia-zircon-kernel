@@ -5,9 +5,9 @@
 // https://opensource.org/licenses/MIT
 
 #include <lib/elfldltl/diagnostics.h>
+#include <lib/elfldltl/self.h>
 #include <lib/elfldltl/static-pie.h>
 
-#include <phys/runtime/main.h>
 #include <phys/runtime/self.h>
 
 // This is called from start.S just before PhysMain, once the stack and

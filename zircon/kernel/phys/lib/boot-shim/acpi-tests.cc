@@ -4,10 +4,20 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
+#include <lib/acpi_lite.h>
 #include <lib/acpi_lite/testing/test_data.h>
+#include <lib/acpi_lite/testing/test_util.h>
 #include <lib/boot-shim/acpi.h>
 #include <lib/boot-shim/boot-shim.h>
 #include <lib/boot-shim/testing/test-helper.h>
+#include <lib/zbi-format/driver-config.h>
+#include <lib/zbi-format/zbi.h>
+#include <lib/zbitl/storage-traits.h>
+
+#include <cstddef>
+#include <cstdint>
+#include <type_traits>
+#include <variant>
 
 #include <zxtest/zxtest.h>
 

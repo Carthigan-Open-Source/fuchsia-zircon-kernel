@@ -4,6 +4,8 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
+#include <string.h>
+
 #include <phys/address-space/address-space.h>
 #include <phys/allocation/allocation.h>
 

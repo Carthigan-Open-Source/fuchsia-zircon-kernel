@@ -8,6 +8,7 @@
 #define ZIRCON_KERNEL_PHYS_RUNTIME_INCLUDE_PHYS_RUNTIME_ARM64_INFO_H_
 
 #include <lib/arch/arm64/smccc.h>
+#include <stdint.h>
 
 // Note this uses std instead of ktl because it has to be used by the
 // generator program.

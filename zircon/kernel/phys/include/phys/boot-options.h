@@ -7,9 +7,7 @@
 #ifndef ZIRCON_KERNEL_PHYS_INCLUDE_PHYS_BOOT_OPTIONS_H_
 #define ZIRCON_KERNEL_PHYS_INCLUDE_PHYS_BOOT_OPTIONS_H_
 
-#include <ktl/byte.h>
 #include <ktl/optional.h>
-#include <ktl/span.h>
 #include <ktl/string_view.h>
 #include <phys/runtime/early-boot.h>
 

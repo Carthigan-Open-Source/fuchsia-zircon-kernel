@@ -8,6 +8,8 @@
 #define ZIRCON_KERNEL_PHYS_OUTPUT_INCLUDE_PHYS_OUTPUT_UART_H_
 
 #include <lib/uart/all.h>
+#include <lib/uart/sync.h>
+#include <lib/uart/uart.h>
 
 using UartDriver = uart::all::KernelDriver<uart::BasicIoProvider, uart::UnsynchronizedPolicy,
                                            uart::NullIrqProvider>;

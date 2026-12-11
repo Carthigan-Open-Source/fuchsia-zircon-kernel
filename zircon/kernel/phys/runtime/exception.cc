@@ -4,8 +4,6 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-#include <stdio.h>
-
 #include <ktl/utility.h>
 #include <phys/runtime/exception.h>
 #include <phys/runtime/main.h>

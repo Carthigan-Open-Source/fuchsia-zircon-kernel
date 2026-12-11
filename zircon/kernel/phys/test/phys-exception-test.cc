@@ -4,16 +4,14 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
+#include <inttypes.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <zircon/assert.h>
 
 #include <phys/runtime/exception.h>
 #include <phys/runtime/stack.h>
 #include <phys/runtime/symbolize.h>
-
-#ifdef __aarch64__
-#include <lib/arch/arm64/system.h>
-#endif
 
 #include "test-main.h"
 

@@ -2,15 +2,18 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-#include <lib/memalloc/pool.h>
 #include <lib/memalloc/range.h>
 #include <lib/memalloc/testing/range.h>
 #include <zircon/assert.h>
 
+#include <algorithm>
 #include <array>
 #include <bit>
 #include <cstddef>
+#include <cstdint>
 #include <limits>
+#include <optional>
+#include <span>
 #include <vector>
 
 #include <fuzzer/FuzzedDataProvider.h>

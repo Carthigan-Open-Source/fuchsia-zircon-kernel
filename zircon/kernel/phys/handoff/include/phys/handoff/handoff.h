@@ -9,9 +9,6 @@
 
 #ifndef __ASSEMBLER__
 
-// Note: we refrain from using the ktl namespace as <phys/handoff/handoff.h> is
-// expected to be compiled in the userboot toolchain.
-
 #include <inttypes.h>
 #include <lib/arch/ticks.h>
 #include <lib/crypto/entropy_pool.h>
@@ -21,18 +18,18 @@
 #include <lib/uart/all.h>
 #include <lib/zbi-format/board.h>
 #include <lib/zbi-format/cpu.h>
-#include <lib/zbi-format/memory.h>
-#include <lib/zbi-format/reboot.h>
-#include <lib/zbi-format/zbi.h>
 #include <stddef.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <zircon/assert.h>
 #include <zircon/types.h>
 
-#include <array>
-#include <string_view>
-#include <type_traits>
+#include <compare>
 
+#include <ktl/array.h>
+#include <ktl/byte.h>
+#include <ktl/string_view.h>
+#include <ktl/type_traits.h>
 #include <phys/handoff/ptr.h>
 
 #if defined(__aarch64__)
@@ -86,11 +83,11 @@ class PhysBootTimes {
 
 // A base class for VM object descriptions.
 struct PhysVmObject {
-  using Name = std::array<char, ZX_MAX_NAME_LEN>;
+  using Name = ktl::array<char, ZX_MAX_NAME_LEN>;
 
   constexpr auto operator<=>(const PhysVmObject& other) const = default;
 
-  constexpr void set_name(std::string_view new_name) {
+  constexpr void set_name(ktl::string_view new_name) {
     ZX_DEBUG_ASSERT(new_name.size() < name.size());
     name = {};
     new_name.substr(0, new_name.find('\0')).copy(name.data(), name.size() - 1);
@@ -99,7 +96,7 @@ struct PhysVmObject {
   // Must contain a NUL with every byte after the first NUL zeroed (borrowed by Rust NameArray).
   Name name{};
 };
-static_assert(std::is_default_constructible_v<PhysVmObject>);
+static_assert(ktl::is_default_constructible_v<PhysVmObject>);
 
 // VMOs to publish as is.
 struct PhysVmo : public PhysVmObject {
@@ -118,7 +115,7 @@ struct PhysVmo : public PhysVmObject {
   }
 
   void Log(const char* prefix) const {
-    std::string_view vmo_name{name.data(), name.size()};
+    ktl::string_view vmo_name{name.data(), name.size()};
     vmo_name = vmo_name.substr(0, vmo_name.find('\0'));
     printf("%s: | [0x%016" PRIx64 ", 0x%016" PRIx64 ") | VMO  | %-*.*s|\n",  //
            prefix, addr, addr + stream_size, static_cast<int>(name.size() - 3),
@@ -129,7 +126,7 @@ struct PhysVmo : public PhysVmObject {
   uintptr_t addr = 0;
   size_t stream_size = 0;
 };
-static_assert(std::is_default_constructible_v<PhysVmo>);
+static_assert(ktl::is_default_constructible_v<PhysVmo>);
 
 // Describes a virtual mapping present at the time of hand-off, the virtual
 // address range of which should be reserved during VM initialization.
@@ -173,7 +170,7 @@ struct PhysMapping : public PhysVmObject {
     constexpr Permissions& set_executable(bool value = true) { return SetBit(kExecutable, value); }
 
     // This returns a NUL-terminated string, always 3 chars long before the NUL.
-    constexpr std::array<char, 4> desc() const {
+    constexpr ktl::array<char, 4> desc() const {
       return {
           readable() ? 'r' : '-',
           writable() ? 'w' : '-',
@@ -197,7 +194,7 @@ struct PhysMapping : public PhysVmObject {
 
   constexpr PhysMapping() = default;
 
-  constexpr PhysMapping(std::string_view name, Type type, uintptr_t vaddr, size_t size,
+  constexpr PhysMapping(ktl::string_view name, Type type, uintptr_t vaddr, size_t size,
                         uintptr_t paddr, Permissions perms, bool kasan_shadow = true)
       : type(type),
         vaddr(vaddr),
@@ -234,7 +231,7 @@ struct PhysMapping : public PhysVmObject {
   // once there is first-class kASan support in physboot.
   bool kasan_shadow = true;
 };
-static_assert(std::is_default_constructible_v<PhysMapping>);
+static_assert(ktl::is_default_constructible_v<PhysMapping>);
 
 // The virtual address range intended to be occupied only by an associated,
 // logical grouping of mappings, to be realized as a proper VMAR during VM
@@ -263,7 +260,7 @@ struct PhysVmar : public PhysVmObject {
   size_t size = 0;
   PhysHandoffTemporarySpan<const PhysMapping> mappings;
 };
-static_assert(std::is_default_constructible_v<PhysVmar>);
+static_assert(ktl::is_default_constructible_v<PhysVmar>);
 
 // This combines a PhysVmo containing an ELF image with information on how to
 // perform ELF loading for it.  The PhysVmar is repurposed to describe a VMAR
@@ -333,7 +330,7 @@ struct PhysHandoff {
   const uint64_t magic = kMagic;
 
   PhysBootTimes times;
-  static_assert(std::is_default_constructible_v<PhysBootTimes>);
+  static_assert(ktl::is_default_constructible_v<PhysBootTimes>);
 
   // DT_INIT_ARRAY functions to be called.  This points inside the kernel's
   // load image at its virtual address, not into allocated handoff memory.
@@ -379,7 +376,7 @@ struct PhysHandoff {
 
   // Architecture-specific content.
   ArchPhysHandoff arch_handoff;
-  static_assert(std::is_default_constructible_v<ArchPhysHandoff>);
+  static_assert(ktl::is_default_constructible_v<ArchPhysHandoff>);
 
   // A normalized accounting of RAM (and peripheral ranges). It consists of
   // ranges that are maximally contiguous and in sorted order, and features
@@ -394,7 +391,7 @@ struct PhysHandoff {
 
   // The mapped region described by a ZBI_TYPE_NVRAM payload, if not empty():
   // a physical memory region that will persist across warm boots.
-  PhysHandoffPhysicalSpan<std::byte> nvram;
+  PhysHandoffPhysicalSpan<ktl::byte> nvram;
 
   // ZBI_TYPE_PLATFORM_ID payload.
   stdbind::optional<zbi_platform_id_t> platform_id;
@@ -409,7 +406,7 @@ struct PhysHandoff {
 
   // ZBI_TYPE_EFI_MEMORY_ATTRIBUTES_TABLE payload.
   // EFI memory attributes table.
-  PhysHandoffTemporarySpan<const std::byte> efi_memory_attributes;
+  PhysHandoffTemporarySpan<const ktl::byte> efi_memory_attributes;
 
   // ZBI_TYPE_EFI_SYSTEM_TABLE payload.
   // Physical address of the EFI system table.
@@ -431,7 +428,7 @@ struct PhysHandoff {
   // The kernel's virtual heap, if any. Otherwise, the heap is managed directly out of the physmap.
   PhysHandoffTemporaryPtr<const PhysVmar> heap_vmar;
 };
-static_assert(std::is_default_constructible_v<PhysHandoff>);
+static_assert(ktl::is_default_constructible_v<PhysHandoff>);
 
 #endif  // __ASSEMBLER__
 

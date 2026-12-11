@@ -7,10 +7,10 @@
 #ifndef ZIRCON_KERNEL_PHYS_TEST_DEBUGDATA_PROPAGATION_DEBUGDATA_INFO_H_
 #define ZIRCON_KERNEL_PHYS_TEST_DEBUGDATA_PROPAGATION_DEBUGDATA_INFO_H_
 
-#include <lib/zbi-format/zbi.h>
 #include <lib/zbitl/item.h>
 
 #include <array>
+#include <cstdint>
 #include <string_view>
 
 struct Debugdata {

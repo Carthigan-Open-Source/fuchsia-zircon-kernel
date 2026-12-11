@@ -8,6 +8,7 @@
 
 #include <lib/arch/arm64/smccc.h>
 #include <lib/arch/arm64/system.h>
+#include <lib/boot-options/arm64.h>
 #include <lib/boot-options/boot-options.h>
 #include <lib/zbi-format/driver-config.h>
 #include <stdint.h>

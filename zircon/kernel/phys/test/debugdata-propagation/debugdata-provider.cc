@@ -8,12 +8,12 @@
 #include <lib/zbi-format/internal/debugdata.h>
 #include <lib/zbi-format/zbi.h>
 #include <lib/zbitl/item.h>
-#include <lib/zbitl/items/debugdata.h>
 #include <stdio.h>
+#include <string.h>
 #include <turducken.h>
 #include <zircon/assert.h>
+#include <zircon/compiler.h>
 
-#include <ktl/array.h>
 #include <ktl/string_view.h>
 
 #include "debugdata-info.h"

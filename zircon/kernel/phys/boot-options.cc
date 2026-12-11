@@ -9,13 +9,13 @@
 #include <lib/boot-options/boot-options.h>
 #include <lib/boot-options/word-view.h>
 #include <lib/uart/all.h>
-#include <lib/uart/sync.h>
 #include <lib/zbi-format/zbi.h>
-#include <lib/zbitl/view.h>
+#include <string.h>
 
 #include <explicit-memory/bytes.h>
 #include <ktl/algorithm.h>
 #include <ktl/optional.h>
+#include <ktl/span.h>
 #include <ktl/string_view.h>
 #include <ktl/utility.h>
 

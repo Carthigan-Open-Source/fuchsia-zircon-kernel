@@ -5,7 +5,6 @@
 // https://opensource.org/licenses/MIT
 
 #include <inttypes.h>
-#include <lib/zbi-format/zbi.h>
 #include <stddef.h>
 #include <stdio.h>
 #include <zircon/assert.h>

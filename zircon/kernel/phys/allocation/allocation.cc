@@ -8,10 +8,10 @@
 
 #include <lib/fit/result.h>
 #include <lib/memalloc/pool.h>
+#include <string.h>
 #include <zircon/assert.h>
 
 #include <ktl/byte.h>
-#include <ktl/string_view.h>
 #include <ktl/utility.h>
 
 #include <ktl/enforce.h>

@@ -8,6 +8,7 @@
 #include <lib/boot-shim/devicetree.h>
 
 #include <cinttypes>
+#include <iterator>
 #include <new>
 
 namespace boot_shim {

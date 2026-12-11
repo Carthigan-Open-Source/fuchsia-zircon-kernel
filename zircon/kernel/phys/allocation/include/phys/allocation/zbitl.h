@@ -9,8 +9,16 @@
 
 #include <lib/fit/result.h>
 #include <lib/zbitl/storage-traits.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
+#include <zircon/assert.h>
 
+#include <fbl/alloc_checker.h>
+#include <ktl/byte.h>
+#include <ktl/span.h>
 #include <ktl/string_view.h>
+#include <ktl/utility.h>
 
 #include "allocation.h"
 
@@ -26,7 +34,7 @@ struct zbitl::StorageTraits<Allocation> {
   using error_type = SpanTraits::error_type;
   using payload_type = SpanTraits::payload_type;
 
-  static std::string_view error_string(error_type error) { return "out of memory"; }
+  static ktl::string_view error_string(error_type error) { return "out of memory"; }
 
   static fit::result<error_type, uint32_t> Capacity(const Storage& storage) {
     return fit::ok(static_cast<uint32_t>(storage.size_bytes()));
@@ -76,7 +84,7 @@ struct zbitl::StorageTraits<Allocation> {
       ZX_DEBUG_ASSERT(initial_zero_size <= size);
       memset(new_storage.get(), 0, initial_zero_size);
     }
-    return fit::ok(std::move(new_storage));
+    return fit::ok(ktl::move(new_storage));
   }
 };
 

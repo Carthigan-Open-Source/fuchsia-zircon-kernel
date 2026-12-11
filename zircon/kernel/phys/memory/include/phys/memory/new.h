@@ -7,10 +7,10 @@
 #ifndef ZIRCON_KERNEL_PHYS_MEMORY_INCLUDE_PHYS_MEMORY_NEW_H_
 #define ZIRCON_KERNEL_PHYS_MEMORY_INCLUDE_PHYS_MEMORY_NEW_H_
 
+#include <lib/memalloc/range.h>
 #include <lib/trivial-allocator/basic-leaky-allocator.h>
 #include <lib/trivial-allocator/new.h>
 #include <lib/trivial-allocator/page-allocator.h>
-#include <zircon/assert.h>
 
 #include <ktl/type_traits.h>
 #include <phys/address-space/address-space.h>

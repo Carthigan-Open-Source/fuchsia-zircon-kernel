@@ -6,18 +6,18 @@
 
 #include <inttypes.h>
 #include <lib/acpi_lite.h>
-#include <lib/boot-shim/acpi.h>
-#include <lib/memalloc/pool.h>
+#include <lib/acpi_lite/debug_port.h>
 #include <lib/memalloc/range.h>
+#include <lib/zbi-format/driver-config.h>
 #include <lib/zx/result.h>
 #include <stdio.h>
-#include <zircon/assert.h>
 #include <zircon/errors.h>
+#include <zircon/types.h>
 
 #include <fbl/no_destructor.h>
 #include <ktl/array.h>
-#include <ktl/iterator.h>
-#include <ktl/limits.h>
+#include <ktl/byte.h>
+#include <ktl/optional.h>
 #include <ktl/ranges.h>
 #include <ktl/span.h>
 #include <ktl/string_view.h>
@@ -27,7 +27,6 @@
 #include <phys/output/stdout.h>
 #include <phys/runtime/main.h>
 #include <phys/runtime/self.h>
-#include <pretty/sizes.h>
 
 #include <ktl/enforce.h>
 

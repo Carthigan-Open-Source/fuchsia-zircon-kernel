@@ -8,7 +8,7 @@
 #include <lib/zbi-format/memory.h>
 #include <lib/zbi-format/zbi.h>
 #include <lib/zbitl/error-stdio.h>
-#include <lib/zbitl/view.h>
+#include <stdint.h>
 #include <zircon/assert.h>
 
 #include <ktl/optional.h>

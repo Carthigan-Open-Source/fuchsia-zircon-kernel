@@ -7,6 +7,8 @@
 #include "lib/boot-shim/reboot-reason.h"
 
 #include <array>
+#include <cstddef>
+#include <string_view>
 
 namespace boot_shim {
 namespace {

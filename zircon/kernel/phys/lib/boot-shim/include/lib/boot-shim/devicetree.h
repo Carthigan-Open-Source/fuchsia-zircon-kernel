@@ -7,7 +7,9 @@
 #ifndef ZIRCON_KERNEL_PHYS_LIB_BOOT_SHIM_INCLUDE_LIB_BOOT_SHIM_DEVICETREE_H_
 #define ZIRCON_KERNEL_PHYS_LIB_BOOT_SHIM_INCLUDE_LIB_BOOT_SHIM_DEVICETREE_H_
 
+#include <inttypes.h>
 #include <lib/arch/arm64/system.h>
+#include <lib/boot-shim/boot-shim.h>
 #include <lib/boot-shim/devicetree-boot-shim.h>
 #include <lib/boot-shim/item-base.h>
 #include <lib/boot-shim/tty.h>
@@ -18,29 +20,32 @@
 #include <lib/fit/result.h>
 #include <lib/memalloc/range.h>
 #include <lib/uart/all.h>
+#include <lib/uart/uart.h>
 #include <lib/zbi-format/cpu.h>
 #include <lib/zbi-format/driver-config.h>
 #include <lib/zbi-format/memory.h>
 #include <lib/zbi-format/zbi.h>
-#include <lib/zbitl/item.h>
 #include <lib/zbitl/storage-traits.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <zircon/assert.h>
-#include <zircon/errors.h>
+#include <zircon/compiler.h>
 
 #include <algorithm>
 #include <array>
 #include <concepts>
-#include <cstdint>
+#include <cstddef>
 #include <new>
 #include <optional>
 #include <source_location>
 #include <span>
 #include <string_view>
 #include <type_traits>
+#include <utility>
 
+#include <fbl/alloc_checker.h>
+#include <fbl/intrusive_container_utils.h>
 #include <fbl/intrusive_hash_table.h>
 #include <fbl/intrusive_single_list.h>
 #include <fbl/type_info.h>

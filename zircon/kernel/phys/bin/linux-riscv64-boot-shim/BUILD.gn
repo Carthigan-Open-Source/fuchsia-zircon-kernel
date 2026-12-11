@@ -4,8 +4,6 @@
 # license that can be found in the LICENSE file or at
 # https://opensource.org/licenses/MIT
 
-import("//build/images/args.gni")
-import("//build/toolchain/toolchain_environment.gni")
 import("//zircon/kernel/phys/shim_executable.gni")
 
 shim_executable("linux-riscv64-boot-shim") {
@@ -18,14 +16,9 @@ source_set("linux-riscv64-boot-shim.cpp") {
   visibility = [ ":*" ]
   sources = [ "main.cc" ]
   deps = [
-    "//zircon/kernel/lib/boot-options",
-    "//zircon/kernel/lib/libc",
-    "//zircon/kernel/phys/address-space",
-    "//zircon/kernel/phys/allocation",
-    "//zircon/kernel/phys/boot-zbi",
+    "//zircon/kernel/lib/ktl",
     "//zircon/kernel/phys/lib/boot-shim",
     "//zircon/kernel/phys/linuxboot-runtime",
-    "//zircon/kernel/phys/output",
     "//zircon/kernel/phys/runtime",
   ]
 }

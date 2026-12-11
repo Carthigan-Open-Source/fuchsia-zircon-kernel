@@ -47,29 +47,31 @@ library_headers("headers") {
   }
 
   public_deps = [
-    # <phys/runtime/arm64/early-boot.h> has #include <lib/arch/cache.h>
-    # <phys/runtime/arm64/info.h> has #include <lib/arch/arm64/smccc.h>
-    # <phys/runtime/main.h> has #include <lib/arch/ticks.h>
-    # <phys/runtime/riscv64/info.h> has #include <lib/arch/riscv64/feature.h>
-    # <phys/runtime/stack.h> has #include <lib/arch/backtrace.h>
-    # <phys/runtime/symbolize.h> has #include <lib/arch/backtrace.h>
+    # <phys/runtime/arm64/early-boot.h> has #include <lib/arch/cache.h>.
+    # <phys/runtime/arm64/info.h> has #include <lib/arch/arm64/smccc.h>.
+    # <phys/runtime/arm64/smccc.h> has #include <lib/arch/arm64/smccc.h>.
+    # <phys/runtime/main.h> has #include <lib/arch/ticks.h>.
+    # <phys/runtime/riscv64/info.h> has #include <lib/arch/riscv64/feature.h>.
+    # <phys/runtime/stack.h> has #include <lib/arch/backtrace.h>.
+    # <phys/runtime/symbolize.h> has #include <lib/arch/backtrace.h>.
     "//zircon/kernel/lib/arch:headers",
 
-    # <phys/runtime/early-boot.h> has #include <lib/zbitl/view.h>
+    # <phys/runtime/early-boot.h> has #include <lib/fit/result.h>.
+    "//sdk/lib/fit",
+
+    # <phys/runtime/early-boot.h> has #include <lib/zbi-format/zbi.h>.
+    "//sdk/lib/zbi-format",
+
+    # <phys/runtime/early-boot.h> has #include <lib/zbitl/view.h>.
     "//src/lib/zbitl:headers",
 
-    # <phys/runtime/symbolize.h> has #include <lib/symbolizer-markup/writer.h>
+    # <phys/runtime/symbolize.h> has #include <lib/symbolizer-markup/writer.h>.
     "//src/lib/symbolizer-markup:headers",
   ]
 
   if (is_kernel) {
     public_deps += [
-      # <phys/runtime/early-boot.h> has #include <ktl/*.h>
-      # <phys/runtime/stack.h> has #include <ktl/*.h>
-      # <phys/runtime/symbolize.h> has #include <ktl/*.h>
       "//zircon/kernel/lib/ktl:headers",
-
-      # <phys/runtime/symbolize.h> has #include <stdio.h>
       "//zircon/kernel/lib/libc:headers",
     ]
   }
@@ -93,14 +95,11 @@ if (toolchain_environment == "kernel.phys") {
     ]
 
     deps = [
-      "//sdk/lib/zbi-format",
       "//src/lib/elfldltl",
-      "//src/lib/zbitl",
       "//zircon/kernel/lib/arch",
       "//zircon/kernel/lib/boot-options",
       "//zircon/kernel/lib/ktl",
       "//zircon/kernel/lib/libc",
-      "//zircon/kernel/phys:boot-options",
       "//zircon/kernel/phys/address-space:headers",
       "//zircon/kernel/phys/elf",
       "//zircon/kernel/phys/output",
@@ -119,6 +118,8 @@ if (toolchain_environment == "kernel.phys") {
       ]
       deps += [
         ":arm64-info-asm",
+        "//sdk/lib/zbi-format",
+        "//src/lib/zbitl",
         "//zircon/system/ulib/zircon-internal",
       ]
     } else if (zircon_cpu == "riscv64") {
@@ -128,7 +129,11 @@ if (toolchain_environment == "kernel.phys") {
         "riscv64/riscv64.h",
         "riscv64/setup.cc",
       ]
-      deps += [ ":riscv64-info-asm" ]
+      deps += [
+        ":riscv64-info-asm",
+        "//sdk/lib/zbi-format",
+        "//src/lib/zbitl",
+      ]
     } else if (zircon_cpu == "x86") {
       sources += [ "x86/gdt.cc" ]
       deps += [ "//sdk/lib/fit" ]

@@ -9,6 +9,7 @@
 #include <lib/linux-boot-config/linux-boot-config.h>
 
 #include <array>
+#include <string_view>
 #include <utility>
 #include <vector>
 

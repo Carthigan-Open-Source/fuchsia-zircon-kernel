@@ -6,6 +6,7 @@
 
 #include "phys/runtime/self.h"
 
+#include <lib/elfldltl/constants.h>
 #include <lib/elfldltl/self.h>
 
 #include <fbl/no_destructor.h>

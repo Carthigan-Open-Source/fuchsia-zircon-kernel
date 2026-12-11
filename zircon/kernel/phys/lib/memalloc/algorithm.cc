@@ -8,10 +8,13 @@
 
 #include <lib/fit/result.h>
 #include <lib/memalloc/range.h>
+#include <lib/zbi-format/memory.h>
 #include <zircon/assert.h>
 
 #include <algorithm>
 #include <array>
+#include <cstdint>
+#include <initializer_list>
 #include <limits>
 #include <optional>
 

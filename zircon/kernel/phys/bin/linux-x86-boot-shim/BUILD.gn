@@ -4,12 +4,10 @@
 # license that can be found in the LICENSE file or at
 # https://opensource.org/licenses/MIT
 
-import("//build/images/args.gni")
 import("//build/test.gni")
 import("//build/toolchain/toolchain_environment.gni")
 import("//zircon/kernel/phys/qemu.gni")
 import("//zircon/kernel/phys/shim_executable.gni")
-import("//zircon/kernel/phys/zbi-runtime/zbi_executable.gni")
 
 # The legacy shims can be booted directly by QEMU and other things.
 legacy_shims = [
@@ -26,21 +24,25 @@ if (toolchain_environment == "kernel.phys") {
     public = [ "legacy-boot-shim.h" ]
     sources = [ "legacy-boot-shim.cc" ]
     public_deps = [
-      ":stdout",
-      "//src/lib/zbitl",
-      "//zircon/kernel/lib/arch",
-      "//zircon/kernel/lib/boot-options",
       "//zircon/kernel/lib/ktl",
       "//zircon/kernel/lib/libc",
+
+      # legacy-boot-shim.h has #include <lib/zbi-format/zbi.h>.
+      "//sdk/lib/zbi-format",
+
+      # legacy-boot-shim.h has #include <lib/boot-shim/boot-shim.h>.
+      "//zircon/kernel/phys/lib/boot-shim",
+
+      # legacy-boot-shim.h has #include <lib/memalloc/pool.h>.
+      "//zircon/kernel/phys/lib/memalloc",
+
+      # legacy-boot-shim.h has #include
+      # <phys/linuxboot-runtime/x86/legacy-boot.h>.
+      "//zircon/kernel/phys/linuxboot-runtime",
+    ]
+    deps = [
       "//zircon/kernel/phys/address-space",
       "//zircon/kernel/phys/boot-zbi",
-      "//zircon/kernel/phys/elf",
-      "//zircon/kernel/phys/lib/boot-shim",
-      "//zircon/kernel/phys/linuxboot-runtime",
-      "//zircon/kernel/phys/memory:headers",
-      "//zircon/kernel/phys/output",
-      "//zircon/kernel/phys/runtime",
-      "//zircon/system/ulib/hwreg",
     ]
     friend = [ ":legacy-boot-shim-tests" ]
   }
@@ -48,6 +50,12 @@ if (toolchain_environment == "kernel.phys") {
   source_set("stdout") {
     sources = [ "stdout.cc" ]
     public = [ "stdout.h" ]
+    public_deps = [
+      "//zircon/kernel/lib/ktl",
+
+      # stdout.h has #include <lib/uart/all.h>.
+      "//zircon/system/ulib/uart",
+    ]
     deps = [
       "//zircon/kernel/lib/boot-options",
       "//zircon/kernel/phys:boot-options",
@@ -71,7 +79,22 @@ if (toolchain_environment == "kernel.phys") {
           sources = [ "main.cc" ]
           deps = [
             ":legacy-boot-shim",
+            ":stdout",
+            "//sdk/lib/fit",
+            "//sdk/lib/zbi-format",
+            "//zircon/kernel/lib/ktl",
+            "//zircon/kernel/lib/libc",
+            "//zircon/kernel/phys/address-space",
+            "//zircon/kernel/phys/allocation",
+            "//zircon/kernel/phys/boot-zbi",
+            "//zircon/kernel/phys/elf",
+            "//zircon/kernel/phys/lib/boot-shim",
+            "//zircon/kernel/phys/lib/memalloc",
             "//zircon/kernel/phys/linuxboot-runtime",
+            "//zircon/kernel/phys/memory:headers",
+            "//zircon/kernel/phys/output",
+            "//zircon/kernel/phys/runtime",
+            "//zircon/system/ulib/uart",
           ]
         }
       }
@@ -93,9 +116,13 @@ test("legacy-boot-shim-tests") {
   defines = [ "UART_ALL_DRIVERS=1" ]
   sources = [ "legacy-boot-shim-tests.cc" ]
   deps = [
+    "//sdk/lib/zbi-format",
+    "//src/lib/zbitl",
     "//zircon/kernel/phys/lib/boot-shim",
     "//zircon/kernel/phys/lib/boot-shim:boot-shim-test",
+    "//zircon/kernel/phys/lib/memalloc",
     "//zircon/kernel/phys/linuxboot-runtime:headers.x86",
+    "//zircon/system/ulib/uart",
     "//zircon/system/ulib/zxtest",
   ]
 }

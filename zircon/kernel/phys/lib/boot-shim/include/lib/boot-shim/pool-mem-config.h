@@ -7,6 +7,10 @@
 #ifndef ZIRCON_KERNEL_PHYS_LIB_BOOT_SHIM_INCLUDE_LIB_BOOT_SHIM_POOL_MEM_CONFIG_H_
 #define ZIRCON_KERNEL_PHYS_LIB_BOOT_SHIM_INCLUDE_LIB_BOOT_SHIM_POOL_MEM_CONFIG_H_
 
+#include <lib/fit/result.h>
+
+#include <cstddef>
+
 #include "item-base.h"
 
 // Forward declaration for <lib/memalloc/pool.h>.

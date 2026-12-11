@@ -5,8 +5,10 @@
 // https://opensource.org/licenses/MIT
 
 #include <lib/boot-shim/devicetree-boot-shim.h>
+#include <zircon/assert.h>
 
 #include <phys/linuxboot-runtime/devicetree.h>
+#include <phys/runtime/main.h>
 
 #include <ktl/enforce.h>
 

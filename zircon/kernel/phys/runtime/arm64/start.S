@@ -6,6 +6,7 @@
 
 #include <lib/arch/arm64/exception-asm.h>
 #include <lib/arch/arm64/feature-asm.h>
+#include <lib/arch/arm64/system-asm.h>
 #include <lib/arch/cache.h>
 #include <lib/arch/asm.h>
 #include <lib/arch/ticks.h>

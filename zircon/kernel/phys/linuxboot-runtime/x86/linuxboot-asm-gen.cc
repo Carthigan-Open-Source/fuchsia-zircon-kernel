@@ -4,6 +4,7 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
+#include <lib/zircon-internal/e820.h>
 #include <stddef.h>
 
 #include <hwreg/asm.h>

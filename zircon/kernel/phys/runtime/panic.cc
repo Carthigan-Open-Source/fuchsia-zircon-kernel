@@ -5,6 +5,7 @@
 // https://opensource.org/licenses/MIT
 
 #include <stdarg.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <zircon/assert.h>
 
@@ -12,9 +13,9 @@
 
 #include <ktl/optional.h>
 #include <ktl/utility.h>
+#include <phys/output/log.h>
 #include <phys/output/stdout.h>
 #include <phys/runtime/main.h>
-#include <phys/runtime/stack.h>
 #include <phys/runtime/symbolize.h>
 
 // kernel.phys always compiles with LK_DEBUGLEVEL=2 and assert_level_2 so
@@ -71,7 +72,7 @@ extern "C" void CppPreparePanic() {
   gPhysStdout.set_verbosity(true);
   if (ktl::optional<Log> log = gPhysStdout.TakeLog()) {
     // Release without freeing back to the allocation pool during a panic.
-    std::ignore = ktl::move(*log).TakeBuffer().release();
+    ktl::ignore = ktl::move(*log).TakeBuffer().release();
   }
 }
 

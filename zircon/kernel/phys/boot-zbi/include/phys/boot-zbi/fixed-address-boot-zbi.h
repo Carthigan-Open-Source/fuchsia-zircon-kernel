@@ -7,7 +7,9 @@
 #ifndef ZIRCON_KERNEL_PHYS_BOOT_ZBI_INCLUDE_PHYS_BOOT_ZBI_FIXED_ADDRESS_BOOT_ZBI_H_
 #define ZIRCON_KERNEL_PHYS_BOOT_ZBI_INCLUDE_PHYS_BOOT_ZBI_FIXED_ADDRESS_BOOT_ZBI_H_
 
-#include <zircon/assert.h>
+#include <lib/fit/result.h>
+#include <stddef.h>
+#include <stdint.h>
 
 #include <ktl/optional.h>
 

@@ -9,6 +9,8 @@
 #include <lib/boot-options/boot-options.h>
 #include <lib/memalloc/pool.h>
 #include <lib/memalloc/range.h>
+#include <stddef.h>
+#include <stdint.h>
 #include <zircon/assert.h>
 
 #include <ktl/algorithm.h>

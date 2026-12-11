@@ -10,15 +10,19 @@
 #include <lib/fit/function.h>
 #include <lib/fit/result.h>
 #include <lib/memalloc/range.h>
-#include <lib/zbi-format/zbi.h>
 #include <stdio.h>
 #include <zircon/assert.h>
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
+#include <iterator>
+#include <limits>
 #include <optional>
 #include <span>
+#include <utility>
 
+#include <fbl/intrusive_container_utils.h>
 #include <fbl/intrusive_double_list.h>
 
 namespace memalloc {

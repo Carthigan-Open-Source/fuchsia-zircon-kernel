@@ -6,16 +6,20 @@
 
 #include <inttypes.h>
 #include <lib/code-patching/code-patches.h>
-#include <lib/fit/function.h>
+#include <lib/code-patching/code-patching.h>
+#include <lib/elfldltl/constants.h>
+#include <lib/fit/result.h>
+#include <lib/memalloc/range.h>
+#include <lib/zbi-format/zbi.h>
 #include <lib/zbitl/error-stdio.h>
 #include <lib/zbitl/view.h>
+#include <stddef.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <zircon/assert.h>
 
 #include <arch/code-patches/case-id.h>
-#include <arch/kernel_aspace.h>
-#include <ktl/array.h>
 #include <ktl/byte.h>
 #include <ktl/initializer_list.h>
 #include <ktl/span.h>
@@ -23,7 +27,6 @@
 #include <ktl/utility.h>
 #include <phys/address-space/address-space.h>
 #include <phys/allocation/allocation.h>
-#include <phys/boot-zbi/boot-zbi.h>
 #include <phys/elf/image.h>
 #include <phys/handoff-prep/handoff-prep.h>
 #include <phys/handoff/handoff.h>

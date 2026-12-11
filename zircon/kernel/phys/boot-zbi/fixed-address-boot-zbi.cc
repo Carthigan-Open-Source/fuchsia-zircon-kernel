@@ -6,16 +6,20 @@
 
 #include "phys/boot-zbi/fixed-address-boot-zbi.h"
 
-#include <lib/memalloc/pool.h>
+#include <inttypes.h>
+#include <lib/memalloc/range.h>
+#include <lib/zbitl/items/kernel.h>
+#include <stddef.h>
+#include <stdint.h>
 #include <stdio.h>
+#include <string.h>
 #include <zircon/assert.h>
-
-#include <cstddef>
-#include <cstdint>
-#include <cstring>
 
 #include <fbl/algorithm.h>
 #include <ktl/byte.h>
+#include <ktl/span.h>
+#include <ktl/string_view.h>
+#include <phys/allocation/allocation.h>
 
 #include <ktl/enforce.h>
 

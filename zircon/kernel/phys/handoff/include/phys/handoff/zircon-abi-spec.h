@@ -7,7 +7,6 @@
 #ifndef ZIRCON_KERNEL_PHYS_HANDOFF_INCLUDE_PHYS_HANDOFF_ZIRCON_ABI_SPEC_H_
 #define ZIRCON_KERNEL_PHYS_HANDOFF_INCLUDE_PHYS_HANDOFF_ZIRCON_ABI_SPEC_H_
 
-#include <lib/arch/asm.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <zircon/assert.h>

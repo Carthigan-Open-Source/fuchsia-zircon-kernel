@@ -11,24 +11,30 @@
 #include <lib/memalloc/range.h>
 #include <lib/zbi-format/zbi.h>
 #include <lib/zbitl/error-stdio.h>
+#include <lib/zbitl/item.h>
+#include <lib/zbitl/view.h>
+#include <stddef.h>
+#include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <zircon/assert.h>
+#include <zircon/compiler.h>
 
-#include <cstdint>
-
+#include <fbl/alloc_checker.h>
 #include <ktl/algorithm.h>
+#include <ktl/iterator.h>
 #include <ktl/optional.h>
 #include <ktl/span.h>
 #include <ktl/string_view.h>
+#include <ktl/utility.h>
 #include <phys/address-space/address-space.h>
 #include <phys/allocation/zbitl.h>
+#include <phys/boot-zbi/boot-zbi.h>
 #include <phys/boot-zbi/fixed-address-boot-zbi.h>
 #include <phys/memory/init.h>
 #include <phys/runtime/symbolize.h>
 
-#include "ktl/iterator.h"
 #include "test-main.h"
-#include "zircon/compiler.h"
 
 #include <ktl/enforce.h>
 

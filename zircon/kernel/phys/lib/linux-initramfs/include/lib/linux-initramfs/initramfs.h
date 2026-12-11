@@ -8,6 +8,8 @@
 #define ZIRCON_KERNEL_PHYS_LIB_LINUX_INITRAMFS_INCLUDE_LIB_LINUX_INITRAMFS_INITRAMFS_H_
 
 #include <cassert>
+#include <compare>
+#include <concepts>
 #include <cstddef>
 #include <iterator>
 #include <ranges>

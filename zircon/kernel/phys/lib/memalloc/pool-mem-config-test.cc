@@ -6,8 +6,16 @@
 
 #include <lib/memalloc/pool-mem-config.h>
 #include <lib/memalloc/pool.h>
+#include <lib/memalloc/range.h>
+#include <lib/zbi-format/memory.h>
 
+#include <array>
+#include <cstddef>
+#include <cstdint>
 #include <forward_list>
+#include <iterator>
+#include <memory>
+#include <span>
 
 #include <gtest/gtest.h>
 

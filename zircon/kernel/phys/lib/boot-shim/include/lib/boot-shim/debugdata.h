@@ -7,6 +7,9 @@
 #ifndef ZIRCON_KERNEL_PHYS_LIB_BOOT_SHIM_INCLUDE_LIB_BOOT_SHIM_DEBUGDATA_H_
 #define ZIRCON_KERNEL_PHYS_LIB_BOOT_SHIM_INCLUDE_LIB_BOOT_SHIM_DEBUGDATA_H_
 
+#include <lib/fit/result.h>
+
+#include <cstddef>
 #include <string_view>
 
 #include "item-base.h"

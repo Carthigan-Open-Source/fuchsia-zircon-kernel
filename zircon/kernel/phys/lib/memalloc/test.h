@@ -9,8 +9,9 @@
 
 #include <lib/memalloc/pool.h>
 #include <lib/memalloc/range.h>
-#include <stdio.h>
 
+#include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <span>
 #include <vector>

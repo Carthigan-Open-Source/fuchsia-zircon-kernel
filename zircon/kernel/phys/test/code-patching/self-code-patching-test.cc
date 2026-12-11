@@ -7,17 +7,25 @@
 #include <inttypes.h>
 #include <lib/code-patching/code-patching.h>
 #include <lib/memalloc/range.h>
+#include <lib/zbi-format/zbi.h>
 #include <lib/zbitl/error-stdio.h>
+#include <lib/zbitl/item.h>
 #include <lib/zbitl/items/bootfs.h>
 #include <lib/zbitl/view.h>
+#include <stddef.h>
+#include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
+#include <zircon/assert.h>
 
 #include <fbl/alloc_checker.h>
 #include <ktl/byte.h>
+#include <ktl/initializer_list.h>
 #include <ktl/span.h>
 #include <ktl/string_view.h>
 #include <ktl/utility.h>
 #include <phys/address-space/address-space.h>
+#include <phys/allocation/allocation.h>
 #include <phys/allocation/zbitl.h>
 #include <phys/memory/init.h>
 #include <phys/runtime/self.h>

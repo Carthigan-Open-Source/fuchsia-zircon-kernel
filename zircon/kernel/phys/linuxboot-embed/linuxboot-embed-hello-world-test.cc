@@ -4,12 +4,17 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
 #include <zircon/compiler.h>
 
 #include <ktl/algorithm.h>
 #include <ktl/span.h>
 #include <ktl/string_view.h>
 #include <phys/linuxboot-embed/linuxboot-embed.h>
+#include <phys/runtime/early-boot.h>
+#include <phys/runtime/symbolize.h>
 #include <pretty/hexdump.h>
 
 #include "test-main.h"

@@ -17,23 +17,25 @@ library_headers("headers") {
   public_configs = [ "//zircon/kernel/lib/page:configuration" ]
 
   public_deps = [
-    "../runtime:headers",
     "//zircon/kernel/lib/ktl:headers",
     "//zircon/kernel/lib/libc:headers",
 
-    # <phys/address-space/address-space.h> has #include <lib/fit/function.h>
+    # <phys/address-space/riscv64.h> has #include <phys/runtime/main.h>.
+    "../runtime:headers",
+
+    # <phys/address-space/address-space.h> has #include <lib/fit/function.h>.
     "//sdk/lib/fit:headers",
 
-    # <phys/address-space/address-space.h> has #include <lib/memalloc/range.h>
+    # <phys/address-space/address-space.h> has #include <lib/memalloc/range.h>.
     "//zircon/kernel/phys/lib/memalloc:range.headers",
 
     # <phys/address-space/address-space.h> has #include
-    # <lib/arch/paging-traits.h> <phys/address-space/${zircon_cpu}.h> has
-    # #include <lib/arch/${zircon_cpu}/paging-traits.h>
+    # <lib/arch/paging-traits.h>. <phys/address-space/${zircon_cpu}.h> has
+    # #include <lib/arch/${zircon_cpu}/paging-traits.h>.
     "//zircon/kernel/lib/arch:headers",
 
-    # <phys/address-space/address-space.h> has #include <hwreg/array.h>
-    # <phys/address-space/x86.h> has #include <hwreg/x86msr.h>
+    # <phys/address-space/address-space.h> has #include <hwreg/array.h>.
+    # <phys/address-space/x86.h> has #include <hwreg/x86msr.h>.
     "//zircon/system/ulib/hwreg:headers",
   ]
 }
@@ -52,7 +54,6 @@ if (toolchain_environment == "kernel.phys") {
 
     deps = [
       "../allocation",
-      "//sdk/lib/fit",
       "//zircon/kernel/lib/arch",
       "//zircon/kernel/phys/lib/memalloc",
     ]

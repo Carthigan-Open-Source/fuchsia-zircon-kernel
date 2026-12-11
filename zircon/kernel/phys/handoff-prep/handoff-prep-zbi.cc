@@ -5,25 +5,19 @@
 // https://opensource.org/licenses/MIT
 
 #include <lib/boot-options/boot-options.h>
-#include <lib/memalloc/range.h>
 #include <lib/zbi-format/board.h>
-#include <lib/zbi-format/driver-config.h>
 #include <lib/zbi-format/reboot.h>
 #include <lib/zbi-format/zbi.h>
 #include <lib/zbitl/items/cpu-topology.h>
 #include <lib/zbitl/view.h>
 #include <stdio.h>
+#include <string.h>
 #include <zircon/assert.h>
 
-#include <efi/types.h>
-#include <fbl/algorithm.h>
 #include <ktl/algorithm.h>
 #include <ktl/byte.h>
-#include <ktl/iterator.h>
-#include <ktl/limits.h>
 #include <ktl/span.h>
 #include <phys/address-space/address-space.h>
-#include <phys/allocation/allocation.h>
 #include <phys/handoff-prep/handoff-prep.h>
 #include <phys/handoff/boot-constants.h>
 #include <phys/handoff/handoff.h>

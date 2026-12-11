@@ -4,17 +4,20 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
+#include <lib/memalloc/range.h>
+#include <lib/zbi-format/zbi.h>
 #include <lib/zbitl/error-stdio.h>
 #include <lib/zbitl/view.h>
+#include <stdint.h>
 #include <stdio.h>
+#include <zircon/assert.h>
 
-#include <cstdint>
-
-#include <ktl/array.h>
 #include <ktl/byte.h>
 #include <ktl/span.h>
 #include <ktl/string_view.h>
+#include <ktl/utility.h>
 #include <phys/address-space/address-space.h>
+#include <phys/allocation/allocation.h>
 #include <phys/elf/image.h>
 #include <phys/kernel-package/kernel-package.h>
 #include <phys/memory/init.h>

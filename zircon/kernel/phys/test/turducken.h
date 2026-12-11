@@ -27,8 +27,7 @@
 #include <lib/arch/ticks.h>
 #include <lib/zbi-format/zbi.h>
 #include <lib/zbitl/image.h>
-
-#include <cstdint>
+#include <stdint.h>
 
 #include <ktl/byte.h>
 #include <ktl/optional.h>

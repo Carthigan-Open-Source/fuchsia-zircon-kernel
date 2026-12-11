@@ -8,7 +8,10 @@
 #define ZIRCON_KERNEL_PHYS_LIB_BOOT_SHIM_INCLUDE_LIB_BOOT_SHIM_REBOOT_REASON_H_
 
 #include <lib/zbi-format/reboot.h>
+#include <lib/zbi-format/zbi.h>
 #include <stdio.h>
+
+#include <concepts>
 
 #include "boot-properties.h"
 #include "item-base.h"

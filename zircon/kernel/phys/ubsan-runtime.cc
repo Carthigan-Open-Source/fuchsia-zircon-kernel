@@ -5,6 +5,7 @@
 // https://opensource.org/licenses/MIT
 
 #include <lib/boot-options/boot-options.h>
+#include <lib/boot-options/types.h>
 #include <lib/ubsan-custom/handlers.h>
 #include <stdio.h>
 #include <zircon/assert.h>

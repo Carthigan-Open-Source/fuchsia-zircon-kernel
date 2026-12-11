@@ -6,13 +6,17 @@
 
 #include <boot-config-contents.h>
 #include <lib/fit/defer.h>
+#include <lib/zbi-format/zbi.h>
+#include <lib/zbitl/view.h>
+#include <stdio.h>
 #include <string.h>
 
-#include <cstdio>
+#include <ktl/byte.h>
+#include <ktl/span.h>
+#include <phys/runtime/main.h>
+#include <phys/runtime/symbolize.h>
 
 #include "../test-main.h"
-#include "lib/zbi-format/zbi.h"
-#include "phys/runtime/main.h"
 
 #include <ktl/enforce.h>
 

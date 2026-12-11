@@ -9,11 +9,14 @@
 
 #include <lib/elfldltl/note.h>
 #include <lib/fit/function.h>
+#include <lib/fit/result.h>
+#include <lib/linux-boot-config/linux-boot-config.h>
 #include <lib/zbi-format/zbi.h>
 #include <stdio.h>
 
 #include <array>
 #include <concepts>
+#include <cstddef>
 #include <optional>
 #include <span>
 #include <string_view>

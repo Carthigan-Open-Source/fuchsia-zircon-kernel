@@ -4,24 +4,12 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-#include <lib/boot-shim/debugdata.h>
 #include <lib/devicetree/devicetree.h>
 #include <lib/devicetree/matcher.h>
-#include <lib/fit/result.h>
-#include <lib/memalloc/range.h>
-#include <lib/uart/all.h>
 #include <lib/zbi-format/driver-config.h>
-#include <lib/zbi-format/memory.h>
-#include <lib/zbi-format/zbi.h>
 #include <stdint.h>
-#include <stdio.h>
-#include <string.h>
 #include <zircon/assert.h>
 
-#include <array>
-#include <cstdint>
-#include <optional>
-#include <string_view>
 #include <type_traits>
 
 #include "lib/boot-shim/devicetree.h"

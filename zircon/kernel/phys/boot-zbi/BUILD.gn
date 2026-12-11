@@ -17,15 +17,20 @@ library_headers("headers") {
     "//zircon/kernel/lib/ktl:headers",
     "//zircon/kernel/lib/libc:headers",
 
-    # <phys/boot-zbi/boot-zbi.h> has #include <lib/fit/result.h>
+    # <phys/boot-zbi/boot-zbi.h> has #include <lib/fit/result.h>.
+    # <phys/boot-zbi/fixed-address-boot-zbi.h> has #include <lib/fit/result.h>.
     "//sdk/lib/fit:headers",
 
-    # <phys/boot-zbi/boot-zbi.h> has #include <lib/zbitl/image.h>
-    # <phys/boot-zbi/boot-zbi.h> has #include <lib/zbitl/items/kernel.h>
-    # <phys/boot-zbi/boot-zbi.h> has #include <lib/zbitl/view.h>
+    # <phys/boot-zbi/boot-zbi.h> has #include <lib/zbi-format/kernel.h>.
+    "//sdk/lib/zbi-format",
+
+    # <phys/boot-zbi/boot-zbi.h> has #include <lib/zbitl/image.h>.
+    # <phys/boot-zbi/boot-zbi.h> has #include <lib/zbitl/items/kernel.h>.
+    # <phys/boot-zbi/boot-zbi.h> has #include <lib/zbitl/storage-traits.h>.
+    # <phys/boot-zbi/boot-zbi.h> has #include <lib/zbitl/view.h>.
     "//src/lib/zbitl:headers",
 
-    # <phys/boot-zbi/boot-zbi.h> has #include <phys/allocation/allocation.h>
+    # <phys/boot-zbi/boot-zbi.h> has #include <phys/allocation/allocation.h>.
     "//zircon/kernel/phys/allocation:headers",
   ]
 }
@@ -39,16 +44,18 @@ source_set("boot-zbi") {
   ]
   deps = [
     "../allocation",
-    "//sdk/lib/fit",
     "//sdk/lib/zbi-format",
     "//src/lib/zbitl",
-    "//zircon/kernel/lib/arch",
     "//zircon/kernel/lib/ktl",
     "//zircon/kernel/lib/libc",
     "//zircon/kernel/phys/lib/memalloc:headers",
     "//zircon/system/ulib/fbl",
     "//zircon/system/ulib/pretty",
   ]
+
+  if (zircon_cpu == "arm64") {
+    deps += [ "//zircon/kernel/lib/arch" ]
+  }
 
   if (zircon_cpu == "riscv64") {
     deps += [ "../runtime:headers" ]

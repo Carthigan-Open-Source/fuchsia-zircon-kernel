@@ -4,15 +4,31 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-#include <lib/boot-shim/devicetree-boot-shim.h>
 #include <lib/boot-shim/devicetree.h>
 #include <lib/boot-shim/testing/devicetree-test-fixture.h>
+#include <lib/devicetree/devicetree.h>
+#include <lib/devicetree/matcher.h>
 #include <lib/fit/defer.h>
 #include <lib/uart/amlogic.h>
+#include <lib/uart/dw8250.h>
 #include <lib/uart/ns8250.h>
+#include <lib/uart/null.h>
+#include <lib/uart/pl011.h>
+#include <lib/uart/uart.h>
 #include <lib/zbi-format/driver-config.h>
-#include <lib/zbitl/image.h>
 
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <memory>
+#include <optional>
+#include <string_view>
+#include <type_traits>
+#include <utility>
+#include <variant>
+#include <vector>
+
+#include <fbl/type_info.h>
 #include <zxtest/zxtest.h>
 
 namespace {
@@ -196,13 +212,12 @@ TEST_F(ChosenNodeMatcherTest, Chosen) {
                          .ramdisk_end = 0x58000000,
                          .cmdline = "-foo=bar -bar=baz",
                          .uart_config_name = uart::pl011::Driver::kConfigName,
-                         .uart_config =
-                             {
-                                 .mmio_phys = 0x9000000,
-                                 .irq = 33,
-                                 .flags = ZBI_KERNEL_DRIVER_IRQ_FLAGS_LEVEL_TRIGGERED |
-                                          ZBI_KERNEL_DRIVER_IRQ_FLAGS_POLARITY_HIGH,
-                             },
+                         .uart_config = {
+                             .mmio_phys = 0x9000000,
+                             .irq = 33,
+                             .flags = ZBI_KERNEL_DRIVER_IRQ_FLAGS_LEVEL_TRIGGERED |
+                                      ZBI_KERNEL_DRIVER_IRQ_FLAGS_POLARITY_HIGH,
+                         },
                          .uart_absolute_path = "/some-interrupt-controller/pl011uart@9000000",
                      });
 }
@@ -213,23 +228,21 @@ TEST_F(ChosenNodeMatcherTest, ChosenWithConsole) {
 
   ASSERT_TRUE(devicetree::Match(fdt, chosen_matcher));
 
-  CheckChosenMatcher(chosen_matcher,
-                     {
-                         .ramdisk_start = 0x48000000,
-                         .ramdisk_end = 0x58000000,
-                         .cmdline = "-foo=bar -bar=baz console=ttyS003",
-                         .uart_config_name = uart::pl011::Driver::kConfigName,
-                         .uart_config =
-                             {
-                                 .mmio_phys = 0x9003000,
-                                 .irq = 36,
-                                 .flags = ZBI_KERNEL_DRIVER_IRQ_FLAGS_LEVEL_TRIGGERED |
-                                          ZBI_KERNEL_DRIVER_IRQ_FLAGS_POLARITY_HIGH,
-                             },
-                         // no stdout-path is set in the chosen node, console should be
-                         // used as a fallback.
-                         .uart_absolute_path = "",
-                     });
+  CheckChosenMatcher(chosen_matcher, {
+                                         .ramdisk_start = 0x48000000,
+                                         .ramdisk_end = 0x58000000,
+                                         .cmdline = "-foo=bar -bar=baz console=ttyS003",
+                                         .uart_config_name = uart::pl011::Driver::kConfigName,
+                                         .uart_config = {
+                                             .mmio_phys = 0x9003000,
+                                             .irq = 36,
+                                             .flags = ZBI_KERNEL_DRIVER_IRQ_FLAGS_LEVEL_TRIGGERED |
+                                                      ZBI_KERNEL_DRIVER_IRQ_FLAGS_POLARITY_HIGH,
+                                         },
+                                         // no stdout-path is set in the chosen node, console should
+                                         // be used as a fallback.
+                                         .uart_absolute_path = "",
+                                     });
 }
 
 TEST_F(ChosenNodeMatcherTest, ChosenWithConsoleAndVendor) {
@@ -238,23 +251,21 @@ TEST_F(ChosenNodeMatcherTest, ChosenWithConsoleAndVendor) {
 
   ASSERT_TRUE(devicetree::Match(fdt, chosen_matcher));
 
-  CheckChosenMatcher(chosen_matcher,
-                     {
-                         .ramdisk_start = 0x48000000,
-                         .ramdisk_end = 0x58000000,
-                         .cmdline = "-foo=bar -bar=baz console=ttyAML002",
-                         .uart_config_name = uart::amlogic::Driver::kConfigName,
-                         .uart_config =
-                             {
-                                 .mmio_phys = 0x9003000,
-                                 .irq = 36,
-                                 .flags = ZBI_KERNEL_DRIVER_IRQ_FLAGS_LEVEL_TRIGGERED |
-                                          ZBI_KERNEL_DRIVER_IRQ_FLAGS_POLARITY_HIGH,
-                             },
-                         // no stdout-path is set in the chosen node, console should be
-                         // used as a fallback.
-                         .uart_absolute_path = "",
-                     });
+  CheckChosenMatcher(chosen_matcher, {
+                                         .ramdisk_start = 0x48000000,
+                                         .ramdisk_end = 0x58000000,
+                                         .cmdline = "-foo=bar -bar=baz console=ttyAML002",
+                                         .uart_config_name = uart::amlogic::Driver::kConfigName,
+                                         .uart_config = {
+                                             .mmio_phys = 0x9003000,
+                                             .irq = 36,
+                                             .flags = ZBI_KERNEL_DRIVER_IRQ_FLAGS_LEVEL_TRIGGERED |
+                                                      ZBI_KERNEL_DRIVER_IRQ_FLAGS_POLARITY_HIGH,
+                                         },
+                                         // no stdout-path is set in the chosen node, console should
+                                         // be used as a fallback.
+                                         .uart_absolute_path = "",
+                                     });
 }
 
 TEST_F(ChosenNodeMatcherTest, ChosenWithSerialAlias) {
@@ -269,13 +280,12 @@ TEST_F(ChosenNodeMatcherTest, ChosenWithSerialAlias) {
                          .ramdisk_end = 0x58000000,
                          .cmdline = "-foo=bar -bar=baz console=ttyS3",
                          .uart_config_name = uart::pl011::Driver::kConfigName,
-                         .uart_config =
-                             {
-                                 .mmio_phys = 0x9003000,
-                                 .irq = 36,
-                                 .flags = ZBI_KERNEL_DRIVER_IRQ_FLAGS_LEVEL_TRIGGERED |
-                                          ZBI_KERNEL_DRIVER_IRQ_FLAGS_POLARITY_HIGH,
-                             },
+                         .uart_config = {
+                             .mmio_phys = 0x9003000,
+                             .irq = 36,
+                             .flags = ZBI_KERNEL_DRIVER_IRQ_FLAGS_LEVEL_TRIGGERED |
+                                      ZBI_KERNEL_DRIVER_IRQ_FLAGS_POLARITY_HIGH,
+                         },
                          .uart_absolute_path = "/some-interrupt-controller/pl011uart@9003000",
                      });
 }
@@ -292,12 +302,11 @@ TEST_F(ChosenNodeMatcherTest, ChosenNoUartInterrupts) {
                          .ramdisk_end = 0x58000000,
                          .cmdline = "-foo=bar -bar=baz",
                          .uart_config_name = uart::pl011::Driver::kConfigName,
-                         .uart_config =
-                             {
-                                 .mmio_phys = 0x9000000,
-                                 .irq = 0,
-                                 .flags = 0,
-                             },
+                         .uart_config = {
+                             .mmio_phys = 0x9000000,
+                             .irq = 0,
+                             .flags = 0,
+                         },
                          .uart_absolute_path = "/some-interrupt-controller/pl011uart@9000000",
                      });
 }
@@ -315,13 +324,12 @@ TEST_F(ChosenNodeMatcherTest, ChosenWithConsoleAndStdout) {
                          .ramdisk_end = 0x58000000,
                          .cmdline = "-foo=bar -bar=baz console=ttyS003",
                          .uart_config_name = uart::pl011::Driver::kConfigName,
-                         .uart_config =
-                             {
-                                 .mmio_phys = 0x9000000,
-                                 .irq = 33,
-                                 .flags = ZBI_KERNEL_DRIVER_IRQ_FLAGS_LEVEL_TRIGGERED |
-                                          ZBI_KERNEL_DRIVER_IRQ_FLAGS_POLARITY_HIGH,
-                             },
+                         .uart_config = {
+                             .mmio_phys = 0x9000000,
+                             .irq = 33,
+                             .flags = ZBI_KERNEL_DRIVER_IRQ_FLAGS_LEVEL_TRIGGERED |
+                                      ZBI_KERNEL_DRIVER_IRQ_FLAGS_POLARITY_HIGH,
+                         },
                          .uart_absolute_path = "/some-interrupt-controller/pl011uart@9000000",
                      });
 }
@@ -338,13 +346,12 @@ TEST_F(ChosenNodeMatcherTest, ChosenWithRegOffset) {
                          .ramdisk_end = 0x58000000,
                          .cmdline = "-foo=bar -bar=baz",
                          .uart_config_name = uart::pl011::Driver::kConfigName,
-                         .uart_config =
-                             {
-                                 .mmio_phys = 0x9000123,
-                                 .irq = 33,
-                                 .flags = ZBI_KERNEL_DRIVER_IRQ_FLAGS_LEVEL_TRIGGERED |
-                                          ZBI_KERNEL_DRIVER_IRQ_FLAGS_POLARITY_HIGH,
-                             },
+                         .uart_config = {
+                             .mmio_phys = 0x9000123,
+                             .irq = 33,
+                             .flags = ZBI_KERNEL_DRIVER_IRQ_FLAGS_LEVEL_TRIGGERED |
+                                      ZBI_KERNEL_DRIVER_IRQ_FLAGS_POLARITY_HIGH,
+                         },
                          .uart_absolute_path = "/some-interrupt-controller/pl011uart@9000000",
                      });
 }
@@ -361,13 +368,12 @@ TEST_F(ChosenNodeMatcherTest, ChosenWithAddressTranslation) {
                          .ramdisk_end = 0x58000000,
                          .cmdline = "-foo=bar -bar=baz",
                          .uart_config_name = uart::pl011::Driver::kConfigName,
-                         .uart_config =
-                             {
-                                 .mmio_phys = 0x9030000,
-                                 .irq = 33,
-                                 .flags = ZBI_KERNEL_DRIVER_IRQ_FLAGS_LEVEL_TRIGGERED |
-                                          ZBI_KERNEL_DRIVER_IRQ_FLAGS_POLARITY_HIGH,
-                             },
+                         .uart_config = {
+                             .mmio_phys = 0x9030000,
+                             .irq = 33,
+                             .flags = ZBI_KERNEL_DRIVER_IRQ_FLAGS_LEVEL_TRIGGERED |
+                                      ZBI_KERNEL_DRIVER_IRQ_FLAGS_POLARITY_HIGH,
+                         },
                          .uart_absolute_path = "/some-interrupt-controller@0/pl011uart@9000000",
                      });
 }
@@ -383,12 +389,11 @@ TEST_F(ChosenNodeMatcherTest, ChosenWithUnknownInterruptController) {
                          .ramdisk_end = 0x58000000,
                          .cmdline = "-foo=bar -bar=baz",
                          .uart_config_name = uart::pl011::Driver::kConfigName,
-                         .uart_config =
-                             {
-                                 .mmio_phys = 0x9000000,
-                                 .irq = 0,
-                                 .flags = 0,
-                             },
+                         .uart_config = {
+                             .mmio_phys = 0x9000000,
+                             .irq = 0,
+                             .flags = 0,
+                         },
                          .uart_absolute_path = "/some-interrupt-controller/pl011uart@9000000",
                      });
 }
@@ -403,21 +408,19 @@ TEST_F(ChosenNodeMatcherTest, CrosvmArm) {
 
   ASSERT_TRUE(devicetree::Match(fdt, chosen_matcher));
 
-  CheckChosenMatcher(chosen_matcher,
-                     {
-                         .ramdisk_start = 0x81000000,
-                         .ramdisk_end = 0x82bd4e28,
-                         .cmdline = kCmdline,
-                         .uart_config_name = uart::ns8250::Mmio8Driver::kConfigName,
-                         .uart_config =
-                             {
-                                 .mmio_phys = 0x3F8,
-                                 .irq = 32,
-                                 .flags = ZBI_KERNEL_DRIVER_IRQ_FLAGS_EDGE_TRIGGERED |
-                                          ZBI_KERNEL_DRIVER_IRQ_FLAGS_POLARITY_HIGH,
-                             },
-                         .uart_absolute_path = "/U6_16550A@3f8",
-                     });
+  CheckChosenMatcher(chosen_matcher, {
+                                         .ramdisk_start = 0x81000000,
+                                         .ramdisk_end = 0x82bd4e28,
+                                         .cmdline = kCmdline,
+                                         .uart_config_name = uart::ns8250::Mmio8Driver::kConfigName,
+                                         .uart_config = {
+                                             .mmio_phys = 0x3F8,
+                                             .irq = 32,
+                                             .flags = ZBI_KERNEL_DRIVER_IRQ_FLAGS_EDGE_TRIGGERED |
+                                                      ZBI_KERNEL_DRIVER_IRQ_FLAGS_POLARITY_HIGH,
+                                         },
+                                         .uart_absolute_path = "/U6_16550A@3f8",
+                                     });
 }
 
 TEST_F(ChosenNodeMatcherTest, QemuArm) {
@@ -433,21 +436,19 @@ TEST_F(ChosenNodeMatcherTest, QemuArm) {
 
   ASSERT_TRUE(devicetree::Match(fdt, chosen_matcher));
 
-  CheckChosenMatcher(chosen_matcher,
-                     {
-                         .ramdisk_start = kQemuRamdiskStart,
-                         .ramdisk_end = kQemuRamdiskEnd,
-                         .cmdline = kQemuCmdline,
-                         .uart_config_name = uart::pl011::Driver::kConfigName,
-                         .uart_config =
-                             {
-                                 .mmio_phys = uart::pl011::kQemuConfig.mmio_phys,
-                                 .irq = 33,
-                                 .flags = ZBI_KERNEL_DRIVER_IRQ_FLAGS_LEVEL_TRIGGERED |
-                                          ZBI_KERNEL_DRIVER_IRQ_FLAGS_POLARITY_HIGH,
-                             },
-                         .uart_absolute_path = "/pl011@9000000",
-                     });
+  CheckChosenMatcher(chosen_matcher, {
+                                         .ramdisk_start = kQemuRamdiskStart,
+                                         .ramdisk_end = kQemuRamdiskEnd,
+                                         .cmdline = kQemuCmdline,
+                                         .uart_config_name = uart::pl011::Driver::kConfigName,
+                                         .uart_config = {
+                                             .mmio_phys = uart::pl011::kQemuConfig.mmio_phys,
+                                             .irq = 33,
+                                             .flags = ZBI_KERNEL_DRIVER_IRQ_FLAGS_LEVEL_TRIGGERED |
+                                                      ZBI_KERNEL_DRIVER_IRQ_FLAGS_POLARITY_HIGH,
+                                         },
+                                         .uart_absolute_path = "/pl011@9000000",
+                                     });
 }
 
 TEST_F(ChosenNodeMatcherTest, QemuRiscv) {
@@ -466,12 +467,11 @@ TEST_F(ChosenNodeMatcherTest, QemuRiscv) {
                                          .ramdisk_end = kQemuRamdiskEnd,
                                          .cmdline = kQemuCmdline,
                                          .uart_config_name = uart::ns8250::Mmio8Driver::kConfigName,
-                                         .uart_config =
-                                             {
-                                                 .mmio_phys = 0x10000000,
-                                                 .irq = 10,
-                                                 .flags = 0,
-                                             },
+                                         .uart_config = {
+                                             .mmio_phys = 0x10000000,
+                                             .irq = 10,
+                                             .flags = 0,
+                                         },
                                          .uart_absolute_path = "/soc/serial@10000000",
                                      });
 }
@@ -491,12 +491,11 @@ TEST_F(ChosenNodeMatcherTest, VisionFive2) {
                                          .ramdisk_end = 0x48fb3df5,
                                          .cmdline = kCmdline,
                                          .uart_config_name = uart::dw8250::Driver::kConfigName,
-                                         .uart_config =
-                                             {
-                                                 .mmio_phys = 0x10000000,
-                                                 .irq = 32,
-                                                 .flags = 0,
-                                             },
+                                         .uart_config = {
+                                             .mmio_phys = 0x10000000,
+                                             .irq = 32,
+                                             .flags = 0,
+                                         },
                                          .uart_absolute_path = "/soc/serial@10000000",
                                      });
 }
@@ -514,21 +513,19 @@ TEST_F(ChosenNodeMatcherTest, KhadasVim3) {
 
   ASSERT_TRUE(devicetree::Match(fdt, chosen_matcher));
 
-  CheckChosenMatcher(chosen_matcher,
-                     {
-                         .ramdisk_start = 0x7fe4d000,
-                         .ramdisk_end = 0x7ffff5d7,
-                         .cmdline = kCmdline,
-                         .uart_config_name = uart::amlogic::Driver::kConfigName,
-                         .uart_config =
-                             {
-                                 .mmio_phys = 0xff803000,
-                                 .irq = 225,
-                                 .flags = ZBI_KERNEL_DRIVER_IRQ_FLAGS_EDGE_TRIGGERED |
-                                          ZBI_KERNEL_DRIVER_IRQ_FLAGS_POLARITY_HIGH,
-                             },
-                         .uart_absolute_path = "/soc/bus@ff800000/serial@3000",
-                     });
+  CheckChosenMatcher(chosen_matcher, {
+                                         .ramdisk_start = 0x7fe4d000,
+                                         .ramdisk_end = 0x7ffff5d7,
+                                         .cmdline = kCmdline,
+                                         .uart_config_name = uart::amlogic::Driver::kConfigName,
+                                         .uart_config = {
+                                             .mmio_phys = 0xff803000,
+                                             .irq = 225,
+                                             .flags = ZBI_KERNEL_DRIVER_IRQ_FLAGS_EDGE_TRIGGERED |
+                                                      ZBI_KERNEL_DRIVER_IRQ_FLAGS_POLARITY_HIGH,
+                                         },
+                                         .uart_absolute_path = "/soc/bus@ff800000/serial@3000",
+                                     });
 }
 
 TEST_F(ChosenNodeMatcherTest, BananaPiF3) {
@@ -546,12 +543,11 @@ TEST_F(ChosenNodeMatcherTest, BananaPiF3) {
                                          .ramdisk_end = 0x76ebf76b,
                                          .cmdline = kCmdline,
                                          .uart_config_name = uart::ns8250::PxaDriver::kConfigName,
-                                         .uart_config =
-                                             {
-                                                 .mmio_phys = 0xd4017000,
-                                                 .irq = 0x2a,
-                                                 .flags = 0,
-                                             },
+                                         .uart_config = {
+                                             .mmio_phys = 0xd4017000,
+                                             .irq = 0x2a,
+                                             .flags = 0,
+                                         },
                                          .uart_absolute_path = "/soc/serial@d4017000",
                                      });
 }

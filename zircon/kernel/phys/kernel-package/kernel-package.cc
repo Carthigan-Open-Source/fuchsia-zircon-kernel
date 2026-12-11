@@ -7,14 +7,16 @@
 #include "phys/kernel-package/kernel-package.h"
 
 #include <lib/boot-options/boot-options.h>
-#include <lib/boot-options/word-view.h>
 #include <lib/memalloc/range.h>
+#include <lib/zbi-format/internal/bootfs.h>
 #include <lib/zbitl/error-stdio.h>
-#include <lib/zbitl/view.h>
+#include <lib/zbitl/item.h>
+#include <stddef.h>
+#include <stdint.h>
 #include <stdio.h>
-#include <string.h>
+#include <stdlib.h>
 
-#include <ktl/algorithm.h>
+#include <fbl/alloc_checker.h>
 #include <ktl/optional.h>
 #include <ktl/string_view.h>
 #include <ktl/utility.h>

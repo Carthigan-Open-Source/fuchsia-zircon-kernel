@@ -9,8 +9,6 @@
 
 #include <lib/linux-boot-config/linux-boot-config.h>
 
-#include <ktl/optional.h>
-
 linux_boot_config::LinuxBootConfig GetLinuxBootConfig();
 
 #endif  // ZIRCON_KERNEL_PHYS_TEST_LINUX_BOOT_CONFIG_LINUX_BOOT_CONFIG_H_

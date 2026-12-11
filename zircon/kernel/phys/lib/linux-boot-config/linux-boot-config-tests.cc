@@ -4,19 +4,21 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-#include <lib/fit/result.h>
 #include <lib/linux-boot-config/linux-boot-config.h>
-#include <lib/stdcompat/bit.h>
 
 #include <array>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
 #include <memory>
 #include <optional>
 #include <span>
+#include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include <fbl/algorithm.h>
-#include <fbl/intrusive_double_list.h>
 #include <gtest/gtest.h>
 
 namespace {

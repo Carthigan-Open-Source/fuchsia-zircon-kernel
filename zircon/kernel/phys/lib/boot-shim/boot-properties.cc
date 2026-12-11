@@ -7,8 +7,10 @@
 #include "lib/boot-shim/boot-properties.h"
 
 #include <lib/boot-options/word-view.h>
+#include <zircon/errors.h>
 
 #include <cassert>
+#include <cstddef>
 #include <ranges>
 #include <string_view>
 

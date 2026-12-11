@@ -4,17 +4,27 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
+#include <lib/boot-shim/devicetree-boot-shim.h>
 #include <lib/boot-shim/devicetree.h>
 #include <lib/boot-shim/testing/devicetree-test-fixture.h>
-#include <lib/boot-shim/uart.h>
+#include <lib/devicetree/devicetree.h>
+#include <lib/devicetree/testing/loaded-dtb.h>
 #include <lib/fit/defer.h>
+#include <lib/zbi-format/secure-entropy.h>
+#include <lib/zbi-format/zbi.h>
+#include <lib/zbitl/image.h>
 
+#include <array>
+#include <concepts>
 #include <cstddef>
+#include <cstdint>
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+#include <utility>
 
-#include "lib/devicetree/devicetree.h"
-#include "lib/devicetree/testing/loaded-dtb.h"
-#include "lib/zbi-format/secure-entropy.h"
-#include "zxtest/zxtest.h"
+#include <zxtest/zxtest.h>
 
 namespace {
 

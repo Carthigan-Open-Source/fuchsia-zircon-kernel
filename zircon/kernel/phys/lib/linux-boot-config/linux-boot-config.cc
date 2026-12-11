@@ -11,6 +11,7 @@
 #include <stdio.h>
 
 #include <algorithm>
+#include <iterator>
 
 namespace linux_boot_config {
 namespace {

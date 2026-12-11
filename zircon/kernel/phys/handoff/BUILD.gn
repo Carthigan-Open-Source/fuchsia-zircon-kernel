@@ -6,7 +6,6 @@
 
 import("//build/cpp/library_headers.gni")
 import("//build/rust/rustc_bindgen.gni")
-import("//build/toolchain/toolchain_environment.gni")
 import("//build/zircon/zircon_cpu.gni")
 import("//zircon/kernel/kernel_rust_crate.gni")
 
@@ -22,44 +21,45 @@ library_headers("headers") {
   ]
 
   public_deps = [
-    # $zircon_cpu/handoff.h has #include <lib/zbi-format/driver-config.h>
-    # boot-constants.h has #include <lib/zbi-format/reboot.h>
+    "//zircon/kernel/lib/ktl:headers",
+    "//zircon/kernel/lib/libc:headers",
+
+    # <phys/handoff/arm64/handoff.h> has #include
+    # <lib/zbi-format/driver-config.h>.
+    # <phys/handoff/riscv64/handoff.h> has #include
+    # <lib/zbi-format/driver-config.h>.
+    # <phys/handoff/boot-constants.h> has #include <lib/zbi-format/reboot.h>.
+    # <phys/handoff/handoff.h> has #include <lib/zbi-format/board.h>.
     "//sdk/lib/zbi-format",
 
-    # arm64/handoff.h has #include <lib/boot-options/arm64.h>
-    "//zircon/kernel/lib/boot-options:headers",
-
-    # handoff.h has #include <lib/arch/ticks.h>.
+    # <phys/handoff/handoff.h> has #include <lib/arch/ticks.h>.
+    # <phys/handoff/riscv64/handoff.h> has #include
+    # <lib/arch/riscv64/feature.h>.
     "//zircon/kernel/lib/arch:headers",
 
-    # handoff.h has #include <lib/memalloc/range.h>
+    # <phys/handoff/handoff.h> has #include <lib/memalloc/range.h>.
     "//zircon/kernel/phys/lib/memalloc:range.headers",
 
-    # handoff.h has #include <lib/uart/all.h>.
+    # <phys/handoff/handoff.h> has #include <lib/uart/all.h>.
     "//zircon/system/ulib/uart",
 
-    # handoff.h has #include <lib/crypto/entropy_pool.h>
+    # <phys/handoff/handoff.h> has #include <lib/crypto/entropy_pool.h>.
     "//zircon/kernel/lib/crypto:crypto-entropy-src.headers",
 
-    # handoff.h has #include <lib/elfldltl/layout.h>.
+    # <phys/handoff/handoff.h> has #include <lib/elfldltl/layout.h>.
     "//src/lib/elfldltl:headers",
 
-    # handoff.h has #include <lib/stdbind/optional.h>.
+    # <phys/handoff/handoff.h> has #include <lib/stdbind/optional.h>.
+    # <phys/handoff/arm64/handoff.h> has #include <lib/stdbind/optional.h>.
+    # <phys/handoff/riscv64/handoff.h> has #include <lib/stdbind/optional.h>.
     "//src/lib/stdbind:headers",
   ]
 
-  if (toolchain_environment == "kernel") {
+  if (current_cpu == "arm64") {
     public_deps += [
-      # handoff.h has #include <object/handle.h>
-      "//zircon/kernel/object:headers",
-
-      # handoff.h has #include <fbl/ref_ptr.h>
-      "//zircon/system/ulib/fbl:headers",
+      # <phys/handoff/arm64/handoff.h> has #include <lib/boot-options/arm64.h>.
+      "//zircon/kernel/lib/boot-options:headers",
     ]
-  }
-
-  if (!is_kernel) {
-    public_deps += [ "//zircon/system/public" ]
   }
 }
 

@@ -7,14 +7,11 @@
 #ifndef ZIRCON_KERNEL_PHYS_HANDOFF_INCLUDE_PHYS_HANDOFF_ARM64_HANDOFF_H_
 #define ZIRCON_KERNEL_PHYS_HANDOFF_INCLUDE_PHYS_HANDOFF_ARM64_HANDOFF_H_
 
-// Note: we refrain from using the ktl namespace as <phys/handoff/handoff.h> is
-// expected to be compiled in the userboot toolchain.
-
-#include <lib/arch/arm64/smccc.h>
 #include <lib/boot-options/arm64.h>
 #include <lib/stdbind/optional.h>
 #include <lib/zbi-format/driver-config.h>
 #include <stddef.h>
+#include <stdint.h>
 #include <zircon/tls.h>
 
 #include <phys/handoff/ptr.h>

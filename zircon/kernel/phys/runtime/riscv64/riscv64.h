@@ -12,6 +12,7 @@
 #ifndef __ASSEMBLER__
 
 #include <lib/arch/asm.h>
+#include <stddef.h>
 #include <stdint.h>
 
 #include <phys/runtime/exception.h>

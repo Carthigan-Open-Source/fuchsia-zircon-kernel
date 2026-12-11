@@ -4,14 +4,12 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-#include <lib/fit/defer.h>
-#include <lib/fit/function.h>
 #include <lib/fit/result.h>
 #include <lib/memalloc/pool.h>
 #include <lib/memalloc/range.h>
-#include <stdarg.h>
-#include <stdio.h>
+#include <string.h>
 #include <zircon/assert.h>
+#include <zircon/compiler.h>
 
 #include <algorithm>
 #include <bit>

@@ -7,8 +7,13 @@
 #ifndef ZIRCON_KERNEL_PHYS_RUNTIME_INCLUDE_PHYS_RUNTIME_EARLY_BOOT_H_
 #define ZIRCON_KERNEL_PHYS_RUNTIME_INCLUDE_PHYS_RUNTIME_EARLY_BOOT_H_
 
+#include <lib/fit/result.h>
+#include <lib/zbi-format/zbi.h>
 #include <lib/zbitl/storage-traits.h>
 #include <lib/zbitl/view.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <zircon/assert.h>
 #include <zircon/compiler.h>
 
 #include <ktl/byte.h>

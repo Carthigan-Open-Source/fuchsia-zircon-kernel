@@ -13,16 +13,23 @@ library_headers("headers") {
     "//zircon/kernel/lib/ktl",
 
     # <phys/kernel-package/kernel-package.h> has #include
-    # <lib/zbitl/items/bootfs.h> <phys/kernel-package/kernel-package.h> has
-    # #include <lib/zbitl/view.h>
-    "//src/lib/zbitl:headers",
+    # <lib/zbi-format/zbi.h>.
+    "//sdk/lib/zbi-format",
 
     # <phys/kernel-package/kernel-package.h> has #include
-    # <phys/allocation/allocation.h>
+    # <lib/zbitl/items/bootfs.h>.
+    # <phys/kernel-package/kernel-package.h> has #include <lib/zbitl/view.h>.
+    "//src/lib/zbitl:headers",
+
+    # <phys/kernel-package/kernel-package.h> has #include <lib/arch/ticks.h>.
+    "//zircon/kernel/lib/arch:headers",
+
+    # <phys/kernel-package/kernel-package.h> has #include
+    # <phys/allocation/allocation.h>.
     "//zircon/kernel/phys/allocation:headers",
 
     # <phys/kernel-package/kernel-package.h> has #include
-    # <phys/handoff/handoff.h>
+    # <phys/handoff/handoff.h>.
     "../handoff:headers",
   ]
 }
@@ -36,8 +43,12 @@ static_library("kernel-package") {
   deps = [
     "../allocation",
     "../runtime",
+    "//sdk/lib/zbi-format:internal",
+    "//src/lib/zbitl",
     "//zircon/kernel/lib/boot-options",
     "//zircon/kernel/lib/libc",
+    "//zircon/kernel/phys/lib/memalloc:range.headers",
+    "//zircon/system/ulib/fbl",
     "//zircon/system/ulib/pretty",
   ]
 }

@@ -9,6 +9,8 @@
 #include <lib/code-patching/self-test.h>
 #include <lib/elfldltl/machine.h>
 #include <lib/uart/all.h>
+#include <lib/uart/sync.h>
+#include <lib/uart/uart.h>
 #include <stdlib.h>
 #include <zircon/assert.h>
 

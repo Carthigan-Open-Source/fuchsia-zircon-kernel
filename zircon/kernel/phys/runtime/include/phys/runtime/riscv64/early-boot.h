@@ -7,8 +7,8 @@
 #ifndef ZIRCON_KERNEL_PHYS_RUNTIME_INCLUDE_PHYS_RUNTIME_RISCV64_EARLY_BOOT_H_
 #define ZIRCON_KERNEL_PHYS_RUNTIME_INCLUDE_PHYS_RUNTIME_RISCV64_EARLY_BOOT_H_
 
-#include <cstddef>
-#include <cstdint>
+#include <stddef.h>
+#include <stdint.h>
 
 // These are placeholder on other architectures for preparing access to
 // address ranges in early boot while the data cache is off. But riscv64

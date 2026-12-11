@@ -10,17 +10,16 @@
 #include <lib/devicetree/devicetree.h>
 #include <lib/devicetree/matcher.h>
 #include <lib/fit/function.h>
-#include <lib/fit/result.h>
-#include <lib/uart/all.h>
-#include <lib/zbitl/storage-traits.h>
+#include <lib/uart/uart.h>
+#include <stdio.h>
+#include <zircon/assert.h>
 
+#include <cstddef>
 #include <type_traits>
 #include <utility>
 
-#include <fbl/alloc_checker.h>
-#include <fbl/macros.h>
-
 #include "boot-shim.h"
+#include "item-base.h"
 
 namespace boot_shim {
 

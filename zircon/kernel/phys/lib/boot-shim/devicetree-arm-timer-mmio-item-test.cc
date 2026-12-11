@@ -7,10 +7,22 @@
 #include <lib/boot-shim/devicetree-boot-shim.h>
 #include <lib/boot-shim/devicetree.h>
 #include <lib/boot-shim/testing/devicetree-test-fixture.h>
+#include <lib/devicetree/devicetree.h>
 #include <lib/fit/defer.h>
+#include <lib/zbi-format/driver-config.h>
+#include <lib/zbi-format/zbi.h>
 #include <lib/zbitl/image.h>
 
+#include <array>
+#include <bit>
+#include <cstddef>
+#include <cstdint>
+#include <optional>
 #include <span>
+#include <utility>
+#include <vector>
+
+#include <zxtest/zxtest.h>
 
 namespace {
 
@@ -195,63 +207,57 @@ TEST_F(ArmDevicetreeTimerMmioItemTest, MultipleFramesWithClockFrequencyOverride)
           .id = 1,
           .mmio_phys_el1 = 0x121000,
           .mmio_phys_el0 = 0x122000,
-          .phys_irq =
-              {
-                  .irq = 40,
-                  .irq_flags = ZBI_KERNEL_DRIVER_IRQ_FLAGS_LEVEL_TRIGGERED |
-                               ZBI_KERNEL_DRIVER_IRQ_FLAGS_POLARITY_HIGH,
-              },
+          .phys_irq = {
+              .irq = 40,
+              .irq_flags = ZBI_KERNEL_DRIVER_IRQ_FLAGS_LEVEL_TRIGGERED |
+                           ZBI_KERNEL_DRIVER_IRQ_FLAGS_POLARITY_HIGH,
+          },
 
-          .virt_irq =
-              IrqInfo{
-                  .irq = 39,
-                  .irq_flags = ZBI_KERNEL_DRIVER_IRQ_FLAGS_LEVEL_TRIGGERED |
-                               ZBI_KERNEL_DRIVER_IRQ_FLAGS_POLARITY_HIGH,
-              },
+          .virt_irq = IrqInfo{
+              .irq = 39,
+              .irq_flags = ZBI_KERNEL_DRIVER_IRQ_FLAGS_LEVEL_TRIGGERED |
+                           ZBI_KERNEL_DRIVER_IRQ_FLAGS_POLARITY_HIGH,
+          },
       },
       {
           .id = 2,
           .mmio_phys_el1 = 0x123000,
           .mmio_phys_el0 = std::nullopt,
-          .phys_irq =
-              {
-                  .irq = 41,
-                  .irq_flags = ZBI_KERNEL_DRIVER_IRQ_FLAGS_LEVEL_TRIGGERED |
-                               ZBI_KERNEL_DRIVER_IRQ_FLAGS_POLARITY_HIGH,
-              },
+          .phys_irq = {
+              .irq = 41,
+              .irq_flags = ZBI_KERNEL_DRIVER_IRQ_FLAGS_LEVEL_TRIGGERED |
+                           ZBI_KERNEL_DRIVER_IRQ_FLAGS_POLARITY_HIGH,
+          },
       },
       {
           .id = 4,
           .mmio_phys_el1 = 0x124000,
           .mmio_phys_el0 = std::nullopt,
-          .phys_irq =
-              {
-                  .irq = 42,
-                  .irq_flags = ZBI_KERNEL_DRIVER_IRQ_FLAGS_LEVEL_TRIGGERED |
-                               ZBI_KERNEL_DRIVER_IRQ_FLAGS_POLARITY_HIGH,
-              },
+          .phys_irq = {
+              .irq = 42,
+              .irq_flags = ZBI_KERNEL_DRIVER_IRQ_FLAGS_LEVEL_TRIGGERED |
+                           ZBI_KERNEL_DRIVER_IRQ_FLAGS_POLARITY_HIGH,
+          },
       },
       {
           .id = 6,
           .mmio_phys_el1 = 0x125000,
           .mmio_phys_el0 = std::nullopt,
-          .phys_irq =
-              {
-                  .irq = 43,
-                  .irq_flags = ZBI_KERNEL_DRIVER_IRQ_FLAGS_LEVEL_TRIGGERED |
-                               ZBI_KERNEL_DRIVER_IRQ_FLAGS_POLARITY_HIGH,
-              },
+          .phys_irq = {
+              .irq = 43,
+              .irq_flags = ZBI_KERNEL_DRIVER_IRQ_FLAGS_LEVEL_TRIGGERED |
+                           ZBI_KERNEL_DRIVER_IRQ_FLAGS_POLARITY_HIGH,
+          },
       },
       {
           .id = 7,
           .mmio_phys_el1 = 0x126000,
           .mmio_phys_el0 = std::nullopt,
-          .phys_irq =
-              {
-                  .irq = 44,
-                  .irq_flags = ZBI_KERNEL_DRIVER_IRQ_FLAGS_LEVEL_TRIGGERED |
-                               ZBI_KERNEL_DRIVER_IRQ_FLAGS_POLARITY_HIGH,
-              },
+          .phys_irq = {
+              .irq = 44,
+              .irq_flags = ZBI_KERNEL_DRIVER_IRQ_FLAGS_LEVEL_TRIGGERED |
+                           ZBI_KERNEL_DRIVER_IRQ_FLAGS_POLARITY_HIGH,
+          },
       },
   });
 
@@ -260,24 +266,22 @@ TEST_F(ArmDevicetreeTimerMmioItemTest, MultipleFramesWithClockFrequencyOverride)
           .id = 3,
           .mmio_phys_el1 = 0x127000,
           .mmio_phys_el0 = 0x128000,
-          .phys_irq =
-              {
-                  .irq = 45,
-                  .irq_flags = ZBI_KERNEL_DRIVER_IRQ_FLAGS_LEVEL_TRIGGERED |
-                               ZBI_KERNEL_DRIVER_IRQ_FLAGS_POLARITY_HIGH,
-              },
+          .phys_irq = {
+              .irq = 45,
+              .irq_flags = ZBI_KERNEL_DRIVER_IRQ_FLAGS_LEVEL_TRIGGERED |
+                           ZBI_KERNEL_DRIVER_IRQ_FLAGS_POLARITY_HIGH,
+          },
       },
 
       {
           .id = 0,
           .mmio_phys_el1 = 0x129000,
           .mmio_phys_el0 = 0,
-          .phys_irq =
-              {
-                  .irq = 46,
-                  .irq_flags = ZBI_KERNEL_DRIVER_IRQ_FLAGS_LEVEL_TRIGGERED |
-                               ZBI_KERNEL_DRIVER_IRQ_FLAGS_POLARITY_HIGH,
-              },
+          .phys_irq = {
+              .irq = 46,
+              .irq_flags = ZBI_KERNEL_DRIVER_IRQ_FLAGS_LEVEL_TRIGGERED |
+                           ZBI_KERNEL_DRIVER_IRQ_FLAGS_POLARITY_HIGH,
+          },
       },
   });
 
@@ -313,63 +317,57 @@ TEST_F(ArmDevicetreeTimerMmioItemTest, MultipleFramesWithoutClockFrequencyOverri
           .id = 1,
           .mmio_phys_el1 = 0x12341000,
           .mmio_phys_el0 = 0x12342000,
-          .phys_irq =
-              {
-                  .irq = 40,
-                  .irq_flags = ZBI_KERNEL_DRIVER_IRQ_FLAGS_LEVEL_TRIGGERED |
-                               ZBI_KERNEL_DRIVER_IRQ_FLAGS_POLARITY_HIGH,
-              },
+          .phys_irq = {
+              .irq = 40,
+              .irq_flags = ZBI_KERNEL_DRIVER_IRQ_FLAGS_LEVEL_TRIGGERED |
+                           ZBI_KERNEL_DRIVER_IRQ_FLAGS_POLARITY_HIGH,
+          },
 
-          .virt_irq =
-              IrqInfo{
-                  .irq = 39,
-                  .irq_flags = ZBI_KERNEL_DRIVER_IRQ_FLAGS_LEVEL_TRIGGERED |
-                               ZBI_KERNEL_DRIVER_IRQ_FLAGS_POLARITY_HIGH,
-              },
+          .virt_irq = IrqInfo{
+              .irq = 39,
+              .irq_flags = ZBI_KERNEL_DRIVER_IRQ_FLAGS_LEVEL_TRIGGERED |
+                           ZBI_KERNEL_DRIVER_IRQ_FLAGS_POLARITY_HIGH,
+          },
       },
       {
           .id = 2,
           .mmio_phys_el1 = 0x12343000,
           .mmio_phys_el0 = std::nullopt,
-          .phys_irq =
-              {
-                  .irq = 41,
-                  .irq_flags = ZBI_KERNEL_DRIVER_IRQ_FLAGS_LEVEL_TRIGGERED |
-                               ZBI_KERNEL_DRIVER_IRQ_FLAGS_POLARITY_HIGH,
-              },
+          .phys_irq = {
+              .irq = 41,
+              .irq_flags = ZBI_KERNEL_DRIVER_IRQ_FLAGS_LEVEL_TRIGGERED |
+                           ZBI_KERNEL_DRIVER_IRQ_FLAGS_POLARITY_HIGH,
+          },
       },
       {
           .id = 4,
           .mmio_phys_el1 = 0x12344000,
           .mmio_phys_el0 = std::nullopt,
-          .phys_irq =
-              {
-                  .irq = 42,
-                  .irq_flags = ZBI_KERNEL_DRIVER_IRQ_FLAGS_LEVEL_TRIGGERED |
-                               ZBI_KERNEL_DRIVER_IRQ_FLAGS_POLARITY_HIGH,
-              },
+          .phys_irq = {
+              .irq = 42,
+              .irq_flags = ZBI_KERNEL_DRIVER_IRQ_FLAGS_LEVEL_TRIGGERED |
+                           ZBI_KERNEL_DRIVER_IRQ_FLAGS_POLARITY_HIGH,
+          },
       },
       {
           .id = 6,
           .mmio_phys_el1 = 0x12345000,
           .mmio_phys_el0 = std::nullopt,
-          .phys_irq =
-              {
-                  .irq = 43,
-                  .irq_flags = ZBI_KERNEL_DRIVER_IRQ_FLAGS_LEVEL_TRIGGERED |
-                               ZBI_KERNEL_DRIVER_IRQ_FLAGS_POLARITY_HIGH,
-              },
+          .phys_irq = {
+              .irq = 43,
+              .irq_flags = ZBI_KERNEL_DRIVER_IRQ_FLAGS_LEVEL_TRIGGERED |
+                           ZBI_KERNEL_DRIVER_IRQ_FLAGS_POLARITY_HIGH,
+          },
       },
       {
           .id = 7,
           .mmio_phys_el1 = 0x12346000,
           .mmio_phys_el0 = std::nullopt,
-          .phys_irq =
-              {
-                  .irq = 44,
-                  .irq_flags = ZBI_KERNEL_DRIVER_IRQ_FLAGS_LEVEL_TRIGGERED |
-                               ZBI_KERNEL_DRIVER_IRQ_FLAGS_POLARITY_HIGH,
-              },
+          .phys_irq = {
+              .irq = 44,
+              .irq_flags = ZBI_KERNEL_DRIVER_IRQ_FLAGS_LEVEL_TRIGGERED |
+                           ZBI_KERNEL_DRIVER_IRQ_FLAGS_POLARITY_HIGH,
+          },
       },
   });
 
@@ -378,24 +376,22 @@ TEST_F(ArmDevicetreeTimerMmioItemTest, MultipleFramesWithoutClockFrequencyOverri
           .id = 3,
           .mmio_phys_el1 = 0x12347000,
           .mmio_phys_el0 = 0x12348000,
-          .phys_irq =
-              {
-                  .irq = 45,
-                  .irq_flags = ZBI_KERNEL_DRIVER_IRQ_FLAGS_LEVEL_TRIGGERED |
-                               ZBI_KERNEL_DRIVER_IRQ_FLAGS_POLARITY_HIGH,
-              },
+          .phys_irq = {
+              .irq = 45,
+              .irq_flags = ZBI_KERNEL_DRIVER_IRQ_FLAGS_LEVEL_TRIGGERED |
+                           ZBI_KERNEL_DRIVER_IRQ_FLAGS_POLARITY_HIGH,
+          },
       },
 
       {
           .id = 0,
           .mmio_phys_el1 = 0x12349000,
           .mmio_phys_el0 = 0,
-          .phys_irq =
-              {
-                  .irq = 46,
-                  .irq_flags = ZBI_KERNEL_DRIVER_IRQ_FLAGS_LEVEL_TRIGGERED |
-                               ZBI_KERNEL_DRIVER_IRQ_FLAGS_POLARITY_HIGH,
-              },
+          .phys_irq = {
+              .irq = 46,
+              .irq_flags = ZBI_KERNEL_DRIVER_IRQ_FLAGS_LEVEL_TRIGGERED |
+                           ZBI_KERNEL_DRIVER_IRQ_FLAGS_POLARITY_HIGH,
+          },
       },
   });
 
@@ -435,29 +431,26 @@ TEST_F(ArmDevicetreeTimerMmioItemTest, MultipleInvalidFramesAreIgnored) {
           .mmio_phys_el1 = 0x12341000,
           // While is available it is zero-size, so its ignored.
           .mmio_phys_el0 = std::nullopt,
-          .phys_irq =
-              {
-                  .irq = 40,
-                  .irq_flags = ZBI_KERNEL_DRIVER_IRQ_FLAGS_LEVEL_TRIGGERED |
-                               ZBI_KERNEL_DRIVER_IRQ_FLAGS_POLARITY_HIGH,
-              },
-          .virt_irq =
-              IrqInfo{
-                  .irq = 39,
-                  .irq_flags = ZBI_KERNEL_DRIVER_IRQ_FLAGS_LEVEL_TRIGGERED |
-                               ZBI_KERNEL_DRIVER_IRQ_FLAGS_POLARITY_HIGH,
-              },
+          .phys_irq = {
+              .irq = 40,
+              .irq_flags = ZBI_KERNEL_DRIVER_IRQ_FLAGS_LEVEL_TRIGGERED |
+                           ZBI_KERNEL_DRIVER_IRQ_FLAGS_POLARITY_HIGH,
+          },
+          .virt_irq = IrqInfo{
+              .irq = 39,
+              .irq_flags = ZBI_KERNEL_DRIVER_IRQ_FLAGS_LEVEL_TRIGGERED |
+                           ZBI_KERNEL_DRIVER_IRQ_FLAGS_POLARITY_HIGH,
+          },
       },
       {
           .id = 7,
           .mmio_phys_el1 = 0x12346000,
           .mmio_phys_el0 = std::nullopt,
-          .phys_irq =
-              {
-                  .irq = 44,
-                  .irq_flags = ZBI_KERNEL_DRIVER_IRQ_FLAGS_LEVEL_TRIGGERED |
-                               ZBI_KERNEL_DRIVER_IRQ_FLAGS_POLARITY_HIGH,
-              },
+          .phys_irq = {
+              .irq = 44,
+              .irq_flags = ZBI_KERNEL_DRIVER_IRQ_FLAGS_LEVEL_TRIGGERED |
+                           ZBI_KERNEL_DRIVER_IRQ_FLAGS_POLARITY_HIGH,
+          },
       },
   });
 
@@ -466,24 +459,22 @@ TEST_F(ArmDevicetreeTimerMmioItemTest, MultipleInvalidFramesAreIgnored) {
           .id = 3,
           .mmio_phys_el1 = 0x12347000,
           .mmio_phys_el0 = 0x12348000,
-          .phys_irq =
-              {
-                  .irq = 45,
-                  .irq_flags = ZBI_KERNEL_DRIVER_IRQ_FLAGS_LEVEL_TRIGGERED |
-                               ZBI_KERNEL_DRIVER_IRQ_FLAGS_POLARITY_HIGH,
-              },
+          .phys_irq = {
+              .irq = 45,
+              .irq_flags = ZBI_KERNEL_DRIVER_IRQ_FLAGS_LEVEL_TRIGGERED |
+                           ZBI_KERNEL_DRIVER_IRQ_FLAGS_POLARITY_HIGH,
+          },
       },
 
       {
           .id = 0,
           .mmio_phys_el1 = 0x12349000,
           .mmio_phys_el0 = 0,
-          .phys_irq =
-              {
-                  .irq = 46,
-                  .irq_flags = ZBI_KERNEL_DRIVER_IRQ_FLAGS_LEVEL_TRIGGERED |
-                               ZBI_KERNEL_DRIVER_IRQ_FLAGS_POLARITY_HIGH,
-              },
+          .phys_irq = {
+              .irq = 46,
+              .irq_flags = ZBI_KERNEL_DRIVER_IRQ_FLAGS_LEVEL_TRIGGERED |
+                           ZBI_KERNEL_DRIVER_IRQ_FLAGS_POLARITY_HIGH,
+          },
       },
   });
 

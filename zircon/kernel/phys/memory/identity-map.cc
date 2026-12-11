@@ -9,7 +9,8 @@
 #include <inttypes.h>
 #include <lib/memalloc/pool.h>
 #include <lib/memalloc/range.h>
-#include <lib/uart/uart.h>
+#include <stddef.h>
+#include <stdint.h>
 #include <zircon/assert.h>
 
 #include <ktl/optional.h>

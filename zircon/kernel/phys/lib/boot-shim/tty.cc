@@ -7,8 +7,7 @@
 #include "lib/boot-shim/tty.h"
 
 #include <lib/boot-options/boot-options.h>
-#include <lib/uart/ns8250.h>
-#include <lib/zbi-format/driver-config.h>
+#include <zircon/compiler.h>
 
 #include <optional>
 #include <span>

@@ -4,15 +4,19 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
+#include <inttypes.h>
 #include <lib/arch/riscv64/feature.h>
 #include <lib/arch/riscv64/system.h>
+#include <lib/zbi-format/cpu.h>
 #include <lib/zbi-format/zbi.h>
 #include <lib/zbitl/items/cpu-topology.h>
-#include <lib/zbitl/view.h>
+#include <stddef.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <zircon/compiler.h>
 
 #include <ktl/optional.h>
+#include <ktl/span.h>
 #include <ktl/string_view.h>
 #include <phys/runtime/main.h>
 #include <phys/runtime/riscv64/info.h>

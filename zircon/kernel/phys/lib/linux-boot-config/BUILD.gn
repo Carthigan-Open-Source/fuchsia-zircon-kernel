@@ -9,8 +9,12 @@ import("//build/cpp/library_headers.gni")
 library_headers("headers") {
   headers = [ "lib/linux-boot-config/linux-boot-config.h" ]
   public_deps = [
+    # <lib/linux-boot-config/linux-boot-config.h> has #include
+    # <lib/fit/result.h>.
     "//sdk/lib/fit",
-    "//sdk/lib/stdcompat",
+
+    # <lib/linux-boot-config/linux-boot-config.h> has #include
+    # <fbl/intrusive_double_list.h>.
     "//zircon/system/ulib/fbl",
   ]
 
@@ -41,6 +45,7 @@ if (!is_kernel) {
       ":linux-boot-config",
       "//src/lib/fxl/test:gtest_main",
       "//third_party/googletest:gtest",
+      "//zircon/system/ulib/fbl",
     ]
   }
 }

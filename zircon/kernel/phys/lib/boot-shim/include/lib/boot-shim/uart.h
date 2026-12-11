@@ -7,8 +7,12 @@
 #ifndef ZIRCON_KERNEL_PHYS_LIB_BOOT_SHIM_INCLUDE_LIB_BOOT_SHIM_UART_H_
 #define ZIRCON_KERNEL_PHYS_LIB_BOOT_SHIM_INCLUDE_LIB_BOOT_SHIM_UART_H_
 
+#include <lib/fit/result.h>
 #include <lib/uart/all.h>
+#include <lib/uart/uart.h>
 
+#include <cstddef>
+#include <cstdint>
 #include <type_traits>
 
 #include "item-base.h"

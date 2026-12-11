@@ -7,8 +7,8 @@
 #ifndef ZIRCON_KERNEL_PHYS_LINUXBOOT_RUNTIME_INCLUDE_PHYS_LINUXBOOT_RUNTIME_DEVICETREE_H_
 #define ZIRCON_KERNEL_PHYS_LINUXBOOT_RUNTIME_INCLUDE_PHYS_LINUXBOOT_RUNTIME_DEVICETREE_H_
 
-#include <lib/boot-options/boot-options.h>
-#include <lib/boot-shim/boot-properties.h>
+#include <inttypes.h>
+#include <lib/boot-shim/boot-shim.h>
 #include <lib/boot-shim/devicetree-boot-shim.h>
 #include <lib/boot-shim/devicetree.h>
 #include <lib/boot-shim/pool-mem-config.h>
@@ -19,20 +19,25 @@
 #include <lib/memalloc/range.h>
 #include <lib/mmio-ptr/mmio-ptr.h>
 #include <lib/zbi-format/memory.h>
-#include <lib/zbitl/view.h>
+#include <lib/zbitl/storage-traits.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
 
-#include <ktl/bit.h>
-#include <ktl/memory.h>
+#include <fbl/alloc_checker.h>
+#include <ktl/byte.h>
+#include <ktl/limits.h>
 #include <ktl/new.h>
 #include <ktl/optional.h>
 #include <ktl/string_view.h>
-#include <ktl/type_traits.h>
 #include <phys/address-space/address-space.h>
+#include <phys/allocation/allocation.h>
 #include <phys/boot-zbi/boot-zbi.h>
 #include <phys/memory/init.h>
 #include <phys/memory/new.h>
 #include <phys/output/stdout.h>
-#include <phys/runtime/info.h>
+#include <phys/runtime/early-boot.h>
 #include <phys/runtime/main.h>
 #include <phys/runtime/symbolize.h>
 
@@ -197,7 +202,7 @@ class BootShimHelper {
           EarlyBootZbi early_zbi{&early_zbi_bytes};
           ArchSetUpZbi(early_zbi);
           return devicetree::Devicetree(devicetree::ByteView(
-              static_cast<const uint8_t*>(boot_payload), std::numeric_limits<uintptr_t>::max()));
+              static_cast<const uint8_t*>(boot_payload), ktl::numeric_limits<uintptr_t>::max()));
         }()) {
     shim_.set_cmdline(gDevicetreeBoot.cmdline);
     shim_.set_linux_boot_config(gDevicetreeBoot.linux_boot_config);

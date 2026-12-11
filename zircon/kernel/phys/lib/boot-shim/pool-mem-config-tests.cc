@@ -8,9 +8,16 @@
 #include <lib/boot-shim/pool-mem-config.h>
 #include <lib/boot-shim/testing/test-helper.h>
 #include <lib/memalloc/pool.h>
+#include <lib/memalloc/range.h>
+#include <lib/zbi-format/memory.h>
+#include <lib/zbi-format/zbi.h>
 
+#include <array>
+#include <cstddef>
+#include <cstdint>
 #include <forward_list>
 #include <memory>
+#include <span>
 
 #include <zxtest/zxtest.h>
 

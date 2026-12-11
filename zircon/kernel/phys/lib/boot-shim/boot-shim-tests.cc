@@ -6,12 +6,15 @@
 
 #include <lib/boot-shim/boot-shim.h>
 #include <lib/boot-shim/bootloader-file.h>
-#include <lib/boot-shim/item-base.h>
+#include <lib/zbi-format/zbi.h>
 #include <lib/zbitl/image.h>
+#include <lib/zbitl/items/bootloader-file.h>
 
 #include <array>
+#include <cstddef>
 #include <span>
 #include <string>
+#include <string_view>
 #include <tuple>
 #include <type_traits>
 #include <utility>

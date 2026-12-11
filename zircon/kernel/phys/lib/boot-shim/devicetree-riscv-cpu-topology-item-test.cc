@@ -7,17 +7,25 @@
 #include <lib/boot-shim/devicetree-boot-shim.h>
 #include <lib/boot-shim/devicetree.h>
 #include <lib/boot-shim/testing/devicetree-test-fixture.h>
+#include <lib/devicetree/devicetree.h>
 #include <lib/fit/defer.h>
 #include <lib/zbi-format/cpu.h>
 #include <lib/zbi-format/zbi.h>
 #include <lib/zbitl/image.h>
 
+#include <array>
+#include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <initializer_list>
+#include <optional>
+#include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
+#include <fbl/alloc_checker.h>
 #include <zxtest/zxtest.h>
 namespace {
 using boot_shim::testing::LoadDtb;
@@ -153,123 +161,103 @@ TEST_F(RiscvDevicetreeCpuTopologyItemTest, CpusWithCpuMap) {
 
       // cluster0
       zbi_topology_node_t{
-          .entity =
-              {
-                  .discriminant = ZBI_TOPOLOGY_ENTITY_CLUSTER,
-                  .cluster =
-                      {
-                          .performance_class = 0xFF,
-                      },
+          .entity = {
+              .discriminant = ZBI_TOPOLOGY_ENTITY_CLUSTER,
+              .cluster = {
+                  .performance_class = 0xFF,
               },
+          },
           .parent_index = 0,
       },
 
       // cpu@0
       zbi_topology_node_t{
-          .entity =
-              {
-                  .discriminant = ZBI_TOPOLOGY_ENTITY_PROCESSOR,
-                  .processor =
-                      {
-                          .architecture_info =
-                              {
-                                  .discriminant = ZBI_TOPOLOGY_ARCHITECTURE_INFO_RISCV64,
-                                  .riscv64 =
-                                      {
-                                          .hart_id = 0,
-                                          .isa_strtab_index = 1,
-                                      },
-                              },
-                          .flags = 0,
-                          .logical_ids = {3, 0, 0, 0},
-                          .logical_id_count = 1,
+          .entity = {
+              .discriminant = ZBI_TOPOLOGY_ENTITY_PROCESSOR,
+              .processor = {
+                  .architecture_info = {
+                      .discriminant = ZBI_TOPOLOGY_ARCHITECTURE_INFO_RISCV64,
+                      .riscv64 = {
+                          .hart_id = 0,
+                          .isa_strtab_index = 1,
                       },
+                  },
+                  .flags = 0,
+                  .logical_ids = {3, 0, 0, 0},
+                  .logical_id_count = 1,
               },
+          },
           .parent_index = 1,
       },
 
       // cpu@1
       zbi_topology_node_t{
-          .entity =
-              {
-                  .discriminant = ZBI_TOPOLOGY_ENTITY_PROCESSOR,
-                  .processor =
-                      {
-                          .architecture_info =
-                              {
-                                  .discriminant = ZBI_TOPOLOGY_ARCHITECTURE_INFO_RISCV64,
-                                  .riscv64 =
-                                      {
-                                          .hart_id = 1,
-                                          .isa_strtab_index = 1,
-                                      },
-                              },
-                          .flags = 0,
-                          .logical_ids = {1, 0, 0, 0},
-                          .logical_id_count = 1,
+          .entity = {
+              .discriminant = ZBI_TOPOLOGY_ENTITY_PROCESSOR,
+              .processor = {
+                  .architecture_info = {
+                      .discriminant = ZBI_TOPOLOGY_ARCHITECTURE_INFO_RISCV64,
+                      .riscv64 = {
+                          .hart_id = 1,
+                          .isa_strtab_index = 1,
                       },
+                  },
+                  .flags = 0,
+                  .logical_ids = {1, 0, 0, 0},
+                  .logical_id_count = 1,
               },
+          },
           .parent_index = 1,
       },
 
       // cluster1
       zbi_topology_node_t{
-          .entity =
-              {
-                  .discriminant = ZBI_TOPOLOGY_ENTITY_CLUSTER,
-                  .cluster =
-                      {
-                          .performance_class = 0x7F,
-                      },
+          .entity = {
+              .discriminant = ZBI_TOPOLOGY_ENTITY_CLUSTER,
+              .cluster = {
+                  .performance_class = 0x7F,
               },
+          },
           .parent_index = 0,
       },
 
       // cpu@2
       zbi_topology_node_t{
-          .entity =
-              {
-                  .discriminant = ZBI_TOPOLOGY_ENTITY_PROCESSOR,
-                  .processor =
-                      {
-                          .architecture_info =
-                              {
-                                  .discriminant = ZBI_TOPOLOGY_ARCHITECTURE_INFO_RISCV64,
-                                  .riscv64 =
-                                      {
-                                          .hart_id = 2,
-                                          .isa_strtab_index = 1,
-                                      },
-                              },
-                          .flags = 0,
-                          .logical_ids = {2, 0, 0, 0},
-                          .logical_id_count = 1,
+          .entity = {
+              .discriminant = ZBI_TOPOLOGY_ENTITY_PROCESSOR,
+              .processor = {
+                  .architecture_info = {
+                      .discriminant = ZBI_TOPOLOGY_ARCHITECTURE_INFO_RISCV64,
+                      .riscv64 = {
+                          .hart_id = 2,
+                          .isa_strtab_index = 1,
                       },
+                  },
+                  .flags = 0,
+                  .logical_ids = {2, 0, 0, 0},
+                  .logical_id_count = 1,
               },
+          },
           .parent_index = 4,
       },
 
       // cpu@3
       zbi_topology_node_t{
-          .entity =
-              {
-                  .discriminant = ZBI_TOPOLOGY_ENTITY_PROCESSOR,
-                  .processor =
-                      {
-                          .architecture_info =
-                              {
-                                  .discriminant = ZBI_TOPOLOGY_ARCHITECTURE_INFO_RISCV64,
-                                  .riscv64 =
-                                      {
-                                          .hart_id = 3,
-                                          .isa_strtab_index = 1,
-                                      },
-                              },
-                          .flags = ZBI_TOPOLOGY_PROCESSOR_FLAGS_PRIMARY,
-                          .logical_ids = {0, 0, 0, 0},
-                          .logical_id_count = 1,
+          .entity = {
+              .discriminant = ZBI_TOPOLOGY_ENTITY_PROCESSOR,
+              .processor = {
+                  .architecture_info = {
+                      .discriminant = ZBI_TOPOLOGY_ARCHITECTURE_INFO_RISCV64,
+                      .riscv64 = {
+                          .hart_id = 3,
+                          .isa_strtab_index = 1,
                       },
+                  },
+                  .flags = ZBI_TOPOLOGY_PROCESSOR_FLAGS_PRIMARY,
+                  .logical_ids = {0, 0, 0, 0},
+                  .logical_id_count = 1,
               },
+          },
           .parent_index = 4,
       },
   };
@@ -313,175 +301,147 @@ TEST_F(RiscvDevicetreeCpuTopologyItemTest, CpuNodesWithNestedClusters) {
 
       // cluster0
       zbi_topology_node_t{
-          .entity =
-              {
-                  .discriminant = ZBI_TOPOLOGY_ENTITY_CLUSTER,
-                  .cluster =
-                      {
-                          .performance_class = 0xFF,
-                      },
+          .entity = {
+              .discriminant = ZBI_TOPOLOGY_ENTITY_CLUSTER,
+              .cluster = {
+                  .performance_class = 0xFF,
               },
+          },
           .parent_index = 0,
       },
 
       // cluster0
       zbi_topology_node_t{
-          .entity =
-              {
-                  .discriminant = ZBI_TOPOLOGY_ENTITY_CLUSTER,
-                  .cluster =
-                      {
-                          .performance_class = 0xFF,
-                      },
+          .entity = {
+              .discriminant = ZBI_TOPOLOGY_ENTITY_CLUSTER,
+              .cluster = {
+                  .performance_class = 0xFF,
               },
+          },
           .parent_index = 1,
       },
 
       // cluster0
       zbi_topology_node_t{
-          .entity =
-              {
-                  .discriminant = ZBI_TOPOLOGY_ENTITY_CLUSTER,
-                  .cluster =
-                      {
-                          .performance_class = 0xFF,
-                      },
+          .entity = {
+              .discriminant = ZBI_TOPOLOGY_ENTITY_CLUSTER,
+              .cluster = {
+                  .performance_class = 0xFF,
               },
+          },
           .parent_index = 2,
       },
 
       // cpu@0
       zbi_topology_node_t{
-          .entity =
-              {
-                  .discriminant = ZBI_TOPOLOGY_ENTITY_PROCESSOR,
-                  .processor =
-                      {
-                          .architecture_info =
-                              {
-                                  .discriminant = ZBI_TOPOLOGY_ARCHITECTURE_INFO_RISCV64,
-                                  .riscv64 =
-                                      {
-                                          .hart_id = 0,
-                                          .isa_strtab_index = 1,
-                                      },
-                              },
-                          .flags = 0,
-                          .logical_ids = {3, 0, 0, 0},
-                          .logical_id_count = 1,
+          .entity = {
+              .discriminant = ZBI_TOPOLOGY_ENTITY_PROCESSOR,
+              .processor = {
+                  .architecture_info = {
+                      .discriminant = ZBI_TOPOLOGY_ARCHITECTURE_INFO_RISCV64,
+                      .riscv64 = {
+                          .hart_id = 0,
+                          .isa_strtab_index = 1,
                       },
+                  },
+                  .flags = 0,
+                  .logical_ids = {3, 0, 0, 0},
+                  .logical_id_count = 1,
               },
+          },
           .parent_index = 3,
       },
 
       // cpu@1
       zbi_topology_node_t{
-          .entity =
-              {
-                  .discriminant = ZBI_TOPOLOGY_ENTITY_PROCESSOR,
-                  .processor =
-                      {
-                          .architecture_info =
-                              {
-                                  .discriminant = ZBI_TOPOLOGY_ARCHITECTURE_INFO_RISCV64,
-                                  .riscv64 =
-                                      {
-                                          .hart_id = 1,
-                                          .isa_strtab_index = 1,
-                                      },
-                              },
-                          .flags = 0,
-                          .logical_ids = {1, 0, 0, 0},
-                          .logical_id_count = 1,
+          .entity = {
+              .discriminant = ZBI_TOPOLOGY_ENTITY_PROCESSOR,
+              .processor = {
+                  .architecture_info = {
+                      .discriminant = ZBI_TOPOLOGY_ARCHITECTURE_INFO_RISCV64,
+                      .riscv64 = {
+                          .hart_id = 1,
+                          .isa_strtab_index = 1,
                       },
+                  },
+                  .flags = 0,
+                  .logical_ids = {1, 0, 0, 0},
+                  .logical_id_count = 1,
               },
+          },
           .parent_index = 3,
       },
 
       // cluster1
       zbi_topology_node_t{
-          .entity =
-              {
-                  .discriminant = ZBI_TOPOLOGY_ENTITY_CLUSTER,
-                  .cluster =
-                      {
-                          .performance_class = 0x7F,
-                      },
+          .entity = {
+              .discriminant = ZBI_TOPOLOGY_ENTITY_CLUSTER,
+              .cluster = {
+                  .performance_class = 0x7F,
               },
+          },
           .parent_index = 0,
       },
 
       // cluster0
       zbi_topology_node_t{
-          .entity =
-              {
-                  .discriminant = ZBI_TOPOLOGY_ENTITY_CLUSTER,
-                  .cluster =
-                      {
-                          .performance_class = 0x7F,
-                      },
+          .entity = {
+              .discriminant = ZBI_TOPOLOGY_ENTITY_CLUSTER,
+              .cluster = {
+                  .performance_class = 0x7F,
               },
+          },
           .parent_index = 6,
       },
 
       // cluster2
       zbi_topology_node_t{
-          .entity =
-              {
-                  .discriminant = ZBI_TOPOLOGY_ENTITY_CLUSTER,
-                  .cluster =
-                      {
-                          .performance_class = 0x7F,
-                      },
+          .entity = {
+              .discriminant = ZBI_TOPOLOGY_ENTITY_CLUSTER,
+              .cluster = {
+                  .performance_class = 0x7F,
               },
+          },
           .parent_index = 7,
       },
 
       // cpu@2
       zbi_topology_node_t{
-          .entity =
-              {
-                  .discriminant = ZBI_TOPOLOGY_ENTITY_PROCESSOR,
-                  .processor =
-                      {
-                          .architecture_info =
-                              {
-                                  .discriminant = ZBI_TOPOLOGY_ARCHITECTURE_INFO_RISCV64,
-                                  .riscv64 =
-                                      {
-                                          .hart_id = 2,
-                                          .isa_strtab_index = 1,
-                                      },
-                              },
-                          .flags = 0,
-                          .logical_ids = {2, 0, 0, 0},
-                          .logical_id_count = 1,
+          .entity = {
+              .discriminant = ZBI_TOPOLOGY_ENTITY_PROCESSOR,
+              .processor = {
+                  .architecture_info = {
+                      .discriminant = ZBI_TOPOLOGY_ARCHITECTURE_INFO_RISCV64,
+                      .riscv64 = {
+                          .hart_id = 2,
+                          .isa_strtab_index = 1,
                       },
+                  },
+                  .flags = 0,
+                  .logical_ids = {2, 0, 0, 0},
+                  .logical_id_count = 1,
               },
+          },
           .parent_index = 8,
       },
 
       // cpu@3
       zbi_topology_node_t{
-          .entity =
-              {
-                  .discriminant = ZBI_TOPOLOGY_ENTITY_PROCESSOR,
-                  .processor =
-                      {
-                          .architecture_info =
-                              {
-                                  .discriminant = ZBI_TOPOLOGY_ARCHITECTURE_INFO_RISCV64,
-                                  .riscv64 =
-                                      {
-                                          .hart_id = 3,
-                                          .isa_strtab_index = 1,
-                                      },
-                              },
-                          .flags = ZBI_TOPOLOGY_PROCESSOR_FLAGS_PRIMARY,
-                          .logical_ids = {0, 0, 0, 0},
-                          .logical_id_count = 1,
+          .entity = {
+              .discriminant = ZBI_TOPOLOGY_ENTITY_PROCESSOR,
+              .processor = {
+                  .architecture_info = {
+                      .discriminant = ZBI_TOPOLOGY_ARCHITECTURE_INFO_RISCV64,
+                      .riscv64 = {
+                          .hart_id = 3,
+                          .isa_strtab_index = 1,
                       },
+                  },
+                  .flags = ZBI_TOPOLOGY_PROCESSOR_FLAGS_PRIMARY,
+                  .logical_ids = {0, 0, 0, 0},
+                  .logical_id_count = 1,
               },
+          },
           .parent_index = 8,
       },
   };
@@ -518,97 +478,81 @@ TEST_F(RiscvDevicetreeCpuTopologyItemTest, CpuNodesWithoutCpuMap) {
   constexpr std::array kExpectedTopology = {
       // cpu@0
       zbi_topology_node_t{
-          .entity =
-              {
-                  .discriminant = ZBI_TOPOLOGY_ENTITY_PROCESSOR,
-                  .processor =
-                      {
-                          .architecture_info =
-                              {
-                                  .discriminant = ZBI_TOPOLOGY_ARCHITECTURE_INFO_RISCV64,
-                                  .riscv64 =
-                                      {
-                                          .hart_id = 0,
-                                          .isa_strtab_index = 1,
-                                      },
-                              },
-                          .flags = 0,
-                          .logical_ids = {3, 0, 0, 0},
-                          .logical_id_count = 1,
+          .entity = {
+              .discriminant = ZBI_TOPOLOGY_ENTITY_PROCESSOR,
+              .processor = {
+                  .architecture_info = {
+                      .discriminant = ZBI_TOPOLOGY_ARCHITECTURE_INFO_RISCV64,
+                      .riscv64 = {
+                          .hart_id = 0,
+                          .isa_strtab_index = 1,
                       },
+                  },
+                  .flags = 0,
+                  .logical_ids = {3, 0, 0, 0},
+                  .logical_id_count = 1,
               },
+          },
           .parent_index = ZBI_TOPOLOGY_NO_PARENT,
       },
 
       // cpu@1
       zbi_topology_node_t{
-          .entity =
-              {
-                  .discriminant = ZBI_TOPOLOGY_ENTITY_PROCESSOR,
-                  .processor =
-                      {
-                          .architecture_info =
-                              {
-                                  .discriminant = ZBI_TOPOLOGY_ARCHITECTURE_INFO_RISCV64,
-                                  .riscv64 =
-                                      {
-                                          .hart_id = 1,
-                                          .isa_strtab_index = 1,
-                                      },
-                              },
-                          .flags = 0,
-                          .logical_ids = {1, 0, 0, 0},
-                          .logical_id_count = 1,
+          .entity = {
+              .discriminant = ZBI_TOPOLOGY_ENTITY_PROCESSOR,
+              .processor = {
+                  .architecture_info = {
+                      .discriminant = ZBI_TOPOLOGY_ARCHITECTURE_INFO_RISCV64,
+                      .riscv64 = {
+                          .hart_id = 1,
+                          .isa_strtab_index = 1,
                       },
+                  },
+                  .flags = 0,
+                  .logical_ids = {1, 0, 0, 0},
+                  .logical_id_count = 1,
               },
+          },
           .parent_index = ZBI_TOPOLOGY_NO_PARENT,
       },
 
       // cpu@2
       zbi_topology_node_t{
-          .entity =
-              {
-                  .discriminant = ZBI_TOPOLOGY_ENTITY_PROCESSOR,
-                  .processor =
-                      {
-                          .architecture_info =
-                              {
-                                  .discriminant = ZBI_TOPOLOGY_ARCHITECTURE_INFO_RISCV64,
-                                  .riscv64 =
-                                      {
-                                          .hart_id = 2,
-                                          .isa_strtab_index = 1,
-                                      },
-                              },
-                          .flags = 0,
-                          .logical_ids = {2, 0, 0, 0},
-                          .logical_id_count = 1,
+          .entity = {
+              .discriminant = ZBI_TOPOLOGY_ENTITY_PROCESSOR,
+              .processor = {
+                  .architecture_info = {
+                      .discriminant = ZBI_TOPOLOGY_ARCHITECTURE_INFO_RISCV64,
+                      .riscv64 = {
+                          .hart_id = 2,
+                          .isa_strtab_index = 1,
                       },
+                  },
+                  .flags = 0,
+                  .logical_ids = {2, 0, 0, 0},
+                  .logical_id_count = 1,
               },
+          },
           .parent_index = ZBI_TOPOLOGY_NO_PARENT,
       },
 
       // cpu@3
       zbi_topology_node_t{
-          .entity =
-              {
-                  .discriminant = ZBI_TOPOLOGY_ENTITY_PROCESSOR,
-                  .processor =
-                      {
-                          .architecture_info =
-                              {
-                                  .discriminant = ZBI_TOPOLOGY_ARCHITECTURE_INFO_RISCV64,
-                                  .riscv64 =
-                                      {
-                                          .hart_id = 3,
-                                          .isa_strtab_index = 1,
-                                      },
-                              },
-                          .flags = ZBI_TOPOLOGY_PROCESSOR_FLAGS_PRIMARY,
-                          .logical_ids = {0, 0, 0, 0},
-                          .logical_id_count = 1,
+          .entity = {
+              .discriminant = ZBI_TOPOLOGY_ENTITY_PROCESSOR,
+              .processor = {
+                  .architecture_info = {
+                      .discriminant = ZBI_TOPOLOGY_ARCHITECTURE_INFO_RISCV64,
+                      .riscv64 = {
+                          .hart_id = 3,
+                          .isa_strtab_index = 1,
                       },
+                  },
+                  .flags = ZBI_TOPOLOGY_PROCESSOR_FLAGS_PRIMARY,
+                  .logical_ids = {0, 0, 0, 0},
+                  .logical_id_count = 1,
               },
+          },
           .parent_index = ZBI_TOPOLOGY_NO_PARENT,
       },
   };
@@ -645,110 +589,92 @@ TEST_F(RiscvDevicetreeCpuTopologyItemTest, Qemu) {
   constexpr std::array kExpectedTopology = {
       // cluster0
       zbi_topology_node_t{
-          .entity =
-              {
-                  .discriminant = ZBI_TOPOLOGY_ENTITY_CLUSTER,
-                  .cluster =
-                      {
-                          .performance_class = 0x1,
-                      },
+          .entity = {
+              .discriminant = ZBI_TOPOLOGY_ENTITY_CLUSTER,
+              .cluster = {
+                  .performance_class = 0x1,
               },
+          },
           .parent_index = ZBI_TOPOLOGY_NO_PARENT,
       },
 
       // cpu@0
       zbi_topology_node_t{
-          .entity =
-              {
-                  .discriminant = ZBI_TOPOLOGY_ENTITY_PROCESSOR,
-                  .processor =
-                      {
-                          .architecture_info =
-                              {
-                                  .discriminant = ZBI_TOPOLOGY_ARCHITECTURE_INFO_RISCV64,
-                                  .riscv64 =
-                                      {
-                                          .hart_id = 0,
-                                          .isa_strtab_index = 1,
-                                      },
-                              },
-                          .flags = 0,
-                          .logical_ids = {3, 0, 0, 0},
-                          .logical_id_count = 1,
+          .entity = {
+              .discriminant = ZBI_TOPOLOGY_ENTITY_PROCESSOR,
+              .processor = {
+                  .architecture_info = {
+                      .discriminant = ZBI_TOPOLOGY_ARCHITECTURE_INFO_RISCV64,
+                      .riscv64 = {
+                          .hart_id = 0,
+                          .isa_strtab_index = 1,
                       },
+                  },
+                  .flags = 0,
+                  .logical_ids = {3, 0, 0, 0},
+                  .logical_id_count = 1,
               },
+          },
           .parent_index = 0,
       },
 
       // cpu@1
       zbi_topology_node_t{
-          .entity =
-              {
-                  .discriminant = ZBI_TOPOLOGY_ENTITY_PROCESSOR,
-                  .processor =
-                      {
-                          .architecture_info =
-                              {
-                                  .discriminant = ZBI_TOPOLOGY_ARCHITECTURE_INFO_RISCV64,
-                                  .riscv64 =
-                                      {
-                                          .hart_id = 1,
-                                          .isa_strtab_index = 1,
-                                      },
-                              },
-                          .flags = 0,
-                          .logical_ids = {1, 0, 0, 0},
-                          .logical_id_count = 1,
+          .entity = {
+              .discriminant = ZBI_TOPOLOGY_ENTITY_PROCESSOR,
+              .processor = {
+                  .architecture_info = {
+                      .discriminant = ZBI_TOPOLOGY_ARCHITECTURE_INFO_RISCV64,
+                      .riscv64 = {
+                          .hart_id = 1,
+                          .isa_strtab_index = 1,
                       },
+                  },
+                  .flags = 0,
+                  .logical_ids = {1, 0, 0, 0},
+                  .logical_id_count = 1,
               },
+          },
           .parent_index = 0,
       },
 
       // cpu@2
       zbi_topology_node_t{
-          .entity =
-              {
-                  .discriminant = ZBI_TOPOLOGY_ENTITY_PROCESSOR,
-                  .processor =
-                      {
-                          .architecture_info =
-                              {
-                                  .discriminant = ZBI_TOPOLOGY_ARCHITECTURE_INFO_RISCV64,
-                                  .riscv64 =
-                                      {
-                                          .hart_id = 2,
-                                          .isa_strtab_index = 1,
-                                      },
-                              },
-                          .flags = 0,
-                          .logical_ids = {2, 0, 0, 0},
-                          .logical_id_count = 1,
+          .entity = {
+              .discriminant = ZBI_TOPOLOGY_ENTITY_PROCESSOR,
+              .processor = {
+                  .architecture_info = {
+                      .discriminant = ZBI_TOPOLOGY_ARCHITECTURE_INFO_RISCV64,
+                      .riscv64 = {
+                          .hart_id = 2,
+                          .isa_strtab_index = 1,
                       },
+                  },
+                  .flags = 0,
+                  .logical_ids = {2, 0, 0, 0},
+                  .logical_id_count = 1,
               },
+          },
           .parent_index = 0,
       },
 
       // cpu@3
       zbi_topology_node_t{
-          .entity =
-              {
-                  .discriminant = ZBI_TOPOLOGY_ENTITY_PROCESSOR,
-                  .processor =
-                      {
-                          .architecture_info =
-                              {
-                                  .discriminant = ZBI_TOPOLOGY_ARCHITECTURE_INFO_RISCV64,
-                                  .riscv64 =
-                                      {
-                                          .hart_id = 3,
-                                          .isa_strtab_index = 1,
-                                      },
-                              },
-                          .flags = ZBI_TOPOLOGY_PROCESSOR_FLAGS_PRIMARY,
-                          .logical_ids = {0, 0, 0, 0},
-                          .logical_id_count = 1,
+          .entity = {
+              .discriminant = ZBI_TOPOLOGY_ENTITY_PROCESSOR,
+              .processor = {
+                  .architecture_info = {
+                      .discriminant = ZBI_TOPOLOGY_ARCHITECTURE_INFO_RISCV64,
+                      .riscv64 = {
+                          .hart_id = 3,
+                          .isa_strtab_index = 1,
                       },
+                  },
+                  .flags = ZBI_TOPOLOGY_PROCESSOR_FLAGS_PRIMARY,
+                  .logical_ids = {0, 0, 0, 0},
+                  .logical_id_count = 1,
               },
+          },
           .parent_index = 0,
       },
   };
@@ -810,97 +736,81 @@ TEST_F(RiscvDevicetreeCpuTopologyItemTest, VisionFive2) {
 
       // cpu@1
       zbi_topology_node_t{
-          .entity =
-              {
-                  .discriminant = ZBI_TOPOLOGY_ENTITY_PROCESSOR,
-                  .processor =
-                      {
-                          .architecture_info =
-                              {
-                                  .discriminant = ZBI_TOPOLOGY_ARCHITECTURE_INFO_RISCV64,
-                                  .riscv64 =
-                                      {
-                                          .hart_id = 1,
-                                          .isa_strtab_index = 1,
-                                      },
-                              },
-                          .flags = 0,
-                          .logical_ids = {2, 0, 0, 0},
-                          .logical_id_count = 1,
+          .entity = {
+              .discriminant = ZBI_TOPOLOGY_ENTITY_PROCESSOR,
+              .processor = {
+                  .architecture_info = {
+                      .discriminant = ZBI_TOPOLOGY_ARCHITECTURE_INFO_RISCV64,
+                      .riscv64 = {
+                          .hart_id = 1,
+                          .isa_strtab_index = 1,
                       },
+                  },
+                  .flags = 0,
+                  .logical_ids = {2, 0, 0, 0},
+                  .logical_id_count = 1,
               },
+          },
           .parent_index = ZBI_TOPOLOGY_NO_PARENT,
       },
 
       // cpu@2
       zbi_topology_node_t{
-          .entity =
-              {
-                  .discriminant = ZBI_TOPOLOGY_ENTITY_PROCESSOR,
-                  .processor =
-                      {
-                          .architecture_info =
-                              {
-                                  .discriminant = ZBI_TOPOLOGY_ARCHITECTURE_INFO_RISCV64,
-                                  .riscv64 =
-                                      {
-                                          .hart_id = 2,
-                                          .isa_strtab_index = 1,
-                                      },
-                              },
-                          .flags = 0,
-                          .logical_ids = {1, 0, 0, 0},
-                          .logical_id_count = 1,
+          .entity = {
+              .discriminant = ZBI_TOPOLOGY_ENTITY_PROCESSOR,
+              .processor = {
+                  .architecture_info = {
+                      .discriminant = ZBI_TOPOLOGY_ARCHITECTURE_INFO_RISCV64,
+                      .riscv64 = {
+                          .hart_id = 2,
+                          .isa_strtab_index = 1,
                       },
+                  },
+                  .flags = 0,
+                  .logical_ids = {1, 0, 0, 0},
+                  .logical_id_count = 1,
               },
+          },
           .parent_index = ZBI_TOPOLOGY_NO_PARENT,
       },
 
       // cpu@3
       zbi_topology_node_t{
-          .entity =
-              {
-                  .discriminant = ZBI_TOPOLOGY_ENTITY_PROCESSOR,
-                  .processor =
-                      {
-                          .architecture_info =
-                              {
-                                  .discriminant = ZBI_TOPOLOGY_ARCHITECTURE_INFO_RISCV64,
-                                  .riscv64 =
-                                      {
-                                          .hart_id = 3,
-                                          .isa_strtab_index = 1,
-                                      },
-                              },
-                          .flags = ZBI_TOPOLOGY_PROCESSOR_FLAGS_PRIMARY,
-                          .logical_ids = {0, 0, 0, 0},
-                          .logical_id_count = 1,
+          .entity = {
+              .discriminant = ZBI_TOPOLOGY_ENTITY_PROCESSOR,
+              .processor = {
+                  .architecture_info = {
+                      .discriminant = ZBI_TOPOLOGY_ARCHITECTURE_INFO_RISCV64,
+                      .riscv64 = {
+                          .hart_id = 3,
+                          .isa_strtab_index = 1,
                       },
+                  },
+                  .flags = ZBI_TOPOLOGY_PROCESSOR_FLAGS_PRIMARY,
+                  .logical_ids = {0, 0, 0, 0},
+                  .logical_id_count = 1,
               },
+          },
           .parent_index = ZBI_TOPOLOGY_NO_PARENT,
       },
 
       // cpu@4
       zbi_topology_node_t{
-          .entity =
-              {
-                  .discriminant = ZBI_TOPOLOGY_ENTITY_PROCESSOR,
-                  .processor =
-                      {
-                          .architecture_info =
-                              {
-                                  .discriminant = ZBI_TOPOLOGY_ARCHITECTURE_INFO_RISCV64,
-                                  .riscv64 =
-                                      {
-                                          .hart_id = 4,
-                                          .isa_strtab_index = 1,
-                                      },
-                              },
-                          .flags = 0,
-                          .logical_ids = {3, 0, 0, 0},
-                          .logical_id_count = 1,
+          .entity = {
+              .discriminant = ZBI_TOPOLOGY_ENTITY_PROCESSOR,
+              .processor = {
+                  .architecture_info = {
+                      .discriminant = ZBI_TOPOLOGY_ARCHITECTURE_INFO_RISCV64,
+                      .riscv64 = {
+                          .hart_id = 4,
+                          .isa_strtab_index = 1,
                       },
+                  },
+                  .flags = 0,
+                  .logical_ids = {3, 0, 0, 0},
+                  .logical_id_count = 1,
               },
+          },
           .parent_index = ZBI_TOPOLOGY_NO_PARENT,
       },
   };
@@ -940,110 +850,92 @@ TEST_F(RiscvDevicetreeCpuTopologyItemTest, HifiveSifiveUnmatched) {
   constexpr std::array kExpectedTopology = {
       // cluster0
       zbi_topology_node_t{
-          .entity =
-              {
-                  .discriminant = ZBI_TOPOLOGY_ENTITY_CLUSTER,
-                  .cluster =
-                      {
-                          .performance_class = 0x1,
-                      },
+          .entity = {
+              .discriminant = ZBI_TOPOLOGY_ENTITY_CLUSTER,
+              .cluster = {
+                  .performance_class = 0x1,
               },
+          },
           .parent_index = ZBI_TOPOLOGY_NO_PARENT,
       },
 
       // cpu@3
       zbi_topology_node_t{
-          .entity =
-              {
-                  .discriminant = ZBI_TOPOLOGY_ENTITY_PROCESSOR,
-                  .processor =
-                      {
-                          .architecture_info =
-                              {
-                                  .discriminant = ZBI_TOPOLOGY_ARCHITECTURE_INFO_RISCV64,
-                                  .riscv64 =
-                                      {
-                                          .hart_id = 3,
-                                          .isa_strtab_index = 1,
-                                      },
-                              },
-                          .flags = 0,
-                          .logical_ids = {3, 0, 0, 0},
-                          .logical_id_count = 1,
+          .entity = {
+              .discriminant = ZBI_TOPOLOGY_ENTITY_PROCESSOR,
+              .processor = {
+                  .architecture_info = {
+                      .discriminant = ZBI_TOPOLOGY_ARCHITECTURE_INFO_RISCV64,
+                      .riscv64 = {
+                          .hart_id = 3,
+                          .isa_strtab_index = 1,
                       },
+                  },
+                  .flags = 0,
+                  .logical_ids = {3, 0, 0, 0},
+                  .logical_id_count = 1,
               },
+          },
           .parent_index = 0,
       },
 
       // cpu@1
       zbi_topology_node_t{
-          .entity =
-              {
-                  .discriminant = ZBI_TOPOLOGY_ENTITY_PROCESSOR,
-                  .processor =
-                      {
-                          .architecture_info =
-                              {
-                                  .discriminant = ZBI_TOPOLOGY_ARCHITECTURE_INFO_RISCV64,
-                                  .riscv64 =
-                                      {
-                                          .hart_id = 1,
-                                          .isa_strtab_index = 1,
-                                      },
-                              },
-                          .flags = 0,
-                          .logical_ids = {1, 0, 0, 0},
-                          .logical_id_count = 1,
+          .entity = {
+              .discriminant = ZBI_TOPOLOGY_ENTITY_PROCESSOR,
+              .processor = {
+                  .architecture_info = {
+                      .discriminant = ZBI_TOPOLOGY_ARCHITECTURE_INFO_RISCV64,
+                      .riscv64 = {
+                          .hart_id = 1,
+                          .isa_strtab_index = 1,
                       },
+                  },
+                  .flags = 0,
+                  .logical_ids = {1, 0, 0, 0},
+                  .logical_id_count = 1,
               },
+          },
           .parent_index = 0,
       },
 
       // cpu@4
       zbi_topology_node_t{
-          .entity =
-              {
-                  .discriminant = ZBI_TOPOLOGY_ENTITY_PROCESSOR,
-                  .processor =
-                      {
-                          .architecture_info =
-                              {
-                                  .discriminant = ZBI_TOPOLOGY_ARCHITECTURE_INFO_RISCV64,
-                                  .riscv64 =
-                                      {
-                                          .hart_id = 4,
-                                          .isa_strtab_index = 1,
-                                      },
-                              },
-                          .flags = 0,
-                          .logical_ids = {2, 0, 0, 0},
-                          .logical_id_count = 1,
+          .entity = {
+              .discriminant = ZBI_TOPOLOGY_ENTITY_PROCESSOR,
+              .processor = {
+                  .architecture_info = {
+                      .discriminant = ZBI_TOPOLOGY_ARCHITECTURE_INFO_RISCV64,
+                      .riscv64 = {
+                          .hart_id = 4,
+                          .isa_strtab_index = 1,
                       },
+                  },
+                  .flags = 0,
+                  .logical_ids = {2, 0, 0, 0},
+                  .logical_id_count = 1,
               },
+          },
           .parent_index = 0,
       },
 
       // cpu@2
       zbi_topology_node_t{
-          .entity =
-              {
-                  .discriminant = ZBI_TOPOLOGY_ENTITY_PROCESSOR,
-                  .processor =
-                      {
-                          .architecture_info =
-                              {
-                                  .discriminant = ZBI_TOPOLOGY_ARCHITECTURE_INFO_RISCV64,
-                                  .riscv64 =
-                                      {
-                                          .hart_id = 2,
-                                          .isa_strtab_index = 1,
-                                      },
-                              },
-                          .flags = ZBI_TOPOLOGY_PROCESSOR_FLAGS_PRIMARY,
-                          .logical_ids = {0, 0, 0, 0},
-                          .logical_id_count = 1,
+          .entity = {
+              .discriminant = ZBI_TOPOLOGY_ENTITY_PROCESSOR,
+              .processor = {
+                  .architecture_info = {
+                      .discriminant = ZBI_TOPOLOGY_ARCHITECTURE_INFO_RISCV64,
+                      .riscv64 = {
+                          .hart_id = 2,
+                          .isa_strtab_index = 1,
                       },
+                  },
+                  .flags = ZBI_TOPOLOGY_PROCESSOR_FLAGS_PRIMARY,
+                  .logical_ids = {0, 0, 0, 0},
+                  .logical_id_count = 1,
               },
+          },
           .parent_index = 0,
       },
 
@@ -1103,227 +995,189 @@ TEST_F(RiscvDevicetreeCpuTopologyItemTest, HifiveSifiveUnmatched) {
 TEST_F(RiscvDevicetreeCpuTopologyItemTest, BananaPiF3) {
   constexpr std::string_view kHart0IsaString =
       "rv64imafdcv_zicsr_zifencei_zicbom_zicboz_zicbop_zihintpause_zicond_zba_zbb_zbc_zbs_svpbmt_sstc_sscofpmf_zicbom64";  // strtab index 1
-  constexpr std::array
-      kExpectedTopology =
-          {
-              // cluster0
-              zbi_topology_node_t{
-                  .entity =
-                      {
-                          .discriminant = ZBI_TOPOLOGY_ENTITY_CLUSTER,
-                          .cluster =
-                              {
-                                  .performance_class = 0xFF,
-                              },
-                      },
-                  .parent_index = ZBI_TOPOLOGY_NO_PARENT,
+  constexpr std::array kExpectedTopology = {
+      // cluster0
+      zbi_topology_node_t{
+          .entity = {
+              .discriminant = ZBI_TOPOLOGY_ENTITY_CLUSTER,
+              .cluster = {
+                  .performance_class = 0xFF,
               },
+          },
+          .parent_index = ZBI_TOPOLOGY_NO_PARENT,
+      },
 
-              // cpu@2
-              zbi_topology_node_t{
-                  .entity =
-                      {
-                          .discriminant = ZBI_TOPOLOGY_ENTITY_PROCESSOR,
-                          .processor =
-                              {
-                                  .architecture_info =
-                                      {
-                                          .discriminant = ZBI_TOPOLOGY_ARCHITECTURE_INFO_RISCV64,
-                                          .riscv64 =
-                                              {
-                                                  .hart_id = 0,
-                                                  .isa_strtab_index = 1,
-                                              },
-                                      },
-                                  .flags = 0,
-                                  .logical_ids = {2, 0, 0, 0},
-                                  .logical_id_count = 1,
-                              },
+      // cpu@2
+      zbi_topology_node_t{
+          .entity = {
+              .discriminant = ZBI_TOPOLOGY_ENTITY_PROCESSOR,
+              .processor = {
+                  .architecture_info = {
+                      .discriminant = ZBI_TOPOLOGY_ARCHITECTURE_INFO_RISCV64,
+                      .riscv64 = {
+                          .hart_id = 0,
+                          .isa_strtab_index = 1,
                       },
-                  .parent_index = 0,
+                  },
+                  .flags = 0,
+                  .logical_ids = {2, 0, 0, 0},
+                  .logical_id_count = 1,
               },
+          },
+          .parent_index = 0,
+      },
 
-              // cpu@1
-              zbi_topology_node_t{
-                  .entity =
-                      {
-                          .discriminant = ZBI_TOPOLOGY_ENTITY_PROCESSOR,
-                          .processor =
-                              {
-                                  .architecture_info =
-                                      {
-                                          .discriminant = ZBI_TOPOLOGY_ARCHITECTURE_INFO_RISCV64,
-                                          .riscv64 =
-                                              {
-                                                  .hart_id = 1,
-                                                  .isa_strtab_index = 1,
-                                              },
-                                      },
-                                  .flags = 0,
-                                  .logical_ids = {1, 0, 0, 0},
-                                  .logical_id_count = 1,
-                              },
+      // cpu@1
+      zbi_topology_node_t{
+          .entity = {
+              .discriminant = ZBI_TOPOLOGY_ENTITY_PROCESSOR,
+              .processor = {
+                  .architecture_info = {
+                      .discriminant = ZBI_TOPOLOGY_ARCHITECTURE_INFO_RISCV64,
+                      .riscv64 = {
+                          .hart_id = 1,
+                          .isa_strtab_index = 1,
                       },
-                  .parent_index = 0,
+                  },
+                  .flags = 0,
+                  .logical_ids = {1, 0, 0, 0},
+                  .logical_id_count = 1,
               },
+          },
+          .parent_index = 0,
+      },
 
-              // cpu@0
-              zbi_topology_node_t{
-                  .entity =
-                      {
-                          .discriminant = ZBI_TOPOLOGY_ENTITY_PROCESSOR,
-                          .processor =
-                              {
-                                  .architecture_info =
-                                      {
-                                          .discriminant = ZBI_TOPOLOGY_ARCHITECTURE_INFO_RISCV64,
-                                          .riscv64 =
-                                              {
-                                                  .hart_id = 2,
-                                                  .isa_strtab_index = 1,
-                                              },
-                                      },
-                                  .flags = ZBI_TOPOLOGY_PROCESSOR_FLAGS_PRIMARY,
-                                  .logical_ids = {0, 0, 0, 0},
-                                  .logical_id_count = 1,
-                              },
+      // cpu@0
+      zbi_topology_node_t{
+          .entity = {
+              .discriminant = ZBI_TOPOLOGY_ENTITY_PROCESSOR,
+              .processor = {
+                  .architecture_info = {
+                      .discriminant = ZBI_TOPOLOGY_ARCHITECTURE_INFO_RISCV64,
+                      .riscv64 = {
+                          .hart_id = 2,
+                          .isa_strtab_index = 1,
                       },
-                  .parent_index = 0,
+                  },
+                  .flags = ZBI_TOPOLOGY_PROCESSOR_FLAGS_PRIMARY,
+                  .logical_ids = {0, 0, 0, 0},
+                  .logical_id_count = 1,
               },
+          },
+          .parent_index = 0,
+      },
 
-              // cpu@3
-              zbi_topology_node_t{
-                  .entity =
-                      {
-                          .discriminant = ZBI_TOPOLOGY_ENTITY_PROCESSOR,
-                          .processor =
-                              {
-                                  .architecture_info =
-                                      {
-                                          .discriminant = ZBI_TOPOLOGY_ARCHITECTURE_INFO_RISCV64,
-                                          .riscv64 =
-                                              {
-                                                  .hart_id = 3,
-                                                  .isa_strtab_index = 1,
-                                              },
-                                      },
-                                  .flags = 0,
-                                  .logical_ids = {3, 0, 0, 0},
-                                  .logical_id_count = 1,
-                              },
+      // cpu@3
+      zbi_topology_node_t{
+          .entity = {
+              .discriminant = ZBI_TOPOLOGY_ENTITY_PROCESSOR,
+              .processor = {
+                  .architecture_info = {
+                      .discriminant = ZBI_TOPOLOGY_ARCHITECTURE_INFO_RISCV64,
+                      .riscv64 = {
+                          .hart_id = 3,
+                          .isa_strtab_index = 1,
                       },
-                  .parent_index = 0,
+                  },
+                  .flags = 0,
+                  .logical_ids = {3, 0, 0, 0},
+                  .logical_id_count = 1,
               },
+          },
+          .parent_index = 0,
+      },
 
-              // cluster1
-              zbi_topology_node_t{
-                  .entity =
-                      {
-                          .discriminant = ZBI_TOPOLOGY_ENTITY_CLUSTER,
-                          .cluster =
-                              {
-                                  .performance_class = 0xFF,
-                              },
-                      },
-                  .parent_index = ZBI_TOPOLOGY_NO_PARENT,
+      // cluster1
+      zbi_topology_node_t{
+          .entity = {
+              .discriminant = ZBI_TOPOLOGY_ENTITY_CLUSTER,
+              .cluster = {
+                  .performance_class = 0xFF,
               },
+          },
+          .parent_index = ZBI_TOPOLOGY_NO_PARENT,
+      },
 
-              // cpu@4
-              zbi_topology_node_t{
-                  .entity =
-                      {
-                          .discriminant = ZBI_TOPOLOGY_ENTITY_PROCESSOR,
-                          .processor =
-                              {
-                                  .architecture_info =
-                                      {
-                                          .discriminant = ZBI_TOPOLOGY_ARCHITECTURE_INFO_RISCV64,
-                                          .riscv64 =
-                                              {
-                                                  .hart_id = 4,
-                                                  .isa_strtab_index = 1,
-                                              },
-                                      },
-                                  .flags = 0,
-                                  .logical_ids = {4, 0, 0, 0},
-                                  .logical_id_count = 1,
-                              },
+      // cpu@4
+      zbi_topology_node_t{
+          .entity = {
+              .discriminant = ZBI_TOPOLOGY_ENTITY_PROCESSOR,
+              .processor = {
+                  .architecture_info = {
+                      .discriminant = ZBI_TOPOLOGY_ARCHITECTURE_INFO_RISCV64,
+                      .riscv64 = {
+                          .hart_id = 4,
+                          .isa_strtab_index = 1,
                       },
-                  .parent_index = 5,
+                  },
+                  .flags = 0,
+                  .logical_ids = {4, 0, 0, 0},
+                  .logical_id_count = 1,
               },
+          },
+          .parent_index = 5,
+      },
 
-              // cpu@5
-              zbi_topology_node_t{
-                  .entity =
-                      {
-                          .discriminant = ZBI_TOPOLOGY_ENTITY_PROCESSOR,
-                          .processor =
-                              {
-                                  .architecture_info =
-                                      {
-                                          .discriminant = ZBI_TOPOLOGY_ARCHITECTURE_INFO_RISCV64,
-                                          .riscv64 =
-                                              {
-                                                  .hart_id = 5,
-                                                  .isa_strtab_index = 1,
-                                              },
-                                      },
-                                  .flags = 0,
-                                  .logical_ids = {5, 0, 0, 0},
-                                  .logical_id_count = 1,
-                              },
+      // cpu@5
+      zbi_topology_node_t{
+          .entity = {
+              .discriminant = ZBI_TOPOLOGY_ENTITY_PROCESSOR,
+              .processor = {
+                  .architecture_info = {
+                      .discriminant = ZBI_TOPOLOGY_ARCHITECTURE_INFO_RISCV64,
+                      .riscv64 = {
+                          .hart_id = 5,
+                          .isa_strtab_index = 1,
                       },
-                  .parent_index = 5,
+                  },
+                  .flags = 0,
+                  .logical_ids = {5, 0, 0, 0},
+                  .logical_id_count = 1,
               },
+          },
+          .parent_index = 5,
+      },
 
-              // cpu@6
-              zbi_topology_node_t{
-                  .entity =
-                      {
-                          .discriminant = ZBI_TOPOLOGY_ENTITY_PROCESSOR,
-                          .processor =
-                              {
-                                  .architecture_info =
-                                      {
-                                          .discriminant = ZBI_TOPOLOGY_ARCHITECTURE_INFO_RISCV64,
-                                          .riscv64 =
-                                              {
-                                                  .hart_id = 6,
-                                                  .isa_strtab_index = 1,
-                                              },
-                                      },
-                                  .flags = 0,
-                                  .logical_ids = {6, 0, 0, 0},
-                                  .logical_id_count = 1,
-                              },
+      // cpu@6
+      zbi_topology_node_t{
+          .entity = {
+              .discriminant = ZBI_TOPOLOGY_ENTITY_PROCESSOR,
+              .processor = {
+                  .architecture_info = {
+                      .discriminant = ZBI_TOPOLOGY_ARCHITECTURE_INFO_RISCV64,
+                      .riscv64 = {
+                          .hart_id = 6,
+                          .isa_strtab_index = 1,
                       },
-                  .parent_index = 5,
+                  },
+                  .flags = 0,
+                  .logical_ids = {6, 0, 0, 0},
+                  .logical_id_count = 1,
               },
+          },
+          .parent_index = 5,
+      },
 
-              // cpu@7
-              zbi_topology_node_t{
-                  .entity =
-                      {
-                          .discriminant = ZBI_TOPOLOGY_ENTITY_PROCESSOR,
-                          .processor =
-                              {
-                                  .architecture_info =
-                                      {
-                                          .discriminant = ZBI_TOPOLOGY_ARCHITECTURE_INFO_RISCV64,
-                                          .riscv64 =
-                                              {
-                                                  .hart_id = 7,
-                                                  .isa_strtab_index = 1,
-                                              },
-                                      },
-                                  .flags = 0,
-                                  .logical_ids = {7, 0, 0, 0},
-                                  .logical_id_count = 1,
-                              },
+      // cpu@7
+      zbi_topology_node_t{
+          .entity = {
+              .discriminant = ZBI_TOPOLOGY_ENTITY_PROCESSOR,
+              .processor = {
+                  .architecture_info = {
+                      .discriminant = ZBI_TOPOLOGY_ARCHITECTURE_INFO_RISCV64,
+                      .riscv64 = {
+                          .hart_id = 7,
+                          .isa_strtab_index = 1,
                       },
-                  .parent_index = 5,
+                  },
+                  .flags = 0,
+                  .logical_ids = {7, 0, 0, 0},
+                  .logical_id_count = 1,
               },
-          };
+          },
+          .parent_index = 5,
+      },
+  };
 
   std::array<std::byte, 1024> image_buffer;
   zbitl::Image<std::span<std::byte>> image(image_buffer);

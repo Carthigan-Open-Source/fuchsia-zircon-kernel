@@ -9,8 +9,10 @@
 
 #include <lib/boot-shim/tty.h>
 #include <lib/uart/all.h>
+#include <lib/uart/ns8250.h>
 #include <lib/zbi-format/memory.h>
 
+#include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <span>

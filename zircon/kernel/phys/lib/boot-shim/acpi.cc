@@ -4,6 +4,7 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
+#include <lib/acpi_lite.h>
 #include <lib/acpi_lite/debug_port.h>
 #include <lib/boot-shim/acpi.h>
 

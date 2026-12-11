@@ -6,7 +6,9 @@
 
 #include <lib/arch/riscv64/system.h>
 #include <lib/code-patching/code-patches.h>
+#include <lib/zbi-format/driver-config.h>
 #include <zircon/assert.h>
+#include <zircon/compiler.h>
 
 #include <phys/handoff-prep/handoff-prep.h>
 #include <phys/handoff/handoff.h>

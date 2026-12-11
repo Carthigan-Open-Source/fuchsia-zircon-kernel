@@ -16,8 +16,8 @@ library_headers("headers") {
     # <phys/output/log.h> has #include <phys/allocation/allocation.h>.
     "//zircon/kernel/phys/allocation:headers",
 
-    # <phys/output/stdout.h> and <phys/output/uart.h> have #include
-    # <lib/uart/all.h>.
+    # <phys/output/stdout.h> has #include <lib/uart/all.h>.
+    # <phys/output/uart.h> has #include <lib/uart/all.h>.
     "//zircon/system/ulib/uart:headers",
   ]
 
@@ -43,6 +43,7 @@ static_library("output") {
     "//zircon/kernel/lib/libc",
     "//zircon/kernel/phys/address-space:headers",
     "//zircon/kernel/phys/allocation",
+    "//zircon/kernel/phys/lib/memalloc:range.headers",
     "//zircon/system/ulib/fbl",
     "//zircon/system/ulib/uart",
   ]

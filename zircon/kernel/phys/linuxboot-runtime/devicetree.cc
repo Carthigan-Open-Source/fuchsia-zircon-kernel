@@ -15,15 +15,14 @@
 #include <lib/memalloc/range.h>
 #include <lib/zbitl/error-stdio.h>
 #include <lib/zbitl/items/bootloader-file.h>
+#include <stddef.h>
+#include <string.h>
 #include <zircon/assert.h>
 
-#include <cstddef>
-#include <cstring>
-
 #include <fbl/alloc_checker.h>
+#include <ktl/algorithm.h>
 #include <ktl/array.h>
 #include <ktl/limits.h>
-#include <ktl/type_traits.h>
 #include <phys/address-space/address-space.h>
 #include <phys/allocation/allocation.h>
 #include <phys/boot-options.h>
