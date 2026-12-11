@@ -46,7 +46,6 @@ Lock<CriticalMutex>* rust_process_dispatcher_state_get_lock(const void* state);
 JobDispatcher* rust_process_dispatcher_job(const ProcessDispatcher* process);
 Exceptionate* rust_process_dispatcher_debug_exceptionate(ProcessDispatcher* process);
 ShareableProcessState* rust_process_dispatcher_shareable_state(const ProcessDispatcher* process);
-ProcessDispatcher* rust_process_dispatcher_lookup_process_by_id(zx_koid_t koid);
 void rust_process_dispatcher_on_process_start_for_job_debugger(
     ProcessDispatcher* process, ThreadDispatcher* thread, const arch_exception_context_t* context);
 }  // extern "C"
@@ -65,12 +64,6 @@ class ProcessDispatcher final : public Dispatcher, public fbl::Recyclable<Proces
   fbl::RefPtr<JobDispatcher> job() const;
 
   Exceptionate* debug_exceptionate() { return rust_process_dispatcher_debug_exceptionate(this); }
-
-  // Look up a process given its koid.
-  // Returns nullptr if not found.
-  static fbl::RefPtr<ProcessDispatcher> LookupProcessById(zx_koid_t koid) {
-    return fbl::ImportFromRawPtr(rust_process_dispatcher_lookup_process_by_id(koid));
-  }
 
  protected:
   // Exposes the process dispatcher lock, which is supplied by the Rust ProcessDispatcherState's

@@ -5,11 +5,13 @@
 // https://opensource.org/licenses/MIT
 
 use core::ffi::{CStr, c_char, c_int, c_void};
+use core::mem::MaybeUninit;
 use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 #[cfg(feature = "console_enable_history")]
 use core::sync::atomic::{AtomicU8, AtomicUsize};
 
+use crate::kernel::deferred_deleter::{DeferredDeleteGuard, DeferredDeleteScope};
 use console_env::BOOT_TEST_SUCCESS_STRING;
 use kprint::{kprint, kprintln};
 use ksync::KMutex;
@@ -850,7 +852,22 @@ fn convert_args(args: &mut [CmdArgs], count: usize) {
     }
 }
 
-pub fn command_loop<F>(
+/// Runs the normal (`CMD_AVAIL_NORMAL`) console command loop, reading lines from `get_line`.
+///
+/// # Safety
+///
+/// * The calling CPU's current `Thread` pointer must be initialized (after
+///   `construct_first_thread` / `create_idle_thread`) in blockable thread context
+///   (`!blocking_disallowed()`), with interrupts enabled and no spinlocks or active
+///   `ChainLockTransaction` held.
+/// * When `locked` is `false`, `console_init` (`LK_INIT_LEVEL_HEAP`) must have run so
+///   `COMMAND_LOCK` is initialized, and the caller must hold no locks conflicting with
+///   `COMMAND_LOCK` or with queued object destructors drained after each command.
+/// * When `locked` is `true`, the caller must hold no locks on the current thread conflicting with
+///   queued object destructors (unless an outer [`DeferredDeleteScope`] is already active on the
+///   current thread, in which case the inner scope is a no-op and defers draining to the outer
+///   scope).
+unsafe fn command_loop<F>(
     mut get_line: Option<F>,
     showprompt: bool,
     locked: bool,
@@ -952,16 +969,34 @@ where
             }
         };
 
-        if locked {
-            run_cmd();
-        } else {
-            // SAFETY: `COMMAND_LOCK` is unconditionally initialized in `console_init` at
-            // `LK_INIT_LEVEL_HEAP` on the boot CPU before threading, secondary CPUs, or any
-            // unlocked `command_loop` caller runs (`kernel_shell_init` in `bootstrap2` and
-            // userspace syscalls).
-            let command_lock = unsafe { COMMAND_LOCK.get_unchecked() };
-            ksync::lock!(command_lock.lock_lock());
-            run_cmd();
+        // Install a `DeferredDeleteScope` outside `COMMAND_LOCK` so any deferred-delete object
+        // dropped during a normal console command is deferred until the command returns and
+        // `COMMAND_LOCK` has been released (and before the loop blocks for the next line). When
+        // invoked via `zx_debug_send_command`, this nests cleanly inside the syscall root scope.
+        {
+            let mut delete_scope = MaybeUninit::<DeferredDeleteScope>::uninit();
+            // SAFETY: `delete_scope` is fresh stack storage that is not active on any thread, and
+            // `_deferred_delete` drops normally at block exit (not leaked) before `delete_scope`
+            // goes out of scope (or, for non-returning commands such as `graceful-shutdown`, the
+            // frame never unwinds so `delete_scope` is never deallocated or reused). Per this
+            // function's `# Safety` contract, the calling CPU has an initialized `Thread` in
+            // blockable thread context (`!blocking_disallowed()`) with interrupts enabled and no
+            // spinlocks or `ChainLockTransaction` held. When `!locked`, `COMMAND_LOCK` is acquired
+            // after entering the scope and released before `_deferred_delete` drops and drains;
+            // when `locked`, the caller guarantees no lock conflicting with queued object
+            // destructors is held on this thread when `_deferred_delete` drains (or an outer
+            // `DeferredDeleteScope` is already active).
+            let _deferred_delete = unsafe { DeferredDeleteGuard::enter(&mut delete_scope) };
+
+            if locked {
+                run_cmd();
+            } else {
+                // SAFETY: Per this function's `# Safety` contract for `!locked`, `console_init`
+                // (`LK_INIT_LEVEL_HEAP`) has already initialized `COMMAND_LOCK`.
+                let command_lock = unsafe { COMMAND_LOCK.get_unchecked() };
+                ksync::lock!(command_lock.lock_lock());
+                run_cmd();
+            }
         }
     }
 
@@ -1008,24 +1043,56 @@ fn fetch_next_line(
     Some(len)
 }
 
-fn console_run_script_etc(script: &str, locked: bool) -> i32 {
+/// Executes `script` line by line via [`command_loop`].
+///
+/// # Safety
+///
+/// The caller must uphold the `# Safety` preconditions of [`command_loop`] for the given `locked`
+/// value.
+unsafe fn console_run_script_etc(script: &str, locked: bool) -> i32 {
     let mut line_read = LineReadStruct { script_bytes: script.as_bytes(), pos: 0 };
 
-    let _ = command_loop(
-        Some(|buf: &mut [u8; LINE_LEN]| fetch_next_line(&mut line_read, buf)),
-        false,
-        locked,
-    );
+    // SAFETY: Caller upholds all `# Safety` preconditions of `command_loop` for `locked`.
+    let _ = unsafe {
+        command_loop(
+            Some(|buf: &mut [u8; LINE_LEN]| fetch_next_line(&mut line_read, buf)),
+            false,
+            locked,
+        )
+    };
 
     LAST_RESULT.load(Ordering::Relaxed)
 }
 
-pub fn console_run_script(script: &str) -> i32 {
-    console_run_script_etc(script, false)
+/// Executes a normal-mode console `script`, acquiring `COMMAND_LOCK` around each command.
+///
+/// # Safety
+///
+/// * `console_init` (`LK_INIT_LEVEL_HEAP`) must have run so `COMMAND_LOCK` is initialized.
+/// * The calling CPU's current `Thread` pointer must be initialized in blockable thread context
+///   (`!blocking_disallowed()`) with interrupts enabled and no spinlocks, `ChainLockTransaction`,
+///   or locks conflicting with `COMMAND_LOCK` or queued object destructors held.
+pub unsafe fn console_run_script(script: &str) -> i32 {
+    // SAFETY: Caller upholds all `# Safety` preconditions of `console_run_script_etc` for
+    // `locked == false`.
+    unsafe { console_run_script_etc(script, false) }
 }
 
-pub fn console_run_script_locked(script: &str) -> i32 {
-    console_run_script_etc(script, true)
+/// Executes a normal-mode console `script` without acquiring `COMMAND_LOCK`.
+///
+/// # Safety
+///
+/// * The calling CPU's current `Thread` pointer must be initialized in blockable thread context
+///   (`!blocking_disallowed()`) with interrupts enabled and no spinlocks or active
+///   `ChainLockTransaction` held.
+/// * No locks conflicting with queued object destructors may be held on the current thread
+///   (unless an outer [`DeferredDeleteScope`] is already active on the current thread), and the
+///   caller must ensure serialization with respect to `COMMAND_LOCK` (for example, when running on
+///   a unittest thread spawned while `run_unittests` holds `COMMAND_LOCK`).
+pub unsafe fn console_run_script_locked(script: &str) -> i32 {
+    // SAFETY: Caller upholds all `# Safety` preconditions of `console_run_script_etc` for
+    // `locked == true`.
+    unsafe { console_run_script_etc(script, true) }
 }
 
 pub fn read_debug_line(buffer: &mut [u8; LINE_LEN]) -> Option<usize> {
@@ -1191,15 +1258,33 @@ fn console_init(_level: init::LkInitLevel) {
 
 init::lk_init_hook!(console, console_init, init::LK_INIT_LEVEL_HEAP);
 
-pub fn console_start() {
+/// Enters the interactive normal-mode kernel console loop.
+///
+/// # Safety
+///
+/// * `console_init` (`LK_INIT_LEVEL_HEAP`) must have run so `COMMAND_LOCK` is initialized.
+/// * The calling CPU's current `Thread` pointer must be initialized in blockable thread context
+///   (`!blocking_disallowed()`) with interrupts enabled and no spinlocks, `ChainLockTransaction`,
+///   or locks conflicting with `COMMAND_LOCK` or queued object destructors held.
+pub unsafe fn console_start() {
     kprintln!("entering main console loop\n");
-    while command_loop(Some(|buf: &mut [u8; LINE_LEN]| read_debug_line(buf)), true, false) == Ok(())
-    {
-    }
+    // SAFETY: Caller upholds all `# Safety` preconditions of `command_loop` for `locked == false`.
+    while unsafe {
+        command_loop(Some(|buf: &mut [u8; LINE_LEN]| read_debug_line(buf)), true, false)
+    } == Ok(())
+    {}
     kprintln!("exiting main console loop\n");
 }
 
-pub fn kernel_shell_init() {
+/// Runs any configured boot-time kernel shell script and, if enabled, the interactive shell.
+///
+/// # Safety
+///
+/// * `console_init` (`LK_INIT_LEVEL_HEAP`) must have run so `COMMAND_LOCK` is initialized.
+/// * The calling CPU's current `Thread` pointer must be initialized in blockable thread context
+///   (`!blocking_disallowed()`) with interrupts enabled and no spinlocks, `ChainLockTransaction`,
+///   or locks conflicting with `COMMAND_LOCK` or queued object destructors held.
+pub unsafe fn kernel_shell_init() {
     let boot_options = boot_options::BootOptions::get();
     if let Ok(script) = boot_options.shell_script.to_str()
         && !script.is_empty()
@@ -1217,13 +1302,15 @@ pub fn kernel_shell_init() {
             buffer[len] = 0;
 
             if let Ok(script_str) = core::str::from_utf8(&buffer[..len]) {
-                console_run_script(script_str);
+                // SAFETY: Caller upholds all `# Safety` preconditions of `console_run_script`.
+                unsafe { console_run_script(script_str) };
             }
         }
     }
 
     if boot_options.shell {
-        console_start();
+        // SAFETY: Caller upholds all `# Safety` preconditions of `console_start`.
+        unsafe { console_start() };
     }
 }
 
