@@ -3089,6 +3089,8 @@ impl PageQueues {
     /// Initializes and starts the debug compression, which attempts to immediately compress a
     /// random subset of pages added to the page queues. It is an error to call this if there is
     /// no compressor or if not running in debug mode.
+    #[cold]
+    #[inline(never)]
     pub fn start_debug_compressor(&self) {
         // The debug compressor should not be enabled without debug asserts as we guard all usages
         // of the debug compressor with compile time checks so that it cannot impact the

@@ -37,6 +37,25 @@ impl<T, const N: usize> RingBuffer<T, N> {
         RingBuffer { data: [const { MaybeUninit::uninit() }; N], head: 0, tail: 0, size: 0 }
     }
 
+    /// Returns an in-place initializer for a new, empty `RingBuffer`.
+    ///
+    /// This initializes the buffer directly in its final location (for example, on the heap via
+    /// `kalloc::Box::try_pin_init`), avoiding materializing the `[MaybeUninit<T>; N]` backing
+    /// array on the caller's stack.
+    pub fn init() -> impl pin_init::Init<Self> {
+        const { Self::ASSERT_N_POSITIVE };
+        const { Self::ASSERT_N_FITS_U32 };
+        // SAFETY: Every element of `[MaybeUninit<T>; N]` permits uninitialized bytes and has no
+        // address-sensitive or pinning invariants, so leaving the slot untouched produces a valid,
+        // movable `[MaybeUninit<T>; N]`. The closure is infallible and always returns `Ok(())`.
+        let uninit_data = unsafe {
+            pin_init::init_from_closure::<[MaybeUninit<T>; N], core::convert::Infallible>(
+                |_| Ok(()),
+            )
+        };
+        pin_init::init!(Self { data <- uninit_data, head: 0, tail: 0, size: 0 })
+    }
+
     /// Returns the number of elements in the buffer.
     pub fn size(&self) -> u32 {
         self.size
@@ -314,5 +333,52 @@ mod tests {
     fn empty_back_mut_assert() {
         let mut buffer = RingBuffer::<u8, 10>::new();
         let _ = buffer.back_mut();
+    }
+
+    #[test]
+    fn in_place_init() {
+        use core::cell::Cell;
+        use core::pin::Pin;
+
+        struct Tracked<'a> {
+            value: u32,
+            drops: &'a Cell<u32>,
+        }
+
+        impl Drop for Tracked<'_> {
+            fn drop(&mut self) {
+                self.drops.set(self.drops.get() + 1);
+            }
+        }
+
+        let drops = Cell::new(0);
+        {
+            let mut buffer = kalloc::Box::try_pin_init(RingBuffer::<Tracked<'_>, 4>::init())
+                .map(Pin::into_inner)
+                .unwrap();
+            assert!(buffer.is_empty());
+            assert_eq!(buffer.size(), 0);
+
+            buffer.push(Tracked { value: 1, drops: &drops });
+            buffer.push(Tracked { value: 2, drops: &drops });
+            buffer.push(Tracked { value: 3, drops: &drops });
+            assert_eq!(buffer.size(), 3);
+            assert_eq!(buffer.front().value, 1);
+            assert_eq!(buffer.back().value, 3);
+
+            buffer.pop();
+            assert_eq!(drops.get(), 1);
+            assert_eq!(buffer.front().value, 2);
+
+            // Wrap around across the end of the ring.
+            buffer.push(Tracked { value: 4, drops: &drops });
+            buffer.push(Tracked { value: 5, drops: &drops });
+            assert!(buffer.is_full());
+            assert_eq!(buffer.front().value, 2);
+            assert_eq!(buffer.back().value, 5);
+        }
+
+        // Dropping the boxed ring buffer drops only the 4 initialized elements.
+        assert_eq!(drops.get(), 5);
     }
 }

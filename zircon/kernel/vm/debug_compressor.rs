@@ -100,7 +100,9 @@ impl DebugCompressor {
         // The compression thread is made as HIGH_PRIORITY since it will be holding refptrs to VMOs,
         // and could be inadvertently keeping those VMOs alive if the list is not processed fast
         // enough.
-        let list = kalloc::Box::try_new(fbl::RingBuffer::new()).map_err(|_| Status::NO_MEMORY)?;
+        let list = kalloc::Box::try_pin_init(fbl::RingBuffer::init())
+            .map(Pin::into_inner)
+            .map_err(|_| Status::NO_MEMORY)?;
 
         // SAFETY: `self` as raw pointer lives for the duration of the thread.
         let thread = unsafe {
