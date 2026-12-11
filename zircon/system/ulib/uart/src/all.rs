@@ -61,6 +61,10 @@ const CONFIG_SIZE: usize = size_of::<bindings::UartAllConfigLayout>();
 /// Every value is a valid C++ `uart::all::Config<>`: it was either
 /// initialized by C++ - as when parsed from a string - or is
 /// `Config::NULL`.
+//
+// TODO(https://fxbug.dev/591559854): Migrate callers (notably `BootOptions`) to
+// `crate::Config` and remove this opaque FFI wrapper once C++ layout
+// compatibility with `uart::all::Config<>` is no longer needed.
 #[derive(Clone, Copy)]
 #[repr(C, align(8))]
 pub struct Config {

@@ -58,10 +58,20 @@ rustc_library("uart-rs") {
   with_unit_tests = "both"
   sources = [
     "src/all.rs",
+    "src/amlogic.rs",
+    "src/config.rs",
+    "src/dw8250.rs",
+    "src/exynos_usi.rs",
+    "src/geni.rs",
     "src/lib.rs",
+    "src/ns8250.rs",
+    "src/null.rs",
+    "src/parse.rs",
+    "src/pl011.rs",
   ]
   deps = [
     ":uart-bindings",
+    "//sdk/rust/zbi",
     "//src/lib/zr",
   ]
   link_deps = [ ":uart-rs.ffi" ]
