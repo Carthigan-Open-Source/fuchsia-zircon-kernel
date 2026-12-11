@@ -32,6 +32,21 @@ const INTERRUPT_MMU_FLAGS: ArchMmuFlags = ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLA
 const GUEST_MMU_FLAGS: ArchMmuFlags =
     ARCH_MMU_FLAG_CACHED | ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE;
 
+/// Maximum aligned window committed per guest physical page fault.
+///
+/// Guest RAM VMOs are typically uncommitted and demand-faulted via EPT/Stage-2
+/// exits. Committing a 2 MiB (512-page) aligned window matches a single leaf
+/// page table (PT_L on x86, L3 on 4 KiB arm64): it amortizes VMEXIT overhead for
+/// both upward (kernel decompression, buddy allocation) and downward (top-down
+/// memblock) access patterns, populates each newly allocated leaf table in one
+/// pass (avoiding repeated nested-hypervisor write-protection traps on later
+/// writes to the same table), and aligns with 2 MiB `VIRTIO_BALLOON_F_REPORTING`
+/// free-page-reporting pageblocks (note: 4 KiB balloon inflate pages share the
+/// enclosing window if a sibling page is later faulted).
+const GUEST_FAULT_WINDOW_SIZE: usize = 2 * 1024 * 1024;
+zr::static_assert!(GUEST_FAULT_WINDOW_SIZE.is_power_of_two());
+zr::static_assert!(GUEST_FAULT_WINDOW_SIZE >= page::SIZE);
+
 /// RAII object that holds a mapping of guest physical address space to the host
 /// kernel virtual address space. Can be used to map a frequently accessed
 /// portion of guest physical memory for faster access.
@@ -188,18 +203,24 @@ impl GuestPhysicalAspace {
         pin_init::stack_pin_init!(let page_request = MultiPageRequest::new());
 
         let guest_paddr = page::round_down(guest_paddr);
+        let mut try_read_ahead = true;
 
         loop {
-            let status = {
-                ksync::lock!(let mut guard = self.physical_aspace().lock().lock());
-                let mapping =
-                    self.find_mapping(guard.token(), guest_paddr).ok_or(Status::NOT_FOUND)?;
+            let (object, mapping, start_addr, pf_flags, additional_pages) = {
+                ksync::lock!(let guard = self.physical_aspace().lock().lock());
+                let token = guard.token();
+                let mapping = self.find_mapping(token, guest_paddr).ok_or(Status::NOT_FOUND)?;
+                let object = mapping.live_object_locked(token).clone();
 
                 // In order to avoid re-faulting if the guest changes how it accesses
                 // guest physical memory, and to avoid the need for invalidation of the
                 // guest physical address space on x86 (through the use of INVEPT), we
                 // fault the page with the maximum allowable permissions of the mapping.
-                let mmu_flags = mapping.arch_mmu_flags_locked(guard.token(), VAddr(guest_paddr));
+                let fault_range = mapping.arch_mmu_flags_range_locked(token, guest_paddr);
+                let mmu_flags = fault_range.mmu_flags;
+                if (mmu_flags & (ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE)) == 0 {
+                    return Err(Status::ACCESS_DENIED);
+                }
                 let mut pf_flags = pf_flag::GUEST | pf_flag::HW_FAULT;
                 if (mmu_flags & ARCH_MMU_FLAG_PERM_WRITE) != 0 {
                     pf_flags |= pf_flag::WRITE;
@@ -207,24 +228,76 @@ impl GuestPhysicalAspace {
                 if (mmu_flags & ARCH_MMU_FLAG_PERM_EXECUTE) != 0 {
                     pf_flags |= pf_flag::INSTRUCTION;
                 }
-                // SAFETY: `mapping` is alive and the object lock is not held. `guest_paddr` is
-                // page-aligned and within `mapping`, the additional page count is less than
-                // `usize::MAX`, and `page_request` does not hold an active request. `mapping` is in
-                // the guest-physical aspace.
-                let (fault_status, _) = unsafe {
-                    mapping.page_fault_locked(
-                        guard.as_mut().token_mut(),
-                        VAddr(guest_paddr),
-                        pf_flags,
-                        0,
-                        page_request.as_ref(),
-                    )
+
+                let (start_addr, additional_pages) = if try_read_ahead {
+                    let window_start = guest_paddr & !(GUEST_FAULT_WINDOW_SIZE - 1);
+                    let clamped_start = window_start.max(mapping.base().0);
+                    // Only fault backwards into `clamped_start` if it belongs to the exact same
+                    // protection region as `guest_paddr`.
+                    let start_addr = if clamped_start < guest_paddr
+                        && mapping.arch_mmu_flags_range_locked(token, clamped_start).region_top
+                            == fault_range.region_top
+                    {
+                        clamped_start
+                    } else {
+                        guest_paddr
+                    };
+                    let window_end = window_start
+                        .saturating_add(GUEST_FAULT_WINDOW_SIZE)
+                        .min(fault_range.region_top as usize);
+                    let pages = window_end.saturating_sub(start_addr) / page::SIZE;
+                    (start_addr, pages.saturating_sub(1))
+                } else {
+                    (guest_paddr, 0)
                 };
-                fault_status
+
+                (object, mapping, start_addr, pf_flags, additional_pages)
             };
+
+            // SAFETY: `object` is `mapping`'s object, or was until `mapping`'s object was reset,
+            // and the object lock is not held. `start_addr` is page-aligned and within `mapping`,
+            // `additional_pages` is less than `usize::MAX`, and `page_request` does not hold an
+            // active request. `mapping`'s aspace is a guest-physical aspace.
+            let (status, pages_mapped) = unsafe {
+                mapping.page_fault(
+                    VAddr(start_addr),
+                    pf_flags,
+                    additional_pages,
+                    &object,
+                    page_request.as_ref(),
+                )
+            };
+
+            if status == Err(Status::UNAVAILABLE) {
+                // Raced with `mapping` being destroyed or split after dropping the aspace lock;
+                // re-lookup the mapping.
+                continue;
+            }
+
+            // If speculative read-ahead failed (including a pager/PMM wait) or truncated before
+            // covering `guest_paddr` (e.g., VMO shorter than mapping), cancel any speculative
+            // request and fall back to faulting only `guest_paddr`.
+            let covered_fault = status.is_ok()
+                && start_addr.saturating_add((pages_mapped as usize).saturating_mul(page::SIZE))
+                    > guest_paddr;
+            if try_read_ahead && additional_pages > 0 && !covered_fault {
+                page_request.as_ref().cancel_requests();
+                try_read_ahead = false;
+                continue;
+            }
+
+            if status == Err(Status::ACCESS_DENIED)
+                && (pf_flags & (pf_flag::WRITE | pf_flag::INSTRUCTION)) != 0
+            {
+                // Raced with a concurrent `protect()` reducing permissions after releasing the
+                // aspace lock; re-read permissions and retry exact `guest_paddr`.
+                try_read_ahead = false;
+                continue;
+            }
 
             if status == Err(Status::SHOULD_WAIT) {
                 page_request.as_ref().wait(true)?;
+                try_read_ahead = false;
             } else {
                 return status;
             }
@@ -1142,5 +1215,141 @@ mod tests {
             gpa.create_guest_ptr(page::SIZE * 5 + 64, size_of::<u64>()),
             Status::ACCESS_DENIED
         );
+    }
+
+    /// Verifies that `page_fault` maps the full aligned read-ahead window around `guest_paddr`.
+    #[test]
+    fn guest_physical_aspace_page_fault_read_ahead() {
+        if !hypervisor_supported() {
+            return true;
+        }
+
+        let _scanner_disable = AutoVmScannerDisable::new();
+
+        let gpa = unwrap_ok!(create_gpas(), "Failed to create GuestPhysicalAspace");
+        let vmo = unwrap_ok!(create_vmo(GUEST_FAULT_WINDOW_SIZE * 2), "Failed to create VMO");
+        // Pre-commit so randomized PMM `SHOULD_WAIT` injection (`alloc-random-should-wait`) does
+        // not abort the 512-page read-ahead window mid-fault.
+        expect_ok!(commit_vmo(&vmo), "Failed to commit VMO");
+        expect_ok!(create_mapping(&gpa.root_vmar(), vmo, 0, MMU_FLAGS), "Failed to create mapping");
+
+        // Fault in the middle of the first aligned window; the entire window should be mapped.
+        expect_ok!(gpa.page_fault(GUEST_FAULT_WINDOW_SIZE / 2), "Failed to fault page");
+
+        unwrap_ok!(gpa.arch_aspace().query(0), "Expected start of read-ahead window to be mapped");
+        unwrap_ok!(
+            gpa.arch_aspace().query(GUEST_FAULT_WINDOW_SIZE / 2),
+            "Expected faulting page to be mapped"
+        );
+        unwrap_ok!(
+            gpa.arch_aspace().query(GUEST_FAULT_WINDOW_SIZE - page::SIZE),
+            "Expected end of read-ahead window to be mapped"
+        );
+        expect_err!(
+            gpa.arch_aspace().query(GUEST_FAULT_WINDOW_SIZE),
+            Status::NOT_FOUND,
+            "Expected next read-ahead window to remain unmapped"
+        );
+    }
+
+    /// Verifies that `page_fault` read-ahead stops at sub-mapping protection boundaries.
+    #[test]
+    fn guest_physical_aspace_page_fault_protection_boundaries() {
+        if !hypervisor_supported() {
+            return true;
+        }
+
+        let _scanner_disable = AutoVmScannerDisable::new();
+
+        let gpa = unwrap_ok!(create_gpas(), "Failed to create GuestPhysicalAspace");
+        let vmo = unwrap_ok!(create_vmo(page::SIZE * 4), "Failed to create VMO");
+        expect_ok!(commit_vmo(&vmo), "Failed to commit VMO");
+        let rw_flags = ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE;
+        expect_ok!(create_mapping(&gpa.root_vmar(), vmo, 0, rw_flags), "Failed to create mapping");
+
+        // Protect page 0 and page 3 as read-only, leaving pages 1..3 read-write.
+        // SAFETY: Changes permissions on a guest physical address range rather than host memory.
+        expect_ok!(
+            unsafe {
+                gpa.root_vmar().protect(
+                    VAddr(0),
+                    page::SIZE,
+                    ARCH_MMU_FLAG_PERM_READ,
+                    VmAddressRegionOpChildren::Yes,
+                )
+            },
+            "Failed to protect leading page"
+        );
+        // SAFETY: Changes permissions on a guest physical address range rather than host memory.
+        expect_ok!(
+            unsafe {
+                gpa.root_vmar().protect(
+                    VAddr(page::SIZE * 3),
+                    page::SIZE,
+                    ARCH_MMU_FLAG_PERM_READ,
+                    VmAddressRegionOpChildren::Yes,
+                )
+            },
+            "Failed to protect trailing page"
+        );
+
+        // Fault page 1 inside the read-write middle region. Backwards alignment to page 0 must be
+        // skipped because page 0 has different permissions, while forward read-ahead maps page 2
+        // and stops before read-only page 3.
+        expect_ok!(gpa.page_fault(page::SIZE), "Failed to fault middle page");
+
+        expect_err!(gpa.arch_aspace().query(0), Status::NOT_FOUND);
+        let (_, page1_flags) = unwrap_ok!(gpa.arch_aspace().query(page::SIZE));
+        let (_, page2_flags) = unwrap_ok!(gpa.arch_aspace().query(page::SIZE * 2));
+        expect_eq!(rw_flags, page1_flags);
+        expect_eq!(rw_flags, page2_flags);
+        expect_err!(gpa.arch_aspace().query(page::SIZE * 3), Status::NOT_FOUND);
+    }
+
+    /// Verifies that `page_fault` returns `OUT_OF_RANGE` beyond the VMO even inside a valid window.
+    #[test]
+    fn guest_physical_aspace_page_fault_beyond_vmo_size() {
+        if !hypervisor_supported() {
+            return true;
+        }
+
+        let _scanner_disable = AutoVmScannerDisable::new();
+
+        let gpa = unwrap_ok!(create_gpas(), "Failed to create GuestPhysicalAspace");
+        let vmo = unwrap_ok!(create_vmo(page::SIZE * 2), "Failed to create VMO");
+        expect_ok!(
+            gpa.root_vmar()
+                .create_vm_mapping_no_overwrite(
+                    0,
+                    page::SIZE * 4,
+                    0,
+                    vmar_flag::SPECIFIC,
+                    VmObjectPaged::into_vm_object(vmo),
+                    0,
+                    MMU_FLAGS,
+                )
+                .map(|_| ()),
+            "Failed to create mapping"
+        );
+
+        // Page 3 is beyond the 2-page VMO even though pages 0..2 in the same window are valid.
+        expect_err!(gpa.page_fault(page::SIZE * 3), Status::OUT_OF_RANGE);
+    }
+
+    /// Verifies that `page_fault` returns `ACCESS_DENIED` on execute-only mappings.
+    #[test]
+    fn guest_physical_aspace_page_fault_execute_only() {
+        if !hypervisor_supported() {
+            return true;
+        }
+
+        let gpa = unwrap_ok!(create_gpas(), "Failed to create GuestPhysicalAspace");
+        let vmo = unwrap_ok!(create_vmo(page::SIZE), "Failed to create VMO");
+        expect_ok!(
+            create_mapping(&gpa.root_vmar(), vmo, 0, ARCH_MMU_FLAG_PERM_EXECUTE),
+            "Failed to create mapping"
+        );
+
+        expect_err!(gpa.page_fault(0), Status::ACCESS_DENIED);
     }
 }
