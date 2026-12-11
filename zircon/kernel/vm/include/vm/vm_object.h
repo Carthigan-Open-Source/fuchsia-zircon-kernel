@@ -68,7 +68,6 @@ struct ChildListTag {};
 }  // namespace internal
 
 extern "C" void* cpp_vm_object_child_list_lock();
-extern "C" void rust_vm_object_expose_provenance(void* vmo);
 extern "C" {
 using VmObjectForEachCallback = zx_status_t (*)(VmObject* vmo, void* ctx);
 zx_status_t rust_vm_object_for_each(VmObjectForEachCallback cb, void* ctx);
@@ -80,8 +79,8 @@ zx_status_t rust_vm_object_for_each(VmObjectForEachCallback cb, void* ctx);
 //
 // Invariant: every `VmObject` is the offset-0 private base subobject of a live `VmObjectPaged` if
 // `is_paged()`, and the offset-0 embedded base subobject of a live Rust `VmObjectPhysical`
-// otherwise. `FromVmObject()`, `fbl_recycle()`, and the Rust downcasts rely on this, which is why
-// the C++ constructor and destructor are private (only `VmObjectPaged` is a friend in C++).
+// otherwise. `FromVmObject()`, `fbl_recycle()`, and the Rust downcasts rely on this. Both are
+// allocated, constructed and destroyed in Rust, so the C++ constructor and destructor are deleted.
 //
 // Can be created without mapping and used as a container of data, or mappable
 // into an address space via the Rust VmAddressRegion::create_vm_mapping
@@ -216,14 +215,11 @@ class VmObject : public fbl::ContainableBaseClasses<
                    btree::DefaultTypeTraits<VmMapping*>, 512>;
 
  private:
-  // In C++, only constructed as the private base subobject of a `VmObjectPaged` (with `kPaged`
-  // set); Rust `VmObjectPhysical` initializes its offset-0 `VmObject` directly in Rust (with
-  // `kPaged` clear). See the invariant above.
-  explicit VmObject(uint32_t options);
-
-  // Private destructor; in C++, runs as the base subobject destructor of `VmObjectPaged` once
-  // drained by `DeferredDeleter`.
-  ~VmObject();
+  // Constructed by the Rust `VmObject::init` as the offset-0 subobject of a `VmObjectPaged` (with
+  // `kPaged` set) or of a `VmObjectPhysical` (with `kPaged` clear), and destroyed in Rust with
+  // that object once drained by `DeferredDeleter`. See the invariant above.
+  VmObject() = delete;
+  ~VmObject() = delete;
   // Enqueues this VMO onto the current thread's `DeferredDeleteScope` via
   // `rust_vm_object_recycle` (`<VmObject as Recyclable>::recycle`) so concrete subtype destruction
   // unwinds iteratively. Kept out of line so that the (cold) last-reference path does not bloat

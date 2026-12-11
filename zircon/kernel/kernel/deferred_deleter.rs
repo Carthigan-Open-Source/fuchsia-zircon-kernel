@@ -118,13 +118,11 @@ const ALIGN_MASK: usize = 0b111;
 /// address of the most-derived object.
 ///
 /// For [`DeferredDeleteKind::VmObject`] the pointer is the offset-0 `VmObject` base-subobject
-/// pointer of a live, initialized heap-allocated `VmObjectPaged` (allocated via C++ `new` with
-/// full enclosing allocation provenance exposed via `rust_vm_object_expose_provenance`) or
-/// `VmObjectPhysical` (allocated via `allocate_exposed`), and any concurrent accesses prior to
-/// subtype destructor unlinking use only shared references and synchronized interior-mutable
-/// fields without mutating immutable fields (`options`, `canary`, `VmObjectPaged` immutable
-/// fields/padding, or `VmObjectPhysical` immutable `size`, `base`, `is_slice`, `parent_user_id`,
-/// and padding) or calling `AddRef`.
+/// pointer of a live, initialized heap-allocated `VmObjectPaged` or `VmObjectPhysical` (allocated
+/// via `allocate_exposed`), and any concurrent accesses prior to subtype destructor unlinking use
+/// only shared references and synchronized interior-mutable fields without mutating immutable
+/// fields (`options`, `canary`, `VmObjectPaged` immutable fields/padding, or `VmObjectPhysical`
+/// immutable `size`, `base`, `is_slice`, `parent_user_id`, and padding) or calling `AddRef`.
 type TaggedEntry = NonNull<u8>;
 
 /// Sentinel stored in [`DeferredDeleteNode::next`] whenever a node is *not* linked in a scope.
@@ -875,11 +873,10 @@ pub(crate) unsafe fn drain_and_detach_current() {
 ///     [`destroy_entry`] later frees it via [`Dispatcher::destroy_deferred`] (running `delete`
 ///     through that base pointer).
 ///   - For `VmObject`, `ptr` is the offset-0 `VmObject` base-subobject pointer of a live,
-///     initialized heap-allocated `VmObjectPaged` (allocated via C++ `new` with full enclosing
-///     allocation provenance exposed via `rust_vm_object_expose_provenance`) or `VmObjectPhysical`
-///     (allocated via `allocate_exposed`), and any concurrent accesses prior to subtype destructor
-///     unlinking use only shared references and synchronized interior-mutable fields without
-///     mutating immutable fields or calling `AddRef`; [`destroy_entry`] later destroys it via
+///     initialized heap-allocated `VmObjectPaged` or `VmObjectPhysical` (allocated via
+///     `allocate_exposed`), and any concurrent accesses prior to subtype destructor unlinking use
+///     only shared references and synchronized interior-mutable fields without mutating immutable
+///     fields or calling `AddRef`; [`destroy_entry`] later destroys it via
 ///     [`VmObject::destroy_deferred`].
 ///   - For `TestObject`, `ptr` is an allocation with an initialized `TestDeferredHeader` at offset
 ///     0 upholding its `destroy` safety invariant.
@@ -1223,18 +1220,17 @@ unsafe fn destroy_entry(entry: TaggedEntry) {
         x if x == DeferredDeleteKind::VmObject as usize => {
             // SAFETY: By the `TaggedEntry` invariant upheld by the caller, a `VmObject` tag makes
             // `ptr` the offset-0 `VmObject` base-subobject pointer of a live, initialized,
-            // uniquely owned (`refcount == 0`) heap-allocated `VmObjectPaged` (allocated via C++
-            // `new` with full enclosing provenance exposed via `rust_vm_object_expose_provenance`)
-            // or `VmObjectPhysical` (allocated via `allocate_exposed`), with no concurrent
-            // accesses mutating immutable fields (`options`, `canary`, `VmObjectPaged` immutable
-            // fields/padding, or `VmObjectPhysical` immutable `size`, `base`, `is_slice`,
-            // `parent_user_id`, and padding) or calling `AddRef`. This function's preconditions
-            // supply the rest of `VmObject::destroy_deferred`'s contract verbatim: the embedded
-            // `DeferredDeleteNode` is already unlinked, the calling CPU's current `Thread` pointer
-            // is initialized in blockable thread context (`!blocking_disallowed()`) with
-            // interrupts enabled (once the scheduler is active on the calling CPU), no spinlocks,
-            // `ChainLockTransaction`, or conflicting locks held, and no aliasing Rust references
-            // to any installed `DeferredDeleteScope`, and ownership is consumed here.
+            // uniquely owned (`refcount == 0`) heap-allocated `VmObjectPaged` or `VmObjectPhysical`
+            // (allocated via `allocate_exposed`), with no concurrent accesses mutating immutable
+            // fields (`options`, `canary`, `VmObjectPaged` immutable fields/padding, or
+            // `VmObjectPhysical` immutable `size`, `base`, `is_slice`, `parent_user_id`, and
+            // padding) or calling `AddRef`. This function's preconditions supply the rest of
+            // `VmObject::destroy_deferred`'s contract verbatim: the embedded `DeferredDeleteNode`
+            // is already unlinked, the calling CPU's current `Thread` pointer is initialized in
+            // blockable thread context (`!blocking_disallowed()`) with interrupts enabled (once the
+            // scheduler is active on the calling CPU), no spinlocks, `ChainLockTransaction`, or
+            // conflicting locks held, and no aliasing Rust references to any installed
+            // `DeferredDeleteScope`, and ownership is consumed here.
             unsafe { VmObject::destroy_deferred(ptr.cast::<VmObject>()) };
         }
         #[cfg(ktest)]
@@ -1267,12 +1263,11 @@ unsafe fn destroy_entry(entry: TaggedEntry) {
 /// The caller must ensure:
 ///
 /// * `vmo` is the valid, 8-byte-aligned offset-0 `VmObject` base-subobject pointer of a live,
-///   initialized heap-allocated `VmObjectPaged` (allocated via C++ `new` with full enclosing
-///   allocation provenance exposed via `rust_vm_object_expose_provenance`) or `VmObjectPhysical`
-///   (allocated via `allocate_exposed`) whose final strong reference count has reached zero; `node`
-///   points to `vmo`'s embedded, unqueued [`DeferredDeleteNode`]; any concurrent accesses prior to
-///   subtype destructor unlinking use only shared references and synchronized interior-mutable
-///   fields without mutating immutable fields (`options`, `canary`, `VmObjectPaged` immutable
+///   initialized heap-allocated `VmObjectPaged` or `VmObjectPhysical` (allocated via
+///   `allocate_exposed`) whose final strong reference count has reached zero; `node` points to
+///   `vmo`'s embedded, unqueued [`DeferredDeleteNode`]; any concurrent accesses prior to subtype
+///   destructor unlinking use only shared references and synchronized interior-mutable fields
+///   without mutating immutable fields (`options`, `canary`, `VmObjectPaged` immutable
 ///   fields/padding, or `VmObjectPhysical` immutable `size`, `base`, `is_slice`, `parent_user_id`,
 ///   and padding) or calling `AddRef`; and ownership of `vmo` and `node` transfers to the deferred
 ///   deletion queue.
@@ -1286,9 +1281,8 @@ unsafe fn destroy_entry(entry: TaggedEntry) {
 pub(crate) unsafe fn enqueue_vm_object(vmo: NonNull<VmObject>, node: NonNull<DeferredDeleteNode>) {
     // SAFETY: Caller guarantees `vmo` is a valid, 8-byte-aligned, uniquely owned (`refcount == 0`)
     // offset-0 `VmObject` base-subobject pointer of a live, initialized heap-allocated
-    // `VmObjectPaged` (C++ `new` + `rust_vm_object_expose_provenance`) or `VmObjectPhysical`
-    // (`allocate_exposed`) with no concurrent accesses mutating immutable fields or calling
-    // `AddRef`.
+    // `VmObjectPaged` or `VmObjectPhysical` (`allocate_exposed`) with no concurrent accesses
+    // mutating immutable fields or calling `AddRef`.
     let entry = unsafe { tag_ptr(vmo.cast::<u8>(), DeferredDeleteKind::VmObject) };
     // SAFETY: Caller transfers unique ownership of `vmo` (`entry`, upholding `TaggedEntry`) and
     // its embedded unqueued `node`, runs on an initialized `Thread` in blockable thread context

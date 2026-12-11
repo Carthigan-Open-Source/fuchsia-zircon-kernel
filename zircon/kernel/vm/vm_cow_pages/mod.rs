@@ -5694,10 +5694,10 @@ impl VmCowPages {
     ///
     /// - The caller must ensure `token` witnesses ownership of `self`'s own `VmCowPages` lock
     ///   (not another `VmCowPages`'s).
-    /// - The returned `VmObjectPaged` may already be entering `~VmObjectPaged()` with a zero
-    ///   reference count while blocked waiting to acquire `self`'s lock to clear its backlink;
-    ///   the caller must ensure nothing calls `RefPtr::from_ref` or `RefPtr::add_ref` on the
-    ///   returned `&VmObjectPaged`.
+    /// - The returned `VmObjectPaged` may already be entering `VmObjectPaged::destroy` with a zero
+    ///   reference count while blocked waiting to acquire `self`'s lock to clear its backlink; the
+    ///   caller must ensure nothing calls `RefPtr::from_ref` or `RefPtr::add_ref` on the returned
+    ///   `&VmObjectPaged`.
     #[inline]
     pub(super) unsafe fn get_paged_backlink_locked<'a>(
         &'a self,
@@ -5706,13 +5706,13 @@ impl VmCowPages {
         // SAFETY: Per `# Safety`, `token` witnesses ownership of `self`'s lock.
         let ptr = (*unsafe { self.paged_ref.get(token) })?;
         // SAFETY: `ptr` is the paged backlink, a non-null, properly aligned pointer to a
-        // C++-heap-allocated `VmObjectPaged` whose full enclosing allocation provenance was
-        // exposed at construction via `rust_vm_object_expose_provenance` (and is recovered by
-        // `from_raw_ref`) and that is recyclable via `cpp_vm_object_paged_free`. Because clearing
-        // `paged_ref` requires holding `self`'s own `VmCowPages` lock (guaranteed by `token` per
-        // `# Safety`), the pointee remains live and initialized for `'a` with no conflicting
-        // mutable borrows or writes to immutable fields, and per `# Safety` the caller ensures
-        // nothing calls `RefPtr::from_ref` or `RefPtr::add_ref` on the returned reference.
+        // heap-allocated `VmObjectPaged` whose full enclosing allocation provenance was exposed at
+        // construction via `allocate_exposed` (and is recovered by `from_raw_ref`) and that is
+        // recyclable via `VmObjectPaged::recycle`. Because clearing `paged_ref` requires holding
+        // `self`'s own `VmCowPages` lock (guaranteed by `token` per `# Safety`), the pointee
+        // remains live and initialized for `'a` with no conflicting mutable borrows or writes to
+        // immutable fields, and per `# Safety` the caller ensures nothing calls `RefPtr::from_ref`
+        // or `RefPtr::add_ref` on the returned reference.
         Some(unsafe { VmObjectPaged::from_raw_ref(ptr.as_ptr()) })
     }
 

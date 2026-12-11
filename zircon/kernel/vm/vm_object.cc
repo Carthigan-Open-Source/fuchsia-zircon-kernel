@@ -5,22 +5,14 @@
 // https://opensource.org/licenses/MIT
 #include "vm/vm_object.h"
 
-#include <assert.h>
-#include <trace.h>
 #include <zircon/types.h>
 
 #include <ktl/optional.h>
 #include <ktl/utility.h>
 
-#include "vm_priv.h"
-
 #include <ktl/enforce.h>
 
-#define LOCAL_TRACE VM_GLOBAL_TRACE(0)
-
 extern "C" {
-void rust_vm_object_global_list_node_init(VmObject* vmo);
-void rust_vm_object_global_list_node_destroy(VmObject* vmo);
 void rust_vm_object_add_to_global_list(VmObject* vmo);
 void rust_vm_object_recycle(VmObject* vmo);
 bool rust_vm_object_is_child_observer_valid(const VmObject* vmo);
@@ -37,22 +29,6 @@ bool rust_vm_object_add_child_locked(VmObject* vmo, VmObject* child);
 uint32_t rust_vm_object_num_children(const VmObject* vmo);
 bool rust_vm_object_get_maximal_mapped_range(const VmObject* vmo, uint64_t* out_min,
                                              uint64_t* out_max);
-}
-
-VmObject::VmObject(uint32_t options) : options_(options) {
-  LTRACEF("%p\n", this);
-  rust_vm_object_global_list_node_init(this);
-}
-
-VmObject::~VmObject() {
-  canary_.Assert();
-  LTRACEF("%p\n", this);
-
-  DEBUG_ASSERT(mapping_list_.is_empty());
-  DEBUG_ASSERT(children_list_.is_empty());
-  // Asserts `!in_container()` via `DoublyLinkedListNode::drop` without re-acquiring
-  // `AllVmosList::lock`.
-  rust_vm_object_global_list_node_destroy(this);
 }
 
 // The final strong refcount of this VMO has reached zero in blockable thread context (and in

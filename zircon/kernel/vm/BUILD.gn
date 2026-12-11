@@ -19,7 +19,6 @@ source_set("vm") {
     "vm_object.cc",
     "vm_object_ffi.cc",
     "vm_object_paged.cc",
-    "vm_object_paged_ffi.cc",
     "vm_page_list.cc",
     "vm_page_list_ffi.cc",
   ]
@@ -522,26 +521,13 @@ kernel_bindgen_crate("vm-object-bindings") {
 
 kernel_bindgen_crate("vm-object-paged-bindings") {
   visibility = [ ":*" ]
-  headers = [
-    "include/vm/vm_object_paged_ffi.h",
-    "include/vm/vm_object_paged_layout.h",
-  ]
+  headers = [ "include/vm/vm_object_paged_layout.h" ]
   non_rust_deps = [ ":vm" ]
   cpp = true
 
   notice_year = 2026
-  function_allowlist = [
-    "cpp_vm_object_paged_alloc_uninit",
-    "cpp_vm_object_paged_free",
-    "cpp_vm_object_paged_free_uninit",
-    "cpp_vm_object_paged_init_in_place",
-    "cpp_vm_object_paged_new",
-  ]
   type_allowlist = [ "VmObjectPaged" ]
-  type_blocklist = [
-    "VmCowPages",
-    "VmObjectPaged_.*",
-  ]
+  type_blocklist = [ "VmObjectPaged_.*" ]
 
   # vm_object_paged.rs asserts that its VmObjectPaged matches the layout of
   # this binding, so check the binding against the C++ layout.
@@ -561,10 +547,7 @@ kernel_bindgen_crate("vm-object-paged-bindings") {
   additional_bindgen_flags = [ "--no-recursive-allowlist" ]
   expect_lints = [ "non_upper_case_globals" ]
 
-  raw_lines = [
-    "#![no_std]",
-    "pub type VmCowPages = core::ffi::c_void;",
-  ]
+  raw_lines = [ "#![no_std]" ]
 }
 
 kernel_bindgen_crate("compression-bindings") {

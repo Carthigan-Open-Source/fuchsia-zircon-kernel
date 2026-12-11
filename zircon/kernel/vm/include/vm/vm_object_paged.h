@@ -29,14 +29,6 @@
 #include <vm/vm_cow_pages.h>
 #include <vm/vm_object.h>
 
-class VmObjectPaged;
-extern "C" VmObjectPaged* cpp_vm_object_paged_init_in_place(void* mem, uint32_t options,
-                                                            VmCowPages* cow_pages);
-extern "C" void cpp_vm_object_paged_free(VmObjectPaged* vmo);
-
-extern "C" VmObjectPaged* cpp_vm_object_paged_new(uint32_t options, VmCowPages* cow_pages,
-                                                  uint64_t range_offset, uint64_t range_len);
-
 // the main VM object type, based on a copy-on-write set of pages.
 // LINT.IfChange
 // NOLINTNEXTLINE(misc-multiple-inheritance)
@@ -162,21 +154,13 @@ class VmObjectPaged final : private VmObject, public fbl::Recyclable<VmObjectPag
   }
 
  private:
-  // private constructors (use Rust `VmObjectPaged::create*`)
-  VmObjectPaged(uint32_t options, fbl::RefPtr<VmCowPages> cow_pages);
-  VmObjectPaged(uint32_t options, fbl::RefPtr<VmCowPages> cow_pages, VmCowRange range);
-
-  // private destructor, only called via deferred deletion (`cpp_vm_object_paged_free`) after
-  // `fbl_recycle` enqueues the VMO.
-  ~VmObjectPaged();
+  // Allocated, constructed and destroyed in Rust (vm_object_paged.rs): `VmObjectPaged::create*`
+  // construct it, and `VmObjectPaged::destroy_deferred` destroys it after `fbl_recycle` enqueues
+  // the VMO.
+  VmObjectPaged() = delete;
+  ~VmObjectPaged() = delete;
   friend class fbl::Recyclable<VmObjectPaged>;
   void fbl_recycle() { VmObject::fbl_recycle(); }
-  friend class VmObject;
-  friend VmObjectPaged* ::cpp_vm_object_paged_new(uint32_t options, VmCowPages* cow_pages,
-                                                  uint64_t range_offset, uint64_t range_len);
-  friend void ::cpp_vm_object_paged_free(VmObjectPaged* vmo);
-  friend VmObjectPaged* ::cpp_vm_object_paged_init_in_place(void* mem, uint32_t options,
-                                                            VmCowPages* cow_pages);
   // The Rust `VmObjectPaged` mirrors this layout (see vm_object_paged_layout.h).
   friend struct VmObjectPagedLayout;
 

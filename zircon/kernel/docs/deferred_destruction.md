@@ -138,10 +138,11 @@ C++ (`fbl::RefPtr<T>`, `KernelHandle<T>`) or Rust (`fbl::RefPtr<T>`),
 C++ `Dispatcher` subclasses (verified at compile time by
 `DISPATCHER_VERIFY_OFFSET`) inherit `fbl::Recyclable<Derived>` and forward
 `fbl_recycle()` to the base class so typed `RefPtr<Derived>` drops always route
-through deferred recycling. For `VmObject`, C++ `VmObjectPaged` inherits
-privately (non-virtually) from `VmObject` (whose `~VmObject()` is private and
-non-virtual) and Rust `VmObjectPhysical` embeds `VmObject` at offset 0, both
-sharing its single reference count; because private inheritance does not expose
+through deferred recycling. For `VmObject`, both Rust `VmObjectPaged` and Rust
+`VmObjectPhysical` embed `VmObject` at offset 0 and share its single reference
+count; the C++ `VmObject` and `VmObjectPaged` facades delete their constructors
+and destructors, and C++ `VmObjectPaged` inherits privately (non-virtually) from
+`VmObject`. Because private inheritance does not expose
 `fbl::Recyclable<VmObject>` to typed `RefPtr<VmObjectPaged>` in C++,
 `VmObjectPaged` must also inherit `fbl::Recyclable<VmObjectPaged>` (forwarding
 `fbl_recycle()` to `VmObject::fbl_recycle()`), and both concrete types' Rust

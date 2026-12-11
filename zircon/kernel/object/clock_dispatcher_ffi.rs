@@ -50,9 +50,9 @@ unsafe extern "C" {
 /// - `ptr` must point to uninitialized memory of at least `size_of::<ClockDispatcherState>()`
 ///   bytes with proper alignment.
 /// - If `vmo` is non-null, it must satisfy [`VmObjectPaged::from_raw`]'s safety contract (a
-///   properly aligned pointer to a live, fully initialized C++-heap-allocated `VmObjectPaged`
-///   with exposed allocation provenance, transferring ownership of one already-adopted reference
-///   count), and meet [`ClockDispatcherState::init`]'s `# Safety`.
+///   properly aligned pointer to a live, fully initialized heap-allocated `VmObjectPaged` with
+///   exposed allocation provenance, transferring ownership of one already-adopted reference count),
+///   and meet [`ClockDispatcherState::init`]'s `# Safety`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_clock_dispatcher_state_init(
     ptr: *mut ClockDispatcherState,

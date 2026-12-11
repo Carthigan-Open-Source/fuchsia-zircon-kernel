@@ -47,9 +47,9 @@ unsafe extern "C" {
 ///
 /// - `state` must point to uninitialized memory of at least `StreamDispatcherState` size and align.
 /// - `vmo` must be a non-null, properly aligned pointer to a live, fully initialized
-///   C++-heap-allocated `VmObjectPaged` whose offset-0 allocation provenance was exposed at
-///   construction via `rust_vm_object_expose_provenance` and that is recyclable via
-///   `cpp_vm_object_paged_free`, transferring ownership of one already-adopted reference count.
+///   heap-allocated `VmObjectPaged` whose offset-0 allocation provenance was exposed at
+///   construction via `allocate_exposed` and that is recyclable via `VmObjectPaged::recycle`,
+///   transferring ownership of one already-adopted reference count.
 /// - `stream_size_manager` must be a valid non-null `StreamSizeManager` pointer transferring
 ///   ownership of one `RefPtr` count.
 #[unsafe(no_mangle)]
@@ -62,7 +62,7 @@ unsafe extern "C" fn rust_stream_dispatcher_state_init(
 ) {
     // SAFETY: Forwarded from `# Safety`: `state` points to an uninitialized `opaque_storage_`
     // buffer of sufficient size and alignment; `vmo` is a non-null, aligned, live, fully
-    // initialized C++-heap-allocated `VmObjectPaged` with exposed allocation provenance and one
+    // initialized heap-allocated `VmObjectPaged` with exposed allocation provenance and one
     // transferred already-adopted refcount; and `stream_size_manager` is an exported `RefPtr`.
     unsafe {
         let vmo = VmObjectPaged::from_raw(vmo).expect("vmo must not be null");
