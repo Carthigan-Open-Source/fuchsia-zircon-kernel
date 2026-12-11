@@ -546,4 +546,198 @@ mod compression_rs {
         src.fill(0);
         expect_true!(lz4.compress(&src, &mut dst[..4]) == StrategyCompressResult::Fail);
     }
+
+    /// Compresses `src` with `lz4` and, when `compress` returns `Compressed(size)`, decompresses
+    /// back into `uncompressed` (pre-filled with a sentinel byte) and verifies that `src == out`.
+    ///
+    /// Returns `Some(result)` when no decompression mismatch occurred, or `None` after reporting a
+    /// failure.
+    fn try_roundtrip(
+        lz4: &VmLz4Compressor,
+        src: &[u8],
+        compressed: &mut [MaybeUninit<u8>],
+        uncompressed: &mut [MaybeUninit<u8>],
+    ) -> Option<StrategyCompressResult> {
+        let result = lz4.compress(src, compressed);
+        let ok = (unittest::subtest!(|| {
+            if let StrategyCompressResult::Compressed(compressed_size) = result {
+                // SAFETY: `VmCompressionStrategy::compress` initializes
+                // `compressed[..compressed_size]` on `Compressed(compressed_size)`.
+                let comp_slice = unsafe { compressed[..compressed_size].assume_init_ref() };
+                uncompressed.fill(MaybeUninit::new(0x5a));
+                lz4.decompress(comp_slice, uncompressed);
+                // SAFETY: `VmLz4Compressor::decompress` requires `uncompressed.len() == PAGE_SIZE`
+                // and initializes all bytes of `uncompressed` before returning.
+                let out = unsafe { uncompressed.assume_init_ref() };
+                expect_true!(src == out);
+            }
+        }))();
+        ok.then_some(result)
+    }
+
+    /// Compresses `src` with `lz4`, verifies compression succeeded and roundtripped cleanly into
+    /// `uncompressed`, and returns the compressed size on success.
+    fn assert_roundtrip(
+        lz4: &VmLz4Compressor,
+        src: &[u8],
+        compressed: &mut [MaybeUninit<u8>],
+        uncompressed: &mut [MaybeUninit<u8>],
+    ) -> Option<usize> {
+        let result = try_roundtrip(lz4, src, compressed, uncompressed)?;
+        let mut size = None;
+        let ok = (unittest::subtest!(|| {
+            assert_true!(matches!(result, StrategyCompressResult::Compressed(_)));
+            if let StrategyCompressResult::Compressed(compressed_size) = result {
+                size = Some(compressed_size);
+            }
+        }))();
+        ok.then_some(size).flatten()
+    }
+
+    /// Test overlapping small offsets (`1..=16`) and larger periods across fast and tail paths.
+    #[test]
+    fn lz4_small_offset_and_long_match_test() {
+        let lz4 = unwrap_some!(VmLz4Compressor::create_with_acceleration(1));
+
+        let mut src = unwrap_some!(Box::<[u8]>::try_new_zeroed_slice(PAGE_SIZE_USIZE).ok());
+        let mut compressed = unwrap_some!(Box::<[u8]>::try_new_uninit_slice(PAGE_SIZE_USIZE).ok());
+        let mut uncompressed =
+            unwrap_some!(Box::<[u8]>::try_new_uninit_slice(PAGE_SIZE_USIZE).ok());
+
+        const PERIODS: &[usize] =
+            &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 24, 32, 64, 257, 1024];
+
+        for &period in PERIODS {
+            // Fill the full page with a repeating non-zero pattern of `period` distinct bytes so
+            // the match extends all the way to the tail boundary.
+            for (i, byte) in src.iter_mut().enumerate() {
+                *byte = (((i % period).wrapping_mul(37).wrapping_add(13)) & 0xff) as u8;
+                if *byte == 0 {
+                    *byte = 0xa5;
+                }
+            }
+            unwrap_some!(assert_roundtrip(&lz4, &src, &mut compressed, &mut uncompressed));
+
+            // Also test a short match of the same period placed inside the fast loop, followed by
+            // a distinct tail so both `copy_small_offset_fast` and `copy_match_tail` are covered.
+            let mid = PAGE_SIZE_USIZE / 2;
+            for i in mid..PAGE_SIZE_USIZE {
+                src[i] = (((i % period).wrapping_mul(73).wrapping_add(5)) & 0xff) as u8;
+            }
+            unwrap_some!(assert_roundtrip(&lz4, &src, &mut compressed, &mut uncompressed));
+        }
+    }
+
+    /// Test long literals, single-byte non-zero pages, and exact output-buffer capacity bounds.
+    #[test]
+    fn lz4_long_literals_and_boundaries_test() {
+        let lz4 = unwrap_some!(VmLz4Compressor::create());
+
+        let mut src = unwrap_some!(Box::<[u8]>::try_new_zeroed_slice(PAGE_SIZE_USIZE).ok());
+        let mut compressed = unwrap_some!(Box::<[u8]>::try_new_uninit_slice(PAGE_SIZE_USIZE).ok());
+        let mut uncompressed =
+            unwrap_some!(Box::<[u8]>::try_new_uninit_slice(PAGE_SIZE_USIZE).ok());
+
+        // Single non-zero byte at probe and boundary offsets must never be misclassified as zero.
+        let single_byte_positions = [
+            0,
+            1,
+            7,
+            8,
+            31,
+            32,
+            PAGE_SIZE_USIZE / 2 - 1,
+            PAGE_SIZE_USIZE / 2,
+            PAGE_SIZE_USIZE / 2 + 8,
+            PAGE_SIZE_USIZE - 64,
+            PAGE_SIZE_USIZE - 16,
+            PAGE_SIZE_USIZE - 9,
+            PAGE_SIZE_USIZE - 8,
+            PAGE_SIZE_USIZE - 1,
+        ];
+        for pos in single_byte_positions {
+            src.fill(0);
+            src[pos] = 0x80;
+            unwrap_some!(assert_roundtrip(&lz4, &src, &mut compressed, &mut uncompressed));
+        }
+
+        // Long pseudo-random literal runs (> 254 bytes, forcing 2-byte extended literal lengths)
+        // interleaved with long zero matches.
+        let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut next_byte = || -> u8 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state & 0xff) as u8
+        };
+        src.fill(0);
+        for byte in &mut src[0..400] {
+            *byte = next_byte() | 1;
+        }
+        for byte in &mut src[1024..1024 + 512] {
+            *byte = next_byte() | 1;
+        }
+        for byte in &mut src[PAGE_SIZE_USIZE - 300..PAGE_SIZE_USIZE] {
+            *byte = next_byte() | 1;
+        }
+
+        let exact_size =
+            unwrap_some!(assert_roundtrip(&lz4, &src, &mut compressed, &mut uncompressed));
+
+        // Compressing into exactly `exact_size` bytes must succeed without touching sentinels,
+        // while `exact_size - 1` must fail without touching sentinels.
+        const SENTINEL: u8 = 0xcc;
+        compressed.fill(MaybeUninit::new(SENTINEL));
+        let exact_res = lz4.compress(&src, &mut compressed[..exact_size]);
+        expect_true!(exact_res == StrategyCompressResult::Compressed(exact_size));
+        // SAFETY: `compressed` was filled with `SENTINEL` and only `..exact_size` was passed.
+        expect_true!(
+            unsafe { compressed[exact_size..].assume_init_ref() }.iter().all(|&b| b == SENTINEL)
+        );
+
+        let too_small = exact_size - 1;
+        compressed.fill(MaybeUninit::new(SENTINEL));
+        let fail_res = lz4.compress(&src, &mut compressed[..too_small]);
+        expect_true!(fail_res == StrategyCompressResult::Fail);
+        // SAFETY: `compressed` was filled with `SENTINEL` and only `..too_small` was passed.
+        expect_true!(
+            unsafe { compressed[too_small..].assume_init_ref() }.iter().all(|&b| b == SENTINEL)
+        );
+    }
+
+    /// Test compression and decompression across extreme acceleration configurations.
+    #[test]
+    fn lz4_acceleration_modes_test() {
+        let mut src = unwrap_some!(Box::<[u8]>::try_new_zeroed_slice(PAGE_SIZE_USIZE).ok());
+        let mut compressed = unwrap_some!(Box::<[u8]>::try_new_uninit_slice(PAGE_SIZE_USIZE).ok());
+        let mut uncompressed =
+            unwrap_some!(Box::<[u8]>::try_new_uninit_slice(PAGE_SIZE_USIZE).ok());
+
+        // Structured table with repeating headers and varying payloads.
+        for i in 0..(PAGE_SIZE_USIZE / 64) {
+            let slot = &mut src[i * 64..(i + 1) * 64];
+            slot[0..4].copy_from_slice(&0x564d_4f50u32.to_ne_bytes());
+            slot[4..8].copy_from_slice(&((i as u32) % 5).to_ne_bytes());
+            slot[8..16].copy_from_slice(&0xffff_ff80_0000_0000u64.to_ne_bytes());
+            slot[16..20].copy_from_slice(&(i as u32).to_ne_bytes());
+        }
+
+        const ACCELERATIONS: &[u32] = &[0, 1, 11, 65537, u32::MAX];
+        for &acc in ACCELERATIONS {
+            let lz4 = unwrap_some!(VmLz4Compressor::create_with_acceleration(acc));
+
+            // Structured page roundtrip: high acceleration may legitimately fail to fit a page
+            // within `PAGE_SIZE_USIZE`, but must never classify non-zero data as `Zero`.
+            let result =
+                unwrap_some!(try_roundtrip(&lz4, &src, &mut compressed, &mut uncompressed));
+            expect_true!(matches!(
+                result,
+                StrategyCompressResult::Compressed(_) | StrategyCompressResult::Fail
+            ));
+
+            // Zero page detection must hold for every acceleration value.
+            let zero = unwrap_some!(Box::<[u8]>::try_new_zeroed_slice(PAGE_SIZE_USIZE).ok());
+            expect_true!(lz4.compress(&zero, &mut compressed) == StrategyCompressResult::Zero);
+        }
+    }
 }
