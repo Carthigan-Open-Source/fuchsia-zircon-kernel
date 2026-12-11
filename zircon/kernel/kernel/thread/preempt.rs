@@ -513,11 +513,7 @@ impl PreemptionState {
         // interrupt handler in this thread prior to the state flag becoming
         // visible.  See comment at |timeslice_extension|.
         core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::Release);
-        // Only the owning thread and same-CPU interrupt handlers mutate `state` while the thread
-        // runs. Interrupt handlers restore the disable counts before returning and do not mutate
-        // the timeslice extension bits when `TIMESLICE_EXTENSION_PRESENT` is clear, so a relaxed
-        // store suffices instead of an atomic RMW.
-        self.state.store(state | Self::TIMESLICE_EXTENSION_PRESENT);
+        self.state.fetch_or(Self::TIMESLICE_EXTENSION_PRESENT);
         true
     }
 
@@ -533,15 +529,10 @@ impl PreemptionState {
     /// `self` must be the *current* thread's preemption state (see [`Self::preempt_reenable`]).
     #[inline]
     pub unsafe fn clear_timeslice_extension(&self) {
-        // Clear any present or active timeslice extension. Only the owning thread and same-CPU
-        // interrupt handlers mutate `state` while running; interrupt handlers restore the disable
-        // counts before returning, and both extension bits are being cleared unconditionally.
-        let new_state = self.state.load() & !Self::TIMESLICE_EXTENSION_FLAGS_MASK;
-        self.state.store(new_state);
-        // Order the state store before the `preempts_pending` load for same-CPU interrupts.
-        core::sync::atomic::compiler_fence(Ordering::SeqCst);
+        // Clear any present timeslice extension.
+        let old_state = self.state.fetch_and(!Self::TIMESLICE_EXTENSION_FLAGS_MASK);
         // Are the counters both zero?
-        if new_state == 0 {
+        if (old_state & !Self::TIMESLICE_EXTENSION_FLAGS_MASK) == 0 {
             // SAFETY: Forwarded from the caller.
             unsafe { self.flush_pending(Flush::LOCAL) };
         }
