@@ -861,20 +861,24 @@ impl VmPageListNode {
         unsafe { core::hint::assert_unchecked(node.is_aligned()) };
         let start = ((start_offset - base) / (page::SIZE as u64)) as usize;
         let end = ((end_offset - base) / (page::SIZE as u64)) as usize;
-        for i in start..end {
+        // Use a `while` loop with `if !is_empty()` rather than `for i in start..end` with an
+        // early `continue`: LLVM peels the empty-slot skip into an inner loop, causing populated
+        // ranges to exit the inner loop and recompute slot/offset state on every page.
+        let mut i = start;
+        while i < end {
             // SAFETY: The caller guarantees `node` points to a live node and that the range lies
             // within it, so `i < PAGE_FAN_OUT`.
             let slot = unsafe { Self::slot_ptr(node, i) };
             // SAFETY: `slot` is valid for reads, and `func` has not been handed this slot yet.
-            if unsafe { (*slot).is_empty() } {
-                continue;
+            if !unsafe { (*slot).is_empty() } {
+                // SAFETY: `slot` is derived from the non-null `node`.
+                let slot = unsafe { NonNull::new_unchecked(slot) };
+                let status = func(slot, base + (i as u64) * (page::SIZE as u64));
+                if status != Status::NEXT {
+                    return status;
+                }
             }
-            // SAFETY: `slot` is derived from the non-null `node`.
-            let slot = unsafe { NonNull::new_unchecked(slot) };
-            let status = func(slot, base + (i as u64) * (page::SIZE as u64));
-            if status != Status::NEXT {
-                return status;
-            }
+            i += 1;
         }
         Status::NEXT
     }
@@ -1468,51 +1472,98 @@ impl<'a> BatchInserter<'a> {
         Self { list, node: cursor }
     }
 
+    /// Projects `index` within `node_ptr` as a mutable slot reference tied to `self`'s borrow.
+    ///
+    /// # Safety
+    ///
+    /// * `node_ptr` must be non-null, properly aligned, and point to a live, dereferenceable
+    ///   `VmPageListNode` owned by `self.list` for the entire duration of the returned borrow.
+    /// * `index` must be `< VmPageListNode::PAGE_FAN_OUT`.
+    /// * The slot at `index` must hold an initialized `VmPageOrMarker` valid for reads and writes.
+    /// * No other references, raw-pointer accesses, C++ B-tree operations, or concurrent accesses
+    ///   may alias the slot at `index` during the returned borrow.
+    #[inline(always)]
+    unsafe fn slot_mut(
+        &mut self,
+        node_ptr: *mut VmPageListNode,
+        index: usize,
+    ) -> &mut VmPageOrMarker {
+        // SAFETY: Per `# Safety`, `node_ptr` is non-null, aligned, and points to a live
+        // `VmPageListNode` and `index < PAGE_FAN_OUT`, so `slot_ptr` yields an in-bounds, aligned,
+        // non-null pointer to the initialized `VmPageOrMarker` at `index`. Per `# Safety`, the
+        // slot remains live, valid for reads and writes, and unaliased for the duration of the
+        // returned borrow. Deriving the slot from the raw node pointer rather than through a
+        // `&mut VmPageListNode` avoids minting a reference over sibling slots.
+        unsafe { &mut *VmPageListNode::slot_ptr(node_ptr, index) }
+    }
+
     /// Similar to `VmPageList::lookup_or_allocate` but is implicitly `NoIntervals`. If repeated
     /// offsets are 'near' each other (in the same node, or in following nodes) then this will be
     /// more efficient than `VmPageList::lookup_or_allocate`. However, regardless of the `offset`
     /// pattern this will always return correct results.
-    pub fn lookup_or_allocate(&mut self, offset: u64) -> Option<&mut VmPageOrMarker> {
+    ///
+    /// Returns `Err(Status::NO_MEMORY)` if `offset >= VmPageList::MAX_SIZE` or node allocation
+    /// fails.
+    #[inline]
+    pub fn lookup_or_allocate(&mut self, offset: u64) -> Result<&mut VmPageOrMarker, Status> {
+        let target_offset = VmPageListNode::node_offset(offset);
+
+        // First check if the currently saved iterator is valid and for the correct node. Because no
+        // node in the B-tree can have `offset >= VmPageList::MAX_SIZE`, a match here implies
+        // `target_offset < VmPageList::MAX_SIZE`.
+        // SAFETY: `self.node.get()` is a valid pointer.
+        let entry = unsafe { btree_cursor_get(self.node.get()) };
+        if !entry.node.is_null() && entry.offset == target_offset {
+            let node_ptr = entry.node.cast::<VmPageListNode>();
+            let index = VmPageListNode::node_index(offset);
+            // SAFETY: `node_ptr` is non-null, aligned, and points to a live, initialized node
+            // owned by `self.list`; `index < PAGE_FAN_OUT` by `node_index`; and `&mut self`
+            // exclusively borrows `self.list` for the returned borrow, preventing concurrent
+            // access, aliasing references, or node erasure.
+            return Ok(unsafe { self.slot_mut(node_ptr, index) });
+        }
+
+        core::hint::cold_path();
+        self.lookup_or_allocate_slow(offset)
+    }
+
+    /// Out-of-line slow path for [`Self::lookup_or_allocate`] when the cached B-tree cursor does
+    /// not already point at `offset`'s node.
+    #[cold]
+    #[inline(never)]
+    fn lookup_or_allocate_slow(&mut self, offset: u64) -> Result<&mut VmPageOrMarker, Status> {
         let target_offset = VmPageListNode::node_offset(offset);
         let index = VmPageListNode::node_index(offset);
         if target_offset >= VmPageList::MAX_SIZE {
             core::hint::cold_path();
-            return None;
+            return Err(Status::NO_MEMORY);
         }
 
         // Assume we're going to need to search for a new iterator.
         let mut search = true;
 
-        // First check if the currently saved iterator is valid and for the correct node.
+        // Under the assumption of contiguous insertion, check if incrementing the saved iterator
+        // helps.
         // SAFETY: `self.node.get()` is a valid pointer.
         let mut entry = unsafe { btree_cursor_get(self.node.get()) };
-        if !entry.node.is_null() {
-            if entry.offset == target_offset {
+        if !entry.node.is_null() && entry.offset < target_offset {
+            // Advance the cursor to the next node.
+            // SAFETY: `self.node.get()` is a valid pointer.
+            let _ = unsafe { btree_cursor_next(self.node.get()) };
+            // Peek at the new node.
+            // SAFETY: `self.node.get()` is a valid pointer.
+            entry = unsafe { btree_cursor_get(self.node.get()) };
+            if entry.node.is_null() {
+                // If we hit the end then we know a new node is needed, so skip the search and
+                // go straight to new node creation.
+                search = false;
+            } else if entry.offset == target_offset {
                 let node_ptr = entry.node.cast::<VmPageListNode>();
-                // SAFETY: `node_ptr` is non-null and points to a live node owned by `self.list`.
-                // The slot is derived from the raw node pointer rather than through a
-                // `&mut VmPageListNode` so that no reference is minted over slots the caller may
-                // still hold pointers to from earlier calls.
-                return Some(unsafe { &mut *VmPageListNode::slot_ptr(node_ptr, index) });
-            }
-            // Under the assumption of contiguous insertion, check if incrementing the iterator
-            // helps.
-            if entry.offset < target_offset {
-                // Advance the cursor to the next node.
-                // SAFETY: `self.node.get()` is a valid pointer.
-                let _ = unsafe { btree_cursor_next(self.node.get()) };
-                // Peek at the new node.
-                // SAFETY: `self.node.get()` is a valid pointer.
-                entry = unsafe { btree_cursor_get(self.node.get()) };
-                if entry.node.is_null() {
-                    // If we hit the end then we know a new node is needed, so skip the search and
-                    // go straight to new node creation.
-                    search = false;
-                } else if entry.offset == target_offset {
-                    let node_ptr = entry.node.cast::<VmPageListNode>();
-                    // SAFETY: As above.
-                    return Some(unsafe { &mut *VmPageListNode::slot_ptr(node_ptr, index) });
-                }
+                // SAFETY: `node_ptr` is non-null, aligned, and points to a live, initialized node
+                // owned by `self.list`; `index < PAGE_FAN_OUT` by `node_index`; and `&mut self`
+                // exclusively borrows `self.list` for the returned borrow, preventing concurrent
+                // access, aliasing references, or node erasure.
+                return Ok(unsafe { self.slot_mut(node_ptr, index) });
             }
         }
 
@@ -1526,8 +1577,11 @@ impl<'a> BatchInserter<'a> {
                 unsafe { btree_lower_bound(self.list.list.get(), target_offset, self.node.get()) };
             if !entry.node.is_null() && entry.offset == target_offset {
                 let node_ptr = entry.node.cast::<VmPageListNode>();
-                // SAFETY: As above.
-                return Some(unsafe { &mut *VmPageListNode::slot_ptr(node_ptr, index) });
+                // SAFETY: `node_ptr` is non-null, aligned, and points to a live, initialized node
+                // owned by `self.list`; `index < PAGE_FAN_OUT` by `node_index`; and `&mut self`
+                // exclusively borrows `self.list` for the returned borrow, preventing concurrent
+                // access, aliasing references, or node erasure.
+                return Ok(unsafe { self.slot_mut(node_ptr, index) });
             }
         }
 
@@ -1540,12 +1594,16 @@ impl<'a> BatchInserter<'a> {
             )
         };
         if node_ptr.is_null() {
-            return None;
+            core::hint::cold_path();
+            return Err(Status::NO_MEMORY);
         }
         let node_ptr = node_ptr.cast::<VmPageListNode>();
-        // SAFETY: `node_ptr` was allocated by `VmPageListNode::Create()` and inserted into the
-        // B-tree. See above for why the slot is derived from the raw node pointer.
-        Some(unsafe { &mut *VmPageListNode::slot_ptr(node_ptr, index) })
+        // SAFETY: `node_ptr` was allocated by `VmPageListNode::Create()` (which initializes all
+        // slots) and inserted into `self.list`, so it is non-null, aligned, and live;
+        // `index < PAGE_FAN_OUT` by `node_index`; and `&mut self` exclusively borrows `self.list`
+        // for the returned borrow, preventing concurrent access, aliasing references, or node
+        // erasure.
+        Ok(unsafe { self.slot_mut(node_ptr, index) })
     }
 
     /// Reset the batch inserter. This makes it safe to use again if other `VmPageList` operations

@@ -19,7 +19,7 @@ mod vmpl_rs {
     use pin_init::stack_pin_init;
     use unittest::{
         assert_ne, expect_eq, expect_err, expect_false, expect_gt, expect_ok, expect_true,
-        unwrap_ok, unwrap_some,
+        unwrap_ok,
     };
     use zx_status::Status;
 
@@ -568,18 +568,35 @@ mod vmpl_rs {
             expect_true!(slot_low.is_empty());
             *slot_low = VmPageOrMarker::marker();
 
+            // Cursor is at node 0; looking up another slot in existing node 10 exercises the
+            // slow-path cursor advance hitting an already-allocated node.
+            let slot_high_next = inserter.lookup_or_allocate(high_offset + PAGE_SIZE).unwrap();
+            expect_true!(slot_high_next.is_empty());
+            *slot_high_next = VmPageOrMarker::marker();
+
+            // Cursor is now at node 10; jumping back to another slot in existing node 0 exercises
+            // the slow-path `btree_lower_bound` search hitting an already-allocated node.
+            let slot_low_next = inserter.lookup_or_allocate(PAGE_SIZE * 2).unwrap();
+            expect_true!(slot_low_next.is_empty());
+            *slot_low_next = VmPageOrMarker::marker();
+
             // Offsets at or above `MAX_SIZE` must be rejected, while the last page below
             // `MAX_SIZE` must succeed.
-            expect_true!(inserter.lookup_or_allocate(VmPageList::MAX_SIZE).is_none());
-            expect_true!(inserter.lookup_or_allocate(u64::MAX).is_none());
+            expect_err!(inserter.lookup_or_allocate(VmPageList::MAX_SIZE), Status::NO_MEMORY);
+            expect_err!(inserter.lookup_or_allocate(u64::MAX), Status::NO_MEMORY);
             let max_valid = VmPageList::MAX_SIZE - PAGE_SIZE;
-            let slot_max = unwrap_some!(inserter.lookup_or_allocate(max_valid));
+            let slot_max = unwrap_ok!(inserter.lookup_or_allocate(max_valid));
             expect_true!(slot_max.is_empty());
             *slot_max = VmPageOrMarker::marker();
 
             inserter.reset();
         }
 
+        expect_true!(
+            pl.lookup(VmPageListNode::NODE_SPAN_BYTES * 10 + PAGE_SIZE)
+                .is_some_and(|p| p.is_marker())
+        );
+        expect_true!(pl.lookup(PAGE_SIZE * 2).is_some_and(|p| p.is_marker()));
         expect_true!(pl.lookup(VmPageList::MAX_SIZE - PAGE_SIZE).is_some_and(|p| p.is_marker()));
         pl.remove_all_content(|_| {});
     }

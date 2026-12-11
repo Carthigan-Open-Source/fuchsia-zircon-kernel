@@ -694,7 +694,8 @@ impl VmCowPages {
             // backlinks and moved it into the hidden parent.
             let mut temp_list = VmPageList::new();
             let mut temp_list_tracker = AttributionTracker::new();
-            if self.tree_has_parent_content_markers() {
+            let has_parent_content_markers = self.tree_has_parent_content_markers();
+            if has_parent_content_markers {
                 // How many parent content markers are in the new page list
                 let mut temp_list_populated_slots_count: u32 = 0;
                 let mut inserter = BatchInserter::new(&mut temp_list);
@@ -706,11 +707,16 @@ impl VmCowPages {
                     // be moved into `hidden_parent`, add a slot to the `temp_list`.
                     debug_assert!(self.node_has_parent_content_markers());
                     debug_assert!(p.is_parent_content() || p.is_page_or_ref());
-                    let Some(slot) = inserter.lookup_or_allocate(offset) else {
-                        core::hint::cold_path();
-                        return Status::NO_MEMORY;
+                    let slot = match inserter.lookup_or_allocate(offset) {
+                        Ok(slot) => slot,
+                        Err(status) => {
+                            core::hint::cold_path();
+                            return status;
+                        }
                     };
-                    temp_list_populated_slots_count += 1;
+                    if cfg!(feature = "experimental_continuous_per_vmo_attribution_enabled") {
+                        temp_list_populated_slots_count += 1;
+                    }
                     *slot = VmPageOrMarker::parent_content();
 
                     Status::NEXT
@@ -723,7 +729,9 @@ impl VmCowPages {
                     assert!(status == Status::NO_MEMORY);
                     break 'hidden Err(status);
                 }
-                if temp_list_populated_slots_count > 0 {
+                if cfg!(feature = "experimental_continuous_per_vmo_attribution_enabled")
+                    && temp_list_populated_slots_count > 0
+                {
                     temp_list_tracker.increment(temp_list_populated_slots_count);
                 }
             }
@@ -749,17 +757,28 @@ impl VmCowPages {
                         // `BatchPQUpdateBacklink::push` only works on its own buffers and the page
                         // queues.
                         let p = unsafe { slot.as_mut() };
-                        if self.tree_has_parent_content_markers() {
-                            // The parent content marker was already allocated in temp_list
-                            // previously, just need to potentially update `p` now.
-                            if p.is_parent_content() {
-                                // Hidden nodes do not themselves have parent content markers, as
-                                // we have effectively moved this to ourselves and can clear this
-                                // slot and continue.
+                        if p.is_page() {
+                            // SAFETY: `p.page()` is in the page list of `self`, so it is a valid
+                            // page in the `OBJECT` state that is in the page queues, and the lock
+                            // of `self` is held until after the `flush` below. The page list of
+                            // `self` then becomes that of `hidden_parent`, which
+                            // `page_backlink_updater` was made for, with the locks of `self` and
+                            // of `hidden_parent` still held, so the page ends up at `offset` in
+                            // it.
+                            unsafe { page_backlink_updater.push(p.page(), offset) };
+                            return Status::NEXT;
+                        }
+                        if has_parent_content_markers && p.is_parent_content() {
+                            // The parent content marker was already allocated in `temp_list`
+                            // previously. Hidden nodes do not themselves have parent content
+                            // markers, as we have effectively moved this to ourselves and can
+                            // clear this slot and continue.
+                            if cfg!(feature = "experimental_continuous_per_vmo_attribution_enabled")
+                            {
                                 *populated_slots_removed_from_this += 1;
-                                *p = VmPageOrMarker::empty();
-                                return Status::NEXT;
                             }
+                            *p = VmPageOrMarker::empty();
+                            return Status::NEXT;
                         }
                         if p.is_reference() {
                             let compression =
@@ -787,19 +806,12 @@ impl VmCowPages {
                                 unsafe { self.set_not_pinned_locked(token, page, offset) };
                                 let reference = p.swap_reference_for_page(page);
                                 assert!(compression.is_temp_reference(reference));
+                                // SAFETY: `page` is now in the page list of `self` in the `OBJECT`
+                                // state and in the page queues (via `set_not_pinned_locked` above),
+                                // and the locks of `self` and `hidden_parent` remain held until
+                                // after `flush` and the page list move below.
+                                unsafe { page_backlink_updater.push(page, offset) };
                             }
-                        }
-                        // Not an else-if to intentionally perform this if the previous block
-                        // turned a reference into a page.
-                        if p.is_page() {
-                            // SAFETY: `p.page()` is in the page list of `self`, so it is a valid
-                            // page in the `OBJECT` state that is in the page queues, and the lock
-                            // of `self` is held until after the `flush` below. The page list of
-                            // `self` then becomes that of `hidden_parent`, which
-                            // `page_backlink_updater` was made for, with the locks of `self` and
-                            // of `hidden_parent` still held, so the page ends up at `offset` in
-                            // it.
-                            unsafe { page_backlink_updater.push(p.page(), offset) };
                         }
                         Status::NEXT
                     };
@@ -814,7 +826,9 @@ impl VmCowPages {
 
                 assert!(status.is_ok());
                 page_backlink_updater.flush();
-                if populated_slots_removed_from_this > 0 {
+                if cfg!(feature = "experimental_continuous_per_vmo_attribution_enabled")
+                    && populated_slots_removed_from_this > 0
+                {
                     self.continuous_attribution_tracker_locked_mut(&mut token)
                         .decrement(populated_slots_removed_from_this);
                 }
@@ -1346,6 +1360,7 @@ impl VmCowPages {
 
         // Tracks parent content markers in the new page list
         let mut page_list_tracker = AttributionTracker::new();
+        let has_parent_content_markers = self.tree_has_parent_content_markers();
         let mut result = {
             let mut page_list_populated_slots_count: u32 = 0;
             // Update any share counts for content the clone will be able to see, and populate a
@@ -1356,17 +1371,33 @@ impl VmCowPages {
                                       _owner_token: &LockToken<'_, VmCowPagesLockClass>,
                                       cow_clone_offset: u64,
                                       _owner_offset: u64| {
-                if self.tree_has_parent_content_markers() && p.is_page_or_ref() {
-                    let off = cow_clone_offset - range.offset;
-                    let Some(slot) = inserter.lookup_or_allocate(off) else {
-                        core::hint::cold_path();
-                        return Status::NO_MEMORY;
-                    };
-                    page_list_populated_slots_count += 1;
-                    *slot = VmPageOrMarker::parent_content();
+                #[inline(always)]
+                fn insert_parent_content(
+                    inserter: &mut BatchInserter<'_>,
+                    has_parent_content_markers: bool,
+                    off: u64,
+                    populated_slots_count: &mut u32,
+                ) -> Result<(), Status> {
+                    if has_parent_content_markers {
+                        let slot = inserter.lookup_or_allocate(off)?;
+                        if cfg!(feature = "experimental_continuous_per_vmo_attribution_enabled") {
+                            *populated_slots_count += 1;
+                        }
+                        *slot = VmPageOrMarker::parent_content();
+                    }
+                    Ok(())
                 }
                 if p.is_page() {
                     let page = p.page();
+                    if let Err(status) = insert_parent_content(
+                        &mut inserter,
+                        has_parent_content_markers,
+                        cow_clone_offset - range.offset,
+                        &mut page_list_populated_slots_count,
+                    ) {
+                        core::hint::cold_path();
+                        return status;
+                    }
                     // SAFETY: `page` is in the page list of `owner`, so it is in the `OBJECT`
                     // state, and the walk holds the lock of `owner`.
                     let share_count = unsafe { page.get_share_count() };
@@ -1375,6 +1406,15 @@ impl VmCowPages {
                     unsafe { page.set_share_count(share_count + 1) };
                 } else if p.is_reference() {
                     let reference = p.reference();
+                    if let Err(status) = insert_parent_content(
+                        &mut inserter,
+                        has_parent_content_markers,
+                        cow_clone_offset - range.offset,
+                        &mut page_list_populated_slots_count,
+                    ) {
+                        core::hint::cold_path();
+                        return status;
+                    }
                     let compression = compression.expect("reference requires page compression");
                     // SAFETY: `reference` is a valid compressed reference in the page list of
                     // `owner`, and the walk holds the lock of `owner`.
@@ -1382,7 +1422,7 @@ impl VmCowPages {
                     assert!(share_count < VmPageOrMarker::MAX_MARKER_SHARE_COUNT);
                     // SAFETY: As above.
                     unsafe { compression.set_metadata(reference, share_count + 1) };
-                } else if p.is_marker() && !self.tree_has_parent_content_markers() {
+                } else if p.is_marker() && !has_parent_content_markers {
                     // Only increment marker share counts when the clone will actually see the
                     // marker. When `tree_has_parent_content_markers()` is true, we did not insert
                     // a ParentContent marker in the clone's page list above, so the clone's empty
@@ -1406,7 +1446,10 @@ impl VmCowPages {
                     range.len,
                 )
             };
-            if status.is_ok() && page_list_populated_slots_count > 0 {
+            if cfg!(feature = "experimental_continuous_per_vmo_attribution_enabled")
+                && status.is_ok()
+                && page_list_populated_slots_count > 0
+            {
                 page_list_tracker.increment(page_list_populated_slots_count);
             }
             status
