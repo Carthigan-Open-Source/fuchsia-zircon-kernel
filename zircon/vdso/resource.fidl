@@ -3,6 +3,40 @@
 // found in the LICENSE file.
 library zx;
 
+const DEFAULT_RESOURCE_RIGHTS Rights
+        = Rights.DUPLICATE | Rights.TRANSFER | Rights.INSPECT | Rights.WRITE | Rights.GET_PROPERTY;
+
+type RsrcKind = strict enum : uint32 {
+    MMIO = 0;
+    IRQ = 1;
+    IOPORT = 2;
+    SMC = 4;
+    SYSTEM = 5;
+};
+
+const RSRC_KIND_COUNT uint32 = 6;
+
+alias RsrcFlags = uint32;
+const RSRC_FLAG_EXCLUSIVE RsrcFlags = 0x00010000;
+const RSRC_FLAGS_MASK RsrcFlags = RSRC_FLAG_EXCLUSIVE;
+
+alias RsrcSystemBase = uint64;
+const RSRC_SYSTEM_HYPERVISOR_BASE RsrcSystemBase = 0;
+const RSRC_SYSTEM_VMEX_BASE RsrcSystemBase = 1;
+const RSRC_SYSTEM_DEBUG_BASE RsrcSystemBase = 2;
+const RSRC_SYSTEM_INFO_BASE RsrcSystemBase = 3;
+const RSRC_SYSTEM_CPU_BASE RsrcSystemBase = 4;
+const RSRC_SYSTEM_POWER_BASE RsrcSystemBase = 5;
+const RSRC_SYSTEM_ENERGY_INFO_BASE RsrcSystemBase = 7;
+const RSRC_SYSTEM_IOMMU_BASE RsrcSystemBase = 8;
+const RSRC_SYSTEM_PROFILE_BASE RsrcSystemBase = 10;
+const RSRC_SYSTEM_MSI_BASE RsrcSystemBase = 11;
+const RSRC_SYSTEM_DEBUGLOG_BASE RsrcSystemBase = 12;
+const RSRC_SYSTEM_STALL_BASE RsrcSystemBase = 13;
+const RSRC_SYSTEM_TRACING_BASE RsrcSystemBase = 14;
+const RSRC_SYSTEM_SAMPLING_BASE RsrcSystemBase = 15;
+const RSRC_SYSTEM_COUNT RsrcSystemBase = 16;
+
 @transport("Syscall")
 closed protocol Resource {
     /// ## Summary

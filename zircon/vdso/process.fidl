@@ -3,6 +3,13 @@
 // found in the LICENSE file.
 library zx;
 
+const DEFAULT_PROCESS_RIGHTS Rights
+        = RIGHTS_BASIC | RIGHTS_IO | RIGHTS_PROPERTY | Rights.ENUMERATE | Rights.DESTROY | Rights.SIGNAL | Rights.MANAGE_PROCESS | Rights.MANAGE_THREAD;
+
+const PROCESS_SHARED uint32 = 0x00000001;
+
+const PROCESS_TERMINATED Signals = 0x00000008;
+
 @transport("Syscall")
 closed protocol Process {
     /// ## Summary

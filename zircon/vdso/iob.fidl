@@ -9,6 +9,11 @@ type IobAllocateIdOptions = flexible bits : uint32 {};
 
 type IobWriteOptions = flexible bits : uint64 {};
 
+const DEFAULT_IOB_RIGHTS Rights
+        = RIGHTS_BASIC | Rights.WAIT | RIGHTS_IO | RIGHTS_PROPERTY | Rights.MAP | Rights.SIGNAL | Rights.SIGNAL_PEER;
+
+const IOB_PEER_CLOSED Signals = 0x00000004;
+
 @transport("Syscall")
 closed protocol Iob {
     /// ## Summary

@@ -5,6 +5,19 @@ library zx;
 
 const WAIT_MANY_MAX_ITEMS usize64 = 64;
 
+const PROP_NAME uint32 = 3;
+const PROP_PROCESS_DEBUG_ADDR uint32 = 5;
+const PROP_PROCESS_VDSO_BASE_ADDRESS uint32 = 6;
+const PROP_PROCESS_BREAK_ON_LOAD uint32 = 7;
+const PROP_PROCESS_HW_TRACE_CONTEXT_ID uint32 = 8;
+const PROP_SOCKET_RX_THRESHOLD uint32 = 12;
+const PROP_SOCKET_TX_THRESHOLD uint32 = 13;
+const PROP_JOB_KILL_ON_OOM uint32 = 15;
+const PROP_EXCEPTION_STATE uint32 = 16;
+const PROP_VMO_CONTENT_SIZE uint32 = 17;
+const PROP_EXCEPTION_STRATEGY uint32 = 18;
+const PROP_STREAM_MODE_APPEND uint32 = 19;
+
 // TODO(scottmg): Apply rights spec from WaitMany on |items| to |handle| here,
 // somehow.
 type WaitItem = resource struct {

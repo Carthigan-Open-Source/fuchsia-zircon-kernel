@@ -3,6 +3,25 @@
 // found in the LICENSE file.
 library zx;
 
+const DEFAULT_PORT_RIGHTS Rights = Rights.DUPLICATE | Rights.TRANSFER | Rights.INSPECT | RIGHTS_IO;
+
+const WAIT_ASYNC_ONCE uint32 = 0;
+const WAIT_ASYNC_TIMESTAMP uint32 = 0x00000001;
+const WAIT_ASYNC_EDGE uint32 = 0x00000002;
+const WAIT_ASYNC_BOOT_TIMESTAMP uint32 = 0x00000004;
+
+const PORT_BIND_TO_INTERRUPT uint32 = 0x00000001;
+
+alias PacketType = uint32;
+const PKT_TYPE_USER PacketType = 0x00;
+const PKT_TYPE_SIGNAL_ONE PacketType = 0x01;
+const PKT_TYPE_GUEST_BELL PacketType = 0x03;
+const PKT_TYPE_GUEST_MEM PacketType = 0x04;
+const PKT_TYPE_GUEST_IO PacketType = 0x05;
+const PKT_TYPE_GUEST_VCPU PacketType = 0x06;
+const PKT_TYPE_INTERRUPT PacketType = 0x07;
+const PKT_TYPE_PAGE_REQUEST PacketType = 0x09;
+
 // port_packet_t::type ZX_PKT_TYPE_USER.
 type PacketUser = strict union {
     1: u64 array<uint64, 4>;

@@ -12,10 +12,11 @@ group("vdso") {
 }
 
 # See //zircon/tools/zither:tests, which covers the files generation from
-# library zx.
+# library zx, and :zx.c_headers.checked-in, which verifies that declarations in
+# library zx match <zircon/*.h>.
 group("tests") {
   testonly = true
-  deps = []
+  deps = [ ":zx.c_headers.checked-in" ]
 }
 
 # This is the zx library used by internal FIDL backends to generate syscall
@@ -162,6 +163,7 @@ group("public") {
     "//zircon/public/sysroot_sdk/*",
   ]
   validations = [
+    ":zx.c_headers.checked-in",
     ":zx.legacy_syscall_cdecl.checked-in",
     ":zx.rust.checked-in",
     ":zx.rust_syscall.checked-in",
@@ -169,10 +171,29 @@ group("public") {
   metadata = barrier_metadata
 }
 
+# Verifies at compile time that all constants, scalar/bits/enum/handle types,
+# and representable struct layouts declared in library zx match <zircon/*.h>.
+if (current_toolchain == default_toolchain) {
+  source_set("zx.c_headers.checked-in") {
+    visibility = [ ":*" ]
+    sources = [ "c_header_checks.cc" ]
+    deps = [
+      ":private",
+      "//zircon/system/public",
+    ]
+  }
+} else {
+  group("zx.c_headers.checked-in") {
+    visibility = [ ":*" ]
+    deps = [ ":zx.c_headers.checked-in($default_toolchain)" ]
+  }
+}
+
 # This provides the private headers used by the kernel and vDSO
 # implementation, which are seen as <lib/syscalls/...>.
 group("private") {
   visibility = [
+    ":*",
     "//zircon/kernel/lib/syscalls/*",
     "//zircon/kernel/lib/userabi/*",
     "//zircon/system/ulib/syscalls-headers/*",
