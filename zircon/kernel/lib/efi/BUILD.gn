@@ -6,7 +6,6 @@
 
 import("//build/components.gni")
 import("//build/rust/rustc_bindgen.gni")
-import("//build/rust/rustc_library.gni")
 import("//zircon/kernel/kernel_rust_crate.gni")
 
 rustc_bindgen("efi-bindings.bindgen") {
@@ -191,8 +190,6 @@ kernel_rust_crate("efi-rs") {
               "src/guids.rs",
               "src/lib.rs",
               "src/protocol.rs",
-              "src/string.rs",
-              "src/variable.rs",
             ] + _bindgen_outputs
   inputs = _bindgen_outputs
   rustenv =
@@ -200,7 +197,6 @@ kernel_rust_crate("efi-rs") {
   deps = [
     "//third_party/rust_crates:zerocopy",
     "//zircon/kernel/bin/rustenv_path",
-    "//zircon/system/ulib/fbl/rust:fbl",
     _bindgen_target,
   ]
 
@@ -214,42 +210,8 @@ kernel_rust_crate("efi-rs") {
 }
 
 if (!is_kernel) {
-  if (is_linux || is_fuchsia || is_mac) {
-    source_set("efi-stdio-shim") {
-      testonly = true
-      visibility = [ ":*" ]
-      sources = [ "src/testing/stdio_file_shim.c" ]
-    }
-  }
-
-  rustc_library("efi-testing-rs") {
-    testonly = true
-    name = "efi_testing"
-    edition = "2024"
-    source_root = "src/testing/lib.rs"
-    sources = [
-      "src/testing/fake_disk_io.rs",
-      "src/testing/fake_network.rs",
-      "src/testing/lib.rs",
-      "src/testing/mock_protocols.rs",
-      "src/testing/stub_boot_services.rs",
-      "src/testing/stub_runtime_services.rs",
-    ]
-    deps = [ ":efi-rs" ]
-    if (is_linux || is_fuchsia || is_mac) {
-      sources += [ "src/testing/stdio_file_protocol.rs" ]
-      features = [ "std_stdio" ]
-      deps += [ ":efi-stdio-shim" ]
-    }
-    with_unit_tests = true
-  }
-
   fuchsia_unittest_package("efi-rust-test-pkg") {
     deps = [ ":efi-rs_test" ]
-  }
-
-  fuchsia_unittest_package("efi-testing-rust-test-pkg") {
-    deps = [ ":efi-testing-rs_test" ]
   }
 }
 
@@ -260,10 +222,6 @@ group("tests") {
     deps += [
       ":efi-rs_test($host_toolchain)",
       ":efi-rust-test-pkg",
-      ":efi-testing-rs",
-      ":efi-testing-rs($host_toolchain)",
-      ":efi-testing-rs_test($host_toolchain)",
-      ":efi-testing-rust-test-pkg",
     ]
   }
 }

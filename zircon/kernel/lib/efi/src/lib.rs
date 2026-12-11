@@ -27,8 +27,6 @@ mod efi_bindings {
 
 pub mod guids;
 pub mod protocol;
-pub mod string;
-pub mod variable;
 
 pub use efi_bindings::{
     CAPSULE_FLAGS_INITIATE_RESET, CAPSULE_FLAGS_PERSIST_ACROSS_RESET,
@@ -57,10 +55,6 @@ pub use efi_bindings::{
 };
 pub use guids::*;
 pub use protocol::*;
-pub use string::EfiString;
-pub use variable::{
-    INVALID_VARIABLE_NAME, Variable, VariableId, VariableValue, try_copy_variable_value,
-};
 
 /// UEFI GUID structure (`efi_guid`).
 pub type EfiGuid = efi_bindings::efi_guid;
