@@ -9,7 +9,6 @@
 
 #include <lib/object-constants.h>
 #include <sys/types.h>
-#include <zircon/rights.h>
 #include <zircon/types.h>
 
 #include <kernel/ffi.h>
@@ -28,25 +27,12 @@ void rust_pinned_memory_token_dispatcher_state_init(void* state,
                                                     const void* bti);
 void rust_pinned_memory_token_dispatcher_state_destroy(void* state);
 Lock<CriticalMutex>* rust_pinned_memory_token_dispatcher_state_get_lock(const void* state);
-void rust_pinned_memory_token_dispatcher_on_zero_handles(const PinnedMemoryTokenDispatcher* disp);
 }
 
 class PinnedMemoryTokenDispatcher final : public Dispatcher,
                                           public fbl::Recyclable<PinnedMemoryTokenDispatcher> {
  public:
   ~PinnedMemoryTokenDispatcher() final;
-
-  zx_koid_t get_related_koid() const final { return ZX_KOID_INVALID; }
-  bool is_waitable() const final { return ZX_DEFAULT_PMT_RIGHTS & ZX_RIGHT_WAIT; }
-
-  zx_status_t user_signal_self(uint32_t clear_mask, uint32_t set_mask) final {
-    return UserSignalSelfSolo(this, clear_mask, set_mask, 0);
-  }
-  zx_status_t user_signal_peer(uint32_t clear_mask, uint32_t set_mask) final {
-    return ZX_ERR_NOT_SUPPORTED;
-  }
-
-  void on_zero_handles() final;
 
  protected:
   Lock<CriticalMutex>* get_lock() const final;

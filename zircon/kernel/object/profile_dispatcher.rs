@@ -230,7 +230,19 @@ super::dispatcher::impl_dispatcher_facade_with_state!(
     object_constants::kProfileDispatcherStateOffset
 );
 
-impl crate::object::DispatcherImpl for ProfileDispatcher {}
+impl ProfileDispatcher {
+    // Profiles are not waitable, so the default `user_signal_self` fails with
+    // `Status::NOT_SUPPORTED` whatever the masks are.
+    pub(crate) const IS_WAITABLE: bool =
+        (zx_types::ZX_DEFAULT_PROFILE_RIGHTS & zx_types::ZX_RIGHT_WAIT) != 0;
+}
+
+impl crate::object::DispatcherImpl for ProfileDispatcher {
+    #[inline]
+    fn is_waitable(&self) -> bool {
+        Self::IS_WAITABLE
+    }
+}
 
 impl ProfileDispatcher {
     pub fn create(info: &zx_profile_info_t) -> Result<(KernelHandle<Self>, zx_rights_t), Status> {

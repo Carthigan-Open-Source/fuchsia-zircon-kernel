@@ -14,11 +14,3 @@ SuspendTokenDispatcher::SuspendTokenDispatcher() : Dispatcher(DispatcherKind::kS
 IMPLEMENT_DISPATCHER_RUST_STATE(SuspendTokenDispatcher,
                                 rust_suspend_token_dispatcher_state_get_lock,
                                 rust_suspend_token_dispatcher_state_destroy)
-
-void SuspendTokenDispatcher::on_zero_handles() {
-  rust_suspend_token_dispatcher_on_zero_handles(this);
-}
-
-zx_status_t SuspendTokenDispatcher::user_signal_self(uint32_t clear_mask, uint32_t set_mask) {
-  return UserSignalSelfSolo(this, clear_mask, set_mask, 0);
-}

@@ -28,15 +28,3 @@ crate::object::dispatcher::impl_dispatcher_state_init!(
     SuspendTokenDispatcher,
     SuspendTokenDispatcherState
 );
-
-/// Trampoline called when all handles to `dispatcher` have closed.
-///
-/// # Safety
-///
-/// `dispatcher` must be a valid reference to an initialized `SuspendTokenDispatcher`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_suspend_token_dispatcher_on_zero_handles(
-    dispatcher: &SuspendTokenDispatcher,
-) {
-    dispatcher.on_zero_handles();
-}

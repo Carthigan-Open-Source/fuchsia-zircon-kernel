@@ -8,7 +8,6 @@
 #define ZIRCON_KERNEL_OBJECT_INCLUDE_OBJECT_EVENT_DISPATCHER_H_
 
 #include <lib/object-constants.h>
-#include <zircon/rights.h>
 #include <zircon/types.h>
 
 #include <kernel/ffi.h>
@@ -27,14 +26,6 @@ zx_status_t cpp_memory_stall_event_dispatcher_create(
 class EventDispatcher : public Dispatcher, public fbl::Recyclable<EventDispatcher> {
  public:
   ~EventDispatcher() override;
-
-  zx_koid_t get_related_koid() const final { return ZX_KOID_INVALID; }
-  bool is_waitable() const final { return ZX_DEFAULT_EVENT_RIGHTS & ZX_RIGHT_WAIT; }
-
-  zx_status_t user_signal_self(uint32_t clear_mask, uint32_t set_mask) final;
-  zx_status_t user_signal_peer(uint32_t clear_mask, uint32_t set_mask) final {
-    return ZX_ERR_NOT_SUPPORTED;
-  }
 
  protected:
   Lock<CriticalMutex>* get_lock() const final;

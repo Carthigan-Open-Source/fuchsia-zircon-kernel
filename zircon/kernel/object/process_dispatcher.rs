@@ -112,7 +112,38 @@ define_kcounter!(DISPATCHER_PROCESS_DESTROY_COUNT, "dispatcher.process.destroy",
 // `fbl::RefCountedUpgradeable`, so raw child pointers can be upgraded under the parent job's lock.
 impl HasRefCountUpgradeable for ProcessDispatcher {}
 
-impl crate::object::DispatcherImpl for ProcessDispatcher {}
+impl ProcessDispatcher {
+    pub(crate) const IS_WAITABLE: bool = true;
+}
+
+impl crate::object::DispatcherImpl for ProcessDispatcher {
+    #[inline]
+    fn is_waitable(&self) -> bool {
+        Self::IS_WAITABLE
+    }
+    #[inline]
+    fn get_related_koid(&self) -> zx_types::zx_koid_t {
+        Self::get_related_koid(self)
+    }
+
+    #[inline]
+    fn on_zero_handles(&self) {
+        Self::on_zero_handles(self);
+    }
+
+    #[inline]
+    fn get_name(
+        &self,
+        out_name: &mut [u8; zx_types::ZX_MAX_NAME_LEN],
+    ) -> Result<(), zx_status::Status> {
+        Self::get_name(self, out_name)
+    }
+
+    #[inline]
+    fn set_name(&self, name: &[u8]) -> Result<(), zx_status::Status> {
+        Self::set_name(self, name)
+    }
+}
 
 /// State of a [`ProcessDispatcher`].
 #[repr(u32)]
@@ -759,6 +790,9 @@ impl ProcessDispatcher {
 
     /// Dispatcher implementation: runs the shutdown sequence for a process whose last handle was
     /// closed before it ever started.
+    // Not inlined: acquiring the process lock and running shutdown would otherwise inline into
+    // `Dispatcher::visit<OnZeroHandles>` on every last-handle close.
+    #[inline(never)]
     pub fn on_zero_handles(&self) {
         // If the process is in the initial state and the last handle is closed
         // we never detach from the parent job, so run the shutdown sequence for
@@ -788,6 +822,9 @@ impl ProcessDispatcher {
     }
 
     /// Sets the process name.
+    // Not inlined: ktrace metadata emission takes local stack state, which would otherwise give
+    // `Dispatcher::set_name` a SafeStack frame on every object type.
+    #[inline(never)]
     pub fn set_name(&self, name: &[u8]) -> Result<(), Status> {
         crate::ktrace::kernel_object!(
             "kernel:meta",

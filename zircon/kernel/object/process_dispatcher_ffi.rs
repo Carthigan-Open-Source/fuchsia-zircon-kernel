@@ -14,7 +14,6 @@ use crate::arch_rs::ArchExceptionContext;
 use crate::vm::vm_aspace::{ShareOpt, VmAspace};
 use core::mem::MaybeUninit;
 use fbl::{NameArray, RefPtr};
-use zx_status::Status;
 use zx_types::{ZX_MAX_NAME_LEN, zx_koid_t, zx_status_t, zx_vaddr_t};
 
 unsafe extern "C" {
@@ -158,51 +157,6 @@ pub unsafe extern "C" fn rust_process_dispatcher_state_init(
             state,
         );
     }
-}
-
-/// Runs the shutdown sequence for a process whose last handle closed before it started.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_process_dispatcher_on_zero_handles(process: &ProcessDispatcher) {
-    process.on_zero_handles();
-}
-
-/// Returns the koid of the process's job.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_process_dispatcher_get_related_koid(
-    process: &ProcessDispatcher,
-) -> zx_koid_t {
-    process.get_related_koid()
-}
-
-/// Copies the process name into `out_name`.
-///
-/// # Safety
-///
-/// `out_name` must point to at least `ZX_MAX_NAME_LEN` writable bytes.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_process_dispatcher_get_name(
-    process: &ProcessDispatcher,
-    out_name: *mut core::ffi::c_char,
-) -> zx_status_t {
-    // SAFETY: The caller guarantees `out_name` points to `ZX_MAX_NAME_LEN` writable bytes.
-    let name_buf = unsafe { &mut *out_name.cast::<[u8; zx_types::ZX_MAX_NAME_LEN]>() };
-    Status::result_into_raw(process.get_name(name_buf))
-}
-
-/// Sets the process name.
-///
-/// # Safety
-///
-/// If `len > 0`, `name` must point to at least `len` readable bytes.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_process_dispatcher_set_name(
-    process: &ProcessDispatcher,
-    name: *const core::ffi::c_char,
-    len: usize,
-) -> zx_status_t {
-    // SAFETY: The caller guarantees `name` is readable for `len` bytes whenever `len > 0`.
-    let name = unsafe { zr::slice_from_raw_parts(name.cast(), len) };
-    Status::result_into_raw(process.set_name(name))
 }
 
 /// Returns the process's job with an acquired reference count.

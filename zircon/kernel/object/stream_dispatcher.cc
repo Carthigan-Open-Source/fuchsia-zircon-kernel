@@ -47,7 +47,3 @@ StreamDispatcher::StreamDispatcher(uint32_t options, VmObjectPaged* vmo,
 
 IMPLEMENT_DISPATCHER_RUST_STATE(StreamDispatcher, rust_stream_dispatcher_state_get_lock,
                                 rust_stream_dispatcher_state_destroy)
-
-zx_status_t StreamDispatcher::user_signal_self(uint32_t clear_mask, uint32_t set_mask) {
-  return UserSignalSelfSolo(this, clear_mask, set_mask, 0);
-}

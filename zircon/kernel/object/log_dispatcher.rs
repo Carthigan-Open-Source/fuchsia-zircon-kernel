@@ -105,7 +105,17 @@ crate::object::dispatcher::impl_dispatcher_facade_with_state!(
     object_constants::kLogDispatcherStateOffset
 );
 
-impl crate::object::DispatcherImpl for LogDispatcher {}
+impl LogDispatcher {
+    pub(crate) const IS_WAITABLE: bool =
+        (zx_types::ZX_DEFAULT_LOG_RIGHTS & zx_types::ZX_RIGHT_WAIT) != 0;
+}
+
+impl crate::object::DispatcherImpl for LogDispatcher {
+    #[inline]
+    fn is_waitable(&self) -> bool {
+        Self::IS_WAITABLE
+    }
+}
 
 impl LogDispatcher {
     /// Callback invoked by `DlogReader` when new log records arrive.

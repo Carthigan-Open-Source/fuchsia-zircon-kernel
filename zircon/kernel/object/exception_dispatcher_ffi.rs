@@ -33,9 +33,3 @@ crate::object::dispatcher::impl_dispatcher_state_init!(
     report: *const zx_exception_report_t,
     arch_context: *const ArchExceptionContext,
 );
-
-/// Invokes `on_zero_handles` on `disp`.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_exception_dispatcher_on_zero_handles(disp: &ExceptionDispatcher) {
-    disp.on_zero_handles();
-}

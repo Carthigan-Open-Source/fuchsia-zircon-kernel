@@ -22,8 +22,6 @@ enum class IobEndpointId : size_t {
   Ep1 = 1,
 };
 
-DECLARE_PEERED_DISPATCHER_RUST_PROTOS(IoBufferDispatcher, rust_io_buffer_dispatcher)
-
 extern "C" {
 zx_status_t cpp_io_buffer_dispatcher_create(
     void* holder, size_t endpoint_id, void* shared_state,
@@ -32,10 +30,6 @@ zx_status_t cpp_io_buffer_dispatcher_create(
 VmObjectChildObserver* cpp_io_buffer_dispatcher_as_child_observer(IoBufferDispatcher* disp);
 
 void rust_io_buffer_dispatcher_on_zero_child(IoBufferDispatcher* disp);
-zx_status_t rust_io_buffer_dispatcher_get_name(const IoBufferDispatcher* disp,
-                                               char (*out_name)[ZX_MAX_NAME_LEN]);
-zx_status_t rust_io_buffer_dispatcher_set_name(IoBufferDispatcher* disp, const char* name,
-                                               size_t len);
 }  // extern "C"
 
 class IoBufferDispatcher final : public Dispatcher,
@@ -45,16 +39,7 @@ class IoBufferDispatcher final : public Dispatcher,
   explicit IoBufferDispatcher(void* holder, IobEndpointId endpoint_id, void* shared_state);
   ~IoBufferDispatcher() final;
 
-  DECLARE_PEERED_DISPATCHER_RUST_METHODS(rust_io_buffer_dispatcher, true)
-
   void OnZeroChild() final { rust_io_buffer_dispatcher_on_zero_child(this); }
-
-  [[nodiscard]] zx_status_t get_name(char (&out_name)[ZX_MAX_NAME_LEN]) const final {
-    return rust_io_buffer_dispatcher_get_name(this, &out_name);
-  }
-  [[nodiscard]] zx_status_t set_name(const char* name, size_t len) final {
-    return rust_io_buffer_dispatcher_set_name(this, name, len);
-  }
 
  protected:
   Lock<CriticalMutex>* get_lock() const final;

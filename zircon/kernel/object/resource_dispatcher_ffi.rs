@@ -5,7 +5,7 @@
 // https://opensource.org/licenses/MIT
 
 use core::mem::MaybeUninit;
-use zx_types::{ZX_MAX_NAME_LEN, ZX_OK, zx_rsrc_kind_t, zx_status_t};
+use zx_types::{zx_rsrc_kind_t, zx_status_t};
 
 type Region = region_alloc::Region<crate::ksync_kernel::TrackedMutex>;
 
@@ -49,17 +49,3 @@ crate::object::dispatcher::impl_dispatcher_state_init!(
     storage: *mut ResourceStorage,
     region: *mut Region,
 );
-
-/// Copies the name of `disp` to `out_name`.
-///
-/// # Safety
-///
-/// `disp` and `out_name` must be valid references for the duration of the call.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_resource_dispatcher_get_name(
-    disp: &ResourceDispatcher,
-    out_name: &mut [u8; ZX_MAX_NAME_LEN],
-) -> zx_status_t {
-    disp.get_name(out_name);
-    ZX_OK
-}

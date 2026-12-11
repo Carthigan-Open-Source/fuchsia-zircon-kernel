@@ -149,7 +149,16 @@ crate::object::dispatcher::impl_dispatcher_facade_with_state!(
     object_constants::kVmAddressRegionDispatcherStateOffset
 );
 
-impl crate::object::DispatcherImpl for VmAddressRegionDispatcher {}
+impl VmAddressRegionDispatcher {
+    pub(crate) const IS_WAITABLE: bool = false;
+}
+
+impl crate::object::DispatcherImpl for VmAddressRegionDispatcher {
+    #[inline]
+    fn is_waitable(&self) -> bool {
+        Self::IS_WAITABLE
+    }
+}
 
 impl VmAddressRegionDispatcher {
     /// Returns the default rights for a `VmAddressRegionDispatcher` handle.

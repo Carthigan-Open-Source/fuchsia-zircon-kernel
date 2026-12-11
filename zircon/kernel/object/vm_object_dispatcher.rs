@@ -139,7 +139,35 @@ crate::object::dispatcher::impl_dispatcher_facade_with_state!(
     object_constants::kVmObjectDispatcherStateOffset
 );
 
-impl crate::object::DispatcherImpl for VmObjectDispatcher {}
+impl VmObjectDispatcher {
+    pub(crate) const IS_WAITABLE: bool = true;
+}
+
+impl crate::object::DispatcherImpl for VmObjectDispatcher {
+    #[inline]
+    fn is_waitable(&self) -> bool {
+        Self::IS_WAITABLE
+    }
+    #[inline]
+    fn on_zero_handles(&self) {
+        Self::on_zero_handles(self);
+    }
+
+    #[inline]
+    fn get_name(
+        &self,
+        out_name: &mut [u8; zx_types::ZX_MAX_NAME_LEN],
+    ) -> Result<(), zx_status::Status> {
+        self.state().canary.assert();
+        self.vmo().get_name_into_bytes(out_name);
+        Ok(())
+    }
+
+    #[inline]
+    fn set_name(&self, name: &[u8]) -> Result<(), zx_status::Status> {
+        Self::set_name_from_bytes(self, name)
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CreateStats {

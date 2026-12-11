@@ -98,7 +98,17 @@ impl_dispatcher_facade_with_state!(
     kIoBufferSharedRegionDispatcherStateOffset
 );
 
-impl crate::object::DispatcherImpl for IoBufferSharedRegionDispatcher {}
+impl IoBufferSharedRegionDispatcher {
+    pub(crate) const IS_WAITABLE: bool =
+        (zx_types::ZX_DEFAULT_IOB_SHARED_REGION_RIGHTS & zx_types::ZX_RIGHT_WAIT) != 0;
+}
+
+impl crate::object::DispatcherImpl for IoBufferSharedRegionDispatcher {
+    #[inline]
+    fn is_waitable(&self) -> bool {
+        Self::IS_WAITABLE
+    }
+}
 
 impl_dispatcher_state_init!(
     IoBufferSharedRegionDispatcher,

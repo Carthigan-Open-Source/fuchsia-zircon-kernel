@@ -1041,7 +1041,21 @@ impl_dispatcher_facade_with_state!(
     object_constants::kPortDispatcherStateOffset
 );
 
-impl crate::object::DispatcherImpl for PortDispatcher {}
+impl PortDispatcher {
+    pub(crate) const IS_WAITABLE: bool =
+        (zx_types::ZX_DEFAULT_PORT_RIGHTS & zx_types::ZX_RIGHT_WAIT) != 0;
+}
+
+impl crate::object::DispatcherImpl for PortDispatcher {
+    #[inline]
+    fn is_waitable(&self) -> bool {
+        Self::IS_WAITABLE
+    }
+    #[inline]
+    fn on_zero_handles(&self) {
+        Self::on_zero_handles(self);
+    }
+}
 
 impl PortDispatcher {
     /// Returns a `*const PortDispatcher` pointer suitable for passing to FFI routines.
@@ -1084,6 +1098,9 @@ impl PortDispatcher {
         (self.state().options & ZX_PORT_BIND_TO_INTERRUPT) != 0
     }
 
+    // Not inlined: acquiring the port lock and tearing down packets/observers would otherwise
+    // inline into `Dispatcher::visit<OnZeroHandles>` on every last-handle close.
+    #[inline(never)]
     pub fn on_zero_handles(&self) {
         self.state().canary.assert();
 

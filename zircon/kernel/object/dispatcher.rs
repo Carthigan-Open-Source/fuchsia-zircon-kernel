@@ -8,14 +8,12 @@ use super::dispatcher_ffi::{
     cpp_dispatcher_add_observer, cpp_dispatcher_cancel, cpp_dispatcher_cancel_by_key,
     cpp_dispatcher_clear_signals, cpp_dispatcher_current_handle_count,
     cpp_dispatcher_decrement_handle_count, cpp_dispatcher_destroy_deferred,
-    cpp_dispatcher_get_delete_node, cpp_dispatcher_get_name, cpp_dispatcher_get_ref_counted,
-    cpp_dispatcher_get_related_koid, cpp_dispatcher_increment_handle_count,
-    cpp_dispatcher_is_waitable, cpp_dispatcher_make_port_observer,
-    cpp_dispatcher_notify_observers_locked, cpp_dispatcher_on_zero_handles,
-    cpp_dispatcher_poll_signals, cpp_dispatcher_raise_signals_locked, cpp_dispatcher_recycle,
-    cpp_dispatcher_remove_observer, cpp_dispatcher_set_name, cpp_dispatcher_signals_state_locked,
-    cpp_dispatcher_update_state, cpp_dispatcher_update_state_locked,
-    cpp_dispatcher_user_signal_peer, cpp_dispatcher_user_signal_self,
+    cpp_dispatcher_get_delete_node, cpp_dispatcher_get_ref_counted,
+    cpp_dispatcher_increment_handle_count, cpp_dispatcher_make_port_observer,
+    cpp_dispatcher_notify_observers_locked, cpp_dispatcher_poll_signals,
+    cpp_dispatcher_raise_signals_locked, cpp_dispatcher_recycle, cpp_dispatcher_remove_observer,
+    cpp_dispatcher_signals_state_locked, cpp_dispatcher_update_state,
+    cpp_dispatcher_update_state_locked,
 };
 use super::handle::HandleRef;
 use super::signal_observer::SignalObserver;
@@ -45,14 +43,15 @@ use object_constants_rs::{
 use relaxed_atomic::RelaxedAtomicU64;
 use zx_status::Status;
 use zx_types::{
-    ZX_OBJ_TYPE_BTI, ZX_OBJ_TYPE_CHANNEL, ZX_OBJ_TYPE_CLOCK, ZX_OBJ_TYPE_COUNTER,
-    ZX_OBJ_TYPE_DEBUGLOG, ZX_OBJ_TYPE_EVENT, ZX_OBJ_TYPE_EVENTPAIR, ZX_OBJ_TYPE_EXCEPTION,
-    ZX_OBJ_TYPE_FIFO, ZX_OBJ_TYPE_GUEST, ZX_OBJ_TYPE_INTERRUPT, ZX_OBJ_TYPE_IOB,
-    ZX_OBJ_TYPE_IOB_SHARED_REGION, ZX_OBJ_TYPE_IOMMU, ZX_OBJ_TYPE_JOB, ZX_OBJ_TYPE_MSI,
-    ZX_OBJ_TYPE_PAGER, ZX_OBJ_TYPE_PMT, ZX_OBJ_TYPE_PORT, ZX_OBJ_TYPE_PROCESS, ZX_OBJ_TYPE_PROFILE,
-    ZX_OBJ_TYPE_RESOURCE, ZX_OBJ_TYPE_SAMPLER, ZX_OBJ_TYPE_SOCKET, ZX_OBJ_TYPE_STREAM,
-    ZX_OBJ_TYPE_SUSPEND_TOKEN, ZX_OBJ_TYPE_THREAD, ZX_OBJ_TYPE_TIMER, ZX_OBJ_TYPE_UPPER_BOUND,
-    ZX_OBJ_TYPE_VCPU, ZX_OBJ_TYPE_VMAR, ZX_OBJ_TYPE_VMO, zx_koid_t, zx_obj_type_t, zx_rights_t,
+    ZX_KOID_INVALID, ZX_MAX_NAME_LEN, ZX_OBJ_TYPE_BTI, ZX_OBJ_TYPE_CHANNEL, ZX_OBJ_TYPE_CLOCK,
+    ZX_OBJ_TYPE_COUNTER, ZX_OBJ_TYPE_DEBUGLOG, ZX_OBJ_TYPE_EVENT, ZX_OBJ_TYPE_EVENTPAIR,
+    ZX_OBJ_TYPE_EXCEPTION, ZX_OBJ_TYPE_FIFO, ZX_OBJ_TYPE_GUEST, ZX_OBJ_TYPE_INTERRUPT,
+    ZX_OBJ_TYPE_IOB, ZX_OBJ_TYPE_IOB_SHARED_REGION, ZX_OBJ_TYPE_IOMMU, ZX_OBJ_TYPE_JOB,
+    ZX_OBJ_TYPE_MSI, ZX_OBJ_TYPE_PAGER, ZX_OBJ_TYPE_PMT, ZX_OBJ_TYPE_PORT, ZX_OBJ_TYPE_PROCESS,
+    ZX_OBJ_TYPE_PROFILE, ZX_OBJ_TYPE_RESOURCE, ZX_OBJ_TYPE_SAMPLER, ZX_OBJ_TYPE_SOCKET,
+    ZX_OBJ_TYPE_STREAM, ZX_OBJ_TYPE_SUSPEND_TOKEN, ZX_OBJ_TYPE_THREAD, ZX_OBJ_TYPE_TIMER,
+    ZX_OBJ_TYPE_UPPER_BOUND, ZX_OBJ_TYPE_VCPU, ZX_OBJ_TYPE_VMAR, ZX_OBJ_TYPE_VMO,
+    ZX_USER_SIGNAL_ALL, zx_koid_t, zx_obj_type_t, zx_rights_t, zx_signals_t,
 };
 
 /// Seals [`DispatcherOps`] to `crate::object`: only [`Dispatcher`] and the facade macros of this
@@ -102,12 +101,13 @@ pub unsafe trait DispatcherOps: sealed::Sealed {
         unsafe { cpp_dispatcher_current_handle_count(self.dispatcher()) }
     }
 
+    /// Called when the last handle to this dispatcher goes away. Runs the
+    /// [`DispatcherImpl::on_zero_handles`] of the dispatcher's concrete class.
     #[inline]
     fn on_zero_handles(&self) {
         // SAFETY: self.dispatcher() returns a valid pointer to an initialized Dispatcher.
-        unsafe {
-            cpp_dispatcher_on_zero_handles(self.dispatcher());
-        }
+        let dispatcher = unsafe { &*self.dispatcher() };
+        dispatcher.visit(visitors::OnZeroHandles);
     }
 
     #[inline]
@@ -266,6 +266,13 @@ macro_rules! impl_dispatcher_facade {
             fn dispatcher(&self) -> *const $crate::object::Dispatcher {
                 self as *const Self as *const $crate::object::Dispatcher
             }
+
+            // `$type` is the facade of every kind of dispatcher it can refer to, so there is no
+            // need to dispatch on the kind.
+            #[inline]
+            fn on_zero_handles(&self) {
+                <Self as $crate::object::DispatcherImpl>::on_zero_handles(self);
+            }
         }
 
         impl $crate::object::DispatcherSubtype for $type {
@@ -300,13 +307,14 @@ macro_rules! impl_dispatcher_facade_with_state {
                 /// Returns a reference to the underlying state object.
                 #[inline]
                 pub fn state(&self) -> &$state {
-                    // SAFETY: The state object is located at a verified offset within the
-                    // same allocation as the facade.
-                    unsafe {
-                        &*(self as *const Self)
-                            .wrapping_byte_add($offset_const as usize)
-                            .cast::<$state>()
-                    }
+                    let state = core::ptr::with_exposed_provenance::<$state>(
+                        core::ptr::from_ref(self).addr().wrapping_add($offset_const as usize),
+                    );
+                    // SAFETY: Every concrete `Dispatcher` exposes its whole-allocation provenance
+                    // in `Dispatcher::Dispatcher()` via `rust_dispatcher_expose_provenance`, and
+                    // its C++ constructor statically asserts that an initialized, aligned `$state`
+                    // lives at byte offset `$offset_const` for the lifetime of `&self`.
+                    unsafe { &*state }
                 }
             }
 
@@ -366,14 +374,16 @@ pub(crate) use impl_dispatcher_facade_with_state;
 /// and peered dispatcher operations (init_peer, get_related_koid, user_signal_self,
 /// user_signal_peer, on_zero_handles) for PeeredDispatcher subtypes with state.
 ///
-/// It also implements `DispatcherImpl` with those operations.
+/// It also implements `DispatcherImpl` with those operations, and with the methods given in
+/// `dispatcher_impl`, if any. Peered dispatchers are waitable.
 macro_rules! impl_peered_dispatcher_facade_with_state {
     (
         $(#[$meta:meta])* $vis:vis struct $type:ident,
         $state:ident,
         $obj_type:expr,
         $offset_const:expr,
-        allowed_signals: $allowed_signals:expr $(,)?
+        allowed_signals: $allowed_signals:expr
+        $(, dispatcher_impl: { $($dispatcher_impl:tt)* })? $(,)?
     ) => {
         $crate::object::dispatcher::impl_dispatcher_facade_with_state!(
             @base
@@ -391,6 +401,11 @@ macro_rules! impl_peered_dispatcher_facade_with_state {
             #[inline]
             fn get_related_koid(&self) -> zx_types::zx_koid_t {
                 $type::get_related_koid(self)
+            }
+
+            #[inline]
+            fn is_waitable(&self) -> bool {
+                Self::IS_WAITABLE
             }
 
             #[inline]
@@ -415,9 +430,14 @@ macro_rules! impl_peered_dispatcher_facade_with_state {
             fn on_zero_handles(&self) {
                 $type::on_zero_handles(self);
             }
+
+            $($($dispatcher_impl)*)?
         }
 
         impl $type {
+            /// Peered dispatchers support waiting on signals.
+            pub(crate) const IS_WAITABLE: bool = true;
+
             /// Initializes the peer reference and peer KOID.
             pub(crate) fn init_peer(&self, peer: fbl::RefPtr<Self>) {
                 let peer_koid = peer.get_koid();
@@ -433,6 +453,10 @@ macro_rules! impl_peered_dispatcher_facade_with_state {
             }
 
             /// Signals this dispatcher endpoint.
+            // Not inlined: acquiring the peer mutex would otherwise inline into
+            // `Dispatcher::visit<UserSignalSelf>`, adding a stack frame and callee-saved spills
+            // to every `zx_object_signal` call regardless of object type.
+            #[inline(never)]
             pub fn user_signal_self(
                 &self,
                 clear_mask: u32,
@@ -447,6 +471,10 @@ macro_rules! impl_peered_dispatcher_facade_with_state {
             }
 
             /// Signals the peer dispatcher endpoint.
+            // Not inlined: acquiring the peer mutex would otherwise inline into
+            // `Dispatcher::visit<UserSignalPeer>`, adding a stack frame and callee-saved spills
+            // to every `zx_object_signal_peer` call regardless of object type.
+            #[inline(never)]
             pub fn user_signal_peer(
                 &self,
                 clear_mask: u32,
@@ -463,6 +491,9 @@ macro_rules! impl_peered_dispatcher_facade_with_state {
 
             /// Handles zero handles condition by clearing the peer reference and calling
             /// `on_zero_handles_locked` on self and `on_peer_zero_handles_locked` on peer.
+            // Not inlined: acquiring the peer mutex would otherwise inline into
+            // `Dispatcher::visit<OnZeroHandles>`, adding a stack frame to every last-handle close.
+            #[inline(never)]
             pub fn on_zero_handles(&self) {
                 ksync::lock!(let mut guard = self.state().peered.lock());
                 let peer = guard.as_mut().peer_mut().take();
@@ -483,7 +514,8 @@ macro_rules! impl_peered_dispatcher_facade_with_state {
 }
 pub(crate) use impl_peered_dispatcher_facade_with_state;
 
-/// Helper macro to generate standard `rust_<type>_state_init` and peered FFI trampolines.
+/// Helper macro to generate the standard `rust_<type>_state_init` FFI trampoline of a peered
+/// dispatcher.
 macro_rules! impl_peered_dispatcher_state_init {
     ($type:ident, $state:ident $(, $arg:ident : $arg_ty:ty)* $(,)?) => {
         paste::paste! {
@@ -505,38 +537,6 @@ macro_rules! impl_peered_dispatcher_state_init {
                         ptr,
                     );
                 }
-            }
-
-            #[unsafe(no_mangle)]
-            pub unsafe extern "C" fn [<rust_ $type:snake _get_related_koid>](
-                dispatcher: &$type,
-            ) -> zx_types::zx_koid_t {
-                dispatcher.get_related_koid()
-            }
-
-            #[unsafe(no_mangle)]
-            pub unsafe extern "C" fn [<rust_ $type:snake _user_signal_self>](
-                dispatcher: &$type,
-                clear_mask: u32,
-                set_mask: u32,
-            ) -> zx_types::zx_status_t {
-                zx_status::Status::result_into_raw(dispatcher.user_signal_self(clear_mask, set_mask))
-            }
-
-            #[unsafe(no_mangle)]
-            pub unsafe extern "C" fn [<rust_ $type:snake _user_signal_peer>](
-                dispatcher: &$type,
-                clear_mask: u32,
-                set_mask: u32,
-            ) -> zx_types::zx_status_t {
-                zx_status::Status::result_into_raw(dispatcher.user_signal_peer(clear_mask, set_mask))
-            }
-
-            #[unsafe(no_mangle)]
-            pub unsafe extern "C" fn [<rust_ $type:snake _on_zero_handles>](
-                dispatcher: &$type,
-            ) {
-                dispatcher.on_zero_handles();
             }
         }
     };
@@ -601,71 +601,94 @@ impl<T: core::ops::Deref<Target = Dispatcher>> DispatcherBase for T {
     }
 }
 
-/// The behavior of a concrete dispatcher class, like the virtual methods of the C++ `Dispatcher`.
-/// Every dispatcher facade implements it.
+/// The behavior of a concrete dispatcher class. Every dispatcher facade implements it.
 ///
 /// Within `crate::object`, `Dispatcher::as_dyn` returns a `&dyn DispatcherImpl` for any
-/// dispatcher, and `Dispatcher::visit` calls into it with static dispatch.
+/// dispatcher, and `Dispatcher::visit` calls into it with static dispatch. The `Dispatcher`
+/// methods of the same names (except [`Dispatcher::is_waitable`], which checks a compile-time
+/// bitmask derived from each facade's `IS_WAITABLE` constant) and `DispatcherOps::on_zero_handles`
+/// dispatch to this trait through `Dispatcher::visit`.
 ///
-/// The methods that are still virtual in C++ default to calling the virtual method through FFI.
+/// An implementation that forwards to an inherent method of its facade must name that method by
+/// path (`Self::get_name(self, out_name)`), never call it as `self.get_name(out_name)`. If the
+/// facade has no inherent method of that name, the method call finds the `Dispatcher` one through
+/// `Deref`, which dispatches back to the implementation and recurses without end.
 pub trait DispatcherImpl: DispatcherBase {
     /// Returns the koid of the object this one is related to, such as the peer of a peered
     /// dispatcher or the process of a thread, or `ZX_KOID_INVALID`.
     #[inline]
     fn get_related_koid(&self) -> zx_koid_t {
-        // SAFETY: `self.base()` is a valid reference to an initialized `Dispatcher`.
-        unsafe { cpp_dispatcher_get_related_koid(self.base()) }
+        ZX_KOID_INVALID
     }
 
     /// Returns whether this dispatcher supports waiting on signals.
-    #[inline]
-    fn is_waitable(&self) -> bool {
-        // SAFETY: `self.base()` is a valid reference to an initialized `Dispatcher`.
-        unsafe { cpp_dispatcher_is_waitable(self.base()) }
-    }
+    ///
+    /// Callers invoke this while holding the dispatcher's `CriticalMutex` (for example,
+    /// `Dispatcher::UpdateStateLocked`) or the handle table read lock (for example,
+    /// `sys_port_cancel`), so implementations must not acquire locks, block, or access
+    /// lock-guarded state.
+    fn is_waitable(&self) -> bool;
 
     /// Signals this dispatcher directly from user space (`zx_object_signal`).
     #[inline]
     fn user_signal_self(&self, clear_mask: u32, set_mask: u32) -> Result<(), Status> {
-        // SAFETY: `self.base()` is a valid reference to an initialized `Dispatcher`.
-        Status::ok(unsafe { cpp_dispatcher_user_signal_self(self.base(), clear_mask, set_mask) })
+        user_signal_self_solo(self, clear_mask, set_mask, 0)
     }
 
     /// Signals this dispatcher's peer from user space (`zx_object_signal_peer`).
+    ///
+    /// Fails with `Status::NOT_SUPPORTED` for dispatchers that have no peer.
     #[inline]
-    fn user_signal_peer(&self, clear_mask: u32, set_mask: u32) -> Result<(), Status> {
-        // SAFETY: `self.base()` is a valid reference to an initialized `Dispatcher`.
-        Status::ok(unsafe { cpp_dispatcher_user_signal_peer(self.base(), clear_mask, set_mask) })
+    fn user_signal_peer(&self, _clear_mask: u32, _set_mask: u32) -> Result<(), Status> {
+        Err(Status::NOT_SUPPORTED)
     }
 
     /// Called when the last handle to this dispatcher goes away.
     #[inline]
-    fn on_zero_handles(&self) {
-        // SAFETY: `self.base()` is a valid reference to an initialized `Dispatcher`.
-        unsafe { cpp_dispatcher_on_zero_handles(self.base()) }
-    }
+    fn on_zero_handles(&self) {}
 
     /// Writes a null-terminated name of `ZX_MAX_NAME_LEN - 1` or fewer characters to `out_name`.
     ///
     /// Fails with `Status::WRONG_TYPE` for object types that don't have `ZX_PROP_NAME`.
     #[inline]
-    fn get_name(&self, out_name: &mut [u8; zx_types::ZX_MAX_NAME_LEN]) -> Result<(), Status> {
-        // SAFETY: `self.base()` is a valid reference to an initialized `Dispatcher`, and
-        // `out_name` points to a valid buffer of `ZX_MAX_NAME_LEN` bytes.
-        Status::ok(unsafe { cpp_dispatcher_get_name(self.base(), out_name.as_mut_ptr().cast()) })
+    fn get_name(&self, _out_name: &mut [u8; ZX_MAX_NAME_LEN]) -> Result<(), Status> {
+        Err(Status::WRONG_TYPE)
     }
 
     /// Sets the name, truncated to `ZX_MAX_NAME_LEN - 1` characters and null-terminated.
     ///
     /// Fails with `Status::WRONG_TYPE` for object types that don't have `ZX_PROP_NAME`.
     #[inline]
-    fn set_name(&self, name: &[u8]) -> Result<(), Status> {
-        // SAFETY: `self.base()` is a valid reference to an initialized `Dispatcher`, and `name`
-        // points to `name.len()` bytes of valid memory.
-        Status::ok(unsafe {
-            cpp_dispatcher_set_name(self.base(), name.as_ptr().cast(), name.len())
-        })
+    fn set_name(&self, _name: &[u8]) -> Result<(), Status> {
+        Err(Status::WRONG_TYPE)
     }
+}
+
+/// Signals `disp` on behalf of [`DispatcherImpl::user_signal_self`], for dispatchers that have no
+/// peer. User space may clear and set the signals in `ZX_USER_SIGNAL_ALL` and `extra_signals`.
+///
+/// Fails with `Status::NOT_SUPPORTED` if `disp` is not waitable, and with `Status::INVALID_ARGS`
+/// if either mask holds any other signal.
+#[inline]
+pub(super) fn user_signal_self_solo<T: DispatcherImpl + ?Sized>(
+    disp: &T,
+    clear_mask: u32,
+    set_mask: u32,
+    extra_signals: zx_signals_t,
+) -> Result<(), Status> {
+    if !disp.is_waitable() {
+        core::hint::cold_path();
+        return Err(Status::NOT_SUPPORTED);
+    }
+    // Generic objects can set all USER_SIGNALs. Particular object types (events and
+    // eventpairs) may be able to set more.
+    let allowed_signals = ZX_USER_SIGNAL_ALL | extra_signals;
+    if (set_mask & !allowed_signals) != 0 || (clear_mask & !allowed_signals) != 0 {
+        core::hint::cold_path();
+        return Err(Status::INVALID_ARGS);
+    }
+    disp.base().update_state(clear_mask, set_mask);
+    Ok(())
 }
 
 /// An operation that [`Dispatcher::visit`] applies to the facade of a dispatcher's concrete
@@ -677,6 +700,92 @@ pub(super) trait DispatcherVisitor {
     /// Applies the operation to `disp`, the facade of a dispatcher whose concrete class `T`
     /// describes.
     fn visit<T: DispatcherImpl>(self, disp: &T) -> Self::Output;
+}
+
+/// The visitors that dispatch the methods of [`Dispatcher`] and
+/// [`DispatcherOps::on_zero_handles`] to the [`DispatcherImpl`] of a dispatcher's concrete class.
+mod visitors {
+    use super::{DispatcherImpl, DispatcherVisitor};
+    use zx_status::Status;
+    use zx_types::{ZX_MAX_NAME_LEN, zx_koid_t};
+
+    /// Calls [`DispatcherImpl::get_related_koid`].
+    pub(super) struct GetRelatedKoid;
+
+    impl DispatcherVisitor for GetRelatedKoid {
+        type Output = zx_koid_t;
+
+        #[inline]
+        fn visit<T: DispatcherImpl>(self, disp: &T) -> zx_koid_t {
+            disp.get_related_koid()
+        }
+    }
+
+    /// Calls [`DispatcherImpl::user_signal_self`].
+    pub(super) struct UserSignalSelf {
+        pub(super) clear_mask: u32,
+        pub(super) set_mask: u32,
+    }
+
+    impl DispatcherVisitor for UserSignalSelf {
+        type Output = Result<(), Status>;
+
+        #[inline]
+        fn visit<T: DispatcherImpl>(self, disp: &T) -> Result<(), Status> {
+            disp.user_signal_self(self.clear_mask, self.set_mask)
+        }
+    }
+
+    /// Calls [`DispatcherImpl::user_signal_peer`].
+    pub(super) struct UserSignalPeer {
+        pub(super) clear_mask: u32,
+        pub(super) set_mask: u32,
+    }
+
+    impl DispatcherVisitor for UserSignalPeer {
+        type Output = Result<(), Status>;
+
+        #[inline]
+        fn visit<T: DispatcherImpl>(self, disp: &T) -> Result<(), Status> {
+            disp.user_signal_peer(self.clear_mask, self.set_mask)
+        }
+    }
+
+    /// Calls [`DispatcherImpl::on_zero_handles`].
+    pub(super) struct OnZeroHandles;
+
+    impl DispatcherVisitor for OnZeroHandles {
+        type Output = ();
+
+        #[inline]
+        fn visit<T: DispatcherImpl>(self, disp: &T) {
+            disp.on_zero_handles();
+        }
+    }
+
+    /// Calls [`DispatcherImpl::get_name`].
+    pub(super) struct GetName<'a>(pub(super) &'a mut [u8; ZX_MAX_NAME_LEN]);
+
+    impl DispatcherVisitor for GetName<'_> {
+        type Output = Result<(), Status>;
+
+        #[inline]
+        fn visit<T: DispatcherImpl>(self, disp: &T) -> Result<(), Status> {
+            disp.get_name(self.0)
+        }
+    }
+
+    /// Calls [`DispatcherImpl::set_name`].
+    pub(super) struct SetName<'a>(pub(super) &'a [u8]);
+
+    impl DispatcherVisitor for SetName<'_> {
+        type Output = Result<(), Status>;
+
+        #[inline]
+        fn visit<T: DispatcherImpl>(self, disp: &T) -> Result<(), Status> {
+            disp.set_name(self.0)
+        }
+    }
 }
 
 /// Returns the value of the `DispatcherKind` with object type `obj_type` and variant `variant`.
@@ -728,6 +837,68 @@ macro_rules! define_dispatcher_kinds {
                 table
             };
 
+            /// Number of kind values covered by each 64-bit word of the kind bitmasks.
+            ///
+            /// Because `kDispatcherKindVariantShift == 6`, all variant-0 kinds (the 31 base object
+            /// types) have values in `0..64` and occupy the low word, while variant-1 kinds
+            /// (currently only `MemoryStallEvent = 0x45`) have values in `64..128` and occupy the
+            /// high word.
+            const MASK_WORD_BITS: u8 = u64::BITS as u8;
+
+            /// Exclusive upper bound on kind values covered by the two-word (`u128`) kind
+            /// bitmasks.
+            const MASK_MAX_KIND: u8 = u128::BITS as u8;
+
+            /// Bitmask of all defined [`DispatcherKind`] values (`0..128`).
+            const VALID_MASK: u128 = {
+                let mut mask = 0u128;
+                $(
+                    assert!(
+                        (Self::$kind as u32) < Self::MASK_MAX_KIND as u32,
+                        "DispatcherKind value exceeds 128-bit mask capacity",
+                    );
+                    mask |= 1u128 << (Self::$kind as u8);
+                )+
+                mask
+            };
+
+            /// Low 64 bits of [`Self::VALID_MASK`], covering variant-0 kinds (`0..64`).
+            const VALID_MASK_LO: u64 = Self::VALID_MASK as u64;
+
+            /// High 64 bits of [`Self::VALID_MASK`], covering variant-1 kinds (`64..128`).
+            const VALID_MASK_HI: u64 = (Self::VALID_MASK >> Self::MASK_WORD_BITS) as u64;
+
+            /// Bitmask of waitable [`DispatcherKind`] values (`0..128`), derived from each
+            /// facade's `IS_WAITABLE` constant.
+            const WAITABLE_MASK: u128 = {
+                let mut mask = 0u128;
+                $(
+                    assert!(
+                        (Self::$kind as u32) < Self::MASK_MAX_KIND as u32,
+                        "DispatcherKind value exceeds 128-bit mask capacity",
+                    );
+                    if $facade::IS_WAITABLE {
+                        mask |= 1u128 << (Self::$kind as u8);
+                    }
+                )+
+                mask
+            };
+
+            /// Low 64 bits of [`Self::WAITABLE_MASK`], covering variant-0 kinds (`0..64`).
+            const WAITABLE_MASK_LO: u64 = Self::WAITABLE_MASK as u64;
+
+            /// High 64 bits of [`Self::WAITABLE_MASK`], covering variant-1 kinds (`64..128`).
+            const WAITABLE_MASK_HI: u64 = (Self::WAITABLE_MASK >> Self::MASK_WORD_BITS) as u64;
+
+            /// Returns whether dispatchers of this kind support waiting on signals.
+            const fn is_waitable(self) -> bool {
+                match self {
+                    $(
+                        Self::$kind => $facade::IS_WAITABLE,
+                    )+
+                }
+            }
+
             /// Returns the kind whose value is `raw`, or `None` if there is none.
             #[inline]
             pub const fn from_raw(raw: u8) -> Option<Self> {
@@ -775,19 +946,31 @@ macro_rules! define_dispatcher_kinds {
             ///
             /// The call to `visitor.visit()` is statically dispatched: each kind calls its own
             /// monomorphization.
-            // TODO(https://fxbug.dev/591874786): While most `DispatcherImpl` methods still
-            // delegate to `extern "C"` FFI defaults, LLVM lowers all 32 arms into a branch tree on
-            // x64 `-Zretpoline` before tail-merging identical FFI calls. Once defaults are pure
-            // Rust, LLVM collapses identical arms into compact bitmask tests.
             pub(super) fn visit<V: DispatcherVisitor>(&self, visitor: V) -> V::Output {
-                match self.kind() {
-                    $(
-                        DispatcherKind::$kind => {
-                            // SAFETY: `$facade` is the facade of objects of this kind.
-                            let facade: &$facade = unsafe { self.as_facade_unchecked() };
-                            visitor.visit(facade)
-                        }
-                    )+
+                mod kind_raw {
+                    use super::DispatcherKind;
+                    paste::paste! {
+                        $(
+                            pub(super) const [<$kind:snake:upper>]: u8 =
+                                DispatcherKind::$kind as u8;
+                        )+
+                    }
+                }
+                let value = self.read_kind_canary();
+                let Some(raw) = DispatcherKind::raw_from_canary(value) else {
+                    kind_canary_failed(value);
+                };
+                paste::paste! {
+                    match raw {
+                        $(
+                            kind_raw::[<$kind:snake:upper>] => {
+                                // SAFETY: `$facade` is the facade of objects of this kind.
+                                let facade: &$facade = unsafe { self.as_facade_unchecked() };
+                                visitor.visit(facade)
+                            }
+                        )+
+                        _ => kind_canary_failed(value),
+                    }
                 }
             }
 
@@ -898,6 +1081,52 @@ impl DispatcherKind {
             None => None,
         }
     }
+
+    /// Tests `bit_offset` against one 64-bit half of the validity and waitability bitmasks,
+    /// returning `None` if `bit_offset` does not correspond to a defined [`DispatcherKind`].
+    #[inline]
+    const fn is_waitable_in_word(
+        valid_word: u64,
+        waitable_word: u64,
+        bit_offset: u8,
+    ) -> Option<bool> {
+        debug_assert!(bit_offset < Self::MASK_WORD_BITS);
+        let kind_bit = 1u64 << bit_offset;
+        // Reject undefined kind bytes inside `0..128` (such as `ZX_OBJ_TYPE_NONE == 0` or gaps in
+        // object-type numbering) so corrupted canaries panic just like `Dispatcher::kind()`.
+        if valid_word & kind_bit == 0 {
+            return None;
+        }
+        Some(waitable_word & kind_bit != 0)
+    }
+
+    /// Validates `raw_kind` and returns whether that [`DispatcherKind`] supports waiting on
+    /// signals, or `None` if `raw_kind` is not a defined kind.
+    ///
+    /// Uses two 64-bit compile-time bitmasks (`VALID_MASK_{LO,HI}` and `WAITABLE_MASK_{LO,HI}`)
+    /// rather than dispatching through [`Dispatcher::visit`] or matching on `DispatcherKind`.
+    /// Because `MemoryStallEvent` has raw kind `0x45` (`>= 64`), a 32-arm switch misses LLVM's
+    /// 64-bit switch bitmask optimization and lowers to a `.rodata` jump table on arm64 or a
+    /// branch tree under x64 `-Zretpoline`. Splitting the 128-bit masks at `MASK_WORD_BITS` (64)
+    /// keeps the common variant-0 path (`0..64`) to direct 64-bit bit tests with no table load
+    /// or indirect branch.
+    #[inline]
+    const fn is_waitable_raw(raw_kind: u8) -> Option<bool> {
+        if raw_kind < Self::MASK_WORD_BITS {
+            // Variant 0 (0..64): all 31 base object types.
+            Self::is_waitable_in_word(Self::VALID_MASK_LO, Self::WAITABLE_MASK_LO, raw_kind)
+        } else if raw_kind < Self::MASK_MAX_KIND {
+            // Variant 1 (64..128): currently only `MemoryStallEvent` (`0x45`).
+            Self::is_waitable_in_word(
+                Self::VALID_MASK_HI,
+                Self::WAITABLE_MASK_HI,
+                raw_kind - Self::MASK_WORD_BITS,
+            )
+        } else {
+            // Variants 2 and 3 (128..256): no kinds are defined (asserted in `VALID_MASK`).
+            None
+        }
+    }
 }
 
 zr::static_assert!(core::mem::size_of::<DispatcherKind>() == 1);
@@ -911,6 +1140,34 @@ zr::static_assert!(
     kDispatcherKindCanaryMagic == fbl::magic(b"DISP") & kDispatcherKindCanaryMagicMask
 );
 zr::static_assert!(!kDispatcherKindCanaryMagicMask == u8::MAX as u32);
+// The 64-bit bitmask word boundary matches the variant bit, so all variant-0 kinds fit in the
+// low 64-bit word and variant-1 kinds fit in the high 64-bit word.
+zr::static_assert!(1u32 << kDispatcherKindVariantShift == DispatcherKind::MASK_WORD_BITS as u32);
+// Every waitable kind must also be a valid kind.
+zr::static_assert!(DispatcherKind::WAITABLE_MASK & !DispatcherKind::VALID_MASK == 0);
+// Exhaustively verify that `is_waitable_raw` agrees with `from_raw` and `is_waitable` for every
+// possible raw kind byte (`0..=255`).
+zr::static_assert!({
+    let mut raw: u16 = 0;
+    let mut all_match = true;
+    while raw <= u8::MAX as u16 {
+        let actual = DispatcherKind::is_waitable_raw(raw as u8);
+        let expected = match DispatcherKind::from_raw(raw as u8) {
+            Some(kind) => Some(kind.is_waitable()),
+            None => None,
+        };
+        let matches = match (actual, expected) {
+            (Some(a), Some(b)) => a == b,
+            (None, None) => true,
+            _ => false,
+        };
+        if !matches {
+            all_match = false;
+        }
+        raw += 1;
+    }
+    all_match
+});
 // References that other objects hold, like the one in `Handle`, stay one word; references to the
 // facade of the concrete class take two.
 zr::static_assert!(core::mem::size_of::<RefPtr<Dispatcher>>() == core::mem::size_of::<usize>());
@@ -1068,11 +1325,11 @@ impl Dispatcher {
         unsafe { super::dispatcher_ffi::cpp_dispatcher_get_koid(self) }
     }
 
-    /// Returns the related koid of this Dispatcher.
+    /// Returns the koid of the object this Dispatcher is related to, such as the peer of a peered
+    /// dispatcher or the process of a thread, or `ZX_KOID_INVALID`.
     #[inline]
     pub fn get_related_koid(&self) -> zx_types::zx_koid_t {
-        // SAFETY: self is a valid reference to an initialized Dispatcher.
-        unsafe { cpp_dispatcher_get_related_koid(self) }
+        self.visit(visitors::GetRelatedKoid)
     }
 
     /// Adds an observer to this dispatcher.
@@ -1154,18 +1411,20 @@ impl Dispatcher {
         }
     }
 
-    /// Gets the name of the dispatcher.
-    pub fn get_name(&self, out_name: &mut [u8; zx_types::ZX_MAX_NAME_LEN]) -> Result<(), Status> {
-        // SAFETY: self is a valid Dispatcher and out_name points to a valid buffer of ZX_MAX_NAME_LEN bytes.
-        let status = unsafe { cpp_dispatcher_get_name(self, out_name.as_mut_ptr().cast()) };
-        Status::ok(status)
+    /// Writes the null-terminated name of the dispatcher, of `ZX_MAX_NAME_LEN - 1` or fewer
+    /// characters, to `out_name`.
+    ///
+    /// Fails with `Status::WRONG_TYPE` for object types that don't have `ZX_PROP_NAME`.
+    pub fn get_name(&self, out_name: &mut [u8; ZX_MAX_NAME_LEN]) -> Result<(), Status> {
+        self.visit(visitors::GetName(out_name))
     }
 
-    /// Sets the name of the dispatcher.
+    /// Sets the name of the dispatcher, truncated to `ZX_MAX_NAME_LEN - 1` characters and
+    /// null-terminated.
+    ///
+    /// Fails with `Status::WRONG_TYPE` for object types that don't have `ZX_PROP_NAME`.
     pub fn set_name(&self, name: &[u8]) -> Result<(), Status> {
-        // SAFETY: self is a valid Dispatcher and name points to name.len() bytes of valid memory.
-        let status = unsafe { cpp_dispatcher_set_name(self, name.as_ptr().cast(), name.len()) };
-        Status::ok(status)
+        self.visit(visitors::SetName(name))
     }
 
     /// Returns the current number of handles pointing to this dispatcher.
@@ -1187,10 +1446,24 @@ impl Dispatcher {
     }
 
     /// Returns whether this dispatcher supports waiting on signals.
+    ///
+    /// # Panics
+    ///
+    /// Panics like a failed `fbl::Canary` check if the kind canary does not hold the magic and a
+    /// valid kind, that is, if this Dispatcher is corrupt or has been destroyed.
     #[inline]
     pub fn is_waitable(&self) -> bool {
-        // SAFETY: self is a valid Dispatcher reference.
-        unsafe { cpp_dispatcher_is_waitable(self) }
+        // Validate the canary's 24-bit magic prefix and extract the low kind byte.
+        let canary = self.read_kind_canary();
+        let Some(raw_kind) = DispatcherKind::raw_from_canary(canary) else {
+            kind_canary_failed(canary);
+        };
+        // Validate that `raw_kind` is a defined `DispatcherKind` and look up its waitability via
+        // the split 64-bit compile-time masks (exhaustively checked at compile time above).
+        let Some(waitable) = DispatcherKind::is_waitable_raw(raw_kind) else {
+            kind_canary_failed(canary);
+        };
+        waitable
     }
 
     /// Cancels observers waiting on `handle` for this dispatcher.
@@ -1231,17 +1504,13 @@ impl Dispatcher {
     /// Signals this dispatcher directly from user space (`zx_object_signal`).
     #[inline]
     pub fn user_signal_self(&self, clear_mask: u32, set_mask: u32) -> Result<(), Status> {
-        // SAFETY: `self` is a valid `Dispatcher` reference.
-        let status = unsafe { cpp_dispatcher_user_signal_self(self, clear_mask, set_mask) };
-        Status::ok(status)
+        self.visit(visitors::UserSignalSelf { clear_mask, set_mask })
     }
 
     /// Signals this dispatcher's peer from user space (`zx_object_signal_peer`).
     #[inline]
     pub fn user_signal_peer(&self, clear_mask: u32, set_mask: u32) -> Result<(), Status> {
-        // SAFETY: `self` is a valid `Dispatcher` reference.
-        let status = unsafe { cpp_dispatcher_user_signal_peer(self, clear_mask, set_mask) };
-        Status::ok(status)
+        self.visit(visitors::UserSignalPeer { clear_mask, set_mask })
     }
 
     /// Makes a port observer which will be triggered when any `signals` are asserted or canceled
@@ -1406,13 +1675,14 @@ impl<T: fbl::IsOpaqueRefCounted> PeeredState<T> {
 #[unittest::suite(name = "statetracker")]
 mod tests {
     use super::{Dispatcher, DispatcherOps};
-    use crate::object::EventDispatcher;
     use crate::object::signal_observer::{CallbackSignalObserver, SignalObserver};
+    use crate::object::{EventDispatcher, PortDispatcher};
     use core::cell::Cell;
     use core::ffi::c_void;
     use core::pin::Pin;
     use core::ptr;
-    use unittest::{expect_eq, expect_false, expect_ok, expect_true, unwrap_ok};
+    use unittest::{expect_eq, expect_err, expect_false, expect_ok, expect_true, unwrap_ok};
+    use zx_status::Status;
     use zx_types::{ZX_SIGNAL_NONE, zx_signals_t};
 
     const TEST_SIGNAL1: zx_signals_t = 1;
@@ -1670,6 +1940,42 @@ mod tests {
         expect_eq!(TEST_SIGNAL1, observer.signals());
     }
 
+    /// Tests that a dispatcher that is not waitable takes no observers.
+    #[test]
+    fn test_add_observer_not_waitable() {
+        // The C++ `Dispatcher::AddObserver` asks Rust whether the dispatcher is waitable.
+        let (handle, _rights) = unwrap_ok!(PortDispatcher::create(0));
+        let tracker: &Dispatcher = handle.dispatcher();
+        let observer = core::pin::pin!(TestSignalObserver::new_in_place(tracker));
+        let observer = observer.into_ref();
+        let obs_ptr = observer.init();
+
+        // SAFETY: Each precondition of `Dispatcher::add_observer` holds:
+        // - `obs_ptr` comes from `init()`, so it points to the `SignalObserver` base at offset 0
+        //   of the `CallbackSignalObserver` inside `observer`. That observer is live, was built
+        //   with `SignalObserverType::Callback`, and `obs_ptr` has provenance over all of it.
+        //   This is its first registration with any `Dispatcher`.
+        // - `observer` is pinned on this stack frame and only shared references to it are used
+        //   below. A port is not waitable, so the call is expected to return `Err` without
+        //   registering it. If it were registered, `TestSignalObserver::drop` would remove it
+        //   before `handle` is dropped, since `handle` is declared first and keeps `tracker`
+        //   alive.
+        // - `init()` pointed the callback context at `observer.state`, a
+        //   `TestSignalObserverState` that lives as long as `observer`, which is all that
+        //   `on_match` and `on_cancel` require.
+        // - This thread holds no dispatcher lock.
+        let result = unsafe { tracker.add_observer(obs_ptr, ptr::null(), TEST_SIGNAL1) };
+        expect_err!(result, Status::NOT_SUPPORTED);
+        expect_false!(observer.match_called());
+        expect_false!(observer.cancel_called());
+
+        // The observer was not added, and `remove_observer` may only be called on a waitable
+        // dispatcher, so keep `TestSignalObserver::drop` from calling it.
+        if result.is_err() {
+            observer.registered.set(false);
+        }
+    }
+
     /// TestRemoveByKey
     #[test]
     fn test_remove_by_key() {
@@ -1724,16 +2030,31 @@ mod tests {
 #[unittest::suite(name = "dispatcher")]
 mod kind_tests {
     use super::{Dispatcher, DispatcherImpl, DispatcherKind, DispatcherRef, DispatcherVisitor};
+    use crate::object::dispatcher_ffi::rust_dispatcher_on_zero_handles;
+    use crate::object::resource_dispatcher::ResourceStorage;
+    use crate::object::virtual_interrupt_dispatcher::VirtualInterruptDispatcher;
     use crate::object::{
-        ChannelDispatcher, CounterDispatcher, EventDispatcher, EventPairDispatcher, FifoDispatcher,
-        SocketDispatcher,
+        ChannelDispatcher, ClockDispatcher, CounterDispatcher, EventDispatcher,
+        EventPairDispatcher, FifoDispatcher, HandleOwner, IoBufferDispatcher, JobDispatcher,
+        PagerDispatcher, PortDispatcher, ProcessDispatcher, ResourceDispatcher, SocketDispatcher,
+        ThreadDispatcher, get_root_job_dispatcher,
     };
     use object_constants_rs::{kDispatcherKindCanaryMagic, kDispatcherKindCanaryMagicMask};
-    use unittest::{expect_eq, expect_true, subtest, unwrap_ok};
+    use pin_init::stack_pin_init;
+    use unittest::{
+        expect_eq, expect_err, expect_false, expect_ok, expect_true, subtest, unwrap_ok,
+    };
+    use zerocopy::FromZeros;
+    use zx_status::Status;
     use zx_types::{
-        ZX_KOID_INVALID, ZX_OBJ_TYPE_CHANNEL, ZX_OBJ_TYPE_COUNTER, ZX_OBJ_TYPE_EVENT,
-        ZX_OBJ_TYPE_EVENTPAIR, ZX_OBJ_TYPE_FIFO, ZX_OBJ_TYPE_NONE, ZX_OBJ_TYPE_SOCKET,
-        ZX_SYSTEM_MEMORY_STALL_SOME, zx_koid_t, zx_obj_type_t,
+        ZX_COUNTER_SIGNALED, ZX_EVENT_SIGNALED, ZX_EVENTPAIR_PEER_CLOSED, ZX_INTERRUPT_VIRTUAL,
+        ZX_IOB_ACCESS_EP0_CAN_MAP_READ, ZX_IOB_ACCESS_EP0_CAN_MAP_WRITE,
+        ZX_IOB_DISCIPLINE_TYPE_NONE, ZX_IOB_REGION_TYPE_PRIVATE, ZX_KOID_INVALID, ZX_MAX_NAME_LEN,
+        ZX_OBJ_TYPE_CHANNEL, ZX_OBJ_TYPE_COUNTER, ZX_OBJ_TYPE_EVENT, ZX_OBJ_TYPE_EVENTPAIR,
+        ZX_OBJ_TYPE_FIFO, ZX_OBJ_TYPE_NONE, ZX_OBJ_TYPE_SOCKET, ZX_OBJECT_SIGNAL_3,
+        ZX_OBJECT_SIGNAL_4, ZX_RSRC_KIND_MMIO, ZX_SYSTEM_MEMORY_STALL_SOME, ZX_USER_SIGNAL_0,
+        ZX_USER_SIGNAL_1, ZX_VIRTUAL_INTERRUPT_UNTRIGGERED, zx_clock_create_args_v1_t,
+        zx_iob_region_t, zx_koid_t, zx_obj_type_t, zx_signals_t,
     };
 
     struct VisitObjType;
@@ -1833,6 +2154,362 @@ mod kind_tests {
         // Every dispatcher is a `Dispatcher`.
         expect_true!(disp.is::<Dispatcher>());
         expect_true!(disp.downcast::<Dispatcher>().is_some());
+    }
+
+    /// Returns the name that `get_name` wrote to `buf`, without its null terminator.
+    fn name_in(buf: &[u8; ZX_MAX_NAME_LEN]) -> &[u8] {
+        let len = buf.iter().position(|&byte| byte == 0).unwrap_or(buf.len());
+        &buf[..len]
+    }
+
+    /// Returns whether all of `signals` are active on `disp`.
+    fn has_signals(disp: &Dispatcher, signals: zx_signals_t) -> bool {
+        disp.poll_signals() & signals == signals
+    }
+
+    /// Tests `get_related_koid` on kinds with and without a related object.
+    #[test]
+    fn get_related_koid() {
+        // Most kinds have no related object.
+        let (event, _rights) = unwrap_ok!(EventDispatcher::create());
+        let disp: &Dispatcher = event.dispatcher();
+        expect_eq!(ZX_KOID_INVALID, disp.get_related_koid());
+        expect_eq!(ZX_KOID_INVALID, disp.as_dyn().get_related_koid());
+
+        // The endpoints of a peered dispatcher are related to each other.
+        let (ep0, ep1, _rights) = unwrap_ok!(EventPairDispatcher::create());
+        let disp0: &Dispatcher = ep0.dispatcher();
+        let disp1: &Dispatcher = ep1.dispatcher();
+        expect_true!(disp0.get_koid() != disp1.get_koid());
+        expect_eq!(disp1.get_koid(), disp0.get_related_koid());
+        expect_eq!(disp0.get_koid(), disp1.get_related_koid());
+        expect_eq!(disp1.get_koid(), disp0.as_dyn().get_related_koid());
+
+        // A job is related to its parent, a process to its job and a thread to its process.
+        let root_job = get_root_job_dispatcher();
+        let (job, _rights) = unwrap_ok!(JobDispatcher::create(0, root_job.clone()));
+        let job_disp: &Dispatcher = job.dispatcher();
+        expect_eq!(root_job.get_koid(), job_disp.get_related_koid());
+
+        let (process, _rights, _vmar, _vmar_rights) =
+            unwrap_ok!(ProcessDispatcher::create(job.dispatcher().clone(), b"test-process", 0));
+        let process_disp: &Dispatcher = process.dispatcher();
+        expect_eq!(job_disp.get_koid(), process_disp.get_related_koid());
+
+        let (thread, _rights) =
+            unwrap_ok!(ThreadDispatcher::create(process.dispatcher().clone(), 0, b"test-thread"));
+        let thread_disp: &Dispatcher = thread.dispatcher();
+        expect_eq!(process_disp.get_koid(), thread_disp.get_related_koid());
+    }
+
+    /// Tests `is_waitable` on kinds that are and are not waitable.
+    #[test]
+    fn is_waitable() {
+        // The default rights of an event have ZX_RIGHT_WAIT.
+        let (event, _rights) = unwrap_ok!(EventDispatcher::create());
+        let disp: &Dispatcher = event.dispatcher();
+        expect_true!(disp.is_waitable());
+        expect_true!(disp.as_dyn().is_waitable());
+
+        // A memory stall event has kind >= 64 (`0x45`), exercising the high bitmask word.
+        let (stall_event, _rights) = unwrap_ok!(EventDispatcher::create_memory_stall(
+            ZX_SYSTEM_MEMORY_STALL_SOME,
+            1_000_000,
+            1_000_000_000
+        ));
+        let disp: &Dispatcher = stall_event.dispatcher();
+        expect_true!(disp.is_waitable());
+        expect_true!(disp.as_dyn().is_waitable());
+
+        // Peered dispatchers and interrupts are waitable.
+        let (ep0, _ep1, _rights) = unwrap_ok!(EventPairDispatcher::create());
+        let disp: &Dispatcher = ep0.dispatcher();
+        expect_true!(disp.is_waitable());
+        let (interrupt, _rights) =
+            unwrap_ok!(VirtualInterruptDispatcher::create(ZX_INTERRUPT_VIRTUAL));
+        let disp: &Dispatcher = interrupt.dispatcher();
+        expect_true!(disp.is_waitable());
+
+        // The default rights of a port lack ZX_RIGHT_WAIT.
+        let (port, _rights) = unwrap_ok!(PortDispatcher::create(0));
+        let disp: &Dispatcher = port.dispatcher();
+        expect_false!(disp.is_waitable());
+        expect_false!(disp.as_dyn().is_waitable());
+
+        // Pagers are not waitable.
+        let (pager, _rights) = unwrap_ok!(PagerDispatcher::create());
+        let disp: &Dispatcher = pager.dispatcher();
+        expect_false!(disp.is_waitable());
+
+        // Check `is_waitable_raw` boundary cases across the low word, high word, and out-of-range
+        // values.
+        expect_true!(DispatcherKind::is_waitable_raw(ZX_OBJ_TYPE_NONE as u8).is_none());
+        expect_true!(DispatcherKind::is_waitable_raw(DispatcherKind::Event as u8) == Some(true));
+        expect_true!(DispatcherKind::is_waitable_raw(DispatcherKind::Port as u8) == Some(false));
+        expect_true!(
+            DispatcherKind::is_waitable_raw(DispatcherKind::MemoryStallEvent as u8) == Some(true)
+        );
+        expect_true!(DispatcherKind::is_waitable_raw(DispatcherKind::MASK_WORD_BITS).is_none());
+        expect_true!(DispatcherKind::is_waitable_raw(DispatcherKind::MASK_MAX_KIND).is_none());
+        expect_true!(DispatcherKind::is_waitable_raw(u8::MAX).is_none());
+    }
+
+    /// Tests the signals that `user_signal_self` clears and sets, and the masks it rejects.
+    #[test]
+    fn user_signal_self() {
+        let (event, _rights) = unwrap_ok!(EventDispatcher::create());
+        let disp: &Dispatcher = event.dispatcher();
+        expect_eq!(0, disp.poll_signals());
+
+        // An event takes the user signals and ZX_EVENT_SIGNALED.
+        expect_ok!(disp.user_signal_self(0, ZX_USER_SIGNAL_0 | ZX_EVENT_SIGNALED));
+        expect_eq!(ZX_USER_SIGNAL_0 | ZX_EVENT_SIGNALED, disp.poll_signals());
+        expect_ok!(disp.user_signal_self(ZX_USER_SIGNAL_0, ZX_USER_SIGNAL_1));
+        expect_eq!(ZX_USER_SIGNAL_1 | ZX_EVENT_SIGNALED, disp.poll_signals());
+
+        // Any other signal in either mask is rejected, and nothing changes.
+        expect_err!(disp.user_signal_self(0, ZX_OBJECT_SIGNAL_4), Status::INVALID_ARGS);
+        expect_err!(disp.user_signal_self(ZX_OBJECT_SIGNAL_4, 0), Status::INVALID_ARGS);
+        expect_err!(
+            disp.user_signal_self(ZX_USER_SIGNAL_1, ZX_USER_SIGNAL_0 | ZX_OBJECT_SIGNAL_4),
+            Status::INVALID_ARGS
+        );
+        expect_eq!(ZX_USER_SIGNAL_1 | ZX_EVENT_SIGNALED, disp.poll_signals());
+
+        expect_ok!(disp.as_dyn().user_signal_self(ZX_USER_SIGNAL_1 | ZX_EVENT_SIGNALED, 0));
+        expect_eq!(0, disp.poll_signals());
+    }
+
+    /// Tests the signals that each kind lets `user_signal_self` change besides the user signals.
+    #[test]
+    fn user_signal_self_extra_signals() {
+        // A memory stall event is an event.
+        let (event, _rights) = unwrap_ok!(EventDispatcher::create_memory_stall(
+            ZX_SYSTEM_MEMORY_STALL_SOME,
+            1_000_000,
+            1_000_000_000
+        ));
+        let disp: &Dispatcher = event.dispatcher();
+        expect_ok!(disp.user_signal_self(0, ZX_EVENT_SIGNALED));
+        expect_true!(has_signals(disp, ZX_EVENT_SIGNALED));
+        expect_err!(disp.user_signal_self(0, ZX_OBJECT_SIGNAL_4), Status::INVALID_ARGS);
+
+        let (counter, _rights) = unwrap_ok!(CounterDispatcher::create());
+        let disp: &Dispatcher = counter.dispatcher();
+        expect_ok!(disp.user_signal_self(0, ZX_COUNTER_SIGNALED));
+        expect_true!(has_signals(disp, ZX_COUNTER_SIGNALED));
+        expect_err!(disp.user_signal_self(0, ZX_OBJECT_SIGNAL_4), Status::INVALID_ARGS);
+
+        // A virtual interrupt takes ZX_VIRTUAL_INTERRUPT_UNTRIGGERED, which it starts out with.
+        let (interrupt, _rights) =
+            unwrap_ok!(VirtualInterruptDispatcher::create(ZX_INTERRUPT_VIRTUAL));
+        let disp: &Dispatcher = interrupt.dispatcher();
+        expect_true!(has_signals(disp, ZX_VIRTUAL_INTERRUPT_UNTRIGGERED));
+        expect_ok!(disp.user_signal_self(ZX_VIRTUAL_INTERRUPT_UNTRIGGERED, 0));
+        expect_false!(has_signals(disp, ZX_VIRTUAL_INTERRUPT_UNTRIGGERED));
+        expect_ok!(disp.user_signal_self(0, ZX_VIRTUAL_INTERRUPT_UNTRIGGERED));
+        expect_true!(has_signals(disp, ZX_VIRTUAL_INTERRUPT_UNTRIGGERED));
+        expect_err!(disp.user_signal_self(0, ZX_OBJECT_SIGNAL_3), Status::INVALID_ARGS);
+
+        // A clock takes the user signals only.
+        let args = zx_clock_create_args_v1_t { backstop_time: 0 };
+        let (clock, _rights) = unwrap_ok!(ClockDispatcher::create(0, &args));
+        let disp: &Dispatcher = clock.dispatcher();
+        expect_ok!(disp.user_signal_self(0, ZX_USER_SIGNAL_0));
+        expect_true!(has_signals(disp, ZX_USER_SIGNAL_0));
+        expect_err!(disp.user_signal_self(0, ZX_OBJECT_SIGNAL_3), Status::INVALID_ARGS);
+        expect_err!(disp.user_signal_self(0, ZX_OBJECT_SIGNAL_4), Status::INVALID_ARGS);
+
+        // The endpoint of an eventpair signals itself, not its peer.
+        let (ep0, ep1, _rights) = unwrap_ok!(EventPairDispatcher::create());
+        let disp0: &Dispatcher = ep0.dispatcher();
+        let disp1: &Dispatcher = ep1.dispatcher();
+        expect_ok!(disp0.user_signal_self(0, ZX_USER_SIGNAL_0 | ZX_EVENT_SIGNALED));
+        expect_true!(has_signals(disp0, ZX_USER_SIGNAL_0 | ZX_EVENT_SIGNALED));
+        expect_eq!(0, disp1.poll_signals() & (ZX_USER_SIGNAL_0 | ZX_EVENT_SIGNALED));
+        expect_err!(disp0.user_signal_self(0, ZX_OBJECT_SIGNAL_4), Status::INVALID_ARGS);
+    }
+
+    /// Tests that `user_signal_self` is not supported on non-waitable kinds.
+    #[test]
+    fn user_signal_self_not_supported() {
+        // Whether the masks are valid does not matter.
+        let (port, _rights) = unwrap_ok!(PortDispatcher::create(0));
+        let disp: &Dispatcher = port.dispatcher();
+        expect_err!(disp.user_signal_self(0, ZX_USER_SIGNAL_0), Status::NOT_SUPPORTED);
+        expect_err!(disp.user_signal_self(0, ZX_OBJECT_SIGNAL_4), Status::NOT_SUPPORTED);
+        expect_err!(disp.as_dyn().user_signal_self(0, ZX_USER_SIGNAL_0), Status::NOT_SUPPORTED);
+        expect_eq!(0, disp.poll_signals() & ZX_USER_SIGNAL_0);
+
+        stack_pin_init!(let storage = ResourceStorage::init());
+        expect_ok!(ResourceDispatcher::initialize_allocator_with_storage(
+            ZX_RSRC_KIND_MMIO,
+            0,
+            u32::MAX as usize - 1,
+            &storage,
+        ));
+        let (resource, _rights) = unwrap_ok!(ResourceDispatcher::create_with_storage(
+            ZX_RSRC_KIND_MMIO,
+            0,
+            page::SIZE,
+            0,
+            b"test-resource",
+            &storage,
+        ));
+        let disp: &Dispatcher = resource.dispatcher();
+        expect_err!(disp.user_signal_self(0, ZX_USER_SIGNAL_0), Status::NOT_SUPPORTED);
+        expect_err!(disp.user_signal_self(0, ZX_OBJECT_SIGNAL_4), Status::NOT_SUPPORTED);
+    }
+
+    /// Tests that `user_signal_peer` signals the peer of a peered dispatcher, if it has one.
+    #[test]
+    fn user_signal_peer() {
+        // Kinds that have no peer don't support it.
+        let (event, _rights) = unwrap_ok!(EventDispatcher::create());
+        let disp: &Dispatcher = event.dispatcher();
+        expect_err!(disp.user_signal_peer(0, ZX_USER_SIGNAL_0), Status::NOT_SUPPORTED);
+        expect_err!(disp.as_dyn().user_signal_peer(0, ZX_USER_SIGNAL_0), Status::NOT_SUPPORTED);
+        expect_eq!(0, disp.poll_signals());
+
+        let (ep0, ep1, _rights) = unwrap_ok!(EventPairDispatcher::create());
+        let disp0: &Dispatcher = ep0.dispatcher();
+        let disp1: &Dispatcher = ep1.dispatcher();
+        expect_ok!(disp0.user_signal_peer(0, ZX_USER_SIGNAL_0));
+        expect_true!(has_signals(disp1, ZX_USER_SIGNAL_0));
+        expect_eq!(0, disp0.poll_signals() & ZX_USER_SIGNAL_0);
+        expect_ok!(disp0.as_dyn().user_signal_peer(ZX_USER_SIGNAL_0, ZX_USER_SIGNAL_1));
+        expect_eq!(ZX_USER_SIGNAL_1, disp1.poll_signals() & (ZX_USER_SIGNAL_0 | ZX_USER_SIGNAL_1));
+        expect_err!(disp0.user_signal_peer(0, ZX_OBJECT_SIGNAL_4), Status::INVALID_ARGS);
+
+        // Once the last handle to the peer has gone away, there is no peer to signal.
+        drop(ep1);
+        expect_err!(disp0.user_signal_peer(0, ZX_USER_SIGNAL_0), Status::PEER_CLOSED);
+    }
+
+    /// Tests that `on_zero_handles` reaches the concrete class however the last handle goes away.
+    #[test]
+    fn on_zero_handles() {
+        // An eventpair endpoint with no handles left tells its peer that it has closed.
+        // A `KernelHandle` to the facade of the concrete class.
+        let (ep0, ep1, _rights) = unwrap_ok!(EventPairDispatcher::create());
+        let disp1: &Dispatcher = ep1.dispatcher();
+        expect_false!(has_signals(disp1, ZX_EVENTPAIR_PEER_CLOSED));
+        drop(ep0);
+        expect_true!(has_signals(disp1, ZX_EVENTPAIR_PEER_CLOSED));
+
+        // A `KernelHandle` to a `Dispatcher`, which dispatches on the kind.
+        let (ep0, ep1, _rights) = unwrap_ok!(EventPairDispatcher::create());
+        let disp1: &Dispatcher = ep1.dispatcher();
+        let ep0 = ep0.cast();
+        expect_false!(has_signals(disp1, ZX_EVENTPAIR_PEER_CLOSED));
+        drop(ep0);
+        expect_true!(has_signals(disp1, ZX_EVENTPAIR_PEER_CLOSED));
+
+        // A `Handle`.
+        let (ep0, ep1, rights) = unwrap_ok!(EventPairDispatcher::create());
+        let disp1: &Dispatcher = ep1.dispatcher();
+        let handle = HandleOwner::make(ep0, rights);
+        expect_true!(handle.is_some());
+        expect_false!(has_signals(disp1, ZX_EVENTPAIR_PEER_CLOSED));
+        drop(handle);
+        expect_true!(has_signals(disp1, ZX_EVENTPAIR_PEER_CLOSED));
+
+        // A C++ `KernelHandle`, which calls `Dispatcher::on_zero_handles()`.
+        let (ep0, ep1, _rights) = unwrap_ok!(EventPairDispatcher::create());
+        let disp1: &Dispatcher = ep1.dispatcher();
+        let ep0 = ep0.release();
+        expect_false!(has_signals(disp1, ZX_EVENTPAIR_PEER_CLOSED));
+        rust_dispatcher_on_zero_handles(&ep0);
+        expect_true!(has_signals(disp1, ZX_EVENTPAIR_PEER_CLOSED));
+    }
+
+    /// Tests `get_name` and `set_name` on kinds with and without `ZX_PROP_NAME`.
+    #[test]
+    fn get_and_set_name() {
+        let mut name = [0xff; ZX_MAX_NAME_LEN];
+
+        // An event has no name.
+        let (event, _rights) = unwrap_ok!(EventDispatcher::create());
+        let disp: &Dispatcher = event.dispatcher();
+        expect_err!(disp.get_name(&mut name), Status::WRONG_TYPE);
+        expect_err!(disp.set_name(b"test-event"), Status::WRONG_TYPE);
+        expect_err!(disp.as_dyn().get_name(&mut name), Status::WRONG_TYPE);
+        expect_err!(disp.as_dyn().set_name(b"test-event"), Status::WRONG_TYPE);
+
+        let args = zx_clock_create_args_v1_t { backstop_time: 0 };
+        let (clock, _rights) = unwrap_ok!(ClockDispatcher::create(0, &args));
+        let disp: &Dispatcher = clock.dispatcher();
+        expect_ok!(disp.set_name(b"test-clock"));
+        expect_ok!(disp.get_name(&mut name));
+        expect_true!(name_in(&name) == b"test-clock");
+        expect_ok!(disp.as_dyn().set_name(b"dyn-clock"));
+        expect_ok!(disp.as_dyn().get_name(&mut name));
+        expect_true!(name_in(&name) == b"dyn-clock");
+
+        // An IOBuffer is a peered dispatcher with a name, that of its regions' VMOs.
+        let mut region = zx_iob_region_t::new_zeroed();
+        region.r#type = ZX_IOB_REGION_TYPE_PRIVATE;
+        region.access = ZX_IOB_ACCESS_EP0_CAN_MAP_READ | ZX_IOB_ACCESS_EP0_CAN_MAP_WRITE;
+        region.size = page::SIZE as u64;
+        region.discipline.r#type = ZX_IOB_DISCIPLINE_TYPE_NONE;
+        let (iob0, _iob1, _rights) = unwrap_ok!(IoBufferDispatcher::create(0, &[region]));
+        let disp: &Dispatcher = iob0.dispatcher();
+        expect_ok!(disp.set_name(b"test-iob"));
+        expect_ok!(disp.get_name(&mut name));
+        expect_true!(name_in(&name) == b"test-iob");
+
+        let (job, _rights) =
+            unwrap_ok!(JobDispatcher::create(0, get_root_job_dispatcher().clone()));
+        let disp: &Dispatcher = job.dispatcher();
+        expect_ok!(disp.set_name(b"test-job"));
+        expect_ok!(disp.get_name(&mut name));
+        expect_true!(name_in(&name) == b"test-job");
+
+        let (process, _rights, _vmar, _vmar_rights) =
+            unwrap_ok!(ProcessDispatcher::create(job.dispatcher().clone(), b"test-process", 0));
+        let disp: &Dispatcher = process.dispatcher();
+        expect_ok!(disp.get_name(&mut name));
+        expect_true!(name_in(&name) == b"test-process");
+        expect_ok!(disp.set_name(b"renamed-process"));
+        expect_ok!(disp.get_name(&mut name));
+        expect_true!(name_in(&name) == b"renamed-process");
+
+        let (thread, _rights) =
+            unwrap_ok!(ThreadDispatcher::create(process.dispatcher().clone(), 0, b"test-thread"));
+        let disp: &Dispatcher = thread.dispatcher();
+        expect_ok!(disp.get_name(&mut name));
+        expect_true!(name_in(&name) == b"test-thread");
+        expect_ok!(disp.set_name(b"renamed-thread"));
+        expect_ok!(disp.get_name(&mut name));
+        expect_true!(name_in(&name) == b"renamed-thread");
+    }
+
+    /// Tests that the name of a resource can be read but not set.
+    #[test]
+    fn resource_name() {
+        stack_pin_init!(let storage = ResourceStorage::init());
+        expect_ok!(ResourceDispatcher::initialize_allocator_with_storage(
+            ZX_RSRC_KIND_MMIO,
+            0,
+            u32::MAX as usize - 1,
+            &storage,
+        ));
+        let (resource, _rights) = unwrap_ok!(ResourceDispatcher::create_with_storage(
+            ZX_RSRC_KIND_MMIO,
+            0,
+            page::SIZE,
+            0,
+            b"test-resource",
+            &storage,
+        ));
+        let disp: &Dispatcher = resource.dispatcher();
+
+        let mut name = [0xff; ZX_MAX_NAME_LEN];
+        expect_ok!(disp.get_name(&mut name));
+        expect_true!(name_in(&name) == b"test-resource");
+        expect_err!(disp.set_name(b"renamed-resource"), Status::WRONG_TYPE);
+        expect_ok!(disp.get_name(&mut name));
+        expect_true!(name_in(&name) == b"test-resource");
     }
 
     /// Tests decoding the values of kind canaries.

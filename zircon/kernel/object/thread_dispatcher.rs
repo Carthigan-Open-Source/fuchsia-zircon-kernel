@@ -252,7 +252,34 @@ impl_dispatcher_facade_with_state!(
 
 zr::static_assert!(core::mem::size_of::<ThreadDispatcher>() == 0);
 
-impl crate::object::DispatcherImpl for ThreadDispatcher {}
+impl ThreadDispatcher {
+    pub(crate) const IS_WAITABLE: bool =
+        (zx_types::ZX_DEFAULT_THREAD_RIGHTS & zx_types::ZX_RIGHT_WAIT) != 0;
+}
+
+impl crate::object::DispatcherImpl for ThreadDispatcher {
+    #[inline]
+    fn is_waitable(&self) -> bool {
+        Self::IS_WAITABLE
+    }
+    #[inline]
+    fn get_related_koid(&self) -> zx_types::zx_koid_t {
+        Self::get_related_koid(self)
+    }
+
+    #[inline]
+    fn get_name(
+        &self,
+        out_name: &mut [u8; zx_types::ZX_MAX_NAME_LEN],
+    ) -> Result<(), zx_status::Status> {
+        Self::get_name(self, out_name)
+    }
+
+    #[inline]
+    fn set_name(&self, name: &[u8]) -> Result<(), zx_status::Status> {
+        Self::set_name(self, name)
+    }
+}
 
 /// A wrapper around a raw pointer to the current [`ThreadDispatcher`].
 ///
@@ -1523,6 +1550,9 @@ impl ThreadDispatcher {
     /// Sets the thread's name.
     ///
     /// Returns `ZX_ERR_BAD_STATE` if the core thread has already been cleared.
+    // Not inlined: acquiring the thread lock and emitting ktrace metadata would otherwise inline
+    // into `Dispatcher::set_name` on every object type.
+    #[inline(never)]
     pub fn set_name(&self, name: &[u8]) -> Result<(), Status> {
         self.state().canary.assert();
         ksync::lock!(let guard = self.state().lock_lock());
@@ -1549,6 +1579,9 @@ impl ThreadDispatcher {
     /// Copies the thread's NUL-terminated debug name into `out_name`, which is first zeroed up
     /// to `ZX_MAX_NAME_LEN`. Returns `ZX_ERR_BAD_STATE` if the core thread has already been
     /// cleared.
+    // Not inlined: acquiring the thread lock would otherwise inline into `Dispatcher::get_name` on
+    // every object type.
+    #[inline(never)]
     pub fn get_name(&self, out_name: &mut [u8; zx_types::ZX_MAX_NAME_LEN]) -> Result<(), Status> {
         self.state().canary.assert();
         *out_name = [0; zx_types::ZX_MAX_NAME_LEN];

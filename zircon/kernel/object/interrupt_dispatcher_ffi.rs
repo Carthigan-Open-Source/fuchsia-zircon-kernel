@@ -33,19 +33,3 @@ pub unsafe extern "C" fn rust_interrupt_dispatcher_teardown(disp: &InterruptDisp
     // SAFETY: Forwarded from the caller (`InterruptDispatcher::~InterruptDispatcher()`).
     unsafe { disp.teardown() };
 }
-
-/// # Safety
-///
-/// `disp` must be a valid reference to an initialized `InterruptDispatcher`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_interrupt_dispatcher_on_zero_handles(disp: &InterruptDispatcher) {
-    disp.on_zero_handles();
-}
-
-/// # Safety
-///
-/// `disp` must be a valid reference to an initialized `InterruptDispatcher`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_interrupt_dispatcher_is_virtual(disp: &InterruptDispatcher) -> bool {
-    disp.state().is_virtual()
-}

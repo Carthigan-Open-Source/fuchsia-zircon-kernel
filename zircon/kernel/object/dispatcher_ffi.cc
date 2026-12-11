@@ -10,9 +10,6 @@
 extern "C" {
 
 // TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE void cpp_dispatcher_on_zero_handles(Dispatcher* disp) { disp->on_zero_handles(); }
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
 FFI_ALWAYS_INLINE void cpp_dispatcher_clear_signals(Dispatcher* disp, zx_signals_t signals) {
   disp->ClearSignals(signals);
 }
@@ -73,11 +70,6 @@ FFI_ALWAYS_INLINE DeferredDeleteNode* cpp_dispatcher_get_delete_node(Dispatcher*
 FFI_ALWAYS_INLINE void cpp_dispatcher_destroy_deferred(Dispatcher* disp) { delete disp; }
 
 // TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE zx_koid_t cpp_dispatcher_get_related_koid(const Dispatcher* disp) {
-  return disp->get_related_koid();
-}
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
 FFI_ALWAYS_INLINE zx_status_t cpp_dispatcher_add_observer(Dispatcher* dispatcher,
                                                           SignalObserver* observer,
                                                           const void* handle,
@@ -90,18 +82,6 @@ FFI_ALWAYS_INLINE bool cpp_dispatcher_remove_observer(Dispatcher* dispatcher,
                                                       SignalObserver* observer,
                                                       zx_signals_t* out_signals) {
   return dispatcher->RemoveObserver(observer, out_signals);
-}
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE zx_status_t cpp_dispatcher_get_name(const Dispatcher* disp,
-                                                      char out_name[ZX_MAX_NAME_LEN]) {
-  return disp->get_name(*reinterpret_cast<char (*)[ZX_MAX_NAME_LEN]>(out_name));
-}
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE zx_status_t cpp_dispatcher_set_name(Dispatcher* disp, const char* name,
-                                                      size_t len) {
-  return disp->set_name(name, len);
 }
 
 // TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
@@ -120,11 +100,6 @@ FFI_ALWAYS_INLINE bool cpp_dispatcher_decrement_handle_count(Dispatcher* disp) {
 }
 
 // TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE bool cpp_dispatcher_is_waitable(const Dispatcher* disp) {
-  return disp->is_waitable();
-}
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
 FFI_ALWAYS_INLINE void cpp_dispatcher_cancel(Dispatcher* disp, const void* handle) {
   disp->Cancel(handle);
 }
@@ -133,18 +108,6 @@ FFI_ALWAYS_INLINE void cpp_dispatcher_cancel(Dispatcher* disp, const void* handl
 FFI_ALWAYS_INLINE bool cpp_dispatcher_cancel_by_key(Dispatcher* disp, const void* handle,
                                                     const void* port, uint64_t key) {
   return disp->CancelByKey(handle, port, key);
-}
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE zx_status_t cpp_dispatcher_user_signal_self(Dispatcher* disp, uint32_t clear_mask,
-                                                              uint32_t set_mask) {
-  return disp->user_signal_self(clear_mask, set_mask);
-}
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE zx_status_t cpp_dispatcher_user_signal_peer(Dispatcher* disp, uint32_t clear_mask,
-                                                              uint32_t set_mask) {
-  return disp->user_signal_peer(clear_mask, set_mask);
 }
 
 // TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.

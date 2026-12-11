@@ -137,7 +137,21 @@ crate::object::dispatcher::impl_dispatcher_facade_with_state!(
     object_constants::kTimerDispatcherStateOffset
 );
 
-impl crate::object::DispatcherImpl for TimerDispatcher {}
+impl TimerDispatcher {
+    pub(crate) const IS_WAITABLE: bool =
+        (zx_types::ZX_DEFAULT_TIMER_RIGHTS & zx_types::ZX_RIGHT_WAIT) != 0;
+}
+
+impl crate::object::DispatcherImpl for TimerDispatcher {
+    #[inline]
+    fn is_waitable(&self) -> bool {
+        Self::IS_WAITABLE
+    }
+    #[inline]
+    fn on_zero_handles(&self) {
+        Self::on_zero_handles(self);
+    }
+}
 
 #[must_use = "The return value indicates whether the reference should be released or retained"]
 #[derive(Debug, PartialEq, Eq)]
@@ -171,6 +185,9 @@ impl TimerDispatcher {
         Ok((handle, ZX_DEFAULT_TIMER_RIGHTS))
     }
 
+    // Not inlined: acquiring the timer lock would otherwise inline into
+    // `Dispatcher::visit<OnZeroHandles>` on every last-handle close.
+    #[inline(never)]
     pub fn on_zero_handles(&self) {
         // The timers can be kept alive indefinitely by the callbacks, so
         // we need to cancel when there are no more user-mode clients.

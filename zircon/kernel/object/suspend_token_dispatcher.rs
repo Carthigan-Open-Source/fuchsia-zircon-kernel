@@ -132,7 +132,21 @@ crate::object::dispatcher::impl_dispatcher_facade_with_state!(
     object_constants::kSuspendTokenDispatcherStateOffset
 );
 
-impl crate::object::DispatcherImpl for SuspendTokenDispatcher {}
+impl SuspendTokenDispatcher {
+    pub(crate) const IS_WAITABLE: bool =
+        (zx_types::ZX_DEFAULT_SUSPEND_TOKEN_RIGHTS & zx_types::ZX_RIGHT_WAIT) != 0;
+}
+
+impl crate::object::DispatcherImpl for SuspendTokenDispatcher {
+    #[inline]
+    fn is_waitable(&self) -> bool {
+        Self::IS_WAITABLE
+    }
+    #[inline]
+    fn on_zero_handles(&self) {
+        Self::on_zero_handles(self);
+    }
+}
 
 impl SuspendTokenDispatcher {
     /// Returns the default rights for a SuspendTokenDispatcher handle.

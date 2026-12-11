@@ -478,7 +478,34 @@ impl SinglyLinkedListContainable<JobDispatcher, JobDispatcherListTag> for JobDis
     }
 }
 
-impl crate::object::DispatcherImpl for JobDispatcher {}
+impl JobDispatcher {
+    pub(crate) const IS_WAITABLE: bool =
+        (zx_types::ZX_DEFAULT_JOB_RIGHTS & zx_types::ZX_RIGHT_WAIT) != 0;
+}
+
+impl crate::object::DispatcherImpl for JobDispatcher {
+    #[inline]
+    fn is_waitable(&self) -> bool {
+        Self::IS_WAITABLE
+    }
+    #[inline]
+    fn get_related_koid(&self) -> zx_types::zx_koid_t {
+        Self::get_related_koid(self)
+    }
+
+    #[inline]
+    fn get_name(
+        &self,
+        out_name: &mut [u8; zx_types::ZX_MAX_NAME_LEN],
+    ) -> Result<(), zx_status::Status> {
+        Self::get_name(self, out_name)
+    }
+
+    #[inline]
+    fn set_name(&self, name: &[u8]) -> Result<(), zx_status::Status> {
+        Self::set_name(self, name)
+    }
+}
 
 impl JobDispatcher {
     /// Returns the default rights for a JobDispatcher handle.

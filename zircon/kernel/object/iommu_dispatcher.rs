@@ -80,7 +80,17 @@ impl_dispatcher_facade_with_state!(
     object_constants::kIommuDispatcherStateOffset
 );
 
-impl crate::object::DispatcherImpl for IommuDispatcher {}
+impl IommuDispatcher {
+    pub(crate) const IS_WAITABLE: bool =
+        (zx_types::ZX_DEFAULT_IOMMU_RIGHTS & zx_types::ZX_RIGHT_WAIT) != 0;
+}
+
+impl crate::object::DispatcherImpl for IommuDispatcher {
+    #[inline]
+    fn is_waitable(&self) -> bool {
+        Self::IS_WAITABLE
+    }
+}
 
 impl IommuDispatcher {
     /// Creates a new IommuDispatcher and returns its kernel handle and rights.

@@ -22,17 +22,6 @@ unsafe extern "C" {
     ) -> zx_status_t;
 }
 
-/// Destroys the global thread sampler state when the last `SamplerDispatcher` handle is closed.
-///
-/// # Safety
-///
-/// The caller must ensure that `disp` is a valid, non-null, properly aligned reference to a
-/// live [`SamplerDispatcher`] with no concurrent mutable aliases.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_sampler_dispatcher_on_zero_handles(disp: &SamplerDispatcher) {
-    disp.on_zero_handles();
-}
-
 // Trampolines from C++ into Rust SamplerDispatcherState
 
 crate::object::dispatcher::impl_dispatcher_state_init!(SamplerDispatcher, SamplerDispatcherState);

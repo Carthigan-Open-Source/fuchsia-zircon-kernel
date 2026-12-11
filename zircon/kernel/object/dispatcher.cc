@@ -46,7 +46,6 @@ void Dispatcher::fbl_recycle() {
 
 zx_status_t Dispatcher::AddObserver(SignalObserver* observer, const void* handle,
                                     zx_signals_t signals, Dispatcher::TriggerMode trigger_mode) {
-  kind_canary_.Assert();
   ZX_DEBUG_ASSERT(observer != nullptr);
 
   if (!is_waitable()) {
@@ -75,8 +74,6 @@ zx_status_t Dispatcher::AddObserver(SignalObserver* observer, const void* handle
 
 zx_status_t Dispatcher::MakePortObserver(uint32_t options, const Handle* handle,
                                          zx_signals_t signals, uint64_t key, PortDispatcher* port) {
-  kind_canary_.Assert();
-
   if (!is_waitable()) {
     return ZX_ERR_NOT_SUPPORTED;
   }
@@ -193,21 +190,6 @@ void Dispatcher::UpdateState(zx_signals_t clear_mask, zx_signals_t set_mask,
   Guard<CriticalMutex> guard{get_lock()};
 
   UpdateStateLocked(clear_mask, set_mask, strobe_mask);
-}
-
-zx_status_t Dispatcher::UserSignalSelfSolo(Dispatcher* dispatcher, uint32_t clear_mask,
-                                           uint32_t set_mask, zx_signals_t extra_signals) {
-  if (!dispatcher->is_waitable()) {
-    return ZX_ERR_NOT_SUPPORTED;
-  }
-  // Generic objects can set all USER_SIGNALs. Particular object
-  // types (events and eventpairs) may be able to set more.
-  const zx_signals_t allowed_signals = ZX_USER_SIGNAL_ALL | extra_signals;
-  if ((set_mask & ~allowed_signals) || (clear_mask & ~allowed_signals)) {
-    return ZX_ERR_INVALID_ARGS;
-  }
-  dispatcher->UpdateState(clear_mask, set_mask);
-  return ZX_OK;
 }
 
 void Dispatcher::NotifyObserversLocked(zx_signals_t signals, void* queue_to_own) {

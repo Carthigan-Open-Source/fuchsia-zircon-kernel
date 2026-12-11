@@ -16,8 +16,6 @@
 
 class EventPairDispatcher;
 
-DECLARE_PEERED_DISPATCHER_RUST_PROTOS(EventPairDispatcher, rust_event_pair_dispatcher)
-
 extern "C" {
 zx_status_t cpp_event_pair_dispatcher_create(
     void* holder, ffi::Uninitialized<KernelHandle<EventPairDispatcher>>* handle_out);
@@ -27,8 +25,6 @@ class EventPairDispatcher final : public Dispatcher, public fbl::Recyclable<Even
  public:
   explicit EventPairDispatcher(void* holder);
   ~EventPairDispatcher() final;
-
-  DECLARE_PEERED_DISPATCHER_RUST_METHODS(rust_event_pair_dispatcher, true)
 
  protected:
   Lock<CriticalMutex>* get_lock() const final;

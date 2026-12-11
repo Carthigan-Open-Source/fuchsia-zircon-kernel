@@ -23,24 +23,11 @@ zx_status_t cpp_pager_dispatcher_create(
 void rust_pager_dispatcher_state_init(void* state, const PagerDispatcher* disp);
 void rust_pager_dispatcher_state_destroy(void* state);
 Lock<CriticalMutex>* rust_pager_dispatcher_state_get_lock(const void* state);
-void rust_pager_dispatcher_on_zero_handles(const PagerDispatcher* disp);
 }
 
 class PagerDispatcher final : public Dispatcher, public fbl::Recyclable<PagerDispatcher> {
  public:
   ~PagerDispatcher() final;
-
-  zx_koid_t get_related_koid() const final { return ZX_KOID_INVALID; }
-  bool is_waitable() const final { return false; }
-
-  zx_status_t user_signal_self(uint32_t clear_mask, uint32_t set_mask) final {
-    return UserSignalSelfSolo(this, clear_mask, set_mask, 0);
-  }
-  zx_status_t user_signal_peer(uint32_t clear_mask, uint32_t set_mask) final {
-    return ZX_ERR_NOT_SUPPORTED;
-  }
-
-  void on_zero_handles() final { rust_pager_dispatcher_on_zero_handles(this); }
 
  protected:
   Lock<CriticalMutex>* get_lock() const final;

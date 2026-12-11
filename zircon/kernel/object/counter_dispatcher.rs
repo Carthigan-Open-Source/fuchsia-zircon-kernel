@@ -71,7 +71,26 @@ crate::object::dispatcher::impl_dispatcher_facade_with_state!(
     object_constants::kCounterDispatcherStateOffset
 );
 
-impl crate::object::DispatcherImpl for CounterDispatcher {}
+impl CounterDispatcher {
+    pub(crate) const IS_WAITABLE: bool =
+        (zx_types::ZX_DEFAULT_COUNTER_RIGHTS & zx_types::ZX_RIGHT_WAIT) != 0;
+}
+
+impl crate::object::DispatcherImpl for CounterDispatcher {
+    #[inline]
+    fn is_waitable(&self) -> bool {
+        Self::IS_WAITABLE
+    }
+    #[inline]
+    fn user_signal_self(&self, clear_mask: u32, set_mask: u32) -> Result<(), zx_status::Status> {
+        crate::object::dispatcher::user_signal_self_solo(
+            self,
+            clear_mask,
+            set_mask,
+            zx_types::ZX_COUNTER_SIGNALED,
+        )
+    }
+}
 
 impl CounterDispatcher {
     /// Returns the counter's value.

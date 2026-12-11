@@ -17,8 +17,6 @@
 
 class SocketDispatcher;
 
-DECLARE_PEERED_DISPATCHER_RUST_PROTOS(SocketDispatcher, rust_socket_dispatcher)
-
 extern "C" {
 zx_status_t cpp_socket_dispatcher_create(
     void* holder, uint32_t flags, ffi::Uninitialized<KernelHandle<SocketDispatcher>>* handle_out);
@@ -28,8 +26,6 @@ class SocketDispatcher final : public Dispatcher, public fbl::Recyclable<SocketD
  public:
   SocketDispatcher(void* holder, uint32_t flags);
   ~SocketDispatcher() final;
-
-  DECLARE_PEERED_DISPATCHER_RUST_METHODS(rust_socket_dispatcher, true)
 
  protected:
   Lock<CriticalMutex>* get_lock() const final;

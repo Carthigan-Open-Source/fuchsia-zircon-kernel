@@ -105,7 +105,16 @@ crate::object::dispatcher::impl_dispatcher_facade_with_state!(
     object_constants::kVcpuDispatcherStateOffset
 );
 
-impl crate::object::DispatcherImpl for VcpuDispatcher {}
+impl VcpuDispatcher {
+    pub(crate) const IS_WAITABLE: bool = true;
+}
+
+impl crate::object::DispatcherImpl for VcpuDispatcher {
+    #[inline]
+    fn is_waitable(&self) -> bool {
+        Self::IS_WAITABLE
+    }
+}
 
 impl VcpuDispatcher {
     /// Returns default rights for a `VcpuDispatcher` handle.

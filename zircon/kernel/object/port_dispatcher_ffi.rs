@@ -31,16 +31,6 @@ unsafe extern "C" {
     ) -> zx_status_t;
 }
 
-/// Handles zero handles condition for the port dispatcher.
-///
-/// # Safety
-///
-/// `disp` must be a valid, initialized `PortDispatcher`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_port_dispatcher_on_zero_handles(disp: &PortDispatcher) {
-    disp.on_zero_handles();
-}
-
 /// Creates and initializes a `PortObserver` registered with `disp`, returning its
 /// [`SignalObserver`] base pointer through `out_observer`.
 ///

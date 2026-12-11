@@ -22,7 +22,3 @@ CounterDispatcher::CounterDispatcher()
 
 IMPLEMENT_DISPATCHER_RUST_STATE(CounterDispatcher, rust_counter_dispatcher_state_get_lock,
                                 rust_counter_dispatcher_state_destroy)
-
-zx_status_t CounterDispatcher::user_signal_self(uint32_t clear_mask, uint32_t set_mask) {
-  return UserSignalSelfSolo(this, clear_mask, set_mask, ZX_COUNTER_SIGNALED);
-}

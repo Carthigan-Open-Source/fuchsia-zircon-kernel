@@ -8,7 +8,6 @@
 #define ZIRCON_KERNEL_OBJECT_INCLUDE_OBJECT_RESOURCE_DISPATCHER_H_
 
 #include <lib/object-constants.h>
-#include <zircon/rights.h>
 #include <zircon/syscalls/resource.h>
 #include <zircon/types.h>
 
@@ -29,28 +28,10 @@ void rust_resource_dispatcher_state_init(void* state, void* disp, zx_rsrc_kind_t
                                          void* region);
 void rust_resource_dispatcher_state_destroy(void* state);
 Lock<CriticalMutex>* rust_resource_dispatcher_state_get_lock(const void* state);
-
-zx_status_t rust_resource_dispatcher_get_name(const ResourceDispatcher* disp,
-                                              char out_name[ZX_MAX_NAME_LEN]);
 }  // extern "C"
 
 class ResourceDispatcher final : public Dispatcher, public fbl::Recyclable<ResourceDispatcher> {
  public:
-  zx_koid_t get_related_koid() const final { return ZX_KOID_INVALID; }
-  bool is_waitable() const final { return ZX_DEFAULT_RESOURCE_RIGHTS & ZX_RIGHT_WAIT; }
-
-  // Returns a null-terminated name.
-  [[nodiscard]] zx_status_t get_name(char (&out_name)[ZX_MAX_NAME_LEN]) const final {
-    return rust_resource_dispatcher_get_name(this, out_name);
-  }
-
-  zx_status_t user_signal_self(uint32_t clear_mask, uint32_t set_mask) final {
-    return ZX_ERR_NOT_SUPPORTED;
-  }
-  zx_status_t user_signal_peer(uint32_t clear_mask, uint32_t set_mask) final {
-    return ZX_ERR_NOT_SUPPORTED;
-  }
-
   ~ResourceDispatcher() override;
 
  protected:

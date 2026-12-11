@@ -152,7 +152,21 @@ crate::object::dispatcher::impl_dispatcher_facade_with_state!(
     object_constants::kExceptionDispatcherStateOffset
 );
 
-impl crate::object::DispatcherImpl for ExceptionDispatcher {}
+impl ExceptionDispatcher {
+    pub(crate) const IS_WAITABLE: bool =
+        (zx_types::ZX_DEFAULT_EXCEPTION_RIGHTS & zx_types::ZX_RIGHT_WAIT) != 0;
+}
+
+impl crate::object::DispatcherImpl for ExceptionDispatcher {
+    #[inline]
+    fn is_waitable(&self) -> bool {
+        Self::IS_WAITABLE
+    }
+    #[inline]
+    fn on_zero_handles(&self) {
+        Self::on_zero_handles(self);
+    }
+}
 
 impl ExceptionDispatcher {
     /// Returns the default rights for an `ExceptionDispatcher` handle.

@@ -113,7 +113,20 @@ crate::object::dispatcher::impl_dispatcher_facade_with_state!(
     object_constants::kPagerDispatcherStateOffset
 );
 
-impl crate::object::DispatcherImpl for PagerDispatcher {}
+impl PagerDispatcher {
+    pub(crate) const IS_WAITABLE: bool = false;
+}
+
+impl crate::object::DispatcherImpl for PagerDispatcher {
+    #[inline]
+    fn is_waitable(&self) -> bool {
+        Self::IS_WAITABLE
+    }
+    #[inline]
+    fn on_zero_handles(&self) {
+        Self::on_zero_handles(self);
+    }
+}
 
 impl PagerDispatcher {
     /// Creates a new `PagerDispatcher` and returns its kernel handle and default rights.
@@ -234,6 +247,9 @@ impl PagerDispatcher {
     }
 
     /// Callback invoked when all handles to this dispatcher are closed.
+    // Not inlined: acquiring the pager lock and draining proxies would otherwise inline into
+    // `Dispatcher::visit<OnZeroHandles>` on every last-handle close.
+    #[inline(never)]
     pub fn on_zero_handles(&self) {
         ksync::lock!(let mut guard = self.state().lock_lock());
         debug_assert!(!*guard.fields().triggered_zero_handles);

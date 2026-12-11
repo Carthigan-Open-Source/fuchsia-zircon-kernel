@@ -447,7 +447,27 @@ crate::object::dispatcher::impl_dispatcher_facade_with_state!(
     object_constants::kInterruptDispatcherStateOffset
 );
 
-impl crate::object::DispatcherImpl for InterruptDispatcher {}
+impl InterruptDispatcher {
+    pub(crate) const IS_WAITABLE: bool = true;
+}
+
+impl crate::object::DispatcherImpl for InterruptDispatcher {
+    #[inline]
+    fn is_waitable(&self) -> bool {
+        Self::IS_WAITABLE
+    }
+    #[inline]
+    fn user_signal_self(&self, clear_mask: u32, set_mask: u32) -> Result<(), zx_status::Status> {
+        let extra_signals =
+            if self.state().is_virtual() { zx_types::ZX_VIRTUAL_INTERRUPT_UNTRIGGERED } else { 0 };
+        crate::object::dispatcher::user_signal_self_solo(self, clear_mask, set_mask, extra_signals)
+    }
+
+    #[inline]
+    fn on_zero_handles(&self) {
+        Self::on_zero_handles(self);
+    }
+}
 
 impl InterruptDispatcher {
     /// Returns the default handle rights for an `InterruptDispatcher`.

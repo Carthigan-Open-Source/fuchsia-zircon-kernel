@@ -80,7 +80,17 @@ crate::object::dispatcher::impl_dispatcher_facade_with_state!(
     object_constants::kGuestDispatcherStateOffset
 );
 
-impl crate::object::DispatcherImpl for GuestDispatcher {}
+impl GuestDispatcher {
+    pub(crate) const IS_WAITABLE: bool =
+        (zx_types::ZX_DEFAULT_GUEST_RIGHTS & zx_types::ZX_RIGHT_WAIT) != 0;
+}
+
+impl crate::object::DispatcherImpl for GuestDispatcher {
+    #[inline]
+    fn is_waitable(&self) -> bool {
+        Self::IS_WAITABLE
+    }
+}
 
 impl GuestDispatcher {
     /// Returns default rights for a `GuestDispatcher` handle.

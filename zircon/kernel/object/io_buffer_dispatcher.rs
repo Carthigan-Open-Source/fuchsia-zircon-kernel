@@ -526,6 +526,18 @@ impl_peered_dispatcher_facade_with_state!(
     ZX_OBJ_TYPE_IOB,
     kIoBufferDispatcherStateOffset,
     allowed_signals: ALLOWED_SIGNALS,
+    dispatcher_impl: {
+        #[inline]
+        fn get_name(&self, out_name: &mut [u8; ZX_MAX_NAME_LEN]) -> Result<(), Status> {
+            self.get_name_into_bytes(out_name);
+            Ok(())
+        }
+
+        #[inline]
+        fn set_name(&self, name: &[u8]) -> Result<(), Status> {
+            Self::set_name_from_bytes(self, name)
+        }
+    },
 );
 
 impl IoBufferDispatcher {
@@ -1010,7 +1022,18 @@ impl IoBufferDispatcher {
         vmo.get_name_into(out_name)
     }
 
+    /// Writes the name of the first region's VMO directly into `out_name`.
+    #[inline]
+    fn get_name_into_bytes(&self, out_name: &mut [u8; ZX_MAX_NAME_LEN]) {
+        self.state().canary.assert();
+        let region =
+            self.state().shared_state.regions.first().expect("IoBuffer has at least one region");
+        let vmo = region.get_vmo(IobEndpointId::Ep0);
+        vmo.get_name_into_bytes(out_name);
+    }
+
     /// Sets the name on all private region VMOs.
+    #[inline(never)]
     pub fn set_name(&self, name: &NameArray<ZX_MAX_NAME_LEN>) -> Result<(), Status> {
         self.state().canary.assert();
         for region in self.state().shared_state.regions.iter() {
@@ -1030,6 +1053,9 @@ impl IoBufferDispatcher {
 
     /// Sets the name on all private region VMOs. Characters after the first NUL byte in `name` are
     /// ignored.
+    // Not inlined: constructing a `NameArray` and iterating regions would otherwise spill into
+    // `Dispatcher::set_name` on every object type.
+    #[inline(never)]
     pub fn set_name_from_bytes(&self, name: &[u8]) -> Result<(), Status> {
         self.set_name(&NameArray::from_bytes(name))
     }

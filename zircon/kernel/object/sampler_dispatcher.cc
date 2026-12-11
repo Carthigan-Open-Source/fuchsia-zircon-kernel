@@ -10,7 +10,6 @@ extern "C" {
 void rust_sampler_dispatcher_state_init(void* state, void* disp);
 void rust_sampler_dispatcher_state_destroy(void* state);
 Lock<CriticalMutex>* rust_sampler_dispatcher_state_get_lock(const void* state);
-void rust_sampler_dispatcher_on_zero_handles(const SamplerDispatcher* disp);
 }  // extern "C"
 
 SamplerDispatcher::SamplerDispatcher() : Dispatcher(DispatcherKind::kSampler, 0) {
@@ -20,9 +19,3 @@ SamplerDispatcher::SamplerDispatcher() : Dispatcher(DispatcherKind::kSampler, 0)
 
 IMPLEMENT_DISPATCHER_RUST_STATE(SamplerDispatcher, rust_sampler_dispatcher_state_get_lock,
                                 rust_sampler_dispatcher_state_destroy)
-
-void SamplerDispatcher::on_zero_handles() { rust_sampler_dispatcher_on_zero_handles(this); }
-
-zx_status_t SamplerDispatcher::user_signal_self(uint32_t clear_mask, uint32_t set_mask) {
-  return UserSignalSelfSolo(this, clear_mask, set_mask, 0);
-}

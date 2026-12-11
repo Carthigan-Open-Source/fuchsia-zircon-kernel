@@ -16,8 +16,6 @@
 
 class ChannelDispatcher;
 
-DECLARE_PEERED_DISPATCHER_RUST_PROTOS(ChannelDispatcher, rust_channel_dispatcher)
-
 extern "C" {
 zx_status_t cpp_channel_dispatcher_create(
     void* holder, ffi::Uninitialized<KernelHandle<ChannelDispatcher>>* handle_out);
@@ -26,8 +24,6 @@ zx_status_t cpp_channel_dispatcher_create(
 class ChannelDispatcher final : public Dispatcher, public fbl::Recyclable<ChannelDispatcher> {
  public:
   ~ChannelDispatcher() final;
-
-  DECLARE_PEERED_DISPATCHER_RUST_METHODS(rust_channel_dispatcher, true)
 
  protected:
   Lock<CriticalMutex>* get_lock() const final;

@@ -106,7 +106,21 @@ crate::object::dispatcher::impl_dispatcher_facade_with_state!(
     object_constants::kPinnedMemoryTokenDispatcherStateOffset
 );
 
-impl crate::object::DispatcherImpl for PinnedMemoryTokenDispatcher {}
+impl PinnedMemoryTokenDispatcher {
+    pub(crate) const IS_WAITABLE: bool =
+        (zx_types::ZX_DEFAULT_PMT_RIGHTS & zx_types::ZX_RIGHT_WAIT) != 0;
+}
+
+impl crate::object::DispatcherImpl for PinnedMemoryTokenDispatcher {
+    #[inline]
+    fn is_waitable(&self) -> bool {
+        Self::IS_WAITABLE
+    }
+    #[inline]
+    fn on_zero_handles(&self) {
+        Self::on_zero_handles(self);
+    }
+}
 
 impl PinnedMemoryTokenDispatcher {
     /// Creates a new `PinnedMemoryTokenDispatcher` representing pinned pages in `pinned_vmo`.
@@ -179,6 +193,9 @@ impl PinnedMemoryTokenDispatcher {
     }
 
     /// Callback invoked when all handles to this dispatcher are closed.
+    // Not inlined: acquiring the PMT lock would otherwise inline into
+    // `Dispatcher::visit<OnZeroHandles>` on every last-handle close.
+    #[inline(never)]
     pub fn on_zero_handles(&self) {
         self.state().canary.assert();
         ksync::lock!(let mut guard = self.state().lock_lock());

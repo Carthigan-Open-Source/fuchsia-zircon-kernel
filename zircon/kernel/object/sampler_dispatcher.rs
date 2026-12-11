@@ -66,7 +66,24 @@ crate::object::dispatcher::impl_dispatcher_facade_with_state!(
     object_constants::kSamplerDispatcherStateOffset
 );
 
-impl crate::object::DispatcherImpl for SamplerDispatcher {}
+impl SamplerDispatcher {
+    pub(crate) const IS_WAITABLE: bool =
+        (zx_types::ZX_DEFAULT_SAMPLER_RIGHTS & zx_types::ZX_RIGHT_WAIT) != 0;
+}
+
+impl crate::object::DispatcherImpl for SamplerDispatcher {
+    #[inline]
+    fn is_waitable(&self) -> bool {
+        Self::IS_WAITABLE
+    }
+    // Not inlined: formatting the failure message takes the address of locals, which would give
+    // `Dispatcher::on_zero_handles` a SafeStack frame to set up whenever the last handle to a
+    // dispatcher of any kind goes away.
+    #[inline(never)]
+    fn on_zero_handles(&self) {
+        Self::on_zero_handles(self);
+    }
+}
 
 impl SamplerDispatcher {
     /// Returns the default rights for a SamplerDispatcher handle.

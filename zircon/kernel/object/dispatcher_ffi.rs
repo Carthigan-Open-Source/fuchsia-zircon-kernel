@@ -4,14 +4,13 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-use super::dispatcher::Dispatcher;
+use super::dispatcher::{Dispatcher, DispatcherOps};
 use super::port_dispatcher::PortDispatcher;
 use super::signal_observer::SignalObserver;
 use crate::kernel::deferred_deleter::DeferredDeleteNode;
 use core::ptr::NonNull;
 
 unsafe extern "C" {
-    pub(crate) fn cpp_dispatcher_on_zero_handles(dispatcher: *const Dispatcher);
     pub(crate) fn cpp_dispatcher_clear_signals(
         dispatcher: *const Dispatcher,
         signals: zx_types::zx_signals_t,
@@ -49,9 +48,6 @@ unsafe extern "C" {
         disp: NonNull<Dispatcher>,
     ) -> NonNull<DeferredDeleteNode>;
     pub(super) fn cpp_dispatcher_destroy_deferred(disp: NonNull<Dispatcher>);
-    pub(crate) fn cpp_dispatcher_get_related_koid(
-        dispatcher: *const Dispatcher,
-    ) -> zx_types::zx_koid_t;
     pub(super) fn cpp_dispatcher_add_observer(
         dispatcher: *const Dispatcher,
         observer: *mut SignalObserver,
@@ -63,19 +59,9 @@ unsafe extern "C" {
         observer: *mut SignalObserver,
         out_signals: *mut zx_types::zx_signals_t,
     ) -> bool;
-    pub(crate) fn cpp_dispatcher_get_name(
-        dispatcher: *const Dispatcher,
-        out_name: *mut core::ffi::c_char,
-    ) -> zx_types::zx_status_t;
-    pub(crate) fn cpp_dispatcher_set_name(
-        dispatcher: *const Dispatcher,
-        name: *const core::ffi::c_char,
-        len: usize,
-    ) -> zx_types::zx_status_t;
     pub(crate) fn cpp_dispatcher_current_handle_count(dispatcher: *const Dispatcher) -> u32;
     pub(crate) fn cpp_dispatcher_increment_handle_count(dispatcher: *const Dispatcher);
     pub(crate) fn cpp_dispatcher_decrement_handle_count(dispatcher: *const Dispatcher) -> bool;
-    pub(crate) fn cpp_dispatcher_is_waitable(dispatcher: *const Dispatcher) -> bool;
     pub(crate) fn cpp_dispatcher_cancel(
         dispatcher: *const Dispatcher,
         handle: *const core::ffi::c_void,
@@ -86,16 +72,6 @@ unsafe extern "C" {
         port: *const PortDispatcher,
         key: u64,
     ) -> bool;
-    pub(crate) fn cpp_dispatcher_user_signal_self(
-        dispatcher: *const Dispatcher,
-        clear_mask: u32,
-        set_mask: u32,
-    ) -> zx_types::zx_status_t;
-    pub(crate) fn cpp_dispatcher_user_signal_peer(
-        dispatcher: *const Dispatcher,
-        clear_mask: u32,
-        set_mask: u32,
-    ) -> zx_types::zx_status_t;
     pub(crate) fn cpp_dispatcher_make_port_observer(
         dispatcher: *const Dispatcher,
         options: u32,
@@ -107,4 +83,20 @@ unsafe extern "C" {
     pub(super) fn cpp_dispatcher_poll_signals(
         dispatcher: *const Dispatcher,
     ) -> zx_types::zx_signals_t;
+}
+
+/// Returns whether `dispatcher` supports waiting on signals, for the C++
+/// `Dispatcher::is_waitable()`.
+///
+/// This takes no lock and does not block: C++ calls it with the lock of `dispatcher` held.
+#[unsafe(no_mangle)]
+extern "C" fn rust_dispatcher_is_waitable(dispatcher: &Dispatcher) -> bool {
+    dispatcher.is_waitable()
+}
+
+/// Tells `dispatcher` that its last handle has gone away, for the C++
+/// `Dispatcher::on_zero_handles()`.
+#[unsafe(no_mangle)]
+pub(super) extern "C" fn rust_dispatcher_on_zero_handles(dispatcher: &Dispatcher) {
+    dispatcher.on_zero_handles();
 }

@@ -9,7 +9,6 @@
 
 #include <lib/object-constants.h>
 #include <sys/types.h>
-#include <zircon/rights.h>
 #include <zircon/types.h>
 
 #include <kernel/ffi.h>
@@ -27,12 +26,6 @@ void rust_bus_transaction_initiator_dispatcher_state_init(
     void* state, const BusTransactionInitiatorDispatcher* disp, const void* bti);
 void rust_bus_transaction_initiator_dispatcher_state_destroy(void* state);
 Lock<CriticalMutex>* rust_bus_transaction_initiator_dispatcher_state_get_lock(const void* state);
-void rust_bus_transaction_initiator_dispatcher_on_zero_handles(
-    const BusTransactionInitiatorDispatcher* disp);
-zx_status_t rust_bus_transaction_initiator_dispatcher_set_name(
-    const BusTransactionInitiatorDispatcher* disp, const char* name, size_t len);
-zx_status_t rust_bus_transaction_initiator_dispatcher_get_name(
-    const BusTransactionInitiatorDispatcher* disp, char (*out_name)[ZX_MAX_NAME_LEN]);
 }
 
 class BusTransactionInitiatorDispatcher final
@@ -40,25 +33,6 @@ class BusTransactionInitiatorDispatcher final
       public fbl::Recyclable<BusTransactionInitiatorDispatcher> {
  public:
   ~BusTransactionInitiatorDispatcher() final;
-  zx_koid_t get_related_koid() const final { return ZX_KOID_INVALID; }
-  bool is_waitable() const final { return ZX_DEFAULT_BTI_RIGHTS & ZX_RIGHT_WAIT; }
-
-  zx_status_t user_signal_self(uint32_t clear_mask, uint32_t set_mask) final {
-    return UserSignalSelfSolo(this, clear_mask, set_mask, 0);
-  }
-  zx_status_t user_signal_peer(uint32_t clear_mask, uint32_t set_mask) final {
-    return ZX_ERR_NOT_SUPPORTED;
-  }
-
-  void on_zero_handles() final;
-
-  [[nodiscard]] zx_status_t set_name(const char* name, size_t len) final __NONNULL((2)) {
-    return rust_bus_transaction_initiator_dispatcher_set_name(this, name, len);
-  }
-
-  [[nodiscard]] zx_status_t get_name(char (&out_name)[ZX_MAX_NAME_LEN]) const final {
-    return rust_bus_transaction_initiator_dispatcher_get_name(this, &out_name);
-  }
 
  protected:
   Lock<CriticalMutex>* get_lock() const final;

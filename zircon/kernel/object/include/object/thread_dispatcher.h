@@ -55,13 +55,8 @@ void rust_thread_dispatcher_state_init(void* state, const ThreadDispatcher* disp
                                        ProcessDispatcher* process);
 void rust_thread_dispatcher_state_destroy(void* state);
 Lock<CriticalMutex>* rust_thread_dispatcher_state_get_lock(const void* state);
-zx_koid_t rust_thread_dispatcher_get_related_koid(const ThreadDispatcher* thread);
 ProcessDispatcher* rust_thread_dispatcher_get_process(const ThreadDispatcher* thread);
 void rust_thread_dispatcher_assert_canary(const ThreadDispatcher* thread);
-zx_status_t rust_thread_dispatcher_set_name(const ThreadDispatcher* thread, const char* name,
-                                            size_t len);
-zx_status_t rust_thread_dispatcher_get_name(const ThreadDispatcher* thread,
-                                            char (*out_name)[ZX_MAX_NAME_LEN]);
 bool rust_thread_dispatcher_handle_single_shot_exception(
     ThreadDispatcher* thread, Exceptionate* exceptionate, zx_excp_type_t exception_type,
     const arch_exception_context_t* arch_context);
@@ -78,22 +73,6 @@ class ThreadDispatcher final : public Dispatcher, public fbl::Recyclable<ThreadD
   // Asserts that the Rust ThreadDispatcherState's canary is valid.
   void AssertCanary() const { rust_thread_dispatcher_assert_canary(this); }
 
-  // Dispatcher implementation.
-  zx_koid_t get_related_koid() const final {
-    AssertCanary();
-    return rust_thread_dispatcher_get_related_koid(this);
-  }
-
-  bool is_waitable() const final { return ZX_DEFAULT_THREAD_RIGHTS & ZX_RIGHT_WAIT; }
-
-  zx_status_t user_signal_self(uint32_t clear_mask, uint32_t set_mask) final {
-    return UserSignalSelfSolo(this, clear_mask, set_mask, 0);
-  }
-
-  zx_status_t user_signal_peer(uint32_t clear_mask, uint32_t set_mask) final {
-    return ZX_ERR_NOT_SUPPORTED;
-  }
-
   // Sets whether or not this is the initial thread in its process.
   // Should only be called by ProcessDispatcher upon adding the initialized thread.
   void set_is_initial_thread(bool is_initial_thread) { is_initial_thread_ = is_initial_thread; }
@@ -108,16 +87,6 @@ class ThreadDispatcher final : public Dispatcher, public fbl::Recyclable<ThreadD
   // Stores the register values userspace will start executing with. Only meaningful before the
   // thread has started, so this is not guarded.
   void set_user_entry(const EntryState& entry) { user_entry_ = entry; }
-
-  [[nodiscard]] zx_status_t set_name(const char* name, size_t len) final __NONNULL((2))
-      TA_EXCL(get_lock()) {
-    return rust_thread_dispatcher_set_name(this, name, len);
-  }
-
-  [[nodiscard]] zx_status_t get_name(char (&out_name)[ZX_MAX_NAME_LEN]) const final
-      TA_EXCL(get_lock()) {
-    return rust_thread_dispatcher_get_name(this, &out_name);
-  }
 
   // Sends a single-shot exception (which is sent to at most one handler, e.g.
   // ZX_EXCP_THREAD_STARTING) over |exceptionate| and blocks for a response.

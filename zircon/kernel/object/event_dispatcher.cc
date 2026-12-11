@@ -26,10 +26,6 @@ EventDispatcher::EventDispatcher(DispatcherKind kind) : Dispatcher(kind, 0u) {
 IMPLEMENT_DISPATCHER_RUST_STATE(EventDispatcher, rust_event_dispatcher_state_get_lock,
                                 rust_event_dispatcher_state_destroy)
 
-zx_status_t EventDispatcher::user_signal_self(uint32_t clear_mask, uint32_t set_mask) {
-  return UserSignalSelfSolo(this, clear_mask, set_mask, ZX_EVENT_SIGNALED);
-}
-
 MemoryStallEventDispatcher::MemoryStallEventDispatcher(uint32_t kind)
     : EventDispatcher(DispatcherKind::kMemoryStallEvent) {
   DISPATCHER_VERIFY_OFFSET(MemoryStallEventDispatcher, kMemoryStallEventDispatcherStateOffset);

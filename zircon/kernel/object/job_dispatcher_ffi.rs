@@ -7,8 +7,6 @@
 use super::job_dispatcher::{JobDispatcher, JobDispatcherState};
 use super::process_dispatcher::ProcessDispatcher;
 use fbl::RefPtr;
-use zx_status::Status;
-use zx_types::{zx_koid_t, zx_status_t};
 
 unsafe extern "C" {
     /// Allocates and constructs a `JobDispatcher`, returning a pointer exported with an acquired
@@ -58,48 +56,6 @@ pub unsafe extern "C" fn rust_job_dispatcher_state_init(
 pub unsafe extern "C" fn rust_job_dispatcher_leave_job_tree(job: &JobDispatcher) {
     // SAFETY: Guaranteed by the caller per this function's `# Safety` contract.
     unsafe { job.leave_job_tree() };
-}
-
-/// Returns the koid of the job's parent, or 0 for the root job.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_job_dispatcher_get_related_koid(job: &JobDispatcher) -> zx_koid_t {
-    job.get_related_koid()
-}
-
-/// Copies the job name into `out_name`.
-///
-/// # Safety
-///
-/// `out_name` must point to at least `ZX_MAX_NAME_LEN` writable bytes.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_job_dispatcher_get_name(
-    job: &JobDispatcher,
-    out_name: *mut core::ffi::c_char,
-) -> zx_status_t {
-    // SAFETY: The caller guarantees `out_name` points to `ZX_MAX_NAME_LEN` writable bytes. The
-    // C++ callers pass uninitialized stack buffers, so the bytes are zeroed before a
-    // `&mut [u8; ZX_MAX_NAME_LEN]` is formed over them.
-    let name_buf = unsafe {
-        out_name.write_bytes(0, zx_types::ZX_MAX_NAME_LEN);
-        &mut *out_name.cast::<[u8; zx_types::ZX_MAX_NAME_LEN]>()
-    };
-    Status::result_into_raw(job.get_name(name_buf))
-}
-
-/// Sets the job name.
-///
-/// # Safety
-///
-/// If `len > 0`, `name` must point to at least `len` readable bytes.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_job_dispatcher_set_name(
-    job: &JobDispatcher,
-    name: *const core::ffi::c_char,
-    len: usize,
-) -> zx_status_t {
-    // SAFETY: The caller guarantees `name` is readable for `len` bytes whenever `len > 0`.
-    let name = unsafe { zr::slice_from_raw_parts(name.cast(), len) };
-    Status::result_into_raw(job.set_name(name))
 }
 
 /// Removes `process` from `job`'s child process list.

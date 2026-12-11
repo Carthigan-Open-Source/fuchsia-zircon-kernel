@@ -85,7 +85,17 @@ crate::object::dispatcher::impl_dispatcher_facade_with_state!(
     object_constants::kMsiDispatcherStateOffset
 );
 
-impl crate::object::DispatcherImpl for MsiDispatcher {}
+impl MsiDispatcher {
+    pub(crate) const IS_WAITABLE: bool =
+        (zx_types::ZX_DEFAULT_MSI_RIGHTS & zx_types::ZX_RIGHT_WAIT) != 0;
+}
+
+impl crate::object::DispatcherImpl for MsiDispatcher {
+    #[inline]
+    fn is_waitable(&self) -> bool {
+        Self::IS_WAITABLE
+    }
+}
 
 impl MsiDispatcher {
     /// Creates a new MsiDispatcher wrapping an MsiAllocation and returns its handle and rights.

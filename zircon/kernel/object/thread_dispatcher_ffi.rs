@@ -4,12 +4,10 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-use core::ffi::c_char;
 use core::mem::MaybeUninit;
 
 use fbl::RefPtr;
-use zx_status::Status;
-use zx_types::{ZX_MAX_NAME_LEN, zx_excp_type_t, zx_koid_t, zx_status_t};
+use zx_types::{zx_excp_type_t, zx_status_t};
 
 use super::exceptionate::Exceptionate;
 use super::handle::KernelHandle;
@@ -142,12 +140,6 @@ pub unsafe extern "C" fn rust_thread_dispatcher_state_init(
     }
 }
 
-/// Returns the related process koid for this thread.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_thread_dispatcher_get_related_koid(thread: &ThreadDispatcher) -> zx_koid_t {
-    thread.get_related_koid()
-}
-
 /// Returns the parent process of this thread.
 #[unsafe(no_mangle)]
 pub extern "C" fn rust_thread_dispatcher_get_process(
@@ -187,29 +179,4 @@ pub unsafe extern "C" fn rust_thread_dispatcher_handle_single_shot_exception(
     // SAFETY: The caller upholds the `ThreadDispatcher::handle_single_shot_exception`
     // preconditions per this function's `# Safety` contract.
     unsafe { thread.handle_single_shot_exception(exceptionate, exception_type, arch_context) }
-}
-
-/// Sets the thread's name from C++.
-///
-/// # Safety
-///
-/// `name` must point to `len` initialized bytes whenever `len > 0`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_thread_dispatcher_set_name(
-    thread: &ThreadDispatcher,
-    name: *const c_char,
-    len: usize,
-) -> Result<(), Status> {
-    // SAFETY: Caller guarantees `name` points to `len` initialized bytes whenever `len > 0`.
-    let name_bytes = unsafe { zr::slice_from_raw_parts(name.cast(), len) };
-    thread.set_name(name_bytes)
-}
-
-/// Gets the thread's name for C++.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_thread_dispatcher_get_name(
-    thread: &ThreadDispatcher,
-    out_name: &mut [u8; ZX_MAX_NAME_LEN],
-) -> Result<(), Status> {
-    thread.get_name(out_name)
 }

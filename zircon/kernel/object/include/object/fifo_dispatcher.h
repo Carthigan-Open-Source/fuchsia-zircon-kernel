@@ -17,8 +17,6 @@
 
 class FifoDispatcher;
 
-DECLARE_PEERED_DISPATCHER_RUST_PROTOS(FifoDispatcher, rust_fifo_dispatcher)
-
 extern "C" {
 zx_status_t cpp_fifo_dispatcher_create(
     void* holder, uint32_t count, uint32_t elem_size, void* data,
@@ -29,8 +27,6 @@ class FifoDispatcher final : public Dispatcher, public fbl::Recyclable<FifoDispa
  public:
   FifoDispatcher(void* holder, uint32_t count, uint32_t elem_size, void* data);
   ~FifoDispatcher() final;
-
-  DECLARE_PEERED_DISPATCHER_RUST_METHODS(rust_fifo_dispatcher, true)
 
  protected:
   Lock<CriticalMutex>* get_lock() const final;

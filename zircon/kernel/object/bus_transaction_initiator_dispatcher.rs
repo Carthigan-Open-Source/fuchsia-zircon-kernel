@@ -87,7 +87,34 @@ crate::object::dispatcher::impl_dispatcher_facade_with_state!(
     object_constants::kBusTransactionInitiatorDispatcherStateOffset
 );
 
-impl crate::object::DispatcherImpl for BusTransactionInitiatorDispatcher {}
+impl BusTransactionInitiatorDispatcher {
+    pub(crate) const IS_WAITABLE: bool =
+        (zx_types::ZX_DEFAULT_BTI_RIGHTS & zx_types::ZX_RIGHT_WAIT) != 0;
+}
+
+impl crate::object::DispatcherImpl for BusTransactionInitiatorDispatcher {
+    #[inline]
+    fn is_waitable(&self) -> bool {
+        Self::IS_WAITABLE
+    }
+    #[inline]
+    fn on_zero_handles(&self) {
+        Self::on_zero_handles(self);
+    }
+
+    #[inline]
+    fn get_name(
+        &self,
+        out_name: &mut [u8; zx_types::ZX_MAX_NAME_LEN],
+    ) -> Result<(), zx_status::Status> {
+        Self::get_name(self, out_name)
+    }
+
+    #[inline]
+    fn set_name(&self, name: &[u8]) -> Result<(), zx_status::Status> {
+        Self::set_name(self, name)
+    }
+}
 
 impl BusTransactionInitiatorDispatcher {
     /// Creates a new BusTransactionInitiatorDispatcher and returns its kernel handle and rights.
@@ -208,6 +235,9 @@ impl BusTransactionInitiatorDispatcher {
     }
 
     /// Called when the handle count drops to zero.
+    // Not inlined: acquiring the BTI lock would otherwise inline into
+    // `Dispatcher::visit<OnZeroHandles>` on every last-handle close.
+    #[inline(never)]
     pub fn on_zero_handles(&self) {
         self.state().canary.assert();
         // Held across `on_dispatcher_zero_handles` under the same `dispatcher -> driver` lock
@@ -241,6 +271,9 @@ impl BusTransactionInitiatorDispatcher {
     }
 
     /// Gets the debug name of this BTI.
+    // Not inlined: returning the temporary name array takes a local stack buffer, which would
+    // otherwise give `Dispatcher::get_name` a SafeStack frame on every object type.
+    #[inline(never)]
     pub fn get_name(&self, out_name: &mut [u8; ZX_MAX_NAME_LEN]) -> Result<(), Status> {
         self.state().canary.assert();
         *out_name = self.bti().get_name().into_array();

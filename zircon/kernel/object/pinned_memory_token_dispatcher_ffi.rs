@@ -34,11 +34,3 @@ impl_dispatcher_state_init!(
     PinnedMemoryTokenDispatcherState,
     bti: &RefPtr<BusTransactionInitiatorDispatcher>,
 );
-
-/// Called when all handles to the dispatcher are closed.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_pinned_memory_token_dispatcher_on_zero_handles(
-    disp: &PinnedMemoryTokenDispatcher,
-) {
-    disp.on_zero_handles();
-}

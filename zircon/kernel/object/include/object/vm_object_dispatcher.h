@@ -36,11 +36,6 @@ Lock<CriticalMutex>* rust_vm_object_dispatcher_state_get_lock(const void* state)
 
 const fbl::RefPtr<VmObject>* rust_vm_object_dispatcher_get_vmo(const VmObjectDispatcher* disp);
 void rust_vm_object_dispatcher_on_zero_child(VmObjectDispatcher* disp);
-void rust_vm_object_dispatcher_on_zero_handles(VmObjectDispatcher* disp);
-zx_status_t rust_vm_object_dispatcher_get_name(const VmObjectDispatcher* disp,
-                                               char (*out_name)[ZX_MAX_NAME_LEN]);
-zx_status_t rust_vm_object_dispatcher_set_name(VmObjectDispatcher* disp, const char* name,
-                                               size_t len);
 }
 
 class VmObjectDispatcher final : public Dispatcher,
@@ -58,25 +53,6 @@ class VmObjectDispatcher final : public Dispatcher,
 
   // VmObjectChildObserver implementation.
   void OnZeroChild() final { rust_vm_object_dispatcher_on_zero_child(this); }
-
-  // Dispatcher implementation.
-  zx_koid_t get_related_koid() const final { return ZX_KOID_INVALID; }
-  bool is_waitable() const final { return true; }
-
-  zx_status_t user_signal_self(uint32_t clear_mask, uint32_t set_mask) final {
-    return UserSignalSelfSolo(this, clear_mask, set_mask, 0);
-  }
-  zx_status_t user_signal_peer(uint32_t clear_mask, uint32_t set_mask) final {
-    return ZX_ERR_NOT_SUPPORTED;
-  }
-
-  [[nodiscard]] zx_status_t get_name(char (&out_name)[ZX_MAX_NAME_LEN]) const final {
-    return rust_vm_object_dispatcher_get_name(this, &out_name);
-  }
-  [[nodiscard]] zx_status_t set_name(const char* name, size_t len) final {
-    return rust_vm_object_dispatcher_set_name(this, name, len);
-  }
-  void on_zero_handles() final { rust_vm_object_dispatcher_on_zero_handles(this); }
 
   const fbl::RefPtr<VmObject>& vmo() const { return *rust_vm_object_dispatcher_get_vmo(this); }
 

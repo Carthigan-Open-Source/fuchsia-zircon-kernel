@@ -763,7 +763,29 @@ crate::object::dispatcher::impl_dispatcher_facade_with_state!(
     object_constants::kClockDispatcherStateOffset
 );
 
-impl crate::object::DispatcherImpl for ClockDispatcher {}
+impl ClockDispatcher {
+    pub(crate) const IS_WAITABLE: bool =
+        (zx_types::ZX_DEFAULT_CLOCK_RIGHTS & zx_types::ZX_RIGHT_WAIT) != 0;
+}
+
+impl crate::object::DispatcherImpl for ClockDispatcher {
+    #[inline]
+    fn is_waitable(&self) -> bool {
+        Self::IS_WAITABLE
+    }
+    #[inline]
+    fn get_name(
+        &self,
+        out_name: &mut [u8; zx_types::ZX_MAX_NAME_LEN],
+    ) -> Result<(), zx_status::Status> {
+        Self::get_name(self, out_name)
+    }
+
+    #[inline]
+    fn set_name(&self, name: &[u8]) -> Result<(), zx_status::Status> {
+        Self::set_name(self, name)
+    }
+}
 
 impl ClockDispatcher {
     /// The size of the mapped region for mappable clocks.
@@ -900,6 +922,9 @@ impl ClockDispatcher {
     }
 
     /// Sets the name of the clock.
+    // Not inlined: ktrace metadata emission takes local stack state, which would otherwise give
+    // `Dispatcher::set_name` a SafeStack frame on every object type.
+    #[inline(never)]
     pub fn set_name(&self, name: &[u8]) -> Result<(), Status> {
         self.state().canary.assert();
         crate::ktrace::kernel_object!("kernel:meta", self.get_koid(), ZX_OBJ_TYPE_CLOCK, name);

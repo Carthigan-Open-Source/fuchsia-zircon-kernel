@@ -130,7 +130,17 @@ crate::object::dispatcher::impl_dispatcher_facade_with_state!(
     object_constants::kStreamDispatcherStateOffset
 );
 
-impl crate::object::DispatcherImpl for StreamDispatcher {}
+impl StreamDispatcher {
+    pub(crate) const IS_WAITABLE: bool =
+        (zx_types::ZX_DEFAULT_STREAM_RIGHTS & zx_types::ZX_RIGHT_WAIT) != 0;
+}
+
+impl crate::object::DispatcherImpl for StreamDispatcher {
+    #[inline]
+    fn is_waitable(&self) -> bool {
+        Self::IS_WAITABLE
+    }
+}
 
 impl StreamDispatcher {
     /// Parses and validates syscall flag options for stream creation.

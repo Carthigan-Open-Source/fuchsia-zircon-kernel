@@ -321,7 +321,27 @@ crate::object::dispatcher::impl_dispatcher_facade_with_state!(
     kResourceDispatcherStateOffset
 );
 
-impl crate::object::DispatcherImpl for ResourceDispatcher {}
+impl ResourceDispatcher {
+    // Resources are not waitable, so the default `user_signal_self` fails with
+    // `Status::NOT_SUPPORTED` whatever the masks are.
+    pub(crate) const IS_WAITABLE: bool =
+        (zx_types::ZX_DEFAULT_RESOURCE_RIGHTS & zx_types::ZX_RIGHT_WAIT) != 0;
+}
+
+impl crate::object::DispatcherImpl for ResourceDispatcher {
+    #[inline]
+    fn is_waitable(&self) -> bool {
+        Self::IS_WAITABLE
+    }
+    #[inline]
+    fn get_name(
+        &self,
+        out_name: &mut [u8; zx_types::ZX_MAX_NAME_LEN],
+    ) -> Result<(), zx_status::Status> {
+        Self::get_name(self, out_name);
+        Ok(())
+    }
+}
 
 impl DoublyLinkedListContainable<ResourceDispatcher> for ResourceDispatcher {
     fn get_node(&self) -> &DoublyLinkedListNode<ResourceDispatcher> {

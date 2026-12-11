@@ -43,11 +43,6 @@ void rust_process_dispatcher_state_init(void* state, const ProcessDispatcher* di
                                         const char* name_ptr, size_t name_len, uint32_t flags);
 void rust_process_dispatcher_state_destroy(void* state);
 Lock<CriticalMutex>* rust_process_dispatcher_state_get_lock(const void* state);
-void rust_process_dispatcher_on_zero_handles(ProcessDispatcher* process);
-zx_koid_t rust_process_dispatcher_get_related_koid(const ProcessDispatcher* process);
-zx_status_t rust_process_dispatcher_get_name(const ProcessDispatcher* process, char* out_name);
-zx_status_t rust_process_dispatcher_set_name(ProcessDispatcher* process, const char* name,
-                                             size_t len);
 JobDispatcher* rust_process_dispatcher_job(const ProcessDispatcher* process);
 Exceptionate* rust_process_dispatcher_debug_exceptionate(ProcessDispatcher* process);
 ShareableProcessState* rust_process_dispatcher_shareable_state(const ProcessDispatcher* process);
@@ -61,22 +56,6 @@ void rust_process_dispatcher_on_process_start_for_job_debugger(
 // the C++ callers that remain.
 class ProcessDispatcher final : public Dispatcher, public fbl::Recyclable<ProcessDispatcher> {
  public:
-  // Dispatcher implementation
-  void on_zero_handles() final { rust_process_dispatcher_on_zero_handles(this); }
-  zx_koid_t get_related_koid() const final {
-    return rust_process_dispatcher_get_related_koid(this);
-  }
-
-  bool is_waitable() const final { return true; }
-
-  zx_status_t user_signal_self(uint32_t clear_mask, uint32_t set_mask) final {
-    return UserSignalSelfSolo(this, clear_mask, set_mask, 0);
-  }
-
-  zx_status_t user_signal_peer(uint32_t clear_mask, uint32_t set_mask) final {
-    return ZX_ERR_NOT_SUPPORTED;
-  }
-
   ~ProcessDispatcher() final;
 
   // Accessors.
@@ -84,13 +63,6 @@ class ProcessDispatcher final : public Dispatcher, public fbl::Recyclable<Proces
   const HandleTable& handle_table() const { return shareable_state()->handle_table(); }
 
   fbl::RefPtr<JobDispatcher> job() const;
-
-  [[nodiscard]] zx_status_t get_name(char (&out_name)[ZX_MAX_NAME_LEN]) const final {
-    return rust_process_dispatcher_get_name(this, out_name);
-  }
-  [[nodiscard]] zx_status_t set_name(const char* name, size_t len) final {
-    return rust_process_dispatcher_set_name(this, name, len);
-  }
 
   Exceptionate* debug_exceptionate() { return rust_process_dispatcher_debug_exceptionate(this); }
 

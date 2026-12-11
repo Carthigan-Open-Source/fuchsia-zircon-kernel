@@ -18,7 +18,3 @@ BusTransactionInitiatorDispatcher::BusTransactionInitiatorDispatcher(const void*
 IMPLEMENT_DISPATCHER_RUST_STATE(BusTransactionInitiatorDispatcher,
                                 rust_bus_transaction_initiator_dispatcher_state_get_lock,
                                 rust_bus_transaction_initiator_dispatcher_state_destroy)
-
-void BusTransactionInitiatorDispatcher::on_zero_handles() {
-  rust_bus_transaction_initiator_dispatcher_on_zero_handles(this);
-}

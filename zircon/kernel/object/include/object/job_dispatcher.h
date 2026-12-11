@@ -11,7 +11,6 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <zircon/assert.h>
-#include <zircon/rights.h>
 #include <zircon/types.h>
 
 #include <fbl/ref_ptr.h>
@@ -43,9 +42,6 @@ void rust_job_dispatcher_state_init(void* state, JobDispatcher* parent);
 void rust_job_dispatcher_state_destroy(void* state);
 Lock<CriticalMutex>* rust_job_dispatcher_state_get_lock(const void* state);
 void rust_job_dispatcher_leave_job_tree(JobDispatcher* job);
-zx_koid_t rust_job_dispatcher_get_related_koid(const JobDispatcher* job);
-zx_status_t rust_job_dispatcher_get_name(const JobDispatcher* job, char* out_name);
-zx_status_t rust_job_dispatcher_set_name(JobDispatcher* job, const char* name, size_t len);
 void rust_job_dispatcher_remove_child_process(JobDispatcher* job, ProcessDispatcher* process);
 }  // extern "C"
 
@@ -55,27 +51,6 @@ void rust_job_dispatcher_remove_child_process(JobDispatcher* job, ProcessDispatc
 class JobDispatcher final : public Dispatcher, public fbl::Recyclable<JobDispatcher> {
  public:
   ~JobDispatcher() final;
-
-  // Dispatcher implementation.
-  zx_koid_t get_related_koid() const final { return rust_job_dispatcher_get_related_koid(this); }
-
-  bool is_waitable() const final { return (ZX_DEFAULT_JOB_RIGHTS & ZX_RIGHT_WAIT) != 0; }
-
-  zx_status_t user_signal_self(uint32_t clear_mask, uint32_t set_mask) final {
-    return UserSignalSelfSolo(this, clear_mask, set_mask, 0);
-  }
-
-  zx_status_t user_signal_peer(uint32_t clear_mask, uint32_t set_mask) final {
-    return ZX_ERR_NOT_SUPPORTED;
-  }
-
-  // Job methods.
-  [[nodiscard]] zx_status_t get_name(char (&out_name)[ZX_MAX_NAME_LEN]) const final {
-    return rust_job_dispatcher_get_name(this, out_name);
-  }
-  [[nodiscard]] zx_status_t set_name(const char* name, size_t len) final {
-    return rust_job_dispatcher_set_name(this, name, len);
-  }
 
   void RemoveChildProcess(ProcessDispatcher* process) {
     DEBUG_ASSERT(process);

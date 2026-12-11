@@ -33,16 +33,6 @@ class VcpuDispatcher final : public Dispatcher, public fbl::Recyclable<VcpuDispa
  public:
   ~VcpuDispatcher() final;
 
-  zx_koid_t get_related_koid() const final { return ZX_KOID_INVALID; }
-  bool is_waitable() const final { return true; }
-
-  zx_status_t user_signal_self(uint32_t clear_mask, uint32_t set_mask) final {
-    return UserSignalSelfSolo(this, clear_mask, set_mask, 0);
-  }
-  zx_status_t user_signal_peer(uint32_t clear_mask, uint32_t set_mask) final {
-    return ZX_ERR_NOT_SUPPORTED;
-  }
-
  protected:
   Lock<CriticalMutex>* get_lock() const final;
 

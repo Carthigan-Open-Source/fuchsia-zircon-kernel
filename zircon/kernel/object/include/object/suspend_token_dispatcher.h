@@ -8,7 +8,6 @@
 #define ZIRCON_KERNEL_OBJECT_INCLUDE_OBJECT_SUSPEND_TOKEN_DISPATCHER_H_
 
 #include <lib/object-constants.h>
-#include <zircon/rights.h>
 #include <zircon/types.h>
 
 #include <kernel/ffi.h>
@@ -22,23 +21,12 @@ zx_status_t cpp_suspend_token_dispatcher_create(
 void rust_suspend_token_dispatcher_state_init(void* state, void* disp);
 void rust_suspend_token_dispatcher_state_destroy(void* state);
 Lock<CriticalMutex>* rust_suspend_token_dispatcher_state_get_lock(const void* state);
-void rust_suspend_token_dispatcher_on_zero_handles(const SuspendTokenDispatcher* disp);
 }
 
 class SuspendTokenDispatcher final : public Dispatcher,
                                      public fbl::Recyclable<SuspendTokenDispatcher> {
  public:
   ~SuspendTokenDispatcher() final;
-
-  zx_koid_t get_related_koid() const final { return ZX_KOID_INVALID; }
-  bool is_waitable() const final { return ZX_DEFAULT_SUSPEND_TOKEN_RIGHTS & ZX_RIGHT_WAIT; }
-
-  void on_zero_handles() final;
-
-  zx_status_t user_signal_self(uint32_t clear_mask, uint32_t set_mask) final;
-  zx_status_t user_signal_peer(uint32_t clear_mask, uint32_t set_mask) final {
-    return ZX_ERR_NOT_SUPPORTED;
-  }
 
  protected:
   Lock<CriticalMutex>* get_lock() const final;

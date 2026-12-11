@@ -38,11 +38,3 @@ pub unsafe extern "C" fn rust_timer_dispatcher_state_init(
         );
     }
 }
-
-/// # Safety
-///
-/// `disp` must be a valid reference to an initialized `TimerDispatcher`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_timer_dispatcher_on_zero_handles(disp: &TimerDispatcher) {
-    disp.on_zero_handles();
-}
