@@ -120,7 +120,7 @@ mod tests {
     use unittest::{
         expect_eq, expect_err, expect_ne, expect_ok, expect_true, unwrap_ok, unwrap_some,
     };
-    use zx_types::{ZX_MAX_NAME_LEN, ZX_RIGHT_READ, ZX_RIGHT_WRITE};
+    use zx_types::{ZX_RIGHT_READ, ZX_RIGHT_WRITE};
 
     /// Tests initializing, writing, publishing, and dropping a `KernelMappedVmo`.
     #[test]
@@ -158,9 +158,7 @@ mod tests {
         expect_ne!(handle.rights() & ZX_RIGHT_READ, 0);
         expect_eq!(handle.rights() & ZX_RIGHT_WRITE, 0);
 
-        let mut name_buf = [0u8; ZX_MAX_NAME_LEN];
-        vmo.get_name(&mut name_buf);
-        expect_true!(name_buf.starts_with(b"test-published-vmo\0"));
+        expect_true!(vmo.get_name().as_bytes() == b"test-published-vmo");
 
         // ...until the `KernelMappedVmo` is dropped, which unmaps and unpins it.
         drop(mapped);

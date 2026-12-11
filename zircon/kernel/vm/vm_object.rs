@@ -1504,9 +1504,7 @@ pub struct VmObject {
     children_list_len: KCell<u32, VmObjectChildListLockClass>,
     /// The user-friendly VMO name (null-terminated, zero-padded). For debug purposes only; there
     /// is no mechanism to get access to a VMO via this name.
-    // Safety invariant: Always NUL-terminated and zero-padded (`name[ZX_MAX_NAME_LEN - 1] == 0`,
-    // and every byte after the first `0` is `0`).
-    name: KCell<[u8; ZX_MAX_NAME_LEN], VmObjectLockClass>,
+    name: KCell<NameArray<ZX_MAX_NAME_LEN>, VmObjectLockClass>,
     /// This member, if not null, is used to signal the user-facing dispatcher.
     // Safety invariant: Either null or a valid pointer to a live `VmObjectChildObserver` safe for
     // `OnZeroChild()` invocations while `CHILD_OBSERVER_LOCK` is held until cleared via
@@ -1901,7 +1899,7 @@ impl VmObject {
             user_id: RelaxedAtomicU64::new(0),
             mapping_list_len: KCell::new(0),
             children_list_len: KCell::new(0),
-            name: KCell::new([0; ZX_MAX_NAME_LEN]),
+            name: KCell::new(NameArray::EMPTY),
             child_observer: KCell::new(core::ptr::null_mut()),
             delete_node: DeferredDeleteNode::new(),
             global_list_node: {
@@ -2102,7 +2100,7 @@ impl VmObject {
         self.assert_canary();
         ksync::lock!(let mut guard = self.lock());
         // SAFETY: `guard` holds `self`'s own object lock guarding `self.name`.
-        *unsafe { self.name.get_mut(guard.as_mut().token_mut()) } = *name.as_array();
+        *unsafe { self.name.get_mut(guard.as_mut().token_mut()) } = *name;
         Ok(())
     }
 
@@ -2114,49 +2112,39 @@ impl VmObject {
         self.set_name(&NameArray::from_bytes(name))
     }
 
-    /// Copies `self`'s stored NUL-terminated, zero-padded name into `out_name` (which may be
-    /// uninitialized on entry), initializing every byte of `out_name` and leaving at least one
-    /// trailing NUL byte when `out_name` is non-empty.
-    ///
-    /// # Safety
-    ///
-    /// `token` must witness ownership of `self`'s own object lock (not another VMO's).
+    /// Returns a null-terminated name, or the empty string if `set_name` has not been called.
     #[inline]
-    unsafe fn copy_stored_name_locked(
-        &self,
-        out_name: &mut [MaybeUninit<u8>],
-        token: &LockToken<'_, VmObjectLockClass>,
-    ) {
-        if out_name.is_empty() {
-            core::hint::cold_path();
-            return;
-        }
-        // SAFETY: Per `# Safety`, `token` witnesses ownership of `self`'s own object lock guarding
-        // `self.name`.
-        let stored = unsafe { self.name.get(token) };
-        // `self.name` is always NUL-terminated and zero-padded to `ZX_MAX_NAME_LEN` bytes, so
-        // copying `min(out_name.len() - 1, ZX_MAX_NAME_LEN - 1)` bytes directly and zeroing the
-        // remaining tail initializes every byte and guarantees trailing NUL termination without a
-        // NUL scan or full-buffer double write.
-        let copy_len = (out_name.len() - 1).min(ZX_MAX_NAME_LEN - 1);
-        out_name[..copy_len].write_copy_of_slice(&stored[..copy_len]);
-        out_name[copy_len..].fill(MaybeUninit::new(0));
+    pub fn get_name(&self) -> NameArray<ZX_MAX_NAME_LEN> {
+        let mut out = MaybeUninit::uninit();
+        *self.get_name_into(&mut out)
     }
 
-    /// Returns a null-terminated name, or the empty string if `set_name` has not been called.
-    pub fn get_name(&self, out_name: &mut [u8]) {
+    /// Writes a null-terminated name into `out_name` and returns it as initialized.
+    ///
+    /// Unlike `get_name`, this writes the name once, directly into the caller's slot, which the
+    /// C++ FFI getters and the dispatchers' `get_name_into` use to avoid a 32-byte stack
+    /// temporary and an extra copy.
+    #[inline(never)]
+    pub fn get_name_into<'a>(
+        &self,
+        out_name: &'a mut MaybeUninit<NameArray<ZX_MAX_NAME_LEN>>,
+    ) -> &'a NameArray<ZX_MAX_NAME_LEN> {
         self.assert_canary();
         ksync::lock!(let guard = self.lock());
-        // SAFETY: `out_name` is valid for reads and writes of `out_name.len()` bytes with
-        // exclusive access, `MaybeUninit<u8>` has the same layout as `u8`, and
-        // `copy_stored_name_locked` initializes every byte and never writes uninitialized values.
-        let uninit = unsafe {
-            core::slice::from_raw_parts_mut(out_name.as_mut_ptr().cast(), out_name.len())
-        };
-        // SAFETY: `guard` holds `self`'s own object lock.
-        unsafe {
-            self.copy_stored_name_locked(uninit, guard.token());
-        }
+        // SAFETY: `guard` holds `self`'s own object lock guarding `self.name`.
+        out_name.write(*unsafe { self.name.get(guard.token()) })
+    }
+
+    /// Writes a null-terminated name directly into `out_name`.
+    ///
+    /// For callers that already own a destination `[u8; ZX_MAX_NAME_LEN]`, this avoids a 32-byte
+    /// temporary and an extra copy.
+    #[inline(never)]
+    pub fn get_name_into_bytes(&self, out_name: &mut [u8; ZX_MAX_NAME_LEN]) {
+        self.assert_canary();
+        ksync::lock!(let guard = self.lock());
+        // SAFETY: `guard` holds `self`'s own object lock guarding `self.name`.
+        *out_name = *unsafe { self.name.get(guard.token()) }.as_array();
     }
 
     /// Returns a null-terminated name while holding `self`'s object lock.
@@ -2165,22 +2153,14 @@ impl VmObject {
     ///
     /// `token` must witness ownership of `self`'s own object lock (not another VMO's).
     #[inline]
-    pub unsafe fn get_name_locked(
-        &self,
-        out_name: &mut [u8],
-        token: &LockToken<'_, VmObjectLockClass>,
-    ) {
+    pub(super) unsafe fn get_name_locked<'a>(
+        &'a self,
+        token: &'a LockToken<'_, VmObjectLockClass>,
+    ) -> &'a NameArray<ZX_MAX_NAME_LEN> {
         self.assert_canary();
-        // SAFETY: `out_name` is valid for reads and writes of `out_name.len()` bytes with
-        // exclusive access, `MaybeUninit<u8>` has the same layout as `u8`, and
-        // `copy_stored_name_locked` initializes every byte and never writes uninitialized values.
-        let uninit = unsafe {
-            core::slice::from_raw_parts_mut(out_name.as_mut_ptr().cast(), out_name.len())
-        };
-        // SAFETY: Per `# Safety`, `token` witnesses ownership of `self`'s own object lock.
-        unsafe {
-            self.copy_stored_name_locked(uninit, token);
-        }
+        // SAFETY: Per `# Safety`, `token` witnesses ownership of `self`'s own object lock guarding
+        // `self.name`.
+        unsafe { self.name.get(token) }
     }
 
     /// Returns a reference to the initialized singleton `VmObject::ChildObserverLock` mutex.
@@ -3839,55 +3819,34 @@ extern "C" fn rust_vm_object_is_child_observer_valid(vmo: &VmObject) -> bool {
     vmo.is_child_observer_valid()
 }
 
-/// Copies `vmo`'s null-terminated name into `out_name[..len]` (`VmObject::get_name`), initializing
-/// all `len` bytes of `out_name` on return.
+/// Copies `vmo`'s null-terminated name into `out_name` (`VmObject::get_name_into`).
 ///
-/// # Safety
+/// # Safety-usable invariant
 ///
-/// If `len > 0`, `out_name` must be non-null and point to a single live allocation valid for reads
-/// and writes of at least `len` bytes (`len <= isize::MAX as usize`) with no concurrent accesses
-/// for the duration of the call.
-///
-/// # Safety-usable postcondition
-///
-/// Upon return, all `len` bytes of `out_name[..len]` are initialized (with `out_name[len - 1] == 0`
-/// whenever `len > 0`).
+/// Upon return, `out_name` is initialized.
 // SAFETY: Symbol name is globally unique and matches the `extern "C"` declaration in
 // `zircon/kernel/vm/vm_object.cc`.
 #[unsafe(no_mangle)]
 #[expect(unused_attributes, reason = "emit LLVM inlinehint for cross-language ThinLTO")]
 #[inline]
-unsafe extern "C" fn rust_vm_object_get_name(
+extern "C" fn rust_vm_object_get_name(
     vmo: &VmObject,
-    out_name: *mut MaybeUninit<u8>,
-    len: usize,
+    out_name: &mut MaybeUninit<NameArray<ZX_MAX_NAME_LEN>>,
 ) {
-    vmo.assert_canary();
-    // SAFETY: Per `# Safety`, either `len == 0` or `out_name` points to a single live allocation
-    // valid for reads and writes of `len <= isize::MAX` bytes with exclusive access.
-    let buf = unsafe { zr::slice_from_raw_parts_mut(out_name, len) };
-    ksync::lock!(let guard = vmo.lock());
-    // SAFETY: `guard` holds `vmo`'s own object lock.
-    unsafe {
-        vmo.copy_stored_name_locked(buf, guard.token());
-    }
+    let _ = vmo.get_name_into(out_name);
 }
 
-/// Copies `vmo`'s null-terminated name into `out_name[..len]` while `vmo`'s object lock is held
-/// (`VmObject::get_name_locked`), initializing all `len` bytes of `out_name` on return.
+/// Copies `vmo`'s null-terminated name into `out_name` while `vmo`'s object lock is held
+/// (`VmObject::get_name_locked`).
 ///
 /// # Safety
 ///
-/// - The calling thread must hold `vmo`'s own object lock (`vmo.lock_ref()`) with no active Rust
-///   `&mut` borrow of `vmo.name`.
-/// - If `len > 0`, `out_name` must be non-null and point to a single live allocation valid for
-///   reads and writes of at least `len` bytes (`len <= isize::MAX as usize`) with no concurrent
-///   accesses for the duration of the call.
+/// The calling thread must hold `vmo`'s own object lock (`vmo.lock_ref()`) with no active Rust
+/// `&mut` borrow of `vmo.name`.
 ///
-/// # Safety-usable postcondition
+/// # Safety-usable invariant
 ///
-/// Upon return, all `len` bytes of `out_name[..len]` are initialized (with `out_name[len - 1] == 0`
-/// whenever `len > 0`).
+/// Upon return, `out_name` is initialized.
 // SAFETY: Symbol name is globally unique and matches the `extern "C"` declaration in
 // `zircon/kernel/vm/vm_object.cc`.
 #[unsafe(no_mangle)]
@@ -3895,20 +3854,14 @@ unsafe extern "C" fn rust_vm_object_get_name(
 #[inline]
 unsafe extern "C" fn rust_vm_object_get_name_locked(
     vmo: &VmObject,
-    out_name: *mut MaybeUninit<u8>,
-    len: usize,
+    out_name: &mut MaybeUninit<NameArray<ZX_MAX_NAME_LEN>>,
 ) {
-    vmo.assert_canary();
-    // SAFETY: Per `# Safety`, either `len == 0` or `out_name` points to a single live allocation
-    // valid for reads and writes of `len <= isize::MAX` bytes with exclusive access.
-    let buf = unsafe { zr::slice_from_raw_parts_mut(out_name, len) };
     // SAFETY: Per `# Safety`, the calling thread holds `vmo`'s own object lock with no active
-    // `&mut` borrow of `vmo.name`.
+    // `&mut` borrow of `vmo.name`, and `token` is a local whose borrows do not outlive this
+    // synchronous call (while the lock remains held).
     let token = unsafe { LockToken::<VmObjectLockClass>::new() };
     // SAFETY: `token` witnesses `vmo`'s own object lock.
-    unsafe {
-        vmo.copy_stored_name_locked(buf, &token);
-    }
+    out_name.write(*unsafe { vmo.get_name_locked(&token) });
 }
 
 /// Copies `src`'s name into `dst` while `src`'s object lock is held and `dst`'s name is
@@ -4289,10 +4242,7 @@ mod tests {
         expect_true!(
             unwrap_ok!(slice.lookup_contiguous(0, PAGE_SIZE)) == PAddr(base.0 + PAGE_SIZE_USIZE)
         );
-        let mut name_buf = [0u8; ZX_MAX_NAME_LEN];
-        slice.get_name(&mut name_buf);
-        expect_true!(&name_buf[..11] == b"phys-parent");
-        expect_eq!(name_buf[11], 0);
+        expect_true!(slice.get_name().as_bytes() == b"phys-parent");
 
         // Neither parent (has child) nor slice (has parent) may change cache policy.
         // SAFETY: Neither VMO is ever mapped; per `set_mapping_cache_policy`'s contract both calls
@@ -4313,9 +4263,7 @@ mod tests {
         expect_eq!(empty_slice.size(), 0);
         expect_eq!(empty_slice.child_type(), ChildType::kSlice);
         expect_eq!(parent.vmo().num_children(), 2);
-        let mut empty_name = [0xffu8; ZX_MAX_NAME_LEN];
-        empty_slice.get_name(&mut empty_name);
-        expect_eq!(empty_name[0], 0);
+        expect_true!(empty_slice.get_name() == NameArray::EMPTY);
 
         drop(empty_slice);
         drop(slice);
@@ -4395,8 +4343,7 @@ mod tests {
         expect_true!(from_ref_phys.as_physical().is_some());
         expect_eq!(from_ref_phys.size(), PAGE_SIZE);
         expect_true!(unwrap_ok!(from_ref_phys.lookup_contiguous(0, PAGE_SIZE)) == pa);
-        let mut name_buf = [0u8; 8];
-        from_ref_phys.get_name(&mut name_buf);
+        let _ = from_ref_phys.get_name();
         expect_true!(VmObject::downcast_paged(from_ref_phys).is_none());
     }
 
@@ -4871,81 +4818,38 @@ mod tests {
             PAGE_SIZE,
         )));
 
-        // Default name is empty and zero-fills output buffers.
-        let mut buf = [0xaa_u8; ZX_MAX_NAME_LEN];
-        vmo.get_name(&mut buf);
-        expect_true!(buf.iter().all(|&b| b == 0));
+        // Default name is empty.
+        expect_true!(vmo.get_name() == NameArray::EMPTY);
 
-        // Zero-length output slice is a no-op.
-        vmo.get_name(&mut []);
-
-        // Set and retrieve a normal name, including truncated output buffers (`len == 1` and
-        // short).
+        // Set and retrieve a normal name.
         expect_ok!(vmo.set_name_from_bytes(b"hello-vmo"));
-        buf.fill(0xff);
-        vmo.get_name(&mut buf);
-        expect_true!(&buf[..9] == b"hello-vmo");
-        expect_true!(buf[9..].iter().all(|&b| b == 0));
-
-        let mut tiny = [0xff_u8; 1];
-        vmo.get_name(&mut tiny);
-        expect_eq!(tiny[0], 0);
-
-        let mut short = [0xff_u8; 6];
-        vmo.get_name(&mut short);
-        expect_true!(&short[..5] == b"hello");
-        expect_eq!(short[5], 0);
+        expect_true!(vmo.get_name() == NameArray::from_bytes(b"hello-vmo"));
 
         // Embedded NUL terminates the input.
         expect_ok!(vmo.set_name_from_bytes(b"ab\0cd"));
-        buf.fill(0xff);
-        vmo.get_name(&mut buf);
-        expect_true!(&buf[..2] == b"ab");
-        expect_true!(buf[2..].iter().all(|&b| b == 0));
+        expect_true!(vmo.get_name() == NameArray::from_bytes(b"ab"));
 
         // Input longer than `ZX_MAX_NAME_LEN - 1` is truncated and NUL-terminated.
         let long_name = [b'x'; ZX_MAX_NAME_LEN + 8];
         expect_ok!(vmo.set_name_from_bytes(&long_name));
-        buf.fill(0xff);
-        vmo.get_name(&mut buf);
-        expect_true!(buf[..ZX_MAX_NAME_LEN - 1].iter().all(|&b| b == b'x'));
-        expect_eq!(buf[ZX_MAX_NAME_LEN - 1], 0);
+        expect_true!(vmo.get_name() == NameArray::from_bytes(&long_name));
 
-        // Exercise C++ FFI name getters with uninitialized output buffers (including output sizes
-        // smaller and larger than `ZX_MAX_NAME_LEN`).
+        // Exercise C++ FFI name getters with uninitialized output buffers.
         expect_ok!(vmo.set_name_from_bytes(b"ffi"));
 
-        let mut raw_out = [MaybeUninit::<u8>::uninit(); ZX_MAX_NAME_LEN];
-        // SAFETY: `raw_out` is a stack buffer valid for reads and writes of `ZX_MAX_NAME_LEN`
-        // bytes.
-        unsafe { rust_vm_object_get_name(&vmo, raw_out.as_mut_ptr(), raw_out.len()) };
-        // SAFETY: By `rust_vm_object_get_name`'s postcondition, all `ZX_MAX_NAME_LEN` bytes are
-        // initialized.
-        let initialized = unsafe { raw_out.assume_init_ref() };
-        expect_true!(&initialized[..3] == b"ffi");
-        expect_true!(initialized[3..].iter().all(|&b| b == 0));
-
-        let mut wide_out = [MaybeUninit::<u8>::uninit(); ZX_MAX_NAME_LEN + 8];
-        // SAFETY: `wide_out` is valid for reads and writes of `ZX_MAX_NAME_LEN + 8` bytes.
-        unsafe { rust_vm_object_get_name(&vmo, wide_out.as_mut_ptr(), wide_out.len()) };
-        // SAFETY: By `rust_vm_object_get_name`'s postcondition, all bytes are initialized.
-        let wide_bytes = unsafe { wide_out.assume_init_ref() };
-        expect_true!(&wide_bytes[..3] == b"ffi");
-        expect_true!(wide_bytes[3..].iter().all(|&b| b == 0));
+        let mut raw_out = MaybeUninit::<NameArray<ZX_MAX_NAME_LEN>>::uninit();
+        rust_vm_object_get_name(&vmo, &mut raw_out);
+        // SAFETY: `rust_vm_object_get_name` initialized `raw_out`.
+        expect_true!(unsafe { raw_out.assume_init_ref() }.as_bytes() == b"ffi");
 
         {
             ksync::lock!(let guard = vmo.lock());
-            let mut locked_out = [MaybeUninit::<u8>::uninit(); 8];
+            let mut locked_out = MaybeUninit::<NameArray<ZX_MAX_NAME_LEN>>::uninit();
             // SAFETY: `guard` holds `vmo`'s own object lock with no active `&mut` borrow of
-            // `vmo.name`, and `locked_out` is valid for reads and writes.
-            unsafe {
-                rust_vm_object_get_name_locked(&vmo, locked_out.as_mut_ptr(), locked_out.len());
-            }
-            // SAFETY: By `rust_vm_object_get_name_locked`'s postcondition, all 8 bytes are
-            // initialized.
-            let locked_bytes = unsafe { locked_out.assume_init_ref() };
-            expect_true!(&locked_bytes[..3] == b"ffi");
-            expect_true!(locked_bytes[3..].iter().all(|&b| b == 0));
+            // `vmo.name`.
+            unsafe { rust_vm_object_get_name_locked(&vmo, &mut locked_out) };
+            // SAFETY: `rust_vm_object_get_name_locked` initialized `locked_out`.
+            expect_true!(unsafe { locked_out.assume_init_ref() }.as_bytes() == b"ffi");
             let _ = guard;
         }
 
@@ -4969,10 +4873,7 @@ mod tests {
             }
             let _ = dst_guard;
         }
-        buf.fill(0xff);
-        dst.get_name(&mut buf);
-        expect_true!(&buf[..3] == b"ffi");
-        expect_true!(buf[3..].iter().all(|&b| b == 0));
+        expect_true!(dst.get_name() == NameArray::from_bytes(b"ffi"));
     }
 
     /// Tests `num_mappings`, `is_mapped_by_user`, `share_count`, and `get_maximal_mapped_range`.

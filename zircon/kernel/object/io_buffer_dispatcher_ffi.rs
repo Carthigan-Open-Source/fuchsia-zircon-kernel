@@ -9,8 +9,9 @@ use crate::object::io_buffer_dispatcher::{IoBufferDispatcher, IoBufferDispatcher
 use crate::vm::vm_object::VmObjectChildObserver;
 use core::ffi::c_char;
 use core::mem::MaybeUninit;
+use fbl::NameArray;
 use zx_status::Status;
-use zx_types::{ZX_MAX_NAME_LEN, zx_status_t};
+use zx_types::{ZX_MAX_NAME_LEN, ZX_OK, zx_status_t};
 
 unsafe extern "C" {
     pub(super) fn cpp_io_buffer_dispatcher_create(
@@ -37,13 +38,22 @@ pub unsafe extern "C" fn rust_io_buffer_dispatcher_on_zero_child(disp: &IoBuffer
     disp.on_zero_child();
 }
 
+/// Gets the name of `disp` from C++.
+///
+/// # Safety-usable invariant
+///
+/// Upon return, `out_name` is initialized.
+// SAFETY: Symbol name is globally unique and matches the `extern "C"` declaration in
+// `zircon/kernel/object/include/object/io_buffer_dispatcher.h`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_io_buffer_dispatcher_get_name(
+#[expect(unused_attributes, reason = "emit LLVM inlinehint for cross-language ThinLTO")]
+#[inline]
+extern "C" fn rust_io_buffer_dispatcher_get_name(
     disp: &IoBufferDispatcher,
-    out_name: *mut [u8; ZX_MAX_NAME_LEN],
+    out_name: &mut MaybeUninit<NameArray<ZX_MAX_NAME_LEN>>,
 ) -> zx_status_t {
-    let out = unsafe { &mut *out_name };
-    Status::result_into_raw(disp.get_name(out))
+    let _ = disp.get_name_into(out_name);
+    ZX_OK
 }
 
 #[unsafe(no_mangle)]

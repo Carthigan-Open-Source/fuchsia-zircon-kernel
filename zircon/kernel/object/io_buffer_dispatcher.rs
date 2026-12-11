@@ -990,14 +990,24 @@ impl IoBufferDispatcher {
         self.state().canary.assert();
     }
 
-    /// Gets the name of the underlying VMO in the first region.
-    pub fn get_name(&self, out_name: &mut [u8; ZX_MAX_NAME_LEN]) -> Result<(), Status> {
+    /// Returns the name of the first region's VMO.
+    #[inline]
+    pub fn get_name(&self) -> NameArray<ZX_MAX_NAME_LEN> {
+        let mut out = MaybeUninit::uninit();
+        *self.get_name_into(&mut out)
+    }
+
+    /// Writes the name of the first region's VMO into `out_name` and returns it as initialized.
+    #[inline]
+    pub(super) fn get_name_into<'a>(
+        &self,
+        out_name: &'a mut MaybeUninit<NameArray<ZX_MAX_NAME_LEN>>,
+    ) -> &'a NameArray<ZX_MAX_NAME_LEN> {
         self.state().canary.assert();
         let region =
             self.state().shared_state.regions.first().expect("IoBuffer has at least one region");
         let vmo = region.get_vmo(IobEndpointId::Ep0);
-        vmo.get_name(out_name);
-        Ok(())
+        vmo.get_name_into(out_name)
     }
 
     /// Sets the name on all private region VMOs.
@@ -1057,8 +1067,8 @@ mod tests {
         ZX_IOB_ACCESS_EP1_CAN_MAP_READ, ZX_IOB_ACCESS_EP1_CAN_MAP_WRITE,
         ZX_IOB_DISCIPLINE_TYPE_ID_ALLOCATOR, ZX_IOB_DISCIPLINE_TYPE_MEDIATED_WRITE_RING_BUFFER,
         ZX_IOB_DISCIPLINE_TYPE_NONE, ZX_IOB_PEER_CLOSED, ZX_IOB_REGION_TYPE_PRIVATE,
-        ZX_IOB_REGION_TYPE_SHARED, ZX_MAX_NAME_LEN, ZX_RIGHT_MAP, ZX_RIGHT_READ, ZX_RIGHT_WRITE,
-        zx_iob_region_t, zx_iovec_t,
+        ZX_IOB_REGION_TYPE_SHARED, ZX_RIGHT_MAP, ZX_RIGHT_READ, ZX_RIGHT_WRITE, zx_iob_region_t,
+        zx_iovec_t,
     };
 
     fn make_user_in(data: &[u8]) -> Option<(UserMemory, UserInPtr<u8>)> {
@@ -1435,10 +1445,7 @@ mod tests {
 
         // set_name_from_bytes and get_name
         expect_ok!(d0.set_name_from_bytes(b"test_iob_name"));
-        let mut name_buf = [0u8; ZX_MAX_NAME_LEN];
-        expect_ok!(d0.get_name(&mut name_buf));
-        let name_len = name_buf.iter().position(|&b| b == 0).unwrap_or(ZX_MAX_NAME_LEN);
-        expect_true!(&name_buf[..name_len] == b"test_iob_name");
+        expect_true!(d0.get_name().as_bytes() == b"test_iob_name");
     }
 
     /// Tests ID allocator discipline operations and type safety.

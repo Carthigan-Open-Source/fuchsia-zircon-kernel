@@ -10,9 +10,9 @@ use crate::vm::stream_size_manager::StreamSizeManager;
 use crate::vm::vm_object::{VmObject, VmObjectChildObserver};
 use core::ffi::c_char;
 use core::mem::MaybeUninit;
-use fbl::RefPtr;
+use fbl::{NameArray, RefPtr};
 use zx_status::Status;
-use zx_types::{ZX_MAX_NAME_LEN, zx_status_t};
+use zx_types::{ZX_MAX_NAME_LEN, ZX_OK, zx_status_t};
 
 #[allow(improper_ctypes)]
 unsafe extern "C" {
@@ -87,17 +87,20 @@ pub extern "C" fn rust_vm_object_dispatcher_on_zero_handles(disp: &VmObjectDispa
 
 /// Gets the name of `disp` from C++.
 ///
-/// # Safety
+/// # Safety-usable invariant
 ///
-/// `out_name` must point to a valid writable buffer of `ZX_MAX_NAME_LEN` bytes.
+/// Upon return, `out_name` is initialized.
+// SAFETY: Symbol name is globally unique and matches the `extern "C"` declaration in
+// `zircon/kernel/object/include/object/vm_object_dispatcher.h`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_vm_object_dispatcher_get_name(
+#[expect(unused_attributes, reason = "emit LLVM inlinehint for cross-language ThinLTO")]
+#[inline]
+extern "C" fn rust_vm_object_dispatcher_get_name(
     disp: &VmObjectDispatcher,
-    out_name: *mut [u8; ZX_MAX_NAME_LEN],
+    out_name: &mut MaybeUninit<NameArray<ZX_MAX_NAME_LEN>>,
 ) -> zx_status_t {
-    // SAFETY: Caller guarantees `out_name` points to a valid `[u8; ZX_MAX_NAME_LEN]`.
-    let out = unsafe { &mut *out_name };
-    Status::result_into_raw(disp.get_name(out))
+    let _ = disp.get_name_into(out_name);
+    ZX_OK
 }
 
 /// Sets the name of `disp` from C++.

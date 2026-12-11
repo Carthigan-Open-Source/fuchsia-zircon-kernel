@@ -110,7 +110,7 @@ void DumpOrphanedMappedVmos(pretty::SizeUnit format_unit) {
           // If we found any orphaned memory, dump some info about the VMO.
           if (lower_bytes.total_private_bytes() + upper_bytes.total_private_bytes() > 0) {
             char name[ZX_MAX_NAME_LEN];
-            vmo->get_name(name, sizeof(name));
+            vmo->get_name(name);
             FormattedBytes private_str(
                 lower_bytes.total_private_bytes() + upper_bytes.total_private_bytes(), format_unit);
             FormattedBytes total_str(lower_bytes.total_bytes() + upper_bytes.total_bytes(),

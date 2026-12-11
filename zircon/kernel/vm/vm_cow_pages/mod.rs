@@ -53,7 +53,8 @@ use core::{cmp, debug_assert_matches};
 use debug::{dprintf, ltracef};
 use fbl::{
     BoundedVec, Canary, DoublyLinkedList, DoublyLinkedListContainable, DoublyLinkedListNode,
-    HasRefCount, HasRefCountUpgradeable, Recyclable, RefCounted, RefPtr, UninitRecyclable,
+    HasRefCount, HasRefCountUpgradeable, NameArray, Recyclable, RefCounted, RefPtr,
+    UninitRecyclable,
 };
 use kalloc::AllocError;
 use kprint::kprintln;
@@ -67,8 +68,8 @@ use vm_cow_pages_bindings as bindings;
 use zr::Opaque;
 use zx_status::Status;
 use zx_types::{
-    ZX_CACHE_POLICY_CACHED, ZX_CACHE_POLICY_MASK, ZX_PAGER_VMO_STATS_MODIFIED, zx_koid_t,
-    zx_paddr_t, zx_pager_vmo_stats_t, zx_vmo_lock_state_t,
+    ZX_CACHE_POLICY_CACHED, ZX_CACHE_POLICY_MASK, ZX_MAX_NAME_LEN, ZX_PAGER_VMO_STATS_MODIFIED,
+    zx_koid_t, zx_paddr_t, zx_pager_vmo_stats_t, zx_vmo_lock_state_t,
 };
 
 // The rest of this module lives in the files below. They were split out of this file
@@ -8076,38 +8077,26 @@ unsafe extern "C" fn rust_vm_cow_pages_size_locked(this: &VmCowPages) -> u64 {
     this.size_locked(&token)
 }
 
-/// Copies `cow`'s VMO name into a NUL-padded buffer. Used for `vm_ktrace_instant!` trace events.
+/// Borrows `cow`'s VMO name. Used for `vm_ktrace_instant!` trace events.
 ///
 /// # Safety
 ///
 /// The caller must ensure `token` witnesses ownership of `cow`'s own `VmCowPages` lock.
 #[inline(always)]
-unsafe fn copy_vmo_name_locked(
-    cow: &VmCowPages,
-    token: &LockToken<'_, VmCowPagesLockClass>,
-) -> [u8; zx_types::ZX_MAX_NAME_LEN] {
-    let mut buf = [0u8; zx_types::ZX_MAX_NAME_LEN];
-    // SAFETY: Per `# Safety`, `token` witnesses ownership of `cow`'s own lock, and we only copy
+unsafe fn vmo_name_locked<'a>(
+    cow: &'a VmCowPages,
+    token: &'a LockToken<'_, VmCowPagesLockClass>,
+) -> &'a NameArray<ZX_MAX_NAME_LEN> {
+    // SAFETY: Per `# Safety`, `token` witnesses ownership of `cow`'s own lock, and we only borrow
     // the VMO name without calling `RefPtr::from_ref` or `RefPtr::add_ref`.
-    if let Some(paged) = unsafe { cow.get_paged_backlink_locked(token) } {
+    match unsafe { cow.get_paged_backlink_locked(token) } {
         // SAFETY: `paged` is `cow`'s paged backlink so it shares `cow`'s object lock, which
         // `token` witnesses.
-        unsafe {
-            paged.vmo().get_name_locked(&mut buf, token);
+        Some(paged) => unsafe { paged.vmo().get_name_locked(token) },
+        None => {
+            core::hint::cold_path();
+            &NameArray::EMPTY
         }
-    }
-    buf
-}
-
-/// Returns the valid UTF-8 prefix of `buf` up to the first NUL byte.
-#[cold]
-#[inline(never)]
-pub(in crate::vm) fn vmo_name_str(buf: &[u8; zx_types::ZX_MAX_NAME_LEN]) -> &str {
-    let len = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
-    let slice = &buf[..len];
-    match core::str::from_utf8(slice) {
-        Ok(s) => s,
-        Err(e) => core::str::from_utf8(&slice[..e.valid_up_to()]).unwrap_or(""),
     }
 }
 

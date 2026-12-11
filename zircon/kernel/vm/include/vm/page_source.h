@@ -62,11 +62,6 @@
 class PageRequest;
 class PageSource;
 
-struct VmoDebugInfo {
-  uint64_t vmo_id;
-  char vmo_name[8];
-};
-
 // The different types of page requests that can exist.
 enum page_request_type : uint32_t {
   READ = 0,   // Request to provide the initial contents for the page.
@@ -104,9 +99,6 @@ void rust_page_source_recycle(PageSource* src);
 void rust_page_source_on_pages_failed(PageSource* src, uint64_t offset, uint64_t len,
                                       zx_status_t error_status);
 bool rust_page_source_is_valid_internal_failure_code(zx_status_t error_status) __PURE;
-zx_status_t rust_page_source_request_dirty_transition(PageSource* src, PageRequest* request,
-                                                      uint64_t offset, uint64_t len,
-                                                      VmoDebugInfo vmo_debug_info);
 void rust_page_source_detach(PageSource* src);
 void rust_page_source_close(PageSource* src);
 PageSourceProperties rust_page_source_properties(const PageSource* src) __PURE;
@@ -169,16 +161,6 @@ class PageSource final : public fbl::RefCounted<PageSource>, public fbl::Recycla
   // ZX_PAGER_OP_FAIL for this function to return true.
   static bool IsValidInternalFailureCode(zx_status_t error_status) {
     return rust_page_source_is_valid_internal_failure_code(error_status);
-  }
-
-  // Request the page provider for clean pages in the range [offset, offset + len) to become dirty,
-  // in order for a write to proceed. Returns ZX_ERR_SHOULD_WAIT if the request will be
-  // asynchronously fulfilled; the caller should wait on |request|. Depending on the state of pages
-  // in the range, the |request| might be generated for a range that is a subset of
-  // [offset, offset + len).
-  zx_status_t RequestDirtyTransition(PageRequest* request, uint64_t offset, uint64_t len,
-                                     VmoDebugInfo vmo_debug_info) {
-    return rust_page_source_request_dirty_transition(this, request, offset, len, vmo_debug_info);
   }
 
   // Detaches the source from the VMO. All future calls into the page source will fail. All

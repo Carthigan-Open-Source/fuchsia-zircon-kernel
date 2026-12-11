@@ -16,8 +16,8 @@ extern "C" {
 void rust_vm_object_add_to_global_list(VmObject* vmo);
 void rust_vm_object_recycle(VmObject* vmo);
 bool rust_vm_object_is_child_observer_valid(const VmObject* vmo);
-void rust_vm_object_get_name(const VmObject* vmo, char* out_name, size_t len);
-void rust_vm_object_get_name_locked(const VmObject* vmo, char* out_name, size_t len);
+void rust_vm_object_get_name(const VmObject* vmo, char (*out_name)[ZX_MAX_NAME_LEN]);
+void rust_vm_object_get_name_locked(const VmObject* vmo, char (*out_name)[ZX_MAX_NAME_LEN]);
 void rust_vm_object_copy_name_locked(VmObject* dst, const VmObject* src);
 uint64_t rust_vm_object_user_id(const VmObject* vmo);
 uint32_t rust_vm_object_debug_lookup_depth(const VmObject* vmo);
@@ -42,12 +42,12 @@ uint32_t VmObject::DebugLookupDepth() const { return rust_vm_object_debug_lookup
 
 void VmObject::AddToGlobalList() { rust_vm_object_add_to_global_list(this); }
 
-void VmObject::get_name(char* out_name, size_t len) const {
-  rust_vm_object_get_name(this, out_name, len);
+void VmObject::get_name(char (&out_name)[ZX_MAX_NAME_LEN]) const {
+  rust_vm_object_get_name(this, &out_name);
 }
 
-void VmObject::get_name_locked(char* out_name, size_t len) const {
-  rust_vm_object_get_name_locked(this, out_name, len);
+void VmObject::get_name_locked(char (&out_name)[ZX_MAX_NAME_LEN]) const {
+  rust_vm_object_get_name_locked(this, &out_name);
 }
 
 void VmObject::CopyNameLocked(const VmObject* src) { rust_vm_object_copy_name_locked(this, src); }

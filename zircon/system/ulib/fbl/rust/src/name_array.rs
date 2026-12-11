@@ -140,6 +140,15 @@ impl<const N: usize> NameArray<N> {
         &self.bytes
     }
 
+    /// Returns the name truncated to `M - 1` bytes.
+    pub const fn truncated<const M: usize>(&self) -> NameArray<M> {
+        let mut name = NameArray::<M>::EMPTY;
+        // `self.bytes` has only NULs after its first NUL, so this copies the name, truncated to
+        // `M - 1` bytes, into a name that is all 0.
+        name.copy_prefix(0, &self.bytes);
+        name
+    }
+
     /// Returns the array, with every byte after the name zeroed.
     pub const fn into_array(self) -> [u8; N] {
         self.bytes

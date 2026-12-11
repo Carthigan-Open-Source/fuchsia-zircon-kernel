@@ -152,11 +152,7 @@ fn print_dumpfile(data: &InstrumentationDataVmo, streams: &mut [&mut dyn OutputS
         .downcast::<VmObjectDispatcher>()
         .expect("instrumentation VMO handle must wrap VmObjectDispatcher");
 
-    let mut name_buffer = [0u8; ZX_MAX_NAME_LEN];
-    let status = vmo.get_name(&mut name_buffer);
-    debug_assert!(status.is_ok());
-    let nul_pos = name_buffer.iter().position(|&b| b == 0).unwrap_or(name_buffer.len());
-    let vmo_name = &name_buffer[..nul_pos];
+    let vmo_name = vmo.get_name();
 
     let stream_size = vmo.get_stream_size() as usize;
     let scaled_size = stream_size / data.scale;
@@ -299,9 +295,7 @@ mod tests {
         let handle = unwrap_some!(sym.finish());
         let disp = unwrap_some!(handle.dispatcher_ref().downcast::<VmObjectDispatcher>());
 
-        let mut name_buf = [0u8; ZX_MAX_NAME_LEN];
-        expect_ok!(disp.get_name(&mut name_buf));
-        expect_true!(name_buf.starts_with(b"i/logs/vmzircon.symbolizer\0"));
+        expect_true!(disp.get_name().as_bytes() == b"i/logs/vmzircon.symbolizer");
 
         let expected_len = line1.len() + line2.len();
         expect_eq!(disp.get_stream_size(), expected_len as u64);

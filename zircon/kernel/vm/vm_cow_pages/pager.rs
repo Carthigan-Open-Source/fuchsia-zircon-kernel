@@ -412,7 +412,7 @@ impl VmCowPages {
         // such pages later in the range, but we will come into this call again for them via
         // another LookupCursor call after the waiting caller is unblocked for this range.
 
-        let mut vmo_debug_info = VmoDebugInfo { vmo_id: 0, vmo_name: [0; _] };
+        let mut vmo_debug_info = VmoDebugInfo::default();
         // We have a page source so this cannot be a hidden node, but the VmObjectPaged could have
         // been destroyed. We could be looking up a page via a lookup in a child (slice) after the
         // parent VmObjectPaged has gone away, so paged_ref could be null. Let the page source
@@ -422,15 +422,9 @@ impl VmCowPages {
         // `RefPtr::from_ref` or `RefPtr::add_ref`.
         if let Some(paged_ref) = unsafe { self.get_paged_backlink_locked(token) } {
             vmo_debug_info.vmo_id = paged_ref.vmo().user_id();
-            // Write the name in place, rather than into a second buffer that is then copied.
             // SAFETY: `paged_ref` is `self`'s paged backlink so it shares `self`'s object lock,
             // which `token` witnesses.
-            unsafe {
-                paged_ref.vmo().get_name_locked(
-                    zerocopy::IntoBytes::as_mut_bytes(&mut vmo_debug_info.vmo_name),
-                    token,
-                );
-            }
+            vmo_debug_info.vmo_name = unsafe { paged_ref.vmo().get_name_locked(token) }.truncated();
         }
         let status = page_source.request_dirty_transition(
             page_request.get(),

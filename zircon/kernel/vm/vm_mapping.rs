@@ -2692,8 +2692,7 @@ impl VmMapping {
             kprint::kprint!("  ");
         }
         let object = self.live_object_locked(token);
-        let mut vmo_name = [0u8; 32];
-        object.get_name(&mut vmo_name);
+        let vmo_name = object.get_name();
 
         kprint::kprint!(
             "map {:p} [{:#x} {:#x}] sz {:#x} state {} mergeable {:s}\n",
@@ -2731,7 +2730,7 @@ impl VmMapping {
             counts.uncompressed_bytes,
             counts.compressed_bytes,
             self.ref_count().ref_count_debug(),
-            vmo_name.as_ptr()
+            vmo_name
         );
         if verbose {
             object.dump(depth + 1, false);

@@ -65,6 +65,8 @@ struct VmObjectLayout {
   static constexpr size_t kUserIdOffset = offsetof(VmObject, user_id_);
   static constexpr size_t kMappingListLenOffset = offsetof(VmObject, mapping_list_len_);
   static constexpr size_t kChildrenListLenOffset = offsetof(VmObject, children_list_len_);
+  // name_ is mirrored by Rust's NameArray<ZX_MAX_NAME_LEN>, a #[repr(transparent)] wrapper of
+  // [u8; ZX_MAX_NAME_LEN], so the offset, size and alignment below are those of that array.
   static constexpr size_t kNameOffset = offsetof(VmObject, name_);
   static constexpr size_t kChildObserverOffset = offsetof(VmObject, child_observer_);
   static constexpr size_t kDeleteNodeOffset = offsetof(VmObject, delete_node_);

@@ -108,8 +108,8 @@ class VmObject : public fbl::ContainableBaseClasses<
 
   // Returns a null-terminated name, or the empty string if set_name() has not
   // been called.
-  void get_name(char* out_name, size_t len) const TA_EXCL(lock());
-  void get_name_locked(char* out_name, size_t len) const TA_REQ(lock());
+  void get_name(char (&out_name)[ZX_MAX_NAME_LEN]) const TA_EXCL(lock());
+  void get_name_locked(char (&out_name)[ZX_MAX_NAME_LEN]) const TA_REQ(lock());
 
   // Returns a user ID associated with this VMO, or zero.
   // Used to hold a zircon koid for Dispatcher-wrapped VMOs.
@@ -276,7 +276,8 @@ class VmObject : public fbl::ContainableBaseClasses<
   uint32_t children_list_len_ TA_GUARDED(ChildListLock::Get()) = 0;
 
   // The user-friendly VMO name (null-terminated, zero-padded). For debug purposes only. That
-  // is, there is no mechanism to get access to a VMO via this name.
+  // is, there is no mechanism to get access to a VMO via this name. Rust's VmObject mirrors this
+  // as NameArray<ZX_MAX_NAME_LEN>, which is #[repr(transparent)] over [u8; ZX_MAX_NAME_LEN].
   char name_[ZX_MAX_NAME_LEN] TA_GUARDED(lock()) = {};
 
   static constexpr uint64_t MAX_SIZE = VmPageList::MAX_SIZE;

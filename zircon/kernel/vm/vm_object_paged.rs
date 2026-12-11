@@ -21,7 +21,7 @@ use super::vm_address_region::{allocate_exposed, free_exposed};
 use super::vm_aspace::VmAspace;
 use super::vm_cow_pages::{
     CanOverwriteSlot, DeferredOps, LookupCursor, PriorityChanger, VmCowPages, VmCowPagesLockClass,
-    VmCowPagesOptions, VmCowRange, vmo_name_str,
+    VmCowPagesOptions, VmCowRange,
 };
 use super::vm_object::{
     CacheOpType, ChildType, EvictionHint, RangeChangeOp, Resizability, SnapshotType, SupplyOptions,
@@ -57,7 +57,7 @@ use pin_init::{
 };
 use vm_object_paged_bindings as bindings;
 use zx_status::Status;
-use zx_types::{ZX_CACHE_POLICY_MASK, ZX_MAX_NAME_LEN, zx_koid_t};
+use zx_types::{ZX_CACHE_POLICY_MASK, zx_koid_t};
 
 const LOCAL_TRACE: u32 = 0;
 
@@ -4288,13 +4288,11 @@ impl VmObjectInterface for VmObjectPaged {
             );
         }
 
-        let mut name = [0u8; ZX_MAX_NAME_LEN];
         // SAFETY: `token` witnesses `self`'s own VMO lock.
-        unsafe { self.vmo.get_name_locked(&mut name, token) };
-        let name_str = vmo_name_str(&name);
-        if !name_str.is_empty() {
+        let name = unsafe { self.vmo.get_name_locked(token) };
+        if !name.as_bytes().is_empty() {
             let mut printer = dump::DepthPrinter::console(depth as usize + 1);
-            dump::emit!(printer, "name {}", name_str);
+            dump::emit!(printer, "name {}", name);
         }
 
         // SAFETY: `token` witnesses `self`'s own VMO lock, which is `self.cow_pages`'s lock.
@@ -5580,9 +5578,7 @@ mod tests {
             PAGE_SIZE,
             true,
         ));
-        let mut name_buf = [0u8; ZX_MAX_NAME_LEN];
-        clone_named.get_name(&mut name_buf);
-        expect_true!(name_buf.starts_with(b"clone-parent\0"));
+        expect_true!(clone_named.get_name().as_bytes() == b"clone-parent");
         expect_eq!(parent.vmo.num_children(), 1);
         expect_eq!(clone_named.parent_user_id(), parent.vmo().user_id());
         // Exercise `dump` on both named child and parent.
@@ -5598,8 +5594,7 @@ mod tests {
             PAGE_SIZE,
             false,
         ));
-        clone_unnamed.get_name(&mut name_buf);
-        expect_eq!(name_buf[0], 0);
+        expect_true!(clone_unnamed.get_name().as_bytes().is_empty());
         drop(clone_unnamed);
         drop(clone_named);
 

@@ -56,7 +56,6 @@ use crate::vm::vm::{
 use crate::vm::vm_address_region::{allocate_exposed, free_exposed};
 use core::cell::{Cell, UnsafeCell};
 use core::convert::Infallible;
-use core::ffi::c_char;
 use core::fmt;
 use core::mem::MaybeUninit;
 use core::pin::Pin;
@@ -84,7 +83,11 @@ define_kcounter!(PGREQ_OVERLAP_5_TO_10, "vm.page_request.overlap_5_to_10", Sum);
 define_kcounter!(PGREQ_OVERLAP_MORE_THAN_10, "vm.page_request.overlap_more_than_10", Sum);
 
 /// Debug information identifying the VMO a page request is for.
-pub type VmoDebugInfo = bindings::VmoDebugInfo;
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VmoDebugInfo {
+    pub vmo_id: u64,
+    pub vmo_name: NameArray<8>,
+}
 
 /// The different types of page requests that can exist.
 #[repr(u32)]
@@ -312,7 +315,7 @@ pub struct PageRequest {
     pending_size: SourceLocked<u64>,
 
     /// The name of the vmobject this page request is for.
-    vmo_name: SourceLocked<[c_char; 8]>,
+    vmo_name: SourceLocked<NameArray<8>>,
 
     /// Linked list for overlapping requests.
     #[pin]
@@ -386,7 +389,7 @@ impl PageRequest {
             src: UnsafeCell::new(None),
             wake_offset: SourceLocked::new(u64::MAX),
             pending_size: SourceLocked::new(0),
-            vmo_name: SourceLocked::new([0; 8]),
+            vmo_name: SourceLocked::new(NameArray::EMPTY),
             overlap <- SourceLocked::pin_init(DoublyLinkedList::new()),
             complete_status: SourceLocked::new(ZX_OK),
             early_wake: UnsafeCell::new(early_wake),
@@ -1440,15 +1443,13 @@ impl PageSource {
             // SAFETY: No mutable reference to the trees is live.
             let trees = unsafe { self.outstanding_request_trees.get_unchecked(token) };
             for req in trees[ty as usize].iter() {
-                let vmo_name = req.vmo_name.get(token);
-                let name = zerocopy::IntoBytes::as_bytes(&vmo_name);
-                let name = &name[..name.iter().position(|&b| b == 0).unwrap_or(name.len())];
+                let name = req.vmo_name.get(token);
                 // SAFETY: No mutable reference to the overlap list is live.
                 let overlap = unsafe { req.overlap.get_unchecked(token) };
                 dump::emit!(
                     printer,
                     "  vmo <{}>/k{} {} req [0x{:x}, 0x{:x}) pending 0x{:x} overlap {} {}",
-                    zr::from_utf8_lossy(name),
+                    name,
                     req.cur_vmo_id(),
                     ty,
                     req.cur_offset(),
@@ -2439,18 +2440,6 @@ pub extern "C" fn rust_page_source_is_valid_internal_failure_code(
     error_status: zx_status_t,
 ) -> bool {
     Status::try_from_raw(error_status).is_some_and(PageSource::is_valid_internal_failure_code)
-}
-
-/// FFI for `PageSource::request_dirty_transition`.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_page_source_request_dirty_transition(
-    src: &PageSource,
-    request: Pin<&PageRequest>,
-    offset: u64,
-    len: u64,
-    vmo_debug_info: VmoDebugInfo,
-) -> zx_status_t {
-    Status::result_into_raw(src.request_dirty_transition(request, offset, len, vmo_debug_info))
 }
 
 /// FFI for `PageSource::detach`.

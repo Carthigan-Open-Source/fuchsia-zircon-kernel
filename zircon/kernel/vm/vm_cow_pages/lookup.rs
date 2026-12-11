@@ -1793,7 +1793,7 @@ impl<'a> LookupCursor<'a> {
         debug_assert!(self.offset + (::page::SIZE as u64) * max_request_pages <= self.end_offset);
         debug_assert!(max_request_pages > 0);
 
-        let mut vmo_debug_info = VmoDebugInfo { vmo_id: 0, vmo_name: [0; _] };
+        let mut vmo_debug_info = VmoDebugInfo::default();
         // The page owner has a page source so it cannot be a hidden node, but the VmObjectPaged
         // could have been destroyed. We could be looking up a page via a lookup in a child after
         // the parent VmObjectPaged has gone away, so paged_ref could be null. Let the page source
@@ -1803,15 +1803,10 @@ impl<'a> LookupCursor<'a> {
         // or `RefPtr::add_ref`.
         if let Some(paged) = unsafe { owner.get_paged_backlink_locked(owner_token) } {
             vmo_debug_info.vmo_id = paged.vmo().user_id();
-            // Write the name in place, rather than into a second buffer that is then copied.
             // SAFETY: `paged` is `owner`'s paged backlink so it shares `owner`'s object lock,
             // which `owner_token` witnesses.
-            unsafe {
-                paged.vmo().get_name_locked(
-                    zerocopy::IntoBytes::as_mut_bytes(&mut vmo_debug_info.vmo_name),
-                    owner_token,
-                );
-            }
+            vmo_debug_info.vmo_name =
+                unsafe { paged.vmo().get_name_locked(owner_token) }.truncated();
         }
 
         // Try and batch more pages up to `max_request_pages`.

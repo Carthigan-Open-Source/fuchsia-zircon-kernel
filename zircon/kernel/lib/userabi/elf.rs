@@ -9,16 +9,15 @@ use crate::object::{HandleOwner, VmAddressRegionDispatcher};
 use crate::vm::pmm::{ALLOC_FLAG_ANY, ALLOC_FLAG_CAN_WAIT};
 use crate::vm::vm_object::VmObject;
 use crate::vm::vm_object_paged::VmObjectPaged;
-use core::str::from_utf8;
 use debug::dprintf;
 use fbl::{RefPtr, Vector};
 use handoff::{PhysElfImage, PhysElfImage_Info, PhysMapping, PhysVmo};
 use page::SIZE as PAGE_SIZE;
 use zx_status::Status;
 use zx_types::{
-    ZX_MAX_NAME_LEN, ZX_VM_CAN_MAP_EXECUTE, ZX_VM_CAN_MAP_READ, ZX_VM_CAN_MAP_SPECIFIC,
-    ZX_VM_CAN_MAP_WRITE, ZX_VM_PERM_EXECUTE, ZX_VM_PERM_READ, ZX_VM_PERM_WRITE, ZX_VM_SPECIFIC,
-    zx_vaddr_t, zx_vm_option_t,
+    ZX_VM_CAN_MAP_EXECUTE, ZX_VM_CAN_MAP_READ, ZX_VM_CAN_MAP_SPECIFIC, ZX_VM_CAN_MAP_WRITE,
+    ZX_VM_PERM_EXECUTE, ZX_VM_PERM_READ, ZX_VM_PERM_WRITE, ZX_VM_SPECIFIC, zx_vaddr_t,
+    zx_vm_option_t,
 };
 
 /// Culled from `PhysElfImage`.
@@ -60,10 +59,8 @@ pub fn map_handoff_elf(
     parent_vmar: &VmAddressRegionDispatcher,
 ) -> Result<MappedElf, Status> {
     let elf_vmo = elf.vmo;
-    let mut vmo_name_buffer = [0u8; ZX_MAX_NAME_LEN];
-    elf_vmo.get_name(&mut vmo_name_buffer);
-    let mut vmo_name = from_utf8(&vmo_name_buffer).unwrap_or("");
-    vmo_name = &vmo_name[..vmo_name.find('\0').unwrap_or(vmo_name.len())];
+    let vmo_name_buffer = elf_vmo.get_name();
+    let vmo_name = vmo_name_buffer.as_str().unwrap_or("");
 
     let vmar_flags: zx_vm_option_t =
         ZX_VM_CAN_MAP_SPECIFIC | ZX_VM_CAN_MAP_READ | ZX_VM_CAN_MAP_WRITE | ZX_VM_CAN_MAP_EXECUTE;

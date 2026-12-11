@@ -444,7 +444,7 @@ impl VmCowPages {
             "num_pages" => counts.evicted_pages,
             "num_loaned_pages" => counts.evicted_loaned,
             // SAFETY: `token` is from `guard` holding `self.lock()`.
-            "vmo_name" => vmo_name_str(&unsafe { copy_vmo_name_locked(self, token) }),
+            "vmo_name" => unsafe { vmo_name_locked(self, token) },
         );
 
         self.continuous_attribution_tracker_locked_mut(token).decrement(total_evicted);
@@ -546,7 +546,7 @@ impl VmCowPages {
             .map_or(0, |p| p.vmo().user_id()),
             "offset" => offset,
             // SAFETY: `token` is from `guard`, which holds `self`'s own lock.
-            "vmo_name" => vmo_name_str(&unsafe { copy_vmo_name_locked(self, token) }),
+            "vmo_name" => unsafe { vmo_name_locked(self, token) },
         );
 
         // Use `remove_content` over just writing to the slot so that the page list has the

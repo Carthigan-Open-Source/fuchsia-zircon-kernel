@@ -386,7 +386,6 @@ kernel_bindgen_crate("page-source-bindings") {
   type_allowlist = [
     "PageSource",
     "PageSourceProperties",
-    "VmoDebugInfo",
     "page_request_type",
   ]
   opaque_types = [ "PageSource" ]

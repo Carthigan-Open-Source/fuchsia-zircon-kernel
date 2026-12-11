@@ -72,6 +72,8 @@ use core::ptr;
 #[cfg(console_enabled)]
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 #[cfg(console_enabled)]
+use fbl::NameArray;
+#[cfg(console_enabled)]
 use pretty::FormattedBytes;
 #[cfg(console_enabled)]
 use zx_types::{
@@ -209,7 +211,7 @@ impl<W: VmarMapsInfoWriter> VmEnumerator for AspaceEnumerator<'_, W> {
                 let writer = &mut *self.writer;
                 let mut status = Ok(());
                 guard.as_mut().call_unlocked(|| {
-                    vmo.get_name(&mut entry.name);
+                    vmo.get_name_into_bytes(&mut entry.name);
                     entry.base = region_base;
                     entry.size = region_len;
                     entry.depth = (depth as usize) + depth_offset;
@@ -1062,11 +1064,9 @@ fn dump_vm_object(
         b"-"
     };
 
-    let mut name = [0u8; ZX_MAX_NAME_LEN];
-    vmo.get_name(&mut name);
-    if name[0] == 0 {
-        name[0] = b'-';
-        name[1] = 0;
+    let mut name = vmo.get_name();
+    if name.as_array()[0] == 0 {
+        name = const { NameArray::from_bytes(b"-") };
     }
 
     kprintln!(
@@ -1097,7 +1097,7 @@ fn dump_vm_object(
         size_str,
         uncomp_str,
         comp_str,
-        c_name(&name)
+        &name
     );
 }
 
