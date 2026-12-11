@@ -15,7 +15,7 @@ use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use crate::kernel::mutex::Mutex;
 use crate::ksync_kernel::TrackedMutex;
 use debug::{ltracef, tracef};
-use fbl::RefPtr;
+use fbl::{NameArray, RefPtr};
 use ksync::{KMutex, LockPolicy};
 use lazy_init::{LazyInit, NoCheck};
 use pin_init::pin_init;
@@ -242,8 +242,11 @@ pub(super) fn x86_bootstrap16_acquire(entry64: usize) -> Result<(*mut c_void, PA
     // SAFETY: `BOOTSTRAP_LOCK` is held exclusively by the current thread.
     let has_bootstrap_aspace = unsafe { (*BOOTSTRAP_ASPACE.0.get()).is_some() };
     if !has_bootstrap_aspace {
-        let new_aspace =
-            VmAspace::create(VmAspaceType::LowKernel, b"bootstrap16").ok_or(Status::NO_MEMORY)?;
+        let new_aspace = VmAspace::create(
+            VmAspaceType::LowKernel,
+            &const { NameArray::from_bytes(b"bootstrap16") },
+        )
+        .ok_or(Status::NO_MEMORY)?;
 
         // Bootstrap aspace needs 3 regions mapped:
         // 1) The bootstrap region (identity mapped) which contains:
@@ -256,7 +259,7 @@ pub(super) fn x86_bootstrap16_acquire(entry64: usize) -> Result<(*mut c_void, PA
         // range, and creating this mapping is sound.
         let res = unsafe {
             new_aspace.alloc_physical(
-                b"bootstrap_mapping",
+                &const { NameArray::from_bytes(b"bootstrap_mapping") },
                 X86_BOOTSTRAP16_BUFFER_SIZE,
                 Some(bootstrap_phys_addr),
                 page::SHIFT as u8,
@@ -287,7 +290,7 @@ pub(super) fn x86_bootstrap16_acquire(entry64: usize) -> Result<(*mut c_void, PA
     // and creating this mapping is sound.
     let res = unsafe {
         kernel_aspace.alloc_physical(
-            b"bootstrap16_aperture",
+            &const { NameArray::from_bytes(b"bootstrap16_aperture") },
             X86_BOOTSTRAP16_BUFFER_SIZE,
             None,                                               // requested virtual address
             page::SHIFT as u8,                                  // alignment log2

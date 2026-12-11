@@ -33,6 +33,7 @@ kernel_rust_mod("ktrace-rs") {
     "//zircon/kernel/lib/init:init_rust",
     "//zircon/kernel/lib/percpu_writer:percpu_writer-rs",
     "//zircon/kernel/lib/user_copy:user-copy-rs",
+    "//zircon/system/ulib/fbl/rust:fbl",
     "//zircon/system/ulib/zircon-internal/rust:zircon-internal",
   ]
   test_deps = [

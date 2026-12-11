@@ -19,7 +19,7 @@ use affine::{Exact, Ratio, Round, Saturate, Transform};
 use concurrent::{SeqLock, SeqLockPayload, WriteGuard};
 use core::mem::MaybeUninit;
 use core::ptr::NonNull;
-use fbl::{Canary, RefPtr};
+use fbl::{Canary, NameArray, RefPtr};
 use ksync::{KMutex, guarded};
 use page::SIZE as PAGE_SIZE;
 use pin_init::{PinInit, pin_data, pin_init, pinned_drop};
@@ -698,8 +698,8 @@ impl ClockDispatcherState {
             // now, just set the name of the underlying VMO to "kernel-clock", so that
             // it will be clear to someone looking at diagnostic info that the mapping
             // is for a clock.
-            const DEFAULT_NAME: &[u8] = b"kernel-clock";
-            let _ = vmo.vmo().set_name(DEFAULT_NAME);
+            const DEFAULT_NAME: NameArray<ZX_MAX_NAME_LEN> = NameArray::from_bytes(b"kernel-clock");
+            let _ = vmo.vmo().set_name(&DEFAULT_NAME);
 
             Some(core::ptr::with_exposed_provenance_mut::<MaybeUninit<ClockTransformation>>(
                 paddr_to_physmap(pa).0,

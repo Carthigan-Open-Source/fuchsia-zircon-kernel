@@ -21,6 +21,7 @@ use core::ffi::{CStr, c_char};
 use core::fmt;
 use core::marker::PhantomData;
 use core::ptr::null_mut;
+use fbl::NameArray;
 use kprint::kprintln;
 use region_alloc::RegionSpan;
 
@@ -408,6 +409,19 @@ impl PhysVmObject {
         CStr::from_bytes_until_nul(&self.name).expect("PhysVmObject::name is NUL-terminated")
     }
 
+    /// Returns the name of this hand-off VM object.
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure that `self.name` has `0` in its last byte and in every byte
+    /// after its first NUL (e.g., as initialized by `physboot`), and that `self.name` is not
+    /// modified for the returned borrow's lifetime.
+    #[inline]
+    pub unsafe fn name_array(&self) -> &NameArray<{ size_of::<PhysVmObject_Name>() }> {
+        // SAFETY: The caller upholds the byte-tail and immutability preconditions on `self.name`.
+        unsafe { NameArray::from_array_ref(&self.name) }
+    }
+
     /// Returns the raw name bytes up to the first NUL byte (or all bytes if none).
     #[inline]
     fn name_bytes(&self) -> &[u8] {
@@ -429,6 +443,18 @@ impl PhysVmo {
     /// Returns the VMO name up to the first NUL byte, or `""` if it is not UTF-8.
     pub fn name(&self) -> &str {
         self._base.name().to_str().unwrap_or("")
+    }
+
+    /// Returns the name of this VMO.
+    ///
+    /// # Safety
+    ///
+    /// `self._base` must satisfy [`PhysVmObject::name_array`] (for example, initialized by
+    /// `physboot` and not concurrently modified).
+    #[inline]
+    pub unsafe fn name_array(&self) -> &NameArray<{ size_of::<PhysVmObject_Name>() }> {
+        // SAFETY: The caller guarantees `self._base` satisfies `PhysVmObject::name_array`.
+        unsafe { self._base.name_array() }
     }
 
     /// Logs this VMO's physical range and name with `prefix`.
@@ -453,10 +479,16 @@ impl PhysElfImage {
 }
 
 impl PhysMapping {
-    /// Returns the NUL-terminated name of this mapping.
+    /// Returns the name of this mapping.
+    ///
+    /// # Safety
+    ///
+    /// `self._base` must satisfy [`PhysVmObject::name_array`] (for example, initialized by
+    /// `physboot` and not concurrently modified).
     #[inline]
-    pub fn name(&self) -> &CStr {
-        self._base.name()
+    pub unsafe fn name_array(&self) -> &NameArray<{ size_of::<PhysVmObject_Name>() }> {
+        // SAFETY: The caller guarantees `self._base` satisfies `PhysVmObject::name_array`.
+        unsafe { self._base.name_array() }
     }
 
     /// Logs this mapping's physical range, permissions, name, and virtual range with `prefix`.
@@ -508,10 +540,16 @@ impl PhysMapping_Permissions {
 }
 
 impl PhysVmar {
-    /// Returns the NUL-terminated name of this VMAR.
+    /// Returns the name of this VMAR.
+    ///
+    /// # Safety
+    ///
+    /// `self._base` must satisfy [`PhysVmObject::name_array`] (for example, initialized by
+    /// `physboot` and not concurrently modified).
     #[inline]
-    pub fn name(&self) -> &CStr {
-        self._base.name()
+    pub unsafe fn name_array(&self) -> &NameArray<{ size_of::<PhysVmObject_Name>() }> {
+        // SAFETY: The caller guarantees `self._base` satisfies `PhysVmObject::name_array`.
+        unsafe { self._base.name_array() }
     }
 
     /// Logs the VMAR and its mappings.

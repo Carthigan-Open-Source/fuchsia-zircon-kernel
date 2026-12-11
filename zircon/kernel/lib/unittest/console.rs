@@ -10,6 +10,7 @@ use core::pin::Pin;
 use core::slice;
 
 use debug::kernel_oops;
+use fbl::NameArray;
 use kalloc::Box;
 use kprint::{kprint, kprintln};
 use ksync::KMutex;
@@ -191,13 +192,14 @@ extern "C" fn run_unittest_thread_entry(arg: *mut c_void) -> i32 {
 }
 
 fn run_testcase_in_thread(testcase: &TestSuiteRegistration, repeat: usize) -> bool {
-    let aspace = match VmAspace::create(AspaceType::User, b"unittest") {
-        Some(a) => a,
-        None => {
-            kprintln!("failed to create unittest user aspace");
-            return false;
-        }
-    };
+    let aspace =
+        match VmAspace::create(AspaceType::User, &const { NameArray::from_bytes(b"unittest") }) {
+            Some(a) => a,
+            None => {
+                kprintln!("failed to create unittest user aspace");
+                return false;
+            }
+        };
     let aspace = DropGuard::new(aspace, |aspace| {
         let destroy_status = aspace.destroy();
         debug_assert!(destroy_status.is_ok());

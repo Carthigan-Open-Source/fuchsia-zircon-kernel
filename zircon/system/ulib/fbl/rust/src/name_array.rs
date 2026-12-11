@@ -37,7 +37,16 @@ impl<const N: usize> NameArray<N> {
     /// Copies `bytes` up to its first NUL, truncated to `N - 1` bytes.
     pub const fn from_bytes(bytes: &[u8]) -> Self {
         let mut name = Self::EMPTY;
-        name.copy_prefix(bytes);
+        name.copy_prefix(0, bytes);
+        name
+    }
+
+    /// Copies `prefix` and then `bytes`, each up to its first NUL, truncated to `N - 1` bytes in
+    /// all.
+    pub const fn from_concat(prefix: &[u8], bytes: &[u8]) -> Self {
+        let mut name = Self::EMPTY;
+        let len = name.copy_prefix(0, prefix);
+        name.copy_prefix(len, bytes);
         name
     }
 
@@ -61,32 +70,54 @@ impl<const N: usize> NameArray<N> {
         Self { bytes }
     }
 
+    /// Borrows `bytes` as a name.
+    ///
+    /// `N` must be non-zero.
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure that `bytes[N - 1]` is 0 and every byte after the first NUL is NUL.
+    pub const unsafe fn from_array_ref(bytes: &[u8; N]) -> &Self {
+        const {
+            assert!(N > 0, "N must be non-zero");
+        }
+        // SAFETY: `NameArray<N>` is `#[repr(transparent)]` over `[u8; N]`. `bytes` is a shared
+        // reference to `[u8; N]`, so it is non-null, aligned, dereferenceable for `N` initialized
+        // bytes in one allocation, and immutable for the returned lifetime, and the caller
+        // upholds the field's NUL-padding invariant.
+        unsafe { &*core::ptr::from_ref(bytes).cast::<Self>() }
+    }
+
     /// Formats `args` into a name, truncated to `N - 1` bytes. A NUL ends the name: nothing
     /// after it is written.
+    #[inline(never)]
     pub fn from_fmt(args: fmt::Arguments<'_>) -> Self {
-        let mut writer = NameWriter { name: Self::EMPTY, len: 0, ended: false };
+        let mut name = Self::EMPTY;
+        let mut writer = NameWriter { bytes: &mut name.bytes[..N - 1], ended: false };
         let _ = fmt::write(&mut writer, args);
-        writer.name
+        name
     }
 
     /// Replaces the name with `bytes` up to its first NUL, truncated to `N - 1` bytes.
     pub const fn set(&mut self, bytes: &[u8]) {
         // Every byte is 0.
         self.bytes = [0; N];
-        self.copy_prefix(bytes);
+        self.copy_prefix(0, bytes);
     }
 
-    /// Copies `bytes` up to its first NUL, truncated to `N - 1` bytes, into a name whose bytes
-    /// are all 0.
+    /// Copies `bytes` up to its first NUL, starting at `offset` and truncated to `N - 1` total
+    /// bytes, into a name whose bytes from `offset` on are all 0. Returns the new length.
     #[inline(always)]
-    const fn copy_prefix(&mut self, bytes: &[u8]) {
+    const fn copy_prefix(&mut self, mut offset: usize, bytes: &[u8]) -> usize {
         let mut i = 0;
-        while i < bytes.len() && i < N - 1 && bytes[i] != 0 {
-            // `i < N - 1` and `bytes[i]` is not NUL, and the bytes before `i` are not NUL, so
-            // `self.bytes[N - 1]` and every byte after the first NUL stay 0.
-            self.bytes[i] = bytes[i];
+        while i < bytes.len() && offset < N - 1 && bytes[i] != 0 {
+            // `offset < N - 1` and `bytes[i]` is not NUL, and the bytes before `offset` are not
+            // NUL, so `self.bytes[N - 1]` and every byte after the first NUL stay 0.
+            self.bytes[offset] = bytes[i];
+            offset += 1;
             i += 1;
         }
+        offset
     }
 
     /// Returns the name up to its NUL terminator.
@@ -102,6 +133,11 @@ impl<const N: usize> NameArray<N> {
     /// Returns a pointer to the NUL-terminated name.
     pub fn as_ptr(&self) -> *const c_char {
         self.bytes.as_ptr().cast()
+    }
+
+    /// Borrows the underlying array, with every byte after the name zeroed.
+    pub const fn as_array(&self) -> &[u8; N] {
+        &self.bytes
     }
 
     /// Returns the array, with every byte after the name zeroed.
@@ -130,29 +166,27 @@ impl<const N: usize> fmt::Debug for NameArray<N> {
 }
 
 /// Formats into a [`NameArray`] for [`NameArray::from_fmt`].
-struct NameWriter<const N: usize> {
-    name: NameArray<N>,
-    /// The length of the name written so far, at most `N - 1`.
-    len: usize,
+struct NameWriter<'a> {
+    bytes: &'a mut [u8],
     /// Whether a NUL has been written.
     ended: bool,
 }
 
-impl<const N: usize> fmt::Write for NameWriter<N> {
+impl fmt::Write for NameWriter<'_> {
+    #[inline(never)]
     fn write_str(&mut self, s: &str) -> fmt::Result {
         if self.ended {
             return Ok(());
         }
         let bytes = s.as_bytes();
-        let bytes = &bytes[..bytes.len().min(N - 1 - self.len)];
+        let bytes = &bytes[..bytes.len().min(self.bytes.len())];
         let nul = bytes.iter().position(|&b| b == 0);
         let len = nul.unwrap_or(bytes.len());
-        let end = self.len + len;
-        // `end <= N - 1`, the copied bytes are not NUL and follow the name's non-NUL bytes, and
-        // nothing is written after a NUL, so `name.bytes[N - 1]` and every byte after the first
-        // NUL stay 0.
-        self.name.bytes[self.len..end].copy_from_slice(&bytes[..len]);
-        self.len = end;
+        // `len <= self.bytes.len()`, the copied bytes are not NUL and follow the non-NUL prefix,
+        // and nothing is written after a NUL, so `rest` and the caller's trailing NUL stay 0.
+        let (dst, rest) = core::mem::take(&mut self.bytes).split_at_mut(len);
+        dst.copy_from_slice(&bytes[..len]);
+        self.bytes = rest;
         self.ended = nul.is_some();
         Ok(())
     }

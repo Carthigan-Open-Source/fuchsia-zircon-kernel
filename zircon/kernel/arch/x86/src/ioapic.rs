@@ -23,7 +23,7 @@ use core::fmt::Write;
 use core::pin::Pin;
 use debug::ltrace::KernelConsoleWriter;
 use debug::ltracef;
-use fbl::Array;
+use fbl::{Array, NameArray};
 use kalloc::Box;
 use ksync::{KMutex, guarded, lock};
 use lazy_init::LazyInit;
@@ -261,7 +261,7 @@ pub fn apic_io_init_safe(io_apic_descs: &[IoApicDescriptor], overrides: &[IoApic
             vaddr_page_base = unsafe {
                 kernel_aspace
                     .alloc_physical(
-                        b"ioapic",
+                        &const { NameArray::from_bytes(b"ioapic") },
                         page::SIZE,
                         None,
                         page::SHIFT as u8,

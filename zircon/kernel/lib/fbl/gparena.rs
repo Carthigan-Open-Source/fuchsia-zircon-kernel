@@ -18,11 +18,12 @@ use core::mem::DropGuard;
 use core::pin::Pin;
 use core::ptr::{self, NonNull};
 use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use fbl::RefPtr;
+use fbl::{NameArray, RefPtr};
 use kprint::kprintln;
 use ksync::{KMutex, LockClass};
 use pin_init::{PinInit, pin_data, pin_init, pinned_drop};
 use zx_status::Status;
+use zx_types::ZX_MAX_NAME_LEN;
 
 /// Lock class for [`GPArena`]'s internal mapping mutex.
 #[derive(Debug, Default, Copy, Clone)]
@@ -510,13 +511,8 @@ impl<const PERSIST_SIZE: usize, const OBJECT_SIZE: usize> GPArena<PERSIST_SIZE, 
         let kspace = VmAspace::kernel_aspace();
         let root_vmar = kspace.root_vmar().expect("kernel root_vmar must exist");
 
-        let mut vname = [0u8; 32];
-        let prefix = b"gparena:";
-        vname[..prefix.len()].copy_from_slice(prefix);
-        let name_end = name.iter().position(|&b| b == 0).unwrap_or(name.len());
-        let copy_len = name_end.min(vname.len() - 1 - prefix.len());
-        vname[prefix.len()..prefix.len() + copy_len].copy_from_slice(&name[..copy_len]);
-        let _ = vmo.set_name(&vname[..prefix.len() + copy_len]);
+        let vname = NameArray::<ZX_MAX_NAME_LEN>::from_concat(b"gparena:", name);
+        let _ = vmo.set_name(&vname);
 
         let vmar = root_vmar
             .create_sub_vmar(
@@ -524,7 +520,7 @@ impl<const PERSIST_SIZE: usize, const OBJECT_SIZE: usize> GPArena<PERSIST_SIZE, 
                 mem_sz,
                 0, // align_pow2
                 flag::CAN_MAP_READ | flag::CAN_MAP_WRITE | flag::CAN_MAP_SPECIFIC,
-                &vname[..prefix.len() + copy_len],
+                &vname,
             )
             .map_err(|_| Status::NO_MEMORY)?;
 

@@ -40,6 +40,7 @@ use core::ffi::c_void;
 use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use debug::{dprintf, ltrace_entry, ltracef, ltracef_level};
+use fbl::NameArray;
 use kprint::{kprint, kprintln};
 use ksync::{KCell, LockToken, source_tag};
 use lazy_init::LazyInit;
@@ -52,6 +53,7 @@ use regio::{MmioBank, Offset, Readable, Ro, RwSafe, RwUnsafe};
 use unittest as _;
 use zbi::DcfgArmGicV3Driver;
 use zx_status::Status;
+use zx_types::ZX_MAX_NAME_LEN;
 
 const LOCAL_TRACE: u32 = 0;
 
@@ -772,7 +774,11 @@ fn gic_init_percpu_lpi(cpu: cpu_num_t, init: PercpuInit) {
 /// `[phys_base, phys_base + size)` rounded up to page boundaries is a physical range for which
 /// `ARCH_MMU_FLAG_UNCACHED_DEVICE` is appropriate for all mappings, and creating a read-write
 /// kernel mapping of it is sound.
-unsafe fn map_region(phys_base: u64, size: usize, name: &[u8]) -> Result<*mut c_void, Status> {
+unsafe fn map_region(
+    phys_base: u64,
+    size: usize,
+    name: &NameArray<ZX_MAX_NAME_LEN>,
+) -> Result<*mut c_void, Status> {
     let aspace = VmAspace::kernel_aspace();
     // SAFETY: The caller guarantees that uncached-device is appropriate for all mappings of the
     // physical range, and that creating this mapping is sound.
@@ -914,7 +920,9 @@ fn gic_init_its(gicd_typer: u32) {
 
     // SAFETY: Uncached-device is appropriate for all mappings of the ITS registers, and creating
     // a read-write kernel mapping of them is sound.
-    let gits_base = match unsafe { map_region(gits_phys, regs::GITS_REG_SIZE, b"gits") } {
+    let gits_base = match unsafe {
+        map_region(gits_phys, regs::GITS_REG_SIZE, &const { NameArray::from_bytes(b"gits") })
+    } {
         Ok(ptr) => ptr,
         Err(status) => {
             dprintf!(
@@ -1133,7 +1141,13 @@ fn gic_init() -> Result<(), Status> {
     // map in the distributor registers
     // SAFETY: Uncached-device is appropriate for all mappings of the distributor registers, and
     // creating a read-write kernel mapping of them is sound.
-    let gicd = unsafe { map_region(gic_mmio_phys + gicd_offset, regs::GICD_REG_SIZE, b"gicd") };
+    let gicd = unsafe {
+        map_region(
+            gic_mmio_phys + gicd_offset,
+            regs::GICD_REG_SIZE,
+            &const { NameArray::from_bytes(b"gicd") },
+        )
+    };
     let gicd_base = match gicd {
         Ok(ptr) => ptr,
         Err(status) => {
@@ -1170,7 +1184,13 @@ fn gic_init() -> Result<(), Status> {
     let redistributer_size = max_num_cpus() as usize * gicr_stride as usize;
     // SAFETY: Uncached-device is appropriate for all mappings of the redistributor registers, and
     // creating a read-write kernel mapping of them is sound.
-    let gicr = unsafe { map_region(gic_mmio_phys + gicr_offset, redistributer_size, b"gicr") };
+    let gicr = unsafe {
+        map_region(
+            gic_mmio_phys + gicr_offset,
+            redistributer_size,
+            &const { NameArray::from_bytes(b"gicr") },
+        )
+    };
     let gicr_base = match gicr {
         Ok(ptr) => ptr,
         Err(status) => {

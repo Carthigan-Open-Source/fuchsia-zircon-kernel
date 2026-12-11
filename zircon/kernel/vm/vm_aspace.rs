@@ -11,7 +11,6 @@ use super::arch_vm_aspace::{
 };
 use super::attribution::{AttributionCounts, FractionalBytes};
 use super::fault::flag as pf_flag;
-use super::name::name_or_unnamed;
 use super::page_source::MultiPageRequest;
 use super::vm::vm_ktrace_duration;
 use super::vm_address_region::{
@@ -39,7 +38,7 @@ use crate::vm::pmm;
 use ::page as kernel_page;
 use boot_options::BootOptions;
 use core::cell::Cell;
-use core::ffi::{c_char, c_void};
+use core::ffi::c_void;
 use core::hint;
 use core::mem::{ManuallyDrop, MaybeUninit, align_of, offset_of, size_of};
 use core::pin::Pin;
@@ -508,7 +507,7 @@ impl VmAspace {
     /// [`destroy`](Self::destroy).
     ///
     /// Returns `None` on failure (e.g. due to resource starvation).
-    pub fn create(type_: Type, name: &[u8]) -> Option<RefPtr<VmAspace>> {
+    pub fn create(type_: Type, name: &NameArray<ZX_MAX_NAME_LEN>) -> Option<RefPtr<VmAspace>> {
         let (base, size) = match type_ {
             Type::User => (USER_ASPACE_BASE, USER_ASPACE_SIZE),
             Type::Kernel => return None,
@@ -532,7 +531,12 @@ impl VmAspace {
     /// upholds the `ArchVmAspace` lifecycle of the returned address space: its arch aspace is
     /// initialized by one `init*` call before any other use.
     #[inline]
-    unsafe fn new_ref(base: usize, size: usize, type_: Type, name: &[u8]) -> Option<RefPtr<Self>> {
+    unsafe fn new_ref(
+        base: usize,
+        size: usize,
+        type_: Type,
+        name: &NameArray<ZX_MAX_NAME_LEN>,
+    ) -> Option<RefPtr<Self>> {
         // SAFETY: `base`, `size` and `type_` define a valid address space configuration, and the
         // caller upholds the lifecycle of the arch aspace. The address space is only dropped by
         // `recycle`, once its last reference is released.
@@ -555,7 +559,12 @@ impl VmAspace {
     /// dropped, it is not active on any CPU, its arch aspace has no mappings left unless it is
     /// unified, and no unified address space built from it is live.
     #[inline]
-    unsafe fn new(base: usize, size: usize, type_: Type, name: &[u8]) -> impl PinInit<Self> {
+    unsafe fn new(
+        base: usize,
+        size: usize,
+        type_: Type,
+        name: &NameArray<ZX_MAX_NAME_LEN>,
+    ) -> impl PinInit<Self> {
         let arch_flags = arch_aspace_flags_from_type(type_);
         pin_init!(Self {
             ref_count: RefCounted::new(),
@@ -564,7 +573,7 @@ impl VmAspace {
             root_vmar: KCell::new(None),
             lock <- KMutex::init(),
             last_fault: KCell::new(None),
-            name: NameArray::from_bytes(name),
+            name: *name,
             type_,
             aspace_destroyed: KCell::new(false),
             pt_harvest_since_active: KCell::new(Cell::new(0)),
@@ -643,10 +652,10 @@ impl VmAspace {
         base: usize,
         size: usize,
         type_: Type,
-        name: &[u8],
+        name: &NameArray<ZX_MAX_NAME_LEN>,
         share_opt: ShareOpt,
     ) -> Option<RefPtr<VmAspace>> {
-        ltracef!("type {}, name '{}'\n", type_ as u32, zr::from_utf8_lossy(name));
+        ltracef!("type {}, name '{}'\n", type_ as u32, name);
 
         if !is_valid_for_type(base, size, type_) {
             hint::cold_path();
@@ -719,7 +728,7 @@ impl VmAspace {
     pub unsafe fn create_unified(
         shared: &VmAspace,
         restricted: &VmAspace,
-        name: &[u8],
+        name: &NameArray<ZX_MAX_NAME_LEN>,
     ) -> Option<RefPtr<VmAspace>> {
         let type_ = Type::User;
         // Unified aspaces are initialized with a base and size of 0 to signify that they do not
@@ -776,8 +785,14 @@ impl VmAspace {
         // SAFETY: The kernel aspace range is a valid configuration for a kernel aspace. `init`
         // below initializes the arch aspace before any other use of it, and the kernel aspace is
         // in static storage and never dropped.
-        let init =
-            unsafe { Self::new(KERNEL_ASPACE_BASE, KERNEL_ASPACE_SIZE, Type::Kernel, b"kernel") };
+        let init = unsafe {
+            Self::new(
+                KERNEL_ASPACE_BASE,
+                KERNEL_ASPACE_SIZE,
+                Type::Kernel,
+                &const { NameArray::from_bytes(b"kernel") },
+            )
+        };
         // SAFETY: `KERNEL_ASPACE` is initialized at most once, during single-threaded early boot
         // before any other use.
         let Ok(()) = unsafe { Pin::static_ref(&KERNEL_ASPACE).init_pin(init) };
@@ -1651,7 +1666,7 @@ impl VmAspace {
     #[expect(clippy::too_many_arguments)]
     pub unsafe fn alloc_physical(
         &self,
-        name: &[u8],
+        name: &NameArray<ZX_MAX_NAME_LEN>,
         size: usize,
         specific: Option<usize>,
         align_pow2: u8,
@@ -1664,7 +1679,7 @@ impl VmAspace {
             "aspace {:p} name '{}' size {:#x} ptr {:p} paddr {:#x} vmm_flags 0x{:x} \
              arch_mmu_flags 0x{:x}\n",
             self,
-            zr::from_utf8_lossy(name),
+            name,
             size,
             ptr::without_provenance::<c_void>(specific.unwrap_or(0)),
             paddr.0,
@@ -1725,7 +1740,7 @@ impl VmAspace {
     /// Creating a mapping with the specified range and flags is sound.
     pub unsafe fn alloc_contiguous(
         &self,
-        name: &[u8],
+        name: &NameArray<ZX_MAX_NAME_LEN>,
         size: usize,
         specific: Option<usize>,
         align_pow2: u8,
@@ -1737,7 +1752,7 @@ impl VmAspace {
             "aspace {:p} name '{}' size 0x{:x} ptr {:p} align {} vmm_flags 0x{:x} \
              arch_mmu_flags 0x{:x}\n",
             self,
-            zr::from_utf8_lossy(name),
+            name,
             size,
             ptr::without_provenance::<c_void>(specific.unwrap_or(0)),
             align_pow2,
@@ -1837,7 +1852,7 @@ impl VmAspace {
     pub unsafe fn map_object_internal(
         &self,
         vmo: RefPtr<VmObject>,
-        name: &[u8],
+        name: &NameArray<ZX_MAX_NAME_LEN>,
         offset: u64,
         size: usize,
         align_pow2: u8,
@@ -1869,7 +1884,7 @@ impl VmAspace {
     unsafe fn map_object_internal_impl(
         &self,
         vmo: RefPtr<VmObject>,
-        name: &[u8],
+        name: &NameArray<ZX_MAX_NAME_LEN>,
         offset: u64,
         size: usize,
         specific: Option<usize>,
@@ -1882,7 +1897,7 @@ impl VmAspace {
             "aspace {:p} name '{}' vmo {:p}, offset {:#x} size {:#x} ptr {:p} align {} vmm_flags \
              {:#x} arch_mmu_flags {:#x}\n",
             self,
-            zr::from_utf8_lossy(name),
+            name,
             RefPtr::as_ptr(&vmo),
             offset,
             size,
@@ -2067,18 +2082,17 @@ impl VmEnumerator for VmCounter {
 
 /// # Safety
 ///
-/// `name` is null or points to a NUL-terminated string that is not modified during the call.
+/// `name` is non-null, properly aligned, and valid for reads of `ZX_MAX_NAME_LEN` initialized bytes
+/// with no concurrent writes during this call, and has `0` in its last byte and in every byte
+/// after its first NUL.
 #[unsafe(no_mangle)]
 unsafe extern "C" fn rust_vm_aspace_create_with_opts(
     base: usize,
     size: usize,
     type_: Type,
-    name: *const c_char,
+    name: &NameArray<ZX_MAX_NAME_LEN>,
     share_opt: ShareOpt,
 ) -> Option<RefPtr<VmAspace>> {
-    // SAFETY: `name` is null or points to a NUL-terminated string that is not modified during the
-    // call.
-    let name = unsafe { name_or_unnamed(name) };
     VmAspace::create_with_opts(base, size, type_, name, share_opt)
 }
 

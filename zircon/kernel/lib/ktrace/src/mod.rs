@@ -21,6 +21,7 @@ use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicUsize, Ordering};
 use core::{fmt, ptr, slice};
 use debug::dprintf;
+use fbl::NameArray;
 #[doc(hidden)]
 pub use fxt_layout::EventType;
 use fxt_layout::{
@@ -376,6 +377,13 @@ impl_arg_from!(bool => Bool, i32 => Int32, u32 => Uint32, i64 => Int64, u64 => U
 impl<'a> From<&'a str> for ArgValue<'a> {
     fn from(v: &'a str) -> Self {
         Self::String(v)
+    }
+}
+impl<'a, const N: usize> From<&'a NameArray<N>> for ArgValue<'a> {
+    /// Encodes the name as an inline string. An invalid name is truncated to its valid UTF-8
+    /// prefix, since trace readers reject invalid UTF-8 in string arguments.
+    fn from(v: &'a NameArray<N>) -> Self {
+        Self::String(v.as_bytes().utf8_chunks().next().map_or("", |c| c.valid()))
     }
 }
 impl<'a> From<&'a [u8]> for ArgValue<'a> {

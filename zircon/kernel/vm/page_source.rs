@@ -64,8 +64,8 @@ use core::ptr::NonNull;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use fbl::{
     BoxRecyclable, Canary, DoublyLinkedList, DoublyLinkedListContainable, DoublyLinkedListNode,
-    HasRefCount, Recyclable, RefPtr, UninitRecyclable, WavlTree, WavlTreeContainable, WavlTreeNode,
-    ref_counted,
+    HasRefCount, NameArray, Recyclable, RefPtr, UninitRecyclable, WavlTree, WavlTreeContainable,
+    WavlTreeNode, ref_counted,
 };
 use ksync::{KMutex, LockToken, guarded};
 use page_source_bindings as bindings;
@@ -165,20 +165,6 @@ impl fmt::Display for PageRequestType {
 /// TODO(dustingreen): (or rashaeqbal) Migrate more const per-PageProvider-type properties to
 /// PageSourceProperties, after the initial round of merging is done.
 pub type PageSourceProperties = bindings::PageSourceProperties;
-
-/// Returns the printable prefix of a (possibly not NUL-terminated) VMO or provider name.
-fn name_prefix(name: &[u8]) -> &str {
-    let len = name.iter().position(|&b| b == 0).unwrap_or(name.len());
-    let slice = &name[..len];
-    match core::str::from_utf8(slice) {
-        Ok(s) => s,
-        Err(e) => {
-            // SAFETY: `e.valid_up_to()` is in bounds of `slice` and guarantees a valid UTF-8
-            // prefix.
-            unsafe { core::str::from_utf8_unchecked(slice.get_unchecked(..e.valid_up_to())) }
-        }
-    }
-}
 
 /// The `PageRequest` provides the ability to be in two difference linked list. One owned by the
 /// page source (for overlapping requests), and one owned by the page provider (for tracking
@@ -582,7 +568,7 @@ impl PageRequest {
             // the request.
             let src = unsafe { &*this.src.get() };
             let src = src.as_ref().expect("waiting on a PageRequest that was never initialized");
-            let mut pager_name = MaybeUninit::<[u8; ZX_MAX_NAME_LEN]>::uninit();
+            let mut pager_name = MaybeUninit::<NameArray<ZX_MAX_NAME_LEN>>::uninit();
             let pager_name = &mut pager_name;
             oom_ktrace_duration!(
                 1,
@@ -596,9 +582,7 @@ impl PageRequest {
                     "Dirty"
                 },
                 "pager_name" => {
-                    let pager_name = MaybeUninit::write(pager_name, [0u8; ZX_MAX_NAME_LEN]);
-                    src.get_provider_debug_name(pager_name);
-                    name_prefix(pager_name)
+                    &*MaybeUninit::write(pager_name, src.get_provider_debug_name())
                 }
             );
             let status = src.wait_on_request(this, suspendable);
@@ -881,8 +865,8 @@ pub trait PageProvider: HasRefCount + Send + Sync {
     }
 
     /// Retrieves the debug name for this page provider, if it has one.
-    fn get_debug_name(&self, name: &mut [u8; ZX_MAX_NAME_LEN]) {
-        name[0] = 0;
+    fn get_debug_name(&self) -> NameArray<ZX_MAX_NAME_LEN> {
+        NameArray::EMPTY
     }
 }
 
@@ -1167,8 +1151,8 @@ impl PageSource {
     }
 
     /// Retrieves the debug name of the backing page provider, if any.
-    fn get_provider_debug_name(&self, name: &mut [u8; ZX_MAX_NAME_LEN]) {
-        self.page_provider.get_debug_name(name);
+    fn get_provider_debug_name(&self) -> NameArray<ZX_MAX_NAME_LEN> {
+        self.page_provider.get_debug_name()
     }
 
     /// Sends a request to the backing source to provide the requested page at `offset`.
@@ -1456,13 +1440,15 @@ impl PageSource {
             // SAFETY: No mutable reference to the trees is live.
             let trees = unsafe { self.outstanding_request_trees.get_unchecked(token) };
             for req in trees[ty as usize].iter() {
-                let name = req.vmo_name.get(token);
+                let vmo_name = req.vmo_name.get(token);
+                let name = zerocopy::IntoBytes::as_bytes(&vmo_name);
+                let name = &name[..name.iter().position(|&b| b == 0).unwrap_or(name.len())];
                 // SAFETY: No mutable reference to the overlap list is live.
                 let overlap = unsafe { req.overlap.get_unchecked(token) };
                 dump::emit!(
                     printer,
                     "  vmo <{}>/k{} {} req [0x{:x}, 0x{:x}) pending 0x{:x} overlap {} {}",
-                    name_prefix(zerocopy::IntoBytes::as_bytes(&name)),
+                    zr::from_utf8_lossy(name),
                     req.cur_vmo_id(),
                     ty,
                     req.cur_offset(),

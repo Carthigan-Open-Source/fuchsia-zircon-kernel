@@ -8,7 +8,7 @@
 
 use core::mem::{MaybeUninit, size_of};
 use core::ptr::with_exposed_provenance_mut;
-use fbl::RefPtr;
+use fbl::{NameArray, RefPtr};
 use ksync::LockToken;
 use range_check::in_range_max;
 use zx_status::Status;
@@ -96,8 +96,11 @@ impl GuestPhysicalAspace {
     /// (`ARCH_ASPACE_FLAG_GUEST`) `ArchVmAspace` with no mappings installed and no concurrent
     /// operations on `gpa.arch_aspace()`.
     pub fn create() -> Result<Self, Status> {
-        let physical_aspace =
-            VmAspace::create(Type::GuestPhysical, b"guest_physical").ok_or(Status::NO_MEMORY)?;
+        let physical_aspace = VmAspace::create(
+            Type::GuestPhysical,
+            &const { NameArray::from_bytes(b"guest_physical") },
+        )
+        .ok_or(Status::NO_MEMORY)?;
         Ok(Self { physical_aspace: Some(physical_aspace) })
     }
 
@@ -492,7 +495,13 @@ mod tests {
         offset: usize,
         size: usize,
     ) -> Result<RefPtr<VmAddressRegion>, Status> {
-        vmar.create_sub_vmar(offset, size, 0, vmar.flags() | vmar_flag::SPECIFIC, b"vmar")
+        vmar.create_sub_vmar(
+            offset,
+            size,
+            0,
+            vmar.flags() | vmar_flag::SPECIFIC,
+            &const { NameArray::from_bytes(b"vmar") },
+        )
     }
 
     /// Verifies that `unmap_range` unmaps a mapped page in the guest physical address space.

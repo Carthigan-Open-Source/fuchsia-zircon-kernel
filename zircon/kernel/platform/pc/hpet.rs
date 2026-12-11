@@ -11,6 +11,7 @@ use crate::vm::arch_vm_aspace::{
 };
 use core::pin::Pin;
 use debug::dprintf;
+use fbl::NameArray;
 use ksync::{KMutex, guarded, lock};
 use lazy_init::LazyInit;
 use pin_init::pin_init;
@@ -110,7 +111,7 @@ fn probe_hpet() -> Option<Hpet> {
     // and creating this mapping is sound.
     let res = unsafe {
         crate::vm::vm_aspace::VmAspace::kernel_aspace().alloc_physical(
-            b"hpet",
+            &const { NameArray::from_bytes(b"hpet") },
             page::SIZE,
             None,
             page::SHIFT as u8,

@@ -24,12 +24,13 @@ use core::ffi::c_void;
 use core::mem::MaybeUninit;
 use core::num::NonZeroI64;
 use core::ptr;
-use fbl::{Recyclable, RefPtr, ref_counted};
+use fbl::{NameArray, Recyclable, RefPtr, ref_counted};
 use kprint::kprintln;
 use pin_init::stack_pin_init;
 use rand::TryRng;
 use rand::rand_core::utils;
 use zx_status::Status;
+use zx_types::ZX_MAX_NAME_LEN;
 
 /// Read-write MMU permission flags for kernel mappings.
 pub const ARCH_RW_FLAGS: ArchMmuFlags = ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE;
@@ -461,7 +462,7 @@ pub fn fill_and_test_user(ptr: UserInOutPtr<c_void>, len: usize) -> bool {
 /// Helper function to allocate memory in a user address space.
 pub fn alloc_user(
     aspace: &VmAspace,
-    name: &[u8],
+    name: &NameArray<ZX_MAX_NAME_LEN>,
     size: usize,
 ) -> Result<UserInOutPtr<c_void>, Status> {
     assert!(aspace.is_user());

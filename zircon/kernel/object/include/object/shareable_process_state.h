@@ -71,8 +71,11 @@ class ShareableProcessState : public fbl::RefCounted<ShareableProcessState> {
   //
   // It is an error to call initialize on a shared state that has already been initialized, or one
   // that has been destroyed.
-  bool Initialize(vaddr_t aspace_base, vaddr_t aspace_size, const char* aspace_name,
-                  VmAspace::ShareOpt share_opt) {
+  //
+  // All bytes of |aspace_name| must be initialized, |aspace_name| must contain a NUL at or before
+  // |ZX_MAX_NAME_LEN - 1|, and every byte after the first NUL must be zero.
+  bool Initialize(vaddr_t aspace_base, vaddr_t aspace_size,
+                  const char (&aspace_name)[ZX_MAX_NAME_LEN], VmAspace::ShareOpt share_opt) {
     DEBUG_ASSERT(!aspace_);
     DEBUG_ASSERT(process_count_.load(ktl::memory_order_relaxed) == 1);
     aspace_ =
@@ -118,8 +121,11 @@ void* cpp_shareable_process_state_get_ref_counted(ShareableProcessState* state);
 void cpp_shareable_process_state_free(ShareableProcessState* state);
 bool cpp_shareable_process_state_increment_share_count(ShareableProcessState* state);
 void cpp_shareable_process_state_decrement_share_count(ShareableProcessState* state);
+// |aspace_name| must be non-null, fully initialized, NUL-terminated at or before
+// |ZX_MAX_NAME_LEN - 1|, and zeroed in every byte after its first NUL.
 bool cpp_shareable_process_state_initialize(ShareableProcessState* state, vaddr_t aspace_base,
-                                            size_t aspace_size, const char* aspace_name,
+                                            size_t aspace_size,
+                                            const char (*aspace_name)[ZX_MAX_NAME_LEN],
                                             VmAspace::ShareOpt share_opt);
 uint64_t cpp_shareable_process_state_share_count(const ShareableProcessState* state);
 const HandleTable* cpp_shareable_process_state_handle_table(const ShareableProcessState* state);

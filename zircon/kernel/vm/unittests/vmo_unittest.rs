@@ -61,7 +61,7 @@ mod vmo_rs {
     use core::sync::atomic::{AtomicBool, Ordering};
     use core::{ptr, slice};
     use debug::dprintf;
-    use fbl::{HasRefCount, RefPtr, Vector};
+    use fbl::{HasRefCount, NameArray, RefPtr, Vector};
     use kprint::kprintln;
     use page::SIZE as PAGE_SIZE_USIZE;
     use pin_init::stack_pin_init;
@@ -712,7 +712,7 @@ mod vmo_rs {
             unwrap_ok!(
                 ka.map_object_internal(
                     VmObjectPaged::into_vm_object(vmo),
-                    b"test",
+                    &const { NameArray::from_bytes(b"test") },
                     0,
                     alloc_size,
                     0,
@@ -751,7 +751,7 @@ mod vmo_rs {
             unwrap_ok!(
                 ka.map_object_internal(
                     VmObjectPaged::into_vm_object(vmo.clone()),
-                    b"test",
+                    &const { NameArray::from_bytes(b"test") },
                     0,
                     alloc_size,
                     0,
@@ -784,7 +784,7 @@ mod vmo_rs {
             unwrap_ok!(
                 ka.map_object_internal(
                     VmObjectPaged::into_vm_object(vmo),
-                    b"test",
+                    &const { NameArray::from_bytes(b"test") },
                     0,
                     alloc_size,
                     0,
@@ -826,7 +826,7 @@ mod vmo_rs {
             unwrap_ok!(
                 ka.map_object_internal(
                     VmObjectPaged::into_vm_object(vmo.clone()),
-                    b"test0",
+                    &const { NameArray::from_bytes(b"test0") },
                     0,
                     alloc_size,
                     0,
@@ -850,7 +850,7 @@ mod vmo_rs {
             unwrap_ok!(
                 ka.map_object_internal(
                     VmObjectPaged::into_vm_object(vmo.clone()),
-                    b"test1",
+                    &const { NameArray::from_bytes(b"test1") },
                     0,
                     alloc_size,
                     0,
@@ -876,7 +876,7 @@ mod vmo_rs {
             unwrap_ok!(
                 ka.map_object_internal(
                     VmObjectPaged::into_vm_object(vmo),
-                    b"test2",
+                    &const { NameArray::from_bytes(b"test2") },
                     alloc_offset as u64,
                     alloc_size - alloc_offset,
                     0,
@@ -971,7 +971,7 @@ mod vmo_rs {
             unwrap_ok!(
                 ka.map_object_internal(
                     VmObjectPaged::into_vm_object(vmo.clone()),
-                    b"test",
+                    &const { NameArray::from_bytes(b"test") },
                     0,
                     alloc_size,
                     0,
@@ -1100,7 +1100,7 @@ mod vmo_rs {
                 unwrap_ok!(
                     ka.map_object_internal(
                         VmObjectPhysical::into_vm_object(vmo.clone()),
-                        b"test",
+                        &const { NameArray::from_bytes(b"test") },
                         0,
                         PAGE_SIZE_USIZE,
                         0,
@@ -1129,7 +1129,7 @@ mod vmo_rs {
                 unwrap_ok!(
                     ka.map_object_internal(
                         VmObjectPhysical::into_vm_object(vmo),
-                        b"test",
+                        &const { NameArray::from_bytes(b"test") },
                         0,
                         PAGE_SIZE_USIZE,
                         0,
@@ -1373,7 +1373,7 @@ mod vmo_rs {
             unwrap_ok!(
                 ka.map_object_internal(
                     VmObjectPaged::into_vm_object(vmo),
-                    b"test",
+                    &const { NameArray::from_bytes(b"test") },
                     0,
                     alloc_size,
                     0,
@@ -3114,7 +3114,7 @@ mod vmo_rs {
             let ptr = unwrap_ok!(unsafe {
                 ka.map_object_internal(
                     vmo,
-                    b"test",
+                    &const { NameArray::from_bytes(b"test") },
                     0,
                     alloc_size as usize,
                     0,
@@ -4279,7 +4279,7 @@ mod vmo_rs {
             let ptr = unwrap_ok!(unsafe {
                 ka.map_object_internal(
                     vmo.clone(),
-                    b"test",
+                    &const { NameArray::from_bytes(b"test") },
                     /*offset=*/ PAGE_SIZE,
                     /*size=*/ PAGE_SIZE_USIZE,
                     0,
@@ -5018,7 +5018,7 @@ mod vmo_rs {
         let ptr = unwrap_ok!(unsafe {
             ka.map_object_internal(
                 VmObjectPaged::into_vm_object(unidirectional_clone.clone()),
-                b"test",
+                &const { NameArray::from_bytes(b"test") },
                 /*offset=*/ PAGE_SIZE,
                 /*size=*/ PAGE_SIZE as usize,
                 0,
@@ -5579,8 +5579,10 @@ mod vmo_rs {
             "vmobject creation\n"
         );
 
-        let aspace =
-            unwrap_some!(VmAspace::create(Type::User, b"test aspace"), "VmAspace::Create pointer");
+        let aspace = unwrap_some!(
+            VmAspace::create(Type::User, &const { NameArray::from_bytes(b"test aspace") }),
+            "VmAspace::Create pointer"
+        );
 
         // SAFETY: Running on an initialized thread.
         let old_aspace = unsafe { thread::current_active_aspace_ptr() };
@@ -6097,7 +6099,10 @@ mod vmo_rs {
         expect_true!(fill_init == buf_init);
 
         // Create a test user aspace to map the vmo.
-        let aspace = unwrap_some!(VmAspace::create(Type::User, b"test aspace"));
+        let aspace = unwrap_some!(VmAspace::create(
+            Type::User,
+            &const { NameArray::from_bytes(b"test aspace") }
+        ));
 
         // SAFETY: Running on an initialized thread.
         let old_aspace = unsafe { thread::current_active_aspace_ptr() };
@@ -7932,7 +7937,10 @@ mod vmo_rs {
         assert_true!(fixture.hidden.debug_is_marker(0));
         assert_eq!(1u32, fixture.hidden.debug_get_marker_share_count(0));
 
-        let aspace = unwrap_some!(VmAspace::create(Type::User, b"test aspace"));
+        let aspace = unwrap_some!(VmAspace::create(
+            Type::User,
+            &const { NameArray::from_bytes(b"test aspace") }
+        ));
         let destroy_ok = Cell::new(false);
         {
             let aspace = DropGuard::new(aspace, |aspace| {

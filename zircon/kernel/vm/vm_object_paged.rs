@@ -5048,7 +5048,7 @@ mod tests {
     use crate::vm::pmm::ALLOC_FLAG_ANY;
     use crate::vm::scanner::AutoVmScannerDisable;
     use core::mem::{DropGuard, MaybeUninit};
-    use fbl::{HasRefCount, RefPtr};
+    use fbl::{HasRefCount, NameArray, RefPtr};
     use page::SIZE as PAGE_SIZE_USIZE;
     use unittest::{
         expect_eq, expect_err, expect_false, expect_ok, expect_true, unwrap_ok, unwrap_some,
@@ -5524,7 +5524,7 @@ mod tests {
         drop(discardable);
 
         let parent = unwrap_ok!(VmObjectPaged::create(ALLOC_FLAG_ANY, 0, 2 * PAGE_SIZE));
-        expect_ok!(parent.vmo().set_name(b"clone-parent"));
+        expect_ok!(parent.vmo().set_name(&NameArray::from_bytes(b"clone-parent")));
 
         // Invalid offset/size checks.
         expect_err!(

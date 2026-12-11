@@ -12,6 +12,7 @@ use coresight::{
     CIDR1, ClassId, DEVAFF, DEVARCH, DEVTYPE, MINIMUM_COMPONENT_SIZE, RomTable, arm,
     class_id_to_string, device_type_to_string, get_designer, get_part_id,
 };
+use fbl::NameArray;
 use kprint::kprint;
 use regio::{MmioBank, MmioPtr, Offset, Ro};
 
@@ -256,7 +257,7 @@ unsafe extern "C" fn cmd_coresight(argc: c_int, argv: *const CmdArgs, _flags: u3
         // range, and creating a read-only kernel mapping of it is sound.
         let base = match unsafe {
             VmAspace::kernel_aspace().alloc_physical(
-                b"k coresight walk",
+                &const { NameArray::from_bytes(b"k coresight walk") },
                 VIEW_SIZE as usize, // Range size
                 None,               // Requested virtual address
                 page::SHIFT as u8,  // Alignment log2

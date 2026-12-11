@@ -20,6 +20,7 @@ use crate::vm::arch_vm_aspace::{
 };
 use crate::vm::vm_aspace::VmAspace;
 use debug::{ltrace_entry, ltrace_exit, ltracef, ltracef_level};
+use fbl::NameArray;
 use lazy_init::LazyInit;
 use page;
 use regio::{MmioBank, Offset, RwSafe};
@@ -280,7 +281,7 @@ pub fn plic_init_post_vm(config: &DcfgRiscvPlicDriver) {
     let plic_base = unsafe {
         aspace
             .alloc_physical(
-                b"plic",
+                &const { NameArray::from_bytes(b"plic") },
                 config.size_bytes as usize,
                 None,
                 page::SHIFT as u8,

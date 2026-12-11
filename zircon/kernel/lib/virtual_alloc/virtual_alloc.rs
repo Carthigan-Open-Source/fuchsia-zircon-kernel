@@ -860,7 +860,7 @@ mod tests {
     use core::ops::Deref;
     use core::slice;
     use core::sync::atomic::{AtomicU64, Ordering};
-    use fbl::RefPtr;
+    use fbl::{NameArray, RefPtr};
     use pin_init::stack_pin_init;
     use unittest::{
         assert_err, assert_false, assert_ok, assert_true, expect_eq, expect_err, expect_false,
@@ -952,7 +952,7 @@ mod tests {
                     TEST_HEAP_SIZE,
                     TEST_HEAP_ALIGN_LOG2 as u8,
                     vmar_flag::CAN_MAP_READ | vmar_flag::CAN_MAP_WRITE,
-                    b"virtual_alloc test",
+                    &const { NameArray::from_bytes(b"virtual_alloc test") },
                 )
                 .expect("CreateSubVmar must succeed");
             Self { vmar }

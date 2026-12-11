@@ -29,8 +29,8 @@ use core::pin::Pin;
 use core::ptr::NonNull;
 use debug::ltracef;
 use fbl::{
-    DoublyLinkedList, DoublyLinkedListContainable, DoublyLinkedListNode, HasRefCount, Recyclable,
-    RefPtr,
+    DoublyLinkedList, DoublyLinkedListContainable, DoublyLinkedListNode, HasRefCount, NameArray,
+    Recyclable, RefPtr,
 };
 use kalloc::AllocError;
 use ksync::{KCell, KMutex, KMutexGuard, LockClass, LockToken};
@@ -2096,22 +2096,22 @@ impl VmObject {
         }
     }
 
+    /// Sets the name of the object.
+    #[inline(never)]
+    pub fn set_name(&self, name: &NameArray<ZX_MAX_NAME_LEN>) -> Result<(), Status> {
+        self.assert_canary();
+        ksync::lock!(let mut guard = self.lock());
+        // SAFETY: `guard` holds `self`'s own object lock guarding `self.name`.
+        *unsafe { self.name.get_mut(guard.as_mut().token_mut()) } = *name.as_array();
+        Ok(())
+    }
+
     /// Sets the name of the object. May truncate internally.
     ///
     /// Characters after the first NUL byte in `name` are ignored.
-    pub fn set_name(&self, name: &[u8]) -> Result<(), Status> {
-        self.assert_canary();
-        // Ignore characters after the first NUL, scanning at most `ZX_MAX_NAME_LEN - 1` bytes.
-        let prefix = &name[..name.len().min(ZX_MAX_NAME_LEN - 1)];
-        let len = prefix.iter().position(|&b| b == 0).unwrap_or(prefix.len());
-        ksync::lock!(let mut guard = self.lock());
-        // SAFETY: `guard` holds `self`'s own object lock guarding `self.name`.
-        let stored = unsafe { self.name.get_mut(guard.as_mut().token_mut()) };
-        // Zero all 32 bytes first so the compiler emits fixed-width stores instead of a variable
-        // tail-zeroing size ladder, then copy the bounded prefix (`len <= ZX_MAX_NAME_LEN - 1`).
-        stored.fill(0);
-        stored[..len].copy_from_slice(&prefix[..len]);
-        Ok(())
+    #[inline(never)]
+    pub fn set_name_from_bytes(&self, name: &[u8]) -> Result<(), Status> {
+        self.set_name(&NameArray::from_bytes(name))
     }
 
     /// Copies `self`'s stored NUL-terminated, zero-padded name into `out_name` (which may be
@@ -4087,7 +4087,7 @@ mod tests {
     use crate::vm::scanner::AutoVmScannerDisable;
     use crate::vm::vm_aspace::{Type as AspaceType, VmAspace};
     use core::mem::{DropGuard, MaybeUninit};
-    use fbl::{HasRefCount, RefPtr};
+    use fbl::{HasRefCount, NameArray, RefPtr};
     use page::SIZE as PAGE_SIZE_USIZE;
     use unittest::{
         assert_false, expect_eq, expect_err, expect_false, expect_ge, expect_le, expect_lt,
@@ -4248,7 +4248,7 @@ mod tests {
         expect_eq!(parent.child_type(), ChildType::kNotChild);
         expect_eq!(parent.parent_user_id(), 0);
         parent.vmo().set_user_id(0x4242);
-        expect_ok!(parent.vmo().set_name(b"phys-parent"));
+        expect_ok!(parent.vmo().set_name(&NameArray::from_bytes(b"phys-parent")));
         // SAFETY: Neither `parent` nor any child slice created from it is ever mapped.
         expect_ok!(unsafe { parent.set_mapping_cache_policy(ARCH_MMU_FLAG_UNCACHED_DEVICE) });
 
@@ -4350,7 +4350,10 @@ mod tests {
         let paged = unwrap_ok!(VmObjectPaged::create(ALLOC_FLAG_ANY, 0, PAGE_SIZE));
         let from_ref_paged = fbl::RefPtr::from_ref(paged.vmo());
         {
-            let aspace = unwrap_some!(VmAspace::create(AspaceType::User, b"vmo_from_ref"));
+            let aspace = unwrap_some!(VmAspace::create(
+                AspaceType::User,
+                &const { NameArray::from_bytes(b"vmo_from_ref") }
+            ));
             let aspace = DropGuard::new(aspace, |aspace| {
                 let _ = aspace.destroy();
             });
@@ -4878,7 +4881,7 @@ mod tests {
 
         // Set and retrieve a normal name, including truncated output buffers (`len == 1` and
         // short).
-        expect_ok!(vmo.set_name(b"hello-vmo"));
+        expect_ok!(vmo.set_name_from_bytes(b"hello-vmo"));
         buf.fill(0xff);
         vmo.get_name(&mut buf);
         expect_true!(&buf[..9] == b"hello-vmo");
@@ -4894,7 +4897,7 @@ mod tests {
         expect_eq!(short[5], 0);
 
         // Embedded NUL terminates the input.
-        expect_ok!(vmo.set_name(b"ab\0cd"));
+        expect_ok!(vmo.set_name_from_bytes(b"ab\0cd"));
         buf.fill(0xff);
         vmo.get_name(&mut buf);
         expect_true!(&buf[..2] == b"ab");
@@ -4902,7 +4905,7 @@ mod tests {
 
         // Input longer than `ZX_MAX_NAME_LEN - 1` is truncated and NUL-terminated.
         let long_name = [b'x'; ZX_MAX_NAME_LEN + 8];
-        expect_ok!(vmo.set_name(&long_name));
+        expect_ok!(vmo.set_name_from_bytes(&long_name));
         buf.fill(0xff);
         vmo.get_name(&mut buf);
         expect_true!(buf[..ZX_MAX_NAME_LEN - 1].iter().all(|&b| b == b'x'));
@@ -4910,7 +4913,7 @@ mod tests {
 
         // Exercise C++ FFI name getters with uninitialized output buffers (including output sizes
         // smaller and larger than `ZX_MAX_NAME_LEN`).
-        expect_ok!(vmo.set_name(b"ffi"));
+        expect_ok!(vmo.set_name_from_bytes(b"ffi"));
 
         let mut raw_out = [MaybeUninit::<u8>::uninit(); ZX_MAX_NAME_LEN];
         // SAFETY: `raw_out` is a stack buffer valid for reads and writes of `ZX_MAX_NAME_LEN`
@@ -5012,13 +5015,19 @@ mod tests {
         expect_eq!(vmo.num_mappings(), 0);
 
         let user1 = DropGuard::new(
-            unwrap_some!(VmAspace::create(AspaceType::User, b"vmo_map_q1")),
+            unwrap_some!(VmAspace::create(
+                AspaceType::User,
+                &const { NameArray::from_bytes(b"vmo_map_q1") }
+            )),
             |aspace| {
                 let _ = aspace.destroy();
             },
         );
         let user2 = DropGuard::new(
-            unwrap_some!(VmAspace::create(AspaceType::User, b"vmo_map_q2")),
+            unwrap_some!(VmAspace::create(
+                AspaceType::User,
+                &const { NameArray::from_bytes(b"vmo_map_q2") }
+            )),
             |aspace| {
                 let _ = aspace.destroy();
             },
@@ -5389,8 +5398,10 @@ mod tests {
                     }
                 });
             for slot in aspaces.iter_mut() {
-                let aspace =
-                    slot.insert(unwrap_some!(VmAspace::create(AspaceType::User, b"vmo_share64")));
+                let aspace = slot.insert(unwrap_some!(VmAspace::create(
+                    AspaceType::User,
+                    &const { NameArray::from_bytes(b"vmo_share64") }
+                )));
                 let _ =
                     unwrap_ok!(unwrap_some!(aspace.root_vmar()).create_vm_mapping_no_overwrite(
                         0,
@@ -5438,7 +5449,10 @@ mod tests {
         expect_ok!(vmo.commit_range(0, 2 * PAGE_SIZE));
 
         let user = DropGuard::new(
-            unwrap_some!(VmAspace::create(AspaceType::User, b"vmo_range_chg")),
+            unwrap_some!(VmAspace::create(
+                AspaceType::User,
+                &const { NameArray::from_bytes(b"vmo_range_chg") }
+            )),
             |aspace| {
                 let _ = aspace.destroy();
             },

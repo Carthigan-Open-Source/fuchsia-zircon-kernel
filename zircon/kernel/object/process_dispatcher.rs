@@ -246,18 +246,16 @@ impl ShareableProcessState {
         &self,
         aspace_base: zx_vaddr_t,
         aspace_size: usize,
-        aspace_name: &[u8],
+        aspace_name: &NameArray<ZX_MAX_NAME_LEN>,
         share_opt: ShareOpt,
     ) -> bool {
-        let name = NameArray::<ZX_MAX_NAME_LEN>::from_bytes(aspace_name);
-        // SAFETY: The caller guarantees exclusive single-shot initialization of live `self`, and
-        // `name.as_ptr()` points to a NUL-terminated string.
+        // SAFETY: The caller guarantees exclusive single-shot initialization of live `self`.
         unsafe {
             cpp_shareable_process_state_initialize(
                 self.as_ffi_mut(),
                 aspace_base,
                 aspace_size,
-                name.as_ptr(),
+                aspace_name,
                 share_opt,
             )
         }
@@ -849,8 +847,8 @@ impl ProcessDispatcher {
 
         debug_assert!(*guard.state() == ProcessState::Initial);
 
-        let mut aspace_name = [0u8; ZX_MAX_NAME_LEN];
-        let aspace_name = kprint::kformat!(&mut aspace_name, "proc:{:u}", self.get_koid());
+        let aspace_name =
+            NameArray::<ZX_MAX_NAME_LEN>::from_fmt(format_args!("proc:{}", self.get_koid()));
 
         // SAFETY: The caller guarantees `self.state().shareable_state` is freshly created, live,
         // and exclusively accessed for single-shot initialization.
@@ -858,7 +856,7 @@ impl ProcessDispatcher {
             self.state().shareable_state.initialize(
                 USER_ASPACE_BASE,
                 USER_ASPACE_SIZE,
-                aspace_name,
+                &aspace_name,
                 ShareOpt::None,
             )
         } {
@@ -892,9 +890,9 @@ impl ProcessDispatcher {
 
         debug_assert!(*guard.state() == ProcessState::Initial);
 
-        let mut aspace_name = [0u8; ZX_MAX_NAME_LEN];
         if type_ == SharedAspaceType::New {
-            let aspace_name = kprint::kformat!(&mut aspace_name, "proc:{:u}", self.get_koid());
+            let aspace_name =
+                NameArray::<ZX_MAX_NAME_LEN>::from_fmt(format_args!("proc:{}", self.get_koid()));
             // SAFETY: For `SharedAspaceType::New`, the caller guarantees
             // `self.state().shareable_state` is freshly created, live, and exclusively accessed
             // for single-shot initialization.
@@ -902,7 +900,7 @@ impl ProcessDispatcher {
                 self.state().shareable_state.initialize(
                     SHARED_ASPACE_BASE,
                     SHARED_ASPACE_SIZE,
-                    aspace_name,
+                    &aspace_name,
                     ShareOpt::Shared,
                 )
             } {
@@ -910,14 +908,19 @@ impl ProcessDispatcher {
             }
         } else if type_ == SharedAspaceType::Shared {
             // Create the restricted address space.
-            let name = kprint::kformat!(&mut aspace_name, "proc(restricted):{:u}", self.get_koid());
-            let restricted_aspace = VmAspace::create_with_opts(
-                PRIVATE_ASPACE_BASE,
-                PRIVATE_ASPACE_SIZE,
-                AspaceType::User,
-                name,
-                ShareOpt::Restricted,
-            )
+            let restricted_aspace = {
+                let name = NameArray::<ZX_MAX_NAME_LEN>::from_fmt(format_args!(
+                    "proc(restricted):{}",
+                    self.get_koid()
+                ));
+                VmAspace::create_with_opts(
+                    PRIVATE_ASPACE_BASE,
+                    PRIVATE_ASPACE_SIZE,
+                    AspaceType::User,
+                    &name,
+                    ShareOpt::Restricted,
+                )
+            }
             .ok_or(Status::NO_MEMORY)?;
             // SAFETY: `guard` holds `lock`, and `initialize_shared` is the only writer of
             // the cell.
@@ -927,7 +930,10 @@ impl ProcessDispatcher {
                     .get_or_init(|| restricted_aspace, guard.as_mut().token_mut())
             };
             // Create the unified address space.
-            let name = kprint::kformat!(&mut aspace_name, "proc(unified):{:u}", self.get_koid());
+            let name = NameArray::<ZX_MAX_NAME_LEN>::from_fmt(format_args!(
+                "proc(unified):{}",
+                self.get_koid()
+            ));
             // SAFETY: For `SharedAspaceType::Shared`, the caller guarantees `shareable_state` was
             // initialized.
             let shared_aspace = unsafe { self.state().shareable_state.aspace() };
@@ -940,7 +946,7 @@ impl ProcessDispatcher {
             // `restricted_aspace` and `shared_aspace` (through `shareable_state`) in fields that
             // field order drops after it.
             let unified_aspace =
-                unsafe { VmAspace::create_unified(shared_aspace, restricted_aspace, name) }
+                unsafe { VmAspace::create_unified(shared_aspace, restricted_aspace, &name) }
                     .ok_or(Status::NO_MEMORY)?;
             // SAFETY: `guard` holds `lock`, and `initialize_shared` is the only writer of
             // the cell.

@@ -484,6 +484,7 @@ mod tests {
     use crate::vm::vm_object_paged::VmObjectPaged;
     use crate::vm::vm_object_physical::VmObjectPhysical;
     use core::mem::size_of;
+    use fbl::NameArray;
     use unittest::{
         expect_eq, expect_err, expect_false, expect_ne, expect_ok, expect_true, unwrap_ok,
         unwrap_some,
@@ -503,7 +504,10 @@ mod tests {
     /// Verifies SSM allocation is deferred until rights and mapping options are validated.
     #[test]
     fn test_map_ssm_deferred_until_validated() {
-        let aspace = unwrap_some!(VmAspace::create(Type::User, b"vmar-syscall-ssm"));
+        let aspace = unwrap_some!(VmAspace::create(
+            Type::User,
+            &const { NameArray::from_bytes(b"vmar-syscall-ssm") }
+        ));
         let mut destroy_aspace = zr::defer(|| {
             aspace.destroy().expect("failed to destroy test VmAspace");
         });
@@ -596,7 +600,10 @@ mod tests {
     /// Verifies SSM is allocated and attached once rights and mapping options are valid.
     #[test]
     fn test_map_ssm_allocated_when_valid() {
-        let aspace = unwrap_some!(VmAspace::create(Type::User, b"vmar-syscall-ok"));
+        let aspace = unwrap_some!(VmAspace::create(
+            Type::User,
+            &const { NameArray::from_bytes(b"vmar-syscall-ok") }
+        ));
         let mut destroy_aspace = zr::defer(|| {
             aspace.destroy().expect("failed to destroy test VmAspace");
         });
@@ -670,7 +677,10 @@ mod tests {
     /// Verifies error precedence on contiguous paged VMO dispatchers.
     #[test]
     fn test_map_contiguous_vmo_error_precedence() {
-        let aspace = unwrap_some!(VmAspace::create(Type::User, b"vmar-syscall-cnt"));
+        let aspace = unwrap_some!(VmAspace::create(
+            Type::User,
+            &const { NameArray::from_bytes(b"vmar-syscall-cnt") }
+        ));
         let mut destroy_aspace = zr::defer(|| {
             aspace.destroy().expect("failed to destroy test VmAspace");
         });
@@ -724,7 +734,10 @@ mod tests {
             unsafe { pmm::free_page(vm_page) };
         });
 
-        let aspace = unwrap_some!(VmAspace::create(Type::User, b"vmar-syscall-phy"));
+        let aspace = unwrap_some!(VmAspace::create(
+            Type::User,
+            &const { NameArray::from_bytes(b"vmar-syscall-phy") }
+        ));
         let mut destroy_aspace = zr::defer(|| {
             aspace.destroy().expect("failed to destroy test VmAspace");
         });
@@ -778,7 +791,10 @@ mod tests {
             unsafe { pmm::free_page(vm_page) };
         });
 
-        let aspace = unwrap_some!(VmAspace::create(Type::User, b"vmar-syscall-obj"));
+        let aspace = unwrap_some!(VmAspace::create(
+            Type::User,
+            &const { NameArray::from_bytes(b"vmar-syscall-obj") }
+        ));
         let mut destroy_aspace = zr::defer(|| {
             aspace.destroy().expect("failed to destroy test VmAspace");
         });

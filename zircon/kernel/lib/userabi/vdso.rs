@@ -40,7 +40,7 @@ use core::sync::atomic::{AtomicI64, AtomicPtr, Ordering};
 #[cfg(target_arch = "aarch64")]
 use debug::dprintf;
 use debug::ltracef;
-use fbl::RefPtr;
+use fbl::{NameArray, RefPtr};
 use handoff::PhysElfImage;
 use kalloc::Box;
 use ksync::LockToken;
@@ -49,9 +49,9 @@ use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout};
 use zr::{static_assert, static_assert_size_and_align};
 use zx_status::Status;
 use zx_types::{
-    ZX_RIGHT_DUPLICATE, ZX_RIGHT_EXECUTE, ZX_RIGHT_GET_PROPERTY, ZX_RIGHT_INSPECT, ZX_RIGHT_MAP,
-    ZX_RIGHT_READ, ZX_RIGHT_TRANSFER, ZX_VMO_CHILD_SLICE, ZX_VMO_CHILD_SNAPSHOT, zx_rights_t,
-    zx_ticks_t,
+    ZX_MAX_NAME_LEN, ZX_RIGHT_DUPLICATE, ZX_RIGHT_EXECUTE, ZX_RIGHT_GET_PROPERTY, ZX_RIGHT_INSPECT,
+    ZX_RIGHT_MAP, ZX_RIGHT_READ, ZX_RIGHT_TRANSFER, ZX_VMO_CHILD_SLICE, ZX_VMO_CHILD_SNAPSHOT,
+    zx_rights_t, zx_ticks_t,
 };
 
 const LOCAL_TRACE: u32 = 0;
@@ -201,7 +201,7 @@ static_assert!(offset_of!(TimeValues, use_pct_instead_of_vct) == 42);
 static_assert!(offset_of!(TimeValues, _padding) == 43);
 
 /// PA_VMO_KERNEL_FILE with this name holds the global instance of the TimeValuesVmo.
-const TIME_VALUES_VMO_NAME: &[u8] = b"time_values";
+const TIME_VALUES_VMO_NAME: NameArray<ZX_MAX_NAME_LEN> = NameArray::from_bytes(b"time_values");
 
 macro_rules! redirect_syscall {
     ($mutator:expr, $symbol:ident, $target:ident) => {
@@ -878,7 +878,7 @@ impl VDso {
         )
         .expect("VmObjectDispatcher::create failed");
 
-        let status = time_values_handle.dispatcher().set_name(TIME_VALUES_VMO_NAME);
+        let status = time_values_handle.dispatcher().set_name(&TIME_VALUES_VMO_NAME);
         assert!(status.is_ok());
 
         time_values_handle
@@ -941,24 +941,24 @@ impl VDso {
 
         let mut mutator = VDsoMutator::new(&new_vmo);
 
-        let name: &[u8] = match variant {
+        let name: &NameArray<ZX_MAX_NAME_LEN> = match variant {
             Variant::Stable => {
-                let name = "vdso/stable";
+                let name = &const { NameArray::from_bytes(b"vdso/stable") };
                 ltracef!("variant {}\n", name);
                 block_next_syscalls(&mut mutator);
-                name.as_bytes()
+                name
             }
             Variant::Test1 => {
-                let name = "vdso/test1";
+                let name = &const { NameArray::from_bytes(b"vdso/test1") };
                 ltracef!("variant {}\n", name);
                 block_test_category1_syscalls(&mut mutator);
-                name.as_bytes()
+                name
             }
             Variant::Test2 => {
-                let name = "vdso/test2";
+                let name = &const { NameArray::from_bytes(b"vdso/test2") };
                 ltracef!("variant {}\n", name);
                 block_test_category2_syscalls(&mut mutator);
-                name.as_bytes()
+                name
             }
             // No wildcard arm so the compiler will reject new enum entries.
             Variant::Next => {

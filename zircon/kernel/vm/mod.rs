@@ -22,7 +22,6 @@ pub mod mapping_cursor;
 #[cfg(console_enabled)]
 mod mem_command;
 pub mod memory_stats;
-pub mod name;
 pub mod page;
 pub mod page_queues;
 pub mod page_slab_allocator;

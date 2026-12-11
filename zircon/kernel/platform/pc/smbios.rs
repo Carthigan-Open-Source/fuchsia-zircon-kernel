@@ -11,6 +11,7 @@ use crate::console::{CMD_AVAIL_ALWAYS, CmdArgs, static_command};
 use crate::vm::arch_vm_aspace::{ARCH_MMU_FLAG_CACHED, ARCH_MMU_FLAG_PERM_READ};
 use crate::vm::vm_aspace::VmAspace;
 use core::ptr::NonNull;
+use fbl::NameArray;
 use handoff::PhysHandoff;
 use lazy_init::LazyInit;
 use smbios::{
@@ -62,7 +63,7 @@ unsafe fn map_range(paddr: u64, len: usize) -> Result<(NonNull<u8>, usize), Stat
     // range, and that creating this mapping is sound.
     let base = unsafe {
         VmAspace::kernel_aspace().alloc_physical(
-            b"smbios",
+            &const { NameArray::from_bytes(b"smbios") },
             map_size,
             None,
             page::SHIFT as u8,

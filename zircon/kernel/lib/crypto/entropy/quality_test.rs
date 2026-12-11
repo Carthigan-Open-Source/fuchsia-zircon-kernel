@@ -31,8 +31,9 @@ mod enabled {
     use boot_options::{BootOptions, EntropyTestSource};
     use core::cell::UnsafeCell;
     use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-    use fbl::RefPtr;
+    use fbl::{NameArray, RefPtr};
     use kprint::kprintln;
+    use zx_types::ZX_MAX_NAME_LEN;
 
     const MAX_ENTROPY_LENGTH: usize = 1 << 20;
 
@@ -96,8 +97,8 @@ mod enabled {
         }
         ENTROPY_VMO_STREAM_SIZE.store(entropy_len, Ordering::Relaxed);
 
-        const NAME: &[u8] = b"debug/entropy.bin";
-        if entropy_vmo.vmo().set_name(NAME).is_err() {
+        const NAME: NameArray<ZX_MAX_NAME_LEN> = NameArray::from_bytes(b"debug/entropy.bin");
+        if entropy_vmo.vmo().set_name(&NAME).is_err() {
             // The name is needed because devmgr uses it to add the VMO as a file in
             // the /boot filesystem.
             kprintln!("entropy-boot-test: could not name entropy_vmo (data lost)");

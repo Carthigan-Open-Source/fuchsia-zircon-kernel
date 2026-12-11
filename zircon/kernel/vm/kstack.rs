@@ -20,11 +20,11 @@ use core::mem::{DropGuard, MaybeUninit};
 use core::ops::Deref;
 use core::ptr;
 use debug::{dprintf, ltracef};
-use fbl::RefPtr;
+use fbl::{NameArray, RefPtr};
 use handoff::ZirconAbiSpec_Stack;
 use kprint::kprint;
 use zx_status::Status;
-use zx_types::zx_status_t;
+use zx_types::{ZX_MAX_NAME_LEN, zx_status_t};
 
 #[cfg(all(sanitize = "safestack", not(target_arch = "x86_64")))]
 compile_error!("SafeStack in kernel supported only for x86; use ShadowCallStack");
@@ -42,13 +42,13 @@ enum Growth {
 /// growth.
 struct Stack {
     spec: ZirconAbiSpec_Stack,
-    name: &'static str,
+    name: NameArray<ZX_MAX_NAME_LEN>,
     growth: Growth,
 }
 
 impl Stack {
     const fn new(name: &'static str, stack: ZirconAbiSpec_Stack, growth: Growth) -> Self {
-        Self { spec: stack, name, growth }
+        Self { spec: stack, name: NameArray::from_bytes(name.as_bytes()), growth }
     }
 }
 
@@ -127,9 +127,9 @@ unsafe fn stack_canary_check(stack: &Stack, base: *const u8) {
         // TODO(https://fxbug.dev/431001857): Upgrade this to an OOPS once we have either fixed root
         // cause or have more diagnostic data to log.
         kprint!(
-            "Canary at offset {} in stack {:s} as base {:p} of size {:#x} was corrupted.\n",
+            "Canary at offset {} in stack {:cs} as base {:p} of size {:#x} was corrupted.\n",
             off,
-            stack.name,
+            &stack.name,
             base,
             stack.size_bytes
         );
@@ -158,7 +158,7 @@ fn map(
         (stack.lower_guard_size_bytes + stack.size_bytes + stack.upper_guard_size_bytes) as usize,
         0,
         flag::CAN_MAP_SPECIFIC | flag::CAN_MAP_READ | flag::CAN_MAP_WRITE,
-        stack.name.as_bytes(),
+        &stack.name,
     )?;
 
     // destroy the vmar if we early abort
@@ -335,8 +335,9 @@ impl KernelStack {
                 return Err(status);
             }
         };
-        const KERNEL_STACK_NAME: &[u8] = b"kernel-stack";
-        let _ = stack_vmo.vmo().set_name(KERNEL_STACK_NAME);
+        const KERNEL_STACK_NAME: NameArray<ZX_MAX_NAME_LEN> =
+            NameArray::from_bytes(b"kernel-stack");
+        let _ = stack_vmo.vmo().set_name(&KERNEL_STACK_NAME);
 
         let mut vmo_offset: u64 = 0;
         map(&SAFE, &stack_vmo, &mut vmo_offset, &mut self.main_map)?;

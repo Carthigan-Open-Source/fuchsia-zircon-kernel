@@ -83,7 +83,7 @@ impl KernelMappedVmo {
         let (handle, rights) =
             VmObjectDispatcher::create(vmo, stream_size as u64, InitialMutability::Mutable)
                 .expect("VmObjectDispatcher::create");
-        let status = handle.dispatcher().set_name(vmo_name);
+        let status = handle.dispatcher().set_name_from_bytes(vmo_name);
         debug_assert!(status.is_ok());
         HandleOwner::make(handle, rights & !ZX_RIGHT_WRITE)
     }

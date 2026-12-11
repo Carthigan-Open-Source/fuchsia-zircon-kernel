@@ -15,6 +15,7 @@ mod mmu_tests {
     use core::ptr::from_ref;
     use core::slice;
     use core::sync::atomic::{AtomicBool, Ordering};
+    use fbl::NameArray;
     use lazy_init::{LazyInit, NoCheck};
     use pin_init::{PinInit, pin_data, pin_init, stack_pin_init};
     use unittest::{
@@ -881,7 +882,10 @@ mod mmu_tests {
         // Test that range_change_update_locked ignores pinned pages.
         let _scanner_disable = AutoVmScannerDisable::new();
 
-        let aspace = unwrap_some!(VmAspace::create(Type::User, b"test aspace"));
+        let aspace = unwrap_some!(VmAspace::create(
+            Type::User,
+            &const { NameArray::from_bytes(b"test aspace") }
+        ));
         let aspace = DropGuard::new(aspace, |aspace| {
             assert!(aspace.destroy().is_ok());
         });

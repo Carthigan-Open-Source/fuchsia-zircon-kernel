@@ -653,7 +653,6 @@ kernel_rust_mod("vm-rs") {
     "mem_command.rs",
     "memory_stats.rs",
     "mod.rs",
-    "name.rs",
     "page.rs",
     "page_queues.rs",
     "page_slab_allocator.rs",

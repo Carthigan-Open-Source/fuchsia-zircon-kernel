@@ -30,7 +30,9 @@ use core::convert::Infallible;
 use core::mem::MaybeUninit;
 use core::pin::Pin;
 use core::{hint, ptr, slice};
-use fbl::{Array, Canary, Recyclable, RefPtr, Vector, pin_make_ref_counted, ref_counted};
+use fbl::{
+    Array, Canary, NameArray, Recyclable, RefPtr, Vector, pin_make_ref_counted, ref_counted,
+};
 use iob::{BlobIdAllocator, Header, ZeroFill};
 use kalloc::AllocError;
 use ksync::{KMutex, LockToken, PhantomMutex, guarded};
@@ -999,7 +1001,7 @@ impl IoBufferDispatcher {
     }
 
     /// Sets the name on all private region VMOs.
-    pub fn set_name(&self, name: &[u8]) -> Result<(), Status> {
+    pub fn set_name(&self, name: &NameArray<ZX_MAX_NAME_LEN>) -> Result<(), Status> {
         self.state().canary.assert();
         for region in self.state().shared_state.regions.iter() {
             match region {
@@ -1014,6 +1016,12 @@ impl IoBufferDispatcher {
             }
         }
         Ok(())
+    }
+
+    /// Sets the name on all private region VMOs. Characters after the first NUL byte in `name` are
+    /// ignored.
+    pub fn set_name_from_bytes(&self, name: &[u8]) -> Result<(), Status> {
+        self.set_name(&NameArray::from_bytes(name))
     }
 }
 
@@ -1425,8 +1433,8 @@ mod tests {
         expect_eq!(mappable.user_id(), vmo0.user_id());
         expect_true!(d0.create_mappable_vmo_for_region(2).map(|_| ()) == Err(Status::OUT_OF_RANGE));
 
-        // set_name and get_name
-        expect_ok!(d0.set_name(b"test_iob_name"));
+        // set_name_from_bytes and get_name
+        expect_ok!(d0.set_name_from_bytes(b"test_iob_name"));
         let mut name_buf = [0u8; ZX_MAX_NAME_LEN];
         expect_ok!(d0.get_name(&mut name_buf));
         let name_len = name_buf.iter().position(|&b| b == 0).unwrap_or(ZX_MAX_NAME_LEN);

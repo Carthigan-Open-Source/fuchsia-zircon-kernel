@@ -71,7 +71,7 @@ mod aspace_rs {
     use core::mem::{DropGuard, MaybeUninit, size_of, size_of_val};
     use core::ptr::from_ref;
     use core::sync::atomic::{AtomicBool, Ordering};
-    use fbl::RefPtr;
+    use fbl::{NameArray, RefPtr};
     use kprint::kprintln;
     use ksync::LockToken;
     use page::SIZE as PAGE_SIZE_USIZE;
@@ -139,7 +139,14 @@ mod aspace_rs {
         let kaspace = VmAspace::kernel_aspace();
         // SAFETY: Creating a mapping of a new contiguous VMO is sound.
         let base = unsafe {
-            kaspace.alloc_contiguous(b"test", alloc_size, None, 0, vmm_flag::COMMIT, ARCH_RW_FLAGS)
+            kaspace.alloc_contiguous(
+                &const { NameArray::from_bytes(b"test") },
+                alloc_size,
+                None,
+                0,
+                vmm_flag::COMMIT,
+                ARCH_RW_FLAGS,
+            )
         };
         let base = unwrap_ok!(base, "VmAspace::AllocContiguous region of memory");
         let ptr: *mut c_void = core::ptr::with_exposed_provenance_mut(base);
@@ -177,8 +184,10 @@ mod aspace_rs {
     fn multiple_regions_test() {
         let alloc_size: usize = 16 * 1024;
 
-        let aspace =
-            unwrap_some!(VmAspace::create(Type::User, b"test aspace"), "VmAspace::Create pointer");
+        let aspace = unwrap_some!(
+            VmAspace::create(Type::User, &const { NameArray::from_bytes(b"test aspace") }),
+            "VmAspace::Create pointer"
+        );
 
         // SAFETY: Running on an initialized thread.
         let old_aspace = unsafe { thread::current_active_aspace_ptr() };
@@ -187,7 +196,7 @@ mod aspace_rs {
 
         // allocate region 0
         let ptr0 = unwrap_ok!(
-            alloc_user(&aspace, b"test0", alloc_size),
+            alloc_user(&aspace, &const { NameArray::from_bytes(b"test0") }, alloc_size),
             "VmAspace::Alloc region of memory"
         );
         // fill with known pattern and test
@@ -195,7 +204,7 @@ mod aspace_rs {
 
         // allocate region 1
         let ptr1 = unwrap_ok!(
-            alloc_user(&aspace, b"test1", alloc_size),
+            alloc_user(&aspace, &const { NameArray::from_bytes(b"test1") }, alloc_size),
             "VmAspace::Alloc region of memory"
         );
         // fill with known pattern and test
@@ -203,7 +212,7 @@ mod aspace_rs {
 
         // allocate region 2
         let ptr2 = unwrap_ok!(
-            alloc_user(&aspace, b"test2", alloc_size),
+            alloc_user(&aspace, &const { NameArray::from_bytes(b"test2") }, alloc_size),
             "VmAspace::Alloc region of memory"
         );
         // fill with known pattern and test
@@ -225,7 +234,7 @@ mod aspace_rs {
         // SAFETY: Creating a mapping of a new contiguous VMO is sound.
         let err = unsafe {
             VmAspace::kernel_aspace().alloc_contiguous(
-                b"test",
+                &const { NameArray::from_bytes(b"test") },
                 PAGE_SIZE_USIZE,
                 None,
                 0,
@@ -243,7 +252,7 @@ mod aspace_rs {
         // SAFETY: Creating a mapping of a new contiguous VMO is sound.
         let err = unsafe {
             VmAspace::kernel_aspace().alloc_contiguous(
-                b"test",
+                &const { NameArray::from_bytes(b"test") },
                 zero_size,
                 None,
                 0,
@@ -257,7 +266,8 @@ mod aspace_rs {
     /// Allocates a vm address space object directly, allows it to go out of scope.
     #[test]
     fn vmaspace_create_smoke_test() {
-        let aspace = VmAspace::create(Type::User, b"test aspace").expect("VmAspace::create failed");
+        let aspace = VmAspace::create(Type::User, &const { NameArray::from_bytes(b"test aspace") })
+            .expect("VmAspace::create failed");
         let err = aspace.destroy();
         expect_ok!(err, "VmAspace::Destroy");
     }
@@ -271,7 +281,7 @@ mod aspace_rs {
                 USER_ASPACE_BASE - PAGE_SIZE_USIZE,
                 PAGE_SIZE_USIZE,
                 Type::User,
-                b"test",
+                &const { NameArray::from_bytes(b"test") },
                 ShareOpt::None
             )
             .is_none()
@@ -281,7 +291,7 @@ mod aspace_rs {
                 KERNEL_ASPACE_BASE - PAGE_SIZE_USIZE,
                 PAGE_SIZE_USIZE,
                 Type::Kernel,
-                b"test",
+                &const { NameArray::from_bytes(b"test") },
                 ShareOpt::None
             )
             .is_none()
@@ -291,7 +301,7 @@ mod aspace_rs {
                 GUEST_PHYSICAL_ASPACE_BASE.wrapping_sub(PAGE_SIZE_USIZE),
                 PAGE_SIZE_USIZE,
                 Type::GuestPhysical,
-                b"test",
+                &const { NameArray::from_bytes(b"test") },
                 ShareOpt::None
             )
             .is_none()
@@ -303,7 +313,7 @@ mod aspace_rs {
                 USER_ASPACE_BASE,
                 USER_ASPACE_SIZE + PAGE_SIZE_USIZE,
                 Type::User,
-                b"test",
+                &const { NameArray::from_bytes(b"test") },
                 ShareOpt::None
             )
             .is_none()
@@ -313,7 +323,7 @@ mod aspace_rs {
                 KERNEL_ASPACE_BASE,
                 KERNEL_ASPACE_SIZE + PAGE_SIZE_USIZE,
                 Type::Kernel,
-                b"test",
+                &const { NameArray::from_bytes(b"test") },
                 ShareOpt::None
             )
             .is_none()
@@ -323,7 +333,7 @@ mod aspace_rs {
                 GUEST_PHYSICAL_ASPACE_BASE,
                 GUEST_PHYSICAL_ASPACE_SIZE + PAGE_SIZE_USIZE,
                 Type::GuestPhysical,
-                b"test",
+                &const { NameArray::from_bytes(b"test") },
                 ShareOpt::None
             )
             .is_none()
@@ -331,15 +341,21 @@ mod aspace_rs {
 
         // Test when size is 0.
         expect_true!(
-            VmAspace::create_with_opts(USER_ASPACE_BASE, 0, Type::User, b"test", ShareOpt::None)
-                .is_none()
+            VmAspace::create_with_opts(
+                USER_ASPACE_BASE,
+                0,
+                Type::User,
+                &const { NameArray::from_bytes(b"test") },
+                ShareOpt::None
+            )
+            .is_none()
         );
         expect_true!(
             VmAspace::create_with_opts(
                 GUEST_PHYSICAL_ASPACE_BASE,
                 0,
                 Type::GuestPhysical,
-                b"test",
+                &const { NameArray::from_bytes(b"test") },
                 ShareOpt::None
             )
             .is_none()
@@ -351,7 +367,7 @@ mod aspace_rs {
                 USER_ASPACE_BASE + 1,
                 PAGE_SIZE_USIZE,
                 Type::User,
-                b"test",
+                &const { NameArray::from_bytes(b"test") },
                 ShareOpt::None
             )
             .is_none()
@@ -361,7 +377,7 @@ mod aspace_rs {
                 USER_ASPACE_BASE,
                 PAGE_SIZE_USIZE + 1,
                 Type::User,
-                b"test",
+                &const { NameArray::from_bytes(b"test") },
                 ShareOpt::None
             )
             .is_none()
@@ -371,7 +387,7 @@ mod aspace_rs {
                 GUEST_PHYSICAL_ASPACE_BASE + 1,
                 PAGE_SIZE_USIZE,
                 Type::GuestPhysical,
-                b"test",
+                &const { NameArray::from_bytes(b"test") },
                 ShareOpt::None
             )
             .is_none()
@@ -381,7 +397,7 @@ mod aspace_rs {
                 GUEST_PHYSICAL_ASPACE_BASE,
                 PAGE_SIZE_USIZE + 1,
                 Type::GuestPhysical,
-                b"test",
+                &const { NameArray::from_bytes(b"test") },
                 ShareOpt::None
             )
             .is_none()
@@ -393,12 +409,14 @@ mod aspace_rs {
                 KERNEL_ASPACE_BASE,
                 PAGE_SIZE_USIZE,
                 Type::Kernel,
-                b"test",
+                &const { NameArray::from_bytes(b"test") },
                 ShareOpt::None
             )
             .is_none()
         );
-        expect_true!(VmAspace::create(Type::Kernel, b"test").is_none());
+        expect_true!(
+            VmAspace::create(Type::Kernel, &const { NameArray::from_bytes(b"test") }).is_none()
+        );
     }
 
     /// Allocates a vm address space object directly, maps something on it, and drops it.
@@ -406,10 +424,15 @@ mod aspace_rs {
     fn vmaspace_alloc_smoke_test() {
         // Allocates a vm address space object directly, maps something on it,
         // allows it to go out of scope.
-        let mut aspace = VmAspace::create(Type::User, b"test aspace2");
+        let mut aspace =
+            VmAspace::create(Type::User, &const { NameArray::from_bytes(b"test aspace2") });
 
         let _ptr = unwrap_ok!(
-            alloc_user(aspace.as_ref().unwrap(), b"test", PAGE_SIZE_USIZE),
+            alloc_user(
+                aspace.as_ref().unwrap(),
+                &const { NameArray::from_bytes(b"test") },
+                PAGE_SIZE_USIZE
+            ),
             "allocating region\n"
         );
 
@@ -614,7 +637,10 @@ mod aspace_rs {
         // Construct an additional aspace to use for mappings and touching pages. This allows us to
         // control whether the aspace is considered active, which can effect reclamation and
         // scanning.
-        let aspace = unwrap_some!(VmAspace::create(Type::User, b"test-aspace"));
+        let aspace = unwrap_some!(VmAspace::create(
+            Type::User,
+            &const { NameArray::from_bytes(b"test-aspace") }
+        ));
 
         let aspace = DropGuard::new(aspace, |aspace| {
             let _ = aspace.destroy();
@@ -762,7 +788,7 @@ mod aspace_rs {
             private_aspace_base,
             private_aspace_size,
             Type::User,
-            b"test restricted aspace",
+            &const { NameArray::from_bytes(b"test restricted aspace") },
             ShareOpt::Restricted,
         ));
         let restricted_aspace = DropGuard::new(restricted_aspace, |restricted_aspace| {
@@ -772,7 +798,7 @@ mod aspace_rs {
             shared_aspace_base,
             shared_aspace_size,
             Type::User,
-            b"test shared aspace",
+            &const { NameArray::from_bytes(b"test shared aspace") },
             ShareOpt::Shared,
         ));
         let shared_aspace = DropGuard::new(shared_aspace, |shared_aspace| {
@@ -786,7 +812,11 @@ mod aspace_rs {
         // which halts the kernel, and reverse declaration order drops it before the strong
         // references `shared_aspace` and `restricted_aspace`.
         let unified_aspace = unwrap_some!(unsafe {
-            VmAspace::create_unified(&shared_aspace, &restricted_aspace, b"test unified aspace")
+            VmAspace::create_unified(
+                &shared_aspace,
+                &restricted_aspace,
+                &const { NameArray::from_bytes(b"test unified aspace") },
+            )
         });
         let _unified_aspace = DropGuard::new(unified_aspace, |unified_aspace| {
             unified_aspace.destroy().expect("destroy unified aspace");
@@ -819,7 +849,7 @@ mod aspace_rs {
             private_aspace_base,
             private_aspace_size,
             Type::User,
-            b"test restricted aspace",
+            &const { NameArray::from_bytes(b"test restricted aspace") },
             ShareOpt::Restricted,
         ));
         let restricted_aspace = DropGuard::new(restricted_aspace, |restricted_aspace| {
@@ -829,7 +859,7 @@ mod aspace_rs {
             shared_aspace_base,
             shared_aspace_size,
             Type::User,
-            b"test shared aspace",
+            &const { NameArray::from_bytes(b"test shared aspace") },
             ShareOpt::Shared,
         ));
         let shared_aspace = DropGuard::new(shared_aspace, |shared_aspace| {
@@ -843,7 +873,11 @@ mod aspace_rs {
         // halts the kernel, and reverse declaration order drops it before the strong references
         // `shared_aspace` and `restricted_aspace`.
         let unified_aspace = unwrap_some!(unsafe {
-            VmAspace::create_unified(&shared_aspace, &restricted_aspace, b"test unified aspace")
+            VmAspace::create_unified(
+                &shared_aspace,
+                &restricted_aspace,
+                &const { NameArray::from_bytes(b"test unified aspace") },
+            )
         });
 
         let unified_aspace = DropGuard::new(unified_aspace, |unified_aspace| {
@@ -939,7 +973,10 @@ mod aspace_rs {
     /// Tests that VmMappings that are marked mergeable behave correctly.
     #[test]
     fn vmaspace_merge_mapping_test() {
-        let aspace = unwrap_some!(VmAspace::create(Type::User, b"test aspace"));
+        let aspace = unwrap_some!(VmAspace::create(
+            Type::User,
+            &const { NameArray::from_bytes(b"test aspace") }
+        ));
 
         // Create a sub VMAR we'll use for all our testing.
         let vmar = unwrap_ok!(aspace.root_vmar().unwrap().create_sub_vmar(
@@ -947,7 +984,7 @@ mod aspace_rs {
             PAGE_SIZE_USIZE * 64,
             0,
             vmar::flag::CAN_MAP_SPECIFIC | vmar::flag::CAN_MAP_READ | vmar::flag::CAN_MAP_WRITE,
-            b"test vmar",
+            &const { NameArray::from_bytes(b"test vmar") },
         ));
 
         // Create two different vmos to make mappings into.
@@ -1280,7 +1317,7 @@ mod aspace_rs {
                                         | vmar::flag::CAN_MAP_SPECIFIC
                                         | vmar::flag::CAN_MAP_READ
                                         | vmar::flag::CAN_MAP_WRITE,
-                                    b"sub vmar",
+                                    &const { NameArray::from_bytes(b"sub vmar") },
                                 ));
                                 let map_result = unwrap_ok!(sub.create_vm_mapping_no_overwrite(
                                     0,
@@ -1425,7 +1462,7 @@ mod aspace_rs {
     /// Tests memory priority propagation with pager-backed VMOs and clones.
     #[test]
     fn vmaspace_priority_pager_test() {
-        let aspace = VmAspace::create(Type::User, b"test-aspace");
+        let aspace = VmAspace::create(Type::User, &const { NameArray::from_bytes(b"test-aspace") });
         assert_true!(aspace.is_some());
         let aspace = aspace.unwrap();
 
@@ -1434,7 +1471,7 @@ mod aspace_rs {
             PAGE_SIZE_USIZE * 64,
             0,
             vmar::flag::CAN_MAP_SPECIFIC | vmar::flag::CAN_MAP_READ | vmar::flag::CAN_MAP_WRITE,
-            b"test vmar",
+            &const { NameArray::from_bytes(b"test vmar") },
         ));
 
         let status = vmar.set_memory_priority(MemoryPriority::High);
@@ -1502,14 +1539,15 @@ mod aspace_rs {
     /// Tests memory priority propagation for VMO references.
     #[test]
     fn vmaspace_priority_reference_test() {
-        let aspace = VmAspace::create(Type::User, b"test-aspace").expect("VmAspace::create failed");
+        let aspace = VmAspace::create(Type::User, &const { NameArray::from_bytes(b"test-aspace") })
+            .expect("VmAspace::create failed");
 
         let vmar = unwrap_ok!(aspace.root_vmar().unwrap().create_sub_vmar(
             0,
             PAGE_SIZE_USIZE * 64,
             0,
             vmar::flag::CAN_MAP_SPECIFIC | vmar::flag::CAN_MAP_READ | vmar::flag::CAN_MAP_WRITE,
-            b"test vmar",
+            &const { NameArray::from_bytes(b"test vmar") },
         ));
 
         let status = vmar.set_memory_priority(MemoryPriority::High);
@@ -1576,8 +1614,10 @@ mod aspace_rs {
     fn vmaspace_nested_attribution_test() {
         let _scanner_disable = AutoVmScannerDisable::new();
 
-        let aspace =
-            unwrap_some!(VmAspace::create(Type::User, b"test-aspace"), "VmAspace::Create pointer");
+        let aspace = unwrap_some!(
+            VmAspace::create(Type::User, &const { NameArray::from_bytes(b"test-aspace") }),
+            "VmAspace::Create pointer"
+        );
         let root_vmar = unwrap_some!(aspace.root_vmar(), "RootVmar pointer");
 
         // 8 page vmar.
@@ -1586,7 +1626,7 @@ mod aspace_rs {
             PAGE_SIZE_USIZE * 8,
             0,
             vmar::flag::CAN_MAP_SPECIFIC | vmar::flag::CAN_MAP_READ | vmar::flag::CAN_MAP_WRITE,
-            b"test vmar",
+            &const { NameArray::from_bytes(b"test vmar") },
         ));
 
         // Child vmar that covers the first 4 pages of the previous vmar.
@@ -1595,7 +1635,7 @@ mod aspace_rs {
             PAGE_SIZE_USIZE * 4,
             0,
             vmar::flag::CAN_MAP_SPECIFIC | vmar::flag::CAN_MAP_READ | vmar::flag::CAN_MAP_WRITE,
-            b"test vmar",
+            &const { NameArray::from_bytes(b"test vmar") },
         ));
 
         // Grandchild vmar that covers the first 2 pages of the child.
@@ -1604,7 +1644,7 @@ mod aspace_rs {
             PAGE_SIZE_USIZE * 2,
             0,
             vmar::flag::CAN_MAP_SPECIFIC | vmar::flag::CAN_MAP_READ | vmar::flag::CAN_MAP_WRITE,
-            b"test vmar",
+            &const { NameArray::from_bytes(b"test vmar") },
         ));
 
         // Make 2 page vmo.
@@ -1689,7 +1729,10 @@ mod aspace_rs {
         let _scanner_disable = AutoVmScannerDisable::new();
 
         // Create a test VmAspace to temporarily switch to for creating test mappings.
-        let aspace = unwrap_some!(VmAspace::create(Type::User, b"test-aspace"));
+        let aspace = unwrap_some!(VmAspace::create(
+            Type::User,
+            &const { NameArray::from_bytes(b"test-aspace") }
+        ));
         let mut cleanup_aspace = zr::defer(|| {
             aspace.destroy().expect("destroy test aspace");
         });
@@ -1780,7 +1823,10 @@ mod aspace_rs {
         let _scanner_disable = AutoVmScannerDisable::new();
 
         // Create a test VmAspace to temporarily switch to for creating test mappings.
-        let aspace = unwrap_some!(VmAspace::create(Type::User, b"test-aspace"));
+        let aspace = unwrap_some!(VmAspace::create(
+            Type::User,
+            &const { NameArray::from_bytes(b"test-aspace") }
+        ));
         let mut cleanup_aspace = zr::defer(|| {
             aspace.destroy().expect("destroy test aspace");
         });
@@ -1892,7 +1938,10 @@ mod aspace_rs {
         let _scanner_disable = AutoVmScannerDisable::new();
 
         // Create a test VmAspace to temporarily switch to for creating test mappings.
-        let aspace = unwrap_some!(VmAspace::create(Type::User, b"test-aspace"));
+        let aspace = unwrap_some!(VmAspace::create(
+            Type::User,
+            &const { NameArray::from_bytes(b"test-aspace") }
+        ));
         let mut cleanup_aspace = zr::defer(|| {
             aspace.destroy().expect("destroy test aspace");
         });
@@ -2126,7 +2175,7 @@ mod aspace_rs {
                 | vmar::flag::CAN_MAP_WRITE
                 | vmar::flag::CAN_MAP_EXECUTE
                 | vmar::flag::CAN_MAP_SPECIFIC,
-            b"unittest",
+            &const { NameArray::from_bytes(b"unittest") },
         ));
         let _cleanup_vmar = zr::defer(|| {
             vmar.destroy().expect("destroy vmar");
@@ -2150,7 +2199,7 @@ mod aspace_rs {
                     | vmar::flag::CAN_MAP_WRITE
                     | vmar::flag::CAN_MAP_EXECUTE
                     | vmar::flag::SPECIFIC,
-                b"unittest",
+                &const { NameArray::from_bytes(b"unittest") },
             ));
             let _cleanup_sub_vmar = zr::defer(|| {
                 sub_vmar.destroy().expect("destroy sub_vmar");
@@ -3094,7 +3143,7 @@ mod aspace_rs {
     fn vmaspace_priority_propagation_test() {
         // Test that memory priority gets propagated through hierarchies and into newly created
         // objects.
-        let aspace = VmAspace::create(Type::User, b"test-aspace");
+        let aspace = VmAspace::create(Type::User, &const { NameArray::from_bytes(b"test-aspace") });
         assert_true!(aspace.is_some());
         let aspace = aspace.unwrap();
 
@@ -3104,7 +3153,7 @@ mod aspace_rs {
             PAGE_SIZE_USIZE * 64,
             0,
             vmar::flag::CAN_MAP_SPECIFIC | vmar::flag::CAN_MAP_READ | vmar::flag::CAN_MAP_WRITE,
-            b"test vmar",
+            &const { NameArray::from_bytes(b"test vmar") },
         ));
 
         let vmo = unwrap_ok!(VmObjectPaged::create(pmm::ALLOC_FLAG_ANY, 0, PAGE_SIZE * 4));
@@ -3133,7 +3182,7 @@ mod aspace_rs {
             PAGE_SIZE_USIZE * 16,
             0,
             vmar::flag::CAN_MAP_SPECIFIC | vmar::flag::CAN_MAP_READ | vmar::flag::CAN_MAP_WRITE,
-            b"test sub-vmar",
+            &const { NameArray::from_bytes(b"test sub-vmar") },
         ));
 
         let vmo2 = unwrap_ok!(VmObjectPaged::create(pmm::ALLOC_FLAG_ANY, 0, PAGE_SIZE * 4));
@@ -3164,7 +3213,7 @@ mod aspace_rs {
     /// Test that overwriting a mapping maintains priority counts.
     #[test]
     fn vmaspace_priority_mapping_overwrite_test() {
-        let aspace = VmAspace::create(Type::User, b"test-aspace");
+        let aspace = VmAspace::create(Type::User, &const { NameArray::from_bytes(b"test-aspace") });
         assert_true!(aspace.is_some());
         let aspace = aspace.unwrap();
 
@@ -3174,7 +3223,7 @@ mod aspace_rs {
             PAGE_SIZE_USIZE * 64,
             0,
             vmar::flag::CAN_MAP_SPECIFIC | vmar::flag::CAN_MAP_READ | vmar::flag::CAN_MAP_WRITE,
-            b"test vmar",
+            &const { NameArray::from_bytes(b"test vmar") },
         ));
 
         let vmo = unwrap_ok!(VmObjectPaged::create(pmm::ALLOC_FLAG_ANY, 0, PAGE_SIZE));
@@ -3225,7 +3274,7 @@ mod aspace_rs {
     /// Test that unmapping parts of a mapping preserves priority.
     #[test]
     fn vmaspace_priority_unmap_test() {
-        let aspace = VmAspace::create(Type::User, b"test-aspace");
+        let aspace = VmAspace::create(Type::User, &const { NameArray::from_bytes(b"test-aspace") });
         assert_true!(aspace.is_some());
         let aspace = aspace.unwrap();
 
@@ -3235,7 +3284,7 @@ mod aspace_rs {
             PAGE_SIZE_USIZE * 64,
             0,
             vmar::flag::CAN_MAP_SPECIFIC | vmar::flag::CAN_MAP_READ | vmar::flag::CAN_MAP_WRITE,
-            b"test vmar",
+            &const { NameArray::from_bytes(b"test vmar") },
         ));
 
         let vmo = unwrap_ok!(VmObjectPaged::create(pmm::ALLOC_FLAG_ANY, 0, PAGE_SIZE * 8));
@@ -3315,7 +3364,7 @@ mod aspace_rs {
     /// Tests memory priority with merged mappings.
     #[test]
     fn vmaspace_priority_merged_mapping_test() {
-        let aspace = VmAspace::create(Type::User, b"test-aspace");
+        let aspace = VmAspace::create(Type::User, &const { NameArray::from_bytes(b"test-aspace") });
         assert_true!(aspace.is_some());
         let aspace = aspace.unwrap();
 
@@ -3324,7 +3373,7 @@ mod aspace_rs {
             PAGE_SIZE_USIZE * 64,
             0,
             vmar::flag::CAN_MAP_SPECIFIC | vmar::flag::CAN_MAP_READ | vmar::flag::CAN_MAP_WRITE,
-            b"test vmar",
+            &const { NameArray::from_bytes(b"test vmar") },
         ));
 
         let status = vmar.set_memory_priority(MemoryPriority::High);
@@ -3386,14 +3435,17 @@ mod aspace_rs {
     /// Tests memory priority propagation with bidirectional clones.
     #[test]
     fn vmaspace_priority_bidir_clone_test() {
-        let aspace = unwrap_some!(VmAspace::create(Type::User, b"test-aspace"));
+        let aspace = unwrap_some!(VmAspace::create(
+            Type::User,
+            &const { NameArray::from_bytes(b"test-aspace") }
+        ));
 
         let vmar = unwrap_ok!(aspace.root_vmar().unwrap().create_sub_vmar(
             0,
             PAGE_SIZE_USIZE * 64,
             0,
             vmar::flag::CAN_MAP_SPECIFIC | vmar::flag::CAN_MAP_READ | vmar::flag::CAN_MAP_WRITE,
-            b"test vmar",
+            &const { NameArray::from_bytes(b"test vmar") },
         ));
 
         let status = vmar.set_memory_priority(MemoryPriority::High);
@@ -3481,7 +3533,7 @@ mod aspace_rs {
     /// Tests memory priority propagation to a child VMO slice.
     #[test]
     fn vmaspace_priority_slice_test() {
-        let aspace = VmAspace::create(Type::User, b"test-aspace");
+        let aspace = VmAspace::create(Type::User, &const { NameArray::from_bytes(b"test-aspace") });
         assert_true!(aspace.is_some());
         let aspace = aspace.unwrap();
 
@@ -3490,7 +3542,7 @@ mod aspace_rs {
             PAGE_SIZE_USIZE * 64,
             0,
             vmar::flag::CAN_MAP_SPECIFIC | vmar::flag::CAN_MAP_READ | vmar::flag::CAN_MAP_WRITE,
-            b"test vmar",
+            &const { NameArray::from_bytes(b"test vmar") },
         ));
 
         let status = vmar.set_memory_priority(MemoryPriority::High);
@@ -3546,7 +3598,7 @@ mod aspace_rs {
     /// Attempt force a high priority region to be writeable.
     #[test]
     fn vm_mapping_force_writeable_high_priority() {
-        let aspace = VmAspace::create(Type::User, b"test-aspace");
+        let aspace = VmAspace::create(Type::User, &const { NameArray::from_bytes(b"test-aspace") });
         assert_true!(aspace.is_some());
         let aspace = aspace.unwrap();
 
@@ -3556,7 +3608,7 @@ mod aspace_rs {
             PAGE_SIZE_USIZE * 64,
             0,
             vmar::flag::CAN_MAP_SPECIFIC | vmar::flag::CAN_MAP_READ | vmar::flag::CAN_MAP_WRITE,
-            b"test vmar",
+            &const { NameArray::from_bytes(b"test vmar") },
         ));
 
         let vmar = DropGuard::new(vmar, |vmar| {
@@ -3628,7 +3680,7 @@ mod aspace_rs {
                 GB,
                 0,
                 vmar::flag::CAN_MAP_SPECIFIC | vmar::flag::CAN_MAP_READ,
-                b"test vmar",
+                &const { NameArray::from_bytes(b"test vmar") },
             )?;
             self.vmo = Some(vmo);
             self.test_vmar = Some(test_vmar);
@@ -3672,7 +3724,7 @@ mod aspace_rs {
                         vmar::flag::CAN_MAP_READ
                             | vmar::flag::SPECIFIC
                             | vmar::flag::CAN_MAP_SPECIFIC,
-                        b"vmar",
+                        &const { NameArray::from_bytes(b"vmar") },
                     )?;
                 }
             }
@@ -3779,7 +3831,10 @@ mod aspace_rs {
     /// Tests pausable VmAddressRegionEnumerator across VMAR and mapping mutations.
     #[test]
     fn address_region_enumerator_test() {
-        let aspace = unwrap_some!(VmAspace::create(Type::User, b"test aspace"));
+        let aspace = unwrap_some!(VmAspace::create(
+            Type::User,
+            &const { NameArray::from_bytes(b"test aspace") }
+        ));
 
         // Smoke test of a single region.
         {
@@ -4169,12 +4224,21 @@ mod aspace_rs {
     /// Tests `region_list::get_alloc_spot` deterministic gap selection when `prng` is `None`.
     #[test]
     fn region_list_get_alloc_spot_test() {
-        let aspace = unwrap_some!(VmAspace::create(Type::User, b"test aspace"));
+        let aspace = unwrap_some!(VmAspace::create(
+            Type::User,
+            &const { NameArray::from_bytes(b"test aspace") }
+        ));
         let root_vmar = unwrap_some!(aspace.root_vmar());
         let size = 16 * PAGE_SIZE_USIZE;
         let vmar_flags =
             vmar::flag::CAN_MAP_SPECIFIC | vmar::flag::CAN_MAP_READ | vmar::flag::CAN_MAP_WRITE;
-        let test_vmar = unwrap_ok!(root_vmar.create_sub_vmar(0, size, 0, vmar_flags, b"test vmar"));
+        let test_vmar = unwrap_ok!(root_vmar.create_sub_vmar(
+            0,
+            size,
+            0,
+            vmar_flags,
+            &const { NameArray::from_bytes(b"test vmar") }
+        ));
         let base = test_vmar.base();
         let align_pow2 = page::SHIFT as u8;
 
@@ -4198,7 +4262,7 @@ mod aspace_rs {
                 alloc_size,
                 0,
                 vmar::flag::SPECIFIC | vmar_flags,
-                b"sub vmar",
+                &const { NameArray::from_bytes(b"sub vmar") },
             )
         };
 
@@ -4244,12 +4308,21 @@ mod aspace_rs {
     /// Tests `region_list::get_alloc_spot` returning `Status::NO_RESOURCES` when no gap fits.
     #[test]
     fn region_list_get_alloc_spot_no_memory_test() {
-        let aspace = unwrap_some!(VmAspace::create(Type::User, b"test aspace"));
+        let aspace = unwrap_some!(VmAspace::create(
+            Type::User,
+            &const { NameArray::from_bytes(b"test aspace") }
+        ));
         let root_vmar = unwrap_some!(aspace.root_vmar());
         let size = 4 * PAGE_SIZE_USIZE;
         let vmar_flags =
             vmar::flag::CAN_MAP_SPECIFIC | vmar::flag::CAN_MAP_READ | vmar::flag::CAN_MAP_WRITE;
-        let test_vmar = unwrap_ok!(root_vmar.create_sub_vmar(0, size, 0, vmar_flags, b"test vmar"));
+        let test_vmar = unwrap_ok!(root_vmar.create_sub_vmar(
+            0,
+            size,
+            0,
+            vmar_flags,
+            &const { NameArray::from_bytes(b"test vmar") }
+        ));
         let base = test_vmar.base();
         let align_pow2 = page::SHIFT as u8;
 
@@ -4258,7 +4331,7 @@ mod aspace_rs {
             size - PAGE_SIZE_USIZE,
             0,
             vmar::flag::SPECIFIC | vmar_flags,
-            b"sub vmar",
+            &const { NameArray::from_bytes(b"sub vmar") },
         ));
 
         // There is only a 1 page gap, and we are asking for two pages, so `Status::NO_RESOURCES`
@@ -4299,7 +4372,10 @@ mod aspace_rs {
     /// Tests `region_list::get_alloc_spot` with a PRNG and VMAR spot allocation helpers.
     #[test]
     fn region_list_get_alloc_spot_prng_and_helpers_test() {
-        let aspace = unwrap_some!(VmAspace::create(Type::User, b"test aspace"));
+        let aspace = unwrap_some!(VmAspace::create(
+            Type::User,
+            &const { NameArray::from_bytes(b"test aspace") }
+        ));
         let prng = aspace.aslr_prng();
 
         // Exercise `crypto::Prng::rand_int` bounds directly.
@@ -4312,7 +4388,13 @@ mod aspace_rs {
         let size = 4 * PAGE_SIZE_USIZE;
         let vmar_flags =
             vmar::flag::CAN_MAP_SPECIFIC | vmar::flag::CAN_MAP_READ | vmar::flag::CAN_MAP_WRITE;
-        let test_vmar = unwrap_ok!(root_vmar.create_sub_vmar(0, size, 0, vmar_flags, b"test vmar"));
+        let test_vmar = unwrap_ok!(root_vmar.create_sub_vmar(
+            0,
+            size,
+            0,
+            vmar_flags,
+            &const { NameArray::from_bytes(b"test vmar") }
+        ));
         let base = test_vmar.base();
         let align_pow2 = page::SHIFT as u8;
 
@@ -4323,7 +4405,7 @@ mod aspace_rs {
             PAGE_SIZE_USIZE,
             0,
             vmar::flag::SPECIFIC | vmar_flags,
-            b"occupied",
+            &const { NameArray::from_bytes(b"occupied") },
         ));
 
         {
@@ -4438,7 +4520,9 @@ mod aspace_rs {
 
     impl TestRegionList {
         fn new() -> Self {
-            let aspace = VmAspace::create(Type::User, b"test aspace").expect("aspace creation");
+            let aspace =
+                VmAspace::create(Type::User, &const { NameArray::from_bytes(b"test aspace") })
+                    .expect("aspace creation");
             // SAFETY: The region is initialized by `RefPtr::pin_init`, in storage that
             // `allocate_uninit` returned.
             let init =
@@ -4463,7 +4547,7 @@ mod aspace_rs {
                     size,
                     0,
                     RegionOwner::Child(&self.regions),
-                    b"test region",
+                    &const { NameArray::from_bytes(b"test region") },
                 )
             };
             let Ok(test_region) = RefPtr::pin_init(init) else {
@@ -5090,8 +5174,10 @@ mod aspace_rs {
 
             // 4. User address space mapping must still strip write permission for dirty tracking.
             {
-                let user_aspace =
-                    unwrap_some!(VmAspace::create(Type::User, b"map_range_dirty_tracked"));
+                let user_aspace = unwrap_some!(VmAspace::create(
+                    Type::User,
+                    &const { NameArray::from_bytes(b"map_range_dirty_tracked") }
+                ));
                 let _destroy_aspace = DropGuard::new(user_aspace.clone(), |a| {
                     let _ = a.destroy();
                 });

@@ -7,6 +7,8 @@
 use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicPtr, Ordering};
 
+use fbl::NameArray;
+
 use super::descriptor::CODE_64_SELECTOR;
 use super::feature;
 use super::interrupts::{X86_INT_BREAKPOINT, X86InterruptVector};
@@ -259,7 +261,7 @@ pub(super) unsafe fn idt_setup_readonly() {
     let base = unsafe {
         VmAspace::kernel_aspace()
             .alloc_physical(
-                b"idt_readonly",
+                &const { NameArray::from_bytes(b"idt_readonly") },
                 core::mem::size_of::<Idt>(),
                 None,
                 page::SHIFT as u8,

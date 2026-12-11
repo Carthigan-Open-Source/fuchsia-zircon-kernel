@@ -35,6 +35,7 @@ use core::ffi::c_void;
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use debug::{dprintf, ltracef, ltracef_level, tracef};
+use fbl::NameArray;
 use kprint::{kprint, kprintln};
 use page;
 use regio::{MmioBank, MmioPtr, Offset, RwSafe};
@@ -42,6 +43,7 @@ use regio::{MmioBank, MmioPtr, Offset, RwSafe};
 use unittest as _;
 use zbi::DcfgArmGicV2Driver;
 use zx_status::Status;
+use zx_types::ZX_MAX_NAME_LEN;
 
 const LOCAL_TRACE: u32 = 0;
 
@@ -667,7 +669,11 @@ extern "C" fn sgi_halt_handler(_: *mut c_void) {
 /// `[phys_base, phys_base + size)` rounded up to page boundaries is a physical range for which
 /// `ARCH_MMU_FLAG_UNCACHED_DEVICE` is appropriate for all mappings, and creating a read-write
 /// kernel mapping of it is sound.
-unsafe fn map_region(phys_base: u64, size: usize, name: &[u8]) -> Result<*mut c_void, Status> {
+unsafe fn map_region(
+    phys_base: u64,
+    size: usize,
+    name: &NameArray<ZX_MAX_NAME_LEN>,
+) -> Result<*mut c_void, Status> {
     let aspace = VmAspace::kernel_aspace();
     // SAFETY: The caller guarantees that uncached-device is appropriate for all mappings of the
     // physical range, and that creating this mapping is sound.
@@ -747,7 +753,9 @@ pub unsafe fn arm_gicv2_init_post_vm(config: &DcfgArmGicV2Driver) {
     let mmio_phys = MMIO_PHYS.load(Ordering::Relaxed);
     // SAFETY: Uncached-device is appropriate for all mappings of the GICv2 MMIO range, and
     // creating a read-write kernel mapping of it is sound.
-    let gic_base = match unsafe { map_region(mmio_phys, mmio_size, b"gicv2") } {
+    let gic_base = match unsafe {
+        map_region(mmio_phys, mmio_size, &const { NameArray::from_bytes(b"gicv2") })
+    } {
         Ok(ptr) => ptr,
         Err(status) => panic!("Could not allocate GICv2 mmio region: {}\n", status.into_raw()),
     };
@@ -789,7 +797,13 @@ pub unsafe fn arm_gicv2_init_post_vm(config: &DcfgArmGicV2Driver) {
         // map in the gicv2m aperture
         // SAFETY: Uncached-device is appropriate for all mappings of the GICv2m frame, and
         // creating a read-write kernel mapping of it is sound.
-        let frame = unsafe { map_region(msi_frame_phys, regs::GICV2M_FRAME_REG_SIZE, b"gicv2m") };
+        let frame = unsafe {
+            map_region(
+                msi_frame_phys,
+                regs::GICV2M_FRAME_REG_SIZE,
+                &const { NameArray::from_bytes(b"gicv2m") },
+            )
+        };
         let frame_base = match frame {
             Ok(ptr) => ptr,
             Err(status) => {

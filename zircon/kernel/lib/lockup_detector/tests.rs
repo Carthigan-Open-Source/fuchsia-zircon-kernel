@@ -16,6 +16,8 @@ mod lockup_detector_tests {
     use core::sync::atomic::Ordering;
 
     #[cfg(target_arch = "aarch64")]
+    use fbl::NameArray;
+    #[cfg(target_arch = "aarch64")]
     use unittest::{
         assert_eq, assert_err, assert_false, assert_ok, assert_true, expect_true, subtest,
         unwrap_ok, unwrap_some,
@@ -24,6 +26,8 @@ mod lockup_detector_tests {
     use zr::defer;
     #[cfg(target_arch = "aarch64")]
     use zx_status::Status;
+    #[cfg(target_arch = "aarch64")]
+    use zx_types::ZX_MAX_NAME_LEN;
 
     #[cfg(target_arch = "aarch64")]
     use crate::arch_rs::arm64::dap::Arm64DapProcessorState;
@@ -240,9 +244,9 @@ mod lockup_detector_tests {
             const VMAR_FLAGS: u32 = vm_address_region::flag::CAN_MAP_SPECIFIC
                 | vm_address_region::flag::CAN_MAP_READ
                 | vm_address_region::flag::CAN_MAP_WRITE;
-            const NAME: &[u8] = b"lockup_detector test";
+            const NAME: NameArray<ZX_MAX_NAME_LEN> = NameArray::from_bytes(b"lockup_detector test");
             let root_vmar = unwrap_some!(VmAspace::kernel_aspace().root_vmar());
-            let vmar = unwrap_ok!(root_vmar.create_sub_vmar(0, REGION_SIZE, 0, VMAR_FLAGS, NAME));
+            let vmar = unwrap_ok!(root_vmar.create_sub_vmar(0, REGION_SIZE, 0, VMAR_FLAGS, &NAME));
             let vmar = DropGuard::new(vmar, |vmar| {
                 let _ = vmar.destroy();
             });

@@ -958,7 +958,14 @@ mod ktrace_tests {
                 ktrace.with_thread_local_override(unittest::subtest!(|| {
                     expect_true!(KTrace::with_instance(|kt| ptr::eq(kt, &ktrace)));
                     instant!(CAT_IRQ, "suppressed_event", "arg" => 99i32);
-                    instant!(CAT_META, "my_event", "arg1" => 42i32, "arg2" => "hello");
+                    instant!(
+                        CAT_META,
+                        "my_event",
+                        "arg1" => 42i32,
+                        "arg2" => "hello",
+                        "arg3" => &NameArray::<32>::from_bytes(b"name"),
+                        "arg4" => &NameArray::<32>::from_bytes(b"ab\xffcd")
+                    );
                 }))
             };
             (ok, curr_cpu_num() as usize)
@@ -978,9 +985,9 @@ mod ktrace_tests {
 
         let ev_hdr = EventRecordHeader::from(raw_hdr.bits());
         expect_eq!(ev_hdr.record_type(), RecordType::Event);
-        expect_eq!(ev_hdr.record_size(), 7);
+        expect_eq!(ev_hdr.record_size(), 11);
         expect_eq!(ev_hdr.event_type(), EventType::Instant);
-        expect_eq!(ev_hdr.arg_count(), 2);
+        expect_eq!(ev_hdr.arg_count(), 4);
         expect_eq!(ev_hdr.category_ref(), CAT_META.label().id());
         expect_ne!(ev_hdr.name_ref(), 0);
         expect_ne!(payload[0], 0);
@@ -1004,6 +1011,19 @@ mod ktrace_tests {
         expect_eq!(arg2.value_bits(), u32::from(StringRefHeader::inline(5).bits()));
         expect_ne!(arg2.name_ref(), 0);
         expect_true!(arg2_payload.as_bytes() == b"hello\0\0\0");
+
+        let (arg3, arg3_payload) = unwrap_some!(args.next());
+        expect_eq!(arg3.arg_type(), ArgumentType::String);
+        expect_eq!(arg3.value_bits(), u32::from(StringRefHeader::inline(4).bits()));
+        expect_ne!(arg3.name_ref(), 0);
+        expect_true!(arg3_payload.as_bytes() == b"name\0\0\0\0");
+
+        // A name that is not valid UTF-8 is truncated to its valid prefix.
+        let (arg4, arg4_payload) = unwrap_some!(args.next());
+        expect_eq!(arg4.arg_type(), ArgumentType::String);
+        expect_eq!(arg4.value_bits(), u32::from(StringRefHeader::inline(2).bits()));
+        expect_ne!(arg4.name_ref(), 0);
+        expect_true!(arg4_payload.as_bytes() == b"ab\0\0\0\0\0\0");
         expect_true!(args.next().is_none());
         expect_true!(args.is_empty());
     }

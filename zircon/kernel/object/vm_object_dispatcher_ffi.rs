@@ -113,5 +113,5 @@ pub unsafe extern "C" fn rust_vm_object_dispatcher_set_name(
 ) -> zx_status_t {
     // SAFETY: Caller guarantees `name` points to `len` initialized bytes whenever `len > 0`.
     let name_bytes = unsafe { zr::slice_from_raw_parts(name.cast(), len) };
-    Status::result_into_raw(disp.set_name(name_bytes))
+    Status::result_into_raw(disp.set_name_from_bytes(name_bytes))
 }

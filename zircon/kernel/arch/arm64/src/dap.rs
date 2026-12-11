@@ -20,6 +20,7 @@ use coresight::{
     get_designer,
 };
 use debug::{dprintf, ltrace_entry, ltracef};
+use fbl::NameArray;
 use init::{LK_INIT_LEVEL_ARCH, LkInitFlags, LkInitLevel};
 use kprint::kprint;
 #[cfg(console_enabled)]
@@ -253,7 +254,7 @@ fn arm_dap_init(_level: LkInitLevel) {
         // policy for every mapping of it, and mapping it read-write aliases no kernel memory.
         let result = unsafe {
             VmAspace::kernel_aspace().alloc_physical(
-                b"arm dap",
+                &const { NameArray::from_bytes(b"arm dap") },
                 da.size,           // size
                 None,              // requested virtual address
                 page::SHIFT as u8, // alignment log2

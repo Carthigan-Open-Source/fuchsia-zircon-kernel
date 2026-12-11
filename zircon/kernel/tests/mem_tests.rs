@@ -8,6 +8,7 @@
 //! Interactive memory pattern and moving-inversion test console command.
 
 use core::ffi::{c_int, c_void};
+use fbl::NameArray;
 use kprint::kprintln;
 use zx_status::Status;
 
@@ -271,7 +272,7 @@ unsafe extern "C" fn mem_test(argc: c_int, argv: *const CmdArgs, _flags: u32) ->
         // SAFETY: Creating a mapping of a new contiguous VMO is sound.
         let status = unsafe {
             VmAspace::kernel_aspace().alloc_contiguous(
-                b"memtest",
+                &const { NameArray::from_bytes(b"memtest") },
                 len,
                 None,
                 0,

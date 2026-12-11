@@ -19,7 +19,7 @@ use crate::vm::vm_address_region::{
 };
 use crate::vm::vm_object::{VmObject, VmObjectInterface};
 use core::hint;
-use fbl::{Canary, RefPtr};
+use fbl::{Canary, NameArray, RefPtr};
 use ksync::{KMutex, guarded};
 use object_constants_rs as object_constants;
 use pin_init::{PinInit, pin_data, pin_init, pinned_drop};
@@ -214,8 +214,13 @@ impl VmAddressRegionDispatcher {
             return Err(Status::INVALID_ARGS);
         }
 
-        let new_vmar =
-            state.vmar.create_sub_vmar(offset, size, alignment, vmar_flags, b"useralloc")?;
+        let new_vmar = state.vmar.create_sub_vmar(
+            offset,
+            size,
+            alignment,
+            vmar_flags,
+            &const { NameArray::from_bytes(b"useralloc") },
+        )?;
 
         Self::create(new_vmar, state.base_arch_mmu_flags)
     }

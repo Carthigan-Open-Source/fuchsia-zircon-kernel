@@ -268,7 +268,7 @@ mod console {
     use crate::vm::vm_aspace::{Type, VmAspace};
     use core::ffi::{c_int, c_void};
     use core::pin::Pin;
-    use fbl::RefPtr;
+    use fbl::{NameArray, RefPtr};
     use kprint::kprintln;
     use ksync::{KCell, KMutex};
     use lazy_init::{LazyInit, NoCheck};
@@ -420,7 +420,7 @@ mod console {
             // physical range, and creating this mapping is sound.
             let res = unsafe {
                 test_aspace.alloc_physical(
-                    b"physical test",
+                    &const { NameArray::from_bytes(b"physical test") },
                     size,
                     None,
                     align,
@@ -448,7 +448,7 @@ mod console {
             // SAFETY: Creating a mapping of a new contiguous VMO is sound.
             let res = unsafe {
                 test_aspace.alloc_contiguous(
-                    b"contig test",
+                    &const { NameArray::from_bytes(b"contig test") },
                     args[2].arg_uint as usize,
                     None,
                     align,
@@ -474,13 +474,13 @@ mod console {
             });
             kprintln!("VmAspace::FreeRegion returns {}", err);
         } else if subcmd == "create_aspace" {
-            let aspace = VmAspace::create(Type::User, b"test");
+            let aspace = VmAspace::create(Type::User, &const { NameArray::from_bytes(b"test") });
             kprintln!(
                 "VmAspace::Create aspace {:#x}",
                 aspace.as_ref().map_or(0, |aspace| RefPtr::as_ptr(aspace).expose_provenance())
             );
         } else if subcmd == "create_test_aspace" {
-            let aspace = VmAspace::create(Type::User, b"test");
+            let aspace = VmAspace::create(Type::User, &const { NameArray::from_bytes(b"test") });
             kprintln!(
                 "VmAspace::Create aspace {:#x}",
                 aspace.as_ref().map_or(0, |aspace| RefPtr::as_ptr(aspace).expose_provenance())

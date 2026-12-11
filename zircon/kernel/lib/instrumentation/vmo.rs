@@ -8,7 +8,7 @@
 
 use core::mem::MaybeUninit;
 
-use fbl::RefPtr;
+use fbl::{NameArray, RefPtr};
 use kprint::{kformat, kprint};
 use zr::slice_from_raw_parts;
 use zx_status::Status;
@@ -100,7 +100,8 @@ struct SymbolizerFile {
 }
 
 impl SymbolizerFile {
-    const VMO_NAME: &[u8] = b"i/logs/vmzircon.symbolizer";
+    const VMO_NAME: NameArray<ZX_MAX_NAME_LEN> =
+        NameArray::from_bytes(b"i/logs/vmzircon.symbolizer");
 
     fn new() -> Self {
         let status =
@@ -129,7 +130,7 @@ impl SymbolizerFile {
             VmObjectDispatcher::create(self.vmo.vmo(), self.pos as u64, InitialMutability::Mutable);
         assert!(status.is_ok());
         let (handle, rights) = status.unwrap();
-        let status = handle.dispatcher().set_name(Self::VMO_NAME);
+        let status = handle.dispatcher().set_name(&Self::VMO_NAME);
         debug_assert!(status.is_ok());
         HandleOwner::make(handle, rights)
     }
@@ -327,7 +328,9 @@ mod tests {
         let vmo = unwrap_ok!(VmObjectPaged::create(pmm::ALLOC_FLAG_ANY, 0, page::SIZE as u64));
         let (khandle, rights) =
             unwrap_ok!(VmObjectDispatcher::create(vmo.vmo(), 64, InitialMutability::Mutable));
-        expect_ok!(khandle.dispatcher().set_name(b"data/test.vmo"));
+        expect_ok!(
+            khandle.dispatcher().set_name(&const { NameArray::from_bytes(b"data/test.vmo") })
+        );
         let handle = HandleOwner::make(khandle, rights & !ZX_RIGHT_WRITE);
 
         let data = InstrumentationDataVmo {

@@ -1451,7 +1451,7 @@ mod tests {
     use core::mem::{DropGuard, MaybeUninit};
     use core::ptr::NonNull;
     use core::sync::atomic::{AtomicUsize, Ordering};
-    use fbl::{HasRefCount, Recyclable, RefCounted, RefPtr};
+    use fbl::{HasRefCount, NameArray, Recyclable, RefCounted, RefPtr};
     use kalloc::{AllocError, Box};
     use pin_init::stack_pin_init;
     use unittest::{
@@ -2220,7 +2220,10 @@ mod tests {
         assert_ok!(contig.decommit_range(0, PAGE_SIZE));
 
         let user = DropGuard::new(
-            unwrap_some!(VmAspace::create(AspaceType::User, b"dd_pf_drain")),
+            unwrap_some!(VmAspace::create(
+                AspaceType::User,
+                &const { NameArray::from_bytes(b"dd_pf_drain") },
+            )),
             |aspace| {
                 let _ = aspace.destroy();
             },

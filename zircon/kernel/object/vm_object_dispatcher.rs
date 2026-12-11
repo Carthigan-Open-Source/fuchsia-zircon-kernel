@@ -22,7 +22,7 @@ use crate::vm::vm_object::{
 use crate::vm::vm_object_paged::VmObjectPaged;
 use boot_options::BootOptions;
 use debug::ltracef;
-use fbl::{Canary, RefPtr};
+use fbl::{Canary, NameArray, RefPtr};
 use ksync::{KMutex, LockToken, guarded};
 use object_constants_rs as object_constants;
 use pin_init::{PinInit, pin_data, pin_init, pinned_drop};
@@ -315,9 +315,16 @@ impl VmObjectDispatcher {
     }
 
     /// Sets the name of the underlying VMO.
-    pub fn set_name(&self, name: &[u8]) -> Result<(), Status> {
+    pub fn set_name(&self, name: &NameArray<ZX_MAX_NAME_LEN>) -> Result<(), Status> {
         self.state().canary.assert();
         self.vmo().set_name(name)
+    }
+
+    /// Sets the name of the underlying VMO. Characters after the first NUL byte in `name` are
+    /// ignored.
+    pub fn set_name_from_bytes(&self, name: &[u8]) -> Result<(), Status> {
+        self.state().canary.assert();
+        self.vmo().set_name_from_bytes(name)
     }
 
     /// Invoked when the last handle to this dispatcher is closed.
@@ -908,6 +915,7 @@ mod tests {
     use crate::user_copy::UserInOutPtr;
     use crate::vm::stream_size_manager::StreamSizeManager;
     use crate::vm::vm_object_paged::VmObjectPaged;
+    use fbl::NameArray;
     use zx_status::Status;
     use zx_types::{
         ZX_CACHE_POLICY_CACHED, ZX_CACHE_POLICY_UNCACHED, ZX_INFO_VMO_IMMUTABLE,
@@ -1079,7 +1087,7 @@ mod tests {
         .expect("failed to create VmObjectDispatcher");
         let disp = handle.dispatcher();
 
-        unittest::assert_ok!(disp.set_name(b"test-vmo"));
+        unittest::assert_ok!(disp.set_name(&NameArray::from_bytes(b"test-vmo")));
         let mut name_buf = [0u8; ZX_MAX_NAME_LEN];
         unittest::assert_ok!(disp.get_name(&mut name_buf));
         unittest::expect_true!(&name_buf[..8] == b"test-vmo");

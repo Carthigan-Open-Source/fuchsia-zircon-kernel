@@ -256,7 +256,7 @@ impl<W: VmarMapsInfoWriter> VmEnumerator for AspaceEnumerator<'_, W> {
     ) -> Status {
         if self.available < self.max {
             let entry = zx_info_maps_t {
-                name: vmar.name().into_array(),
+                name: *vmar.name().as_array(),
                 base: vmar.base().0,
                 size: vmar.size(),
                 depth: (depth as usize) + self.depth_offset,
@@ -295,7 +295,7 @@ pub fn get_vm_aspace_maps(
 
     if max > 0 {
         let entry = zx_info_maps_t {
-            name: target_aspace.name().into_array(),
+            name: *target_aspace.name().as_array(),
             base: target_aspace.base(),
             size: target_aspace.size(),
             depth: 0,

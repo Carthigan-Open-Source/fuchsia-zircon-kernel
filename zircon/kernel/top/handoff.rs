@@ -326,10 +326,11 @@ init::lk_init_hook!(TimelineCounters, timeline_counters, init::LK_INIT_LEVEL_PLA
 ///
 /// The kernel physmap must be initialized (`post_handoff_bootstrap`), and `phys_vmo` must describe
 /// page-aligned, wired physical pages owned exclusively by the kernel and not already wrapped in
-/// any VMO.
+/// any VMO, and `phys_vmo` must satisfy [`PhysVmo::name_array`].
 unsafe fn create_phys_vmo(phys_vmo: &PhysVmo) -> RefPtr<VmObject> {
-    let name = phys_vmo.name();
-    debug_assert!(!name.is_empty());
+    // SAFETY: Caller guarantees `phys_vmo` satisfies `PhysVmo::name_array`'s preconditions.
+    let name = unsafe { phys_vmo.name_array() };
+    debug_assert!(!name.as_bytes().is_empty());
 
     let size_bytes = phys_vmo.size_bytes::<PAGE_SIZE>();
     debug_assert!(is_page_rounded(phys_vmo.addr));
@@ -344,7 +345,7 @@ unsafe fn create_phys_vmo(phys_vmo: &PhysVmo) -> RefPtr<VmObject> {
     assert!(status.is_ok());
     let vmo = status.unwrap();
 
-    let status = vmo.vmo().set_name(name.as_bytes());
+    let status = vmo.vmo().set_name(name);
     debug_assert!(status.is_ok());
 
     phys_vmo.log(c"VM");
@@ -369,7 +370,7 @@ fn create_handle(vmo: RefPtr<VmObject>, stream_size: usize, writable: bool) -> H
 ///
 /// The kernel physmap must be initialized (`post_handoff_bootstrap`), and `phys_vmo` must describe
 /// page-aligned, wired physical pages owned exclusively by the kernel and not already wrapped in
-/// any VMO.
+/// any VMO, and `phys_vmo` must satisfy [`PhysVmo::name_array`].
 unsafe fn create_phys_vmo_handle(phys_vmo: &PhysVmo, writable: bool) -> HandleOwner {
     // SAFETY: Forwarded from caller.
     create_handle(unsafe { create_phys_vmo(phys_vmo) }, phys_vmo.stream_size, writable)
@@ -386,7 +387,7 @@ fn create_stub_vmo_handle() -> HandleOwner {
 /// Temporary hand-off memory backing `image.vmar` must still be mapped and live, the kernel
 /// physmap must be initialized (`post_handoff_bootstrap`), and `image.vmo` must describe
 /// page-aligned, wired physical pages owned exclusively by the kernel and not already wrapped in
-/// any VMO.
+/// any VMO, and `image.vmo` must satisfy [`PhysVmo::name_array`].
 unsafe fn create_phys_elf(image: &PhysElfImage) -> HandoffEndElf {
     debug_assert!(image.vmar.base == 0);
     let mut elf = HandoffEndElf {
@@ -476,13 +477,15 @@ pub extern "C" fn KernelPhysicalAddressOf(va: usize) -> usize {
 ///
 /// # Safety
 ///
-/// Must be called at most once on the primary CPU after all consumers of `gPhysHandoff` and
-/// temporary hand-off memory have completed, with no remaining references into temporary hand-off
-/// memory.
+/// Must be called at most once on the primary CPU after `post_handoff_bootstrap` initialized
+/// `gPhysHandoff` from `physboot` (so `PhysHandoff` and its `PhysVmo` / `PhysElfImage` entries
+/// satisfy [`PhysVmo::name_array`], physmap, and exclusive-wired-page preconditions) and after
+/// all consumers of `gPhysHandoff` and temporary hand-off memory have completed, with no
+/// remaining references into temporary hand-off memory.
 pub unsafe fn end_handoff() -> HandoffEnd {
-    // SAFETY: Caller guarantees `gPhysHandoff` is still valid prior to hand-off teardown, temporary
-    // hand-off memory remains live until `vm_end_handoff` below, and each handed-off `PhysVmo` is
-    // wrapped into a VMO only once here.
+    // SAFETY: Caller guarantees `gPhysHandoff`, initialized by `physboot`, is still valid prior to
+    // hand-off teardown, temporary hand-off memory remains live until `vm_end_handoff` below, and
+    // each handed-off `PhysVmo` is wrapped into a VMO only once here.
     let end = unsafe {
         let handoff = PhysHandoff::get();
         // If the number of extra VMOs from physboot is less than the number of VMOs

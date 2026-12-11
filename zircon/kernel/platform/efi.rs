@@ -25,7 +25,7 @@ use efi::{
     EFI_UNSUPPORTED, EfiGuid, EfiMemoryAttributesTableHeader, EfiMemoryDescriptor,
     EfiRuntimeServices, EfiStatus, EfiSystemTable,
 };
-use fbl::RefPtr;
+use fbl::{NameArray, RefPtr};
 use handoff::PhysHandoff;
 use kprint::kprint;
 use memalloc::{NormalizedRangeIterator, NormalizedRangeUncheckedIterator, Range};
@@ -254,7 +254,9 @@ unsafe fn init_efi_services(efi_system_table: u64) -> Result<(), Status> {
     }
 
     // Create a new address space.
-    let Some(efi_aspace) = VmAspace::create(Type::LowKernel, b"uefi") else {
+    let Some(efi_aspace) =
+        VmAspace::create(Type::LowKernel, &const { NameArray::from_bytes(b"uefi") })
+    else {
         return Err(Status::NO_RESOURCES);
     };
     let efi_aspace = DropGuard::new(efi_aspace, |efi_aspace| {

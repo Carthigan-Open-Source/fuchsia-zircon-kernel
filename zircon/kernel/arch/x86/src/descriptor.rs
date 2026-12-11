@@ -9,6 +9,8 @@
 use core::mem::{offset_of, size_of};
 use core::sync::atomic::{AtomicUsize, Ordering};
 
+use fbl::NameArray;
+
 use super::mp::{
     PERCPU_CPU_NUM_OFFSET, PERCPU_DEFAULT_TSS_OFFSET, PERCPU_DIRECT_OFFSET,
     PERCPU_INTERRUPT_STACKS_NMI_OFFSET, PERCPU_KERNEL_SP_OFFSET,
@@ -440,7 +442,13 @@ pub(super) unsafe fn gdt_setup() {
     let vmar = VmAspace::kernel_aspace()
         .root_vmar()
         .expect("kernel root_vmar")
-        .create_sub_vmar(0, GDT_SIZE, page::SHIFT as u8, vmar_flags, b"gdt_vmar")
+        .create_sub_vmar(
+            0,
+            GDT_SIZE,
+            page::SHIFT as u8,
+            vmar_flags,
+            &const { NameArray::from_bytes(b"gdt_vmar") },
+        )
         .expect("create_sub_vmar failed for gdt_vmar");
 
     // Can only create a protection boundary at page boundaries, so round up the gdt to the next

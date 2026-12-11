@@ -33,7 +33,6 @@ use crate::userabi::vdso::VDso;
 use ::page as kernel_page;
 use core::alloc::Layout;
 use core::cell::UnsafeCell;
-use core::ffi::CStr;
 use core::hint;
 use core::mem::{ManuallyDrop, MaybeUninit, offset_of};
 use core::ops::Deref;
@@ -998,14 +997,14 @@ impl VmAddressRegion {
         size: usize,
         vmar_flags: u32,
         owner: RegionOwner<'_>,
-        name: &[u8],
+        name: &NameArray<ZX_MAX_NAME_LEN>,
     ) -> impl PinInit<Self> {
         pin_init!(Self {
             // SAFETY: The result is stored as the `common` field of this `VmAddressRegion`, and
             // `is_mapping` is `false`.
             common: unsafe { RegionOrMappingCommon::new(base, size, vmar_flags, owner, false) },
             canary: ManuallyDrop::new(Canary::new()),
-            name: NameArray::from_bytes(name),
+            name: *name,
             // SAFETY: `PinnedDrop::drop` drops `subregions` in place, and no later initializer
             // fails.
             subregions <- unsafe { pin_init_manually_drop(region_list::Subregions::new()) },
@@ -1039,7 +1038,7 @@ impl VmAddressRegion {
                 // We add in CAN_RWX_FLAGS above, since an address space can't usefully
                 // contain a process without all of these.
                 RegionOwner::Root(aspace),
-                b"root",
+                &const { NameArray::from_bytes(b"root") },
             )
         }
     }
@@ -1108,7 +1107,7 @@ impl VmAddressRegion {
         vmo: Option<RefPtr<VmObject>>,
         vmo_offset: u64,
         arch_mmu_flags: ArchMmuFlags,
-        name: &[u8],
+        name: &NameArray<ZX_MAX_NAME_LEN>,
     ) -> Result<(OwnedVmAddressRegionOrMapping, VAddr), Status> {
         // SAFETY: `size` is page aligned. If `vmo` is `Some`, `vmo_offset` is page aligned and
         // `vmo_offset + size as u64` does not overflow. If `vmar_flags` contains
@@ -1169,7 +1168,7 @@ impl VmAddressRegion {
         vmo: Option<RefPtr<VmObject>>,
         vmo_offset: u64,
         arch_mmu_flags: ArchMmuFlags,
-        name: &[u8],
+        name: &NameArray<ZX_MAX_NAME_LEN>,
     ) -> Result<(OwnedVmAddressRegionOrMapping, VAddr), Status> {
         let vmar: OwnedVmAddressRegionOrMapping;
         let (new_base, memory_priority) = {
@@ -1406,7 +1405,7 @@ impl VmAddressRegion {
         size: usize,
         align_pow2: u8,
         vmar_flags: u32,
-        name: &[u8],
+        name: &NameArray<ZX_MAX_NAME_LEN>,
     ) -> Result<RefPtr<VmAddressRegion>, Status> {
         if !kernel_page::is_page_rounded(size) {
             hint::cold_path();
@@ -1579,7 +1578,7 @@ impl VmAddressRegion {
                 vmo_offset,
                 arch_mmu_flags,
                 // Only sub-VMARs are named.
-                b"",
+                &NameArray::EMPTY,
             )
         }?;
         let mapping = res.into_region_or_mapping().err().expect("res is a mapping");
@@ -2838,7 +2837,7 @@ impl VmAddressRegion {
     /// reference into the rest of that large page may be live.
     pub unsafe fn reserve_space(
         &self,
-        name: &CStr,
+        name: &NameArray<ZX_MAX_NAME_LEN>,
         base: VAddr,
         size: usize,
         arch_mmu_flags: ArchMmuFlags,
@@ -2856,7 +2855,6 @@ impl VmAddressRegion {
         // allocate any physical pages and we would never modify the PTE except for the permission
         // change below caused by protect.
         let vmo = VmObjectPaged::create(pmm::ALLOC_FLAG_ANY, 0, 0)?;
-        let name = name.to_bytes();
         let _ = vmo.vmo().set_name(name);
 
         // Set the cache policy on the VMO to match arch_mmu_flags to squelch a warning elsewhere

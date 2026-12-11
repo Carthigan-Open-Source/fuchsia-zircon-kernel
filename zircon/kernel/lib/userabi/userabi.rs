@@ -40,7 +40,7 @@ use core::sync::atomic::Ordering;
 use core::{mem, slice};
 use debug::{dprintf, kernel_oops};
 use elf::{initial_stack_pointer, map_handoff_elf};
-use fbl::{RefPtr, Vector};
+use fbl::{NameArray, RefPtr, Vector};
 use page::SIZE as PAGE_SIZE;
 use resource::get_resource_handle;
 use zr::{defer, slice_from_raw_parts_mut};
@@ -50,10 +50,10 @@ use zx_types::ZX_RSRC_KIND_IOPORT;
 #[cfg(target_arch = "aarch64")]
 use zx_types::ZX_RSRC_KIND_SMC;
 use zx_types::{
-    ZX_KOID_INVALID, ZX_RIGHT_EXECUTE, ZX_RIGHT_WRITE, ZX_RSRC_KIND_IRQ, ZX_RSRC_KIND_MMIO,
-    ZX_RSRC_KIND_SYSTEM, ZX_TASK_RETCODE_CRITICAL_PROCESS_KILL, ZX_VM_CAN_MAP_READ,
-    ZX_VM_CAN_MAP_SPECIFIC, ZX_VM_CAN_MAP_WRITE, ZX_VM_PERM_READ, ZX_VM_PERM_WRITE, ZX_VM_SPECIFIC,
-    zx_vaddr_t,
+    ZX_KOID_INVALID, ZX_MAX_NAME_LEN, ZX_RIGHT_EXECUTE, ZX_RIGHT_WRITE, ZX_RSRC_KIND_IRQ,
+    ZX_RSRC_KIND_MMIO, ZX_RSRC_KIND_SYSTEM, ZX_TASK_RETCODE_CRITICAL_PROCESS_KILL,
+    ZX_VM_CAN_MAP_READ, ZX_VM_CAN_MAP_SPECIFIC, ZX_VM_CAN_MAP_WRITE, ZX_VM_PERM_READ,
+    ZX_VM_PERM_WRITE, ZX_VM_SPECIFIC, zx_vaddr_t,
 };
 
 pub struct VmoBuffer {
@@ -161,9 +161,10 @@ impl Deref for File<'_> {
     }
 }
 
-const STACK_VMO_NAME: &[u8] = b"userboot-initial-stack";
-const CRASHLOG_VMO_NAME: &[u8] = b"crashlog";
-const BOOT_OPTIONS_VMO_NAME: &[u8] = b"boot-options.txt";
+const STACK_VMO_NAME: NameArray<ZX_MAX_NAME_LEN> = NameArray::from_bytes(b"userboot-initial-stack");
+const CRASHLOG_VMO_NAME: NameArray<ZX_MAX_NAME_LEN> = NameArray::from_bytes(b"crashlog");
+const BOOT_OPTIONS_VMO_NAME: NameArray<ZX_MAX_NAME_LEN> =
+    NameArray::from_bytes(b"boot-options.txt");
 
 define_kcounter!(TIMELINE_USERBOOT, "boot.timeline.userboot", Sum);
 define_kcounter!(INIT_TIME, "init.userboot.time.msec", Sum);
@@ -238,7 +239,7 @@ impl Userboot {
     ) -> Result<usize, Status> {
         let stack_vmo =
             VmObjectPaged::create(ALLOC_FLAG_ANY | ALLOC_FLAG_CAN_WAIT, 0, stack_size as u64)?;
-        let _ = stack_vmo.vmo().set_name(STACK_VMO_NAME);
+        let _ = stack_vmo.vmo().set_name(&STACK_VMO_NAME);
 
         let vmar_size = stack_size + PAGE_SIZE;
         let (vmar_handle, _vmar_rights) = root_vmar.allocate(
@@ -318,7 +319,7 @@ fn crashlog_to_vmo() -> Result<(RefPtr<VmObject>, usize), Status> {
         }
     }
 
-    let _ = crashlog_vmo.vmo().set_name(CRASHLOG_VMO_NAME);
+    let _ = crashlog_vmo.vmo().set_name(&CRASHLOG_VMO_NAME);
 
     // Stash the recovered crashlog so that it may be inspected later from the
     // kernel console.
@@ -376,7 +377,7 @@ fn bootstrap_vmos(
             // A failure to write is of no consequence.
             let _ = writeln!(boot_options, "{name}={value}");
         });
-        let _ = boot_options.vmo().set_name(BOOT_OPTIONS_VMO_NAME);
+        let _ = boot_options.vmo().set_name(&BOOT_OPTIONS_VMO_NAME);
         let boot_options_handle =
             get_vmo_handle(Some(boot_options.vmo()), false, boot_options.stream_size() as u64)?;
         push_handle(boot_options_handle);
@@ -406,7 +407,7 @@ fn bootstrap_vmos(
     // a raw pointer, and no kernel code dereferences those pages once unmapped
     // (`vmo_stream_size()` only subtracts linker-symbol addresses).
     let kcountdesc_vmo = unsafe { VmObjectPaged::create_from_wired_pages_raw(data, size, true) }?;
-    let _ = kcountdesc_vmo.vmo().set_name(DESCRIPTOR_VMO_NAME);
+    let _ = kcountdesc_vmo.vmo().set_name(&const { NameArray::from_bytes(DESCRIPTOR_VMO_NAME) });
     let kcountdesc_handle =
         get_vmo_handle(Some(kcountdesc_vmo.vmo()), true, CounterDesc.vmo_stream_size() as u64)?;
     push_handle(kcountdesc_handle);
@@ -421,14 +422,14 @@ fn bootstrap_vmos(
     // Leak a reference to the kcounters VMO so that the kcounters memory always
     // remains valid, even if userspace closes the last handle.
     mem::forget(kcounters_vmo.clone());
-    let _ = kcounters_vmo.vmo().set_name(ARENA_VMO_NAME);
+    let _ = kcounters_vmo.vmo().set_name(&const { NameArray::from_bytes(ARENA_VMO_NAME) });
     let kcounters_handle =
         get_vmo_handle(Some(kcounters_vmo.vmo()), true, CounterArena.vmo_stream_size() as u64)?;
     push_handle(kcounters_handle);
 
     // midr.txt
     {
-        const MIDR_TXT: &[u8] = b"midr.txt";
+        const MIDR_TXT: NameArray<ZX_MAX_NAME_LEN> = NameArray::from_bytes(b"midr.txt");
         let mut midr_txt = VmoBuffer::new()?;
         let mut midr_txt_file = File::new(&mut midr_txt);
         #[cfg(all(target_arch = "aarch64", debug_assertions))]
@@ -436,7 +437,7 @@ fn bootstrap_vmos(
         #[cfg(not(all(target_arch = "aarch64", debug_assertions)))]
         let _ = &mut midr_txt_file;
         if midr_txt.stream_size() > 0 {
-            let _ = midr_txt.vmo().set_name(MIDR_TXT);
+            let _ = midr_txt.vmo().set_name(&MIDR_TXT);
         }
         let midr_handle =
             get_vmo_handle(Some(midr_txt.vmo()), false, midr_txt.stream_size() as u64)?;

@@ -13,9 +13,9 @@ use super::thread_dispatcher::ThreadDispatcher;
 use crate::arch_rs::ArchExceptionContext;
 use crate::vm::vm_aspace::{ShareOpt, VmAspace};
 use core::mem::MaybeUninit;
-use fbl::RefPtr;
+use fbl::{NameArray, RefPtr};
 use zx_status::Status;
-use zx_types::{zx_koid_t, zx_status_t, zx_vaddr_t};
+use zx_types::{ZX_MAX_NAME_LEN, zx_koid_t, zx_status_t, zx_vaddr_t};
 
 unsafe extern "C" {
     /// Allocates and constructs a `ProcessDispatcher`, initializing `out_handle` with a
@@ -78,13 +78,12 @@ unsafe extern "C" {
     ///
     /// `state` must point to a valid, uninitialized `ShareableProcessState` (`share_count > 0`)
     /// to which the caller has exclusive access (no prior or concurrent calls to initialize or
-    /// read `futex_context` / `aspace`), and `aspace_name` must point to a NUL-terminated C
-    /// string.
+    /// read `futex_context` / `aspace`).
     pub(super) fn cpp_shareable_process_state_initialize(
         state: *mut ShareableProcessState,
         aspace_base: zx_vaddr_t,
         aspace_size: usize,
-        aspace_name: *const core::ffi::c_char,
+        aspace_name: &NameArray<ZX_MAX_NAME_LEN>,
         share_opt: ShareOpt,
     ) -> bool;
 

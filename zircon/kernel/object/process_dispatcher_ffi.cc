@@ -66,12 +66,10 @@ FFI_ALWAYS_INLINE void cpp_shareable_process_state_decrement_share_count(
 }
 
 // TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE bool cpp_shareable_process_state_initialize(ShareableProcessState* state,
-                                                              vaddr_t aspace_base,
-                                                              size_t aspace_size,
-                                                              const char* aspace_name,
-                                                              VmAspace::ShareOpt share_opt) {
-  return state->Initialize(aspace_base, aspace_size, aspace_name, share_opt);
+FFI_ALWAYS_INLINE bool cpp_shareable_process_state_initialize(
+    ShareableProcessState* state, vaddr_t aspace_base, size_t aspace_size,
+    const char (*aspace_name)[ZX_MAX_NAME_LEN], VmAspace::ShareOpt share_opt) {
+  return state->Initialize(aspace_base, aspace_size, *aspace_name, share_opt);
 }
 
 // TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.

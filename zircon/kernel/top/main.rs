@@ -239,8 +239,10 @@ unsafe fn lk_main_post_thread_init(handoff_time: EarlyTicks) -> ! {
         // enable virtual memory
         dprintf!(SPEW, "initializing vm\n");
         // `vm_init` runs once, after `vm_init_preheap` and `heap_init` and before the
-        // `LK_INIT_LEVEL_VM` hooks enable break-before-make. Physboot maps each `PhysVmar` with
-        // its `PhysMapping` permissions, and no Rust reference into those mappings is live yet.
+        // `LK_INIT_LEVEL_VM` hooks enable break-before-make. Physboot populated `gPhysHandoff`
+        // (including `PhysVmar` and `PhysMapping` names satisfying `PhysVmar::name_array` and
+        // `PhysMapping::name_array`), maps each `PhysVmar` with its `PhysMapping` permissions,
+        // and no Rust reference into those mappings is live yet.
         crate::vm::vm::vm_init();
         lk_primary_cpu_init_level(LK_INIT_LEVEL_VM, LK_INIT_LEVEL_INTC - 1);
 
@@ -347,8 +349,9 @@ extern "C" fn bootstrap2(_arg: *mut c_void) -> i32 {
 
     // End hand-off before shell initialization, as we want kernel state to be
     // 'finalized' before we run any kernel scripts (e.g., for unit-testing).
-    // SAFETY: All hand-off consumers up through `LK_INIT_LEVEL_USER - 1` have completed, and no
-    // references into temporary hand-off memory remain live.
+    // SAFETY: `post_handoff_bootstrap` initialized `gPhysHandoff` from `physboot`, all hand-off
+    // consumers up through `LK_INIT_LEVEL_USER - 1` have completed, and no references into
+    // temporary hand-off memory remain live.
     let handoff_end = unsafe { end_handoff() };
 
     // Give the kernel shell an opportunity to run. If it exits this function, continue booting.

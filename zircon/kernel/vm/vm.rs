@@ -24,7 +24,7 @@ use core::hint;
 use core::mem::ManuallyDrop;
 use core::pin::Pin;
 use debug::ltrace_entry;
-use fbl::RefPtr;
+use fbl::{NameArray, RefPtr};
 use handoff::{PhysHandoff, PhysMapping, PhysMapping_Permissions, PhysMapping_Type, PhysVmar};
 use lazy_init::{LazyInit, NoCheck};
 
@@ -155,23 +155,26 @@ fn to_arch_mmu_flags(perms: PhysMapping_Permissions, type_: PhysMapping_Type) ->
 ///
 /// # Safety
 ///
-/// `vmar` is in the kernel aspace, only the current CPU is online, and each entry in `mappings`
-/// has valid kernel MMU permissions and cache type for its range. Nothing may access the range of
-/// any entry of `mappings` in a way that its permissions do not permit, no Rust reference into a
-/// permissionless range (or mutable reference into a read-only range) may be live, and if
+/// `vmar` is in the kernel aspace, only the current CPU is online, and each entry in
+/// `mappings` was initialized by `physboot` (satisfying [`PhysMapping::name_array`]) and has
+/// valid kernel MMU permissions and cache type for its range. Nothing may access the range of
+/// any entry of `mappings` in a way that its permissions do not permit, no Rust reference into
+/// a permissionless range (or mutable reference into a read-only range) may be live, and if
 /// splitting a partly covered large page may perform break-before-make, nothing may rely on the
 /// rest of that large page staying mapped or hold a live Rust reference into it.
 ///
 /// For KASAN shadow mapping (`#[cfg(sanitize = "address")]`), the caller must ensure this is only
-/// called during single-threaded early boot (`vm_init`) with valid `physboot`-initialized kernel
-/// `PhysMapping` entries within the KASAN shadow-mapped kernel address space.
+/// called during single-threaded early boot (`vm_init`) with kernel `PhysMapping` entries within
+/// the KASAN shadow-mapped kernel address space.
 unsafe fn register_mappings(mappings: &[PhysMapping], vmar: &VmAddressRegion) {
     for mapping in mappings {
+        // SAFETY: Caller guarantees `mapping` satisfies `PhysMapping::name_array`'s preconditions.
+        let name = unsafe { mapping.name_array() };
         // SAFETY: Caller upholds `reserve_space`'s preconditions for `vmar`, `mapping`, its
         // permissions and cache type, and any partly covered large page.
         let status = unsafe {
             vmar.reserve_space(
-                mapping.name(),
+                name,
                 VAddr(mapping.vaddr),
                 mapping.size,
                 to_arch_mmu_flags(mapping.perms, mapping.type_),
@@ -195,7 +198,9 @@ unsafe fn register_mappings(mappings: &[PhysMapping], vmar: &VmAddressRegion) {
 /// # Safety
 ///
 /// Must only be called during single-threaded `vm_init` while temporary hand-off memory backing
-/// `phys_vmar` and its mappings remains mapped, with a valid `physboot`-initialized `phys_vmar`.
+/// `phys_vmar` and its mappings remains mapped, with a valid `physboot`-initialized `phys_vmar`
+/// whose name and mapping names satisfy [`PhysVmar::name_array`] and
+/// [`PhysMapping::name_array`].
 /// Nothing may access the range of any mapping of `phys_vmar` in a way that its permissions do
 /// not permit, no Rust reference into a permissionless mapping (or mutable reference into a
 /// read-only mapping) may be live, and if splitting a partly covered large page may perform
@@ -214,13 +219,15 @@ unsafe fn register_vmar(phys_vmar: &PhysVmar) -> RefPtr<VmAddressRegion> {
             phys_vmar.size,
             0,
             to_vmar_flags(perms),
-            phys_vmar.name().to_bytes(),
+            // SAFETY: Single-threaded `vm_init` ensures no concurrent writes, and the caller
+            // guarantees `phys_vmar` satisfies `PhysVmar::name_array`'s NUL-padding preconditions.
+            unsafe { phys_vmar.name_array() },
         )
         .unwrap();
     // SAFETY: Caller guarantees `phys_vmar` is valid and temporary hand-off memory is mapped
     // during single-threaded `vm_init`. `vmar` is in the kernel aspace, only the current CPU is
-    // online, and caller upholds the mapping permission, live-reference, and partly-covered
-    // large-page requirements for `phys_vmar`.
+    // online, and caller upholds the mapping permission, live-reference, partly-covered
+    // large-page, and `PhysMapping::name_array` requirements for `phys_vmar`.
     unsafe { register_mappings(phys_vmar.mappings(), &vmar) };
 
     vmar
@@ -310,7 +317,7 @@ pub(crate) unsafe fn vm_init_preheap() {
                 heap_bytes,
                 vmar_flag::CAN_MAP_SPECIFIC | vmar_flag::CAN_MAP_READ | vmar_flag::CAN_MAP_WRITE,
                 RegionOwner::Child(&root_vmar),
-                b"kernel heap",
+                &const { NameArray::from_bytes(b"kernel heap") },
             )
         };
         // SAFETY: `KERNEL_HEAP_VMAR` is initialized at most once during single-threaded early boot
@@ -344,7 +351,8 @@ pub(crate) unsafe fn vm_init_preheap() {
 /// Must be called at most once during single-threaded early boot after `vm_init_preheap` and
 /// `heap_init` (prior to enabling break-before-make at `LK_INIT_LEVEL_VM`), while `gPhysHandoff`
 /// is a valid `physboot` hand-off whose `PhysVmar` mappings match active page-table permissions
-/// with no conflicting live Rust references.
+/// with no conflicting live Rust references and whose `PhysVmar` and `PhysMapping` names satisfy
+/// [`PhysVmar::name_array`] and [`PhysMapping::name_array`].
 pub(crate) unsafe fn vm_init() {
     ltrace_entry!();
 
@@ -380,7 +388,9 @@ pub(crate) unsafe fn vm_init() {
     for phys_vmar in phys_vmars {
         // SAFETY: Called during single-threaded `vm_init` prior to enabling break-before-make,
         // while valid `physboot` hand-off mappings are mapped in place with matching
-        // `PhysMapping` permissions and no conflicting live Rust references.
+        // `PhysMapping` permissions, no conflicting live Rust references, and `PhysVmar` /
+        // `PhysMapping` names satisfying `PhysVmar::name_array` and
+        // `PhysMapping::name_array`.
         let vmar = unsafe { register_vmar(phys_vmar) };
         let res = handoff_vmars.push_back(vmar);
         assert!(res.is_ok());
@@ -391,7 +401,8 @@ pub(crate) unsafe fn vm_init() {
 
     // SAFETY: Called during single-threaded `vm_init` prior to enabling break-before-make, while
     // valid `physboot` temporary hand-off memory is mapped read-write with matching `PhysMapping`
-    // permissions and no conflicting live Rust references.
+    // permissions, no conflicting live Rust references, and `PhysVmar` / `PhysMapping` names
+    // satisfying `PhysVmar::name_array` and `PhysMapping::name_array`.
     let temporary_vmar = unsafe { register_vmar(handoff.temporary_vmar()) };
     // SAFETY: `vm_init` runs once during single-threaded early boot before `vm_end_handoff`, so no
     // concurrent access to `TEMPORARY_HANDOFF_VMAR` can occur.

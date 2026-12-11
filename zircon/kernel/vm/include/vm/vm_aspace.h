@@ -39,6 +39,10 @@ class VmAspace : public fbl::RefCounted<VmAspace>, public fbl::Recyclable<VmAspa
   //
   // The returned aspace will start at |base| and span |size|.
   //
+  // All bytes of |name| must be initialized, |name| must contain a NUL at or before
+  // |ZX_MAX_NAME_LEN - 1|, and every byte after the first NUL must be zero (passing an array
+  // without a NUL or with uninitialized/non-zero trailing bytes is UB across the Rust FFI).
+  //
   // If |share_opt| is ShareOpt::Shared, we're creating a shared address space, and the underlying
   // ArchVmAspace will be initialized using the `InitShared` method instead of the normal
   // `Init` method.
@@ -54,8 +58,8 @@ class VmAspace : public fbl::RefCounted<VmAspace>, public fbl::Recyclable<VmAspa
     Restricted,
     Shared,
   };
-  static fbl::RefPtr<VmAspace> Create(vaddr_t base, size_t size, Type type, const char* name,
-                                      ShareOpt share_opt);
+  static fbl::RefPtr<VmAspace> Create(vaddr_t base, size_t size, Type type,
+                                      const char (&name)[ZX_MAX_NAME_LEN], ShareOpt share_opt);
 
   // Destroy this address space.
   //
@@ -86,8 +90,11 @@ static_assert(ktl::is_standard_layout_v<VmAspace>);
 
 extern "C" {
 void rust_vm_aspace_recycle(VmAspace* aspace);
+// |name| must be non-null, fully initialized, NUL-terminated at or before |ZX_MAX_NAME_LEN - 1|,
+// and zeroed in every byte after its first NUL.
 VmAspace* rust_vm_aspace_create_with_opts(vaddr_t base, size_t size, VmAspace::Type type,
-                                          const char* name, VmAspace::ShareOpt share_opt);
+                                          const char (*name)[ZX_MAX_NAME_LEN],
+                                          VmAspace::ShareOpt share_opt);
 zx_status_t rust_vm_aspace_destroy(VmAspace* aspace);
 VmAspace* rust_vm_aspace_kernel_aspace();
 ArchVmAspace* rust_vm_aspace_arch_aspace(VmAspace* aspace);
@@ -98,8 +105,9 @@ inline ArchVmAspace& VmAspace::arch_aspace() { return *rust_vm_aspace_arch_aspac
 inline VmAspace* VmAspace::kernel_aspace() { return rust_vm_aspace_kernel_aspace(); }
 
 inline fbl::RefPtr<VmAspace> VmAspace::Create(vaddr_t base, size_t size, Type type,
-                                              const char* name, ShareOpt share_opt) {
-  return fbl::ImportFromRawPtr(rust_vm_aspace_create_with_opts(base, size, type, name, share_opt));
+                                              const char (&name)[ZX_MAX_NAME_LEN],
+                                              ShareOpt share_opt) {
+  return fbl::ImportFromRawPtr(rust_vm_aspace_create_with_opts(base, size, type, &name, share_opt));
 }
 
 inline void VmAspace::fbl_recycle() { rust_vm_aspace_recycle(this); }

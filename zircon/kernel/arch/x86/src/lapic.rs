@@ -17,6 +17,7 @@ use crate::vm::arch_vm_aspace::{
 };
 use crate::vm::vm_aspace::VmAspace;
 use debug::dprintf;
+use fbl::NameArray;
 use kprint::kprint;
 use libarch::x86::device_memory_barrier;
 use zx_status::Status;
@@ -185,7 +186,7 @@ pub fn apic_vm_init() {
         // range, and creating this mapping is sound.
         let res = unsafe {
             kernel_aspace.alloc_physical(
-                b"lapic",
+                &const { NameArray::from_bytes(b"lapic") },
                 page::SIZE,
                 None,
                 page::SHIFT as u8,

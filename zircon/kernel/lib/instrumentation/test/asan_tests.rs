@@ -17,6 +17,8 @@ mod tests {
     use core::ptr;
 
     use fbl::Array;
+    #[cfg(not(target_arch = "x86_64"))]
+    use fbl::NameArray;
     use unittest::{assert_eq, assert_ne, expect_eq, expect_true, unwrap_ok};
     #[cfg(not(target_arch = "x86_64"))]
     use unittest::{assert_ok, unwrap_some};
@@ -328,7 +330,7 @@ mod tests {
                 /*size=*/ (2 * page::SIZE) << ASAN_SHIFT,
                 /*align_pow2=*/ ASAN_SHIFT as u8,
                 /*vmar_flags=*/ vmar_flag::CAN_MAP_READ | vmar_flag::CAN_MAP_WRITE,
-                b"kasan_test_remap_shadow",
+                &const { NameArray::from_bytes(b"kasan_test_remap_shadow") },
             ));
 
             let test_vmar_shadow_start = test_addr2shadow(test_vmar.base().0);

@@ -23,13 +23,12 @@ use crate::vm::page_source::{
 use crate::vm::vm::{vm_ktrace_duration, vm_ktrace_flow_begin, vm_ktrace_flow_end};
 use boot_options::BootOptions;
 use core::cell::UnsafeCell;
-use core::ffi::CStr;
 use core::mem::offset_of;
 use core::pin::Pin;
 use core::ptr::NonNull;
 use fbl::{
-    DoublyLinkedList, DoublyLinkedListContainable, DoublyLinkedListNode, Recyclable, RefPtr,
-    ref_counted,
+    DoublyLinkedList, DoublyLinkedListContainable, DoublyLinkedListNode, NameArray, Recyclable,
+    RefPtr, ref_counted,
 };
 use ksync::{KMutex, LockToken, guarded, kcell_init};
 use pin_init::{pin_data, pinned_drop};
@@ -301,16 +300,6 @@ fn waited_too_long(waited: u32) -> bool {
     BootOptions::get().userpager_overtime_timeout_seconds > 0
         && u64::from(waited).wrapping_mul(BootOptions::get().userpager_overtime_wait_seconds)
             >= BootOptions::get().userpager_overtime_timeout_seconds
-}
-
-/// Returns the prefix of `name` up to its first NUL byte as a string.
-#[inline(never)]
-fn name_prefix(name: &[u8]) -> &str {
-    let bytes = CStr::from_bytes_until_nul(name).map_or(name, CStr::to_bytes);
-    match core::str::from_utf8(bytes) {
-        Ok(s) => s,
-        Err(e) => core::str::from_utf8(&bytes[..e.valid_up_to()]).unwrap_or(""),
-    }
 }
 
 /// Returns the trace label for the page request type `ty`.
@@ -947,16 +936,14 @@ impl PageProvider for PagerProxy {
     }
 
     /// Retrieves the debug name for this page provider.
-    fn get_debug_name(&self, name: &mut [u8; ZX_MAX_NAME_LEN]) {
+    fn get_debug_name(&self) -> NameArray<ZX_MAX_NAME_LEN> {
         ksync::lock!(let guard = self.lock_mtx());
         match *guard.pager() {
             Some(pager) => {
                 // SAFETY: `pager` is `Some` under `mtx`, so the dispatcher is live (see `pager`).
-                unsafe { pager.as_ref() }.get_debug_name(name);
+                unsafe { pager.as_ref() }.get_debug_name()
             }
-            None => {
-                name[0] = 0;
-            }
+            None => NameArray::EMPTY,
         }
     }
 
@@ -965,21 +952,17 @@ impl PageProvider for PagerProxy {
     fn dump(&self, depth: u32, max_items: u32) {
         ksync::lock!(let guard = self.lock_mtx());
         let mut printer = dump::DepthPrinter::console(depth as usize);
-        let mut name = [0u8; ZX_MAX_NAME_LEN];
-        match *guard.pager() {
+        let name = match *guard.pager() {
             Some(pager) => {
                 // SAFETY: `pager` is `Some` under `mtx`, so the dispatcher is live (see `pager`).
-                unsafe { pager.as_ref() }.get_debug_name(&mut name);
+                unsafe { pager.as_ref() }.get_debug_name()
             }
-            None => {
-                let closed = b"<closed>";
-                name[..closed.len()].copy_from_slice(closed);
-            }
-        }
+            None => const { NameArray::from_bytes(b"<closed>") },
+        };
         dump::emit!(
             printer,
             "pager_dispatcher <{}> page_source {:p} key {}",
-            name_prefix(&name),
+            name,
             guard.page_source().as_ref().map_or(core::ptr::null(), RefPtr::as_ptr),
             self.key
         );

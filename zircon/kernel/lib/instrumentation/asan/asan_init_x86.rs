@@ -10,6 +10,7 @@ use core::ffi::c_void;
 use core::mem::MaybeUninit;
 use core::ptr;
 
+use fbl::NameArray;
 use kprint::kprintln;
 
 use crate::arch_rs::ops::zero_page;
@@ -321,7 +322,7 @@ pub(super) unsafe fn arch_asan_late_init() {
     // tables and we are reserving its virtual address range in the root kernel VMAR during boot.
     let status = unsafe {
         VmAspace::kernel_aspace().root_vmar().unwrap().reserve_space(
-            c"kasan-shadow",
+            &const { NameArray::from_bytes(b"kasan-shadow") },
             VAddr(KASAN_SHADOW_OFFSET),
             ASAN_SHADOW_SIZE,
             ARCH_MMU_FLAG_CACHED | ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE,

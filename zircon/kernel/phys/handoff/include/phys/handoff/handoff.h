@@ -92,10 +92,11 @@ struct PhysVmObject {
 
   constexpr void set_name(std::string_view new_name) {
     ZX_DEBUG_ASSERT(new_name.size() < name.size());
-    new_name.copy(name.data(), name.size() - 1);
-    name[new_name.size()] = '\0';
+    name = {};
+    new_name.substr(0, new_name.find('\0')).copy(name.data(), name.size() - 1);
   }
 
+  // Must contain a NUL with every byte after the first NUL zeroed (borrowed by Rust NameArray).
   Name name{};
 };
 static_assert(std::is_default_constructible_v<PhysVmObject>);
