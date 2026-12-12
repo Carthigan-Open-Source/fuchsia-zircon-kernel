@@ -48,6 +48,7 @@ group("tests") {
     "refcount:tests",
     "region-alloc:tests",
     "runtests-utils:tests",
+    "sysconfig-client:tests",
     "sysmem-version:tests",
     "test-exceptions:tests",
     "trace-engine:tests",
