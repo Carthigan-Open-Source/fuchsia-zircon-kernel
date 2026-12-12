@@ -8,7 +8,7 @@
 
 use core::sync::atomic::{Ordering, compiler_fence};
 use debug::dprintf;
-use handoff::ArchPhysHandoff;
+use phys_handoff::ArchHandoff;
 
 #[allow(dead_code)]
 const LOCAL_TRACE: u32 = 0;
@@ -389,10 +389,10 @@ pub(super) fn riscv64_init_percpu() {
 ///
 /// The caller must call this once on the boot CPU with interrupts disabled during early handoff,
 /// and `arch_handoff` must be non-null, properly aligned, point to the initialized
-/// `ArchPhysHandoff` populated by physboot for this hardware (including valid `Optional`
+/// `ArchHandoff` populated by physboot for this hardware (including valid `Optional`
 /// discriminants and accurate `cpu_features`), and remain unmodified for the duration of this
 /// call.
-pub(crate) unsafe fn post_handoff_bootstrap(arch_handoff: *const ArchPhysHandoff) {
+pub(crate) unsafe fn post_handoff_bootstrap(arch_handoff: *const ArchHandoff) {
     debug_assert!(!arch_handoff.is_null());
     // SAFETY: Caller guarantees `arch_handoff` is non-null, properly aligned, initialized, and
     // unmodified for the duration of this call.
@@ -402,7 +402,7 @@ pub(crate) unsafe fn post_handoff_bootstrap(arch_handoff: *const ArchPhysHandoff
     super::mp::riscv64_mp_early_init_percpu(hart_id, 0);
     // SAFETY: Caller guarantees this runs once on the boot CPU with interrupts disabled during
     // early handoff, before any other CPU or thread can read the feature globals, and that
-    // `arch_handoff` is the valid `ArchPhysHandoff` populated by physboot for this hardware.
+    // `arch_handoff` is the valid `ArchHandoff` populated by physboot for this hardware.
     unsafe { super::feature::riscv64_feature_early_init(arch_handoff) };
 }
 

@@ -6,7 +6,7 @@
 
 //! Kernel driver handoff initialization stages.
 
-use handoff::PhysHandoff;
+use phys_handoff::Handoff;
 
 use crate::platform_rs::debug::{
     uart_driver_handoff_early, uart_driver_handoff_late, uart_driver_handoff_post_vm,
@@ -21,7 +21,7 @@ use crate::platform_rs::debug::{
 /// Must be called once during single-threaded early kernel boot, on the boot CPU with interrupts
 /// disabled, before secondary CPUs are started, with the valid physboot `handoff` reference while
 /// temporary handoff memory remains mapped.
-pub unsafe fn driver_handoff_early(handoff: &PhysHandoff) {
+pub unsafe fn driver_handoff_early(handoff: &Handoff) {
     // SAFETY: Caller upholds the one-time single-threaded early boot contract on the boot CPU with
     // interrupts disabled before secondary CPUs start, with a valid `handoff` while temporary
     // handoff memory remains mapped.
@@ -43,7 +43,7 @@ pub unsafe fn driver_handoff_early(handoff: &PhysHandoff) {
 /// Must be called once during post-VM kernel boot, on the boot CPU after [`driver_handoff_early`]
 /// has run (passed the same valid physboot `handoff` reference) and after the VM system is ready,
 /// before secondary CPUs are started, and before any `gic_*` hardware interface calls run.
-pub unsafe fn driver_handoff_post_vm(handoff: &PhysHandoff) {
+pub unsafe fn driver_handoff_post_vm(handoff: &Handoff) {
     uart_driver_handoff_post_vm(&handoff.uart);
     // SAFETY: Caller upholds the one-time post-VM boot contract on the boot CPU after
     // `driver_handoff_early` (with the same valid `handoff`), after VM setup, before secondary CPUs
@@ -72,7 +72,7 @@ pub unsafe fn driver_handoff_post_vm(handoff: &PhysHandoff) {
 /// - `handoff` contains valid physboot-supplied peripheral addresses.
 /// - This call is ordered with respect to any `hw_rng_*` calls as required by `hw_rng_register`
 ///   (no concurrent `hw_rng_*` calls; happens-before both ways).
-pub unsafe fn driver_handoff_late(handoff: &PhysHandoff) {
+pub unsafe fn driver_handoff_late(handoff: &Handoff) {
     // SAFETY: Caller upholds the one-time late boot contract, prior early/post-VM handoff with the
     // same `handoff`, temporary handoff memory mapping, valid physboot peripheral addresses, and
     // UART / `hw_rng_*` ordering preconditions.

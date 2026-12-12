@@ -7,7 +7,7 @@
 //! Kernel thread stack ABI: the sizes and guard regions of the machine stack and, when enabled,
 //! the unsafe stack and shadow call stack.
 
-use handoff::ZirconAbiSpec_Stack;
+use phys_handoff::ZirconAbiSpecStack;
 
 /// Stack size building blocks shared by the stack specifications below.
 pub mod internal {
@@ -52,7 +52,7 @@ pub mod internal {
 }
 
 /// The machine stack specification.
-pub const MACHINE_STACK: ZirconAbiSpec_Stack = ZirconAbiSpec_Stack {
+pub const MACHINE_STACK: ZirconAbiSpecStack = ZirconAbiSpecStack {
     size_bytes: internal::MACHINE_STACK_SIZE,
     lower_guard_size_bytes: internal::STACK_GUARD_REGION_SIZE,
     upper_guard_size_bytes: internal::STACK_GUARD_REGION_SIZE,
@@ -60,7 +60,7 @@ pub const MACHINE_STACK: ZirconAbiSpec_Stack = ZirconAbiSpec_Stack {
 
 /// The unsafe stack specification.
 #[cfg(sanitize = "safestack")]
-pub const UNSAFE_STACK: ZirconAbiSpec_Stack = ZirconAbiSpec_Stack {
+pub const UNSAFE_STACK: ZirconAbiSpecStack = ZirconAbiSpecStack {
     size_bytes: internal::UNSAFE_STACK_SIZE,
     lower_guard_size_bytes: internal::STACK_GUARD_REGION_SIZE,
     upper_guard_size_bytes: internal::STACK_GUARD_REGION_SIZE,
@@ -68,7 +68,7 @@ pub const UNSAFE_STACK: ZirconAbiSpec_Stack = ZirconAbiSpec_Stack {
 
 /// The shadow call stack specification.
 #[cfg(sanitize = "shadow-call-stack")]
-pub const SHADOW_CALL_STACK: ZirconAbiSpec_Stack = ZirconAbiSpec_Stack {
+pub const SHADOW_CALL_STACK: ZirconAbiSpecStack = ZirconAbiSpecStack {
     size_bytes: internal::SHADOW_CALL_STACK_SIZE,
     lower_guard_size_bytes: internal::STACK_GUARD_REGION_SIZE,
     upper_guard_size_bytes: internal::STACK_GUARD_REGION_SIZE,
@@ -80,7 +80,7 @@ pub const SHADOW_CALL_STACK: ZirconAbiSpec_Stack = ZirconAbiSpec_Stack {
 #[cfg(ktest)]
 #[unittest::suite(name = "thread_stack")]
 mod tests {
-    use handoff::{ZirconAbiSpec, ZirconAbiSpec_Stack};
+    use phys_handoff::{ZirconAbiSpec, ZirconAbiSpecStack};
     use unittest::expect_eq;
 
     // SAFETY: Declaring this `safe` is sound because reads of it can never be UB:
@@ -98,15 +98,15 @@ mod tests {
     }
 
     /// The value that `kZirconAbiSpec` has for a stack that is not enabled.
-    const NO_STACK: ZirconAbiSpec_Stack =
-        ZirconAbiSpec_Stack { size_bytes: 0, lower_guard_size_bytes: 0, upper_guard_size_bytes: 0 };
+    const NO_STACK: ZirconAbiSpecStack =
+        ZirconAbiSpecStack { size_bytes: 0, lower_guard_size_bytes: 0, upper_guard_size_bytes: 0 };
 
     /// Expects `$rust` to match `$abi` field by field. This is a macro rather than a function
     /// because `expect_eq!` records failures in the enclosing `#[test]` function.
     macro_rules! expect_stack_eq {
         ($rust:expr, $abi:expr) => {{
-            let rust: &ZirconAbiSpec_Stack = $rust;
-            let abi: &ZirconAbiSpec_Stack = $abi;
+            let rust: &ZirconAbiSpecStack = $rust;
+            let abi: &ZirconAbiSpecStack = $abi;
             expect_eq!(rust.size_bytes, abi.size_bytes);
             expect_eq!(rust.lower_guard_size_bytes, abi.lower_guard_size_bytes);
             expect_eq!(rust.upper_guard_size_bytes, abi.upper_guard_size_bytes);

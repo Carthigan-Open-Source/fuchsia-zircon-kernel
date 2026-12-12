@@ -30,6 +30,7 @@ cfg_select! {
 
 mod boot_constants;
 mod ptr;
+mod zircon_abi_spec;
 
 pub use arch::*;
 pub use libarch::EarlyTicks;
@@ -45,21 +46,21 @@ use region_alloc::RegionSpan;
 unsafe extern "C" {
     // Matches `gPhysHandoff` defined in `zircon/kernel/top/handoff.rs`.
     #[link_name = "gPhysHandoff"]
-    static mut PHYS_HANDOFF: *mut PhysHandoff;
+    static mut PHYS_HANDOFF: *mut Handoff;
 }
 
-impl PhysBootTimes {
+impl BootTimes {
     /// Returns the early boot timestamp sampled at `i`.
-    pub const fn get(&self, i: PhysBootTimes_Index) -> EarlyTicks {
+    pub const fn get(&self, i: BootTimesIndex) -> EarlyTicks {
         self.timestamps_[i as usize]
     }
 }
 
-impl PhysVmObject {
+impl VmObject {
     /// Returns the NUL-terminated name of this hand-off VM object.
     #[inline]
     pub fn name(&self) -> &CStr {
-        CStr::from_bytes_until_nul(&self.name).expect("PhysVmObject::name is NUL-terminated")
+        CStr::from_bytes_until_nul(&self.name).expect("VmObject::name is NUL-terminated")
     }
 
     /// Returns the name of this hand-off VM object.
@@ -70,7 +71,7 @@ impl PhysVmObject {
     /// after its first NUL (e.g., as initialized by `physboot`), and that `self.name` is not
     /// modified for the returned borrow's lifetime.
     #[inline]
-    pub unsafe fn name_array(&self) -> &NameArray<{ size_of::<PhysVmObject_Name>() }> {
+    pub unsafe fn name_array(&self) -> &NameArray<{ size_of::<VmObjectName>() }> {
         // SAFETY: The caller upholds the byte-tail and immutability preconditions on `self.name`.
         unsafe { NameArray::from_array_ref(&self.name) }
     }
@@ -83,10 +84,10 @@ impl PhysVmObject {
     }
 }
 
-impl PhysVmo {
+impl Vmo {
     /// Maximum number of extra VMOs expected in the hand-off beyond the
     /// explicitly enumerated ones.
-    pub const MAX_EXTRA_HANDOFF_PHYS_VMOS: usize = PhysVmo_kMaxExtraHandoffPhysVmos;
+    pub const MAX_EXTRA_HANDOFF_PHYS_VMOS: usize = Vmo_kMaxExtraHandoffPhysVmos;
 
     /// Returns the page-aligned size of the VMO's physical memory range.
     pub const fn size_bytes<const PAGE_SIZE: usize>(&self) -> usize {
@@ -102,18 +103,18 @@ impl PhysVmo {
     ///
     /// # Safety
     ///
-    /// `self._base` must satisfy [`PhysVmObject::name_array`] (for example, initialized by
+    /// `self._base` must satisfy [`VmObject::name_array`] (for example, initialized by
     /// `physboot` and not concurrently modified).
     #[inline]
-    pub unsafe fn name_array(&self) -> &NameArray<{ size_of::<PhysVmObject_Name>() }> {
-        // SAFETY: The caller guarantees `self._base` satisfies `PhysVmObject::name_array`.
+    pub unsafe fn name_array(&self) -> &NameArray<{ size_of::<VmObjectName>() }> {
+        // SAFETY: The caller guarantees `self._base` satisfies `VmObject::name_array`.
         unsafe { self._base.name_array() }
     }
 
     /// Logs this VMO's physical range and name with `prefix`.
     pub fn log(&self, prefix: &CStr) {
         const {
-            assert!(size_of::<PhysVmObject_Name>() - 3 == 29);
+            assert!(size_of::<VmObjectName>() - 3 == 29);
         }
         kprintln!(
             "{:s}: | [0x{:016x}, 0x{:016x}) | VMO  | {:<29s}|",
@@ -125,31 +126,31 @@ impl PhysVmo {
     }
 }
 
-impl PhysElfImage {
+impl ElfImage {
     /// Sentinel value in `vmar.mappings[n].paddr` indicating zero-fill pages
-    /// rather than pages backed by `PhysVmo`.
-    pub const ZERO_FILL: usize = PhysElfImage_kZeroFill;
+    /// rather than pages backed by `Vmo`.
+    pub const ZERO_FILL: usize = ElfImage_kZeroFill;
 }
 
-impl PhysMapping {
+impl Mapping {
     /// Returns the name of this mapping.
     ///
     /// # Safety
     ///
-    /// `self._base` must satisfy [`PhysVmObject::name_array`] (for example, initialized by
+    /// `self._base` must satisfy [`VmObject::name_array`] (for example, initialized by
     /// `physboot` and not concurrently modified).
     #[inline]
-    pub unsafe fn name_array(&self) -> &NameArray<{ size_of::<PhysVmObject_Name>() }> {
-        // SAFETY: The caller guarantees `self._base` satisfies `PhysVmObject::name_array`.
+    pub unsafe fn name_array(&self) -> &NameArray<{ size_of::<VmObjectName>() }> {
+        // SAFETY: The caller guarantees `self._base` satisfies `VmObject::name_array`.
         unsafe { self._base.name_array() }
     }
 
     /// Logs this mapping's physical range, permissions, name, and virtual range with `prefix`.
     pub fn log(&self, prefix: &CStr) {
         const {
-            assert!(size_of::<PhysVmObject_Name>() - 3 == 29);
+            assert!(size_of::<VmObjectName>() - 3 == 29);
         }
-        // Aligns columns with `PhysVmo::log` and `PhysVmar::log` (40-char physical range,
+        // Aligns columns with `Vmo::log` and `Vmar::log` (40-char physical range,
         // 4-char type/perms, 29-char name, virtual range).
         let desc = self.perms.desc();
         kprintln!(
@@ -165,20 +166,24 @@ impl PhysMapping {
     }
 }
 
-impl PhysMapping_Permissions {
+impl MappingPermissions {
+    pub const READABLE: u8 = MappingPermissions_kReadable;
+    pub const WRITABLE: u8 = MappingPermissions_kWritable;
+    pub const EXECUTABLE: u8 = MappingPermissions_kExecutable;
+
     #[inline]
     pub const fn readable(self) -> bool {
-        (self.perms_ & PhysMapping_Permissions_kReadable) != 0
+        (self.perms_ & Self::READABLE) != 0
     }
 
     #[inline]
     pub const fn writable(self) -> bool {
-        (self.perms_ & PhysMapping_Permissions_kWritable) != 0
+        (self.perms_ & Self::WRITABLE) != 0
     }
 
     #[inline]
     pub const fn executable(self) -> bool {
-        (self.perms_ & PhysMapping_Permissions_kExecutable) != 0
+        (self.perms_ & Self::EXECUTABLE) != 0
     }
 
     /// Returns the 3-character `rwx` permission summary (e.g. `b"rw-"`).
@@ -192,16 +197,16 @@ impl PhysMapping_Permissions {
     }
 }
 
-impl PhysVmar {
+impl Vmar {
     /// Returns the name of this VMAR.
     ///
     /// # Safety
     ///
-    /// `self._base` must satisfy [`PhysVmObject::name_array`] (for example, initialized by
+    /// `self._base` must satisfy [`VmObject::name_array`] (for example, initialized by
     /// `physboot` and not concurrently modified).
     #[inline]
-    pub unsafe fn name_array(&self) -> &NameArray<{ size_of::<PhysVmObject_Name>() }> {
-        // SAFETY: The caller guarantees `self._base` satisfies `PhysVmObject::name_array`.
+    pub unsafe fn name_array(&self) -> &NameArray<{ size_of::<VmObjectName>() }> {
+        // SAFETY: The caller guarantees `self._base` satisfies `VmObject::name_array`.
         unsafe { self._base.name_array() }
     }
 
@@ -209,16 +214,16 @@ impl PhysVmar {
     ///
     /// # Safety
     ///
-    /// The caller must ensure that `self` is a valid `PhysVmar` initialized by `physboot`, no
+    /// The caller must ensure that `self` is a valid `Vmar` initialized by `physboot`, no
     /// concurrent write to `gPhysHandoff` (such as from `post_handoff_bootstrap` or `end_handoff`)
     /// occurs, and temporary hand-off memory backing `self.mappings` remains mapped and unmodified
     /// for the duration of this call.
     #[inline]
     pub unsafe fn log(&self, prefix: &CStr) {
         const {
-            assert!(size_of::<PhysVmObject_Name>() - 3 == 29);
+            assert!(size_of::<VmObjectName>() - 3 == 29);
         }
-        // Aligns columns with `PhysVmo::log` and `PhysMapping::log` (empty 40-char physical
+        // Aligns columns with `Vmo::log` and `Mapping::log` (empty 40-char physical
         // range column, 4-char "VMAR" tag, 29-char name, virtual range).
         kprintln!(
             "{:s}: | {:>40s} | VMAR | {:<29s}| [0x{:016x}, 0x{:016x})",
@@ -228,7 +233,7 @@ impl PhysVmar {
             self.base,
             self.base.wrapping_add(self.size),
         );
-        // SAFETY: Caller guarantees `self` is a valid `PhysVmar` initialized by `physboot`, no
+        // SAFETY: Caller guarantees `self` is a valid `Vmar` initialized by `physboot`, no
         // concurrent write to `gPhysHandoff` occurs, and temporary hand-off memory backing
         // `self.mappings` remains mapped and unmodified for the duration of this call.
         for mapping in unsafe { self.mappings() } {
@@ -240,14 +245,14 @@ impl PhysVmar {
     ///
     /// # Safety
     ///
-    /// The caller must ensure that `self` is a valid `PhysVmar` initialized by `physboot`, no
+    /// The caller must ensure that `self` is a valid `Vmar` initialized by `physboot`, no
     /// concurrent write to `gPhysHandoff` (such as from `post_handoff_bootstrap` or `end_handoff`)
     /// occurs, and temporary hand-off memory backing `self.mappings` remains mapped and unmodified
     /// for the duration of this call.
     #[inline]
-    pub unsafe fn permissions(&self) -> PhysMapping_Permissions {
-        let mut perms = PhysMapping_Permissions { perms_: 0 };
-        // SAFETY: Caller guarantees `self` is a valid `PhysVmar` initialized by `physboot`, no
+    pub unsafe fn permissions(&self) -> MappingPermissions {
+        let mut perms = MappingPermissions { perms_: 0 };
+        // SAFETY: Caller guarantees `self` is a valid `Vmar` initialized by `physboot`, no
         // concurrent write to `gPhysHandoff` occurs, and temporary hand-off memory backing
         // `self.mappings` remains mapped and unmodified for the duration of this call.
         for mapping in unsafe { self.mappings() } {
@@ -260,29 +265,32 @@ impl PhysVmar {
     ///
     /// # Safety
     ///
-    /// The caller must ensure that `self` is a valid `PhysVmar` initialized by `physboot`, no
+    /// The caller must ensure that `self` is a valid `Vmar` initialized by `physboot`, no
     /// concurrent write to `gPhysHandoff` (such as from `post_handoff_bootstrap` or `end_handoff`)
     /// occurs, and temporary hand-off memory backing `self.mappings` remains mapped and unmodified
     /// for the lifetime of the returned slice.
     #[inline]
-    pub unsafe fn mappings(&self) -> &[PhysMapping] {
-        // SAFETY: Caller guarantees `self` is a valid `PhysVmar` initialized by `physboot`, no
+    pub unsafe fn mappings(&self) -> &[Mapping] {
+        // SAFETY: Caller guarantees `self` is a valid `Vmar` initialized by `physboot`, no
         // concurrent write to `gPhysHandoff` occurs, and temporary hand-off memory backing
         // `self.mappings` remains mapped and unmodified for the lifetime of the returned slice.
         unsafe { self.mappings.as_slice() }
     }
 }
 
-/// Compile-time check that `span`'s element type (`elfldltl::Elf<>::Addr`) matches
+/// Compile-time check that `slice`'s element type (`elfldltl::Elf<>::Addr`) matches
 /// `unsafe extern "C" fn()` in size and alignment.
-fn assert_init_array_elem<T, L>(_: &PhysHandoffSpan<T, L>) {
+fn assert_init_array_elem<T, L>(_: &Slice<T, L>) {
     const {
         assert!(size_of::<T>() == size_of::<unsafe extern "C" fn()>());
         assert!(align_of::<T>() == align_of::<unsafe extern "C" fn()>());
     }
 }
 
-impl PhysHandoff {
+impl Handoff {
+    /// The expected value of `magic`.
+    pub const MAGIC: u64 = Handoff_kMagic;
+
     /// Returns the raw `gPhysHandoff` pointer (null before `post_handoff_bootstrap` or after
     /// `end_handoff`).
     ///
@@ -295,7 +303,7 @@ impl PhysHandoff {
         unsafe { PHYS_HANDOFF.cast_const() }
     }
 
-    /// Returns a shared reference to the global `PhysHandoff` structure.
+    /// Returns a shared reference to the global `Handoff` structure.
     ///
     /// # Safety
     ///
@@ -306,7 +314,7 @@ impl PhysHandoff {
     pub unsafe fn get<'a>() -> &'a Self {
         // SAFETY: Caller guarantees `gPhysHandoff` has been initialized and temporary handoff
         // memory has not yet been freed by `end_handoff`.
-        unsafe { Self::as_ptr().as_ref() }.expect("PhysHandoff::get() called with null pointer")
+        unsafe { Self::as_ptr().as_ref() }.expect("Handoff::get() called with null pointer")
     }
 
     /// Invokes the ELF `DT_INIT_ARRAY` constructors handed off from physboot.
@@ -319,7 +327,7 @@ impl PhysHandoff {
         assert_init_array_elem(&self.init_array);
         let ptr = self.init_array.as_ptr().cast::<unsafe extern "C" fn()>();
         let len = self.init_array.len();
-        // SAFETY: `self.init_array` is a kernel-image span of `len` non-null relocated
+        // SAFETY: `self.init_array` is a kernel-image slice of `len` non-null relocated
         // `DT_INIT_ARRAY` constructor function pointers (`elfldltl::Elf<>::Addr`, whose size and
         // alignment match `unsafe extern "C" fn()` as verified at compile time above) residing in
         // immutable kernel RELRO/RODATA.
@@ -333,18 +341,18 @@ impl PhysHandoff {
         }
     }
 
-    /// Returns the temporary handoff slice of extra `PhysVmo`s.
+    /// Returns the temporary handoff slice of extra `Vmo`s.
     ///
     /// # Safety
     ///
-    /// The caller must ensure that `self` is a valid `PhysHandoff` initialized by `physboot`, no
+    /// The caller must ensure that `self` is a valid `Handoff` initialized by `physboot`, no
     /// concurrent write to `gPhysHandoff` (such as from `post_handoff_bootstrap` or `end_handoff`)
     /// occurs, and temporary hand-off memory backing `self.extra_vmos` remains mapped and
     /// unmodified for the lifetime of the returned slice (in particular, the slice must not be
     /// used after `end_handoff()`).
     #[inline]
-    pub unsafe fn extra_vmos(&self) -> &[PhysVmo] {
-        // SAFETY: Caller guarantees `self` is a valid `PhysHandoff` initialized by `physboot`, no
+    pub unsafe fn extra_vmos(&self) -> &[Vmo] {
+        // SAFETY: Caller guarantees `self` is a valid `Handoff` initialized by `physboot`, no
         // concurrent write to `gPhysHandoff` occurs, and temporary hand-off memory backing
         // `self.extra_vmos` remains mapped and unmodified for the lifetime of the returned slice.
         unsafe { self.extra_vmos.as_slice() }
@@ -354,11 +362,11 @@ impl PhysHandoff {
     ///
     /// # Safety
     ///
-    /// The caller must ensure `self` is a valid `PhysHandoff` initialized by `physboot`, no
+    /// The caller must ensure `self` is a valid `Handoff` initialized by `physboot`, no
     /// concurrent write to `gPhysHandoff` occurs, and temporary hand-off memory backing
     /// `self.heap_vmar` remains mapped and unmodified for the lifetime of the returned reference.
     #[inline]
-    pub unsafe fn heap_vmar(&self) -> Option<&PhysVmar> {
+    pub unsafe fn heap_vmar(&self) -> Option<&Vmar> {
         // SAFETY: Caller guarantees `self` is valid, no concurrent write to `gPhysHandoff` occurs,
         // and temporary hand-off memory remains mapped and unmodified.
         unsafe { self.heap_vmar.as_ref() }
@@ -368,13 +376,13 @@ impl PhysHandoff {
     ///
     /// # Safety
     ///
-    /// The caller must ensure that `self` is a valid `PhysHandoff` initialized by `physboot`, no
+    /// The caller must ensure that `self` is a valid `Handoff` initialized by `physboot`, no
     /// concurrent write to `gPhysHandoff` (such as from `post_handoff_bootstrap` or `end_handoff`)
     /// occurs, and temporary hand-off memory backing `self.vmars` remains mapped and unmodified
     /// for the lifetime of the returned slice.
     #[inline]
-    pub unsafe fn vmars(&self) -> &[PhysVmar] {
-        // SAFETY: Caller guarantees `self` is a valid `PhysHandoff` initialized by `physboot`, no
+    pub unsafe fn vmars(&self) -> &[Vmar] {
+        // SAFETY: Caller guarantees `self` is a valid `Handoff` initialized by `physboot`, no
         // concurrent write to `gPhysHandoff` occurs, and temporary hand-off memory backing
         // `self.vmars` remains mapped and unmodified for the lifetime of the returned slice.
         unsafe { self.vmars.as_slice() }
@@ -384,17 +392,17 @@ impl PhysHandoff {
     ///
     /// # Safety
     ///
-    /// The caller must ensure that `self` is a valid `PhysHandoff` initialized by `physboot`, no
+    /// The caller must ensure that `self` is a valid `Handoff` initialized by `physboot`, no
     /// concurrent write to `gPhysHandoff` (such as from `post_handoff_bootstrap` or `end_handoff`)
     /// occurs, and temporary hand-off memory backing `self.temporary_vmar` remains mapped and
     /// unmodified for the lifetime of the returned reference.
     #[inline]
-    pub unsafe fn temporary_vmar(&self) -> &PhysVmar {
-        // SAFETY: Caller guarantees `self` is a valid `PhysHandoff` initialized by `physboot`, no
+    pub unsafe fn temporary_vmar(&self) -> &Vmar {
+        // SAFETY: Caller guarantees `self` is a valid `Handoff` initialized by `physboot`, no
         // concurrent write to `gPhysHandoff` occurs, and temporary hand-off memory backing
         // `self.temporary_vmar` remains mapped and unmodified for the lifetime of the returned
         // reference.
-        unsafe { self.temporary_vmar.as_ref() }.expect("PhysHandoff::temporary_vmar is non-null")
+        unsafe { self.temporary_vmar.as_ref() }.expect("Handoff::temporary_vmar is non-null")
     }
 
     /// Returns the normalized accounting of RAM and peripheral ranges.
@@ -404,7 +412,7 @@ impl PhysHandoff {
     ///
     /// # Safety
     ///
-    /// The caller must ensure that `self` is a valid `PhysHandoff` initialized by `physboot`, no
+    /// The caller must ensure that `self` is a valid `Handoff` initialized by `physboot`, no
     /// concurrent write to `gPhysHandoff` (such as from `post_handoff_bootstrap` or `end_handoff`)
     /// occurs, and the temporary hand-off memory backing `self.memory` remains mapped and
     /// unmodified for the lifetime of the returned slice.
@@ -414,7 +422,7 @@ impl PhysHandoff {
     /// [`memalloc::NormalizedRangeIterator`]).
     #[inline]
     pub unsafe fn memory(&self) -> &[memalloc::Range] {
-        // SAFETY: Caller guarantees `self` is a valid `PhysHandoff` initialized by `physboot`, no
+        // SAFETY: Caller guarantees `self` is a valid `Handoff` initialized by `physboot`, no
         // concurrent write to `gPhysHandoff` occurs, and temporary hand-off memory backing
         // `self.memory` remains mapped and unmodified for the lifetime of the returned slice.
         // `memalloc::Range` is `#[repr(C)]` and layout-verified against C++ `memalloc::Range`, and
@@ -428,20 +436,20 @@ impl PhysHandoff {
     ///
     /// # Safety
     ///
-    /// The caller must ensure that `self` is a valid `PhysHandoff` initialized by `physboot`, no
+    /// The caller must ensure that `self` is a valid `Handoff` initialized by `physboot`, no
     /// concurrent write to `gPhysHandoff` (such as from `post_handoff_bootstrap` or `end_handoff`)
     /// occurs, and the temporary hand-off memory backing `self.mmio_deny` remains mapped and
     /// unmodified for the lifetime of the returned slice.
     #[inline]
     pub unsafe fn mmio_deny(&self) -> &[RegionSpan] {
-        // SAFETY: Caller guarantees `self` is a valid `PhysHandoff` initialized by `physboot`, no
+        // SAFETY: Caller guarantees `self` is a valid `Handoff` initialized by `physboot`, no
         // concurrent write to `gPhysHandoff` occurs, and temporary hand-off memory backing
         // `self.mmio_deny` remains mapped and unmodified for the lifetime of the returned slice.
         // `RegionSpan` is `#[repr(C)]` and layout-verified against `ralloc_region_t`.
         unsafe { self.mmio_deny.as_slice() }
     }
 
-    /// Returns the raw pointer and node count of the handed-off CPU topology span without
+    /// Returns the raw pointer and node count of the handed-off CPU topology slice without
     /// validating node discriminants.
     ///
     /// # Safety

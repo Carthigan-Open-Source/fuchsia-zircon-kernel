@@ -11,8 +11,8 @@ use crate::vm::vm_object::VmObject;
 use crate::vm::vm_object_paged::VmObjectPaged;
 use debug::dprintf;
 use fbl::{RefPtr, Vector};
-use handoff::{PhysElfImage, PhysElfImage_Info, PhysMapping, PhysVmo};
 use page::SIZE as PAGE_SIZE;
+use phys_handoff::{ElfImage, ElfImageInfo};
 use zx_status::Status;
 use zx_types::{
     ZX_VM_CAN_MAP_EXECUTE, ZX_VM_CAN_MAP_READ, ZX_VM_CAN_MAP_SPECIFIC, ZX_VM_CAN_MAP_WRITE,
@@ -20,13 +20,13 @@ use zx_types::{
     zx_vm_option_t,
 };
 
-/// Culled from `PhysElfImage`.
+/// Culled from `ElfImage`.
 pub struct HandoffEndElf {
     pub vmo: RefPtr<VmObject>,
     pub stream_size: usize,
     pub vmar_size: usize,
-    pub mappings: Vector<PhysMapping>,
-    pub info: PhysElfImage_Info,
+    pub mappings: Vector<phys_handoff::Mapping>,
+    pub info: ElfImageInfo,
 }
 
 /// The remaining hand-off data to be consumed at the end of the hand-off phase
@@ -41,7 +41,7 @@ pub struct HandoffEnd {
     /// The VMOs deriving from the phys environment. As returned by `end_handoff()`,
     /// the entirety of the array will be populated by real handles (if only by
     /// stub VMOs) (as is convenient for userboot, its intended caller).
-    pub extra_phys_vmos: [HandleOwner; PhysVmo::MAX_EXTRA_HANDOFF_PHYS_VMOS],
+    pub extra_phys_vmos: [HandleOwner; phys_handoff::Vmo::MAX_EXTRA_HANDOFF_PHYS_VMOS],
 }
 
 pub struct MappedElf {
@@ -104,7 +104,7 @@ pub fn map_handoff_elf(
     // VMO pages.  Sum those and make a single VMO for all the pages needed.
     let mut bss_total: usize = 0;
     for mapping in &*elf.mappings {
-        if mapping.paddr == PhysElfImage::ZERO_FILL {
+        if mapping.paddr == ElfImage::ZERO_FILL {
             bss_total += mapping.size;
         }
     }
@@ -144,7 +144,7 @@ pub fn map_handoff_elf(
             }
             segment_name = "code";
         }
-        let (vmo, vmo_offset) = if mapping.paddr == PhysElfImage::ZERO_FILL {
+        let (vmo, vmo_offset) = if mapping.paddr == ElfImage::ZERO_FILL {
             // Map from bss_vmo instead of elf.vmo; consume its pages from the end.
             bss_total -= mapping.size;
             segment_name = "bss";

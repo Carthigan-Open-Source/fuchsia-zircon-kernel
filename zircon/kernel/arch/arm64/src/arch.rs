@@ -14,7 +14,6 @@ use arm64_mp_bindings::ARM64_MPIDR_MASK;
 use arm64_thread_bindings::MSDCR_EL1_INITIAL_VALUE;
 use boot_options::{Arm64AlternateVbar, BootOptions};
 use debug::{dprintf, ltracef};
-use handoff::PhysHandoff;
 use kprint::kprintln;
 use lazy_init::LazyInit;
 use libarch::arm64::{
@@ -24,6 +23,7 @@ use libarch::arm64::{
     SystemControlRegisterEl1, TCR_EL1, TCR2_EL1, TranslationControlRegisterEl1, VBAR_EL1,
     VectorBaseAddressRegister, ZCR_EL1, invalidate_local_tlbs,
 };
+use phys_handoff::Handoff;
 use regio::arm64::{SysReg, spec};
 use zx_types::{ZX_ARM64_FEATURE_ISA_MOPS, ZX_ARM64_FEATURE_ISA_SVE};
 
@@ -491,11 +491,11 @@ pub unsafe fn arch_early_init() {
     // longer be available.
     // SAFETY: `arch_early_init` runs between `post_handoff_bootstrap` and `end_handoff` without
     // concurrent mutation of `gPhysHandoff`.
-    debug_assert!(!unsafe { PhysHandoff::as_ptr() }.is_null());
+    debug_assert!(!unsafe { Handoff::as_ptr() }.is_null());
     // SAFETY: The kernel calls `arch_early_init` once, on the boot CPU, before any other CPU
     // starts, so nothing reads `ALTERNATE_VBAR` concurrently. Physboot stored a valid
     // `Arm64AlternateVbar` in the hand-off, which remains live until `end_handoff`.
-    unsafe { ALTERNATE_VBAR.init(PhysHandoff::get().arch_handoff.alternate_vbar) };
+    unsafe { ALTERNATE_VBAR.init(Handoff::get().arch_handoff.alternate_vbar) };
 
     // put the cpu in a working state and read the feature flags
     // SAFETY: `post_handoff_bootstrap` registered the boot CPU's mpid and made its first

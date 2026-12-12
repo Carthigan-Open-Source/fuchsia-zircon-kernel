@@ -46,9 +46,9 @@ use core::ffi::CStr;
 use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, Ordering};
 use debug::{dprintf, tracef};
-use handoff::{Optional, PhysHandoff};
 use kprint::kprint;
 use lazy_init::{LazyInit, NoCheck};
+use phys_handoff::{Handoff, Optional};
 #[cfg(ktest)]
 use unittest as _;
 use zx_status::Status;
@@ -312,7 +312,7 @@ fn sbi_detect_topology(max_cpus: usize) -> Result<fbl::Vector<zbi::TopologyNode>
 }
 
 /// Whether physboot identified the board as QEMU's riscv64 virt machine.
-fn is_qemu_platform(handoff: &PhysHandoff) -> bool {
+fn is_qemu_platform(handoff: &Handoff) -> bool {
     let Optional::Some(platform_id) = &handoff.platform_id else {
         return false;
     };
@@ -322,7 +322,7 @@ fn is_qemu_platform(handoff: &PhysHandoff) -> bool {
 fn init_topology(_level: init::LkInitLevel) {
     // SAFETY: This `LK_INIT_LEVEL_VM` hook runs once on the boot CPU before any secondary CPU
     // starts, after `post_handoff_bootstrap` and before `end_handoff`.
-    let (handoff, handoff_count) = unsafe { PhysHandoff::get().cpu_topology_raw() };
+    let (handoff, handoff_count) = unsafe { Handoff::get().cpu_topology_raw() };
 
     // Read the max cpu count from the command line and clamp it to reasonable values.
     let mut max_cpus =
@@ -355,7 +355,7 @@ fn init_topology(_level: init::LkInitLevel) {
         // SAFETY: `init_topology` runs once at `LK_INIT_LEVEL_VM` on the boot CPU before any
         // secondary CPU starts, after `post_handoff_bootstrap` initializes `gPhysHandoff` and
         // before `end_handoff` clears it, and the reference is not held past this expression.
-        if ENABLE_SBI_TOPOLOGY_DETECT_FALLBACK && is_qemu_platform(unsafe { PhysHandoff::get() }) {
+        if ENABLE_SBI_TOPOLOGY_DETECT_FALLBACK && is_qemu_platform(unsafe { Handoff::get() }) {
             kprint!(
                 "SMP: Failed to initialize system topolgy from handoff data, probing for secondary cpus via SBI\n"
             );
@@ -572,7 +572,7 @@ unsafe fn allocate_persistent_ram(range: &'static mut [u8]) {
 pub unsafe fn platform_early_init() {
     // SAFETY: The caller guarantees `post_handoff_bootstrap` has initialized `gPhysHandoff`,
     // `end_handoff` has not begun, and `handoff` is not held past this call.
-    let handoff = unsafe { PhysHandoff::get() };
+    let handoff = unsafe { Handoff::get() };
     // SAFETY: The caller runs this once during single-threaded early boot, and this is the only
     // place that takes a reference to the permanent writable NVRAM range.
     let range = unsafe { handoff.nvram() };
@@ -591,7 +591,7 @@ pub unsafe fn platform_early_init() {
     // temporary hand-off memory remains mapped and unmodified during this call.
     let ranges = unsafe { handoff.memory() };
     // SAFETY: The caller runs this once during single-threaded early boot after `pmm_node_init`
-    // and before the PMM is used, and `PhysHandoff::memory`'s postcondition guarantees `ranges` is
+    // and before the PMM is used, and `Handoff::memory`'s postcondition guarantees `ranges` is
     // the normalized physical memory map from `physboot`.
     assert!(unsafe { pmm::init(ranges) }.is_ok());
 }

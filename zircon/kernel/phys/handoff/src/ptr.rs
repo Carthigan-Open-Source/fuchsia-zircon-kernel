@@ -11,36 +11,33 @@ use core::fmt;
 use core::marker::PhantomData;
 use core::ptr::null_mut;
 
-use crate::sys::{
-    MappedMmioRange, PhysHandoff, PhysHandoffKernelImageLifetime, PhysHandoffPermanentLifetime,
-    PhysHandoffPhysicalLifetime, PhysHandoffTemporaryLifetime,
-};
+use crate::sys::{Handoff, KernelImage, MappedMmioRange, Permanent, Physical, Temporary};
 
 /// Rust counterpart of `PhysHandoffPtr<T, Lifetime>` in `<phys/handoff/ptr.h>`.
 ///
 /// Safety invariant: `ptr` is either null or a properly aligned pointer valid for lifetime `L`.
 #[repr(C)]
-pub struct PhysHandoffPtr<T, L> {
+pub struct Ptr<T, L> {
     ptr: *mut T,
     _lifetime: PhantomData<L>,
 }
 
-impl<T, L> Copy for PhysHandoffPtr<T, L> {}
+impl<T, L> Copy for Ptr<T, L> {}
 
-impl<T, L> Clone for PhysHandoffPtr<T, L> {
+impl<T, L> Clone for Ptr<T, L> {
     #[inline]
     fn clone(&self) -> Self {
         *self
     }
 }
 
-impl<T, L> fmt::Debug for PhysHandoffPtr<T, L> {
+impl<T, L> fmt::Debug for Ptr<T, L> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_tuple("PhysHandoffPtr").field(&self.ptr).finish()
+        f.debug_tuple("Ptr").field(&self.ptr).finish()
     }
 }
 
-impl<T, L> PhysHandoffPtr<T, L> {
+impl<T, L> Ptr<T, L> {
     /// Constructs a null handoff pointer.
     #[inline]
     pub const fn null() -> Self {
@@ -60,7 +57,7 @@ impl<T, L> PhysHandoffPtr<T, L> {
     }
 }
 
-impl<T> PhysHandoffPtr<T, PhysHandoffTemporaryLifetime> {
+impl<T> Ptr<T, Temporary> {
     /// Returns the underlying pointer after asserting that temporary handoff memory has not ended.
     ///
     /// # Safety
@@ -71,7 +68,7 @@ impl<T> PhysHandoffPtr<T, PhysHandoffTemporaryLifetime> {
     pub unsafe fn as_ptr(&self) -> *const T {
         assert!(
             // SAFETY: Caller guarantees no concurrent write to `gPhysHandoff` is in progress.
-            !unsafe { PhysHandoff::as_ptr() }.is_null(),
+            !unsafe { Handoff::as_ptr() }.is_null(),
             "Pointer no longer valid; phys hand-off has already ended!"
         );
         self.ptr.cast_const()
@@ -94,7 +91,7 @@ impl<T> PhysHandoffPtr<T, PhysHandoffTemporaryLifetime> {
     }
 }
 
-impl<T> PhysHandoffPtr<T, PhysHandoffPermanentLifetime> {
+impl<T> Ptr<T, Permanent> {
     /// Returns the underlying permanent handoff pointer.
     #[inline]
     pub const fn as_ptr(&self) -> *const T {
@@ -102,7 +99,7 @@ impl<T> PhysHandoffPtr<T, PhysHandoffPermanentLifetime> {
     }
 }
 
-impl<T> PhysHandoffPtr<T, PhysHandoffKernelImageLifetime> {
+impl<T> Ptr<T, KernelImage> {
     /// Constructs a kernel-image handoff pointer from a pointer into the kernel's own load image.
     ///
     /// # Safety
@@ -127,34 +124,34 @@ impl<T> PhysHandoffPtr<T, PhysHandoffKernelImageLifetime> {
 /// Safety invariant: instances are constructed only by physboot/FFI with `(ptr, size)` pairs
 /// valid for lifetime `L` (or empty with `size == 0`).
 #[repr(C)]
-pub struct PhysHandoffSpan<T, L> {
-    ptr: PhysHandoffPtr<T, L>,
+pub struct Slice<T, L> {
+    ptr: Ptr<T, L>,
     size: usize,
 }
 
-impl<T, L> Copy for PhysHandoffSpan<T, L> {}
+impl<T, L> Copy for Slice<T, L> {}
 
-impl<T, L> Clone for PhysHandoffSpan<T, L> {
+impl<T, L> Clone for Slice<T, L> {
     #[inline]
     fn clone(&self) -> Self {
         *self
     }
 }
 
-impl<T, L> fmt::Debug for PhysHandoffSpan<T, L> {
+impl<T, L> fmt::Debug for Slice<T, L> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("PhysHandoffSpan").field("ptr", &self.ptr).field("size", &self.size).finish()
+        f.debug_struct("Slice").field("ptr", &self.ptr).field("size", &self.size).finish()
     }
 }
 
-impl<T, L> PhysHandoffSpan<T, L> {
-    /// Returns the number of elements in the span.
+impl<T, L> Slice<T, L> {
+    /// Returns the number of elements in the slice.
     #[inline]
     pub const fn len(&self) -> usize {
         self.size
     }
 
-    /// Returns whether the span has zero elements.
+    /// Returns whether the slice has zero elements.
     #[inline]
     pub const fn is_empty(&self) -> bool {
         self.size == 0
@@ -167,7 +164,7 @@ impl<T, L> PhysHandoffSpan<T, L> {
     }
 }
 
-impl<T> PhysHandoffSpan<T, PhysHandoffTemporaryLifetime> {
+impl<T> Slice<T, Temporary> {
     /// Returns the raw pointer and element count after verifying handoff is still active.
     ///
     /// # Safety
@@ -180,7 +177,7 @@ impl<T> PhysHandoffSpan<T, PhysHandoffTemporaryLifetime> {
         (unsafe { self.ptr.as_ptr() }, self.size)
     }
 
-    /// Borrows the temporary handoff span as a slice.
+    /// Borrows the temporary handoff slice as a `&[T]`.
     ///
     /// # Safety
     ///
@@ -194,55 +191,55 @@ impl<T> PhysHandoffSpan<T, PhysHandoffTemporaryLifetime> {
         let (ptr, len) = unsafe { self.as_raw_parts() };
         // SAFETY: Caller guarantees `ptr` points to `len` contiguous, aligned, initialized `T`
         // elements that remain mapped and unmodified for the returned lifetime;
-        // `zr::slice_from_raw_parts` handles empty null spans.
+        // `zr::slice_from_raw_parts` handles empty null slices.
         unsafe { zr::slice_from_raw_parts(ptr, len) }
     }
 }
 
-impl<T> PhysHandoffSpan<T, PhysHandoffPermanentLifetime> {
+impl<T> Slice<T, Permanent> {
     /// Returns the underlying permanent handoff pointer.
     #[inline]
     pub const fn as_ptr(&self) -> *const T {
         self.ptr.as_ptr()
     }
 
-    /// Borrows the permanent handoff span as a `'static` slice.
+    /// Borrows the permanent handoff slice as a `'static` `&[T]`.
     ///
     /// # Safety
     ///
-    /// The span must have been initialized by physboot with `self.len()` valid `T` elements in
+    /// The slice must have been initialized by physboot with `self.len()` valid `T` elements in
     /// permanent hand-off memory that is never mutated afterward.
     #[inline]
     pub unsafe fn as_slice(&self) -> &'static [T] {
         // SAFETY: Caller guarantees physboot populated `self.size` valid `T` elements in permanent
-        // hand-off memory; `zr::slice_from_raw_parts` handles empty null spans.
+        // hand-off memory; `zr::slice_from_raw_parts` handles empty null slices.
         unsafe { zr::slice_from_raw_parts(self.ptr.as_ptr(), self.size) }
     }
 }
 
-impl<T> PhysHandoffSpan<T, PhysHandoffKernelImageLifetime> {
+impl<T> Slice<T, KernelImage> {
     /// Returns the underlying kernel-image pointer.
     #[inline]
     pub const fn as_ptr(&self) -> *const T {
         self.ptr.as_ptr()
     }
 
-    /// Borrows the kernel-image span as a `'static` slice.
+    /// Borrows the kernel-image slice as a `'static` `&[T]`.
     ///
     /// # Safety
     ///
-    /// The span must have been initialized by physboot with `self.len()` valid `T` elements inside
+    /// The slice must have been initialized by physboot with `self.len()` valid `T` elements inside
     /// immutable kernel RODATA/RELRO.
     #[inline]
     pub unsafe fn as_slice(&self) -> &'static [T] {
         // SAFETY: Caller guarantees physboot populated `self.size` valid `T` elements in immutable
-        // kernel image memory; `zr::slice_from_raw_parts` handles empty null spans.
+        // kernel image memory; `zr::slice_from_raw_parts` handles empty null slices.
         unsafe { zr::slice_from_raw_parts(self.ptr.as_ptr(), self.size) }
     }
 }
 
-impl<T> PhysHandoffSpan<T, PhysHandoffPhysicalLifetime> {
-    /// Borrows the physical span as a mutable `'static` slice.
+impl<T> Slice<T, Physical> {
+    /// Borrows the physical slice as a mutable `'static` `&mut [T]`.
     ///
     /// # Safety
     ///
@@ -254,36 +251,36 @@ impl<T> PhysHandoffSpan<T, PhysHandoffPhysicalLifetime> {
     pub unsafe fn as_mut_slice(&self) -> &'static mut [T] {
         // SAFETY: Caller guarantees exclusive `'static` access to `self.size` contiguous, aligned,
         // initialized `T` elements in mapped writable RAM; `zr::slice_from_raw_parts_mut` handles
-        // empty null spans.
+        // empty null slices.
         unsafe { zr::slice_from_raw_parts_mut(self.ptr.as_raw_mut(), self.size) }
     }
 }
 
 /// Rust counterpart of `PhysHandoffString<Lifetime>` in `<phys/handoff/ptr.h>`.
 ///
-/// Safety invariant: instances are constructed only by physboot/FFI with byte spans valid for
+/// Safety invariant: instances are constructed only by physboot/FFI with byte slices valid for
 /// lifetime `L`.
 #[repr(C)]
-pub struct PhysHandoffString<L> {
-    span: PhysHandoffSpan<c_char, L>,
+pub struct Str<L> {
+    slice: Slice<c_char, L>,
 }
 
-impl<L> Copy for PhysHandoffString<L> {}
+impl<L> Copy for Str<L> {}
 
-impl<L> Clone for PhysHandoffString<L> {
+impl<L> Clone for Str<L> {
     #[inline]
     fn clone(&self) -> Self {
         *self
     }
 }
 
-impl<L> fmt::Debug for PhysHandoffString<L> {
+impl<L> fmt::Debug for Str<L> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_tuple("PhysHandoffString").field(&self.span).finish()
+        f.debug_tuple("Str").field(&self.slice).finish()
     }
 }
 
-impl PhysHandoffString<PhysHandoffPermanentLifetime> {
+impl Str<Permanent> {
     /// Returns the permanent handoff string bytes as a `'static` slice.
     ///
     /// # Safety
@@ -292,12 +289,12 @@ impl PhysHandoffString<PhysHandoffPermanentLifetime> {
     #[inline]
     pub unsafe fn as_bytes(&self) -> &'static [u8] {
         // SAFETY: `c_char` and `u8` have identical size and alignment (1), and caller guarantees
-        // physboot populated `self.span.len()` initialized bytes in permanent hand-off memory.
-        unsafe { zr::slice_from_raw_parts(self.span.as_ptr().cast::<u8>(), self.span.len()) }
+        // physboot populated `self.slice.len()` initialized bytes in permanent hand-off memory.
+        unsafe { zr::slice_from_raw_parts(self.slice.as_ptr().cast::<u8>(), self.slice.len()) }
     }
 }
 
-impl PhysHandoffString<PhysHandoffTemporaryLifetime> {
+impl Str<Temporary> {
     /// Returns the raw byte pointer and length after verifying handoff is still active.
     ///
     /// # Safety
@@ -307,7 +304,7 @@ impl PhysHandoffString<PhysHandoffTemporaryLifetime> {
     #[inline]
     pub unsafe fn as_raw_parts(&self) -> (*const u8, usize) {
         // SAFETY: Caller guarantees no concurrent write to `gPhysHandoff` is in progress.
-        let (ptr, len) = unsafe { self.span.as_raw_parts() };
+        let (ptr, len) = unsafe { self.slice.as_raw_parts() };
         (ptr.cast::<u8>(), len)
     }
 }

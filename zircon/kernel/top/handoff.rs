@@ -11,13 +11,12 @@ use core::ptr::{NonNull, null_mut};
 
 use boot_options::BootOptions;
 use fbl::{RefPtr, Vector};
-use handoff::{
-    BootConstants, PhysBootTimes_Index, PhysElfImage, PhysHandoff, PhysHandoffPtr as HandoffPtr,
-    PhysVmo, ZirconAbiSpec, ZirconAbiSpec_Stack, ZirconAbiSpec_kMagic,
-};
 use init::LkInitLevel;
 use libarch::EarlyTicks;
 use page::{SIZE as PAGE_SIZE, is_page_rounded};
+use phys_handoff::{
+    BootConstants, BootTimesIndex, ElfImage, Handoff, ZirconAbiSpec, ZirconAbiSpecStack,
+};
 use zx_types::ZX_RIGHT_WRITE;
 
 use crate::counters::{Counter, define_kcounter};
@@ -97,18 +96,18 @@ impl DebugBootSpinFlag {
     }
 }
 
-/// Raw `PhysHandoff` pointer stored in [`PHYS_HANDOFF`] (`gPhysHandoff`).
+/// Raw `Handoff` pointer stored in [`PHYS_HANDOFF`] (`gPhysHandoff`).
 #[derive(Clone, Copy)]
 #[repr(transparent)]
-pub struct PhysHandoffPtr(*mut PhysHandoff);
+pub struct PhysHandoffPtr(*mut Handoff);
 
-// SAFETY: When non-null during the hand-off phase, the `PhysHandoff` pointee resides in shared
+// SAFETY: When non-null during the hand-off phase, the `Handoff` pointee resides in shared
 // hand-off memory (with interior-mutable `entropy_pool` wrapped in `UnsafeCell` and consumed once
 // on the primary CPU), so copying the pointer value across CPUs is sound.
 unsafe impl Send for PhysHandoffPtr {}
 
 // SAFETY: Exported symbol matches `extern PhysHandoff* gPhysHandoff` in `<phys/handoff/ptr.h>`
-// (`#[repr(transparent)]` over `*mut PhysHandoff`) and has no other definition.
+// (`#[repr(transparent)]` over `*mut Handoff`) and has no other definition.
 #[unsafe(export_name = "gPhysHandoff")]
 pub static PHYS_HANDOFF: BootGlobal<PhysHandoffPtr> = BootGlobal::new(PhysHandoffPtr(null_mut()));
 
@@ -150,7 +149,7 @@ unsafe extern "C" {
     static __text_start: [u8; 0];
     #[link_name = "kBootConstants"]
     static BOOT_CONSTANTS: BootConstants;
-    fn PhysbootHandoff(handoff: *mut PhysHandoff);
+    fn PhysbootHandoff(handoff: *mut Handoff);
     fn CodePatchingNopTest();
 }
 
@@ -164,8 +163,8 @@ struct SyncZirconAbiSpec(ZirconAbiSpec);
 // across threads cannot cause data races.
 unsafe impl Sync for SyncZirconAbiSpec {}
 
-const NO_STACK: ZirconAbiSpec_Stack =
-    ZirconAbiSpec_Stack { size_bytes: 0, lower_guard_size_bytes: 0, upper_guard_size_bytes: 0 };
+const NO_STACK: ZirconAbiSpecStack =
+    ZirconAbiSpecStack { size_bytes: 0, lower_guard_size_bytes: 0, upper_guard_size_bytes: 0 };
 
 const KERNEL_DEBUG_LEVEL: u8 = {
     #[cfg(lk_debuglevel = "0")]
@@ -195,7 +194,7 @@ const KERNEL_DEBUG_LEVEL: u8 = {
 #[used]
 #[unsafe(export_name = "kZirconAbiSpec")]
 static ZIRCON_ABI_SPEC: SyncZirconAbiSpec = SyncZirconAbiSpec(ZirconAbiSpec {
-    magic: ZirconAbiSpec_kMagic,
+    magic: ZirconAbiSpec::MAGIC,
     machine_stack: crate::thread_stack::MACHINE_STACK,
     #[cfg(sanitize = "shadow-call-stack")]
     shadow_call_stack: crate::thread_stack::SHADOW_CALL_STACK,
@@ -207,7 +206,7 @@ static ZIRCON_ABI_SPEC: SyncZirconAbiSpec = SyncZirconAbiSpec(ZirconAbiSpec {
     unsafe_stack: NO_STACK,
     entry: Some(PhysbootHandoff),
     // SAFETY: `BOOT_CONSTANTS` (`kBootConstants`) is a symbol in the kernel's `.rodata` image.
-    boot_constants: unsafe { HandoffPtr::new_kernel_image(&raw const BOOT_CONSTANTS) },
+    boot_constants: unsafe { phys_handoff::Ptr::new_kernel_image(&raw const BOOT_CONSTANTS) },
     kernel_aspace_base: crate::arch_rs::KERNEL_ASPACE_BASE as u64,
     kernel_aspace_size: crate::arch_rs::KERNEL_ASPACE_SIZE as u64,
     #[cfg(any(lk_debuglevel = "2", lk_debuglevel_gt2))]
@@ -217,13 +216,13 @@ static ZIRCON_ABI_SPEC: SyncZirconAbiSpec = SyncZirconAbiSpec(ZirconAbiSpec {
     // over `UnsafeCell<u8>` (1-byte size/alignment matching `bool`) in the kernel image; physboot
     // only prints its relocated address and never reads it as a Rust `bool`.
     debug_boot_spin_ready: unsafe {
-        HandoffPtr::new_kernel_image((&raw const DEBUG_BOOT_SPIN_READY).cast::<bool>())
+        phys_handoff::Ptr::new_kernel_image((&raw const DEBUG_BOOT_SPIN_READY).cast::<bool>())
     },
     #[cfg(not(any(lk_debuglevel = "2", lk_debuglevel_gt2)))]
-    debug_boot_spin_ready: HandoffPtr::null(),
+    debug_boot_spin_ready: phys_handoff::Ptr::null(),
     // This is just handy for physboot to be able to print out.
     // SAFETY: `__text_start` is a linker-defined symbol at the start of the kernel's `.text`.
-    text_start: unsafe { HandoffPtr::new_kernel_image((&raw const __text_start).cast::<u8>()) },
+    text_start: unsafe { phys_handoff::Ptr::new_kernel_image((&raw const __text_start).cast::<u8>()) },
     always_bypass_debuglog: cfg!(enable_kernel_ll_debug),
     kernel_debug_level: KERNEL_DEBUG_LEVEL,
 });
@@ -277,7 +276,7 @@ fn boot_options_extern_storage() -> &'static BootOptions {
 // steps and gives names to the intervals between the steps (as well as
 // tracking the first-to-last total elapsed time across the first to last
 // boot.timeline.* samples, not all recorded right here).  Any time a new time
-// sample is added to PhysBootTimes, a kcounter should be added here and
+// sample is added to BootTimes, a kcounter should be added here and
 // kernel_boot_stats.cc should be updated to give the new intervals appropriate
 // names for the performance tracking infrastructure (see the pages at
 // https://chromeperf.appspot.com/report and look for "fuchsia.kernel.boot").
@@ -292,7 +291,7 @@ fn set(counter: &Counter, sample: EarlyTicks) {
     counter.set(platform_convert_early_ticks(sample) as u64);
 }
 
-fn set_index(handoff: &PhysHandoff, counter: &Counter, i: PhysBootTimes_Index) {
+fn set_index(handoff: &Handoff, counter: &Counter, i: BootTimesIndex) {
     counter.set(platform_convert_early_ticks(handoff.times.get(i)) as u64);
 }
 
@@ -300,30 +299,26 @@ fn set_index(handoff: &PhysHandoff, counter: &Counter, i: PhysBootTimes_Index) {
 fn timeline_counters(_level: LkInitLevel) {
     // SAFETY: `timeline_counters` runs once at `LK_INIT_LEVEL_PLATFORM`, after
     // `post_handoff_bootstrap` and before `end_handoff`.
-    let handoff = unsafe { PhysHandoff::get() };
+    let handoff = unsafe { Handoff::get() };
 
     // This isn't really a loop in any meaningful sense, but structuring it
     // this way gets the compiler to warn about any forgotten enum entry.
     for when in [
-        PhysBootTimes_Index::ZbiEntry,
-        PhysBootTimes_Index::PhysSetup,
-        PhysBootTimes_Index::DecompressStart,
-        PhysBootTimes_Index::DecompressEnd,
-        PhysBootTimes_Index::ZbiDone,
-        PhysBootTimes_Index::Count,
+        BootTimesIndex::ZbiEntry,
+        BootTimesIndex::PhysSetup,
+        BootTimesIndex::DecompressStart,
+        BootTimesIndex::DecompressEnd,
+        BootTimesIndex::ZbiDone,
+        BootTimesIndex::Count,
     ] {
         match when {
-            PhysBootTimes_Index::ZbiEntry => set_index(handoff, &TIMELINE_ZBI_ENTRY, when),
-            PhysBootTimes_Index::PhysSetup => set_index(handoff, &TIMELINE_PHYSBOOT_SETUP, when),
-            PhysBootTimes_Index::DecompressStart => {
-                set_index(handoff, &TIMELINE_DECOMPRESS_START, when)
-            }
-            PhysBootTimes_Index::DecompressEnd => {
-                set_index(handoff, &TIMELINE_DECOMPRESS_END, when)
-            }
-            PhysBootTimes_Index::ZbiDone => set_index(handoff, &TIMELINE_ZBI_DONE, when),
-            PhysBootTimes_Index::Count => {
-                // There is no PhysBootTimes entry corresponding to Count.
+            BootTimesIndex::ZbiEntry => set_index(handoff, &TIMELINE_ZBI_ENTRY, when),
+            BootTimesIndex::PhysSetup => set_index(handoff, &TIMELINE_PHYSBOOT_SETUP, when),
+            BootTimesIndex::DecompressStart => set_index(handoff, &TIMELINE_DECOMPRESS_START, when),
+            BootTimesIndex::DecompressEnd => set_index(handoff, &TIMELINE_DECOMPRESS_END, when),
+            BootTimesIndex::ZbiDone => set_index(handoff, &TIMELINE_ZBI_DONE, when),
+            BootTimesIndex::Count => {
+                // There is no BootTimes entry corresponding to Count.
             }
         }
     }
@@ -339,9 +334,10 @@ init::lk_init_hook!(TimelineCounters, timeline_counters, init::LK_INIT_LEVEL_PLA
 ///
 /// The kernel physmap must be initialized (`post_handoff_bootstrap`), and `phys_vmo` must describe
 /// page-aligned, wired physical pages owned exclusively by the kernel and not already wrapped in
-/// any VMO, and `phys_vmo` must satisfy [`PhysVmo::name_array`].
-unsafe fn create_phys_vmo(phys_vmo: &PhysVmo) -> RefPtr<VmObject> {
-    // SAFETY: Caller guarantees `phys_vmo` satisfies `PhysVmo::name_array`'s preconditions.
+/// any VMO, and `phys_vmo` must satisfy [`phys_handoff::Vmo::name_array`].
+unsafe fn create_phys_vmo(phys_vmo: &phys_handoff::Vmo) -> RefPtr<VmObject> {
+    // SAFETY: Caller guarantees `phys_vmo` satisfies `phys_handoff::Vmo::name_array`'s
+    // preconditions.
     let name = unsafe { phys_vmo.name_array() };
     debug_assert!(!name.as_bytes().is_empty());
 
@@ -351,7 +347,7 @@ unsafe fn create_phys_vmo(phys_vmo: &PhysVmo) -> RefPtr<VmObject> {
 
     let vaddr = paddr_to_physmap(PAddr(phys_vmo.addr));
     let data = NonNull::new(core::ptr::with_exposed_provenance_mut::<u8>(vaddr.0))
-        .expect("physmap address of a PhysVmo is non-null");
+        .expect("physmap address of a phys_handoff::Vmo is non-null");
     // SAFETY: Caller guarantees the physmap is initialized and `phys_vmo` describes page-aligned,
     // wired pages exclusively owned by the kernel and not wrapped in any other VMO.
     let status = unsafe { VmObjectPaged::create_from_wired_pages_raw(data, size_bytes, true) };
@@ -383,8 +379,8 @@ fn create_handle(vmo: RefPtr<VmObject>, stream_size: usize, writable: bool) -> H
 ///
 /// The kernel physmap must be initialized (`post_handoff_bootstrap`), and `phys_vmo` must describe
 /// page-aligned, wired physical pages owned exclusively by the kernel and not already wrapped in
-/// any VMO, and `phys_vmo` must satisfy [`PhysVmo::name_array`].
-unsafe fn create_phys_vmo_handle(phys_vmo: &PhysVmo, writable: bool) -> HandleOwner {
+/// any VMO, and `phys_vmo` must satisfy [`phys_handoff::Vmo::name_array`].
+unsafe fn create_phys_vmo_handle(phys_vmo: &phys_handoff::Vmo, writable: bool) -> HandleOwner {
     // SAFETY: Forwarded from caller.
     create_handle(unsafe { create_phys_vmo(phys_vmo) }, phys_vmo.stream_size, writable)
 }
@@ -400,8 +396,8 @@ fn create_stub_vmo_handle() -> HandleOwner {
 /// Temporary hand-off memory backing `image.vmar` must still be mapped and live, the kernel
 /// physmap must be initialized (`post_handoff_bootstrap`), and `image.vmo` must describe
 /// page-aligned, wired physical pages owned exclusively by the kernel and not already wrapped in
-/// any VMO, and `image.vmo` must satisfy [`PhysVmo::name_array`].
-unsafe fn create_phys_elf(image: &PhysElfImage) -> HandoffEndElf {
+/// any VMO, and `image.vmo` must satisfy [`phys_handoff::Vmo::name_array`].
+unsafe fn create_phys_elf(image: &ElfImage) -> HandoffEndElf {
     debug_assert!(image.vmar.base == 0);
     let mut elf = HandoffEndElf {
         // SAFETY: Caller guarantees `image.vmo` satisfies `create_phys_vmo`'s preconditions.
@@ -427,9 +423,9 @@ unsafe fn create_phys_elf(image: &PhysElfImage) -> HandoffEndElf {
 ///
 /// # Safety
 ///
-/// `handoff` must be a valid non-null pointer to the `PhysHandoff` passed by physboot, and this
+/// `handoff` must be a valid non-null pointer to the `Handoff` passed by physboot, and this
 /// function must be called once on the boot CPU before any other threads or CPUs are active.
-pub(super) unsafe fn post_handoff_bootstrap(handoff: *mut PhysHandoff) {
+pub(super) unsafe fn post_handoff_bootstrap(handoff: *mut Handoff) {
     // Crucial set-up happens in arch_rs::post_handoff_bootstrap() and it should
     // happen early. We take care to only sequence the simple setting of several,
     // fundamental global variables before then, along with entrypoint time
@@ -444,7 +440,7 @@ pub(super) unsafe fn post_handoff_bootstrap(handoff: *mut PhysHandoff) {
             == kernel_physical_load_address()
     );
 
-    // SAFETY: `handoff` points to a valid `PhysHandoff` in temporary hand-off memory, and we
+    // SAFETY: `handoff` points to a valid `Handoff` in temporary hand-off memory, and we
     // project individual fields via raw pointer during single-threaded early boot.
     unsafe {
         PHYSMAP_BASE.set((*handoff).physmap_base);
@@ -483,7 +479,7 @@ pub extern "C" fn KernelPhysicalAddressOf(va: usize) -> usize {
 
 /// Formally ends the hand-off phase, unsetting `gPhysHandoff` and returning the
 /// remaining hand-off data left to be consumed (in a userboot-friendly way),
-/// and freeing temporary hand-off memory (see `PhysHandoff::temporary_memory`).
+/// and freeing temporary hand-off memory (see `Handoff::temporary_memory`).
 ///
 /// After the end of hand-off, all pointers previously referenced by
 /// `gPhysHandoff` should be regarded as freed and unusable.
@@ -491,20 +487,20 @@ pub extern "C" fn KernelPhysicalAddressOf(va: usize) -> usize {
 /// # Safety
 ///
 /// Must be called at most once on the primary CPU after `post_handoff_bootstrap` initialized
-/// `gPhysHandoff` from `physboot` (so `PhysHandoff` and its `PhysVmo` / `PhysElfImage` entries
-/// satisfy [`PhysVmo::name_array`], physmap, and exclusive-wired-page preconditions) and after
-/// all consumers of `gPhysHandoff` and temporary hand-off memory have completed, with no
+/// `gPhysHandoff` from `physboot` (so `Handoff` and its `phys_handoff::Vmo` / `ElfImage` entries
+/// satisfy [`phys_handoff::Vmo::name_array`], physmap, and exclusive-wired-page preconditions) and
+/// after all consumers of `gPhysHandoff` and temporary hand-off memory have completed, with no
 /// remaining references into temporary hand-off memory.
 pub unsafe fn end_handoff() -> HandoffEnd {
     // SAFETY: Caller guarantees `gPhysHandoff`, initialized by `physboot`, is still valid prior to
     // hand-off teardown, temporary hand-off memory remains live until `vm_end_handoff` below, and
-    // each handed-off `PhysVmo` is wrapped into a VMO only once here.
+    // each handed-off `phys_handoff::Vmo` is wrapped into a VMO only once here.
     let end = unsafe {
-        let handoff = PhysHandoff::get();
+        let handoff = Handoff::get();
         // If the number of extra VMOs from physboot is less than the number of VMOs
         // the userboot protocol expects, fill the rest with empty VMOs.
         let phys_vmos = handoff.extra_vmos();
-        assert!(phys_vmos.len() <= PhysVmo::MAX_EXTRA_HANDOFF_PHYS_VMOS);
+        assert!(phys_vmos.len() <= phys_handoff::Vmo::MAX_EXTRA_HANDOFF_PHYS_VMOS);
         HandoffEnd {
             // Userboot expects the ZBI as writable.
             zbi: create_phys_vmo_handle(&handoff.zbi, /*writable=*/ true),

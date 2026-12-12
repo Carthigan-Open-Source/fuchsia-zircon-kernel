@@ -26,9 +26,9 @@ use efi::{
     EfiRuntimeServices, EfiStatus, EfiSystemTable,
 };
 use fbl::{NameArray, RefPtr};
-use handoff::PhysHandoff;
 use kprint::kprint;
 use memalloc::{NormalizedRangeIterator, NormalizedRangeUncheckedIterator, Range};
+use phys_handoff::Handoff;
 use zerocopy::FromBytes;
 use zx_status::Status;
 
@@ -58,7 +58,7 @@ fn efi_init_hook(_level: init::LkInitLevel) {
     // SAFETY: `efi_init_hook` runs at `LK_INIT_LEVEL_PLATFORM - 1`, after
     // `post_handoff_bootstrap` has initialized `gPhysHandoff` from `physboot` and before
     // `end_handoff` begins, while temporary hand-off memory remains mapped and unmodified.
-    let efi_system_table = Option::from(unsafe { PhysHandoff::get() }.efi_system_table);
+    let efi_system_table = Option::from(unsafe { Handoff::get() }.efi_system_table);
     if let Some(efi_system_table) = efi_system_table {
         // SAFETY: As above, `post_handoff_bootstrap` has initialized `gPhysHandoff` from
         // `physboot`, `end_handoff` has not yet begun, and temporary hand-off memory remains
@@ -119,11 +119,11 @@ unsafe fn map_unaligned_region(
         };
         // SAFETY: The caller guarantees `post_handoff_bootstrap` has initialized `gPhysHandoff`,
         // `end_handoff` has not yet begun, and `handoff` is not held past this call.
-        let handoff = unsafe { PhysHandoff::get() };
+        let handoff = unsafe { Handoff::get() };
         // SAFETY: The caller guarantees `handoff` was initialized by `physboot` and its backing
         // temporary hand-off memory remains mapped and unmodified during this call.
         let memory = unsafe { handoff.memory() };
-        // SAFETY: `PhysHandoff::memory`'s postcondition guarantees that the returned slice is
+        // SAFETY: `Handoff::memory`'s postcondition guarantees that the returned slice is
         // normalized (lexicographically sorted on endpoint, mutually disjoint, and maximally
         // contiguous).
         let ram = unsafe { NormalizedRangeUncheckedIterator::new(memory.iter().copied()) };
@@ -247,7 +247,7 @@ unsafe fn init_efi_services(efi_system_table: u64) -> Result<(), Status> {
     // There are plans to change this in the future, at which point we may need to revisit this.
     // SAFETY: The caller guarantees `gPhysHandoff` and its temporary hand-off memory are valid and
     // unmodified for the duration of this call.
-    let efi_memory_attributes = unsafe { PhysHandoff::get().efi_memory_attributes() };
+    let efi_memory_attributes = unsafe { Handoff::get().efi_memory_attributes() };
     if efi_memory_attributes.is_empty() {
         dprintf!(CRITICAL, "EFI did not provide memory table, cannot map runtime services.\n");
         return Err(Status::NOT_SUPPORTED);

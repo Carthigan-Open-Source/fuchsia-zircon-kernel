@@ -17,11 +17,11 @@ use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, Ordering};
 use boot_options::BootOptions;
 use debug::dprintf;
 use debug::dprintf::{INFO, dprintf_enabled};
-use handoff::uart_all_Driver;
 #[cfg(any(console_enabled, ktest))]
 use kprint::kprint;
 use ksync::KMutex;
 use lazy_init::{LazyInit, NoCheck};
+use phys_handoff::uart_all_Driver;
 use pin_init::{PinInit, pin_data, pin_init};
 use zbi::KernelDriverIrqFlags;
 use zx_status::Status;

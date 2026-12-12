@@ -41,10 +41,10 @@ use core::sync::atomic::{AtomicI64, AtomicPtr, Ordering};
 use debug::dprintf;
 use debug::ltracef;
 use fbl::{NameArray, RefPtr};
-use handoff::PhysElfImage;
 use kalloc::Box;
 use ksync::LockToken;
 use page::SIZE as PAGE_SIZE;
+use phys_handoff::ElfImage;
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout};
 use zr::{static_assert, static_assert_size_and_align};
 use zx_status::Status;
@@ -721,7 +721,7 @@ impl VDso {
         // Check the ELF segments are valid for the vDSO.
         for segment in &*elf_image.mappings {
             assert!(
-                !segment.perms.writable() && segment.paddr != PhysElfImage::ZERO_FILL,
+                !segment.perms.writable() && segment.paddr != ElfImage::ZERO_FILL,
                 "vDSO cannot have writable segment [{:#x}, {:#x})",
                 segment.vaddr,
                 segment.vaddr + segment.size

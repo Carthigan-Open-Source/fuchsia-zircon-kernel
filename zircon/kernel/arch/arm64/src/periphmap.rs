@@ -7,7 +7,7 @@
 use core::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
 
 use debug::dprintf;
-use handoff::{MappedMmioRange, PhysHandoff};
+use phys_handoff::{Handoff, MappedMmioRange};
 
 use crate::kernel::types::{PAddr, VAddr};
 
@@ -59,7 +59,7 @@ fn record_periph_ranges(_level: init::LkInitLevel) {
 
     // SAFETY: `gPhysHandoff` stays valid until `end_handoff` clears it, which is after the
     // `LK_INIT_LEVEL_EARLIEST` hooks run.
-    let ranges = unsafe { PhysHandoff::get() }.periph_ranges();
+    let ranges = unsafe { Handoff::get() }.periph_ranges();
     PERIPH_RANGES.store(ranges.as_ptr().cast_mut(), Ordering::Relaxed);
     PERIPH_RANGES_COUNT.store(ranges.len(), Ordering::Relaxed);
     if periph_ranges().len() > EXPECTED_MAX {

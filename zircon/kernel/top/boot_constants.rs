@@ -6,7 +6,7 @@
 
 //! Accessors for fields in `kBootConstants`.
 
-use handoff::BootConstants;
+use phys_handoff::BootConstants;
 
 /// Returns `kBootConstants.kernel_version_ident`: the human-readable prefix of the debug ident.
 pub(crate) fn kernel_version_ident() -> &'static [u8] {

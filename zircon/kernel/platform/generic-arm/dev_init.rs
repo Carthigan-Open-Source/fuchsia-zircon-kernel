@@ -23,7 +23,7 @@ use crate::power_motmot::motmot_power_init_early;
 use crate::psci::psci_init;
 use crate::qcom_rng::qcom_rng_init;
 use crate::sst_timer::sst_timer_init;
-use handoff::{ArchPhysHandoff, ArmGicDriver, Optional};
+use phys_handoff::{ArchHandoff, ArmGicDriver, Optional};
 
 /// Early driver initialization from the handoff: GIC, generic 32-bit watchdog, ARM generic timer,
 /// PSCI, and platform power drivers, each only if physboot handed off a configuration for it.
@@ -33,7 +33,7 @@ use handoff::{ArchPhysHandoff, ArmGicDriver, Optional};
 /// Must be called once during single-threaded early boot, on the boot CPU with interrupts disabled,
 /// before secondary CPUs are started, with the valid physboot `arch_handoff` while temporary
 /// handoff memory remains mapped.
-pub unsafe fn platform_driver_handoff_early(arch_handoff: &ArchPhysHandoff) {
+pub unsafe fn platform_driver_handoff_early(arch_handoff: &ArchHandoff) {
     // Configure the GIC first so that the remaining drivers can freely register
     // interrupt handlers.
     match arch_handoff.gic_driver() {
@@ -98,7 +98,7 @@ pub unsafe fn platform_driver_handoff_early(arch_handoff: &ArchPhysHandoff) {
 /// [`platform_driver_handoff_early`] has run with the same valid physboot `arch_handoff` and
 /// after the VM system is ready, before secondary CPUs are brought up, and before any `gic_*`
 /// hardware interface calls run.
-pub unsafe fn platform_driver_handoff_post_vm(arch_handoff: &ArchPhysHandoff) {
+pub unsafe fn platform_driver_handoff_post_vm(arch_handoff: &ArchHandoff) {
     // Initialize the GIC post VM so it can map its own mmio registers
     match arch_handoff.gic_driver() {
         Some(ArmGicDriver::V2(config)) => {
@@ -141,7 +141,7 @@ pub unsafe fn platform_driver_handoff_post_vm(arch_handoff: &ArchPhysHandoff) {
 ///   register blocks in the peripheral memory map.
 /// - This call is ordered with respect to any `hw_rng_*` calls as required by `hw_rng_register`
 ///   (no concurrent `hw_rng_*` calls; happens-before both ways).
-pub unsafe fn platform_driver_handoff_late(arch_handoff: &ArchPhysHandoff) {
+pub unsafe fn platform_driver_handoff_late(arch_handoff: &ArchHandoff) {
     // First, as above.
     match arch_handoff.gic_driver() {
         Some(ArmGicDriver::V2(config)) => {

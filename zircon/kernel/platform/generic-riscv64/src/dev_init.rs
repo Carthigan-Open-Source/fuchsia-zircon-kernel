@@ -8,8 +8,8 @@
 
 use crate::arch_rs::riscv64::timer::{DcfgRiscvGenericTimerDriver, riscv_generic_timer_init_early};
 use crate::plic::{DcfgRiscvPlicDriver, plic_init_early, plic_init_late, plic_init_post_vm};
-use handoff::{
-    ArchPhysHandoff, zbi_dcfg_riscv_generic_timer_driver_t, zbi_dcfg_riscv_plic_driver_t,
+use phys_handoff::{
+    ArchHandoff, zbi_dcfg_riscv_generic_timer_driver_t, zbi_dcfg_riscv_plic_driver_t,
 };
 
 fn to_plic_config(cfg: zbi_dcfg_riscv_plic_driver_t) -> DcfgRiscvPlicDriver {
@@ -31,7 +31,7 @@ fn to_timer_config(cfg: zbi_dcfg_riscv_generic_timer_driver_t) -> DcfgRiscvGener
 ///
 /// Must be called once, on the boot CPU with interrupts disabled, before secondary CPUs are
 /// started, with the valid physboot `arch_handoff`.
-pub unsafe fn platform_driver_handoff_early(arch_handoff: &ArchPhysHandoff) {
+pub unsafe fn platform_driver_handoff_early(arch_handoff: &ArchHandoff) {
     if let Some(plic) = Option::from(arch_handoff.plic_driver).map(to_plic_config) {
         plic_init_early(&plic);
     }
@@ -47,7 +47,7 @@ pub unsafe fn platform_driver_handoff_early(arch_handoff: &ArchPhysHandoff) {
 ///
 /// Must be called once during post-VM boot, on the boot CPU before secondary CPUs are started,
 /// with the valid physboot `arch_handoff`.
-pub unsafe fn platform_driver_handoff_post_vm(arch_handoff: &ArchPhysHandoff) {
+pub unsafe fn platform_driver_handoff_post_vm(arch_handoff: &ArchHandoff) {
     if let Some(plic) = Option::from(arch_handoff.plic_driver).map(to_plic_config) {
         plic_init_post_vm(&plic);
     }
@@ -59,7 +59,7 @@ pub unsafe fn platform_driver_handoff_post_vm(arch_handoff: &ArchPhysHandoff) {
 ///
 /// Must be called once during late boot, after post-VM handoff and resource-filter
 /// initialization, with the valid physboot `arch_handoff`.
-pub unsafe fn platform_driver_handoff_late(arch_handoff: &ArchPhysHandoff) {
+pub unsafe fn platform_driver_handoff_late(arch_handoff: &ArchHandoff) {
     if let Some(plic) = Option::from(arch_handoff.plic_driver).map(to_plic_config) {
         plic_init_late(&plic);
     }

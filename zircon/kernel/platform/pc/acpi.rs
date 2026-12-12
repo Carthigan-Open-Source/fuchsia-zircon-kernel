@@ -6,8 +6,8 @@
 
 //! ACPI initialization and global parser for PC platform.
 
-use handoff::PhysHandoff;
 use lazy_init::LazyInit;
+use phys_handoff::Handoff;
 
 #[cfg(console_enabled)]
 use crate::console::{CMD_AVAIL_ALWAYS, CmdArgs, static_command};
@@ -19,7 +19,7 @@ static GLOBAL_ACPI_PARSER: LazyInit<acpi_lite::AcpiParser<'static>> = LazyInit::
 fn platform_init_acpi(_level: init::LkInitLevel) {
     // SAFETY: `gPhysHandoff` stays valid until `EndHandoff` clears it, which is after the
     // `LK_INIT_LEVEL_VM` hook runs.
-    let rsdp_pa: u64 = Option::from(unsafe { PhysHandoff::get() }.acpi_rsdp).unwrap_or(0);
+    let rsdp_pa: u64 = Option::from(unsafe { Handoff::get() }.acpi_rsdp).unwrap_or(0);
     // SAFETY: Early boot, single-threaded execution at LK_INIT_LEVEL_VM.
     let parser = match unsafe {
         crate::platform_pc::acpi_lite_zircon::acpi_parser_init(crate::kernel::types::PAddr(

@@ -15,9 +15,9 @@ use core::ffi::c_void;
 use core::pin::Pin;
 use core::ptr::NonNull;
 use debug::ltracef;
-use handoff::{Optional, PhysHandoff, crypto_EntropyPool};
 use kprint::kprintln;
 use lazy_init::LazyInit;
+use phys_handoff::{Handoff, Optional, crypto_EntropyPool};
 use zx_types::ZX_MAX_NAME_LEN;
 
 const LOCAL_TRACE: u32 = 0;
@@ -114,7 +114,7 @@ impl HandoffEntropyPool {
         }
         // SAFETY: Caller guarantees `gPhysHandoff` is valid and exclusively accessed on the boot
         // CPU, and `UnsafeCell::get` on a field of a live reference is always non-null.
-        let slot = unsafe { NonNull::new_unchecked(PhysHandoff::get().entropy_pool.get()) };
+        let slot = unsafe { NonNull::new_unchecked(Handoff::get().entropy_pool.get()) };
         // SAFETY: `slot` points to the live `stdbind::Optional<crypto::EntropyPool>` inside
         // `gPhysHandoff`, exclusively accessed here and holding a valid discriminant.
         match unsafe { &mut *slot.as_ptr() } {

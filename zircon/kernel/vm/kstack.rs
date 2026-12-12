@@ -21,8 +21,8 @@ use core::ops::Deref;
 use core::ptr;
 use debug::{dprintf, ltracef};
 use fbl::{NameArray, RefPtr};
-use handoff::ZirconAbiSpec_Stack;
 use kprint::kprint;
+use phys_handoff::ZirconAbiSpecStack;
 use zx_status::Status;
 use zx_types::{ZX_MAX_NAME_LEN, zx_status_t};
 
@@ -38,22 +38,22 @@ enum Growth {
     Down,
 }
 
-/// A [`ZirconAbiSpec_Stack`] together with the name used for its mappings and its direction of
+/// A [`ZirconAbiSpecStack`] together with the name used for its mappings and its direction of
 /// growth.
 struct Stack {
-    spec: ZirconAbiSpec_Stack,
+    spec: ZirconAbiSpecStack,
     name: NameArray<ZX_MAX_NAME_LEN>,
     growth: Growth,
 }
 
 impl Stack {
-    const fn new(name: &'static str, stack: ZirconAbiSpec_Stack, growth: Growth) -> Self {
+    const fn new(name: &'static str, stack: ZirconAbiSpecStack, growth: Growth) -> Self {
         Self { spec: stack, name: NameArray::from_bytes(name.as_bytes()), growth }
     }
 }
 
 impl Deref for Stack {
-    type Target = ZirconAbiSpec_Stack;
+    type Target = ZirconAbiSpecStack;
 
     fn deref(&self) -> &Self::Target {
         &self.spec

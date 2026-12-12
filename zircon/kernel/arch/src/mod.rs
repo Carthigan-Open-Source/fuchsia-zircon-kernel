@@ -531,7 +531,7 @@ pub unsafe fn get_current_thread() -> *mut Thread {
 /// before per-CPU state or the trampoline mapping is torn down/used, and with a valid
 /// `arch_handoff` pointer from physboot.
 #[inline(always)]
-pub unsafe fn post_handoff_bootstrap(arch_handoff: *const ::handoff::ArchPhysHandoff) {
+pub unsafe fn post_handoff_bootstrap(arch_handoff: *const ::phys_handoff::ArchHandoff) {
     #[cfg(target_arch = "aarch64")]
     {
         let _ = arch_handoff;

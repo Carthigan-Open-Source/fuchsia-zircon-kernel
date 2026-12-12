@@ -12,7 +12,6 @@ use core::ffi::c_void;
 use core::ptr::null_mut;
 
 use debug::dprintf;
-use handoff::PhysHandoff;
 use init::{
     LK_INIT_LEVEL_ARCH, LK_INIT_LEVEL_ARCH_EARLY, LK_INIT_LEVEL_ARCH_LATE,
     LK_INIT_LEVEL_ARCH_PREVM, LK_INIT_LEVEL_EARLIEST, LK_INIT_LEVEL_HEAP, LK_INIT_LEVEL_INTC,
@@ -22,6 +21,7 @@ use init::{
 };
 use kprint::kprint;
 use libarch::EarlyTicks;
+use phys_handoff::Handoff;
 
 use crate::arch_rs::{arch_early_init, arch_init, arch_late_init_percpu, arch_prevm_init};
 use crate::counters::define_kcounter;
@@ -48,7 +48,7 @@ unsafe fn call_constructors() {
     // SAFETY: Caller guarantees single-call early-boot execution while `gPhysHandoff` is valid and
     // no other CPUs are running.
     unsafe {
-        PhysHandoff::get().call_init_array();
+        Handoff::get().call_init_array();
         CONSTRUCTORS_CALLED.set(true);
     }
 }
@@ -77,12 +77,12 @@ unsafe extern "C" {
 ///
 /// # Safety
 ///
-/// `handoff` must be a valid non-null pointer to the `PhysHandoff` passed by physboot, and this
+/// `handoff` must be a valid non-null pointer to the `Handoff` passed by physboot, and this
 /// function must be called once on the boot CPU at kernel entry with interrupts disabled.
 // SAFETY: Exported symbol matches `extern "C" void lk_main(PhysHandoff*) __NO_RETURN` in
 // `<lk/main.h>` and has no other definition.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn lk_main(handoff: *mut PhysHandoff) -> ! {
+pub unsafe extern "C" fn lk_main(handoff: *mut Handoff) -> ! {
     let handoff_time = EarlyTicks::get();
 
     #[cfg(any(lk_debuglevel = "2", lk_debuglevel_gt2))]
@@ -104,7 +104,7 @@ pub unsafe extern "C" fn lk_main(handoff: *mut PhysHandoff) -> ! {
     // After post_handoff_bootstrap(), gPhysHandoff should now be set.
     // SAFETY: `post_handoff_bootstrap` just initialized `gPhysHandoff` on the boot CPU with no
     // concurrent writers.
-    debug_assert!(!unsafe { PhysHandoff::as_ptr() }.is_null());
+    debug_assert!(!unsafe { Handoff::as_ptr() }.is_null());
 
     // Care is taken to do this top-level in lk_main() and after
     // post_handoff_bootstrap(). This needs to be top-level as the updating of the
@@ -193,7 +193,7 @@ unsafe fn lk_main_post_thread_init(handoff_time: EarlyTicks) -> ! {
     // constructors (if needed) have been run.
 
     // SAFETY: Ordered single-CPU primary initialization prior to `driver_handoff_early` and serial
-    // bringup; interrupts are disabled and `PhysHandoff::as_ptr()` is valid.
+    // bringup; interrupts are disabled and `Handoff::as_ptr()` is valid.
     unsafe {
         lk_primary_cpu_init_level(LK_INIT_LEVEL_EARLIEST, LK_INIT_LEVEL_ARCH_EARLY - 1);
 
@@ -203,7 +203,7 @@ unsafe fn lk_main_post_thread_init(handoff_time: EarlyTicks) -> ! {
         lk_primary_cpu_init_level(LK_INIT_LEVEL_ARCH_EARLY, LK_INIT_LEVEL_PLATFORM_EARLY - 1);
 
         platform_early_init();
-        crate::dev_init::driver_handoff_early(PhysHandoff::get());
+        crate::dev_init::driver_handoff_early(Handoff::get());
         lk_primary_cpu_init_level(LK_INIT_LEVEL_PLATFORM_EARLY, LK_INIT_LEVEL_ARCH_PREVM - 1);
     }
 
@@ -217,7 +217,7 @@ unsafe fn lk_main_post_thread_init(handoff_time: EarlyTicks) -> ! {
     // Perform any additional arch and platform-specific set up that needs to be done
     // before virtual memory or the heap are set up.
     // SAFETY: Ordered single-CPU primary initialization on the boot CPU with interrupts disabled
-    // while `PhysHandoff::as_ptr()` remains valid.
+    // while `Handoff::as_ptr()` remains valid.
     unsafe {
         dprintf!(SPEW, "initializing arch pre-vm\n");
         arch_prevm_init();
@@ -240,15 +240,16 @@ unsafe fn lk_main_post_thread_init(handoff_time: EarlyTicks) -> ! {
         dprintf!(SPEW, "initializing vm\n");
         // `vm_init` runs once, after `vm_init_preheap` and `heap_init` and before the
         // `LK_INIT_LEVEL_VM` hooks enable break-before-make. Physboot populated `gPhysHandoff`
-        // (including `PhysVmar` and `PhysMapping` names satisfying `PhysVmar::name_array` and
-        // `PhysMapping::name_array`), maps each `PhysVmar` with its `PhysMapping` permissions,
-        // and no Rust reference into those mappings is live yet.
+        // (including `phys_handoff::Vmar` and `phys_handoff::Mapping` names satisfying
+        // `phys_handoff::Vmar::name_array` and `phys_handoff::Mapping::name_array`), maps each
+        // `phys_handoff::Vmar` with its `phys_handoff::Mapping` permissions, and no Rust reference
+        // into those mappings is live yet.
         crate::vm::vm::vm_init();
         lk_primary_cpu_init_level(LK_INIT_LEVEL_VM, LK_INIT_LEVEL_INTC - 1);
 
         // Give handoff drivers an opportunity to use the VM to map memory.
         dprintf!(SPEW, "initializing handoff drivers post-vm\n");
-        crate::dev_init::driver_handoff_post_vm(PhysHandoff::get());
+        crate::dev_init::driver_handoff_post_vm(Handoff::get());
         lk_primary_cpu_init_level(LK_INIT_LEVEL_INTC, LK_INIT_LEVEL_TOPOLOGY - 1);
 
         // Initialize the lockup detector, after the platform timer has been
@@ -321,7 +322,7 @@ extern "C" fn bootstrap2(_arg: *mut c_void) -> i32 {
 
     // Initialize the rest of the architecture and platform.
     // SAFETY: `bootstrap2` runs once on `BOOT_CPU_ID` in sequence after `lk_main`, while
-    // `PhysHandoff::as_ptr()` is still valid.
+    // `Handoff::as_ptr()` is still valid.
     unsafe {
         lk_primary_cpu_init_level(LK_INIT_LEVEL_THREADING, LK_INIT_LEVEL_ARCH - 1);
 
@@ -331,7 +332,7 @@ extern "C" fn bootstrap2(_arg: *mut c_void) -> i32 {
 
         dprintf!(SPEW, "initializing platform\n");
         platform_init();
-        crate::dev_init::driver_handoff_late(PhysHandoff::get());
+        crate::dev_init::driver_handoff_late(Handoff::get());
         lk_primary_cpu_init_level(LK_INIT_LEVEL_PLATFORM, LK_INIT_LEVEL_ARCH_LATE - 1);
     }
 

@@ -14,8 +14,8 @@ use core::mem::MaybeUninit;
 use core::ptr;
 use debug::dprintf::{SPEW, dprintf_enabled};
 use debug::{dprintf, ltracef};
-use handoff::PhysHandoff;
 use memalloc::{NormalizedRangeIterator, NormalizedRangeUncheckedIterator};
+use phys_handoff::Handoff;
 use pin_init::{InPlaceWrite as _, PinInit, pin_data, pin_init};
 use region_alloc::{AllowOverlap, RegionSpan, TestRegionSet};
 use zx_types::{ZX_RSRC_KIND_MMIO, zx_rsrc_kind_t};
@@ -208,11 +208,11 @@ impl RootResourceFilter {
     pub unsafe fn finalize(&self) {
         // SAFETY: The caller guarantees `post_handoff_bootstrap` has initialized `gPhysHandoff`
         // and `end_handoff` has not yet begun, and `handoff` is not held past this call.
-        let handoff = unsafe { PhysHandoff::get() };
+        let handoff = unsafe { Handoff::get() };
         // SAFETY: The caller guarantees `handoff` was initialized by `physboot` and that its
         // backing temporary hand-off memory remains mapped and unmodified for this call.
         let memory = unsafe { handoff.memory() };
-        // SAFETY: `PhysHandoff::memory`'s postcondition guarantees that the returned slice is
+        // SAFETY: `Handoff::memory`'s postcondition guarantees that the returned slice is
         // normalized (lexicographically sorted on endpoint, mutually disjoint, and maximally
         // contiguous).
         let memory = unsafe { NormalizedRangeUncheckedIterator::new(memory.iter().copied()) };

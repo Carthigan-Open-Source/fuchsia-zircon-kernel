@@ -67,9 +67,9 @@ use core::ffi::c_void;
 use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, Ordering};
 use debug::{dprintf, ltracef};
-use handoff::PhysHandoff;
 use kprint::kprint;
 use lazy_init::{LazyInit, NoCheck};
+use phys_handoff::Handoff;
 use zx_status::Status;
 use zx_types::{
     ARM_SMC_SERVICE_CALL_NUM_MAX, ZX_RSRC_KIND_IRQ, ZX_RSRC_KIND_MMIO, ZX_RSRC_KIND_SMC,
@@ -655,7 +655,7 @@ static FALLBACK_TOPOLOGY: zbi::TopologyNode = zbi::TopologyNode {
 fn init_topology() {
     // SAFETY: This `LK_INIT_LEVEL_VM` hook runs once on the boot CPU after
     // `post_handoff_bootstrap` and before `end_handoff`.
-    let (handoff, handoff_count) = unsafe { PhysHandoff::get().cpu_topology_raw() };
+    let (handoff, handoff_count) = unsafe { Handoff::get().cpu_topology_raw() };
 
     // SAFETY:
     // - This `LK_INIT_LEVEL_VM` hook runs once on the boot CPU before any secondary CPU starts and
@@ -837,7 +837,7 @@ pub unsafe fn platform_early_init() {
 
     // SAFETY: The caller guarantees `post_handoff_bootstrap` has initialized `gPhysHandoff`,
     // `end_handoff` has not begun, and `handoff` is not held past this call.
-    let handoff = unsafe { PhysHandoff::get() };
+    let handoff = unsafe { Handoff::get() };
     // SAFETY: The caller runs this once during single-threaded early boot, and this is the only
     // place that takes a reference to the permanent writable NVRAM range.
     let range = unsafe { handoff.nvram() };
@@ -856,7 +856,7 @@ pub unsafe fn platform_early_init() {
     // temporary hand-off memory remains mapped and unmodified during this call.
     let ranges = unsafe { handoff.memory() };
     // SAFETY: The caller runs this once during single-threaded early boot after `pmm_node_init`
-    // and before the PMM is used, and `PhysHandoff::memory`'s postcondition guarantees `ranges` is
+    // and before the PMM is used, and `Handoff::memory`'s postcondition guarantees `ranges` is
     // the normalized physical memory map from `physboot`.
     assert!(unsafe { pmm::init(ranges) }.is_ok());
 

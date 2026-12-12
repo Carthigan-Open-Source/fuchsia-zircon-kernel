@@ -12,8 +12,8 @@ use super::arch::{
 };
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use debug::dprintf;
-use handoff::ArchPhysHandoff;
 use libarch::riscv64::RiscvFeature;
+use phys_handoff::ArchHandoff;
 
 // Global detected feature state.
 static RISCV_FEATURES_BITS: AtomicU64 = AtomicU64::new(0);
@@ -125,10 +125,10 @@ pub const fn arch_vm_features() -> u32 {
 /// The caller must ensure that:
 /// - This is called once on the boot CPU with interrupts disabled during early handoff, before any
 ///   other CPU or thread can read the feature globals.
-/// - `handoff` is the valid `ArchPhysHandoff` populated by physboot for this hardware, so that
+/// - `handoff` is the valid `ArchHandoff` populated by physboot for this hardware, so that
 ///   `handoff.cpu_features` accurately reflects hardware ISA support (in particular, the V
 ///   extension when `RiscvFeature::Vector` is set, which is required to read the `vlenb` CSR).
-pub unsafe fn riscv64_feature_early_init(handoff: &ArchPhysHandoff) {
+pub unsafe fn riscv64_feature_early_init(handoff: &ArchHandoff) {
     let mut features = handoff.cpu_features;
 
     let cbom = if features.cbom_size() == 0 { 64 } else { features.cbom_size() as u32 };

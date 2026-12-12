@@ -9,13 +9,13 @@
 use boot_options::Arm64AlternateVbar;
 use stdbind::Optional;
 
-use crate::ptr::PhysHandoffSpan;
-use crate::sys::PhysHandoffTemporaryLifetime;
+use crate::Slice;
+use crate::sys::Temporary;
 
 /// This holds (or points to) all arm64-specific data that is handed off from physboot to the
 /// kernel proper at boot time.
 #[repr(C)]
-pub struct ArchPhysHandoff {
+pub struct ArchHandoff {
     /// (`ZBI_TYPE_KERNEL_DRIVER`, `ZBI_KERNEL_DRIVER_AMLOGIC_HDCP`) payload.
     pub amlogic_hdcp_driver: Optional<zbi::DcfgAmlogicHdcpDriver>,
 
@@ -47,18 +47,16 @@ pub struct ArchPhysHandoff {
     pub psci_driver: Optional<zbi::DcfgArmPsciDriver>,
 
     /// (`ZBI_TYPE_KERNEL_DRIVER`, `ZBI_KERNEL_DRIVER_ARM_PSCI_CPU_SUSPEND_DRIVER`) payload.
-    pub psci_cpu_suspend_driver:
-        PhysHandoffSpan<zbi::DcfgArmPsciCpuSuspendState, PhysHandoffTemporaryLifetime>,
+    pub psci_cpu_suspend_driver: Slice<zbi::DcfgArmPsciCpuSuspendState, Temporary>,
 
     /// (`ZBI_TYPE_KERNEL_DRIVER`, `ZBI_KERNEL_DRIVER_GENERIC32_WATCHDOG`) payload.
     pub generic32_watchdog_driver: Optional<zbi::DcfgGeneric32Watchdog>,
 
     /// (`ZBI_TYPE_KERNEL_DRIVER`, `ZBI_KERNEL_DRIVER_ARM_SMMU_V2`) payload.
-    pub arm_smmu_drivers: PhysHandoffSpan<zbi::DcfgArmSmmuV2Driver, PhysHandoffTemporaryLifetime>,
+    pub arm_smmu_drivers: Slice<zbi::DcfgArmSmmuV2Driver, Temporary>,
 
     /// (`ZBI_TYPE_KERNEL_DRIVER`, `ZBI_KERNEL_DRIVER_ARM_SMMU_V3`) payload.
-    pub arm_smmu_v3_drivers:
-        PhysHandoffSpan<zbi::DcfgArmSmmuV3Driver, PhysHandoffTemporaryLifetime>,
+    pub arm_smmu_v3_drivers: Slice<zbi::DcfgArmSmmuV3Driver, Temporary>,
 
     /// (`ZBI_TYPE_KERNEL_DRIVER`, `ZBI_KERNEL_DRIVER_MOTMOT_POWER`) payload.
     pub motmot_power_driver: bool,
@@ -67,7 +65,7 @@ pub struct ArchPhysHandoff {
     pub moonflower_power_driver: bool,
 
     /// (`ZBI_TYPE_KERNEL_DRIVER`, `ZBI_KERNEL_DRIVER_IRIS_POWER`) payload.
-    pub iris_power_driver: PhysHandoffSpan<zbi::CpuEnergyModelDomain, PhysHandoffTemporaryLifetime>,
+    pub iris_power_driver: Slice<zbi::CpuEnergyModelDomain, Temporary>,
 
     /// The alternate exception vector table selected by physboot.
     pub alternate_vbar: Arm64AlternateVbar,
@@ -82,7 +80,7 @@ pub enum ArmGicDriver<'a> {
     V3(&'a zbi::DcfgArmGicV3Driver),
 }
 
-impl ArchPhysHandoff {
+impl ArchHandoff {
     /// Returns the handed-off ARM GIC driver configuration, if any.
     #[inline]
     pub fn gic_driver(&self) -> Option<ArmGicDriver<'_>> {
@@ -100,13 +98,13 @@ impl ArchPhysHandoff {
     ///
     /// # Safety
     ///
-    /// The caller must ensure that `self` is a valid `ArchPhysHandoff` initialized by `physboot`,
+    /// The caller must ensure that `self` is a valid `ArchHandoff` initialized by `physboot`,
     /// no concurrent write to `gPhysHandoff` (such as from `post_handoff_bootstrap` or
     /// `end_handoff`) occurs, and temporary hand-off memory backing `self.psci_cpu_suspend_driver`
     /// remains mapped and unmodified for the lifetime of the returned slice.
     #[inline]
     pub unsafe fn psci_cpu_suspend_driver(&self) -> &[zbi::DcfgArmPsciCpuSuspendState] {
-        // SAFETY: Caller guarantees `self` is a valid `ArchPhysHandoff` initialized by `physboot`,
+        // SAFETY: Caller guarantees `self` is a valid `ArchHandoff` initialized by `physboot`,
         // no concurrent write to `gPhysHandoff` occurs, and temporary hand-off memory backing
         // `self.psci_cpu_suspend_driver` remains mapped and unmodified for the lifetime of the
         // returned slice.
@@ -117,13 +115,13 @@ impl ArchPhysHandoff {
     ///
     /// # Safety
     ///
-    /// The caller must ensure that `self` is a valid `ArchPhysHandoff` initialized by `physboot`,
+    /// The caller must ensure that `self` is a valid `ArchHandoff` initialized by `physboot`,
     /// no concurrent write to `gPhysHandoff` (such as from `post_handoff_bootstrap` or
     /// `end_handoff`) occurs, and temporary hand-off memory backing `self.arm_smmu_drivers`
     /// remains mapped and unmodified for the lifetime of the returned slice.
     #[inline]
     pub unsafe fn arm_smmu_drivers(&self) -> &[zbi::DcfgArmSmmuV2Driver] {
-        // SAFETY: Caller guarantees `self` is a valid `ArchPhysHandoff` initialized by `physboot`,
+        // SAFETY: Caller guarantees `self` is a valid `ArchHandoff` initialized by `physboot`,
         // no concurrent write to `gPhysHandoff` occurs, and temporary hand-off memory backing
         // `self.arm_smmu_drivers` remains mapped and unmodified for the lifetime of the returned
         // slice.
@@ -134,13 +132,13 @@ impl ArchPhysHandoff {
     ///
     /// # Safety
     ///
-    /// The caller must ensure that `self` is a valid `ArchPhysHandoff` initialized by `physboot`,
+    /// The caller must ensure that `self` is a valid `ArchHandoff` initialized by `physboot`,
     /// no concurrent write to `gPhysHandoff` (such as from `post_handoff_bootstrap` or
     /// `end_handoff`) occurs, and temporary hand-off memory backing `self.arm_smmu_v3_drivers`
     /// remains mapped and unmodified for the lifetime of the returned slice.
     #[inline]
     pub unsafe fn arm_smmu_v3_drivers(&self) -> &[zbi::DcfgArmSmmuV3Driver] {
-        // SAFETY: Caller guarantees `self` is a valid `ArchPhysHandoff` initialized by `physboot`,
+        // SAFETY: Caller guarantees `self` is a valid `ArchHandoff` initialized by `physboot`,
         // no concurrent write to `gPhysHandoff` occurs, and temporary hand-off memory backing
         // `self.arm_smmu_v3_drivers` remains mapped and unmodified for the lifetime of the
         // returned slice.
@@ -151,13 +149,13 @@ impl ArchPhysHandoff {
     ///
     /// # Safety
     ///
-    /// The caller must ensure that `self` is a valid `ArchPhysHandoff` initialized by `physboot`,
+    /// The caller must ensure that `self` is a valid `ArchHandoff` initialized by `physboot`,
     /// no concurrent write to `gPhysHandoff` (such as from `post_handoff_bootstrap` or
     /// `end_handoff`) occurs, and temporary hand-off memory backing `self.iris_power_driver`
     /// remains mapped and unmodified for the lifetime of the returned slice.
     #[inline]
     pub unsafe fn iris_power_driver(&self) -> &[zbi::CpuEnergyModelDomain] {
-        // SAFETY: Caller guarantees `self` is a valid `ArchPhysHandoff` initialized by `physboot`,
+        // SAFETY: Caller guarantees `self` is a valid `ArchHandoff` initialized by `physboot`,
         // no concurrent write to `gPhysHandoff` occurs, and temporary hand-off memory backing
         // `self.iris_power_driver` remains mapped and unmodified for the lifetime of the returned
         // slice.

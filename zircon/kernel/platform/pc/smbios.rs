@@ -12,8 +12,8 @@ use crate::vm::arch_vm_aspace::{ARCH_MMU_FLAG_CACHED, ARCH_MMU_FLAG_PERM_READ};
 use crate::vm::vm_aspace::VmAspace;
 use core::ptr::NonNull;
 use fbl::NameArray;
-use handoff::PhysHandoff;
 use lazy_init::LazyInit;
+use phys_handoff::Handoff;
 use smbios::{
     BiosInformationStruct2_0, BiosInformationStruct2_4, EntryPoint, EntryPoint2_1,
     EntryPointVersion, Header, SMBIOS2_ANCHOR, SMBIOS3_ANCHOR, SpecVersion, StringTable,
@@ -88,7 +88,7 @@ unsafe fn map_range(paddr: u64, len: usize) -> Result<(NonNull<u8>, usize), Stat
 unsafe fn find_entry_point() -> Result<(NonNull<u8>, EntryPointVersion), Status> {
     // SAFETY: Caller guarantees `gPhysHandoff` is valid.
     let smbios_phys =
-        Option::from(unsafe { PhysHandoff::get() }.smbios_phys).ok_or(Status::NOT_FOUND)?;
+        Option::from(unsafe { Handoff::get() }.smbios_phys).ok_or(Status::NOT_FOUND)?;
     // SAFETY: Cached is appropriate for all mappings of the SMBIOS entry point, and creating a
     // read-only kernel mapping of it is sound.
     let (ep_virt_ptr, ep_mapping_base) = unsafe { map_range(smbios_phys, MAX_EP_SIZE) }?;

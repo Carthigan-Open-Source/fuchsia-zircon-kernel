@@ -172,7 +172,7 @@ rustc_bindgen("handoff-rs.bindgen") {
       ] ]
 
   raw_lines = [
-    "use super::{ArchPhysHandoff, PhysHandoffPtr, PhysHandoffSpan, PhysHandoffString};",
+    "use super::{ArchHandoff, Ptr, Slice, Str};",
     "use boot_options::BootOptions;",
     "use libarch::EarlyTicks as arch_EarlyTicks;",
     "use memalloc::Range as memalloc_Range;",
@@ -245,18 +245,48 @@ rustc_bindgen("handoff-rs.bindgen") {
       "\bk([A-Z0-9])",
       "\\1",
     ],
+
+    # Drop the "Phys" and "PhysHandoff" prefixes of the hand-off types, which
+    # are redundant with the name of the crate.
+    [
+      "\bPhysHandoff(Temporary|Permanent|KernelImage|Physical)Lifetime",
+      "\\1",
+    ],
+    [
+      "\bPhysHandoff(Temporary|Permanent|KernelImage)?String",
+      "\\1Str",
+    ],
+    [
+      "\bPhysHandoffPtr",
+      "Ptr",
+    ],
+    [
+      "\bPhysHandoffSpan",
+      "Slice",
+    ],
+    [
+      "\bPhys(Handoff|Vm|Mapping|ElfImage|BootTimes)",
+      "\\1",
+    ],
+    [
+      "\bArchPhysHandoff\b",
+      "ArchHandoff",
+    ],
+
+    # Flatten the names of nested types.
+    [
+      "\b(Mapping|BootTimes|ElfImage|ZirconAbiSpec|VmObject)_(Permissions|Type|Index|Info|Stack|Name)",
+      "\\1\\2",
+    ],
+    [
+      "\bVmar_MappingSpan\b",
+      "VmarMappingSlice",
+    ],
   ]
 }
 
 kernel_rust_crate("handoff-rs") {
-  crate_name = "handoff"
-
-  # TODO(https://fxbug.dev/595212693): Use a distinct output path from the
-  # default `handoff-rs.actual/libhandoff.rlib` so incremental builds do not
-  # inherit stale `.ninja_deps` edges (`boot-options-rs -> handoff-rs`) and
-  # form a dependency cycle. Can be removed once `crate_name` is renamed.
-  output_dir = "$target_out_dir/handoff-rs"
-
+  crate_name = "phys-handoff"
   sources = [
     "src/arm64.rs",
     "src/boot_constants.rs",
@@ -264,6 +294,7 @@ kernel_rust_crate("handoff-rs") {
     "src/ptr.rs",
     "src/riscv64.rs",
     "src/x86.rs",
+    "src/zircon_abi_spec.rs",
   ]
   inputs = get_target_outputs(":handoff-rs.bindgen")
   rustenv = [ "HANDOFF_BINDINGS_RS=" + rebase_path(inputs[0], root_build_dir) ]

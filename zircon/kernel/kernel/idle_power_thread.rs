@@ -2051,7 +2051,7 @@ mod tests {
     use crate::arch_rs::set_blocking_disallowed;
     use crate::kernel::thread::{DEFAULT_PRIORITY, create_with_priority, sleep_relative};
     use core::ffi::CStr;
-    use handoff::{Optional, PhysHandoff};
+    use phys_handoff::{Handoff, Optional};
     #[cfg(target_arch = "aarch64")]
     use unittest::expect_ne;
     use unittest::{
@@ -2073,7 +2073,7 @@ mod tests {
         // SAFETY: `LK_INIT_LEVEL_EARLIEST` hooks run once on the boot CPU before any secondary CPU
         // starts, after `post_handoff_bootstrap` sets `gPhysHandoff` and before `end_handoff`
         // clears it, and the reference is not held past this function.
-        let handoff = unsafe { PhysHandoff::get() };
+        let handoff = unsafe { Handoff::get() };
         let is_iris = matches!(
             &handoff.platform_id,
             Optional::Some(id)

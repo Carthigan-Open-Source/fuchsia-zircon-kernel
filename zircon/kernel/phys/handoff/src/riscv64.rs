@@ -14,7 +14,7 @@ use crate::sys::{zbi_dcfg_riscv_generic_timer_driver_t, zbi_dcfg_riscv_plic_driv
 /// This holds (or points to) all riscv64-specific data that is handed off from physboot to the
 /// kernel proper at boot time.
 #[repr(C)]
-pub struct ArchPhysHandoff {
+pub struct ArchHandoff {
     pub boot_hart_id: u64,
 
     /// The lowest common denominator of all supported features/extensions across all harts.

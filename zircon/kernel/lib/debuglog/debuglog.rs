@@ -148,7 +148,7 @@ zr::static_assert!((DLOG_MAX_RECORD & 3) == 0);
 /// Accessor to quickly determine if the debuglog bypass is enabled.
 #[inline]
 pub fn dlog_bypass() -> bool {
-    handoff::BootConstants::get().bypass_debuglog
+    phys_handoff::BootConstants::get().bypass_debuglog
 }
 
 #[repr(C, align(4))]

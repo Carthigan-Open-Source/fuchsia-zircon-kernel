@@ -25,9 +25,9 @@ use core::pin::Pin;
 use core::ptr::slice_from_raw_parts;
 use core::sync::atomic::Ordering;
 use debug::dprintf;
-use handoff::PhysHandoff;
 use kprint::kprint;
 use lazy_init::{LazyInit, NoCheck};
+use phys_handoff::Handoff;
 use zerocopy::FromBytes;
 use zx_status::Status;
 
@@ -46,7 +46,7 @@ static EFI_CRASHLOG: EfiCrashlog = EfiCrashlog::new();
 unsafe fn platform_save_bootloader_data() {
     // SAFETY: `platform_save_bootloader_data` runs once during single-threaded early boot after
     // `post_handoff_bootstrap` and before `end_handoff`.
-    let handoff = unsafe { PhysHandoff::get() };
+    let handoff = unsafe { Handoff::get() };
 
     // Record any previous crashlog.
     // SAFETY: `gPhysHandoff` is valid and not concurrently mutated.
@@ -114,12 +114,12 @@ pub unsafe fn platform_early_init() {
     /* initialize physical memory arenas */
     // SAFETY: The caller guarantees `post_handoff_bootstrap` has initialized `gPhysHandoff`,
     // `end_handoff` has not begun, and `handoff` is not held past this call.
-    let handoff = unsafe { PhysHandoff::get() };
+    let handoff = unsafe { Handoff::get() };
     // SAFETY: The caller guarantees `handoff` was initialized by `physboot` and its backing
     // temporary hand-off memory remains mapped and unmodified during this call.
     let ranges = unsafe { handoff.memory() };
     // SAFETY: The caller guarantees single-call execution during single-threaded early boot after
-    // `pmm_node_init` and before the PMM or kernel console is used, and `PhysHandoff::memory`'s
+    // `pmm_node_init` and before the PMM or kernel console is used, and `Handoff::memory`'s
     // postcondition guarantees `ranges` is the normalized physical memory map from `physboot`.
     unsafe {
         super::memory::pc_mem_init(ranges);
