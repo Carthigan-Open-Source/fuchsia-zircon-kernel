@@ -47,10 +47,10 @@ void cpp_boot_options_init_default(ffi::Uninitialized<BootOptions>* opts);
 
 struct BootOptions {
   // This returns the only instance of BootOptions that is expected to live
-  // outside of test code. It is provided by the Rust `boot_options` crate,
-  // and where it lives is a compile-time matter of the environment:
+  // outside of test code. It is reached through the Rust `boot_options`
+  // crate, and where it lives is a link-time matter of the environment:
   //
-  //  * In phys, the crate itself provides constant-initialized static
+  //  * In phys, the phys runtime provides constant-initialized static
   //    storage.  The instance holds default values until the options are
   //    parsed, and is filled via GetMut().
   //
@@ -63,7 +63,7 @@ struct BootOptions {
   [[gnu::const]] static const BootOptions& Get() { return *rust_boot_options_get(); }
 
   // This returns the same object as Get(), for direct mutation.  It is only
-  // to be called where the crate provides the storage (i.e., in phys).  Rust
+  // to be called where the storage provided is mutable (i.e., in phys).  Rust
   // code must not use a reference that it obtained from the crate's
   // `BootOptions::get()` beforehand once the object is modified through this.
   [[gnu::const]] static BootOptions& GetMut() { return *rust_boot_options_get_mut(); }

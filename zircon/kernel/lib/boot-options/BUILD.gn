@@ -172,17 +172,18 @@ rustc_library("boot-options-rs") {
   ]
   proc_macro_deps = [ "macro:boot-options-macro" ]
 
-  # Where the global BootOptions instance lives depends on the environment,
-  # and is selected with --cfg=storage; see src/lib.rs.  Outside of these
-  # environments there is no such instance.
+  # The storage of the global BootOptions instance is provided from outside
+  # of the crate through link-time hooks, and --cfg=storage selects which of
+  # them it expects; see src/lib.rs.  Outside of these environments there is
+  # no such instance.
   if (toolchain_environment == "kernel.phys") {
-    # The crate provides the storage itself.
-    rustflags = [ "--cfg=storage=\"static\"" ]
+    # The instance is a mutable one that the phys runtime provides, filled
+    # in as the options are parsed.
+    rustflags = [ "--cfg=storage=\"extern-mut\"" ]
   } else if (toolchain_environment == "kernel") {
-    # The instance is the one handed off by physboot via kBootConstants,
-    # which requires that to be set before entry - as it is for the kernel.
-    rustflags = [ "--cfg=storage=\"handoff\"" ]
-    deps += [ "//zircon/kernel/phys/handoff:handoff-rs" ]
+    # The instance is the read-only one handed off by physboot via
+    # kBootConstants, which the kernel provides.
+    rustflags = [ "--cfg=storage=\"extern\"" ]
   }
 
   features = []

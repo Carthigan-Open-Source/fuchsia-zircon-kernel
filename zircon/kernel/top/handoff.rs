@@ -9,6 +9,7 @@ use core::cell::UnsafeCell;
 use core::mem::offset_of;
 use core::ptr::{NonNull, null_mut};
 
+use boot_options::BootOptions;
 use fbl::{RefPtr, Vector};
 use handoff::{
     BootConstants, PhysBootTimes_Index, PhysElfImage, PhysHandoff, PhysHandoffPtr as HandoffPtr,
@@ -256,6 +257,18 @@ global_asm!(
     fill = const BOOT_CONSTANTS_FILL,
     offsetof_loadaddr = const offset_of!(BootConstants, kernel_physical_load_address),
 );
+
+/// Provides the `boot-options` crate with the global `BootOptions` instance: the one that physboot
+/// handed off via `kBootConstants.boot_options`. This is the definition of the link-time hook that
+/// that crate declares under `--cfg=storage="extern"`.
+#[unsafe(no_mangle)]
+fn boot_options_extern_storage() -> &'static BootOptions {
+    let options = BootConstants::get().boot_options.as_ptr();
+    // SAFETY: physboot set the pointer before entering the kernel: it is non-null and aligned, and
+    // points to a fully initialized `BootOptions` in permanent hand-off memory that is never
+    // modified thereafter, and so may be shared for `'static`.
+    unsafe { options.as_ref_unchecked() }
+}
 
 // When using physboot, other samples are available in the handoff data too.
 //

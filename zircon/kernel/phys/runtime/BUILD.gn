@@ -16,18 +16,16 @@ rustc_library("runtime-rs") {
   name = "phys-runtime"
   edition = "2024"
   sources = [
+    "src/boot_options.rs",
     "src/lib.rs",
     "src/panic.rs",
   ]
   deps = [
     "//zircon/kernel/lib/arch:arch-rs",
+    "//zircon/kernel/lib/boot-options:boot-options-rs",
     "//zircon/kernel/lib/libc:rust",
   ]
   non_rust_deps = [ ":runtime" ]
-
-  # TODO(https://fxbug.dev/570645527): Remove when there is a Rust-only
-  # transitive dependency.
-  deps += [ "//zircon/kernel/lib/boot-options:boot-options-rs" ]
 }
 
 library_headers("headers") {

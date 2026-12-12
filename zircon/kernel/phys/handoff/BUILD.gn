@@ -102,6 +102,8 @@ rustc_bindgen("handoff-rs.bindgen") {
   ]
   type_blocklist = [
     "arch::EarlyTicks",  # Provided by //zircon/kernel/lib/arch:arch-rs
+    "BootOptions",  # Provided by
+                    # //zircon/kernel/lib/boot-options:boot-options-rs
     "memalloc::Range",  # Provided by
                         # //zircon/kernel/phys/lib/memalloc:memalloc-rs
     "PhysHandoffPtr(_.*)?",  # Ready-made generic bindings in handoff.rs
@@ -119,6 +121,9 @@ rustc_bindgen("handoff-rs.bindgen") {
     # Provided by //sdk/rust/zbi (generated from the same FIDL definitions as
     # <lib/zbi-format/driver-config.h>).
     type_blocklist += [
+      # Provided by //zircon/kernel/lib/boot-options:boot-options-rs
+      "Arm64AlternateVbar",
+
       "zbi_cpu_energy_model_domain_t",
       "zbi_cpu_energy_model_opp_t",
       "zbi_dcfg_amlogic_hdcp_driver_t",
@@ -168,6 +173,7 @@ rustc_bindgen("handoff-rs.bindgen") {
 
   raw_lines = [
     "use super::{PhysHandoffPtr, PhysHandoffSpan, PhysHandoffString};",
+    "use boot_options::BootOptions;",
     "use libarch::EarlyTicks as arch_EarlyTicks;",
     "use memalloc::Range as memalloc_Range;",
     "use region_alloc::RegionSpan as ralloc_region_t;",
@@ -179,6 +185,7 @@ rustc_bindgen("handoff-rs.bindgen") {
   ]
   if (current_cpu == "arm64") {
     raw_lines += [
+      "use boot_options::Arm64AlternateVbar;",
       "use zbi::CpuEnergyModelDomain as zbi_cpu_energy_model_domain_t;",
       "use zbi::DcfgAmlogicHdcpDriver as zbi_dcfg_amlogic_hdcp_driver_t;",
       "use zbi::DcfgAmlogicRngDriver as zbi_dcfg_amlogic_rng_driver_t;",
@@ -236,6 +243,13 @@ rustc_bindgen("handoff-rs.bindgen") {
 
 kernel_rust_crate("handoff-rs") {
   crate_name = "handoff"
+
+  # TODO(https://fxbug.dev/595212693): Use a distinct output path from the
+  # default `handoff-rs.actual/libhandoff.rlib` so incremental builds do not
+  # inherit stale `.ninja_deps` edges (`boot-options-rs -> handoff-rs`) and
+  # form a dependency cycle. Can be removed once `crate_name` is renamed.
+  output_dir = "$target_out_dir/handoff-rs"
+
   _bindgen_outputs = get_target_outputs(":handoff-rs.bindgen")
   source_root = "handoff.rs"
   sources = [ "handoff.rs" ] + _bindgen_outputs
@@ -250,6 +264,7 @@ kernel_rust_crate("handoff-rs") {
     "//src/lib/zr",
     "//zircon/kernel/bin/rustenv_path",
     "//zircon/kernel/lib/arch:arch-rs",
+    "//zircon/kernel/lib/boot-options:boot-options-rs",
     "//zircon/kernel/phys/lib/memalloc:memalloc-rs",
     "//zircon/system/ulib/fbl/rust:fbl",
     "//zircon/system/ulib/region-alloc/rust:region-alloc",

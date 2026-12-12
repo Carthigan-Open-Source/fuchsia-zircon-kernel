@@ -12,9 +12,9 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use arch_arm64_aspace_bindings::kMmuTcrFlagsKernel;
 use arm64_mp_bindings::ARM64_MPIDR_MASK;
 use arm64_thread_bindings::MSDCR_EL1_INITIAL_VALUE;
-use boot_options::{Arm64AlternateVbar as BootOptionsAlternateVbar, BootOptions};
+use boot_options::{Arm64AlternateVbar, BootOptions};
 use debug::{dprintf, ltracef};
-use handoff::{Arm64AlternateVbar, PhysHandoff};
+use handoff::PhysHandoff;
 use kprint::kprintln;
 use lazy_init::LazyInit;
 use libarch::arm64::{
@@ -228,7 +228,7 @@ fn arm64_select_vbar_via_smccc11(function: ArmSmcccFunction) -> usize {
 
     let cpu_num = arch_curr_cpu_num();
 
-    if BootOptions::get().arm64_alternate_vbar != BootOptionsAlternateVbar::Auto {
+    if BootOptions::get().arm64_alternate_vbar != Arm64AlternateVbar::Auto {
         dprintf!(
             INFO,
             "CPU {} using SMCCC_ARCH_WORKAROUND function {:#x} by boot option override\n",
@@ -312,14 +312,14 @@ fn arm64_select_vbar() -> usize {
             return (&raw const arm64_el1_exception_smccc10_workaround).addr();
         }
         Arm64AlternateVbar::None => {
-            if BootOptions::get().arm64_alternate_vbar == BootOptionsAlternateVbar::None {
+            if BootOptions::get().arm64_alternate_vbar == Arm64AlternateVbar::None {
                 dprintf!(
                     INFO,
                     "CPU {} not using any workaround by explicit boot option\n",
                     arch_curr_cpu_num()
                 );
             } else {
-                assert!(BootOptions::get().arm64_alternate_vbar == BootOptionsAlternateVbar::Auto);
+                assert!(BootOptions::get().arm64_alternate_vbar == Arm64AlternateVbar::Auto);
                 // TODO(https://fxbug.dev/322202704): fall back to branch loop?
                 // Just panic on known cores with issues when firmware is lacking?
                 dprintf!(
