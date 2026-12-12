@@ -19,6 +19,7 @@ group("tests") {
   deps = [
     # basic unit tests
     ":zither-unittests($host_toolchain)",
+    "backends/kernel:kernel_test($host_toolchain)",
     "backends/zxgen_curry:zxgen_curry_test($host_toolchain)",
 
     # golden testing
@@ -634,6 +635,7 @@ zither_golden_test("zx.test") {
       backend = "kernel"
       files = [
         "category.inc",
+        "declarations.inc",
         "kernel_wrappers.rs",
         "syscall_numbers.rs",
         "syscall_sigs.rs",

@@ -5,7 +5,28 @@ library zx;
 
 alias VmOption = uint32;
 
-// TODO(scottmg): bits for ZX_VM_xyz flags, and const for ZX_VM_ALIGN_xyz.
+const DEFAULT_VMAR_RIGHTS Rights
+        = Rights.DUPLICATE | Rights.TRANSFER | Rights.INSPECT | Rights.OP_CHILDREN;
+
+const VM_PERM_READ VmOption = 0x00000001;
+const VM_PERM_WRITE VmOption = 0x00000002;
+const VM_PERM_EXECUTE VmOption = 0x00000004;
+const VM_COMPACT VmOption = 0x00000008;
+const VM_SPECIFIC VmOption = 0x00000010;
+const VM_SPECIFIC_OVERWRITE VmOption = 0x00000020;
+const VM_CAN_MAP_SPECIFIC VmOption = 0x00000040;
+const VM_CAN_MAP_READ VmOption = 0x00000080;
+const VM_CAN_MAP_WRITE VmOption = 0x00000100;
+const VM_CAN_MAP_EXECUTE VmOption = 0x00000200;
+const VM_MAP_RANGE VmOption = 0x00000400;
+const VM_REQUIRE_NON_RESIZABLE VmOption = 0x00000800;
+const VM_ALLOW_FAULTS VmOption = 0x00001000;
+const VM_OFFSET_IS_UPPER_LIMIT VmOption = 0x00002000;
+const VM_PERM_READ_IF_XOM_UNSUPPORTED VmOption = 0x00004000;
+const VM_FAULT_BEYOND_STREAM_SIZE VmOption = 0x00008000;
+
+const VM_ALIGN_BASE uint32 = 24;
+
 @transport("Syscall")
 closed protocol Vmar {
     /// ## Summary

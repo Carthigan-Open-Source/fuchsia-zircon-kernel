@@ -3,6 +3,24 @@
 // found in the LICENSE file.
 library zx;
 
+const DEFAULT_VMO_RIGHTS Rights
+        = RIGHTS_BASIC | RIGHTS_IO | RIGHTS_PROPERTY | Rights.MAP | Rights.SIGNAL;
+
+const VMO_RESIZABLE uint32 = 0x00000002;
+const VMO_DISCARDABLE uint32 = 0x00000004;
+const VMO_TRAP_DIRTY uint32 = 0x00000008;
+const VMO_UNBOUNDED uint32 = 0x00000010;
+
+const VMO_CHILD_SNAPSHOT uint32 = 0x00000001;
+const VMO_CHILD_RESIZABLE uint32 = 0x00000004;
+const VMO_CHILD_SLICE uint32 = 0x00000008;
+const VMO_CHILD_SNAPSHOT_AT_LEAST_ON_WRITE uint32 = 0x00000010;
+const VMO_CHILD_NO_WRITE uint32 = 0x00000020;
+const VMO_CHILD_REFERENCE uint32 = 0x00000040;
+const VMO_CHILD_SNAPSHOT_MODIFIED uint32 = 0x00000080;
+
+const VMO_ZERO_CHILDREN Signals = 0x00000008;
+
 @transport("Syscall")
 closed protocol Vmo {
 

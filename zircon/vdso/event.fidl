@@ -3,6 +3,8 @@
 // found in the LICENSE file.
 library zx;
 
+const EVENT_SIGNALED Signals = 0x00000008;
+
 @transport("Syscall")
 closed protocol Event {
     /// ## Summary

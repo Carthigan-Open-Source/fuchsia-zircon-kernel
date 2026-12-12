@@ -2,6 +2,8 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+import("//tools/fidl/lib/fidlgentest/fidlgentest_go_test.gni")
+
 ## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##
 #
 #  ________  _________  ________  ________
@@ -30,11 +32,13 @@ import("//build/tools/bazel2gn/bazel_migration.gni")
 if (is_host) {
   go_library("kernel") {
     sources = [
+      "declarations.go",
       "kernel.go",
       "syscall_cdecl.go",
     ]
     embedsrcs = [
       "templates/category.inc.tmpl",
+      "templates/declarations.inc.tmpl",
       "templates/kernel_wrappers.rs.tmpl",
       "templates/syscall_numbers.rs.tmpl",
       "templates/syscall_sigs.rs.tmpl",
@@ -51,5 +55,12 @@ if (is_host) {
       "//zircon/tools/zither/backends/c",
       "//zircon/tools/zither/backends/rust",
     ]
+  }
+}
+if (is_host) {
+  fidlgentest_go_test("kernel_test") {
+    sources = [ "declarations_test.go" ]
+    embed = [ ":kernel" ]
+    deps = [ "//third_party/golibs:github.com/google/go-cmp/cmp" ]
   }
 }

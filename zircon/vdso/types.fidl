@@ -11,3 +11,32 @@ alias Paddr = uintptr64;
 
 // zx_gpaddr_t: hypervisor guest physical addresses.
 alias Gpaddr = uintptr64;
+
+const HANDLE_INVALID uint32 = 0;
+
+const TIME_INFINITE Time = 0x7fffffffffffffff;
+const TIME_INFINITE_PAST Time = -0x8000000000000000;
+
+const KOID_INVALID Koid = 0;
+const KOID_KERNEL Koid = 1;
+const KOID_FIRST Koid = 1024;
+
+const SIGNAL_NONE Signals = 0;
+const SIGNAL_HANDLE_CLOSED Signals = 0x00800000;
+
+const USER_SIGNAL_0 Signals = 0x01000000;
+const USER_SIGNAL_1 Signals = 0x02000000;
+const USER_SIGNAL_2 Signals = 0x04000000;
+const USER_SIGNAL_3 Signals = 0x08000000;
+const USER_SIGNAL_4 Signals = 0x10000000;
+const USER_SIGNAL_5 Signals = 0x20000000;
+const USER_SIGNAL_6 Signals = 0x40000000;
+const USER_SIGNAL_7 Signals = 0x80000000;
+const USER_SIGNAL_ALL Signals = 0xff000000;
+
+const CPU_SET_MAX_CPUS usize64 = 512;
+const CPU_SET_BITS_PER_WORD usize64 = 64;
+
+type CpuSet = struct {
+    mask array<uint64, 8>;
+};
