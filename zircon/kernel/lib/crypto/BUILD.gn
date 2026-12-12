@@ -5,6 +5,7 @@
 # https://opensource.org/licenses/MIT
 
 import("//build/cpp/library_headers.gni")
+import("//zircon/kernel/kernel_rust_crate.gni")
 import("//zircon/kernel/kernel_rust_mod.gni")
 
 library_headers("headers") {
@@ -54,23 +55,54 @@ source_set("crypto-entropy-test") {
   ]
 }
 
+# Bindings for the kernel's subset of BoringSSL.
+kernel_rust_crate("boringssl-rs") {
+  visibility = [ ":*" ]
+  crate_name = "boringssl"
+  source_root = "boringssl.rs"
+  sources = [ "boringssl.rs" ]
+  deps = [
+    "boringssl",
+    "//src/lib/zr",
+    "//zircon/kernel/lib/object-constants:object-constants-rs",
+    "//zircon/system/ulib/explicit-memory:explicit-memory-rs",
+  ]
+}
+
+# The Rust counterpart of :crypto-entropy-src. It is a crate of its own, rather
+# than a module of :crypto-rs, so that the phys hand-off crate - which
+# :crypto-rs depends on - can use EntropyPool as well.
+kernel_rust_crate("entropy-pool-rs") {
+  crate_name = "entropy-pool"
+  source_root = "entropy_pool.rs"
+  sources = [ "entropy_pool.rs" ]
+  deps = [
+    ":boringssl-rs",
+    "//src/lib/zr",
+    "//third_party/rust_crates:pin-init",
+    "//zircon/kernel/lib/object-constants:object-constants-rs",
+    "//zircon/system/ulib/explicit-memory:explicit-memory-rs",
+  ]
+  test_deps = [ "//zircon/kernel/lib/unittest:unittest-rs" ]
+}
+
 kernel_rust_mod("crypto-rs") {
   output_name = "crypto"
   source_root = "mod.rs"
   sources = [
-    "boringssl.rs",
     "entropy/collector.rs",
     "entropy/hw_rng_collector.rs",
     "entropy/jitterentropy_collector.rs",
     "entropy/mod.rs",
     "entropy/quality_test.rs",
-    "entropy_pool.rs",
     "global_prng.rs",
     "mod.rs",
     "prng.rs",
     "prng_ffi.rs",
   ]
   deps = [
+    ":boringssl-rs",
+    ":entropy-pool-rs",
     "//sdk/rust/zx-status",
     "//sdk/rust/zx-types",
     "//src/lib/kprint",

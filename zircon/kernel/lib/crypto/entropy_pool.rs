@@ -4,7 +4,11 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-use crate::crypto::boringssl::{SHA256_DIGEST_LENGTH, Sha256Ctx, sha256};
+//! The SHA-256 entropy pool that keys the kernel's CPRNG.
+
+#![no_std]
+
+use boringssl::{SHA256_DIGEST_LENGTH, Sha256Ctx, sha256};
 use core::convert::Infallible;
 use core::marker::{PhantomData, PhantomPinned};
 use core::pin::Pin;
@@ -21,7 +25,7 @@ pub const MAX_ENTROPY_SIZE: u64 = 1 << 30;
 /// Overwrites `dst` with `value` in a way that the compiler is not allowed to optimize away,
 /// even if `dst` is never read again. This is suitable for scrubbing buffers containing sensitive
 /// data.
-pub(super) fn mandatory_memset(dst: &mut [u8], value: u8) {
+pub fn mandatory_memset(dst: &mut [u8], value: u8) {
     let len = dst.len();
     // SAFETY: `dst` is an exclusively borrowed, initialized slice of `len` bytes.
     unsafe { explicit_memory::mandatory_memset(dst.as_mut_ptr(), value.into(), len) };

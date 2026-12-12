@@ -5,7 +5,6 @@
 // https://opensource.org/licenses/MIT
 
 use crate::crypto::entropy::{self, Collector, HwRngCollector, JitterentropyCollector};
-use crate::crypto::entropy_pool::{EntropyPool, mandatory_memset};
 use crate::crypto::prng::Prng;
 use crate::kernel::scheduler_state::HIGHEST_PRIORITY;
 use crate::kernel::thread;
@@ -15,6 +14,7 @@ use core::ffi::c_void;
 use core::pin::Pin;
 use core::ptr::NonNull;
 use debug::ltracef;
+use entropy_pool::{EntropyPool, mandatory_memset};
 use kprint::kprintln;
 use lazy_init::LazyInit;
 use phys_handoff::{Handoff, Optional, crypto_EntropyPool};

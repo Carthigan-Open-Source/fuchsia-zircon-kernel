@@ -4,13 +4,13 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-use crate::crypto::boringssl::{CHACHA20_KEY_LENGTH, CHACHA20_NONCE_LENGTH, CRYPTO_chacha_20};
-use crate::crypto::entropy_pool::EntropyPool;
 use crate::kernel::event::Event;
 use crate::ksync_kernel::{TrackedMutex, TrackedSpinlock};
+use boringssl::{CHACHA20_KEY_LENGTH, CHACHA20_NONCE_LENGTH, CRYPTO_chacha_20};
 use core::convert::Infallible;
 use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use entropy_pool::EntropyPool;
 use explicit_memory::ZeroOnDrop;
 use ksync::{KCell, KMutex};
 use object_constants_rs as object_constants;
@@ -263,10 +263,10 @@ impl PinnedDrop for Prng {
 #[unittest::suite(name = "prng")]
 mod tests {
     use super::Prng;
-    use crate::crypto::entropy_pool::EntropyPool;
     use crate::kernel::thread;
     use crate::platform_rs::timer::{DurationMono, InstantMono};
     use core::ffi::c_void;
+    use entropy_pool::EntropyPool;
     use pin_init::stack_pin_init;
     use unittest::{expect_eq, expect_false, expect_lt, expect_ok, expect_true, unwrap_ok};
 

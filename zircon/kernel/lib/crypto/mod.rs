@@ -7,9 +7,7 @@
 //! Kernel cryptography: the global ChaCha20-based CPRNG, the SHA-256 entropy pool that keys it
 //! and the entropy collectors that seed it.
 
-mod boringssl;
 pub mod entropy;
-pub mod entropy_pool;
 pub mod global_prng;
 pub mod prng;
 mod prng_ffi;

@@ -17,16 +17,18 @@
 //!   kernel ABIs, exposing host glibc types and floating-point (`f64`) FFI signatures (such as
 //!   `RAND_add`) that are incompatible with kernel builds.
 
+#![no_std]
+
 use object_constants_rs as object_constants;
 
 /// The length of a SHA-256 digest, in bytes (`SHA256_DIGEST_LENGTH`).
-pub(super) const SHA256_DIGEST_LENGTH: usize = 32;
+pub const SHA256_DIGEST_LENGTH: usize = 32;
 
 /// The length of a ChaCha20 key, in bytes.
-pub(super) const CHACHA20_KEY_LENGTH: usize = 32;
+pub const CHACHA20_KEY_LENGTH: usize = 32;
 
 /// The length of a ChaCha20 nonce, in bytes.
-pub(super) const CHACHA20_NONCE_LENGTH: usize = 12;
+pub const CHACHA20_NONCE_LENGTH: usize = 12;
 
 unsafe extern "C" {
     fn SHA256_Init(sha: *mut Sha256Ctx) -> core::ffi::c_int;
@@ -41,7 +43,7 @@ unsafe extern "C" {
     ///
     /// `in_` must be valid for reads and `out` valid for writes of `in_len` bytes, `key` must
     /// point to `CHACHA20_KEY_LENGTH` bytes and `nonce` to `CHACHA20_NONCE_LENGTH` bytes.
-    pub(super) fn CRYPTO_chacha_20(
+    pub fn CRYPTO_chacha_20(
         out: *mut u8,
         in_: *const u8,
         in_len: usize,
@@ -59,7 +61,7 @@ unsafe extern "C" {
 /// intermediate digest state (`ctx->h`) intact. Once initialized with [`Sha256Ctx::init`], a
 /// `Sha256Ctx` must remain in place until it goes out of scope so no unwiped stack copy is made.
 #[repr(C, align(4))]
-pub(super) struct Sha256Ctx(zr::OpaqueBytes<{ object_constants::kSha256CtxSize }>);
+pub struct Sha256Ctx(zr::OpaqueBytes<{ object_constants::kSha256CtxSize }>);
 
 zr::static_assert_size_and_align!(
     Sha256Ctx,
@@ -70,7 +72,7 @@ zr::static_assert_size_and_align!(
 impl Sha256Ctx {
     /// Creates uninitialized context storage; it must be passed to [`Sha256Ctx::init`] before
     /// any other use.
-    pub(super) const fn uninit() -> Self {
+    pub const fn uninit() -> Self {
         Self(zr::OpaqueBytes::uninit())
     }
 
@@ -80,7 +82,7 @@ impl Sha256Ctx {
     ///
     /// `ctx` must not be in the middle of another hash computation that is still expected to
     /// complete.
-    pub(super) unsafe fn init(ctx: &mut Self) {
+    pub unsafe fn init(ctx: &mut Self) {
         // SAFETY: `ctx` points to valid, exclusively borrowed `SHA256_CTX` storage.
         unsafe { SHA256_Init(ctx) };
     }
@@ -90,7 +92,7 @@ impl Sha256Ctx {
     /// # Safety
     ///
     /// `ctx` must have been initialized with [`Sha256Ctx::init`] and not yet finished.
-    pub(super) unsafe fn update(ctx: &mut Self, data: &[u8]) {
+    pub unsafe fn update(ctx: &mut Self, data: &[u8]) {
         // SAFETY: `ctx` is an initialized context and `data` is valid for reads of its length.
         unsafe { SHA256_Update(ctx, data.as_ptr(), data.len()) };
     }
@@ -100,7 +102,7 @@ impl Sha256Ctx {
     /// # Safety
     ///
     /// `ctx` must have been initialized with [`Sha256Ctx::init`] and not yet finished.
-    pub(super) unsafe fn finish(ctx: &mut Self, out: &mut [u8; SHA256_DIGEST_LENGTH]) {
+    pub unsafe fn finish(ctx: &mut Self, out: &mut [u8; SHA256_DIGEST_LENGTH]) {
         // SAFETY: `ctx` is an initialized context and `out` has room for the full digest.
         unsafe { SHA256_Final(out.as_mut_ptr(), ctx) };
     }
