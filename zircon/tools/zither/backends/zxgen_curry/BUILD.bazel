@@ -10,10 +10,7 @@ package(default_applicable_licenses = ["//:license"])
 
 go_library(
     name = "zxgen_curry",
-    srcs = [
-        "lean_schema.go",
-        "zxgen_curry.go",
-    ],
+    srcs = ["zxgen_curry.go"],
     embedsrcs = [
         "templates/vx_sys_gen.rs.tmpl",
         "templates/vx_types_gen.rs.tmpl",

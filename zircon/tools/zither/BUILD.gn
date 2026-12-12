@@ -665,7 +665,7 @@ zither_golden_test("zx.test") {
         "vx_types_gen.rs",
         "vx_sys_gen.rs",
         "vx_vdso_gen.rs",
-        "zx.lean",
+        "zx_abi.json",
       ]
     },
   ]

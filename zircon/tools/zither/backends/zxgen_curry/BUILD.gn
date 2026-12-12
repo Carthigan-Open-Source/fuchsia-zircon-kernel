@@ -31,10 +31,7 @@ import("//build/tools/bazel2gn/bazel_migration.gni")
 
 if (is_host) {
   go_library("zxgen_curry") {
-    sources = [
-      "lean_schema.go",
-      "zxgen_curry.go",
-    ]
+    sources = [ "zxgen_curry.go" ]
     embedsrcs = [
       "templates/vx_sys_gen.rs.tmpl",
       "templates/vx_types_gen.rs.tmpl",

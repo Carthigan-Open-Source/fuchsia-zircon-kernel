@@ -517,7 +517,7 @@ def _zither_zxgen_curry_files_impl(
             paths.join(output_dir, "vx_types_gen.rs"),
             paths.join(output_dir, "vx_sys_gen.rs"),
             paths.join(output_dir, "vx_vdso_gen.rs"),
-            paths.join(output_dir, "zx.lean"),
+            paths.join(output_dir, "zx_abi.json"),
         ],
         formatter = formatter,
         testonly = testonly,
@@ -721,7 +721,7 @@ _SUPPORTED_ZITHER_BACKEND_INFO = {
         "output_namespace": {},
         "_library_template": _zither_syscall_docs,
     },
-    # Direct-vDSO Rust bindings, Lean 4 ABI schema, and ABI summary for //sdk/vx.
+    # Direct-vDSO Rust bindings and ABI summary for //sdk/vx.
     "zxgen_curry": {
         # TODO(https://fxbug.dev/454449781): Restrict `_RUSTFMT` to the Rust
         # outputs once it is available, mirroring zither_library.gni.

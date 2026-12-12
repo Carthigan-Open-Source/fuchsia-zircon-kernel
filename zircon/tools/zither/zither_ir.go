@@ -562,11 +562,6 @@ type Const struct {
 	// the associated enum or bits.
 	Type string
 
-	// Alias is the full declaration name of the FIDL alias through which this
-	// constant's type was declared, if any (e.g., "zx/Signals" for
-	// `const SIGNAL_NONE Signals = 0`).
-	Alias string
-
 	// Value is the constant's value in string form.
 	Value string
 
@@ -645,16 +640,10 @@ func newConst(c fidlgen.Const, decls declMap, members memberMap) (*Const, error)
 		elVal = &ConstElementValue{Decl: decl}
 	}
 
-	var alias string
-	if c.MaybeFromAlias != nil && len(c.MaybeFromAlias.Args) == 0 && !c.MaybeFromAlias.Nullable {
-		alias = string(c.MaybeFromAlias.Name)
-	}
-
 	return &Const{
 		decl:       newDecl(c),
 		Kind:       kind,
 		Type:       typ,
-		Alias:      alias,
 		Value:      val,
 		Element:    elVal,
 		Expression: expr,

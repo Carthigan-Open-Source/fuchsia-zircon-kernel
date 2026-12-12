@@ -243,9 +243,6 @@ type Uint8Enum = strict enum : uint8 {
 
 const UINT8_ENUM_VALUE Uint8Enum = Uint8Enum.MAX;
 
-alias Uint32Alias = uint32;
-const ALIASED_UINT32 Uint32Alias = 0x10;
-
 /// This is a one-line comment.
 const COMMENTED_BOOL bool = true;
 
@@ -381,13 +378,6 @@ const COMMENTED_STRING string = "YYY";
 				Decl:   &uint8Enum,
 				Member: uint8Enum.Members[0],
 			},
-		},
-		{
-			decl:  decl{Name: fidlgen.MustReadName("example/ALIASED_UINT32")},
-			Kind:  TypeKindInteger,
-			Type:  "uint32",
-			Alias: "example/Uint32Alias",
-			Value: "0x10",
 		},
 		{
 			decl: decl{
