@@ -28,9 +28,9 @@ use crate::pdev_interrupt::{
     InterruptControllerOps, InterruptHandler, InterruptPolarity, InterruptTriggerMode,
     InterruptVector, MsiBlock, pdev_invoke_int_if_present, register_interrupt_controller,
 };
-use crate::root_resource_filter::root_resource_filter_add_deny_region;
+use crate::root_resource_filter::RootResourceFilter;
 use crate::vm::arch_vm_aspace::{
-    ARCH_MMU_FLAG_PERM_READ, ARCH_MMU_FLAG_PERM_WRITE, ARCH_MMU_FLAG_UNCACHED_DEVICE,
+    ARCH_MMU_FLAG_PERM_READ, ARCH_MMU_FLAG_PERM_WRITE, ARCH_MMU_FLAG_UNCACHED_DEVICE, ArchMmuFlags,
 };
 use crate::vm::page::VmPageDoublyLinkedList;
 use crate::vm::physmap::paddr_to_physmap;
@@ -76,6 +76,11 @@ static GICD_BASE: AtomicPtr<u32> = AtomicPtr::new(core::ptr::null_mut());
 static GICR_BASE: AtomicPtr<u32> = AtomicPtr::new(core::ptr::null_mut());
 static GITS_BASE: AtomicPtr<u32> = AtomicPtr::new(core::ptr::null_mut());
 static GICR_STRIDE: AtomicU64 = AtomicU64::new(0);
+static GICR_COUNT: AtomicU64 = AtomicU64::new(0);
+
+/// Upper bound on redistributor frames walked when searching for `GICR_TYPER.Last`, guarding
+/// against malformed hardware or emulators that never set `Last`.
+const MAX_GICR_FRAMES: u64 = 1024;
 
 static GICD_OFFSET: AtomicU64 = AtomicU64::new(0);
 static GICR_OFFSET: AtomicU64 = AtomicU64::new(0);
@@ -767,22 +772,34 @@ fn gic_init_percpu_lpi(cpu: cpu_num_t, init: PercpuInit) {
     device_memory_barrier();
 }
 
-/// Maps a physical region into the kernel address space, returning its virtual address.
+/// Maps a physical region into the kernel address space with `mmu_flags`, returning its virtual
+/// address.
 ///
 /// # Safety
 ///
-/// `[phys_base, phys_base + size)` rounded up to page boundaries is a physical range for which
-/// `ARCH_MMU_FLAG_UNCACHED_DEVICE` is appropriate for all mappings, and creating a read-write
-/// kernel mapping of it is sound.
-unsafe fn map_region(
+/// Preconditions:
+///
+/// - `[phys_base, phys_base + size)` rounded up to page boundaries is a physical range for which
+///   the cache policy in `mmu_flags` is appropriate for all mappings, and creating a kernel
+///   mapping with `mmu_flags` is sound.
+///
+/// Postconditions:
+///
+/// - When `size > 0`, `Ok(va)` is a non-zero, page-aligned virtual address of a root-VMAR mapping
+///   in `VmAspace::kernel_aspace()` covering `page::round_up(size)` bytes mapped with `mmu_flags`,
+///   backed by a `VmObjectPhysical` whose whole VMO range is pinned by a caller-owned pin until
+///   `VmAspace::kernel_aspace().free_region(va)` is called.
+unsafe fn map_region_with_flags(
     phys_base: u64,
     size: usize,
     name: &NameArray<ZX_MAX_NAME_LEN>,
-) -> Result<*mut c_void, Status> {
+    mmu_flags: ArchMmuFlags,
+) -> Result<usize, Status> {
     let aspace = VmAspace::kernel_aspace();
-    // SAFETY: The caller guarantees that uncached-device is appropriate for all mappings of the
-    // physical range, and that creating this mapping is sound.
-    let base = unsafe {
+    // SAFETY: The caller guarantees that the cache policy in `mmu_flags` is appropriate for all
+    // mappings of `[phys_base, phys_base + size)` rounded up to page boundaries, and that creating
+    // a kernel mapping with `mmu_flags` is sound.
+    unsafe {
         aspace.alloc_physical(
             name,
             size,
@@ -790,10 +807,80 @@ unsafe fn map_region(
             page::SHIFT as u8,
             PAddr(phys_base as usize),
             0,
+            mmu_flags,
+        )
+    }
+}
+
+/// Maps a physical region into the kernel address space read-write as uncached device memory,
+/// returning its virtual address as a mutable raw pointer.
+///
+/// # Safety
+///
+/// Preconditions:
+///
+/// - `[phys_base, phys_base + size)` rounded up to page boundaries is a physical range for which
+///   `ARCH_MMU_FLAG_UNCACHED_DEVICE` is appropriate for all mappings, and creating a read-write
+///   kernel mapping of it is sound.
+///
+/// Postconditions:
+///
+/// - When `size > 0`, `Ok(ptr)` is a non-null, page-aligned pointer to a root-VMAR mapping in
+///   `VmAspace::kernel_aspace()` covering `page::round_up(size)` bytes mapped read-write as
+///   uncached device memory, whose whole `VmObjectPhysical` range is pinned by a caller-owned pin.
+unsafe fn map_region(
+    phys_base: u64,
+    size: usize,
+    name: &NameArray<ZX_MAX_NAME_LEN>,
+) -> Result<*mut c_void, Status> {
+    // SAFETY: The caller guarantees `ARCH_MMU_FLAG_UNCACHED_DEVICE` is appropriate for all
+    // mappings of the page-rounded physical range and creating a read-write kernel mapping is
+    // sound.
+    let base = unsafe {
+        map_region_with_flags(
+            phys_base,
+            size,
+            name,
             ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE | ARCH_MMU_FLAG_UNCACHED_DEVICE,
         )?
     };
     Ok(core::ptr::with_exposed_provenance_mut(base))
+}
+
+/// Maps a physical region into the kernel address space read-only as uncached device memory,
+/// returning its virtual address.
+///
+/// # Safety
+///
+/// Preconditions:
+///
+/// - `[phys_base, phys_base + size)` rounded up to page boundaries is a physical range for which
+///   `ARCH_MMU_FLAG_UNCACHED_DEVICE` is appropriate for all mappings, and creating a read-only
+///   kernel mapping of it is sound.
+///
+/// Postconditions:
+///
+/// - When `size > 0`, `Ok(va)` is a non-zero, page-aligned virtual address of a root-VMAR mapping
+///   in `VmAspace::kernel_aspace()` covering `page::round_up(size)` bytes mapped read-only
+///   (`ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_UNCACHED_DEVICE`), backed by a `VmObjectPhysical`
+///   whose whole VMO range is pinned by a caller-owned pin until
+///   `VmAspace::kernel_aspace().free_region(va)` is called.
+unsafe fn map_region_ro(
+    phys_base: u64,
+    size: usize,
+    name: &NameArray<ZX_MAX_NAME_LEN>,
+) -> Result<usize, Status> {
+    // SAFETY: The caller guarantees `ARCH_MMU_FLAG_UNCACHED_DEVICE` is appropriate for all
+    // mappings of the page-rounded physical range and creating a read-only kernel mapping is
+    // sound.
+    unsafe {
+        map_region_with_flags(
+            phys_base,
+            size,
+            name,
+            ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_UNCACHED_DEVICE,
+        )
+    }
 }
 
 /// Allocates a size-aligned `ITS_TABLE_SIZE` table, fills it with `fill` and cleans it to memory,
@@ -1129,7 +1216,162 @@ fn gic_init_its(gicd_typer: u32) {
     kprintln!("GICv3 ITS enabled at {:#x} (TYPER {:#x}, {} LPIs)", gits_phys, gits_typer, MAX_LPIS);
 }
 
-fn gic_init() -> Result<(), Status> {
+/// Computes the physical base address of trailing redistributor frame `index`, returning `None`
+/// if the frame overflows `u64` or overlaps the distributor or ITS register aperture.
+///
+/// # Safety-usable invariant
+///
+/// Whenever `Some(frame_phys)` is returned:
+///
+/// - `gicr_stride > 0` and `frame_phys == gicr_base_phys + index * gicr_stride` with no `u64`
+///   overflow across `[frame_phys, frame_phys + gicr_stride)`.
+/// - `[frame_phys, frame_phys + gicr_stride)` does not overlap
+///   `[gicd_base_phys, gicd_base_phys + GICD_REG_SIZE)` or (when `gits_phys != 0`)
+///   `[gits_phys, gits_phys + GITS_REG_SIZE)`.
+/// - If `gicr_base_phys` and `gicr_stride` are 64 KiB-aligned, `frame_phys` is 64 KiB-aligned.
+fn gicr_probe_frame_phys(
+    gicr_base_phys: u64,
+    gicr_stride: u64,
+    index: u64,
+    gicd_base_phys: u64,
+    gits_phys: u64,
+) -> Option<u64> {
+    if gicr_stride == 0 {
+        return None;
+    }
+    let offset = gicr_stride.checked_mul(index)?;
+    let frame_phys = gicr_base_phys.checked_add(offset)?;
+    let frame = range_check::from_offset_len(frame_phys, gicr_stride)?;
+    let gicd = range_check::from_offset_len(gicd_base_phys, regs::GICD_REG_SIZE as u64)?;
+    if range_check::intersects(&frame, &gicd) {
+        return None;
+    }
+    if gits_phys != 0 {
+        let gits = range_check::from_offset_len(gits_phys, regs::GITS_REG_SIZE as u64)?;
+        if range_check::intersects(&frame, &gits) {
+            return None;
+        }
+    }
+    Some(frame_phys)
+}
+
+/// Returns whether `pidr2` reports an architectural GICv3 or GICv4 redistributor (`IHI 0069H`
+/// section 12.11.33).
+const fn gicr_pidr2_is_valid(pidr2: u32) -> bool {
+    let rev = (pidr2 >> regs::GICR_PIDR2_ARCHREV_SHIFT) & regs::GICR_PIDR2_ARCHREV_MASK;
+    rev == GICV3 || rev == GICV4
+}
+
+/// Temporarily maps the `RD_base` frame at `frame_phys` read-only, verifies `GICR_PIDR2.ArchRev`,
+/// reads `GICR_TYPER`, and unmaps the frame.
+///
+/// Returns `None` if mapping fails or `GICR_PIDR2` does not identify a GICv3/GICv4 redistributor.
+///
+/// # Safety
+///
+/// - `frame_phys` must be a 64 KiB-aligned physical address covering
+///   `[frame_phys, frame_phys + regs::GICR_RD_BASE_SIZE)` for which
+///   `ARCH_MMU_FLAG_UNCACHED_DEVICE` is an appropriate cache policy for all mappings of that
+///   range and creating a temporary read-only kernel mapping is sound.
+/// - A 32-bit volatile read at `frame_phys + regs::gicr_pidr2().value` (`+0xffe8`), and (when
+///   `GICR_PIDR2.ArchRev` identifies GICv3 or GICv4) a 64-bit volatile read at
+///   `frame_phys + regs::gicr_typer().value` (`+0x0008`), must never trap.
+#[cold]
+#[inline(never)]
+unsafe fn probe_gicr_typer(frame_phys: u64) -> Option<u64> {
+    // SAFETY: Caller guarantees `[frame_phys, frame_phys + GICR_RD_BASE_SIZE)` is 64 KiB-aligned,
+    // `ARCH_MMU_FLAG_UNCACHED_DEVICE` is appropriate for all mappings of that range, and creating
+    // a temporary read-only kernel mapping is sound.
+    let probe_base = match unsafe {
+        map_region_ro(
+            frame_phys,
+            regs::GICR_RD_BASE_SIZE,
+            &const { NameArray::from_bytes(b"gicr_probe") },
+        )
+    } {
+        Ok(va) => va,
+        Err(status) => {
+            dprintf!(
+                INFO,
+                "GICv3: failed to map redistributor probe frame at {:#x}: {}\n",
+                frame_phys,
+                status.into_raw()
+            );
+            return None;
+        }
+    };
+    let result = {
+        // SAFETY: `GICR_RD_BASE_SIZE` is non-zero, so `map_region_ro` postconditions guarantee
+        // `probe_base` is a non-zero, page-aligned kernel MMIO mapping of `GICR_RD_BASE_SIZE`
+        // bytes. Neither `bank32` nor any derived `Mmio` handle (or copy) escapes this inner
+        // block, so the mapping stays valid until `free_region` below.
+        let bank32 = unsafe { MmioBank::<u32>::new(probe_base, regs::GICR_RD_BASE_SIZE) };
+        // SAFETY: `map_region_ro` mapped the frame with `ARCH_MMU_FLAG_PERM_READ`,
+        // `regs::gicr_pidr2()` is `Ro` (no writes), and the caller guarantees a 32-bit volatile
+        // read at `+0xffe8` never traps.
+        let pidr2 = unsafe { bank32.at(regs::gicr_pidr2()) }.read();
+        if !gicr_pidr2_is_valid(pidr2) {
+            dprintf!(
+                INFO,
+                "GICv3: unexpected GICR_PIDR2 {:#x} at {:#x} while probing redistributors\n",
+                pidr2,
+                frame_phys
+            );
+            None
+        } else {
+            // SAFETY: By `map_region_ro` postconditions, `probe_base` is non-zero and page-aligned
+            // (suitably aligned for 64-bit accesses) covering `GICR_RD_BASE_SIZE` bytes. Neither
+            // `bank64` nor any derived `Mmio` handle (or copy) escapes this inner block before
+            // `free_region` below.
+            let bank64 = unsafe { MmioBank::<u64>::new(probe_base, regs::GICR_RD_BASE_SIZE) };
+            // SAFETY: `map_region_ro` mapped the frame with `ARCH_MMU_FLAG_PERM_READ`,
+            // `regs::gicr_typer()` is `Ro` (no writes), and after confirming GICv3/GICv4
+            // `GICR_PIDR2.ArchRev` above, the caller guarantees a 64-bit volatile read at `+0x0008`
+            // never traps.
+            Some(unsafe { bank64.at(regs::gicr_typer()) }.read())
+        }
+    };
+    // SAFETY: `map_region_ro` postconditions guarantee `probe_base` is in a root-VMAR mapping in
+    // `VmAspace::kernel_aspace()` whose whole `VmObjectPhysical` range is pinned by a pin this
+    // function owns; `bank32`, `bank64`, and all derived handles have left scope without escaping,
+    // so nothing uses the mapping concurrently or afterwards.
+    let status = unsafe { VmAspace::kernel_aspace().free_region(probe_base) };
+    debug_assert!(status.is_ok());
+    result
+}
+
+/// Walks hardware redistributor frames via `read_typer(frame)` until `GICR_TYPER.Last` is
+/// observed, returning the total frame count capped at `max_frames`.
+///
+/// # Safety-usable invariant
+///
+/// Invokes `read_typer` strictly sequentially with frame indices `0, 1, ...` up to
+/// `max_frames - 1`, and returns immediately without calling `read_typer` again once
+/// `read_typer(i)` returns `None` or a value with `GICR_TYPER_LAST` set. In particular,
+/// `read_typer(i)` for `i > 0` is only invoked after `read_typer(i - 1)` returned `Some(typer)`
+/// with `(typer & GICR_TYPER_LAST) == 0`.
+fn count_gicr_frames(max_frames: u64, mut read_typer: impl FnMut(u64) -> Option<u64>) -> u64 {
+    for i in 0..max_frames {
+        let Some(typer) = read_typer(i) else {
+            return i;
+        };
+        if (typer & regs::GICR_TYPER_LAST) != 0 {
+            return i + 1;
+        }
+    }
+    dprintf!(INFO, "GICv3: GICR_TYPER.Last not observed within {} frames\n", max_frames);
+    max_frames
+}
+
+/// Maps and initializes the GICv3 distributor, redistributors, and optional ITS.
+///
+/// # Safety
+///
+/// Must only be called at most once during single-threaded post-VM boot, after
+/// `arm_gicv3_init_early` has stored valid GICv3 physical MMIO addresses from the platform
+/// handoff and after the VM system is ready, before secondary CPUs are brought up, and before any
+/// `gic_*` hardware interface calls run.
+unsafe fn gic_init() -> Result<(), Status> {
     ltrace_entry!();
 
     debug_assert!(ints_disabled());
@@ -1181,15 +1423,13 @@ fn gic_init() -> Result<(), Status> {
     let gicr_stride = GICR_STRIDE.load(Ordering::Relaxed);
 
     // map in the redistributor registers
-    let redistributer_size = max_num_cpus() as usize * gicr_stride as usize;
+    let mapped_cpus = max_num_cpus();
+    let redistributer_size = mapped_cpus as usize * gicr_stride as usize;
+    let gicr_base_phys = gic_mmio_phys + gicr_offset;
     // SAFETY: Uncached-device is appropriate for all mappings of the redistributor registers, and
     // creating a read-write kernel mapping of them is sound.
     let gicr = unsafe {
-        map_region(
-            gic_mmio_phys + gicr_offset,
-            redistributer_size,
-            &const { NameArray::from_bytes(b"gicr") },
-        )
+        map_region(gicr_base_phys, redistributer_size, &const { NameArray::from_bytes(b"gicr") })
     };
     let gicr_base = match gicr {
         Ok(ptr) => ptr,
@@ -1199,11 +1439,54 @@ fn gic_init() -> Result<(), Status> {
         }
     };
     GICR_BASE.store(gicr_base.cast::<u32>(), Ordering::Relaxed);
+
+    let gicd_base_phys = gic_mmio_phys + gicd_offset;
+    let gits_phys = GITS_PHYS.load(Ordering::Relaxed);
+    let gicr_count = count_gicr_frames(MAX_GICR_FRAMES, |i| {
+        if i < u64::from(mapped_cpus) {
+            Some(gicr_read64(i as cpu_num_t, regs::gicr_typer()))
+        } else {
+            // Trailing redistributor frames beyond `max_num_cpus()` are not covered by
+            // `GICR_BASE`. Probe one `RD_base` frame at a time and stop on `GICR_TYPER.Last`,
+            // an invalid `GICR_PIDR2`, or an overlap with GICD/GITS.
+            let Some(frame_phys) =
+                gicr_probe_frame_phys(gicr_base_phys, gicr_stride, i, gicd_base_phys, gits_phys)
+            else {
+                dprintf!(
+                    INFO,
+                    "GICv3: stopping GICR probe at frame {}: overflow or GICD/GITS overlap\n",
+                    i
+                );
+                return None;
+            };
+            // SAFETY: By `count_gicr_frames`'s safety-usable invariant, `i >= mapped_cpus > 0` is
+            // only reached after observing `GICR_TYPER.Last == 0` on frame `i - 1`. By
+            // `gicr_probe_frame_phys`'s safety-usable invariant, `[frame_phys, frame_phys +
+            // gicr_stride)` does not overflow or overlap GICD/GITS, and `frame_phys` is 64
+            // KiB-aligned because `gicr_base_phys` (from platform handoff) and `gicr_stride`
+            // (`0x20000` or `0x40000`) are 64 KiB-aligned. Per Arm GICv3 (`IHI 0069H`),
+            // `GICR_TYPER.Last == 0` indicates another contiguous redistributor `RD_base` aperture
+            // follows, so `[frame_phys, frame_phys + GICR_RD_BASE_SIZE)` is device MMIO compatible
+            // with `ARCH_MMU_FLAG_UNCACHED_DEVICE` across all mappings where read-only volatile
+            // reads of `GICR_PIDR2` and `GICR_TYPER` never trap.
+            unsafe { probe_gicr_typer(frame_phys) }
+        }
+    });
+    GICR_COUNT.store(gicr_count, Ordering::Relaxed);
+    if gicr_count > u64::from(mapped_cpus) {
+        dprintf!(
+            INFO,
+            "GICv3: discovered {} redistributor frames ({} CPUs in topology)\n",
+            gicr_count,
+            mapped_cpus
+        );
+    }
     dprintf!(
         SPEW,
-        "GICv3: redistributor mmio region [{:#x}, {:#x})\n",
+        "GICv3: redistributor mmio region [{:#x}, {:#x}), {} hw frames\n",
         gicr_base as usize,
-        gicr_base as usize + redistributer_size
+        gicr_base as usize + redistributer_size,
+        gicr_count
     );
 
     let typer = gicd_read32(regs::gicd_typer());
@@ -2102,7 +2385,10 @@ pub unsafe fn arm_gicv3_init_early(config: &DcfgArmGicV3Driver) {
 /// system is ready, before secondary CPUs are brought up, and before any `gic_*` hardware
 /// interface calls run.
 pub unsafe fn arm_gicv3_init_post_vm(config: &DcfgArmGicV3Driver) {
-    if gic_init().is_err() {
+    // SAFETY: Caller guarantees one-time single-threaded post-VM boot execution after
+    // `arm_gicv3_init_early` and VM initialization, before secondary CPUs or any `gic_*` hardware
+    // interface calls run.
+    if unsafe { gic_init() }.is_err() {
         if config.optional != 0 {
             // failed to detect gic v3 but it's marked optional. continue
             return;
@@ -2169,6 +2455,48 @@ pub unsafe fn arm_gicv3_init_post_vm(config: &DcfgArmGicV3Driver) {
     }
 }
 
+/// Adds `[base, base + size)` to `filter`'s MMIO deny list if non-empty and its page-rounded end
+/// does not wrap around the address space.
+fn add_mmio_deny_region_checked(filter: &RootResourceFilter, base: u64, size: u64) {
+    const { assert!(usize::BITS >= u64::BITS) };
+    if size == 0 {
+        return;
+    }
+    let Some(end) = base.checked_add(size) else {
+        return;
+    };
+    let aligned_base = page::round_down(base as usize);
+    let aligned_end = page::round_up(end as usize);
+    if aligned_end <= aligned_base {
+        return;
+    }
+    filter.add_deny_region(base as usize, size as usize, zx_types::ZX_RSRC_KIND_MMIO);
+}
+
+/// Adds the GICv3 distributor, `gicr_count` redistributor frames, and optional ITS register
+/// regions to `filter`.
+fn add_mmio_deny_regions(
+    filter: &RootResourceFilter,
+    gic_mmio_phys: u64,
+    gicd_offset: u64,
+    gicr_offset: u64,
+    gicr_stride: u64,
+    gicr_count: u64,
+    gits_phys: u64,
+) {
+    if let Some(gicd_base_phys) = gic_mmio_phys.checked_add(gicd_offset) {
+        add_mmio_deny_region_checked(filter, gicd_base_phys, regs::GICD_REG_SIZE as u64);
+    }
+    if let (Some(gicr_base_phys), Some(gicr_size)) =
+        (gic_mmio_phys.checked_add(gicr_offset), gicr_stride.checked_mul(gicr_count))
+    {
+        add_mmio_deny_region_checked(filter, gicr_base_phys, gicr_size);
+    }
+    if gits_phys != 0 {
+        add_mmio_deny_region_checked(filter, gits_phys, regs::GITS_REG_SIZE as u64);
+    }
+}
+
 /// Late initialization of the GICv3 driver, placing its registers on the MMIO deny list.
 ///
 /// # Safety
@@ -2178,35 +2506,27 @@ pub unsafe fn arm_gicv3_init_late(_config: &DcfgArmGicV3Driver) {
     let gic_mmio_phys = GIC_MMIO_PHYS.load(Ordering::Relaxed);
     assert!(gic_mmio_phys != 0);
 
-    // Place the physical address of the GICv3 registers on the MMIO deny list.
-    // Users will not be able to create MMIO resources which permit mapping of the
-    // GIC registers, even if they have access to the root resource.
-    //
-    // Unlike GICv2, only the distributor and re-distributor registers are memory
-    // mapped. There is one block of distributor registers for the system, and
-    // one block of redistributor registers for each CPU.
+    // Place the memory-mapped GICv3 register apertures (distributor, all hardware redistributor
+    // frames discovered via `GICR_TYPER.Last`, and optional ITS) on the MMIO deny list so no
+    // userspace process can map them, even with the root MMIO resource.
     let gicd_offset = GICD_OFFSET.load(Ordering::Relaxed);
     let gicr_offset = GICR_OFFSET.load(Ordering::Relaxed);
     let gicr_stride = GICR_STRIDE.load(Ordering::Relaxed);
-    root_resource_filter_add_deny_region(
-        (gic_mmio_phys + gicd_offset) as usize,
-        regs::GICD_REG_SIZE,
-        zx_types::ZX_RSRC_KIND_MMIO,
+    let gicr_count = GICR_COUNT.load(Ordering::Relaxed).max(u64::from(max_num_cpus()));
+    let gits_phys = if GITS_BASE.load(Ordering::Relaxed).is_null() {
+        0
+    } else {
+        GITS_PHYS.load(Ordering::Relaxed)
+    };
+    add_mmio_deny_regions(
+        RootResourceFilter::global(),
+        gic_mmio_phys,
+        gicd_offset,
+        gicr_offset,
+        gicr_stride,
+        gicr_count,
+        gits_phys,
     );
-    for i in 0..max_num_cpus() as u64 {
-        root_resource_filter_add_deny_region(
-            (gic_mmio_phys + gicr_offset + (gicr_stride * i)) as usize,
-            gicr_stride as usize,
-            zx_types::ZX_RSRC_KIND_MMIO,
-        );
-    }
-    if !GITS_BASE.load(Ordering::Relaxed).is_null() {
-        root_resource_filter_add_deny_region(
-            GITS_PHYS.load(Ordering::Relaxed) as usize,
-            regs::GITS_REG_SIZE,
-            zx_types::ZX_RSRC_KIND_MMIO,
-        );
-    }
 }
 
 /// GICv3 driver unit tests.
@@ -2827,6 +3147,359 @@ mod tests {
             }
             if gic_max_int > 32 {
                 expect_true!(tested_spi);
+            }
+        }
+    }
+
+    /// Verifies `GICR_TYPER.Last` frame discovery, probe guards, and MMIO deny-list coverage.
+    #[test]
+    fn test_gicr_frame_discovery_and_mmio_deny_list() {
+        const GIC_MMIO: u64 = 0x0800_0000;
+        const GICR_OFF: u64 = 0x000a_0000;
+        const GICR_BASE_PHYS: usize = (GIC_MMIO + GICR_OFF) as usize;
+        const GITS_ADDR: u64 = 0x0808_0000;
+
+        // Pure `GICR_PIDR2` architecture revision checks.
+        expect_false!(gicr_pidr2_is_valid(0x00));
+        expect_false!(gicr_pidr2_is_valid(0x20));
+        expect_true!(gicr_pidr2_is_valid(0x30));
+        expect_true!(gicr_pidr2_is_valid(0x3b));
+        expect_true!(gicr_pidr2_is_valid(0x40));
+        expect_false!(gicr_pidr2_is_valid(0x50));
+        expect_false!(gicr_pidr2_is_valid(0xffff_ffff));
+
+        // Pure probe address calculation: normal, crosvm-style `GICR < GICD` overlap, GITS
+        // overlap, zero stride, and `u64` overflow guards.
+        expect_true!(
+            gicr_probe_frame_phys(GIC_MMIO + GICR_OFF, 0x20000, 2, GIC_MMIO, GITS_ADDR)
+                == Some(GIC_MMIO + GICR_OFF + 0x40000)
+        );
+        expect_true!(
+            gicr_probe_frame_phys(0x3ffd_0000, 0x20000, 0, 0x3fff_0000, 0) == Some(0x3ffd_0000)
+        );
+        expect_true!(gicr_probe_frame_phys(0x3ffd_0000, 0x20000, 1, 0x3fff_0000, 0).is_none());
+        expect_true!(
+            gicr_probe_frame_phys(
+                GIC_MMIO + GICR_OFF,
+                0x20000,
+                2,
+                GIC_MMIO,
+                GIC_MMIO + GICR_OFF + 0x40000
+            )
+            .is_none()
+        );
+        expect_true!(gicr_probe_frame_phys(GIC_MMIO + GICR_OFF, 0, 1, GIC_MMIO, 0).is_none());
+        expect_true!(gicr_probe_frame_phys(u64::MAX - 0x1_0000, 0x20000, 0, GIC_MMIO, 0).is_none());
+        expect_true!(
+            gicr_probe_frame_phys(GIC_MMIO + GICR_OFF, 0x20000, u64::MAX, GIC_MMIO, 0).is_none()
+        );
+        expect_true!(
+            gicr_probe_frame_phys(GIC_MMIO + GICR_OFF, 0x20000, 1, u64::MAX - 0x0fff, 0).is_none()
+        );
+        expect_true!(
+            gicr_probe_frame_phys(GIC_MMIO + GICR_OFF, 0x20000, 1, GIC_MMIO, u64::MAX - 0x0fff)
+                .is_none()
+        );
+
+        // Scenario A: Binned SKU (ZBI N=4, hardware M=8, GICv3 stride=0x20000).
+        {
+            let mut probed = 0u64;
+            let count_a = count_gicr_frames(MAX_GICR_FRAMES, |i| {
+                probed = i + 1;
+                Some(if i == 7 { regs::GICR_TYPER_LAST } else { 0 })
+            });
+            expect_eq!(count_a, 8);
+            expect_eq!(probed, 8);
+            stack_pin_init!(let filter_a = RootResourceFilter::init());
+            add_mmio_deny_regions(&filter_a, GIC_MMIO, 0, GICR_OFF, 0x20000, count_a.max(4), 0);
+            expect_false!(filter_a.is_region_allowed(
+                GIC_MMIO as usize,
+                regs::GICD_REG_SIZE,
+                zx_types::ZX_RSRC_KIND_MMIO
+            ));
+            expect_true!(filter_a.is_region_allowed(
+                GIC_MMIO as usize + regs::GICD_REG_SIZE,
+                page::SIZE,
+                zx_types::ZX_RSRC_KIND_MMIO
+            ));
+            expect_true!(filter_a.is_region_allowed(
+                GICR_BASE_PHYS - page::SIZE,
+                page::SIZE,
+                zx_types::ZX_RSRC_KIND_MMIO
+            ));
+            for i in 0..8usize {
+                let frame = GICR_BASE_PHYS + i * 0x20000;
+                expect_false!(filter_a.is_region_allowed(
+                    frame,
+                    0x20000,
+                    zx_types::ZX_RSRC_KIND_MMIO
+                ));
+                expect_false!(filter_a.is_region_allowed(
+                    frame + regs::gicr_propbaser().value,
+                    8,
+                    zx_types::ZX_RSRC_KIND_MMIO
+                ));
+                expect_false!(filter_a.is_region_allowed(
+                    frame + regs::gicr_pendbaser().value,
+                    8,
+                    zx_types::ZX_RSRC_KIND_MMIO
+                ));
+                expect_false!(filter_a.is_region_allowed(
+                    frame + 0x20000 - page::SIZE,
+                    page::SIZE,
+                    zx_types::ZX_RSRC_KIND_MMIO
+                ));
+            }
+            expect_true!(filter_a.is_region_allowed(
+                GICR_BASE_PHYS + 8 * 0x20000,
+                page::SIZE,
+                zx_types::ZX_RSRC_KIND_MMIO
+            ));
+        }
+
+        // Scenario B: 1-CPU topology fallback (ZBI N=1, hardware M=8, GICv3 stride=0x20000).
+        {
+            let count_b = count_gicr_frames(MAX_GICR_FRAMES, |i| {
+                Some(if i == 7 { regs::GICR_TYPER_LAST } else { 0 })
+            });
+            expect_eq!(count_b, 8);
+            stack_pin_init!(let filter_b = RootResourceFilter::init());
+            add_mmio_deny_regions(&filter_b, GIC_MMIO, 0, GICR_OFF, 0x20000, count_b.max(1), 0);
+            for i in 0..8usize {
+                let frame = GICR_BASE_PHYS + i * 0x20000;
+                expect_false!(filter_b.is_region_allowed(
+                    frame + regs::gicr_propbaser().value,
+                    8,
+                    zx_types::ZX_RSRC_KIND_MMIO
+                ));
+                expect_false!(filter_b.is_region_allowed(
+                    frame + regs::gicr_pendbaser().value,
+                    8,
+                    zx_types::ZX_RSRC_KIND_MMIO
+                ));
+                expect_false!(filter_b.is_region_allowed(
+                    frame + 0x20000 - page::SIZE,
+                    page::SIZE,
+                    zx_types::ZX_RSRC_KIND_MMIO
+                ));
+            }
+            expect_true!(filter_b.is_region_allowed(
+                GICR_BASE_PHYS + 8 * 0x20000,
+                page::SIZE,
+                zx_types::ZX_RSRC_KIND_MMIO
+            ));
+        }
+
+        // Scenario C: GICv4 256 KiB stride + ITS (ZBI N=2, hardware M=4).
+        {
+            let count_c = count_gicr_frames(MAX_GICR_FRAMES, |i| {
+                Some(if i == 3 { regs::GICR_TYPER_LAST } else { 0 })
+            });
+            expect_eq!(count_c, 4);
+            stack_pin_init!(let filter_c = RootResourceFilter::init());
+            add_mmio_deny_regions(
+                &filter_c,
+                GIC_MMIO,
+                0,
+                GICR_OFF,
+                0x40000,
+                count_c.max(2),
+                GITS_ADDR,
+            );
+            expect_false!(filter_c.is_region_allowed(
+                GIC_MMIO as usize,
+                regs::GICD_REG_SIZE,
+                zx_types::ZX_RSRC_KIND_MMIO
+            ));
+            expect_false!(filter_c.is_region_allowed(
+                GITS_ADDR as usize,
+                regs::GITS_REG_SIZE,
+                zx_types::ZX_RSRC_KIND_MMIO
+            ));
+            expect_false!(filter_c.is_region_allowed(
+                (GITS_ADDR + regs::GITS_TRANSLATER_OFFSET) as usize,
+                4,
+                zx_types::ZX_RSRC_KIND_MMIO
+            ));
+            expect_true!(filter_c.is_region_allowed(
+                GITS_ADDR as usize - page::SIZE,
+                page::SIZE,
+                zx_types::ZX_RSRC_KIND_MMIO
+            ));
+            for i in 0..4usize {
+                let frame = GICR_BASE_PHYS + i * 0x40000;
+                expect_false!(filter_c.is_region_allowed(
+                    frame,
+                    0x40000,
+                    zx_types::ZX_RSRC_KIND_MMIO
+                ));
+                expect_false!(filter_c.is_region_allowed(
+                    frame + regs::gicr_propbaser().value,
+                    8,
+                    zx_types::ZX_RSRC_KIND_MMIO
+                ));
+                expect_false!(filter_c.is_region_allowed(
+                    frame + 0x2_0000,
+                    page::SIZE,
+                    zx_types::ZX_RSRC_KIND_MMIO
+                ));
+                expect_false!(filter_c.is_region_allowed(
+                    frame + 0x40000 - page::SIZE,
+                    page::SIZE,
+                    zx_types::ZX_RSRC_KIND_MMIO
+                ));
+            }
+            expect_true!(filter_c.is_region_allowed(
+                GICR_BASE_PHYS + 4 * 0x40000,
+                page::SIZE,
+                zx_types::ZX_RSRC_KIND_MMIO
+            ));
+        }
+
+        // Scenario D: Early Last (M=4 < N=8), missing Last cap, probe failure, and overflow.
+        {
+            let mut probed_d = 0u64;
+            let count_d = count_gicr_frames(MAX_GICR_FRAMES, |i| {
+                probed_d = i + 1;
+                Some(if i == 3 { regs::GICR_TYPER_LAST } else { 0 })
+            });
+            expect_eq!(count_d, 4);
+            expect_eq!(probed_d, 4);
+            stack_pin_init!(let filter_d = RootResourceFilter::init());
+            add_mmio_deny_regions(&filter_d, GIC_MMIO, 0, GICR_OFF, 0x20000, count_d.max(8), 0);
+            for i in 0..8usize {
+                let frame = GICR_BASE_PHYS + i * 0x20000;
+                expect_false!(filter_d.is_region_allowed(
+                    frame,
+                    0x20000,
+                    zx_types::ZX_RSRC_KIND_MMIO
+                ));
+                expect_false!(filter_d.is_region_allowed(
+                    frame + 0x20000 - page::SIZE,
+                    page::SIZE,
+                    zx_types::ZX_RSRC_KIND_MMIO
+                ));
+            }
+            expect_true!(filter_d.is_region_allowed(
+                GICR_BASE_PHYS + 8 * 0x20000,
+                page::SIZE,
+                zx_types::ZX_RSRC_KIND_MMIO
+            ));
+            expect_eq!(count_gicr_frames(16, |_| Some(0)), 16);
+            expect_eq!(count_gicr_frames(16, |i| if i < 5 { Some(0) } else { None }), 5);
+        }
+
+        // Overflowing and page-round-wrapping inputs to `add_mmio_deny_regions` are skipped
+        // without panicking.
+        {
+            stack_pin_init!(let filter_ovf = RootResourceFilter::init());
+            add_mmio_deny_regions(
+                &filter_ovf,
+                u64::MAX - 0x0fff,
+                0x2000,
+                0x0000,
+                0x20000,
+                2,
+                u64::MAX - 0x0fff,
+            );
+            add_mmio_deny_region_checked(&filter_ovf, u64::MAX - 0x1000, 0x1000);
+            add_mmio_deny_region_checked(&filter_ovf, 0, u64::MAX);
+            expect_true!(filter_ovf.is_region_allowed(
+                GIC_MMIO as usize,
+                page::SIZE,
+                zx_types::ZX_RSRC_KIND_MMIO
+            ));
+        }
+
+        // Live hardware verification against `RootResourceFilter::global()` when GICv3 is active.
+        if !GICR_BASE.load(Ordering::Relaxed).is_null() {
+            let live_gicr_count = GICR_COUNT.load(Ordering::Relaxed);
+            assert_true!(live_gicr_count >= 1);
+            let live_mmio_u64 = GIC_MMIO_PHYS.load(Ordering::Relaxed);
+            let live_gicd_off_u64 = GICD_OFFSET.load(Ordering::Relaxed);
+            let live_gicr_off_u64 = GICR_OFFSET.load(Ordering::Relaxed);
+            let live_stride_u64 = GICR_STRIDE.load(Ordering::Relaxed);
+            let live_mmio = live_mmio_u64 as usize;
+            let live_gicd_off = live_gicd_off_u64 as usize;
+            let live_gicr_off = live_gicr_off_u64 as usize;
+            let live_stride = live_stride_u64 as usize;
+            let live_filter = RootResourceFilter::global();
+            expect_false!(live_filter.is_region_allowed(
+                live_mmio + live_gicd_off,
+                regs::GICD_REG_SIZE,
+                zx_types::ZX_RSRC_KIND_MMIO
+            ));
+            for i in 0..live_gicr_count.max(u64::from(max_num_cpus())) as usize {
+                let frame = live_mmio + live_gicr_off + i * live_stride;
+                expect_false!(live_filter.is_region_allowed(
+                    frame,
+                    live_stride,
+                    zx_types::ZX_RSRC_KIND_MMIO
+                ));
+                expect_false!(live_filter.is_region_allowed(
+                    frame + regs::gicr_propbaser().value,
+                    8,
+                    zx_types::ZX_RSRC_KIND_MMIO
+                ));
+                expect_false!(live_filter.is_region_allowed(
+                    frame + regs::gicr_pendbaser().value,
+                    8,
+                    zx_types::ZX_RSRC_KIND_MMIO
+                ));
+                expect_false!(live_filter.is_region_allowed(
+                    frame + live_stride - page::SIZE,
+                    page::SIZE,
+                    zx_types::ZX_RSRC_KIND_MMIO
+                ));
+            }
+            if !GITS_BASE.load(Ordering::Relaxed).is_null() {
+                expect_false!(live_filter.is_region_allowed(
+                    GITS_PHYS.load(Ordering::Relaxed) as usize,
+                    regs::GITS_REG_SIZE,
+                    zx_types::ZX_RSRC_KIND_MMIO
+                ));
+            }
+
+            // Exercise the dynamic probe path (`probe_gicr_typer`) on real hardware whenever frame
+            // 0 does not set `GICR_TYPER.Last` (simulating `mapped_cpus == 1`) and confirm it
+            // discovers the exact same hardware count.
+            if (gicr_read64(0, regs::gicr_typer()) & regs::GICR_TYPER_LAST) == 0 {
+                let live_gicd_phys = live_mmio_u64 + live_gicd_off_u64;
+                let live_gicr_phys = live_mmio_u64 + live_gicr_off_u64;
+                let live_gits_phys = GITS_PHYS.load(Ordering::Relaxed);
+                let mut probed_frames = 0u64;
+                let probed_count = count_gicr_frames(MAX_GICR_FRAMES, |i| {
+                    if i == 0 {
+                        Some(gicr_read64(0, regs::gicr_typer()))
+                    } else {
+                        let frame_phys = gicr_probe_frame_phys(
+                            live_gicr_phys,
+                            live_stride_u64,
+                            i,
+                            live_gicd_phys,
+                            live_gits_phys,
+                        )?;
+                        // SAFETY: By `count_gicr_frames`'s safety-usable invariant, `i > 0` is
+                        // only reached after observing `GICR_TYPER.Last == 0` on frame `i - 1`.
+                        // By `gicr_probe_frame_phys`'s safety-usable invariant, `[frame_phys,
+                        // frame_phys + live_stride_u64)` does not overflow or overlap GICD/GITS,
+                        // and `frame_phys` is 64 KiB-aligned because `live_gicr_phys` and
+                        // `live_stride_u64` (`0x20000` or `0x40000`) are 64 KiB-aligned. Per Arm
+                        // GICv3 (`IHI 0069H`), `GICR_TYPER.Last == 0` indicates another contiguous
+                        // redistributor `RD_base` aperture follows, so `[frame_phys, frame_phys +
+                        // GICR_RD_BASE_SIZE)` is device MMIO where read-only volatile reads of
+                        // `GICR_PIDR2` and `GICR_TYPER` never trap. For frames already mapped in
+                        // `GICR_BASE`, creating a temporary read-only
+                        // `ARCH_MMU_FLAG_UNCACHED_DEVICE` alias matches the existing cache policy,
+                        // and `GICR_PIDR2` and `GICR_TYPER` are side-effect-free read-only
+                        // registers safe to read concurrently with online CPUs.
+                        let typer = unsafe { probe_gicr_typer(frame_phys) }?;
+                        probed_frames += 1;
+                        Some(typer)
+                    }
+                });
+                expect_eq!(probed_count, live_gicr_count);
+                expect_eq!(probed_frames, live_gicr_count - 1);
             }
         }
     }

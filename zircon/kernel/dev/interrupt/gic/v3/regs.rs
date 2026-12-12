@@ -16,10 +16,14 @@
 
 use crate::arch_rs::arm64::{device_memory_barrier, isb};
 use regio::arm64::{SysReg, spec};
-use regio::{Offset, RwSafe, RwUnsafe};
+use regio::{Offset, Ro, RwSafe, RwUnsafe};
 
 /// Size of the distributor register mapping.
 pub(super) const GICD_REG_SIZE: usize = 0x10000;
+
+/// Size of a redistributor's `RD_base` register frame (64 KiB, Arm GICv3 `IHI 0069H`
+/// section 12.10).
+pub(super) const GICR_RD_BASE_SIZE: usize = 0x10000;
 
 /// Size of the ITS register mapping: the control frame and the translation frame.
 pub(super) const GITS_REG_SIZE: usize = 0x20000;
@@ -165,7 +169,7 @@ pub(super) fn gicr_ctlr() -> Offset<u32, RwSafe> {
 }
 
 /// GICR_TYPER: Redistributor Type Register. 64 bits wide.
-pub(super) fn gicr_typer() -> Offset<u64, RwSafe> {
+pub(super) fn gicr_typer() -> Offset<u64, Ro> {
     Offset::new(0x0008)
 }
 
@@ -194,6 +198,11 @@ pub(super) fn gicr_invlpir() -> Offset<u64, RwSafe> {
 /// GICR_SYNCR: Redistributor Synchronize Register.
 pub(super) fn gicr_syncr() -> Offset<u32, RwSafe> {
     Offset::new(0x00c0)
+}
+
+/// GICR_PIDR2: Redistributor Peripheral ID2 Register (`IHI 0069H` section 12.11.33).
+pub(super) fn gicr_pidr2() -> Offset<u32, Ro> {
+    Offset::new(0xffe8)
 }
 
 /// GICR_IGROUPR0: Interrupt Group Register 0 for SGIs and PPIs.
@@ -250,6 +259,10 @@ pub(super) const GICR_CTLR_RWP: u32 = 1 << 3;
 
 pub(super) const GICR_TYPER_PLPIS: u64 = 1 << 0;
 pub(super) const GICR_TYPER_DIRECT_LPI: u64 = 1 << 3;
+pub(super) const GICR_TYPER_LAST: u64 = 1 << 4;
+
+pub(super) const GICR_PIDR2_ARCHREV_SHIFT: u32 = 4;
+pub(super) const GICR_PIDR2_ARCHREV_MASK: u32 = 0xf;
 
 pub(super) const GICR_PROPBASER_INNER_CACHE_NC: u64 = 1 << 7;
 pub(super) const GICR_PROPBASER_INNER_CACHE_WB: u64 = 7 << 7;
