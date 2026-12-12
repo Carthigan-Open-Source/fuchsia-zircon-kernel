@@ -106,9 +106,9 @@ rustc_bindgen("handoff-rs.bindgen") {
                     # //zircon/kernel/lib/boot-options:boot-options-rs
     "memalloc::Range",  # Provided by
                         # //zircon/kernel/phys/lib/memalloc:memalloc-rs
-    "PhysHandoffPtr(_.*)?",  # Ready-made generic bindings in handoff.rs
-    "PhysHandoffSpan(_.*)?",  # Ready-made generic bindings in handoff.rs
-    "PhysHandoffString(_.*)?",  # Ready-made generic bindings in handoff.rs
+    "PhysHandoffPtr(_.*)?",  # Ready-made generic bindings
+    "PhysHandoffSpan(_.*)?",  # Ready-made generic bindings
+    "PhysHandoffString(_.*)?",  # Ready-made generic bindings
     "ralloc_region_t",  # Provided by
                         # //zircon/system/ulib/region-alloc/rust:region-alloc
     "std::byte",  # Mapped to u8
@@ -172,7 +172,7 @@ rustc_bindgen("handoff-rs.bindgen") {
       ] ]
 
   raw_lines = [
-    "use super::{PhysHandoffPtr, PhysHandoffSpan, PhysHandoffString};",
+    "use super::{ArchPhysHandoff, PhysHandoffPtr, PhysHandoffSpan, PhysHandoffString};",
     "use boot_options::BootOptions;",
     "use libarch::EarlyTicks as arch_EarlyTicks;",
     "use memalloc::Range as memalloc_Range;",
@@ -207,6 +207,13 @@ rustc_bindgen("handoff-rs.bindgen") {
   }
 
   replacements = [
+    # ArchPhysHandoff is defined by hand in src/$cpu.rs. Renaming the generated
+    # definition out of the way leaves its layout tests checking that one.
+    [
+      "pub struct ArchPhysHandoff \\{",
+      "pub struct ArchPhysHandoff_Generated {",
+    ],
+
     # PhysVmObject::Name is zero-initialized on construction (`Name name{};`).
     [
       "pub type PhysVmObject_Name = __BindgenOpaqueArray<\\[u8; ([0-9]+)usize\\]>;",
@@ -250,12 +257,16 @@ kernel_rust_crate("handoff-rs") {
   # form a dependency cycle. Can be removed once `crate_name` is renamed.
   output_dir = "$target_out_dir/handoff-rs"
 
-  _bindgen_outputs = get_target_outputs(":handoff-rs.bindgen")
-  source_root = "handoff.rs"
-  sources = [ "handoff.rs" ] + _bindgen_outputs
-  inputs = _bindgen_outputs
-  rustenv = [ "HANDOFF_BINDINGS_RS=" +
-              rebase_path(_bindgen_outputs[0], root_build_dir) ]
+  sources = [
+    "src/arm64.rs",
+    "src/boot_constants.rs",
+    "src/lib.rs",
+    "src/ptr.rs",
+    "src/riscv64.rs",
+    "src/x86.rs",
+  ]
+  inputs = get_target_outputs(":handoff-rs.bindgen")
+  rustenv = [ "HANDOFF_BINDINGS_RS=" + rebase_path(inputs[0], root_build_dir) ]
   deps = [
     ":handoff-rs.bindgen",
     "//sdk/rust/zbi",
