@@ -18,8 +18,15 @@ unsafe extern "C" {
         handle_out: *mut MaybeUninit<KernelHandle<IoBufferDispatcher>>,
     ) -> zx_status_t;
 
+    /// Returns the `VmObjectChildObserver` embedded in `disp`, which lives as long as `disp` and
+    /// whose `OnZeroChild()` calls `rust_io_buffer_dispatcher_on_zero_child` on `disp`.
+    ///
+    /// # Safety
+    ///
+    /// `disp` must be a valid, non-null pointer to a live `IoBufferDispatcher` with provenance
+    /// covering the enclosing C++ allocation.
     pub(super) fn cpp_io_buffer_dispatcher_as_child_observer(
-        disp: &IoBufferDispatcher,
+        disp: *mut IoBufferDispatcher,
     ) -> *mut VmObjectChildObserver;
 }
 
@@ -30,7 +37,8 @@ crate::object::dispatcher::impl_peered_dispatcher_state_init!(
     shared_state: *mut (),
 );
 
+/// Invokes `on_zero_child` on `disp`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_io_buffer_dispatcher_on_zero_child(disp: &IoBufferDispatcher) {
+extern "C" fn rust_io_buffer_dispatcher_on_zero_child(disp: &IoBufferDispatcher) {
     disp.on_zero_child();
 }

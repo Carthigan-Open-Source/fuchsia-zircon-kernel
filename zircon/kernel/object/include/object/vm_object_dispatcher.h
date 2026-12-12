@@ -12,6 +12,7 @@
 #include <zircon/rights.h>
 #include <zircon/types.h>
 
+#include <fbl/macros.h>
 #include <kernel/ffi.h>
 #include <object/dispatcher.h>
 #include <object/handle.h>
@@ -38,9 +39,7 @@ const fbl::RefPtr<VmObject>* rust_vm_object_dispatcher_get_vmo(const VmObjectDis
 void rust_vm_object_dispatcher_on_zero_child(VmObjectDispatcher* disp);
 }
 
-class VmObjectDispatcher final : public Dispatcher,
-                                 public VmObjectChildObserver,
-                                 public fbl::Recyclable<VmObjectDispatcher> {
+class VmObjectDispatcher final : public Dispatcher, public fbl::Recyclable<VmObjectDispatcher> {
  public:
   // LINT.IfChange(InitialMutability)
   enum class InitialMutability : uint32_t {  // NOLINT(performance-enum-size)
@@ -50,9 +49,6 @@ class VmObjectDispatcher final : public Dispatcher,
   // LINT.ThenChange(//zircon/kernel/object/vm_object_dispatcher.rs:InitialMutability)
 
   ~VmObjectDispatcher() final;
-
-  // VmObjectChildObserver implementation.
-  void OnZeroChild() final { rust_vm_object_dispatcher_on_zero_child(this); }
 
   const fbl::RefPtr<VmObject>& vmo() const { return *rust_vm_object_dispatcher_get_vmo(this); }
 
@@ -66,12 +62,28 @@ class VmObjectDispatcher final : public Dispatcher,
   friend zx_status_t cpp_vm_object_dispatcher_create(
       VmObject* raw_vmo, StreamSizeManager* raw_ssm, uint32_t initial_mutability,
       ffi::Uninitialized<KernelHandle<VmObjectDispatcher>>* out_handle);
+  friend VmObjectChildObserver* cpp_vm_object_dispatcher_as_child_observer(
+      VmObjectDispatcher* disp);
+
+  // Receives the zero-children notifications of the VmObject for the VmObjectDispatcher that holds
+  // it. This is a member rather than a second base class so that the Dispatcher base is at offset
+  // 0 of every VmObjectDispatcher whether or not Dispatcher itself has virtual functions.
+  class ChildObserver final : public VmObjectChildObserver {
+   public:
+    ChildObserver() = default;
+    DISALLOW_COPY_ASSIGN_AND_MOVE(ChildObserver);
+
+    void OnZeroChild() final;
+  };
 
   explicit VmObjectDispatcher(fbl::RefPtr<VmObject> vmo,
                               fbl::RefPtr<StreamSizeManager> stream_size_manager,
                               InitialMutability initial_mutability);
 
   OpaqueStorage<kVmObjectDispatcherStateSize, kVmObjectDispatcherStateAlign> opaque_storage_;
+  // Follows |opaque_storage_| so that the Rust state directly follows the Dispatcher base, as it
+  // does in the dispatchers that have no observer.
+  ChildObserver child_observer_;
 };
 
 #endif  // ZIRCON_KERNEL_OBJECT_INCLUDE_OBJECT_VM_OBJECT_DISPATCHER_H_

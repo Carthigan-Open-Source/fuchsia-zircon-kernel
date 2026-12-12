@@ -22,10 +22,15 @@ unsafe extern "C" {
         out_handle: *mut MaybeUninit<KernelHandle<VmObjectDispatcher>>,
     ) -> zx_status_t;
 
-    /// Performs the C++ multiple-inheritance upcast from `VmObjectDispatcher*` to
-    /// `VmObjectChildObserver*`.
+    /// Returns the `VmObjectChildObserver` embedded in `disp`, which lives as long as `disp` and
+    /// whose `OnZeroChild()` calls [`rust_vm_object_dispatcher_on_zero_child`] on `disp`.
+    ///
+    /// # Safety
+    ///
+    /// `disp` must be a valid, non-null pointer to a live `VmObjectDispatcher` with provenance
+    /// covering the enclosing C++ allocation.
     pub(crate) fn cpp_vm_object_dispatcher_as_child_observer(
-        disp: &VmObjectDispatcher,
+        disp: *mut VmObjectDispatcher,
     ) -> *mut VmObjectChildObserver;
 }
 

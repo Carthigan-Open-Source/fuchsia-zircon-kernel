@@ -106,7 +106,7 @@ constexpr size_t kVcpuDispatcherStateOffset = 48;
 // Size, alignment, and offset for IoBufferDispatcherState.
 constexpr size_t kIoBufferDispatcherStateSize = 64;
 constexpr size_t kIoBufferDispatcherStateAlign = 8;
-constexpr size_t kIoBufferDispatcherStateOffset = 56;
+constexpr size_t kIoBufferDispatcherStateOffset = 48;
 
 // Size, alignment, and offset for IoBufferSharedRegionDispatcherState.
 constexpr size_t kIoBufferSharedRegionDispatcherStateSize = 88;
@@ -201,7 +201,7 @@ constexpr size_t kVmAddressRegionDispatcherStateOffset = 48;
 // Size, alignment, and offset for VmObjectDispatcherState.
 constexpr size_t kVmObjectDispatcherStateSize = 64 + kLockClassIdSize;
 constexpr size_t kVmObjectDispatcherStateAlign = 8;
-constexpr size_t kVmObjectDispatcherStateOffset = 56;
+constexpr size_t kVmObjectDispatcherStateOffset = 48;
 
 // Size, alignment, and offset for InterruptDispatcherState.
 constexpr size_t kInterruptDispatcherStateSize = 352 + (2 * kLockClassIdSize);

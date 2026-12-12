@@ -270,11 +270,17 @@ impl VmObjectDispatcher {
         }?;
 
         let disp = new_handle.dispatcher();
-        // SAFETY: `cpp_vm_object_dispatcher_as_child_observer` adjusts `disp` to its
-        // `VmObjectChildObserver` base subobject, which remains valid until cleared in
-        // `on_zero_handles`.
+        // SAFETY: `RefPtr::as_ptr(disp)` is a non-null pointer to a live `VmObjectDispatcher`
+        // with provenance covering the enclosing C++ allocation.
+        // `cpp_vm_object_dispatcher_as_child_observer` returns the `VmObjectChildObserver`
+        // embedded in `disp`, which lives as long as `disp`. Its `OnZeroChild()` only calls
+        // `on_zero_child`, which may run concurrently under `ChildObserverLock` on a live
+        // dispatcher. `disp` is live until the observer is cleared: `new_handle` keeps it alive,
+        // and `on_zero_handles` clears the observer when the last handle is closed, before `disp`
+        // can be destroyed.
         unsafe {
-            let observer = cpp_vm_object_dispatcher_as_child_observer(disp);
+            let observer =
+                cpp_vm_object_dispatcher_as_child_observer(RefPtr::as_ptr(disp).cast_mut());
             disp.vmo().set_child_observer(observer);
         }
 
@@ -960,7 +966,7 @@ mod tests {
         ZX_CACHE_POLICY_CACHED, ZX_CACHE_POLICY_UNCACHED, ZX_INFO_VMO_IMMUTABLE,
         ZX_INFO_VMO_IS_COW_CLONE, ZX_INFO_VMO_TYPE_PAGED, ZX_INFO_VMO_VIA_HANDLE,
         ZX_INFO_VMO_VIA_IOB_HANDLE, ZX_INFO_VMO_VIA_MAPPING, ZX_RIGHT_READ, ZX_RIGHT_WRITE,
-        ZX_VMO_OP_COMMIT, ZX_VMO_OP_DECOMMIT, ZX_VMO_OP_ZERO,
+        ZX_VMO_OP_COMMIT, ZX_VMO_OP_DECOMMIT, ZX_VMO_OP_ZERO, ZX_VMO_ZERO_CHILDREN,
     };
 
     /// Tests creating a VmObjectDispatcher and accessing its underlying VMO.
@@ -1076,6 +1082,32 @@ mod tests {
         let iob_info = vmo_to_info_entry(&ref_child_vmo, VmoOwnership::IoBuffer, ref_child_rights);
         unittest::expect_true!((iob_info.flags & ZX_INFO_VMO_VIA_IOB_HANDLE) != 0);
         unittest::expect_eq!(iob_info.handle_rights, ref_child_rights);
+    }
+
+    /// Tests that `ZX_VMO_ZERO_CHILDREN` tracks the children of the dispatcher's VMO.
+    #[test]
+    fn test_vm_object_dispatcher_zero_children_signal() {
+        let paged_vmo = unittest::unwrap_ok!(VmObjectPaged::create(0, 0, page::SIZE as u64));
+        let (handle, _) = unittest::unwrap_ok!(VmObjectDispatcher::create(
+            paged_vmo.vmo(),
+            page::SIZE as u64,
+            InitialMutability::Mutable,
+        ));
+        let disp = handle.dispatcher();
+        unittest::expect_eq!(disp.poll_signals() & ZX_VMO_ZERO_CHILDREN, ZX_VMO_ZERO_CHILDREN);
+
+        let child_vmo = unittest::unwrap_ok!(disp.create_child(
+            zx_types::ZX_VMO_CHILD_SNAPSHOT,
+            0,
+            page::SIZE as u64,
+            true
+        ));
+        unittest::expect_eq!(disp.poll_signals() & ZX_VMO_ZERO_CHILDREN, 0);
+
+        // Destroying the last child makes the VMO call `OnZeroChild()` on the observer embedded in
+        // the dispatcher, which has to find its way back to `disp` to assert the signal.
+        drop(child_vmo);
+        unittest::expect_eq!(disp.poll_signals() & ZX_VMO_ZERO_CHILDREN, ZX_VMO_ZERO_CHILDREN);
     }
 
     /// Tests set_size and set_stream_size on VmObjectDispatcher.

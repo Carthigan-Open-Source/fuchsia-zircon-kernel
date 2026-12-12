@@ -24,13 +24,11 @@ zx_status_t cpp_io_buffer_dispatcher_create(
   return ZX_OK;
 }
 
-// IoBufferDispatcher inherits from both Dispatcher and VmObjectChildObserver via multiple
-// inheritance. In C++, casting IoBufferDispatcher* to VmObjectChildObserver* adjusts the base
-// pointer by an offset to point to the VmObjectChildObserver vtable subobject. This FFI helper
-// performs that C++ upcast so that Rust callers pass the correct adjusted pointer to
-// VmObject::SetChildObserver.
+// An IoBufferDispatcher observes its region VmObjects through its |child_observer_| member, whose
+// offset is known only to C++. This FFI helper returns that member so that Rust callers pass the
+// right pointer to VmObject::set_child_observer.
 VmObjectChildObserver* cpp_io_buffer_dispatcher_as_child_observer(IoBufferDispatcher* disp) {
-  return disp;
+  return &disp->child_observer_;
 }
 
 }  // extern "C"

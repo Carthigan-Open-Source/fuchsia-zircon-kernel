@@ -375,7 +375,8 @@ pub(crate) use impl_dispatcher_facade_with_state;
 /// user_signal_peer, on_zero_handles) for PeeredDispatcher subtypes with state.
 ///
 /// It also implements `DispatcherImpl` with those operations, and with the methods given in
-/// `dispatcher_impl`, if any. Peered dispatchers are waitable.
+/// `dispatcher_impl`, if any. If `on_zero_handles_unlocked` is given, it is invoked at the end of
+/// `on_zero_handles` after the peer mutex has been released. Peered dispatchers are waitable.
 macro_rules! impl_peered_dispatcher_facade_with_state {
     (
         $(#[$meta:meta])* $vis:vis struct $type:ident,
@@ -383,6 +384,7 @@ macro_rules! impl_peered_dispatcher_facade_with_state {
         $obj_type:expr,
         $offset_const:expr,
         allowed_signals: $allowed_signals:expr
+        $(, on_zero_handles_unlocked: $on_zero_handles_unlocked:expr)?
         $(, dispatcher_impl: { $($dispatcher_impl:tt)* })? $(,)?
     ) => {
         $crate::object::dispatcher::impl_dispatcher_facade_with_state!(
@@ -495,19 +497,27 @@ macro_rules! impl_peered_dispatcher_facade_with_state {
             // `Dispatcher::visit<OnZeroHandles>`, adding a stack frame to every last-handle close.
             #[inline(never)]
             pub fn on_zero_handles(&self) {
-                ksync::lock!(let mut guard = self.state().peered.lock());
-                let peer = guard.as_mut().peer_mut().take();
-                self.on_zero_handles_locked(guard.as_mut().token_mut());
+                let peer = {
+                    ksync::lock!(let mut guard = self.state().peered.lock());
+                    let peer = guard.as_mut().peer_mut().take();
+                    self.on_zero_handles_locked(guard.as_mut().token_mut());
 
-                if let Some(peer) = peer {
-                    // SAFETY: `peer` is the paired endpoint sharing the same `PeerHolder` mutex
-                    // held by `guard`.
-                    unsafe {
-                        *peer.state().peered.guard_mu_mut(guard.as_mut().token_mut()).peer_mut() =
-                            None;
+                    if let Some(ref peer) = peer {
+                        // SAFETY: `peer` is the paired endpoint sharing the same `PeerHolder` mutex
+                        // held by `guard`.
+                        unsafe {
+                            *peer
+                                .state()
+                                .peered
+                                .guard_mu_mut(guard.as_mut().token_mut())
+                                .peer_mut() = None;
+                        }
+                        peer.on_peer_zero_handles_locked(guard.as_mut().token_mut());
                     }
-                    peer.on_peer_zero_handles_locked(guard.as_mut().token_mut());
-                }
+                    peer
+                };
+                drop(peer);
+                $(($on_zero_handles_unlocked)(self);)?
             }
         }
     };

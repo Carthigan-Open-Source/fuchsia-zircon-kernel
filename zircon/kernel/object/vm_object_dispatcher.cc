@@ -9,6 +9,7 @@
 #include <zircon/errors.h>
 
 #include <fbl/alloc_checker.h>
+#include <ktl/byte.h>
 #include <ktl/utility.h>
 #include <vm/vm_object.h>
 
@@ -32,7 +33,19 @@ extern "C" zx_status_t cpp_vm_object_dispatcher_create(
 // TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
 extern "C" FFI_ALWAYS_INLINE VmObjectChildObserver* cpp_vm_object_dispatcher_as_child_observer(
     VmObjectDispatcher* disp) {
-  return disp;
+  return &disp->child_observer_;
+}
+
+// The VmObject invokes this on the |child_observer_| member of a VmObjectDispatcher, so step back
+// from that member to the dispatcher that holds it. VmObjectDispatcher is not standard-layout, so
+// offsetof needs -Winvalid-offsetof suppressed.
+void VmObjectDispatcher::ChildObserver::OnZeroChild() {
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Winvalid-offsetof"
+  constexpr size_t kOffset = __builtin_offsetof(VmObjectDispatcher, child_observer_);
+#pragma GCC diagnostic pop
+  auto* disp = reinterpret_cast<VmObjectDispatcher*>(reinterpret_cast<ktl::byte*>(this) - kOffset);
+  rust_vm_object_dispatcher_on_zero_child(disp);
 }
 
 VmObjectDispatcher::VmObjectDispatcher(fbl::RefPtr<VmObject> vmo,
