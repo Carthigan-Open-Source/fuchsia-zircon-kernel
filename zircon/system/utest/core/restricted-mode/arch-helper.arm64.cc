@@ -101,53 +101,9 @@ void ArchHelper::VerifyStateMutation(restricted_machine::RegisterState *register
 
 void ArchHelper::VerifyState(restricted_machine::RegisterState *registers) const {}
 
-class Arch32Helper : public ArchHelper {
- public:
-  void SetInitialState(restricted_machine::RegisterState *registers) const override {
-    ArchHelper::SetInitialState(registers);
-    auto *state = &registers->restricted_state();
-    state->cpsr = 0x10;
-  }
-
-  void VerifyStateMutation(restricted_machine::RegisterState *registers,
-                           RegisterMutation mutation) const override {
-    auto *state = &registers->restricted_state();
-    // Validate the state of the registers is what was written inside restricted mode.
-    //
-    // NOTE: Each of the registers was incremented by one before exiting restricted mode.
-    // x0 was used as temp space by syscall_bounce, so skip that one.
-    EXPECT_EQ(0x0000000002020203, state->x[1]);
-    EXPECT_EQ(0x0000000003030304, state->x[2]);
-    EXPECT_EQ(0x0000000004040405, state->x[3]);
-    EXPECT_EQ(0x0000000005050506, state->x[4]);
-    EXPECT_EQ(0x0000000006060607, state->x[5]);
-    EXPECT_EQ(0x0000000007070708, state->x[6]);
-    EXPECT_EQ(0x000000000909090a, state->x[8]);
-    EXPECT_EQ(0x000000000a0a0a0b, state->x[9]);
-    EXPECT_EQ(0x000000000b0b0b0c, state->x[10]);
-    EXPECT_EQ(0x000000000c0c0c0d, state->x[11]);
-    EXPECT_EQ(0x000000000d0d0d0e, state->x[12]);
-    if (mutation == RegisterMutation::kFromSyscall) {
-      EXPECT_EQ(0x40, state->x[7]);  // syscall_bounce ran syscall 0x40
-    } else {
-      EXPECT_EQ(0x0000000008080809, state->x[7]);
-    }
-    EXPECT_EQ(0x000000000e0e0e1e, state->x[13]);  // aarch32 sp
-    EXPECT_EQ(0x000000000f0f0f0f, state->x[14]);  // aarch32 lr
-    // Registers above 15 will not be saved/updated in restricted state.
-    EXPECT_EQ(0x0202020202020202, state->x[16]);  // unchanged
-
-    // Check that thread local storage was updated correctly in restricted mode.
-    EXPECT_EQ(0x0000000008080809, registers->tls()->tpidr);
-  }
-};
-
 // Map the types to machines.
 std::unique_ptr<ArchHelper> ArchHelperFactory::Create(
     restricted_machine::MachineType machine_type) {
-  if (machine_type == restricted_machine::MachineType::kNative) {
-    return std::make_unique<ArchHelper>();
-  }
-  ZX_ASSERT(machine_type == restricted_machine::MachineType::kArm);
-  return std::make_unique<Arch32Helper>();
+  ZX_ASSERT(machine_type == restricted_machine::MachineType::kNative);
+  return std::make_unique<ArchHelper>();
 }

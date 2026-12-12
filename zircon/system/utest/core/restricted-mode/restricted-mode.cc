@@ -2,7 +2,6 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-#include <lib/arch/intrin.h>
 #include <lib/fit/defer.h>
 #include <lib/zx/channel.h>
 #include <lib/zx/event.h>
@@ -46,8 +45,6 @@ static constexpr size_t kEnvironmentMemorySize = 8 * 1024 * 1024;  // 8M
 
 class RestrictedMode : public restricted_machine::testing::SupportedMachinesTest {
  public:
-  static constexpr uint64_t kBoundaryTargetMapping = 0x00000000fffff000;
-
   static void SetUpTestSuite() {
     RM_NEEDS_NEXT_SKIP;
     static const std::vector<std::string_view> kSymbols{
@@ -59,11 +56,6 @@ class RestrictedMode : public restricted_machine::testing::SupportedMachinesTest
 #endif
     };
     SetUpTestSuiteHelper("restricted-blob", &kSymbols, kEnvironmentMemorySize);
-    auto arm_env = environment(restricted_machine::MachineType::kArm);
-    if (arm_env.is_ok()) {
-      ASSERT_OK(arm_env.value()->AddLoadableBlob("boundary", kBoundaryTargetMapping));
-      ASSERT_OK(arm_env.value()->AddLoadableBlob("thumb"));
-    }
   }
 
   void SetUp() override {
@@ -261,10 +253,6 @@ TEST_P(RestrictedMode, FloatingPointState) {
     // Validate that the FPU contains the expected contents.
     if (this->machine() == restricted_machine::MachineType::kAarch64) {
       for (size_t i = 0; i < 32 * 16; i++) {
-        expected_fpu_registers[i] = static_cast<uint8_t>(expected_fpu_registers[i] << 1);
-      }
-    } else if (this->machine() == restricted_machine::MachineType::kArm) {
-      for (size_t i = 0; i < 8 * 16; i++) {
         expected_fpu_registers[i] = static_cast<uint8_t>(expected_fpu_registers[i] << 1);
       }
     }
@@ -659,8 +647,7 @@ TEST_P(RestrictedMode, KickBeforeEnter) {
   // Validate that the state is unchanged
   EXPECT_EQ(0x0101010101010101, machine.registers()->restricted_state().rax);
 #elif defined(__aarch64__)  // defined(__x86_64__)
-  // Even aarch32 will show the initialized 64-bit value here since
-  // it was never re-saved by zircon.
+  // Validate that the state is unchanged.
   EXPECT_EQ(0x0202020202020202, machine.registers()->restricted_state().x[1]);
 #elif defined(__riscv)      // defined(__aarch64__)
   EXPECT_EQ(0x0b0b0b0b0b0b0b0b, machine.registers()->restricted_state().a1);
@@ -912,7 +899,7 @@ TEST_P(RestrictedMode, BadInstructionAbort) {
   machine.LogState(ZX_RESTRICTED_REASON_EXCEPTION);
 }
 
-// The following testing are currently only targeting ARM/ARM64.
+// The following test is currently only targeting ARM64.
 #if defined(__aarch64__)
 TEST_P(RestrictedMode, BadIncrement) {
   restricted_machine::Machine machine(environment());
@@ -925,93 +912,5 @@ TEST_P(RestrictedMode, BadIncrement) {
   zx::result<uint64_t> r = machine.Enter();
   EXPECT_TRUE(r.is_ok());
   machine.LogState(ZX_RESTRICTED_REASON_EXCEPTION);
-}
-
-TEST_P(RestrictedMode, PrefetchInstructionAbort) {
-  if (machine() != restricted_machine::MachineType::kArm) {
-    ZXTEST_SKIP() << "kArm machine type only test";
-    return;
-  }
-  restricted_machine::Machine machine(environment());
-  ASSERT_TRUE(machine.Initialize());
-
-  // Jump to an executable allocation at the boundary.
-  zx::result<uint64_t> r = machine.Thunk(0xfffffffc, 1, 2, 3, 4);
-
-  EXPECT_TRUE(r.is_ok());
-  EXPECT_EQ(ZX_RESTRICTED_REASON_EXCEPTION, r.value());
-  machine.LogState(ZX_RESTRICTED_REASON_EXCEPTION);
-}
-
-TEST_P(RestrictedMode, ExceptionRedirectRestoresTpidrroEl0) {
-  if (machine() != restricted_machine::MachineType::kArm) {
-    ZXTEST_SKIP() << "kArm machine type only test";
-    return;
-  }
-
-  // Save the normal-mode TPIDRRO_EL0 register value before entering restricted mode.
-  const uint64_t normal_tpidrro_before = __arm_rsr64("tpidrro_el0");
-
-  auto helper = GetArchHelper();
-  restricted_machine::Machine machine(environment());
-  ASSERT_TRUE(machine.Initialize());
-  helper->SetInitialState(machine.registers());
-
-  // Set restricted mode's tpidr_el0 to a distinct canary value.
-  // In aarch32 restricted mode, ArchEnterRestricted mirrors state.tpidr_el0 into
-  // hardware TPIDRRO_EL0 (TPIDRURO).
-  constexpr uint64_t kCanaryTpidr = 0xdeadbeef12345678ULL;
-  machine.registers()->restricted_state().tpidr_el0 = kCanaryTpidr;
-
-  // Set the instruction pointer to trigger a CPU exception in restricted mode.
-  auto exc_addr = environment()->SymbolAddress("exception_bounce");
-  ASSERT_OK(exc_addr);
-  machine.registers()->set_pc(exc_addr.value());
-  EXPECT_OK(machine.CommitState());
-
-  // Enter restricted mode and expect an exception.
-  zx::result<uint64_t> r = machine.Enter();
-  ASSERT_OK(r);
-  EXPECT_EQ(ZX_RESTRICTED_REASON_EXCEPTION, r.value());
-
-  // Read normal-mode TPIDRRO_EL0 register after returning to normal mode from exception redirect.
-  const uint64_t normal_tpidrro_after = __arm_rsr64("tpidrro_el0");
-
-  // Verify that the normal-mode TPIDRRO_EL0 register was restored and did not retain
-  // the restricted mode value.
-  EXPECT_EQ(normal_tpidrro_before, normal_tpidrro_after);
-}
-
-TEST_P(RestrictedMode, ThumbModeSyscall) {
-  if (machine() != restricted_machine::MachineType::kArm) {
-    ZXTEST_SKIP() << "kArm machine type only test";
-    return;
-  }
-
-  auto arm_env = environment(restricted_machine::MachineType::kArm);
-  ASSERT_TRUE(arm_env.is_ok());
-
-  auto thumb_addr = arm_env.value()->SymbolAddress("thumb_syscall_bounce");
-  ASSERT_OK(thumb_addr);
-
-  // In Thumb mode, the function symbol address will have bit 0 set (interworking convention).
-  EXPECT_EQ(thumb_addr.value() & 1, 1);
-
-  restricted_machine::Machine machine(environment());
-  ASSERT_TRUE(machine.Initialize());
-
-  // Set CPSR to AArch32 Thumb mode (0x30: ARM32_BIT_MODE | ARM32_BIT_THUMB_MODE).
-  constexpr uint32_t kArm32ThumbCpsr = 0x30;
-  machine.registers()->restricted_state().cpsr = kArm32ThumbCpsr;
-  machine.registers()->set_pc(thumb_addr.value());
-  EXPECT_OK(machine.CommitState());
-
-  // Enter restricted mode in Thumb mode and verify successful entry & syscall exit.
-  zx::result<uint64_t> r = machine.Enter();
-  ASSERT_OK(r);
-  EXPECT_EQ(ZX_RESTRICTED_REASON_SYSCALL, r.value());
-
-  // Verify that the syscall was issued (r7 == 64).
-  EXPECT_EQ(64, machine.registers()->restricted_state().x[7]);
 }
 #endif  // defined(__aarch64__)

@@ -66,7 +66,7 @@ TEST_P(FasttimeTest, UnaccessibleTicks) {
           .ticks_to_time_denominator = 300000,
           .usermode_can_access_ticks = false,
           .use_a73_errata_mitigation = false,
-      };
+  };
 
   // Test that libfasttime returns the sentinel value of ZX_TIME_INFINITE_PAST from all calls
   // when the ticks register is not usermode accessible.
@@ -106,7 +106,7 @@ TEST_P(FasttimeTest, MismatchedVersions) {
           .ticks_to_time_denominator = 300000,
           .usermode_can_access_ticks = true,
           .use_a73_errata_mitigation = false,
-      };
+  };
 
   // Test that a mismatch between the version of libfasttime and the version in the time_values
   // struct returns the sentinel value of ZX_TIME_INFINITE_PAST.
@@ -149,39 +149,18 @@ TEST_P(FasttimeTest, ComputeMonotonicTicks) {
   ASSERT_EQ(time_values_mapper.Map(std::move(time_values_vmo), 0, vmo_size, ZX_VM_PERM_READ),
             ZX_OK);
   const void *time_values_addr = time_values_mapper.start();
-  // Since we cannot rely on this mapping being accessible in restricted mode
-  // (kArm), we allocate space to copy the vmo as needed below.
-  auto tv_copy = environment()->Allocate(vmo_size);
-  ASSERT_TRUE(tv_copy.is_ok());
 
   // Ensure that compute_monotonic_ticks and zx_ticks_get return the same values.
   // Unfortunately, some time may elapse between these calls, so we cannot simply assert equality.
   // Instead, we invoke both functions consecutively and ascertain that the result of the first
   // call is less than that of the second.
   zx::ticks zircon_now = zx::ticks::now();
-  zx::ticks fasttime_now;
-  if (machine() == restricted_machine::MachineType::kArm) {
-    memcpy(reinterpret_cast<void *>(tv_copy->base), time_values_addr, vmo_size);
-    fasttime_now = zx::ticks(machine_
-                                 ->Call("loadable_fasttime_compute_monotonic_ticks",
-                                        reinterpret_cast<void *>(tv_copy->base))
-                                 .value());
-  } else {
-    fasttime_now = zx::ticks(
-        machine_->Call("loadable_fasttime_compute_monotonic_ticks", time_values_addr).value());
-  }
+  zx::ticks fasttime_now(static_cast<zx_ticks_t>(
+      machine_->Call("loadable_fasttime_compute_monotonic_ticks", time_values_addr).value()));
   EXPECT_LE(zircon_now, fasttime_now);
 
-  if (machine() == restricted_machine::MachineType::kArm) {
-    memcpy(reinterpret_cast<void *>(tv_copy->base), time_values_addr, vmo_size);
-    fasttime_now = zx::ticks(machine_
-                                 ->Call("loadable_fasttime_compute_monotonic_ticks",
-                                        reinterpret_cast<void *>(tv_copy->base))
-                                 .value());
-  } else {
-    fasttime_now = zx::ticks(
-        machine_->Call("loadable_fasttime_compute_monotonic_ticks", time_values_addr).value());
-  }
+  fasttime_now = zx::ticks(static_cast<zx_ticks_t>(
+      machine_->Call("loadable_fasttime_compute_monotonic_ticks", time_values_addr).value()));
   zircon_now = zx::ticks::now();
   EXPECT_LE(fasttime_now, zircon_now);
 }
@@ -200,39 +179,18 @@ TEST_P(FasttimeTest, ComputeMonotonicTime) {
   ASSERT_EQ(time_values_mapper.Map(std::move(time_values_vmo), 0, vmo_size, ZX_VM_PERM_READ),
             ZX_OK);
   const void *time_values_addr = time_values_mapper.start();
-  // Since we cannot rely on this mapping being accessible in restricted mode
-  // (kArm), we allocate space to copy the vmo as needed below.
-  auto tv_copy = environment()->Allocate(vmo_size);
-  ASSERT_TRUE(tv_copy.is_ok());
 
   // Ensure that compute_monotonic_time and zx_clock_get_monotonic return the same values.
   // Unfortunately, some time may elapse between these calls, so we cannot assert equality.
   // Instead, we invoke both functions consecutively and ascertain that the result of the first
   // call is less than that of the second.
   zx::time zircon_time = zx::clock::get_monotonic();
-  zx::time fasttime_time;
-  if (machine() == restricted_machine::MachineType::kArm) {
-    memcpy(reinterpret_cast<void *>(tv_copy->base), time_values_addr, vmo_size);
-    fasttime_time = zx::time(machine_
-                                 ->Call("loadable_fasttime_compute_monotonic_time",
-                                        reinterpret_cast<void *>(tv_copy->base))
-                                 .value());
-  } else {
-    fasttime_time = zx::time(
-        machine_->Call("loadable_fasttime_compute_monotonic_time", time_values_addr).value());
-  }
+  zx::time fasttime_time(static_cast<zx_time_t>(
+      machine_->Call("loadable_fasttime_compute_monotonic_time", time_values_addr).value()));
   EXPECT_LE(zircon_time, fasttime_time);
 
-  if (machine() == restricted_machine::MachineType::kArm) {
-    memcpy(reinterpret_cast<void *>(tv_copy->base), time_values_addr, vmo_size);
-    fasttime_time = zx::time(machine_
-                                 ->Call("loadable_fasttime_compute_monotonic_time",
-                                        reinterpret_cast<void *>(tv_copy->base))
-                                 .value());
-  } else {
-    fasttime_time = zx::time(
-        machine_->Call("loadable_fasttime_compute_monotonic_time", time_values_addr).value());
-  }
+  fasttime_time = zx::time(static_cast<zx_time_t>(
+      machine_->Call("loadable_fasttime_compute_monotonic_time", time_values_addr).value()));
   zircon_time = zx::clock::get_monotonic();
   EXPECT_LE(fasttime_time, zircon_time);
 }

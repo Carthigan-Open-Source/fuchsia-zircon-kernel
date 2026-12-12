@@ -4,7 +4,6 @@
 
 import("//build/components/fuchsia_unittest_package.gni")
 import("//build/testing/cc_test_executable.gni")
-import("//src/bringup/lib/restricted-machine/loadable.gni")
 
 cc_test_executable("fasttime-unittests") {
   testonly = true
@@ -20,10 +19,6 @@ cc_test_executable("fasttime-unittests") {
     "//zircon/system/ulib/zx",
   ]
   data_deps = [ "loadable(//build/toolchain:linux_$current_cpu)" ]
-  if (additional_restricted_cpu != "") {
-    data_deps +=
-        [ "loadable(//build/toolchain:linux_$additional_restricted_cpu)" ]
-  }
 }
 
 fuchsia_unittest_package("fasttime-tests") {
