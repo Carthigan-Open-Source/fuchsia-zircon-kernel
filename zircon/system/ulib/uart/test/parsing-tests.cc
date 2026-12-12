@@ -155,6 +155,44 @@ TEST(ParsingTests, NoUints) {
   EXPECT_EQ(ParseInts(",12,34"), 0u);
 }
 
+TEST(ParsingTests, EmptyHexadecimalInput) {
+  uint32_t value = 0xe;
+
+  EXPECT_EQ(ParseInts(",0x", &value), 0u);
+  EXPECT_EQ(value, 0xeu);
+
+  EXPECT_EQ(ParseInts(",0X", &value), 0u);
+  EXPECT_EQ(value, 0xeu);
+
+  EXPECT_EQ(ParseInts(",+0x", &value), 0u);
+  EXPECT_EQ(value, 0xeu);
+
+  EXPECT_EQ(ParseInts(",-0x", &value), 0u);
+  EXPECT_EQ(value, 0xeu);
+}
+
+TEST(ParsingTests, UppercaseHexadecimalPrefix) {
+  uint32_t value = 0;
+
+  ASSERT_EQ(ParseInts(",0X2a", &value), 1u);
+  EXPECT_EQ(value, 0x2au);
+
+  ASSERT_EQ(ParseInts(",+0X2a", &value), 1u);
+  EXPECT_EQ(value, 0x2au);
+
+  ASSERT_EQ(ParseInts(",-0X2a", &value), 1u);
+  EXPECT_EQ(value, static_cast<uint32_t>(-0x2a));
+}
+
+TEST(ParsingTests, EmptyHexadecimalInputAfterValidInteger) {
+  uint32_t first = 0;
+  uint32_t second = 0xe;
+
+  EXPECT_EQ(ParseInts(",42,0x", &first, &second), 1u);
+  EXPECT_EQ(first, 42u);
+  EXPECT_EQ(second, 0xeu);
+}
+
 TEST(ParsingTests, ParsingLargeValues) {
   {
     uint64_t u64{0xe};

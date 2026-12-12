@@ -41,21 +41,22 @@ size_t ParseInts(std::string_view string, Uint*... args) {
       string.remove_prefix(1);
     }
     int base = 10;
-    if (string[0] == '0' && string.size() > 1) {
-      if (string[1] == 'x') {
+    if (string.size() > 1 && string[0] == '0') {
+      if (string[1] == 'x' || string[1] == 'X') {
         base = 16;
         string.remove_prefix(2);
       } else {
         base = 8;
       }
-      while (string[0] == '0' && string.size() > 1) {
+      while (string.size() > 1 && string[0] == '0') {
         string.remove_prefix(1);
       }
     }
     size_t end = string.find_first_not_of("0123456789abcdefABCDEF");
     if (end == std::string_view::npos) {
       end = string.size();
-    } else if (end == 0) {
+    }
+    if (end == 0) {
       // The comma was followed by a non-numerical character.
       return 0;
     }
