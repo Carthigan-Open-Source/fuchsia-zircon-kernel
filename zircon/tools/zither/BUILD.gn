@@ -674,9 +674,7 @@ zither_golden_test("zx.test") {
 # BUILD.bazel as :zx_test_zxgen_curry_goldens_test. (vx_vdso_gen.rs further
 # depends on the //sdk/vx runtime and is compiled via //sdk/vx/vx_vdso.)
 bazel_test_suite("bazel_tests") {
-  # Scoped to the Bazel-only zxgen_curry Rust golden test so the Go unit tests
-  # in group("tests") are not duplicated from GN.
-  tests = [ "//zircon/tools/zither:zx_test_zxgen_curry_goldens_test" ]
+  tests = [ "//zircon/tools/zither/..." ]
 }
 
 # Compiles the Rust goldens of the kernel backend against a stubbed kernel
