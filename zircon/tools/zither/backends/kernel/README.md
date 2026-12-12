@@ -10,11 +10,6 @@ Most generated files are .inc files with legacy 'macro template' APIs, allowing
 for further, flexible, generation logic:
 * `<lib/syscalls/category.inc>`: a categorization of syscalls with macro
   helpers;
-* `<lib/syscalls/declarations.inc>`: macro-templated enumeration of constants,
-  scalar/bits/enum/handle type sizes and integral signedness, representable
-  struct sizes, alignments, and field offsets/sizes, and comments noting any
-  unrepresentable skipped declarations for `static_assert` verification against
-  `<zircon/*.h>`;
 * `<lib/syscalls/syscalls.inc>`: macro-templated enumeration of syscalls
   from userspace's point of view;
 * `<lib/syscalls/zx-syscall-numbers.h>`: `#define`s of syscall numbers.

@@ -9,22 +9,6 @@ const ZX_PRIORITY_DEFAULT int32 = 16;
 const ZX_PRIORITY_HIGH int32 = 24;
 const ZX_PRIORITY_HIGHEST int32 = 31;
 
-const DEFAULT_PROFILE_RIGHTS Rights
-        = Rights.DUPLICATE | Rights.TRANSFER | Rights.INSPECT | Rights.APPLY_PROFILE;
-
-const PROFILE_INFO_FLAG_PRIORITY uint32 = 0x00000001;
-const PROFILE_INFO_FLAG_CPU_MASK uint32 = 0x00000002;
-const PROFILE_INFO_FLAG_DEADLINE uint32 = 0x00000004;
-const PROFILE_INFO_FLAG_NO_INHERIT uint32 = 0x00000008;
-const PROFILE_INFO_FLAG_MEMORY_PRIORITY uint32 = 0x00000010;
-const PROFILE_INFO_FLAG_CRITICAL uint32 = 0x00000020;
-
-type SchedDeadlineParams = struct {
-    capacity DurationMono;
-    relative_deadline DurationMono;
-    period DurationMono;
-};
-
 // TODO(https://fxbug.dev/42061412): We cannot yet conveniently express this
 // (unnamed union in <zircon/syscalls/profile.h>).
 type ProfileInfo = struct {};

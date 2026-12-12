@@ -3,15 +3,6 @@
 // found in the LICENSE file.
 library zx;
 
-const DEFAULT_JOB_RIGHTS Rights
-        = RIGHTS_BASIC | RIGHTS_IO | RIGHTS_PROPERTY | RIGHTS_POLICY | Rights.ENUMERATE | Rights.DESTROY | Rights.SIGNAL | Rights.MANAGE_JOB | Rights.MANAGE_PROCESS | Rights.MANAGE_THREAD;
-
-const JOB_CRITICAL_PROCESS_RETCODE_NONZERO uint32 = 0x00000001;
-
-const JOB_TERMINATED Signals = 0x00000008;
-const JOB_NO_JOBS Signals = 0x00000010;
-const JOB_NO_PROCESSES Signals = 0x00000020;
-
 @transport("Syscall")
 closed protocol Job {
     /// ## Summary

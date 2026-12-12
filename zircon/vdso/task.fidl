@@ -3,8 +3,6 @@
 // found in the LICENSE file.
 library zx;
 
-const TASK_TERMINATED Signals = 0x00000008;
-
 @transport("Syscall")
 closed protocol Task {
     // TODO(scottmg): Need something like handle:TASK in this file to mean {job, process, thread}.

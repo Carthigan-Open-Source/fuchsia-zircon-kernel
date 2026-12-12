@@ -23,7 +23,6 @@ var templates embed.FS
 // template named "Generate-${file basename}".
 var includePaths = []string{
 	filepath.Join("lib", "syscalls", "category.inc"),
-	filepath.Join("lib", "syscalls", "declarations.inc"),
 	filepath.Join("lib", "syscalls", "kernel_wrappers.rs"),
 	filepath.Join("lib", "syscalls", "syscall_numbers.rs"),
 	filepath.Join("lib", "syscalls", "syscall_sigs.rs"),
@@ -84,11 +83,6 @@ func (gen *Generator) Generate(summary zither.LibrarySummary, outputDir string) 
 		return strings.Compare(syscalls[i].Name, syscalls[j].Name) < 0
 	})
 
-	decls, err := summarizeDeclarations(summary)
-	if err != nil {
-		return nil, err
-	}
-
 	var outputs []string
 	for _, file := range includePaths {
 		output := filepath.Join(outputDir, file)
@@ -97,11 +91,7 @@ func (gen *Generator) Generate(summary zither.LibrarySummary, outputDir string) 
 		if filepath.Ext(file) == ".rs" {
 			g = gen.rust
 		}
-		var data any = syscalls
-		if filepath.Base(file) == "declarations.inc" {
-			data = decls
-		}
-		if err := g.GenerateFile(output, templateName, data); err != nil {
+		if err := g.GenerateFile(output, templateName, syscalls); err != nil {
 			return nil, err
 		}
 		outputs = append(outputs, output)

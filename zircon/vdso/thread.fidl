@@ -3,13 +3,6 @@
 // found in the LICENSE file.
 library zx;
 
-const DEFAULT_THREAD_RIGHTS Rights
-        = RIGHTS_BASIC | RIGHTS_IO | RIGHTS_PROPERTY | Rights.DESTROY | Rights.SIGNAL | Rights.MANAGE_THREAD;
-
-const THREAD_TERMINATED Signals = 0x00000008;
-const THREAD_RUNNING Signals = 0x00000010;
-const THREAD_SUSPENDED Signals = 0x00000020;
-
 type ExceptionContext = struct {
         // TODO
         };

@@ -3,15 +3,6 @@
 // found in the LICENSE file.
 library zx;
 
-const DEFAULT_STREAM_RIGHTS Rights = RIGHTS_BASIC | RIGHTS_PROPERTY | Rights.SIGNAL;
-
-const STREAM_MODE_READ uint32 = 0x00000001;
-const STREAM_MODE_WRITE uint32 = 0x00000002;
-const STREAM_MODE_APPEND uint32 = 0x00000004;
-const STREAM_CREATE_MASK uint32 = 0x00000007;
-
-const STREAM_APPEND uint32 = 0x00000001;
-
 type StreamSeekOrigin = strict enum : uint32 {
     START = 0;
     CURRENT = 1;

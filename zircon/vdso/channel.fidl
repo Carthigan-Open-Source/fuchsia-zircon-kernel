@@ -3,18 +3,9 @@
 // found in the LICENSE file.
 library zx;
 
-type HandleOp = strict enum : uint32 {
-    MOVE = 0;
-    DUPLICATE = 1;
-};
+alias HandleOp = uint32;
 
-const CHANNEL_READ_MAY_DISCARD uint32 = 1;
-const CHANNEL_WRITE_USE_IOVEC uint32 = 2;
-const CHANNEL_MAX_MSG_IOVECS uint32 = 8192;
-
-const CHANNEL_READABLE Signals = 0x00000001;
-const CHANNEL_WRITABLE Signals = 0x00000002;
-const CHANNEL_PEER_CLOSED Signals = 0x00000004;
+// TODO(scottmg): ZX_HANDLE_OP_xyz here.
 
 type HandleInfo = resource struct {
     handle Handle;

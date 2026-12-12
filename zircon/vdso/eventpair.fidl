@@ -3,11 +3,6 @@
 // found in the LICENSE file.
 library zx;
 
-const DEFAULT_EVENTPAIR_RIGHTS Rights = RIGHTS_BASIC | Rights.SIGNAL | Rights.SIGNAL_PEER;
-
-const EVENTPAIR_PEER_CLOSED Signals = 0x00000004;
-const EVENTPAIR_SIGNALED Signals = 0x00000008;
-
 @transport("Syscall")
 closed protocol Eventpair {
     /// ## Summary

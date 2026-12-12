@@ -19,7 +19,6 @@ group("tests") {
   deps = [
     # basic unit tests
     ":zither-unittests($host_toolchain)",
-    "backends/kernel:kernel_test($host_toolchain)",
     "backends/zxgen_curry:zxgen_curry_test($host_toolchain)",
 
     # golden testing
@@ -635,7 +634,6 @@ zither_golden_test("zx.test") {
       backend = "kernel"
       files = [
         "category.inc",
-        "declarations.inc",
         "kernel_wrappers.rs",
         "syscall_numbers.rs",
         "syscall_sigs.rs",
@@ -676,7 +674,9 @@ zither_golden_test("zx.test") {
 # BUILD.bazel as :zx_test_zxgen_curry_goldens_test. (vx_vdso_gen.rs further
 # depends on the //sdk/vx runtime and is compiled via //sdk/vx/vx_vdso.)
 bazel_test_suite("bazel_tests") {
-  tests = [ "//zircon/tools/zither/..." ]
+  # Scoped to the Bazel-only zxgen_curry Rust golden test so the Go unit tests
+  # in group("tests") are not duplicated from GN.
+  tests = [ "//zircon/tools/zither:zx_test_zxgen_curry_goldens_test" ]
 }
 
 # Compiles the Rust goldens of the kernel backend against a stubbed kernel
