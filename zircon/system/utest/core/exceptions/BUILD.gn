@@ -6,6 +6,7 @@ source_set("exceptions") {
   testonly = true
   sources = [
     "far-exceptions.cc",
+    "suspension.cc",
     "user-exceptions.cc",
   ]
   deps = [

@@ -89,8 +89,9 @@ pub use preempt::{
     preempts_pending, thread_preempts_pending, thread_preempts_pending_add,
 };
 pub use signals::{
-    current_check_for_restricted_kick, current_kill, process_pending_signals,
-    signal_policy_exception, signal_policy_kill, signal_sample_stack, signal_user_exception,
+    SuspendOutcome, current_check_for_restricted_kick, current_kill, current_suspend_if_pending,
+    process_pending_signals, signal_policy_exception, signal_policy_kill, signal_sample_stack,
+    signal_user_exception,
 };
 
 #[cfg(ktest)]

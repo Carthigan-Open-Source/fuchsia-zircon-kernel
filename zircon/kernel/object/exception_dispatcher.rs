@@ -11,7 +11,7 @@ use crate::arch_rs::{ArchExceptionContext, arch_fill_in_exception_context};
 use crate::counters::define_kcounter;
 use crate::kernel::deadline::Deadline;
 use crate::kernel::event::AutounsignalEvent;
-use crate::kernel::thread::THREAD_SIGNAL_SUSPEND;
+use crate::kernel::thread::{SuspendOutcome, THREAD_SIGNAL_SUSPEND, current_suspend_if_pending};
 use crate::ksync_kernel::TrackedCriticalMutex;
 use core::ptr::NonNull;
 use fbl::{Canary, RefPtr};
@@ -22,8 +22,8 @@ use zerocopy::FromZeros;
 use zx_status::Status;
 use zx_types::{
     ZX_DEFAULT_EXCEPTION_RIGHTS, ZX_ERR_INTERNAL_INTR_KILLED, ZX_EXCEPTION_STATE_HANDLED,
-    ZX_EXCEPTION_STATE_THREAD_EXIT, ZX_EXCEPTION_STATE_TRY_NEXT, ZX_OBJ_TYPE_EXCEPTION,
-    zx_exception_report_t, zx_excp_type_t, zx_rights_t,
+    ZX_EXCEPTION_STATE_THREAD_EXIT, ZX_EXCEPTION_STATE_TRY_NEXT, ZX_EXCP_THREAD_EXITING,
+    ZX_OBJ_TYPE_EXCEPTION, zx_exception_report_t, zx_excp_type_t, zx_rights_t,
 };
 
 zr::static_assert_size_and_align!(
@@ -359,21 +359,44 @@ impl ExceptionDispatcher {
     ///
     /// This must be called exactly once every time this exception is successfully sent out to
     /// userspace, in order to wait for the response and reset the internal state.
-    pub(super) fn wait_for_handle_close(&self) -> ExceptionResponse {
+    ///
+    /// For exceptions other than `ZX_EXCP_THREAD_EXITING`, `THREAD_SIGNAL_SUSPEND` interrupts the
+    /// wait and parks the thread via [`current_suspend_if_pending`] until all suspend tokens are
+    /// closed, then resumes waiting for the exception response. `ZX_EXCP_THREAD_EXITING` masks
+    /// `THREAD_SIGNAL_SUSPEND` so an exiting thread never suspends.
+    ///
+    /// # Safety
+    ///
+    /// * The current thread must be a valid, running, non-idle thread with interrupts enabled,
+    ///   blocking permitted, and no spinlocks, thread lock, or active `ChainLockTransaction` held.
+    /// * No lock conflicting with queued deferred object destructors is held, and no Rust
+    ///   reference (`&` or `&mut`) aliases any active `DeferredDeleteScope` on the calling thread.
+    /// * For exceptions other than `ZX_EXCP_THREAD_EXITING` on a user thread, user register state
+    ///   must already be saved (for example via [`crate::kernel::thread::with_exception_context`])
+    ///   so debuggers can read or write registers while suspended.
+    pub(super) unsafe fn wait_for_handle_close(&self) -> ExceptionResponse {
         let state = self.state();
         state.canary.assert();
 
+        // Mask suspend signals for `ZX_EXCP_THREAD_EXITING` so a normally exiting thread (which is
+        // `Lifecycle::Dying` without `THREAD_SIGNAL_KILL`) never blocks in suspension.
+        let mask =
+            if state.exception_type == ZX_EXCP_THREAD_EXITING { THREAD_SIGNAL_SUSPEND } else { 0 };
+
         loop {
-            // Continue to wait for the exception response if we get suspended.
-            // Both the suspension and the exception need to be closed out before
-            // the thread can resume.
-            // The THREAD_SIGNAL_SUSPEND signal_mask checks for a suspend signal that might have
-            // come in before the wait_mask() call. And the status check for
-            // Status::INTERRUPTED_RETRY in the loop checks for a suspend that gets signaled while
-            // the wait is ongoing.
-            match state.response_event.wait_mask(&Deadline::infinite(), THREAD_SIGNAL_SUSPEND) {
+            match state.response_event.wait_mask(&Deadline::infinite(), mask) {
                 Ok(()) => break,
-                Err(Status::INTERRUPTED_RETRY) => continue,
+                Err(Status::INTERRUPTED_RETRY) => {
+                    if (mask & THREAD_SIGNAL_SUSPEND) == 0 {
+                        // Park in suspension so `ZX_THREAD_SUSPENDED` is asserted while blocked on
+                        // the exception and remains latched if the exception closes first.
+                        // SAFETY: Forwarded from this function's `# Safety` contract.
+                        match unsafe { current_suspend_if_pending() } {
+                            SuspendOutcome::Resumed => {}
+                            SuspendOutcome::Killed => return ExceptionResponse::ThreadKilled,
+                        }
+                    }
+                }
                 Err(status) if status.into_raw() == ZX_ERR_INTERNAL_INTR_KILLED => {
                     // If the thread was killed it doesn't matter whether the handler
                     // wanted to resume or not.
@@ -426,8 +449,7 @@ impl ExceptionDispatcher {
         *fields.arch_context = None;
     }
 
-    /// Returns whether the internal response event is currently signaled (for unit tests).
-    #[cfg(ktest)]
+    /// Returns whether the internal response event is currently signaled.
     pub(crate) fn is_response_event_signaled(&self) -> bool {
         let state = self.state();
         state.canary.assert();

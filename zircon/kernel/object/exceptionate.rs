@@ -383,7 +383,9 @@ mod tests {
         // Dropping the message closes the attached exception handle, firing `on_zero_handles()`.
         drop(msg);
         expect_true!(exception.is_response_event_signaled());
-        expect_true!(exception.wait_for_handle_close() == ExceptionResponse::TryNext);
+        // SAFETY: Kernel unittest thread with interrupts enabled, blocking permitted, and no locks
+        // held.
+        expect_true!(unsafe { exception.wait_for_handle_close() } == ExceptionResponse::TryNext);
 
         // Verify explicit handler dispositions map to the expected `ExceptionResponse` and reset
         // the disposition to `ZX_EXCEPTION_STATE_TRY_NEXT`.
@@ -401,7 +403,9 @@ mod tests {
             exception.set_disposition(disposition);
             drop(msg);
             expect_true!(exception.is_response_event_signaled());
-            expect_true!(exception.wait_for_handle_close() == expected_response);
+            // SAFETY: Kernel unittest thread with interrupts enabled, blocking permitted, and no
+            // locks held.
+            expect_true!(unsafe { exception.wait_for_handle_close() } == expected_response);
             expect_eq!(exception.get_disposition(), ZX_EXCEPTION_STATE_TRY_NEXT);
         }
     }

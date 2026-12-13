@@ -75,6 +75,8 @@ enum ExceptionWorkerOutcome {
 ///
 /// # Safety
 ///
+/// * `thread` must be the current user thread, stopped inside [`with_exception_context`] with user
+///   register state saved.
 /// * Interrupts are enabled, blocking is permitted (`!blocking_disallowed()`), and no spinlocks,
 ///   thread lock, dispatcher locks, lockdep-tracked locks, or active `ChainLockTransaction` are
 ///   held.
@@ -96,7 +98,9 @@ unsafe fn dispatch_to_all_job_debugger_channels_until_handled(
         // `DeferredDeleteScope`; `until_debug_exceptionate` drops its lock before invoking this
         // closure, and `handle_exception` releases every lock it takes before returning.
         unsafe { drain_current() };
-        match thread.handle_exception(exceptionate, exception) {
+        // SAFETY: Forwarded from this function's `# Safety` contract; `until_debug_exceptionate`
+        // releases `job`'s lock before invoking this callback.
+        match unsafe { thread.handle_exception(exceptionate, exception) } {
             ExceptionDelivery::Delivered(ExceptionResponse::TryNext) => {
                 outcome = ExceptionDelivery::Delivered(ExceptionResponse::TryNext);
                 false
@@ -224,10 +228,13 @@ impl<'a> ExceptionHandlerIterator<'a> {
 
             let delivery = match self.next_method {
                 ExceptionDeliveryMethod::FirstChanceDebugChannel => {
-                    let delivery = self.thread.handle_exception(
-                        self.thread.process().debug_exceptionate(),
-                        &self.exception,
-                    );
+                    // SAFETY: Forwarded from `next`'s `# Safety` contract.
+                    let delivery = unsafe {
+                        self.thread.handle_exception(
+                            self.thread.process().debug_exceptionate(),
+                            &self.exception,
+                        )
+                    };
                     if has_restricted_in_thread_handler() {
                         self.next_method = ExceptionDeliveryMethod::RestrictedModeVectoredException;
                     } else {
@@ -236,10 +243,13 @@ impl<'a> ExceptionHandlerIterator<'a> {
                     delivery
                 }
                 ExceptionDeliveryMethod::SecondChanceDebugChannel => {
-                    let delivery = self.thread.handle_exception(
-                        self.thread.process().debug_exceptionate(),
-                        &self.exception,
-                    );
+                    // SAFETY: Forwarded from `next`'s `# Safety` contract.
+                    let delivery = unsafe {
+                        self.thread.handle_exception(
+                            self.thread.process().debug_exceptionate(),
+                            &self.exception,
+                        )
+                    };
                     self.next_method = ExceptionDeliveryMethod::JobDebugChannel;
                     self.next_job = Some(self.thread.process().job().clone());
                     delivery
@@ -271,15 +281,19 @@ impl<'a> ExceptionHandlerIterator<'a> {
                     return ExceptionDelivery::Delivered(ExceptionResponse::Handled);
                 }
                 ExceptionDeliveryMethod::ThreadChannel => {
-                    let delivery =
-                        self.thread.handle_exception(self.thread.exceptionate(), &self.exception);
+                    // SAFETY: Forwarded from `next`'s `# Safety` contract.
+                    let delivery = unsafe {
+                        self.thread.handle_exception(self.thread.exceptionate(), &self.exception)
+                    };
                     self.next_method = ExceptionDeliveryMethod::ProcessChannel;
                     delivery
                 }
                 ExceptionDeliveryMethod::ProcessChannel => {
-                    let delivery = self
-                        .thread
-                        .handle_exception(self.thread.process().exceptionate(), &self.exception);
+                    // SAFETY: Forwarded from `next`'s `# Safety` contract.
+                    let delivery = unsafe {
+                        self.thread
+                            .handle_exception(self.thread.process().exceptionate(), &self.exception)
+                    };
 
                     // This state may change during the handling of the debugger exception
                     // channel. Accordingly, we check its value dynamically rather than caching it
@@ -298,9 +312,10 @@ impl<'a> ExceptionHandlerIterator<'a> {
                     // standard path.
                     self.next_method = ExceptionDeliveryMethod::ThreadChannel;
 
-                    // SAFETY: Caller guarantees blockable thread context with interrupts enabled,
-                    // no locks or active `ChainLockTransaction` held, and no aliasing Rust
-                    // reference to any active `DeferredDeleteScope`.
+                    // SAFETY: Forwarded from `next`'s `# Safety` contract (`self.thread` is the
+                    // current user thread with saved user state, interrupts enabled, no locks or
+                    // `ChainLockTransaction` held, and no aliasing reference to any active
+                    // `DeferredDeleteScope`).
                     unsafe {
                         dispatch_to_all_job_debugger_channels_until_handled(
                             self.thread.process().job(),
@@ -316,9 +331,10 @@ impl<'a> ExceptionHandlerIterator<'a> {
                     };
                     self.next_method = ExceptionDeliveryMethod::JobChannel;
 
-                    // SAFETY: Caller guarantees blockable thread context with interrupts enabled,
-                    // no locks or active `ChainLockTransaction` held, and no aliasing Rust
-                    // reference to any active `DeferredDeleteScope`.
+                    // SAFETY: Forwarded from `next`'s `# Safety` contract (`self.thread` is the
+                    // current user thread with saved user state, interrupts enabled, no locks or
+                    // `ChainLockTransaction` held, and no aliasing reference to any active
+                    // `DeferredDeleteScope`).
                     unsafe {
                         dispatch_to_all_job_debugger_channels_until_handled(
                             job,
@@ -329,8 +345,10 @@ impl<'a> ExceptionHandlerIterator<'a> {
                 }
                 ExceptionDeliveryMethod::JobChannel => {
                     let job = self.next_job.take().expect("JobChannel without job");
-                    let delivery =
-                        self.thread.handle_exception(job.exceptionate(), &self.exception);
+                    // SAFETY: Forwarded from `next`'s `# Safety` contract.
+                    let delivery = unsafe {
+                        self.thread.handle_exception(job.exceptionate(), &self.exception)
+                    };
                     self.next_method = ExceptionDeliveryMethod::JobDebugChannel;
                     self.next_job = job.parent().cloned();
                     delivery

@@ -271,7 +271,12 @@ normal-mode walk.
 Exceptions and thread suspensions are treated separately.
 In other words, a thread can be both in an exception and be suspended.
 This can happen if the thread is suspended while waiting for a response
-from an exception handler. The thread stays paused until it is resumed
+from an exception handler, or if a thread has a pending suspend when it
+starts and enters `ZX_EXCP_THREAD_STARTING` (or takes an exception before
+observing a pending suspend).
+In that state, `ZX_THREAD_SUSPENDED` is asserted while `ZX_INFO_THREAD`
+continues to report `ZX_THREAD_STATE_BLOCKED_EXCEPTION` until exception
+handling finishes. The thread stays paused until it is resumed
 for both the exception and the suspension:
 
 ```cpp

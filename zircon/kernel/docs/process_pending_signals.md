@@ -44,10 +44,12 @@ PPS has the following properties:
 * PPS loops until it loads the thread's signal word, the `signals` field of
   `Thread`, and finds it zero. PPS enables interrupts only inside that loop, so
   the final load happens with interrupts disabled.
-* PPS and its helpers are the only code that acts on signals and clears them.
-  The one exception is `ThreadPtr::resume()`, which cancels a pending suspend.
-  Other kernel code that reads the signal word does so, in most cases, to
-  decide whether to unwind toward PPS.
+* PPS and its helpers in [`thread/signals.rs`][thread-signals-rs] are the only
+  code that acts on signals and clears them, except for `ThreadPtr::resume()`,
+  which cancels a pending suspend. `ExceptionDispatcher::wait_for_handle_close()`
+  calls `current_suspend_if_pending()` to process `THREAD_SIGNAL_SUSPEND` while
+  blocked on an exception handle; other kernel code that reads the signal word
+  does so, in most cases, to decide whether to unwind toward PPS.
 * PPS can block for an unbounded time. It does not return if the thread exits,
   or if a restricted kick takes the thread out of restricted mode.
 * When PPS returns, interrupts are disabled. The caller must enter user mode
@@ -76,8 +78,11 @@ PPS, its helpers, and the signal raisers are in
   keeps the function's frame out of exception handlers whose frames stay live
   across nested interrupts.
 * `current_do_suspend()`, `current_do_sample_stack()`, and
-  `Thread::check_restartable_sequence()` are helpers. PPS is their only
-  caller.
+  `Thread::check_restartable_sequence()` are private helpers. PPS is the only
+  caller of the latter two. `current_do_suspend()` is called by PPS and, via
+  `current_suspend_if_pending()`, by
+  `ExceptionDispatcher::wait_for_handle_close()` in
+  [`exception_dispatcher.rs`][exception-dispatcher-rs].
 
 Other thread-signaling definitions are spread across the `thread` module:
 
@@ -189,7 +194,7 @@ When PPS returns, the following holds:
   since.
 * `suspended_general_regs` is null, and `user_state_saved` is false.
 * The register frame might have changed. For example, a debugger can write
-  registers while the thread is suspended or in a policy exception, the
+  registers while the thread is suspended or in a policy or user exception, the
   restartable sequence check can rewrite the instruction pointer, and
   exception delivery can redirect a thread from restricted mode to normal
   mode. The caller must load the user registers from the frame.
@@ -210,7 +215,8 @@ PPS does not return to its caller in the following cases:
 
 * The thread has `THREAD_SIGNAL_KILL` set. PPS calls `current_exit()`.
 * The thread is killed while it suspends or while it is suspended.
-  `current_do_suspend()` calls `current_exit()`.
+  `current_do_suspend()` returns `SuspendOutcome::Killed`, and PPS calls
+  `current_exit(0)`.
 * Delivery of a policy exception ends without resuming the thread.
   `dispatch_user_exception()` exits the thread.
 * A restricted kick takes the thread out of restricted mode. PPS enters normal
@@ -231,6 +237,10 @@ The signals and the code that raises them are:
 * `THREAD_SIGNAL_POLICY_EXCEPTION`: `signal_policy_exception()`, which acts on
   the current thread. Syscall code, exception delivery, and the lockup
   detector call it. See [Policy exception](#policy-exception).
+* `THREAD_SIGNAL_USER_EXCEPTION`: `signal_user_exception()`, called by
+  `zx_thread_raise_exception()` on the current thread so `ZX_EXCP_USER` is
+  delivered on syscall exit with general registers available. See
+  [User exception](#user-exception).
 * `THREAD_SIGNAL_POLICY_KILL`: `signal_policy_kill()`, called by the thread
   itself when it violates a job policy whose action is `ZX_POL_ACTION_KILL`.
 * `THREAD_SIGNAL_RESTRICTED_KICK`: `ThreadPtr::restricted_kick()`, called from
@@ -246,8 +256,9 @@ Outside kernel unit tests, two rules govern how bits are cleared:
 * `THREAD_SIGNAL_KILL` is never cleared.
 * `THREAD_SIGNAL_SUSPEND` is the only bit that another thread clears.
   `ThreadPtr::resume()` clears it to cancel a suspend that has not taken
-  effect. Every other clear happens on the thread itself, inside PPS or its
-  helpers.
+  effect. Every other clear happens on the thread itself, inside
+  [`thread/signals.rs`][thread-signals-rs] (either via PPS or via
+  `current_suspend_if_pending()` during exception waits).
 
 ## Processing loop
 
@@ -262,9 +273,10 @@ process_pending_signals(source, gregs):
   // The rest is process_pending_signals_slow().
   while ((snapshot = load(signals)) != 0):
     if (snapshot & KILL):              exit the thread
-    if (snapshot & POLICY_EXCEPTION):  clear the bit; dispatch the exception
+    if (snapshot & (POLICY_EXCEPTION | USER_EXCEPTION)):
+                                       clear the bit; dispatch the exception; continue
     if (snapshot & POLICY_KILL):       clear the bit; kill the process
-    if (snapshot & SUSPEND):           suspend until resumed
+    if (snapshot & SUSPEND):           suspend until resumed (or exit if killed)
     if (snapshot & RESTRICTED_KICK):   clear the bit; record the kick
     if (snapshot & CHECK_RSEQ):        clear the bit; check the sequence
     if (snapshot & SAMPLE_STACK):      first time: sample; later: clear the bit
@@ -287,16 +299,20 @@ The loop follows these rules:
   pointless.
 * **Stale snapshots are tolerated.** A signal raised after the load waits for
   the next iteration. The one exception is kill, which `current_do_suspend()`
-  tests again. A signal cleared after the load still reaches its handler.
-  Only `THREAD_SIGNAL_SUSPEND` can be in that state, because it is the only
-  bit that another thread clears. `current_do_suspend()` tests the bit again
-  under the thread's lock before it blocks.
+  tests again. The policy/user exception handler also restarts the loop
+  (`continue`) after delivery, so any `THREAD_SIGNAL_SUSPEND` already processed
+  during the exception wait (or any newly raised `THREAD_SIGNAL_KILL`) is
+  observed from a fresh load. A signal cleared after the load still reaches its
+  handler. Only `THREAD_SIGNAL_SUSPEND` can be in that state, because it is the
+  only bit that another thread clears. `current_do_suspend()` tests the bit
+  again under the thread's lock before it blocks.
 * **Interrupts are disabled between handlers.** A handler that enables
   interrupts disables them again before the next handler runs.
 * **Exit only on zero.** The loop ends only when a load returns zero.
-* **Some handlers require a user thread.** The policy exception, policy kill,
-  and restartable sequence handlers assert that the thread has a
-  `ThreadDispatcher`. The other handlers accept a thread without one.
+* **Some handlers require a user thread.** The policy exception, user
+  exception, policy kill, and restartable sequence handlers assert that the
+  thread has a `ThreadDispatcher`. The other handlers accept a thread without
+  one.
 
 The following table summarizes what each handler can do:
 
@@ -304,6 +320,7 @@ The following table summarizes what each handler can do:
 | -------------------- | ------------------ | --------- | ------------------- |
 | Kill                 | Yes                | Yes       | Never               |
 | Policy exception     | Yes                | Yes       | Unless it exits     |
+| User exception       | Yes                | Yes       | Always              |
 | Policy kill          | Yes                | Yes       | Always              |
 | Suspend              | Yes                | Yes       | Unless killed       |
 | Restricted kick      | No                 | No        | Always              |
@@ -400,9 +417,11 @@ This invariant places the following requirements on the code:
 
 ### Each iteration consumes its snapshot
 
-By the end of an iteration, the thread has exited or every bit in the snapshot
-has been cleared. The loop therefore runs again only if a signal was raised
-during the iteration. Two requirements follow:
+By the end of an iteration, the thread has exited, jumped back to the top of
+the loop after clearing a policy or user exception bit, or cleared every bit in
+the snapshot. In the policy/user exception case, any remaining bits from the
+previous snapshot are re-loaded on the next iteration. Otherwise, the loop runs
+again only if a signal was raised during the iteration. Two requirements follow:
 
 * PPS must handle every signal bit that can be set. A bit that no handler
   clears keeps the loop running forever with interrupts disabled.
@@ -441,8 +460,10 @@ set. Three facts ensure this:
 * The bit is never cleared, so the loop cannot end while the bit is set.
 * PPS tests kill first in every iteration.
 * `current_do_suspend()` tests kill under the thread's lock before it blocks
-  and again when it wakes. `ThreadPtr::kill()` unblocks a suspended thread so
-  that the second test runs.
+  and again when it wakes, returning `SuspendOutcome::Killed` so PPS exits
+  immediately without running later handlers (and
+  `ExceptionDispatcher::wait_for_handle_close()` unwinds to exit).
+  `ThreadPtr::kill()` unblocks a suspended thread so that the second test runs.
 
 ### A stopped thread exposes its registers
 
@@ -561,6 +582,13 @@ PPS handles the signal in the following steps:
    `ZX_EXCP_POLICY_ERROR` exception. Delivery can wait for a handler's
    response.
 4. PPS disables interrupts, takes the thread's lock, and removes the pointer.
+5. PPS jumps back to the top of the loop (`continue`) so pending signals are
+   re-loaded after exception delivery (which may have already processed
+   `THREAD_SIGNAL_SUSPEND` or received `THREAD_SIGNAL_KILL`).
+
+When both `THREAD_SIGNAL_POLICY_EXCEPTION` and `THREAD_SIGNAL_USER_EXCEPTION`
+are set in the same snapshot, the policy exception runs first and the
+`continue` leaves the user exception for the next iteration.
 
 Step 3 does not return if delivery ends without resuming the thread. The
 thread might be killed while it waits, a handler might ask for the thread to
@@ -583,6 +611,32 @@ own, so the redirect depends on step 2. The redirect also switches the thread
 to its normal-mode address space and marks the thread as being in normal
 mode. [Leaving restricted mode waits for the loop][restricted-exit-waits]
 describes how PPS accounts for this change.
+
+### User exception
+
+`signal_user_exception()` raises `THREAD_SIGNAL_USER_EXCEPTION` on the current
+thread when `zx_thread_raise_exception()` records a synthetic `ZX_EXCP_USER`
+exception on `ThreadDispatcher`. Deferring delivery to PPS ensures that the
+thread's general-purpose registers are available in `gregs` while stopped in
+the exception (and if the thread is suspended while in the exception).
+
+PPS handles `THREAD_SIGNAL_USER_EXCEPTION` in the same branch as
+`THREAD_SIGNAL_POLICY_EXCEPTION`:
+
+1. PPS clears the bit.
+2. PPS takes the thread's lock and installs the `suspended_general_regs`
+   pointer.
+3. PPS enables interrupts, enters a scoped `DeferredDeleteGuard`, and calls
+   `ThreadDispatcher::dispatch_user_exception_on_job_debugger()`, which sends
+   `ZX_EXCP_USER` to attached job debuggers.
+4. PPS disables interrupts, takes the thread's lock, and removes the pointer.
+5. PPS jumps back to the top of the loop (`continue`) to reload the signal
+   word.
+
+Unlike `dispatch_user_policy_exception()`, delivery of `ZX_EXCP_USER` always
+returns to PPS. If the thread was killed while waiting on a job debugger, step
+5 reloads the signal word and the next iteration handles `THREAD_SIGNAL_KILL`
+first.
 
 ### Policy kill
 
@@ -618,9 +672,14 @@ in the following steps:
    and saves the user state. PPS checks with a debug assertion that this call
    performed the save. State that was already saved likely indicates a
    mismatched save and restore elsewhere.
-2. PPS enables interrupts and calls `current_do_suspend()`.
-3. PPS disables interrupts, takes the thread's lock, restores the user state
-   if step 1 saved it, and removes the pointer.
+2. PPS enables interrupts, enters a scoped `DeferredDeleteGuard`, and calls
+   `current_do_suspend()`.
+3. After the `DeferredDeleteGuard` drops, if `current_do_suspend()` returned
+   `SuspendOutcome::Killed`, PPS calls `current_exit(0)` directly while
+   interrupts are still enabled and the register state remains exposed.
+4. Otherwise (`SuspendOutcome::Resumed`), PPS disables interrupts, takes the
+   thread's lock, restores the user state if step 1 saved it, and removes the
+   pointer.
 
 `current_do_suspend()` starts by calling `ThreadDispatcher::suspending()` if
 the thread has a `ThreadDispatcher`, then repeats the following steps in a
@@ -630,19 +689,43 @@ loop:
    deletion (for example by `suspending()`) before the thread can block
    indefinitely.
 2. It takes the thread's lock and loads the signal word. If kill is pending,
-   it releases the lock and exits the thread.
+   it releases the lock and returns `SuspendOutcome::Killed`.
 3. If the suspend bit is still set, it sets the thread's scheduler state to
    suspended, clears the bit, and reschedules. The thread blocks at this step
    until `ThreadPtr::resume()` or `ThreadPtr::kill()` unblocks it. If kill is
    pending when the thread wakes, `current_do_suspend()` releases the lock and
-   exits the thread.
+   returns `SuspendOutcome::Killed`.
 4. It releases the lock.
-5. If the thread has no `ThreadDispatcher`, the loop ends. Otherwise, it calls
+5. If the thread has no `ThreadDispatcher`, it returns
+   `SuspendOutcome::Resumed`. Otherwise, it calls
    `ThreadDispatcher::try_resuming()`. That call returns `true` if the thread
    transitioned to `Lifecycle::Running` or is already `Lifecycle::Dying`,
-   ending the loop. If a new suspend token is active (`suspend_count > 0`), it
-   keeps `Lifecycle::Suspended` and returns `false`, and `current_do_suspend()`
+   causing `current_do_suspend()` to return `SuspendOutcome::Resumed`. If a new
+   suspend token is active (`suspend_count > 0`), it keeps
+   `Lifecycle::Suspended` and returns `false`, and `current_do_suspend()`
    repeats the loop.
+
+Returning `SuspendOutcome::Killed` rather than calling `current_exit()` inside
+`current_do_suspend()` lets callers with live stack state unwind cleanly.
+
+`current_do_suspend()` has one other caller, via `current_suspend_if_pending()`:
+`ExceptionDispatcher::wait_for_handle_close()` in
+[`exception_dispatcher.rs`][exception-dispatcher-rs]. While a thread is blocked
+waiting for an exception handler to close an exception handle (for any
+exception other than `ZX_EXCP_THREAD_EXITING`, which masks
+`THREAD_SIGNAL_SUSPEND` so a dying thread never suspends), a suspend request
+interrupts `response_event.wait_mask()` with `Status::INTERRUPTED_RETRY`. The
+thread cannot unwind to PPS while the exception handle is open in userspace
+(policy and user exceptions are already running inside PPS, and process/thread
+starting exceptions run before the first PPS call), nor can it safely defer
+suspending until after `with_exception_context()` drops without flickering
+`ZX_THREAD_SUSPENDED` or exposing unsaved registers. Instead,
+`wait_for_handle_close()` calls `current_suspend_if_pending()`, which tests
+`THREAD_SIGNAL_SUSPEND` and delegates to `current_do_suspend()` while
+`with_exception_context()` keeps user registers exposed. If
+`SuspendOutcome::Killed` is returned, `wait_for_handle_close()` returns
+`ExceptionResponse::ThreadKilled` so exception delivery unwinds and drops its
+references before exiting the thread.
 
 `current_do_suspend()` clears the suspend bit before the thread blocks, so a
 suspend request that arrives later sets the bit again. Two sequences deserve a
@@ -652,19 +735,21 @@ note:
   `try_resuming()` runs. `try_resuming()` sees `suspend_count > 0`, keeps
   `Lifecycle::Suspended`, and returns `false`. `current_do_suspend()` stays in
   its loop with user state still saved and `suspended_general_regs` still
-  installed, and suspends again (or exits if killed), avoiding a transient
-  return to `Lifecycle::Running` or to PPS's outer loop.
+  installed, and suspends again (or returns `SuspendOutcome::Killed`), avoiding
+  a transient return to `Lifecycle::Running` or to the caller.
 * `ThreadPtr::resume()` clears the bit after PPS takes its snapshot (or after
   a new suspend token is opened and closed before `current_do_suspend()`
-  re-checks). PPS still runs all three of its steps; `current_do_suspend()`
-  calls `suspending()` and `try_resuming()` without blocking.
+  re-checks). PPS still runs its register-exposure steps;
+  `current_do_suspend()` calls `suspending()` and `try_resuming()` without
+  blocking.
 
 A thread without a `ThreadDispatcher` has no user registers to expose. For such
-a thread, PPS only enables interrupts, calls `current_do_suspend()`, and
-disables interrupts. Because `current_do_suspend()` does not call
-`try_resuming()` and breaks out of its loop after step 4, a suspend request
-that arrives while the thread is waking returns to PPS's outer loop and
-suspends on the next iteration.
+a thread, PPS only enables interrupts, calls `current_do_suspend()`, exits if
+`SuspendOutcome::Killed` is returned, and otherwise disables interrupts.
+Because `current_do_suspend()` does not call `try_resuming()` and returns
+`SuspendOutcome::Resumed` after step 4, a suspend request that arrives while
+the thread is waking returns to PPS's outer loop and suspends on the next
+iteration.
 
 ### Restricted kick
 
@@ -771,12 +856,13 @@ shows which code provides the registers when PPS stops the thread:
 | ---------------- | ------------------------ | --------------- |
 | Suspend          | PPS installs and removes | PPS             |
 | Policy exception | PPS installs and removes | Exception scope |
+| User exception   | PPS installs and removes | Exception scope |
 
 The exception scope is `with_exception_context()`. Exception delivery runs
 inside it. It saves the user state on entry and restores that state on exit,
-unless the state was already saved. A policy exception carries no register
-frame in its exception context, which is why PPS installs the general
-registers itself. See https://fxbug.dev/42105394.
+unless the state was already saved. Policy and user exceptions carry no
+register frame in their exception context, which is why PPS installs the
+general registers itself. See https://fxbug.dev/42105394.
 
 The pointer is also installed on every path from PPS to `current_exit()` for a
 thread that has a `ThreadDispatcher`. The kill handler installs it, and the
@@ -799,7 +885,16 @@ order:
    user state, and `suspended_general_regs` remain intact.
 5. PPS restores the user state and removes the pointer.
 
-A thread that is killed exits at step 3, so steps 4 and 5 do not run for it.
+On the PPS path, a thread that is killed exits directly after step 3 (once the
+`DeferredDeleteGuard` drops), so steps 4 and 5 do not run for it.
+
+When `ExceptionDispatcher::wait_for_handle_close()` calls
+`current_suspend_if_pending()`, the enclosing `with_exception_context()` (and,
+for policy and user exceptions, PPS's `set_suspended_general_regs()`) provides
+steps 1 and 5. If the exception handle closes while the thread is suspended,
+`with_exception_context()` remains live until `current_do_suspend()` returns,
+so `ZX_THREAD_SUSPENDED` stays asserted and registers remain accessible across
+exception exit.
 
 Steps 2 and 4 take the dispatcher's lock, and the debugger entry points hold
 the same lock while they access the registers. A debugger access therefore
@@ -900,6 +995,7 @@ small.
 [thread-h]: /zircon/kernel/include/kernel/thread.h
 [thread-ffi-cc]: /zircon/kernel/kernel/thread_ffi.cc
 [thread-dispatcher-cc]: /zircon/kernel/object/thread_dispatcher.cc
+[exception-dispatcher-rs]: /zircon/kernel/object/exception_dispatcher.rs
 [syscalls-rs]: /zircon/kernel/lib/syscalls/syscalls.rs
 [restricted-rs]: /zircon/kernel/kernel/restricted.rs
 [lockup-detector]: /zircon/kernel/lib/lockup_detector/README.md

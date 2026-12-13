@@ -1423,8 +1423,24 @@ impl ThreadDispatcher {
         let fields = guard.fields();
         let blocked_reason =
             Blocked(self.state().blocked_reason.load(core::sync::atomic::Ordering::Acquire));
-        info.state = Self::thread_lifecycle_to_state(fields.state.lifecycle(), blocked_reason);
-        info.wait_exception_channel_type = *fields.exceptionate_type;
+        let lifecycle = fields.state.lifecycle();
+        // While suspended inside `wait_for_handle_close()`, `fields.exception` remains populated
+        // until the thread resumes and exits the wait, while `on_zero_handles()` signals
+        // `response_event` as soon as the handler closes the exception. Preserve
+        // `ZX_THREAD_STATE_BLOCKED_EXCEPTION` (and `wait_exception_channel_type`) only while the
+        // exception is still active; once closed, report `ZX_THREAD_STATE_SUSPENDED` immediately.
+        if lifecycle == Lifecycle::Suspended {
+            if fields.exception.as_ref().is_some_and(|e| !e.is_response_event_signaled()) {
+                info.state = zx_types::ZX_THREAD_STATE_BLOCKED_EXCEPTION;
+                info.wait_exception_channel_type = *fields.exceptionate_type;
+            } else {
+                info.state = zx_types::ZX_THREAD_STATE_SUSPENDED;
+                info.wait_exception_channel_type = zx_types::ZX_EXCEPTION_CHANNEL_TYPE_NONE;
+            }
+        } else {
+            info.state = Self::thread_lifecycle_to_state(lifecycle, blocked_reason);
+            info.wait_exception_channel_type = *fields.exceptionate_type;
+        }
         // If we've exited then return with the lifecycle and exception type, and keep the
         // cpu_affinity_mask at 0.
         // SAFETY: `guard` holds `self`'s state lock.
@@ -1672,7 +1688,14 @@ impl ThreadDispatcher {
         ltrace_entry_obj!(self);
 
         ksync::lock!(let guard = self.state().lock_lock());
-        if let Some(exception) = guard.fields().exception.as_ref() {
+        // While suspended inside `wait_for_handle_close()`, `fields.exception` remains populated
+        // until the thread resumes, even after the handler closes the exception handle
+        // (`on_zero_handles()` signals `response_event`). Treat a signaled exception as closed so
+        // `ZX_INFO_THREAD_EXCEPTION_REPORT` returns `BAD_STATE` consistently with
+        // `get_info_for_userspace()`.
+        if let Some(exception) = guard.fields().exception.as_ref()
+            && !exception.is_response_event_signaled()
+        {
             // We always leave exception handling before the report gets wiped
             // so this must succeed.
             let report = exception.fill_report();
@@ -1685,10 +1708,19 @@ impl ThreadDispatcher {
 
     /// Sends an exception over the exception channel and blocks for a response.
     ///
+    /// # Safety
+    ///
+    /// * `self` must be the currently executing user thread (`self.is_current()`), running inside
+    ///   [`with_exception_context`] with user register state saved.
+    /// * Interrupts must be enabled, blocking permitted, and no dispatcher lock, thread lock,
+    ///   spinlock, or active `ChainLockTransaction` held.
+    /// * No lock conflicting with queued deferred object destructors is held, and no Rust
+    ///   reference (`&` or `&mut`) aliases any active `DeferredDeleteScope` on the calling thread.
+    ///
     /// # Panics
     ///
     /// Panics if `self` is not the currently executing user thread.
-    pub(super) fn handle_exception(
+    pub(super) unsafe fn handle_exception(
         &self,
         exceptionate: &Exceptionate,
         exception: &RefPtr<ExceptionDispatcher>,
@@ -1730,7 +1762,8 @@ impl ThreadDispatcher {
 
         ltracef!("blocking on exception response\n");
 
-        let mut response = exception.wait_for_handle_close();
+        // SAFETY: Forwarded from this function's `# Safety` contract.
+        let mut response = unsafe { exception.wait_for_handle_close() };
 
         ltracef!("received exception response {:?}\n", response);
 
@@ -1764,7 +1797,8 @@ impl ThreadDispatcher {
     ///
     /// # Safety
     ///
-    /// * `self` must be the currently executing user thread (`self.is_current()`).
+    /// * `self` must be the currently executing user thread (`self.is_current()`), with interrupts
+    ///   enabled and blocking permitted.
     /// * `self`'s dispatcher lock (`state().lock`) must not be held (`TA_EXCL(get_lock())`), nor
     ///   any thread lock, spinlock, or active `ChainLockTransaction`.
     /// * `arch_context` must describe the current thread, and if `arch_context.frame` is non-null,
@@ -1842,7 +1876,7 @@ impl ThreadDispatcher {
     /// Schedules delivery of a `ZX_EXCP_USER` exception to job debuggers on syscall exit.
     ///
     /// Delivery is deferred to `process_pending_signals_slow()` so that general-purpose registers
-    /// are available while blocked in the exception.
+    /// are available both while blocked in the exception and across any trailing suspension.
     ///
     /// # Errors
     ///
@@ -2786,24 +2820,67 @@ mod tests {
         let fetched_report = unwrap_ok!(thread.get_exception_report(), "exception report fetched");
         expect_eq!(fetched_report.header.type_, zx_types::ZX_EXCP_GENERAL);
 
+        // Transitioning to Suspended while in an active exception asserts ZX_THREAD_SUSPENDED
+        // while keeping ZX_INFO_THREAD as ZX_THREAD_STATE_BLOCKED_EXCEPTION until the exception
+        // handler closes the handle (`on_zero_handles()` signals `response_event`).
+        {
+            ksync::lock!(let mut guard = thread.state().lock_lock());
+            // SAFETY: `guard` holds `thread`'s state lock.
+            unsafe {
+                thread.set_state_locked(guard.as_mut().token_mut(), Lifecycle::Suspended);
+            }
+        }
+        let info_susp_excp = thread.get_info_for_userspace();
+        expect_eq!(info_susp_excp.state, zx_types::ZX_THREAD_STATE_BLOCKED_EXCEPTION);
+        expect_eq!(
+            info_susp_excp.wait_exception_channel_type,
+            zx_types::ZX_EXCEPTION_CHANNEL_TYPE_DEBUGGER
+        );
+        let susp_report = unwrap_ok!(thread.get_exception_report(), "report readable while active");
+        expect_eq!(susp_report.header.type_, zx_types::ZX_EXCP_GENERAL);
+
+        // Once the exception handle closes while still suspended, ZX_INFO_THREAD immediately
+        // reports ZX_THREAD_STATE_SUSPENDED and get_exception_report() fails with BAD_STATE even
+        // before clear_exception_locked() runs.
+        exception.on_zero_handles();
+        let info_susp_closed = thread.get_info_for_userspace();
+        expect_eq!(info_susp_closed.state, zx_types::ZX_THREAD_STATE_SUSPENDED);
+        expect_eq!(
+            info_susp_closed.wait_exception_channel_type,
+            zx_types::ZX_EXCEPTION_CHANNEL_TYPE_NONE
+        );
+        expect_true!(matches!(thread.get_exception_report(), Err(Status::BAD_STATE)));
+        exception.discard_handle_close();
+
         {
             ksync::lock!(let mut guard = thread.state().lock_lock());
             let token = guard.as_mut().token_mut();
 
-            // clear_exception_locked returns false when thread is not dying/dead.
+            // clear_exception_locked returns false when thread is not dying/dead, and leaves
+            // Lifecycle::Suspended intact.
             // SAFETY: `token` was obtained by locking `thread`'s state lock.
             unsafe {
                 expect_eq!(thread.clear_exception_locked(token), false);
                 expect_eq!(thread.in_exception_locked(token), false);
+                expect_eq!(thread.lifecycle_locked(token), Lifecycle::Suspended);
                 expect_true!(thread.state().exception.get(token).is_none());
             }
         }
 
         let info_cleared = thread.get_info_for_userspace();
+        expect_eq!(info_cleared.state, zx_types::ZX_THREAD_STATE_SUSPENDED);
         expect_eq!(
             info_cleared.wait_exception_channel_type,
             zx_types::ZX_EXCEPTION_CHANNEL_TYPE_NONE
         );
+
+        {
+            ksync::lock!(let mut guard = thread.state().lock_lock());
+            // SAFETY: `guard` holds `thread`'s state lock.
+            unsafe {
+                thread.set_state_locked(guard.as_mut().token_mut(), Lifecycle::Running);
+            }
+        }
 
         {
             ksync::lock!(let mut guard = thread.state().lock_lock());

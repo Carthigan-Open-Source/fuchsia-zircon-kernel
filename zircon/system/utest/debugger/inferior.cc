@@ -205,12 +205,15 @@ int test_suspend_on_start() {
   }
   ZX_ASSERT((observed & ZX_THREAD_SUSPENDED) != 0);
 
-  // Verify that the thread is suspended.
+  // Verify that the thread is suspended. When the parent debugger is still handling
+  // `ZX_EXCP_THREAD_STARTING`, `ZX_THREAD_SUSPENDED` is asserted while `ZX_INFO_THREAD` continues
+  // to report `ZX_THREAD_STATE_BLOCKED_EXCEPTION`.
   zx_info_thread thread_info;
   status = zx_object_get_info(thread_handle, ZX_INFO_THREAD, &thread_info, sizeof(thread_info),
                               nullptr, nullptr);
   ZX_ASSERT(status == ZX_OK);
-  ZX_ASSERT(thread_info.state == ZX_THREAD_STATE_SUSPENDED);
+  ZX_ASSERT(thread_info.state == ZX_THREAD_STATE_SUSPENDED ||
+            thread_info.state == ZX_THREAD_STATE_BLOCKED_EXCEPTION);
 
   printf("Obtaining general regs.\n");
 

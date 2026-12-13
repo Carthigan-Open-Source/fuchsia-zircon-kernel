@@ -852,33 +852,41 @@ TEST(Threads, SuspendMultiple) {
 
   advance_over_breakpoint(test_thread.thread().get());
 
-  // Suspend twice (on top of the existing exception). Don't use the synchronous suspend since
-  // suspends don't escape out of exception handling, unlike blocking
-  // syscalls where suspend will escape out of them.
+  // Suspend twice (on top of the existing exception). Suspends don't escape out of exception
+  // handling (so `info.state` stays `ZX_THREAD_STATE_BLOCKED_EXCEPTION`), while
+  // `ZX_THREAD_SUSPENDED` is asserted.
   zx::suspend_token suspend_token1, suspend_token2;
   ASSERT_OK(test_thread.thread().suspend(&suspend_token1));
   ASSERT_OK(test_thread.thread().suspend(&suspend_token2));
 
-  // Resume one token, it should remain blocked.
-  suspend_token1.reset();
+  zx_signals_t observed = 0u;
+  ASSERT_OK(test_thread.thread().wait_one(ZX_THREAD_SUSPENDED, zx::time::infinite(), &observed));
+  ASSERT_TRUE(observed & ZX_THREAD_SUSPENDED);
   ASSERT_TRUE(get_thread_info(test_thread.thread().get(), &info));
-  // Note: If this check is flaky, it's failing. It should not transition out of the blocked
-  // state, but if it does so, it will do so asynchronously which might cause
-  // nondeterministic failures.
   ASSERT_EQ(info.state, ZX_THREAD_STATE_BLOCKED_EXCEPTION);
 
-  // Resume the exception. It should be SUSPENDED now that the exception is complete (one could
-  // argue that it could still be BLOCKED also, but it's not in the current implementation).
-  // The transition to SUSPENDED happens asynchronously unlike some of the exception states.
+  // Resume one token, it should remain both suspended and blocked in the exception.
+  suspend_token1.reset();
+  ASSERT_OK(
+      test_thread.thread().wait_one(ZX_THREAD_SUSPENDED, zx::time::infinite_past(), &observed));
+  ASSERT_TRUE(observed & ZX_THREAD_SUSPENDED);
+  ASSERT_TRUE(get_thread_info(test_thread.thread().get(), &info));
+  ASSERT_EQ(info.state, ZX_THREAD_STATE_BLOCKED_EXCEPTION);
+
+  // Resume the exception. `ZX_THREAD_SUSPENDED` stays asserted across the transition, and
+  // `info.state` transitions immediately from `ZX_THREAD_STATE_BLOCKED_EXCEPTION` to
+  // `ZX_THREAD_STATE_SUSPENDED`.
   uint32_t state = ZX_EXCEPTION_STATE_HANDLED;
   ASSERT_EQ(zx_object_set_property(exception, ZX_PROP_EXCEPTION_STATE, &state, sizeof(state)),
             ZX_OK);
   ASSERT_EQ(zx_handle_close(exception), ZX_OK);
-  zx_signals_t observed = 0u;
-  ASSERT_OK(test_thread.thread().wait_one(ZX_THREAD_SUSPENDED, zx::time::infinite(), &observed));
+  ASSERT_OK(
+      test_thread.thread().wait_one(ZX_THREAD_SUSPENDED, zx::time::infinite_past(), &observed));
+  ASSERT_TRUE(observed & ZX_THREAD_SUSPENDED);
 
   ASSERT_TRUE(get_thread_info(test_thread.thread().get(), &info));
   ASSERT_EQ(info.state, ZX_THREAD_STATE_SUSPENDED);
+  ASSERT_EQ(info.wait_exception_channel_type, ZX_EXCEPTION_CHANNEL_TYPE_NONE);
 
   // 2nd resume, should be running and then exit.
   suspend_token2.reset();
@@ -3302,6 +3310,187 @@ TEST(Threads, BackToBackSuspendReadState) {
       }
     });
   }
+}
+
+// Closes `exception` while `suspend_token` is held and verifies that `ZX_THREAD_RUNNING` never
+// flickers, `ZX_INFO_THREAD` transitions immediately to `ZX_THREAD_STATE_SUSPENDED`, general
+// registers stay readable, and closing `suspend_token` transitions the thread to
+// `ZX_THREAD_RUNNING`.
+void VerifySuspendLatchedAcrossExceptionClose(const zx::thread& thread, zx::exception exception,
+                                              zx::suspend_token suspend_token) {
+  zx::port port;
+  ASSERT_OK(zx::port::create(0, &port));
+  ASSERT_OK(thread.wait_async(port, 1u, ZX_THREAD_RUNNING, 0));
+
+  zx_thread_state_general_regs_t regs_before{};
+  ASSERT_OK(thread.read_state(ZX_THREAD_STATE_GENERAL_REGS, &regs_before, sizeof(regs_before)));
+
+  exception.reset();
+
+  zx_info_thread_t info{};
+  ASSERT_TRUE(get_thread_info(thread.get(), &info));
+  ASSERT_EQ(info.state, ZX_THREAD_STATE_SUSPENDED);
+  ASSERT_EQ(info.wait_exception_channel_type, ZX_EXCEPTION_CHANNEL_TYPE_NONE);
+
+  zx_exception_report_t report{};
+  EXPECT_EQ(
+      thread.get_info(ZX_INFO_THREAD_EXCEPTION_REPORT, &report, sizeof(report), nullptr, nullptr),
+      ZX_ERR_BAD_STATE);
+
+  zx_thread_state_general_regs_t regs_now{};
+  ASSERT_OK(thread.read_state(ZX_THREAD_STATE_GENERAL_REGS, &regs_now, sizeof(regs_now)));
+  ASSERT_BYTES_EQ(&regs_before, &regs_now, sizeof(regs_before));
+
+  zx_port_packet_t packet{};
+  EXPECT_EQ(port.wait(zx::time::infinite_past(), &packet), ZX_ERR_TIMED_OUT);
+
+  suspend_token.reset();
+  ASSERT_OK(port.wait(zx::time::infinite(), &packet));
+  ASSERT_TRUE(packet.signal.observed & ZX_THREAD_RUNNING);
+}
+
+// Verifies that suspending a thread blocked in an exception asserts `ZX_THREAD_SUSPENDED` (while
+// preserving `ZX_THREAD_STATE_BLOCKED_EXCEPTION` in `ZX_INFO_THREAD`), clears
+// `ZX_THREAD_SUSPENDED` back to `ZX_THREAD_RUNNING` if all suspend tokens close while still in the
+// exception, and keeps `ZX_THREAD_SUSPENDED` latched and registers readable when the exception
+// closes while a suspend token is held.
+TEST(Threads, SuspendInExceptionSignalsAndLatching) {
+  zx::event event;
+  ASSERT_OK(zx::event::create(0, &event));
+
+  TestThread test_thread;
+  ASSERT_NO_FATAL_FAILURE(test_thread.Init("SuspendInException"));
+  ASSERT_NO_FATAL_FAILURE(test_thread.Start(threads_test_wait_break_fn, event.get()));
+
+  zx::channel exception_channel;
+  ASSERT_OK(zx::process::self()->create_exception_channel(ZX_EXCEPTION_CHANNEL_DEBUGGER,
+                                                          &exception_channel));
+  ASSERT_OK(event.signal(0, ZX_USER_SIGNAL_0));
+
+  zx::exception exception;
+  ASSERT_NO_FATAL_FAILURE(wait_thread_excp_type(test_thread.thread().get(), exception_channel.get(),
+                                                ZX_EXCP_SW_BREAKPOINT, ZX_EXCP_THREAD_STARTING,
+                                                exception.reset_and_get_address()));
+  wait_thread_blocked(test_thread.thread().get(), ZX_THREAD_STATE_BLOCKED_EXCEPTION);
+
+  // Before suspending, `ZX_THREAD_RUNNING` is asserted and `ZX_THREAD_SUSPENDED` is not.
+  zx_signals_t observed = 0;
+  ASSERT_OK(test_thread.thread().wait_one(ZX_THREAD_RUNNING, zx::time::infinite_past(), &observed));
+  ASSERT_EQ(observed & (ZX_THREAD_RUNNING | ZX_THREAD_SUSPENDED), ZX_THREAD_RUNNING);
+
+  // Suspending asserts `ZX_THREAD_SUSPENDED` while preserving `BLOCKED_EXCEPTION`.
+  zx::suspend_token suspend_token;
+  ASSERT_OK(test_thread.thread().suspend(&suspend_token));
+  ASSERT_OK(test_thread.thread().wait_one(ZX_THREAD_SUSPENDED, zx::time::infinite(), &observed));
+  ASSERT_EQ(observed & (ZX_THREAD_RUNNING | ZX_THREAD_SUSPENDED), ZX_THREAD_SUSPENDED);
+
+  zx_info_thread_t info{};
+  ASSERT_TRUE(get_thread_info(test_thread.thread().get(), &info));
+  ASSERT_EQ(info.state, ZX_THREAD_STATE_BLOCKED_EXCEPTION);
+  ASSERT_EQ(info.wait_exception_channel_type, ZX_EXCEPTION_CHANNEL_TYPE_DEBUGGER);
+
+  // Closing the suspend token while still in the exception clears `ZX_THREAD_SUSPENDED` back to
+  // `ZX_THREAD_RUNNING` without leaving the exception.
+  suspend_token.reset();
+  ASSERT_OK(test_thread.thread().wait_one(ZX_THREAD_RUNNING, zx::time::infinite(), &observed));
+  ASSERT_EQ(observed & (ZX_THREAD_RUNNING | ZX_THREAD_SUSPENDED), ZX_THREAD_RUNNING);
+  ASSERT_TRUE(get_thread_info(test_thread.thread().get(), &info));
+  ASSERT_EQ(info.state, ZX_THREAD_STATE_BLOCKED_EXCEPTION);
+
+  // Re-suspend and close the exception while holding the token.
+  ASSERT_OK(test_thread.thread().suspend(&suspend_token));
+  ASSERT_OK(test_thread.thread().wait_one(ZX_THREAD_SUSPENDED, zx::time::infinite(), &observed));
+  ASSERT_EQ(observed & (ZX_THREAD_RUNNING | ZX_THREAD_SUSPENDED), ZX_THREAD_SUSPENDED);
+
+  advance_over_breakpoint(test_thread.thread().get());
+  uint32_t state = ZX_EXCEPTION_STATE_HANDLED;
+  ASSERT_OK(exception.set_property(ZX_PROP_EXCEPTION_STATE, &state, sizeof(state)));
+  ASSERT_NO_FATAL_FAILURE(VerifySuspendLatchedAcrossExceptionClose(
+      test_thread.thread(), std::move(exception), std::move(suspend_token)));
+
+  exception_channel.reset();
+  ASSERT_NO_FATAL_FAILURE(test_thread.Wait());
+}
+
+// Verifies that starting a pre-suspended thread with a debugger exception channel attached asserts
+// `ZX_THREAD_SUSPENDED` while in `ZX_EXCP_THREAD_STARTING` and stays latched across the exit from
+// `ZX_EXCP_THREAD_STARTING` into suspension.
+TEST(Threads, PreSuspendedThreadStartingException) {
+  zx::channel exception_channel;
+  ASSERT_OK(zx::process::self()->create_exception_channel(ZX_EXCEPTION_CHANNEL_DEBUGGER,
+                                                          &exception_channel));
+
+  zx::event event;
+  ASSERT_OK(zx::event::create(0, &event));
+
+  TestThread test_thread;
+  ASSERT_NO_FATAL_FAILURE(test_thread.Init("PreSuspStartExcp"));
+
+  zx::suspend_token suspend_token;
+  ASSERT_OK(test_thread.thread().suspend(&suspend_token));
+
+  ASSERT_NO_FATAL_FAILURE(test_thread.Start(threads_test_wait_fn, event.get()));
+
+  zx::exception exception;
+  ASSERT_NO_FATAL_FAILURE(wait_thread_excp_type(test_thread.thread().get(), exception_channel.get(),
+                                                ZX_EXCP_THREAD_STARTING, ZX_EXCP_THREAD_EXITING,
+                                                exception.reset_and_get_address()));
+  wait_thread_blocked(test_thread.thread().get(), ZX_THREAD_STATE_BLOCKED_EXCEPTION);
+
+  // `ZX_THREAD_SUSPENDED` must be asserted while blocked in `ZX_EXCP_THREAD_STARTING`.
+  zx_signals_t observed = 0;
+  ASSERT_OK(test_thread.thread().wait_one(ZX_THREAD_SUSPENDED, zx::time::infinite(), &observed));
+  ASSERT_EQ(observed & (ZX_THREAD_RUNNING | ZX_THREAD_SUSPENDED), ZX_THREAD_SUSPENDED);
+
+  ASSERT_NO_FATAL_FAILURE(VerifySuspendLatchedAcrossExceptionClose(
+      test_thread.thread(), std::move(exception), std::move(suspend_token)));
+
+  ASSERT_OK(event.signal(0, ZX_USER_SIGNAL_0));
+  ASSERT_OK(event.wait_one(ZX_USER_SIGNAL_1, zx::time::infinite(), nullptr));
+  exception_channel.reset();
+  ASSERT_NO_FATAL_FAILURE(test_thread.Wait());
+}
+
+// Verifies that killing a process whose thread is suspended inside exception handling terminates
+// the thread and process cleanly without closing the exception or suspend token.
+TEST(Threads, KillWhileSuspendedInException) {
+  zx::process process;
+  zx::thread thread;
+  zx::vmar vmar;
+  constexpr char kName[] = "kill-susp-excp";
+  ASSERT_OK(
+      zx::process::create(*zx::job::default_job(), kName, sizeof(kName) - 1, 0, &process, &vmar));
+  ASSERT_OK(zx::thread::create(process, kName, sizeof(kName) - 1, 0, &thread));
+
+  zx::channel exception_channel;
+  ASSERT_OK(process.create_exception_channel(ZX_EXCEPTION_CHANNEL_DEBUGGER, &exception_channel));
+
+  zx::channel control;
+  ASSERT_OK(start_mini_process_etc(process.get(), thread.get(), vmar.get(), ZX_HANDLE_INVALID,
+                                   /*wait_for_ack=*/false, control.reset_and_get_address()));
+  auto cleanup = fit::defer([&]() {
+    exception_channel.reset();
+    process.kill();
+    process.wait_one(ZX_PROCESS_TERMINATED, zx::time::infinite(), nullptr);
+  });
+
+  zx::exception exception;
+  ASSERT_NO_FATAL_FAILURE(wait_thread_excp_type(thread.get(), exception_channel.get(),
+                                                ZX_EXCP_THREAD_STARTING, ZX_EXCP_THREAD_EXITING,
+                                                exception.reset_and_get_address()));
+  wait_thread_blocked(thread.get(), ZX_THREAD_STATE_BLOCKED_EXCEPTION);
+
+  zx::suspend_token suspend_token;
+  ASSERT_OK(thread.suspend(&suspend_token));
+  ASSERT_OK(thread.wait_one(ZX_THREAD_SUSPENDED, zx::time::infinite(), nullptr));
+
+  // Kill the process while its thread is parked in `current_do_suspend()` inside exception
+  // handling (and close the debugger channel so `ZX_EXCP_THREAD_EXITING` does not block exit).
+  cleanup.cancel();
+  exception_channel.reset();
+  ASSERT_OK(process.kill());
+  ASSERT_OK(thread.wait_one(ZX_THREAD_TERMINATED, zx::time::infinite(), nullptr));
+  ASSERT_OK(process.wait_one(ZX_PROCESS_TERMINATED, zx::time::infinite(), nullptr));
 }
 
 }  // namespace

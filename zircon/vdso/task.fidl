@@ -39,13 +39,13 @@ closed protocol Task {
     /// `ZX_THREAD_SUSPENDED` was already asserted due to another suspend token
     /// that was concurrently or recently closed.
     ///
-    /// Threads currently handling an exception are not covered by this
-    /// guarantee: they do not assert `ZX_THREAD_SUSPENDED` while blocked on
-    /// exception handling and may briefly be neither in an exception nor
-    /// suspended while transitioning out of exception handling into suspension.
-    /// TODO(https://fxbug.dev/42071974): This exception-handling gap is current
-    /// behavior rather than the eventual intent; once fixed, suspend latching
-    /// should also hold across exception handling transitions.
+    /// This guarantee also holds for threads currently handling an exception:
+    /// a suspended thread blocked on exception handling asserts
+    /// `ZX_THREAD_SUSPENDED` (while continuing to report
+    /// `ZX_THREAD_STATE_BLOCKED_EXCEPTION` in `ZX_INFO_THREAD` until exception
+    /// handling completes), and remains suspended without clearing
+    /// `ZX_THREAD_SUSPENDED` if exception handling finishes while a suspend
+    /// token is still open.
     ///
     /// Tasks can be suspended and/or resumed before they are started. If a task is
     /// started while suspended, it will enter suspension before executing any code.
