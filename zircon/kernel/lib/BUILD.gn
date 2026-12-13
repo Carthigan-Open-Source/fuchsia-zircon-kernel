@@ -69,6 +69,7 @@ all_libs = [
   "pow2_range_allocator",
   "power-management",
   "range_check",
+  "return_abi",
   "root_resource_filter",
   "smbios",
   "special-sections",
