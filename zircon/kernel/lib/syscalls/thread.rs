@@ -172,11 +172,7 @@ pub fn sys_thread_raise_exception(
     let context_ref =
         user_context_ptr.copy_from_user(&mut context).map_err(|_| Status::INVALID_ARGS)?;
 
-    // SAFETY: `sys_thread_raise_exception` runs as a syscall body under `do_syscall` with no
-    // locks held, and the only active `DeferredDeleteScope` is the syscall root scope embedded in
-    // `Thread`, which is reached only through raw pointers with no aliasing Rust references (`&`
-    // or `&mut`).
-    unsafe { ThreadDispatcher::raise_user_exception(options, exception_type, context_ref) }?;
+    ThreadDispatcher::raise_user_exception(options, exception_type, context_ref)?;
     Ok(())
 }
 

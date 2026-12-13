@@ -5,8 +5,10 @@
 #include <lib/zx/exception.h>
 #include <lib/zx/job.h>
 #include <lib/zx/process.h>
+#include <lib/zx/thread.h>
 #include <zircon/errors.h>
 #include <zircon/syscalls.h>
+#include <zircon/syscalls/debug.h>
 #include <zircon/syscalls/exception.h>
 
 #include <thread>
@@ -70,6 +72,9 @@ TEST(UserExceptionsTest, Delivered) {
 
   ASSERT_EQ(ZX_EXCP_USER_CODE_USER0, report.context.synth_code);
   ASSERT_EQ(42, report.context.synth_data);
+
+  zx_thread_state_general_regs_t regs = {};
+  ASSERT_OK(thread.read_state(ZX_THREAD_STATE_GENERAL_REGS, &regs, sizeof(regs)));
 
   uint32_t value = ZX_EXCEPTION_STATE_HANDLED;
   ASSERT_OK(exception.set_property(ZX_PROP_EXCEPTION_STATE, &value, sizeof(value)));

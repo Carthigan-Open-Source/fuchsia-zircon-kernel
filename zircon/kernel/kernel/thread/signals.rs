@@ -11,8 +11,8 @@ use super::{
     RSEQ_BAD_IP, THREAD_RESTRICTED_KICK_COUNT, THREAD_SAMPLING_FAILED, THREAD_SIGNAL_CHECK_RSEQ,
     THREAD_SIGNAL_KILL, THREAD_SIGNAL_POLICY_EXCEPTION, THREAD_SIGNAL_POLICY_KILL,
     THREAD_SIGNAL_RESTRICTED_KICK, THREAD_SIGNAL_SAMPLE_STACK, THREAD_SIGNAL_SUSPEND,
-    THREAD_SUSPEND_COUNT, Thread, ThreadPtr, ZX_ERR_INTERNAL_INTR_KILLED,
-    ZX_ERR_INTERNAL_INTR_RETRY,
+    THREAD_SIGNAL_USER_EXCEPTION, THREAD_SUSPEND_COUNT, Thread, ThreadPtr,
+    ZX_ERR_INTERNAL_INTR_KILLED, ZX_ERR_INTERNAL_INTR_RETRY,
 };
 use crate::arch_rs::enable_ints;
 use crate::kconcurrent::{
@@ -1002,16 +1002,27 @@ unsafe fn process_pending_signals_slow(
         // SAFETY: `current_thread` is the valid, live running thread.
         let has_user_thread = unsafe { !Thread::user_thread_ptr(current_thread).is_null() };
 
-        // THREAD_SIGNAL_POLICY_EXCEPTION
+        // THREAD_SIGNAL_POLICY_EXCEPTION / THREAD_SIGNAL_USER_EXCEPTION
         //
-        if (signals & THREAD_SIGNAL_POLICY_EXCEPTION) != 0 {
-            // Soundness upgrade from C++ DEBUG_ASSERT: policy exceptions require a user thread.
+        if (signals & (THREAD_SIGNAL_POLICY_EXCEPTION | THREAD_SIGNAL_USER_EXCEPTION)) != 0 {
+            let is_policy = (signals & THREAD_SIGNAL_POLICY_EXCEPTION) != 0;
+            // Soundness upgrade from C++ DEBUG_ASSERT: policy and user exceptions require a user
+            // thread.
             assert!(has_user_thread);
             // TODO(https://fxbug.dev/42077109): Consider wrapping this up in a method
             // (e.g. Thread::Current::ClearSignals) and think hard about whether relaxed is
             // sufficient.
             // SAFETY: `current_thread` is the valid, live running thread.
-            unsafe { Thread::clear_signals_ptr(current_thread, THREAD_SIGNAL_POLICY_EXCEPTION) };
+            unsafe {
+                Thread::clear_signals_ptr(
+                    current_thread,
+                    if is_policy {
+                        THREAD_SIGNAL_POLICY_EXCEPTION
+                    } else {
+                        THREAD_SIGNAL_USER_EXCEPTION
+                    },
+                );
+            }
 
             let (policy_exception_code, policy_exception_data) = {
                 // SAFETY: `current_thread` is the valid, live running thread, and `&Thread` is
@@ -1025,8 +1036,8 @@ unsafe fn process_pending_signals_slow(
                     clt_tag!("Thread::Current::ProcessPendingSignals")
                 );
                 let proof = guard.proof();
-                // Policy exceptions are user-visible so must make the general register state
-                // available to a debugger.
+                // Policy and user exceptions are user-visible so must make the general register
+                // state available to a debugger.
                 // SAFETY: `proof` witnesses `current_thread`'s lock, and `gregs` matches `source`
                 // and remains valid until `reset_suspended_general_regs` below.
                 unsafe {
@@ -1035,22 +1046,39 @@ unsafe fn process_pending_signals_slow(
                 (proof.extra_policy_exception_code(), proof.extra_policy_exception_data())
             };
 
-            // Call arch_dispatch_user_policy_exception with interrupts enabled, but be sure to
-            // disable them afterwards.
+            // Dispatch with interrupts enabled, but be sure to disable them afterwards.
             enable_ints();
-            // SAFETY: Interrupts are enabled and the current thread is a user thread with no locks
-            // held and `suspended_general_regs` pointing to the valid, writable, unaliased `gregs`.
-            let status = unsafe {
-                crate::arch_rs::dispatch_user_policy_exception(
-                    policy_exception_code,
-                    policy_exception_data,
-                )
-            };
-            assert!(
-                status.is_ok(),
-                "arch_dispatch_user_policy_exception() failed: status={}",
-                Status::result_into_raw(status)
-            );
+            if is_policy {
+                // SAFETY: Interrupts are enabled and the current thread is a user thread with no
+                // locks held and `suspended_general_regs` pointing to the valid, writable,
+                // unaliased `gregs`.
+                let status = unsafe {
+                    crate::arch_rs::dispatch_user_policy_exception(
+                        policy_exception_code,
+                        policy_exception_data,
+                    )
+                };
+                assert!(
+                    status.is_ok(),
+                    "arch_dispatch_user_policy_exception() failed: status={}",
+                    Status::result_into_raw(status)
+                );
+            } else {
+                // SAFETY: `delete_scope` is not currently active, and `_deferred_delete` drops at
+                // block exit while interrupts are enabled and no locks are held in blockable thread
+                // context.
+                let _deferred_delete = unsafe { DeferredDeleteGuard::enter(&mut delete_scope) };
+                // SAFETY: `has_user_thread` was asserted above, so
+                // `user_thread_ptr(current_thread)` is a valid, live `ThreadDispatcher` for the
+                // current running user thread. Interrupts are enabled, blocking is permitted, no
+                // locks or `ChainLockTransaction` are held, `suspended_general_regs` points to
+                // `gregs`, and `delete_scope` is only reached through `_deferred_delete`'s raw
+                // pointer.
+                unsafe {
+                    (&*Thread::user_thread_ptr(current_thread))
+                        .dispatch_user_exception_on_job_debugger();
+                }
+            }
             crate::arch_rs::disable_ints();
 
             {
@@ -1070,6 +1098,10 @@ unsafe fn process_pending_signals_slow(
                     crate::arch_rs::ops::reset_suspended_general_regs(current_thread);
                 }
             }
+            // Re-read pending signals from the top of the loop: exception handling may have
+            // already processed and cleared `THREAD_SIGNAL_SUSPEND` (or a new kill signal may have
+            // arrived).
+            continue;
         }
 
         // THREAD_SIGNAL_POLICY_KILL
@@ -1387,4 +1419,18 @@ pub fn signal_policy_kill() {
         clt_tag!("Thread::Current::SignalPolicyKill")
     );
     t.set_signals(THREAD_SIGNAL_POLICY_KILL);
+}
+
+/// Signals that the current thread has a pending `ZX_EXCP_USER` exception to deliver on syscall
+/// exit (once user general-purpose registers are available in `process_pending_signals_slow()`).
+pub fn signal_user_exception() {
+    // SAFETY: `current_get()` returns a valid pointer to the running thread on the calling CPU.
+    let t: &Thread = unsafe { &*current_get() };
+    crate::kconcurrent::single_chain_lock_guard_owned!(
+        _guard,
+        t,
+        IRQ_SAVE_OPTION,
+        clt_tag!("Thread::Current::SignalUserException")
+    );
+    t.set_signals(THREAD_SIGNAL_USER_EXCEPTION);
 }

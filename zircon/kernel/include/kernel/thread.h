@@ -75,6 +75,7 @@ typedef void (*thread_trampoline_routine)() __NO_RETURN;
 #define THREAD_SIGNAL_SAMPLE_STACK           (1 << 4)
 #define THREAD_SIGNAL_CHECK_RSEQ             (1 << 5)
 #define THREAD_SIGNAL_POLICY_KILL            (1 << 6)
+#define THREAD_SIGNAL_USER_EXCEPTION         (1 << 7)
 // clang-format on
 // LINT.ThenChange(
 //   //zircon/kernel/kernel/thread/mod.rs:thread_flags_and_signals,

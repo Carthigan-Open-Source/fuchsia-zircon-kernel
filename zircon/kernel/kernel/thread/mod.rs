@@ -90,7 +90,7 @@ pub use preempt::{
 };
 pub use signals::{
     current_check_for_restricted_kick, current_kill, process_pending_signals,
-    signal_policy_exception, signal_policy_kill, signal_sample_stack,
+    signal_policy_exception, signal_policy_kill, signal_sample_stack, signal_user_exception,
 };
 
 #[cfg(ktest)]
@@ -347,6 +347,8 @@ pub const THREAD_SIGNAL_SAMPLE_STACK: u32 = 1 << 4;
 pub const THREAD_SIGNAL_CHECK_RSEQ: u32 = 1 << 5;
 /// Thread is being killed due to a fatal job policy violation.
 pub const THREAD_SIGNAL_POLICY_KILL: u32 = 1 << 6;
+/// Thread has a pending `ZX_EXCP_USER` exception to deliver on syscall exit.
+pub const THREAD_SIGNAL_USER_EXCEPTION: u32 = 1 << 7;
 // LINT.ThenChange(
 //   //zircon/kernel/include/kernel/thread.h:thread_flags_and_signals,
 //   //zircon/kernel/kernel/thread_ffi.cc:thread_flags_and_signals,

@@ -55,6 +55,7 @@ static_assert(THREAD_SIGNAL_RESTRICTED_KICK == 1 << 3);
 static_assert(THREAD_SIGNAL_SAMPLE_STACK == 1 << 4);
 static_assert(THREAD_SIGNAL_CHECK_RSEQ == 1 << 5);
 static_assert(THREAD_SIGNAL_POLICY_KILL == 1 << 6);
+static_assert(THREAD_SIGNAL_USER_EXCEPTION == 1 << 7);
 // LINT.ThenChange(
 //   //zircon/kernel/include/kernel/thread.h:thread_flags_and_signals,
 //   //zircon/kernel/kernel/thread/mod.rs:thread_flags_and_signals,
