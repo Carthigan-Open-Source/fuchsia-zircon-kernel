@@ -1,0 +1,19 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+
+package(default_applicable_licenses = ["//:license"])
+
+# This is used by tests using @next syscalls.  The implementation is provided
+# in two separate forms for the different incarnations of the tests.
+fx_cc_library(
+    name = "needs-next",
+    testonly = True,
+    hdrs = ["needs-next.h"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//zircon/system/utest/core:__subpackages__"],
+    deps = ["//zircon/system/ulib/zxtest"],
+    alwayslink = True,
+)
