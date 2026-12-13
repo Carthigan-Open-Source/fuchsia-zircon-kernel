@@ -750,10 +750,9 @@ impl PmmNode {
         }
 
         // Otherwise, mark it as wired and merge it into the appropriate reserved list.
-        // SAFETY: We have ownership of the freshly allocated pages in `reserved`, which
-        // `alloc_range` returns in the `ALLOC` state.
+        // SAFETY: We have ownership of the freshly allocated pages in `reserved`.
         unsafe {
-            VmPage::set_states_from(reserved.iter(), VmPageState::ALLOC, VmPageState::WIRED);
+            VmPage::set_states(reserved.iter(), VmPageState::WIRED);
         }
 
         // SAFETY: `PmmNode` is pinned in memory for its entire lifetime, and we are in
@@ -1008,13 +1007,12 @@ impl PmmNode {
             // structurally pinned field of the pinned `PmmNode`.
             let free_list = unsafe { self.free_list.get_pinned_mut_locked(token) };
             let mut cursor = free_list.cursor_front_mut();
-            let mut state_batch =
-                VmPage::batch_set_state_from(VmPageState::FREE, VmPageState::ALLOC);
+            let mut state_batch = VmPage::batch_set_state(VmPageState::ALLOC);
             for _ in 0..count {
                 let page = cursor.get().expect("free_count was checked");
                 let page_ptr = NonNull::from(page);
                 // SAFETY: `page_ptr` is a valid `FREE` `VmPage` in `free_list` under `self.lock`,
-                // so we own it and can transition it from `FREE` to `ALLOC`.
+                // so we own it and can transition it to `ALLOC`.
                 unsafe {
                     self.alloc_page_helper_locked(page_ptr, |p| {
                         state_batch.set_state(p);
@@ -1022,7 +1020,7 @@ impl PmmNode {
                 }
                 cursor.move_next();
             }
-            state_batch.flush();
+            state_batch.finish();
             let mut alloc_cursor = alloc_list.as_mut().cursor_back_mut();
             cursor.split_before(&mut alloc_cursor);
         }
@@ -1074,8 +1072,7 @@ impl PmmNode {
                 *self.guard_lock_from_guard(&guard).all_free_pages_filled();
             let token = guard.as_mut().token_mut();
 
-            let mut state_batch =
-                VmPage::batch_set_state_from(VmPageState::FREE, VmPageState::ALLOC);
+            let mut state_batch = VmPage::batch_set_state(VmPageState::ALLOC);
             // walk through the arenas, looking to see if the physical page belongs to it.
             for arena in self.active_arenas() {
                 while allocated < count && arena.address_in_arena(address) {
@@ -1118,7 +1115,7 @@ impl PmmNode {
                     break;
                 }
             }
-            state_batch.flush();
+            state_batch.finish();
             if allocated < count {
                 // We were not able to allocate the entire run, free these pages. As we allocated
                 // these pages under this lock acquisition, the fill status is whatever it was
@@ -1188,8 +1185,7 @@ impl PmmNode {
             let pa = unsafe { (*p).paddr() };
 
             let mut curr_pa = pa;
-            let mut state_batch =
-                VmPage::batch_set_state_from(VmPageState::FREE, VmPageState::ALLOC);
+            let mut state_batch = VmPage::batch_set_state(VmPageState::ALLOC);
             // remove the pages from the run out of the free list.
             for _ in 0..count {
                 let Some(curr_p) = arena.find_specific(curr_pa) else {
@@ -1218,7 +1214,7 @@ impl PmmNode {
                 }
                 curr_pa = PAddr(curr_pa.0 + page::SIZE);
             }
-            state_batch.flush();
+            state_batch.finish();
             return Ok(pa);
         }
 
@@ -1672,7 +1668,7 @@ impl PmmNode {
                 },
             );
         }
-        state_batch.flush();
+        state_batch.finish();
     }
 
     /// Marks a page that had been previously provided to BeginLoan as cancelled. This page may be
@@ -1958,12 +1954,10 @@ impl PmmNode {
         // SAFETY: `flph` is `!Sync` and `loaned_list_lock` is held, so this thread has exclusive
         // access to `flph.pages`, and `pages_ref` is no longer used.
         let pages = unsafe { flph.pages_pinned_mut() };
-        let mut state_batch =
-            VmPage::batch_set_state_from(VmPageState::ALLOC, VmPageState::FREE_LOANED);
+        let mut state_batch = VmPage::batch_set_state(VmPageState::FREE_LOANED);
         // SAFETY: `token` proves `self.loaned_list_lock` is held. By `FreeLoanedPagesHolder`'s
         // `# Invariants`, every page in `flph.pages` is a valid, loaned `VmPage` in `ALLOC` state
-        // owned by `flph`, and `state_batch` transitions each yielded page from `ALLOC` to
-        // `FREE_LOANED`.
+        // owned by `flph`, and `state_batch` transitions each yielded page to `FREE_LOANED`.
         unsafe {
             self.free_loaned_list_locked(
                 token,
@@ -1980,7 +1974,7 @@ impl PmmNode {
                 },
             );
         }
-        state_batch.flush();
+        state_batch.finish();
 
         // With the pager owners all cleared, no more waiters can come along so we can wake all the
         // existing ones up.
@@ -2047,21 +2041,21 @@ impl PmmNode {
         // SAFETY: `token` proves `self.lock` is currently held.
         let needs_fill = !already_filled
             && unsafe { self.guard_lock(token) }.free_fill_enabled().load(Ordering::Relaxed);
-        let count = {
-            let mut state_batch = VmPage::batch_set_state(VmPageState::FREE);
-            for page in list.iter() {
-                let page_ptr = NonNull::from(page);
-                debug_assert!(!page.is_loaned());
-                // SAFETY: `page_ptr` is valid, `token` proves `self.lock` is held, we own `page`,
-                // and `state_batch` transitions `p` (`&*page_ptr`) to `FREE`.
-                unsafe {
-                    self.free_page_helper_locked(page_ptr, needs_fill, |p| {
-                        state_batch.set_state(p);
-                    });
-                }
+        let mut count = 0u64;
+        let mut state_batch = VmPage::batch_set_state(VmPageState::FREE);
+        for page in list.iter() {
+            let page_ptr = NonNull::from(page);
+            debug_assert!(!page.is_loaned());
+            // SAFETY: `page_ptr` is valid, `token` proves `self.lock` is held, we own `page`,
+            // and `state_batch` transitions `p` (`&*page_ptr`) to `FREE`.
+            unsafe {
+                self.free_page_helper_locked(page_ptr, needs_fill, |p| {
+                    state_batch.set_state(p);
+                });
             }
-            state_batch.flush() as u64
-        };
+            count += 1;
+        }
+        state_batch.finish();
 
         // SAFETY: token proves the lock guarding this list is held, and the list is a
         // structurally pinned field of the pinned `PmmNode`.
@@ -2193,10 +2187,11 @@ impl PmmNode {
         // Validate that the callback populated the free list correctly.
         let mut expected = 0usize;
         let owner_ptr = flph.owner_ptr();
-        let mut state_batch = VmPage::batch_set_state_from(VmPageState::OBJECT, VmPageState::ALLOC);
+        let mut state_batch = VmPage::batch_set_state(VmPageState::ALLOC);
         for p in free_list.iter() {
+            debug_assert!(p.state() == VmPageState::OBJECT);
             // SAFETY: Per `# Safety`, `free_list` contains only the distinct, caller-owned pages
-            // from `pages`, still in `VmPageState::OBJECT`, and we hold `loaned_list_lock`.
+            // from `pages`, and we hold `loaned_list_lock`.
             unsafe {
                 state_batch.set_state(p);
                 (*p.state_union.get()).alloc.owner = owner_ptr;
@@ -2204,7 +2199,7 @@ impl PmmNode {
             debug_assert!(pages[expected].as_non_null() == NonNull::from(p));
             expected += 1;
         }
-        state_batch.flush();
+        state_batch.finish();
         debug_assert!(expected == pages.len());
 
         // SAFETY: `flph` is `!Sync`, `loaned_list_lock` is held, and `release_list` does not
@@ -3126,9 +3121,9 @@ mod pmm_node_rust {
             crate::vm::pmm::alloc_pages(Self::NUM_PAGES, 0, list.as_mut())?;
             // TODO: Prevent this page state from allowing AllocContiguous() to potentially find
             // run of FREE pages involving some of these pages.
-            // SAFETY: Setting page state for freshly allocated test pages (all in `ALLOC`).
+            // SAFETY: Setting page state for freshly allocated test pages.
             unsafe {
-                VmPage::set_states_from(list.iter(), VmPageState::ALLOC, VmPageState::FREE);
+                VmPage::set_states(list.iter(), VmPageState::FREE);
             }
             // SAFETY: Destructuring pinned ManagedPmmNode during setup.
             let this = unsafe { self.get_unchecked_mut() };
