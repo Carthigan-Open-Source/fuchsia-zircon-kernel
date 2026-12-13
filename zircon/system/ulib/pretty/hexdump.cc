@@ -8,6 +8,7 @@
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <string.h>
 
 #include <pretty/hexdump.h>
 
@@ -34,24 +35,30 @@ void hexdump_stdio_printf(void* printf_arg, const char* fmt, ...) {
 MAYBE_NO_ASAN
 void hexdump_very_ex(const void* ptr, size_t len, uint64_t disp_addr,
                      hexdump_printf_func_t* printf_func, void* printf_arg) {
-  uintptr_t address = (uintptr_t)ptr;
+  const auto* source = static_cast<const volatile uint8_t*>(ptr);
   size_t count;
 
   for (count = 0; count < len; count += 16) {
-    union {
-      uint32_t buf[4];
-      uint8_t cbuf[16];
-    } u;
-    size_t s = ZX_ROUNDUP(MIN(len - count, 16), 4);
+    unsigned char bytes[16] = {};
+    const size_t line_len = MIN(len - count, 16);
+    const size_t word_count = ZX_ROUNDUP(line_len, 4) / 4;
+
+    // Use volatile byte reads to prevent the compiler from combining
+    // accesses into wider unaligned loads or lowering the loop to memcpy,
+    // which would check the suspect input buffer under KASAN.
+    for (size_t j = 0; j < line_len; ++j) {
+      bytes[j] = source[count + j];
+    }
     size_t i;
 
     printf_func(printf_arg,
                 ((disp_addr + len) > 0xFFFFFFFF ? "0x%016" PRIx64 ": " : "0x%08" PRIx64 ": "),
                 disp_addr + count);
 
-    for (i = 0; i < s / 4; i++) {
-      u.buf[i] = ((const uint32_t*)address)[i];
-      printf_func(printf_arg, "%08x ", static_cast<unsigned int>(u.buf[i]));
+    for (i = 0; i < word_count; i++) {
+      uint32_t word;
+      memcpy(&word, &bytes[i * 4], sizeof(word));
+      printf_func(printf_arg, "%08x ", static_cast<unsigned int>(word));
     }
     for (; i < 4; i++) {
       printf_func(printf_arg, "         ");
@@ -59,15 +66,13 @@ void hexdump_very_ex(const void* ptr, size_t len, uint64_t disp_addr,
     printf_func(printf_arg, "|");
 
     for (i = 0; i < 16; i++) {
-      char c = u.cbuf[i];
-      if (i < s && isprint(c)) {
-        printf_func(printf_arg, "%c", c);
+      if (i < line_len && isprint(bytes[i])) {
+        printf_func(printf_arg, "%c", bytes[i]);
       } else {
         printf_func(printf_arg, ".");
       }
     }
     printf_func(printf_arg, "|\n");
-    address += 16;
   }
 }
 
