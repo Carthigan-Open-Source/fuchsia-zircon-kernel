@@ -31,7 +31,8 @@ singly-linked node embedded in each participating reference-counted base class
 `zircon/kernel/include/kernel/deferred_deleter.h` representing its inline
 allocation in C++ classes. It contains a single `next` word:
 
-* `UNQUEUED` (`usize::MAX`, low bits `0b111`) when the object is not queued.
+* `UNQUEUED` (`usize::MAX`, low bits `0b111`) when the object is initialized and,
+  in debug builds, after it is unlinked from a scope.
 * `null` (`0`) when the object is the tail of a `DeferredDeleteScope`.
 * A tagged pointer to the next queued object otherwise.
 
@@ -39,7 +40,9 @@ In `Dispatcher` the node occupies the word that the list node of the previous
 per-thread deleter used, and in `VmObject` it replaces the embedded word of the
 previous deferred deleter, so `sizeof(Dispatcher)` and `sizeof(VmObject)` are
 unchanged. Debug assertions verify that nodes are never double-enqueued or
-destroyed while still linked.
+destroyed while still linked; in release builds `DeferredDeleteNode::take_next`
+only reads `next` and skips the dead `UNQUEUED` write right before destroying
+the object.
 
 ### Pointer Tagging (`DeferredDeleteKind`)
 
@@ -74,10 +77,11 @@ x86-64 and the tail call into `do_syscall_post`. Because the syscall scope is
 never nested and is never detached before the syscall returns, its enter and
 leave skip the nesting checks that `enter_raw` / `leave_raw` perform. For the
 same reason the root scope is the one exception to a detached scope having a
-`null` `tail`: when `try_leave_empty_syscall_root` detaches the empty root scope
-it only clears `Thread::recursive_object_deletion_list` and leaves `tail`
-pointing at `head`. Nothing reads the root scope while it is detached, and the
-next `enter_syscall_root` rewrites both fields.
+`null` `tail`: when `try_leave_empty_syscall_root` or
+`drain_and_leave_syscall_root` detaches the root scope it only clears
+`Thread::recursive_object_deletion_list` and leaves `tail` pointing at `head`.
+Nothing reads the root scope while it is detached, and the next
+`enter_syscall_root` rewrites both fields.
 
 The outermost active scope on a thread is registered in
 `Thread::recursive_object_deletion_list`, providing O(1) thread-local lookup
@@ -99,7 +103,10 @@ asynchronous work items:
 * Syscalls (`do_syscall_pre` / `do_syscall_post` in
   `zircon/kernel/lib/syscalls/syscalls.rs`), using the root scope embedded in
   `Thread`. `do_syscall_post` only tests whether the scope is empty; draining a
-  non-empty scope is delegated to the out-of-line `do_syscall_post_drain`.
+  non-empty scope, detaching the root scope, and finishing the syscall are
+  flattened into the out-of-line `do_syscall_post_drain` tail callee, which
+  receives the already-loaded `Thread` pointer and first queued entry from
+  `try_leave_empty_syscall_root`.
 * Hardware page faults (`vmm::page_fault_handler` in `zircon/kernel/vm/vmm.rs`,
   for non-access user-address faults).
 * User exceptions (`dispatch_user_exception` in
@@ -179,11 +186,13 @@ object graphs iteratively in O(1) stack space.
 ### 4. Iterative Drain and Loop Detection
 
 When the outermost scope unwinds, `leave_raw` detaches immediately if `head` is
-`null`. When `head` is non-null, the cold `drain_installed` path pops entries
-from `head` one by one while keeping the scope registered on `Thread`:
+`null`. When `head` is non-null, the shared drain loop (`drain_scope_from_first`,
+inlined into `do_syscall_post_drain`, `drain_and_detach_installed`, and
+`drain_installed`) pops entries starting from the already-loaded first entry
+while keeping the scope registered on `Thread`:
 
-1. Unlink the head node and reset its `next` field to `UNQUEUED` (updating
-   `tail` back to `&head` if the queue becomes empty).
+1. Unlink the head node, resetting its `next` field to `UNQUEUED` in debug
+   builds (and updating `tail` back to `&head` if the queue becomes empty).
 2. Destroy the object according to the pointer's `DeferredDeleteKind` tag. A
    `Dispatcher` is destroyed by `Dispatcher::destroy_deferred`, which runs a
    C++ `delete` through the `Dispatcher` base pointer and its virtual
@@ -193,10 +202,10 @@ from `head` one by one while keeping the scope registered on `Thread`:
 3. Any child or peer references dropped by that destructor append to `tail` and
    are processed by subsequent iterations of the same flat loop.
 
-`drain_installed` counts destroyed objects in a single drain pass and asserts
-`destroyed_count <= MAX_DEFERRED_DELETIONS` (`16 * 1024 * 1024`) in debug builds
-to catch unbounded re-queuing bugs while permitting legitimate teardown of large
-handle tables.
+`drain_scope_from_first` counts destroyed objects in a single drain pass and
+asserts `destroyed_count <= MAX_DEFERRED_DELETIONS` (`16 * 1024 * 1024`) in
+debug builds to catch unbounded re-queuing bugs while permitting legitimate
+teardown of large handle tables.
 
 ### 5. Non-Unwinding Stack Transitions
 

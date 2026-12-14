@@ -138,11 +138,15 @@ const ALIGN_MASK: usize = 0b111;
 /// immutable `size`, `base`, `is_slice`, `parent_user_id`, and padding) or calling `AddRef`.
 type TaggedEntry = NonNull<u8>;
 
-/// Sentinel stored in [`DeferredDeleteNode::next`] whenever a node is *not* linked in a scope.
+/// Sentinel stored in [`DeferredDeleteNode::next`] in debug builds whenever a node is *not* linked
+/// in a scope (and used as the initial value of [`DeferredDeleteNode::new`]).
 ///
 /// Because valid queued values are either `None` (`0`, when at the tail of a scope) or an
 /// 8-byte-aligned pointer ORed with a 2-bit [`DeferredDeleteKind`] (so bit 2 is always `0`),
 /// `usize::MAX` (low 3 bits `0b111`) is disjoint from every valid queued value.
+///
+/// Release builds skip resetting `next` to `UNQUEUED` on pop in [`DeferredDeleteNode::take_next`],
+/// since `UNQUEUED` is only checked by `debug_assert!`s and the object is immediately destroyed.
 const UNQUEUED: Option<TaggedEntry> = Some(NonNull::without_provenance(NonZeroUsize::MAX));
 
 /// Tag stored in the low two bits of a queued object pointer to dispatch destruction without
@@ -176,7 +180,8 @@ static_assert!(core::mem::align_of::<TestDeferredHeader>() > ALIGN_MASK);
 /// Singly-linked list node embedded in reference-counted objects that participate in deferred
 /// destruction.
 ///
-/// A node must be unqueued (`UNQUEUED`, not linked in any [`DeferredDeleteScope`]) when dropped.
+/// A node must be unqueued (not linked in any [`DeferredDeleteScope`], with `next == UNQUEUED` in
+/// debug builds) when dropped.
 ///
 /// The C++ `DeferredDeleteNode` class in `zircon/kernel/include/kernel/deferred_deleter.h` reserves
 /// `OpaqueStorage` of the same size and alignment and forwards construction and destruction to
@@ -225,8 +230,11 @@ impl DeferredDeleteNode {
         next_slot
     }
 
-    /// Removes `node` from the head of a scope by resetting `next` to `UNQUEUED` and returning the
-    /// successor tagged entry (or `None` if `node` was the tail).
+    /// Removes `node` from the head of a scope, resetting `next` to `UNQUEUED` in debug builds and
+    /// returning the successor tagged entry (or `None` if `node` was the tail).
+    ///
+    /// Release builds only read `next` because `UNQUEUED` is only inspected by `debug_assert!`s
+    /// and the owning object is destroyed immediately after unlinking.
     ///
     /// # Safety
     ///
@@ -236,22 +244,34 @@ impl DeferredDeleteNode {
     unsafe fn take_next(node: NonNull<Self>) -> Option<TaggedEntry> {
         // SAFETY: Caller guarantees `node` is valid and exclusively owned by the draining thread.
         let next_slot = unsafe { UnsafeCell::raw_get(&raw const (*node.as_ptr()).next) };
-        // SAFETY: `next_slot` is valid for reads and writes.
-        let next = unsafe { ptr::replace(next_slot, UNQUEUED) };
+        // Debug builds reset `next` to `UNQUEUED` so `Drop::drop` and `mark_queued_tail` catch
+        // drop-while-queued or double-enqueue bugs via `debug_assert!`. Release builds skip this
+        // write right before destroying the object; both paths return the same successor entry on
+        // valid inputs because release builds never read `next` again after unlinking, and differ
+        // only by omitting the debug sentinel check on invalid re-enqueue/drop.
+        let next = if cfg!(debug_assertions) {
+            // SAFETY: `next_slot` is valid for reads and writes.
+            unsafe { ptr::replace(next_slot, UNQUEUED) }
+        } else {
+            // SAFETY: `next_slot` is valid for reads.
+            unsafe { next_slot.read() }
+        };
         debug_assert!(next != UNQUEUED, "popped unqueued DeferredDeleteNode");
         next
     }
 }
 
-// SAFETY: An unqueued `DeferredDeleteNode` (`UNQUEUED`) holds no thread-local state and can be
-// moved or owned across threads with its enclosing reference-counted object; once queued at
-// `refcount == 0`, it is exclusively owned by the enqueuing/draining thread's
-// `DeferredDeleteScope` until `take_next` resets it to `UNQUEUED` prior to destruction.
+// SAFETY: An unqueued `DeferredDeleteNode` (not linked in any `DeferredDeleteScope`) holds no
+// thread-local state and can be moved or owned across threads with its enclosing reference-counted
+// object; once queued at `refcount == 0`, it is exclusively owned by the enqueuing/draining
+// thread's `DeferredDeleteScope` until `take_next` unlinks it (and resets it to `UNQUEUED` in
+// debug builds) prior to destruction.
 unsafe impl Send for DeferredDeleteNode {}
 
 // SAFETY: `DeferredDeleteNode` exposes no safe `&self` accessors to `next`. `next` is read or
-// mutated only under exclusive ownership—either after `RefCounted::release`'s `Release`/`Acquire`
-// `1 -> 0` synchronization when enqueuing and draining, or via `&mut self` in `Drop::drop`.
+// mutated only under exclusive ownership -- either after `RefCounted::release`'s
+// `Release`/`Acquire` `1 -> 0` synchronization when enqueuing and draining, or via `&mut self` in
+// `Drop::drop`.
 unsafe impl Sync for DeferredDeleteNode {}
 
 impl Default for DeferredDeleteNode {
@@ -289,9 +309,9 @@ impl Drop for DeferredDeleteNode {
 ///   - Both `head` and `tail` are `None`.
 ///
 /// The `Thread`-embedded syscall root scope ([`enter_syscall_root`]) is the one exception: it is
-/// never nested, so after [`try_leave_empty_syscall_root`] detaches it, `tail` keeps its stale
-/// `Some(&head)` value. Nothing reads the root scope while it is detached, and the next
-/// [`enter_syscall_root`] rewrites both fields.
+/// never nested, so after [`try_leave_empty_syscall_root`] or [`drain_and_leave_syscall_root`]
+/// detaches it, `tail` keeps its stale `Some(&head)` value. Nothing reads the root scope while it
+/// is detached, and the next [`enter_syscall_root`] rewrites both fields.
 #[repr(C)]
 pub struct DeferredDeleteScope {
     head: UnsafeCell<Option<TaggedEntry>>,
@@ -516,12 +536,13 @@ pub unsafe fn leave_raw(scope: NonNull<DeferredDeleteScope>) {
     // SAFETY: `scope` is initialized and unaliased.
     let head_slot = unsafe { DeferredDeleteScope::head_slot(scope) };
     // SAFETY: `head_slot` is initialized and owned by the current thread.
-    if unsafe { head_slot.read() }.is_some() {
+    if let Some(first_entry) = unsafe { head_slot.read() } {
         core::hint::cold_path();
         // SAFETY: `enter_raw` installed `scope` on the calling thread (so its current `Thread`
-        // pointer is initialized), `scope` is non-empty and unaliased (`&`/`&mut`), and caller
-        // upholds the blockable thread-context, interrupt, and lock preconditions.
-        unsafe { drain_and_detach_installed(scope) };
+        // pointer is initialized), `scope` is non-empty with `first_entry` at its head and
+        // unaliased (`&`/`&mut`), and caller upholds the blockable thread-context, interrupt, and
+        // lock preconditions.
+        unsafe { drain_and_detach_installed(scope, first_entry) };
         return;
     }
 
@@ -621,7 +642,7 @@ unsafe fn current_syscall_root() -> (
 /// * No [`DeferredDeleteScope`] is active on the calling thread.
 /// * Before the thread returns to user mode the scope is either left via
 ///   [`try_leave_empty_syscall_root`] (followed by [`drain_and_leave_syscall_root`] if that returns
-///   `None`) or detached via [`detach_empty_on`] / [`drain_and_detach_current`] on a non-returning
+///   `Err`) or detached via [`detach_empty_on`] / [`drain_and_detach_current`] on a non-returning
 ///   stack transition.
 #[inline(always)]
 pub(crate) unsafe fn enter_syscall_root() -> *mut thread::Thread {
@@ -645,13 +666,25 @@ pub(crate) unsafe fn enter_syscall_root() -> *mut thread::Thread {
     current
 }
 
+/// Non-empty syscall root scope state returned by [`try_leave_empty_syscall_root`] for the
+/// out-of-line [`drain_and_leave_syscall_root`] path.
+///
+/// Carries the already-loaded current [`Thread`](thread::Thread) pointer and first queued entry so
+/// the drain path avoids re-reading the per-CPU current-thread pointer and re-checking `head`.
+#[must_use = "must be passed to drain_and_leave_syscall_root to drain and detach the scope"]
+pub(crate) struct SyscallRootPending {
+    current: *mut thread::Thread,
+    first_entry: TaggedEntry,
+}
+
 /// Detaches the calling thread's syscall root scope if it holds no queued objects.
 ///
-/// Returns `Some(current)` once the empty scope has been detached, allowing the caller to reuse the
-/// current thread pointer without a second per-CPU load. Returns `None`, leaving the scope
-/// installed, if objects are queued; the caller must then call [`drain_and_leave_syscall_root`].
-/// The split lets the caller keep the drain call (and the register spills it needs) out of its hot
-/// path.
+/// Returns `Ok(current)` once the empty scope has been detached, allowing the caller to reuse the
+/// current thread pointer without a second per-CPU load. Returns `Err(pending)`, leaving the scope
+/// installed, if objects are queued; the caller must then pass `pending` to
+/// [`drain_and_leave_syscall_root`]. The split lets the caller keep the drain loop (and the
+/// register spills it needs) out of its hot path while forwarding `current` and the first queued
+/// entry in caller-saved registers.
 ///
 /// Root-only counterpart of [`leave_raw`]: the syscall scope is never nested and is never detached
 /// before the syscall returns (the detaches in `restricted_enter` and on thread exit do not
@@ -665,8 +698,8 @@ pub(crate) unsafe fn enter_syscall_root() -> *mut thread::Thread {
 /// it, no inner operation currently executing on this thread relies on it remaining active, and
 /// the calling thread is in blockable thread context (`!blocking_disallowed()`).
 #[inline(always)]
-#[must_use = "a `None` return leaves the scope installed until drain_and_leave_syscall_root"]
-pub(crate) unsafe fn try_leave_empty_syscall_root() -> Option<*mut thread::Thread> {
+pub(crate) unsafe fn try_leave_empty_syscall_root()
+-> Result<*mut thread::Thread, SyscallRootPending> {
     debug_assert!(!crate::arch_rs::blocking_disallowed());
     // SAFETY: Caller guarantees the current `Thread` pointer is initialized on this CPU.
     let (current, scope, thread_slot) = unsafe { current_syscall_root() };
@@ -681,35 +714,70 @@ pub(crate) unsafe fn try_leave_empty_syscall_root() -> Option<*mut thread::Threa
             "syscall root DeferredDeleteScope detached before syscall return",
         );
         debug_assert!(DeferredDeleteScope::tail_slot(scope).read().is_some());
-        if DeferredDeleteScope::head_slot(scope).read().is_some() {
-            return None;
+        if let Some(first_entry) = DeferredDeleteScope::head_slot(scope).read() {
+            core::hint::cold_path();
+            return Err(SyscallRootPending { current, first_entry });
         }
         thread_slot.write(None);
     }
-    Some(current)
+    Ok(current)
 }
 
-/// Drains the objects queued on the calling thread's syscall root scope and detaches it.
+/// Drains the objects queued on the calling thread's syscall root scope, detaches it, and returns
+/// the calling thread pointer.
+///
+/// Marked `#[inline(always)]` so the syscall postamble's out-of-line slow path
+/// (`do_syscall_post_drain`) flattens the drain loop, root-scope detach, and syscall exit into a
+/// single frame with no extra per-CPU thread loads. Only `thread_slot` is cleared on detach; see
+/// [`DeferredDeleteScope`] for the stale `tail`.
 ///
 /// # Safety
 ///
 /// The caller must ensure:
 ///
-/// * [`try_leave_empty_syscall_root`] just returned `None` on the calling thread, so the root
-///   scope is still installed, with no aliasing Rust reference (`&` or `&mut`).
+/// * `pending` was just returned by [`try_leave_empty_syscall_root`] on the calling thread with no
+///   intervening deferred-deleter operations, so the root scope is still installed with its first
+///   entry at `head` and no aliasing Rust reference (`&` or `&mut`).
 /// * The calling thread is in blockable thread context (`!blocking_disallowed()`), with interrupts
 ///   enabled (once the scheduler is active on the calling CPU), and with no spinlocks,
 ///   `ChainLockTransaction`, or locks conflicting with queued object destructors held.
-#[inline]
-pub(crate) unsafe fn drain_and_leave_syscall_root() {
-    // SAFETY: Caller guarantees the current `Thread` pointer is initialized on this CPU.
-    let (_current, scope, _thread_slot) = unsafe { current_syscall_root() };
+#[inline(always)]
+pub(crate) unsafe fn drain_and_leave_syscall_root(
+    pending: SyscallRootPending,
+) -> *mut thread::Thread {
+    let SyscallRootPending { current, first_entry } = pending;
+    debug_assert!(current == thread::current_get());
+    debug_assert!(!current.is_null());
+    // SAFETY: Caller guarantees `current` is the calling CPU's valid, live `Thread` returned by
+    // `try_leave_empty_syscall_root`, so both field projections are in-bounds and non-null, and
+    // neither forms a `&Thread`.
+    let (scope, thread_slot) = unsafe {
+        let scope =
+            NonNull::new_unchecked(thread::Thread::syscall_deferred_delete_scope_ptr(current));
+        let thread_slot = deferred_delete_slot_on(current);
+        (scope, thread_slot)
+    };
     // SAFETY: Caller guarantees the current `Thread` pointer is initialized on this CPU, `scope`
-    // is installed as the outermost scope on the calling thread without aliasing Rust references
-    // (`&` or `&mut`), in blockable thread context, with interrupts enabled (once the scheduler is
-    // active on the calling CPU) and no spinlocks, `ChainLockTransaction`, or conflicting locks
-    // held.
-    unsafe { drain_and_detach_installed(scope) };
+    // is installed as the outermost scope on the calling thread with `first_entry` at its head and
+    // no aliasing Rust references (`&` or `&mut`), in blockable thread context, with interrupts
+    // enabled (once the scheduler is active on the calling CPU) and no spinlocks,
+    // `ChainLockTransaction`, or conflicting locks held.
+    unsafe { drain_scope_from_first(scope, first_entry) };
+    // SAFETY: `drain_scope_from_first` leaves `scope` installed in `thread_slot` and returns once
+    // `head` is `None`. Only `thread_slot` is cleared; the syscall root scope is never nested and
+    // is re-initialized on the next `enter_syscall_root`.
+    unsafe {
+        debug_assert!(
+            thread_slot.cast::<*mut DeferredDeleteScope>().read() == scope.as_ptr(),
+            "syscall root DeferredDeleteScope detached during drain",
+        );
+        debug_assert!(
+            DeferredDeleteScope::head_slot(scope).read().is_none(),
+            "detaching non-empty DeferredDeleteScope",
+        );
+        thread_slot.write(None);
+    }
+    current
 }
 
 /// Drains any objects currently queued on `current`'s active [`DeferredDeleteScope`], leaving the
@@ -745,13 +813,13 @@ pub(crate) unsafe fn drain_current_on(
     // SAFETY: `scope` points to the calling thread's installed `DeferredDeleteScope`.
     let head_slot = unsafe { DeferredDeleteScope::head_slot(scope) };
     // SAFETY: `head_slot` is initialized and owned by the calling thread.
-    if unsafe { head_slot.read() }.is_some() {
+    if let Some(first_entry) = unsafe { head_slot.read() } {
         core::hint::cold_path();
         // SAFETY: Caller guarantees `current` is the calling CPU's initialized `Thread` in
-        // blockable thread context, `scope` is the calling thread's installed scope with no
-        // aliasing Rust references (`&` or `&mut`), and interrupts/locks satisfy the drain
-        // preconditions when queued objects are present.
-        unsafe { drain_installed(scope) };
+        // blockable thread context, `scope` is the calling thread's installed scope with
+        // `first_entry` at its head and no aliasing Rust references (`&` or `&mut`), and
+        // interrupts/locks satisfy the drain preconditions when queued objects are present.
+        unsafe { drain_installed(scope, first_entry) };
         // Reload `current` and its installed scope inside the cold branch so neither stays live in
         // a callee-saved register across `drain_installed` on the hot empty path.
         current = thread::current_get();
@@ -865,13 +933,13 @@ pub(crate) unsafe fn drain_and_detach_current() {
     // SAFETY: `scope` points to the calling thread's installed `DeferredDeleteScope`.
     let head_slot = unsafe { DeferredDeleteScope::head_slot(scope) };
     // SAFETY: `head_slot` is initialized and owned by the calling thread.
-    if unsafe { head_slot.read() }.is_some() {
+    if let Some(first_entry) = unsafe { head_slot.read() } {
         core::hint::cold_path();
         // SAFETY: Caller guarantees the calling CPU's current `Thread` pointer is initialized in
-        // blockable thread context, `scope` is installed on the calling thread with no aliasing
-        // Rust references (`&` or `&mut`), and interrupts/locks satisfy the drain preconditions
-        // when queued objects are present.
-        unsafe { drain_installed(scope) };
+        // blockable thread context, `scope` is installed on the calling thread with `first_entry`
+        // at its head and no aliasing Rust references (`&` or `&mut`), and interrupts/locks
+        // satisfy the drain preconditions when queued objects are present.
+        unsafe { drain_installed(scope, first_entry) };
     }
     // SAFETY: `scope` remains installed in `thread_slot` without aliasing references and `head` is
     // now `None` (either initially or after `drain_installed` drained it above).
@@ -1057,35 +1125,13 @@ unsafe fn enqueue_without_scope(entry: TaggedEntry, node: NonNull<DeferredDelete
     unsafe { leave_raw(scope_ptr) };
 }
 
-/// Drains all queued items on `scope` and unlinks `scope` from the current thread.
+/// Core iterative drain loop shared by [`drain_and_leave_syscall_root`],
+/// [`drain_and_detach_installed`], and [`drain_installed`].
 ///
-/// # Safety
-///
-/// The caller must ensure the calling CPU's current `Thread` pointer is initialized (after
-/// `construct_first_thread` / `create_idle_thread`), `scope` is currently installed as the
-/// outermost [`DeferredDeleteScope`] on the calling thread without aliasing Rust references (`&`
-/// or `&mut`), in blockable thread context (`!blocking_disallowed()`), with interrupts enabled
-/// (once the scheduler is active on the calling CPU), and with no spinlocks,
-/// `ChainLockTransaction`, or locks conflicting with queued object destructors held.
-#[cold]
-#[inline(never)]
-unsafe fn drain_and_detach_installed(scope: NonNull<DeferredDeleteScope>) {
-    // SAFETY: This function's preconditions are those of `drain_installed` (initialized current
-    // `Thread`, `scope` installed without aliasing `&`/`&mut` references, blockable thread
-    // context, interrupts enabled, and no conflicting locks).
-    unsafe { drain_installed(scope) };
-    // SAFETY: `scope` is installed on the calling thread, so the calling CPU's current `Thread`
-    // pointer is initialized.
-    let thread_slot = unsafe { current_deferred_delete_slot() };
-    // SAFETY: Draining leaves `scope` installed in `thread_slot` and returns once `head` is
-    // `None`, and the caller guarantees no Rust reference aliases `scope`.
-    unsafe { detach_installed_empty(scope, thread_slot) };
-}
-
-/// Iteratively pops and destroys every entry on `scope` until empty.
-///
-/// `scope` remains registered on the calling thread throughout the loop so any objects dropped
-/// inside destructors are appended to the tail of `scope` and destroyed in subsequent iterations.
+/// Starts directly from the already-loaded `first_entry` so callers do not pay for a second `head`
+/// load and null check before destroying the first object. `scope` remains registered on the
+/// calling thread throughout the loop so any objects dropped inside destructors are appended to
+/// the tail of `scope` and destroyed in subsequent iterations.
 ///
 /// # Safety
 ///
@@ -1093,12 +1139,13 @@ unsafe fn drain_and_detach_installed(scope: NonNull<DeferredDeleteScope>) {
 ///
 /// * The calling CPU's current `Thread` pointer is initialized (after `construct_first_thread` /
 ///   `create_idle_thread`) in blockable thread context (`!blocking_disallowed()`).
-/// * `scope` is installed on the calling thread without aliasing Rust references (`&` or `&mut`).
+/// * `scope` is installed on the calling thread without aliasing Rust references (`&` or `&mut`),
+///   and `scope.head` currently holds `Some(first_entry)` where `first_entry` upholds the
+///   [`TaggedEntry`] safety invariant.
 /// * Interrupts are enabled (once the scheduler is active on the calling CPU), and no spinlocks,
 ///   `ChainLockTransaction`, or locks conflicting with queued object destructors are held.
-#[cold]
-#[inline(never)]
-unsafe fn drain_installed(scope: NonNull<DeferredDeleteScope>) {
+#[inline(always)]
+unsafe fn drain_scope_from_first(scope: NonNull<DeferredDeleteScope>, first_entry: TaggedEntry) {
     debug_assert!(
         !crate::arch_rs::blocking_disallowed(),
         "cannot drain deferred object deletions when blocking is disallowed",
@@ -1118,10 +1165,16 @@ unsafe fn drain_installed(scope: NonNull<DeferredDeleteScope>) {
     let head_slot = unsafe { DeferredDeleteScope::head_slot(scope) };
     // SAFETY: `scope` is valid and exclusively accessed by the calling thread.
     let tail_slot = unsafe { DeferredDeleteScope::tail_slot(scope) };
+    debug_assert!(
+        // SAFETY: `head_slot` is initialized and owned by the calling thread; `Option<TaggedEntry>`
+        // uses the null-pointer optimization and matches `*mut u8`.
+        unsafe { head_slot.cast::<*mut u8>().read() } == first_entry.as_ptr(),
+        "drain_scope_from_first called with stale head entry",
+    );
 
     let mut destroyed_count: usize = 0;
-    // SAFETY: `head_slot` is initialized and owned by the calling thread throughout the loop.
-    while let Some(entry) = unsafe { head_slot.read() } {
+    let mut entry = first_entry;
+    loop {
         destroyed_count += 1;
         debug_assert!(
             destroyed_count <= MAX_DEFERRED_DELETIONS,
@@ -1151,7 +1204,65 @@ unsafe fn drain_installed(scope: NonNull<DeferredDeleteScope>) {
         // spinlocks, `ChainLockTransaction`, or conflicting locks held, and `entry` is not used
         // again.
         unsafe { destroy_entry(entry) };
+
+        // SAFETY: `head_slot` is initialized and owned by the calling thread throughout the loop.
+        let Some(next_entry) = (unsafe { head_slot.read() }) else {
+            break;
+        };
+        entry = next_entry;
     }
+}
+
+/// Drains all queued items on `scope` starting from `first_entry` and unlinks `scope` from the
+/// current thread.
+///
+/// # Safety
+///
+/// The caller must ensure the calling CPU's current `Thread` pointer is initialized (after
+/// `construct_first_thread` / `create_idle_thread`), `scope` is currently installed as the
+/// outermost [`DeferredDeleteScope`] on the calling thread with `first_entry` at `head` and
+/// without aliasing Rust references (`&` or `&mut`), in blockable thread context
+/// (`!blocking_disallowed()`), with interrupts enabled (once the scheduler is active on the
+/// calling CPU), and with no spinlocks, `ChainLockTransaction`, or locks conflicting with queued
+/// object destructors held.
+#[inline(never)]
+unsafe fn drain_and_detach_installed(
+    scope: NonNull<DeferredDeleteScope>,
+    first_entry: TaggedEntry,
+) {
+    // SAFETY: This function's preconditions are those of `drain_scope_from_first` (initialized
+    // current `Thread`, `scope` installed with `first_entry` at `head` -- which upholds the
+    // `TaggedEntry` invariant -- and no aliasing `&`/`&mut` references, blockable thread context,
+    // interrupts enabled, and no conflicting locks).
+    unsafe { drain_scope_from_first(scope, first_entry) };
+    // SAFETY: `scope` is installed on the calling thread, so the calling CPU's current `Thread`
+    // pointer is initialized.
+    let thread_slot = unsafe { current_deferred_delete_slot() };
+    // SAFETY: Draining leaves `scope` installed in `thread_slot` and returns once `head` is
+    // `None`, and the caller guarantees no Rust reference aliases `scope`.
+    unsafe { detach_installed_empty(scope, thread_slot) };
+}
+
+/// Iteratively pops and destroys every entry on `scope` starting from `first_entry` until empty.
+///
+/// `scope` remains registered on the calling thread throughout the loop so any objects dropped
+/// inside destructors are appended to the tail of `scope` and destroyed in subsequent iterations.
+///
+/// # Safety
+///
+/// The caller must ensure:
+///
+/// * The calling CPU's current `Thread` pointer is initialized (after `construct_first_thread` /
+///   `create_idle_thread`) in blockable thread context (`!blocking_disallowed()`).
+/// * `scope` is installed on the calling thread without aliasing Rust references (`&` or `&mut`),
+///   and `scope.head` currently holds `Some(first_entry)`.
+/// * Interrupts are enabled (once the scheduler is active on the calling CPU), and no spinlocks,
+///   `ChainLockTransaction`, or locks conflicting with queued object destructors are held.
+#[inline(never)]
+unsafe fn drain_installed(scope: NonNull<DeferredDeleteScope>, first_entry: TaggedEntry) {
+    // SAFETY: This function's preconditions are those of `drain_scope_from_first` (every entry
+    // queued on `scope.head` upholds the `TaggedEntry` invariant).
+    unsafe { drain_scope_from_first(scope, first_entry) };
 }
 
 /// Returns the embedded [`DeferredDeleteNode`] pointer for a tagged queue `entry`.
@@ -1328,9 +1439,9 @@ pub extern "C" fn rust_deferred_delete_node_init(storage: &mut MaybeUninit<Defer
 ///
 /// The caller must ensure:
 ///
-/// * `storage` holds an initialized [`DeferredDeleteNode`] that is currently unqueued (`UNQUEUED`,
-///   not linked in any [`DeferredDeleteScope`], with no live scope `head`, `next`, or `tail`
-///   pointers referencing `storage`).
+/// * `storage` holds an initialized [`DeferredDeleteNode`] that is currently unqueued (not linked
+///   in any [`DeferredDeleteScope`], with no live scope `head`, `next`, or `tail` pointers
+///   referencing `storage`, and with `next == UNQUEUED` in debug builds).
 /// * `storage` will not be dropped or accessed as initialized again (unless re-initialized via
 ///   [`rust_deferred_delete_node_init`]).
 #[unsafe(no_mangle)]
@@ -1411,6 +1522,8 @@ pub unsafe extern "C" fn rust_deferred_delete_scope_leave(scope: NonNull<Deferre
 ///   the scheduler is active on the calling CPU) and no spinlocks, `ChainLockTransaction`, or locks
 ///   conflicting with `disp`'s destructor are held.
 #[unsafe(no_mangle)]
+#[expect(unused_attributes, reason = "emit LLVM inlinehint for cross-language ThinLTO")]
+#[inline]
 unsafe extern "C" fn rust_deferred_delete_enqueue_dispatcher(
     disp: NonNull<Dispatcher>,
     node: NonNull<DeferredDeleteNode>,
@@ -1435,11 +1548,11 @@ struct TestDeferredHeader {
     /// Drops and deallocates the enclosing test object once popped from a [`DeferredDeleteScope`].
     ///
     /// Safety invariant: when the enclosing object is uniquely owned (`refcount == 0`) and
-    /// `delete_node` has been unlinked (`UNQUEUED`), calling `destroy(ptr)` once with the non-null
-    /// untagged pointer to this `TestDeferredHeader` (at offset 0 of the allocation) on an
-    /// initialized `Thread` in blockable thread context (with interrupts enabled, no conflicting
-    /// locks held, and no aliasing Rust references to any installed `DeferredDeleteScope`) is
-    /// sound and drops and frees the allocation.
+    /// `delete_node` has been unlinked (with `next == UNQUEUED` in debug builds), calling
+    /// `destroy(ptr)` once with the non-null untagged pointer to this `TestDeferredHeader` (at
+    /// offset 0 of the allocation) on an initialized `Thread` in blockable thread context (with
+    /// interrupts enabled, no conflicting locks held, and no aliasing Rust references to any
+    /// installed `DeferredDeleteScope`) is sound and drops and frees the allocation.
     destroy: unsafe fn(NonNull<u8>),
 }
 
@@ -1841,8 +1954,9 @@ pub(crate) mod tests {
 
         let mut node_storage = MaybeUninit::<DeferredDeleteNode>::uninit();
         rust_deferred_delete_node_init(&mut node_storage);
-        // SAFETY: `rust_deferred_delete_node_init` initialized `node_storage`, and it is unqueued
-        // and not used again.
+        // SAFETY: Upholds the `rust_deferred_delete_node_destroy` preconditions:
+        // `rust_deferred_delete_node_init` initialized `node_storage` to `UNQUEUED`, it was never
+        // linked into any `DeferredDeleteScope`, and it is not accessed again.
         unsafe { rust_deferred_delete_node_destroy(&mut node_storage) };
 
         let destroyed = AtomicUsize::new(0);
@@ -2030,35 +2144,70 @@ pub(crate) mod tests {
         let destroyed_count = || destroyed.load(Ordering::Relaxed);
 
         // Empty scope: the fast path detaches it and returns the current thread pointer.
-        // SAFETY: Kernel unit tests run on an initialized `Thread` in blockable thread context
-        // with no scope active (asserted above), and nothing references the thread's embedded
-        // root scope.
+        // SAFETY: Upholds the `enter_syscall_root` preconditions: kernel unit tests run on an
+        // initialized `Thread` in blockable thread context with no scope active (asserted above),
+        // nothing references the thread's embedded root scope, and `try_leave_empty_syscall_root`
+        // detaches it below.
         let current = unsafe { enter_syscall_root() };
         expect_eq!(current, crate::kernel::thread::current_get());
         expect_true!(has_active_scope());
-        // SAFETY: `enter_syscall_root` installed the root scope just above.
-        expect_true!(unsafe { try_leave_empty_syscall_root() } == Some(current));
-        expect_false!(has_active_scope());
+        // SAFETY: Upholds the `try_leave_empty_syscall_root` preconditions: `enter_syscall_root`
+        // installed the root scope just above, it is still installed and unaliased, and this test
+        // runs in blockable thread context.
+        let left_empty = unsafe { try_leave_empty_syscall_root() };
+        assert_true!(matches!(left_empty, Ok(t) if t == current));
+        assert_false!(has_active_scope());
 
         // Non-empty scope: the fast path declines, and the drain destroys the queued objects
         // (including the child dropped by the parent's destructor) before detaching.
-        // SAFETY: As above; the previous root scope was detached.
+        // SAFETY: Upholds the `enter_syscall_root` preconditions as above; the previous root scope
+        // was detached (asserted above), and `try_leave_empty_syscall_root` /
+        // `drain_and_leave_syscall_root` detach it below.
         let _ = unsafe { enter_syscall_root() };
         let child = ChainNode::new_ref(2, &destroyed, None, None);
         let parent = ChainNode::new_ref(1, &destroyed, None, Some(child));
         drop(parent);
         expect_eq!(destroyed_count(), 0);
-        // SAFETY: `enter_syscall_root` installed the root scope just above.
-        let left_empty = unsafe { try_leave_empty_syscall_root() };
-        expect_true!(left_empty.is_none());
+        // SAFETY: Upholds the `try_leave_empty_syscall_root` preconditions: `enter_syscall_root`
+        // installed the root scope just above, it is still installed and unaliased, and this test
+        // runs in blockable thread context.
+        let leave_result = unsafe { try_leave_empty_syscall_root() };
+        expect_true!(leave_result.is_err());
         expect_true!(has_active_scope());
         expect_eq!(destroyed_count(), 0);
-        if left_empty.is_none() {
-            // SAFETY: `try_leave_empty_syscall_root` returned `None`, in blockable thread context
-            // with interrupts enabled and no locks held.
-            unsafe { drain_and_leave_syscall_root() };
+        if let Err(pending) = leave_result {
+            // SAFETY: Upholds the `drain_and_leave_syscall_root` preconditions: `pending` was just
+            // returned by `try_leave_empty_syscall_root` with no intervening deferred-deleter
+            // operations, in blockable thread context with interrupts enabled and no locks held.
+            let drained_thread = unsafe { drain_and_leave_syscall_root(pending) };
+            expect_eq!(drained_thread, current);
         }
         expect_eq!(destroyed_count(), 2);
+        assert_false!(has_active_scope());
+
+        // Re-entering after a drained non-empty scope reinitializes `head` and `tail` cleanly even
+        // though `drain_and_leave_syscall_root` leaves `tail` stale.
+        // SAFETY: Upholds the `enter_syscall_root` preconditions as above; the drained root scope
+        // was detached (asserted above), and `try_leave_empty_syscall_root` /
+        // `drain_and_leave_syscall_root` detach it below.
+        let reentered = unsafe { enter_syscall_root() };
+        expect_eq!(reentered, current);
+        let extra = ChainNode::new_ref(3, &destroyed, None, None);
+        drop(extra);
+        expect_eq!(destroyed_count(), 2);
+        // SAFETY: Upholds the `try_leave_empty_syscall_root` preconditions: `enter_syscall_root`
+        // installed the root scope just above, it is still installed and unaliased, and this test
+        // runs in blockable thread context.
+        if let Err(pending) = unsafe { try_leave_empty_syscall_root() } {
+            // SAFETY: Upholds the `drain_and_leave_syscall_root` preconditions: `pending` was just
+            // returned by `try_leave_empty_syscall_root` with no intervening deferred-deleter
+            // operations, in blockable thread context with interrupts enabled and no locks held.
+            let drained_thread = unsafe { drain_and_leave_syscall_root(pending) };
+            expect_eq!(drained_thread, current);
+        } else {
+            expect_true!(false);
+        }
+        expect_eq!(destroyed_count(), 3);
         expect_false!(has_active_scope());
     }
 

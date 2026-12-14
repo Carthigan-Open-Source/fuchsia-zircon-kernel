@@ -170,10 +170,11 @@ unsafe fn do_syscall_pre(syscall_num: u64) -> usize {
     // implementation has unwound. The scope lives in `Thread` rather than on the `do_syscall`
     // frame so the per-syscall wrappers keep no address-escaping local and can tail call
     // `do_syscall_post`.
-    // SAFETY: This is an initialized user `Thread` that has just entered the kernel from user mode
-    // (so no scope is active and nothing references its embedded root scope) in blockable thread
-    // context, and the caller pairs this with `do_syscall_post` unless a non-returning transition
-    // detaches the scope.
+    // SAFETY: Upholds the `enter_syscall_root` preconditions: this is an initialized user `Thread`
+    // that has just entered the kernel from user mode (so no scope is active and nothing
+    // references its embedded root scope) in blockable thread context, and the caller pairs this
+    // with `do_syscall_post` (which calls `try_leave_empty_syscall_root` and, on `Err`,
+    // `drain_and_leave_syscall_root`) unless a non-returning transition detaches the scope.
     let current = unsafe { deferred_deleter::enter_syscall_root() };
 
     // Reuse `current` from `enter_syscall_root` rather than re-reading the per-CPU current-thread
@@ -230,25 +231,31 @@ unsafe fn finish_syscall(
 }
 
 /// Slow path of [`do_syscall_post`] taken when the syscall queued objects for deferred
-/// destruction: destroys them, then finishes the syscall.
+/// destruction: destroys them, detaches the syscall root scope, and finishes the syscall.
 ///
 /// Kept out of line and tail called so that the hot path of [`do_syscall_post`] makes no call
-/// that `ret` and `syscall_num` would have to be preserved across in callee-saved registers.
+/// that `ret` and `syscall_num` would have to be preserved across in callee-saved registers. Not
+/// marked `#[cold]` so LLVM optimizes the drain loop layout and alignment for syscalls that close
+/// handles or destroy objects; [`do_syscall_post`] marks the branch to it with
+/// [`core::hint::cold_path`].
 ///
 /// # Safety
 ///
-/// Must only be called by [`do_syscall_post`], under its contract, after
-/// `try_leave_empty_syscall_root` returned `None`.
-#[cold]
+/// Must only be called by [`do_syscall_post`], under its contract, with the `pending` state just
+/// returned by `try_leave_empty_syscall_root`.
 #[inline(never)]
-unsafe fn do_syscall_post_drain(ret: u64, syscall_num: u64) -> SyscallResult {
-    // SAFETY: Per the caller, the root scope is still installed and non-empty on this initialized
-    // user `Thread`, the syscall implementation has unwound so nothing references the scope and
-    // no locks are held, and interrupts are enabled in blockable thread context.
-    unsafe { deferred_deleter::drain_and_leave_syscall_root() };
-    // SAFETY: Running on the current user thread's syscall path, so `thread::current_get()`
-    // returns its valid, live `Thread`.
-    unsafe { finish_syscall(thread::current_get(), ret, syscall_num) }
+unsafe fn do_syscall_post_drain(
+    ret: u64,
+    syscall_num: u64,
+    pending: deferred_deleter::SyscallRootPending,
+) -> SyscallResult {
+    // SAFETY: Per the caller, `pending` was just returned by `try_leave_empty_syscall_root` on
+    // this initialized user `Thread`, the syscall implementation has unwound so nothing references
+    // the scope and no locks are held, and interrupts are enabled in blockable thread context.
+    let current = unsafe { deferred_deleter::drain_and_leave_syscall_root(pending) };
+    // SAFETY: `current` is the calling user thread's valid, live `Thread` returned by
+    // `drain_and_leave_syscall_root`.
+    unsafe { finish_syscall(current, ret, syscall_num) }
 }
 
 /// Shared syscall postamble that drains deferred object deletions, disables interrupts, ends the
@@ -262,16 +269,20 @@ unsafe fn do_syscall_post_drain(ret: u64, syscall_num: u64) -> SyscallResult {
 #[inline(never)]
 unsafe fn do_syscall_post(ret: u64, syscall_num: u64) -> SyscallResult {
     // Leave the deferred destruction scope now that the syscall implementation has unwound, while
-    // interrupts are still enabled and no locks are held. Destroying queued objects is the rare
-    // case and is handled out of line.
+    // interrupts are still enabled and no locks are held. Destroying queued objects is handled out
+    // of line so the common empty fast path avoids spills across the drain loop.
     // SAFETY: `do_syscall_pre` installed the root scope on this thread for this syscall and
     // nothing has detached it (the paths that do never return here), nothing references it, and
     // the caller guarantees blockable thread context.
-    let Some(current) = (unsafe { deferred_deleter::try_leave_empty_syscall_root() }) else {
-        core::hint::cold_path();
-        // SAFETY: `try_leave_empty_syscall_root` returned `None`, and the caller guarantees
-        // interrupts are enabled with no locks held.
-        return unsafe { do_syscall_post_drain(ret, syscall_num) };
+    let current = match unsafe { deferred_deleter::try_leave_empty_syscall_root() } {
+        Ok(current) => current,
+        Err(pending) => {
+            core::hint::cold_path();
+            // SAFETY: Upholds the `do_syscall_post_drain` preconditions: called from
+            // `do_syscall_post` under its contract (interrupts enabled, no locks held) with the
+            // `pending` state just returned by `try_leave_empty_syscall_root`.
+            return unsafe { do_syscall_post_drain(ret, syscall_num, pending) };
+        }
     };
 
     // SAFETY: `current` is the calling CPU's valid, live running `Thread` returned by

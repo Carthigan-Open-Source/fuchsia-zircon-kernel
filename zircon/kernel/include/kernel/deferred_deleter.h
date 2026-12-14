@@ -33,7 +33,8 @@ void rust_deferred_delete_enqueue_dispatcher(Dispatcher* disp, DeferredDeleteNod
 // VmObject) whose destruction is deferred until the kernel stack unwinds to a kernel entry point.
 //
 // Invariant: Must be unqueued (not currently linked in any DeferredDeleteScope, with no live scope
-// pointers referencing storage_) when destroyed.
+// pointers referencing storage_, and in the unqueued sentinel state in debug builds) when
+// destroyed, upholding rust_deferred_delete_node_destroy's preconditions.
 class DeferredDeleteNode {
  public:
   DeferredDeleteNode() { rust_deferred_delete_node_init(&storage_); }
