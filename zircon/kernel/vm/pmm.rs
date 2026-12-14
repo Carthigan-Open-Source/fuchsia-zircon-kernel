@@ -15,7 +15,7 @@ use crate::counters::define_kcounter;
 use crate::kernel::types::PAddr;
 use crate::vm::page::{VmPageDoublyLinkedList, VmPagePtr};
 use crate::vm::page_queues::PageQueues;
-use crate::vm::vm::vm_ktrace_duration;
+use crate::vm::vm::{vm_ktrace_begin_scope, vm_ktrace_duration};
 use boot_options::{BootOptions, CheckerEnable};
 use core::mem::MaybeUninit;
 use core::pin::Pin;
@@ -132,9 +132,10 @@ pub unsafe fn free_list_with_delay(
     if list.is_empty() {
         return;
     }
-    vm_ktrace_duration!(3, "pmm_free");
+    let trace_scope = vm_ktrace_begin_scope!(3, "pmm_free");
     // SAFETY: The caller guarantees exclusive ownership of valid allocated, non-loaned pages.
-    unsafe { node().free_list(list, delay_reuse) };
+    let freed_page_count = unsafe { node().free_list(list, delay_reuse) };
+    crate::ktrace::end_scope!(trace_scope, "count" => freed_page_count);
 }
 
 /// Converts a physical address to a `VmPagePtr`.
@@ -778,14 +779,15 @@ mod console {
 #[unittest::suite(name = "pmm_rust")]
 mod pmm_rust {
     use super::{
-        alloc_contiguous, alloc_page, free_list, free_page, node, num_arenas, paddr_to_vm_page,
+        alloc_contiguous, alloc_page, alloc_pages, free_list, free_page, node, num_arenas,
+        paddr_to_vm_page,
     };
     use crate::kernel::types::PAddr;
     use crate::vm::physmap::paddr_to_physmap;
     use crate::vm::pmm_arena::PmmArenaInfo;
     use pin_init::stack_pin_init;
     use unittest::{
-        assert_eq, assert_err, assert_ge, assert_gt, assert_ne, assert_true, unwrap_ok,
+        assert_eq, assert_err, assert_ge, assert_gt, assert_ne, assert_true, expect_eq, unwrap_ok,
     };
     use zx_status::Status;
 
@@ -813,6 +815,22 @@ mod pmm_rust {
         assert_eq!(count, list.iter().count(), "pmm_alloc_contiguous list size is wrong");
         assert_ne!(paddr_to_physmap(pa).0, 0);
         unsafe { free_list(list) };
+    }
+
+    /// Allocates multiple pages and frees both a populated list and an empty list.
+    #[test]
+    fn alloc_and_free_list() {
+        const PAGE_COUNT: usize = 4;
+        stack_pin_init!(let page_list = VmPageDoublyLinkedList::new());
+        unwrap_ok!(alloc_pages(PAGE_COUNT, 0, page_list.as_mut()), "pmm_alloc_pages");
+        expect_eq!(PAGE_COUNT, page_list.iter().count());
+        // SAFETY: `page_list` contains exclusively owned pages just allocated via `alloc_pages`.
+        unsafe { free_list(page_list.as_mut()) };
+        assert_true!(page_list.is_empty());
+
+        // Freeing an empty list should return early cleanly.
+        // SAFETY: `page_list` is empty.
+        unsafe { free_list(page_list) };
     }
 
     /// Tests getting arena info.

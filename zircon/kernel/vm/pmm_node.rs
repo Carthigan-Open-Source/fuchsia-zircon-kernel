@@ -1265,7 +1265,7 @@ impl PmmNode {
         }
     }
 
-    /// Frees every page on `list` back to this node.
+    /// Frees every page on `list` back to this node, returning the number of freed pages.
     ///
     /// # Safety
     ///
@@ -1274,7 +1274,7 @@ impl PmmNode {
         &self,
         mut list: Pin<&mut VmPageDoublyLinkedList>,
         delay_reuse: PmmOptDelayReuse,
-    ) {
+    ) -> u64 {
         let _preempt_disable = AutoPreemptDisabler::new();
         let fill = self.is_free_fill_enabled_racy();
         if fill {
@@ -1290,7 +1290,7 @@ impl PmmNode {
         ksync::lock!(let mut guard = self.lock.lock());
         let token = guard.as_mut().token_mut();
 
-        self.free_list_locked(token, list.as_mut(), fill, delay_reuse);
+        self.free_list_locked(token, list.as_mut(), fill, delay_reuse)
     }
 
     /// Return count of unallocated physical pages in this node.
@@ -2034,7 +2034,7 @@ impl PmmNode {
         list: Pin<&mut VmPageDoublyLinkedList>,
         already_filled: bool,
         delay_reuse: PmmOptDelayReuse,
-    ) {
+    ) -> u64 {
         // Because `self.lock` is held for the entire loop (and `enable_free_page_filling` acquires
         // `self.lock` before setting `free_fill_enabled`), we can check `free_fill_enabled` once
         // outside the loop.
@@ -2068,6 +2068,7 @@ impl PmmNode {
         }
 
         self.increment_free_count_locked(token, count);
+        count
     }
 
     /// Calls the provided function, passing |page| back into it, serialized with any other calls to
@@ -3294,9 +3295,16 @@ mod pmm_node_rust {
         expect_eq!(2 * alloc_count, list.iter().count(), "pmm_alloc_pages a few pages list count");
 
         // SAFETY: list contains pages allocated from node.
-        unsafe {
-            node.node().free_list(list.as_mut(), PmmOptDelayReuse::Default);
-        }
+        let freed_page_count =
+            unsafe { node.node().free_list(list.as_mut(), PmmOptDelayReuse::Default) };
+        expect_eq!((2 * alloc_count) as u64, freed_page_count, "pmm free_list count");
+        assert_true!(list.is_empty());
+
+        // Freeing an already-empty list returns zero pages.
+        // SAFETY: `list` is empty so all pages in it are trivially valid and owned.
+        let empty_freed_count =
+            unsafe { node.node().free_list(list.as_mut(), PmmOptDelayReuse::Default) };
+        expect_eq!(0u64, empty_freed_count, "pmm free_list empty count");
     }
 
     /// Allocates one page from the bulk allocation api.
@@ -3312,9 +3320,9 @@ mod pmm_node_rust {
         expect_eq!(1, list.iter().count(), "pmm_alloc_pages a few pages list count");
 
         // SAFETY: list contains pages allocated from node.
-        unsafe {
-            node.node().free_list(list.as_mut(), PmmOptDelayReuse::Default);
-        }
+        let freed_page_count =
+            unsafe { node.node().free_list(list.as_mut(), PmmOptDelayReuse::Default) };
+        expect_eq!(1u64, freed_page_count, "pmm free_list singleton count");
     }
 
     /// Loans pages, borrows, cancels, reclaims, and ends the loan.

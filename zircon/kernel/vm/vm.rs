@@ -495,16 +495,28 @@ macro_rules! vm_ktrace_level_enabled {
 }
 pub use vm_ktrace_level_enabled;
 
-/// Creates a scoped VM ktrace duration if tracing is enabled at `$level`.
+/// Begins a scoped VM ktrace duration guard if tracing is enabled at `$level`.
+///
+/// The returned guard can be ended explicitly with `ktrace::end_scope!` to attach
+/// completion-time arguments, or dropped to emit a `DurationComplete` event automatically.
 #[macro_export]
-macro_rules! vm_ktrace_duration {
+macro_rules! vm_ktrace_begin_scope {
     ($level:tt, $label:tt $(, $key:tt => $val:expr)* $(,)?) => {
-        let _duration = $crate::ktrace::begin_scope_cond!(
+        $crate::ktrace::begin_scope_cond!(
             $crate::vm::vm::vm_ktrace_level_enabled!($level),
             "kernel:vm",
             $label
             $(, $key => $val)*
-        );
+        )
+    };
+}
+pub use vm_ktrace_begin_scope;
+
+/// Creates a scoped VM ktrace duration if tracing is enabled at `$level`.
+#[macro_export]
+macro_rules! vm_ktrace_duration {
+    ($level:tt, $label:tt $(, $key:tt => $val:expr)* $(,)?) => {
+        let _duration = $crate::vm::vm::vm_ktrace_begin_scope!($level, $label $(, $key => $val)*);
     };
 }
 pub use vm_ktrace_duration;
