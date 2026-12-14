@@ -17,7 +17,7 @@ mod compression_rs {
     use crate::vm::physmap::paddr_to_physmap;
     use crate::vm::pmm;
     use crate::vm::slot_page_storage::{NUM_SLOTS, SLOT_SIZE, VmSlotPageStorage};
-    use core::mem::MaybeUninit;
+    use core::mem::{DropGuard, MaybeUninit};
     use kalloc::Box;
     use page::SIZE as PAGE_SIZE_USIZE;
     use pin_init::stack_pin_init;
@@ -458,6 +458,85 @@ mod compression_rs {
                 pmm::free_page(page);
             }
         }
+    }
+
+    /// Test that decompressing a temporary reference copies data and skips decompression stats.
+    #[test]
+    fn compression_decompress_temp_reference_test() {
+        const COMPRESSION_THRESHOLD: usize = PAGE_SIZE_USIZE * 70 / 100;
+        const METADATA_VALUE: u32 = 0xdeadbeef;
+
+        let lz4_compressor = unwrap_some!(VmLz4Compressor::create());
+        let page_storage = unwrap_some!(VmSlotPageStorage::create());
+        let compression =
+            unwrap_ok!(VmCompression::new(page_storage, lz4_compressor, COMPRESSION_THRESHOLD));
+
+        let (source_page, _) = unwrap_ok!(pmm::alloc_page(0));
+        let source_page_guard = DropGuard::new(source_page, |page| {
+            // SAFETY: `page` was allocated from the PMM and `compressor` is finalized before this
+            // guard drops.
+            unsafe { pmm::free_page(page) };
+        });
+        let (destination_page, destination_paddr) = unwrap_ok!(pmm::alloc_page(0));
+        let destination_page_guard = DropGuard::new(destination_page, |page| {
+            // SAFETY: `page` was allocated from the PMM and is no longer referenced when dropped.
+            unsafe { pmm::free_page(page) };
+        });
+
+        // SAFETY: `source_page` was just allocated from the PMM and is exclusively owned.
+        unsafe { write_pattern(*source_page_guard, PAGE_SIZE_USIZE, 0) };
+        // Pre-fill `destination_page` with a distinct pattern so PMM free-list reuse from prior
+        // tests cannot mask a missing copy during `decompress`.
+        // SAFETY: `destination_page` was just allocated from the PMM and is exclusively owned.
+        unsafe { write_pattern(*destination_page_guard, PAGE_SIZE_USIZE, 1) };
+
+        stack_pin_init!(let compressor_guard = compression.acquire_compressor());
+        let compressor = compressor_guard.get();
+        assert_ok!(compressor.arm());
+
+        // SAFETY: We own `compressor` in the `Ready` state, hold exclusive ownership of
+        // `source_page` until `finalize`, and simulate holding the owning VMO lock in this test.
+        let temporary_reference = unsafe {
+            compressor
+                .start(PageAndMetadata { page: Some(*source_page_guard), metadata: METADATA_VALUE })
+        };
+
+        // SAFETY: `compressor` is in the `Started` state, `source_page` remains valid and
+        // unmodified, and no chain lock transaction or thread lock is held.
+        unsafe { compressor.compress() };
+
+        let destination_address = paddr_to_physmap(destination_paddr);
+        let destination_data = core::ptr::with_exposed_provenance_mut::<u8>(destination_address.0);
+        let mut output_metadata: u32 = 0;
+        // SAFETY: `temporary_reference` belongs to `compression`, we hold logical ownership of the
+        // temporary reference, and `destination_data` points to `PAGE_SIZE_USIZE` exclusively
+        // writable bytes disjoint from `source_page` and compressed storage.
+        unsafe {
+            compression.decompress(temporary_reference, destination_data, &mut output_metadata);
+        }
+
+        // SAFETY: `destination_data` is a non-null, byte-aligned physmap pointer to the single
+        // exclusively owned `destination_page`, `PAGE_SIZE_USIZE <= isize::MAX`, `decompress`
+        // initialized all `PAGE_SIZE_USIZE` bytes, and nothing mutates the page while
+        // `destination_slice` is live.
+        let destination_slice =
+            unsafe { core::slice::from_raw_parts(destination_data, PAGE_SIZE_USIZE) };
+        expect_true!(validate_pattern(destination_slice, 0));
+        expect_eq!(METADATA_VALUE, output_metadata);
+        // SAFETY: We hold logical ownership of the temporary reference state.
+        expect_true!(unsafe { !compressor.is_temp_reference_in_use() });
+        expect_eq!(0u64, compression.get_stats().total_page_decompressions);
+
+        // SAFETY: `compressor` is in the `Compressed` state and we hold logical ownership of the
+        // temporary reference state.
+        let compress_result = unsafe { compressor.take_compression_result() };
+        if let CompressResult::CompressedRef(compressed_reference) = compress_result {
+            // SAFETY: `compressed_reference` is a valid non-temporary reference owned by this test.
+            unsafe { compressor.free(compressed_reference) };
+        }
+        // SAFETY: `compressor` is in the `Compressed` state and the temporary reference was
+        // returned by `decompress`.
+        unsafe { compressor.finalize() };
     }
 
     /// Test that lz4 compression of compressible data can be decompressed back to the original.

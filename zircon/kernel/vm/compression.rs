@@ -694,7 +694,6 @@ impl VmCompression {
         page_dest: *mut u8,
         metadata_dest: &mut u32,
     ) {
-        vm_ktrace_duration_begin!(2, "decompress_page");
         if self.is_temp_reference(reference) {
             // SAFETY: By this function's `# Safety` precondition, the caller holds the VMO lock
             // for the temporary reference and `page_dest` is valid for exclusive writes of
@@ -703,6 +702,7 @@ impl VmCompression {
             return;
         }
 
+        vm_ktrace_duration_begin!(2, "decompress_page");
         PAGES_DECOMPRESSED.add(1);
         self.decompressions.fetch_add(1);
 
