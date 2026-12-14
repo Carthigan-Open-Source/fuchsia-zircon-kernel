@@ -953,6 +953,7 @@ impl Evictor {
 
         PAGER_BACKED_PAGES_EVICTED.add((counts.pager_backed + counts.pager_backed_loaned) as i64);
         COMPRESSION_EVICTED.add(counts.compressed as i64);
+        DISCARDABLE_PAGES_EVICTED.add(counts.discardable as i64);
         counts
     }
 
@@ -1018,8 +1019,8 @@ impl Evictor {
 #[unittest::suite(name = "evictor_rust")]
 mod tests {
     use crate::vm::evictor::{
-        EvictedPageCounts, EvictionLevel, EvictionTarget, Evictor, FreePagesFunction,
-        ReclaimFunction,
+        EvictedPageCounts, EvictionLevel, EvictionTarget, Evictor, FreePagesFunction, Output,
+        ReclaimFunction, TriggerReason,
     };
     use crate::vm::scanner::AutoVmScannerDisable;
     use crate::vm::vm_cow_pages::{VmCowReclaimSuccess, VmCowReclaimType};
@@ -1537,5 +1538,53 @@ mod tests {
 
         free_count = node.free_pages();
         expect_eq!(free_count, target.min_pages_to_free);
+    }
+
+    /// Test that discardable eviction updates total and OOM eviction stats without underflow.
+    #[test]
+    fn evictor_discardable_stats_test() {
+        const EVICTION_PAGES: u64 = 20;
+
+        // Hold `AutoVmScannerDisable` so the global evictor cannot modify global kcounters
+        // concurrently while this test snapshots `Evictor::get_global_stats`.
+        let _scanner_disable = AutoVmScannerDisable::new();
+        stack_pin_init!(let test_node = TestPmmNode::new(true));
+
+        let eviction_bytes = EVICTION_PAGES * page::SIZE as u64;
+        let stats_before = Evictor::get_global_stats();
+
+        // Non-OOM discardable eviction should increment total discardable evictions (reflected in
+        // `discarded_other`) without incrementing `discarded_oom`.
+        let non_oom_result = test_node.evictor.evict_synchronous(
+            eviction_bytes,
+            0,
+            EvictionLevel::IncludeNewest,
+            Output::NoPrint,
+            TriggerReason::Other,
+        );
+        let stats_after_non_oom = Evictor::get_global_stats();
+        expect_eq!(non_oom_result.counts.discardable, EVICTION_PAGES);
+        expect_eq!(stats_after_non_oom.discarded_oom, stats_before.discarded_oom);
+        expect_eq!(
+            stats_after_non_oom.discarded_other,
+            stats_before.discarded_other + non_oom_result.counts.discardable
+        );
+
+        // OOM discardable eviction should increment both total and OOM discardable counters so
+        // `discarded_oom` increases and `discarded_other` remains unchanged without underflowing.
+        let oom_result = test_node.evictor.evict_synchronous(
+            eviction_bytes,
+            0,
+            EvictionLevel::IncludeNewest,
+            Output::NoPrint,
+            TriggerReason::OOM,
+        );
+        let stats_after_oom = Evictor::get_global_stats();
+        expect_eq!(oom_result.counts.discardable, EVICTION_PAGES);
+        expect_eq!(
+            stats_after_oom.discarded_oom,
+            stats_after_non_oom.discarded_oom + oom_result.counts.discardable
+        );
+        expect_eq!(stats_after_oom.discarded_other, stats_after_non_oom.discarded_other);
     }
 }
