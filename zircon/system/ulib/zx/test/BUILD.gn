@@ -2,18 +2,9 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-import("//build/testing/bootfs_test.gni")
-
 group("tests") {
   testonly = true
   deps = [ ":zx-test-package-pkg" ]
-}
-
-# Kept in GN for //src/bringup/tests:bootfs-tests (fx_bootfs_test is
-# noGNEquivalent in bazel2gn).
-bootfs_test("zx-bootfs-test") {
-  name = "zx-test"
-  deps = [ ":zx-test" ]
 }
 
 ## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##
@@ -62,15 +53,6 @@ cc_test_executable("zx-test") {
   ]
   testonly = true
   emit_tool_path = false
-  metadata = {
-    distribution_entries = [
-      {
-        source = rebase_path("$root_out_dir/zx-test", root_build_dir)
-        destination = "test/zx-test"
-        label = get_label_info(":zx-test", "label_with_toolchain")
-      },
-    ]
-  }
 }
 
 renamed_binary("zx-test-packaged") {

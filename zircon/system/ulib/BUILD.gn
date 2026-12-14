@@ -17,10 +17,26 @@ import("//build/fuzz.gni")
 bazel_test_suite("bazel_tests") {
   tests = [ "//zircon/system/ulib/..." ]
   exclude_tests = [
-    # Packaged into bringup bootfs via GN //src/bringup/tests:bootfs-tests,
-    # not core/minimal images.
+    # Exported by :bazel_bootfs_tests instead, only in builds that install
+    # them in BootFS.
     "//zircon/system/ulib/test-utils/test:test-utils-bootfs-test",
+    "//zircon/system/ulib/trace-reader/test:trace-reader-test-bootfs-test",
     "//zircon/system/ulib/zx/test:zx-bootfs-test",
+    "//zircon/system/ulib/zxtest/test:zxtest-bootfs-test",
+  ]
+}
+
+# Exports the migrated Bazel `fx_bootfs_test()`s to `tests.json`, only in
+# builds whose product includes the bringup BootFS test files package, which is
+# where the tests are installed (see //src/bringup/tests/BUILD.bazel).
+# `:bazel_tests` excludes them for that reason.
+bazel_test_suite("bazel_bootfs_tests") {
+  visibility = [ "//src/bringup/tests:*" ]
+  tests = [
+    "//zircon/system/ulib/test-utils/test:test-utils-bootfs-test",
+    "//zircon/system/ulib/trace-reader/test:trace-reader-test-bootfs-test",
+    "//zircon/system/ulib/zx/test:zx-bootfs-test",
+    "//zircon/system/ulib/zxtest/test:zxtest-bootfs-test",
   ]
 }
 

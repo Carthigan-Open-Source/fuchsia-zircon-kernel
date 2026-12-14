@@ -18,8 +18,6 @@ load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
 
 package(default_applicable_licenses = ["//:license"])
 
-# GN's bootfs_test() expects the binary at test/zx-test via distribution_entries metadata, which cc_test_executable() omits.
-# @bazel2gn:raw_attribute:metadata = { distribution_entries = [ { source = rebase_path("$root_out_dir/zx-test", root_build_dir) destination = "test/zx-test" label = get_label_info(":zx-test", "label_with_toolchain") } ] }
 fx_cc_test_binary(
     name = "zx-test",
     srcs = [
@@ -84,4 +82,5 @@ fx_bootfs_test(
     name = "zx-bootfs-test",
     binary = ":zx-test",
     test_name = "zx-test",
+    visibility = ["//src/bringup/tests:__pkg__"],
 )
