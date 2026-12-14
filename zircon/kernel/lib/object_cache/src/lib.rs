@@ -16,11 +16,12 @@
 //! or locally stateful (`SlabAllocator`, carrying per-instance state). Slabs must have a
 //! power-of-two `SLAB_SIZE` and be aligned to `SLAB_SIZE`.
 //!
-//! # Orphan Slab Support
+//! # Lifetime Contract
 //!
-//! An `ObjectCache` using a `GlobalSlabAllocator` can be dropped before all objects allocated from
-//! it have been freed. Active slabs are marked as orphans when the cache is dropped, and each
-//! orphan slab frees itself back to the global allocator once its last allocated object is freed.
+//! Every object allocated from an `ObjectCache` must be destroyed, and the completion of its
+//! deallocation (`UniquePtr::drop`, `fbl::Recyclable::recycle`, or `ObjectCache::delete_raw`,
+//! including any triggered slab release) must happen-before the `ObjectCache` begins dropping.
+//! Orphan slabs are not supported.
 
 use crate::arch_rs::curr_cpu_num;
 use crate::counters::define_kcounter;
@@ -37,7 +38,6 @@ use core::mem::{ManuallyDrop, MaybeUninit, align_of, size_of};
 use core::ops::{Deref, DerefMut};
 use core::pin::Pin;
 use core::ptr::NonNull;
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use fbl::{
     Array, Canary, DefaultObjectTag, DoublyLinkedList, DoublyLinkedListContainable,
     DoublyLinkedListNode, HasRefCount, ManagedPtr, MutPtr, PtrTraits, Recyclable, RefCounted,
@@ -64,14 +64,14 @@ define_kcounter!(CACHE_SLAB_FREED, "cache.slab.freed", Sum);
 /// - `SLAB_SIZE` is a power of two.
 /// - `allocate` returns a valid, writable, exclusively owned block of at least `SLAB_SIZE`
 ///   bytes aligned to `SLAB_SIZE`.
-/// - `IS_STATEFUL` accurately indicates whether `Slab::destroy` must dereference
-///   `object_cache` (`true`, meaning slabs cannot outlive their `ObjectCache`) or may run on
-///   an orphan slab after the cache is dropped (`false`, using `release_global`).
+/// - When `IS_STATEFUL` is `false`, `release_global` and `count_slab_free_global` must be
+///   overridden (not left at the default `unreachable!()`), and `release_global` must safely
+///   release slabs allocated from any instance of `Self` without an `&self` reference.
 pub unsafe trait SlabAllocator {
     /// Size of each slab in bytes. Must be a power of two.
     const SLAB_SIZE: usize;
 
-    /// True if this allocator carries per-instance state and cannot outlive its `ObjectCache`.
+    /// True if this allocator carries per-instance state and requires `&self` to release slabs.
     const IS_STATEFUL: bool = true;
 
     /// Allocates a new slab aligned to `Self::SLAB_SIZE`.
@@ -96,27 +96,24 @@ pub unsafe trait SlabAllocator {
     /// Increments the slab free counter.
     fn count_slab_free(&self);
 
-    /// Releases an orphan slab without an `ObjectCache` instance.
+    /// Releases a slab without an `ObjectCache` instance when `IS_STATEFUL` is `false`.
     ///
     /// # Safety
     ///
-    /// `slab` must be the base address of an orphan slab allocated from this global allocator.
+    /// `slab` must be the base address of a slab allocated from this global allocator that is no
+    /// longer in use (no live references or concurrent/subsequent accesses, and not already
+    /// released).
     unsafe fn release_global(_slab: NonNull<u8>) {
-        unreachable!("stateful allocator cannot release orphan slabs");
+        unreachable!("stateful allocator has no global release");
     }
 
-    /// Increments the object free counter for an orphan slab.
-    fn count_object_free_global() {
-        unreachable!("stateful allocator cannot free objects on orphan slabs");
-    }
-
-    /// Increments the slab free counter for an orphan slab.
+    /// Increments the slab free counter when `IS_STATEFUL` is `false`.
     fn count_slab_free_global() {
-        unreachable!("stateful allocator cannot free orphan slabs");
+        unreachable!("stateful allocator has no global slab free counter");
     }
 }
 
-/// Trait for stateless / globally stateful slab allocators that support orphan slabs.
+/// Trait for stateless / globally stateful slab allocators.
 ///
 /// # Safety
 ///
@@ -125,7 +122,7 @@ pub unsafe trait SlabAllocator {
 /// - `allocate` returns a valid, writable, exclusively owned block of at least `SLAB_SIZE`
 ///   bytes aligned to `SLAB_SIZE`.
 /// - Slabs allocated by `allocate` can be freed via `release` without an `ObjectCache`
-///   instance, allowing orphan slabs to outlive the cache.
+///   instance.
 pub unsafe trait GlobalSlabAllocator: Default {
     /// Size of each slab in bytes. Must be a power of two.
     const SLAB_SIZE: usize;
@@ -153,8 +150,9 @@ pub unsafe trait GlobalSlabAllocator: Default {
     fn count_slab_free();
 }
 
-// SAFETY: `G` upholds the `GlobalSlabAllocator` alignment, size, and validity invariants, and
-// stateless / globally stateful allocators support orphan slabs (`IS_STATEFUL == false`).
+// SAFETY: `G` upholds the `GlobalSlabAllocator` alignment, size, and validity invariants; setting
+// `IS_STATEFUL = false` is valid because `release_global` and `count_slab_free_global` are
+// overridden below and delegate directly to `G` without an instance reference.
 unsafe impl<G: GlobalSlabAllocator> SlabAllocator for G {
     const SLAB_SIZE: usize = G::SLAB_SIZE;
     const IS_STATEFUL: bool = false;
@@ -195,16 +193,12 @@ unsafe impl<G: GlobalSlabAllocator> SlabAllocator for G {
 
     /// # Safety
     ///
-    /// `slab` must be the base address of an orphan slab allocated from `G`.
+    /// `slab` must be the base address of a slab allocated from `G` that is no longer in use (no
+    /// live references or concurrent/subsequent accesses, and not already released).
     #[inline]
     unsafe fn release_global(slab: NonNull<u8>) {
         // SAFETY: Caller upholds the `SlabAllocator::release_global` contract.
         unsafe { G::release(slab) };
-    }
-
-    #[inline]
-    fn count_object_free_global() {
-        G::count_object_free();
     }
 
     #[inline]
@@ -215,7 +209,7 @@ unsafe impl<G: GlobalSlabAllocator> SlabAllocator for G {
 
 /// The default allocator for `ObjectCache`. Allocates page-sized slabs from the PMM.
 ///
-/// This allocator is globally stateful, allowing orphan slabs.
+/// This allocator is globally stateful.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct DefaultAllocator;
 
@@ -380,8 +374,11 @@ impl<T, A: SlabAllocator> UniquePtr<T, A> {
     ///
     /// # Safety
     ///
-    /// `ptr` must be a valid, uniquely owned pointer to a `T` allocated from an
-    /// `ObjectCache<T, _, A>`.
+    /// - `ptr` must be a valid, uniquely owned pointer to a `T` allocated from an
+    ///   `ObjectCache<T, _, A>`.
+    /// - The owning `ObjectCache` must remain alive (must not begin dropping, including from
+    ///   within `T::drop`) until dropping the returned `UniquePtr` completes (or it is passed back
+    ///   to `into_raw` or leaked), and that completion must happen-before the cache drops.
     #[inline]
     pub unsafe fn from_raw(ptr: *mut T) -> Self {
         // SAFETY: Caller guarantees `ptr` is non-null and valid.
@@ -424,7 +421,9 @@ impl<T, A: SlabAllocator> DerefMut for UniquePtr<T, A> {
 impl<T, A: SlabAllocator> Drop for UniquePtr<T, A> {
     fn drop(&mut self) {
         // SAFETY: `self.ptr` is uniquely owned by `self` and was allocated from an
-        // `ObjectCache<T, _, A>`.
+        // `ObjectCache<T, _, A>`. By the `ObjectCache` constructor contract (and
+        // `UniquePtr::from_raw`), the owning cache stays alive until `delete_raw` returns, and
+        // `delete_raw`'s return happens-before the cache drops.
         unsafe {
             core::ptr::drop_in_place(self.ptr.as_ptr());
             SingleCache::<T, A>::delete_raw(self.ptr);
@@ -492,13 +491,17 @@ macro_rules! impl_object_cache_deletable {
         unsafe impl ::fbl::Recyclable for $ty {
             /// # Safety
             ///
-            /// `ptr` must be the last reference to a valid, initialized `Self` allocated from an
-            /// `ObjectCache<Self, _, $alloc>`.
+            /// - `ptr` must be the last reference to a valid, initialized `Self` allocated from an
+            ///   `ObjectCache<Self, _, $alloc>`.
+            /// - The owning `ObjectCache` must remain alive (must not begin dropping, including
+            ///   from within `Self::drop`) until `recycle` returns, and its return must
+            ///   happen-before the cache drops.
             unsafe fn recycle(ptr: ::core::ptr::NonNull<Self>) {
                 type Cache<T> =
                     $crate::object_cache::ObjectCache<T, $crate::object_cache::Single, $alloc>;
                 // SAFETY: `ptr` is the last reference to a valid, initialized `Self` allocated
-                // from an `ObjectCache<Self, _, $alloc>`.
+                // from an `ObjectCache<Self, _, $alloc>`, and by the caller's contract the owning
+                // cache stays alive until `delete_raw` returns (happening-before cache drop).
                 unsafe {
                     ::core::ptr::drop_in_place(ptr.as_ptr());
                     Cache::<Self>::delete_raw(ptr);
@@ -613,11 +616,13 @@ struct SlabControl<T, A: SlabAllocator> {
     ref_count: RefCounted,
     #[pin]
     list_node: DoublyLinkedListNode<Slab<T, A>>,
-    orphan_flag: AtomicBool,
+    // Safety invariant: Immutable after `Slab::try_new`; non-null, properly aligned, pinned
+    // pointer to the initialized owning `SingleCache<T, A>` with shared-read provenance (interior
+    // mutability via `UnsafeCell` / `KCell` / `KMutex`). Remains valid to read as
+    // `&SingleCache<T, A>` until `SingleCache::drop` begins.
+    object_cache: NonNull<SingleCache<T, A>>,
     #[mutex]
     lock: KMutex<TrackedMutex>,
-    #[guarded_by(lock)]
-    object_cache: NonNull<SingleCache<T, A>>,
     #[pin]
     #[guarded_by(lock)]
     free_list: FreeList<T>,
@@ -656,10 +661,15 @@ impl<T, A: SlabAllocator> DoublyLinkedListContainable<Slab<T, A>> for Slab<T, A>
 unsafe impl<T, A: SlabAllocator> Recyclable for Slab<T, A> {
     /// # Safety
     ///
-    /// `ptr` must be the last `RefPtr` reference to this `Slab`.
+    /// - `ptr` must be the last `RefPtr` reference to this `Slab`.
+    /// - When `A::IS_STATEFUL` is `true`, `SingleCache::drop` must not have begun (`SingleCache`
+    ///   teardown destroys retained stateful slabs via `Slab::destroy_with_allocator` instead of
+    ///   dropping their final `RefPtr`).
     #[inline]
     unsafe fn recycle(ptr: NonNull<Self>) {
-        // SAFETY: `ptr` is the last `RefPtr` reference to this `Slab`.
+        // SAFETY: Forwarded from `Recyclable::recycle`'s `# Safety` contract (and by the
+        // `ObjectCache` constructor contract, all other `RefPtr<Slab>` drops complete before
+        // `SingleCache::drop` begins).
         unsafe { Self::destroy(ptr) };
     }
 }
@@ -741,9 +751,8 @@ impl<T, A: SlabAllocator> Slab<T, A> {
                 canary: Canary::new(),
                 ref_count: RefCounted::new(),
                 list_node: DoublyLinkedListNode::new(),
-                orphan_flag: AtomicBool::new(false),
+                object_cache,
                 lock <- KMutex::init(),
-                object_cache: KCell::new(object_cache),
                 free_list <- KCell::pin_init(FreeList::new()),
             }),
         });
@@ -782,8 +791,37 @@ impl<T, A: SlabAllocator> Slab<T, A> {
     ///
     /// # Safety
     ///
-    /// `ptr` must point to a valid `Slab` whose last `RefPtr` reference is being released.
+    /// - `ptr` must point to a valid `Slab` whose last `RefPtr` reference is being released.
+    /// - When `A::IS_STATEFUL` is `true`, `SlabControl::object_cache` must remain valid to
+    ///   dereference as `&SingleCache<T, A>` for the duration of this call (i.e.
+    ///   `SingleCache::drop` has not begun).
     unsafe fn destroy(ptr: NonNull<Self>) {
+        // SAFETY: Forwarded from `Slab::destroy`'s `# Safety` contract.
+        unsafe { Self::destroy_inner(ptr, None) };
+    }
+
+    /// Destructs the slab and returns its memory using `allocator` directly without dereferencing
+    /// `SlabControl::object_cache`.
+    ///
+    /// # Safety
+    ///
+    /// - `ptr` must point to a valid, uniquely owned `Slab` whose sole remaining `RefPtr` was
+    ///   consumed via `RefPtr::into_raw`.
+    /// - When `A::IS_STATEFUL` is `true`, `allocator` must be the allocator that allocated `ptr`.
+    unsafe fn destroy_with_allocator(ptr: NonNull<Self>, allocator: &A) {
+        // SAFETY: Forwarded from `Slab::destroy_with_allocator`'s `# Safety` contract.
+        unsafe { Self::destroy_inner(ptr, Some(allocator)) };
+    }
+
+    /// Shared implementation for [`Self::destroy`] and [`Self::destroy_with_allocator`].
+    ///
+    /// # Safety
+    ///
+    /// - `ptr` must point to a valid, uniquely owned `Slab` with no remaining live `RefPtr`s.
+    /// - When `A::IS_STATEFUL` is `true`, either `allocator` is `Some` pointing to the allocator
+    ///   that allocated `ptr`, or `allocator` is `None` and `SlabControl::object_cache` is valid
+    ///   to dereference as `&SingleCache<T, A>` for the duration of this call.
+    unsafe fn destroy_inner(ptr: NonNull<Self>, allocator: Option<&A>) {
         let _trace = crate::ktrace::begin_scope_cond!(
             TRACE_LEVEL >= DETAIL,
             "kernel:sched",
@@ -793,19 +831,9 @@ impl<T, A: SlabAllocator> Slab<T, A> {
         let slab_ptr = core::ptr::with_exposed_provenance_mut::<Self>(ptr.addr().get());
         // SAFETY: `ptr` is non-null, so `slab_ptr` with the same address is non-null.
         let slab_nonnull = unsafe { NonNull::new_unchecked(slab_ptr) };
-        // SAFETY: `slab_nonnull` is valid and uniquely owned by `destroy` when the last `RefPtr`
-        // drops.
-        let slab_ref = unsafe { slab_nonnull.as_ref() };
-
-        // Slabs cannot be orphaned when the allocator is stateful.
-        debug_assert!(!A::IS_STATEFUL || !slab_ref.is_orphan());
-
-        // The lock should not be held or acquired when the slab is being destroyed.
-        // SAFETY: `slab_ptr` is valid and uniquely owned here, with full-slab mutable provenance.
-        let object_cache = unsafe {
-            let mut slab_pin = Pin::new_unchecked(&mut *slab_ptr);
-            *slab_pin.as_mut().project().control.project().object_cache.get_inner_mut()
-        };
+        // SAFETY: `slab_nonnull` is valid and uniquely owned here, and `object_cache` is
+        // immutable for the lifetime of the slab.
+        let object_cache = unsafe { slab_nonnull.as_ref() }.control.object_cache;
 
         let base_raw = Self::base_ptr(slab_ptr);
         // SAFETY: `slab_ptr` is valid and uniquely owned; `PinnedDrop` checks `is_empty()` and
@@ -819,16 +847,26 @@ impl<T, A: SlabAllocator> Slab<T, A> {
         let base = unsafe { NonNull::new_unchecked(base_raw) };
 
         if A::IS_STATEFUL {
-            // SAFETY: Stateful allocators never orphan slabs, so `object_cache` outlives `Slab`.
-            let cache = unsafe { object_cache.as_ref() };
-            cache.allocator.count_slab_free();
-            // SAFETY: `base` was allocated from `cache.allocator`.
+            let alloc = match allocator {
+                Some(alloc) => alloc,
+                None => {
+                    // SAFETY: By this function's contract and `SlabControl::object_cache`'s safety
+                    // invariant, the owning `SingleCache` is aligned, pinned, initialized, and
+                    // still live (not yet dropping) with no conflicting `&mut` borrow, and
+                    // `object_cache` carries shared-read provenance.
+                    &unsafe { object_cache.as_ref() }.allocator
+                }
+            };
+            alloc.count_slab_free();
+            // SAFETY: `base` was allocated from `alloc` and is no longer in use after
+            // `drop_in_place` above.
             unsafe {
-                cache.allocator.release(base);
+                alloc.release(base);
             }
         } else {
             A::count_slab_free_global();
-            // SAFETY: `base` was allocated from global allocator `A`.
+            // SAFETY: `base` was allocated from global allocator `A` and is no longer in use after
+            // `drop_in_place` above.
             unsafe {
                 A::release_global(base);
             }
@@ -838,15 +876,6 @@ impl<T, A: SlabAllocator> Slab<T, A> {
     #[inline]
     fn in_container(&self) -> bool {
         self.control.list_node.in_container()
-    }
-
-    fn set_orphan(&self) {
-        let _trace = crate::ktrace::begin_scope_cond!(
-            TRACE_LEVEL >= DETAIL,
-            "kernel:sched",
-            "Slab::SetOrphan"
-        );
-        self.control.orphan_flag.store(true, Ordering::SeqCst);
     }
 
     #[inline]
@@ -862,11 +891,6 @@ impl<T, A: SlabAllocator> Slab<T, A> {
     #[inline]
     fn is_full(free_list: &FreeList<T>) -> bool {
         free_list.is_empty()
-    }
-
-    #[inline]
-    fn is_orphan(&self) -> bool {
-        self.control.orphan_flag.load(Ordering::SeqCst)
     }
 
     /// Returns a reference to a slab given a pointer to an entry.
@@ -887,9 +911,9 @@ impl<T, A: SlabAllocator> Slab<T, A> {
         }
     }
 
-    // Allocates an entry from the slab and moves the slab to the appropriate
-    // list in the cache. The caller must hold a reference to this slab.
-    fn allocate(&self) -> Result<NonNull<Entry<T>>, Status> {
+    // Allocates an entry from the slab and moves the slab to the appropriate list in
+    // `object_cache`. The caller must hold a reference to this slab.
+    fn allocate(&self, object_cache: &SingleCache<T, A>) -> Result<NonNull<Entry<T>>, Status> {
         let _trace = crate::ktrace::begin_scope_cond!(
             TRACE_LEVEL >= DETAIL,
             "kernel:sched",
@@ -897,7 +921,6 @@ impl<T, A: SlabAllocator> Slab<T, A> {
         );
 
         ksync::lock!(let mut slab_guard = self.control.lock_lock());
-        debug_assert!(!self.is_orphan());
 
         // Retry on another slab if another thread allocated the last object in
         // this slab between releasing the object cache lock in `get_slab` and
@@ -906,8 +929,7 @@ impl<T, A: SlabAllocator> Slab<T, A> {
             return Err(Status::NO_MEMORY);
         }
 
-        // SAFETY: `!self.is_orphan()` holds under `self.control.lock`, so `object_cache` is alive.
-        let object_cache = unsafe { slab_guard.fields().object_cache.as_ref() };
+        debug_assert!(core::ptr::eq(self.control.object_cache.as_ptr(), object_cache));
         ksync::lock!(let mut cache_guard = object_cache.lock_lock());
 
         // Retry on another slab if another thread removed this slab from the
@@ -942,8 +964,9 @@ impl<T, A: SlabAllocator> Slab<T, A> {
             }
         }
 
-        // The allocated object maintains a reference to prevent prematurely
-        // releasing the slab in back reference scenarios.
+        // The allocated object maintains a reference so the slab stays alive until
+        // `SingleCache::delete_raw` releases it after `Slab::free` (including if
+        // `remove_slab_locked` trims the slab once empty).
         RefPtr::add_ref(self);
 
         object_cache.allocator.count_object_allocation();
@@ -966,86 +989,47 @@ impl<T, A: SlabAllocator> Slab<T, A> {
             Self::available_objects(control_guard.fields().free_list) < Self::ENTRIES_PER_SLAB
         );
 
-        // If the cache containing this slab was destroyed while destroying the
-        // last object in the cache (e.g. back reference) this slab will be marked
-        // orphan and should not attempt to access the object cache.
-        if self.is_orphan() {
-            // Just return the entry to the free list and release the additional
-            // reference to the orphan slab.
-            // SAFETY: `entry` is a valid freed entry in this slab and not currently in any list.
+        // SAFETY: By `SlabControl::object_cache`'s safety invariant and the `ObjectCache`
+        // constructor contract, `object_cache` is non-null, aligned, initialized, and pinned with
+        // shared-read provenance, and this deallocation's completion happens-before
+        // `SingleCache::drop`, so no drop or conflicting `&mut` borrow is active.
+        let object_cache = unsafe { self.control.object_cache.as_ref() };
+        object_cache.canary.assert();
+
+        {
+            ksync::lock!(let mut cache_guard = object_cache.lock_lock());
+
+            let was_full = Self::is_full(control_guard.fields().free_list);
+            // SAFETY: `entry` is a valid freed entry in this slab and not in any list.
             unsafe {
                 control_guard.as_mut().fields_mut().free_list.as_mut().push_front_raw(entry);
             }
-            A::count_object_free_global();
-        } else {
-            // Our ObjectCache instance was alive while we held our lock, and our
-            // slab must be a member of either the full or partial lists (meaning
-            // that an ObjectCache in the process of destructing will need to bounce
-            // through our lock on its way out).
-            //
-            // Increment the free operation in-flight count in our OC. This
-            // guarantees that we will have a chance to fully release our OC's lock
-            // and properly synchronize with the OC destructor in the case that we
-            // end up moving our slab to the free list, or removing it entirely from
-            // the object cache, just before we drop the lock. Disable preemption
-            // while we do this. We don't want the destructor spinning waiting for
-            // us to drop the in-flight count if we become preempted during this
-            // operation.
-            // SAFETY: `!self.is_orphan()` holds under `self.control.lock`, so `object_cache` is
-            // alive and valid.
-            let object_cache = unsafe { control_guard.fields().object_cache.as_ref() };
-            object_cache.canary.assert();
-            let _preempt_disable = AutoPreemptDisabler::new();
-            object_cache.slab_free_ops_in_flight.fetch_add(1, Ordering::Release);
+            let is_empty = Self::is_empty(control_guard.fields().free_list);
 
-            {
-                // Explicit scope for the OC guard.
-                ksync::lock!(let mut cache_guard = object_cache.lock_lock());
-
-                let was_full = Self::is_full(control_guard.fields().free_list);
-                // SAFETY: `entry` is a valid freed entry in this slab and not in any list.
-                unsafe {
-                    control_guard.as_mut().fields_mut().free_list.as_mut().push_front_raw(entry);
+            let mut cache_fields = cache_guard.as_mut().fields_mut();
+            if was_full || is_empty {
+                let erased = if was_full {
+                    // SAFETY: `self` was full, so it is in `full_list`.
+                    unsafe { cache_fields.full_list.as_mut().erase(self) }
+                } else {
+                    // SAFETY: `self` was partial, so it is in `partial_list`.
+                    unsafe { cache_fields.partial_list.as_mut().erase(self) }
                 }
-                let is_empty = Self::is_empty(control_guard.fields().free_list);
+                .expect("slab in source list");
 
-                // This slab may have been orphaned while blocking on the cache lock
-                // above if the cache destructor ran concurrently with this free
-                // operation.
-                if !self.is_orphan() {
-                    let mut cache_fields = cache_guard.as_mut().fields_mut();
-                    if was_full || is_empty {
-                        let erased = if was_full {
-                            // SAFETY: `self` was full and not orphaned, so it is in `full_list`.
-                            unsafe { cache_fields.full_list.as_mut().erase(self) }
-                        } else {
-                            // SAFETY: `self` was partial and not orphaned, so it is in
-                            // `partial_list`.
-                            unsafe { cache_fields.partial_list.as_mut().erase(self) }
-                        }
-                        .expect("slab in source list");
-
-                        if is_empty {
-                            cache_fields.empty_list.as_mut().push_front(erased);
-                        } else {
-                            cache_fields.partial_list.as_mut().push_front(erased);
-                        }
-                    }
-
-                    if is_empty && object_cache.should_trim_locked(&cache_fields) {
-                        SingleCache::remove_slab_locked(&mut cache_fields, self);
-                    }
+                if is_empty {
+                    cache_fields.empty_list.as_mut().push_front(erased);
+                } else {
+                    cache_fields.partial_list.as_mut().push_front(erased);
                 }
             }
 
-            object_cache.allocator.count_object_free();
-
-            // Drop the in-flight count back to what it was, and never attempt to
-            // touch our object cache again. It might already be in the process of
-            // destructing.
-            let prev = object_cache.slab_free_ops_in_flight.fetch_sub(1, Ordering::Release);
-            debug_assert_ne!(prev, 0);
+            if is_empty && object_cache.should_trim_locked(&cache_fields) {
+                SingleCache::remove_slab_locked(&mut cache_fields, self);
+            }
         }
+
+        object_cache.allocator.count_object_free();
     }
 }
 
@@ -1055,7 +1039,6 @@ impl<T, A: SlabAllocator> Slab<T, A> {
 pub struct SingleCache<T, A: SlabAllocator = DefaultAllocator> {
     canary: Canary<{ magic(b"obj$") }>,
     reserve_slabs: usize,
-    slab_free_ops_in_flight: AtomicU32,
     #[mutex]
     lock: KMutex<TrackedMutex>,
     #[guarded_by(lock)]
@@ -1097,69 +1080,46 @@ impl<T, A: SlabAllocator> PinnedDrop for SingleCache<T, A> {
             "ObjectCache::~ObjectCache"
         );
 
-        let this = self.as_ref().get_ref();
-        let (full_list_ptr, partial_list_ptr) = {
-            ksync::lock!(let guard = this.lock_lock());
-            let fields = guard.fields();
-
-            // Slabs cannot be orphaned if the allocator is stateful, since the
-            // allocator state is destroyed when this destructor completes.
-            debug_assert!(!A::IS_STATEFUL || fields.full_list.is_empty());
-            debug_assert!(!A::IS_STATEFUL || fields.partial_list.is_empty());
-
-            // Mark active slabs orphan. Threads racing in `Slab::free` may not observe
-            // this state before attempting to acquire the cache lock.
-            for slab in fields.full_list.iter() {
-                slab.set_orphan();
-            }
-            for slab in fields.partial_list.iter() {
-                slab.set_orphan();
-            }
-            let token = guard.token();
-            // SAFETY: `guard` holds `this.lock`, and after all slabs in `full_list` and
-            // `partial_list` are marked orphan above, no thread in `Slab::free` will
-            // mutate `full_list` or `partial_list`.
-            unsafe { (this.full_list.as_ptr(token), this.partial_list.as_ptr(token)) }
-        };
-
-        // Wait for any threads racing in `Slab::free` to release their slab locks to
-        // ensure that the cache lock is not destroyed while they hold it.
-        // SAFETY: All slabs in `full_list` and `partial_list` were marked orphan under
-        // `this.lock` above, so no thread in `Slab::free` will mutate either list.
-        for slab in unsafe { (*full_list_ptr).iter() } {
-            ksync::lock!(let _guard = slab.control.lock_lock());
-        }
-        for slab in unsafe { (*partial_list_ptr).iter() } {
-            ksync::lock!(let _guard = slab.control.lock_lock());
-        }
-
-        // Finally, wait until the `slab_free_ops_in_flight` count hits zero before
-        // calling `self.project()` (which forms `&mut AtomicU32` on
-        // `slab_free_ops_in_flight`). There is an extremely small chance that there is
-        // a thread still in the process of releasing our `lock` which we contested
-        // during the "orphan" pass above. If we failed to synchronize with this thread
-        // (because we had already moved our slab to the free list, or removed it
-        // entirely), the `slab_free_ops_in_flight` count provides us one last way to
-        // make sure that this thread has completely exited our lock before we allow it
-        // to become destructed. Acq/Rel semantics here guarantee that we will properly
-        // see the full release of the lock as we destruct.
-        while this.slab_free_ops_in_flight.load(Ordering::Acquire) != 0 {
-            libarch::r#yield();
-        }
-
-        // Clear all slab lists explicitly while `self` and `self.allocator` are still live.
+        // By the `ObjectCache` constructor safety contract, no allocated objects remain live and
+        // all deallocations happened-before this drop. Assert the active lists are empty in
+        // release builds too, then clear retained empty slabs while `self.allocator` is still
+        // live.
         let mut projected = self.project();
-        let mut full_list = projected.full_list.as_mut().get_pinned_mut();
+        let full_list = projected.full_list.as_mut().get_pinned_mut();
         let mut empty_list = projected.empty_list.as_mut().get_pinned_mut();
-        let mut partial_list = projected.partial_list.as_mut().get_pinned_mut();
-        full_list.as_mut().clear();
-        empty_list.as_mut().clear();
-        partial_list.as_mut().clear();
+        let partial_list = projected.partial_list.as_mut().get_pinned_mut();
+        assert!(full_list.is_empty(), "ObjectCache dropped with full slabs still allocated");
+        assert!(partial_list.is_empty(), "ObjectCache dropped with partial slabs still allocated");
+        if A::IS_STATEFUL {
+            let allocator: &A = projected.allocator;
+            // Destroy directly with `allocator` instead of `RefPtr::drop` -> `Slab::destroy`:
+            // `self.project()` creates `&mut` references to non-pinned fields (including
+            // `allocator`), which invalidates `SlabControl::object_cache` under Stacked Borrows.
+            while let Some(slab) = empty_list.as_mut().pop_front() {
+                debug_assert!(slab.ref_count().ref_count_debug() == 1);
+                let raw = RefPtr::into_raw(slab).cast_mut();
+                // SAFETY: `RefPtr::into_raw` returns a non-null pointer to `slab`. By the
+                // `ObjectCache` constructor contract, all allocations finished freeing before this
+                // drop and no `&SingleCache` call is active, so `empty_list` holds the sole
+                // remaining `RefPtr` (`RefCounted` has no `Drop`). `allocator` allocated `slab`.
+                unsafe {
+                    Slab::destroy_with_allocator(NonNull::new_unchecked(raw), allocator);
+                }
+            }
+        } else {
+            empty_list.as_mut().clear();
+        }
     }
 }
 
 impl<T, A: SlabAllocator> SingleCache<T, A> {
-    fn new_with(reserve_slabs: usize, allocator: A) -> impl PinInit<Self, Infallible> {
+    /// # Safety
+    ///
+    /// The caller must ensure every object allocated from the resulting cache is destroyed, and
+    /// the completion of its deallocation (`UniquePtr::drop`, `fbl::Recyclable::recycle`, or
+    /// `ObjectCache::delete_raw`, including any triggered slab release) happens-before the cache
+    /// begins dropping.
+    unsafe fn new_with(reserve_slabs: usize, allocator: A) -> impl PinInit<Self, Infallible> {
         let () = Slab::<T, A>::_LAYOUT_ASSERT;
         let _trace = crate::ktrace::begin_scope_cond!(
             TRACE_LEVEL >= DETAIL,
@@ -1169,7 +1129,6 @@ impl<T, A: SlabAllocator> SingleCache<T, A> {
         pin_init!(Self {
             canary: Canary::new(),
             reserve_slabs,
-            slab_free_ops_in_flight: AtomicU32::new(0),
             lock <- KMutex::init(),
             slab_count: KCell::new(0),
             partial_list <- KCell::pin_init(SlabList::new()),
@@ -1198,7 +1157,7 @@ impl<T, A: SlabAllocator> SingleCache<T, A> {
             // thread that is either filling or releasing a slab. Retry on another
             // slab until allocation succeeds or slab allocation fails due to
             // insufficient memory.
-            if let Ok(entry) = slab.allocate() {
+            if let Ok(entry) = slab.allocate(self) {
                 // SAFETY: `entry` was just allocated from `slab`, and we construct `T` outside
                 // internal locks. If `init` fails, we return the uninitialized slot to the slab.
                 match unsafe { Entry::to_object_init(entry, init) } {
@@ -1207,7 +1166,9 @@ impl<T, A: SlabAllocator> SingleCache<T, A> {
                     }
                     Err(err) => {
                         // SAFETY: `entry` has no constructed `T`; `delete_raw` reinitializes its
-                        // list node and returns it to `slab`.
+                        // list node and returns it to `slab`. `self` is borrowed for the duration
+                        // of this call, so the owning cache stays alive until `delete_raw` returns
+                        // (happening-before any subsequent drop of `self`).
                         unsafe {
                             Self::delete_raw(entry.cast::<T>());
                         }
@@ -1227,8 +1188,10 @@ impl<T, A: SlabAllocator> SingleCache<T, A> {
     ///
     /// # Safety
     ///
-    /// `pointer` must point to a slot allocated from a `Slab<T, A>` whose `T` value has already
-    /// been destroyed.
+    /// - `pointer` must point to a slot allocated from a `Slab<T, A>` whose `T` value has already
+    ///   been destroyed.
+    /// - The owning `SingleCache` must remain alive (must not begin dropping) until this call
+    ///   returns, and its return must happen-before the cache drops.
     unsafe fn delete_raw(pointer: NonNull<T>) {
         let _trace = crate::ktrace::begin_scope_cond!(
             TRACE_LEVEL >= BASIC,
@@ -1352,19 +1315,50 @@ impl<T, A: SlabAllocator> ObjectCache<T, Single, A> {
     /// Creates an in-place initializer for a single `ObjectCache` using `A::default()`.
     ///
     /// Reserve slabs are not immediately allocated.
-    pub fn new(reserve_slabs: usize) -> impl PinInit<Self, Infallible>
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure every object allocated from the resulting cache is destroyed, and
+    /// the completion of its deallocation (`UniquePtr::drop`, `fbl::Recyclable::recycle`, or
+    /// `ObjectCache::delete_raw`, including any triggered slab release) happens-before the cache
+    /// begins dropping.
+    ///
+    /// # Panics
+    ///
+    /// Violating the `# Safety` contract is undefined behavior. As a best-effort defense-in-depth
+    /// check (for example, for quiescent leaks), `SingleCache::drop` asserts that `full_list` and
+    /// `partial_list` are empty; this is not guaranteed to fire instead of UB if a free runs
+    /// concurrently or without synchronization.
+    pub unsafe fn new(reserve_slabs: usize) -> impl PinInit<Self, Infallible>
     where
         A: Default,
     {
-        Self::new_with(reserve_slabs, A::default())
+        // SAFETY: Forwarded from `Self::new`'s `# Safety` contract.
+        unsafe { Self::new_with(reserve_slabs, A::default()) }
     }
 
     /// Creates an in-place initializer for a single `ObjectCache` with the given `allocator`.
     ///
     /// Reserve slabs are not immediately allocated.
-    pub fn new_with(reserve_slabs: usize, allocator: A) -> impl PinInit<Self, Infallible> {
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure every object allocated from the resulting cache is destroyed, and
+    /// the completion of its deallocation (`UniquePtr::drop`, `fbl::Recyclable::recycle`, or
+    /// `ObjectCache::delete_raw`, including any triggered slab release) happens-before the cache
+    /// begins dropping.
+    ///
+    /// # Panics
+    ///
+    /// Violating the `# Safety` contract is undefined behavior. As a best-effort defense-in-depth
+    /// check (for example, for quiescent leaks), `SingleCache::drop` asserts that `full_list` and
+    /// `partial_list` are empty; this is not guaranteed to fire instead of UB if a free runs
+    /// concurrently or without synchronization.
+    pub unsafe fn new_with(reserve_slabs: usize, allocator: A) -> impl PinInit<Self, Infallible> {
         pin_init!(Self {
-            inner <- SingleCache::new_with(reserve_slabs, allocator),
+            // SAFETY: `inner` is private and stays alive until `Self` drops; forwarded from
+            // `Self::new_with`'s `# Safety` contract.
+            inner <- unsafe { SingleCache::new_with(reserve_slabs, allocator) },
         })
     }
 
@@ -1406,8 +1400,10 @@ impl<T, A: SlabAllocator> ObjectCache<T, Single, A> {
     ///
     /// # Safety
     ///
-    /// `pointer` must point to a slot allocated from an `ObjectCache<T, _, A>` whose `T` value
-    /// has already been dropped in place and has not yet been returned to its slab.
+    /// - `pointer` must point to a slot allocated from an `ObjectCache<T, _, A>` whose `T` value
+    ///   has already been dropped in place and has not yet been returned to its slab.
+    /// - The owning `ObjectCache` must remain alive (must not begin dropping) until this call
+    ///   returns, and its return must happen-before the cache drops.
     pub unsafe fn delete_raw(pointer: NonNull<T>) {
         // SAFETY: Caller upholds the `delete_raw` safety preconditions.
         unsafe { SingleCache::<T, A>::delete_raw(pointer) };
@@ -1425,24 +1421,57 @@ impl<T, A: SlabAllocator> ObjectCache<T, PerCpu, A> {
     ///
     /// The `reserve_slabs` value applies to each per-CPU cache independently. Reserve slabs are
     /// not immediately allocated.
-    pub fn try_new(reserve_slabs: usize) -> Result<Self, Status>
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure every object allocated from the resulting cache is destroyed, and
+    /// the completion of its deallocation (`UniquePtr::drop`, `fbl::Recyclable::recycle`, or
+    /// `ObjectCache::delete_raw`, including any triggered slab release) happens-before the cache
+    /// begins dropping.
+    ///
+    /// # Panics
+    ///
+    /// Violating the `# Safety` contract is undefined behavior. As a best-effort defense-in-depth
+    /// check (for example, for quiescent leaks), `SingleCache::drop` asserts that `full_list` and
+    /// `partial_list` are empty; this is not guaranteed to fire instead of UB if a free runs
+    /// concurrently or without synchronization.
+    pub unsafe fn try_new(reserve_slabs: usize) -> Result<Self, Status>
     where
         A: Default,
     {
-        Self::try_new_with(reserve_slabs, A::default)
+        // SAFETY: Forwarded from `Self::try_new`'s `# Safety` contract.
+        unsafe { Self::try_new_with(reserve_slabs, A::default) }
     }
 
     /// Creates a per-CPU `ObjectCache` constructing each CPU's allocator with `factory`.
     ///
     /// The `reserve_slabs` value applies to each per-CPU cache independently. Reserve slabs are
     /// not immediately allocated.
-    pub fn try_new_with(
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure every object allocated from the resulting cache is destroyed, and
+    /// the completion of its deallocation (`UniquePtr::drop`, `fbl::Recyclable::recycle`, or
+    /// `ObjectCache::delete_raw`, including any triggered slab release) happens-before the cache
+    /// begins dropping.
+    ///
+    /// # Panics
+    ///
+    /// Violating the `# Safety` contract is undefined behavior. As a best-effort defense-in-depth
+    /// check (for example, for quiescent leaks), `SingleCache::drop` asserts that `full_list` and
+    /// `partial_list` are empty; this is not guaranteed to fire instead of UB if a free runs
+    /// concurrently or without synchronization.
+    pub unsafe fn try_new_with(
         reserve_slabs: usize,
         mut factory: impl FnMut() -> A,
     ) -> Result<Self, Status> {
         let processor_count = KernelPerCpu::processor_count();
         let cpu_caches = Array::try_new_pin_init(processor_count, || {
-            ObjectCache::<T, Single, A>::new_with(reserve_slabs, factory())
+            // SAFETY: Each element of private `cpu_caches` stays alive until `Self` drops, and
+            // `Array::try_new_pin_init` drops partially initialized elements only before `Self` is
+            // returned (before any allocation can occur). For returned caches, forwarded from
+            // `Self::try_new_with`'s `# Safety` contract.
+            unsafe { ObjectCache::<T, Single, A>::new_with(reserve_slabs, factory()) }
         })
         .map_err(|_| Status::NO_MEMORY)?;
 
@@ -1495,15 +1524,11 @@ impl<T, A: SlabAllocator> ObjectCache<T, PerCpu, A> {
 #[cfg(ktest)]
 #[unittest::suite(name = "object_cache")]
 mod tests {
-    use crate::kernel::event::{AutounsignalEvent, Event};
-    use crate::kernel::thread::{self, ThreadPtr};
+    use crate::kernel::thread::ThreadPtr;
     use crate::kernel::types::{cpu_mask_t, cpu_num_to_mask};
-    use crate::platform_rs::timer::InstantMono;
-    use core::ffi::c_void;
-    use core::sync::atomic::{AtomicI32, AtomicPtr};
+    use core::sync::atomic::{AtomicI32, Ordering};
     use fbl::Vector;
-    use pin_init::stack_pin_init;
-    use unittest::{assert_eq, assert_true, expect_eq, expect_false, expect_true};
+    use unittest::{assert_eq, assert_true, expect_eq, expect_true};
 
     static GLOBAL_ALLOCATED_SLABS: AtomicI32 = AtomicI32::new(0);
     static GLOBAL_FREED_SLABS: AtomicI32 = AtomicI32::new(0);
@@ -1532,7 +1557,7 @@ mod tests {
     }
 
     // SAFETY: `TestGlobalAllocator` delegates `page::SIZE` aligned allocation and global release
-    // to `DefaultAllocator`, allowing orphan slabs to outlive the cache.
+    // to `DefaultAllocator`.
     unsafe impl GlobalSlabAllocator for TestGlobalAllocator {
         const SLAB_SIZE: usize = DefaultAllocator::SLAB_SIZE;
 
@@ -1678,64 +1703,6 @@ mod tests {
         }
     }
 
-    static TEST_PARENT_DESTRUCTOR_COUNT: AtomicI32 = AtomicI32::new(0);
-
-    #[fbl::ref_counted]
-    #[pin_data(PinnedDrop)]
-    #[derive(fbl::Recyclable)]
-    #[repr(C)]
-    struct TestParent {
-        #[pin]
-        allocator: ObjectCache<Child, Single, TestGlobalAllocator>,
-    }
-
-    #[pinned_drop]
-    impl PinnedDrop for TestParent {
-        fn drop(self: Pin<&mut Self>) {
-            TEST_PARENT_DESTRUCTOR_COUNT.fetch_add(1, Ordering::SeqCst);
-        }
-    }
-
-    #[fbl::ref_counted]
-    #[repr(C)]
-    struct Child {
-        parent: RefPtr<TestParent>,
-    }
-
-    impl_object_cache_deletable!(Child, TestGlobalAllocator);
-
-    impl Child {
-        fn new(parent: RefPtr<TestParent>) -> Self {
-            Self { ref_count: RefCounted::new(), __fbl_ref_counted_guard: (), parent }
-        }
-    }
-
-    impl TestParent {
-        const OBJECTS_PER_SLAB: usize =
-            ObjectCache::<Child, Single, TestGlobalAllocator>::OBJECTS_PER_SLAB;
-        const RESERVE_SLABS: usize = 1;
-
-        fn try_new() -> Result<RefPtr<Self>, Status> {
-            fbl::pin_make_ref_counted!(TestParent {
-                allocator <- ObjectCache::new(Self::RESERVE_SLABS),
-            })
-            .map_err(|_| Status::NO_MEMORY)
-        }
-
-        fn allocate(this: &RefPtr<Self>) -> Result<RefPtr<Child>, Status> {
-            let child = this.allocator.allocate(Child::new(this.clone()))?;
-            Ok(UniquePtr::into_ref_ptr(child))
-        }
-
-        fn reset_counts() {
-            TEST_PARENT_DESTRUCTOR_COUNT.store(0, Ordering::SeqCst);
-        }
-
-        fn destructor_count() -> i32 {
-            TEST_PARENT_DESTRUCTOR_COUNT.load(Ordering::SeqCst)
-        }
-    }
-
     struct AffinityGuard {
         thread: ThreadPtr,
         original_mask: cpu_mask_t,
@@ -1871,17 +1838,25 @@ mod tests {
     trait TestCacheMode<A: TestAllocatorCounts>: Sized {
         type Cache: TestCache<A>;
 
-        fn create_cache(retain_slabs: usize) -> Option<Self::Cache>;
+        /// # Safety
+        ///
+        /// The caller must ensure every object allocated from the returned cache is destroyed, and
+        /// its deallocation completes in a happens-before relationship before the cache drops.
+        unsafe fn create_cache(retain_slabs: usize) -> Option<Self::Cache>;
     }
 
     impl<A: TestAllocatorCounts> TestCacheMode<A> for Single {
         type Cache = Pin<Array<ObjectCache<TestObject, Single, A>>>;
 
-        fn create_cache(retain_slabs: usize) -> Option<Self::Cache> {
+        unsafe fn create_cache(retain_slabs: usize) -> Option<Self::Cache> {
             // Heap-pin in a 1-element `Array` since a pinned `ObjectCache<_, Single, _>` cannot be
             // returned by value.
             Array::try_new_pin_init(1, || {
-                ObjectCache::<TestObject, Single, A>::new_with(retain_slabs, A::make(10, 20))
+                // SAFETY: The sole element stays alive until the returned `Array` drops; forwarded
+                // from `TestCacheMode::create_cache`'s `# Safety` contract.
+                unsafe {
+                    ObjectCache::<TestObject, Single, A>::new_with(retain_slabs, A::make(10, 20))
+                }
             })
             .ok()
         }
@@ -1890,9 +1865,12 @@ mod tests {
     impl<A: TestAllocatorCounts> TestCacheMode<A> for PerCpu {
         type Cache = ObjectCache<TestObject, PerCpu, A>;
 
-        fn create_cache(retain_slabs: usize) -> Option<Self::Cache> {
-            ObjectCache::<TestObject, PerCpu, A>::try_new_with(retain_slabs, || A::make(10, 20))
-                .ok()
+        unsafe fn create_cache(retain_slabs: usize) -> Option<Self::Cache> {
+            // SAFETY: Forwarded from `TestCacheMode::create_cache`'s `# Safety` contract.
+            unsafe {
+                ObjectCache::<TestObject, PerCpu, A>::try_new_with(retain_slabs, || A::make(10, 20))
+            }
+            .ok()
         }
     }
 
@@ -1914,13 +1892,16 @@ mod tests {
             let objects_per_slab = ObjectCache::<TestObject>::OBJECTS_PER_SLAB;
             let object_count = objects_per_slab * slab_count;
 
-            let mut objects = Vector::<Option<UniquePtr<TestObject, A>>>::new();
-            assert_true!(objects.reserve(object_count).is_ok());
-
             {
-                let object_cache = M::create_cache(retain_slabs);
+                // SAFETY: Single-threaded test. `objects` is declared immediately after
+                // `object_cache`, so reverse drop order drops every allocated `UniquePtr` before
+                // `object_cache` on both normal and early-return exits (and if `objects.reserve`
+                // fails, nothing has been allocated yet).
+                let object_cache = unsafe { M::create_cache(retain_slabs) };
                 assert_true!(object_cache.is_some());
                 let object_cache = object_cache.unwrap();
+                let mut objects = Vector::<Option<UniquePtr<TestObject, A>>>::new();
+                assert_true!(objects.reserve(object_count).is_ok());
                 expect_true!(object_cache.check_local_args(10, 20));
 
                 // Stay on one CPU during the following tests to verify numeric properties of a
@@ -2050,195 +2031,5 @@ mod tests {
     #[test]
     fn object_cache_per_cpu_2_2_global() {
         assert_true!(object_cache_tests::<2, 2, PerCpu, TestGlobalAllocator>());
-    }
-
-    /// backreference_lifetime_tests
-    #[test]
-    fn backreference_lifetime_tests() {
-        TestParent::reset_counts();
-        expect_eq!(0, TestParent::destructor_count());
-
-        TestGlobalAllocator::reset_counts();
-        assert_eq!(0, TestGlobalAllocator::allocated_slabs());
-        assert_eq!(0, TestGlobalAllocator::freed_slabs());
-
-        let parent = TestParent::try_new();
-        assert_true!(parent.is_ok());
-        let parent = parent.unwrap();
-
-        let result1 = TestParent::allocate(&parent);
-        let result2 = TestParent::allocate(&parent);
-        let result3 = TestParent::allocate(&parent);
-        assert_true!(result1.is_ok());
-        assert_true!(result2.is_ok());
-        assert_true!(result3.is_ok());
-
-        drop(parent);
-        expect_eq!(0, TestParent::destructor_count());
-
-        drop(result1);
-        expect_eq!(0, TestParent::destructor_count());
-
-        drop(result2);
-        expect_eq!(0, TestParent::destructor_count());
-
-        drop(result3);
-        expect_eq!(1, TestParent::destructor_count());
-
-        expect_eq!(TestGlobalAllocator::allocated_slabs(), TestGlobalAllocator::freed_slabs());
-    }
-
-    #[pin_data]
-    struct StressControl {
-        parent: AtomicPtr<TestParent>,
-        #[pin]
-        allocation_event: AutounsignalEvent,
-        #[pin]
-        deallocation_event: Event,
-        #[pin]
-        finished_event: AutounsignalEvent,
-        failed: AtomicBool,
-        count: AtomicI32,
-    }
-
-    extern "C" fn stress_worker_entry(arg: *mut c_void) -> i32 {
-        // SAFETY: `arg` points to a `StressControl` pinned on the caller's stack that outlives all
-        // worker threads (which are joined before `StressControl` goes out of scope).
-        let control = unsafe { &*(arg as *const StressControl) };
-        let object_count = TestParent::OBJECTS_PER_SLAB;
-
-        let mut objects = Vector::<Option<RefPtr<Child>>>::new();
-        if objects.reserve(object_count).is_err() {
-            control.failed.store(true, Ordering::SeqCst);
-            return Status::NO_MEMORY.into_raw();
-        }
-
-        for _ in 0..object_count {
-            let parent_ptr = control.parent.load(Ordering::SeqCst);
-            // SAFETY: `parent_ptr` is non-null and kept alive by the main thread during the
-            // allocation phase.
-            let parent_ref = RefPtr::from_ref(unsafe { &*parent_ptr });
-            let child = match TestParent::allocate(&parent_ref) {
-                Ok(child) => child,
-                Err(status) => {
-                    control.failed.store(true, Ordering::SeqCst);
-                    return status.into_raw();
-                }
-            };
-
-            if objects.push_back(Some(child)).is_err() {
-                control.failed.store(true, Ordering::SeqCst);
-                return Status::NO_MEMORY.into_raw();
-            }
-
-            control.count.fetch_add(1, Ordering::SeqCst);
-            thread::r#yield();
-        }
-
-        control.allocation_event.signal();
-        let _ = control.deallocation_event.wait_infinite();
-
-        for i in 0..object_count {
-            objects[i] = None;
-            control.count.fetch_sub(1, Ordering::SeqCst);
-            thread::r#yield();
-        }
-
-        control.finished_event.signal();
-        zx_status::sys::ZX_OK
-    }
-
-    /// backreference_lifetime_stress_tests
-    #[test]
-    fn backreference_lifetime_stress_tests() {
-        const STRESS_TEST_ITERATIONS: usize = 1000;
-        const THREAD_COUNT: usize = 8;
-
-        for _ in 0..STRESS_TEST_ITERATIONS {
-            TestParent::reset_counts();
-            expect_eq!(0, TestParent::destructor_count());
-
-            TestGlobalAllocator::reset_counts();
-            assert_eq!(0, TestGlobalAllocator::allocated_slabs());
-            assert_eq!(0, TestGlobalAllocator::freed_slabs());
-
-            let parent = TestParent::try_new();
-            assert_true!(parent.is_ok());
-            let parent = parent.unwrap();
-
-            let object_count = TestParent::OBJECTS_PER_SLAB;
-            let parent_raw = RefPtr::as_ptr(&parent).cast_mut();
-            stack_pin_init!(let control = pin_init!(StressControl {
-                parent: AtomicPtr::new(parent_raw),
-                allocation_event <- AutounsignalEvent::init_unsignaled(),
-                deallocation_event <- Event::init_unsignaled(),
-                finished_event <- AutounsignalEvent::init_unsignaled(),
-                failed: AtomicBool::new(false),
-                count: AtomicI32::new(0),
-            }));
-
-            let control_ptr = (&raw const *control).cast_mut().cast::<c_void>();
-            let mut threads: [Option<ThreadPtr>; THREAD_COUNT] = [None; THREAD_COUNT];
-            for slot in &mut threads {
-                // SAFETY: `stress_worker_entry` only accesses `control`, which outlives every
-                // worker thread because we join all threads before `control` drops.
-                let created = unsafe {
-                    thread::create(c"ObjectCacheRace".as_ptr(), stress_worker_entry, control_ptr)
-                };
-                assert_true!(created.is_ok());
-                *slot = created.ok();
-            }
-
-            // Resume threads in quick succession to get maximum overlap in the allocation
-            // phase.
-            for slot in &threads {
-                let thread = slot.expect("thread created");
-                // SAFETY: `thread` was just created and has not been resumed or joined yet.
-                unsafe {
-                    thread.resume();
-                }
-            }
-
-            // Wait for each worker to finish allocating children.
-            let target_count = (THREAD_COUNT * object_count) as i32;
-            while control.count.load(Ordering::SeqCst) != target_count
-                && !control.failed.load(Ordering::SeqCst)
-            {
-                let _ = control.allocation_event.wait_infinite();
-            }
-            expect_false!(control.failed.load(Ordering::SeqCst));
-            expect_eq!(THREAD_COUNT as i32, TestGlobalAllocator::allocated_slabs());
-            expect_eq!(0, TestGlobalAllocator::freed_slabs());
-
-            // Workers should not touch the parent object after they finish allocating
-            // children.
-            control.parent.store(core::ptr::null_mut(), Ordering::SeqCst);
-            expect_eq!(0, TestParent::destructor_count());
-
-            // Children should maintain the lifetime of the parent.
-            drop(parent);
-            expect_eq!(0, TestParent::destructor_count());
-
-            control.deallocation_event.signal();
-
-            // Wait for each worker to finish freeing children.
-            while control.count.load(Ordering::SeqCst) != 0
-                && !control.failed.load(Ordering::SeqCst)
-            {
-                let _ = control.finished_event.wait_infinite();
-            }
-            expect_false!(control.failed.load(Ordering::SeqCst));
-            expect_eq!(1, TestParent::destructor_count());
-            expect_eq!(THREAD_COUNT as i32, TestGlobalAllocator::allocated_slabs());
-            expect_eq!(THREAD_COUNT as i32, TestGlobalAllocator::freed_slabs());
-
-            for slot in threads {
-                let thread = slot.expect("thread created");
-                // SAFETY: Each thread was resumed once and has not been joined yet.
-                let retcode = unsafe { thread.join(InstantMono::INFINITE) };
-                assert_true!(retcode.is_ok());
-                expect_eq!(zx_status::sys::ZX_OK, retcode.unwrap());
-            }
-        }
     }
 }

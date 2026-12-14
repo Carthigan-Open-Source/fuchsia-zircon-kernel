@@ -579,13 +579,18 @@ static DEFAULT_PORT_ALLOCATOR: PortAllocator =
 
 fn initialize_cache_allocators(_level: init::LkInitLevel) {
     let observer_reserve_pages = BootOptions::get().port_observer_reserve_pages as usize;
-    let observer_cache = ObjectCache::<PortObserver, PerCpu>::try_new(observer_reserve_pages)
-        .expect("failed to create PortObserver ObjectCache");
+    // SAFETY: `observer_cache` is stored in `static LazyInit` below before any allocation and is
+    // never dropped (and if `packet_cache` creation panics below, nothing has been allocated yet).
+    let observer_cache =
+        unsafe { ObjectCache::<PortObserver, PerCpu>::try_new(observer_reserve_pages) }
+            .expect("failed to create PortObserver ObjectCache");
 
     // Reserve 1 page per CPU for servicing ephemeral PortPackets, unless
     // overridden on the command line.
     let packet_reserve_pages = BootOptions::get().port_packet_reserve_pages as usize;
-    let packet_cache = ObjectCache::<PortPacket, PerCpu>::try_new(packet_reserve_pages)
+    // SAFETY: `packet_cache` is stored in `static LazyInit` below before any allocation and is
+    // never dropped.
+    let packet_cache = unsafe { ObjectCache::<PortPacket, PerCpu>::try_new(packet_reserve_pages) }
         .expect("failed to create PortPacket ObjectCache");
 
     // SAFETY: Called once during single-threaded kernel init (`LkInitLevel::Kernel`) before any

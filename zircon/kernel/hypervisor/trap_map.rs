@@ -86,7 +86,13 @@ impl BlockingPortAllocator {
         pin_make_ref_counted!(Self {
             allocator: PortAllocator::new(Self::free_packet),
             semaphore <- Semaphore::new(MAX_PACKETS_PER_RANGE as i64),
-            cache <- ObjectCache::new(PACKET_CACHE_RESERVE_SLABS),
+            // SAFETY: `cache` is private and allocated only in `Self::alloc` (per its
+            // `# Safety-usable invariant`). Every `PortPacket` carries a transferred strong
+            // `RefPtr<Self>` (leaked packets keep `Self` alive so `cache` never drops),
+            // `free_packet` finishes dropping `UniquePtr<PortPacket>` before dropping
+            // `RefPtr<Self>`, and `RefCounted::release`'s release/acquire synchronization ensures
+            // every deallocation happens-before `cache` drops.
+            cache <- unsafe { ObjectCache::new(PACKET_CACHE_RESERVE_SLABS) },
         })
         .map_err(|_| Status::NO_MEMORY)
     }
@@ -486,8 +492,9 @@ impl TrapMap {
             }
         };
         if let Err(range) = insert_result {
-            // Drop outside `self.lock`: `Trap`'s `PinnedDrop` and `BlockingPortAllocator` teardown
-            // acquire sleeping mutexes (`PortDispatcher::lock` / `ObjectCache::lock`).
+            // Drop outside `self.lock`: `Trap`'s `PinnedDrop` acquires `PortDispatcher::lock` (a
+            // sleeping mutex), and `BlockingPortAllocator` teardown may release cached slabs via
+            // the PMM.
             drop(range);
             return Err(Status::ALREADY_EXISTS);
         }

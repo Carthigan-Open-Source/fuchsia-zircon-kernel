@@ -34,7 +34,8 @@ static G_POOL: LazyInit<OwnedWaitQueuePool> = LazyInit::uninit();
 
 fn owned_wait_queue_pool_init(_level: init::LkInitLevel) {
     // SAFETY: Called once during single-threaded early boot at `LK_INIT_LEVEL_THREADING - 1`
-    // before any concurrent access to `G_POOL`.
+    // before any concurrent access to `G_POOL`, and `G_POOL` is a `static LazyInit` that is never
+    // dropped.
     let _ = unsafe { Pin::static_ref(&G_POOL).init_pin(OwnedWaitQueuePool::new()) };
 }
 
@@ -76,9 +77,18 @@ unsafe impl Sync for OwnedWaitQueuePool {}
 
 impl OwnedWaitQueuePool {
     /// Creates an in-place initializer for an [`OwnedWaitQueuePool`].
-    pub fn new() -> impl PinInit<Self, Infallible> {
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure every `OwnedWaitQueue` allocated via [`Self::grow`] is destroyed,
+    /// and the completion of its deallocation (`UniquePtr::drop`, including any triggered slab
+    /// release) happens-before the pool begins dropping.
+    pub unsafe fn new() -> impl PinInit<Self, Infallible> {
         pin_init!(Self {
-            cache <- ObjectCache::new(0),
+            // SAFETY: `cache` is private and only allocated from in `Self::grow` (which leaves no
+            // allocation on `Err`); forwarded from `OwnedWaitQueuePool::new`'s `# Safety`
+            // contract.
+            cache <- unsafe { ObjectCache::new(0) },
             lock: KMutex::new(PhantomMutex),
             free_list <- ksync::kcell_init(DoublyLinkedList::new()),
             active_threads: AtomicU32::new(0),
@@ -243,45 +253,88 @@ mod tests {
     use crate::kernel::thread::{self, DEFAULT_PRIORITY, ThreadPtr};
     use crate::platform_rs::timer::InstantMono;
     use core::ffi::c_void;
+    use core::mem::DropGuard;
     use pin_init::stack_pin_init;
-    use unittest::{assert_true, expect_eq, unwrap_ok};
+    use unittest::{expect_eq, unwrap_ok, unwrap_some};
     use zx_types::ZX_OK;
+
+    /// Pops and frees `count` queues from a stack-local pool outside `OwnedWaitQueuePoolLock`.
+    ///
+    /// # Safety
+    ///
+    /// - `pool` must contain at least `count` uniquely owned queues currently in `free_list`, each
+    ///   allocated via `UniquePtr::into_raw` in `pool.grow()`.
+    /// - `pool` must remain alive until this call returns, and no concurrent thread may access
+    ///   those queues.
+    unsafe fn drain_pool(pool: &OwnedWaitQueuePool, count: usize) {
+        for _ in 0..count {
+            let queue = {
+                ksync::lock!(let mut guard = OwnedWaitQueuePoolLock::lock());
+                pool.borrow_locked(guard.as_mut().token_mut())
+            };
+            // SAFETY: By this function's contract, `queue` was allocated via `UniquePtr::into_raw`
+            // in `pool.grow()`, is no longer in `free_list`, and is dropped outside the spinlock
+            // while `pool` remains alive.
+            unsafe {
+                drop(UniquePtr::<OwnedWaitQueue>::from_raw(queue.as_ptr()));
+            }
+        }
+    }
 
     /// Verifies `grow`, `borrow_locked`, FIFO `recycle_locked`, and reuse after `shrink`.
     #[test]
     fn grow_borrow_recycle_test() {
-        stack_pin_init!(let stack_pool = OwnedWaitQueuePool::new());
+        // SAFETY: Single-threaded test. Every successful allocation in `grow()` increments
+        // `allocated` (an `Err` allocates nothing, and the post-`shrink()` `grow()` reuses
+        // existing capacity). `allocated` is declared after `stack_pool` and drains queued entries
+        // on every exit; `b1` and `b2` are freed explicitly below after zeroing `*allocated` with
+        // no intervening early returns.
+        stack_pin_init!(let stack_pool = unsafe { OwnedWaitQueuePool::new() });
+        let pool_ref: &OwnedWaitQueuePool = &stack_pool;
+        let mut allocated = DropGuard::new(0usize, move |count| {
+            // SAFETY: `count` queues allocated by `pool_ref.grow()` remain in `pool_ref`'s free
+            // list, and `pool_ref` stays alive until this guard finishes dropping.
+            unsafe { drain_pool(pool_ref, count) };
+        });
         unwrap_ok!(stack_pool.grow());
+        *allocated += 1;
         unwrap_ok!(stack_pool.grow());
+        *allocated += 1;
 
-        let (q1, q2) = {
+        let pair = {
             ksync::lock!(let mut guard = OwnedWaitQueuePoolLock::lock());
             let q1 = stack_pool.borrow_locked(guard.as_mut().token_mut());
             let q2 = stack_pool.borrow_locked(guard.as_mut().token_mut());
-            assert_true!(q1 != q2);
+            if q1 == q2 {
+                // SAFETY: `q1` was just borrowed from `stack_pool` and has no owner or waiters.
+                unsafe { stack_pool.recycle_locked(q1, guard.as_mut().token_mut()) };
+                *allocated = 1;
+                None
+            } else {
+                // Recycle `q1` then `q2`; `recycle_locked` pushes to the back and `borrow_locked`
+                // pops from the front, so borrowing again must return `q1` followed by `q2`.
+                // SAFETY: `q1` and `q2` were just borrowed from `stack_pool` and have no owner or
+                // waiters.
+                unsafe {
+                    stack_pool.recycle_locked(q1, guard.as_mut().token_mut());
+                    stack_pool.recycle_locked(q2, guard.as_mut().token_mut());
+                }
 
-            // Recycle `q1` then `q2`; `recycle_locked` pushes to the back and `borrow_locked`
-            // pops from the front, so borrowing again must return `q1` followed by `q2`.
-            // SAFETY: `q1` and `q2` were just borrowed from `stack_pool` and have no owner or
-            // waiters.
-            unsafe {
-                stack_pool.recycle_locked(q1, guard.as_mut().token_mut());
-                stack_pool.recycle_locked(q2, guard.as_mut().token_mut());
+                let b1 = stack_pool.borrow_locked(guard.as_mut().token_mut());
+                let b2 = stack_pool.borrow_locked(guard.as_mut().token_mut());
+                expect_eq!(q1.as_ptr(), b1.as_ptr());
+                expect_eq!(q2.as_ptr(), b2.as_ptr());
+
+                // SAFETY: `b1` and `b2` were just borrowed from `stack_pool` and have no owner or
+                // waiters.
+                unsafe {
+                    stack_pool.recycle_locked(b1, guard.as_mut().token_mut());
+                    stack_pool.recycle_locked(b2, guard.as_mut().token_mut());
+                }
+                Some((q1, q2))
             }
-
-            let b1 = stack_pool.borrow_locked(guard.as_mut().token_mut());
-            let b2 = stack_pool.borrow_locked(guard.as_mut().token_mut());
-            expect_eq!(q1.as_ptr(), b1.as_ptr());
-            expect_eq!(q2.as_ptr(), b2.as_ptr());
-
-            // SAFETY: `b1` and `b2` were just borrowed from `stack_pool` and have no owner or
-            // waiters.
-            unsafe {
-                stack_pool.recycle_locked(b1, guard.as_mut().token_mut());
-                stack_pool.recycle_locked(b2, guard.as_mut().token_mut());
-            }
-            (q1, q2)
         };
+        let (q1, q2) = unwrap_some!(pair, "borrowed queues must be distinct");
 
         // Shrinking and then growing reuses the existing allocated capacity without allocating
         // another queue.
@@ -294,11 +347,12 @@ mod tests {
             let b2 = stack_pool.borrow_locked(guard.as_mut().token_mut());
             (b1, b2)
         };
+        *allocated = 0;
         expect_eq!(q1.as_ptr(), b1.as_ptr());
         expect_eq!(q2.as_ptr(), b2.as_ptr());
         // SAFETY: `b1` and `b2` were originally allocated via `UniquePtr::into_raw` in
-        // `stack_pool.grow()` and are no longer in `free_list`. Dropped outside the spinlock
-        // because `ObjectCache` deallocation acquires a mutex.
+        // `stack_pool.grow()`, are no longer in `free_list`, and are dropped outside the spinlock
+        // on this thread while `stack_pool` remains alive.
         unsafe {
             drop(UniquePtr::<OwnedWaitQueue>::from_raw(b1.as_ptr()));
             drop(UniquePtr::<OwnedWaitQueue>::from_raw(b2.as_ptr()));
@@ -308,11 +362,21 @@ mod tests {
     /// Verifies excess capacity kcounter updates across `grow` and `shrink`.
     #[test]
     fn pool_counters_test() {
-        stack_pin_init!(let stack_pool = OwnedWaitQueuePool::new());
+        // SAFETY: Single-threaded test. An `Err` from `grow()` leaves no allocation, the second
+        // `grow()` after `shrink()` reuses the single existing queue, and `allocated` (declared
+        // after `stack_pool`) drains and frees it on every exit before `stack_pool` drops.
+        stack_pin_init!(let stack_pool = unsafe { OwnedWaitQueuePool::new() });
+        let pool_ref: &OwnedWaitQueuePool = &stack_pool;
+        let mut allocated = DropGuard::new(0usize, move |count| {
+            // SAFETY: `count` queues allocated by `pool_ref.grow()` remain in `pool_ref`'s free
+            // list, and `pool_ref` stays alive until this guard finishes dropping.
+            unsafe { drain_pool(pool_ref, count) };
+        });
 
         let initial = stack_pool.get_excess_capacity_for_test();
 
         unwrap_ok!(stack_pool.grow());
+        *allocated += 1;
         let after_grow = stack_pool.get_excess_capacity_for_test();
         expect_eq!(initial, after_grow);
 
@@ -323,17 +387,6 @@ mod tests {
         // Growing again reuses the excess capacity and restores the counter to `initial`.
         unwrap_ok!(stack_pool.grow());
         expect_eq!(initial, stack_pool.get_excess_capacity_for_test());
-
-        // Drain the pool so `DoublyLinkedList` is empty on drop and free the allocated queue.
-        let queue = {
-            ksync::lock!(let mut guard = OwnedWaitQueuePoolLock::lock());
-            stack_pool.borrow_locked(guard.as_mut().token_mut())
-        };
-        // SAFETY: `queue` was allocated via `UniquePtr::into_raw` in `stack_pool.grow()` and is
-        // no longer in `free_list`.
-        unsafe {
-            drop(UniquePtr::<OwnedWaitQueue>::from_raw(queue.as_ptr()));
-        }
     }
 
     /// Stress-tests concurrent `borrow_locked` and `recycle_locked` operations across threads.
@@ -342,9 +395,21 @@ mod tests {
         const NUM_THREADS: usize = 16;
         const ITERATIONS: usize = 5000;
 
-        stack_pin_init!(let stack_pool = OwnedWaitQueuePool::new());
+        // SAFETY: All allocations occur on this thread via `grow()` (an `Err` allocates nothing).
+        // Workers are resumed only after all are created, every started worker is joined (or the
+        // test panics) before returning, and `allocated` (declared after `stack_pool`) drains and
+        // frees every allocated queue on all exits before `stack_pool` drops.
+        stack_pin_init!(let stack_pool = unsafe { OwnedWaitQueuePool::new() });
+        let pool_ref: &OwnedWaitQueuePool = &stack_pool;
+        let mut allocated = DropGuard::new(0usize, move |count| {
+            // SAFETY: No worker is running, `count` queues allocated by `pool_ref.grow()` are in
+            // `pool_ref`'s free list, and `pool_ref` stays alive until this guard finishes
+            // dropping.
+            unsafe { drain_pool(pool_ref, count) };
+        });
         for _ in 0..NUM_THREADS {
             unwrap_ok!(stack_pool.grow());
+            *allocated += 1;
         }
 
         extern "C" fn worker(arg: *mut c_void) -> i32 {
@@ -367,38 +432,48 @@ mod tests {
             0
         }
 
+        // Create all threads before resuming any so partial creation failure leaves no live worker
+        // referencing `stack_pool`.
         let mut threads: [Option<ThreadPtr>; NUM_THREADS] = [None; NUM_THREADS];
+        let mut create_result = Ok(());
         for slot in threads.iter_mut() {
-            // SAFETY: `worker` only accesses `stack_pool`, and every spawned thread is joined
-            // below before `stack_pool` is dropped.
-            let t = unwrap_ok!(unsafe {
+            // SAFETY: `worker` only accesses `stack_pool`, and every thread created here is either
+            // forgotten without being started or joined (or the test panics) before returning.
+            match unsafe {
                 thread::create_with_priority(
                     c"pool_rust_stress_worker".as_ptr(),
                     worker,
                     core::ptr::from_ref(&*stack_pool).cast_mut().cast(),
                     DEFAULT_PRIORITY,
                 )
-            });
+            } {
+                Ok(t) => *slot = Some(t),
+                Err(status) => {
+                    create_result = Err(status);
+                    break;
+                }
+            }
+        }
+        if create_result.is_err() {
+            for t in threads.into_iter().flatten() {
+                // SAFETY: `t` was created above and has never been started.
+                unsafe { t.forget() };
+            }
+        }
+        unwrap_ok!(create_result);
+
+        for t in threads.into_iter().flatten() {
             // SAFETY: `t` was just created and has not been resumed or joined yet.
             unsafe { t.resume() };
-            *slot = Some(t);
         }
 
         for t in threads.into_iter().flatten() {
             // SAFETY: `t` has not been joined yet.
-            let ret = unwrap_ok!(unsafe { t.join(InstantMono::INFINITE) });
-            expect_eq!(ZX_OK, ret);
-        }
-
-        for _ in 0..NUM_THREADS {
-            let queue = {
-                ksync::lock!(let mut guard = OwnedWaitQueuePoolLock::lock());
-                stack_pool.borrow_locked(guard.as_mut().token_mut())
-            };
-            // SAFETY: `queue` was allocated via `UniquePtr::into_raw` in `stack_pool.grow()` and
-            // is no longer in `free_list`.
-            unsafe {
-                drop(UniquePtr::<OwnedWaitQueue>::from_raw(queue.as_ptr()));
+            match unsafe { t.join(InstantMono::INFINITE) } {
+                Ok(ret) => {
+                    expect_eq!(ZX_OK, ret);
+                }
+                Err(status) => panic!("Failed to join a worker thread: {status:?}"),
             }
         }
     }

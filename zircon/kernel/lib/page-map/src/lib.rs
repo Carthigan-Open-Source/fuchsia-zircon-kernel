@@ -105,7 +105,15 @@ impl PageMap {
             lock <- KMutex::init(),
             map <- kcell_init(WavlTree::new()),
             unfindable_entry_count <- Semaphore::new(i64::from(MAX_PIN_COUNT - 1)),
-            allocator <- ObjectCache::new(/* reserve_slabs */ 1),
+            // SAFETY: `allocator` is private and allocated only in `make_entry`. `#[guarded]` and
+            // `#[pin_data]` preserve field drop order, so `self.map` (`WavlTree<Key,
+            // UniquePtr<Entry>>`, `IS_MANAGED == true`) synchronously drops all stored entries
+            // before `self.allocator` (even if an `Accessor<'a, T>` is leaked via `mem::forget`),
+            // and `Entry::drop` does not touch `PageMap`. All other `UniquePtr<Entry>` values stay
+            // local to `Pin<&Self>` / `&self` methods (`make_accessor`, `make_entry`, `release`,
+            // bounded by `Accessor<'a, T>`'s `'a` borrow) and finish dropping before `PageMap`
+            // drops.
+            allocator <- unsafe { ObjectCache::new(/* reserve_slabs */ 1) },
         })
     }
 
