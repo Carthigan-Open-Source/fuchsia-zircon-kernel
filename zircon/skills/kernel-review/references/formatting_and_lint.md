@@ -7,10 +7,9 @@ Step 8 (Tier 1) strictly read-only checklist.
 *   From the owning Git repository root (per `//AGENTS.md`), check formatting
     without modifying files on disk: run `fx lint --files=<file1>,<file2>,...`
     (which invokes `shac check`, including all registered `formatter = True`
-    checks), or invoke `fx format-code --emit <file>` one file at a time and
-    diff stdout against disk (`shac fmt --emit` accepts only one file and prints
-    full formatted contents rather than a diff). Never run mutating
-    `fx format-code` in Step 8.
+    checks). Do not run `fx format-code` (mutating or `--emit`) or invoke bare
+    `shac fmt --emit` in Step 8 (`shac fmt --emit` reads from stdin and blocks
+    without EOF on open stdin).
 *   For any `.rs`, `.cc`, and `.h` files in the commit, verify all added lines
     are `<= 100` characters, including comments (`//`, `///`, `//!`),
     code/strings inside macro invocations (`dprintf!`, `kprintln!`, `assert!`,

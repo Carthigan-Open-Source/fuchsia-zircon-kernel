@@ -94,6 +94,9 @@ synthesize results in `## Report`.
       proofs of clean code or unaffected lock tables). Return a concise
       `send_message` with verdict, `[INVASIVE]`/`[LOCAL]` counts, artifact path,
       and a 1-line bullet per actionable finding.
+    * Before calling `send_message`, if any command was backgrounded, check
+      `manage_task(Action="list")` and kill leftover non-daemon tasks so the
+      subagent does not stay stuck in `waiting_for_dependents`.
 * **Read/grep efficiency**: Instruct review subagents (including Step 4a's
   nested reviewers) to read in 400-800 line windows, batch 3-6 independent
   `read_file`/`git grep` calls per turn, combine related symbol lookups into
@@ -314,9 +317,13 @@ Run a strictly read-only evaluation of
 
 After batch-reading the final wave's artifacts (including
 `scratch/step4a_review.json` alongside `step4a_fuchsia_review.md` when Tier 3
-ran), deduplicate overlapping findings across steps (preserving
-`[INVASIVE]`/`[LOCAL]` and `[Pre-existing]` tags plus concrete `file:line`
-anchors), and emit:
+ran) and completing any Step 4a re-dispatch, call
+`manage_subagents(Action="kill", ConversationIds=[...])` (when available) with
+only the IDs spawned by this review so idle subagents and any lingering
+background tasks are terminated; logs and artifacts are preserved, and these
+subagents use the inherited workspace. Deduplicate overlapping findings across
+steps (preserving `[INVASIVE]`/`[LOCAL]` and `[Pre-existing]` tags plus concrete
+`file:line` anchors), and emit:
 
 1.  **Machine-readable gate summary**: Write `scratch/kernel_review_gate.json`:
 
