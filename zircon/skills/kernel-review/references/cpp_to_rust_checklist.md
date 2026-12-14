@@ -4,29 +4,30 @@ Use this checklist in Step 3b (Tier 2) alongside the Step 3a (Tier 1) output of
 `<fuchsia_repo_root>/zircon/skills/babeldiff/SKILL.md` and
 [ffi_and_api_hygiene.md](ffi_and_api_hygiene.md). Because Step 4a (Tier 3)
 automatically runs `<fuchsia_repo_root>/zircon/skills/cpp-to-rust-rubric/SKILL.md`
-on `zircon/*.rs` files, focus here on parity checks beyond automated `babeldiff`
-matching and cross-file C++/Rust gaps.
+on files matching the `fuchsia-zircon-cpp-to-rust` config in
+`<fuchsia_repo_root>/.agents/code-review/agent_configs.textproto`, focus here
+on parity checks beyond automated `babeldiff` findings and cross-file C++/Rust
+gaps.
 
 ## Manual comment checks beyond babeldiff
 
-Because `babeldiff` primarily matches top-level function headers, manually
-verify:
+`babeldiff` already aligns inline/header comments (`comment`) and flags
+`stale-cpp-reference`, so focus on what it can miss or under-check:
 
 1.  **Struct field and enum variant comments**: All doc comments on C++ struct
     fields and enum variants are copied to the Rust definitions. When two C++
     types merge into one Rust type or a struct moves between headers, preserve
     doc comments from all source declarations.
-2.  **Non-trivial inline "why" comments**: Important algorithmic or invariant
-    comments inside C++ function bodies are preserved in the Rust port.
+2.  **Non-trivial inline "why" comments**: Spot-check important algorithmic or
+    invariant comments inside C++ function bodies that `babeldiff` did not pair
+    or flag.
 3.  **Stale cross-references, positional warnings, identifiers, and syntax**:
-    Apply the canonical ported/moved comment accuracy rules (deleted header
-    references, relative warnings, PascalCase/parameter updates, `|var|` ->
-    backticks, and actual C++ names for unported methods) in
+    Apply the canonical ported/moved comment accuracy rules in
     [ffi_and_api_hygiene.md](ffi_and_api_hygiene.md#api-complexity-and-comment-hygiene).
-4.  **No references or comparisons to deleted C++**: Comments in ported Rust
-    must state invariants in present terms rather than describing or comparing
-    against C++ code deleted in the same CL (e.g., do not cite a `DEBUG_ASSERT`
-    from a deleted `.cc` file).
+4.  **No references or comparisons to deleted C++**: Confirm any remaining
+    comments beyond `babeldiff`'s `stale-cpp-reference` check state invariants
+    in present terms rather than citing C++ code deleted in the same CL (e.g.,
+    a `DEBUG_ASSERT` from a deleted `.cc` file).
 5.  **Facade header comments and variant accuracy**:
     *   New Rust facade methods for unported C++ functions must copy the C++
         `.h` declaration doc comments verbatim rather than inventing new
@@ -36,7 +37,7 @@ verify:
         reference obsolete lock types (e.g., calling a mutex a spinlock).
     *   Ensure temporary shim `TODO` markers follow the
         `TODO(https://fxbug.dev/...):` rule in
-        [ffi_and_api_hygiene.md](ffi_and_api_hygiene.md#api-complexity-and-comment-hygiene).
+        [formatting_and_lint.md](formatting_and_lint.md).
 
 ## Preserving C++ tests and 1:1 test parity
 
@@ -82,21 +83,17 @@ verify:
     CL), helper types (e.g., `EventLimiter`) replaced with raw primitives, or
     C++ `fbl` intrusive containers (`DoublyLinkedList`, `SinglyLinkedList`,
     `WAVLTree`) replaced with hand-rolled raw-pointer linked lists when Rust
-    `fbl` intrusive containers exist, or `fbl::RefPtr<ConcreteSubType>`
-    downgraded to an untyped, unowned `Option<NonNull<Dispatcher>>` instead of
-    `Option<RefPtr<ConcreteSubType>>`. Defer cross-object API/ownership
-    restructures until C++ counterparts are removed unless strictly required to
-    avoid UB in Rust.
+    `fbl` intrusive containers exist (for `fbl::RefPtr<ConcreteSubType>`
+    retention, see [ffi_and_api_hygiene.md](ffi_and_api_hygiene.md)). Defer
+    cross-object API/ownership restructures until C++ counterparts are removed
+    unless strictly required to avoid UB in Rust.
 3.  **Derived default values**: Ensure default values derived from C++ struct
     initializers or configuration objects (e.g.,
     `BootOptions{}.pmm_checker_action`) are not replaced with hardcoded
     constants in Rust.
-4.  **Strict C++ `private:` visibility parity**: C++ `private:` methods and
-    constructors whose only Rust callers are `rust_*` FFI trampolines in the
-    same `.rs` file must remain private (`fn`). When the trampolines live in a
-    sibling `*_ffi.rs` of the same module, use `pub(super)`. Only items with
-    wider callers are `pub` inside `zircon/kernel/` (one crate, so never
-    `pub(crate)` there); `pub(crate)` is for standalone library crates.
+4.  **Strict C++ `private:` visibility parity**: Keep ported C++ `private:`
+    methods and constructors at the narrowest Rust visibility following the
+    visibility rule in [ffi_and_api_hygiene.md](ffi_and_api_hygiene.md).
 5.  **Moved-from `optional` and secret-state parity**: A `cpp_*_take_*` shim
     that moves a value out of a `std::optional` / `ktl::optional` must call
     `opt.reset()` afterwards, because a moved-from `optional` still reports
@@ -123,19 +120,17 @@ verify:
 ## Idiomatic Rust signatures and in-tree utilities
 
 1.  **Standard-library and in-tree utilities**: Prefer standard-library and
-    existing in-tree utilities
-    (`zr::slice_from_raw_parts` / `zr::slice_from_raw_parts_mut` for C/FFI
-    `(ptr, len)` pairs where `ptr` may be null when `len == 0`,
-    `core::mem::DropGuard`, `zr::InlineFn` / `zr::SendInlineFnMut`,
-    `Box::try_pin_init`, `write_pin_init`, `pin_init::pin_init_array_from_fn`,
-    `fbl::Vector::truncate`, `fbl::StringBuffer`, `&CStr` with `{:s}` in
-    `kprint!`, `DurationMono::from_seconds(1).into_nanos()`, and
-    `UnsafeCell::get_mut()` when holding `Pin<&mut Self>`) over
-    `core::slice::from_raw_parts[_mut]` on potentially null empty pointers,
-    hand-rolled `Drop` cleanup structs, bespoke `(func, ctx)` closure erasure
-    structs and `extern "C"` trampolines, hand-rolled `unsafe` closures, custom
-    buffer types, magic numbers (`1_000_000_000`), or raw pointer dereferences
-    in `Drop`.
+    existing in-tree utilities (`core::mem::DropGuard`, `zr::InlineFn` /
+    `zr::SendInlineFnMut`, `Box::try_pin_init`, `write_pin_init`,
+    `pin_init::pin_init_array_from_fn`, `fbl::Vector::truncate`,
+    `fbl::StringBuffer`, `&CStr` with `{:s}` in `kprint!`,
+    `DurationMono::from_seconds(1).into_nanos()`, and `UnsafeCell::get_mut()`
+    when holding `Pin<&mut Self>`) over hand-rolled `Drop` cleanup structs,
+    bespoke `(func, ctx)` closure erasure structs and `extern "C"` trampolines,
+    hand-rolled `unsafe` closures, custom buffer types, magic numbers
+    (`1_000_000_000`), or raw pointer dereferences in `Drop`. (For nullable
+    empty C/FFI slices, use `zr::slice_from_raw_parts[_mut]` per
+    [unsafe_rust_checklist.md](unsafe_rust_checklist.md).)
 2.  **`snprintf` length hygiene**: When C++ formats a stack buffer via
     `snprintf(buf, sizeof(buf), ...)` for a Rust FFI function taking
     `(const char*, size_t)` that truncates to `ZX_MAX_NAME_LEN - 1`, pass
@@ -152,8 +147,9 @@ verify:
 
 1.  **Branch hints, `#[inline]`, and `#[must_use]` parity**: Preserve C++
     `unlikely(...)` and `likely(...)` branch hints using
-    `core::hint::cold_path()` (in the corresponding cold branch) in Rust. Add
-    `#[inline]` to trivial accessors or hot-path methods to match C++ `inline`
+    `core::hint::cold_path()` (see
+    [Cold-path hint placement](zircon_checklist.md#cold-path-hint-placement)).
+    Add `#[inline]` to trivial accessors or hot-path methods to match C++ `inline`
     definitions or sibling Rust methods, and annotate Rust types or functions
     with `#[must_use]` (or `#[must_use = "..."]`) when they represent saved
     state, guards, or results that must not be silently dropped (e.g., saved

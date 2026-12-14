@@ -36,16 +36,13 @@ Evaluate the change and its surrounding concurrency context for:
     lock, and release it explicitly after the closing `}` (`drop(val)` in Rust,
     `val.reset()` in C++) so the ordering is visible and survives later edits.
 *   **Lock fast-path assertions vs. `# Safety`**: Uncontended mutex/brwlock
-    context and re-entrancy checks are `debug_assert!`-only; apply the
-    `# Safety` vs. `# Panics` rule in
+    context and re-entrancy checks are `debug_assert!`-only; if Step 7 was
+    skipped, also apply the `# Safety` vs. `# Panics` rule in
     [unsafe_rust_checklist.md](unsafe_rust_checklist.md#safe-api-loopholes-unchecked-preconditions-and-subobject-invariant-bypass).
 *   **Lazy trace argument evaluation**: Runtime trace arguments (such as
     `PerCpu` or active transaction reads for `ktrace`) must be evaluated lazily
     inside the trace macro rather than eagerly before checking whether the trace
     category is enabled.
-*   **Spin-wait loops**: Enforce the blocking ban on `core::hint::spin_loop()` /
-    `std::hint::spin_loop()` in
-    [zircon_checklist.md](zircon_checklist.md#hard-ban-on-spin-loop).
 *   **Manual `UnsafeCell` concurrency and early-boot ordering**: Verify manual
     concurrency via `UnsafeCell` is sound. In particular, when a `// SAFETY:`
     comment claims a global or field is written only during single-threaded
@@ -53,26 +50,26 @@ Evaluate the change and its surrounding concurrency context for:
     that the write actually precedes `platform_init_smp()` / AP bringup (e.g.,
     `x86_bringup_aps`).
 *   **Zero `Freeze` bytes on concurrent self-destructing types and no live
-    `&Self` across blocking or unlock**: No shared reference (`&Self`) or
-    lifetime-unified lock guard may remain in scope across a thread-blocking
-    call (e.g., `scheduler::block` / `block_etc_postamble`) or lock release
-    after which another CPU or thread may destroy the object. Furthermore, on
-    synchronization primitives (`Mutex`, `Event`, `Semaphore`, `WaitQueue`)
-    where a non-blocking method taking `&self` (e.g., `release(&self)`,
-    `signal(&self)`) performs an atomic state transition after which another CPU
-    can immediately acquire, release, and destroy the object (`~T` / `Drop`,
-    such as zeroing `fbl::Canary` magic) *before* `&self` returns, Stacked
-    Borrows and Tree Borrows function protectors (`LLVM readonly`) make any bare
-    `Freeze` field in `Self` immediate UB: verify **every** field mutated during
-    init or destruction (`Canary` magic, lock-name/spin-tracing storage) is
-    wrapped in `UnsafeCell` (zero `Freeze` bytes), and verify
-    `PinnedDrop::drop(self: Pin<&mut Self>)` does not violate `# Safety`
-    aliasing claims while background threads still hold `&Self`. For unlock
-    methods taking `&self` on synchronization primitives (such as spinlocks),
-    explicitly document in `# Safety` that the backing allocation must remain
-    live until the call returns (so it cannot release a lock guarding its own
-    container's destruction), or provide raw-pointer release helpers if callers
-    require that pattern.
+    `&Self` across blocking or unlock**:
+    *   No shared reference (`&Self`) or lifetime-unified lock guard may remain
+        in scope across a thread-blocking call (e.g., `scheduler::block` /
+        `block_etc_postamble`) or lock release after which another CPU or thread
+        may destroy the object.
+    *   On synchronization primitives (`Mutex`, `Event`, `Semaphore`,
+        `WaitQueue`) where a non-blocking `&self` transition (e.g.,
+        `release(&self)`, `signal(&self)`) lets another CPU immediately acquire,
+        release, and destroy the object (`~T` / `Drop`, such as zeroing
+        `fbl::Canary` magic) *before* `&self` returns, Stacked/Tree Borrows
+        function protectors (`LLVM readonly`) make any bare `Freeze` field in
+        `Self` immediate UB. Verify **every** field mutated during init or
+        destruction (`Canary` magic, lock-name/spin-tracing storage) is wrapped
+        in `UnsafeCell` (zero `Freeze` bytes), and verify `PinnedDrop::drop(self:
+        Pin<&mut Self>)` does not violate `# Safety` aliasing claims while
+        background threads still hold `&Self`.
+    *   For `&self` unlock methods on synchronization primitives (such as
+        spinlocks), document in `# Safety` that the backing allocation stays
+        live until the call returns, or provide raw-pointer release helpers when
+        a lock can guard its own container's destruction.
 *   **False contention**: Data structures accessed concurrently across CPUs
     should be structured to minimize false sharing and contention. When a shared
     struct holds multiple independent `(lock, state)` pairs (e.g.,
@@ -182,27 +179,25 @@ Evaluate changed and interacting code against Rust provenance rules:
     *   Apply the zero-`Freeze`-bytes and `&Self` lifetime rules in
         [Concurrency review](#concurrency-review) to every reference
         materialized from raw pointers in FFI trampolines or blocking helpers.
-    *   Never hold a whole-struct `&Thread` binding across *any* potentially
-        blocking, mutex-acquiring, allocating, page-faulting (user copy),
-        deferred-delete, or VM-exit call (`KMutex`, `kalloc`, `vmexit_handler`)
-        -- disabling preemption alone does not prevent blocking or switching
-        away, nor does it block local IRQs. Avoid forming even a short-lived
-        whole-struct `unsafe { &*thread }` temporary: disabling local
-        interrupts or preemption does not stop a remote CPU holding `thread`'s
-        `ChainLock` from forming `&mut` subfield borrows from `*mut Thread`
-        (and any context switch or CPU migration does the same in the
-        scheduler), and holding `thread`'s `ChainLock` alone does not exclude
-        `queue_lock_`-only `&mut` subfield borrows on queued threads (e.g.,
-        `SchedulerQueueState` during `steal_work`). Independently of locking or
-        IRQ state, on `arm64` `arch_get_current_thread()` only proves 8-byte
-        alignment while `Thread` is at least 16-byte aligned, so dereferencing
-        it into `&Thread` emits an unelided debug alignment check in
-        `lk_debug_level_2`. Keep `*mut Thread` across loop/blocking boundaries,
-        prefer raw subfield-pointer accessors (e.g., `pub` `Thread::lock_ptr`
-        or `thread::current_preemption_state()`, and `pub(super)`
-        `Thread::preemption_state_ptr` inside `crate::kernel`) when reading or
-        touching a single field, and bind whole-struct `&Thread` only when
-        interrupts are disabled and every lock needed to exclude concurrent
-        `&mut` subfield borrows is held (e.g., `thread`'s `ChainLock`, plus
-        `queue_lock_` for queued threads; never rely on `preempt_disable` or
-        local IRQ disabling alone).
+    *   **Whole-struct `&Thread` across blocking/concurrent paths**: Never hold
+        `&Thread` across *any* potentially blocking, mutex-acquiring,
+        allocating, page-faulting (user copy), deferred-delete, or VM-exit call
+        (`KMutex`, `kalloc`, `vmexit_handler`) -- disabling preemption alone
+        does not prevent blocking, switching away, or local IRQs. Avoid even
+        short-lived `unsafe { &*thread }` temporaries: disabling local IRQs or
+        preemption does not stop a remote CPU holding `thread`'s `ChainLock`
+        from forming `&mut` subfield borrows from `*mut Thread` (nor do context
+        switches or CPU migrations), and holding `thread`'s `ChainLock` alone
+        does not exclude `queue_lock_`-only `&mut` subfield borrows on queued
+        threads (e.g., `SchedulerQueueState` during `steal_work`).
+    *   **Preferred access pattern and `arm64` alignment**: Keep `*mut Thread`
+        across loop/blocking boundaries, prefer raw subfield-pointer accessors
+        (e.g., `pub` `Thread::lock_ptr`, `thread::current_preemption_state()`,
+        or `pub(super)` `Thread::preemption_state_ptr` inside `crate::kernel`)
+        for single-field access, and bind whole-struct `&Thread` only when IRQs
+        are disabled and every lock excluding concurrent `&mut` subfield borrows
+        is held (e.g., `thread`'s `ChainLock`, plus `queue_lock_` for queued
+        threads). Independently, on `arm64` `arch_get_current_thread()` proves
+        only 8-byte alignment while `Thread` is at least 16-byte aligned, so
+        dereferencing it to `&Thread` emits an unelided debug alignment check in
+        `lk_debug_level_2`.

@@ -38,7 +38,7 @@ Execution mode       | `in-session` | `in-session` (current agent fixes; fresh r
 `skip_build`         | `false`      | Say `"skip build"` / `"no build/test"` to skip Step 2
 `extra_arches`       | `[]`         | Extra Step 2 architectures (e.g., `"also arm64"`)
 `perf`               | `none`       | `none`, `brief`, or `thorough` (Step 5)
-`upstream_effort`    | `deep`       | `deep` or `standard` (Step 4a)
+`upstream_effort`    | `standard`   | `standard` or `deep` (Step 4a)
 `coder_type`         | `self`       | Workflow mode only: `"self"` or `"cpp-to-rust-coder"`
 
 ## Mode A: Standalone deterministic workflow (`workflow` mode)

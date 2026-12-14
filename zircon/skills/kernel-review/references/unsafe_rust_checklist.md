@@ -252,5 +252,7 @@ Apply to any type holding key material, entropy, or intermediate hash/MAC state
     `zr::static_assert!`.
 *   Scope `unsafe { ... }` narrowly to individual unsafe expressions rather than
     wrapping entire macro invocations (e.g., `ktrace` macros).
-*   Flag unnecessary `unsafe { ... }` blocks around safe calls/operations (which
-    fail builds under `#![deny(unused_unsafe)]`).
+*   When Step 2 was skipped (`"skip build"`), flag unnecessary `unsafe { ... }`
+    blocks around safe calls/operations (otherwise caught by `rustc`'s
+    `unused_unsafe` lint, denied under `-Dwarnings` when `deny_warnings` is
+    enabled).

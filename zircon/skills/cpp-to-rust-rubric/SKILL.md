@@ -130,7 +130,9 @@ graph TD
   inline layout in-place instead.
 - Always add compile-time static assertions for size and alignment in Rust using
   `zr::static_assert!`. Add matching `static_assert` assertions in C++ test
-  files.
+  files unless Rust `zr::static_assert!` checks already verify layout against
+  `bindgen` (see
+  `zircon/skills/kernel-review/references/cpp_to_rust_checklist.md`).
 - For opaque or non-ported C++ fields, use `zr::Opaque<T>` or
   `zr::OpaqueBytes<SIZE>`.
 - To enforce custom alignment on `OpaqueBytes`, wrap it in a newtype struct
@@ -692,7 +694,9 @@ Reviewers and Coders must audit code against this checklist:
     Safety` is tightened.
 5.  [ ] **Manual Trait Implementations**: `SinglyLinkedListContainable`,
     `DoublyLinkedListContainable`, and `Recyclable` use derive macros rather
-    than manual implementations.
+    than manual implementations (except `Recyclable` when concurrent callbacks
+    may hold `&Self`; see
+    `zircon/skills/kernel-review/references/concurrency_and_provenance.md#provenance-review`).
 6.  [ ] **Raw Pointer Overuse**: Raw pointers (`*const T`/`*mut T`) are replaced
     with `NonNull<T>` or `Option<NonNull<T>>`.
 7.  [ ] **Duplicated Status Constants**: `zx_status_t` or `ZX_ERR_*` constants

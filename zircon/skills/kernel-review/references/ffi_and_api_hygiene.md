@@ -1,8 +1,8 @@
 # Cross-cutting FFI, API, dead-code, and pinning hygiene
 
 Canonical checklist shared by Step 3b (Tier 2 manual C++ to Rust parity), Step
-4b (Tier 2 Zircon kernel review checklist), Step 7 (Tier 2 unsafe Rust and
-provenance), and Step 8 (Tier 1 code formatting).
+4b (Tier 2 Zircon kernel review checklist), and Step 7 (Tier 2 unsafe Rust and
+provenance).
 
 ## FFI shim and facade ownership
 
@@ -56,9 +56,10 @@ provenance), and Step 8 (Tier 1 code formatting).
         `cpp_*` prototype (`const T*` with `*const T` / `&T`, `T*` with
         `*mut T` / `&mut T`), apart from the interior-mutability case below.
     *   In C++ `extern "C"` declarations for logically mutating methods on
-        opaque Rust types, take non-`const` `T*` (even if Rust takes `&T` via
-        interior mutability) so non-`const` C++ wrapper methods do not trigger
-        `clang-tidy` `readability-make-member-function-const`.
+        opaque Rust types, take non-`const` `T*` even when Rust takes `&T` via
+        interior mutability (required outside `zircon/kernel/` so non-`const`
+        C++ wrappers avoid `readability-make-member-function-const`, which
+        `zircon/kernel/.clang-tidy` disables).
 4.  **Keep C++ convenience overload delegation in C++**: When C++ overloads
     (e.g., `WaitQueue::Block`) simply forward to a single canonical C++ method
     (`BlockEtc`), keep the overloads delegating in C++ and only route the
@@ -150,8 +151,8 @@ provenance), and Step 8 (Tier 1 code formatting).
     relaxing a method on an address-sensitive or intrusive type from
     `Pin<&mut Self>` to a shared reference, keep the receiver as
     `self: Pin<&Self>` rather than `&self`.
-*   Verify `PinnedDrop::drop(self: Pin<&mut Self>)` does not violate `# Safety`
-    aliasing claims while background threads still hold `&Self`.
+*   Verify `PinnedDrop::drop` aliasing against
+    [Concurrency review](concurrency_and_provenance.md#concurrency-review).
 
 ## Shared definitions, bindgen, and kernel libc wrappers
 
@@ -184,26 +185,29 @@ APIs from shared foundational library crates** (`fbl`, `zr`, `ksync`, `sync`,
 such as `WavlTree` traversal methods and their unit tests) merely because one
 downstream subsystem stopped calling them.
 
-1.  **Dead methods, FFI shims, orphaned comments, and `#![allow(dead_code)]`**:
-    Omit `pub` on `#[unsafe(no_mangle)]` `rust_*` FFI entry points
-    (`#[unsafe(no_mangle)]` already exports the symbol at link time for C++,
-    while `pub` pollutes `pub mod` Rust APIs and inline `mod tests` can access
-    private items via `use super::*`). Remove dead C++ declarations, overloads,
-    lockdep tokens, uncalled C++ `AssertLayout()` helpers, `.cc` forwarding
-    shims, orphaned Doxygen or block comments left above unrelated declarations,
-    `rust_*` / `cpp_*` FFI entry points, duplicate `zr::static_assert!` checks
-    across files, unused `#[derive(Default)]` attributes, unused linker
-    `static`s, and unused Rust methods (including dead helpers masked by
-    crate-level `#![allow(dead_code)]`). Tighten remaining Rust functions'
-    visibility: private (`fn`) for single-file items, `pub(super)` for items
-    shared only with the parent or a sibling module (e.g., `foo.rs` and
-    `foo_ffi.rs`), and plain `pub` for anything wider inside `zircon/kernel/`
-    (one crate, where `pub(crate)` equals `pub`); keep `pub(crate)` for
-    standalone library crates. Gate test-only or arch-only helpers/statics
-    behind `#[cfg(ktest)]` or `#[cfg(target_arch = ...)]` (guarding non-arch C++
-    FFI headers/GN sources with `#ifndef ARCH_...` and
-    `if (current_cpu != ...)`).
-2.  **Orphaned FFI-only parameters, two-step initializers, and conversion
+1.  **`rust_*` export visibility and Rust module visibility**:
+    *   Omit `pub` on `#[unsafe(no_mangle)]` `rust_*` FFI entry points
+        (`#[unsafe(no_mangle)]` already exports the symbol at link time for C++,
+        while `pub` pollutes `pub mod` Rust APIs and inline `mod tests` can
+        access private items via `use super::*`).
+    *   Tighten remaining Rust items' visibility: private (`fn`) for single-file
+        items, `pub(super)` for items shared only with the parent or a sibling
+        module (e.g., `foo.rs` and `foo_ffi.rs`), and plain `pub` for anything
+        wider inside `zircon/kernel/` (one crate, where `pub(crate)` equals
+        `pub`); keep `pub(crate)` for standalone library crates.
+    *   Gate test-only or arch-only helpers/statics behind `#[cfg(ktest)]` or
+        `#[cfg(target_arch = ...)]` (matching C++ guards and `if (current_cpu !=
+        ...)` in GN; see also
+        [cpp_to_rust_checklist.md](cpp_to_rust_checklist.md)).
+2.  **Dead methods, FFI shims, orphaned comments, and `#![allow(dead_code)]`**:
+    Remove dead C++ declarations, overloads, lockdep tokens, uncalled C++
+    `AssertLayout()` helpers, `.cc` forwarding shims, orphaned Doxygen or block
+    comments left above unrelated declarations, `rust_*` / `cpp_*` FFI entry
+    points, duplicate `zr::static_assert!` checks across files, unused
+    `#[derive(Default)]` attributes, unused linker `static`s, and unused Rust
+    methods (including dead helpers masked by crate-level
+    `#![allow(dead_code)]`).
+3.  **Orphaned FFI-only parameters, two-step initializers, and conversion
     helpers**: Remove Rust helpers or parameters that only existed to serve
     removed C++ FFI callers (e.g., C++-supplied `now` timestamps on
     `*_with_ticks` wrappers, unused `as_raw`/`from_raw` methods, or unused
@@ -211,13 +215,13 @@ downstream subsystem stopped calling them.
     two-step `&mut Self` initializers and FFI-only `#[repr(C)]`/slice shims on
     surviving Rust types per Section 3.13 of
     [cpp-to-rust-rubric](../../cpp-to-rust-rubric/SKILL.md).
-3.  **Layout-only C++ types and `OpaqueStorage`**: When C++ no longer
+4.  **Layout-only C++ types and `OpaqueStorage`**: When C++ no longer
     constructs, embeds, or takes `sizeof(T)` of a ported type (only passing
     `T&`/`T*`) or no longer uses an auxiliary struct/enum across FFI (`Stats`,
     `State`, `StateLayout`, `OpaqueStorage` fields), remove the C++ definitions,
     `bindgen` allowlist entries, and `zr::static_assert!` checks that kept them
     alive solely for layout assertions.
-4.  **Empty `*_ffi.h` headers, unused `#include`s/`deps`, and stale `bindgen`
+5.  **Empty `*_ffi.h` headers, unused `#include`s/`deps`, and stale `bindgen`
     rules**: Delete emptied `*_ffi.h` headers, remove unused `#include`s
     (including unused umbrella `#include`s in shared `test_helper.h` headers)
     and forward declarations from modified `.h`/`.cc` files, prune unused C++
@@ -228,7 +232,7 @@ downstream subsystem stopped calling them.
     args, redundant `function_allowlist = []`, or unreachable `type_blocklist`
     entries (under `--no-recursive-allowlist` + `opaque_types`) in
     `kernel_bindgen_crate` (`BUILD.gn`).
-5.  **Documentation link and identifier hygiene (`doc_checker`, `*.md`)**: When
+6.  **Documentation link and identifier hygiene (`doc_checker`, `*.md`)**: When
     `.cc`/`.h`/`.rs` files are deleted, moved, or ported, or type names change,
     search `docs/` and in-tree Markdown files (`README.md`, `DESIGN.md`,
     `.agents/` skill/agent docs) for stale type names, code examples, links to
@@ -244,9 +248,8 @@ downstream subsystem stopped calling them.
 *   **No complexity regressions or redundant APIs**: Flag $O(1)$ C++ container
     operations (such as intrusive list `splice`, `size`/`len`, or tree
     traversals) degraded into $O(N)$ traversals in Rust, `Option<&T>` parameters
-    where `None` is invalid (prefer `&T`/`&mut T`), newly added methods that
-    duplicate an existing accessor (including methods exposed via `Deref`), and
-    verbose repeated module paths where a `use` import suffices.
+    where `None` is invalid (prefer `&T`/`&mut T`), and newly added methods that
+    duplicate an existing accessor (including methods exposed via `Deref`).
 *   **Semantic return types and single-source-of-truth parameters**: Prefer a
     dedicated `enum` or named `#[must_use]` result struct over overloading
     `Result<T, E>` with sentinel values (e.g., `Result<(), cpu_num_t>` encoding
@@ -276,8 +279,6 @@ downstream subsystem stopped calling them.
         or partial port), use their actual existing C++ class and method name
         (e.g., `Mutex::AcquireContendedMutex`) rather than inventing a future
         Rust name that does not exist in the CL.
-*   **`TODO` format**: Require a `TODO(https://fxbug.dev/...):` prefix (with a
-    bug URL or owner to satisfy `clang-tidy`'s `google-readability-todo` check)
-    on all `TODO` markers, including mid-line markers such as `// FOO TODO:` and
-    comments noting temporary FFI exports, shims, manual struct mirrors, or
-    trait impls that can be removed once remaining C++ callers are ported.
+*   **`TODO` format**: Apply the canonical `TODO(https://fxbug.dev/...):` rule
+    in [formatting_and_lint.md](formatting_and_lint.md) (including on temporary
+    FFI exports, shims, manual struct mirrors, and trait impls).

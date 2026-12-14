@@ -84,10 +84,10 @@ code generation compact.
 
 Treat any use of `core::hint::spin_loop()` or `std::hint::spin_loop()` in kernel
 or shared Zircon Rust code as a **blocking** issue (it is broken on `arm64`
-emulators); require `arch_rs::r#yield()` in kernel code (`libarch::r#yield()` in
-host/shared builds).
+emulators); require `libarch::r#yield()` (in both kernel and host/shared
+builds).
 
-## Macro, bitfield, boot-static, and closure hygiene
+## Macro, bitfield, and boot-static hygiene
 
 *   **Macro hygiene (`$crate::` and `cfg_select!`)**: Ensure types and traits
     referenced inside `macro_rules!` expansions are fully qualified with
@@ -98,22 +98,20 @@ host/shared builds).
     for bitfields, packed representations, or shifting bounds do not overflow
     into reserved indices (e.g., index 0), and require compile-time assertions
     (`zr::static_assert!`) to validate packed representation limits.
-*   **Early-boot statics, DRY helpers, and closure idioms**: Prefer
+*   **Early-boot statics and DRY helpers**: Prefer
     `LazyInit<..., lazy_init::NoCheck>` for static variables initialized
     unconditionally during early boot phases (e.g., `LK_INIT_LEVEL_EARLIEST`),
-    factor duplicated pointer-provenance extraction or lock-acquisition logic
-    across methods/FFI trampolines into shared helpers, and omit unnecessary
-    `return` keywords in closure bodies.
+    and factor duplicated pointer-provenance extraction or lock-acquisition
+    logic across methods/FFI trampolines into shared helpers.
 
-## Scope discipline and avoiding transitional churn
+## Avoiding transitional and core-subsystem churn
 
-Flag unrelated subsystem changes or secondary optimizations bundled into a port
-or delicate lock-free/concurrency CL so they can be split into separate CLs, and
-question churning transitional single-TU C++ headers or FFI shims that will soon
+Question churning transitional single-TU C++ headers or FFI shims that will soon
 be deleted altogether when ongoing porting finishes. For speculative
 optimizations, tuning changes, or invasive additions to sensitive core
 subsystems (`timer`, `scheduler`, `vm`, `arch`), check whether simpler local
-state avoids core-subsystem churn.
+state avoids core-subsystem churn (bundled out-of-scope edits are checked in
+Step 1).
 
 ## Cross-cutting FFI, API, dead-code, and pinning checks
 
