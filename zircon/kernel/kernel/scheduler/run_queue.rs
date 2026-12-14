@@ -328,10 +328,6 @@ impl Drop for DequeueResult {
     }
 }
 
-// RunQueue layout assertions
-zr::static_assert!(core::mem::size_of::<RunQueue>() == 32);
-zr::static_assert!(core::mem::align_of::<RunQueue>() == 8);
-
 // DequeueResult layout parity
 zr::static_assert!(core::mem::size_of::<DequeueResult>() == 24);
 zr::static_assert!(core::mem::align_of::<DequeueResult>() == 8);
@@ -2072,25 +2068,21 @@ pub type RunQueue =
 
 /// Returns a pinned mutable reference to the run queue at `rq`, for mutating it.
 ///
-/// Every `RunQueue` is the opaque storage of a C++ `Scheduler::RunQueue`, which is neither
-/// copyable nor movable. It is initialized in place by `rust_kernel_run_queue_init` and stays at
-/// that address until `rust_kernel_run_queue_destroy` drops it in place. Usually it is embedded in
-/// the `RustSchedulerState` of a per-CPU `Scheduler`, but tests may also construct a standalone
-/// `Scheduler::RunQueue` (e.g. on the stack).
+/// Every `RunQueue` is `!Unpin`, initialized in place via `RunQueue::new()` (typically embedded in
+/// the `RustSchedulerState` of a per-CPU `Scheduler` and pin-initialized by `Scheduler::init()`,
+/// or pinned on the stack in unit tests), and stays at that address until dropped in place.
 ///
 /// # Safety
 ///
-/// - `rq` must point to a valid `RunQueue` initialized by `rust_kernel_run_queue_init`, and `*rq`
-///   must remain pinned at `rq` (neither moved nor overwritten) until it is dropped in place by
-///   `rust_kernel_run_queue_destroy`.
+/// - `rq` must point to a valid `RunQueue` initialized in place via `RunQueue::new()`, and `*rq`
+///   must remain pinned at `rq` (neither moved nor overwritten) until it is dropped in place.
 /// - The caller must have exclusive access to `*rq`: no other reference to it may be live for
 ///   `'a`. For a run queue owned by a `Scheduler`, this means holding that scheduler's
 ///   `queue_lock_`.
 #[inline]
 pub(super) unsafe fn pin_run_queue<'a>(rq: *mut RunQueue) -> Pin<&'a mut RunQueue> {
     // SAFETY: The caller guarantees `rq` points to a valid `RunQueue` to which it has exclusive
-    // access for `'a`, and that `*rq` stays pinned at `rq` until `rust_kernel_run_queue_destroy`
-    // drops it in place.
+    // access for `'a`, and that `*rq` stays pinned at `rq` until it is dropped in place.
     unsafe { Pin::new_unchecked(&mut *rq) }
 }
 
@@ -2322,32 +2314,4 @@ pub unsafe fn find_earliest_eligible_thread(
     }
 
     core::ptr::null_mut()
-}
-
-/// Initializes a run queue in-place.
-///
-/// # Safety
-/// The caller must ensure that `rq` points to allocated, uninitialized memory
-/// of size and alignment matching `RunQueue`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_kernel_run_queue_init(rq: *mut RunQueue) {
-    use fbl::pin_init::PinInit;
-    let init = RunQueue::new();
-    // SAFETY: `rq` points to valid, uninitialized memory of correct size/alignment,
-    // and `RunQueue::new()` is infallible (`Infallible` error type).
-    unsafe {
-        init.__pinned_init(rq).unwrap_or_else(|e| match e {});
-    }
-}
-
-/// Destroys a run queue in-place.
-///
-/// # Safety
-/// The caller must ensure that `rq` points to a valid, initialized `RunQueue`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_kernel_run_queue_destroy(rq: *mut RunQueue) {
-    // SAFETY: `rq` points to valid initialized memory.
-    unsafe {
-        core::ptr::drop_in_place(rq);
-    }
 }

@@ -4,7 +4,7 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-use super::{MAX_BANDWIDTH_RESERVATIONS, SchedTime, SchedUtilization, Scheduler};
+use super::{SchedTime, SchedUtilization, Scheduler};
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -381,18 +381,6 @@ impl<const N: usize> BandwidthReservationCache<N> {
         time
     }
 }
-
-// BandwidthReservationCache layout assertions
-zr::static_assert!(core::mem::size_of::<BandwidthReservationEntry>() == 24);
-zr::static_assert!(core::mem::align_of::<BandwidthReservationEntry>() == 8);
-zr::static_assert!(
-    core::mem::size_of::<BandwidthReservationCache<MAX_BANDWIDTH_RESERVATIONS>>() == 200
-);
-zr::static_assert!(
-    core::mem::align_of::<BandwidthReservationCache<MAX_BANDWIDTH_RESERVATIONS>>() == 8
-);
-zr::static_assert!(core::mem::size_of::<BandwidthReservationCache<4>>() == 104);
-zr::static_assert!(core::mem::align_of::<BandwidthReservationCache<4>>() == 8);
 
 impl Scheduler {
     /// Removes the given `tid` from this scheduler's bandwidth reservation cache.

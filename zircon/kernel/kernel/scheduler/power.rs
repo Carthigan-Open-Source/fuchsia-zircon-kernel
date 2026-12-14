@@ -182,7 +182,34 @@ pub struct PowerLevelControlState {
     pub has_pending_power_coefficient_update: bool,
 }
 
+impl Default for PowerLevelControlState {
+    #[inline]
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl PowerLevelControlState {
+    /// Creates a default `PowerLevelControlState` with unit processing rates and no pending update.
+    #[inline]
+    pub fn new() -> Self {
+        let one = SchedProcessingRate::from_raw(1 << 31);
+        Self {
+            processing_rate: one,
+            processing_rate_reciprocal: one,
+            updated_processing_rate: one,
+            default_processing_rate: one,
+            max_processing_rate: one,
+            processing_rate_limit_min: SchedProcessingRate::from_raw(0),
+            processing_rate_limit_max: one,
+            active_power_coefficient_nw: 0,
+            idle_power_nw: 0,
+            pending_update_request: PowerLevelUpdateRequest::default(),
+            has_pending_update_request: false,
+            has_pending_power_coefficient_update: false,
+        }
+    }
+
     /// Returns the given demand clamped to the current rate limits.
     ///
     /// Note that the minimum limit can be greater than the maximum limit, in
@@ -211,28 +238,6 @@ impl PowerLevelControlState {
             || self.has_pending_power_coefficient_update
     }
 }
-
-// PowerLevelControlState layout assertions
-zr::static_assert!(core::mem::size_of::<PowerLevelControlState>() == 112);
-zr::static_assert!(core::mem::align_of::<PowerLevelControlState>() == 8);
-zr::static_assert!(core::mem::offset_of!(PowerLevelControlState, processing_rate) == 0);
-zr::static_assert!(core::mem::offset_of!(PowerLevelControlState, processing_rate_reciprocal) == 8);
-zr::static_assert!(core::mem::offset_of!(PowerLevelControlState, updated_processing_rate) == 16);
-zr::static_assert!(core::mem::offset_of!(PowerLevelControlState, default_processing_rate) == 24);
-zr::static_assert!(core::mem::offset_of!(PowerLevelControlState, max_processing_rate) == 32);
-zr::static_assert!(core::mem::offset_of!(PowerLevelControlState, processing_rate_limit_min) == 40);
-zr::static_assert!(core::mem::offset_of!(PowerLevelControlState, processing_rate_limit_max) == 48);
-zr::static_assert!(
-    core::mem::offset_of!(PowerLevelControlState, active_power_coefficient_nw) == 56
-);
-zr::static_assert!(core::mem::offset_of!(PowerLevelControlState, idle_power_nw) == 64);
-zr::static_assert!(core::mem::offset_of!(PowerLevelControlState, pending_update_request) == 72);
-zr::static_assert!(
-    core::mem::offset_of!(PowerLevelControlState, has_pending_update_request) == 104
-);
-zr::static_assert!(
-    core::mem::offset_of!(PowerLevelControlState, has_pending_power_coefficient_update) == 105
-);
 
 impl Scheduler {
     /// Computes the estimated energy consumed since the last reschedule and

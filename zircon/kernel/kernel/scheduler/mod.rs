@@ -22,11 +22,13 @@ use crate::kconcurrent::{
 };
 use crate::ktrace;
 use crate::ktrace::OptionalKTraceScope;
-use crate::power_management::{ControlInterface, PowerState};
+use crate::power_management::PowerState;
 use core::mem::MaybeUninit;
 use core::pin::Pin;
-use core::sync::atomic::{AtomicU16, Ordering};
+use core::ptr::null_mut;
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU16, Ordering};
 use ffl::{FastFixed, Fixed};
+use zx_types::ZX_KOID_INVALID;
 
 /// Copies the thread's name into a stack-allocated buffer using byte-wise
 /// relaxed atomic loads so that concurrent calls to `Thread::set_name` (which
@@ -344,7 +346,7 @@ pub const ZX_TIME_INFINITE: zx_types::zx_instant_mono_t = zx_types::zx_instant_m
 pub const K_DEFAULT_FAIR_PERIOD: SchedDuration = sched_ms(10);
 
 /// The minimum fair utilization before period expansion is needed.
-/// Matches C++ `SchedUtilization{kMinimumFairCapacity} / kDefaultFairPeriod` (truncated).
+/// Equivalent to `K_MINIMUM_FAIR_CAPACITY / K_DEFAULT_FAIR_PERIOD` (truncated).
 pub const K_MIN_FAIR_UTILIZATION: SchedUtilization = SchedUtilization::from_raw(214_748_364);
 
 /// The adjustment rates of the exponential moving averages tracking the
@@ -789,19 +791,17 @@ unsafe extern "C" {
     ///   matching `cpp_scheduler_lock_queue_irq_save` call on the same CPU.
     fn cpp_scheduler_unlock_queue_irq_restore(sched: *const Scheduler, state: u64);
 
-    /// Initializes the C++-managed fields of a `Scheduler` in place (`rust_state_`, `queue_lock_`,
-    /// and `rust_tail_.save_state_list`).
+    /// Initializes the C++-managed fields of a `Scheduler` in place (`queue_lock_` and
+    /// `rust_tail_.save_state_list`).
     ///
     /// # Safety
     ///
     /// - `out` must be non-null, properly aligned for `Scheduler`, point to writable storage for
     ///   one `Scheduler`, and be exclusively accessed for the duration of this call.
-    /// - `*out` must remain pinned in memory after initialization because `RunQueue()` installs
-    ///   self-referential WAVL-tree sentinel pointers.
-    /// - `cpp_scheduler_init` leaves `rust_state_.fair_affine_transform` and
-    ///   `rust_tail_.power_state` as zero-initialized `OpaqueStorage`; the caller must explicitly
-    ///   write `Affine::default()` into `state.fair_affine_transform` and `PowerState::new()` into
-    ///   `tail.power_state` before forming any `&Scheduler` reference or accessing either field.
+    /// - `cpp_scheduler_init` leaves `rust_state_` and `rust_tail_.power_state` as opaque storage;
+    ///   the caller must pin-initialize `state` via `RustSchedulerState::init()` and write
+    ///   `PowerState::new()` into `tail.power_state` before forming any `&Scheduler` reference or
+    ///   accessing either field.
     fn cpp_scheduler_init(out: *mut MaybeUninit<Scheduler>);
 }
 
@@ -885,22 +885,25 @@ unsafe fn wait_queue_get_lock(wq: *const WaitQueueBase) -> *const ChainLock {
 /// utilization calculations.
 pub const K_RECIPROCAL_DEFAULT_FAIR_PERIOD: SchedUtilization = SchedUtilization::from_raw(214);
 
+#[pin_init::pin_data]
 #[repr(C)]
 pub struct RustSchedulerState {
     /// The run queue of fair scheduled threads ready to run, but not currently running.
+    #[pin]
     pub fair_run_queue: RunQueue,
 
     /// The run queue of deadline scheduled threads ready to run, but not currently running.
+    #[pin]
     pub deadline_run_queue: RunQueue,
 
     /// The run queue of critical deadline scheduled threads ready to run, but
     /// not currently running.
+    #[pin]
     pub critical_deadline_run_queue: RunQueue,
 
     /// Count of the threads running on this CPU, including threads in the run
     /// queue and the currently running thread. Does not include the idle thread.
     pub runnable_task_count: i32,
-    _pad1: [u8; 4],
 
     /// Total weights of threads running on this CPU, including threads in the
     /// run queue and the currently running thread. Does not include the idle
@@ -943,7 +946,6 @@ pub struct RustSchedulerState {
     // CPU is associated with each instance of this class. This is needed by
     // non-static methods that are called from arbitrary CPUs, namely `insert()`.
     pub this_cpu: CpuNum,
-    _pad2: [u8; 4],
 
     /// The index of the logical cluster this CPU belongs to. CPUs with the same
     /// logical cluster index have the best chance of good cache affinity with
@@ -957,7 +959,6 @@ pub struct RustSchedulerState {
     /// deactivating the CPU will make sure to run the migration function of the
     /// thread on this CPU before finishing the deactivation process.
     pub cpu_deactivating: core::sync::atomic::AtomicBool,
-    _pad3: [u8; 7],
 
     // Values exported for lock-free access across CPUs. These are mirrors of the
     // members of the same name without the `exported_` prefix. This avoids
@@ -1036,8 +1037,56 @@ pub struct RustSchedulerState {
     pub exported_reservation_tids: [RelaxedAtomicU64; MAX_BANDWIDTH_RESERVATIONS],
 }
 
+impl RustSchedulerState {
+    /// Returns an in-place initializer for a default [`RustSchedulerState`].
+    #[inline]
+    fn init() -> impl pin_init::PinInit<Self, core::convert::Infallible> {
+        let power_level_control = PowerLevelControlState::new();
+        pin_init::pin_init!(Self {
+            fair_run_queue <- RunQueue::new(),
+            deadline_run_queue <- RunQueue::new(),
+            critical_deadline_run_queue <- RunQueue::new(),
+            runnable_task_count: 0,
+            weight_total: SchedWeight::from_raw(0),
+            scheduled_weight_total: SchedWeight::from_raw(0),
+            active_thread: null_mut(),
+            fair_period: K_DEFAULT_FAIR_PERIOD,
+            reciprocal_fair_period: K_RECIPROCAL_DEFAULT_FAIR_PERIOD,
+            last_update_time_ns: SchedTime::from_raw(0),
+            start_of_current_time_slice_ns: SchedTime::from_raw(0),
+            target_preemption_time_ns: SchedTime::from_raw(ZX_TIME_INFINITE),
+            total_expected_runtime_ns: SchedDuration::from_raw(0),
+            this_cpu: INVALID_CPU,
+            cluster: 0,
+            cpu_deactivating: AtomicBool::new(false),
+            exported_fair_weight_total: RelaxedAtomicI64::new(0),
+            exported_deadline_utilization: RelaxedAtomicI64::new(0),
+            exported_clamped_deadline_utilization: RelaxedAtomicI64::new(0),
+            exported_fair_utilization: RelaxedAtomicI64::new(0),
+            exported_clamped_fair_utilization: RelaxedAtomicI64::new(0),
+            exported_clamped_total_utilization: RelaxedAtomicI64::new(0),
+            exported_processing_rate: RelaxedAtomicI64::new(
+                power_level_control.processing_rate.raw_value(),
+            ),
+            exported_max_processing_rate: RelaxedAtomicI64::new(
+                power_level_control.clamped_max_processing_rate().raw_value(),
+            ),
+            previous_thread: AtomicPtr::new(null_mut()),
+            critical_deadline_utilization: SchedUtilization::from_raw(0),
+            active_thread_weight: SchedWeight::max(),
+            fair_affine_transform: Affine::default(),
+            processor_idle_time_ns: RelaxedAtomicI64::new(0),
+            bandwidth_reservation_cache: BandwidthReservationCache::new(),
+            power_level_control,
+            variable_reservation_cache: BandwidthReservationCache::new(),
+            exported_reservation_tids: [const { RelaxedAtomicU64::new(ZX_KOID_INVALID) };
+                MAX_BANDWIDTH_RESERVATIONS],
+        })
+    }
+}
+
 /// Capacity of `RustSchedulerState::bandwidth_reservation_cache`, shared with
-/// `exported_reservation_tids` so the two cannot disagree (C++: `kMaxBandwidthReservations`).
+/// `exported_reservation_tids` so the two cannot disagree.
 pub const MAX_BANDWIDTH_RESERVATIONS: usize = 8;
 
 /// Rust-owned tail state of [`Scheduler`] placed after `queue_lock_` so that
@@ -1101,64 +1150,14 @@ impl Scheduler {
     pub const QUEUE_LOCK_OFFSET: usize = core::mem::size_of::<RustSchedulerState>();
 }
 
-// Affine layout assertions (matches C++ `OpaqueStorage<24, 8> fair_affine_transform`).
-zr::static_assert!(core::mem::size_of::<Affine>() == 24);
-zr::static_assert!(core::mem::align_of::<Affine>() == 8);
-
-// `Scheduler::init` relies on C++ zero-initializing `bandwidth_reservation_cache`,
-// `variable_reservation_cache`, and `pending_update_request` as `OpaqueStorage`.
-zr::static_assert!(zx_types::ZX_KOID_INVALID == 0);
-zr::static_assert!(ControlInterface::CpuDriver as u64 == 0);
-
 // Make sure `power_management` and the scheduler fixed-point types stay in sync.
 const _: fn(SchedProcessingRate) -> crate::power_management::ProcessingRate =
     core::convert::identity;
 const _: fn(SchedUtilization) -> crate::power_management::Utilization = core::convert::identity;
 
-// RustSchedulerState layout assertions
+// Layout assertions against C++ `Scheduler::RustSchedulerState` (`OpaqueStorage<800, 8>`).
 zr::static_assert!(core::mem::size_of::<RustSchedulerState>() == 800);
 zr::static_assert!(core::mem::align_of::<RustSchedulerState>() == 8);
-zr::static_assert!(core::mem::offset_of!(RustSchedulerState, fair_run_queue) == 0);
-zr::static_assert!(core::mem::offset_of!(RustSchedulerState, deadline_run_queue) == 32);
-zr::static_assert!(core::mem::offset_of!(RustSchedulerState, critical_deadline_run_queue) == 64);
-zr::static_assert!(core::mem::offset_of!(RustSchedulerState, runnable_task_count) == 96);
-zr::static_assert!(core::mem::offset_of!(RustSchedulerState, weight_total) == 104);
-zr::static_assert!(core::mem::offset_of!(RustSchedulerState, scheduled_weight_total) == 112);
-zr::static_assert!(core::mem::offset_of!(RustSchedulerState, active_thread) == 120);
-zr::static_assert!(core::mem::offset_of!(RustSchedulerState, fair_period) == 128);
-zr::static_assert!(core::mem::offset_of!(RustSchedulerState, reciprocal_fair_period) == 136);
-zr::static_assert!(core::mem::offset_of!(RustSchedulerState, last_update_time_ns) == 144);
-zr::static_assert!(
-    core::mem::offset_of!(RustSchedulerState, start_of_current_time_slice_ns) == 152
-);
-zr::static_assert!(core::mem::offset_of!(RustSchedulerState, target_preemption_time_ns) == 160);
-zr::static_assert!(core::mem::offset_of!(RustSchedulerState, total_expected_runtime_ns) == 168);
-zr::static_assert!(core::mem::offset_of!(RustSchedulerState, this_cpu) == 176);
-zr::static_assert!(core::mem::offset_of!(RustSchedulerState, cluster) == 184);
-zr::static_assert!(core::mem::offset_of!(RustSchedulerState, cpu_deactivating) == 192);
-zr::static_assert!(core::mem::offset_of!(RustSchedulerState, exported_fair_weight_total) == 200);
-zr::static_assert!(core::mem::offset_of!(RustSchedulerState, exported_deadline_utilization) == 208);
-zr::static_assert!(
-    core::mem::offset_of!(RustSchedulerState, exported_clamped_deadline_utilization) == 216
-);
-zr::static_assert!(core::mem::offset_of!(RustSchedulerState, exported_fair_utilization) == 224);
-zr::static_assert!(
-    core::mem::offset_of!(RustSchedulerState, exported_clamped_fair_utilization) == 232
-);
-zr::static_assert!(
-    core::mem::offset_of!(RustSchedulerState, exported_clamped_total_utilization) == 240
-);
-zr::static_assert!(core::mem::offset_of!(RustSchedulerState, exported_processing_rate) == 248);
-zr::static_assert!(core::mem::offset_of!(RustSchedulerState, exported_max_processing_rate) == 256);
-zr::static_assert!(core::mem::offset_of!(RustSchedulerState, previous_thread) == 264);
-zr::static_assert!(core::mem::offset_of!(RustSchedulerState, critical_deadline_utilization) == 272);
-zr::static_assert!(core::mem::offset_of!(RustSchedulerState, active_thread_weight) == 280);
-zr::static_assert!(core::mem::offset_of!(RustSchedulerState, fair_affine_transform) == 288);
-zr::static_assert!(core::mem::offset_of!(RustSchedulerState, processor_idle_time_ns) == 312);
-zr::static_assert!(core::mem::offset_of!(RustSchedulerState, bandwidth_reservation_cache) == 320);
-zr::static_assert!(core::mem::offset_of!(RustSchedulerState, power_level_control) == 520);
-zr::static_assert!(core::mem::offset_of!(RustSchedulerState, variable_reservation_cache) == 632);
-zr::static_assert!(core::mem::offset_of!(RustSchedulerState, exported_reservation_tids) == 736);
 
 // RustSchedulerTail layout assertions
 zr::static_assert!(core::mem::size_of::<RustSchedulerTail>() == 64);
@@ -1720,24 +1719,24 @@ impl Scheduler {
         //   (`Scheduler: !Unpin` via `RunQueue` = `WavlTree`). `MaybeUninit<Scheduler>` is
         //   `#[repr(transparent)]` and layout-compatible with `ffi::Uninitialized<Scheduler>`,
         //   discharging `cpp_scheduler_init`'s safety preconditions.
-        // - `cpp_scheduler_init` initializes the C++-managed fields (`rust_state_`, `queue_lock_`,
-        //   and `rust_tail_.save_state_list`) in `slot`. `bandwidth_reservation_cache`,
-        //   `variable_reservation_cache`, and `pending_update_request` are zero-initialized as
-        //   `OpaqueStorage`, which matches their Rust defaults (`ZX_KOID_INVALID == 0` and
-        //   `ControlInterface::CpuDriver as u64 == 0`, statically asserted above).
-        // - `rust_state_.fair_affine_transform` and `rust_tail_.power_state` are `OpaqueStorage`
-        //   in C++, so we explicitly write `Affine::default()` (whose slope is 1.0, not 0) and
-        //   `PowerState::new()` (without assuming `Option<u8>::None` is all-zero bytes) before
+        // - `cpp_scheduler_init` initializes the C++-managed fields (`queue_lock_` and
+        //   `rust_tail_.save_state_list`) in `slot`.
+        // - `rust_state_` and `rust_tail_.power_state` are `OpaqueStorage` in C++, so we
+        //   pin-initialize `state` in place with `RustSchedulerState::init()` (which is
+        //   infallible and installs the self-referential `RunQueue` WAVL sentinels at their final
+        //   pinned address) and write `PowerState::new()` into `tail.power_state` before
         //   returning `Ok(())`.
         // - `(&raw mut (*slot).state).cast::<RustSchedulerState>()` and
         //   `(&raw mut (*slot).tail).cast::<RustSchedulerTail>()` preserve write provenance and
         //   are valid because `UnsafeCell` and `ManuallyDrop` are `#[repr(transparent)]`,
-        //   avoiding forming any Rust reference to `state` or `tail` before they are initialized.
+        //   avoiding forming any Rust reference to `state` or `tail` before they are initialized
+        //   (and avoiding `InPlaceWrite::write_pin_init`, which would fabricate `&'static mut`).
         unsafe {
             pin_init::pin_init_from_closure(move |slot: *mut Self| {
                 cpp_scheduler_init(slot.cast());
                 let state_ptr = (&raw mut (*slot).state).cast::<RustSchedulerState>();
-                (&raw mut (*state_ptr).fair_affine_transform).write(Affine::default());
+                let Ok(()) =
+                    pin_init::PinInit::__pinned_init(RustSchedulerState::init(), state_ptr);
                 let tail_ptr = (&raw mut (*slot).tail).cast::<RustSchedulerTail>();
                 (&raw mut (*tail_ptr).power_state).write(PowerState::new());
                 Ok(())
@@ -3159,22 +3158,6 @@ impl Scheduler {
     }
 }
 
-/// Initializes a thread's scheduler state. See `Scheduler::initialize_thread`.
-///
-/// # Safety
-/// - `thread` must point to a valid `Thread` whose lock is held exclusively by
-///   the caller (`TA_REQ(thread->get_lock())`) before the thread is associated
-///   with any scheduler or wait queue.
-/// - `profile` must point to a valid, initialized `BaseProfile`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_kernel_scheduler_initialize_thread(
-    thread: *mut Thread,
-    profile: *const BaseProfile,
-) {
-    // SAFETY: Forwarded from the caller.
-    unsafe { Scheduler::initialize_thread(thread, &*profile) };
-}
-
 /// `fmt::Write` adapter around a `*mut libc::stdio::FILE` that invokes [`libc::stdio::FILE::write_raw`]
 /// without forming an exclusive `&mut FILE` reference over globally shared `FILE`s like `gStdout`.
 struct RawFileWriter(*mut libc::stdio::FILE);
@@ -3191,12 +3174,6 @@ impl core::fmt::Write for RawFileWriter {
             Ok(())
         }
     }
-}
-
-/// Peeks at the active scheduler mask. See `peek_active_mask`.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_scheduler_peek_active_mask() -> CpuMask {
-    peek_active_mask()
 }
 
 /// Emits the current processing rate (`kernel:power` `Rate`) and constant (deadline) demand

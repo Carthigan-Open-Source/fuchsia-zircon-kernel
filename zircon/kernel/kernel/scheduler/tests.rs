@@ -24,9 +24,10 @@ mod tests {
         SchedDeadlineParams, SchedulerState,
     };
     use super::super::{
-        Affine, CpuIdleState, K_MINIMUM_FAIR_CAPACITY, K_RECIPROCAL_DEFAULT_FAIR_PERIOD,
-        K_THREAD_UTILIZATION_MAX, SchedDuration, SchedProcessingRate, SchedTime, SchedUtilization,
-        SchedWeight, Scheduler, ScopedCpuIdleState, Slope, peek_cpu_idle_state,
+        Affine, CpuIdleState, K_DEFAULT_FAIR_PERIOD, K_MINIMUM_FAIR_CAPACITY,
+        K_RECIPROCAL_DEFAULT_FAIR_PERIOD, K_THREAD_UTILIZATION_MAX, MAX_BANDWIDTH_RESERVATIONS,
+        RustSchedulerState, SchedDuration, SchedProcessingRate, SchedTime, SchedUtilization,
+        SchedWeight, Scheduler, ScopedCpuIdleState, Slope, ZX_TIME_INFINITE, peek_cpu_idle_state,
         pi_target_eligibility_enabled, sched_ms, sched_ns, sched_us, snapshot_cpu_idle_states,
     };
     use crate::arch_rs::{InterruptDisableGuard, curr_cpu_num};
@@ -36,10 +37,12 @@ mod tests {
     use crate::power_management::{
         ActivePowerLevelConfig, ControlInterface, EnergyModel, IdlePowerModel,
         IdlePowerStateConfig, IdleStateFlags, PowerDomain, PowerDomainConfig, PowerDomainSet,
-        PowerLevelUpdateRequest, PowerState,
+        PowerState,
     };
     use boot_options::FairPlacementAffinity::{Cluster, Headroom, Idle, QueueTime};
+    use core::sync::atomic::Ordering;
     use zx_status::Status;
+    use zx_types::ZX_KOID_INVALID;
 
     /// Verifies `Affine` timeline transformation properties.
     #[test]
@@ -2930,23 +2933,8 @@ mod tests {
     /// Verifies same-rate coefficient updates mark processing rate updates pending.
     #[test]
     fn test_power_level_control_pending_coefficient_update() {
-        let one = SchedProcessingRate::from_raw(1 << 31);
         let half = SchedProcessingRate::from_raw(1 << 30);
-        let zero = SchedProcessingRate::from_raw(0);
-        let mut state = PowerLevelControlState {
-            processing_rate: one,
-            processing_rate_reciprocal: one,
-            updated_processing_rate: one,
-            default_processing_rate: one,
-            max_processing_rate: one,
-            processing_rate_limit_min: zero,
-            processing_rate_limit_max: one,
-            active_power_coefficient_nw: 0,
-            idle_power_nw: 0,
-            pending_update_request: PowerLevelUpdateRequest::default(),
-            has_pending_update_request: false,
-            has_pending_power_coefficient_update: false,
-        };
+        let mut state = PowerLevelControlState::new();
 
         unittest::expect_false!(state.is_processing_rate_update_pending());
 
@@ -4123,5 +4111,74 @@ mod tests {
             unittest::expect_true!(eval_remote.scope_in_deep_idle);
         }
         unittest::expect_true!(peek_cpu_idle_state(local_cpu) == CpuIdleState::Active);
+    }
+
+    /// Verifies `RustSchedulerState::init()` and `PowerLevelControlState::new()` default values.
+    #[test]
+    fn test_rust_scheduler_state_init_defaults() {
+        pin_init::stack_pin_init!(let state = RustSchedulerState::init());
+        let state = state.as_ref().get_ref();
+        let one_rate = 1i64 << 31;
+
+        unittest::expect_true!(state.fair_run_queue.is_empty());
+        unittest::expect_true!(state.deadline_run_queue.is_empty());
+        unittest::expect_true!(state.critical_deadline_run_queue.is_empty());
+        unittest::expect_eq!(state.runnable_task_count, 0);
+        unittest::expect_true!(state.active_thread.is_null());
+        unittest::expect_eq!(state.fair_period.raw_value(), K_DEFAULT_FAIR_PERIOD.raw_value());
+        unittest::expect_eq!(
+            state.reciprocal_fair_period.raw_value(),
+            K_RECIPROCAL_DEFAULT_FAIR_PERIOD.raw_value()
+        );
+        unittest::expect_eq!(state.target_preemption_time_ns.raw_value(), ZX_TIME_INFINITE);
+        unittest::expect_eq!(state.this_cpu, INVALID_CPU);
+        unittest::expect_false!(state.cpu_deactivating.load(Ordering::Relaxed));
+        unittest::expect_eq!(state.exported_processing_rate.load(), one_rate);
+        unittest::expect_eq!(state.exported_max_processing_rate.load(), one_rate);
+        unittest::expect_true!(state.previous_thread.load(Ordering::Relaxed).is_null());
+        unittest::expect_eq!(
+            state.active_thread_weight.raw_value(),
+            SchedWeight::max().raw_value()
+        );
+        unittest::expect_eq!(
+            state.fair_affine_transform.slope.raw_value(),
+            Affine::K_MAX_SLOPE.raw_value()
+        );
+        unittest::expect_eq!(state.fair_affine_transform.monotonic_reference_time.raw_value(), 0);
+        unittest::expect_eq!(state.fair_affine_transform.variable_reference_time.raw_value(), 0);
+
+        unittest::expect_eq!(state.exported_reservation_tids.len(), MAX_BANDWIDTH_RESERVATIONS);
+        for slot in &state.exported_reservation_tids {
+            unittest::expect_eq!(slot.load(), ZX_KOID_INVALID);
+        }
+
+        unittest::expect_eq!(
+            state.bandwidth_reservation_cache.total_deferred_utilization.raw_value(),
+            0
+        );
+        for entry in &state.bandwidth_reservation_cache.entries {
+            unittest::expect_false!(entry.is_valid());
+        }
+        unittest::expect_eq!(
+            state.variable_reservation_cache.total_deferred_utilization.raw_value(),
+            0
+        );
+        for entry in &state.variable_reservation_cache.entries {
+            unittest::expect_false!(entry.is_valid());
+        }
+
+        let plc = &state.power_level_control;
+        unittest::expect_eq!(plc.processing_rate.raw_value(), one_rate);
+        unittest::expect_eq!(plc.processing_rate_reciprocal.raw_value(), one_rate);
+        unittest::expect_eq!(plc.updated_processing_rate.raw_value(), one_rate);
+        unittest::expect_eq!(plc.default_processing_rate.raw_value(), one_rate);
+        unittest::expect_eq!(plc.max_processing_rate.raw_value(), one_rate);
+        unittest::expect_eq!(plc.processing_rate_limit_min.raw_value(), 0);
+        unittest::expect_eq!(plc.processing_rate_limit_max.raw_value(), one_rate);
+        unittest::expect_eq!(plc.active_power_coefficient_nw, 0);
+        unittest::expect_eq!(plc.idle_power_nw, 0);
+        unittest::expect_false!(plc.has_pending_update_request);
+        unittest::expect_false!(plc.has_pending_power_coefficient_update);
+        unittest::expect_false!(plc.is_processing_rate_update_pending());
     }
 }
