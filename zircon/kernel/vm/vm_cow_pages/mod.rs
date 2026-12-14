@@ -32,7 +32,7 @@ use crate::counters::{Counter, define_kcounter};
 use crate::kernel::thread::ScopedMemoryStall;
 use crate::kernel::types::PAddr;
 use crate::ksync_kernel::{CriticalMutexOrderedPolicy, TrackedCriticalMutex, TrackedMutex};
-use crate::page_cache::{PageCache, PageList};
+use crate::page_cache::PageCache;
 use crate::vm::compression::VmCompression;
 use crate::vm::compressor::{CompressResult, PageAndMetadata, VmCompressor};
 use crate::vm::discardable_vmo_tracker::{DiscardableState, DiscardableVmoTracker};
@@ -44,7 +44,6 @@ use core::convert::Infallible;
 use core::ffi::c_void;
 use core::marker::PhantomData;
 use core::mem::{self, ManuallyDrop, MaybeUninit, align_of, offset_of, size_of};
-use core::num::NonZeroUsize;
 use core::ops::{ControlFlow, Deref};
 use core::pin::Pin;
 use core::ptr::{self, NonNull};
@@ -324,6 +323,12 @@ impl ScopedPageFreedList {
     ///   by another `VmCowPages` in the same hierarchy (see the safety invariant on `list`).
     /// * If `list` is non-empty and `cow_pages` has `PageSourceType::Contiguous` whose provider is
     ///   attached and initialized, the current thread must hold `page_source.paged_vmo_lock()`.
+    /// * When `list` is non-empty and freed to the anonymous/user-pager `PageCache`, the caller
+    ///   must satisfy [`PageCache::allocate`]'s thread-context preconditions (after per-CPU/thread
+    ///   initialization, blockable non-interrupt context with no spinlocks held, and either in
+    ///   `ThreadState::Running` with no thread lock, local scheduler `queue_lock_`, or conflicting
+    ///   current `Thread`/`SchedulerState` reference held, or with an outer preemption- or
+    ///   eager-rescheduling-disable count remaining non-zero).
     #[inline]
     unsafe fn free_pages(self: Pin<&mut Self>, cow_pages: &VmCowPages) {
         let mut this = self.project();
@@ -337,7 +342,7 @@ impl ScopedPageFreedList {
             // SAFETY: Contract of `VmCowPages::free_pages_with_delay_reuse`: exclusively owned,
             // non-loaned allocated pages removed from a `VmCowPages` in `cow_pages`' hierarchy and
             // not in any page queue, with `paged_vmo_lock` held if `cow_pages` is contiguous and
-            // attached. This is the safety invariant on `list` plus this function's `# Safety`.
+            // attached, and `PageCache` thread-context preconditions forwarded from `# Safety`.
             unsafe {
                 cow_pages.free_pages_with_delay_reuse(this.list.as_mut(), delay_reuse);
             }
@@ -1163,7 +1168,10 @@ impl PinnedDrop for DeferredOps<'_> {
         // SAFETY: Pages only enter `freed_list` through `freed_list(self_cow)` /
         // `remove_page_locked` / `release_owned_pages_range_locked`, whose contracts require the
         // pages to have been removed from their page list and the page queues by `self_cow` or
-        // another `VmCowPages` in its hierarchy.
+        // another `VmCowPages` in its hierarchy. `DeferredOps` drops in initialized, blockable,
+        // non-interrupt `ThreadState::Running` context (holding at most `page_source_lock`, a
+        // mutex) with no spinlocks, thread lock, local scheduler `queue_lock_`, or conflicting
+        // current `Thread`/`SchedulerState` reference held.
         unsafe { this.freed_list.free_pages(self_cow) };
     }
 }
@@ -4038,9 +4046,12 @@ impl VmCowPages {
                     // Put the page back on the list so that someone owns it and it'll get freed.
                     // SAFETY: `p` is not in any list.
                     unsafe { pages.as_mut().push_front_raw(p) };
-                    // SAFETY: `pages` holds the caller's remaining `ALLOC`-state pages (per
-                    // `# Safety`) and every slot in `[start_offset, offset)` was populated by
-                    // `add_new_page_locked` above under `token`.
+                    // SAFETY: `pages` holds the caller's remaining non-loaned `ALLOC`-state pages
+                    // (per `# Safety`) and every slot in `[start_offset, offset)` was populated by
+                    // `add_new_page_locked` above under `token`. `add_new_pages_locked` runs in
+                    // initialized, blockable, non-interrupt `ThreadState::Running` context
+                    // (holding only the VMO lock, with no spinlocks, thread lock, local scheduler
+                    // `queue_lock_`, or conflicting current `Thread`/`SchedulerState` ref held).
                     unsafe {
                         self.rollback_add_new_pages_locked(token, start_offset, offset, pages)
                     };
@@ -4076,10 +4087,12 @@ impl VmCowPages {
     ///
     /// # Safety
     ///
-    /// Every page in `pages` must be a live `VmPage` in the `ALLOC` state that is exclusively
-    /// owned by the caller and is not in the page queues, and every slot in
-    /// `[start_offset, offset)` of `self.page_list` must hold a page added by
-    /// `add_new_page_locked` under the lock proven by `token`.
+    /// - Every page in `pages` must be a live, non-loaned `VmPage` in the `ALLOC` state that is
+    ///   exclusively owned by the caller and is not in the page queues, and every slot in
+    ///   `[start_offset, offset)` of `self.page_list` must hold a page added by
+    ///   `add_new_page_locked` under the lock proven by `token`.
+    /// - When freeing to the anonymous/user-pager `PageCache`, the caller must satisfy
+    ///   [`PageCache::allocate`]'s thread-context preconditions (including no spinlocks held).
     #[cold]
     #[inline(never)]
     unsafe fn rollback_add_new_pages_locked(
@@ -4113,7 +4126,8 @@ impl VmCowPages {
                 page_remover.flush();
             }
             // SAFETY: All pages placed in `freed_list` by `page_remover` were owned by `self` and
-            // removed from `self.page_list` and the page queues above.
+            // removed from `self.page_list` and the page queues above, and `PageCache`
+            // thread-context preconditions are forwarded from `# Safety`.
             unsafe { freed_list.free_pages(self) };
             if populated_slots_removed > 0 {
                 self.continuous_attribution_tracker_locked_mut(token)
@@ -4122,8 +4136,9 @@ impl VmCowPages {
         }
 
         // Free all the pages back as we had ownership of them.
-        // SAFETY: Per `# Safety`, `pages` contains valid `ALLOC`-state pages that are not in any
-        // page queues.
+        // SAFETY: Per `# Safety`, `pages` contains exclusively owned, valid, non-loaned
+        // `ALLOC`-state pages not in any page queue, and `PageCache` thread-context preconditions
+        // are forwarded from `# Safety`.
         unsafe { self.free_pages(pages) };
     }
 
@@ -4562,8 +4577,12 @@ impl VmCowPages {
             Err(status) => {
                 core::hint::cold_path();
                 if p.is_page() {
-                    // SAFETY: Per `# Safety`, `p` holds a valid allocated page of `self` that is
-                    // not in any page queue or list, and `self` is not contiguous.
+                    // SAFETY: Per `# Safety`, `p` holds a valid allocated, non-loaned page of
+                    // `self` meeting `Self::free_page`'s contract (not in any page queue or list,
+                    // `self` is not contiguous, and called in initialized, blockable, non-interrupt
+                    // `ThreadState::Running` context with no spinlocks, thread lock, local
+                    // scheduler `queue_lock_`, or conflicting current `Thread`/`SchedulerState`
+                    // reference held).
                     unsafe { self.free_page(p.release_page()) };
                 } else if p.is_reference() {
                     // SAFETY: Per `# Safety`, `p` holds a valid compressed reference of
@@ -4965,8 +4984,11 @@ impl VmCowPages {
             Err(status) => {
                 core::hint::cold_path();
                 // SAFETY: The contract of `rollback_allocated_page` is that of `free_page`:
-                // `out_page` was allocated for `self` above, is still owned by this function,
-                // and is in no page queue or list.
+                // `out_page` was freshly allocated (non-loaned) for `self` above, is exclusively
+                // owned by this function, and is in no page queue or list; called in initialized,
+                // blockable, non-interrupt `ThreadState::Running` context (holding only the VMO
+                // lock, with no spinlocks, thread lock, local scheduler `queue_lock_`, or
+                // conflicting current `Thread`/`SchedulerState` reference held).
                 unsafe { self.rollback_allocated_page(out_page) };
                 return Err(status);
             }
@@ -7320,6 +7342,12 @@ impl VmCowPages {
     ///   allocated for this `VmCowPages` that are not in any page queues.
     /// * If `self` has `PageSourceType::Contiguous` whose provider is attached and initialized,
     ///   the current thread must hold `page_source.paged_vmo_lock()`.
+    /// * When freeing to the anonymous/user-pager `PageCache`, must satisfy
+    ///   [`PageCache::allocate`]'s thread-context preconditions (after per-CPU/thread
+    ///   initialization, blockable non-interrupt context with no spinlocks held, and either in
+    ///   `ThreadState::Running` with no thread lock, local scheduler `queue_lock_`, or conflicting
+    ///   current `Thread`/`SchedulerState` reference held, or with an outer preemption- or
+    ///   eager-rescheduling-disable count remaining non-zero).
     #[inline]
     pub(super) unsafe fn free_pages(&self, pages: Pin<&mut VmPageDoublyLinkedList>) {
         // SAFETY: Ownership by `self` implies ownership within `self`'s hierarchy, and all other
@@ -7340,6 +7368,8 @@ impl VmCowPages {
     ///   page queues.
     /// * If `self` has `PageSourceType::Contiguous` whose provider is attached and initialized,
     ///   the current thread must hold `page_source.paged_vmo_lock()`.
+    /// * When freeing to the anonymous/user-pager `PageCache`, must satisfy
+    ///   [`PageCache::allocate`]'s thread-context preconditions (including no spinlocks held).
     #[inline]
     unsafe fn free_pages_with_delay_reuse(
         &self,
@@ -7349,7 +7379,8 @@ impl VmCowPages {
         match self.page_source_type() {
             PageSourceType::Anonymous | PageSourceType::UserPager => {
                 // SAFETY: The caller guarantees `pages` contains exclusively owned, non-loaned
-                // valid allocated pages that are not in any page queues.
+                // valid allocated pages not in any page queue, and forwards the thread-context
+                // preconditions for `cache_free_list`.
                 unsafe { Self::cache_free_list(pages, delay_reuse) };
             }
             PageSourceType::Contiguous => {
@@ -7376,27 +7407,52 @@ impl VmCowPages {
     ///
     /// # Safety
     ///
-    /// `page` must be a valid allocated page owned by this `VmCowPages` that is not in any page
-    /// queue or list.
+    /// - The caller must transfer exclusive ownership of `page`, which must be a valid allocated,
+    ///   non-loaned page owned by this `VmCowPages` that is not in any page queue or list.
+    /// - If `self` has `PageSourceType::Contiguous` whose provider is attached and initialized,
+    ///   the current thread must hold `page_source.paged_vmo_lock()`.
+    /// - When freeing to the anonymous/user-pager `PageCache`, must satisfy
+    ///   [`PageCache::allocate`]'s thread-context preconditions (including no spinlocks held).
     #[inline]
     unsafe fn free_page(&self, page: VmPagePtr) {
         // SAFETY: `page` is a valid `VmPage`.
         debug_assert!(!unsafe { page.as_ref() }.get_node().in_container());
         match self.page_source_type() {
             PageSourceType::Anonymous | PageSourceType::UserPager => {
-                // SAFETY: The caller guarantees `page` is a valid allocated page ready to be freed.
+                // SAFETY: Ownership, non-loaned, unlinked, and thread-context preconditions are
+                // forwarded from `VmCowPages::free_page`.
                 unsafe { Self::cache_free_page(page, self.should_delay_reuse_on_free()) };
             }
             PageSourceType::Contiguous => {
                 core::hint::cold_path();
-                let page_source = self.page_source().expect("contiguous VMO must have page_source");
-                stack_pin_init!(let list = VmPageDoublyLinkedList::new());
-                // SAFETY: `page` is not in any container.
-                unsafe { list.as_mut().push_back_raw(page.as_non_null()) };
-                // SAFETY: `list` contains `page` which belongs to `self`'s contiguous page source.
-                unsafe { page_source.free_pages(list) };
+                // SAFETY: `self.page_source_type()` is `Contiguous`, and `page` is a valid,
+                // exclusively owned, unlinked allocated page belonging to `self`'s contiguous page
+                // source with `paged_vmo_lock()` held if required (per `free_page`'s contract).
+                unsafe { self.free_contiguous_page(page) };
             }
         }
+    }
+
+    /// Outlined slow path for returning a single page to a contiguous VMO's backing page source so
+    /// [`Self::free_page`] does not reserve a stack/SafeStack list slot (blocking tail calls on
+    /// x86-64) on the anonymous/user-pager fast path.
+    ///
+    /// # Safety
+    ///
+    /// - `self.page_source_type()` must be `PageSourceType::Contiguous`.
+    /// - `page` must be a valid, exclusively owned, unlinked allocated page belonging to `self`'s
+    ///   contiguous page source (with `page_source.paged_vmo_lock()` held if required by the
+    ///   attached provider).
+    #[cold]
+    #[inline(never)]
+    unsafe fn free_contiguous_page(&self, page: VmPagePtr) {
+        let page_source = self.page_source().expect("contiguous VMO must have page_source");
+        stack_pin_init!(let list = VmPageDoublyLinkedList::new());
+        // SAFETY: Caller guarantees `page` is not in any container.
+        unsafe { list.as_mut().push_back_raw(page.as_non_null()) };
+        // SAFETY: `self` is live and `list` contains `page`, which belongs to `self`'s contiguous
+        // page source; `paged_vmo_lock()` is forwarded from `# Safety` if the provider is attached.
+        unsafe { page_source.free_pages(list) };
     }
 
     /// Frees `page`, which was allocated for an insertion into this VMO that then failed. Out of
@@ -7404,13 +7460,17 @@ impl VmCowPages {
     ///
     /// # Safety
     ///
-    /// `page` must be a valid allocated page owned by this `VmCowPages` that is not in any page
-    /// queue or list.
+    /// - `page` must be a valid allocated, non-loaned, exclusively owned page owned by this
+    ///   `VmCowPages` that is not in any page queue or list.
+    /// - If `self` has `PageSourceType::Contiguous` whose provider is attached and initialized,
+    ///   the current thread must hold `page_source.paged_vmo_lock()`.
+    /// - When freeing to the anonymous/user-pager `PageCache`, must satisfy
+    ///   [`PageCache::allocate`]'s thread-context preconditions (including no spinlocks held).
     #[cold]
     #[inline(never)]
     unsafe fn rollback_allocated_page(&self, page: VmPagePtr) {
-        // SAFETY: Per `# Safety` `page` is a valid allocated page owned by this `VmCowPages` that
-        // is not in any page queue or list, which is the contract of `free_page`.
+        // SAFETY: Ownership, non-loaned, unlinked, contiguous-lock, and thread-context
+        // preconditions match and are forwarded to `Self::free_page`.
         unsafe { self.free_page(page) }
     }
 
@@ -7419,27 +7479,17 @@ impl VmCowPages {
     ///
     /// # Safety
     ///
-    /// Once `PAGE_CACHE_INITIALIZED` is `true`, caller must satisfy [`PageCache::allocate`]'s
-    /// contract.
+    /// Once `PAGE_CACHE_INITIALIZED` is set, must satisfy [`PageCache::allocate`]'s thread-context
+    /// preconditions (including no spinlocks held).
     unsafe fn cache_alloc_page(alloc_flags: u32) -> Result<VmPagePtr, Status> {
         if !PAGE_CACHE_INITIALIZED.load(Ordering::Acquire) {
             core::hint::cold_path();
             return pmm::node().alloc_page(alloc_flags);
         }
 
-        stack_pin_init!(let list = PageList::new());
-        // SAFETY: `VmCowPages::cache_alloc_page` is called with per-CPU/thread state initialized
-        // in non-interrupt, blockable `Running` thread context, holding no thread lock, local
-        // scheduler `queue_lock_`, or conflicting `Thread`/`SchedulerState` reference (and
-        // `CpuCacheGuard` is private to `page_cache`).
-        unsafe { PAGE_CACHE.allocate(NonZeroUsize::MIN, alloc_flags, list.as_mut()) }?;
-
-        let page = list.as_mut().list_mut().pop_front();
-        debug_assert!(page.is_some());
-        // SAFETY: `allocate` succeeded, so `list` holds exactly the one page requested.
-        let page = unsafe { page.unwrap_unchecked() };
-        debug_assert!(list.is_empty());
-        Ok(VmPagePtr::new(page))
+        // SAFETY: Thread-context preconditions are forwarded from `VmCowPages::cache_alloc_page`;
+        // `CpuCacheGuard` is private to `page_cache`.
+        unsafe { PAGE_CACHE.allocate_page(alloc_flags) }
     }
 
     /// Frees a list of pages to the COW `PageCache` (or directly to the PMM if the page cache is
@@ -7447,26 +7497,24 @@ impl VmCowPages {
     ///
     /// # Safety
     ///
-    /// `list` must contain valid allocated pages that are not in any page queues.
+    /// - The caller must transfer exclusive ownership of every page in `list`; each must be a
+    ///   valid allocated, non-loaned PMM page that is not in any page queue.
+    /// - When freeing to `PAGE_CACHE`, must satisfy [`PageCache::allocate`]'s thread-context
+    ///   preconditions (including no spinlocks held).
     unsafe fn cache_free_list(
         list: Pin<&mut VmPageDoublyLinkedList>,
         delay_reuse: PmmOptDelayReuse,
     ) {
         if !PAGE_CACHE_INITIALIZED.load(Ordering::Acquire) || delay_reuse == PmmOptDelayReuse::Yes {
             core::hint::cold_path();
-            // SAFETY: The caller guarantees `list` contains valid allocated pages.
+            // SAFETY: Caller transfers exclusive ownership of valid, non-loaned allocated pages.
             unsafe { pmm::node().free_list(list, delay_reuse) };
             return;
         }
 
-        // SAFETY: The caller guarantees `list` contains valid, exclusively owned, non-loaned
-        // allocated PMM pages that are not in any page queue.
-        stack_pin_init!(let page_list = unsafe { PageList::from_list(list) });
-        // SAFETY: `VmCowPages::cache_free_list` is called with per-CPU/thread state initialized in
-        // non-interrupt, blockable `Running` thread context, holding no thread lock, local
-        // scheduler `queue_lock_`, or conflicting `Thread`/`SchedulerState` reference (or with an
-        // outer preemption-disable guard held; `CpuCacheGuard` is private to `page_cache`).
-        unsafe { PAGE_CACHE.free(page_list) };
+        // SAFETY: Ownership, non-loaned, non-queued, and thread-context preconditions are forwarded
+        // from `VmCowPages::cache_free_list`; `CpuCacheGuard` is private to `page_cache`.
+        unsafe { PAGE_CACHE.free(list) };
     }
 
     /// Frees a single page to the COW `PageCache` (or directly to the PMM if the page cache is
@@ -7474,23 +7522,21 @@ impl VmCowPages {
     ///
     /// # Safety
     ///
-    /// `page` must be a valid allocated page that is not in any page queue or list.
+    /// - The caller must transfer exclusive ownership of `page`, which must be a valid allocated,
+    ///   non-loaned PMM page that is not in any page queue or list.
+    /// - When freeing to `PAGE_CACHE`, must satisfy [`PageCache::allocate`]'s thread-context
+    ///   preconditions (including no spinlocks held).
     unsafe fn cache_free_page(page: VmPagePtr, delay_reuse: PmmOptDelayReuse) {
         if !PAGE_CACHE_INITIALIZED.load(Ordering::Acquire) || delay_reuse == PmmOptDelayReuse::Yes {
             core::hint::cold_path();
-            // SAFETY: The caller guarantees `page` is a valid allocated page.
+            // SAFETY: Caller transfers exclusive ownership of a valid, non-loaned allocated page.
             unsafe { pmm::node().free_page(page, delay_reuse) };
             return;
         }
 
-        stack_pin_init!(let list = PageList::new());
-        // SAFETY: The caller guarantees `page` is not in any list.
-        unsafe { list.as_mut().list_mut().push_back_raw(page.as_non_null()) };
-        // SAFETY: `VmCowPages::cache_free_page` is called with per-CPU/thread state initialized in
-        // non-interrupt, blockable `Running` thread context, holding no thread lock, local
-        // scheduler `queue_lock_`, or conflicting `Thread`/`SchedulerState` reference (or with an
-        // outer preemption-disable guard held; `CpuCacheGuard` is private to `page_cache`).
-        unsafe { PAGE_CACHE.free(list) };
+        // SAFETY: Ownership, non-loaned, unlinked, and thread-context preconditions are forwarded
+        // from `VmCowPages::cache_free_page`; `CpuCacheGuard` is private to `page_cache`.
+        unsafe { PAGE_CACHE.free_page(page) };
     }
 
     /// Helper for allocating a page for this VMO. The allocated page is not yet initialized, and
@@ -7506,8 +7552,8 @@ impl VmCowPages {
     /// The page is not loaned. It was allocated from the regular free list of the PMM, by this
     /// call, for `request` or to refill the page cache, and that list holds no loaned pages
     /// (`PmmNode::free_list`); or it was freed to the page cache, which must only be given pages
-    /// that are not loaned (`PageList::from_list`). Loaned pages are allocated only by
-    /// `PmmNode::alloc_loaned_page`.
+    /// that are not loaned (`PageCache::free`, `PageCache::free_page`, and
+    /// `PageCache::free_pages`). Loaned pages are allocated only by `PmmNode::alloc_loaned_page`.
     fn alloc_uninitialized_page(
         &self,
         mut request: Option<&mut AnonymousPageRequest>,
@@ -7521,7 +7567,10 @@ impl VmCowPages {
             return Ok(page);
         }
 
-        // SAFETY: Called in non-interrupt, blockable thread context.
+        // SAFETY: Called from `VmCowPages` allocation paths in initialized, blockable,
+        // non-interrupt `ThreadState::Running` context with no spinlocks, thread lock, local
+        // scheduler `queue_lock_`, or conflicting current `Thread`/`SchedulerState` reference
+        // held.
         let res = unsafe { Self::cache_alloc_page(self.pmm_alloc_flags()) };
         if let Err(Status::SHOULD_WAIT) = res
             && let Some(req) = request

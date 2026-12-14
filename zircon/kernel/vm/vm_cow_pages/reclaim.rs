@@ -906,6 +906,9 @@ impl VmCowPages {
         unsafe { list.push_back_raw(page.as_non_null()) };
         // SAFETY: The only page in `freed_list` is `page`, which meets the list invariant as
         // explained above, and per `# Safety` `self` has no page source, so it is not contiguous.
+        // Page reclamation runs in initialized, blockable, non-interrupt `ThreadState::Running`
+        // context with no spinlocks, thread lock, local scheduler `queue_lock_`, or conflicting
+        // current `Thread`/`SchedulerState` reference held.
         unsafe { freed_list.free_pages(self) };
 
         Ok(VmCowReclaimSuccess {

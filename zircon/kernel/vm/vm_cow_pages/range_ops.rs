@@ -579,9 +579,11 @@ impl VmCowPages {
             // in place, after this guard has run.
             let page_list = unsafe { Pin::new_unchecked(&mut *page_list_ptr.as_ptr()) };
             if !page_list.is_empty() {
-                // SAFETY: `page_list` only contains pages allocated above when
-                // `!self.root_has_page_source()`, which are valid allocated pages not in any page
-                // queue.
+                // SAFETY: `page_list` only contains non-loaned pages allocated above when
+                // `!self.root_has_page_source()`, which are exclusively owned valid allocated
+                // pages not in any page queue, freed in initialized, blockable, non-interrupt
+                // `ThreadState::Running` context with no spinlocks, thread lock, local scheduler
+                // `queue_lock_`, or conflicting current `Thread`/`SchedulerState` reference held.
                 unsafe { self.free_pages(page_list) };
             }
         });

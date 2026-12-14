@@ -2098,7 +2098,9 @@ impl VmCowPages {
             // `release_all_owned_pages_root_locked`, which removed it from the page list of
             // `self` and from the page queues. If `self` is contiguous, its page source was
             // closed above, so by the `# Safety-usable invariant` of `PageSource::close` its
-            // provider is detached.
+            // provider is detached. `dead_transition_locked` runs in initialized, blockable,
+            // non-interrupt `ThreadState::Running` context with no spinlocks, thread lock, local
+            // scheduler `queue_lock_`, or conflicting current `Thread`/`SchedulerState` ref held.
             unsafe { freed_list.as_mut().free_pages(self) };
             debug_assert!(self.page_list_locked(token).is_empty());
         } else {
@@ -2221,7 +2223,9 @@ impl VmCowPages {
             // which removed it from the page list of `self` or of one of its ancestors and from
             // the page queues. If `self` has a page source, it was closed above, so if `self` is
             // contiguous its provider is detached, by the `# Safety-usable invariant` of
-            // `PageSource::close`.
+            // `PageSource::close`. Teardown runs in initialized, blockable, non-interrupt
+            // `ThreadState::Running` context with no spinlocks, thread lock, local scheduler
+            // `queue_lock_`, or conflicting current `Thread`/`SchedulerState` reference held.
             unsafe { freed_list.as_mut().free_pages(self) };
             debug_assert!(self.page_list_locked(token).is_empty());
         } else {

@@ -32,7 +32,6 @@ mod vm_cow_pages_rs {
     use crate::vm::vm_object_paged::VmObjectPaged;
     use crate::vm::vm_page_list::VmPageSpliceList;
     use core::mem::MaybeUninit;
-    use core::num::NonZeroUsize;
     use core::ptr;
     use pin_init::{stack_pin_init, stack_try_pin_init};
     use unittest::{
@@ -471,18 +470,21 @@ mod vm_cow_pages_rs {
         macro_rules! prepare_page_cache_slot {
             ($held:ident) => {{
                 // SAFETY: Kernel unit test runs with per-CPU/thread state initialized in
-                // non-interrupt, blockable `Running` context (no locks or current
+                // non-interrupt, blockable `Running` context (no spinlocks, locks, or current
                 // `Thread`/`SchedulerState` refs held); `CpuCacheGuard` is private to `page_cache`.
-                assert_ok!(unsafe { PAGE_CACHE.alloc(NonZeroUsize::MIN, $held.as_mut()) });
-                // SAFETY: Kernel unit test runs with per-CPU/thread state initialized in
-                // non-interrupt, blockable `Running` context (no locks or current
-                // `Thread`/`SchedulerState` refs held); `CpuCacheGuard` is private to `page_cache`.
+                let page = unwrap_ok!(unsafe { PAGE_CACHE.alloc_page() });
+                // SAFETY: By `PageCache::alloc_page`'s postcondition, `page` is a valid,
+                // exclusively owned, unlinked page; ownership transfers into `$held`.
+                unsafe { $held.as_mut().list_mut().push_back_raw(page.as_non_null()) };
+                // SAFETY: Same initialized, non-interrupt, blockable `Running` context as above;
+                // `CpuCacheGuard` is private to `page_cache`.
                 if unsafe { PAGE_CACHE.available_pages() } == PAGE_CACHE.reserve_pages() {
-                    // SAFETY: Kernel unit test runs with per-CPU/thread state initialized in
-                    // non-interrupt, blockable `Running` context (no locks or current
-                    // `Thread`/`SchedulerState` refs held); `CpuCacheGuard` is private to
-                    // `page_cache`.
-                    assert_ok!(unsafe { PAGE_CACHE.alloc(NonZeroUsize::MIN, $held.as_mut()) });
+                    // SAFETY: Same initialized, non-interrupt, blockable `Running` context as
+                    // above; `CpuCacheGuard` is private to `page_cache`.
+                    let page = unwrap_ok!(unsafe { PAGE_CACHE.alloc_page() });
+                    // SAFETY: By `PageCache::alloc_page`'s postcondition, `page` is a valid,
+                    // exclusively owned, unlinked page; ownership transfers into `$held`.
+                    unsafe { $held.as_mut().list_mut().push_back_raw(page.as_non_null()) };
                 }
             }};
         }
@@ -519,7 +521,9 @@ mod vm_cow_pages_rs {
                     let before = unsafe { PAGE_CACHE.available_pages() };
                     // SAFETY: `freed_list` started empty (`ScopedPageFreedList::new()`) and was
                     // populated solely by `release_owned_pages_locked` from `cow`'s anonymous
-                    // hierarchy above.
+                    // hierarchy above. Test runs with per-CPU/thread state initialized in
+                    // non-interrupt blockable context with no spinlocks held and preemption
+                    // disabled by `AutoPreemptDisabler`.
                     unsafe { freed_list.as_mut().free_pages(cow) };
                     // SAFETY: Kernel unit test runs with per-CPU/thread state initialized in
                     // non-interrupt thread context with preemption already disabled by

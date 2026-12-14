@@ -40,7 +40,6 @@ use crate::vm::page_state::bindings::vm_page_state;
 use crate::vm::physmap::{is_physmap_phys_addr, paddr_to_physmap, physmap_to_paddr};
 use crate::vm::pmm;
 use arch_arm64_aspace_bindings as bindings;
-use core::num::NonZeroUsize;
 use core::pin::Pin;
 use core::sync::atomic::{
     AtomicBool, AtomicPtr, AtomicU8, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering,
@@ -240,58 +239,58 @@ static PAGE_CACHE_INITIALIZED: AtomicBool = AtomicBool::new(false);
 
 /// # Safety
 ///
-/// Once `PAGE_CACHE_INITIALIZED` is `true`, caller must satisfy [`PageCache::alloc`]'s contract.
+/// Must be called after per-CPU/thread initialization in blockable `ThreadState::Running`
+/// non-interrupt context with no spinlocks, thread lock, local scheduler `queue_lock_`, or
+/// conflicting current `Thread`/`SchedulerState` reference held once `PAGE_CACHE_INITIALIZED` is
+/// set.
 unsafe fn cache_alloc_page() -> Result<VmPagePtr, Status> {
     if !PAGE_CACHE_INITIALIZED.load(Ordering::Acquire) {
+        core::hint::cold_path();
         return pmm::alloc_page(pmm::ALLOC_FLAG_ANY).map(|(page, _)| page);
     }
 
-    stack_pin_init!(let page_list = PageList::new());
-    // SAFETY: Called from arm64 address-space mapping paths with per-CPU/thread state initialized
-    // in non-interrupt, blockable `Running` thread context, holding no thread lock, local
-    // scheduler `queue_lock_`, or conflicting `Thread`/`SchedulerState` reference (and
-    // `CpuCacheGuard` is private to `page_cache`).
-    unsafe { PAGE_CACHE.alloc(NonZeroUsize::MIN, page_list.as_mut()) }?;
-
-    let page = page_list.as_mut().list_mut().pop_front();
-    debug_assert!(page.is_some());
-    debug_assert!(page_list.is_empty());
-    Ok(VmPagePtr::new(page.unwrap()))
+    // SAFETY: Thread-context preconditions are forwarded from `cache_alloc_page`; `CpuCacheGuard`
+    // is private to `page_cache`.
+    unsafe { PAGE_CACHE.alloc_page() }
 }
 
 /// # Safety
-/// Every page in `list` must be exclusively owned, unlinked from page tables, synchronized against
-/// all hardware TLBs and RCU readers, and freed only once.
+///
+/// - The caller must transfer exclusive ownership of every page in `list`; each must be a valid
+///   allocated, non-loaned page-table page, unlinked from page tables and not in any page queue,
+///   synchronized against all hardware TLBs and RCU readers, and freed only once.
+/// - Must be called after per-CPU/thread initialization in blockable `ThreadState::Running`
+///   non-interrupt context with no spinlocks, thread lock, local scheduler `queue_lock_`, or
+///   conflicting current `Thread`/`SchedulerState` reference held.
 unsafe fn cache_free_pages(list: Pin<&mut PageList>) {
     if !PAGE_CACHE_INITIALIZED.load(Ordering::Acquire) {
-        // SAFETY: Caller guarantees every page in `list` is exclusively owned and freed once.
+        core::hint::cold_path();
+        // SAFETY: Caller transfers exclusive ownership of valid, non-loaned allocated pages.
         unsafe { pmm::free_list(list.list_mut()) };
     } else {
-        // SAFETY: Called from arm64 address-space teardown/unmap paths with per-CPU/thread state
-        // initialized in non-interrupt, blockable `Running` thread context, holding no thread
-        // lock, local scheduler `queue_lock_`, or conflicting `Thread`/`SchedulerState` reference
-        // (and `CpuCacheGuard` is private to `page_cache`).
-        unsafe { PAGE_CACHE.free(list) };
+        // SAFETY: Ownership, non-loaned, non-queued, and thread-context preconditions are forwarded
+        // from `cache_free_pages`; `CpuCacheGuard` is private to `page_cache`.
+        unsafe { PAGE_CACHE.free(list.list_mut()) };
     }
 }
 
 /// # Safety
-/// `p` must be an exclusively owned allocated page-table page, unlinked from all intrusive lists
-/// and page tables, synchronized against all hardware TLBs and RCU readers, and freed only once.
+///
+/// - The caller must transfer exclusive ownership of `p`, which must be a valid allocated,
+///   non-loaned page-table page, unlinked from all intrusive lists, page queues, and page tables,
+///   synchronized against all hardware TLBs and RCU readers, and freed only once.
+/// - Must be called after per-CPU/thread initialization in blockable `ThreadState::Running`
+///   non-interrupt context with no spinlocks, thread lock, local scheduler `queue_lock_`, or
+///   conflicting current `Thread`/`SchedulerState` reference held.
 unsafe fn cache_free_page(p: VmPagePtr) {
     if !PAGE_CACHE_INITIALIZED.load(Ordering::Acquire) {
-        // SAFETY: Caller guarantees `p` is an exclusively owned PMM page being freed once.
+        core::hint::cold_path();
+        // SAFETY: Caller transfers exclusive ownership of a valid, non-loaned allocated PMM page.
         unsafe { pmm::free_page(p) };
     } else {
-        stack_pin_init!(let list = PageList::new());
-        // SAFETY: Caller guarantees `p` is unlinked from all other lists and exclusively owned.
-        unsafe { list.as_mut().list_mut().push_back_raw(p.as_non_null()) };
-
-        // SAFETY: Called from arm64 address-space teardown/unmap paths with per-CPU/thread state
-        // initialized in non-interrupt, blockable `Running` thread context, holding no thread
-        // lock, local scheduler `queue_lock_`, or conflicting `Thread`/`SchedulerState` reference
-        // (and `CpuCacheGuard` is private to `page_cache`).
-        unsafe { PAGE_CACHE.free(list) };
+        // SAFETY: Ownership, non-loaned, unlinked, and thread-context preconditions are forwarded
+        // from `cache_free_page`; `CpuCacheGuard` is private to `page_cache`.
+        unsafe { PAGE_CACHE.free_page(p) };
     }
 }
 
@@ -939,8 +938,11 @@ impl PinnedDrop for ConsistencyManager<'_, '_> {
             }
 
             // SAFETY: `self.flush()` completed all hardware TLB shootdowns and
-            // `rcu.synchronize()` waited for concurrent readers, so pages in `self.to_free` are
-            // unlinked and exclusively owned here.
+            // `rcu.synchronize()` waited for concurrent readers, so the non-loaned, non-queued
+            // page-table pages in `self.to_free` are unlinked and exclusively owned here and freed
+            // once. `ConsistencyManager` drops in blockable, non-interrupt `ThreadState::Running`
+            // context (no spinlocks, thread lock, local scheduler `queue_lock_`, or conflicting
+            // current `Thread`/`SchedulerState` reference held), after `rcu.synchronize()` above.
             unsafe { cache_free_pages(self.project().to_free) };
         }
     }
@@ -1335,7 +1337,10 @@ impl<'a, 'g> LockedAspace<'a, 'g> {
         // Allocate a page from the PMM via the optional `test_page_alloc_func` passed at
         // construction, falling back directly to `cache_alloc_page()` (no virtual dispatch).
         let result = match self.aspace.test_page_alloc_func {
-            // SAFETY: Called from non-interrupt, blockable thread context.
+            // SAFETY: Called from arm64 address-space mapping paths in blockable, non-interrupt
+            // `ThreadState::Running` context with no spinlocks, thread lock, local scheduler
+            // `queue_lock_`, or conflicting current `Thread`/`SchedulerState` reference held
+            // (`self.aspace.lock` is a `KMutex<TrackedCriticalMutex>`).
             None => unsafe { cache_alloc_page() },
             // SAFETY: `ArmArchVmAspace::new_from_flags`'s `# Safety` contract guarantees
             // `test_page_alloc_func` satisfies `PageAllocFn`'s contract while `self.aspace.lock`
@@ -1343,9 +1348,10 @@ impl<'a, 'g> LockedAspace<'a, 'g> {
             Some(paf) => unsafe { Self::alloc_page_with_test_fn(paf) },
         };
         if let Ok(page) = result {
-            // SAFETY: We just allocated `page` and own its state and `mmu.num_mappings` field.
+            // SAFETY: Both `cache_alloc_page` and `alloc_page_with_test_fn` return an exclusively
+            // owned `VmPage` in `VmPageState::ALLOC`, so we own its state and `mmu.num_mappings`.
             unsafe {
-                page.set_state(VmPageState(vm_page_state::MMU));
+                page.as_ref().set_state_from(VmPageState::ALLOC, VmPageState::MMU);
                 page.set_num_mappings(0);
             }
             self.aspace.pt_pages.fetch_add(1, Ordering::Relaxed);
@@ -3895,10 +3901,14 @@ impl ArmArchVmAspace {
                     .expect("shared top-level PTE must reference a valid VmPage");
                 debug_assert_eq!(page.state(), VmPageState(vm_page_state::MMU));
                 // SAFETY: Every valid top-level entry in `start..=end` was populated by
-                // `init_shared()` with an `MMU` page table page (invalid entries left by a
-                // partial `init_shared()` OOM are skipped above), and the caller of `destroy()`
-                // guarantees all referencing unified aspaces are destroyed with no concurrent
-                // operations.
+                // `init_shared()` with a non-loaned, unlinked `MMU` page-table page (verified
+                // above; invalid entries left by a partial `init_shared()` OOM are skipped above),
+                // freed once, and the caller of `destroy()` guarantees all referencing unified
+                // aspaces are destroyed with no concurrent operations or active TLBs. `destroy()`
+                // executes in blockable, non-interrupt `ThreadState::Running` context (`self.lock`
+                // is a `KMutex<TrackedCriticalMutex>`, not a spinlock, and no thread lock, local
+                // scheduler `queue_lock_`, or conflicting current `Thread`/`SchedulerState`
+                // reference is held).
                 unsafe { cache_free_page(page) };
                 self.pt_pages.fetch_sub(1, Ordering::Relaxed);
                 update_pte(entry, MMU_PTE_DESCRIPTOR_INVALID, Ordering::Relaxed);
@@ -3933,8 +3943,12 @@ impl ArmArchVmAspace {
         let page = self.tt_page_ptr();
         debug_assert!(page.is_some());
         // SAFETY: Caller of `destroy()` guarantees `self` is not active on any CPU and has no
-        // concurrent readers during or after `destroy()`; `flush_asid()` and `dsb_ish()` completed
-        // TLB shootdown, and clearing `self.tt_page` below ensures `page` is freed only once.
+        // concurrent readers during or after `destroy()`; `page` is a valid, non-loaned, unlinked
+        // `MMU` page-table page, `flush_asid()` and `dsb_ish()` completed TLB shootdown, and
+        // clearing `self.tt_page` below ensures it is freed only once. `destroy()` executes in
+        // blockable, non-interrupt `ThreadState::Running` context (`self.lock` is a
+        // `KMutex<TrackedCriticalMutex>`, not a spinlock, and no thread lock, local scheduler
+        // `queue_lock_`, or conflicting current `Thread`/`SchedulerState` reference is held).
         unsafe { cache_free_page(page.expect("tt_page must be initialized")) };
         self.pt_pages.fetch_sub(1, Ordering::Relaxed);
         VM_MMU_PAGE_TABLE_FREE.add(1);

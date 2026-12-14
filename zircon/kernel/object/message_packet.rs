@@ -39,6 +39,12 @@ const MIN_CONTIGUOUS_SIZE: usize = HANDLES_OFFSET
     + (ZX_CHANNEL_MAX_MSG_HANDLES as usize * size_of::<*mut c_void>())
     + size_of::<zx_txid_t>();
 static_assert!(MIN_CONTIGUOUS_SIZE <= CONTIGUOUS_SIZE);
+static_assert!(
+    HANDLES_OFFSET
+        + (ZX_CHANNEL_MAX_MSG_HANDLES as usize * size_of::<*mut c_void>())
+        + ZX_CHANNEL_MAX_MSG_BYTES as usize
+        <= BufferChain::MAX_SIZE
+);
 
 #[repr(C)]
 #[derive(Copy, Clone, Default, FromBytes, IntoBytes, Immutable)]
@@ -271,6 +277,10 @@ impl MessagePacket {
     ///   (`!packet.in_container()`).
     /// - If `packet.owns_handles` is true, every non-null entry in `packet.handles` must be a
     ///   valid, owned `Handle*`.
+    /// - Must satisfy [`BufferChain::free`]'s thread-context preconditions (after
+    ///   `buffer_chain_page_cache_init`, blockable `ThreadState::Running` non-interrupt context
+    ///   with no spinlocks, thread lock, local scheduler `queue_lock_`, or conflicting current
+    ///   `Thread`/`SchedulerState` reference held).
     #[inline]
     unsafe fn recycle(packet: *mut MessagePacket) {
         // SAFETY:
@@ -278,7 +288,8 @@ impl MessagePacket {
         //   that is not linked in any container.
         // - We read `buffer_chain` before dropping `packet` in place so the backing memory can be
         //   freed.
-        // - `chain` is a valid pointer originally returned from `BufferChain::alloc`.
+        // - `chain` is a valid, uniquely owned pointer originally returned from
+        //   `BufferChain::alloc`, and thread-context preconditions are forwarded from `recycle`.
         unsafe {
             // Grab the buffer chain for this packet before dropping.
             let chain = (*packet).buffer_chain;
@@ -519,7 +530,11 @@ unsafe impl MutPtr for MessagePacketPtr {}
 impl Drop for MessagePacketPtr {
     #[inline]
     fn drop(&mut self) {
-        // SAFETY: `self.ptr` is a valid, uniquely owned MessagePacket pointer.
+        // SAFETY: `self.ptr` is a valid, uniquely owned `MessagePacket` pointer, and channel
+        // message packets are dropped only after `buffer_chain_page_cache_init` and per-CPU/thread
+        // initialization in blockable, non-interrupt `ThreadState::Running` context with no
+        // spinlocks, thread lock, local scheduler `queue_lock_`, or conflicting current
+        // `Thread`/`SchedulerState` reference held.
         unsafe {
             MessagePacket::recycle(self.ptr.as_ptr());
         }

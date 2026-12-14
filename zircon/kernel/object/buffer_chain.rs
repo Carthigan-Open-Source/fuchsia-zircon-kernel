@@ -34,21 +34,20 @@
 //! avoiding contention on the PMM. The page cache is tunable by the kernel
 //! command line parameter kernel.bufferchain.reserve-pages.
 
-use crate::page_cache::{PageCache, PageList};
+use crate::page_cache::PageCache;
 use crate::user_copy::{UserInPtr, UserOutPtr};
-use crate::vm::page::{VmPage, VmPageDoublyLinkedList};
+use crate::vm::page::{VmPage, VmPageDoublyLinkedList, VmPagePtr};
 use crate::vm::page_state::VmPageState;
 use crate::vm::physmap;
 use boot_options::BootOptions;
 use core::mem::{self, MaybeUninit, size_of};
-use core::num::NonZeroUsize;
 use core::pin::Pin;
 use core::ptr::{self, NonNull};
 use core::{cmp, slice};
 use fbl::{Canary, SinglyLinkedList, SinglyLinkedListContainable, SinglyLinkedListNode};
 use lazy_init::LazyInit;
-use page_bindings::vm_page_state;
-use pin_init::{PinInit, pin_data, pin_init, pinned_drop, stack_pin_init};
+use pin_init::{PinInit, pin_data, pin_init, pinned_drop};
+use return_abi::Status64;
 use zr::static_assert;
 use zx_status::Status;
 
@@ -143,15 +142,20 @@ impl Buffer {
     ///
     /// # Safety
     ///
-    /// `page_raw` must be a valid pointer to an allocated `VmPage` with `ALLOC` state.
+    /// - `page_raw` must be a valid pointer to an allocated `VmPage` in `VmPageState::ALLOC` with
+    ///   caller-serialized writes to `state_priv` and exclusive access to the page's kernel
+    ///   physmap range, and `reserved as usize <= RAW_DATA_SIZE`.
+    /// - **Postcondition:** Returns a non-null pointer to an initialized, unlinked `Buffer` in
+    ///   the kernel physmap with write provenance covering the full `BUFFER_SIZE` page.
     #[inline]
     unsafe fn init_in_page(page_raw: NonNull<VmPage>, reserved: u32) -> NonNull<Buffer> {
-        // SAFETY: Caller guarantees `page_raw` is a valid allocated VmPage.
+        // SAFETY: Caller guarantees `page_raw` is a valid allocated `VmPage` with no conflicting
+        // mutable reference.
         let page = unsafe { page_raw.as_ref() };
-        debug_assert_eq!(page.state(), VmPageState(vm_page_state::ALLOC));
 
-        // SAFETY: `page` is owned and in the `ALLOC` state.
-        unsafe { page.set_state(VmPageState(vm_page_state::IPC)) };
+        // SAFETY: Caller guarantees serialized writes to `state_priv` and that `page` is currently
+        // in `VmPageState::ALLOC`.
+        unsafe { page.set_state_from(VmPageState::ALLOC, VmPageState::IPC) };
 
         let va =
             ptr::with_exposed_provenance_mut::<Buffer>(physmap::paddr_to_physmap(page.paddr()).0);
@@ -217,6 +221,10 @@ unsafe impl Sync for BufferChain {}
 /// Size of `BufferChain` which lives inside the first buffer.
 const BUFFER_CHAIN_SIZE: usize = size_of::<BufferChain>();
 
+static_assert!(mem::offset_of!(Buffer, raw_data).is_multiple_of(mem::align_of::<BufferChain>()));
+static_assert!(mem::align_of::<BufferChain>() <= BUFFER_SIZE);
+static_assert!(BUFFER_CHAIN_SIZE <= u32::MAX as usize);
+
 /// `CONTIGUOUS_SIZE` is the number of bytes guaranteed to be stored contiguously in any buffer.
 pub const CONTIGUOUS_SIZE: usize = RAW_DATA_SIZE - BUFFER_CHAIN_SIZE;
 
@@ -266,86 +274,220 @@ impl SourceReader for KernelSource<'_> {
 }
 
 impl BufferChain {
-    /// Creates a `BufferChain` with enough buffers to store `size` bytes.
+    /// Maximum number of backing pages supported by [`BufferChain::alloc`], sized to cover the
+    /// largest channel `MessagePacket` payload and handles on 4 KiB pages using a fixed stack
+    /// buffer.
+    const MAX_BUFFERS: usize = 17;
+
+    /// Maximum byte `size` accepted by [`BufferChain::alloc`].
+    pub const MAX_SIZE: usize = Self::MAX_BUFFERS * RAW_DATA_SIZE - BUFFER_CHAIN_SIZE;
+
+    /// Creates a `BufferChain` with enough buffers to store `size` bytes (at most
+    /// [`Self::MAX_SIZE`]).
     ///
     /// The chain is initialized in-place inside the first buffer. It must be freed with
     /// `BufferChain::free`.
     ///
-    /// Returns `Err(Status)` on error.
+    /// # Errors
+    ///
+    /// Returns `Status::OUT_OF_RANGE` if `size` exceeds [`Self::MAX_SIZE`], or propagates page
+    /// allocation failures from `PageCache`.
     ///
     /// # Safety
     ///
-    /// Caller must satisfy [`PageCache::alloc`]'s contract after `buffer_chain_page_cache_init`.
+    /// - Caller must satisfy [`PageCache::alloc`]'s thread-context preconditions after
+    ///   `buffer_chain_page_cache_init`.
+    /// - **Postcondition:** On `Ok(chain)`, `chain` points to a uniquely owned, pinned
+    ///   `BufferChain` initialized inside its first buffer with `16..BUFFER_SIZE` physmap write
+    ///   provenance preserved for trailing payload data (such as `MessagePacket` at
+    ///   `chain.as_ptr().add(1)`).
     #[inline]
     pub unsafe fn alloc(size: usize) -> Result<NonNull<Self>, Status> {
+        if size <= CONTIGUOUS_SIZE {
+            // SAFETY: Context preconditions are forwarded from `BufferChain::alloc`;
+            // `CpuCacheGuard` is private to `page_cache`.
+            let first_page = unsafe { page_cache().alloc_page() }?;
+            // SAFETY: By `PageCache::alloc_page`'s postcondition, `first_page` is a valid,
+            // exclusively owned, unlinked, non-loaned `ALLOC`-state page.
+            return Ok(unsafe { Self::init_in_pages(first_page, &[]) });
+        }
+        // SAFETY: Context preconditions are forwarded from `BufferChain::alloc`.
+        unsafe { Self::alloc_multi(size) }.map_err(Status::from)
+    }
+
+    /// Outlined multi-page allocation helper (expected to be called only when
+    /// `size > CONTIGUOUS_SIZE`).
+    ///
+    /// # Safety
+    ///
+    /// - Caller must satisfy [`PageCache::alloc`]'s thread-context preconditions after
+    ///   `buffer_chain_page_cache_init` (including no spinlocks held).
+    /// - **Postcondition:** Same as [`Self::alloc`].
+    #[inline(never)]
+    unsafe fn alloc_multi(size: usize) -> Result<NonNull<Self>, Status64> {
+        if size > Self::MAX_SIZE {
+            core::hint::cold_path();
+            return Err(Status::OUT_OF_RANGE.into());
+        }
         static_assert!(BUFFER_CHAIN_SIZE > 0 && RAW_DATA_SIZE > 1);
-        let size = size.checked_add(BUFFER_CHAIN_SIZE).ok_or(Status::OUT_OF_RANGE)?;
-        // Equivalent to `size.div_ceil(RAW_DATA_SIZE)` and cannot saturate for `RAW_DATA_SIZE > 1`.
-        let num_buffers = NonZeroUsize::MIN.saturating_add((size - 1) / RAW_DATA_SIZE);
+        // `size <= Self::MAX_SIZE` prevents overflow and bounds `num_buffers` to `1..=MAX_BUFFERS`
+        // (`2..=MAX_BUFFERS` when `size > CONTIGUOUS_SIZE`).
+        let num_buffers = ((size + BUFFER_CHAIN_SIZE - 1) / RAW_DATA_SIZE) + 1;
+        debug_assert!((2..=Self::MAX_BUFFERS).contains(&num_buffers));
 
-        // Allocate a list of pages. If `init_in_pages` fails, `temp_pages` automatically frees
-        // any remaining pages back to the PMM upon drop.
-        stack_pin_init!(let temp_pages = PageList::new());
-        // SAFETY: Forwarded from `BufferChain::alloc`.
-        unsafe { page_cache().alloc(num_buffers, temp_pages.as_mut()) }?;
+        let mut pages = [MaybeUninit::<VmPagePtr>::uninit(); Self::MAX_BUFFERS];
+        let dst = &mut pages[..num_buffers];
+        // SAFETY: Thread-context preconditions are forwarded from `alloc_multi`; `CpuCacheGuard`
+        // is private to `page_cache`.
+        unsafe { page_cache().alloc(dst) }?;
 
-        // SAFETY: `temp_pages` contains the allocated pages from the page cache.
-        let chain = unsafe { Self::init_in_pages(temp_pages.as_mut().list_mut())? };
-        Ok(chain)
+        // SAFETY: By `PageCache::alloc`'s postcondition, every entry of `dst` was initialized with
+        // a distinct, valid, exclusively owned, unlinked, non-loaned `ALLOC`-state `VmPagePtr`.
+        let initialized = unsafe { dst.assume_init_ref() };
+        // SAFETY: `num_buffers >= 1`, and `initialized` satisfies `init_in_pages`'s contract.
+        Ok(unsafe { Self::init_in_pages(initialized[0], &initialized[1..]) })
     }
 
     /// Frees `chain` and all its backing buffers and pages.
     ///
     /// # Safety
     ///
-    /// `chain` must be a valid, uniquely owned pointer returned from `BufferChain::alloc`.
-    #[inline]
+    /// - `chain` must be a valid, uniquely owned pointer returned from `BufferChain::alloc`.
+    /// - Caller must satisfy [`PageCache::allocate`]'s thread-context preconditions after
+    ///   `buffer_chain_page_cache_init` (including no spinlocks held).
     pub unsafe fn free(mut chain: NonNull<Self>) {
-        // SAFETY: Caller guarantees `chain` is valid and uniquely owned. The chain lives in place
-        // inside its first buffer and is never moved.
-        let this = unsafe { Pin::new_unchecked(chain.as_mut()) }.project();
-        // Remove the buffers and vm_page_t's from the chain *before* destroying it.
-        let mut buffers = mem::take(this.buffers);
+        let (mut buffers, first_page, is_single) = {
+            // SAFETY: Caller guarantees `chain` is valid and uniquely owned. The chain lives in
+            // place inside its first buffer and is never moved.
+            let mut this = unsafe { Pin::new_unchecked(chain.as_mut()) }.project();
+            // Detach `buffers` and the first page before branching so the single-page fast path
+            // does not reserve `free_multi`'s stack array.
+            let buffers = mem::take(this.buffers);
+            let first_page = this.used_pages.as_mut().pop_front();
+            let is_single = this.used_pages.is_empty() && this.unused_pages.is_empty();
+            (buffers, first_page, is_single)
+        };
 
-        stack_pin_init!(let all_pages = PageList::new());
-        all_pages.as_mut().list_mut().splice(this.used_pages);
-        all_pages.as_mut().list_mut().splice(this.unused_pages);
+        if is_single {
+            // Both page lists are empty; drop `chain` and its single `Buffer` before tail-calling
+            // the register-only single-page cache free path.
+            // SAFETY: `chain` points to an initialized `BufferChain` that is not accessed again,
+            // and both intrusive page lists are empty, fulfilling `PinnedDrop`'s contract.
+            unsafe { ptr::drop_in_place(chain.as_ptr()) };
 
-        // Now both `this.used_pages` and `this.unused_pages` are completely empty.
-        // SAFETY: `chain` points to initialized `BufferChain`.
+            while let Some(buf) = buffers.pop_front() {
+                // SAFETY: `buf` points to an initialized `Buffer` allocated in `first_page`, and
+                // is not accessed again.
+                unsafe { ptr::drop_in_place(buf.as_ptr()) };
+            }
+
+            if let Some(page) = first_page {
+                // SAFETY: `page` was just unlinked from `used_pages`, is a valid, non-loaned,
+                // exclusively owned page allocated from `page_cache()` whose `Buffer` and
+                // `BufferChain` have been dropped, and thread-context preconditions are forwarded
+                // from `free` (`CpuCacheGuard` is private to `page_cache`).
+                unsafe { page_cache().free_page(VmPagePtr::new(page)) };
+            }
+            return;
+        }
+
+        core::hint::cold_path();
+        // SAFETY: `chain` is still live and uniquely owned with `buffers` detached and
+        // `first_page` popped from `used_pages`; thread-context preconditions are forwarded from
+        // `free`.
+        unsafe { Self::free_multi(chain, buffers, first_page) };
+    }
+
+    /// Outlined multi-page free path so [`Self::free`] does not reserve the `MAX_BUFFERS` stack
+    /// array on single-page IPC messages.
+    ///
+    /// # Safety
+    ///
+    /// - `chain` must be a valid, uniquely owned pointer returned from `BufferChain::alloc` whose
+    ///   `buffers` list has already been moved into `buffers` and whose first `used_pages` entry
+    ///   has been popped into `first_page`.
+    /// - Caller must satisfy [`PageCache::allocate`]'s thread-context preconditions after
+    ///   `buffer_chain_page_cache_init` (including no spinlocks held).
+    #[inline(never)]
+    unsafe fn free_multi(
+        mut chain: NonNull<Self>,
+        mut buffers: SinglyLinkedList<NonNull<Buffer>>,
+        first_page: Option<NonNull<VmPage>>,
+    ) {
+        // Every page in `used_pages` and `unused_pages` came from the single `BufferChain::alloc`
+        // that created `chain` (`append` only moves pages between the two lists), so there are at
+        // most `MAX_BUFFERS` of them.
+        let mut pages = [MaybeUninit::<VmPagePtr>::uninit(); Self::MAX_BUFFERS];
+        let count = {
+            // SAFETY: Caller guarantees `chain` is valid and uniquely owned. The chain lives in
+            // place inside its first buffer and is never moved.
+            let this = unsafe { Pin::new_unchecked(chain.as_mut()) }.project();
+            let mut dst = pages.iter_mut();
+            if let Some(page) = first_page
+                && let Some(slot) = dst.next()
+            {
+                slot.write(VmPagePtr::new(page));
+            }
+            for mut list in [this.used_pages, this.unused_pages] {
+                while let Some(page) = list.as_mut().pop_front() {
+                    if let Some(slot) = dst.next() {
+                        slot.write(VmPagePtr::new(page));
+                    } else {
+                        debug_assert!(false);
+                    }
+                }
+            }
+            Self::MAX_BUFFERS - dst.len()
+        };
+
+        // Now both `used_pages` and `unused_pages` are completely empty.
+        // SAFETY: `chain` points to an initialized `BufferChain` that is not accessed again, and
+        // both intrusive page lists are empty, fulfilling `PinnedDrop`'s contract.
         unsafe {
             ptr::drop_in_place(chain.as_ptr());
         }
 
         while let Some(buf) = buffers.pop_front() {
-            // SAFETY: `buf` points to an initialized `Buffer` allocated in page.
+            // SAFETY: `buf` points to an initialized `Buffer` allocated in one of `pages`, and is
+            // not accessed again.
             unsafe {
                 ptr::drop_in_place(buf.as_ptr());
             }
         }
 
-        // SAFETY: `BufferChain::free` is called with per-CPU/thread state initialized in
-        // non-interrupt, blockable `Running` thread context (overflow frees into the PMM), holding
-        // no thread lock, local scheduler `queue_lock_`, or conflicting `Thread`/`SchedulerState`
-        // reference (`CpuCacheGuard` is private to `page_cache`).
-        unsafe { page_cache().free(all_pages) };
+        // SAFETY: Each `dst.next()` initialized one slot in ascending order, so `count <=
+        // Self::MAX_BUFFERS` leading entries of `pages` are initialized `VmPagePtr`s, and
+        // `MaybeUninit<VmPagePtr>` has the same layout as `VmPagePtr`.
+        let pages = unsafe { slice::from_raw_parts(pages.as_ptr().cast::<VmPagePtr>(), count) };
+        // SAFETY: `pages` transfers exclusive ownership of distinct, valid, non-loaned pages
+        // allocated from `page_cache()` that were just unlinked from the chain's lists and whose
+        // `Buffer`s and `BufferChain` have been dropped. Thread-context preconditions are
+        // forwarded from `free_multi`, and `CpuCacheGuard` is private to `page_cache`.
+        unsafe { page_cache().free_pages(pages) };
     }
 
-    /// Initializes `BufferChain` in place inside the first page of `pages`.
+    /// Initializes `BufferChain` in place inside `first_page` and attaches `rest` as unused pages.
     ///
     /// # Safety
     ///
-    /// `pages` must contain valid allocated pages with `ALLOC` state.
+    /// - `first_page` and every entry in `rest` must be distinct, valid, exclusively owned,
+    ///   unlinked, non-loaned allocated pages in `VmPageState::ALLOC`.
+    /// - **Postcondition:** Returns a uniquely owned, pinned `BufferChain` initialized inside
+    ///   `first_page`'s buffer with `16..BUFFER_SIZE` physmap write provenance preserved for
+    ///   trailing payload data (such as `MessagePacket` at `chain.as_ptr().add(1)`).
     #[inline]
-    unsafe fn init_in_pages(
-        mut pages: Pin<&mut VmPageDoublyLinkedList>,
-    ) -> Result<NonNull<Self>, Status> {
-        let first_page = pages.as_mut().pop_front().ok_or(Status::NO_MEMORY)?;
-        // SAFETY: `first_page` was popped from `pages` and is a valid allocated page.
-        let first_buffer = unsafe { Buffer::init_in_page(first_page, BUFFER_CHAIN_SIZE as u32) };
+    unsafe fn init_in_pages(first_page: VmPagePtr, rest: &[VmPagePtr]) -> NonNull<Self> {
+        let first_raw = first_page.as_non_null();
+        // SAFETY: `first_raw` is a valid, exclusively owned `ALLOC`-state page (serialized
+        // `state_priv` write and exclusive physmap access); `BUFFER_CHAIN_SIZE <= u32::MAX` (by
+        // `static_assert!`) and `BUFFER_CHAIN_SIZE <= RAW_DATA_SIZE` (enforced by the `const
+        // CONTIGUOUS_SIZE` subtraction).
+        let first_buffer = unsafe { Buffer::init_in_page(first_raw, BUFFER_CHAIN_SIZE as u32) };
 
-        // SAFETY: `first_buffer` is valid and contains space for `BufferChain`.
-        let chain_ptr = unsafe { (*first_buffer.as_ptr()).raw_data.as_mut_ptr().cast::<Self>() };
+        // Project `raw_data` with `&raw mut` (no intermediate `&mut MaybeUninit`) to retain full
+        // `16..BUFFER_SIZE` write provenance from `first_buffer` for `MessagePacket` at `add(1)`.
+        // SAFETY: `first_buffer` is mapped and valid in the kernel physmap for `size_of::<Buffer>`.
+        let chain_ptr = unsafe { (&raw mut (*first_buffer.as_ptr()).raw_data).cast::<Self>() };
         let init = pin_init!(Self {
             buffers: {
                 let mut list = SinglyLinkedList::new();
@@ -359,22 +501,30 @@ impl BufferChain {
             unused_pages <- VmPageDoublyLinkedList::new(),
         });
 
-        // SAFETY: `chain_ptr` is properly aligned and sized inside the first buffer.
-        if unsafe { init.__pinned_init(chain_ptr) }.is_err() {
-            // SAFETY: Push `first_page` back onto `pages` so caller can free it.
-            unsafe {
-                pages.push_front_raw(first_page);
-            }
-            return Err(Status::NO_MEMORY);
-        }
+        // Uses `#[doc(hidden)] __pinned_init` directly because Zircon's forked `pin-init` only
+        // implements `InPlaceWrite::write_pin_init` for `&'static mut MaybeUninit<T>`, not physmap
+        // backing pages reclaimed later.
+        // SAFETY: `chain_ptr` points to freshly uninitialized, exclusively owned (non-aliasing)
+        // `raw_data` storage that is properly aligned, writable, and large enough for
+        // `size_of::<Self>()` (`BUFFER_CHAIN_SIZE <= RAW_DATA_SIZE` via `CONTIGUOUS_SIZE`, and
+        // alignment enforced by the layout `static_assert!`s above), and remains pinned in
+        // `first_page` until `ptr::drop_in_place` runs in `BufferChain::free`.
+        let Ok(()) = unsafe { init.__pinned_init(chain_ptr) };
 
-        // SAFETY: `chain_ptr` is now initialized in place (never moved), `first_page` was
-        // allocated for this chain, and `chain_ptr` is non-null.
+        // SAFETY:
+        // - `Pin::new_unchecked(&mut *chain_ptr)`: `chain_ptr` was just initialized in place and
+        //   is exclusively owned and stationary until dropped in `free`.
+        // - `push_back_raw`: `first_raw` and each entry in `rest` are distinct, valid, unlinked,
+        //   exclusively owned `VmPage` nodes whose ownership moves into this chain.
+        // - `NonNull::new_unchecked`: `chain_ptr` derives from non-null `first_buffer`.
         unsafe {
             let chain = Pin::new_unchecked(&mut *chain_ptr).project();
-            chain.used_pages.push_back_raw(first_page);
-            chain.unused_pages.splice(pages);
-            Ok(NonNull::new_unchecked(chain_ptr))
+            chain.used_pages.push_back_raw(first_raw);
+            let mut unused = chain.unused_pages;
+            for &page in rest {
+                unused.as_mut().push_back_raw(page.as_non_null());
+            }
+            NonNull::new_unchecked(chain_ptr)
         }
     }
 
@@ -383,13 +533,17 @@ impl BufferChain {
         let this = self.project();
         let page_raw = this.unused_pages.pop_front().ok_or(Status::OUT_OF_RANGE)?;
         let tail = this.buffer_tail.ok_or(Status::OUT_OF_RANGE)?;
-        // SAFETY: `page_raw` was popped from `unused_pages` and is a valid page.
-        unsafe {
-            this.used_pages.push_back_raw(page_raw);
-            let va = Buffer::init_in_page(page_raw, 0);
-            this.buffers.insert_after_raw(tail.as_ptr(), va);
-            *this.buffer_tail = Some(va);
-        }
+        // SAFETY: `page_raw` was just unlinked from `self.unused_pages`, so it is a valid,
+        // unlinked page uniquely owned by this chain.
+        unsafe { this.used_pages.push_back_raw(page_raw) };
+        // SAFETY: Pages placed in `unused_pages` (by `init_in_pages`) remain exclusively owned by
+        // `self` (serialized `state_priv` write and exclusive physmap access, protected by
+        // `Pin<&mut Self>`) in `VmPageState::ALLOC`, and `0 <= RAW_DATA_SIZE`.
+        let va = unsafe { Buffer::init_in_page(page_raw, 0) };
+        // SAFETY: `tail` is the current valid tail node in `this.buffers`, and `va` points to the
+        // freshly initialized, unlinked `Buffer` inside `page_raw`.
+        unsafe { this.buffers.insert_after_raw(tail.as_ptr(), va) };
+        *this.buffer_tail = Some(va);
         Ok(())
     }
 
@@ -458,10 +612,14 @@ impl BufferChain {
     ///
     /// Caller must satisfy [`PageCache::free`]'s contract after `buffer_chain_page_cache_init`.
     pub unsafe fn free_unused_buffers(self: Pin<&mut Self>) {
-        stack_pin_init!(let temp_pages = PageList::new());
-        temp_pages.as_mut().list_mut().splice(self.project().unused_pages);
-        // SAFETY: Forwarded from `BufferChain::free_unused_buffers`.
-        unsafe { page_cache().free(temp_pages) };
+        let unused = self.project().unused_pages;
+        if unused.is_empty() {
+            return;
+        }
+        // SAFETY: `unused` transfers exclusive ownership of valid, non-loaned `ALLOC`-state pages
+        // allocated from `page_cache()` that are in no page queue; thread-context preconditions are
+        // forwarded from `free_unused_buffers`, and `CpuCacheGuard` is private to `page_cache`.
+        unsafe { page_cache().free(unused) };
     }
 
     /// Common implementation for appending bytes from a source reader.
@@ -535,7 +693,7 @@ mod tests {
     use super::{BufferChain, CONTIGUOUS_SIZE, RAW_DATA_SIZE};
     use crate::user_memory::UserMemory;
     use core::ops::Deref;
-    use unittest::{expect_eq, expect_false, expect_ok, expect_true, unwrap_ok};
+    use unittest::{expect_eq, expect_err, expect_false, expect_ok, expect_true, unwrap_ok};
 
     fn make_user_in_byte(size: usize, val: u8) -> Option<(UserMemory, UserInPtr<u8>)> {
         let alloc_size = size.max(1);
@@ -583,7 +741,9 @@ mod tests {
 
     impl TestChain {
         fn alloc(size: usize) -> Result<Self, Status> {
-            // SAFETY: Kernel unit test runs in non-interrupt, blockable thread context.
+            // SAFETY: Kernel unit test runs after `buffer_chain_page_cache_init` in initialized,
+            // non-interrupt, blockable `ThreadState::Running` context with no locks or conflicting
+            // current `Thread`/`SchedulerState` references held.
             unsafe { BufferChain::alloc(size) }.map(Self)
         }
 
@@ -605,7 +765,9 @@ mod tests {
         }
 
         fn free_unused_buffers(&mut self) {
-            // SAFETY: Kernel unit test runs in non-interrupt, blockable thread context.
+            // SAFETY: Kernel unit test runs after `buffer_chain_page_cache_init` in initialized,
+            // non-interrupt, blockable `ThreadState::Running` context with no locks or conflicting
+            // current `Thread`/`SchedulerState` references held.
             unsafe { self.pin().free_unused_buffers() };
         }
     }
@@ -621,7 +783,10 @@ mod tests {
 
     impl Drop for TestChain {
         fn drop(&mut self) {
-            // SAFETY: `self.0` is uniquely owned by `TestChain`.
+            // SAFETY: `self.0` was returned by `BufferChain::alloc` and is uniquely owned by
+            // `TestChain`; kernel unit tests execute after per-CPU/thread initialization in
+            // blockable, non-interrupt `ThreadState::Running` context with no locks or conflicting
+            // current `Thread`/`SchedulerState` references held.
             unsafe { BufferChain::free(self.0) };
         }
     }
@@ -629,40 +794,65 @@ mod tests {
     /// Tests basic allocation and deallocation of BufferChain.
     #[test]
     fn test_alloc_free_basic() {
-        // An empty chain requires one buffer
+        // An empty chain requires one buffer.
+        // SAFETY: Kernel unit test satisfies `BufferChain::alloc`'s post-init, blockable,
+        // non-interrupt context preconditions.
         let bc = unwrap_ok!(unsafe { BufferChain::alloc(0) });
+        // SAFETY: `bc` was just returned by `BufferChain::alloc` and is valid and uniquely owned;
+        // the shared borrow ends before `BufferChain::free(bc)` below.
         let bc_ref = unsafe { bc.as_ref() };
         expect_false!(bc_ref.is_empty());
         expect_eq!(bc_ref.buffer_count(), 1);
+        // SAFETY: `bc` is uniquely owned from `BufferChain::alloc`; test thread satisfies
+        // `PageCache::allocate`'s initialized, blockable, non-interrupt context preconditions.
         unsafe { BufferChain::free(bc) };
 
         // One Buffer is enough to hold one byte.
+        // SAFETY: Same test thread-context preconditions as above.
         let bc = unwrap_ok!(unsafe { BufferChain::alloc(1) });
+        // SAFETY: `bc` is valid and uniquely owned; borrow ends before `free`.
         let bc_ref = unsafe { bc.as_ref() };
         expect_false!(bc_ref.is_empty());
         expect_eq!(bc_ref.buffer_count(), 1);
+        // SAFETY: `bc` is uniquely owned and test thread satisfies `BufferChain::free`'s context
+        // preconditions.
         unsafe { BufferChain::free(bc) };
 
         // One Buffer is still enough.
+        // SAFETY: Same test thread-context preconditions as above.
         let bc = unwrap_ok!(unsafe { BufferChain::alloc(CONTIGUOUS_SIZE) });
+        // SAFETY: `bc` is valid and uniquely owned; borrow ends before `free`.
         let bc_ref = unsafe { bc.as_ref() };
         expect_false!(bc_ref.is_empty());
         expect_eq!(bc_ref.buffer_count(), 1);
+        // SAFETY: `bc` is uniquely owned and test thread satisfies `BufferChain::free`'s context
+        // preconditions.
         unsafe { BufferChain::free(bc) };
 
         // Two pages allocated, only one used for the buffer.
+        // SAFETY: Same test thread-context preconditions as above.
         let bc = unwrap_ok!(unsafe { BufferChain::alloc(CONTIGUOUS_SIZE + 1) });
+        // SAFETY: `bc` is valid and uniquely owned; borrow ends before `free`.
         let bc_ref = unsafe { bc.as_ref() };
         expect_false!(bc_ref.is_empty());
         expect_eq!(bc_ref.buffer_count(), 1);
+        // SAFETY: `bc` is uniquely owned and test thread satisfies `BufferChain::free`'s context
+        // preconditions.
         unsafe { BufferChain::free(bc) };
 
-        // Several pages allocated, only one used for the buffer.
-        let bc = unwrap_ok!(unsafe { BufferChain::alloc(10000 * RAW_DATA_SIZE) });
+        // Maximum supported size succeeds with one active buffer; one byte past it fails.
+        // SAFETY: Same test thread-context preconditions as above.
+        let bc = unwrap_ok!(unsafe { BufferChain::alloc(BufferChain::MAX_SIZE) });
+        // SAFETY: `bc` is valid and uniquely owned; borrow ends before `free`.
         let bc_ref = unsafe { bc.as_ref() };
         expect_false!(bc_ref.is_empty());
         expect_eq!(bc_ref.buffer_count(), 1);
+        expect_eq!(bc_ref.unused_pages.iter().count(), BufferChain::MAX_BUFFERS - 1);
+        // SAFETY: `bc` is uniquely owned and test thread satisfies `BufferChain::free`'s context
+        // preconditions.
         unsafe { BufferChain::free(bc) };
+
+        expect_err!(TestChain::alloc(BufferChain::MAX_SIZE + 1), Status::OUT_OF_RANGE);
     }
 
     /// Tests appending data from user memory and copying it back out.

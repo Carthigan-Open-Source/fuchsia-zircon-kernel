@@ -1623,8 +1623,11 @@ impl<'a> LookupCursor<'a> {
             Err(status) => {
                 core::hint::cold_path();
                 // SAFETY: The contract of `rollback_allocated_page` is that of `free_page`:
-                // `out_page` was allocated for `target` above, is still owned by this function, and
-                // is in no page queue or list.
+                // `out_page` was freshly allocated (non-loaned) for `target` above, is exclusively
+                // owned by this function, and is in no page queue or list; called in initialized,
+                // blockable, non-interrupt `ThreadState::Running` context with no spinlocks,
+                // thread lock, local scheduler `queue_lock_`, or conflicting current
+                // `Thread`/`SchedulerState` reference held.
                 unsafe { target.rollback_allocated_page(out_page) };
                 // A failed `begin_add_page_locked` can have changed the nodes of the page list of
                 // `target`, which the cursor may point into, so do not keep the cursor.

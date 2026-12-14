@@ -12,20 +12,22 @@ use crate::kernel::thread::{
     current_memory_allocation_state_is_enabled, preempt_disable, preempt_reenable,
 };
 use crate::ksync_kernel::TrackedMutex;
-use crate::vm::page::VmPageDoublyLinkedList;
+use crate::vm::page::{VmPage, VmPageDoublyLinkedList, VmPagePtr};
 use crate::vm::page_state::VmPageState;
-use crate::vm::page_state::bindings::vm_page_state;
 use crate::vm::pmm::{self, ALLOC_FLAG_CAN_WAIT};
 use core::cell::UnsafeCell;
 use core::marker::PhantomData;
+use core::mem::MaybeUninit;
 use core::num::NonZeroUsize;
 use core::ops::Deref;
 use core::pin::Pin;
+use core::slice;
 use core::sync::atomic::{Ordering, compiler_fence};
 use ksync::KMutex;
-use pin_init::{PinInit, Wrapper, pin_data, pin_init, pinned_drop, stack_pin_init};
+use pin_init::{PinInit, pin_data, pin_init, pinned_drop, stack_pin_init};
 use rand::rngs::SmallRng;
 use rand::{RngExt, SeedableRng};
+use return_abi::Status64;
 use zx_status::Status;
 
 const TRACE_ENABLED: bool = false;
@@ -76,26 +78,6 @@ impl PageList {
         })
     }
 
-    /// Creates an in-place initializer for a `PageList` by splicing the contents of `other`.
-    ///
-    /// # Safety
-    ///
-    /// Every page in `other` must be a valid, exclusively owned, non-loaned allocated PMM page
-    /// that is not in any page queue.
-    pub unsafe fn from_list(
-        other: Pin<&mut VmPageDoublyLinkedList>,
-    ) -> impl PinInit<Self, core::convert::Infallible> {
-        Self::new().pin_chain(move |this| {
-            this.list_mut().splice(other);
-            Ok(())
-        })
-    }
-
-    /// Returns a shared reference to the underlying `VmPageDoublyLinkedList`.
-    pub fn list(&self) -> &VmPageDoublyLinkedList {
-        &self.pages
-    }
-
     /// Returns a pinned mutable reference to the underlying `VmPageDoublyLinkedList`.
     pub fn list_mut(self: Pin<&mut Self>) -> Pin<&mut VmPageDoublyLinkedList> {
         self.project().pages
@@ -126,36 +108,99 @@ impl PinnedDrop for PageList {
 
 /// Per-CPU mutable cache state accessed exclusively on the owning CPU while preemption is
 /// disabled (via [`CpuCacheGuard`]) or under unique `&mut PageCache` ownership.
-#[pin_data]
 #[repr(C)]
 struct CpuCacheState {
+    // Safety invariant: `available_pages <= PageCache::reserve_pages`, and
+    // `slots[0..available_pages]` hold initialized, distinct, unlinked, exclusively owned
+    // non-loaned `VmPagePtr`s in `VmPageState::CACHE`.
     available_pages: usize,
-    #[pin]
-    free_list: PageList,
+    // Safety invariant: `slots.len() == PageCache::reserve_pages` once `PageCache::new` returns.
+    // Owned by this CPU's entry; only accessed under the same rules as the rest of this state.
+    slots: fbl::Array<MaybeUninit<VmPagePtr>>,
     random_should_wait_rng: Option<SmallRng>,
 }
 
 impl CpuCacheState {
-    fn init() -> impl PinInit<Self, core::convert::Infallible> {
-        pin_init!(Self {
-            available_pages: 0,
-            free_list <- PageList::new(),
-            random_should_wait_rng: None,
-        })
+    fn new() -> Self {
+        Self { available_pages: 0, slots: fbl::Array::new(), random_should_wait_rng: None }
+    }
+
+    /// Reads an initialized `VmPagePtr` from `self.slots[index]` on the single-page allocation
+    /// fast path.
+    ///
+    /// # Safety
+    ///
+    /// `index` must refer to an initialized slot (`index < PageCache::reserve_pages ==
+    /// self.slots.len()`), and the caller must account for moving ownership out (e.g., lowering
+    /// `self.available_pages`) so the same slot is not read twice without an intervening write.
+    ///
+    /// # Safety-usable invariant
+    ///
+    /// Reads only `self.slots[index]`; never acquires a lock, blocks, yields, re-enables
+    /// preemption, or calls external code.
+    #[inline(always)]
+    unsafe fn pop_slot(&mut self, index: usize) -> VmPagePtr {
+        debug_assert!(index < self.slots.len());
+        // SAFETY: `index < PageCache::reserve_pages == self.slots.len()` keeps the access in
+        // bounds, and the caller guarantees slot `index` holds an initialized `VmPagePtr` whose
+        // ownership moves out once. Copying avoids `assume_init_read()`'s debug alignment check.
+        unsafe { (*self.slots.get_unchecked(index)).assume_init() }
+    }
+
+    /// Writes `page` into `self.slots[index]` on the single-page free fast path.
+    ///
+    /// # Safety
+    ///
+    /// `index < PageCache::reserve_pages == self.slots.len()` must refer to a vacant slot
+    /// (`>= available_pages` prior to updating `available_pages`).
+    ///
+    /// # Safety-usable invariant
+    ///
+    /// Writes only `self.slots[index]`; never acquires a lock, blocks, yields, re-enables
+    /// preemption, or calls external code.
+    #[inline(always)]
+    unsafe fn write_slot(&mut self, index: usize, page: VmPagePtr) {
+        debug_assert!(index < self.slots.len());
+        // SAFETY: `index < PageCache::reserve_pages == self.slots.len()` keeps the access in
+        // bounds and uniquely writable here.
+        unsafe { self.slots.get_unchecked_mut(index).write(page) };
+    }
+
+    /// Forms a mutable slice over `self.slots[start..start + len]` using caller-validated batch
+    /// bounds so bulk loops avoid per-iteration bounds checks.
+    ///
+    /// # Safety
+    ///
+    /// `len > 0` and `start.checked_add(len).is_some_and(|end| end <= PageCache::reserve_pages)`.
+    ///
+    /// # Safety-usable invariant
+    ///
+    /// Performs slice construction on `self.slots` only; never acquires a lock, blocks, yields,
+    /// re-enables preemption, or calls external code.
+    #[inline(always)]
+    unsafe fn slots_slice_mut(
+        &mut self,
+        start: usize,
+        len: usize,
+    ) -> &mut [MaybeUninit<VmPagePtr>] {
+        debug_assert!(len > 0);
+        debug_assert!(start + len <= self.slots.len());
+        // SAFETY: `start + len <= PageCache::reserve_pages == self.slots.len()` (without
+        // overflow) keeps the range in bounds.
+        unsafe { self.slots.get_unchecked_mut(start..start + len) }
     }
 }
 
 /// Per-CPU slot pairing preemption-guarded cache state with its refill mutex.
 ///
-/// `#[repr(C)]` keeps the fast-path `state` (`available_pages`, `free_list`, and
-/// `random_should_wait_rng`, 56 bytes total) together in the first cache line, while `_align_fill`
+/// `#[repr(C)]` keeps the fast-path `state` (`available_pages`, `slots`, and
+/// `random_should_wait_rng`) together in the first cache line, while `_align_fill`
 /// places the slow-path `fill_lock` on the next cache line so releasing it from another CPU after
 /// migration during refill does not bounce the hot cache line.
 #[ksync::guarded]
 #[repr(C)]
 struct CpuCache {
     _align: CpuAlignMarker,
-    #[pin]
     // Safety invariant: While `PageCache` is shared (`&PageCache`), only accessed on the CPU whose
     // index matches this entry in `PageCache::per_cpu_caches` while preemption is continuously
     // disabled without blocking or yielding, outside interrupt context, and with at most one live
@@ -175,20 +220,25 @@ impl CpuCache {
     fn init() -> impl PinInit<Self, core::convert::Infallible> {
         pin_init!(Self {
             _align: CpuAlignMarker,
-            state <- UnsafeCell::pin_init(CpuCacheState::init()),
+            state: UnsafeCell::new(CpuCacheState::new()),
             _align_fill: CpuAlignMarker,
             fill_lock <- KMutex::init(),
         })
     }
 }
 
-/// RAII guard providing exclusive pinned mutable access to the current CPU's [`CpuCacheState`] by
+/// RAII guard providing exclusive mutable access to the current CPU's [`CpuCacheState`] by
 /// disabling preemption for its lifetime.
 ///
 /// This guard is `!Send` and `!Sync` via its raw-pointer phantom marker.
 struct CpuCacheGuard<'a> {
+    // Safety invariant: References the pinned, initialized `CpuCache` element in
+    // `PageCache::per_cpu_caches` for the CPU on which `enter` disabled preemption; stays valid
+    // and stationary for `'a`, and this guard owns one unmatched `preempt_disable()` increment on
+    // that thread until `exit` or `Drop::drop`.
     entry: &'a CpuCache,
-    // Covariant marker tying `entry.state` to `'a`; `*mut ()` enforces `!Send + !Sync`.
+    // Covariant exclusive-access marker tying `entry.state` to `'a`; `*mut ()` enforces
+    // `!Send + !Sync`.
     _marker: PhantomData<(&'a mut CpuCacheState, *mut ())>,
 }
 
@@ -196,7 +246,7 @@ impl<'a> CpuCacheGuard<'a> {
     /// Disables preemption and binds exclusive access to the calling CPU's cache entry.
     ///
     /// Preemption remains disabled (by at least the increment held in the returned guard) until
-    /// the returned `CpuCacheGuard` is dropped or passed to [`Self::exit`].
+    /// the returned `CpuCacheGuard` is dropped or consumed by [`Self::exit`].
     ///
     /// # Safety
     ///
@@ -204,12 +254,12 @@ impl<'a> CpuCacheGuard<'a> {
     ///
     /// - This is called after per-CPU state and the current thread are initialized, and not from
     ///   interrupt context (including raw interrupt entry/exit outside
-    ///   `int_handler_start`/`int_handler_finish`).
+    ///   `int_handler_start`/`int_handler_finish`), with blocking allowed and no spinlocks held.
     /// - When the returned guard is dropped or exited via [`Self::exit`], either the current
-    ///   thread is in `ThreadState::Running` with blocking allowed and holds no thread lock,
-    ///   local scheduler `queue_lock_`, or conflicting Rust reference to the current `Thread` or
-    ///   `SchedulerState`, or an outer preemption- or eager-rescheduling-disable count remains
-    ///   non-zero (so releasing this guard cannot flush a pending local preemption via
+    ///   thread is in `ThreadState::Running` with blocking allowed and holds no spinlock, thread
+    ///   lock, local scheduler `queue_lock_`, or conflicting Rust reference to the current
+    ///   `Thread` or `SchedulerState`, or an outer preemption- or eager-rescheduling-disable count
+    ///   remains non-zero (so releasing this guard cannot flush a pending local preemption via
     ///   `scheduler::preempt`).
     /// - No other `CpuCacheGuard` for `cache` is live on the calling CPU.
     /// - While the returned guard is alive, execution does not block, yield, acquire a blocking
@@ -242,34 +292,29 @@ impl<'a> CpuCacheGuard<'a> {
         // initialized in place by `CpuCache::init`, so `ptr` is non-null, aligned for
         // `CpuCacheState` (and offset-0 `usize`), and points to an initialized `usize` field valid
         // for a `size_of::<usize>()` read for the `&self` borrow (bounded by `'a`). Borrowing
-        // `&self` statically precludes any live `Pin<&mut CpuCacheState>` from `state_mut(&mut
-        // self)`, and because `CpuCacheGuard` is `!Send + !Sync`, preemption stays disabled on the
-        // entering CPU for `self`'s lifetime, and `enter`'s caller guarantees non-interrupt
-        // context, no overlapping `CpuCacheGuard` for the same `PageCache` on this CPU, and no
-        // blocking, yielding, or preemption re-enablement, no concurrent write to
-        // `available_pages` can race with this `usize` copy.
+        // `&self` statically precludes any live `&mut CpuCacheState` from `state_mut(&mut self)`,
+        // and because `CpuCacheGuard` is `!Send + !Sync`, preemption stays disabled on the
+        // entering CPU, and `enter`'s caller guarantees non-interrupt context, no overlapping
+        // `CpuCacheGuard` for the same `PageCache` on this CPU, and no blocking, yielding, or
+        // preemption re-enablement, no concurrent write can race with this copy.
         unsafe { (*ptr).available_pages }
     }
 
     #[inline]
-    fn state_mut(&mut self) -> Pin<&mut CpuCacheState> {
+    fn state_mut(&mut self) -> &mut CpuCacheState {
         let ptr = self.entry.state.get();
-        // SAFETY:
-        // - `&mut *ptr`: `ptr` is obtained via `UnsafeCell::get()` from `self.entry.state`, which
-        //   was initialized in place by `CpuCache::init` and remains valid, aligned, and
-        //   dereferenceable for the `&mut self` borrow (bounded by `'a`). Because `CpuCacheGuard`
-        //   is `!Send + !Sync`, preemption has remained disabled on the entering CPU since
-        //   `self.entry` was chosen, and `enter`'s caller guarantees non-interrupt context, no
-        //   overlapping guard for the same `PageCache` on this CPU, and no blocking, yielding, or
-        //   preemption re-enablement, no aliasing reference can exist.
-        // - `Pin::new_unchecked`: `self.entry` resides in `Pin<fbl::Array<CpuCache>>`, and
-        //   `CpuCache::state` is structurally pinned until dropped in place.
-        unsafe { Pin::new_unchecked(&mut *ptr) }
+        // SAFETY: `ptr` is obtained via `UnsafeCell::get()` from the initialized
+        // `self.entry.state` and remains valid, aligned, and dereferenceable for the `&mut self`
+        // borrow (bounded by `'a`). Because `CpuCacheGuard` is `!Send + !Sync`, preemption stays
+        // disabled on the entering CPU since `self.entry` was chosen, and `enter`'s caller
+        // guarantees non-interrupt context, no overlapping guard for the same `PageCache` on this
+        // CPU, and no blocking, yielding, or preemption re-enablement, no aliasing reference can
+        // exist.
+        unsafe { &mut *ptr }
     }
 
     /// Releases the guard by value without taking `&mut self` (avoiding cold-edge `drop_glue`
-    /// calls that reserve a SafeStack slot and inhibit tail-calling
-    /// `allocate_pages_and_fill_cache` on x64).
+    /// calls that reserve a SafeStack slot and inhibit tail calls on x64).
     #[inline(always)]
     fn exit(self) {
         compiler_fence(Ordering::Release);
@@ -295,8 +340,8 @@ impl Drop for CpuCacheGuard<'_> {
     }
 }
 
-/// `PageCache` provides a front end to the PMM that reserves a given number of
-/// pages in per-CPU caches to reduce contention on the PMM.
+/// `PageCache` provides a front end to the PMM that reserves a given number of pages in per-CPU
+/// LIFO pointer arrays to reduce contention on the PMM and avoid intrusive list pointer chasing.
 ///
 /// Per-CPU cache entries are synchronized by disabling preemption rather than taking a per-CPU
 /// cache mutex; a per-CPU `fill_lock` is only acquired on the refill slow path to cap concurrent
@@ -308,42 +353,89 @@ impl Drop for CpuCacheGuard<'_> {
 /// TODO(https://fxbug.dev/42147478): Add support for KASAN.
 /// TODO(https://fxbug.dev/42147480): Flush page caches when CPUs go offline.
 pub struct PageCache {
-    reserve_pages: usize,
     per_cpu_caches: Pin<fbl::Array<CpuCache>>,
+    reserve_pages: usize,
 }
 
 // SAFETY: Transferring a `PageCache` by value requires exclusive ownership, so no `CpuCacheGuard`
-// or `fill_lock` guard borrowing it can be live (including for fresh instances). Every contained
-// field (`reserve_pages: usize`, `CpuAlignMarker`, `available_pages: usize`, `free_list: PageList`
-// which is `Send`, `random_should_wait_rng: Option<SmallRng>` which is `Send`, and unlocked
-// `fill_lock: KMutex<TrackedMutex>`) is safe to move and drop on another thread; dropping frees
-// cached pages via `pmm::free_list` and releases the backing array via `fbl`'s default allocator.
+// or `fill_lock` guard borrowing it can be live (including for fresh instances). Every scalar and
+// marker field (`reserve_pages: usize`, `available_pages: usize`, `CpuAlignMarker`) is `Send`,
+// each `Option<SmallRng>` is `Send`, each `fill_lock: KMutex<TrackedMutex>` is unlocked, and each
+// cached `VmPagePtr` (held in its CPU's owned `slots` array) is owned and thread-agnostic.
+// `Drop::drop` frees cached pages via `pmm::free_list`, and the `slots` arrays and
+// `per_cpu_caches` are released via `kalloc::DefaultAllocator`, both safe from any thread.
 unsafe impl Send for PageCache {}
 
 // SAFETY: Across shared `&PageCache` references, `reserve_pages` and the `per_cpu_caches` slice
-// metadata are immutable after `PageCache::new`, each `CpuCache::fill_lock` (`KMutex`) provides
-// its own cross-thread synchronization, and `CpuCache::state` is accessed only via
-// `CpuCacheGuard` under the non-interrupt thread-context contract of `alloc`, `allocate`, `free`,
+// metadata are immutable after `PageCache::new`; each `CpuCache::fill_lock` (`KMutex`) provides its
+// own cross-thread synchronization; and each CPU's `CpuCache::state` (including its owned `slots`
+// array) is accessed only via `CpuCacheGuard` under the non-interrupt thread-context contract of
+// `alloc_page`, `allocate_page`, `alloc`, `allocate`, `free_page`, `free_pages`, `free`,
 // `#[cfg(ktest)] available_pages`, and intra-module `#[cfg(ktest)]` `CpuCacheGuard::enter` calls
 // (plus post-join reads of `available_pages` on a stack-local `PageCache` in `mod tests` after
 // every resumed worker thread has been joined), ensuring no unsynchronized concurrent access.
 unsafe impl Sync for PageCache {}
 
+impl Drop for PageCache {
+    fn drop(&mut self) {
+        if self.reserve_pages > 0 {
+            stack_pin_init!(let to_free = PageList::new());
+            let mut list = to_free.list_mut();
+            // SAFETY: We only access each element's `Unpin` `state` field via `&mut self` during
+            // drop and never move any `CpuCache` out of the pinned array.
+            let caches = unsafe { self.per_cpu_caches.as_mut().get_unchecked_mut() };
+            for entry in caches.iter_mut() {
+                let state = entry.state.get_mut();
+                let available = state.available_pages;
+                state.available_pages = 0;
+                if available == 0 {
+                    continue;
+                }
+                debug_assert!(available <= self.reserve_pages);
+                // SAFETY: `0 < available <= self.reserve_pages == state.slots.len()`.
+                let cached = unsafe { state.slots_slice_mut(0, available) };
+                for slot in cached {
+                    // SAFETY: Each slot in `0..available` holds an initialized, distinct,
+                    // unlinked, exclusively owned `CACHE`-state `VmPagePtr`, and `available_pages`
+                    // was zeroed above so it is read once.
+                    let page = unsafe { (*slot).assume_init() };
+                    // SAFETY: `page` is a valid, unlinked, exclusively owned `CACHE`-state
+                    // `VmPagePtr` whose ownership transfers into `list` (`pmm::free_list` accepts
+                    // `CACHE`-state pages).
+                    unsafe { list.as_mut().push_back_raw(page.as_non_null()) };
+                }
+            }
+        }
+    }
+}
+
 impl PageCache {
     /// Creates a new page cache with the given number of reserve pages per CPU.
-    /// Filling the per-CPU page caches is deferred until the first allocation
-    /// request.
+    /// Filling the per-CPU page caches is deferred until the first allocation request.
     pub fn new(reserve_pages: usize) -> Result<Self, Status> {
         let cpu_count = PerCpu::processor_count();
         debug_assert!(cpu_count != 0);
 
         let entries = fbl::Array::<CpuCache>::try_new_pin_init(cpu_count, CpuCache::init)
             .map_err(|_| Status::NO_MEMORY)?;
-        debug_assert!((entries.as_ptr() as usize) & (MAX_CACHE_LINE - 1) == 0);
-        Ok(Self { reserve_pages, per_cpu_caches: entries })
+        let mut cache = Self { per_cpu_caches: entries, reserve_pages };
+        if reserve_pages > 0 {
+            // SAFETY: We only replace each element's `Unpin` `state.slots` field via unique
+            // ownership and never move any `CpuCache` out of the pinned array.
+            let caches = unsafe { cache.per_cpu_caches.as_mut().get_unchecked_mut() };
+            for entry in caches.iter_mut() {
+                // On failure, `cache` is dropped with every CPU's `available_pages == 0`, so no
+                // slot is read.
+                entry.state.get_mut().slots =
+                    fbl::Array::<VmPagePtr>::try_new_uninit_slice(reserve_pages)
+                        .map_err(|_| Status::NO_MEMORY)?;
+            }
+        }
+        Ok(cache)
     }
 
     /// Returns the number of reserve pages per CPU configured for this cache.
+    #[cfg(ktest)]
     pub fn reserve_pages(&self) -> usize {
         self.reserve_pages
     }
@@ -352,18 +444,14 @@ impl PageCache {
     /// on waitable allocations.
     pub fn seed_random_should_wait(&mut self) {
         assert!(!self.per_cpu_caches.is_empty());
-        // SAFETY: We only take pinned mutable access to each element's `state` to replace its
-        // `Unpin` `random_should_wait_rng` field and never move any `CpuCache` out of the array.
+        // SAFETY: We only update each element's `Unpin` `state.random_should_wait_rng` field via
+        // `&mut self` and never move any `CpuCache` out of the pinned array.
         let caches = unsafe { self.per_cpu_caches.as_mut().get_unchecked_mut() };
         for entry in caches.iter_mut() {
             let mut seed = [0u8; 32];
             global_prng::draw(&mut seed);
             let rng = SmallRng::from_seed(seed);
-            // SAFETY: `entry` resides in `Pin<fbl::Array<CpuCache>>` and `state` is structurally
-            // pinned until dropped in place; `UnsafeCell::get_mut` provides exclusive mutable
-            // access guaranteed by `&mut self`.
-            let state = unsafe { Pin::new_unchecked(entry.state.get_mut()) };
-            *state.project().random_should_wait_rng = Some(rng);
+            entry.state.get_mut().random_should_wait_rng = Some(rng);
         }
     }
 
@@ -378,12 +466,12 @@ impl PageCache {
     ///
     /// - Per-CPU state and the current thread are initialized, and the call is not made from
     ///   interrupt context (including raw interrupt entry/exit outside
-    ///   `int_handler_start`/`int_handler_finish`).
+    ///   `int_handler_start`/`int_handler_finish`), with blocking allowed and no spinlocks held.
     /// - Either the current thread is in `ThreadState::Running` with blocking allowed and holds no
-    ///   thread lock, local scheduler `queue_lock_`, or conflicting Rust reference to the current
-    ///   `Thread` or `SchedulerState`, or preemption or eager rescheduling is already disabled (so
-    ///   releasing the internal preemption guard cannot flush a pending local preemption via
-    ///   `scheduler::preempt`).
+    ///   spinlock, thread lock, local scheduler `queue_lock_`, or conflicting Rust reference to
+    ///   the current `Thread` or `SchedulerState`, or preemption or eager rescheduling is already
+    ///   disabled (so releasing the internal preemption guard cannot flush a pending local
+    ///   preemption via `scheduler::preempt`).
     /// - No live `CpuCacheGuard` for `self` exists on the calling CPU (only relevant within the
     ///   `page_cache` module, as `CpuCacheGuard` is private).
     ///
@@ -396,41 +484,176 @@ impl PageCache {
     pub unsafe fn available_pages(&self) -> usize {
         debug_assert!(!self.per_cpu_caches.is_empty());
         // SAFETY: Initialization, non-interrupt, and preemption-reenable flush-context
-        // preconditions are forwarded from `PageCache::available_pages`. Exclusivity (no other
-        // live `CpuCacheGuard` for `self` on this CPU) holds because `CpuCacheGuard` is private to
-        // this module, no `PageCache` method invokes external code while holding one, and
-        // intra-module callers discharge the `# Safety` clause above. Reading `available_pages`
-        // does not lock, block, yield, or re-enable preemption.
+        // preconditions are forwarded from `PageCache::available_pages`. Exclusivity holds because
+        // `CpuCacheGuard` is private to this module, no `PageCache` method invokes external code
+        // while holding one, and intra-module callers discharge the `# Safety` clause above.
+        // Reading `available_pages` does not lock, block, yield, or re-enable preemption.
         let guard = unsafe { CpuCacheGuard::enter(self) };
-        guard.available_pages()
+        let available = guard.available_pages();
+        guard.exit();
+        available
     }
 
-    /// Allocates `count` pages from the page cache into `out_pages`.
+    /// Allocates a single unlinked, non-loaned `ALLOC`-state page with `alloc_flags = 0`.
     ///
     /// # Safety
     ///
-    /// The caller must satisfy [`PageCache::allocate`]'s `# Safety` contract.
-    pub unsafe fn alloc(
+    /// - Same context and exclusivity requirements as [`Self::allocate`].
+    /// - **Postcondition:** On `Ok(page)`, `page` is a valid, exclusively owned, unlinked,
+    ///   non-loaned `VmPagePtr` in `VmPageState::ALLOC`.
+    #[inline]
+    pub unsafe fn alloc_page(&self) -> Result<VmPagePtr, Status> {
+        // SAFETY: Preconditions are forwarded directly from `PageCache::alloc_page`.
+        unsafe { self.allocate_page(0) }
+    }
+
+    /// Allocates a single unlinked, non-loaned `ALLOC`-state page, falling back to the PMM if the
+    /// current CPU's cache is empty.
+    ///
+    /// Delegates to a `Result<VmPagePtr, Status64>` helper so the out-of-line fast path returns in
+    /// two registers (`ScalarPair`) with zero caller SafeStack spill.
+    ///
+    /// # Safety
+    ///
+    /// - Same context and exclusivity requirements as [`Self::allocate`].
+    /// - **Postcondition:** On `Ok(page)`, `page` is a valid, exclusively owned, unlinked,
+    ///   non-loaned `VmPagePtr` in `VmPageState::ALLOC`.
+    #[inline]
+    pub unsafe fn allocate_page(&self, alloc_flags: u32) -> Result<VmPagePtr, Status> {
+        // SAFETY: Preconditions are forwarded directly from `PageCache::allocate_page`.
+        unsafe { self.allocate_page_raw(alloc_flags) }.map_err(Status::from)
+    }
+
+    /// Out-of-line register-return single-page allocation fast path backing
+    /// [`Self::allocate_page`].
+    ///
+    /// # Safety
+    ///
+    /// - Same context and exclusivity requirements as [`Self::allocate`].
+    /// - **Postcondition:** On `Ok(page)`, `page` is a valid, exclusively owned, unlinked,
+    ///   non-loaned `VmPagePtr` in `VmPageState::ALLOC`.
+    unsafe fn allocate_page_raw(&self, alloc_flags: u32) -> Result<VmPagePtr, Status64> {
+        enum FastPageOutcome<'a> {
+            Done(Result<VmPagePtr, Status64>),
+            Miss(&'a CpuCache),
+        }
+
+        let _trace = crate::ktrace::begin_scope_cond!(
+            TRACE_ENABLED,
+            "kernel:sched",
+            "PageCache::AllocatePage",
+            "alloc_flags" => alloc_flags
+        );
+        debug_assert!(current_memory_allocation_state_is_enabled());
+        debug_assert!(!self.per_cpu_caches.is_empty());
+
+        let outcome = {
+            // SAFETY: Context and exclusivity preconditions are forwarded from
+            // `PageCache::allocate_page_raw`; only `should_inject_wait`, `pop_slot`,
+            // `set_state_from`, and kcounter updates run here (no locking, blocking, yielding, or
+            // preemption re-enablement).
+            let mut guard = unsafe { CpuCacheGuard::enter(self) };
+            let entry = guard.entry();
+            let state = guard.state_mut();
+            let outcome = 'fast: {
+                if let Some(rng) = state.random_should_wait_rng.as_mut()
+                    && (alloc_flags & ALLOC_FLAG_CAN_WAIT) != 0
+                    && Self::should_inject_wait(rng)
+                {
+                    break 'fast FastPageOutcome::Done(Err(Status::SHOULD_WAIT.into()));
+                }
+                let available = state.available_pages;
+                if available > 0 {
+                    let new_available = available - 1;
+                    state.available_pages = new_available;
+                    // SAFETY: `new_available < available <= self.reserve_pages ==
+                    // state.slots.len()`, and lowering `available_pages` above transfers unique
+                    // ownership out of this slot.
+                    let page = unsafe { state.pop_slot(new_available) };
+                    // SAFETY: `page` came from a valid initialized cache slot, is exclusively
+                    // owned here, and holds `VmPageState::CACHE` by `CpuCacheState`'s invariant.
+                    unsafe { page.as_ref().set_state_from(VmPageState::CACHE, VmPageState::ALLOC) };
+                    count_hit_pages(1);
+                    FastPageOutcome::Done(Ok(page))
+                } else {
+                    core::hint::cold_path();
+                    FastPageOutcome::Miss(entry)
+                }
+            };
+            guard.exit();
+            outcome
+        };
+
+        match outcome {
+            FastPageOutcome::Done(result) => result,
+            FastPageOutcome::Miss(initial_entry) => {
+                core::hint::cold_path();
+                // SAFETY: Context preconditions are forwarded from `PageCache::allocate_page_raw`,
+                // `guard` has exited, and `initial_entry` is an entry in `self.per_cpu_caches`
+                // whose private `fill_lock` is not held by this thread.
+                unsafe { self.allocate_page_and_fill_cache(initial_entry, alloc_flags) }
+            }
+        }
+    }
+
+    /// Outlined slow path for [`Self::allocate_page_raw`] so the 1-slot `MaybeUninit<VmPagePtr>`
+    /// buffer does not allocate a SafeStack frame on cache hits.
+    ///
+    /// # Safety
+    ///
+    /// Same preconditions as [`Self::allocate_pages_and_fill_cache`] (without `out`).
+    #[cold]
+    #[inline(never)]
+    unsafe fn allocate_page_and_fill_cache(
         &self,
-        count: NonZeroUsize,
-        out_pages: Pin<&mut PageList>,
-    ) -> Result<(), Status> {
-        // SAFETY: All preconditions are forwarded directly from `PageCache::alloc`.
-        unsafe { self.allocate(count, 0, out_pages) }
+        initial_entry: &CpuCache,
+        alloc_flags: u32,
+    ) -> Result<VmPagePtr, Status64> {
+        let mut slot = MaybeUninit::<VmPagePtr>::uninit();
+        // SAFETY: Preconditions are forwarded from `allocate_page_and_fill_cache`, and
+        // `slice::from_mut(&mut slot)` has length 1 (non-empty).
+        unsafe {
+            self.allocate_pages_and_fill_cache(
+                initial_entry,
+                slice::from_mut(&mut slot),
+                alloc_flags,
+            )
+        }
+        .map_err(Status64::from)?;
+        // SAFETY: By `allocate_pages_and_fill_cache`'s postcondition, `slot` is initialized with a
+        // valid, exclusively owned, unlinked, non-loaned `ALLOC`-state `VmPagePtr`.
+        Ok(unsafe { slot.assume_init() })
     }
 
-    /// Allocates `page_count` pages from the page cache into `out_pages`.
-    /// Falls back to the PMM if the cache is insufficient to fulfill the request.
+    /// Allocates `out.len()` unlinked, non-loaned `ALLOC`-state pages into `out` with
+    /// `alloc_flags = 0`. Returns `Ok(())` immediately if `out` is empty.
+    ///
+    /// Keeping `Result<(), Status>` (instead of returning `Result<&mut [VmPagePtr], Status>`)
+    /// returns a single 32-bit niche scalar in a register rather than a 24-byte hidden `sret`.
     ///
     /// # Safety
     ///
-    /// The caller must ensure:
+    /// - Same context and exclusivity requirements as [`Self::allocate`].
+    /// - **Postcondition:** On `Ok(())`, every element of `out` is initialized with a distinct,
+    ///   valid, exclusively owned, unlinked, non-loaned `VmPagePtr` in `VmPageState::ALLOC`. On
+    ///   `Err`, no page ownership is transferred into `out`.
+    #[inline]
+    pub unsafe fn alloc(&self, out: &mut [MaybeUninit<VmPagePtr>]) -> Result<(), Status> {
+        // SAFETY: Preconditions are forwarded directly from `PageCache::alloc`.
+        unsafe { self.allocate(out, 0) }
+    }
+
+    /// Allocates `out.len()` unlinked, non-loaned `ALLOC`-state pages into `out`, falling back to
+    /// the PMM if the current CPU's cache is insufficient. Returns `Ok(())` immediately if `out`
+    /// is empty without entering `CpuCacheGuard` or injecting `Status::SHOULD_WAIT`.
     ///
-    /// - Per-CPU state and the current thread are initialized, and the call is not made from
-    ///   interrupt context (including raw interrupt entry/exit outside
+    /// # Safety
+    ///
+    /// - Per-CPU state and the current thread must be initialized, and the call must not be made
+    ///   from interrupt context (including raw interrupt entry/exit outside
     ///   `int_handler_start`/`int_handler_finish`).
-    /// - Thread context allows blocking (the refill slow path may acquire `fill_lock` and call
-    ///   into the PMM).
+    /// - Thread context must allow blocking (the refill/overflow slow paths may acquire
+    ///   `fill_lock` and call into the PMM), with no spinlocks held.
     /// - Either the current thread is in `ThreadState::Running` with blocking allowed and holds no
     ///   thread lock, local scheduler `queue_lock_`, or conflicting Rust reference to the current
     ///   `Thread` or `SchedulerState`, or an outer preemption- or eager-rescheduling-disable count
@@ -438,11 +661,13 @@ impl PageCache {
     ///   cannot flush a pending local preemption via `scheduler::preempt`).
     /// - No live `CpuCacheGuard` for `self` exists on the calling CPU (only relevant within the
     ///   `page_cache` module, as `CpuCacheGuard` is private).
+    /// - **Postcondition:** On `Ok(())`, every element of `out` is initialized with a distinct,
+    ///   valid, exclusively owned, unlinked, non-loaned `VmPagePtr` in `VmPageState::ALLOC`. On
+    ///   `Err`, no page ownership is transferred into `out`.
     pub unsafe fn allocate(
         &self,
-        page_count: NonZeroUsize,
+        out: &mut [MaybeUninit<VmPagePtr>],
         alloc_flags: u32,
-        mut out_pages: Pin<&mut PageList>,
     ) -> Result<(), Status> {
         enum FastAllocOutcome<'a> {
             Done(Result<(), Status>),
@@ -453,35 +678,45 @@ impl PageCache {
             TRACE_ENABLED,
             "kernel:sched",
             "PageCache::Allocate",
-            "page_count" => page_count.get() as u64,
+            "page_count" => out.len() as u64,
             "alloc_flags" => alloc_flags
         );
         debug_assert!(current_memory_allocation_state_is_enabled());
         debug_assert!(!self.per_cpu_caches.is_empty());
+        if out.is_empty() {
+            core::hint::cold_path();
+            return Ok(());
+        }
 
         // Use a single-exit block and by-value `exit(self)` so `CpuCacheGuard` releases preemption
         // without taking `&mut self` (avoiding SafeStack spills and enabling a tail call to the
         // slow path).
         let outcome = {
-            // SAFETY: Initialization, non-interrupt, and drop/exit preemption-reenable
-            // flush-context preconditions are forwarded from `PageCache::allocate`. No other
-            // `CpuCacheGuard` for `self` is live on this CPU (private module type plus caller
-            // clause), and `should_inject_wait` and `allocate_cache_pages` uphold their
+            // SAFETY: Context and exclusivity preconditions are forwarded from
+            // `PageCache::allocate`. `should_inject_wait` and `allocate_cache_pages` uphold their
             // safety-usable invariants (no locking, blocking, yielding, or preemption
-            // re-enablement, so the flush-context clause still holds at `guard.exit()`).
+            // re-enablement).
             let mut guard = unsafe { CpuCacheGuard::enter(self) };
-            let mut state = guard.state_mut();
-            let fields = state.as_mut().project();
-            let outcome = if let Some(rng) = fields.random_should_wait_rng.as_mut()
-                && (alloc_flags & ALLOC_FLAG_CAN_WAIT) != 0
-                && Self::should_inject_wait(rng)
-            {
-                FastAllocOutcome::Done(Err(Status::SHOULD_WAIT))
-            } else if page_count.get() <= *fields.available_pages {
-                Self::allocate_cache_pages(state, page_count, out_pages.as_mut());
-                FastAllocOutcome::Done(Ok(()))
-            } else {
-                FastAllocOutcome::Miss(guard.entry())
+            let entry = guard.entry();
+            let state = guard.state_mut();
+            let outcome = 'fast: {
+                // Use a let-chain without an extra `core::hint::cold_path()` (`should_inject_wait`
+                // is already `#[cold] #[inline(never)]`) so LLVM emits a straight-line test
+                // sequence rather than a boolean phi diamond when `ALLOC_FLAG_CAN_WAIT` is set.
+                if let Some(rng) = state.random_should_wait_rng.as_mut()
+                    && (alloc_flags & ALLOC_FLAG_CAN_WAIT) != 0
+                    && Self::should_inject_wait(rng)
+                {
+                    break 'fast FastAllocOutcome::Done(Err(Status::SHOULD_WAIT));
+                }
+                if out.len() <= state.available_pages {
+                    // SAFETY: Checked `0 < out.len() <= state.available_pages` above.
+                    unsafe { Self::allocate_cache_pages(state, out) };
+                    FastAllocOutcome::Done(Ok(()))
+                } else {
+                    core::hint::cold_path();
+                    FastAllocOutcome::Miss(entry)
+                }
             };
             guard.exit();
             outcome
@@ -491,72 +726,219 @@ impl PageCache {
             FastAllocOutcome::Done(result) => result,
             FastAllocOutcome::Miss(initial_entry) => {
                 core::hint::cold_path();
-                // SAFETY: All preconditions are forwarded from `PageCache::allocate`, `guard` has
-                // already exited via `exit()`, and `initial_entry` is an entry in
-                // `self.per_cpu_caches`.
-                unsafe {
-                    self.allocate_pages_and_fill_cache(
-                        initial_entry,
-                        page_count,
-                        alloc_flags,
-                        out_pages,
-                    )
-                }
+                // SAFETY: Context preconditions are forwarded from `PageCache::allocate`, `guard`
+                // has exited, `initial_entry` is an entry in `self.per_cpu_caches` whose private
+                // `fill_lock` is not held by this thread (never held across external calls or
+                // re-entered inside `page_cache`), and `out` is non-empty (returned early above
+                // otherwise).
+                unsafe { self.allocate_pages_and_fill_cache(initial_entry, out, alloc_flags) }
             }
         }
     }
 
-    /// Frees pages back to the page cache. Excess pages are returned to the PMM.
+    /// Frees a single page back to the calling CPU's cache, returning it directly to the PMM if
+    /// the cache is already at `reserve_pages`.
+    ///
+    /// Taking `page` by value avoids caller SafeStack slice spills and preserves tail calls from
+    /// single-page wrappers (such as `VmCowPages::free_page` and `BufferChain::free`).
     ///
     /// # Safety
     ///
-    /// The caller must ensure:
+    /// - The caller must transfer exclusive ownership of `page` (and must not use it afterwards);
+    ///   it must be a valid allocated, non-loaned PMM page that is not in any page queue or
+    ///   intrusive list.
+    /// - The caller must satisfy the thread-context and exclusivity preconditions of
+    ///   [`Self::allocate`].
+    pub unsafe fn free_page(&self, page: VmPagePtr) {
+        let _trace =
+            crate::ktrace::begin_scope_cond!(TRACE_ENABLED, "kernel:sched", "PageCache::FreePage");
+        debug_assert!(!self.per_cpu_caches.is_empty());
+        // SAFETY: Caller guarantees `page` is a valid, exclusively owned PMM page.
+        debug_assert!(unsafe { !page.as_ref().is_loaned() });
+        // SAFETY: Caller guarantees `page` is exclusively owned and not in any container, so no
+        // concurrent list writer races with inspecting `queue_node`.
+        debug_assert!(unsafe { !(*page.as_ref().queue_node.get()).in_container() });
+
+        let cached = {
+            // SAFETY: Context and exclusivity preconditions are forwarded from
+            // `PageCache::free_page`, and only page-state, slot, and kcounter updates run here.
+            let mut guard = unsafe { CpuCacheGuard::enter(self) };
+            let state = guard.state_mut();
+            let start = state.available_pages;
+            debug_assert!(start <= self.reserve_pages);
+            let cached = if start < self.reserve_pages {
+                // SAFETY: Caller transfers exclusive ownership of a valid allocated PMM page
+                // (which may be in any allocated state such as `ALLOC`, `OBJECT`, `MMU`, or
+                // `IPC`); it is unlinked and non-loaned, so it may be cached in `CACHE`.
+                unsafe { page.as_ref().set_state(VmPageState::CACHE) };
+                // SAFETY: `start < self.reserve_pages == state.slots.len()`.
+                unsafe { state.write_slot(start, page) };
+                state.available_pages = start + 1;
+                count_return_pages(1);
+                true
+            } else {
+                core::hint::cold_path();
+                false
+            };
+            guard.exit();
+            cached
+        };
+
+        if !cached {
+            core::hint::cold_path();
+            count_free_pages(1);
+            // SAFETY: Caller transferred exclusive ownership of a valid allocated, non-loaned,
+            // unlinked PMM page that did not fit in the per-CPU cache.
+            unsafe { pmm::free_page(page) };
+        }
+    }
+
+    /// Frees every page in `pages` back to the calling CPU's cache, returning any pages that do
+    /// not fit within `reserve_pages` directly to the PMM. Returns immediately if `pages` is empty.
     ///
-    /// - Per-CPU state and the current thread are initialized, and the call is not made from
-    ///   interrupt context (including raw interrupt entry/exit outside
-    ///   `int_handler_start`/`int_handler_finish`).
-    /// - Thread context allows blocking (excess pages are returned to the PMM).
-    /// - Either the current thread is in `ThreadState::Running` with blocking allowed and holds no
-    ///   thread lock, local scheduler `queue_lock_`, or conflicting Rust reference to the current
-    ///   `Thread` or `SchedulerState`, or an outer preemption- or eager-rescheduling-disable count
-    ///   remains non-zero for the duration of the call (so releasing the internal preemption guard
-    ///   cannot flush a pending local preemption via `scheduler::preempt`).
-    /// - No live `CpuCacheGuard` for `self` exists on the calling CPU (only relevant within the
-    ///   `page_cache` module, as `CpuCacheGuard` is private).
-    pub unsafe fn free(&self, pages: Pin<&mut PageList>) {
-        let mut page_list = pages.list_mut();
+    /// # Safety
+    ///
+    /// - The caller must transfer exclusive ownership of every page in `pages` (and must not use
+    ///   them afterwards); each must be a distinct, valid allocated, non-loaned PMM page that is
+    ///   not in any page queue or intrusive list.
+    /// - The caller must satisfy the thread-context and exclusivity preconditions of
+    ///   [`Self::allocate`].
+    pub unsafe fn free_pages(&self, pages: &[VmPagePtr]) {
+        let _trace = crate::ktrace::begin_scope_cond!(
+            TRACE_ENABLED,
+            "kernel:sched",
+            "PageCache::FreePages",
+            "page_count" => pages.len() as u64
+        );
+        debug_assert!(!self.per_cpu_caches.is_empty());
+        if pages.is_empty() {
+            core::hint::cold_path();
+            return;
+        }
+        for page in pages {
+            // SAFETY: Caller guarantees `page` is a valid, exclusively owned PMM page.
+            debug_assert!(unsafe { !page.as_ref().is_loaned() });
+            // SAFETY: Caller guarantees `page` is exclusively owned and not in any container, so
+            // no concurrent list writer races with inspecting `queue_node`.
+            debug_assert!(unsafe { !(*page.as_ref().queue_node.get()).in_container() });
+        }
+
+        let cached = {
+            // SAFETY: Context and exclusivity preconditions are forwarded from
+            // `PageCache::free_pages`, and only page-state, slot, and kcounter updates run here.
+            let mut guard = unsafe { CpuCacheGuard::enter(self) };
+            let state = guard.state_mut();
+            let start = state.available_pages;
+            debug_assert!(start <= self.reserve_pages);
+            let headroom = self.reserve_pages - start;
+            let count = if headroom > 0 {
+                let count = pages.len().min(headroom);
+                // Pages may arrive in any allocated state, typically homogeneous or grouped in a
+                // few runs (e.g., `IPC` then `ALLOC` from `BufferChain::free`). `batch_set_state`
+                // uses a register-only run batcher so `free_pages` stays 0B SafeStack and can
+                // tail-call `free_excess_pages`.
+                let mut batch = VmPage::batch_set_state(VmPageState::CACHE);
+                // SAFETY: `0 < count <= headroom`, so
+                // `start + count <= self.reserve_pages == state.slots.len()` without overflow.
+                let vacant = unsafe { state.slots_slice_mut(start, count) };
+                for (slot, &page) in vacant.iter_mut().zip(pages) {
+                    // SAFETY: Caller transfers exclusive ownership of a valid allocated PMM page
+                    // (which may be in any allocated state such as `ALLOC`, `OBJECT`, `MMU`, or
+                    // `IPC`); it is unlinked and non-loaned, so it may be cached in `CACHE`.
+                    unsafe { batch.set_state(page.as_ref()) };
+                    slot.write(page);
+                }
+                // Flush while preemption is still disabled so the counts land on this CPU.
+                batch.finish();
+                state.available_pages = start + count;
+                count_return_pages(count);
+                count
+            } else {
+                core::hint::cold_path();
+                0
+            };
+            guard.exit();
+            count
+        };
+
+        let excess = &pages[cached..];
+        if !excess.is_empty() {
+            core::hint::cold_path();
+            count_free_pages(excess.len());
+            // SAFETY: Caller transferred exclusive ownership of these distinct, valid allocated,
+            // non-loaned, unlinked PMM pages, which did not fit in the per-CPU cache.
+            unsafe { Self::free_excess_pages(excess) };
+        }
+    }
+
+    /// Returns `pages` directly to the PMM in a single batch.
+    ///
+    /// # Safety
+    ///
+    /// The caller must transfer exclusive ownership of every page in `pages`; each must be a
+    /// distinct, valid allocated, non-loaned PMM page that is not in any page queue or list.
+    #[cold]
+    #[inline(never)]
+    unsafe fn free_excess_pages(pages: &[VmPagePtr]) {
+        stack_pin_init!(let list = VmPageDoublyLinkedList::new());
+        for page in pages {
+            // SAFETY: Caller guarantees each distinct `page` is not in any list.
+            unsafe { list.as_mut().push_back_raw(page.as_non_null()) };
+        }
+        // SAFETY: `list` holds exclusively owned, valid allocated, non-loaned PMM pages.
+        unsafe { pmm::free_list(list) };
+    }
+
+    /// Frees every page in `pages` back to the calling CPU's cache, returning excess pages to the
+    /// PMM and leaving `pages` empty.
+    ///
+    /// # Safety
+    ///
+    /// - The caller must transfer exclusive ownership of every page in `pages`, and each must be a
+    ///   valid allocated, non-loaned PMM page that is not in any page queue.
+    /// - The caller must satisfy the thread-context and exclusivity preconditions of
+    ///   [`Self::allocate`].
+    /// - **Postcondition:** `pages` is empty upon return.
+    pub unsafe fn free(&self, mut pages: Pin<&mut VmPageDoublyLinkedList>) {
         let _trace =
             crate::ktrace::begin_scope_cond!(TRACE_ENABLED, "kernel:sched", "PageCache::Free");
         debug_assert!(!self.per_cpu_caches.is_empty());
 
-        if !page_list.is_empty() {
-            {
-                // Exit `guard` before excess pages in `page_list` are freed to the PMM so
-                // preemption is re-enabled and no guard is held across the blocking PMM call.
-                // SAFETY: Initialization, non-interrupt, and drop/exit preemption-reenable
-                // flush-context preconditions are forwarded from `PageCache::free`. No other
-                // `CpuCacheGuard` for `self` is live on this CPU (private module type plus caller
-                // clause), and `free_entry` upholds its safety-usable invariant (no locking,
-                // blocking, yielding, or preemption re-enablement, so the flush-context clause
-                // still holds at `guard.exit()`).
-                let mut guard = unsafe { CpuCacheGuard::enter(self) };
-                // SAFETY: `pages: Pin<&mut PageList>` owns valid, exclusively owned, non-loaned
-                // allocated PMM pages that are not in any page queue.
-                unsafe { self.free_entry(guard.state_mut(), page_list.as_mut()) };
-                guard.exit();
+        if pages.is_empty() {
+            core::hint::cold_path();
+            return;
+        }
+        let has_excess = {
+            // SAFETY: Context and exclusivity preconditions are forwarded from
+            // `PageCache::free`, and `free_entry` upholds its safety-usable invariant (no
+            // locking, blocking, yielding, or preemption re-enablement).
+            let mut guard = unsafe { CpuCacheGuard::enter(self) };
+            // SAFETY: `guard.state_mut()` belongs to `self.per_cpu_caches`, and caller
+            // transfers exclusive ownership of valid, non-loaned allocated PMM pages that are
+            // not in any page queue.
+            let has_excess = unsafe { self.free_entry(guard.state_mut(), pages.as_mut()) };
+            guard.exit();
+            has_excess
+        };
+        if has_excess {
+            core::hint::cold_path();
+            // Count excess outside `CpuCacheGuard` so preemption disable stays bounded by
+            // `O(reserve_pages)`. `count_free_pages` is a best-effort per-CPU counter.
+            let mut free_count = 0;
+            for page in pages.iter() {
+                debug_assert!(!page.is_loaned());
+                free_count += 1;
             }
-            if !page_list.is_empty() {
-                core::hint::cold_path();
-                // SAFETY: Remaining pages in `page_list` are valid, exclusively owned allocated
-                // PMM pages that did not fit in the per-CPU cache.
-                unsafe { pmm::free_list(page_list) };
-            }
+            count_free_pages(free_count);
+            // SAFETY: Remaining pages in `pages` are valid, exclusively owned, non-loaned
+            // allocated PMM pages that did not fit in the per-CPU cache.
+            unsafe { pmm::free_list(pages) };
         }
     }
 
     /// Returns `true` for 10% of waitable allocations when debug random-wait injection is enabled.
     ///
-    /// Outlined to keep the PRNG step and rejection loop off the `PageCache::allocate` fast path.
+    /// Outlined to keep the PRNG step and rejection loop off the fast allocation paths.
     ///
     /// # Safety-usable invariant
     ///
@@ -568,167 +950,153 @@ impl PageCache {
         rng.random_ratio(1, 10)
     }
 
-    /// Allocates the given number of pages from the given CPU cache state.
+    /// Pops the top `out.len()` cached pages from `state` into `out` and transitions their state
+    /// from `CACHE` to `ALLOC` with a single batched `vm_page_counts` update.
+    ///
+    /// # Safety
+    ///
+    /// - `0 < out.len() <= state.available_pages`.
+    /// - **Postcondition:** Every element of `out` is initialized with a distinct, valid,
+    ///   exclusively owned, unlinked, non-loaned `VmPagePtr` in `VmPageState::ALLOC`.
     ///
     /// # Safety-usable invariant
     ///
-    /// Manipulates only `state`, `out_pages`, `VmPage::set_state`, and per-CPU kcounters; never
-    /// acquires a lock, blocks, yields, re-enables preemption, drops a non-empty `PageList`, or
+    /// Manipulates only `state`, `out`, `VmPage::state_priv`, per-CPU `vm_page_counts`, and
+    /// per-CPU kcounters; never acquires a lock, blocks, yields, re-enables preemption, or
     /// re-enters `PageCache`.
     #[inline(always)]
-    fn allocate_cache_pages(
-        state: Pin<&mut CpuCacheState>,
-        requested_pages: NonZeroUsize,
-        out_pages: Pin<&mut PageList>,
-    ) {
-        let requested = requested_pages.get();
-        let fields = state.project();
-        debug_assert!(requested <= *fields.available_pages);
+    unsafe fn allocate_cache_pages(state: &mut CpuCacheState, out: &mut [MaybeUninit<VmPagePtr>]) {
+        let requested = out.len();
+        let available = state.available_pages;
+        debug_assert!(requested > 0);
+        debug_assert!(requested <= available);
 
-        *fields.available_pages -= requested;
-        let mut out_list = out_pages.list_mut();
-        let mut free_list = fields.free_list.list_mut();
-        for _ in 0..requested {
-            let page = free_list.as_mut().pop_back().expect("free_list underflow");
-            // SAFETY:
-            // - `page.as_ref()`: `page` was just popped from `fields.free_list`, so it is
-            //   non-null, aligned, initialized, dereferenceable, and exclusively owned.
-            // - `set_state(ALLOC)`: transitions our exclusively owned `CACHE` page to `ALLOC`.
-            // - `push_front_raw(page)`: `page` is valid, unlinked from `free_list`, and outlives
-            //   its membership in `out_list`.
-            unsafe {
-                page.as_ref().set_state(VmPageState(vm_page_state::ALLOC));
-                out_list.as_mut().push_front_raw(page);
-            }
+        let new_available = available - requested;
+        state.available_pages = new_available;
+        let mut batch = VmPage::batch_set_state(VmPageState::ALLOC);
+        // SAFETY: `requested > 0` and `new_available + requested == available <=
+        // PageCache::reserve_pages == state.slots.len()`.
+        let src = unsafe { state.slots_slice_mut(new_available, requested) };
+        for (slot, dst) in src.iter().zip(out.iter_mut()) {
+            // SAFETY: `slot` lies in `new_available..available`, so it holds an initialized
+            // `CACHE`-state `VmPagePtr`, and storing `new_available` above transfers unique
+            // ownership out of the cache so it is read once. Copying `*slot` avoids
+            // `assume_init_read()`'s per-iteration debug alignment check.
+            let page = unsafe { (*slot).assume_init() };
+            // SAFETY: `page` came from a valid initialized cache slot.
+            let page_ref = unsafe { page.as_ref() };
+            debug_assert!(page_ref.state() == VmPageState::CACHE);
+            // SAFETY: `page_ref` is exclusively owned (no concurrent writer).
+            unsafe { batch.set_state(page_ref) };
+            dst.write(page);
         }
 
+        batch.finish();
         count_hit_pages(requested);
     }
 
-    /// Returns the given list of pages to the given CPU cache state, leaving excess
-    /// pages in `page_list` to be returned to the PMM by the caller.
+    /// Moves pages from `page_list` into `state.slots` up to `self.reserve_pages`, leaving any
+    /// excess in `page_list` and returning whether `page_list` remains non-empty.
     ///
     /// # Safety
     ///
-    /// Every page in `page_list` must be a valid, exclusively owned, non-loaned allocated PMM
-    /// page that is not in any page queue.
+    /// - `state` must belong to an entry in `self.per_cpu_caches`.
+    /// - Caller must transfer exclusive ownership of every page in `page_list`; each must be a
+    ///   valid allocated, non-loaned PMM page that is not in any page queue.
     ///
     /// # Safety-usable invariant
     ///
-    /// Manipulates only `state`, `page_list`, `VmPage::set_state`, and per-CPU kcounters; never
-    /// acquires a lock, blocks, yields, re-enables preemption, drops a non-empty `PageList`, or
+    /// Manipulates only `state`, `page_list`, `VmPage::state_priv`, per-CPU `vm_page_counts`, and
+    /// per-CPU kcounters; never acquires a lock, blocks, yields, re-enables preemption, or
     /// re-enters `PageCache`.
     unsafe fn free_entry(
         &self,
-        state: Pin<&mut CpuCacheState>,
-        page_list: Pin<&mut VmPageDoublyLinkedList>,
-    ) {
-        let fields = state.project();
-        let initial_available = *fields.available_pages;
-        let mut available = initial_available;
-        let mut insert_cursor = fields.free_list.list_mut().cursor_front_mut();
-
-        // Insert directly before the original head of `free_list` (preserving order without a
-        // stack-pinned staging list or SafeStack slot). Excess pages remain in `page_list` for
-        // the caller to free outside `CpuCacheGuard`.
-        let mut cursor = page_list.cursor_front_mut();
-        while let Some(page) = cursor.get() {
-            if available >= self.reserve_pages {
-                core::hint::cold_path();
-                // Once `reserve_pages` is reached, `available` never decreases; count all
-                // remaining overflow pages without re-checking the cap on each iteration.
-                debug_assert!(!page.is_loaned());
-                let mut free_count = 1;
-                cursor.move_next();
-                while let Some(excess) = cursor.get() {
-                    debug_assert!(!excess.is_loaned());
-                    free_count += 1;
-                    cursor.move_next();
-                }
-                count_free_pages(free_count);
-                break;
+        state: &mut CpuCacheState,
+        mut page_list: Pin<&mut VmPageDoublyLinkedList>,
+    ) -> bool {
+        let start = state.available_pages;
+        debug_assert!(start <= self.reserve_pages);
+        let headroom = self.reserve_pages - start;
+        if headroom > 0 {
+            let mut return_count = 0;
+            let mut batch = VmPage::batch_set_state(VmPageState::CACHE);
+            // SAFETY: `headroom > 0` and `start + headroom == self.reserve_pages ==
+            // state.slots.len()`.
+            let vacant = unsafe { state.slots_slice_mut(start, headroom) };
+            for slot in vacant {
+                let Some(page) = page_list.as_mut().pop_front() else {
+                    break;
+                };
+                // SAFETY: `page` was just unlinked from `page_list` and caller transfers exclusive
+                // ownership of valid, non-loaned allocated PMM pages.
+                let page_ref = unsafe { page.as_ref() };
+                debug_assert!(!page_ref.is_loaned());
+                // SAFETY: Caller transfers exclusive ownership of a valid allocated PMM page;
+                // transitions its state to `VmPageState::CACHE` while owned between lists.
+                unsafe { batch.set_state(page_ref) };
+                slot.write(VmPagePtr::new(page));
+                return_count += 1;
             }
-            debug_assert!(!page.is_loaned());
-            // SAFETY: Caller guarantees `page` is an exclusively owned allocated PMM page;
-            // transitions its state to `CACHE` while owned between lists.
-            unsafe { page.set_state(VmPageState(vm_page_state::CACHE)) };
-            let erased = cursor.erase().expect("cursor had current element");
-            // SAFETY: `erased` was just removed from `page_list`, so it is a valid, unlinked
-            // `VmPage` node whose ownership transfers into `fields.free_list`.
-            unsafe { insert_cursor.insert_before_raw(erased) };
-            available += 1;
+            batch.finish();
+            if return_count > 0 {
+                state.available_pages = start + return_count;
+                count_return_pages(return_count);
+            }
+        } else {
+            core::hint::cold_path();
         }
 
-        debug_assert!(available <= self.reserve_pages);
-        let return_count = available - initial_available;
-        if return_count > 0 {
-            *fields.available_pages = available;
-            count_return_pages(return_count);
-        }
+        !page_list.is_empty()
     }
 
-    /// Moves the caller's requested pages (every page in `alloc_list` beyond `refill_pages`) into
-    /// `out_pages`, refills `state` with up to `refill_pages` without exceeding
-    /// `self.reserve_pages`, and moves any surplus refill pages into `excess_list` for the caller
-    /// to free outside `CpuCacheGuard` and `fill_lock`.
+    /// Moves freshly allocated `ALLOC`-state pages from `alloc_list` into `state.slots` up to
+    /// `self.reserve_pages`, batching their `ALLOC -> CACHE` counter update and returning the
+    /// number of cached pages.
     ///
     /// # Safety
     ///
-    /// Every page in `alloc_list` must be a valid, exclusively owned, non-loaned `ALLOC`-state
-    /// PMM page that is not in any page queue, and `alloc_list` must contain strictly more than
-    /// `refill_pages` pages (i.e., `requested_pages + refill_pages` with `requested_pages >= 1`).
+    /// - `state` must belong to an entry in `self.per_cpu_caches`.
+    /// - Caller must transfer exclusive ownership of every page in `alloc_list`; each must be a
+    ///   valid, non-loaned `ALLOC`-state PMM page that is not in any page queue.
     ///
     /// # Safety-usable invariant
     ///
-    /// Manipulates only `state`, the provided lists, `VmPage::set_state`, and per-CPU kcounters;
-    /// never acquires a lock, blocks, yields, re-enables preemption, drops a non-empty
-    /// `PageList`, or re-enters `PageCache`.
-    unsafe fn complete_allocation(
+    /// Manipulates only `state`, `alloc_list`, `VmPage::state_priv`, and per-CPU `vm_page_counts`;
+    /// never acquires a lock, blocks, yields, re-enables preemption, or re-enters `PageCache`.
+    #[inline]
+    unsafe fn cache_alloc_pages(
         &self,
-        state: Pin<&mut CpuCacheState>,
-        refill_pages: usize,
+        state: &mut CpuCacheState,
         mut alloc_list: Pin<&mut VmPageDoublyLinkedList>,
-        mut excess_list: Pin<&mut VmPageDoublyLinkedList>,
-        out_pages: Pin<&mut PageList>,
-    ) {
-        let fields = state.project();
-        let available = *fields.available_pages;
-        debug_assert!(available <= self.reserve_pages);
-        let pages_to_cache = refill_pages.min(self.reserve_pages.saturating_sub(available));
-        let excess_count = refill_pages - pages_to_cache;
-        if excess_count > 0 {
-            core::hint::cold_path();
-            for _ in 0..excess_count {
-                let page = alloc_list.as_mut().pop_back().expect("excess_count > alloc_list len");
-                // SAFETY: `page` was just unlinked from `alloc_list`, so it is a valid, unlinked
-                // `VmPage` node whose `ALLOC`-state ownership transfers into `excess_list`.
-                unsafe { excess_list.as_mut().push_back_raw(page) };
+    ) -> usize {
+        let start = state.available_pages;
+        debug_assert!(start <= self.reserve_pages);
+        let headroom = self.reserve_pages - start;
+        let mut added = 0;
+        if headroom > 0 {
+            let mut batch = VmPage::batch_set_state(VmPageState::CACHE);
+            // SAFETY: `headroom > 0` and `start + headroom == self.reserve_pages ==
+            // state.slots.len()`.
+            let vacant = unsafe { state.slots_slice_mut(start, headroom) };
+            for slot in vacant {
+                let Some(page) = alloc_list.as_mut().pop_front() else {
+                    break;
+                };
+                // SAFETY: `page` was just unlinked from `alloc_list` and caller transfers
+                // exclusive ownership of valid, non-loaned `ALLOC`-state PMM pages.
+                let page_ref = unsafe { page.as_ref() };
+                debug_assert!(page_ref.state() == VmPageState::ALLOC);
+                // SAFETY: `page_ref` is serialized by exclusive ownership.
+                unsafe { batch.set_state(page_ref) };
+                slot.write(VmPagePtr::new(page));
+                added += 1;
+            }
+            batch.finish();
+            if added > 0 {
+                state.available_pages = start + added;
             }
         }
-
-        let out_list = out_pages.list_mut();
-        if pages_to_cache > 0 {
-            let mut cursor = alloc_list.as_mut().cursor_front_mut();
-            for i in 0..pages_to_cache {
-                let page = cursor.get().expect("pages_to_cache > alloc_list len");
-                // SAFETY: Caller guarantees `page` is an exclusively owned `ALLOC`-state PMM page
-                // not in any queue; transitions it to `CACHE` before splicing into `free_list`.
-                unsafe { page.set_state(VmPageState(vm_page_state::CACHE)) };
-                if i + 1 < pages_to_cache {
-                    cursor.move_next();
-                }
-            }
-
-            // Separate the return list from the refill list and add the latter to the free list.
-            let mut out_cursor = out_list.cursor_back_mut();
-            cursor.split_after(&mut out_cursor);
-            let free_list = fields.free_list.list_mut();
-            free_list.cursor_front_mut().splice(alloc_list);
-            *fields.available_pages = available + pages_to_cache;
-            count_refill_pages(pages_to_cache);
-        } else {
-            out_list.splice(alloc_list);
-        }
+        added
     }
 
     #[cold]
@@ -754,25 +1122,30 @@ impl PageCache {
 
     /// # Safety
     ///
-    /// The caller must satisfy [`PageCache::allocate`]'s full `# Safety` contract (initialized
-    /// per-CPU/thread state, non-interrupt blockable thread context, preemption-reenable
-    /// flush-context clause, and no live `CpuCacheGuard` for `self` on the calling CPU).
+    /// - The caller must satisfy [`Self::allocate`]'s context and exclusivity preconditions
+    ///   (with no `CpuCacheGuard` for `self` live on the calling CPU).
+    /// - `initial_entry` must refer to an entry in `self.per_cpu_caches`, and the calling thread
+    ///   must not already hold `initial_entry.fill_lock`.
+    /// - `out` must be non-empty (`!out.is_empty()`).
+    /// - **Postcondition:** On `Ok(())`, every element of `out` is initialized with a distinct,
+    ///   valid, exclusively owned, unlinked, non-loaned `VmPagePtr` in `VmPageState::ALLOC`. On
+    ///   `Err`, no page ownership is transferred into `out`.
     #[cold]
     #[inline(never)]
     unsafe fn allocate_pages_and_fill_cache(
         &self,
         initial_entry: &CpuCache,
-        requested_pages: NonZeroUsize,
+        out: &mut [MaybeUninit<VmPagePtr>],
         alloc_flags: u32,
-        mut out_pages: Pin<&mut PageList>,
     ) -> Result<(), Status> {
         enum PreFillOutcome {
             Satisfied,
             Overflow,
-            NeedAlloc { refill_pages: usize, total_pages: NonZeroUsize },
+            NeedAlloc(NonZeroUsize),
         }
 
-        let requested = requested_pages.get();
+        let requested = out.len();
+        debug_assert!(requested > 0);
         let _trace = crate::ktrace::begin_scope_cond!(
             TRACE_ENABLED,
             "kernel:sched",
@@ -781,11 +1154,9 @@ impl PageCache {
             "alloc_flags" => alloc_flags
         );
 
-        // Keep temporary `PageList`s outside the `fill_lock` block so surplus or trimmed pages are
-        // structurally guaranteed to be freed to the PMM after both `CpuCacheGuard` and
-        // `fill_lock` have exited scope.
+        // Keep `page_list` outside the `fill_lock` block so any surplus PMM pages are structurally
+        // guaranteed to be freed after both `CpuCacheGuard` and `fill_lock` have exited scope.
         stack_pin_init!(let page_list = PageList::new());
-        stack_pin_init!(let excess_list = PageList::new());
 
         {
             // Cap the number of threads concurrently refilling from the PMM to the number of CPUs
@@ -796,40 +1167,40 @@ impl PageCache {
             // not `fill_lock`.
             ksync::lock!(initial_entry.lock_fill_lock());
 
-            // Single-exit block: re-check whichever CPU's cache we are now running on after
-            // acquiring `fill_lock`, then exit `guard` by value before returning or calling into
-            // the PMM (avoiding a SafeStack spill and out-of-line `drop_glue` call on `Overflow`).
+            // Re-check whichever CPU's cache we are now running on after acquiring `fill_lock`,
+            // then drop `guard` before returning or calling into the PMM.
             let pre_fill = {
-                // SAFETY: Initialization, non-interrupt, and drop/exit preemption-reenable
-                // flush-context preconditions are forwarded from the caller (`fill_lock` is a
-                // `KMutex`, not a thread lock or local scheduler `queue_lock_`, and borrows
-                // neither `Thread` nor `SchedulerState`). No other `CpuCacheGuard` for `self` is
-                // live on this CPU, and `allocate_cache_pages` upholds its safety-usable invariant
-                // (so the flush-context clause still holds at `guard.exit()`).
+                // SAFETY: Context preconditions are forwarded from the caller (`initial_entry`'s
+                // `fill_lock` is a blocking `KMutex`, not a spinlock, thread lock, or local
+                // scheduler `queue_lock_`, and borrows neither `Thread` nor `SchedulerState`), no
+                // other `CpuCacheGuard` for `self` is live on this CPU, and `allocate_cache_pages`
+                // upholds its safety-usable invariant.
                 let mut guard = unsafe { CpuCacheGuard::enter(self) };
                 let state = guard.state_mut();
                 let available = state.available_pages;
-                let pre_fill = if requested <= available {
-                    Self::allocate_cache_pages(state, requested_pages, out_pages.as_mut());
+                let outcome = if requested <= available {
+                    // SAFETY: Caller guarantees `requested > 0`, and `requested <= available`.
+                    unsafe { Self::allocate_cache_pages(state, out) };
                     PreFillOutcome::Satisfied
                 } else {
+                    let requested_nz = NonZeroUsize::new(requested).expect("requested > available");
                     let refill_pages = self.reserve_pages.saturating_sub(available);
-                    match requested_pages.checked_add(refill_pages) {
+                    match requested_nz.checked_add(refill_pages) {
                         Some(total_pages) => {
                             count_miss_pages(requested);
-                            PreFillOutcome::NeedAlloc { refill_pages, total_pages }
+                            PreFillOutcome::NeedAlloc(total_pages)
                         }
                         None => PreFillOutcome::Overflow,
                     }
                 };
                 guard.exit();
-                pre_fill
+                outcome
             };
 
             match pre_fill {
                 PreFillOutcome::Satisfied => Ok(()),
                 PreFillOutcome::Overflow => Err(Status::NO_MEMORY),
-                PreFillOutcome::NeedAlloc { refill_pages, total_pages } => {
+                PreFillOutcome::NeedAlloc(total_pages) => {
                     let mut alloc_list = page_list.list_mut();
                     let mut status =
                         pmm::alloc_pages(total_pages.get(), alloc_flags, alloc_list.as_mut());
@@ -843,95 +1214,93 @@ impl PageCache {
                         );
                     }
 
-                    // Single-exit block: re-disable preemption while still holding
-                    // `initial_entry`'s `fill_lock`, and re-check the current CPU's occupancy in
-                    // case we migrated CPUs (or raced with concurrent frees/allocations) during
-                    // the PMM call.
-                    // SAFETY: Initialization, non-interrupt, and drop/exit preemption-reenable
-                    // flush-context preconditions are forwarded from the caller (`fill_lock` is a
-                    // `KMutex`, not a thread lock or local scheduler `queue_lock_`, and borrows
-                    // neither `Thread` nor `SchedulerState`). No other `CpuCacheGuard` for `self`
-                    // is live on this CPU, and only non-blocking list/page-state/kcounter
-                    // operations plus `allocate_cache_pages` and `complete_allocation` (both
-                    // carrying safety-usable invariants) run before `guard.exit()`.
-                    let mut guard = unsafe { CpuCacheGuard::enter(self) };
-                    let mut state = guard.state_mut();
+                    let partial_err = match status {
+                        Ok(()) => None,
+                        Err(err) => {
+                            // Count thread-local `alloc_list` before re-disabling preemption; if
+                            // the partial allocation already satisfies `requested`, fall through
+                            // to the pre-guard drain arm below so preemption disable stays bounded
+                            // by `O(reserve_pages)` (and is skipped if no refill pages remain).
+                            let alloc_len = alloc_list.iter().count();
+                            if alloc_len >= requested { None } else { Some((err, alloc_len)) }
+                        }
+                    };
 
-                    let outcome = if let Err(err) = status {
-                        // Even if allocating all the pages failed, we may have received a few.
-                        // Combine them with the current CPU's cache to see if we can satisfy the
-                        // request, then move any excess above `reserve_pages` back into
-                        // `alloc_list` so it is freed once `guard` and `fill_lock` exit.
-                        let (before, available) = {
-                            let fields = state.as_mut().project();
-                            let before = *fields.available_pages;
-                            debug_assert!(before <= self.reserve_pages);
-                            let mut count = before;
-                            let mut free_list = fields.free_list.list_mut();
-                            while let Some(page) = alloc_list.as_mut().pop_front() {
-                                // SAFETY:
-                                // - `page.as_ref()`: freshly allocated by the PMM into
-                                //   `alloc_list` and just popped, so non-null, aligned,
-                                //   initialized, dereferenceable, and exclusively owned.
-                                // - `set_state(CACHE)`: transitions our `ALLOC` page to `CACHE`.
-                                // - `push_back_raw(page)`: valid unlinked node moved into
-                                //   `free_list`.
-                                unsafe {
-                                    page.as_ref().set_state(VmPageState(vm_page_state::CACHE));
-                                    free_list.as_mut().push_back_raw(page);
-                                }
-                                count += 1;
+                    if let Some((err, alloc_len)) = partial_err {
+                        // Even if allocating all pages failed, combining the partial `alloc_list`
+                        // (`alloc_len < requested`) with `state.slots` may still satisfy `out`.
+                        // Drain `alloc_list` directly into `out` first (avoiding `CACHE`
+                        // round-trips), top up from `state.slots`, and cache any leftover
+                        // `alloc_list` pages up to `self.reserve_pages`; surplus pages stay in
+                        // `page_list` to be freed after `guard` and `fill_lock` drop.
+                        // SAFETY: Context and exclusivity preconditions are forwarded from the
+                        // caller (`initial_entry.fill_lock` is a blocking `KMutex`, not a
+                        // spinlock, thread lock, or local scheduler `queue_lock_`, and borrows
+                        // neither `Thread` nor `SchedulerState`); `allocate_cache_pages` and
+                        // `cache_alloc_pages` both uphold their safety-usable invariants.
+                        let mut guard = unsafe { CpuCacheGuard::enter(self) };
+                        let state = guard.state_mut();
+                        let before = state.available_pages;
+                        debug_assert!(before <= self.reserve_pages);
+                        let result = if before.saturating_add(alloc_len) >= requested {
+                            let mut filled = 0;
+                            while filled < requested
+                                && let Some(page) = alloc_list.as_mut().pop_front()
+                            {
+                                out[filled].write(VmPagePtr::new(page));
+                                filled += 1;
                             }
-                            *fields.available_pages = count;
-                            (before, count)
-                        };
-                        let result = if requested <= available {
-                            Self::allocate_cache_pages(state.as_mut(), requested_pages, out_pages);
+                            if filled < requested {
+                                // `alloc_list` yielded `filled == alloc_len < requested` pages, so
+                                // `0 < requested - filled <= before == state.available_pages`.
+                                // SAFETY: `0 < out[filled..].len() <= state.available_pages`.
+                                unsafe { Self::allocate_cache_pages(state, &mut out[filled..]) };
+                            }
                             Ok(())
                         } else {
                             Err(err)
                         };
-                        let fields = state.project();
-                        let mut after = *fields.available_pages;
-                        let mut free_list = fields.free_list.list_mut();
-                        while after > self.reserve_pages {
-                            let page = free_list.as_mut().pop_back().expect("free_list underflow");
-                            // SAFETY:
-                            // - `page.as_ref()`: just popped from `fields.free_list`, so non-null,
-                            //   aligned, initialized, dereferenceable, and exclusively owned.
-                            // - `set_state(ALLOC)`: restores `ALLOC` state before returning `page`
-                            //   to the PMM via `page_list`.
-                            // - `push_back_raw(page)`: valid unlinked node moved into
-                            //   `alloc_list`.
-                            unsafe {
-                                page.as_ref().set_state(VmPageState(vm_page_state::ALLOC));
-                                alloc_list.as_mut().push_back_raw(page);
-                            }
-                            after -= 1;
+                        // SAFETY: `state` belongs to `self.per_cpu_caches`, and every remaining
+                        // page in `alloc_list` is an exclusively owned, non-loaned `ALLOC`-state
+                        // PMM page not in any queue.
+                        let added = unsafe { self.cache_alloc_pages(state, alloc_list) };
+                        if added > 0 {
+                            count_refill_pages(added);
                         }
-                        *fields.available_pages = after;
-                        count_refill_pages(after.saturating_sub(before));
+                        guard.exit();
                         result
                     } else {
-                        // SAFETY: `alloc_list` started empty (`PageList::new()`), `checked_add`
-                        // computed `total_pages == requested_pages.get() + refill_pages` without
-                        // overflow with `requested_pages: NonZeroUsize` (`>= 1`), and `status` is
-                        // `Ok(())`, so `pmm::alloc_pages` (or `alloc_pages_one_by_one`) populated
-                        // `alloc_list` with strictly more than `refill_pages` valid, exclusively
-                        // owned, non-loaned `ALLOC`-state PMM pages not in any queue.
-                        unsafe {
-                            self.complete_allocation(
-                                state,
-                                refill_pages,
-                                alloc_list,
-                                excess_list.list_mut(),
-                                out_pages,
-                            );
+                        // Drain the caller's pages out of thread-local `alloc_list` before
+                        // re-disabling preemption so the `CpuCacheGuard` critical section stays
+                        // bounded by `O(reserve_pages)` (and is skipped when no refill pages
+                        // remain, such as `reserve_pages == 0`).
+                        for dst in out.iter_mut() {
+                            let page =
+                                alloc_list.as_mut().pop_front().expect("out.len() > alloc_list");
+                            dst.write(VmPagePtr::new(page));
+                        }
+                        if !alloc_list.is_empty() {
+                            // Re-disable preemption while still holding `initial_entry`'s
+                            // `fill_lock` and cap cached refill pages to the current CPU's
+                            // remaining headroom in case we migrated during the PMM call.
+                            // SAFETY: Context and exclusivity preconditions are forwarded from the
+                            // caller (`initial_entry.fill_lock` is a blocking `KMutex`, not a
+                            // spinlock, thread lock, or local scheduler `queue_lock_`, and borrows
+                            // neither `Thread` nor `SchedulerState`), and `cache_alloc_pages`
+                            // upholds its safety-usable invariant.
+                            let mut guard = unsafe { CpuCacheGuard::enter(self) };
+                            // SAFETY: `guard.state_mut()` belongs to `self.per_cpu_caches`, and
+                            // remaining pages in `alloc_list` are distinct, exclusively owned,
+                            // non-loaned `ALLOC`-state PMM pages not in any queue.
+                            let added =
+                                unsafe { self.cache_alloc_pages(guard.state_mut(), alloc_list) };
+                            if added > 0 {
+                                count_refill_pages(added);
+                            }
+                            guard.exit();
                         }
                         Ok(())
-                    };
-                    guard.exit();
-                    outcome
+                    }
                 }
             }
         }
@@ -947,20 +1316,139 @@ mod tests {
     use crate::kernel::thread::{AutoPreemptDisabler, ThreadPtr, create as create_thread};
     use crate::kernel::types::cpu_num_to_mask;
     use crate::platform_rs::timer::InstantMono;
+    use crate::vm::page::VmPagePtr;
     use crate::vm::page_state::VmPageState;
-    use crate::vm::page_state::bindings::vm_page_state;
     use crate::vm::pmm::{self, ALLOC_FLAG_CAN_WAIT};
     use core::cell::RefCell;
     use core::ffi::{c_int, c_void};
-    use core::num::NonZeroUsize;
+    use core::mem::MaybeUninit;
     use pin_init::stack_pin_init;
     use unittest::{
-        assert_ok, expect_eq, expect_false, expect_le, expect_ok, expect_true, unwrap_ok,
+        assert_ok, expect_eq, expect_err, expect_le, expect_ok, expect_true, unwrap_ok,
     };
     use zx_status::Status;
 
-    const fn non_zero_pages(count: usize) -> NonZeroUsize {
-        NonZeroUsize::new(count).expect("page count must be non-zero")
+    /// Stack-backed slice owner that returns any unconsumed allocated pages to the PMM on drop so
+    /// early test assertion failures cannot leak physical pages.
+    struct OwnedPages<const N: usize> {
+        // Safety invariant: `slots[0..len]` hold initialized, distinct, valid, unlinked,
+        // exclusively owned, non-loaned allocated `VmPagePtr`s.
+        slots: [MaybeUninit<VmPagePtr>; N],
+        // Safety invariant: `len <= N`.
+        len: usize,
+    }
+
+    impl<const N: usize> OwnedPages<N> {
+        fn new() -> Self {
+            Self { slots: [MaybeUninit::uninit(); N], len: 0 }
+        }
+
+        /// # Safety
+        ///
+        /// The caller must satisfy `PageCache::allocate`'s thread-context and exclusivity
+        /// preconditions (with no live `CpuCacheGuard` for `cache` on the calling CPU).
+        unsafe fn alloc_from(&mut self, cache: &PageCache, count: usize) -> Result<(), Status> {
+            if count > N || self.len != 0 {
+                return Err(Status::INVALID_ARGS);
+            }
+            // SAFETY: Thread-context and `CpuCacheGuard` exclusivity preconditions are forwarded
+            // from the caller.
+            unsafe { cache.alloc(&mut self.slots[..count]) }?;
+            self.len = count;
+            Ok(())
+        }
+
+        fn as_slice(&self) -> &[VmPagePtr] {
+            // SAFETY: By `OwnedPages`'s safety invariant, `self.slots[..self.len]` are initialized
+            // `VmPagePtr`s owned by `self`.
+            unsafe { self.slots[..self.len].assume_init_ref() }
+        }
+
+        /// # Safety
+        ///
+        /// The caller must satisfy `PageCache::allocate`'s thread-context and exclusivity
+        /// preconditions (with no live `CpuCacheGuard` for `cache` on the calling CPU).
+        #[must_use]
+        unsafe fn free_via_list(&mut self, cache: &PageCache) -> bool {
+            let len = core::mem::replace(&mut self.len, 0);
+            stack_pin_init!(let list = PageList::new());
+            // SAFETY: `self.slots[..len]` are initialized distinct, unlinked, exclusively owned
+            // `VmPagePtr`s whose ownership moves out of `self` (`self.len` was cleared above).
+            let pages = unsafe { self.slots[..len].assume_init_ref() };
+            for &page in pages {
+                // SAFETY: `page` is valid, unlinked, and uniquely owned; moves into `list`.
+                unsafe { list.as_mut().list_mut().push_back_raw(page.as_non_null()) };
+            }
+            // SAFETY: `list` transfers exclusive ownership of valid, non-loaned, non-queued
+            // allocated PMM pages; thread-context and `CpuCacheGuard` exclusivity preconditions
+            // are forwarded from the caller.
+            unsafe { cache.free(list.as_mut().list_mut()) };
+            list.is_empty()
+        }
+
+        /// # Safety
+        ///
+        /// The caller must satisfy `PageCache::allocate`'s thread-context and exclusivity
+        /// preconditions (with no live `CpuCacheGuard` for `cache` on the calling CPU).
+        unsafe fn free_via_slice(&mut self, cache: &PageCache) {
+            let len = core::mem::replace(&mut self.len, 0);
+            // SAFETY: `self.slots[..len]` are initialized distinct, unlinked, exclusively owned
+            // `VmPagePtr`s whose ownership moves out of `self` (`self.len` was cleared above).
+            let pages = unsafe { self.slots[..len].assume_init_ref() };
+            // SAFETY: `pages` transfers exclusive ownership of distinct, valid, non-loaned,
+            // unlinked allocated PMM pages; thread-context and `CpuCacheGuard` exclusivity
+            // preconditions are forwarded from the caller.
+            unsafe { cache.free_pages(pages) };
+        }
+    }
+
+    impl<const N: usize> Drop for OwnedPages<N> {
+        fn drop(&mut self) {
+            let len = core::mem::replace(&mut self.len, 0);
+            for slot in &mut self.slots[..len] {
+                // SAFETY: Each slot in `0..len` holds an initialized, exclusively owned,
+                // non-loaned, unlinked allocated PMM page (`self.len` was cleared above).
+                unsafe { pmm::free_page((*slot).assume_init()) };
+            }
+        }
+    }
+
+    /// Reads `cache.available_pages()` in kernel unit tests.
+    ///
+    /// # Safety
+    ///
+    /// The caller must satisfy `PageCache::available_pages`'s thread-context and exclusivity
+    /// preconditions (with no live `CpuCacheGuard` for `cache` on the calling CPU).
+    unsafe fn read_available(cache: &PageCache) -> usize {
+        // SAFETY: Thread-context and `CpuCacheGuard` exclusivity preconditions are forwarded from
+        // the caller.
+        unsafe { cache.available_pages() }
+    }
+
+    /// Allocates one page via `cache.alloc_page()` in kernel unit tests.
+    ///
+    /// # Safety
+    ///
+    /// The caller must satisfy `PageCache::allocate`'s thread-context and exclusivity
+    /// preconditions (with no live `CpuCacheGuard` for `cache` on the calling CPU).
+    unsafe fn alloc_one_test(cache: &PageCache) -> Result<VmPagePtr, Status> {
+        // SAFETY: Thread-context and `CpuCacheGuard` exclusivity preconditions are forwarded from
+        // the caller.
+        unsafe { cache.alloc_page() }
+    }
+
+    /// Frees one exclusively owned, non-loaned, unlinked page back to `cache` via
+    /// `cache.free_page()` in tests.
+    ///
+    /// # Safety
+    ///
+    /// `page` must be a valid, exclusively owned, non-loaned, unlinked allocated PMM page, and the
+    /// caller must satisfy `PageCache::allocate`'s thread-context and exclusivity preconditions
+    /// (with no live `CpuCacheGuard` for `cache` on the calling CPU).
+    unsafe fn free_one_test(cache: &PageCache, page: VmPagePtr) {
+        // SAFETY: `page` ownership/state, thread-context, and `CpuCacheGuard` exclusivity
+        // preconditions are forwarded from the caller.
+        unsafe { cache.free_page(page) };
     }
 
     /// Pins the calling kernel test thread to its current CPU and restores its original affinity
@@ -992,188 +1480,339 @@ mod tests {
         restore_affinity
     }
 
-    /// Tests page cache allocation, refill, free, and random `SHOULD_WAIT` behavior.
+    /// Tests page cache allocation, refill, free, single-page paths, and random `SHOULD_WAIT`.
     #[test]
     fn page_cache_tests() {
         const RESERVE_PAGES: usize = 8;
+        const MAX_WAIT_ATTEMPTS: usize = 10_000;
         let mut page_cache = unwrap_ok!(PageCache::new(RESERVE_PAGES));
         expect_eq!(RESERVE_PAGES, page_cache.reserve_pages());
 
         page_cache.seed_random_should_wait();
 
-        // Stay on one CPU during the following tests to verify numeric properties of
-        // a single per-CPU cache. Accounting for CPU migration during the tests would
-        // make them overly complicated for little value.
+        // Stay on one CPU during the following tests to verify numeric properties of a single
+        // per-CPU cache.
         let _restore_affinity = pin_current_thread();
 
-        // A freshly created cache starts empty.
-        // SAFETY: Kernel unit test runs with per-CPU/thread state initialized in non-interrupt,
-        // blockable `Running` context (no locks or current `Thread`/`SchedulerState` refs held),
-        // and no `CpuCacheGuard` for `page_cache` is live on this pinned CPU.
-        expect_eq!(0, unsafe { page_cache.available_pages() });
+        // A freshly created cache starts empty, and empty-slice requests are no-ops.
+        // SAFETY: All `PageCache` test helper calls in this function run on an initialized kernel
+        // unit-test thread in blockable, non-interrupt `ThreadState::Running` context with no
+        // spinlocks, locks, conflicting `Thread`/`SchedulerState` refs, or live `CpuCacheGuard`.
+        expect_eq!(0, unsafe { read_available(&page_cache) });
+        // SAFETY: Same test thread-context and no-guard preconditions as above.
+        assert_ok!(unsafe { page_cache.allocate(&mut [], ALLOC_FLAG_CAN_WAIT) });
+        // SAFETY: Same test thread-context and no-guard preconditions as above.
+        unsafe { page_cache.free_pages(&[]) };
+        // SAFETY: Same test thread-context and no-guard preconditions as above.
+        expect_eq!(0, unsafe { read_available(&page_cache) });
 
-        // An allocation from an empty or insufficient page cache fills the cache AND
-        // returns the pages requested.
+        // An allocation from an empty cache refills to `RESERVE_PAGES` and returns `ALLOC` pages.
         {
-            const PAGE_COUNT: usize = RESERVE_PAGES / 2;
-            stack_pin_init!(let page_list = PageList::new());
-            // SAFETY: Kernel unit test runs with per-CPU/thread state initialized in
-            // non-interrupt, blockable `Running` context (no locks or current
-            // `Thread`/`SchedulerState` refs held), and no `CpuCacheGuard` for `page_cache` is
-            // live on this pinned CPU.
-            assert_ok!(unsafe {
-                page_cache.alloc(const { non_zero_pages(PAGE_COUNT) }, page_list.as_mut())
-            });
-            expect_eq!(PAGE_COUNT, page_list.iter().count());
-            // SAFETY: Same initialized, non-interrupt, blockable `Running` test context with no
-            // locks, `Thread`/`SchedulerState` refs, or live `CpuCacheGuard` for `page_cache`.
-            expect_eq!(RESERVE_PAGES, unsafe { page_cache.available_pages() });
+            let page_count = RESERVE_PAGES / 2;
+            let mut pages = OwnedPages::<RESERVE_PAGES>::new();
+            // SAFETY: Same test thread-context and no-guard preconditions as above.
+            assert_ok!(unsafe { pages.alloc_from(&page_cache, page_count) });
+            for &page in pages.as_slice() {
+                // SAFETY: `page` is valid and owned by `pages`.
+                expect_true!(unsafe { page.as_ref().state() } == VmPageState::ALLOC);
+            }
+            // SAFETY: Same test thread-context and no-guard preconditions as above.
+            expect_eq!(RESERVE_PAGES, unsafe { read_available(&page_cache) });
         }
 
-        // An allocation from a sufficient page cache does not fill the cache AND
-        // reduces the number of pages available.
+        // An allocation from a sufficient cache does not refill and decrements occupancy.
         {
-            const PAGE_COUNT: usize = RESERVE_PAGES / 2;
-            stack_pin_init!(let page_list = PageList::new());
-            // SAFETY: Initialized, non-interrupt, blockable `Running` test context with no locks,
-            // `Thread`/`SchedulerState` refs, or live `CpuCacheGuard` for `page_cache`.
-            assert_ok!(unsafe {
-                page_cache.alloc(const { non_zero_pages(PAGE_COUNT) }, page_list.as_mut())
-            });
-            expect_eq!(PAGE_COUNT, page_list.iter().count());
-            // SAFETY: Same initialized, non-interrupt, blockable `Running` test context with no
-            // locks, `Thread`/`SchedulerState` refs, or live `CpuCacheGuard` for `page_cache`.
-            expect_eq!(PAGE_COUNT, unsafe { page_cache.available_pages() });
+            let page_count = RESERVE_PAGES / 2;
+            let mut pages = OwnedPages::<RESERVE_PAGES>::new();
+            // SAFETY: Same test thread-context and no-guard preconditions as above.
+            assert_ok!(unsafe { pages.alloc_from(&page_cache, page_count) });
+            // SAFETY: Same test thread-context and no-guard preconditions as above.
+            expect_eq!(page_count, unsafe { read_available(&page_cache) });
         }
 
-        // An allocation that is too large for the page cache fills the cache AND
-        // returns the pages requested.
+        // An allocation larger than `RESERVE_PAGES` refills the cache and returns all pages.
         {
-            const PAGE_COUNT: usize = RESERVE_PAGES * 2;
-            stack_pin_init!(let page_list = PageList::new());
-            // SAFETY: Initialized, non-interrupt, blockable `Running` test context with no locks,
-            // `Thread`/`SchedulerState` refs, or live `CpuCacheGuard` for `page_cache`.
-            assert_ok!(unsafe {
-                page_cache.alloc(const { non_zero_pages(PAGE_COUNT) }, page_list.as_mut())
-            });
-            expect_eq!(PAGE_COUNT, page_list.iter().count());
-            // SAFETY: Same initialized, non-interrupt, blockable `Running` test context with no
-            // locks, `Thread`/`SchedulerState` refs, or live `CpuCacheGuard` for `page_cache`.
-            expect_eq!(RESERVE_PAGES, unsafe { page_cache.available_pages() });
+            let page_count = RESERVE_PAGES * 2;
+            let mut pages = OwnedPages::<{ RESERVE_PAGES * 2 }>::new();
+            // SAFETY: Same test thread-context and no-guard preconditions as above.
+            assert_ok!(unsafe { pages.alloc_from(&page_cache, page_count) });
+            // SAFETY: Same test thread-context and no-guard preconditions as above.
+            expect_eq!(RESERVE_PAGES, unsafe { read_available(&page_cache) });
         }
 
-        // Exercise basic free.
+        // Exercise basic list free fitting within reserve capacity.
         {
-            const PAGE_COUNT: usize = RESERVE_PAGES / 2;
-            stack_pin_init!(let page_list = PageList::new());
-            // SAFETY: Initialized, non-interrupt, blockable `Running` test context with no locks,
-            // `Thread`/`SchedulerState` refs, or live `CpuCacheGuard` for `page_cache`.
-            assert_ok!(unsafe {
-                page_cache.alloc(const { non_zero_pages(PAGE_COUNT) }, page_list.as_mut())
-            });
-            expect_eq!(PAGE_COUNT, page_list.iter().count());
-            // SAFETY: Same initialized, non-interrupt, blockable `Running` test context with no
-            // locks, `Thread`/`SchedulerState` refs, or live `CpuCacheGuard` for `page_cache`.
-            expect_eq!(RESERVE_PAGES - PAGE_COUNT, unsafe { page_cache.available_pages() });
+            let page_count = RESERVE_PAGES / 2;
+            let mut pages = OwnedPages::<RESERVE_PAGES>::new();
+            // SAFETY: Same test thread-context and no-guard preconditions as above.
+            assert_ok!(unsafe { pages.alloc_from(&page_cache, page_count) });
+            // SAFETY: Same test thread-context and no-guard preconditions as above.
+            expect_eq!(RESERVE_PAGES - page_count, unsafe { read_available(&page_cache) });
 
-            // SAFETY: Same initialized, non-interrupt, blockable `Running` test context with no
-            // locks, `Thread`/`SchedulerState` refs, or live `CpuCacheGuard` for `page_cache`.
-            unsafe { page_cache.free(page_list.as_mut()) };
-            expect_eq!(0, page_list.iter().count());
-            // SAFETY: Same initialized, non-interrupt, blockable `Running` test context with no
-            // locks, `Thread`/`SchedulerState` refs, or live `CpuCacheGuard` for `page_cache`.
-            expect_eq!(RESERVE_PAGES, unsafe { page_cache.available_pages() });
+            // SAFETY: Same test thread-context and no-guard preconditions as above.
+            expect_true!(unsafe { pages.free_via_list(&page_cache) });
+            // SAFETY: Same test thread-context and no-guard preconditions as above.
+            expect_eq!(RESERVE_PAGES, unsafe { read_available(&page_cache) });
         }
 
-        // Exercise intermixing small and oversized allocations and frees.
+        // Exercise intermixing small and oversized allocations and frees (including excess list
+        // free).
         {
-            const LARGE_PAGE_COUNT: usize = RESERVE_PAGES * 2;
-            stack_pin_init!(let large_list = PageList::new());
-            // SAFETY: Initialized, non-interrupt, blockable `Running` test context with no locks,
-            // `Thread`/`SchedulerState` refs, or live `CpuCacheGuard` for `page_cache`.
-            assert_ok!(unsafe {
-                page_cache.alloc(const { non_zero_pages(LARGE_PAGE_COUNT) }, large_list.as_mut())
-            });
-            expect_eq!(LARGE_PAGE_COUNT, large_list.iter().count());
-            // SAFETY: Same initialized, non-interrupt, blockable `Running` test context with no
-            // locks, `Thread`/`SchedulerState` refs, or live `CpuCacheGuard` for `page_cache`.
-            expect_eq!(RESERVE_PAGES, unsafe { page_cache.available_pages() });
+            let large_page_count = RESERVE_PAGES * 2;
+            let mut large_pages = OwnedPages::<{ RESERVE_PAGES * 2 }>::new();
+            // SAFETY: Same test thread-context and no-guard preconditions as above.
+            assert_ok!(unsafe { large_pages.alloc_from(&page_cache, large_page_count) });
+            // SAFETY: Same test thread-context and no-guard preconditions as above.
+            expect_eq!(RESERVE_PAGES, unsafe { read_available(&page_cache) });
 
-            const PAGE_COUNT: usize = 1;
-            stack_pin_init!(let page_list = PageList::new());
-            // SAFETY: Same initialized, non-interrupt, blockable `Running` test context with no
-            // locks, `Thread`/`SchedulerState` refs, or live `CpuCacheGuard` for `page_cache`.
-            assert_ok!(unsafe { page_cache.alloc(NonZeroUsize::MIN, page_list.as_mut()) });
-            expect_eq!(PAGE_COUNT, page_list.iter().count());
-            // SAFETY: Same initialized, non-interrupt, blockable `Running` test context with no
-            // locks, `Thread`/`SchedulerState` refs, or live `CpuCacheGuard` for `page_cache`.
-            expect_eq!(RESERVE_PAGES - PAGE_COUNT, unsafe { page_cache.available_pages() });
+            // SAFETY: Same test thread-context and no-guard preconditions as above.
+            let single = unwrap_ok!(unsafe { alloc_one_test(&page_cache) });
+            // SAFETY: Same test thread-context and no-guard preconditions as above.
+            expect_eq!(RESERVE_PAGES - 1, unsafe { read_available(&page_cache) });
 
-            // SAFETY: Same initialized, non-interrupt, blockable `Running` test context with no
-            // locks, `Thread`/`SchedulerState` refs, or live `CpuCacheGuard` for `page_cache`.
-            unsafe { page_cache.free(large_list.as_mut()) };
-            expect_eq!(0, large_list.iter().count());
-            // SAFETY: Same initialized, non-interrupt, blockable `Running` test context with no
-            // locks, `Thread`/`SchedulerState` refs, or live `CpuCacheGuard` for `page_cache`.
-            expect_eq!(RESERVE_PAGES, unsafe { page_cache.available_pages() });
+            // SAFETY: Same test thread-context and no-guard preconditions as above.
+            expect_true!(unsafe { large_pages.free_via_list(&page_cache) });
+            // SAFETY: Same test thread-context and no-guard preconditions as above.
+            expect_eq!(RESERVE_PAGES, unsafe { read_available(&page_cache) });
 
-            // SAFETY: Same initialized, non-interrupt, blockable `Running` test context with no
-            // locks, `Thread`/`SchedulerState` refs, or live `CpuCacheGuard` for `page_cache`.
-            unsafe { page_cache.free(page_list.as_mut()) };
-            expect_eq!(0, page_list.iter().count());
-            // SAFETY: Same initialized, non-interrupt, blockable `Running` test context with no
-            // locks, `Thread`/`SchedulerState` refs, or live `CpuCacheGuard` for `page_cache`.
-            expect_eq!(RESERVE_PAGES, unsafe { page_cache.available_pages() });
+            // Overflow single-page free returns the page directly to the PMM.
+            // SAFETY: `single` came from `alloc_one_test`; same context/no-guard preconditions.
+            unsafe { free_one_test(&page_cache, single) };
+            // SAFETY: Same test thread-context and no-guard preconditions as above.
+            expect_eq!(RESERVE_PAGES, unsafe { read_available(&page_cache) });
         }
 
-        // Verify that random should wait will work by repeatedly allocating and freeing a
-        // page until we get should wait.
+        // Verify that random `SHOULD_WAIT` triggers on both `allocate` and `allocate_page`.
         {
-            // Allocate a page without SHOULD_WAIT to ensure that the cache has items.
-            stack_pin_init!(let page_list = PageList::new());
-            // SAFETY: Initialized, non-interrupt, blockable `Running` test context with no locks,
-            // `Thread`/`SchedulerState` refs, or live `CpuCacheGuard` for `page_cache`.
-            assert_ok!(unsafe { page_cache.alloc(NonZeroUsize::MIN, page_list.as_mut()) });
-
-            // Now repeatedly free and allocate this page until we get should wait.
-            let status = loop {
-                // SAFETY: Same initialized, non-interrupt, blockable `Running` test context with
-                // no locks, `Thread`/`SchedulerState` refs, or live `CpuCacheGuard` for
-                // `page_cache`.
-                unsafe { page_cache.free(page_list.as_mut()) };
-                // SAFETY: Same initialized, non-interrupt, blockable `Running` test context with
-                // no locks, `Thread`/`SchedulerState` refs, or live `CpuCacheGuard` for
-                // `page_cache`.
-                let res = unsafe {
-                    page_cache.allocate(NonZeroUsize::MIN, ALLOC_FLAG_CAN_WAIT, page_list.as_mut())
-                };
-                if let Err(err) = res {
-                    break err;
+            let mut pages = OwnedPages::<2>::new();
+            let mut status = None;
+            for _ in 0..MAX_WAIT_ATTEMPTS {
+                // SAFETY: Same test thread-context and no-guard preconditions as above.
+                match unsafe { page_cache.allocate(&mut pages.slots[..2], ALLOC_FLAG_CAN_WAIT) } {
+                    Ok(()) => {
+                        pages.len = 2;
+                        // SAFETY: Same test thread-context and no-guard preconditions as above.
+                        unsafe { pages.free_via_slice(&page_cache) };
+                    }
+                    Err(err) => {
+                        status = Some(err);
+                        break;
+                    }
                 }
-            };
-            expect_eq!(status.into_raw(), Status::SHOULD_WAIT.into_raw());
+            }
+            expect_true!(status == Some(Status::SHOULD_WAIT));
+
+            let mut single_status = None;
+            for _ in 0..MAX_WAIT_ATTEMPTS {
+                // SAFETY: Same test thread-context and no-guard preconditions as above.
+                match unsafe { page_cache.allocate_page(ALLOC_FLAG_CAN_WAIT) } {
+                    Ok(page) => {
+                        // SAFETY: `page` came from `allocate_page`; same context/no-guard.
+                        unsafe { page_cache.free_page(page) };
+                    }
+                    Err(err) => {
+                        single_status = Some(err);
+                        break;
+                    }
+                }
+            }
+            expect_true!(single_status == Some(Status::SHOULD_WAIT));
         }
     }
 
-    /// Tests that PageList drop automatically frees unconsumed pages back to PMM.
+    /// Tests `free_pages`/`free_page` caching and mixed-state spills.
     #[test]
-    fn test_page_list_drop_frees_pages() {
-        let cache = unwrap_ok!(PageCache::new(4));
+    fn test_free_pages_and_free_page() {
+        const RESERVE_PAGES: usize = 8;
+        let cache = unwrap_ok!(PageCache::new(RESERVE_PAGES));
+        let _restore_affinity = pin_current_thread();
 
-        {
-            stack_pin_init!(let pages = PageList::new());
-            // SAFETY: Kernel unit test runs with per-CPU/thread state initialized in
-            // non-interrupt, blockable `Running` context (no locks or current
-            // `Thread`/`SchedulerState` refs held), and no `CpuCacheGuard` for `cache` is live on
-            // the calling CPU.
-            assert_ok!(unsafe { cache.alloc(const { non_zero_pages(2) }, pages.as_mut()) });
-            expect_false!(pages.is_empty());
-            // Dropping `pages` without calling `cache.free`:
-            // `PageList::drop` must safely return pages to the PMM without leaking.
+        // Populate cache via `alloc_page`, then drain all slots via `alloc`.
+        // SAFETY: Kernel unit-test thread runs with initialized per-CPU/thread state in blockable,
+        // non-interrupt `ThreadState::Running` context with no spinlocks, locks, conflicting
+        // `Thread`/`SchedulerState` refs, or live `CpuCacheGuard`.
+        let first = unwrap_ok!(unsafe { cache.alloc_page() });
+        // SAFETY: `first` came from `alloc_page` (`ALLOC` state).
+        expect_true!(unsafe { first.as_ref().state() } == VmPageState::ALLOC);
+        // SAFETY: Same test thread-context and no-guard preconditions as above.
+        expect_eq!(RESERVE_PAGES, unsafe { read_available(&cache) });
+        let mut drained = OwnedPages::<RESERVE_PAGES>::new();
+        // SAFETY: Same test thread-context and no-guard preconditions as above.
+        assert_ok!(unsafe { drained.alloc_from(&cache, RESERVE_PAGES) });
+        // SAFETY: Same test thread-context and no-guard preconditions as above.
+        expect_eq!(0, unsafe { read_available(&cache) });
+
+        // Test `free_page` into an empty cache with a non-`ALLOC` source state.
+        // SAFETY: `first` is exclusively owned by this test.
+        unsafe { first.as_ref().set_state(VmPageState::IPC) };
+        // SAFETY: `first` is valid, unlinked, non-loaned; same context/no-guard preconditions.
+        unsafe { cache.free_page(first) };
+        // SAFETY: Same test thread-context and no-guard preconditions as above.
+        expect_eq!(1, unsafe { read_available(&cache) });
+
+        // Test `free_pages` with mixed source states `[IPC, IOMMU, IPC]` fitting inside reserve.
+        let mut mixed = OwnedPages::<3>::new();
+        // SAFETY: Same test thread-context and no-guard preconditions as above.
+        assert_ok!(unsafe { mixed.alloc_from(&cache, 3) });
+        // Cache refilled to `RESERVE_PAGES`; drain it so `free_pages` caches all 3 pages.
+        let mut drain2 = OwnedPages::<RESERVE_PAGES>::new();
+        // SAFETY: Same test thread-context and no-guard preconditions as above.
+        assert_ok!(unsafe { drain2.alloc_from(&cache, RESERVE_PAGES) });
+        // SAFETY: Same test thread-context and no-guard preconditions as above.
+        expect_eq!(0, unsafe { read_available(&cache) });
+
+        let states = [VmPageState::IPC, VmPageState::IOMMU, VmPageState::IPC];
+        for (&page, target_state) in mixed.as_slice().iter().zip(states) {
+            // SAFETY: Each page in `mixed` is exclusively owned by this test.
+            unsafe { page.as_ref().set_state(target_state) };
         }
+        // SAFETY: Same test thread-context and no-guard preconditions as above.
+        unsafe { mixed.free_via_slice(&cache) };
+
+        let (avail, all_cached) = {
+            // SAFETY: Same test thread-context and no-guard preconditions as above.
+            let mut guard = unsafe { CpuCacheGuard::enter(&cache) };
+            let avail = guard.available_pages();
+            let state = guard.state_mut();
+            let mut all_cached = avail == 3;
+            if all_cached {
+                // SAFETY: `avail == 3 <= RESERVE_PAGES`.
+                let cached_slots = unsafe { state.slots_slice_mut(0, avail) };
+                for slot in cached_slots {
+                    // SAFETY: Every slot in `0..avail` is initialized with a cached `VmPagePtr`.
+                    let page = unsafe { slot.assume_init_ref() };
+                    // SAFETY: `page` is valid and owned by `cache`.
+                    all_cached &= unsafe { page.as_ref().state() } == VmPageState::CACHE;
+                }
+            }
+            guard.exit();
+            (avail, all_cached)
+        };
+        expect_eq!(3, avail);
+        expect_true!(all_cached);
+
+        // Partial fit + multi-page spill: cache holds 3/8 (headroom = 5); freeing 8 pages via
+        // `free_pages` caches 5 and spills 3 through `free_excess_pages`.
+        // SAFETY: Same test thread-context and no-guard preconditions as above.
+        unsafe { drained.free_via_slice(&cache) };
+        // SAFETY: Same test thread-context and no-guard preconditions as above.
+        expect_eq!(RESERVE_PAGES, unsafe { read_available(&cache) });
+
+        // Full-cache multi-page spill (`headroom == 0`).
+        // SAFETY: Same test thread-context and no-guard preconditions as above.
+        unsafe { drain2.free_via_slice(&cache) };
+        // SAFETY: Same test thread-context and no-guard preconditions as above.
+        expect_eq!(RESERVE_PAGES, unsafe { read_available(&cache) });
     }
 
-    /// Tests that `complete_allocation` caps cached refill pages at `reserve_pages`.
+    /// Tests zero-reserve bypass and `PageCache::new(usize::MAX)` multiplication overflow.
+    #[test]
+    fn test_zero_reserve_and_overflow() {
+        expect_err!(PageCache::new(usize::MAX).map(|_| ()), Status::NO_MEMORY);
+
+        let cache = unwrap_ok!(PageCache::new(0));
+        expect_eq!(0, cache.reserve_pages());
+        let _restore_affinity = pin_current_thread();
+
+        // SAFETY: Kernel unit-test thread runs with initialized per-CPU/thread state in blockable,
+        // non-interrupt `ThreadState::Running` context with no locks, conflicting
+        // `Thread`/`SchedulerState` refs, or live `CpuCacheGuard`.
+        let page = unwrap_ok!(unsafe { alloc_one_test(&cache) });
+        // SAFETY: `page` came from `alloc_one_test`; same context/no-guard preconditions as above.
+        unsafe { free_one_test(&cache, page) };
+        // SAFETY: Same test thread-context and no-guard preconditions as above.
+        expect_eq!(0, unsafe { read_available(&cache) });
+
+        let mut pages = OwnedPages::<3>::new();
+        // SAFETY: Same test thread-context and no-guard preconditions as above.
+        assert_ok!(unsafe { pages.alloc_from(&cache, 3) });
+        // SAFETY: Same test thread-context and no-guard preconditions as above.
+        expect_eq!(0, unsafe { read_available(&cache) });
+        // SAFETY: Same test thread-context and no-guard preconditions as above.
+        expect_true!(unsafe { pages.free_via_list(&cache) });
+        // SAFETY: Same test thread-context and no-guard preconditions as above.
+        expect_eq!(0, unsafe { read_available(&cache) });
+    }
+
+    /// Tests a larger per-CPU reserve and `free_entry` with mixed source page states.
+    #[test]
+    fn test_large_reserve_and_mixed_state_free() {
+        const RESERVE_PAGES: usize = 17;
+        let cache = unwrap_ok!(PageCache::new(RESERVE_PAGES));
+        let _restore_affinity = pin_current_thread();
+
+        // Populate and round-trip the full reserve on the pinned CPU.
+        {
+            let mut pages = OwnedPages::<RESERVE_PAGES>::new();
+            // SAFETY: Kernel unit-test thread runs with initialized per-CPU/thread state in
+            // blockable, non-interrupt `ThreadState::Running` context with no locks, conflicting
+            // `Thread`/`SchedulerState` refs, or live `CpuCacheGuard`.
+            assert_ok!(unsafe { pages.alloc_from(&cache, 1) });
+            // SAFETY: Same test thread-context and no-guard preconditions as above.
+            expect_eq!(RESERVE_PAGES, unsafe { read_available(&cache) });
+            // SAFETY: Same test thread-context and no-guard preconditions as above.
+            expect_true!(unsafe { pages.free_via_list(&cache) });
+            // SAFETY: Same test thread-context and no-guard preconditions as above.
+            expect_eq!(RESERVE_PAGES, unsafe { read_available(&cache) });
+
+            // SAFETY: Same test thread-context and no-guard preconditions as above.
+            assert_ok!(unsafe { pages.alloc_from(&cache, RESERVE_PAGES) });
+            // SAFETY: Same test thread-context and no-guard preconditions as above.
+            expect_eq!(0, unsafe { read_available(&cache) });
+            // SAFETY: Same test thread-context and no-guard preconditions as above.
+            expect_true!(unsafe { pages.free_via_list(&cache) });
+            // SAFETY: Same test thread-context and no-guard preconditions as above.
+            expect_eq!(RESERVE_PAGES, unsafe { read_available(&cache) });
+
+            // Drain to empty for the mixed-state `free_entry` check below.
+            // SAFETY: Same test thread-context and no-guard preconditions as above.
+            assert_ok!(unsafe { pages.alloc_from(&cache, RESERVE_PAGES) });
+            // SAFETY: Same test thread-context and no-guard preconditions as above.
+            expect_eq!(0, unsafe { read_available(&cache) });
+        }
+
+        // Tag three freshly allocated pages as `[IPC, IOMMU, IPC]` and exercise `free_entry`
+        // end-to-end across mixed source page states.
+        let states = [VmPageState::IPC, VmPageState::IOMMU, VmPageState::IPC];
+        stack_pin_init!(let mixed = PageList::new());
+        assert_ok!(pmm::alloc_pages(3, 0, mixed.as_mut().list_mut()));
+        for (page, target_state) in mixed.iter().zip(states) {
+            // SAFETY: Each page in `mixed` is freshly allocated and exclusively owned here.
+            unsafe { page.set_state(target_state) };
+        }
+        let (has_excess, avail, all_cached) = {
+            // SAFETY: Kernel unit test runs with per-CPU/thread state initialized in
+            // non-interrupt, blockable `ThreadState::Running` context (no locks or conflicting
+            // `Thread`/`SchedulerState` refs held), no other `CpuCacheGuard` for `cache` is live,
+            // and `free_entry` upholds its safety-usable invariant.
+            let mut guard = unsafe { CpuCacheGuard::enter(&cache) };
+            // SAFETY: `guard.state_mut()` belongs to `cache.per_cpu_caches`, and `mixed` transfers
+            // exclusive ownership of three valid, non-loaned, non-queued allocated PMM pages.
+            let has_excess =
+                unsafe { cache.free_entry(guard.state_mut(), mixed.as_mut().list_mut()) };
+            let avail = guard.available_pages();
+            let state = guard.state_mut();
+            let mut all_cached = avail == 3;
+            if all_cached {
+                // SAFETY: `avail == 3 <= RESERVE_PAGES`.
+                let cached_slots = unsafe { state.slots_slice_mut(0, avail) };
+                for slot in cached_slots {
+                    // SAFETY: Every slot in `0..avail` is initialized with a cached `VmPagePtr`.
+                    let page = unsafe { slot.assume_init_ref() };
+                    // SAFETY: `page` is valid and owned by `cache`.
+                    all_cached &= unsafe { page.as_ref().state() } == VmPageState::CACHE;
+                }
+            }
+            guard.exit();
+            (has_excess, avail, all_cached)
+        };
+        expect_true!(!has_excess);
+        expect_true!(mixed.is_empty());
+        expect_eq!(3, avail);
+        expect_true!(all_cached);
+    }
+
+    /// Tests that `cache_alloc_pages` caps cached refill pages at `reserve_pages`.
     #[test]
     fn test_refill_caps_excess_on_warm_cache() {
         const RESERVE_PAGES: usize = 4;
@@ -1181,152 +1820,82 @@ mod tests {
         let _restore_affinity = pin_current_thread();
 
         // Fill the current CPU's cache to `RESERVE_PAGES`.
-        stack_pin_init!(let seed = PageList::new());
-        // SAFETY: Kernel unit test runs with per-CPU/thread state initialized in non-interrupt,
-        // blockable `Running` context (no locks or current `Thread`/`SchedulerState` refs held),
-        // and no `CpuCacheGuard` for `cache` is live on this pinned CPU.
-        assert_ok!(unsafe { cache.alloc(NonZeroUsize::MIN, seed.as_mut()) });
-        // SAFETY: Kernel unit test runs with per-CPU/thread state initialized in non-interrupt,
-        // blockable `Running` context (no locks or current `Thread`/`SchedulerState` refs held),
-        // and no `CpuCacheGuard` for `cache` is live on this pinned CPU.
-        expect_eq!(RESERVE_PAGES, unsafe { cache.available_pages() });
+        // SAFETY: Kernel unit-test thread runs with initialized per-CPU/thread state in blockable,
+        // non-interrupt `ThreadState::Running` context with no locks, conflicting
+        // `Thread`/`SchedulerState` refs, or live `CpuCacheGuard`.
+        let seed = unwrap_ok!(unsafe { alloc_one_test(&cache) });
+        let _free_seed = zr::defer(move || {
+            // SAFETY: `seed` came from `alloc_one_test` (valid, owned, non-loaned, unlinked).
+            unsafe { pmm::free_page(seed) };
+        });
+        // SAFETY: Same test thread-context and no-guard preconditions as above.
+        expect_eq!(RESERVE_PAGES, unsafe { read_available(&cache) });
 
-        // Already-full destination CPU: return only the requested pages and route all refill
-        // pages to `excess_list`.
+        // Already-full destination CPU: cache nothing and leave all refill pages in `alloc_list`.
         {
             stack_pin_init!(let alloc_list = PageList::new());
-            stack_pin_init!(let excess_list = PageList::new());
-            stack_pin_init!(let out_pages = PageList::new());
-            assert_ok!(pmm::alloc_pages(2 + RESERVE_PAGES, 0, alloc_list.as_mut().list_mut()));
-            {
-                // SAFETY: Kernel unit test runs with per-CPU/thread state initialized in
-                // non-interrupt, blockable `Running` context (no locks or current
-                // `Thread`/`SchedulerState` refs held), no other `CpuCacheGuard` for `cache` is
-                // live on this pinned CPU, and `complete_allocation` upholds its safety-usable
-                // invariant (so the flush-context clause still holds when `guard` drops).
+            assert_ok!(pmm::alloc_pages(RESERVE_PAGES, 0, alloc_list.as_mut().list_mut()));
+            let added = {
+                // SAFETY: Normal initialized, non-interrupt, blockable `ThreadState::Running`
+                // context, no locks or conflicting `Thread`/`SchedulerState` refs held, single
+                // `CpuCacheGuard` for `cache`, and `cache_alloc_pages` is non-blocking.
                 let mut guard = unsafe { CpuCacheGuard::enter(&cache) };
-                // SAFETY: `assert_ok!(pmm::alloc_pages(...))` populated `alloc_list` with exactly
-                // `2 + RESERVE_PAGES` valid, exclusively owned, non-loaned `ALLOC`-state PMM pages
-                // not in any page queue.
-                unsafe {
-                    cache.complete_allocation(
-                        guard.state_mut(),
-                        RESERVE_PAGES,
-                        alloc_list.as_mut().list_mut(),
-                        excess_list.as_mut().list_mut(),
-                        out_pages.as_mut(),
-                    );
-                }
-            }
-            // SAFETY: Kernel unit test runs with per-CPU/thread state initialized in
-            // non-interrupt, blockable `Running` context (no locks or current
-            // `Thread`/`SchedulerState` refs held), and the prior `CpuCacheGuard` scope for `cache`
-            // has ended on this pinned CPU.
-            expect_eq!(RESERVE_PAGES, unsafe { cache.available_pages() });
-            expect_eq!(2, out_pages.iter().count());
-            expect_eq!(RESERVE_PAGES, excess_list.iter().count());
-            expect_true!(alloc_list.is_empty());
-            for page in out_pages.iter().chain(excess_list.iter()) {
-                expect_true!(page.state() == VmPageState(vm_page_state::ALLOC));
+                // SAFETY: `guard.state_mut()` belongs to `cache.per_cpu_caches`, and `alloc_list`
+                // holds `RESERVE_PAGES` fresh, non-loaned `ALLOC`-state PMM pages.
+                let added = unsafe {
+                    cache.cache_alloc_pages(guard.state_mut(), alloc_list.as_mut().list_mut())
+                };
+                guard.exit();
+                added
+            };
+            expect_eq!(0, added);
+            // SAFETY: `guard` has exited; same test thread-context preconditions as above.
+            expect_eq!(RESERVE_PAGES, unsafe { read_available(&cache) });
+            expect_eq!(RESERVE_PAGES, alloc_list.iter().count());
+            for page in alloc_list.iter() {
+                expect_true!(page.state() == VmPageState::ALLOC);
             }
         }
 
         // Partially warm destination CPU: cache only enough refill pages to hit `RESERVE_PAGES`.
         {
-            stack_pin_init!(let drain = PageList::new());
-            // SAFETY: Kernel unit test runs with per-CPU/thread state initialized in
-            // non-interrupt, blockable `Running` context (no locks or current
-            // `Thread`/`SchedulerState` refs held), and no `CpuCacheGuard` for `cache` is live on
-            // this pinned CPU.
-            assert_ok!(unsafe { cache.alloc(const { non_zero_pages(2) }, drain.as_mut()) });
-            // SAFETY: Kernel unit test runs with per-CPU/thread state initialized in
-            // non-interrupt, blockable `Running` context (no locks or current
-            // `Thread`/`SchedulerState` refs held), and no `CpuCacheGuard` for `cache` is live on
-            // this pinned CPU.
-            expect_eq!(2, unsafe { cache.available_pages() });
+            let mut drain = OwnedPages::<2>::new();
+            // SAFETY: Same test thread-context and no-guard preconditions as above.
+            assert_ok!(unsafe { drain.alloc_from(&cache, 2) });
+            // SAFETY: Same test thread-context and no-guard preconditions as above.
+            expect_eq!(2, unsafe { read_available(&cache) });
 
             stack_pin_init!(let alloc_list = PageList::new());
-            stack_pin_init!(let excess_list = PageList::new());
-            stack_pin_init!(let out_pages = PageList::new());
-            assert_ok!(pmm::alloc_pages(2 + RESERVE_PAGES, 0, alloc_list.as_mut().list_mut()));
-            {
-                // SAFETY: Kernel unit test runs with per-CPU/thread state initialized in
-                // non-interrupt, blockable `Running` context (no locks or current
-                // `Thread`/`SchedulerState` refs held), no other `CpuCacheGuard` for `cache` is
-                // live on this pinned CPU, and `complete_allocation` upholds its safety-usable
-                // invariant (so the flush-context clause still holds when `guard` drops).
+            assert_ok!(pmm::alloc_pages(RESERVE_PAGES, 0, alloc_list.as_mut().list_mut()));
+            let added = {
+                // SAFETY: Normal initialized, non-interrupt, blockable `ThreadState::Running`
+                // context, no locks or conflicting `Thread`/`SchedulerState` refs held, single
+                // `CpuCacheGuard` for `cache`, and `cache_alloc_pages` is non-blocking.
                 let mut guard = unsafe { CpuCacheGuard::enter(&cache) };
-                // SAFETY: `assert_ok!(pmm::alloc_pages(...))` populated `alloc_list` with exactly
-                // `2 + RESERVE_PAGES` valid, exclusively owned, non-loaned `ALLOC`-state PMM pages
-                // not in any page queue.
-                unsafe {
-                    cache.complete_allocation(
-                        guard.state_mut(),
-                        RESERVE_PAGES,
-                        alloc_list.as_mut().list_mut(),
-                        excess_list.as_mut().list_mut(),
-                        out_pages.as_mut(),
-                    );
-                }
-            }
-            // SAFETY: Kernel unit test runs with per-CPU/thread state initialized in
-            // non-interrupt, blockable `Running` context (no locks or current
-            // `Thread`/`SchedulerState` refs held), and the prior `CpuCacheGuard` scope for `cache`
-            // has ended on this pinned CPU.
-            expect_eq!(RESERVE_PAGES, unsafe { cache.available_pages() });
-            expect_eq!(2, out_pages.iter().count());
-            expect_eq!(2, excess_list.iter().count());
-            expect_true!(alloc_list.is_empty());
-            for page in out_pages.iter().chain(excess_list.iter()) {
-                expect_true!(page.state() == VmPageState(vm_page_state::ALLOC));
+                // SAFETY: `guard.state_mut()` belongs to `cache.per_cpu_caches`, and `alloc_list`
+                // holds `RESERVE_PAGES` fresh, non-loaned `ALLOC`-state PMM pages.
+                let added = unsafe {
+                    cache.cache_alloc_pages(guard.state_mut(), alloc_list.as_mut().list_mut())
+                };
+                guard.exit();
+                added
+            };
+            expect_eq!(2, added);
+            // SAFETY: `guard` has exited; same test thread-context preconditions as above.
+            expect_eq!(RESERVE_PAGES, unsafe { read_available(&cache) });
+            expect_eq!(2, alloc_list.iter().count());
+            for page in alloc_list.iter() {
+                expect_true!(page.state() == VmPageState::ALLOC);
             }
         }
     }
 
-    /// Tests that `requested_pages + refill_pages` overflow returns `Status::NO_MEMORY`.
-    #[test]
-    fn test_alloc_refill_overflow_returns_no_memory() {
-        let cache = unwrap_ok!(PageCache::new(4));
-        stack_pin_init!(let pages = PageList::new());
-        // SAFETY: Kernel unit test runs with per-CPU/thread state initialized in non-interrupt,
-        // blockable `Running` context (no locks or current `Thread`/`SchedulerState` refs held),
-        // and no `CpuCacheGuard` for `cache` is live on the calling CPU.
-        let res = unsafe { cache.alloc(NonZeroUsize::MAX, pages.as_mut()) };
-        expect_true!(res == Err(Status::NO_MEMORY));
-        expect_true!(pages.is_empty());
-    }
-
-    /// Tests allocation and freeing on a cache configured with `reserve_pages == 0`.
-    #[test]
-    fn test_zero_reserve_cache() {
-        let cache = unwrap_ok!(PageCache::new(0));
-        expect_eq!(0, cache.reserve_pages());
-
-        stack_pin_init!(let pages = PageList::new());
-        // SAFETY: Initialized, non-interrupt, blockable `Running` test context with no locks,
-        // `Thread`/`SchedulerState` refs, or live `CpuCacheGuard` for `cache`.
-        expect_eq!(0, unsafe { cache.available_pages() });
-        // SAFETY: Same initialized, non-interrupt, blockable `Running` test context with no locks,
-        // `Thread`/`SchedulerState` refs, or live `CpuCacheGuard` for `cache`.
-        assert_ok!(unsafe { cache.alloc(const { non_zero_pages(2) }, pages.as_mut()) });
-        // SAFETY: Same initialized, non-interrupt, blockable `Running` test context with no locks,
-        // `Thread`/`SchedulerState` refs, or live `CpuCacheGuard` for `cache`.
-        expect_eq!(0, unsafe { cache.available_pages() });
-        expect_eq!(2, pages.iter().count());
-        // SAFETY: Same initialized, non-interrupt, blockable `Running` test context with no locks,
-        // `Thread`/`SchedulerState` refs, or live `CpuCacheGuard` for `cache`.
-        unsafe { cache.free(pages.as_mut()) };
-        expect_true!(pages.is_empty());
-        // SAFETY: Same initialized, non-interrupt, blockable `Running` test context with no locks,
-        // `Thread`/`SchedulerState` refs, or live `CpuCacheGuard` for `cache`.
-        expect_eq!(0, unsafe { cache.available_pages() });
-    }
-
-    /// Tests concurrent unpinned allocations and frees across multiple threads.
+    /// Tests concurrent unpinned allocations and frees across single, slice, and list paths.
     #[test]
     fn test_concurrent_alloc_free_unpinned() {
         const WORKER_COUNT: usize = 4;
         const RESERVE_PAGES: usize = 4;
+        const MAX_COUNT: usize = RESERVE_PAGES + 2;
         const ITERATIONS: usize = 200;
 
         let cache = unwrap_ok!(PageCache::new(RESERVE_PAGES));
@@ -1334,31 +1903,34 @@ mod tests {
         extern "C" fn worker_fn(arg: *mut c_void) -> c_int {
             let ok = (unittest::subtest!(|| {
                 // SAFETY: `arg` was produced by `core::ptr::from_ref(&cache)` on the parent test
-                // thread's stack, so it is non-null, properly aligned, and points to an
-                // initialized `PageCache` (`Sync`, mutated only through interior mutability) that
-                // remains live until `thread.join(InstantMono::INFINITE)` returns (or panics)
-                // below.
+                // thread's stack, so it is non-null, aligned, and points to an initialized `Sync`
+                // `PageCache` that stays live until `thread.join(InstantMono::INFINITE)` returns
+                // (or panics) below.
                 let cache = unsafe { &*arg.cast::<PageCache>() };
                 for i in 0..ITERATIONS {
-                    let count = NonZeroUsize::MIN.saturating_add(i % (RESERVE_PAGES + 2));
-                    stack_pin_init!(let pages = PageList::new());
-                    // SAFETY: Worker thread runs with per-CPU/thread state initialized in
-                    // non-interrupt, blockable `Running` context (no locks or current
-                    // `Thread`/`SchedulerState` refs held), and no `CpuCacheGuard` for `cache` is
-                    // live on the calling CPU.
-                    assert_ok!(unsafe { cache.alloc(count, pages.as_mut()) });
-                    expect_eq!(count.get(), pages.iter().count());
-                    // SAFETY: Worker thread runs with per-CPU/thread state initialized in
-                    // non-interrupt, blockable `Running` context (no locks or current
-                    // `Thread`/`SchedulerState` refs held), and no `CpuCacheGuard` for `cache` is
-                    // live on the calling CPU.
-                    expect_le!(unsafe { cache.available_pages() }, RESERVE_PAGES);
-                    // SAFETY: Worker thread runs with per-CPU/thread state initialized in
-                    // non-interrupt, blockable `Running` context (no locks or current
-                    // `Thread`/`SchedulerState` refs held), and no `CpuCacheGuard` for `cache` is
-                    // live on the calling CPU.
-                    unsafe { cache.free(pages.as_mut()) };
-                    expect_true!(pages.is_empty());
+                    let count = (i % MAX_COUNT) + 1;
+                    if count == 1 {
+                        // SAFETY: Worker thread runs with initialized per-CPU/thread state in
+                        // blockable, non-interrupt `ThreadState::Running` context with no locks,
+                        // conflicting `Thread`/`SchedulerState` refs, or live `CpuCacheGuard`.
+                        let page = unwrap_ok!(unsafe { alloc_one_test(cache) });
+                        // SAFETY: Same worker thread-context and no-guard preconditions as above.
+                        expect_le!(unsafe { read_available(cache) }, RESERVE_PAGES);
+                        // SAFETY: `page` came from `alloc_one_test`; same context/no-guard.
+                        unsafe { free_one_test(cache, page) };
+                    } else {
+                        let mut pages = OwnedPages::<MAX_COUNT>::new();
+                        // SAFETY: Same worker thread-context and no-guard preconditions as above.
+                        assert_ok!(unsafe { pages.alloc_from(cache, count) });
+                        // SAFETY: Same worker thread-context and no-guard preconditions as above.
+                        expect_le!(unsafe { read_available(cache) }, RESERVE_PAGES);
+                        // SAFETY: Same worker thread-context and no-guard preconditions as above.
+                        if (i & 1) == 0 {
+                            expect_true!(unsafe { pages.free_via_list(cache) });
+                        } else {
+                            unsafe { pages.free_via_slice(cache) };
+                        }
+                    }
                 }
             }))();
             c_int::from(!ok)
@@ -1425,13 +1997,11 @@ mod tests {
 
         for entry in cache.per_cpu_caches.iter() {
             // SAFETY: `entry.state.get()` comes from `UnsafeCell::get()` on a live slot
-            // initialized in place by `CpuCache::init` in `cache.per_cpu_caches`, so it is
-            // non-null, aligned for `CpuCacheState`/`usize`, and valid for a `usize` read. Every
-            // resumed worker was stored in `workers` before `resume()` (including before any early
-            // `break` on `create_thread` failure) and joined via `join_worker`
+            // initialized in `PageCache::new`, so it is non-null, aligned, and valid for a `usize`
+            // read. Every resumed worker was stored in `workers` before `resume()` (including
+            // before any early `break` on `create_thread` failure) and joined via `join_worker`
             // (`InstantMono::INFINITE` with `.expect(...)`), establishing happens-before with all
-            // worker writes. `cache` is stack-local (unreachable from other threads or interrupts)
-            // and no `CpuCacheGuard` is live on this thread.
+            // worker writes. `cache` is stack-local and no `CpuCacheGuard` is live on this thread.
             let available = unsafe { (*entry.state.get()).available_pages };
             expect_le!(available, RESERVE_PAGES);
         }
