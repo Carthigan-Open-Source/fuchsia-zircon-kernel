@@ -550,8 +550,9 @@ Ok(())
 - **Doc Comments (`///`) Above Declarations**: Convert C++ declaration comments
   above functions, types, fields, and constants (including `pub(crate)` and
   private items) to `///` doc comments rather than leaving them as plain `//`
-  comments (except plain `// Safety invariant:` comments placed below any `///`
-  docs on private fields, per Section 3.18).
+  comments (except plain `// Safety invariant:` comments below any `///` docs on
+  private fields; private field invariants may also use a `/// # Safety`
+  section, per Section 3.18).
 - **Preserve Comments Documenting Behavior**: Preserve all inline comments (`//
   ...`) from C++ source and header files (`.cc` and `.h`) documenting behavior
   in the corresponding Rust code; it does not matter what behavior is being
@@ -618,10 +619,10 @@ Ok(())
   (`ptr.add`, `get_unchecked`, unchecked casts). Enforce bounds in release
   builds (safe indexing, `.get(...)`, or `assert!`), or--when soundness relies
   on a separate safe validation helper--document its guaranteed postconditions
-  under `/// # Safety-usable invariant` on that helper (and a plain `// Safety
-  invariant:` comment below any `///` docs on private fields, exempt from
-  Pitfall 53) and cite that contract in `// SAFETY:` rather than relying on
-  another function's body.
+  under `/// # Safety-usable invariant` on that helper (and, on private fields,
+  either a plain `// Safety invariant:` comment below any `///` docs, exempt
+  from Pitfall 53, or a `/// # Safety` section in them) and cite that contract
+  in `// SAFETY:` rather than relying on another function's body.
 - **Unsafe Traits, `# Safety` Preconditions, & Caller Sync**: A trait whose
   correct implementation soundness depends on is an `unsafe trait`. A function
   whose callers must uphold preconditions is an `unsafe fn` whose `# Safety`
@@ -851,8 +852,9 @@ Reviewers and Coders must audit code against this checklist:
 53.  [ ] **Plain `//` Comments Above Item Declarations**: Declaration comments
      above functions, types, fields, and constants (including `pub(crate)` and
      private items not covered by `missing_docs`) use `///` doc comments rather
-     than plain `//` comments (except `// Safety invariant:` comments placed
-     below any `///` docs on private fields).
+     than plain `//` comments (except plain `// Safety invariant:` comments
+     below any `///` docs on private fields; a `/// # Safety` section in those
+     docs is also accepted).
 54.  [ ] **Using `core::hint::spin_loop` Instead of `libarch::r#yield`**: Kernel
      code never calls `core::hint::spin_loop()`; C++ `arch::Yield()` and
      spin-wait loops use `libarch::r#yield()`
