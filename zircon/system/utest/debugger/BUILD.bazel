@@ -21,8 +21,6 @@ package(default_applicable_licenses = ["//:license"])
 # To run this test, either
 #   * add debugger-test-pkg to your universe and run `fx test` (preferred).
 #   * add debugger-bootfs-test to dev_bootfs_labels and run `fx shell /boot/test/debugger-test`.
-# GN's bootfs_test() expects the binary at test/debugger-test via distribution_entries metadata, which cc_test_executable() omits.
-# @bazel2gn:raw_attribute:metadata = { distribution_entries = [ { source = rebase_path("$root_out_dir/debugger-test", root_build_dir) destination = "test/debugger-test" label = get_label_info(":debugger-test", "label_with_toolchain") } ] }
 fx_cc_test_binary(
     name = "debugger-test",
     srcs = [
@@ -102,4 +100,5 @@ fx_bootfs_test(
     name = "debugger-bootfs-test",
     binary = ":debugger-test",
     test_name = "debugger-test",
+    visibility = ["//src/bringup/tests:__pkg__"],
 )

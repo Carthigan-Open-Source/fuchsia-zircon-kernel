@@ -12,8 +12,8 @@ import("//build/bazel/bazel_test_suite.gni")
 bazel_test_suite("bazel_tests") {
   tests = [ "//zircon/system/utest/..." ]
   exclude_tests = [
-    # Packaged into bringup bootfs via GN //src/bringup/tests:bootfs-tests,
-    # not core/minimal images.
+    # Exported by :bazel_bootfs_tests instead, only in builds that install
+    # them in BootFS.
     "//zircon/system/utest/debugger:debugger-bootfs-test",
     "//zircon/system/utest/namespace:namespace-bootfs-test",
     "//zircon/system/utest/paver:paver-bootfs-test",
@@ -21,6 +21,23 @@ bazel_test_suite("bazel_tests") {
     "//zircon/system/utest/race-tests:race-tests-bootfs-test",
     "//zircon/system/utest/task-utils:task-utils-bootfs-test",
     "//zircon/system/utest/trace:trace-bootfs-test",
+    "//zircon/system/utest/utc-procargs:utc-procargs-bootfs-test",
+  ]
+}
+
+# Exports the migrated Bazel `fx_bootfs_test()`s to `tests.json`, only in
+# builds whose product includes the bringup BootFS test files package, which is
+# where the tests are installed (see //src/bringup/tests/BUILD.bazel).
+# `:bazel_tests` excludes them for that reason.
+bazel_test_suite("bazel_bootfs_tests") {
+  visibility = [ "//src/bringup/tests:*" ]
+  tests = [
+    "//zircon/system/utest/debugger:debugger-bootfs-test",
+    "//zircon/system/utest/namespace:namespace-bootfs-test",
+    "//zircon/system/utest/paver:paver-bootfs-test",
+    "//zircon/system/utest/psutils:ps-bootfs-test",
+    "//zircon/system/utest/race-tests:race-tests-bootfs-test",
+    "//zircon/system/utest/task-utils:task-utils-bootfs-test",
     "//zircon/system/utest/utc-procargs:utc-procargs-bootfs-test",
   ]
 }
