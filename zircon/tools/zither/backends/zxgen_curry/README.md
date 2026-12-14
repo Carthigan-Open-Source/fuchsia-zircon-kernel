@@ -1,11 +1,11 @@
 # The Zither zxgen_curry Backend
 
 The Zither zxgen_curry backend is responsible for generating `#![no_std]` Rust
-bindings for invoking Zircon syscalls directly through the vDSO, along with a
-JSON summary of the lowered ABI, derived from the FIDL specifications of
-library `zx`. These outputs are consumed by the verified components of
-[//sdk/vx](/sdk/vx/README.md), whose proofs are checked against the same ABI
-summary.
+bindings for invoking Zircon syscalls directly through the vDSO and a
+definitions-only Lean 4 ABI summary (`zx.lean`), derived from the FIDL
+specifications of library `zx`. These outputs are consumed by the verified
+components of [//sdk/vx](/sdk/vx/README.md), whose proofs are checked against
+the same ABI summary.
 
 ## Output layout
 
@@ -18,7 +18,11 @@ The following files are generated directly within the output directory:
 * `vx_vdso_gen.rs`: a direct-vDSO dispatch table, its initialization from the
   vDSO image, and naked AArch64 trampolines for each syscall, written against
   the `vx_types` and `vx_vdso` crates;
-* `zx_abi.json`: a versioned summary of all of the above.
+* `zx.lean`: a definitions-only Lean 4 module (zero theorems, zero tactics,
+  zero imports outside Lean `Init`) declaring the lowered constants, bits,
+  enums, struct layouts, and selected syscall ABI descriptors directly in
+  namespace `Sdk.Vx.Tcb.Zircon.Types` (checked in at
+  `//sdk/vx/tcb/zircon/types/Zx.lean` and verified by `:zx_golden_test`).
 
 ## Syscall selection
 
@@ -86,22 +90,30 @@ Parameters are lowered as in the C ABI: non-inputs and structs are passed by
 pointer, and vectors are decayed into pointer and length parameters.
 `@noreturn` syscalls return `!`.
 
-### zx_abi.json
+### zx.lean
 
-The JSON summary has the following top-level fields:
+The Lean 4 ABI summary module (emitted in namespace `Sdk.Vx.Tcb.Zircon.Types`)
+defines:
 
-* `schema_version`: the version of this schema, currently 1;
-* `library`: the FIDL library name;
-* `consts`: the constants, each with `name`, `rust_type`, and `value`;
-* `bits`, `enums`: each with `ir_name`, `rust_name`, `alias_name`,
-  `rust_type`, and `members` (given as constants);
-* `aliases`: each with `ir_name`, `rust_name`, `alias_name`, and `rust_type`;
-* `structs`: each with `ir_name`, `rust_name`, `alias_name`, `size`,
-  `alignment`, and `fields` (each with `rust_name`, `rust_type`, and `offset`);
-* `syscalls`: in dispatch table order, each with `c_name`, `short_suffix`,
-  `upper_name`, `slot`, `category`, `is_vdsocall`, `is_const`, `is_testonly`,
-  `noreturn`, `blocking`, `rust_ret`, and `params`. Each parameter has a
-  `name`, `rust_type`, AAPCS64 `reg_width` (`w32` or `x64`), and `param_loc`
-  (`{"kind": "reg", "index_or_offset": <register index>}` for the first eight
-  parameters, and `{"kind": "stack", "index_or_offset": <byte offset>}`
-  thereafter).
+* `libraryName`, `RegWidth`, `ParamLoc`, `ParamAbi`, `StructFieldAbi`,
+  `StructAbi`, `SyscallCategory`, `SyscallAbi`, and `zxErrOfInt`;
+* `abbrev Zx<Name> := BitVec <width>` for each scalar alias, handle, `bits`,
+  and `enum` (or `Bool` for `bool` aliases);
+* each constant (`bits`-, `enum`-, and scalar-`alias`-typed constants with their
+  `Zx<Name>` `BitVec <width>` or `Bool` alias, unaliased 8/16/32-bit unsigned
+  integer constants with their exact `BitVec <width>` type, unaliased 64-bit
+  unsigned and `usize` capacity constants as `Nat`, unaliased signed integer
+  constants as `Int`, booleans as `Bool`, and strings as `String`);
+* each `bits` and `enum` member as `Zx<Name>` (`BitVec <width>`, prepending
+  `ZX_RIGHT_NONE : ZxRights := BitVec.ofNat 32 0` and `hasRights` to
+  `zx/Rights`);
+* `ZX_<STRUCT>_SIZE`, `ZX_<STRUCT>_ALIGN`,
+  `ZX_<STRUCT>_<FIELD>_OFFSET : Nat`, and `ZX_<STRUCT>_<FIELD>_SIZE : Nat` for
+  each representable struct, together with `structAbis : List StructAbi`
+  recording each struct's IR/Rust/C names, size, alignment, and field
+  offsets/sizes/types; and
+* `abi_<syscall> : SyscallAbi` for each selected syscall in dispatch table
+  order (including C/short/upper names, dispatch slot, parameter names, Rust
+  types, AAPCS64 register widths and locations, return type, category, and
+  attributes), together with `syscallCount`, `syscallAbis`, and `syscallNames`.
+

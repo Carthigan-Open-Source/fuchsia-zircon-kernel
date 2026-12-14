@@ -24,7 +24,8 @@ supported_zither_backends = [
   "kernel",  # Internal kernel bindings.
   "rust_syscall",  # Thin Rust FFI syscall wrappers.
   "syscall_docs",  # Syscall documentation markdown.
-  "zxgen_curry",  # Direct-vDSO Rust bindings and ABI summary for //sdk/vx.
+  "zxgen_curry",  # Direct-vDSO Rust bindings, Lean 4 ABI schema, and ABI
+                  # summary for //sdk/vx.
 ]
 
 _clang_format = {
@@ -208,8 +209,8 @@ supported_zither_backend_info = {
     output_namespace = {
     }
 
-    # The backend emits both Rust and JSON; restrict the use of the formatter
-    # to the Rust files.
+    # The backend emits Rust, JSON, and Lean 4; restrict the use of the
+    # formatter to the Rust files.
     formatter = {
       forward_variables_from(_rustfmt, "*")
       extensions = [ "rs" ]
@@ -816,7 +817,7 @@ template("_zither_zxgen_curry_files") {
       "$output_dir/vx_types_gen.rs",
       "$output_dir/vx_sys_gen.rs",
       "$output_dir/vx_vdso_gen.rs",
-      "$output_dir/zx_abi.json",
+      "$output_dir/zx.lean",
     ]
   }
 

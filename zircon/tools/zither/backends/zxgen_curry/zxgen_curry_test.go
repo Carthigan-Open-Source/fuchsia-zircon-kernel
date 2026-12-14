@@ -6,7 +6,6 @@ package zxgen_curry
 
 import (
 	"bytes"
-	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -365,8 +364,8 @@ const NAME string = "zx";
 			AliasName: "zx_rights_t",
 			RustType:  "u32",
 			Members: []loweredConst{
-				{Name: "ZX_RIGHT_DUPLICATE", RustType: "ZxRights", Value: json.Number("1"), RustValue: "1 << 0"},
-				{Name: "ZX_RIGHT_TRANSFER", RustType: "ZxRights", Value: json.Number("2"), RustValue: "1 << 1"},
+				{Name: "ZX_RIGHT_DUPLICATE", RustType: "ZxRights", Value: "1", RustValue: "1 << 0"},
+				{Name: "ZX_RIGHT_TRANSFER", RustType: "ZxRights", Value: "2", RustValue: "1 << 1"},
 			},
 		},
 	}
@@ -381,8 +380,8 @@ const NAME string = "zx";
 			AliasName: "zx_obj_type_t",
 			RustType:  "u32",
 			Members: []loweredConst{
-				{Name: "ZX_OBJ_TYPE_NONE", RustType: "ZxObjType", Value: json.Number("0"), RustValue: "0"},
-				{Name: "ZX_OBJ_TYPE_CHANNEL", RustType: "ZxObjType", Value: json.Number("4"), RustValue: "4"},
+				{Name: "ZX_OBJ_TYPE_NONE", RustType: "ZxObjType", Value: "0", RustValue: "0"},
+				{Name: "ZX_OBJ_TYPE_CHANNEL", RustType: "ZxObjType", Value: "4", RustValue: "4"},
 			},
 		},
 		{
@@ -391,7 +390,7 @@ const NAME string = "zx";
 			AliasName: "zx_profile_info_type_t",
 			RustType:  "u32",
 			Members: []loweredConst{
-				{Name: "ZX_PROFILE_INFO_SCHEDULER", RustType: "ZxProfileInfoType", Value: json.Number("1"), RustValue: "1"},
+				{Name: "ZX_PROFILE_INFO_SCHEDULER", RustType: "ZxProfileInfoType", Value: "1", RustValue: "1"},
 			},
 		},
 	}
@@ -400,11 +399,11 @@ const NAME string = "zx";
 	}
 
 	expectedConsts := []loweredConst{
-		{Name: "ZX_ERR_INTERNAL", RustType: "i32", Value: json.Number("-1"), RustValue: "-1"},
-		{Name: "ZX_PRIORITY_DEFAULT", RustType: "i32", Value: json.Number("16"), RustValue: "16"},
-		{Name: "ZX_MAX_LEN", RustType: "usize", Value: json.Number("256"), RustValue: "0x100"},
-		{Name: "ZX_RIGHTS_BASIC", RustType: "ZxRights", Value: json.Number("3"), RustValue: "0x3"},
-		{Name: "ZX_CHANNEL", RustType: "ZxObjType", Value: json.Number("4"), RustValue: "4"},
+		{Name: "ZX_ERR_INTERNAL", RustType: "i32", AliasType: "ZxStatus", Value: "-1", RustValue: "-1"},
+		{Name: "ZX_PRIORITY_DEFAULT", RustType: "i32", Value: "16", RustValue: "16"},
+		{Name: "ZX_MAX_LEN", RustType: "usize", Value: "256", RustValue: "0x100"},
+		{Name: "ZX_RIGHTS_BASIC", RustType: "ZxRights", Value: "3", RustValue: "0x3"},
+		{Name: "ZX_CHANNEL", RustType: "ZxObjType", Value: "4", RustValue: "4"},
 		{Name: "ZX_ENABLED", RustType: "bool", Value: true, RustValue: "true"},
 		{Name: "ZX_NAME", RustType: "&str", Value: "zx", RustValue: `"zx"`},
 	}
@@ -473,46 +472,46 @@ type Packets = struct {
 		{
 			IRName: "zx/Mixed", RustName: "ZxMixed", AliasName: "zx_mixed_t", Size: 24, Alignment: 8,
 			Fields: []loweredField{
-				{RustName: "a", RustType: "u8", Offset: 0},
-				{RustName: "b", RustType: "u64", Offset: 8},
-				{RustName: "c", RustType: "u16", Offset: 16},
+				{RustName: "a", RustType: "u8", Offset: 0, Size: 1},
+				{RustName: "b", RustType: "u64", Offset: 8, Size: 8},
+				{RustName: "c", RustType: "u16", Offset: 16, Size: 2},
 			},
 		},
 		{
 			IRName: "zx/Nested", RustName: "ZxNested", AliasName: "zx_nested_t", Size: 32, Alignment: 8,
 			Fields: []loweredField{
-				{RustName: "mixed", RustType: "ZxMixed", Offset: 0},
-				{RustName: "flag", RustType: "bool", Offset: 24},
+				{RustName: "mixed", RustType: "ZxMixed", Offset: 0, Size: 24},
+				{RustName: "flag", RustType: "bool", Offset: 24, Size: 1},
 			},
 		},
 		{
 			IRName: "zx/Arrays", RustName: "ZxArrays", AliasName: "zx_arrays_t", Size: 20, Alignment: 4,
 			Fields: []loweredField{
-				{RustName: "bytes", RustType: "[u8; 3]", Offset: 0},
-				{RustName: "words", RustType: "[u32; 2]", Offset: 4},
-				{RustName: "name", RustType: "[u8; 5]", Offset: 12},
+				{RustName: "bytes", RustType: "[u8; 3]", Offset: 0, Size: 3},
+				{RustName: "words", RustType: "[u32; 2]", Offset: 4, Size: 8},
+				{RustName: "name", RustType: "[u8; 5]", Offset: 12, Size: 5},
 			},
 		},
 		{
 			IRName: "zx/Iovec", RustName: "ZxIovec", AliasName: "zx_iovec_t", Size: 16, Alignment: 8,
 			Fields: []loweredField{
-				{RustName: "buffer", RustType: "*const u8", Offset: 0},
-				{RustName: "capacity", RustType: "usize", Offset: 8},
+				{RustName: "buffer", RustType: "*const u8", Offset: 0, Size: 8},
+				{RustName: "capacity", RustType: "usize", Offset: 8, Size: 8},
 			},
 		},
 		{
 			IRName: "zx/HandleInfo", RustName: "ZxHandleInfo", AliasName: "zx_handle_info_t", Size: 12, Alignment: 4,
 			Fields: []loweredField{
-				{RustName: "handle", RustType: "ZxHandle", Offset: 0},
-				{RustName: "ty", RustType: "ZxObjType", Offset: 4},
-				{RustName: "rights", RustType: "u32", Offset: 8},
+				{RustName: "handle", RustType: "ZxHandle", Offset: 0, Size: 4},
+				{RustName: "ty", RustType: "ZxObjType", Offset: 4, Size: 4},
+				{RustName: "rights", RustType: "u32", Offset: 8, Size: 4},
 			},
 		},
 		{
 			IRName: "zx/HandleDisposition", RustName: "ZxHandleDisposition", AliasName: "zx_handle_disposition_t", Size: 8, Alignment: 4,
 			Fields: []loweredField{
-				{RustName: "handle", RustType: "ZxHandle", Offset: 0},
-				{RustName: "type_", RustType: "ZxObjType", Offset: 4},
+				{RustName: "handle", RustType: "ZxHandle", Offset: 0, Size: 4},
+				{RustName: "type_", RustType: "ZxObjType", Offset: 4, Size: 4},
 			},
 		},
 	}
@@ -536,7 +535,7 @@ type HandleInfo = resource struct {
 		if err != nil {
 			t.Fatal(err)
 		}
-		expected := []string{typesFile, sysFile, vdsoFile, abiFile}
+		expected := []string{typesFile, sysFile, vdsoFile, leanFile}
 		var actual []string
 		contents := make(map[string][]byte)
 		for _, output := range outputs {
@@ -563,22 +562,6 @@ type HandleInfo = resource struct {
 		if bytes.Contains(contents, []byte("PAGE_SIZE")) {
 			t.Errorf("%s hard-codes a page size", name)
 		}
-	}
-
-	var abi map[string]any
-	if err := json.Unmarshal(first[abiFile], &abi); err != nil {
-		t.Fatalf("%s is not valid JSON: %v", abiFile, err)
-	}
-	if v := abi["schema_version"]; v != float64(schemaVersion) {
-		t.Errorf("unexpected schema_version: %v", v)
-	}
-	for _, field := range []string{"library", "consts", "bits", "enums", "aliases", "structs", "syscalls"} {
-		if _, ok := abi[field]; !ok {
-			t.Errorf("%s is missing %q", abiFile, field)
-		}
-	}
-	if !bytes.HasSuffix(first[abiFile], []byte("}\n")) || !bytes.Contains(first[abiFile], []byte("\n    \"library\": \"zx\",\n")) {
-		t.Errorf("%s is not formatted as expected:\n%s", abiFile, first[abiFile])
 	}
 
 	for _, expected := range []string{
@@ -613,6 +596,31 @@ type HandleInfo = resource struct {
 			t.Errorf("%s does not contain %q", vdsoFile, expected)
 		}
 	}
+	for _, expected := range []string{
+		"namespace Sdk.Vx.Tcb.Zircon.Types",
+		`def libraryName : String := "zx"`,
+		"abbrev ZxStatus := BitVec 32",
+		"abbrev ZxHandle := BitVec 32",
+		"abbrev ZxObjType := BitVec 32",
+		"def ZX_OBJ_TYPE_NONE : ZxObjType := BitVec.ofNat 32 0",
+		"def ZX_OBJ_TYPE_CHANNEL : ZxObjType := BitVec.ofNat 32 4",
+		"def ZX_HANDLE_INFO_SIZE : Nat := 8",
+		"def ZX_HANDLE_INFO_ALIGN : Nat := 4",
+		"def ZX_HANDLE_INFO_HANDLE_OFFSET : Nat := 0",
+		"def ZX_HANDLE_INFO_HANDLE_SIZE : Nat := 4",
+		"def ZX_HANDLE_INFO_TY_OFFSET : Nat := 4",
+		"def ZX_HANDLE_INFO_TY_SIZE : Nat := 4",
+		`def structAbis : List StructAbi := [`,
+		`{ irName := "zx/HandleInfo", rustName := "ZxHandleInfo", aliasName := "zx_handle_info_t", size := 8, alignment := 4, fields := [{ rustName := "handle", rustType := "ZxHandle", offset := 0, size := 4 }, { rustName := "ty", rustType := "ZxObjType", offset := 4, size := 4 }] }`,
+		`def abi_zx_handle_close : SyscallAbi :=`,
+		`{ cName := "zx_handle_close", shortSuffix := "handle_close", upperName := "ZX_HANDLE_CLOSE", slot := 1, params := [{ name := "handle", rustType := "ZxHandle", width := .w32, loc := .reg 0 }], rustRet := "ZxStatus", category := .basic, isVdsocall := false, isConst := false, isTestonly := false, noreturn := false, blocking := false }`,
+		"def syscallCount : Nat := 3",
+		"end Sdk.Vx.Tcb.Zircon.Types",
+	} {
+		if !strings.Contains(string(first[leanFile]), expected) {
+			t.Errorf("%s does not contain %q:\n%s", leanFile, expected, first[leanFile])
+		}
+	}
 }
 
 func TestGenerateWithoutSyscalls(t *testing.T) {
@@ -637,5 +645,140 @@ func TestGenerateWithoutSyscalls(t *testing.T) {
 	}
 	if strings.Contains(string(vdso), "use vx_types") {
 		t.Errorf("%s unexpectedly imports from vx_types", vdsoFile)
+	}
+	schema, err := os.ReadFile(filepath.Join(outputDir, leanFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, expected := range []string{
+		"def structAbis : List StructAbi := []",
+		"def syscallCount : Nat := 0",
+		"def syscallAbis : List SyscallAbi := []",
+		"def syscallNames : List String := []",
+	} {
+		if !strings.Contains(string(schema), expected) {
+			t.Errorf("%s does not contain %q", leanFile, expected)
+		}
+	}
+}
+
+func TestLeanSchemaConstants(t *testing.T) {
+	abi := mustLower(t, `
+alias Signals = uint32;
+alias Time = int64;
+alias MonoTime = Time;
+alias Flag = bool;
+alias Bytes16 = array<uint8, 16>;
+
+type Pair = struct {
+    a uint32;
+    b uint32;
+};
+alias PairAlias = Pair;
+
+type Rights = strict bits : uint32 {
+    DUPLICATE = 0x1;
+    TRANSFER = 0x2;
+};
+
+type SignedKind = strict enum : int32 {
+    NEG = -2;
+    ZERO = 0;
+};
+
+const OK Status = 0;
+const ERR_INTERNAL Status = -1;
+const SIGNAL_READABLE Signals = 0x1;
+const TIME_INFINITE Time = 0x7fffffffffffffff;
+const TIME_INFINITE_PAST MonoTime = -0x8000000000000000;
+const FEATURE_ON Flag = true;
+const VMO_RESIZABLE uint32 = 0x2;
+const PRIORITY_DEFAULT int32 = -4;
+const MAX_LEN usize64 = 0x100;
+const RIGHTS_BASIC Rights = Rights.TRANSFER | Rights.DUPLICATE;
+const ENABLED bool = true;
+const NAME string = "zx";
+`, []string{})
+
+	schemaBytes, err := renderLeanSchema(abi)
+	if err != nil {
+		t.Fatal(err)
+	}
+	schema := string(schemaBytes)
+	for _, expected := range []string{
+		"namespace Sdk.Vx.Tcb.Zircon.Types",
+		"abbrev ZxSignals := BitVec 32",
+		"abbrev ZxTime := BitVec 64",
+		"abbrev ZxMonoTime := BitVec 64",
+		"abbrev ZxFlag := Bool",
+		"abbrev ZxRights := BitVec 32",
+		"abbrev ZxSignedKind := BitVec 32",
+		"def ZX_OK : ZxStatus := BitVec.ofNat 32 0",
+		"def ZX_ERR_INTERNAL : ZxStatus := BitVec.ofInt 32 (-1)",
+		"def ZX_SIGNAL_READABLE : ZxSignals := BitVec.ofNat 32 1",
+		"def ZX_TIME_INFINITE : ZxTime := BitVec.ofNat 64 9223372036854775807",
+		"def ZX_TIME_INFINITE_PAST : ZxMonoTime := BitVec.ofInt 64 (-9223372036854775808)",
+		"def ZX_FEATURE_ON : ZxFlag := true",
+		"def ZX_VMO_RESIZABLE : BitVec 32 := BitVec.ofNat 32 2",
+		"def ZX_PRIORITY_DEFAULT : Int := (-4)",
+		"def ZX_MAX_LEN : Nat := 256",
+		"def ZX_RIGHTS_BASIC : ZxRights := BitVec.ofNat 32 3",
+		"def ZX_ENABLED : Bool := true",
+		`def ZX_NAME : String := "zx"`,
+		"def ZX_RIGHT_NONE : ZxRights := BitVec.ofNat 32 0",
+		"def ZX_RIGHT_DUPLICATE : ZxRights := BitVec.ofNat 32 1",
+		"def hasRights (rights required : ZxRights) : Bool :=",
+		"def ZX_SIGNED_KIND_NEG : ZxSignedKind := BitVec.ofInt 32 (-2)",
+		"def ZX_SIGNED_KIND_ZERO : ZxSignedKind := BitVec.ofNat 32 0",
+		"end Sdk.Vx.Tcb.Zircon.Types",
+	} {
+		if !strings.Contains(schema, expected) {
+			t.Errorf("zx.lean missing %q:\n%s", expected, schema)
+		}
+	}
+
+	for _, unexpected := range []string{
+		"abbrev ZxBytes16",
+		"abbrev ZxPairAlias",
+	} {
+		if strings.Contains(schema, unexpected) {
+			t.Errorf("zx.lean unexpectedly emitted non-scalar alias %q:\n%s", unexpected, schema)
+		}
+	}
+
+	overflowABI := &loweredABI{
+		Library: "zx",
+		Consts: []loweredConst{
+			{Name: "ZX_OVERFLOW_U32", RustType: "u32", Value: "4294967296"},
+		},
+	}
+	if _, err := renderLeanSchema(overflowABI); err == nil {
+		t.Error("expected out-of-range u32 constant to fail")
+	}
+
+	statusAlias := []loweredScalar{
+		{IRName: "zx/Status", RustName: "ZxStatus", AliasName: "zx_status_t", RustType: "i32"},
+	}
+	for _, badVal := range []string{"2147483648", "-2147483649"} {
+		signedOverflowABI := &loweredABI{
+			Library: "zx",
+			Aliases: statusAlias,
+			Consts: []loweredConst{
+				{Name: "ZX_BAD_I32", RustType: "i32", AliasType: "ZxStatus", Value: badVal},
+			},
+		}
+		if _, err := renderLeanSchema(signedOverflowABI); err == nil {
+			t.Errorf("expected out-of-range signed i32 constant %s to fail", badVal)
+		}
+	}
+	maxI32ABI := &loweredABI{
+		Library: "zx",
+		Aliases: statusAlias,
+		Consts: []loweredConst{
+			{Name: "ZX_MAX_I32", RustType: "i32", AliasType: "ZxStatus", Value: "2147483647"},
+		},
+	}
+	if _, err := renderLeanSchema(maxI32ABI); err != nil {
+		t.Errorf("expected max signed i32 constant to succeed, got: %v", err)
 	}
 }

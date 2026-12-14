@@ -3,13 +3,12 @@
 // found in the LICENSE file.
 
 // Package zxgen_curry provides a zither backend generating `#![no_std]` Rust
-// bindings for direct vDSO dispatch, together with a JSON summary of the
-// lowered ABI, for the verified components under //sdk/vx.
+// bindings for direct vDSO dispatch and a definitions-only Lean 4 ABI summary
+// (`zx.lean`), for the verified components under //sdk/vx.
 package zxgen_curry
 
 import (
 	"embed"
-	"encoding/json"
 	"fmt"
 	"math/big"
 	"path/filepath"
@@ -27,10 +26,6 @@ import (
 var templates embed.FS
 
 const (
-	// schemaVersion is the version of the zx_abi.json schema. It must be
-	// incremented on any incompatible change to the schema.
-	schemaVersion = 1
-
 	// The names of the crates against which the generated Rust is written.
 	typesCrate = "vx_types"
 	vdsoCrate  = "vx_vdso"
@@ -46,7 +41,7 @@ const (
 	typesFile = "vx_types_gen.rs"
 	sysFile   = "vx_sys_gen.rs"
 	vdsoFile  = "vx_vdso_gen.rs"
-	abiFile   = "zx_abi.json"
+	leanFile  = "zx.lean"
 )
 
 // Generator provides direct vDSO dispatch bindings for verified components.
@@ -105,96 +100,96 @@ func (gen *Generator) Generate(summary zither.LibrarySummary, outputDir string) 
 		outputs = append(outputs, output)
 	}
 
-	// json formatting:
-	// https://fuchsia.dev/reference/tools/fx/cmd/format-code
-	abiOutput := filepath.Join(outputDir, abiFile)
-	abiJSON, err := json.MarshalIndent(abi, "", "    ")
+	leanOutput := filepath.Join(outputDir, leanFile)
+	leanBytes, err := renderLeanSchema(abi)
 	if err != nil {
 		return nil, err
 	}
-	if err := fidlgen.WriteFileIfChanged(abiOutput, append(abiJSON, '\n')); err != nil {
+	if err := fidlgen.WriteFileIfChanged(leanOutput, leanBytes); err != nil {
 		return nil, err
 	}
-	return append(outputs, abiOutput), nil
+	return append(outputs, leanOutput), nil
 }
 
 //
-// The lowered ABI, which is both serialized as zx_abi.json and consumed by
-// the Rust templates.
+// The lowered ABI consumed by the Rust templates and Lean 4 emitter.
 //
 
 type loweredABI struct {
-	SchemaVersion int             `json:"schema_version"`
-	Library       string          `json:"library"`
-	Consts        []loweredConst  `json:"consts"`
-	Bits          []loweredScalar `json:"bits"`
-	Enums         []loweredScalar `json:"enums"`
-	Aliases       []loweredScalar `json:"aliases"`
-	Structs       []loweredStruct `json:"structs"`
+	Library string
+	Consts  []loweredConst
+	Bits    []loweredScalar
+	Enums   []loweredScalar
+	Aliases []loweredScalar
+	Structs []loweredStruct
 	// Syscalls is given in dispatch-slot order.
-	Syscalls []loweredSyscall `json:"syscalls"`
+	Syscalls []loweredSyscall
 
 	// See Imports().
 	imports []string
 }
 
 type loweredConst struct {
-	Comments []string `json:"-"`
-	Name     string   `json:"name"`
-	RustType string   `json:"rust_type"`
-	// Value is a JSON number, boolean, or string.
-	Value any `json:"value"`
+	Comments []string
+	Name     string
+	RustType string
+	// AliasType is the lowered type name of the FIDL alias through which this
+	// constant was declared (e.g., "ZxSignals"), if any.
+	AliasType string
+	// Value is a decimal integer string, boolean, or string literal value.
+	Value any
 	// RustValue is the Rust expression of the value.
-	RustValue string `json:"-"`
+	RustValue string
 }
 
 // loweredScalar represents a declaration of an integral type: a bits, an
 // enum, or a type alias (including that of a handle).
 type loweredScalar struct {
-	Comments  []string `json:"-"`
-	IRName    string   `json:"ir_name"`
-	RustName  string   `json:"rust_name"`
-	AliasName string   `json:"alias_name"`
+	Comments  []string
+	IRName    string
+	RustName  string
+	AliasName string
 	// RustType is the Rust type under alias.
-	RustType string `json:"rust_type"`
+	RustType string
 	// Members gives the members of a bits or enum, as constants of type
 	// RustName.
-	Members []loweredConst `json:"members,omitempty"`
+	Members []loweredConst
 }
 
 type loweredStruct struct {
-	Comments  []string       `json:"-"`
-	IRName    string         `json:"ir_name"`
-	RustName  string         `json:"rust_name"`
-	AliasName string         `json:"alias_name"`
-	Size      int            `json:"size"`
-	Alignment int            `json:"alignment"`
-	Fields    []loweredField `json:"fields"`
+	Comments  []string
+	IRName    string
+	RustName  string
+	AliasName string
+	Size      int
+	Alignment int
+	Fields    []loweredField
 }
 
 type loweredField struct {
-	Comments []string `json:"-"`
-	RustName string   `json:"rust_name"`
-	RustType string   `json:"rust_type"`
-	Offset   int      `json:"offset"`
+	Comments []string
+	RustName string
+	RustType string
+	Offset   int
+	Size     int
 }
 
 type loweredSyscall struct {
 	// CName is the vDSO symbol name (e.g., "zx_channel_read").
-	CName string `json:"c_name"`
+	CName string
 	// ShortSuffix is CName without its "zx_" prefix (e.g., "channel_read").
-	ShortSuffix string `json:"short_suffix"`
+	ShortSuffix string
 	// UpperName is the upper-cased CName (e.g., "ZX_CHANNEL_READ").
-	UpperName  string         `json:"upper_name"`
-	Slot       int            `json:"slot"`
-	Category   string         `json:"category"`
-	IsVdsoCall bool           `json:"is_vdsocall"`
-	IsConst    bool           `json:"is_const"`
-	IsTestonly bool           `json:"is_testonly"`
-	NoReturn   bool           `json:"noreturn"`
-	Blocking   bool           `json:"blocking"`
-	RustRet    string         `json:"rust_ret"`
-	Params     []loweredParam `json:"params"`
+	UpperName  string
+	Slot       int
+	Category   string
+	IsVdsoCall bool
+	IsConst    bool
+	IsTestonly bool
+	NoReturn   bool
+	Blocking   bool
+	RustRet    string
+	Params     []loweredParam
 }
 
 // RetSuffix gives the Rust return type suffix of the syscall's signature.
@@ -206,19 +201,19 @@ func (s loweredSyscall) RetSuffix() string {
 }
 
 type loweredParam struct {
-	Name     string `json:"name"`
-	RustType string `json:"rust_type"`
+	Name     string
+	RustType string
 	// RegWidth is the AAPCS64 register view of the parameter: "w32" or "x64".
-	RegWidth string   `json:"reg_width"`
-	ParamLoc paramLoc `json:"param_loc"`
+	RegWidth string
+	ParamLoc paramLoc
 }
 
 // paramLoc gives the AAPCS64 location of a parameter: either the index of
 // its general-purpose argument register, or its byte offset within the
 // caller's outgoing stack arguments.
 type paramLoc struct {
-	Kind          string `json:"kind"`
-	IndexOrOffset int    `json:"index_or_offset"`
+	Kind          string
+	IndexOrOffset int
 }
 
 // numArgRegs is the number of AAPCS64 general-purpose argument registers.
@@ -291,14 +286,13 @@ func lower(summary zither.LibrarySummary, allowlist []string) (*loweredABI, erro
 		layouts:     make(map[string]layout),
 	}
 	abi := &loweredABI{
-		SchemaVersion: schemaVersion,
-		Library:       summary.Library.String(),
-		Consts:        []loweredConst{},
-		Bits:          []loweredScalar{},
-		Enums:         []loweredScalar{},
-		Aliases:       []loweredScalar{},
-		Structs:       []loweredStruct{},
-		Syscalls:      []loweredSyscall{},
+		Library:  summary.Library.String(),
+		Consts:   []loweredConst{},
+		Bits:     []loweredScalar{},
+		Enums:    []loweredScalar{},
+		Aliases:  []loweredScalar{},
+		Structs:  []loweredStruct{},
+		Syscalls: []loweredSyscall{},
 	}
 
 	// Summarize() does not order files; sort them for determinism.
@@ -447,6 +441,13 @@ func (l lowerer) lowerConst(c zither.Const) (loweredConst, error) {
 		Comments: c.Comments,
 		Name:     l.constName(zither.UpperCaseWithUnderscores(&c)),
 	}
+	// Built-in FIDL root aliases (such as `byte` or `usize64`) carry
+	// unqualified names and fall back to their underlying primitive `c.Type`.
+	if c.Alias != "" {
+		if name, err := fidlgen.ReadName(c.Alias); err == nil {
+			lowered.AliasType = l.typeName(name)
+		}
+	}
 	switch c.Kind {
 	case zither.TypeKindBool:
 		lowered.RustType = "bool"
@@ -461,7 +462,7 @@ func (l lowerer) lowerConst(c zither.Const) (loweredConst, error) {
 		if err != nil {
 			return loweredConst{}, fmt.Errorf("%s: %w", c.Name, err)
 		}
-		lowered.Value = json.Number(value.String())
+		lowered.Value = value.String()
 		switch c.Kind {
 		case zither.TypeKindBits:
 			lowered.RustType = l.typeName(fidlgen.MustReadName(c.Type))
@@ -487,7 +488,7 @@ func (l lowerer) lowerBits(b zither.Bits) loweredScalar {
 			Comments:  m.Comments,
 			Name:      l.memberConstName(&b, m),
 			RustType:  lowered.RustName,
-			Value:     json.Number(new(big.Int).Lsh(big.NewInt(1), uint(m.Index)).String()),
+			Value:     new(big.Int).Lsh(big.NewInt(1), uint(m.Index)).String(),
 			RustValue: fmt.Sprintf("1 << %d", m.Index),
 		})
 	}
@@ -505,7 +506,7 @@ func (l lowerer) lowerEnum(e zither.Enum) (loweredScalar, error) {
 			Comments:  m.Comments,
 			Name:      l.memberConstName(&e, m),
 			RustType:  lowered.RustName,
-			Value:     json.Number(value.String()),
+			Value:     value.String(),
 			RustValue: m.Value,
 		})
 	}
@@ -550,6 +551,7 @@ func (l lowerer) lowerStruct(s *zither.Struct) (loweredStruct, bool) {
 			RustName: name,
 			RustType: l.rustType(m.Type),
 			Offset:   m.Offset,
+			Size:     m.Type.Size,
 		})
 	}
 	return lowered, true
