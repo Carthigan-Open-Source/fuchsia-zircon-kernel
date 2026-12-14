@@ -532,26 +532,6 @@ macro_rules! vm_ktrace_instant {
 }
 pub use vm_ktrace_instant;
 
-#[macro_export]
-macro_rules! vm_ktrace_duration_begin {
-    ($level:tt, $label:tt $(, $key:tt => $val:expr)* $(,)?) => {
-        if $crate::vm::vm::vm_ktrace_level_enabled!($level) {
-            $crate::ktrace::duration_begin!("kernel:vm", $label $(, $key => $val)*);
-        }
-    };
-}
-pub use vm_ktrace_duration_begin;
-
-#[macro_export]
-macro_rules! vm_ktrace_duration_end {
-    ($level:tt, $label:tt $(, $key:tt => $val:expr)* $(,)?) => {
-        if $crate::vm::vm::vm_ktrace_level_enabled!($level) {
-            $crate::ktrace::duration_end!("kernel:vm", $label $(, $key => $val)*);
-        }
-    };
-}
-pub use vm_ktrace_duration_end;
-
 /// Emits a VM ktrace flow begin event if tracing is enabled at `$level`.
 #[macro_export]
 macro_rules! vm_ktrace_flow_begin {

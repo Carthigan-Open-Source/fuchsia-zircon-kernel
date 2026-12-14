@@ -8,6 +8,7 @@ use crate::counters::define_kcounter;
 use crate::kernel::relaxed_atomic::{RelaxedAtomicI64, RelaxedAtomicU64};
 use crate::kernel::thread;
 use crate::ksync_kernel::TrackedMutex;
+use crate::ktrace;
 use crate::platform_rs::timer::{
     DurationMono, InstantMonoTicks, ticks_per_second, timer_current_mono_ticks,
 };
@@ -17,7 +18,7 @@ use crate::vm::compressor::{
 use crate::vm::lz4_compressor::VmLz4Compressor;
 use crate::vm::page::VmPagePtr;
 use crate::vm::slot_page_storage::VmSlotPageStorage;
-use crate::vm::vm::{vm_ktrace_duration, vm_ktrace_duration_begin, vm_ktrace_duration_end};
+use crate::vm::vm::{vm_ktrace_begin_scope, vm_ktrace_duration};
 use crate::vm::{physmap, pmm};
 use boot_options::{BootOptions, CompressionStorageStrategy, CompressionStrategy};
 use compression_bindings as bindings;
@@ -702,7 +703,7 @@ impl VmCompression {
             return;
         }
 
-        vm_ktrace_duration_begin!(2, "decompress_page");
+        let trace = vm_ktrace_begin_scope!(2, "decompress_page");
         PAGES_DECOMPRESSED.add(1);
         self.decompressions.fetch_add(1);
 
@@ -752,10 +753,10 @@ impl VmCompression {
         // SAFETY: By this function's `# Safety` precondition, `reference` is owned by the caller
         // and not used again, and `src` has gone out of scope.
         unsafe { self.storage.free(reference) };
-        vm_ktrace_duration_end!(
-            2,
-            "decompress_page",
-            "compressed_time_s" => (now.0 - compressed_ticks.0) / ticks_per_second()
+        ktrace::end_scope!(
+            trace,
+            "compressed_time_s" =>
+                now.0.saturating_sub(compressed_ticks.0).max(0) / ticks_per_second()
         );
     }
 
