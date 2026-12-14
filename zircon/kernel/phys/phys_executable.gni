@@ -71,7 +71,16 @@ template("phys_executable") {
     not_needed(invoker, "*")
   } else {
     image_target = target_name
-    executable_target = "_phys_executable.$target_name.executable"
+
+    # Avoid dots before `.executable`: rustc derives temporary `.rcgu.o`
+    # filenames by stripping up to the last two dot-separated extensions from
+    # the output path (https://fxbug.dev/590155776). Replacing both the
+    # separator after `_phys_executable` and any dots in `image_target`
+    # prevents targets like `foo.bar` and `foo.baz` (or all phys_executable()
+    # targets under `_phys_executable.*`) from colliding on the same
+    # `*.rustc_link_symbols.rcgu.o` path during concurrent links.
+    _safe_target_name = string_replace(image_target, ".", "_")
+    executable_target = "_phys_executable_${_safe_target_name}.executable"
 
     # This is the actual linking target.  It creates an ELF file that acts
     # as the debug file but is not used at runtime.
