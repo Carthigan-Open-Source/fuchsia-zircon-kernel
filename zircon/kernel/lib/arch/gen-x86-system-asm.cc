@@ -24,16 +24,18 @@ constexpr arch::AccessPermissions kSupervisorRwx = {
     .executable = true,
 };
 
-// A present, non-terminal PML4 entry: the address bits are added at runtime.
-uint64_t Pml4Entry() {
-  return arch::X86PagingStructure<arch::X86PagingLevel::kPml4Table>{}
+// A present, non-terminal page table entry: the address bits are added at
+// runtime.
+template <arch::X86PagingLevel Level>
+uint64_t NonTerminalEntry() {
+  return arch::X86PagingStructure<Level>{}
       .Set({}, {.present = true, .terminal = false, .access = kSupervisorRwx})
       .reg_value();
 }
 
-// A present, terminal (1GiB page) PDPT entry mapping address 0.
-uint64_t Pdpte1GiB() {
-  return arch::X86PagingStructure<arch::X86PagingLevel::kPageDirectoryPointerTable>{}
+// A present, terminal (2MiB page) PD entry mapping address 0.
+uint64_t Pde2MiB() {
+  return arch::X86PagingStructure<arch::X86PagingLevel::kPageDirectory>{}
       .Set({}, {.present = true, .terminal = true, .access = kSupervisorRwx})
       .reg_value();
 }
@@ -45,7 +47,9 @@ int main(int argc, char** argv) {
       .Register<arch::X86Cr0>("X86_CR0_")
       .Register<arch::X86Cr4>("X86_CR4_")
       .Register<arch::X86ExtendedFeatureEnableRegisterMsr>("X86_EFER_")
-      .Macro("X86_PAGING_PML4E_RWX", Pml4Entry())
-      .Macro("X86_PAGING_PDPTE_1GIB_RWX", Pdpte1GiB())
+      .Macro("X86_PAGING_PML4E_RWX", NonTerminalEntry<arch::X86PagingLevel::kPml4Table>())
+      .Macro("X86_PAGING_PDPTE_RWX",
+             NonTerminalEntry<arch::X86PagingLevel::kPageDirectoryPointerTable>())
+      .Macro("X86_PAGING_PDE_2MIB_RWX", Pde2MiB())
       .Main(argc, argv);
 }

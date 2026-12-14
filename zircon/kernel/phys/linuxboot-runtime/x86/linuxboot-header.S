@@ -5,7 +5,6 @@
 // https://opensource.org/licenses/MIT
 
 #include <lib/arch/asm.h>
-#include <lib/arch/x86/cpuid-asm.h>
 #include <lib/arch/x86/descriptor-asm.h>
 #include <lib/arch/x86/msr.h>
 #include <lib/arch/x86/system-asm.h>
@@ -380,19 +379,6 @@
   // Interrupts should already be disabled, but make sure.
   cli
 
-  // For the sake of convenience and simplicity, we rely on 1GiB pages to set
-  // up an identity map to get us into long mode. We check for that first and
-  // just enter a halt loop.
-  mov $CPUID_EXT_LEAF0, %eax
-  cpuid
-  cmp $CPUID_AMD_FEATURE_LEAF, %eax
-  jb .Lunsupported_cpu
-  mov $CPUID_AMD_FEATURE_LEAF, %eax
-  cpuid
-  and $CPUID_AMD_FEATURE_PAGE1GB, %edx
-  cmp $CPUID_AMD_FEATURE_PAGE1GB, %edx
-  jne .Lunsupported_cpu
-
   // This code has to find its own load address, since the link is
   // position-independent and 32-bit code has no PC-relative addressing modes.
   // The only way is a call, but the 32-bit boot protocol provides no stack.
@@ -402,18 +388,29 @@
   call .Lpc
 .Lpc:
   // With this, %ebp holds the runtime address of .Lpc, and we can compute the
-  // runtime address of a symbols as `(sym - .Lpc)(%ebp)`.
+  // runtime address of a symbol as `(sym - .Lpc)(%ebp)`.
   pop %ebp
 
   #define ADDR(sym) ((sym) - .Lpc)(%ebp)
 
   // Fill in the runtime addresses that the position-independent link can't
-  // put into static data: the PML4's pointer to the PDPT, the GDT pointer's
-  // base, and the far pointer to the 64-bit code to jump to below.
+  // put into static data: the PML4's pointer to the PDPT, the PDPT's four
+  // pointers to the 2MiB page directories covering the low 4GiB, the GDT
+  // pointer's base, and the far pointer to the 64-bit code to jump to below.
 
   lea ADDR(gLinuxbootPdpt), %eax
   or $X86_PAGING_PML4E_RWX, %eax
   mov %eax, ADDR(gLinuxbootPml4)
+
+  lea ADDR(gLinuxbootPds), %eax
+  or $X86_PAGING_PDPTE_RWX, %eax
+  lea ADDR(gLinuxbootPdpt), %edi
+  mov $4, %ecx
+.Lfill_pdpt:
+  mov %eax, (%edi)
+  add $0x1000, %eax
+  add $8, %edi
+  loop .Lfill_pdpt
 
   lea ADDR(gLinuxbootGdt), %eax
   mov %eax, ADDR(gLinuxbootGdtr + 2)
@@ -450,10 +447,6 @@
   // Jumping into the 64-bit code segment finishes the switch.
   ljmpl *ADDR(gLinuxbootFarPtr)
 #undef ADDR
-
-.Lunsupported_cpu:
-  hlt
-  jmp .Lunsupported_cpu
 .end_function
 
 # Add the in-kernel config file, which is gzipped.
@@ -511,21 +504,31 @@
   .short LINUXBOOT_CODE64_SEL
 .end_object
 
-// This page table identity-maps the low 512GiB using 1GiB pages, which covers
-// everything the 16-bit and 32-bit protocols could possibly hand us, since
-// they are limited to 32-bit addresses (i.e., those below 4GiB). The 64-bit
-// entry replaces it with page tables built from the memory map soon enough.
-// Only the single PML4 entry needs an address that isn't known at link time;
-// Linux32Entry fills that in. Everything else is static.f
+// This page table identity-maps the low 4GiB using 2MiB pages (which are
+// architecturally required in x86-64 long mode, unlike 1GiB pages that may be
+// absent under TCG or older nested KVM hosts). That covers everything the
+// 16-bit and 32-bit protocols pass us, since they are limited to 32-bit
+// addresses (the 64-bit protocol enters at Linux64Entry with the boot loader's
+// own page tables). ArchSetUpIdentityMap() soon replaces these tables with a
+// full-RAM map allocated from its .bss bootstrap buffer.
+//
+// These tables live in `data` rather than `bss` because start.S zeroes .bss
+// while still executing on them. Keeping gLinuxbootPml4 and gLinuxbootPdpt
+// zero-filled also ensures Linux32Entry's 32-bit stores leave the upper halves
+// and unused entries zero; everything else is static.
 .object gLinuxbootPml4, data, align=0x1000
   .skip 0x1000, 0
 .end_object
 
 .object gLinuxbootPdpt, data, align=0x1000
-  .set .Lpdpte_address, 0
-  .rept 512
-    .quad .Lpdpte_address | X86_PAGING_PDPTE_1GIB_RWX
-    .set .Lpdpte_address, .Lpdpte_address + (1 << 30)
+  .skip 0x1000, 0
+.end_object
+
+.object gLinuxbootPds, data, align=0x1000
+  .set .Lpde_address, 0
+  .rept 4 * 512
+    .quad .Lpde_address | X86_PAGING_PDE_2MIB_RWX
+    .set .Lpde_address, .Lpde_address + (1 << 21)
   .endr
 .end_object
 
