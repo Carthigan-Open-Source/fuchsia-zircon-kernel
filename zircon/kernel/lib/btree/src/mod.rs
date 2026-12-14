@@ -163,7 +163,9 @@ mod util;
 
 #[cfg(not(is_kernel))]
 pub use tree::{BTree, Cursor, CursorMut, Iter, IterMut};
-pub use tree::{DEFAULT_DATA_BITS, DEFAULT_NODE_SIZE, LeafAction, SubtreeAction, Utilization};
+pub use tree::{
+    DEFAULT_DATA_BITS, DEFAULT_NODE_SIZE, LeafAction, LeafIter, SubtreeAction, Utilization,
+};
 pub use util::{Allocator, InsertError, Key, NoopObserver, Observer};
 
 /// A dense ordered container with inline owned values and fallible node allocation, defaulting to

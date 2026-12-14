@@ -5,7 +5,7 @@
 // https://opensource.org/licenses/MIT
 
 use core::fmt;
-use core::mem::ManuallyDrop;
+use core::mem::{ManuallyDrop, MaybeUninit};
 use core::ptr::{self, NonNull};
 
 /// Plain ordered keys. `MIN` must compare less than or equal to every key.
@@ -142,7 +142,7 @@ impl<V: fmt::Debug> core::error::Error for InsertError<V> {}
 /// A key and its slot: a custom type rather than a pair, for readability. The slot holds
 /// the value in a leaf node and the child link in an intermediate node. `Item` has no `Drop` and
 /// a leaf's value is held as `ManuallyDrop<V>`, so dropping a leaf item leaks its value: the owner
-/// of a leaf item must extract the value with `into_value()`.
+/// of a leaf item must extract the value, as `NodeRef::take_value` does.
 #[repr(C)]
 pub(super) struct Item<K, V> {
     pub key: K,
@@ -164,6 +164,7 @@ impl<K, V> Item<K, V> {
     }
     /// # Safety
     /// This must be a leaf item whose value has not been moved out.
+    #[cfg(test)]
     pub unsafe fn into_value(self) -> V {
         // SAFETY: The caller guarantees this is a leaf item whose owned value has not been moved
         // out.
@@ -201,9 +202,11 @@ const MAX_PATH: usize = 8;
 /// This implementation has a fixed maximum depth (`MAX_PATH`). If an operation would exceed this
 /// depth, it must be detected and failed before it occurs.
 pub(super) struct PathTracker<N: Copy> {
+    // Safety invariant: `next <= nodes <= MAX_PATH as u32`, and `path[..nodes as usize]` are
+    // initialized.
     nodes: u32,
     next: u32,
-    path: [Position<N>; MAX_PATH],
+    path: [MaybeUninit<Position<N>>; MAX_PATH],
 }
 impl<N: Copy> Default for PathTracker<N> {
     fn default() -> Self {
@@ -212,33 +215,64 @@ impl<N: Copy> Default for PathTracker<N> {
 }
 impl<N: Copy> PathTracker<N> {
     pub const MAX_PATH: usize = MAX_PATH;
+    #[inline]
     pub fn new() -> Self {
-        Self { nodes: 0, next: 0, path: [Position::default(); MAX_PATH] }
+        Self { nodes: 0, next: 0, path: [const { MaybeUninit::uninit() }; MAX_PATH] }
     }
+    #[inline]
     pub fn push(&mut self, position: Position<N>) {
-        assert!((self.next as usize) < MAX_PATH);
-        self.path[self.next as usize] = position;
-        self.next += 1;
-        self.nodes = self.next;
+        // Out of line so the panic setup stays off the hot callers; cold as it only runs on a bug.
+        #[cold]
+        #[inline(never)]
+        fn path_overflow() -> ! {
+            panic!("path overflow");
+        }
+        // `next` is read once: the write below would otherwise force a reload.
+        let next = self.next;
+        if (next as usize) >= MAX_PATH {
+            path_overflow();
+        }
+        self.path[next as usize].write(position);
+        let new_next = next + 1;
+        self.next = new_next;
+        self.nodes = new_next;
     }
+    #[inline]
     pub fn try_pop(&mut self) -> Option<Position<N>> {
         // One compare: an empty path wraps to u32::MAX, and the proven `i < MAX_PATH` makes the
         // array access below check-free.
         let i = self.next.wrapping_sub(1);
         if i < MAX_PATH as u32 {
             self.next = i;
-            Some(self.path[i as usize])
+            // SAFETY: `push` initializes slot `i` before raising `nodes` above it, and `next`
+            // never exceeds `nodes`. `self.next` was just set to `i`, which is the old `next`
+            // minus one, so `i < old next <= nodes` and slot `i` is initialized. `Position<N>` is
+            // `Copy`, so `assume_init` copies the value out and leaves slot `i` initialized for a
+            // later `reset_path`.
+            Some(unsafe { self.path[i as usize].assume_init() })
         } else {
             None
         }
     }
+    #[inline]
     pub fn pop(&mut self) -> Position<N> {
-        self.try_pop().expect("missing ancestor")
+        // Out of line so the panic setup stays off the hot callers; cold as it only runs on a bug.
+        #[cold]
+        #[inline(never)]
+        fn missing_ancestor() -> ! {
+            panic!("missing ancestor");
+        }
+        match self.try_pop() {
+            Some(position) => position,
+            None => missing_ancestor(),
+        }
     }
+    #[inline]
     pub fn is_full(&self) -> bool {
         self.nodes as usize == Self::MAX_PATH
     }
     /// Resets back to the start of the path, allowing it to be popped again.
+    #[inline]
     pub fn reset_path(&mut self) {
         self.next = self.nodes;
     }
@@ -312,11 +346,25 @@ impl<'a, A: Allocator + ?Sized> Allocations<'a, A> {
     /// `size` from this queue's allocator, and is no longer tracked by the queue.
     #[must_use]
     pub fn take_next(&mut self, size: usize) -> NonNull<u8> {
-        let block = self.head.expect("insertion must reserve before modifying the tree");
+        // Out of line so the panic setup stays off the hot callers; cold as it only runs on a bug.
+        #[cold]
+        #[inline(never)]
+        fn missing_reservation() -> ! {
+            panic!("insertion must reserve before modifying the tree");
+        }
+        // Out of line so the panic setup stays off the hot callers; cold as it only runs on a bug.
+        #[cold]
+        #[inline(never)]
+        fn reservation_size_mismatch() -> ! {
+            panic!("reservation size mismatch");
+        }
+        let Some(block) = self.head else { missing_reservation() };
         // SAFETY: By the queue's safety invariant, `block` is a live, exclusively owned allocation
         // starting with an initialized `Allocation` header.
         unsafe {
-            assert!((*block.as_ptr()).size == size);
+            if (*block.as_ptr()).size != size {
+                reservation_size_mismatch();
+            }
             self.head = (*block.as_ptr()).next;
         }
         if self.head.is_none() {
@@ -324,19 +372,22 @@ impl<'a, A: Allocator + ?Sized> Allocations<'a, A> {
         }
         block.cast()
     }
-    /// Returns a block to the allocator that the reservations come from, which this queue borrows
-    /// exclusively.
+    /// Returns a block to this queue's allocator.
     ///
     /// # Safety
     /// As for `Allocator::deallocate`: `ptr` must be a live, exclusively owned block (no live
-    /// references or concurrent accesses) returned by this queue's allocator for exactly `size`
-    /// bytes, must not be a block still held by this queue, and must not be used or deallocated
-    /// again after this call.
-    pub unsafe fn deallocate(&mut self, size: usize, ptr: NonNull<u8>) {
-        // SAFETY: The caller guarantees `ptr` is a live, exclusively owned block allocated by
-        // `self.allocator` for `size` bytes, is not held by this queue, and will not be used or
-        // deallocated again.
+    /// references or concurrent accesses) returned by this queue's allocator for `size` bytes,
+    /// must not be held by this queue, and must not be used or deallocated again.
+    pub(super) unsafe fn deallocate(&mut self, size: usize, ptr: NonNull<u8>) {
+        // SAFETY: The caller guarantees the block contract of `Allocator::deallocate` for
+        // `self.allocator`.
         unsafe { self.allocator.deallocate(size, ptr) }
+    }
+    /// Ends the queue after a successful insert, in which every reservation was taken, so there is
+    /// nothing for `drop` to free.
+    pub(super) fn finish(self) {
+        debug_assert!(self.head.is_none(), "an insertion left reservations untaken");
+        core::mem::forget(self);
     }
 }
 impl<A: Allocator + ?Sized> Drop for Allocations<'_, A> {
@@ -507,6 +558,28 @@ mod tests {
     }
 
     #[test]
+    fn allocations_deallocate_and_finish() {
+        let mut alloc = CountingAllocator::default();
+        let mut allocations = Allocations::new(&mut alloc);
+        assert!(allocations.reserve(64));
+        assert!(allocations.reserve(128));
+        assert_eq!(allocations.allocator.live, 2);
+        let first = allocations.take_next(64);
+        let second = allocations.take_next(128);
+        // SAFETY: By `take_next`'s safety-usable invariant, `first` is a live, exclusively owned
+        // 64-byte allocation from `allocations`'s allocator that the queue no longer tracks. It
+        // has no live references and is not used or deallocated again.
+        unsafe { allocations.deallocate(64, first) };
+        assert_eq!(allocations.allocator.live, 1);
+        // SAFETY: As above for `second`, a 128-byte allocation.
+        unsafe { allocations.deallocate(128, second) };
+        assert_eq!(allocations.allocator.live, 0);
+        // Every reservation was taken, so finishing leaves nothing to free.
+        allocations.finish();
+        assert_eq!(alloc.live, 0);
+    }
+
+    #[test]
     fn allocations_drop_frees_unused() {
         let mut alloc = CountingAllocator::default();
         {
@@ -520,7 +593,7 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "(*block.as_ptr()).size == size")]
+    #[should_panic(expected = "reservation size mismatch")]
     fn allocations_take_wrong_size_panics() {
         let mut alloc = CountingAllocator::default();
         let mut allocations = Allocations::new(&mut alloc);
@@ -534,23 +607,6 @@ mod tests {
         let mut alloc = CountingAllocator::default();
         let mut allocations = Allocations::new(&mut alloc);
         let _ = allocations.reserve(24);
-    }
-
-    #[test]
-    fn allocations_deallocate_returns_block() {
-        let mut alloc = CountingAllocator::default();
-        {
-            let mut allocations = Allocations::new(&mut alloc);
-            assert!(allocations.reserve(64));
-            assert_eq!(allocations.allocator.live, 1);
-            let block = allocations.take_next(64);
-            // SAFETY: By `take_next`'s safety-usable invariant, `block` is a live, exclusively
-            // owned 64-byte allocation from `allocations`'s allocator no longer tracked by the
-            // queue, has no live references, and is not used or deallocated again.
-            unsafe { allocations.deallocate(64, block) };
-            assert_eq!(allocations.allocator.live, 0);
-        }
-        assert_eq!(alloc.live, 0);
     }
 
     #[test]

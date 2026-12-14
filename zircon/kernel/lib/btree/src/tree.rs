@@ -4,10 +4,10 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-use core::fmt;
 use core::marker::PhantomData;
-use core::mem::{self, ManuallyDrop};
+use core::mem::MaybeUninit;
 use core::ptr::{self, NonNull};
+use core::{fmt, mem};
 
 use super::node::NodeRef;
 use super::util::{
@@ -21,6 +21,23 @@ type Location<K, V, O, const N: usize, const C: bool, const PB: usize, const NB:
     Position<TreeNode<K, V, O, N, C, PB, NB>>;
 type Path<K, V, O, const N: usize, const C: bool, const PB: usize, const NB: usize> =
     PathTracker<TreeNode<K, V, O, N, C, PB, NB>>;
+
+/// What the walk up a full leaf does at one node: see `BTree::next_step`.
+enum Step<T> {
+    /// The node has room for the item.
+    Room,
+    /// The node is a root that can be moved into a node of `new_size` bytes.
+    GrowRoot { new_size: usize },
+    /// The node is a root of full size, to be split under a new root.
+    SplitRoot,
+    /// Hand items to `right`, the sibling after the node, which has room; `parent` is the slot of
+    /// the node in its parent.
+    RotateRight { parent: Position<T>, right: T },
+    /// As `RotateRight`, to `left`, the sibling before the node.
+    RotateLeft { parent: Position<T>, left: T },
+    /// Split the node, and insert the new right-hand half at the slot after `parent`.
+    Split { parent: Position<T> },
+}
 
 /// Unwraps a node that the tree's structure guarantees: the root of a nonempty tree, the endpoint
 /// links of an intermediate root, a path entry, or the leaf of a valid position. Checked only with
@@ -44,6 +61,13 @@ unsafe fn node_of<
     btree_check!(C, node.is_some(), "missing node");
     // SAFETY: The caller guarantees the node exists.
     unsafe { node.unwrap_unchecked() }
+}
+
+// Out of line so the panic setup stays off the hot callers; cold as it only runs on a bug.
+#[cold]
+#[inline(never)]
+fn invalid_cursor() -> ! {
+    panic!("invalid cursor");
 }
 
 /// The node size of a tree that does not choose one: the default `NODE_SIZE` of every type here.
@@ -202,18 +226,18 @@ impl<
     /// Returns a cursor to the first item, or `end()` if the tree is empty.
     #[inline]
     pub fn first(&self) -> Cursor<'_, K, V, O, A, N, C, PB, NB> {
-        Cursor { tree: self, pos: self.first_position() }
+        Cursor { pos: self.first_position(), _tree: PhantomData }
     }
     /// Returns a cursor to the last item, or `end()` if the tree is empty.
     #[inline]
     pub fn last(&self) -> Cursor<'_, K, V, O, A, N, C, PB, NB> {
-        Cursor { tree: self, pos: self.last_position() }
+        Cursor { pos: self.last_position(), _tree: PhantomData }
     }
     /// Returns the past-the-end cursor. It names no item; `move_prev` from it reaches the last
     /// item.
     #[inline]
     pub fn end(&self) -> Cursor<'_, K, V, O, A, N, C, PB, NB> {
-        Cursor { tree: self, pos: self.end_position() }
+        Cursor { pos: self.end_position(), _tree: PhantomData }
     }
     /// As [`first`](Self::first), with an exclusive cursor.
     #[inline]
@@ -234,61 +258,124 @@ impl<
         CursorMut { tree: self, pos }
     }
     /// Return a cursor to the item whose key is exactly `key`, or `end()` if no such item.
+    #[inline]
     pub fn find(&self, key: &K) -> Cursor<'_, K, V, O, A, N, C, PB, NB> {
-        Cursor { tree: self, pos: self.find_position(key) }
+        Cursor { pos: self.find_position(*key), _tree: PhantomData }
     }
     /// Return a cursor to the first item whose key is greater than or equal to `key`, or `end()`
     /// if no such item.
+    #[inline]
     pub fn lower_bound(&self, key: &K) -> Cursor<'_, K, V, O, A, N, C, PB, NB> {
-        let mut pos = self.upper_bound_slot_internal(key, None, None);
-        // In the case where the key exists we may have overshot with upper_bound, so check the
-        // previous slot (if it exists).
-        // SAFETY: `pos` is in a live leaf of this borrowed tree (possibly one past its items), or
-        // has no node for an empty tree.
-        unsafe { pos.move_prev() };
-        // SAFETY: `position_valid(pos)` ensures `pos.node` is a live leaf and `pos.index` is a
-        // valid item index, so its key is readable.
-        let before = unsafe { Self::position_valid(pos).then(|| node_of(pos.node).key(pos.index)) };
-        if before.is_none_or(|found| found < *key) {
-            // SAFETY: `pos` belongs to a live leaf of this borrowed tree, or has no node.
-            unsafe { pos.move_next() };
+        Cursor { pos: self.lower_bound_position(*key), _tree: PhantomData }
+    }
+    /// The position of the first item whose key is greater than or equal to `key`, or the end
+    /// position.
+    #[inline]
+    fn lower_bound_position(&self, key: K) -> Location<K, V, O, N, C, PB, NB> {
+        let Some(mut cur) = self.root else {
+            return Position::default();
+        };
+        // SAFETY: Each child is owned by the live tree, every intermediate node has at least two
+        // children, and `child_index` returns a valid child index whatever `Ord` does.
+        // Intermediate slot `i` holds child `i`'s lower bound, so the leaf reached is the only one
+        // that can hold the first key not below `key`, or the one just before it, in which case
+        // `wrap_to_next` moves to the first item of the next leaf.
+        unsafe {
+            while !cur.is_leaf() {
+                cur = cur.child(cur.child_index(key));
+            }
+            let mut pos = Position { node: Some(cur), index: cur.lower_bound(key) };
+            pos.wrap_to_next();
+            pos
         }
-        Cursor { tree: self, pos }
     }
     /// Return a cursor to the first item whose key is strictly greater than `key`, or `end()` if
     /// no such item.
+    #[inline]
     pub fn upper_bound(&self, key: &K) -> Cursor<'_, K, V, O, A, N, C, PB, NB> {
-        let mut pos = self.upper_bound_slot_internal(key, None, None);
+        Cursor { pos: self.upper_bound_position(*key), _tree: PhantomData }
+    }
+    /// The position of the first item whose key is strictly greater than `key`, or the end
+    /// position.
+    #[inline]
+    fn upper_bound_position(&self, key: K) -> Location<K, V, O, N, C, PB, NB> {
+        let mut pos = self.upper_bound_slot_internal(key, None);
         // upper_bound_slot_internal may return an invalid index to a leaf node, in which case need
         // to update to make it valid. See the helper method for more details.
         // SAFETY: The slot is in a live leaf of this borrowed tree, or has no node (empty tree).
         unsafe {
             pos.wrap_to_next();
         }
-        Cursor { tree: self, pos }
+        pos
+    }
+    /// Return a cursor to the last item whose key is less than or equal to `key`, or a cursor
+    /// before the first item (not valid, and `move_next` moves it to the first item) if no such
+    /// item, which is also the case for an empty tree.
+    ///
+    /// This is [`upper_bound`](Self::upper_bound) followed by `move_prev`, without stepping
+    /// through the next leaf and back when the upper bound is not the first slot of its leaf.
+    #[inline]
+    pub fn find_le(&self, key: &K) -> Cursor<'_, K, V, O, A, N, C, PB, NB> {
+        Cursor { pos: self.find_le_position(*key), _tree: PhantomData }
+    }
+    /// The position of the last item whose key is less than or equal to `key`, or the position
+    /// before the first item.
+    #[inline]
+    fn find_le_position(&self, key: K) -> Location<K, V, O, N, C, PB, NB> {
+        let mut pos = self.upper_bound_slot_internal(key, None);
+        if pos.node.is_some() && pos.index > 0 {
+            // The upper bound is in this leaf, so the item before it is too, and below its count.
+            pos.index -= 1;
+        } else {
+            core::hint::cold_path();
+            // SAFETY: `pos` is in a live leaf of this borrowed tree, or has no node for an empty
+            // tree.
+            unsafe { pos.move_prev() };
+        }
+        pos
+    }
+    /// As [`find_le`](Self::find_le), with an exclusive cursor.
+    #[inline]
+    pub fn find_le_mut(&mut self, key: &K) -> CursorMut<'_, K, V, O, A, N, C, PB, NB> {
+        let pos = self.find_le_position(*key);
+        CursorMut { tree: self, pos }
     }
     /// As [`find`](Self::find), with an exclusive cursor.
+    #[inline]
     pub fn find_mut(&mut self, key: &K) -> CursorMut<'_, K, V, O, A, N, C, PB, NB> {
-        let pos = self.find_position(key);
+        let pos = self.find_position(*key);
         CursorMut { tree: self, pos }
     }
     /// As [`lower_bound`](Self::lower_bound), with an exclusive cursor.
+    #[inline]
     pub fn lower_bound_mut(&mut self, key: &K) -> CursorMut<'_, K, V, O, A, N, C, PB, NB> {
-        let pos = self.lower_bound(key).pos;
+        let pos = self.lower_bound_position(*key);
         CursorMut { tree: self, pos }
     }
     /// As [`upper_bound`](Self::upper_bound), with an exclusive cursor.
+    #[inline]
     pub fn upper_bound_mut(&mut self, key: &K) -> CursorMut<'_, K, V, O, A, N, C, PB, NB> {
-        let pos = self.upper_bound(key).pos;
+        let pos = self.upper_bound_position(*key);
         CursorMut { tree: self, pos }
     }
     /// Returns the value stored with exactly `key`, if any.
+    #[inline]
     pub fn get(&self, key: &K) -> Option<&V> {
-        self.find(key).value()
+        let (node, index) = self.find_item(*key)?;
+        // SAFETY: `find_item` returns a live leaf of this shared tree and an index below its
+        // count, so the item is initialized, and the shared borrow keeps it unmodified.
+        Some(unsafe { &*node.get(index).slot.value })
+    }
+    /// Returns the key and value of the last item whose key is less than or equal to `key`, or
+    /// `None` if there is no such item.
+    #[inline]
+    pub fn get_le(&self, key: &K) -> Option<(K, &V)> {
+        self.find_le(key).get()
     }
     /// Returns whether the tree holds an item with exactly `key`.
+    #[inline]
     pub fn contains_key(&self, key: &K) -> bool {
-        self.find(key).is_valid()
+        self.find_item(*key).is_some()
     }
     /// Inserts the provided value using the specified key, returning a cursor to the new item.
     ///
@@ -303,21 +390,107 @@ impl<
         key: K,
         value: V,
     ) -> Result<CursorMut<'_, K, V, O, A, N, C, PB, NB>, InsertError<V>> {
-        // SAFETY: `Item::new` makes a new leaf item owning `value`.
-        let pos = self.mutate(|tree| unsafe { tree.insert_internal(Item::new(key, value)) })?;
+        let mut pos = MaybeUninit::uninit();
+        // SAFETY: `mutate` detaches the tree when a panic can unwind.
+        self.mutate(|tree| unsafe { tree.insert_internal(key, value, Some(&mut pos)) })?;
+        // SAFETY: `insert_internal` wrote `pos` on success.
+        let pos = unsafe { pos.assume_init() };
         // Checks that the returned position is the one `find` gives for the key. This searches the
         // tree again, so it is made with `VALIDATE` only.
-        btree_check!(C, pos == self.find_position(&key));
+        btree_check!(C, pos == self.find_position(key));
         Ok(CursorMut { tree: self, pos })
+    }
+    /// As [`insert`](Self::insert) without the cursor. Returns `Ok` or the insertion error.
+    /// Prefer this to `insert` when the new item's position is not needed: no cursor is returned
+    /// through memory, and no position is kept.
+    #[inline]
+    pub fn insert_value(&mut self, key: K, value: V) -> Result<(), InsertError<V>> {
+        // SAFETY: `mutate` detaches the tree when a panic can unwind.
+        self.mutate(|tree| unsafe { tree.insert_internal(key, value, None) })
     }
     /// Removes the item whose key is exactly `key` and returns ownership of it, or `None` if there
     /// is no such item.
+    #[inline]
     pub fn remove(&mut self, key: &K) -> Option<(K, V)> {
-        self.find_mut(key).remove()
+        let (node, index) = self.find_item(*key)?;
+        // SAFETY: `find_item` returns an item of this exclusively borrowed tree.
+        let (_, key, value) = unsafe { self.remove_at(Position { node: Some(node), index }) };
+        Some((key, value))
+    }
+    /// Removes the item whose key is exactly `key` and drops it, returning whether there was one.
+    /// Prefer this to `remove` when the item is not needed: no `(K, V)` is returned through memory.
+    #[inline]
+    pub fn remove_key(&mut self, key: &K) -> bool {
+        if let Some(root) = self.intermediate_root() {
+            // SAFETY: `root` is the root of this exclusively borrowed tree, and it is not a leaf.
+            return unsafe { self.remove_walk(root, *key) };
+        }
+        let Some((node, index)) = self.find_item(*key) else {
+            return false;
+        };
+        // SAFETY: `find_item` returns an item of this exclusively borrowed tree.
+        drop(unsafe { self.remove_at(Position { node: Some(node), index }) });
+        true
+    }
+    /// The root if the tree has more than one level, so that removing from it needs the ancestors
+    /// of the leaf.
+    #[inline]
+    fn intermediate_root(&self) -> Option<TreeNode<K, V, O, N, C, PB, NB>> {
+        // SAFETY: The root of this shared tree is live.
+        self.root.filter(|root| unsafe { !root.is_leaf() })
+    }
+    /// Removes the item whose key is exactly `key` from a tree with more than one level, in one
+    /// descent that records the ancestors of its leaf, and drops it once the tree is restored.
+    /// Returns whether there was such an item. It does not return the item, which `remove_key`
+    /// does not need: returning it makes this function and its callers larger.
+    ///
+    /// # Safety
+    /// `root` is the root of `self`, and it is an intermediate node: `erase_in_path` forbids a
+    /// root leaf.
+    // Not inlined: this is where the `PathTracker` lives for a removal by key, so the callers
+    // reserve no `PathTracker` and the search is not repeated to find the ancestors.
+    #[inline(never)]
+    unsafe fn remove_walk(&mut self, root: TreeNode<K, V, O, N, C, PB, NB>, key: K) -> bool {
+        #[cfg(test)]
+        removal_stats::walk();
+        let removed = self.mutate(|tree| {
+            let mut path = PathTracker::new();
+            // SAFETY: The caller guarantees that `root` is the live root of this tree, and `mutate`
+            // keeps its nodes.
+            let pos = unsafe { tree.upper_bound_slot_from(root, key, Some(&mut path)) };
+            // SAFETY: A search from a live root ends at a leaf.
+            let node = unsafe { node_of(pos.node) };
+            if pos.index == 0 {
+                return None;
+            }
+            let index = pos.index - 1;
+            // SAFETY: `node` is a live leaf of this tree and `index` is below its count.
+            if unsafe { node.key(index) } != key {
+                return None;
+            }
+            // SAFETY: `index` names an initialized item of the exclusively borrowed tree, and this
+            // is the only move of its value.
+            let value = unsafe { node.take_value(index) };
+            // SAFETY: The item at `index` of `node` had its value moved out, and nothing reads or
+            // drops it before `erase_in_path` erases the slot. `node` is a live non-root leaf (the
+            // root is intermediate and the search ended at a leaf), and `path` holds its
+            // ancestors from the one search that reached it, with nothing since pushed or popped.
+            // The result is only used by the check below, so it is only tracked with `VALIDATE`.
+            let _next = unsafe { tree.erase_in_path::<C>(node, index, &mut path) };
+            // Checks that the returned position is the upper bound of the removed key. This
+            // searches the tree again, so it is made with `VALIDATE` only.
+            btree_check!(C, _next == tree.upper_bound_position(key));
+            Some(value)
+        });
+        removed.is_some()
     }
     /// Clears all content from the tree, returning it to the empty state. Every value is dropped.
+    /// An empty tree, as in the drop of a tree that was never filled, is left alone inline.
+    #[inline]
     pub fn clear(&mut self) {
-        self.mutate(|tree| tree.clear_internal());
+        if self.root.is_some() {
+            self.mutate(|tree| tree.clear_internal());
+        }
     }
     /// Returns a double-ended iterator over the items in key order.
     #[inline]
@@ -332,16 +505,21 @@ impl<
     ///
     /// `leaf` is called for each leaf node with an iterator over the items in the leaf.
     ///
+    /// Both receive `context` mutably, so they can share the walk's state. It is only ever
+    /// reborrowed for the duration of one callback, never stored or moved, so it may be unsized
+    /// (for example a slice or a `dyn` trait object).
+    ///
     /// Both can return `Stop` to terminate the walk early and return `Ok`. Any error will also
     /// terminate the walk and be returned to the caller.
-    pub fn walk<'a, E, Subtree, Leaf>(
+    pub fn walk<'a, T: ?Sized, E, Subtree, Leaf>(
         &'a self,
+        context: &mut T,
         mut subtree: Subtree,
         mut leaf: Leaf,
     ) -> Result<(), E>
     where
-        Subtree: FnMut(&'a O::State) -> Result<SubtreeAction, E>,
-        Leaf: FnMut(&'a O::State, Iter<'a, K, V, O, A, N, C, PB, NB>) -> Result<LeafAction, E>,
+        Subtree: FnMut(&mut T, &'a O::State) -> Result<SubtreeAction, E>,
+        Leaf: FnMut(&mut T, &'a O::State, LeafIter<'a, K, V>) -> Result<LeafAction, E>,
     {
         let Some(root) = self.root else {
             return Ok(());
@@ -364,7 +542,7 @@ impl<
             };
             if !is_leaf {
                 // Evaluate the intermediate node's augmented state.
-                match subtree(state)? {
+                match subtree(context, state)? {
                     SubtreeAction::Descend => {
                         // If the subtree callback succeeds, descend into the first child.
                         // We push the current node (`cur`) and `index` to the path. On the
@@ -381,15 +559,22 @@ impl<
                 }
             } else {
                 // Evaluate the leaf node's content.
-                // SAFETY: `next` is a live leaf, which is never empty, and its links are live.
-                let items = unsafe {
-                    let mut end = Position { node: Some(next), index: next.count() - 1 };
-                    end.move_next();
-                    Iter { tree: self, front: Position { node: Some(next), index: 0 }, end }
-                };
+                // SAFETY: Contract from `LeafIter::new`: `items` is the whole item slice of a live
+                // leaf, all of whose items hold initialized values, and the leaf is neither freed
+                // nor written for `'a`.
+                // Evidence: `is_leaf` is true here, so `next` is a leaf, and `next.items()` returns
+                // exactly its `0..count()` prefix, which by the node invariant holds initialized
+                // `value` slots (a leaf's slots are values, never children). `next` is a live node
+                // of `self`, which is borrowed shared for `'a`, so no `&mut self` operation
+                // (insert, erase, rebalance, `value_mut`) can run for `'a`; the walk and the
+                // callbacks hold only shared access and `BTree`'s nodes have no interior
+                // mutability reachable through `&self`. This also discharges the contract of
+                // `NodeRef::items` (live node, no item in `0..count()` written or mutably
+                // borrowed for `'a`).
+                let items = unsafe { LeafIter::new(next.items()) };
                 // Leaves have no children, so `Continue` just advances to the next
                 // sibling/ancestor below.
-                if leaf(state, items)? == LeafAction::Stop {
+                if leaf(context, state, items)? == LeafAction::Stop {
                     return Ok(());
                 }
             }
@@ -413,6 +598,10 @@ impl<
     // TODO(https://fxbug.dev/494059275): Provide an option to select between persistently
     // storing this utilization, at the cost of increasing the storage of the BTree struct, and
     // having this be a slow method.
+    // Never inlined: it reserves a full `PathTracker` frame, which would otherwise be added to the
+    // frame of every (debug-only) caller. Cold: it runs only from tests and debug checks.
+    #[cold]
+    #[inline(never)]
     pub fn calculate_utilization_slow(&self) -> Utilization<N> {
         let mut util = Utilization::default();
         let Some(root) = self.root else {
@@ -501,11 +690,19 @@ impl<
 
     // Private helpers.
 
+    #[cfg(panic = "abort")]
+    #[inline(always)]
+    fn mutate<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
+        f(self)
+    }
     /// Detach before user code can run during a mutation. ManuallyDrop deliberately leaks on
     /// unwinding, since an interrupted bitwise transfer need not leave a traversable tree.
+    #[cfg(not(panic = "abort"))]
     fn mutate<R>(&mut self, f: impl FnOnce(&mut BTree<K, V, O, &mut A, N, C, PB, NB>) -> R) -> R {
-        let mut working =
-            ManuallyDrop::new(BTree { root: self.root.take(), allocator: &mut self.allocator });
+        let mut working = mem::ManuallyDrop::new(BTree {
+            root: self.root.take(),
+            allocator: &mut self.allocator,
+        });
         let result = f(&mut working);
         self.root = working.root.take();
         result
@@ -569,27 +766,40 @@ impl<
     /// can result in an index that is one past the end of the items in the node (i.e. an invalid
     /// index) and the caller is responsible for fixing / handling this. An empty tree has no such
     /// node and yields the default position.
-    /// Accepts an optional target node to cease traversing at (this allows finding the parent of
-    /// another node), and an optional PathTracker to record walk for more efficient parent
-    /// finding. `target` is only compared, never dereferenced, which is why this helper is safe.
+    /// Accepts an optional PathTracker to record the walk for more efficient parent finding.
     /// Always inlined: with `VALIDATE` (or debug-build precondition checks) the checks inflate it
     /// past LLVM's inlining threshold, which would cost every search a call.
     #[inline(always)]
     fn upper_bound_slot_internal(
         &self,
-        key: &K,
-        target: Option<TreeNode<K, V, O, N, C, PB, NB>>,
-        mut path: Option<&mut Path<K, V, O, N, C, PB, NB>>,
+        key: K,
+        path: Option<&mut Path<K, V, O, N, C, PB, NB>>,
     ) -> Location<K, V, O, N, C, PB, NB> {
-        let Some(mut cur) = self.root else {
+        let Some(root) = self.root else {
             return Position::default();
         };
-        // SAFETY: Each child is owned by the live tree. child_index never compares the first
-        // bound, so it returns a valid child index whatever `Ord` does (a key below a wrong
-        // `Key::MIN` descends into child 0).
+        // SAFETY: `root` is the root of this tree.
+        unsafe { self.upper_bound_slot_from(root, key, path) }
+    }
+    /// As `upper_bound_slot_internal` for a tree known to be nonempty, searching down from `root`,
+    /// so that the caller's knowledge of the root is not tested again.
+    ///
+    /// # Safety
+    /// `root` is the live root of this tree.
+    #[inline(always)]
+    unsafe fn upper_bound_slot_from(
+        &self,
+        root: TreeNode<K, V, O, N, C, PB, NB>,
+        key: K,
+        mut path: Option<&mut Path<K, V, O, N, C, PB, NB>>,
+    ) -> Location<K, V, O, N, C, PB, NB> {
+        let mut cur = root;
+        // SAFETY: Each child is owned by the live tree and every intermediate node has at least
+        // two children. child_index never compares the first bound, so it returns a valid child
+        // index whatever `Ord` does (a key below a wrong `Key::MIN` descends into child 0).
         unsafe {
             loop {
-                if Some(cur) == target || cur.is_leaf() {
+                if cur.is_leaf() {
                     return Position { node: Some(cur), index: cur.upper_bound(key) };
                 }
                 let index = cur.child_index(key);
@@ -600,31 +810,78 @@ impl<
             }
         }
     }
-    /// The position of the item whose key is exactly `key`, or the end position.
+    /// Searches for `key` down to `target`, recording the intermediate nodes on the way in `path`
+    /// (the ancestors of `target`, if the search reaches it), and returns whether it reached
+    /// `target`. It stops at `target` without searching it, so this is the walk to find the
+    /// ancestors of a node whose position is already known. `target` is only compared, never
+    /// dereferenced, which is why this helper is safe.
+    /// Always inlined for the same reason as `upper_bound_slot_internal`.
+    #[inline(always)]
+    fn record_path_to(
+        &self,
+        key: K,
+        target: TreeNode<K, V, O, N, C, PB, NB>,
+        path: &mut Path<K, V, O, N, C, PB, NB>,
+    ) -> bool {
+        let Some(mut cur) = self.root else {
+            return false;
+        };
+        // SAFETY: Each child is owned by the live tree, and every intermediate node has at
+        // least two children. `child_index` never compares the first bound, so it returns a
+        // valid child index whatever `Ord` does (a key below a wrong `Key::MIN` enters child 0).
+        unsafe {
+            loop {
+                if cur == target {
+                    return true;
+                }
+                if cur.is_leaf() {
+                    return false;
+                }
+                let index = cur.child_index(key);
+                path.push(Position { node: Some(cur), index });
+                cur = cur.child(index);
+            }
+        }
+    }
+    /// The leaf and index of the item whose key is exactly `key`, if any.
     ///
     /// The leaf the search lands in is the only one that can hold `key`, in the slot just before
     /// the upper bound (the same fact that makes duplicate detection O(1) in insert), so this
     /// compares that one slot instead of going through `lower_bound`: one compare on a hit
-    /// instead of two, and no step into the neighbouring leaf on a miss.
-    fn find_position(&self, key: &K) -> Location<K, V, O, N, C, PB, NB> {
-        let pos = self.upper_bound_slot_internal(key, None, None);
+    /// instead of two, and no step into the neighbouring leaf on a miss. Callers that only need
+    /// the item, not a position, use this directly: a miss costs no end position.
+    ///
+    /// # Safety-usable invariant
+    /// When `Some((node, index))` is returned, `node` is a live leaf of `self` and
+    /// `index < node.count()`, so slot `index` holds an initialized value.
+    #[inline]
+    fn find_item(&self, key: K) -> Option<(TreeNode<K, V, O, N, C, PB, NB>, u32)> {
+        let pos = self.upper_bound_slot_internal(key, None);
         match pos.node {
             Some(node) if pos.index > 0 => {
                 // SAFETY: `node` is a live leaf of this shared tree, and `pos.index - 1` is below
                 // its count.
                 let found = unsafe { node.key(pos.index - 1) };
-                if found == *key {
-                    return Position { node: Some(node), index: pos.index - 1 };
+                if found == key {
+                    return Some((node, pos.index - 1));
                 }
+                None
             }
-            _ => {}
+            _ => None,
         }
-        self.end_position()
     }
-    /// Every position that leaves the tree's internals (cursors, iterators, and lower_bound after
-    /// its move_prev) is normalized: an item index below the leaf's count, the MAX_VALUES end
-    /// sentinel, or the u32::MAX before-begin sentinel. So a node and an index below MAX_VALUES
-    /// name an item without loading the leaf's count.
+    /// The position of the item whose key is exactly `key`, or the end position.
+    #[inline]
+    fn find_position(&self, key: K) -> Location<K, V, O, N, C, PB, NB> {
+        match self.find_item(key) {
+            Some((node, index)) => Position { node: Some(node), index },
+            None => self.end_position(),
+        }
+    }
+    /// Every position that leaves the tree's internals (cursors, iterators, and the lower_bound
+    /// and upper_bound searches after their wrap_to_next) is normalized: an item index below the
+    /// leaf's count, the MAX_VALUES end sentinel, or the u32::MAX before-begin sentinel. So a node
+    /// and an index below MAX_VALUES name an item without loading the leaf's count.
     ///
     /// # Safety
     /// `pos.node`, if any, is a live leaf of a borrowed tree.
@@ -657,12 +914,23 @@ impl<
     /// # Safety
     /// `leaf` is a live leaf of an exclusively borrowed tree, and every item up to its count is
     /// initialized (no ownership transfer is in flight).
+    #[inline]
     unsafe fn update_leaf_augmented_state(leaf: TreeNode<K, V, O, N, C, PB, NB>) -> bool {
         // SAFETY: The caller guarantees a live leaf, whose header is readable.
         btree_check!(C, unsafe { leaf.is_leaf() });
         if O::IS_NOOP {
             return false;
         }
+        // SAFETY: As for this function.
+        unsafe { Self::update_leaf_augmented_state_observed(leaf) }
+    }
+    /// The body of `update_leaf_augmented_state` for a real observer. Never inlined, so that the
+    /// unrolled item loop exists once instead of at every caller.
+    ///
+    /// # Safety
+    /// As for `update_leaf_augmented_state`.
+    #[inline(never)]
+    unsafe fn update_leaf_augmented_state_observed(leaf: TreeNode<K, V, O, N, C, PB, NB>) -> bool {
         // SAFETY: The caller guarantees a live, exclusively borrowed leaf whose item prefix is
         // fully initialized, so its values may be read and its state written.
         unsafe {
@@ -694,12 +962,26 @@ impl<
     ///
     /// # Safety
     /// `node` is a live intermediate node of an exclusively borrowed tree.
+    #[inline]
     unsafe fn update_intermediate_augmented_state(node: TreeNode<K, V, O, N, C, PB, NB>) -> bool {
         // SAFETY: The caller guarantees a live intermediate node, whose header is readable.
         btree_check!(C, unsafe { !node.is_leaf() });
         if O::IS_NOOP {
             return false;
         }
+        // SAFETY: As for this function.
+        unsafe { Self::update_intermediate_augmented_state_observed(node) }
+    }
+    /// The body of `update_intermediate_augmented_state` for a real observer. Never inlined, so
+    /// that the fold over the children exists once instead of at every caller, as for
+    /// `update_leaf_augmented_state_observed`.
+    ///
+    /// # Safety
+    /// As for `update_intermediate_augmented_state`.
+    #[inline(never)]
+    unsafe fn update_intermediate_augmented_state_observed(
+        node: TreeNode<K, V, O, N, C, PB, NB>,
+    ) -> bool {
         // SAFETY: The caller guarantees a live intermediate node of an exclusively borrowed tree,
         // so its children's states may be read and its own state written.
         unsafe {
@@ -734,16 +1016,20 @@ impl<
     /// Given an updated node, propagates its changes to its parents up the tree (the ancestors
     /// remaining in `path`). The node itself is not updated.
     ///
+    /// The entries should be the updated node's ancestors, but only for the augmented state to be
+    /// correct; soundness does not need it.
+    ///
     /// # Safety
-    /// Every entry still in `path` is a live intermediate node of one exclusively borrowed tree:
-    /// the updated node's ancestors.
+    /// Every entry still in `path` has `Some` node, a live intermediate node of one tree that the
+    /// caller borrows exclusively.
     unsafe fn propagate_augmented_state(path: &mut Path<K, V, O, N, C, PB, NB>) {
         if O::IS_NOOP {
             return;
         }
         while let Some(parent) = path.try_pop() {
-            // SAFETY: The caller guarantees that the entries remaining in `path` are live
-            // intermediate nodes of an exclusively borrowed tree.
+            // SAFETY: The caller guarantees that each entry remaining in `path` has `Some` node,
+            // a live intermediate node of an exclusively borrowed tree, which meets the contract
+            // of `node_of` and of `update_intermediate_augmented_state`.
             unsafe {
                 let parent = node_of(parent.node);
                 if !Self::update_intermediate_augmented_state(parent) {
@@ -761,7 +1047,8 @@ impl<
         leaf: TreeNode<K, V, O, N, C, PB, NB>,
         path: &mut Path<K, V, O, N, C, PB, NB>,
     ) {
-        // SAFETY: The caller guarantees the leaf contract and that `path` holds its ancestors.
+        // SAFETY: The caller guarantees the leaf contract and that `path` holds its ancestors,
+        // which are live intermediate nodes of the tree, as `propagate_augmented_state` needs.
         unsafe {
             if Self::update_leaf_augmented_state(leaf) {
                 Self::propagate_augmented_state(path);
@@ -777,7 +1064,8 @@ impl<
         node: TreeNode<K, V, O, N, C, PB, NB>,
         path: &mut Path<K, V, O, N, C, PB, NB>,
     ) {
-        // SAFETY: The caller guarantees the node contract and that `path` holds its ancestors.
+        // SAFETY: The caller guarantees the node contract and that `path` holds its ancestors,
+        // which are live intermediate nodes of the tree, as `propagate_augmented_state` needs.
         unsafe {
             if Self::update_augmented_state(node) {
                 Self::propagate_augmented_state(path);
@@ -794,18 +1082,32 @@ impl<
     unsafe fn update_leaf_and_propagate_by_key(
         &mut self,
         leaf: TreeNode<K, V, O, N, C, PB, NB>,
-        key: &K,
+        key: K,
     ) {
         // SAFETY: The caller guarantees the leaf contract for this exclusively borrowed tree. The
         // search records only live intermediate nodes of `self`, whatever `key` is, which is all
         // that propagation needs.
         unsafe {
             if Self::update_leaf_augmented_state(leaf) && Some(leaf) != self.root {
-                let mut path = PathTracker::new();
-                self.upper_bound_slot_internal(key, Some(leaf), Some(&mut path));
-                Self::propagate_augmented_state(&mut path);
+                self.propagate_from_leaf_by_key(leaf, key);
             }
         }
+    }
+    /// Propagates a changed leaf state up to the root, finding the leaf's ancestors by searching
+    /// for `key`. Out of line so that the common unchanged-state path of the caller does not
+    /// reserve the stack for the `PathTracker`.
+    ///
+    /// # Safety
+    /// As for `update_leaf_and_propagate_by_key`, and `leaf` is not the root.
+    // Not inlined: keeps the `PathTracker` stack reservation out of the caller's common path.
+    #[inline(never)]
+    unsafe fn propagate_from_leaf_by_key(&mut self, leaf: TreeNode<K, V, O, N, C, PB, NB>, key: K) {
+        let mut path = PathTracker::new();
+        self.record_path_to(key, leaf, &mut path);
+        // SAFETY: The caller guarantees the leaf contract for this exclusively borrowed tree. The
+        // search recorded only live intermediate nodes of `self` (each `Some`), whatever `key` is
+        // and whether or not it reached `leaf`, which is all that propagation needs.
+        unsafe { Self::propagate_augmented_state(&mut path) };
     }
     /// Updates the state of two arbitrary nodes and their parent, and then propagates the parent
     /// change to the root if required.
@@ -820,11 +1122,20 @@ impl<
         parent: TreeNode<K, V, O, N, C, PB, NB>,
         path: &mut Path<K, V, O, N, C, PB, NB>,
     ) {
+        if O::IS_NOOP {
+            return;
+        }
         // SAFETY: The caller guarantees that each node meets its update contract and that `path`
-        // holds the parent's ancestors.
+        // holds the parent's ancestors, live intermediate nodes of the tree, as
+        // `propagate_augmented_state` needs. Siblings are of one kind, so `left` decides for both.
         unsafe {
-            Self::update_augmented_state(left);
-            Self::update_augmented_state(right);
+            if left.is_leaf() {
+                Self::update_leaf_augmented_state(left);
+                Self::update_leaf_augmented_state(right);
+            } else {
+                Self::update_intermediate_augmented_state(left);
+                Self::update_intermediate_augmented_state(right);
+            }
             if Self::update_intermediate_augmented_state(parent) {
                 Self::propagate_augmented_state(path);
             }
@@ -914,8 +1225,11 @@ impl<
             } else {
                 root.set_prev(node.next());
             }
-            node.set_next(None);
-            node.set_prev(None);
+            // Only a check reads the links again; all callers free the leaf next.
+            if C {
+                node.set_next(None);
+                node.set_prev(None);
+            }
         }
     }
     /// Helper to split the contents of a node into a newly allocated `right` node, and potentially
@@ -935,112 +1249,299 @@ impl<
             let items_to_move = node.count().div_ceil(2);
             let split_index = node.count() - items_to_move;
             let insert_right = target.index > split_index;
-            node.rotate_right(right, items_to_move - u32::from(insert_right));
+            node.move_suffix_to_empty(right, items_to_move - u32::from(insert_right));
             if insert_right {
                 *target = Position { node: Some(right), index: target.index - split_index - 1 };
             }
         }
     }
 
+    /// Inserts `value` with `key` and, on success, writes the new item's position to `pos`, if
+    /// there is one. On failure `pos` is not written. Taking the key and value apart and returning
+    /// only the outcome keeps the result in registers.
+    ///
+    /// An empty tree and a non-full single leaf are handled here, in a frame without the
+    /// `PathTracker`; any other insertion goes to `insert_with_path`.
+    ///
     /// # Safety
-    /// `item` was made by `Item::new`: its slot holds an initialized value.
+    /// The tree is detached for the call, as `mutate` does when a panic can unwind: an unwind from
+    /// the observer, `Ord` or the allocator in the middle of a split then leaks the partial tree
+    /// instead of leaving it observable. That the tree is exclusively borrowed is already known
+    /// from `&mut self`.
+    ///
+    /// On `Ok(())`, `pos` holds the position of the new item in `self`, a normalized one (an index
+    /// below the count of its leaf). `pos` is only ever written whole, with an initialized
+    /// position, so a `pos` that was initialized stays initialized.
     unsafe fn insert_internal(
         &mut self,
-        item: Item<K, V>,
-    ) -> Result<Location<K, V, O, N, C, PB, NB>, InsertError<V>> {
-        // SAFETY: The caller guarantees a leaf item that owns its value, which is either inserted
-        // or handed back. This exclusively borrowed tree keeps every accessed node live. All moves
-        // update counts, and no fallible allocation occurs after the reservation pass.
+        key: K,
+        value: V,
+        pos: Option<&mut MaybeUninit<Location<K, V, O, N, C, PB, NB>>>,
+    ) -> Result<(), InsertError<V>> {
+        // SAFETY: The value is either inserted or handed back. This exclusively borrowed tree
+        // keeps every accessed node live. All moves update counts, and no fallible allocation
+        // occurs after the reservation pass.
         unsafe {
-            // Handle insertion into an empty tree.
-            if self.is_empty() {
-                // Start the root node at the smallest size.
+            let Some(root) = self.root else {
+                // Insertion into an empty tree. Start the root node at the smallest size.
                 let size = TreeNode::<K, V, O, N, C, PB, NB>::SMALLEST_ONE_ITEM_NODE;
                 let Some(block) = self.allocator.allocate(size) else {
                     core::hint::cold_path();
                     // Nothing modified yet, can just abort the operation.
-                    return Err(InsertError::OutOfMemory(item.into_value()));
+                    return Err(InsertError::OutOfMemory(value));
                 };
-                let leaf = TreeNode::<K, V, O, N, C, PB, NB>::init(block, size, true, [item]);
+                let leaf = TreeNode::<K, V, O, N, C, PB, NB>::init(
+                    block,
+                    size,
+                    true,
+                    [Item::new(key, value)],
+                );
+                // Updated before the root is set, so that the compiler knows `leaf` is a leaf.
+                Self::update_leaf_augmented_state(leaf);
                 self.root = Some(leaf);
-                Self::update_augmented_state(leaf);
-                return Ok(Position { node: Some(leaf), index: 0 });
+                if let Some(pos) = pos {
+                    pos.write(Position { node: Some(leaf), index: 0 });
+                }
+                return Ok(());
+            };
+            if root.is_leaf() && !root.is_full() {
+                // The root is the only leaf, so there are no ancestors to record or to update.
+                let index = root.upper_bound(key);
+                // Only the slot before the upper bound can hold the key (see `find_item`).
+                if index > 0 && root.key(index - 1) == key {
+                    core::hint::cold_path();
+                    return Err(InsertError::DuplicateKey(value));
+                }
+                root.insert(index, Item::new(key, value));
+                Self::update_leaf_augmented_state(root);
+                if let Some(pos) = pos {
+                    pos.write(Position { node: Some(root), index });
+                }
+                return Ok(());
             }
+            self.insert_with_path(key, value, pos)
+        }
+    }
+    /// The insertion into a nonempty tree that `insert_internal` does not handle itself: one with
+    /// a full single leaf or with several levels. Records the path of the search, and inserts into
+    /// the leaf found or splits it.
+    ///
+    /// # Safety
+    /// As for `insert_internal`, and the tree is not empty.
+    // Not inlined: keeps the `PathTracker` stack reservation out of the frame of `insert_internal`,
+    // which an insertion into an empty tree or a non-full single leaf does not need.
+    #[inline(never)]
+    unsafe fn insert_with_path(
+        &mut self,
+        key: K,
+        value: V,
+        pos: Option<&mut MaybeUninit<Location<K, V, O, N, C, PB, NB>>>,
+    ) -> Result<(), InsertError<V>> {
+        // SAFETY: As for `insert_internal`.
+        unsafe {
             // Search for the insertion slot.
             let mut path = PathTracker::new();
-            let target = self.upper_bound_slot_internal(&item.key, None, Some(&mut path));
+            let target = self.upper_bound_slot_internal(key, Some(&mut path));
             let node = node_of(target.node);
-            // Only the slot before the upper bound can hold the key (see `find_position`).
-            if target.index > 0 && node.key(target.index - 1) == item.key {
+            // Only the slot before the upper bound can hold the key (see `find_item`).
+            if target.index > 0 && node.key(target.index - 1) == key {
                 core::hint::cold_path();
-                return Err(InsertError::DuplicateKey(item.into_value()));
+                return Err(InsertError::DuplicateKey(value));
             }
             if !node.is_full() {
-                node.insert(target.index, item);
+                node.insert(target.index, Item::new(key, value));
                 Self::update_leaf_and_propagate_augmented_state(node, &mut path);
-                return Ok(target);
+                if let Some(pos) = pos {
+                    pos.write(target);
+                }
+                return Ok(());
             }
             core::hint::cold_path();
-            // The leaf is full, so making room may take new nodes, and allocating them may fail.
-            // Nothing may be modified until every allocation has succeeded, so the walk up the
-            // tree is made twice: once to reserve the nodes, and once more to insert.
-            let mut allocations = Allocations::new(&mut self.allocator);
-            let root = &mut self.root;
-            if Self::insert_upwards::<true>(root, &mut allocations, &mut path, target, None)
-                .is_none()
-            {
-                core::hint::cold_path();
-                return Err(InsertError::OutOfMemory(item.into_value()));
-            }
-            // Put the path back to the start so it can be traversed again.
-            path.reset_path();
-            let pos = Self::insert_upwards::<false>(
-                root,
-                &mut allocations,
-                &mut path,
-                target,
-                Some(item),
-            );
-            Ok(pos.expect("an insertion whose nodes are reserved cannot fail"))
+            self.insert_full_leaf(&mut path, target, key, value, pos)
         }
     }
 
-    /// Makes room for one more item at `target`, a slot of a full leaf, and inserts `item` there.
-    /// Starting at the leaf, the walk goes up the tree for as long as the node it is at is full.
-    /// A full root is moved into a node of twice the size or, once it is at full size, is split
-    /// under a new root, which makes the tree one level deeper. Any other full node hands items
-    /// to a sibling that has room or else is split, which leaves its new right-hand half to be
-    /// inserted into the parent in turn.
-    /// Kept out of line and cold: only an insertion into a full leaf gets here, and each pass has
-    /// one call site, so it would otherwise be inlined, splits and all, into every insertion.
+    /// Inserts `value` with `key` at `target`, a slot of a full leaf, setting `pos` to its
+    /// position, or hands the value back (leaving `pos` unchanged) if the nodes this needs cannot
+    /// be allocated.
+    ///
+    /// Kept out of line so that the node reservations (and the stack space for them) are not part
+    /// of the frame of every insertion: only an insertion into a full leaf gets here.
+    ///
+    /// # Safety
+    /// As for `insert_internal`, and `target` is a slot (an index at most the count) of a full leaf
+    /// of this nonempty tree, with `path` holding that leaf's ancestors as the search for the slot
+    /// recorded them.
+    #[cold]
+    #[inline(never)]
+    unsafe fn insert_full_leaf(
+        &mut self,
+        path: &mut Path<K, V, O, N, C, PB, NB>,
+        target: Location<K, V, O, N, C, PB, NB>,
+        key: K,
+        value: V,
+        pos: Option<&mut MaybeUninit<Location<K, V, O, N, C, PB, NB>>>,
+    ) -> Result<(), InsertError<V>> {
+        // SAFETY: The caller guarantees a full leaf of this exclusively borrowed tree and its
+        // ancestors in `path`. No fallible allocation occurs
+        // after the reservation pass.
+        unsafe {
+            // Making room may take new nodes, and allocating them may fail. Nothing may be
+            // modified until every allocation has succeeded, so the walk up the tree is made
+            // twice: once to reserve the nodes, and once more to insert.
+            let mut allocations = Allocations::new(&mut self.allocator);
+            let root = &mut self.root;
+            if !Self::reserve_upwards(*root, &mut allocations, path, target) {
+                core::hint::cold_path();
+                return Err(InsertError::OutOfMemory(value));
+            }
+            // Put the path back to the start so it can be traversed again.
+            path.reset_path();
+            let inserted =
+                Self::insert_upwards(root, &mut allocations, path, target, Item::new(key, value));
+            if let Some(pos) = pos {
+                pos.write(inserted);
+            }
+            allocations.finish();
+            Ok(())
+        }
+    }
+
+    /// The dry run of the walk up: whether every allocation that inserting at `target` needs could
+    /// be reserved in `allocations`. Modifies nothing. It takes the steps of
+    /// [`insert_upwards`](Self::insert_upwards), from the same [`next_step`](Self::next_step), so
+    /// that the two passes cannot take different decisions, but has no item to insert.
+    ///
+    /// # Safety
+    /// As for `next_step` with `target` a slot of a full leaf of this nonempty tree, `root` its
+    /// root and `path` holding that leaf's ancestors as the search for the slot recorded them; the
+    /// nodes come from the allocator of `allocations`.
+    // Out of line and cold so that the two passes are two functions rather than the walk's code
+    // inlined into `insert_full_leaf` twice.
+    #[cold]
+    #[inline(never)]
+    unsafe fn reserve_upwards(
+        root: Option<TreeNode<K, V, O, N, C, PB, NB>>,
+        allocations: &mut Allocations<'_, A>,
+        path: &mut Path<K, V, O, N, C, PB, NB>,
+        mut target: Location<K, V, O, N, C, PB, NB>,
+    ) -> bool {
+        let mut leaf_insert = true;
+        // SAFETY: The caller guarantees the preconditions of `next_step`, which hold at the first
+        // step, and again at each later one: `target` is then a slot of the parent that the
+        // previous step popped from `path`, with its ancestors left in `path`.
+        unsafe {
+            loop {
+                match Self::next_step(root, path, target, leaf_insert) {
+                    Step::Room | Step::RotateRight { .. } | Step::RotateLeft { .. } => return true,
+                    Step::GrowRoot { new_size } => return allocations.reserve(new_size),
+                    Step::SplitRoot => {
+                        // Increasing the depth of the tree requires another slot in the path
+                        // tracker.
+                        return !path.is_full()
+                            && allocations.reserve(N)
+                            && allocations.reserve(
+                                TreeNode::<K, V, O, N, C, PB, NB>::SMALLEST_TWO_ITEM_NODE,
+                            );
+                    }
+                    Step::Split { parent } => {
+                        // A node that is not the root is always of the largest size.
+                        if !allocations.reserve(N) {
+                            return false;
+                        }
+                        // Loop around to insert the new right-hand node into the parent.
+                        leaf_insert = false;
+                        target = Position { node: parent.node, index: parent.index + 1 };
+                    }
+                }
+            }
+        }
+    }
+
+    /// The step of the walk up the tree that makes room at `target`, which is a slot of the node
+    /// the walk is at. Starting at the leaf, the walk goes up for as long as the node it is at is
+    /// full. A node with room takes the item. A full root is moved into a node of twice the size
+    /// or, once it is at full size, is split under a new root, which makes the tree one level
+    /// deeper. Any other full node hands items to a sibling that has room or else is split, which
+    /// leaves its new right-hand half to be inserted into the parent in turn. This pops that parent
+    /// from `path`.
     ///
     /// Growing and splitting allocate nodes, and an allocation that failed part of the way up
-    /// would leave the tree modified. So the walk is made twice, both times by this method, so
-    /// that the two passes cannot take different decisions. With `DRY_RUN` it modifies nothing:
-    /// every allocation that the walk needs is reserved in `allocations`, and the result is `None`
-    /// if one cannot be, or if the tree cannot get any deeper (the position in a `Some` means
-    /// nothing). Without `DRY_RUN` it takes those reservations, in the order in which they were
-    /// made, and returns the position of the inserted item; it cannot fail.
+    /// would leave the tree modified. So the walk is made twice, [`Self::reserve_upwards`] without
+    /// modifying anything and [`Self::insert_upwards`] with the reservations, and both take their
+    /// decisions from this method.
+    ///
+    /// # Safety
+    /// `root` is the root of a nonempty, exclusively borrowed tree. `target` is a slot (an index
+    /// at most the count) of a live node of it, which is a leaf exactly if `leaf_insert`, and
+    /// `path` holds the ancestors of that node as the search for the slot recorded them.
+    #[inline(always)]
+    unsafe fn next_step(
+        root: Option<TreeNode<K, V, O, N, C, PB, NB>>,
+        path: &mut Path<K, V, O, N, C, PB, NB>,
+        target: Location<K, V, O, N, C, PB, NB>,
+        leaf_insert: bool,
+    ) -> Step<TreeNode<K, V, O, N, C, PB, NB>> {
+        // SAFETY: The caller guarantees a live node at `target` of a tree whose parents come from
+        // the path, so every node reached (the root, the parent, its children) is live and `parent`
+        // is an intermediate node with an index below its count.
+        unsafe {
+            let node = node_of(target.node);
+            if !node.is_full() {
+                // The walk starts at a full leaf, so only an ancestor can have room.
+                btree_check!(C, !node.is_leaf() && !leaf_insert);
+                return Step::Room;
+            }
+            if Some(node) == root {
+                let size = node.size_bytes();
+                return if size < N {
+                    // The root can still be expanded: move it into a node of twice the size.
+                    Step::GrowRoot { new_size: size << 1 }
+                } else {
+                    // The root is at full size: split it, and put a new root above the two halves.
+                    Step::SplitRoot
+                };
+            }
+            let parent = path.pop();
+            let parent_node = node_of(parent.node);
+            // Before splitting, first check if we can rebalance with an adjacent node. Siblings are
+            // never the root, so room is tested against `MAX_VALUES`.
+            if let Some(right) = Self::right_node(parent_node, parent.index)
+                .filter(|n| n.count() < TreeNode::<K, V, O, N, C, PB, NB>::MAX_VALUES)
+            {
+                return Step::RotateRight { parent, right };
+            }
+            if let Some(left) = Self::left_node(parent_node, parent.index)
+                .filter(|n| n.count() < TreeNode::<K, V, O, N, C, PB, NB>::MAX_VALUES)
+            {
+                return Step::RotateLeft { parent, left };
+            }
+            Step::Split { parent }
+        }
+    }
+
+    /// The inserting pass of the walk up: makes room at `target`, a slot of a full leaf, takes
+    /// each step from [`next_step`](Self::next_step), inserts `item` there, and returns its
+    /// position. It takes the reservations that [`reserve_upwards`](Self::reserve_upwards) made,
+    /// in the order in which they were made, and cannot fail.
     ///
     /// # Safety
     /// `root` is the root of a nonempty, exclusively borrowed tree whose nodes come from the
     /// allocator of `allocations`. `target` is a slot (an index at most the count) of a full leaf
     /// of that tree, and `path` holds that leaf's ancestors as the search for the slot recorded
-    /// them. With `DRY_RUN`, `item` is `None`. Without it, `item` is a leaf item that owns its
-    /// value and belongs at `target`, and `allocations` holds what a `DRY_RUN` call with the same
-    /// `root`, `path` and `target` reserved, the tree being unmodified since.
+    /// them. `item` is a leaf item that owns its value and belongs at `target`, and `allocations`
+    /// holds what `reserve_upwards` with the same `root`, `path` and `target` reserved, the tree
+    /// being unmodified since.
+    // Out of line and cold for the same reason as `reserve_upwards`.
     #[cold]
     #[inline(never)]
-    unsafe fn insert_upwards<const DRY_RUN: bool>(
+    unsafe fn insert_upwards(
         root: &mut Option<TreeNode<K, V, O, N, C, PB, NB>>,
         allocations: &mut Allocations<'_, A>,
         path: &mut Path<K, V, O, N, C, PB, NB>,
         mut target: Location<K, V, O, N, C, PB, NB>,
-        mut item: Option<Item<K, V>>,
-    ) -> Option<Location<K, V, O, N, C, PB, NB>> {
-        // The dry run has no item. The other pass has one at every step, so `item.take()?` below
-        // never returns: first the caller's, then the branch item of each node that is split off.
-        debug_assert!(item.is_none() == DRY_RUN);
+        mut item: Item<K, V>,
+    ) -> Location<K, V, O, N, C, PB, NB> {
         // Whether `target` is still in the leaf, as opposed to one of its ancestors.
         let mut leaf_insert = true;
         // Where the caller's item goes. The step that inserts into the leaf decides it.
@@ -1054,96 +1555,88 @@ impl<
         unsafe {
             loop {
                 let node = node_of(target.node);
-                if !node.is_full() {
-                    // The walk starts at a full leaf, so only an ancestor can have room.
-                    btree_check!(C, !node.is_leaf() && !leaf_insert);
-                    if !DRY_RUN {
-                        node.insert(target.index, item.take()?);
-                        Self::update_and_propagate_augmented_state(node, path);
-                    }
-                    return Some(ret);
-                }
-                if Some(node) == *root {
-                    let size = node.size_bytes();
-                    if size < N {
-                        // The root can still be expanded: move it into a node of twice the size.
-                        let new_size = size << 1;
-                        if DRY_RUN {
-                            return allocations.reserve(new_size).then_some(ret);
+                match Self::next_step(*root, path, target, leaf_insert) {
+                    Step::Room => {
+                        node.insert(target.index, item);
+                        // `next_step` only gives `Room` at an ancestor, which is intermediate.
+                        if Self::update_intermediate_augmented_state(node) {
+                            Self::propagate_augmented_state(path);
                         }
+                        return ret;
+                    }
+                    Step::GrowRoot { new_size } => {
+                        #[cfg(test)]
+                        removal_stats::grow_root();
                         let new_root = TreeNode::<K, V, O, N, C, PB, NB>::init_copy_insert(
                             allocations.take_next(new_size),
                             new_size,
                             node,
-                            item.take()?,
+                            item,
                             target.index,
                         );
                         if leaf_insert {
                             ret.node = Some(new_root);
                         }
-                        // SAFETY: `node` is the detached old root whose block came from
-                        // `allocations`'s allocator; its items moved bitwise into `new_root`, and
-                        // it is not held in `allocations`'s reservation queue.
-                        allocations.deallocate(node.size_bytes(), node.as_non_null().cast());
                         *root = Some(new_root);
-                        Self::update_augmented_state(new_root);
-                        return Some(ret);
+                        // SAFETY: `node` is the detached old root whose block came from
+                        // `allocations`'s allocator; its items moved bitwise into `new_root`, it
+                        // is not held in `allocations`'s reservation queue, and `*root` no longer
+                        // names it. `ret` cannot name `node`: `leaf_insert` set `ret.node` to
+                        // `Some(new_root)`, and otherwise `node` is an intermediate root while
+                        // `ret` names a leaf. So `node` is never used or deallocated again.
+                        allocations.deallocate(node.size_bytes(), node.as_non_null().cast());
+                        // `new_root` is a leaf exactly when the leaf is what grew.
+                        if leaf_insert {
+                            Self::update_leaf_augmented_state(new_root);
+                        } else {
+                            Self::update_intermediate_augmented_state(new_root);
+                        }
+                        return ret;
                     }
-                    // The root is at full size: split it, and put a new root above the two halves.
-                    let new_root_size = TreeNode::<K, V, O, N, C, PB, NB>::SMALLEST_TWO_ITEM_NODE;
-                    if DRY_RUN {
-                        // Increasing the depth of the tree requires another slot in the path
-                        // tracker.
-                        let reserved = !path.is_full()
-                            && allocations.reserve(N)
-                            && allocations.reserve(new_root_size);
-                        return reserved.then_some(ret);
+                    Step::SplitRoot => {
+                        let new_root_size =
+                            TreeNode::<K, V, O, N, C, PB, NB>::SMALLEST_TWO_ITEM_NODE;
+                        let right = Self::split_full_node(
+                            node,
+                            allocations.take_next(N),
+                            &mut target,
+                            item,
+                            leaf_insert,
+                        );
+                        if leaf_insert {
+                            ret = target;
+                        }
+                        let new_root = TreeNode::<K, V, O, N, C, PB, NB>::init(
+                            allocations.take_next(new_root_size),
+                            new_root_size,
+                            false,
+                            [
+                                Item::branch(K::MIN, node.as_non_null()),
+                                Item::branch(right.key(0), right.as_non_null()),
+                            ],
+                        );
+                        // The root, being a non-leaf node, needs to track the left most and right
+                        // most leaves. These are either inherited from the old root (if it was an
+                        // intermediate), or constructed as the two leaf nodes we have.
+                        if node.is_leaf() {
+                            new_root.set_prev(Some(node));
+                            new_root.set_next(Some(right));
+                        } else {
+                            new_root.set_prev(node.prev());
+                            new_root.set_next(node.next());
+                        }
+                        *root = Some(new_root);
+                        // The new root is always an intermediate node.
+                        Self::update_intermediate_augmented_state(new_root);
+                        return ret;
                     }
-                    let (right, inserted) = Self::split_full_node(
-                        node,
-                        allocations.take_next(N),
-                        target,
-                        item.take()?,
-                        leaf_insert,
-                    );
-                    if leaf_insert {
-                        ret = inserted;
-                    }
-                    let new_root = TreeNode::<K, V, O, N, C, PB, NB>::init(
-                        allocations.take_next(new_root_size),
-                        new_root_size,
-                        false,
-                        [
-                            Item::branch(K::MIN, node.as_non_null()),
-                            Item::branch(right.key(0), right.as_non_null()),
-                        ],
-                    );
-                    // The root, being a non-leaf node, needs to track the left most and right most
-                    // leaves. These are either inherited from the old root (if it was an
-                    // intermediate), or constructed as the two leaf nodes we have.
-                    if node.is_leaf() {
-                        new_root.set_prev(Some(node));
-                        new_root.set_next(Some(right));
-                    } else {
-                        new_root.set_prev(node.prev());
-                        new_root.set_next(node.next());
-                    }
-                    *root = Some(new_root);
-                    Self::update_augmented_state(new_root);
-                    return Some(ret);
-                }
-                let parent = path.pop();
-                let parent_node = node_of(parent.node);
-                // Before splitting, first check if we can rebalance with an adjacent node. Whether
-                // balancing into the left or right we perform the same basic steps.
-                //  1. Calculate, based on key, which node the item we still need to insert will
-                //     end up.
-                //  2. Based on (1) rotate a certain number of items between the nodes.
-                //  3. Insert our item into its target node.
-                if let Some(right) =
-                    Self::right_node(parent_node, parent.index).filter(|n| !n.is_full())
-                {
-                    if !DRY_RUN {
+                    // Whether balancing into the left or right we perform the same basic steps.
+                    //  1. Calculate, based on key, which node the item we still need to insert
+                    //     will end up.
+                    //  2. Based on (1) rotate a certain number of items between the nodes.
+                    //  3. Insert our item into its target node.
+                    Step::RotateRight { parent, right } => {
+                        let parent_node = node_of(parent.node);
                         // `node` is full and `right` is not, so `node` holds more items. This is
                         // `(node.count() + right.count() + 1) / 2 - right.count()` without the
                         // sum, which could overflow.
@@ -1156,20 +1649,16 @@ impl<
                             target
                         };
                         node.rotate_right(right, amount - u32::from(insert_right));
-                        node_of(insert_target.node).insert(insert_target.index, item.take()?);
+                        node_of(insert_target.node).insert(insert_target.index, item);
                         if leaf_insert {
                             ret = insert_target;
                         }
                         parent_node.update_key(parent.index + 1, right.key(0));
                         Self::update_pair_and_propagate(node, right, parent_node, path);
+                        return ret;
                     }
-                    return Some(ret);
-                }
-                if let Some(left) =
-                    Self::left_node(parent_node, parent.index).filter(|n| !n.is_full())
-                {
-                    if !DRY_RUN {
-                        let item = item.take()?;
+                    Step::RotateLeft { parent, left } => {
+                        let parent_node = node_of(parent.node);
                         if target.index == TreeNode::<K, V, O, N, C, PB, NB>::MAX_VALUES
                             && leaf_insert
                             && node.next().is_none()
@@ -1196,31 +1685,26 @@ impl<
                         }
                         parent_node.update_key(parent.index, node.key(0));
                         Self::update_pair_and_propagate(left, node, parent_node, path);
+                        return ret;
                     }
-                    return Some(ret);
+                    Step::Split { parent } => {
+                        // This is not the root node and so is always the largest size.
+                        let right = Self::split_full_node(
+                            node_of(*root),
+                            allocations.take_next(N),
+                            &mut target,
+                            item,
+                            leaf_insert,
+                        );
+                        if leaf_insert {
+                            ret = target;
+                        }
+                        item = Item::branch(right.key(0), right.as_non_null());
+                        // Loop around to insert the new right-hand node into the parent.
+                        leaf_insert = false;
+                        target = Position { node: parent.node, index: parent.index + 1 };
+                    }
                 }
-                // Need to allocate a new node. This is not the root node and so is always the
-                // largest size.
-                if DRY_RUN {
-                    if !allocations.reserve(N) {
-                        return None;
-                    }
-                } else {
-                    let (right, inserted) = Self::split_full_node(
-                        node_of(*root),
-                        allocations.take_next(N),
-                        target,
-                        item.take()?,
-                        leaf_insert,
-                    );
-                    if leaf_insert {
-                        ret = inserted;
-                    }
-                    item = Some(Item::branch(right.key(0), right.as_non_null()));
-                }
-                // Loop around to insert the new right-hand node into the parent.
-                leaf_insert = false;
-                target = Position { node: parent.node, index: parent.index + 1 };
             }
         }
     }
@@ -1229,7 +1713,8 @@ impl<
     /// built in `block`, takes the upper items and, for a leaf, follows the node in the leaf list.
     /// An insertion at the very end of the tree moves nothing: on the assumption that more tail
     /// insertions follow, the new leaf starts with just the new item. Returns the new node, which
-    /// the caller has yet to insert into the parent, and the position that `item` went to.
+    /// the caller has yet to insert into the parent. `target` becomes the position that `item`
+    /// went to.
     ///
     /// # Safety
     /// All in one exclusively borrowed tree: `root` is its root, and `target` is a slot (an index
@@ -1239,10 +1724,10 @@ impl<
     unsafe fn split_full_node(
         root: TreeNode<K, V, O, N, C, PB, NB>,
         block: NonNull<u8>,
-        mut target: Location<K, V, O, N, C, PB, NB>,
+        target: &mut Location<K, V, O, N, C, PB, NB>,
         item: Item<K, V>,
         leaf: bool,
-    ) -> (TreeNode<K, V, O, N, C, PB, NB>, Location<K, V, O, N, C, PB, NB>) {
+    ) -> TreeNode<K, V, O, N, C, PB, NB> {
         // SAFETY: The caller guarantees a live full node, the live root, and fresh storage of the
         // node's size and kind, so the new node is distinct from every node that is touched.
         unsafe {
@@ -1256,81 +1741,117 @@ impl<
                 && leaf
                 && right.next().is_none()
             {
-                target = Position { node: Some(right), index: 0 };
+                *target = Position { node: Some(right), index: 0 };
                 right.push(item);
             } else {
-                Self::split_node_contents(&mut target, right);
+                Self::split_node_contents(target, right);
                 node_of(target.node).insert(target.index, item);
             }
-            Self::update_augmented_state(right);
-            Self::update_augmented_state(node);
-            (right, target)
+            if leaf {
+                Self::update_leaf_augmented_state(right);
+                Self::update_leaf_augmented_state(node);
+            } else {
+                Self::update_intermediate_augmented_state(right);
+                Self::update_intermediate_augmented_state(node);
+            }
+            right
         }
     }
 
+    /// As `insert_internal`, with `pos` always given: on success it is set to the new item's
+    /// position, and on failure it is unchanged.
+    ///
     /// # Safety
-    /// As for `insert_internal`, and `hint.node`, if any, is a live leaf of `self` (at any index).
+    /// As for `insert_internal`.
+    #[inline]
+    unsafe fn insert_internal_to(
+        &mut self,
+        key: K,
+        value: V,
+        pos: &mut Location<K, V, O, N, C, PB, NB>,
+    ) -> Result<(), InsertError<V>> {
+        // SAFETY: `MaybeUninit<T>` has the same size, alignment and ABI as `T` (std docs,
+        // "Layout"), so the pointer cast is valid, and the reborrow is unique. The
+        // `&mut MaybeUninit` would let a callee leave `*pos` uninitialized, but `insert_internal`
+        // only ever stores a whole, initialized `Location` through it (see its postcondition), so
+        // `*pos` is initialized when the borrow returns, and on an unwind too: it is either
+        // not yet written or written whole, and it started initialized. The caller guarantees the
+        // rest of the contract of `insert_internal`.
+        unsafe {
+            let pos =
+                &mut *ptr::from_mut(pos).cast::<MaybeUninit<Location<K, V, O, N, C, PB, NB>>>();
+            self.insert_internal(key, value, Some(pos))
+        }
+    }
+
+    /// As `insert_internal`, with `pos`, a hint, in and out: on success it is the new item's
+    /// position, and on failure it is unchanged.
+    ///
+    /// # Safety
+    /// As for `insert_internal`, and `pos.node`, if any, is a live leaf of `self` (at any index).
     unsafe fn insert_hint_internal(
         &mut self,
-        mut hint: Location<K, V, O, N, C, PB, NB>,
-        item: Item<K, V>,
-    ) -> Result<Location<K, V, O, N, C, PB, NB>, InsertError<V>> {
-        // SAFETY: The caller guarantees a leaf item that owns its value and a hint whose leaf, if
-        // any, is live in this exclusively borrowed tree. Strict key
+        pos: &mut Location<K, V, O, N, C, PB, NB>,
+        key: K,
+        value: V,
+    ) -> Result<(), InsertError<V>> {
+        let mut hint = *pos;
+        // SAFETY: The caller guarantees a hint whose leaf, if any, is live in this exclusively
+        // borrowed tree. Strict key
         // comparisons keep duplicates on the checked slow path. Every key read is at an index
         // clamped below the count, whatever `Ord` does.
         unsafe {
             // Skip empty trees and full nodes.
             let Some(node) = hint.node.filter(|n| !n.is_full()) else {
                 core::hint::cold_path();
-                return self.insert_internal(item);
+                return self.insert_internal_to(key, value, pos);
             };
             let count = node.count();
             btree_check!(C, count > 0);
             // For simplicity clamp the index to the valid range, and test for tail insertion at
             // the same time.
             if hint.index >= count - 1 {
-                if node.key(count - 1) < item.key {
+                if node.key(count - 1) < key {
                     if node.next().is_none() {
-                        let key = item.key;
-                        node.push(item);
-                        self.update_leaf_and_propagate_by_key(node, &key);
-                        return Ok(Position { node: Some(node), index: count });
+                        node.push(Item::new(key, value));
+                        self.update_leaf_and_propagate_by_key(node, key);
+                        *pos = Position { node: Some(node), index: count };
+                        return Ok(());
                     }
                     core::hint::cold_path();
-                    return self.insert_internal(item);
+                    return self.insert_internal_to(key, value, pos);
                 }
                 hint.index = count - 1;
             }
             // Test for head insertion.
-            if hint.index <= 1 && node.key(0) > item.key {
+            if hint.index <= 1 && node.key(0) > key {
                 if node.prev().is_none() {
-                    let key = item.key;
-                    node.insert(0, item);
-                    self.update_leaf_and_propagate_by_key(node, &key);
-                    return Ok(Position { node: Some(node), index: 0 });
+                    node.insert(0, Item::new(key, value));
+                    self.update_leaf_and_propagate_by_key(node, key);
+                    *pos = Position { node: Some(node), index: 0 };
+                    return Ok(());
                 }
                 core::hint::cold_path();
-                return self.insert_internal(item);
+                return self.insert_internal_to(key, value, pos);
             }
             // Slide to the right?
-            if node.key(hint.index) < item.key {
+            if node.key(hint.index) < key {
                 hint.index += 1;
             }
             // Inserting in place?
             // One fused compare (0 < index < count) keeps an inconsistent `Ord`, which could have
             // left the index at 0 or slid it to the count, from reading outside the leaf.
             if hint.index.wrapping_sub(1) < count - 1
-                && node.key(hint.index) > item.key
-                && node.key(hint.index - 1) < item.key
+                && node.key(hint.index) > key
+                && node.key(hint.index - 1) < key
             {
-                let key = item.key;
-                node.insert(hint.index, item);
-                self.update_leaf_and_propagate_by_key(node, &key);
-                return Ok(hint);
+                node.insert(hint.index, Item::new(key, value));
+                self.update_leaf_and_propagate_by_key(node, key);
+                *pos = hint;
+                return Ok(());
             }
             core::hint::cold_path();
-            self.insert_internal(item)
+            self.insert_internal_to(key, value, pos)
         }
     }
 
@@ -1403,72 +1924,207 @@ impl<
             (above.count() - below.count()) / 2
         }
     }
+    /// Removes the item at `pos`, returning the position of the following item and the removed key
+    /// and value.
+    ///
     /// # Safety
-    /// `iter` names an item of `self` whose value the caller has already moved out.
+    /// `pos` is a valid position in `self`, which the caller holds borrowed exclusively. The
+    /// caller has no augmented-state obligation: `erase_internal` updates and propagates it once
+    /// the slot is erased.
+    #[inline]
+    unsafe fn remove_at(
+        &mut self,
+        pos: Location<K, V, O, N, C, PB, NB>,
+    ) -> (Location<K, V, O, N, C, PB, NB>, K, V) {
+        self.mutate(|tree| {
+            // SAFETY: A valid position has a leaf.
+            let node = unsafe { node_of(pos.node) };
+            // SAFETY: The position is valid, so `node` is a live leaf of the tree and its item at
+            // `pos.index` has a readable key.
+            let key = unsafe { node.key(pos.index) };
+            // SAFETY: The position is valid, so `pos.index` names an initialized item of the
+            // exclusively borrowed tree, and this is the only move of its value.
+            let value = unsafe { node.take_value(pos.index) };
+            // SAFETY: `pos` names the item in `tree` whose value was just moved out, and nothing
+            // reads or drops that value again before `erase_internal` erases the slot. It reads
+            // only keys until then, even if its search panics (`mutate` leaks the detached tree on
+            // unwind, so nothing then observes or drops the moved-out slot). It updates and
+            // propagates the augmented state only after the erase, when every item is initialized
+            // again, and on nodes it keeps live and the tree borrowed exclusively.
+            let next = unsafe { tree.erase_internal(pos) };
+            // Checks that the returned position is the upper bound of the removed key. This
+            // searches the tree again, so it is made with `VALIDATE` only.
+            btree_check!(C, next == tree.upper_bound_position(key));
+            (next, key, value)
+        })
+    }
+    /// # Safety
+    /// `iter` names an item of `self` whose value the caller has already moved out, and that slot
+    /// is the only one of the tree that is not initialized. The caller holds the exclusive borrow
+    /// of `self` for the whole call, and `self` is detached as `mutate` does when panics can
+    /// unwind (so an unwind from `Ord`, the path assertion, or the observer leaks the partial
+    /// tree instead of leaving it observable). This erases the slot first and only then updates
+    /// and propagates augmented state, so the caller has no augmented-state obligation.
+    // Not inlined: the position goes in and out through registers. The `PathTracker` and the
+    // rebalancing are in `erase_with_path` and `erase_rebalance`, which are out of line.
+    #[inline(never)]
     unsafe fn erase_internal(
         &mut self,
         mut iter: Location<K, V, O, N, C, PB, NB>,
     ) -> Location<K, V, O, N, C, PB, NB> {
         // SAFETY: The caller guarantees an item of this exclusively borrowed tree whose value has
-        // been moved out. Every following erase transfers items without dropping them; detached
-        // nodes are freed only after cursor/link fixups.
+        // been moved out and that is the only uninitialized slot. `node` is the live leaf of that
+        // item and is the root here, so it has no ancestors, and `update_leaf_augmented_state`
+        // follows the `node.erase` of the slot, when all its items are initialized. Any other
+        // leaf goes to `erase_with_path` with the same guarantees.
         unsafe {
-            let mut path = PathTracker::new();
-            let mut node = node_of(iter.node);
-            if Some(node) != self.root {
-                let found = self.upper_bound_slot_internal(
-                    &node.key(iter.index),
-                    Some(node),
-                    Some(&mut path),
-                );
-                // Kept in release: with an inconsistent `Ord` the search can land in another leaf,
-                // and rebalancing along that path could free a node its real parent references.
-                assert!(found.node == Some(node), "key ordering changed the path to the cursor");
-            }
-            let mut index = iter.index;
-            let mut needs_fixup = true;
-            loop {
+            let node = node_of(iter.node);
+            let index = iter.index;
+            // A single-leaf tree needs no path: the leaf is the root, which neither underflows nor
+            // merges.
+            if Some(node) == self.root {
                 node.erase(index, 1);
-                // Normalize the cursor once, right after the leaf erase: it then names an item or
-                // is the end sentinel of the last leaf, and every fixup below keeps it that way.
-                if needs_fixup {
-                    iter.wrap_to_next();
+                let count = node.count();
+                if count == 0 {
+                    core::hint::cold_path();
+                    btree_check!(C, iter.node == self.root);
+                    // Tree is now empty.
+                    Self::free_node(&mut self.allocator, node);
+                    self.root = None;
+                    return Position::default();
                 }
-                needs_fixup = false;
-                // Root nodes do not underflow and merge, but can need removing.
-                if Some(node) == self.root {
-                    if node.is_leaf() {
-                        if node.is_empty() {
-                            core::hint::cold_path();
-                            btree_check!(C, iter.node == self.root);
-                            // Tree is now empty.
-                            Self::free_node(&mut self.allocator, node);
-                            self.root = None;
-                            return self.end_position();
-                        }
-                    } else if node.count() == 1 {
-                        core::hint::cold_path();
-                        self.reduce_root();
-                    }
-                    Self::update_augmented_state(node_of(self.root));
-                    return iter;
+                Self::update_leaf_augmented_state(node);
+                // The root is the only leaf, so there is no next leaf to wrap to: past the last
+                // item is the end sentinel.
+                if index == count {
+                    iter.index = TreeNode::<K, V, O, N, C, PB, NB>::MAX_VALUES;
                 }
-                // If we haven't underflowed then can return.
-                if node.count() >= TreeNode::<K, V, O, N, C, PB, NB>::TARGET_MIN_VALUES {
-                    Self::update_and_propagate_augmented_state(node, &mut path);
-                    return iter;
-                }
-                core::hint::cold_path();
+                return iter;
+            }
+            self.erase_with_path(node, index)
+        }
+    }
+
+    /// Multi-level erase path of `erase_internal`, kept out of line so single-leaf erases do
+    /// not reserve a `PathTracker` on the stack. Takes the leaf and the index, not the position,
+    /// so that the call passes one value for each.
+    ///
+    /// # Safety
+    /// As for `erase_internal`, and `node` is the leaf that holds the item at `index`, which is
+    /// not `self.root`.
+    // Not inlined: this is where the `PathTracker` lives, as `insert_with_path` is for inserts.
+    #[inline(never)]
+    unsafe fn erase_with_path(
+        &mut self,
+        node: TreeNode<K, V, O, N, C, PB, NB>,
+        index: u32,
+    ) -> Location<K, V, O, N, C, PB, NB> {
+        // Out of line and cold, so that the failure costs the caller no argument setup.
+        #[cold]
+        #[inline(never)]
+        fn path_changed() -> ! {
+            panic!("key ordering changed the path to the cursor");
+        }
+        // SAFETY: The caller guarantees that `node` is a live leaf and `index` an item of it,
+        // whose key is readable (only its value was moved out).
+        let key = unsafe { node.key(index) };
+        let mut path = PathTracker::new();
+        // Kept in release: with an inconsistent `Ord` the search can land in another leaf,
+        // and rebalancing along that path could free a node its real parent references.
+        if !self.record_path_to(key, node, &mut path) {
+            path_changed();
+        }
+        // SAFETY: The caller guarantees the preconditions of `erase_internal` and that `node` is
+        // a non-root leaf holding the item at `index`, and the check above found that `path`
+        // holds its ancestors, from the search that reached it, with nothing pushed or popped
+        // since.
+        unsafe { self.erase_in_path::<true>(node, index, &mut path) }
+    }
+
+    /// Erases the item at `index` from the non-root leaf `node` and restores the tree, with the
+    /// ancestors of `node` in `path`. Returns the position of the following item if `TRACK`, else
+    /// the default position, which the caller must not use. Always inlined into its two callers,
+    /// which differ only in how they found `path` and in whether they use the position.
+    ///
+    /// # Safety
+    /// As for `erase_with_path`, and `path` holds the ancestors of `node` found by the search
+    /// that reached it, with nothing since pushed or popped.
+    #[inline(always)]
+    unsafe fn erase_in_path<const TRACK: bool>(
+        &mut self,
+        node: TreeNode<K, V, O, N, C, PB, NB>,
+        index: u32,
+        path: &mut Path<K, V, O, N, C, PB, NB>,
+    ) -> Location<K, V, O, N, C, PB, NB> {
+        // SAFETY: The caller guarantees the preconditions of `erase_with_path` and the ancestors
+        // of `node` in `path`. Every update of augmented state follows the `node.erase` of the
+        // uninitialized slot, so the updated nodes are live and have all their items initialized,
+        // and `erase_rebalance` is entered only after the erase. `iter.node` is `node`, which is
+        // live.
+        unsafe {
+            node.erase(index, 1);
+            // Normalize the cursor once, right after the leaf erase: it then names an item or is
+            // the end sentinel of the last leaf, and every fixup keeps it that way.
+            let mut iter = Position::default();
+            if TRACK {
+                iter = Position { node: Some(node), index };
+                iter.wrap_in(node);
+            }
+            // If we haven't underflowed then can return.
+            if node.count() >= TreeNode::<K, V, O, N, C, PB, NB>::TARGET_MIN_VALUES {
+                Self::update_leaf_and_propagate_augmented_state(node, path);
+                return iter;
+            }
+            self.erase_rebalance(node, iter, path)
+        }
+    }
+
+    /// Restores the tree after an erase left the non-root node `node` below
+    /// `TARGET_MIN_VALUES`: merges it with a sibling or rotates items in from one, and removes
+    /// emptied nodes, continuing up the tree for as long as a parent loses a child. Returns the
+    /// cursor, which it keeps naming the same item.
+    ///
+    /// This is out of line because only an underflowing erase gets here, and keeping this loop
+    /// out of `erase_with_path` keeps the common non-underflowing erase small.
+    ///
+    /// # Safety
+    /// As for `erase_with_path`, after the slot of `iter` was erased from the live leaf `node`
+    /// (which is not the root and has fewer than `TARGET_MIN_VALUES` items), `iter` was normalized
+    /// by `wrap_in` or is the default position (which stays so, for a caller that ignores it), and
+    /// `path` holds the ancestors of `node` found by the search that
+    /// reached it, with nothing since pushed or popped.
+    #[cold]
+    #[inline(never)]
+    unsafe fn erase_rebalance(
+        &mut self,
+        mut node: TreeNode<K, V, O, N, C, PB, NB>,
+        mut iter: Location<K, V, O, N, C, PB, NB>,
+        path: &mut Path<K, V, O, N, C, PB, NB>,
+    ) -> Location<K, V, O, N, C, PB, NB> {
+        // SAFETY: The caller guarantees an underflowed non-root node and the path of its
+        // ancestors. Every following erase transfers items without dropping them; detached nodes
+        // are freed only after cursor/link fixups. Every update of augmented state below follows
+        // the erase of the slot that was uninitialized, so the updated nodes are live and have all
+        // their items initialized, and the updated node's ancestors are the entries left in
+        // `path`. A node that loops around is the parent just popped from `path`, so it is live
+        // and, once its child's slot is erased, is the node `path` now ends at.
+        unsafe {
+            let mut leaf = true;
+            loop {
                 // We need to either rebalance with a sibling or merge.
                 let parent = path.pop();
                 let parent_node = node_of(parent.node);
                 let left = Self::left_node(parent_node, parent.index);
                 let right = Self::right_node(parent_node, parent.index);
+                // The slot of `parent_node` that goes next, if this node is removed or merged.
+                let index;
                 // If the node is empty, we can remove it from the parent and continue erasing up
                 // the tree. An empty node can occur when erasing from an underfull node created
                 // from optimized tail insertion.
                 if node.is_empty() {
-                    if node.is_leaf() {
+                    #[cfg(test)]
+                    removal_stats::rebalance(leaf, false);
+                    if leaf {
                         self.erase_leaf_list(node);
                         // If the cursor is still pointing at the removed node then we had just
                         // erased the last item, in which case end() is the next.
@@ -1477,17 +2133,17 @@ impl<
                         }
                     }
                     Self::free_node(&mut self.allocator, node);
-                    node = parent_node;
                     index = parent.index;
-                    continue;
                 }
                 // Try to merge with the left sibling.
-                if let Some(left) = left.filter(|left| {
+                else if let Some(left) = left.filter(|left| {
                     node.count() <= TreeNode::<K, V, O, N, C, PB, NB>::MAX_VALUES - left.count()
                 }) {
+                    #[cfg(test)]
+                    removal_stats::rebalance(leaf, false);
                     let count = left.count();
                     left.merge_from(node);
-                    if node.is_leaf() {
+                    if leaf {
                         self.erase_leaf_list(node);
                         // Update the cursor to point to the equivalent location in the left
                         // node. In the case where we erased the last item point to end().
@@ -1500,33 +2156,41 @@ impl<
                         }
                     }
                     Self::free_node(&mut self.allocator, node);
-                    Self::update_augmented_state(left);
-                    node = parent_node;
+                    if leaf {
+                        Self::update_leaf_augmented_state(left);
+                    } else {
+                        Self::update_intermediate_augmented_state(left);
+                    }
                     index = parent.index;
-                    continue;
                 }
                 // Try to merge with the right sibling.
-                if let Some(right) = right.filter(|right| {
+                else if let Some(right) = right.filter(|right| {
                     node.count() <= TreeNode::<K, V, O, N, C, PB, NB>::MAX_VALUES - right.count()
                 }) {
+                    #[cfg(test)]
+                    removal_stats::rebalance(leaf, false);
                     let count = node.count();
                     node.merge_from(right);
-                    if right.is_leaf() {
+                    if leaf {
                         self.erase_leaf_list(right);
                         if iter.node == Some(right) {
                             iter = Position { node: Some(node), index: iter.index + count };
                         }
                     }
                     Self::free_node(&mut self.allocator, right);
-                    Self::update_augmented_state(node);
-                    node = parent_node;
+                    if leaf {
+                        Self::update_leaf_augmented_state(node);
+                    } else {
+                        Self::update_intermediate_augmented_state(node);
+                    }
                     index = parent.index + 1;
-                    continue;
                 }
                 // If we can't merge, try to steal from siblings to rebalance.
-                if let Some(right) = right.filter(|right| {
+                else if let Some(right) = right.filter(|right| {
                     right.count() > TreeNode::<K, V, O, N, C, PB, NB>::TARGET_MIN_VALUES
                 }) {
+                    #[cfg(test)]
+                    removal_stats::rebalance(leaf, true);
                     let shift = Self::rebalance_amount(right, node);
                     if iter.node == Some(right) && !iter.end_sentinel() {
                         if iter.index >= shift {
@@ -1536,36 +2200,104 @@ impl<
                         }
                     }
                     Self::rotate_left(parent_node, parent.index + 1, node, right, shift);
-                    Self::update_pair_and_propagate(node, right, parent_node, &mut path);
+                    Self::update_pair_and_propagate(node, right, parent_node, path);
                     return iter;
-                }
-                if let Some(left) = left.filter(|left| {
+                } else if let Some(left) = left.filter(|left| {
                     left.count() > TreeNode::<K, V, O, N, C, PB, NB>::TARGET_MIN_VALUES
                 }) {
+                    #[cfg(test)]
+                    removal_stats::rebalance(leaf, true);
                     let shift = Self::rebalance_amount(left, node);
                     btree_check!(C, iter.node != Some(left));
                     Self::rotate_right(parent_node, parent.index, left, node, shift);
                     if iter.node == Some(node) && !iter.end_sentinel() {
                         iter.index += shift;
                     }
-                    Self::update_pair_and_propagate(left, node, parent_node, &mut path);
+                    Self::update_pair_and_propagate(left, node, parent_node, path);
+                    return iter;
+                } else {
+                    // If we can't merge or rebalance, we just leave the node underfull.
+                    // In B-trees this is usually avoided, but here we allow it for simplicity as
+                    // long as the node is not empty.
+                    // We popped this ancestor to inspect siblings, but still must update its
+                    // state.
+                    if !O::IS_NOOP {
+                        path.push(parent);
+                        Self::update_and_propagate_augmented_state(node, path);
+                    }
                     return iter;
                 }
-                // If we can't merge or rebalance, we just leave the node underfull.
-                // In B-trees this is usually avoided, but here we allow it for simplicity as long
-                // as the node is not empty.
-                // We popped this ancestor to inspect siblings, but still must update its state.
-                path.push(parent);
-                Self::update_and_propagate_augmented_state(node, &mut path);
-                return iter;
+                // The parent lost a child: erase its slot of it, and check it in turn.
+                node = parent_node;
+                leaf = false;
+                node.erase(index, 1);
+                // Root nodes do not underflow and merge, but can need removing.
+                if Some(node) == self.root {
+                    if node.count() == 1 {
+                        core::hint::cold_path();
+                        self.reduce_root();
+                    } else {
+                        Self::update_intermediate_augmented_state(node);
+                    }
+                    return iter;
+                }
+                // If we haven't underflowed then can return.
+                if node.count() >= TreeNode::<K, V, O, N, C, PB, NB>::TARGET_MIN_VALUES {
+                    if Self::update_intermediate_augmented_state(node) {
+                        Self::propagate_augmented_state(path);
+                    }
+                    return iter;
+                }
             }
         }
     }
-    /// Drops every value of a leaf and leaves it empty.
+    /// Replaces the value of the item at `pos` and returns the old value, updating and propagating
+    /// the augmented state.
+    ///
+    /// # Safety
+    /// `pos` names an item of `self`.
+    // Not inlined: the callers then share the mutation and the propagation of the augmented state.
+    #[inline(never)]
+    unsafe fn replace_valid(&mut self, pos: Location<K, V, O, N, C, PB, NB>, value: V) -> V {
+        self.mutate(|tree| {
+            // SAFETY: The caller guarantees a live item at `pos` in the exclusively borrowed tree,
+            // so its leaf is live with all its items initialized and `value_mut` is the only
+            // borrow of the slot, and `update_leaf_and_propagate_by_key` gets that leaf.
+            unsafe {
+                let node = node_of(pos.node);
+                let key = node.key(pos.index);
+                let old = mem::replace(node.value_mut(pos.index), value);
+                tree.update_leaf_and_propagate_by_key(node, key);
+                old
+            }
+        })
+    }
+    /// Removes the item at `cursor_pos` from the tree, moves `cursor_pos` to the following item and
+    /// returns the removed key and value.
+    ///
+    /// # Safety
+    ///
+    /// `cursor_pos` is a valid position in `self`. The caller has no augmented-state obligation:
+    /// `erase_internal` updates and propagates it once the slot is erased.
+    #[inline]
+    unsafe fn remove_valid(&mut self, cursor_pos: &mut Location<K, V, O, N, C, PB, NB>) -> (K, V) {
+        let pos = *cursor_pos;
+        // Needed only when panics unwind: an unwind leaks the detached tree, so the cursor must not
+        // keep a position into it.
+        if cfg!(not(panic = "abort")) {
+            *cursor_pos = Position::default();
+        }
+        // SAFETY: The caller guarantees a valid position in `self`, which is exclusively borrowed.
+        let (next, key, value) = unsafe { self.remove_at(pos) };
+        *cursor_pos = next;
+        (key, value)
+    }
+    /// Drops every value of a leaf. The leaf is left empty only with `VALIDATE`: both callers free
+    /// it next, so the count is not reset otherwise.
     ///
     /// # Safety
     /// `leaf` is a live, exclusively borrowed leaf with all its items initialized. Its values are
-    /// dropped here and must never be touched again.
+    /// dropped here and must never be touched again, and the leaf is freed or discarded afterwards.
     unsafe fn empty_leaf(leaf: TreeNode<K, V, O, N, C, PB, NB>) {
         // SAFETY: The caller guarantees a live, exclusively borrowed leaf whose values are all
         // initialized and are not used after this. Values are
@@ -1577,9 +2309,18 @@ impl<
                     ptr::drop_in_place(leaf.value_mut(index));
                 }
             }
-            leaf.set_count(0);
+            // Only the `VALIDATE` check of `clear_non_leaf` reads the count again; the block is
+            // freed without it, so the store would be dead.
+            if C {
+                leaf.set_count(0);
+            }
         }
     }
+    /// Drops every item and frees every node of a non-empty tree.
+    // Cold and out of line: `clear` filters out the empty tree, so only a tree with items gets
+    // here, and inlining this into every owner's drop would grow it with a path it rarely takes.
+    #[cold]
+    #[inline(never)]
     fn clear_internal(&mut self) {
         let Some(root) = self.root else {
             return;
@@ -1598,6 +2339,8 @@ impl<
         self.clear_non_leaf();
     }
 
+    /// Only for a tree with more than one level.
+    #[cold]
     #[inline(never)]
     fn clear_non_leaf(&mut self) {
         let Some(mut cur) = self.root else {
@@ -1631,7 +2374,10 @@ impl<
                     let parent_node = node_of(parent.node);
                     btree_check!(C, cur.is_empty());
                     Self::free_node(&mut self.allocator, cur);
-                    parent_node.erase(parent.index, 1);
+                    // The walk always descends into the last child, so the erased slot is the
+                    // last one and nothing shifts down.
+                    btree_check!(C, parent.index + 1 == parent_node.count());
+                    parent_node.set_count(parent.index);
                     cur = parent_node;
                     if !cur.is_empty() {
                         break;
@@ -1829,6 +2575,10 @@ impl<
 
 /// A copyable shared cursor. Moving past the last item reaches `end()` and stays there; moving
 /// before the first item reaches a before-begin position and stays there (see `move_prev`).
+///
+/// It moves along the leaf links and does not hold the tree, so it is two words, like the C++
+/// `const_iterator`. It cannot seek: it has no tree to read the first item or `end()` from, so
+/// a cursor at a new position comes from a search of the tree, or from [`CursorMut`].
 #[repr(C)]
 pub struct Cursor<
     'a,
@@ -1841,8 +2591,14 @@ pub struct Cursor<
     const PB: usize = DEFAULT_DATA_BITS,
     const NB: usize = DEFAULT_DATA_BITS,
 > {
-    tree: &'a BTree<K, V, O, A, N, C, PB, NB>,
+    /// # Safety
+    ///
+    /// Either `pos.node` is `None` (and `pos.index == 0`, an empty cursor), or `pos.node` is
+    /// `Some(leaf)` for a live leaf of the tree that `_tree` borrows with `pos` normalized
+    /// (`pos.index < leaf.count()`, `MAX_VALUES`, or `u32::MAX`), and all leaves reachable via
+    /// `prev`/`next` are live and not modified for `'a`.
     pos: Location<K, V, O, N, C, PB, NB>,
+    _tree: PhantomData<&'a BTree<K, V, O, A, N, C, PB, NB>>,
 }
 /// An exclusive cursor that remains at the following item after removal.
 #[repr(C)]
@@ -1858,6 +2614,10 @@ pub struct CursorMut<
     const NB: usize = DEFAULT_DATA_BITS,
 > {
     tree: &'a mut BTree<K, V, O, A, N, C, PB, NB>,
+    /// # Safety
+    ///
+    /// As for [`Cursor::pos`], with `tree` as the borrowed tree: `pos` names a live leaf of `tree`
+    /// (or no node), normalized, and `tree` is exclusively borrowed for `'a`.
     pos: Location<K, V, O, N, C, PB, NB>,
 }
 impl<
@@ -1890,7 +2650,6 @@ impl<
 }
 
 impl<
-    'a,
     K: Key,
     V,
     O: Observer<K, V>,
@@ -1899,41 +2658,14 @@ impl<
     const C: bool,
     const PB: usize,
     const NB: usize,
-> Cursor<'a, K, V, O, A, N, C, PB, NB>
+> Default for Cursor<'_, K, V, O, A, N, C, PB, NB>
 {
-    /// Returns the key and value of the item the cursor names, or `None` if it names no item.
     #[inline]
-    pub fn get(&self) -> Option<(K, &'a V)> {
-        if !self.is_valid() {
-            return None;
-        }
-        // SAFETY: The cursor's shared borrow keeps the leaf value alive and immutable for 'a, and
-        // a valid position names an item.
-        unsafe {
-            let item = node_of(self.pos.node).get(self.pos.index);
-            Some((item.key, &*item.slot.value))
-        }
-    }
-    /// Returns the value of the item the cursor names, or `None` if it names no item.
-    #[inline]
-    pub fn value(&self) -> Option<&'a V> {
-        self.get().map(|(_, value)| value)
-    }
-    /// Returns the item after the one the cursor names, without moving the cursor.
-    #[inline]
-    pub fn peek_next(&self) -> Option<(K, &'a V)> {
-        let mut next = *self;
-        next.move_next();
-        next.get()
-    }
-    /// Returns the item before the one the cursor names, without moving the cursor.
-    #[inline]
-    pub fn peek_prev(&self) -> Option<(K, &'a V)> {
-        let mut prev = *self;
-        prev.move_prev();
-        prev.get()
+    fn default() -> Self {
+        Self::empty()
     }
 }
+
 impl<
     'a,
     K: Key,
@@ -1969,63 +2701,110 @@ impl<
     /// Returns a shared cursor at the same position, borrowing this one.
     #[inline]
     pub fn as_cursor(&self) -> Cursor<'_, K, V, O, A, N, C, PB, NB> {
-        Cursor { tree: self.tree, pos: self.pos }
+        Cursor { pos: self.pos, _tree: PhantomData }
     }
     /// Converts this cursor into a shared cursor at the same position, for the same lifetime.
     #[inline]
     pub fn into_cursor(self) -> Cursor<'a, K, V, O, A, N, C, PB, NB> {
-        Cursor { tree: self.tree, pos: self.pos }
+        Cursor { pos: self.pos, _tree: PhantomData }
     }
     /// Removes the item the cursor names and returns ownership of it. The cursor is left at the
     /// item following the removed one. If the cursor names no item, returns `None` and changes
     /// nothing.
+    #[inline]
     pub fn remove(&mut self) -> Option<(K, V)> {
         if !self.is_valid() {
             return None;
         }
-        let pos = mem::take(&mut self.pos);
-        let (next, key, value) = self.tree.mutate(|tree| {
-            // SAFETY: A valid position names an initialized item of the exclusively borrowed tree.
-            // `take_value` moves the value out once; `erase_internal` only reads keys (to find the
-            // path) before it erases the slot, so the moved-from value is never read or dropped
-            // again, even if that search panics (the detached tree is leaked).
-            unsafe {
-                let node = node_of(pos.node);
-                let key = node.key(pos.index);
-                let value = node.take_value(pos.index);
-                let next = tree.erase_internal(pos);
-                // Checks that the returned position is the upper bound of the removed key. This
-                // searches the tree again, so it is made with `VALIDATE` only.
-                btree_check!(C, next == tree.upper_bound(&key).pos);
-                (next, key, value)
-            }
-        });
-        self.pos = next;
-        Some((key, value))
+        // SAFETY: The position is valid and in `self.tree`.
+        Some(unsafe { self.tree.remove_valid(&mut self.pos) })
+    }
+    /// Removes the item the cursor names and returns ownership of it, leaving the cursor at the
+    /// following item.
+    ///
+    /// # Safety
+    ///
+    /// The cursor is valid. The caller has no augmented-state obligation: the removal updates and
+    /// propagates it.
+    #[inline]
+    pub unsafe fn remove_unchecked(&mut self) -> (K, V) {
+        debug_assert!(self.is_valid(), "invalid cursor");
+        // SAFETY: The caller guarantees that the cursor is valid, and its position is in
+        // `self.tree`. `remove_valid` and `erase_internal` update the augmented state themselves.
+        unsafe { self.tree.remove_valid(&mut self.pos) }
     }
     /// Replaces the value of the item the cursor names and returns the old value. Panics if the
     /// cursor is invalid. As this does not change the structure of the tree, the cursor stays
     /// where it is.
+    #[inline]
     pub fn replace(&mut self, value: V) -> V {
-        self.modify(|old| mem::replace(old, value))
+        if !self.is_valid() {
+            invalid_cursor();
+        }
+        // SAFETY: `self.is_valid()` was asserted above.
+        unsafe { self.replace_valid(value) }
+    }
+    /// Replaces the value of the item the cursor names and returns the old value. As this does not
+    /// change the structure of the tree, the cursor stays where it is.
+    ///
+    /// # Safety
+    ///
+    /// The cursor is valid.
+    #[inline]
+    pub unsafe fn replace_unchecked(&mut self, value: V) -> V {
+        debug_assert!(self.is_valid(), "invalid cursor");
+        // SAFETY: The caller guarantees that the cursor is valid.
+        unsafe { self.replace_valid(value) }
+    }
+    /// As [`replace`](Self::replace), without the validity check.
+    ///
+    /// # Safety
+    ///
+    /// The cursor is valid.
+    #[inline]
+    unsafe fn replace_valid(&mut self, value: V) -> V {
+        let pos = self.pos;
+        // Needed only when panics unwind: an unwind leaks the detached tree, so the cursor must not
+        // keep a position into it.
+        if cfg!(not(panic = "abort")) {
+            self.pos = Position::default();
+        }
+        // SAFETY: The cursor is valid, so `pos` names a live item of the exclusively borrowed tree.
+        let old = unsafe { self.tree.replace_valid(pos, value) };
+        // Restores the position cleared above, which is needed only when panics unwind.
+        if cfg!(not(panic = "abort")) {
+            self.pos = pos;
+        }
+        old
     }
     /// Mutates a value and propagates augmented state. Panics if the cursor is invalid.
     /// The callback must not unwind; on unwind the tree's detached allocations are leaked.
     pub fn modify<R>(&mut self, f: impl FnOnce(&mut V) -> R) -> R {
-        assert!(self.is_valid(), "invalid cursor");
-        let pos = mem::take(&mut self.pos);
+        if !self.is_valid() {
+            invalid_cursor();
+        }
+        let pos = self.pos;
+        // Needed only when panics unwind: an unwind leaks the detached tree, so the cursor must not
+        // keep a position into it.
+        if cfg!(not(panic = "abort")) {
+            self.pos = Position::default();
+        }
         let result = self.tree.mutate(|tree| {
-            // SAFETY: The exclusive cursor permits a temporary mutable borrow of its one value.
+            // SAFETY: `self.is_valid()` was asserted above, and the exclusive cursor permits a
+            // temporary mutable borrow of its one value.
             let (node, key, value) = unsafe {
                 let node = node_of(pos.node);
                 (node, node.key(pos.index), node.value_mut(pos.index))
             };
             let result = f(value);
             // SAFETY: `node` is a live leaf of `tree` with all its items initialized.
-            unsafe { tree.update_leaf_and_propagate_by_key(node, &key) };
+            unsafe { tree.update_leaf_and_propagate_by_key(node, key) };
             result
         });
-        self.pos = pos;
+        // Restores the position cleared above, which is needed only when panics unwind.
+        if cfg!(not(panic = "abort")) {
+            self.pos = pos;
+        }
         result
     }
     /// Inserts `value` with `key`, using this cursor as a hint of an item to insert near. The
@@ -2034,26 +2813,37 @@ impl<
     /// failure (see [`BTree::insert`] for the errors) the value is handed back and both the cursor
     /// and the tree are unchanged.
     pub fn insert(&mut self, key: K, value: V) -> Result<(), InsertError<V>> {
-        let old = mem::take(&mut self.pos);
-        // SAFETY: `old` is this cursor's position in its tree; the item is a new leaf item.
-        match self
-            .tree
-            .mutate(|tree| unsafe { tree.insert_hint_internal(old, Item::new(key, value)) })
-        {
-            Ok(pos) => {
-                // Checks that the returned position is the one `find` gives for the key. This
-                // searches the tree again, so it is made with `VALIDATE` only, as in
-                // `BTree::insert`.
-                btree_check!(C, pos == self.tree.find_position(&key));
-                self.pos = pos;
-                Ok(())
-            }
-            Err(error) => {
-                core::hint::cold_path();
-                self.pos = old;
-                Err(error)
-            }
+        // When panics unwind, an unwind leaks the detached tree, so the cursor must not keep a
+        // position into it: the hint is a copy, and `self.pos` stays cleared until the insertion
+        // has returned. When they abort, nothing can observe the cursor, and the hint is
+        // updated in place: no copy, and the slow path can tail call.
+        let mut copy = self.pos;
+        let pos = if cfg!(panic = "abort") {
+            &mut self.pos
+        } else {
+            self.pos = Position::default();
+            &mut copy
+        };
+        // SAFETY: As for `insert_hint_internal`: the tree is detached by `mutate` when a panic can
+        // unwind, and `pos.node`, if any, is a live leaf of the tree because `pos` is this
+        // cursor's own position (or a copy of it), which names a leaf of the tree the cursor
+        // borrows.
+        let result =
+            self.tree.mutate(|tree| unsafe { tree.insert_hint_internal(&mut *pos, key, value) });
+        if result.is_ok() {
+            // Checks that the returned position is the one `find` gives for the key. This
+            // searches the tree again, so it is made with `VALIDATE` only, as in
+            // `BTree::insert`.
+            btree_check!(C, *pos == self.tree.find_position(key));
+        } else {
+            core::hint::cold_path();
         }
+        // Gives the cursor its position back (the new one on success, the old one on failure); the
+        // abort build never cleared it.
+        if cfg!(not(panic = "abort")) {
+            self.pos = copy;
+        }
+        result
     }
     /// Clears the cursor's position without traversing the tree.
     #[inline]
@@ -2062,7 +2852,57 @@ impl<
     }
 }
 
-// Cursor movement and seeking have identical implementations for shared and exclusive borrows.
+impl<
+    'a,
+    K: Key,
+    V,
+    O: Observer<K, V>,
+    A: Allocator,
+    const N: usize,
+    const C: bool,
+    const PB: usize,
+    const NB: usize,
+> Cursor<'a, K, V, O, A, N, C, PB, NB>
+{
+    /// Returns a cursor that names no item and is on no leaf, like one on an empty tree.
+    #[inline]
+    pub const fn empty() -> Self {
+        Self { pos: Position { node: None, index: 0 }, _tree: PhantomData }
+    }
+    /// Returns the key and value of the item the cursor names, or `None` if it names no item.
+    #[inline]
+    pub fn get(&self) -> Option<(K, &'a V)> {
+        if !self.is_valid() {
+            return None;
+        }
+        // SAFETY: By the invariant of `pos`, its leaf is live and not modified for `'a`, and a
+        // valid position names an item.
+        unsafe {
+            let item = node_of(self.pos.node).get(self.pos.index);
+            Some((item.key, &*item.slot.value))
+        }
+    }
+    /// Returns the value of the item the cursor names, or `None` if it names no item.
+    #[inline]
+    pub fn value(&self) -> Option<&'a V> {
+        self.get().map(|(_, value)| value)
+    }
+    /// Returns the item after the one the cursor names, without moving the cursor.
+    #[inline]
+    pub fn peek_next(&self) -> Option<(K, &'a V)> {
+        let mut next = *self;
+        next.move_next();
+        next.get()
+    }
+    /// Returns the item before the one the cursor names, without moving the cursor.
+    #[inline]
+    pub fn peek_prev(&self) -> Option<(K, &'a V)> {
+        let mut prev = *self;
+        prev.move_prev();
+        prev.get()
+    }
+}
+// Cursor movement has identical implementations for shared and exclusive borrows.
 macro_rules! cursor_methods {
     ($cursor:ident) => {
         impl<
@@ -2081,7 +2921,9 @@ macro_rules! cursor_methods {
             /// borrows its tree.
             #[inline]
             pub fn is_valid(&self) -> bool {
-                // SAFETY: The cursor's tree borrow keeps the leaf its position names live.
+                // SAFETY: The cursor borrows its tree for its lifetime (for `Cursor`, through its
+                // `PhantomData`; see the invariant of `pos`), so the leaf its position names is
+                // live.
                 unsafe { BTree::<K, V, O, A, N, C, PB, NB>::position_valid(self.pos) }
             }
             /// Returns the key of the item the cursor names, or `None` if it names no item.
@@ -2093,7 +2935,8 @@ macro_rules! cursor_methods {
             /// item it moves back to the first; at `end()` it stays.
             #[inline]
             pub fn move_next(&mut self) {
-                // SAFETY: The cursor's tree borrow keeps its leaf and links live.
+                // SAFETY: The cursor borrows its tree for its lifetime (for `Cursor`, through its
+                // `PhantomData`; see the invariant of `pos`), so its leaf and links are live.
                 unsafe {
                     self.pos.move_next();
                 }
@@ -2102,39 +2945,11 @@ macro_rules! cursor_methods {
             /// moves to before the first item, where it stays.
             #[inline]
             pub fn move_prev(&mut self) {
-                // SAFETY: The cursor's tree borrow keeps its leaf and links live.
+                // SAFETY: The cursor borrows its tree for its lifetime (for `Cursor`, through its
+                // `PhantomData`; see the invariant of `pos`), so its leaf and links are live.
                 unsafe {
                     self.pos.move_prev();
                 }
-            }
-            /// Moves to the first item, or to `end()` if the tree is empty.
-            #[inline]
-            pub fn seek_first(&mut self) {
-                self.pos = self.tree.first_position();
-            }
-            /// Moves to the last item, or to `end()` if the tree is empty.
-            #[inline]
-            pub fn seek_last(&mut self) {
-                self.pos = self.tree.last_position();
-            }
-            /// Moves to `end()`.
-            #[inline]
-            pub fn seek_end(&mut self) {
-                self.pos = self.tree.end_position();
-            }
-            /// Moves to the item whose key is exactly `key`, or to `end()` if there is no such
-            /// item. Returns whether it was found.
-            pub fn seek(&mut self, key: &K) -> bool {
-                self.pos = self.tree.find_position(key);
-                self.is_valid()
-            }
-            /// Moves to the first item whose key is greater than or equal to `key`, or to `end()`.
-            pub fn seek_lower_bound(&mut self, key: &K) {
-                self.pos = self.tree.lower_bound(key).pos;
-            }
-            /// Moves to the first item whose key is strictly greater than `key`, or to `end()`.
-            pub fn seek_upper_bound(&mut self, key: &K) {
-                self.pos = self.tree.upper_bound(key).pos;
             }
         }
         impl<
@@ -2156,6 +2971,50 @@ macro_rules! cursor_methods {
 }
 cursor_methods!(Cursor);
 cursor_methods!(CursorMut);
+impl<
+    K: Key,
+    V,
+    O: Observer<K, V>,
+    A: Allocator,
+    const N: usize,
+    const C: bool,
+    const PB: usize,
+    const NB: usize,
+> CursorMut<'_, K, V, O, A, N, C, PB, NB>
+{
+    /// Moves to the first item, or to `end()` if the tree is empty.
+    #[inline]
+    pub fn seek_first(&mut self) {
+        self.pos = self.tree.first_position();
+    }
+    /// Moves to the last item, or to `end()` if the tree is empty.
+    #[inline]
+    pub fn seek_last(&mut self) {
+        self.pos = self.tree.last_position();
+    }
+    /// Moves to `end()`.
+    #[inline]
+    pub fn seek_end(&mut self) {
+        self.pos = self.tree.end_position();
+    }
+    /// Moves to the item whose key is exactly `key`, or to `end()` if there is no such
+    /// item. Returns whether it was found.
+    #[inline]
+    pub fn seek(&mut self, key: &K) -> bool {
+        self.pos = self.tree.find_position(*key);
+        self.is_valid()
+    }
+    /// Moves to the first item whose key is greater than or equal to `key`, or to `end()`.
+    #[inline]
+    pub fn seek_lower_bound(&mut self, key: &K) {
+        self.pos = self.tree.lower_bound_position(*key);
+    }
+    /// Moves to the first item whose key is strictly greater than `key`, or to `end()`.
+    #[inline]
+    pub fn seek_upper_bound(&mut self, key: &K) {
+        self.pos = self.tree.upper_bound_position(*key);
+    }
+}
 macro_rules! cursor_eq {
     ($left:ident,$right:ident) => {
         impl<
@@ -2240,10 +3099,10 @@ impl<
     /// The next item from the front, or the tree's end once the iterator is exhausted.
     #[inline]
     pub fn front_cursor(&self) -> Cursor<'a, K, V, O, A, N, C, PB, NB> {
-        // An exhausted range can still start at a valid item (a walk leaf's successor, or a range
-        // consumed from the back), so it is replaced by the tree's end.
+        // An exhausted range can still start at a valid item (a range consumed from the back), so
+        // it is replaced by the tree's end.
         let pos = if self.front == self.end { self.tree.end_position() } else { self.front };
-        Cursor { tree: self.tree, pos }
+        Cursor { pos, _tree: PhantomData }
     }
     /// The next item from the back, or the tree's end once the iterator is exhausted.
     #[inline]
@@ -2258,7 +3117,7 @@ impl<
             }
             back
         };
-        Cursor { tree: self.tree, pos }
+        Cursor { pos, _tree: PhantomData }
     }
 }
 impl<
@@ -2323,11 +3182,15 @@ impl<
             core::hint::cold_path();
             return None;
         }
-        // SAFETY: The iterator keeps the tree borrowed, and a nonempty range has an item before
-        // its end.
+        // SAFETY: The iterator keeps the tree borrowed, so its leaves and links are live. A
+        // nonempty range (`front != end`) has an item before `end`: `end` starts at the end
+        // position of a nonempty tree, so `end.node` is `Some(leaf)` and `end.index` is never
+        // `u32::MAX`, only `MAX_VALUES` or an item index of `leaf` that `move_prev_in` left; and
+        // if `end.index` is 0, the leaf before `end.node` holds the item before it, so it exists
+        // and is not empty.
         unsafe {
-            self.end.move_prev();
-            let item = node_of(self.end.node).get(self.end.index);
+            let node = self.end.move_prev_in(node_of(self.end.node));
+            let item = node.get(self.end.index);
             Some((item.key, &*item.slot.value))
         }
     }
@@ -2379,6 +3242,108 @@ impl<
     }
 }
 
+/// The items of one leaf, in key order, as given to the leaf callback of [`BTree::walk`]. It is
+/// two words, and unlike [`Iter`] it does not cross into the neighbouring leaves.
+///
+/// # Safety
+///
+/// Invariant of the type (established only by `LeafIter::new`): the remaining range of the
+/// iterator is a (sub)range of the items of one live leaf node, so every item in it is below the
+/// leaf's count and its `slot` holds an initialized `value` (never a child link), and for `'a` the
+/// leaf is not freed or reused and none of those items is written or mutably borrowed. The unsafe
+/// reads in `next` and `next_back` rely on exactly this.
+pub struct LeafIter<'a, K, V> {
+    // Safety invariant: every item that `items` can still yield lies within the `0..count()`
+    // prefix of one live leaf, so its `slot.value` is initialized, and the leaf is neither freed,
+    // reused, nor mutated for `'a`. The slice was taken from the whole `0..count()` prefix, and
+    // `slice::Iter` only ever narrows its range, so the bound on the count holds for every
+    // remaining item. The field is never replaced, and cloning copies the same range.
+    items: core::slice::Iter<'a, Item<K, V>>,
+}
+impl<'a, K: Key, V> LeafIter<'a, K, V> {
+    /// # Safety
+    ///
+    /// The caller must ensure that `items` is the `0..count()` item prefix of one live leaf node
+    /// (not of an intermediate node), that every item in it holds an initialized `value`, and that
+    /// for the whole of `'a` the leaf is not freed or reused and no item in it is written or
+    /// mutably borrowed through any path. If so, the result satisfies the type's invariant.
+    #[inline]
+    unsafe fn new(items: &'a [Item<K, V>]) -> Self {
+        // Establishes the invariant: by the caller's precondition, `items` is the whole
+        // initialized leaf prefix, live and immutable for `'a`, and `iter()` starts with the full
+        // range of it.
+        Self { items: items.iter() }
+    }
+    /// # Safety
+    ///
+    /// `item` must be a yielded item of `self.items`, so by the type's invariant its `slot.value`
+    /// is initialized and not mutated for `'a`.
+    #[inline]
+    unsafe fn entry(item: &'a Item<K, V>) -> (K, &'a V) {
+        // SAFETY: Contract from reading a union field and borrowing its contents: the `value`
+        // variant must be the one last written, initialized, valid for `V`, and not mutated while
+        // the reference lives. By this function's precondition and the type's invariant, `item`
+        // is a leaf item whose `slot.value` is initialized and immutable for `'a`, which is the
+        // lifetime of the reference. `ManuallyDrop<V>` has the layout of `V`, and `deref` is a
+        // plain borrow, so the result is a valid `&'a V`. Nothing is moved out of the slot.
+        (item.key, unsafe { &*item.slot.value })
+    }
+}
+impl<K: Key, V> Clone for LeafIter<'_, K, V> {
+    #[inline]
+    fn clone(&self) -> Self {
+        // Preserves the invariant: the clone covers the same remaining range of the same leaf.
+        Self { items: self.items.clone() }
+    }
+}
+impl<'a, K: Key, V> Iterator for LeafIter<'a, K, V> {
+    type Item = (K, &'a V);
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        // SAFETY: Contract from `LeafIter::entry`: the item is one yielded by `self.items`. It is
+        // returned by `slice::Iter::next` on the field itself, whose range the type's invariant
+        // covers: initialized `value` slot of a live, unmodified leaf for `'a`.
+        self.items.next().map(|item| unsafe { Self::entry(item) })
+    }
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.items.size_hint()
+    }
+}
+impl<K: Key, V> DoubleEndedIterator for LeafIter<'_, K, V> {
+    #[inline]
+    fn next_back(&mut self) -> Option<Self::Item> {
+        // SAFETY: As in `next`: `next_back` yields an item from the same range the invariant
+        // covers.
+        self.items.next_back().map(|item| unsafe { Self::entry(item) })
+    }
+}
+impl<K: Key, V> ExactSizeIterator for LeafIter<'_, K, V> {
+    #[inline]
+    fn len(&self) -> usize {
+        self.items.len()
+    }
+}
+impl<K: Key, V> core::iter::FusedIterator for LeafIter<'_, K, V> {}
+impl<K: Key + fmt::Debug, V: fmt::Debug> fmt::Debug for LeafIter<'_, K, V> {
+    /// Lists the remaining `(key, value)` pairs, reading only the items the iterator can still
+    /// yield, all of which are initialized by the type's invariant.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_list().entries(self.clone()).finish()
+    }
+}
+// SAFETY: `LeafIter` is a shared view of the initialized items of a leaf that is immutable for
+// `'a` (the type's invariant). It never writes, has no interior mutability, allocator, cache or
+// counter, and hands out only copies of keys and `&V`. Sending it to another thread is thus
+// sending shared access to `K` and `V`, so `K: Sync` and `V: Sync` suffice, as for `Cursor`,
+// `Iter` and `slice::Iter<'a, (K, V)>`: `Key` is `Copy`, so a copy of a key through `&K` needs
+// only `K: Sync`. The only reason the auto trait is not derived is the `NonNull` child link in
+// the unused variant of `Slot`, which this type never reads (invariant: the `value` variant).
+unsafe impl<K: Key + Sync, V: Sync> Send for LeafIter<'_, K, V> {}
+// SAFETY: As for `Send`: `&LeafIter` only allows `clone` and reads of the same immutable items
+// through `&K` and `&V`, which need `K: Sync` and `V: Sync`.
+unsafe impl<K: Key + Sync, V: Sync> Sync for LeafIter<'_, K, V> {}
+
 /// Mutable iteration is available only without augmented state. Every value is yielded once,
 /// including when front and back iteration are interleaved.
 pub struct IterMut<
@@ -2403,14 +3368,12 @@ impl<K: Key, V, A: Allocator, const N: usize, const C: bool, const PB: usize, co
     /// Returns a mutable reference to the value stored with exactly `key`, if any. Only available
     /// without augmented state, which a direct write could not keep current; with an observer use
     /// [`CursorMut::modify`].
+    #[inline]
     pub fn get_mut(&mut self, key: &K) -> Option<&mut V> {
-        let cursor = self.find(key);
-        if !cursor.is_valid() {
-            return None;
-        }
-        let pos = cursor.pos;
-        // SAFETY: The exclusive tree borrow covers the selected live leaf value.
-        unsafe { Some(node_of(pos.node).value_mut(pos.index)) }
+        let (node, index) = self.find_item(*key)?;
+        // SAFETY: `find_item` returns a live leaf of this exclusively borrowed tree and an
+        // index below its count.
+        unsafe { Some(node.value_mut(index)) }
     }
     /// Returns a double-ended iterator over the items in key order, with mutable values. Only
     /// available without augmented state, which a direct write could not keep current.
@@ -2465,12 +3428,13 @@ impl<K: Key, V, A: Allocator, const N: usize, const C: bool, const PB: usize, co
             return None;
         }
         // SAFETY: As for next; the range shrinks by one item per yield, so meeting endpoints stop
-        // iteration before any value is yielded twice.
+        // iteration before any value is yielded twice. As for `Iter::next_back`, `end.node` is
+        // `Some`, `end.index` is not `u32::MAX`, and a nonempty range has an item before `end`
+        // (in the nonempty previous leaf when `end.index` is 0), which `move_prev_in` requires.
         unsafe {
-            self.end.move_prev();
-            let pos = self.end;
-            let node = node_of(pos.node);
-            Some((node.key(pos.index), node.value_mut(pos.index)))
+            let node = self.end.move_prev_in(node_of(self.end.node));
+            let index = self.end.index;
+            Some((node.key(index), node.value_mut(index)))
         }
     }
 }
@@ -2486,13 +3450,14 @@ impl<K: Key, V, A: Allocator, const N: usize, const C: bool, const PB: usize, co
     }
 }
 
-// Cursors and iterators are a tree borrow plus a position, so they may cross threads exactly when
-// the corresponding tree borrow may: shared ones when the tree is `Sync`, exclusive ones when it is
-// `Send` (and `Sync` for sharing them).
+// Cursors and iterators are a tree borrow (for `Cursor`, only its `PhantomData`) plus a position,
+// so they may cross threads exactly when the corresponding tree borrow may: shared ones when the
+// tree is `Sync`, exclusive ones when it is `Send` (and `Sync` for sharing them).
 macro_rules! shared_borrow_send_sync {
     ($($ty:ident),*) => {$(
-        // SAFETY: Holds `&BTree` and a position into it; sending or sharing it is sending or
-        // sharing a `&BTree`, which requires the tree to be `Sync`.
+        // SAFETY: Holds `&BTree` (or, for `Cursor`, a `PhantomData` of it) and a position into it;
+        // sending or sharing it is sending or sharing a `&BTree`, which requires the tree to be
+        // `Sync`.
         unsafe impl<
             K: Key + Sync,
             V: Sync,
@@ -2557,8 +3522,7 @@ where
 {
 }
 // SAFETY: `IterMut` stands in for an exclusive tree borrow, so sending it requires the tree to be
-// `Send`. It is `!Sync` through the `NonNull` in its positions; sharing `&IterMut` would be
-// harmless anyway, since every method takes `&mut self`.
+// `Send`. It is `!Send` by default through the `NonNull` in its positions.
 unsafe impl<
     K: Key + Send,
     V: Send,
@@ -2570,9 +3534,76 @@ unsafe impl<
 > Send for IterMut<'_, K, V, A, N, C, PB, NB>
 {
 }
+// SAFETY: Like `slice::IterMut`, sharing `&IterMut` is sound: every method that touches the tree
+// takes `&mut self`, and the only `&self` use is `Debug`, which compares the two positions
+// without dereferencing them. So `&IterMut` gives no access to `K` or `V`, and the bounds only
+// mirror `slice::IterMut`.
+unsafe impl<
+    K: Key + Sync,
+    V: Sync,
+    A: Allocator + Sync,
+    const N: usize,
+    const C: bool,
+    const PB: usize,
+    const NB: usize,
+> Sync for IterMut<'_, K, V, A, N, C, PB, NB>
+{
+}
+
+/// Counts of the removal paths a test went through, per thread, so that tests can check that they
+/// reach them.
+#[cfg(test)]
+mod removal_stats {
+    use std::cell::Cell;
+    use std::thread_local;
+
+    thread_local! {
+        static WALKS: Cell<usize> = const { Cell::new(0) };
+        static GROWS: Cell<usize> = const { Cell::new(0) };
+        /// Rebalances of a node on the path of a removal, indexed by `2 * (!leaf) + borrow`.
+        static REBALANCES: Cell<[usize; 4]> = const { Cell::new([0; 4]) };
+    }
+
+    /// Notes a call of `remove_walk`.
+    pub(super) fn walk() {
+        WALKS.with(|walks| walks.set(walks.get() + 1));
+    }
+
+    /// Notes a merge (or the removal of an empty node), or if `borrow` a rebalance with a sibling,
+    /// of a leaf if `leaf`, else of an intermediate node.
+    pub(super) fn rebalance(leaf: bool, borrow: bool) {
+        REBALANCES.with(|counts| {
+            let mut c = counts.get();
+            c[2 * usize::from(!leaf) + usize::from(borrow)] += 1;
+            counts.set(c);
+        });
+    }
+
+    /// Notes a growth of a root that is a leaf (`Step::GrowRoot`).
+    pub(super) fn grow_root() {
+        GROWS.with(|grows| grows.set(grows.get() + 1));
+    }
+
+    /// Returns the number of root growths of this thread.
+    pub(super) fn grows() -> usize {
+        GROWS.with(Cell::get)
+    }
+
+    /// Returns the number of `remove_walk` calls of this thread.
+    pub(super) fn walks() -> usize {
+        WALKS.with(Cell::get)
+    }
+
+    /// Returns the rebalance counts of this thread: leaf merges, leaf borrows, intermediate merges
+    /// and intermediate borrows.
+    pub(super) fn rebalances() -> [usize; 4] {
+        REBALANCES.with(Cell::get)
+    }
+}
 
 #[cfg(test)]
 mod tests {
+    use super::removal_stats;
     use crate::*;
 
     use rand::rngs::SmallRng;
@@ -2819,12 +3850,12 @@ mod tests {
 
         // Insert a single item.
         {
-            let c = tree.insert(3, &item).unwrap();
-            // Seek a copy of the cursor instead of re-borrowing the tree.
-            let here = c.as_cursor();
-            let mut found = here;
-            assert!(found.seek(&3));
-            assert!(found == here);
+            let mut c = tree.insert(3, &item).unwrap();
+            // Seek the exclusive cursor itself: the tree stays borrowed by it.
+            // Copy the item out first: `get` borrows the cursor.
+            let here = c.get().map(|(key, value)| (key, *value));
+            assert!(c.seek(&3));
+            assert_eq!(c.get().map(|(key, value)| (key, *value)), here);
             let (key, value) = c.get().unwrap();
             assert_eq!(key, 3);
             assert!(ptr::eq(*value, &item));
@@ -2989,6 +4020,15 @@ mod tests {
     }
 
     type ManyTree<'a> = TestTree<'a, u64, *const u64>;
+    type ManyCursorMut<'a, 'b> = CursorMut<
+        'a,
+        u64,
+        *const u64,
+        NoopObserver,
+        &'b HeapTestingAllocator,
+        DEFAULT_NODE_SIZE,
+        true,
+    >;
 
     /// Performs one insertion attempt. Returns `None` if the allocator failed it, otherwise the
     /// item at the returned cursor and whether that cursor equals `find(key)`.
@@ -3011,24 +4051,30 @@ mod tests {
                 match c.insert(key, value) {
                     Ok(()) => Ok(c),
                     Err(err) => {
-                        let after = c.as_cursor();
-                        let mut hint = after;
-                        hint.seek_upper_bound(&key);
+                        // The tree stays borrowed by `c`, so compare what the cursor names and its
+                        // neighbours (which tell `end()` from before-begin).
+                        // The items are copied out, as the results borrow the cursor.
+                        let names = |c: &ManyCursorMut<'_, '_>| {
+                            let copy =
+                                |item: Option<(u64, &*const u64)>| item.map(|(k, v)| (k, *v));
+                            (copy(c.get()), copy(c.peek_next()), copy(c.peek_prev()))
+                        };
+                        let after = names(&c);
+                        c.seek_upper_bound(&key);
                         if step_back {
-                            hint.move_prev();
+                            c.move_prev();
                         }
-                        assert!(after == hint);
+                        assert!(after == names(&c));
                         Err(err)
                     }
                 }
             }
         };
         match result {
-            Ok(c) => {
-                let here = c.as_cursor();
-                let mut found = here;
-                let is_find = found.seek(&key) && found == here;
-                Some((here.get().map(|(k, v)| (k, *v)), is_find))
+            Ok(mut c) => {
+                let here = c.get().map(|(k, v)| (k, *v));
+                let is_find = c.seek(&key) && c.get().map(|(k, v)| (k, *v)) == here;
+                Some((here, is_find))
             }
             Err(InsertError::OutOfMemory(v)) => {
                 assert_eq!(v, value);
@@ -3392,6 +4438,7 @@ mod tests {
 
         // Insert a few items to get a size class 0 root.
         assert!(tree.insert(1, 1).unwrap().is_valid());
+        assert_eq!(alloc.outstanding_allocs(), 1);
         let util = tree.calculate_utilization_slow();
         assert_eq!(util.root_size_bytes, 32);
         assert_eq!(util.num_non_root_nodes, 0);
@@ -3400,6 +4447,7 @@ mod tests {
 
         // Insert to push it to class 1 (64 bytes -> max count 3).
         assert!(tree.insert(2, 2).unwrap().is_valid());
+        assert_eq!(alloc.outstanding_allocs(), 1);
         let util = tree.calculate_utilization_slow();
         assert_eq!(util.root_size_bytes, 64);
         assert_eq!(util.num_non_root_nodes, 0);
@@ -3570,8 +4618,9 @@ mod tests {
             let mut walk_state = TwoWordState::default();
             let mut found = false;
             let status = tree.walk(
-                |_| Ok::<_, Infallible>(SubtreeAction::Descend),
-                |state, items| {
+                &mut (),
+                |_, _| Ok::<_, Infallible>(SubtreeAction::Descend),
+                |_, state, items| {
                     if !found {
                         for (k, _) in items {
                             if k == i * 10 {
@@ -3671,8 +4720,55 @@ mod tests {
         }
         for k in 0..5u64 {
             assert_eq!(tree.remove(&k), Some((k, k * 5)));
+            assert!(!tree.remove_key(&k));
             assert!(tree.debug_validate_tree());
         }
+        // `remove_key` reports a hit and a miss.
+        tree.insert(7, 70).unwrap();
+        assert!(!tree.remove_key(&8));
+        assert!(tree.remove_key(&7));
+        assert!(tree.find(&7).get().is_none());
+        assert!(tree.debug_validate_tree());
+    }
+
+    /// `remove_key` drops the removed value exactly once, in a single leaf and in a tree with
+    /// several levels, and a miss drops nothing.
+    #[test]
+    fn remove_key_drops_value() {
+        let alloc = HeapTestingAllocator::new();
+        let drops = Rc::new(Cell::new(0));
+        let mut tree = TestTree::<u64, DropTracker>::new(&alloc);
+        for key in 0..3 {
+            tree.insert(key, DropTracker::new(&drops)).unwrap();
+        }
+        assert!(tree.intermediate_root().is_none());
+        assert!(!tree.remove_key(&9));
+        assert_eq!(drops.get(), 0);
+        assert!(tree.remove_key(&1));
+        assert_eq!(drops.get(), 1);
+        assert!(!tree.remove_key(&1));
+        assert_eq!(drops.get(), 1);
+        drop(tree);
+        assert_eq!(drops.get(), 3);
+
+        drops.set(0);
+        let mut tree = TestTree::<u64, DropTracker>::new(&alloc);
+        for key in 0..500 {
+            tree.insert(key, DropTracker::new(&drops)).unwrap();
+        }
+        assert!(tree.intermediate_root().is_some());
+        let walks = removal_stats::walks();
+        for (removed, key) in [0, 499, 250, 251, 100].into_iter().enumerate() {
+            assert!(tree.intermediate_root().is_some());
+            assert!(tree.remove_key(&key));
+            assert_eq!(drops.get(), removed + 1);
+            assert!(!tree.remove_key(&key));
+            assert_eq!(drops.get(), removed + 1);
+        }
+        assert_eq!(removal_stats::walks(), walks + 10);
+        assert!(tree.debug_validate_tree());
+        drop(tree);
+        assert_eq!(drops.get(), 500);
     }
 
     /// Observer maintaining the sum of the keys.
@@ -3703,8 +4799,11 @@ mod tests {
         let mut tree = SumTree::new(&alloc);
 
         // Empty tree walk.
-        let status = tree
-            .walk(|_| Ok::<_, Infallible>(SubtreeAction::Descend), |_, _| Ok(LeafAction::Continue));
+        let status = tree.walk(
+            &mut (),
+            |_, _| Ok::<_, Infallible>(SubtreeAction::Descend),
+            |_, _, _| Ok(LeafAction::Continue),
+        );
         assert!(status.is_ok());
 
         // Single-leaf root: subtree callback is never called, leaf callback once.
@@ -3717,11 +4816,12 @@ mod tests {
             let mut leaf_sum = 0;
             let mut leaf_keys = Vec::new();
             tree.walk(
-                |_| {
+                &mut (),
+                |_, _| {
                     subtree_calls += 1;
                     Ok::<_, InternalError>(SubtreeAction::Descend)
                 },
-                |state, items| {
+                |_, state, items| {
                     leaf_calls += 1;
                     leaf_sum = state.val1;
                     leaf_keys.extend(items.map(|(k, _)| k));
@@ -3734,7 +4834,8 @@ mod tests {
             assert_eq!(leaf_sum, 15);
             assert_eq!(leaf_keys, [1, 2, 3, 4, 5]);
 
-            let status = tree.walk(|_| Ok(SubtreeAction::Descend), |_, _| Err(InternalError));
+            let status =
+                tree.walk(&mut (), |_, _| Ok(SubtreeAction::Descend), |_, _, _| Err(InternalError));
             assert_eq!(status, Err(InternalError));
         }
 
@@ -3749,11 +4850,12 @@ mod tests {
         let mut walked_sum = 0;
         let mut subtree_calls = 0;
         let status = tree.walk(
-            |_| {
+            &mut (),
+            |_, _| {
                 subtree_calls += 1;
                 Ok::<_, Infallible>(SubtreeAction::Descend)
             },
-            |_, items| {
+            |_, _, items| {
                 walked_sum += items.map(|(k, _)| k).sum::<u64>();
                 Ok(LeafAction::Continue)
             },
@@ -3767,7 +4869,8 @@ mod tests {
         let mut skipped_sum = 0;
         let mut pruned_sum = 0;
         let status = tree.walk(
-            |state| {
+            &mut (),
+            |_, state| {
                 calls += 1;
                 if calls == 1 {
                     Ok::<_, Infallible>(SubtreeAction::Descend)
@@ -3778,7 +4881,7 @@ mod tests {
                     Ok(SubtreeAction::Descend)
                 }
             },
-            |_, items| {
+            |_, _, items| {
                 pruned_sum += items.map(|(k, _)| k).sum::<u64>();
                 Ok(LeafAction::Continue)
             },
@@ -3788,18 +4891,17 @@ mod tests {
         assert!(pruned_sum > 0);
         assert!(skipped_sum > 0);
 
-        // Use `Stop` in leaf to stop early and capture a tree-borrowed reference and cursor.
+        // Use `Stop` in leaf to stop early and capture a tree-borrowed reference.
         let mut partial_sum = 0;
         let mut stopped_value = None;
-        let mut after_cursor = None;
         let status = tree.walk(
-            |_| Ok::<_, Infallible>(SubtreeAction::Descend),
-            |_, mut items| {
+            &mut (),
+            |_, _| Ok::<_, Infallible>(SubtreeAction::Descend),
+            |_, _, mut items| {
                 while let Some((k, v)) = items.next() {
                     partial_sum += k;
                     if k == 50 {
                         stopped_value = Some(v);
-                        after_cursor = Some(items.front_cursor());
                         return Ok(LeafAction::Stop);
                     }
                 }
@@ -3810,14 +4912,14 @@ mod tests {
         let expected_partial: u64 = (1..=50).sum();
         assert_eq!(partial_sum, expected_partial);
         assert_eq!(stopped_value, Some(&100));
-        assert_eq!(after_cursor.unwrap().key(), Some(51));
 
         // Use `Stop` below the root to stop after the first child subtree.
         let mut calls = 0;
         let mut first_child_sum = 0;
         let mut leaf_sum = 0;
         let status = tree.walk(
-            |state| {
+            &mut (),
+            |_, state| {
                 calls += 1;
                 match calls {
                     1 => Ok::<_, Infallible>(SubtreeAction::Descend),
@@ -3828,7 +4930,7 @@ mod tests {
                     _ => Ok(SubtreeAction::Stop),
                 }
             },
-            |_, items| {
+            |_, _, items| {
                 leaf_sum += items.map(|(k, _)| k).sum::<u64>();
                 Ok(LeafAction::Continue)
             },
@@ -3840,8 +4942,9 @@ mod tests {
         // Use `Stop` in subtree at the root to stop early before exploring.
         let mut early_subtree_sum = 0;
         let status = tree.walk(
-            |_| Ok::<_, Infallible>(SubtreeAction::Stop),
-            |_, items| {
+            &mut (),
+            |_, _| Ok::<_, Infallible>(SubtreeAction::Stop),
+            |_, _, items| {
                 early_subtree_sum += items.map(|(k, _)| k).sum::<u64>();
                 Ok(LeafAction::Continue)
             },
@@ -3850,18 +4953,20 @@ mod tests {
         assert_eq!(early_subtree_sum, 0);
 
         // Error at the root aborts the walk and is returned.
-        let status = tree.walk(|_| Err(InternalError), |_, _| Ok(LeafAction::Continue));
+        let status =
+            tree.walk(&mut (), |_, _| Err(InternalError), |_, _, _| Ok(LeafAction::Continue));
         assert_eq!(status, Err(InternalError));
 
         // Error below the root aborts before any leaf is visited.
         let mut calls = 0;
         let mut leaf_calls = 0;
         let status = tree.walk(
-            |_| {
+            &mut (),
+            |_, _| {
                 calls += 1;
                 if calls == 1 { Ok(SubtreeAction::Descend) } else { Err(InternalError) }
             },
-            |_, _| {
+            |_, _, _| {
                 leaf_calls += 1;
                 Ok(LeafAction::Continue)
             },
@@ -3872,8 +4977,9 @@ mod tests {
         // Error from a leaf aborts the walk after visiting that leaf.
         let mut leaf_calls = 0;
         let status = tree.walk(
-            |_| Ok(SubtreeAction::Descend),
-            |_, _| {
+            &mut (),
+            |_, _| Ok(SubtreeAction::Descend),
+            |_, _, _| {
                 leaf_calls += 1;
                 if leaf_calls == 2 { Err(InternalError) } else { Ok(LeafAction::Continue) }
             },
@@ -4136,8 +5242,8 @@ mod tests {
     // Cursors, iteration and layout.
     // ---------------------------------------------------------------------------------------------
 
-    /// The `Cursor`/`CursorMut` seek, peek, modify and `value_mut` calls, `get_mut`, `IterMut`,
-    /// `IntoIterator` and `Debug`.
+    /// The `CursorMut` seek, peek, modify and `value_mut` calls, searches of the tree for the
+    /// shared `Cursor`, `get_mut`, `IterMut`, `IntoIterator` and `Debug`.
     #[test]
     fn cursor_and_mutable_iteration() {
         let alloc = HeapTestingAllocator::new();
@@ -4194,16 +5300,14 @@ mod tests {
             *value = (key + 100) as u64;
         }
         assert!(tree.iter().all(|(key, value)| *value == (key + 100) as u64));
-        let mut cursor = tree.end();
-        cursor.seek_first();
-        cursor.seek_last();
+        // A shared cursor cannot seek: a search of the tree makes one at a new position.
+        let mut cursor = tree.last();
         assert_eq!(cursor.key(), Some(99));
-        assert!(cursor.seek(&0));
-        cursor.seek_lower_bound(&-50);
-        assert_eq!(cursor.key(), Some(-50));
-        cursor.seek_upper_bound(&-50);
-        assert_eq!(cursor.key(), Some(-49));
-        cursor.seek_end();
+        assert_eq!(tree.first().key(), Some(-100));
+        assert_eq!(tree.find(&0).key(), Some(0));
+        assert_eq!(tree.lower_bound(&-50).key(), Some(-50));
+        assert_eq!(tree.upper_bound(&-50).key(), Some(-49));
+        cursor.move_next();
         assert_eq!(cursor, tree.end());
         assert!((&tree).into_iter().eq(tree.iter()));
         assert!(format!("{tree:?}").contains("[0:-100]"));
@@ -4260,6 +5364,56 @@ mod tests {
         assert_eq!(end.key(), Some(199));
     }
 
+    /// `find_le` and `find_le_mut` agree with `BTreeMap::range(..=key).next_back()` for an empty
+    /// tree and, in a tree of several leaves, for keys below the minimum, equal to an item, in a
+    /// gap, at every leaf boundary and above the maximum.
+    #[test]
+    fn find_le_matches_btree_map() {
+        let alloc = HeapTestingAllocator::new();
+        let mut tree = TestTree::<u64, u64>::new(&alloc);
+        assert!(!tree.find_le(&5).is_valid());
+        assert!(!tree.find_le_mut(&5).is_valid());
+        let mut reference = BTreeMap::new();
+        for i in 0..600u64 {
+            let key = 10 + 3 * i;
+            tree.insert(key, key).unwrap();
+            reference.insert(key, key);
+        }
+        // Several leaves, so some keys fall at the first slot of a leaf.
+        for key in 0..=(10 + 3 * 600 + 5) {
+            let expected = reference.range(..=key).next_back().map(|(k, _)| *k);
+            assert_eq!(tree.find_le(&key).key(), expected, "key {key}");
+            assert_eq!(tree.find_le_mut(&key).key(), expected, "key {key}");
+        }
+        assert_eq!(tree.find_le(&u64::MAX).key(), Some(10 + 3 * 599));
+        // `get_le` returns the same item as `find_le`, with its value.
+        assert_eq!(tree.get_le(&9), None);
+        assert_eq!(tree.get_le(&10), Some((10, &10)));
+        assert_eq!(tree.get_le(&12), Some((10, &10)));
+        assert_eq!(tree.get_le(&13), Some((13, &13)));
+        assert_eq!(tree.get_le(&u64::MAX), Some((10 + 3 * 599, &(10 + 3 * 599))));
+        assert_eq!(TestTree::<u64, u64>::new(&alloc).get_le(&5), None);
+        // Below the minimum the cursor is before the first item.
+        let mut before = tree.find_le(&9);
+        assert!(!before.is_valid());
+        before.move_next();
+        assert_eq!(before.key(), Some(10));
+
+        // Erasing every fourth key removes leaf minima, so that a leaf's first key can be absent
+        // while an ancestor's separator still bounds it: `find_le` then steps back across leaves.
+        for i in (0..600u64).step_by(4) {
+            let key = 10 + 3 * i;
+            assert_eq!(tree.remove(&key), Some((key, key)));
+            reference.remove(&key);
+        }
+        for key in 0..=(10 + 3 * 600 + 5) {
+            let expected = reference.range(..=key).next_back().map(|(k, _)| *k);
+            assert_eq!(tree.find_le(&key).key(), expected, "after erase, key {key}");
+            assert_eq!(tree.find_le_mut(&key).key(), expected, "after erase, key {key}");
+            assert_eq!(tree.get_le(&key).map(|(k, _)| k), expected, "after erase, key {key}");
+        }
+    }
+
     // ---------------------------------------------------------------------------------------------
     // The unchecked configuration (VALIDATE = false): these exercise the paths without
     // `btree_check!` bounds checks, in debug and release builds alike.
@@ -4294,9 +5448,130 @@ mod tests {
         result.ok()
     }
 
+    /// `Cursor::empty` and `Cursor::default` name no item, move nowhere, compare equal, and the
+    /// cursor stays two words.
+    #[test]
+    fn empty_and_default_cursor() {
+        type Cur<'a> = Cursor<'a, u64, u64, NoopObserver, &'a HeapTestingAllocator>;
+        assert_eq!(size_of::<Cur<'_>>(), 16);
+        let mut empty = Cur::empty();
+        let mut default = Cur::default();
+        assert!(!empty.is_valid() && !default.is_valid());
+        assert!(empty == default);
+        assert_eq!(empty.get(), None);
+        assert_eq!(empty.key(), None);
+        for cursor in [&mut empty, &mut default] {
+            cursor.move_next();
+            assert!(!cursor.is_valid());
+            cursor.move_prev();
+            assert!(!cursor.is_valid());
+        }
+        assert!(empty == default);
+        assert_eq!(empty.peek_next(), None);
+        assert_eq!(empty.peek_prev(), None);
+    }
+
+    /// The walk callbacks share one mutable context, which is not `()`.
+    #[test]
+    fn walk_shares_mutable_context() {
+        #[derive(Default)]
+        struct Context {
+            subtrees: usize,
+            leaves: usize,
+            keys: Vec<u64>,
+        }
+        let alloc = HeapTestingAllocator::new();
+        let mut tree = UncheckedTree::<u64, u64>::new(&alloc);
+        for key in 0..500 {
+            tree.insert(key, key * 2).unwrap();
+        }
+        let mut context = Context::default();
+        tree.walk(
+            &mut context,
+            |context, _| {
+                context.subtrees += 1;
+                Ok::<_, Infallible>(SubtreeAction::Descend)
+            },
+            |context, _, items| {
+                context.leaves += 1;
+                context.keys.extend(items.map(|(key, _)| key));
+                Ok(LeafAction::Continue)
+            },
+        )
+        .unwrap();
+        assert!(context.subtrees > 0);
+        assert!(context.leaves > 1);
+        assert_eq!(context.keys, (0..500).collect::<Vec<_>>());
+    }
+
+    /// Walk contexts may be unsized: a `dyn` object and a slice.
+    #[test]
+    fn walk_accepts_unsized_context() {
+        let alloc = HeapTestingAllocator::new();
+        let mut tree = UncheckedTree::<u64, u64>::new(&alloc);
+        for key in 0..100 {
+            tree.insert(key, key).unwrap();
+        }
+        let mut sum = 0;
+        let mut add = |key: u64| sum += key;
+        let context: &mut dyn FnMut(u64) = &mut add;
+        tree.walk(
+            context,
+            |_, _| Ok::<_, Infallible>(SubtreeAction::Descend),
+            |context, _, items| {
+                items.for_each(|(key, _)| context(key));
+                Ok(LeafAction::Continue)
+            },
+        )
+        .unwrap();
+        assert_eq!(sum, (0..100).sum::<u64>());
+
+        let mut counts = [0usize; 2];
+        let context: &mut [usize] = &mut counts;
+        tree.walk(
+            context,
+            |_, _| Ok::<_, Infallible>(SubtreeAction::Descend),
+            |context, _, items| {
+                context[0] += 1;
+                context[1] += items.len();
+                Ok(LeafAction::Continue)
+            },
+        )
+        .unwrap();
+        assert!(counts[0] > 1);
+        assert_eq!(counts[1], 100);
+    }
+
+    /// `LeafIter` formats the items it can still yield, and is `Send` and `Sync` like the other
+    /// shared iterators (compile-time checks).
+    #[test]
+    fn leaf_iter_debug_and_auto_traits() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<LeafIter<'static, u64, u64>>();
+        assert_send_sync::<LeafIter<'static, u64, String>>();
+        let alloc = HeapTestingAllocator::new();
+        let mut tree = UncheckedTree::<u64, u64>::new(&alloc);
+        for key in 0..3 {
+            tree.insert(key, key * 10).unwrap();
+        }
+        let mut formatted = Vec::new();
+        tree.walk(
+            &mut formatted,
+            |_, _| Ok::<_, Infallible>(SubtreeAction::Descend),
+            |formatted: &mut Vec<String>, _, mut items| {
+                formatted.push(format!("{items:?}"));
+                items.next();
+                formatted.push(format!("{items:?}"));
+                Ok(LeafAction::Continue)
+            },
+        )
+        .unwrap();
+        assert_eq!(formatted, ["[(0, 0), (1, 10), (2, 20)]", "[(1, 10), (2, 20)]"]);
+    }
+
     /// An exhausted iterator whose range still starts at a valid item (a singleton consumed from
-    /// the back, or a non-final walk leaf consumed from the front) reports the tree's end from both
-    /// cursor accessors.
+    /// the back) reports the tree's end from both cursor accessors; the walk's leaf iterator
+    /// yields each leaf's items exactly once.
     #[test]
     fn exhausted_iterator_cursors_are_end() {
         let alloc = HeapTestingAllocator::new();
@@ -4314,24 +5589,28 @@ mod tests {
             tree.insert(key * 10 + 1, key).unwrap();
         }
         let mut leaves = 0;
-        let mut non_final = 0;
+        let mut total = 0;
         tree.walk(
-            |_| Ok::<_, Infallible>(SubtreeAction::Descend),
-            |_, mut items| {
-                let mut successor = items.back_cursor();
-                successor.move_next();
+            &mut (),
+            |_, _| Ok::<_, Infallible>(SubtreeAction::Descend),
+            |_, _, mut items| {
                 let count = items.clone().count();
+                assert_eq!(items.len(), count);
+                // Back to front, while items remain, yields the same items as front to back.
+                let mut backward: Vec<_> = items.clone().rev().collect();
+                backward.reverse();
+                assert!(backward.iter().copied().eq(items.clone()));
                 assert_eq!(items.by_ref().count(), count);
-                assert!(items.front_cursor() == tree.end());
-                assert!(items.back_cursor() == tree.end());
+                assert!(items.next().is_none() && items.next_back().is_none());
                 leaves += 1;
-                non_final += usize::from(successor.is_valid());
+                total += count;
                 Ok(LeafAction::Continue)
             },
         )
         .unwrap();
         assert!(leaves > 2);
-        assert_eq!(non_final, leaves - 1);
+        // The 2000 new keys plus the key 7 inserted above, which iteration did not remove.
+        assert_eq!(total, 2001);
     }
 
     /// Interleaving next and next_back across leaf boundaries yields every item exactly once, in
@@ -4385,6 +5664,78 @@ mod tests {
                 assert!(fronts.iter().copied().eq(0..size));
             }
         }
+    }
+
+    /// `next_back` of `Iter` and `IterMut` crosses every leaf boundary, in trees of one, two and
+    /// three or more levels (and on an empty tree), agrees with a forward collect, and with
+    /// `next` and `next_back` interleaved meets in the middle.
+    #[test]
+    fn reverse_iteration_across_leaves() {
+        let alloc = HeapTestingAllocator::new();
+        let mut seen_levels = BTreeSet::new();
+        for size in [0u64, 1, 2, 7, 14, 15, 16, 17, 30, 31, 45, 100, 500, 3000, 20000] {
+            let mut tree = TestTree::<u64, u64>::new(&alloc);
+            // Insert in a scrambled order so that the leaves are split and not all full.
+            for i in 0..size {
+                let key = (i * 7919) % size;
+                tree.insert(key, key * 3).unwrap();
+            }
+            seen_levels.insert(levels(&tree));
+            let forward: Vec<(u64, u64)> = tree.iter().map(|(k, v)| (k, *v)).collect();
+            assert_eq!(forward.len() as u64, size);
+            assert!(forward.iter().all(|&(k, v)| v == k * 3));
+            let mut expected = forward.clone();
+            expected.reverse();
+
+            // `rev()` against the forward collect, and a manual `next_back` loop.
+            let rev: Vec<(u64, u64)> = tree.iter().rev().map(|(k, v)| (k, *v)).collect();
+            assert_eq!(rev, expected);
+            let mut it = tree.iter();
+            let mut manual = Vec::new();
+            while let Some((k, v)) = it.next_back() {
+                manual.push((k, *v));
+            }
+            assert_eq!(manual, expected);
+            assert!(it.next_back().is_none() && it.next().is_none());
+
+            let rev_mut: Vec<(u64, u64)> = tree.iter_mut().rev().map(|(k, v)| (k, *v)).collect();
+            assert_eq!(rev_mut, expected);
+            // Writes through `next_back` land on the right items.
+            for (k, v) in tree.iter_mut().rev() {
+                *v = k + 1;
+            }
+            assert!(tree.iter().all(|(k, v)| *v == k + 1));
+
+            // Interleaved `next` and `next_back` meet in the middle with each item seen once.
+            let mut it = tree.iter();
+            let (mut front, mut back) = (Vec::new(), Vec::new());
+            loop {
+                let Some((k, _)) = it.next() else { break };
+                front.push(k);
+                let Some((k, _)) = it.next_back() else { break };
+                back.push(k);
+            }
+            assert!(it.next().is_none() && it.next_back().is_none());
+            back.reverse();
+            front.extend(back);
+            assert!(front.iter().copied().eq(0..size));
+            let mut it = tree.iter_mut();
+            let (mut front, mut back) = (Vec::new(), Vec::new());
+            loop {
+                let Some((k, _)) = it.next_back() else { break };
+                back.push(k);
+                let Some((k, _)) = it.next() else { break };
+                front.push(k);
+            }
+            assert!(it.next().is_none() && it.next_back().is_none());
+            back.reverse();
+            front.extend(back);
+            assert!(front.iter().copied().eq(0..size));
+        }
+        assert!(seen_levels.contains(&0));
+        assert!(seen_levels.contains(&1));
+        assert!(seen_levels.contains(&2));
+        assert!(seen_levels.iter().any(|&l| l >= 3), "levels seen: {seen_levels:?}");
     }
 
     /// Mutable references yielded from both ends can all be held at once and then written.
@@ -4543,7 +5894,7 @@ mod tests {
                 CHAOS.set(true);
             }
             let key = ChaoticKey(rng.random_range(0..(1u64 << 20)));
-            let op = rng.random_range(0..8usize);
+            let op = rng.random_range(0..12usize);
             catch_quietly(|| match op {
                 0 => {
                     let _ = tree.insert(key, 1);
@@ -4572,8 +5923,24 @@ mod tests {
                         cursor.modify(|value| *value += 1);
                     }
                 }
+                7 => {
+                    let _ = tree.iter().count();
+                    let _ = tree.iter().rev().count();
+                }
+                8 => {
+                    let _ = tree.remove_key(&key);
+                }
+                9 => {
+                    let _ = tree.find_le(&key).get();
+                }
+                10 => {
+                    let mut cursor = tree.find_le_mut(&key);
+                    if cursor.is_valid() {
+                        cursor.modify(|value| *value += 1);
+                    }
+                }
                 _ => {
-                    let _ = (tree.iter().count(), tree.iter().rev().count());
+                    let _ = tree.insert_value(key, 4);
                 }
             });
         }
@@ -4594,6 +5961,204 @@ mod tests {
             assert_eq!(removed, count);
             assert!(tree.is_empty());
         }
+    }
+
+    thread_local! {
+        static PANIC_IN_CALCULATE: Cell<bool> = const { Cell::new(false) };
+        static ORD_BUDGET: Cell<usize> = const { Cell::new(usize::MAX) };
+    }
+
+    /// An observer that panics in `calculate` while `PANIC_IN_CALCULATE` is set.
+    struct PanickingObserver;
+
+    impl Observer<u64, u64> for PanickingObserver {
+        type State = ();
+        fn calculate<'a>(_: impl Iterator<Item = (u64, &'a u64)> + Clone) {
+            if PANIC_IN_CALCULATE.get() {
+                panic!("calculate");
+            }
+        }
+        fn fold(_: (), _: ()) {}
+    }
+
+    /// A key that panics in `cmp` once `ORD_BUDGET` comparisons have been made.
+    #[derive(Clone, Copy, Debug)]
+    struct BudgetKey(u64);
+
+    impl Ord for BudgetKey {
+        fn cmp(&self, other: &Self) -> Ordering {
+            let left = ORD_BUDGET.get();
+            assert!(left != 0, "cmp budget exhausted");
+            ORD_BUDGET.set(left - 1);
+            self.0.cmp(&other.0)
+        }
+    }
+
+    impl PartialOrd for BudgetKey {
+        fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+            Some(self.cmp(other))
+        }
+    }
+
+    impl PartialEq for BudgetKey {
+        fn eq(&self, other: &Self) -> bool {
+            self.cmp(other) == Ordering::Equal
+        }
+    }
+
+    impl Eq for BudgetKey {}
+
+    impl Key for BudgetKey {
+        const MIN: Self = BudgetKey(0);
+    }
+
+    type UnwindTree<'a> =
+        BTree<u64, u64, PanickingObserver, &'a ArenaTestingAllocator, DEFAULT_NODE_SIZE, false>;
+
+    /// Whether the root of `tree` is a leaf holding `count` items.
+    fn root_is_leaf_of<K: Key, O: Observer<K, u64>, const C: bool>(
+        tree: &BTree<K, u64, O, &ArenaTestingAllocator, DEFAULT_NODE_SIZE, C>,
+        count: u32,
+    ) -> bool {
+        // SAFETY: `root` is the live root node owned by the shared `tree`.
+        tree.root.is_some_and(|root| unsafe { root.is_leaf() && root.count() == count })
+    }
+
+    /// Runs `f` with `calculate` panicking and returns whether it panicked.
+    fn panics_in_calculate(f: impl FnOnce()) -> bool {
+        PANIC_IN_CALCULATE.set(true);
+        let result = catch_quietly(f);
+        PANIC_IN_CALCULATE.set(false);
+        result.is_none()
+    }
+
+    /// A tree of `count` items (keys 0, 2, 4, ...) with the observer quiet.
+    fn even_tree(alloc: &ArenaTestingAllocator, count: u64) -> UnwindTree<'_> {
+        let mut tree = UnwindTree::new(alloc);
+        for i in 0..count {
+            tree.insert(2 * i, i).unwrap();
+        }
+        tree
+    }
+
+    /// A cursor whose operation unwound names no item, and every safe use of it is sound: reads
+    /// find nothing, movement stays put, removal does nothing and an insert works again. A cursor
+    /// left at the position of the detached tree would read freed or leaked nodes here.
+    fn assert_cursor_is_dead<K: Key + From<u64>, O: Observer<K, u64>, const C: bool>(
+        cursor: &mut CursorMut<'_, K, u64, O, &ArenaTestingAllocator, DEFAULT_NODE_SIZE, C>,
+    ) {
+        assert!(!cursor.is_valid());
+        assert!(cursor.get().is_none() && cursor.key().is_none() && cursor.peek_next().is_none());
+        cursor.move_next();
+        assert!(!cursor.is_valid());
+        cursor.move_prev();
+        assert!(!cursor.is_valid());
+        assert!(cursor.remove().is_none());
+        assert!(cursor.insert(K::from(1_000_001), 7).is_ok());
+        assert!(cursor.get().is_some_and(|(key, value)| key == K::from(1_000_001) && *value == 7));
+    }
+
+    impl From<u64> for BudgetKey {
+        fn from(key: u64) -> Self {
+            BudgetKey(key)
+        }
+    }
+
+    /// (a) A panic in the observer while the root grows frees the full root leaf the cursor was
+    /// on and leaks the new root, so the cursor must not keep that position.
+    #[test]
+    fn cursor_insert_unwind_in_root_growth() {
+        let alloc = ArenaTestingAllocator::new();
+        let mut tree = even_tree(&alloc, 1);
+        // A 1-item root has size `SMALLEST_ONE_ITEM_NODE < DEFAULT_NODE_SIZE` and is full, so the
+        // next insert takes `Step::GrowRoot` and deallocates the old leaf.
+        assert!(root_is_leaf_of(&tree, 1));
+        let mut cursor = tree.first_mut();
+        let grows = removal_stats::grows();
+        assert!(panics_in_calculate(|| {
+            let _ = cursor.insert(1, 0);
+        }));
+        assert_eq!(removal_stats::grows(), grows + 1);
+        assert_cursor_is_dead(&mut cursor);
+    }
+
+    /// (b) With `VALIDATE`, a panic in `Ord` after the root has grown: the tree is complete and
+    /// the old root leaf is freed, so the cursor must not keep the position in the old leaf.
+    #[test]
+    fn cursor_insert_unwind_after_root_growth() {
+        type Tree<'a> =
+            BTree<BudgetKey, u64, NoopObserver, &'a ArenaTestingAllocator, DEFAULT_NODE_SIZE, true>;
+        let run = |budget: usize| {
+            let alloc = ArenaTestingAllocator::new();
+            let mut tree = Tree::new(&alloc);
+            ORD_BUDGET.set(usize::MAX);
+            tree.insert(BudgetKey(0), 0).unwrap();
+            let mut cursor = tree.first_mut();
+            let grows = removal_stats::grows();
+            ORD_BUDGET.set(budget);
+            let result = catch_quietly(|| cursor.insert(BudgetKey(1), 0).is_ok());
+            let used = budget - ORD_BUDGET.replace(usize::MAX);
+            if result.is_some() {
+                return used;
+            }
+            assert_cursor_is_dead(&mut cursor);
+            drop(cursor);
+            // The insert took `Step::GrowRoot`, so the new root is a leaf that holds the item of
+            // the tree, the one the cursor inserted and the one `assert_cursor_is_dead` inserted.
+            assert_eq!(removal_stats::grows(), grows + 1);
+            assert!(root_is_leaf_of(&tree, 3));
+            assert_eq!(tree.iter().count(), 3);
+            0
+        };
+        // The first run counts the comparisons of the whole insert, the second panics in the last.
+        let total = run(usize::MAX / 2);
+        assert!(total > 1);
+        assert_eq!(run(total - 1), 0);
+    }
+
+    /// (c) A panic in the observer on the hinted fast path (no growth).
+    #[test]
+    fn cursor_insert_unwind_in_leaf_insert() {
+        let alloc = ArenaTestingAllocator::new();
+        let mut tree = even_tree(&alloc, 2);
+        let mut cursor = tree.first_mut();
+        let grows = removal_stats::grows();
+        assert!(panics_in_calculate(|| {
+            let _ = cursor.insert(1, 0);
+        }));
+        assert_eq!(removal_stats::grows(), grows);
+        assert_cursor_is_dead(&mut cursor);
+    }
+
+    #[test]
+    fn cursor_replace_unwind() {
+        let alloc = ArenaTestingAllocator::new();
+        let mut tree = even_tree(&alloc, 3);
+        let mut cursor = tree.first_mut();
+        assert!(panics_in_calculate(|| {
+            let _ = cursor.replace(9);
+        }));
+        assert_cursor_is_dead(&mut cursor);
+    }
+
+    #[test]
+    fn cursor_modify_unwind() {
+        let alloc = ArenaTestingAllocator::new();
+        let mut tree = even_tree(&alloc, 3);
+        let mut cursor = tree.first_mut();
+        assert!(catch_quietly(|| cursor.modify(|_| panic!("modify"))).is_none());
+        assert_cursor_is_dead(&mut cursor);
+    }
+
+    #[test]
+    fn cursor_remove_unwind() {
+        let alloc = ArenaTestingAllocator::new();
+        let mut tree = even_tree(&alloc, 3);
+        let mut cursor = tree.first_mut();
+        assert!(panics_in_calculate(|| {
+            let _ = cursor.remove();
+        }));
+        assert_cursor_is_dead(&mut cursor);
     }
 
     thread_local! {
@@ -4644,6 +6209,72 @@ mod tests {
         assert_eq!(observer_calls::<true>(), [(0, 0); 3]);
     }
 
+    /// `remove_unchecked` and `replace_unchecked` hand back the item they act on, drop nothing
+    /// themselves, move the cursor as `remove` and `replace` do, and leave the tree valid.
+    #[test]
+    fn unchecked_cursor_mutations() {
+        let alloc = HeapTestingAllocator::new();
+        let drops = Rc::new(Cell::new(0));
+        let mut tree = TestTree::<u64, DropTracker>::new(&alloc);
+        for key in 0..200 {
+            tree.insert(key, DropTracker::new(&drops)).unwrap();
+        }
+        {
+            let mut cursor = tree.find_mut(&50);
+            // SAFETY: `find_mut` found key 50, so the cursor is valid.
+            let old = unsafe { cursor.replace_unchecked(DropTracker::new(&drops)) };
+            // The cursor stays on the item, and the old value is returned alive.
+            assert_eq!(cursor.key(), Some(50));
+            assert_eq!(drops.get(), 0);
+            drop(old);
+            assert_eq!(drops.get(), 1);
+            // SAFETY: The cursor is still valid.
+            let (key, value) = unsafe { cursor.remove_unchecked() };
+            assert_eq!(key, 50);
+            // The cursor moved on to the following item.
+            assert_eq!(cursor.key(), Some(51));
+            assert_eq!(drops.get(), 1);
+            drop(value);
+            assert_eq!(drops.get(), 2);
+        }
+        assert!(tree.find(&50) == tree.end());
+        assert!(tree.debug_validate_tree());
+        // Removing the last item leaves the cursor at the end.
+        let mut cursor = tree.find_mut(&199);
+        // SAFETY: `find_mut` found key 199, so the cursor is valid.
+        let (key, _) = unsafe { cursor.remove_unchecked() };
+        assert_eq!(key, 199);
+        assert!(!cursor.is_valid());
+        assert!(tree.debug_validate_tree());
+        drop(tree);
+        // The two values of key 50 dropped above, the one removed last, and the 198 values still
+        // in the tree.
+        assert_eq!(drops.get(), 2 + 1 + 198);
+    }
+
+    /// `remove_unchecked` and `replace_unchecked` update the augmented state of the tree. The hash
+    /// of each leaf covers values, so the replacements change it.
+    #[test]
+    fn unchecked_remove_updates_augmented_state() {
+        let alloc = HeapTestingAllocator::new();
+        let mut tree = HashTree::new(&alloc);
+        for key in 0..500u64 {
+            tree.insert(key, key * 2).unwrap();
+        }
+        for key in (0..500).step_by(3) {
+            let mut cursor = tree.find_mut(&key);
+            // SAFETY: `find_mut` found `key`, so the cursor is valid.
+            assert_eq!(unsafe { cursor.remove_unchecked() }, (key, key * 2));
+            // The same cursor is now at a following item or the end.
+            if let Some(next) = cursor.key() {
+                assert!(next > key);
+                // SAFETY: `cursor.key()` is `Some`, so the cursor is valid.
+                assert_eq!(unsafe { cursor.replace_unchecked(1) }, next * 2);
+            }
+        }
+        assert!(tree.debug_validate_tree());
+    }
+
     /// Removing the only item of a leaf that tail insertion split off unlinks and frees that leaf,
     /// and the root collapses back into the remaining leaf.
     #[test]
@@ -4658,12 +6289,12 @@ mod tests {
         assert_eq!((util.root_size_bytes, util.num_non_root_nodes), (64, 2));
         let mut cursor = tree.find_mut(&15);
         assert_eq!(cursor.remove(), Some((15, 15)));
-        // The removed item was the last one, so the cursor is left at end(). (Compare through
-        // `as_cursor`: `into_cursor` would keep the exclusive borrow of the tree alive.)
-        let after = cursor.as_cursor();
-        let mut end = after;
-        end.seek_end();
-        assert!(after == end);
+        // The removed item was the last one, so the cursor is left at end(): it names no item and
+        // moving back reaches the last remaining one. (The tree stays borrowed by the cursor, and
+        // `into_cursor` would keep the exclusive borrow alive.)
+        assert!(!cursor.is_valid());
+        assert!(cursor.peek_next().is_none());
+        assert_eq!(cursor.peek_prev(), Some((14, &14)));
         assert!(tree.find(&15) == tree.end());
         assert!(tree.debug_validate_tree());
         let util = tree.calculate_utilization_slow();
@@ -4845,5 +6476,435 @@ mod tests {
         assert!(tree.is_empty());
         assert!(tree.debug_validate_tree());
         assert_eq!(alloc.outstanding_allocs(), 0);
+    }
+
+    /// Checks `lower_bound`, `upper_bound` and `find` against `model` for every key from 0 to
+    /// `max_probe` (every gap, separator and end of the key range), and the tree's invariants.
+    fn check_bounds_against_model(
+        tree: &TestTree<'_, u64, u64>,
+        model: &BTreeMap<u64, u64>,
+        max_probe: u64,
+    ) {
+        assert!(tree.debug_validate_tree());
+        for probe in 0..=max_probe {
+            let lower = model.range(probe..).next().map(|(&k, &v)| (k, v));
+            let upper = model.range((Bound::Excluded(probe), Bound::Unbounded)).next();
+            let got = tree.lower_bound(&probe);
+            assert_eq!(got.get().map(|(k, &v)| (k, v)), lower, "lower_bound({probe})");
+            if lower.is_none() {
+                assert!(got == tree.end(), "lower_bound({probe}) is not end()");
+            }
+            let got = tree.upper_bound(&probe);
+            assert_eq!(got.get().map(|(k, &v)| (k, v)), upper.map(|(&k, &v)| (k, v)));
+            assert_eq!(
+                tree.find(&probe).get().map(|(k, &v)| (k, v)),
+                model.get(&probe).map(|&v| (probe, v))
+            );
+            assert_eq!(tree.get(&probe), model.get(&probe));
+            assert_eq!(tree.contains_key(&probe), model.contains_key(&probe));
+        }
+        // A lower bound walks on in key order, which catches a wrong leaf link or index.
+        let mut cursor = tree.lower_bound(&0);
+        for (&expected_k, expected_v) in model {
+            assert_eq!(cursor.get(), Some((expected_k, expected_v)));
+            cursor.move_next();
+        }
+        assert!(cursor == tree.end());
+    }
+
+    /// `lower_bound` on an empty tree, below the leftmost key, above every key, on separators and
+    /// in the gaps between leaves, for trees built in ascending, descending and shuffled order.
+    #[test]
+    fn lower_bound_edge_cases() {
+        let ascending: Vec<u64> = (1..=300).map(|i| i * 10).collect();
+        let descending: Vec<u64> = ascending.iter().copied().rev().collect();
+        let mut shuffled = ascending.clone();
+        shuffled.shuffle(&mut SmallRng::seed_from_u64(0x51e3_77d2_0f19_aa01));
+        for order in [ascending, descending, shuffled] {
+            let alloc = HeapTestingAllocator::new();
+            let mut tree = TestTree::<u64, u64>::new(&alloc);
+            let mut model = BTreeMap::new();
+            check_bounds_against_model(&tree, &model, 20);
+            assert!(tree.lower_bound(&0) == tree.end());
+            for &k in &order {
+                tree.insert(k, k + 1).unwrap();
+                model.insert(k, k + 1);
+            }
+            assert!(tree.calculate_utilization_slow().num_non_root_nodes >= 8);
+            check_bounds_against_model(&tree, &model, 3010);
+            // Key above everything, and u64::MAX.
+            assert!(tree.lower_bound(&3001).get().is_none());
+            assert!(tree.lower_bound(&u64::MAX).get().is_none());
+            assert_eq!(tree.lower_bound(&0).key(), Some(10));
+
+            // Erase every key in ascending runs, so leaves lose their minimum, then empty and
+            // merge, then rebalance; the bounds stay exact after each erase.
+            for k in (10..=3000).step_by(10).filter(|k| k % 30 != 0) {
+                assert_eq!(tree.remove(&k), Some((k, k + 1)));
+                model.remove(&k);
+                check_bounds_against_model(&tree, &model, 3010);
+            }
+            // The leftmost keys go, so keys below the new leftmost one probe the first leaf.
+            for k in (30..=1500).step_by(30) {
+                assert!(tree.remove(&k).is_some());
+                model.remove(&k);
+                if k % 150 == 0 {
+                    check_bounds_against_model(&tree, &model, 3010);
+                }
+            }
+            check_bounds_against_model(&tree, &model, 3010);
+            // Re-insert into the holes, which rebalances into neighbours.
+            for k in (10..=1500).step_by(10) {
+                if tree.insert(k, k + 1).is_ok() {
+                    model.insert(k, k + 1);
+                }
+                if k % 100 == 0 {
+                    check_bounds_against_model(&tree, &model, 3010);
+                }
+            }
+            check_bounds_against_model(&tree, &model, 3010);
+            while let Some(&k) = model.keys().next() {
+                assert!(tree.remove(&k).is_some());
+                model.remove(&k);
+                if model.len() % 20 == 0 {
+                    check_bounds_against_model(&tree, &model, 3010);
+                }
+            }
+            check_bounds_against_model(&tree, &model, 3010);
+            assert!(tree.lower_bound(&0) == tree.end());
+        }
+    }
+
+    /// Random insert and erase sequences, with `lower_bound`, `upper_bound` and `find` compared
+    /// to `BTreeMap` for every key after every few operations.
+    #[test]
+    fn lower_bound_matches_btree_map_random() {
+        for seed in 0..12u64 {
+            let mut rng = SmallRng::seed_from_u64(0x1b0d_0000 + seed);
+            let alloc = HeapTestingAllocator::new();
+            let mut tree = TestTree::<u64, u64>::new(&alloc);
+            let mut model = BTreeMap::new();
+            // Narrow key ranges make erases hit leaf minima and merge often.
+            let range = [60u64, 200, 500][(seed % 3) as usize];
+            // Phases that mostly insert, then mostly erase.
+            for step in 0..1500u64 {
+                let insert_bias = if (step / 300) % 2 == 0 { 7 } else { 3 };
+                let k = rng.random_range(0..range) * 2 + 1;
+                if rng.random_range(0..10) < insert_bias {
+                    let fresh = !model.contains_key(&k);
+                    assert_eq!(tree.insert(k, step).is_ok(), fresh);
+                    if fresh {
+                        model.insert(k, step);
+                    }
+                } else {
+                    assert_eq!(tree.remove(&k), model.remove(&k).map(|v| (k, v)));
+                }
+                if step % 5 == 0 {
+                    check_bounds_against_model(&tree, &model, range * 2 + 2);
+                }
+            }
+            check_bounds_against_model(&tree, &model, range * 2 + 2);
+        }
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // Insertion without a cursor.
+    // ---------------------------------------------------------------------------------------------
+
+    /// `insert_value` into an empty tree, a single leaf and a tree of at least 3 levels.
+    #[test]
+    fn insert_value_empty_single_leaf_and_multi_level() {
+        let alloc = HeapTestingAllocator::new();
+        let mut tree = TestTree::<u64, u64>::new(&alloc);
+        assert_eq!(levels(&tree), 0);
+        // An empty tree gets a root leaf.
+        assert!(tree.insert_value(10, 11).is_ok());
+        assert_eq!(levels(&tree), 1);
+        assert_eq!(items(&tree), vec![(10, 11)]);
+        // A single leaf takes items below, between and above the existing ones.
+        for key in [4, 12, 8] {
+            assert!(tree.insert_value(key, key + 1).is_ok());
+        }
+        assert_eq!(levels(&tree), 1);
+        assert_eq!(items(&tree), vec![(4, 5), (8, 9), (10, 11), (12, 13)]);
+        // Ascending, descending and interleaved insertions build a tree of 3 or more levels.
+        let mut model: BTreeMap<u64, u64> = items(&tree).into_iter().collect();
+        let mut keys: Vec<u64> = (0..1500).map(|i| 1000 + 2 * i).collect();
+        keys.shuffle(&mut SmallRng::seed_from_u64(0x1457_0001));
+        for key in keys {
+            assert!(tree.insert_value(key, key + 1).is_ok());
+            model.insert(key, key + 1);
+        }
+        assert!(levels(&tree) >= 3);
+        assert!(tree.debug_validate_tree());
+        assert_eq!(items(&tree), model.into_iter().collect::<Vec<_>>());
+    }
+
+    /// `insert_value` of a key that is present fails with `DuplicateKey` and hands the value back,
+    /// leaving the tree unchanged, in a single leaf and in a tree of more levels.
+    #[test]
+    fn insert_value_duplicate_key_returns_the_value() {
+        let alloc = HeapTestingAllocator::new();
+        for count in [3, 1500] {
+            let mut tree = build_tree(&alloc, count);
+            let before = items(&tree);
+            for key in [10, 10 + 2 * (count - 1), 10 + 2 * (count / 2)] {
+                match tree.insert_value(key, 777) {
+                    Err(InsertError::DuplicateKey(value)) => assert_eq!(value, 777),
+                    _ => panic!("expected DuplicateKey for key {key}"),
+                }
+            }
+            assert!(tree.debug_validate_tree());
+            assert_eq!(items(&tree), before);
+        }
+    }
+
+    /// `insert_value` that needs an allocation that fails returns `OutOfMemory` with the value, and
+    /// leaves the tree unchanged, for an empty tree and for a tree that must split.
+    #[test]
+    fn insert_value_out_of_memory_returns_the_value() {
+        let alloc = HeapTestingAllocator::new();
+        let mut empty = TestTree::<u64, u64>::new(&alloc);
+        alloc.set_fail();
+        match empty.insert_value(1, 555) {
+            Err(InsertError::OutOfMemory(value)) => assert_eq!(value, 555),
+            _ => panic!("expected OutOfMemory for an empty tree"),
+        }
+        assert!(empty.is_empty());
+        alloc.set_succeed();
+
+        for count in [3, 1500] {
+            let mut tree = build_tree(&alloc, count);
+            let mut model: BTreeMap<u64, u64> = items(&tree).into_iter().collect();
+            alloc.set_fail();
+            // Odd keys are absent. Items go in until one needs a new node, which cannot be
+            // allocated.
+            let mut failed = false;
+            for i in 0..400 {
+                let key = 11 + 2 * i;
+                match tree.insert_value(key, 888) {
+                    Ok(()) => {
+                        model.insert(key, 888);
+                    }
+                    Err(InsertError::OutOfMemory(value)) => {
+                        assert_eq!(value, 888);
+                        failed = true;
+                        break;
+                    }
+                    Err(InsertError::DuplicateKey(_)) => panic!("unexpected DuplicateKey"),
+                }
+            }
+            alloc.set_succeed();
+            assert!(failed);
+            assert!(tree.debug_validate_tree());
+            assert_eq!(items(&tree), model.into_iter().collect::<Vec<_>>());
+        }
+    }
+
+    /// `insert_value` keeps the augmented state of every node right, which `debug_validate_tree`
+    /// checks against the observer.
+    #[test]
+    fn insert_value_updates_augmented_state() {
+        let alloc = HeapTestingAllocator::new();
+        let mut tree = SumTree::new(&alloc);
+        let mut keys: Vec<u64> = (0..1200).collect();
+        keys.shuffle(&mut SmallRng::seed_from_u64(0x1457_0002));
+        for (i, key) in keys.into_iter().enumerate() {
+            assert!(tree.insert_value(key, key * 3).is_ok());
+            if i % 50 == 0 {
+                assert!(tree.debug_validate_tree());
+            }
+        }
+        assert!(tree.debug_validate_tree());
+        assert_eq!(tree.iter().count(), 1200);
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // Removal by key.
+    // ---------------------------------------------------------------------------------------------
+
+    /// Returns the number of levels of `tree`, which is 0 if it is empty.
+    fn levels(tree: &TestTree<'_, u64, u64>) -> usize {
+        let mut levels = 0;
+        let mut node = tree.root;
+        while let Some(current) = node {
+            levels += 1;
+            // SAFETY: `current` is a live node of the borrowed tree, and an intermediate node has a
+            // child at index 0.
+            node = unsafe { if current.is_leaf() { None } else { Some(current.child(0)) } };
+        }
+        levels
+    }
+
+    /// Returns the items of `tree` in key order.
+    fn items(tree: &TestTree<'_, u64, u64>) -> Vec<(u64, u64)> {
+        let mut items = Vec::new();
+        let mut it = tree.first();
+        while let Some((key, &value)) = it.get() {
+            items.push((key, value));
+            it.move_next();
+        }
+        items
+    }
+
+    /// Builds a tree of `count` items with keys `10 + 2 * i` and values `key + 1`, so that every
+    /// odd key, and every key below 10, is absent.
+    fn build_tree(alloc: &HeapTestingAllocator, count: u64) -> TestTree<'_, u64, u64> {
+        let mut tree = TestTree::<u64, u64>::new(alloc);
+        for i in 0..count {
+            tree.insert_value(10 + 2 * i, 11 + 2 * i).unwrap();
+        }
+        tree
+    }
+
+    /// Removes `key` with `remove` or `remove_key`, checking that `remove` returns the stored key
+    /// and value, and returns whether there was an item.
+    fn remove_one(tree: &mut TestTree<'_, u64, u64>, key: u64, use_remove_key: bool) -> bool {
+        if use_remove_key {
+            tree.remove_key(&key)
+        } else {
+            match tree.remove(&key) {
+                Some(removed) => {
+                    assert_eq!(removed, (key, key + 1));
+                    true
+                }
+                None => false,
+            }
+        }
+    }
+
+    /// Checks that removing keys that are absent from a tree of at least 3 levels returns `None` or
+    /// `false`, goes through `remove_walk` and leaves the tree unchanged.
+    fn check_multi_level_misses(use_remove_key: bool) {
+        let alloc = HeapTestingAllocator::new();
+        let mut tree = build_tree(&alloc, 2000);
+        assert!(levels(&tree) >= 3);
+        let before = items(&tree);
+        let allocs = alloc.outstanding_allocs();
+        for key in [0, 9, 11, 1001, 2009, 4009, 4010, u64::MAX] {
+            let walks = removal_stats::walks();
+            assert!(!remove_one(&mut tree, key, use_remove_key), "key {key}");
+            assert_eq!(removal_stats::walks(), walks + usize::from(use_remove_key));
+            assert!(tree.debug_validate_tree());
+            assert_eq!(items(&tree), before);
+            assert_eq!(alloc.outstanding_allocs(), allocs);
+        }
+    }
+
+    /// `remove` of keys that are absent from a tree of at least 3 levels.
+    #[test]
+    fn remove_miss_multi_level() {
+        check_multi_level_misses(false);
+    }
+
+    /// `remove_key` of keys that are absent from a tree of at least 3 levels.
+    #[test]
+    fn remove_key_miss_multi_level() {
+        check_multi_level_misses(true);
+    }
+
+    /// Checks removals of the first and the last key, then of every other key in random order, from
+    /// a tree of at least 3 levels, against a model. Every removal goes through `remove_walk` while
+    /// the tree has more than one level. Checks that the removals include some with no rebalance,
+    /// and merges and borrows of leaves and of intermediate nodes.
+    fn check_multi_level_hits(use_remove_key: bool) {
+        let alloc = HeapTestingAllocator::new();
+        let mut tree = build_tree(&alloc, 2000);
+        assert!(levels(&tree) >= 3);
+        let mut model: BTreeMap<u64, u64> = items(&tree).into_iter().collect();
+        let first = *model.keys().next().unwrap();
+        let last = *model.keys().next_back().unwrap();
+        let mut keys: Vec<u64> =
+            model.keys().copied().filter(|&k| k != first && k != last).collect();
+        keys.shuffle(&mut SmallRng::seed_from_u64(0x1d3a_77c1));
+        keys.insert(0, last);
+        keys.insert(0, first);
+
+        let rebalances_before = removal_stats::rebalances();
+        let mut without_rebalance = 0;
+        let mut freed_two_nodes = false;
+        for key in keys {
+            let multi_level = levels(&tree) >= 2;
+            let walks = removal_stats::walks();
+            let rebalances = removal_stats::rebalances();
+            let allocs = alloc.outstanding_allocs();
+            assert!(remove_one(&mut tree, key, use_remove_key), "key {key}");
+            assert!(model.remove(&key).is_some());
+            assert_eq!(removal_stats::walks(), walks + usize::from(multi_level && use_remove_key));
+            assert!(tree.debug_validate_tree());
+            assert_eq!(items(&tree), model.iter().map(|(&k, &v)| (k, v)).collect::<Vec<_>>());
+            if multi_level {
+                if removal_stats::rebalances() == rebalances {
+                    without_rebalance += 1;
+                }
+                freed_two_nodes |= allocs >= alloc.outstanding_allocs() + 2;
+            }
+            // A removed key is no longer found.
+            assert!(!remove_one(&mut tree, key, use_remove_key));
+        }
+        assert!(tree.is_empty());
+        assert!(without_rebalance > 0);
+        assert!(freed_two_nodes);
+        let rebalances = removal_stats::rebalances();
+        for kind in 0..4 {
+            assert!(rebalances[kind] > rebalances_before[kind], "rebalance kind {kind}");
+        }
+    }
+
+    /// `remove` of every key of a tree of at least 3 levels, starting with the first and the last.
+    #[test]
+    fn remove_hits_multi_level() {
+        check_multi_level_hits(false);
+    }
+
+    /// `remove_key` of every key of a tree of at least 3 levels, starting with the first and the
+    /// last.
+    #[test]
+    fn remove_key_hits_multi_level() {
+        check_multi_level_hits(true);
+    }
+
+    /// Checks that removals that bring a tree back down to one leaf stop going through
+    /// `remove_walk`, and that the removals after that, and misses, work on the single leaf.
+    fn check_remove_down_to_single_leaf(use_remove_key: bool) {
+        let alloc = HeapTestingAllocator::new();
+        let mut tree = build_tree(&alloc, 100);
+        assert!(levels(&tree) >= 2);
+        let mut keys: Vec<u64> = (0..100).map(|i| 10 + 2 * i).collect();
+        keys.shuffle(&mut SmallRng::seed_from_u64(0x5eed_0001));
+        let mut model: BTreeMap<u64, u64> = items(&tree).into_iter().collect();
+        let mut reached_single_leaf = false;
+        for key in keys {
+            let multi_level = levels(&tree) >= 2;
+            let walks = removal_stats::walks();
+            assert!(remove_one(&mut tree, key, use_remove_key), "key {key}");
+            model.remove(&key);
+            assert_eq!(removal_stats::walks(), walks + usize::from(multi_level && use_remove_key));
+            assert!(tree.debug_validate_tree());
+            assert_eq!(items(&tree), model.iter().map(|(&k, &v)| (k, v)).collect::<Vec<_>>());
+            if levels(&tree) == 1 {
+                reached_single_leaf = true;
+                // A miss on a single leaf does not change it and does not walk.
+                let walks = removal_stats::walks();
+                assert!(!remove_one(&mut tree, 11, use_remove_key));
+                assert_eq!(removal_stats::walks(), walks);
+                assert_eq!(items(&tree), model.iter().map(|(&k, &v)| (k, v)).collect::<Vec<_>>());
+            }
+        }
+        assert!(reached_single_leaf);
+        assert!(tree.is_empty());
+        assert_eq!(alloc.outstanding_allocs(), 0);
+    }
+
+    /// `remove` down to a single leaf and then to an empty tree.
+    #[test]
+    fn remove_down_to_single_leaf() {
+        check_remove_down_to_single_leaf(false);
+    }
+
+    /// `remove_key` down to a single leaf and then to an empty tree.
+    #[test]
+    fn remove_key_down_to_single_leaf() {
+        check_remove_down_to_single_leaf(true);
     }
 }
