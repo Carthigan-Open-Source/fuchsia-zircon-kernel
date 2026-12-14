@@ -351,8 +351,9 @@ mod tests {
         expect_eq!(q1.as_ptr(), b1.as_ptr());
         expect_eq!(q2.as_ptr(), b2.as_ptr());
         // SAFETY: `b1` and `b2` were originally allocated via `UniquePtr::into_raw` in
-        // `stack_pool.grow()`, are no longer in `free_list`, and are dropped outside the spinlock
-        // on this thread while `stack_pool` remains alive.
+        // `stack_pool.grow()`, are no longer in `free_list`, and `stack_pool` remains alive on
+        // this thread. Dropped outside the pool lock because `ObjectCache` deallocation acquires
+        // internal spinlocks and may free slab pages to the PMM.
         unsafe {
             drop(UniquePtr::<OwnedWaitQueue>::from_raw(b1.as_ptr()));
             drop(UniquePtr::<OwnedWaitQueue>::from_raw(b2.as_ptr()));

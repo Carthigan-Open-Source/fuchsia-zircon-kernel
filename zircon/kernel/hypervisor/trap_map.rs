@@ -493,7 +493,7 @@ impl TrapMap {
         };
         if let Err(range) = insert_result {
             // Drop outside `self.lock`: `Trap`'s `PinnedDrop` acquires `PortDispatcher::lock` (a
-            // sleeping mutex), and `BlockingPortAllocator` teardown may release cached slabs via
+            // sleeping mutex), and `BlockingPortAllocator` teardown frees retained slab pages to
             // the PMM.
             drop(range);
             return Err(Status::ALREADY_EXISTS);

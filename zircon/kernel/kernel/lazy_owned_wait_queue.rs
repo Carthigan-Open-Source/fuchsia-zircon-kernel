@@ -350,7 +350,7 @@ mod tests {
     /// Frees a queue borrowed from a stack-local pool, which must otherwise be empty when dropped.
     ///
     /// Must not be called while holding the pool lock, because freeing a queue to the pool's
-    /// `ObjectCache` acquires a mutex.
+    /// `ObjectCache` acquires internal spinlocks and may free slab pages to the PMM.
     ///
     /// # Safety
     ///

@@ -18,6 +18,7 @@ kernel_rust_mod("object_cache-rs") {
     "//src/lib/zr",
     "//third_party/rust_crates:pin-init",
     "//zircon/kernel/lib/page:page-rs",
+    "//zircon/kernel/lib/return_abi",
     "//zircon/system/ulib/fbl/rust:fbl",
   ]
   test_deps = [ "//zircon/kernel/lib/unittest:unittest-rs" ]
