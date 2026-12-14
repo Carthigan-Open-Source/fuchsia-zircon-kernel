@@ -121,8 +121,12 @@ C++-to-Rust ports, consult the canonical checklists before finalizing:
     *   Never hold `&Self`, `&Thread`, or a lifetime-unified lock guard across a
         blocking, rescheduling, page-fault, deferred-delete, VM-exit, or
         lock-release call where another CPU or scheduler path may mutate or
-        destroy the object. Keep `*mut Thread` across blocking loops and form
-        short-lived `unsafe { &*thread }` references per non-blocking call.
+        destroy the object. Keep `*mut Thread` across blocking loops and project
+        fields through raw subfield-pointer accessors instead of forming
+        whole-struct `unsafe { &*thread }` temporaries unless interrupts are
+        disabled and every lock needed to exclude concurrent `&mut` subfield
+        borrows is held (see
+        [`zircon/skills/kernel-review/references/concurrency_and_provenance.md`](skills/kernel-review/references/concurrency_and_provenance.md#provenance-review)).
     *   On sync primitives (`Mutex`, `Event`, `Semaphore`, `WaitQueue`) where a
         `&self` unlock/signal lets another CPU immediately destroy the object
         before `&self` returns, ensure **zero `Freeze` bytes** on fields mutated

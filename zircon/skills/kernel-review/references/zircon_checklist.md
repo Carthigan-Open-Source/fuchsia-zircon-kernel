@@ -110,7 +110,10 @@ host/shared builds).
 Flag unrelated subsystem changes or secondary optimizations bundled into a port
 or delicate lock-free/concurrency CL so they can be split into separate CLs, and
 question churning transitional single-TU C++ headers or FFI shims that will soon
-be deleted altogether when ongoing porting finishes.
+be deleted altogether when ongoing porting finishes. For speculative
+optimizations, tuning changes, or invasive additions to sensitive core
+subsystems (`timer`, `scheduler`, `vm`, `arch`), check whether simpler local
+state avoids core-subsystem churn.
 
 ## Cross-cutting FFI, API, dead-code, and pinning checks
 

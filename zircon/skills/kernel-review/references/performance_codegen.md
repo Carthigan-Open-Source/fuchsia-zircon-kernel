@@ -141,6 +141,14 @@ the report artifact. Explicitly check for:
         `stp x29, x30, ...`) or ShadowCallStack pushes (`str x30, [x18], #8`);
         on both, confirm calls that were tail calls before the change still
         are.
+    *   **By-value `finish(self)` + `ManuallyDrop::new(self)` on large
+        structs**: Passing a large struct (e.g., `>= 64 B`) by value to a
+        `finish(self)` method that wraps it in `ManuallyDrop::new(self)` and
+        passes `&this.field` to an `#[inline(never)]` helper can cause LLVM to
+        allocate *two* stack/SafeStack slots, emit a full stack-to-stack copy
+        (`rep movsq` / `ldp`+`stp`), and break tail calls. Prefer a `&mut self`
+        `flush(&mut self)` method that resets the guard field (e.g.,
+        `self.total = 0`) so `Drop::drop` folds away cleanly.
 *   **Isolating `ksync::lock!`, `Recyclable::recycle`, and large stack frames
     with `#[inline(never)]`**:
     *   Do not mark `ksync::lock!` wrapper methods or heavy BTree/page-list
@@ -185,6 +193,27 @@ the report artifact. Explicitly check for:
         `InlineArray::try_new_with`; it adds a panic branch and message per
         element. Prefer `InlineArray::try_from_slice_with` when the elements
         come from a slice.
+    *   **Loop-invariant reloads across memory-clobbering calls**: Watch for
+        flags or atomics (e.g., `free_fill_enabled`) loaded inside an inner
+        helper called from a loop whose body calls `memset` or other
+        memory-clobbering routines; hoist the combined boolean (e.g.,
+        `needs_fill: bool`) once before the loop, provided synchronization
+        (e.g., a held lock) or write-once semantics makes the load
+        loop-invariant (or a snapshot is valid) and short-circuiting stays
+        intact so an atomic is not hoisted out of a gating branch (see
+        [Concurrency review](concurrency_and_provenance.md#concurrency-review)).
+    *   **`saturating_sub` obscuring hot-loop bounds checks**: In hot loops,
+        `limit.saturating_sub(op)` can hide `op <= limit` and
+        `op + len <= limit` from LLVM, leaving `split_at_mut` `panic_fmt` or
+        backedge `unreachable_default_msg` branches live in `lk_debug_level_0`
+        disassembly. Prefer overflow-safe explicit checks for unsigned indices
+        -- `if op > limit || len > limit - op` (computing `let next_op = op +
+        len` only after the check) or `let Some(next_op) = op.checked_add(len)
+        else { ... }; if next_op > limit` -- so LLVM proves both bounds
+        directly without risking silent wraparound in `lk_debug_level_0` or a
+        pre-branch overflow panic in `lk_debug_level_2`. Use plain `let next_op
+        = op + len; if op > limit || next_op > limit` only when an existing
+        invariant already proves `op + len` cannot overflow.
 *   **Cold-path outlining (`core::hint::cold_path()` and cold `dprintf!`)**:
     Check whether rare, fallback, or diagnostic branches inlined into hot paths
     need `core::hint::cold_path()` to move cold code out of the hot instruction
@@ -208,6 +237,11 @@ the report artifact. Explicitly check for:
         null/alignment `ub_check`s) across helper calls when `t` was already
         fetched, and precompute `const` `[u32; N]` arrays instead of calling
         `.as_chunks::<N>()` at runtime on constant byte slices.
+    *   **Cross-architecture codegen comments**: When commenting on instruction
+        sequences, register pressure, or TLS accesses in
+        architecture-independent kernel code, qualify architecture-specific
+        details (e.g., `arm64` vs. `x86_64` `%gs:`) rather than describing one
+        architecture's instruction model as universal.
 *   **Rust raw-pointer dereference alignment checks in debug builds**: In Rust,
     dereferencing a raw pointer (`*ptr`, `&*ptr`, `&mut *ptr`, `(*ptr).field`,
     `NonNull::as_ref`, etc.) can, in debug builds (such as `lk_debug_level_2`),

@@ -233,7 +233,11 @@ downstream subsystem stopped calling them.
     search `docs/` and in-tree Markdown files (`README.md`, `DESIGN.md`,
     `.agents/` skill/agent docs) for stale type names, code examples, links to
     deleted/moved paths, or line anchors (e.g., `/zircon/kernel/.../foo.cc#28`)
-    and update them so `doc_checker` passes in CQ.
+    and update them so `doc_checker` passes in CQ. Also verify that generated
+    documentation files (e.g., `docs/gen/boot-options.md`) are never edited
+    independently of their generator source (such as
+    `zircon/kernel/lib/boot-options/src/lib.rs`) and are validated with the
+    corresponding check target (e.g., `:check-markdown`).
 
 ## API, complexity, and comment hygiene
 
@@ -243,6 +247,15 @@ downstream subsystem stopped calling them.
     where `None` is invalid (prefer `&T`/`&mut T`), newly added methods that
     duplicate an existing accessor (including methods exposed via `Deref`), and
     verbose repeated module paths where a `use` import suffices.
+*   **Semantic return types and single-source-of-truth parameters**: Prefer a
+    dedicated `enum` or named `#[must_use]` result struct over overloading
+    `Result<T, E>` with sentinel values (e.g., `Result<(), cpu_num_t>` encoding
+    `INVALID_CPU` vs `curr_cpu` vs holder) or returning raw `compare_exchange`
+    `Result<Token, Token>` / stripping semantic classification helpers
+    (`ChainLockResult::Cycle`) on cold paths where codegen is identical. Avoid
+    passing redundant parameters to a helper when a downstream slow path
+    discards the parameter and reconstructs it from another argument; derive it
+    once from the single source of truth.
 *   **No unnecessary bounds on generic structs (`C-STRUCT-BOUNDS`)**: Put trait
     bounds on the `impl` blocks that need them, not on the generic `struct`
     definition, unless a field type or the `Drop` impl requires the bound.

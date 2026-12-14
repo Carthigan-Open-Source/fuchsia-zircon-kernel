@@ -235,7 +235,11 @@ Zircon criteria:
 1.  Appropriate `[tag]` and subject description.
 2.  Clear high-level motivation ("why" now) and explicit change framing (1:1
     port, non-functional cleanup, prerequisite refactor, bug fix, or behavioral
-    change) rather than a mechanical line-by-line "what" summary.
+    change) rather than a mechanical line-by-line "what" summary. For
+    speculative optimizations, tuning changes, or invasive additions to
+    sensitive core subsystems (`timer`, `scheduler`, `vm`, `arch`), require
+    concrete/measured workload motivation (leave evaluating whether simpler
+    local state avoids core-subsystem churn to Step 4b).
 3.  No bundled unrelated subsystem edits or secondary refactorings/optimizations
     mixed into a port or lock-free change beyond what the commit motivates.
 4.  If `Bug:` is present, verifies it exists and fits the commit (absent is ok).
@@ -244,8 +248,9 @@ Zircon criteria:
     (e.g. `GuardSlot` outlining a dead re-initialization path).
 
 Tag bundled out-of-scope edits `[INVASIVE]`; tag missing `[tag]`, placeholders,
-missing "why"/framing, or wording nits `[LOCAL]`. Write a compact findings-only
-report to `<Artifact Directory Path>/step1_commit_msg.md` (`UserFacing: true`).
+missing "why"/framing, missing workload motivation, or wording nits `[LOCAL]`.
+Write a compact findings-only report to `<Artifact Directory
+Path>/step1_commit_msg.md` (`UserFacing: true`).
 
 ### 2. Build and test (Tier 1)
 

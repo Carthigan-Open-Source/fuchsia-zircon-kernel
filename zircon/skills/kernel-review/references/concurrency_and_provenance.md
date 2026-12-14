@@ -185,10 +185,24 @@ Evaluate changed and interacting code against Rust provenance rules:
     *   Never hold a whole-struct `&Thread` binding across *any* potentially
         blocking, mutex-acquiring, allocating, page-faulting (user copy),
         deferred-delete, or VM-exit call (`KMutex`, `kalloc`, `vmexit_handler`)
-        with preemption/interrupts enabled: even though the `Thread` remains
-        alive, any context switch or CPU migration forms `&mut` subfield borrows
-        from `*mut Thread` in the scheduler, popping `&Thread`'s Stacked Borrows
-        tag before subsequent method calls retag `&Thread`. Keep `*mut Thread`
-        across loop/blocking boundaries and form short-lived
-        `unsafe { &*thread }` temporaries per non-blocking call (or bind
-        `&Thread` only while interrupts and preemption are disabled).
+        -- disabling preemption alone does not prevent blocking or switching
+        away, nor does it block local IRQs. Avoid forming even a short-lived
+        whole-struct `unsafe { &*thread }` temporary: disabling local
+        interrupts or preemption does not stop a remote CPU holding `thread`'s
+        `ChainLock` from forming `&mut` subfield borrows from `*mut Thread`
+        (and any context switch or CPU migration does the same in the
+        scheduler), and holding `thread`'s `ChainLock` alone does not exclude
+        `queue_lock_`-only `&mut` subfield borrows on queued threads (e.g.,
+        `SchedulerQueueState` during `steal_work`). Independently of locking or
+        IRQ state, on `arm64` `arch_get_current_thread()` only proves 8-byte
+        alignment while `Thread` is at least 16-byte aligned, so dereferencing
+        it into `&Thread` emits an unelided debug alignment check in
+        `lk_debug_level_2`. Keep `*mut Thread` across loop/blocking boundaries,
+        prefer raw subfield-pointer accessors (e.g., `pub` `Thread::lock_ptr`
+        or `thread::current_preemption_state()`, and `pub(super)`
+        `Thread::preemption_state_ptr` inside `crate::kernel`) when reading or
+        touching a single field, and bind whole-struct `&Thread` only when
+        interrupts are disabled and every lock needed to exclude concurrent
+        `&mut` subfield borrows is held (e.g., `thread`'s `ChainLock`, plus
+        `queue_lock_` for queued threads; never rely on `preempt_disable` or
+        local IRQ disabling alone).
