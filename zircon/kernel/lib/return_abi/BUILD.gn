@@ -15,7 +15,6 @@ rustc_library("return_abi") {
   deps = [
     "//sdk/rust/zx-status",
     "//src/lib/zr",
-    "//third_party/rust_crates:zerocopy",
   ]
   if (!is_kernel) {
     with_unit_tests = true
