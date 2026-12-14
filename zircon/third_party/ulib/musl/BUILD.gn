@@ -3,6 +3,7 @@
 # found in the LICENSE file.
 
 import("//build/config/clang/clang_cpu.gni")
+import("//build/toolchain/toolchain_environment.gni")
 
 group("musl_internal") {
   visibility = [
@@ -71,7 +72,7 @@ config("musl_internal.config") {
   configs = [ "//build/config/zircon:no_fuzzer" ]
 }
 
-if (toolchain_variant.base == "//sdk/lib/c:user.libc_$current_cpu") {
+if (toolchain_environment == "user.libc") {
   group("legacy-impl") {
     visibility = [ "//sdk/lib/c:*" ]
     deps = [
