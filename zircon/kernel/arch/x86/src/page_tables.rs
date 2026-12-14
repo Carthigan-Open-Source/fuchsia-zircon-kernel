@@ -18,8 +18,8 @@ use zx_status::Status;
 use super::aspace_bindings;
 use super::mmu::{
     ADDR_OFFSET, NO_OF_PT_ENTRIES, PD_SHIFT, PDP_SHIFT, PT_SHIFT, X86_HUGE_PAGE_FRAME,
-    X86_LARGE_FLAGS_MASK, X86_LARGE_PAGE_FRAME, X86_MMU_PG_A, X86_MMU_PG_P, X86_MMU_PG_PS,
-    X86_PG_FRAME,
+    X86_LARGE_FLAGS_MASK, X86_LARGE_PAGE_FRAME, X86_MMU_PG_A, X86_MMU_PG_NX, X86_MMU_PG_P,
+    X86_MMU_PG_PS, X86_PG_FRAME,
 };
 use crate::arch_rs::ops::zero_page;
 use crate::kernel::mutex::Mutex;
@@ -1667,6 +1667,9 @@ impl<T: PageTablePolicy> X86PageTable<T> {
         // In practice we are transitioning an entry from !present->present, which
         // does not require a TLB invalidation, so the `force_flush` will be a
         // no-op anyway.
+        // Set NX on restricted-half PML4 entries mirrored into the unified page table so normal
+        // mode cannot fetch instructions from restricted mappings while preserving read/write
+        // access. The restricted page table itself keeps `interm_flags` (NX=0).
         // SAFETY: `referenced_entry` resides in `referenced_pt`'s mapped physmap PML4, `vaddr` is
         // policy-valid per caller, and `ref_guard.token()` belongs specifically to
         // `referenced_pt.lock`.
@@ -1677,7 +1680,7 @@ impl<T: PageTablePolicy> X86PageTable<T> {
                 vaddr,
                 referenced_entry,
                 table_paddr,
-                interm_flags,
+                interm_flags | X86_MMU_PG_NX,
                 /*exact_flags=*/ false,
                 ref_guard.token(),
             );
@@ -1723,7 +1726,7 @@ impl<T: PageTablePolicy> X86PageTable<T> {
         // Relaxed suffices: both locks are held.
         debug_assert!(Self::check_equal_ignore_flags(
             referenced_entry.load(Ordering::Relaxed),
-            pt_val,
+            pt_val | X86_MMU_PG_NX,
         ));
 
         // The cm can be used here, despite technically being for a different pt, since the unified

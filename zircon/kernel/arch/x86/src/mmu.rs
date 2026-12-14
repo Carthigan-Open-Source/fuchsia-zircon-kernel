@@ -5399,4 +5399,114 @@ mod tests {
         guest.clear();
         expect_false!(guest.is_pending());
     }
+
+    /// Verifies mirrored restricted PML4 entries in a unified page table have NX set.
+    #[test]
+    fn unified_restricted_pml4_sets_nx() {
+        const USER_TEST_SIZE: usize = 4 * page::SIZE;
+        const RESTRICTED_VADDR: VAddr = VAddr(page::SIZE);
+        const SHARED_TEST_BASE: VAddr = VAddr(1usize << PML4_SHIFT);
+
+        let (restricted_page, restricted_pa) = unwrap_ok!(pmm::alloc_page(0));
+        let _free_restricted_page = zr::defer(|| {
+            // SAFETY: `restricted_page` was allocated by `pmm::alloc_page`, exclusively owned by
+            // this test, unmapped before this defer runs, and freed once here.
+            unsafe { pmm::free_page(restricted_page) };
+        });
+
+        // SAFETY: `[0, USER_TEST_SIZE)` is a valid canonical lower-half user range (PML4[0]) and
+        // `test_paf` is `None`.
+        let restricted_init =
+            unsafe { X86ArchVmAspace::new_init(VAddr(0), USER_TEST_SIZE, 0, None) };
+        stack_pin_init!(let restricted = restricted_init);
+        let _destroy_restricted = zr::defer(|| {
+            // SAFETY: Local inactive aspace; `unified` is destroyed first by LIFO drop order, and
+            // `destroy` handles uninitialized aspaces safely on early init failure.
+            let _ = unsafe { restricted.destroy() };
+        });
+        // SAFETY: Fresh pinned user aspace initialized once after `early_init`.
+        assert_ok!(unsafe { restricted.init_restricted() });
+
+        // SAFETY: `[SHARED_TEST_BASE, SHARED_TEST_BASE + USER_TEST_SIZE)` is a valid canonical
+        // lower-half user range (PML4[1]) and `test_paf` is `None`.
+        let shared_init =
+            unsafe { X86ArchVmAspace::new_init(SHARED_TEST_BASE, USER_TEST_SIZE, 0, None) };
+        stack_pin_init!(let shared = shared_init);
+        let _destroy_shared = zr::defer(|| {
+            // SAFETY: Local inactive empty shared aspace; `unified` is destroyed first.
+            let _ = unsafe { shared.destroy() };
+        });
+        // SAFETY: Fresh pinned user aspace initialized once after `early_init`.
+        assert_ok!(unsafe { shared.init_shared() });
+
+        // SAFETY: `[0, USER_TEST_SIZE)` is a valid canonical lower-half user range and `test_paf`
+        // is `None`.
+        let unified_init = unsafe { X86ArchVmAspace::new_init(VAddr(0), USER_TEST_SIZE, 0, None) };
+        stack_pin_init!(let unified = unified_init);
+        let _destroy_unified = zr::defer(|| {
+            // SAFETY: Local inactive unified aspace with `shared`/`restricted` still live.
+            let _ = unsafe { unified.destroy() };
+        });
+        // SAFETY: Fresh pinned user aspace with initialized, disjoint `shared` and `restricted`.
+        assert_ok!(unsafe { unified.init_unified(&shared, &restricted) });
+
+        let exec_flags = ARCH_MMU_FLAG_PERM_USER
+            | ARCH_MMU_FLAG_PERM_READ
+            | ARCH_MMU_FLAG_PERM_EXECUTE
+            | ARCH_MMU_FLAG_CACHED;
+        // SAFETY: `restricted` is initialized and non-unified, `RESTRICTED_VADDR` lies within its
+        // bounds, and `restricted_pa` is a valid PMM page owned by this test.
+        assert_ok!(unsafe {
+            restricted.map(
+                RESTRICTED_VADDR,
+                &[restricted_pa],
+                exec_flags,
+                ExistingEntryAction::Error,
+            )
+        });
+        let mut unmap_restricted = zr::defer(|| {
+            // SAFETY: `restricted` is initialized and non-unified, `RESTRICTED_VADDR` lies within
+            // its bounds, `ARCH_UNMAP_OPTION_NONE` does not harvest accessed bits, and LIFO drop
+            // order runs this before `destroy_unified`.
+            let _ = unsafe { restricted.unmap(RESTRICTED_VADDR, 1, ARCH_UNMAP_OPTION_NONE) };
+        });
+
+        let restricted_pml4: *const AtomicU64 = unwrap_some!(restricted.pt.as_mmu()).virt();
+        let unified_pml4: *const AtomicU64 = unwrap_some!(unified.pt.as_mmu()).virt();
+
+        // SAFETY: Both `restricted_pml4` and `unified_pml4` are live, inactive root PML4 tables;
+        // depth 1 reads only the root PML4 entry.
+        let r_pml4e =
+            unwrap_some!(unsafe { walk_pt_entries::<1>(restricted_pml4, RESTRICTED_VADDR) })[0];
+        // SAFETY: Same as above for `unified_pml4`.
+        let u_restricted_pml4e =
+            unwrap_some!(unsafe { walk_pt_entries::<1>(unified_pml4, RESTRICTED_VADDR) })[0];
+        // SAFETY: Same as above for the shared region in `unified_pml4`.
+        let u_shared_pml4e =
+            unwrap_some!(unsafe { walk_pt_entries::<1>(unified_pml4, SHARED_TEST_BASE) })[0];
+
+        // Restricted PML4E must be present and executable (NX=0).
+        expect_eq!(X86_MMU_PG_P, r_pml4e & (X86_MMU_PG_P | X86_MMU_PG_NX));
+        // Mirrored unified PML4E must match frame and flags with NX=1.
+        expect_eq!(r_pml4e | X86_MMU_PG_NX, u_restricted_pml4e);
+        // Shared-half PML4E in unified must remain present and executable (NX=0).
+        expect_eq!(X86_MMU_PG_P, u_shared_pml4e & (X86_MMU_PG_P | X86_MMU_PG_NX));
+
+        // Unmapping the restricted page must clear both PML4Es cleanly (exercising
+        // `unmap_unified_pml4_entry` and its consistency assertion).
+        unmap_restricted.cancel();
+        // SAFETY: `restricted` is initialized and non-unified, and `ARCH_UNMAP_OPTION_NONE` does
+        // not harvest accessed bits.
+        assert_ok!(unsafe { restricted.unmap(RESTRICTED_VADDR, 1, ARCH_UNMAP_OPTION_NONE) });
+        // SAFETY: Both PML4 tables are live and inactive.
+        expect_eq!(
+            0,
+            unwrap_some!(unsafe { walk_pt_entries::<1>(restricted_pml4, RESTRICTED_VADDR) })[0]
+        );
+        // SAFETY: Same as above for `unified_pml4`.
+        expect_eq!(
+            0,
+            unwrap_some!(unsafe { walk_pt_entries::<1>(unified_pml4, RESTRICTED_VADDR) })[0]
+        );
+    }
 }
