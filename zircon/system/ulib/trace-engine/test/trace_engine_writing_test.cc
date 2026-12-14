@@ -344,8 +344,8 @@ TEST(TraceEngineWritingTest, DurableOverflowFallsBackToInlineRefsWithoutStopping
   EXPECT_TRUE(trace_is_inline_thread_ref(&vthread_ref));
 
   // For kBufSize = 4096 (128-byte header + 256-byte durable buffer), each rolling buffer is
-  // (4096 - 128 - 256) / 2 = 1856 bytes. After the 3 fallback kKernelObject records (~136 bytes),
-  // rolling buffer 0 has ~1720 bytes left, fitting 26 64-byte inline kInstant events (8 header +
+  // (4096 - 128 - 256) / 2 = 1856 bytes. After the 3 fallback kKernelObject records (~160 bytes),
+  // rolling buffer 0 has ~1696 bytes left, fitting 26 64-byte inline kInstant events (8 header +
   // 8 timestamp + 16 inline thread + 16 inline category + 8 inline name + 8 scope). Writing 48
   // events puts 26 in rolling buffer 0 and 22 (1408 bytes) in rolling buffer 1, wrapping once
   // without overwriting rolling buffer 0. Release and re-acquire the context on each write so
