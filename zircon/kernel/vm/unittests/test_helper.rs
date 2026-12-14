@@ -4,6 +4,7 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
+use crate::arch_rs::{KERNEL_ASPACE_BASE, KERNEL_ASPACE_SIZE};
 use crate::kernel::event::Event;
 use crate::ksync_kernel::CriticalMutexOrderedPolicy;
 use crate::user_copy::UserInOutPtr;
@@ -15,6 +16,7 @@ use crate::vm::page::VmPagePtr;
 use crate::vm::page_source::{PageProvider, PageSource, PageSourceProperties, ProviderRequest};
 use crate::vm::pmm;
 use crate::vm::scanner::AutoVmScannerDisable;
+use crate::vm::vm_address_region::{self as vmar, VmAddressRegion};
 use crate::vm::vm_aspace::VmAspace;
 use crate::vm::vm_object::{ChildType, SupplyOptions, VmObject, VmObjectInterface};
 use crate::vm::vm_object_paged::VmObjectPaged;
@@ -485,6 +487,25 @@ pub fn alloc_user(
     )?;
 
     Ok(UserInOutPtr::new(ptr::with_exposed_provenance_mut(mapping.base)))
+}
+
+/// Reserves the last `size` bytes of the kernel aspace, which end at 2^64, in a private sub-VMAR
+/// of the kernel root VMAR, so that no other allocation can take them, and returns it with its
+/// base, or returns `None` if the kernel aspace has no root or the range is taken. The caller
+/// destroys it, which also destroys the mappings in it.
+pub fn reserve_kernel_aspace_top(size: usize) -> Option<(RefPtr<VmAddressRegion>, usize)> {
+    let root_vmar = VmAspace::kernel_aspace().root_vmar()?;
+    let base = KERNEL_ASPACE_BASE + (KERNEL_ASPACE_SIZE - size);
+    let sub_vmar = root_vmar
+        .create_sub_vmar(
+            KERNEL_ASPACE_SIZE - size,
+            size,
+            0,
+            vmar::flag::SPECIFIC | vmar::flag::CAN_MAP_SPECIFIC | vmar::flag::CAN_RWX_FLAGS,
+            &const { NameArray::from_bytes(b"top of aspace test") },
+        )
+        .ok()?;
+    Some((sub_vmar, base))
 }
 
 /// Deterministic pseudo-random number generator implementing [`TryRng`] for VM unit tests.

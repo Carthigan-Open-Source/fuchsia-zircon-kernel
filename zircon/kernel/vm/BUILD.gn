@@ -14,7 +14,6 @@ source_set("vm") {
   sources = [
     "compression.cc",
     "pmm_node.cc",
-    "vm_address_region_ffi.cc",
     "vm_mapping_ffi.cc",
     "vm_object.cc",
     "vm_object_ffi.cc",
@@ -84,7 +83,6 @@ kernel_bindgen_crate("vm-constants-rs") {
     "kVmPageList.*",
     "kPmmNodeIndexZeroBits",
     "kVmMappingProtectionRanges.*",
-    "kVmAddressRegionSubregions.*",
   ]
 
   expect_lints = [ "non_upper_case_globals" ]
@@ -276,24 +274,6 @@ kernel_bindgen_crate("vm-address-region-bindings") {
     "VMAR_CAN_RWX_FLAGS",
   ]
   function_allowlist = [
-    "cpp_vm_address_region_observer_state_max_addr",
-    "cpp_vm_address_region_observer_state_max_gap",
-    "cpp_vm_address_region_observer_state_min_addr",
-    "cpp_vm_address_region_subregions_begin",
-    "cpp_vm_address_region_subregions_calculate_utilization_slow",
-    "cpp_vm_address_region_subregions_construct",
-    "cpp_vm_address_region_subregions_cursor_eq",
-    "cpp_vm_address_region_subregions_cursor_get",
-    "cpp_vm_address_region_subregions_cursor_is_valid",
-    "cpp_vm_address_region_subregions_cursor_next",
-    "cpp_vm_address_region_subregions_cursor_prev",
-    "cpp_vm_address_region_subregions_destroy",
-    "cpp_vm_address_region_subregions_erase",
-    "cpp_vm_address_region_subregions_find",
-    "cpp_vm_address_region_subregions_insert",
-    "cpp_vm_address_region_subregions_is_empty",
-    "cpp_vm_address_region_subregions_update",
-    "cpp_vm_address_region_subregions_upper_bound",
     "cpp_vm_mapping_protection_ranges_begin",
     "cpp_vm_mapping_protection_ranges_clear",
     "cpp_vm_mapping_protection_ranges_construct",
@@ -314,27 +294,15 @@ kernel_bindgen_crate("vm-address-region-bindings") {
     "cpp_vm_mapping_protection_ranges_upper_bound",
   ]
   type_allowlist = [
-    "VmAddressRegionObserverState",
-    "VmAddressRegionOrMapping",
-    "VmAddressRegionSubregions",
-    "VmAddressRegionSubregionsCursor",
     "VmMappingProtectionRanges",
     "VmMappingProtectionRangesCursor",
     "arch_mmu_flags_t",
   ]
-  type_blocklist = [
-    "vaddr_t",
-    "zx_status_t",
-  ]
+  type_blocklist = [ "vaddr_t" ]
   opaque_types = [
-    "VmAddressRegionObserverState",
-    "VmAddressRegionOrMapping",
-    "VmAddressRegionSubregions",
-    "VmAddressRegionSubregionsCursor",
     "VmMappingProtectionRanges",
     "VmMappingProtectionRangesCursor",
   ]
-  function_blocklist = [ "VmAddressRegionOrMapping_.*" ]
   additional_bindgen_flags = [ "--no-recursive-allowlist" ]
 
   deps = [ "//sdk/rust/zx-types" ]
@@ -342,7 +310,7 @@ kernel_bindgen_crate("vm-address-region-bindings") {
   edition = "2024"
   raw_lines = [
     "#![no_std]",
-    "pub use zx_types::{zx_status_t, zx_vaddr_t as vaddr_t};",
+    "pub use zx_types::zx_vaddr_t as vaddr_t;",
   ]
   expect_lints = [ "non_camel_case_types" ]
 }
@@ -672,6 +640,7 @@ kernel_rust_mod("vm-rs") {
     "vm.rs",
     "vm_address_region.rs",
     "vm_address_region_enumerator.rs",
+    "vm_address_region_observer.rs",
     "vm_aspace.rs",
     "vm_cow_pages/clone.rs",
     "vm_cow_pages/lookup.rs",
@@ -720,6 +689,7 @@ kernel_rust_mod("vm-rs") {
     "//third_party/rust_crates:rand",
     "//zircon/kernel/lib/backtrace:backtrace-rs",
     "//zircon/kernel/lib/boot-options:boot-options-rs",
+    "//zircon/kernel/lib/btree:btree-rs",
     "//zircon/kernel/lib/counters:counters-rs",
     "//zircon/kernel/lib/crypto:crypto-rs",
     "//zircon/kernel/lib/debug",

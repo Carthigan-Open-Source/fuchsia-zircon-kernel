@@ -15,11 +15,10 @@ use super::fault::{self, flag as pf_flag};
 use super::page_source::MultiPageRequest;
 use super::stream_size_manager::StreamSizeManager;
 use super::vm::{vm_get_zero_page_paddr, vm_ktrace_duration};
-use super::vm_address_region::region_list::Cursor;
 use super::vm_address_region::{
-    LifeCycleState, MemoryPriority, RegionOrMappingCommon, RegionOwner, VmAddressRegion,
-    VmAddressRegionOrMapping, VmAspaceGuard, allocate_exposed, flag, free_exposed,
-    pin_init_manually_drop, region_list,
+    LifeCycleState, MemoryPriority, RegionCursorMut, RegionOrMappingCommon, RegionOwner,
+    VmAddressRegion, VmAddressRegionOrMapping, VmAspaceGuard, allocate_exposed, flag, free_exposed,
+    pin_init_manually_drop,
 };
 use super::vm_aspace::{VmAspace, VmAspaceLockClass, VmAspaceRegionLockClass};
 use super::vm_cow_pages::DeferredOps;
@@ -97,7 +96,7 @@ enum DestroyUnmap {
 enum DestroyRemoveFromParent<'a, 'c> {
     No,
     Yes,
-    YesAt(&'a mut Cursor<'c>),
+    YesAt(&'a mut RegionCursorMut<'c>),
 }
 
 /// Whether `VmMapping::activate_locked` inserts the mapping into its parent's subregions and the
@@ -1442,14 +1441,16 @@ impl VmMapping {
     where
         F: FnMut(usize, usize, ArchMmuFlags) -> Result<(), Status>,
     {
-        debug_assert!(self.is_in_range(VAddr(base), size));
+        debug_assert!(size > 0 && self.is_in_range(VAddr(base), size));
         // If the mapping is no longer alive, then return early since there's nothing to enumerate.
         if !is_alive() {
             hint::cold_path();
             return Ok(());
         }
 
-        let end = base.wrapping_add(size);
+        // The last address of the request. Unlike `base + size`, it fits in a `usize` for a range
+        // at the top of the address space.
+        let last = base.wrapping_add(size.wrapping_sub(1));
 
         // Find the first transition strictly after `base`.
         let mut it = rest_protection_ranges().upper_bound(base);
@@ -1467,15 +1468,16 @@ impl VmMapping {
 
         loop {
             let current = it.get();
-            // The current range ends at either `end` or the next transition point, whichever is
-            // earlier.
-            let range_end = match current {
-                Some((key, _)) => min(key, end),
-                None => end,
+            // The current range ends at either `last` or just before the next transition point,
+            // whichever is earlier. A transition is after `range_start`, so this cannot underflow.
+            let range_last = match current {
+                Some((key, _)) => min(key.wrapping_sub(1), last),
+                None => last,
             };
-            debug_assert!(range_start < range_end);
+            debug_assert!(range_start <= range_last);
 
-            let result = func(range_start, range_end - range_start, flags);
+            let len = range_last.wrapping_sub(range_start).wrapping_add(1);
+            let result = func(range_start, len, flags);
             if result != Err(Status::NEXT) {
                 if result == Err(Status::STOP) {
                     return Ok(());
@@ -1490,12 +1492,13 @@ impl VmMapping {
             let Some((key, next_flags)) = current else {
                 break;
             };
-            if key >= end {
+            if key > last {
                 break;
             }
 
             // Move to the next transition point.
-            range_start = range_end;
+            // `key <= last`, so the range ended just before `key`.
+            range_start = key;
             flags = next_flags;
             it.next();
         }
@@ -1703,18 +1706,20 @@ impl VmMapping {
         Ok(())
     }
 
-    /// Removes any protection range transitions within the range `[base, end)`.
+    /// Removes any protection range transitions within the range `[base, last]`. `last` is
+    /// inclusive, as the exclusive end of a range at the top of the address space does not fit in
+    /// a `usize`.
     fn clear_protection_range_transitions_locked(
         &self,
         aspace_token: &mut LockToken<'_, VmAspaceLockClass>,
         object_token: &mut LockToken<'_, VmObjectLockClass>,
         base: usize,
-        end: usize,
+        last: usize,
     ) {
         let mut rest_protection_ranges =
             self.rest_protection_ranges_mut_locked(aspace_token, object_token);
         let mut it = rest_protection_ranges.lower_bound_mut(base);
-        while it.get().is_some_and(|(key, _)| key < end) {
+        while it.get().is_some_and(|(key, _)| key <= last) {
             // SAFETY: `it` is valid.
             unsafe { it.erase() };
         }
@@ -1847,12 +1852,22 @@ impl VmMapping {
             None => (first_flags, first_flags, false),
         };
 
-        let mut it_end = rest_protection_ranges.upper_bound(base + size);
-        // SAFETY: `it_end` is not before the first item.
-        unsafe { it_end.prev() };
-        let (end_exists, flags_end) = match it_end.get() {
-            Some((addr, flags)) => (addr == base + size, flags),
-            None => (false, first_flags),
+        // Whether the range reaches the end of the mapping. Unlike `base + size` and
+        // `self.base().0 + self.size()`, which overflow for a mapping at the top of the address
+        // space, this cannot overflow.
+        let is_end = self.size().wrapping_sub(base.wrapping_sub(self.base().0)) == size;
+
+        // No transition is at the end of the mapping, and the flags after it are not used.
+        let (end_exists, flags_end) = if is_end {
+            (false, first_flags)
+        } else {
+            let mut it_end = rest_protection_ranges.upper_bound(base + size);
+            // SAFETY: `it_end` is not before the first item.
+            unsafe { it_end.prev() };
+            match it_end.get() {
+                Some((addr, flags)) => (addr == base + size, flags),
+                None => (false, first_flags),
+            }
         };
 
         // We only need a boundary node at `base` if it's not the start of the mapping and the
@@ -1862,7 +1877,7 @@ impl VmMapping {
 
         // Similarly, we need a boundary node at `base + size` if it's not the end of the mapping
         // and the new flags for the range are different from the existing flags that follow it.
-        let need_end = base + size < self.base().0 + self.size() && new_arch_mmu_flags != flags_end;
+        let need_end = !is_end && new_arch_mmu_flags != flags_end;
         let insert_end = need_end && !end_exists;
 
         // Perform any required insertions first. By inserting the *old* flags initially, we make
@@ -1917,7 +1932,8 @@ impl VmMapping {
         }
 
         // If a boundary node at `base + size` is not needed, remove it to keep the tree minimal.
-        if !need_end {
+        // There is none when the range reaches the end of the mapping.
+        if !need_end && !is_end {
             let mut rest_protection_ranges =
                 self.rest_protection_ranges_mut_locked(aspace_token, object_token);
             let mut it = rest_protection_ranges.find_mut(base + size);
@@ -1932,8 +1948,8 @@ impl VmMapping {
         self.clear_protection_range_transitions_locked(
             aspace_token,
             object_token,
-            base + 1,
-            base + size,
+            base.wrapping_add(1),
+            base.wrapping_add(size.wrapping_sub(1)),
         );
 
         Ok(())
@@ -2001,26 +2017,26 @@ impl VmMapping {
     /// returning it to the parent region to allocate. If a subrange of the mapping is
     /// specified, the mapping may be split.
     ///
-    /// If `at` is `Some`, this returns `Ok` and `base + size` is the end of `this`, `*at` is then
-    /// the cursor at the successor of `this` in the region list of its parent.
+    /// If `at` is `Some` and this returns `Ok`, `*at` is then the cursor at the successor of `this`
+    /// in the region list of its parent.
     ///
     /// # Safety
     ///
     /// `size` is not zero, `base` and `size` are page aligned, `[base, base + size)` is a strict
     /// subrange of `[this.base(), this.base() + this.size())`, and nothing may access that range,
     /// or the rest of any large page it partly covers, in a way that relies on it staying mapped,
-    /// and no Rust reference into that memory may be live. `at` is `None` or points at `this` in
-    /// the region list of its parent, and that list has not been modified since `*at` was made.
-    /// After this call, `*at` and the references its `get` returns are used only if this returns
-    /// `Ok` and `base + size` is the end of `this`, and only while the aspace lock is held and that
-    /// list is live and not modified after this call.
+    /// and no Rust reference into that memory may be live. `at` is `None`, or `base + size` is the
+    /// end of `this` and `at` points at `this` in the region list of its parent, and the cursor is
+    /// exclusive and does not alias any other cursor or reference into the region list of the
+    /// parent for the duration of the call. After this call, `*at` is used only if this returns
+    /// `Ok`.
     pub(super) unsafe fn unmap_locked(
         this: &RefPtr<Self>,
         region_token: &mut LockToken<'_, VmAspaceRegionLockClass>,
         aspace_token: &mut LockToken<'_, VmAspaceLockClass>,
         base: usize,
         size: usize,
-        at: Option<&mut Cursor<'_>>,
+        at: Option<&mut RegionCursorMut<'_>>,
     ) -> Result<(), Status> {
         // `this` keeps us alive in case we drop the last reference when removing from our parent.
         this.canary.assert();
@@ -2028,6 +2044,9 @@ impl VmMapping {
         debug_assert!(base >= this.base().0 && base - this.base().0 < this.size());
         debug_assert!(this.size() - (base - this.base().0) >= size);
         debug_assert!(this.parent_locked(aspace_token).is_some());
+        // The asserts above give `base - this.base() < this.size()`, so this cannot underflow, and
+        // unlike `base + size` it cannot overflow for a mapping at the top of the address space.
+        debug_assert!(at.is_none() || this.size() - (base - this.base().0) == size);
 
         if this.state_locked(aspace_token) != LifeCycleState::Alive {
             hint::cold_path();
@@ -2069,13 +2088,17 @@ impl VmMapping {
             };
             left = Some(mapping);
         }
-        if base + size != this.base().0 + this.size() {
+        // The end of `[base, base + size)` within `this`. Unlike `base + size` and
+        // `this.base().0 + this.size()`, this cannot overflow for a mapping at the top of the
+        // address space, as the asserts above bound it by `this.size()`.
+        let offset = (base - this.base().0) + size;
+        if offset != this.size() {
             // If we also have a left mapping then we need to build a copy of the subset of the
             // protection ranges for this right mapping. We do this first here as this might need to
-            // allocate and can fail.
+            // allocate and can fail. `base + size` is below the end of `this` here, so it does not
+            // overflow either.
             let mut right_first_mmu_flags: ArchMmuFlags = 0;
             stack_pin_init!(let right_prot_ranges = ProtectionRanges::new());
-            let offset = base + size - this.base().0;
             if left.is_some() {
                 // SAFETY: `this.size() - offset` is not zero,
                 // `[base + size, this.base().0 + this.size())` is within `this`, and
@@ -2137,12 +2160,7 @@ impl VmMapping {
             // SAFETY: `right` is kept alive by its `RefPtr` for the duration of the call, and no
             // child of `parent` has the same base as `right`.
             unsafe {
-                region_list::insert_region(
-                    parent,
-                    region_token,
-                    aspace_token,
-                    right.as_region_or_mapping(),
-                )?
+                parent.insert_region(region_token, aspace_token, right.as_region_or_mapping())?
             };
             // SAFETY: `object_token` witnesses `object`'s own object lock, and `right` is a
             // freshly allocated, heap-allocated `RefPtr<VmMapping>` (pinned at its address, not
@@ -2151,7 +2169,7 @@ impl VmMapping {
             if let Err(status) = unsafe { object.add_mapping_locked(object_token, right) } {
                 hint::cold_path();
                 // SAFETY: `right` is a child of `parent` and is kept alive by another reference.
-                unsafe { region_list::remove_region(parent, region_token, aspace_token, right) };
+                unsafe { parent.remove_region(region_token, aspace_token, right) };
                 return Err(status);
             }
         }
@@ -2167,38 +2185,24 @@ impl VmMapping {
                     unsafe { object.remove_mapping_locked(object_token, right) };
                     // SAFETY: `right` is a child of `parent` and is kept alive by another
                     // reference.
-                    unsafe {
-                        region_list::remove_region(parent, region_token, aspace_token, right)
-                    };
+                    unsafe { parent.remove_region(region_token, aspace_token, right) };
                 }
                 return Err(status);
             }
             // Replace can never fail as it does not need to allocate.
-            if right.is_none()
-                && let Some(at) = at
-            {
+            if let Some(at) = at {
                 // SAFETY: With no right mapping nothing above modified the region list of
-                // `parent`, so `*at` points at `this` in that list and the list has not been
-                // modified since `*at` was made. `this` is kept alive by another owning reference,
-                // `left` is kept alive by its `RefPtr`, and `left` has the same base as `this` and
-                // does not overlap with any other child of `parent`.
-                unsafe {
-                    region_list::replace_at(
-                        parent,
-                        region_token,
-                        aspace_token,
-                        at,
-                        left.as_region_or_mapping(),
-                    )
-                };
-                at.next();
+                // `parent`, so `*at` still points at `this`. `this` is kept alive by another owning
+                // reference, `left` is kept alive by its `RefPtr`, and `left` has the same base as
+                // `this` and does not overlap with any other child of `parent`.
+                unsafe { at.replace(left.as_region_or_mapping()) };
+                at.move_next();
             } else {
                 // SAFETY: `this` is a child of `parent` and is kept alive by another owning
                 // reference, `left` is kept alive by its `RefPtr`, and `left` has the same base as
                 // `this` and does not overlap with any other child of `parent`.
                 unsafe {
-                    region_list::replace_region(
-                        parent,
+                    parent.replace_region(
                         region_token,
                         aspace_token,
                         this,
@@ -2208,7 +2212,7 @@ impl VmMapping {
             }
         } else {
             // SAFETY: `this` is a child of `parent` and is kept alive by another owning reference.
-            unsafe { region_list::remove_region(parent, region_token, aspace_token, this) };
+            unsafe { parent.remove_region(region_token, aspace_token, this) };
         }
 
         // SAFETY: `[base, base + size)` lies within `this.aspace()`, nothing relies on it, or on
@@ -2273,7 +2277,7 @@ impl VmMapping {
                 aspace_token,
                 object_token,
                 base,
-                this.base().0 + this.size(),
+                this.base().0 + (this.size() - 1),
             );
             left.set_first_region_arch_mmu_flags_locked(
                 aspace_token,
@@ -2515,8 +2519,8 @@ impl VmMapping {
                 this.clear_protection_range_transitions_locked(
                     aspace_token,
                     object_token,
-                    this.base().0.wrapping_add(this.size()),
-                    this.base().0.wrapping_add(this.size()).wrapping_add(right_candidate.size()),
+                    right_candidate.base().0,
+                    right_candidate.base().0 + (right_candidate.size() - 1),
                 );
                 return None;
             }
@@ -2567,8 +2571,7 @@ impl VmMapping {
             // `new_mapping` is kept alive by its `RefPtr`, and `new_mapping` has the same base as
             // `this` and does not overlap with any other child of `parent`.
             unsafe {
-                region_list::replace_region(
-                    parent,
+                parent.replace_region(
                     region_token,
                     aspace_token,
                     this,
@@ -2642,8 +2645,7 @@ impl VmMapping {
         debug_assert!(parent.region_lock_is_held());
 
         // Find our two merge candidates.
-        // SAFETY: `this` is a child of `parent`.
-        let (left, right) = unsafe { region_list::neighbours_of(parent, aspace_token, this) };
+        let (left, right) = parent.neighbours_of(aspace_token, this);
         let left = left
             .and_then(VmAddressRegionOrMapping::mapping_ref)
             .filter(|l| l.can_merge_right_locked(this, aspace_token))
@@ -2805,12 +2807,7 @@ impl VmMapping {
             // SAFETY: `self` is kept alive by another owning reference for the duration of the
             // call, and no child of `parent` has the same base as `self`.
             unsafe {
-                region_list::insert_region(
-                    parent,
-                    region_token,
-                    aspace_token,
-                    self.as_region_or_mapping(),
-                )?
+                parent.insert_region(region_token, aspace_token, self.as_region_or_mapping())?
             };
 
             // SAFETY: Per `# Safety`, `self` is in `LifeCycleState::NotReady`, and nothing above
@@ -2824,7 +2821,7 @@ impl VmMapping {
                 hint::cold_path();
                 // SAFETY: `self` is a child of `parent` and is kept alive by another owning
                 // reference for the duration of the call.
-                unsafe { region_list::remove_region(parent, region_token, aspace_token, self) };
+                unsafe { parent.remove_region(region_token, aspace_token, self) };
                 return Err(status);
             }
         }
@@ -2899,15 +2896,14 @@ impl VmMapping {
     ///
     /// # Safety
     ///
-    /// `at` is `None` or points at `this` in the region list of its parent, and that list has not
-    /// been modified since `*at` was made. After this call, `*at` and the references its `get`
-    /// returns are used only if this returns `Ok`, and only while the aspace lock is held and that
-    /// list is live and not modified after this call.
+    /// `at` is `None` or points at `this` in the region list of its parent, and the cursor is
+    /// exclusive and does not alias any other cursor or reference into the region list of the
+    /// parent for the duration of the call.
     pub(super) unsafe fn destroy_locked(
         this: RefPtr<Self>,
         region_token: &mut LockToken<'_, VmAspaceRegionLockClass>,
         aspace_token: &mut LockToken<'_, VmAspaceLockClass>,
-        at: Option<&mut Cursor<'_>>,
+        at: Option<&mut RegionCursorMut<'_>>,
     ) -> Result<(), Status> {
         this.canary.assert();
         if this.state_locked(aspace_token) != LifeCycleState::Alive {
@@ -2926,7 +2922,8 @@ impl VmMapping {
         // before (the lock is not recursive) and no caller frame holds a reference or cursor into
         // the page list. This function passes the token to nothing before this call and holds no
         // such reference or cursor itself. If `remove_region` is `YesAt(at)`, the caller upholds
-        // the same obligations on `at`.
+        // the same obligations on `at`, including that it is exclusive and does not alias any
+        // other cursor or reference into the region list of the parent.
         unsafe {
             Self::destroy_locked_object(
                 &this,
@@ -2952,10 +2949,9 @@ impl VmMapping {
     ///
     /// `this` must be `Alive`, and `object_token` is for the object lock of its `object`. If
     /// `remove_region` is `No`, `this` is no longer in the subregions of its parent. If it is
-    /// `YesAt(at)`, `at` points at `this` in the region list of its parent, and that list has not
-    /// been modified since `*at` was made, and after this call `*at` and the references its `get`
-    /// returns are used only if this returns `Ok`, and only while the aspace lock is held and that
-    /// list is live and not modified after this call.
+    /// `YesAt(at)`, `at` points at `this` in the region list of its parent, and the cursor is
+    /// exclusive and does not alias any other cursor or reference into the region list of the
+    /// parent for the duration of the call.
     ///
     /// No reference or cursor into the page list of the `VmCowPages` of the `object` of `this` may
     /// be live across the call.
@@ -3028,18 +3024,14 @@ impl VmMapping {
             debug_assert!(parent.lock_is_held());
             debug_assert!(parent.region_lock_is_held());
             if let DestroyRemoveFromParent::YesAt(at) = remove_region {
-                // SAFETY: Nothing above modified the region list of `parent`, so `*at` points at
-                // `this` in that list and the list has not been modified since `*at` was made.
-                // `this` is kept alive by another owning reference for the duration of the call.
-                // This function then returns `Ok`, so the caller upholds the obligation on the
-                // returned cursor stored in `*at`.
-                *at = unsafe {
-                    region_list::remove_at(parent, region_token, aspace_token, at.clone())
-                };
+                // SAFETY: Nothing above modified the region list of `parent`, so `*at` still
+                // points at `this`, which is kept alive by another owning reference for the
+                // duration of the call.
+                unsafe { at.remove() };
             } else {
                 // SAFETY: `this` is a child of `parent` and is kept alive by another owning
                 // reference for the duration of the call.
-                unsafe { region_list::remove_region(parent, region_token, aspace_token, this) };
+                unsafe { parent.remove_region(region_token, aspace_token, this) };
             }
         }
 
@@ -3509,7 +3501,8 @@ impl VmMapping {
         // SAFETY: `size` is not zero, `base` and `size` are page aligned, `[base, base + size)`
         // is a strict subrange of `[self.base(), self.base() + self.size())`, and nothing relies
         // on that range, or on the rest of any large page it partly covers, staying mapped, and
-        // no Rust reference into that memory is live. `at` is `None`.
+        // no Rust reference into that memory is live. `at` is `None`, so there is no cursor that
+        // could alias.
         unsafe {
             Self::unmap_locked(
                 &this,
@@ -4233,8 +4226,7 @@ impl VmMapping {
                     // reference, `writable` is kept alive by its `RefPtr`, and `writable` has the
                     // same base as `this` and does not overlap with any other child of `parent`.
                     unsafe {
-                        region_list::replace_region(
-                            parent,
+                        parent.replace_region(
                             region_token,
                             aspace_token,
                             &this,

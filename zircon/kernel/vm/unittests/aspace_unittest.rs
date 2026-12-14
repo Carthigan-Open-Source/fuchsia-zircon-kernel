@@ -4,7 +4,7 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-mod sizes {
+pub mod sizes {
     pub const KB: usize = 1024;
     pub const MB: usize = 1024 * KB;
     pub const GB: usize = 1024 * MB;
@@ -43,15 +43,11 @@ mod aspace_rs {
         __rodata_end, __rodata_start, _end, vaddr_to_paddr,
     };
     use crate::vm::vm_address_region::{
-        self as vmar, MemoryPriority, OwnedVmAddressRegionOrMapping, RegionOwner, VmAddressRegion,
-        VmAddressRegionOpChildren,
-    };
-    use crate::vm::vm_address_region_enumerator::{
-        MappingsOnly, VmAddressRegionEnumerator, VmAddressRegionEnumeratorType, VmarsAndMappings,
+        self as vmar, MemoryPriority, VmAddressRegion, VmAddressRegionOpChildren,
     };
     use crate::vm::vm_aspace::{
-        GUEST_PHYSICAL_ASPACE_BASE, GUEST_PHYSICAL_ASPACE_SIZE, ShareOpt, Type, VmAspace,
-        VmAspaceLockClass, VmAspaceMutex, VmAspaceRegionLockClass, VmUsage, vmm_flag,
+        GUEST_PHYSICAL_ASPACE_BASE, GUEST_PHYSICAL_ASPACE_SIZE, ShareOpt, Type, VmAspace, VmUsage,
+        vmm_flag,
     };
     use crate::vm::vm_mapping::VmMapping;
     use crate::vm::vm_object::{
@@ -63,17 +59,16 @@ mod aspace_rs {
     use crate::vm_unittests::test_helper::{
         ARCH_RW_FLAGS, ARCH_RW_USER_FLAGS, alloc_user, fill_and_test, fill_and_test_user,
         make_committed_pager_vmo, make_partially_committed_pager_vmo,
-        make_private_attribution_counts, verify_continuous_attribution_bytes,
-        verify_mapped_page_range,
+        make_private_attribution_counts, reserve_kernel_aspace_top,
+        verify_continuous_attribution_bytes, verify_mapped_page_range,
     };
     use core::ffi::c_void;
-    use core::marker::PhantomData;
     use core::mem::{DropGuard, MaybeUninit, size_of, size_of_val};
     use core::ptr::from_ref;
     use core::sync::atomic::{AtomicBool, Ordering};
     use fbl::{NameArray, RefPtr};
     use kprint::kprintln;
-    use ksync::LockToken;
+    use ksync::lock;
     use page::SIZE as PAGE_SIZE_USIZE;
     use pin_init::stack_pin_init;
     use unittest::{
@@ -1932,6 +1927,154 @@ mod aspace_rs {
         expect_ok!(status);
     }
 
+    /// Tests unmapping parts of a mapping that ends at the top of the address space.
+    #[test]
+    fn vm_mapping_unmap_top_of_address_space_test() {
+        // Only the kernel aspace reaches the top of the address space, where `base() + size()`
+        // does not fit in a `usize`.
+        let _scanner_disable = AutoVmScannerDisable::new();
+
+        let size = 8 * PAGE_SIZE_USIZE;
+        // The mapping covers the last 8 pages of the kernel aspace, whose end is the end of the
+        // address space. They are reserved in a private sub-VMAR, so nothing else allocates there.
+        let (sub_vmar, base) = unwrap_some!(reserve_kernel_aspace_top(size));
+        expect_eq!(base.wrapping_add(size), 0);
+        // Destroy the sub-VMAR and its mappings, also if an assert below fails.
+        let sub_vmar = DropGuard::new(sub_vmar, |sub_vmar| {
+            let status = sub_vmar.destroy();
+            debug_assert!(status.is_ok());
+        });
+
+        // The VMO has no pages, and the mapping never maps any, so only the VMAR bookkeeping runs.
+        let vmo = unwrap_ok!(VmObjectPaged::create(pmm::ALLOC_FLAG_ANY, 0, size as u64));
+        let mapping = unwrap_ok!(sub_vmar.create_vm_mapping_no_overwrite(
+            0,
+            size,
+            0,
+            vmar::flag::SPECIFIC
+                | vmar::flag::DEBUG_DYNAMIC_KERNEL_MAPPING
+                | vmar::flag::CAN_RWX_FLAGS,
+            VmObjectPaged::into_vm_object(vmo),
+            0,
+            ARCH_RW_FLAGS,
+        ))
+        .mapping;
+        assert_eq!(mapping.base().0, base);
+        assert_eq!(mapping.size(), size);
+
+        // Unmap a prefix, which leaves a mapping that still ends at the top.
+        // SAFETY: The unmapped page is a page-aligned strict subrange of a mapping that has no
+        // pages mapped in the aspace and that nothing else accesses.
+        let status = unsafe { mapping.debug_unmap(base, PAGE_SIZE_USIZE) };
+        assert_ok!(status);
+        let region = unwrap_some!(sub_vmar.find_region(VAddr(base + PAGE_SIZE_USIZE)));
+        let mapping = unwrap_some!(region.into_vm_mapping());
+        assert_eq!(mapping.base().0, base + PAGE_SIZE_USIZE);
+        assert_eq!(mapping.size(), 7 * PAGE_SIZE_USIZE);
+
+        // Unmap the middle, which splits it in two, the right one still ending at the top.
+        // SAFETY: As above.
+        let status = unsafe { mapping.debug_unmap(base + 4 * PAGE_SIZE_USIZE, PAGE_SIZE_USIZE) };
+        assert_ok!(status);
+        let region = unwrap_some!(sub_vmar.find_region(VAddr(base + PAGE_SIZE_USIZE)));
+        let left = unwrap_some!(region.into_vm_mapping());
+        expect_eq!(left.size(), 3 * PAGE_SIZE_USIZE);
+        let region = unwrap_some!(sub_vmar.find_region(VAddr(base + 5 * PAGE_SIZE_USIZE)));
+        let right = unwrap_some!(region.into_vm_mapping());
+        assert_eq!(right.base().0, base + 5 * PAGE_SIZE_USIZE);
+        assert_eq!(right.size(), 3 * PAGE_SIZE_USIZE);
+
+        // Unmap a suffix, which ends at the top.
+        // SAFETY: As above.
+        let status = unsafe { right.debug_unmap(base + 7 * PAGE_SIZE_USIZE, PAGE_SIZE_USIZE) };
+        assert_ok!(status);
+        let region = unwrap_some!(sub_vmar.find_region(VAddr(base + 5 * PAGE_SIZE_USIZE)));
+        let right = unwrap_some!(region.into_vm_mapping());
+        expect_eq!(right.size(), 2 * PAGE_SIZE_USIZE);
+
+        expect_ok!(DropGuard::dismiss(sub_vmar).destroy());
+    }
+
+    /// Returns the read, write and execute permissions of the page at `va` in `mapping`.
+    fn page_perms(mapping: &VmMapping, va: usize) -> ArchMmuFlags {
+        lock!(let guard = mapping.lock().lock());
+        mapping.arch_mmu_flags_locked(guard.token(), VAddr(va))
+            & (ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE | ARCH_MMU_FLAG_PERM_EXECUTE)
+    }
+
+    /// Expects `mapping` to start at `base` and to have one page per element of `perms`, with
+    /// those read, write and execute permissions.
+    fn expect_page_perms(mapping: &VmMapping, base: usize, perms: &[ArchMmuFlags]) -> bool {
+        let run = subtest!(|| {
+            assert_eq!(mapping.base().0, base);
+            assert_eq!(mapping.size(), perms.len() * PAGE_SIZE_USIZE);
+            for (i, &expected) in perms.iter().enumerate() {
+                expect_eq!(page_perms(mapping, base + i * PAGE_SIZE_USIZE), expected, "page {i}");
+            }
+        });
+        run()
+    }
+
+    /// Tests `VmAddressRegion::protect` of a suffix and all of a mapping at the aspace top.
+    #[test]
+    fn vm_address_region_protect_top_of_address_space_test() {
+        // Only the kernel aspace reaches the top, where `base() + size()` does not fit in a
+        // `usize`.
+        let _scanner_disable = AutoVmScannerDisable::new();
+
+        const R: ArchMmuFlags = ARCH_MMU_FLAG_PERM_READ;
+        const RW: ArchMmuFlags = ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE;
+        const RX: ArchMmuFlags = ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_EXECUTE;
+        let size = 8 * PAGE_SIZE_USIZE;
+        // The last 8 pages are reserved in a private sub-VMAR, so nothing else allocates there.
+        let (sub_vmar, base) = unwrap_some!(reserve_kernel_aspace_top(size));
+        // Destroy the sub-VMAR and its mapping, also if an assert below fails.
+        let sub_vmar = DropGuard::new(sub_vmar, |sub_vmar| {
+            let status = sub_vmar.destroy();
+            debug_assert!(status.is_ok());
+        });
+        // The VMO has no pages, and the mapping never maps any.
+        let vmo = unwrap_ok!(VmObjectPaged::create(pmm::ALLOC_FLAG_ANY, 0, size as u64));
+        let mapping = unwrap_ok!(sub_vmar.create_vm_mapping_no_overwrite(
+            0,
+            size,
+            0,
+            vmar::flag::SPECIFIC
+                | vmar::flag::DEBUG_DYNAMIC_KERNEL_MAPPING
+                | vmar::flag::CAN_RWX_FLAGS,
+            VmObjectPaged::into_vm_object(vmo),
+            0,
+            ARCH_RW_FLAGS,
+        ))
+        .mapping;
+        expect_true!(expect_page_perms(&mapping, base, &[RW; 8]));
+
+        // The last 4 pages, a suffix of the mapping that ends at the top.
+        // SAFETY: The range is part of a mapping that has no pages mapped in the aspace, and that
+        // nothing else accesses.
+        let status = unsafe {
+            sub_vmar.protect(
+                VAddr(base + 4 * PAGE_SIZE_USIZE),
+                4 * PAGE_SIZE_USIZE,
+                R,
+                VmAddressRegionOpChildren::No,
+            )
+        };
+        expect_ok!(status);
+        expect_true!(expect_page_perms(&mapping, base, &[RW, RW, RW, RW, R, R, R, R]));
+
+        // The whole mapping, which ends at the top, to RX, which differs from the suffix's R, so
+        // that a leftover transition at page 4 fails. A kernel mapping cannot gain write.
+        // SAFETY: As above.
+        let status = unsafe {
+            sub_vmar.protect(VAddr(base), 8 * PAGE_SIZE_USIZE, RX, VmAddressRegionOpChildren::No)
+        };
+        expect_ok!(status);
+        expect_true!(expect_page_perms(&mapping, base, &[RX; 8]));
+
+        expect_ok!(DropGuard::dismiss(sub_vmar).destroy());
+    }
+
     /// Tests VmMapping memory attribution when adjacent mappings are merged.
     #[test]
     fn vm_mapping_attribution_merge_test() {
@@ -3635,1256 +3778,6 @@ mod aspace_rs {
 
         let force_result = VmMapping::force_writable(mapping_result.mapping);
         expect_ok!(force_result.map(|_| ()));
-    }
-
-    #[derive(Clone, Copy)]
-    struct ChildRegion {
-        mapping: bool,
-        page_offset_begin: usize,
-        page_offset_end: usize,
-    }
-
-    // Helper class for writing tests against the pausable VmAddressRegionEnumerator
-    trait EnumeratorItem {
-        fn region_or_mapping(&self) -> &vmar::RegionOrMappingCommon;
-    }
-
-    impl EnumeratorItem for vmar::VmAddressRegionOrMapping<'_> {
-        fn region_or_mapping(&self) -> &vmar::RegionOrMappingCommon {
-            self
-        }
-    }
-
-    impl EnumeratorItem for &VmMapping {
-        fn region_or_mapping(&self) -> &vmar::RegionOrMappingCommon {
-            self
-        }
-    }
-
-    struct EnumeratorTestHelper<T: VmAddressRegionEnumeratorType> {
-        vmo: Option<RefPtr<VmObjectPaged>>,
-        test_vmar: Option<RefPtr<VmAddressRegion>>,
-        _type: PhantomData<T>,
-    }
-
-    impl<T: VmAddressRegionEnumeratorType> EnumeratorTestHelper<T> {
-        fn new() -> Self {
-            Self { vmo: None, test_vmar: None, _type: PhantomData }
-        }
-
-        fn init(&mut self, aspace: &RefPtr<VmAspace>) -> Result<(), Status> {
-            self.destroy();
-            let vmo = VmObjectPaged::create(pmm::ALLOC_FLAG_ANY, 0, GB as u64)?;
-            let test_vmar = aspace.root_vmar().unwrap().create_sub_vmar(
-                0,
-                GB,
-                0,
-                vmar::flag::CAN_MAP_SPECIFIC | vmar::flag::CAN_MAP_READ,
-                &const { NameArray::from_bytes(b"test vmar") },
-            )?;
-            self.vmo = Some(vmo);
-            self.test_vmar = Some(test_vmar);
-            Ok(())
-        }
-
-        fn add_regions(&self, regions: &[ChildRegion]) -> Result<(), Status> {
-            let test_vmar = self.test_vmar.as_ref().unwrap();
-            let vmo = self.vmo.as_ref().unwrap();
-            for region in regions {
-                assert!(region.page_offset_end > region.page_offset_begin);
-                let offset = region.page_offset_begin * PAGE_SIZE_USIZE;
-                let vaddr = VAddr(test_vmar.base().0 + offset);
-                // See if there's a child VMAR that we should be making this in instead of our test
-                // root.
-                let mut vmar = test_vmar.clone();
-                while let Some(next) = vmar
-                    .find_region(vaddr)
-                    .and_then(OwnedVmAddressRegionOrMapping::into_vm_address_region)
-                {
-                    vmar = next;
-                }
-                // Create either a mapping or vmar as requested.
-                let size = (region.page_offset_end - region.page_offset_begin) * PAGE_SIZE_USIZE;
-                let relative_offset = vaddr.0 - vmar.base().0;
-                if region.mapping {
-                    vmar.create_vm_mapping_no_overwrite(
-                        relative_offset,
-                        size,
-                        0,
-                        vmar::flag::CAN_MAP_READ | vmar::flag::SPECIFIC,
-                        VmObjectPaged::into_vm_object(vmo.clone()),
-                        0,
-                        ARCH_MMU_FLAG_PERM_READ,
-                    )?;
-                } else {
-                    vmar.create_sub_vmar(
-                        relative_offset,
-                        size,
-                        0,
-                        vmar::flag::CAN_MAP_READ
-                            | vmar::flag::SPECIFIC
-                            | vmar::flag::CAN_MAP_SPECIFIC,
-                        &const { NameArray::from_bytes(b"vmar") },
-                    )?;
-                }
-            }
-            Ok(())
-        }
-
-        fn enumerator<'a>(
-            &'a self,
-            page_offset_begin: usize,
-            page_offset_end: usize,
-            token: &LockToken<'_, VmAspaceLockClass>,
-        ) -> VmAddressRegionEnumerator<'a, T> {
-            let test_vmar = self.test_vmar.as_ref().unwrap();
-            let min_addr = test_vmar.base().0 + page_offset_begin * PAGE_SIZE_USIZE;
-            let max_addr = test_vmar.base().0 + page_offset_end * PAGE_SIZE_USIZE;
-            // SAFETY: The tests hold the aspace lock, and modify no region list, except while the
-            // enumerator is paused.
-            unsafe { VmAddressRegionEnumerator::new(test_vmar, min_addr, max_addr, token) }
-        }
-
-        fn resume(
-            &self,
-            enumerator: &mut VmAddressRegionEnumerator<'_, T>,
-            token: &LockToken<'_, VmAspaceLockClass>,
-        ) {
-            // SAFETY: The tests hold the aspace lock, and modify no region list, until the
-            // enumerator is paused again or dropped.
-            unsafe { enumerator.resume(token) };
-        }
-
-        fn expect_regions(
-            &self,
-            enumerator: &mut VmAddressRegionEnumerator<'_, T>,
-            token: &LockToken<'_, VmAspaceLockClass>,
-            regions: &[ChildRegion],
-        ) -> bool
-        where
-            for<'b> T::Item<'b>: EnumeratorItem,
-        {
-            let test_vmar = self.test_vmar.as_ref().unwrap();
-            for region in regions {
-                assert!(region.page_offset_end > region.page_offset_begin);
-                let Some((item, _depth)) = enumerator.next(token) else {
-                    return false;
-                };
-                let region_or_mapping = item.region_or_mapping();
-                if region.mapping != region_or_mapping.is_mapping() {
-                    return false;
-                }
-                if region_or_mapping.base().0
-                    != test_vmar.base().0 + region.page_offset_begin * PAGE_SIZE_USIZE
-                {
-                    return false;
-                }
-                if region_or_mapping.size()
-                    != (region.page_offset_end - region.page_offset_begin) * PAGE_SIZE_USIZE
-                {
-                    return false;
-                }
-            }
-            true
-        }
-
-        fn unmap(&self, page_offset_begin: usize, page_offset_end: usize) -> Result<(), Status> {
-            assert!(page_offset_end > page_offset_begin);
-            let test_vmar = self.test_vmar.as_ref().unwrap();
-            let vaddr = VAddr(test_vmar.base().0 + page_offset_begin * PAGE_SIZE_USIZE);
-            let size = (page_offset_end - page_offset_begin) * PAGE_SIZE_USIZE;
-            // Attempt to unmap, walking down into child vmars if the unmap fails due to it causing
-            // a subvmar to be partially unmapped.
-            let mut vmar = Some(test_vmar.clone());
-            while let Some(cur_vmar) = vmar {
-                // SAFETY: Unmapping test regions within our test VMAR.
-                let res = unsafe { cur_vmar.unmap(vaddr, size, VmAddressRegionOpChildren::Yes) };
-                if res != Err(Status::INVALID_ARGS) {
-                    return res;
-                }
-                let Some(next) = cur_vmar.find_region(vaddr) else {
-                    return res;
-                };
-                vmar = next.into_vm_address_region();
-            }
-            Err(Status::NOT_FOUND)
-        }
-
-        fn lock(&self) -> &VmAspaceMutex {
-            self.test_vmar.as_ref().unwrap().lock()
-        }
-
-        fn destroy(&mut self) {
-            if let Some(test_vmar) = self.test_vmar.take() {
-                let _ = test_vmar.destroy();
-            }
-            self.vmo = None;
-        }
-    }
-
-    impl<T: VmAddressRegionEnumeratorType> Drop for EnumeratorTestHelper<T> {
-        fn drop(&mut self) {
-            self.destroy();
-        }
-    }
-
-    /// Tests pausable VmAddressRegionEnumerator across VMAR and mapping mutations.
-    #[test]
-    fn address_region_enumerator_test() {
-        let aspace = unwrap_some!(VmAspace::create(
-            Type::User,
-            &const { NameArray::from_bytes(b"test aspace") }
-        ));
-
-        // Smoke test of a single region.
-        {
-            let mut test = EnumeratorTestHelper::<VmarsAndMappings>::new();
-            assert_ok!(test.init(&aspace));
-            expect_ok!(test.add_regions(&[ChildRegion {
-                mapping: true,
-                page_offset_begin: 0,
-                page_offset_end: 1,
-            }]));
-            stack_pin_init!(let guard = test.lock().lock());
-            let mut enumerator = test.enumerator(0, 1, guard.token());
-            expect_true!(test.expect_regions(
-                &mut enumerator,
-                guard.token(),
-                &[ChildRegion { mapping: true, page_offset_begin: 0, page_offset_end: 1 }],
-            ));
-            expect_false!(enumerator.next(guard.token()).is_some());
-        }
-        // Unmap while iterating a subvmar and resume in the parent.
-        {
-            let mut test = EnumeratorTestHelper::<VmarsAndMappings>::new();
-            assert_ok!(test.init(&aspace));
-            expect_ok!(test.add_regions(&[
-                ChildRegion { mapping: false, page_offset_begin: 0, page_offset_end: 7 },
-                ChildRegion { mapping: true, page_offset_begin: 1, page_offset_end: 2 },
-                ChildRegion { mapping: true, page_offset_begin: 3, page_offset_end: 4 },
-                ChildRegion { mapping: true, page_offset_begin: 5, page_offset_end: 6 },
-                ChildRegion { mapping: true, page_offset_begin: 7, page_offset_end: 8 },
-            ]));
-            stack_pin_init!(let guard = test.lock().lock());
-            let mut enumerator = test.enumerator(0, 10, guard.token());
-            expect_true!(test.expect_regions(
-                &mut enumerator,
-                guard.token(),
-                &[
-                    ChildRegion { mapping: false, page_offset_begin: 0, page_offset_end: 7 },
-                    ChildRegion { mapping: true, page_offset_begin: 1, page_offset_end: 2 },
-                ],
-            ));
-            enumerator.pause(guard.token());
-            // Unmap the entire subvmar we created
-            guard.as_mut().call_unlocked(|| {
-                let _ = test.unmap(0, 7);
-            });
-            test.resume(&mut enumerator, guard.token());
-            // Last mapping should still be there.
-            expect_true!(test.expect_regions(
-                &mut enumerator,
-                guard.token(),
-                &[ChildRegion { mapping: true, page_offset_begin: 7, page_offset_end: 8 }],
-            ));
-            expect_false!(enumerator.next(guard.token()).is_some());
-        }
-        // Pause immediately without enumerating when the start is a subvmar.
-        {
-            let mut test = EnumeratorTestHelper::<VmarsAndMappings>::new();
-            assert_ok!(test.init(&aspace));
-            expect_ok!(test.add_regions(&[
-                ChildRegion { mapping: false, page_offset_begin: 0, page_offset_end: 2 },
-                ChildRegion { mapping: true, page_offset_begin: 1, page_offset_end: 2 },
-            ]));
-            stack_pin_init!(let guard = test.lock().lock());
-            let mut enumerator = test.enumerator(0, 2, guard.token());
-            enumerator.pause(guard.token());
-            test.resume(&mut enumerator, guard.token());
-            expect_true!(test.expect_regions(
-                &mut enumerator,
-                guard.token(),
-                &[
-                    ChildRegion { mapping: false, page_offset_begin: 0, page_offset_end: 2 },
-                    ChildRegion { mapping: true, page_offset_begin: 1, page_offset_end: 2 },
-                ],
-            ));
-            expect_false!(enumerator.next(guard.token()).is_some());
-        }
-        // Add future mapping.
-        {
-            let mut test = EnumeratorTestHelper::<VmarsAndMappings>::new();
-            assert_ok!(test.init(&aspace));
-            expect_ok!(test.add_regions(&[
-                ChildRegion { mapping: true, page_offset_begin: 0, page_offset_end: 1 },
-                ChildRegion { mapping: true, page_offset_begin: 1, page_offset_end: 2 },
-            ]));
-            stack_pin_init!(let guard = test.lock().lock());
-            let mut enumerator = test.enumerator(0, 3, guard.token());
-            expect_true!(test.expect_regions(
-                &mut enumerator,
-                guard.token(),
-                &[ChildRegion { mapping: true, page_offset_begin: 0, page_offset_end: 1 }],
-            ));
-            enumerator.pause(guard.token());
-            guard.as_mut().call_unlocked(|| {
-                let _ = test.add_regions(&[ChildRegion {
-                    mapping: true,
-                    page_offset_begin: 2,
-                    page_offset_end: 3,
-                }]);
-            });
-            test.resume(&mut enumerator, guard.token());
-            expect_true!(test.expect_regions(
-                &mut enumerator,
-                guard.token(),
-                &[
-                    ChildRegion { mapping: true, page_offset_begin: 1, page_offset_end: 2 },
-                    ChildRegion { mapping: true, page_offset_begin: 2, page_offset_end: 3 },
-                ],
-            ));
-            expect_false!(enumerator.next(guard.token()).is_some());
-        }
-        // Replace the next mapping.
-        {
-            let mut test = EnumeratorTestHelper::<VmarsAndMappings>::new();
-            assert_ok!(test.init(&aspace));
-            expect_ok!(test.add_regions(&[
-                ChildRegion { mapping: true, page_offset_begin: 0, page_offset_end: 1 },
-                ChildRegion { mapping: true, page_offset_begin: 1, page_offset_end: 2 },
-            ]));
-            stack_pin_init!(let guard = test.lock().lock());
-            let mut enumerator = test.enumerator(0, 3, guard.token());
-            expect_true!(test.expect_regions(
-                &mut enumerator,
-                guard.token(),
-                &[ChildRegion { mapping: true, page_offset_begin: 0, page_offset_end: 1 }],
-            ));
-            enumerator.pause(guard.token());
-            guard.as_mut().call_unlocked(|| {
-                let _ = test.unmap(1, 2);
-                let _ = test.add_regions(&[ChildRegion {
-                    mapping: true,
-                    page_offset_begin: 1,
-                    page_offset_end: 3,
-                }]);
-            });
-            test.resume(&mut enumerator, guard.token());
-            expect_true!(test.expect_regions(
-                &mut enumerator,
-                guard.token(),
-                &[ChildRegion { mapping: true, page_offset_begin: 1, page_offset_end: 3 }],
-            ));
-            expect_false!(enumerator.next(guard.token()).is_some());
-        }
-        // Add earlier regions.
-        {
-            let mut test = EnumeratorTestHelper::<VmarsAndMappings>::new();
-            assert_ok!(test.init(&aspace));
-            expect_ok!(test.add_regions(&[
-                ChildRegion { mapping: true, page_offset_begin: 2, page_offset_end: 3 },
-                ChildRegion { mapping: true, page_offset_begin: 3, page_offset_end: 4 },
-            ]));
-            stack_pin_init!(let guard = test.lock().lock());
-            let mut enumerator = test.enumerator(0, 4, guard.token());
-            expect_true!(test.expect_regions(
-                &mut enumerator,
-                guard.token(),
-                &[ChildRegion { mapping: true, page_offset_begin: 2, page_offset_end: 3 }],
-            ));
-            enumerator.pause(guard.token());
-            guard.as_mut().call_unlocked(|| {
-                let _ = test.add_regions(&[
-                    ChildRegion { mapping: true, page_offset_begin: 0, page_offset_end: 1 },
-                    ChildRegion { mapping: true, page_offset_begin: 1, page_offset_end: 32 },
-                ]);
-            });
-            test.resume(&mut enumerator, guard.token());
-            expect_true!(test.expect_regions(
-                &mut enumerator,
-                guard.token(),
-                &[ChildRegion { mapping: true, page_offset_begin: 3, page_offset_end: 4 }],
-            ));
-            expect_false!(enumerator.next(guard.token()).is_some());
-        }
-        // Replace current.
-        {
-            let mut test = EnumeratorTestHelper::<VmarsAndMappings>::new();
-            assert_ok!(test.init(&aspace));
-            expect_ok!(test.add_regions(&[
-                ChildRegion { mapping: true, page_offset_begin: 1, page_offset_end: 2 },
-                ChildRegion { mapping: true, page_offset_begin: 2, page_offset_end: 3 },
-            ]));
-            stack_pin_init!(let guard = test.lock().lock());
-            let mut enumerator = test.enumerator(0, 3, guard.token());
-            expect_true!(test.expect_regions(
-                &mut enumerator,
-                guard.token(),
-                &[ChildRegion { mapping: true, page_offset_begin: 1, page_offset_end: 2 }],
-            ));
-            enumerator.pause(guard.token());
-            guard.as_mut().call_unlocked(|| {
-                let _ = test.unmap(1, 2);
-                let _ = test.add_regions(&[ChildRegion {
-                    mapping: true,
-                    page_offset_begin: 0,
-                    page_offset_end: 2,
-                }]);
-            });
-            test.resume(&mut enumerator, guard.token());
-            expect_true!(test.expect_regions(
-                &mut enumerator,
-                guard.token(),
-                &[ChildRegion { mapping: true, page_offset_begin: 2, page_offset_end: 3 }],
-            ));
-            expect_false!(enumerator.next(guard.token()).is_some());
-        }
-        // Replace current and next with a single mapping.
-        {
-            let mut test = EnumeratorTestHelper::<VmarsAndMappings>::new();
-            assert_ok!(test.init(&aspace));
-            expect_ok!(test.add_regions(&[
-                ChildRegion { mapping: true, page_offset_begin: 1, page_offset_end: 2 },
-                ChildRegion { mapping: true, page_offset_begin: 2, page_offset_end: 3 },
-            ]));
-            stack_pin_init!(let guard = test.lock().lock());
-            let mut enumerator = test.enumerator(0, 3, guard.token());
-            expect_true!(test.expect_regions(
-                &mut enumerator,
-                guard.token(),
-                &[ChildRegion { mapping: true, page_offset_begin: 1, page_offset_end: 2 }],
-            ));
-            enumerator.pause(guard.token());
-            guard.as_mut().call_unlocked(|| {
-                let _ = test.unmap(1, 3);
-                let _ = test.add_regions(&[ChildRegion {
-                    mapping: true,
-                    page_offset_begin: 0,
-                    page_offset_end: 3,
-                }]);
-            });
-            test.resume(&mut enumerator, guard.token());
-            expect_false!(test.expect_regions(
-                &mut enumerator,
-                guard.token(),
-                &[ChildRegion { mapping: true, page_offset_begin: 0, page_offset_end: 3 }],
-            ));
-            expect_false!(enumerator.next(guard.token()).is_some());
-        }
-        // Start enumerating part way into a mapping.
-        {
-            let mut test = EnumeratorTestHelper::<MappingsOnly>::new();
-            assert_ok!(test.init(&aspace));
-            expect_ok!(test.add_regions(&[
-                ChildRegion { mapping: false, page_offset_begin: 0, page_offset_end: 6 },
-                ChildRegion { mapping: true, page_offset_begin: 0, page_offset_end: 2 },
-                ChildRegion { mapping: true, page_offset_begin: 2, page_offset_end: 4 },
-                ChildRegion { mapping: true, page_offset_begin: 6, page_offset_end: 7 },
-            ]));
-            stack_pin_init!(let guard = test.lock().lock());
-            let mut enumerator = test.enumerator(3, 7, guard.token());
-            enumerator.pause(guard.token());
-            test.resume(&mut enumerator, guard.token());
-            expect_true!(test.expect_regions(
-                &mut enumerator,
-                guard.token(),
-                &[
-                    ChildRegion { mapping: true, page_offset_begin: 2, page_offset_end: 4 },
-                    ChildRegion { mapping: true, page_offset_begin: 6, page_offset_end: 7 },
-                ],
-            ));
-            expect_false!(enumerator.next(guard.token()).is_some());
-        }
-        // Delete depth that was just yielded
-        {
-            let mut test = EnumeratorTestHelper::<VmarsAndMappings>::new();
-            assert_ok!(test.init(&aspace));
-            expect_ok!(test.add_regions(&[
-                ChildRegion { mapping: false, page_offset_begin: 0, page_offset_end: 10 },
-                ChildRegion { mapping: false, page_offset_begin: 0, page_offset_end: 9 },
-                ChildRegion { mapping: false, page_offset_begin: 0, page_offset_end: 8 },
-                ChildRegion { mapping: false, page_offset_begin: 0, page_offset_end: 7 },
-            ]));
-            stack_pin_init!(let guard = test.lock().lock());
-            let mut enumerator = test.enumerator(0, 10, guard.token());
-            expect_true!(test.expect_regions(
-                &mut enumerator,
-                guard.token(),
-                &[
-                    ChildRegion { mapping: false, page_offset_begin: 0, page_offset_end: 10 },
-                    ChildRegion { mapping: false, page_offset_begin: 0, page_offset_end: 9 },
-                ],
-            ));
-            enumerator.pause(guard.token());
-            guard.as_mut().call_unlocked(|| {
-                test.unmap(0, 9).unwrap();
-                test.add_regions(&[
-                    ChildRegion { mapping: false, page_offset_begin: 0, page_offset_end: 8 },
-                    ChildRegion { mapping: false, page_offset_begin: 0, page_offset_end: 7 },
-                ])
-                .unwrap();
-            });
-            test.resume(&mut enumerator, guard.token());
-            // Subtree was deleted and the new one will not be yielded.
-            expect_false!(enumerator.next(guard.token()).is_some());
-        }
-        // Delete next depth to be yielded
-        {
-            let mut test = EnumeratorTestHelper::<VmarsAndMappings>::new();
-            assert_ok!(test.init(&aspace));
-            expect_ok!(test.add_regions(&[
-                ChildRegion { mapping: false, page_offset_begin: 0, page_offset_end: 10 },
-                ChildRegion { mapping: false, page_offset_begin: 0, page_offset_end: 9 },
-                ChildRegion { mapping: false, page_offset_begin: 0, page_offset_end: 8 },
-                ChildRegion { mapping: false, page_offset_begin: 0, page_offset_end: 7 },
-            ]));
-            stack_pin_init!(let guard = test.lock().lock());
-            let mut enumerator = test.enumerator(0, 10, guard.token());
-            expect_true!(test.expect_regions(
-                &mut enumerator,
-                guard.token(),
-                &[
-                    ChildRegion { mapping: false, page_offset_begin: 0, page_offset_end: 10 },
-                    ChildRegion { mapping: false, page_offset_begin: 0, page_offset_end: 9 },
-                ],
-            ));
-            enumerator.pause(guard.token());
-            guard.as_mut().call_unlocked(|| {
-                test.unmap(0, 8).unwrap();
-                test.add_regions(&[ChildRegion {
-                    mapping: false,
-                    page_offset_begin: 0,
-                    page_offset_end: 7,
-                }])
-                .unwrap();
-            });
-            test.resume(&mut enumerator, guard.token());
-            // Subtree was deleted and the new one will not be yielded.
-            expect_false!(enumerator.next(guard.token()).is_some());
-        }
-        // Nested mapping enumeration.
-        {
-            let mut test = EnumeratorTestHelper::<MappingsOnly>::new();
-            assert_ok!(test.init(&aspace));
-            expect_ok!(test.add_regions(&[
-                ChildRegion { mapping: false, page_offset_begin: 0, page_offset_end: 1000 },
-                ChildRegion { mapping: false, page_offset_begin: 0, page_offset_end: 100 },
-                ChildRegion { mapping: false, page_offset_begin: 100, page_offset_end: 200 },
-                ChildRegion { mapping: false, page_offset_begin: 200, page_offset_end: 300 },
-                ChildRegion { mapping: true, page_offset_begin: 10, page_offset_end: 20 },
-                ChildRegion { mapping: true, page_offset_begin: 110, page_offset_end: 120 },
-                ChildRegion { mapping: true, page_offset_begin: 210, page_offset_end: 220 },
-            ]));
-            stack_pin_init!(let guard = test.lock().lock());
-            // Attempt to query for each mapping using its exact location.
-            for probe in [10usize, 110, 210] {
-                let mut enumerator = test.enumerator(probe, probe + 5, guard.token());
-                // The enumerator will accurately yield only this mapping.
-                // Furthermore, because mappings and VMARs are sorted, the enumerator naturally
-                // short-circuits as soon as `itr_->base() >= max_addr_` without iterating the rest
-                // of the tree.
-                expect_true!(test.expect_regions(
-                    &mut enumerator,
-                    guard.token(),
-                    &[ChildRegion {
-                        mapping: true,
-                        page_offset_begin: probe,
-                        page_offset_end: probe + 10,
-                    }],
-                ));
-                expect_false!(enumerator.next(guard.token()).is_some());
-            }
-        }
-        // Sub-VMAR entirely below min_addr_ is skipped.
-        {
-            let mut test = EnumeratorTestHelper::<MappingsOnly>::new();
-            assert_ok!(test.init(&aspace));
-            expect_ok!(test.add_regions(&[
-                ChildRegion { mapping: false, page_offset_begin: 0, page_offset_end: 100 },
-                ChildRegion { mapping: true, page_offset_begin: 10, page_offset_end: 20 },
-                ChildRegion { mapping: false, page_offset_begin: 100, page_offset_end: 200 },
-                ChildRegion { mapping: true, page_offset_begin: 110, page_offset_end: 120 },
-            ]));
-            stack_pin_init!(let guard = test.lock().lock());
-            // Querying starting at 105. This should skip descending into the first sub-VMAR
-            // (0..100) because all its children are < min_addr_, and correctly fall through to
-            // traverse the next sibling VMAR.
-            let mut enumerator = test.enumerator(105, 120, guard.token());
-            expect_true!(test.expect_regions(
-                &mut enumerator,
-                guard.token(),
-                &[ChildRegion { mapping: true, page_offset_begin: 110, page_offset_end: 120 }],
-            ));
-            expect_false!(enumerator.next(guard.token()).is_some());
-        }
-
-        expect_ok!(aspace.destroy());
-    }
-
-    /// Tests `region_list::get_alloc_spot` deterministic gap selection when `prng` is `None`.
-    #[test]
-    fn region_list_get_alloc_spot_test() {
-        let aspace = unwrap_some!(VmAspace::create(
-            Type::User,
-            &const { NameArray::from_bytes(b"test aspace") }
-        ));
-        let root_vmar = unwrap_some!(aspace.root_vmar());
-        let size = 16 * PAGE_SIZE_USIZE;
-        let vmar_flags =
-            vmar::flag::CAN_MAP_SPECIFIC | vmar::flag::CAN_MAP_READ | vmar::flag::CAN_MAP_WRITE;
-        let test_vmar = unwrap_ok!(root_vmar.create_sub_vmar(
-            0,
-            size,
-            0,
-            vmar_flags,
-            &const { NameArray::from_bytes(b"test vmar") }
-        ));
-        let base = test_vmar.base();
-        let align_pow2 = page::SHIFT as u8;
-
-        let get_spot = |alloc_size: usize| {
-            stack_pin_init!(let region_guard = test_vmar.region_lock().lock());
-            vmar::region_list::get_alloc_spot(
-                &test_vmar,
-                region_guard.token(),
-                align_pow2,
-                /*entropy=*/ 0,
-                alloc_size,
-                base,
-                size,
-                /*prng=*/ None,
-                VAddr(usize::MAX),
-            )
-        };
-        let insert_sub_vmar = |spot: VAddr, alloc_size: usize| {
-            test_vmar.create_sub_vmar(
-                spot.0 - base.0,
-                alloc_size,
-                0,
-                vmar::flag::SPECIFIC | vmar_flags,
-                &const { NameArray::from_bytes(b"sub vmar") },
-            )
-        };
-
-        // Allocate 1 page, should be allocated at [+0, +PAGE_SIZE].
-        let alloc_size = PAGE_SIZE_USIZE;
-        let alloc_spot = unwrap_ok!(get_spot(alloc_size));
-        expect_eq!(base.0, alloc_spot.0);
-        let _r0 = unwrap_ok!(insert_sub_vmar(alloc_spot, alloc_size));
-
-        // Manually insert a sub region at [+2*PAGE_SIZE, +3*PAGE_SIZE].
-        let r_mid =
-            unwrap_ok!(insert_sub_vmar(VAddr(base.0 + 2 * PAGE_SIZE_USIZE), PAGE_SIZE_USIZE));
-
-        // Try to allocate 2 pages; since the gap is too small, we allocate at
-        // [+3*PAGE_SIZE, +5*PAGE_SIZE].
-        let alloc_size = 2 * PAGE_SIZE_USIZE;
-        let alloc_spot = unwrap_ok!(get_spot(alloc_size));
-        expect_eq!(base.0 + 3 * PAGE_SIZE_USIZE, alloc_spot.0);
-        let _r1 = unwrap_ok!(insert_sub_vmar(alloc_spot, alloc_size));
-
-        expect_ok!(r_mid.destroy());
-
-        // After removing the region, we now have a gap at [+PAGE_SIZE, +3*PAGE_SIZE].
-        let alloc_size = 2 * PAGE_SIZE_USIZE;
-        let alloc_spot = unwrap_ok!(get_spot(alloc_size));
-        expect_eq!(base.0 + PAGE_SIZE_USIZE, alloc_spot.0);
-        let _r2 = unwrap_ok!(insert_sub_vmar(alloc_spot, alloc_size));
-
-        // Now that all earlier gaps are filled, the next region should start at +5*PAGE_SIZE.
-        let alloc_size = PAGE_SIZE_USIZE;
-        let alloc_spot = unwrap_ok!(get_spot(alloc_size));
-        expect_eq!(base.0 + 5 * PAGE_SIZE_USIZE, alloc_spot.0);
-        let _r3 = unwrap_ok!(insert_sub_vmar(alloc_spot, alloc_size));
-
-        // Allocate all the remaining space from [+6*PAGE_SIZE, base + size).
-        let alloc_size = size - 6 * PAGE_SIZE_USIZE;
-        let alloc_spot = unwrap_ok!(get_spot(alloc_size));
-        expect_eq!(base.0 + 6 * PAGE_SIZE_USIZE, alloc_spot.0);
-
-        expect_ok!(aspace.destroy());
-    }
-
-    /// Tests `region_list::get_alloc_spot` returning `Status::NO_RESOURCES` when no gap fits.
-    #[test]
-    fn region_list_get_alloc_spot_no_memory_test() {
-        let aspace = unwrap_some!(VmAspace::create(
-            Type::User,
-            &const { NameArray::from_bytes(b"test aspace") }
-        ));
-        let root_vmar = unwrap_some!(aspace.root_vmar());
-        let size = 4 * PAGE_SIZE_USIZE;
-        let vmar_flags =
-            vmar::flag::CAN_MAP_SPECIFIC | vmar::flag::CAN_MAP_READ | vmar::flag::CAN_MAP_WRITE;
-        let test_vmar = unwrap_ok!(root_vmar.create_sub_vmar(
-            0,
-            size,
-            0,
-            vmar_flags,
-            &const { NameArray::from_bytes(b"test vmar") }
-        ));
-        let base = test_vmar.base();
-        let align_pow2 = page::SHIFT as u8;
-
-        let _sub = unwrap_ok!(test_vmar.create_sub_vmar(
-            0,
-            size - PAGE_SIZE_USIZE,
-            0,
-            vmar::flag::SPECIFIC | vmar_flags,
-            &const { NameArray::from_bytes(b"sub vmar") },
-        ));
-
-        // There is only a 1 page gap, and we are asking for two pages, so `Status::NO_RESOURCES`
-        // should be returned both without and with a PRNG.
-        let alloc_size = 2 * PAGE_SIZE_USIZE;
-        {
-            stack_pin_init!(let region_guard = test_vmar.region_lock().lock());
-            let res = vmar::region_list::get_alloc_spot(
-                &test_vmar,
-                region_guard.token(),
-                align_pow2,
-                /*entropy=*/ 0,
-                alloc_size,
-                base,
-                size,
-                /*prng=*/ None,
-                VAddr(usize::MAX),
-            );
-            expect_err!(res, Status::NO_RESOURCES);
-
-            let res_prng = vmar::region_list::get_alloc_spot(
-                &test_vmar,
-                region_guard.token(),
-                align_pow2,
-                /*entropy=*/ 8,
-                alloc_size,
-                base,
-                size,
-                Some(aspace.aslr_prng()),
-                VAddr(usize::MAX),
-            );
-            expect_err!(res_prng, Status::NO_RESOURCES);
-        }
-
-        expect_ok!(aspace.destroy());
-    }
-
-    /// Tests `region_list::get_alloc_spot` with a PRNG and VMAR spot allocation helpers.
-    #[test]
-    fn region_list_get_alloc_spot_prng_and_helpers_test() {
-        let aspace = unwrap_some!(VmAspace::create(
-            Type::User,
-            &const { NameArray::from_bytes(b"test aspace") }
-        ));
-        let prng = aspace.aslr_prng();
-
-        // Exercise `crypto::Prng::rand_int` bounds directly.
-        expect_eq!(0, prng.rand_int(1));
-        for bound in [2u64, 3, 7, 64, 1 << 20] {
-            expect_true!(prng.rand_int(bound) < bound);
-        }
-
-        let root_vmar = unwrap_some!(aspace.root_vmar());
-        let size = 4 * PAGE_SIZE_USIZE;
-        let vmar_flags =
-            vmar::flag::CAN_MAP_SPECIFIC | vmar::flag::CAN_MAP_READ | vmar::flag::CAN_MAP_WRITE;
-        let test_vmar = unwrap_ok!(root_vmar.create_sub_vmar(
-            0,
-            size,
-            0,
-            vmar_flags,
-            &const { NameArray::from_bytes(b"test vmar") }
-        ));
-        let base = test_vmar.base();
-        let align_pow2 = page::SHIFT as u8;
-
-        // Occupy [+PAGE_SIZE, +2*PAGE_SIZE), leaving 3 candidate 1-page spots:
-        // [+0, +PAGE_SIZE), [+2*PAGE_SIZE, +3*PAGE_SIZE), and [+3*PAGE_SIZE, +4*PAGE_SIZE).
-        let _occupied = unwrap_ok!(test_vmar.create_sub_vmar(
-            PAGE_SIZE_USIZE,
-            PAGE_SIZE_USIZE,
-            0,
-            vmar::flag::SPECIFIC | vmar_flags,
-            &const { NameArray::from_bytes(b"occupied") },
-        ));
-
-        {
-            stack_pin_init!(let region_guard = test_vmar.region_lock().lock());
-            let token = region_guard.token();
-
-            // With `entropy = 36`, `max_candidate_spaces = 1 << 36` while
-            // `candidate_spot_count = 3`, exercising the two-pass retry path in `get_alloc_spot`
-            // when `selected_index >= 3`.
-            for _ in 0..8 {
-                let spot = unwrap_ok!(vmar::region_list::get_alloc_spot(
-                    &test_vmar,
-                    token,
-                    align_pow2,
-                    /*entropy=*/ 36,
-                    PAGE_SIZE_USIZE,
-                    base,
-                    size,
-                    Some(prng),
-                    VAddr(usize::MAX),
-                ));
-                expect_true!(
-                    spot == base
-                        || spot == VAddr(base.0 + 2 * PAGE_SIZE_USIZE)
-                        || spot == VAddr(base.0 + 3 * PAGE_SIZE_USIZE)
-                );
-            }
-
-            // Exercise `alloc_spot_locked_region` directly on `test_vmar`.
-            let spot = unwrap_ok!(test_vmar.alloc_spot_locked_region(
-                token,
-                2 * PAGE_SIZE_USIZE,
-                align_pow2,
-                ARCH_MMU_FLAG_PERM_READ,
-                VAddr(usize::MAX),
-            ));
-            expect_eq!(base.0 + 2 * PAGE_SIZE_USIZE, spot.0);
-
-            let no_res = test_vmar.alloc_spot_locked_region(
-                token,
-                3 * PAGE_SIZE_USIZE,
-                align_pow2,
-                ARCH_MMU_FLAG_PERM_READ,
-                VAddr(usize::MAX),
-            );
-            expect_err!(no_res, Status::NO_RESOURCES);
-
-            // Exercise `upper_bound_neighbours` and `check_gap_locked_region` directly on both
-            // the 1-page gap before `_occupied` and the 2-page gap after `_occupied`.
-            let (before_first, after_first) = vmar::region_list::upper_bound_neighbours(
-                &test_vmar,
-                token,
-                VAddr(base.0 + PAGE_SIZE_USIZE - 1),
-            );
-            expect_true!(before_first.is_none());
-            expect_true!(after_first.is_some());
-            expect_true!(
-                test_vmar.check_gap_locked_region(
-                    token,
-                    before_first,
-                    after_first,
-                    base,
-                    PAGE_SIZE_USIZE,
-                    PAGE_SIZE_USIZE,
-                    0,
-                    ARCH_MMU_FLAG_PERM_READ,
-                ) == Some(base)
-            );
-            expect_true!(
-                test_vmar
-                    .check_gap_locked_region(
-                        token,
-                        before_first,
-                        after_first,
-                        base,
-                        PAGE_SIZE_USIZE,
-                        2 * PAGE_SIZE_USIZE,
-                        0,
-                        ARCH_MMU_FLAG_PERM_READ,
-                    )
-                    .is_none()
-            );
-
-            let (before_second, after_second) = vmar::region_list::upper_bound_neighbours(
-                &test_vmar,
-                token,
-                VAddr(base.0 + 2 * PAGE_SIZE_USIZE),
-            );
-            expect_true!(before_second.is_some());
-            expect_true!(after_second.is_none());
-            expect_true!(
-                test_vmar.check_gap_locked_region(
-                    token,
-                    before_second,
-                    after_second,
-                    VAddr(base.0 + 2 * PAGE_SIZE_USIZE),
-                    PAGE_SIZE_USIZE,
-                    2 * PAGE_SIZE_USIZE,
-                    0,
-                    ARCH_MMU_FLAG_PERM_READ,
-                ) == Some(VAddr(base.0 + 2 * PAGE_SIZE_USIZE))
-            );
-        }
-
-        expect_ok!(aspace.destroy());
-    }
-
-    struct TestRegionList {
-        aspace: RefPtr<VmAspace>,
-        regions: RefPtr<VmAddressRegion>,
-    }
-
-    impl TestRegionList {
-        fn new() -> Self {
-            let aspace =
-                VmAspace::create(Type::User, &const { NameArray::from_bytes(b"test aspace") })
-                    .expect("aspace creation");
-            // SAFETY: The region is initialized by `RefPtr::pin_init`, in storage that
-            // `allocate_uninit` returned.
-            let init =
-                unsafe { VmAddressRegion::new_root(&aspace, aspace.base(), aspace.size(), 0) };
-            let regions = RefPtr::pin_init(init).expect("region list allocation");
-            regions.trace_new();
-            Self { aspace, regions }
-        }
-
-        fn insert_region(
-            &self,
-            region_token: &mut LockToken<'_, VmAspaceRegionLockClass>,
-            token: &mut LockToken<'_, VmAspaceLockClass>,
-            base: usize,
-            size: usize,
-        ) -> bool {
-            // SAFETY: The region is initialized by `RefPtr::pin_init`, in storage that
-            // `allocate_uninit` returned.
-            let init = unsafe {
-                VmAddressRegion::new(
-                    base,
-                    size,
-                    0,
-                    RegionOwner::Child(&self.regions),
-                    &const { NameArray::from_bytes(b"test region") },
-                )
-            };
-            let Ok(test_region) = RefPtr::pin_init(init) else {
-                return false;
-            };
-            test_region.trace_new();
-            if !vmar::region_list::is_range_available(
-                &self.regions,
-                region_token,
-                VAddr(base),
-                size,
-            ) {
-                return false;
-            }
-            // SAFETY: `test_region` is kept alive by `test_region`, and no child of `self.regions`
-            // overlaps `[base, base + size)`.
-            unsafe {
-                vmar::region_list::insert_region(
-                    &self.regions,
-                    region_token,
-                    token,
-                    test_region.as_region_or_mapping(),
-                )
-            }
-            .is_ok()
-        }
-
-        fn remove_region(
-            &self,
-            region_token: &mut LockToken<'_, VmAspaceRegionLockClass>,
-            token: &mut LockToken<'_, VmAspaceLockClass>,
-            base: usize,
-        ) -> bool {
-            let Some(region) = vmar::region_list::find_region(&self.regions, token, VAddr(base))
-            else {
-                return false;
-            };
-            let region = region.to_owned();
-            // SAFETY: `region` is a child of `self.regions` and is kept alive by `region`.
-            unsafe {
-                vmar::region_list::remove_region(&self.regions, region_token, token, &region)
-            };
-            true
-        }
-    }
-
-    impl Drop for TestRegionList {
-        fn drop(&mut self) {
-            self.aspace.destroy().expect("aspace destroy");
-        }
-    }
-
-    /// Tests `region_list::find_spot_at_index`.
-    #[test]
-    fn region_list_find_spot_at_index_test() {
-        let test_list = TestRegionList::new();
-        let regions = &*test_list.regions;
-        ksync::lock!(let mut region_guard = regions.region_lock().lock());
-        ksync::lock!(let mut guard = regions.lock().lock());
-        let base: usize = 0xFFFF000000000000;
-        let size: usize = 0x0001000000000000;
-        // Set the align to be 0x1000.
-        let align_pow2 = 12;
-        // Allocate 1 page, should be allocated at [+0, +0x1000].
-        let alloc_size = 0x1000;
-        let result = vmar::region_list::find_spot_at_index(
-            regions,
-            region_guard.token(),
-            /*target_index=*/ 0,
-            align_pow2,
-            alloc_size,
-            VAddr(base),
-            size,
-            VAddr(usize::MAX),
-        );
-        let alloc_spot = unwrap_some!(result.ok());
-        expect_eq!(base, alloc_spot.0);
-
-        assert_true!(test_list.insert_region(
-            region_guard.as_mut().token_mut(),
-            guard.as_mut().token_mut(),
-            alloc_spot.0,
-            alloc_size,
-        ));
-
-        // Manually insert a sub region at [+0x2000, 0x3000].
-        assert_true!(test_list.insert_region(
-            region_guard.as_mut().token_mut(),
-            guard.as_mut().token_mut(),
-            base + 0x2000,
-            alloc_size,
-        ));
-
-        // Try to allocate 2 pages, since the gap is too small, we would allocate at
-        // [0x3000, 0x5000].
-        let alloc_size = 0x2000;
-        let result = vmar::region_list::find_spot_at_index(
-            regions,
-            region_guard.token(),
-            /*target_index=*/ 0,
-            align_pow2,
-            alloc_size,
-            VAddr(base),
-            size,
-            VAddr(usize::MAX),
-        );
-        let alloc_spot = unwrap_some!(result.ok());
-        expect_eq!(base + 0x3000, alloc_spot.0);
-        assert_true!(test_list.insert_region(
-            region_guard.as_mut().token_mut(),
-            guard.as_mut().token_mut(),
-            alloc_spot.0,
-            alloc_size,
-        ));
-
-        expect_true!(test_list.remove_region(
-            region_guard.as_mut().token_mut(),
-            guard.as_mut().token_mut(),
-            base + 0x2000,
-        ));
-
-        // After we remove the region, we now have a gap at [0x1000, 0x3000].
-        let alloc_size = 0x2000;
-        let result = vmar::region_list::find_spot_at_index(
-            regions,
-            region_guard.token(),
-            /*target_index=*/ 0,
-            align_pow2,
-            alloc_size,
-            VAddr(base),
-            size,
-            VAddr(usize::MAX),
-        );
-        let alloc_spot = unwrap_some!(result.ok());
-        expect_eq!(base + 0x1000, alloc_spot.0);
-        assert_true!(test_list.insert_region(
-            region_guard.as_mut().token_mut(),
-            guard.as_mut().token_mut(),
-            alloc_spot.0,
-            alloc_size,
-        ));
-
-        // Now we have filled all the gaps, next region should start at 0x5000.
-        let alloc_size = 0x1000;
-        let result = vmar::region_list::find_spot_at_index(
-            regions,
-            region_guard.token(),
-            /*target_index=*/ 0,
-            align_pow2,
-            alloc_size,
-            VAddr(base),
-            size,
-            VAddr(usize::MAX),
-        );
-        let alloc_spot = unwrap_some!(result.ok());
-        expect_eq!(base + 0x5000, alloc_spot.0);
-        assert_true!(test_list.insert_region(
-            region_guard.as_mut().token_mut(),
-            guard.as_mut().token_mut(),
-            alloc_spot.0,
-            alloc_size,
-        ));
-
-        // Test for possible overflow cases. We try to allocate all the rest of the spaces. The
-        // last region should be from [0x6000, base + size - 1], we should be able to find this
-        // region and allocate all the size from it.
-        let alloc_size = size - 0x6000;
-        let result = vmar::region_list::find_spot_at_index(
-            regions,
-            region_guard.token(),
-            /*target_index=*/ 0,
-            align_pow2,
-            alloc_size,
-            VAddr(base),
-            size,
-            VAddr(usize::MAX),
-        );
-        let alloc_spot = unwrap_some!(result.ok());
-        expect_eq!(base + 0x6000, alloc_spot.0);
-    }
-
-    /// Tests `region_list::find_spot_at_index` finding no candidate spot.
-    #[test]
-    fn region_list_find_spot_at_index_no_memory_test() {
-        let test_list = TestRegionList::new();
-        let regions = &*test_list.regions;
-        ksync::lock!(let mut region_guard = regions.region_lock().lock());
-        ksync::lock!(let mut guard = regions.lock().lock());
-        let base: usize = 0xFFFF000000000000;
-        let size: usize = 0x0001000000000000;
-        // Set the align to be 0x1000.
-        let align_pow2 = 12;
-
-        assert_true!(test_list.insert_region(
-            region_guard.as_mut().token_mut(),
-            guard.as_mut().token_mut(),
-            base,
-            size - 0x1000,
-        ));
-
-        let alloc_size = 0x2000;
-        // There is only a 1 page gap, and we are asking for two pages, so no candidate spot should
-        // be found.
-        let result = vmar::region_list::find_spot_at_index(
-            regions,
-            region_guard.token(),
-            /*target_index=*/ 0,
-            align_pow2,
-            alloc_size,
-            VAddr(base),
-            size,
-            VAddr(usize::MAX),
-        );
-        let failed = unwrap_some!(result.err());
-        expect_eq!(0, failed.candidate_spot_count);
-    }
-
-    /// Tests `region_list::find_region`.
-    #[test]
-    fn region_list_find_region_test() {
-        let test_list = TestRegionList::new();
-        let regions = &*test_list.regions;
-        ksync::lock!(let mut region_guard = regions.region_lock().lock());
-        ksync::lock!(let mut guard = regions.lock().lock());
-        let base: usize = 0xFFFF000000000000;
-
-        let region = vmar::region_list::find_region(regions, guard.token(), VAddr(base));
-        expect_true!(region.is_none());
-
-        assert_true!(test_list.insert_region(
-            region_guard.as_mut().token_mut(),
-            guard.as_mut().token_mut(),
-            base + 0x1000,
-            0x1000,
-        ));
-
-        let region = vmar::region_list::find_region(regions, guard.token(), VAddr(base + 1));
-        expect_true!(region.is_none());
-
-        let region = vmar::region_list::find_region(regions, guard.token(), VAddr(base + 0x1001));
-        let region = unwrap_some!(region);
-        expect_eq!(base + 0x1000, region.base().0);
-        expect_eq!(0x1000, region.size());
-    }
-
-    /// Tests `region_list::include_or_higher`.
-    #[test]
-    fn region_list_include_or_higher_test() {
-        let test_list = TestRegionList::new();
-        let regions = &*test_list.regions;
-        ksync::lock!(let mut region_guard = regions.region_lock().lock());
-        ksync::lock!(let mut guard = regions.lock().lock());
-        let base: usize = 0xFFFF000000000000;
-
-        assert_true!(test_list.insert_region(
-            region_guard.as_mut().token_mut(),
-            guard.as_mut().token_mut(),
-            base + 0x1000,
-            0x1000,
-        ));
-
-        let itr = vmar::region_list::include_or_higher(regions, guard.token(), VAddr(base + 1));
-        let region = unwrap_some!(itr.get());
-        expect_eq!(base + 0x1000, region.base().0);
-        expect_eq!(0x1000, region.size());
-
-        let itr =
-            vmar::region_list::include_or_higher(regions, guard.token(), VAddr(base + 0x1001));
-        let region = unwrap_some!(itr.get());
-        expect_eq!(base + 0x1000, region.base().0);
-        expect_eq!(0x1000, region.size());
-
-        let itr =
-            vmar::region_list::include_or_higher(regions, guard.token(), VAddr(base + 0x2000));
-        expect_false!(itr.is_valid());
-    }
-
-    /// Tests `region_list::upper_bound_locked`.
-    #[test]
-    fn region_list_upper_bound_test() {
-        let test_list = TestRegionList::new();
-        let regions = &*test_list.regions;
-        ksync::lock!(let mut region_guard = regions.region_lock().lock());
-        ksync::lock!(let mut guard = regions.lock().lock());
-        let base: usize = 0xFFFF000000000000;
-
-        assert_true!(test_list.insert_region(
-            region_guard.as_mut().token_mut(),
-            guard.as_mut().token_mut(),
-            base + 0x1000,
-            0x1000,
-        ));
-
-        let itr =
-            vmar::region_list::upper_bound_locked(regions, guard.token(), VAddr(base + 0xFFF));
-        let region = unwrap_some!(itr.get());
-        expect_eq!(base + 0x1000, region.base().0);
-        expect_eq!(0x1000, region.size());
-
-        let itr =
-            vmar::region_list::upper_bound_locked(regions, guard.token(), VAddr(base + 0x1000));
-        expect_false!(itr.is_valid());
-    }
-
-    /// Tests `region_list::is_range_available`.
-    #[test]
-    fn region_list_is_range_available_test() {
-        let test_list = TestRegionList::new();
-        let regions = &*test_list.regions;
-        ksync::lock!(let mut region_guard = regions.region_lock().lock());
-        ksync::lock!(let mut guard = regions.lock().lock());
-        let base: usize = 0xFFFF000000000000;
-
-        assert_true!(test_list.insert_region(
-            region_guard.as_mut().token_mut(),
-            guard.as_mut().token_mut(),
-            base + 0x1000,
-            0x1000,
-        ));
-        assert_true!(test_list.insert_region(
-            region_guard.as_mut().token_mut(),
-            guard.as_mut().token_mut(),
-            base + 0x3000,
-            0x1000,
-        ));
-
-        let available = |base: usize, size: usize| {
-            vmar::region_list::is_range_available(regions, region_guard.token(), VAddr(base), size)
-        };
-        expect_true!(available(base, 0x1000));
-        expect_false!(available(base, 0x1001));
-        expect_false!(available(base + 1, 0x1000));
-        expect_true!(available(base + 0x2000, 1));
-        expect_false!(available(base + 0x1FFF, 0x2000));
-
-        expect_true!(available(0xFFFFFFFFFFFFFFFF, 1));
-        expect_false!(available(base, 0x0001000000000000));
     }
 
     /// Check if a range of addresses is accessible to the user. If `spectre_validation` is true, this is

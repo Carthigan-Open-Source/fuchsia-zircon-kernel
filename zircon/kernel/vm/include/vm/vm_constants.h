@@ -19,14 +19,6 @@
 // fbl::RefCounted in RegionOrMappingCommon, VmAspace, and VmObject must make the same choice.
 constexpr bool kRefCountedAdoptionValidator = ZX_DEBUG_ASSERT_IMPLEMENTED;
 
-// Size and alignment for VmAddressRegionSubregions stored in Rust.
-constexpr size_t kVmAddressRegionSubregionsSize = 8;
-constexpr size_t kVmAddressRegionSubregionsAlign = 8;
-
-// Size and alignment for VmAddressRegionSubregionsCursor stored in Rust.
-constexpr size_t kVmAddressRegionSubregionsCursorSize = 16;
-constexpr size_t kVmAddressRegionSubregionsCursorAlign = 8;
-
 // Size and alignment for VmMappingProtectionRanges stored in Rust.
 constexpr size_t kVmMappingProtectionRangesSize = 8;
 constexpr size_t kVmMappingProtectionRangesAlign = 8;

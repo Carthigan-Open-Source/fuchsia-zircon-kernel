@@ -9,11 +9,11 @@
 
 #include <stddef.h>
 #include <stdint.h>
-#include <zircon/types.h>
 
 #include <fbl/recycler.h>
 #include <fbl/ref_counted.h>
 #include <fbl/ref_ptr.h>
+#include <ktl/type_traits.h>
 #include <ktl/utility.h>
 #include <vm/vm_aspace.h>
 #include <vm/vm_object.h>
@@ -59,57 +59,8 @@
   (VMAR_FLAG_CAN_MAP_READ | VMAR_FLAG_CAN_MAP_WRITE | VMAR_FLAG_CAN_MAP_EXECUTE)
 
 // forward declarations
-class VmAddressRegionOrMapping;
 class VmAddressRegion;
 class VmMapping;
-
-// A VmAddressRegion represents a contiguous region of the virtual address
-// space.  It is partitioned by non-overlapping children of the following types:
-// 1) child VmAddressRegion
-// 2) child VmMapping (leaves that map VmObjects into the address space)
-// 3) gaps (logical, not actually objects).
-//
-// VmAddressRegionOrMapping represents a tagged union of the two types.
-//
-// A VmAddressRegion/VmMapping may be in one of two states: ALIVE or DEAD.  If
-// it is ALIVE, then the VmAddressRegion is a description of the virtual memory
-// mappings of the address range it represents in its parent VmAspace.  If it is
-// DEAD, then the VmAddressRegion is invalid and has no meaning.
-//
-// All VmAddressRegion and VmMapping state is protected by the aspace lock.
-class alignas(8) VmAddressRegionOrMapping : public fbl::RefCounted<VmAddressRegionOrMapping>,
-                                            public fbl::Recyclable<VmAddressRegionOrMapping> {
- public:
-  // accessors
-  vaddr_t base() const;
-  size_t size() const;
-
- private:
-  VmAddressRegionOrMapping() = delete;
-  ~VmAddressRegionOrMapping() = delete;
-
-  DISALLOW_COPY_ASSIGN_AND_MOVE(VmAddressRegionOrMapping);
-
-  friend class fbl::Recyclable<VmAddressRegionOrMapping>;
-  void fbl_recycle();
-};
-
-extern "C" {
-void rust_vm_address_region_or_mapping_recycle(VmAddressRegionOrMapping* region_or_mapping);
-vaddr_t rust_vm_address_region_or_mapping_base(const VmAddressRegionOrMapping* region_or_mapping);
-size_t rust_vm_address_region_or_mapping_size(const VmAddressRegionOrMapping* region_or_mapping);
-}
-
-inline void VmAddressRegionOrMapping::fbl_recycle() {
-  rust_vm_address_region_or_mapping_recycle(this);
-}
-
-inline vaddr_t VmAddressRegionOrMapping::base() const {
-  return rust_vm_address_region_or_mapping_base(this);
-}
-inline size_t VmAddressRegionOrMapping::size() const {
-  return rust_vm_address_region_or_mapping_size(this);
-}
 
 // A representation of a contiguous range of virtual address space
 class VmAddressRegion final : public fbl::RefCounted<VmAddressRegion>,
@@ -123,6 +74,11 @@ class VmAddressRegion final : public fbl::RefCounted<VmAddressRegion>,
   friend class fbl::Recyclable<VmAddressRegion>;
   void fbl_recycle();
 };
+
+// Rust and C++ use the same pointer for a VmAddressRegion and for its fbl::RefCounted base, which
+// needs that base at offset 0. Standard layout makes the base pointer-interconvertible with the
+// object.
+static_assert(ktl::is_standard_layout_v<VmAddressRegion>);
 
 extern "C" {
 void rust_vm_address_region_recycle(VmAddressRegion* vmar);
