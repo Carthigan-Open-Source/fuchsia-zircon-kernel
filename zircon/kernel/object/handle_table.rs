@@ -25,6 +25,7 @@ use fbl::{
 use kalloc::AllocError;
 use ksync::{BrwLockPi, guarded, kcell_init};
 use pin_init::{PinInit, pin_data, pin_init, pinned_drop, stack_pin_init};
+use return_abi::InRegs;
 use zx_status::Status;
 use zx_types::{
     ZX_HANDLE_INVALID, ZX_KOID_INVALID, ZX_POL_BAD_HANDLE, zx_handle_t, zx_koid_t, zx_rights_t,
@@ -491,7 +492,7 @@ impl HandleTable {
     ///
     /// - `ZX_ERR_BAD_HANDLE` if `handle_value` is not valid.
     /// - `ZX_ERR_WRONG_TYPE` if the dispatcher's type does not match `T::TYPE`.
-    #[inline]
+    #[inline(always)]
     pub fn get_dispatcher<T>(
         &self,
         caller: &ProcessDispatcher,
@@ -509,7 +510,7 @@ impl HandleTable {
     ///
     /// - `ZX_ERR_BAD_HANDLE` if `handle_value` is not valid.
     /// - `ZX_ERR_WRONG_TYPE` if the dispatcher's type does not match `T::TYPE`.
-    #[inline]
+    #[inline(always)]
     pub fn get_dispatcher_and_rights<T>(
         &self,
         caller: &ProcessDispatcher,
@@ -529,7 +530,7 @@ impl HandleTable {
     /// - `ZX_ERR_BAD_HANDLE` if `handle_value` is not valid.
     /// - `ZX_ERR_WRONG_TYPE` if the dispatcher's type does not match `T::TYPE`.
     /// - `ZX_ERR_ACCESS_DENIED` if `handle_value` lacks the requested `rights`.
-    #[inline]
+    #[inline(always)]
     pub fn get_dispatcher_with_rights_and_actual<T>(
         &self,
         caller: &ProcessDispatcher,
@@ -554,7 +555,7 @@ impl HandleTable {
     /// - `ZX_ERR_BAD_HANDLE` if `handle_value` is not valid.
     /// - `ZX_ERR_WRONG_TYPE` if the dispatcher's type does not match `T::TYPE`.
     /// - `ZX_ERR_ACCESS_DENIED` if `handle_value` lacks the requested `rights`.
-    #[inline]
+    #[inline(always)]
     pub fn get_dispatcher_with_rights<T>(
         &self,
         caller: &ProcessDispatcher,
@@ -580,7 +581,7 @@ impl HandleTable {
     /// - `ZX_ERR_WRONG_TYPE` if the dispatcher's type does not match `T::TYPE` (skipped when
     ///   `T` is the generic `Dispatcher`).
     /// - `ZX_ERR_ACCESS_DENIED` if `handle_value` lacks the requested `rights`.
-    #[inline]
+    #[inline(always)]
     pub fn get_dispatcher_with_rights_no_policy_check<T>(
         &self,
         handle_value: HandleValue,
@@ -626,38 +627,85 @@ impl HandleTable {
     /// The type and rights checks are performed on the borrowed dispatcher while the lock is
     /// held, and the `RefPtr` is only cloned once both succeed, so error paths never touch the
     /// dispatcher's reference count.
+    // `#[inline(always)]` (here and on the forwarding wrappers above) ensures callers unpack
+    // `InRegs` directly instead of calling an outlined `sret` trampoline.
+    #[inline(always)]
     pub fn get_dispatcher_and_rights_opt<T: DispatcherOps + HasRefCount + Recyclable>(
         &self,
         caller: Option<&ProcessDispatcher>,
         handle_value: zx_handle_t,
         desired_rights: Option<zx_rights_t>,
     ) -> Result<(RefPtr<T>, zx_rights_t), Status> {
-        let (generic_disp, rights) = {
-            // Scope utilized to reduce lock duration.
-            ksync::lock!(let guard = self.read_lock());
-            let handle_ref = self
-                .get_handle_locked_internal(caller, handle_value, guard.token())
-                .ok_or(Status::BAD_HANDLE)?;
-
-            // Wrong type takes precedence over access denied.
-            if !handle_ref.dispatcher_ref().is::<T>() {
-                return Err(Status::WRONG_TYPE);
-            }
-
-            if !desired_rights.is_none_or(|r| handle_ref.has_rights(r)) {
-                return Err(Status::ACCESS_DENIED);
-            }
-
-            (handle_ref.dispatcher(), handle_ref.rights())
-        };
-
-        // SAFETY: By `DispatcherOps`'s safety contract and the `is::<T>()` check above on this same
-        // dispatcher (`generic_disp` was cloned from `handle_ref` under the lock), `T` is a
-        // zero-sized `#[repr(C)]` facade layout-compatible with `Dispatcher` that describes this
-        // dispatcher (`Dispatcher` itself when `T::TYPE` is `None`, or a facade matching its object
-        // type).
+        // `ZX_OBJ_TYPE_NONE` is the untyped helper's "any type" sentinel, so it must only stand
+        // for `T::TYPE == None`.
+        const { assert!(!matches!(T::TYPE, Some(zx_types::ZX_OBJ_TYPE_NONE))) };
+        let (generic_disp, rights) = self
+            .get_dispatcher_and_rights_untyped(
+                caller,
+                handle_value,
+                desired_rights.unwrap_or(zx_types::ZX_RIGHT_NONE),
+                T::TYPE.unwrap_or(zx_types::ZX_OBJ_TYPE_NONE),
+            )
+            .into_inner()?;
+        // SAFETY: By `get_dispatcher_and_rights_untyped`'s `# Safety-usable invariant`, `Ok`
+        // yields a valid `RefPtr<Dispatcher>` whose `get_type()` matches `T::TYPE` whenever
+        // `T::TYPE` is `Some` (since the `const` assertion above guarantees `T::TYPE` is never
+        // `Some(ZX_OBJ_TYPE_NONE)`), so `generic_disp.is::<T>()` holds. By `DispatcherOps`'s
+        // sealed safety contract, `T` is a zero-sized `#[repr(C)]` facade layout-compatible with
+        // `Dispatcher` (with alignment <= `align_of::<Dispatcher>()`) fronting this concrete
+        // dispatcher, sharing the same `HasRefCount::ref_count` and `Recyclable::recycle`, and
+        // preserving `Send + Sync` thread-safety. `RefPtr<Dispatcher>` retains full-allocation
+        // provenance through `InRegs`.
         let typed_disp = unsafe { generic_disp.cast::<T>() };
         Ok((typed_disp, rights))
+    }
+
+    /// Non-generic body of [`Self::get_dispatcher_and_rights_opt`], shared by every `T`.
+    ///
+    /// Returns `WRONG_TYPE` unless `obj_type` is `ZX_OBJ_TYPE_NONE` (any type) or matches the
+    /// dispatcher's object type, and `ACCESS_DENIED` unless the handle has all of
+    /// `desired_rights` (trivially true for `ZX_RIGHT_NONE`). Plain integers rather than `Option`s
+    /// keep every argument in a register.
+    ///
+    /// # Safety-usable invariant
+    ///
+    /// Whenever the returned `InRegs` decodes to `Ok((disp, _))`, `disp` is a valid
+    /// `RefPtr<Dispatcher>` and, if `obj_type != zx_types::ZX_OBJ_TYPE_NONE`,
+    /// `disp.get_type() == obj_type`.
+    // Keep out-of-line so ThinLTO does not inline `ksync::lock!` into callers.
+    #[inline(never)]
+    fn get_dispatcher_and_rights_untyped(
+        &self,
+        caller: Option<&ProcessDispatcher>,
+        handle_value: zx_handle_t,
+        desired_rights: zx_rights_t,
+        obj_type: zx_types::zx_obj_type_t,
+    ) -> InRegs<Result<(RefPtr<Dispatcher>, zx_rights_t), Status>> {
+        // Hold `guard` outside `'locked` so every path merges before the single unlock epilogue.
+        ksync::lock!(let guard = self.read_lock());
+        'locked: {
+            let Some(handle_ref) =
+                self.get_handle_locked_internal(caller, handle_value, guard.token())
+            else {
+                core::hint::cold_path();
+                break 'locked Err(Status::BAD_HANDLE).into();
+            };
+
+            let disp_ref = handle_ref.dispatcher_ref();
+            // Wrong type takes precedence over access denied.
+            if obj_type != zx_types::ZX_OBJ_TYPE_NONE && disp_ref.get_type() != obj_type {
+                core::hint::cold_path();
+                break 'locked Err(Status::WRONG_TYPE).into();
+            }
+
+            let rights = handle_ref.rights();
+            if (rights & desired_rights) != desired_rights {
+                core::hint::cold_path();
+                break 'locked Err(Status::ACCESS_DENIED).into();
+            }
+
+            Ok((handle_ref.dispatcher(), rights)).into()
+        }
     }
 
     /// Calls the provided `func(handle, rights, dispatcher)` on every handle owned by the handle
@@ -922,15 +970,14 @@ pub unsafe extern "C" fn rust_handle_table_for_each_handle(
 #[cfg(ktest)]
 #[unittest::suite(name = "handle_table_rust")]
 mod tests {
-    use super::{Handle, HandleTable, map_value_to_handle};
+    use super::{Dispatcher, Handle, HandleTable, map_value_to_handle};
     use crate::object::{
         EventDispatcher, EventPairDispatcher, KernelHandle, ProcessDispatcher,
         get_root_job_dispatcher,
     };
-    use fbl::RefPtr;
-    use unittest::{expect_eq, expect_ok, expect_true};
+    use unittest::{expect_eq, expect_err, expect_ok, expect_true, unwrap_ok};
     use zx_status::Status;
-    use zx_types::{ZX_HANDLE_INVALID, zx_rights_t};
+    use zx_types::{ZX_HANDLE_INVALID, ZX_RIGHT_NONE};
 
     /// Tests handle table creation and count.
     #[test]
@@ -1070,27 +1117,76 @@ mod tests {
         table.add_handle(ho);
 
         // Correct retrieval with exact rights:
-        let res: Result<(RefPtr<EventPairDispatcher>, zx_rights_t), Status> =
-            table.get_dispatcher_and_rights_opt(None, val, Some(rights));
-        expect_true!(res.is_ok());
-        let (disp, retrieved_rights) = res.unwrap();
+        let (disp, retrieved_rights) = unwrap_ok!(
+            table.get_dispatcher_and_rights_opt::<EventPairDispatcher>(None, val, Some(rights))
+        );
         expect_eq!(retrieved_rights, rights);
         expect_eq!(disp.get_related_koid(), ep1.dispatcher().get_koid());
 
+        // Retrieval with `desired_rights = None` (`ZX_RIGHT_NONE` sentinel) succeeds:
+        let (disp_no_rights_req, retrieved_rights) =
+            unwrap_ok!(table.get_dispatcher_and_rights_opt::<EventPairDispatcher>(None, val, None));
+        expect_eq!(retrieved_rights, rights);
+        expect_eq!(disp_no_rights_req.get_related_koid(), ep1.dispatcher().get_koid());
+
+        // Retrieval with generic `Dispatcher` (`ZX_OBJ_TYPE_NONE` sentinel) succeeds:
+        let (generic_disp, retrieved_rights) =
+            unwrap_ok!(table.get_dispatcher_and_rights_opt::<Dispatcher>(None, val, Some(rights)));
+        expect_eq!(retrieved_rights, rights);
+        expect_eq!(generic_disp.get_koid(), disp.get_koid());
+
+        // Handle with `ZX_RIGHT_NONE` succeeds when `desired_rights = None` and fails otherwise:
+        let ho_zero_rights = Handle::make_from_kernel_handle(ep1.cast(), ZX_RIGHT_NONE).unwrap();
+        let val_zero_rights = table.map_handle_to_value_owner(&ho_zero_rights);
+        table.add_handle(ho_zero_rights);
+        let (_, retrieved_zero_rights) = unwrap_ok!(
+            table.get_dispatcher_and_rights_opt::<EventPairDispatcher>(None, val_zero_rights, None)
+        );
+        expect_eq!(retrieved_zero_rights, ZX_RIGHT_NONE);
+        expect_err!(
+            table.get_dispatcher_and_rights_opt::<EventPairDispatcher>(
+                None,
+                val_zero_rights,
+                Some(rights),
+            ),
+            Status::ACCESS_DENIED
+        );
+
+        // BAD_HANDLE for an invalid handle value:
+        expect_err!(
+            table.get_dispatcher_and_rights_opt::<EventPairDispatcher>(
+                None,
+                ZX_HANDLE_INVALID,
+                None,
+            ),
+            Status::BAD_HANDLE
+        );
+
         // WRONG_TYPE when querying a different type (e.g., EventDispatcher instead of
         // EventPairDispatcher):
-        let res_wrong_type: Result<(RefPtr<EventDispatcher>, zx_rights_t), Status> =
-            table.get_dispatcher_and_rights_opt(None, val, None);
-        expect_true!(res_wrong_type.err() == Some(Status::WRONG_TYPE));
+        expect_err!(
+            table.get_dispatcher_and_rights_opt::<EventDispatcher>(None, val, None),
+            Status::WRONG_TYPE
+        );
+
+        // WRONG_TYPE takes precedence over ACCESS_DENIED when both type and rights fail:
+        let excess_rights = rights | zx_types::ZX_RIGHT_EXECUTE;
+        expect_err!(
+            table.get_dispatcher_and_rights_opt::<EventDispatcher>(None, val, Some(excess_rights)),
+            Status::WRONG_TYPE
+        );
 
         // ACCESS_DENIED when querying with missing rights:
-        let excess_rights = rights | zx_types::ZX_RIGHT_EXECUTE;
-        let res_access_denied: Result<(RefPtr<EventPairDispatcher>, zx_rights_t), Status> =
-            table.get_dispatcher_and_rights_opt(None, val, Some(excess_rights));
-        expect_true!(res_access_denied.err() == Some(Status::ACCESS_DENIED));
+        expect_err!(
+            table.get_dispatcher_and_rights_opt::<EventPairDispatcher>(
+                None,
+                val,
+                Some(excess_rights),
+            ),
+            Status::ACCESS_DENIED
+        );
 
         // Cleanup
         table.clean();
-        drop(ep1);
     }
 }
