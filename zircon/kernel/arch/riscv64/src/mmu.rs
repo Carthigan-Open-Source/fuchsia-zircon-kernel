@@ -108,12 +108,12 @@ const fn is_valid_vaddr(base: usize, size: usize, vaddr: usize) -> bool {
 }
 
 /// Last byte of the `count`-page run starting at `vaddr`, or `None` if the run
-/// wraps around the top of the address space.  `count` must be non-zero.
+/// wraps around the top of the address space or is empty.
 #[inline(always)]
 const fn page_run_end(vaddr: usize, count: usize) -> Option<usize> {
     match count.checked_mul(page::SIZE) {
-        Some(len) => vaddr.checked_add(len - 1),
-        None => None,
+        Some(len) if len > 0 => vaddr.checked_add(len - 1),
+        _ => None,
     }
 }
 
@@ -362,15 +362,22 @@ const fn is_user_base_size_valid(base: usize, size: usize) -> bool {
 /// or an optimized unrolled 64-byte scalar store loop.
 ///
 /// # Safety
-/// `ptr` must point to a valid, page-aligned block of at least `page::SIZE` writable bytes.
+/// - `ptr` must be non-null and page-aligned, and valid for writes of `page::SIZE` bytes with
+///   write provenance.
+/// - No other reference to the page may be live, and the page must not overlap this call's
+///   stack frame.
+/// - The page must be in memory that Zicboz `cbo.zero` may target (cacheable RAM, not MMIO).
 pub unsafe fn arch_zero_page(ptr: *mut core::ffi::c_void) {
-    let ptr = ptr as *mut u8;
-    let end_address = (ptr as usize) + page::SIZE;
+    const _: () = assert!(page::SIZE.is_multiple_of(64));
+    let base = ptr.expose_provenance();
 
     if super::feature::has_zicboz() {
         let cboz_size = super::feature::cboz_size() as usize;
-        let mut curr = ptr as usize;
-        while curr < end_address {
+        // The loop below needs a power of two that divides the page.
+        assert!(cboz_size.is_power_of_two() && cboz_size <= page::SIZE);
+        let mut offset = 0;
+        while offset < page::SIZE {
+            let curr = base.wrapping_add(offset);
             // SAFETY: `cbo.zero` zeroes the cache block holding `curr`, and the loop keeps
             // `curr` inside the page `ptr` points at. Zicboz support was checked above.
             unsafe {
@@ -380,11 +387,12 @@ pub unsafe fn arch_zero_page(ptr: *mut core::ffi::c_void) {
                     options(nostack, preserves_flags),
                 );
             }
-            curr += cboz_size;
+            offset += cboz_size;
         }
     } else {
-        let mut curr = ptr as usize;
-        while curr < end_address {
+        let mut offset = 0;
+        while offset < page::SIZE {
+            let curr = base.wrapping_add(offset);
             // SAFETY: the stores cover 64 bytes from `curr`, which the loop keeps inside the
             // page `ptr` points at.
             unsafe {
@@ -401,7 +409,7 @@ pub unsafe fn arch_zero_page(ptr: *mut core::ffi::c_void) {
                     options(nostack, preserves_flags),
                 );
             }
-            curr += 64;
+            offset += 64;
         }
     }
 }
@@ -549,24 +557,23 @@ fn sfence_vma(args: &SfenceVmaArgs) {
     debug_assert!(super::arch::arch_ints_disabled());
     if args.has_range {
         let base = args.range_base;
-        let end = base + args.range_size;
+        // Count pages instead of comparing against an end address, which would be 2^64
+        // for a run that ends at the top page.
+        let pages = args.range_size / page::SIZE;
         if args.has_asid {
             let asid = args.asid;
-            let mut va = base;
-            while va < end {
+            for i in 0..pages {
+                let va = base.wrapping_add(i * page::SIZE);
                 riscv64_tlb_flush_address_one_asid(va, asid);
                 // If a unified ASID was provided, then this is a restricted aspace, so
                 // flush the same address in the unified ASID as well.
                 if args.has_unified_asid {
                     riscv64_tlb_flush_address_one_asid(va, args.unified_asid);
                 }
-                va += page::SIZE;
             }
         } else {
-            let mut va = base;
-            while va < end {
-                riscv64_tlb_flush_address_all_asids(va);
-                va += page::SIZE;
+            for i in 0..pages {
+                riscv64_tlb_flush_address_all_asids(base.wrapping_add(i * page::SIZE));
             }
         }
     } else {
@@ -652,7 +659,7 @@ impl ConsistencyManagerTracker {
             // See if this entry completes the previous run or is the start of the previous
             // run.  The latter catches a fairly common case of multiple flushes of the same
             // page in a row.
-            if last_run.va + last_run.count * page::SIZE == va {
+            if va >= last_run.va && va - last_run.va == last_run.count * page::SIZE {
                 last_run.count += 1;
                 return false;
             }
@@ -1181,32 +1188,16 @@ struct MappingCursor<'a> {
     paddr_idx: usize,
     paddr_consumed: usize,
     page_size: usize,
+    /// Address of the next chunk to map. Wraps to 0 after the last chunk of a range that ends
+    /// at 2^64, so only meaningful while `size` is non-zero.
     vaddr: usize,
-    vaddr_rel_offset: usize,
     size: usize,
 }
 
 impl<'a> MappingCursor<'a> {
     pub fn new(paddrs: &'a [PAddr], page_size: usize, vaddr: usize) -> Self {
         let size = page_size * paddrs.len();
-        Self {
-            paddrs,
-            paddr_idx: 0,
-            paddr_consumed: 0,
-            page_size,
-            vaddr,
-            vaddr_rel_offset: 0,
-            size,
-        }
-    }
-
-    pub fn set_vaddr_relative_offset(&mut self, offset: usize, max: usize) -> bool {
-        let rel = self.vaddr - offset;
-        if rel > max - self.size || self.size > max {
-            return false;
-        }
-        self.vaddr_rel_offset = offset;
-        true
+        Self { paddrs, paddr_idx: 0, paddr_consumed: 0, page_size, vaddr, size }
     }
 
     pub fn consume(&mut self, ps: usize) {
@@ -1217,7 +1208,7 @@ impl<'a> MappingCursor<'a> {
             self.paddr_idx += 1;
             self.paddr_consumed = 0;
         }
-        self.vaddr += ps;
+        self.vaddr = self.vaddr.wrapping_add(ps);
         self.size -= ps;
     }
 
@@ -1232,10 +1223,6 @@ impl<'a> MappingCursor<'a> {
 
     pub fn vaddr(&self) -> usize {
         self.vaddr
-    }
-
-    pub fn vaddr_rel(&self) -> usize {
-        self.vaddr - self.vaddr_rel_offset
     }
 
     pub fn size(&self) -> usize {
@@ -1419,8 +1406,8 @@ unsafe fn unmap_page_table(
             cm.as_mut().flush_entry(vaddr, Flush::Terminal);
         }
 
-        vaddr += chunk_size;
-        vaddr_rel += chunk_size;
+        vaddr = vaddr.wrapping_add(chunk_size);
+        vaddr_rel = vaddr_rel.wrapping_add(chunk_size);
         size -= chunk_size;
         unmap_size += chunk_size;
     }
@@ -1499,8 +1486,8 @@ unsafe fn protect_page_table(
             }
         }
 
-        vaddr += chunk_size;
-        vaddr_rel += chunk_size;
+        vaddr = vaddr.wrapping_add(chunk_size);
+        vaddr_rel = vaddr_rel.wrapping_add(chunk_size);
         size -= chunk_size;
     }
 
@@ -1582,8 +1569,8 @@ unsafe fn harvest_accessed_page_table(
             }
         }
 
-        vaddr += chunk_size;
-        vaddr_rel += chunk_size;
+        vaddr = vaddr.wrapping_add(chunk_size);
+        vaddr_rel = vaddr_rel.wrapping_add(chunk_size);
         size -= chunk_size;
     }
 }
@@ -1642,8 +1629,8 @@ unsafe fn mark_accessed_page_table(
             }
         }
 
-        vaddr += chunk_size;
-        vaddr_rel += chunk_size;
+        vaddr = vaddr.wrapping_add(chunk_size);
+        vaddr_rel = vaddr_rel.wrapping_add(chunk_size);
         size -= chunk_size;
     }
 }
@@ -1671,7 +1658,7 @@ unsafe fn map_page_table(
 
         // If we're at an unaligned address, and not trying to map a block larger than 1GB,
         // recurse one more level of the page table tree.
-        let level_valigned = (cursor.vaddr_rel() & (block_size - 1)) == 0;
+        let level_valigned = (cursor.vaddr() & (block_size - 1)) == 0;
         let level_paligned = (cursor.paddr() & (block_size as u64 - 1)) == 0;
         if !level_valigned || !level_paligned || cursor.page_remaining() < block_size || level > 2 {
             let page_table_paddr: u64;
@@ -1833,6 +1820,7 @@ unsafe fn map_pages(
     let ro = (mmu_flags & (ARCH_MMU_FLAG_PERM_RWX_MASK as u32)) == (ARCH_MMU_FLAG_PERM_READ as u32);
     stack_pin_init!(let cm = ConsistencyManager::new(aspace));
     let mut cursor = MappingCursor::new(paddrs, page_size, vaddr);
+    let total_size = cursor.size();
     // SAFETY: the table passed here is page-aligned with NUM_PAGE_TABLE_ENTRIES
     // entries -- either the root table the aspace owns or the child reached via
     // `paddr_to_physmap` from the non-leaf PTE just read -- which is what the
@@ -1854,8 +1842,9 @@ unsafe fn map_pages(
     mb();
 
     if let Err(err) = result {
-        if cursor.vaddr() > vaddr {
-            let rollback_size = cursor.vaddr() - vaddr;
+        core::hint::cold_path();
+        let rollback_size = total_size - cursor.size();
+        if rollback_size > 0 {
             // SAFETY: the table passed here is page-aligned with NUM_PAGE_TABLE_ENTRIES
             // entries -- either the root table the aspace owns or the child reached via
             // `paddr_to_physmap` from the non-leaf PTE just read -- which is what the
@@ -2001,7 +1990,7 @@ unsafe fn init_shared_aspace_page_tables(aspace: &LockedAspace<'_, '_>) -> Resul
     let top_table = aspace.top_table();
     let top_level = NUM_PAGE_TABLE_LEVELS - 1;
     let start = vaddr_to_index(aspace.base(), top_level);
-    let end = vaddr_to_index(aspace.base() + aspace.size() - 1, top_level);
+    let end = vaddr_to_index(aspace.base() + (aspace.size() - 1), top_level);
     for i in start..=end {
         let pt_paddr = aspace.alloc_page_table()?;
         let pt_virt = paddr_to_physmap(pt_paddr);
@@ -2035,7 +2024,7 @@ unsafe fn destroy_shared_aspace_page_tables(
 ) {
     let top_level = NUM_PAGE_TABLE_LEVELS - 1;
     let start = vaddr_to_index(base, top_level);
-    let end = vaddr_to_index(base + size - 1, top_level);
+    let end = vaddr_to_index(base + (size - 1), top_level);
     for i in start..=end {
         // SAFETY: `i` is a page-table index below NUM_PAGE_TABLE_ENTRIES, so the
         // read stays inside the 512-entry table `top_table` points at.
@@ -2898,8 +2887,8 @@ impl Riscv64ArchVmAspace {
     }
 
     /// Whether the `count`-page run starting at `vaddr` lies entirely inside the
-    /// aspace.  A run that wraps the address space is not valid.  `count` must
-    /// be non-zero.
+    /// aspace.  An empty run, or one that wraps the address space, is not
+    /// valid.
     fn is_valid_range(&self, vaddr: usize, count: usize) -> bool {
         match page_run_end(vaddr, count) {
             Some(end) => self.is_valid_vaddr(vaddr) && self.is_valid_vaddr(end),
@@ -3019,9 +3008,9 @@ impl Riscv64ArchVmAspace {
 
         let top_level = NUM_PAGE_TABLE_LEVELS - 1;
         let restricted_start = vaddr_to_index(restricted.base, top_level);
-        let restricted_end = vaddr_to_index(restricted.base + restricted.size - 1, top_level);
+        let restricted_end = vaddr_to_index(restricted.base + (restricted.size - 1), top_level);
         let shared_start = vaddr_to_index(shared.base, top_level);
-        let shared_end = vaddr_to_index(shared.base + shared.size - 1, top_level);
+        let shared_end = vaddr_to_index(shared.base + (shared.size - 1), top_level);
         debug_assert!(restricted_end < shared_start);
         // These error paths are only reachable on programmer error (guarded by `debug_assert!`s),
         // so the root table and ASID that `init_aspace()` just took are deliberately not unwound.
@@ -3288,8 +3277,9 @@ impl Riscv64ArchVmAspace {
     ///
     /// # Safety
     ///
-    /// `self` must be an initialized, non-unified `Riscv64ArchVmAspace`, and mapped pages in the
-    /// range must be valid PMM-managed pages eligible for `PageQueues::mark_accessed`.
+    /// `self` must be an initialized, non-unified `Riscv64ArchVmAspace`, and every mapped RAM
+    /// `VmPage` in the range must be eligible for `PageQueues::mark_accessed` (non-PMM physical
+    /// mappings are ignored).
     pub unsafe fn harvest_accessed(
         &self,
         vaddr: usize,
@@ -3356,7 +3346,7 @@ impl Riscv64ArchVmAspace {
         // the gap the caller found is always acceptable. The caller
         // (`VmAddressRegion::alloc_spot_locked_region`) treats anything outside the gap as an
         // allocation failure and panics, so this must return a usable address.
-        (base + page::SIZE - 1) & !PAGE_MASK
+        page::round_up(base)
     }
 
     /// Switches the active user address space hardware context on the current hart.
@@ -3556,8 +3546,17 @@ const _: () = assert!(core::mem::size_of::<SfenceVmaArgs>() == 32);
 #[unittest::suite(name = "riscv64_mmu")]
 mod tests {
     use super::super::{USER_ASPACE_BASE, USER_ASPACE_SIZE};
+    use crate::vm::scanner::AutoVmScannerDisable;
+    use crate::vm::vm_aspace::VmAspace;
+    use crate::vm::vm_object::VmObjectInterface;
+    use crate::vm::vm_object_paged::VmObjectPaged;
+    use crate::vm::{pmm, vm_address_region as vmar};
+    use core::cell::Cell;
+    use core::mem::DropGuard;
+    use fbl::NameArray;
     use unittest::{
-        assert_eq, assert_false, assert_ne, assert_ok, assert_true, expect_eq, expect_ok, unwrap_ok,
+        assert_eq, assert_err, assert_false, assert_ne, assert_ok, assert_true, expect_eq,
+        expect_err, expect_ok, unwrap_ok, unwrap_some,
     };
 
     /// Test virtual address to page table index calculation across levels.
@@ -3630,6 +3629,9 @@ mod tests {
         assert_true!(page_run_end(usize::MAX - page::SIZE + 1, 1) == Some(usize::MAX));
         // The run wraps the top of the address space.
         assert_true!(page_run_end(usize::MAX - page::SIZE + 1, 2).is_none());
+        // Empty run.
+        assert_true!(page_run_end(0, 0).is_none());
+        assert_true!(page_run_end(0x1000, 0).is_none());
         // The page count alone overflows.
         assert_true!(page_run_end(0, usize::MAX).is_none());
         assert_true!(page_run_end(0, (usize::MAX >> page::SHIFT) + 1).is_none());
@@ -3683,6 +3685,29 @@ mod tests {
         assert_eq!(cm.num_pending_tlb_runs, 0);
         assert_false!(cm.full_flush);
 
+        // Flush the top page of the address space twice.  Checking whether the second flush
+        // continues the run must not add the run length to the run start, which is 2^64 here.
+        let top_page = usize::MAX - page::SIZE + 1;
+        let flush_needed = cm.flush_entry(top_page, Flush::Terminal, true);
+        assert_false!(flush_needed);
+        assert_eq!(cm.num_pending_tlb_runs, 1);
+        assert_eq!(cm.pending_tlbs[0].va, top_page);
+        assert_eq!(cm.pending_tlbs[0].count, 1);
+        let flush_needed = cm.flush_entry(top_page, Flush::Terminal, true);
+        assert_false!(flush_needed);
+        assert_eq!(cm.num_pending_tlb_runs, 1);
+        assert_eq!(cm.pending_tlbs[0].count, 1);
+        // Address 0 follows the top page only by wrapping, so it starts a second run.
+        let flush_needed = cm.flush_entry(0, Flush::Terminal, true);
+        assert_false!(flush_needed);
+        assert_eq!(cm.num_pending_tlb_runs, 2);
+        assert_eq!(cm.pending_tlbs[1].va, 0);
+        assert_eq!(cm.pending_tlbs[0].count, 1);
+
+        cm.reset();
+        assert_eq!(cm.num_pending_tlb_runs, 0);
+        assert_false!(cm.full_flush);
+
         // Fill up to max runs (8 runs)
         for i in 0..MAX_PENDING_TLB_RUNS {
             let va = (i * 2 + 1) * page::SIZE; // Non-contiguous pages
@@ -3696,6 +3721,20 @@ mod tests {
         let flush_needed = cm.flush_entry(0x50000, Flush::Terminal, false);
         assert_false!(flush_needed);
         assert_true!(cm.full_flush);
+    }
+
+    /// Test that consuming the last page at the top of the address space does not overflow.
+    #[test]
+    fn test_mapping_cursor_top_page() {
+        let top_page = usize::MAX - page::SIZE + 1;
+        let paddrs = [PAddr(0x1000)];
+        let mut cursor = MappingCursor::new(&paddrs, page::SIZE, top_page);
+        assert_eq!(cursor.size(), page::SIZE);
+        assert_eq!(cursor.vaddr(), top_page);
+        // The cursor's vaddr wraps to 0 here; consuming the top page must not overflow.
+        cursor.consume(page::SIZE);
+        assert_eq!(cursor.size(), 0);
+        assert_eq!(cursor.vaddr(), 0);
     }
 
     /// Test `ExistingEntryAction::Upgrade` read-only flush behavior.
@@ -3912,5 +3951,187 @@ mod tests {
         destroy_aspace.cancel();
         // SAFETY: `aspace` is local and inactive with everything unmapped.
         expect_ok!(unsafe { aspace.destroy() });
+    }
+
+    /// Test the page table walks on the last two pages of the kernel aspace (ends at 2^64).
+    #[test]
+    fn test_kernel_aspace_top_pages() {
+        const RW_FLAGS: u8 = ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE;
+        const RO_FLAGS: u8 = ARCH_MMU_FLAG_PERM_READ;
+        // The kernel aspace ends at 2^64, so this is the address of its second to last page.
+        const VA0: usize = (usize::MAX - page::SIZE + 1) - page::SIZE;
+        const VA1: usize = VA0 + page::SIZE;
+        const _: () = assert!(KERNEL_ASPACE_BASE.wrapping_add(KERNEL_ASPACE_SIZE) == 0);
+
+        // Nothing else maps the top pages, so the test needs them free and fails if not.
+        // Reserve them in the kernel root VMAR for the whole test, so that no other thread's
+        // VMAR allocation can pick them while the test maps them through the arch aspace
+        // only.  The reservation ends at 2^64, which the region list handles without overflow.
+        let root_vmar = unwrap_some!(VmAspace::kernel_aspace().root_vmar());
+        let reserve_offset = root_vmar.size() - 2 * page::SIZE;
+        assert_eq!(root_vmar.base().0.wrapping_add(reserve_offset), VA0);
+        let reservation = unwrap_ok!(
+            root_vmar.create_sub_vmar(
+                reserve_offset,
+                2 * page::SIZE,
+                0,
+                vmar::flag::SPECIFIC,
+                &const { NameArray::from_bytes(b"top pages test") },
+            ),
+            "the top two pages of the kernel aspace are already reserved"
+        );
+        // Set when the pages may still be mapped in the shared kernel table: the reservation,
+        // the pin and the VMO are then kept, so nothing else is placed over them or reuses the
+        // backing pages.
+        let keep_reservation = Cell::new(false);
+        // Declared first so that it runs last (LIFO), after the pages are unmapped.
+        let reservation = DropGuard::new(reservation, |reservation| {
+            if !keep_reservation.get() {
+                // The reservation has no children and is alive, so destroying it succeeds.
+                let res = reservation.destroy();
+                debug_assert!(res.is_ok());
+            }
+        });
+
+        // The reservation keeps other VMARs off the pages; the arch aspace shows whether
+        // something mapped them directly.
+        let arch = VmAspace::kernel_aspace().arch_aspace();
+        assert_err!(arch.query(VA0), Status::NOT_FOUND, "the top page below the last is mapped");
+        assert_err!(arch.query(VA1), Status::NOT_FOUND, "the last page of the aspace is mapped");
+
+        // Back both pages with a committed, pinned VMO, so the kernel mappings alias only
+        // pages that this test owns.
+        let vmo = unwrap_ok!(VmObjectPaged::create(pmm::ALLOC_FLAG_ANY, 0, 2 * page::SIZE as u64));
+        assert_ok!(vmo.commit_range_pinned(0, 2 * page::SIZE as u64, false));
+        // Runs after the pages are unmapped (LIFO).  Leaked with the reservation if they may
+        // still be mapped.
+        let vmo = DropGuard::new(vmo, |vmo| {
+            if keep_reservation.get() {
+                core::mem::forget(vmo);
+            } else {
+                vmo.unpin(0, 2 * page::SIZE as u64);
+            }
+        });
+        let pa0 = unwrap_ok!(vmo.lookup_contiguous(0, page::SIZE as u64));
+        let pa1 = unwrap_ok!(vmo.lookup_contiguous(page::SIZE as u64, page::SIZE as u64));
+
+        // Keep the scanner from touching the pages while they are mapped.
+        let _scanner_disable = AutoVmScannerDisable::new();
+
+        // Map both pages; the last chunk of the walk ends at 2^64.
+        let paddrs = [pa0, pa1];
+        // SAFETY: `arch` is the booted, non-unified kernel aspace with MMU/TLB init complete;
+        // `ExistingEntryAction::Error` is not `Upgrade`; `[VA0, VA0 + 2 * page::SIZE)` does
+        // not overflow, lies in canonical kernel bounds, and is reserved and checked unmapped;
+        // `pa0`/`pa1` are distinct pages of `vmo`, committed and pinned until after the unmap.
+        assert_ok!(unsafe { arch.map(VA0, &paddrs, RW_FLAGS, ExistingEntryAction::Error) });
+        // Armed only after the first successful map: a failed map rolls itself back, and until
+        // then the range is not ours to unmap.  Runs before the reservation is destroyed (LIFO).
+        let unmap_pages = DropGuard::new(arch, |arch| {
+            // SAFETY: `arch` is the booted, non-unified kernel aspace; the reserved range
+            // `[VA0, VA0 + 2 * page::SIZE)` does not overflow, has no live Rust references
+            // or callers expecting it mapped, and `ARCH_UNMAP_OPTION_NONE` does not harvest
+            // or enlarge beyond the 4 KiB test mappings.
+            if unsafe { arch.unmap(VA0, 2, ARCH_UNMAP_OPTION_NONE) }.is_err() {
+                keep_reservation.set(true);
+            }
+        });
+        let check = |va: usize, pa: PAddr, flags: u8| -> bool {
+            match arch.query(va) {
+                Ok((pa_out, flags_out)) => {
+                    pa_out.0 == pa.0 && (flags_out & ARCH_MMU_FLAG_PERM_RWX_MASK) == flags
+                }
+                Err(_) => false,
+            }
+        };
+        assert_true!(check(VA0, pa0, RW_FLAGS));
+        assert_true!(check(VA1, pa1, RW_FLAGS));
+
+        // Failure below the top page: unmap only the top page and map the pair again.  The first
+        // page already exists, so the map fails on it before anything is mapped, and there is
+        // nothing to roll back.
+        // SAFETY: as for the `unmap` guard above, restricted to the `[VA1, VA1 + page::SIZE)`
+        // subrange currently mapped only by this test.
+        assert_ok!(unsafe { arch.unmap(VA1, 1, ARCH_UNMAP_OPTION_NONE) });
+        // SAFETY: as for the first `map`, except `VA0` is already mapped; passing
+        // `ExistingEntryAction::Error` fails before modifying `VA0` and avoids `Upgrade`.
+        let res = unsafe { arch.map(VA0, &paddrs, RW_FLAGS, ExistingEntryAction::Error) };
+        assert_err!(res, Status::ALREADY_EXISTS);
+        assert_true!(check(VA0, pa0, RW_FLAGS));
+        assert_err!(arch.query(VA1), Status::NOT_FOUND);
+        // SAFETY: as for the first `map`, restricted to the unmapped `[VA1, VA1 + page::SIZE)`
+        // subrange.
+        assert_ok!(unsafe { arch.map(VA1, &paddrs[1..], RW_FLAGS, ExistingEntryAction::Error) });
+        assert_true!(check(VA1, pa1, RW_FLAGS));
+
+        // Failure on the top page: unmap only the first page and map the pair again.  The first
+        // page maps, then the top page fails, and map_pages rolls the first page back: the
+        // rollback covers the pages mapped before the failing one, here exactly one page below
+        // the top.
+        // SAFETY: as for the `unmap` guard above, restricted to the `[VA0, VA0 + page::SIZE)`
+        // subrange currently mapped only by this test.
+        assert_ok!(unsafe { arch.unmap(VA0, 1, ARCH_UNMAP_OPTION_NONE) });
+        // SAFETY: as for the first `map`, except `VA1` is already mapped; passing
+        // `ExistingEntryAction::Error` fails on `VA1` and rolls back `VA0` without `Upgrade`.
+        let res = unsafe { arch.map(VA0, &paddrs, RW_FLAGS, ExistingEntryAction::Error) };
+        assert_err!(res, Status::ALREADY_EXISTS);
+        assert_err!(arch.query(VA0), Status::NOT_FOUND);
+        assert_true!(check(VA1, pa1, RW_FLAGS));
+        // SAFETY: as for the first `map`, restricted to the unmapped `[VA0, VA0 + page::SIZE)`
+        // subrange.
+        assert_ok!(unsafe { arch.map(VA0, &paddrs[..1], RW_FLAGS, ExistingEntryAction::Error) });
+        assert_true!(check(VA0, pa0, RW_FLAGS));
+        assert_true!(check(VA1, pa1, RW_FLAGS));
+
+        // SAFETY: `arch` is the booted, non-unified kernel aspace; `[VA0, VA0 + 2 * page::SIZE)`
+        // does not overflow, lies in reserved canonical bounds, `RO_FLAGS` is valid for the
+        // present test mappings, and `ARCH_UNMAP_OPTION_NONE` does not harvest `VmPage`s.
+        assert_ok!(unsafe { arch.protect(VA0, 2, RO_FLAGS, ARCH_UNMAP_OPTION_NONE) });
+        assert_true!(check(VA0, pa0, RO_FLAGS));
+        assert_true!(check(VA1, pa1, RO_FLAGS));
+
+        // Harvesting calls `PageQueues::mark_accessed` on every mapped page with the accessed
+        // bit set, which map sets, and clears that bit and flushes the TLB.  The walk visits
+        // both pages, the last ending at 2^64.
+        // SAFETY: `harvest_accessed` requires three things.  (1) `arch` is initialized: it is
+        // the kernel aspace, set up at boot.  (2) It is not unified: only user aspaces are.
+        // (3) Every mapped RAM `VmPage` in `[VA0, VA0 + 2 pages)` is eligible for
+        // `PageQueues::mark_accessed`: the only pages mapped there are `pa0` and `pa1` (checked
+        // unmapped under the reservation before mapping), which belong to the committed, pinned
+        // `vmo`.  `mark_accessed` needs only (1) and (2).
+        expect_ok!(unsafe { arch.mark_accessed(VA0, 2) });
+        // SAFETY: as above.
+        expect_ok!(unsafe {
+            arch.harvest_accessed(
+                VA0,
+                2,
+                NonTerminalAction::Retain,
+                TerminalAction::UpdateAgeAndHarvest,
+            )
+        });
+        // SAFETY: as above.
+        expect_ok!(unsafe { arch.mark_accessed(VA0, 2) });
+        // SAFETY: as above.
+        expect_ok!(unsafe {
+            arch.harvest_accessed(VA0, 2, NonTerminalAction::Retain, TerminalAction::UpdateAge)
+        });
+        assert_true!(check(VA0, pa0, RO_FLAGS));
+        assert_true!(check(VA1, pa1, RO_FLAGS));
+
+        let _ = DropGuard::dismiss(unmap_pages);
+        // SAFETY: as for the `unmap` guard above (`[VA0, VA0 + 2 * page::SIZE)` is mapped only
+        // by this test).
+        let unmap_res = unsafe { arch.unmap(VA0, 2, ARCH_UNMAP_OPTION_NONE) };
+        expect_ok!(unmap_res);
+        expect_err!(arch.query(VA0), Status::NOT_FOUND);
+        expect_err!(arch.query(VA1), Status::NOT_FOUND);
+        // Destroy the reservation only if the unmap succeeded; otherwise the pages may
+        // still be mapped, so keep it, the pin and the VMO.
+        let reservation = DropGuard::dismiss(reservation);
+        if unmap_res.is_ok() {
+            expect_ok!(reservation.destroy());
+        } else {
+            keep_reservation.set(true);
+        }
     }
 }
