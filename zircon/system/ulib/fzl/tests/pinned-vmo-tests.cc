@@ -91,6 +91,13 @@ TEST(PinnedVmoTests, FailPinArgsTest) {
   EXPECT_EQ(pinned_vmo.Pin(vmo, bti, ZX_BTI_PERM_READ | ZX_BTI_PERM_WRITE), ZX_ERR_INVALID_ARGS);
 }
 
+TEST_F(PinnedVmoTester, FailPinEmptyVmoTest) {
+  CheckUnpinned();
+  ASSERT_OK(zx::vmo::create(0, 0, &vmo_));
+  EXPECT_EQ(pinned_vmo_.Pin(vmo_, bti_, ZX_BTI_PERM_READ | ZX_BTI_PERM_WRITE), ZX_ERR_INVALID_ARGS);
+  CheckUnpinned();
+}
+
 TEST_F(PinnedVmoTester, PinRangeTest) {
   CheckUnpinned();
   Init();

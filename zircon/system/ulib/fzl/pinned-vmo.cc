@@ -22,6 +22,10 @@ zx_status_t PinnedVmo::Pin(const zx::vmo& vmo, const zx::bti& bti, uint32_t opti
   if (res != ZX_OK) {
     return res;
   }
+  // There is nothing to pin in an empty VMO.
+  if (vmo_size == 0) {
+    return ZX_ERR_INVALID_ARGS;
+  }
   return PinInternal(0, vmo_size, vmo, bti, options);
 }
 
