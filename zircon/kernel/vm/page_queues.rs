@@ -2698,6 +2698,14 @@ impl PageQueues {
         counts
     }
 
+    /// Returns the current length of the `ANONYMOUS_ZERO_FORK` queue without acquiring
+    /// `list_lock`. As with [`Self::queue_counts`], the returned value is an unsynchronized
+    /// snapshot with respect to concurrent queue operations.
+    #[inline]
+    pub fn anonymous_zero_fork_count(&self) -> usize {
+        self.page_queue_counts[PageQueue::ANONYMOUS_ZERO_FORK.0 as usize].load(Ordering::Relaxed)
+    }
+
     /// Retrieves the current number of active and inactive pages across the queues.
     pub fn get_active_inactive_counts(&self) -> ActiveInactiveCounts {
         let mut active_count: usize = 0;
