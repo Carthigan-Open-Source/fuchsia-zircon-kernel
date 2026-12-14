@@ -57,7 +57,6 @@ zx_library("zx") {
       "lib/zx/suspend_token.h",
       "lib/zx/task.h",
       "lib/zx/thread.h",
-      "lib/zx/time.h",
       "lib/zx/timer.h",
       "lib/zx/vcpu.h",
       "lib/zx/vmar.h",
@@ -95,6 +94,7 @@ zx_library("zx") {
   }
 
   if (!is_kernel) {
+    sdk_headers += [ "lib/zx/time.h" ]
     sources += [ "status_string.cc" ]
   }
 }

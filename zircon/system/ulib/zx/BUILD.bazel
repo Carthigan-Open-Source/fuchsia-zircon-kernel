@@ -44,7 +44,10 @@ idk_cc_source_library_zx(
         ],
         "//conditions:default": [],
     }),
-    hdrs = ["include/lib/zx/result.h"] + select({
+    hdrs = [
+        "include/lib/zx/result.h",
+        "include/lib/zx/time.h",
+    ] + select({
         "@platforms//os:fuchsia": [
             # TODO(https://fxbug.dev/456186319): When adding support for building
             # the kernel, only include the following when `!is_kernel`.
@@ -77,7 +80,6 @@ idk_cc_source_library_zx(
             "include/lib/zx/suspend_token.h",
             "include/lib/zx/task.h",
             "include/lib/zx/thread.h",
-            "include/lib/zx/time.h",
             "include/lib/zx/timer.h",
             "include/lib/zx/vcpu.h",
             "include/lib/zx/vmar.h",
