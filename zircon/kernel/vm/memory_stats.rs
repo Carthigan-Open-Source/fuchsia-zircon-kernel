@@ -9,7 +9,7 @@ use crate::stall::StallAggregator;
 use crate::vm::compression::VmCompression;
 use crate::vm::discardable_vmo_tracker::{DiscardablePageCounts, DiscardableVmoTracker};
 use crate::vm::evictor::{Evictor, EvictorStats};
-use crate::vm::page_queues::{Counts, PageQueues, ReclaimCounts};
+use crate::vm::page_queues::{PageQueues, ReclaimCounts};
 use crate::vm::page_state::VmPageState;
 use crate::vm::{heap, page as vm_page, pmm};
 use page::{SHIFT as PAGE_SHIFT, SIZE as PAGE_SIZE};
@@ -319,12 +319,11 @@ pub fn get_memory_stats() -> zx_info_kmem_stats_t {
     }
 
     let reclaim_counts: ReclaimCounts = pmm::page_queues().get_reclaim_queue_counts();
-    let queue_counts: Counts = pmm::page_queues().queue_counts();
 
     stats.vmo_reclaim_total_bytes = reclaim_counts.total as u64 * page_size;
     stats.vmo_reclaim_newest_bytes = reclaim_counts.newest as u64 * page_size;
     stats.vmo_reclaim_oldest_bytes = reclaim_counts.oldest as u64 * page_size;
-    stats.vmo_reclaim_disabled_bytes = queue_counts.high_priority as u64 * page_size;
+    stats.vmo_reclaim_disabled_bytes = reclaim_counts.high_priority as u64 * page_size;
 
     let discardable_counts: DiscardablePageCounts =
         DiscardableVmoTracker::debug_discardable_page_counts();

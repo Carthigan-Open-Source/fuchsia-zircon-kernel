@@ -88,13 +88,15 @@ pub struct Counts {
     pub high_priority: usize,
 }
 
-/// Helper struct to group reclaimable queue length counts returned by
-/// [`PageQueues::get_reclaim_queue_counts`].
+/// Helper struct to group reclaimable and high-priority (reclamation-disabled) queue length counts
+/// returned by [`PageQueues::get_reclaim_queue_counts`].
 #[derive(Default, Debug, Copy, Clone, PartialEq, Eq)]
 pub struct ReclaimCounts {
     pub total: usize,
     pub newest: usize,
     pub oldest: usize,
+    /// Pages in `PageQueue::HIGH_PRIORITY` (reclamation disabled). Not included in `total`.
+    pub high_priority: usize,
 }
 
 /// Helper struct to group active and inactive page counts returned by
@@ -2618,7 +2620,8 @@ impl PageQueues {
         }
     }
 
-    /// Returns just the reclaim queue counts. Called from the zx_object_get_info() syscall.
+    /// Returns the reclaim and high-priority (reclamation-disabled) queue counts under a single
+    /// `list_lock` acquisition. Called from the `zx_object_get_info()` syscall.
     pub fn get_reclaim_queue_counts(&self) -> ReclaimCounts {
         let mut counts = ReclaimCounts::default();
 
@@ -2653,6 +2656,9 @@ impl PageQueues {
             self.page_queue_counts[PageQueue::RECLAIM_ISOLATE.0 as usize].load(Ordering::Relaxed);
         counts.oldest += inactive_count;
         counts.total += inactive_count;
+        // High-priority pages have reclamation disabled and are reported separately from `total`.
+        counts.high_priority =
+            self.page_queue_counts[PageQueue::HIGH_PRIORITY.0 as usize].load(Ordering::Relaxed);
         counts
     }
 
@@ -3307,7 +3313,10 @@ impl PageQueues {
 #[unittest::suite(name = "page_queues_rust")]
 /// PageQueues unit tests.
 mod tests {
-    use super::{ActiveInactiveCounts, Counts, NUM_RECLAIM, PageQueues};
+    use super::{
+        ActiveInactiveCounts, Counts, NUM_ACTIVE_QUEUES, NUM_OLDEST_QUEUES, NUM_RECLAIM,
+        PageQueues, ReclaimCounts,
+    };
     use crate::platform_rs::timer::DurationMono;
     use crate::vm::page::{VmPage, VmPageObjectState, VmPagePtr, VmPageUnion};
     use crate::vm::page_state::VmPageState;
@@ -4274,5 +4283,85 @@ mod tests {
             pq.remove(zero_fork_page_ptr);
         }
         expect_true!(pq.queue_counts() == Counts::default());
+    }
+
+    /// Tests that `get_reclaim_queue_counts` buckets reclaim queues and high-priority pages.
+    #[test]
+    fn page_queues_reclaim_queue_counts() {
+        pin_init::stack_pin_init!(let page_queues = PageQueues::init());
+        expect_true!(page_queues.get_reclaim_queue_counts() == ReclaimCounts::default());
+
+        let mut oldest_page = VmPage::default();
+        let oldest_page_pointer = initialize_test_page(&mut oldest_page);
+        let mut middle_page = VmPage::default();
+        let middle_page_pointer = initialize_test_page(&mut middle_page);
+        let mut newest_page = VmPage::default();
+        let newest_page_pointer = initialize_test_page(&mut newest_page);
+        let mut isolate_page = VmPage::default();
+        let isolate_page_pointer = initialize_test_page(&mut isolate_page);
+        let mut high_priority_page = VmPage::default();
+        let high_priority_page_pointer = initialize_test_page(&mut high_priority_page);
+
+        let pager_vmo = unwrap_ok!(make_uncommitted_pager_vmo(5, false, false));
+        let cow_pages = unwrap_some!(pager_vmo.debug_get_cow_pages());
+
+        // Insert `oldest_page` and rotate it to the oldest reclaim bucket, inserting
+        // `middle_page` along the way so it lands in a non-active, non-oldest middle queue.
+        // SAFETY: `oldest_page_pointer` is in `OBJECT` state, not yet in a queue, and `cow_pages`
+        // is live.
+        unsafe { page_queues.set_reclaim(oldest_page_pointer, &cow_pages, 0) };
+        expect_true!(
+            page_queues.get_reclaim_queue_counts()
+                == ReclaimCounts { total: 1, newest: 1, oldest: 0, high_priority: 0 }
+        );
+
+        let rotations_before_middle = NUM_RECLAIM - NUM_OLDEST_QUEUES - NUM_ACTIVE_QUEUES;
+        for _ in 0..rotations_before_middle {
+            page_queues.rotate_reclaim_queues();
+        }
+        // SAFETY: `middle_page_pointer` is in `OBJECT` state, not yet in a queue, and `cow_pages`
+        // is live.
+        unsafe { page_queues.set_reclaim(middle_page_pointer, &cow_pages, PAGE_SIZE) };
+        for _ in 0..NUM_ACTIVE_QUEUES {
+            page_queues.rotate_reclaim_queues();
+        }
+
+        // Populate the newest reclaim queue, the isolate queue, and the high-priority queue.
+        // SAFETY: All three test pages are in `OBJECT` state, not yet in a queue, and `cow_pages`
+        // is live.
+        unsafe {
+            page_queues.set_reclaim(newest_page_pointer, &cow_pages, 2 * PAGE_SIZE);
+            page_queues.set_reclaim(isolate_page_pointer, &cow_pages, 3 * PAGE_SIZE);
+            page_queues.set_high_priority(high_priority_page_pointer, &cow_pages, 4 * PAGE_SIZE);
+        }
+        // SAFETY: `isolate_page_pointer` is in `OBJECT` state and assigned to `page_queues`.
+        unsafe { page_queues.move_to_reclaim_dont_need(isolate_page_pointer) };
+
+        // `oldest_page` (oldest reclaim) and `isolate_page` (isolate) count toward `oldest`;
+        // `newest_page` counts toward `newest`; `middle_page` counts toward `total` only;
+        // `high_priority_page` is tracked separately in `high_priority` and excluded from `total`.
+        expect_true!(
+            page_queues.get_reclaim_queue_counts()
+                == ReclaimCounts { total: 4, newest: 1, oldest: 2, high_priority: 1 }
+        );
+
+        // Moving `newest_page` to high priority shifts it out of `total`/`newest` and into
+        // `high_priority`.
+        // SAFETY: `newest_page_pointer` is in `OBJECT` state and assigned to `page_queues`.
+        unsafe { page_queues.move_to_high_priority(newest_page_pointer) };
+        expect_true!(
+            page_queues.get_reclaim_queue_counts()
+                == ReclaimCounts { total: 3, newest: 0, oldest: 2, high_priority: 2 }
+        );
+
+        // SAFETY: All five test pages are assigned to `page_queues`.
+        unsafe {
+            page_queues.remove(oldest_page_pointer);
+            page_queues.remove(middle_page_pointer);
+            page_queues.remove(newest_page_pointer);
+            page_queues.remove(isolate_page_pointer);
+            page_queues.remove(high_priority_page_pointer);
+        }
+        expect_true!(page_queues.get_reclaim_queue_counts() == ReclaimCounts::default());
     }
 }
