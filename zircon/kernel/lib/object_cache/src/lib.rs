@@ -32,9 +32,8 @@ use core::ptr::NonNull;
 #[cfg(ktest)]
 use core::sync::atomic::{AtomicI32, Ordering};
 use fbl::{
-    Array, Canary, DefaultObjectTag, DoublyLinkedList, DoublyLinkedListContainable,
-    DoublyLinkedListNode, HasRefCount, ManagedPtr, MutPtr, PtrTraits, Recyclable, RefCounted,
-    RefPtr, TrackingSize, magic,
+    Array, Canary, DoublyLinkedList, DoublyLinkedListContainable, DoublyLinkedListNode,
+    HasRefCount, ManagedPtr, MutPtr, PtrTraits, Recyclable, RefCounted, RefPtr, magic,
 };
 use ksync::{KCell, KMutex};
 use pin_init::{Init, PinInit, pin_data, pin_init, pinned_drop};
@@ -323,49 +322,21 @@ unsafe impl<T> ManagedPtr for UniquePtr<T> {}
 // SAFETY: `UniquePtr<T>` holds exclusive ownership of `T`.
 unsafe impl<T> MutPtr for UniquePtr<T> {}
 
-// Optimization flags that impact the efficiency of the Slab destructor. May
-// be set to `false` to force manually clearing the free list for debugging
-// purposes.
-const ENTRY_ALLOW_CLEAR_UNSAFE: bool = true;
-
-// An entry in the Slab object array. Exists either as a node in the slab free
-// list or as an allocated instance of T.
+/// An entry in the [`Slab`] object array. Exists either as a singly-linked node in the
+/// slab free list or as an allocated instance of `T`.
 #[repr(C)]
 union Entry<T> {
-    list_node: ManuallyDrop<DoublyLinkedListNode<Entry<T>>>,
+    next: Option<NonNull<Entry<T>>>,
     object: ManuallyDrop<MaybeUninit<T>>,
 }
 
-impl<T> DoublyLinkedListContainable<Entry<T>> for Entry<T> {
-    #[inline]
-    fn get_node(&self) -> &DoublyLinkedListNode<Entry<T>> {
-        // SAFETY: `get_node` is only called while the entry is linked in `SlabControl::free_list`,
-        // where `list_node` is the active union field.
-        unsafe { &self.list_node }
-    }
-}
-
 impl<T> Entry<T> {
-    /// Initializes this entry's free-list node in uninitialized slab memory.
+    /// Converts this entry from a free-list slot to an initialized object of `T` using `init`.
+    /// Called outside of internal locks to avoid unnecessary lock dependencies.
     ///
     /// # Safety
     ///
-    /// `entry` must point to valid, aligned, uninitialized storage in the slab entry array.
-    unsafe fn init_list_node(entry: NonNull<Self>) {
-        // SAFETY: `entry` points to valid, uninitialized storage in the slab entry array.
-        unsafe {
-            (&raw mut (*entry.as_ptr()).list_node)
-                .write(ManuallyDrop::new(DoublyLinkedListNode::new()));
-        }
-    }
-
-    /// Converts this entry from a list node to an object, constructing the instance of `T` with
-    /// the given initializer. This should be called after the entry is allocated, outside of
-    /// internal locks to avoid unnecessary lock dependencies.
-    ///
-    /// # Safety
-    ///
-    /// `slot` must point to an entry just popped from `free_list` with an active `list_node`.
+    /// `slot` must point to a valid, aligned, exclusively owned uninitialized slab entry.
     unsafe fn to_object_init<E>(
         slot: NonNull<Self>,
         init: impl Init<T, E>,
@@ -375,11 +346,6 @@ impl<T> Entry<T> {
             "kernel:sched",
             "Entry::ToObject"
         );
-        // SAFETY: `slot` was just popped from `free_list`, so `list_node` is initialized and not
-        // in any container.
-        unsafe {
-            ManuallyDrop::drop(&mut (*slot.as_ptr()).list_node);
-        }
         let object_ptr = slot.cast::<T>();
         // SAFETY: `object_ptr` points to valid, aligned, uninitialized storage for `T`.
         unsafe {
@@ -387,29 +353,74 @@ impl<T> Entry<T> {
         }
         Ok(object_ptr)
     }
+}
 
-    /// Converts this entry to a list node. The object must already be destroyed.
+/// Intrusive singly-linked LIFO free list of slab [`Entry<T>`] slots.
+struct FreeList<T> {
+    // Safety invariant: Either `None` (when `len == 0`) or `Some(head)` pointing to a properly
+    // aligned, exclusively owned `Entry<T>` slot within the owning `Slab` whose active union
+    // field is `next`, heading an acyclic chain of `len` such slots that remain valid for reads
+    // and writes until the owning `Slab` is destroyed.
+    head: Option<NonNull<Entry<T>>>,
+    // Safety invariant: Exact number of `Entry<T>` slots linked from `head` (`len == 0` iff
+    // `head.is_none()`).
+    len: usize,
+}
+
+impl<T> FreeList<T> {
+    #[inline]
+    const fn new() -> Self {
+        Self { head: None, len: 0 }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.head.is_none()
+    }
+
+    /// Pushes `entry` onto the front of this free list.
     ///
     /// # Safety
     ///
-    /// `pointer` must point to a valid slab entry slot whose `T` value has already been dropped.
-    unsafe fn to_list_node(pointer: NonNull<T>) -> NonNull<Self> {
-        let _trace = crate::ktrace::begin_scope_cond!(
-            TRACE_LEVEL >= DETAIL,
-            "kernel:sched",
-            "Entry::ToListNode"
-        );
-        let entry = pointer.cast::<Self>();
-        // SAFETY: `entry` points to valid, unborrowed storage in the slab entry array.
+    /// - `entry` must point to a properly aligned `Entry<T>` slot within the owning [`Slab`]'s
+    ///   entry array that remains valid for reads and writes until the owning slab is destroyed.
+    /// - The caller must transfer exclusive ownership of `entry` to this free list; `entry` must
+    ///   not already be linked in this or any other list, and its `T` value must not be live.
+    #[inline]
+    unsafe fn push_front(&mut self, entry: NonNull<Entry<T>>) {
+        // SAFETY: By `# Safety`, `entry` is properly aligned, valid for writes, exclusively owned
+        // by this free list, and has no live `T`, so initializing `(*entry).next` is valid and
+        // preserves the `head`/`len` safety invariants.
         unsafe {
-            (&raw mut (*entry.as_ptr()).list_node)
-                .write(ManuallyDrop::new(DoublyLinkedListNode::new()));
+            (&raw mut (*entry.as_ptr()).next).write(self.head);
         }
-        entry
+        self.head = Some(entry);
+        self.len += 1;
+    }
+
+    /// Pops and returns the front entry from this free list, or `None` if empty.
+    ///
+    /// On `Some(entry)`, exclusive ownership of `entry` transfers back to the caller; the slot is
+    /// properly aligned, valid for reads and writes within the owning slab, unlinked from this
+    /// list, and has no live `T`.
+    #[inline]
+    fn pop_front(&mut self) -> Option<NonNull<Entry<T>>> {
+        let entry = self.head?;
+        // SAFETY: By `FreeList`'s `head`/`len` safety invariants, `Some(entry)` is properly
+        // aligned, valid for reads, exclusively owned by this free list, and has active union
+        // field `next`. Advancing `self.head` and decrementing `self.len` restores the invariants
+        // and transfers exclusive ownership of `entry` to the caller.
+        self.head = unsafe { (&raw const (*entry.as_ptr()).next).read() };
+        self.len -= 1;
+        Some(entry)
     }
 }
 
-type FreeList<T> = DoublyLinkedList<NonNull<Entry<T>>, DefaultObjectTag, TrackingSize>;
 type SlabList<T> = DoublyLinkedList<RefPtr<Slab<T>>>;
 
 /// Slab control block. Separate from the [`Entry`] array to simplify computing the size of the
@@ -430,7 +441,6 @@ struct SlabControl<T> {
     counters: SlabCounterSlot,
     #[mutex]
     lock: KMutex<TrackedMutex>,
-    #[pin]
     #[guarded_by(lock)]
     free_list: FreeList<T>,
 }
@@ -488,36 +498,8 @@ impl<T> PinnedDrop for Slab<T> {
     fn drop(self: Pin<&mut Self>) {
         let _trace =
             crate::ktrace::begin_scope_cond!(TRACE_LEVEL >= DETAIL, "kernel:sched", "Slab::~Slab");
-        let entries_start = Self::base_ptr(self.as_ref().get_ref()).cast::<Entry<T>>();
-        let mut free_list = self.project().control.project().free_list.get_pinned_mut();
-        debug_assert!(Self::is_empty(&free_list));
-        if ENTRY_ALLOW_CLEAR_UNSAFE {
-            // SAFETY: This slab is being destroyed after the last reference was released. Every
-            // entry's `list_node` is wrapped in `ManuallyDrop` inside the `Entry` union and is
-            // never dropped or used in any list or cursor operation again before `Slab::destroy`
-            // releases the backing slab memory immediately after `drop`.
-            unsafe {
-                free_list.clear_unsafe();
-            }
-        } else {
-            // Consistency check that every entry is on the free list. Attempting to erase an entry
-            // that is not on the free list will assert.
-            for i in 0..Self::ENTRIES_PER_SLAB {
-                // SAFETY: `i < Self::ENTRIES_PER_SLAB`, so `entry_ptr` points to an `Entry<T>`
-                // slot within `[base, base + CONTROL_OFFSET)`. Every allocated object holds a
-                // reference to its slab, so by the time the last reference is dropped every entry
-                // has been returned to this slab's `free_list` (debug-checked by `is_empty()`
-                // above); its active field is therefore `list_node`, which is linked in
-                // `free_list`. After erasing, the node is unlinked and never used again, so
-                // dropping it is sound.
-                unsafe {
-                    let entry_ptr = entries_start.add(i);
-                    let erased = free_list.as_mut().erase(&*entry_ptr);
-                    debug_assert!(erased.is_some());
-                    ManuallyDrop::drop(&mut (*entry_ptr).list_node);
-                }
-            }
-        }
+        let free_list = self.project().control.project().free_list.get_inner_mut();
+        debug_assert!(Self::is_empty(free_list));
     }
 }
 
@@ -570,6 +552,19 @@ impl<T> Slab<T> {
             // time, and `base` is aligned to `SLAB_SIZE >= align_of::<Self>()`.
             unsafe { base.as_ptr().add(Self::CONTROL_OFFSET) }.cast::<Self>();
 
+        let mut free_list = FreeList::new();
+        for i in (0..Self::ENTRIES_PER_SLAB).rev() {
+            // SAFETY: `i < Self::ENTRIES_PER_SLAB`, so `entry` lies within `[base, base +
+            // CONTROL_OFFSET)` and does not overlap `slab_ptr`.
+            let entry = unsafe { base.cast::<Entry<T>>().add(i) };
+            // SAFETY: `entry` points to a properly aligned `Entry<T>` slot within this slab's
+            // entry array that remains valid for reads and writes until the slab is destroyed, and
+            // it is exclusively owned, unlinked, and uninitialized.
+            unsafe {
+                free_list.push_front(entry);
+            }
+        }
+
         let init = pin_init!(Self {
             control <- pin_init!(SlabControl {
                 canary: Canary::new(),
@@ -578,28 +573,13 @@ impl<T> Slab<T> {
                 object_cache,
                 counters,
                 lock <- KMutex::init(),
-                free_list <- KCell::pin_init(FreeList::new()),
+                free_list: KCell::new(free_list),
             }),
         });
         // SAFETY: `slab_ptr` points to valid, aligned, uninitialized memory that stays pinned in
         // place until `Slab::destroy` drops it.
         unsafe {
             let _ = init.__pinned_init(slab_ptr);
-        }
-
-        // SAFETY: `slab_ptr` was just initialized above and no other thread can see it yet.
-        let mut slab_pin = unsafe { Pin::new_unchecked(&mut *slab_ptr) };
-        let mut free_list =
-            slab_pin.as_mut().project().control.project().free_list.get_pinned_mut();
-        for i in 0..Self::ENTRIES_PER_SLAB {
-            // SAFETY: `i < Self::ENTRIES_PER_SLAB`, so `entry` lies within `[base, base +
-            // CONTROL_OFFSET)` and does not overlap `slab_ptr`.
-            let entry = unsafe { base.cast::<Entry<T>>().add(i) };
-            // SAFETY: `entry` is valid uninitialized slot memory in the slab.
-            unsafe {
-                Entry::init_list_node(entry);
-                free_list.as_mut().push_front_raw(entry);
-            }
         }
 
         // SAFETY: `slab_ptr` is freshly initialized and has not been adopted yet.
@@ -632,8 +612,8 @@ impl<T> Slab<T> {
         let counters = unsafe { slab_nonnull.as_ref() }.control.counters;
 
         let base_raw = Self::base_ptr(slab_ptr);
-        // SAFETY: `slab_ptr` is valid and uniquely owned; `PinnedDrop` checks `is_empty()` and
-        // clears `free_list`, and `TrackedMutex` drop asserts the lock is not held.
+        // SAFETY: `slab_ptr` is valid and uniquely owned; `PinnedDrop` checks `is_empty()`, and
+        // `TrackedMutex` drop asserts the lock is not held.
         unsafe {
             core::ptr::drop_in_place(slab_ptr);
         }
@@ -716,10 +696,10 @@ impl<T> Slab<T> {
             return Err(Status::NO_MEMORY);
         }
 
-        let mut slab_fields = slab_guard.as_mut().fields_mut();
-        let was_empty = Self::is_empty(&slab_fields.free_list);
-        let entry = slab_fields.free_list.as_mut().pop_front().expect("free_list not empty");
-        let is_full = Self::is_full(&slab_fields.free_list);
+        let slab_fields = slab_guard.as_mut().fields_mut();
+        let was_empty = Self::is_empty(slab_fields.free_list);
+        let entry = slab_fields.free_list.pop_front().expect("free_list not empty");
+        let is_full = Self::is_full(slab_fields.free_list);
 
         if was_empty || is_full {
             let mut cache_fields = cache_guard.as_mut().fields_mut();
@@ -747,24 +727,43 @@ impl<T> Slab<T> {
         Ok(entry)
     }
 
-    /// Returns the given entry to the free list. The caller must hold a reference to the slab.
-    fn free(&self, entry: NonNull<Entry<T>>) {
+    /// Returns the given entry to the free list.
+    ///
+    /// # Safety
+    ///
+    /// - The caller must hold a live [`RefPtr<Self>`] keeping this slab alive for the duration of
+    ///   the call.
+    /// - The owning [`SingleCache<T>`] must remain alive (must not begin dropping) until the call
+    ///   completes, and this call's return must happen-before `SingleCache::drop`.
+    /// - `entry`'s address must identify a properly aligned, exclusively owned, unlinked entry
+    ///   slot within this slab's entry array whose `T` value is not live. `Slab::free` recovers
+    ///   full-slab read/write provenance from exposed provenance via `Self::base_ptr(self)` rather
+    ///   than from `&self`, so `entry` itself need not carry provenance beyond `T`.
+    /// - Exclusive ownership of the slot transfers to this slab; the caller must hold no live
+    ///   references to the slot and must not access it concurrently or after this call (including
+    ///   via raw pointers).
+    unsafe fn free(&self, entry: NonNull<Entry<T>>) {
         let _trace =
             crate::ktrace::begin_scope_cond!(TRACE_LEVEL >= DETAIL, "kernel:sched", "Slab::Free");
         let entries_start = Self::base_ptr(self).cast::<Entry<T>>();
         // SAFETY: `ENTRIES_PER_SLAB` entries fit within the slab allocation.
         let entries_end = unsafe { entries_start.add(Self::ENTRIES_PER_SLAB) };
-        let entry_ptr = entry.as_ptr();
+        // Re-derive `entry` with the full-slab exposed provenance from `entries_start` so
+        // `FreeList::push_front` has write provenance over the full `Entry<T>` even when
+        // `size_of::<T>() < size_of::<Entry<T>>()` and the caller's pointer was narrowed to `T`.
+        let entry_ptr = entries_start.with_addr(entry.addr().get());
         debug_assert!(entry_ptr >= entries_start && entry_ptr < entries_end);
+        // SAFETY: `entry_ptr` has the same non-null address as `entry`.
+        let entry = unsafe { NonNull::new_unchecked(entry_ptr) };
 
         ksync::lock!(let mut control_guard = self.control.lock_lock());
         debug_assert!(
             Self::available_objects(control_guard.fields().free_list) < Self::ENTRIES_PER_SLAB
         );
 
-        // SAFETY: By `SlabControl::object_cache`'s safety invariant and the `ObjectCache`
-        // constructor contract, `object_cache` is non-null, aligned, initialized, and pinned with
-        // shared-read provenance, and this deallocation's completion happens-before
+        // SAFETY: By `# Safety`, `SlabControl::object_cache`'s safety invariant, and the
+        // `ObjectCache` constructor contract, `object_cache` is non-null, aligned, initialized,
+        // and pinned with shared-read provenance, and this call's return happens-before
         // `SingleCache::drop`, so no drop or conflicting `&mut` borrow is active.
         let object_cache = unsafe { self.control.object_cache.as_ref() };
         object_cache.canary.assert();
@@ -773,9 +772,12 @@ impl<T> Slab<T> {
             ksync::lock!(let mut cache_guard = object_cache.lock_lock());
 
             let was_full = Self::is_full(control_guard.fields().free_list);
-            // SAFETY: `entry` is a valid freed entry in this slab and not in any list.
+            // SAFETY: By `# Safety` and the `entries_start.with_addr` re-derivation above, `entry`
+            // points to a properly aligned `Entry<T>` slot within this slab's entry array that
+            // remains valid for reads and writes until this slab is destroyed; exclusive ownership
+            // transfers to `free_list`, `entry` is unlinked, and its `T` value is not live.
             unsafe {
-                control_guard.as_mut().fields_mut().free_list.as_mut().push_front_raw(entry);
+                control_guard.as_mut().fields_mut().free_list.push_front(entry);
             }
             let is_empty = Self::is_empty(control_guard.fields().free_list);
 
@@ -922,16 +924,15 @@ impl<T> SingleCache<T> {
                         return Ok(UniquePtr { ptr: object_ptr });
                     }
                     Err(err) => {
-                        // SAFETY: `entry` is the start of a newly allocated, unlinked, unreturned
-                        // slot with full `Entry<T>` write provenance (and is not accessed after
-                        // this call). `Entry::to_object_init` failed, so `Init::__init` guarantees
-                        // no initialized `T` remains in `entry` (and `Entry::to_list_node`
-                        // overwrites `list_node` without reading or dropping `T`). `slab` holds
-                        // the slot's reference, `&self` keeps the owning `SingleCache<T>` alive
-                        // until `delete_raw` returns (happening-before any subsequent drop of
-                        // `self`), and when `T` is not `Send`, `SingleCache<T>` is `!Send` and
-                        // `!Sync`, confining execution to the owning thread with no concurrent
-                        // slab or cache access.
+                        // SAFETY: `slab.allocate(self)` added the object's live slab reference and
+                        // returned `entry` as the start of an exclusively owned, unlinked,
+                        // unreturned slot with full `Entry<T>` write provenance (not accessed
+                        // after this call). `Entry::to_object_init` failed, so `Init::__init`
+                        // guarantees no initialized `T` remains in `entry`. `&self` keeps the
+                        // owning `SingleCache<T>` alive until `delete_raw` returns
+                        // (happening-before any subsequent drop of `self`), and when `T` is not
+                        // `Send`, `SingleCache<T>` is `!Send` and `!Sync`, confining execution to
+                        // the owning thread with no concurrent slab or cache access.
                         unsafe {
                             Self::delete_raw(entry.cast::<T>());
                         }
@@ -971,11 +972,17 @@ impl<T> SingleCache<T> {
         // SAFETY: `pointer` was allocated from a `Slab<T>`, and `from_allocated_pointer` reclaims
         // the object's reference to the slab.
         let slab = unsafe { Slab::<T>::from_allocated_pointer(pointer) };
-        // SAFETY: The slot holds no live `T` (already dropped or never initialized) and `pointer`
-        // carries full `Entry<T>` write provenance; we exclusively own it and overwrite only
-        // `list_node`.
-        let entry = unsafe { Entry::<T>::to_list_node(pointer) };
-        slab.free(entry);
+        // SAFETY: `slab` is a live `RefPtr<Slab>` keeping the slab alive for the call, and by
+        // `# Safety` the owning `SingleCache<T>` remains alive until this call completes (with its
+        // return happening-before `SingleCache::drop`) and `pointer`'s address identifies a
+        // properly aligned, exclusively owned, unlinked entry slot within `slab` with no live `T`
+        // (already dropped or never initialized). Exclusive ownership of the slot transfers to
+        // `slab` with no live references or concurrent or subsequent accesses (including via raw
+        // pointers), and `Slab::free` recovers full-slab provenance from exposed provenance via
+        // `Slab::base_ptr` rather than from `&self`.
+        unsafe {
+            slab.free(pointer.cast::<Entry<T>>());
+        }
         // Release the freed object's reference to the slab.
         drop(slab);
     }
@@ -1233,7 +1240,7 @@ mod tests {
     use crate::kernel::thread::ThreadPtr;
     use crate::kernel::types::{cpu_mask_t, cpu_num_to_mask};
     use fbl::Vector;
-    use unittest::{assert_eq, assert_true, expect_eq};
+    use unittest::{assert_eq, assert_true, expect_eq, unwrap_ok};
 
     static TEST_SLAB_COUNTERS: SlabCounters = SlabCounters::new();
     static TEST_OBJECT_CONSTRUCTOR_COUNT: AtomicI32 = AtomicI32::new(0);
@@ -1484,5 +1491,84 @@ mod tests {
     #[test]
     fn object_cache_per_cpu_2_2() {
         assert_true!(object_cache_tests::<2, 2, PerCpu>());
+    }
+
+    /// Small-type ascending fresh-slab order, LIFO reuse, and full slab cleanup.
+    #[test]
+    fn object_cache_small_type_reuse() {
+        zr::static_assert!(size_of::<Entry<u8>>() == size_of::<usize>());
+
+        TEST_SLAB_COUNTERS.reset();
+        assert_eq!(0, TEST_SLAB_COUNTERS.allocated());
+        assert_eq!(0, TEST_SLAB_COUNTERS.freed());
+
+        let objects_per_slab = ObjectCache::<u8>::OBJECTS_PER_SLAB;
+        assert_true!(objects_per_slab >= 5);
+
+        {
+            // Declare `cache` before `objects` so all `UniquePtr<u8>` allocations drop before
+            // `cache`, including on early return from a failed assertion.
+            let cache = unwrap_ok!(
+                Array::try_new_pin_init(1, || {
+                    // SAFETY: Single-threaded test. `objects` is declared after `cache`, so every
+                    // allocated `UniquePtr<u8>` is destroyed and its deallocation completes before
+                    // `cache` begins dropping (including on early return).
+                    unsafe { ObjectCache::<u8, Single>::new_with_counters(0, &TEST_SLAB_COUNTERS) }
+                })
+                .map_err(|_| Status::NO_MEMORY)
+            );
+            let mut objects = Vector::<Option<UniquePtr<u8>>>::new();
+            unwrap_ok!(objects.reserve(objects_per_slab).map_err(|_| Status::NO_MEMORY));
+
+            let mut first_addr = 0usize;
+            for i in 0..objects_per_slab {
+                let ptr = unwrap_ok!(cache[0].allocate_init(Ok::<_, Status>(i as u8)));
+                let addr = UniquePtr::as_ptr(&ptr).addr();
+                if i == 0 {
+                    first_addr = addr;
+                } else {
+                    expect_eq!(first_addr + i * size_of::<Entry<u8>>(), addr);
+                }
+                expect_eq!(i as u8, *ptr);
+                unwrap_ok!(objects.push_back(Some(ptr)).map_err(|_| Status::NO_MEMORY));
+            }
+            expect_eq!(1usize, cache[0].slab_count());
+            expect_eq!(1, TEST_SLAB_COUNTERS.allocated());
+            expect_eq!(0, TEST_SLAB_COUNTERS.freed());
+
+            // Free non-monotonic slots across the full slab so `Slab::free` chains multiple
+            // `Entry::next` links, then confirm reallocation pops them in LIFO order.
+            let freed_indices = [0, 2, 1, objects_per_slab - 1];
+            for idx in freed_indices {
+                objects[idx] = None;
+            }
+            expect_eq!(1usize, cache[0].slab_count());
+
+            for (step, idx) in freed_indices.into_iter().rev().enumerate() {
+                let value = 0xa0u8.wrapping_add(step as u8);
+                let ptr = unwrap_ok!(cache[0].allocate_init(Ok::<_, Status>(value)));
+                expect_eq!(
+                    first_addr + idx * size_of::<Entry<u8>>(),
+                    UniquePtr::as_ptr(&ptr).addr()
+                );
+                expect_eq!(value, *ptr);
+                objects[idx] = Some(ptr);
+            }
+            expect_eq!(1usize, cache[0].slab_count());
+            expect_eq!(1, TEST_SLAB_COUNTERS.allocated());
+            expect_eq!(0, TEST_SLAB_COUNTERS.freed());
+
+            // Confirm an adjacent live slot survived `Entry::next` writes into freed neighbors.
+            assert_true!(objects[3].is_some());
+            if let Some(neighbor) = objects[3].as_ref() {
+                expect_eq!(3u8, **neighbor);
+            }
+
+            objects.clear();
+            expect_eq!(0usize, cache[0].slab_count());
+            expect_eq!(1, TEST_SLAB_COUNTERS.allocated());
+            expect_eq!(1, TEST_SLAB_COUNTERS.freed());
+        }
+        expect_eq!(TEST_SLAB_COUNTERS.allocated(), TEST_SLAB_COUNTERS.freed());
     }
 }
