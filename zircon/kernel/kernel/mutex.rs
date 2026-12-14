@@ -2063,11 +2063,25 @@ unsafe impl LockPolicy<Mutex> for CriticalMutexPolicy {
 // on the `Mutex`.
 unsafe impl ExclusiveLockPolicy<Mutex> for CriticalMutexPolicy {}
 
-// SAFETY: `GuardState` stores only `should_clear: bool` for the scheduler timeslice-extension
-// preemption hint (relocated by value via `core::mem::take`); releasing outer and inner
-// `CriticalMutex` acquisitions in non-LIFO order (e.g. hand-over-hand traversal) is a benign
-// scheduling hint with no synchronization or interrupt-state hazard.
-unsafe impl AdoptableLockPolicy<Mutex> for CriticalMutexPolicy {}
+// SAFETY: `GuardState` stores only `should_clear: bool` tracking ownership of the thread's
+// scheduler timeslice extension (relocated by value via `core::mem::take`), so non-LIFO release on
+// the acquiring thread introduces no synchronization or interrupt-state hazard. `handoff_state`
+// transfers `should_clear` from the acquisition being released to the acquisition replacing it in
+// `KMutexGuard::move_into_slot`, keeping the extension live across hand-over-hand traversals
+// instead of clearing it early and flushing a pending local preemption while the next lock is
+// held. Releasing two standalone `CriticalMutex` guards out of LIFO order without going through
+// `move_into_slot` still clears the timeslice extension when the outer guard drops (memory-safe,
+// but a scheduling hazard under contention).
+unsafe impl AdoptableLockPolicy<Mutex> for CriticalMutexPolicy {
+    /// # Safety
+    ///
+    /// As for [`AdoptableLockPolicy::handoff_state`].
+    #[inline]
+    unsafe fn handoff_state(from: &mut Self::GuardState, to: &mut Self::GuardState) {
+        *to |= *from;
+        *from = false;
+    }
+}
 
 // SAFETY: `CriticalMutex::acquire` and `CriticalMutex::release` enforce mutual exclusion on
 // `CriticalMutex`.
@@ -2130,7 +2144,16 @@ unsafe impl LockPolicy<CriticalMutex> for CriticalMutex {
 unsafe impl ExclusiveLockPolicy<CriticalMutex> for CriticalMutex {}
 
 // SAFETY: As for `AdoptableLockPolicy<Mutex> for CriticalMutexPolicy`.
-unsafe impl AdoptableLockPolicy<CriticalMutex> for CriticalMutex {}
+unsafe impl AdoptableLockPolicy<CriticalMutex> for CriticalMutex {
+    /// # Safety
+    ///
+    /// As for [`AdoptableLockPolicy::handoff_state`].
+    #[inline]
+    unsafe fn handoff_state(from: &mut Self::GuardState, to: &mut Self::GuardState) {
+        *to |= *from;
+        *from = false;
+    }
+}
 
 // SAFETY: `CriticalMutex` is a physical kernel critical mutex with a unique storage address.
 unsafe impl RawLock for CriticalMutex {

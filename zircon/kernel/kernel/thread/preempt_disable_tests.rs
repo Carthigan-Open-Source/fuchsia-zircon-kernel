@@ -743,6 +743,176 @@ mod preempt_disable_tests {
         expect_true!(preemption_state.preempt_is_enabled());
     }
 
+    #[ksync::guarded]
+    struct MultiAcquireCriticalMutexHolder {
+        #[mutex(flags = lockdep::LOCK_FLAGS_MULTI_ACQUIRE)]
+        mutex: ksync::KMutex<crate::ksync_kernel::TrackedCriticalMutex>,
+    }
+
+    #[ksync::guarded]
+    struct NestableCriticalMutexHolder {
+        #[mutex(flags = lockdep::LOCK_FLAGS_NESTABLE)]
+        mutex: ksync::KMutex<crate::ksync_kernel::TrackedCriticalMutex>,
+    }
+
+    #[ksync::guarded]
+    struct RawCriticalMutexHolder {
+        #[mutex]
+        mutex: ksync::KMutex<CriticalMutex>,
+    }
+
+    /// Hand-over-hand `KMutexGuard::move_from` preserves a `CriticalMutex`'s timeslice extension.
+    #[test]
+    fn test_critical_mutex_handoff_preserves_timeslice_extension() {
+        // SAFETY: The current thread stays alive for the duration of this test, and
+        // `PreemptionState` is all relaxed atomics; no `&Thread` is formed.
+        let preemption_state = unsafe { &*current_preemption_state() };
+        expect_true!(preemption_state.preempt_is_enabled());
+        let _cleanup = zr::defer(|| {
+            if !preemption_state.preempt_is_enabled() {
+                // SAFETY: `preemption_state` belongs to the current thread in blockable test
+                // context; avoid leaking an infinite extension into subsequent tests on failure.
+                unsafe { preemption_state.clear_timeslice_extension() };
+            }
+        });
+
+        macro_rules! check_handoff {
+            ($holder:ty, $policy:ty, [$a0:expr, $a1:expr, $a2:expr]) => {{
+                stack_pin_init!(let h1 = pin_init!($holder { mutex <- ksync::KMutex::init() }));
+                stack_pin_init!(let h2 = pin_init!($holder { mutex <- ksync::KMutex::init() }));
+                stack_pin_init!(let h3 = pin_init!($holder { mutex <- ksync::KMutex::init() }));
+
+                // Active -> active multi-hop handoff preserves the extension until final drop.
+                {
+                    ksync::lock!(let mut g1 = h1.mutex.lock_policy_with::<$policy>($a0));
+                    // Replace `g1`'s 150 us extension with an infinite one while `g1` retains
+                    // `should_clear = true`, so slow emulation cannot expire it mid-test.
+                    // SAFETY: `preemption_state` belongs to the current thread in blockable test
+                    // context.
+                    unsafe { preemption_state.clear_timeslice_extension() };
+                    expect_true!(
+                        preemption_state.set_timeslice_extension(DurationMono::INFINITE.0)
+                    );
+
+                    ksync::lock!(let mut g2 = h2.mutex.lock_policy_with::<$policy>($a1));
+                    g1.as_mut().move_from(g2.as_mut());
+                    expect_true!(g2.is_none());
+                    expect_true!(g1.is_locked_by(&h2.mutex));
+                    expect_false!(h1.mutex.raw_mutex().is_held());
+                    expect_true!(h2.mutex.raw_mutex().is_held());
+                    expect_false!(preemption_state.preempt_is_enabled());
+
+                    ksync::lock!(let mut g3 = h3.mutex.lock_policy_with::<$policy>($a2));
+                    g1.as_mut().move_from(g3.as_mut());
+                    expect_true!(g3.is_none());
+                    expect_true!(g1.is_locked_by(&h3.mutex));
+                    expect_false!(h2.mutex.raw_mutex().is_held());
+                    expect_true!(h3.mutex.raw_mutex().is_held());
+                    expect_false!(preemption_state.preempt_is_enabled());
+                }
+                expect_false!(h3.mutex.raw_mutex().is_held());
+                expect_true!(preemption_state.preempt_is_enabled());
+
+                // Moving an empty guard into an active guard clears the extension immediately.
+                {
+                    ksync::lock!(let mut g1 = h1.mutex.lock_policy_with::<$policy>($a0));
+                    // SAFETY: As above.
+                    unsafe { preemption_state.clear_timeslice_extension() };
+                    expect_true!(
+                        preemption_state.set_timeslice_extension(DurationMono::INFINITE.0)
+                    );
+
+                    ksync::lock!(let mut empty = ksync::KMutexGuard::<_, _, $policy>::empty());
+                    g1.as_mut().move_from(empty.as_mut());
+                    expect_true!(g1.is_none());
+                    expect_false!(h1.mutex.raw_mutex().is_held());
+                    expect_true!(preemption_state.preempt_is_enabled());
+                }
+
+                // An outer timeslice extension remains active across handoff and final drop.
+                {
+                    let _ext = AutoExpiringPreemptDisabler::new(DurationMono::INFINITE);
+                    {
+                        ksync::lock!(let mut g1 = h1.mutex.lock_policy_with::<$policy>($a0));
+                        ksync::lock!(let mut g2 = h2.mutex.lock_policy_with::<$policy>($a1));
+                        g1.as_mut().move_from(g2.as_mut());
+                        expect_false!(preemption_state.preempt_is_enabled());
+                    }
+                    expect_false!(preemption_state.preempt_is_enabled());
+                }
+                expect_true!(preemption_state.preempt_is_enabled());
+
+                // Active -> active `(from = false, to = true)`: an outer extension present when
+                // acquiring `h1` clears before `h2` is acquired; `move_from` must retain `g2`'s
+                // ownership so dropping `g1` still clears `g2`'s extension rather than leaking it.
+                {
+                    ksync::lock!(let mut g1 = ksync::KMutexGuard::<_, _, $policy>::empty());
+                    {
+                        let _ext = AutoExpiringPreemptDisabler::new(DurationMono::INFINITE);
+                        ksync::lock!(let mut initial = h1.mutex.lock_policy_with::<$policy>($a0));
+                        g1.as_mut().move_from(initial.as_mut());
+                        expect_false!(preemption_state.preempt_is_enabled());
+                    }
+                    expect_true!(preemption_state.preempt_is_enabled());
+
+                    ksync::lock!(let mut g2 = h2.mutex.lock_policy_with::<$policy>($a1));
+                    // SAFETY: As above.
+                    unsafe { preemption_state.clear_timeslice_extension() };
+                    expect_true!(
+                        preemption_state.set_timeslice_extension(DurationMono::INFINITE.0)
+                    );
+
+                    g1.as_mut().move_from(g2.as_mut());
+                    expect_true!(g2.is_none());
+                    expect_true!(g1.is_locked_by(&h2.mutex));
+                    expect_false!(h1.mutex.raw_mutex().is_held());
+                    expect_true!(h2.mutex.raw_mutex().is_held());
+                    expect_false!(preemption_state.preempt_is_enabled());
+                }
+                expect_false!(h2.mutex.raw_mutex().is_held());
+                expect_true!(preemption_state.preempt_is_enabled());
+
+                // Active -> active `(from = true, to = true)`: `g1`'s extension clears (as on
+                // expiry) before `h2` acquires a fresh one; `move_from` must preserve `g2`'s new
+                // extension across releasing `h1` and clear it on final drop.
+                {
+                    ksync::lock!(let mut g1 = h1.mutex.lock_policy_with::<$policy>($a0));
+                    // SAFETY: As above.
+                    unsafe { preemption_state.clear_timeslice_extension() };
+                    expect_true!(preemption_state.preempt_is_enabled());
+
+                    ksync::lock!(let mut g2 = h2.mutex.lock_policy_with::<$policy>($a1));
+                    // SAFETY: As above.
+                    unsafe { preemption_state.clear_timeslice_extension() };
+                    expect_true!(
+                        preemption_state.set_timeslice_extension(DurationMono::INFINITE.0)
+                    );
+
+                    g1.as_mut().move_from(g2.as_mut());
+                    expect_true!(g2.is_none());
+                    expect_true!(g1.is_locked_by(&h2.mutex));
+                    expect_false!(h1.mutex.raw_mutex().is_held());
+                    expect_true!(h2.mutex.raw_mutex().is_held());
+                    expect_false!(preemption_state.preempt_is_enabled());
+                }
+                expect_false!(h2.mutex.raw_mutex().is_held());
+                expect_true!(preemption_state.preempt_is_enabled());
+            }};
+        }
+
+        check_handoff!(
+            MultiAcquireCriticalMutexHolder,
+            crate::ksync_kernel::TrackedCriticalMutex,
+            [(), (), ()]
+        );
+        check_handoff!(
+            NestableCriticalMutexHolder,
+            crate::ksync_kernel::CriticalMutexOrderedPolicy,
+            [0, 1, 2]
+        );
+        check_handoff!(RawCriticalMutexHolder, CriticalMutex, [(), (), ()]);
+    }
+
     /// Mirror of C++ `test_flush_race`: reenabling with an inactive timeslice extension in place.
     #[test]
     fn test_flush_race() {
