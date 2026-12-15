@@ -71,8 +71,14 @@ pub mod global_regs {
 
 /// Per-channel CSR frame offsets (`base + 0x1000 * (channel + 1)`).
 pub mod channel_regs {
+    /// 32-bit writable up-counter register (`+0x000`; read-only on Channel 0).
+    pub const TIMER_VALUE: super::Offset<u32, super::RwSafe> = super::Offset::new(0x000);
+
     /// Channel mode, enable, comparator-trip status, W1C reset, and IRQ-enable control register.
     pub const TIMER_CONTROL: super::Offset<TimerControl, super::RwSafe> = super::Offset::new(0x004);
+
+    /// 32-bit comparator match threshold register (`+0x008`).
+    pub const TIMER_COMPARATOR: super::Offset<u32, super::RwSafe> = super::Offset::new(0x008);
 
     /// Size of the active register prefix within a channel frame (`0x000..0x00c`).
     pub const CHANNEL_REG_SPAN: usize = 0x00c;
@@ -101,5 +107,10 @@ pub mod channel_regs {
         /// (`0x0A`).
         pub const DISARM_AND_CLEAR: Self =
             *Self::new().set_mode_oneshot(true).set_comparator_reset(true);
+
+        /// Control word that enables counting in oneshot mode with interrupt generation enabled
+        /// (`0x13`).
+        pub const RUNNING: Self =
+            *Self::new().set_timer_enable(true).set_mode_oneshot(true).set_interrupt_enable(true);
     }
 }

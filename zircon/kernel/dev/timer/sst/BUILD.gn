@@ -13,6 +13,7 @@ kernel_rust_mod("sst") {
   ]
   deps = [
     "//sdk/rust/zbi",
+    "//sdk/rust/zx-status",
     "//sdk/rust/zx-types",
     "//src/lib/bitrs",
     "//src/lib/ksync",
