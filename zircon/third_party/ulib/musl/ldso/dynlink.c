@@ -121,6 +121,14 @@ struct dso {
   signed char global;
   char relocated;
   char constructed;
+  // Cycle-detection marker for recursive do_dlsym() traversal.
+  bool in_dlsym;
+  // True while `deps` points to an array allocated by dl_alloc() during an
+  // in-progress dlopen().  Startup DSOs have `deps == NULL` until a later
+  // dlopen() visits them; if that dlopen() fails and rolls back the bump
+  // allocator, dlopen_internal() clears `deps` back to NULL on surviving
+  // pre-existing DSOs before dl_alloc_rollback().
+  bool deps_pending;
   struct dso **deps, *needed_by;
   struct tls_module tls;
   size_t tls_id;
@@ -135,9 +143,15 @@ struct dso {
     size_t* got;
   }* funcdescs;
   size_t* got;
-  bool in_dlsym;
-  struct dso* buf[];
+  // Flexible array member holding the NUL-terminated library name (pointed to
+  // by l_map.l_name).  The runtime `deps` array and per-thread TLS buffers are
+  // allocated separately so a placeholder struct dso can be allocated before
+  // its VMO is fetched and its DT_NEEDED / PT_TLS sizes are known.
+  char name[];
 };
+
+_Static_assert(offsetof(struct dso, name) == sizeof(struct dso),
+               "struct dso tail padding must not overlap flexible array member name");
 
 struct symdef {
   Sym* sym;
@@ -327,7 +341,9 @@ static void dl_alloc_rollback(const struct dl_alloc_checkpoint* state) {
   // reset to the beginning of the current chunk, since we haven't kept
   // track of the past chunks.
   alloc_ptr = alloc_base == state->base ? state->ptr : alloc_base;
-  memset((void*)alloc_ptr, 0, frontier - alloc_ptr);
+  if (frontier != alloc_ptr) {
+    memset((void*)alloc_ptr, 0, frontier - alloc_ptr);
+  }
 }
 
 /* Compute load address for a virtual address in a given dso. */
@@ -695,6 +711,8 @@ LIBC_NO_SAFESTACK NO_ASAN static void do_relocs(struct dso* dso, zx_handle_t vma
 LIBC_NO_SAFESTACK static void unmap_library(struct dso* dso) {
   if (dso->map && dso->map_len) {
     munmap(dso->map, dso->map_len);
+    dso->map = NULL;
+    dso->map_len = 0;
   }
   if (dso->vmar != ZX_HANDLE_INVALID) {
     _zx_vmar_destroy(dso->vmar);
@@ -1335,12 +1353,97 @@ LIBC_NO_SAFESTACK static void do_tls_layout(struct dso* p, char* tls_buffer, int
   tls_tail = &p->tls;
 }
 
+// Dependency loading separates DT_NEEDED discovery from VMO fetching and
+// mapping using "placeholder" struct dso nodes so that multiple dependencies
+// can be queued and prefetched asynchronously before they are mapped:
+//
+//  1. alloc_dso() allocates a minimal struct dso containing only the requested
+//     name (`l_map.l_name = p->name`), `needed_by`, `refcnt = 1`, and
+//     `vmar = ZX_HANDLE_INVALID`, with `l_map.l_ld == NULL` as the sentinel
+//     indicating an unloaded placeholder, and appends it to `tail`.
+//  2. When load_deps() later reaches a placeholder (`p->l_map.l_ld == NULL`),
+//     it fetches and maps the VMO into a stack `temp_dso`, checks for late
+//     DT_SONAME aliasing against already-loaded DSOs, and calls
+//     finish_load_dso() to copy the decoded metadata into `p` (making
+//     `p->l_map.l_ld != NULL`) and allocate any runtime TLS/DTV storage.
+//
+// Appending placeholders to the global `head`..`tail` list preserves exact
+// breadth-first load order and lets find_library() deduplicate repeated
+// DT_NEEDED references to the same name before its VMO is fetched.
+LIBC_NO_SAFESTACK static struct dso* alloc_dso(const char* name, struct dso* needed_by,
+                                               zx_handle_t vmar) {
+  size_t namelen = strlen(name);
+  struct dso* p = dl_alloc(sizeof(*p) + namelen + 1, vmar);
+  if (!p) {
+    return NULL;
+  }
+  memset(p, 0, sizeof(*p));
+  p->refcnt = 1;
+  p->needed_by = needed_by;
+  p->l_map.l_name = p->name;
+  memcpy(p->name, name, namelen + 1);
+  p->vmar = ZX_HANDLE_INVALID;
+  dso_set_next(tail, p);
+  dso_set_prev(p, tail);
+  tail = p;
+  return p;
+}
+
+// Remove `p` from the doubly-linked global DSO list (`head`..`tail`) and clear
+// its links, without unmapping or freeing its dl_alloc() storage.
+LIBC_NO_SAFESTACK static void unlink_dso(struct dso* p) {
+  struct dso* prev = dso_prev(p);
+  struct dso* next = dso_next(p);
+  if (prev != NULL) {
+    dso_set_next(prev, next);
+  } else {
+    head = next;
+  }
+  if (next != NULL) {
+    dso_set_prev(next, prev);
+  } else {
+    tail = prev;
+  }
+  dso_set_prev(p, NULL);
+  dso_set_next(p, NULL);
+}
+
+// Finalize a placeholder `p` from a mapped and decoded `temp_dso`, preserving
+// `p`'s list links, name, refcnt, and needed_by.  Assigns a module ID and,
+// during runtime dlopen(), allocates per-thread TLS/DTV storage (unmapping `p`
+// on OOM).
+LIBC_NO_SAFESTACK static zx_status_t finish_load_dso(struct dso* p, struct dso* temp_dso,
+                                                     zx_handle_t vmar) {
+  temp_dso->l_map.l_name = p->l_map.l_name;
+  temp_dso->l_map.l_next = p->l_map.l_next;
+  temp_dso->l_map.l_prev = p->l_map.l_prev;
+  temp_dso->refcnt = p->refcnt;
+  temp_dso->needed_by = p->needed_by;
+  memcpy(p, temp_dso, offsetof(struct dso, name));
+  assign_module_id(p);
+
+  if (_dynlink_runtime && p->tls.image) {
+    // When there is TLS, reserve storage for all pre-existing threads to
+    // obtain copies of both the new TLS and an extended DTV capable of storing
+    // an additional slot for the newly-loaded DSO.
+    size_t per_th = p->tls.size + p->tls.align + sizeof(void*) * (tls_cnt + 3);
+    int n_th = atomic_load(&libc.thread_count);
+    assert(n_th > 0);
+    char* tls_buf = NULL;
+    if (n_th > SSIZE_MAX / per_th || (tls_buf = dl_alloc(n_th * per_th, vmar)) == NULL) {
+      unmap_library(p);
+      return ZX_ERR_NO_MEMORY;
+    }
+    do_tls_layout(p, tls_buf, n_th);
+  }
+
+  return ZX_OK;
+}
+
 LIBC_NO_SAFESTACK static zx_status_t load_library_vmo(zx_handle_t vmo, zx_handle_t vmar,
                                                       const char* name, int rtld_mode,
                                                       struct dso* needed_by, struct dso** loaded) {
   struct dso *p, temp_dso = {};
-  size_t alloc_size;
-  int n_th = 0;
 
   if (rtld_mode & RTLD_NOLOAD) {
     *loaded = NULL;
@@ -1387,47 +1490,16 @@ LIBC_NO_SAFESTACK static zx_status_t load_library_vmo(zx_handle_t vmo, zx_handle
     }
   }
 
-  // Calculate how many slots are needed for dependencies.
-  size_t ndeps = 1;  // Account for a NULL terminator.
-  for (size_t i = 0; temp_dso.l_map.l_ld[i].d_tag; i++) {
-    if (temp_dso.l_map.l_ld[i].d_tag == DT_NEEDED)
-      ++ndeps;
-  }
-
-  /* Allocate storage for the new DSO. When there is TLS, this
-   * storage must include a reservation for all pre-existing
-   * threads to obtain copies of both the new TLS, and an
-   * extended DTV capable of storing an additional slot for
-   * the newly-loaded DSO. */
-  size_t namelen = strlen(name);
-  alloc_size = (sizeof *p + ndeps * sizeof(p->deps[0]) + namelen + 1);
-  if (_dynlink_runtime && temp_dso.tls.image) {
-    size_t per_th = temp_dso.tls.size + temp_dso.tls.align + sizeof(void*) * (tls_cnt + 3);
-    n_th = atomic_load(&libc.thread_count);
-    assert(n_th > 0);
-    if (n_th > SSIZE_MAX / per_th)
-      alloc_size = SIZE_MAX;
-    else
-      alloc_size += n_th * per_th;
-  }
-  p = dl_alloc(alloc_size, vmar);
+  p = alloc_dso(name, needed_by, vmar);
   if (!p) {
     unmap_library(&temp_dso);
     return ZX_ERR_NO_MEMORY;
   }
-  *p = temp_dso;
-  p->refcnt = 1;
-  p->needed_by = needed_by;
-  p->l_map.l_name = (void*)&p->buf[ndeps];
-  memcpy(p->l_map.l_name, name, namelen);
-  p->l_map.l_name[namelen] = '\0';
-  assign_module_id(p);
-  if (_dynlink_runtime)
-    do_tls_layout(p, p->l_map.l_name + namelen + 1, n_th);
-
-  dso_set_next(tail, p);
-  dso_set_prev(p, tail);
-  tail = p;
+  status = finish_load_dso(p, &temp_dso, vmar);
+  if (status != ZX_OK) {
+    unlink_dso(p);
+    return status;
+  }
 
   *loaded = p;
   return ZX_OK;
@@ -1459,27 +1531,138 @@ LIBC_NO_SAFESTACK static zx_status_t load_library(const char* name, zx_handle_t 
   return status;
 }
 
-LIBC_NO_SAFESTACK static void load_deps(struct dso* p, zx_handle_t vmar) {
-  for (; p; p = dso_next(p)) {
+// Breadth-first load all transitive DT_NEEDED dependencies starting at
+// `start`.  Unloaded placeholders (l_map.l_ld == NULL) are fetched, mapped,
+// deduplicated by DT_SONAME against already-loaded DSOs, and finalized before
+// scanning their own DT_NEEDED entries to enqueue further placeholders.
+LIBC_NO_SAFESTACK static void load_deps(struct dso* start, zx_handle_t vmar) {
+  for (struct dso* p = start; p != NULL;) {
+    // Phase 1: if `p` is an unloaded placeholder queued by an earlier DSO's
+    // DT_NEEDED scan, fetch, map, deduplicate, and finalize it in place.
+    if (p->l_map.l_ld == NULL) {
+      zx_handle_t vmo;
+      zx_status_t status = get_library_vmo(p->l_map.l_name, &vmo);
+      if (status != ZX_OK) {
+        error("Error loading shared library %s: %s (needed by %s)", p->l_map.l_name,
+              _zx_status_get_string(status), p->needed_by->l_map.l_name);
+        if (_dynlink_runtime) {
+          longjmp(*rtld_fail, 1);
+        }
+        struct dso* next = dso_next(p);
+        unlink_dso(p);
+        p = next;
+        continue;
+      }
+      struct dso temp_dso = {};
+      status = map_library(vmo, vmar, &temp_dso);
+      _zx_handle_close(vmo);
+      if (status != ZX_OK) {
+        error("Error loading shared library %s: %s (needed by %s)", p->l_map.l_name,
+              _zx_status_get_string(status), p->needed_by->l_map.l_name);
+        if (_dynlink_runtime) {
+          longjmp(*rtld_fail, 1);
+        }
+        struct dso* next = dso_next(p);
+        unlink_dso(p);
+        p = next;
+        continue;
+      }
+      decode_dyn(&temp_dso);
+      if (temp_dso.soname != NULL) {
+        // Check again if we opened the same file under a different name
+        // whose DT_SONAME matches an already-loaded DSO (not an unloaded
+        // placeholder queued later in the same wave).
+        struct dso* existing = find_library(temp_dso.soname);
+        if (existing != NULL && existing != p && existing->l_map.l_ld != NULL) {
+          unmap_library(&temp_dso);
+          if (_dynlink_runtime) {
+            // Earlier DSOs in this load_deps() wave may have recorded the
+            // placeholder `p` in their `deps` arrays before `p` was mapped and
+            // its DT_SONAME was known; retarget them to `existing`.
+            for (struct dso* q = start; q != p; q = dso_next(q)) {
+              if (q->deps != NULL) {
+                for (struct dso** dep = q->deps; *dep != NULL; ++dep) {
+                  if (*dep == p) {
+                    *dep = existing;
+                  }
+                }
+              }
+            }
+          }
+          struct dso* next = dso_next(p);
+          unlink_dso(p);
+          p = next;
+          continue;
+        }
+      }
+      status = finish_load_dso(p, &temp_dso, vmar);
+      if (status != ZX_OK) {
+        error("Error loading shared library %s: %s (needed by %s)", p->l_map.l_name,
+              _zx_status_get_string(status), p->needed_by->l_map.l_name);
+        if (_dynlink_runtime) {
+          longjmp(*rtld_fail, 1);
+        }
+        struct dso* next = dso_next(p);
+        unlink_dso(p);
+        p = next;
+        continue;
+      }
+    }
+
+    // Phase 2: scan `p`'s DT_NEEDED entries, appending an unloaded placeholder
+    // to `tail` for any library not already loaded or queued.
+    size_t needed_count = 0;
+    for (size_t i = 0; p->l_map.l_ld[i].d_tag; i++) {
+      if (p->l_map.l_ld[i].d_tag == DT_NEEDED) {
+        ++needed_count;
+      }
+    }
+
     struct dso** deps = NULL;
     // The two preallocated DSOs don't get space allocated for ->deps.
-    if (_dynlink_runtime && p->deps == NULL && p != &ldso && p != &vdso)
-      deps = p->deps = p->buf;
+    if (_dynlink_runtime && p->deps == NULL && p != &ldso && p != &vdso) {
+      size_t deps_size = (needed_count + 1) * sizeof(p->deps[0]);
+      deps = p->deps = dl_alloc(deps_size, vmar);
+      if (deps == NULL) {
+        error("Error loading shared library %s: %s", p->l_map.l_name,
+              _zx_status_get_string(ZX_ERR_NO_MEMORY));
+        longjmp(*rtld_fail, 1);
+      }
+      memset(deps, 0, deps_size);
+      p->deps_pending = true;
+    }
+
     for (size_t i = 0; p->l_map.l_ld[i].d_tag; i++) {
-      if (p->l_map.l_ld[i].d_tag != DT_NEEDED)
+      if (p->l_map.l_ld[i].d_tag != DT_NEEDED) {
         continue;
+      }
       const char* name = p->strings + p->l_map.l_ld[i].d_un.d_val;
-      struct dso* dep;
-      zx_status_t status = load_library(name, vmar, 0, p, &dep);
-      if (status != ZX_OK) {
+      if (!*name) {
         error("Error loading shared library %s: %s (needed by %s)", name,
-              _zx_status_get_string(status), p->l_map.l_name);
-        if (_dynlink_runtime)
+              _zx_status_get_string(ZX_ERR_INVALID_ARGS), p->l_map.l_name);
+        if (_dynlink_runtime) {
           longjmp(*rtld_fail, 1);
-      } else if (deps != NULL) {
+        }
+        continue;
+      }
+      struct dso* dep = find_library(name);
+      if (dep == NULL) {
+        dep = alloc_dso(name, p, vmar);
+        if (dep == NULL) {
+          error("Error loading shared library %s: %s (needed by %s)", name,
+                _zx_status_get_string(ZX_ERR_NO_MEMORY), p->l_map.l_name);
+          if (_dynlink_runtime) {
+            longjmp(*rtld_fail, 1);
+          }
+          continue;
+        }
+      }
+      if (deps != NULL) {
         *deps++ = dep;
       }
     }
+
+    p = dso_next(p);
   }
 }
 
@@ -2333,6 +2516,43 @@ __attribute__((visibility("hidden"))) void _dl_iterate_loaded_libs(void) {
   }
 }
 
+// Perform the fallible loading, dependency loading, and relocation work for
+// dlopen_internal() inside a dedicated setjmp() frame so that all rollback
+// state in dlopen_internal() stays live across longjmp() without UB.
+static struct dso* dlopen_load(zx_handle_t vmo, zx_handle_t vmar, const char* file, int mode) {
+  jmp_buf jb;
+  rtld_fail = &jb;
+  if (setjmp(*rtld_fail)) {
+    return NULL;
+  }
+
+  struct dso* p;
+  zx_status_t status = (vmo != ZX_HANDLE_INVALID ? load_library_vmo(vmo, vmar, file, mode, head, &p)
+                                                 : load_library(file, vmar, mode, head, &p));
+  if (status != ZX_OK) {
+    error("Error loading shared library %s: %s", file, _zx_status_get_string(status));
+    return NULL;
+  }
+
+  if (p == NULL) {
+    if (!(mode & RTLD_NOLOAD)) {
+      CRASH_WITH_UNIQUE_BACKTRACE();
+    }
+    error("Library %s is not already loaded", file);
+    return NULL;
+  }
+
+  // First load handling.
+  if (!p->deps) {
+    load_deps(p, vmar);
+    set_global(p, -1);
+    reloc_all(p, vmar);
+    set_global(p, 0);
+  }
+
+  return p;
+}
+
 static void* dlopen_internal(zx_handle_t vmo, zx_handle_t vmar, const char* file, int mode) {
   // N.B. This lock order must be consistent with other uses such as
   // ThreadSuspender in the __sanitizer_memory_snapshot implementation.
@@ -2340,26 +2560,6 @@ static void* dlopen_internal(zx_handle_t vmo, zx_handle_t vmar, const char* file
   __thread_allocation_inhibit();
 
   struct dso* orig_tail = tail;
-
-  struct dso* p;
-  zx_status_t status = (vmo != ZX_HANDLE_INVALID ? load_library_vmo(vmo, vmar, file, mode, head, &p)
-                                                 : load_library(file, vmar, mode, head, &p));
-
-  if (status != ZX_OK) {
-    error("Error loading shared library %s: %s", file, _zx_status_get_string(status));
-  fail:
-    __thread_allocation_release();
-    _dlfcn_unlock();
-    return NULL;
-  }
-
-  if (p == NULL) {
-    if (!(mode & RTLD_NOLOAD))
-      CRASH_WITH_UNIQUE_BACKTRACE();
-    error("Library %s is not already loaded", file);
-    goto fail;
-  }
-
   struct tls_module* orig_tls_tail = tls_tail;
   size_t orig_tls_cnt = tls_cnt;
   size_t orig_tls_offset = tls_offset;
@@ -2368,32 +2568,45 @@ static void* dlopen_internal(zx_handle_t vmo, zx_handle_t vmar, const char* file
   struct dl_alloc_checkpoint checkpoint;
   dl_alloc_checkpoint(&checkpoint);
 
-  jmp_buf jb;
-  rtld_fail = &jb;
-  if (setjmp(*rtld_fail)) {
-    /* Clean up anything new that was (partially) loaded */
-    if (p && p->deps)
-      set_global(p, 0);
-    for (p = dso_next(orig_tail); p; p = dso_next(p))
-      unmap_library(p);
-    if (!orig_tls_tail)
+  struct dso* p = dlopen_load(vmo, vmar, file, mode);
+  rtld_fail = NULL;
+  if (p == NULL) {
+    // Clean up anything new that was (partially) loaded.
+    for (struct dso* q = head; q != NULL; q = dso_next(q)) {
+      if (q->global < 0) {
+        q->global = 0;
+      }
+    }
+    for (struct dso* q = dso_next(orig_tail); q != NULL; q = dso_next(q)) {
+      unmap_library(q);
+    }
+    if (!orig_tls_tail) {
       tls_layout.tls_head = 0;
+    } else {
+      orig_tls_tail->next = NULL;
+    }
     tls_tail = orig_tls_tail;
     tls_cnt = orig_tls_cnt;
     tls_offset = orig_tls_offset;
     tls_align = orig_tls_align;
     tail = orig_tail;
     dso_set_next(tail, NULL);
+    // Clear any `deps` pointers assigned to pre-existing DSOs during this
+    // failed dlopen() before rolling back the dl_alloc() bump allocator.
+    for (struct dso* q = head; q != NULL; q = dso_next(q)) {
+      if (q->deps_pending) {
+        q->deps = NULL;
+        q->deps_pending = false;
+      }
+    }
     dl_alloc_rollback(&checkpoint);
-    goto fail;
+    __thread_allocation_release();
+    _dlfcn_unlock();
+    return NULL;
   }
 
-  /* First load handling */
-  if (!p->deps) {
-    load_deps(p, vmar);
-    set_global(p, -1);
-    reloc_all(p, vmar);
-    set_global(p, 0);
+  for (struct dso* q = head; q != NULL; q = dso_next(q)) {
+    q->deps_pending = false;
   }
 
   if (mode & RTLD_GLOBAL) {
