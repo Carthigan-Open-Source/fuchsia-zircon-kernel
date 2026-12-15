@@ -283,11 +283,16 @@ impl HeartbeatLockupChecker {
             // - Interrupts are disabled: `timer_tick` runs timer callbacks with them disabled.
             // - `cpu < PerCpu::processor_count()`: `do_heartbeat_and_check_peer_cpus`, the only
             //   caller of this check, passes only CPUs below that count.
-            // - `output_target` is one of the two `'static` `FILE`s.
-            // - This CPU holds no `queue_lock_` and has no active `ChainLockTransaction`. Both keep
-            //   interrupts disabled until they end (`SpinLock::acquire`, `KernelTransactionHooks`),
-            //   so the interrupted code had neither, and `TimerQueue::tick_internal` drops
-            //   `TimerLock` before it calls back.
+            // - This CPU holds no scheduler `queue_lock_` and has no active
+            //   `ChainLockTransaction`: both keep interrupts disabled until they end
+            //   (`SpinLock::acquire`, `KernelTransactionHooks`), so the interrupted code had
+            //   neither, and `TimerQueue::tick_internal` drops `TimerLock` before calling back.
+            // - `output_target` is one of the two `'static` `FILE`s (`stdout()` or
+            //   `STDOUT_PANIC_BUFFER`), satisfying `FILE::write_raw` with immutable `write`/`ptr`
+            //   fields; their `DLog`/panic-buffer write callbacks are sound with interrupts
+            //   disabled (both outside and inside an active `ChainLockTransaction`) and defer
+            //   signaling without touching scheduler `queue_lock_`-guarded state or re-enabling
+            //   interrupts.
             // For a fatal report:
             // - `cpu` is not this CPU: the caller skips `current_cpu`, and with interrupts disabled
             //   this callback cannot migrate.
@@ -911,6 +916,11 @@ pub unsafe fn lockup_init() {
         HeartbeatLockupChecker::threshold() / zx_msec(1),
         HeartbeatLockupChecker::fatal_threshold() / zx_msec(1),
         BootOptions::get().lockup_detector_diagnostic_query_timeout_ms
+    );
+    dprintf!(
+        INFO,
+        "lockup_detector: scheduler dump lock timeout {} ms\n",
+        BootOptions::get().lockup_detector_scheduler_dump_timeout_ms
     );
 
     // Initialize parameters for the critical section checks, but only if the

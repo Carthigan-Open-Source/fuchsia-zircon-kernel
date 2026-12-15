@@ -145,6 +145,9 @@ DEFINE_OPTION("kernel.lockup-detector.heartbeat-age-threshold-ms", uint64_t,
 DEFINE_OPTION("kernel.lockup-detector.heartbeat-period-ms", uint64_t,
               lockup_detector_heartbeat_period_ms, {1000})
 
+DEFINE_OPTION("kernel.lockup-detector.scheduler-dump-timeout-ms", uint64_t,
+              lockup_detector_scheduler_dump_timeout_ms, {10})
+
 DEFINE_OPTION("kernel.memory-limit-dbg", bool, memory_limit_dbg, {true})
 
 DEFINE_OPTION("kernel.memory-limit-mb", uint64_t, memory_limit_mb, {0})

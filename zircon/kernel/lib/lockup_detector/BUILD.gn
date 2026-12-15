@@ -35,7 +35,10 @@ kernel_rust_mod("lockup_detector-rs") {
     "//zircon/kernel/lib/page:page-rs",
     "//zircon/system/ulib/affine/rust:affine",
   ]
-  test_deps = [ "//zircon/kernel/lib/unittest:unittest-rs" ]
+  test_deps = [
+    "//src/lib/kalloc",
+    "//zircon/kernel/lib/unittest:unittest-rs",
+  ]
 }
 
 group("tests") {

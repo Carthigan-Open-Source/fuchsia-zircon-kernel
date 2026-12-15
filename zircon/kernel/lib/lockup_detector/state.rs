@@ -72,6 +72,8 @@ pub(super) struct CriticalSectionState {
     /// The name of the active critical section, if any.  May be null.
     ///
     /// Accessed by both this CPU and observers.
+    // Safety invariant: Either null or a pointer to an immutable, NUL-terminated `'static` C
+    // string.
     pub(super) name: AtomicPtr<c_char>,
 
     /// The worst case CS time ever observed by the critical section thread as it

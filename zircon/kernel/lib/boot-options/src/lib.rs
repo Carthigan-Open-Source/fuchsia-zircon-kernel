@@ -526,6 +526,17 @@ pub struct BootOptions {
     #[option("kernel.lockup-detector.heartbeat-period-ms", default = 1000)]
     pub lockup_detector_heartbeat_period_ms: u64,
 
+    /// The maximum amount of time to wait to acquire a suspect CPU's scheduler queue
+    /// lock when dumping lockup diagnostics before skipping the scheduler dump.
+    ///
+    /// Kept separate from `kernel.lockup-detector.diagnostic-query-timeout-ms`, which
+    /// governs fatal cross-CPU context queries (and may be raised far higher to avoid
+    /// query timeouts).
+    ///
+    /// When 0, only a single non-blocking acquisition attempt is made.
+    #[option("kernel.lockup-detector.scheduler-dump-timeout-ms", default = 10)]
+    pub lockup_detector_scheduler_dump_timeout_ms: u64,
+
     /// This option enables verbose logging from the memory limit library.
     #[option("kernel.memory-limit-dbg", default = true)]
     pub memory_limit_dbg: bool,

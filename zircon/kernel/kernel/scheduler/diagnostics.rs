@@ -6,15 +6,18 @@
 
 use super::profile::{EffectiveProfile, SchedDiscipline};
 use super::{
-    QueueLockGuard, QueueLockIrqSaveGuard, RawFileWriter, SchedDuration, SchedTime,
+    QueueLockBusy, QueueLockGuard, QueueLockIrqSaveGuard, RawFileWriter, SchedDuration, SchedTime,
     SchedUtilization, SchedWeight, Scheduler, cpu_stats_get, peek_is_idle, scheduler_get,
     thread_name,
 };
-use crate::kconcurrent::{ChainLockTransaction, DONE, NO_IRQ_SAVE_OPTION, clt_tag};
+use crate::kconcurrent::{
+    ChainLockTransaction, DONE, NO_IRQ_SAVE_OPTION, TransactionResult, clt_tag,
+};
 use crate::kernel::percpu::PerCpu;
 use crate::kernel::stats::CpuStats;
 use crate::kernel::thread::Thread;
 use crate::kernel::types::cpu_num_t as CpuNum;
+use crate::platform_rs::timer::DurationBoot;
 use core::fmt::Write;
 use core::mem::MaybeUninit;
 use fbl::NameArray;
@@ -251,15 +254,38 @@ impl Scheduler {
     }
 }
 
+/// Outcome of [`Scheduler::try_dump_with_active_thread_to`].
+#[must_use]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TryDumpResult {
+    /// Acquired `queue_lock_` and wrote the run queue and active thread diagnostics.
+    Dumped,
+    /// The calling CPU already held `queue_lock_`, so acquisition failed immediately.
+    SelfHeld,
+    /// Another CPU (`< PerCpu::processor_count()`) held `queue_lock_` when the wait ended.
+    HeldBy(CpuNum),
+    /// Acquisition failed without observing a valid holder CPU (for example, `queue_lock_` was
+    /// observed unlocked when reading the relaxed holder snapshot).
+    HolderUnknown,
+}
+
 impl Scheduler {
     /// Dumps the state of the run queue to stdout.
     ///
+    /// # Panics
+    ///
+    /// Panics if interrupts are not disabled or if a `ChainLockTransaction` is already active on
+    /// the calling CPU.
+    ///
     /// # Safety
-    /// Interrupts must be disabled, `queue_lock_` must not be held, and `stdout()` must be
-    /// initialized.
+    ///
+    /// `queue_lock_` must not be held on the calling CPU, and `stdout()` must be initialized.
     #[inline]
     pub unsafe fn dump(&self, queue_state_only: bool) {
-        // SAFETY: Forwarded from the caller; `stdout()` points to `gStdout`.
+        // SAFETY: The caller guarantees `queue_lock_` is not held and `stdout()` is initialized;
+        // `stdout()` points to `gStdout`, whose `DLog` write callback defers signaling under the
+        // active `ChainLockTransaction` established in `dump_to` without mutating `self`'s run
+        // queues, releasing `queue_lock_`, or re-enabling interrupts.
         unsafe { self.dump_to(libc::stdio::stdout(), queue_state_only) };
     }
 }
@@ -537,13 +563,131 @@ impl Scheduler {
 }
 
 impl Scheduler {
-    /// Dumps the state of the run queue to `output_target`.
+    /// Dumps the scheduler header and, unless `queue_state_only` is true, the active and queued
+    /// threads to `output_target`.
     ///
     /// # Safety
-    /// Interrupts must be disabled, `queue_lock_` must not be held on the calling CPU, no
-    /// `ChainLockTransaction` may be active on the calling CPU, and `output_target` must point to a
-    /// valid `FILE` for the duration of the call.
-    pub unsafe fn dump_to(&self, output_target: *mut libc::stdio::FILE, queue_state_only: bool) {
+    ///
+    /// - The caller must hold `self`'s `queue_lock_` with interrupts disabled.
+    /// - `output_target` must satisfy `libc::stdio::FILE::write_raw` (non-null, properly aligned,
+    ///   pointing to an initialized `FILE` whose `write` and `ptr` fields experience no concurrent
+    ///   writes for the duration of the call), and its `write` callback must be sound to invoke
+    ///   with `(ptr, data, len)` while interrupts are disabled and `queue_lock_` is held, without
+    ///   mutating or forming conflicting `&mut` aliases to `self`'s `queue_lock_`-guarded state,
+    ///   invalidating `active_thread` or queued threads, releasing `queue_lock_`, or re-enabling
+    ///   interrupts (for `stdout()` / `DLog`, an active `ChainLockTransaction` on the calling
+    ///   CPU).
+    unsafe fn dump_to_locked(&self, output_target: *mut libc::stdio::FILE, queue_state_only: bool) {
+        // SAFETY: The caller holds `queue_lock_` and guarantees `output_target` is a valid `FILE`
+        // whose `write` callback is sound in this locked context.
+        unsafe {
+            self.dump_header(output_target);
+        }
+
+        if !queue_state_only {
+            // SAFETY:
+            // - The caller holds `queue_lock_`, synchronizing access to `active_thread` and
+            //   the three run queues (`critical_deadline_run_queue`, `deadline_run_queue`,
+            //   and `fair_run_queue`) and ensuring no `&mut RunQueue` exists during the
+            //   iteration.
+            // - `self.state.get()` and `&*run_queue`: `self.state` holds initialized
+            //   `RunQueue` fields, so `&*run_queue` forms a valid shared reference for
+            //   `front_cursor()`.
+            // - `assert_in_scheduler` and `dump_thread`: `active_thread` (if non-null) and
+            //   each `thread` yielded by `front_cursor()` are valid `Thread`s belonging to
+            //   `self`; by caller contract on `output_target`'s `write` callback, neither call
+            //   mutates `self`'s run queues, releases `queue_lock_`, or re-enables interrupts.
+            unsafe {
+                let state = self.state.get();
+                let active_thread = (*state).active_thread;
+                if !active_thread.is_null() {
+                    self.assert_in_scheduler(active_thread);
+                    self.dump_thread(output_target, active_thread, true);
+                }
+                for run_queue in [
+                    &raw const (*state).critical_deadline_run_queue,
+                    &raw const (*state).deadline_run_queue,
+                    &raw const (*state).fair_run_queue,
+                ] {
+                    let mut cursor = (&*run_queue).front_cursor();
+                    while cursor.is_valid() {
+                        let thread = cursor.as_raw_ptr();
+                        self.assert_in_scheduler(thread);
+                        self.dump_thread(output_target, thread, false);
+                        cursor.move_next();
+                    }
+                }
+            }
+        }
+    }
+
+    /// Dumps info about the currently active thread (if any) to `output_target`.
+    ///
+    /// # Safety
+    ///
+    /// - The caller must hold `self`'s `queue_lock_` with interrupts disabled.
+    /// - `output_target` must satisfy `libc::stdio::FILE::write_raw` (non-null, properly aligned,
+    ///   pointing to an initialized `FILE` whose `write` and `ptr` fields experience no concurrent
+    ///   writes for the duration of the call), and its `write` callback must be sound to invoke
+    ///   with `(ptr, data, len)` while interrupts are disabled and `queue_lock_` is held, without
+    ///   mutating or forming conflicting `&mut` aliases to `self`'s `queue_lock_`-guarded state,
+    ///   invalidating `active_thread` or queued threads, releasing `queue_lock_`, or re-enabling
+    ///   interrupts (for `stdout()` / `DLog`, an active `ChainLockTransaction` on the calling
+    ///   CPU).
+    unsafe fn dump_active_thread_locked(&self, output_target: *mut libc::stdio::FILE) {
+        // SAFETY:
+        // - `(*self.state.get()).active_thread`: `queue_lock_` is held, synchronizing reads of
+        //   `self.state` and keeping `active_thread` (when non-null) live and valid across the
+        //   writes below (by caller contract on `output_target`'s `write` callback).
+        // - `assert_in_scheduler`, `Thread::pid_ptr`, `Thread::tid_ptr`, and
+        //   `Thread::user_thread_ptr`: `active_thread` is non-null, valid, and belongs to `self`.
+        // - `*ut`: `active_thread` is already scheduled, so `set_usermode_thread` + `resume()`
+        //   under the thread lock happened-before the relaxed load in `Thread::user_thread_ptr`,
+        //   and `Thread::user_thread` holds a strong `RefPtr<ThreadDispatcher>` for `Thread`'s
+        //   lifetime (kept live under `queue_lock_`), so `ut` points to a valid `ThreadDispatcher`
+        //   and `ProcessDispatcher`.
+        // - `RawFileWriter(output_target)`: `output_target` satisfies the caller's `# Safety`
+        //   contract.
+        unsafe {
+            let active_thread = (*self.state.get()).active_thread;
+            if !active_thread.is_null() {
+                self.assert_in_scheduler(active_thread);
+                let mut writer = RawFileWriter(output_target);
+                let _ = writeln!(
+                    writer,
+                    "thread: pid={} tid={}",
+                    Thread::pid_ptr(active_thread),
+                    Thread::tid_ptr(active_thread),
+                );
+                let ut = Thread::user_thread_ptr(active_thread);
+                if !ut.is_null() {
+                    let name = NameArray::<ZX_MAX_NAME_LEN>::from_fill(|name| {
+                        let status = (*ut).process().get_name(name);
+                        debug_assert!(status.is_ok());
+                    });
+                    let _ = writeln!(writer, "process: name={}", name);
+                }
+            }
+        }
+    }
+
+    /// Dumps the state of the run queue to `output_target`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if interrupts are not disabled or if a `ChainLockTransaction` is already active on
+    /// the calling CPU.
+    ///
+    /// # Safety
+    ///
+    /// `queue_lock_` must not be held on the calling CPU, and `output_target` must satisfy
+    /// `libc::stdio::FILE::write_raw` (non-null, properly aligned, pointing to an initialized
+    /// `FILE` whose `write` and `ptr` fields experience no concurrent writes for the duration of
+    /// the call), with a `write` callback sound to invoke with interrupts disabled, `queue_lock_`
+    /// held, and an active `ChainLockTransaction` without mutating or forming conflicting `&mut`
+    /// aliases to `self`'s `queue_lock_`-guarded state, invalidating `active_thread` or queued
+    /// threads, releasing `queue_lock_`, or re-enabling interrupts.
+    unsafe fn dump_to(&self, output_target: *mut libc::stdio::FILE, queue_state_only: bool) {
         // We're about to acquire the `queue_lock` and write some things.
         // Depending on the output target, writing may end up calling `DLog::write`,
         // which may call `Event::Signal`, which may re-enter the Scheduler. If that
@@ -560,98 +704,91 @@ impl Scheduler {
             clt_tag!("Scheduler::Dump"),
             |_token| {
                 let sched = core::ptr::from_ref(self).cast_mut();
-                // SAFETY: `self` is valid, interrupts are disabled by caller contract,
-                // and `queue_lock_` is not already held.
+                // SAFETY: `self` is valid, `NO_IRQ_SAVE_OPTION` asserted `ints_disabled()` above,
+                // and `queue_lock_` is not already held by caller contract.
                 let _guard = unsafe { QueueLockGuard::acquire(sched) };
-
-                // SAFETY: `_guard` holds `queue_lock_`.
-                unsafe {
-                    self.dump_header(output_target);
-                }
-
-                if !queue_state_only {
-                    // SAFETY:
-                    // - `_guard` holds `queue_lock_`, synchronizing access to `active_thread` and
-                    //   the three run queues (`critical_deadline_run_queue`, `deadline_run_queue`,
-                    //   and `fair_run_queue`) and ensuring no `&mut RunQueue` exists during the
-                    //   iteration.
-                    // - `self.state.get()` and `&*run_queue`: `self.state` holds initialized
-                    //   `RunQueue` fields, so `&*run_queue` forms a valid shared reference for
-                    //   `front_cursor()`.
-                    // - `assert_in_scheduler` and `dump_thread`: `active_thread` (if non-null) and
-                    //   each `thread` yielded by `front_cursor()` are valid `Thread`s belonging to
-                    //   `self`, and neither call mutates the run queues or releases `queue_lock_`.
-                    unsafe {
-                        let state = self.state.get();
-                        let active_thread = (*state).active_thread;
-                        if !active_thread.is_null() {
-                            self.assert_in_scheduler(active_thread);
-                            self.dump_thread(output_target, active_thread, true);
-                        }
-                        for run_queue in [
-                            &raw const (*state).critical_deadline_run_queue,
-                            &raw const (*state).deadline_run_queue,
-                            &raw const (*state).fair_run_queue,
-                        ] {
-                            let mut cursor = (&*run_queue).front_cursor();
-                            while cursor.is_valid() {
-                                let thread = cursor.as_raw_ptr();
-                                self.assert_in_scheduler(thread);
-                                self.dump_thread(output_target, thread, false);
-                                cursor.move_next();
-                            }
-                        }
-                    }
-                }
-
+                // SAFETY: `_guard` holds `queue_lock_`, a `ChainLockTransaction` is active, and
+                // `output_target` satisfies the caller's `# Safety` contract.
+                unsafe { self.dump_to_locked(output_target, queue_state_only) };
                 DONE
             },
         );
     }
 
-    /// Dumps info about the currently active thread (if any) to `output_target`.
+    /// Dumps the run queue state and active thread info to `output_target` in a single
+    /// `queue_lock_` acquisition, waiting at most `timeout` on the boot timeline before giving up.
+    /// Always tries once first; if that fails, returns immediately without waiting when the
+    /// calling CPU already holds `queue_lock_` or `timeout <= 0`.
+    ///
+    /// Intended for diagnostic paths such as `lockup_detector`, where the target CPU (or another
+    /// wedged CPU) may be hung while holding `queue_lock_`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if interrupts are not disabled or if a `ChainLockTransaction` is already active on
+    /// the calling CPU.
     ///
     /// # Safety
-    /// Interrupts must be disabled, `queue_lock_` must not be held on the calling CPU, no
-    /// `ChainLockTransaction` may be active on the calling CPU, and `output_target` must point to a
-    /// valid `FILE` for the duration of the call.
-    pub unsafe fn dump_active_thread_to(&self, output_target: *mut libc::stdio::FILE) {
+    ///
+    /// `output_target` must satisfy `libc::stdio::FILE::write_raw` (non-null, properly aligned,
+    /// pointing to an initialized `FILE` whose `write` and `ptr` fields experience no concurrent
+    /// writes for the duration of the call), with a `write` callback sound to invoke with
+    /// interrupts disabled, `queue_lock_` held, and an active `ChainLockTransaction` without
+    /// mutating or forming conflicting `&mut` aliases to `self`'s `queue_lock_`-guarded state,
+    /// invalidating `active_thread` or queued threads, releasing `queue_lock_`, or re-enabling
+    /// interrupts.
+    ///
+    /// # Correctness
+    ///
+    /// The calling CPU must not hold any *other* scheduler's `queue_lock_` (which would violate
+    /// `Scheduler::queue_lock_`'s non-nesting rule). Holding `self`'s own `queue_lock_` is
+    /// permitted only to return [`TryDumpResult::SelfHeld`] immediately (e.g., in tests or
+    /// bounded self-held checks).
+    pub unsafe fn try_dump_with_active_thread_to(
+        &self,
+        output_target: *mut libc::stdio::FILE,
+        timeout: DurationBoot,
+    ) -> TryDumpResult {
         // See comment in `dump_to`.
         //
         // TODO(https://fxbug.dev/331847876): Remove this hack once we have a better
         // solution to scheduler re-entrancy issues.
         ChainLockTransaction::until_done(
             NO_IRQ_SAVE_OPTION,
-            clt_tag!("Scheduler::DumpActiveThread"),
+            clt_tag!("Scheduler::TryDump"),
             |_token| {
                 let sched = core::ptr::from_ref(self).cast_mut();
-                // SAFETY: `self` is valid, interrupts are disabled by caller contract,
-                // and `queue_lock_` is not already held.
-                let _guard = unsafe { QueueLockGuard::acquire(sched) };
-                // SAFETY: `output_target` is valid and `_guard` holds `queue_lock_`.
-                unsafe {
-                    let active_thread = (*self.state.get()).active_thread;
-                    if !active_thread.is_null() {
-                        self.assert_in_scheduler(active_thread);
-                        let mut writer = RawFileWriter(output_target);
-                        let _ = writeln!(
-                            writer,
-                            "thread: pid={} tid={}",
-                            Thread::pid_ptr(active_thread),
-                            Thread::tid_ptr(active_thread),
-                        );
-                        let ut = Thread::user_thread_ptr(active_thread);
-                        if !ut.is_null() {
-                            let name = NameArray::<ZX_MAX_NAME_LEN>::from_fill(|name| {
-                                let status = (*ut).process().get_name(name);
-                                debug_assert!(status.is_ok());
-                            });
-                            let _ = writeln!(writer, "process: name={}", name);
-                        }
+                // SAFETY:
+                // - `self` is a valid, initialized `Scheduler` with no conflicting `&mut`
+                //   aliasing, and remains live for the duration of this call (`_guard` is dropped
+                //   before returning).
+                // - `NO_IRQ_SAVE_OPTION` unconditionally asserted `ints_disabled()` above, and
+                //   interrupts remain disabled until `_guard` drops (`dump_to_locked` and
+                //   `dump_active_thread_locked` do not re-enable interrupts or manually release
+                //   `queue_lock_`).
+                let _guard = match unsafe {
+                    QueueLockGuard::try_acquire_with_timeout(sched, timeout, ksync::source_tag!())
+                } {
+                    Ok(guard) => guard,
+                    Err(QueueLockBusy::SelfHeld) => {
+                        return TransactionResult::Value(TryDumpResult::SelfHeld);
                     }
+                    Err(QueueLockBusy::HeldBy(holder)) => {
+                        return TransactionResult::Value(TryDumpResult::HeldBy(holder));
+                    }
+                    Err(QueueLockBusy::HolderUnknown) => {
+                        return TransactionResult::Value(TryDumpResult::HolderUnknown);
+                    }
+                };
+                // SAFETY: `_guard` holds `queue_lock_` with interrupts disabled, a
+                // `ChainLockTransaction` is active on this CPU, and `output_target` satisfies the
+                // caller's `# Safety` contract.
+                unsafe {
+                    self.dump_to_locked(output_target, false);
+                    self.dump_active_thread_locked(output_target);
                 }
-                DONE
+                TransactionResult::Value(TryDumpResult::Dumped)
             },
-        );
+        )
     }
 }

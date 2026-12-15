@@ -8,12 +8,13 @@
 
 #[cfg(target_arch = "aarch64")]
 use core::mem::MaybeUninit;
+use core::sync::atomic::Ordering;
 
-#[cfg(target_arch = "x86_64")]
 use boot_options::BootOptions;
 use libc::stdio::{FILE, fprintf};
 use zx_status::Status;
 
+use super::LockupDetectorState;
 #[cfg(target_arch = "x86_64")]
 use crate::arch_rs::InterruptDisableGuard;
 #[cfg(target_arch = "aarch64")]
@@ -22,9 +23,9 @@ use crate::arch_rs::arm64::dap::{
 };
 #[cfg(target_arch = "aarch64")]
 use crate::arch_rs::arm64::{arm64_mmu_translate, vm::is_kernel_address};
-use crate::arch_rs::ints_disabled as arch_ints_disabled;
 #[cfg(target_arch = "x86_64")]
 use crate::arch_rs::x86::arch::print_frame_to;
+use crate::arch_rs::{curr_cpu_num as arch_curr_cpu_num, ints_disabled as arch_ints_disabled};
 #[cfg(target_arch = "x86_64")]
 use crate::backtrace::GLOBAL_CPU_CONTEXT_EXCHANGE;
 #[cfg(target_arch = "aarch64")]
@@ -32,14 +33,34 @@ use crate::backtrace::{Backtrace, FrameType};
 use crate::kernel::percpu::PerCpu;
 #[cfg(target_arch = "x86_64")]
 use crate::kernel::scheduler;
+use crate::kernel::scheduler::TryDumpResult;
 use crate::kernel::stats::CpuStats;
-use crate::kernel::types::cpu_num_t;
 #[cfg(target_arch = "x86_64")]
-use crate::kernel::types::{INVALID_CPU, cpu_mask_t, cpu_num_to_mask, remove_cpu_from_mask};
+use crate::kernel::types::INVALID_CPU;
+use crate::kernel::types::cpu_num_t;
 #[cfg(target_arch = "aarch64")]
 use crate::kernel::types::{PAddr, VAddr};
 #[cfg(target_arch = "x86_64")]
+use crate::kernel::types::{cpu_mask_t, cpu_num_to_mask, remove_cpu_from_mask};
+#[cfg(target_arch = "x86_64")]
 use crate::platform_rs::timer::DurationMono;
+use crate::platform_rs::timer::{DurationBoot, zx_msec};
+
+/// Returns the maximum time `dump_common_diagnostics` waits to acquire a suspect CPU's scheduler
+/// `queue_lock_` before skipping the scheduler dump.
+///
+/// The suspect CPU (or another wedged CPU) may be hung while holding `queue_lock_`. Spinning
+/// unconditionally here would wedge the checker CPU with interrupts disabled while holding
+/// `current_checker_id`, masking the original lockup until a third CPU panics on the checker.
+///
+/// Kept separate from `kernel.lockup-detector.diagnostic-query-timeout-ms`, which governs fatal
+/// cross-CPU context queries (default 100 ms, 0 disables querying, and tests set it to 10^9 ms so
+/// queries do not time out).
+fn scheduler_dump_timeout() -> DurationBoot {
+    let ms = i64::try_from(BootOptions::get().lockup_detector_scheduler_dump_timeout_ms)
+        .unwrap_or(i64::MAX);
+    DurationBoot(zx_msec(ms))
+}
 
 /// How bad the condition being reported is: an [`Oops`](Self::Oops) is logged, while a
 /// [`Fatal`](Self::Fatal) condition is written to the crashlog before the system reboots.
@@ -362,12 +383,77 @@ pub unsafe fn dump_registers_and_backtrace(
 #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64", target_arch = "riscv64")))]
 compile_error!("Unknown architecture!");
 
+/// Reports that `cpu`'s scheduler `queue_lock_` could not be acquired within the diagnostic
+/// timeout, including the observed holder CPU (if known, and `< PerCpu::processor_count()`) and
+/// its outermost tracked critical section name.
+///
+/// # Safety
+///
+/// `output_target` must satisfy `libc::stdio::FILE::write_raw` (non-null, properly aligned,
+/// pointing to an initialized `FILE` whose `write` and `ptr` fields experience no concurrent
+/// writes for the duration of the call), and its `write` callback must be sound to invoke in the
+/// caller's context (e.g., with interrupts disabled and no scheduler `queue_lock_` held when
+/// `output_target` is `stdout()`).
+unsafe fn report_queue_lock_busy(
+    cpu: cpu_num_t,
+    holder: Option<cpu_num_t>,
+    output_target: *mut FILE,
+) {
+    if let Some(holder) = holder {
+        debug_assert!((holder as usize) < PerCpu::processor_count());
+        // Relaxed load suffices: `name` is best-effort diagnostic context pointing to a `'static`
+        // C string (see `HeartbeatLockupChecker::perform_check`).
+        let holder_name =
+            LockupDetectorState::get(holder).critical_section.name.load(Ordering::Relaxed);
+        let holder_name_ptr =
+            if holder_name.is_null() { c"unknown".as_ptr() } else { holder_name.cast_const() };
+        // SAFETY: `output_target` is a valid, initialized `FILE` per caller contract; the format
+        // string's `%u` conversions match `cpu_num_t` (`u32`) and `%s` matches `holder_name_ptr`,
+        // which is a NUL-terminated `'static` C string (either `c"unknown"` or by
+        // `CriticalSectionState::name`'s safety invariant).
+        unsafe {
+            fprintf(
+                output_target,
+                c"lockup_detector: skipping scheduler dump for CPU-%u: queue_lock held by CPU-%u \
+                  (outermost critical section: %s)\n"
+                    .as_ptr(),
+                cpu,
+                holder,
+                holder_name_ptr,
+            );
+        }
+    } else {
+        // SAFETY: `output_target` is a valid, initialized `FILE` per caller contract, and the
+        // format string's `%u` conversion matches `cpu_num_t` (`u32`).
+        unsafe {
+            fprintf(
+                output_target,
+                c"lockup_detector: skipping scheduler dump for CPU-%u: queue_lock busy \
+                  (holder unknown)\n"
+                    .as_ptr(),
+                cpu,
+            );
+        }
+    }
+}
+
+/// # Panics
+///
+/// Panics if a `ChainLockTransaction` is already active on the calling CPU (or if interrupts are
+/// not disabled when dumping the scheduler).
+///
 /// # Safety
 ///
 /// Interrupts must be disabled on the calling CPU, `(cpu as usize) < PerCpu::processor_count()`,
-/// `output_target` must point to a valid `FILE` for the duration of the call, `cpu`'s scheduler
-/// `queue_lock_` must not already be held on the calling CPU, and no `ChainLockTransaction` may
-/// be active on the calling CPU. When `severity == FailureSeverity::Fatal`:
+/// no scheduler's `queue_lock_` may be held on the calling CPU, and `output_target` must satisfy
+/// `libc::stdio::FILE::write_raw` (non-null, properly aligned, pointing to an initialized `FILE`
+/// whose `write` and `ptr` fields experience no concurrent writes for the duration of the call),
+/// with a `write` callback sound to invoke with interrupts disabled (both outside a
+/// `ChainLockTransaction` and while holding `queue_lock_` inside an active `ChainLockTransaction`
+/// without mutating or forming conflicting `&mut` aliases to `cpu`'s `queue_lock_`-guarded state,
+/// invalidating `active_thread` or queued threads, releasing `queue_lock_`, or re-enabling
+/// interrupts). When `severity == FailureSeverity::Fatal`:
+///
 /// - `cpu` must be distinct from the calling CPU, and the system must be on a terminal kernel
 ///   panic path.
 /// - On `aarch64`, `cpu` must stay powered up for the duration of the call.
@@ -401,12 +487,33 @@ pub(super) unsafe fn dump_common_diagnostics(
         )
     };
 
-    // SAFETY: The caller guarantees interrupts are disabled, `output_target` is a valid `FILE`,
-    // `cpu`'s scheduler `queue_lock_` is not held on the calling CPU, and no
-    // `ChainLockTransaction` is active on the calling CPU.
-    unsafe {
-        percpu.scheduler.dump_to(output_target, false);
-        percpu.scheduler.dump_active_thread_to(output_target);
+    // Bounded try-acquire prevents wedging the checker CPU (while holding `current_checker_id`)
+    // if `cpu` or another hung CPU holds `percpu.scheduler`'s `queue_lock_`.
+    // SAFETY: `output_target` satisfies the caller's `# Safety` contract (valid, initialized
+    // `FILE` whose `write` callback is sound while holding `queue_lock_` under an active
+    // `ChainLockTransaction`).
+    match unsafe {
+        percpu.scheduler.try_dump_with_active_thread_to(output_target, scheduler_dump_timeout())
+    } {
+        TryDumpResult::Dumped => {}
+        TryDumpResult::SelfHeld => {
+            // SAFETY: Per caller contract, `output_target` satisfies `FILE::write_raw`, its
+            // callback is sound with interrupts disabled outside a `ChainLockTransaction`, and no
+            // scheduler `queue_lock_` is held (unreachable per contract, reported defensively).
+            unsafe { report_queue_lock_busy(cpu, Some(arch_curr_cpu_num()), output_target) };
+        }
+        TryDumpResult::HeldBy(holder) => {
+            // SAFETY: Per caller contract, `output_target` satisfies `FILE::write_raw`, its
+            // callback is sound with interrupts disabled outside a `ChainLockTransaction`, and no
+            // scheduler `queue_lock_` is held.
+            unsafe { report_queue_lock_busy(cpu, Some(holder), output_target) };
+        }
+        TryDumpResult::HolderUnknown => {
+            // SAFETY: Per caller contract, `output_target` satisfies `FILE::write_raw`, its
+            // callback is sound with interrupts disabled outside a `ChainLockTransaction`, and no
+            // scheduler `queue_lock_` is held.
+            unsafe { report_queue_lock_busy(cpu, None, output_target) };
+        }
     }
 
     if severity == FailureSeverity::Fatal {

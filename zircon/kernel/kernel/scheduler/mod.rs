@@ -302,7 +302,7 @@ mod profile;
 mod reschedule;
 mod run_queue;
 pub use bandwidth_reservation::BandwidthReservationCache;
-pub use diagnostics::get_projected_cpu_stats;
+pub use diagnostics::{TryDumpResult, get_projected_cpu_stats};
 pub use fair_starvation::{FairStarvationReport, fair_starvation_init};
 pub use pi::{
     PiNode, PiNodeRef, join_node_to_pi_graph, split_node_from_pi_graph,
@@ -633,6 +633,13 @@ impl ksync::LockClass for SchedulerQueueLockClass {
 
 #[allow(improper_ctypes)]
 unsafe extern "C" {
+    /// Returns a pointer to `scheduler`'s `queue_lock_` capability, layout-compatible with
+    /// `KMonitoredSpinlock<SchedulerQueueLockClass>` and valid for the lifetime of `*scheduler`.
+    ///
+    /// # Safety
+    ///
+    /// `scheduler` must be non-null, properly aligned, and point to a live, initialized
+    /// `Scheduler`.
     fn cpp_scheduler_get_queue_lock(
         scheduler: *const Scheduler,
     ) -> *const crate::ksync_kernel::KMonitoredSpinlock<SchedulerQueueLockClass>;
@@ -2249,6 +2256,25 @@ impl Scheduler {
     }
 }
 
+/// Reason [`QueueLockGuard::try_acquire_with_timeout`] returned without acquiring `queue_lock_`.
+enum QueueLockBusy {
+    SelfHeld,
+    HeldBy(CpuNum),
+    HolderUnknown,
+}
+
+impl QueueLockBusy {
+    fn from_holder(holder: CpuNum, curr_cpu: CpuNum) -> Self {
+        if holder == curr_cpu {
+            Self::SelfHeld
+        } else if holder != INVALID_CPU && (holder as usize) < PerCpu::processor_count() {
+            Self::HeldBy(holder)
+        } else {
+            Self::HolderUnknown
+        }
+    }
+}
+
 // RAII lock helper
 //
 // TODO(https://fxbug.dev/537458631): The C++ shim acquires the underlying
@@ -2274,6 +2300,85 @@ impl QueueLockGuard {
             cpp_scheduler_lock_queue(scheduler);
         }
         Self { scheduler }
+    }
+
+    /// Attempts to acquire `scheduler`'s queue lock without blocking indefinitely,
+    /// waiting up to `timeout` on the boot timeline before giving up.
+    ///
+    /// Always performs at least one acquisition attempt even if `timeout <= 0`; if
+    /// that attempt fails, returns immediately without waiting when the calling CPU
+    /// already holds `queue_lock_` or `timeout <= 0`. Returns `Ok(guard)` if acquired
+    /// (with `scheduler`'s `queue_lock_` held by the calling CPU until `guard` is
+    /// dropped), or `Err(QueueLockBusy)` describing the relaxed holder snapshot.
+    ///
+    /// # Safety
+    ///
+    /// - `scheduler` must be non-null, properly aligned, and point to a live, initialized
+    ///   `Scheduler` instance with no conflicting `&mut Scheduler` references, remaining live
+    ///   until any returned `Ok(guard)` is dropped.
+    /// - Interrupts must already be disabled on the calling CPU and must remain
+    ///   disabled until any returned `Ok(guard)` is dropped.
+    /// - On `Ok(guard)`, the caller must not leak (`core::mem::forget`) `guard`
+    ///   before re-enabling interrupts, blocking, or migrating, and must not
+    ///   manually release `scheduler`'s `queue_lock_` while `guard` is alive.
+    ///
+    /// # Correctness
+    ///
+    /// The calling CPU must not hold any *other* scheduler's `queue_lock_` (holding
+    /// `scheduler`'s own lock returns `Err(QueueLockBusy::SelfHeld)` immediately).
+    unsafe fn try_acquire_with_timeout(
+        scheduler: *mut Scheduler,
+        timeout: crate::platform_rs::timer::DurationBoot,
+        tag: ksync::SourceTag,
+    ) -> Result<Self, QueueLockBusy> {
+        debug_assert!(crate::arch_rs::ints_disabled());
+        // SAFETY: By caller contract, `scheduler` is non-null, properly aligned, and points to a
+        // live, initialized `Scheduler` with no conflicting `&mut Scheduler`, so calling
+        // `cpp_scheduler_get_queue_lock(scheduler)` is sound and dereferencing its returned
+        // pointer (`&*...`) yields a valid shared reference to the initialized, aligned
+        // `queue_lock_` member (layout-compatible with `KMonitoredSpinlock`, without forming a
+        // `&Scheduler` reference).
+        let lock = unsafe { &*cpp_scheduler_get_queue_lock(scheduler) }.raw_mutex();
+        // SAFETY: Interrupts are disabled per caller contract; if acquired, `Self` owns the lock
+        // and releases it on drop via `cpp_scheduler_unlock_queue` (which invokes
+        // `MonitoredSpinLock::Release` -> `release_raw` on the same underlying spinlock), while
+        // the caller upholds the temporal and drop obligations until drop.
+        if unsafe { lock.try_acquire(tag) }.is_acquired() {
+            return Ok(Self { scheduler });
+        }
+        let holder = lock.holder_cpu();
+        let curr_cpu = crate::arch_rs::curr_cpu_num();
+        // With interrupts disabled, if this CPU already holds `queue_lock_` it
+        // cannot be released while spinning here, so fail fast instead of waiting.
+        if timeout.0 <= 0 || holder == curr_cpu {
+            return Err(QueueLockBusy::from_holder(holder, curr_cpu));
+        }
+        // Convert the timeout once to boot ticks instead of scaling on every poll via
+        // `current_boot_time()`. Boot ticks stay advancing even if the monotonic clock is paused,
+        // unlike `LoopLimiter` (which reads `timer_current_mono_ticks()`).
+        let relative_ticks = crate::platform_rs::timer::timer_get_ticks_to_time_ratio()
+            .inverse()
+            .scale::<{ affine::Round::DOWN }>(timeout.0);
+        let deadline =
+            crate::platform_rs::timer::timer_current_boot_ticks().0.saturating_add(relative_ticks);
+        loop {
+            loop {
+                if crate::platform_rs::timer::timer_current_boot_ticks().0 >= deadline {
+                    return Err(QueueLockBusy::from_holder(lock.holder_cpu(), curr_cpu));
+                }
+                libarch::r#yield();
+                if lock.is_unlocked() {
+                    break;
+                }
+            }
+            // SAFETY: Interrupts remain disabled per caller contract; if acquired, `Self` owns the
+            // lock and releases it on drop via `cpp_scheduler_unlock_queue`
+            // (`MonitoredSpinLock::Release` -> `release_raw`), while the caller upholds the
+            // temporal and drop obligations until drop.
+            if unsafe { lock.try_acquire(tag) }.is_acquired() {
+                return Ok(Self { scheduler });
+            }
+        }
     }
 
     /// Borrows the locked scheduler's `PowerState` for at most the lifetime of this guard.
@@ -3490,7 +3595,7 @@ struct RawFileWriter(*mut libc::stdio::FILE);
 impl core::fmt::Write for RawFileWriter {
     fn write_str(&mut self, s: &str) -> core::fmt::Result {
         // SAFETY: Construction of `RawFileWriter` in `dump_header`, `dump_thread`,
-        // `dump_active_thread_to`, and `dump_fair_starvation` requires `self.0` to point to a
+        // `dump_active_thread_locked`, and `dump_fair_starvation` requires `self.0` to point to a
         // valid, initialized `FILE` whose `write` callback is sound to invoke for the duration of
         // the call.
         if unsafe { libc::stdio::FILE::write_raw(self.0, s.as_bytes()) } < 0 {
