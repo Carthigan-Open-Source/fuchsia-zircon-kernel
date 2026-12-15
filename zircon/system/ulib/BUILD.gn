@@ -65,7 +65,6 @@ group("tests") {
     "region-alloc:tests",
     "runtests-utils:tests",
     "sysmem-version:tests",
-    "test-exceptions:tests",
     "trace-engine:tests",
     "trace-provider:tests",
     "trace-reader:tests",

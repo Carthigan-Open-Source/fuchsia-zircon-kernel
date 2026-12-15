@@ -10,7 +10,6 @@ package(default_applicable_licenses = ["//:license"])
 fx_cc_test_binary(
     name = "test-exceptions",
     srcs = ["exception-catcher-test.cc"],
-    gn_output_name = "test-exceptions-test",
     deps = [
         "//sdk/lib/fdio",
         "//zircon/system/ulib/test-exceptions",
