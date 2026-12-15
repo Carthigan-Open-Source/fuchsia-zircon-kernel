@@ -2006,13 +2006,177 @@ mod aspace_rs {
     /// those read, write and execute permissions.
     fn expect_page_perms(mapping: &VmMapping, base: usize, perms: &[ArchMmuFlags]) -> bool {
         let run = subtest!(|| {
-            assert_eq!(mapping.base().0, base);
-            assert_eq!(mapping.size(), perms.len() * PAGE_SIZE_USIZE);
+            assert_eq!(base, mapping.base().0);
+            assert_eq!(perms.len() * PAGE_SIZE_USIZE, mapping.size());
             for (i, &expected) in perms.iter().enumerate() {
-                expect_eq!(page_perms(mapping, base + i * PAGE_SIZE_USIZE), expected, "page {i}");
+                let actual = page_perms(mapping, base + i * PAGE_SIZE_USIZE);
+                if actual != expected {
+                    kprintln!("page {i}: expected {expected:#x}, got {actual:#x}");
+                }
+                assert_eq!(expected, actual);
             }
         });
         run()
+    }
+
+    /// Changes the protection of an 8 page mapping at `base`, whose pages are read and write, so
+    /// that it has several protection range transitions (`protect` ends at the end of the
+    /// mapping, spans transitions, and sets pages 4 and 7 to `other`), then unmaps its middle, a
+    /// prefix and a suffix, checking the permissions of every page after each step.
+    /// `mapping` is the mapping, in `root_vmar`. `ro` and `other` are the flags to protect with.
+    /// `other` differs in its permissions from `ro` and is allowed for `mapping`: read and write
+    /// for a user mapping, read and execute for a kernel mapping, which cannot gain write.
+    fn check_protection_ranges(
+        root_vmar: &VmAddressRegion,
+        mapping: &VmMapping,
+        base: usize,
+        ro: ArchMmuFlags,
+        other: ArchMmuFlags,
+    ) -> bool {
+        let run = subtest!(|| {
+            const R: ArchMmuFlags = ARCH_MMU_FLAG_PERM_READ;
+            const RW: ArchMmuFlags = ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE;
+            const PERMS: ArchMmuFlags =
+                ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE | ARCH_MMU_FLAG_PERM_EXECUTE;
+            // The permissions of the pages that `other` sets.
+            let o = other & PERMS;
+            let page = |i: usize| base + i * PAGE_SIZE_USIZE;
+            // The mapping that contains `va`, if there is one.
+            let mapping_at =
+                |va: usize| root_vmar.find_region(VAddr(va)).and_then(|r| r.into_vm_mapping());
+            assert_true!(expect_page_perms(mapping, base, &[RW; 8]));
+
+            // SAFETY: Every range has non-zero page-aligned size, page-aligned base (as
+            // `mapping.base()` is page-aligned), and lies within `mapping`. `ro` and `other` have
+            // no cache flags and are valid for `mapping`, which has no pages mapped in the aspace,
+            // nothing else accesses the range, and no Rust reference into that memory is live.
+            unsafe {
+                // A range inside the mapping adds two transitions.
+                assert_ok!(mapping.debug_protect(page(2), PAGE_SIZE_USIZE, ro));
+                assert_true!(expect_page_perms(mapping, base, &[RW, RW, R, RW, RW, RW, RW, RW]));
+                // A range that ends at the end of the mapping adds one transition and no end
+                // node.
+                assert_ok!(mapping.debug_protect(page(5), 3 * PAGE_SIZE_USIZE, ro));
+                assert_true!(expect_page_perms(mapping, base, &[RW, RW, R, RW, RW, R, R, R]));
+                // A range inside the mapping that merges with the end range removes the end
+                // transition.
+                assert_ok!(mapping.debug_protect(page(4), PAGE_SIZE_USIZE, ro));
+                assert_true!(expect_page_perms(mapping, base, &[RW, RW, R, RW, R, R, R, R]));
+                // A range that starts at a transition and has another one strictly inside it
+                // removes both.
+                assert_ok!(mapping.debug_protect(page(3), 2 * PAGE_SIZE_USIZE, ro));
+                assert_true!(expect_page_perms(mapping, base, &[RW, RW, R, R, R, R, R, R]));
+                // Two more ranges, of one page each, give the middle and the right mapping
+                // transitions to keep, copy and erase below.
+                assert_ok!(mapping.debug_protect(page(4), PAGE_SIZE_USIZE, other));
+                assert_ok!(mapping.debug_protect(page(7), PAGE_SIZE_USIZE, other));
+                assert_true!(expect_page_perms(mapping, base, &[RW, RW, R, R, o, R, R, o]));
+            }
+            let middle = [o, R, R, o];
+
+            // Unmap the middle, so the protection ranges are copied to the right mapping and
+            // erased from the left one.
+            // SAFETY: As above, and the range is a page-aligned strict subrange of the mapping.
+            assert_ok!(unsafe { mapping.debug_unmap(page(3), PAGE_SIZE_USIZE) });
+            let left = unwrap_some!(mapping_at(base));
+            assert_true!(expect_page_perms(&left, base, &[RW, RW, R]));
+            let right = unwrap_some!(mapping_at(page(4)));
+            assert_true!(expect_page_perms(&right, page(4), &middle));
+
+            // Unmap a prefix of the right mapping, which keeps its other protection ranges.
+            // SAFETY: As above.
+            assert_ok!(unsafe { right.debug_unmap(page(4), PAGE_SIZE_USIZE) });
+            let right = unwrap_some!(mapping_at(page(5)));
+            assert_true!(expect_page_perms(&right, page(5), &middle[1..]));
+
+            // Unmap a suffix of the right mapping and of the left one.
+            // SAFETY: As above.
+            assert_ok!(unsafe { right.debug_unmap(page(7), PAGE_SIZE_USIZE) });
+            let right = unwrap_some!(mapping_at(page(5)));
+            assert_true!(expect_page_perms(&right, page(5), &middle[1..3]));
+            let left = unwrap_some!(mapping_at(base));
+            // SAFETY: As above.
+            assert_ok!(unsafe { left.debug_unmap(page(2), PAGE_SIZE_USIZE) });
+            let left = unwrap_some!(mapping_at(base));
+            assert_true!(expect_page_perms(&left, base, &[RW, RW]));
+        });
+        run()
+    }
+
+    /// Tests the protection ranges of a mapping through `protect` and `unmap` of its ranges.
+    #[test]
+    fn vm_mapping_protection_ranges_test() {
+        let _scanner_disable = AutoVmScannerDisable::new();
+
+        let aspace = unwrap_some!(VmAspace::create(
+            Type::User,
+            &const { NameArray::from_bytes(b"test-aspace") }
+        ));
+        // Destroy the aspace, also if an assert below fails.
+        let aspace = DropGuard::new(aspace, |aspace| {
+            let status = aspace.destroy();
+            debug_assert!(status.is_ok());
+        });
+        let root_vmar = unwrap_some!(aspace.root_vmar());
+        let vmo = unwrap_ok!(VmObjectPaged::create(pmm::ALLOC_FLAG_ANY, 0, 8 * PAGE_SIZE));
+        let result = unwrap_ok!(root_vmar.create_vm_mapping_no_overwrite(
+            0,
+            8 * PAGE_SIZE_USIZE,
+            0,
+            0,
+            VmObjectPaged::into_vm_object(vmo),
+            0,
+            ARCH_RW_USER_FLAGS,
+        ));
+        assert_true!(check_protection_ranges(
+            &root_vmar,
+            &result.mapping,
+            result.base,
+            ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_USER,
+            ARCH_RW_USER_FLAGS,
+        ));
+
+        expect_ok!(DropGuard::dismiss(aspace).destroy());
+    }
+
+    /// Tests the protection ranges of a mapping that ends at the top of the address space.
+    #[test]
+    fn vm_mapping_protection_ranges_top_of_address_space_test() {
+        // Only the kernel aspace reaches the top, where `base() + size()` does not fit in a
+        // `usize`.
+        let _scanner_disable = AutoVmScannerDisable::new();
+
+        let size = 8 * PAGE_SIZE_USIZE;
+        // The last 8 pages are reserved in a private sub-VMAR, so nothing else allocates there.
+        let (sub_vmar, base) = unwrap_some!(reserve_kernel_aspace_top(size));
+        // Destroy the sub-VMAR and its mapping, also if an assert below fails.
+        let sub_vmar = DropGuard::new(sub_vmar, |sub_vmar| {
+            let status = sub_vmar.destroy();
+            debug_assert!(status.is_ok());
+        });
+        // The VMO has no pages, and the mapping never maps any.
+        let vmo = unwrap_ok!(VmObjectPaged::create(pmm::ALLOC_FLAG_ANY, 0, size as u64));
+        let mapping = unwrap_ok!(sub_vmar.create_vm_mapping_no_overwrite(
+            0,
+            size,
+            0,
+            vmar::flag::SPECIFIC
+                | vmar::flag::DEBUG_DYNAMIC_KERNEL_MAPPING
+                | vmar::flag::CAN_RWX_FLAGS,
+            VmObjectPaged::into_vm_object(vmo),
+            0,
+            ARCH_RW_FLAGS,
+        ))
+        .mapping;
+        assert_true!(check_protection_ranges(
+            &sub_vmar,
+            &mapping,
+            base,
+            ARCH_MMU_FLAG_PERM_READ,
+            ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_EXECUTE,
+        ));
+
+        expect_ok!(DropGuard::dismiss(sub_vmar).destroy());
     }
 
     /// Tests `VmAddressRegion::protect` of a suffix and all of a mapping at the aspace top.
@@ -2047,7 +2211,7 @@ mod aspace_rs {
             ARCH_RW_FLAGS,
         ))
         .mapping;
-        expect_true!(expect_page_perms(&mapping, base, &[RW; 8]));
+        assert_true!(expect_page_perms(&mapping, base, &[RW; 8]));
 
         // The last 4 pages, a suffix of the mapping that ends at the top.
         // SAFETY: The range is part of a mapping that has no pages mapped in the aspace, and that
@@ -2061,7 +2225,7 @@ mod aspace_rs {
             )
         };
         expect_ok!(status);
-        expect_true!(expect_page_perms(&mapping, base, &[RW, RW, RW, RW, R, R, R, R]));
+        assert_true!(expect_page_perms(&mapping, base, &[RW, RW, RW, RW, R, R, R, R]));
 
         // The whole mapping, which ends at the top, to RX, which differs from the suffix's R, so
         // that a leftover transition at page 4 fails. A kernel mapping cannot gain write.
@@ -2070,7 +2234,7 @@ mod aspace_rs {
             sub_vmar.protect(VAddr(base), 8 * PAGE_SIZE_USIZE, RX, VmAddressRegionOpChildren::No)
         };
         expect_ok!(status);
-        expect_true!(expect_page_perms(&mapping, base, &[RX; 8]));
+        assert_true!(expect_page_perms(&mapping, base, &[RX; 8]));
 
         expect_ok!(DropGuard::dismiss(sub_vmar).destroy());
     }

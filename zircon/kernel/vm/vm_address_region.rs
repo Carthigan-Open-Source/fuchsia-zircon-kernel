@@ -48,7 +48,7 @@ use fbl::{Canary, HasRefCount, NameArray, Recyclable, RefCounted, RefPtr, Uninit
 use kalloc::{AllocError, Allocator, DefaultAllocator};
 use kprint::kprint;
 use ksync::{KCell, KMutexGuard, LockToken};
-use pin_init::{PinInit, cast_pin_init, pin_data, pin_init, pinned_drop};
+use pin_init::{PinInit, pin_data, pin_init, pinned_drop};
 use vm_constants_rs as constants;
 use zx_status::Status;
 use zx_types::{
@@ -871,17 +871,6 @@ impl PinnedDrop for VmAddressRegion {
         // `PinnedDrop::drop` runs once, and it is not used after this.
         unsafe { ManuallyDrop::drop(this.subregions) };
     }
-}
-
-/// # Safety
-///
-/// Once initialized, the inner `T` must be dropped in place before its storage is deallocated or
-/// reused.
-pub(super) const unsafe fn pin_init_manually_drop<T, E>(
-    init: impl PinInit<T, E>,
-) -> impl PinInit<ManuallyDrop<T>, E> {
-    // SAFETY: `ManuallyDrop<T>` is `repr(transparent)` over `T`.
-    unsafe { cast_pin_init(init) }
 }
 
 /// Allocates a `kalloc::Box<MaybeUninit<T>>`, leaks it, and exposes the provenance of the leaked

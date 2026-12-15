@@ -18,7 +18,6 @@ use super::vm::{vm_get_zero_page_paddr, vm_ktrace_duration};
 use super::vm_address_region::{
     LifeCycleState, MemoryPriority, RegionCursorMut, RegionOrMappingCommon, RegionOwner,
     VmAddressRegion, VmAddressRegionOrMapping, VmAspaceGuard, allocate_exposed, flag, free_exposed,
-    pin_init_manually_drop,
 };
 use super::vm_aspace::{VmAspace, VmAspaceLockClass, VmAspaceRegionLockClass};
 use super::vm_cow_pages::DeferredOps;
@@ -27,6 +26,9 @@ use super::vm_object::{
 };
 use super::vm_object_paged::VmObjectPaged;
 use super::vm_object_physical::VmObjectPhysical;
+use crate::btree::{
+    BTree, Cursor as BTreeCursor, CursorMut as BTreeCursorMut, GlobalSlabAllocator, InsertError,
+};
 use crate::counters::define_kcounter;
 use crate::kernel::types::{PAddr, VAddr};
 use crate::ksync_kernel::CriticalMutexOrderedPolicy;
@@ -36,8 +38,8 @@ use bitflags::bitflags;
 use core::cell::{Cell, UnsafeCell};
 use core::cmp::{max, min};
 use core::hint;
-use core::marker::PhantomData;
-use core::mem::{ManuallyDrop, MaybeUninit, offset_of};
+use core::marker::PhantomPinned;
+use core::mem::{self, ManuallyDrop, MaybeUninit, offset_of};
 use core::ops::Deref;
 use core::pin::Pin;
 use core::ptr::{self, NonNull};
@@ -48,9 +50,6 @@ use kalloc::AllocError;
 use ksync::{KCell, LockToken};
 use libarch::store_memory_barrier;
 use pin_init::{PinInit, pin_data, pin_init, pinned_drop, stack_pin_init, stack_try_pin_init};
-use vm_address_region_bindings as bindings;
-use vm_constants_rs as constants;
-use zr::{Opaque, pin_init_ffi, unsafe_pinned_drop_ffi};
 use zx_status::Status;
 
 define_kcounter!(VM_MAPPING_ATTRIBUTION_QUERIES, "vm.attributed_memory.mapping.queries", Sum);
@@ -108,6 +107,12 @@ enum ActivateInsertRegions {
 }
 
 /// A representation of the mapping of a VMO into the address space
+///
+/// # Pinning
+///
+/// A `VmMapping` is address-sensitive: the mapping list of its `object` and the `last_fault` of its
+/// aspace point to it. It is `!Unpin` and only created by a pin-initializer, so every `VmMapping`
+/// is pinned from its initialization until it is dropped.
 #[pin_data(PinnedDrop)]
 #[repr(C)]
 pub struct VmMapping {
@@ -151,22 +156,37 @@ pub struct VmMapping {
     /// inspect it.
     currently_faulting: KCell<Option<NonNull<CurrentlyFaulting<'static>>>, VmObjectLockClass>,
     /// This can be read with either lock held, but requires both locks to write it.
+    rest_protection_ranges: UnsafeCell<ProtectionRanges>,
+    /// Makes `VmMapping` `!Unpin`, as no other field does.
     #[pin]
-    rest_protection_ranges: ManuallyDrop<ProtectionRanges>,
+    _pin: PhantomPinned,
 }
 
 zr::static_assert!(offset_of!(VmMapping, common) == 0);
+
+// Compile-time check that `VmMapping` stays `!Unpin`: its VMO's mapping list points to it, so it
+// must never be moved. If `VmMapping` were `Unpin` both impls would apply and the call to
+// `check_not_unpin` would be ambiguous.
+const _: () = {
+    trait AssertNotUnpin<const N: usize> {}
+    impl<T: ?Sized> AssertNotUnpin<0> for T {}
+    impl<T: ?Sized + Unpin> AssertNotUnpin<1> for T {}
+
+    const fn check_not_unpin<T: ?Sized + AssertNotUnpin<N>, const N: usize>() {}
+    check_not_unpin::<VmMapping, _>();
+};
 
 #[pinned_drop]
 impl PinnedDrop for VmMapping {
     #[inline]
     fn drop(self: Pin<&mut Self>) {
-        // `canary`, `object` and `rest_protection_ranges` are `ManuallyDrop` and dropped here,
-        // before the compiler drops `common`, so that `common` and its `RefPtr<VmAspace>` are
-        // dropped last, as C++ destroys a derived class before its base.
+        // `canary` and `object` are `ManuallyDrop` and dropped here, before the compiler drops
+        // `common`, so that `common` and its `RefPtr<VmAspace>` outlive them, as C++ destroys a
+        // derived class before its base. The compiler drops `rest_protection_ranges` after
+        // `common`, which is fine as freeing its nodes does not use `common` or the aspace.
         let this = self.project();
-        // SAFETY: `canary` was initialized by `new`, this is its only drop as `PinnedDrop::drop`
-        // runs once, and it is not used after this.
+        // SAFETY: `canary` was initialized by this mapping's pin-initializer, this is its only
+        // drop as `PinnedDrop::drop` runs once, and it is not used after this.
         unsafe { ManuallyDrop::drop(this.canary) };
         ltracef!(
             "{:p} aspace {:p} base {:#x} size {:#x}\n",
@@ -178,431 +198,128 @@ impl PinnedDrop for VmMapping {
         if this.common.is_dead_mut() {
             VM_MAPPINGS_STATE_DEAD.add(-1);
         }
-        // SAFETY: `object` was initialized by `new`, this is its only drop as `PinnedDrop::drop`
-        // runs once, and it is not used after this.
+        // SAFETY: `object` was initialized by this mapping's pin-initializer, this is its only
+        // drop as `PinnedDrop::drop` runs once, and it is not used after this.
         unsafe { ManuallyDrop::drop(this.object) };
-        // SAFETY: The result is only used to drop `rest_protection_ranges` in place, which does not
-        // move it.
-        let rest_protection_ranges = unsafe { Pin::get_unchecked_mut(this.rest_protection_ranges) };
-        // SAFETY: `rest_protection_ranges` was initialized by `new`, this is its only drop as
-        // `PinnedDrop::drop` runs once, and it is not used after this.
-        unsafe { ManuallyDrop::drop(rest_protection_ranges) };
     }
 }
+
+type ProtectionRangesTree = BTree<usize, ArchMmuFlags>;
+type ProtectionRangesCursor<'a> = BTreeCursor<'a, usize, ArchMmuFlags>;
 
 /// A B-Tree that records any transitions in protection. Each entry consists of a `usize` key and
 /// an `ArchMmuFlags` value. A node (addr, flags) means that the range starting at `addr` has the
 /// protections `flags`, up until the address of the next node in the tree, or `base() + size()` if
 /// it is the last node.
-#[pin_data(PinnedDrop)]
-#[repr(transparent)]
-struct ProtectionRanges {
-    #[pin]
-    raw: Opaque<bindings::VmMappingProtectionRanges>,
-}
+struct ProtectionRanges(ProtectionRangesTree);
 
-zr::static_assert!(size_of::<ProtectionRanges>() == constants::kVmMappingProtectionRangesSize);
-zr::static_assert!(align_of::<ProtectionRanges>() == constants::kVmMappingProtectionRangesAlign);
-
-unsafe_pinned_drop_ffi!(ProtectionRanges, bindings::cpp_vm_mapping_protection_ranges_destroy);
+const _: () = {
+    const fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<ProtectionRanges>()
+};
 
 impl ProtectionRanges {
-    fn as_ffi_ptr(&self) -> *mut bindings::VmMappingProtectionRanges {
-        self.raw.get()
-    }
-
     #[inline]
-    fn new() -> impl PinInit<Self> {
-        pin_init_ffi!(bindings::cpp_vm_mapping_protection_ranges_construct)
-    }
-
-    /// # Safety
-    ///
-    /// `raw` points to a live `ProtectionRanges` that outlives `'a` and is not mutated during `'a`.
-    #[inline]
-    unsafe fn from_raw_ref<'a>(raw: *const bindings::VmMappingProtectionRanges) -> &'a Self {
-        // SAFETY: `raw` points to a live `ProtectionRanges` that outlives `'a`.
-        unsafe { &*raw.cast::<Self>() }
+    const fn new() -> Self {
+        Self(ProtectionRangesTree::new(GlobalSlabAllocator))
     }
 
     #[inline]
     fn is_empty(&self) -> bool {
-        // SAFETY: `self` is live and not concurrently mutated.
-        unsafe { bindings::cpp_vm_mapping_protection_ranges_is_empty(self.as_ffi_ptr()) }
+        self.0.is_empty()
     }
 
-    #[inline]
-    fn begin(&self) -> ProtectionRangesCursor<'_> {
-        // SAFETY: `self` is live and not mutated while the returned cursor is live, `out` is valid
-        // for writes, and the closure initializes `out` to a cursor into `self`.
-        unsafe {
-            ProtectionRangesCursor::new(|out| {
-                bindings::cpp_vm_mapping_protection_ranges_begin(self.as_ffi_ptr(), out.cast())
-            })
-        }
-    }
-
-    /// Returns a cursor to the first item whose key is strictly greater than `key`, or an end
-    /// cursor (for which `get()` returns `None`) if no such item.
-    #[inline]
-    fn upper_bound(&self, key: usize) -> ProtectionRangesCursor<'_> {
-        // SAFETY: `self` is live and not mutated while the returned cursor is live, `out` is valid
-        // for writes, and the closure initializes `out` to a cursor into `self`.
-        unsafe {
-            ProtectionRangesCursor::new(|out| {
-                bindings::cpp_vm_mapping_protection_ranges_upper_bound(
-                    self.as_ffi_ptr(),
-                    key,
-                    out.cast(),
-                )
-            })
-        }
-    }
-}
-
-struct ProtectionRangesMut<'a> {
-    ranges: NonNull<bindings::VmMappingProtectionRanges>,
-    _ranges: PhantomData<&'a mut ProtectionRanges>,
-}
-
-impl Deref for ProtectionRangesMut<'_> {
-    type Target = ProtectionRanges;
-
-    #[inline]
-    fn deref(&self) -> &ProtectionRanges {
-        // SAFETY: `self.ranges` points to a live `ProtectionRanges` that outlives `self` and is
-        // not mutated while `self` is borrowed.
-        unsafe { ProtectionRanges::from_raw_ref(self.ranges.as_ptr()) }
-    }
-}
-
-impl<'a> ProtectionRangesMut<'a> {
-    /// # Safety
-    ///
-    /// `ranges` points to a live `ProtectionRanges` that outlives `'a` and that nothing else
-    /// accesses during `'a`.
-    #[inline]
-    unsafe fn from_raw(ranges: *mut bindings::VmMappingProtectionRanges) -> Self {
-        // SAFETY: `ranges` is not null.
-        Self { ranges: unsafe { NonNull::new_unchecked(ranges) }, _ranges: PhantomData }
-    }
-
-    #[inline]
-    fn new(ranges: Pin<&'a mut ProtectionRanges>) -> Self {
-        // SAFETY: `ranges` is live for `'a` and exclusively borrowed.
-        unsafe { Self::from_raw(ranges.as_ffi_ptr()) }
-    }
-
-    #[inline]
-    fn as_ffi_ptr(&self) -> *mut bindings::VmMappingProtectionRanges {
-        self.ranges.as_ptr()
-    }
-
-    #[inline]
-    fn begin_mut(&mut self) -> ProtectionRangesCursorMut<'_> {
-        let ranges = self.as_ffi_ptr();
-        // SAFETY: `self` is live and exclusively accessed, `out` is valid for writes, and the
-        // closure initializes `out` to a cursor into `self`.
-        unsafe {
-            ProtectionRangesCursorMut::new(self, |out| {
-                bindings::cpp_vm_mapping_protection_ranges_begin(ranges, out.cast())
-            })
-        }
-    }
-
-    #[inline]
-    fn end_mut(&mut self) -> ProtectionRangesCursorMut<'_> {
-        let ranges = self.as_ffi_ptr();
-        // SAFETY: `self` is live and exclusively accessed, `out` is valid for writes, and the
-        // closure initializes `out` to a cursor into `self`.
-        unsafe {
-            ProtectionRangesCursorMut::new(self, |out| {
-                bindings::cpp_vm_mapping_protection_ranges_end(ranges, out.cast())
-            })
-        }
-    }
-
-    /// Returns a cursor to the first item whose key is greater than or equal to `key`, or
-    /// `end_mut()` if no such item.
-    #[inline]
-    fn lower_bound_mut(&mut self, key: usize) -> ProtectionRangesCursorMut<'_> {
-        let ranges = self.as_ffi_ptr();
-        // SAFETY: `self` is live and exclusively accessed, `out` is valid for writes, and the
-        // closure initializes `out` to a cursor into `self`.
-        unsafe {
-            ProtectionRangesCursorMut::new(self, |out| {
-                bindings::cpp_vm_mapping_protection_ranges_lower_bound(ranges, key, out.cast())
-            })
-        }
-    }
-
-    /// Returns a cursor to the item whose key is exactly `key`, or `end_mut()` if no such item.
-    #[inline]
-    fn find_mut(&mut self, key: usize) -> ProtectionRangesCursorMut<'_> {
-        let ranges = self.as_ffi_ptr();
-        // SAFETY: `self` is live and exclusively accessed, `out` is valid for writes, and the
-        // closure initializes `out` to a cursor into `self`.
-        unsafe {
-            ProtectionRangesCursorMut::new(self, |out| {
-                bindings::cpp_vm_mapping_protection_ranges_find(ranges, key, out.cast())
-            })
-        }
-    }
-
-    /// Inserts the provided value using the specified key. It is an error to insert a duplicate
-    /// key and attempting to do so will either cause a runtime assertion failure or data structure
-    /// corruption.
-    ///
-    /// If internal nodes needed to, but could not be, allocated then an end cursor (for which
-    /// `get()` returns `None`) is returned, otherwise a cursor to the new item is returned. In all
-    /// cases if an end cursor is returned the tree is left in an unmodified state.
-    ///
-    /// After an insertion all cursors, except the one returned, are stale and must not be used.
-    ///
-    /// # Safety
-    ///
-    /// `key` is not already present in `self`.
-    #[inline]
-    #[must_use]
-    unsafe fn insert(&mut self, key: usize, flags: ArchMmuFlags) -> ProtectionRangesCursor<'_> {
-        // SAFETY: `self` is live and exclusively accessed, `key` is not already present in it,
-        // `out` is valid for writes, and the closure initializes `out` to a cursor into `self`.
-        unsafe {
-            ProtectionRangesCursor::new(|out| {
-                bindings::cpp_vm_mapping_protection_ranges_insert(
-                    self.as_ffi_ptr(),
-                    key,
-                    flags,
-                    out.cast(),
-                )
-            })
-        }
-    }
-
-    /// Clears all content from the tree, returning it to the empty state. All cursors are
-    /// invalidated.
     #[inline]
     fn clear(&mut self) {
-        // SAFETY: `self` is live and exclusively accessed.
-        unsafe { bindings::cpp_vm_mapping_protection_ranges_clear(self.as_ffi_ptr()) }
+        self.0.clear();
     }
 
-    /// Clears `self` and moves all entries from `other` into `self`, leaving `other` empty.
-    /// All cursors into either tree are invalidated.
     #[inline]
-    fn move_from(&mut self, other: &mut ProtectionRangesMut<'_>) {
-        // SAFETY: `self` and `other` are live, distinct and exclusively accessed.
-        unsafe {
-            bindings::cpp_vm_mapping_protection_ranges_move_assign(
-                self.as_ffi_ptr(),
-                other.as_ffi_ptr(),
-            )
-        }
+    fn first(&self) -> ProtectionRangesCursor<'_> {
+        self.0.first()
+    }
+
+    #[inline]
+    fn first_mut(&mut self) -> ProtectionRangesCursorMut<'_> {
+        ProtectionRangesCursorMut(self.0.first_mut())
+    }
+
+    /// Returns a cursor at the last transition at or before `key`, or before the first transition
+    /// if there is none.
+    #[inline(never)]
+    fn find_le(&self, key: usize) -> ProtectionRangesCursor<'_> {
+        self.0.find_le(&key)
+    }
+
+    #[inline(never)]
+    fn lower_bound_mut(&mut self, key: usize) -> ProtectionRangesCursorMut<'_> {
+        ProtectionRangesCursorMut(self.0.lower_bound_mut(&key))
+    }
+
+    #[inline]
+    fn last(&self) -> ProtectionRangesCursor<'_> {
+        self.0.last()
+    }
+
+    #[inline]
+    fn last_mut(&mut self) -> ProtectionRangesCursorMut<'_> {
+        ProtectionRangesCursorMut(self.0.last_mut())
+    }
+
+    /// Inserts `flags` at `key`. It is an error to insert a duplicate key.
+    ///
+    /// Fails with `Status::NO_MEMORY` if internal nodes needed to, but could not be, allocated, in
+    /// which case the tree is left in an unmodified state.
+    #[inline]
+    fn insert_range(&mut self, key: usize, flags: ArchMmuFlags) -> Result<(), Status> {
+        self.0.insert_value(key, flags).map_err(map_insert_error)
+    }
+
+    /// Removes the transition at `key`, which must exist.
+    #[inline]
+    fn remove_range(&mut self, key: usize) {
+        let removed = self.0.remove_key(&key);
+        debug_assert!(removed);
+    }
+
+    /// Replaces the flags of the existing transition at `key`. Panics if there is none.
+    #[inline]
+    fn replace_range(&mut self, key: usize, flags: ArchMmuFlags) {
+        self.0.find_mut(&key).replace(flags);
     }
 }
 
-struct ProtectionRangesCursor<'a> {
-    raw: Opaque<bindings::VmMappingProtectionRangesCursor>,
-    _ranges: PhantomData<&'a ProtectionRanges>,
-}
+/// An exclusive cursor into a mapping's protection ranges.
+struct ProtectionRangesCursorMut<'a>(BTreeCursorMut<'a, usize, ArchMmuFlags>);
 
-zr::static_assert!(
-    size_of::<bindings::VmMappingProtectionRangesCursor>()
-        == constants::kVmMappingProtectionRangesCursorSize
-);
-zr::static_assert!(
-    align_of::<bindings::VmMappingProtectionRangesCursor>()
-        == constants::kVmMappingProtectionRangesCursorAlign
-);
-
-impl Clone for ProtectionRangesCursor<'_> {
+impl ProtectionRangesCursorMut<'_> {
     #[inline]
-    fn clone(&self) -> Self {
-        let raw = Opaque::uninit();
-        // SAFETY: `self.raw` is initialized and valid for reads, `raw` is valid for writes, they
-        // do not overlap, and the cursor type is trivially copyable.
-        unsafe { ptr::copy_nonoverlapping(self.raw.get(), raw.get(), 1) };
-        Self { raw, _ranges: PhantomData }
+    fn get(&self) -> Option<(usize, &ArchMmuFlags)> {
+        self.0.get()
+    }
+
+    /// Like `ProtectionRanges::insert_range`, but uses the cursor as a hint of an item to insert
+    /// near, and moves the cursor to the new item. The cursor can be to an invalid location (i.e.
+    /// `last_mut()` of an empty tree). On failure the cursor is unchanged.
+    #[inline]
+    fn insert_range_hint(&mut self, key: usize, flags: ArchMmuFlags) -> Result<(), Status> {
+        self.0.insert(key, flags).map_err(map_insert_error)
+    }
+
+    /// Removes the item at the cursor, which must be valid, and moves the cursor to the item that
+    /// followed it.
+    #[inline]
+    fn erase_range(&mut self) {
+        let removed = self.0.remove();
+        debug_assert!(removed.is_some());
     }
 }
 
-impl<'a> ProtectionRangesCursor<'a> {
-    /// # Safety
-    ///
-    /// `init` initializes the cursor it is passed to a cursor into ranges that outlive `'a` and
-    /// are not mutated during `'a`.
-    #[inline]
-    unsafe fn new(init: impl FnOnce(*mut bindings::VmMappingProtectionRangesCursor)) -> Self {
-        let raw = Opaque::uninit();
-        init(raw.get());
-        Self { raw, _ranges: PhantomData }
-    }
-
-    #[inline]
-    fn get(&self) -> Option<(usize, ArchMmuFlags)> {
-        if !self.is_valid() {
-            return None;
-        }
-        let mut key = 0;
-        let mut flags = 0;
-        // SAFETY: `self.raw` is a valid cursor into live ranges that are not concurrently
-        // mutated, and is not stale, and `key` and `flags` are valid for writes.
-        unsafe {
-            bindings::cpp_vm_mapping_protection_ranges_cursor_get(
-                self.raw.get(),
-                &mut key,
-                &mut flags,
-            )
-        };
-        Some((key, flags))
-    }
-
-    /// Returns whether the cursor is one that can be dereferenced, i.e. is not an end
-    /// cursor or `begin()` of an empty tree. If the cursor is stale due to `insert` or `erase`
-    /// having been called then the return value is undefined, and if iterator validation is
-    /// enabled this method counts as an access and will trigger an error.
-    #[inline]
-    fn is_valid(&self) -> bool {
-        // SAFETY: `self.raw` is a cursor into live ranges that are not concurrently mutated, and
-        // is not stale.
-        unsafe { bindings::cpp_vm_mapping_protection_ranges_cursor_is_valid(self.raw.get()) }
-    }
-
-    #[inline]
-    fn next(&mut self) {
-        // SAFETY: `self.raw` is a cursor into live ranges that are not concurrently mutated, and
-        // is not stale.
-        unsafe { bindings::cpp_vm_mapping_protection_ranges_cursor_next(self.raw.get()) }
-    }
-
-    /// # Safety
-    ///
-    /// `self` is not before the first item.
-    #[inline]
-    unsafe fn prev(&mut self) {
-        // SAFETY: `self.raw` is a cursor into live ranges that are not concurrently mutated, is
-        // not stale, and is not before the first item.
-        unsafe { bindings::cpp_vm_mapping_protection_ranges_cursor_prev(self.raw.get()) }
-    }
-}
-
-struct ProtectionRangesCursorMut<'a> {
-    ranges: NonNull<bindings::VmMappingProtectionRanges>,
-    raw: Opaque<bindings::VmMappingProtectionRangesCursor>,
-    _ranges: PhantomData<&'a mut ProtectionRanges>,
-}
-
-impl<'a> ProtectionRangesCursorMut<'a> {
-    /// # Safety
-    ///
-    /// `init` initializes the cursor it is passed to a cursor into `ranges`.
-    #[inline]
-    unsafe fn new(
-        ranges: &'a mut ProtectionRangesMut<'_>,
-        init: impl FnOnce(*mut bindings::VmMappingProtectionRangesCursor),
-    ) -> Self {
-        let raw = Opaque::uninit();
-        init(raw.get());
-        Self { ranges: ranges.ranges, raw, _ranges: PhantomData }
-    }
-
-    #[inline]
-    fn get(&self) -> Option<(usize, ArchMmuFlags)> {
-        if !self.is_valid() {
-            return None;
-        }
-        let mut key = 0;
-        let mut flags = 0;
-        // SAFETY: `self.raw` is a valid cursor into live ranges that are not concurrently
-        // mutated, and is not stale, and `key` and `flags` are valid for writes.
-        unsafe {
-            bindings::cpp_vm_mapping_protection_ranges_cursor_get(
-                self.raw.get(),
-                &mut key,
-                &mut flags,
-            )
-        };
-        Some((key, flags))
-    }
-
-    #[inline]
-    fn is_valid(&self) -> bool {
-        // SAFETY: `self.raw` is a cursor into live ranges that are not concurrently mutated, and
-        // is not stale.
-        unsafe { bindings::cpp_vm_mapping_protection_ranges_cursor_is_valid(self.raw.get()) }
-    }
-
-    /// # Safety
-    ///
-    /// `self` is not before the first item.
-    #[inline]
-    unsafe fn prev(&mut self) {
-        // SAFETY: `self.raw` is a cursor into live ranges that are not concurrently mutated, is
-        // not stale, and is not before the first item.
-        unsafe { bindings::cpp_vm_mapping_protection_ranges_cursor_prev(self.raw.get()) }
-    }
-
-    /// Like `ProtectionRangesMut::insert`, but uses `self` as a hint of an item to insert near,
-    /// and moves `self` to the cursor that `insert` would return. `self` can be to an invalid
-    /// location (i.e. `end_mut()`).
-    ///
-    /// # Safety
-    ///
-    /// `key` is not already present in the ranges.
-    #[inline]
-    unsafe fn insert_hint(&mut self, key: usize, flags: ArchMmuFlags) {
-        let raw: Opaque<bindings::VmMappingProtectionRangesCursor> = Opaque::uninit();
-        // SAFETY: `self.ranges` is live and exclusively accessed, `self.raw` is a cursor into it
-        // that is not stale, `key` is not already present in it, and `raw` is valid for writes.
-        unsafe {
-            bindings::cpp_vm_mapping_protection_ranges_insert_hint(
-                self.ranges.as_ptr(),
-                self.raw.get(),
-                key,
-                flags,
-                raw.get().cast(),
-            )
-        };
-        self.raw = raw;
-    }
-
-    /// Updates the flags of the item referenced by `self`. C++ `BTree::update` asserts that
-    /// `self.is_valid()` is true. As this does not change the structure of the tree this does not
-    /// invalidate any cursors.
-    #[inline]
-    fn update(&mut self, flags: ArchMmuFlags) {
-        // SAFETY: `self.ranges` is live and exclusively accessed, and `self.raw` is a cursor into
-        // it that is not stale.
-        unsafe {
-            bindings::cpp_vm_mapping_protection_ranges_update(
-                self.ranges.as_ptr(),
-                self.raw.get(),
-                flags,
-            )
-        }
-    }
-
-    /// Removes the item at `self`, and moves `self` to the item that followed it.
-    ///
-    /// After an erase all cursors, except `self`, are stale and must not be used.
-    ///
-    /// # Safety
-    ///
-    /// `self.is_valid()` is true.
-    #[inline]
-    unsafe fn erase(&mut self) {
-        let raw: Opaque<bindings::VmMappingProtectionRangesCursor> = Opaque::uninit();
-        // SAFETY: `self.ranges` is live and exclusively accessed, `self.raw` is a valid cursor
-        // into it that is not stale, and `raw` is valid for writes.
-        unsafe {
-            bindings::cpp_vm_mapping_protection_ranges_erase(
-                self.ranges.as_ptr(),
-                self.raw.get(),
-                raw.get().cast(),
-            )
-        };
-        self.raw = raw;
-    }
+#[inline]
+fn map_insert_error(err: InsertError<ArchMmuFlags>) -> Status {
+    hint::cold_path();
+    debug_assert!(matches!(err, InsertError::OutOfMemory(_)));
+    Status::NO_MEMORY
 }
 
 // SAFETY: `allocate_uninit` allocates with `allocate_exposed`, `recycle_uninit` frees with
@@ -649,10 +366,12 @@ impl Deref for VmMapping {
     }
 }
 
-// SAFETY: `VmMapping` is not tied to the thread that created it.
+// SAFETY: `VmMapping` is not tied to the thread that created it, and its `ProtectionRanges` is
+// `Send` (asserted above).
 unsafe impl Send for VmMapping {}
 // SAFETY: Mutable state of `VmMapping` is only accessed with the aspace lock or the object lock
-// held, or atomically.
+// held, or atomically, and its `ProtectionRanges`, which readers under either lock share, is
+// `Sync` (asserted above).
 unsafe impl Sync for VmMapping {}
 
 impl VmMapping {
@@ -661,46 +380,10 @@ impl VmMapping {
     pub const PAGE_FAULT_MAX_OPTIMISTIC_PAGES: usize = 16;
 
     /// private constructor, use `VmAddressRegion::create...()` instead
-    #[expect(clippy::too_many_arguments)]
-    fn new(
-        parent: &VmAddressRegion,
-        private_clone: bool,
-        base: usize,
-        size: usize,
-        vmar_flags: u32,
-        vmo: RefPtr<VmObject>,
-        vmo_offset: u64,
-        arch_mmu_flags: ArchMmuFlags,
-        mergeable: Mergeable,
-    ) -> impl PinInit<Self> {
-        pin_init!(Self {
-            // SAFETY: The result is stored as the `common` field of this `VmMapping`, and
-            // `is_mapping` is `true`.
-            common: unsafe {
-                RegionOrMappingCommon::new(
-                    base,
-                    size,
-                    vmar_flags,
-                    RegionOwner::Child(parent),
-                    true,
-                )
-            },
-            canary: ManuallyDrop::new(Canary::new()),
-            mergeable: KCell::new(mergeable),
-            private_clone,
-            object_reset: AtomicBool::new(false),
-            first_region_arch_mmu_flags: UnsafeCell::new(arch_mmu_flags),
-            // A new mapping is `NotReady` and has an object.
-            object: ManuallyDrop::new(UnsafeCell::new(Some(vmo))),
-            object_offset: vmo_offset,
-            currently_faulting: KCell::new(None),
-            // SAFETY: `PinnedDrop::drop` drops `rest_protection_ranges` in place, and no later
-            // initializer fails.
-            rest_protection_ranges <- unsafe { pin_init_manually_drop(ProtectionRanges::new()) },
-        })
-    }
-
-    /// private constructor, use `VmAddressRegion::create...()` instead
+    ///
+    /// `ranges` makes the protection ranges inside the new mapping's initializer, so a caller that
+    /// passes `ProtectionRanges::new` has no tree to carry, or to drop on failure, before the
+    /// allocation.
     #[expect(clippy::too_many_arguments)]
     fn new_with_ranges(
         parent: &VmAddressRegion,
@@ -711,27 +394,26 @@ impl VmMapping {
         vmo: RefPtr<VmObject>,
         vmo_offset: u64,
         first_mmu_flags: ArchMmuFlags,
-        ranges: Pin<&mut ProtectionRanges>,
+        ranges: impl FnOnce() -> ProtectionRanges,
         mergeable: Mergeable,
     ) -> impl PinInit<Self> {
-        Self::new(
-            parent,
+        pin_init!(Self {
+            // SAFETY: The result is stored as the `common` field of this `VmMapping`, and
+            // `is_mapping` is `true`.
+            common: unsafe {
+                RegionOrMappingCommon::new(base, size, vmar_flags, RegionOwner::Child(parent), true)
+            },
+            canary: ManuallyDrop::new(Canary::new()),
+            mergeable: KCell::new(mergeable),
             private_clone,
-            base,
-            size,
-            vmar_flags,
-            vmo,
-            vmo_offset,
-            first_mmu_flags,
-            mergeable,
-        )
-        .pin_chain(move |this| {
-            // SAFETY: `rest_protection_ranges` is structurally pinned inside its `ManuallyDrop`.
-            let rest_protection_ranges =
-                unsafe { this.project().rest_protection_ranges.map_unchecked_mut(|r| &mut **r) };
-            ProtectionRangesMut::new(rest_protection_ranges)
-                .move_from(&mut ProtectionRangesMut::new(ranges));
-            Ok(())
+            object_reset: AtomicBool::new(false),
+            first_region_arch_mmu_flags: UnsafeCell::new(first_mmu_flags),
+            // A new mapping is `NotReady` and has an object.
+            object: ManuallyDrop::new(UnsafeCell::new(Some(vmo))),
+            object_offset: vmo_offset,
+            currently_faulting: KCell::new(None),
+            rest_protection_ranges: UnsafeCell::new(ranges()),
+            _pin: PhantomPinned,
         })
     }
 
@@ -833,7 +515,10 @@ impl VmMapping {
         &'a self,
         _token: &'a LockToken<'_, VmAspaceLockClass>,
     ) -> &'a ProtectionRanges {
-        &self.rest_protection_ranges
+        // SAFETY: The aspace lock is held, so the tree is not written concurrently, and the token
+        // is borrowed for `'a`, so `rest_protection_ranges_mut_locked` cannot be called while the
+        // result is live.
+        unsafe { &*self.rest_protection_ranges.get() }
     }
 
     #[inline]
@@ -841,7 +526,10 @@ impl VmMapping {
         &'a self,
         _token: &'a LockToken<'_, VmObjectLockClass>,
     ) -> &'a ProtectionRanges {
-        &self.rest_protection_ranges
+        // SAFETY: The object lock is held, so the tree is not written concurrently, and the token
+        // is borrowed for `'a`, so `rest_protection_ranges_mut_locked` cannot be called while the
+        // result is live.
+        unsafe { &*self.rest_protection_ranges.get() }
     }
 
     #[inline]
@@ -849,14 +537,14 @@ impl VmMapping {
         &'a self,
         _aspace_token: &'a mut LockToken<'_, VmAspaceLockClass>,
         _object_token: &'a mut LockToken<'_, VmObjectLockClass>,
-    ) -> ProtectionRangesMut<'a> {
-        // SAFETY: `self.rest_protection_ranges` is live for `'a`, and nothing else accesses it
-        // during `'a`.
-        unsafe { ProtectionRangesMut::from_raw(self.rest_protection_ranges.as_ffi_ptr()) }
+    ) -> &'a mut ProtectionRanges {
+        // SAFETY: Both locks are held and their tokens are borrowed exclusively for `'a`, so
+        // nothing else accesses `self.rest_protection_ranges` during `'a`.
+        unsafe { &mut *self.rest_protection_ranges.get() }
     }
 
-    /// Returns mutable handles to the protection ranges of both `self` and `other` under a single
-    /// borrow of the lock tokens.
+    /// Returns the protection ranges of both `self` and `other`, mutably, under a single borrow of
+    /// the lock tokens.
     ///
     /// # Safety
     ///
@@ -867,14 +555,12 @@ impl VmMapping {
         other: &'a VmMapping,
         _aspace_token: &'a mut LockToken<'_, VmAspaceLockClass>,
         _object_token: &'a mut LockToken<'_, VmObjectLockClass>,
-    ) -> (ProtectionRangesMut<'a>, ProtectionRangesMut<'a>) {
-        // SAFETY: `self` and `other` are distinct, their protection ranges are live for `'a`, and
-        // nothing else accesses them during `'a`.
+    ) -> (&'a mut ProtectionRanges, &'a mut ProtectionRanges) {
+        // SAFETY: `self` and `other` are distinct, and both locks are held and their tokens are
+        // borrowed exclusively for `'a`, so nothing else accesses their protection ranges during
+        // `'a`.
         unsafe {
-            (
-                ProtectionRangesMut::from_raw(self.rest_protection_ranges.as_ffi_ptr()),
-                ProtectionRangesMut::from_raw(other.rest_protection_ranges.as_ffi_ptr()),
-            )
+            (&mut *self.rest_protection_ranges.get(), &mut *other.rest_protection_ranges.get())
         }
     }
 
@@ -1102,7 +788,9 @@ impl VmMapping {
 
         // make sure we're only operating within our window
         assert!(base >= self.base().0);
-        assert!((base + virtual_len as usize - 1) <= (self.base().0 + self.size() - 1));
+        // `base + virtual_len` is not a `usize` for a range that ends at the top of the address
+        // space, so compare `virtual_len` with the part of the mapping at and after `base`.
+        assert!(self.size() - (base - self.base().0) >= virtual_len as usize);
 
         Some((VAddr(base), virtual_len))
     }
@@ -1388,6 +1076,7 @@ impl VmMapping {
     /// callback is called in virtual address order for each protection type. `Status::NEXT` and
     /// `Status::STOP` can be used to control iteration, with any other status becoming the return
     /// value of this method.
+    #[inline]
     pub(super) fn enumerate_protection_ranges_locked<F>(
         &self,
         token: &LockToken<'_, VmAspaceLockClass>,
@@ -1408,6 +1097,7 @@ impl VmMapping {
         )
     }
 
+    #[inline]
     fn enumerate_protection_ranges_locked_object<F>(
         &self,
         token: &LockToken<'_, VmObjectLockClass>,
@@ -1448,61 +1138,121 @@ impl VmMapping {
             return Ok(());
         }
 
-        // The last address of the request. Unlike `base + size`, it fits in a `usize` for a range
-        // at the top of the address space.
-        let last = base.wrapping_add(size.wrapping_sub(1));
-
-        // Find the first transition strictly after `base`.
-        let mut it = rest_protection_ranges().upper_bound(base);
-
-        // `it` now represents the end point of the first range, so look backwards to determine the
-        // start flags.
-        let mut prev = it.clone();
-        // SAFETY: `prev` comes from `upper_bound`, so it is not before the first item.
-        unsafe { prev.prev() };
-        let mut flags = match prev.get() {
-            Some((_, flags)) => flags,
-            None => first_region_arch_mmu_flags(),
-        };
-        let mut range_start = base;
-
-        loop {
-            let current = it.get();
-            // The current range ends at either `last` or just before the next transition point,
-            // whichever is earlier. A transition is after `range_start`, so this cannot underflow.
-            let range_last = match current {
-                Some((key, _)) => min(key.wrapping_sub(1), last),
-                None => last,
+        let rest_protection_ranges = rest_protection_ranges();
+        if rest_protection_ranges.is_empty() {
+            // A single range covers the whole request.
+            return match func(base, size, first_region_arch_mmu_flags()) {
+                Err(Status::NEXT | Status::STOP) => Ok(()),
+                result => result,
             };
-            debug_assert!(range_start <= range_last);
-
-            let len = range_last.wrapping_sub(range_start).wrapping_add(1);
-            let result = func(range_start, len, flags);
-            if result != Err(Status::NEXT) {
-                if result == Err(Status::STOP) {
-                    return Ok(());
-                }
-                return result;
-            }
-
-            // If we've reached the end of the requested range, or there are no more transitions,
-            // stop. Placing this check here allows the range generation above to also generate the
-            // 'trailing' range for the last transition point without needing an extra invocation of
-            // `func`, which helps inlining.
-            let Some((key, next_flags)) = current else {
-                break;
-            };
-            if key > last {
-                break;
-            }
-
-            // Move to the next transition point.
-            // `key <= last`, so the range ended just before `key`.
-            range_start = key;
-            flags = next_flags;
-            it.next();
         }
-        Ok(())
+
+        /// Outlined slow path for non-empty `rest_protection_ranges`.
+        // It takes `func` as `dyn` so the callers share one copy of it instead of getting one
+        // each.
+        #[cold]
+        #[inline(never)]
+        fn enumerate_protection_ranges_slow(
+            rest_protection_ranges: &ProtectionRanges,
+            first_flags: ArchMmuFlags,
+            base: usize,
+            size: usize,
+            func: &mut dyn FnMut(usize, usize, ArchMmuFlags) -> Result<(), Status>,
+        ) -> Result<(), Status> {
+            // The last address of the request. Unlike `base + size`, it fits in a `usize` for a
+            // range at the top of the address space.
+            let last = base.wrapping_add(size.wrapping_sub(1));
+            // Find the last transition at or before `base`, which gives the start flags.
+            let mut it = rest_protection_ranges.find_le(base);
+            let mut flags = match it.get() {
+                Some((_, &flags)) => flags,
+                None => first_flags,
+            };
+            // `it` now represents the end point of the first range: the first transition strictly
+            // after `base`.
+            it.move_next();
+            let mut range_start = base;
+
+            loop {
+                let current = it.get().map(|(key, &flags)| (key, flags));
+                // The current range ends at either `last` or just before the next transition
+                // point, whichever is earlier. A transition is after `range_start`, so this
+                // cannot underflow.
+                let range_last = match current {
+                    Some((key, _)) => min(key.wrapping_sub(1), last),
+                    None => last,
+                };
+                debug_assert!(range_start <= range_last);
+
+                let len = range_last.wrapping_sub(range_start).wrapping_add(1);
+                let result = func(range_start, len, flags);
+                if result != Err(Status::NEXT) {
+                    if result == Err(Status::STOP) {
+                        return Ok(());
+                    }
+                    return result;
+                }
+
+                // If we've reached the end of the requested range, or there are no more
+                // transitions, stop. Placing this check here allows the range generation above to
+                // also generate the 'trailing' range for the last transition point without needing
+                // an extra invocation of `func`.
+                let Some((key, next_flags)) = current else {
+                    break;
+                };
+                if key > last {
+                    break;
+                }
+
+                // Move to the next transition point. `key <= last`, so the range ended just
+                // before `key`.
+                range_start = key;
+                flags = next_flags;
+                it.move_next();
+            }
+            Ok(())
+        }
+        /// Takes `func` by value and lends it to the slow path as `dyn`.
+        // Takes the address of `func` here, in a cold function, instead of in its callers. A
+        // closure of more than two words is passed by pointer anyway, so for it the caller lends
+        // it directly instead of copying it into this call.
+        #[cold]
+        #[inline(never)]
+        fn enumerate_protection_ranges_slow_with<F>(
+            rest_protection_ranges: &ProtectionRanges,
+            first_flags: ArchMmuFlags,
+            base: usize,
+            size: usize,
+            mut func: F,
+        ) -> Result<(), Status>
+        where
+            F: FnMut(usize, usize, ArchMmuFlags) -> Result<(), Status>,
+        {
+            enumerate_protection_ranges_slow(
+                rest_protection_ranges,
+                first_flags,
+                base,
+                size,
+                &mut func,
+            )
+        }
+        if const { size_of::<F>() > 2 * size_of::<usize>() } {
+            enumerate_protection_ranges_slow(
+                rest_protection_ranges,
+                first_region_arch_mmu_flags(),
+                base,
+                size,
+                &mut func,
+            )
+        } else {
+            enumerate_protection_ranges_slow_with(
+                rest_protection_ranges,
+                first_region_arch_mmu_flags(),
+                base,
+                size,
+                func,
+            )
+        }
     }
 
     #[inline]
@@ -1544,23 +1294,32 @@ impl VmMapping {
                 region_top: self.base().0.wrapping_add(self.size()) as u64,
             };
         }
-        core::hint::cold_path();
-        // Find the first transition strictly after `va`.
-        let mut it = rest_protection_ranges.upper_bound(va);
-        // `it` represents the end of the range that includes `va`
-        let top = match it.get() {
-            Some((key, _)) => key,
-            None => self.base().0.wrapping_add(self.size()),
-        };
-        // Now go backwards to find the start of the range that includes `va`, which tells us the
-        // flags.
-        // SAFETY: `it` comes from `upper_bound`, so it is not before the first item.
-        unsafe { it.prev() };
-        let flags = match it.get() {
-            Some((_, flags)) => flags,
-            None => first_region_arch_mmu_flags(),
-        };
-        FlagsRange { mmu_flags: flags, region_top: top as u64 }
+
+        /// Outlined slow path for non-empty `rest_protection_ranges`.
+        #[cold]
+        #[inline(never)]
+        fn flags_range_at_addr_slow(
+            this: &VmMapping,
+            rest_protection_ranges: &ProtectionRanges,
+            first_flags: ArchMmuFlags,
+            va: usize,
+        ) -> FlagsRange {
+            // Find the last transition at or before `va`, which gives the flags of the range that
+            // includes `va`.
+            let it = rest_protection_ranges.find_le(va);
+            let flags = match it.get() {
+                Some((_, &flags)) => flags,
+                None => first_flags,
+            };
+            // The next transition after it is the end of that range.
+            let top = match it.peek_next() {
+                Some((key, _)) => key,
+                None => this.base().0.wrapping_add(this.size()),
+            };
+            FlagsRange { mmu_flags: flags, region_top: top as u64 }
+        }
+
+        flags_range_at_addr_slow(self, rest_protection_ranges, first_region_arch_mmu_flags(), va)
     }
 
     /// Helper for protect and unmap.
@@ -1619,42 +1378,61 @@ impl VmMapping {
     }
 
     /// Copies protection ranges for the given sub-range into the returned first flags and
-    /// `out_ranges`. The sub-range `[base, base + size)` must be within
-    /// `[self.base(), self.base() + self.size())`.
+    /// protection ranges. The sub-range `[base, base + size)` must be within
+    /// `[self.base(), self.base() + self.size())`. Assumes `size != 0` and this mapping is alive.
     ///
     /// # Panics
     ///
     /// Panics if `self` is not alive.
-    ///
-    /// # Safety
-    ///
-    /// `size` is not zero, `[base, base + size)` is within
-    /// `[self.base(), self.base() + self.size())`, and `out_ranges` is empty.
     #[inline(never)]
-    unsafe fn copy_protection_ranges_locked(
+    fn copy_protection_ranges_locked(
         &self,
         token: &LockToken<'_, VmAspaceLockClass>,
         base: usize,
         size: usize,
-        out_ranges: Pin<&mut ProtectionRanges>,
-    ) -> Result<ArchMmuFlags, Status> {
+    ) -> Result<(ArchMmuFlags, ProtectionRanges), Status> {
         debug_assert!(size != 0 && self.is_in_range(VAddr(base), size));
-        let mut out_ranges = ProtectionRangesMut::new(out_ranges);
-        let mut first_flags = None;
-        let out_first_flags = &mut first_flags;
-        self.enumerate_protection_ranges_locked(token, base, size, move |b, _s, flags| {
-            if b == base {
-                *out_first_flags = Some(flags);
-            } else {
-                // SAFETY: `b` is not present in `out_ranges`.
-                if !unsafe { out_ranges.insert(b, flags) }.is_valid() {
-                    hint::cold_path();
-                    return Err(Status::NO_MEMORY);
+        assert!(self.is_alive_locked(token));
+        if self.rest_protection_ranges_locked(token).is_empty() {
+            // A single range covers the whole request.
+            return Ok((self.first_region_arch_mmu_flags_locked(token), ProtectionRanges::new()));
+        }
+        /// Outlined slow path for non-empty `rest_protection_ranges`.
+        // Its tree and cursors would otherwise give the empty-tree path above a larger stack
+        // frame.
+        #[cold]
+        #[inline(never)]
+        fn copy_protection_ranges_slow(
+            this: &VmMapping,
+            token: &LockToken<'_, VmAspaceLockClass>,
+            base: usize,
+            size: usize,
+        ) -> Result<(ArchMmuFlags, ProtectionRanges), Status> {
+            let src = this.rest_protection_ranges_locked(token);
+            // The last transition at or before `base` gives the flags at `base`.
+            let mut it = src.find_le(base);
+            let first_flags = match it.get() {
+                Some((_, &flags)) => flags,
+                None => this.first_region_arch_mmu_flags_locked(token),
+            };
+            // The last address of the range, which fits in a `usize` for a range at the top of the
+            // address space, unlike `base + size`.
+            let last = base.wrapping_add(size.wrapping_sub(1));
+            let mut ranges = ProtectionRanges::new();
+            // Transitions arrive in ascending address order, so each one is inserted after the
+            // previous.
+            let mut dst = ranges.last_mut();
+            it.move_next();
+            while let Some((key, &flags)) = it.get() {
+                if key > last {
+                    break;
                 }
+                dst.insert_range_hint(key, flags)?;
+                it.move_next();
             }
-            Err(Status::NEXT)
-        })?;
-        Ok(first_flags.expect("first_flags must be set"))
+            Ok((first_flags, ranges))
+        }
+        copy_protection_ranges_slow(self, token, base, size)
     }
 
     /// Merges a copy of the protection ranges of `right` into this mapping.
@@ -1662,8 +1440,7 @@ impl VmMapping {
     ///
     /// # Safety
     ///
-    /// `right` is not `self`, and `right.base()` and the keys of the protection ranges of `right`
-    /// are distinct from each other and absent from the protection ranges of `self`.
+    /// `right` is not `self`.
     unsafe fn merge_protection_ranges_locked(
         &self,
         aspace_token: &mut LockToken<'_, VmAspaceLockClass>,
@@ -1674,36 +1451,49 @@ impl VmMapping {
         let first_flags = self.first_region_arch_mmu_flags_locked(aspace_token);
         let right_first_flags = right.first_region_arch_mmu_flags_locked(aspace_token);
         // SAFETY: `right` is not `self`.
-        let (mut rest_protection_ranges, right_rest_protection_ranges) = unsafe {
+        let (rest_protection_ranges, right_rest_protection_ranges) = unsafe {
             self.rest_protection_ranges_pair_mut_locked(right, aspace_token, object_token)
         };
-        // Lookup the flags for the end of the range.
-        let mut it = rest_protection_ranges.end_mut();
-        // SAFETY: `it` is not before the first item.
-        unsafe { it.prev() };
-        let last_flags = match it.get() {
-            Some((_, flags)) => flags,
-            None => first_flags,
-        };
-        if last_flags != right_first_flags {
-            // SAFETY: `right.base()` is not present in `rest_protection_ranges`.
-            unsafe { it.insert_hint(right.base().0, right_first_flags) };
-            if !it.is_valid() {
-                hint::cold_path();
-                return Err(Status::NO_MEMORY);
-            }
+        if rest_protection_ranges.is_empty()
+            && right_rest_protection_ranges.is_empty()
+            && first_flags == right_first_flags
+        {
+            return Ok(());
         }
-        let mut right_it = right_rest_protection_ranges.begin();
-        while let Some((key, value)) = right_it.get() {
-            // SAFETY: `key` is not present in `rest_protection_ranges`.
-            unsafe { it.insert_hint(key, value) };
-            if !it.is_valid() {
-                hint::cold_path();
-                return Err(Status::NO_MEMORY);
+        /// Outlined slow path for trees that have transitions or flags that differ.
+        // Its cursors would otherwise give the empty-tree path above a larger stack frame.
+        #[cold]
+        #[inline(never)]
+        fn merge_protection_ranges_slow(
+            rest_protection_ranges: &mut ProtectionRanges,
+            right_rest_protection_ranges: &ProtectionRanges,
+            first_flags: ArchMmuFlags,
+            right_first_flags: ArchMmuFlags,
+            right_base: usize,
+        ) -> Result<(), Status> {
+            // Lookup the flags for the end of the range.
+            let mut it = rest_protection_ranges.last_mut();
+            let last_flags = match it.get() {
+                Some((_, &flags)) => flags,
+                None => first_flags,
+            };
+            if last_flags != right_first_flags {
+                it.insert_range_hint(right_base, right_first_flags)?;
             }
-            right_it.next();
+            let mut right_it = right_rest_protection_ranges.first();
+            while let Some((key, &value)) = right_it.get() {
+                it.insert_range_hint(key, value)?;
+                right_it.move_next();
+            }
+            Ok(())
         }
-        Ok(())
+        merge_protection_ranges_slow(
+            rest_protection_ranges,
+            right_rest_protection_ranges,
+            first_flags,
+            right_first_flags,
+            right.base().0,
+        )
     }
 
     /// Removes any protection range transitions within the range `[base, last]`. `last` is
@@ -1716,13 +1506,26 @@ impl VmMapping {
         base: usize,
         last: usize,
     ) {
-        let mut rest_protection_ranges =
+        let rest_protection_ranges =
             self.rest_protection_ranges_mut_locked(aspace_token, object_token);
-        let mut it = rest_protection_ranges.lower_bound_mut(base);
-        while it.get().is_some_and(|(key, _)| key <= last) {
-            // SAFETY: `it` is valid.
-            unsafe { it.erase() };
+        if rest_protection_ranges.is_empty() {
+            return;
         }
+        /// Outlined slow path for non-empty `rest_protection_ranges`.
+        // Its cursor would otherwise give the empty-tree path above a larger stack frame.
+        #[cold]
+        #[inline(never)]
+        fn clear_protection_range_transitions_slow(
+            rest_protection_ranges: &mut ProtectionRanges,
+            base: usize,
+            last: usize,
+        ) {
+            let mut it = rest_protection_ranges.lower_bound_mut(base);
+            while it.get().is_some_and(|(key, _)| key <= last) {
+                it.erase_range();
+            }
+        }
+        clear_protection_range_transitions_slow(rest_protection_ranges, base, last);
     }
 
     /// Removes all protection range transitions at or below `split_addr`, returning the flags
@@ -1734,16 +1537,19 @@ impl VmMapping {
         split_addr: usize,
     ) -> ArchMmuFlags {
         let mut flags = self.first_region_arch_mmu_flags_locked(aspace_token);
-        let mut rest_protection_ranges =
+        let rest_protection_ranges =
             self.rest_protection_ranges_mut_locked(aspace_token, object_token);
-        let mut it = rest_protection_ranges.begin_mut();
-        while let Some((key, value)) = it.get() {
+        if rest_protection_ranges.is_empty() {
+            return flags;
+        }
+        hint::cold_path();
+        let mut it = rest_protection_ranges.first_mut();
+        while let Some((key, &value)) = it.get() {
             if key > split_addr {
                 break;
             }
             flags = value;
-            // SAFETY: `it` is valid.
-            unsafe { it.erase() };
+            it.erase_range();
         }
         flags
     }
@@ -1835,40 +1641,61 @@ impl VmMapping {
 
         // Efficiently calculate the flags before, at, and after the requested range using
         // minimal BTree searches.
-        let mut rest_protection_ranges =
+        let rest_protection_ranges =
             self.rest_protection_ranges_mut_locked(aspace_token, object_token);
-
-        let mut it_base = rest_protection_ranges.upper_bound(base);
-        // SAFETY: `it_base` is not before the first item.
-        unsafe { it_base.prev() };
-        let (flags_before, flags_at_base, base_exists) = match it_base.get() {
-            Some((addr, flags)) if addr == base => {
-                // SAFETY: `it_base` is not before the first item.
-                unsafe { it_base.prev() };
-                let prev_flags = it_base.get().map_or(first_flags, |(_addr, f)| f);
-                (prev_flags, flags, true)
-            }
-            Some((_addr, flags)) => (flags, flags, false),
-            None => (first_flags, first_flags, false),
-        };
 
         // Whether the range reaches the end of the mapping. Unlike `base + size` and
         // `self.base().0 + self.size()`, which overflow for a mapping at the top of the address
         // space, this cannot overflow.
         let is_end = self.size().wrapping_sub(base.wrapping_sub(self.base().0)) == size;
 
-        // No transition is at the end of the mapping, and the flags after it are not used.
-        let (end_exists, flags_end) = if is_end {
-            (false, first_flags)
-        } else {
-            let mut it_end = rest_protection_ranges.upper_bound(base + size);
-            // SAFETY: `it_end` is not before the first item.
-            unsafe { it_end.prev() };
-            match it_end.get() {
-                Some((addr, flags)) => (addr == base + size, flags),
-                None => (false, first_flags),
-            }
-        };
+        /// Outlined slow path for non-empty `rest_protection_ranges`. Returns the flags before
+        /// `base`, at `base` and at `base + size`, and whether transitions exist at `base` and at
+        /// `base + size`, as `(flags_before, flags_at_base, base_exists, end_exists, flags_end)`.
+        // Its cursors would otherwise give `protect_locked` a larger stack frame.
+        #[cold]
+        #[inline(never)]
+        fn find_protection_ranges_around_slow(
+            rest_protection_ranges: &ProtectionRanges,
+            first_flags: ArchMmuFlags,
+            base: usize,
+            size: usize,
+            is_end: bool,
+        ) -> (ArchMmuFlags, ArchMmuFlags, bool, bool, ArchMmuFlags) {
+            let it_base = rest_protection_ranges.find_le(base);
+            let (flags_before, flags_at_base, base_exists) = match it_base.get() {
+                Some((addr, &flags)) if addr == base => {
+                    let prev_flags = it_base.peek_prev().map_or(first_flags, |(_addr, &f)| f);
+                    (prev_flags, flags, true)
+                }
+                Some((_addr, &flags)) => (flags, flags, false),
+                None => (first_flags, first_flags, false),
+            };
+
+            // No transition is at the end of the mapping, and the flags after it are not used.
+            let (end_exists, flags_end) = if is_end {
+                (false, first_flags)
+            } else {
+                let it_end = rest_protection_ranges.find_le(base + size);
+                match it_end.get() {
+                    Some((addr, &flags)) => (addr == base + size, flags),
+                    None => (false, first_flags),
+                }
+            };
+            (flags_before, flags_at_base, base_exists, end_exists, flags_end)
+        }
+        let (flags_before, flags_at_base, base_exists, end_exists, flags_end) =
+            if rest_protection_ranges.is_empty() {
+                (first_flags, first_flags, false, false, first_flags)
+            } else {
+                find_protection_ranges_around_slow(
+                    rest_protection_ranges,
+                    first_flags,
+                    base,
+                    size,
+                    is_end,
+                )
+            };
 
         // We only need a boundary node at `base` if it's not the start of the mapping and the
         // preceding flags are different from the new ones.
@@ -1883,25 +1710,20 @@ impl VmMapping {
         // Perform any required insertions first. By inserting the *old* flags initially, we make
         // the insertion a structural change only (a no-op for effective permissions). This allows
         // us to handle OOM errors before we begin any non-reversible mutations.
-        if insert_base {
-            // SAFETY: `base` is not present.
-            let it = unsafe { rest_protection_ranges.insert(base, flags_at_base) };
-            if !it.is_valid() {
+        if insert_base && insert_end {
+            // Insert both near each other, so the second insert starts at the first.
+            let mut cursor = rest_protection_ranges.lower_bound_mut(base);
+            cursor.insert_range_hint(base, flags_at_base)?;
+            if let Err(status) = cursor.insert_range_hint(base + size, flags_end) {
                 hint::cold_path();
-                return Err(Status::NO_MEMORY);
+                // `cursor` is unchanged by the failed insert, so it is still at `base`.
+                cursor.erase_range();
+                return Err(status);
             }
-        }
-        if insert_end {
-            // SAFETY: `base + size` is not present.
-            let it = unsafe { rest_protection_ranges.insert(base + size, flags_end) };
-            if !it.is_valid() {
-                hint::cold_path();
-                if insert_base {
-                    // SAFETY: `base` is present in `rest_protection_ranges`.
-                    unsafe { rest_protection_ranges.find_mut(base).erase() };
-                }
-                return Err(Status::NO_MEMORY);
-            }
+        } else if insert_base {
+            rest_protection_ranges.insert_range(base, flags_at_base)?;
+        } else if insert_end {
+            rest_protection_ranges.insert_range(base + size, flags_end)?;
         }
 
         // Now that all structural nodes are guaranteed to exist, we can safely perform the
@@ -1917,30 +1739,21 @@ impl VmMapping {
                 new_arch_mmu_flags,
             );
         } else if need_base {
-            let mut rest_protection_ranges =
+            let rest_protection_ranges =
                 self.rest_protection_ranges_mut_locked(aspace_token, object_token);
-            rest_protection_ranges.find_mut(base).update(new_arch_mmu_flags);
-        } else {
-            let mut rest_protection_ranges =
+            rest_protection_ranges.replace_range(base, new_arch_mmu_flags);
+        } else if base_exists {
+            let rest_protection_ranges =
                 self.rest_protection_ranges_mut_locked(aspace_token, object_token);
             // If the boundary node is no longer needed (e.g., flags now match), remove it.
-            let mut it = rest_protection_ranges.find_mut(base);
-            if it.is_valid() {
-                // SAFETY: `it` is valid.
-                unsafe { it.erase() };
-            }
+            rest_protection_ranges.remove_range(base);
         }
 
         // If a boundary node at `base + size` is not needed, remove it to keep the tree minimal.
-        // There is none when the range reaches the end of the mapping.
-        if !need_end && !is_end {
-            let mut rest_protection_ranges =
+        if !need_end && end_exists {
+            let rest_protection_ranges =
                 self.rest_protection_ranges_mut_locked(aspace_token, object_token);
-            let mut it = rest_protection_ranges.find_mut(base + size);
-            if it.is_valid() {
-                // SAFETY: `it` is valid.
-                unsafe { it.erase() };
-            }
+            rest_protection_ranges.remove_range(base + size);
         }
 
         // Finally, erase any internal boundary nodes that were entirely within the protected
@@ -1967,7 +1780,7 @@ impl VmMapping {
         arch_mmu_flags: ArchMmuFlags,
         mergeable: Mergeable,
     ) -> Option<RefPtr<VmMapping>> {
-        let init = Self::new(
+        Self::create_with_ranges(
             parent,
             private_clone,
             base,
@@ -1976,11 +1789,9 @@ impl VmMapping {
             vmo,
             vmo_offset,
             arch_mmu_flags,
+            ProtectionRanges::new,
             mergeable,
-        );
-        let mapping = RefPtr::pin_init(init).ok()?;
-        mapping.trace_new(vmo_offset);
-        Some(mapping)
+        )
     }
 
     #[expect(clippy::too_many_arguments)]
@@ -1993,7 +1804,7 @@ impl VmMapping {
         vmo: RefPtr<VmObject>,
         vmo_offset: u64,
         first_mmu_flags: ArchMmuFlags,
-        ranges: Pin<&mut ProtectionRanges>,
+        ranges: impl FnOnce() -> ProtectionRanges,
         mergeable: Mergeable,
     ) -> Option<RefPtr<VmMapping>> {
         let init = Self::new_with_ranges(
@@ -2067,6 +1878,8 @@ impl VmMapping {
         // from an end or the middle.
         let mut left = None;
         let mut right = None;
+        // The protection ranges for `right` when there is a `left`, swapped into it below.
+        let mut right_ranges = ProtectionRanges::new();
         if this.base().0 != base {
             // Insert empty protection ranges for now as we will transform the existing
             // protection ranges tree into the target.
@@ -2097,24 +1910,15 @@ impl VmMapping {
             // protection ranges for this right mapping. We do this first here as this might need to
             // allocate and can fail. `base + size` is below the end of `this` here, so it does not
             // overflow either.
-            let mut right_first_mmu_flags: ArchMmuFlags = 0;
-            stack_pin_init!(let right_prot_ranges = ProtectionRanges::new());
-            if left.is_some() {
-                // SAFETY: `this.size() - offset` is not zero,
-                // `[base + size, this.base().0 + this.size())` is within `this`, and
-                // `right_prot_ranges` is empty.
-                right_first_mmu_flags = unsafe {
-                    this.copy_protection_ranges_locked(
-                        aspace_token,
-                        base + size,
-                        this.size() - offset,
-                        right_prot_ranges.as_mut(),
-                    )
-                }?;
-            }
+            let (right_first_mmu_flags, right_prot_ranges) = if left.is_some() {
+                this.copy_protection_ranges_locked(aspace_token, base + size, this.size() - offset)?
+            } else {
+                (0, ProtectionRanges::new())
+            };
+            right_ranges = right_prot_ranges;
             // SAFETY: `this` is `Alive` (checked above).
             let vmo = unsafe { this.live_object_locked_unchecked(aspace_token) }.clone();
-            right = Self::create_with_ranges(
+            right = Self::create(
                 parent,
                 this.private_clone,
                 this.base().0 + offset,
@@ -2123,7 +1927,6 @@ impl VmMapping {
                 vmo,
                 this.object_offset() + offset as u64,
                 right_first_mmu_flags,
-                right_prot_ranges,
                 Mergeable::Yes,
             );
             if right.is_none() {
@@ -2162,10 +1965,10 @@ impl VmMapping {
             unsafe {
                 parent.insert_region(region_token, aspace_token, right.as_region_or_mapping())?
             };
-            // SAFETY: `object_token` witnesses `object`'s own object lock, and `right` is a
-            // freshly allocated, heap-allocated `RefPtr<VmMapping>` (pinned at its address, not
-            // yet in `object`'s mapping list) that will be unlinked via `remove_mapping_locked` on
-            // rollback below or upon destruction.
+            // SAFETY: `object_token` witnesses `object`'s own object lock. `right` is pinned, as
+            // every `VmMapping` is, was just created, so it is not yet in `object`'s mapping
+            // list, and will be unlinked via `remove_mapping_locked` on rollback below or upon
+            // destruction.
             if let Err(status) = unsafe { object.add_mapping_locked(object_token, right) } {
                 hint::cold_path();
                 // SAFETY: `right` is a child of `parent` and is kept alive by another reference.
@@ -2174,10 +1977,10 @@ impl VmMapping {
             }
         }
         if let Some(left) = &left {
-            // SAFETY: `object_token` witnesses `object`'s own object lock, and `left` is a freshly
-            // allocated, heap-allocated `RefPtr<VmMapping>` (pinned at its address, not yet in
-            // `object`'s mapping list) that transitions to `Alive` below and will be unlinked via
-            // `remove_mapping_locked` before being destroyed.
+            // SAFETY: `object_token` witnesses `object`'s own object lock. `left` is pinned, as
+            // every `VmMapping` is, was just created, so it is not yet in `object`'s mapping
+            // list, transitions to `Alive` below and will be unlinked via `remove_mapping_locked`
+            // before being destroyed.
             if let Err(status) = unsafe { object.add_mapping_locked(object_token, left) } {
                 hint::cold_path();
                 if let Some(right) = &right {
@@ -2238,17 +2041,22 @@ impl VmMapping {
         if let Some(right) = &right {
             debug_assert!(right.lock_is_held());
             debug_assert!(right.object_lock_is_held(aspace_token));
-            // If there was a left mapping we already populated new protection ranges above when we
-            // created the right mapping, for the other case we need to erase the unneeded parts of
-            // our protection ranges and move it over.
+            // If there was a left mapping we already copied the protection ranges for the right
+            // mapping above, and swap them in, for the other case we need to erase the unneeded
+            // parts of our protection ranges and move it over.
             if left.is_none() {
                 let flags = this.remove_after_split_locked(aspace_token, object_token, base + size);
                 right.set_first_region_arch_mmu_flags_locked(aspace_token, object_token, flags);
                 // SAFETY: `right` is not `this`.
-                let (mut to, mut from) = unsafe {
+                let (to, from) = unsafe {
                     right.rest_protection_ranges_pair_mut_locked(this, aspace_token, object_token)
                 };
-                to.move_from(&mut from);
+                debug_assert!(to.is_empty());
+                mem::swap(to, from);
+            } else {
+                let to = right.rest_protection_ranges_mut_locked(aspace_token, object_token);
+                debug_assert!(to.is_empty());
+                mem::swap(to, &mut right_ranges);
             }
             if old_priority != MemoryPriority::Default {
                 hint::cold_path();
@@ -2258,8 +2066,9 @@ impl VmMapping {
                 // lock is not recursive) and no caller frame holds a reference or cursor into the
                 // page list. Between there and the call this function only passes `object_token`
                 // to mapping list and protection range operations, whose results
-                // (`Result<(), Status>`, `ArchMmuFlags`, `ProtectionRangesMut`) hold no page list
-                // reference, and holds no reference or cursor into a page list itself.
+                // (`Result<(), Status>`, `ArchMmuFlags`,
+                // `(&mut ProtectionRanges, &mut ProtectionRanges)`) hold no page list reference,
+                // and holds no reference or cursor into a page list itself.
                 unsafe {
                     right.set_memory_priority_locked_object(
                         aspace_token,
@@ -2285,10 +2094,11 @@ impl VmMapping {
                 this.first_region_arch_mmu_flags_locked(aspace_token),
             );
             // SAFETY: `left` is not `this`.
-            let (mut to, mut from) = unsafe {
+            let (to, from) = unsafe {
                 left.rest_protection_ranges_pair_mut_locked(this, aspace_token, object_token)
             };
-            to.move_from(&mut from);
+            debug_assert!(to.is_empty());
+            mem::swap(to, from);
             if old_priority != MemoryPriority::Default {
                 hint::cold_path();
                 // SAFETY: As for `right` above, with `left`, whose `object` is also `object`.
@@ -2310,8 +2120,9 @@ impl VmMapping {
         // caller frame holds a reference or cursor into the page list. Between there and the call
         // this function only passes `object_token` to mapping list and protection range
         // operations and to `set_memory_priority_locked_object`, whose results
-        // (`Result<(), Status>`, `ArchMmuFlags`, `ProtectionRangesMut`, `()`) hold no page list
-        // reference, and holds no reference or cursor into a page list itself.
+        // (`Result<(), Status>`, `ArchMmuFlags`, `(&mut ProtectionRanges, &mut ProtectionRanges)`,
+        // `()`) hold no page list reference, and holds no reference or cursor into a page list
+        // itself.
         let status = unsafe {
             Self::destroy_locked_object(
                 this,
@@ -2478,7 +2289,7 @@ impl VmMapping {
         debug_assert!(new_mapping.lock_is_held());
 
         let old_priority = this.memory_priority_locked(aspace_token);
-        {
+        let merged = {
             // SAFETY: `object` points to a live `VmObject` that is kept alive across both
             // `destroy_locked_object` calls by the cloned `RefPtr<VmObject>` in `new_mapping`.
             let object = unsafe { object.as_ref_unchecked() };
@@ -2487,122 +2298,188 @@ impl VmMapping {
             ksync::lock!(let mut guard = object.lock_ref().lock());
             let object_token = guard.as_mut().token_mut();
 
-            debug_assert!(new_mapping.object_lock_is_held(aspace_token));
-            // SAFETY: `object_token` witnesses `object`'s own object lock, and `new_mapping` is a
-            // freshly allocated, heap-allocated `RefPtr<VmMapping>` (pinned at its address, not
-            // yet in `object`'s mapping list) that is removed via `remove_mapping_locked` on
-            // rollback below or upon destruction.
-            if unsafe { object.add_mapping_locked(object_token, &new_mapping) }.is_err() {
-                hint::cold_path();
-                return None;
-            }
+            // Every exit of the locked section leaves through the end of this block.
+            'locked: {
+                /// Rolls back `add_mapping_locked` of `new_mapping` and a failed
+                /// `merge_protection_ranges_locked` of `right` into `this`: removes `new_mapping`
+                /// from `object`'s mapping list and every transition the merge inserted from the
+                /// protection ranges of `this`.
+                ///
+                /// # Panics
+                ///
+                /// Panics if `new_mapping` is not in `object`'s mapping list, if `right` does not
+                /// start where `this` ends, or if a transition at or after the end of `this` is
+                /// left in its protection ranges. A panic halts the kernel without unwinding, so
+                /// nothing runs on the partly rolled back state.
+                ///
+                /// # Safety
+                ///
+                /// `object_token` witnesses exclusive ownership of `object`'s own object lock.
+                // Only reached when an allocation fails.
+                #[cold]
+                #[inline(never)]
+                unsafe fn rollback_merge_locked(
+                    object: &VmObject,
+                    object_token: &mut LockToken<'_, VmObjectLockClass>,
+                    aspace_token: &mut LockToken<'_, VmAspaceLockClass>,
+                    this: &VmMapping,
+                    new_mapping: &VmMapping,
+                    right: &VmMapping,
+                ) {
+                    // SAFETY: By `# Safety`, `object_token` witnesses exclusive ownership of
+                    // `object`'s own object lock.
+                    unsafe { object.remove_mapping_locked(object_token, new_mapping) };
+                    // The merge only inserted transitions at or after `right_base`, and every
+                    // transition of `this` is below it, so erasing from there to the end of the
+                    // tree only undoes the merge if `right` starts where `this` ends. It needs no
+                    // end of `right`, which is the top of the address space for a mapping at the
+                    // top.
+                    let right_base = right.base().0;
+                    assert!(this.base().0.checked_add(this.size()) == Some(right_base));
+                    let rest_protection_ranges =
+                        this.rest_protection_ranges_mut_locked(aspace_token, object_token);
+                    let mut it = rest_protection_ranges.lower_bound_mut(right_base);
+                    while it.get().is_some() {
+                        it.erase_range();
+                    }
+                    // Every transition of `this` is now inside it again.
+                    let rest_protection_ranges = this.rest_protection_ranges_locked(aspace_token);
+                    assert!(
+                        rest_protection_ranges.last().get().is_none_or(|(k, _)| k < right_base)
+                    );
+                }
 
-            // Attempt to copy all the protection ranges first as this might fail due to an
-            // allocation. If it fails we can still abort with a fairly minor roll-back
-            // procedure.
-            // SAFETY: By this function's `# Safety` and the safety-usable invariant of
-            // `can_merge_right_locked`, `right_candidate` lies strictly to the right of `this`
-            // and starts where `this` ends. So `right_candidate` is not `this`, and
-            // `right_candidate.base()` and the keys of the protection ranges of
-            // `right_candidate`, which lie in its range, are distinct from each other and absent
-            // from the protection ranges of `this`, which lie in `this`'s range.
-            if unsafe {
-                this.merge_protection_ranges_locked(aspace_token, object_token, right_candidate)
-            }
-            .is_err()
-            {
-                hint::cold_path();
-                // SAFETY: `object_token` witnesses `object`'s own object lock.
-                unsafe { object.remove_mapping_locked(object_token, &new_mapping) };
-                // On failure roll back any protection ranges that might have been inserted.
-                // Erase cannot fail.
-                this.clear_protection_range_transitions_locked(
+                debug_assert!(new_mapping.object_lock_is_held(aspace_token));
+                // SAFETY: `object_token` is the token of `guard`, which holds `object`'s own object
+                // lock exclusively. `new_mapping` was just created, so it is not yet in `object`'s
+                // mapping list. It is pinned, as every `VmMapping` is, its `object_offset` never
+                // changes, and it stays live until `remove_mapping_locked` removes it:
+                // `rollback_merge_locked` does so before this function drops it, and once activated
+                // it is removed when it is destroyed. A panic in between halts the kernel without
+                // dropping it.
+                if unsafe { object.add_mapping_locked(object_token, &new_mapping) }.is_err() {
+                    hint::cold_path();
+                    break 'locked false;
+                }
+
+                // Attempt to copy all the protection ranges first as this might fail due to an
+                // allocation. If it fails we can still abort with a fairly minor roll-back
+                // procedure.
+                // SAFETY: By this function's `# Safety` and the safety-usable invariant of
+                // `can_merge_right_locked`, `right_candidate` lies strictly to the right of `this`,
+                // so it is not `this`.
+                if unsafe {
+                    this.merge_protection_ranges_locked(aspace_token, object_token, right_candidate)
+                }
+                .is_err()
+                {
+                    hint::cold_path();
+                    // On failure roll back any protection ranges that might have been inserted.
+                    // Erase cannot fail.
+                    // SAFETY: `object_token` is the token of `guard`, which holds `object`'s own
+                    // object lock exclusively.
+                    unsafe {
+                        rollback_merge_locked(
+                            object,
+                            object_token,
+                            aspace_token,
+                            this,
+                            &new_mapping,
+                            right_candidate,
+                        );
+                    }
+                    break 'locked false;
+                }
+
+                debug_assert!(this.region_lock_is_held());
+
+                new_mapping.set_first_region_arch_mmu_flags_locked(
                     aspace_token,
                     object_token,
-                    right_candidate.base().0,
-                    right_candidate.base().0 + (right_candidate.size() - 1),
+                    this.first_region_arch_mmu_flags_locked(aspace_token),
                 );
-                return None;
+                // SAFETY: `new_mapping` is not `this`.
+                let (to, from) = unsafe {
+                    new_mapping.rest_protection_ranges_pair_mut_locked(
+                        this,
+                        aspace_token,
+                        object_token,
+                    )
+                };
+                debug_assert!(to.is_empty());
+                mem::swap(to, from);
+
+                debug_assert!(right_candidate.region_lock_is_held());
+                // First destroy the right hand mapping, and remove it from the parent.
+                // SAFETY: `right_candidate` is a child of `parent` and `Alive`, and its `object` is
+                // the `object` of `this`, whose object lock `object_token` is for: both by this
+                // function's `# Safety` and the safety-usable invariant of
+                // `can_merge_right_locked`. `guard` acquired that lock in this block, so this
+                // thread did not hold it before (the lock is not recursive) and no caller frame
+                // holds a reference or cursor into the page list. Between there and the call this
+                // block only passes `object_token` to mapping list and protection range operations,
+                // whose results (`Result<(), Status>`, `(&mut ProtectionRanges, &mut
+                // ProtectionRanges)`) hold no page list reference, and holds no reference or cursor
+                // into a page list itself.
+                let status = unsafe {
+                    Self::destroy_locked_object(
+                        right_candidate,
+                        region_token,
+                        aspace_token,
+                        object_token,
+                        DestroyUnmap::No,
+                        DestroyRemoveFromParent::Yes,
+                    )
+                };
+                assert!(status.is_ok());
+                debug_assert!(parent.lock_is_held());
+                debug_assert!(parent.region_lock_is_held());
+                // To avoid `activate_locked` from failing we use `replace_region` to swap the left
+                // mapping for the new mapping in the subregions list. This temporarily results in
+                // the subregions list having overlapping mappings and an unactivated mapping, but
+                // as we hold both the main lock and subregion lock over the entire operation this
+                // state cannot be observed.
+                // SAFETY: `this` is a child of `parent` and is kept alive by another owning
+                // reference, `new_mapping` is kept alive by its `RefPtr`, and `new_mapping` has the
+                // same base as `this` and does not overlap with any other child of `parent`.
+                unsafe {
+                    parent.replace_region(
+                        region_token,
+                        aspace_token,
+                        this,
+                        new_mapping.as_region_or_mapping(),
+                    )
+                };
+                // SAFETY: `this` is `Alive` and no longer in the subregions of `parent`, and
+                // `object_token` is for the object lock of its `object`. As shown above, no caller
+                // frame holds a reference or cursor into the page list, and since then this block
+                // has only passed `object_token` to that `destroy_locked_object` call, whose result
+                // is a `Result<(), Status>`, and it still holds no reference or cursor into a page
+                // list itself.
+                let status = unsafe {
+                    Self::destroy_locked_object(
+                        this,
+                        region_token,
+                        aspace_token,
+                        object_token,
+                        DestroyUnmap::No,
+                        DestroyRemoveFromParent::No,
+                    )
+                };
+                assert!(status.is_ok());
+                debug_assert!(new_mapping.region_lock_is_held());
+                // SAFETY: `new_mapping` is in `LifeCycleState::NotReady` and in the subregions of
+                // its parent, `parent`, which is a live `VmAddressRegion`, and `object_token`
+                // witnesses exclusive ownership of `new_mapping`'s backing VMO's own object lock
+                // (shared with `this`).
+                unsafe {
+                    new_mapping.activate_no_insert_locked(region_token, aspace_token, object_token)
+                };
+                true
             }
-
-            debug_assert!(this.region_lock_is_held());
-
-            new_mapping.set_first_region_arch_mmu_flags_locked(
-                aspace_token,
-                object_token,
-                this.first_region_arch_mmu_flags_locked(aspace_token),
-            );
-            // SAFETY: `new_mapping` is not `this`.
-            let (mut to, mut from) = unsafe {
-                new_mapping.rest_protection_ranges_pair_mut_locked(this, aspace_token, object_token)
-            };
-            to.move_from(&mut from);
-
-            debug_assert!(right_candidate.region_lock_is_held());
-            // First destroy the right hand mapping, and remove it from the parent.
-            // SAFETY: `right_candidate` is a child of `parent` and `Alive`, and its `object` is the
-            // `object` of `this`, whose object lock `object_token` is for: both by this function's
-            // `# Safety` and the safety-usable invariant of `can_merge_right_locked`. `guard`
-            // acquired that lock in this block, so this thread did not hold it before (the lock
-            // is not recursive) and no caller frame holds a reference or cursor into the page
-            // list. Between there and the call this block only passes `object_token` to mapping
-            // list and protection range operations, whose results (`Result<(), Status>`,
-            // `ProtectionRangesMut`) hold no page list reference, and holds no reference or
-            // cursor into a page list itself.
-            let status = unsafe {
-                Self::destroy_locked_object(
-                    right_candidate,
-                    region_token,
-                    aspace_token,
-                    object_token,
-                    DestroyUnmap::No,
-                    DestroyRemoveFromParent::Yes,
-                )
-            };
-            assert!(status.is_ok());
-            debug_assert!(parent.lock_is_held());
-            debug_assert!(parent.region_lock_is_held());
-            // To avoid `activate_locked` from failing we use `replace_region` to swap the left
-            // mapping for the new mapping in the subregions list. This temporarily results in
-            // the subregions list having overlapping mappings and an unactivated mapping, but
-            // as we hold both the main lock and subregion lock over the entire operation this
-            // state cannot be observed.
-            // SAFETY: `this` is a child of `parent` and is kept alive by another owning reference,
-            // `new_mapping` is kept alive by its `RefPtr`, and `new_mapping` has the same base as
-            // `this` and does not overlap with any other child of `parent`.
-            unsafe {
-                parent.replace_region(
-                    region_token,
-                    aspace_token,
-                    this,
-                    new_mapping.as_region_or_mapping(),
-                )
-            };
-            // SAFETY: `this` is `Alive` and no longer in the subregions of `parent`, and
-            // `object_token` is for the object lock of its `object`. As shown above, no caller
-            // frame holds a reference or cursor into the page list, and since then this block has
-            // only passed `object_token` to that `destroy_locked_object` call, whose result is a
-            // `Result<(), Status>`, and it still holds no reference or cursor into a page list
-            // itself.
-            let status = unsafe {
-                Self::destroy_locked_object(
-                    this,
-                    region_token,
-                    aspace_token,
-                    object_token,
-                    DestroyUnmap::No,
-                    DestroyRemoveFromParent::No,
-                )
-            };
-            assert!(status.is_ok());
-            debug_assert!(new_mapping.region_lock_is_held());
-            // SAFETY: `new_mapping` is in `LifeCycleState::NotReady` and in the subregions of its
-            // parent, `parent`, which is a live `VmAddressRegion`, and `object_token` witnesses
-            // exclusive ownership of `new_mapping`'s backing VMO's own object lock (shared with
-            // `this`).
-            unsafe {
-                new_mapping.activate_no_insert_locked(region_token, aspace_token, object_token)
-            };
+        };
+        if !merged {
+            return None;
         }
 
         // `new_mapping` starts Default.
@@ -2700,7 +2577,7 @@ impl VmMapping {
             "map {:p} [{:#x} {:#x}] sz {:#x} state {} mergeable {:s}\n",
             self as *const _,
             self.base().0,
-            self.base().0 + self.size() - 1,
+            self.base().0 + (self.size() - 1),
             self.size(),
             self.state_locked(token) as i32,
             if self.mergeable_locked(token) == Mergeable::Yes { "true" } else { "false" }
@@ -2714,7 +2591,7 @@ impl VmMapping {
                 for _ in 0..(depth + 1) {
                     kprint::kprint!("  ");
                 }
-                kprint::kprint!(" [{:#x} {:#x}] mmufl {:#x}\n", base, base + len - 1, mmu_flags);
+                kprint::kprint!(" [{:#x} {:#x}] mmufl {:#x}\n", base, base + (len - 1), mmu_flags);
                 Err(Status::NEXT)
             },
         );
@@ -2814,9 +2691,9 @@ impl VmMapping {
             // changes its state.
             let object = unsafe { self.live_object_locked_unchecked(aspace_token) };
             // SAFETY: `object_token` witnesses `object`'s own object lock, and per `# Safety`
-            // (`insert_region == Yes`), `self` is not yet in `object`'s mapping list. `self` is a
-            // heap-allocated `VmMapping` (pinned at its address) that transitions to `Alive` below
-            // and will be unlinked via `remove_mapping_locked` before being destroyed.
+            // (`insert_region == Yes`), `self` is not yet in `object`'s mapping list. `self` is
+            // pinned, as every `VmMapping` is, transitions to `Alive` below and will be unlinked
+            // via `remove_mapping_locked` before being destroyed.
             if let Err(status) = unsafe { object.add_mapping_locked(object_token, self) } {
                 hint::cold_path();
                 // SAFETY: `self` is a child of `parent` and is kept alive by another owning
@@ -4144,17 +4021,14 @@ impl VmMapping {
                         clone.set_user_stream_size(Some(result));
                     }
                     // TODO(https://fxbug.dev/503042881) Support a more efficient deep copy.
-                    stack_pin_init!(let protection_ranges = ProtectionRanges::new());
-                    let mut new_ranges = ProtectionRangesMut::new(protection_ranges.as_mut());
-                    let mut cursor = this.rest_protection_ranges_locked(aspace_token).begin();
-                    while let Some((key, value)) = cursor.get() {
-                        // SAFETY: `key` is not present in `new_ranges`.
-                        let result = unsafe { new_ranges.insert(key, value) };
-                        if !result.is_valid() {
-                            hint::cold_path();
-                            return Err(Status::NO_MEMORY);
-                        }
-                        cursor.next();
+                    let mut protection_ranges = ProtectionRanges::new();
+                    let mut cursor = this.rest_protection_ranges_locked(aspace_token).first();
+                    // The source keys ascend, so each key sorts after the last one inserted and the
+                    // cursor, which `insert_range_hint` moves to the new item, is a valid hint.
+                    let mut dst = protection_ranges.last_mut();
+                    while let Some((key, &value)) = cursor.get() {
+                        dst.insert_range_hint(key, value)?;
+                        cursor.move_next();
                     }
 
                     // SAFETY: An `Alive` mapping has a parent, which is a live `VmAddressRegion`.
@@ -4171,7 +4045,7 @@ impl VmMapping {
                         clone,
                         0,
                         this.first_region_arch_mmu_flags_locked(aspace_token),
-                        protection_ranges,
+                        || protection_ranges,
                         this.mergeable_locked(aspace_token),
                     )
                     .ok_or(Status::NO_MEMORY)?;
@@ -4193,11 +4067,10 @@ impl VmMapping {
                     let writable_object = unsafe { writable_object.as_ref_unchecked() };
                     ksync::lock!(let mut object_guard = writable_object.lock_ref().lock());
                     let object_token = object_guard.as_mut().token_mut();
-                    // SAFETY: `object_token` witnesses `writable_object`'s own object lock, and
-                    // `writable` is a freshly allocated, heap-allocated `RefPtr<VmMapping>`
-                    // (pinned at its address, not yet in `writable_object`'s mapping list) that
-                    // transitions to `Alive` below and will be unlinked via
-                    // `remove_mapping_locked` before being destroyed.
+                    // SAFETY: `object_token` witnesses `writable_object`'s own object lock.
+                    // `writable` is pinned, as every `VmMapping` is, was just created, so it is
+                    // not yet in `writable_object`'s mapping list, transitions to `Alive` below
+                    // and will be unlinked via `remove_mapping_locked` before being destroyed.
                     if let Err(status) =
                         unsafe { writable_object.add_mapping_locked(object_token, &writable) }
                     {

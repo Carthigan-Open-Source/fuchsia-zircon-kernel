@@ -14,7 +14,6 @@ source_set("vm") {
   sources = [
     "compression.cc",
     "pmm_node.cc",
-    "vm_mapping_ffi.cc",
     "vm_object.cc",
     "vm_object_ffi.cc",
     "vm_object_paged.cc",
@@ -82,7 +81,6 @@ kernel_bindgen_crate("vm-constants-rs") {
     "kRefCountedAdoptionValidator",
     "kVmPageList.*",
     "kPmmNodeIndexZeroBits",
-    "kVmMappingProtectionRanges.*",
   ]
 
   expect_lints = [ "non_upper_case_globals" ]
@@ -263,9 +261,8 @@ kernel_bindgen_crate("vm-aspace-bindings") {
 
 kernel_bindgen_crate("vm-address-region-bindings") {
   visibility = [ ":*" ]
-  headers = [ "include/vm/vm_address_region_ffi.h" ]
+  headers = [ "include/vm/vm_address_region.h" ]
   non_rust_deps = [ ":vm" ]
-  output_name = "vm_address_region_bindings.rs"
   cpp = true
 
   notice_year = 2026
@@ -273,46 +270,8 @@ kernel_bindgen_crate("vm-address-region-bindings") {
     "VMAR_FLAG_.*",
     "VMAR_CAN_RWX_FLAGS",
   ]
-  function_allowlist = [
-    "cpp_vm_mapping_protection_ranges_begin",
-    "cpp_vm_mapping_protection_ranges_clear",
-    "cpp_vm_mapping_protection_ranges_construct",
-    "cpp_vm_mapping_protection_ranges_cursor_get",
-    "cpp_vm_mapping_protection_ranges_cursor_is_valid",
-    "cpp_vm_mapping_protection_ranges_cursor_next",
-    "cpp_vm_mapping_protection_ranges_cursor_prev",
-    "cpp_vm_mapping_protection_ranges_destroy",
-    "cpp_vm_mapping_protection_ranges_end",
-    "cpp_vm_mapping_protection_ranges_erase",
-    "cpp_vm_mapping_protection_ranges_find",
-    "cpp_vm_mapping_protection_ranges_insert",
-    "cpp_vm_mapping_protection_ranges_insert_hint",
-    "cpp_vm_mapping_protection_ranges_is_empty",
-    "cpp_vm_mapping_protection_ranges_lower_bound",
-    "cpp_vm_mapping_protection_ranges_move_assign",
-    "cpp_vm_mapping_protection_ranges_update",
-    "cpp_vm_mapping_protection_ranges_upper_bound",
-  ]
-  type_allowlist = [
-    "VmMappingProtectionRanges",
-    "VmMappingProtectionRangesCursor",
-    "arch_mmu_flags_t",
-  ]
-  type_blocklist = [ "vaddr_t" ]
-  opaque_types = [
-    "VmMappingProtectionRanges",
-    "VmMappingProtectionRangesCursor",
-  ]
-  additional_bindgen_flags = [ "--no-recursive-allowlist" ]
 
-  deps = [ "//sdk/rust/zx-types" ]
-
-  edition = "2024"
-  raw_lines = [
-    "#![no_std]",
-    "pub use zx_types::zx_vaddr_t as vaddr_t;",
-  ]
-  expect_lints = [ "non_camel_case_types" ]
+  raw_lines = [ "#![no_std]" ]
 }
 
 kernel_bindgen_crate("attribution-bindings") {

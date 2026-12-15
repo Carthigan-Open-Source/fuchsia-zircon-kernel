@@ -11,21 +11,9 @@
 #include <zircon/assert.h>
 #include <zircon/types.h>
 
-// Size and alignment constants for Rust VM states stored in C++ OpaqueStorage.
-// These values must match the exact size and alignment of their corresponding Rust structs,
-// which is enforced by static_asserts in both Rust and C++.
-
 // Whether fbl::RefCounted starts at its pre-adopt sentinel and validates adoption. The Rust
 // fbl::RefCounted in RegionOrMappingCommon, VmAspace, and VmObject must make the same choice.
 constexpr bool kRefCountedAdoptionValidator = ZX_DEBUG_ASSERT_IMPLEMENTED;
-
-// Size and alignment for VmMappingProtectionRanges stored in Rust.
-constexpr size_t kVmMappingProtectionRangesSize = 8;
-constexpr size_t kVmMappingProtectionRangesAlign = 8;
-
-// Size and alignment for VmMappingProtectionRangesCursor stored in Rust.
-constexpr size_t kVmMappingProtectionRangesCursorSize = 16;
-constexpr size_t kVmMappingProtectionRangesCursorAlign = 8;
 
 // VM Page List Constants
 constexpr uint32_t kPmmNodeIndexZeroBits = 3;
