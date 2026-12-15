@@ -4138,13 +4138,62 @@ impl ArmArchVmAspace {
         self.destroy_individual()
     }
 
+    /// Switches to a user address space when hardware ASIDs are disabled, using break-before-make
+    /// ordering so the old and new roots cannot both populate the TLB under the shared ASID.
+    ///
+    /// # Safety
+    /// The caller must run on the context-switch path with migration suppressed, with `ttbr` and
+    /// `asid` belonging to an initialized user `ArmArchVmAspace` (affecting only EL0 translations).
+    /// When `disable_user_walks` is `false`, `TCR_EL1.EPD0` must already be set and synchronized
+    /// (kernel-only configuration).
+    #[cold]
+    #[inline(never)]
+    unsafe fn switch_user_no_asid(ttbr: u64, asid: u16, disable_user_walks: bool) {
+        // `asid` is always `MMU_ARM64_FIRST_USER_ASID` when ASID use is disabled, so invalidating
+        // it clears all non-global user TLB entries.
+        debug_assert!(asid == MMU_ARM64_FIRST_USER_ASID);
+        if disable_user_walks {
+            // Switching from another user aspace: disable EL0 table walks (`EPD0 = 1`) and
+            // synchronize before changing `TTBR0_EL1` and flushing. This prevents walks from the
+            // old root from repopulating the TLB behind the flush and prevents walks from the new
+            // root from caching entries alongside stale ones under the shared ASID (Arm ARM
+            // DDI 0487L.a D8.16, D8.17.1, D8.17.3).
+            // SAFETY: Disables `TTBR0_EL1` user walks (`EPD0 = 1`) while preserving `TTBR1_EL1`
+            // kernel mappings; caller guarantees migration is suppressed.
+            unsafe { arm_wsr64!("tcr_el1", MMU_TCR_FLAGS_KERNEL) };
+            isb();
+        }
+
+        // Write and synchronize the new `TTBR0_EL1` while `EPD0 = 1` blocks EL0 table walks.
+        // SAFETY: Caller guarantees `ttbr` comes from an initialized user `ArmArchVmAspace` on the
+        // context-switch path and affects only EL0 user translations.
+        unsafe { arm_wsr64!("ttbr0_el1", ttbr) };
+        isb();
+
+        // Flush the shared ASID while `EPD0 = 1`. TLB maintenance instructions are not affected by
+        // `TCR_EL1.EPD0` or `A1` (Arm ARM DDI 0487L.a D8.17.6, I_GDZCC), and the flush is complete
+        // after a DSB followed by a context synchronization event (D8.17.8, R_BLDZX).
+        arm64_tlbi_asid!(aside1, asid);
+        dsb_ish();
+        isb();
+
+        // Re-enable EL0 table walks (`EPD0 = 0`) now that `TTBR0_EL1` holds the new root and the
+        // shared ASID has been flushed.
+        // SAFETY: `TTBR0_EL1` and the ASID flush are synchronized above; `MMU_TCR_FLAGS_USER`
+        // enables EL0 walks while preserving `TTBR1_EL1` kernel translation settings.
+        unsafe { arm_wsr64!("tcr_el1", MMU_TCR_FLAGS_USER) };
+        isb();
+    }
+
     /// Swaps the user MMU hardware context (`TTBR0_EL1` and `TCR_EL1`) during a thread context
     /// switch. Assumes `old_aspace != aspace` and optimizes as such.
     ///
     /// Every user address space (including restricted and unified aspaces) runs with
-    /// `MMU_TCR_FLAGS_USER`. Switching between two user address spaces therefore only updates
-    /// `TTBR0_EL1`, while switching to or from a kernel-only context updates `TCR_EL1` to enable
-    /// or disable user table walks (`EPD0`).
+    /// `MMU_TCR_FLAGS_USER`. When ASIDs are enabled, switching between two user address spaces
+    /// therefore only updates `TTBR0_EL1`, while switching to or from a kernel-only context updates
+    /// `TCR_EL1` to enable or disable user table walks (`EPD0`). When ASIDs are disabled, switching
+    /// to a user address space uses break-before-make ordering with `EPD0 = 1` around updating
+    /// `TTBR0_EL1` and flushing the shared ASID before enabling `MMU_TCR_FLAGS_USER`.
     ///
     /// # Safety
     /// `old_aspace` must match the user address space active on the current CPU (or `None` for
@@ -4160,74 +4209,61 @@ impl ArmArchVmAspace {
             aspace.canary.assert();
             // Check that we are switching to a user aspace, and that the asid is in the valid
             // range.
-            debug_assert_eq!(aspace.aspace_type, ArmAspaceType::User);
+            debug_assert!(aspace.aspace_type == ArmAspaceType::User);
             let asid = aspace.asid.load(Ordering::Relaxed);
             debug_assert!(asid >= MMU_ARM64_FIRST_USER_ASID);
+            if let Some(old_aspace) = old_aspace {
+                debug_assert!(core::ptr::from_ref(old_aspace) != core::ptr::from_ref(aspace));
+            }
 
             // Compute the user space TTBR with the translation table and user space ASID.
             ttbr = ((asid as u64) << 48) | aspace.tt_phys.load(Ordering::Relaxed);
             tcr = MMU_TCR_FLAGS_USER;
 
-            // Update TTBR0 (and TCR if we're switching away from the kernel aspace).
-            match old_aspace {
-                None => {
-                    // Synchronize `TTBR0_EL1` before clearing `EPD0` in `TCR_EL1` so a speculative
-                    // table walk cannot observe `EPD0 = 0` with the previous `TTBR0_EL1` (0 or the
-                    // boot table).
-                    // SAFETY: Context-switch path with migration suppressed; `ttbr` comes from an
-                    // initialized user `ArmArchVmAspace` and affects only EL0 translations, never
-                    // kernel (`TTBR1_EL1`) memory that Rust reasons about.
-                    unsafe { arm_wsr64!("ttbr0_el1", ttbr) };
-                    isb();
-                    // SAFETY: `TTBR0_EL1` is synchronized by `isb()` above; `tcr` enables EL0
-                    // walks while preserving `TTBR1_EL1` kernel translation settings.
+            // Relaxed: `FEAT_ASID_ENABLED` is written once during early boot in
+            // `arm64_mmu_early_init` before secondary CPUs start or user aspaces exist.
+            if FEAT_ASID_ENABLED.load(Ordering::Relaxed) {
+                // ASIDs distinguish translations across user aspaces, so user-to-user switches only
+                // need to install `TTBR0_EL1`, while kernel-only-to-user switches also clear `EPD0`
+                // after `TTBR0_EL1` is synchronized so a speculative walk cannot observe `EPD0 = 0`
+                // with the previous `TTBR0_EL1` (0 or the boot table).
+                // SAFETY: Context-switch path with migration suppressed; `ttbr` comes from an
+                // initialized user `ArmArchVmAspace` and affects only EL0 translations, never
+                // kernel (`TTBR1_EL1`) memory that Rust reasons about.
+                unsafe { arm_wsr64!("ttbr0_el1", ttbr) };
+                isb();
+                if old_aspace.is_none() {
+                    // SAFETY: `TTBR0_EL1` is synchronized by `isb()` above; `tcr` enables EL0 walks
+                    // while preserving `TTBR1_EL1` kernel translation settings.
                     unsafe { arm_wsr64!("tcr_el1", tcr) };
                     isb();
                 }
-                Some(old_aspace) => {
-                    debug_assert!(core::ptr::from_ref(old_aspace) != core::ptr::from_ref(aspace));
-                    // SAFETY: `ttbr` comes from an initialized user `ArmArchVmAspace` on the
-                    // context-switch path and affects only EL0 user translations.
-                    unsafe { arm_wsr64!("ttbr0_el1", ttbr) };
-                    isb();
-
-                    #[cfg(debug_assertions)]
-                    {
-                        // `Ordering::Relaxed` is sufficient: `num_active_cpus` is only consulted by
-                        // the adjacent `debug_assert!`s, so nothing is decided from its value and
-                        // nothing is published through it.
-                        let prev = old_aspace.num_active_cpus.fetch_sub(1, Ordering::Relaxed);
-                        debug_assert!(prev > 0);
-                    }
-                }
-            }
-
-            // If we're not using ASIDs, we need to trigger a TLB flush here so we don't leak
-            // entries across the context switch. The flush has to follow the register writes above:
-            // until those are synchronized the previous table is still in effect and could cache
-            // stale translations again behind the flush. Note that we do not need to perform this
-            // flush if we are switching to the kernel's address space, as those mappings are global
-            // and will be unaffected by the flush.
-            if !FEAT_ASID_ENABLED.load(Ordering::Relaxed) {
-                // `asid` is always set to MMU_ARM64_FIRST_USER_ASID when ASID use is disabled, so
-                // this will invalidate all TLB entries except the global ones.
-                debug_assert!(asid == MMU_ARM64_FIRST_USER_ASID);
-                arm64_tlbi_asid!(aside1, asid);
-                // The flush is only guaranteed to be complete after a DSB followed by a context
-                // synchronization event. Do both here, because the kernel may access user memory
-                // before it next returns to user mode.
-                dsb_ish();
-                isb();
+            } else {
+                // Without ASIDs, all user aspaces share `MMU_ARM64_FIRST_USER_ASID`. Flush that
+                // ASID while `EPD0 = 1` prevents walks from either the old or new root.
+                // SAFETY: Caller guarantees context-switch path with migration suppressed, `ttbr`
+                // and `asid` come from initialized user `aspace`, and `old_aspace.is_none()` means
+                // kernel-only (`EPD0 = 1`) is currently active.
+                unsafe { Self::switch_user_no_asid(ttbr, asid, old_aspace.is_some()) };
             }
 
             #[cfg(debug_assertions)]
             {
+                if let Some(old_aspace) = old_aspace {
+                    // `Ordering::Relaxed` is sufficient: `num_active_cpus` is only consulted by the
+                    // adjacent `debug_assert!`s, so nothing is decided from its value and nothing
+                    // is published through it.
+                    let prev = old_aspace.num_active_cpus.fetch_sub(1, Ordering::Relaxed);
+                    debug_assert!(prev > 0);
+                }
                 let prev = aspace.num_active_cpus.fetch_add(1, Ordering::Relaxed);
                 debug_assert!(prev < SMP_MAX_CPUS as u32);
             }
         } else {
             // Switching to the null aspace, which means kernel address space only.
             // Load a null TTBR0 and disable page table walking for user space.
+            // No TLB flush is needed when ASIDs are disabled: kernel mappings are global, and the
+            // next switch into a user aspace flushes the shared ASID while `EPD0 = 1`.
             tcr = MMU_TCR_FLAGS_KERNEL;
             // SAFETY: Disables `TTBR0_EL1` user walks (`EPD0 = 1`) while preserving `TTBR1_EL1`
             // kernel mappings on the context-switch path.
@@ -5238,12 +5274,24 @@ mod tests {
             expect_true!(switch(Some(&shared), Some(&restricted)));
             expect_true!(switch(Some(&restricted), None));
 
-            // SAFETY: The kernel-only configuration is active again, and these are the values
-            // that were in effect for this thread's own user aspace on entry.
-            unsafe {
-                arm_wsr64!("ttbr0_el1", saved_ttbr);
-                arm_wsr64!("tcr_el1", saved_tcr);
+            // Restore the registers that were active on entry using the same ordering as
+            // `context_switch`: synchronize `TTBR0_EL1` while `EPD0 = 1`, flush the shared user
+            // ASID before clearing `EPD0` when ASIDs are disabled, then restore and synchronize
+            // `TCR_EL1`.
+            // SAFETY: Kernel-only configuration (`EPD0 = 1`) is active again, so loading
+            // `saved_ttbr` performs no table walks and touches no Rust memory.
+            unsafe { arm_wsr64!("ttbr0_el1", saved_ttbr) };
+            isb();
+            // Relaxed: `FEAT_ASID_ENABLED` is written once during early boot in
+            // `arm64_mmu_early_init` before secondary CPUs start or tests run.
+            if !FEAT_ASID_ENABLED.load(Ordering::Relaxed) {
+                arm64_tlbi_asid!(aside1, MMU_ARM64_FIRST_USER_ASID);
+                dsb_ish();
+                isb();
             }
+            // SAFETY: `saved_ttbr` (and any required ASID flush) are synchronized above, and
+            // `saved_tcr` is the value that was in effect on entry.
+            unsafe { arm_wsr64!("tcr_el1", saved_tcr) };
             isb();
         }
 
