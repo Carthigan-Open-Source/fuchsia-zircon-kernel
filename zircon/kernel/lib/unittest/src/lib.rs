@@ -119,17 +119,26 @@ pub fn print_condition_failure(file: &str, line: u32, desc: &str, actual: &str, 
 #[macro_export]
 #[doc(hidden)]
 macro_rules! check_comparison {
-    ($cond:expr, $early_return:expr, $op:literal, $expected:expr, $expected_val:expr, $actual:expr, $actual_val:expr, $msg:expr) => {
+    (
+        $cond:expr,
+        $early_return:expr,
+        $op:literal,
+        $expected:expr,
+        $expected_val:expr,
+        $actual:expr,
+        $actual_val:expr,
+        $msg:expr $(,)?
+    ) => {
         if !$cond {
             record_failure!();
             $crate::print_comparison_failure(&$crate::ComparisonFailure {
-                file: file!(),
-                line: line!(),
-                expected: stringify!($expected),
-                expected_val: $expected_val as isize,
+                file: ::core::file!(),
+                line: ::core::line!(),
+                expected: ::core::stringify!($expected),
+                expected_val: $expected_val as ::core::primitive::isize,
                 op: $op,
-                actual: stringify!($actual),
-                actual_val: $actual_val as isize,
+                actual: ::core::stringify!($actual),
+                actual_val: $actual_val as ::core::primitive::isize,
                 msg: $msg,
             });
             if $early_return {
@@ -142,10 +151,16 @@ macro_rules! check_comparison {
 #[macro_export]
 #[doc(hidden)]
 macro_rules! check_condition {
-    ($cond:expr, $early_return:expr, $desc:literal, $actual:expr, $msg:expr) => {
+    ($cond:expr, $early_return:expr, $desc:literal, $actual:expr, $msg:expr $(,)?) => {
         if !$cond {
             record_failure!();
-            $crate::print_condition_failure(file!(), line!(), $desc, stringify!($actual), $msg);
+            $crate::print_condition_failure(
+                ::core::file!(),
+                ::core::line!(),
+                $desc,
+                ::core::stringify!($actual),
+                $msg,
+            );
             if $early_return {
                 return false;
             }
@@ -228,253 +243,253 @@ impl TestCaseRegistration {
 /// Asserts that two expressions are equal, but does not short-circuit on failure.
 #[macro_export]
 macro_rules! expect_eq {
-    ($expected:expr, $actual:expr) => {
+    ($expected:expr, $actual:expr $(,)?) => {
         $crate::expect_eq!($expected, $actual, "")
     };
-    ($expected:expr, $actual:expr, $msg:expr) => {
+    ($expected:expr, $actual:expr, $msg:expr $(,)?) => {{
         let e = $expected;
         let a = $actual;
         $crate::check_comparison!(e == a, false, "==", $expected, e, $actual, a, $msg);
-    };
+    }};
 }
 
 /// Asserts that two expressions are equal and short-circuits on failure.
 #[macro_export]
 macro_rules! assert_eq {
-    ($expected:expr, $actual:expr) => {
+    ($expected:expr, $actual:expr $(,)?) => {
         $crate::assert_eq!($expected, $actual, "")
     };
-    ($expected:expr, $actual:expr, $msg:expr) => {
+    ($expected:expr, $actual:expr, $msg:expr $(,)?) => {{
         let e = $expected;
         let a = $actual;
         $crate::check_comparison!(e == a, true, "==", $expected, e, $actual, a, $msg);
-    };
+    }};
 }
 
 /// Asserts that two expressions are not equal, but does not short-circuit on failure.
 #[macro_export]
 macro_rules! expect_ne {
-    ($expected:expr, $actual:expr) => {
+    ($expected:expr, $actual:expr $(,)?) => {
         $crate::expect_ne!($expected, $actual, "")
     };
-    ($expected:expr, $actual:expr, $msg:expr) => {
+    ($expected:expr, $actual:expr, $msg:expr $(,)?) => {{
         let e = $expected;
         let a = $actual;
         $crate::check_comparison!(e != a, false, "!=", $expected, e, $actual, a, $msg);
-    };
+    }};
 }
 
 /// Asserts that two expressions are not equal and short-circuits on failure.
 #[macro_export]
 macro_rules! assert_ne {
-    ($expected:expr, $actual:expr) => {
+    ($expected:expr, $actual:expr $(,)?) => {
         $crate::assert_ne!($expected, $actual, "")
     };
-    ($expected:expr, $actual:expr, $msg:expr) => {
+    ($expected:expr, $actual:expr, $msg:expr $(,)?) => {{
         let e = $expected;
         let a = $actual;
         $crate::check_comparison!(e != a, true, "!=", $expected, e, $actual, a, $msg);
-    };
+    }};
 }
 
 /// Asserts that the first expression is less than the second, but does not short-circuit on failure.
 #[macro_export]
 macro_rules! expect_lt {
-    ($expected:expr, $actual:expr) => {
+    ($expected:expr, $actual:expr $(,)?) => {
         $crate::expect_lt!($expected, $actual, "")
     };
-    ($expected:expr, $actual:expr, $msg:expr) => {
+    ($expected:expr, $actual:expr, $msg:expr $(,)?) => {{
         let e = $expected;
         let a = $actual;
         $crate::check_comparison!(e < a, false, "<", $expected, e, $actual, a, $msg);
-    };
+    }};
 }
 
 /// Asserts that the first expression is less than the second and short-circuits on failure.
 #[macro_export]
 macro_rules! assert_lt {
-    ($expected:expr, $actual:expr) => {
+    ($expected:expr, $actual:expr $(,)?) => {
         $crate::assert_lt!($expected, $actual, "")
     };
-    ($expected:expr, $actual:expr, $msg:expr) => {
+    ($expected:expr, $actual:expr, $msg:expr $(,)?) => {{
         let e = $expected;
         let a = $actual;
         $crate::check_comparison!(e < a, true, "<", $expected, e, $actual, a, $msg);
-    };
+    }};
 }
 
 /// Asserts that the first expression is less than or equal to the second, but does not short-circuit on failure.
 #[macro_export]
 macro_rules! expect_le {
-    ($expected:expr, $actual:expr) => {
+    ($expected:expr, $actual:expr $(,)?) => {
         $crate::expect_le!($expected, $actual, "")
     };
-    ($expected:expr, $actual:expr, $msg:expr) => {
+    ($expected:expr, $actual:expr, $msg:expr $(,)?) => {{
         let e = $expected;
         let a = $actual;
         $crate::check_comparison!(e <= a, false, "<=", $expected, e, $actual, a, $msg);
-    };
+    }};
 }
 
 /// Asserts that the first expression is less than or equal to the second and short-circuits on failure.
 #[macro_export]
 macro_rules! assert_le {
-    ($expected:expr, $actual:expr) => {
+    ($expected:expr, $actual:expr $(,)?) => {
         $crate::assert_le!($expected, $actual, "")
     };
-    ($expected:expr, $actual:expr, $msg:expr) => {
+    ($expected:expr, $actual:expr, $msg:expr $(,)?) => {{
         let e = $expected;
         let a = $actual;
         $crate::check_comparison!(e <= a, true, "<=", $expected, e, $actual, a, $msg);
-    };
+    }};
 }
 
 /// Asserts that the first expression is greater than the second, but does not short-circuit on failure.
 #[macro_export]
 macro_rules! expect_gt {
-    ($expected:expr, $actual:expr) => {
+    ($expected:expr, $actual:expr $(,)?) => {
         $crate::expect_gt!($expected, $actual, "")
     };
-    ($expected:expr, $actual:expr, $msg:expr) => {
+    ($expected:expr, $actual:expr, $msg:expr $(,)?) => {{
         let e = $expected;
         let a = $actual;
         $crate::check_comparison!(e > a, false, ">", $expected, e, $actual, a, $msg);
-    };
+    }};
 }
 
 /// Asserts that the first expression is greater than the second and short-circuits on failure.
 #[macro_export]
 macro_rules! assert_gt {
-    ($expected:expr, $actual:expr) => {
+    ($expected:expr, $actual:expr $(,)?) => {
         $crate::assert_gt!($expected, $actual, "")
     };
-    ($expected:expr, $actual:expr, $msg:expr) => {
+    ($expected:expr, $actual:expr, $msg:expr $(,)?) => {{
         let e = $expected;
         let a = $actual;
         $crate::check_comparison!(e > a, true, ">", $expected, e, $actual, a, $msg);
-    };
+    }};
 }
 
 /// Asserts that the first expression is greater than or equal to the second, but does not short-circuit on failure.
 #[macro_export]
 macro_rules! expect_ge {
-    ($expected:expr, $actual:expr) => {
+    ($expected:expr, $actual:expr $(,)?) => {
         $crate::expect_ge!($expected, $actual, "")
     };
-    ($expected:expr, $actual:expr, $msg:expr) => {
+    ($expected:expr, $actual:expr, $msg:expr $(,)?) => {{
         let e = $expected;
         let a = $actual;
         $crate::check_comparison!(e >= a, false, ">=", $expected, e, $actual, a, $msg);
-    };
+    }};
 }
 
 /// Asserts that the first expression is greater than or equal to the second and short-circuits on failure.
 #[macro_export]
 macro_rules! assert_ge {
-    ($expected:expr, $actual:expr) => {
+    ($expected:expr, $actual:expr $(,)?) => {
         $crate::assert_ge!($expected, $actual, "")
     };
-    ($expected:expr, $actual:expr, $msg:expr) => {
+    ($expected:expr, $actual:expr, $msg:expr $(,)?) => {{
         let e = $expected;
         let a = $actual;
         $crate::check_comparison!(e >= a, true, ">=", $expected, e, $actual, a, $msg);
-    };
+    }};
 }
 
 /// Asserts that the expression evaluates to true, but does not short-circuit on failure.
 #[macro_export]
 macro_rules! expect_true {
-    ($actual:expr) => {
+    ($actual:expr $(,)?) => {
         $crate::expect_true!($actual, "")
     };
-    ($actual:expr, $msg:expr) => {
+    ($actual:expr, $msg:expr $(,)?) => {{
         let a = $actual;
         $crate::check_condition!(a, false, "is false", $actual, $msg);
-    };
+    }};
 }
 
 /// Asserts that the expression evaluates to true and short-circuits on failure.
 #[macro_export]
 macro_rules! assert_true {
-    ($actual:expr) => {
+    ($actual:expr $(,)?) => {
         $crate::assert_true!($actual, "")
     };
-    ($actual:expr, $msg:expr) => {
+    ($actual:expr, $msg:expr $(,)?) => {{
         let a = $actual;
         $crate::check_condition!(a, true, "is false", $actual, $msg);
-    };
+    }};
 }
 
 /// Asserts that the expression evaluates to false, but does not short-circuit on failure.
 #[macro_export]
 macro_rules! expect_false {
-    ($actual:expr) => {
+    ($actual:expr $(,)?) => {
         $crate::expect_false!($actual, "")
     };
-    ($actual:expr, $msg:expr) => {
+    ($actual:expr, $msg:expr $(,)?) => {{
         let a = $actual;
         $crate::check_condition!(!a, false, "is true", $actual, $msg);
-    };
+    }};
 }
 
 /// Asserts that the expression evaluates to false and short-circuits on failure.
 #[macro_export]
 macro_rules! assert_false {
-    ($actual:expr) => {
+    ($actual:expr $(,)?) => {
         $crate::assert_false!($actual, "")
     };
-    ($actual:expr, $msg:expr) => {
+    ($actual:expr, $msg:expr $(,)?) => {{
         let a = $actual;
         $crate::check_condition!(!a, true, "is true", $actual, $msg);
-    };
+    }};
 }
 
 /// Asserts that the pointer is null, but does not short-circuit on failure.
 #[macro_export]
 macro_rules! expect_null {
-    ($actual:expr) => {
+    ($actual:expr $(,)?) => {
         $crate::expect_null!($actual, "")
     };
-    ($actual:expr, $msg:expr) => {
+    ($actual:expr, $msg:expr $(,)?) => {{
         let a = $actual;
         $crate::check_condition!(a.is_null(), false, "is non-null!", $actual, $msg);
-    };
+    }};
 }
 
 /// Asserts that the pointer is null and short-circuits on failure.
 #[macro_export]
 macro_rules! assert_null {
-    ($actual:expr) => {
+    ($actual:expr $(,)?) => {
         $crate::assert_null!($actual, "")
     };
-    ($actual:expr, $msg:expr) => {
+    ($actual:expr, $msg:expr $(,)?) => {{
         let a = $actual;
         $crate::check_condition!(a.is_null(), true, "is non-null!", $actual, $msg);
-    };
+    }};
 }
 
 /// Asserts that the pointer is non-null, but does not short-circuit on failure.
 #[macro_export]
 macro_rules! expect_nonnull {
-    ($actual:expr) => {
+    ($actual:expr $(,)?) => {
         $crate::expect_nonnull!($actual, "")
     };
-    ($actual:expr, $msg:expr) => {
+    ($actual:expr, $msg:expr $(,)?) => {{
         let a = $actual;
         $crate::check_condition!(!a.is_null(), false, "is null!", $actual, $msg);
-    };
+    }};
 }
 
 /// Asserts that the pointer is non-null and short-circuits on failure.
 #[macro_export]
 macro_rules! assert_nonnull {
-    ($actual:expr) => {
+    ($actual:expr $(,)?) => {
         $crate::assert_nonnull!($actual, "")
     };
-    ($actual:expr, $msg:expr) => {
+    ($actual:expr, $msg:expr $(,)?) => {{
         let a = $actual;
         $crate::check_condition!(!a.is_null(), true, "is null!", $actual, $msg);
-    };
+    }};
 }
 
 #[doc(hidden)]
@@ -524,16 +539,16 @@ macro_rules! check_status_comparison {
         $expected_status:expr,
         $actual_expr:expr,
         $actual_status:expr,
-        $msg:expr
+        $msg:expr $(,)?
     ) => {
         if !$cond {
             record_failure!();
             $crate::print_status_comparison_failure(
-                file!(),
-                line!(),
-                stringify!($expected_expr),
+                ::core::file!(),
+                ::core::line!(),
+                ::core::stringify!($expected_expr),
                 $expected_status,
-                stringify!($actual_expr),
+                ::core::stringify!($actual_expr),
                 $actual_status,
                 $msg,
             );
@@ -547,93 +562,109 @@ macro_rules! check_status_comparison {
 /// Asserts that the expression evaluates to OK, but does not short-circuit on failure.
 #[macro_export]
 macro_rules! expect_ok {
-    ($actual:expr) => {
+    ($actual:expr $(,)?) => {
         $crate::expect_ok!($actual, "")
     };
-    ($actual:expr, $msg:expr) => {
-        let a: Result<(), ::unittest::__Status> = $actual.into();
-        $crate::check_status_comparison!(a.is_ok(), false, "Ok(())", Ok(()), $actual, a, $msg);
-    };
+    ($actual:expr, $msg:expr $(,)?) => {{
+        let a: ::core::result::Result<(), $crate::__Status> = ::core::convert::Into::into($actual);
+        $crate::check_status_comparison!(
+            a.is_ok(),
+            false,
+            "Ok(())",
+            ::core::result::Result::Ok(()),
+            $actual,
+            a,
+            $msg,
+        );
+    }};
 }
 
 /// Asserts that the expression evaluates to OK and short-circuits on failure.
 #[macro_export]
 macro_rules! assert_ok {
-    ($actual:expr) => {
+    ($actual:expr $(,)?) => {
         $crate::assert_ok!($actual, "")
     };
-    ($actual:expr, $msg:expr) => {
-        let a: Result<(), ::unittest::__Status> = $actual.into();
-        $crate::check_status_comparison!(a.is_ok(), true, "Ok(())", Ok(()), $actual, a, $msg);
-    };
+    ($actual:expr, $msg:expr $(,)?) => {{
+        let a: ::core::result::Result<(), $crate::__Status> = ::core::convert::Into::into($actual);
+        $crate::check_status_comparison!(
+            a.is_ok(),
+            true,
+            "Ok(())",
+            ::core::result::Result::Ok(()),
+            $actual,
+            a,
+            $msg,
+        );
+    }};
 }
 
 /// Asserts that the expression evaluates to the specified error status, but does not short-circuit
 /// on failure.
 #[macro_export]
 macro_rules! expect_err {
-    ($actual:expr, $expected_err:expr) => {
+    ($actual:expr, $expected_err:expr $(,)?) => {
         $crate::expect_err!($actual, $expected_err, "")
     };
-    ($actual:expr, $expected_err:expr, $msg:expr) => {
-        let a: Result<_, ::unittest::__Status> = $actual.into();
-        let a: Result<(), ::unittest::__Status> = a.map(core::mem::drop);
-        let e: ::unittest::__Status = $expected_err.into();
+    ($actual:expr, $expected_err:expr, $msg:expr $(,)?) => {{
+        let a: ::core::result::Result<_, $crate::__Status> = ::core::convert::Into::into($actual);
+        let a: ::core::result::Result<(), $crate::__Status> = a.map(::core::mem::drop);
+        let e: $crate::__Status = ::core::convert::Into::into($expected_err);
         $crate::check_status_comparison!(
-            a == Err(e),
+            a == ::core::result::Result::Err(e),
             false,
             $expected_err,
-            Err(e),
+            ::core::result::Result::Err(e),
             $actual,
             a,
-            $msg
+            $msg,
         );
-    };
+    }};
 }
 
 /// Asserts that the expression evaluates to the specified error status and short-circuits on
 /// failure.
 #[macro_export]
 macro_rules! assert_err {
-    ($actual:expr, $expected_err:expr) => {
+    ($actual:expr, $expected_err:expr $(,)?) => {
         $crate::assert_err!($actual, $expected_err, "")
     };
-    ($actual:expr, $expected_err:expr, $msg:expr) => {
-        let a: Result<_, ::unittest::__Status> = $actual.into();
-        let a: Result<(), ::unittest::__Status> = a.map(core::mem::drop);
-        let e: ::unittest::__Status = $expected_err.into();
+    ($actual:expr, $expected_err:expr, $msg:expr $(,)?) => {{
+        let a: ::core::result::Result<_, $crate::__Status> = ::core::convert::Into::into($actual);
+        let a: ::core::result::Result<(), $crate::__Status> = a.map(::core::mem::drop);
+        let e: $crate::__Status = ::core::convert::Into::into($expected_err);
         $crate::check_status_comparison!(
-            a == Err(e),
+            a == ::core::result::Result::Err(e),
             true,
             $expected_err,
-            Err(e),
+            ::core::result::Result::Err(e),
             $actual,
             a,
-            $msg
+            $msg,
         );
-    };
+    }};
 }
 
 /// Asserts that the expression evaluates to Result::Ok and returns the resulting value, otherwise
 /// short-circuits.
 #[macro_export]
 macro_rules! unwrap_ok {
-    ($actual:expr) => {
+    ($actual:expr $(,)?) => {
         $crate::unwrap_ok!($actual, "")
     };
-    ($actual:expr, $msg:expr) => {
+    ($actual:expr, $msg:expr $(,)?) => {
         match ($actual) {
-            Ok(r) => r,
-            Err(err) => {
-                let err: ::unittest::__Status = err.into();
+            ::core::result::Result::Ok(r) => r,
+            ::core::result::Result::Err(err) => {
+                let err: $crate::__Status = ::core::convert::Into::into(err);
                 $crate::check_status_comparison!(
                     false,
                     true,
                     "Ok(())",
-                    Ok(()),
+                    ::core::result::Result::Ok(()),
                     $actual,
-                    Err(err),
-                    $msg
+                    ::core::result::Result::Err(err),
+                    $msg,
                 );
                 return false;
             }
@@ -645,13 +676,13 @@ macro_rules! unwrap_ok {
 /// short-circuits.
 #[macro_export]
 macro_rules! unwrap_some {
-    ($actual:expr) => {
+    ($actual:expr $(,)?) => {
         $crate::unwrap_some!($actual, "")
     };
-    ($actual:expr, $msg:expr) => {
+    ($actual:expr, $msg:expr $(,)?) => {
         match ($actual) {
-            Option::Some(val) => val,
-            Option::None => {
+            ::core::option::Option::Some(val) => val,
+            ::core::option::Option::None => {
                 $crate::check_condition!(false, true, "is None!", $actual, $msg);
                 return false;
             }
@@ -668,14 +699,16 @@ macro_rules! unwrap_some {
 /// Returns `bool`: `true` if all assertions in the subtest passed, `false` otherwise.
 #[macro_export]
 macro_rules! subtest {
-    (|| $body:block) => {
+    (|| $body:block $(,)?) => {
         $crate::subtest!(| | $body)
     };
-    (|$($param:ident : $ty:ty),* $(,)?| $body:block) => {
-        |$($param : $ty),*| -> bool {
+    (|$($param:ident : $ty:ty),* $(,)?| $body:block $(,)?) => {
+        |$($param : $ty),*| -> ::core::primitive::bool {
             // Unused when the subtest body contains no soft assertions.
             #[allow(unused_mut)]
             let mut all_ok = true;
+            // Unused when the subtest body contains no assertions.
+            #[allow(unused_macros)]
             macro_rules! record_failure {
                 () => {
                     // Unused when an early-return assertion mutates all_ok before returning.
@@ -697,7 +730,7 @@ macro_rules! subtest {
 mod tests {
     use core::ffi::CStr;
     use core::{ptr, slice};
-    use std::cell::Cell;
+    use std::cell::{Cell, RefCell};
     use std::vec::Vec;
 
     use super::{TestSuiteRegistration, suite};
@@ -1077,6 +1110,357 @@ mod tests {
         }
     }
 
+    /// Macro hygiene tests.
+    #[suite(name = "macro_hygiene")]
+    mod macro_hygiene {
+        struct BoolGuard<'a> {
+            value: bool,
+            dropped: &'a Cell<bool>,
+        }
+
+        impl core::ops::Not for &BoolGuard<'_> {
+            type Output = bool;
+
+            fn not(self) -> bool {
+                !self.value
+            }
+        }
+
+        impl Drop for BoolGuard<'_> {
+            fn drop(&mut self) {
+                self.dropped.set(true);
+            }
+        }
+
+        /// Test optional trailing commas on all public macros.
+        #[test]
+        fn test_trailing_commas() {
+            let null_ptr: *const i32 = ptr::null();
+            let value = 42;
+            let nonnull_ptr: *const i32 = &value as *const i32;
+
+            expect_eq!(1, 1,);
+            expect_eq!(1, 1, "msg",);
+            assert_eq!(1, 1,);
+            assert_eq!(1, 1, "msg",);
+            expect_ne!(1, 2,);
+            expect_ne!(1, 2, "msg",);
+            assert_ne!(1, 2,);
+            assert_ne!(1, 2, "msg",);
+            expect_lt!(1, 2,);
+            expect_lt!(1, 2, "msg",);
+            assert_lt!(1, 2,);
+            assert_lt!(1, 2, "msg",);
+            expect_le!(1, 1,);
+            expect_le!(1, 1, "msg",);
+            assert_le!(1, 1,);
+            assert_le!(1, 1, "msg",);
+            expect_gt!(2, 1,);
+            expect_gt!(2, 1, "msg",);
+            assert_gt!(2, 1,);
+            assert_gt!(2, 1, "msg",);
+            expect_ge!(2, 2,);
+            expect_ge!(2, 2, "msg",);
+            assert_ge!(2, 2,);
+            assert_ge!(2, 2, "msg",);
+
+            expect_true!(true,);
+            expect_true!(true, "msg",);
+            assert_true!(true,);
+            assert_true!(true, "msg",);
+            expect_false!(false,);
+            expect_false!(false, "msg",);
+            assert_false!(false,);
+            assert_false!(false, "msg",);
+
+            expect_null!(null_ptr,);
+            expect_null!(null_ptr, "msg",);
+            assert_null!(null_ptr,);
+            assert_null!(null_ptr, "msg",);
+            expect_nonnull!(nonnull_ptr,);
+            expect_nonnull!(nonnull_ptr, "msg",);
+            assert_nonnull!(nonnull_ptr,);
+            assert_nonnull!(nonnull_ptr, "msg",);
+
+            expect_ok!(Ok::<(), zx_status::Status>(()),);
+            expect_ok!(Ok::<(), zx_status::Status>(()), "msg",);
+            assert_ok!(Ok::<(), zx_status::Status>(()),);
+            assert_ok!(Ok::<(), zx_status::Status>(()), "msg",);
+            expect_err!(
+                Err::<(), _>(zx_status::Status::INVALID_ARGS),
+                zx_status::Status::INVALID_ARGS,
+            );
+            expect_err!(
+                Err::<(), _>(zx_status::Status::INVALID_ARGS),
+                zx_status::Status::INVALID_ARGS,
+                "msg",
+            );
+            assert_err!(
+                Err::<(), _>(zx_status::Status::INVALID_ARGS),
+                zx_status::Status::INVALID_ARGS,
+            );
+            assert_err!(
+                Err::<(), _>(zx_status::Status::INVALID_ARGS),
+                zx_status::Status::INVALID_ARGS,
+                "msg",
+            );
+
+            expect_eq!(unwrap_ok!(Ok::<i32, zx_status::Status>(1),), 1);
+            expect_eq!(unwrap_ok!(Ok::<i32, zx_status::Status>(1), "msg",), 1);
+            expect_eq!(unwrap_some!(Some(2),), 2);
+            expect_eq!(unwrap_some!(Some(2), "msg",), 2);
+
+            let empty_sub = subtest!(|| {},);
+            let param_sub = subtest!(|x: i32| {
+                expect_eq!(x, 3,);
+            },);
+            expect_true!(empty_sub());
+            expect_true!(param_sub(3));
+
+            mark_end_as_reached();
+        }
+
+        /// Test that macro-internal bindings drop before the next statement.
+        #[test]
+        fn test_scoped_drop_and_borrow() {
+            let value = 42;
+            let nonnull_ptr: *const i32 = &value as *const i32;
+
+            // Borrow guards bound internally must be dropped before a subsequent borrow_mut.
+            let ptr_cell = RefCell::new(ptr::null::<i32>());
+            expect_null!(ptr_cell.borrow());
+            *ptr_cell.borrow_mut() = nonnull_ptr;
+            expect_nonnull!(ptr_cell.borrow());
+            *ptr_cell.borrow_mut() = ptr::null();
+            assert_null!(ptr_cell.borrow());
+            *ptr_cell.borrow_mut() = nonnull_ptr;
+            assert_nonnull!(ptr_cell.borrow());
+            *ptr_cell.borrow_mut() = ptr::null();
+
+            // Temporary lifetime extension on `let a = &temp;` must be scoped to the macro block.
+            let dropped = Cell::new(false);
+            expect_true!(&BoolGuard { value: true, dropped: &dropped });
+            expect_true!(dropped.get());
+
+            dropped.set(false);
+            assert_true!(&BoolGuard { value: true, dropped: &dropped });
+            expect_true!(dropped.get());
+
+            dropped.set(false);
+            expect_false!(&BoolGuard { value: false, dropped: &dropped });
+            expect_true!(dropped.get());
+
+            dropped.set(false);
+            assert_false!(&BoolGuard { value: false, dropped: &dropped });
+            expect_true!(dropped.get());
+
+            // Verify drops also occur immediately on failure paths inside subtests.
+            let unlocked_after_failed_null = Cell::new(false);
+            let dropped_after_failed_true = Cell::new(false);
+            let fail_drop_sub = subtest!(|| {
+                let fail_cell = RefCell::new(nonnull_ptr);
+                expect_null!(fail_cell.borrow());
+                unlocked_after_failed_null.set(fail_cell.try_borrow_mut().is_ok());
+
+                let sub_dropped = Cell::new(false);
+                expect_true!(&BoolGuard { value: false, dropped: &sub_dropped });
+                dropped_after_failed_true.set(sub_dropped.get());
+            });
+            expect_false!(fail_drop_sub());
+            expect_true!(unlocked_after_failed_null.get());
+            expect_true!(dropped_after_failed_true.get());
+
+            mark_end_as_reached();
+        }
+
+        /// Test that assertion macros expand to single expressions in match arms and subtests.
+        #[test]
+        fn test_expression_position() {
+            let null_ptr: *const i32 = ptr::null();
+            let value = 42;
+            let nonnull_ptr: *const i32 = &value as *const i32;
+
+            for case in 0..24 {
+                match case {
+                    0 => expect_eq!(1, 1),
+                    1 => assert_eq!(1, 1),
+                    2 => expect_ne!(1, 2),
+                    3 => assert_ne!(1, 2),
+                    4 => expect_lt!(1, 2),
+                    5 => assert_lt!(1, 2),
+                    6 => expect_le!(1, 1),
+                    7 => assert_le!(1, 1),
+                    8 => expect_gt!(2, 1),
+                    9 => assert_gt!(2, 1),
+                    10 => expect_ge!(2, 2),
+                    11 => assert_ge!(2, 2),
+                    12 => expect_true!(true),
+                    13 => assert_true!(true),
+                    14 => expect_false!(false),
+                    15 => assert_false!(false),
+                    16 => expect_null!(null_ptr),
+                    17 => assert_null!(null_ptr),
+                    18 => expect_nonnull!(nonnull_ptr),
+                    19 => assert_nonnull!(nonnull_ptr),
+                    20 => expect_ok!(Ok::<(), zx_status::Status>(())),
+                    21 => assert_ok!(Ok::<(), zx_status::Status>(())),
+                    22 => expect_err!(
+                        zx_status::Status::INVALID_ARGS,
+                        zx_status::Status::INVALID_ARGS,
+                    ),
+                    _ => assert_err!(
+                        zx_status::Status::INVALID_ARGS,
+                        zx_status::Status::INVALID_ARGS,
+                    ),
+                }
+            }
+
+            let unwrapped = match true {
+                true => unwrap_ok!(Ok::<i32, zx_status::Status>(5)),
+                false => unwrap_some!(Some(6)),
+            };
+            expect_eq!(unwrapped, 5);
+
+            if true {
+                expect_eq!(1, 1)
+            } else {
+                assert_eq!(2, 2)
+            }
+
+            let expect_fail_reached_end = Cell::new(false);
+            let expect_fail_sub = subtest!(|| {
+                match 0 {
+                    0 => expect_eq!(1, 2),
+                    _ => expect_eq!(1, 1),
+                }
+                expect_fail_reached_end.set(true);
+            });
+            expect_false!(expect_fail_sub());
+            expect_true!(expect_fail_reached_end.get());
+
+            let assert_fail_reached_end = Cell::new(false);
+            let assert_fail_sub = subtest!(|| {
+                match 0 {
+                    0 => assert_eq!(1, 2),
+                    _ => assert_eq!(1, 1),
+                }
+                assert_fail_reached_end.set(true);
+            });
+            expect_false!(assert_fail_sub());
+            expect_false!(assert_fail_reached_end.get());
+
+            let unwrap_ok_reached_end = Cell::new(false);
+            let unwrap_ok_sub = subtest!(|| {
+                let _: i32 = match 0 {
+                    0 => unwrap_ok!(Err(zx_status::Status::INTERNAL)),
+                    _ => 0,
+                };
+                unwrap_ok_reached_end.set(true);
+            });
+            expect_false!(unwrap_ok_sub());
+            expect_false!(unwrap_ok_reached_end.get());
+
+            let unwrap_some_reached_end = Cell::new(false);
+            let unwrap_some_sub = subtest!(|| {
+                let _: i32 = match 0 {
+                    0 => unwrap_some!(None),
+                    _ => 0,
+                };
+                unwrap_some_reached_end.set(true);
+            });
+            expect_false!(unwrap_some_sub());
+            expect_false!(unwrap_some_reached_end.get());
+
+            mark_end_as_reached();
+        }
+
+        /// Test that macros do not depend on prelude types, variants, builtins, or traits.
+        #[test]
+        fn test_hygienic_paths() {
+            mod core {}
+            struct Result;
+            struct Option;
+            struct Ok;
+            struct Err;
+            struct Some;
+            struct None;
+            #[expect(non_camel_case_types)]
+            struct isize;
+            #[expect(non_camel_case_types)]
+            struct bool;
+            let _ = (Result, Option, Ok, Err, Some, None, isize, bool);
+
+            #[expect(unused_macros)]
+            macro_rules! file {
+                () => {
+                    ::core::compile_error!("shadowed file!");
+                };
+            }
+            #[expect(unused_macros)]
+            macro_rules! line {
+                () => {
+                    ::core::compile_error!("shadowed line!");
+                };
+            }
+            #[expect(unused_macros)]
+            macro_rules! stringify {
+                ($($t:tt)*) => {
+                    ::core::compile_error!("shadowed stringify!");
+                };
+            }
+
+            trait ShadowInto {
+                fn into(self);
+            }
+            impl<T> ShadowInto for T {
+                fn into(self) {}
+            }
+            ShadowInto::into(());
+
+            expect_eq!(1, 1);
+            expect_true!(true);
+            expect_ok!(::core::result::Result::<(), zx_status::Status>::Ok(()));
+            assert_ok!(::core::result::Result::<(), zx_status::Status>::Ok(()));
+            expect_err!(
+                ::core::result::Result::<(), _>::Err(zx_status::Status::INVALID_ARGS),
+                zx_status::Status::INVALID_ARGS,
+            );
+            assert_err!(
+                ::core::result::Result::<(), _>::Err(zx_status::Status::INVALID_ARGS),
+                zx_status::Status::INVALID_ARGS,
+            );
+            expect_eq!(unwrap_ok!(::core::result::Result::<i32, zx_status::Status>::Ok(7)), 7);
+            expect_eq!(unwrap_some!(::core::option::Option::Some(9)), 9);
+
+            let sub = subtest!(|| {
+                expect_true!(true);
+            });
+            expect_true!(sub());
+
+            mark_end_as_reached();
+        }
+
+        /// Test that a failing assert macro in a match arm still short-circuits the test.
+        #[test]
+        fn fail_assert_in_match() {
+            match 0 {
+                0 => assert_eq!(1, 2),
+                _ => assert_eq!(1, 1),
+            }
+            mark_end_as_reached();
+        }
+
+        /// Test that a failing expect macro in a match arm records failure and continues.
+        #[test]
+        fn fail_expect_in_match() {
+            match 0 {
+                0 => expect_eq!(1, 2),
+                _ => expect_eq!(1, 1),
+            }
+            mark_end_as_reached();
+        }
+    }
+
     /// Subtests description.
     #[suite(name = "subtests")]
     mod subtests {
@@ -1096,7 +1480,7 @@ mod tests {
     #[test]
     fn check_suite_count() {
         let suites = get_suites();
-        std::assert_eq!(suites.len(), 7);
+        std::assert_eq!(suites.len(), 8);
     }
 
     #[test]
@@ -1147,10 +1531,41 @@ mod tests {
     }
 
     #[test]
-    fn check_suite_with_one_function() {
+    fn check_suite_macro_hygiene() {
         let suites = get_suites();
         std::assert!(suites.len() > 2);
         let suite = &suites[2];
+
+        std::assert_eq!(suite.name(), "macro_hygiene");
+        let cases = suite.cases();
+        std::assert_eq!(cases.len(), 6);
+
+        for case in cases {
+            mark_end_as_not_reached();
+            let name = case.name();
+            let res = (case.fn_)();
+            match name {
+                "fail_assert_in_match" => {
+                    std::assert_eq!(res, false, "macro_hygiene::{name} should fail");
+                    expect_end_not_reached();
+                }
+                "fail_expect_in_match" => {
+                    std::assert_eq!(res, false, "macro_hygiene::{name} should fail");
+                    expect_end_reached();
+                }
+                _ => {
+                    std::assert_eq!(res, true, "macro_hygiene::{name} should pass");
+                    expect_end_reached();
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn check_suite_with_one_function() {
+        let suites = get_suites();
+        std::assert!(suites.len() > 3);
+        let suite = &suites[3];
 
         std::assert_eq!(unsafe { CStr::from_ptr(suite.name) }.to_bytes(), b"one_function");
         std::assert_eq!(
@@ -1166,8 +1581,8 @@ mod tests {
     #[test]
     fn check_suite_subtests() {
         let suites = get_suites();
-        std::assert!(suites.len() > 3);
-        let suite = &suites[3];
+        std::assert!(suites.len() > 4);
+        let suite = &suites[4];
 
         std::assert_eq!(unsafe { CStr::from_ptr(suite.name) }.to_bytes(), b"subtests");
         std::assert_eq!(
@@ -1183,8 +1598,8 @@ mod tests {
     #[test]
     fn check_suite_with_other_items() {
         let suites = get_suites();
-        std::assert!(suites.len() > 4);
-        let suite = &suites[4];
+        std::assert!(suites.len() > 5);
+        let suite = &suites[5];
 
         std::assert_eq!(
             unsafe { CStr::from_ptr(suite.name) }.to_bytes(),
@@ -1203,8 +1618,8 @@ mod tests {
     #[test]
     fn check_suite_with_ignored() {
         let suites = get_suites();
-        std::assert!(suites.len() > 5);
-        let suite = &suites[5];
+        std::assert!(suites.len() > 6);
+        let suite = &suites[6];
 
         std::assert_eq!(unsafe { CStr::from_ptr(suite.name) }.to_bytes(), b"with_ignored");
         std::assert_eq!(suite.test_cnt, 1);
@@ -1215,8 +1630,8 @@ mod tests {
     #[test]
     fn check_suite_with_other_attributes() {
         let suites = get_suites();
-        std::assert!(suites.len() > 6);
-        let suite = &suites[6];
+        std::assert!(suites.len() > 7);
+        let suite = &suites[7];
 
         std::assert_eq!(unsafe { CStr::from_ptr(suite.name) }.to_bytes(), b"with_other_attributes");
         std::assert_eq!(suite.test_cnt, 1);
