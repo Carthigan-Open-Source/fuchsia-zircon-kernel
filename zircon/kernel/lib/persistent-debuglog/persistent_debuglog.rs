@@ -732,16 +732,14 @@ impl<const STORAGE_SIZE: usize> PersistentDebuglogGlobals<STORAGE_SIZE> {
                     );
                     return;
                 };
-                let buffer = kalloc::Box::into_raw(buffer);
+                let buffer = kalloc::Box::into_non_null(buffer);
                 // SAFETY: `set_recovery_buffer` requires a single CPU before `set_location`, which
                 // our caller guarantees and the call order below ensures. `buffer` is a leaked
                 // heap allocation of `recovery_capacity` writable bytes that is never freed, so it
                 // outlives `instance`.
                 unsafe {
-                    instance.set_recovery_buffer(
-                        NonNull::new(buffer.cast::<u8>()),
-                        recovery_capacity as u32,
-                    );
+                    instance
+                        .set_recovery_buffer(Some(buffer.cast::<u8>()), recovery_capacity as u32);
                 }
             }
         }
@@ -1165,27 +1163,32 @@ mod tests {
     impl<const N: usize> RuntimeGlobals<N> {
         fn setup() -> Option<Self> {
             let globals = kalloc::Box::try_new(PersistentDebuglogGlobals::<N>::new()).ok()?;
-            // Keep the pointer returned by `into_raw` (rather than one derived from a shared
+            // Keep the pointer returned by `into_non_null` (rather than one derived from a shared
             // reference) so that `drop` can hand it back to `Box::from_raw` with its original
             // provenance.
-            let globals = Self(NonNull::new(kalloc::Box::into_raw(globals))?);
-            // SAFETY: `globals` was just allocated and is not shared with any other thread, so
-            // this is its only `init_early` call and runs before any other method on it.
-            unsafe { globals.get().init_early() };
+            let globals = Self(kalloc::Box::into_non_null(globals));
+            // SAFETY: `globals.0` points to the live allocation just created above, and
+            // `init_early` only uses `&'static self` to pin `self.instance` in place via
+            // `Pin::static_ref` and record a pointer to `self.storage` without retaining a
+            // `'static` reference or exposing it past `RuntimeGlobals::drop`. `globals` is not
+            // shared with any other thread, so this is its only `init_early` call and runs before
+            // any other method on it.
+            unsafe { globals.0.as_ref().init_early() };
             Some(globals)
         }
 
-        /// Returns the globals. The reference must not be used after `self` is dropped.
-        fn get(&self) -> &'static PersistentDebuglogGlobals<N> {
-            // SAFETY: `self.0` points to a live allocation that is only freed in `drop`, and
-            // the tests below do not use a returned reference after dropping `self`.
+        /// Returns a shared reference to the globals tied to `self`'s lifetime.
+        fn get(&self) -> &PersistentDebuglogGlobals<N> {
+            // SAFETY: `self.0` points to a live, initialized `PersistentDebuglogGlobals<N>`
+            // allocation that is only freed in `Drop::drop(&mut self)`, which cannot run while a
+            // shared borrow of `self` is live.
             unsafe { self.0.as_ref() }
         }
     }
 
     impl<const N: usize> Drop for RuntimeGlobals<N> {
         fn drop(&mut self) {
-            // SAFETY: `self.0` is the pointer returned by `kalloc::Box::into_raw` in `setup`,
+            // SAFETY: `self.0` is the pointer returned by `kalloc::Box::into_non_null` in `setup`,
             // and no reference from `get` is used after this. The leaked recovery buffer (if
             // any) is intentionally not freed.
             drop(unsafe { kalloc::Box::from_raw(self.0.as_ptr()) });

@@ -1514,7 +1514,7 @@ impl Thread {
         // SAFETY: `storage` is freshly heap-allocated, aligned, exclusively owned, uninitialized,
         // and stays pinned at its heap address until destroyed in place and freed.
         unsafe { Self::init_raw(storage.as_mut_ptr(), name, init_lock_state) };
-        NonNull::new(kalloc::Box::into_raw(storage).cast::<Self>())
+        Some(kalloc::Box::into_non_null(storage).cast::<Self>())
     }
 
     /// Allocates and constructs a named `Thread` in place on the kernel heap using fallible

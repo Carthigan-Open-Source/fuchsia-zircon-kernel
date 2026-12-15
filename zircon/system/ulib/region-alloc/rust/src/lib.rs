@@ -1183,9 +1183,7 @@ where
             Ok(ptr)
         } else {
             let boxed = Box::try_new(region).map_err(|_| Status::NO_MEMORY)?;
-            let raw = Box::into_raw(boxed);
-            // SAFETY: `raw` is a valid non-null pointer returned by `Box::into_raw`.
-            Ok(unsafe { NonNull::new_unchecked(raw) })
+            Ok(Box::into_non_null(boxed))
         }
     }
 }

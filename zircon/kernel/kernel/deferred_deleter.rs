@@ -1646,7 +1646,7 @@ pub(crate) mod tests {
         ///
         /// # Safety
         ///
-        /// The caller must ensure `raw` was allocated via `Box::into_raw` in
+        /// The caller must ensure `raw` was allocated via `Box::into_non_null` in
         /// [`ChainNode::allocate`], and the calling CPU's current `Thread` pointer is initialized
         /// in blockable thread context with interrupts enabled, no conflicting locks held, and no
         /// aliasing Rust references (`&` or `&mut`) to any installed `DeferredDeleteScope` (since
@@ -1722,7 +1722,7 @@ pub(crate) mod tests {
     unsafe impl Recyclable for ChainNode {
         fn allocate(value: Self) -> Result<NonNull<Self>, AllocError> {
             let boxed = Box::try_new(value)?;
-            Ok(NonNull::new(Box::into_raw(boxed)).expect("Box::into_raw is non-null"))
+            Ok(Box::into_non_null(boxed))
         }
 
         unsafe fn recycle(ptr: NonNull<Self>) {

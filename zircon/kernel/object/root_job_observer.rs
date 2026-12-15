@@ -102,23 +102,26 @@ impl RootJobObserver {
             callback,
         })
         .map_err(|_| Status::NO_MEMORY)?;
-        let raw: *mut RootJobObserverInner = Box::into_raw(inner);
+        let inner = Box::into_non_null(inner);
         let handle_ptr = root_job_handle.map_or(core::ptr::null(), |h| h.as_ptr().cast());
         // Observer registration on the root job object will always succeed.
         // Calling `add_observer` on the cloned `root_job` avoids holding any Rust reference to
-        // `*raw` across `add_observer`, which may synchronously invoke `on_match_impl` when
+        // `*inner` across `add_observer`, which may synchronously invoke `on_match_impl` when
         // `root_job` currently has no children.
         //
-        // SAFETY: `raw` points to a valid, freshly heap-allocated `RootJobObserverInner` with
+        // SAFETY: `inner` points to a valid, freshly heap-allocated `RootJobObserverInner` with
         // `signal_observer` at offset 0 (preserving whole-allocation provenance), is not already
         // registered or mutably aliased, remains pinned on the heap until `Drop` calls
         // `remove_observer` while holding a `RefPtr` to `root_job`, and `root_job`'s lock is not
         // held by the calling thread.
         let _ = unsafe {
-            root_job.add_observer(raw.cast::<SignalObserver>(), handle_ptr, ZX_JOB_NO_CHILDREN)
+            root_job.add_observer(
+                inner.as_ptr().cast::<SignalObserver>(),
+                handle_ptr,
+                ZX_JOB_NO_CHILDREN,
+            )
         };
-        // SAFETY: `raw` was obtained from `Box::into_raw` above and is non-null.
-        Ok(Self { inner: unsafe { NonNull::new_unchecked(raw) } })
+        Ok(Self { inner })
     }
 
     /// Create a `RootJobObserver` that halts the system when the root job terminates

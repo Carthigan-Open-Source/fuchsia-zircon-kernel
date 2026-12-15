@@ -102,9 +102,7 @@ pub fn derive_recyclable(item: TokenStream) -> TokenStream {
 
             fn allocate(value: Self) -> Result<::core::ptr::NonNull<Self>, ::kalloc::AllocError> {
                 let boxed = ::kalloc::Box::try_new(value)?;
-                let raw = ::kalloc::Box::into_raw(boxed);
-                // SAFETY: Box::into_raw returns a valid, non-null pointer.
-                unsafe { Ok(::core::ptr::NonNull::new_unchecked(raw)) }
+                Ok(::kalloc::Box::into_non_null(boxed))
             }
         }
 
@@ -119,9 +117,7 @@ pub fn derive_recyclable(item: TokenStream) -> TokenStream {
 
             fn allocate_uninit() -> Result<::core::ptr::NonNull<::core::mem::MaybeUninit<Self>>, ::kalloc::AllocError> {
                 let boxed = ::kalloc::Box::try_new_uninit()?;
-                let raw = ::kalloc::Box::into_raw(boxed);
-                // SAFETY: Box::into_raw returns a valid, non-null pointer.
-                unsafe { Ok(::core::ptr::NonNull::new_unchecked(raw)) }
+                Ok(::kalloc::Box::into_non_null(boxed))
             }
         }
 

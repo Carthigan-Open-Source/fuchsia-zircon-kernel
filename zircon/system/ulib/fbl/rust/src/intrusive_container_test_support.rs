@@ -205,8 +205,7 @@ unsafe impl Recyclable for SharedUniqueObject {
     }
     fn allocate(value: Self) -> Result<NonNull<Self>, kalloc::AllocError> {
         let boxed = Box::try_new(value)?;
-        let raw = Box::into_raw(boxed);
-        unsafe { Ok(NonNull::new_unchecked(raw)) }
+        Ok(Box::into_non_null(boxed))
     }
 }
 
@@ -272,8 +271,7 @@ unsafe impl Recyclable for SharedRefObject {
     }
     fn allocate(value: Self) -> Result<NonNull<Self>, kalloc::AllocError> {
         let boxed = Box::try_new(value)?;
-        let raw = Box::into_raw(boxed);
-        unsafe { Ok(NonNull::new_unchecked(raw)) }
+        Ok(Box::into_non_null(boxed))
     }
 }
 

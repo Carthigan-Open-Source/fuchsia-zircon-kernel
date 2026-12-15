@@ -877,10 +877,9 @@ impl PinnedDrop for VmAddressRegion {
 /// pointer.
 #[inline]
 pub(super) fn allocate_exposed<T>() -> Result<NonNull<MaybeUninit<T>>, AllocError> {
-    let ptr = kalloc::Box::into_raw(kalloc::Box::try_new_uninit()?);
-    ptr.expose_provenance();
-    // SAFETY: `Box::into_raw` returns a non-null pointer.
-    Ok(unsafe { NonNull::new_unchecked(ptr) })
+    let ptr = kalloc::Box::into_non_null(kalloc::Box::try_new_uninit()?);
+    ptr.as_ptr().expose_provenance();
+    Ok(ptr)
 }
 
 /// Drops and frees the `T` at `ptr` through the provenance `allocate_exposed` exposed for it.

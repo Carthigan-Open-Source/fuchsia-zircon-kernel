@@ -360,7 +360,7 @@ impl Drop for HostEnv {
     fn drop(&mut self) {
         let layout = page_layout();
         for (_, rec) in self.pages.drain() {
-            // SAFETY: Each entry in `self.pages` was allocated with `Box::into_raw` in
+            // SAFETY: Each entry in `self.pages` was allocated with `Box::into_non_null` in
             // `pmm_alloc_page` or `pmm_alloc_contiguous` and has not been reclaimed yet.
             let (cpu, poc, run_base) =
                 unsafe { (page_rec_cpu(rec), page_rec_poc(rec), page_rec_run_base(rec)) };
@@ -373,7 +373,8 @@ impl Drop for HostEnv {
                     dealloc(poc, layout);
                 }
             }
-            // SAFETY: `rec` came from `Box::into_raw` and is no longer referenced after `drop`.
+            // SAFETY: `rec` came from `Box::into_non_null` and is no longer referenced after
+            // `drop`.
             unsafe { drop(std::boxed::Box::from_raw(rec.as_ptr())) };
         }
         for run in self.runs.values() {
@@ -496,13 +497,12 @@ pub unsafe fn pmm_alloc_page(_alloc_flags: u32, out_page: *mut *mut c_void) -> i
         core::ptr::write_bytes(poc, FRESH_PAGE_FILL, PAGE_SIZE_USIZE);
     }
     let pa = cpu.expose_provenance() as u64;
-    let rec_ptr = NonNull::new(std::boxed::Box::into_raw(std::boxed::Box::new(PageRec {
+    let rec_ptr = std::boxed::Box::into_non_null(std::boxed::Box::new(PageRec {
         queue_node: UnsafeCell::new([core::ptr::null_mut(); 2]),
         cpu,
         poc,
         run_base: None,
-    })))
-    .expect("Box::into_raw returned non-null");
+    }));
     let observers = with_env(|env| {
         assert!(env.pages.insert(pa, rec_ptr).is_none(), "duplicate page paddr {pa:#x}");
         env.observers
@@ -580,7 +580,7 @@ pub unsafe fn pmm_free_page(page: *mut c_void) {
         };
         (removed, finished_run)
     });
-    // SAFETY: `removed` came from `Box::into_raw` and was just removed from `env.pages`.
+    // SAFETY: `removed` came from `Box::into_non_null` and was just removed from `env.pages`.
     unsafe { drop(std::boxed::Box::from_raw(removed.as_ptr())) };
     match run_base {
         None => {
@@ -640,13 +640,12 @@ pub fn pmm_alloc_contiguous(count: usize, align_log2: u8) -> Result<u64, Status>
             let (page_cpu, page_poc) =
                 unsafe { (cpu.add(i * PAGE_SIZE_USIZE), poc.add(i * PAGE_SIZE_USIZE)) };
             let pa = page_cpu.expose_provenance() as u64;
-            let rec_ptr = NonNull::new(std::boxed::Box::into_raw(std::boxed::Box::new(PageRec {
+            let rec_ptr = std::boxed::Box::into_non_null(std::boxed::Box::new(PageRec {
                 queue_node: UnsafeCell::new([core::ptr::null_mut(); 2]),
                 cpu: page_cpu,
                 poc: page_poc,
                 run_base: Some(base),
-            })))
-            .expect("Box::into_raw returned non-null");
+            }));
             assert!(env.pages.insert(pa, rec_ptr).is_none(), "duplicate page paddr {pa:#x}");
         }
         env.observers
