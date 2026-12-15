@@ -9,6 +9,7 @@ mod feature;
 mod intrin;
 mod memory;
 pub mod paging;
+mod pmu;
 mod system;
 mod ticks;
 
@@ -18,5 +19,6 @@ pub use feature::*;
 #[cfg(target_arch = "aarch64")]
 pub use intrin::*;
 pub use memory::*;
+pub use pmu::*;
 pub use system::*;
 pub use ticks::*;

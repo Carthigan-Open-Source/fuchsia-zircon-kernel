@@ -19,17 +19,18 @@ use lazy_init::LazyInit;
 use libarch::arm64::{
     ArchitecturalFeatureAccessControlRegister, CPACR_EL1, CURRENT_EL, CpacrTrap,
     ExtendedTranslationControlRegister, ID_AA64MMFR3_EL1, MDSCR_EL1,
-    MonitorDebugSystemControlRegister, SCTLR_EL1, SCTLR2_EL1, SystemControlRegister2El1,
-    SystemControlRegisterEl1, TCR_EL1, TCR2_EL1, TranslationControlRegisterEl1, VBAR_EL1,
-    VectorBaseAddressRegister, ZCR_EL1, invalidate_local_tlbs,
+    MonitorDebugSystemControlRegister, PMCCFILTR_EL0, PMCNTENSET_EL0, PMCR_EL0, PMUSERENR_EL0,
+    PerformanceMonitorsControlRegister, PerformanceMonitorsCountEnableRegister,
+    PerformanceMonitorsCycleCountFilterRegister, PerformanceMonitorsUserEnableRegister, SCTLR_EL1,
+    SCTLR2_EL1, SystemControlRegister2El1, SystemControlRegisterEl1, TCR_EL1, TCR2_EL1,
+    TranslationControlRegisterEl1, VBAR_EL1, VectorBaseAddressRegister, ZCR_EL1,
+    invalidate_local_tlbs,
 };
 use phys_handoff::Handoff;
 use regio::arm64::{SysReg, spec};
 use zx_types::{ZX_ARM64_FEATURE_ISA_MOPS, ZX_ARM64_FEATURE_ISA_SVE};
 
-use super::feature::{
-    ARM64_MMU_FEATURES, FEAT_PMUV3_ENABLED, MPIDR_EL1_RAW, arm64_feature_debug, arm64_feature_init,
-};
+use super::feature::{ARM64_MMU_FEATURES, MPIDR_EL1_RAW, arm64_feature_debug, arm64_feature_init};
 use super::mp::{
     arch_curr_cpu_num, arch_max_num_cpus, arch_mp_init_percpu, arch_register_mpid,
     arm64_init_percpu_early, write_percpu_field,
@@ -39,7 +40,10 @@ use super::thread::{TPIDR_EL0, thread_arch_const};
 use super::uarch::arm64_uarch_needs_spectre_v2_mitigation;
 use super::user_copy::arm64_enable_pan;
 use super::vm::is_valid_user_pc;
-use super::{Iframe, UserEntryState, arm64_feature_test, device_memory_barrier, isb, wfi};
+use super::{
+    Iframe, UserEntryState, arch_ints_disabled, arm64_feat_pmuv3_enabled, arm64_feature_test,
+    device_memory_barrier, isb, wfi,
+};
 use crate::kernel::thread::{self, get_shadow_call_base, get_stack_top};
 use crate::top::main::lk_init_secondary_cpus;
 
@@ -72,24 +76,11 @@ unsafe extern "C" {
 
 const CNTKCTL_EL1: SysReg<spec::CNTKCTL_EL1, u64> = SysReg::new();
 const OSLAR_EL1: SysReg<spec::OSLAR_EL1, u64> = SysReg::new();
-const PMCNTENSET_EL0: SysReg<spec::PMCNTENSET_EL0, u64> = SysReg::new();
-const PMCR_EL0: SysReg<spec::PMCR_EL0, u64> = SysReg::new();
-const PMUSERENR_EL0: SysReg<spec::PMUSERENR_EL0, u64> = SysReg::new();
 
 /// The alternate exception vector setting that physboot chose. `arch_early_init` sets it once, on
 /// the boot CPU before any other CPU starts, and every CPU reads it in `arch_late_init_percpu`
 /// after that.
 static ALTERNATE_VBAR: LazyInit<Arm64AlternateVbar> = LazyInit::uninit();
-
-/// Performance Monitors Count Enable Set, EL0.
-const PMCNTENSET_EL0_ENABLE: u64 = 1 << 31; // Enable cycle count register.
-
-/// Performance Monitor Control Register, EL0.
-const PMCR_EL0_ENABLE_BIT: u64 = 1 << 0;
-const PMCR_EL0_LONG_COUNTER_BIT: u64 = 1 << 6;
-
-/// Performance Monitors User Enable Register, EL0.
-const PMUSERENR_EL0_CR_ENABLE: u64 = 1 << 2; // Enable EL0 access to cycle counter.
 
 /// Whether or not to allow access to the PCT (physical counter) from EL0, in
 /// addition to allowing access to the VCT (virtual counter).  This decision
@@ -129,25 +120,43 @@ fn setup_cntkctl_el1() {
     isb();
 }
 
-/// Sets up the calling CPU's PMU, if FEAT_PMUv3 is implemented: the cycle counter counts as a
-/// 64-bit counter, and EL0 may read it.
+/// Returns the `PMCCFILTR_EL0` value configured by [`arm64_pmu_init`]: EL1 and EL0 cycle counting
+/// unfiltered, and `NSH` enabled when running in EL2h with `FEAT_VHE`.
+fn expected_pmccfiltr() -> PerformanceMonitorsCycleCountFilterRegister {
+    let mut pmccfiltr = PerformanceMonitorsCycleCountFilterRegister::new();
+    if arm64_get_boot_el() >= 2 {
+        pmccfiltr.set_nsh(true);
+    }
+    pmccfiltr
+}
+
+/// Sets up the calling CPU's PMU, if FEAT_PMUv3 is implemented: enables the 64-bit cycle counter,
+/// clears the EL1/EL0 cycle count filters (and enables EL2 counting under EL2h `FEAT_VHE`), and
+/// allows EL0 reads of the cycle counter.
 ///
 /// `arm64_cpu_early_init` calls this as each CPU starts. A CPU that powers down loses this setup,
 /// and the path it resumes on skips `arm64_cpu_early_init`, so the PSCI driver calls this again
 /// whenever a CPU resumes from a powerdown state.
 ///
-/// Does nothing on the boot CPU until its `arm64_feature_init` has run.
+/// Must be called with interrupts disabled so the calling thread cannot migrate between CPUs
+/// mid-configuration. Does nothing on the boot CPU until its `arm64_feature_init` has run.
 pub fn arm64_pmu_init() {
-    // SAFETY: Only the boot CPU's `arm64_feature_init` writes `FEAT_PMUV3_ENABLED`, before any
-    // other CPU starts, so no write races with this read.
-    if unsafe { FEAT_PMUV3_ENABLED } {
-        PMCR_EL0.write(PMCR_EL0_ENABLE_BIT | PMCR_EL0_LONG_COUNTER_BIT);
+    debug_assert!(arch_ints_disabled());
+
+    if arm64_feat_pmuv3_enabled() {
+        PMCR_EL0.write(*PerformanceMonitorsControlRegister::new().set_e(true).set_lc(true));
         isb();
-        PMCNTENSET_EL0.write(PMCNTENSET_EL0_ENABLE);
+
+        // Clear EL1/EL0 cycle count filters (architecturally UNKNOWN on cold reset), and enable
+        // EL2 cycle counting when running in EL2h with FEAT_VHE.
+        PMCCFILTR_EL0.write(expected_pmccfiltr());
+        isb();
+
+        PMCNTENSET_EL0.write(*PerformanceMonitorsCountEnableRegister::new().set_c(true));
         isb();
 
         // Enable user space access to cycle counter.
-        PMUSERENR_EL0.write(PMUSERENR_EL0_CR_ENABLE);
+        PMUSERENR_EL0.write(*PerformanceMonitorsUserEnableRegister::new().set_cr(true));
         isb();
     }
 }
@@ -159,6 +168,8 @@ pub fn arm64_pmu_init() {
 pub struct Arm64PmuSetup {
     /// The PMCR_EL0 bits that `arm64_pmu_init` sets.
     pub pmcr_el0: u64,
+    /// PMCCFILTR_EL0, which `arm64_pmu_init` writes in full.
+    pub pmccfiltr_el0: u64,
     /// The PMCNTENSET_EL0 bit that `arm64_pmu_init` sets. It leaves the other bits as they are.
     pub pmcntenset_el0: u64,
     /// PMUSERENR_EL0, which `arm64_pmu_init` writes in full.
@@ -170,28 +181,30 @@ impl Arm64PmuSetup {
     /// Returns the setup that [`arm64_pmu_init`] establishes, or `None` if FEAT_PMUv3 is not
     /// implemented, in which case it establishes none.
     pub fn expected() -> Option<Self> {
-        // SAFETY: As in `arm64_pmu_init`.
-        if !unsafe { FEAT_PMUV3_ENABLED } {
+        if !arm64_feat_pmuv3_enabled() {
             return None;
         }
         Some(Self {
-            pmcr_el0: PMCR_EL0_ENABLE_BIT | PMCR_EL0_LONG_COUNTER_BIT,
-            pmcntenset_el0: PMCNTENSET_EL0_ENABLE,
-            pmuserenr_el0: PMUSERENR_EL0_CR_ENABLE,
+            pmcr_el0: PerformanceMonitorsControlRegister::new().set_e(true).set_lc(true).bits(),
+            pmccfiltr_el0: expected_pmccfiltr().bits(),
+            pmcntenset_el0: PerformanceMonitorsCountEnableRegister::new().set_c(true).bits(),
+            pmuserenr_el0: PerformanceMonitorsUserEnableRegister::new().set_cr(true).bits(),
         })
     }
 
     /// Returns the calling CPU's setup, or `None` if FEAT_PMUv3 is not implemented. The caller
     /// must not migrate to another CPU while this runs.
     pub fn current() -> Option<Self> {
-        // SAFETY: As in `arm64_pmu_init`.
-        if !unsafe { FEAT_PMUV3_ENABLED } {
+        if !arm64_feat_pmuv3_enabled() {
             return None;
         }
+        let pmcr_mask = PerformanceMonitorsControlRegister::new().set_e(true).set_lc(true).bits();
+        let pmcntenset_mask = PerformanceMonitorsCountEnableRegister::new().set_c(true).bits();
         Some(Self {
-            pmcr_el0: PMCR_EL0.read() & (PMCR_EL0_ENABLE_BIT | PMCR_EL0_LONG_COUNTER_BIT),
-            pmcntenset_el0: PMCNTENSET_EL0.read() & PMCNTENSET_EL0_ENABLE,
-            pmuserenr_el0: PMUSERENR_EL0.read(),
+            pmcr_el0: PMCR_EL0.read().bits() & pmcr_mask,
+            pmccfiltr_el0: PMCCFILTR_EL0.read().bits(),
+            pmcntenset_el0: PMCNTENSET_EL0.read().bits() & pmcntenset_mask,
+            pmuserenr_el0: PMUSERENR_EL0.read().bits(),
         })
     }
 }

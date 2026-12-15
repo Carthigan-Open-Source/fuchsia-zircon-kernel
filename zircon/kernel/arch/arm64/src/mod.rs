@@ -169,6 +169,24 @@ pub fn arm64_mmu_features_vhe() -> bool {
     unsafe { feature::ARM64_MMU_FEATURES.vhe }
 }
 
+/// Returns whether FEAT_PMUv3 (Performance Monitors Extension v3) is supported by the CPU.
+///
+/// Returns `false` if called before the boot CPU's `arm64_feature_init` completes in
+/// `arch_early_init`.
+///
+/// # Safety-usable invariant
+///
+/// If this function returns `true`, the boot CPU has detected `FEAT_PMUv3` in
+/// `arm64_feature_init` and `FEAT_PMUv3` is supported on every online CPU (`arm64_cpu_early_init`
+/// enables the cycle counter on each CPU before it comes online).
+#[inline]
+fn arm64_feat_pmuv3_enabled() -> bool {
+    // SAFETY: `FEAT_PMUV3_ENABLED` is statically initialized to `false` and is only ever written
+    // once on the boot CPU in `arm64_feature_init` with interrupts disabled and before any
+    // secondary CPU starts, so no write can race with or alias this read.
+    unsafe { feature::FEAT_PMUV3_ENABLED }
+}
+
 /// Architectural interrupt frame for aarch64 user space entry/exit.
 ///
 /// Layout must exactly match C++ `iframe_t` (`zircon/kernel/arch/arm64/include/arch/regs.h`).
@@ -261,7 +279,16 @@ pub use thread::{
 #[unittest::suite(name = "arm64")]
 mod arm64_tests {
     use super::vm::{is_kernel_address, is_user_accessible, is_valid_user_pc};
-    use unittest::{assert_false, assert_true};
+    use super::{Arm64PmuSetup, arm64_feat_pmuv3_enabled, arm64_get_boot_el, arm64_pmu_init, isb};
+    use crate::arch_rs::InterruptDisableGuard;
+    use crate::kernel::auto_preempt_disabler::AutoPreemptDisabler;
+    use core::mem::DropGuard;
+    use libarch::arm64::{
+        PMCCFILTR_EL0, PMCNTENCLR_EL0, PMCNTENSET_EL0, PMCR_EL0, PMUSERENR_EL0,
+        PerformanceMonitorsControlRegister, PerformanceMonitorsCountEnableRegister,
+        PerformanceMonitorsCycleCountFilterRegister, PerformanceMonitorsUserEnableRegister,
+    };
+    use unittest::{assert_false, assert_true, expect_false, expect_true};
 
     /// Tests `periph_paddr_to_vaddr`.
     #[test]
@@ -304,5 +331,62 @@ mod arm64_tests {
         // Kernel address.
         assert_false!(is_valid_user_pc(KERNEL_ASPACE_BASE));
         assert_false!(is_valid_user_pc(0xffff_ffff_8000_0000));
+    }
+
+    /// Tests that `arm64_pmu_init` restores PMUv3 cycle counter state after reset.
+    #[test]
+    fn test_arm64_pmu_init_restores_cycle_counter() {
+        if !arm64_feat_pmuv3_enabled() {
+            return true;
+        }
+
+        let _apd = AutoPreemptDisabler::new();
+        let _irqd = InterruptDisableGuard::new();
+        // Always restore PMUv3 state on this CPU before re-enabling interrupts.
+        let _restore = DropGuard::new((), |()| arm64_pmu_init());
+
+        // Simulate the architectural state after a PSCI power-down reset.
+        PMUSERENR_EL0.write(PerformanceMonitorsUserEnableRegister::new());
+        PMCNTENCLR_EL0.write(*PerformanceMonitorsCountEnableRegister::new().set_c(true));
+        let mut clobbered_pmccfiltr = PerformanceMonitorsCycleCountFilterRegister::new();
+        clobbered_pmccfiltr.set_p(true).set_u(true).set_nsk(true).set_nsu(true).set_m(true);
+        if arm64_get_boot_el() < 2 {
+            clobbered_pmccfiltr.set_nsh(true);
+        }
+        PMCCFILTR_EL0.write(clobbered_pmccfiltr);
+        PMCR_EL0.write(PerformanceMonitorsControlRegister::new());
+        isb();
+
+        // `PMCR_EL0.LC` is RES1 when EL0 does not support AArch32, so only check the RW bits here.
+        expect_false!(PMCR_EL0.read().e());
+        expect_false!(PMCNTENSET_EL0.read().c());
+        expect_false!(PMUSERENR_EL0.read().cr());
+        let cleared_pmccfiltr = PMCCFILTR_EL0.read();
+        expect_true!(cleared_pmccfiltr.p());
+        expect_true!(cleared_pmccfiltr.u());
+        if arm64_get_boot_el() >= 2 {
+            expect_false!(cleared_pmccfiltr.nsh());
+        }
+        expect_true!(Arm64PmuSetup::current() != Arm64PmuSetup::expected());
+
+        arm64_pmu_init();
+
+        let pmcr = PMCR_EL0.read();
+        let pmccfiltr = PMCCFILTR_EL0.read();
+        expect_true!(pmcr.e());
+        expect_true!(pmcr.lc());
+        expect_false!(pmccfiltr.p());
+        expect_false!(pmccfiltr.u());
+        expect_false!(pmccfiltr.nsk());
+        expect_false!(pmccfiltr.nsu());
+        expect_false!(pmccfiltr.m());
+        if arm64_get_boot_el() >= 2 {
+            expect_true!(pmccfiltr.nsh());
+        } else {
+            expect_false!(pmccfiltr.nsh());
+        }
+        expect_true!(PMCNTENSET_EL0.read().c());
+        expect_true!(PMUSERENR_EL0.read().cr());
+        expect_true!(Arm64PmuSetup::current() == Arm64PmuSetup::expected());
     }
 }
