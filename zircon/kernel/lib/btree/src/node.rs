@@ -296,12 +296,15 @@ impl<
     }
 
     /// # Safety
-    /// The handle must reference a live initialized header. No header field may be concurrently
-    /// mutated. This contract also applies to the scalar accessors below.
+    /// The handle must reference a live initialized header whose `next` field (packing `count`) is
+    /// not concurrently mutated (`aug_state` is not read). For the scalar accessors below, the
+    /// `prev` and `next` link/count fields they read must not be concurrently mutated (`aug_state`
+    /// is not read).
     #[inline]
     pub unsafe fn count(self) -> u32 {
-        // SAFETY: The caller guarantees the header is live and not concurrently mutated; only the
-        // initialized `next` field is read without borrowing the whole header or items.
+        // SAFETY: The caller guarantees the header is live and its initialized `next` field is
+        // not concurrently mutated; only `next` is read without borrowing the whole header or
+        // items.
         unsafe {
             let next = &raw const (*self.ptr.as_ptr()).next;
             (*next).data() as u32
@@ -373,11 +376,12 @@ impl<
         unsafe { self.count() == 0 }
     }
     /// # Safety
-    /// The header is live and readable.
+    /// The header is live and its `next` field (packing `count`) is readable (not concurrently
+    /// mutated; `aug_state` is not read).
     #[inline]
     pub unsafe fn valid_index(self, index: u32) -> bool {
         // SAFETY: `count` reads only the header's `next` field, which the caller guarantees is
-        // live and readable.
+        // live and not concurrently mutated.
         unsafe { index < self.count() }
     }
     /// # Safety
@@ -467,11 +471,14 @@ impl<
     /// # Safety
     /// `index` is below `count()`. For all of `'a`, the node stays live (its block is not
     /// deallocated) and the item at `index` is not written or mutably borrowed through any path
-    /// (see `items`).
+    /// (see `items`). When `VALIDATE` is true, the node's `next` link/count field must not be
+    /// concurrently mutated during the call (read via `valid_index`).
     #[inline]
     pub unsafe fn get<'a>(self, index: u32) -> &'a Item<K, V> {
-        // SAFETY: The caller guarantees `index < count()`, the slot is initialized, and the node
-        // stays live with no writes or mutable borrows of the item at `index` for all of `'a`.
+        // SAFETY: The caller guarantees `index < count()`, the slot is initialized, the node stays
+        // live with no writes or mutable borrows of the item at `index` for all of `'a`, and
+        // (when `VALIDATE` is true) its `next` link/count field is not concurrently mutated during
+        // the call.
         unsafe {
             btree_check!(VALIDATE, self.valid_index(index));
             &*self.items_ptr().add(index as usize)
@@ -479,14 +486,57 @@ impl<
     }
     /// # Safety
     /// The node is live and the key at `index` (below `count()`) is readable. Values in this node,
-    /// including the one at `index`, may be mutably borrowed: only the key is read.
+    /// including the one at `index`, may be mutably borrowed: only the key is read. When
+    /// `VALIDATE` is true, the node's `next` link/count field must not be concurrently mutated
+    /// during the call (read via `valid_index`).
     #[inline]
     pub unsafe fn key(self, index: u32) -> K {
-        // SAFETY: The caller guarantees the node is live and the key at `index < count()` is
-        // initialized and readable; projecting only `.key` avoids aliasing any live `&mut V`.
+        // SAFETY: The caller guarantees the node is live, the key at `index < count()` is
+        // initialized and readable, and (when `VALIDATE` is true) its `next` link/count field is
+        // not concurrently mutated during the call; projecting only `.key` avoids aliasing any
+        // live `&mut V`.
         unsafe {
             btree_check!(VALIDATE, self.valid_index(index));
             ptr::read(&raw const (*self.items_ptr().add(index as usize)).key)
+        }
+    }
+    /// Projects a read-only non-null pointer to the value at `index` without forming a reference.
+    ///
+    /// # Safety
+    /// This is a leaf and `index` is below `count()`. The node is live, and when `VALIDATE` is
+    /// true, its `prev` and `next` link/count fields must not be concurrently mutated during the
+    /// call (read via `is_leaf` and `valid_index`). Values in this node, including the one at
+    /// `index`, may be mutably borrowed or concurrently written: no reference to the value is
+    /// formed.
+    ///
+    /// # Safety-usable invariant
+    /// Returns a non-null pointer aligned to `V` pointing to the `V` in slot `index` of `self`
+    /// (initialized unless moved out via `take_value`). Because no reference is formed, the
+    /// pointer keeps the node allocation's raw provenance and survives finished in-place writes
+    /// and mutable borrows of that `V`: as long as the node stays live and the item stays at
+    /// `index` (no structural mutation or move-out), any shared read through it (for example via
+    /// `NonNull::as_ref`) is valid whenever no write or mutable borrow of that `V` overlaps the
+    /// read. It does not grant write permission (use `value_mut` for mutation).
+    #[inline]
+    pub unsafe fn value_ptr(self, index: u32) -> NonNull<V> {
+        // SAFETY: The caller guarantees a live leaf, `index < count()`, and (when `VALIDATE` is
+        // true) no concurrent mutation of the header's `prev` or `next` link/count fields,
+        // discharging `is_leaf`, `valid_index`, and `items_ptr`. Since `index < count() <=
+        // max_count()`, `items_ptr().add(index as usize)` stays in bounds of the live node block.
+        // Because the block is aligned to its power-of-two size (`>= SMALLEST_ONE_ITEM_NODE >=
+        // align_of::<Item<K, V>>()`), `HEADER_SIZE` is a positive multiple of
+        // `align_of::<Item<K, V>>()`, `Item` and `Slot` are `#[repr(C)]`, and `ManuallyDrop<V>` is
+        // `#[repr(transparent)]`, the projected pointer is aligned to `V` and non-null (it lies
+        // inside a live allocation starting at the non-null `Node` header with `HEADER_SIZE > 0`,
+        // including when `V` is a ZST). Projecting via `&raw const` forms no reference to the slot
+        // or `V`.
+        unsafe {
+            btree_check!(VALIDATE, self.is_leaf() && self.valid_index(index));
+            NonNull::new_unchecked(
+                (&raw const (*self.items_ptr().add(index as usize)).slot.value)
+                    .cast::<V>()
+                    .cast_mut(),
+            )
         }
     }
     /// # Safety
@@ -905,27 +955,44 @@ impl<K: Key, V, S: Copy + Default, const N: usize, const C: bool, const PB: usiz
     /// sentinel. A position without a node is left unchanged.
     ///
     /// # Safety
-    /// The position's node, if any, is live with a readable header.
+    /// The position's node, if any, is live and its `next` link/count field is readable (not
+    /// concurrently mutated; `aug_state` is not read).
     #[inline]
     pub unsafe fn wrap_to_next(&mut self) {
-        // SAFETY: `wrap_in` reads only the header of `node`, which the caller guarantees is live
-        // and readable.
+        // SAFETY: `wrap_in` reads only `node`'s `next` link/count field, which the caller
+        // guarantees is live and not concurrently mutated.
         unsafe {
             if let Some(node) = self.node {
                 self.wrap_in(node);
             }
         }
     }
+    /// Returns whether this position is at either sentinel: the past-end sentinel (`MAX_VALUES`)
+    /// or the before-begin sentinel (`u32::MAX`).
+    ///
+    /// # Safety-usable invariant
+    /// Returns `true` iff `self.index >= NodeRef::<K, V, S, N, C, PB, NB>::MAX_VALUES` (covering
+    /// both `MAX_VALUES` and `u32::MAX`), and returns `false` only when
+    /// `self.index < NodeRef::<K, V, S, N, C, PB, NB>::MAX_VALUES`.
     #[inline]
     pub fn end_sentinel(self) -> bool {
         self.index >= NodeRef::<K, V, S, N, C, PB, NB>::MAX_VALUES
     }
     /// # Safety
-    /// As for `wrap_to_next`: the position's node, if any, is live with a readable header.
+    /// As for `wrap_to_next`: the position's node, if any, is live and its `next` link/count field
+    /// is readable (not concurrently mutated; `aug_state` is not read).
+    ///
+    /// # Safety-usable invariant
+    /// Leaves `self.node == None` unchanged. Otherwise, with
+    /// `next_idx = self.index.wrapping_add(1)`: if `next_idx < node.count()`, sets
+    /// `self.index = next_idx` on `node`; otherwise advances to
+    /// `Position { node: Some(next), index: 0 }` when `node.next()` is `Some(next)`, or sets
+    /// `self.index = NodeRef::<K, V, S, N, C, PB, NB>::MAX_VALUES` on `node` when `node.next()` is
+    /// `None`.
     #[inline]
     pub unsafe fn move_next(&mut self) {
         // SAFETY: `node` is `self.node` and the caller guarantees it is live with a readable
-        // header, which `move_next_in` requires.
+        // `next` link/count field, which `move_next_in` requires.
         unsafe {
             if let Some(node) = self.node {
                 self.move_next_in(node);
@@ -940,7 +1007,7 @@ impl<K: Key, V, S: Copy + Default, const N: usize, const C: bool, const PB: usiz
     #[inline]
     pub unsafe fn move_next_in(&mut self, node: NodeRef<K, V, S, N, C, PB, NB>) {
         // SAFETY: `node` is this position's node and the caller guarantees it is live with a
-        // readable header, which `wrap_in` requires.
+        // readable `next` link/count field, which `wrap_in` requires.
         unsafe {
             // If this was the before-begin sentinel (`u32::MAX`), adding 1 wraps around to 0,
             // landing on the first item of the leftmost leaf.
@@ -949,12 +1016,22 @@ impl<K: Key, V, S: Copy + Default, const N: usize, const C: bool, const PB: usiz
         }
     }
     /// # Safety
-    /// The position's node, if any, is live with a readable header, and so is the node its `prev`
-    /// link points to, if any.
+    /// The position's node, if any, is live with readable `prev` and `next` link/count fields (not
+    /// concurrently mutated; `aug_state` is not read), and any node its `prev` link points to is
+    /// live with a readable `next` link/count field as well.
+    ///
+    /// # Safety-usable invariant
+    /// Leaves `self.node == None` and `self.index == u32::MAX` unchanged. Otherwise, for
+    /// `self.index == 0`, moves to `Some(prev)` at `prev.count().wrapping_sub(1)` when
+    /// `node.prev()` is `Some(prev)` or sets `self.index = u32::MAX` on `node` when `node.prev()`
+    /// is `None`; for `1 <= self.index < MAX_VALUES`, decrements `self.index` by 1 on `node`; and
+    /// for `MAX_VALUES <= self.index < u32::MAX`, sets `self.index = node.count().wrapping_sub(1)`
+    /// on `node`.
     #[inline]
     pub unsafe fn move_prev(&mut self) {
-        // SAFETY: The caller guarantees `node` and any `node.prev()` are live with readable
-        // headers; only their `prev` link and `count` fields are read.
+        // SAFETY: The caller guarantees `node` has live, readable `prev` and `next` link/count
+        // fields and any `node.prev()` has a live, readable `next` link/count field; only those
+        // fields are read (`aug_state` is not read).
         unsafe {
             if let Some(node) = self.node {
                 // The common case, an item after the first of its leaf, takes one compare.
@@ -1019,11 +1096,12 @@ impl<K: Key, V, S: Copy + Default, const N: usize, const C: bool, const PB: usiz
     /// `wrap_to_next` for a position whose node is known to be `node`.
     ///
     /// # Safety
-    /// `node` is live with a readable header, and `self.node == Some(node)`.
+    /// `node` is live with a readable `next` link/count field (not concurrently mutated;
+    /// `aug_state` is not read), and `self.node == Some(node)`.
     #[inline]
     pub unsafe fn wrap_in(&mut self, node: NodeRef<K, V, S, N, C, PB, NB>) {
-        // SAFETY: Only `node`'s header (its `count` and `next` link) is read, which the caller
-        // guarantees is live and readable.
+        // SAFETY: Only `node`'s `next` link/count field is read (via `valid_index` and `next`),
+        // which the caller guarantees is live and not concurrently mutated.
         unsafe {
             if !node.valid_index(self.index) {
                 core::hint::cold_path();

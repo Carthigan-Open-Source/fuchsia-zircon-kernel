@@ -134,7 +134,9 @@
 //! (a key below a wrong `Key::MIN` descends into the first child), and the two places where
 //! comparisons choose a slot or a path (hinted insertion, and finding the path to an erased item)
 //! check the result. Cursors borrow the tree, so the borrow checker rules out a cursor that
-//! outlives a mutation; there is no generation tracking.
+//! outlives a mutation; there is no generation tracking. `RawCursor` is the one exception: a
+//! position without the borrow, whose `unsafe` methods make the caller responsible for that
+//! instead.
 //!
 //! Shared cursors allow constant-time movement along the leaf list. Exclusive cursors support
 //! hinted insertion, removal, replacement and modification. A past-end cursor uses MAX_VALUES on
@@ -164,7 +166,8 @@ mod util;
 #[cfg(not(is_kernel))]
 pub use tree::{BTree, Cursor, CursorMut, Iter, IterMut};
 pub use tree::{
-    DEFAULT_DATA_BITS, DEFAULT_NODE_SIZE, LeafAction, LeafIter, SubtreeAction, Utilization,
+    DEFAULT_DATA_BITS, DEFAULT_NODE_SIZE, LeafAction, LeafIter, RawCursor, SubtreeAction,
+    Utilization,
 };
 pub use util::{Allocator, InsertError, Key, NoopObserver, Observer};
 

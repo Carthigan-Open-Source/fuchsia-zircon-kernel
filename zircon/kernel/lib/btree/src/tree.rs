@@ -2616,8 +2616,11 @@ pub struct CursorMut<
     tree: &'a mut BTree<K, V, O, A, N, C, PB, NB>,
     /// # Safety
     ///
-    /// As for [`Cursor::pos`], with `tree` as the borrowed tree: `pos` names a live leaf of `tree`
-    /// (or no node), normalized, and `tree` is exclusively borrowed for `'a`.
+    /// As for [`Cursor::pos`], with `tree` as the borrowed tree: `pos` is either
+    /// `Position::default()` (a reset cursor) or a live, normalized position in `*self.tree` (a
+    /// non-empty leaf where `index < leaf.count()`, `MAX_VALUES` on the rightmost leaf with
+    /// `leaf.next().is_none()`, or `u32::MAX` on the leftmost leaf with `leaf.prev().is_none()`),
+    /// and `tree` is exclusively borrowed for `'a`.
     pos: Location<K, V, O, N, C, PB, NB>,
 }
 impl<
@@ -3062,6 +3065,285 @@ impl<
     const NB: usize,
 > Eq for CursorMut<'_, K, V, O, A, N, C, PB, NB>
 {
+}
+
+/// A position in a [`BTree`] that does not borrow the tree: what a [`Cursor`] holds besides
+/// its borrow of the tree. It comes from [`Cursor::into_raw`]; the default value names no item.
+///
+/// A [`Cursor`] keeps its tree borrowed, which rules out every other use of the tree that the
+/// borrow checker cannot see to be compatible. A `RawCursor` is for a caller that must keep a
+/// position while the tree is reached in other ways that it knows leave the position intact:
+/// for example a tree that is guarded by a lock rather than by a borrow, or one whose values
+/// are written in place between reads through the cursor. It stores only an optional node
+/// pointer and a `u32` index (with no guaranteed layout), holds no reference to the tree, its
+/// nodes or its values, and reads the tree only in its `unsafe` methods. So it can be kept,
+/// copied, compared and dropped whatever has happened to the tree, and each `unsafe` call
+/// takes on what the borrow of a [`Cursor`] would have guaranteed.
+///
+/// A non-default `RawCursor` belongs to the [`BTree`] value it was created from, following that
+/// value across moves and `core::mem::swap`. It is *usable* from its creation until any of the
+/// following begins: dropping the tree value it belongs to or that tree's backing allocator,
+/// an insertion that adds an item or a removal that removes an item from that tree by any means
+/// (including `clear`), or a mutation (such as `CursorMut::modify` or `CursorMut::replace`)
+/// that unwinds and detaches the tree. Changing a value in place without unwinding does not end
+/// usability. The default cursor is always usable.
+///
+/// Because usability ends as soon as an invalidating operation starts rather than when it
+/// returns, an `unsafe` method on `RawCursor` must not be called from a callback invoked while
+/// that operation is in progress (such as `Key`/`Ord`, `Observer`, `Allocator`, or `Drop` on
+/// the same thread, where a node may already be freed or a value moved out or dropped before
+/// counts are updated). A cursor that is no longer usable must not be passed to an `unsafe`
+/// method again, and a cursor must stay usable throughout each `unsafe` call: none of those
+/// operations may begin while the call is executing, whether on another thread or in an
+/// interrupting context.
+///
+/// Equality compares positions without reading the tree. Like the node pointer it holds, a
+/// `RawCursor` is neither `Send` nor `Sync`.
+pub struct RawCursor<
+    K: Key,
+    V,
+    O: Observer<K, V> = NoopObserver,
+    const N: usize = DEFAULT_NODE_SIZE,
+    const C: bool = false,
+    const PB: usize = DEFAULT_DATA_BITS,
+    const NB: usize = DEFAULT_DATA_BITS,
+> {
+    // Safety invariant: `pos` is either `Position::default()` (`node == None`, `index == 0`) or
+    // a normalized position belonging to a [`BTree`] value (following that value across moves
+    // and `core::mem::swap`). While this cursor is usable (see `RawCursor`), if `pos.node` is
+    // `Some(leaf)`:
+    // - `leaf` is a live, non-empty leaf (`leaf.count() > 0`) of that tree; and
+    // - `pos.index` is `< leaf.count()` (and `< MAX_VALUES`), `MAX_VALUES` on the rightmost leaf
+    //   (`leaf.next().is_none()`), or `u32::MAX` on the leftmost leaf (`leaf.prev().is_none()`).
+    pos: Location<K, V, O, N, C, PB, NB>,
+}
+impl<K: Key, V, O: Observer<K, V>, const N: usize, const C: bool, const PB: usize, const NB: usize>
+    Copy for RawCursor<K, V, O, N, C, PB, NB>
+{
+}
+impl<K: Key, V, O: Observer<K, V>, const N: usize, const C: bool, const PB: usize, const NB: usize>
+    Clone for RawCursor<K, V, O, N, C, PB, NB>
+{
+    #[inline]
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+impl<K: Key, V, O: Observer<K, V>, const N: usize, const C: bool, const PB: usize, const NB: usize>
+    Default for RawCursor<K, V, O, N, C, PB, NB>
+{
+    #[inline]
+    fn default() -> Self {
+        Self { pos: Position::default() }
+    }
+}
+impl<K: Key, V, O: Observer<K, V>, const N: usize, const C: bool, const PB: usize, const NB: usize>
+    PartialEq for RawCursor<K, V, O, N, C, PB, NB>
+{
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.pos == other.pos
+    }
+}
+impl<K: Key, V, O: Observer<K, V>, const N: usize, const C: bool, const PB: usize, const NB: usize>
+    Eq for RawCursor<K, V, O, N, C, PB, NB>
+{
+}
+impl<K: Key, V, O: Observer<K, V>, const N: usize, const C: bool, const PB: usize, const NB: usize>
+    fmt::Debug for RawCursor<K, V, O, N, C, PB, NB>
+{
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RawCursor")
+            .field("node", &self.pos.node.map(NodeRef::as_non_null))
+            .field("index", &self.pos.index)
+            .finish()
+    }
+}
+impl<K: Key, V, O: Observer<K, V>, const N: usize, const C: bool, const PB: usize, const NB: usize>
+    RawCursor<K, V, O, N, C, PB, NB>
+{
+    /// Returns whether the cursor named an item when it was created or last moved, as opposed
+    /// to being at `end()`, before the first item, or the default cursor. This reads only the
+    /// cursor itself, so it is safe, and says nothing about whether the cursor is still usable.
+    ///
+    /// # Safety-usable invariant
+    /// Returns `true` iff `self` is neither the default cursor nor positioned at either the
+    /// past-end (`MAX_VALUES`) or before-begin (`u32::MAX`) sentinel. When `self` is usable, a
+    /// `true` return therefore guarantees `self.pos.node` is `Some(leaf)` for a live leaf and
+    /// `self.pos.index < leaf.count()`.
+    #[inline]
+    pub fn is_valid(&self) -> bool {
+        // By `Position::end_sentinel`'s safety-usable invariant, this returns `true` iff
+        // `self.pos.node.is_some()` and `self.pos.index < MAX_VALUES`, excluding both sentinels.
+        self.pos.node.is_some() && !self.pos.end_sentinel()
+    }
+    /// Returns the key and a read-only non-null pointer to the value of the item the cursor names,
+    /// or `None` if it names no item. No reference to the value is formed, so the returned pointer
+    /// does not borrow `self` or the tree, and the named value may be mutably borrowed or
+    /// concurrently written during the call (as long as the pointer is not dereferenced while that
+    /// overlaps). Callers must not write to or form a mutable reference through the returned
+    /// pointer even though `NonNull` exposes `*mut V`: `RawCursor` grants only read access (it
+    /// originates from a shared `Cursor`) and may reference an augmented tree whose `Observer`
+    /// state depends on `V`.
+    ///
+    /// # Safety
+    /// The cursor is usable (see [`RawCursor`]). During the call, the cursor must stay usable.
+    ///
+    /// # Safety-usable invariant
+    /// Returns `Some` iff `self.is_valid()` is `true`. Each returned `NonNull<V>` is aligned to
+    /// `V` and points to the initialized `V` at the slot `self` named at the time of the call.
+    /// Because no reference is formed, the pointer keeps the node allocation's raw provenance and
+    /// survives finished in-place writes and mutable borrows of that `V`, as well as stepping,
+    /// moving, overwriting, consuming, or dropping `self`: as long as none of the invalidating
+    /// operations listed on [`RawCursor`] begin on the originating tree, any shared read through
+    /// the pointer (for example via [`NonNull::as_ref`]) is valid whenever no write or mutable
+    /// borrow of that `V` overlaps the read.
+    #[inline]
+    pub unsafe fn get(&self) -> Option<(K, NonNull<V>)> {
+        if !self.is_valid() {
+            return None;
+        }
+        // SAFETY: By `RawCursor::is_valid`'s safety-usable invariant, `self.pos`'s safety
+        // invariant, and the caller's usability contract, `self.pos.node` is `Some(leaf)` for a
+        // live leaf (discharging `node_of`) and `self.pos.index < leaf.count()`. Leaf keys are
+        // never mutated while no item is inserted or removed (`update_key` touches only
+        // intermediate nodes during structural mutations, and `get_mut`/`value_mut`/`modify`
+        // expose only values), so the key at `self.pos.index` is initialized and readable without
+        // concurrent writes. When `C` (`VALIDATE`) is true, `NodeRef::key` reads `leaf`'s `next`
+        // link/count field via `valid_index`, and `NodeRef::value_ptr` reads `leaf`'s `prev` and
+        // `next` link/count fields via `is_leaf` and `valid_index`; neither field is concurrently
+        // written while `self` is usable (even during in-place value writes on augmented trees).
+        // `NodeRef::value_ptr` forms no reference to `V`, so the named value may be mutably
+        // borrowed or concurrently written during the call. This discharges `NodeRef::key` and
+        // `NodeRef::value_ptr`, and `NodeRef::value_ptr`'s safety-usable invariant guarantees the
+        // returned pointer's alignment, initialization (no value is moved out while usable), and
+        // shared-read validity.
+        unsafe {
+            let leaf = node_of(self.pos.node);
+            Some((leaf.key(self.pos.index), leaf.value_ptr(self.pos.index)))
+        }
+    }
+    /// Returns a read-only non-null pointer to the value of the item the cursor names, or `None`
+    /// if it names no item. As for [`get`](Self::get), no reference to the value is formed, the
+    /// pointer does not borrow `self` or the tree, and callers must not mutate through it. Does
+    /// not read the key.
+    ///
+    /// # Safety
+    /// The cursor is usable (see [`RawCursor`]).
+    ///
+    /// # Safety-usable invariant
+    /// Returns `Some` iff `self.is_valid()` is `true`, with the same alignment, initialization,
+    /// provenance, and shared-read validity guarantees as [`get`](Self::get).
+    #[inline]
+    pub unsafe fn value(&self) -> Option<NonNull<V>> {
+        if !self.is_valid() {
+            return None;
+        }
+        // SAFETY: By `RawCursor::is_valid`'s safety-usable invariant, `self.pos`'s safety
+        // invariant, and the caller's usability contract, `self.pos.node` is `Some(leaf)` for a
+        // live leaf (discharging `node_of`) and `self.pos.index < leaf.count()`. When `C`
+        // (`VALIDATE`) is true, `NodeRef::value_ptr` reads `leaf`'s `prev` and `next` link/count
+        // fields via `is_leaf` and `valid_index`, neither of which is concurrently written while
+        // `self` is usable (even during in-place value writes on augmented trees).
+        // `NodeRef::value_ptr` forms no reference to `V`, so the named value may be mutably
+        // borrowed or concurrently written during the call. This discharges `NodeRef::value_ptr`,
+        // and its safety-usable invariant establishes the returned pointer's guarantees.
+        Some(unsafe { node_of(self.pos.node).value_ptr(self.pos.index) })
+    }
+    /// Returns the key of the item the cursor names, or `None` if it names no item. Only the
+    /// key is read, so the named value may be mutably borrowed.
+    ///
+    /// # Safety
+    /// The cursor is usable (see [`RawCursor`]).
+    #[inline]
+    pub unsafe fn key(&self) -> Option<K> {
+        if !self.is_valid() {
+            return None;
+        }
+        // SAFETY: By `RawCursor::is_valid`'s safety-usable invariant, `self.pos`'s safety
+        // invariant, and the caller's usability contract, `self.pos.node` is `Some(leaf)` for a
+        // live leaf (discharging `node_of`) and `self.pos.index < leaf.count()`. Leaf keys are
+        // never mutated while no item is inserted or removed (`update_key` touches only
+        // intermediate nodes during structural mutations, and `get_mut`/`value_mut`/`modify`
+        // expose only values), so the key at `self.pos.index` is initialized and readable without
+        // concurrent writes. When `C` (`VALIDATE`) is true, `NodeRef::key` also calls
+        // `valid_index` -> `count`, reading `leaf`'s `next` link/count field, which is not
+        // concurrently written while usable (even during in-place value writes on augmented
+        // trees). This discharges `NodeRef::key`.
+        Some(unsafe { node_of(self.pos.node).key(self.pos.index) })
+    }
+    /// Moves to the next item, or to `end()` after the last one, as [`Cursor::move_next`] does.
+    ///
+    /// # Safety
+    /// The cursor is usable (see [`RawCursor`]).
+    #[inline]
+    pub unsafe fn move_next(&mut self) {
+        // SAFETY: Usability keeps any `self.pos.node` leaf live and forbids structural mutation.
+        // In-place value writes leave link and packed `count` fields untouched (even though
+        // augmented trees update `aug_state`), discharging `Position::move_next` (which reads only
+        // `leaf`'s `next` link/count field). By `Position::move_next`'s safety-usable invariant,
+        // `self.pos`'s safety invariant is preserved: a default `None` position is unchanged;
+        // leaves are non-empty, so `u32::MAX` wraps to `0` (`< leaf.count()`) and crossing to a
+        // `next` sibling lands at `0` (`< next.count()`); `MAX_VALUES <= u32::MAX / 2` (checked in
+        // `BTree::new`), so incrementing `MAX_VALUES` cannot wrap and stays `>= leaf.count()`; and
+        // reaching the end of the rightmost leaf (`leaf.next().is_none()`) leaves
+        // `index == MAX_VALUES` on that rightmost leaf.
+        unsafe { self.pos.move_next() }
+    }
+    /// Moves to the previous item, as [`Cursor::move_prev`] does.
+    ///
+    /// # Safety
+    /// The cursor is usable (see [`RawCursor`]).
+    #[inline]
+    pub unsafe fn move_prev(&mut self) {
+        // SAFETY: Usability keeps any `self.pos.node` leaf and any `prev` neighbor live and
+        // forbids structural mutation. In-place value writes leave link and packed `count` fields
+        // untouched (even though augmented trees update `aug_state`), discharging
+        // `Position::move_prev` (which reads only `prev` and `next` on `leaf` and `next` on any
+        // `prev` neighbor). By `Position::move_prev`'s safety-usable invariant, `self.pos`'s
+        // safety invariant is preserved: a default `None` position is unchanged; leaves are
+        // non-empty, so `MAX_VALUES` steps to `leaf.count() - 1` and crossing from `0` to a `prev`
+        // sibling lands at `prev.count() - 1` (both in bounds); and from `0` on the leftmost leaf
+        // (`leaf.prev().is_none()`), `index` wraps to `u32::MAX` and stays at `u32::MAX` on
+        // subsequent calls.
+        unsafe { self.pos.move_prev() }
+    }
+    /// Re-attaches this cursor to `tree` as an exclusive [`CursorMut`] at the same position.
+    ///
+    /// # Safety
+    /// Either `self` is the default cursor (which yields a reset cursor on `tree`), or `self`
+    /// belongs to the [`BTree`] value currently in `tree` (following moves and `core::mem::swap`)
+    /// and is still usable (see [`RawCursor`]).
+    #[inline]
+    pub unsafe fn into_cursor_mut<'a, A: Allocator>(
+        self,
+        tree: &'a mut BTree<K, V, O, A, N, C, PB, NB>,
+    ) -> CursorMut<'a, K, V, O, A, N, C, PB, NB> {
+        // Establishes `CursorMut::pos`'s safety invariant: by `# Safety` and `RawCursor::pos`'s
+        // safety invariant, `self.pos` is either `Position::default()` or a live, normalized
+        // position in the `BTree` value currently held by `tree`, and the exclusive
+        // `&'a mut BTree` borrow keeps it live without external structural mutation for `'a`.
+        CursorMut { tree, pos: self.pos }
+    }
+}
+
+impl<
+    K: Key,
+    V,
+    O: Observer<K, V>,
+    A: Allocator,
+    const N: usize,
+    const C: bool,
+    const PB: usize,
+    const NB: usize,
+> Cursor<'_, K, V, O, A, N, C, PB, NB>
+{
+    /// Converts this cursor into a [`RawCursor`] at the same position, which no longer borrows
+    /// the tree.
+    #[inline]
+    pub fn into_raw(self) -> RawCursor<K, V, O, N, C, PB, NB> {
+        RawCursor { pos: self.pos }
+    }
 }
 
 /// Double-ended iteration over a range of items.
@@ -5412,6 +5694,300 @@ mod tests {
             assert_eq!(tree.find_le_mut(&key).key(), expected, "after erase, key {key}");
             assert_eq!(tree.get_le(&key).map(|(k, _)| k), expected, "after erase, key {key}");
         }
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // Raw cursors.
+    // ---------------------------------------------------------------------------------------------
+
+    fn raw_cursor_matches_cursor<const C: bool>() {
+        let alloc = HeapTestingAllocator::new();
+        let mut tree =
+            BTree::<u64, u64, NoopObserver, &HeapTestingAllocator, DEFAULT_NODE_SIZE, C>::new(
+                &alloc,
+            );
+
+        // 1. Empty tree and default cursor.
+        let mut raw = RawCursor::<u64, u64, NoopObserver, DEFAULT_NODE_SIZE, C>::default();
+        assert!(!raw.is_valid());
+        // SAFETY: The default cursor is always usable.
+        unsafe {
+            assert_eq!(raw.get(), None);
+            assert_eq!(raw.key(), None);
+            assert_eq!(raw.value(), None);
+            raw.move_next();
+            assert_eq!(raw, RawCursor::default());
+            raw.move_prev();
+            assert_eq!(raw, RawCursor::default());
+        }
+        assert_eq!(raw, tree.first().into_raw());
+        assert_eq!(raw, tree.end().into_raw());
+
+        // 2. Insert keys across several leaves and walk forward in lockstep.
+        for i in 0..200u64 {
+            let k = i * 2;
+            tree.insert(k, k * 10).unwrap();
+        }
+        let mut cursor = tree.first();
+        let mut raw = cursor.into_raw();
+        for _ in 0..200 {
+            assert_eq!(raw.is_valid(), cursor.is_valid());
+            assert!(raw.is_valid());
+            assert_eq!(raw, cursor.into_raw());
+            // SAFETY: `cursor` borrows `tree`, so no item is inserted or removed and values are
+            // unwritten while `raw` is read and moved, and the pointers returned by `raw.get()`
+            // and `raw.value()` are valid for shared reads via `NonNull::as_ref`.
+            unsafe {
+                let (rk, rv) = raw.get().unwrap();
+                assert_eq!(Some((rk, rv.as_ref())), cursor.get());
+                assert_eq!(raw.key(), cursor.key());
+                assert_eq!(Some(raw.value().unwrap().as_ref()), cursor.value());
+                raw.move_next();
+            }
+            cursor.move_next();
+        }
+        assert!(!cursor.is_valid());
+        assert!(!raw.is_valid());
+        assert_eq!(raw, tree.end().into_raw());
+        // SAFETY: `tree` has not been mutated since `raw` was created.
+        unsafe {
+            assert_eq!(raw.get(), None);
+            assert_eq!(raw.key(), None);
+            assert_eq!(raw.value(), None);
+            raw.move_next();
+        }
+        assert_eq!(raw, tree.end().into_raw());
+
+        // 3. Walk backward from `end()` to before-begin, check stickiness and stepping back.
+        let mut cursor = tree.end();
+        let mut raw = cursor.into_raw();
+        for _ in 0..200 {
+            cursor.move_prev();
+            // SAFETY: `cursor` borrows `tree`, so `raw` stays usable, values are unwritten, and
+            // the pointers returned by `raw.get()` and `raw.value()` are valid for shared reads
+            // via `NonNull::as_ref`.
+            unsafe {
+                raw.move_prev();
+                assert_eq!(raw.is_valid(), cursor.is_valid());
+                assert!(raw.is_valid());
+                assert_eq!(raw, cursor.into_raw());
+                let (rk, rv) = raw.get().unwrap();
+                assert_eq!(Some((rk, rv.as_ref())), cursor.get());
+                assert_eq!(raw.key(), cursor.key());
+                assert_eq!(Some(raw.value().unwrap().as_ref()), cursor.value());
+            }
+        }
+        // SAFETY: `tree` has not been mutated since `raw` was created.
+        unsafe {
+            raw.move_prev();
+            assert!(!raw.is_valid());
+            assert_eq!(raw.get(), None);
+            raw.move_prev();
+            assert!(!raw.is_valid());
+            raw.move_next();
+            assert!(raw.is_valid());
+            assert_eq!(raw.key(), Some(0));
+        }
+
+        // 4. `lower_bound` and missing `find`.
+        let lb = tree.lower_bound(&101).into_raw();
+        assert!(lb.is_valid());
+        // SAFETY: `tree` has not been mutated since `lb` was created.
+        assert_eq!(unsafe { lb.key() }, Some(102));
+        let missing = tree.find(&101).into_raw();
+        assert!(!missing.is_valid());
+    }
+
+    /// `RawCursor` agrees with `Cursor` at every position with validation both on and off.
+    #[test]
+    fn raw_cursor() {
+        raw_cursor_matches_cursor::<true>();
+        raw_cursor_matches_cursor::<false>();
+    }
+
+    /// `RawCursor` does not borrow the tree: keys and sibling items can be read while a value is
+    /// mutably borrowed, values can be written in place (including on augmented trees), `Debug`
+    /// formats without touching the tree, and a stale cursor can still be copied, compared, and
+    /// dropped.
+    #[test]
+    fn raw_cursor_does_not_borrow() {
+        fn check<const C: bool>() {
+            let alloc = HeapTestingAllocator::new();
+            let mut tree =
+                BTree::<u64, u64, NoopObserver, &HeapTestingAllocator, DEFAULT_NODE_SIZE, C>::new(
+                    &alloc,
+                );
+            for key in 0..100 {
+                tree.insert(key, key).unwrap();
+            }
+
+            let default_raw = RawCursor::<u64, u64, NoopObserver, DEFAULT_NODE_SIZE, C>::default();
+            assert!(format!("{default_raw:?}").contains("RawCursor"));
+
+            let mut raw = tree.find(&42).into_raw();
+            let sibling = tree.find(&43).into_raw();
+            assert!(raw.pos.node == sibling.pos.node);
+            assert!(format!("{raw:?}").contains("RawCursor"));
+
+            // Hold `&mut V` for key 42 across `raw.key()`, `raw.get()`, `raw.value()` (same item,
+            // without dereferencing the returned pointer while `val` is live), and `sibling.get()`
+            // (a distinct item in the same leaf) before writing through the mutable borrow.
+            let val = tree.get_mut(&42).unwrap();
+            // SAFETY: No item is inserted or removed while `val` is held, so `raw` and `sibling`
+            // stay usable. `raw.key()`, `raw.get()`, and `raw.value()` form no reference to key
+            // 42's value, and `sibling.get()` returns a pointer to key 43's value, which is
+            // disjoint from `val` (key 42) and valid for shared reads by `RawCursor::get`'s
+            // safety-usable invariant.
+            let ptr = unsafe {
+                assert_eq!(raw.key(), Some(42));
+                let (k, ptr) = raw.get().unwrap();
+                assert_eq!(k, 42);
+                assert_eq!(raw.value(), Some(ptr));
+                let (sk, sv) = sibling.get().unwrap();
+                assert_eq!((sk, sv.as_ref()), (43, &43));
+                ptr
+            };
+            *val = 1000;
+
+            // Advance `raw` while still holding `ptr` (proving `ptr` does not borrow `raw`), then
+            // dereference `ptr` after `val` has ended, and step `raw` back to key 42.
+            // SAFETY: `val` has ended, only key 42's value was modified in place, no item was
+            // inserted or removed, and nothing borrows `tree`. `raw` is usable, and `ptr` remains
+            // valid for shared reads by `RawCursor::get`'s safety-usable invariant.
+            unsafe {
+                raw.move_next();
+                assert_eq!(ptr.as_ref(), &1000);
+                raw.move_prev();
+            }
+
+            *tree.find_mut(&43).value_mut().unwrap() = 1001;
+            // SAFETY: Only values were modified in place; no item was inserted into or removed
+            // from `tree`, and nothing borrows `tree` during these reads. By `RawCursor::get`'s
+            // safety-usable invariant, the returned pointers are valid for shared reads.
+            unsafe {
+                let (k, v) = raw.get().unwrap();
+                assert_eq!((k, v.as_ref()), (42, &1000));
+                raw.move_next();
+                let (k, v) = raw.get().unwrap();
+                assert_eq!((k, v.as_ref()), (43, &1001));
+            }
+            assert_eq!(tree.remove(&0), Some((0, 0)));
+            let stale = raw;
+            drop(tree);
+            assert_eq!(stale, raw);
+            assert!(format!("{stale:?}").contains("RawCursor"));
+
+            // Augmented-tree in-place mutation (`CursorMut::modify` updates `aug_state`, leaving
+            // leaf keys and link/count fields intact).
+            let mut aug =
+                BTree::<u64, u64, HashObserver, &HeapTestingAllocator, DEFAULT_NODE_SIZE, C>::new(
+                    &alloc,
+                );
+            for key in 0..100 {
+                aug.insert(key, key).unwrap();
+            }
+            let mut raw = aug.find(&42).into_raw();
+            aug.find_mut(&42).modify(|v| {
+                // SAFETY: `modify` does not insert or remove items and does not unwind, so `raw`
+                // stays usable; `raw.key()` reads only the immutable key (and `next` count under
+                // `C`), not the mutably borrowed value `v`.
+                assert_eq!(unsafe { raw.key() }, Some(42));
+                *v = 1000;
+            });
+            // SAFETY: `modify` completed without unwinding and no item was inserted or removed, so
+            // `raw` stays usable and nothing borrows `aug` during these reads and moves. By
+            // `RawCursor::get`'s safety-usable invariant, the returned pointers are valid for
+            // shared reads.
+            unsafe {
+                let (k, v) = raw.get().unwrap();
+                assert_eq!((k, v.as_ref()), (42, &1000));
+                raw.move_next();
+                let (k, v) = raw.get().unwrap();
+                assert_eq!((k, v.as_ref()), (43, &43));
+            }
+            assert!(aug.debug_validate_tree());
+        }
+        check::<true>();
+        check::<false>();
+    }
+
+    /// `RawCursor::into_cursor_mut` upgrades a usable raw cursor into an exclusive `CursorMut`
+    /// that can remove items in place and hand back the successor, and attaches default, `end()`,
+    /// and before-begin cursors.
+    #[test]
+    fn raw_cursor_into_cursor_mut() {
+        fn check<const C: bool>() {
+            let alloc = HeapTestingAllocator::new();
+            let mut tree =
+                BTree::<u64, u64, NoopObserver, &HeapTestingAllocator, DEFAULT_NODE_SIZE, C>::new(
+                    &alloc,
+                );
+            for key in 0..64 {
+                tree.insert(key, key * 10).unwrap();
+            }
+
+            // Re-attach a usable cursor and erase all even keys directly at the cursor position.
+            let mut raw = tree.first().into_raw();
+            let mut removed_count = 0;
+            // SAFETY: `raw` belongs to `tree` and is replaced with the successor from `remove()`
+            // whenever an item is erased, so it stays usable throughout the loop.
+            while let Some((key, _)) = unsafe { raw.get() } {
+                if key % 2 == 0 {
+                    // SAFETY: `raw` belongs to `tree` and is usable.
+                    let mut cur = unsafe { raw.into_cursor_mut(&mut tree) };
+                    assert_eq!(cur.remove(), Some((key, key * 10)));
+                    removed_count += 1;
+                    raw = cur.into_cursor().into_raw();
+                } else {
+                    // SAFETY: No structural mutation occurred, so `raw` is still usable.
+                    unsafe { raw.move_next() };
+                }
+            }
+            assert_eq!(removed_count, 32);
+            assert!(tree.debug_validate_tree());
+            assert!(tree.iter().map(|(k, &v)| (k, v)).eq((0..32).map(|i| {
+                let k = i * 2 + 1;
+                (k, k * 10)
+            })));
+
+            // Re-attaching a default cursor yields a reset cursor that can insert into the tree.
+            let empty = RawCursor::<u64, u64, NoopObserver, DEFAULT_NODE_SIZE, C>::default();
+            // SAFETY: The default cursor is always valid to attach to `tree`.
+            let mut cur = unsafe { empty.into_cursor_mut(&mut tree) };
+            assert!(!cur.is_valid());
+            assert_eq!(cur.remove(), None);
+            cur.insert(100, 1000).unwrap();
+            assert_eq!(cur.get(), Some((100, &1000)));
+            drop(cur);
+            assert!(tree.debug_validate_tree());
+
+            // Re-attaching `end()` yields an end cursor whose predecessor is the last item.
+            let end_raw = tree.end().into_raw();
+            // SAFETY: `end_raw` belongs to `tree` and is usable.
+            let mut cur = unsafe { end_raw.into_cursor_mut(&mut tree) };
+            assert!(!cur.is_valid());
+            assert_eq!(cur.remove(), None);
+            cur.move_prev();
+            assert_eq!(cur.key(), Some(100));
+            drop(cur);
+
+            // Re-attaching a before-begin cursor yields a before-begin cursor whose successor is
+            // the first item.
+            let mut before_begin = tree.first().into_raw();
+            // SAFETY: `before_begin` belongs to `tree` and no structural mutation occurred.
+            unsafe { before_begin.move_prev() };
+            assert!(!before_begin.is_valid());
+            // SAFETY: `before_begin` belongs to `tree` and is usable.
+            let mut cur = unsafe { before_begin.into_cursor_mut(&mut tree) };
+            assert!(!cur.is_valid());
+            assert_eq!(cur.remove(), None);
+            cur.move_next();
+            assert_eq!(cur.key(), Some(1));
+            drop(cur);
+            assert!(tree.debug_validate_tree());
+        }
+        check::<true>();
+        check::<false>();
     }
 
     // ---------------------------------------------------------------------------------------------
