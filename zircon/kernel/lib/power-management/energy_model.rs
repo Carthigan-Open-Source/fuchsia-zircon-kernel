@@ -8,7 +8,7 @@
 
 use bitflags::bitflags;
 use core::ops;
-use core::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 
 use fbl::{NameArray, Recyclable, RefPtr, Vector, make_ref_counted, ref_counted};
 use zx_status::Status;
@@ -16,7 +16,7 @@ use zx_types::{
     ZX_MAX_NAME_LEN, ZX_PROCESSOR_POWER_CONTROL_ARM_PSCI, ZX_PROCESSOR_POWER_CONTROL_ARM_WFI,
     ZX_PROCESSOR_POWER_CONTROL_CPU_DRIVER, ZX_PROCESSOR_POWER_CONTROL_RISCV_SBI,
     ZX_PROCESSOR_POWER_CONTROL_RISCV_WFI, ZX_PROCESSOR_POWER_LEVEL_OPTIONS_DOMAIN_INDEPENDENT,
-    ZX_TIME_INFINITE, zx_duration_mono_t,
+    ZX_TIME_INFINITE, zx_duration_mono_t, zx_instant_mono_t,
 };
 
 use super::power_level_controller::PowerLevelControllerHandle;
@@ -46,6 +46,67 @@ pub const POWER_LEVEL_OPTIONS_DOMAIN_INDEPENDENT: u64 =
 
 /// Maximum number of power domains supported in a [`PowerDomainSet`].
 const MAX_POWER_DOMAINS: usize = 4;
+
+/// Sentinel for [`PowerDomain::down_hold`] indicating no down-scale hysteresis hold is active.
+const DOWN_HOLD_NONE: u64 = 0;
+
+/// Number of low bits reserved in [`PowerDomain::down_hold`] for the owning CPU number (`0..64`),
+/// matching [`PowerDomain::cpus`] (`u64`).
+const DOWN_HOLD_CPU_BITS: u32 = 6;
+
+/// Bit mask extracting the owning CPU number from [`PowerDomain::down_hold`].
+const DOWN_HOLD_CPU_MASK: u64 = (1u64 << DOWN_HOLD_CPU_BITS) - 1;
+
+/// Quantum (64 ns) to which packed down-hold deadlines are rounded up.
+const DOWN_HOLD_QUANTUM_NS: u64 = 1u64 << DOWN_HOLD_CPU_BITS;
+
+/// Bit mask extracting the 64 ns-quantized monotonic deadline from [`PowerDomain::down_hold`].
+const DOWN_HOLD_DEADLINE_MASK: u64 = !DOWN_HOLD_CPU_MASK;
+
+/// Largest monotonic deadline representable in [`PowerDomain::down_hold`] (`i64::MAX` rounded down
+/// to a 64 ns boundary).
+const DOWN_HOLD_MAX_DEADLINE_NS: zx_instant_mono_t =
+    ((i64::MAX as u64) & DOWN_HOLD_DEADLINE_MASK) as zx_instant_mono_t;
+
+/// Packs a positive monotonic deadline (rounded up to a 64 ns boundary) and owning CPU number
+/// (`< 64`) into a single non-zero `u64` for atomic updates to [`PowerDomain::down_hold`].
+#[inline]
+fn pack_down_hold(deadline_ns: zx_instant_mono_t, owner_cpu: u32) -> u64 {
+    debug_assert!(owner_cpu < u64::BITS);
+    // Clamp to at least 1 ns so rounding up to 64 ns always yields a non-zero upper 58-bit
+    // deadline, keeping `DOWN_HOLD_NONE == 0` unambiguous while covering `0..=i64::MAX`.
+    let clamped = deadline_ns.max(1) as u64;
+    let rounded =
+        clamped.saturating_add(DOWN_HOLD_QUANTUM_NS - 1).min(DOWN_HOLD_MAX_DEADLINE_NS as u64)
+            & DOWN_HOLD_DEADLINE_MASK;
+    debug_assert_ne!(rounded, 0);
+    rounded | (u64::from(owner_cpu) & DOWN_HOLD_CPU_MASK)
+}
+
+/// Unpacks a non-zero [`PowerDomain::down_hold`] word into `(deadline_ns, owner_cpu)`.
+#[inline]
+fn unpack_down_hold(packed: u64) -> (zx_instant_mono_t, u32) {
+    debug_assert_ne!(packed, DOWN_HOLD_NONE);
+    ((packed & DOWN_HOLD_DEADLINE_MASK) as zx_instant_mono_t, (packed & DOWN_HOLD_CPU_MASK) as u32)
+}
+
+/// Result of checking a [`PowerDomain`]'s down-scale hysteresis window at a given timestamp.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum DownscaleHysteresis {
+    /// No down-scale hold is active (or the hold has expired); the caller may down-scale now.
+    Proceed,
+    /// Down-scaling is deferred until `deadline_ns`. When `arm_timer` is `true`, the calling CPU
+    /// owns the hold wakeup and should clamp its preemption timer to `deadline_ns`.
+    Defer {
+        /// Monotonic timestamp (ns) when the down-scale hold expires.
+        deadline_ns: zx_instant_mono_t,
+        /// True if the calling CPU should clamp its preemption timer to `deadline_ns`.
+        arm_timer: bool,
+    },
+    /// Another CPU concurrently consumed or cleared the expired hold; the caller should neither
+    /// down-scale nor arm a new hold.
+    Skip,
+}
 
 impl TryFrom<u64> for ControlInterface {
     type Error = Status;
@@ -1008,6 +1069,14 @@ pub struct PowerDomain {
     /// Although this value is exposed publicly with the [`Utilization`] type, it needs to be
     /// atomically updated via `fetch_add`, which is only supported for fundamental types.
     total_normalized_utilization: AtomicI64,
+    /// Packed down-scale hysteresis state: `DOWN_HOLD_NONE` (`0`) when no hold is active;
+    /// otherwise the upper 58 bits hold the monotonic deadline rounded up to a 64 ns boundary and
+    /// the lower 6 bits hold the logical CPU (`0..64`) responsible for arming its preemption timer
+    /// to re-evaluate the domain when the deadline expires.
+    ///
+    /// Packing deadline and owner into a single atomic word eliminates cross-CPU stale-owner races
+    /// between arming, clearing, expiring, and offline-owner handoff.
+    down_hold: AtomicU64,
 }
 
 impl PowerDomain {
@@ -1030,6 +1099,7 @@ impl PowerDomain {
             scheduler_control_enabled: AtomicBool::new(false),
             energy_model: energy_model,
             total_normalized_utilization: AtomicI64::new(0),
+            down_hold: AtomicU64::new(DOWN_HOLD_NONE),
         })
         .map_err(|_| Status::NO_MEMORY)
     }
@@ -1119,6 +1189,145 @@ impl PowerDomain {
     #[inline]
     pub(super) const fn total_normalized_utilization_atomic(&self) -> &AtomicI64 {
         &self.total_normalized_utilization
+    }
+
+    /// Cancels any active down-scale hysteresis hold on this domain.
+    #[inline]
+    pub fn clear_down_hold(&self) {
+        // Acquire pairs with Release/AcqRel updates to `down_hold`. Using `compare_exchange` on
+        // the exact observed word prevents a delayed clear from wiping a fresh hold armed by a
+        // peer between the load and the clear.
+        let observed = self.down_hold.load(Ordering::Acquire);
+        if observed != DOWN_HOLD_NONE {
+            core::hint::cold_path();
+            let _ = self.down_hold.compare_exchange(
+                observed,
+                DOWN_HOLD_NONE,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            );
+        }
+    }
+
+    /// Returns `true` if a down-scale hysteresis hold is currently active and owned by `cpu`.
+    #[inline]
+    pub fn is_down_hold_owner(&self, cpu: u32) -> bool {
+        // Acquire pairs with Release/AcqRel updates to `down_hold`.
+        let state = self.down_hold.load(Ordering::Acquire);
+        state != DOWN_HOLD_NONE && unpack_down_hold(state).1 == cpu
+    }
+
+    /// Evaluates or arms the per-domain down-scale hysteresis hold at `now_ns`.
+    ///
+    /// When `hysteresis_ns <= 0` (or `this_cpu >= 64`), returns [`DownscaleHysteresis::Proceed`]
+    /// immediately. Otherwise, the first call after demand drops atomically establishes a hold
+    /// expiring at `now_ns + hysteresis_ns` (rounded up to a 64 ns boundary) owned by `this_cpu`.
+    /// Subsequent calls before the deadline return [`DownscaleHysteresis::Defer`], requesting a
+    /// preemption timer only on the owning CPU (or atomically transferring ownership if the
+    /// previous owner is no longer in `active_cpu_mask`). Once `now_ns` reaches the deadline, one
+    /// caller consumes the hold and receives [`DownscaleHysteresis::Proceed`].
+    pub fn check_or_arm_down_hold(
+        &self,
+        now_ns: zx_instant_mono_t,
+        hysteresis_ns: zx_duration_mono_t,
+        this_cpu: u32,
+        active_cpu_mask: u64,
+    ) -> DownscaleHysteresis {
+        if hysteresis_ns <= 0 || this_cpu >= u64::BITS {
+            return DownscaleHysteresis::Proceed;
+        }
+
+        // Acquire pairs with Release/AcqRel updates to `down_hold`.
+        let mut state = self.down_hold.load(Ordering::Acquire);
+        loop {
+            if state == DOWN_HOLD_NONE {
+                if now_ns >= DOWN_HOLD_MAX_DEADLINE_NS {
+                    return DownscaleHysteresis::Proceed;
+                }
+                let new_deadline = now_ns.saturating_add(hysteresis_ns);
+                let packed = pack_down_hold(new_deadline, this_cpu);
+                let (quantized_deadline, _) = unpack_down_hold(packed);
+                // AcqRel publishes both the quantized deadline and `this_cpu` ownership atomically
+                // and synchronizes with prior Release clears; Acquire on failure observes the
+                // competing hold state.
+                match self.down_hold.compare_exchange(
+                    DOWN_HOLD_NONE,
+                    packed,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => {
+                        return DownscaleHysteresis::Defer {
+                            deadline_ns: quantized_deadline,
+                            arm_timer: true,
+                        };
+                    }
+                    Err(observed) => {
+                        state = observed;
+                        continue;
+                    }
+                }
+            }
+
+            let (deadline, owner) = unpack_down_hold(state);
+            if now_ns >= deadline {
+                // AcqRel consumes the expired hold so at most one racing CPU down-scales; Acquire
+                // on failure observes the competing state.
+                match self.down_hold.compare_exchange(
+                    state,
+                    DOWN_HOLD_NONE,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => return DownscaleHysteresis::Proceed,
+                    Err(DOWN_HOLD_NONE) => return DownscaleHysteresis::Skip,
+                    Err(observed) => {
+                        state = observed;
+                        continue;
+                    }
+                }
+            }
+
+            // Hold is active (`now_ns < deadline`). Arm our preemption timer if we already own
+            // the hold wakeup, or atomically claim ownership if the previous owner is no longer
+            // active.
+            if owner == this_cpu {
+                return DownscaleHysteresis::Defer { deadline_ns: deadline, arm_timer: true };
+            }
+            let owner_active = (active_cpu_mask & (1u64 << owner)) != 0;
+            if !owner_active {
+                let claimed = pack_down_hold(deadline, this_cpu);
+                // AcqRel transfers ownership only if the exact same `(deadline, owner)` hold is
+                // still active; Acquire on failure re-evaluates against the competing state.
+                match self.down_hold.compare_exchange(
+                    state,
+                    claimed,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => {
+                        return DownscaleHysteresis::Defer {
+                            deadline_ns: deadline,
+                            arm_timer: true,
+                        };
+                    }
+                    Err(observed) => {
+                        state = observed;
+                        continue;
+                    }
+                }
+            }
+            return DownscaleHysteresis::Defer { deadline_ns: deadline, arm_timer: false };
+        }
+    }
+
+    /// Returns the currently armed down-scale hold deadline, if any (for testing).
+    #[cfg(any(test, ktest))]
+    #[inline]
+    pub fn down_hold_deadline_ns_for_testing(&self) -> Option<zx_instant_mono_t> {
+        // Acquire pairs with Release/AcqRel writes to `down_hold`.
+        let state = self.down_hold.load(Ordering::Acquire);
+        (state != DOWN_HOLD_NONE).then(|| unpack_down_hold(state).0)
     }
 }
 
@@ -1462,8 +1671,8 @@ mod tests {
     use fbl::{RefPtr, Vector};
 
     use super::{
-        ActivePowerLevel, ActivePowerLevelConfig, ControlInterface, EnergyModel, IdlePowerModel,
-        IdlePowerState, IdlePowerStateConfig, IdleStateFlags,
+        ActivePowerLevel, ActivePowerLevelConfig, ControlInterface, DownscaleHysteresis,
+        EnergyModel, IdlePowerModel, IdlePowerState, IdlePowerStateConfig, IdleStateFlags,
         POWER_LEVEL_OPTIONS_DOMAIN_INDEPENDENT, PowerDomain, PowerDomainConfig, PowerDomainSet,
         PowerLevelTransition, ProcessingRate, ProcessorPowerLevelTransition, Status,
         ZX_MAX_NAME_LEN, ZX_TIME_INFINITE,
@@ -2697,6 +2906,104 @@ mod tests {
                 *name
             );
         }
+    }
+
+    /// Verifies per-domain down-scale hysteresis arming, 64 ns quantization, peer deferral,
+    /// atomic owner handoff, clearing, expiration, and boundary inputs.
+    #[test]
+    fn power_domain_down_hold_hysteresis() {
+        let domain = make_domain(1, &[2, 3, 4]);
+        let active_all = (1u64 << 2) | (1u64 << 3) | (1u64 << 4);
+        let hysteresis_ns = 500_000;
+        let d1 = 1_500_032; // 1_500_000 rounded up to a 64 ns boundary.
+        let d2 = 1_900_032; // 1_900_000 rounded up to a 64 ns boundary.
+        let d3 = 2_450_048; // 2_450_000 rounded up to a 64 ns boundary.
+
+        // Zero or negative hysteresis proceeds immediately without arming a hold.
+        assert_eq!(
+            domain.check_or_arm_down_hold(1_000_000, 0, 2, active_all),
+            DownscaleHysteresis::Proceed
+        );
+        assert_eq!(
+            domain.check_or_arm_down_hold(1_000_000, -1, 2, active_all),
+            DownscaleHysteresis::Proceed
+        );
+        assert_eq!(domain.down_hold_deadline_ns_for_testing(), None);
+
+        // Out-of-range CPU number or saturated monotonic timestamp proceeds without arming.
+        assert_eq!(
+            domain.check_or_arm_down_hold(1_000_000, hysteresis_ns, 64, active_all),
+            DownscaleHysteresis::Proceed
+        );
+        assert_eq!(
+            domain.check_or_arm_down_hold(i64::MAX - 10, hysteresis_ns, 2, active_all),
+            DownscaleHysteresis::Proceed
+        );
+        assert_eq!(domain.down_hold_deadline_ns_for_testing(), None);
+
+        // First drop arms the hold on CPU 2 and requests a preemption timer on CPU 2.
+        assert_eq!(
+            domain.check_or_arm_down_hold(1_000_000, hysteresis_ns, 2, active_all),
+            DownscaleHysteresis::Defer { deadline_ns: d1, arm_timer: true }
+        );
+        assert_eq!(domain.down_hold_deadline_ns_for_testing(), Some(d1));
+        assert!(domain.is_down_hold_owner(2));
+        assert!(!domain.is_down_hold_owner(3));
+
+        // Re-evaluating on the owning CPU before expiration keeps the original deadline and
+        // re-arms its timer (including just before the 64 ns-quantized deadline).
+        assert_eq!(
+            domain.check_or_arm_down_hold(1_500_000, hysteresis_ns, 2, active_all),
+            DownscaleHysteresis::Defer { deadline_ns: d1, arm_timer: true }
+        );
+
+        // A peer CPU sees the active hold and does not arm a duplicate timer while CPU 2 is
+        // active.
+        assert_eq!(
+            domain.check_or_arm_down_hold(1_250_000, hysteresis_ns, 3, active_all),
+            DownscaleHysteresis::Defer { deadline_ns: d1, arm_timer: false }
+        );
+
+        // If the owning CPU goes offline, a peer CPU atomically claims ownership and arms its
+        // timer; the previous owner is no longer reported as owner.
+        let active_without_cpu2 = (1u64 << 3) | (1u64 << 4);
+        assert_eq!(
+            domain.check_or_arm_down_hold(1_300_000, hysteresis_ns, 3, active_without_cpu2),
+            DownscaleHysteresis::Defer { deadline_ns: d1, arm_timer: true }
+        );
+        assert!(!domain.is_down_hold_owner(2));
+        assert!(domain.is_down_hold_owner(3));
+        // Once CPU 3 owns the hold, CPU 4 defers without arming a duplicate timer.
+        assert_eq!(
+            domain.check_or_arm_down_hold(1_350_000, hysteresis_ns, 4, active_without_cpu2),
+            DownscaleHysteresis::Defer { deadline_ns: d1, arm_timer: false }
+        );
+
+        // Clearing the hold cancels both deadline and ownership so a subsequent drop starts a
+        // fresh window.
+        domain.clear_down_hold();
+        assert_eq!(domain.down_hold_deadline_ns_for_testing(), None);
+        assert!(!domain.is_down_hold_owner(3));
+        assert_eq!(
+            domain.check_or_arm_down_hold(1_400_000, hysteresis_ns, 3, active_without_cpu2),
+            DownscaleHysteresis::Defer { deadline_ns: d2, arm_timer: true }
+        );
+
+        // Reaching the quantized deadline consumes the hold and clears ownership; a later drop by
+        // CPU 4 atomically establishes CPU 4 as the sole owner.
+        assert_eq!(
+            domain.check_or_arm_down_hold(d2, hysteresis_ns, 3, active_without_cpu2),
+            DownscaleHysteresis::Proceed
+        );
+        assert_eq!(domain.down_hold_deadline_ns_for_testing(), None);
+        assert!(!domain.is_down_hold_owner(3));
+        assert_eq!(
+            domain.check_or_arm_down_hold(1_950_000, hysteresis_ns, 4, active_without_cpu2),
+            DownscaleHysteresis::Defer { deadline_ns: d3, arm_timer: true }
+        );
+        assert!(domain.is_down_hold_owner(4));
+        assert!(!domain.is_down_hold_owner(3));
+        assert!(!domain.is_down_hold_owner(2));
     }
 }
 

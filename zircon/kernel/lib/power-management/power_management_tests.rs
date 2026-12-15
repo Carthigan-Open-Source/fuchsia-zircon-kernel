@@ -23,7 +23,7 @@ use crate::arch_rs;
 use crate::kernel::deadline::{Deadline, DurationMono};
 use crate::kernel::mp::{self, MpIpiTarget};
 use crate::kernel::percpu::PerCpu;
-use crate::kernel::scheduler::{self, Scheduler};
+use crate::kernel::scheduler::{self, DownHoldPreemptTimerAction, Scheduler};
 use crate::kernel::thread::{self, ThreadPtr};
 use crate::kernel::timer::{Timer, ZX_CLOCK_MONOTONIC};
 use crate::kernel::types::cpu_num_to_mask;
@@ -172,7 +172,8 @@ impl Drop for TestDomainFixture {
 #[unittest::suite(name = "pm_controller")]
 mod tests {
     use unittest::{
-        assert_eq, assert_ge, assert_ne, assert_ok, expect_eq, expect_err, unwrap_ok, unwrap_some,
+        assert_eq, assert_ge, assert_ne, assert_ok, expect_eq, expect_err, expect_ne, expect_true,
+        unwrap_ok, unwrap_some,
     };
 
     macro_rules! expect_controller_request {
@@ -440,5 +441,223 @@ mod tests {
         ));
         expect_eq!(reschedule_mask, target_mask);
         expect_eq!(unwrap_some!(fixture.scheduler.get_active_power_level()), HIGH_POWER_LEVEL);
+    }
+
+    /// Down-scale hysteresis defers drops until expiration and is bypassed by rate limits.
+    #[test]
+    fn scheduler_downscale_hysteresis_and_limit_bypass() {
+        let fixture = unwrap_ok!(TestDomainFixture::new());
+        assert_eq!(fixture.domain_ptr(), fixture.installed_domain_ptr());
+
+        // Pin to the fixture CPU so its exported utilization reflects only this test thread
+        // and rate limits apply cleanly to the single-CPU test domain.
+        // SAFETY: Kernel unit tests run in a live thread after `LK_INIT_LEVEL_THREADING`.
+        let current = unsafe { ThreadPtr::current() };
+        let cpu = fixture.scheduler.this_cpu();
+        let target_mask = cpu_num_to_mask(cpu);
+        // SAFETY: `current` is the live current thread and no thread lock, scheduler queue lock,
+        // or `ChainLockTransaction` is held.
+        let previous_affinity = unsafe { current.set_cpu_affinity(target_mask) };
+        let _restore_affinity = zr::defer(move || {
+            // SAFETY: `current` is the live current thread and no thread lock, scheduler queue
+            // lock, or `ChainLockTransaction` is held when `_restore_affinity` drops.
+            unsafe {
+                current.set_cpu_affinity(previous_affinity);
+            }
+        });
+
+        let mut saved_limits = [zx_types::zx_cpu_perf_limit_t::default(); 64];
+        let num_cpus = PerCpu::processor_count().min(saved_limits.len());
+        // SAFETY: `num_cpus <= PerCpu::processor_count()` and no `queue_lock_` is held.
+        unsafe {
+            Scheduler::get_processing_limits(&mut saved_limits[..num_cpus]);
+        }
+        let original_cpu_limit = saved_limits[cpu as usize];
+        let _restore_limits = zr::defer(move || {
+            // SAFETY: Single valid CPU limit entry and no `queue_lock_` is held.
+            unsafe {
+                Scheduler::update_processing_limits(&[original_cpu_limit]);
+            }
+        });
+
+        // Start at `MAX_POWER_LEVEL` with demand clamped to 0 so the domain wants to down-scale.
+        assert_ok!(fixture.scheduler.update_active_power_level(MAX_POWER_LEVEL));
+        let cap_zero = zx_types::zx_cpu_perf_limit_t {
+            logical_cpu_number: cpu,
+            limit_type: zx_types::ZX_CPU_PERF_LIMIT_TYPE_RATE,
+            min: 0,
+            max: 0,
+        };
+        // Set `max = 0` via `update_processing_limits` while a down-hold is active, verifying
+        // explicit rate limit updates clear the hold and flush immediately (bypassing hysteresis).
+        let hysteresis_ns = 500_000i64;
+        let t0 = 10_000_000i64;
+        let expected_deadline = (t0 + hysteresis_ns + 63) & !63;
+        let _ =
+            fixture.domain.check_or_arm_down_hold(t0, hysteresis_ns, cpu, u64::from(target_mask));
+        expect_eq!(
+            unwrap_some!(fixture.domain.down_hold_deadline_ns_for_testing()),
+            expected_deadline
+        );
+        // SAFETY: Single valid CPU entry and no `queue_lock_` is held.
+        unsafe {
+            Scheduler::update_processing_limits(&[cap_zero]);
+        }
+        let mut waited_ms = 0u32;
+        while fixture.controller.count() == 0 && waited_ms < 500 {
+            let _ = thread::sleep_relative(DurationMono::from_millis(1));
+            waited_ms += 1;
+        }
+        assert_eq!(fixture.controller.count(), 1usize);
+        expect_controller_request!(fixture, LOW_POWER_LEVEL);
+        expect_true!(fixture.domain.down_hold_deadline_ns_for_testing().is_none());
+
+        // Simulate the controller acking `LOW_POWER_LEVEL` so `active == desired`, then raise
+        // active power level back to `MAX_POWER_LEVEL` while clamped demand remains 0.
+        assert_ok!(fixture.scheduler.update_active_power_level(LOW_POWER_LEVEL));
+        assert_ok!(fixture.scheduler.update_active_power_level(MAX_POWER_LEVEL));
+
+        // First re-evaluation arms the down-hold and defers the transition.
+        let (deadline, pending) =
+            fixture.scheduler.reevaluate_current_power_level_for_testing(t0, hysteresis_ns);
+        expect_eq!(unwrap_some!(deadline), expected_deadline);
+        expect_true!(pending.is_none());
+        expect_eq!(
+            unwrap_some!(fixture.domain.down_hold_deadline_ns_for_testing()),
+            expected_deadline
+        );
+
+        // Before expiration, re-evaluation continues deferring to the same deadline.
+        let (deadline, pending) = fixture
+            .scheduler
+            .reevaluate_current_power_level_for_testing(t0 + 250_000, hysteresis_ns);
+        expect_eq!(unwrap_some!(deadline), expected_deadline);
+        expect_true!(pending.is_none());
+
+        // Once `now >= deadline`, re-evaluation consumes the hold and pends the down-scale.
+        let (deadline, pending) = fixture
+            .scheduler
+            .reevaluate_current_power_level_for_testing(expected_deadline, hysteresis_ns);
+        expect_true!(deadline.is_none());
+        let req = unwrap_some!(pending);
+        expect_eq!(req.control_argument, u64::from(LOW_POWER_LEVEL));
+        expect_true!(fixture.domain.down_hold_deadline_ns_for_testing().is_none());
+
+        // Arm a fresh down-hold owned by `cpu` and verify `flush_power_level_down_hold` clears
+        // the hold and posts the down-scale request immediately (covering direct Offline/Suspend
+        // transitions from the idle loop).
+        assert_ok!(fixture.scheduler.update_active_power_level(LOW_POWER_LEVEL));
+        assert_ok!(fixture.scheduler.update_active_power_level(MAX_POWER_LEVEL));
+        let (deadline, pending) =
+            fixture.scheduler.reevaluate_current_power_level_for_testing(t0, hysteresis_ns);
+        expect_eq!(unwrap_some!(deadline), expected_deadline);
+        expect_true!(pending.is_none());
+        expect_true!(fixture.domain.is_down_hold_owner(cpu));
+        {
+            let _irq_guard = arch_rs::InterruptDisableGuard::new();
+            fixture.domain.set_scheduler_control_enabled(true);
+            // SAFETY: Running on the pinned fixture CPU with interrupts disabled and no
+            // `queue_lock_` or power-controller lock held.
+            unsafe {
+                fixture.scheduler.flush_power_level_down_hold(DownHoldPreemptTimerAction::Keep);
+            }
+            fixture.domain.set_scheduler_control_enabled(false);
+        }
+        assert_eq!(fixture.controller.count(), 2usize);
+        expect_controller_request!(fixture, LOW_POWER_LEVEL);
+        expect_true!(fixture.domain.down_hold_deadline_ns_for_testing().is_none());
+
+        // Verify `flush_power_level_down_hold` also sends an already-pended request when this CPU
+        // is not the down-hold owner (for example, when another CPU ran `update_processing_limits`
+        // and cleared the hold before this CPU serviced the reschedule IPI).
+        assert_ok!(fixture.scheduler.update_active_power_level(LOW_POWER_LEVEL));
+        assert_ok!(fixture.scheduler.update_active_power_level(MAX_POWER_LEVEL));
+        expect_true!(!fixture.domain.is_down_hold_owner(cpu));
+        let (count_before_flush, count_after_flush) = {
+            let _preempt_disabler = thread::AutoPreemptDisabler::new();
+            let _irq_guard = arch_rs::InterruptDisableGuard::new();
+            // SAFETY: `fixture.scheduler` is initialized and its `queue_lock_` is not held.
+            let pended =
+                unsafe { fixture.scheduler.request_power_level_for_testing(LOW_POWER_LEVEL) };
+            debug_assert!(pended);
+            let before = fixture.controller.count();
+            // SAFETY: Running on the pinned fixture CPU with interrupts disabled and no
+            // `queue_lock_` or power-controller lock held.
+            unsafe {
+                fixture.scheduler.flush_power_level_down_hold(DownHoldPreemptTimerAction::Keep);
+            }
+            let after = fixture.controller.count();
+            (before, after)
+        };
+        assert_eq!(count_before_flush, 2usize);
+        assert_eq!(count_after_flush, 3usize);
+        expect_controller_request!(fixture, LOW_POWER_LEVEL);
+
+        // Verify `DownHoldPreemptTimerAction::Reset` flushes an owned hold and resets an armed
+        // preemption timer off the down-hold deadline to a reservation deadline `>= now` (or
+        // `ZX_TIME_INFINITE`).
+        assert_ok!(fixture.scheduler.update_active_power_level(LOW_POWER_LEVEL));
+        assert_ok!(fixture.scheduler.update_active_power_level(MAX_POWER_LEVEL));
+        let (deadline, pending) =
+            fixture.scheduler.reevaluate_current_power_level_for_testing(t0, hysteresis_ns);
+        expect_eq!(unwrap_some!(deadline), expected_deadline);
+        expect_true!(pending.is_none());
+        expect_true!(fixture.domain.is_down_hold_owner(cpu));
+        let (now_before_reset, armed_deadline, deadline_after_reset) = {
+            let _preempt_disabler = thread::AutoPreemptDisabler::new();
+            let _irq_guard = arch_rs::InterruptDisableGuard::new();
+            let timer_queue = &PerCpu::get_current().timer_queue;
+            // SAFETY: Running on the pinned fixture CPU with interrupts disabled.
+            let saved_deadline = unsafe { timer_queue.preempt_timer_deadline_for_testing() };
+            let now = crate::platform_rs::timer::current_mono_time();
+            // Arm a distinct synthetic down-hold deadline in the near future.
+            let armed = crate::platform_rs::timer::InstantMono(now.0 + 50_000_000);
+            // SAFETY: Running on the pinned fixture CPU with interrupts disabled.
+            unsafe { timer_queue.preempt_reset(armed) };
+            fixture.domain.set_scheduler_control_enabled(true);
+            // SAFETY: Running on the pinned fixture CPU with interrupts disabled and no
+            // `queue_lock_` or power-controller lock held; the test thread's original preemption
+            // deadline is saved above and restored immediately below before re-enabling
+            // interrupts.
+            unsafe {
+                fixture.scheduler.flush_power_level_down_hold(DownHoldPreemptTimerAction::Reset);
+            }
+            fixture.domain.set_scheduler_control_enabled(false);
+            // SAFETY: Running on the pinned fixture CPU with interrupts disabled.
+            let after = unsafe { timer_queue.preempt_timer_deadline_for_testing() };
+            // SAFETY: Running on the pinned fixture CPU with interrupts disabled.
+            unsafe { timer_queue.preempt_reset(saved_deadline) };
+            (now.0, armed.0, after.0)
+        };
+        assert_eq!(fixture.controller.count(), 4usize);
+        expect_controller_request!(fixture, LOW_POWER_LEVEL);
+        expect_true!(fixture.domain.down_hold_deadline_ns_for_testing().is_none());
+        expect_ne!(deadline_after_reset, armed_deadline);
+        expect_true!(deadline_after_reset >= now_before_reset);
+
+        // Verify upward OPP demand bypasses any active down-scale hold and clears it immediately.
+        let floor_max = zx_types::zx_cpu_perf_limit_t {
+            logical_cpu_number: cpu,
+            limit_type: zx_types::ZX_CPU_PERF_LIMIT_TYPE_RATE,
+            min: 1_000,
+            max: 1_000,
+        };
+        // SAFETY: Single valid CPU entry and no `queue_lock_` is held.
+        unsafe {
+            Scheduler::update_processing_limits(&[floor_max]);
+        }
+        assert_ok!(fixture.scheduler.update_active_power_level(LOW_POWER_LEVEL));
+        let _ =
+            fixture.domain.check_or_arm_down_hold(t0, hysteresis_ns, cpu, u64::from(target_mask));
+        expect_eq!(
+            unwrap_some!(fixture.domain.down_hold_deadline_ns_for_testing()),
+            expected_deadline
+        );
+        let (deadline, pending) =
+            fixture.scheduler.reevaluate_current_power_level_for_testing(t0 + 1_000, hysteresis_ns);
+        expect_true!(deadline.is_none());
+        let req = unwrap_some!(pending);
+        expect_eq!(req.control_argument, u64::from(MAX_POWER_LEVEL));
+        expect_true!(fixture.domain.down_hold_deadline_ns_for_testing().is_none());
     }
 }

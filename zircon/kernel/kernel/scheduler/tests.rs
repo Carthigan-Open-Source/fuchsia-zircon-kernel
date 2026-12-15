@@ -26,8 +26,9 @@ mod tests {
     use super::super::{
         Affine, CpuIdleState, K_DEFAULT_FAIR_PERIOD, K_MINIMUM_FAIR_CAPACITY,
         K_RECIPROCAL_DEFAULT_FAIR_PERIOD, K_THREAD_UTILIZATION_MAX, MAX_BANDWIDTH_RESERVATIONS,
-        RustSchedulerState, SchedDuration, SchedProcessingRate, SchedTime, SchedUtilization,
-        SchedWeight, Scheduler, ScopedCpuIdleState, Slope, ZX_TIME_INFINITE, peek_cpu_idle_state,
+        MAX_OPP_DOWN_HYSTERESIS_US, RustSchedulerState, SchedDuration, SchedProcessingRate,
+        SchedTime, SchedUtilization, SchedWeight, Scheduler, ScopedCpuIdleState, Slope,
+        ZX_TIME_INFINITE, clamp_opp_down_hysteresis_us, peek_cpu_idle_state,
         pi_target_eligibility_enabled, sched_ms, sched_ns, sched_us, snapshot_cpu_idle_states,
     };
     use crate::arch_rs::{InterruptDisableGuard, curr_cpu_num};
@@ -4180,5 +4181,60 @@ mod tests {
         unittest::expect_false!(plc.has_pending_update_request);
         unittest::expect_false!(plc.has_pending_power_coefficient_update);
         unittest::expect_false!(plc.is_processing_rate_update_pending());
+    }
+
+    /// Verifies hysteresis upper clamping and reservation-cache preemption deadline clamping.
+    #[test]
+    fn test_opp_down_hysteresis_clamp_and_reservation_deadline() {
+        unittest::expect_eq!(clamp_opp_down_hysteresis_us(0).raw_value(), 0);
+        unittest::expect_eq!(clamp_opp_down_hysteresis_us(500).raw_value(), 500_000);
+        unittest::expect_eq!(
+            clamp_opp_down_hysteresis_us(MAX_OPP_DOWN_HYSTERESIS_US).raw_value(),
+            (MAX_OPP_DOWN_HYSTERESIS_US * 1_000) as i64
+        );
+        unittest::expect_eq!(
+            clamp_opp_down_hysteresis_us(MAX_OPP_DOWN_HYSTERESIS_US + 1).raw_value(),
+            (MAX_OPP_DOWN_HYSTERESIS_US * 1_000) as i64
+        );
+        unittest::expect_eq!(
+            clamp_opp_down_hysteresis_us(u64::MAX).raw_value(),
+            (MAX_OPP_DOWN_HYSTERESIS_US * 1_000) as i64
+        );
+
+        let now = sched_ms(100);
+        let mut bw_cache: BandwidthReservationCache<4> = BandwidthReservationCache::new();
+        let mut var_cache: BandwidthReservationCache<4> = BandwidthReservationCache::new();
+        let util = SchedUtilization::from_raw(1 << 28);
+
+        // Empty caches yield `SchedTime::max()` (`ZX_TIME_INFINITE`).
+        unittest::expect_eq!(
+            Scheduler::next_reservation_preempt_deadline(&bw_cache, &var_cache, now).raw_value(),
+            SchedTime::max().raw_value()
+        );
+
+        // Future reservation finishes at its finish time.
+        let future_bw = sched_ms(120);
+        let _ = bw_cache.add(1, future_bw, util);
+        unittest::expect_eq!(
+            Scheduler::next_reservation_preempt_deadline(&bw_cache, &var_cache, now).raw_value(),
+            future_bw.raw_value()
+        );
+
+        // Earlier future variable reservation tightens the deadline.
+        let future_var = sched_ms(110);
+        let _ = var_cache.add_evicting_expired(2, now, future_var, util);
+        unittest::expect_eq!(
+            Scheduler::next_reservation_preempt_deadline(&bw_cache, &var_cache, now).raw_value(),
+            future_var.raw_value()
+        );
+
+        // Once `now` advances past a cached reservation's finish time without pruning, the
+        // returned deadline is clamped up to `now` rather than programmed into the past.
+        let later_now = sched_ms(115);
+        unittest::expect_eq!(
+            Scheduler::next_reservation_preempt_deadline(&bw_cache, &var_cache, later_now)
+                .raw_value(),
+            later_now.raw_value()
+        );
     }
 }

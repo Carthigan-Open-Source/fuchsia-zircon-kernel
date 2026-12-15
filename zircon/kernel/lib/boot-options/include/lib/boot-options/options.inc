@@ -236,6 +236,8 @@ DEFINE_OPTION("kernel.portpacket.reserve-pages", uint64_t, port_packet_reserve_p
 
 DEFINE_OPTION("kernel.power.boot-boost", bool, power_boot_boost, {true})
 
+DEFINE_OPTION("kernel.power.opp-down-hysteresis-us", uint64_t, power_opp_down_hysteresis_us, {500})
+
 DEFINE_OPTION("kernel.power.rppm", bool, power_rppm, {false})
 
 DEFINE_OPTION("kernel.ppb.borrow-on-mru", bool, ppb_borrow_on_mru, {false})

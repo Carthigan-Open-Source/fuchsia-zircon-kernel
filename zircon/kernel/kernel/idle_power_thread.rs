@@ -34,7 +34,9 @@ use crate::arch_rs::{
 use crate::kernel::deadline::{Deadline, TimerSlack};
 use crate::kernel::mp::{self, AutounsignalMpUnplugEvent, platform_mp_cpu_hotplug};
 use crate::kernel::percpu::PerCpu;
-use crate::kernel::scheduler::{SchedDuration, ScopedCpuIdleState, peek_active_mask};
+use crate::kernel::scheduler::{
+    DownHoldPreemptTimerAction, SchedDuration, ScopedCpuIdleState, peek_active_mask,
+};
 use crate::kernel::thread::{
     AutoPreemptDisabler, Thread, ThreadPtr, current_preemption_state, preempt_is_enabled,
     reschedule, sleep,
@@ -822,6 +824,16 @@ impl IdlePowerThread {
                         // idle time asserts in the scheduler when the CPU goes back online.
                         this_scheduler.reset_processor_idle_time();
 
+                        // Flush any deferred OPP down-scale owned by this CPU before halting it
+                        // so the domain does not remain pinned at a higher OPP once this CPU
+                        // stops its timer.
+                        // SAFETY: Running on this CPU's idle/power thread with interrupts
+                        // disabled and no scheduler queue lock or power-controller lock held.
+                        unsafe {
+                            this_scheduler
+                                .flush_power_level_down_hold(DownHoldPreemptTimerAction::Keep);
+                        }
+
                         // Updating the state and signaling the complete event is handled by
                         // `mp::unplug_current_cpu` when it calls `flush_and_halt`.
                         debug_assert_ne!(cpu_num, BOOT_CPU_ID);
@@ -850,6 +862,21 @@ impl IdlePowerThread {
             if should_suspend_or_idle {
                 debug_assert!(ints_disabled());
                 debug_assert!(!preempt_is_enabled());
+
+                // Flush any deferred OPP down-scale owned by this CPU, send any pending OPP update
+                // request, and reset any stale down-hold preemption timer before checking
+                // `preempts_pending()` and entering suspend. Running level-triggered here covers
+                // both the initial `Active -> Suspend` edge and any retry after
+                // `preempts_pending() != 0`, while staying before the check so nothing after the
+                // check can pend a preemption.
+                if state.current == State::Suspend {
+                    // SAFETY: Running on this CPU's idle/power thread with interrupts disabled and
+                    // no scheduler queue lock or power-controller lock held.
+                    unsafe {
+                        this_scheduler
+                            .flush_power_level_down_hold(DownHoldPreemptTimerAction::Reset);
+                    }
+                }
 
                 // A preempt could become pending between disabling preemption and disabling
                 // interrupts above. Handle the preemption instead of attempting to suspend or

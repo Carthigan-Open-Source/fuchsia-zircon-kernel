@@ -921,6 +921,19 @@ impl TimerQueue {
         unsafe { *self.preempt_timer_deadline.get() }
     }
 
+    /// Returns the current preemption timer deadline (for testing).
+    ///
+    /// # Safety
+    ///
+    /// The caller must be running on the CPU that owns `self` with interrupts disabled, or the
+    /// owning CPU must be offline.
+    #[cfg(ktest)]
+    #[inline]
+    pub unsafe fn preempt_timer_deadline_for_testing(&self) -> InstantMono {
+        // SAFETY: Preconditions are forwarded from the caller.
+        unsafe { self.preempt_timer_deadline() }
+    }
+
     /// # Safety
     ///
     /// Same as [`Self::preempt_timer_deadline`].

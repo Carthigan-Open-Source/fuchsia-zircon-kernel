@@ -891,6 +891,13 @@ pub struct BootOptions {
     #[option("kernel.power.boot-boost", default = true)]
     pub power_boot_boost: bool,
 
+    /// Minimum duration, in microseconds, that a power domain's clamped demand must remain
+    /// below the preceding OPP before RPPM scales the domain down. Upward OPP transitions and
+    /// explicit rate limit changes still take effect immediately. Set to 0 to disable down-scale
+    /// hysteresis. Values above 100000 (100 ms) are clamped to 100000.
+    #[option("kernel.power.opp-down-hysteresis-us", default = 500)]
+    pub power_opp_down_hysteresis_us: u64,
+
     /// Controls whether platform CPU power drivers register the energy model and enable
     /// runtime processor power management (RPPM) by the kernel scheduler.
     #[option("kernel.power.rppm")]

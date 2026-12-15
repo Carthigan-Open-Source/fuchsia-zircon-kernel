@@ -4,6 +4,7 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
+use super::power::DownscaleHysteresisMode;
 use super::profile::{QueueDisposition, SchedulerQueueState, SchedulerState};
 use super::run_queue::{DequeueResult, EvaluateResult, EvaluateStatus};
 use super::{
@@ -944,6 +945,9 @@ unsafe fn preempt_reset(now: zx_types::zx_instant_mono_t, deadline: zx_types::zx
 impl Scheduler {
     /// Updates bandwidth reservation cache and power level control during reschedule.
     ///
+    /// Returns the monotonic deadline to clamp this CPU's preemption timer to when a downward OPP
+    /// transition was deferred by hysteresis and this CPU owns the hold wakeup.
+    ///
     /// # Safety
     ///
     /// - `self` must be the current CPU's `Scheduler` with interrupts disabled and `queue_lock_`
@@ -951,7 +955,12 @@ impl Scheduler {
     ///   via lockdep-tracked `ksync::lock!`) (`TA_REQ(queue_lock_)`).
     /// - No other scheduler `queue_lock_` or power-controller lock may be held on the current CPU.
     /// - Caller invariants must tolerate `queue_lock_` being temporarily released and re-acquired.
-    unsafe fn reschedule_power_control(&self, now: SchedTime, next_is_idle: bool) {
+    unsafe fn reschedule_power_control(
+        &self,
+        now: SchedTime,
+        next_is_idle: bool,
+    ) -> Option<SchedTime> {
+        let mut down_hold_deadline = None;
         // SAFETY: `self`'s `queue_lock_` is held by the caller.
         if unsafe { self.power_level_control_is_enabled() } {
             // After the current thread has been potentially removed from this
@@ -1004,6 +1013,15 @@ impl Scheduler {
                 unsafe { self.trace_fair_demand() };
             }
 
+            // Bypass down-scale hysteresis when entering suspend or CPU offline so the domain can
+            // drop immediately without arming a preemption timer on a halting CPU.
+            // SAFETY: `self` is an initialized `Scheduler`.
+            let hysteresis_mode = if next_is_idle && unsafe { self.has_pending_power_work() } {
+                DownscaleHysteresisMode::Bypass
+            } else {
+                DownscaleHysteresisMode::Allow { now }
+            };
+
             // SAFETY: Caller guarantees `self`'s `queue_lock_` is held untracked with interrupts
             // disabled, no other `queue_lock_` or power-controller lock is held on the current CPU,
             // and caller invariants tolerate `queue_lock_` being temporarily released and
@@ -1013,7 +1031,7 @@ impl Scheduler {
                 // moves outside the bounds of the current power level. All of the
                 // processors in the same domain must be re-evaluated to determine whether
                 // an actual rate change should occur.
-                self.power_level_control_reevaluate_if_needed();
+                down_hold_deadline = self.power_level_control_reevaluate_if_needed(hysteresis_mode);
 
                 // Send a pending power level request before updating the processing rate.
                 //
@@ -1031,6 +1049,7 @@ impl Scheduler {
                 }
             }
         }
+        down_hold_deadline
     }
 
     /// Computes the next preemption time for `result.next_thread`.
@@ -1046,6 +1065,7 @@ impl Scheduler {
         result: &RustRescheduleResult,
         now: SchedTime,
         processing_rate_updated: bool,
+        down_hold_deadline: Option<SchedTime>,
     ) -> SchedTime {
         let next_thread = result.next_thread;
         // SAFETY: `next_thread` is valid.
@@ -1198,6 +1218,17 @@ impl Scheduler {
                 // unexpired reservation keeps the domain's processing rate up.
                 (*state).variable_reservation_cache.clamp_to_next_finish_time(clamped)
             };
+            // Ensure a deferred OPP down-scale re-evaluates on time even while this CPU is idle
+            // or running a long fair slice, unless entering suspend/offline. Intentionally not
+            // canceled via IPI if a peer later clears the hold before `deadline`: at worst that
+            // causes one harmless early wakeup that re-evaluates and returns to idle/running.
+            if let Some(deadline) = down_hold_deadline {
+                // SAFETY: `self` is an initialized `Scheduler`.
+                let pending_power_work = next_is_idle && unsafe { self.has_pending_power_work() };
+                if !pending_power_work {
+                    preemption_time_ns = core::cmp::min(preemption_time_ns, deadline);
+                }
+            }
         }
 
         debug_assert_ne!(preemption_time_ns, SchedTime::min());
@@ -1497,9 +1528,7 @@ impl Scheduler {
         // or power-controller lock is held on the current CPU (`num_spinlocks_held() == 0` on
         // entry), and `reschedule_common` tolerates `queue_lock_` being temporarily released and
         // re-acquired before updating the processing rate and CPU stats below.
-        unsafe {
-            self.reschedule_power_control(now, next_is_idle);
-        }
+        let down_hold_deadline = unsafe { self.reschedule_power_control(now, next_is_idle) };
 
         // Update the current processing rate only after any uses in the reschedule
         // path above to ensure the scale is applied consistently over the interval
@@ -1545,7 +1574,13 @@ impl Scheduler {
         // SAFETY: `queue_lock_` and `next_thread`'s lock are held, and the state
         // pointer and idle flag were latched from `next_thread` by the helper.
         let preemption_time_ns = unsafe {
-            self.calculate_preemption_time(current_thread, &result, now, processing_rate_updated)
+            self.calculate_preemption_time(
+                current_thread,
+                &result,
+                now,
+                processing_rate_updated,
+                down_hold_deadline,
+            )
         };
         // SAFETY: Interrupts are disabled on `current_cpu`.
         unsafe {

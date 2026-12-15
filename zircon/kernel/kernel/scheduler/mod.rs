@@ -215,7 +215,7 @@ pub use pi::{
     PiNode, PiNodeRef, join_node_to_pi_graph, split_node_from_pi_graph,
     thread_base_profile_changed, upstream_thread_base_profile_changed,
 };
-pub use power::{PowerLevelControlState, update_power_level};
+pub use power::{DownHoldPreemptTimerAction, PowerLevelControlState, update_power_level};
 pub use profile::{
     AffinityType, BaseProfile, EffectiveProfile, InheritedProfileValues, QueueDisposition,
     SchedDeadlineParams, SchedDiscipline, SchedulerQueueState, SchedulerState,
@@ -599,6 +599,42 @@ pub fn deadline_wake_affinity_enabled() -> bool {
 pub fn variable_demand_reservation_enabled() -> bool {
     boot_options::BootOptions::get().scheduler_variable_demand_reservation
 }
+
+/// Maximum allowed value for `kernel.power.opp-down-hysteresis-us` (100 ms).
+/// Larger values are clamped and logged once at boot so misconfigurations (for example,
+/// entering nanoseconds instead of microseconds) are visible instead of holding OPPs high.
+pub(crate) const MAX_OPP_DOWN_HYSTERESIS_US: u64 = 100_000;
+
+/// Clamps a configured `kernel.power.opp-down-hysteresis-us` value to
+/// [`MAX_OPP_DOWN_HYSTERESIS_US`] and converts it to a [`SchedDuration`].
+#[inline]
+pub(super) fn clamp_opp_down_hysteresis_us(us: u64) -> SchedDuration {
+    SchedDuration::from_raw((us.min(MAX_OPP_DOWN_HYSTERESIS_US) * 1_000) as i64)
+}
+
+/// Returns the minimum duration that a power domain's clamped demand must remain below the
+/// preceding OPP before RPPM scales the domain down, clamped to [`MAX_OPP_DOWN_HYSTERESIS_US`].
+#[inline]
+pub fn opp_down_hysteresis_ns() -> SchedDuration {
+    clamp_opp_down_hysteresis_us(boot_options::BootOptions::get().power_opp_down_hysteresis_us)
+}
+
+fn log_clamped_opp_down_hysteresis(_level: init::LkInitLevel) {
+    let configured_us = boot_options::BootOptions::get().power_opp_down_hysteresis_us;
+    if configured_us > MAX_OPP_DOWN_HYSTERESIS_US {
+        debug::dprintf!(
+            ALWAYS,
+            "scheduler: clamping kernel.power.opp-down-hysteresis-us from {} us to {} us\n",
+            configured_us,
+            MAX_OPP_DOWN_HYSTERESIS_US,
+        );
+    }
+}
+init::lk_init_hook!(
+    scheduler_opp_down_hysteresis_check,
+    log_clamped_opp_down_hysteresis,
+    init::LK_INIT_LEVEL_THREADING
+);
 
 /// Returns true if priority inheritance keeps its target eligible: a deadline target keeps at
 /// least its own remaining time slice when a deadline upstream joins it, and a fair target that

@@ -4,10 +4,12 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
+use super::bandwidth_reservation::BandwidthReservationCache;
 use super::{
     LOCAL_KTRACE_LEVEL, QueueLockGuard, QueueLockIrqSaveGuard, SchedDuration, SchedProcessingRate,
-    SchedTime, SchedUtilization, Scheduler, SchedulerQueueLockClass, cpu_stats_get, sched_s,
-    scheduler_get, thread_name,
+    SchedTime, SchedUtilization, Scheduler, SchedulerQueueLockClass, cpu_stats_get,
+    opp_down_hysteresis_ns, peek_active_mask, sample_mono_time, sched_s, scheduler_get,
+    thread_name,
 };
 use crate::kernel::idle_power_thread::State as IdlePowerThreadState;
 use crate::kernel::mp;
@@ -19,12 +21,38 @@ use crate::kernel::types::{
 };
 use crate::ktrace;
 use crate::power_management::{
-    ControlInterface, PowerDomainSet, PowerLevelUpdateRequest, PowerState,
+    ControlInterface, DownscaleHysteresis, PowerDomainSet, PowerLevelUpdateRequest, PowerState,
 };
 use ffl::{FastFixed, Fixed};
 use zx_status::Status;
 #[cfg(ktest)]
 use {crate::power_management::PowerDomain, fbl::RefPtr};
+
+/// Controls whether [`Scheduler::power_level_control_reevaluate_if_needed`] applies
+/// down-scale OPP hysteresis or flushes downward transitions immediately.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum DownscaleHysteresisMode {
+    /// Defer downward transitions according to `kernel.power.opp-down-hysteresis-us`
+    /// relative to `now`.
+    Allow {
+        /// Monotonic timestamp used to evaluate or arm the domain's down-scale hold.
+        now: SchedTime,
+    },
+    /// Bypass hysteresis and emit downward transitions immediately.
+    Bypass,
+}
+
+/// Controls whether [`Scheduler::flush_power_level_down_hold`] resets an armed preemption timer
+/// to the next reservation deadline (or `ZX_TIME_INFINITE`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DownHoldPreemptTimerAction {
+    /// Leave the preemption timer unchanged (for example, when CPU unplug will stop the platform
+    /// timer).
+    Keep,
+    /// Reset an armed preemption timer to the next reservation deadline or `ZX_TIME_INFINITE`
+    /// (for example, before pausing the monotonic clock for suspend).
+    Reset,
+}
 
 /// Updates the current power level with the value reported by the power level controller for the
 /// power domain identified by `domain_id`.
@@ -529,6 +557,9 @@ impl Scheduler {
         // SAFETY: `queue_lock_` is held by the caller, guarding `power_level_control`
         // and `power_state`.
         unsafe {
+            if let Some(domain) = (*tail).power_state.domain().as_ref() {
+                domain.clear_down_hold();
+            }
             let had_pending_request = (*state).power_level_control.has_pending_update_request;
             if let Some(request) = (*tail).power_state.request_transition(cpu, power_level) {
                 (*state).power_level_control.pending_update_request = request;
@@ -588,10 +619,19 @@ impl Scheduler {
     /// domain and pends a power level request if the processing rate should be
     /// adjusted.
     ///
+    /// When `down_hysteresis` is `Some((now, duration))` with `duration > 0`,
+    /// downward transitions are deferred until demand stays at or below the
+    /// preceding OPP for at least `duration`. Returns the monotonic deadline to
+    /// clamp this CPU's preemption timer to when this CPU owns the deferred
+    /// down-scale wakeup.
+    ///
     /// # Safety
     ///
     /// The caller must hold this scheduler's `queue_lock_`.
-    unsafe fn reevaluate_current_power_level(&self) {
+    unsafe fn reevaluate_current_power_level(
+        &self,
+        down_hysteresis: Option<(SchedTime, SchedDuration)>,
+    ) -> Option<SchedTime> {
         let mut max_clamped_demand = SchedUtilization::from_raw(0);
         // SAFETY: `self` is valid and `queue_lock_` is held by the caller.
         let mut domain_cpus = if unsafe { self.power_level_control_is_enabled() } {
@@ -621,16 +661,55 @@ impl Scheduler {
             "processing_rate" => target_rate,
         );
 
-        // SAFETY: `queue_lock_` is held by the caller.
-        if (unsafe { self.has_preceding_target_power_level() }
-            && max_clamped_demand <= preceding_rate)
-            || max_clamped_demand > target_rate
-        {
+        if max_clamped_demand > target_rate {
             // SAFETY: `queue_lock_` is held by the caller.
             unsafe {
                 self.pend_power_level_request_for_rate(max_clamped_demand);
             }
+            return None;
         }
+
+        // SAFETY: `queue_lock_` is held by the caller.
+        if unsafe { self.has_preceding_target_power_level() }
+            && max_clamped_demand <= preceding_rate
+        {
+            if let Some((now, down_hysteresis_ns)) = down_hysteresis
+                && down_hysteresis_ns.raw_value() > 0
+            {
+                // SAFETY: `queue_lock_` is held by the caller, guarding `power_state`.
+                if let Some(domain) = unsafe { (*self.tail_ptr()).power_state.domain() }.as_ref() {
+                    match domain.check_or_arm_down_hold(
+                        now.raw_value(),
+                        down_hysteresis_ns.raw_value(),
+                        self.this_cpu(),
+                        u64::from(peek_active_mask()),
+                    ) {
+                        DownscaleHysteresis::Proceed => {}
+                        DownscaleHysteresis::Defer { deadline_ns, arm_timer } => {
+                            return if arm_timer {
+                                Some(SchedTime::from_raw(deadline_ns))
+                            } else {
+                                None
+                            };
+                        }
+                        DownscaleHysteresis::Skip => return None,
+                    }
+                }
+            }
+            // SAFETY: `queue_lock_` is held by the caller.
+            unsafe {
+                self.pend_power_level_request_for_rate(max_clamped_demand);
+            }
+            return None;
+        }
+
+        // Domain demand remains within the current target OPP's band (e.g. a sibling CPU keeps
+        // demand above `preceding_rate`), so cancel any pending down-scale hold.
+        // SAFETY: `queue_lock_` is held by the caller, guarding `power_state`.
+        if let Some(domain) = unsafe { (*self.tail_ptr()).power_state.domain() }.as_ref() {
+            domain.clear_down_hold();
+        }
+        None
     }
 
     /// Sends a pending power level request immediately using the registered
@@ -755,7 +834,8 @@ impl Scheduler {
     }
 
     /// Increases the processing rate when the required utilization increases
-    /// beyond the current rate, accounting for current limits.
+    /// beyond the current rate, accounting for current limits, and cancels any
+    /// active domain down-scale hold if local demand is within the current OPP.
     ///
     /// # Safety
     ///
@@ -765,12 +845,22 @@ impl Scheduler {
         if unsafe {
             self.power_level_control_is_enabled()
                 && (*self.tail_ptr()).power_state.scheduler_control_enabled()
-                && self.processing_rate_should_increase()
         } {
             // SAFETY: `queue_lock_` is held by the caller.
-            unsafe {
-                let demand = self.clamped_total_demand();
-                self.pend_power_level_request_for_rate(demand);
+            let demand = unsafe { self.clamped_total_demand() };
+            // SAFETY: `queue_lock_` is held by the caller.
+            if demand > unsafe { self.target_processing_rate() } {
+                // SAFETY: `queue_lock_` is held by the caller.
+                unsafe { self.pend_power_level_request_for_rate(demand) };
+            } else if !unsafe {
+                // SAFETY: `queue_lock_` is held by the caller.
+                self.has_preceding_target_power_level()
+                    && demand <= self.preceding_target_processing_rate()
+            } {
+                // SAFETY: `queue_lock_` is held by the caller, guarding `tail_ptr().power_state`.
+                if let Some(domain) = unsafe { (*self.tail_ptr()).power_state.domain() }.as_ref() {
+                    domain.clear_down_hold();
+                }
             }
         }
     }
@@ -780,21 +870,147 @@ impl Scheduler {
     /// processors in the same domain must be re-evaluated to determine whether
     /// an actual rate change should occur.
     ///
+    /// When `hysteresis_mode` is [`DownscaleHysteresisMode::Allow`], downward transitions respect
+    /// `kernel.power.opp-down-hysteresis-us`, returning the monotonic deadline to clamp this CPU's
+    /// preemption timer to if this CPU owns the deferred wakeup.
+    ///
     /// # Safety
     ///
     /// The caller must hold this scheduler's `queue_lock_`.
-    pub(super) unsafe fn power_level_control_reevaluate_if_needed(&self) {
-        // SAFETY: `queue_lock_` is held by the caller.
+    pub(super) unsafe fn power_level_control_reevaluate_if_needed(
+        &self,
+        hysteresis_mode: DownscaleHysteresisMode,
+    ) -> Option<SchedTime> {
+        // SAFETY: `queue_lock_` is held by the caller, guarding `tail_ptr().power_state` and
+        // `state.power_level_control`.
         if unsafe {
-            (*self.tail_ptr()).power_state.scheduler_control_enabled()
-                && !(*self.state.get()).power_level_control.has_pending_update_request
-                && self.processing_rate_should_change()
+            !(*self.tail_ptr()).power_state.scheduler_control_enabled()
+                || (*self.state.get()).power_level_control.has_pending_update_request
         } {
-            // SAFETY: `queue_lock_` is held by the caller.
-            unsafe {
-                self.reevaluate_current_power_level();
-            }
+            return None;
         }
+        // SAFETY: `queue_lock_` is held by the caller.
+        if unsafe { self.processing_rate_should_change() } {
+            let down_hysteresis = match hysteresis_mode {
+                DownscaleHysteresisMode::Allow { now } => Some((now, opp_down_hysteresis_ns())),
+                DownscaleHysteresisMode::Bypass => None,
+            };
+            // SAFETY: `queue_lock_` is held by the caller.
+            unsafe { self.reevaluate_current_power_level(down_hysteresis) }
+        } else {
+            // Local demand is within the current target OPP's band (or at the minimum OPP),
+            // so cancel any pending domain down-scale hold.
+            // SAFETY: `queue_lock_` is held by the caller, guarding `tail_ptr().power_state`.
+            if let Some(domain) = unsafe { (*self.tail_ptr()).power_state.domain() }.as_ref() {
+                domain.clear_down_hold();
+            }
+            None
+        }
+    }
+
+    /// Flushes any active power-domain down-scale hysteresis hold owned by this CPU, sends any
+    /// pending power level request on this CPU, and according to `preempt_timer_action`, resets
+    /// an armed preemption timer to the next reservation deadline (or `ZX_TIME_INFINITE`).
+    ///
+    /// Called by `IdlePowerThread` when transitioning directly into `Offline` or `Suspend`
+    /// without passing through `reschedule_common`, ensuring the domain drops promptly without
+    /// leaving a down-hold owned by an offline CPU, stranding an externally pended OPP update,
+    /// or carrying a stale down-hold preemption timer into suspend.
+    ///
+    /// # Safety
+    ///
+    /// - `self` must be the current CPU's initialized `Scheduler` with interrupts disabled.
+    /// - No scheduler `queue_lock_` or power-controller lock may be held on the current CPU.
+    /// - When `preempt_timer_action` is [`DownHoldPreemptTimerAction::Reset`], `self`'s active
+    ///   thread must be the idle/power thread (so no runnable thread's time-slice preemption
+    ///   deadline is discarded).
+    pub unsafe fn flush_power_level_down_hold(
+        &self,
+        preempt_timer_action: DownHoldPreemptTimerAction,
+    ) {
+        debug_assert!(crate::arch_rs::ints_disabled());
+        let cpu = self.this_cpu();
+        debug_assert_eq!(cpu, crate::arch_rs::curr_cpu_num());
+        let cpus_to_reschedule_mask = {
+            // SAFETY: `cpu` is the current CPU, which has an initialized `Scheduler`.
+            let sched_ptr = unsafe { scheduler_get(cpu) };
+            // SAFETY: Caller guarantees interrupts are disabled, `sched_ptr` is the current CPU's
+            // initialized `Scheduler`, and no `queue_lock_` or power-controller lock is held on
+            // the current CPU.
+            let _guard = unsafe { QueueLockGuard::acquire(sched_ptr) };
+
+            // SAFETY: `_guard` holds `self.queue_lock_`.
+            if !unsafe { self.power_level_control_is_enabled() } {
+                return;
+            }
+
+            // SAFETY: `_guard` holds `self.queue_lock_`, guarding `tail_ptr().power_state`.
+            let is_owner = unsafe { (*self.tail_ptr()).power_state.domain() }
+                .as_ref()
+                .is_some_and(|domain| domain.is_down_hold_owner(cpu));
+            if is_owner {
+                // SAFETY: `_guard` holds `self.queue_lock_`.
+                let _ = unsafe {
+                    self.power_level_control_reevaluate_if_needed(DownscaleHysteresisMode::Bypass)
+                };
+                // SAFETY: `_guard` holds `self.queue_lock_`, guarding `tail_ptr().power_state`.
+                if let Some(domain) = unsafe { (*self.tail_ptr()).power_state.domain() }.as_ref() {
+                    domain.clear_down_hold();
+                }
+            }
+
+            // Send any pending power level request unconditionally so requests pended by another
+            // CPU (for example, `Scheduler::update_processing_limits`) before this CPU entered
+            // `Offline` or `Suspend` are not stranded when `is_owner` is false.
+            // SAFETY: `_guard` holds `self.queue_lock_` untracked with interrupts disabled, caller
+            // guarantees no other `queue_lock_` or power-controller lock is held on this CPU, and
+            // this method holds no invariants across the temporary unlock/re-lock performed by
+            // `send_pending_power_level_request`.
+            let mask = unsafe { self.send_pending_power_level_request() };
+
+            if preempt_timer_action == DownHoldPreemptTimerAction::Reset {
+                let timer_queue = &PerCpu::get_current().timer_queue;
+                // SAFETY: Running on the owning CPU with interrupts disabled per the caller's
+                // contract.
+                if unsafe { timer_queue.preempt_armed() } {
+                    let now = sample_mono_time();
+                    let state = self.state.get();
+                    // SAFETY: `_guard` holds `self.queue_lock_`, serializing access to
+                    // `bandwidth_reservation_cache` and `variable_reservation_cache`.
+                    let next_deadline = unsafe {
+                        Self::next_reservation_preempt_deadline(
+                            &(*state).bandwidth_reservation_cache,
+                            &(*state).variable_reservation_cache,
+                            now,
+                        )
+                    };
+                    let deadline =
+                        crate::platform_rs::timer::InstantMono(next_deadline.raw_value());
+                    // SAFETY: Running on the owning CPU with interrupts disabled, and caller
+                    // guarantees `self`'s active thread is the idle/power thread when resetting
+                    // the preemption timer.
+                    unsafe { timer_queue.preempt_reset(deadline) };
+                }
+            }
+            mask
+        };
+        let other_cpus = cpus_to_reschedule_mask & !cpu_num_to_mask(cpu);
+        if other_cpus != 0 {
+            mp::reschedule(other_cpus, 0);
+        }
+    }
+
+    /// Computes the next reservation-cache preemption deadline from `bw_cache` and `var_cache`,
+    /// clamping any already-expired entry up to `now` so `preempt_reset` is never programmed into
+    /// the past. Returns `SchedTime::max()` (`ZX_TIME_INFINITE`) when both caches are empty.
+    #[inline]
+    pub(super) fn next_reservation_preempt_deadline<const B: usize, const V: usize>(
+        bw_cache: &BandwidthReservationCache<B>,
+        var_cache: &BandwidthReservationCache<V>,
+        now: SchedTime,
+    ) -> SchedTime {
+        let clamped = bw_cache.clamp_to_next_finish_time(SchedTime::max());
+        var_cache.clamp_to_next_finish_time(clamped).max(now)
     }
 
     /// Updates the scheduler's power level control state after the power domain set
@@ -1100,6 +1316,34 @@ impl Scheduler {
         unsafe { (*self.state.get()).power_level_control.idle_power_nw }
     }
 
+    /// Runs [`Self::reevaluate_current_power_level`] with an explicit timestamp and hysteresis
+    /// duration for testing, returning any deferred down-hold deadline and consuming any newly
+    /// pended power level update request.
+    #[cfg(ktest)]
+    pub fn reevaluate_current_power_level_for_testing(
+        &self,
+        now_ns: i64,
+        down_hysteresis_ns: i64,
+    ) -> (Option<i64>, Option<PowerLevelUpdateRequest>) {
+        ksync::lock!(let _guard = self.queue_lock().lock_with(ksync::source_tag!()));
+        // SAFETY: `_guard` holds `self.queue_lock_`, which protects `power_state` and
+        // `power_level_control`.
+        unsafe {
+            let deadline = self.reevaluate_current_power_level(Some((
+                SchedTime::from_raw(now_ns),
+                SchedDuration::from_raw(down_hysteresis_ns),
+            )));
+            let plc = &mut (*self.state.get()).power_level_control;
+            let pending = if plc.has_pending_update_request {
+                plc.has_pending_update_request = false;
+                Some(plc.pending_update_request)
+            } else {
+                None
+            };
+            (deadline.map(|d| d.raw_value()), pending)
+        }
+    }
+
     /// Returns the current power domain set for this scheduler instance.
     pub fn get_power_domain_set_for_testing(&self) -> PowerDomainSet {
         ksync::lock!(let guard = self.queue_lock().lock_with(ksync::source_tag!()));
@@ -1286,7 +1530,9 @@ impl Scheduler {
                 let sched_ptr = scheduler_get(cpu);
                 let _guard = QueueLockGuard::acquire(sched_ptr);
                 let scheduler = &*sched_ptr;
-                scheduler.reevaluate_current_power_level();
+                // Explicit rate-limit updates (e.g. thermal caps or boost release) bypass
+                // down-scale hysteresis so limits take effect immediately.
+                scheduler.reevaluate_current_power_level(None);
             }
         }
 
