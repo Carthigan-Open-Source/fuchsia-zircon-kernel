@@ -234,6 +234,26 @@ TEST(StringBufferTest, Set) {
   EXPECT_EQ(5, str.length());
 }
 
+TEST(StringBufferTest, SetFullCapacity) {
+  fbl::StringBuffer<4u> str;
+
+  str.Set("abcd");
+
+  EXPECT_STREQ("abcd", str.data());
+  EXPECT_EQ(4u, str.length());
+  EXPECT_EQ('\0', str[4u]);
+}
+
+TEST(StringBufferTest, SetEmptyZeroCapacity) {
+  fbl::StringBuffer<0u> str;
+
+  str.Set("");
+
+  EXPECT_STREQ("", str.data());
+  EXPECT_EQ(0u, str.length());
+  EXPECT_TRUE(str.empty());
+}
+
 TEST(StringBufferTest, Resize) {
   fbl::StringBuffer<16u> str;
 
@@ -276,6 +296,16 @@ TEST(StringBufferTest, RemovePrefix) {
   EXPECT_STREQ("", str.data());
   EXPECT_EQ(0u, str.length());
 }
+
+#if defined(__Fuchsia__) && ZX_DEBUG_ASSERT_IMPLEMENTED
+TEST(StringBufferTest, RemovePrefixExceedsLength) {
+  ASSERT_DEATH([]() {
+    fbl::StringBuffer<16u> str;
+    str.Set("abc");
+    str.RemovePrefix(4);
+  });
+}
+#endif
 
 TEST(StringBufferTest, ToString) {
   fbl::StringBuffer<16u> buf;

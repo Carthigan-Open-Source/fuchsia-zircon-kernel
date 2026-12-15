@@ -79,7 +79,7 @@ class __OWNER(char) StringBuffer final {
   // Clears existing data from the buffer and sets the buffer to the new value, plus a null
   // terminator.
   void Set(std::string_view data) {
-    ZX_DEBUG_ASSERT(data.size() < N);
+    ZX_DEBUG_ASSERT(data.size() <= N);
     length_ = data.length();
     memcpy(data_, data.data(), data.length());
     data_[length_] = '\0';
@@ -100,7 +100,7 @@ class __OWNER(char) StringBuffer final {
 
   // Remove the first |count| characters from the string buffer.
   void RemovePrefix(size_t count) {
-    ZX_DEBUG_ASSERT(count <= N);
+    ZX_DEBUG_ASSERT(count <= length_);
     length_ -= count;
     memmove(data_, data_ + count, length_);
     data_[length_] = '\0';
