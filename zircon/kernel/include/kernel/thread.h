@@ -31,7 +31,6 @@
 #include <kernel/wait.h>
 #include <ktl/array.h>
 #include <ktl/atomic.h>
-#include <ktl/string_view.h>
 #include <lockdep/thread_lock_state.h>
 #include <vm/kstack.h>
 
@@ -47,18 +46,6 @@ static inline Thread* arch_get_current_thread();
 // TODO(https://fxbug.dev/528405969): Remove cfi_unchecked_callee once cross-language
 // CFI between Clang C++ and rustc is supported in the kernel.
 typedef int (*thread_start_routine)(void* arg) [[clang::cfi_unchecked_callee]];
-
-// Thread trampolines are always called with:
-//
-// 1) The thread's lock held
-// 2) interrupts disabled.
-//
-// Implementers of trampolines must always remember to unconditionally release
-// the current thread's lock, and *then* enable interrupts, before jumping to
-// the thread's entry point.
-//
-// Sadly, there does not seem to be a good way to statically annotate this.
-typedef void (*thread_trampoline_routine)() __NO_RETURN;
 
 // LINT.IfChange(thread_flags_and_signals)
 // clang-format off
@@ -81,10 +68,6 @@ typedef void (*thread_trampoline_routine)() __NO_RETURN;
 //   //zircon/kernel/kernel/thread/mod.rs:thread_flags_and_signals,
 //   //zircon/kernel/kernel/thread_ffi.cc:thread_flags_and_signals,
 // )
-
-// thread priority
-#define NUM_PRIORITIES (32)
-#define DEFAULT_PRIORITY (NUM_PRIORITIES / 2)
 
 class PreemptionState;
 
@@ -379,17 +362,7 @@ void rust_thread_set_vcpu(const Thread* thread, bool value);
 zx_status_t rust_thread_check_kill_or_suspend_signal(const Thread* thread);
 
 // Rust implementations of Thread and Thread::Current methods. The C++ methods of the same name
-// below are thin forwarders to these. rust_thread_create_etc returns null on failure, and
-// rust_thread_join stores the return code through |out_retcode| (if non-null) on success.
-Thread* rust_thread_create_etc(Thread* t, const char* name, size_t name_len,
-                               thread_start_routine entry, void* arg,
-                               const SchedulerState::BaseProfile& profile,
-                               thread_trampoline_routine alt_trampoline);
-void rust_thread_resume(Thread* thread);
-zx_status_t rust_thread_join(Thread* thread, int* out_retcode, zx_instant_mono_t deadline);
-void rust_thread_forget(Thread* thread);
-cpu_mask_t rust_thread_set_cpu_affinity(Thread* thread, cpu_mask_t affinity);
-cpu_mask_t rust_thread_get_cpu_affinity(const Thread* thread);
+// below are thin forwarders to these.
 cpu_num_t rust_thread_last_cpu(const Thread* thread);
 cpu_num_t rust_thread_last_cpu_locked(const Thread* thread);
 zx_status_t rust_thread_current_soft_fault_in_range(vaddr_t va, uint flags, size_t len);
@@ -409,24 +382,6 @@ struct Thread : public ChainLockable {
   Thread() = delete;
   ~Thread() = delete;
 
-  // Creates a thread with |name| that will execute |entry| at |priority|. |arg|
-  // will be passed to |entry| when executed, the return value of |entry| will be
-  // passed to Exit().
-  // This call allocates a thread and places it in the global thread list. This
-  // memory will be freed by either Join() or Detach(), one of these
-  // MUST be called.
-  // The thread will not be scheduled until Resume() is called.
-  static Thread* Create(ktl::string_view name, thread_start_routine entry, void* arg, int priority)
-      TA_EXCL(chainlock_transaction_token) {
-    return CreateEtc(nullptr, name, entry, arg, SchedulerState::BaseProfile{priority}, nullptr);
-  }
-  static Thread* CreateEtc(Thread* t, ktl::string_view name, thread_start_routine entry, void* arg,
-                           const SchedulerState::BaseProfile& profile,
-                           thread_trampoline_routine alt_trampoline)
-      TA_EXCL(chainlock_transaction_token) {
-    return rust_thread_create_etc(t, name.data(), name.size(), entry, arg, profile, alt_trampoline);
-  }
-
   static lockdep::Lock<SpinLock>& get_list_lock() { return *rust_thread_get_list_lock(); }
 
   // Returns the koid of the associated ProcessDispatcher for user threads or
@@ -437,33 +392,12 @@ struct Thread : public ChainLockable {
   // independent koid for kernel threads.
   zx_koid_t tid() const { return tid_.load(ktl::memory_order_relaxed); }
 
-  // Called to mark a thread as schedulable.
-  void Resume() TA_EXCL(chainlock_transaction_token) { rust_thread_resume(this); }
-  void Forget() TA_EXCL(chainlock_transaction_token) { rust_thread_forget(this); }
-  // Waits |deadline| time for a thread to complete execution then releases its memory.
-  zx_status_t Join(int* retcode, zx_instant_mono_t deadline) TA_EXCL(chainlock_transaction_token) {
-    return rust_thread_join(this, retcode, deadline);
-  }
-
   // Checks whether the kill or suspend signal has been raised. If kill has been
   // raised, then `ZX_ERR_INTERNAL_INTR_KILLED` will be returned. If suspend has
   // been raised, then `ZX_ERR_INTERNAL_INTR_RETRY` will be returned. Otherwise,
   // `ZX_OK` will be returned.
   zx_status_t CheckKillOrSuspendSignal() const {
     return rust_thread_check_kill_or_suspend_signal(this);
-  }
-
-  // Get/set the hard CPU affinity mask of valid CPUs that the thread may run on. If a new mask is
-  // set, the thread will be migrated to satisfy the new constraint, and the scheduler will panic if
-  // it can't satisfy this affinity.
-  //
-  // Setting the affinity mask returns the previous value to make pinning and restoring operations
-  // simpler and more efficient.
-  cpu_mask_t SetCpuAffinity(cpu_mask_t affinity) TA_EXCL(get_lock()) {
-    return rust_thread_set_cpu_affinity(this, affinity);
-  }
-  cpu_mask_t GetCpuAffinity() const TA_EXCL(get_lock()) {
-    return rust_thread_get_cpu_affinity(this);
   }
 
   using MigrateStage = ThreadMigrateStage;

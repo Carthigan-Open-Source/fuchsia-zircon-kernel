@@ -16,6 +16,7 @@ mod fibo;
 mod heap_tests;
 mod interrupt_disable_tests;
 mod kstack_tests;
+mod lock_dep_tests;
 mod mem_tests;
 mod mmu_tests;
 mod mp_hotplug_tests;

@@ -637,10 +637,7 @@ pub unsafe fn create(
     unsafe { create_with_priority(name, entry, arg, DEFAULT_PRIORITY) }
 }
 
-/// Kernel thread priority levels matching Zircon C++ definitions in `<kernel/thread.h>`.
-pub const LOW_PRIORITY: i32 = 8;
-pub const DEFAULT_PRIORITY: i32 = 16;
-pub const HIGH_PRIORITY: i32 = 24;
+pub use crate::kernel::scheduler_state::{DEFAULT_PRIORITY, HIGH_PRIORITY, LOW_PRIORITY};
 
 /// Creates a thread with `name` that will execute `entry` at `priority`. `arg` will be passed to
 /// `entry` when executed, and the return value of `entry` will be passed to `Exit()`

@@ -25,8 +25,7 @@ use thread_layout_bindings as layout;
 use zr::{Opaque, static_assert};
 use zx_status::Status;
 use zx_types::{
-    ZX_KOID_INVALID, ZX_MAX_NAME_LEN, ZX_OBJ_TYPE_THREAD, zx_instant_mono_t, zx_koid_t, zx_rseq_t,
-    zx_status_t,
+    ZX_KOID_INVALID, ZX_MAX_NAME_LEN, ZX_OBJ_TYPE_THREAD, zx_koid_t, zx_rseq_t, zx_status_t,
 };
 
 use crate::kconcurrent::ChainLock;
@@ -3699,125 +3698,6 @@ pub extern "C" fn rust_thread_set_vcpu(thread: &Thread, value: bool) {
 #[unsafe(no_mangle)]
 pub extern "C" fn rust_thread_check_kill_or_suspend_signal(thread: &Thread) -> zx_status_t {
     Status::result_into_raw(thread.check_kill_or_suspend_signal())
-}
-
-/// Forwards C++ `Thread::CreateEtc`, returning null on failure.
-///
-/// # Safety
-///
-/// - When `name_len > 0`, `name` must be valid for reads of `name_len` initialized bytes that are
-///   not mutated during the call; when `name_len == 0`, `name` is not dereferenced and may be
-///   null.
-/// - `profile` must be a valid `SchedulerState::BaseProfile`.
-/// - `t`, `entry`, `arg`, and `alt_trampoline`, and the calling context, must satisfy the
-///   [`create_etc`] preconditions.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_thread_create_etc(
-    t: *mut Thread,
-    name: *const c_char,
-    name_len: usize,
-    entry: Option<unsafe extern "C" fn(*mut c_void) -> i32>,
-    arg: *mut c_void,
-    profile: &SchedulerStateBaseProfile,
-    alt_trampoline: Option<unsafe extern "C" fn() -> !>,
-) -> *mut Thread {
-    // SAFETY: The caller guarantees `name` is valid for `name_len` unmutated bytes when
-    // `name_len > 0`, and `zr::slice_from_raw_parts` handles `name_len == 0` without
-    // dereferencing `name`.
-    let name = unsafe { zr::slice_from_raw_parts(name.cast::<u8>(), name_len) };
-    // SAFETY: Forwarded from the C++ caller.
-    unsafe { create_etc(t, name, entry, arg, profile, alt_trampoline) }
-        .map_or(core::ptr::null_mut(), ThreadPtr::as_raw)
-}
-
-/// Wraps the `this` pointer that a C++ `Thread` method passes to its `rust_thread_*` forwarder.
-///
-/// The forwarders take a raw pointer rather than `&Thread` because the callee may free the
-/// `Thread` before returning (e.g. `join` or `forget` of an exited thread, or a
-/// detached thread exiting once resumed), so no reference to it may be live across the call. The
-/// pointer is not dereferenced here; the forwarder's own safety contract covers its use.
-///
-/// # Safety
-///
-/// `thread` must be non-null (as the C++ `this` pointer always is).
-#[inline(always)]
-unsafe fn thread_ptr_from_ffi(thread: *mut Thread) -> ThreadPtr {
-    debug_assert!(!thread.is_null());
-    // SAFETY: The caller guarantees `thread` is non-null.
-    ThreadPtr(unsafe { NonNull::new_unchecked(thread) })
-}
-
-/// Forwards C++ `Thread::Resume`.
-///
-/// # Safety
-///
-/// Callers must uphold the [`ThreadPtr::resume`] preconditions.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_thread_resume(thread: *mut Thread) {
-    // SAFETY: C++ passes `this`, which is never null.
-    let thread = unsafe { thread_ptr_from_ffi(thread) };
-    // SAFETY: Forwarded from the C++ caller.
-    unsafe { thread.resume() };
-}
-
-/// Forwards C++ `Thread::Join`, storing the return code through `out_retcode` (if non-null) on
-/// success.
-///
-/// # Safety
-///
-/// - Callers must uphold the [`ThreadPtr::join`] preconditions.
-/// - `out_retcode` must be null, or aligned, valid for writes, and not accessed through any other
-///   path for the duration of the call.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_thread_join(
-    thread: *mut Thread,
-    out_retcode: Option<&mut i32>,
-    deadline: zx_instant_mono_t,
-) -> zx_status_t {
-    // SAFETY: C++ passes `this`, which is never null.
-    let thread = unsafe { thread_ptr_from_ffi(thread) };
-    // SAFETY: Forwarded from the C++ caller.
-    let result = unsafe { thread.join(InstantMono(deadline)) };
-    Status::result_into_raw(result.map(|retcode| {
-        if let Some(out_retcode) = out_retcode {
-            *out_retcode = retcode;
-        }
-    }))
-}
-
-/// Forwards C++ `Thread::Forget`.
-///
-/// # Safety
-///
-/// Callers must uphold the [`ThreadPtr::forget`] preconditions.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_thread_forget(thread: *mut Thread) {
-    // SAFETY: C++ passes `this`, which is never null.
-    let thread = unsafe { thread_ptr_from_ffi(thread) };
-    // SAFETY: Forwarded from the C++ caller.
-    unsafe { thread.forget() };
-}
-
-/// Forwards C++ `Thread::SetCpuAffinity`.
-///
-/// # Safety
-///
-/// Callers must uphold the [`ThreadPtr::set_cpu_affinity`] preconditions.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_thread_set_cpu_affinity(
-    thread: *mut Thread,
-    affinity: cpu_mask_t,
-) -> cpu_mask_t {
-    // SAFETY: C++ passes `this`, which is never null.
-    let thread = unsafe { thread_ptr_from_ffi(thread) };
-    // SAFETY: Forwarded from the C++ caller.
-    unsafe { thread.set_cpu_affinity(affinity) }
-}
-
-/// Forwards C++ `Thread::GetCpuAffinity`.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_thread_get_cpu_affinity(thread: &Thread) -> cpu_mask_t {
-    thread.get_cpu_affinity()
 }
 
 /// Forwards C++ `Thread::LastCpu`.
