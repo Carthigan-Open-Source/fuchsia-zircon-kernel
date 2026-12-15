@@ -28,13 +28,26 @@ constexpr size_t kIommuEnumTagSize = 8;
 constexpr size_t kIommuEnumTagSize = 0;
 #endif
 
-// Layout and encoding of the DispatcherKind that every Dispatcher stores.
+// Layout of Dispatcher and encoding of the DispatcherKind that every Dispatcher stores.
+//
+// Both C++ and Rust access Dispatcher fields directly while C++ still owns construction,
+// destruction, refcounting, and DeferredDeleter, so each offset is asserted on both sides.
 //
 // The kind names the concrete class of the Dispatcher. It is the low byte of a 4-byte canary at
 // kDispatcherKindCanaryOffset whose upper three bytes hold kDispatcherKindCanaryMagic, so the
 // canary still catches corrupt or destroyed Dispatchers, and Rust reads the kind from there to
 // dispatch on the concrete class.
+constexpr size_t kDispatcherSize = 48;
+constexpr size_t kDispatcherAlign = 8;
+constexpr size_t kDispatcherRefCountOffset = 8;
 constexpr size_t kDispatcherKindCanaryOffset = 12;
+constexpr size_t kDispatcherKoidOffset = 16;
+constexpr size_t kDispatcherHandleCountOffset = 24;
+constexpr size_t kDispatcherSignalsOffset = 28;
+constexpr size_t kDispatcherObserversOffset = 32;
+constexpr size_t kDispatcherObserversSize = 8;
+constexpr size_t kDispatcherObserversAlign = 8;
+constexpr size_t kDispatcherDeleteNodeOffset = 40;
 // fbl::magic("DISP") with its low byte cleared: the canary reads "DIS" followed by the kind.
 constexpr uint32_t kDispatcherKindCanaryMagic = 0x44495300;
 constexpr uint32_t kDispatcherKindCanaryMagicMask = 0xffffff00;
@@ -178,15 +191,6 @@ constexpr size_t kSchedulerStateBaseProfileAlign = 8;
 constexpr size_t kTimerDispatcherStateSize = 200;
 constexpr size_t kTimerDispatcherStateAlign = 8;
 constexpr size_t kTimerDispatcherStateOffset = 48;
-
-// Size, alignment, and field offsets for SignalObserver. Both C++ (Dispatcher) and Rust
-// access fields directly, so each offset is asserted on both sides.
-constexpr size_t kSignalObserverSize = 32;
-constexpr size_t kSignalObserverAlign = 8;
-constexpr size_t kSignalObserverNodeOffset = 0;
-constexpr size_t kSignalObserverTriggeringSignalsOffset = 16;
-constexpr size_t kSignalObserverOptionsOffset = 20;
-constexpr size_t kSignalObserverHandleOffset = 24;
 
 // Size, alignment, and offset for ResourceDispatcherState.
 constexpr size_t kResourceDispatcherStateSize = 128 + kLockClassIdSize;

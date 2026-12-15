@@ -38,5 +38,4 @@ VmAddressRegionDispatcher::VmAddressRegionDispatcher(fbl::RefPtr<VmAddressRegion
 }
 
 IMPLEMENT_DISPATCHER_RUST_STATE(VmAddressRegionDispatcher,
-                                rust_vm_address_region_dispatcher_state_get_lock,
                                 rust_vm_address_region_dispatcher_state_destroy)

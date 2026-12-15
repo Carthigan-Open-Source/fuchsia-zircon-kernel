@@ -14,5 +14,4 @@ VcpuDispatcher::VcpuDispatcher(GuestDispatcher* guest_dispatcher, Vcpu* vcpu)
   rust_vcpu_dispatcher_state_init(&opaque_storage_, this, guest_dispatcher, vcpu);
 }
 
-IMPLEMENT_DISPATCHER_RUST_STATE(VcpuDispatcher, rust_vcpu_dispatcher_state_get_lock,
-                                rust_vcpu_dispatcher_state_destroy)
+IMPLEMENT_DISPATCHER_RUST_STATE(VcpuDispatcher, rust_vcpu_dispatcher_state_destroy)

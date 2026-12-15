@@ -33,7 +33,6 @@ void rust_vm_object_dispatcher_state_init(void* state, const VmObjectDispatcher*
                                           VmObject* vmo, StreamSizeManager* ssm,
                                           uint32_t initial_mutability);
 void rust_vm_object_dispatcher_state_destroy(void* state);
-Lock<CriticalMutex>* rust_vm_object_dispatcher_state_get_lock(const void* state);
 
 const fbl::RefPtr<VmObject>* rust_vm_object_dispatcher_get_vmo(const VmObjectDispatcher* disp);
 void rust_vm_object_dispatcher_on_zero_child(VmObjectDispatcher* disp);
@@ -51,9 +50,6 @@ class VmObjectDispatcher final : public Dispatcher, public fbl::Recyclable<VmObj
   ~VmObjectDispatcher() final;
 
   const fbl::RefPtr<VmObject>& vmo() const { return *rust_vm_object_dispatcher_get_vmo(this); }
-
- protected:
-  Lock<CriticalMutex>* get_lock() const final;
 
  private:
   friend class fbl::Recyclable<VmObjectDispatcher>;

@@ -9,7 +9,6 @@
 extern "C" {
 void rust_event_pair_dispatcher_state_init(void* state, void* holder);
 void rust_event_pair_dispatcher_state_destroy(void* state);
-Lock<CriticalMutex>* rust_event_pair_dispatcher_state_get_lock(const void* state);
 }  // extern "C"
 
 EventPairDispatcher::EventPairDispatcher(void* holder)
@@ -18,5 +17,4 @@ EventPairDispatcher::EventPairDispatcher(void* holder)
   rust_event_pair_dispatcher_state_init(&opaque_storage_, holder);
 }
 
-IMPLEMENT_DISPATCHER_RUST_STATE(EventPairDispatcher, rust_event_pair_dispatcher_state_get_lock,
-                                rust_event_pair_dispatcher_state_destroy)
+IMPLEMENT_DISPATCHER_RUST_STATE(EventPairDispatcher, rust_event_pair_dispatcher_state_destroy)

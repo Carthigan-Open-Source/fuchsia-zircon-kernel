@@ -27,9 +27,6 @@ class LogDispatcher final : public Dispatcher, public fbl::Recyclable<LogDispatc
  public:
   ~LogDispatcher() final;
 
- protected:
-  Lock<CriticalMutex>* get_lock() const final;
-
  private:
   friend class fbl::Recyclable<LogDispatcher>;
   void fbl_recycle() { Dispatcher::fbl_recycle(); }

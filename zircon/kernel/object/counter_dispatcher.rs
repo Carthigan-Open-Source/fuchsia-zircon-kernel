@@ -78,6 +78,11 @@ impl CounterDispatcher {
 
 impl crate::object::DispatcherImpl for CounterDispatcher {
     #[inline]
+    fn get_lock(&self) -> &crate::ksync_kernel::TrackedCriticalMutex {
+        Self::get_lock(self)
+    }
+
+    #[inline]
     fn is_waitable(&self) -> bool {
         Self::IS_WAITABLE
     }
@@ -130,9 +135,15 @@ impl CounterDispatcher {
         new_val: i64,
     ) {
         if old_val <= 0 && new_val > 0 {
-            self.update_state_locked(token, ZX_COUNTER_NON_POSITIVE, ZX_COUNTER_POSITIVE);
+            // SAFETY: `token` was obtained by locking `self.state().lock`.
+            unsafe {
+                self.update_state_locked(token, ZX_COUNTER_NON_POSITIVE, ZX_COUNTER_POSITIVE);
+            }
         } else if old_val > 0 && new_val <= 0 {
-            self.update_state_locked(token, ZX_COUNTER_POSITIVE, ZX_COUNTER_NON_POSITIVE);
+            // SAFETY: `token` was obtained by locking `self.state().lock`.
+            unsafe {
+                self.update_state_locked(token, ZX_COUNTER_POSITIVE, ZX_COUNTER_NON_POSITIVE);
+            }
         }
     }
 

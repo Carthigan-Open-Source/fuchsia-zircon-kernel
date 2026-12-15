@@ -105,15 +105,20 @@ impl RootJobObserver {
         let inner = Box::into_non_null(inner);
         let handle_ptr = root_job_handle.map_or(core::ptr::null(), |h| h.as_ptr().cast());
         // Observer registration on the root job object will always succeed.
-        // Calling `add_observer` on the cloned `root_job` avoids holding any Rust reference to
-        // `*inner` across `add_observer`, which may synchronously invoke `on_match_impl` when
-        // `root_job` currently has no children.
+        // Call `Dispatcher::add_observer` on the cloned `root_job` rather than through `inner` so
+        // no Rust reference to `*inner` is live across registration, including synchronous
+        // `on_match_impl` dispatch when `root_job` currently has no children.
         //
-        // SAFETY: `inner` points to a valid, freshly heap-allocated `RootJobObserverInner` with
-        // `signal_observer` at offset 0 (preserving whole-allocation provenance), is not already
-        // registered or mutably aliased, remains pinned on the heap until `Drop` calls
+        // SAFETY: Upholds all `Dispatcher::add_observer` preconditions: `inner` points to a valid,
+        // freshly heap-allocated `RootJobObserverInner` with `signal_observer` at offset 0
+        // (matching `SignalObserverType::RootJob` and preserving whole-allocation provenance), is
+        // not already registered or mutably aliased, remains pinned on the heap until `Drop` calls
         // `remove_observer` while holding a `RefPtr` to `root_job`, and `root_job`'s lock is not
-        // held by the calling thread.
+        // held by the calling thread. Because `inner` is registered once and `Dispatcher` invokes
+        // `on_match` either synchronously without enqueuing or after unlinking under `root_job`'s
+        // lock (never re-enqueuing), `RootJobObserver::on_match_impl` is called at most once and
+        // non-reentrantly per registration (and `on_cancel_impl` / `matches_key` have no extra
+        // preconditions).
         let _ = unsafe {
             root_job.add_observer(
                 inner.as_ptr().cast::<SignalObserver>(),
@@ -157,15 +162,15 @@ impl RootJobObserver {
         Self::create(root_job, root_job_handle, Some(callback_box))
     }
 
-    /// Handles `ZX_JOB_NO_CHILDREN` signal notifications from [`SignalObserver::on_match`].
+    /// Handles `ZX_JOB_NO_CHILDREN` notifications dispatched by [`SignalObserver::on_match`].
     ///
     /// # Safety
     ///
-    /// The caller must ensure this is called at most once per observer registration while holding
-    /// the watched `JobDispatcher`'s lock (after erasing the observer from `observers_`), and that
-    /// `this` points to the `signal_observer` field at offset 0 of a live `RootJobObserverInner`
-    /// with provenance over the entire `RootJobObserverInner` and no concurrent or reentrant calls
-    /// to `on_match_impl` on `this`.
+    /// - The caller must uphold the [`SignalObserver::on_match`] preconditions for `this` on the
+    ///   watched `JobDispatcher`, where `this` points to the `signal_observer` field at offset 0
+    ///   of a live `RootJobObserverInner` with provenance over the entire `RootJobObserverInner`.
+    /// - This must be called at most once per observer registration with no concurrent or
+    ///   reentrant calls to `on_match_impl` on `this`.
     pub(super) unsafe fn on_match_impl(
         this: *mut SignalObserver,
         _signals: zx_signals_t,
@@ -196,7 +201,8 @@ impl RootJobObserver {
         Self::halt();
     }
 
-    /// Handles handle cancellation notifications from [`SignalObserver::on_cancel`] (no-op).
+    /// Handles handle-cancellation notifications dispatched by [`SignalObserver::on_cancel`]
+    /// (no-op).
     pub(super) fn on_cancel_impl(_this: *mut SignalObserver, _signals: zx_signals_t) {}
 
     /// Halts or reboots the platform in response to root job termination.
@@ -301,7 +307,6 @@ impl SavedCriticalProcessState {
 impl Drop for RootJobObserver {
     fn drop(&mut self) {
         let raw = self.inner.as_ptr();
-        let mut out_signals: zx_signals_t = 0;
         // SAFETY: `raw` points to a valid heap-pinned `RootJobObserverInner` with `signal_observer`
         // at offset 0 (preserving whole-allocation provenance) that was registered only with
         // `(*raw).root_job`. Projecting to `root_job` avoids forming any whole-struct reference to
@@ -310,7 +315,7 @@ impl Drop for RootJobObserver {
         // guaranteeing that any concurrent callback has completed before `raw` is reclaimed via
         // `Box::from_raw`.
         unsafe {
-            (*raw).root_job.remove_observer(raw.cast::<SignalObserver>(), &mut out_signals);
+            let _ = (*raw).root_job.remove_observer(raw.cast::<SignalObserver>());
             drop(Box::from_raw(raw));
         }
     }

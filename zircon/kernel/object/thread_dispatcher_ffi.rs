@@ -163,6 +163,15 @@ pub extern "C" fn rust_thread_dispatcher_get_core_thread_lock(
     zr::ToMutPtr::to_mut_ptr(thread.state().core_thread_lock.raw_mutex()).cast()
 }
 
+/// Returns a pointer to the mutex inside `ThreadDispatcherState`, for the non-virtual C++
+/// `ThreadDispatcher::get_lock()` used by `thread_dispatcher_ffi.cc`.
+#[unsafe(no_mangle)]
+extern "C" fn rust_thread_dispatcher_state_get_lock(
+    state: &ThreadDispatcherState,
+) -> *mut core::ffi::c_void {
+    zr::ToMutPtr::to_mut_ptr(&state.lock).cast()
+}
+
 /// Sends a single-shot exception over `exceptionate` and waits for the handler response.
 ///
 /// # Safety

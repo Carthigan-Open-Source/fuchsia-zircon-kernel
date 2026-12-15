@@ -218,7 +218,10 @@ impl SocketDispatcher {
 
     fn on_peer_zero_handles_locked(&self, token: &ksync::LockToken<'_, PeerHolderMuClass<Self>>) {
         self.state().canary.assert();
-        self.update_state_locked(token, ZX_SOCKET_WRITABLE, ZX_SOCKET_PEER_CLOSED);
+        // SAFETY: `token` was obtained by locking `self`'s shared `PeerHolder` mutex.
+        unsafe {
+            self.update_state_locked(token, ZX_SOCKET_WRITABLE, ZX_SOCKET_PEER_CLOSED);
+        }
     }
 
     fn update_read_status(
@@ -310,11 +313,17 @@ impl SocketDispatcher {
             set_mask |= peer_masks.peer_set;
 
             peer.update_read_status(token, disposition);
-            peer.update_state_locked(token, clear_mask_peer, set_mask_peer);
+            // SAFETY: `peer` shares the `PeerHolder` mutex whose lock produced `token`.
+            unsafe {
+                peer.update_state_locked(token, clear_mask_peer, set_mask_peer);
+            }
         }
 
         self.update_read_status(token, disposition_peer);
-        self.update_state_locked(token, clear_mask, set_mask);
+        // SAFETY: `token` was obtained by locking `self`'s shared `PeerHolder` mutex.
+        unsafe {
+            self.update_state_locked(token, clear_mask, set_mask);
+        }
 
         Ok(())
     }
@@ -398,7 +407,10 @@ impl SocketDispatcher {
                 set |= ZX_SOCKET_READ_THRESHOLD;
             }
             if set != 0 {
-                self.update_state_locked(guard.token(), 0, set);
+                // SAFETY: `guard` holds `self`'s shared `PeerHolder` mutex.
+                unsafe {
+                    self.update_state_locked(guard.token(), 0, set);
+                }
             }
 
             // SAFETY: `guard` holds the shared `PeerHolder` mutex synchronizing `peer`.
@@ -416,7 +428,10 @@ impl SocketDispatcher {
             peer_clear |= ZX_SOCKET_WRITABLE;
         }
         if peer_clear != 0 {
-            peer.update_state_locked(guard.token(), peer_clear, 0);
+            // SAFETY: `guard` holds the shared `PeerHolder` mutex synchronizing `peer`.
+            unsafe {
+                peer.update_state_locked(guard.token(), peer_clear, 0);
+            }
         }
 
         status?;
@@ -493,7 +508,10 @@ impl SocketDispatcher {
             clear |= ZX_SOCKET_READABLE;
         }
         if clear != 0 {
-            self.update_state_locked(guard.token(), clear, 0);
+            // SAFETY: `guard` holds `self`'s shared `PeerHolder` mutex.
+            unsafe {
+                self.update_state_locked(guard.token(), clear, 0);
+            }
         }
 
         if let Some(peer) = guard.peer().as_deref() {
@@ -511,7 +529,10 @@ impl SocketDispatcher {
                 peer_set |= ZX_SOCKET_WRITABLE;
             }
             if peer_set != 0 {
-                peer.update_state_locked(guard.token(), 0, peer_set);
+                // SAFETY: `guard` holds the shared `PeerHolder` mutex synchronizing `peer`.
+                unsafe {
+                    peer.update_state_locked(guard.token(), 0, peer_set);
+                }
             }
         }
 
@@ -588,7 +609,10 @@ impl SocketDispatcher {
         } else {
             (ZX_SOCKET_READ_THRESHOLD, 0)
         };
-        self.update_state_locked(token, clear, set);
+        // SAFETY: `token` was obtained by locking `self`'s shared `PeerHolder` mutex.
+        unsafe {
+            self.update_state_locked(token, clear, set);
+        }
         Ok(())
     }
 
@@ -621,7 +645,10 @@ impl SocketDispatcher {
         } else {
             (ZX_SOCKET_WRITE_THRESHOLD, 0)
         };
-        self.update_state_locked(token, clear, set);
+        // SAFETY: `token` was obtained by locking `self`'s shared `PeerHolder` mutex.
+        unsafe {
+            self.update_state_locked(token, clear, set);
+        }
         Ok(())
     }
 }

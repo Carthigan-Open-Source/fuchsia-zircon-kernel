@@ -103,6 +103,9 @@ impl EventPairDispatcher {
 
     fn on_peer_zero_handles_locked(&self, token: &ksync::LockToken<'_, PeerHolderMuClass<Self>>) {
         self.state().canary.assert();
-        self.update_state_locked(token, 0, ZX_EVENTPAIR_PEER_CLOSED);
+        // SAFETY: `token` was obtained by locking `self`'s shared `PeerHolder` mutex.
+        unsafe {
+            self.update_state_locked(token, 0, ZX_EVENTPAIR_PEER_CLOSED);
+        }
     }
 }

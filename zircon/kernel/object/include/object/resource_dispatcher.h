@@ -26,16 +26,13 @@ void rust_resource_dispatcher_state_init(void* state, void* disp, zx_rsrc_kind_t
                                          uint64_t base, size_t size, uint32_t flags,
                                          const char* name, size_t name_size, void* storage,
                                          void* region);
+void rust_resource_dispatcher_unlink(ResourceDispatcher* resource);
 void rust_resource_dispatcher_state_destroy(void* state);
-Lock<CriticalMutex>* rust_resource_dispatcher_state_get_lock(const void* state);
 }  // extern "C"
 
 class ResourceDispatcher final : public Dispatcher, public fbl::Recyclable<ResourceDispatcher> {
  public:
   ~ResourceDispatcher() override;
-
- protected:
-  Lock<CriticalMutex>* get_lock() const final;
 
  private:
   friend class fbl::Recyclable<ResourceDispatcher>;

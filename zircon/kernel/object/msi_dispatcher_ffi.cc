@@ -18,8 +18,7 @@ MsiDispatcher::MsiDispatcher(MsiAllocation* msi_alloc) : Dispatcher(DispatcherKi
   rust_msi_dispatcher_state_init(&opaque_storage_, this, msi_alloc);
 }
 
-IMPLEMENT_DISPATCHER_RUST_STATE(MsiDispatcher, rust_msi_dispatcher_state_get_lock,
-                                rust_msi_dispatcher_state_destroy)
+IMPLEMENT_DISPATCHER_RUST_STATE(MsiDispatcher, rust_msi_dispatcher_state_destroy)
 
 extern "C" {
 

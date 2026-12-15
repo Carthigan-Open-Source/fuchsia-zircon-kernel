@@ -13,5 +13,4 @@ IommuDispatcher::IommuDispatcher(const void* iommu) : Dispatcher(DispatcherKind:
   rust_iommu_dispatcher_state_init(&opaque_storage_, this, iommu);
 }
 
-IMPLEMENT_DISPATCHER_RUST_STATE(IommuDispatcher, rust_iommu_dispatcher_state_get_lock,
-                                rust_iommu_dispatcher_state_destroy)
+IMPLEMENT_DISPATCHER_RUST_STATE(IommuDispatcher, rust_iommu_dispatcher_state_destroy)

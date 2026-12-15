@@ -27,9 +27,6 @@ class EventDispatcher : public Dispatcher, public fbl::Recyclable<EventDispatche
  public:
   ~EventDispatcher() override;
 
- protected:
-  Lock<CriticalMutex>* get_lock() const final;
-
   friend zx_status_t cpp_event_dispatcher_create(
       ffi::Uninitialized<KernelHandle<EventDispatcher>>* handle_out);
   EventDispatcher();

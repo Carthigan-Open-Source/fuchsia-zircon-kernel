@@ -460,8 +460,6 @@ crate::object::dispatcher::impl_dispatcher_facade_with_state!(
     object_constants::kJobDispatcherStateOffset
 );
 
-zr::static_assert!(core::mem::size_of::<JobDispatcher>() == 0);
-
 // `JobDispatcher` reference counts live in the C++ `Dispatcher` base, which derives from
 // `fbl::RefCountedUpgradeable`, so raw child pointers can be upgraded under the parent's lock.
 impl HasRefCountUpgradeable for JobDispatcher {}
@@ -486,6 +484,11 @@ impl JobDispatcher {
 }
 
 impl crate::object::DispatcherImpl for JobDispatcher {
+    #[inline]
+    fn get_lock(&self) -> &crate::ksync_kernel::TrackedCriticalMutex {
+        Self::get_lock(self)
+    }
+
     #[inline]
     fn is_waitable(&self) -> bool {
         Self::IS_WAITABLE
@@ -635,7 +638,10 @@ impl JobDispatcher {
             + IsOpaqueRefCounted
             + DoublyLinkedListContainable<T, Tag>,
     {
-        const { assert!(core::mem::size_of::<T>() == 0) };
+        const {
+            let expected = core::mem::size_of::<crate::object::Dispatcher>();
+            assert!(core::mem::size_of::<T>() == expected);
+        };
 
         // Convert child raw pointers into RefPtrs. This is tricky and requires
         // special logic on the RefPtr class to handle a ref count that can be
@@ -652,9 +658,10 @@ impl JobDispatcher {
         for craw in children.forward_iter() {
             // SAFETY: `craw` is linked into `children`, and a child only unlinks itself (in
             // `remove_child_job` / `remove_child_process`) under the `lock` the caller holds, so
-            // its memory stays valid for the duration of this call even if its reference count
-            // has already dropped to zero. `T` is a zero-sized `OpaqueRefCountedFacade` wrapping
-            // `UnsafeCell<()>`, so `craw: &T` carries zero `Freeze` bytes and preserves provenance.
+            // its `Dispatcher` base stays valid and initialized for the duration of this call even
+            // if its reference count has already dropped to zero. `T` wraps `Dispatcher`, whose
+            // fields are all atomic or inside `UnsafeCell`, so `craw: &T` carries zero `Freeze`
+            // bytes.
             let cref = unsafe { RefPtr::make_ref_ptr_upgrade_from_raw(core::ptr::from_ref(craw)) };
             let Some(cref) = cref else {
                 continue;
@@ -960,7 +967,10 @@ impl JobDispatcher {
                 for debug_exceptionate in guard.debug_exceptionates().forward_iter() {
                     debug_exceptionate.shutdown();
                 }
-                current.update_state_locked(guard.token(), 0, ZX_JOB_TERMINATED);
+                // SAFETY: `guard` holds `current.state().lock`.
+                unsafe {
+                    current.update_state_locked(guard.token(), 0, ZX_JOB_TERMINATED);
+                }
             }
 
             let Some(parent) = current.remove_from_job_trees_unlocked() else {
@@ -993,7 +1003,10 @@ impl JobDispatcher {
             set |= ZX_JOB_NO_CHILDREN;
         }
 
-        self.update_state_locked(guard.token(), clear, set);
+        // SAFETY: The `assert!` above proves `guard` holds `self.state().lock`.
+        unsafe {
+            self.update_state_locked(guard.token(), clear, set);
+        }
     }
 
     /// Returns a copy of this job's policy.

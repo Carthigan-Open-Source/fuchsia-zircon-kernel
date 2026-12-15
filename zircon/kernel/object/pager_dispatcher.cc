@@ -13,5 +13,4 @@ PagerDispatcher::PagerDispatcher() : Dispatcher(DispatcherKind::kPager, 0u) {
   rust_pager_dispatcher_state_init(&opaque_storage_, this);
 }
 
-IMPLEMENT_DISPATCHER_RUST_STATE(PagerDispatcher, rust_pager_dispatcher_state_get_lock,
-                                rust_pager_dispatcher_state_destroy)
+IMPLEMENT_DISPATCHER_RUST_STATE(PagerDispatcher, rust_pager_dispatcher_state_destroy)

@@ -40,5 +40,4 @@ ExceptionDispatcher::ExceptionDispatcher(fbl::RefPtr<ThreadDispatcher> thread,
                                        exception_type, report, arch_context);
 }
 
-IMPLEMENT_DISPATCHER_RUST_STATE(ExceptionDispatcher, rust_exception_dispatcher_state_get_lock,
-                                rust_exception_dispatcher_state_destroy)
+IMPLEMENT_DISPATCHER_RUST_STATE(ExceptionDispatcher, rust_exception_dispatcher_state_destroy)

@@ -38,9 +38,6 @@ class IoBufferDispatcher final : public Dispatcher, public fbl::Recyclable<IoBuf
   explicit IoBufferDispatcher(void* holder, IobEndpointId endpoint_id, void* shared_state);
   ~IoBufferDispatcher() final;
 
- protected:
-  Lock<CriticalMutex>* get_lock() const final;
-
  private:
   friend class fbl::Recyclable<IoBufferDispatcher>;
   void fbl_recycle() { Dispatcher::fbl_recycle(); }

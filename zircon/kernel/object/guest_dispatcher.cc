@@ -13,5 +13,4 @@ GuestDispatcher::GuestDispatcher(Guest* guest) : Dispatcher(DispatcherKind::kGue
   rust_guest_dispatcher_state_init(&opaque_storage_, this, guest);
 }
 
-IMPLEMENT_DISPATCHER_RUST_STATE(GuestDispatcher, rust_guest_dispatcher_state_get_lock,
-                                rust_guest_dispatcher_state_destroy)
+IMPLEMENT_DISPATCHER_RUST_STATE(GuestDispatcher, rust_guest_dispatcher_state_destroy)

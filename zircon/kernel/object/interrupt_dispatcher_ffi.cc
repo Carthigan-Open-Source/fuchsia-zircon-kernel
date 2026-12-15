@@ -25,10 +25,6 @@ InterruptDispatcher::~InterruptDispatcher() {
   rust_interrupt_dispatcher_state_destroy(&opaque_storage_);
 }
 
-Lock<CriticalMutex>* InterruptDispatcher::get_lock() const {
-  return rust_interrupt_dispatcher_state_get_lock(&opaque_storage_);
-}
-
 extern "C" {
 
 InterruptDispatcher* cpp_interrupt_dispatcher_create(uint32_t flags, uint32_t options) {

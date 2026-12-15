@@ -575,6 +575,33 @@ where
         self.cursor_at_ptr(ptr).erase()
     }
 
+    /// Erases the element at `ptr` from the list without round-tripping `ptr` through `&P::Target`,
+    /// preserving `ptr`'s original provenance in the returned `P`.
+    ///
+    /// Returns `None` if the element's list node is not currently in a container.
+    ///
+    /// # Safety
+    ///
+    /// - `ptr` must be non-null, properly aligned, and point to a valid, initialized `P::Target`
+    ///   that is either not in any list or is currently linked in `self`.
+    /// - No active `&mut P::Target` (or other exclusive reference aliasing `*ptr`) may exist
+    ///   for the duration of this call, because `erase_raw` creates a temporary `&P::Target` via
+    ///   `get_node_ref` to inspect the intrusive list node.
+    /// - If `ptr` is in `self`, it must carry the provenance required by `P::from_raw` (such as
+    ///   the original pointer inserted into the list).
+    #[inline]
+    pub unsafe fn erase_raw(self: Pin<&mut Self>, ptr: *mut P::Target) -> Option<P> {
+        debug_assert!(!ptr.is_null());
+        // SAFETY: Caller guarantees `ptr` is valid, aligned, points to an initialized `P::Target`,
+        // and has no active `&mut P::Target` aliasing it.
+        let node = unsafe { self.get_node_ref(ptr) };
+        if !node.in_container() {
+            return None;
+        }
+
+        self.cursor_at_ptr(ptr).erase()
+    }
+
     /// Replaces the given element with `replacement`. Returns the replaced element.
     ///
     /// # Safety
@@ -827,6 +854,17 @@ where
     #[inline]
     pub fn get(&self) -> Option<&P::Target> {
         if is_sentinel_ptr(self.current) { None } else { unsafe { Some(&*self.current) } }
+    }
+
+    /// Returns the raw pointer to the element at the current position, or `None` if the cursor is
+    /// positioned at the end sentinel.
+    ///
+    /// Unlike [`Self::get`], this returns the raw pointer stored in the list without reborrowing
+    /// through `&P::Target`, preserving provenance over any enclosing allocation (such as a
+    /// concrete subtype with an offset-0 base node).
+    #[inline]
+    pub fn as_ptr(&self) -> Option<*mut P::Target> {
+        if is_sentinel_ptr(self.current) { None } else { Some(self.current) }
     }
 
     /// Returns a pinned mutable reference to the element at the current position, or `None` if
@@ -3658,6 +3696,94 @@ mod tests {
         assert!(nn_list.is_empty());
         assert!(nn_obj1.get_node().in_container());
         assert!(nn_obj2.get_node().in_container());
+    }
+
+    #[test]
+    fn test_erase_raw_and_cursor_as_ptr_provenance() {
+        #[derive(crate::DoublyLinkedListContainable)]
+        #[repr(C)]
+        struct BaseNode {
+            #[dll_node]
+            node: DoublyLinkedListNode<BaseNode>,
+            tag: UnsafeCell<u32>,
+        }
+
+        #[repr(C)]
+        struct DerivedObj {
+            base: BaseNode,
+            payload: u64,
+        }
+
+        impl DerivedObj {
+            fn new(tag: u32, payload: u64) -> Self {
+                Self {
+                    base: BaseNode { node: DoublyLinkedListNode::new(), tag: UnsafeCell::new(tag) },
+                    payload,
+                }
+            }
+        }
+
+        let mut a = alloc::boxed::Box::new(DerivedObj::new(1, 0x1111));
+        let mut b = alloc::boxed::Box::new(DerivedObj::new(2, 0x2222));
+        let mut c = alloc::boxed::Box::new(DerivedObj::new(3, 0x3333));
+        let ptr_a = core::ptr::from_mut(&mut *a).cast::<BaseNode>();
+        let ptr_b = core::ptr::from_mut(&mut *b).cast::<BaseNode>();
+        let ptr_c = core::ptr::from_mut(&mut *c).cast::<BaseNode>();
+
+        stack_pin_init!(let list = DoublyLinkedList::<*mut BaseNode>::new());
+
+        // `erase_raw` on an unlinked element returns `None`.
+        // SAFETY: `ptr_a` is a valid, unlinked `BaseNode` pointer with no active `&mut BaseNode`.
+        assert!(unsafe { list.as_mut().erase_raw(ptr_a) }.is_none());
+
+        // SAFETY: `ptr_a`, `ptr_b`, and `ptr_c` are valid, unlinked pointers outliving `list`.
+        unsafe {
+            list.as_mut().push_back_raw(ptr_a);
+            list.as_mut().push_back_raw(ptr_b);
+            list.as_mut().push_back_raw(ptr_c);
+        }
+
+        // Traverse with `CursorMut::as_ptr` and erase matching elements while reading and writing
+        // enclosing `DerivedObj` fields using the returned raw pointers' full provenance.
+        let mut seen = alloc::vec::Vec::new();
+        {
+            let mut cursor = list.as_mut().cursor_front_mut();
+            while let Some(ptr) = cursor.as_ptr() {
+                // SAFETY: `ptr` preserves whole-allocation provenance over `DerivedObj`.
+                let (tag, payload) = unsafe {
+                    let derived = ptr.cast::<DerivedObj>();
+                    let tag = *(*ptr).tag.get();
+                    (*derived).payload += 1;
+                    (tag, (*derived).payload)
+                };
+                seen.push((tag, payload));
+                if tag == 2 {
+                    let removed = cursor.erase();
+                    assert_eq!(removed, Some(ptr_b));
+                } else {
+                    cursor.move_next();
+                }
+            }
+            assert!(cursor.as_ptr().is_none());
+        }
+        assert_eq!(seen, alloc::vec![(1, 0x1112), (2, 0x2223), (3, 0x3334)]);
+
+        // `erase_raw` removes a linked element and preserves its provenance, then returns `None`
+        // if called again.
+        // SAFETY: `ptr_c` is linked in `list` with its original allocation provenance and no
+        // active `&mut BaseNode`.
+        let removed_c = unsafe { list.as_mut().erase_raw(ptr_c) };
+        assert_eq!(removed_c, Some(ptr_c));
+        // SAFETY: `removed_c` preserves provenance over the full `DerivedObj`.
+        assert_eq!(unsafe { (*removed_c.unwrap().cast::<DerivedObj>()).payload }, 0x3334);
+        // SAFETY: `ptr_c` is valid, no longer linked, and has no active `&mut BaseNode`.
+        assert!(unsafe { list.as_mut().erase_raw(ptr_c) }.is_none());
+
+        // Clean up remaining element `ptr_a`.
+        // SAFETY: `ptr_a` is linked in `list` with its original allocation provenance and no
+        // active `&mut BaseNode`.
+        assert_eq!(unsafe { list.as_mut().erase_raw(ptr_a) }, Some(ptr_a));
+        assert!(list.is_empty());
     }
 
     // FFI Declarations

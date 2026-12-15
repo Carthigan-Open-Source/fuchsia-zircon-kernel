@@ -114,11 +114,7 @@ pub fn sys_port_cancel(handle: HandleValue, source: HandleValue, key: u64) -> Re
         }
 
         let dispatcher = watched.dispatcher();
-        if !dispatcher.is_waitable() {
-            return Err(Status::NOT_SUPPORTED);
-        }
-
-        let had_observer = dispatcher.cancel_by_key(watched, &port, key);
+        let had_observer = dispatcher.try_cancel_by_key(watched, &port, key)?;
         let packet_removed = port.cancel_queued(watched, key);
         if had_observer || packet_removed { Ok(()) } else { Err(Status::NOT_FOUND) }
     }

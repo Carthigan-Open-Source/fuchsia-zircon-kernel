@@ -19,7 +19,6 @@
 extern "C" {
 void rust_channel_dispatcher_state_init(void* state, void* holder);
 void rust_channel_dispatcher_state_destroy(void* state);
-Lock<CriticalMutex>* rust_channel_dispatcher_state_get_lock(const void* state);
 
 zx_status_t cpp_channel_dispatcher_create(
     void* holder, ffi::Uninitialized<KernelHandle<ChannelDispatcher>>* handle_out) {
@@ -39,5 +38,4 @@ ChannelDispatcher::ChannelDispatcher(void* holder)
   rust_channel_dispatcher_state_init(&opaque_storage_, holder);
 }
 
-IMPLEMENT_DISPATCHER_RUST_STATE(ChannelDispatcher, rust_channel_dispatcher_state_get_lock,
-                                rust_channel_dispatcher_state_destroy)
+IMPLEMENT_DISPATCHER_RUST_STATE(ChannelDispatcher, rust_channel_dispatcher_state_destroy)

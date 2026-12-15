@@ -30,7 +30,6 @@ void rust_exception_dispatcher_state_init(void* state, void* disp, ThreadDispatc
                                           const zx_exception_report_t* report,
                                           const arch_exception_context_t* arch_context);
 void rust_exception_dispatcher_state_destroy(void* state);
-Lock<CriticalMutex>* rust_exception_dispatcher_state_get_lock(const void* state);
 }
 
 // Zircon channel-based exception handling uses two primary classes,
@@ -46,9 +45,6 @@ Lock<CriticalMutex>* rust_exception_dispatcher_state_get_lock(const void* state)
 class ExceptionDispatcher final : public Dispatcher, public fbl::Recyclable<ExceptionDispatcher> {
  public:
   ~ExceptionDispatcher() final;
-
- protected:
-  Lock<CriticalMutex>* get_lock() const final;
 
  private:
   friend class fbl::Recyclable<ExceptionDispatcher>;

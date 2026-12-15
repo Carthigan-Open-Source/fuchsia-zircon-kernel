@@ -111,6 +111,11 @@ impl VcpuDispatcher {
 
 impl crate::object::DispatcherImpl for VcpuDispatcher {
     #[inline]
+    fn get_lock(&self) -> &crate::ksync_kernel::TrackedCriticalMutex {
+        Self::get_lock(self)
+    }
+
+    #[inline]
     fn is_waitable(&self) -> bool {
         Self::IS_WAITABLE
     }

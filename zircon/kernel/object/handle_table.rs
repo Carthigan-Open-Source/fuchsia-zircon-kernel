@@ -651,11 +651,11 @@ impl HandleTable {
         // yields a valid `RefPtr<Dispatcher>` whose `get_type()` matches `T::TYPE` whenever
         // `T::TYPE` is `Some` (since the `const` assertion above guarantees `T::TYPE` is never
         // `Some(ZX_OBJ_TYPE_NONE)`), so `generic_disp.is::<T>()` holds. By `DispatcherOps`'s
-        // sealed safety contract, `T` is a zero-sized `#[repr(C)]` facade layout-compatible with
-        // `Dispatcher` (with alignment <= `align_of::<Dispatcher>()`) fronting this concrete
-        // dispatcher, sharing the same `HasRefCount::ref_count` and `Recyclable::recycle`, and
-        // preserving `Send + Sync` thread-safety. `RefPtr<Dispatcher>` retains full-allocation
-        // provenance through `InRegs`.
+        // sealed safety contract, `T` is a `#[repr(C, align(8))]` struct with the same size and
+        // alignment as `Dispatcher` starting with `Dispatcher` at offset 0 (`Dispatcher` itself
+        // when `T::TYPE` is `None`, or a concrete facade fronting this dispatcher), sharing the
+        // same `HasRefCount::ref_count` and `Recyclable::recycle`, and preserving `Send + Sync`
+        // thread-safety. `RefPtr<Dispatcher>` retains full-allocation provenance through `InRegs`.
         let typed_disp = unsafe { generic_disp.cast::<T>() };
         Ok((typed_disp, rights))
     }

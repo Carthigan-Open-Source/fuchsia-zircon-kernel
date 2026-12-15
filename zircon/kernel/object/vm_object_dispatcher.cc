@@ -58,5 +58,4 @@ VmObjectDispatcher::VmObjectDispatcher(fbl::RefPtr<VmObject> vmo,
                                        std::to_underlying(initial_mutability));
 }
 
-IMPLEMENT_DISPATCHER_RUST_STATE(VmObjectDispatcher, rust_vm_object_dispatcher_state_get_lock,
-                                rust_vm_object_dispatcher_state_destroy)
+IMPLEMENT_DISPATCHER_RUST_STATE(VmObjectDispatcher, rust_vm_object_dispatcher_state_destroy)

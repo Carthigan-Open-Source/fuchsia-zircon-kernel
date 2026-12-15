@@ -185,7 +185,10 @@ impl FifoDispatcher {
 
     fn on_peer_zero_handles_locked(&self, token: &ksync::LockToken<'_, PeerHolderMuClass<Self>>) {
         self.state().canary.assert();
-        self.update_state_locked(token, ZX_FIFO_WRITABLE, ZX_FIFO_PEER_CLOSED);
+        // SAFETY: `token` was obtained by locking `self`'s shared `PeerHolder` mutex.
+        unsafe {
+            self.update_state_locked(token, ZX_FIFO_WRITABLE, ZX_FIFO_PEER_CLOSED);
+        }
     }
 
     /// Writes data from userspace into the peer endpoint of this FIFO.
@@ -314,7 +317,10 @@ impl FifoDispatcher {
 
         // If was empty, we've become readable.
         if was_empty {
-            self.update_state_locked(token, 0, ZX_FIFO_READABLE);
+            // SAFETY: `token` was obtained by locking `self`'s shared `PeerHolder` mutex.
+            unsafe {
+                self.update_state_locked(token, 0, ZX_FIFO_READABLE);
+            }
         }
 
         // If now full, peer (the writer endpoint) is no longer writable.
@@ -322,7 +328,10 @@ impl FifoDispatcher {
         if elem_count as u64 == (current_head - tail)
             && let Some(peer) = unsafe { self.state().peered.guard_mu(token) }.peer().as_ref()
         {
-            peer.update_state_locked(token, ZX_FIFO_WRITABLE, 0);
+            // SAFETY: `peer` shares the `PeerHolder` mutex whose lock produced `token`.
+            unsafe {
+                peer.update_state_locked(token, ZX_FIFO_WRITABLE, 0);
+            }
         }
 
         Ok((current_head - old_head) as usize)
@@ -459,12 +468,18 @@ impl FifoDispatcher {
         if was_full
             && let Some(peer) = unsafe { self.state().peered.guard_mu(token) }.peer().as_ref()
         {
-            peer.update_state_locked(token, 0, ZX_FIFO_WRITABLE);
+            // SAFETY: `peer` shares the `PeerHolder` mutex whose lock produced `token`.
+            unsafe {
+                peer.update_state_locked(token, 0, ZX_FIFO_WRITABLE);
+            }
         }
 
         // If we've become empty, we're no longer readable.
         if head == current_tail {
-            self.update_state_locked(token, ZX_FIFO_READABLE, 0);
+            // SAFETY: `token` was obtained by locking `self`'s shared `PeerHolder` mutex.
+            unsafe {
+                self.update_state_locked(token, ZX_FIFO_READABLE, 0);
+            }
         }
 
         Ok((current_tail - old_tail) as usize)

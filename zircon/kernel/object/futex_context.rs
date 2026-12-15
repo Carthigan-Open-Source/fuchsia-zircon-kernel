@@ -194,9 +194,10 @@ impl ThreadDispatcher {
     /// insufficient.
     #[inline]
     unsafe fn blocking_futex_id(&self) -> usize {
-        // SAFETY: `self` is a valid `ThreadDispatcher`, and access to `blocking_futex_id_` is
+        // SAFETY: `self.as_cpp_ptr()` recovers provenance over the full C++ `ThreadDispatcher`
+        // allocation exposed in `Dispatcher::Dispatcher()`, and access to `blocking_futex_id_` is
         // synchronized per the caller contract.
-        unsafe { cpp_thread_dispatcher_blocking_futex_id(self as *const _) }
+        unsafe { cpp_thread_dispatcher_blocking_futex_id(self.as_cpp_ptr()) }
     }
 
     /// Sets the ID of the futex this thread is currently waiting on (`blocking_futex_id_`), or 0
@@ -209,9 +210,10 @@ impl ThreadDispatcher {
     /// there outside of that protocol is insufficient.
     #[inline]
     unsafe fn set_blocking_futex_id(&self, id: usize) {
-        // SAFETY: `self` is a valid `ThreadDispatcher`, and access to `blocking_futex_id_` is
+        // SAFETY: `self.as_cpp_ptr()` recovers provenance over the full C++ `ThreadDispatcher`
+        // allocation exposed in `Dispatcher::Dispatcher()`, and access to `blocking_futex_id_` is
         // synchronized per the caller contract.
-        unsafe { cpp_thread_dispatcher_set_blocking_futex_id(self as *const _ as *mut _, id) }
+        unsafe { cpp_thread_dispatcher_set_blocking_futex_id(self.as_cpp_ptr(), id) }
     }
 
     /// Acquires `core_thread_lock_` and returns a [`CoreThreadObservation`] of `core_thread_`,
@@ -239,11 +241,12 @@ impl ThreadDispatcher {
         _token: &LockToken<'_, ThreadDispatcherLockClass>,
     ) -> CoreThreadObservation {
         let mut obs = MaybeUninit::<CoreThreadObservation>::uninit();
-        // SAFETY: `self` is a valid `ThreadDispatcher` whose dispatcher lock is held per the
-        // caller contract, and `obs` points to valid uninitialized memory that
+        // SAFETY: `self.as_cpp_ptr()` recovers provenance over the full C++ `ThreadDispatcher`
+        // allocation exposed in `Dispatcher::Dispatcher()`, `self`'s dispatcher lock is held per
+        // the caller contract, and `obs` points to valid uninitialized memory that
         // `cpp_thread_dispatcher_observe_core_thread` initializes.
         unsafe {
-            cpp_thread_dispatcher_observe_core_thread(self as *const _ as *mut _, &raw mut obs);
+            cpp_thread_dispatcher_observe_core_thread(self.as_cpp_ptr(), &raw mut obs);
             obs.assume_init()
         }
     }

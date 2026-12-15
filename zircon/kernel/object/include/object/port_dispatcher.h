@@ -8,14 +8,12 @@
 #define ZIRCON_KERNEL_OBJECT_INCLUDE_OBJECT_PORT_DISPATCHER_H_
 
 #include <lib/object-constants.h>
-#include <lib/zx/result.h>
 #include <stddef.h>
 #include <zircon/syscalls/port.h>
 #include <zircon/types.h>
 
 #include <fbl/intrusive_double_list.h>
 #include <kernel/ffi.h>
-#include <kernel/mutex.h>
 #include <object/dispatcher.h>
 #include <object/handle.h>
 
@@ -26,7 +24,6 @@
 
 class PortDispatcher;
 class PortObserver;
-class SignalObserver;
 struct PortPacket;
 
 struct PortAllocator {
@@ -53,7 +50,6 @@ extern "C" {
 
 void rust_port_dispatcher_state_init(void* state, const void* disp, uint32_t options);
 void rust_port_dispatcher_state_destroy(void* state);
-Lock<CriticalMutex>* rust_port_dispatcher_state_get_lock(const void* state);
 zx_status_t rust_port_dispatcher_queue(const PortDispatcher* disp, PortPacket* port_packet);
 bool rust_port_dispatcher_cancel_queued_packet(const PortDispatcher* disp, PortPacket* port_packet);
 
@@ -80,15 +76,6 @@ class PortDispatcher final : public Dispatcher, public fbl::Recyclable<PortDispa
   bool CancelQueued(PortPacket* port_packet) const {
     return rust_port_dispatcher_cancel_queued_packet(this, port_packet);
   }
-
-  // Creates an observer registered with this port.
-  //
-  // Requires that a read lock is held on the handle table containing |handle|.
-  zx::result<SignalObserver*> MakeObserver(uint32_t options, const Handle* handle, uint64_t key,
-                                           zx_signals_t signals) const;
-
- protected:
-  Lock<CriticalMutex>* get_lock() const final;
 
  private:
   friend class fbl::Recyclable<PortDispatcher>;

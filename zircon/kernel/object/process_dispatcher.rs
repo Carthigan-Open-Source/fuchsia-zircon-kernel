@@ -119,6 +119,11 @@ impl ProcessDispatcher {
 
 impl crate::object::DispatcherImpl for ProcessDispatcher {
     #[inline]
+    fn get_lock(&self) -> &crate::ksync_kernel::TrackedCriticalMutex {
+        Self::get_lock(self)
+    }
+
+    #[inline]
     fn is_waitable(&self) -> bool {
         Self::IS_WAITABLE
     }
@@ -552,8 +557,6 @@ crate::object::dispatcher::impl_dispatcher_facade_with_state!(
     ZX_OBJ_TYPE_PROCESS,
     object_constants::kProcessDispatcherStateOffset
 );
-
-zr::static_assert!(core::mem::size_of::<ProcessDispatcher>() == 0);
 
 /// A wrapper around a raw pointer to the current [`ProcessDispatcher`].
 ///

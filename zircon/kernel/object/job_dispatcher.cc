@@ -10,7 +10,6 @@
 #include <zircon/types.h>
 
 #include <fbl/ref_ptr.h>
-#include <kernel/mutex.h>
 #include <object/dispatcher.h>
 
 #include <ktl/enforce.h>
@@ -27,8 +26,4 @@ JobDispatcher::~JobDispatcher() {
   // the state be destroyed, which requires exclusive access to it.
   rust_job_dispatcher_leave_job_tree(this);
   rust_job_dispatcher_state_destroy(&opaque_storage_);
-}
-
-Lock<CriticalMutex>* JobDispatcher::get_lock() const {
-  return rust_job_dispatcher_state_get_lock(&opaque_storage_);
 }

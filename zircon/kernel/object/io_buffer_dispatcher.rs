@@ -968,7 +968,10 @@ impl IoBufferDispatcher {
             debug_assert!(child_res.is_err() || !peer_closed);
             if peer_closed {
                 hint::cold_path();
-                peer.update_state_locked(peer_guard.token(), 0, ZX_IOB_PEER_CLOSED);
+                // SAFETY: `peer_guard` holds `peer`'s shared `PeerHolder` mutex.
+                unsafe {
+                    peer.update_state_locked(peer_guard.token(), 0, ZX_IOB_PEER_CLOSED);
+                }
             }
         }
         drop(peer);
@@ -1037,7 +1040,10 @@ impl IoBufferDispatcher {
             && *guard.peer_pending_maps() == 0
             && *guard.peer_zero_handles()
         {
-            self.update_state_locked(guard.token(), 0, ZX_IOB_PEER_CLOSED);
+            // SAFETY: `guard` holds `self`'s shared `PeerHolder` mutex.
+            unsafe {
+                self.update_state_locked(guard.token(), 0, ZX_IOB_PEER_CLOSED);
+            }
         }
     }
 
@@ -1060,7 +1066,10 @@ impl IoBufferDispatcher {
         // and need to update state; otherwise we wait for `on_zero_child` or the last in-flight
         // map to complete.
         if peer_closed {
-            self.update_state_locked(token, 0, ZX_IOB_PEER_CLOSED);
+            // SAFETY: `token` was obtained by locking `self`'s shared `PeerHolder` mutex.
+            unsafe {
+                self.update_state_locked(token, 0, ZX_IOB_PEER_CLOSED);
+            }
         }
     }
 

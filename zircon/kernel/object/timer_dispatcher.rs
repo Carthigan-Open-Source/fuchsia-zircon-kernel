@@ -144,6 +144,11 @@ impl TimerDispatcher {
 
 impl crate::object::DispatcherImpl for TimerDispatcher {
     #[inline]
+    fn get_lock(&self) -> &crate::ksync_kernel::TrackedCriticalMutex {
+        Self::get_lock(self)
+    }
+
+    #[inline]
     fn is_waitable(&self) -> bool {
         Self::IS_WAITABLE
     }
@@ -209,7 +214,10 @@ impl TimerDispatcher {
         // If the timer is already due, then we can set the signal immediately without
         // starting the timer.
         if deadline == 0 || deadline <= self.current_time() {
-            self.update_state_locked(guard.token(), 0, ZX_TIMER_SIGNALED);
+            // SAFETY: `guard` holds `self.state().lock`.
+            unsafe {
+                self.update_state_locked(guard.token(), 0, ZX_TIMER_SIGNALED);
+            }
             return Ok(());
         }
 
@@ -263,7 +271,10 @@ impl TimerDispatcher {
             }
         } else {
             // The timer is firing.
-            self.update_state_locked(guard.token(), 0, ZX_TIMER_SIGNALED);
+            // SAFETY: `guard` holds `self.state().lock`.
+            unsafe {
+                self.update_state_locked(guard.token(), 0, ZX_TIMER_SIGNALED);
+            }
             let fields = guard.as_mut().fields_mut();
             *fields.deadline = 0;
             *fields.slack_amount = 0;
@@ -329,7 +340,10 @@ impl TimerDispatcher {
         mut guard: core::pin::Pin<&mut TimerDispatcherStateLockGuard<'_>>,
     ) -> bool {
         // Always clear the signal bit.
-        self.update_state_locked(guard.token(), ZX_TIMER_SIGNALED, 0);
+        // SAFETY: `guard` holds `self.state().lock`.
+        unsafe {
+            self.update_state_locked(guard.token(), ZX_TIMER_SIGNALED, 0);
+        }
 
         let fields = guard.as_mut().fields_mut();
 

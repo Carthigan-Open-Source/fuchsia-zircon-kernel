@@ -18,7 +18,6 @@
 extern "C" {
 void rust_profile_dispatcher_state_init(void* state, void* disp, void* parsed_info);
 void rust_profile_dispatcher_state_destroy(void* state);
-Lock<CriticalMutex>* rust_profile_dispatcher_state_get_lock(const void* state);
 
 zx_status_t cpp_profile_dispatcher_create(
     void* parsed_info, ffi::Uninitialized<KernelHandle<ProfileDispatcher>>* handle_out) {
@@ -38,5 +37,4 @@ ProfileDispatcher::ProfileDispatcher(void* parsed_info) : Dispatcher(DispatcherK
   rust_profile_dispatcher_state_init(&opaque_storage_, this, parsed_info);
 }
 
-IMPLEMENT_DISPATCHER_RUST_STATE(ProfileDispatcher, rust_profile_dispatcher_state_get_lock,
-                                rust_profile_dispatcher_state_destroy)
+IMPLEMENT_DISPATCHER_RUST_STATE(ProfileDispatcher, rust_profile_dispatcher_state_destroy)

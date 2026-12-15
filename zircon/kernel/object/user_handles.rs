@@ -77,9 +77,8 @@ fn finish_get_handles(proc: &ProcessDispatcher, msg: &mut MessagePacket) {
     // process's handle table can we relieve MessagePacket of its handle ownership responsibility.
     for handle_ref in msg_handle_refs(msg) {
         let disp = handle_ref.dispatcher_ref();
-        if disp.is_waitable() {
-            // Cancel any waiters on this handle prior to adding it to the process's handle table.
-            disp.cancel(handle_ref);
+        // Cancel any waiters on this handle prior to adding it to the process's handle table.
+        if disp.cancel_if_waitable(handle_ref) {
             // If this handle refers to a channel, cancel any channel_call waits.
             if let Some(channel) = disp.downcast::<ChannelDispatcher>() {
                 channel.cancel_message_waiters();

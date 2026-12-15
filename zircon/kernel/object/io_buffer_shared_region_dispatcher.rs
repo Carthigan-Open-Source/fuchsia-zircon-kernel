@@ -105,6 +105,11 @@ impl IoBufferSharedRegionDispatcher {
 
 impl crate::object::DispatcherImpl for IoBufferSharedRegionDispatcher {
     #[inline]
+    fn get_lock(&self) -> &crate::ksync_kernel::TrackedCriticalMutex {
+        Self::get_lock(self)
+    }
+
+    #[inline]
     fn is_waitable(&self) -> bool {
         Self::IS_WAITABLE
     }
@@ -340,12 +345,15 @@ impl IoBufferSharedRegionDispatcher {
                                 Ordering::Release,
                             );
                         }
-                        self.update_state_with_strobe_locked(
-                            guard.token(),
-                            0,
-                            0,
-                            ZX_IOB_SHARED_REGION_UPDATED,
-                        );
+                        // SAFETY: `guard` holds `self.state().lock`.
+                        unsafe {
+                            self.update_state_with_strobe_locked(
+                                guard.token(),
+                                0,
+                                0,
+                                ZX_IOB_SHARED_REGION_UPDATED,
+                            );
+                        }
                         return Ok(());
                     }
                     Some(fault) => fault,

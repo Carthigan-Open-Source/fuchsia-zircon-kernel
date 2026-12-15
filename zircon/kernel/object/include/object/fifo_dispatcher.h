@@ -28,9 +28,6 @@ class FifoDispatcher final : public Dispatcher, public fbl::Recyclable<FifoDispa
   FifoDispatcher(void* holder, uint32_t count, uint32_t elem_size, void* data);
   ~FifoDispatcher() final;
 
- protected:
-  Lock<CriticalMutex>* get_lock() const final;
-
  private:
   friend class fbl::Recyclable<FifoDispatcher>;
   void fbl_recycle() { Dispatcher::fbl_recycle(); }

@@ -11,6 +11,4 @@ SuspendTokenDispatcher::SuspendTokenDispatcher() : Dispatcher(DispatcherKind::kS
   rust_suspend_token_dispatcher_state_init(&opaque_storage_, this);
 }
 
-IMPLEMENT_DISPATCHER_RUST_STATE(SuspendTokenDispatcher,
-                                rust_suspend_token_dispatcher_state_get_lock,
-                                rust_suspend_token_dispatcher_state_destroy)
+IMPLEMENT_DISPATCHER_RUST_STATE(SuspendTokenDispatcher, rust_suspend_token_dispatcher_state_destroy)

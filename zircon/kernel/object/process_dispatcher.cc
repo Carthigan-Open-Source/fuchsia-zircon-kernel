@@ -16,10 +16,6 @@
 
 #define LOCAL_TRACE 0
 
-Lock<CriticalMutex>* ProcessDispatcher::get_lock() const {
-  return rust_process_dispatcher_state_get_lock(&opaque_storage_);
-}
-
 ProcessDispatcher::~ProcessDispatcher() {
   LTRACE_ENTRY_OBJ;
 

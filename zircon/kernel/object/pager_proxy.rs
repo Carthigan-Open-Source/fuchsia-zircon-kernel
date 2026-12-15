@@ -113,9 +113,10 @@ pub(super) struct PagerProxy {
     /// dispatcher alive.
     ///
     /// Invariant: the pointer comes from `RefPtr::as_ptr` on a `RefPtr` to the dispatcher, never
-    /// from a `&PagerDispatcher` (a reference to a zero-sized facade), so it has the provenance
-    /// to read, write and deallocate the whole dispatcher allocation. `release_from_pager` relies
-    /// on this to make a `RefPtr` from it that may be the last reference to the dispatcher.
+    /// from a `&PagerDispatcher` (a reference covering only the 48-byte `Dispatcher` base
+    /// subobject), so it has the provenance to read, write and deallocate the whole dispatcher
+    /// allocation. `release_from_pager` relies on this to make a `RefPtr` from it that may be the
+    /// last reference to the dispatcher.
     #[guarded_by(mtx)]
     pager: Option<NonNull<PagerDispatcher>>,
 

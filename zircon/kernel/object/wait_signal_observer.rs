@@ -108,8 +108,9 @@ impl<'e> WaitSignalObserver<'e> {
             debug_assert!((*self_ref.dispatcher.get()).is_none());
         }
 
-        // Store `event` before calling `add_observer`: `add_observer` synchronously invokes
-        // `on_match_impl` if one of `watched_signals` is already active.
+        // Store `event` before calling `Dispatcher::add_observer`: its contract requires
+        // `on_match_impl`'s preconditions (a valid `self_ref.event` pointer) to hold even during
+        // synchronous `on_match` dispatch if one of `watched_signals` is already active.
         // SAFETY: `self` is not currently registered with any `Dispatcher`, so no concurrent
         // callback can read `self_ref.event`.
         unsafe {
@@ -122,12 +123,15 @@ impl<'e> WaitSignalObserver<'e> {
         //
         // Note that `watched_signals` may be 0, in which case we won't receive
         // a callback, but will remain queued until `end` is called.
-        // SAFETY: `self` is pinned with zero `Freeze` bytes and is not mutably aliased until
-        // `Drop` (which the caller runs only after `end`), `base_ptr` points to the
-        // `SignalObserver` base at offset 0 with provenance over the entire `WaitSignalObserver`,
+        // SAFETY: Upholds all `Dispatcher::add_observer` preconditions: `self` is pinned with
+        // zero `Freeze` bytes and is not mutably aliased until `Drop` (which the caller runs only
+        // after `end`), `base_ptr` points to the `SignalObserver` base at offset 0 (matching
+        // `SignalObserverType::WaitSignal`) with provenance over the entire `WaitSignalObserver`,
         // the caller guarantees `self` is not already registered (checked by `debug_assert!`
         // above), `self_ref.event` points to `event` which outlives registration per the caller's
-        // contract, `dispatcher` is kept alive in `self_ref.dispatcher` until `end` unregisters
+        // contract (satisfying `on_match_impl`, including synchronous dispatch inside
+        // `add_observer`, and `on_cancel_impl`, while `matches_key` is a no-op returning
+        // `false`), `dispatcher` is kept alive in `self_ref.dispatcher` until `end` unregisters
         // `self`, and the caller guarantees `dispatcher`'s lock is not held.
         unsafe {
             dispatcher.add_observer(base_ptr, handle.as_ptr().cast(), watched_signals)?;
@@ -155,14 +159,13 @@ impl<'e> WaitSignalObserver<'e> {
             unsafe { (*self_ref.dispatcher.get()).take() }.expect("dispatcher must be present");
 
         let base_ptr = self_ref.as_signal_observer_ptr();
-        let mut signals: zx_signals_t = 0;
         // SAFETY: `base_ptr` points to the `SignalObserver` base at offset 0 of pinned `self` with
         // provenance over the entire `WaitSignalObserver`, `self` has zero `Freeze` bytes and is
         // not mutably aliased during `end`, `self` was only registered with `dispatcher` in
         // `begin` (never another `Dispatcher`), and `dispatcher`'s lock is not held per `begin`'s
         // caller contract. `remove_observer` acquires `dispatcher`'s lock, synchronizing with any
         // concurrent `on_match_impl` or `on_cancel_impl` callback.
-        let was_removed = unsafe { dispatcher.remove_observer(base_ptr, &mut signals) };
+        let (was_removed, signals) = unsafe { dispatcher.remove_observer(base_ptr) };
 
         // If `was_removed` is false, it means a callback was fired and `final_signal_state` has a
         // value. `Acquire` pairs with the `Release` store in `on_match_impl` / `on_cancel_impl`.
@@ -174,14 +177,14 @@ impl<'e> WaitSignalObserver<'e> {
         signals
     }
 
-    /// Callback when watched signals match (`SignalObserver::on_match`).
+    /// Handles matched-signal notifications dispatched by [`SignalObserver::on_match`].
     ///
     /// # Safety
     ///
+    /// - The caller must uphold the [`SignalObserver::on_match`] preconditions.
     /// - `this` must point to a valid, live `WaitSignalObserver` whose `event` points to a live,
     ///   initialized `Event` that remains valid and unaliased by mutable references for the
     ///   duration of this call.
-    /// - The watched `Dispatcher`'s lock must be held by the caller.
     #[inline]
     pub(super) unsafe fn on_match_impl(
         this: *mut Self,
@@ -202,14 +205,14 @@ impl<'e> WaitSignalObserver<'e> {
         }
     }
 
-    /// Callback when handle is cancelled or closed (`SignalObserver::on_cancel`).
+    /// Handles handle-cancellation notifications dispatched by [`SignalObserver::on_cancel`].
     ///
     /// # Safety
     ///
+    /// - The caller must uphold the [`SignalObserver::on_cancel`] preconditions.
     /// - `this` must point to a valid, live `WaitSignalObserver` whose `event` points to a live,
     ///   initialized `Event` that remains valid and unaliased by mutable references for the
     ///   duration of this call.
-    /// - The watched `Dispatcher`'s lock must be held by the caller.
     #[inline]
     pub(super) unsafe fn on_cancel_impl(this: *mut Self, signals: zx_signals_t) {
         // SAFETY: `this` points to a live `WaitSignalObserver` under the watched `Dispatcher`'s

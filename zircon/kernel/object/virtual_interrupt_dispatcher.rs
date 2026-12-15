@@ -93,7 +93,10 @@ impl VirtualInterruptDispatcher {
                     return val;
                 }
 
-                disp.update_state_locked(guard.token(), 0, ZX_VIRTUAL_INTERRUPT_UNTRIGGERED);
+                // SAFETY: `guard` holds `disp.state().lock`.
+                unsafe {
+                    disp.update_state_locked(guard.token(), 0, ZX_VIRTUAL_INTERRUPT_UNTRIGGERED);
+                }
             }
 
             disp.do_wait_for_interrupt_block()?;
@@ -109,7 +112,14 @@ impl VirtualInterruptDispatcher {
         // the triggered or need-ack state, and we should clear the UNTRIGGERED
         // signal.
         if result.is_ok() {
-            disp.update_state_locked(dispatcher_guard.token(), ZX_VIRTUAL_INTERRUPT_UNTRIGGERED, 0);
+            // SAFETY: `dispatcher_guard` holds `disp.state().lock`.
+            unsafe {
+                disp.update_state_locked(
+                    dispatcher_guard.token(),
+                    ZX_VIRTUAL_INTERRUPT_UNTRIGGERED,
+                    0,
+                );
+            }
         }
 
         result
@@ -130,9 +140,15 @@ impl VirtualInterruptDispatcher {
         // UNTRIGGERED signal. If, however, the interrupt immediately retriggered
         // (because it already had another pending signal), be sure to clear the
         // UNTRIGGERED signal after asserting it.
-        disp.update_state_locked(guard.token(), 0, ZX_VIRTUAL_INTERRUPT_UNTRIGGERED);
+        // SAFETY: `guard` holds `disp.state().lock`.
+        unsafe {
+            disp.update_state_locked(guard.token(), 0, ZX_VIRTUAL_INTERRUPT_UNTRIGGERED);
+        }
         if result == PostAckState::Retriggered {
-            disp.update_state_locked(guard.token(), ZX_VIRTUAL_INTERRUPT_UNTRIGGERED, 0);
+            // SAFETY: `guard` holds `disp.state().lock`.
+            unsafe {
+                disp.update_state_locked(guard.token(), ZX_VIRTUAL_INTERRUPT_UNTRIGGERED, 0);
+            }
         } else {
             debug_assert!(result == PostAckState::FullyAcked);
         }
@@ -149,7 +165,10 @@ impl VirtualInterruptDispatcher {
         // interrupt.
         lock!(let guard = disp.state().lock_lock());
         let result = disp.state().destroy(disp);
-        disp.update_state_locked(guard.token(), 0, ZX_VIRTUAL_INTERRUPT_UNTRIGGERED);
+        // SAFETY: `guard` holds `disp.state().lock`.
+        unsafe {
+            disp.update_state_locked(guard.token(), 0, ZX_VIRTUAL_INTERRUPT_UNTRIGGERED);
+        }
         result
     }
 }

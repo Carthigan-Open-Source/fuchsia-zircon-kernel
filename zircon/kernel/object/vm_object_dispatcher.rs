@@ -145,6 +145,11 @@ impl VmObjectDispatcher {
 
 impl crate::object::DispatcherImpl for VmObjectDispatcher {
     #[inline]
+    fn get_lock(&self) -> &crate::ksync_kernel::TrackedCriticalMutex {
+        Self::get_lock(self)
+    }
+
+    #[inline]
     fn is_waitable(&self) -> bool {
         Self::IS_WAITABLE
     }
@@ -338,7 +343,10 @@ impl VmObjectDispatcher {
         // since `on_zero_child` is called without the VMO lock held, and so there is a race where
         // before we could acquire the dispatcher lock a new child got created.
         if self.vmo().num_children() == 0 {
-            self.update_state_locked(guard.token(), 0, ZX_VMO_ZERO_CHILDREN);
+            // SAFETY: `guard` holds `self.state().lock`.
+            unsafe {
+                self.update_state_locked(guard.token(), 0, ZX_VMO_ZERO_CHILDREN);
+            }
         }
     }
 
@@ -787,7 +795,10 @@ impl VmObjectDispatcher {
             self.create_child_internal(options, offset, size, copy_name, guard.token())?;
         // We know definitively that a child exists, as we have a refptr to it, and so we can clear
         // the zero children signal.
-        self.update_state_locked(guard.token(), ZX_VMO_ZERO_CHILDREN, 0);
+        // SAFETY: `guard` holds `self.state().lock`.
+        unsafe {
+            self.update_state_locked(guard.token(), ZX_VMO_ZERO_CHILDREN, 0);
+        }
         Ok(child_vmo)
     }
 

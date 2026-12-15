@@ -27,9 +27,6 @@ class SocketDispatcher final : public Dispatcher, public fbl::Recyclable<SocketD
   SocketDispatcher(void* holder, uint32_t flags);
   ~SocketDispatcher() final;
 
- protected:
-  Lock<CriticalMutex>* get_lock() const final;
-
  private:
   friend class fbl::Recyclable<SocketDispatcher>;
   void fbl_recycle() { Dispatcher::fbl_recycle(); }

@@ -11,7 +11,6 @@
 extern "C" {
 void rust_event_dispatcher_state_init(void* state, void* disp);
 void rust_event_dispatcher_state_destroy(void* state);
-Lock<CriticalMutex>* rust_event_dispatcher_state_get_lock(const void* state);
 void rust_memory_stall_event_dispatcher_state_init(void* state, uint32_t kind);
 void rust_memory_stall_event_dispatcher_state_destroy(void* state);
 }  // extern "C"
@@ -23,8 +22,7 @@ EventDispatcher::EventDispatcher(DispatcherKind kind) : Dispatcher(kind, 0u) {
   rust_event_dispatcher_state_init(&opaque_storage_, this);
 }
 
-IMPLEMENT_DISPATCHER_RUST_STATE(EventDispatcher, rust_event_dispatcher_state_get_lock,
-                                rust_event_dispatcher_state_destroy)
+IMPLEMENT_DISPATCHER_RUST_STATE(EventDispatcher, rust_event_dispatcher_state_destroy)
 
 MemoryStallEventDispatcher::MemoryStallEventDispatcher(uint32_t kind)
     : EventDispatcher(DispatcherKind::kMemoryStallEvent) {

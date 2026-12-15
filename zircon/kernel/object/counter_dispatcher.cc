@@ -11,7 +11,6 @@
 extern "C" {
 void rust_counter_dispatcher_state_init(void* state, void* disp);
 void rust_counter_dispatcher_state_destroy(void* state);
-Lock<CriticalMutex>* rust_counter_dispatcher_state_get_lock(const void* state);
 }  // extern "C"
 
 CounterDispatcher::CounterDispatcher()
@@ -20,5 +19,4 @@ CounterDispatcher::CounterDispatcher()
   rust_counter_dispatcher_state_init(&opaque_storage_, this);
 }
 
-IMPLEMENT_DISPATCHER_RUST_STATE(CounterDispatcher, rust_counter_dispatcher_state_get_lock,
-                                rust_counter_dispatcher_state_destroy)
+IMPLEMENT_DISPATCHER_RUST_STATE(CounterDispatcher, rust_counter_dispatcher_state_destroy)

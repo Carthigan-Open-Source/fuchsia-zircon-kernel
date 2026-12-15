@@ -551,7 +551,7 @@ mod tests {
     use crate::kernel::deadline::{DurationMono, TimerSlack};
     use crate::kernel::event::AutounsignalEvent;
     use crate::kernel::thread;
-    use crate::object::{EventDispatcher, HandleOwner};
+    use crate::object::{Dispatcher, EventDispatcher, HandleOwner};
     use crate::platform_rs::timer::InstantMono;
     use core::cell::UnsafeCell;
     use core::ffi::CStr;
@@ -858,7 +858,7 @@ mod tests {
             |driver| (subtest!(|| {
                 for iter in 0..ITERATIONS {
                     for _ in 0..OBSERVER_COUNT {
-                        assert_ok!(event.dispatcher_ref().make_port_observer(
+                        assert_ok!(Dispatcher::make_port_observer(
                             0,
                             event.as_ref(),
                             ZX_EVENT_SIGNALED,

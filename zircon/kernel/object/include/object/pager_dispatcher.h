@@ -22,15 +22,11 @@ zx_status_t cpp_pager_dispatcher_create(
 
 void rust_pager_dispatcher_state_init(void* state, const PagerDispatcher* disp);
 void rust_pager_dispatcher_state_destroy(void* state);
-Lock<CriticalMutex>* rust_pager_dispatcher_state_get_lock(const void* state);
 }
 
 class PagerDispatcher final : public Dispatcher, public fbl::Recyclable<PagerDispatcher> {
  public:
   ~PagerDispatcher() final;
-
- protected:
-  Lock<CriticalMutex>* get_lock() const final;
 
  private:
   friend class fbl::Recyclable<PagerDispatcher>;

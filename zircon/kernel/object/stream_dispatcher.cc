@@ -45,5 +45,4 @@ StreamDispatcher::StreamDispatcher(uint32_t options, VmObjectPaged* vmo,
                                     fbl::ExportToRawPtr(&stream_size_manager));
 }
 
-IMPLEMENT_DISPATCHER_RUST_STATE(StreamDispatcher, rust_stream_dispatcher_state_get_lock,
-                                rust_stream_dispatcher_state_destroy)
+IMPLEMENT_DISPATCHER_RUST_STATE(StreamDispatcher, rust_stream_dispatcher_state_destroy)

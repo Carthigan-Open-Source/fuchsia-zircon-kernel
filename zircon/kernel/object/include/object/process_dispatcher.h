@@ -14,7 +14,6 @@
 #include <fbl/ref_counted.h>
 #include <fbl/ref_ptr.h>
 #include <kernel/ffi.h>
-#include <kernel/mutex.h>
 #include <ktl/string_view.h>
 #include <object/dispatcher.h>
 #include <object/handle.h>
@@ -42,7 +41,6 @@ void rust_process_dispatcher_state_init(void* state, const ProcessDispatcher* di
                                         ShareableProcessState* shareable_state, JobDispatcher* job,
                                         const char* name_ptr, size_t name_len, uint32_t flags);
 void rust_process_dispatcher_state_destroy(void* state);
-Lock<CriticalMutex>* rust_process_dispatcher_state_get_lock(const void* state);
 JobDispatcher* rust_process_dispatcher_job(const ProcessDispatcher* process);
 Exceptionate* rust_process_dispatcher_debug_exceptionate(ProcessDispatcher* process);
 ShareableProcessState* rust_process_dispatcher_shareable_state(const ProcessDispatcher* process);
@@ -64,11 +62,6 @@ class ProcessDispatcher final : public Dispatcher, public fbl::Recyclable<Proces
   fbl::RefPtr<JobDispatcher> job() const;
 
   Exceptionate* debug_exceptionate() { return rust_process_dispatcher_debug_exceptionate(this); }
-
- protected:
-  // Exposes the process dispatcher lock, which is supplied by the Rust ProcessDispatcherState's
-  // KMutex, to the generic Dispatcher machinery.
-  Lock<CriticalMutex>* get_lock() const final;
 
  private:
   friend class fbl::Recyclable<ProcessDispatcher>;

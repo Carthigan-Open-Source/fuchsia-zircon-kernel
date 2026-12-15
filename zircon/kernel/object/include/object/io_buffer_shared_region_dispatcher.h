@@ -33,9 +33,6 @@ class IoBufferSharedRegionDispatcher final
                                           const fbl::RefPtr<VmMapping>& mapping, vaddr_t base);
   ~IoBufferSharedRegionDispatcher() override;
 
- protected:
-  Lock<CriticalMutex>* get_lock() const final;
-
  private:
   friend class fbl::Recyclable<IoBufferSharedRegionDispatcher>;
   void fbl_recycle() { Dispatcher::fbl_recycle(); }

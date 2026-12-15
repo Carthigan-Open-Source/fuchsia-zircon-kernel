@@ -25,7 +25,6 @@ zx_status_t cpp_clock_dispatcher_create(
 void rust_clock_dispatcher_state_init(void* state, const ClockDispatcher& disp, uint64_t options,
                                       zx_time_t backstop_time, VmObjectPaged* vmo);
 void rust_clock_dispatcher_state_destroy(void* state);
-Lock<CriticalMutex>* rust_clock_dispatcher_state_get_lock(const void* state);
 }  // extern "C"
 
 class ClockDispatcher final : public Dispatcher, public fbl::Recyclable<ClockDispatcher> {
@@ -36,9 +35,6 @@ class ClockDispatcher final : public Dispatcher, public fbl::Recyclable<ClockDis
                             ffi::Uninitialized<KernelHandle<ClockDispatcher>>* handle_out);
 
   ~ClockDispatcher() final;
-
- protected:
-  Lock<CriticalMutex>* get_lock() const final;
 
  private:
   friend class fbl::Recyclable<ClockDispatcher>;

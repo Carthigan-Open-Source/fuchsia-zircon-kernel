@@ -119,6 +119,11 @@ impl PagerDispatcher {
 
 impl crate::object::DispatcherImpl for PagerDispatcher {
     #[inline]
+    fn get_lock(&self) -> &crate::ksync_kernel::TrackedCriticalMutex {
+        Self::get_lock(self)
+    }
+
+    #[inline]
     fn is_waitable(&self) -> bool {
         Self::IS_WAITABLE
     }
@@ -141,7 +146,8 @@ impl PagerDispatcher {
     /// Takes `this` as a `RefPtr` rather than `&self` because the new `PagerProxy` keeps a raw
     /// pointer to the dispatcher that it may later make a `RefPtr` from. That needs the
     /// provenance of the whole dispatcher allocation, which `RefPtr::as_ptr` has and a
-    /// `&PagerDispatcher`, a reference to a zero-sized facade, does not.
+    /// `&PagerDispatcher`, a reference covering only the 48-byte `Dispatcher` base subobject,
+    /// does not.
     pub fn create_source(
         this: &RefPtr<Self>,
         port: RefPtr<PortDispatcher>,

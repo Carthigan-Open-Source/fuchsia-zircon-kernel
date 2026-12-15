@@ -25,9 +25,6 @@ class ChannelDispatcher final : public Dispatcher, public fbl::Recyclable<Channe
  public:
   ~ChannelDispatcher() final;
 
- protected:
-  Lock<CriticalMutex>* get_lock() const final;
-
  private:
   friend class fbl::Recyclable<ChannelDispatcher>;
   void fbl_recycle() { Dispatcher::fbl_recycle(); }

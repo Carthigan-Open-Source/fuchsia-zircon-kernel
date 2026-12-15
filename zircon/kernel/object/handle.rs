@@ -367,9 +367,7 @@ impl Handle {
         // the handle got to this point.
         debug_assert!(handle_table_id == ZX_KOID_INVALID);
 
-        if dispatcher.is_waitable() {
-            dispatcher.cancel_raw(raw.cast());
-        }
+        dispatcher.cancel_if_waitable_raw(raw.cast());
 
         // The destructor should not do anything interesting but call it for completeness.
         drop(node_state);

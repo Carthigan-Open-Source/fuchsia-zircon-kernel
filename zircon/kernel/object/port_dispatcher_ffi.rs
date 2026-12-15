@@ -4,12 +4,11 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-use super::handle::{Handle, HandleRef, KernelHandle};
+use super::handle::KernelHandle;
 use super::port_dispatcher::{PortDispatcher, PortDispatcherState, PortPacket};
-use super::signal_observer::SignalObserver;
 use core::mem::MaybeUninit;
 use core::ptr::NonNull;
-use zx_types::{zx_signals_t, zx_status_t};
+use zx_types::zx_status_t;
 
 crate::object::dispatcher::impl_dispatcher_state_init!(
     PortDispatcher,
@@ -29,37 +28,6 @@ unsafe extern "C" {
         options: u32,
         handle_out: *mut MaybeUninit<KernelHandle<PortDispatcher>>,
     ) -> zx_status_t;
-}
-
-/// Creates and initializes a `PortObserver` registered with `disp`, returning its
-/// [`SignalObserver`] base pointer through `out_observer`.
-///
-/// # Safety
-///
-/// `disp` must be a valid, initialized `PortDispatcher`.
-/// `handle` must point to a valid `Handle` and the caller must hold a read lock on the handle
-/// table containing it for the duration of the call.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_port_dispatcher_make_observer(
-    disp: &PortDispatcher,
-    options: u32,
-    handle: &Handle,
-    key: u64,
-    signals: zx_signals_t,
-    out_observer: &mut *mut SignalObserver,
-) -> zx_status_t {
-    let handle = {
-        // SAFETY: `handle` is a live `Handle` and the caller guarantees the handle table lock is
-        // held for the duration of this call, which bounds the borrow.
-        unsafe { HandleRef::from_raw(NonNull::from(handle)) }
-    };
-    zx_status::Status::result_into_raw(disp.make_observer(options, handle, key, signals).map(
-        |observer| {
-            // `signal_observer` is at offset 0 of `PortObserver`; casting from `observer.as_ptr()`
-            // preserves provenance over the entire `PortObserver`.
-            *out_observer = observer.as_ptr().cast::<SignalObserver>();
-        },
-    ))
 }
 
 /// Queues a port packet to the port.

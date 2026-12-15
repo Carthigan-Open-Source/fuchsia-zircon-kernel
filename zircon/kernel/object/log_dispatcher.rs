@@ -112,6 +112,11 @@ impl LogDispatcher {
 
 impl crate::object::DispatcherImpl for LogDispatcher {
     #[inline]
+    fn get_lock(&self) -> &crate::ksync_kernel::TrackedCriticalMutex {
+        Self::get_lock(self)
+    }
+
+    #[inline]
     fn is_waitable(&self) -> bool {
         Self::IS_WAITABLE
     }
@@ -189,7 +194,10 @@ impl LogDispatcher {
         let reader = unsafe { core::pin::Pin::new_unchecked(guard.reader()) };
         let res = reader.read(0, record).map(|_| ());
         if res == Err(Status::SHOULD_WAIT) {
-            self.update_state_locked(guard.token(), ZX_LOG_READABLE, 0);
+            // SAFETY: `guard` holds `self.state().lock`.
+            unsafe {
+                self.update_state_locked(guard.token(), ZX_LOG_READABLE, 0);
+            }
         }
         res
     }

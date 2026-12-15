@@ -49,3 +49,22 @@ crate::object::dispatcher::impl_dispatcher_state_init!(
     storage: *mut ResourceStorage,
     region: *mut Region,
 );
+
+/// Unlinks `resource` from its `ResourceStorage::resource_list`.
+///
+/// Called by `~ResourceDispatcher()` before `rust_resource_dispatcher_state_destroy`, while the
+/// resource is still reachable as a complete shared object from `resource_list`.
+///
+/// # Safety
+///
+/// - `resource` must be non-null, properly aligned, and point to a valid, live
+///   `ResourceDispatcher` with provenance over the entire C++ `ResourceDispatcher` allocation.
+/// - Must only be called once, from `ResourceDispatcher::~ResourceDispatcher()` (`ref_count == 0`)
+///   prior to `rust_resource_dispatcher_state_destroy`, with `ResourcesLock` not held by the
+///   calling thread.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_resource_dispatcher_unlink(resource: *mut ResourceDispatcher) {
+    // SAFETY: Caller upholds all `ResourceDispatcher::unlink` preconditions per this function's
+    // `# Safety` contract.
+    unsafe { ResourceDispatcher::unlink(resource) };
+}

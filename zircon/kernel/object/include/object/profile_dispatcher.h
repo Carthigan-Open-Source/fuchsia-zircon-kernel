@@ -23,9 +23,6 @@ class ProfileDispatcher final : public Dispatcher, public fbl::Recyclable<Profil
  public:
   ~ProfileDispatcher() final;
 
- protected:
-  Lock<CriticalMutex>* get_lock() const final;
-
  private:
   friend class fbl::Recyclable<ProfileDispatcher>;
   void fbl_recycle() { Dispatcher::fbl_recycle(); }

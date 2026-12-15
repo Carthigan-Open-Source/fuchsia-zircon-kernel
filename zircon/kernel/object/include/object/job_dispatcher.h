@@ -15,7 +15,6 @@
 
 #include <fbl/ref_ptr.h>
 #include <kernel/ffi.h>
-#include <kernel/mutex.h>
 #include <object/dispatcher.h>
 
 // Job signal that is active when a job has no children (i.e., no child jobs and no child
@@ -40,7 +39,6 @@ JobDispatcher* cpp_job_dispatcher_alloc(JobDispatcher* parent);
 // Rust FFI prototypes:
 void rust_job_dispatcher_state_init(void* state, JobDispatcher* parent);
 void rust_job_dispatcher_state_destroy(void* state);
-Lock<CriticalMutex>* rust_job_dispatcher_state_get_lock(const void* state);
 void rust_job_dispatcher_leave_job_tree(JobDispatcher* job);
 void rust_job_dispatcher_remove_child_process(JobDispatcher* job, ProcessDispatcher* process);
 }  // extern "C"
@@ -56,11 +54,6 @@ class JobDispatcher final : public Dispatcher, public fbl::Recyclable<JobDispatc
     DEBUG_ASSERT(process);
     rust_job_dispatcher_remove_child_process(this, process);
   }
-
- protected:
-  // Exposes the job dispatcher lock, which is supplied by the Rust JobDispatcherState's KMutex, to
-  // the generic Dispatcher machinery.
-  Lock<CriticalMutex>* get_lock() const final;
 
  private:
   friend class fbl::Recyclable<JobDispatcher>;

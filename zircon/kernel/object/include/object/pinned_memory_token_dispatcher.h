@@ -26,16 +26,12 @@ void rust_pinned_memory_token_dispatcher_state_init(void* state,
                                                     const PinnedMemoryTokenDispatcher* disp,
                                                     const void* bti);
 void rust_pinned_memory_token_dispatcher_state_destroy(void* state);
-Lock<CriticalMutex>* rust_pinned_memory_token_dispatcher_state_get_lock(const void* state);
 }
 
 class PinnedMemoryTokenDispatcher final : public Dispatcher,
                                           public fbl::Recyclable<PinnedMemoryTokenDispatcher> {
  public:
   ~PinnedMemoryTokenDispatcher() final;
-
- protected:
-  Lock<CriticalMutex>* get_lock() const final;
 
  private:
   friend class fbl::Recyclable<PinnedMemoryTokenDispatcher>;

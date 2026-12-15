@@ -319,8 +319,6 @@ impl_peered_dispatcher_facade_with_state!(
     allowed_signals: ALLOWED_SIGNALS,
 );
 
-zr::static_assert!(size_of::<ChannelDispatcher>() == 0);
-
 impl ChannelDispatcher {
     /// Returns the number of times a channel reached the max pending message count,
     /// [`MAX_PENDING_MESSAGE_COUNT`].
@@ -779,11 +777,14 @@ impl ChannelDispatcher {
 
         // Don't bother waking observers if ZX_CHANNEL_READABLE was already active.
         if (previous_signals & ZX_CHANNEL_READABLE) == 0 {
-            self.notify_observers_locked_with_queue(
-                token,
-                previous_signals | ZX_CHANNEL_READABLE,
-                queue_to_own,
-            );
+            // SAFETY: `token` was obtained by locking `self`'s shared `PeerHolder` mutex.
+            unsafe {
+                self.notify_observers_locked_with_queue(
+                    token,
+                    previous_signals | ZX_CHANNEL_READABLE,
+                    queue_to_own,
+                );
+            }
         }
     }
 
@@ -1023,7 +1024,10 @@ impl ChannelDispatcher {
             ksync::lock!(let mut guard = state.lock_channel_lock());
             *guard.as_mut().peer_has_closed_mut() = true;
         }
-        self.update_state_locked(token, ZX_CHANNEL_WRITABLE, ZX_CHANNEL_PEER_CLOSED);
+        // SAFETY: `token` was obtained by locking `self`'s shared `PeerHolder` mutex.
+        unsafe {
+            self.update_state_locked(token, ZX_CHANNEL_WRITABLE, ZX_CHANNEL_PEER_CLOSED);
+        }
         // (3B) Abort any waiting Call operations because we've been canceled by reason of the
         // opposing endpoint going away.
         self.cancel_message_waiters_locked(token, Status::PEER_CLOSED);

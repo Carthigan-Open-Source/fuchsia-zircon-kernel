@@ -24,15 +24,11 @@ zx_status_t cpp_guest_dispatcher_create(
 
 void rust_guest_dispatcher_state_init(void* state, void* disp, Guest* guest);
 void rust_guest_dispatcher_state_destroy(void* state);
-Lock<CriticalMutex>* rust_guest_dispatcher_state_get_lock(const void* state);
 }
 
 class GuestDispatcher final : public Dispatcher, public fbl::Recyclable<GuestDispatcher> {
  public:
   ~GuestDispatcher() final;
-
- protected:
-  Lock<CriticalMutex>* get_lock() const final;
 
  private:
   friend class fbl::Recyclable<GuestDispatcher>;

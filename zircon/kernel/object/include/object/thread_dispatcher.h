@@ -197,7 +197,7 @@ class ThreadDispatcher final : public Dispatcher, public fbl::Recyclable<ThreadD
   // ThreadDispatcherState's KMutex.
   //
   // Only intended for use by FutexContext; see the WARNING above.
-  Lock<CriticalMutex>* get_lock() const final;
+  Lock<CriticalMutex>* get_lock() const;
 
  private:
   // The constructor, StartRoutine, and set_core_thread stay private. They are only reachable

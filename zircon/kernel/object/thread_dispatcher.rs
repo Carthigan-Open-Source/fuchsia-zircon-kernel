@@ -42,7 +42,6 @@ use kprint::kprintln;
 use ksync::{KMutex, LockToken, guarded};
 use object_constants_rs as object_constants;
 use pin_init::{PinInit, pin_data, pin_init, pinned_drop};
-use zr::ToMutPtr;
 use zx_status::Status;
 use zx_types::{
     ZX_EXCEPTION_TARGET_JOB_DEBUGGER, ZX_EXCP_USER, ZX_OBJ_TYPE_THREAD, ZX_THREAD_RUNNING,
@@ -156,7 +155,7 @@ pub struct ThreadDispatcherState {
     pub(crate) core_thread_lock: KMutex<TrackedSpinlock>,
 
     #[mutex]
-    lock: KMutex<TrackedCriticalMutex>,
+    pub(super) lock: KMutex<TrackedCriticalMutex>,
 
     /// Node for membership in the owning process' thread list
     /// (`ProcessDispatcherState::thread_list`). It is guarded by the process' dispatcher lock,
@@ -210,9 +209,13 @@ impl ThreadDispatcherState {
 #[pinned_drop]
 impl PinnedDrop for ThreadDispatcherState {
     fn drop(self: core::pin::Pin<&mut Self>) {
-        let disp_ptr = core::ptr::from_ref(self.as_ref().get_ref())
-            .wrapping_byte_sub(object_constants::kThreadDispatcherStateOffset)
-            .cast::<ThreadDispatcher>();
+        // `self` only grants provenance over `ThreadDispatcherState`; recover provenance over the
+        // enclosing C++ `ThreadDispatcher` allocation exposed in `Dispatcher::Dispatcher()`.
+        let disp_ptr = core::ptr::with_exposed_provenance::<ThreadDispatcher>(
+            core::ptr::from_ref(self.as_ref().get_ref())
+                .addr()
+                .wrapping_sub(object_constants::kThreadDispatcherStateOffset),
+        );
         ltracef!("entry obj {:p}\n", disp_ptr);
         let this = self.project();
         DISPATCHER_THREAD_DESTROY_COUNT.add(1);
@@ -239,7 +242,8 @@ impl PinnedDrop for ThreadDispatcherState {
 
         // If make_runnable hasn't been called, then our core_thread has never run and we need to
         // be the ones to remove it.
-        // SAFETY: `disp_ptr` points to the enclosing `ThreadDispatcher`, and destruction has
+        // SAFETY: `disp_ptr` points to the enclosing `ThreadDispatcher` with provenance recovered
+        // over the full C++ allocation exposed in `Dispatcher::Dispatcher()`, and destruction has
         // exclusive access because the last reference is gone.
         if !has_started
             && let Some(core_thread) =
@@ -259,14 +263,28 @@ impl_dispatcher_facade_with_state!(
     object_constants::kThreadDispatcherStateOffset
 );
 
-zr::static_assert!(core::mem::size_of::<ThreadDispatcher>() == 0);
-
 impl ThreadDispatcher {
     pub(crate) const IS_WAITABLE: bool =
         (zx_types::ZX_DEFAULT_THREAD_RIGHTS & zx_types::ZX_RIGHT_WAIT) != 0;
+
+    /// Returns a raw pointer to the enclosing C++ `ThreadDispatcher` with provenance recovered
+    /// over the full C++ subclass allocation exposed in `Dispatcher::Dispatcher()`.
+    ///
+    /// `&self` only grants provenance over the 48-byte `Dispatcher` base subobject (`[0..48)`), so
+    /// FFI calls into `thread_dispatcher_ffi.cc` that access C++ subclass fields past offset 48
+    /// must pass `self.as_cpp_ptr()` instead of deriving a raw pointer directly from `&self`.
+    #[inline]
+    pub(super) fn as_cpp_ptr(&self) -> *mut Self {
+        core::ptr::with_exposed_provenance_mut(core::ptr::from_ref(self).addr())
+    }
 }
 
 impl crate::object::DispatcherImpl for ThreadDispatcher {
+    #[inline]
+    fn get_lock(&self) -> &crate::ksync_kernel::TrackedCriticalMutex {
+        Self::get_lock(self)
+    }
+
     #[inline]
     fn is_waitable(&self) -> bool {
         Self::IS_WAITABLE
@@ -516,17 +534,29 @@ impl ThreadDispatcher {
 
         match lifecycle {
             Lifecycle::Running => {
-                self.update_state_locked(token, ZX_THREAD_SUSPENDED, ZX_THREAD_RUNNING);
+                // SAFETY: The caller guarantees `token` was obtained by locking
+                // `self.state().lock`.
+                unsafe {
+                    self.update_state_locked(token, ZX_THREAD_SUSPENDED, ZX_THREAD_RUNNING);
+                }
             }
             Lifecycle::Suspended => {
-                self.update_state_locked(token, ZX_THREAD_RUNNING, ZX_THREAD_SUSPENDED);
+                // SAFETY: The caller guarantees `token` was obtained by locking
+                // `self.state().lock`.
+                unsafe {
+                    self.update_state_locked(token, ZX_THREAD_RUNNING, ZX_THREAD_SUSPENDED);
+                }
             }
             Lifecycle::Dead => {
-                self.update_state_locked(
-                    token,
-                    ZX_THREAD_RUNNING | ZX_THREAD_SUSPENDED,
-                    ZX_THREAD_TERMINATED,
-                );
+                // SAFETY: The caller guarantees `token` was obtained by locking
+                // `self.state().lock`.
+                unsafe {
+                    self.update_state_locked(
+                        token,
+                        ZX_THREAD_RUNNING | ZX_THREAD_SUSPENDED,
+                        ZX_THREAD_TERMINATED,
+                    );
+                }
             }
             _ => {
                 // Nothing to do.
@@ -624,9 +654,10 @@ impl ThreadDispatcher {
         &self,
         _token: &ksync::LockToken<'_, ThreadDispatcherStateLockClass>,
     ) -> Option<ThreadPtr> {
-        // SAFETY: `self` is a valid `ThreadDispatcher`, and the caller guarantees `_token` was
+        // SAFETY: `self.as_cpp_ptr()` recovers provenance over the full C++ `ThreadDispatcher`
+        // allocation exposed in `Dispatcher::Dispatcher()`, and the caller guarantees `_token` was
         // obtained by locking `self.state().lock`, which guards `core_thread_`.
-        let core_thread = unsafe { cpp_thread_dispatcher_get_core_thread(self) };
+        let core_thread = unsafe { cpp_thread_dispatcher_get_core_thread(self.as_cpp_ptr()) };
         // SAFETY: A non-null `core_thread_` names the live kernel thread created for this
         // dispatcher, which outlives it.
         unsafe { ThreadPtr::from_raw(core_thread) }
@@ -724,12 +755,13 @@ impl ThreadDispatcher {
         }
 
         // save the user space entry state and whether this is the initial thread in its process
-        // SAFETY: `self` is a valid `ThreadDispatcher` in `Lifecycle::Initialized` (so its kernel
-        // thread has not started yet), `guard` holds `self`'s state lock, and `entry` is a live
-        // local.
+        // SAFETY: `self.as_cpp_ptr()` recovers provenance over the full C++ `ThreadDispatcher`
+        // allocation exposed in `Dispatcher::Dispatcher()`, `self` is in `Lifecycle::Initialized`
+        // (so its kernel thread has not started yet), `guard` holds `self`'s state lock, and
+        // `entry` is a live local.
         unsafe {
-            cpp_thread_dispatcher_set_user_entry(self.to_mut_ptr(), &entry);
-            cpp_thread_dispatcher_set_is_initial_thread(self.to_mut_ptr(), is_initial_thread);
+            cpp_thread_dispatcher_set_user_entry(self.as_cpp_ptr(), &entry);
+            cpp_thread_dispatcher_set_is_initial_thread(self.as_cpp_ptr(), is_initial_thread);
         };
 
         // update our suspend count to account for our parent state
@@ -1554,10 +1586,12 @@ impl ThreadDispatcher {
             ksync::lock!(let mut guard = self.state().lock_lock());
             // put ourselves into the dead state
             // Then obtain the core thread lock and reset our core thread pointer.
-            // SAFETY: `self` is a valid pointer, and `guard` holds `self`'s state lock.
+            // SAFETY: `self.as_cpp_ptr()` recovers provenance over the full C++ `ThreadDispatcher`
+            // allocation exposed in `Dispatcher::Dispatcher()`, and `guard` holds `self`'s state
+            // lock.
             unsafe {
                 self.set_state_locked(guard.as_mut().token_mut(), Lifecycle::Dead);
-                cpp_thread_dispatcher_reset_core_thread(self.to_mut_ptr());
+                cpp_thread_dispatcher_reset_core_thread(self.as_cpp_ptr());
             }
         }
 
@@ -1981,8 +2015,9 @@ impl<'a> NullableThreadDispatcherGuard<'a> {
     #[inline]
     pub fn new(thread: Option<&'a ThreadDispatcher>) -> Self {
         let should_clear = if let Some(t) = thread {
-            // SAFETY: `t` is a valid `ThreadDispatcher` reference.
-            unsafe { cpp_thread_dispatcher_lock_acquire(t.to_mut_ptr()) }
+            // SAFETY: `t.as_cpp_ptr()` recovers provenance over the full C++ `ThreadDispatcher`
+            // allocation exposed in `Dispatcher::Dispatcher()`.
+            unsafe { cpp_thread_dispatcher_lock_acquire(t.as_cpp_ptr()) }
         } else {
             false
         };
@@ -2009,9 +2044,11 @@ impl<'a> NullableThreadDispatcherGuard<'a> {
     #[inline]
     pub fn release(&mut self) {
         if let Some(t) = self.thread.take() {
-            // SAFETY: `t`'s lock was acquired by `Self::new` and has not yet been released.
+            // SAFETY: `t.as_cpp_ptr()` recovers provenance over the full C++ `ThreadDispatcher`
+            // allocation exposed in `Dispatcher::Dispatcher()`, and `t`'s lock was acquired by
+            // `Self::new` and has not yet been released.
             unsafe {
-                cpp_thread_dispatcher_lock_release(t.to_mut_ptr(), self.should_clear);
+                cpp_thread_dispatcher_lock_release(t.as_cpp_ptr(), self.should_clear);
             }
         }
     }
@@ -3341,13 +3378,21 @@ mod tests {
                 return Err(Status::BAD_STATE);
             }
             this.observer.set_ctx(core::ptr::from_ref(&this.state).cast());
-            // SAFETY: `this` is pinned and not registered (checked above), and its observer
-            // pointer has provenance over the whole `CallbackSignalObserver`. Per the caller's
-            // contract the returned guard unregisters the observer before `this`, the watched
-            // dispatcher (borrowed for `'a`), or the callback context goes away, and until then
-            // `this` is only reachable through `&Self` (the guard borrows it), so it is not
-            // mutably aliased while registered. The callbacks only need the context set above,
-            // and the caller does not hold the watched dispatcher's lock.
+            // SAFETY: Upholds all `Dispatcher::add_observer` preconditions:
+            // - `this.observer.as_signal_observer_ptr()` points to the offset-0 `SignalObserver`
+            //   base of a valid, live, pinned `CallbackSignalObserver` (matching its packed
+            //   `SignalObserverType`) with provenance over the whole `CallbackSignalObserver`, and
+            //   is not already registered (checked above).
+            // - Per `begin`'s caller contract, the returned guard unregisters the observer before
+            //   `this`, the watched dispatcher (borrowed for `'a`), or the `Event` referenced by
+            //   `this.state` is destroyed; until then `this` is only reachable via `&Self`
+            //   (borrowed by the guard), so it is not mutably aliased while registered.
+            // - All preconditions of `CallbackSignalObserver`'s `on_match` (including synchronous
+            //   dispatch inside `add_observer`), `on_cancel`, and `matches_key` callbacks hold
+            //   because `this.observer.set_ctx` initialized the context to `&this.state` above and
+            //   `this.state` remains live while registered.
+            // - The calling thread does not hold the watched dispatcher's lock (per `begin`'s
+            //   caller contract).
             unsafe {
                 this.watched.add_observer(
                     this.observer.as_signal_observer_ptr(),
@@ -3369,16 +3414,13 @@ mod tests {
             if !this.registered.replace(false) {
                 return;
             }
-            let mut signals: zx_signals_t = 0;
             // SAFETY: `this` is pinned, live, and reached only through `&Self`, so no `&mut` to
             // it exists while a callback may still be borrowing `this.observer` and `this.state`
             // on another thread. The observer pointer has provenance over the whole
             // `CallbackSignalObserver`, which was only ever registered with `this.watched`, and
             // `begin`'s caller guarantees that `this.watched`'s lock is not held here.
             unsafe {
-                let _ = this
-                    .watched
-                    .remove_observer(this.observer.as_signal_observer_ptr(), &mut signals);
+                let _ = this.watched.remove_observer(this.observer.as_signal_observer_ptr());
             }
         }
 

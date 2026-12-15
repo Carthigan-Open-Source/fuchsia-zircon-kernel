@@ -15,5 +15,4 @@ PinnedMemoryTokenDispatcher::PinnedMemoryTokenDispatcher(const void* bti)
 }
 
 IMPLEMENT_DISPATCHER_RUST_STATE(PinnedMemoryTokenDispatcher,
-                                rust_pinned_memory_token_dispatcher_state_get_lock,
                                 rust_pinned_memory_token_dispatcher_state_destroy)

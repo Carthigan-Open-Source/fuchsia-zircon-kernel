@@ -9,7 +9,6 @@ use core::cell::Cell;
 use core::cell::UnsafeCell;
 use core::ffi::c_void;
 use fbl::DoublyLinkedListNode;
-use object_constants_rs as object_constants;
 use zx_types::{
     ZX_WAIT_ASYNC_BOOT_TIMESTAMP, ZX_WAIT_ASYNC_EDGE, ZX_WAIT_ASYNC_TIMESTAMP, zx_signals_t,
 };
@@ -41,13 +40,10 @@ pub(super) enum SignalObserverType {
 /// particular `Dispatcher`.
 ///
 /// Implementations must be thread compatible, but need not be thread safe.
-///
-/// `zircon/kernel/object/include/object/signal_observer.h` mirrors this layout so C++
-/// `Dispatcher` can manage its intrusive `observers_` list directly.
 #[derive(fbl::DoublyLinkedListContainable)]
 #[repr(C, align(8))]
 pub(super) struct SignalObserver {
-    /// Intrusive list node managed by `Dispatcher::observers_` under `Dispatcher`'s lock.
+    /// Intrusive list node managed by `Dispatcher::observers` under `Dispatcher`'s lock.
     #[dll_node]
     node: DoublyLinkedListNode<SignalObserver>,
     /// Watched signal mask, guarded by `Dispatcher`'s lock.
@@ -60,25 +56,6 @@ pub(super) struct SignalObserver {
     handle: UnsafeCell<*const c_void>,
 }
 
-zr::static_assert_size_and_align!(
-    SignalObserver,
-    object_constants::kSignalObserverSize,
-    object_constants::kSignalObserverAlign,
-);
-zr::static_assert!(
-    core::mem::offset_of!(SignalObserver, node) == object_constants::kSignalObserverNodeOffset
-);
-zr::static_assert!(
-    core::mem::offset_of!(SignalObserver, triggering_signals)
-        == object_constants::kSignalObserverTriggeringSignalsOffset
-);
-zr::static_assert!(
-    core::mem::offset_of!(SignalObserver, options)
-        == object_constants::kSignalObserverOptionsOffset
-);
-zr::static_assert!(
-    core::mem::offset_of!(SignalObserver, handle) == object_constants::kSignalObserverHandleOffset
-);
 zr::static_assert!(
     ((ZX_WAIT_ASYNC_TIMESTAMP | ZX_WAIT_ASYNC_EDGE | ZX_WAIT_ASYNC_BOOT_TIMESTAMP)
         & SignalObserver::TYPE_MASK)
@@ -137,6 +114,52 @@ impl SignalObserver {
         raw_options & Self::OPTIONS_MASK
     }
 
+    /// Records the watched handle identity and signal mask before linking `observer` into a
+    /// `Dispatcher::observers` list.
+    ///
+    /// # Safety
+    ///
+    /// - `observer` must point to a valid, live [`SignalObserver`] not currently linked in any
+    ///   `Dispatcher::observers` list.
+    /// - The watched `Dispatcher`'s lock must be held by the caller.
+    #[inline]
+    pub(super) unsafe fn set_registration(
+        observer: *mut Self,
+        handle: *const c_void,
+        triggering_signals: zx_signals_t,
+    ) {
+        // SAFETY: `observer` is valid and unlinked, and the caller holds the watched
+        // `Dispatcher`'s lock which exclusively guards `handle` and `triggering_signals`.
+        unsafe {
+            *(*observer).handle.get() = handle;
+            *(*observer).triggering_signals.get() = triggering_signals;
+        }
+    }
+
+    /// Returns the watched handle identity stored on `observer`.
+    ///
+    /// # Safety
+    ///
+    /// - `observer` must point to a valid, live [`SignalObserver`].
+    /// - The watched `Dispatcher`'s lock must be held by the caller.
+    #[inline]
+    pub(super) unsafe fn handle(observer: *const Self) -> *const c_void {
+        // SAFETY: `observer` is valid and the caller holds the watched `Dispatcher`'s lock.
+        unsafe { *(*observer).handle.get() }
+    }
+
+    /// Returns the watched signal mask stored on `observer`.
+    ///
+    /// # Safety
+    ///
+    /// - `observer` must point to a valid, live [`SignalObserver`].
+    /// - The watched `Dispatcher`'s lock must be held by the caller.
+    #[inline]
+    pub(super) unsafe fn triggering_signals(observer: *const Self) -> zx_signals_t {
+        // SAFETY: `observer` is valid and the caller holds the watched `Dispatcher`'s lock.
+        unsafe { *(*observer).triggering_signals.get() }
+    }
+
     // The three callbacks below switch on the packed `SignalObserverType` and forward to the
     // concrete observer's handler. Concrete handlers deliberately do not reuse the base names on a
     // shared trait so they cannot be mistaken for dynamic overrides.
@@ -154,27 +177,42 @@ impl SignalObserver {
     ///   concrete observer matching its packed [`SignalObserverType`], with provenance over the
     ///   entire concrete observer allocation.
     /// - The watched `Dispatcher`'s lock must be held by the caller, and `observer` must already
-    ///   have been unlinked (or never linked) from `Dispatcher::observers_`.
-    /// - Because concrete handlers (such as [`PortObserver::on_match`]) may destroy `observer`
-    ///   before returning, `observer` must not be accessed after this call returns.
+    ///   have been unlinked (or never linked) from `Dispatcher::observers`.
+    /// - All preconditions of the concrete observer's match handler (such as
+    ///   [`WaitSignalObserver::on_match_impl`]'s live `Event`, [`RootJobObserver::on_match_impl`]'s
+    ///   at-most-once non-reentrant invocation, or `CallbackSignalObserver`'s callback context)
+    ///   must hold.
+    /// - Concrete handlers (such as [`PortObserver::on_match`]) may destroy `observer` before
+    ///   returning, so `observer` must not be accessed after this call returns.
     #[inline]
     pub(super) unsafe fn on_match(
         observer: *mut Self,
         signals: zx_signals_t,
         queue_to_own: Option<&OwnedWaitQueue>,
     ) {
-        // SAFETY: `observer` is valid at entry; copying `options` out before dispatching ensures
-        // `observer` is never dereferenced after a self-deleting handler (such as
-        // `PortObserver::on_match`) runs. Each arm casts `observer` to the offset-0 concrete type
-        // identified by `observer_type` while preserving whole-allocation provenance, and the
+        // Copy `options` out before dispatching so `observer` is never dereferenced after a
+        // self-deleting handler (such as `PortObserver::on_match`) returns.
+        // SAFETY: `observer` is a valid, live `SignalObserver` constructed via `Self::new` and the
         // caller holds the watched `Dispatcher`'s lock.
-        unsafe {
+        let (raw_options, observer_type) = unsafe {
             let raw_options = *(*observer).options.get();
-            match Self::observer_type(raw_options) {
-                SignalObserverType::WaitSignal => {
+            (raw_options, Self::observer_type(raw_options))
+        };
+        match observer_type {
+            SignalObserverType::WaitSignal => {
+                // SAFETY: Caller upholds the `SignalObserver::on_match` preconditions, and the
+                // packed tag identifies `observer` as the offset-0 base of a live
+                // `WaitSignalObserver` with whole-allocation provenance and a live, unaliased
+                // `event`.
+                unsafe {
                     WaitSignalObserver::on_match_impl(observer.cast(), signals, queue_to_own);
                 }
-                SignalObserverType::Port => {
+            }
+            SignalObserverType::Port => {
+                // SAFETY: Caller upholds the `SignalObserver::on_match` preconditions, and the
+                // packed tag identifies `observer` as the offset-0 base of a live `PortObserver`
+                // with whole-allocation provenance; `observer` is not accessed after this call.
+                unsafe {
                     PortObserver::on_match(
                         observer.cast(),
                         Self::unpack_options(raw_options),
@@ -182,12 +220,24 @@ impl SignalObserver {
                         queue_to_own,
                     );
                 }
-                SignalObserverType::RootJob => {
-                    core::hint::cold_path();
+            }
+            SignalObserverType::RootJob => {
+                core::hint::cold_path();
+                // SAFETY: Caller upholds the `SignalObserver::on_match` preconditions (including
+                // single, non-reentrant invocation per registration), and the packed tag identifies
+                // `observer` as the offset-0 `signal_observer` field of a live
+                // `RootJobObserverInner` with whole-allocation provenance.
+                unsafe {
                     RootJobObserver::on_match_impl(observer, signals, queue_to_own);
                 }
-                #[cfg(ktest)]
-                SignalObserverType::Callback => {
+            }
+            #[cfg(ktest)]
+            SignalObserverType::Callback => {
+                // SAFETY: Caller upholds the `SignalObserver::on_match` preconditions (including
+                // the callback context invariant), and the packed tag identifies `observer` as the
+                // offset-0 base of a live `CallbackSignalObserver` with whole-allocation
+                // provenance.
+                unsafe {
                     CallbackSignalObserver::on_match_impl(
                         observer.cast_const().cast(),
                         signals,
@@ -213,31 +263,51 @@ impl SignalObserver {
     ///   concrete observer matching its packed [`SignalObserverType`], with provenance over the
     ///   entire concrete observer allocation.
     /// - The watched `Dispatcher`'s lock must be held by the caller, and `observer` must already
-    ///   have been unlinked from `Dispatcher::observers_`.
-    /// - Because concrete handlers (such as [`PortObserver::on_cancel`]) may destroy `observer`
-    ///   before returning, `observer` must not be accessed after this call returns.
+    ///   have been unlinked from `Dispatcher::observers`.
+    /// - All preconditions of the concrete observer's cancellation handler (such as
+    ///   [`WaitSignalObserver::on_cancel_impl`]'s live `Event` or `CallbackSignalObserver`'s
+    ///   callback context) must hold.
+    /// - Concrete handlers (such as [`PortObserver::on_cancel`]) may destroy `observer` before
+    ///   returning, so `observer` must not be accessed after this call returns.
     #[inline]
     pub(super) unsafe fn on_cancel(observer: *mut Self, signals: zx_signals_t) {
-        // SAFETY: `observer` is valid at entry; copying `options` out before dispatching ensures
-        // `observer` is never dereferenced after a self-deleting handler (such as
-        // `PortObserver::on_cancel`) runs. Each arm casts `observer` to the offset-0 concrete type
-        // identified by `observer_type` while preserving whole-allocation provenance, and the
+        // Copy `options` out before dispatching so `observer` is never dereferenced after a
+        // self-deleting handler (such as `PortObserver::on_cancel`) returns.
+        // SAFETY: `observer` is a valid, live `SignalObserver` constructed via `Self::new` and the
         // caller holds the watched `Dispatcher`'s lock.
-        unsafe {
+        let observer_type = unsafe {
             let raw_options = *(*observer).options.get();
-            match Self::observer_type(raw_options) {
-                SignalObserverType::WaitSignal => {
+            Self::observer_type(raw_options)
+        };
+        match observer_type {
+            SignalObserverType::WaitSignal => {
+                // SAFETY: Caller upholds the `SignalObserver::on_cancel` preconditions, and the
+                // packed tag identifies `observer` as the offset-0 base of a live
+                // `WaitSignalObserver` with whole-allocation provenance and a live, unaliased
+                // `event`.
+                unsafe {
                     WaitSignalObserver::on_cancel_impl(observer.cast(), signals);
                 }
-                SignalObserverType::Port => {
+            }
+            SignalObserverType::Port => {
+                // SAFETY: Caller upholds the `SignalObserver::on_cancel` preconditions, and the
+                // packed tag identifies `observer` as the offset-0 base of a live `PortObserver`
+                // with whole-allocation provenance; `observer` is not accessed after this call.
+                unsafe {
                     PortObserver::on_cancel(observer.cast(), signals);
                 }
-                SignalObserverType::RootJob => {
-                    core::hint::cold_path();
-                    RootJobObserver::on_cancel_impl(observer, signals);
-                }
-                #[cfg(ktest)]
-                SignalObserverType::Callback => {
+            }
+            SignalObserverType::RootJob => {
+                core::hint::cold_path();
+                RootJobObserver::on_cancel_impl(observer, signals);
+            }
+            #[cfg(ktest)]
+            SignalObserverType::Callback => {
+                // SAFETY: Caller upholds the `SignalObserver::on_cancel` preconditions (including
+                // the callback context invariant), and the packed tag identifies `observer` as the
+                // offset-0 base of a live `CallbackSignalObserver` with whole-allocation
+                // provenance.
+                unsafe {
                     CallbackSignalObserver::on_cancel_impl(observer.cast_const().cast(), signals);
                 }
             }
@@ -256,25 +326,34 @@ impl SignalObserver {
     ///   concrete observer matching its packed [`SignalObserverType`], with provenance over the
     ///   entire concrete observer allocation.
     /// - The watched `Dispatcher`'s lock must be held by the caller.
+    /// - All preconditions of the concrete observer's key-matching handler (such as
+    ///   `CallbackSignalObserver`'s callback context under `#[cfg(ktest)]`) must hold.
     #[inline]
     pub(super) unsafe fn matches_key(observer: *const Self, port: *const c_void, key: u64) -> bool {
-        // Only port observers carry a (port, key) identity; every other observer type never
-        // matches.
-        // SAFETY: `observer` is valid at entry, and each arm casts `observer` to the offset-0
-        // concrete type identified by `observer_type` while preserving whole-allocation
-        // provenance.
-        unsafe {
+        // Only port observers (and test callback observers) carry a (port, key) identity; every
+        // other observer type never matches.
+        // SAFETY: `observer` is a valid, live `SignalObserver` constructed via `Self::new` and the
+        // caller holds the watched `Dispatcher`'s lock.
+        let observer_type = unsafe {
             let raw_options = *(*observer).options.get();
-            match Self::observer_type(raw_options) {
-                SignalObserverType::Port => {
-                    (*observer.cast::<PortObserver>()).matches_key(port, key)
-                }
-                #[cfg(ktest)]
-                SignalObserverType::Callback => {
-                    (*observer.cast::<CallbackSignalObserver>()).matches_key_impl(port, key)
-                }
-                SignalObserverType::WaitSignal | SignalObserverType::RootJob => false,
+            Self::observer_type(raw_options)
+        };
+        match observer_type {
+            SignalObserverType::Port => {
+                // SAFETY: Caller upholds the `SignalObserver::matches_key` preconditions, and the
+                // packed tag identifies `observer` as the offset-0 base of a live `PortObserver`
+                // with whole-allocation provenance.
+                unsafe { (*observer.cast::<PortObserver>()).matches_key(port, key) }
             }
+            #[cfg(ktest)]
+            SignalObserverType::Callback => {
+                // SAFETY: Caller upholds the `SignalObserver::matches_key` preconditions
+                // (including `CallbackSignalObserver`'s callback context invariant), and the
+                // packed tag identifies `observer` as the offset-0 base of a live
+                // `CallbackSignalObserver` with whole-allocation provenance.
+                unsafe { (*observer.cast::<CallbackSignalObserver>()).matches_key_impl(port, key) }
+            }
+            SignalObserverType::WaitSignal | SignalObserverType::RootJob => false,
         }
     }
 }
@@ -297,7 +376,7 @@ zr::static_assert!(core::mem::offset_of!(CallbackSignalObserver, base) == 0);
 #[cfg(ktest)]
 impl CallbackSignalObserver {
     /// Creates a new `CallbackSignalObserver` with null context (updated via [`Self::set_ctx`]
-    /// once pinned on the caller's stack).
+    /// once pinned in place).
     pub(super) fn new(
         on_match: unsafe fn(*const c_void, zx_signals_t),
         on_cancel: unsafe fn(*const c_void, zx_signals_t),
@@ -326,12 +405,13 @@ impl CallbackSignalObserver {
         core::ptr::from_ref(self).cast::<SignalObserver>().cast_mut()
     }
 
-    /// Reached through [`SignalObserver::on_match`] static dispatch.
+    /// Handles matched-signal notifications dispatched by [`SignalObserver::on_match`].
     ///
     /// # Safety
     ///
-    /// `this` must point to a valid, live `CallbackSignalObserver` whose `ctx` satisfies the
-    /// safety contract of its `on_match` callback.
+    /// - The caller must uphold the [`SignalObserver::on_match`] preconditions.
+    /// - `this` must point to a valid, live `CallbackSignalObserver` whose `ctx` satisfies the
+    ///   safety contract of its `on_match` callback.
     unsafe fn on_match_impl(
         this: *const Self,
         signals: zx_signals_t,
@@ -345,12 +425,13 @@ impl CallbackSignalObserver {
         }
     }
 
-    /// Reached through [`SignalObserver::on_cancel`] static dispatch.
+    /// Handles handle-cancellation notifications dispatched by [`SignalObserver::on_cancel`].
     ///
     /// # Safety
     ///
-    /// `this` must point to a valid, live `CallbackSignalObserver` whose `ctx` satisfies the
-    /// safety contract of its `on_cancel` callback.
+    /// - The caller must uphold the [`SignalObserver::on_cancel`] preconditions.
+    /// - `this` must point to a valid, live `CallbackSignalObserver` whose `ctx` satisfies the
+    ///   safety contract of its `on_cancel` callback.
     unsafe fn on_cancel_impl(this: *const Self, signals: zx_signals_t) {
         // SAFETY: `this` points to a live `CallbackSignalObserver` and caller upholds the
         // callback's context invariant.
@@ -360,13 +441,15 @@ impl CallbackSignalObserver {
         }
     }
 
-    /// Reached through [`SignalObserver::matches_key`] static dispatch.
+    /// Handles key-matching queries dispatched by [`SignalObserver::matches_key`].
     ///
     /// # Safety
     ///
-    /// `self.ctx` must satisfy the safety contract of `self.matches_key`.
+    /// - The caller must uphold the [`SignalObserver::matches_key`] preconditions.
+    /// - `self.ctx` must satisfy the safety contract of `self.matches_key`.
     unsafe fn matches_key_impl(&self, port: *const c_void, key: u64) -> bool {
-        // SAFETY: Caller upholds the callback's context invariant.
+        // SAFETY: Caller upholds the `SignalObserver::matches_key` and callback context
+        // preconditions.
         unsafe { (self.matches_key)(self.ctx.get(), port, key) }
     }
 }

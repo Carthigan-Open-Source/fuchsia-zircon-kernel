@@ -13,7 +13,6 @@ extern "C" {
 void rust_io_buffer_dispatcher_state_init(void* state, void* holder, size_t endpoint_id,
                                           void* shared_state);
 void rust_io_buffer_dispatcher_state_destroy(void* state);
-Lock<CriticalMutex>* rust_io_buffer_dispatcher_state_get_lock(const void* state);
 }  // extern "C"
 
 IoBufferDispatcher::IoBufferDispatcher(void* holder, IobEndpointId endpoint_id, void* shared_state)
@@ -35,5 +34,4 @@ void IoBufferDispatcher::ChildObserver::OnZeroChild() {
   rust_io_buffer_dispatcher_on_zero_child(disp);
 }
 
-IMPLEMENT_DISPATCHER_RUST_STATE(IoBufferDispatcher, rust_io_buffer_dispatcher_state_get_lock,
-                                rust_io_buffer_dispatcher_state_destroy)
+IMPLEMENT_DISPATCHER_RUST_STATE(IoBufferDispatcher, rust_io_buffer_dispatcher_state_destroy)

@@ -5,93 +5,79 @@
 // https://opensource.org/licenses/MIT
 
 use super::dispatcher::{Dispatcher, DispatcherOps};
-use super::port_dispatcher::PortDispatcher;
 use super::signal_observer::SignalObserver;
 use crate::kernel::deferred_deleter::DeferredDeleteNode;
 use core::ptr::NonNull;
+use fbl::DoublyLinkedList;
+use pin_init::PinInit;
 
 unsafe extern "C" {
-    pub(crate) fn cpp_dispatcher_clear_signals(
-        dispatcher: *const Dispatcher,
-        signals: zx_types::zx_signals_t,
-    );
-    pub(crate) fn cpp_dispatcher_update_state(
-        dispatcher: *const Dispatcher,
-        clear_mask: u32,
-        set_mask: u32,
-        strobe_mask: u32,
-    );
-    pub(crate) fn cpp_dispatcher_update_state_locked(
-        dispatcher: *const Dispatcher,
-        clear_mask: u32,
-        set_mask: u32,
-        strobe_mask: u32,
-    );
-    pub(crate) fn cpp_dispatcher_raise_signals_locked(
-        dispatcher: *const Dispatcher,
-        signals: zx_types::zx_signals_t,
-    ) -> zx_types::zx_signals_t;
-    pub(crate) fn cpp_dispatcher_notify_observers_locked(
-        dispatcher: *const Dispatcher,
-        signals: zx_types::zx_signals_t,
-        queue_to_own: *mut core::ffi::c_void,
-    );
-    pub(crate) fn cpp_dispatcher_signals_state_locked(
-        dispatcher: *const Dispatcher,
-    ) -> zx_types::zx_signals_t;
-    pub(crate) fn cpp_dispatcher_get_ref_counted(
-        dispatcher: *const Dispatcher,
-    ) -> *mut core::ffi::c_void;
-    pub(crate) fn cpp_dispatcher_get_koid(dispatcher: *const Dispatcher) -> zx_types::zx_koid_t;
-    pub(crate) fn cpp_dispatcher_recycle(dispatcher: *const Dispatcher);
+    pub(crate) fn cpp_dispatcher_recycle(dispatcher: *mut Dispatcher);
     pub(super) fn cpp_dispatcher_get_delete_node(
         disp: NonNull<Dispatcher>,
     ) -> NonNull<DeferredDeleteNode>;
     pub(super) fn cpp_dispatcher_destroy_deferred(disp: NonNull<Dispatcher>);
-    pub(super) fn cpp_dispatcher_add_observer(
-        dispatcher: *const Dispatcher,
-        observer: *mut SignalObserver,
-        handle: *const core::ffi::c_void,
-        signals: zx_types::zx_signals_t,
-    ) -> zx_types::zx_status_t;
-    pub(super) fn cpp_dispatcher_remove_observer(
-        dispatcher: *const Dispatcher,
-        observer: *mut SignalObserver,
-        out_signals: *mut zx_types::zx_signals_t,
-    ) -> bool;
-    pub(crate) fn cpp_dispatcher_current_handle_count(dispatcher: *const Dispatcher) -> u32;
-    pub(crate) fn cpp_dispatcher_increment_handle_count(dispatcher: *const Dispatcher);
-    pub(crate) fn cpp_dispatcher_decrement_handle_count(dispatcher: *const Dispatcher) -> bool;
-    pub(crate) fn cpp_dispatcher_cancel(
-        dispatcher: *const Dispatcher,
-        handle: *const core::ffi::c_void,
-    );
-    pub(crate) fn cpp_dispatcher_cancel_by_key(
-        dispatcher: *const Dispatcher,
-        handle: *const core::ffi::c_void,
-        port: *const PortDispatcher,
-        key: u64,
-    ) -> bool;
-    pub(crate) fn cpp_dispatcher_make_port_observer(
-        dispatcher: *const Dispatcher,
-        options: u32,
-        handle: *const core::ffi::c_void,
-        signals: zx_types::zx_signals_t,
-        key: u64,
-        port: *const PortDispatcher,
-    ) -> zx_types::zx_status_t;
-    pub(super) fn cpp_dispatcher_poll_signals(
-        dispatcher: *const Dispatcher,
-    ) -> zx_types::zx_signals_t;
 }
 
-/// Returns whether `dispatcher` supports waiting on signals, for the C++
-/// `Dispatcher::is_waitable()`.
+/// Exposes the provenance of the allocation that holds a freshly constructed C++ `Dispatcher`, so
+/// that Rust concrete facades and `<Dispatcher as Recyclable>::recycle` (whose references or
+/// `RefPtr::from_ref` pointers grant access only to the 48-byte `Dispatcher` base) can recover
+/// provenance over the enclosing C++ subclass allocation via
+/// `core::ptr::with_exposed_provenance[_mut]`.
 ///
-/// This takes no lock and does not block: C++ calls it with the lock of `dispatcher` held.
+/// The C++ `Dispatcher` constructor calls this through the `extern "C"` declaration in
+/// `zircon/kernel/object/include/object/dispatcher.h`.
 #[unsafe(no_mangle)]
-extern "C" fn rust_dispatcher_is_waitable(dispatcher: &Dispatcher) -> bool {
-    dispatcher.is_waitable()
+extern "C" fn rust_dispatcher_expose_provenance(dispatcher: *const Dispatcher) {
+    let _ = dispatcher.expose_provenance();
+}
+
+/// Initializes `Dispatcher::observers` in place for the C++ `Dispatcher` constructor.
+///
+/// # Safety
+///
+/// `observers` must be non-null, properly aligned, and point to writable uninitialized storage for
+/// a `DoublyLinkedList<*mut SignalObserver>` that stays pinned in place until
+/// [`rust_dispatcher_observers_destroy`] runs.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_dispatcher_observers_init(
+    observers: *mut DoublyLinkedList<*mut SignalObserver>,
+) {
+    // SAFETY: `__pinned_init` is used directly because `InPlaceWrite::write_pin_init` requires
+    // `&'static mut MaybeUninit<T>`. The caller guarantees `observers` is valid, aligned, writable
+    // uninitialized storage that remains pinned until `rust_dispatcher_observers_destroy`.
+    let Ok(()) = unsafe { DoublyLinkedList::new().__pinned_init(observers) };
+}
+
+/// Destroys `Dispatcher::observers` in place for the C++ `Dispatcher` destructor.
+///
+/// # Safety
+///
+/// `observers` must point to a pinned `DoublyLinkedList<*mut SignalObserver>` initialized by
+/// [`rust_dispatcher_observers_init`] with exclusive access, and must not be accessed again after
+/// this call.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_dispatcher_observers_destroy(
+    observers: *mut DoublyLinkedList<*mut SignalObserver>,
+) {
+    // SAFETY: Caller guarantees exclusive access to an initialized, pinned
+    // `DoublyLinkedList<*mut SignalObserver>` that will not be accessed again.
+    unsafe {
+        core::ptr::drop_in_place(observers);
+    }
+}
+
+/// Returns the KOID of `dispatcher`, for the C++ `Dispatcher::get_koid()`.
+#[unsafe(no_mangle)]
+extern "C" fn rust_dispatcher_get_koid(dispatcher: &Dispatcher) -> zx_types::zx_koid_t {
+    dispatcher.get_koid()
+}
+
+/// Returns the current handle count of `dispatcher`, for the C++
+/// `Dispatcher::current_handle_count()`.
+#[unsafe(no_mangle)]
+extern "C" fn rust_dispatcher_current_handle_count(dispatcher: &Dispatcher) -> u32 {
+    dispatcher.current_handle_count()
 }
 
 /// Tells `dispatcher` that its last handle has gone away, for the C++

@@ -23,7 +23,6 @@ void rust_interrupt_dispatcher_state_init(void* state, const InterruptDispatcher
                                           uint32_t flags, uint32_t options);
 void rust_interrupt_dispatcher_teardown(const InterruptDispatcher* disp);
 void rust_interrupt_dispatcher_state_destroy(void* state);
-Lock<CriticalMutex>* rust_interrupt_dispatcher_state_get_lock(const void* state);
 
 }  // extern "C"
 
@@ -31,9 +30,6 @@ class InterruptDispatcher final : public Dispatcher, public fbl::Recyclable<Inte
  public:
   ~InterruptDispatcher() final;
   InterruptDispatcher& operator=(const InterruptDispatcher&) = delete;
-
- protected:
-  Lock<CriticalMutex>* get_lock() const final;
 
  private:
   friend class fbl::Recyclable<InterruptDispatcher>;

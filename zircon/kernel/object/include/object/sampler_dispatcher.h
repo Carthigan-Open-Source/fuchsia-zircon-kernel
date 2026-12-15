@@ -25,9 +25,6 @@ class SamplerDispatcher final : public Dispatcher, public fbl::Recyclable<Sample
  public:
   ~SamplerDispatcher() final;
 
- protected:
-  Lock<CriticalMutex>* get_lock() const final;
-
  private:
   friend class fbl::Recyclable<SamplerDispatcher>;
   void fbl_recycle() { Dispatcher::fbl_recycle(); }

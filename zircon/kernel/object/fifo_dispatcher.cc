@@ -10,7 +10,6 @@ extern "C" {
 void rust_fifo_dispatcher_state_init(void* state, void* holder, uint32_t count, uint32_t elem_size,
                                      void* data);
 void rust_fifo_dispatcher_state_destroy(void* state);
-Lock<CriticalMutex>* rust_fifo_dispatcher_state_get_lock(const void* state);
 }  // extern "C"
 
 FifoDispatcher::FifoDispatcher(void* holder, uint32_t count, uint32_t elem_size, void* data)
@@ -19,5 +18,4 @@ FifoDispatcher::FifoDispatcher(void* holder, uint32_t count, uint32_t elem_size,
   rust_fifo_dispatcher_state_init(&opaque_storage_, holder, count, elem_size, data);
 }
 
-IMPLEMENT_DISPATCHER_RUST_STATE(FifoDispatcher, rust_fifo_dispatcher_state_get_lock,
-                                rust_fifo_dispatcher_state_destroy)
+IMPLEMENT_DISPATCHER_RUST_STATE(FifoDispatcher, rust_fifo_dispatcher_state_destroy)

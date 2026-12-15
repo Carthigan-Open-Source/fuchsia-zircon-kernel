@@ -186,7 +186,6 @@ kernel_rust_mod("object-rs") {
     "sampler_dispatcher.rs",
     "sampler_dispatcher_ffi.rs",
     "signal_observer.rs",
-    "signal_observer_ffi.rs",
     "singleton.rs",
     "socket_dispatcher.rs",
     "socket_dispatcher_ffi.rs",

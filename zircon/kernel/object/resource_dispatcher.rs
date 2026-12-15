@@ -277,21 +277,6 @@ impl ResourceDispatcherState {
         })
     }
 
-    /// Returns a reference to the enclosing `ResourceDispatcher`.
-    ///
-    /// # Safety
-    ///
-    /// The caller must ensure that `self` is embedded in a valid `ResourceDispatcher` at
-    /// `kResourceDispatcherStateOffset`.
-    unsafe fn dispatcher(&self) -> &ResourceDispatcher {
-        unsafe {
-            &*ptr::from_ref(self)
-                .cast::<u8>()
-                .sub(kResourceDispatcherStateOffset)
-                .cast::<ResourceDispatcher>()
-        }
-    }
-
     /// Copies the resource name into `out_name`.
     pub fn get_name(&self, out_name: &mut [u8; ZX_MAX_NAME_LEN]) {
         *out_name = self.name;
@@ -301,17 +286,10 @@ impl ResourceDispatcherState {
 #[pinned_drop]
 impl PinnedDrop for ResourceDispatcherState {
     fn drop(self: Pin<&mut Self>) {
+        // By the time the state is dropped, `ResourceDispatcher::unlink` has already removed this
+        // resource from `ResourceStorage::resource_list`, so nothing else can reach this state.
+        debug_assert!(!self.node.in_container());
         DISPATCHER_RESOURCE_DESTROY_COUNT.add(1);
-        lock!(let mut guard = ResourcesLock::lock());
-        let token = guard.as_mut().token_mut();
-        // SAFETY: `self.storage` was set at creation and points to `STATIC_STORAGE` or a stack
-        // storage that outlives the dispatcher. `ResourcesLock` ensures exclusive list mutation.
-        unsafe {
-            if let Some(storage) = self.storage.as_ref() {
-                let disp = self.dispatcher();
-                let _ = storage.guard_mu_mut(token).resource_list_mut().erase(disp);
-            }
-        }
     }
 }
 
@@ -330,6 +308,11 @@ impl ResourceDispatcher {
 }
 
 impl crate::object::DispatcherImpl for ResourceDispatcher {
+    #[inline]
+    fn get_lock(&self) -> &crate::ksync_kernel::TrackedCriticalMutex {
+        Self::get_lock(self)
+    }
+
     #[inline]
     fn is_waitable(&self) -> bool {
         Self::IS_WAITABLE
@@ -359,6 +342,38 @@ struct ResourceParams<'a> {
 }
 
 impl ResourceDispatcher {
+    /// Unlinks `this` from its [`ResourceStorage::resource_list`].
+    ///
+    /// Called from `ResourceDispatcher::~ResourceDispatcher()` before [`ResourceDispatcherState`]
+    /// is dropped, while the resource is still a complete shared object that concurrent walks of
+    /// `resource_list` under `ResourcesLock` may reach.
+    ///
+    /// # Safety
+    ///
+    /// - `this` must be non-null, properly aligned, and point to a valid, live
+    ///   `ResourceDispatcher` with provenance over the entire C++ `ResourceDispatcher` allocation.
+    /// - Must only be called once, from `ResourceDispatcher::~ResourceDispatcher()`
+    ///   (`ref_count == 0`) prior to `rust_resource_dispatcher_state_destroy`, with `ResourcesLock`
+    ///   not held by the calling thread. No un-upgraded `RefPtr` (`RefPtr::from_ref`) may be
+    ///   formed from `this`.
+    pub(super) unsafe fn unlink(this: *mut Self) {
+        // SAFETY: Caller guarantees `this` points to a valid, live `ResourceDispatcher` whose
+        // state has not yet begun destruction.
+        let storage_ptr = unsafe { (*this).state().storage };
+        lock!(let mut guard = ResourcesLock::lock());
+        let token = guard.as_mut().token_mut();
+        // SAFETY: `storage_ptr` was set at creation and points to `STATIC_STORAGE` or a test
+        // `ResourceStorage` that outlives this dispatcher. `ResourcesLock` synchronizes
+        // `resource_list`, `this` is valid, not mutably aliased (no `&mut ResourceDispatcher`
+        // exists), either unlinked or linked in `storage.resource_list` (never another list), and
+        // carries full allocation provenance.
+        unsafe {
+            if let Some(storage) = storage_ptr.as_ref() {
+                let _ = storage.guard_mu_mut(token).resource_list_mut().erase_raw(this);
+            }
+        }
+    }
+
     /// Creates a ResourceDispatcher object representing access rights to a given region of address
     /// space from a particular address space allocator.
     pub fn create(

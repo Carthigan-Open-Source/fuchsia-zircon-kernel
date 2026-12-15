@@ -29,8 +29,11 @@
 
 #define LOCAL_TRACE 0
 
-IMPLEMENT_DISPATCHER_RUST_STATE(ThreadDispatcher, rust_thread_dispatcher_state_get_lock,
-                                rust_thread_dispatcher_state_destroy)
+IMPLEMENT_DISPATCHER_RUST_STATE(ThreadDispatcher, rust_thread_dispatcher_state_destroy)
+
+Lock<CriticalMutex>* ThreadDispatcher::get_lock() const {
+  return rust_thread_dispatcher_state_get_lock(&opaque_storage_);
+}
 
 ThreadDispatcher::ThreadDispatcher(fbl::RefPtr<ProcessDispatcher> process)
     : Dispatcher(DispatcherKind::kThread, 0u) {

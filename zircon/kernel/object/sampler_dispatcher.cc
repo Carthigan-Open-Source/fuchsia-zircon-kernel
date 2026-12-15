@@ -9,7 +9,6 @@
 extern "C" {
 void rust_sampler_dispatcher_state_init(void* state, void* disp);
 void rust_sampler_dispatcher_state_destroy(void* state);
-Lock<CriticalMutex>* rust_sampler_dispatcher_state_get_lock(const void* state);
 }  // extern "C"
 
 SamplerDispatcher::SamplerDispatcher() : Dispatcher(DispatcherKind::kSampler, 0) {
@@ -17,5 +16,4 @@ SamplerDispatcher::SamplerDispatcher() : Dispatcher(DispatcherKind::kSampler, 0)
   rust_sampler_dispatcher_state_init(&opaque_storage_, this);
 }
 
-IMPLEMENT_DISPATCHER_RUST_STATE(SamplerDispatcher, rust_sampler_dispatcher_state_get_lock,
-                                rust_sampler_dispatcher_state_destroy)
+IMPLEMENT_DISPATCHER_RUST_STATE(SamplerDispatcher, rust_sampler_dispatcher_state_destroy)

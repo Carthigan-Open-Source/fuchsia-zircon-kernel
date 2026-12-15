@@ -16,7 +16,6 @@ void rust_io_buffer_shared_region_dispatcher_state_init(void* state,
                                                         const fbl::RefPtr<VmMapping>& mapping,
                                                         vaddr_t base);
 void rust_io_buffer_shared_region_dispatcher_state_destroy(void* state);
-Lock<CriticalMutex>* rust_io_buffer_shared_region_dispatcher_state_get_lock(const void* state);
 }  // extern "C"
 
 IoBufferSharedRegionDispatcher::IoBufferSharedRegionDispatcher(
@@ -28,7 +27,6 @@ IoBufferSharedRegionDispatcher::IoBufferSharedRegionDispatcher(
 }
 
 IMPLEMENT_DISPATCHER_RUST_STATE(IoBufferSharedRegionDispatcher,
-                                rust_io_buffer_shared_region_dispatcher_state_get_lock,
                                 rust_io_buffer_shared_region_dispatcher_state_destroy)
 
 extern "C" zx_status_t cpp_io_buffer_shared_region_dispatcher_create(

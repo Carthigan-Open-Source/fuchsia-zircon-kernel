@@ -9,7 +9,8 @@ use crate::kernel::deferred_deleter::drain_current;
 use crate::kernel::event::Event;
 use crate::kernel::thread::Interruptible;
 use crate::object::{
-    AutoBlocked, Blocked, HandleValue, PortDispatcher, ProcessDispatcher, WaitSignalObserver,
+    AutoBlocked, Blocked, Dispatcher, HandleValue, PortDispatcher, ProcessDispatcher,
+    WaitSignalObserver,
 };
 use crate::platform_rs::timer::InstantUnknown;
 use crate::user_copy::{UserInOutPtr, UserOutPtr};
@@ -246,8 +247,8 @@ pub fn sys_object_wait_async(
         // the port. By holding the lock we can ensure that this syscall behaves as if the port was
         // closed just *before* the syscall started or closed just *after* it has completed.
         //
-        // Second, MakeObserver takes a Handle. By holding the lock we ensure the Handle isn't
-        // destroyed out from under it.
+        // Second, Dispatcher::make_port_observer takes a HandleRef. By holding the lock we ensure
+        // the Handle isn't destroyed out from under it.
 
         let port_handle = up
             .handle_table()
@@ -267,8 +268,6 @@ pub fn sys_object_wait_async(
             return Err(Status::ACCESS_DENIED);
         }
 
-        let dispatcher = handle.dispatcher_ref();
-
-        dispatcher.make_port_observer(options, handle, signals, key, port)
+        Dispatcher::make_port_observer(options, handle, signals, key, port)
     }
 }

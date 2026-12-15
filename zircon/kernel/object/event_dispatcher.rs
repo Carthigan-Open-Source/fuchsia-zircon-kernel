@@ -78,6 +78,11 @@ impl EventDispatcher {
 
 impl crate::object::DispatcherImpl for EventDispatcher {
     #[inline]
+    fn get_lock(&self) -> &crate::ksync_kernel::TrackedCriticalMutex {
+        Self::get_lock(self)
+    }
+
+    #[inline]
     fn is_waitable(&self) -> bool {
         Self::IS_WAITABLE
     }
@@ -155,19 +160,21 @@ impl EventDispatcher {
     /// `MemoryStallEventDispatcherState` at `kMemoryStallEventDispatcherStateOffset` is
     /// initialized.
     unsafe fn memory_stall_state(&self) -> NonNull<MemoryStallEventDispatcherState> {
-        let state = core::ptr::with_exposed_provenance_mut::<MemoryStallEventDispatcherState>(
+        // `self` only grants provenance over the 48-byte `Dispatcher` base; recover provenance
+        // over the enclosing C++ `MemoryStallEventDispatcher` allocation exposed in
+        // `Dispatcher::Dispatcher()`.
+        let ptr = core::ptr::with_exposed_provenance_mut::<MemoryStallEventDispatcherState>(
             core::ptr::from_ref(self)
                 .addr()
                 .wrapping_add(object_constants::kMemoryStallEventDispatcherStateOffset),
         );
-        // SAFETY: Every concrete `Dispatcher` exposes its whole-allocation provenance in
-        // `Dispatcher::Dispatcher()` via `rust_dispatcher_expose_provenance`. By caller
-        // precondition, `self` points to the base of a live `MemoryStallEventDispatcher`
-        // allocation. The C++ constructor statically asserts via `DISPATCHER_VERIFY_OFFSET` that
-        // `opaque_storage_` lies at `kMemoryStallEventDispatcherStateOffset` within that
-        // allocation, and `OpaqueStorage` guarantees non-null alignment matching
-        // `kMemoryStallEventDispatcherStateAlign`.
-        unsafe { NonNull::new_unchecked(state) }
+        // SAFETY: By caller precondition, `self` points to the base of a live
+        // `MemoryStallEventDispatcher` allocation whose provenance was exposed by
+        // `rust_dispatcher_expose_provenance`. The C++ constructor statically asserts via
+        // `DISPATCHER_VERIFY_OFFSET` that `opaque_storage_` lies at
+        // `kMemoryStallEventDispatcherStateOffset` within that allocation, and `OpaqueStorage`
+        // guarantees non-null alignment matching `kMemoryStallEventDispatcherStateAlign`.
+        unsafe { NonNull::new_unchecked(ptr) }
     }
 }
 
@@ -249,15 +256,20 @@ impl MemoryStallEventDispatcherState {
     /// Returns the dispatcher this state is embedded in.
     fn dispatcher(&self) -> &EventDispatcher {
         self.canary.assert();
+        // `self` only grants provenance over `MemoryStallEventDispatcherState`; recover provenance
+        // over the enclosing C++ `MemoryStallEventDispatcher` allocation exposed in
+        // `Dispatcher::Dispatcher()`.
+        let ptr = core::ptr::with_exposed_provenance::<EventDispatcher>(
+            core::ptr::from_ref(self)
+                .addr()
+                .wrapping_sub(object_constants::kMemoryStallEventDispatcherStateOffset),
+        );
         // SAFETY: By the type invariant established in `MemoryStallEventDispatcherState::init`,
         // `self` only ever exists at byte offset `kMemoryStallEventDispatcherStateOffset` inside a
-        // live `MemoryStallEventDispatcher` allocation whose base `EventDispatcher` at offset 0
+        // live `MemoryStallEventDispatcher` allocation whose provenance was exposed by
+        // `rust_dispatcher_expose_provenance` and whose base `EventDispatcher` at offset 0
         // outlives `self`.
-        unsafe {
-            &*(self as *const Self)
-                .wrapping_byte_sub(object_constants::kMemoryStallEventDispatcherStateOffset)
-                .cast::<EventDispatcher>()
-        }
+        unsafe { &*ptr }
     }
 }
 

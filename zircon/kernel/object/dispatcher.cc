@@ -10,9 +10,6 @@
 
 #include <kernel/deferred_deleter.h>
 #include <kernel/koid.h>
-#include <kernel/mutex.h>
-#include <ktl/atomic.h>
-#include <object/port_dispatcher.h>
 
 #include <ktl/enforce.h>
 
@@ -20,20 +17,35 @@
 KCOUNTER(dispatcher_create_count, "dispatcher.create")
 KCOUNTER(dispatcher_destroy_count, "dispatcher.destroy")
 
-// Exposes the provenance of the allocation that holds |disp| to Rust, which recovers it to read
-// kind_canary_. Defined in dispatcher.rs.
-extern "C" void rust_dispatcher_expose_provenance(const Dispatcher* disp);
-
 Dispatcher::Dispatcher(DispatcherKind kind, zx_signals_t signals)
     : kind_canary_(kind), koid_(KernelObjectId::Generate()), handle_count_(0u), signals_(signals) {
-  // Rust reads the kind of a Dispatcher directly from kind_canary_, through a reference to a
-  // zero-sized facade type that does not itself grant access to any bytes of this object.
+  static_assert(sizeof(Dispatcher) == kDispatcherSize, "Dispatcher size mismatch");
+  static_assert(alignof(Dispatcher) == kDispatcherAlign, "Dispatcher align mismatch");
+  static_assert(kDispatcherRefCountOffset == sizeof(void*),
+                "Dispatcher ref_count offset must follow vptr");
+  static_assert(sizeof(fbl::RefCountedUpgradeable<Dispatcher>) ==
+                    kDispatcherKindCanaryOffset - kDispatcherRefCountOffset,
+                "Dispatcher ref_count size mismatch");
   DISPATCHER_VERIFY_MEMBER_OFFSET(Dispatcher, kind_canary_, kDispatcherKindCanaryOffset);
+  DISPATCHER_VERIFY_MEMBER_OFFSET(Dispatcher, koid_, kDispatcherKoidOffset);
+  DISPATCHER_VERIFY_MEMBER_OFFSET(Dispatcher, handle_count_, kDispatcherHandleCountOffset);
+  DISPATCHER_VERIFY_MEMBER_OFFSET(Dispatcher, signals_, kDispatcherSignalsOffset);
+  DISPATCHER_VERIFY_MEMBER_OFFSET(Dispatcher, observers_, kDispatcherObserversOffset);
+  DISPATCHER_VERIFY_MEMBER_OFFSET(Dispatcher, delete_node_, kDispatcherDeleteNodeOffset);
+  ZX_DEBUG_ASSERT(reinterpret_cast<uintptr_t>(
+                      static_cast<const fbl::RefCountedUpgradeable<Dispatcher>*>(this)) -
+                      reinterpret_cast<uintptr_t>(this) ==
+                  kDispatcherRefCountOffset);
+
+  rust_dispatcher_observers_init(&observers_);
   rust_dispatcher_expose_provenance(this);
   kcounter_add(dispatcher_create_count, 1);
 }
 
-Dispatcher::~Dispatcher() { kcounter_add(dispatcher_destroy_count, 1); }
+Dispatcher::~Dispatcher() {
+  rust_dispatcher_observers_destroy(&observers_);
+  kcounter_add(dispatcher_destroy_count, 1);
+}
 
 // The refcount of this object has reached zero: enqueue self onto the current
 // thread's deferred deletion queue to avoid deep destructor recursion on the
@@ -42,194 +54,4 @@ void Dispatcher::fbl_recycle() {
   kind_canary_.Assert();
 
   DeferredDeleter::EnqueueDispatcher(this, &delete_node_);
-}
-
-zx_status_t Dispatcher::AddObserver(SignalObserver* observer, const void* handle,
-                                    zx_signals_t signals, Dispatcher::TriggerMode trigger_mode) {
-  ZX_DEBUG_ASSERT(observer != nullptr);
-
-  if (!is_waitable()) {
-    return ZX_ERR_NOT_SUPPORTED;
-  }
-
-  Guard<CriticalMutex> guard{get_lock()};
-
-  if (trigger_mode == Dispatcher::TriggerMode::Level) {
-    // If the currently active signals already match the desired signals,
-    // just execute the match now.
-    const zx_signals_t active_signals = signals_.load(ktl::memory_order_acquire);
-    if ((active_signals & signals) != 0) {
-      observer->OnMatch(active_signals);
-      return ZX_OK;
-    }
-  }
-
-  // Otherwise, enqueue this observer.
-  observer->handle_ = handle;
-  observer->triggering_signals_ = signals;
-  observers_.push_front(observer);
-
-  return ZX_OK;
-}
-
-zx_status_t Dispatcher::MakePortObserver(uint32_t options, const Handle* handle,
-                                         zx_signals_t signals, uint64_t key, PortDispatcher* port) {
-  if (!is_waitable()) {
-    return ZX_ERR_NOT_SUPPORTED;
-  }
-
-  // Hold our lock while initializing the port observer since it has a back reference to us
-  // via |handle|. If the observer is canceled on another thread before registration is complete,
-  // that thread will try to remove the observer from our observers list.
-  Guard<CriticalMutex> guard{get_lock()};
-
-  // First, ask the port to create the observer object and register it on the port.
-  zx::result<SignalObserver*> observer = port->MakeObserver(options, handle, key, signals);
-
-  if (observer.is_error()) {
-    return observer.error_value();
-  }
-
-  if ((options & ZX_WAIT_ASYNC_EDGE) == 0) {
-    // If the currently active signals already match the desired signals,
-    // just execute the match now.
-    const zx_signals_t active_signals = signals_.load(ktl::memory_order_acquire);
-    if ((active_signals & signals) != 0) {
-      observer->OnMatch(active_signals);
-      return ZX_OK;
-    }
-  }
-
-  // Otherwise, enqueue this observer.
-  observer->handle_ = handle;
-  observer->triggering_signals_ = signals;
-  observers_.push_front(observer.value());
-
-  return ZX_OK;
-}
-
-bool Dispatcher::RemoveObserver(SignalObserver* observer, zx_signals_t* signals) {
-  kind_canary_.Assert();
-
-  ZX_DEBUG_ASSERT(is_waitable());
-  ZX_DEBUG_ASSERT(observer != nullptr);
-
-  Guard<CriticalMutex> guard{get_lock()};
-
-  if (signals != nullptr) {
-    *signals = signals_.load(ktl::memory_order_acquire);
-  }
-
-  if (observer->InContainer()) {
-    observers_.erase(*observer);
-    return true;
-  }
-
-  return false;
-}
-
-void Dispatcher::Cancel(const void* handle) {
-  kind_canary_.Assert();
-  ZX_DEBUG_ASSERT(is_waitable());
-
-  Guard<CriticalMutex> guard{get_lock()};
-
-  const zx_signals_t signals = signals_.load(ktl::memory_order_acquire);
-
-  // Cancel all observers that registered on "handle".
-  for (auto it = observers_.begin(); it != observers_.end(); /* nothing */) {
-    if (it->handle() != handle) {
-      ++it;
-      continue;
-    }
-
-    // Remove the element.
-    auto to_remove = it;
-    ++it;
-    observers_.erase(to_remove);
-    to_remove->OnCancel(signals);
-  }
-}
-
-bool Dispatcher::CancelByKey(const void* handle, const void* port, uint64_t key) {
-  kind_canary_.Assert();
-  ZX_DEBUG_ASSERT(is_waitable());
-
-  Guard<CriticalMutex> guard{get_lock()};
-
-  const zx_signals_t signals = signals_.load(ktl::memory_order_acquire);
-
-  // Cancel all observers that registered on "handle" that match the given key.
-  bool remove_performed = false;
-  for (auto it = observers_.begin(); it != observers_.end(); /* nothing */) {
-    if (it->handle() != handle || !it->MatchesKey(port, key)) {
-      ++it;
-      continue;
-    }
-
-    // Remove the element.
-    auto to_remove = it;
-    ++it;
-    observers_.erase(to_remove);
-    to_remove->OnCancel(signals);
-    remove_performed = true;
-  }
-
-  return remove_performed;
-}
-
-void Dispatcher::UpdateState(zx_signals_t clear_mask, zx_signals_t set_mask,
-                             zx_signals_t strobe_mask) {
-  kind_canary_.Assert();
-
-  if (set_mask == 0 && strobe_mask == 0) {
-    ClearSignals(clear_mask);
-    return;
-  }
-
-  Guard<CriticalMutex> guard{get_lock()};
-
-  UpdateStateLocked(clear_mask, set_mask, strobe_mask);
-}
-
-void Dispatcher::NotifyObserversLocked(zx_signals_t signals, void* queue_to_own) {
-  for (auto it = observers_.begin(); it != observers_.end(); /* nothing */) {
-    // Ignore observers that don't need to be notified.
-    if ((it->triggering_signals_ & signals) == 0) {
-      ++it;
-      continue;
-    }
-
-    auto to_remove = it;
-    ++it;
-    observers_.erase(to_remove);
-    to_remove->OnMatch(signals, queue_to_own);
-  }
-}
-
-void Dispatcher::UpdateStateLocked(zx_signals_t clear_mask, zx_signals_t set_mask,
-                                   zx_signals_t strobe_mask) {
-  ZX_DEBUG_ASSERT(is_waitable());
-
-  zx_signals_t previous = signals_.load(ktl::memory_order_acquire);
-  zx_signals_t updated;
-  do {
-    updated = (previous & ~clear_mask) | set_mask;
-  } while (!signals_.compare_exchange_strong(previous, updated, ktl::memory_order_acq_rel,
-                                             ktl::memory_order_relaxed));
-
-  // Because an observer can only be triggered when a signal transitions from inactive to
-  // active or when a signal is strobed, there is no need to look for matching observers
-  // unless we are in one of those two cases.
-  const zx_signals_t newly_active = set_mask & ~previous;
-  if (newly_active == 0 && strobe_mask == 0) {
-    return;
-  }
-
-  NotifyObserversLocked(updated | strobe_mask, nullptr);
-}
-
-zx_signals_t Dispatcher::PollSignals() const {
-  Guard<CriticalMutex> guard{get_lock()};
-  return GetSignalsStateLocked();
 }

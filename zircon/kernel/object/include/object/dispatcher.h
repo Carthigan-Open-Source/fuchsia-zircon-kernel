@@ -18,48 +18,32 @@
 #include <zircon/types.h>
 
 #include <fbl/canary.h>
-#include <fbl/intrusive_double_list.h>
 #include <fbl/macros.h>
 #include <fbl/recycler.h>
 #include <fbl/ref_counted.h>
 #include <fbl/ref_counted_upgradeable.h>
 #include <fbl/ref_ptr.h>
 #include <kernel/deferred_deleter.h>
-#include <kernel/lockdep.h>
-#include <kernel/mutex.h>
+#include <kernel/ffi.h>
 #include <kernel/spinlock.h>
+#include <ktl/atomic.h>
 #include <ktl/type_traits.h>
 #include <ktl/unique_ptr.h>
 #include <ktl/utility.h>
 #include <object/handle.h>
-#include <object/signal_observer.h>
 
 class Dispatcher;
-class PortDispatcher;
 
 extern "C" {
-void cpp_dispatcher_clear_signals(Dispatcher* disp, zx_signals_t signals);
-void* cpp_dispatcher_get_ref_counted(const Dispatcher* disp);
-zx_koid_t cpp_dispatcher_get_koid(const Dispatcher* disp);
 void cpp_dispatcher_recycle(Dispatcher* disp);
 DeferredDeleteNode* cpp_dispatcher_get_delete_node(Dispatcher* disp);
 void cpp_dispatcher_destroy_deferred(Dispatcher* disp);
-zx_status_t cpp_dispatcher_add_observer(Dispatcher* dispatcher, SignalObserver* observer,
-                                        const void* handle, zx_signals_t signals);
-bool cpp_dispatcher_remove_observer(Dispatcher* dispatcher, SignalObserver* observer,
-                                    zx_signals_t* out_signals);
-uint32_t cpp_dispatcher_current_handle_count(const Dispatcher* disp);
-void cpp_dispatcher_increment_handle_count(Dispatcher* disp);
-bool cpp_dispatcher_decrement_handle_count(Dispatcher* disp);
-void cpp_dispatcher_cancel(Dispatcher* disp, const void* handle);
-bool cpp_dispatcher_cancel_by_key(Dispatcher* disp, const void* handle, const void* port,
-                                  uint64_t key);
-zx_signals_t cpp_dispatcher_poll_signals(const Dispatcher* disp);
 
-// The behavior of each concrete dispatcher class is implemented in Rust, by its DispatcherImpl
-// (see dispatcher.rs). These dispatch on the DispatcherKind of |disp|, for the C++ callers that
-// remain.
-bool rust_dispatcher_is_waitable(const Dispatcher* disp);
+void rust_dispatcher_expose_provenance(const Dispatcher* disp);
+void rust_dispatcher_observers_init(void* observers);
+void rust_dispatcher_observers_destroy(void* observers);
+zx_koid_t rust_dispatcher_get_koid(const Dispatcher* disp);
+uint32_t rust_dispatcher_current_handle_count(const Dispatcher* disp);
 void rust_dispatcher_on_zero_handles(Dispatcher* disp);
 }
 
@@ -83,9 +67,8 @@ struct DispatchTag;
       #Class " must inherit fbl::Recyclable<" #Class ">");                                       \
   DISPATCHER_VERIFY_MEMBER_OFFSET(Class, opaque_storage_, offset_const)
 
-#define IMPLEMENT_DISPATCHER_RUST_STATE(Class, get_lock_fn, destroy_fn) \
-  Class::~Class() { destroy_fn(&opaque_storage_); }                     \
-  Lock<CriticalMutex>* Class::get_lock() const { return get_lock_fn(&opaque_storage_); }
+#define IMPLEMENT_DISPATCHER_RUST_STATE(Class, destroy_fn) \
+  Class::~Class() { destroy_fn(&opaque_storage_); }
 
 // Names the concrete class of a Dispatcher.
 //
@@ -193,20 +176,6 @@ DECLARE_DISPTAG(VmObjectDispatcher, ZX_OBJ_TYPE_VMO)
 
 #undef DECLARE_DISPTAG
 
-extern "C" {
-void cpp_dispatcher_update_state(Dispatcher* disp, zx_signals_t clear_mask, zx_signals_t set_mask,
-                                 zx_signals_t strobe_mask);
-void cpp_dispatcher_update_state_locked(Dispatcher* disp, zx_signals_t clear_mask,
-                                        zx_signals_t set_mask, zx_signals_t strobe_mask);
-zx_signals_t cpp_dispatcher_raise_signals_locked(Dispatcher* disp, zx_signals_t signals);
-void cpp_dispatcher_notify_observers_locked(Dispatcher* disp, zx_signals_t signals,
-                                            void* queue_to_own);
-zx_signals_t cpp_dispatcher_signals_state_locked(const Dispatcher* disp);
-zx_status_t cpp_dispatcher_make_port_observer(Dispatcher* disp, uint32_t options,
-                                              const void* handle, zx_signals_t signals,
-                                              uint64_t key, PortDispatcher* port);
-}
-
 // Base class for all kernel objects that can be exposed to user-mode via
 // the syscall API and referenced by handles.
 //
@@ -217,6 +186,10 @@ zx_status_t cpp_dispatcher_make_port_observer(Dispatcher* disp, uint32_t options
 // It implements Recyclable because upon final Release() on the RefPtr
 // it might be necessary to implement a destruction pattern that avoids
 // deep recursion since the kernel stack is very limited.
+//
+// Runtime state access (koid, handle count, signals, observers, and lock
+// dispatch) lives in Rust (dispatcher.rs), which mirrors this exact 48-byte
+// layout. C++ retains construction, destruction, refcounting, and DeferredDeleter.
 class Dispatcher : private fbl::RefCountedUpgradeable<Dispatcher>,
                    private fbl::Recyclable<Dispatcher> {
  public:
@@ -225,14 +198,9 @@ class Dispatcher : private fbl::RefCountedUpgradeable<Dispatcher>,
   using fbl::RefCountedUpgradeable<Dispatcher>::Adopt;
   using fbl::RefCountedUpgradeable<Dispatcher>::AddRefMaybeInDestructor;
 
-  void* get_ref_counted_base() const {
-    return const_cast<fbl::RefCountedUpgradeable<Dispatcher>*>(
-        static_cast<const fbl::RefCountedUpgradeable<Dispatcher>*>(this));
-  }
-
   virtual ~Dispatcher();
 
-  zx_koid_t get_koid() const { return koid_; }
+  zx_koid_t get_koid() const { return rust_dispatcher_get_koid(this); }
 
   // Returns the kind of this dispatcher, which names its concrete class.
   DispatcherKind kind() const { return kind_canary_.kind(); }
@@ -240,156 +208,15 @@ class Dispatcher : private fbl::RefCountedUpgradeable<Dispatcher>,
   // Returns the object type of this dispatcher, which is the object type of its kind.
   zx_obj_type_t get_type() const { return DispatcherKindObjType(kind()); }
 
-  void increment_handle_count() {
-    // As this function does not return anything actionable, not even something implicit like "you
-    // now have the lock", there are no correct assumptions the caller can make about orderings
-    // of this increment and any other memory access. As such it can just be relaxed.
-    handle_count_.fetch_add(1, ktl::memory_order_relaxed);
-  }
-
-  // Returns true exactly when the handle count goes to zero.
-  bool decrement_handle_count() {
-    if (handle_count_.fetch_sub(1, ktl::memory_order_release) == 1u) {
-      // The decrement operation above synchronizes with the fence below.  This ensures that changes
-      // to the object prior to its handle count reaching 0 will be visible to the thread that
-      // ultimately drops the count to 0.  This is similar to what's done in
-      // |fbl::RefCountedInternal|.
-      ktl::atomic_thread_fence(ktl::memory_order_acquire);
-      return true;
-    }
-    return false;
-  }
-
-  uint32_t current_handle_count() const {
-    // Requesting the count is fundamentally racy with other users of the dispatcher. A typical
-    // reference count implementation might place an acquire here for the scenario where you then
-    // run an object destructor without acquiring any locks. As a handle count is not a refcount
-    // and a low handle count does not imply any ownership of the dispatcher (which has its own
-    // refcount), this can just be relaxed.
-    return handle_count_.load(ktl::memory_order_relaxed);
-  }
-
-  enum class TriggerMode : uint32_t {
-    Level = 0,
-    Edge,
-  };
-
-  // Add a observer which will be triggered when any |signal| becomes active
-  // or cancelled when |handle| is destroyed.
-  //
-  // |observer| must be non-null, and |is_waitable| must report true.
-  //
-  // Be sure to |RemoveObserver| before the Dispatcher is destroyed.
-  //
-  // If |trigger_mode| is set to Edge, the signal state is not checked
-  // on entry and the observer is only triggered if a signal subsequently
-  // becomes active.
-  zx_status_t AddObserver(SignalObserver* observer, const void* handle, zx_signals_t signals,
-                          TriggerMode trigger_mode = TriggerMode::Level);
-
-  // Makes a port observer which will be triggered when any |signals| are asserted
-  // or canceled when |key| is canceled or |handle| is closed.
-  //
-  // Requires that a read lock is held on the handle table containing |handle|.
-  //
-  // |port| must be non-null.
-  //
-  // If |options| does not contain ZX_WAIT_ASYNC_EDGE, the signal state is checked on entry
-  // and the observer may be triggered immediately.
-  zx_status_t MakePortObserver(uint32_t options, const Handle* handle, zx_signals_t signals,
-                               uint64_t key, PortDispatcher* port);
-
-  // Remove an observer.
-  //
-  // Returns true if the method removed |observer|, otherwise returns false. If
-  // provided, |signals| will be given the current state of the dispatcher's
-  // signals when the observer was removed.
-  //
-  // This method may return false if the observer was never added or has already been removed in
-  // preparation for its destruction.
-  //
-  // It is an error to call this method with an observer that's observing some other Dispatcher.
-  //
-  // May only be called when |is_waitable| reports true.
-  bool RemoveObserver(SignalObserver* observer, zx_signals_t* signals = nullptr);
-
-  // Cancel observers of this object's state (e.g., waits on the object).
-  // Should be called when a handle to this dispatcher is being destroyed.
-  //
-  // May only be called when |is_waitable| reports true.
-  void Cancel(const void* handle);
-
-  // Like Cancel() but issued via zx_port_cancel().
-  //
-  // Returns true if an observer was canceled.
-  //
-  // May only be called when |is_waitable| reports true.
-  bool CancelByKey(const void* handle, const void* port, uint64_t key);
-
-  // Returns whether this dispatcher supports waiting on signals.
-  bool is_waitable() const { return rust_dispatcher_is_waitable(this); }
+  uint32_t current_handle_count() const { return rust_dispatcher_current_handle_count(this); }
 
   // Called when the last handle to this dispatcher goes away.
   void on_zero_handles() { rust_dispatcher_on_zero_handles(this); }
-
-  // Poll the currently active signals on this object.
-  //
-  // By the time the result of the function is inspected, the signals may have already
-  // changed. Typically should only be used for tests or logging.
-  zx_signals_t PollSignals() const TA_EXCL(get_lock());
 
  protected:
   // At construction, the object is asserting |signals|. |kind| names the concrete class of the
   // object.
   Dispatcher(DispatcherKind kind, zx_signals_t signals);
-
-  // Update this object's signal state and notify matching observers.
-  //
-  // Clear the signals specified by |clear|, set the signals specified by |set|, then invoke each
-  // observer that's waiting on one or more of the signals in |set| or |strobe|.
-  //
-  // Note, clearing a signal or setting a signal that was already set will not cause an observer to
-  // be notified.
-  //
-  // May only be called when |is_waitable| reports true.
-  void UpdateState(zx_signals_t clear, zx_signals_t set, zx_signals_t strobe = 0)
-      TA_EXCL(get_lock());
-  void UpdateStateLocked(zx_signals_t clear, zx_signals_t set, zx_signals_t strobe = 0)
-      TA_REQ(get_lock());
-
-  // Clear the signals specified by |signals|.
-  void ClearSignals(zx_signals_t signals) {
-    signals_.fetch_and(~signals, ktl::memory_order_acq_rel);
-  }
-
-  // Raise (set) signals specified by |signals| without notifying observers.
-  //
-  // Returns the old value.
-  zx_signals_t RaiseSignalsLocked(zx_signals_t signals) TA_REQ(get_lock()) {
-    return signals_.fetch_or(signals, ktl::memory_order_acq_rel);
-  }
-
-  // Notify the observers waiting on one or more |signals|.
-  //
-  // unlike UpdateState and UpdateStateLocked, this method does not modify the stored signal state.
-  // |queue_to_own| is an opaque pointer to a Rust OwnedWaitQueue, or nullptr.
-  void NotifyObserversLocked(zx_signals_t signals, void* queue_to_own) TA_REQ(get_lock());
-
-  // Returns the stored signal state.
-  zx_signals_t GetSignalsStateLocked() const TA_REQ(get_lock()) {
-    return signals_.load(ktl::memory_order_acquire);
-  }
-
-  // This lock protects most, but not all, of Dispatcher's state as well as some of the state of
-  // types derived from Dispatcher.
-  //
-  // One purpose of this lock is to maintain the following |observers_| and |signals_| invariant:
-  //
-  //   * When not held, there must be no |observers_| matching any of the active |signals_|.
-  //
-  // Note, there is one operation on |signals_| that may be performed without holding this lock,
-  // clearing (i.e. deasserting) signals.  See the comment at |signals_|.
-  virtual Lock<CriticalMutex>* get_lock() const = 0;
 
   void fbl_recycle();
 
@@ -397,66 +224,18 @@ class Dispatcher : private fbl::RefCountedUpgradeable<Dispatcher>,
   friend class fbl::Recyclable<Dispatcher>;
   friend DeferredDeleteNode* cpp_dispatcher_get_delete_node(Dispatcher* disp);
   friend void cpp_dispatcher_destroy_deferred(Dispatcher* disp);
-  friend void cpp_dispatcher_clear_signals(Dispatcher* disp, zx_signals_t signals);
-  friend void cpp_dispatcher_update_state(Dispatcher* disp, zx_signals_t clear_mask,
-                                          zx_signals_t set_mask, zx_signals_t strobe_mask);
-  friend void cpp_dispatcher_update_state_locked(Dispatcher* disp, zx_signals_t clear_mask,
-                                                 zx_signals_t set_mask, zx_signals_t strobe_mask);
-  friend zx_signals_t cpp_dispatcher_raise_signals_locked(Dispatcher* disp, zx_signals_t signals);
-  friend void cpp_dispatcher_notify_observers_locked(Dispatcher* disp, zx_signals_t signals,
-                                                     void* queue_to_own);
-  friend zx_signals_t cpp_dispatcher_signals_state_locked(const Dispatcher* disp);
 
   // Holds the kind of this dispatcher, and guards against using a corrupt or destroyed one.
   DispatcherKindCanary kind_canary_;
 
-  const zx_koid_t koid_;
-  ktl::atomic<uint32_t> handle_count_;
+  // Read and mutated directly by Rust (dispatcher.rs).
+  [[maybe_unused]] const zx_koid_t koid_;
+  [[maybe_unused]] ktl::atomic<uint32_t> handle_count_;
+  [[maybe_unused]] ktl::atomic<zx_signals_t> signals_;
 
-  // |signals_| is the set of currently active signals.
-  //
-  // There are several high-level operations in which the signal state is accessed.  Some of these
-  // operations require holding |get_lock()| and some do not.  See the comment at |get_lock()|.
-  //
-  // 1. Adding, removing, or canceling an observer - These operations involve access to both
-  // signals_ and observers_ and must be performed while holding get_lock().
-  //
-  // 2. Updating signal state - This is a composite operation consisting of two sub-operations:
-  //
-  //    a. Clearing signals - Because no observer may be triggered by deasserting (clearing) a
-  //    signal, it is not necessary to hold |get_lock()| while clearing.  Simply clearing signals
-  //    does not need to access observers_.
-  //
-  //    b. Raising (setting) signals and notifying matched observers - This operation must appear
-  //    atomic to and cannot overlap with any of the operations in #1 above.  |get_lock()| must be
-  //    held for the duration of this operation.
-  //
-  // Regardless of whether the operation requires holding |get_lock()| or not, access to this field
-  // should use acquire/release memory ordering.  That is, use memory_order_acquire for read,
-  // memory_order_release for write, and memory_order_acq_rel for read-modify-write.  To understand
-  // why it's important to use acquire/release, consider the following (contrived) example:
-  //
-  //   RelaxedAtomic<bool> ready;
-  //
-  //   void T1() {
-  //     // Wait for T2 to clear the signals.
-  //     while (d.PollSignals() & kMask) {
-  //     }
-  //     // Now that we've seen there are no signals we can be confident that ready is true.
-  //     ASSERT(ready.load());
-  //   }
-  //
-  //   void T2() {
-  //     ready.store(true);
-  //     d.ClearSignals(kMask);
-  //   }
-  //
-  // In the example above, T1's ASSERT may fire if PollSignals or ClearSignals were to use relaxed
-  // memory order for accessing signals_.
-  ktl::atomic<zx_signals_t> signals_;
-
-  // List of observers watching for changes in signals on this dispatcher.
-  fbl::DoublyLinkedList<SignalObserver*> observers_ TA_GUARDED(get_lock());
+  // Opaque storage for Rust's `DoublyLinkedList<*mut SignalObserver>`, initialized and destroyed
+  // via `rust_dispatcher_observers_{init,destroy}`.
+  OpaqueStorage<kDispatcherObserversSize, kDispatcherObserversAlign> observers_;
 
   // Singly-linked node used by unified deferred object destruction.
   DeferredDeleteNode delete_node_;

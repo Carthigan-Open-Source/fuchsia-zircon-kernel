@@ -774,13 +774,14 @@ impl PortObserver {
         cache.allocate_init(init)
     }
 
-    /// Invoked by [`SignalObserver::on_match`] under the watched `Dispatcher`'s lock.
+    /// Handles matched-signal notifications dispatched by [`SignalObserver::on_match`] or directly
+    /// by [`Dispatcher::make_port_observer`].
     ///
     /// # Safety
     ///
-    /// `this` must point to a valid, live `PortObserver` whose watched `Dispatcher`'s lock is
-    /// currently held. This call may destroy `this`, so `this` must not be accessed after it
-    /// returns.
+    /// - `this` must point to a valid, live `PortObserver`.
+    /// - The caller must uphold the [`SignalObserver::on_match`] preconditions; in particular,
+    ///   this call may destroy `this`, so `this` must not be accessed after it returns.
     pub(super) unsafe fn on_match(
         this: *mut Self,
         options: u32,
@@ -838,13 +839,13 @@ impl PortObserver {
         );
     }
 
-    /// Invoked by [`SignalObserver::on_cancel`] under the watched `Dispatcher`'s lock.
+    /// Handles handle-cancellation notifications dispatched by [`SignalObserver::on_cancel`].
     ///
     /// # Safety
     ///
-    /// `this` must point to a valid, live `PortObserver` whose watched `Dispatcher`'s lock is
-    /// currently held. This call may destroy `this`, so `this` must not be accessed after it
-    /// returns.
+    /// - `this` must point to a valid, live `PortObserver`.
+    /// - The caller must uphold the [`SignalObserver::on_cancel`] preconditions; in particular,
+    ///   this call may destroy `this`, so `this` must not be accessed after it returns.
     pub(super) unsafe fn on_cancel(this: *mut Self, _signals: zx_signals_t) {
         // `maybe_reap` may unlink this observer and release the port lock while a concurrent
         // `on_zero_handles` finishes and drops the last handle's reference; destroying `this`
@@ -917,8 +918,8 @@ impl PortObserver {
         unsafe { core::mem::take(&mut *self.dispatcher.get()) }
     }
 
-    /// Deregisters the observer at `observer` from `dispatcher` (`Dispatcher::RemoveObserver`).
-    /// Returns `false` if the dispatcher had already removed it.
+    /// Deregisters the observer at `observer` from `dispatcher` via
+    /// [`Dispatcher::remove_observer`]. Returns `false` if the dispatcher had already removed it.
     ///
     /// # Safety
     ///
@@ -929,13 +930,10 @@ impl PortObserver {
     /// - Neither `dispatcher`'s lock nor the owning `PortDispatcher`'s `lock` may be held by the
     ///   calling thread (lock ordering: `Dispatcher` before `PortDispatcher`).
     unsafe fn remove_from_dispatcher(observer: *mut Self, dispatcher: &Dispatcher) -> bool {
-        let mut unused_signals: zx_signals_t = 0;
         // SAFETY: `observer` is live, pinned, and unaliased with `signal_observer` at offset 0
         // (preserving whole-allocation provenance), was registered only with `dispatcher`, and
         // neither `dispatcher`'s lock nor the port lock is held per the caller contract.
-        unsafe {
-            dispatcher.remove_observer(observer.cast::<SignalObserver>(), &mut unused_signals)
-        }
+        unsafe { dispatcher.remove_observer(observer.cast::<SignalObserver>()).0 }
     }
 }
 
@@ -1052,6 +1050,11 @@ impl PortDispatcher {
 }
 
 impl crate::object::DispatcherImpl for PortDispatcher {
+    #[inline]
+    fn get_lock(&self) -> &crate::ksync_kernel::TrackedCriticalMutex {
+        Self::get_lock(self)
+    }
+
     #[inline]
     fn is_waitable(&self) -> bool {
         Self::IS_WAITABLE
@@ -1626,7 +1629,7 @@ impl PortDispatcher {
     ///
     /// `handle` is a [`HandleRef`], so the caller necessarily holds a read lock on the handle
     /// table containing it; the observer records `handle` and its dispatcher.
-    pub fn make_observer(
+    pub(super) fn make_observer(
         &self,
         options: u32,
         handle: HandleRef<'_>,
@@ -1969,6 +1972,7 @@ mod tests {
     // `dequeue()` cannot be exercised here: it wraps the wait in `ThreadDispatcher::AutoBlocked`,
     // which requires a current user thread, and kernel unittests run on bare kernel threads.
     // Dequeue is covered by the userspace core tests (`zircon/system/utest/core/port`).
+    use super::super::dispatcher::Dispatcher;
     use super::super::event_dispatcher::EventDispatcher;
     use super::super::handle::HandleOwner;
     use super::{
@@ -2218,7 +2222,7 @@ mod tests {
 
         const KEY: u64 = 0x0b5e;
         let freed_before = observers_freed();
-        assert_ok!(event.dispatcher_ref().make_port_observer(
+        assert_ok!(Dispatcher::make_port_observer(
             0,
             event.as_ref(),
             ZX_EVENT_SIGNALED,
@@ -2241,7 +2245,7 @@ mod tests {
 
         const KEY: u64 = 0x0b5f;
         let freed_before = observers_freed();
-        assert_ok!(event.dispatcher_ref().make_port_observer(
+        assert_ok!(Dispatcher::make_port_observer(
             0,
             event.as_ref(),
             ZX_EVENT_SIGNALED,
@@ -2340,26 +2344,14 @@ mod tests {
         let freed_before = observers_freed();
 
         // Live observer: cancel_key must deregister and destroy it.
-        assert_ok!(event.dispatcher_ref().make_port_observer(
-            0,
-            event.as_ref(),
-            ZX_EVENT_SIGNALED,
-            KEY,
-            port
-        ));
+        assert_ok!(Dispatcher::make_port_observer(0, event.as_ref(), ZX_EVENT_SIGNALED, KEY, port));
         assert_ok!(port.cancel_key(KEY));
         assert_true!(observers_freed() > freed_before);
         assert_err!(port.cancel_key(KEY), Status::NOT_FOUND);
 
         // Queued signal packet: cancel_key must unlink the packet and destroy its observer.
         let freed_before = observers_freed();
-        assert_ok!(event.dispatcher_ref().make_port_observer(
-            0,
-            event.as_ref(),
-            ZX_EVENT_SIGNALED,
-            KEY,
-            port
-        ));
+        assert_ok!(Dispatcher::make_port_observer(0, event.as_ref(), ZX_EVENT_SIGNALED, KEY, port));
         assert_ok!(event.dispatcher_ref().user_signal_self(0, ZX_EVENT_SIGNALED));
         assert_ok!(port.cancel_key(KEY));
         assert_true!(observers_freed() > freed_before);

@@ -25,7 +25,6 @@ zx_status_t cpp_bus_transaction_initiator_dispatcher_create(
 void rust_bus_transaction_initiator_dispatcher_state_init(
     void* state, const BusTransactionInitiatorDispatcher* disp, const void* bti);
 void rust_bus_transaction_initiator_dispatcher_state_destroy(void* state);
-Lock<CriticalMutex>* rust_bus_transaction_initiator_dispatcher_state_get_lock(const void* state);
 }
 
 class BusTransactionInitiatorDispatcher final
@@ -33,9 +32,6 @@ class BusTransactionInitiatorDispatcher final
       public fbl::Recyclable<BusTransactionInitiatorDispatcher> {
  public:
   ~BusTransactionInitiatorDispatcher() final;
-
- protected:
-  Lock<CriticalMutex>* get_lock() const final;
 
  private:
   friend class fbl::Recyclable<BusTransactionInitiatorDispatcher>;

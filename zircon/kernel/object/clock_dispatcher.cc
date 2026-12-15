@@ -89,5 +89,4 @@ ClockDispatcher::ClockDispatcher(uint64_t options, zx_time_t backstop_time, VmOb
   rust_clock_dispatcher_state_init(&opaque_storage_, *this, options, backstop_time, vmo);
 }
 
-IMPLEMENT_DISPATCHER_RUST_STATE(ClockDispatcher, rust_clock_dispatcher_state_get_lock,
-                                rust_clock_dispatcher_state_destroy)
+IMPLEMENT_DISPATCHER_RUST_STATE(ClockDispatcher, rust_clock_dispatcher_state_destroy)

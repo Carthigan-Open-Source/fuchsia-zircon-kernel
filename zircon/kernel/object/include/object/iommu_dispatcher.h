@@ -22,15 +22,11 @@ zx_status_t cpp_iommu_dispatcher_create(
 
 void rust_iommu_dispatcher_state_init(void* state, const IommuDispatcher* disp, const void* iommu);
 void rust_iommu_dispatcher_state_destroy(void* state);
-Lock<CriticalMutex>* rust_iommu_dispatcher_state_get_lock(const void* state);
 }
 
 class IommuDispatcher final : public Dispatcher, public fbl::Recyclable<IommuDispatcher> {
  public:
   ~IommuDispatcher() final;
-
- protected:
-  Lock<CriticalMutex>* get_lock() const final;
 
  private:
   friend class fbl::Recyclable<IommuDispatcher>;

@@ -33,5 +33,4 @@ TimerDispatcher::TimerDispatcher(uint32_t options, zx_clock_t clock_id)
   rust_timer_dispatcher_state_init(&opaque_storage_, this, options, clock_id);
 }
 
-IMPLEMENT_DISPATCHER_RUST_STATE(TimerDispatcher, rust_timer_dispatcher_state_get_lock,
-                                rust_timer_dispatcher_state_destroy)
+IMPLEMENT_DISPATCHER_RUST_STATE(TimerDispatcher, rust_timer_dispatcher_state_destroy)
