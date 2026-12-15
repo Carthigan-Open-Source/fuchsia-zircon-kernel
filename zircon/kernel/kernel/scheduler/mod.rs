@@ -24,7 +24,9 @@ use crate::kconcurrent::{
 use crate::kernel::align::CpuAligned;
 use crate::ktrace;
 use crate::ktrace::OptionalKTraceScope;
-use crate::platform_rs::power::platform_is_idle_state_supported;
+use crate::platform_rs::power::{
+    platform_is_idle_state_supported, platform_on_idle_states_updated,
+};
 use crate::power_management::{
     ControlInterface, IdleWakeupPredictor, MAX_IDLE_SELECTION_CANDIDATES, PowerState,
     SelectedIdleStates, TimerStopSupport, compute_idle_energy_nj, has_selectable_idle_state_where,
@@ -1562,9 +1564,18 @@ impl Scheduler {
     }
 
     /// Refreshes this CPU's lock-free `SELECTABLE_DEEP_IDLE_FLAGS` cache from `power_state` using
-    /// [`platform_is_idle_state_supported`]. Callers must hold this scheduler's `queue_lock_`.
+    /// [`platform_is_idle_state_supported`] and notifies the platform layer via
+    /// [`platform_on_idle_states_updated`]. Callers must hold this scheduler's `queue_lock_`.
     fn update_selectable_deep_idle_flags(&self, power_state: &PowerState) {
         self.update_selectable_deep_idle_flags_with(power_state, platform_is_idle_state_supported);
+        let cpu = self.this_cpu();
+        if is_valid_cpu_num(cpu) {
+            let idle_states = power_state
+                .domain()
+                .as_ref()
+                .map_or(&[][..], |domain| domain.model().idle_states());
+            platform_on_idle_states_updated(cpu, idle_states);
+        }
     }
 
     /// Acquires `queue_lock_` and refreshes this CPU's `SELECTABLE_DEEP_IDLE_FLAGS` cache from the
