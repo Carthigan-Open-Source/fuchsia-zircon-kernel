@@ -22,6 +22,9 @@ compile_error!("kernel.phys must always enable debug_assertions");
 mod boot_options;
 mod panic;
 
+#[cfg(ubsan)]
+mod ubsan;
+
 /// Re-exported since it appears in the signature of every phys executable's
 /// main function (see [`main!`]).
 pub use libarch::EarlyTicks;

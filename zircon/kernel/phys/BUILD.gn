@@ -99,26 +99,7 @@ if (current_toolchain == default_toolchain) {
       "//build/config:frame_pointers",
     ]
 
-    deps = [
-      ":ubsan-runtime",
-      "//src/lib/trivial-allocator:panic-delete",
-    ]
-  }
-
-  # This is always in phys_config_deps, but it only does anything in a
-  # toolchain that enables ubsan, which will be via ubsan-custom since phys
-  # environments are standalone.
-  source_set("ubsan-runtime") {
-    visibility = [ ":phys_config_deps" ]
-    if (is_ubsan) {
-      sources = [ "ubsan-runtime.cc" ]
-      deps = [
-        "runtime:headers",
-        "//src/lib/ubsan-custom:handlers",
-        "//zircon/kernel/lib/boot-options",
-        "//zircon/kernel/lib/libc",
-      ]
-    }
+    deps = [ "//src/lib/trivial-allocator:panic-delete" ]
   }
 }
 

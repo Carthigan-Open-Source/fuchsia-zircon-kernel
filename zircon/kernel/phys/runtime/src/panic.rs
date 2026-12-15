@@ -12,8 +12,8 @@ use libc::stdio::{FILE, stdout};
 unsafe extern "C" {
     /// The first and last steps of a phys panic, from `<phys/runtime/main.h>`.
     /// The panic message is printed in between.
-    fn CppPreparePanic();
-    fn CppFinishPanic() -> !;
+    pub(crate) fn CppPreparePanic();
+    pub(crate) fn CppFinishPanic() -> !;
 }
 
 // TODO(https://fxbug.dev/570645527): Generalize this as the stdout writer of

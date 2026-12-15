@@ -26,6 +26,14 @@ rustc_library("runtime-rs") {
     "//zircon/kernel/lib/libc:rust",
   ]
   non_rust_deps = [ ":runtime" ]
+
+  # In a toolchain that enables ubsan, which will be via ubsan-custom since
+  # phys environments are standalone, this crate defines the runtime.
+  if (is_ubsan) {
+    rustflags = [ "--cfg=ubsan" ]
+    sources += [ "src/ubsan.rs" ]
+    deps += [ "//src/lib/ubsan-custom:ubsan-custom-rs" ]
+  }
 }
 
 library_headers("headers") {
