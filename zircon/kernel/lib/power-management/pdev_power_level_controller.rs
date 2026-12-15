@@ -14,6 +14,7 @@ use pin_init::pin_init;
 use zx_status::Status;
 use zx_types::ZX_KOID_INVALID;
 
+use super::energy_model::PowerDomainSet;
 use super::power_level_controller::{
     ControlInterface, PowerLevelController, PowerLevelControllerBase, PowerLevelUpdateRequest,
 };
@@ -66,13 +67,61 @@ init::lk_init_hook!(
 // scheduler already believes is active, that disagreement persists until demand moves to a third
 // level. See b/576640818.
 //
-// Lock ordering: this lock is acquired with no `queue_lock_` held and is held across
-// `scheduler::update_power_level`, which acquires the `queue_lock_` of every CPU in the domain.
-// It is therefore strictly outer to `queue_lock_` and to the pdev driver's own locks (which
-// `power_opp_get` may take under `queue_lock_`), and must never be acquired with any of those
-// held. A single lock is used rather than one per domain because posts are infrequent and
-// domains are few; this can be split per domain if contention is ever observed.
-crate::ksync_kernel::declare_singleton_spinlock!(PostLock);
+// Lock ordering: each per-domain post lock is acquired with no `queue_lock_` held and is held
+// across `scheduler::update_power_level`, which acquires the `queue_lock_` of every CPU in that
+// domain. These locks are therefore strictly outer to `queue_lock_` and to the pdev driver's own
+// locks (which `power_opp_get` may take under `queue_lock_`), and must never be acquired with any
+// of those held or nested with one another. Each lock is placed on its own exclusive cache line so
+// independent domains post concurrently without lock or cache-line contention.
+// Number of per-domain post spinlocks. `PowerDomainSet::MAX_POWER_DOMAINS` bounds the number of
+// power domains in a set rather than numeric domain IDs; domain IDs `>= POST_LOCK_COUNT`
+// deliberately alias modulo `POST_LOCK_COUNT`, which preserves correctness and only shares
+// contention across aliased IDs.
+const POST_LOCK_COUNT: usize = 4;
+zr::static_assert!(POST_LOCK_COUNT >= PowerDomainSet::MAX_POWER_DOMAINS);
+
+crate::ksync_kernel::declare_singleton_spinlock!(PostLock0, cpu_align_exclusive);
+crate::ksync_kernel::declare_singleton_spinlock!(PostLock1, cpu_align_exclusive);
+crate::ksync_kernel::declare_singleton_spinlock!(PostLock2, cpu_align_exclusive);
+crate::ksync_kernel::declare_singleton_spinlock!(PostLock3, cpu_align_exclusive);
+
+/// Acquires the per-domain post spinlock for `domain_id` and executes `f` with the selected
+/// lock's address.
+fn with_domain_post_lock_and_addr<R>(
+    domain_id: u32,
+    f: impl FnOnce(usize) -> Result<R, Status>,
+) -> Result<R, Status> {
+    // Callers have already validated `domain_id < domain_count` and posting must not fail on lock
+    // selection; wrapping modulo `POST_LOCK_COUNT` is deliberate and safe because aliasing onto a
+    // shared spinlock preserves serialization.
+    match (domain_id as usize) % POST_LOCK_COUNT {
+        0 => {
+            ksync::lock!(PostLock0::lock());
+            f(core::ptr::from_ref(PostLock0::get()) as usize)
+        }
+        1 => {
+            ksync::lock!(PostLock1::lock());
+            f(core::ptr::from_ref(PostLock1::get()) as usize)
+        }
+        2 => {
+            ksync::lock!(PostLock2::lock());
+            f(core::ptr::from_ref(PostLock2::get()) as usize)
+        }
+        _ => {
+            ksync::lock!(PostLock3::lock());
+            f(core::ptr::from_ref(PostLock3::get()) as usize)
+        }
+    }
+}
+
+/// Acquires the per-domain post spinlock for `domain_id` and executes `f`.
+#[inline]
+fn with_domain_post_lock<R>(
+    domain_id: u32,
+    f: impl FnOnce() -> Result<R, Status>,
+) -> Result<R, Status> {
+    with_domain_post_lock_and_addr(domain_id, |_| f())
+}
 
 /// Power level controller backed by the platform device (pdev) power driver.
 #[ref_counted]
@@ -144,19 +193,19 @@ impl PowerLevelController for PDevPowerLevelController {
             return Err(Status::OUT_OF_RANGE);
         }
 
-        // Hold `PostLock` across both the hardware write and the bookkeeping update so that the
-        // scheduler's active power level always reflects the most recent hardware write. See the
-        // lock declaration for the rationale and ordering.
-        ksync::lock!(PostLock::lock());
+        // Hold the domain's post lock across both the hardware write and the bookkeeping update so
+        // that the scheduler's active power level always reflects the most recent hardware write.
+        // See the lock declarations above for the rationale and ordering.
+        with_domain_post_lock(pending.domain_id, || {
+            power_opp_set(pending.domain_id, pending.control_argument)?;
 
-        power_opp_set(pending.domain_id, pending.control_argument)?;
-
-        scheduler::update_power_level(
-            pending.domain_id,
-            self.id(),
-            self.control_interface(),
-            pending.control_argument,
-        )
+            scheduler::update_power_level(
+                pending.domain_id,
+                self.id(),
+                self.control_interface(),
+                pending.control_argument,
+            )
+        })
     }
 
     fn get_current_power_level(&self, domain_id: u32) -> Result<u64, Status> {
@@ -434,5 +483,39 @@ mod tests {
         assert_true!(current_power_level_result.is_ok());
         assert_eq!(current_power_level_result.unwrap(), 42);
         expect_eq!(MOCK_OPP_GET_DOMAIN.load(Ordering::Relaxed), 0);
+    }
+
+    /// Verifies per-domain post spinlocks are isolated, distinct per domain, and wrap stably.
+    #[test]
+    fn pdev_power_level_controller_per_domain_post_locks() {
+        use crate::kernel::align::is_in_cpu_align_exclusive;
+
+        expect_true!(is_in_cpu_align_exclusive(core::ptr::from_ref(super::PostLock0::get())));
+        expect_true!(is_in_cpu_align_exclusive(core::ptr::from_ref(super::PostLock1::get())));
+        expect_true!(is_in_cpu_align_exclusive(core::ptr::from_ref(super::PostLock2::get())));
+        expect_true!(is_in_cpu_align_exclusive(core::ptr::from_ref(super::PostLock3::get())));
+
+        let mut lock_addrs = [0usize; super::POST_LOCK_COUNT];
+        for (idx, slot) in lock_addrs.iter_mut().enumerate() {
+            let domain_id = idx as u32;
+            let addr = super::with_domain_post_lock_and_addr(domain_id, Ok);
+            assert_true!(addr.is_ok());
+            *slot = addr.unwrap();
+        }
+        for i in 0..super::POST_LOCK_COUNT {
+            for j in (i + 1)..super::POST_LOCK_COUNT {
+                expect_true!(lock_addrs[i] != lock_addrs[j]);
+            }
+            let wrapped_id = (i + super::POST_LOCK_COUNT) as u32;
+            let wrapped_addr = super::with_domain_post_lock_and_addr(wrapped_id, Ok);
+            assert_true!(wrapped_addr.is_ok());
+            expect_eq!(wrapped_addr.unwrap(), lock_addrs[i]);
+        }
+
+        for domain_id in 0..8u32 {
+            let result = super::with_domain_post_lock(domain_id, || Ok(domain_id));
+            assert_true!(result.is_ok());
+            expect_eq!(result.unwrap(), domain_id);
+        }
     }
 }

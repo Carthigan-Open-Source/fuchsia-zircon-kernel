@@ -95,7 +95,7 @@ pub fn update_power_level(
         let cpu_num = remove_cpu_from_mask(&mut domain_cpus);
         // SAFETY: Every set bit in `domain_cpus` is `< processor_count` per the assertion above.
         let scheduler = unsafe { &PerCpu::get(cpu_num).scheduler };
-        if scheduler.update_active_power_level(power_level).is_ok() {
+        if matches!(scheduler.update_active_power_level_inner(power_level), Ok(true)) {
             cpus_to_reschedule_mask |= cpu_num_to_mask(cpu_num);
         }
     }
@@ -362,9 +362,11 @@ impl Scheduler {
             if idle_processor_time_ns > SchedDuration::from_raw(0) {
                 let idle_interval_s: FractionalSeconds =
                     FastFixed::from(idle_processor_time_ns / sched_s(1));
-                // SAFETY: `queue_lock_` is held. Latched alongside `active_power_coefficient_nw`
-                // in `update_processing_rate()` so the interval is charged at the OPP it elapsed
-                // at.
+                // SAFETY: `queue_lock_` is held. Active intervals are split at OPP transitions by
+                // the reschedule IPI; idle spans defer re-latching `idle_power_nw` until wakeup
+                // to avoid waking idle CPUs for OPP changes (exact for power-gated idle states
+                // whose residual power is OPP-independent, and a static-leakage approximation for
+                // clock-gated WFI).
                 let idle_power_nw =
                     unsafe { (*self.state.get()).power_level_control.idle_power_nw };
 
@@ -1061,6 +1063,16 @@ impl Scheduler {
     /// kernel power level control interface) for the domain associated with this scheduler to
     /// acknowledge that a power level request has been completed.
     pub fn update_active_power_level(&self, power_level: u8) -> Result<(), Status> {
+        self.update_active_power_level_inner(power_level).map(|_| ())
+    }
+
+    /// Updates this scheduler's active power level bookkeeping and returns `Ok(true)` if the
+    /// power level changed while the CPU was running a non-idle thread (meaning a reschedule IPI
+    /// is needed so the CPU latches the new processing rate and adjusts any deadline preemption
+    /// timer promptly). Idle CPUs and no-op updates omit the IPI; idle CPUs have their
+    /// `exported_processing_rate` and `kernel:power` `Rate` trace updated immediately and latch
+    /// `processing_rate` and power coefficients on their next wakeup reschedule.
+    fn update_active_power_level_inner(&self, power_level: u8) -> Result<bool, Status> {
         ksync::lock!(let _guard = self.queue_lock().lock_with(ksync::source_tag!()));
 
         let trace = local_ktrace_begin_scope!(
@@ -1071,18 +1083,42 @@ impl Scheduler {
         );
 
         // SAFETY: `_guard` holds `self.queue_lock_` with interrupts disabled, serializing access
-        // to the initialized `tail_ptr()` (`power_state`) and `state` (`power_level_control`).
-        // The temporary `&mut PowerState` borrow ends before `&PowerState` is formed for
+        // to the initialized `tail_ptr()` (`power_state`) and `state` (`power_level_control`,
+        // `active_thread`, `exported_processing_rate`). When `active_thread` is non-null, its
+        // pointee remains a valid, live `Thread` for `Thread::is_idle_ptr` because the target CPU
+        // cannot complete a context switch away from it while its `queue_lock_` is held. The
+        // temporary `&mut PowerState` borrow ends before `&PowerState` is formed for
         // `active_processing_rate()`, and no `&mut RustSchedulerState` is formed.
         let result = unsafe {
             let tail = self.tail_ptr();
+            let previous_level = (*tail).power_state.active_power_level();
             match (*tail).power_state.update_active_power_level(power_level) {
                 Ok(()) => {
+                    let level_changed = previous_level != Some(power_level);
                     let state = self.state.get();
-                    (*state).power_level_control.updated_processing_rate =
-                        (*tail).power_state.active_processing_rate();
-                    (*state).power_level_control.has_pending_power_coefficient_update = true;
-                    Ok(())
+                    let active_thread = (*state).active_thread;
+                    let is_busy = !active_thread.is_null() && !Thread::is_idle_ptr(active_thread);
+                    if level_changed {
+                        let new_rate = (*tail).power_state.active_processing_rate();
+                        (*state).power_level_control.updated_processing_rate = new_rate;
+                        (*state).power_level_control.has_pending_power_coefficient_update = true;
+                        if !is_busy {
+                            // Publish the updated rate to the lock-free shadow immediately so
+                            // placement searches (`find_target_cpu`) do not observe a stale OPP
+                            // rate on idle siblings omitted from the reschedule IPI mask.
+                            // `processing_rate` remains unchanged so
+                            // `is_processing_rate_update_pending()` stays true until wakeup.
+                            (*state).exported_processing_rate.store(new_rate.raw_value());
+                            // Emit the `Rate` ktrace counter on the idle CPU's behalf (timestamped
+                            // after the store to preserve ordering against
+                            // `report_starting_cpu_counters`) so the track reflects the new OPP
+                            // across long idle windows.
+                            if ktrace::category_enabled!("kernel:power") {
+                                self.trace_processing_rate(new_rate, ktrace::KTrace::timestamp().0);
+                            }
+                        }
+                    }
+                    Ok(level_changed && is_busy)
                 }
                 Err(status) => Err(status),
             }
@@ -1314,6 +1350,16 @@ impl Scheduler {
         ksync::lock!(let _guard = self.queue_lock().lock_with(ksync::source_tag!()));
         // SAFETY: `_guard` holds `self.queue_lock_`, which protects `self.state`.
         unsafe { (*self.state.get()).power_level_control.idle_power_nw }
+    }
+
+    /// Returns the lock-free `exported_processing_rate` shadow for this scheduler (for testing).
+    #[cfg(ktest)]
+    pub fn exported_processing_rate_for_testing(&self) -> SchedProcessingRate {
+        // SAFETY: `self.state` is initialized and `exported_processing_rate` is a
+        // `RelaxedAtomicI64` safe for concurrent reads without holding `queue_lock_`.
+        unsafe {
+            SchedProcessingRate::from_raw((*self.state.get()).exported_processing_rate.load())
+        }
     }
 
     /// Runs [`Self::reevaluate_current_power_level`] with an explicit timestamp and hysteresis

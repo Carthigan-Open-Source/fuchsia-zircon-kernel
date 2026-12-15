@@ -441,6 +441,119 @@ mod tests {
         ));
         expect_eq!(reschedule_mask, target_mask);
         expect_eq!(unwrap_some!(fixture.scheduler.get_active_power_level()), HIGH_POWER_LEVEL);
+
+        // A no-op update to the already-active power level returns an empty reschedule mask.
+        let noop_mask = unwrap_ok!(scheduler::update_power_level(
+            domain_id,
+            controller_id,
+            interface,
+            u64::from(HIGH_POWER_LEVEL),
+        ));
+        expect_eq!(noop_mask, 0u32);
+    }
+
+    /// `scheduler::update_power_level` omits idle sibling CPUs from the reschedule mask.
+    #[test]
+    fn scheduler_update_power_level_omits_idle_sibling_cpu() {
+        let local_cpu = arch_rs::curr_cpu_num();
+        let active_others = scheduler::peek_active_mask() & !cpu_num_to_mask(local_cpu);
+        if active_others == 0 {
+            kprintln!("Skipping test that requires more than one active CPU.");
+            return true;
+        }
+        let other_cpu = active_others.trailing_zeros();
+
+        // Pin the test thread to `local_cpu` so `local_cpu` is guaranteed busy while `other_cpu`
+        // can go idle.
+        // SAFETY: Kernel unit tests run in a live thread after `LK_INIT_LEVEL_THREADING`.
+        let current = unsafe { ThreadPtr::current() };
+        let local_mask = cpu_num_to_mask(local_cpu);
+        let other_mask = cpu_num_to_mask(other_cpu);
+        // SAFETY: `current` is the live current thread and no thread lock, scheduler queue lock,
+        // or `ChainLockTransaction` is held.
+        let previous_affinity = unsafe { current.set_cpu_affinity(local_mask) };
+        let _restore_affinity = zr::defer(move || {
+            // SAFETY: `current` is the live current thread and no thread lock, scheduler queue
+            // lock, or `ChainLockTransaction` is held when `_restore_affinity` drops.
+            unsafe {
+                current.set_cpu_affinity(previous_affinity);
+            }
+        });
+
+        let energy_model = EnergyModel::create_for_test(IDLE_STATES, ACTIVE_LEVELS);
+        let controller = unwrap_ok!(FakePowerLevelController::create());
+        let domain = unwrap_ok!(PowerDomain::create(
+            1,
+            u64::from(local_mask | other_mask),
+            energy_model,
+            PowerLevelControllerHandle::from_fake(RefPtr::clone(&controller)),
+        ));
+        let domain_set = PowerDomainSet::create_for_test(Some(&domain));
+
+        let local_sched = &PerCpu::get_current().scheduler;
+        // SAFETY: `other_cpu` came from `peek_active_mask()` and is `< processor_count()`.
+        let other_sched = unsafe { &PerCpu::get(other_cpu).scheduler };
+
+        let prev_local_level = local_sched.get_active_power_level();
+        let prev_other_level = other_sched.get_active_power_level();
+        let prev_local_set = local_sched.exchange_power_domain_set(domain_set.clone());
+        let prev_other_set = other_sched.exchange_power_domain_set(domain_set);
+        let mut prev_sets = Some((prev_local_set, prev_other_set));
+        let _restore_domains = zr::defer(|| {
+            if let Some((local_set, other_set)) = prev_sets.take() {
+                local_sched.exchange_power_domain_set(local_set);
+                other_sched.exchange_power_domain_set(other_set);
+                if let Some(level) = prev_local_level {
+                    let _ = local_sched.update_active_power_level(level);
+                }
+                if let Some(level) = prev_other_level {
+                    let _ = other_sched.update_active_power_level(level);
+                }
+                // SAFETY: `target` is `MpIpiTarget::All`, so interrupts may be enabled.
+                unsafe {
+                    mp::sync_exec(MpIpiTarget::All, 0, || {});
+                }
+            }
+        });
+
+        // Wait briefly for `other_cpu` to become idle, then verify an OPP change updates both
+        // CPUs' active power levels without including the idle sibling in the reschedule mask.
+        let mut verified_idle_omission = false;
+        let mut posts = 0u32;
+        for _attempt in 0..50u8 {
+            if !scheduler::peek_is_idle(other_cpu) {
+                let _ = thread::sleep_relative(DurationMono::from_millis(1));
+                continue;
+            }
+            // Alternate the target level only when a post actually happens so every post
+            // triggers a real level change (never a no-op returning an empty mask).
+            let target_level = if posts % 2 == 0 { HIGH_POWER_LEVEL } else { MEDIUM_POWER_LEVEL };
+            posts += 1;
+            let mask = unwrap_ok!(scheduler::update_power_level(
+                domain.id(),
+                controller.id(),
+                ControlInterface::CpuDriver,
+                u64::from(target_level),
+            ));
+            expect_eq!(unwrap_some!(local_sched.get_active_power_level()), target_level);
+            expect_eq!(unwrap_some!(other_sched.get_active_power_level()), target_level);
+            expect_eq!(mask & local_mask, local_mask);
+            if scheduler::peek_is_idle(other_cpu) && mask != 0 && (mask & other_mask) == 0 {
+                let expected_rate =
+                    domain.model().active_levels()[target_level as usize].processing_rate();
+                expect_eq!(
+                    other_sched.exported_processing_rate_for_testing().raw_value(),
+                    expected_rate.raw_value()
+                );
+                verified_idle_omission = true;
+                break;
+            }
+            let _ = thread::sleep_relative(DurationMono::from_millis(1));
+        }
+        if !verified_idle_omission {
+            kprintln!("Skipping test: sibling CPU remained busy during sampling window.");
+            return true;
+        }
     }
 
     /// Down-scale hysteresis defers drops until expiration and is bypassed by rate limits.

@@ -3232,9 +3232,11 @@ pub fn report_starting_cpu_counters() {
     // changes concurrently being emitted with a later timestamp than the change's own event,
     // making the old value look current:
     //
-    // - `Rate` only changes during the CPU's own reschedule, which timestamps its event before
-    //   storing the new value, but runs with interrupts disabled, so the IPI runs entirely before
-    //   or after it.
+    // - `Rate` changes either during the CPU's own reschedule (which timestamps its event before
+    //   storing the new value, with interrupts disabled so the IPI runs strictly before or after)
+    //   or remotely in `update_active_power_level_inner` while this CPU is idle (which timestamps
+    //   its `Rate` event after storing `exported_processing_rate`, so in practice it sorts after
+    //   an event emitted here with the old value).
     // - `Demand:Constant` can change from another CPU, but its event is timestamped after the new
     //   value is stored, so in practice it sorts after an event emitted here with the old value.
     let report = || {
