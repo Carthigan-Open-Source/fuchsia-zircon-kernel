@@ -12,9 +12,33 @@
 
 #include <kernel/ffi.h>
 #include <pretty/cpp/sizes.h>
-#include <vm/vm_object_paged.h>
+#include <vm/vm_object.h>
 
 #include <ktl/enforce.h>
+
+class VmCowPages;
+class VmObjectPaged;
+
+static_assert(sizeof(VmObject::ChildType) == sizeof(uint8_t));
+
+extern "C" {
+const VmObjectPaged* rust_vm_object_as_paged(const VmObject* vmo);
+uint8_t rust_vm_object_paged_is_reference(const VmObjectPaged* vmo);
+uint64_t rust_vm_object_paged_parent_user_id(const VmObjectPaged* vmo);
+uint8_t rust_vm_object_paged_children_cannot_access_pages(const VmObjectPaged* vmo);
+VmObject::ChildType rust_vm_object_paged_child_type(const VmObjectPaged* vmo);
+uint8_t rust_vm_object_paged_is_user_pager_backed(const VmObjectPaged* vmo);
+uint64_t rust_vm_object_paged_size(const VmObjectPaged* vmo);
+void rust_vm_object_paged_get_attributed_memory_in_range(const VmObjectPaged* vmo,
+                                                         uint64_t offset_bytes, uint64_t len_bytes,
+                                                         VmObject::AttributionCounts* out);
+void rust_vm_object_paged_get_attributed_memory_range_in_reference_owner(
+    const VmObjectPaged* vmo, uint64_t offset, uint64_t len, VmObject::AttributionCounts* out);
+// Returns an owned `VmCowPages` reference, which must be passed to
+// `rust_vm_cow_pages_debug_dump_tree_from`. That call consumes and releases the reference.
+VmCowPages* rust_vm_object_paged_debug_get_cow_pages(const VmObjectPaged* vmo);
+void rust_vm_cow_pages_debug_dump_tree_from(VmCowPages* cow);
+}
 
 namespace {
 
@@ -39,7 +63,7 @@ void DumpOrphanedMappedVmos(pretty::SizeUnit format_unit) {
   size_t non_zero_lower_bound = 0;
 
   VmObject::ForEachRef([&](VmObject* vmo) {
-    if (auto paged = DownCastVmObject<VmObjectPaged>(vmo)) {
+    if (const VmObjectPaged* paged = rust_vm_object_as_paged(vmo)) {
       // If the VMO has handles, it will have a dispatcher, which is also the child observer. So
       // check for a null child observer.
       if (vmo->IsMappedByUser() && !vmo->is_child_observer_valid()) {
@@ -50,9 +74,10 @@ void DumpOrphanedMappedVmos(pretty::SizeUnit format_unit) {
         // this was not relevant.)
         // - If not a reference, then we need to make sure no child can see into us. See
         // children_cannot_access_pages() for details on how this is determined.
-        bool maybe_has_orphaned_memory = paged->is_reference()
-                                             ? paged->parent_user_id() == 0
-                                             : paged->children_cannot_access_pages();
+        const bool is_reference = rust_vm_object_paged_is_reference(paged) != 0;
+        bool maybe_has_orphaned_memory =
+            is_reference ? rust_vm_object_paged_parent_user_id(paged) == 0
+                         : rust_vm_object_paged_children_cannot_access_pages(paged) != 0;
         if (maybe_has_orphaned_memory) {
           orphaned_total++;
           // Find the maximal range in the VMO that is mapped. There can be races and the mapping(s)
@@ -68,7 +93,7 @@ void DumpOrphanedMappedVmos(pretty::SizeUnit format_unit) {
           }
 
           uint8_t type;
-          switch (paged->child_type()) {
+          switch (rust_vm_object_paged_child_type(paged)) {
             case VmObject::kNotChild:
               type = Root;
               break;
@@ -87,19 +112,29 @@ void DumpOrphanedMappedVmos(pretty::SizeUnit format_unit) {
           if (vmo->num_children() == 0) {
             childless[type]++;
           }
-          if (paged->is_user_pager_backed()) {
+          if (rust_vm_object_paged_is_user_pager_backed(paged) != 0) {
             pager[type]++;
           }
 
           // How much memory is orphaned below the lower bound of the maximal mapped range.
-          auto lower_bytes = paged->is_reference()
-                                 ? paged->GetAttributedMemoryRangeInReferenceOwner(0, range.first)
-                                 : paged->GetAttributedMemoryInRange(0, range.first);
+          VmObject::AttributionCounts lower_bytes{};
+          if (is_reference) {
+            rust_vm_object_paged_get_attributed_memory_range_in_reference_owner(
+                paged, 0, range.first, &lower_bytes);
+          } else {
+            rust_vm_object_paged_get_attributed_memory_in_range(paged, 0, range.first,
+                                                                &lower_bytes);
+          }
           // How much memory is orphaned above the upper bound of the maximal mapped range.
-          auto upper_bytes =
-              paged->is_reference()
-                  ? paged->GetAttributedMemoryRangeInReferenceOwner(range.second, paged->size())
-                  : paged->GetAttributedMemoryInRange(range.second, paged->size());
+          VmObject::AttributionCounts upper_bytes{};
+          const uint64_t vmo_size = rust_vm_object_paged_size(paged);
+          if (is_reference) {
+            rust_vm_object_paged_get_attributed_memory_range_in_reference_owner(
+                paged, range.second, vmo_size, &upper_bytes);
+          } else {
+            rust_vm_object_paged_get_attributed_memory_in_range(paged, range.second, vmo_size,
+                                                                &upper_bytes);
+          }
           if (type == Root) {
             DEBUG_ASSERT(lower_bytes.total_private_bytes() == lower_bytes.total_bytes());
             DEBUG_ASSERT(upper_bytes.total_private_bytes() == upper_bytes.total_bytes());
@@ -151,15 +186,15 @@ void DumpOrphanedMappedVmos(pretty::SizeUnit format_unit) {
 }
 
 void DumpVmObjectCowTree(zx_koid_t id) {
-  fbl::RefPtr<VmCowPages> cow_pages;
-  zx_status_t status = VmObject::ForEach([id, &cow_pages = cow_pages](const VmObject& vmo) {
+  VmCowPages* cow_pages = nullptr;
+  zx_status_t status = VmObject::ForEach([id, &cow_pages](const VmObject& vmo) {
     if (vmo.user_id() == id) {
-      const VmObjectPaged* paged_vmo = DownCastVmObject<VmObjectPaged>(&vmo);
+      const VmObjectPaged* paged_vmo = rust_vm_object_as_paged(&vmo);
       if (!paged_vmo) {
         printf("vmo %" PRIu64 " is not paged\n", id);
         return ZX_ERR_STOP;
       }
-      cow_pages = paged_vmo->DebugGetCowPages();
+      cow_pages = rust_vm_object_paged_debug_get_cow_pages(paged_vmo);
       if (!cow_pages) {
         printf("vmo %" PRIu64 " is not fully initialized\n", id);
       }
@@ -174,11 +209,9 @@ void DumpVmObjectCowTree(zx_koid_t id) {
   if (!cow_pages) {
     return;
   }
-  // Walk up to the root of the tree.
-  while (auto parent = cow_pages->DebugGetParent()) {
-    cow_pages = parent;
-  }
-  cow_pages->DebugDumpTree();
+  // Consumes the owned reference returned by `rust_vm_object_paged_debug_get_cow_pages`, walks up
+  // to the root of the tree, dumps it, and releases the reference.
+  rust_vm_cow_pages_debug_dump_tree_from(cow_pages);
 }
 
 }  // namespace

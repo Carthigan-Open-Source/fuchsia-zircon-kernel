@@ -3819,6 +3819,19 @@ extern "C" fn rust_vm_object_is_child_observer_valid(vmo: &VmObject) -> bool {
     vmo.is_child_observer_valid()
 }
 
+/// Downcasts `vmo` to a `VmObjectPaged`, returning null if `vmo` is not paged.
+///
+/// `vmo` may have a zero refcount (C++ callers iterate the global VMO list under its lock), so this
+/// never calls `RefPtr::from_ref` or `RefPtr::add_ref`.
+// SAFETY: Symbol name is globally unique and matches the `extern "C"` declaration in
+// `zircon/kernel/object/diagnostics.cc`.
+#[unsafe(no_mangle)]
+#[expect(unused_attributes, reason = "emit LLVM inlinehint for cross-language ThinLTO")]
+#[inline]
+extern "C" fn rust_vm_object_as_paged(vmo: &VmObject) -> *const VmObjectPaged {
+    vmo.as_paged().map_or(core::ptr::null(), core::ptr::from_ref)
+}
+
 /// Copies `vmo`'s null-terminated name into `out_name` (`VmObject::get_name_into`).
 ///
 /// # Safety-usable invariant

@@ -8083,47 +8083,30 @@ extern "C" fn rust_vm_cow_pages_lock(this: &VmCowPages) -> *mut VmCowPagesLock {
     this.lock_raw()
 }
 
-/// See `VmCowPages::debug_dump_tree`.
+/// Consumes an owned `VmCowPages` reference (as returned by
+/// `rust_vm_object_paged_debug_get_cow_pages`), walks up to the root of its COW tree, dumps the
+/// tree, and releases the reference.
 ///
-/// This acquires `this.lock()` and the lock of each descendant of `this` in turn, so the caller
-/// must hold none of them and must be in a blockable thread context, with no spinlocks held and no
-/// active `ChainLockTransaction`.
-#[unsafe(no_mangle)]
-extern "C" fn rust_vm_cow_pages_debug_dump_tree(this: &VmCowPages) {
-    this.debug_dump_tree();
-}
-
-/// # Safety
-///
-/// * `cow` must point to a valid `VmCowPages`.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn rust_vm_cow_pages_options(cow: &VmCowPages) -> u32 {
-    cow.options().bits()
-}
-
-/// # Safety
-///
-/// * `this` must point to a valid `VmCowPages`.
-/// * The C++ caller must hold `lock()`.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn rust_vm_cow_pages_has_no_children_locked(this: &VmCowPages) -> bool {
-    // SAFETY: the C++ caller holds the lock (TA_REQ).
-    let token = unsafe { LockToken::new() };
-    this.has_no_children_locked(&token)
-}
-
-/// Returns the size in bytes of this cow pages range. This will always be a multiple of the page
-/// size.
+/// This acquires the lock of every node in `cow`'s tree in turn: of `cow` and its ancestors on the
+/// walk up, and of the root and all of its descendants for the dump. The caller must hold none of
+/// them and must be in a blockable thread context with no spinlocks held and no active
+/// `ChainLockTransaction`.
 ///
 /// # Safety
 ///
-/// * `this` must point to a valid `VmCowPages`.
-/// * The C++ caller must hold `lock()`.
+/// * `cow` must be a non-null owned pointer produced by `RefPtr::into_raw` (e.g. from
+///   `rust_vm_object_paged_debug_get_cow_pages`) and must not be used after this call.
+// SAFETY: Symbol name is globally unique and matches the `extern "C"` declaration in
+// `zircon/kernel/object/diagnostics.cc`.
 #[unsafe(no_mangle)]
-unsafe extern "C" fn rust_vm_cow_pages_size_locked(this: &VmCowPages) -> u64 {
-    // SAFETY: the C++ caller holds the lock (TA_REQ).
-    let token = unsafe { LockToken::new() };
-    this.size_locked(&token)
+unsafe extern "C" fn rust_vm_cow_pages_debug_dump_tree_from(cow: NonNull<VmCowPages>) {
+    // SAFETY: Per `# Safety`, `cow` is a valid owned pointer produced by `RefPtr::into_raw` that
+    // is not used afterwards.
+    let mut cow = unsafe { RefPtr::from_raw(cow.as_ptr()) };
+    while let Some(parent) = cow.debug_get_parent() {
+        cow = parent;
+    }
+    cow.debug_dump_tree();
 }
 
 /// Borrows `cow`'s VMO name. Used for `vm_ktrace_instant!` trace events.
@@ -8187,18 +8170,4 @@ unsafe extern "C" fn rust_vm_cow_pages_deferred_ops_destroy(ops: *mut DeferredOp
 #[unsafe(no_mangle)]
 unsafe extern "C" fn rust_vm_cow_pages_lock_order(cow: &VmCowPages) -> u64 {
     cow.lock_order()
-}
-
-/// Returns an owned pointer to the parent (null if there is none), which the caller must adopt
-/// with `fbl::ImportFromRawPtr`.
-///
-/// Acquires `cow.lock()`, so callers must not already hold it and must be in a blockable thread
-/// context with no spinlocks held and no active `ChainLockTransaction`.
-///
-/// # Safety
-///
-/// * `cow` must point to a valid `VmCowPages`.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn rust_vm_cow_pages_debug_get_parent(cow: &VmCowPages) -> *const VmCowPages {
-    cow.debug_get_parent().map_or(ptr::null(), RefPtr::into_raw)
 }

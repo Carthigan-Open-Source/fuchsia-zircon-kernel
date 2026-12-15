@@ -4965,12 +4965,12 @@ unsafe impl Recyclable for VmObjectPaged {
 }
 
 /// Writes `vmo`'s attributed memory counts for `[offset_bytes, offset_bytes + len_bytes)` into
-/// `*out` (`VmObjectPaged::GetAttributedMemoryInRange`).
+/// `*out` (`VmObjectPaged::get_attributed_memory_in_range`).
 ///
 /// `vmo` may have a zero refcount (C++ callers iterate the global VMO list under its lock), so this
 /// never calls `RefPtr::from_ref` or `RefPtr::add_ref`. `*out` is only written, never read.
 // SAFETY: Symbol name is globally unique and matches the `extern "C"` declaration in
-// `zircon/kernel/vm/vm_object_paged.cc`.
+// `zircon/kernel/object/diagnostics.cc`.
 #[unsafe(no_mangle)]
 #[expect(unused_attributes, reason = "emit LLVM inlinehint for cross-language ThinLTO")]
 #[inline]
@@ -4984,12 +4984,12 @@ extern "C" fn rust_vm_object_paged_get_attributed_memory_in_range(
 }
 
 /// Writes the attributed memory counts in `vmo`'s reference owner for `[offset, offset + len)` into
-/// `*out` (`VmObjectPaged::GetAttributedMemoryRangeInReferenceOwner`).
+/// `*out` (`VmObjectPaged::get_attributed_memory_range_in_reference_owner`).
 ///
 /// `vmo` may have a zero refcount (C++ callers iterate the global VMO list under its lock), so this
 /// never calls `RefPtr::from_ref` or `RefPtr::add_ref`. `*out` is only written, never read.
 // SAFETY: Symbol name is globally unique and matches the `extern "C"` declaration in
-// `zircon/kernel/vm/vm_object_paged.cc`.
+// `zircon/kernel/object/diagnostics.cc`.
 #[unsafe(no_mangle)]
 #[expect(unused_attributes, reason = "emit LLVM inlinehint for cross-language ThinLTO")]
 #[inline]
@@ -5000,6 +5000,113 @@ extern "C" fn rust_vm_object_paged_get_attributed_memory_range_in_reference_owne
     out: &mut MaybeUninit<AttributionCounts>,
 ) {
     out.write(vmo.get_attributed_memory_range_in_reference_owner(offset, len));
+}
+
+// `rust_vm_object_paged_child_type` returns `ChildType` (bindgen `VmObject_ChildType`, backed by
+// C++ `enum ChildType : uint8_t`) directly across FFI.
+zr::static_assert!(core::mem::size_of::<ChildType>() == core::mem::size_of::<u8>());
+
+// TODO(https://github.com/rust-lang/rust/issues/163911): The three predicate exports below return
+// `u8` rather than `bool`: rustc currently omits `zeroext` on `extern "C"` bool returns on x86-64,
+// so a bit-0 flag test can reach C++ with bits 1..7 of %al set and read as true. Return `bool` once
+// that is fixed.
+
+/// Returns `1` if `vmo` is a reference child, `0` otherwise (`VmObjectPaged::is_reference`).
+///
+/// Returns `u8` rather than `bool`; see the TODO above.
+/// `vmo` may have a zero refcount, so this never calls `RefPtr::from_ref` or `RefPtr::add_ref`.
+// SAFETY: Symbol name is globally unique and matches the `extern "C"` declaration in
+// `zircon/kernel/object/diagnostics.cc`.
+#[unsafe(no_mangle)]
+#[expect(unused_attributes, reason = "emit LLVM inlinehint for cross-language ThinLTO")]
+#[inline]
+extern "C" fn rust_vm_object_paged_is_reference(vmo: &VmObjectPaged) -> u8 {
+    u8::from(vmo.is_reference())
+}
+
+/// Returns `vmo`'s parent user ID, or `0` if it has no parent (`VmObjectPaged::parent_user_id`).
+/// Takes `VmObject::ChildListLock`.
+///
+/// `vmo` may have a zero refcount, so this never calls `RefPtr::from_ref` or `RefPtr::add_ref`.
+// SAFETY: Symbol name is globally unique and matches the `extern "C"` declaration in
+// `zircon/kernel/object/diagnostics.cc`.
+#[unsafe(no_mangle)]
+#[expect(unused_attributes, reason = "emit LLVM inlinehint for cross-language ThinLTO")]
+#[inline]
+extern "C" fn rust_vm_object_paged_parent_user_id(vmo: &VmObjectPaged) -> u64 {
+    vmo.parent_user_id()
+}
+
+/// Returns `1` if no children can access `vmo`'s pages, `0` otherwise
+/// (`VmObjectPaged::children_cannot_access_pages`). Takes `vmo`'s lock.
+///
+/// Returns `u8` rather than `bool`; see the TODO above `rust_vm_object_paged_is_reference`.
+/// `vmo` may have a zero refcount, so this never calls `RefPtr::from_ref` or `RefPtr::add_ref`.
+// SAFETY: Symbol name is globally unique and matches the `extern "C"` declaration in
+// `zircon/kernel/object/diagnostics.cc`.
+#[unsafe(no_mangle)]
+#[expect(unused_attributes, reason = "emit LLVM inlinehint for cross-language ThinLTO")]
+#[inline]
+extern "C" fn rust_vm_object_paged_children_cannot_access_pages(vmo: &VmObjectPaged) -> u8 {
+    u8::from(vmo.children_cannot_access_pages())
+}
+
+/// Returns `vmo`'s `ChildType` (`VmObjectPaged::child_type`). Takes `VmObject::ChildListLock`
+/// unless `vmo` is a slice or a reference.
+///
+/// `vmo` may have a zero refcount, so this never calls `RefPtr::from_ref` or `RefPtr::add_ref`.
+// SAFETY: Symbol name is globally unique and matches the `extern "C"` declaration in
+// `zircon/kernel/object/diagnostics.cc`.
+#[unsafe(no_mangle)]
+#[expect(unused_attributes, reason = "emit LLVM inlinehint for cross-language ThinLTO")]
+#[inline]
+extern "C" fn rust_vm_object_paged_child_type(vmo: &VmObjectPaged) -> ChildType {
+    vmo.child_type()
+}
+
+/// Returns `1` if `vmo` is backed by a user pager, `0` otherwise
+/// (`VmObjectPaged::is_user_pager_backed`).
+///
+/// Returns `u8` rather than `bool`; see the TODO above `rust_vm_object_paged_is_reference`.
+/// `vmo` may have a zero refcount, so this never calls `RefPtr::from_ref` or `RefPtr::add_ref`.
+// SAFETY: Symbol name is globally unique and matches the `extern "C"` declaration in
+// `zircon/kernel/object/diagnostics.cc`.
+#[unsafe(no_mangle)]
+#[expect(unused_attributes, reason = "emit LLVM inlinehint for cross-language ThinLTO")]
+#[inline]
+extern "C" fn rust_vm_object_paged_is_user_pager_backed(vmo: &VmObjectPaged) -> u8 {
+    u8::from(vmo.is_user_pager_backed())
+}
+
+/// Returns `vmo`'s size in bytes (`VmObjectPaged::size`). Takes `vmo`'s lock.
+///
+/// `vmo` may have a zero refcount, so this never calls `RefPtr::from_ref` or `RefPtr::add_ref`.
+// SAFETY: Symbol name is globally unique and matches the `extern "C"` declaration in
+// `zircon/kernel/object/diagnostics.cc`.
+#[unsafe(no_mangle)]
+#[expect(unused_attributes, reason = "emit LLVM inlinehint for cross-language ThinLTO")]
+#[inline]
+extern "C" fn rust_vm_object_paged_size(vmo: &VmObjectPaged) -> u64 {
+    vmo.size()
+}
+
+/// Returns an owned raw pointer to `vmo`'s backing `VmCowPages`, transferring one `RefPtr`
+/// reference to the caller. The pointer is never null today: `debug_get_cow_pages` always returns
+/// `Some`, and null stands for `None`.
+///
+/// Ownership contract: the caller must eventually pass a non-null returned pointer to
+/// `rust_vm_cow_pages_debug_dump_tree_from` (which consumes and releases the reference). Does not
+/// acquire `vmo`'s lock or `cow_pages`'s lock, and does not touch `vmo`'s refcount, so it may be
+/// called while iterating the global VMO list under its lock: `VmObjectPaged::destroy` removes
+/// the VMO from that list before its fields are dropped, so a VMO found in the list still owns
+/// its `cow_pages`, even with a zero refcount.
+// SAFETY: Symbol name is globally unique and matches the `extern "C"` declaration in
+// `zircon/kernel/object/diagnostics.cc`.
+#[unsafe(no_mangle)]
+#[expect(unused_attributes, reason = "emit LLVM inlinehint for cross-language ThinLTO")]
+#[inline]
+extern "C" fn rust_vm_object_paged_debug_get_cow_pages(vmo: &VmObjectPaged) -> *const VmCowPages {
+    vmo.debug_get_cow_pages().map_or(core::ptr::null(), RefPtr::into_raw)
 }
 
 /// Creates an anonymous VMO of `size` bytes for `vm_object_deferred_delete_tests.cc`.

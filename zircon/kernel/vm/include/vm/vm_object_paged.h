@@ -38,9 +38,6 @@ class VmObjectPaged final : private VmObject, public fbl::Recyclable<VmObjectPag
   //   //zircon/kernel/vm/vm_object_paged.rs:VmObjectPagedLayout,
   // )
  public:
-  using VmObject::AttributionCounts;
-  using VmObject::ChildType;
-
   // |VmObject::options_| bitmask is extended with:
   static constexpr uint32_t kResizable = (1u << 1);
   static constexpr uint32_t kContiguous = (1u << 2);
@@ -86,72 +83,9 @@ class VmObjectPaged final : private VmObject, public fbl::Recyclable<VmObjectPag
     return this;
   }
 
-  uint64_t size_locked() const TA_REQ(lock()) {
-    // If this VmObject has a limit to the pages it references from |cow_pages_|, then that limit
-    // determines the size of this object rather than the size of the whole |cow_pages_| object.
-    return ktl::min(cow_pages_locked()->size_locked(), cow_range_.len);
-  }
-  uint64_t size() const TA_EXCL(lock()) {
-    Guard<CriticalMutex> guard{lock()};
-    return size_locked();
-  }
-
   // Returns true if the object is backed by a contiguous range of physical
   // memory.
   bool is_contiguous() const { return (options_ & kContiguous); }
-  // Returns true if the VMO was created via CreatePagerVmo().
-  bool is_user_pager_backed() const { return cow_pages_->is_root_source_user_pager_backed(); }
-  ChildType child_type() const {
-    // Slices are implemented as references internally so for the purposes of reporting the
-    // expected type back to the user the slice check must be done before the plain reference check.
-    if (is_slice()) {
-      return ChildType::kSlice;
-    }
-    if (is_reference()) {
-      return ChildType::kReference;
-    }
-    Guard<CriticalMutex> guard{VmObject::ChildListLock::Get()};
-    return parent_ ? ChildType::kCowClone : ChildType::kNotChild;
-  }
-  bool is_slice() const { return options_ & kSlice; }
-  bool is_reference() const { return (options_ & kReference); }
-  uint64_t parent_user_id() const TA_NO_THREAD_SAFETY_ANALYSIS {
-    Guard<CriticalMutex> guard{VmObject::ChildListLock::Get()};
-    if (parent_) {
-      return parent_->user_id();
-    }
-    return 0;
-  }
-
-  AttributionCounts GetAttributedMemoryInRange(uint64_t offset_bytes, uint64_t len_bytes) const
-      TA_EXCL(lock());
-
-  AttributionCounts GetAttributedMemoryRangeInReferenceOwner(uint64_t offset, uint64_t len) const
-      TA_EXCL(lock());
-
-  // Does this VMO have any children that can see pages owned by this VMO (i.e. pages held by its
-  // VmCowPages page list).
-  bool children_cannot_access_pages() const {
-    // If this is a reference whose parent has gone away, then the reference_list_ can contain
-    // sibling references. Only consider actual children for this check.
-    DEBUG_ASSERT(!is_reference());
-    Guard<CriticalMutex> guard{lock()};
-    // There are two cases to consider here:
-    // - If there is a hidden node above this node in the parent chain, this node can only be a leaf
-    // in the VmCowPages hierarchy tree. So its page list can only be seen by any references/slices,
-    // hence the check for reference_list_.is_empty(). cow_pages_locked()->has_no_children_locked()
-    // will always be true for this case.
-    // - If there is no hidden node, then a CoW clone can exist below this node and can see its
-    // pages, so we need to check for all types of children, both children represented in the CoW
-    // tree, and also the reference list.
-    return reference_list_.is_empty() && cow_pages_locked()->has_no_children_locked();
-  }
-
-  // Exposed for testing.
-  fbl::RefPtr<VmCowPages> DebugGetCowPages() const {
-    Guard<CriticalMutex> guard{lock()};
-    return cow_pages_;
-  }
 
  private:
   // Allocated, constructed and destroyed in Rust (vm_object_paged.rs): `VmObjectPaged::create*`
@@ -165,12 +99,6 @@ class VmObjectPaged final : private VmObject, public fbl::Recyclable<VmObjectPag
   friend struct VmObjectPagedLayout;
 
   DISALLOW_COPY_ASSIGN_AND_MOVE(VmObjectPaged);
-
-  // Convenience wrapper that returns cow_pages_ whilst asserting that the lock is held.
-  VmCowPages* cow_pages_locked() const TA_REQ(lock()) TA_ASSERT(cow_pages_locked()->lock()) {
-    AssertHeld(cow_pages_->lock_ref());
-    return cow_pages_.get();
-  }
 
   // Translate a range in this VmObject to a VmCowRange in |cow_pages_|.
   //

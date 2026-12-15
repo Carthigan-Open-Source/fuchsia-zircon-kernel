@@ -16,7 +16,6 @@ source_set("vm") {
     "pmm_node.cc",
     "vm_object.cc",
     "vm_object_ffi.cc",
-    "vm_object_paged.cc",
     "vm_page_list.cc",
     "vm_page_list_ffi.cc",
   ]
