@@ -14,7 +14,7 @@ use crate::pdev_power::PowerCpuState;
 use crate::pdev_watchdog::{hw_watchdog_pet, hw_watchdog_set_enabled};
 use crate::persistent_debuglog_rs::persistent_dlog_invalidate;
 use crate::platform_rs::crashlog::PlatformCrashlog;
-use crate::platform_rs::timer::{DurationMono, InstantBoot};
+use crate::platform_rs::timer::DurationMono;
 use crate::power_management::{ControlInterface, IdlePowerState};
 use boot_options::BootOptions;
 #[cfg(console_enabled)]
@@ -164,15 +164,6 @@ pub type PreparedCpuIdle = crate::generic_arm::platform::PreparedPsciIdle;
 #[derive(Debug)]
 pub struct PreparedCpuIdle(core::convert::Infallible, core::marker::PhantomData<*mut ()>);
 
-#[cfg(not(target_arch = "aarch64"))]
-impl PreparedCpuIdle {
-    /// Returns whether any prepared candidate state stops the local architectural timer.
-    #[inline]
-    pub const fn local_timer_stops(&self) -> bool {
-        match self.0 {}
-    }
-}
-
 /// Whether [`platform_panic_start_with_option`] should halt other CPUs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PanicStartHaltOtherCpus {
@@ -300,27 +291,10 @@ pub fn platform_is_idle_state_supported(
     }
 }
 
-/// Notifies the platform layer when `cpu_num`'s registered energy model idle states change
-/// (passing `&[]` when the CPU's power domain is cleared).
-///
-/// Called under `cpu_num`'s scheduler `queue_lock_` with interrupts disabled, so implementations
-/// must be lock-free and non-blocking.
-#[inline]
-pub fn platform_on_idle_states_updated(cpu_num: cpu_num_t, idle_states: &[IdlePowerState]) {
-    #[cfg(target_arch = "aarch64")]
-    {
-        crate::generic_arm::platform_on_idle_states_updated(cpu_num, idle_states);
-    }
-    #[cfg(not(target_arch = "aarch64"))]
-    {
-        let _ = (cpu_num, idle_states);
-    }
-}
-
 /// Pre-checks platform runtime CPU idle eligibility for `candidates` (ordered deepest to
 /// shallowest with strictly narrowing coordination scopes, at most
-/// [`crate::power_management::MAX_IDLE_SELECTION_CANDIDATES`] entries) prior to arming any
-/// external wakeup timer, publishing deep idle state, or modifying hardware state.
+/// [`crate::power_management::MAX_IDLE_SELECTION_CANDIDATES`] entries) prior to publishing deep
+/// idle state or modifying hardware state.
 ///
 /// Return contract:
 /// - `Ok(Some(prepared))` when at least one platform-supported candidate may be eligible; the
@@ -394,12 +368,9 @@ pub unsafe fn platform_prepare_cpu_idle(
 /// re-enabling interrupts or preemption in between), on a kernel-only thread (no attached user
 /// `VmAspace`; see [`platform_suspend_cpu`] for the `arm64` `TTBR0_EL1` requirement), with
 /// `TimerLock`, `DLog` / `DputcSpinLock`, and scheduler / `WaitQueue` chain locks not held,
-/// `idle_state` entered for the calling CPU, a wakeup interrupt source configured, a
+/// `idle_state` entered for the calling CPU, a wakeup interrupt source configured, and a
 /// `domain_peer_remaining` callback that preserves interrupts/preemption disabled and does not
-/// acquire forbidden locks, and, when `prepared.local_timer_stops()` is `true`, the calling CPU's
-/// armed local comparator deadline (if finite) registered with the always-on idle wakeup timer for
-/// the entire call (this function may suspend the local timer and enter a `LOCAL_TIMER_STOPS`
-/// domain state).
+/// acquire forbidden locks.
 #[inline]
 pub unsafe fn platform_enter_cpu_idle(
     prepared: PreparedCpuIdle,
@@ -411,9 +382,8 @@ pub unsafe fn platform_enter_cpu_idle(
         // SAFETY: Caller guarantees post-`LK_INIT_LEVEL_THREADING` execution on the CPU that
         // created `prepared` with interrupts and preemption kept disabled, kernel-only thread (no
         // attached user `VmAspace`), `TimerLock`/`DLog`/`DputcSpinLock`/scheduler chain locks not
-        // held, `idle_state` entered for the calling CPU, a wakeup interrupt source configured, a
-        // non-blocking `domain_peer_remaining` callback, and always-on wakeup timer registration
-        // whenever `prepared.local_timer_stops()` is `true`, matching
+        // held, `idle_state` entered for the calling CPU, a wakeup interrupt source configured,
+        // and a non-blocking `domain_peer_remaining` callback, matching
         // `generic_arm::platform::platform_enter_psci_idle`.
         unsafe {
             crate::generic_arm::platform::platform_enter_psci_idle(
@@ -427,61 +397,6 @@ pub unsafe fn platform_enter_cpu_idle(
     {
         let _ = (idle_state, domain_peer_remaining);
         match prepared.0 {}
-    }
-}
-
-/// Registers `handler` with the platform's always-on idle wakeup timer (if present) and enables
-/// its interrupt, returning `Ok(())` when an always-on wakeup timer is active and ready to wake
-/// CPUs from `LOCAL_TIMER_STOPS` idle states.
-///
-/// Platforms implementing this hook must invoke `handler` on `BOOT_CPU_ID` in hard-IRQ context
-/// with interrupts disabled and without holding any timer driver lock that
-/// [`platform_arm_idle_wakeup_timer`] or [`platform_disarm_idle_wakeup_timer`] acquires.
-///
-/// Returns `Err(Status::NOT_SUPPORTED)` when no always-on wakeup timer is present on this
-/// platform, or propagates registration/IRQ-unmask errors from the underlying timer driver.
-#[inline]
-pub fn platform_init_idle_wakeup_timer(handler: fn()) -> Result<(), Status> {
-    #[cfg(target_arch = "aarch64")]
-    {
-        crate::generic_arm::platform_init_idle_wakeup_timer(handler)
-    }
-    #[cfg(not(target_arch = "aarch64"))]
-    {
-        let _ = handler;
-        Err(Status::NOT_SUPPORTED)
-    }
-}
-
-/// Programs the platform's always-on idle wakeup timer to fire at `deadline` relative to `now`
-/// (`ZX_CLOCK_BOOT`), returning the effective armed boot instant (`<= deadline`, clamped to the
-/// hardware timer's range) or `None` if no always-on wakeup timer is available.
-///
-/// Must be called with interrupts disabled.
-#[inline]
-pub fn platform_arm_idle_wakeup_timer(
-    now: InstantBoot,
-    deadline: InstantBoot,
-) -> Option<InstantBoot> {
-    #[cfg(target_arch = "aarch64")]
-    {
-        crate::generic_arm::platform_arm_idle_wakeup_timer(now, deadline)
-    }
-    #[cfg(not(target_arch = "aarch64"))]
-    {
-        let _ = (now, deadline);
-        None
-    }
-}
-
-/// Disarms the platform's always-on idle wakeup timer and clears any latched interrupt state.
-///
-/// Must be called with interrupts disabled.
-#[inline]
-pub fn platform_disarm_idle_wakeup_timer() {
-    #[cfg(target_arch = "aarch64")]
-    {
-        crate::generic_arm::platform_disarm_idle_wakeup_timer();
     }
 }
 

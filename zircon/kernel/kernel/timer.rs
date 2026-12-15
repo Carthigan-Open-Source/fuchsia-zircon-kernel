@@ -870,8 +870,6 @@ pub(super) struct NextTimerDeadline {
     /// Armed hardware comparator deadline on the boot clock (`InstantBoot(ZX_TIME_INFINITE)` when
     /// none is armed; may be in the past if already due).
     pub(super) boot_deadline: InstantBoot,
-    /// Boot-clock timestamp sampled while computing `remaining_ns`.
-    pub(super) now_boot: InstantBoot,
 }
 
 impl TimerQueue {
@@ -1008,7 +1006,6 @@ impl TimerQueue {
             return NextTimerDeadline {
                 remaining_ns: ZX_TIME_INFINITE,
                 boot_deadline: InstantBoot(ZX_TIME_INFINITE),
-                now_boot,
             };
         }
 
@@ -1020,7 +1017,7 @@ impl TimerQueue {
             boot_deadline_ns.saturating_sub(now_boot.0).max(0)
         };
 
-        NextTimerDeadline { remaining_ns, boot_deadline: InstantBoot(boot_deadline_ns), now_boot }
+        NextTimerDeadline { remaining_ns, boot_deadline: InstantBoot(boot_deadline_ns) }
     }
 
     /// Queries the calling CPU's armed hardware timer comparator deadline (`next_timer_deadline`)
@@ -1047,55 +1044,6 @@ impl TimerQueue {
             current_boot_time(),
             timer_get_ticks_to_time_ratio(),
         )
-    }
-
-    /// Re-arms (or stops) the calling CPU's platform timer directly from its cached
-    /// `next_timer_deadline` without acquiring [`TimerLock`].
-    ///
-    /// Intended for idle-exit paths that temporarily suspended or powered down the local
-    /// architectural timer without modifying this CPU's timer queues. Because
-    /// `next_timer_deadline` is updated only on the owning CPU with interrupts disabled (and is
-    /// always `<=` every queued timer and the preemption deadline), reprogramming the hardware
-    /// comparator from the cached tick value restores the exact wakeup deadline `TimerQueue`
-    /// expects without global `TimerLock` contention; if the deadline passed while idle, the
-    /// comparator fires as soon as interrupts are re-enabled.
-    ///
-    /// # Safety
-    ///
-    /// The caller must be running on the CPU that owns `self` with interrupts disabled.
-    #[cfg(any(target_arch = "aarch64", ktest))]
-    pub(crate) unsafe fn rearm_platform_timer_from_cache(&self) {
-        // SAFETY: Caller guarantees running on the owning CPU with interrupts disabled.
-        unsafe {
-            self.rearm_platform_timer_from_cache_with(
-                |raw_ticks| {
-                    let _ = platform_set_oneshot_timer(raw_ticks);
-                },
-                platform_stop_timer,
-            );
-        }
-    }
-
-    /// Testable core of [`Self::rearm_platform_timer_from_cache`].
-    ///
-    /// # Safety
-    ///
-    /// The caller must be running on the CPU that owns `self` with interrupts disabled.
-    #[cfg(any(target_arch = "aarch64", ktest))]
-    unsafe fn rearm_platform_timer_from_cache_with(
-        &self,
-        set_oneshot: impl FnOnce(i64),
-        stop: impl FnOnce(),
-    ) {
-        debug_assert!(ints_disabled());
-        // SAFETY: The caller guarantees that this runs on the CPU that owns `self` with interrupts
-        // disabled.
-        let raw_ticks = unsafe { self.next_timer_deadline() };
-        if raw_ticks < ZX_TIME_INFINITE {
-            set_oneshot(raw_ticks);
-        } else {
-            stop();
-        }
     }
 
     /// `update_platform_timer` updates the platform's oneshot timer to the minimum of:
@@ -2708,21 +2656,15 @@ mod tests {
         stack_pin_init!(let late_boot = Timer::init(ZX_CLOCK_BOOT));
         let late_boot = late_boot.into_ref();
 
-        // 1. Unarmed queue (`ZX_TIME_INFINITE`) returns infinite remaining and boot deadlines
-        //    while preserving the sampled `now_boot`.
-        let (before, empty, after) = {
+        // 1. Unarmed queue (`ZX_TIME_INFINITE`) returns infinite remaining and boot deadlines.
+        let empty = {
             let _irq_guard = InterruptDisableGuard::new();
-            let before = current_boot_time().0;
             // SAFETY: `timer_queue` is isolated to this test on the calling CPU with interrupts
             // disabled.
-            let empty = unsafe { timer_queue.peek_next_deadline() };
-            let after = current_boot_time().0;
-            (before, empty, after)
+            unsafe { timer_queue.peek_next_deadline() }
         };
         assert_eq!(empty.remaining_ns, ZX_TIME_INFINITE);
         assert_eq!(empty.boot_deadline.0, ZX_TIME_INFINITE);
-        assert_ge!(empty.now_boot.0, before);
-        assert_le!(empty.now_boot.0, after);
 
         let _cleanup = zr::defer(|| {
             ksync::lock!(let mut guard = TimerLock::lock(source_tag!()));
@@ -2752,9 +2694,9 @@ mod tests {
         assert_le!(boot_peek.boot_deadline.0, target_boot.0 + zx_msec(1));
         assert_ge!(boot_peek.remaining_ns, boot_peek.boot_deadline.0 - boot_after);
         assert_le!(boot_peek.remaining_ns, boot_peek.boot_deadline.0 - boot_before);
-        assert_ge!(boot_peek.now_boot.0, boot_before);
-        assert_le!(boot_peek.now_boot.0, boot_after);
-        assert_eq!(boot_peek.boot_deadline.0 - boot_peek.remaining_ns, boot_peek.now_boot.0);
+        let implied_now_boot = boot_peek.boot_deadline.0 - boot_peek.remaining_ns;
+        assert_ge!(implied_now_boot, boot_before);
+        assert_le!(implied_now_boot, boot_after);
 
         // 3. Monotonic-clock comparator deadline converts cleanly to boot time.
         let target_mono = InstantMono(now_mono + zx_msec(20_000));
@@ -2834,19 +2776,8 @@ mod tests {
         assert_eq!(underflow_peek.boot_deadline.0, 0);
 
         // 6. Direct `raw_ticks_to_next_deadline` checks (independent of host timer frequency and
-        //    boot offset): unarmed `ZX_TIME_INFINITE`, positive/negative `boot_ticks_offset`,
-        //    negative-sum clamping to `0`, scaling saturation to `ZX_TIME_INFINITE`, and exact
-        //    `now_boot` passthrough on every path.
-        let unarmed = TimerQueue::raw_ticks_to_next_deadline(
-            ZX_TIME_INFINITE,
-            zx_msec(5_000),
-            InstantBoot(zx_msec(9_000)),
-            Ratio::new(1, 1),
-        );
-        assert_eq!(unarmed.remaining_ns, ZX_TIME_INFINITE);
-        assert_eq!(unarmed.boot_deadline.0, ZX_TIME_INFINITE);
-        assert_eq!(unarmed.now_boot.0, zx_msec(9_000));
-
+        //    boot offset): positive/negative `boot_ticks_offset`, negative-sum clamping to `0`,
+        //    and scaling saturation to `ZX_TIME_INFINITE`.
         let shifted_pos = TimerQueue::raw_ticks_to_next_deadline(
             zx_msec(10_000),
             zx_msec(5_000),
@@ -2855,7 +2786,6 @@ mod tests {
         );
         assert_eq!(shifted_pos.boot_deadline.0, zx_msec(15_000));
         assert_eq!(shifted_pos.remaining_ns, zx_msec(3_000));
-        assert_eq!(shifted_pos.now_boot.0, zx_msec(12_000));
 
         let shifted_neg = TimerQueue::raw_ticks_to_next_deadline(
             zx_msec(10_000),
@@ -2865,7 +2795,6 @@ mod tests {
         );
         assert_eq!(shifted_neg.boot_deadline.0, zx_msec(8_000));
         assert_eq!(shifted_neg.remaining_ns, zx_msec(1_000));
-        assert_eq!(shifted_neg.now_boot.0, zx_msec(7_000));
 
         let clamped_neg = TimerQueue::raw_ticks_to_next_deadline(
             zx_msec(1_000),
@@ -2875,7 +2804,6 @@ mod tests {
         );
         assert_eq!(clamped_neg.boot_deadline.0, 0);
         assert_eq!(clamped_neg.remaining_ns, 0);
-        assert_eq!(clamped_neg.now_boot.0, zx_msec(7_000));
 
         let saturated = TimerQueue::raw_ticks_to_next_deadline(
             ZX_TIME_INFINITE - 1,
@@ -2885,74 +2813,5 @@ mod tests {
         );
         assert_eq!(saturated.remaining_ns, ZX_TIME_INFINITE);
         assert_eq!(saturated.boot_deadline.0, ZX_TIME_INFINITE);
-        assert_eq!(saturated.now_boot.0, zx_msec(1_000));
-    }
-
-    /// Verifies `rearm_platform_timer_from_cache` sets finite deadlines and stops infinite ones.
-    #[test]
-    fn rearm_platform_timer_from_cache_uses_cached_deadline() {
-        stack_pin_init!(let timer_queue = TimerQueue::init());
-
-        // Unarmed (`ZX_TIME_INFINITE`) stops the platform timer without programming a comparator.
-        let mut armed_ticks = None;
-        let mut stopped = false;
-        {
-            let _irq_guard = InterruptDisableGuard::new();
-            // SAFETY: `timer_queue` is isolated to this test with interrupts disabled.
-            unsafe {
-                timer_queue.rearm_platform_timer_from_cache_with(
-                    |ticks| armed_ticks = Some(ticks),
-                    || stopped = true,
-                );
-            }
-        }
-        expect_true!(armed_ticks.is_none());
-        expect_true!(stopped);
-
-        // Finite upper-boundary, positive, zero, and negative (`ZX_TIME_INFINITE_PAST`) cached
-        // deadlines program the oneshot comparator with the exact cached tick value without
-        // stopping it.
-        for expected_ticks in [ZX_TIME_INFINITE - 1, 42_000i64, 0i64, ZX_TIME_INFINITE_PAST] {
-            let mut armed_ticks = None;
-            let mut stopped = false;
-            {
-                let _irq_guard = InterruptDisableGuard::new();
-                // SAFETY: `timer_queue` is isolated to this test with interrupts disabled.
-                unsafe {
-                    timer_queue.set_next_timer_deadline(expected_ticks);
-                    timer_queue.rearm_platform_timer_from_cache_with(
-                        |ticks| armed_ticks = Some(ticks),
-                        || stopped = true,
-                    );
-                }
-            }
-            expect_eq!(unwrap_some!(armed_ticks), expected_ticks);
-            expect_false!(stopped);
-        }
-
-        // Transitioning back from a finite deadline to `ZX_TIME_INFINITE` stops the timer.
-        let mut armed_ticks = None;
-        let mut stopped = false;
-        {
-            let _irq_guard = InterruptDisableGuard::new();
-            // SAFETY: `timer_queue` is isolated to this test with interrupts disabled.
-            unsafe {
-                timer_queue.set_next_timer_deadline(ZX_TIME_INFINITE);
-                timer_queue.rearm_platform_timer_from_cache_with(
-                    |ticks| armed_ticks = Some(ticks),
-                    || stopped = true,
-                );
-            }
-        }
-        expect_true!(armed_ticks.is_none());
-        expect_true!(stopped);
-
-        // Exercise the live production wrapper on the current CPU's own queue (idempotently
-        // re-writing its cached comparator value).
-        {
-            let _irq_guard = InterruptDisableGuard::new();
-            // SAFETY: Running on the owning CPU with interrupts disabled.
-            unsafe { PerCpu::get_current().timer_queue.rearm_platform_timer_from_cache() };
-        }
     }
 }
