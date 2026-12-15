@@ -11,6 +11,8 @@ use crate::chainlock_transaction::{
     AtomicToken, ChainLockTransactionToken, ContentionState, Token, Transaction,
 };
 
+use borrowed_token::BorrowedToken;
+
 // # General Chain Lock Facility
 //
 // Chain locks are a type of spin lock designed for use cases where multiple CPUs need to acquire
@@ -84,10 +86,52 @@ pub enum RecordBackoff {
     Yes = 1,
 }
 
+/// Result of a single uncontended acquire CAS attempt.
+#[must_use]
 #[derive(Clone, Copy)]
-struct AttemptResult {
-    lock_result: Result,
-    observed_token: Token,
+enum AttemptResult {
+    /// Lock was transitioned from unlocked to the caller's transaction token.
+    Acquired,
+    /// Lock was already held by a transaction with the observed token.
+    Contended(Token),
+}
+
+mod borrowed_token {
+    use core::marker::PhantomData;
+    use core::ops::Deref;
+
+    use crate::chainlock_transaction::ChainLockTransactionToken;
+
+    /// Zero-sized capability token borrowing a caller's [`ChainLockTransactionToken<T>`] for `'a`.
+    ///
+    /// Passed by value to out-of-line `*_slow` helpers so callers avoid passing a dummy pointer
+    /// register or spilling to SafeStack while keeping the token's lifetime tied to `'a`.
+    pub(super) struct BorrowedToken<'a, T> {
+        // Safety invariant: Constructed only from `&'a ChainLockTransactionToken<T>`, so an active
+        // transaction of type `T` remains registered, alive, and pinned on the current execution
+        // context for at least `'a`. Because `token` is private to this module and never exposed
+        // by value, callers can only borrow `&ChainLockTransactionToken<T>` within `'a`.
+        token: ChainLockTransactionToken<T>,
+        _borrow: PhantomData<&'a ChainLockTransactionToken<T>>,
+    }
+
+    impl<'a, T> BorrowedToken<'a, T> {
+        #[inline(always)]
+        pub(super) const fn new(_token: &'a ChainLockTransactionToken<T>) -> Self {
+            // Maintains `BorrowedToken`'s field invariant: `_token` proves a transaction of type
+            // `T` is active, alive, and pinned for `'a`, and `_borrow` binds `Self` to `'a`.
+            Self { token: ChainLockTransactionToken::new(), _borrow: PhantomData }
+        }
+    }
+
+    impl<T> Deref for BorrowedToken<'_, T> {
+        type Target = ChainLockTransactionToken<T>;
+
+        #[inline(always)]
+        fn deref(&self) -> &Self::Target {
+            &self.token
+        }
+    }
 }
 
 /// Environment-independent chain lock interface and protocol.
@@ -164,18 +208,23 @@ impl<T: Transaction> ChainLock<T> {
 
         let tx_token = transaction.token();
         loop {
-            let result = self.attempt_acquire_common(tx_token);
-            if result.lock_result == Result::Ok {
-                transaction.on_acquire(token);
-                return;
-            }
+            match self.attempt_acquire_common(tx_token) {
+                AttemptResult::Acquired => {
+                    transaction.on_acquire(token);
+                    return;
+                }
+                AttemptResult::Contended(observed) => {
+                    core::hint::cold_path();
+                    transaction.on_contention(token);
 
-            transaction.on_contention(token);
-
-            if cfg!(debug_assertions) && result.lock_result == Result::Cycle {
-                panic_cycle_detected();
+                    if cfg!(debug_assertions)
+                        && Self::classify_observed(observed, tx_token) == Result::Cycle
+                    {
+                        panic_cycle_detected();
+                    }
+                    T::yield_cpu();
+                }
             }
-            T::yield_cpu();
         }
     }
 
@@ -190,33 +239,58 @@ impl<T: Transaction> ChainLock<T> {
         transaction.assert_not_finalized();
 
         let tx_token = transaction.token();
-        loop {
-            let result = self.attempt_acquire_common(tx_token);
-            if result.lock_result == Result::Ok {
+        match self.attempt_acquire_common(tx_token) {
+            AttemptResult::Acquired => {
                 transaction.on_acquire(token);
-                return true;
+                true
             }
+            AttemptResult::Contended(observed) => {
+                self.acquire_or_backoff_slow(observed, BorrowedToken::new(token))
+            }
+        }
+    }
 
-            transaction.on_contention(token);
+    /// Out-of-line contention loop for [`Self::acquire_or_backoff`].
+    ///
+    /// Takes [`BorrowedToken`] by value (zero-sized) rather than `&token` so callers do not pass a
+    /// dummy pointer register or allocate a SafeStack slot while keeping the token's lifetime tied
+    /// to the caller's borrow.
+    #[cold]
+    #[inline(never)]
+    fn acquire_or_backoff_slow(&self, mut observed: Token, token: BorrowedToken<'_, T>) -> bool {
+        let transaction = T::active_ref(&token);
+        let tx_token = transaction.token();
+        loop {
+            transaction.on_contention(&token);
+
+            let lock_result = Self::classify_observed(observed, tx_token);
 
             // If recording the backoff fails, the transaction owning the lock changed, which could
             // be either higher or lower priority than the current transaction. In that case, retry
             // the acquisition instead of returning false and unwinding the transaction.
-            if result.lock_result == Result::Backoff
+            if lock_result == Result::Backoff
                 && transaction.record_backoff_or_retry(
-                    result.observed_token,
+                    observed,
                     &self.state,
                     &self.contention_state,
-                    token,
+                    &token,
                 )
             {
                 return false;
             }
 
-            if cfg!(debug_assertions) && result.lock_result == Result::Cycle {
+            if cfg!(debug_assertions) && lock_result == Result::Cycle {
                 panic_cycle_detected();
             }
             T::yield_cpu();
+
+            match self.attempt_acquire_common(tx_token) {
+                AttemptResult::Acquired => {
+                    transaction.on_acquire(&token);
+                    return true;
+                }
+                AttemptResult::Contended(next) => observed = next,
+            }
         }
     }
 
@@ -232,34 +306,62 @@ impl<T: Transaction> ChainLock<T> {
         transaction.assert_not_finalized();
 
         let tx_token = transaction.token();
-        loop {
-            let mut result = self.attempt_acquire_common(tx_token);
-            if result.lock_result == Result::Ok {
+        match self.attempt_acquire_common(tx_token) {
+            AttemptResult::Acquired => {
                 transaction.on_acquire(token);
-                return Ok(());
+                Ok(())
             }
+            AttemptResult::Contended(observed) => {
+                self.acquire_or_result_slow(observed, BorrowedToken::new(token))
+            }
+        }
+    }
 
-            transaction.on_contention(token);
+    /// Out-of-line contention loop for [`Self::acquire_or_result`].
+    ///
+    /// Takes [`BorrowedToken`] by value for the same ABI and lifetime reasons as
+    /// [`Self::acquire_or_backoff_slow`].
+    #[cold]
+    #[inline(never)]
+    fn acquire_or_result_slow(
+        &self,
+        mut observed: Token,
+        token: BorrowedToken<'_, T>,
+    ) -> core::result::Result<(), Result> {
+        let transaction = T::active_ref(&token);
+        let tx_token = transaction.token();
+        loop {
+            transaction.on_contention(&token);
+
+            let mut lock_result = Self::classify_observed(observed, tx_token);
 
             // If recording the backoff fails, the transaction owning the lock changed, which could
             // be either higher or lower priority than the current transaction. In that case, retry
             // the acquisition instead of failing and returning the result.
-            if result.lock_result == Result::Backoff
+            if lock_result == Result::Backoff
                 && !transaction.record_backoff_or_retry(
-                    result.observed_token,
+                    observed,
                     &self.state,
                     &self.contention_state,
-                    token,
+                    &token,
                 )
             {
-                result.lock_result = Result::Retry;
+                lock_result = Result::Retry;
             }
 
-            if result.lock_result != Result::Retry {
-                return Err(result.lock_result);
+            if lock_result != Result::Retry {
+                return Err(lock_result);
             }
 
             T::yield_cpu();
+
+            match self.attempt_acquire_common(tx_token) {
+                AttemptResult::Acquired => {
+                    transaction.on_acquire(&token);
+                    return Ok(());
+                }
+                AttemptResult::Contended(next) => observed = next,
+            }
         }
     }
 
@@ -289,27 +391,56 @@ impl<T: Transaction> ChainLock<T> {
         }
 
         let tx_token = transaction.token();
-        let result = self.attempt_acquire_common(tx_token);
-        if result.lock_result == Result::Ok {
-            transaction.on_acquire(token);
-            return true;
+        match self.attempt_acquire_common(tx_token) {
+            AttemptResult::Acquired => {
+                transaction.on_acquire(token);
+                true
+            }
+            AttemptResult::Contended(observed) => {
+                if record_backoff == RecordBackoff::Yes {
+                    self.try_acquire_with_options_slow(observed, BorrowedToken::new(token));
+                } else {
+                    // `on_contention` is a compile-time no-op when contention tracing is disabled,
+                    // allowing `RecordBackoff::No` callers to avoid an out-of-line call.
+                    core::hint::cold_path();
+                    transaction.on_contention(token);
+                    if cfg!(debug_assertions)
+                        && Self::classify_observed(observed, tx_token) == Result::Cycle
+                    {
+                        panic_cycle_detected();
+                    }
+                }
+                false
+            }
         }
+    }
 
-        transaction.on_contention(token);
+    /// Out-of-line contention handler for [`Self::try_acquire_with_options`] when
+    /// `RecordBackoff::Yes`.
+    ///
+    /// Takes [`BorrowedToken`] by value for the same ABI and lifetime reasons as
+    /// [`Self::acquire_or_backoff_slow`].
+    #[cold]
+    #[inline(never)]
+    fn try_acquire_with_options_slow(&self, observed: Token, token: BorrowedToken<'_, T>) {
+        let transaction = T::active_ref(&token);
+        let tx_token = transaction.token();
+        transaction.on_contention(&token);
 
-        if result.lock_result == Result::Backoff && record_backoff == RecordBackoff::Yes {
+        let lock_result = Self::classify_observed(observed, tx_token);
+
+        if lock_result == Result::Backoff {
             let _ = transaction.record_backoff_or_retry(
-                result.observed_token,
+                observed,
                 &self.state,
                 &self.contention_state,
-                token,
+                &token,
             );
         }
 
-        if cfg!(debug_assertions) && result.lock_result == Result::Cycle {
+        if cfg!(debug_assertions) && lock_result == Result::Cycle {
             panic_cycle_detected();
         }
-        false
     }
 
     /// Releases the lock.
@@ -425,6 +556,8 @@ impl<T: Transaction> ChainLock<T> {
         &self.contention_state
     }
 
+    /// Attempts a single uncontended acquire CAS, deferring priority classification to the
+    /// contention path.
     #[inline(always)]
     fn attempt_acquire_common(&self, token: Token) -> AttemptResult {
         match self.state.compare_exchange(
@@ -433,17 +566,20 @@ impl<T: Transaction> ChainLock<T> {
             Ordering::Acquire,
             Ordering::Acquire,
         ) {
-            Ok(expected) => AttemptResult { lock_result: Result::Ok, observed_token: expected },
-            Err(expected) => {
-                let lock_result = if expected > token {
-                    Result::Retry
-                } else if expected < token {
-                    Result::Backoff
-                } else {
-                    Result::Cycle
-                };
-                AttemptResult { lock_result, observed_token: expected }
-            }
+            Ok(_) => AttemptResult::Acquired,
+            Err(observed) => AttemptResult::Contended(observed),
+        }
+    }
+
+    /// Classifies an observed non-unlocked lock token relative to the caller's transaction token.
+    #[inline(always)]
+    fn classify_observed(observed: Token, token: Token) -> Result {
+        if observed > token {
+            Result::Retry
+        } else if observed < token {
+            Result::Backoff
+        } else {
+            Result::Cycle
         }
     }
 }
@@ -481,6 +617,7 @@ pub fn acquire_both_or_backoff<T: Transaction>(
         if second.acquire_or_backoff(token) {
             return true;
         }
+        core::hint::cold_path();
         first.release(token);
     }
     false
@@ -563,6 +700,9 @@ impl Transaction for DummyTxU64 {
     }
 }
 
+zr::static_assert!(size_of::<BorrowedToken<'_, DummyTxU32>>() == 0);
+zr::static_assert!(align_of::<BorrowedToken<'_, DummyTxU32>>() == 1);
+
 zr::static_assert!(size_of::<ChainLock<DummyTxU32>>() == 16);
 zr::static_assert!(align_of::<ChainLock<DummyTxU32>>() == 8);
 zr::static_assert!(offset_of!(ChainLock<DummyTxU32>, state) == 0);
@@ -575,12 +715,15 @@ zr::static_assert!(offset_of!(ChainLock<DummyTxU64>, contention_state) == 8);
 
 #[cfg(test)]
 mod tests {
-    use core::cell::Cell;
-    use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    use core::cell::{Cell, RefCell};
+    use core::mem::DropGuard;
+    use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
     use std::boxed::Box;
+    use std::rc::Rc;
     use std::sync::{Arc, Condvar, Mutex};
     use std::thread;
     use std::time::Duration;
+    use std::vec::Vec;
 
     use super::*;
     use crate::chainlock_transaction::{
@@ -634,6 +777,11 @@ mod tests {
             Cell::new(None)
         };
         static SIMULATED_TICKS: Cell<i64> = const { Cell::new(100) };
+        static RECORD_BACKOFF_CALLS: Cell<u32> = const { Cell::new(0) };
+        static RECORD_BACKOFF_HOOK: RefCell<Option<Box<dyn FnMut(Token) -> bool>>> = const {
+            RefCell::new(None)
+        };
+        static YIELD_SIGNAL: RefCell<Option<Arc<AtomicBool>>> = const { RefCell::new(None) };
     }
 
     // SAFETY: `ACTIVE_TRANSACTION` is stored in thread-local storage (`std::thread_local!`), and
@@ -654,7 +802,14 @@ mod tests {
             ACTIVE_TRANSACTION.with(|cell| cell.set(transaction));
         }
 
-        fn yield_cpu() {}
+        fn yield_cpu() {
+            YIELD_SIGNAL.with(|cell| {
+                if let Some(flag) = cell.borrow().as_ref() {
+                    flag.store(true, Ordering::Release);
+                }
+            });
+            thread::yield_now();
+        }
 
         fn allocate_reserved_token() -> Token {
             let reserved_index = RESERVED_TOKEN_ALLOCATOR.fetch_add(1, Ordering::Relaxed);
@@ -679,11 +834,17 @@ mod tests {
 
         fn record_backoff_or_retry(
             _transaction: &ChainLockTransaction,
-            _observed_token: Token,
+            observed_token: Token,
             _lock_state: &AtomicToken,
             _contention_state: &Self::ContentionState,
         ) -> bool {
-            true
+            RECORD_BACKOFF_CALLS.with(|cell| cell.set(cell.get() + 1));
+            RECORD_BACKOFF_HOOK.with(|cell| {
+                if let Some(hook) = cell.borrow_mut().as_mut() {
+                    return hook(observed_token);
+                }
+                true
+            })
         }
 
         fn release_and_notify<F: FnOnce()>(
@@ -706,6 +867,26 @@ mod tests {
 
         fn last_callsite_info() -> CallsiteInfo {
             LAST_CALLSITE_INFO.with(Cell::get)
+        }
+
+        fn record_backoff_calls() -> u32 {
+            RECORD_BACKOFF_CALLS.with(Cell::get)
+        }
+
+        fn with_record_backoff_hook<F: FnMut(Token) -> bool + 'static>(
+            hook: F,
+        ) -> DropGuard<(), impl FnOnce(())> {
+            RECORD_BACKOFF_HOOK.with(|cell| *cell.borrow_mut() = Some(Box::new(hook)));
+            DropGuard::new((), |()| {
+                RECORD_BACKOFF_HOOK.with(|cell| *cell.borrow_mut() = None);
+            })
+        }
+
+        fn with_yield_signal(flag: Arc<AtomicBool>) -> DropGuard<(), impl FnOnce(())> {
+            YIELD_SIGNAL.with(|cell| *cell.borrow_mut() = Some(flag));
+            DropGuard::new((), |()| {
+                YIELD_SIGNAL.with(|cell| *cell.borrow_mut() = None);
+            })
         }
     }
 
@@ -751,6 +932,23 @@ mod tests {
         test_condition: Condvar,
     }
 
+    impl<S: Copy + PartialEq> HelperShared<S> {
+        fn set_state_and_notify_helper(&self, state: S) {
+            {
+                let mut guard = self.lock.lock().unwrap();
+                *guard = state;
+            }
+            self.helper_condition.notify_one();
+        }
+
+        fn wait_for_helper_state(&self, state: S) {
+            let mut guard = self.lock.lock().unwrap();
+            while *guard != state {
+                guard = self.test_condition.wait(guard).unwrap();
+            }
+        }
+    }
+
     struct Helper<S> {
         shared: Arc<HelperShared<S>>,
     }
@@ -769,6 +967,14 @@ mod tests {
             while *guard != state {
                 guard = self.shared.helper_condition.wait(guard).unwrap();
             }
+        }
+
+        fn wait_for_test_states(&self, states: &[S]) -> S {
+            let mut guard = self.shared.lock.lock().unwrap();
+            while !states.contains(&*guard) {
+                guard = self.shared.helper_condition.wait(guard).unwrap();
+            }
+            *guard
         }
     }
 
@@ -793,18 +999,11 @@ mod tests {
         }
 
         fn set_state_and_notify_helper(&self, state: S) {
-            {
-                let mut guard = self.shared.lock.lock().unwrap();
-                *guard = state;
-            }
-            self.shared.helper_condition.notify_one();
+            self.shared.set_state_and_notify_helper(state);
         }
 
         fn wait_for_helper_state(&self, state: S) {
-            let mut guard = self.shared.lock.lock().unwrap();
-            while *guard != state {
-                guard = self.shared.test_condition.wait(guard).unwrap();
-            }
+            self.shared.wait_for_helper_state(state);
         }
     }
 
@@ -1126,5 +1325,363 @@ mod tests {
             },
         );
         assert!(restarted);
+    }
+
+    #[test]
+    fn try_acquire_contended_record_backoff_options() {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum State {
+            Initial,
+            LockHeld,
+            Done,
+        }
+
+        let lock = Arc::new(ChainLock::new());
+        let helper_lock = Arc::clone(&lock);
+        let helper_thread = HelperThread::new(State::Initial, move |helper| {
+            ChainLockTransaction::until_done(
+                OPTION_NONE,
+                clt_tag("TryAcquireContended helper"),
+                |token| -> TransactionResult<()> {
+                    let _guard = ChainLockGuard::new(&helper_lock, token);
+                    helper.set_state_and_notify_test(State::LockHeld);
+                    helper.wait_for_test_state(State::Done);
+                    DONE.into()
+                },
+            );
+        });
+
+        helper_thread.wait_for_helper_state(State::LockHeld);
+        let _notify_done = DropGuard::new(&helper_thread, |helper| {
+            helper.set_state_and_notify_helper(State::Done);
+        });
+
+        // With `RecordBackoff::No`, contention against a higher-priority holder still fails and
+        // records contention tracing, without calling `record_backoff_or_retry`.
+        let calls_before_no = TestHooks::record_backoff_calls();
+        ChainLockTransaction::until_done(
+            OPTION_NONE,
+            clt_tag("TryAcquireNoRecordBackoff"),
+            |token| -> TransactionResult<()> {
+                assert!(!lock.try_acquire_with_options(
+                    AllowFinalized::No,
+                    RecordBackoff::No,
+                    token,
+                ));
+                DONE.into()
+            },
+        );
+        assert_eq!(TestHooks::record_backoff_calls(), calls_before_no);
+        assert_eq!(TestHooks::last_callsite_info(), clt_tag("TryAcquireNoRecordBackoff"));
+
+        // With `RecordBackoff::Yes`, contention against a higher-priority holder invokes
+        // `record_backoff_or_retry`.
+        let calls_before_yes = TestHooks::record_backoff_calls();
+        ChainLockTransaction::until_done(
+            OPTION_NONE,
+            clt_tag("TryAcquireRecordBackoff"),
+            |token| -> TransactionResult<()> {
+                assert!(!lock.try_acquire_with_options(
+                    AllowFinalized::No,
+                    RecordBackoff::Yes,
+                    token,
+                ));
+                DONE.into()
+            },
+        );
+        assert_eq!(TestHooks::record_backoff_calls(), calls_before_yes + 1);
+        assert_eq!(TestHooks::last_callsite_info(), clt_tag("TryAcquireRecordBackoff"));
+
+        // With `RecordBackoff::Yes` against a lower-priority holder (`Result::Retry`), contention
+        // tracing is recorded without calling `record_backoff_or_retry`.
+        let lower_lock = Arc::new(ChainLock::new());
+        let calls_before_retry = TestHooks::record_backoff_calls();
+        ChainLockTransaction::until_done(
+            OPTION_NONE,
+            clt_tag("TryAcquireLowerPriorityHolder"),
+            |token| -> TransactionResult<()> {
+                let helper_lock = Arc::clone(&lower_lock);
+                let lower_helper = HelperThread::new(State::Initial, move |helper| {
+                    ChainLockTransaction::until_done(
+                        OPTION_NONE,
+                        clt_tag("TryAcquireLowerPriority helper"),
+                        |helper_token| -> TransactionResult<()> {
+                            let _guard = ChainLockGuard::new(&helper_lock, helper_token);
+                            helper.set_state_and_notify_test(State::LockHeld);
+                            helper.wait_for_test_state(State::Done);
+                            DONE.into()
+                        },
+                    );
+                });
+                lower_helper.wait_for_helper_state(State::LockHeld);
+                let _notify_lower_done = DropGuard::new(&lower_helper, |helper| {
+                    helper.set_state_and_notify_helper(State::Done);
+                });
+
+                assert!(
+                    lower_lock.state_for_testing()
+                        > ChainLockTransaction::active_ref(token).token()
+                );
+                assert!(!lower_lock.try_acquire_with_options(
+                    AllowFinalized::No,
+                    RecordBackoff::Yes,
+                    token,
+                ));
+                DONE.into()
+            },
+        );
+        assert_eq!(TestHooks::record_backoff_calls(), calls_before_retry);
+        assert_eq!(TestHooks::last_callsite_info(), clt_tag("TryAcquireLowerPriorityHolder"));
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "ChainLock cycle detected")]
+    fn try_acquire_no_record_backoff_cycle_panics() {
+        let lock = ChainLock::new();
+        ChainLockTransaction::until_done(
+            OPTION_NONE,
+            clt_tag("TryAcquireNoRecordBackoffCycle"),
+            |token| -> TransactionResult<()> {
+                // Use a guard so unwinding releases `lock` cleanly before `ChainLock::drop`.
+                let _guard = ChainLockGuard::new(&lock, token);
+                let _ = lock.try_acquire_with_options(AllowFinalized::No, RecordBackoff::No, token);
+                DONE.into()
+            },
+        );
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "ChainLock cycle detected")]
+    fn try_acquire_record_backoff_cycle_panics() {
+        let lock = ChainLock::new();
+        ChainLockTransaction::until_done(
+            OPTION_NONE,
+            clt_tag("TryAcquireRecordBackoffCycle"),
+            |token| -> TransactionResult<()> {
+                // Use a guard so unwinding releases `lock` cleanly before `ChainLock::drop`.
+                let _guard = ChainLockGuard::new(&lock, token);
+                let _ =
+                    lock.try_acquire_with_options(AllowFinalized::No, RecordBackoff::Yes, token);
+                DONE.into()
+            },
+        );
+    }
+
+    #[test]
+    fn acquire_or_result_contention() {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum State {
+            Initial,
+            HelperTransactionStarted,
+            TestTransactionStarted,
+        }
+
+        let locks = Arc::new((ChainLock::new(), ChainLock::new()));
+        let helper_yielded = Arc::new(AtomicBool::new(false));
+        let helper_exited = Arc::new(AtomicBool::new(false));
+        let helper_locks = Arc::clone(&locks);
+        let helper_yielded_clone = Arc::clone(&helper_yielded);
+        let helper_exited_clone = Arc::clone(&helper_exited);
+        let helper_thread = HelperThread::new(State::Initial, move |helper| {
+            let _on_exit = DropGuard::new(helper_exited_clone, |exited| {
+                exited.store(true, Ordering::Release);
+            });
+            let _yield_guard = TestHooks::with_yield_signal(helper_yielded_clone);
+            let (lock_a, lock_b) = &*helper_locks;
+            ChainLockTransaction::until_done(
+                OPTION_NONE,
+                clt_tag("AcquireOrResultContention helper"),
+                |token| -> TransactionResult<()> {
+                    let _guard_a = ChainLockGuard::new(lock_a, token);
+                    helper.set_state_and_notify_test(State::HelperTransactionStarted);
+                    helper.wait_for_test_state(State::TestTransactionStarted);
+
+                    // Higher-priority helper spins in `acquire_or_result_slow` until the test
+                    // thread backs off and releases `lock_b`.
+                    assert_eq!(lock_b.acquire_or_result(token), Ok(()));
+                    let _guard_b = ChainLockGuard::adopt(lock_b, token);
+                    assert_eq!(ChainLockTransaction::active_ref(token).locks_held(), 2);
+                    DONE.into()
+                },
+            );
+            assert_eq!(
+                TestHooks::last_callsite_info(),
+                clt_tag("AcquireOrResultContention helper")
+            );
+        });
+
+        helper_thread.wait_for_helper_state(State::HelperTransactionStarted);
+        let _notify = DropGuard::new(&helper_thread, |helper| {
+            helper.set_state_and_notify_helper(State::TestTransactionStarted);
+        });
+
+        let (lock_a, lock_b) = &*locks;
+        let mut backed_off = false;
+        ChainLockTransaction::until_done(
+            OPTION_NONE,
+            clt_tag("AcquireOrResultContention"),
+            |token| -> TransactionResult<()> {
+                let _guard_b = ChainLockGuard::new(lock_b, token);
+
+                // Wait deterministically until the higher-priority helper enters
+                // `acquire_or_result_slow` and yields on `lock_b` before backing off.
+                if !backed_off {
+                    helper_thread.set_state_and_notify_helper(State::TestTransactionStarted);
+                    while !helper_yielded.load(Ordering::Acquire)
+                        && !helper_exited.load(Ordering::Acquire)
+                    {
+                        thread::yield_now();
+                    }
+                    assert!(helper_yielded.load(Ordering::Acquire));
+                }
+
+                match lock_a.acquire_or_result(token) {
+                    Ok(()) => {
+                        let _guard_a = ChainLockGuard::adopt(lock_a, token);
+                        assert_eq!(ChainLockTransaction::active_ref(token).locks_held(), 2);
+                        DONE.into()
+                    }
+                    Err(Result::Backoff) => {
+                        backed_off = true;
+                        Action::Backoff.into()
+                    }
+                    Err(other) => panic!("unexpected acquire_or_result error: {other:?}"),
+                }
+            },
+        );
+        assert!(backed_off);
+        assert_eq!(TestHooks::last_callsite_info(), clt_tag("AcquireOrResultContention"));
+    }
+
+    #[test]
+    fn slow_retry_when_record_backoff_returns_false() {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum State {
+            Initial,
+            Ready,
+            Acquire,
+            LockHeld,
+            Release,
+            Released,
+        }
+
+        // Exercises both `acquire_or_backoff_slow` and `acquire_or_result_slow` when
+        // `record_backoff_or_retry` returns `false`:
+        // 1. First call hands the lock off to a second higher-priority holder and returns `false`
+        //    -> loop retries, re-CASes, refreshes `observed = next`, and passes the second
+        //    holder's token to `record_backoff_or_retry`.
+        // 2. Second call signals the second holder to release and returns `false` -> loop retries,
+        //    acquires the lock, and calls `on_acquire`.
+        for (use_result_api, tag) in [
+            (false, clt_tag("SlowRetryAcquireOrBackoff")),
+            (true, clt_tag("SlowRetryAcquireOrResult")),
+        ] {
+            let lock = Arc::new(ChainLock::new());
+            let first_lock = Arc::clone(&lock);
+            let first_helper = HelperThread::new(State::Initial, move |helper| {
+                ChainLockTransaction::until_done(
+                    OPTION_NONE,
+                    clt_tag("SlowRetry first helper"),
+                    |token| -> TransactionResult<()> {
+                        let guard = ChainLockGuard::new(&first_lock, token);
+                        helper.set_state_and_notify_test(State::LockHeld);
+                        helper.wait_for_test_state(State::Release);
+                        drop(guard);
+                        helper.set_state_and_notify_test(State::Released);
+                        DONE.into()
+                    },
+                );
+            });
+
+            first_helper.wait_for_helper_state(State::LockHeld);
+            let _release_first_on_drop = DropGuard::new(&first_helper, |helper| {
+                helper.set_state_and_notify_helper(State::Release);
+            });
+            let first_token = lock.state_for_testing();
+
+            // Start the second helper's transaction before the test transaction so both helpers
+            // have higher priority (smaller tokens) than the test transaction.
+            let second_lock = Arc::clone(&lock);
+            let second_helper = HelperThread::new(State::Initial, move |helper| {
+                ChainLockTransaction::until_done(
+                    OPTION_NONE,
+                    clt_tag("SlowRetry second helper"),
+                    |token| -> TransactionResult<()> {
+                        helper.set_state_and_notify_test(State::Ready);
+                        if helper.wait_for_test_states(&[State::Acquire, State::Release])
+                            == State::Acquire
+                        {
+                            let guard = ChainLockGuard::new(&second_lock, token);
+                            helper.set_state_and_notify_test(State::LockHeld);
+                            helper.wait_for_test_state(State::Release);
+                            drop(guard);
+                            helper.set_state_and_notify_test(State::Released);
+                        }
+                        DONE.into()
+                    },
+                );
+            });
+
+            second_helper.wait_for_helper_state(State::Ready);
+            let _release_second_on_drop = DropGuard::new(&second_helper, |helper| {
+                helper.set_state_and_notify_helper(State::Release);
+            });
+
+            let second_token = Rc::new(Cell::new(Token::UNLOCKED));
+            let observed_tokens = Rc::new(RefCell::new(Vec::new()));
+
+            let first_shared = Arc::clone(&first_helper.shared);
+            let second_shared = Arc::clone(&second_helper.shared);
+            let hook_lock = Arc::clone(&lock);
+            let hook_second_token = Rc::clone(&second_token);
+            let hook_observed_tokens = Rc::clone(&observed_tokens);
+            let mut hook_calls = 0u32;
+            let _hook_guard = TestHooks::with_record_backoff_hook(move |observed| {
+                hook_observed_tokens.borrow_mut().push(observed);
+                hook_calls += 1;
+                match hook_calls {
+                    1 => {
+                        // Switch to `second_helper` so the retry CAS observes a new holder token
+                        // and the slow loop must refresh `observed = next`.
+                        first_shared.set_state_and_notify_helper(State::Release);
+                        first_shared.wait_for_helper_state(State::Released);
+                        second_shared.set_state_and_notify_helper(State::Acquire);
+                        second_shared.wait_for_helper_state(State::LockHeld);
+                        hook_second_token.set(hook_lock.state_for_testing());
+                        false
+                    }
+                    2 => {
+                        // Release the lock and return `false` so the next CAS acquires the lock.
+                        second_shared.set_state_and_notify_helper(State::Release);
+                        second_shared.wait_for_helper_state(State::Released);
+                        false
+                    }
+                    _ => panic!(
+                        "unexpected record_backoff_or_retry call #{hook_calls}: {observed:?}"
+                    ),
+                }
+            });
+
+            let calls_before = TestHooks::record_backoff_calls();
+            ChainLockTransaction::until_done(OPTION_NONE, tag, |token| -> TransactionResult<()> {
+                if use_result_api {
+                    assert_eq!(lock.acquire_or_result(token), Ok(()));
+                } else {
+                    assert!(lock.acquire_or_backoff(token));
+                }
+                let _guard = ChainLockGuard::adopt(&lock, token);
+                assert_eq!(ChainLockTransaction::active_ref(token).locks_held(), 1);
+                DONE.into()
+            });
+
+            let second_token = second_token.get();
+            assert!(first_token.is_valid());
+            assert!(first_token < second_token);
+            assert_eq!(*observed_tokens.borrow(), [first_token, second_token]);
+            assert_eq!(TestHooks::record_backoff_calls(), calls_before + 2);
+            assert_eq!(TestHooks::last_callsite_info(), tag);
+        }
     }
 }
