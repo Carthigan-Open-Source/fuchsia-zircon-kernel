@@ -493,7 +493,7 @@ class BasicIoProvider<ConfigType, IoRegisterType::kNone> {
  public:
   constexpr BasicIoProvider(const ConfigType& cfg, size_t io_slots) {}
   constexpr BasicIoProvider(const ConfigType& cfg, size_t io_slots, volatile void* base) {}
-  constexpr BasicIoProvider& operator=(BasicIoProvider&& other) {}
+  constexpr BasicIoProvider& operator=(BasicIoProvider&&) = default;
 
   auto io() { return nullptr; }
 };
