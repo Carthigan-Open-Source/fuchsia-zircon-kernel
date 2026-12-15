@@ -93,10 +93,8 @@ zr::static_assert!(page::TABLE_LEVEL_SHIFT as u32 == MMU_GUEST_PAGE_SIZE_SHIFT -
 const MMU_PTE_DESCRIPTOR_BLOCK_MAX_SHIFT: u32 = bindings::MMU_PTE_DESCRIPTOR_BLOCK_MAX_SHIFT;
 
 const MMU_TCR_TBI0: u64 = bindings::kMmuTcrTbi0;
-const MMU_TCR_EPD0: u64 = bindings::kMmuTcrEpd0;
 const MMU_TCR_FLAGS_KERNEL: u64 = bindings::kMmuTcrFlagsKernel;
 const MMU_TCR_FLAGS_USER: u64 = bindings::kMmuTcrFlagsUser;
-const MMU_TCR_FLAGS_USER_RESTRICTED: u64 = bindings::kMmuTcrFlagsUserRestricted;
 
 const MMU_PTE_VALID: u64 = bindings::kMmuPteValid;
 const MMU_PTE_DESCRIPTOR_INVALID: u64 = bindings::kMmuPteDescriptorInvalid;
@@ -972,12 +970,21 @@ struct AspaceLockedState {
     /// Whether or not changes to this instance are allowed.
     updates_enabled: bool,
 
-    /// For a restricted aspace, the ASID of the unified aspace that shares its page tables, or
-    /// `MMU_ARM64_UNUSED_ASID` if there is no such aspace or ASIDs are not in use. The unified
+    /// For a restricted aspace, the ASID of the unified aspace that mirrors its top-level entries,
+    /// or `MMU_ARM64_UNUSED_ASID` if there is no such aspace or ASIDs are not in use. The unified
     /// aspace caches translations of this aspace's mappings under its own ASID, so every TLB
     /// invalidation for this aspace has to cover that ASID as well. Set by `init_unified` and
     /// cleared by `destroy_unified`.
     unified_asid: u16,
+
+    /// For a restricted aspace, the virtual address of the associated unified aspace's top-level
+    /// page table, or `None` if no unified aspace is attached. Any top-level entry installed in or
+    /// removed from this restricted aspace is mirrored into `unified_tt_virt` while holding `lock`.
+    /// Set by `init_unified` and cleared by `destroy_unified` before freeing the unified root page.
+    // Safety invariant: When `Some(ptr)`, `ptr` points to a live, page-aligned
+    // `1 << (MMU_USER_PAGE_SIZE_SHIFT - 3)`-entry L0 table valid while `lock` is held, and
+    // `self.page_size_shift == MMU_USER_PAGE_SIZE_SHIFT`.
+    unified_tt_virt: Option<core::ptr::NonNull<Pte>>,
 }
 
 /// ARM64 architectural virtual memory address space state.
@@ -1495,11 +1502,31 @@ impl<'a, 'g> LockedAspace<'a, 'g> {
         }
     }
 
-    /// Returns the ASID of the unified aspace that shares this (restricted) aspace's page tables,
-    /// if there is one. TLB invalidations for this aspace must cover that ASID too.
+    /// Returns the ASID of the unified aspace attached to this (restricted) aspace, if there is
+    /// one. TLB invalidations for this aspace must cover that ASID too.
     fn unified_asid(&self) -> Option<u16> {
         let unified_asid = self.guard.state().unified_asid;
         (unified_asid != MMU_ARM64_UNUSED_ASID).then_some(unified_asid)
+    }
+
+    /// Mirrors a top-level (L0) PTE update on a restricted aspace into its associated unified
+    /// aspace's top-level page table, if one is attached.
+    #[cold]
+    fn publish_unified_top_level(&self, index: usize, pte: u64, order: Ordering) {
+        let Some(u_tt_virt) = self.guard.state().unified_tt_virt else {
+            return;
+        };
+        debug_assert!(self.aspace.is_restricted());
+        // Relaxed: table geometry shifts are immutable after `init_restricted()` and read under
+        // `self.aspace.lock`.
+        debug_assert_eq!(self.aspace.top_index_shift.load(Ordering::Relaxed), MMU_USER_TOP_SHIFT);
+        let page_size_shift = self.aspace.page_size_shift.load(Ordering::Relaxed);
+        // SAFETY: `unified_tt_virt` is set by `init_unified` (after verifying `page_size_shift ==
+        // MMU_USER_PAGE_SIZE_SHIFT`) and cleared under `self.aspace.lock` by `destroy_unified`
+        // before freeing the unified L0 page table, so it points to a live
+        // `1 << (page_size_shift - 3)`-entry L0 table for the duration of `self.guard`.
+        let u_table = unsafe { self.page_table_slice(u_tt_virt.as_ptr(), page_size_shift) };
+        update_pte(&u_table[index], pte, order);
     }
 
     /// use the appropriate TLB flush instruction to globally flush the modified entry
@@ -1707,6 +1734,12 @@ impl<'a, 'g> LockedAspace<'a, 'g> {
                         page_table
                     );
                     update_pte(&table[index], MMU_PTE_DESCRIPTOR_INVALID, Ordering::Relaxed);
+                    if index_shift == top_index_shift {
+                        let invalid = MMU_PTE_DESCRIPTOR_INVALID;
+                        // Relaxed: clearing an L0 entry under `self.aspace.lock`; TLB flush and
+                        // RCU synchronize order table reclamation with walkers and readers.
+                        self.publish_unified_top_level(index, invalid, Ordering::Relaxed);
+                    }
                     unmapped += 1;
 
                     // We can safely defer TLB flushing as the consistency manager will not return
@@ -1750,7 +1783,8 @@ impl<'a, 'g> LockedAspace<'a, 'g> {
         (Ok(()), unmapped)
     }
 
-    /// Allocates, zeroes, and installs a new intermediate page table at `entry`.
+    /// Allocates, zeroes, and installs a new intermediate page table at `entry`, mirroring the new
+    /// entry into an attached unified aspace when installing at the top level.
     ///
     /// Returns `(Ok(()), page_table_paddr)` in registers on success, where `page_table_paddr` is
     /// the physical address of a freshly zeroed `MMU` page table in the physmap, or
@@ -1759,13 +1793,15 @@ impl<'a, 'g> LockedAspace<'a, 'g> {
     ///
     /// # Safety
     /// `self.aspace` must be initialized after `ARM64_CACHE_FEATURES.zva_size` early-boot setup,
-    /// and `entry` must be an `INVALID` non-terminal (`L0..L2`) page-table slot protected by
-    /// `self.aspace.lock`.
+    /// and `entry` must be the `index`-th `INVALID` non-terminal (`L0..L2`) slot of a page table
+    /// at level `index_shift` protected by `self.aspace.lock`.
     #[cold]
     #[inline(never)]
     unsafe fn alloc_and_install_page_table(
         &self,
         entry: &Pte,
+        index: usize,
+        index_shift: u32,
         cursor: &mut MappingCursor<'_>,
     ) -> (Result<(), Status>, u64) {
         let page = match self.alloc_page_table() {
@@ -1806,6 +1842,12 @@ impl<'a, 'g> LockedAspace<'a, 'g> {
         // This is technically redundant since the dsb above also synchronized
         // with readers, so the explicit release here is added for clarity.
         update_pte(entry, pte, Ordering::Release);
+        if index_shift == MMU_USER_TOP_SHIFT {
+            let u_pte = page_table_paddr | MMU_PTE_L012_DESCRIPTOR_TABLE;
+            // Release: matches the `tt_virt` updater protocol (and `dsb_ishst()` above) to publish
+            // the zeroed child page table before its L0 descriptor becomes visible to walkers.
+            self.publish_unified_top_level(index, u_pte, Ordering::Release);
+        }
 
         (Ok(()), page_table_paddr)
     }
@@ -1924,10 +1966,12 @@ impl<'a, 'g> LockedAspace<'a, 'g> {
                     match pte & MMU_PTE_DESCRIPTOR_MASK {
                         MMU_PTE_DESCRIPTOR_INVALID => {
                             // SAFETY: Caller guarantees `self.aspace` is initialized after early
-                            // boot, and `entry` is an `INVALID` non-terminal
-                            // (`index_shift > page_size_shift`) slot under `self.aspace.lock`.
-                            let (res, page_table_paddr) =
-                                unsafe { self.alloc_and_install_page_table(entry, cursor) };
+                            // boot, and `entry` is the `index`-th `INVALID` non-terminal
+                            // (`index_shift > page_size_shift`) slot at level `index_shift` under
+                            // `self.aspace.lock`.
+                            let (res, page_table_paddr) = unsafe {
+                                self.alloc_and_install_page_table(entry, index, index_shift, cursor)
+                            };
                             if let Err(status) = res {
                                 return (Err(status), mapped);
                             }
@@ -2298,6 +2342,12 @@ impl<'a, 'g> LockedAspace<'a, 'g> {
                         debug_assert_eq!(cur, lower_unmapped);
                         lp.set_num_mappings(cur - lower_unmapped);
                         update_pte(&table[index], MMU_PTE_DESCRIPTOR_INVALID, Ordering::Relaxed);
+                        if index_shift == top_index_shift {
+                            let invalid = MMU_PTE_DESCRIPTOR_INVALID;
+                            // Relaxed: clearing an L0 entry under `self.aspace.lock`; TLB flush
+                            // and RCU synchronize order reclamation with walkers and readers.
+                            self.publish_unified_top_level(index, invalid, Ordering::Relaxed);
+                        }
                         table_page.set_num_mappings(table_page.get_num_mappings() - 1);
                     }
 
@@ -2469,22 +2519,15 @@ impl<'a, 'g> LockedAspace<'a, 'g> {
 
     /// Panic if the page table is not empty.
     ///
-    /// The caller must be holding `lock`.
+    /// `self` borrows the guard for `self.aspace.lock`, so the lock is held for the whole check.
     fn assert_empty_locked(&self) {
         let tt_virt = self.aspace.tt_virt.load(Ordering::Relaxed);
         assert!(!tt_virt.is_null());
-        let top_index_shift = self.aspace.top_index_shift.load(Ordering::Relaxed);
         // Check to see if the top level page table is empty. If not the user didn't
         // properly unmap everything before destroying the aspace.
         // SAFETY: `tt_virt` is non-null so `self.aspace` is initialized and protected by
         // `self.aspace.lock`.
-        let index = unsafe { self.first_used_page_table_entry(tt_virt) };
-        // Restricted aspaces share their top level page with their unified aspace, which maintains
-        // shared mappings after base + size. Ignore those mappings when checking emptiness.
-        let end_index = (self.aspace.base + (self.aspace.size - 1)) >> top_index_shift;
-        if let Some(index) = index
-            && index <= end_index
-        {
+        if let Some(index) = unsafe { self.first_used_page_table_entry(tt_virt) } {
             // Walk the page table to find the first leaf mapping holding this page table alive.
             //
             // TODO(https://fxbug.dev/42159319): Once https://fxbug.dev/42159319 is resolved this
@@ -2630,6 +2673,7 @@ impl ArmArchVmAspace {
                 num_references: 0,
                 updates_enabled: true,
                 unified_asid: MMU_ARM64_UNUSED_ASID,
+                unified_tt_virt: None,
             }
             .into(),
         })
@@ -2697,15 +2741,6 @@ impl ArmArchVmAspace {
     #[inline(always)]
     fn is_valid_vaddr(&self, vaddr: usize) -> bool {
         self.size > 0 && vaddr >= self.base && vaddr <= self.base + (self.size - 1)
-    }
-
-    /// Returns the value to set the TCR register to during a context switch.
-    #[inline(always)]
-    fn tcr(&self) -> u64 {
-        if self.is_restricted() {
-            return MMU_TCR_FLAGS_USER_RESTRICTED;
-        }
-        MMU_TCR_FLAGS_USER
     }
 
     fn mmu_flags_from_pte(&self, pte: u64) -> ArchMmuFlags {
@@ -3718,15 +3753,24 @@ impl ArmArchVmAspace {
 
         // Initialize this aspace.
         let unified_asid;
+        let u_tt_virt;
         {
-            lock!(let _a = self.lock_lock());
+            lock!(let a = self.lock_lock());
             debug_assert!(self.base + self.size <= 1usize << MMU_USER_SIZE_SHIFT);
 
-            // A unified aspace shares its page tables with the restricted aspace but must not
-            // share its ASID. Only `TCR_EL1.T0SZ` keeps restricted mode out of the shared region,
-            // and TLB lookups match on the ASID without regard to `T0SZ`, so shared region
-            // translations cached while this aspace is active must not be tagged with an ASID
-            // that restricted mode runs under.
+            // Relaxed: exclusive initialization under `self.lock` before `self` is published.
+            self.vaddr_base.store(0, Ordering::Relaxed);
+            // Relaxed: table geometry shifts are immutable once `init_unified()` returns.
+            self.top_size_shift.store(MMU_USER_SIZE_SHIFT, Ordering::Relaxed);
+            self.top_index_shift.store(MMU_USER_TOP_SHIFT, Ordering::Relaxed);
+            self.page_size_shift.store(MMU_USER_PAGE_SIZE_SHIFT, Ordering::Relaxed);
+
+            // A unified aspace allocates its own top-level page table (mirroring the restricted
+            // aspace's top-level entries and copying the shared aspace's prepopulated top-level
+            // entries) and runs under its own ASID. Because the restricted aspace's top-level table
+            // never maps the shared region, restricted mode cannot walk into it, and separate ASIDs
+            // prevent shared translations cached under this aspace from matching in restricted
+            // mode.
             if FEAT_ASID_ENABLED.load(Ordering::Relaxed) {
                 unified_asid = match asid_alloc() {
                     Ok(asid) => asid,
@@ -3735,25 +3779,45 @@ impl ArmArchVmAspace {
                         return Err(err);
                     }
                 };
-                self.asid.store(unified_asid, Ordering::Relaxed);
             } else {
-                // Without ASIDs every context switch flushes the TLB instead. Initialize to a
-                // valid value even when disabled to distinguish from the destroyed case.
+                // Without ASIDs every context switch flushes the TLB instead.
                 unified_asid = MMU_ARM64_UNUSED_ASID;
-                self.asid.store(MMU_ARM64_FIRST_USER_ASID, Ordering::Relaxed);
             }
 
-            self.vaddr_base.store(0, Ordering::Relaxed);
-            self.top_size_shift.store(MMU_USER_SIZE_SHIFT, Ordering::Relaxed);
-            self.top_index_shift.store(MMU_USER_TOP_SHIFT, Ordering::Relaxed);
-            self.page_size_shift.store(MMU_USER_PAGE_SIZE_SHIFT, Ordering::Relaxed);
+            let locked = LockedAspace::new(self, &a);
+            let page = match locked.alloc_page_table() {
+                Ok(page) => page,
+                Err(err) => {
+                    if unified_asid != MMU_ARM64_UNUSED_ASID {
+                        asid_free(unified_asid).expect("asid_free failed");
+                    }
+                    return Err(err);
+                }
+            };
+            // SAFETY: `page` was just allocated for this top-level translation table.
+            let pa = unsafe { page.paddr() }.0 as u64;
+            let va = paddr_to_pte_ptr(pa);
 
-            // Unified aspaces use the same page table root that the restricted page table does.
-            let r_tt_virt = restricted.tt_virt.load(Ordering::Relaxed);
-            let r_tt_phys = restricted.tt_phys.load(Ordering::Relaxed);
-            self.tt_virt.store(r_tt_virt, Ordering::Relaxed);
-            self.tt_phys.store(r_tt_phys, Ordering::Relaxed);
-            self.tt_page.store(restricted.tt_page.load(Ordering::Relaxed), Ordering::Relaxed);
+            // Zero the top-level translation table before populating or publishing it.
+            zr::static_assert!(add_parity(0) == 0);
+            // SAFETY: `va` is a page-aligned physmap pointer of `page::SIZE` bytes, and
+            // `arm64_cache_features.zva_size` was initialized during early boot.
+            unsafe { arch_zero_page(va.cast()) };
+            dsb_ishst();
+
+            let asid = if unified_asid != MMU_ARM64_UNUSED_ASID {
+                unified_asid
+            } else {
+                // Initialize to a valid value even when disabled to distinguish from the
+                // destroyed case.
+                MMU_ARM64_FIRST_USER_ASID
+            };
+            // Relaxed: exclusive initialization under `self.lock` before `self` is published.
+            self.asid.store(asid, Ordering::Relaxed);
+            // Relaxed: exclusive init under `self.lock`; `dsb_ishst()` above orders table zeroing.
+            self.tt_virt.store(va, Ordering::Relaxed);
+            self.tt_phys.store(pa, Ordering::Relaxed);
+            self.tt_page.store(page.as_non_null().as_ptr(), Ordering::Relaxed);
 
             // Set up our pointers to the restricted and shared aspaces.
             self.restricted_aspace
@@ -3762,7 +3826,8 @@ impl ArmArchVmAspace {
                 .store(core::ptr::NonNull::from_ref(shared).as_ptr(), Ordering::Relaxed);
             self.role.store(ArmAspaceRole::Unified as u8, Ordering::Relaxed);
 
-            ltracef!("tt_phys {r_tt_phys:#x} tt_virt {r_tt_virt:p}\n");
+            u_tt_virt = core::ptr::NonNull::new(va).expect("unified L0 tt_virt must be non-null");
+            ltracef!("tt_phys {pa:#x} tt_virt {va:p}\n");
         }
 
         let top_index_shift = self.top_index_shift.load(Ordering::Relaxed);
@@ -3773,41 +3838,12 @@ impl ArmArchVmAspace {
         let shared_end = (shared.base + (shared.size - 1)) >> top_index_shift;
         debug_assert!(restricted_end < shared_start);
 
-        // Validate that the restricted aspace is empty and set its metadata.
-        {
-            lock!(let mut a = restricted.lock_lock());
-            let r_tt_virt = restricted.tt_virt.load(Ordering::Relaxed);
-            assert!(!r_tt_virt.is_null());
-            debug_assert_eq!(a.state().num_references, 0);
-            debug_assert!(!restricted.is_unified());
-            {
-                let r_locked = LockedAspace::new(restricted, &a);
-                let r_page_size_shift = restricted.page_size_shift.load(Ordering::Relaxed);
-                debug_assert_eq!(r_page_size_shift, page_size_shift);
-                // SAFETY: `restricted` was initialized via `init_restricted()` (`r_page_size_shift`
-                // is the granule shift), and `r_tt_virt` is non-null and protected by
-                // `restricted.lock`.
-                let r_table = unsafe { r_locked.page_table_slice(r_tt_virt, r_page_size_shift) };
-                for entry in &r_table[restricted_start..=restricted_end] {
-                    debug_assert_eq!(
-                        load_pte(entry, Ordering::Relaxed) & MMU_PTE_DESCRIPTOR_MASK,
-                        MMU_PTE_DESCRIPTOR_INVALID
-                    );
-                }
-            }
-            a.as_mut().state_mut().num_references += 1;
-            // From now on TLB invalidations for the restricted aspace also cover our ASID.
-            debug_assert_eq!(a.state().unified_asid, MMU_ARM64_UNUSED_ASID);
-            a.as_mut().state_mut().unified_asid = unified_asid;
-        }
-
-        // Copy all mappings from the shared aspace and set its metadata.
+        // Copy all mappings from the shared aspace and set its metadata before exposing
+        // `u_tt_virt` to the restricted aspace.
         {
             lock!(let mut a = shared.lock_lock());
             let s_tt_virt = shared.tt_virt.load(Ordering::Relaxed);
-            let u_tt_virt = self.tt_virt.load(Ordering::Relaxed);
             assert!(!s_tt_virt.is_null());
-            assert!(!u_tt_virt.is_null());
             debug_assert!(shared.is_shared());
             debug_assert!(!restricted.is_unified());
             {
@@ -3818,10 +3854,12 @@ impl ArmArchVmAspace {
                 // granule shift), and `s_tt_virt` is non-null and protected by `shared.lock`.
                 let s_table = unsafe { s_locked.page_table_slice(s_tt_virt, s_page_size_shift) };
                 let pt_len = 1usize << (page_size_shift - 3);
-                // SAFETY: `u_tt_virt` is non-null, `page_size_shift` was initialized to
-                // `MMU_USER_PAGE_SIZE_SHIFT`, and `shared_start..=shared_end` is disjoint from the
-                // restricted half and owned exclusively by `self` during `init_unified`.
-                let u_table = unsafe { core::slice::from_raw_parts(u_tt_virt, pt_len) };
+                // SAFETY: `u_tt_virt` is a non-null, page-aligned (`>= align_of::<Pte>()`) physmap
+                // pointer to a single `page::SIZE` allocation (with `MMU_USER_PAGE_SIZE_SHIFT ==
+                // page::SHIFT`, so `pt_len * size_of::<Pte>() == page::SIZE <= isize::MAX`), all
+                // `pt_len` `Pte` entries were initialized to zero via `arch_zero_page` above, and
+                // `u_tt_virt` is owned exclusively by `self` during `init_unified`.
+                let u_table = unsafe { core::slice::from_raw_parts(u_tt_virt.as_ptr(), pt_len) };
                 for i in shared_start..=shared_end {
                     let shared_pte = load_pte(&s_table[i], Ordering::Relaxed);
                     debug_assert_eq!(
@@ -3830,8 +3868,51 @@ impl ArmArchVmAspace {
                     );
                     update_pte(&u_table[i], shared_pte, Ordering::Relaxed);
                 }
+                // Ensure the copied shared L0 entries are visible to hardware page table walkers
+                // before this unified aspace can be loaded into `TTBR0_EL1`.
+                dsb_ishst();
             }
             a.as_mut().state_mut().num_references += 1;
+        }
+
+        // Validate that the restricted aspace is empty and set its metadata.
+        {
+            lock!(let mut a = restricted.lock_lock());
+            // Relaxed: `restricted.tt_virt` is serialized by `restricted.lock` (`a`).
+            let r_tt_virt = restricted.tt_virt.load(Ordering::Relaxed);
+            assert!(!r_tt_virt.is_null());
+            debug_assert_eq!(a.state().num_references, 0);
+            debug_assert!(restricted.is_restricted());
+            {
+                let r_locked = LockedAspace::new(restricted, &a);
+                // Relaxed: immutable after `init_restricted()` and read under `restricted.lock`.
+                let r_page_size_shift = restricted.page_size_shift.load(Ordering::Relaxed);
+                debug_assert_eq!(r_page_size_shift, page_size_shift);
+                // Relaxed: immutable after `init_restricted()` and read under `restricted.lock`.
+                debug_assert_eq!(
+                    restricted.top_index_shift.load(Ordering::Relaxed),
+                    top_index_shift
+                );
+                // SAFETY: `restricted` was initialized via `init_restricted()` (`r_page_size_shift`
+                // is the granule shift), and `r_tt_virt` is non-null and protected by
+                // `restricted.lock`.
+                let r_table = unsafe { r_locked.page_table_slice(r_tt_virt, r_page_size_shift) };
+                for entry in &r_table[restricted_start..=restricted_end] {
+                    // Relaxed: reading L0 PTEs under `restricted.lock`; no concurrent writers.
+                    debug_assert_eq!(
+                        load_pte(entry, Ordering::Relaxed) & MMU_PTE_DESCRIPTOR_MASK,
+                        MMU_PTE_DESCRIPTOR_INVALID
+                    );
+                }
+            }
+            let state = a.as_mut().state_mut();
+            state.num_references += 1;
+            // From now on top-level L0 updates and TLB invalidations for the restricted aspace
+            // mirror into our root table and cover our ASID.
+            debug_assert_eq!(state.unified_asid, MMU_ARM64_UNUSED_ASID);
+            debug_assert!(state.unified_tt_virt.is_none());
+            state.unified_asid = unified_asid;
+            state.unified_tt_virt = Some(u_tt_virt);
         }
         Ok(())
     }
@@ -3983,23 +4064,42 @@ impl ArmArchVmAspace {
             // The `restricted_aspace` page table can only be referenced by a singular unified page
             // table.
             debug_assert_eq!(a.state().num_references, 1);
-            a.as_mut().state_mut().num_references -= 1;
-            // Stop TLB invalidations for the restricted aspace from targeting our ASID before it
-            // is freed below.
-            a.as_mut().state_mut().unified_asid = MMU_ARM64_UNUSED_ASID;
+            let state = a.as_mut().state_mut();
+            state.num_references -= 1;
+            // Stop top-level L0 mirroring and TLB invalidations for the restricted aspace from
+            // referencing our root page table or ASID before they are freed below.
+            state.unified_asid = MMU_ARM64_UNUSED_ASID;
+            state.unified_tt_virt = None;
         }
 
         // Remove everything cached under our ASID and free it. Nothing can repopulate the TLB for
         // this ASID in the meantime because this aspace is no longer active on any CPU.
         let asid = self.asid.load(Ordering::Relaxed);
-        if FEAT_ASID_ENABLED.load(Ordering::Relaxed) {
+        if asid != MMU_ARM64_UNUSED_ASID {
+            // Need a DSB to synchronize any page table updates prior to flushing the TLBs.
+            dsb_ish();
             arm64_tlbi_asid!(aside1is, asid);
             // Need a DSB to ensure all other cpus have fully processed the TLB flush.
             dsb_ish();
+        }
+        // Relaxed: `FEAT_ASID_ENABLED` is written once during early boot before aspaces exist.
+        if FEAT_ASID_ENABLED.load(Ordering::Relaxed) {
             asid_free(asid).expect("asid_free failed");
         } else {
             debug_assert_eq!(asid, MMU_ARM64_FIRST_USER_ASID);
         }
+
+        // Free our dedicated top-level page table. Its child page tables belong to the constituent
+        // shared and restricted aspaces and must not be freed here.
+        let page = self.tt_page_ptr();
+        debug_assert!(page.is_some());
+        // SAFETY: Caller of `destroy()` guarantees `self` is not active on any CPU; we already
+        // cleared `restricted`'s `unified_tt_virt` under `restricted.lock` and flushed our ASID
+        // above, so `page` is unreferenced and freed once here.
+        unsafe { cache_free_page(page.expect("tt_page must be initialized")) };
+        // Relaxed: diagnostic page-table page counter; no data synchronization depends on it.
+        self.pt_pages.fetch_sub(1, Ordering::Relaxed);
+        VM_MMU_PAGE_TABLE_FREE.add(1);
 
         self.shared_aspace.store(core::ptr::null_mut(), Ordering::Relaxed);
         self.restricted_aspace.store(core::ptr::null_mut(), Ordering::Relaxed);
@@ -4041,17 +4141,10 @@ impl ArmArchVmAspace {
     /// Swaps the user MMU hardware context (`TTBR0_EL1` and `TCR_EL1`) during a thread context
     /// switch. Assumes `old_aspace != aspace` and optimizes as such.
     ///
-    /// A restricted aspace shares its root page table with a unified aspace, so that table also
-    /// maps the shared region and only the narrower `TCR_EL1.T0SZ` keeps restricted mode out of
-    /// it. TLB entries are tagged with the ASID but not with `T0SZ`, so a restricted aspace's ASID
-    /// must never be current while user table walks are enabled and `T0SZ` still covers the shared
-    /// region: a walk in that state, speculative ones included, could cache a shared region
-    /// translation that restricted mode is then able to use. System register writes are not
-    /// ordered with respect to each other until the next `isb`, so the sequences below that
-    /// involve a restricted aspace synchronize after every write.
-    ///
-    /// Without ASIDs every user aspace shares one ASID, and the TLB flush that follows the
-    /// register writes takes the place of that separation.
+    /// Every user address space (including restricted and unified aspaces) runs with
+    /// `MMU_TCR_FLAGS_USER`. Switching between two user address spaces therefore only updates
+    /// `TTBR0_EL1`, while switching to or from a kernel-only context updates `TCR_EL1` to enable
+    /// or disable user table walks (`EPD0`).
     ///
     /// # Safety
     /// `old_aspace` must match the user address space active on the current CPU (or `None` for
@@ -4073,66 +4166,31 @@ impl ArmArchVmAspace {
 
             // Compute the user space TTBR with the translation table and user space ASID.
             ttbr = ((asid as u64) << 48) | aspace.tt_phys.load(Ordering::Relaxed);
-            tcr = aspace.tcr();
+            tcr = MMU_TCR_FLAGS_USER;
 
-            // Update TCR and TTBR0 if the new aspace uses different values, or if we're switching
-            // away from the kernel aspace.
+            // Update TTBR0 (and TCR if we're switching away from the kernel aspace).
             match old_aspace {
-                None if aspace.is_restricted() => {
-                    // The kernel-only configuration has user table walks disabled but a `T0SZ`
-                    // that covers the shared region. Narrow `T0SZ` with walks still disabled, then
-                    // make the restricted ASID current, and only then enable walks.
-                    // SAFETY: Context-switch path with migration suppressed; `ttbr` and `tcr` come
-                    // from an initialized user `ArmArchVmAspace` and affect only EL0 translations,
-                    // never kernel (`TTBR1_EL1`) memory that Rust reasons about.
-                    unsafe { arm_wsr64!("tcr_el1", tcr | MMU_TCR_EPD0) };
-                    isb();
-                    // SAFETY: As above.
+                None => {
+                    // Synchronize `TTBR0_EL1` before clearing `EPD0` in `TCR_EL1` so a speculative
+                    // table walk cannot observe `EPD0 = 0` with the previous `TTBR0_EL1` (0 or the
+                    // boot table).
+                    // SAFETY: Context-switch path with migration suppressed; `ttbr` comes from an
+                    // initialized user `ArmArchVmAspace` and affects only EL0 translations, never
+                    // kernel (`TTBR1_EL1`) memory that Rust reasons about.
                     unsafe { arm_wsr64!("ttbr0_el1", ttbr) };
                     isb();
-                    // SAFETY: As above.
+                    // SAFETY: `TTBR0_EL1` is synchronized by `isb()` above; `tcr` enables EL0
+                    // walks while preserving `TTBR1_EL1` kernel translation settings.
                     unsafe { arm_wsr64!("tcr_el1", tcr) };
                     isb();
                 }
-                None => {
-                    // SAFETY: Context-switch path with migration suppressed; `ttbr` and `tcr` come
-                    // from an initialized user `ArmArchVmAspace` and affect only EL0 translations,
-                    // never kernel (`TTBR1_EL1`) memory that Rust reasons about.
-                    unsafe {
-                        arm_wsr64!("ttbr0_el1", ttbr);
-                        arm_wsr64!("tcr_el1", tcr);
-                    }
-                    isb();
-                }
                 Some(old_aspace) => {
-                    let old_ttbr = ((old_aspace.asid.load(Ordering::Relaxed) as u64) << 48)
-                        | old_aspace.tt_phys.load(Ordering::Relaxed);
-                    let switch_ttbr = || {
-                        if old_ttbr != ttbr {
-                            // SAFETY: `ttbr` comes from an initialized user `ArmArchVmAspace` on
-                            // the context-switch path and affects only EL0 user translations.
-                            unsafe { arm_wsr64!("ttbr0_el1", ttbr) };
-                            isb();
-                        }
-                    };
-                    let switch_tcr = || {
-                        if old_aspace.tcr() != tcr {
-                            // SAFETY: `tcr` preserves `TTBR1_EL1` kernel translation settings and
-                            // only updates EL0 user walk configuration on the context-switch path.
-                            unsafe { arm_wsr64!("tcr_el1", tcr) };
-                            isb();
-                        }
-                    };
-                    if aspace.is_restricted() {
-                        // Narrow `T0SZ` before the restricted ASID becomes current.
-                        switch_tcr();
-                        switch_ttbr();
-                    } else {
-                        // If the old aspace is restricted, its ASID has to stop being current
-                        // before `T0SZ` widens.
-                        switch_ttbr();
-                        switch_tcr();
-                    }
+                    debug_assert!(core::ptr::from_ref(old_aspace) != core::ptr::from_ref(aspace));
+                    // SAFETY: `ttbr` comes from an initialized user `ArmArchVmAspace` on the
+                    // context-switch path and affects only EL0 user translations.
+                    unsafe { arm_wsr64!("ttbr0_el1", ttbr) };
+                    isb();
+
                     #[cfg(debug_assertions)]
                     {
                         // `Ordering::Relaxed` is sufficient: `num_active_cpus` is only consulted by
@@ -4145,18 +4203,15 @@ impl ArmArchVmAspace {
             }
 
             // If we're not using ASIDs, we need to trigger a TLB flush here so we don't leak
-            // entries across the context switch. Every user aspace then runs under the same ASID,
-            // so the TLB may hold another process's translations and, on the way into a restricted
-            // aspace, the shared region translations that the unified aspace on the same page
-            // tables cached. The flush has to follow the register writes above: until those are
-            // synchronized the previous configuration is still in effect and could cache the same
-            // translations again behind the flush. Note that we do not need to perform this flush
-            // if we are switching to the kernel's address space, as those mappings are global and
-            // will be unaffected by the flush.
+            // entries across the context switch. The flush has to follow the register writes above:
+            // until those are synchronized the previous table is still in effect and could cache
+            // stale translations again behind the flush. Note that we do not need to perform this
+            // flush if we are switching to the kernel's address space, as those mappings are global
+            // and will be unaffected by the flush.
             if !FEAT_ASID_ENABLED.load(Ordering::Relaxed) {
                 // `asid` is always set to MMU_ARM64_FIRST_USER_ASID when ASID use is disabled, so
                 // this will invalidate all TLB entries except the global ones.
-                debug_assert_eq!(asid, MMU_ARM64_FIRST_USER_ASID);
+                debug_assert!(asid == MMU_ARM64_FIRST_USER_ASID);
                 arm64_tlbi_asid!(aside1, asid);
                 // The flush is only guaranteed to be complete after a DSB followed by a context
                 // synchronization event. Do both here, because the kernel may access user memory
@@ -4172,18 +4227,6 @@ impl ArmArchVmAspace {
             }
         } else {
             // Switching to the null aspace, which means kernel address space only.
-            if let Some(old_aspace) = old_aspace
-                && old_aspace.is_restricted()
-            {
-                // The kernel-only configuration loaded below widens `T0SZ`. Disable user table
-                // walks first, while the restricted `T0SZ` is still in effect, so that none can
-                // happen under the restricted ASID once `T0SZ` covers the shared region.
-                // SAFETY: Only sets `EPD0` in the `tcr_el1` value currently in effect, which
-                // disables `TTBR0_EL1` user walks and leaves `TTBR1_EL1` kernel mappings alone.
-                unsafe { arm_wsr64!("tcr_el1", old_aspace.tcr() | MMU_TCR_EPD0) };
-                isb();
-            }
-
             // Load a null TTBR0 and disable page table walking for user space.
             tcr = MMU_TCR_FLAGS_KERNEL;
             // SAFETY: Disables `TTBR0_EL1` user walks (`EPD0 = 1`) while preserving `TTBR1_EL1`
@@ -5021,30 +5064,64 @@ mod tests {
     fn unified_asid() {
         init_unified_aspaces!(shared, restricted, unified);
 
-        // The ASID that TLB invalidations for the restricted aspace cover in addition to its own.
-        let restricted_unified_asid = || {
+        // The ASID and L0 table pointer tracked on `restricted` for its attached unified aspace.
+        let restricted_unified_state = || {
             lock!(let guard = restricted.lock_lock());
-            guard.state().unified_asid
+            (guard.state().unified_asid, guard.state().unified_tt_virt)
+        };
+        let top_pte = |aspace: &ArmArchVmAspace, index: usize| {
+            lock!(let guard = aspace.lock_lock());
+            let locked = LockedAspace::new(aspace, &guard);
+            // Relaxed: read under `aspace.lock` (`guard`) on a test-local inactive aspace.
+            let tt_virt = aspace.tt_virt.load(Ordering::Relaxed);
+            let page_size_shift = aspace.page_size_shift.load(Ordering::Relaxed);
+            // SAFETY: `aspace` is initialized and `tt_virt` is protected by `guard`.
+            let table = unsafe { locked.page_table_slice(tt_virt, page_size_shift) };
+            // Relaxed: reading L0 PTE under `aspace.lock` (`guard`); no concurrent writers.
+            load_pte(&table[index], Ordering::Relaxed)
         };
 
-        // The unified aspace runs on the restricted aspace's page tables under an ASID of its own,
-        // which invalidations for the restricted aspace then have to cover as well.
-        expect_eq!(restricted.arch_table_phys(), unified.arch_table_phys());
+        // The unified aspace owns its own top-level page table and ASID, distinct from both
+        // constituent aspaces, and `restricted` tracks both for L0 mirroring and TLB shootdowns.
+        expect_ne!(restricted.arch_table_phys(), unified.arch_table_phys());
+        expect_ne!(shared.arch_table_phys(), unified.arch_table_phys());
+        let (tracked_asid, tracked_tt_virt) = restricted_unified_state();
+        // Relaxed: `unified` is a test-local aspace initialized above with no concurrent writers.
+        let unified_tt_virt = unified.tt_virt.load(Ordering::Relaxed);
+        expect_eq!(
+            unified_tt_virt,
+            tracked_tt_virt.map_or(core::ptr::null_mut(), core::ptr::NonNull::as_ptr)
+        );
         if FEAT_ASID_ENABLED.load(Ordering::Relaxed) {
             expect_ne!(restricted.arch_asid(), unified.arch_asid());
             expect_ne!(shared.arch_asid(), unified.arch_asid());
-            expect_eq!(unified.arch_asid(), restricted_unified_asid());
+            expect_eq!(unified.arch_asid(), tracked_asid);
         } else {
             // Without ASIDs all user aspaces use the same one, so there is nothing more to cover.
             expect_eq!(MMU_ARM64_FIRST_USER_ASID, unified.arch_asid());
-            expect_eq!(MMU_ARM64_UNUSED_ASID, restricted_unified_asid());
+            expect_eq!(MMU_ARM64_UNUSED_ASID, tracked_asid);
         }
 
-        // Run both ways of invalidating restricted mappings: entry by entry and, once more than
-        // `MAX_PENDING_TLBS` entries are pending, by ASID.
+        // Shared top-level entries must be copied into `unified`, while `restricted`'s upper half
+        // must remain completely invalid so restricted mode cannot walk into the shared region.
+        let shared_start = SHARED_ASPACE_BASE >> MMU_USER_TOP_SHIFT;
+        let shared_end = (SHARED_ASPACE_BASE + (SHARED_ASPACE_SIZE - 1)) >> MMU_USER_TOP_SHIFT;
+        for i in shared_start..=shared_end {
+            let s_pte = top_pte(&shared, i);
+            let u_pte = top_pte(&unified, i);
+            let r_pte = top_pte(&restricted, i);
+            expect_eq!(s_pte & MMU_PTE_DESCRIPTOR_MASK, MMU_PTE_L012_DESCRIPTOR_TABLE);
+            expect_eq!(u_pte & MMU_PTE_DESCRIPTOR_MASK, MMU_PTE_L012_DESCRIPTOR_TABLE);
+            expect_eq!(s_pte & MMU_PTE_OUTPUT_ADDR_MASK, u_pte & MMU_PTE_OUTPUT_ADDR_MASK);
+            expect_eq!(r_pte, MMU_PTE_DESCRIPTOR_INVALID);
+        }
+
+        // Run both ways of invalidating restricted mappings (entry by entry and by ASID) and
+        // confirm top-level L0 entries mirror into `unified` on map and clear on unmap.
         let (vm_page, pa) = pmm::alloc_page(0).expect("pmm::alloc_page failed");
         let paddrs = [pa; MAX_PENDING_TLBS + 1];
         const USER_READ: ArchMmuFlags = ARCH_MMU_FLAG_PERM_USER | ARCH_MMU_FLAG_PERM_READ;
+        let l0_index = TEST_VIRTUAL_ADDRESS >> MMU_USER_TOP_SHIFT;
         for count in [1, paddrs.len()] {
             // SAFETY: `restricted` is never switched onto a CPU; `pa` is owned here.
             expect_ok!(unsafe {
@@ -5055,17 +5132,54 @@ mod tests {
                     ExistingEntryAction::Error,
                 )
             });
+            let r_pte = top_pte(&restricted, l0_index);
+            let u_pte = top_pte(&unified, l0_index);
+            expect_eq!(r_pte & MMU_PTE_DESCRIPTOR_MASK, MMU_PTE_L012_DESCRIPTOR_TABLE);
+            expect_eq!(u_pte & MMU_PTE_DESCRIPTOR_MASK, MMU_PTE_L012_DESCRIPTOR_TABLE);
+            expect_eq!(r_pte & MMU_PTE_OUTPUT_ADDR_MASK, u_pte & MMU_PTE_OUTPUT_ADDR_MASK);
+
             // SAFETY: `restricted` is inactive so unmapping the pages affects no runner.
             expect_ok!(unsafe {
                 restricted.unmap(TEST_VIRTUAL_ADDRESS, count, ARCH_UNMAP_OPTION_NONE)
             });
+            expect_eq!(top_pte(&restricted, l0_index), MMU_PTE_DESCRIPTOR_INVALID);
+            expect_eq!(top_pte(&unified, l0_index), MMU_PTE_DESCRIPTOR_INVALID);
         }
+
+        // Reclaiming an unaccessed top-level page table via `harvest_accessed` must also clear
+        // the mirrored L0 entry in `unified`.
+        // SAFETY: `restricted` is never switched onto a CPU; `pa` is owned here.
+        expect_ok!(unsafe {
+            restricted.map(TEST_VIRTUAL_ADDRESS, &[pa], USER_READ, ExistingEntryAction::Error)
+        });
+        expect_eq!(
+            top_pte(&unified, l0_index) & MMU_PTE_DESCRIPTOR_MASK,
+            MMU_PTE_L012_DESCRIPTOR_TABLE
+        );
+        let slot_pages = ((1usize << MMU_USER_TOP_SHIFT) - RESTRICTED_ASPACE_BASE) / page::SIZE;
+        // First harvest clears the software AF bit on the L0 entry; second reclaims the L1 table.
+        for _ in 0..2 {
+            // SAFETY: `restricted` is local and inactive; `pa` remains live until freed below.
+            expect_ok!(unsafe {
+                restricted.harvest_accessed(
+                    RESTRICTED_ASPACE_BASE,
+                    slot_pages,
+                    NonTerminalAction::FreeUnaccessed,
+                    TerminalAction::UpdateAgeAndHarvest,
+                )
+            });
+        }
+        expect_eq!(top_pte(&restricted, l0_index), MMU_PTE_DESCRIPTOR_INVALID);
+        expect_eq!(top_pte(&unified, l0_index), MMU_PTE_DESCRIPTOR_INVALID);
+
         // SAFETY: `vm_page` was allocated exclusively for this test and is unmapped again.
         unsafe { pmm::free_page(vm_page) };
 
         // SAFETY: `unified` was never active on any CPU and `shared` and `restricted` are live.
         expect_ok!(unsafe { unified.destroy() });
-        expect_eq!(MMU_ARM64_UNUSED_ASID, restricted_unified_asid());
+        let (tracked_asid, tracked_tt_virt) = restricted_unified_state();
+        expect_eq!(MMU_ARM64_UNUSED_ASID, tracked_asid);
+        expect_true!(tracked_tt_virt.is_none());
         // SAFETY: `restricted` was never active on any CPU, is empty, and `unified` is gone.
         expect_ok!(unsafe { restricted.destroy() });
         // SAFETY: `shared` was never active on any CPU, is empty, and `unified` is gone.
@@ -5107,7 +5221,7 @@ mod tests {
                     let (expected_ttbr, expected_tcr) = match to {
                         Some(aspace) => (
                             (u64::from(aspace.arch_asid()) << 48) | aspace.arch_table_phys(),
-                            aspace.tcr(),
+                            MMU_TCR_FLAGS_USER,
                         ),
                         None => (0, MMU_TCR_FLAGS_KERNEL),
                     };
@@ -5116,7 +5230,7 @@ mod tests {
                 });
 
             // Every kind of switch into and out of a restricted aspace: from and to kernel-only,
-            // the unified aspace on the same page tables, and an aspace on different ones.
+            // its unified aspace, and an unrelated user aspace.
             expect_true!(switch(None, Some(&restricted)));
             expect_true!(switch(Some(&restricted), Some(&unified)));
             expect_true!(switch(Some(&unified), Some(&restricted)));
