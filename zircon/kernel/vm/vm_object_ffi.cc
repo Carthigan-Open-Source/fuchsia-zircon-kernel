@@ -10,8 +10,6 @@
 #include <zircon/types.h>
 
 #include <kernel/ffi.h>
-#include <kernel/lockdep.h>
-#include <kernel/mutex.h>
 #include <ktl/memory.h>
 #include <ktl/type_traits.h>
 
@@ -32,10 +30,6 @@ static_assert(alignof(ffi::Uninitialized<VmObjectMappingTree>) == alignof(VmObje
 
 // TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
 extern "C" {
-
-FFI_ALWAYS_INLINE void* cpp_vm_object_child_list_lock() {
-  return static_cast<Lock<CriticalMutex>*>(VmObject::ChildListLock::Get());
-}
 
 FFI_ALWAYS_INLINE void cpp_vm_object_child_observer_on_zero_child(VmObjectChildObserver* observer) {
   observer->OnZeroChild();

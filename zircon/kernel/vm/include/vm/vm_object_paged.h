@@ -105,8 +105,9 @@ class VmObjectPaged final : private VmObject, public fbl::Recyclable<VmObjectPag
 
   // parent pointer (may be null). This is a raw pointer as we have no need to hold our parent alive
   // once they want to go away. While non-null, this object is linked in the parent's child list
-  // until this object's Rust `rehome_children_on_destroy` unlinks it.
-  VmObjectPaged* parent_ TA_GUARDED(VmObject::ChildListLock::Get()) = nullptr;
+  // until this object's Rust `rehome_children_on_destroy` unlinks it. Guarded by the Rust-owned
+  // singleton `VmObject::ChildListLock`.
+  VmObjectPaged* parent_ = nullptr;
 
   const fbl::RefPtr<VmCowPages> cow_pages_;
 

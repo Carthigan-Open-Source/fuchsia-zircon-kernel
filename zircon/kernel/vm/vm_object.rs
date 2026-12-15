@@ -790,7 +790,8 @@ impl<T: VmObjectInterface + ?Sized> VmObjectInterfaceExt for T {}
 /// Canary magic value of a live `VmObject`.
 const VMO_MAGIC: u32 = fbl::magic(b"VMO_");
 
-/// Lock class mirroring the C++ `VmObject::ChildListLock` singleton critical mutex.
+/// Lock class for the singleton `CHILD_LIST_LOCK` critical mutex (registered with lockdep as
+/// `"VmObject::ChildListLock"`).
 ///
 /// Usage of this lock happens on `VmObject` creation/deletion in situations where we are also
 /// either manipulating the heap and/or `ALL_VMOS.lock`. As such this lock does not end up
@@ -798,26 +799,57 @@ const VMO_MAGIC: u32 = fbl::magic(b"VMO_");
 /// serialized by the aforementioned other global locks.
 ///
 /// This lock is expected to be acquired after the VMO lock.
-///
-/// The singleton `Lock<CriticalMutex>` instance itself is owned by C++ and accessed via
-/// [`VmObject::child_list_lock`]; `LockdepTracked` reads the C++-initialized `LockClassId`
-/// directly from that instance.
 #[derive(Debug, Copy, Clone)]
 pub(super) struct VmObjectChildListLockClass;
 
+ksync::declare_interned_string!(CHILD_LIST_LOCK_STRING_REG, "VmObject::ChildListLock");
+
+// SAFETY: `kernel.ld` places `KEEP(*(rust_lock_classes))` in writable `.data`;
+// `LockClassRegistration` matches `RustLockClassRegistrar`'s expected layout and alignment
+// (asserted in `lockdep`), with interior-mutable `state_storage` for C++ placement-new during
+// `call_constructors()`, and `CHILD_LIST_LOCK_STRING_REG` is a `'static` `InternedString`.
+#[unsafe(link_section = "rust_lock_classes")]
+#[used]
+static CHILD_LIST_LOCK_REGISTRATION: ksync::LockClassRegistration =
+    ksync::LockClassRegistration::with_flags(
+        CHILD_LIST_LOCK_STRING_REG,
+        <VmObjectChildListLockClass as LockClass>::FLAGS,
+    );
+
 impl LockClass for VmObjectChildListLockClass {
-    const ID: *mut c_void = core::ptr::null_mut();
+    const ID: *mut c_void = CHILD_LIST_LOCK_REGISTRATION.get();
     const FLAGS: ksync::LockFlags =
         TrackedCriticalMutex::LOCK_FLAGS | ksync::LOCK_FLAGS_SINGLETON_LOCK;
 }
 
-/// Type alias for the singleton `VmObject::ChildListLock` mutex bridged from C++.
+/// Type alias for the singleton `VmObject::ChildListLock` critical mutex.
 pub(super) type VmObjectChildListMutex = KMutex<VmObjectChildListLockClass, TrackedCriticalMutex>;
 
-// Compile-time layout assertions against C++ `Lock<CriticalMutex>` for
-// `cpp_vm_object_child_list_lock`.
-zr::static_assert!(size_of::<VmObjectChildListMutex>() == bindings::kVmObjectChildListLockSize);
-zr::static_assert!(align_of::<VmObjectChildListMutex>() == bindings::kVmObjectChildListLockAlign);
+/// Singleton critical mutex guarding `VmObject::children_list`, `VmObject::children_list_len`,
+/// `VmObject::child_list_node`, `VmObjectPaged::parent`, and `VmObjectPhysical::parent`.
+///
+/// # Invariants
+///
+/// Initialized at `LK_INIT_LEVEL_EARLIEST` by `vm_child_list_lock_init`, before SMP bringup or
+/// any `VmObject` creation or child-list access.
+static CHILD_LIST_LOCK: LazyInit<VmObjectChildListMutex, NoCheck> = LazyInit::uninit();
+
+const _: () = {
+    fn initialize_child_list_lock(_level: init::LkInitLevel) {
+        // SAFETY: `vm_child_list_lock_init` is unreachable outside this anonymous const block and
+        // runs once on the boot CPU with interrupts disabled at `LK_INIT_LEVEL_EARLIEST` (after
+        // `call_constructors()` registers `rust_lock_classes` and before SMP bringup or any
+        // `VmObject` creation or child-list access), so initialization is strictly serialized
+        // against all other accesses.
+        let Ok(()) = unsafe { Pin::static_ref(&CHILD_LIST_LOCK).init_pin(KMutex::init()) };
+    }
+
+    init::lk_init_hook!(
+        vm_child_list_lock_init,
+        initialize_child_list_lock,
+        init::LK_INIT_LEVEL_EARLIEST
+    );
+};
 
 /// Lock class for the singleton `ALL_VMOS.lock` critical mutex (registered with lockdep as
 /// `"VmObject::AllVmosLock"`).
@@ -1436,7 +1468,7 @@ impl MappingTree {
 /// `global_list_node`, private intrusive list nodes accessed only under
 /// `VmObjectChildListLockClass` and `VmObjectAllVmosLockClass`, respectively, while `delete_node`
 /// is mutated only under exclusive ownership once `ref_count` reaches zero) so that the Rust type
-/// system mirrors the C++ `TA_GUARDED` annotations while keeping `VmObject` FFI-safe.
+/// system records which lock guards each field while keeping `VmObject` FFI-safe.
 ///
 /// # Invariants
 ///
@@ -2149,17 +2181,13 @@ impl VmObject {
         unsafe { CHILD_OBSERVER_LOCK.get_unchecked() }
     }
 
-    /// Returns a reference to the singleton `VmObject::ChildListLock` mutex owned by C++.
+    /// Returns a reference to the singleton `VmObject::ChildListLock` critical mutex.
     #[inline]
     pub(super) fn child_list_lock(&self) -> &'static VmObjectChildListMutex {
-        // SAFETY: Holding `&self` proves at least one live `VmObject` exists on the kernel heap,
-        // which strictly happens after `call_constructors()` has initialized the statically
-        // allocated `VmObject::ChildListLock` singleton (`'static` storage duration, non-null,
-        // aligned). `cpp_vm_object_child_list_lock` upcasts to `Lock<CriticalMutex>*`, whose
-        // layout, alignment, and lockdep semantics match `VmObjectChildListMutex` (size and
-        // alignment asserted above, and layout verified in `ksync`); its `class_id` field is
-        // immutable after static construction and its inner `Mutex` storage is interior-mutable.
-        unsafe { &*bindings::cpp_vm_object_child_list_lock().cast::<VmObjectChildListMutex>() }
+        // SAFETY: Every `&VmObject` points to a heap-allocated VMO (see `VmObject`'s
+        // `# Invariants`), which can only exist after `LK_INIT_LEVEL_HEAP` >
+        // `LK_INIT_LEVEL_EARLIEST`, so `CHILD_LIST_LOCK` is initialized.
+        unsafe { CHILD_LIST_LOCK.get_unchecked() }
     }
 
     /// Returns whether this VMO currently has any children.

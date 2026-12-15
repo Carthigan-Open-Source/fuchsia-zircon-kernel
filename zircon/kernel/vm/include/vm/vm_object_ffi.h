@@ -13,16 +13,9 @@
 #include <zircon/types.h>
 
 #include <kernel/ffi.h>
-#include <kernel/lockdep.h>
-#include <kernel/mutex.h>
 
 #include "vm/vm_mapping_observer.h"
 #include "vm/vm_object.h"
-
-// Size and alignment of `VmObject::ChildListLock` (`Lock<CriticalMutex>`), bridged from C++ to
-// Rust (`vm_object.rs`) via `cpp_vm_object_child_list_lock()`. Rust asserts both values.
-constexpr size_t kVmObjectChildListLockSize = sizeof(Lock<CriticalMutex>);
-constexpr size_t kVmObjectChildListLockAlign = alignof(Lock<CriticalMutex>);
 
 using VmObjectMappingTree = VmObject::MappingTree;
 using VmObjectMappingTreeCursor = VmObject::MappingTree::const_iterator;
@@ -33,7 +26,6 @@ using VmMappingObserverState = VmMappingObserver::State;
 // TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
 __BEGIN_CDECLS
 
-FFI_ALWAYS_INLINE void* cpp_vm_object_child_list_lock();
 FFI_ALWAYS_INLINE void cpp_vm_object_child_observer_on_zero_child(VmObjectChildObserver* observer);
 
 FFI_ALWAYS_INLINE void cpp_vm_object_mapping_tree_construct(

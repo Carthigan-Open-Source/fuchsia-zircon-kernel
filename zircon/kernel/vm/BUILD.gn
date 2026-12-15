@@ -376,7 +376,6 @@ kernel_bindgen_crate("vm-object-bindings") {
 
   notice_year = 2026
   function_allowlist = [
-    "cpp_vm_object_child_list_lock",
     "cpp_vm_object_child_observer_on_zero_child",
     "cpp_vm_object_mapping_tree_begin",
     "cpp_vm_object_mapping_tree_construct",
@@ -431,7 +430,6 @@ kernel_bindgen_crate("vm-object-bindings") {
   var_allowlist = [
     "VmObjectLayout_k.*",
     "VmObject_MAX_SIZE",
-    "kVmObjectChildListLock.*",
     "kVmObjectMappingTreeCursor.*",
   ]
   raw_lines = [
