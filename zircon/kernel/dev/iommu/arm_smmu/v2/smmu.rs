@@ -1849,30 +1849,29 @@ impl SmmuV2 {
         // 48-bit VMSAv8-64 descriptors (`VALID_ADDR_MASK`). Reject reserved `OAS` encodings (`> 5`)
         // and any instance whose `OAS` cannot address all system PMM RAM before writing to
         // hardware.
-        if op_mode != ArmSmmuMode::Disabled {
-            let Some(oas) = oas_bits(idr2.oas()) else {
-                dprintf!(
-                    INFO,
-                    "ERROR - {} has reserved output address size encoding (IDR2 {:#010x})\n",
-                    self.name(),
-                    idr2.reg_value()
-                );
-                return Err(Status::NOT_SUPPORTED);
-            };
-            let eff_oas = oas.min(48);
-            let max_ram = SmmuEnv::max_ram_paddr_exclusive();
-            if max_ram > (1u64 << eff_oas) {
-                dprintf!(
-                    INFO,
-                    "ERROR - {} output address size ({} bits, IDR2 {:#010x}) cannot address all \
-                     system PMM RAM (up to {:#x})\n",
-                    self.name(),
-                    eff_oas,
-                    idr2.reg_value(),
-                    max_ram
-                );
-                return Err(Status::NOT_SUPPORTED);
-            }
+        assert!(op_mode != ArmSmmuMode::Disabled);
+        let Some(oas) = oas_bits(idr2.oas()) else {
+            dprintf!(
+                INFO,
+                "ERROR - {} has reserved output address size encoding (IDR2 {:#010x})\n",
+                self.name(),
+                idr2.reg_value()
+            );
+            return Err(Status::NOT_SUPPORTED);
+        };
+        let eff_oas = oas.min(48);
+        let max_ram = SmmuEnv::max_ram_paddr_exclusive();
+        if max_ram > (1u64 << eff_oas) {
+            dprintf!(
+                INFO,
+                "ERROR - {} output address size ({} bits, IDR2 {:#010x}) cannot address all \
+                 system PMM RAM (up to {:#x})\n",
+                self.name(),
+                eff_oas,
+                idr2.reg_value(),
+                max_ram
+            );
+            return Err(Status::NOT_SUPPORTED);
         }
 
         // Stage-2-only context banks (`IDR1.NUMS2CB`, valid when `IDR0.S2TS != 0`, IHI 0062D.c
