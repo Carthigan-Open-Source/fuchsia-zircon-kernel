@@ -457,6 +457,7 @@ pub struct IoBufferDispatcherState {
 }
 
 impl IoBufferDispatcherState {
+    #[inline]
     pub fn init(
         holder: RefPtr<PeerHolder<IoBufferDispatcher>>,
         endpoint_id: usize,

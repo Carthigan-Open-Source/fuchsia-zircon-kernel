@@ -226,6 +226,7 @@ impl ResourceDispatcherState {
     /// - If `name` is non-null and `name_size > 0`, `name` must point to `name_size` bytes of
     ///   readable memory.
     #[allow(clippy::too_many_arguments)]
+    #[inline]
     pub fn init(
         _dispatcher: *const ResourceDispatcher,
         kind: zx_rsrc_kind_t,

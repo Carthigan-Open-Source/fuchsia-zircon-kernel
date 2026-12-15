@@ -659,6 +659,7 @@ impl ClockDispatcherState {
     ///
     /// The caller must ensure that if `vmo` is `Some`, it is an `ALWAYS_PINNED` VMO of at least
     /// `ClockDispatcher::MAPPED_SIZE` bytes with no conflicting writable mappings.
+    #[inline]
     pub(super) unsafe fn init(
         dispatcher: &ClockDispatcher,
         options: u64,

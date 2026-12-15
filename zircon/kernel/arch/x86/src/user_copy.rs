@@ -211,7 +211,6 @@ unsafe fn copy_to_from_user<const FAULT_RETURN_MASK: u64>(
 /// permitted, no spinlocks, active `ChainLockTransaction`, lockdep-tracked locks, or untracked
 /// locks conflicting with fault resolution or queued deferred-deletion object destructors held,
 /// and no aliasing Rust references to any already-installed `DeferredDeleteScope`).
-#[inline]
 pub unsafe fn arch_copy_from_user(
     dst: *mut c_void,
     src: *const c_void,
@@ -248,7 +247,6 @@ pub unsafe fn arch_copy_from_user(
 /// The caller must ensure that `%gs.base` is initialized and points to the current CPU's
 /// `x86_percpu` with a valid `current_thread`, and `dst` is valid for writes of `len` bytes
 /// in kernel memory without concurrent conflicting accesses.
-#[inline]
 pub unsafe fn arch_copy_from_user_capture_faults(
     dst: *mut c_void,
     src: *const c_void,
@@ -288,7 +286,6 @@ pub unsafe fn arch_copy_from_user_capture_faults(
 /// untracked locks conflicting with fault resolution or queued deferred-deletion object
 /// destructors held, and no aliasing Rust references to any already-installed
 /// `DeferredDeleteScope`).
-#[inline]
 pub unsafe fn arch_copy_to_user(
     dst: *mut c_void,
     src: *const c_void,
@@ -320,7 +317,6 @@ pub unsafe fn arch_copy_to_user(
 /// The caller must ensure that `%gs.base` is initialized and points to the current CPU's
 /// `x86_percpu` with a valid `current_thread`, and `src` is valid for reads of `len` initialized
 /// bytes in kernel memory without concurrent conflicting mutations.
-#[inline]
 pub unsafe fn arch_copy_to_user_capture_faults(
     dst: *mut c_void,
     src: *const c_void,

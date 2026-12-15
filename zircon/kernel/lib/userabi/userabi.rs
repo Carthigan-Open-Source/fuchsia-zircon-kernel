@@ -67,6 +67,8 @@ impl VmoBuffer {
         Self { offset: 0, size: vmo.size() as usize, vmo }
     }
 
+    // `#[inline(always)]` avoids outlining one of the two `bootstrap_vmos` call sites with `sret`.
+    #[inline(always)]
     fn new() -> Result<Self, Status> {
         let vmo =
             VmObjectPaged::create(ALLOC_FLAG_ANY, VmObjectPaged::RESIZABLE, PAGE_SIZE as u64)?;

@@ -71,6 +71,7 @@ impl<T> UserInPtr<T> {
     }
 
     /// Copies a single element from userspace into `dst`.
+    #[inline]
     pub fn copy_from_user<'a>(&self, dst: &'a mut MaybeUninit<T>) -> Result<&'a mut T, Status>
     where
         T: FromBytes,
@@ -124,6 +125,7 @@ impl<T> UserInPtr<T> {
     }
 
     /// Reads and returns a single copyable element from userspace.
+    #[inline]
     pub fn read(&self) -> Result<T, Status>
     where
         T: FromBytes,
@@ -136,6 +138,7 @@ impl<T> UserInPtr<T> {
     }
 
     /// Copies a slice of elements from userspace into `dst`.
+    #[inline]
     pub fn copy_slice_from_user<'a>(
         &self,
         dst: &'a mut [MaybeUninit<T>],
@@ -200,6 +203,7 @@ impl UserInPtr<u8> {
     /// avoiding copying extra bytes beyond what can fit in the buffer.
     ///
     /// If `src_len == 0`, no bytes are read from userspace and an empty slice `&[]` is returned.
+    #[inline]
     pub fn copy_user_string<'a>(
         &self,
         src_len: usize,
@@ -281,6 +285,7 @@ impl<T> UserOutPtr<T> {
     }
 
     /// Copies a single element from `src` to userspace.
+    #[inline]
     pub fn copy_to_user(&self, src: &T) -> Result<(), Status>
     where
         T: IntoBytes + Immutable,
@@ -326,6 +331,7 @@ impl<T> UserOutPtr<T> {
     }
 
     /// Writes a single copyable value to userspace.
+    #[inline]
     pub fn write(&self, val: T) -> Result<(), Status>
     where
         T: IntoBytes + Immutable,
@@ -334,6 +340,7 @@ impl<T> UserOutPtr<T> {
     }
 
     /// Copies a slice of elements from `src` to userspace.
+    #[inline]
     pub fn copy_slice_to_user(&self, src: &[T]) -> Result<(), Status>
     where
         T: IntoBytes + Immutable,
@@ -451,6 +458,7 @@ impl<T> UserInOutPtr<T> {
     }
 
     /// Copies a single element from userspace into `dst`.
+    #[inline]
     pub fn copy_from_user<'a>(&self, dst: &'a mut MaybeUninit<T>) -> Result<&'a mut T, Status>
     where
         T: FromBytes,
@@ -475,6 +483,7 @@ impl<T> UserInOutPtr<T> {
     }
 
     /// Reads and returns a single copyable element from userspace.
+    #[inline]
     pub fn read(&self) -> Result<T, Status>
     where
         T: FromBytes + IntoBytes + Immutable,
@@ -483,6 +492,7 @@ impl<T> UserInOutPtr<T> {
     }
 
     /// Copies a slice of elements from userspace into `dst`.
+    #[inline]
     pub fn copy_slice_from_user<'a>(
         &self,
         dst: &'a mut [MaybeUninit<T>],
@@ -510,6 +520,7 @@ impl<T> UserInOutPtr<T> {
     }
 
     /// Copies a single element from `src` to userspace.
+    #[inline]
     pub fn copy_to_user(&self, src: &T) -> Result<(), Status>
     where
         T: IntoBytes + Immutable,
@@ -531,6 +542,7 @@ impl<T> UserInOutPtr<T> {
     }
 
     /// Writes a single copyable value to userspace.
+    #[inline]
     pub fn write(&self, val: T) -> Result<(), Status>
     where
         T: IntoBytes + Immutable,
@@ -539,6 +551,7 @@ impl<T> UserInOutPtr<T> {
     }
 
     /// Copies a slice of elements from `src` to userspace.
+    #[inline]
     pub fn copy_slice_to_user(&self, src: &[T]) -> Result<(), Status>
     where
         T: IntoBytes + Immutable,
