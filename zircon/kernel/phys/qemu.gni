@@ -59,9 +59,9 @@ qemu_boot_formats += [
     name = "linuxboot"
     has_embed = current_cpu != "x64"
     environment = phys_toolchain
-    deps = [ "//zircon/kernel/phys/linuxboot-runtime" ]
+    deps = [ "//src/firmware/phys/linuxboot-runtime" ]
     shim_deps =
-        [ "//zircon/kernel/phys/bin/linux-$zircon_cpu-boot-shim($environment)" ]
+        [ "//src/firmware/phys/bin/linux-$zircon_cpu-boot-shim($environment)" ]
     timeout = qemu_short_timeout
 
     supported_environments = [ qemu_env ]

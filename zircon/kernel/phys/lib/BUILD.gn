@@ -4,12 +4,7 @@
 # license that can be found in the LICENSE file or at
 # https://opensource.org/licenses/MIT
 
-all_libs = [
-  "boot-shim",
-  "linux-boot-config",
-  "linux-initramfs",
-  "memalloc",
-]
+all_libs = [ "memalloc" ]
 
 group("lib") {
   testonly = true

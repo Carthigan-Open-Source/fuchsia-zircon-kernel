@@ -56,7 +56,7 @@ template("devicetree_boot_test") {
     source_root = "//zircon/kernel/phys/test/devicetree_test_main.rs"
     sources = [ source_root ]
     non_rust_deps += [
-      "//zircon/kernel/phys/linuxboot-runtime",
+      "//src/firmware/phys/linuxboot-runtime",
       "//zircon/kernel/phys/test:devicetree-test-main",
     ]
     emulator_support_aib = true

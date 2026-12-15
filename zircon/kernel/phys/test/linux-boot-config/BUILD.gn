@@ -8,7 +8,7 @@ import("//build/python/python_action.gni")
 import("//build/python/python_binary.gni")
 import("//build/zbi/zbi.gni")
 import("//build/zbi/zbi_input.gni")
-import("//zircon/kernel/phys/linuxboot-runtime/devicetree.gni")
+import("//src/firmware/phys/linuxboot-runtime/devicetree.gni")
 import("//zircon/kernel/phys/test/devicetree_boot_test.gni")
 import("//zircon/kernel/phys/zbi-runtime/zbi_executable.gni")
 
@@ -323,12 +323,12 @@ if (have_devicetree) {
       deps = [
         ":$test_case.ramdisk.cpp",
         "//sdk/lib/zbi-format",
+        "//src/firmware/phys/lib/linux-boot-config",
+        "//src/firmware/phys/linuxboot-runtime",
         "//src/lib/zbitl",
         "//zircon/kernel/lib/ktl",
         "//zircon/kernel/lib/libc",
         "//zircon/kernel/phys/address-space",
-        "//zircon/kernel/phys/lib/linux-boot-config",
-        "//zircon/kernel/phys/linuxboot-runtime",
         "//zircon/kernel/phys/memory:headers",
         "//zircon/kernel/phys/runtime",
         "//zircon/kernel/phys/test:test-main",

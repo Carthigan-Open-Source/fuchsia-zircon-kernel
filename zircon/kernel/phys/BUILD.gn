@@ -143,7 +143,7 @@ config("includes") {
 
 group("tests") {
   testonly = true
-  deps = [ "bin:tests" ]
+  deps = []
   if (build_info_product != "bringup") {
     # The following target includes tests that cannot be run on the bringup
     # product.
@@ -153,10 +153,7 @@ group("tests") {
 
 group("boot_tests") {
   testonly = true
-  deps = [
-    "test",
-    "//zircon/kernel/phys/linuxboot-embed:boot_tests",
-  ]
+  deps = [ "test" ]
   if (all_cpu_phys_boot_tests) {
     foreach(cpu, standard_fuchsia_cpus) {
       deps += [ "test:$cpu" ]

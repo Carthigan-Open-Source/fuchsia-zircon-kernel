@@ -12,7 +12,7 @@ import("//build/testing/environments.gni")
 import("//build/zbi/kernel_cmdline.gni")
 import("//build/zbi/zbi_input.gni")
 import("//build/zircon/zircon_cpu.gni")
-import("//zircon/kernel/phys/linuxboot-runtime/devicetree.gni")
+import("//src/firmware/phys/linuxboot-runtime/devicetree.gni")
 import("//zircon/kernel/phys/qemu.gni")
 import("//zircon/kernel/phys/zbi-runtime/zbi_executable.gni")
 import("devicetree_boot_test.gni")
@@ -63,10 +63,10 @@ source_set("devicetree-test-main") {
     "../output",
     "../runtime",
     "//sdk/lib/devicetree",
+    "//src/firmware/phys/lib/boot-shim",
     "//zircon/kernel/lib/boot-options",
     "//zircon/kernel/lib/ktl",
     "//zircon/kernel/lib/libc",
-    "//zircon/kernel/phys/lib/boot-shim",
   ]
   public_deps = [
     # This is public to propagate its public_deps so dependents
@@ -436,8 +436,8 @@ source_set("debugdata-boot-shim-test.cpp") {
   deps = [
     ":turducken",
     "../elf",
-    "../lib/boot-shim",
     "../runtime",
+    "//src/firmware/phys/lib/boot-shim",
     "//src/lib/zbitl",
     "//zircon/kernel/lib/ktl",
     "//zircon/kernel/lib/libc",
@@ -648,7 +648,8 @@ if (current_toolchain == default_toolchain) {
   #
   template("boot_shim_zbi_test") {
     zbi_test("boot-shim-$target_name") {
-      qemu_kernel = "//zircon/kernel/phys/bin/linux-$zircon_cpu-boot-shim($phys_toolchain)"
+      qemu_kernel =
+          "//src/firmware/phys/bin/linux-$zircon_cpu-boot-shim($phys_toolchain)"
 
       environments = [ qemu_env ]
       if (current_cpu == "x64") {

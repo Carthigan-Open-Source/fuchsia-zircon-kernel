@@ -25,10 +25,10 @@ if (current_toolchain != default_toolchain) {
       "..:turducken",
       "//sdk/lib/zbi-format",
       "//sdk/lib/zbi-format:internal",
+      "//src/firmware/phys/lib/boot-shim",
       "//src/lib/zbitl",
       "//zircon/kernel/lib/ktl",
       "//zircon/kernel/lib/libc",
-      "//zircon/kernel/phys/lib/boot-shim",
     ]
   }
 
