@@ -891,6 +891,14 @@ pub struct BootOptions {
     #[option("kernel.power.boot-boost", default = true)]
     pub power_boot_boost: bool,
 
+    /// When enabled, the kernel idle/power thread selects deep processor and domain
+    /// idle states from the registered energy model (for example, one registered by a
+    /// platform power driver when `kernel.power.rppm` is enabled). Currently only arm64
+    /// PSCI CPU_SUSPEND idle states are supported; states that stop the local
+    /// architectural timer are skipped.
+    #[option("kernel.power.cpu-idle")]
+    pub power_cpu_idle: bool,
+
     /// Minimum duration, in microseconds, that a power domain's clamped demand must remain
     /// below the preceding OPP before RPPM scales the domain down. Upward OPP transitions and
     /// explicit rate limit changes still take effect immediately. Set to 0 to disable down-scale

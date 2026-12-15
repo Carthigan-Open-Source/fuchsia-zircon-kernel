@@ -6,10 +6,10 @@
 
 use super::bandwidth_reservation::BandwidthReservationCache;
 use super::{
-    LOCAL_KTRACE_LEVEL, QueueLockGuard, QueueLockIrqSaveGuard, SchedDuration, SchedProcessingRate,
-    SchedTime, SchedUtilization, Scheduler, SchedulerQueueLockClass, cpu_stats_get,
-    opp_down_hysteresis_ns, peek_active_mask, sample_mono_time, sched_s, scheduler_get,
-    thread_name,
+    DEEP_IDLE_ACCOUNTING, LOCAL_KTRACE_LEVEL, QueueLockGuard, QueueLockIrqSaveGuard, SchedDuration,
+    SchedProcessingRate, SchedTime, SchedUtilization, Scheduler, SchedulerQueueLockClass,
+    cpu_stats_get, opp_down_hysteresis_ns, peek_active_mask, sample_mono_time, sched_s,
+    scheduler_get, shallow_idle_energy_nj, thread_name,
 };
 use crate::kernel::idle_power_thread::State as IdlePowerThreadState;
 use crate::kernel::mp;
@@ -17,7 +17,8 @@ use crate::kernel::percpu::PerCpu;
 use crate::kernel::scheduler_state::ThreadStateKind as ThreadState;
 use crate::kernel::thread::Thread;
 use crate::kernel::types::{
-    cpu_mask_t as CpuMask, cpu_num_t as CpuNum, cpu_num_to_mask, remove_cpu_from_mask,
+    cpu_mask_t as CpuMask, cpu_num_t as CpuNum, cpu_num_to_mask, is_valid_cpu_num,
+    remove_cpu_from_mask,
 };
 use crate::ktrace;
 use crate::power_management::{
@@ -268,6 +269,26 @@ impl PowerLevelControlState {
 }
 
 impl Scheduler {
+    /// Consumes and resets accumulated total idle duration, deep idle duration, and pre-computed
+    /// deep idle energy for this CPU.
+    ///
+    /// # Safety
+    /// The caller must hold `queue_lock_` exclusively.
+    #[inline]
+    pub(super) unsafe fn take_processor_idle_accounting(&self) -> (SchedDuration, i64, u64) {
+        // SAFETY: `self.state` and `this_cpu` are valid, and `queue_lock_` is held exclusively.
+        let idle_processor_time_ns =
+            unsafe { SchedDuration::from_raw((*self.state.get()).processor_idle_time_ns.swap(0)) };
+        let cpu = self.this_cpu();
+        debug_assert!(is_valid_cpu_num(cpu));
+        let accounting = DEEP_IDLE_ACCOUNTING[cpu as usize].get();
+        let deep_idle_time_ns =
+            if accounting.time_ns.load() != 0 { accounting.time_ns.swap(0) } else { 0 };
+        let deep_idle_energy_nj =
+            if accounting.energy_nj.load() != 0 { accounting.energy_nj.swap(0) } else { 0 };
+        (idle_processor_time_ns, deep_idle_time_ns, deep_idle_energy_nj)
+    }
+
     /// Computes the estimated energy consumed since the last reschedule and
     /// updates the current thread and CPU energy accumulators.
     ///
@@ -285,13 +306,10 @@ impl Scheduler {
         // thread. Always consume the processor idle time, even if an energy model is
         // not set, to avoid accumulating excessive idle time and triggering the
         // assert when an energy model is finally set.
-        // SAFETY: `self.state` and `this_cpu` are valid and `current_thread` is valid.
-        let (idle_processor_time_ns, cpu) = unsafe {
-            (
-                SchedDuration::from_raw((*self.state.get()).processor_idle_time_ns.swap(0)),
-                self.this_cpu(),
-            )
-        };
+        // SAFETY: `queue_lock_` is held exclusively per the caller contract.
+        let (idle_processor_time_ns, deep_idle_time_ns, deep_idle_energy_nj) =
+            unsafe { self.take_processor_idle_accounting() };
+        let cpu = self.this_cpu();
         debug_assert!(
             idle_processor_time_ns <= actual_runtime_ns,
             "idle_processor_time_ns={} actual_runtime_ns={} cpu={} current_thread={}",
@@ -356,26 +374,26 @@ impl Scheduler {
                 }
             }
 
-            // Charge steady-state idle power for the CPU's current idle state and active OPP
-            // (per-OPP static leakage for clock-gated WFI, or residual power for power-gated
-            // idle states).
-            if idle_processor_time_ns > SchedDuration::from_raw(0) {
-                let idle_interval_s: FractionalSeconds =
-                    FastFixed::from(idle_processor_time_ns / sched_s(1));
-                // SAFETY: `queue_lock_` is held. Active intervals are split at OPP transitions by
-                // the reschedule IPI; idle spans defer re-latching `idle_power_nw` until wakeup
-                // to avoid waking idle CPUs for OPP changes (exact for power-gated idle states
-                // whose residual power is OPP-independent, and a static-leakage approximation for
-                // clock-gated WFI).
-                let idle_power_nw =
-                    unsafe { (*self.state.get()).power_level_control.idle_power_nw };
-
-                let idle_energy_consumption_nj: Energy =
-                    Fixed::<u64, 0>::from_raw(idle_power_nw).mul_to(idle_interval_s.into_fixed());
+            // Charge steady-state shallow idle power (`index 0`, e.g. clock-gated WFI static
+            // leakage at the active OPP) over the portion of `idle_processor_time_ns` not spent in
+            // deep idle, combined with the pre-computed deep idle energy accumulated
+            // lock-free in `complete_deep_idle`.
+            // SAFETY: `queue_lock_` is held. Active intervals are split at OPP transitions by
+            // the reschedule IPI; idle spans defer re-latching `idle_power_nw` until wakeup
+            // to avoid waking idle CPUs for OPP changes (exact for deep power-gated idle states
+            // charged via `complete_deep_idle`, and a static-leakage approximation for
+            // clock-gated WFI).
+            let idle_power_nw = unsafe { (*self.state.get()).power_level_control.idle_power_nw };
+            let shallow_energy_nj = shallow_idle_energy_nj(
+                idle_processor_time_ns.raw_value(),
+                deep_idle_time_ns,
+                idle_power_nw,
+            );
+            let idle_energy_nj = deep_idle_energy_nj.saturating_add(shallow_energy_nj);
+            if idle_energy_nj > 0 {
                 // SAFETY: `queue_lock_` is held, synchronizing access to `stats_ptr`.
                 unsafe {
-                    (*stats_ptr).idle_energy_consumption_nj +=
-                        idle_energy_consumption_nj.raw_value();
+                    (*stats_ptr).idle_energy_consumption_nj += idle_energy_nj;
                 }
             }
 
@@ -1057,6 +1075,7 @@ impl Scheduler {
                 .exported_max_processing_rate
                 .store(plc.clamped_max_processing_rate().raw_value());
         }
+        self.update_selectable_deep_idle_flags(power_state);
     }
 
     /// Called by the power level controller server (e.g. the userspace component servicing the

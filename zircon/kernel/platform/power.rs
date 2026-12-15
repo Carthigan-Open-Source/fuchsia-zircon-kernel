@@ -15,7 +15,7 @@ use crate::pdev_watchdog::{hw_watchdog_pet, hw_watchdog_set_enabled};
 use crate::persistent_debuglog_rs::persistent_dlog_invalidate;
 use crate::platform_rs::crashlog::PlatformCrashlog;
 use crate::platform_rs::timer::DurationMono;
-use crate::power_management::IdlePowerState;
+use crate::power_management::{ControlInterface, IdlePowerState};
 use boot_options::BootOptions;
 #[cfg(console_enabled)]
 use core::ffi::{CStr, c_int};
@@ -269,6 +269,25 @@ pub unsafe fn platform_suspend_cpu(
     #[cfg(target_arch = "riscv64")]
     {
         crate::generic_riscv64::platform::platform_suspend_cpu(allow_domain)
+    }
+}
+
+/// Returns `true` when an idle state identified by `(interface, control_argument)` is currently
+/// supported and usable on this platform (i.e., supported by the active platform idle backend and
+/// not disabled at runtime by firmware rejection or hardware debug state).
+#[inline]
+pub fn platform_is_idle_state_supported(
+    interface: ControlInterface,
+    control_argument: u64,
+) -> bool {
+    #[cfg(target_arch = "aarch64")]
+    {
+        crate::generic_arm::platform_is_idle_state_supported(interface, control_argument)
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let _ = (interface, control_argument);
+        false
     }
 }
 

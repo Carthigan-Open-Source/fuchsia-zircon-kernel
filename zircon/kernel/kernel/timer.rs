@@ -33,7 +33,7 @@ use core::pin::Pin;
 use core::ptr::{self, NonNull};
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
 
-use affine::Round;
+use affine::{Ratio, Round};
 use debug::ltracef;
 use fbl::{DoublyLinkedList, DoublyLinkedListContainable, DoublyLinkedListNode};
 use ksync::{KCell, LockToken, kcell_init, source_tag};
@@ -42,7 +42,7 @@ use libc::stdio::StringFile;
 use pin_init::{PinInit, pin_data, pin_init, pinned_drop};
 use zr::static_assert;
 use zx_status::Status;
-use zx_types::ZX_TIME_INFINITE;
+use zx_types::{ZX_TIME_INFINITE, zx_duration_mono_t};
 
 use super::deadline::{Deadline, DurationUnknown, InstantUnknown, SlackMode};
 use crate::arch_rs::{curr_cpu_num, ints_disabled};
@@ -860,6 +860,18 @@ pub struct TimerQueue {
 static_assert!(size_of::<TimerQueue>() == 32);
 static_assert!(align_of::<TimerQueue>() == 8);
 
+/// Snapshot of the calling CPU's armed hardware timer comparator deadline produced by
+/// [`TimerQueue::peek_next_deadline`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(super) struct NextTimerDeadline {
+    /// Duration in nanoseconds until the hardware comparator deadline (`ZX_TIME_INFINITE` when no
+    /// timer is armed, or `0` if already due).
+    pub(super) remaining_ns: zx_duration_mono_t,
+    /// Armed hardware comparator deadline on the boot clock (`InstantBoot(ZX_TIME_INFINITE)` when
+    /// none is armed; may be in the past if already due).
+    pub(super) boot_deadline: InstantBoot,
+}
+
 impl TimerQueue {
     /// Constructs a new empty `TimerQueue` in place.
     #[inline]
@@ -982,6 +994,56 @@ impl TimerQueue {
         let deadline_boot_ticks =
             timer_get_ticks_to_time_ratio().inverse().scale::<{ Round::UP }>(boot.0);
         deadline_boot_ticks.saturating_sub(timer_get_boot_ticks_offset())
+    }
+
+    fn raw_ticks_to_next_deadline(
+        raw_ticks: i64,
+        boot_ticks_offset: i64,
+        now_boot: InstantBoot,
+        ticks_to_time: Ratio,
+    ) -> NextTimerDeadline {
+        if raw_ticks == ZX_TIME_INFINITE {
+            return NextTimerDeadline {
+                remaining_ns: ZX_TIME_INFINITE,
+                boot_deadline: InstantBoot(ZX_TIME_INFINITE),
+            };
+        }
+
+        let boot_ticks = raw_ticks.saturating_add(boot_ticks_offset).max(0);
+        let boot_deadline_ns = ticks_to_time.scale::<{ Round::UP }>(boot_ticks);
+        let remaining_ns = if boot_deadline_ns == ZX_TIME_INFINITE {
+            ZX_TIME_INFINITE
+        } else {
+            boot_deadline_ns.saturating_sub(now_boot.0).max(0)
+        };
+
+        NextTimerDeadline { remaining_ns, boot_deadline: InstantBoot(boot_deadline_ns) }
+    }
+
+    /// Queries the calling CPU's armed hardware timer comparator deadline (`next_timer_deadline`)
+    /// without acquiring [`TimerLock`] or reprogramming hardware.
+    ///
+    /// Because `next_timer_deadline` is not raised when `preempt_reset` moves the preemption
+    /// deadline later or to `INFINITE`, or when a cross-CPU or list-emptying `Timer::cancel`
+    /// removes the earliest timer, the hardware comparator may be armed earlier than the current
+    /// timer list heads and preemption deadline; sizing idle residency against
+    /// `next_timer_deadline` matches when the hardware timer will actually wake this CPU while
+    /// avoiding global `TimerLock` contention on every idle entry.
+    ///
+    /// # Safety
+    ///
+    /// The caller must be running on the CPU that owns `self` with interrupts disabled.
+    pub(super) unsafe fn peek_next_deadline(&self) -> NextTimerDeadline {
+        debug_assert!(ints_disabled());
+        // SAFETY: The caller guarantees that this runs on the CPU that owns `self` with interrupts
+        // disabled.
+        let raw_ticks = unsafe { self.next_timer_deadline() };
+        Self::raw_ticks_to_next_deadline(
+            raw_ticks,
+            timer_get_boot_ticks_offset(),
+            current_boot_time(),
+            timer_get_ticks_to_time_ratio(),
+        )
     }
 
     /// `update_platform_timer` updates the platform's oneshot timer to the minimum of:
@@ -1714,8 +1776,8 @@ mod tests {
     };
     use crate::platform_rs::timer::{
         CurrentTicksObservation, DurationMono, DurationUnknown, current_boot_time,
-        current_mono_time, timer_current_boot_ticks, timer_current_mono_and_boot_ticks,
-        timer_current_mono_ticks, zx_hour, zx_msec, zx_usec,
+        current_mono_and_boot_time, current_mono_time, timer_current_boot_ticks,
+        timer_current_mono_and_boot_ticks, timer_current_mono_ticks, zx_hour, zx_msec, zx_usec,
     };
     use core::mem::MaybeUninit;
     use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
@@ -1723,7 +1785,7 @@ mod tests {
     use pin_init::{InPlaceWrite, stack_pin_init};
     use unittest::{
         assert_eq, assert_false, assert_ge, assert_le, assert_lt, assert_true, expect_eq,
-        expect_false, expect_true, subtest,
+        expect_false, expect_true, subtest, unwrap_some,
     };
     use zx_types::{ZX_TIME_INFINITE, ZX_TIME_INFINITE_PAST};
 
@@ -2584,5 +2646,172 @@ mod tests {
     #[test]
     fn set_oneshot_or_rearm_canceled_while_active() {
         assert_true!(run_cross_cpu_rearm_test(true));
+    }
+
+    /// Verifies `peek_next_deadline` tracks `next_timer_deadline` lock-free across timer cases.
+    #[test]
+    fn peek_next_deadline_tracks_hardware_comparator() {
+        stack_pin_init!(let timer_queue = TimerQueue::init());
+        let timer_queue = timer_queue.into_ref();
+        stack_pin_init!(let late_boot = Timer::init(ZX_CLOCK_BOOT));
+        let late_boot = late_boot.into_ref();
+
+        // 1. Unarmed queue (`ZX_TIME_INFINITE`) returns infinite remaining and boot deadlines.
+        let empty = {
+            let _irq_guard = InterruptDisableGuard::new();
+            // SAFETY: `timer_queue` is isolated to this test on the calling CPU with interrupts
+            // disabled.
+            unsafe { timer_queue.peek_next_deadline() }
+        };
+        assert_eq!(empty.remaining_ns, ZX_TIME_INFINITE);
+        assert_eq!(empty.boot_deadline.0, ZX_TIME_INFINITE);
+
+        let _cleanup = zr::defer(|| {
+            ksync::lock!(let mut guard = TimerLock::lock(source_tag!()));
+            let token = guard.as_mut().token_mut();
+            while TimerQueue::list_mut(&timer_queue.boot_timer_list, token).pop_front().is_some() {}
+        });
+
+        let both_time = current_mono_and_boot_time();
+        let (now_mono, now_boot) = (both_time.mono_time.0, both_time.boot_time.0);
+        let boot_minus_mono = now_boot - now_mono;
+
+        // 2. Boot-clock comparator deadline round-trips to `boot_deadline` and brackets
+        //    `remaining_ns` (and works while `TimerLock` is held, proving it is lock-free).
+        let target_boot = InstantBoot(now_boot + zx_msec(10_000));
+        let boot_raw_ticks = TimerQueue::convert_boot_time_to_raw_ticks(target_boot);
+        let (boot_before, boot_peek, boot_after) = {
+            ksync::lock!(let _lock_guard = TimerLock::lock(source_tag!()));
+            let before = current_boot_time().0;
+            // SAFETY: `timer_queue` is isolated to this test and `TimerLock` keeps IRQs disabled.
+            unsafe { timer_queue.set_next_timer_deadline(boot_raw_ticks) };
+            // SAFETY: Same as above.
+            let peek = unsafe { timer_queue.peek_next_deadline() };
+            let after = current_boot_time().0;
+            (before, peek, after)
+        };
+        assert_ge!(boot_peek.boot_deadline.0, target_boot.0);
+        assert_le!(boot_peek.boot_deadline.0, target_boot.0 + zx_msec(1));
+        assert_ge!(boot_peek.remaining_ns, boot_peek.boot_deadline.0 - boot_after);
+        assert_le!(boot_peek.remaining_ns, boot_peek.boot_deadline.0 - boot_before);
+        let implied_now_boot = boot_peek.boot_deadline.0 - boot_peek.remaining_ns;
+        assert_ge!(implied_now_boot, boot_before);
+        assert_le!(implied_now_boot, boot_after);
+
+        // 3. Monotonic-clock comparator deadline converts cleanly to boot time.
+        let target_mono = InstantMono(now_mono + zx_msec(20_000));
+        let mono_raw_ticks = unwrap_some!(
+            TimerQueue::convert_monotonic_time_to_raw_ticks(target_mono),
+            "monotonic clock running during unittest"
+        );
+        let (mono_before, mono_peek, mono_after) = {
+            let _irq_guard = InterruptDisableGuard::new();
+            let before = current_boot_time().0;
+            // SAFETY: `timer_queue` is isolated to this test with interrupts disabled.
+            unsafe { timer_queue.set_next_timer_deadline(mono_raw_ticks) };
+            // SAFETY: Same as above.
+            let peek = unsafe { timer_queue.peek_next_deadline() };
+            let after = current_boot_time().0;
+            (before, peek, after)
+        };
+        let expected_mono_boot = target_mono.0 + boot_minus_mono;
+        assert_ge!(mono_peek.boot_deadline.0, expected_mono_boot - zx_msec(1));
+        assert_le!(mono_peek.boot_deadline.0, expected_mono_boot + zx_msec(1));
+        assert_ge!(mono_peek.remaining_ns, expected_mono_boot - mono_after - zx_msec(1));
+        assert_le!(mono_peek.remaining_ns, expected_mono_boot - mono_before + zx_msec(1));
+
+        // 4. `peek_next_deadline` follows only `next_timer_deadline` and ignores queued list heads
+        //    whether the comparator is earlier (stale) or later than the queued timer.
+        let queued_boot_deadline = InstantUnknown(now_boot + zx_msec(30_000));
+        {
+            ksync::lock!(let mut guard = TimerLock::lock(source_tag!()));
+            let token = guard.as_mut().token_mut();
+            late_boot.scheduled_time(token).set(queued_boot_deadline);
+            // SAFETY: `late_boot` is stack-pinned, not in any list, and unlinked by `_cleanup`.
+            unsafe {
+                timer_queue.insert(token, &late_boot, queued_boot_deadline, queued_boot_deadline);
+            }
+        }
+        let stale_boot = InstantBoot(now_boot + zx_msec(5_000));
+        let stale_raw_ticks = TimerQueue::convert_boot_time_to_raw_ticks(stale_boot);
+        let later_boot = InstantBoot(now_boot + zx_msec(40_000));
+        let later_raw_ticks = TimerQueue::convert_boot_time_to_raw_ticks(later_boot);
+        let (stale_peek, later_peek) = {
+            let _irq_guard = InterruptDisableGuard::new();
+            // SAFETY: `timer_queue` is isolated to this test with interrupts disabled.
+            unsafe {
+                timer_queue.set_next_timer_deadline(stale_raw_ticks);
+                let stale = timer_queue.peek_next_deadline();
+                timer_queue.set_next_timer_deadline(later_raw_ticks);
+                let later = timer_queue.peek_next_deadline();
+                (stale, later)
+            }
+        };
+        assert_ge!(stale_peek.boot_deadline.0, stale_boot.0);
+        assert_le!(stale_peek.boot_deadline.0, stale_boot.0 + zx_msec(1));
+        assert_lt!(stale_peek.boot_deadline.0, queued_boot_deadline.0);
+        assert_ge!(later_peek.boot_deadline.0, later_boot.0);
+        assert_le!(later_peek.boot_deadline.0, later_boot.0 + zx_msec(1));
+        assert_lt!(queued_boot_deadline.0, later_peek.boot_deadline.0);
+
+        // 5. Overdue comparator (`<= now_boot`) and `ZX_TIME_INFINITE_PAST` raw ticks clamp
+        //    `remaining_ns` to `0` without overflowing while preserving an overdue `boot_deadline`.
+        let overdue_boot = InstantBoot((now_boot - zx_msec(10)).max(0));
+        let overdue_raw_ticks = TimerQueue::convert_boot_time_to_raw_ticks(overdue_boot);
+        let (overdue_peek, underflow_peek) = {
+            let _irq_guard = InterruptDisableGuard::new();
+            // SAFETY: `timer_queue` is isolated to this test with interrupts disabled.
+            unsafe {
+                timer_queue.set_next_timer_deadline(overdue_raw_ticks);
+                let overdue = timer_queue.peek_next_deadline();
+                timer_queue.set_next_timer_deadline(ZX_TIME_INFINITE_PAST);
+                let underflow = timer_queue.peek_next_deadline();
+                (overdue, underflow)
+            }
+        };
+        assert_eq!(overdue_peek.remaining_ns, 0);
+        assert_ge!(overdue_peek.boot_deadline.0, overdue_boot.0);
+        assert_le!(overdue_peek.boot_deadline.0, now_boot);
+        assert_eq!(underflow_peek.remaining_ns, 0);
+        assert_eq!(underflow_peek.boot_deadline.0, 0);
+
+        // 6. Direct `raw_ticks_to_next_deadline` checks (independent of host timer frequency and
+        //    boot offset): positive/negative `boot_ticks_offset`, negative-sum clamping to `0`,
+        //    and scaling saturation to `ZX_TIME_INFINITE`.
+        let shifted_pos = TimerQueue::raw_ticks_to_next_deadline(
+            zx_msec(10_000),
+            zx_msec(5_000),
+            InstantBoot(zx_msec(12_000)),
+            Ratio::new(1, 1),
+        );
+        assert_eq!(shifted_pos.boot_deadline.0, zx_msec(15_000));
+        assert_eq!(shifted_pos.remaining_ns, zx_msec(3_000));
+
+        let shifted_neg = TimerQueue::raw_ticks_to_next_deadline(
+            zx_msec(10_000),
+            -zx_msec(2_000),
+            InstantBoot(zx_msec(7_000)),
+            Ratio::new(1, 1),
+        );
+        assert_eq!(shifted_neg.boot_deadline.0, zx_msec(8_000));
+        assert_eq!(shifted_neg.remaining_ns, zx_msec(1_000));
+
+        let clamped_neg = TimerQueue::raw_ticks_to_next_deadline(
+            zx_msec(1_000),
+            -zx_msec(2_000),
+            InstantBoot(zx_msec(7_000)),
+            Ratio::new(1, 1),
+        );
+        assert_eq!(clamped_neg.boot_deadline.0, 0);
+        assert_eq!(clamped_neg.remaining_ns, 0);
+
+        let saturated = TimerQueue::raw_ticks_to_next_deadline(
+            ZX_TIME_INFINITE - 1,
+            0,
+            InstantBoot(zx_msec(1_000)),
+            Ratio::new(16, 1),
+        );
+        assert_eq!(saturated.remaining_ns, ZX_TIME_INFINITE);
+        assert_eq!(saturated.boot_deadline.0, ZX_TIME_INFINITE);
     }
 }

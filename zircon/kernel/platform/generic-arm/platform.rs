@@ -227,6 +227,25 @@ fn is_psci_state_disabled(power_state: u32) -> bool {
     )
 }
 
+/// Returns `true` when an idle state identified by `(interface, control_argument)` is supported
+/// by the ARM64 PSCI runtime idle backend and has not been disabled by `DISABLED_PSCI_STATES` or
+/// `DAP_CONFIGURED`.
+#[inline]
+pub fn platform_is_idle_state_supported(
+    interface: ControlInterface,
+    control_argument: u64,
+) -> bool {
+    match interface {
+        ControlInterface::ArmPsci => u32::try_from(control_argument).is_ok_and(|power_state| {
+            // `platform_supports_cpu_idle()` must stay first to short-circuit before
+            // `is_psci_state_disabled`, which calls `psci_is_powerdown_power_state` and panics if
+            // PSCI `CPU_SUSPEND` was never initialized.
+            platform_supports_cpu_idle() && !is_psci_state_disabled(power_state)
+        }),
+        _ => false,
+    }
+}
+
 /// The platform's crashlog implementation, backed by the persistent RAM range
 /// that `allocate_persistent_ram` carves out for it.
 static MAPPED_CRASHLOG: LazyInit<MappedCrashlog, NoCheck> = LazyInit::uninit();

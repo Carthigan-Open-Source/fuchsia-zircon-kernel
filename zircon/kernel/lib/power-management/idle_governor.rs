@@ -8,7 +8,7 @@
 
 use zx_types::zx_duration_mono_t;
 
-use super::{ControlInterface, IdlePowerModel, IdlePowerState};
+use super::{IdlePowerModel, IdlePowerState};
 
 /// Maximum number of idle states addressable by a `u8` `state_index`.
 const MAX_IDLE_STATES: usize = u8::MAX as usize + 1;
@@ -23,8 +23,9 @@ const TIMER_WAKEUP_SLACK_NS: zx_duration_mono_t = 50_000;
 /// tracking multi-hundred-millisecond intervals.
 const MAX_TRACKED_EARLY_WAKEUP_NS: zx_duration_mono_t = 100_000_000;
 
-/// Maximum number of strictly-narrowing idle state candidates returned by [`select_idle_state`]
-/// (for example: system C4 -> cluster C3 -> per-CPU C2, plus headroom for deeper hierarchies).
+/// Maximum number of strictly-narrowing idle state candidates returned by
+/// [`select_idle_state_where`] (for example: system C4 -> cluster C3 -> per-CPU C2, plus headroom
+/// for deeper hierarchies).
 pub const MAX_IDLE_SELECTION_CANDIDATES: usize = 4;
 
 /// Mechanism available to wake a processor from idle states that stop its local architectural
@@ -38,7 +39,7 @@ pub enum TimerStopSupport {
     AlwaysOnWakeupTimer,
 }
 
-/// Ordered candidate chain of deep PSCI idle states selected from
+/// Ordered candidate chain of deep idle states selected from
 /// [`super::EnergyModel::idle_states`].
 ///
 /// Entries are non-zero `EnergyModel::idle_states` indices ordered deepest to shallowest with
@@ -46,8 +47,8 @@ pub enum TimerStopSupport {
 /// (`coordination_scope_mask(scope_cpu_mask) == 0`) fallback. Under OS-initiated coordination,
 /// platform entry layers are expected to track peer idle state and voted scopes in the OS and
 /// walk this chain locally to pick the deepest state whose peers are all idle (cascading down
-/// multi-level hierarchies such as system C4 -> cluster C3 -> per-CPU C2 without paying firmware
-/// `DENIED` round trips on normal non-last entries, and recording the calling CPU's widest
+/// multi-level hierarchies such as system C4 -> cluster C3 -> per-CPU C2 without paying platform
+/// denial round trips on normal non-last entries, and recording the calling CPU's widest
 /// compatible domain vote even when entering a shallower state).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct IdleSelection {
@@ -75,11 +76,11 @@ impl IdleSelection {
     }
 
     /// Resolves every candidate index in `self` against `idle_states` into a self-contained,
-    /// deepest-to-shallowest [`SelectedIdleStates`] chain of `ArmPsci` candidates, preserving
-    /// 1:1 chain positions with [`Self::candidates`].
+    /// deepest-to-shallowest [`SelectedIdleStates`] chain of candidates, preserving 1:1 chain
+    /// positions with [`Self::candidates`].
     ///
-    /// Returns `None` if `self` is empty or if any candidate index is `0`, out of bounds of
-    /// `idle_states`, or does not refer to a [`ControlInterface::ArmPsci`] state.
+    /// Returns `None` if `self` is empty or if any candidate index is `0` or out of bounds of
+    /// `idle_states`.
     pub fn resolve(&self, idle_states: &[IdlePowerState]) -> Option<SelectedIdleStates> {
         let candidates = self.candidates();
         if candidates.is_empty() {
@@ -91,17 +92,14 @@ impl IdleSelection {
                 return None;
             }
             let &state = idle_states.get(usize::from(idx))?;
-            if state.control() != ControlInterface::ArmPsci {
-                return None;
-            }
             states[pos] = state;
         }
         Some(SelectedIdleStates { states, len: candidates.len() as u8 })
     }
 }
 
-/// Ordered deepest-to-shallowest chain of resolved deep PSCI [`IdlePowerState`] candidates
-/// snapshotted from [`super::EnergyModel::idle_states`].
+/// Ordered deepest-to-shallowest chain of resolved deep [`IdlePowerState`] candidates snapshotted
+/// from [`super::EnergyModel::idle_states`].
 ///
 /// Constructing a `SelectedIdleStates` via [`IdleSelection::resolve`] binds each entry to the
 /// chain position used by [`IdleAttemptOutcome::Entered::candidate_pos`], allowing callers to
@@ -114,7 +112,7 @@ pub struct SelectedIdleStates {
 }
 
 impl SelectedIdleStates {
-    /// Returns the resolved deep PSCI candidates ordered deepest to shallowest (`len >= 1`).
+    /// Returns the resolved deep idle candidates ordered deepest to shallowest (`len >= 1`).
     #[inline]
     pub fn as_slice(&self) -> &[IdlePowerState] {
         &self.states[..usize::from(self.len)]
@@ -214,12 +212,6 @@ fn selectable_min_effective_sleep_ns(
     cpu_bit: u64,
     timer_stop_support: TimerStopSupport,
 ) -> Option<zx_duration_mono_t> {
-    if state.control() != ControlInterface::ArmPsci
-        || u32::try_from(state.control_argument()).is_err()
-    {
-        return None;
-    }
-
     if state.local_timer_stops() && timer_stop_support == TimerStopSupport::Unsupported {
         return None;
     }
@@ -252,17 +244,29 @@ const fn is_strictly_narrower_scope(prev_scope: u64, next_scope: u64) -> bool {
     prev_scope == 0 || (prev_scope != next_scope && (next_scope & prev_scope) == prev_scope)
 }
 
-/// Returns `true` when `idle_states` contains at least one PSCI idle state beyond baseline shallow
-/// idle (`index 0`, enforced as a `ClockGated` architectural `WFI` entry by
-/// [`super::EnergyModel::create_from_config`]) that `cpu_num` can ever enter under
-/// `timer_stop_support`.
-///
-/// Callers can check this before querying the global timer queue when a domain has only shallow
-/// `WFI` or when no `LOCAL_TIMER_STOPS` wakeup timer is available.
-pub fn has_selectable_idle_state(
+/// Test-only unfiltered wrapper around [`has_selectable_idle_state_where`] accepting all interfaces.
+#[cfg(test)]
+fn has_selectable_idle_state(
     idle_states: &[IdlePowerState],
     cpu_num: u32,
     timer_stop_support: TimerStopSupport,
+) -> bool {
+    has_selectable_idle_state_where(idle_states, cpu_num, timer_stop_support, |_| true)
+}
+
+/// Returns `true` when `idle_states` contains at least one deep idle state beyond baseline shallow
+/// idle (`index 0`, enforced as a `ClockGated` architectural idle entry by
+/// [`super::EnergyModel::create_from_config`]) that `cpu_num` can enter under `timer_stop_support`
+/// and satisfies `is_supported` (for example, filtering to control interfaces supported by the
+/// active platform and excluding states disabled by firmware or hardware debug state).
+///
+/// Callers can check this before querying the timer queue when a domain has only shallow idle or
+/// when no `LOCAL_TIMER_STOPS` wakeup timer is available.
+pub fn has_selectable_idle_state_where(
+    idle_states: &[IdlePowerState],
+    cpu_num: u32,
+    timer_stop_support: TimerStopSupport,
+    mut is_supported: impl FnMut(&IdlePowerState) -> bool,
 ) -> bool {
     debug_assert!(idle_states.len() <= MAX_IDLE_STATES);
     if idle_states.len() <= 1 {
@@ -271,18 +275,43 @@ pub fn has_selectable_idle_state(
     debug_assert!(matches!(idle_states[0].power_model(), IdlePowerModel::ClockGated));
     let cpu_bit = cpu_bit_for(cpu_num);
     for state in idle_states.iter().take(MAX_IDLE_STATES).skip(1) {
-        if selectable_min_effective_sleep_ns(state, cpu_bit, timer_stop_support).is_some() {
+        if selectable_min_effective_sleep_ns(state, cpu_bit, timer_stop_support).is_some()
+            && is_supported(state)
+        {
             return true;
         }
     }
     false
 }
 
-/// Selects an ordered deepest-to-shallowest candidate chain of eligible PSCI idle states from
+/// Test-only unfiltered wrapper around [`select_idle_state_where`] accepting all interfaces.
+#[cfg(test)]
+fn select_idle_state(
+    idle_states: &[IdlePowerState],
+    cpu_num: u32,
+    timer_stop_support: TimerStopSupport,
+    time_until_timer_ns: zx_duration_mono_t,
+    predictor: &IdleWakeupPredictor,
+) -> Option<IdleSelection> {
+    select_idle_state_where(
+        idle_states,
+        cpu_num,
+        timer_stop_support,
+        time_until_timer_ns,
+        predictor,
+        |_| true,
+    )
+}
+
+/// Selects an ordered deepest-to-shallowest candidate chain of eligible deep idle states from
 /// `idle_states` (ordered shallowest to deepest, with index `0` enforced by
-/// [`super::EnergyModel::create_from_config`] to be baseline shallow `ClockGated` `WFI`), or
-/// returns `None` when the CPU should remain in baseline shallow idle (`index 0`).
+/// [`super::EnergyModel::create_from_config`] to be baseline shallow `ClockGated` idle), filtering
+/// each structurally eligible candidate through `is_supported` before comparing against
+/// `expected_sleep_ns`, or returns `None` when the CPU should remain in baseline shallow idle
+/// (`index 0`).
 ///
+/// Checking `is_supported` ahead of the residency threshold lets callers observe when an
+/// otherwise-eligible state has been disabled by the platform even during a short idle interval.
 /// Per-CPU states should set `scope_cpu_mask == 0` (single-bit masks are still filtered for CPU
 /// eligibility and treated as per-CPU coordination scope).
 ///
@@ -292,16 +321,17 @@ pub fn has_selectable_idle_state(
 /// sleep even if a peer is near waking and will soon re-enter a long sleep. Platform entry layers
 /// that coordinate domain entry are expected to gate immediate last-core domain entry against live
 /// peer remaining deadlines using [`IdlePowerState::min_effective_sleep_ns`], cascading the
-/// immediate `CPU_SUSPEND` call to a shallower candidate while preserving the wider domain vote.
+/// immediate idle entry call to a shallower candidate while preserving the wider domain vote.
 // TODO(https://fxbug.dev/578188233): Accept an explicit per-CPU wake-latency tolerance constraint
 // (for example, from scheduler QoS or imminent deadline-thread headroom) to bound
 // `exit_latency_ns` independently of `time_until_timer_ns`.
-pub fn select_idle_state(
+pub fn select_idle_state_where(
     idle_states: &[IdlePowerState],
     cpu_num: u32,
     timer_stop_support: TimerStopSupport,
     time_until_timer_ns: zx_duration_mono_t,
     predictor: &IdleWakeupPredictor,
+    mut is_supported: impl FnMut(&IdlePowerState) -> bool,
 ) -> Option<IdleSelection> {
     debug_assert!(idle_states.len() <= MAX_IDLE_STATES);
     if idle_states.len() <= 1 || time_until_timer_ns <= 0 {
@@ -332,6 +362,9 @@ pub fn select_idle_state(
         else {
             continue;
         };
+        if !is_supported(state) {
+            continue;
+        }
         if expected_sleep_ns < min_sleep_ns {
             continue;
         }
@@ -390,27 +423,27 @@ pub fn select_idle_state(
 /// Platform outcome of a deep-idle attempt passed to [`resolve_idle_wakeup`].
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum IdleAttemptOutcome {
-    /// `CPU_SUSPEND` succeeded for the candidate at `candidate_pos` in the submitted
+    /// Platform idle entry succeeded for the candidate at `candidate_pos` in the submitted
     /// deepest-to-shallowest candidate chain.
     ///
     /// - For a multi-CPU domain state (`scope_cpu_mask.count_ones() > 1`), `domain_last_cpu`
     ///   indicates whether all online peer CPUs in that domain were already idle at entry. Under
     ///   OS-initiated coordination this is `true` for every successful domain entry. Under
-    ///   platform-coordinated mode, `CPU_SUSPEND` returns `SUCCESS` for both non-last and last
-    ///   cores, so the platform layer infers `domain_last_cpu` heuristically by sampling peer idle
-    ///   state immediately before entry (which can race with peers entering or waking
-    ///   concurrently). When `domain_last_cpu` is `true`, [`resolve_idle_wakeup`] charges the
-    ///   domain state across the calling core's full sleep duration as an approximation even if a
-    ///   peer wakes earlier and exits the domain before this core wakes.
-    /// - `denied_by_firmware` is `true` when platform firmware returned `ACCESS_DENIED` or
-    ///   `INVALID_ARGS` for a deeper candidate before succeeding on `candidate_pos`. Platform
-    ///   entry layers are expected to pre-filter OS-initiated domain candidates using OS-tracked
-    ///   peer idle state so `denied_by_firmware` fires only on concurrent entry/wakeup races or
-    ///   misconfigured state IDs rather than on normal non-last core entries.
-    Entered { candidate_pos: u8, domain_last_cpu: bool, denied_by_firmware: bool },
-    /// No PSCI state was entered; the CPU fell back to baseline shallow architectural idle (`WFI`),
-    /// with `denied_by_firmware == true` only when firmware rejected `CPU_SUSPEND`.
-    ShallowFallback { denied_by_firmware: bool },
+    ///   platform-coordinated mode, idle entry succeeds for both non-last and last cores, so the
+    ///   platform layer infers `domain_last_cpu` heuristically by sampling peer idle state
+    ///   immediately before entry (which can race with peers entering or waking concurrently).
+    ///   When `domain_last_cpu` is `true`, [`resolve_idle_wakeup`] charges the domain state across
+    ///   the calling core's full sleep duration as an approximation even if a peer wakes earlier
+    ///   and exits the domain before this core wakes.
+    /// - `denied_by_platform` is `true` when the platform or firmware rejected a deeper candidate
+    ///   before succeeding on `candidate_pos`. Platform entry layers are expected to pre-filter
+    ///   OS-initiated domain candidates using OS-tracked peer idle state so `denied_by_platform`
+    ///   fires only on concurrent entry/wakeup races or misconfigured state IDs rather than on
+    ///   normal non-last core entries.
+    Entered { candidate_pos: u8, domain_last_cpu: bool, denied_by_platform: bool },
+    /// No deep idle state was entered; the CPU fell back to baseline shallow architectural idle,
+    /// with `denied_by_platform == true` only when the platform or firmware denied entry.
+    ShallowFallback { denied_by_platform: bool },
 }
 
 /// Energy-accounting, predictor, and diagnostic counter actions derived from an
@@ -420,17 +453,18 @@ pub struct IdleWakeupResolution {
     /// Deep `EnergyModel::idle_states` index whose steady-state idle power applies to the sleep
     /// interval, or `None` when the sleep remains in baseline shallow idle (`index 0`).
     pub entered_state_index: Option<u8>,
-    /// Timer deadline horizon (`non_ignored_remaining_ns` when lockup heartbeats were paused for
-    /// PSCI idle, or `all_timers_remaining_ns` when shallow `WFI` ran with all timers active).
+    /// Timer deadline horizon passed to [`IdleWakeupPredictor::record_wakeup`]
+    /// (`non_ignored_remaining_ns` when a deep idle state executed, or `all_timers_remaining_ns`
+    /// when baseline shallow idle ran).
     pub planned_timer_ns: zx_duration_mono_t,
-    /// Worst-case exit latency of the state that executed (`0` for shallow `WFI`).
+    /// Worst-case exit latency of the state that executed (`0` for baseline shallow idle).
     pub exit_latency_ns: zx_duration_mono_t,
-    /// Whether this transition completed a per-CPU PSCI idle entry.
+    /// Whether this transition completed a per-CPU deep idle entry.
     pub count_cpu_entry: bool,
-    /// Whether this transition completed a coordinated multi-CPU domain PSCI idle entry.
+    /// Whether this transition completed a coordinated multi-CPU domain deep idle entry.
     pub count_domain_entry: bool,
-    /// Whether firmware denied at least one requested PSCI state (`ACCESS_DENIED` /
-    /// `INVALID_ARGS`), forcing a shallower candidate (domain or per-CPU) or architectural idle.
+    /// Whether the platform or firmware denied at least one requested deep idle state, forcing a
+    /// shallower candidate (domain or per-CPU) or baseline architectural idle.
     pub count_denied_fallback: bool,
 }
 
@@ -446,7 +480,7 @@ pub fn resolve_idle_wakeup(
 ) -> IdleWakeupResolution {
     let candidates = selected.as_slice();
     match outcome {
-        IdleAttemptOutcome::Entered { candidate_pos, domain_last_cpu, denied_by_firmware } => {
+        IdleAttemptOutcome::Entered { candidate_pos, domain_last_cpu, denied_by_platform } => {
             let pos = usize::from(candidate_pos);
             let Some(entered) = candidates.get(pos) else {
                 return IdleWakeupResolution {
@@ -455,7 +489,7 @@ pub fn resolve_idle_wakeup(
                     exit_latency_ns: 0,
                     count_cpu_entry: false,
                     count_domain_entry: false,
-                    count_denied_fallback: denied_by_firmware,
+                    count_denied_fallback: denied_by_platform,
                 };
             };
 
@@ -466,7 +500,7 @@ pub fn resolve_idle_wakeup(
                     exit_latency_ns: entered.exit_latency_ns(),
                     count_cpu_entry: true,
                     count_domain_entry: false,
-                    count_denied_fallback: denied_by_firmware,
+                    count_denied_fallback: denied_by_platform,
                 }
             } else if domain_last_cpu {
                 IdleWakeupResolution {
@@ -475,13 +509,13 @@ pub fn resolve_idle_wakeup(
                     exit_latency_ns: entered.exit_latency_ns(),
                     count_cpu_entry: false,
                     count_domain_entry: true,
-                    count_denied_fallback: denied_by_firmware,
+                    count_denied_fallback: denied_by_platform,
                 }
             } else {
-                // Under platform-coordinated PSCI, earlier cores pass a domain vote that firmware
-                // holds in the per-CPU state until the last core arrives. Charge the deepest
-                // per-CPU fallback in `candidates[pos + 1..]` (or baseline shallow idle if none
-                // exists) rather than crediting every core with a cluster/system entry.
+                // Under platform-coordinated mode, earlier cores pass a domain vote that the
+                // platform holds in the per-CPU state until the last core arrives. Charge the
+                // deepest per-CPU fallback in `candidates[pos + 1..]` (or baseline shallow idle if
+                // none exists) rather than crediting every core with a cluster/system entry.
                 let cpu_fallback = candidates[pos + 1..]
                     .iter()
                     .find(|state| coordination_scope_mask(state.scope_cpu_mask()) == 0);
@@ -491,24 +525,24 @@ pub fn resolve_idle_wakeup(
                     exit_latency_ns: cpu_fallback.map_or(0, IdlePowerState::exit_latency_ns),
                     count_cpu_entry: cpu_fallback.is_some(),
                     count_domain_entry: false,
-                    count_denied_fallback: denied_by_firmware,
+                    count_denied_fallback: denied_by_platform,
                 }
             }
         }
-        IdleAttemptOutcome::ShallowFallback { denied_by_firmware } => IdleWakeupResolution {
+        IdleAttemptOutcome::ShallowFallback { denied_by_platform } => IdleWakeupResolution {
             entered_state_index: None,
             planned_timer_ns: all_timers_remaining_ns,
             exit_latency_ns: 0,
             count_cpu_entry: false,
             count_domain_entry: false,
-            count_denied_fallback: denied_by_firmware,
+            count_denied_fallback: denied_by_platform,
         },
     }
 }
 
-/// Returns the portion of `total_idle_ns` attributable to baseline shallow idle (`index 0`, e.g.
-/// `WFI`) after subtracting `deep_idle_ns` already charged to a deep PSCI idle state, clamped to a
-/// non-negative duration.
+/// Returns the portion of `total_idle_ns` attributable to baseline shallow idle (`index 0`) after
+/// subtracting `deep_idle_ns` already charged to a deep idle state, clamped to a non-negative
+/// duration.
 #[inline]
 pub const fn shallow_idle_duration_ns(
     total_idle_ns: zx_duration_mono_t,
@@ -554,7 +588,8 @@ mod tests {
         IdleAttemptOutcome, IdleSelection, IdleWakeupPredictor, IdleWakeupResolution,
         MAX_IDLE_SELECTION_CANDIDATES, SelectedIdleStates, TimerStopSupport,
         compute_idle_energy_nj, coordination_scope_mask, has_selectable_idle_state,
-        resolve_idle_wakeup, select_idle_state, shallow_idle_duration_ns,
+        has_selectable_idle_state_where, resolve_idle_wakeup, select_idle_state,
+        select_idle_state_where, shallow_idle_duration_ns,
     };
     use crate::energy_model::{
         ActivePowerLevelConfig, EnergyModel, IdlePowerModel, IdlePowerState, IdlePowerStateConfig,
@@ -835,8 +870,8 @@ mod tests {
     fn eligibility_filters_and_missing_fallback_table_driven() {
         // Sorted indices after `EnergyModel::create_from_config` orders by `min_residency_ns`:
         // - Index 0: `ARM_WFI` (`0` ns).
-        // - Index 1: `NON_PSCI` (`CpuDriver`, `min_residency_ns = 3_000_000`, skipped).
-        // - Index 2: `INVALID_U64_PSCI` (out-of-`u32` `control_argument`, `3_000_000` ns, skipped).
+        // - Index 1: `NON_PSCI` (`RiscvSbi` with a 64-bit `control_argument`, `3_000_000` ns).
+        // - Index 2: `INVALID_U64_PSCI` (out-of-`u32` `ArmPsci` argument, `3_000_000` ns).
         // - Index 3: `PSCI_CPU_HIGH_LAT` (per-CPU, `min_residency_ns = 3_500_000`, round-trip
         //   transition latency `4_600_000` ns).
         // - Index 4: `PSCI_CLUSTER_4MS` (cluster `0x1c`, `min_residency_ns = 4_000_000`,
@@ -850,8 +885,8 @@ mod tests {
                 min_residency_ns: 3_000_000,
                 scope_cpu_mask: 0,
                 flags: IdleStateFlags::empty(),
-                control_interface: ControlInterface::CpuDriver,
-                control_argument: 1,
+                control_interface: ControlInterface::RiscvSbi,
+                control_argument: u64::from(u32::MAX) + 7,
                 diagnostic_name: "NON_PSCI",
             },
             IdlePowerStateConfig {
@@ -890,11 +925,32 @@ mod tests {
         ];
         let model = build_model(&configs, 0x1c);
         let predictor = IdleWakeupPredictor::new();
+        let is_arm_psci_u32 = |state: &IdlePowerState| {
+            state.control() == ControlInterface::ArmPsci
+                && u32::try_from(state.control_argument()).is_ok()
+        };
 
-        // At 3.5 ms, both `NON_PSCI` and `INVALID_U64_PSCI` would fit residency and
-        // `PSCI_CPU_HIGH_LAT` exceeds round-trip latency, so skipping all keeps baseline WFI.
+        // Without a platform filter, arch-neutral selection accepts non-PSCI interfaces with full
+        // 64-bit control arguments.
+        let non_psci_only = build_model(&configs[..2], 0x1c);
+        assert!(has_selectable_idle_state(non_psci_only.idle_states(), 2, ALWAYS_ON));
         assert_eq!(
-            select_idle_state(model.idle_states(), 2, ALWAYS_ON, 3_500_000, &predictor),
+            select_idle_state(non_psci_only.idle_states(), 2, ALWAYS_ON, 3_500_000, &predictor),
+            selection(&[1])
+        );
+
+        // Under an ARM PSCI platform predicate at 3.5 ms, both `NON_PSCI` and `INVALID_U64_PSCI`
+        // are filtered out and `PSCI_CPU_HIGH_LAT` exceeds round-trip latency, keeping baseline
+        // shallow idle.
+        assert_eq!(
+            select_idle_state_where(
+                model.idle_states(),
+                2,
+                ALWAYS_ON,
+                3_500_000,
+                &predictor,
+                is_arm_psci_u32,
+            ),
             None
         );
 
@@ -902,30 +958,63 @@ mod tests {
         // transition_latency_ns`), cluster state (index 4) is eligible while per-CPU state
         // (index 3) is still gated by round-trip latency, producing `[4]` with no per-CPU fallback.
         assert_eq!(
-            select_idle_state(model.idle_states(), 2, ALWAYS_ON, 4_500_000, &predictor),
+            select_idle_state_where(
+                model.idle_states(),
+                2,
+                ALWAYS_ON,
+                4_500_000,
+                &predictor,
+                is_arm_psci_u32,
+            ),
             selection(&[4])
         );
         assert_eq!(
-            select_idle_state(model.idle_states(), 2, ALWAYS_ON, 4_600_000, &predictor),
+            select_idle_state_where(
+                model.idle_states(),
+                2,
+                ALWAYS_ON,
+                4_600_000,
+                &predictor,
+                is_arm_psci_u32,
+            ),
             selection(&[4])
         );
 
         // At 4.600_001 ms (and 6 ms), both per-CPU (index 3) and cluster (index 4) are eligible.
         assert_eq!(
-            select_idle_state(model.idle_states(), 2, ALWAYS_ON, 4_600_001, &predictor),
+            select_idle_state_where(
+                model.idle_states(),
+                2,
+                ALWAYS_ON,
+                4_600_001,
+                &predictor,
+                is_arm_psci_u32,
+            ),
             selection(&[4, 3])
         );
         assert_eq!(
-            select_idle_state(model.idle_states(), 2, ALWAYS_ON, 6_000_000, &predictor),
+            select_idle_state_where(
+                model.idle_states(),
+                2,
+                ALWAYS_ON,
+                6_000_000,
+                &predictor,
+                is_arm_psci_u32,
+            ),
             selection(&[4, 3])
         );
 
-        // A model whose non-zero states fail `ArmPsci` or `u32` `control_argument` filters is not
-        // selectable.
+        // A model whose non-zero states fail the platform predicate is not selectable under it.
         let filtered_only = build_model(&configs[..3], 0x1c);
-        assert!(!has_selectable_idle_state(filtered_only.idle_states(), 2, ALWAYS_ON));
+        assert!(!has_selectable_idle_state_where(
+            filtered_only.idle_states(),
+            2,
+            ALWAYS_ON,
+            is_arm_psci_u32,
+        ));
 
-        // A predictor with `expected_sleep_ns == 0` forces baseline WFI even with a positive timer.
+        // A predictor with `expected_sleep_ns == 0` forces baseline shallow idle even with a
+        // positive timer.
         let mut zero_predictor = IdleWakeupPredictor::new();
         zero_predictor.record_wakeup(20_000_000, 0, 0);
         assert_eq!(zero_predictor.expected_sleep_ns(20_000_000), 0);
@@ -1257,7 +1346,7 @@ mod tests {
                 IdleAttemptOutcome::Entered {
                     candidate_pos: 0,
                     domain_last_cpu: false,
-                    denied_by_firmware: false,
+                    denied_by_platform: false,
                 },
                 &single_bit_selected,
                 10_000_000,
@@ -1736,8 +1825,9 @@ mod tests {
         assert!(sel.resolve(&states[..1]).is_none());
         assert!(sel.resolve(&states[..2]).is_none());
 
-        // Any non-`ArmPsci` candidate index also fails closed with `None`, whether alone or mixed
-        // with valid `ArmPsci` candidates.
+        // Arch-neutral resolution accepts non-PSCI control interfaces (with full 64-bit
+        // `control_argument` values) alongside `ArmPsci` candidates, leaving interface validation
+        // to the platform predicate.
         let non_psci_configs = [
             IdlePowerStateConfig::ARM_WFI,
             IdlePowerStateConfig {
@@ -1747,9 +1837,9 @@ mod tests {
                 min_residency_ns: 1_000_000,
                 scope_cpu_mask: 0,
                 flags: IdleStateFlags::empty(),
-                control_interface: ControlInterface::CpuDriver,
-                control_argument: 1,
-                diagnostic_name: "NON_PSCI",
+                control_interface: ControlInterface::RiscvSbi,
+                control_argument: u64::from(u32::MAX) + 9,
+                diagnostic_name: "RISCV_SBI",
             },
             IdlePowerStateConfig {
                 power_model: IdlePowerModel::PowerGated { residual_power_nw: 0 },
@@ -1764,24 +1854,21 @@ mod tests {
             },
         ];
         let non_psci_model = build_model(&non_psci_configs, 0x1c);
-        assert!(
-            IdleSelection::from_candidates(&[1])
-                .unwrap()
-                .resolve(non_psci_model.idle_states())
-                .is_none()
-        );
-        assert!(
-            IdleSelection::from_candidates(&[2, 1])
-                .unwrap()
-                .resolve(non_psci_model.idle_states())
-                .is_none()
-        );
-        let valid_single = IdleSelection::from_candidates(&[2])
+        let sbi_resolved = IdleSelection::from_candidates(&[1])
             .unwrap()
             .resolve(non_psci_model.idle_states())
-            .expect("all-ArmPsci selection resolves");
-        assert_eq!(valid_single.as_slice().len(), 1);
-        assert_eq!(valid_single.primary().state_index(), 2);
+            .expect("non-PSCI selection resolves");
+        assert_eq!(sbi_resolved.as_slice().len(), 1);
+        assert_eq!(sbi_resolved.primary().control(), ControlInterface::RiscvSbi);
+        assert_eq!(sbi_resolved.primary().control_argument(), u64::from(u32::MAX) + 9);
+
+        let mixed_resolved = IdleSelection::from_candidates(&[2, 1])
+            .unwrap()
+            .resolve(non_psci_model.idle_states())
+            .expect("mixed-interface selection resolves");
+        assert_eq!(mixed_resolved.as_slice().len(), 2);
+        assert_eq!(mixed_resolved.as_slice()[0].state_index(), 2);
+        assert_eq!(mixed_resolved.as_slice()[1].state_index(), 1);
     }
 
     #[test]
@@ -1803,7 +1890,7 @@ mod tests {
                 IdleAttemptOutcome::Entered {
                     candidate_pos: 0,
                     domain_last_cpu: false,
-                    denied_by_firmware: false,
+                    denied_by_platform: false,
                 },
                 &chain_c2,
                 IdleWakeupResolution {
@@ -1820,7 +1907,7 @@ mod tests {
                 IdleAttemptOutcome::Entered {
                     candidate_pos: 0,
                     domain_last_cpu: true,
-                    denied_by_firmware: false,
+                    denied_by_platform: false,
                 },
                 &chain_c4_c3_c2,
                 IdleWakeupResolution {
@@ -1837,7 +1924,7 @@ mod tests {
                 IdleAttemptOutcome::Entered {
                     candidate_pos: 1,
                     domain_last_cpu: true,
-                    denied_by_firmware: false,
+                    denied_by_platform: false,
                 },
                 &chain_c4_c3_c2,
                 IdleWakeupResolution {
@@ -1854,7 +1941,7 @@ mod tests {
                 IdleAttemptOutcome::Entered {
                     candidate_pos: 1,
                     domain_last_cpu: true,
-                    denied_by_firmware: true,
+                    denied_by_platform: true,
                 },
                 &chain_c4_c3_c2,
                 IdleWakeupResolution {
@@ -1871,7 +1958,7 @@ mod tests {
                 IdleAttemptOutcome::Entered {
                     candidate_pos: 2,
                     domain_last_cpu: false,
-                    denied_by_firmware: false,
+                    denied_by_platform: false,
                 },
                 &chain_c4_c3_c2,
                 IdleWakeupResolution {
@@ -1888,7 +1975,7 @@ mod tests {
                 IdleAttemptOutcome::Entered {
                     candidate_pos: 0,
                     domain_last_cpu: false,
-                    denied_by_firmware: false,
+                    denied_by_platform: false,
                 },
                 &chain_c4_c3_c2,
                 IdleWakeupResolution {
@@ -1905,7 +1992,7 @@ mod tests {
                 IdleAttemptOutcome::Entered {
                     candidate_pos: 0,
                     domain_last_cpu: false,
-                    denied_by_firmware: false,
+                    denied_by_platform: false,
                 },
                 &chain_c4_c3,
                 IdleWakeupResolution {
@@ -1922,7 +2009,7 @@ mod tests {
                 IdleAttemptOutcome::Entered {
                     candidate_pos: 1,
                     domain_last_cpu: false,
-                    denied_by_firmware: true,
+                    denied_by_platform: true,
                 },
                 &chain_c3_c2,
                 IdleWakeupResolution {
@@ -1939,7 +2026,7 @@ mod tests {
                 IdleAttemptOutcome::Entered {
                     candidate_pos: 3,
                     domain_last_cpu: false,
-                    denied_by_firmware: false,
+                    denied_by_platform: false,
                 },
                 &chain_c3,
                 IdleWakeupResolution {
@@ -1953,7 +2040,7 @@ mod tests {
             ),
             (
                 "shallow fallback without denial uses all_timers_ns",
-                IdleAttemptOutcome::ShallowFallback { denied_by_firmware: false },
+                IdleAttemptOutcome::ShallowFallback { denied_by_platform: false },
                 &chain_c3,
                 IdleWakeupResolution {
                     entered_state_index: None,
@@ -1966,7 +2053,7 @@ mod tests {
             ),
             (
                 "shallow fallback after firmware denial counts denial",
-                IdleAttemptOutcome::ShallowFallback { denied_by_firmware: true },
+                IdleAttemptOutcome::ShallowFallback { denied_by_platform: true },
                 &chain_c3,
                 IdleWakeupResolution {
                     entered_state_index: None,
@@ -2023,5 +2110,88 @@ mod tests {
         assert_eq!(compute_idle_energy_nj(0, 500_000_000), 0);
         assert_eq!(compute_idle_energy_nj(10_000_000, 0), 0);
         assert_eq!(compute_idle_energy_nj(10_000_000, -1_000), 0);
+    }
+
+    #[test]
+    fn predicate_filters_unsupported_idle_states() {
+        let predictor = IdleWakeupPredictor::new();
+        let configs = sample_cluster_idle_configs(0x0f);
+        let model = build_model(&configs, 0x0f);
+        let states = model.idle_states();
+
+        // Rejecting all states makes neither `has_selectable_idle_state_where` nor
+        // `select_idle_state_where` succeed, and the predicate visits every structurally eligible
+        // candidate (skipping index 0, `LOCAL_TIMER_STOPS` under `Unsupported`, and foreign scopes)
+        // even when `time_until_timer_ns` is below every state's `min_residency_ns`.
+        assert!(!has_selectable_idle_state_where(states, 1, ALWAYS_ON, |_| false));
+        let mut visited = [0u8; 4];
+        let mut visited_len = 0usize;
+        assert_eq!(
+            select_idle_state_where(states, 1, ALWAYS_ON, 100_000, &predictor, |s| {
+                visited[visited_len] = s.state_index();
+                visited_len += 1;
+                false
+            }),
+            None
+        );
+        assert_eq!(&visited[..visited_len], &[1, 2, 3]);
+
+        let mut unsupported_calls = 0usize;
+        assert_eq!(
+            select_idle_state_where(
+                states,
+                1,
+                TimerStopSupport::Unsupported,
+                100_000,
+                &predictor,
+                |_| {
+                    unsupported_calls += 1;
+                    true
+                }
+            ),
+            None
+        );
+        assert_eq!(unsupported_calls, 0);
+
+        let mut foreign_visited = [0u8; 4];
+        let mut foreign_len = 0usize;
+        assert_eq!(
+            select_idle_state_where(states, 5, ALWAYS_ON, 100_000, &predictor, |s| {
+                foreign_visited[foreign_len] = s.state_index();
+                foreign_len += 1;
+                false
+            }),
+            None
+        );
+        assert_eq!(&foreign_visited[..foreign_len], &[1, 3]);
+
+        // Disabling C2 (`0x4000_0003`) while keeping C3/C4 leaves `has_selectable_idle_state_where`
+        // true, drops C2 from the long-sleep chain `[C4, C3]`, and returns `None` when only C2
+        // would have met residency (`3 ms`).
+        let no_c2 = |s: &IdlePowerState| s.control_argument() != 0x4000_0003;
+        assert!(has_selectable_idle_state_where(states, 1, ALWAYS_ON, no_c2));
+        assert_eq!(
+            select_idle_state_where(states, 1, ALWAYS_ON, 3_000_000, &predictor, no_c2),
+            None
+        );
+        assert_eq!(
+            select_idle_state_where(states, 1, ALWAYS_ON, 20_000_000, &predictor, no_c2),
+            selection(&[3, 2])
+        );
+
+        // Disabling a middle domain tier (C3) or the deepest tier (C4) preserves strict
+        // deepest-to-shallowest scope ordering across the surviving states.
+        let no_c3 = |s: &IdlePowerState| s.state_index() != 2;
+        assert!(has_selectable_idle_state_where(states, 1, ALWAYS_ON, no_c3));
+        assert_eq!(
+            select_idle_state_where(states, 1, ALWAYS_ON, 20_000_000, &predictor, no_c3),
+            selection(&[3, 1])
+        );
+        let no_c4 = |s: &IdlePowerState| s.state_index() != 3;
+        assert!(has_selectable_idle_state_where(states, 1, ALWAYS_ON, no_c4));
+        assert_eq!(
+            select_idle_state_where(states, 1, ALWAYS_ON, 20_000_000, &predictor, no_c4),
+            selection(&[2, 1])
+        );
     }
 }
