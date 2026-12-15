@@ -116,8 +116,9 @@ bootfs_only = [
 ]
 
 # These tests need to run in the unified core-tests binary because
-# they either call standalone::Get*Resource() or they need to run in a job
-# tree without any exception handler.
+# they either call standalone::Get*Resource(), need the @next vDSO (which
+# standalone bootfs tests can't access; see next-vdso and pager-writeback),
+# or need to run in a job tree without any exception handler.
 unified_only = [
   "bad-syscall",
   "bti",
@@ -127,6 +128,7 @@ unified_only = [
   "default-exception-handler",  # needs job tree w/o exception handler.
   "hotplug",
   "interrupt",
+  "job-suspend",  # needs the @next vDSO.
   "ktrace",
   "next-vdso",
   "pager-writeback",

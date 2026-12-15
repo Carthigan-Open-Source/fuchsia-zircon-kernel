@@ -8,6 +8,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <zircon/availability.h>
 #include <zircon/compiler.h>
 #include <zircon/errors.h>
 #include <zircon/limits.h>
@@ -156,6 +157,11 @@ typedef uint32_t zx_signals_t;
 #define ZX_JOB_TERMINATED           __ZX_OBJECT_SIGNALED
 #define ZX_JOB_NO_JOBS              __ZX_OBJECT_SIGNAL_4
 #define ZX_JOB_NO_PROCESSES         __ZX_OBJECT_SIGNAL_5
+#if defined(__Fuchsia__) && FUCHSIA_API_LEVEL_AT_LEAST(HEAD)
+// Asserted by a job while it is suspended (see zx_job_suspend()) and
+// every thread in its subtree is quiescent.
+#define ZX_JOB_SUSPENDED            __ZX_OBJECT_SIGNAL_7
+#endif
 
 // Process
 #define ZX_PROCESS_TERMINATED       __ZX_OBJECT_SIGNALED

@@ -32,6 +32,10 @@ _ZX_SYSCALL_DECL(iommu_resume, zx_status_t, _ZX_SYSCALL_EXTERN_C, 2, (handle, op
 _ZX_SYSCALL_DECL(iommu_suspend, zx_status_t, _ZX_SYSCALL_EXTERN_C, 2, (handle, options),
                  (_ZX_SYSCALL_ANNO(use_handle("Fuchsia")) zx_handle_t handle, uint32_t options))
 
+_ZX_SYSCALL_DECL(job_suspend, zx_status_t, _ZX_SYSCALL_EXTERN_C, 2, (handle, token),
+                 (_ZX_SYSCALL_ANNO(use_handle("Fuchsia")) zx_handle_t handle,
+                  _ZX_SYSCALL_ANNO(acquire_handle("Fuchsia")) zx_handle_t* token))
+
 _ZX_SYSCALL_DECL(pager_query_dirty_ranges, zx_status_t, _ZX_SYSCALL_EXTERN_C, 8,
                  (pager, pager_vmo, offset, length, buffer, buffer_size, actual, avail),
                  (_ZX_SYSCALL_ANNO(use_handle("Fuchsia")) zx_handle_t pager,

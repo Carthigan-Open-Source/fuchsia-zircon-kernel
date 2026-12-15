@@ -188,7 +188,7 @@
   "include/zircon/syscalls/clock.h": "410a1a1ac8e6695b0e51c6819cb8a859",
   "include/zircon/syscalls/debug.h": "f0929efe0fafdad03359f958d24f9602",
   "include/zircon/syscalls/exception.h": "dfbd7bb7971fad63370b28a95b4d7718",
-  "include/zircon/syscalls/gen/cdecls-next.inc": "e46c8ef15faa27360f4ece36a2c4c6a4",
+  "include/zircon/syscalls/gen/cdecls-next.inc": "687fa558986387f763ee9b078ac16b07",
   "include/zircon/syscalls/gen/cdecls.inc": "9f927c6aa5c5aa45640753afb4be8658",
   "include/zircon/syscalls/gen/testonly-cdecls.inc": "e61e89c078db5a55951d977e61147135",
   "include/zircon/syscalls/hypervisor.h": "adf1df65f07e47c726ac26c40589a6b2",
@@ -210,6 +210,6 @@
   "include/zircon/threads.h": "26a2f00da708f0b0f89beff821b95756",
   "include/zircon/time.h": "2ffa7f90ca31c1f00f23b1310065de9a",
   "include/zircon/tls.h": "a58546d629e67c2a21cb10f628afe1c2",
-  "include/zircon/types.h": "7028b1da55f4e6a541655b4d71fda96c",
+  "include/zircon/types.h": "a26af3295d5c66eb1ac1f403182b5346",
   "include/zircon/utc.h": "8f1894e14badd899c32b1c71a760c0c2"
 }

@@ -194,3 +194,8 @@ pub fn sys_job_set_critical(
     process.set_critical_to_job(job, retcode_nonzero)?;
     Ok(())
 }
+
+#[syscall]
+pub fn sys_job_suspend(_handle: HandleValue, _token: &mut HandleValue) -> Result<(), Status> {
+    Err(Status::NOT_SUPPORTED)
+}

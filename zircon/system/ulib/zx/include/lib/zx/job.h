@@ -6,8 +6,12 @@
 #define LIB_ZX_JOB_H_
 
 #include <lib/zx/process.h>
+#include <lib/zx/suspend_token.h>
 #include <lib/zx/task.h>
 #include <zircon/availability.h>
+#if defined(__Fuchsia__) && FUCHSIA_API_LEVEL_AT_LEAST(HEAD)
+#include <zircon/syscalls-next.h>
+#endif
 
 namespace zx {
 
@@ -55,6 +59,14 @@ class job final : public task<job> {
       ZX_AVAILABLE_SINCE(7) {
     return zx_job_set_critical(get(), options, process.get());
   }
+
+#if defined(__Fuchsia__) && FUCHSIA_API_LEVEL_AT_LEAST(HEAD)
+  zx_status_t suspend_job(suspend_token* result) const ZX_AVAILABLE_SINCE(HEAD) {
+    // Assume |result| must refer to a different container than |this|, due
+    // to strict aliasing.
+    return zx_job_suspend(get(), result->reset_and_get_address());
+  }
+#endif
 
   // Ideally this would be called zx::job::default(), but default is a
   // C++ keyword and cannot be used as a function name.
