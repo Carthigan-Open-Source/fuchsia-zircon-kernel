@@ -9,6 +9,7 @@
 use core::ffi::{c_int, c_void};
 use core::ptr;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use kalloc::Box;
 
 use kprint::{kformat, kprintln};
 use pin_init::stack_pin_init;
@@ -168,8 +169,7 @@ fn timer_diag_coalescing(
     kprintln!("testing coalescing mode {}", slack.mode() as u32);
 
     let timer_count = AtomicUsize::new(0);
-    let Ok(timers) =
-        fbl::Array::try_new_pin_init(deadline.len(), || Timer::init(ZX_CLOCK_MONOTONIC))
+    let Ok(timers) = Box::try_pin_init_slice(deadline.len(), || Timer::init(ZX_CLOCK_MONOTONIC))
     else {
         kprintln!("\n!! failed to allocate {} timers", deadline.len());
         return;
@@ -184,7 +184,7 @@ fn timer_diag_coalescing(
     kprintln!("       orig         new       adjustment");
     for ix in 0..timers.len() {
         let dl = Deadline::new(deadline[ix].into(), slack);
-        // SAFETY: `timers` is `Pin<fbl::Array<Timer>>`, so its elements are structurally pinned
+        // SAFETY: `timers` is `Pin<Box<[Timer]>>`, so its elements are structurally pinned
         // in place for the lifetime of the array, and the closure receives `&[Timer]` by shared
         // reference (via `Pin::as_ref`) without moving out of `timers`.
         let timer = unsafe { timers.as_ref().map_unchecked(|timers| &timers[ix]) };
@@ -545,7 +545,7 @@ pub(super) unsafe extern "C" fn timer_stress(
 
     // Heap-allocate the 256-slot thread array to avoid placing a 2 KiB array on the 8 KiB kernel
     // stack, returning `Status::NO_MEMORY` on allocation failure.
-    let Ok(mut threads) = fbl::Array::<Option<ThreadPtr>>::try_new(256) else {
+    let Ok(mut threads) = Box::<[Option<ThreadPtr>]>::try_new_default_slice(256) else {
         kprintln!("failed to allocate thread array");
         return Status::NO_MEMORY.into_raw();
     };

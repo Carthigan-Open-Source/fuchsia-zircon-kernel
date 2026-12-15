@@ -34,7 +34,7 @@ use {
     crate::kernel::scheduler::Scheduler,
     crate::kernel::types::{INVALID_CPU, cpu_mask_t, cpu_num_to_mask, remove_cpu_from_mask},
     debug::dprintf,
-    fbl::Array,
+    kalloc::Box,
     kprint::kprintln,
     zx_types::{ZX_CPU_PERF_LIMIT_TYPE_RATE, zx_cpu_perf_limit_t},
 };
@@ -1635,8 +1635,8 @@ pub fn set_rate_limits(cpu_mask_in: u64, min_rate: u64, max_rate: u64) -> Result
         return Ok(());
     }
 
-    let mut limits =
-        Array::<zx_cpu_perf_limit_t>::try_new(cpu_count).map_err(|_| Status::NO_MEMORY)?;
+    let mut limits = Box::<[zx_cpu_perf_limit_t]>::try_new_zeroed_slice(cpu_count)
+        .map_err(|_| Status::NO_MEMORY)?;
 
     for i in 0..cpu_count {
         let cpu = remove_cpu_from_mask(&mut cpu_mask);

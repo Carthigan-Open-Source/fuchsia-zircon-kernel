@@ -31,11 +31,9 @@ use core::convert::Infallible;
 use core::mem::MaybeUninit;
 use core::pin::Pin;
 use core::{hint, ptr, slice};
-use fbl::{
-    Array, Canary, NameArray, Recyclable, RefPtr, Vector, pin_make_ref_counted, ref_counted,
-};
+use fbl::{Canary, NameArray, Recyclable, RefPtr, Vector, pin_make_ref_counted, ref_counted};
 use iob::{BlobIdAllocator, Header, ZeroFill};
-use kalloc::AllocError;
+use kalloc::{AllocError, Box};
 use ksync::{KMutex, LockToken, PhantomMutex, guarded};
 use object_constants_rs::{
     kIoBufferDispatcherStateAlign, kIoBufferDispatcherStateOffset, kIoBufferDispatcherStateSize,
@@ -409,11 +407,11 @@ impl IobRegionVariant {
 #[derive(Recyclable)]
 #[repr(C)]
 struct SharedIobState {
-    regions: Array<IobRegionVariant>,
+    regions: Box<[IobRegionVariant]>,
 }
 
 impl SharedIobState {
-    fn create(regions: Array<IobRegionVariant>) -> Result<RefPtr<Self>, AllocError> {
+    fn create(regions: Box<[IobRegionVariant]>) -> Result<RefPtr<Self>, AllocError> {
         pin_make_ref_counted!(Self { regions })
     }
 
@@ -649,7 +647,7 @@ impl IoBufferDispatcher {
 
     fn create_regions(
         region_configs: &[zx_iob_region_t],
-    ) -> Result<Array<IobRegionVariant>, Status> {
+    ) -> Result<Box<[IobRegionVariant]>, Status> {
         Self::create_regions_with(region_configs.len(), |i| Self::create_region(&region_configs[i]))
     }
 
@@ -658,15 +656,15 @@ impl IoBufferDispatcher {
     fn create_regions_with(
         count: usize,
         mut create_region: impl FnMut(usize) -> Result<IobRegionVariant, Status>,
-    ) -> Result<Array<IobRegionVariant>, Status> {
-        // Reserve the exact capacity, so the conversion to `Array` below doesn't need to
+    ) -> Result<Box<[IobRegionVariant]>, Status> {
+        // Reserve the exact capacity, so the conversion to a boxed slice below doesn't need to
         // reallocate the buffer.
         let mut regions = Vector::new();
         regions.reserve(count).map_err(|_| Status::NO_MEMORY)?;
         for i in 0..count {
             regions.push_back(create_region(i)?).map_err(|_| Status::NO_MEMORY)?;
         }
-        regions.try_into_array().map_err(|_| Status::NO_MEMORY)
+        regions.try_into_boxed_slice().map_err(|_| Status::NO_MEMORY)
     }
 
     fn create_region(config: &zx_iob_region_t) -> Result<IobRegionVariant, Status> {

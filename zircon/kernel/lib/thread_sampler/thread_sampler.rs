@@ -17,8 +17,9 @@ use core::pin::Pin;
 use core::ptr::{without_provenance, without_provenance_mut};
 use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 
-use fbl::{Array, Vector};
+use fbl::Vector;
 use fxt_layout::{ProfilerRecordType, RecordHeader, RecordType};
+use kalloc::Box;
 use kprint::kprint;
 use ksync::LockToken;
 use lazy_init::{LazyInit, NoCheck};
@@ -276,14 +277,14 @@ pub struct ThreadSampler {
     /// Serializes consumer `SpscBuffer::read` calls in `read_user` across concurrent callers.
     reading: AtomicBool,
 
-    // Safety invariant: Mutating the `Option<Array<Buffer>>` (setting `Some` in `set_up` or
+    // Safety invariant: Mutating the `Option<Box<[Buffer]>>` (setting `Some` in `set_up` or
     // resetting to `None` in `destroy`) requires holding `ThreadSamplerLock` while `state` is
     // `Unallocated` and `BufferRefCount == 0`. Shared references `&[Buffer]` are only created
     // while `BufferRefCount > 0` in states `{Configured, Running, Stopping}`, or while
     // `ThreadSamplerLock` is held and no concurrent mutation is occurring. Each per-CPU `Buffer`
     // uses internal atomic SPSC pointers and `UnsafeCell<DroppedRecordStats>` guarded by
     // `&InterruptDisableGuard` on the owning CPU.
-    per_cpu_buffers: UnsafeCell<Option<Array<Buffer>>>,
+    per_cpu_buffers: UnsafeCell<Option<Box<[Buffer]>>>,
 }
 
 // SAFETY: Concurrent access to `ThreadSampler` is synchronized by `ThreadSamplerLock` and the
@@ -488,7 +489,7 @@ impl ThreadSampler {
 
     /// Allocates and configures per-CPU buffers for a new sampling session.
     pub fn set_up(&self, config: &zx_sampler_config_t) -> Result<(), Status> {
-        let mut per_cpu_buffers: Option<Array<Buffer>> = None;
+        let mut per_cpu_buffers: Option<Box<[Buffer]>> = None;
         ksync::lock!(let mut guard = ThreadSamplerLock::lock());
         if self.state() != SamplingState::Unallocated {
             return Err(Status::ALREADY_EXISTS);
@@ -503,7 +504,7 @@ impl ThreadSampler {
         if is_empty {
             // Perform the allocations for the state without the lock held as this may potentially
             // block waiting for memory.
-            let alloc_res: Result<Array<Buffer>, Status> = guard.as_mut().call_unlocked(|| {
+            let alloc_res: Result<Box<[Buffer]>, Status> = guard.as_mut().call_unlocked(|| {
                 let mut buffers = Vector::new();
                 buffers.reserve(num_cpus).map_err(|_| Status::NO_MEMORY)?;
 
@@ -517,7 +518,7 @@ impl ThreadSampler {
                     let buf = Buffer::new(buffer_size, i as u64)?;
                     buffers.push_back(buf).map_err(|_| Status::NO_MEMORY)?;
                 }
-                buffers.try_into_array().map_err(|_| Status::NO_MEMORY)
+                buffers.try_into_boxed_slice().map_err(|_| Status::NO_MEMORY)
             });
             per_cpu_buffers = Some(alloc_res?);
 

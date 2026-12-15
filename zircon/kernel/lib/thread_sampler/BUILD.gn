@@ -11,6 +11,7 @@ kernel_rust_mod("thread_sampler-rs") {
   deps = [
     "//sdk/rust/zx-status",
     "//sdk/rust/zx-types",
+    "//src/lib/kalloc",
     "//src/lib/kprint",
     "//src/lib/ksync",
     "//third_party/rust_crates:zerocopy",

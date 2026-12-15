@@ -21,6 +21,7 @@ use core::ffi::c_void;
 use core::pin::Pin;
 use core::ptr::NonNull;
 use fbl::{DoublyLinkedList, DoublyLinkedListContainable, DoublyLinkedListNode, UniquePtr};
+use kalloc::Box;
 use pin_init::{PinInit, pin_data, pin_init};
 use zx_status::Status;
 
@@ -330,7 +331,7 @@ pub struct StallObserver {
     event_receiver: NonNull<dyn EventReceiver>,
 
     /// Circular queue of samples.
-    samples: fbl::Array<DurationMono>,
+    samples: Box<[DurationMono]>,
     samples_pos: usize,
     /// Cached sum of all `samples` in the queue.
     samples_sum: DurationMono,
@@ -356,7 +357,8 @@ impl StallObserver {
 
         let samples_size = (window.into_nanos() + STALL_SAMPLE_INTERVAL.into_nanos() - 1)
             / STALL_SAMPLE_INTERVAL.into_nanos();
-        let samples = fbl::Array::try_new(samples_size as usize).map_err(|_| Status::NO_MEMORY)?;
+        let samples =
+            Box::try_new_default_slice(samples_size as usize).map_err(|_| Status::NO_MEMORY)?;
 
         UniquePtr::try_new(Self {
             node: DoublyLinkedListNode::new(),

@@ -111,8 +111,7 @@ graph TD
   `KCell`, `LockToken`, `#[guarded]`).
 * **`fbl`**: Intrusive containers (`DoublyLinkedList`, `SinglyLinkedList`,
   `WavlTree`), reference counting (`#[ref_counted]`, `RefPtr`), and FFI
-  recycling (`Recyclable`). Non-intrusive containers (`Array`, `InlineArray`,
-  `Vector`).
+  recycling (`Recyclable`). Non-intrusive containers (`InlineArray`, `Vector`).
 * **`debug`**: Module-level conditional debug tracing (`LOCAL_TRACE`,
   `ltracef!`, `ltrace_entry!`) and `dprintf!`.
 * **`zx-status`**: Canonical `zx_status::Status` error types for `Result<T,

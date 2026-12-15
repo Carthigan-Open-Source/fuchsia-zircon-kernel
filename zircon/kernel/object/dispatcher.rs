@@ -533,14 +533,16 @@ macro_rules! impl_peered_dispatcher_state_init {
             ///
             /// # Safety
             ///
-            /// `ptr` must point to uninitialized memory of at least `size_of::<$state>()` bytes.
+            /// `ptr` must point to uninitialized memory of at least `size_of::<$state>()` bytes,
+            /// and the other arguments must satisfy the requirements of `$state::init`.
             #[unsafe(no_mangle)]
             pub unsafe extern "C" fn [<rust_ $type:snake _state_init>](
                 ptr: *mut $state,
                 holder: fbl::RefPtr<$crate::object::dispatcher::PeerHolder<$type>>,
                 $( $arg : $arg_ty ),*
             ) {
-                // SAFETY: `ptr` points to uninitialized memory allocated for `$state`.
+                // SAFETY: `ptr` points to uninitialized memory allocated for `$state`, and the
+                // other arguments satisfy the requirements of `$state::init`.
                 unsafe {
                     let _ = pin_init::PinInit::__pinned_init(
                         $state::init(holder, $( $arg ),*),
@@ -562,14 +564,16 @@ macro_rules! impl_dispatcher_state_init {
             /// # Safety
             ///
             /// `ptr` must point to uninitialized memory of at least `size_of::<$state>()` bytes,
-            /// and `dispatcher` must point to the enclosing `$type`.
+            /// `dispatcher` must point to the enclosing `$type`, and the other arguments must
+            /// satisfy the requirements of `$state::init`.
             #[unsafe(no_mangle)]
             pub unsafe extern "C" fn [<rust_ $type:snake _state_init>](
                 ptr: *mut $state,
                 dispatcher: *const $type,
                 $( $arg : $arg_ty ),*
             ) {
-                // SAFETY: `ptr` points to uninitialized memory allocated for `$state`.
+                // SAFETY: `ptr` points to uninitialized memory allocated for `$state`, and the
+                // other arguments satisfy the requirements of `$state::init`.
                 unsafe {
                     let _ = pin_init::PinInit::__pinned_init(
                         $state::init(dispatcher, $( $arg ),*),

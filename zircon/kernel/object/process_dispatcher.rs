@@ -47,9 +47,10 @@ use core::ptr::NonNull;
 use core::sync::atomic::{AtomicBool, Ordering};
 use debug::{ltrace_entry_obj, ltracef, ltracef_level};
 use fbl::{
-    Array, Canary, DoublyLinkedList, DoublyLinkedListNode, HasRefCountUpgradeable, NameArray,
-    RefPtr, SinglyLinkedListNode,
+    Canary, DoublyLinkedList, DoublyLinkedListNode, HasRefCountUpgradeable, NameArray, RefPtr,
+    SinglyLinkedListNode,
 };
+use kalloc::Box;
 use ksync::{KMutex, KOnceCell, guarded};
 use object_constants_rs as object_constants;
 use pin_init::{PinInit, pin_data, pin_init, pinned_drop};
@@ -1630,10 +1631,11 @@ impl ProcessDispatcher {
     }
 
     /// Returns the KOIDs of all threads in this process.
-    pub fn get_threads(&self) -> Result<Array<zx_koid_t>, Status> {
+    pub fn get_threads(&self) -> Result<Box<[zx_koid_t]>, Status> {
         ksync::lock!(let guard = self.state().lock_lock());
         let n = guard.thread_list().iter().count();
-        let mut threads = Array::<zx_koid_t>::try_new(n).map_err(|_| Status::NO_MEMORY)?;
+        let mut threads =
+            Box::<[zx_koid_t]>::try_new_zeroed_slice(n).map_err(|_| Status::NO_MEMORY)?;
         let mut i = 0;
         for thread in guard.thread_list().iter() {
             threads[i] = thread.get_koid();

@@ -17,8 +17,8 @@
 use core::ptr::NonNull;
 use core::sync::atomic::Ordering;
 
-use fbl::{Array, Recyclable, UniquePtr};
-use kalloc::AllocError;
+use fbl::{Recyclable, UniquePtr};
+use kalloc::{AllocError, Box};
 use zx_status::Status;
 
 use super::stream_table::StreamTable;
@@ -32,7 +32,7 @@ use crate::arm_smmu::common::env::SmmuEnv;
 pub struct StreamGroup {
     stream_ids: StreamIdSet,
     // One entry pointer per StreamID of `stream_ids`, in iteration order.
-    entries: Array<Option<NonNull<CfgStruct>>>,
+    entries: Box<[Option<NonNull<CfgStruct>>]>,
     // What every entry currently holds in doubleword 0.
     current: SteDw0,
     // How many StreamID bits the table the hardware is given covers. An entry beyond them is
@@ -73,8 +73,9 @@ impl StreamGroup {
         table: &StreamTable,
         stream_ids: StreamIdSet,
     ) -> Result<UniquePtr<Self>, Status> {
-        let mut entries = Array::<Option<NonNull<CfgStruct>>>::try_new(stream_ids.num_streams())
-            .map_err(|_| Status::NO_MEMORY)?;
+        let mut entries =
+            Box::<[Option<NonNull<CfgStruct>>]>::try_new_default_slice(stream_ids.num_streams())
+                .map_err(|_| Status::NO_MEMORY)?;
         for (slot, sid) in entries.iter_mut().zip(stream_ids.iter()) {
             let ste = table.ste(sid).ok_or(Status::BAD_STATE)?;
             // An unclaimed entry is always at rest.

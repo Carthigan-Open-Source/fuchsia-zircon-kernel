@@ -7,6 +7,7 @@
 use crate::object::{HandleValue, IommuDispatcher, ProcessDispatcher, validate_system_resource};
 use crate::user_copy::UserInPtr;
 use debug::ltracef;
+use kalloc::Box;
 use syscalls_macro::syscall;
 use zx_status::Status;
 use zx_types::{ZX_IOMMU_MAX_DESC_LEN, ZX_RIGHT_WRITE, ZX_RSRC_SYSTEM_IOMMU_BASE};
@@ -37,7 +38,7 @@ pub fn sys_iommu_create(
     // Copy the descriptor into the kernel and try to create the dispatcher
     // using it.
     let mut uninit_buf =
-        fbl::Array::<u8>::try_new_uninit_slice(desc_size).map_err(|_| Status::NO_MEMORY)?;
+        Box::<[u8]>::try_new_uninit_slice(desc_size).map_err(|_| Status::NO_MEMORY)?;
     let _ = desc.copy_slice_from_user(&mut uninit_buf[..])?;
     // SAFETY: `uninit_buf` was successfully initialized with bytes from user space.
     let init_buf = unsafe { uninit_buf.assume_init() };

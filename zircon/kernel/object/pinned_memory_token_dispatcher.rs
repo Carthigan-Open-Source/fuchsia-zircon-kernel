@@ -222,6 +222,7 @@ mod tests {
     use crate::object::{IOMMU_FLAG_PERM_READ, IommuDispatcher};
     use crate::vm::pmm;
     use crate::vm::vm_object_paged::VmObjectPaged;
+    use kalloc::Box;
     use unittest::{expect_eq, expect_err, expect_false, expect_true, unwrap_ok};
     use zx_status::Status;
     use zx_types::{ZX_IOMMU_TYPE_STUB, zx_iommu_desc_stub_t};
@@ -229,9 +230,8 @@ mod tests {
     /// Tests PMT cleanup responsibility before and after `clear_kernel_cleanup_needed`.
     #[test]
     fn test_pmt_handoff_cleanup_responsibility() {
-        let desc =
-            fbl::Array::<u8>::try_new_zeroed_slice(core::mem::size_of::<zx_iommu_desc_stub_t>())
-                .expect("failed to allocate stub iommu desc");
+        let desc = Box::<[u8]>::try_new_zeroed_slice(core::mem::size_of::<zx_iommu_desc_stub_t>())
+            .expect("failed to allocate stub iommu desc");
         let (iommu_handle, _iommu_rights) =
             IommuDispatcher::create(ZX_IOMMU_TYPE_STUB, desc).expect("failed to create stub iommu");
 
@@ -294,9 +294,8 @@ mod tests {
     /// Tests that late BTI `release_quarantine` after `on_zero_handles` is a no-op (b/575647999).
     #[test]
     fn test_bti_release_quarantine_after_zero_handles() {
-        let desc =
-            fbl::Array::<u8>::try_new_zeroed_slice(core::mem::size_of::<zx_iommu_desc_stub_t>())
-                .expect("failed to allocate stub iommu desc");
+        let desc = Box::<[u8]>::try_new_zeroed_slice(core::mem::size_of::<zx_iommu_desc_stub_t>())
+            .expect("failed to allocate stub iommu desc");
         let (iommu_handle, _iommu_rights) =
             IommuDispatcher::create(ZX_IOMMU_TYPE_STUB, desc).expect("failed to create stub iommu");
 
@@ -382,9 +381,8 @@ mod tests {
     /// Tests that `StubPmt::query_address` enforces pinned sub-range bounds and error precedence.
     #[test]
     fn test_stub_pmt_query_address_bounds() {
-        let desc =
-            fbl::Array::<u8>::try_new_zeroed_slice(core::mem::size_of::<zx_iommu_desc_stub_t>())
-                .expect("failed to allocate stub iommu desc");
+        let desc = Box::<[u8]>::try_new_zeroed_slice(core::mem::size_of::<zx_iommu_desc_stub_t>())
+            .expect("failed to allocate stub iommu desc");
         let (iommu_handle, _iommu_rights) =
             IommuDispatcher::create(ZX_IOMMU_TYPE_STUB, desc).expect("failed to create stub iommu");
 

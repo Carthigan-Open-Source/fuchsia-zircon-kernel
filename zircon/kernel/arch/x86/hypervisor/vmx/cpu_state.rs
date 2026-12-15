@@ -12,6 +12,7 @@ use core::pin::Pin;
 use core::ptr;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use debug::dprintf;
+use kalloc::Box;
 use ksync::{KCell, KMutex};
 use lazy_init::{LazyInit, NoCheck};
 use pin_init::pin_init;
@@ -201,31 +202,23 @@ impl Deref for VmxPage {
 }
 
 /// The VMXON regions of the CPUs, indexed by CPU number.
-struct VmxonPages(fbl::Array<VmxPage>);
-
-// SAFETY: `VmxonPages` uniquely owns its `VmxPage`s, which are `Send`, and the kernel allocator
-// backing `fbl::Array` may free memory on any thread. (`kalloc::Box`, which backs `fbl::Array`,
-// does not implement `Send`.)
-unsafe impl Send for VmxonPages {}
-// SAFETY: `&VmxonPages` only gives shared access to its `VmxPage`s, which are `Sync`, as
-// `fbl::Array` has no interior mutability.
-unsafe impl Sync for VmxonPages {}
+struct VmxonPages(Box<[VmxPage]>);
 
 const _: () = {
     const fn assert_send_sync<T: Send + Sync>() {}
-    assert_send_sync::<VmxPage>();
+    assert_send_sync::<VmxonPages>();
 };
 
 impl Deref for VmxonPages {
-    type Target = fbl::Array<VmxPage>;
+    type Target = Box<[VmxPage]>;
 
-    fn deref(&self) -> &fbl::Array<VmxPage> {
+    fn deref(&self) -> &Box<[VmxPage]> {
         &self.0
     }
 }
 
 impl DerefMut for VmxonPages {
-    fn deref_mut(&mut self) -> &mut fbl::Array<VmxPage> {
+    fn deref_mut(&mut self) -> &mut Box<[VmxPage]> {
         &mut self.0
     }
 }
@@ -269,7 +262,7 @@ fn init_vmx_cpu_state(_level: init::LkInitLevel) {
     unsafe {
         let Ok(()) = Pin::static_ref(&GUEST_STATE).init_pin(pin_init!(GuestState {
             lock <- KMutex::init(),
-            vmxon_pages: KCell::new(VmxonPages(fbl::Array::new())),
+            vmxon_pages: KCell::new(VmxonPages(Box::empty_slice())),
         }));
     }
 }
@@ -531,7 +524,8 @@ pub(super) unsafe fn alloc_vmx_state() -> Result<(), Status> {
         }
 
         let num_cpus = max_num_cpus() as usize;
-        let pages = fbl::Array::<VmxPage>::try_new(num_cpus).map_err(|_| Status::NO_MEMORY)?;
+        let pages =
+            Box::<[VmxPage]>::try_new_default_slice(num_cpus).map_err(|_| Status::NO_MEMORY)?;
         let mut pages = VmxonPages(pages);
         // SAFETY: The CPU supports VMX, as checked above.
         let vmx_info = unsafe { VmxInfo::new() };
@@ -590,7 +584,7 @@ pub(super) unsafe fn free_vmx_state() {
         // SAFETY: `MpIpiTarget::All` does not require interrupts to be disabled.
         unsafe { sync_exec(MpIpiTarget::All, 0, task) };
         NO_ONGOING_INVEPT_OR_VMXOFF.signal();
-        *guard.as_mut().vmxon_pages_mut() = VmxonPages(fbl::Array::new());
+        *guard.as_mut().vmxon_pages_mut() = VmxonPages(Box::empty_slice());
     }
 }
 

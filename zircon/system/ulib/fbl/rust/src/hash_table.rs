@@ -4,7 +4,6 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-use crate::array::Array;
 use crate::doubly_linked_list::{self, DoublyLinkedList, DoublyLinkedListContainable};
 use crate::ptr_traits::{ManagedPtr, PtrTraits};
 use crate::singly_linked_list::{self, SinglyLinkedList, SinglyLinkedListContainable};
@@ -13,7 +12,7 @@ use core::borrow::Borrow;
 use core::marker::PhantomData;
 use core::pin::Pin;
 use core::ptr::NonNull;
-use kalloc::AllocError;
+use kalloc::{AllocError, Box};
 
 /// Trait that types must implement to expose the key used to store them in a `HashTable`.
 ///
@@ -123,7 +122,7 @@ pub trait HashTableBucket<P: PtrTraits>: sealed::Sealed + Sized {
         P: 'a;
 
     /// Allocates the storage for `count` empty buckets.
-    fn try_new_buckets(count: usize) -> Result<Pin<Array<Self>>, AllocError>;
+    fn try_new_buckets(count: usize) -> Result<Pin<Box<[Self]>>, AllocError>;
 
     /// Returns true if the bucket is empty.
     fn is_empty(&self) -> bool;
@@ -201,8 +200,8 @@ where
         P: 'a;
 
     #[inline]
-    fn try_new_buckets(count: usize) -> Result<Pin<Array<Self>>, AllocError> {
-        Ok(Array::<Self>::try_new(count)?.into_pin())
+    fn try_new_buckets(count: usize) -> Result<Pin<Box<[Self]>>, AllocError> {
+        Ok(Box::into_pin(Box::<[Self]>::try_new_default_slice(count)?))
     }
 
     #[inline]
@@ -284,8 +283,8 @@ where
         P: 'a;
 
     #[inline]
-    fn try_new_buckets(count: usize) -> Result<Pin<Array<Self>>, AllocError> {
-        Array::try_new_pin_init(count, Self::new)
+    fn try_new_buckets(count: usize) -> Result<Pin<Box<[Self]>>, AllocError> {
+        Box::try_pin_init_slice(count, Self::new)
     }
 
     #[inline]
@@ -493,11 +492,11 @@ where
     /// The bucket storage.
     ///
     /// The buckets are pinned: they live in a heap allocation which is never resized, and they
-    /// are only ever accessed in place (see `buckets_mut`). The storage is only ever replaced
+    /// are only ever accessed in place (see `bucket_mut`). The storage is only ever replaced
     /// wholesale while it holds no buckets.
     ///
-    /// An empty array means that the hash table has not been initialized yet.
-    buckets: Pin<Array<B>>,
+    /// An empty slice means that the hash table has not been initialized yet.
+    buckets: Pin<Box<[B]>>,
 
     _phantom: PhantomData<(K, P, H)>,
 }
@@ -517,7 +516,7 @@ where
     /// `HashTableOption::DelayedInit`.
     #[inline]
     pub const fn new() -> Self {
-        Self { count: 0, buckets: Array::new().into_pin(), _phantom: PhantomData }
+        Self { count: 0, buckets: Box::into_pin(Box::empty_slice()), _phantom: PhantomData }
     }
 
     /// Creates a new, empty hash table with `bucket_count` buckets.

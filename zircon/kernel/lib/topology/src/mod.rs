@@ -12,6 +12,7 @@
 use crate::kernel::types::cpu_num_t;
 use core::ptr::NonNull;
 use debug::{dprintf, ltracef};
+use kalloc::Box;
 use zerocopy::TryFromBytes;
 use zx_status::Status;
 
@@ -137,14 +138,39 @@ pub struct Graph {
     processors_by_logical_id: fbl::Vector<Option<NonNull<Node>>>,
     /// Backing storage for all nodes in the graph. Declared last so the pointer vectors above
     /// are dropped before the nodes they reference. Internal `NonNull<Node>` pointers into
-    /// `nodes` remain valid across moves of `Graph` because `fbl::Array` (backed by
-    /// `kalloc::Box`) stores a raw `NonNull<[Node]>` rather than a `Unique`/`noalias` pointer.
-    nodes: fbl::Array<Node>,
+    /// `nodes` remain valid across moves of `Graph` because `NodeStorage` stores a raw
+    /// `NonNull<[Node]>`; an `alloc::boxed::Box` there would be `Unique`/`noalias`.
+    nodes: NodeStorage,
+}
+
+/// Owns the nodes of a [`Graph`] through a raw pointer, so moving the graph never retags the
+/// allocation (as moving an `alloc::boxed::Box`, which is `Unique`, would), and the
+/// `NonNull<Node>` pointers into it stay valid.
+struct NodeStorage(
+    // Safety invariant: Uniquely owns an initialized `Box<[Node]>` from `Box::into_non_null`,
+    // never freed elsewhere, with no live references when dropped.
+    NonNull<[Node]>,
+);
+
+impl NodeStorage {
+    fn as_ptr(&self) -> *mut [Node] {
+        self.0.as_ptr()
+    }
+}
+
+impl Drop for NodeStorage {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` satisfies `NodeStorage`'s safety invariant (`Box::into_non_null` on
+        // a `Box<[Node]>` from the default allocator), `NodeStorage` is its sole holder, and
+        // `drop` runs once, so the allocation is still live and is freed exactly once. All nodes
+        // stay initialized, and no internal `NonNull<Node>` pointer is live when dropping.
+        drop(unsafe { Box::from_non_null(self.0) });
+    }
 }
 
 // SAFETY: `Graph` owns `nodes` and its pointer vectors exclusively, with all internal
 // `NonNull<Node>` pointers referring only into `nodes` (whose heap address is stable across moves
-// of `Graph`). `zbi::TopologyEntity` is `Send` (verified below), and `fbl::Array`/`fbl::Vector`
+// of `Graph`). `zbi::TopologyEntity` is `Send` (verified below), and `NodeStorage`/`fbl::Vector`
 // use `kalloc::DefaultAllocator`, which is thread-safe for cross-thread deallocation. Once
 // constructed, a `Graph` is read-only unless accessed exclusively via `&mut Graph`.
 unsafe impl Send for Graph {}
@@ -247,15 +273,17 @@ impl Graph {
             return Err(Status::INVALID_ARGS);
         }
 
-        let nodes = fbl::Array::<Node>::try_new(count).map_err(|_| Status::NO_MEMORY)?;
-        let (nodes_ptr, nodes_len) = nodes.into_raw_parts();
-        let nodes_nn =
-            NonNull::new(nodes_ptr).expect("fbl::Array::into_raw_parts returns a non-null pointer");
+        let nodes = Box::<[Node]>::try_new_default_slice(count).map_err(|_| Status::NO_MEMORY)?;
+        let nodes_raw = Box::into_non_null(nodes);
+        let nodes_nn = nodes_raw.cast::<Node>();
         let mut nodes_cleanup = zr::defer(|| {
-            // SAFETY: On an early error return, `nodes_ptr` and `nodes_len` are still uniquely
-            // owned by this function and were produced by `fbl::Array::into_raw_parts`, so
-            // reconstructing the array frees its elements and backing storage without leaking.
-            let _ = unsafe { fbl::Array::from_raw_parts(nodes_ptr, nodes_len) };
+            // SAFETY: On an early error return or an unwind (such as the parent-index assert),
+            // `nodes_raw` is still uniquely owned by this function and was produced by
+            // `Box::into_non_null` on a `Box<[Node]>` (default allocator), and nothing else has
+            // freed it. All nodes remain initialized and the inner mutable borrows have ended, so
+            // reconstructing the box frees its elements and backing storage exactly once without
+            // leaking.
+            let _ = unsafe { Box::from_non_null(nodes_raw) };
         });
 
         // Create local instances, if successful we will move them to the Graph's fields.
@@ -326,10 +354,8 @@ impl Graph {
         }
 
         nodes_cleanup.cancel();
-        // SAFETY: `nodes_ptr` and `nodes_len` came from `fbl::Array::into_raw_parts` above, all
-        // mutations through `nodes_nn` have completed, and `nodes_cleanup` has been cancelled so
-        // ownership is reconstructed exactly once.
-        let nodes = unsafe { fbl::Array::from_raw_parts(nodes_ptr, nodes_len) };
+        // `nodes_cleanup` has been cancelled, so `nodes_raw` is handed over exactly once.
+        let nodes = NodeStorage(nodes_raw);
 
         let graph = Graph { processors, logical_processor_count, processors_by_logical_id, nodes };
 

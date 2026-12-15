@@ -10,6 +10,7 @@
 use core::pin::Pin;
 use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use debug::dprintf;
+use kalloc::Box;
 use ksync::{KCell, KMutex};
 use lazy_init::{LazyInit, NoCheck};
 use pin_init::pin_init;
@@ -296,7 +297,7 @@ impl SvmPerCpuAsid {
 
 const _: () = {
     const fn assert_send_sync<T: Send + Sync>() {}
-    assert_send_sync::<fbl::Array<Page>>();
+    assert_send_sync::<Box<[Page]>>();
 };
 
 #[ksync::guarded]
@@ -306,10 +307,10 @@ struct SvmGlobalState {
     /// Dedicated per-CPU 4-KiB pages programmed into `VM_HSAVE_PA` (`0xC001_0117`).
     /// Never passed to `VMSAVE`/`VMLOAD`.
     #[guarded_by(lock)]
-    hsave_pages: fbl::Array<Page>,
+    hsave_pages: Box<[Page]>,
     /// Separate per-CPU 4-KiB pages passed to `VMSAVE`/`VMLOAD` for additional host state.
     #[guarded_by(lock)]
-    host_vmcb_pages: fbl::Array<Page>,
+    host_vmcb_pages: Box<[Page]>,
 }
 
 static SVM_GLOBAL_STATE: LazyInit<SvmGlobalState, NoCheck> = LazyInit::uninit();
@@ -346,8 +347,8 @@ const _: () = {
         unsafe {
             let Ok(()) = Pin::static_ref(&SVM_GLOBAL_STATE).init_pin(pin_init!(SvmGlobalState {
                 lock <- KMutex::init(),
-                hsave_pages: KCell::new(fbl::Array::new()),
-                host_vmcb_pages: KCell::new(fbl::Array::new()),
+                hsave_pages: KCell::new(Box::empty_slice()),
+                host_vmcb_pages: KCell::new(Box::empty_slice()),
             }));
         }
     }
@@ -371,7 +372,7 @@ const _: () = {
 /// - `hsave_pages[cpu_num]` must be an allocated, wired 4-KiB RAM page (non-zero, page-aligned
 ///   physical address `< MAXPHYADDR`) not otherwise accessed while SVM is enabled on this CPU
 ///   until `svm_off_task` clears `VM_HSAVE_PA` and `EFER.SVME`.
-unsafe fn svm_on_task(hsave_pages: &fbl::Array<Page>, cpu_num: cpu_num_t) -> Result<(), Status> {
+unsafe fn svm_on_task(hsave_pages: &[Page], cpu_num: cpu_num_t) -> Result<(), Status> {
     debug_assert!(ints_disabled());
     debug_assert_eq!(cpu_num, curr_cpu_num());
 
@@ -438,8 +439,9 @@ unsafe fn svm_off_task() {
 /// When this returns `Ok(pages)`, `pages.len() == num_cpus` and every element owns a distinct,
 /// zero-filled, wired 4-KiB RAM page whose `physical_address()` is non-zero, page-aligned, and
 /// within physical RAM (`< MAXPHYADDR`).
-fn alloc_percpu_pages(num_cpus: usize) -> Result<fbl::Array<Page>, Status> {
-    let mut pages = fbl::Array::<Page>::try_new(num_cpus).map_err(|_| Status::NO_MEMORY)?;
+fn alloc_percpu_pages(num_cpus: usize) -> Result<Box<[Page]>, Status> {
+    let mut pages =
+        Box::<[Page]>::try_new_default_slice(num_cpus).map_err(|_| Status::NO_MEMORY)?;
     for page in pages.iter_mut() {
         page.alloc(0)?;
     }
@@ -573,8 +575,8 @@ pub(super) unsafe fn free_svm_state() {
             // `host_vmcb_pa()` readers remain once `NUM_GUESTS` drops to 0.
             slot.store(0, Ordering::Relaxed);
         }
-        *guard.as_mut().hsave_pages_mut() = fbl::Array::new();
-        *guard.as_mut().host_vmcb_pages_mut() = fbl::Array::new();
+        *guard.as_mut().hsave_pages_mut() = Box::empty_slice();
+        *guard.as_mut().host_vmcb_pages_mut() = Box::empty_slice();
     }
 }
 

@@ -21,7 +21,7 @@ use crate::vm::memory_stats::{
 };
 use core::sync::atomic::Ordering;
 use debug::ltracef;
-use fbl::{Array, BoundedVec};
+use fbl::BoundedVec;
 use syscalls_macro::syscall;
 use zerocopy::{FromBytes, Immutable, IntoBytes};
 use zx_status::Status;
@@ -290,14 +290,14 @@ fn single_record_bytes_result(
     Ok(())
 }
 
-// Copies to usermode an (fbl) array of results to |dst_buffer| up to |dst_buffer_size|. It uses
+// Copies to usermode a slice of results to |dst_buffer| up to |dst_buffer_size|. It uses
 // actual_avail_result() to copy to usermode the available and actual copied records.
 fn multi_record_result<T: IntoBytes + Immutable>(
     dst_buffer: UserOutPtr<u8>,
     dst_buffer_size: usize,
     user_actual: UserOutPtr<usize>,
     user_avail: UserOutPtr<usize>,
-    src_array: &Array<T>,
+    src_array: &[T],
 ) -> Result<(), Status> {
     let avail = src_array.len();
     let num_space_for = dst_buffer_size / core::mem::size_of::<T>();

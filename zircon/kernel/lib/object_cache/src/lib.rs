@@ -33,9 +33,10 @@ use core::ptr::NonNull;
 #[cfg(ktest)]
 use core::sync::atomic::{AtomicI32, Ordering};
 use fbl::{
-    Array, Canary, DoublyLinkedList, DoublyLinkedListContainable, DoublyLinkedListNode,
-    HasRefCount, ManagedPtr, MutPtr, PtrTraits, Recyclable, RefCounted, RefPtr, magic,
+    Canary, DoublyLinkedList, DoublyLinkedListContainable, DoublyLinkedListNode, HasRefCount,
+    ManagedPtr, MutPtr, PtrTraits, Recyclable, RefCounted, RefPtr, magic,
 };
+use kalloc::Box;
 use ksync::{KCell, KMutex};
 use pin_init::{Init, PinInit, pin_data, pin_init, pinned_drop};
 use return_abi::Status64;
@@ -1179,10 +1180,13 @@ impl<T> SingleCache<T> {
     }
 }
 
+/// The pinned per-CPU caches of a `PerCpuCache<T>`.
+type CpuCaches<T> = Pin<Box<[ObjectCache<T, Single>]>>;
+
 /// Internal implementation of `ObjectCache<T, PerCpu>`.
 pub struct PerCpuCache<T> {
     processor_count: usize,
-    cpu_caches: Pin<Array<ObjectCache<T, Single>>>,
+    cpu_caches: CpuCaches<T>,
 }
 
 // SAFETY: `processor_count` is an immutable `usize`, each element of `cpu_caches` is
@@ -1316,10 +1320,10 @@ impl<T> ObjectCache<T, PerCpu> {
         counters: SlabCounterSlot,
     ) -> Result<Self, Status> {
         let processor_count = KernelPerCpu::processor_count();
-        let cpu_caches = Array::try_new_pin_init(processor_count, || {
+        let cpu_caches = Box::try_pin_init_slice(processor_count, || {
             pin_init!(ObjectCache::<T, Single> {
                 // SAFETY: Each element of private `cpu_caches` stays alive until `Self` drops, and
-                // `Array::try_new_pin_init` drops partially initialized elements only before
+                // `Box::try_pin_init_slice` drops partially initialized elements only before
                 // `Self` is returned (before any allocation can occur). For returned caches,
                 // forwarded from `Self::try_new_inner`'s `# Safety` contract.
                 inner <- unsafe { SingleCache::new(reserve_slabs, counters) },
@@ -1455,7 +1459,7 @@ mod tests {
         fn slab_count(&self) -> usize;
     }
 
-    impl TestCache for Pin<Array<ObjectCache<TestObject, Single>>> {
+    impl TestCache for Pin<Box<[ObjectCache<TestObject, Single>]>> {
         fn allocate_init<E: From<Status>>(
             &self,
             init: impl Init<TestObject, E>,
@@ -1492,14 +1496,14 @@ mod tests {
     }
 
     impl TestCacheMode for Single {
-        type Cache = Pin<Array<ObjectCache<TestObject, Single>>>;
+        type Cache = Pin<Box<[ObjectCache<TestObject, Single>]>>;
 
         unsafe fn create_cache(retain_slabs: usize) -> Option<Self::Cache> {
-            // Heap-pin in a 1-element `Array` since a pinned `ObjectCache<_, Single>` cannot be
-            // returned by value.
-            Array::try_new_pin_init(1, || {
-                // SAFETY: The sole element stays alive until the returned `Array` drops; forwarded
-                // from `TestCacheMode::create_cache`'s `# Safety` contract.
+            // Heap-pin in a 1-element boxed slice since a pinned `ObjectCache<_, Single>` cannot
+            // be returned by value.
+            Box::try_pin_init_slice(1, || {
+                // SAFETY: The sole element stays alive until the returned boxed slice drops;
+                // forwarded from `TestCacheMode::create_cache`'s `# Safety` contract.
                 unsafe {
                     ObjectCache::<TestObject, Single>::new_with_counters(
                         retain_slabs,
@@ -1650,7 +1654,7 @@ mod tests {
             // Declare `cache` before `objects` so all `UniquePtr<u8>` allocations drop before
             // `cache`, including on early return from a failed assertion.
             let cache = unwrap_ok!(
-                Array::try_new_pin_init(1, || {
+                Box::try_pin_init_slice(1, || {
                     // SAFETY: Single-threaded test. `objects` is declared after `cache`, so every
                     // allocated `UniquePtr<u8>` is destroyed and its deallocation completes before
                     // `cache` begins dropping (including on early return).

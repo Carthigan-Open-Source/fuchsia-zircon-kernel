@@ -85,7 +85,7 @@ use core::cell::UnsafeCell;
 use core::ffi::{c_char, c_int, c_void};
 use core::fmt::Write;
 use core::sync::atomic::{AtomicBool, AtomicI64, AtomicPtr, AtomicUsize, Ordering};
-use fbl::{Array, StringBuffer};
+use fbl::StringBuffer;
 use kalloc::Box;
 use kprint::{kprint, kprintln};
 use libarch::x86::device_memory_barrier;
@@ -402,7 +402,7 @@ impl Drop for CpuContext {
 /// during the measurement phase of each stage.
 #[derive(Default)]
 struct BenchmarkState {
-    cpu_contexts: Array<CpuContext>,
+    cpu_contexts: Box<[CpuContext]>,
     shutdown_now: AtomicBool,
     stage_gate: AtomicUsize,
     ready_to_start_count: AtomicUsize,
@@ -445,7 +445,7 @@ impl BenchmarkState {
         let online_count = online_cpus.count_ones() as usize;
 
         // Allocate enough context storage for the online CPUs.
-        let Ok(mut contexts) = Array::<CpuContext>::try_new(online_count) else {
+        let Ok(mut contexts) = Box::<[CpuContext]>::try_new_default_slice(online_count) else {
             kprintln!(
                 "Failed to allocate {} CpuContexts (mask 0x{:08x})",
                 online_count,
@@ -491,7 +491,7 @@ impl BenchmarkState {
         for ctx in this.cpu_contexts.iter() {
             let arg = core::ptr::from_ref(ctx).cast_mut().cast::<c_void>();
             // SAFETY: `this` (heap-allocated in `Box<BenchmarkState>`) and `this.cpu_contexts`
-            // (heap-allocated in `Array<CpuContext>`) remain live and shared at stable addresses
+            // (heap-allocated in `Box<[CpuContext]>`) remain live and shared at stable addresses
             // until `this.cleanup()` joins all threads before `run` returns.
             if let Err(err) = unsafe { ctx.init(self_ptr, thread_entry, arg) } {
                 kprintln!(

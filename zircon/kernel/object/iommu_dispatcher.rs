@@ -6,7 +6,8 @@
 
 use crate::counters::define_kcounter;
 use crate::ksync_kernel::TrackedCriticalMutex;
-use fbl::{Array, Canary};
+use fbl::Canary;
+use kalloc::Box;
 use ksync::{KMutex, guarded};
 use pin_init::{PinInit, pin_data, pin_init, pinned_drop};
 use zx_status::Status;
@@ -96,7 +97,7 @@ impl IommuDispatcher {
     /// Creates a new IommuDispatcher and returns its kernel handle and rights.
     pub fn create(
         type_param: u32,
-        desc: Array<u8>,
+        desc: Box<[u8]>,
     ) -> Result<(KernelHandle<Self>, zx_rights_t), Status> {
         let iommu = Iommu::create(type_param, &desc)?;
         // SAFETY: `cpp_iommu_dispatcher_create` initializes `handle` on success.

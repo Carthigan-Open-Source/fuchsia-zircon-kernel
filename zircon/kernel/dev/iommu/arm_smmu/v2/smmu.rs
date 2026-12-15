@@ -14,9 +14,10 @@ use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, Ordering};
 use debug::dprintf;
 use fbl::{
-    Array, DefaultObjectTag, DoublyLinkedList, DoublyLinkedListContainable, DoublyLinkedListNode,
+    DefaultObjectTag, DoublyLinkedList, DoublyLinkedListContainable, DoublyLinkedListNode,
     NameArray, Recyclable, RefPtr, TrackingSize, pin_make_ref_counted,
 };
+use kalloc::Box;
 #[cfg(is_kernel)]
 use ksync::KMutexGuard;
 use ksync::{KCell, KMutex, LockToken};
@@ -620,8 +621,8 @@ pub struct SmmuV2 {
     /// The cookies registered with the interrupt controller, one per entry of `global_irqs` and
     /// `context_irqs`. Like `init_state`, these are written once in `init()`, before any handler
     /// is registered, and are immutable from then on. See `IrqCookie`.
-    global_irq_cookies: core::cell::UnsafeCell<Array<IrqCookie>>,
-    context_irq_cookies: core::cell::UnsafeCell<Array<IrqCookie>>,
+    global_irq_cookies: core::cell::UnsafeCell<Box<[IrqCookie]>>,
+    context_irq_cookies: core::cell::UnsafeCell<Box<[IrqCookie]>>,
 
     // Serializes `prepare_power_off` and `reinit_after_power_on`. Taken before every other lock
     // of this SMMU, and by nothing a BTI's holder can call.
@@ -683,9 +684,9 @@ pub struct SmmuV2 {
     #[mutex]
     pub(crate) irq_lock: KMutex<SmmuRawSpinLock>,
     #[guarded_by(irq_lock)]
-    pub(crate) global_irqs: Array<GlobalIrqVector>,
+    pub(crate) global_irqs: Box<[GlobalIrqVector]>,
     #[guarded_by(irq_lock)]
-    pub(crate) context_irqs: Array<ContextIrqVector>,
+    pub(crate) context_irqs: Box<[ContextIrqVector]>,
     // The hardware has power and is programmed, as far as its interrupts go: a fault interrupt
     // means that there is fault status to read. Clear from the end of `prepare_power_off` to
     // the end of `reinit_after_power_on`, with every line masked. The register shadow's flag
@@ -764,10 +765,10 @@ impl PinnedDrop for SmmuV2 {
             Pin::new_unchecked(mut_ref.bti_list.get_inner_mut()).clear();
             #[cfg(ktest)]
             if let Some(raw_regs) = mut_ref.init_state.get_mut().unit_test_regs.take() {
-                // SAFETY: `raw_regs` was allocated via `Array::<u64>::into_raw` in
+                // SAFETY: `raw_regs` was allocated via `Box::into_non_null` in
                 // `create_for_unit_test`, and `self` is in `PinnedDrop::drop` with `bti_list`
                 // empty, so no `SmmuMmio` handle into `raw_regs` remains live.
-                drop(Array::from_raw(raw_regs.as_ptr()));
+                drop(Box::from_non_null(raw_regs));
             }
         }
     }
@@ -814,7 +815,7 @@ trait IrqVectorEntry: Sized {
     fn irq_def(&self) -> IrqDef;
     fn registered(&self) -> bool;
     fn set_registered(&mut self, registered: bool);
-    fn cookies(smmu: &SmmuV2) -> &core::cell::UnsafeCell<Array<IrqCookie>>;
+    fn cookies(smmu: &SmmuV2) -> &core::cell::UnsafeCell<Box<[IrqCookie]>>;
     fn slice<'b>(guard: &'b SmmuV2IrqLockGuard<'_>) -> &'b [Self];
     fn slice_mut<'b>(guard: Pin<&'b mut SmmuV2IrqLockGuard<'_>>) -> &'b mut [Self];
 }
@@ -839,7 +840,7 @@ impl IrqVectorEntry for GlobalIrqVector {
     }
 
     #[inline]
-    fn cookies(smmu: &SmmuV2) -> &core::cell::UnsafeCell<Array<IrqCookie>> {
+    fn cookies(smmu: &SmmuV2) -> &core::cell::UnsafeCell<Box<[IrqCookie]>> {
         &smmu.global_irq_cookies
     }
 
@@ -874,7 +875,7 @@ impl IrqVectorEntry for ContextIrqVector {
     }
 
     #[inline]
-    fn cookies(smmu: &SmmuV2) -> &core::cell::UnsafeCell<Array<IrqCookie>> {
+    fn cookies(smmu: &SmmuV2) -> &core::cell::UnsafeCell<Box<[IrqCookie]>> {
         &smmu.context_irq_cookies
     }
 
@@ -1149,8 +1150,8 @@ impl SmmuV2 {
             power_state: KCell::new(PowerState::On),
             known_ids: KCell::new(None),
             reinit_while_on_logged: KCell::new(false),
-            global_irq_cookies: core::cell::UnsafeCell::new(Array::new()),
-            context_irq_cookies: core::cell::UnsafeCell::new(Array::new()),
+            global_irq_cookies: core::cell::UnsafeCell::new(Box::empty_slice()),
+            context_irq_cookies: core::cell::UnsafeCell::new(Box::empty_slice()),
             lock <- KMutex::init(),
             user_mode_bound: KCell::new(false),
             bti_list <- KCell::pin_init(DoublyLinkedList::new()),
@@ -1161,8 +1162,8 @@ impl SmmuV2 {
             fault_lock <- KMutex::init(),
             fault_scan_cursor: KCell::new(0),
             irq_lock <- KMutex::init(),
-            global_irqs: KCell::new(Array::new()),
-            context_irqs: KCell::new(Array::new()),
+            global_irqs: KCell::new(Box::empty_slice()),
+            context_irqs: KCell::new(Box::empty_slice()),
             irq_live: KCell::new(true),
             in_flight_event <- SmmuWaitEvent::init(),
             context_irq_without_fault_logged: AtomicBool::new(false),
@@ -1205,15 +1206,15 @@ impl SmmuV2 {
         const UNIT_TEST_FAKE_REG_WORDS: usize =
             TEST_REG_PAGES * (PAGE_SIZE_USIZE / core::mem::size_of::<u64>());
 
-        let fake_regs = Array::<u64>::try_new_zeroed_slice(UNIT_TEST_FAKE_REG_WORDS)
+        let fake_regs = Box::<[u64]>::try_new_zeroed_slice(UNIT_TEST_FAKE_REG_WORDS)
             .map_err(|_| Status::NO_MEMORY)?;
-        let raw_regs = fake_regs.into_raw();
+        let raw_regs = Box::into_non_null(fake_regs);
         let mut free_raw_regs = zr::defer(|| {
-            // SAFETY: `raw_regs` came from `fake_regs.into_raw()` above and `allocate_empty`
-            // failed before `SmmuV2` took ownership.
-            unsafe { drop(Array::from_raw(raw_regs)) };
+            // SAFETY: `raw_regs` came from `Box::into_non_null(fake_regs)` above and
+            // `allocate_empty` failed before `SmmuV2` took ownership.
+            unsafe { drop(Box::from_non_null(raw_regs)) };
         });
-        let base_ptr = raw_regs.cast::<u64>();
+        let base_ptr = raw_regs.as_ptr().cast::<u64>();
         // SAFETY: `raw_regs` is an 8-byte-aligned `TEST_REG_PAGES * PAGE_SIZE_USIZE` heap
         // allocation owned by `SmmuInitState::unit_test_regs` until `SmmuV2`'s `PinnedDrop::drop`
         // runs after all child BTIs/PMTs have been torn down, split into disjoint sub-slices, and
@@ -1262,7 +1263,7 @@ impl SmmuV2 {
             gr0_base,
             gr1_base,
             cb0_base,
-            unit_test_regs: core::ptr::NonNull::new(raw_regs),
+            unit_test_regs: Some(raw_regs),
         };
         let instance = Self::allocate_empty(phys_reg_base, init_state)?;
         free_raw_regs.cancel();
@@ -2366,17 +2367,18 @@ impl SmmuV2 {
             return Ok(());
         }
         let num_vectors = src.len();
-        let mut arr = Array::<GlobalIrqVector>::try_new(num_vectors).map_err(|_| {
-            dprintf!(
-                INFO,
-                "{} : Failed to allocate storage for {} Global IRQs\n",
-                self.name(),
-                num_vectors
-            );
-            Status::NO_MEMORY
-        })?;
+        let mut arr =
+            Box::<[GlobalIrqVector]>::try_new_default_slice(num_vectors).map_err(|_| {
+                dprintf!(
+                    INFO,
+                    "{} : Failed to allocate storage for {} Global IRQs\n",
+                    self.name(),
+                    num_vectors
+                );
+                Status::NO_MEMORY
+            })?;
 
-        let mut cookies = Array::<IrqCookie>::try_new(num_vectors).map_err(|_| {
+        let mut cookies = Box::<[IrqCookie]>::try_new_default_slice(num_vectors).map_err(|_| {
             dprintf!(
                 INFO,
                 "{} : Failed to allocate storage for {} Global IRQs\n",
@@ -2413,17 +2415,18 @@ impl SmmuV2 {
         }
         debug_assert!(num_cbs as usize <= src.len());
         let num_vectors = num_cbs as usize;
-        let mut arr = Array::<ContextIrqVector>::try_new(num_vectors).map_err(|_| {
-            dprintf!(
-                INFO,
-                "{} : Failed to allocate storage for {} Context IRQs\n",
-                self.name(),
-                num_vectors
-            );
-            Status::NO_MEMORY
-        })?;
+        let mut arr =
+            Box::<[ContextIrqVector]>::try_new_default_slice(num_vectors).map_err(|_| {
+                dprintf!(
+                    INFO,
+                    "{} : Failed to allocate storage for {} Context IRQs\n",
+                    self.name(),
+                    num_vectors
+                );
+                Status::NO_MEMORY
+            })?;
 
-        let mut cookies = Array::<IrqCookie>::try_new(num_vectors).map_err(|_| {
+        let mut cookies = Box::<[IrqCookie]>::try_new_default_slice(num_vectors).map_err(|_| {
             dprintf!(
                 INFO,
                 "{} : Failed to allocate storage for {} Context IRQs\n",

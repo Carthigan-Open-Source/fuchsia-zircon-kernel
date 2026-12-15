@@ -12,7 +12,6 @@
 
 extern crate self as fbl;
 
-mod array;
 mod bits;
 mod bounded_vec;
 mod canary;
@@ -44,7 +43,6 @@ mod wavl_tree;
 #[cfg(test)]
 mod intrusive_container_test_support;
 
-pub use array::Array;
 pub use bits::{BitsSource, BitsTarget, extract_bit, extract_bits};
 pub use bounded_vec::BoundedVec;
 pub use canary::{Canary, magic};

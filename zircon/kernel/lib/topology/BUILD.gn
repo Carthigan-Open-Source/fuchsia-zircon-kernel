@@ -16,6 +16,7 @@ kernel_rust_mod("topology_rs") {
   deps = [
     "//sdk/rust/zbi",
     "//sdk/rust/zx-status",
+    "//src/lib/kalloc",
     "//src/lib/kprint",
     "//src/lib/lazy_init:lazy_init_rs",
     "//src/lib/zr",

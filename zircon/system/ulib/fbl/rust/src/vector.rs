@@ -4,7 +4,6 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-use crate::Array;
 use core::mem::ManuallyDrop;
 use core::ops::{Deref, DerefMut};
 use kalloc::{AllocError, Allocator, Box, DefaultAllocator};
@@ -292,12 +291,12 @@ impl<T, A: Allocator> Vector<T, A> {
         Ok(v)
     }
 
-    /// Converts the vector into an [`Array`].
+    /// Converts the vector into a boxed slice.
     ///
     /// If the capacity of the vector is larger than its length, then the buffer
     /// is reallocated in order to shrink it, which may fail. In that case the
     /// vector and its elements are dropped.
-    pub fn try_into_array(mut self) -> Result<Array<T, A>, AllocError> {
+    pub fn try_into_boxed_slice(mut self) -> Result<Box<[T], A>, AllocError> {
         if self.size < self.buf.len() {
             // SAFETY: Vector maintains the invariant that elements above `self.size` are
             // uninitialized.
@@ -308,7 +307,7 @@ impl<T, A: Allocator> Vector<T, A> {
         // SAFETY: `this` is never dropped, so `buf` is moved out of it exactly once.
         let buf = unsafe { core::ptr::read(&this.buf) };
         // SAFETY: All `size` elements are initialized, and `buf.len() == size`.
-        Ok(Array::from_box(unsafe { buf.assume_init() }))
+        Ok(unsafe { buf.assume_init() })
     }
 }
 
@@ -756,7 +755,7 @@ mod tests {
     }
 
     #[test]
-    fn test_try_into_array() {
+    fn test_try_into_boxed_slice() {
         let mut v: Vector<u32> = Vector::new();
         v.reserve(3).unwrap();
         v.push_back(1).unwrap();
@@ -765,36 +764,36 @@ mod tests {
         assert_eq!(v.capacity(), 3);
 
         let ptr = v.as_ptr();
-        let a = v.try_into_array().unwrap();
+        let a = v.try_into_boxed_slice().unwrap();
         assert_eq!(&a[..], &[1, 2, 3]);
         assert_eq!(a.as_ptr(), ptr);
     }
 
     #[test]
-    fn test_try_into_array_shrinks() {
+    fn test_try_into_boxed_slice_shrinks() {
         let mut v: Vector<u32> = Vector::new();
         v.push_back(1).unwrap();
         v.push_back(2).unwrap();
         assert!(v.capacity() > v.len());
 
-        let a = v.try_into_array().unwrap();
+        let a = v.try_into_boxed_slice().unwrap();
         assert_eq!(&a[..], &[1, 2]);
     }
 
     #[test]
-    fn test_try_into_array_empty() {
+    fn test_try_into_boxed_slice_empty() {
         let v: Vector<u32> = Vector::new();
-        let a = v.try_into_array().unwrap();
+        let a = v.try_into_boxed_slice().unwrap();
         assert!(a.is_empty());
 
         let mut v: Vector<u32> = Vector::new();
         v.reserve(4).unwrap();
-        let a = v.try_into_array().unwrap();
+        let a = v.try_into_boxed_slice().unwrap();
         assert!(a.is_empty());
     }
 
     #[test]
-    fn test_try_into_array_drop_behavior() {
+    fn test_try_into_boxed_slice_drop_behavior() {
         let state = TestState::default();
         {
             let mut v: Vector<TestObject<'_>, TestAllocator<'_>> =
@@ -802,7 +801,7 @@ mod tests {
             v.push_back(TestObject::new(1, &state)).unwrap();
             v.push_back(TestObject::new(2, &state)).unwrap();
 
-            let a = v.try_into_array().unwrap();
+            let a = v.try_into_boxed_slice().unwrap();
             assert_eq!(state.live_obj_count.get(), 2);
             assert_eq!(state.dtor_count.get(), 0);
             assert_eq!(a[0].val, 1);
@@ -813,7 +812,7 @@ mod tests {
     }
 
     #[test]
-    fn test_try_into_array_shrink_failure() {
+    fn test_try_into_boxed_slice_shrink_failure() {
         let state = TestState::default();
         {
             let mut v: Vector<TestObject<'_>, TestAllocator<'_>> =
@@ -822,7 +821,7 @@ mod tests {
 
             // Fail the allocation when shrinking the buffer.
             state.fail_threshold.set(state.alloc_count.get());
-            assert!(v.try_into_array().is_err());
+            assert!(v.try_into_boxed_slice().is_err());
         }
         assert_eq!(state.live_obj_count.get(), 0);
         assert_eq!(state.dtor_count.get(), 1);

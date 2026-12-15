@@ -15,7 +15,7 @@
 #[cfg(console_enabled)]
 pub mod console;
 #[cfg(not(console_enabled))]
-use {debug as _, fbl as _, kprint as _, zx_types as _};
+use {debug as _, kalloc as _, kprint as _, zx_types as _};
 
 use boot_options::BootOptions;
 use core::sync::atomic::Ordering;

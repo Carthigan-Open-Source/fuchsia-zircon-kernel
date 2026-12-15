@@ -13,7 +13,6 @@ import("//build/rust/rustc_library.gni")
 rustc_library("fbl") {
   edition = "2024"
   sources = [
-    "src/array.rs",
     "src/bits.rs",
     "src/bounded_vec.rs",
     "src/canary.rs",
@@ -55,7 +54,6 @@ rustc_library("fbl") {
     "//src/lib/ksync",
     "//src/lib/zr",
     "//third_party/rust_crates:pin-init",
-    "//third_party/rust_crates:zerocopy",
   ]
 
   if (is_kernel) {

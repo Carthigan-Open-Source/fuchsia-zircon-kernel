@@ -1941,7 +1941,7 @@ mod tests {
 
         // Create threads.
         let num_threads: usize = active_cpus;
-        let threads = fbl::Array::<ThreadState>::try_new_pin_init(num_threads, || {
+        let threads = kalloc::Box::<[ThreadState]>::try_pin_init_slice(num_threads, || {
             pin_init::pin_init!(ThreadState {
                 should_stop: AtomicBool::new(false),
                 started: AtomicBool::new(false),
@@ -1951,8 +1951,9 @@ mod tests {
             })
         })
         .expect("ThreadState slice allocation failed");
-        let mut worker_threads = fbl::Array::<Option<ThreadPtr>>::try_new(num_threads)
-            .expect("worker_threads allocation failed");
+        let mut worker_threads =
+            kalloc::Box::<[Option<ThreadPtr>]>::try_new_default_slice(num_threads)
+                .expect("worker_threads allocation failed");
 
         for (state_ref, thread_slot) in threads.iter().zip(worker_threads.iter_mut()) {
             let state_ptr: *mut c_void = (&raw const *state_ref).cast_mut().cast();

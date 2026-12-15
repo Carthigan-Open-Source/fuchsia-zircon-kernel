@@ -11,6 +11,7 @@ use crate::platform_rs::timer::current_boot_time;
 use crate::user_copy::UserOutPtr;
 use core::mem::size_of;
 use core::pin::Pin;
+use kalloc::Box;
 use ksync::{KCell, LockToken};
 use pin_init::{PinInit, pin_data, pin_init, pinned_drop};
 use zx_status::Status;
@@ -961,7 +962,7 @@ impl WakeEvent {
         // We are going to need to heap allocate a side buffer to copy our results into. We cannot
         // copy our results back out to user mode while holding any of our locks, and we cannot
         // allocate an arbitrary amount of entries on our stack.
-        let mut entry_side_buffer = fbl::Array::<zx_wake_source_report_entry_t>::new();
+        let mut entry_side_buffer = Box::<[zx_wake_source_report_entry_t]>::empty_slice();
         let mut entry_side_buffer_len: usize = 0;
 
         {
@@ -1013,7 +1014,7 @@ impl WakeEvent {
                     pending_guard.as_mut().call_unlocked(|| {
                         if entry_side_buffer_len > 0 {
                             if let Ok(buf) =
-                                fbl::Array::<zx_wake_source_report_entry_t>::try_new_zeroed_slice(
+                                Box::<[zx_wake_source_report_entry_t]>::try_new_zeroed_slice(
                                     entry_side_buffer_len,
                                 )
                             {

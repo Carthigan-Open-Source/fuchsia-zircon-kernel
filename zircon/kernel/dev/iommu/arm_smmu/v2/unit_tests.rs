@@ -20,6 +20,7 @@
 use debug::dprintf;
 #[cfg(ktest)]
 use fbl::{NameArray, RefPtr};
+use kalloc::Box;
 use zx_status::Status;
 
 use super::context_bank::{INVALIDATE_ALL_PAGE_COUNT_THRESHOLD, UNUSED_ASID};
@@ -249,7 +250,7 @@ impl Drop for TestSmrg {
 pub fn test_stream_match_reg_group() -> bool {
     dprintf!(INFO, "[Backend: Rust->Rust] StreamMatchRegGroup\n");
 
-    let Ok(mut fake_gr0) = fbl::Array::<u64>::try_new(512) else {
+    let Ok(mut fake_gr0) = Box::<[u64]>::try_new_default_slice(512) else {
         return false;
     };
     // SAFETY: `fake_gr0` is an 8-byte-aligned 4096-byte heap buffer exclusively owned for the
@@ -521,7 +522,7 @@ impl Drop for TestCbAspace {
 pub fn test_context_bank() -> bool {
     dprintf!(INFO, "[Backend: Rust->Rust] ContextBank\n");
 
-    let Ok(mut fake_regs) = fbl::Array::<u64>::try_new(512 * 6) else {
+    let Ok(mut fake_regs) = Box::<[u64]>::try_new_default_slice(512 * 6) else {
         return false;
     };
     let base_ptr = fake_regs.as_mut_ptr();
@@ -922,7 +923,7 @@ pub fn test_context_bank() -> bool {
 pub fn test_registers_and_bitfields() -> bool {
     dprintf!(INFO, "[Backend: Rust->Rust] RegistersAndBitfields\n");
 
-    let Ok(mut fake_mmio) = fbl::Array::<u64>::try_new(512) else {
+    let Ok(mut fake_mmio) = Box::<[u64]>::try_new_default_slice(512) else {
         return false;
     };
     // SAFETY: `fake_mmio` is an 8-byte-aligned 4096-byte heap buffer exclusively owned for the
@@ -1725,9 +1726,9 @@ pub fn test_reg_shadow() -> bool {
     dprintf!(INFO, "[Backend: Rust->Rust] RegShadow\n");
 
     let (Ok(mut fake_gr0), Ok(mut fake_gr1), Ok(mut fake_cb)) = (
-        fbl::Array::<u64>::try_new(512),
-        fbl::Array::<u64>::try_new(512),
-        fbl::Array::<u64>::try_new(512),
+        Box::<[u64]>::try_new_default_slice(512),
+        Box::<[u64]>::try_new_default_slice(512),
+        Box::<[u64]>::try_new_default_slice(512),
     ) else {
         return false;
     };
@@ -1889,7 +1890,7 @@ pub fn test_reg_shadow() -> bool {
     // 32-bit upper-half `TTBRn` accesses (`0x24`/`0x2c`, `Part::High`), half-known 64-bit read
     // merging, `fill_all` preserving already-filled and half-filled `TTBRn`, and context-bank
     // `compare_with_hardware`.
-    let Ok(mut fake_cb0) = fbl::Array::<u64>::try_new(512) else {
+    let Ok(mut fake_cb0) = Box::<[u64]>::try_new_default_slice(512) else {
         return false;
     };
     let Ok(shadow2) = RegShadow::new_boxed() else {
@@ -1982,7 +1983,7 @@ pub fn test_reg_shadow() -> bool {
     // Stage-2 context bank (`CbarType::S2Translation`): `fill_bank`/`fill_all`, `hw_replay_bank`,
     // and `compare_with_hardware` skip Stage-1-only registers (`TCR2`, `TTBR1`, `CONTEXTIDR`,
     // `MAIR0`, `MAIR1`), and `hw_replay_bank` clears `s2cbr::Ipafar` (`0x70`) before `SCTLR`.
-    let Ok(mut fake_s2_cb) = fbl::Array::<u64>::try_new(512) else {
+    let Ok(mut fake_s2_cb) = Box::<[u64]>::try_new_default_slice(512) else {
         return false;
     };
     let Ok(shadow_s2) = RegShadow::new_boxed() else {

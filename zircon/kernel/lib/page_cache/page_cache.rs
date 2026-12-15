@@ -23,6 +23,7 @@ use core::ops::Deref;
 use core::pin::Pin;
 use core::slice;
 use core::sync::atomic::{Ordering, compiler_fence};
+use kalloc::Box;
 use ksync::KMutex;
 use pin_init::{PinInit, pin_data, pin_init, pinned_drop, stack_pin_init};
 use rand::rngs::SmallRng;
@@ -116,13 +117,13 @@ struct CpuCacheState {
     available_pages: usize,
     // Safety invariant: `slots.len() == PageCache::reserve_pages` once `PageCache::new` returns.
     // Owned by this CPU's entry; only accessed under the same rules as the rest of this state.
-    slots: fbl::Array<MaybeUninit<VmPagePtr>>,
+    slots: Box<[MaybeUninit<VmPagePtr>]>,
     random_should_wait_rng: Option<SmallRng>,
 }
 
 impl CpuCacheState {
     fn new() -> Self {
-        Self { available_pages: 0, slots: fbl::Array::new(), random_should_wait_rng: None }
+        Self { available_pages: 0, slots: Box::empty_slice(), random_should_wait_rng: None }
     }
 
     /// Reads an initialized `VmPagePtr` from `self.slots[index]` on the single-page allocation
@@ -353,7 +354,7 @@ impl Drop for CpuCacheGuard<'_> {
 /// TODO(https://fxbug.dev/42147478): Add support for KASAN.
 /// TODO(https://fxbug.dev/42147480): Flush page caches when CPUs go offline.
 pub struct PageCache {
-    per_cpu_caches: Pin<fbl::Array<CpuCache>>,
+    per_cpu_caches: Pin<Box<[CpuCache]>>,
     reserve_pages: usize,
 }
 
@@ -416,7 +417,7 @@ impl PageCache {
         let cpu_count = PerCpu::processor_count();
         debug_assert!(cpu_count != 0);
 
-        let entries = fbl::Array::<CpuCache>::try_new_pin_init(cpu_count, CpuCache::init)
+        let entries = Box::<[CpuCache]>::try_pin_init_slice(cpu_count, CpuCache::init)
             .map_err(|_| Status::NO_MEMORY)?;
         let mut cache = Self { per_cpu_caches: entries, reserve_pages };
         if reserve_pages > 0 {
@@ -427,7 +428,7 @@ impl PageCache {
                 // On failure, `cache` is dropped with every CPU's `available_pages == 0`, so no
                 // slot is read.
                 entry.state.get_mut().slots =
-                    fbl::Array::<VmPagePtr>::try_new_uninit_slice(reserve_pages)
+                    Box::<[VmPagePtr]>::try_new_uninit_slice(reserve_pages)
                         .map_err(|_| Status::NO_MEMORY)?;
             }
         }

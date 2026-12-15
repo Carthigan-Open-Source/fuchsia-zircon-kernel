@@ -13,7 +13,8 @@
 use core::convert::Infallible;
 use core::pin::Pin;
 use debug::{ltracef, tracef};
-use fbl::{Array, DoublyLinkedList, DoublyLinkedListContainable, DoublyLinkedListNode};
+use fbl::{DoublyLinkedList, DoublyLinkedListContainable, DoublyLinkedListNode};
+use kalloc::Box;
 use pin_init::{PinInit, pin_data, pin_init, pinned_drop};
 use zx_status::Status;
 
@@ -74,12 +75,12 @@ fn free_range_list(mut list: Pin<&mut DoublyLinkedList<*mut Range>>) {
 
 /// Returns the free bucket list for `bucket`.
 fn free_bucket(
-    buckets: &mut Array<DoublyLinkedList<*mut Block>>,
+    buckets: &mut Pin<Box<[DoublyLinkedList<*mut Block>]>>,
     bucket: u32,
 ) -> Pin<&mut DoublyLinkedList<*mut Block>> {
-    // SAFETY: The bucket lists are initialized in place in the heap allocation owned by the
-    // `Array`, which never moves its elements.
-    unsafe { Pin::new_unchecked(&mut buckets[bucket as usize]) }
+    // SAFETY: Only the address of the element is projected; nothing is moved out of the pinned
+    // slice.
+    unsafe { buckets.as_mut().map_unchecked_mut(|buckets| &mut buckets[bucket as usize]) }
 }
 
 /// All of the mutable state of a `Pow2RangeAllocator`, protected by the allocator's mutex.
@@ -91,7 +92,7 @@ struct Inner {
     unused_blocks: DoublyLinkedList<*mut Block>,
     #[pin]
     allocated_blocks: DoublyLinkedList<*mut Block>,
-    free_block_buckets: Array<DoublyLinkedList<*mut Block>>,
+    free_block_buckets: Pin<Box<[DoublyLinkedList<*mut Block>]>>,
     bucket_count: u32,
 }
 
@@ -119,31 +120,22 @@ impl Inner {
             ranges <- DoublyLinkedList::<*mut Range>::new(),
             unused_blocks <- DoublyLinkedList::<*mut Block>::new(),
             allocated_blocks <- DoublyLinkedList::<*mut Block>::new(),
-            free_block_buckets: Array::new(),
+            free_block_buckets: Box::into_pin(Box::empty_slice()),
             bucket_count: 0,
         })
     }
 
     fn init(self: Pin<&mut Self>, bucket_count: u32) -> Result<(), Status> {
-        let mut uninit = kalloc::Box::<[DoublyLinkedList<*mut Block>]>::try_new_uninit_slice(
+        let buf = Box::<[DoublyLinkedList<*mut Block>]>::try_pin_init_slice(
             bucket_count as usize,
+            DoublyLinkedList::<*mut Block>::new,
         )
         .map_err(|_| {
             tracef!("Failed to allocate storage for {} free bucket lists!\n", bucket_count);
             Status::NO_MEMORY
         })?;
-        for item in uninit.iter_mut() {
-            let init = DoublyLinkedList::<*mut Block>::new();
-            // SAFETY: `item.as_mut_ptr()` is a valid, writable pointer to uninitialized memory
-            // in the newly allocated slice.
-            unsafe {
-                let _ = init.__pinned_init(item.as_mut_ptr());
-            }
-        }
-        // SAFETY: All elements in `uninit` were initialized in the loop above.
-        let buf = unsafe { uninit.assume_init() };
         let this = self.project();
-        *this.free_block_buckets = Array::from_box(buf);
+        *this.free_block_buckets = buf;
         *this.bucket_count = bucket_count;
         Ok(())
     }
@@ -154,10 +146,11 @@ impl Inner {
         free_range_list(this.ranges);
         free_block_list(this.unused_blocks);
         free_block_list(this.allocated_blocks);
-        for bucket in this.free_block_buckets.iter_mut() {
-            // SAFETY: The bucket lists live in the heap allocation owned by the `Array`, which
-            // never moves its elements.
-            free_block_list(unsafe { Pin::new_unchecked(bucket) });
+        let mut buckets = this.free_block_buckets.as_mut();
+        for i in 0..buckets.len() {
+            // SAFETY: Elements are structurally pinned (no unpinned `&mut` is exposed, and `Box`
+            // drops them in place); this projects a mutable reference without moving them.
+            free_block_list(unsafe { buckets.as_mut().map_unchecked_mut(|b| &mut b[i]) });
         }
     }
 

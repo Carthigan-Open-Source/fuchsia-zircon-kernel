@@ -25,10 +25,11 @@ use core::mem::MaybeUninit;
 use core::pin::Pin;
 use core::ptr::NonNull;
 use fbl::{
-    Array, BoundedVec, Canary, DoublyLinkedList, DoublyLinkedListContainable, DoublyLinkedListNode,
+    BoundedVec, Canary, DoublyLinkedList, DoublyLinkedListContainable, DoublyLinkedListNode,
     HasRefCount, HasRefCountUpgradeable, InlineArray, IsOpaqueRefCounted, Recyclable, RefPtr,
     SinglyLinkedList, SinglyLinkedListContainable, SinglyLinkedListNode, TrackingSize, ref_counted,
 };
+use kalloc::{AllocError, Box};
 use ksync::{KMutex, LOCK_FLAGS_NESTABLE, guarded};
 use object_constants_rs as object_constants;
 use pin_init::{PinInit, pin_data, pin_init, pinned_drop, stack_pin_init, stack_try_pin_init};
@@ -119,7 +120,7 @@ enum State {
 /// caller once the lock has been dropped. See [`JobDispatcher::for_each_child_in_locked`].
 struct LiveRefsArray<T: HasRefCount + Recyclable> {
     /// Uninitialized-capable backing allocation; elements in `0..len` are initialized.
-    buf: Array<MaybeUninit<RefPtr<T>>>,
+    buf: Box<[MaybeUninit<RefPtr<T>>]>,
     /// Number of initialized elements in `buf[..len]`; always `<= buf.len()`.
     len: usize,
 }
@@ -127,12 +128,12 @@ struct LiveRefsArray<T: HasRefCount + Recyclable> {
 impl<T: HasRefCount + Recyclable> LiveRefsArray<T> {
     /// Creates an empty `LiveRefsArray` without allocating.
     const fn new() -> Self {
-        Self { buf: Array::new(), len: 0 }
+        Self { buf: Box::empty_slice(), len: 0 }
     }
 
     /// Allocates uninitialized storage for up to `capacity` `RefPtr<T>`s.
-    fn try_with_capacity(capacity: usize) -> Result<Self, kalloc::AllocError> {
-        Ok(Self { buf: Array::<RefPtr<T>>::try_new_uninit_slice(capacity)?, len: 0 })
+    fn try_with_capacity(capacity: usize) -> Result<Self, AllocError> {
+        Ok(Self { buf: Box::<[RefPtr<T>]>::try_new_uninit_slice(capacity)?, len: 0 })
     }
 
     /// Appends `item` into the next uninitialized slot without running drop glue.

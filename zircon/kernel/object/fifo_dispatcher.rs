@@ -19,7 +19,8 @@ use crate::kernel::thread::soft_fault;
 use crate::user_copy::{UserInPtr, UserOutPtr};
 use core::convert::Infallible;
 use core::pin::Pin;
-use fbl::{Array, Canary, RefPtr};
+use fbl::{Canary, RefPtr};
+use kalloc::Box;
 use ksync::{KMutex, PhantomMutex, guarded};
 use object_constants_rs::{
     kFifoDispatcherStateAlign, kFifoDispatcherStateOffset, kFifoDispatcherStateSize,
@@ -59,14 +60,20 @@ pub struct FifoDispatcherState {
     #[guarded_by(mu)]
     tail: u64,
     #[guarded_by(mu)]
-    data: Array<u8>,
+    data: Box<[u8]>,
 
     #[mutex(PeerHolderMuClass<FifoDispatcher>)]
     pub mu: KMutex<PhantomMutex>,
 }
 
 impl FifoDispatcherState {
-    pub fn init(
+    /// Returns an initializer for the state of a new `FifoDispatcher`.
+    ///
+    /// # Safety
+    ///
+    /// `data` must come from `Box::into_raw(boxed).cast::<u8>()` for a `Box<[u8]>` of
+    /// `count * elem_size` bytes, and ownership of it transfers to the returned initializer.
+    pub unsafe fn init(
         holder: RefPtr<PeerHolder<FifoDispatcher>>,
         count: u32,
         elem_size: u32,
@@ -74,9 +81,10 @@ impl FifoDispatcherState {
     ) -> impl PinInit<Self, Infallible> {
         DISPATCHER_FIFO_CREATE_COUNT.add(1);
         let total_size = (count as usize) * (elem_size as usize);
-        // SAFETY: `data` points to a buffer allocated via Array::try_new_zeroed_slice of `total_size`
-        // bytes in FifoDispatcher::create and transferred via into_raw_parts on success.
-        let data_array = unsafe { Array::from_raw_parts(data, total_size) };
+        // SAFETY: By this function's contract, `data` is a `Box<[u8]>` of `total_size` bytes
+        // released with `Box::into_raw(boxed).cast::<u8>()`.
+        let data_array =
+            unsafe { Box::from_raw(core::ptr::slice_from_raw_parts_mut(data, total_size)) };
         pin_init!(Self {
             canary: Canary::new(),
             peered <- PeeredState::init(holder),
@@ -126,27 +134,40 @@ impl FifoDispatcher {
         let holder0 = PeerHolder::<Self>::create().map_err(|_| Status::NO_MEMORY)?;
         let holder1 = holder0.clone();
 
-        let data0 = Array::<u8>::try_new_zeroed_slice(total_size).map_err(|_| Status::NO_MEMORY)?;
-        let data1 = Array::<u8>::try_new_zeroed_slice(total_size).map_err(|_| Status::NO_MEMORY)?;
+        let data0 = Box::<[u8]>::try_new_zeroed_slice(total_size).map_err(|_| Status::NO_MEMORY)?;
+        let data1 = Box::<[u8]>::try_new_zeroed_slice(total_size).map_err(|_| Status::NO_MEMORY)?;
 
         let create_single = |holder: RefPtr<PeerHolder<Self>>,
-                             data: Array<u8>|
+                             data: Box<[u8]>|
          -> Result<KernelHandle<Self>, Status> {
-            let (data_ptr, _) = data.into_raw_parts();
-            // SAFETY: `holder` transfers an acquired reference count, `data_ptr` is a valid buffer
-            // from `into_raw_parts`, and `cpp_fifo_dispatcher_create` initializes `handle` on success.
-            let handle = unsafe {
+            let holder_ptr = RefPtr::into_raw(holder);
+            let data_ptr = Box::into_raw(data).cast::<u8>();
+            // SAFETY: `holder_ptr` transfers an acquired reference count, `data_ptr` is a valid
+            // buffer from `into_raw`, and `cpp_fifo_dispatcher_create` initializes `handle` on
+            // success.
+            let result = unsafe {
                 KernelHandle::create(|out| {
                     cpp_fifo_dispatcher_create(
-                        RefPtr::into_raw(holder) as *mut _,
+                        holder_ptr as *mut _,
                         count as u32,
                         elem_size as u32,
                         data_ptr,
                         out,
                     )
                 })
-            }?;
-            Ok(handle)
+            };
+            // Reclaim and free the raw pointers if creation failed.
+            if result.is_err() {
+                core::hint::cold_path();
+                // SAFETY: `cpp_fifo_dispatcher_create` failed without taking ownership of
+                // `holder_ptr` and `data_ptr`, which came from `RefPtr::into_raw` and
+                // `Box::into_raw` of a `Box<[u8]>` of `total_size` bytes above.
+                unsafe {
+                    drop(RefPtr::from_raw(holder_ptr));
+                    drop(Box::from_raw(core::ptr::slice_from_raw_parts_mut(data_ptr, total_size)));
+                }
+            }
+            result
         };
 
         let handle0 = create_single(holder0, data0)?;

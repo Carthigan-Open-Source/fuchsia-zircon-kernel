@@ -23,7 +23,7 @@ use core::fmt::Write;
 use core::pin::Pin;
 use debug::ltrace::KernelConsoleWriter;
 use debug::ltracef;
-use fbl::{Array, NameArray};
+use fbl::NameArray;
 use kalloc::Box;
 use ksync::{KMutex, guarded, lock};
 use lazy_init::LazyInit;
@@ -90,7 +90,7 @@ impl IoApic {
 #[guarded]
 pub struct IoApicState {
     /// Track all IO APICs in the system
-    pub io_apics: fbl::Array<IoApic>,
+    pub io_apics: Box<[IoApic]>,
     /// The first 16 global IRQs are identity mapped to the legacy ISA IRQs unless
     /// we are told otherwise.  This tracks the actual mapping.
     pub isa_overrides: [IoApicIsaOverride; NUM_ISA_IRQS],
@@ -331,12 +331,10 @@ pub fn apic_io_init_safe(io_apic_descs: &[IoApicDescriptor], overrides: &[IoApic
         ltracef!("ISA IRQ override for ISA IRQ {}, mapping to {}\n", isa_irq, o.global_irq);
     }
 
-    let io_apics = Array::from_box(io_apics_slice);
-
     // SAFETY: Called once during boot, serialized with respect to any other access.
     let _ = unsafe {
         Pin::static_ref(&IO_APIC_STATE).init_pin(pin_init::pin_init!(IoApicState {
-            io_apics: io_apics,
+            io_apics: io_apics_slice,
             isa_overrides: isa_overrides,
             lock <- KMutex::init(),
         }))

@@ -13,6 +13,7 @@ kernel_rust_mod("stall_rs") {
   deps = [
     "//sdk/rust/zx-status",
     "//sdk/rust/zx-types",
+    "//src/lib/kalloc",
     "//src/lib/ksync",
     "//src/lib/lazy_init:lazy_init_rs",
     "//src/lib/zr",
