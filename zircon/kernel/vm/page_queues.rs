@@ -3325,10 +3325,11 @@ mod tests {
         ActiveInactiveCounts, Counts, NUM_ACTIVE_QUEUES, NUM_OLDEST_QUEUES, NUM_RECLAIM,
         PageQueues, ReclaimCounts,
     };
+    use crate::arch_rs::InterruptDisableGuard;
+    use crate::kernel::percpu::PerCpu;
     use crate::platform_rs::timer::DurationMono;
     use crate::vm::page::{VmPage, VmPageObjectState, VmPagePtr, VmPageUnion};
     use crate::vm::page_state::VmPageState;
-    use crate::vm::page_state::bindings::vm_page_state;
     use crate::vm::vm_object_paged::VmObjectPaged;
     use crate::vm_unittests::test_helper::make_uncommitted_pager_vmo;
     use fbl::DoublyLinkedListContainable;
@@ -3338,17 +3339,44 @@ mod tests {
 
     const PAGE_SIZE: u64 = PAGE_SIZE_USIZE as u64;
 
+    /// Initializes a synthetic, uncounted `FREE` test page in `OBJECT` state without touching
+    /// global per-CPU `vm_page_counts`. Callers must only pass pages not registered via
+    /// `add_to_initial_count`, and must not pass the returned page to counted `VmPage::set_state*`
+    /// transitions or free it to the PMM.
     fn initialize_test_page(page: &mut VmPage) -> VmPagePtr {
         debug_assert!(!page.get_node().in_container());
-        // Pages are constructed in the FREE state
+        // Pages are constructed in the FREE state.
         debug_assert!(page.is_free());
-        // SAFETY: We hold a mutable reference to page and so have exclusive ownership.
+        // SAFETY: We hold `&mut VmPage`, so `page` is valid, non-null, and exclusively accessed.
+        // `state_union` is initialized to the matching `OBJECT` variant immediately below before
+        // any code inspects `page.state()`.
         unsafe {
-            page.set_state(VmPageState(vm_page_state::OBJECT));
+            page.set_state_uncounted(VmPageState::OBJECT);
             *page.state_union.get() =
                 VmPageUnion { object: core::mem::ManuallyDrop::new(VmPageObjectState::default()) };
             VmPagePtr::from_raw(core::ptr::from_ref(page).cast_mut()).unwrap()
         }
+    }
+
+    /// Tests that `initialize_test_page` leaves global per-CPU `vm_page_counts` unchanged.
+    #[test]
+    fn pq_initialize_test_page_uncounted() {
+        let snapshot = || -> [i64; VmPageState::COUNT] {
+            let counts = &PerCpu::get_current().vm_page_counts;
+            core::array::from_fn(|i| counts.by_state[i].load())
+        };
+
+        let mut test_page = VmPage::default();
+        let (before, after) = {
+            let _irqd = InterruptDisableGuard::new();
+            let before = snapshot();
+            let _ptr = initialize_test_page(&mut test_page);
+            let after = snapshot();
+            (before, after)
+        };
+
+        expect_true!(test_page.state() == VmPageState::OBJECT);
+        expect_true!(before == after);
     }
 
     /// Tests adding and removing pages from page queues.

@@ -509,6 +509,26 @@ impl VmPage {
         counts.by_state[new_state.index()].fetch_add(1);
     }
 
+    /// Sets `self.state_priv` to `new_state` without updating per-CPU `vm_page_counts`.
+    ///
+    /// Intended for synthetic test pages (such as [`VmPage::default`]) that were never registered
+    /// via [`add_to_initial_count`]. Callers must not pass such pages to counted `set_state*`
+    /// transitions without returning them to `new_state`, nor free them to the PMM.
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure `state_union` is consistent with `new_state` before any access that
+    /// relies on `self.state()` to identify the active union variant.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `new_state.index() >= VmPageState::COUNT`.
+    #[cfg(ktest)]
+    pub(super) unsafe fn set_state_uncounted(&mut self, new_state: VmPageState) {
+        assert!(new_state.index() < VmPageState::COUNT);
+        *self.state_priv.get_mut() = new_state.as_raw();
+    }
+
     /// Sets the `VmPageState` of every page yielded by `pages` to `new_state`, batching per-CPU
     /// `vm_page_counts` atomic RMW updates across contiguous runs of pages sharing the same
     /// observed old state.
