@@ -28,7 +28,7 @@ unsigned long strtoul(const char *nptr, char **endptr, int base) {
     nptr++;
   }
 
-  if ((base == 0 || base == 16) && nptr[0] == '0' && nptr[1] == 'x') {
+  if ((base == 0 || base == 16) && nptr[0] == '0' && (nptr[1] == 'x' || nptr[1] == 'X')) {
     base = 16;
     nptr += 2;
   } else if (base == 0 && nptr[0] == '0') {
