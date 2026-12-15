@@ -27,6 +27,7 @@ kernel_rust_mod("generic-arm-rs") {
     "//zircon/kernel/lib/init:init_rust",
     "//zircon/kernel/phys/handoff:handoff-rs",
   ]
+  test_deps = [ "//zircon/kernel/lib/unittest:unittest-rs" ]
 }
 
 group("generic-arm") {

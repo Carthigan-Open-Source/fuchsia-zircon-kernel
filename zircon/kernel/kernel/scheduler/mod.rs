@@ -502,6 +502,13 @@ impl ScopedCpuIdleState {
         set_cpu_idle_state(cpu, CpuIdleState::Idle(state_index));
         Self(cpu)
     }
+
+    /// Updates the published idle state index for this guard's CPU while remaining idle (for
+    /// example, when platform entry demotes a domain primary state to a per-CPU fallback).
+    #[inline]
+    pub fn update(&self, state_index: u8) {
+        set_cpu_idle_state(self.0, CpuIdleState::Idle(state_index));
+    }
 }
 
 impl Drop for ScopedCpuIdleState {

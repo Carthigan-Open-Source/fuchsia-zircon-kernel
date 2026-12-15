@@ -156,7 +156,10 @@ enum PowerStateFormat {
 
 /// Returns true iff `power_state` is a "powerdown" power_state (as opposed to a standby or
 /// retention state) under `power_state_format`.
-fn psci_is_powerdown_power_state(power_state_format: PowerStateFormat, power_state: u32) -> bool {
+fn is_powerdown_power_state_for_format(
+    power_state_format: PowerStateFormat,
+    power_state: u32,
+) -> bool {
     match power_state_format {
         // In the original format, StateType is bit-16. If StateType is 1, it's a powerdown state.
         PowerStateFormat::Original => (power_state & (1 << 16)) != 0,
@@ -446,7 +449,7 @@ fn parse_cpu_suspend_power_states(
         let skip = (flags & !KNOWN_FLAGS) != 0;
 
         let is_powerdown_state =
-            psci_is_powerdown_power_state(power_state_format, elem.power_state);
+            is_powerdown_power_state_for_format(power_state_format, elem.power_state);
         dprintf!(
             INFO,
             "  id=0x{:x}, power_state=0x{:x}, flags=0x{:x}, powerdown={}{}\n",
@@ -712,6 +715,17 @@ pub fn psci_select_cpu_suspend_power_state(scope: PsciCpuSuspendMaxScope, last: 
     let target_cpu = state().power_states.target_cpu;
     debug_assert!(target_cpu.is_some());
     target_cpu.expect("no CPU_SUSPEND power_state targets the calling CPU").value
+}
+
+/// Returns true iff `power_state` specifies a powerdown state (rather than standby or
+/// retention) under the active PSCI `power_state` format.
+///
+/// # Panics
+///
+/// If PSCI `CPU_SUSPEND` was not initialized (for example, when
+/// [`psci_is_cpu_suspend_supported`] returns `false`).
+pub fn psci_is_powerdown_power_state(power_state: u32) -> bool {
+    is_powerdown_power_state_for_format(state().power_state_format, power_state)
 }
 
 /// Returns true if a [`psci_cpu_suspend`] might result in a powerdown event for the calling CPU.
@@ -1549,11 +1563,24 @@ mod tests {
         let live_count = psci_get_cpu_suspend_states(&mut out);
         if !psci_is_cpu_suspend_supported() {
             assert_eq!(live_count, 0);
+        } else {
+            assert_false!(super::psci_is_powerdown_power_state(0));
+            let powerdown_bit = match state().power_state_format {
+                PowerStateFormat::Original => 1u32 << 16,
+                _ => 1u32 << 30,
+            };
+            assert_true!(super::psci_is_powerdown_power_state(powerdown_bit));
         }
         let written = live_count.min(out.len());
         for state in &out[..written] {
             if max_cpus < u64::BITS {
                 assert_eq!(state.cpu_mask >> max_cpus, 0);
+            }
+            if psci_is_cpu_suspend_supported() {
+                assert_eq!(
+                    super::psci_is_powerdown_power_state(state.power_state),
+                    state.is_powerdown
+                );
             }
         }
         if written < out.len() {

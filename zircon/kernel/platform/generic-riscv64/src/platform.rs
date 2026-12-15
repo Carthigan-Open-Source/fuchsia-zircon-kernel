@@ -147,6 +147,11 @@ pub fn platform_supports_suspend_cpu() -> bool {
     false
 }
 
+/// Whether this platform supports runtime CPU idle.
+pub fn platform_supports_cpu_idle() -> bool {
+    false
+}
+
 /// Suspending a CPU is not supported on this platform.
 pub fn platform_suspend_cpu(
     _allow_domain_power_down: PlatformAllowDomainPowerDown,

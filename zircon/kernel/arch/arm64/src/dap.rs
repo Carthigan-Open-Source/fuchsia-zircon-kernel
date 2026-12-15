@@ -1151,6 +1151,15 @@ fn enabled_daps() -> Option<&'static [DebugPort]> {
     Some(daps)
 }
 
+/// Returns true if `arm_dap_init` configured DAP apertures for this SoC.
+///
+/// Unlike [`arm64_dap_is_enabled`], this is stable once `LK_INIT_LEVEL_ARCH` completes and
+/// becomes `true` before secondary CPUs finish `arm_dap_init_percpu`.
+#[must_use]
+pub fn arm64_dap_is_configured() -> bool {
+    !dap_apertures().is_empty()
+}
+
 /// Returns true if DAP ports have been detected and initialized for all the CPUs. When it does,
 /// every CPU below `max_num_cpus()` has run `arm_dap_init_percpu`, so it has started.
 #[must_use]

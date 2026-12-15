@@ -128,6 +128,11 @@ pub fn platform_supports_suspend_cpu() -> bool {
     false
 }
 
+/// Returns true iff this platform supports runtime CPU idle.
+pub fn platform_supports_cpu_idle() -> bool {
+    false
+}
+
 /// Suspends the calling CPU.
 pub fn platform_suspend_cpu(_allow_domain: PlatformAllowDomainPowerDown) -> Result<(), Status> {
     Err(Status::NOT_SUPPORTED)

@@ -4237,4 +4237,20 @@ mod tests {
             later_now.raw_value()
         );
     }
+
+    /// Verifies `ScopedCpuIdleState::update` narrows published idle states while remaining idle.
+    #[test]
+    fn test_scoped_cpu_idle_state_update() {
+        let _irqd = InterruptDisableGuard::new();
+        let local_cpu = curr_cpu_num();
+        {
+            let scoped = ScopedCpuIdleState::enter(local_cpu, 2);
+            unittest::expect_true!(peek_cpu_idle_state(local_cpu) == CpuIdleState::Idle(2));
+            scoped.update(1);
+            unittest::expect_true!(peek_cpu_idle_state(local_cpu) == CpuIdleState::Idle(1));
+            scoped.update(0);
+            unittest::expect_true!(peek_cpu_idle_state(local_cpu) == CpuIdleState::Idle(0));
+        }
+        unittest::expect_true!(peek_cpu_idle_state(local_cpu) == CpuIdleState::Active);
+    }
 }

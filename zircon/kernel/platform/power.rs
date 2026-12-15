@@ -8,11 +8,14 @@
 #[cfg(console_enabled)]
 use crate::console::{CMD_AVAIL_ALWAYS, CMD_FLAG_PANIC, CmdArgs, static_command};
 use crate::jtrace::jtrace_invalidate;
+use crate::kernel::scheduler::ScopedCpuIdleState;
 use crate::kernel::types::cpu_num_t;
 use crate::pdev_power::PowerCpuState;
 use crate::pdev_watchdog::{hw_watchdog_pet, hw_watchdog_set_enabled};
 use crate::persistent_debuglog_rs::persistent_dlog_invalidate;
 use crate::platform_rs::crashlog::PlatformCrashlog;
+use crate::platform_rs::timer::DurationMono;
+use crate::power_management::IdlePowerState;
 use boot_options::BootOptions;
 #[cfg(console_enabled)]
 use core::ffi::{CStr, c_int};
@@ -115,6 +118,52 @@ pub enum PlatformAllowDomainPowerDown {
     Yes,
 }
 
+/// Outcome of entering a platform runtime CPU idle state via [`platform_enter_cpu_idle`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CpuIdleOutcome {
+    /// Index within the submitted `candidates` slice whose idle state was entered.
+    pub candidate_pos: u8,
+    /// For a multi-CPU domain state (`scope_cpu_mask.count_ones() > 1`), `true` when all online
+    /// peers in that domain were already in a compatible domain-eligible idle state at entry.
+    pub domain_last_cpu: bool,
+    /// `true` when the platform or firmware rejected at least one deeper candidate before
+    /// `candidate_pos` succeeded.
+    pub denied_by_platform: bool,
+}
+
+/// Reason why [`platform_enter_cpu_idle`] returned without entering any platform idle state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CpuIdleError {
+    /// No candidate remained eligible after re-checking peer idle state, peer deadlines, or
+    /// runtime-disabled states.
+    Canceled,
+    /// Platform or firmware rejected every attempted candidate (for example, ARM64 PSCI
+    /// `ACCESS_DENIED` or `INVALID_ARGS`).
+    Denied,
+    /// Platform hardware-preparation or entry failure (for example, `Status::NOT_SUPPORTED`).
+    Platform(Status),
+}
+
+impl CpuIdleError {
+    /// Returns `true` when the failure represents a platform or firmware state denial.
+    #[inline]
+    pub const fn is_denied(self) -> bool {
+        matches!(self, Self::Denied)
+    }
+}
+
+/// Token produced by [`platform_prepare_cpu_idle`] representing a pre-checked runtime CPU idle
+/// transition to be executed by [`platform_enter_cpu_idle`].
+#[cfg(target_arch = "aarch64")]
+pub type PreparedCpuIdle = crate::generic_arm::platform::PreparedPsciIdle;
+
+/// Uninhabited placeholder on platforms without runtime CPU idle support (`!Send + !Sync`,
+/// matching the ARM64 type) where [`platform_prepare_cpu_idle`] returns
+/// `Err(Status::NOT_SUPPORTED)`.
+#[cfg(not(target_arch = "aarch64"))]
+#[derive(Debug)]
+pub struct PreparedCpuIdle(core::convert::Infallible, core::marker::PhantomData<*mut ()>);
+
 /// Whether [`platform_panic_start_with_option`] should halt other CPUs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PanicStartHaltOtherCpus {
@@ -139,6 +188,24 @@ pub fn platform_supports_suspend_cpu() -> bool {
     #[cfg(target_arch = "riscv64")]
     {
         crate::generic_riscv64::platform::platform_supports_suspend_cpu()
+    }
+}
+
+/// Returns `true` iff this platform supports runtime CPU idle via [`platform_prepare_cpu_idle`]
+/// and [`platform_enter_cpu_idle`].
+#[inline]
+pub fn platform_supports_cpu_idle() -> bool {
+    #[cfg(target_arch = "aarch64")]
+    {
+        crate::generic_arm::platform_supports_cpu_idle()
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        crate::platform_pc::power::platform_supports_cpu_idle()
+    }
+    #[cfg(target_arch = "riscv64")]
+    {
+        crate::generic_riscv64::platform::platform_supports_cpu_idle()
     }
 }
 
@@ -202,6 +269,115 @@ pub unsafe fn platform_suspend_cpu(
     #[cfg(target_arch = "riscv64")]
     {
         crate::generic_riscv64::platform::platform_suspend_cpu(allow_domain)
+    }
+}
+
+/// Pre-checks platform runtime CPU idle eligibility for `candidates` (ordered deepest to
+/// shallowest with strictly narrowing coordination scopes, at most
+/// [`crate::power_management::MAX_IDLE_SELECTION_CANDIDATES`] entries) prior to publishing deep
+/// idle state or modifying hardware state.
+///
+/// Return contract:
+/// - `Ok(Some(prepared))` when at least one platform-supported candidate may be eligible; the
+///   returned [`PreparedCpuIdle`] token is bound to the calling CPU (`!Send + !Sync`) and upholds
+///   the platform initialization and CPU-bounds invariants required by [`platform_enter_cpu_idle`].
+/// - `Ok(None)` when `candidates` is empty or contains no currently eligible platform-supported
+///   candidate (for example, all candidates are unsupported by this platform, disabled, debug-gated,
+///   or blocked by active domain peers), allowing the caller to remain in shallow architectural
+///   idle.
+/// - `Err(Status::INVALID_ARGS)` when `candidates.len()` exceeds
+///   `MAX_IDLE_SELECTION_CANDIDATES`.
+/// - `Err(Status::NOT_SUPPORTED)` when runtime CPU idle is unsupported on this platform or the
+///   calling CPU index is out of range.
+///
+/// # Safety
+///
+/// Must be called after `LK_INIT_LEVEL_THREADING` on a kernel-only thread pinned to the calling
+/// CPU with both interrupts and preemption disabled.
+#[inline]
+pub unsafe fn platform_prepare_cpu_idle(
+    candidates: &[IdlePowerState],
+) -> Result<Option<PreparedCpuIdle>, Status> {
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: Caller guarantees post-`LK_INIT_LEVEL_THREADING` execution on a pinned
+        // kernel-only thread with interrupts and preemption disabled, matching
+        // `generic_arm::platform::platform_prepare_psci_idle`.
+        unsafe { crate::generic_arm::platform::platform_prepare_psci_idle(candidates) }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let _ = candidates;
+        Err(Status::NOT_SUPPORTED)
+    }
+}
+
+/// Enters a runtime platform CPU idle state resolved by [`platform_prepare_cpu_idle`], updating
+/// `idle_state` when platform coordination or denial narrows the active state.
+///
+/// When the calling CPU is the last online core entering a multi-CPU domain candidate with at
+/// least one other online CPU in `scope_cpu_mask`, `domain_peer_remaining(scope_cpu_mask)` is
+/// queried after synchronizing peer idle visibility with the platform coordination mask to verify
+/// that the earliest remaining peer sleep satisfies the state's minimum effective sleep; otherwise
+/// the immediate idle entry cascades to a shallower candidate while preserving this CPU's
+/// compatible domain vote. When no other online peer exists in `scope_cpu_mask`, the peer-deadline
+/// check short-circuits to allowed without invoking `domain_peer_remaining`.
+///
+/// Return contract:
+/// - `Ok(CpuIdleOutcome)` when entering `candidate_pos` succeeded (possibly after cascading past
+///   denied deeper candidates).
+/// - `Err(CpuIdleError::Canceled)` when no candidate remains eligible after re-checking peers,
+///   peer deadlines, and disabled states.
+/// - `Err(CpuIdleError::Denied)` when the platform or firmware rejected every attempted candidate.
+/// - `Err(CpuIdleError::Platform(status))` on hardware-preparation or entry failure (such as
+///   `Status::NOT_SUPPORTED`).
+///
+/// If this function updated `idle_state` to a deep state before returning `Err`, it resets
+/// `idle_state` to `0` prior to returning. Callers should initialize `idle_state` to `0` so early
+/// `Err` returns before entry (or a subsequent shallow idle fallback under the same guard) never
+/// advertise a rejected deep state.
+///
+/// On the rare path where a platform permanently disables an invalid state, a one-time
+/// `dprintf!(CRITICAL, ...)` runs after hardware restoration. In normal runtime
+/// (`!dlog_bypass()`), signaling the debuglog notifier can set a local pending preemption before
+/// returning `Ok` or `Err`; callers handling `Err` must re-check `preempts_pending()` (or return
+/// to the idle loop) before falling back to shallow architectural idle.
+///
+/// # Safety
+///
+/// Must be called after `LK_INIT_LEVEL_THREADING` on the same CPU that created `prepared` (without
+/// re-enabling interrupts or preemption in between), on a kernel-only thread (no attached user
+/// `VmAspace`; see [`platform_suspend_cpu`] for the `arm64` `TTBR0_EL1` requirement), with
+/// `TimerLock`, `DLog` / `DputcSpinLock`, and scheduler / `WaitQueue` chain locks not held,
+/// `idle_state` entered for the calling CPU, a wakeup interrupt source configured, and a
+/// `domain_peer_remaining` callback that preserves interrupts/preemption disabled and does not
+/// acquire forbidden locks.
+#[inline]
+pub unsafe fn platform_enter_cpu_idle(
+    prepared: PreparedCpuIdle,
+    idle_state: &ScopedCpuIdleState,
+    domain_peer_remaining: impl FnMut(u64) -> DurationMono,
+) -> Result<CpuIdleOutcome, CpuIdleError> {
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: Caller guarantees post-`LK_INIT_LEVEL_THREADING` execution on the CPU that
+        // created `prepared` with interrupts and preemption kept disabled, kernel-only thread (no
+        // attached user `VmAspace`), `TimerLock`/`DLog`/`DputcSpinLock`/scheduler chain locks not
+        // held, `idle_state` entered for the calling CPU, a wakeup interrupt source configured,
+        // and a non-blocking `domain_peer_remaining` callback, matching
+        // `generic_arm::platform::platform_enter_psci_idle`.
+        unsafe {
+            crate::generic_arm::platform::platform_enter_psci_idle(
+                prepared,
+                idle_state,
+                domain_peer_remaining,
+            )
+        }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let _ = (idle_state, domain_peer_remaining);
+        match prepared.0 {}
     }
 }
 

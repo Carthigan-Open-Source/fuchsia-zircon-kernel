@@ -522,19 +522,33 @@ pub fn platform_shutdown_timer() {
     let _ = unsafe { mask_interrupt(InterruptVector(TIMER_IRQ.load(Ordering::Relaxed))) };
 }
 
-/// Suspend the platform timer for the calling CPU.
+/// Saves the calling CPU's `CNTKCTL_EL1` register (which holds event-stream state and EL0 counter
+/// access permissions) across a core power-down state.
 ///
 /// It is an error to call this function with interrupts enabled.
-pub fn platform_suspend_timer_curr_cpu() -> Result<(), Status> {
+#[inline]
+pub fn platform_save_cntkctl_curr_cpu() {
     debug_assert!(ints_disabled());
-
-    // Save the cntkctl_el1 register, which includes the event stream state and
-    // whether EL0 can read PCT.
     PerCpu::get_current()
         .resume_state
         .cntkctl_el1
         .store(TIMER_REG_CNTKCTL.read(), Ordering::Relaxed);
+}
 
+/// Restores the calling CPU's `CNTKCTL_EL1` register saved by [`platform_save_cntkctl_curr_cpu`].
+///
+/// It is an error to call this function with interrupts enabled.
+#[inline]
+pub fn platform_restore_cntkctl_curr_cpu() {
+    debug_assert!(ints_disabled());
+    TIMER_REG_CNTKCTL.write(PerCpu::get_current().resume_state.cntkctl_el1.load(Ordering::Relaxed));
+}
+
+/// Suspend the platform timer for the calling CPU.
+///
+/// It is an error to call this function with interrupts enabled.
+pub fn platform_suspend_timer_curr_cpu() -> Result<(), Status> {
+    platform_save_cntkctl_curr_cpu();
     write_ctl(0);
 
     // SAFETY: The interrupt controller ops are registered before CPU suspend, and `TIMER_IRQ`
@@ -546,9 +560,7 @@ pub fn platform_suspend_timer_curr_cpu() -> Result<(), Status> {
 ///
 /// It is an error to call this function with interrupts enabled.
 pub fn platform_resume_timer_curr_cpu() -> Result<(), Status> {
-    debug_assert!(ints_disabled());
-
-    TIMER_REG_CNTKCTL.write(PerCpu::get_current().resume_state.cntkctl_el1.load(Ordering::Relaxed));
+    platform_restore_cntkctl_curr_cpu();
 
     // SAFETY: The interrupt controller ops are registered before CPU resume, and `TIMER_IRQ`
     // holds the vector chosen by `arm_generic_timer_init`.

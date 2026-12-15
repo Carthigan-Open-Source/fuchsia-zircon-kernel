@@ -9,6 +9,7 @@
 //! CPU and system suspend through PSCI, CPU topology and secondary CPU bring-up, the resource
 //! ranges, and the panic and halt paths.
 
+use crate::arch_rs::arm64::dap::arm64_dap_is_configured;
 use crate::arch_rs::arm64::{
     MPIDR_EL1_RAW, arch_curr_cpu_num, arch_max_num_cpus, arch_mp_cpu_unplug,
     arch_mp_prep_cpu_unplug, arch_mp_send_ipi, arch_register_mpid, arch_set_num_cpus,
@@ -16,7 +17,10 @@ use crate::arch_rs::arm64::{
     arm64_secondary_start_paddr, clean_dcache_range, cpu_num_to_mpidr, wfi,
 };
 use crate::arch_rs::{disable_ints, ints_disabled};
-use crate::arm_generic_timer::{platform_resume_timer_curr_cpu, platform_suspend_timer_curr_cpu};
+use crate::arm_generic_timer::{
+    platform_restore_cntkctl_curr_cpu, platform_resume_timer_curr_cpu,
+    platform_save_cntkctl_curr_cpu, platform_suspend_timer_curr_cpu,
+};
 use crate::backtrace::Backtrace;
 #[cfg(console_enabled)]
 use crate::console::panic_shell_start;
@@ -27,9 +31,12 @@ use crate::jtrace::{
     TARGET_PERSISTENT_BUFFER_SIZE as JTRACE_TARGET_PERSISTENT_BUFFER_SIZE, TraceBufferType,
     jtrace_dump, jtrace_set_location,
 };
+use crate::kernel::align::{CpuAligned, cpu_align_exclusive};
 use crate::kernel::cpu_distance_map::CpuDistanceMap;
 use crate::kernel::mp::{MpIpi, MpIpiTarget, SMP_MAX_CPUS, get_online_mask};
+use crate::kernel::percpu::PerCpu;
 use crate::kernel::relaxed_atomic::RelaxedAtomicBool;
+use crate::kernel::scheduler::ScopedCpuIdleState;
 use crate::kernel::thread::{self, ThreadPtr};
 use crate::kernel::types::{BOOT_CPU_ID, cpu_mask_t, cpu_num_t, cpu_num_to_mask};
 use crate::lockup_detector::{lockup_percpu_init, lockup_percpu_shutdown};
@@ -49,27 +56,33 @@ use crate::platform_rs::crashlog::PlatformCrashlog;
 use crate::platform_rs::debug::platform_serial_drain_tx;
 use crate::platform_rs::mapped_crashlog::MappedCrashlog;
 use crate::platform_rs::power::{
-    PlatformAllowDomainPowerDown, PlatformHaltAction, ZirconCrashReason,
+    CpuIdleError, CpuIdleOutcome, PlatformAllowDomainPowerDown, PlatformHaltAction,
+    ZirconCrashReason,
 };
 use crate::platform_rs::timer::{
     DurationMono, current_boot_time, current_mono_time, timer_current_boot_ticks,
 };
+use crate::power_management::{
+    ControlInterface, IdlePowerState, MAX_IDLE_SELECTION_CANDIDATES, coordination_scope_mask,
+};
 use crate::psci::{
     CpuPoweredDown, PsciCpuSuspendMaxScope, PsciSuspendMode, psci_cpu_suspend,
-    psci_get_suspend_mode, psci_is_cpu_suspend_supported, psci_is_set_suspend_mode_supported,
-    psci_is_system_suspend_supported, psci_might_powerdown, psci_select_cpu_suspend_power_state,
-    psci_set_suspend_mode, psci_system_suspend,
+    psci_get_suspend_mode, psci_is_cpu_suspend_supported, psci_is_powerdown_power_state,
+    psci_is_set_suspend_mode_supported, psci_is_system_suspend_supported, psci_might_powerdown,
+    psci_select_cpu_suspend_power_state, psci_set_suspend_mode, psci_system_suspend,
 };
 use crate::vm::pmm;
 use crate::{debuglog_rs as debuglog, persistent_debuglog_rs as persistent_debuglog, topology};
 use boot_options::BootOptions;
 use core::ffi::c_void;
+use core::marker::PhantomData;
 use core::pin::Pin;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use debug::{dprintf, ltracef};
 use kprint::kprint;
 use lazy_init::{LazyInit, NoCheck};
 use phys_handoff::Handoff;
+use zr::static_assert;
 use zx_status::Status;
 use zx_types::{
     ARM_SMC_SERVICE_CALL_NUM_MAX, ZX_RSRC_KIND_IRQ, ZX_RSRC_KIND_MMIO, ZX_RSRC_KIND_SMC,
@@ -101,8 +114,118 @@ static CPU_SUSPEND_SUPPORTED: RelaxedAtomicBool = RelaxedAtomicBool::new(false);
 /// the secondary CPUs start, and never afterwards.
 static SYSTEM_SUSPEND_SUPPORTED: RelaxedAtomicBool = RelaxedAtomicBool::new(false);
 
+/// Whether ARM64 DAP apertures were configured at `LK_INIT_LEVEL_ARCH`. Written once on the boot
+/// CPU in [`platform_init`] before secondary CPUs start, and never afterwards.
+///
+/// Runtime PSCI idle leaves per-CPU lockup heartbeats active, so power-down PSCI states are
+/// skipped whenever DAP is configured to preserve `arm64_dap_read_processor_state`'s contract
+/// that target CPUs remain powered up during fatal diagnostics.
+/// TODO(https://fxbug.dev/594475776): Lift this restriction once runtime idle coordinates with
+/// lockup heartbeats or DAP power-down guards.
+static DAP_CONFIGURED: RelaxedAtomicBool = RelaxedAtomicBool::new(false);
+
 /// Used for `platform_suspend_cpu` coordination.
 static CONTROL_REGION: LazyInit<ControlRegion, NoCheck> = LazyInit::uninit();
+
+cpu_align_exclusive! {
+    /// Bitmask of CPUs currently entering or residing in a runtime PSCI idle state via
+    /// [`platform_enter_psci_idle`], paired with each CPU's governor-selected `scope_cpu_mask` in
+    /// [`PSCI_IDLE_VOTED_SCOPES`] so peers that selected only a per-CPU state (because their timer
+    /// horizon is shorter than the domain break-even residency) block OS-initiated domain
+    /// power-down.
+    ///
+    /// `Acquire`/`Release`/`AcqRel` suffice: each CPU stores its scope (`Release`) before setting
+    /// its bit (`fetch_or(..., AcqRel)`) and clears its scope (`Release`) before
+    /// `fetch_and(..., AcqRel)`; peers seeing a set bit synchronize via the `PSCI_IDLE_CPU_MASK`
+    /// release sequence, and any entry/exit race is resolved by PSCI `DENIED`/`INVALID_ARGS`
+    /// cascade.
+    static PSCI_IDLE_CPU_MASK: AtomicU64 = AtomicU64::new(0);
+}
+static PSCI_IDLE_VOTED_SCOPES: [CpuAligned<AtomicU64>; SMP_MAX_CPUS] =
+    [const { CpuAligned::new(AtomicU64::new(0)) }; SMP_MAX_CPUS];
+
+/// Maximum number of distinct PSCI `power_state` IDs permanently disabled after firmware returns
+/// `Status::INVALID_ARGS` on a per-CPU state or under platform-coordinated mode.
+const MAX_DISABLED_PSCI_STATES: usize = 16;
+
+/// Lock-free append-only set (up to [`MAX_DISABLED_PSCI_STATES`] entries) of PSCI `power_state`
+/// IDs permanently skipped after firmware rejects them with `Status::INVALID_ARGS` in a context
+/// where sibling low-power state incompatibility cannot occur (`!osi_enabled || scope_cpu_mask ==
+/// 0`).
+///
+/// Each slot holds `0` when unoccupied or `(OCCUPIED_BIT | u64::from(power_state))` once
+/// populated so `power_state == 0` is distinguishable from an empty slot.
+struct DisabledPsciStates {
+    slots: [AtomicU64; MAX_DISABLED_PSCI_STATES],
+}
+
+impl DisabledPsciStates {
+    const OCCUPIED_BIT: u64 = 1u64 << 32;
+
+    const fn new() -> Self {
+        Self { slots: [const { AtomicU64::new(0) }; MAX_DISABLED_PSCI_STATES] }
+    }
+
+    #[inline]
+    const fn encode(power_state: u32) -> u64 {
+        Self::OCCUPIED_BIT | (power_state as u64)
+    }
+
+    /// Returns `true` if `power_state` has been permanently disabled.
+    #[inline]
+    fn contains(&self, power_state: u32) -> bool {
+        let encoded = Self::encode(power_state);
+        // `Relaxed` suffices: slots guard no external non-atomic payload and transition
+        // `0 -> encoded` at most once; a concurrent insert race only delays observing the newly
+        // disabled state until a subsequent check.
+        self.slots
+            .iter()
+            .map(|slot| slot.load(Ordering::Relaxed))
+            .take_while(|&v| v != 0)
+            .any(|v| v == encoded)
+    }
+
+    /// Records `power_state` as permanently disabled. Returns `true` when this call newly inserted
+    /// `power_state` (and `false` if already present or the fixed table is full).
+    #[cold]
+    fn insert(&self, power_state: u32) -> bool {
+        let encoded = Self::encode(power_state);
+        for slot in &self.slots {
+            // Strong CAS is required: `Err(_)` advances to the next slot, so a spurious failure
+            // on an empty slot would leave a hole that stops `contains` early and allows
+            // duplicate entries. `AcqRel`/`Acquire` synchronizes with earlier slot writes so the
+            // populated prefix happens-before `insert` returns.
+            match slot.compare_exchange(0, encoded, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => return true,
+                Err(existing) if existing == encoded => return false,
+                Err(_) => {}
+            }
+        }
+        false
+    }
+}
+
+static DISABLED_PSCI_STATES: DisabledPsciStates = DisabledPsciStates::new();
+
+#[inline]
+fn is_psci_state_disabled_with(
+    disabled: &DisabledPsciStates,
+    dap_configured: bool,
+    is_powerdown: impl FnOnce(u32) -> bool,
+    power_state: u32,
+) -> bool {
+    disabled.contains(power_state) || (dap_configured && is_powerdown(power_state))
+}
+
+#[inline]
+fn is_psci_state_disabled(power_state: u32) -> bool {
+    is_psci_state_disabled_with(
+        &DISABLED_PSCI_STATES,
+        DAP_CONFIGURED.load(),
+        psci_is_powerdown_power_state,
+        power_state,
+    )
+}
 
 /// The platform's crashlog implementation, backed by the persistent RAM range
 /// that `allocate_persistent_ram` carves out for it.
@@ -203,6 +326,12 @@ pub unsafe fn platform_halt_cpu() -> ! {
 
 /// Returns true iff this platform supports [`platform_suspend_cpu`].
 pub fn platform_supports_suspend_cpu() -> bool {
+    CPU_SUSPEND_SUPPORTED.load()
+}
+
+/// Returns true iff this platform supports runtime CPU idle via [`platform_prepare_psci_idle`] and
+/// [`platform_enter_psci_idle`].
+pub fn platform_supports_cpu_idle() -> bool {
     CPU_SUSPEND_SUPPORTED.load()
 }
 
@@ -367,6 +496,938 @@ pub unsafe fn platform_suspend_cpu(
     );
 
     result.map(|_| ())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PsciEntryPlan {
+    /// Index within the `candidates` slice passed to [`resolve_psci_entry_plan`] to request.
+    candidate_pos: usize,
+    /// `true` when `candidates[candidate_pos]` is a multi-CPU domain state and all online peers
+    /// in its scope were already in a compatible domain-eligible idle state.
+    domain_last_cpu: bool,
+}
+
+/// Filters `idle_mask` down to CPUs in `required_scope` whose own governor-selected primary domain
+/// scope covers `required_scope` (`(peer_voted_scope & required_scope) == required_scope`).
+///
+/// A peer CPU whose own horizon only cleared a per-CPU state (`peer_voted_scope == 0`) or a
+/// narrower sub-domain must not allow the last arriving CPU to pull the wider domain into a state
+/// that will wake before break-even residency.
+fn filter_domain_eligible_idle_mask<F>(
+    idle_mask: u64,
+    required_scope: u64,
+    mut peer_voted_scope: F,
+) -> u64
+where
+    F: FnMut(usize) -> u64,
+{
+    if required_scope == 0 {
+        return 0;
+    }
+    let mut candidates = idle_mask & required_scope;
+    let mut eligible = 0u64;
+    while candidates != 0 {
+        let peer = candidates.trailing_zeros() as usize;
+        let peer_bit = 1u64 << peer;
+        candidates &= !peer_bit;
+        if (peer_voted_scope(peer) & required_scope) == required_scope {
+            eligible |= peer_bit;
+        }
+    }
+    eligible
+}
+
+#[inline]
+fn load_peer_voted_scope(peer: usize) -> u64 {
+    if peer < SMP_MAX_CPUS { PSCI_IDLE_VOTED_SCOPES[peer].get().load(Ordering::Acquire) } else { 0 }
+}
+
+/// Snapshot of cluster and PSCI coordination inputs used to select or retry a PSCI idle target.
+#[derive(Clone, Copy, Debug)]
+struct PsciEntryEnv {
+    cpu_bit: u64,
+    online_mask: u64,
+    idle_mask: u64,
+    osi_enabled: bool,
+    set_suspend_mode_supported: bool,
+}
+
+/// Callbacks queried by [`resolve_psci_entry_plan`] and [`plan_denied_retry`].
+struct PsciEntryQueries<F, D, P> {
+    peer_voted_scope: F,
+    is_disabled: D,
+    domain_peer_remaining: P,
+}
+
+/// Peer readiness state for a multi-CPU domain candidate relative to the calling CPU.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DomainPeerReadiness {
+    /// At least one online peer is active/ineligible, or the domain excludes the calling online CPU.
+    NotReady,
+    /// The calling CPU is the only online CPU in the domain (no online peers to query).
+    AllOffline,
+    /// At least one other online peer exists and every online peer is idle with a compatible vote.
+    AllIdle,
+}
+
+/// Maximum number of ordered runtime PSCI idle candidates packed into [`PreparedPsciIdle`].
+const MAX_PSCI_IDLE_CANDIDATES: usize = MAX_IDLE_SELECTION_CANDIDATES;
+static_assert!(MAX_PSCI_IDLE_CANDIDATES <= u8::MAX as usize);
+
+/// Compact PSCI `CPU_SUSPEND` target unpacked from an [`IdlePowerState`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PsciIdleTarget {
+    /// Raw 32-bit PSCI `power_state` argument passed to `CPU_SUSPEND`.
+    power_state: u32,
+    /// Bitmask of CPUs coordinated by a shared domain state (`0` for per-CPU states).
+    scope_cpu_mask: u64,
+    /// Sorted 0-based index of this state in `EnergyModel::idle_states`.
+    state_index: u8,
+    /// Original 0-based index in the caller's `candidates: &[IdlePowerState]` slice, preserved in
+    /// [`CpuIdleOutcome::candidate_pos`] even if unsupported entries were skipped while packing.
+    candidate_pos: u8,
+    /// Minimum remaining sleep duration required across all domain peers before the last core
+    /// entering a multi-CPU domain state may request it (`IdlePowerState::min_effective_sleep_ns`).
+    min_effective_sleep: DurationMono,
+}
+
+/// Ordered deepest-to-shallowest chain of PSCI runtime idle targets packed inside
+/// [`PreparedPsciIdle`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PsciIdleCandidates {
+    targets: [PsciIdleTarget; MAX_PSCI_IDLE_CANDIDATES],
+    len: u8,
+}
+
+impl PsciIdleCandidates {
+    #[inline]
+    const fn new() -> Self {
+        Self {
+            targets: [PsciIdleTarget {
+                power_state: 0,
+                scope_cpu_mask: 0,
+                state_index: 0,
+                candidate_pos: 0,
+                min_effective_sleep: DurationMono::ZERO,
+            }; MAX_PSCI_IDLE_CANDIDATES],
+            len: 0,
+        }
+    }
+
+    /// Appends a target (normalizing single-CPU `scope_cpu_mask` values to `0` via
+    /// [`coordination_scope_mask`]), returning `false` if the chain is already full.
+    #[inline]
+    fn push(&mut self, mut target: PsciIdleTarget) -> bool {
+        let idx = usize::from(self.len);
+        if idx >= MAX_PSCI_IDLE_CANDIDATES {
+            core::hint::cold_path();
+            return false;
+        }
+        target.scope_cpu_mask = coordination_scope_mask(target.scope_cpu_mask);
+        self.targets[idx] = target;
+        self.len += 1;
+        true
+    }
+
+    /// Packs `ControlInterface::ArmPsci` candidates with `u32` `power_state` arguments from
+    /// `states`, preserving each entry's original slice position in `candidate_pos`.
+    ///
+    /// Returns `Err(Status::INVALID_ARGS)` if `states.len() > MAX_PSCI_IDLE_CANDIDATES`.
+    fn from_idle_states(states: &[IdlePowerState]) -> Result<Self, Status> {
+        if states.len() > MAX_PSCI_IDLE_CANDIDATES {
+            core::hint::cold_path();
+            return Err(Status::INVALID_ARGS);
+        }
+        let mut out = Self::new();
+        for (pos, state) in states.iter().enumerate() {
+            if state.control() != ControlInterface::ArmPsci {
+                continue;
+            }
+            let Ok(power_state) = u32::try_from(state.control_argument()) else {
+                continue;
+            };
+            let Some(min_effective_sleep_ns) = state.min_effective_sleep_ns() else {
+                continue;
+            };
+            let pushed = out.push(PsciIdleTarget {
+                power_state,
+                scope_cpu_mask: state.scope_cpu_mask(),
+                state_index: state.state_index(),
+                candidate_pos: pos as u8,
+                min_effective_sleep: DurationMono::from_nanos(min_effective_sleep_ns),
+            });
+            debug_assert!(pushed);
+        }
+        Ok(out)
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[PsciIdleTarget] {
+        &self.targets[..usize::from(self.len)]
+    }
+
+    #[inline]
+    const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+}
+
+/// Returns `true` when `Status::INVALID_ARGS` (`PSCI_INVALID_PARAMETERS`) from `psci_cpu_suspend`
+/// unambiguously identifies a rejected `power_state` encoding rather than a transient OS-initiated
+/// sibling-state incompatibility race (per ARM PSCI DEN0022F.b §5.4.5, an OSI domain request may
+/// return `INVALID_PARAMETERS` if a sibling core rests in an incompatible local low-power state).
+#[inline]
+const fn should_disable_on_invalid_args(osi_enabled: bool, target: PsciIdleTarget) -> bool {
+    !osi_enabled || target.scope_cpu_mask == 0
+}
+
+/// Resolves which candidate in `candidates` (ordered deepest to shallowest with strictly narrowing
+/// coordination scopes) to request given `env` and `queries` (peer voted scopes, permanently
+/// disabled PSCI states, and per-scope earliest peer remaining sleep).
+///
+/// Walks `candidates` deepest to shallowest, skipping any state permanently disabled by
+/// `queries.is_disabled` (preserving original `candidate_pos` indices for wakeup accounting):
+///
+/// - A per-CPU candidate (`scope_cpu_mask == 0`) is always eligible (`domain_last_cpu: false`).
+/// - Any multi-CPU domain candidate whose `scope_cpu_mask` does not include the calling online CPU
+///   (`(scope_cpu_mask & env.online_mask & env.cpu_bit) == 0`) is skipped.
+/// - In OS-initiated mode (`env.osi_enabled`), a multi-CPU domain candidate is eligible only when
+///   every other online CPU in its `scope_cpu_mask` is idle with a voted scope covering that
+///   domain AND (when at least one online peer exists) `(queries.domain_peer_remaining)(scope)` is
+///   at least `target.min_effective_sleep`; otherwise the walk continues to the next narrower
+///   domain or per-CPU candidate while [`effective_voted_scope`] still preserves this CPU's
+///   compatible wider domain vote.
+/// - In platform-coordinated mode (`!env.osi_enabled`), a multi-CPU domain candidate is eligible
+///   only when firmware uses pure platform coordination (`!env.set_suspend_mode_supported`). Early
+///   cores (`!all_peers_idle`) forward their domain vote to firmware; the final core
+///   (`all_peers_idle`) additionally verifies `(queries.domain_peer_remaining)` meets
+///   `target.min_effective_sleep` (when at least one online peer exists) before triggering a
+///   domain entry.
+fn resolve_psci_entry_plan<F, D, P>(
+    candidates: &[PsciIdleTarget],
+    env: PsciEntryEnv,
+    queries: &mut PsciEntryQueries<F, D, P>,
+) -> Option<PsciEntryPlan>
+where
+    F: FnMut(usize) -> u64,
+    D: FnMut(u32) -> bool,
+    P: FnMut(u64) -> DurationMono,
+{
+    let peer_readiness_for = |scope: u64, peer_voted_scope: &mut F| -> DomainPeerReadiness {
+        let online_scope = scope & env.online_mask;
+        if (online_scope & env.cpu_bit) == 0 {
+            return DomainPeerReadiness::NotReady;
+        }
+        let other_online = online_scope & !env.cpu_bit;
+        if other_online == 0 {
+            return DomainPeerReadiness::AllOffline;
+        }
+        if (other_online & !env.idle_mask) == 0
+            && filter_domain_eligible_idle_mask(other_online, scope, peer_voted_scope)
+                == other_online
+        {
+            DomainPeerReadiness::AllIdle
+        } else {
+            DomainPeerReadiness::NotReady
+        }
+    };
+
+    for (pos, &target) in candidates.iter().enumerate() {
+        if (queries.is_disabled)(target.power_state) {
+            continue;
+        }
+        if target.scope_cpu_mask == 0 {
+            return Some(PsciEntryPlan { candidate_pos: pos, domain_last_cpu: false });
+        }
+        if !env.osi_enabled && env.set_suspend_mode_supported {
+            continue;
+        }
+        if (target.scope_cpu_mask & env.online_mask & env.cpu_bit) == 0 {
+            continue;
+        }
+
+        let readiness = peer_readiness_for(target.scope_cpu_mask, &mut queries.peer_voted_scope);
+        let all_peers_idle = readiness != DomainPeerReadiness::NotReady;
+        let domain_allowed = if env.osi_enabled {
+            match readiness {
+                DomainPeerReadiness::NotReady => false,
+                DomainPeerReadiness::AllOffline => true,
+                DomainPeerReadiness::AllIdle => {
+                    (queries.domain_peer_remaining)(target.scope_cpu_mask)
+                        >= target.min_effective_sleep
+                }
+            }
+        } else {
+            // Pure platform coordination (`!env.osi_enabled && !env.set_suspend_mode_supported`):
+            // a composite request also votes for every narrower domain level, so gate `target`
+            // (reusing `readiness` above) and each non-disabled narrower domain level in
+            // `candidates[pos + 1..]` for which this CPU is the last eligible idle core with at
+            // least one online peer.
+            let mut pc_allowed = match readiness {
+                DomainPeerReadiness::NotReady | DomainPeerReadiness::AllOffline => true,
+                DomainPeerReadiness::AllIdle => {
+                    (queries.domain_peer_remaining)(target.scope_cpu_mask)
+                        >= target.min_effective_sleep
+                }
+            };
+            if pc_allowed {
+                for &level in &candidates[pos + 1..] {
+                    if level.scope_cpu_mask == 0 || (queries.is_disabled)(level.power_state) {
+                        continue;
+                    }
+                    if peer_readiness_for(level.scope_cpu_mask, &mut queries.peer_voted_scope)
+                        == DomainPeerReadiness::AllIdle
+                        && (queries.domain_peer_remaining)(level.scope_cpu_mask)
+                            < level.min_effective_sleep
+                    {
+                        pc_allowed = false;
+                        break;
+                    }
+                }
+            }
+            pc_allowed
+        };
+
+        if domain_allowed {
+            return Some(PsciEntryPlan { candidate_pos: pos, domain_last_cpu: all_peers_idle });
+        }
+    }
+    None
+}
+
+/// Returns `(voted_scope, voted_state_index)` that an idle CPU should publish in
+/// [`PSCI_IDLE_VOTED_SCOPES`] and [`ScopedCpuIdleState`] when entering `candidates[entered_pos]`.
+///
+/// - Under OS-initiated coordination (`osi_enabled`), entering `candidates[entered_pos]` satisfies
+///   every non-disabled deeper candidate `c` in `candidates[..=entered_pos]` whose power-down
+///   requirement is met by `entered` (`!is_powerdown(c) || is_powerdown(entered)`), because PSCI
+///   rejects parent-domain power-down if any child core rests in a non-powerdown standby/retention
+///   state. The widest compatible candidate determines both `voted_scope` and `voted_state_index`.
+/// - Under platform-coordinated mode (`!osi_enabled`), firmware only receives a domain vote for
+///   `candidates[entered_pos]` itself.
+fn effective_voted_scope<F, D>(
+    candidates: &[PsciIdleTarget],
+    entered_pos: usize,
+    osi_enabled: bool,
+    mut is_powerdown: F,
+    mut is_disabled: D,
+) -> (u64, u8)
+where
+    F: FnMut(u32) -> bool,
+    D: FnMut(u32) -> bool,
+{
+    let entered = candidates[entered_pos];
+    if !osi_enabled {
+        return (entered.scope_cpu_mask, entered.state_index);
+    }
+
+    let entered_powerdown = is_powerdown(entered.power_state);
+    for &candidate in &candidates[..entered_pos] {
+        if is_disabled(candidate.power_state) {
+            continue;
+        }
+        if !is_powerdown(candidate.power_state) || entered_powerdown {
+            return (candidate.scope_cpu_mask, candidate.state_index);
+        }
+    }
+    (entered.scope_cpu_mask, entered.state_index)
+}
+
+/// Cursor tracking the currently attempted candidate index and the shallowest valid-vote floor
+/// across firmware-denial retries.
+#[derive(Clone, Copy, Debug)]
+struct PsciRetryCursor {
+    current_pos: usize,
+    valid_start: usize,
+}
+
+/// Next PSCI retry target and updated compatible domain vote (computed under a monotonically
+/// advancing `valid_start` floor) after firmware denies an entry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DeniedRetryPlan {
+    plan: PsciEntryPlan,
+    valid_start: usize,
+    voted_scope: u64,
+    voted_state_index: u8,
+}
+
+/// Resolves the next PSCI retry candidate and updated `(voted_scope, voted_state_index)` after
+/// `psci_cpu_suspend` returns `result` for `candidates[cursor.current_pos]`.
+///
+/// Tracks `valid_start` monotonically so a deeper candidate rejected with `Status::INVALID_ARGS`
+/// is never re-advertised if a shallower candidate later returns `Status::ACCESS_DENIED`.
+fn plan_denied_retry<F, D, P, G>(
+    candidates: &[PsciIdleTarget],
+    cursor: PsciRetryCursor,
+    result: Result<CpuPoweredDown, Status>,
+    env: PsciEntryEnv,
+    queries: &mut PsciEntryQueries<F, D, P>,
+    is_powerdown: G,
+) -> Option<DeniedRetryPlan>
+where
+    F: FnMut(usize) -> u64,
+    D: FnMut(u32) -> bool,
+    P: FnMut(u64) -> DurationMono,
+    G: FnMut(u32) -> bool,
+{
+    let is_denied = matches!(result, Err(Status::ACCESS_DENIED) | Err(Status::INVALID_ARGS));
+    let next_start = cursor.current_pos + 1;
+    if !is_denied || next_start >= candidates.len() {
+        return None;
+    }
+
+    let tail = &candidates[next_start..];
+    let tail_plan = resolve_psci_entry_plan(tail, env, queries)?;
+
+    let retry_pos = next_start + tail_plan.candidate_pos;
+    let next_valid_start =
+        if result == Err(Status::INVALID_ARGS) { next_start } else { cursor.valid_start };
+    let (voted_scope, voted_state_index) = effective_voted_scope(
+        &candidates[next_valid_start..],
+        retry_pos - next_valid_start,
+        env.osi_enabled,
+        is_powerdown,
+        &mut queries.is_disabled,
+    );
+    Some(DeniedRetryPlan {
+        plan: PsciEntryPlan {
+            candidate_pos: retry_pos,
+            domain_last_cpu: tail_plan.domain_last_cpu,
+        },
+        valid_start: next_valid_start,
+        voted_scope,
+        voted_state_index,
+    })
+}
+
+/// Token holding a pre-checked runtime PSCI idle transition bound to the calling CPU (`!Send +
+/// !Sync`) until executed by [`platform_enter_psci_idle`].
+///
+/// # Safety Invariant
+///
+/// Instances are constructed only by [`platform_prepare_psci_idle`], which guarantees:
+/// - `CPU_SUSPEND_SUPPORTED.load()` is `true` (so PSCI `CPU_SUSPEND`, `PerCpu`, the timer, and
+///   interrupt controller ops are initialized).
+/// - `cpu_idx < SMP_MAX_CPUS` and `cpu_idx < u64::BITS as usize`.
+/// - `cpu_bit == 1u64 << cpu_idx`.
+/// - `!candidates.is_empty()`.
+#[derive(Debug)]
+pub struct PreparedPsciIdle {
+    cpu_idx: usize,
+    cpu_bit: u64,
+    candidates: PsciIdleCandidates,
+    _not_send_sync: PhantomData<*mut ()>,
+}
+
+/// Pre-checks PSCI suspend-mode and peer-idle eligibility for `candidates` without publishing the
+/// calling CPU in [`PSCI_IDLE_CPU_MASK`] yet.
+///
+/// Deferring the [`PSCI_IDLE_CPU_MASK`] update until [`platform_enter_psci_idle`] finishes local
+/// `CNTKCTL_EL1` save and GIC CPU-interface teardown narrows the window in which sibling cores
+/// observe this CPU as idle and request a domain `CPU_SUSPEND` before this CPU reaches EL3; any
+/// remaining race is resolved by firmware returning `DENIED` and cascading down the remaining
+/// candidates.
+///
+/// Return contract:
+/// - `Ok(Some(prepared))` when at least one PSCI candidate may be eligible; `prepared` upholds
+///   [`PreparedPsciIdle`]'s safety invariants (`CPU_SUSPEND_SUPPORTED == true`, valid `cpu_idx` and
+///   `cpu_bit`, and `!candidates.is_empty()`).
+/// - `Ok(None)` when `candidates` is empty, contains no valid `ControlInterface::ArmPsci` (`u32`)
+///   candidate, or all candidates are currently ineligible, permanently disabled, or DAP-gated.
+/// - `Err(Status::INVALID_ARGS)` when `candidates.len() > MAX_IDLE_SELECTION_CANDIDATES`.
+/// - `Err(Status::NOT_SUPPORTED)` when PSCI `CPU_SUSPEND` is unsupported or the calling CPU index
+///   is out of range.
+///
+/// # Safety
+///
+/// Must be called after `LK_INIT_LEVEL_THREADING` with interrupts and preemption disabled, pinned
+/// to the calling CPU, on a kernel-only thread.
+#[inline(never)]
+pub unsafe fn platform_prepare_psci_idle(
+    candidates: &[IdlePowerState],
+) -> Result<Option<PreparedPsciIdle>, Status> {
+    debug_assert!(!thread::preempt_is_enabled());
+    debug_assert!(ints_disabled());
+    debug_assert!({
+        // SAFETY: Threading is up whenever a CPU enters runtime idle.
+        let current = unsafe { ThreadPtr::current() };
+        // SAFETY: `current` is the running thread on this CPU.
+        unsafe { current.user_thread_raw() }.is_null()
+    });
+
+    let cpu_num = arch_curr_cpu_num();
+    let cpu_idx = cpu_num as usize;
+    if !CPU_SUSPEND_SUPPORTED.load() || cpu_num >= u64::BITS || cpu_idx >= SMP_MAX_CPUS {
+        core::hint::cold_path();
+        return Err(Status::NOT_SUPPORTED);
+    }
+    let candidates = PsciIdleCandidates::from_idle_states(candidates)?;
+    if candidates.is_empty() {
+        return Ok(None);
+    }
+
+    let cpu_bit = 1u64 << cpu_num;
+    let slice = candidates.as_slice();
+    if slice.iter().all(|c| c.scope_cpu_mask != 0 || is_psci_state_disabled(c.power_state))
+        && resolve_psci_entry_plan(
+            slice,
+            PsciEntryEnv {
+                cpu_bit,
+                online_mask: u64::from(get_online_mask()),
+                idle_mask: PSCI_IDLE_CPU_MASK.get().load(Ordering::Acquire),
+                osi_enabled: psci_get_suspend_mode() == PsciSuspendMode::OsInitiated,
+                set_suspend_mode_supported: psci_is_set_suspend_mode_supported(),
+            },
+            &mut PsciEntryQueries {
+                peer_voted_scope: load_peer_voted_scope,
+                is_disabled: is_psci_state_disabled,
+                domain_peer_remaining: |_| DurationMono::INFINITE,
+            },
+        )
+        .is_none()
+    {
+        return Ok(None);
+    }
+
+    Ok(Some(PreparedPsciIdle { cpu_idx, cpu_bit, candidates, _not_send_sync: PhantomData }))
+}
+
+/// Tracks hardware state modified on the calling CPU for an in-flight runtime PSCI idle transition
+/// and rolls back any active hardware teardown on drop unless consumed by [`Self::restore`].
+///
+/// # Safety Invariant
+///
+/// Constructed only inside [`platform_enter_psci_idle`] with interrupts and preemption disabled,
+/// `TimerLock` not held, and `CPU_SUSPEND_SUPPORTED == true` (upheld by [`PreparedPsciIdle`]).
+struct PsciIdleHwState {
+    cntkctl_saved: bool,
+    ints_suspended: bool,
+}
+
+impl PsciIdleHwState {
+    #[inline]
+    const fn new() -> Self {
+        Self { cntkctl_saved: false, ints_suspended: false }
+    }
+
+    #[inline]
+    const fn ints_suspended(&self) -> bool {
+        self.ints_suspended
+    }
+
+    /// Synchronizes `CNTKCTL_EL1` save state and the GIC CPU interface to match `target`'s
+    /// power-down state prior to `psci_cpu_suspend`.
+    ///
+    /// # Safety
+    ///
+    /// Interrupts and preemption must be disabled on the calling CPU, and `CPU_SUSPEND_SUPPORTED`
+    /// must be `true` (ensuring the interrupt controller ops are initialized).
+    #[inline(never)]
+    unsafe fn sync(&mut self, target: PsciIdleTarget) -> Result<(), Status> {
+        let target_powerdown = psci_is_powerdown_power_state(target.power_state);
+        if target_powerdown {
+            if !self.cntkctl_saved {
+                platform_save_cntkctl_curr_cpu();
+                self.cntkctl_saved = true;
+            }
+            if !self.ints_suspended {
+                // SAFETY: Interrupt controller ops are registered before `CPU_SUSPEND_SUPPORTED`
+                // is set.
+                unsafe { suspend_interrupts_curr_cpu()? };
+                self.ints_suspended = true;
+            }
+        } else if self.ints_suspended {
+            core::hint::cold_path();
+            // SAFETY: Matches `suspend_interrupts_curr_cpu` above.
+            let status = unsafe { resume_interrupts_curr_cpu() };
+            debug_assert!(
+                status.is_ok(),
+                "resume_interrupts_curr_cpu: {}",
+                Status::result_into_raw(status)
+            );
+            self.ints_suspended = false;
+        }
+
+        Ok(())
+    }
+
+    /// Restores the GIC CPU interface, and `CNTKCTL_EL1` and the local timer comparator (if
+    /// powered down), consuming this guard so [`Drop`] does not run a redundant rollback.
+    ///
+    /// # Safety
+    ///
+    /// Interrupts and preemption must be disabled on the calling CPU, `TimerLock` must not be
+    /// held, and `CPU_SUSPEND_SUPPORTED` must be `true` (ensuring `PerCpu`, the timer, and
+    /// interrupt controller ops are initialized).
+    #[inline]
+    unsafe fn restore(mut self, powered_down: CpuPoweredDown) {
+        // SAFETY: Forwarded from caller.
+        unsafe { self.restore_in_place(powered_down) };
+        core::mem::forget(self);
+    }
+
+    /// Shared restore body invoked by [`Self::restore`] and [`Drop`].
+    ///
+    /// # Safety
+    ///
+    /// Same preconditions as [`Self::restore`].
+    #[inline(never)]
+    unsafe fn restore_in_place(&mut self, powered_down: CpuPoweredDown) {
+        if self.ints_suspended {
+            self.ints_suspended = false;
+            // SAFETY: Matches `suspend_interrupts_curr_cpu` in `sync`.
+            let status = unsafe { resume_interrupts_curr_cpu() };
+            debug_assert!(
+                status.is_ok(),
+                "resume_interrupts_curr_cpu: {}",
+                Status::result_into_raw(status)
+            );
+        }
+
+        if powered_down == CpuPoweredDown::Yes {
+            platform_restore_cntkctl_curr_cpu();
+            // Core warm reset clears core-local timer registers; reprogram the hardware comparator
+            // to match `TimerQueue`.
+            // SAFETY: Interrupts are disabled on the calling CPU and `TimerLock` is not held.
+            unsafe { PerCpu::get_current().timer_queue.update_platform_timer() };
+        }
+    }
+}
+
+impl Drop for PsciIdleHwState {
+    #[inline]
+    fn drop(&mut self) {
+        if self.ints_suspended {
+            core::hint::cold_path();
+            // SAFETY: Upheld by `PsciIdleHwState`'s safety invariant; an early drop happens before
+            // `psci_cpu_suspend` succeeds, so the CPU did not power down.
+            unsafe { self.restore_in_place(CpuPoweredDown::No) };
+        }
+    }
+}
+
+/// RAII guard registering and clearing the calling CPU's entry in [`PSCI_IDLE_VOTED_SCOPES`] and
+/// [`PSCI_IDLE_CPU_MASK`] for the duration of a multi-CPU domain PSCI idle attempt.
+struct PsciIdleMaskGuard {
+    cpu_idx: usize,
+    cpu_bit: u64,
+}
+
+impl PsciIdleMaskGuard {
+    #[inline]
+    fn enter(cpu_idx: usize, cpu_bit: u64, initial_scope: u64) -> (Self, u64) {
+        PSCI_IDLE_VOTED_SCOPES[cpu_idx].get().store(initial_scope, Ordering::Release);
+        let idle_mask = PSCI_IDLE_CPU_MASK.get().fetch_or(cpu_bit, Ordering::AcqRel) | cpu_bit;
+        (Self { cpu_idx, cpu_bit }, idle_mask)
+    }
+
+    #[inline]
+    fn update_scope(&self, scope: u64) {
+        PSCI_IDLE_VOTED_SCOPES[self.cpu_idx].get().store(scope, Ordering::Release);
+    }
+}
+
+impl Drop for PsciIdleMaskGuard {
+    #[inline]
+    fn drop(&mut self) {
+        PSCI_IDLE_VOTED_SCOPES[self.cpu_idx].get().store(0, Ordering::Release);
+        PSCI_IDLE_CPU_MASK.get().fetch_and(!self.cpu_bit, Ordering::AcqRel);
+    }
+}
+
+/// Enters the runtime PSCI `CPU_SUSPEND` idle state prepared by [`platform_prepare_psci_idle`],
+/// updating `idle_state` when platform coordination or firmware denial narrows the active state.
+///
+/// Saves `CNTKCTL_EL1` and suspends the GIC CPU interface when the target PSCI `power_state`
+/// specifies a power-down state, and only then publishes the calling CPU in [`PSCI_IDLE_CPU_MASK`]
+/// (when any candidate targets a multi-CPU domain) to resolve last-man domain entry against live
+/// peer remaining deadlines (`domain_peer_remaining`) immediately before `psci_cpu_suspend`. When
+/// no other online peer exists in a domain scope, the peer-deadline check short-circuits to
+/// allowed without calling `domain_peer_remaining`.
+///
+/// Unlike CPU unplug and whole-system suspend, this path leaves per-CPU lockup heartbeats active
+/// (so healthy cores wake every heartbeat period) and skips power-down PSCI states whenever
+/// [`DAP_CONFIGURED`] is `true` so peer fatal diagnostics never issue DAP reads against a
+/// powered-down core.
+///
+/// Return contract:
+/// - `Ok(CpuIdleOutcome)` when `psci_cpu_suspend` succeeded on `candidate_pos`.
+/// - `Err(CpuIdleError::Canceled)` when no candidate remains eligible after re-checking peers,
+///   peer deadlines, and disabled states.
+/// - `Err(CpuIdleError::Denied)` when firmware denied every attempted candidate
+///   (`Status::ACCESS_DENIED` or `Status::INVALID_ARGS`).
+/// - `Err(CpuIdleError::Platform(status))` on hardware-sync failure (such as
+///   `Status::NOT_SUPPORTED` from `suspend_interrupts_curr_cpu`) or other unexpected PSCI error.
+///
+/// If this function updated `idle_state` before failing, it resets `idle_state` to `0` prior to
+/// returning `Err`; callers should initialize `idle_state` to `0` so early `Err` returns never
+/// advertise a rejected deep state.
+/// When a state is newly disabled after `Status::INVALID_ARGS`, a one-time `dprintf!(CRITICAL,
+/// ...)` runs after hardware restoration; in normal runtime (`!dlog_bypass()`), signaling the
+/// debuglog notifier can pend a local preemption before returning, so callers handling `Err` must
+/// re-check `preempts_pending()` (or return to the idle loop) before falling back to `WFI`.
+///
+/// # Safety
+///
+/// Must be called after `LK_INIT_LEVEL_THREADING` on the CPU that created `prepared` with
+/// interrupts and preemption kept disabled, `TimerLock`, `DLog` / `DputcSpinLock`, and scheduler /
+/// `WaitQueue` chain locks not held, `idle_state` entered for the calling CPU, the calling thread
+/// being a kernel-only thread (no attached user `VmAspace`; see [`platform_suspend_cpu`] for the
+/// `arm64` `TTBR0_EL1` requirement), a wakeup interrupt source configured, and a
+/// `domain_peer_remaining` callback that preserves interrupts/preemption disabled and does not
+/// acquire forbidden locks.
+#[inline(never)]
+pub unsafe fn platform_enter_psci_idle(
+    prepared: PreparedPsciIdle,
+    idle_state: &ScopedCpuIdleState,
+    mut domain_peer_remaining: impl FnMut(u64) -> DurationMono,
+) -> Result<CpuIdleOutcome, CpuIdleError> {
+    debug_assert!(!thread::preempt_is_enabled());
+    debug_assert!(ints_disabled());
+    debug_assert_eq!(arch_curr_cpu_num() as usize, prepared.cpu_idx);
+
+    let candidates = prepared.candidates.as_slice();
+    debug_assert!(!candidates.is_empty());
+
+    let osi_enabled = psci_get_suspend_mode() == PsciSuspendMode::OsInitiated;
+    let set_suspend_mode_supported = psci_is_set_suspend_mode_supported();
+    let domains_clamped = !osi_enabled && set_suspend_mode_supported;
+    let has_domain_candidate = !domains_clamped
+        && candidates
+            .iter()
+            .any(|c| c.scope_cpu_mask != 0 && !is_psci_state_disabled(c.power_state));
+    let pre_idle_mask =
+        if has_domain_candidate { PSCI_IDLE_CPU_MASK.get().load(Ordering::Acquire) } else { 0 };
+    let mut queries = PsciEntryQueries {
+        peer_voted_scope: load_peer_voted_scope,
+        is_disabled: is_psci_state_disabled,
+        domain_peer_remaining: &mut domain_peer_remaining,
+    };
+    let Some(spec_plan) = resolve_psci_entry_plan(
+        candidates,
+        PsciEntryEnv {
+            cpu_bit: prepared.cpu_bit,
+            online_mask: u64::from(get_online_mask()),
+            idle_mask: pre_idle_mask,
+            osi_enabled,
+            set_suspend_mode_supported,
+        },
+        &mut queries,
+    ) else {
+        core::hint::cold_path();
+        return Err(CpuIdleError::Canceled);
+    };
+
+    // Declared before `mask_guard` so any early return unregisters `PSCI_IDLE_CPU_MASK` before
+    // restoring the GIC CPU interface.
+    let mut hw_state = PsciIdleHwState::new();
+    // SAFETY: Interrupts and preemption are disabled, and `PreparedPsciIdle`'s safety invariant
+    // guarantees `CPU_SUSPEND_SUPPORTED == true`.
+    if let Err(err) = unsafe { hw_state.sync(candidates[spec_plan.candidate_pos]) } {
+        core::hint::cold_path();
+        return Err(CpuIdleError::Platform(err));
+    }
+
+    let mut mask_guard = None;
+    let (plan, initial_scope, initial_state_index) = if has_domain_candidate {
+        // Publish this CPU's effective voted domain scope before setting `cpu_bit` in
+        // `PSCI_IDLE_CPU_MASK` so peers acquiring `PSCI_IDLE_CPU_MASK` do not observe a stale
+        // domain vote when `spec_plan` already demoted this CPU to a non-powerdown or
+        // platform-coordinated fallback.
+        let (spec_scope, _) = effective_voted_scope(
+            candidates,
+            spec_plan.candidate_pos,
+            osi_enabled,
+            psci_is_powerdown_power_state,
+            is_psci_state_disabled,
+        );
+        let (guard, idle_mask) =
+            PsciIdleMaskGuard::enter(prepared.cpu_idx, prepared.cpu_bit, spec_scope);
+        let guard = mask_guard.insert(guard);
+        let Some(resolved_plan) = resolve_psci_entry_plan(
+            candidates,
+            PsciEntryEnv {
+                cpu_bit: prepared.cpu_bit,
+                online_mask: u64::from(get_online_mask()),
+                idle_mask,
+                osi_enabled,
+                set_suspend_mode_supported,
+            },
+            &mut queries,
+        ) else {
+            core::hint::cold_path();
+            return Err(CpuIdleError::Canceled);
+        };
+
+        let (resolved_scope, resolved_state_index) = effective_voted_scope(
+            candidates,
+            resolved_plan.candidate_pos,
+            osi_enabled,
+            psci_is_powerdown_power_state,
+            is_psci_state_disabled,
+        );
+        // On mixed power-down / non-power-down chains, a peer whose `fetch_or` races before this
+        // store observes the stale `spec_scope`. If `resolved_scope` widens past it, the peer
+        // conservatively demotes (forfeiting one outer-domain entry). If `resolved_scope` narrows
+        // (deeper non-powerdown `resolved_plan`), the peer may request the wider domain and relies
+        // on PSCI `DENIED`/`INVALID_ARGS` plus `plan_denied_retry` to cascade (OSI domain targets
+        // are never disabled by `should_disable_on_invalid_args`).
+        if resolved_scope != spec_scope {
+            guard.update_scope(resolved_scope);
+        }
+
+        // SAFETY: Same preconditions as `hw_state.sync` above (`PreparedPsciIdle` guarantees
+        // `CPU_SUSPEND_SUPPORTED == true`).
+        if let Err(err) = unsafe { hw_state.sync(candidates[resolved_plan.candidate_pos]) } {
+            core::hint::cold_path();
+            return Err(CpuIdleError::Platform(err));
+        }
+        (resolved_plan, resolved_scope, resolved_state_index)
+    } else {
+        (spec_plan, 0, candidates[spec_plan.candidate_pos].state_index)
+    };
+
+    // Publish the deepest compatible state index so scheduler placement does not falsely treat a
+    // cluster of demoted cores as having entered a domain state they cannot vote for (and without
+    // requiring callers to pre-initialize `idle_state` to `candidates[0].state_index`).
+    idle_state.update(initial_state_index);
+
+    let boot_ticks_before = if cfg!(debug_assertions) {
+        let ticks = timer_current_boot_ticks().0;
+        debug_assert!(ticks >= 0, "boot_ticks_before={}", ticks);
+        ticks
+    } else {
+        0
+    };
+
+    let mut current_plan = plan;
+    let mut current_scope = initial_scope;
+    let mut current_state_index = initial_state_index;
+    let mut valid_start = 0usize;
+    let mut denied_by_firmware = false;
+    let mut newly_disabled_states = [0u32; MAX_IDLE_SELECTION_CANDIDATES];
+    let mut newly_disabled_count = 0usize;
+    let mut hw_sync_err = None;
+    let mut result;
+
+    loop {
+        let target = candidates[current_plan.candidate_pos];
+        // SAFETY: Caller upholds the interrupt, preemption, CPU-pinning, and kernel-only thread
+        // (no attached user `VmAspace`) preconditions of `psci_cpu_suspend`, and
+        // `PreparedPsciIdle` guarantees `CPU_SUSPEND_SUPPORTED == true`.
+        result = unsafe { psci_cpu_suspend(target.power_state) };
+        if result == Err(Status::INVALID_ARGS) {
+            core::hint::cold_path();
+            if should_disable_on_invalid_args(osi_enabled, target)
+                && DISABLED_PSCI_STATES.insert(target.power_state)
+                && newly_disabled_count < newly_disabled_states.len()
+            {
+                newly_disabled_states[newly_disabled_count] = target.power_state;
+                newly_disabled_count += 1;
+            }
+        }
+
+        let retry_idle_mask =
+            if has_domain_candidate { PSCI_IDLE_CPU_MASK.get().load(Ordering::Acquire) } else { 0 };
+        let Some(retry) = plan_denied_retry(
+            candidates,
+            PsciRetryCursor { current_pos: current_plan.candidate_pos, valid_start },
+            result,
+            PsciEntryEnv {
+                cpu_bit: prepared.cpu_bit,
+                online_mask: u64::from(get_online_mask()),
+                idle_mask: retry_idle_mask,
+                osi_enabled,
+                set_suspend_mode_supported,
+            },
+            &mut queries,
+            psci_is_powerdown_power_state,
+        ) else {
+            break;
+        };
+
+        denied_by_firmware = true;
+        valid_start = retry.valid_start;
+        if let Some(guard) = mask_guard.as_ref()
+            && retry.voted_scope != current_scope
+        {
+            guard.update_scope(retry.voted_scope);
+            current_scope = retry.voted_scope;
+        }
+        // Keep `ScopedCpuIdleState` aligned with the effective voted scope so scheduler placement
+        // matches what peers can enter (demoted automatically while any peer remains active).
+        if retry.voted_state_index != current_state_index {
+            idle_state.update(retry.voted_state_index);
+            current_state_index = retry.voted_state_index;
+        }
+
+        // SAFETY: Interrupts remain disabled across the denied SMC, and `PreparedPsciIdle`
+        // guarantees `CPU_SUSPEND_SUPPORTED == true`.
+        if let Err(err) = unsafe { hw_state.sync(candidates[retry.plan.candidate_pos]) } {
+            core::hint::cold_path();
+            // A hardware sync failure takes precedence over the preceding firmware denial, so
+            // callers classify this attempt as `CpuIdleError::Platform` rather than `Denied`.
+            hw_sync_err = Some(err);
+            result = Err(err);
+            break;
+        }
+
+        current_plan = retry.plan;
+    }
+
+    debug_assert!(ints_disabled());
+    drop(mask_guard);
+    if result.is_err() {
+        core::hint::cold_path();
+        idle_state.update(0);
+    }
+
+    if cfg!(debug_assertions) {
+        let boot_ticks_after = timer_current_boot_ticks().0;
+        debug_assert!(
+            boot_ticks_before <= boot_ticks_after,
+            "boot_ticks_before={} boot_ticks_after={}",
+            boot_ticks_before,
+            boot_ticks_after
+        );
+    }
+
+    if !hw_state.ints_suspended() {
+        debug_assert!(result.is_err() || result == Ok(CpuPoweredDown::No));
+    }
+
+    let powered_down = match result {
+        Ok(powered_down) => powered_down,
+        Err(_) => CpuPoweredDown::No,
+    };
+    // SAFETY: Restores GIC and `CNTKCTL_EL1`/timer comparator (if powered down);
+    // `PreparedPsciIdle` guarantees `CPU_SUSPEND_SUPPORTED == true` and caller guarantees
+    // `TimerLock` is not held.
+    unsafe { hw_state.restore(powered_down) };
+
+    if newly_disabled_count != 0 {
+        core::hint::cold_path();
+        for &power_state in &newly_disabled_states[..newly_disabled_count] {
+            dprintf!(
+                CRITICAL,
+                "PSCI: disabling idle power_state {:#x} after INVALID_ARGS\n",
+                power_state
+            );
+        }
+    }
+
+    if let Some(err) = hw_sync_err {
+        return Err(CpuIdleError::Platform(err));
+    }
+    match result {
+        Ok(_) => Ok(CpuIdleOutcome {
+            candidate_pos: candidates[current_plan.candidate_pos].candidate_pos,
+            domain_last_cpu: current_plan.domain_last_cpu,
+            denied_by_platform: denied_by_firmware,
+        }),
+        Err(Status::ACCESS_DENIED | Status::INVALID_ARGS) => Err(CpuIdleError::Denied),
+        Err(err) => Err(CpuIdleError::Platform(err)),
+    }
 }
 
 /// Suspends the entire system from the boot CPU after all secondary CPUs have been powered off.
@@ -950,6 +2011,9 @@ pub unsafe fn platform_init() {
         if system_suspend_supported { "enabled" } else { "disabled" }
     );
 
+    // `arm_dap_init` runs at `LK_INIT_LEVEL_ARCH`, before `platform_init`.
+    DAP_CONFIGURED.store(arm64_dap_is_configured());
+
     // SAFETY: The caller runs this once, on the boot CPU from a thread whose `Thread` is
     // initialized, after `platform_early_init` and `init_topology` have run and before any
     // secondary CPU has started.
@@ -1148,5 +2212,1261 @@ pub unsafe extern "C" fn topology_init() {
         unsafe { CpuDistanceMap::initialize(map) };
     } else {
         dprintf!(CRITICAL, "Failed to create distance map!\n");
+    }
+}
+
+/// Unit tests for generic ARM64 PSCI idle entry resolution.
+#[cfg(ktest)]
+#[unittest::suite(name = "generic_arm_psci_idle_rust")]
+mod tests {
+    use super::{
+        ControlInterface, CpuIdleError, CpuPoweredDown, DeniedRetryPlan, DisabledPsciStates,
+        DurationMono, IdlePowerState, MAX_DISABLED_PSCI_STATES, PSCI_IDLE_CPU_MASK, PsciEntryEnv,
+        PsciEntryPlan, PsciEntryQueries, PsciIdleCandidates, PsciIdleTarget, PsciRetryCursor,
+        Status, effective_voted_scope, filter_domain_eligible_idle_mask,
+        is_psci_state_disabled_with, plan_denied_retry, resolve_psci_entry_plan,
+        should_disable_on_invalid_args,
+    };
+    use crate::kernel::align::is_in_cpu_align_exclusive;
+    use crate::power_management::{IdlePowerModel, IdlePowerStateConfig, IdleStateFlags};
+    use unittest::{expect_eq, expect_false, expect_true};
+
+    const C2_CPU: PsciIdleTarget = PsciIdleTarget {
+        power_state: 0x4000_0003,
+        scope_cpu_mask: 0,
+        state_index: 1,
+        candidate_pos: 0,
+        min_effective_sleep: DurationMono::from_micros(500),
+    };
+    const C2_STANDBY: PsciIdleTarget = PsciIdleTarget {
+        power_state: 0x0000_0001,
+        scope_cpu_mask: 0,
+        state_index: 1,
+        candidate_pos: 0,
+        min_effective_sleep: DurationMono::from_micros(100),
+    };
+    const C3_CLUSTER: PsciIdleTarget = PsciIdleTarget {
+        power_state: 0x4001_0033,
+        scope_cpu_mask: 0xe0, // CPUs 5..=7
+        state_index: 2,
+        candidate_pos: 0,
+        min_effective_sleep: DurationMono::from_millis(4),
+    };
+    const C3_CLUSTER_RETENTION: PsciIdleTarget = PsciIdleTarget {
+        power_state: 0x0001_0013,
+        scope_cpu_mask: 0xe0, // CPUs 5..=7
+        state_index: 2,
+        candidate_pos: 0,
+        min_effective_sleep: DurationMono::from_millis(4),
+    };
+    const C4_SYSTEM: PsciIdleTarget = PsciIdleTarget {
+        power_state: 0x4002_0043,
+        scope_cpu_mask: 0xff, // CPUs 0..=7
+        state_index: 3,
+        candidate_pos: 0,
+        min_effective_sleep: DurationMono::from_millis(10),
+    };
+
+    /// Verifies `PsciIdleCandidates` ordering, capacity, and `IdlePowerState` unpacking.
+    #[test]
+    fn psci_idle_candidates_ordering_and_capacity() {
+        let mut candidates = PsciIdleCandidates::new();
+        expect_true!(candidates.is_empty());
+        expect_eq!(candidates.as_slice().len(), 0);
+
+        let full = [C4_SYSTEM, C3_CLUSTER, C3_CLUSTER_RETENTION, C2_CPU];
+        for (i, &target) in full.iter().enumerate() {
+            expect_true!(candidates.push(target));
+            expect_false!(candidates.is_empty());
+            expect_eq!(candidates.as_slice().len(), i + 1);
+        }
+        expect_true!(candidates.as_slice() == full);
+
+        // Additional pushes beyond `MAX_IDLE_SELECTION_CANDIDATES` are rejected without mutating
+        // the stored chain.
+        expect_false!(candidates.push(C2_STANDBY));
+        expect_true!(candidates.as_slice() == full);
+
+        // Single-bit `scope_cpu_mask` values (e.g. a 1-CPU prime cluster) normalize to `0` while
+        // multi-CPU masks are preserved.
+        let mut normalized = PsciIdleCandidates::new();
+        let single_cpu_domain = PsciIdleTarget { scope_cpu_mask: 1 << 7, ..C2_CPU };
+        expect_true!(normalized.push(C3_CLUSTER));
+        expect_true!(normalized.push(single_cpu_domain));
+        expect_eq!(normalized.as_slice()[0].scope_cpu_mask, C3_CLUSTER.scope_cpu_mask);
+        expect_eq!(normalized.as_slice()[1].scope_cpu_mask, 0);
+
+        // `from_idle_states` filters to `ControlInterface::ArmPsci` + `u32` arguments, normalizes
+        // single-CPU scopes, and preserves each surviving state's original slice index in
+        // `candidate_pos`.
+        let mk = |idx, iface, arg, scope, min_res| {
+            IdlePowerState::new(
+                idx,
+                &IdlePowerStateConfig {
+                    power_model: IdlePowerModel::PowerGated { residual_power_nw: 0 },
+                    flags: IdleStateFlags::empty(),
+                    min_residency_ns: min_res,
+                    entry_latency_ns: 100,
+                    exit_latency_ns: 200,
+                    scope_cpu_mask: scope,
+                    control_interface: iface,
+                    control_argument: arg,
+                    diagnostic_name: "test",
+                },
+            )
+        };
+        let empty = PsciIdleCandidates::from_idle_states(&[]).unwrap();
+        expect_true!(empty.is_empty());
+
+        let mixed = [
+            mk(4, ControlInterface::RiscvSbi, 0x1, 0xff, 5_000),
+            mk(3, ControlInterface::ArmPsci, 0x4001_0033, 0xe0, 4_000),
+            mk(2, ControlInterface::ArmPsci, u64::from(u32::MAX) + 1, 0, 2_000),
+            mk(1, ControlInterface::ArmPsci, 0x4000_0003, 1 << 5, 1_000),
+        ];
+        let unpacked = PsciIdleCandidates::from_idle_states(&mixed).unwrap();
+        expect_eq!(unpacked.as_slice().len(), 2);
+        expect_eq!(unpacked.as_slice()[0].power_state, 0x4001_0033);
+        expect_eq!(unpacked.as_slice()[0].state_index, 3);
+        expect_eq!(unpacked.as_slice()[0].candidate_pos, 1);
+        expect_eq!(unpacked.as_slice()[0].scope_cpu_mask, 0xe0);
+        expect_eq!(unpacked.as_slice()[0].min_effective_sleep.into_nanos(), 4_000);
+        expect_eq!(unpacked.as_slice()[1].power_state, 0x4000_0003);
+        expect_eq!(unpacked.as_slice()[1].state_index, 1);
+        expect_eq!(unpacked.as_slice()[1].candidate_pos, 3);
+        expect_eq!(unpacked.as_slice()[1].scope_cpu_mask, 0);
+        expect_eq!(unpacked.as_slice()[1].min_effective_sleep.into_nanos(), 1_000);
+
+        // Slices whose entries are all filtered out (non-`ArmPsci`, out-of-`u32`, or overflowing
+        // `min_effective_sleep_ns`) unpack cleanly to an empty chain.
+        let overflow_state = IdlePowerState::new(
+            1,
+            &IdlePowerStateConfig {
+                power_model: IdlePowerModel::PowerGated { residual_power_nw: 0 },
+                flags: IdleStateFlags::empty(),
+                min_residency_ns: 1_000,
+                entry_latency_ns: i64::MAX,
+                exit_latency_ns: 1,
+                scope_cpu_mask: 0,
+                control_interface: ControlInterface::ArmPsci,
+                control_argument: 0x4000_0003,
+                diagnostic_name: "overflow",
+            },
+        );
+        let filtered_all =
+            PsciIdleCandidates::from_idle_states(&[mixed[0], mixed[2], overflow_state]).unwrap();
+        expect_true!(filtered_all.is_empty());
+
+        // Slices exceeding `MAX_IDLE_SELECTION_CANDIDATES` are rejected with `INVALID_ARGS`.
+        let too_many = [mixed[1], mixed[1], mixed[1], mixed[1], mixed[3]];
+        expect_true!(PsciIdleCandidates::from_idle_states(&too_many) == Err(Status::INVALID_ARGS));
+    }
+
+    /// Verifies `CpuIdleError::is_denied` distinguishes platform denials from other errors.
+    #[test]
+    fn cpu_idle_error_is_denied_classification() {
+        expect_true!(CpuIdleError::Denied.is_denied());
+        expect_false!(CpuIdleError::Canceled.is_denied());
+        expect_false!(CpuIdleError::Platform(Status::NOT_SUPPORTED).is_denied());
+        expect_false!(CpuIdleError::Platform(Status::ACCESS_DENIED).is_denied());
+    }
+
+    /// Verifies `resolve_psci_entry_plan` across 2-tier, 3-tier OSI, PC, and hotplug states.
+    #[test]
+    fn resolve_psci_entry_plan_table_driven() {
+        struct Case {
+            name: &'static str,
+            cpu_bit: u64,
+            candidates: &'static [PsciIdleTarget],
+            online_mask: u64,
+            idle_mask: u64,
+            peer_scope: u64,
+            osi_enabled: bool,
+            set_suspend_mode_supported: bool,
+            expected: Option<PsciEntryPlan>,
+        }
+
+        let cases = [
+            Case {
+                name: "per-CPU primary always requests pos 0 without domain_last_cpu",
+                cpu_bit: 1 << 5,
+                candidates: &[C2_CPU],
+                online_mask: 0xff,
+                idle_mask: 0,
+                peer_scope: 0,
+                osi_enabled: true,
+                set_suspend_mode_supported: true,
+                expected: Some(PsciEntryPlan { candidate_pos: 0, domain_last_cpu: false }),
+            },
+            Case {
+                name: "OSI non-last core demotes to per-CPU fallback",
+                cpu_bit: 1 << 5,
+                candidates: &[C3_CLUSTER, C2_CPU],
+                online_mask: 0xff,
+                idle_mask: 1 << 7, // CPU 6 still active
+                peer_scope: 0xe0,
+                osi_enabled: true,
+                set_suspend_mode_supported: true,
+                expected: Some(PsciEntryPlan { candidate_pos: 1, domain_last_cpu: false }),
+            },
+            Case {
+                name: "OSI non-last core with no fallback declines PSCI entry",
+                cpu_bit: 1 << 5,
+                candidates: &[C3_CLUSTER],
+                online_mask: 0xff,
+                idle_mask: 1 << 7,
+                peer_scope: 0xe0,
+                osi_enabled: true,
+                set_suspend_mode_supported: true,
+                expected: None,
+            },
+            Case {
+                name: "OSI last online core requests cluster C3",
+                cpu_bit: 1 << 6,
+                candidates: &[C3_CLUSTER, C2_CPU],
+                online_mask: 0xff,
+                idle_mask: (1 << 5) | (1 << 7),
+                peer_scope: 0xe0,
+                osi_enabled: true,
+                set_suspend_mode_supported: true,
+                expected: Some(PsciEntryPlan { candidate_pos: 0, domain_last_cpu: true }),
+            },
+            Case {
+                name: "3-tier OSI cascades C4 -> cluster C3 when other cluster is active",
+                cpu_bit: 1 << 6,
+                candidates: &[C4_SYSTEM, C3_CLUSTER, C2_CPU],
+                online_mask: 0xff,
+                idle_mask: (1 << 5) | (1 << 7), // CPUs 0..=4 active
+                peer_scope: 0xff,
+                osi_enabled: true,
+                set_suspend_mode_supported: true,
+                expected: Some(PsciEntryPlan { candidate_pos: 1, domain_last_cpu: true }),
+            },
+            Case {
+                name: "3-tier OSI enters system C4 when all online peers voted for C4",
+                cpu_bit: 1 << 6,
+                candidates: &[C4_SYSTEM, C3_CLUSTER, C2_CPU],
+                online_mask: 0xff,
+                idle_mask: 0xff & !(1 << 6),
+                peer_scope: 0xff,
+                osi_enabled: true,
+                set_suspend_mode_supported: true,
+                expected: Some(PsciEntryPlan { candidate_pos: 0, domain_last_cpu: true }),
+            },
+            Case {
+                name: "3-tier OSI cascades to per-CPU C2 when cluster sibling is active",
+                cpu_bit: 1 << 6,
+                candidates: &[C4_SYSTEM, C3_CLUSTER, C2_CPU],
+                online_mask: 0xff,
+                idle_mask: 0x1f | (1 << 7), // CPU 5 active
+                peer_scope: 0xff,
+                osi_enabled: true,
+                set_suspend_mode_supported: true,
+                expected: Some(PsciEntryPlan { candidate_pos: 2, domain_last_cpu: false }),
+            },
+            Case {
+                name: "OSI ignores offline peer cores when checking last-man domain readiness",
+                cpu_bit: 1 << 5,
+                candidates: &[C3_CLUSTER, C2_CPU],
+                online_mask: 0x3f, // CPUs 6 and 7 hot-unplugged
+                idle_mask: 0,
+                peer_scope: 0xe0,
+                osi_enabled: true,
+                set_suspend_mode_supported: true,
+                expected: Some(PsciEntryPlan { candidate_pos: 0, domain_last_cpu: true }),
+            },
+            Case {
+                name: "pure PC (!set_suspend_mode_supported) forwards non-last domain vote",
+                cpu_bit: 1 << 5,
+                candidates: &[C3_CLUSTER, C2_CPU],
+                online_mask: 0xff,
+                idle_mask: 0,
+                peer_scope: 0xe0,
+                osi_enabled: false,
+                set_suspend_mode_supported: false,
+                expected: Some(PsciEntryPlan { candidate_pos: 0, domain_last_cpu: false }),
+            },
+            Case {
+                name: "pure PC firmware marks domain_last_cpu true on final core",
+                cpu_bit: 1 << 6,
+                candidates: &[C3_CLUSTER, C2_CPU],
+                online_mask: 0xff,
+                idle_mask: (1 << 5) | (1 << 7),
+                peer_scope: 0xe0,
+                osi_enabled: false,
+                set_suspend_mode_supported: false,
+                expected: Some(PsciEntryPlan { candidate_pos: 0, domain_last_cpu: true }),
+            },
+            Case {
+                name: "failed OSI switch (set_suspend_mode && !osi) skips all domains to C2",
+                cpu_bit: 1 << 6,
+                candidates: &[C4_SYSTEM, C3_CLUSTER, C2_CPU],
+                online_mask: 0xff,
+                idle_mask: 0xff & !(1 << 6),
+                peer_scope: 0xff,
+                osi_enabled: false,
+                set_suspend_mode_supported: true,
+                expected: Some(PsciEntryPlan { candidate_pos: 2, domain_last_cpu: false }),
+            },
+            Case {
+                name: "failed OSI switch with no per-CPU fallback declines PSCI entry",
+                cpu_bit: 1 << 6,
+                candidates: &[C4_SYSTEM, C3_CLUSTER],
+                online_mask: 0xff,
+                idle_mask: 0xff & !(1 << 6),
+                peer_scope: 0xff,
+                osi_enabled: false,
+                set_suspend_mode_supported: true,
+                expected: None,
+            },
+            Case {
+                name: "empty online_scope (no domain bits online) is never domain_last_cpu",
+                cpu_bit: 1 << 5,
+                candidates: &[C3_CLUSTER, C2_CPU],
+                online_mask: 0x1f,
+                idle_mask: 0xff,
+                peer_scope: 0xff,
+                osi_enabled: true,
+                set_suspend_mode_supported: true,
+                expected: Some(PsciEntryPlan { candidate_pos: 1, domain_last_cpu: false }),
+            },
+            Case {
+                name: "pure PC skips domain candidate with empty online_scope",
+                cpu_bit: 1 << 5,
+                candidates: &[C3_CLUSTER, C2_CPU],
+                online_mask: 0x1f,
+                idle_mask: 0xff,
+                peer_scope: 0xff,
+                osi_enabled: false,
+                set_suspend_mode_supported: false,
+                expected: Some(PsciEntryPlan { candidate_pos: 1, domain_last_cpu: false }),
+            },
+            Case {
+                name: "OSI skips foreign domain mask excluding calling CPU",
+                cpu_bit: 1 << 0,
+                candidates: &[C3_CLUSTER, C2_CPU],
+                online_mask: 0xff,
+                idle_mask: 0xe0,
+                peer_scope: 0xe0,
+                osi_enabled: true,
+                set_suspend_mode_supported: true,
+                expected: Some(PsciEntryPlan { candidate_pos: 1, domain_last_cpu: false }),
+            },
+            Case {
+                name: "pure PC skips foreign domain mask excluding calling CPU",
+                cpu_bit: 1 << 0,
+                candidates: &[C3_CLUSTER, C2_CPU],
+                online_mask: 0xff,
+                idle_mask: 0,
+                peer_scope: 0xe0,
+                osi_enabled: false,
+                set_suspend_mode_supported: false,
+                expected: Some(PsciEntryPlan { candidate_pos: 1, domain_last_cpu: false }),
+            },
+        ];
+
+        for case in cases {
+            let actual = resolve_psci_entry_plan(
+                case.candidates,
+                PsciEntryEnv {
+                    cpu_bit: case.cpu_bit,
+                    online_mask: case.online_mask,
+                    idle_mask: case.idle_mask,
+                    osi_enabled: case.osi_enabled,
+                    set_suspend_mode_supported: case.set_suspend_mode_supported,
+                },
+                &mut PsciEntryQueries {
+                    peer_voted_scope: |_| case.peer_scope,
+                    is_disabled: |_| false,
+                    domain_peer_remaining: |_| DurationMono::INFINITE,
+                },
+            );
+            expect_true!(actual == case.expected, case.name);
+        }
+    }
+
+    /// Verifies peer scope filtering and multi-tier `effective_voted_scope` powerdown rules.
+    #[test]
+    fn domain_eligible_idle_mask_and_effective_voted_scope() {
+        // Cluster `0xe0` = CPUs 5, 6, 7.
+        // Suppose CPU 5 is idle in per-CPU C2 (`voted_scope = 0`) because its timer fires in 3 ms,
+        // while CPU 7 voted for cluster C3 (`voted_scope = 0xe0`).
+        let mut scopes = [0u64; 8];
+        scopes[0] = 0xff; // out-of-cluster CPU with system-wide vote
+        scopes[5] = 0; // per-CPU C2 vote
+        scopes[7] = 0xe0; // cluster C3 vote
+
+        let idle_mask = (1 << 0) | (1 << 5) | (1 << 7);
+        let eligible =
+            filter_domain_eligible_idle_mask(idle_mask, C3_CLUSTER.scope_cpu_mask, |i| scopes[i]);
+        expect_eq!(eligible, 1 << 7);
+
+        // When CPU 6 arrives with `[C4_SYSTEM, C3_CLUSTER, C2_CPU]`, CPU 5's missing domain vote
+        // demotes CPU 6 all the way to `C2_CPU` (`pos = 2`).
+        let chain = [C4_SYSTEM, C3_CLUSTER, C2_CPU];
+        let plan_with_c2_peer = resolve_psci_entry_plan(
+            &chain,
+            PsciEntryEnv {
+                cpu_bit: 1 << 6,
+                online_mask: 0xff,
+                idle_mask,
+                osi_enabled: true,
+                set_suspend_mode_supported: true,
+            },
+            &mut PsciEntryQueries {
+                peer_voted_scope: |i| scopes[i],
+                is_disabled: |_| false,
+                domain_peer_remaining: |_| DurationMono::INFINITE,
+            },
+        );
+        expect_true!(
+            plan_with_c2_peer == Some(PsciEntryPlan { candidate_pos: 2, domain_last_cpu: false })
+        );
+
+        // When CPU 5 instead holds a cluster C3 vote (`0xe0`), CPU 6 cascades from C4 to cluster
+        // C3 (`pos = 1`): although every other CPU is idle and CPUs 0..=4 voted for C4, CPU 5's
+        // narrower cluster vote still blocks C4 while allowing C3.
+        scopes[5] = 0xe0;
+        scopes[..5].fill(0xff);
+        let all_others_idle = 0xff & !(1 << 6);
+        let plan_blocked_c4 = resolve_psci_entry_plan(
+            &chain,
+            PsciEntryEnv {
+                cpu_bit: 1 << 6,
+                online_mask: 0xff,
+                idle_mask: all_others_idle,
+                osi_enabled: true,
+                set_suspend_mode_supported: true,
+            },
+            &mut PsciEntryQueries {
+                peer_voted_scope: |i| scopes[i],
+                is_disabled: |_| false,
+                domain_peer_remaining: |_| DurationMono::INFINITE,
+            },
+        );
+        expect_true!(
+            plan_blocked_c4 == Some(PsciEntryPlan { candidate_pos: 1, domain_last_cpu: true })
+        );
+
+        // Superset vote (`0xff`) satisfies `0xe0`, whereas narrower (`0x60`) blocks `0xe0`, and
+        // `required_scope == 0` returns `0`.
+        scopes[5] = 0x60;
+        expect_eq!(filter_domain_eligible_idle_mask(idle_mask, 0xe0, |i| scopes[i]), 1 << 7);
+        scopes[5] = 0xff;
+        expect_eq!(
+            filter_domain_eligible_idle_mask(idle_mask, 0xe0, |i| scopes[i]),
+            (1 << 5) | (1 << 7)
+        );
+        expect_eq!(filter_domain_eligible_idle_mask(idle_mask, 0, |i| scopes[i]), 0);
+
+        // Verify `effective_voted_scope` across multi-tier powerdown and non-powerdown chains.
+        let is_pd = |ps: u32| (ps & (1 << 30)) != 0;
+        // OSI powerdown C2 in `[C4(pd), C3(pd), C2(pd)]` keeps C4's vote and state index.
+        expect_true!(effective_voted_scope(&chain, 2, true, is_pd, |_| false) == (0xff, 3));
+        expect_true!(effective_voted_scope(&chain, 1, true, is_pd, |_| false) == (0xff, 3));
+        // OSI non-powerdown C2 in `[C4(pd), C3(retention), C2(standby)]` blocks C4(pd) while
+        // preserving C3(retention)'s vote and state index.
+        let mixed = [C4_SYSTEM, C3_CLUSTER_RETENTION, C2_STANDBY];
+        expect_true!(effective_voted_scope(&mixed, 2, true, is_pd, |_| false) == (0xe0, 2));
+        // OSI non-powerdown C2 under `[C3(pd), C2(standby)]` carries no domain vote.
+        let pd_cluster_standby_cpu = [C3_CLUSTER, C2_STANDBY];
+        expect_true!(
+            effective_voted_scope(&pd_cluster_standby_cpu, 1, true, is_pd, |_| false) == (0, 1)
+        );
+        // PC mode reports only the entered candidate's own scope and state index.
+        expect_true!(effective_voted_scope(&chain, 0, false, is_pd, |_| false) == (0xff, 3));
+        expect_true!(effective_voted_scope(&chain, 1, false, is_pd, |_| false) == (0xe0, 2));
+        expect_true!(effective_voted_scope(&chain, 2, false, is_pd, |_| false) == (0, 1));
+    }
+
+    /// Verifies firmware-denial cascade planning and monotonic vote narrowing on `INVALID_ARGS`.
+    #[test]
+    fn plan_denied_retry_cascade_table_driven() {
+        struct Case {
+            name: &'static str,
+            candidates: &'static [PsciIdleTarget],
+            current_pos: usize,
+            valid_start: usize,
+            result: Result<CpuPoweredDown, Status>,
+            idle_mask: u64,
+            peer_scope: u64,
+            osi_enabled: bool,
+            set_suspend_mode_supported: bool,
+            expected: Option<DeniedRetryPlan>,
+        }
+
+        const CHAIN: [PsciIdleTarget; 3] = [C4_SYSTEM, C3_CLUSTER, C2_CPU];
+        const MIXED: [PsciIdleTarget; 3] = [C4_SYSTEM, C3_CLUSTER_RETENTION, C2_STANDBY];
+        const DOMAIN_ONLY: [PsciIdleTarget; 2] = [C4_SYSTEM, C3_CLUSTER];
+        let is_pd = |ps: u32| (ps & (1 << 30)) != 0;
+
+        let cases = [
+            Case {
+                name: "ACCESS_DENIED on C4 with idle cluster peers retries C3 keeping C4 vote",
+                candidates: &CHAIN,
+                current_pos: 0,
+                valid_start: 0,
+                result: Err(Status::ACCESS_DENIED),
+                idle_mask: (1 << 5) | (1 << 7),
+                peer_scope: 0xff,
+                osi_enabled: true,
+                set_suspend_mode_supported: true,
+                expected: Some(DeniedRetryPlan {
+                    plan: PsciEntryPlan { candidate_pos: 1, domain_last_cpu: true },
+                    valid_start: 0,
+                    voted_scope: 0xff,
+                    voted_state_index: 3,
+                }),
+            },
+            Case {
+                name: "ACCESS_DENIED on C4 with busy cluster sibling cascades to C2",
+                candidates: &CHAIN,
+                current_pos: 0,
+                valid_start: 0,
+                result: Err(Status::ACCESS_DENIED),
+                idle_mask: 1 << 7,
+                peer_scope: 0xff,
+                osi_enabled: true,
+                set_suspend_mode_supported: true,
+                expected: Some(DeniedRetryPlan {
+                    plan: PsciEntryPlan { candidate_pos: 2, domain_last_cpu: false },
+                    valid_start: 0,
+                    voted_scope: 0xff,
+                    voted_state_index: 3,
+                }),
+            },
+            Case {
+                name: "INVALID_ARGS on C4 advances valid_start and narrows vote to C3",
+                candidates: &CHAIN,
+                current_pos: 0,
+                valid_start: 0,
+                result: Err(Status::INVALID_ARGS),
+                idle_mask: (1 << 5) | (1 << 7),
+                peer_scope: 0xff,
+                osi_enabled: true,
+                set_suspend_mode_supported: true,
+                expected: Some(DeniedRetryPlan {
+                    plan: PsciEntryPlan { candidate_pos: 1, domain_last_cpu: true },
+                    valid_start: 1,
+                    voted_scope: 0xe0,
+                    voted_state_index: 2,
+                }),
+            },
+            Case {
+                name: "INVALID_ARGS on C4 with busy sibling retries C2 keeping C3 valid_start",
+                candidates: &CHAIN,
+                current_pos: 0,
+                valid_start: 0,
+                result: Err(Status::INVALID_ARGS),
+                idle_mask: 1 << 7,
+                peer_scope: 0xff,
+                osi_enabled: true,
+                set_suspend_mode_supported: true,
+                expected: Some(DeniedRetryPlan {
+                    plan: PsciEntryPlan { candidate_pos: 2, domain_last_cpu: false },
+                    valid_start: 1,
+                    voted_scope: 0xe0,
+                    voted_state_index: 2,
+                }),
+            },
+            Case {
+                name: "later ACCESS_DENIED on C3 never re-widens past INVALID_ARGS valid_start",
+                candidates: &CHAIN,
+                current_pos: 1,
+                valid_start: 1,
+                result: Err(Status::ACCESS_DENIED),
+                idle_mask: 1 << 7,
+                peer_scope: 0xff,
+                osi_enabled: true,
+                set_suspend_mode_supported: true,
+                expected: Some(DeniedRetryPlan {
+                    plan: PsciEntryPlan { candidate_pos: 2, domain_last_cpu: false },
+                    valid_start: 1,
+                    voted_scope: 0xe0,
+                    voted_state_index: 2,
+                }),
+            },
+            Case {
+                name: "INVALID_ARGS on mixed chain narrows retention vote to C2_STANDBY",
+                candidates: &MIXED,
+                current_pos: 1,
+                valid_start: 0,
+                result: Err(Status::INVALID_ARGS),
+                idle_mask: 1 << 7,
+                peer_scope: 0xff,
+                osi_enabled: true,
+                set_suspend_mode_supported: true,
+                expected: Some(DeniedRetryPlan {
+                    plan: PsciEntryPlan { candidate_pos: 2, domain_last_cpu: false },
+                    valid_start: 2,
+                    voted_scope: 0,
+                    voted_state_index: 1,
+                }),
+            },
+            Case {
+                name: "ACCESS_DENIED on mixed C3_RETENTION keeps C3_RETENTION vote",
+                candidates: &MIXED,
+                current_pos: 1,
+                valid_start: 0,
+                result: Err(Status::ACCESS_DENIED),
+                idle_mask: 1 << 7,
+                peer_scope: 0xff,
+                osi_enabled: true,
+                set_suspend_mode_supported: true,
+                expected: Some(DeniedRetryPlan {
+                    plan: PsciEntryPlan { candidate_pos: 2, domain_last_cpu: false },
+                    valid_start: 0,
+                    voted_scope: 0xe0,
+                    voted_state_index: 2,
+                }),
+            },
+            Case {
+                name: "pure PC ACCESS_DENIED on C4 retries C3 voting only C3 scope",
+                candidates: &CHAIN,
+                current_pos: 0,
+                valid_start: 0,
+                result: Err(Status::ACCESS_DENIED),
+                idle_mask: (1 << 5) | (1 << 7),
+                peer_scope: 0xff,
+                osi_enabled: false,
+                set_suspend_mode_supported: false,
+                expected: Some(DeniedRetryPlan {
+                    plan: PsciEntryPlan { candidate_pos: 1, domain_last_cpu: true },
+                    valid_start: 0,
+                    voted_scope: 0xe0,
+                    voted_state_index: 2,
+                }),
+            },
+            Case {
+                name: "failed OSI switch ACCESS_DENIED on C4 skips C3 domain to C2",
+                candidates: &CHAIN,
+                current_pos: 0,
+                valid_start: 0,
+                result: Err(Status::ACCESS_DENIED),
+                idle_mask: (1 << 5) | (1 << 7),
+                peer_scope: 0xff,
+                osi_enabled: false,
+                set_suspend_mode_supported: true,
+                expected: Some(DeniedRetryPlan {
+                    plan: PsciEntryPlan { candidate_pos: 2, domain_last_cpu: false },
+                    valid_start: 0,
+                    voted_scope: 0,
+                    voted_state_index: 1,
+                }),
+            },
+            Case {
+                name: "denial on last candidate stops retrying",
+                candidates: &CHAIN,
+                current_pos: 2,
+                valid_start: 0,
+                result: Err(Status::ACCESS_DENIED),
+                idle_mask: (1 << 5) | (1 << 7),
+                peer_scope: 0xff,
+                osi_enabled: true,
+                set_suspend_mode_supported: true,
+                expected: None,
+            },
+            Case {
+                name: "tail with no eligible domain plan stops retrying",
+                candidates: &DOMAIN_ONLY,
+                current_pos: 0,
+                valid_start: 0,
+                result: Err(Status::ACCESS_DENIED),
+                idle_mask: 1 << 7,
+                peer_scope: 0xff,
+                osi_enabled: true,
+                set_suspend_mode_supported: true,
+                expected: None,
+            },
+            Case {
+                name: "non-denial error (INTERNAL) stops retrying",
+                candidates: &CHAIN,
+                current_pos: 0,
+                valid_start: 0,
+                result: Err(Status::INTERNAL),
+                idle_mask: (1 << 5) | (1 << 7),
+                peer_scope: 0xff,
+                osi_enabled: true,
+                set_suspend_mode_supported: true,
+                expected: None,
+            },
+            Case {
+                name: "successful suspend stops retrying",
+                candidates: &CHAIN,
+                current_pos: 0,
+                valid_start: 0,
+                result: Ok(CpuPoweredDown::Yes),
+                idle_mask: (1 << 5) | (1 << 7),
+                peer_scope: 0xff,
+                osi_enabled: true,
+                set_suspend_mode_supported: true,
+                expected: None,
+            },
+        ];
+
+        for case in cases {
+            let actual = plan_denied_retry(
+                case.candidates,
+                PsciRetryCursor { current_pos: case.current_pos, valid_start: case.valid_start },
+                case.result,
+                PsciEntryEnv {
+                    cpu_bit: 1 << 6,
+                    online_mask: 0xff,
+                    idle_mask: case.idle_mask,
+                    osi_enabled: case.osi_enabled,
+                    set_suspend_mode_supported: case.set_suspend_mode_supported,
+                },
+                &mut PsciEntryQueries {
+                    peer_voted_scope: |_| case.peer_scope,
+                    is_disabled: |_| false,
+                    domain_peer_remaining: |_| DurationMono::INFINITE,
+                },
+                is_pd,
+            );
+            expect_true!(actual == case.expected, case.name);
+        }
+    }
+
+    /// Verifies last-core peer-deadline gating cascades without stripping compatible OSI votes.
+    #[test]
+    fn domain_peer_remaining_gates_last_core_only() {
+        let chain = [C4_SYSTEM, C3_CLUSTER, C2_CPU];
+        let is_pd = |ps: u32| (ps & (1 << 30)) != 0;
+        let all_others_idle = 0xff & !(1 << 6);
+        let last_core_osi = PsciEntryEnv {
+            cpu_bit: 1 << 6,
+            online_mask: 0xff,
+            idle_mask: all_others_idle,
+            osi_enabled: true,
+            set_suspend_mode_supported: true,
+        };
+
+        // Distant-cluster peer wakes in 1 ms (`0xff -> 1 ms`) while local cluster peers have 20 ms
+        // (`0xe0 -> 20 ms`): last core cascades C4 -> C3 (`pos = 1`, `domain_last_cpu = true`)
+        // while `effective_voted_scope` still preserves C4 (`0xff`, index 3).
+        let c3_plan = resolve_psci_entry_plan(
+            &chain,
+            last_core_osi,
+            &mut PsciEntryQueries {
+                peer_voted_scope: |_| 0xff,
+                is_disabled: |_| false,
+                domain_peer_remaining: |scope| {
+                    if scope == 0xff {
+                        DurationMono::from_millis(1)
+                    } else {
+                        DurationMono::from_millis(20)
+                    }
+                },
+            },
+        );
+        expect_true!(c3_plan == Some(PsciEntryPlan { candidate_pos: 1, domain_last_cpu: true }));
+        expect_true!(effective_voted_scope(&chain, 1, true, is_pd, |_| false) == (0xff, 3));
+
+        // Local cluster peer wakes in 1 ms (or overdue `-500` ns): last core cascades to C2
+        // (`pos = 2`, `domain_last_cpu = false`), while still publishing its C4 vote (`0xff`, 3)
+        // so once the peer wakes and re-enters a long sleep the cluster/system can enter C3/C4.
+        for short_peer in
+            [DurationMono::from_millis(1), DurationMono::ZERO, DurationMono::from_nanos(-500)]
+        {
+            let c2_plan = resolve_psci_entry_plan(
+                &chain,
+                last_core_osi,
+                &mut PsciEntryQueries {
+                    peer_voted_scope: |_| 0xff,
+                    is_disabled: |_| false,
+                    domain_peer_remaining: |_| short_peer,
+                },
+            );
+            expect_true!(
+                c2_plan == Some(PsciEntryPlan { candidate_pos: 2, domain_last_cpu: false })
+            );
+        }
+        expect_true!(effective_voted_scope(&chain, 2, true, is_pd, |_| false) == (0xff, 3));
+
+        // Exact `min_effective_sleep` boundaries: 3_999_999 ns rejects C3, 4_000_000 ns allows C3,
+        // 9_999_999 ns rejects C4, 10_000_000 ns allows C4.
+        expect_true!(
+            resolve_psci_entry_plan(
+                &chain,
+                last_core_osi,
+                &mut PsciEntryQueries {
+                    peer_voted_scope: |_| 0xff,
+                    is_disabled: |_| false,
+                    domain_peer_remaining: |_| DurationMono::from_nanos(3_999_999),
+                },
+            ) == Some(PsciEntryPlan { candidate_pos: 2, domain_last_cpu: false })
+        );
+        expect_true!(
+            resolve_psci_entry_plan(
+                &chain,
+                last_core_osi,
+                &mut PsciEntryQueries {
+                    peer_voted_scope: |_| 0xff,
+                    is_disabled: |_| false,
+                    domain_peer_remaining: |scope| {
+                        if scope == 0xe0 {
+                            DurationMono::from_millis(4)
+                        } else {
+                            DurationMono::from_nanos(9_999_999)
+                        }
+                    },
+                },
+            ) == Some(PsciEntryPlan { candidate_pos: 1, domain_last_cpu: true })
+        );
+        expect_true!(
+            resolve_psci_entry_plan(
+                &chain,
+                last_core_osi,
+                &mut PsciEntryQueries {
+                    peer_voted_scope: |_| 0xff,
+                    is_disabled: |_| false,
+                    domain_peer_remaining: |_| DurationMono::from_millis(10),
+                },
+            ) == Some(PsciEntryPlan { candidate_pos: 0, domain_last_cpu: true })
+        );
+
+        // Non-last core in OSI (`CPU 5` still active) does not consult `domain_peer_remaining`.
+        let mut called = false;
+        expect_true!(
+            resolve_psci_entry_plan(
+                &chain,
+                PsciEntryEnv { idle_mask: 0x1f | (1 << 7), ..last_core_osi },
+                &mut PsciEntryQueries {
+                    peer_voted_scope: |_| 0xff,
+                    is_disabled: |_| false,
+                    domain_peer_remaining: |_| {
+                        called = true;
+                        DurationMono::ZERO
+                    },
+                },
+            ) == Some(PsciEntryPlan { candidate_pos: 2, domain_last_cpu: false })
+        );
+        expect_false!(called);
+
+        // Pure PC mode: early core keeps its C4 firmware vote without consulting peer deadlines,
+        // while the final core downgrades to C3 or C2 depending on peer deadlines.
+        let pc_early = PsciEntryEnv {
+            cpu_bit: 1 << 6,
+            online_mask: 0xff,
+            idle_mask: 1 << 7,
+            osi_enabled: false,
+            set_suspend_mode_supported: false,
+        };
+        let mut pc_early_called = false;
+        expect_true!(
+            resolve_psci_entry_plan(
+                &chain,
+                pc_early,
+                &mut PsciEntryQueries {
+                    peer_voted_scope: |_| 0xff,
+                    is_disabled: |_| false,
+                    domain_peer_remaining: |_| {
+                        pc_early_called = true;
+                        DurationMono::ZERO
+                    },
+                },
+            ) == Some(PsciEntryPlan { candidate_pos: 0, domain_last_cpu: false })
+        );
+        expect_false!(pc_early_called);
+
+        let pc_last = PsciEntryEnv { idle_mask: all_others_idle, ..pc_early };
+        expect_true!(
+            resolve_psci_entry_plan(
+                &chain,
+                pc_last,
+                &mut PsciEntryQueries {
+                    peer_voted_scope: |_| 0xff,
+                    is_disabled: |_| false,
+                    domain_peer_remaining: |_| DurationMono::from_millis(1),
+                },
+            ) == Some(PsciEntryPlan { candidate_pos: 2, domain_last_cpu: false })
+        );
+
+        // Pure PC last core with short system peer (`0xff -> 1 ms`) and long cluster peers
+        // (`0xe0 -> 20 ms`): rejects C4 directly from `target`'s `pc_allowed` check (without
+        // querying `0xe0` during C4 evaluation or double-loading C4's 7 peers) and selects C3
+        // (`pos = 1`, `domain_last_cpu = true`, loading C3's 2 peers once = 9 total loads).
+        let mut pc_scope_loads = 0usize;
+        let mut pc_deadline_queries = 0usize;
+        expect_true!(
+            resolve_psci_entry_plan(
+                &chain,
+                pc_last,
+                &mut PsciEntryQueries {
+                    peer_voted_scope: |_| {
+                        pc_scope_loads += 1;
+                        0xff
+                    },
+                    is_disabled: |_| false,
+                    domain_peer_remaining: |scope| {
+                        pc_deadline_queries += 1;
+                        if scope == 0xff {
+                            DurationMono::from_millis(1)
+                        } else {
+                            DurationMono::from_millis(20)
+                        }
+                    },
+                },
+            ) == Some(PsciEntryPlan { candidate_pos: 1, domain_last_cpu: true })
+        );
+        expect_eq!(pc_scope_loads, 9);
+        expect_eq!(pc_deadline_queries, 2);
+
+        // Pure PC composite request `[C4, C3, C2]` when CPU 6 is last core of cluster `0xe0`
+        // (while CPUs 0..=4 remain active): firmware would enter cluster C3 immediately, so a
+        // 1 ms cluster peer deadline must cascade past both C4 and C3 to C2 (`pos = 2`), while a
+        // 20 ms cluster peer deadline preserves the C4 composite vote (`pos = 0`).
+        let pc_cluster_last = PsciEntryEnv { idle_mask: (1 << 5) | (1 << 7), ..pc_early };
+        expect_true!(
+            resolve_psci_entry_plan(
+                &chain,
+                pc_cluster_last,
+                &mut PsciEntryQueries {
+                    peer_voted_scope: |_| 0xff,
+                    is_disabled: |_| false,
+                    domain_peer_remaining: |scope| {
+                        if scope == 0xe0 {
+                            DurationMono::from_millis(1)
+                        } else {
+                            DurationMono::INFINITE
+                        }
+                    },
+                },
+            ) == Some(PsciEntryPlan { candidate_pos: 2, domain_last_cpu: false })
+        );
+        expect_true!(
+            resolve_psci_entry_plan(
+                &chain,
+                pc_cluster_last,
+                &mut PsciEntryQueries {
+                    peer_voted_scope: |_| 0xff,
+                    is_disabled: |_| false,
+                    domain_peer_remaining: |scope| {
+                        if scope == 0xe0 {
+                            DurationMono::from_millis(20)
+                        } else {
+                            DurationMono::INFINITE
+                        }
+                    },
+                },
+            ) == Some(PsciEntryPlan { candidate_pos: 0, domain_last_cpu: false })
+        );
+    }
+
+    /// Verifies `DisabledPsciStates` storage and filtering across planning, votes, and retries.
+    #[test]
+    fn disabled_psci_states_tracking_and_filtering() {
+        // Under OSI, domain `INVALID_ARGS` can reflect a transient incompatible-peer race, so
+        // only per-CPU targets or platform-coordinated calls are permanently disabled.
+        expect_false!(should_disable_on_invalid_args(true, C4_SYSTEM));
+        expect_false!(should_disable_on_invalid_args(true, C3_CLUSTER));
+        expect_true!(should_disable_on_invalid_args(true, C2_CPU));
+        expect_true!(should_disable_on_invalid_args(false, C4_SYSTEM));
+        expect_true!(should_disable_on_invalid_args(false, C3_CLUSTER));
+        expect_true!(should_disable_on_invalid_args(false, C2_CPU));
+
+        let disabled = DisabledPsciStates::new();
+        expect_false!(disabled.contains(0));
+        expect_false!(disabled.contains(C4_SYSTEM.power_state));
+
+        // `power_state == 0` is stored distinctly from empty slots and deduplicated on re-insert.
+        expect_true!(disabled.insert(0));
+        expect_true!(disabled.contains(0));
+        expect_false!(disabled.insert(0));
+
+        // Cover the `u32::MAX` upper boundary (bit 31 set, distinct from `OCCUPIED_BIT`),
+        // non-tail deduplication while free slots remain, and partial-table lookup misses
+        // (`take_while` early stop).
+        expect_true!(disabled.insert(u32::MAX));
+        expect_true!(disabled.contains(u32::MAX));
+        expect_false!(disabled.insert(u32::MAX));
+        expect_false!(disabled.insert(0));
+        expect_false!(disabled.contains(0x4000_ffff));
+
+        // Fill the remaining slots up to `MAX_DISABLED_PSCI_STATES` and verify overflow returns
+        // `false` cleanly without corrupting any existing entry.
+        for i in 2..MAX_DISABLED_PSCI_STATES {
+            let id = 0x4000_0000 | (i as u32);
+            expect_true!(disabled.insert(id));
+            expect_true!(disabled.contains(id));
+            expect_false!(disabled.insert(id));
+        }
+        expect_false!(disabled.insert(0x4000_ffff));
+        expect_false!(disabled.contains(0x4000_ffff));
+        expect_true!(disabled.contains(0));
+        expect_true!(disabled.contains(u32::MAX));
+        for i in 2..MAX_DISABLED_PSCI_STATES {
+            expect_true!(disabled.contains(0x4000_0000 | (i as u32)));
+        }
+
+        // DAP gating disables power-down states while leaving standby/retention states enabled,
+        // whereas entries in `DisabledPsciStates` are disabled regardless of DAP state.
+        let dap_set = DisabledPsciStates::new();
+        expect_true!(dap_set.insert(C2_STANDBY.power_state));
+        let is_pd = |ps: u32| (ps & (1 << 30)) != 0;
+        expect_false!(is_psci_state_disabled_with(&dap_set, false, is_pd, C2_CPU.power_state));
+        expect_true!(is_psci_state_disabled_with(&dap_set, true, is_pd, C2_CPU.power_state));
+        expect_false!(is_psci_state_disabled_with(
+            &dap_set,
+            true,
+            is_pd,
+            C3_CLUSTER_RETENTION.power_state,
+        ));
+        expect_true!(is_psci_state_disabled_with(&dap_set, false, is_pd, C2_STANDBY.power_state));
+        expect_true!(is_psci_state_disabled_with(&dap_set, true, is_pd, C2_STANDBY.power_state));
+
+        // Filtering skips disabled states while preserving original `candidate_pos` indices and
+        // never advertising votes for disabled deeper candidates.
+        let chain = [C4_SYSTEM, C3_CLUSTER, C2_CPU];
+        let all_others_idle = 0xff & !(1 << 6);
+        let env = PsciEntryEnv {
+            cpu_bit: 1 << 6,
+            online_mask: 0xff,
+            idle_mask: all_others_idle,
+            osi_enabled: true,
+            set_suspend_mode_supported: true,
+        };
+
+        let skip_c4 = |ps: u32| ps == C4_SYSTEM.power_state;
+        expect_true!(
+            resolve_psci_entry_plan(
+                &chain,
+                env,
+                &mut PsciEntryQueries {
+                    peer_voted_scope: |_| 0xff,
+                    is_disabled: skip_c4,
+                    domain_peer_remaining: |_| DurationMono::INFINITE,
+                },
+            ) == Some(PsciEntryPlan { candidate_pos: 1, domain_last_cpu: true })
+        );
+        expect_true!(effective_voted_scope(&chain, 2, true, is_pd, skip_c4) == (0xe0, 2));
+
+        let skip_c4_and_c3 = |ps: u32| ps == C4_SYSTEM.power_state || ps == C3_CLUSTER.power_state;
+        expect_true!(
+            resolve_psci_entry_plan(
+                &chain,
+                env,
+                &mut PsciEntryQueries {
+                    peer_voted_scope: |_| 0xff,
+                    is_disabled: skip_c4_and_c3,
+                    domain_peer_remaining: |_| DurationMono::INFINITE,
+                },
+            ) == Some(PsciEntryPlan { candidate_pos: 2, domain_last_cpu: false })
+        );
+        expect_true!(effective_voted_scope(&chain, 2, true, is_pd, skip_c4_and_c3) == (0, 1));
+
+        // All candidates disabled returns `None`.
+        expect_true!(
+            resolve_psci_entry_plan(
+                &chain,
+                env,
+                &mut PsciEntryQueries {
+                    peer_voted_scope: |_| 0xff,
+                    is_disabled: |_| true,
+                    domain_peer_remaining: |_| DurationMono::INFINITE,
+                },
+            )
+            .is_none()
+        );
+
+        // Retry after C4 `ACCESS_DENIED` with C3 already disabled skips directly to C2 (`pos = 2`).
+        let retry = plan_denied_retry(
+            &chain,
+            PsciRetryCursor { current_pos: 0, valid_start: 0 },
+            Err(Status::ACCESS_DENIED),
+            PsciEntryEnv {
+                cpu_bit: 1 << 6,
+                online_mask: 0xff,
+                idle_mask: (1 << 5) | (1 << 7),
+                osi_enabled: true,
+                set_suspend_mode_supported: true,
+            },
+            &mut PsciEntryQueries {
+                peer_voted_scope: |_| 0xff,
+                is_disabled: |ps| ps == C3_CLUSTER.power_state,
+                domain_peer_remaining: |_| DurationMono::INFINITE,
+            },
+            is_pd,
+        );
+        expect_true!(
+            retry
+                == Some(DeniedRetryPlan {
+                    plan: PsciEntryPlan { candidate_pos: 2, domain_last_cpu: false },
+                    valid_start: 0,
+                    voted_scope: 0xff,
+                    voted_state_index: 3,
+                })
+        );
+
+        // Retry after C4 `INVALID_ARGS` with C3 already disabled advances `valid_start` past C4
+        // and skips disabled C3 in `effective_voted_scope`, advertising only C2 `(0, 1)`.
+        let retry_invalid_args = plan_denied_retry(
+            &chain,
+            PsciRetryCursor { current_pos: 0, valid_start: 0 },
+            Err(Status::INVALID_ARGS),
+            PsciEntryEnv {
+                cpu_bit: 1 << 6,
+                online_mask: 0xff,
+                idle_mask: (1 << 5) | (1 << 7),
+                osi_enabled: true,
+                set_suspend_mode_supported: true,
+            },
+            &mut PsciEntryQueries {
+                peer_voted_scope: |_| 0xff,
+                is_disabled: skip_c4_and_c3,
+                domain_peer_remaining: |_| DurationMono::INFINITE,
+            },
+            is_pd,
+        );
+        expect_true!(
+            retry_invalid_args
+                == Some(DeniedRetryPlan {
+                    plan: PsciEntryPlan { candidate_pos: 2, domain_last_cpu: false },
+                    valid_start: 1,
+                    voted_scope: 0,
+                    voted_state_index: 1,
+                })
+        );
+    }
+
+    /// Verifies `resolve_psci_entry_plan` skips redundant peer-scope and peer-deadline queries.
+    #[test]
+    fn resolve_psci_entry_plan_skips_redundant_peer_scope_loads() {
+        let chain = [C4_SYSTEM, C3_CLUSTER, C2_CPU];
+        let last_core_osi = PsciEntryEnv {
+            cpu_bit: 1 << 6,
+            online_mask: 0xff,
+            idle_mask: 0xff & !(1 << 6),
+            osi_enabled: true,
+            set_suspend_mode_supported: true,
+        };
+
+        // Non-last core in OSI (`CPU 5` still active) performs zero peer-scope loads and zero
+        // peer-deadline queries.
+        let mut non_last_scope_loads = 0usize;
+        let mut non_last_deadline_called = false;
+        expect_true!(
+            resolve_psci_entry_plan(
+                &chain,
+                PsciEntryEnv { idle_mask: 0x1f | (1 << 7), ..last_core_osi },
+                &mut PsciEntryQueries {
+                    peer_voted_scope: |_| {
+                        non_last_scope_loads += 1;
+                        0xff
+                    },
+                    is_disabled: |_| false,
+                    domain_peer_remaining: |_| {
+                        non_last_deadline_called = true;
+                        DurationMono::ZERO
+                    },
+                },
+            ) == Some(PsciEntryPlan { candidate_pos: 2, domain_last_cpu: false })
+        );
+        expect_eq!(non_last_scope_loads, 0);
+        expect_false!(non_last_deadline_called);
+
+        // With `!osi_enabled && set_suspend_mode_supported`, domain candidates skip both
+        // peer-scope loads and peer-deadline queries entirely.
+        let mut clamped_scope_loads = 0usize;
+        let mut clamped_deadline_called = false;
+        expect_true!(
+            resolve_psci_entry_plan(
+                &chain,
+                PsciEntryEnv { osi_enabled: false, ..last_core_osi },
+                &mut PsciEntryQueries {
+                    peer_voted_scope: |_| {
+                        clamped_scope_loads += 1;
+                        0xff
+                    },
+                    is_disabled: |_| false,
+                    domain_peer_remaining: |_| {
+                        clamped_deadline_called = true;
+                        DurationMono::INFINITE
+                    },
+                },
+            ) == Some(PsciEntryPlan { candidate_pos: 2, domain_last_cpu: false })
+        );
+        expect_eq!(clamped_scope_loads, 0);
+        expect_false!(clamped_deadline_called);
+
+        // Even when `env.idle_mask` includes `env.cpu_bit`, `resolve_psci_entry_plan` never loads
+        // the calling CPU's own `PSCI_IDLE_VOTED_SCOPES` slot.
+        let mut self_slot_loaded = false;
+        expect_true!(
+            resolve_psci_entry_plan(
+                &chain,
+                PsciEntryEnv { idle_mask: 0xff, ..last_core_osi },
+                &mut PsciEntryQueries {
+                    peer_voted_scope: |peer| {
+                        if peer == 6 {
+                            self_slot_loaded = true;
+                        }
+                        0xff
+                    },
+                    is_disabled: |_| false,
+                    domain_peer_remaining: |_| DurationMono::INFINITE,
+                },
+            ) == Some(PsciEntryPlan { candidate_pos: 0, domain_last_cpu: true })
+        );
+        expect_false!(self_slot_loaded);
+
+        // When all domain peers are offline (`other_online == 0`), `resolve_psci_entry_plan`
+        // allows domain entry without invoking `domain_peer_remaining` in both OSI and pure PC.
+        for (osi_enabled, set_suspend_mode_supported) in [(true, true), (false, false)] {
+            let mut offline_peers_deadline_called = false;
+            expect_true!(
+                resolve_psci_entry_plan(
+                    &[C3_CLUSTER, C2_CPU],
+                    PsciEntryEnv {
+                        cpu_bit: 1 << 5,
+                        online_mask: 0x3f, // CPUs 6 and 7 offline
+                        idle_mask: 0,
+                        osi_enabled,
+                        set_suspend_mode_supported,
+                    },
+                    &mut PsciEntryQueries {
+                        peer_voted_scope: |_| 0,
+                        is_disabled: |_| false,
+                        domain_peer_remaining: |_| {
+                            offline_peers_deadline_called = true;
+                            DurationMono::ZERO
+                        },
+                    },
+                ) == Some(PsciEntryPlan { candidate_pos: 0, domain_last_cpu: true })
+            );
+            expect_false!(offline_peers_deadline_called);
+        }
+
+        // Pure PC composite request `[C4, C3, C2]` when cluster peers (6, 7) are offline while
+        // other-cluster peers (0..=4) are active: narrower cluster C3 has `other_online == 0`, so
+        // it short-circuits without consulting `domain_peer_remaining`.
+        let mut pc_offline_narrower_called = false;
+        expect_true!(
+            resolve_psci_entry_plan(
+                &chain,
+                PsciEntryEnv {
+                    cpu_bit: 1 << 5,
+                    online_mask: 0x3f, // CPUs 6 and 7 offline; CPUs 0..=4 online & active
+                    idle_mask: 0,
+                    osi_enabled: false,
+                    set_suspend_mode_supported: false,
+                },
+                &mut PsciEntryQueries {
+                    peer_voted_scope: |_| 0,
+                    is_disabled: |_| false,
+                    domain_peer_remaining: |_| {
+                        pc_offline_narrower_called = true;
+                        DurationMono::ZERO
+                    },
+                },
+            ) == Some(PsciEntryPlan { candidate_pos: 0, domain_last_cpu: false })
+        );
+        expect_false!(pc_offline_narrower_called);
+    }
+
+    /// Verifies `PSCI_IDLE_CPU_MASK` cache-line isolation in `.data.cpu_align_exclusive`.
+    #[test]
+    fn psci_idle_cpu_mask_is_cpu_align_exclusive() {
+        expect_true!(is_in_cpu_align_exclusive(core::ptr::from_ref(PSCI_IDLE_CPU_MASK.get())));
     }
 }
