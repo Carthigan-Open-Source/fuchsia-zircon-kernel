@@ -124,10 +124,11 @@ gaps.
     `zr::SendInlineFnMut`, `Box::try_pin_init`, `write_pin_init`,
     `pin_init::pin_init_array_from_fn`, `fbl::Vector::truncate`,
     `fbl::StringBuffer`, `&CStr` with `{:s}` in `kprint!`,
-    `DurationMono::from_seconds(1).into_nanos()`, and `UnsafeCell::get_mut()`
-    when holding `Pin<&mut Self>`) over hand-rolled `Drop` cleanup structs,
-    bespoke `(func, ctx)` closure erasure structs and `extern "C"` trampolines,
-    hand-rolled `unsafe` closures, custom buffer types, magic numbers
+    `DurationMono::from_seconds(1).into_nanos()`, `div_ceil`, and
+    `UnsafeCell::get_mut()` when holding `Pin<&mut Self>`) over hand-rolled
+    `Drop` cleanup structs, bespoke `(func, ctx)` closure erasure structs and
+    `extern "C"` trampolines, hand-rolled `unsafe` closures, custom buffer
+    types, hand-written ceiling divisions (`(n + d - 1) / d`), magic numbers
     (`1_000_000_000`), or raw pointer dereferences in `Drop`. (For nullable
     empty C/FFI slices, use `zr::slice_from_raw_parts[_mut]` per
     [unsafe_rust_checklist.md](unsafe_rust_checklist.md).)

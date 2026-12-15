@@ -568,7 +568,7 @@ zr::static_assert!(align_of::<Free>() == 8);
 
 /// Bitmask that tracks whether a given `free_lists` entry has any elements.
 /// See [`set_free_list_bit`], [`clear_free_list_bit`].
-const BUCKET_WORDS: usize = (NUMBER_OF_BUCKETS + 31) >> 5;
+const BUCKET_WORDS: usize = NUMBER_OF_BUCKETS.div_ceil(32);
 
 #[cfg_attr(not(feature = "userspace"), cfg(not(sanitize = "address")))]
 mod asan_stub {

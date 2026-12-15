@@ -18,7 +18,7 @@ use zx_status::Status;
 /// `N` is the number of `usize` words required to back the bitmap for `MAX_ID` bits.
 /// We must pass `N` explicitly because stable Rust does not support using generic
 /// parameters (like `MAX_ID`) in const operations within type signatures (e.g.
-/// `FixedStorage<{ (MAX_ID - 1) / 64 + 1 }>`). Doing so requires the unstable
+/// `FixedStorage<{ MAX_ID.div_ceil(64) }>`). Doing so requires the unstable
 /// `generic_const_exprs` feature.
 ///
 /// `M` is the raw lock type of the allocator's mutex. There is no default since the kernel's
@@ -59,8 +59,7 @@ where
 {
     const _STATIC_ASSERT: () = {
         assert!(MAX_ID > MIN_ID, "MAX_ID must be greater than MIN_ID");
-        let required_words =
-            if MAX_ID == 0 { 0 } else { (MAX_ID - 1) / (usize::BITS as usize) + 1 };
+        let required_words = MAX_ID.div_ceil(usize::BITS as usize);
         assert!(
             N == required_words,
             "N must be exactly the number of words required to hold MAX_ID bits"

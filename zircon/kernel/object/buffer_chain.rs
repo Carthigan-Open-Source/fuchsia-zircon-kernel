@@ -329,10 +329,9 @@ impl BufferChain {
             core::hint::cold_path();
             return Err(Status::OUT_OF_RANGE.into());
         }
-        static_assert!(BUFFER_CHAIN_SIZE > 0 && RAW_DATA_SIZE > 1);
         // `size <= Self::MAX_SIZE` prevents overflow and bounds `num_buffers` to `1..=MAX_BUFFERS`
         // (`2..=MAX_BUFFERS` when `size > CONTIGUOUS_SIZE`).
-        let num_buffers = ((size + BUFFER_CHAIN_SIZE - 1) / RAW_DATA_SIZE) + 1;
+        let num_buffers = (size + BUFFER_CHAIN_SIZE).div_ceil(RAW_DATA_SIZE);
         debug_assert!((2..=Self::MAX_BUFFERS).contains(&num_buffers));
 
         let mut pages = [MaybeUninit::<VmPagePtr>::uninit(); Self::MAX_BUFFERS];

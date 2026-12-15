@@ -35,7 +35,7 @@ zr::static_assert!((MAINTENANCE_VECTOR as usize) < super::NUM_INTERRUPTS);
 
 const MAX_VMID: usize = u16::MAX as usize;
 const MIN_VMID: usize = 1;
-const VMID_BITMAP_WORDS: usize = (MAX_VMID - 1) / (usize::BITS as usize) + 1;
+const VMID_BITMAP_WORDS: usize = MAX_VMID.div_ceil(usize::BITS as usize);
 
 type VmidAllocator = IdAllocator<u16, TrackedMutex, MAX_VMID, MIN_VMID, VMID_BITMAP_WORDS>;
 
