@@ -7,15 +7,9 @@
 import("//build/config/zircon/standard.gni")
 import("//build/testing/boot_tests/boot_test.gni")
 import("//build/testing/boot_tests/kernel_zbi_test.gni")
-import("//build/testing/boot_tests/zbi_test.gni")
-import("//build/testing/environments.gni")
 import("//build/zbi/kernel_cmdline.gni")
 import("//build/zbi/zbi_input.gni")
-import("//build/zircon/zircon_cpu.gni")
-import("//src/firmware/phys/linuxboot-runtime/devicetree.gni")
-import("//zircon/kernel/phys/qemu.gni")
 import("//zircon/kernel/phys/zbi-runtime/zbi_executable.gni")
-import("devicetree_boot_test.gni")
 import("phys_zbi_test.gni")
 import("qemu_kernel_test.gni")
 import("turducken_zbi_test.gni")
@@ -44,29 +38,6 @@ source_set("qemu-test-main") {
     "//zircon/kernel/lib/ktl",
     "//zircon/kernel/lib/libc",
     "//zircon/system/ulib/uart",
-  ]
-  public_deps = [
-    # This is public to propagate its public_deps so dependents
-    # of qemu-test-main can use #include "test-main.h".
-    ":test-main",
-  ]
-}
-
-# This provides an environment that is bootstrapped from an input devicetree.
-# Appropriate for environments where devicetree is the boot protocol.
-source_set("devicetree-test-main") {
-  testonly = true
-  sources = [ "devicetree-test-main.cc" ]
-  defines = [ "BOOT_TEST_SUCCESS_STRING=\"$boot_test_success_string\"" ]
-  deps = [
-    "..:boot-options",
-    "../output",
-    "../runtime",
-    "//sdk/lib/devicetree",
-    "//src/firmware/phys/lib/boot-shim",
-    "//zircon/kernel/lib/boot-options",
-    "//zircon/kernel/lib/ktl",
-    "//zircon/kernel/lib/libc",
   ]
   public_deps = [
     # This is public to propagate its public_deps so dependents
@@ -124,22 +95,15 @@ source_set("phys-unittest") {
   ]
 }
 
-# Build a qemu_kernel_test(), devicetree_boot_test(), and zbi_test() from the
-# same sources.
+# Build a qemu_kernel_test() and zbi_test() from the same sources.
 #
-# Generates a target with a name of the form "qemu-xxx" for the QEMU test,
-# "devicetree-xxx" for the devicetree test, and "zbi-xxx" for the ZBI test.
+# Generates a target with a name of the form "qemu-xxx" for the QEMU test and
+# "zbi-xxx" for the ZBI test. //src/firmware/phys/tests defines the
+# devicetree_boot_test() counterparts from the same "xxx.cpp" sources.
 template("common_test") {
   qemu_kernel_test("qemu-$target_name") {
     visibility = [ ":*" ]
     forward_variables_from(invoker, "*", [ "target_name" ])
-  }
-
-  if (have_devicetree) {
-    devicetree_boot_test("devicetree-$target_name") {
-      visibility = [ ":*" ]
-      forward_variables_from(invoker, "*", [ "target_name" ])
-    }
   }
 
   phys_zbi_test("zbi-$target_name") {
@@ -152,19 +116,22 @@ template("common_test") {
       ":qemu-$target_name",
       ":zbi-$target_name",
     ]
-
-    if (have_devicetree) {
-      deps += [ ":devicetree-$target_name" ]
-    }
   }
 }
+
+# The "xxx.cpp" sources of each common_test() are shared with the
+# devicetree_boot_test() counterparts.
+common_test_visibility = [
+  ":*",
+  "//src/firmware/phys/tests:*",
+]
 
 common_test("hello-world-test") {
   non_rust_deps = [ ":hello-world-test.cpp" ]
 }
 
 source_set("hello-world-test.cpp") {
-  visibility = [ ":*" ]
+  visibility = common_test_visibility
   testonly = true
   sources = [ "hello-world-test.cc" ]
   defines = [ "LIB_ARCH_PRINTERS" ]
@@ -187,7 +154,7 @@ common_test("backtrace-test") {
 }
 
 source_set("backtrace-test.cpp") {
-  visibility = [ ":*" ]
+  visibility = common_test_visibility
   testonly = true
   sources = [
     "asm-backtrace.S",
@@ -213,7 +180,7 @@ common_test("phys-unittests") {
 }
 
 source_set("phys-unittests.cpp") {
-  visibility = [ ":*" ]
+  visibility = common_test_visibility
   testonly = true
   sources = [
     "phys-unittests.cc",
@@ -238,12 +205,13 @@ common_test("memory-test") {
   # because that means the timeout is likely not the issue.
   #
   # Any changes to this timeout should be reflected in
-  # `:boot-shim-memory-test`.
+  # //src/firmware/phys/tests's `:boot-shim-memory-test` and
+  # `:devicetree-memory-test`.
   timeout = 150
 }
 
 source_set("memory-test.cpp") {
-  visibility = [ ":*" ]
+  visibility = common_test_visibility
   testonly = true
   sources = [ "phys-memory-test.cc" ]
   deps = [
@@ -618,12 +586,7 @@ group("phys-test") {
     "../handoff-prep:tests",
     "code-patching",
     "elf-loading",
-    "linux-boot-config:tests",
   ]
-
-  if (have_devicetree) {
-    deps += [ ":devicetree-memory-test" ]
-  }
 
   if (current_cpu == "x64") {
     # Only x86 gets memory info directly from the legacy boot environments.
@@ -632,70 +595,9 @@ group("phys-test") {
 }
 
 if (current_toolchain == default_toolchain) {
-  # Defines a zbi_test() that boots under emulation with the Linux boot shim
-  # for the current CPU explicitly supplied as the QEMU kernel.
-  #
-  # The test is named "boot-shim-$target_name".
-  #
-  # Parameters
-  #
-  #   * timeout
-  #     - Optional: See zbi_test().
-  #     - Type: seconds
-  #     - Default: qemu_short_timeout
-  #
-  # Other parameters are as for zbi_test().
-  #
-  template("boot_shim_zbi_test") {
-    zbi_test("boot-shim-$target_name") {
-      qemu_kernel =
-          "//src/firmware/phys/bin/linux-$zircon_cpu-boot-shim($phys_toolchain)"
-
-      environments = [ qemu_env ]
-      if (current_cpu == "x64") {
-        # The Linux/x86 shim supports the 16-bit and 32-bit boot protocols used
-        # by QEMU and AEMU as well as the 64-bit boot protocol used by crosvm.
-        environments += [
-          aemu_env,
-          crosvm_env,
-        ]
-      }
-
-      forward_variables_from(invoker, "*")
-      if (!defined(timeout)) {
-        timeout = qemu_short_timeout
-      }
-    }
-  }
-
-  boot_shim_zbi_test("phys-unittests") {
-    deps = [ ":zbi-phys-unittests.zbi($phys_toolchain)" ]
-  }
-
-  boot_shim_zbi_test("memory-test") {
-    deps = [ ":zbi-memory-test.zbi($phys_toolchain)" ]
-
-    # This value should match the `memory-test` timeout above.
-    timeout = 150
-  }
-
-  boot_shim_zbi_test("core-tests") {
-    deps = [ "//zircon/system/utest/core:core-tests.${default_kernel_test_image}.zbi($default_toolchain)" ]
-
-    # This runs the real kernel with full hardware reboot/shutdown support, so
-    # don't impose the short timeout used for raw phys tests. We've observed
-    # the ASAN variant of core-tests take as long as 701 seconds when booted
-    # via firmware on certain types of hardware. Leave a little buffer for
-    # growth.
-    timeout = 840
-  }
-
   group("test") {
     testonly = true
     deps = [
-      ":boot-shim-core-tests",
-      ":boot-shim-memory-test",
-      ":boot-shim-phys-unittests",
       ":phys-test($phys_toolchain)",
 
       # Debug Data propagation to userspace.
@@ -707,6 +609,6 @@ if (current_toolchain == default_toolchain) {
 foreach(cpu, standard_fuchsia_cpus) {
   group(cpu) {
     testonly = true
-    public_deps = [ ":test(//zircon/kernel/phys:kernel.phys_$cpu)" ]
+    public_deps = [ ":phys-test(//zircon/kernel/phys:kernel.phys_$cpu)" ]
   }
 }

@@ -1,0 +1,11 @@
+# Copyright 2026 The Fuchsia Authors
+#
+# Use of this source code is governed by a MIT-style
+# license that can be found in the LICENSE file or at
+# https://opensource.org/licenses/MIT
+
+declare_args() {
+  # Cause //zircon/kernel/phys:boot_tests and //src/firmware/phys:boot_tests to
+  # generate the phys boot tests for all supported CPUs, not just $target_cpu.
+  all_cpu_phys_boot_tests = false
+}

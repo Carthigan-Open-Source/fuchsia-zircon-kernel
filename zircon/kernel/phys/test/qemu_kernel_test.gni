@@ -6,8 +6,8 @@
 
 import("//build/testing/boot_tests/boot_test.gni")
 import("//build/testing/environments.gni")
+import("//src/firmware/phys/qemu.gni")
 import("//src/firmware/phys/shim_executable.gni")
-import("//zircon/kernel/phys/qemu.gni")
 
 # Defines a boot test that runs a QEMU kernel directly, for each supported
 # QEMU boot format.  In particular, the expanded `boot_test()` instances are
