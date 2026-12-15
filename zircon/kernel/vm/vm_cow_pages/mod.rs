@@ -1022,15 +1022,6 @@ pub struct DeferredOps<'a> {
     phantom: PhantomData<*const ()>,
 }
 
-::zr::static_assert!(
-    core::mem::size_of::<DeferredOps<'_>>()
-        == core::mem::size_of::<bindings::VmCowPages_DeferredOps>()
-);
-::zr::static_assert!(
-    core::mem::align_of::<DeferredOps<'_>>()
-        == core::mem::align_of::<bindings::VmCowPages_DeferredOps>()
-);
-
 impl<'a> DeferredOps<'a> {
     /// Construct a `DeferredOps` for the given `VmCowPages`. Must be constructed, and
     /// deconstructed, without the lock held. It is the caller's responsibility to ensure the
@@ -1140,9 +1131,8 @@ impl<'a> DeferredOps<'a> {
 
 #[pin_init::pinned_drop]
 impl PinnedDrop for DeferredOps<'_> {
-    // Kept out of line: every `DeferredOps` owner (Rust callers and the C++ shell's
-    // `rust_vm_cow_pages_deferred_ops_destroy`) would otherwise inline a copy of the range update
-    // and page freeing below, which is not on any hot path.
+    // Kept out of line: every `DeferredOps` owner would otherwise inline a copy of the range
+    // update and page freeing below, which is not on any hot path.
     #[inline(never)]
     fn drop(self: Pin<&mut Self>) {
         let this = self.project();
@@ -3585,7 +3575,7 @@ impl VmCowPages {
         }
     }
 
-    /// See `VmObject::DebugLookupDepth`.
+    /// See `VmObjectInterface::debug_lookup_depth`.
     pub fn debug_lookup_depth_locked(&self, token: &LockToken<'_, VmCowPagesLockClass>) -> u32 {
         self.assert_canary();
         // Count the number of parents we need to traverse to find the root, and call this our
@@ -8130,44 +8120,4 @@ unsafe fn vmo_name_locked<'a>(
             &NameArray::EMPTY
         }
     }
-}
-
-/// # Safety
-///
-/// * `ops` must point to valid, aligned, uninitialized storage for `DeferredOps`.
-/// * The storage must not be moved, copied, or reused until
-///   `rust_vm_cow_pages_deferred_ops_destroy` has returned, and `ops` must only be used from the
-///   constructing thread.
-/// * `cow` must point to a valid `VmCowPages` that outlives `ops`, and `cow.lock()` must not be
-///   held.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn rust_vm_cow_pages_deferred_ops_init<'a>(
-    ops: &mut MaybeUninit<DeferredOps<'a>>,
-    cow: &'a VmCowPages,
-) {
-    // SAFETY: Caller guarantees `ops` is valid uninitialized storage at a pinned address.
-    unsafe {
-        let Ok(()) = DeferredOps::new(cow).__pinned_init(ops.as_mut_ptr());
-    }
-}
-
-/// # Safety
-///
-/// * `ops` must point to an initialized `DeferredOps` that will not be accessed again, and the
-///   lock of the `VmCowPages` it was constructed with must not be held (the destructor acquires
-///   it).
-#[unsafe(no_mangle)]
-unsafe extern "C" fn rust_vm_cow_pages_deferred_ops_destroy(ops: *mut DeferredOps<'_>) {
-    // SAFETY: Caller guarantees `ops` is initialized and not used afterwards.
-    unsafe {
-        ptr::drop_in_place(ops);
-    }
-}
-
-/// # Safety
-///
-/// * `cow` must point to a valid `VmCowPages`.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn rust_vm_cow_pages_lock_order(cow: &VmCowPages) -> u64 {
-    cow.lock_order()
 }

@@ -109,7 +109,6 @@ class VmObject : public fbl::ContainableBaseClasses<
   // Returns a null-terminated name, or the empty string if set_name() has not
   // been called.
   void get_name(char (&out_name)[ZX_MAX_NAME_LEN]) const TA_EXCL(lock());
-  void get_name_locked(char (&out_name)[ZX_MAX_NAME_LEN]) const TA_REQ(lock());
 
   // Returns a user ID associated with this VMO, or zero.
   // Used to hold a zircon koid for Dispatcher-wrapped VMOs.
@@ -117,15 +116,6 @@ class VmObject : public fbl::ContainableBaseClasses<
 
   // Returns the maximum possible size of a VMO.
   static size_t max_size() { return MAX_SIZE; }
-
-  // Returns the number of lookup steps that might be done by operations on this VMO. This would
-  // typically be the depth of a parent chain and represent how many parents might need to be
-  // traversed to find a page.
-  // What this returns is imprecise and not well defined, and so is for debug / diagnostic usage
-  // only.
-  uint32_t DebugLookupDepth() const;
-
-  arch_mmu_flags_t GetMappingCachePolicyLocked() const TA_REQ(lock());
 
   // Extend this enum when new child types are supported with zx_vmo_create_child().
   // All SNAPSHOT* types are reported as kCowClone, because they all implement CoW semantics, albeit
@@ -137,14 +127,6 @@ class VmObject : public fbl::ContainableBaseClasses<
   // Returns true if this VMO is mapped into any VmAspace whose is_user()
   // returns true.
   bool IsMappedByUser() const;
-
-  // Returns an estimate of the number of unique VmAspaces that this object
-  // is mapped into.
-  uint32_t share_count() const;
-
-  // Adds a child to this VMO and returns true if the dispatcher which matches
-  // user_id should be notified about the first child being added.
-  bool AddChildLocked(VmObject* child) TA_REQ(ChildListLock::Get());
 
   uint32_t num_children() const;
 
@@ -232,14 +214,6 @@ class VmObject : public fbl::ContainableBaseClasses<
   friend struct VmObjectLayout;
 
   DISALLOW_COPY_ASSIGN_AND_MOVE(VmObject);
-
-  // Adds this VMO to the Rust-owned global VMO list (`AllVmosList`). Acquires
-  // `AllVmosList::lock` (ordered before `lock()`, `ChildListLock`, and `ChildObserverLock`) and
-  // must be called in blockable thread context without holding any of those locks.
-  void AddToGlobalList();
-
-  // Copies `src`'s name into this VMO while both object locks are held.
-  void CopyNameLocked(const VmObject* src) TA_REQ(lock()) TA_REQ(src->lock());
 
   // magic value
   // LINT.IfChange(VmObjectLayout)

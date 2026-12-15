@@ -177,7 +177,7 @@ class PageSource final : public fbl::RefCounted<PageSource>, public fbl::Recycla
   PageSourceProperties properties() const { return rust_page_source_properties(this); }
 
   // Method for the VmCowPages to retrieve the lock for paged VMOs.
-  // See VmCowPages::DeferredOps.
+  // See the Rust `DeferredOps` (vm_cow_pages/mod.rs).
   Lock<Mutex>* paged_vmo_lock() { return rust_page_source_paged_vmo_lock(this); }
 
   // Retrieves any koid for the linked page provider.

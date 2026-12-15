@@ -26,7 +26,6 @@
 #include <vm/vm.h>
 #include <vm/vm_address_region.h>
 #include <vm/vm_aspace.h>
-#include <vm/vm_object_paged.h>
 
 #define LOCAL_TRACE 0
 

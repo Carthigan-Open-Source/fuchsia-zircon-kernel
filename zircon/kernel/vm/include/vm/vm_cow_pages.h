@@ -7,7 +7,6 @@
 #ifndef ZIRCON_KERNEL_VM_INCLUDE_VM_VM_COW_PAGES_H_
 #define ZIRCON_KERNEL_VM_INCLUDE_VM_VM_COW_PAGES_H_
 
-#include <assert.h>
 #include <lib/zircon-internal/thread_annotations.h>
 #include <stdint.h>
 #include <zircon/types.h>
@@ -15,7 +14,6 @@
 #include <fbl/macros.h>
 #include <fbl/recycler.h>
 #include <fbl/ref_counted.h>
-#include <kernel/ffi.h>
 #include <kernel/mutex.h>
 #include <ktl/type_traits.h>
 #include <vm/page_source.h>
@@ -86,10 +84,6 @@ class VmCowPages final : public fbl::RefCountedUpgradeable<VmCowPages>,
   Lock<CriticalMutex>* lock() const;
   Lock<CriticalMutex>& lock_ref() const TA_RET_CAP(lock()) { return *lock(); }
 
-  uint64_t lock_order() const;
-
-  class DeferredOps;
-
  private:
   VmCowPages() = delete;
   ~VmCowPages() = delete;
@@ -105,53 +99,12 @@ static_assert(ktl::is_empty_v<fbl::Recyclable<VmCowPages>>);
 // The reference count is the only state of a VmCowPages that C++ lays out.
 static_assert(sizeof(VmCowPages) == kVmCowPagesRefCountedSize);
 
-// Helper object for finishing VmCowPages operations that must occur after the lock is dropped. This
-// is necessary due to some operations being externally locked. It is expected that this object is
-// stack allocated using the __UNINITIALIZED tag in a sequence like this:
-//
-//     __UNINITIALIZED VmCowPages::DeferredOps deferred(cow_object_);
-//     Guard<CriticalMutex> guard{cow_object_->lock()};
-//     cow_object_->DoOperationLocked(&deferred);
-//
-// The destruction order will then allow |deferred| to perform its actions after |guard| is
-// destructed and the lock is dropped.
-// This class it not thread safe.
-class VmCowPages::DeferredOps {
- public:
-  // Construct a DeferredOps for the given VmCowPages. Must be constructed, and deconstructed,
-  // without the lock held. It is the callers responsibility to ensure the pointer remains valid
-  // over the lifetime of the object.
-  explicit DeferredOps(VmCowPages* self) TA_EXCL(self->lock());
-  ~DeferredOps();
-
-  DeferredOps(const DeferredOps&) = delete;
-  DeferredOps(DeferredOps&&) = delete;
-  DeferredOps& operator=(const DeferredOps&) = delete;
-  DeferredOps& operator=(DeferredOps&&) = delete;
-
- private:
-#if defined(LOCK_DEP_ENABLED_FEATURE_LEVEL) && LOCK_DEP_ENABLED_FEATURE_LEVEL >= 2
-  [[maybe_unused]] OpaqueStorage<128, 8> storage_{};
-#else
-  [[maybe_unused]] OpaqueStorage<88, 8> storage_{};
-#endif
-};
-
 extern "C" {
 void rust_vm_cow_pages_recycle(VmCowPages* cow);
 __PURE Lock<CriticalMutex>* rust_vm_cow_pages_lock(const VmCowPages* cow);
-void rust_vm_cow_pages_deferred_ops_init(VmCowPages::DeferredOps* ops, VmCowPages* cow);
-void rust_vm_cow_pages_deferred_ops_destroy(VmCowPages::DeferredOps* ops);
-__PURE uint64_t rust_vm_cow_pages_lock_order(const VmCowPages* cow);
 }
 
 inline void VmCowPages::fbl_recycle() { rust_vm_cow_pages_recycle(this); }
 inline Lock<CriticalMutex>* VmCowPages::lock() const { return rust_vm_cow_pages_lock(this); }
-inline VmCowPages::DeferredOps::DeferredOps(VmCowPages* self) {
-  DEBUG_ASSERT(self);
-  rust_vm_cow_pages_deferred_ops_init(this, self);
-}
-inline VmCowPages::DeferredOps::~DeferredOps() { rust_vm_cow_pages_deferred_ops_destroy(this); }
-inline uint64_t VmCowPages::lock_order() const { return rust_vm_cow_pages_lock_order(this); }
 
 #endif  // ZIRCON_KERNEL_VM_INCLUDE_VM_VM_COW_PAGES_H_

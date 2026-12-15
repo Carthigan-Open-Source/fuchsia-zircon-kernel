@@ -21,7 +21,6 @@
 #include <fbl/ref_counted.h>
 #include <fbl/ref_ptr.h>
 #include <kernel/mutex.h>
-#include <kernel/range_check.h>
 #include <ktl/type_traits.h>
 #include <vm/pmm.h>
 #include <vm/stream_size_manager.h>
@@ -76,16 +75,6 @@ class VmObjectPaged final : private VmObject, public fbl::Recyclable<VmObjectPag
   Lock<CriticalMutex>& lock_ref() const TA_RET_CAP(cow_pages_->lock_ref()) {
     return cow_pages_->lock_ref();
   }
-  uint64_t lock_order() const { return cow_pages_->lock_order(); }
-
-  VmObject* self_locked() TA_REQ(lock()) TA_ASSERT(self_locked()->lock()) { return this; }
-  const VmObject* self_locked() const TA_REQ(lock()) TA_ASSERT(self_locked()->lock()) {
-    return this;
-  }
-
-  // Returns true if the object is backed by a contiguous range of physical
-  // memory.
-  bool is_contiguous() const { return (options_ & kContiguous); }
 
  private:
   // Allocated, constructed and destroyed in Rust (vm_object_paged.rs): `VmObjectPaged::create*`
@@ -99,27 +88,6 @@ class VmObjectPaged final : private VmObject, public fbl::Recyclable<VmObjectPag
   friend struct VmObjectPagedLayout;
 
   DISALLOW_COPY_ASSIGN_AND_MOVE(VmObjectPaged);
-
-  // Translate a range in this VmObject to a VmCowRange in |cow_pages_|.
-  //
-  // The translated range might extend beyond the end of the cow_pages_ object. This function will
-  // return |ktl::nullopt| if the translated range might have included pages in cow_pages_ that
-  // should not be referenced by this VmObject (e.g., if this VmObject is a slice reference).
-  ktl::optional<VmCowRange> GetCowRange(uint64_t offset, uint64_t len) const {
-    if (likely(InRange(offset, len, cow_range_.len))) {
-      return VmCowRange(offset + cow_range_.offset, len);
-    }
-    return ktl::nullopt;
-  }
-
-  // This is a debug only state that is used to simplify assertions and validations around blocking
-  // on page requests. If false no operations on this VMO will ever fill out the PageRequest
-  // that is passed in, and will never block in ops like Commit that say they might block. This
-  // creates a carve-out that is necessary as kernel internals need to call VMO operations that
-  // might block on VMOs that they know won't block, and not have assertions spuriously trip. This
-  // acts as the union of user pager backed VMOs, as well as VMOs that might wait on internal kernel
-  // page sources.
-  bool can_block_on_page_requests() const { return options_ & kCanBlockOnPageRequests; }
 
   // LINT.IfChange(VmObjectPagedLayout)
   using ReferenceListNodeState = fbl::DoublyLinkedListNodeState<VmObjectPaged*>;

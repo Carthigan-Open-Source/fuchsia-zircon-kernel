@@ -538,7 +538,6 @@ kernel_bindgen_crate("vm-cow-pages-bindings") {
 
   notice_year = 2026
   type_allowlist = [
-    "VmCowPages_DeferredOps",
     "VmCowPagesOptions",
     "VmCowRange",
   ]
@@ -547,7 +546,6 @@ kernel_bindgen_crate("vm-cow-pages-bindings") {
     "kVmCowPagesLock.*",
     "kVmCowPagesRefCounted.*",
   ]
-  opaque_types = [ "VmCowPages_DeferredOps" ]
   function_blocklist = [
     "VmCowPages_.*",
     "VmCowRange_.*",

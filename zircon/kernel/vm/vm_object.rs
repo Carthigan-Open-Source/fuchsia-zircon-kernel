@@ -1761,29 +1761,6 @@ const _: () = {
     };
 };
 
-/// Adds `vmo` to the global VMO list for C++.
-///
-/// Must be called in blockable thread context with no spinlocks held, no active
-/// `ChainLockTransaction` on the current CPU, and without holding `ALL_VMOS.lock`
-/// (`VmObjectAllVmosLockClass`) or any lock ordered after it (`VmObject::lock`,
-/// `VmObject::ChildListLock`, or `VmObject::ChildObserverLock`).
-///
-/// # Safety
-///
-/// The caller must uphold [`VmObject::add_to_global_list`]'s `# Safety` contract (and `vmo` must
-/// satisfy `VmObject`'s `# Invariants`).
-// SAFETY: Symbol name is globally unique and matches the `extern "C"` declaration in
-// `zircon/kernel/vm/vm_object.cc`.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn rust_vm_object_add_to_global_list(vmo: &VmObject) {
-    // SAFETY: Per `# Safety`, `vmo` satisfies `VmObject`'s `# Invariants`, is not already in the
-    // global VMO list with no concurrent addition, remains pinned and live until removed during
-    // destruction, and is fully initialized with no subsequent unsynchronized mutations.
-    unsafe {
-        vmo.add_to_global_list();
-    }
-}
-
 /// Callback signature invoked by [`rust_vm_object_for_each`] for each VMO in the global list.
 type VmObjectForEachCallback =
     unsafe extern "C" fn(vmo: *mut bindings::VmObject, ctx: *mut c_void) -> zx_types::zx_status_t;
@@ -3849,58 +3826,6 @@ extern "C" fn rust_vm_object_get_name(
     let _ = vmo.get_name_into(out_name);
 }
 
-/// Copies `vmo`'s null-terminated name into `out_name` while `vmo`'s object lock is held
-/// (`VmObject::get_name_locked`).
-///
-/// # Safety
-///
-/// The calling thread must hold `vmo`'s own object lock (`vmo.lock_ref()`) with no active Rust
-/// `&mut` borrow of `vmo.name`.
-///
-/// # Safety-usable invariant
-///
-/// Upon return, `out_name` is initialized.
-// SAFETY: Symbol name is globally unique and matches the `extern "C"` declaration in
-// `zircon/kernel/vm/vm_object.cc`.
-#[unsafe(no_mangle)]
-#[expect(unused_attributes, reason = "emit LLVM inlinehint for cross-language ThinLTO")]
-#[inline]
-unsafe extern "C" fn rust_vm_object_get_name_locked(
-    vmo: &VmObject,
-    out_name: &mut MaybeUninit<NameArray<ZX_MAX_NAME_LEN>>,
-) {
-    // SAFETY: Per `# Safety`, the calling thread holds `vmo`'s own object lock with no active
-    // `&mut` borrow of `vmo.name`, and `token` is a local whose borrows do not outlive this
-    // synchronous call (while the lock remains held).
-    let token = unsafe { LockToken::<VmObjectLockClass>::new() };
-    // SAFETY: `token` witnesses `vmo`'s own object lock.
-    out_name.write(*unsafe { vmo.get_name_locked(&token) });
-}
-
-/// Copies `src`'s name into `dst` while `src`'s object lock is held and `dst`'s name is
-/// exclusively accessible (`VmObject::CopyNameLocked`).
-///
-/// # Safety
-///
-/// The calling thread must hold `src`'s own object lock (with no active Rust `&mut` borrow of
-/// `src.name`) and have exclusive access to `dst.name` (either by holding `dst`'s own object lock
-/// or because `dst` has not yet been published) with no overlapping Rust borrows of `dst.name`.
-// SAFETY: Symbol name is globally unique and matches the `extern "C"` declaration in
-// `zircon/kernel/vm/vm_object.cc`.
-#[unsafe(no_mangle)]
-#[expect(unused_attributes, reason = "emit LLVM inlinehint for cross-language ThinLTO")]
-#[inline]
-unsafe extern "C" fn rust_vm_object_copy_name_locked(dst: &VmObject, src: &VmObject) {
-    // SAFETY: Per `# Safety`, the calling thread holds `src`'s own object lock with no active
-    // `&mut` borrow of `src.name`.
-    let src_token = unsafe { LockToken::<VmObjectLockClass>::new() };
-    // SAFETY: `src_token` witnesses `src`'s own object lock and per `# Safety` the calling thread
-    // has exclusive access to `dst.name` with no overlapping borrows.
-    unsafe {
-        dst.copy_name_locked(src, &src_token);
-    }
-}
-
 /// Returns `vmo`'s user ID (`VmObject::user_id`).
 // SAFETY: Symbol name is globally unique and matches the `extern "C"` declaration in
 // `zircon/kernel/vm/vm_object.cc`.
@@ -3909,38 +3834,6 @@ unsafe extern "C" fn rust_vm_object_copy_name_locked(dst: &VmObject, src: &VmObj
 #[inline]
 extern "C" fn rust_vm_object_user_id(vmo: &VmObject) -> u64 {
     vmo.user_id()
-}
-
-/// Returns `vmo`'s debug lookup depth (`VmObject::DebugLookupDepth`).
-// SAFETY: Symbol name is globally unique and matches the `extern "C"` declaration in
-// `zircon/kernel/vm/vm_object.cc`.
-#[unsafe(no_mangle)]
-#[expect(unused_attributes, reason = "emit LLVM inlinehint for cross-language ThinLTO")]
-#[inline]
-extern "C" fn rust_vm_object_debug_lookup_depth(vmo: &VmObject) -> u32 {
-    vmo.debug_lookup_depth()
-}
-
-/// Returns `vmo`'s mapping cache policy while `vmo`'s object lock is held
-/// (`VmObject::GetMappingCachePolicyLocked`).
-///
-/// # Safety
-///
-/// The calling thread must hold `vmo`'s own object lock (`vmo.lock_ref()`) with no active Rust
-/// `&mut` borrow of `vmo.cache_policy`.
-// SAFETY: Symbol name is globally unique and matches the `extern "C"` declaration in
-// `zircon/kernel/vm/vm_object.cc`.
-#[unsafe(no_mangle)]
-#[expect(unused_attributes, reason = "emit LLVM inlinehint for cross-language ThinLTO")]
-#[inline]
-unsafe extern "C" fn rust_vm_object_get_mapping_cache_policy_locked(
-    vmo: &VmObject,
-) -> ArchMmuFlags {
-    // SAFETY: Per `# Safety`, the calling thread holds `vmo`'s own object lock with no active
-    // `&mut` borrow of `vmo.cache_policy`.
-    let token = unsafe { LockToken::<VmObjectLockClass>::new() };
-    // SAFETY: `token` witnesses `vmo`'s own object lock.
-    unsafe { vmo.get_mapping_cache_policy_locked(&token) }
 }
 
 /// Returns the number of mappings of `vmo` (`VmObject::num_mappings`).
@@ -3961,39 +3854,6 @@ extern "C" fn rust_vm_object_num_mappings(vmo: &VmObject) -> u32 {
 #[inline]
 extern "C" fn rust_vm_object_is_mapped_by_user(vmo: &VmObject) -> bool {
     vmo.is_mapped_by_user()
-}
-
-/// Returns an estimate of the number of unique `VmAspace`s `vmo` is mapped into
-/// (`VmObject::share_count`).
-// SAFETY: Symbol name is globally unique and matches the `extern "C"` declaration in
-// `zircon/kernel/vm/vm_object.cc`.
-#[unsafe(no_mangle)]
-#[expect(unused_attributes, reason = "emit LLVM inlinehint for cross-language ThinLTO")]
-#[inline]
-extern "C" fn rust_vm_object_share_count(vmo: &VmObject) -> u32 {
-    vmo.share_count()
-}
-
-/// Adds `child` to `vmo`'s child list while `VmObject::ChildListLock` is held
-/// (`VmObject::AddChildLocked`).
-///
-/// # Safety
-///
-/// The calling thread must hold the singleton `VmObject::ChildListLock` exclusively (with no
-/// active Rust `&` or `&mut` borrows derived from another `ChildListLock` token), and `vmo` and
-/// `child` must satisfy [`VmObject::add_child_locked`]'s `# Safety` contract.
-// SAFETY: Symbol name is globally unique and matches the `extern "C"` declaration in
-// `zircon/kernel/vm/vm_object.cc`.
-#[unsafe(no_mangle)]
-#[expect(unused_attributes, reason = "emit LLVM inlinehint for cross-language ThinLTO")]
-#[inline]
-unsafe extern "C" fn rust_vm_object_add_child_locked(vmo: &VmObject, child: &VmObject) -> bool {
-    // SAFETY: Per `# Safety`, the calling thread exclusively holds `VmObject::ChildListLock` with
-    // no overlapping Rust borrows.
-    let mut token = unsafe { LockToken::<VmObjectChildListLockClass>::new() };
-    // SAFETY: `token` witnesses `VmObject::ChildListLock`, and all other preconditions are
-    // forwarded from `# Safety`.
-    unsafe { vmo.add_child_locked(&mut token, child) }
 }
 
 /// Returns the number of children of `vmo` (`VmObject::num_children`).
@@ -4038,7 +3898,7 @@ mod tests {
         ArchVmICacheConsistencyManager, CacheOpType, ChildType, RangeChangeOp, Resizability,
         SnapshotType, VmObject, VmObjectInterface, VmObjectInterfaceExt, VmObjectPaged,
         VmObjectPhysical, VmObjectReadWriteOptions, bindings, rust_vm_object_for_each,
-        rust_vm_object_get_name, rust_vm_object_get_name_locked,
+        rust_vm_object_get_name,
     };
     use crate::kernel::types::PAddr;
     use crate::ksync_kernel::CriticalMutexOrderedPolicy;
@@ -4857,12 +4717,8 @@ mod tests {
 
         {
             ksync::lock!(let guard = vmo.lock());
-            let mut locked_out = MaybeUninit::<NameArray<ZX_MAX_NAME_LEN>>::uninit();
-            // SAFETY: `guard` holds `vmo`'s own object lock with no active `&mut` borrow of
-            // `vmo.name`.
-            unsafe { rust_vm_object_get_name_locked(&vmo, &mut locked_out) };
-            // SAFETY: `rust_vm_object_get_name_locked` initialized `locked_out`.
-            expect_true!(unsafe { locked_out.assume_init_ref() }.as_bytes() == b"ffi");
+            // SAFETY: `guard` holds `vmo`'s own object lock.
+            expect_true!(unsafe { vmo.get_name_locked(guard.token()) }.as_bytes() == b"ffi");
             let _ = guard;
         }
 
