@@ -19,6 +19,7 @@ mod profile;
 mod profile_ffi;
 mod sancov;
 mod sancov_ffi;
+#[cfg(ubsan)]
 #[path = "ubsan/runtime.rs"]
 mod ubsan;
 mod vmo;

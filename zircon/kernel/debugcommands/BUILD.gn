@@ -6,13 +6,6 @@
 
 import("//zircon/kernel/kernel_rust_mod.gni")
 
-config("ubsan_cfg") {
-  visibility = [ ":*" ]
-  if (is_ubsan) {
-    rustflags = [ "--cfg=ubsan" ]
-  }
-}
-
 source_set("debugcommands") {
   sources = [
     "debugcommands.cc",
@@ -33,7 +26,6 @@ kernel_rust_mod("debugcommands-rs") {
     "debugcommands_ffi.rs",
     "undefined_behavior.rs",
   ]
-  public_configs = [ ":ubsan_cfg" ]
   deps = [
     "//sdk/rust/zx-status",
     "//src/lib/kprint",

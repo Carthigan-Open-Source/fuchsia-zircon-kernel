@@ -8,26 +8,13 @@ import("//zircon/kernel/kernel_rust_mod.gni")
 
 if (is_kernel) {
   kernel_rust_mod("ubsan-rs") {
-    sources = [
-      "runtime.rs",
-      "runtime_ffi.rs",
-    ]
+    sources = [ "runtime.rs" ]
     deps = [
       "//src/lib/kprint",
-      "//src/lib/zr",
+      "//src/lib/ubsan-custom:ubsan-custom-rs",
       "//zircon/kernel/lib/boot-options:boot-options-rs",
       "//zircon/kernel/lib/crashlog",
       "//zircon/kernel/lib/libc:rust",
-    ]
-  }
-}
-
-source_set("runtime") {
-  if (is_ubsan) {
-    sources = [ "runtime_ffi.cc" ]
-    deps = [
-      "//src/lib/ubsan-custom:handlers",
-      "//zircon/kernel/lib/ktl",
     ]
   }
 }

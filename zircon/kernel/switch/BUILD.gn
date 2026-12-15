@@ -286,6 +286,9 @@ variant("kernel_config") {
   if (experimental_force_enable_new_wakeup_accounting) {
     rustflags += [ "--cfg=experimental_force_new_wakeup_accounting" ]
   }
+  if (is_ubsan) {
+    rustflags += [ "--cfg=ubsan" ]
+  }
 
   if (kernel_extra_defines + [
         "ENABLE_ENTROPY_COLLECTOR_TEST=1",
