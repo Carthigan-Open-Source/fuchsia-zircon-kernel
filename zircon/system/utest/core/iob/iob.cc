@@ -9,6 +9,7 @@
 #include <lib/zx/port.h>
 #include <lib/zx/process.h>
 #include <lib/zx/result.h>
+#include <lib/zx/time.h>
 #include <lib/zx/vmar.h>
 #include <unistd.h>
 #include <zircon/errors.h>
@@ -24,10 +25,13 @@
 #include <zircon/types.h>
 
 #include <array>
+#include <atomic>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <thread>
 #include <unordered_set>
+#include <utility>
 
 #include <zxtest/zxtest.h>
 
@@ -2689,6 +2693,175 @@ TEST(Iob, GetInfoIobRegionsEdgeCases) {
             ch0.get_info(ZX_INFO_IOB, &iob_info, sizeof(iob_info), nullptr, nullptr));
   EXPECT_EQ(ZX_ERR_WRONG_TYPE,
             ch0.get_info(ZX_INFO_IOB_REGIONS, info, sizeof(info), nullptr, nullptr));
+}
+
+template <typename Pred>
+void SpinWait(Pred&& pred) {
+  for (uint32_t spins = 0; !pred(); ++spins) {
+    if ((spins & 63u) == 63u) {
+      std::this_thread::yield();
+    }
+  }
+}
+
+template <typename Fn>
+std::thread StartRoundWorker(size_t rounds, const std::atomic<size_t>& start_round,
+                             const std::atomic<bool>& stop, std::atomic<size_t>& done_round,
+                             Fn&& fn) {
+  return std::thread(
+      [rounds, &start_round, &stop, &done_round, fn = std::forward<Fn>(fn)]() mutable {
+        for (size_t round = 1; round <= rounds; ++round) {
+          SpinWait([&] {
+            return start_round.load(std::memory_order_acquire) >= round ||
+                   stop.load(std::memory_order_acquire);
+          });
+          if (stop.load(std::memory_order_acquire)) {
+            return;
+          }
+          fn();
+          done_round.store(round, std::memory_order_release);
+        }
+      });
+}
+
+void WaitForPeerClosed(const zx::iob& ep, size_t round) {
+  zx_signals_t observed = 0;
+  zx_status_t status = ZX_ERR_TIMED_OUT;
+  while (status == ZX_ERR_TIMED_OUT) {
+    status = ep.wait_one(ZX_IOB_PEER_CLOSED, zx::deadline_after(zx::sec(5)), &observed);
+    if (status == ZX_ERR_TIMED_OUT) {
+      printf("waiting for ZX_IOB_PEER_CLOSED on round %zu...\n", round);
+    }
+  }
+  ASSERT_OK(status, "failed to observe ZX_IOB_PEER_CLOSED on round %zu", round);
+  EXPECT_EQ(ZX_IOB_PEER_CLOSED, observed);
+}
+
+// Regression test for https://fxbug.dev/503289512: racing zx_vmar_map_iob against closing the
+// endpoint's last handle must not panic or underflow peer_mapped_regions, must not assert
+// ZX_IOB_PEER_CLOSED while a mapping returned as ZX_OK is still active, and must assert
+// ZX_IOB_PEER_CLOSED once all handles and mappings are gone.
+TEST(Iob, VmarMapVsHandleCloseRace) {
+  const uint64_t page_size = zx_system_get_page_size();
+  zx_iob_region_t config{
+      .type = ZX_IOB_REGION_TYPE_PRIVATE,
+      .access = kIoBufferEpRwMap,
+      .size = page_size,
+      .discipline = zx_iob_discipline_t{.type = ZX_IOB_DISCIPLINE_TYPE_NONE},
+      .private_region = {.options = 0},
+  };
+
+  constexpr size_t kRounds = 500;
+  std::atomic<size_t> start_round{0};
+  std::atomic<size_t> done_round{0};
+  std::atomic<bool> stop{false};
+  zx_handle_t handle_to_close = ZX_HANDLE_INVALID;
+  zx_status_t close_status = ZX_OK;
+
+  std::thread closer = StartRoundWorker(kRounds, start_round, stop, done_round,
+                                        [&] { close_status = zx_handle_close(handle_to_close); });
+  auto join_closer = fit::defer([&] {
+    stop.store(true, std::memory_order_release);
+    closer.join();
+  });
+
+  zx::unowned_vmar vmar = zx::vmar::root_self();
+  for (size_t round = 1; round <= kRounds; ++round) {
+    zx::iob ep0, ep1;
+    ASSERT_OK(zx::iob::create(0, &config, 1, &ep0, &ep1));
+
+    const zx_handle_t raw_ep0 = ep0.release();
+    handle_to_close = raw_ep0;
+    start_round.store(round, std::memory_order_release);
+
+    zx_vaddr_t addr = 0;
+    const zx_status_t map_status = zx_vmar_map_iob(vmar->get(), ZX_VM_PERM_READ | ZX_VM_PERM_WRITE,
+                                                   0, raw_ep0, 0, 0, page_size, &addr);
+
+    SpinWait([&] { return done_round.load(std::memory_order_acquire) >= round; });
+    ASSERT_OK(close_status);
+
+    ASSERT_TRUE(map_status == ZX_OK || map_status == ZX_ERR_BAD_HANDLE,
+                "unexpected map_status=%d on round %zu", map_status, round);
+
+    if (map_status == ZX_OK) {
+      ASSERT_NE(addr, 0u);
+      // While the mapping is active, ep1 must not have observed ZX_IOB_PEER_CLOSED.
+      zx_signals_t observed = 0;
+      EXPECT_EQ(ZX_ERR_TIMED_OUT,
+                ep1.wait_one(ZX_IOB_PEER_CLOSED, zx::time::infinite_past(), &observed));
+      ASSERT_OK(vmar->unmap(addr, page_size));
+    }
+
+    // Once both the handle and any mapping are closed, ep1 must observe ZX_IOB_PEER_CLOSED.
+    // This catches both debug-build panics and release-build counter wrapping underflow.
+    ASSERT_NO_FATAL_FAILURE(WaitForPeerClosed(ep1, round));
+  }
+}
+
+// Regression test for https://fxbug.dev/503289512: racing zx_vmar_map_iob/unmap on ep0 against
+// closing ep1 while another thread holds a kernel reference to ep1 (targeting the pre-fix race
+// and the window between ep1's on_zero_handles_locked and observer deregistration) must not panic
+// or underflow.
+TEST(Iob, VmarMapVsPeerHandleCloseRace) {
+  const uint64_t page_size = zx_system_get_page_size();
+  zx_iob_region_t config{
+      .type = ZX_IOB_REGION_TYPE_PRIVATE,
+      .access = kIoBufferEpRwMap,
+      .size = page_size,
+      .discipline = zx_iob_discipline_t{.type = ZX_IOB_DISCIPLINE_TYPE_NONE},
+      .private_region = {.options = 0},
+  };
+
+  constexpr size_t kRounds = 500;
+  std::atomic<size_t> start_round{0};
+  std::atomic<size_t> closer_done{0};
+  std::atomic<size_t> observer_done{0};
+  std::atomic<bool> stop{false};
+  zx_handle_t raw_ep1 = ZX_HANDLE_INVALID;
+  zx_status_t close_status = ZX_OK;
+
+  std::thread closer = StartRoundWorker(kRounds, start_round, stop, closer_done,
+                                        [&] { close_status = zx_handle_close(raw_ep1); });
+
+  // Concurrently invoke a syscall on ep1 so a kernel RefPtr can outlive ep1's on_zero_handles().
+  std::thread ep1_user = StartRoundWorker(kRounds, start_round, stop, observer_done, [&] {
+    zx_info_iob_t info{};
+    (void)zx_object_get_info(raw_ep1, ZX_INFO_IOB, &info, sizeof(info), nullptr, nullptr);
+  });
+
+  auto join_workers = fit::defer([&] {
+    stop.store(true, std::memory_order_release);
+    closer.join();
+    ep1_user.join();
+  });
+
+  zx::unowned_vmar vmar = zx::vmar::root_self();
+  for (size_t round = 1; round <= kRounds; ++round) {
+    zx::iob ep0, ep1;
+    ASSERT_OK(zx::iob::create(0, &config, 1, &ep0, &ep1));
+
+    raw_ep1 = ep1.release();
+    start_round.store(round, std::memory_order_release);
+
+    if ((round & 1u) == 0u) {
+      zx_vaddr_t addr = 0;
+      ASSERT_OK(vmar->map_iob(ZX_VM_PERM_READ | ZX_VM_PERM_WRITE, 0, ep0, 0, 0, page_size, &addr));
+      ASSERT_OK(vmar->unmap(addr, page_size));
+    } else {
+      // Also exercise the vmar_map_common error path (drops the child VMO inside the syscall).
+      EXPECT_EQ(ZX_ERR_INVALID_ARGS, vmar->map_iob(ZX_VM_PERM_READ | ZX_VM_PERM_WRITE, 0, ep0, 0, 0,
+                                                   page_size, nullptr));
+    }
+
+    SpinWait([&] {
+      return closer_done.load(std::memory_order_acquire) >= round &&
+             observer_done.load(std::memory_order_acquire) >= round;
+    });
+    ASSERT_OK(close_status);
+
+    ASSERT_NO_FATAL_FAILURE(WaitForPeerClosed(ep0, round));
+  }
 }
 
 }  // namespace

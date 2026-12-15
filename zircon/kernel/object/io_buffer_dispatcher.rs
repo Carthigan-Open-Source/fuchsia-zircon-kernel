@@ -18,6 +18,7 @@ use super::vm_object_dispatcher::VmObjectDispatcher;
 use crate::counters::define_kcounter;
 use crate::kernel::koid;
 use crate::kernel::types::VAddr;
+use crate::ksync_kernel::TrackedCriticalMutex;
 use crate::user_copy::UserInPtr;
 use crate::vm::arch_vm_aspace::{ARCH_MMU_FLAG_PERM_READ, ARCH_MMU_FLAG_PERM_WRITE};
 use crate::vm::pinned_vm_object::PinnedVmObject;
@@ -427,19 +428,30 @@ impl SharedIobState {
 pub struct IoBufferDispatcherState {
     canary: Canary<{ fbl::magic(b"IOBD") }>,
 
+    /// Whether this endpoint has closed all of its handles.
+    #[guarded_by(mu)]
+    zero_handles: bool,
+    /// Whether the peer endpoint has closed all of its handles.
+    #[guarded_by(mu)]
+    peer_zero_handles: bool,
+
     #[pin]
     pub peered: PeeredState<IoBufferDispatcher>,
 
     shared_state: RefPtr<SharedIobState>,
     endpoint_id: IobEndpointId,
 
-    // Number of regions currently mapped by the peer endpoint.
+    /// Number of regions currently mapped by the peer endpoint.
     #[guarded_by(mu)]
     peer_mapped_regions: usize,
-    // Whether the peer endpoint has closed all of its handles.
+    /// Number of in-flight `create_mappable_vmo_for_region` calls on the peer endpoint.
     #[guarded_by(mu)]
-    peer_zero_handles: bool,
+    peer_pending_maps: usize,
 
+    /// Phantom mutex representing the shared `PeerHolder` lock guarding the flags and counters
+    /// above.
+    // Safety invariant: Every `#[guarded_by(mu)]` field in `self` is synchronized by
+    // `self.peered.holder.mu` (which is immutable after initialization).
     #[mutex(PeerHolderMuClass<IoBufferDispatcher>)]
     pub mu: KMutex<PhantomMutex>,
 }
@@ -456,13 +468,26 @@ impl IoBufferDispatcherState {
         let shared_state = unsafe { RefPtr::from_raw(shared_state as *mut SharedIobState) };
         pin_init!(Self {
             canary: Canary::new(),
+            zero_handles: false.into(),
+            peer_zero_handles: false.into(),
             peered <- PeeredState::init(holder),
             shared_state,
             endpoint_id,
             peer_mapped_regions: 0.into(),
-            peer_zero_handles: false.into(),
+            peer_pending_maps: 0.into(),
             mu: KMutex::new(PhantomMutex),
         })
+    }
+
+    /// Locks the underlying shared `PeerHolder` mutex (`self.peered.holder.mu`) and returns a
+    /// guard for accessing fields protected by `self.mu`.
+    #[inline]
+    fn lock(
+        &self,
+    ) -> impl PinInit<IoBufferDispatcherStateMuGuard<'_, TrackedCriticalMutex>, Infallible> {
+        // SAFETY: By `self.mu`'s safety invariant, `self.peered.holder.mu` is the immutable
+        // `PeerHolder` mutex synchronizing every `#[guarded_by(mu)]` field in `self`.
+        unsafe { self.lock_mu(&self.peered.holder.mu) }
     }
 }
 
@@ -857,32 +882,99 @@ impl IoBufferDispatcher {
     }
 
     /// Creates a child reference to the region's VMO that can be mapped by userspace.
+    ///
+    /// Returns `Err(Status::BAD_HANDLE)` if all handles to this endpoint have already closed
+    /// concurrently.
     pub fn create_mappable_vmo_for_region(
         &self,
         region_index: usize,
     ) -> Result<RefPtr<VmObject>, Status> {
+        self.create_mappable_vmo_for_region_with(region_index, |vmo, resizability| {
+            vmo.create_child_reference(resizability, 0, 0, true)
+        })
+    }
+
+    fn create_mappable_vmo_for_region_with<F>(
+        &self,
+        region_index: usize,
+        create_child: F,
+    ) -> Result<RefPtr<VmObject>, Status>
+    where
+        F: FnOnce(&VmObject, Resizability) -> Result<(RefPtr<VmObject>, bool), Status>,
+    {
         self.state().canary.assert();
         let vmo = self.get_vmo(region_index)?;
-        let resizability =
-            if vmo.is_resizable() { Resizability::Resizable } else { Resizability::NonResizable };
-        let (child_reference, first_child) =
-            vmo.create_child_reference(resizability, 0, 0, true)?;
-        if first_child {
-            // Need to record 0->1 transition. As we are holding a RefPtr to the child we know that
-            // OnZeroChildren cannot get called to decrement before we can increment. In this case
-            // the lock is not attempting to synchronize anything beyond the raw access of
-            // peer_mapped_regions.
+
+        // Check handle liveness and reserve an in-flight map on `peer` before calling
+        // `create_child_reference` outside `peered.lock()`. Holding `peered.lock()` across child
+        // creation would establish `peered.lock -> AllVmosList::lock`, inverting the existing
+        // `AllVmosList::lock -> ChildObserverLock -> peered.lock` ordering.
+        //
+        // Keep the cloned `RefPtr` to `peer` in this outer scope so it is always dropped after
+        // `peered.lock()` is released (dropping the last reference to `peer` triggers deferred
+        // destruction of the dispatcher and must not happen while holding `peered.lock()`).
+        let peer = {
             ksync::lock!(let mut guard = self.state().peered.lock());
+            // SAFETY: `guard` exclusively holds `self.state().peered.holder.mu`, which
+            // synchronizes `self.state().mu` per its safety invariant, and `guard.token()`
+            // borrows `guard` with no overlapping mutable borrows of `self.state()`.
+            if *unsafe { self.state().guard_mu(guard.token()) }.zero_handles() {
+                hint::cold_path();
+                return Err(Status::BAD_HANDLE);
+            }
             if let Some(peer) = guard.peer().clone() {
-                // SAFETY: `peer` shares the same `PeerHolder` mutex held by `guard`.
+                // SAFETY: `peer` is the paired endpoint sharing `self.state().peered.holder.mu`
+                // (which synchronizes `peer.state().mu` per its safety invariant), exclusively
+                // held by `guard` for this borrow's duration, and `guard.as_mut().token_mut()`
+                // exclusively borrows `guard` with no overlapping borrows of `peer.state()`.
                 unsafe {
                     *peer
                         .state()
                         .guard_mu_mut(guard.as_mut().token_mut())
-                        .peer_mapped_regions_mut() += 1;
+                        .peer_pending_maps_mut() += 1;
                 }
+                Some(peer)
+            } else {
+                // The peer already closed all its handles (`peer.zero_handles == true`). This
+                // endpoint can still map its own regions; `peer.on_zero_child()` ignores
+                // notifications once `peer.zero_handles` is set.
+                None
+            }
+        };
+
+        let resizability =
+            if vmo.is_resizable() { Resizability::Resizable } else { Resizability::NonResizable };
+        let child_res = create_child(&vmo, resizability);
+
+        if let Some(peer) = &peer {
+            ksync::lock!(let mut peer_guard = peer.state().lock());
+            let peer_pending_maps = peer_guard.as_mut().peer_pending_maps_mut();
+            debug_assert!(*peer_pending_maps > 0);
+            *peer_pending_maps -= 1;
+
+            let peer_closed = if *peer_guard.zero_handles() {
+                hint::cold_path();
+                false
+            } else {
+                if let Ok((_, true)) = &child_res {
+                    // Record the 0->1 transition while holding a `RefPtr` to the child in
+                    // `child_res`, guaranteeing `on_zero_child` cannot run for this episode before
+                    // this increment completes.
+                    *peer_guard.as_mut().peer_mapped_regions_mut() += 1;
+                }
+                *peer_guard.peer_mapped_regions() == 0
+                    && *peer_guard.peer_pending_maps() == 0
+                    && *peer_guard.peer_zero_handles()
+            };
+            debug_assert!(child_res.is_err() || !peer_closed);
+            if peer_closed {
+                hint::cold_path();
+                peer.update_state_locked(peer_guard.token(), 0, ZX_IOB_PEER_CLOSED);
             }
         }
+        drop(peer);
+
+        let (child_reference, _) = child_res?;
         child_reference.set_user_id(vmo.user_id());
         Ok(child_reference)
     }
@@ -923,52 +1015,68 @@ impl IoBufferDispatcher {
     }
 
     /// Called by `VmObjectChildObserver` when child VMO references drop to zero.
-    pub fn on_zero_child(&self) {
+    pub(super) fn on_zero_child(&self) {
         self.state().canary.assert();
-        ksync::lock!(let mut guard = self.state().peered.lock());
-        let (is_zero, peer_zero_handles) = {
-            // SAFETY: `guard` holds the `PeerHolder` mutex synchronizing `self.state()`.
-            let mut state = unsafe { self.state().guard_mu_mut(guard.as_mut().token_mut()) };
-            let peer_mapped_regions = state.peer_mapped_regions_mut();
-            // OnZeroChildren gets called every time the number of children is equal to zero. Due to
-            // races, by the time this method is called we could already have children again. This
-            // is fine, since all we need to do is ensure that every increment of
-            // peer_mapped_regions_ is paired with a decrement.
-            debug_assert!(*peer_mapped_regions > 0);
-            *peer_mapped_regions -= 1;
-            (*peer_mapped_regions == 0, *state.peer_zero_handles())
-        };
-        // If there are no more mapped regions, and the peer has closed its handles, then we
-        // can set the peer closed signal.
-        if is_zero && peer_zero_handles {
+        ksync::lock!(let mut guard = self.state().lock());
+        if *guard.zero_handles() {
+            // This endpoint has no handles left, so no observer can see `ZX_IOB_PEER_CLOSED` on it
+            // and `create_mappable_vmo_for_region` stops updating `peer_mapped_regions` once
+            // `zero_handles` is set.
+            hint::cold_path();
+            return;
+        }
+        let peer_mapped_regions = guard.as_mut().peer_mapped_regions_mut();
+        // OnZeroChildren gets called every time the number of children is equal to zero. Due to
+        // races, by the time this method is called we could already have children again. This is
+        // fine, since all we need to do is ensure that every increment of `peer_mapped_regions` is
+        // paired with a decrement.
+        debug_assert!(*peer_mapped_regions > 0);
+        *peer_mapped_regions -= 1;
+        // If there are no more mapped regions, no in-flight map operations, and the peer has
+        // closed its handles, then we can set the peer closed signal.
+        if *guard.peer_mapped_regions() == 0
+            && *guard.peer_pending_maps() == 0
+            && *guard.peer_zero_handles()
+        {
             self.update_state_locked(guard.token(), 0, ZX_IOB_PEER_CLOSED);
         }
     }
 
     /// Called when the peer endpoint closes its last handle.
-    pub fn on_peer_zero_handles_locked(
+    fn on_peer_zero_handles_locked(
         &self,
         token: &mut LockToken<'_, PeerHolderMuClass<IoBufferDispatcher>>,
     ) {
         self.state().canary.assert();
-        let is_zero = {
-            // SAFETY: `token` belongs to the `PeerHolder` mutex synchronizing `self.state()`.
+        let peer_closed = {
+            // SAFETY: Private hook invoked only from `impl_peered_dispatcher_facade_with_state!`
+            // `on_zero_handles()` while holding the shared `PeerHolder` mutex synchronizing
+            // `self.state().mu` (per its safety invariant), with no overlapping borrows of
+            // `self.state()`'s guarded fields.
             let mut state = unsafe { self.state().guard_mu_mut(token) };
             *state.peer_zero_handles_mut() = true;
-            *state.peer_mapped_regions() == 0
+            *state.peer_mapped_regions() == 0 && *state.peer_pending_maps() == 0
         };
-        // If there are no mapped regions we are already closed and need to update state, otherwise
-        // we need to wait for on_zero_child.
-        if is_zero {
+        // If there are no mapped regions and no in-flight map operations, we are already closed
+        // and need to update state; otherwise we wait for `on_zero_child` or the last in-flight
+        // map to complete.
+        if peer_closed {
             self.update_state_locked(token, 0, ZX_IOB_PEER_CLOSED);
         }
     }
 
-    pub fn on_zero_handles_locked(
+    /// Called when this endpoint closes its last handle.
+    fn on_zero_handles_locked(
         &self,
-        _token: &LockToken<'_, PeerHolderMuClass<IoBufferDispatcher>>,
+        token: &mut LockToken<'_, PeerHolderMuClass<IoBufferDispatcher>>,
     ) {
         self.state().canary.assert();
+        // SAFETY: Private hook invoked only from `impl_peered_dispatcher_facade_with_state!`
+        // `on_zero_handles()` while holding `self.state().peered.holder.mu` (which synchronizes
+        // `self.state().mu` per its safety invariant), with no overlapping borrows of
+        // `self.state()`'s guarded fields.
+        let mut state = unsafe { self.state().guard_mu_mut(token) };
+        *state.zero_handles_mut() = true;
     }
 
     /// Unregisters this endpoint's child observers from the peer's region VMOs after the peer
@@ -1934,5 +2042,196 @@ mod tests {
         expect_eq!(unwrap_ok!(count_kernel_mappings_for_vmo(&kernel_vmo)), 0);
         expect_eq!(kernel_vmo.ref_count().ref_count_debug(), initial_vmo_refs);
         expect_false!(kernel_vmo.debug_is_range_pinned(0, page_size));
+    }
+
+    fn has_peer_closed_signal(disp: &IoBufferDispatcher) -> bool {
+        ksync::lock!(let guard = disp.state().peered.lock());
+        (disp.signals_state_locked(guard.token()) & ZX_IOB_PEER_CLOSED) != 0
+    }
+
+    fn peer_map_counts(disp: &IoBufferDispatcher) -> (usize, usize) {
+        ksync::lock!(let guard = disp.state().lock());
+        (*guard.peer_mapped_regions(), *guard.peer_pending_maps())
+    }
+
+    fn rw_map_region() -> zx_iob_region_t {
+        let mut region = zeroed_iob_region();
+        region.r#type = ZX_IOB_REGION_TYPE_PRIVATE;
+        region.access = ZX_IOB_ACCESS_EP0_CAN_MAP_READ
+            | ZX_IOB_ACCESS_EP0_CAN_MAP_WRITE
+            | ZX_IOB_ACCESS_EP1_CAN_MAP_READ
+            | ZX_IOB_ACCESS_EP1_CAN_MAP_WRITE;
+        region.size = page::SIZE as u64;
+        region.discipline.r#type = ZX_IOB_DISCIPLINE_TYPE_NONE;
+        region
+    }
+
+    /// Verifies mapping fails with `BAD_HANDLE` once the endpoint has hit zero handles.
+    #[test]
+    fn test_create_mappable_vmo_after_zero_handles_returns_bad_handle() {
+        let region = rw_map_region();
+        let (h0, h1, _) = unwrap_ok!(IoBufferDispatcher::create(0, &[region]));
+        let d0_ref = h0.dispatcher().clone();
+        let d1 = h1.dispatcher();
+
+        drop(h0);
+        expect_true!(has_peer_closed_signal(d1));
+        expect_err!(d0_ref.create_mappable_vmo_for_region(0), Status::BAD_HANDLE);
+        expect_true!(has_peer_closed_signal(d1));
+        let (mapped, pending) = peer_map_counts(d1);
+        expect_eq!(mapped, 0);
+        expect_eq!(pending, 0);
+    }
+
+    /// Verifies handle closure mid-map defers `ZX_IOB_PEER_CLOSED` without skipping accounting.
+    #[test]
+    fn test_create_mappable_vmo_concurrent_self_close() {
+        let region = rw_map_region();
+
+        // Case 1: Child creation succeeds while the endpoint closes its last handle mid-call.
+        {
+            let (h0, h1, _) = unwrap_ok!(IoBufferDispatcher::create(0, &[region]));
+            let d0_ref = h0.dispatcher().clone();
+            let d1 = h1.dispatcher();
+            let mut peer_closed_during_call = true;
+
+            let child =
+                unwrap_ok!(d0_ref.create_mappable_vmo_for_region_with(0, |vmo, resizability| {
+                    let res = vmo.create_child_reference(resizability, 0, 0, true)?;
+                    drop(h0);
+                    peer_closed_during_call = has_peer_closed_signal(d1);
+                    Ok(res)
+                }));
+            expect_false!(peer_closed_during_call);
+            expect_false!(has_peer_closed_signal(d1));
+            let (mapped, pending) = peer_map_counts(d1);
+            expect_eq!(mapped, 1);
+            expect_eq!(pending, 0);
+
+            // Dropping the child VMO invokes `d1.on_zero_child()` and asserts `ZX_IOB_PEER_CLOSED`.
+            drop(child);
+            expect_true!(has_peer_closed_signal(d1));
+            let (mapped, pending) = peer_map_counts(d1);
+            expect_eq!(mapped, 0);
+            expect_eq!(pending, 0);
+        }
+
+        // Case 2: Child creation fails while the endpoint closes its last handle mid-call.
+        {
+            let (h0, h1, _) = unwrap_ok!(IoBufferDispatcher::create(0, &[region]));
+            let d0_ref = h0.dispatcher().clone();
+            let d1 = h1.dispatcher();
+            let mut peer_closed_during_call = true;
+
+            let res = d0_ref.create_mappable_vmo_for_region_with(0, |_vmo, _resizability| {
+                drop(h0);
+                peer_closed_during_call = has_peer_closed_signal(d1);
+                Err(Status::NO_MEMORY)
+            });
+            expect_err!(res, Status::NO_MEMORY);
+            expect_false!(peer_closed_during_call);
+            expect_true!(has_peer_closed_signal(d1));
+            let (mapped, pending) = peer_map_counts(d1);
+            expect_eq!(mapped, 0);
+            expect_eq!(pending, 0);
+        }
+
+        // Case 3: An existing mapping drops and the endpoint closes while a second map fails.
+        {
+            let (h0, h1, _) = unwrap_ok!(IoBufferDispatcher::create(0, &[region]));
+            let d0_ref = h0.dispatcher().clone();
+            let d1 = h1.dispatcher();
+            let child1 = unwrap_ok!(d0_ref.create_mappable_vmo_for_region(0));
+            let mut peer_closed_after_zero_child = true;
+
+            let res = d0_ref.create_mappable_vmo_for_region_with(0, |_vmo, _resizability| {
+                drop(h0);
+                drop(child1);
+                peer_closed_after_zero_child = has_peer_closed_signal(d1);
+                Err(Status::NO_MEMORY)
+            });
+            expect_err!(res, Status::NO_MEMORY);
+            expect_false!(peer_closed_after_zero_child);
+            expect_true!(has_peer_closed_signal(d1));
+            let (mapped, pending) = peer_map_counts(d1);
+            expect_eq!(mapped, 0);
+            expect_eq!(pending, 0);
+        }
+    }
+
+    /// Verifies mapping/unmapping after peer close does not panic or underflow counters.
+    #[test]
+    fn test_create_mappable_vmo_with_peer_zero_handles_and_live_observer() {
+        let region = rw_map_region();
+
+        // Case 1: Peer closes handles before mapping while a `RefPtr` keeps it alive.
+        {
+            let (h0, h1, _) = unwrap_ok!(IoBufferDispatcher::create(0, &[region]));
+            let d0 = h0.dispatcher();
+            let d1_ref = h1.dispatcher().clone();
+            let ep0_vmo = unwrap_ok!(d0.get_vmo(0));
+            expect_true!(ep0_vmo.is_child_observer_valid());
+
+            drop(h1);
+            expect_true!(has_peer_closed_signal(d0));
+            // `on_zero_handles_unlocked` clears the observer before `d1_ref` is dropped.
+            expect_false!(ep0_vmo.is_child_observer_valid());
+
+            let child = unwrap_ok!(d0.create_mappable_vmo_for_region(0));
+            drop(child);
+
+            // Simulate a late `on_zero_child()` callback racing between `on_zero_handles_locked`
+            // and `on_zero_handles_unlocked`: must return early without underflowing even on
+            // `lk_debug_level_0` builds.
+            d1_ref.on_zero_child();
+            let (mapped, pending) = peer_map_counts(&d1_ref);
+            expect_eq!(mapped, 0);
+            expect_eq!(pending, 0);
+
+            drop(d1_ref);
+            let child_after_destroy = unwrap_ok!(d0.create_mappable_vmo_for_region(0));
+            drop(child_after_destroy);
+        }
+
+        // Case 2: Peer closes handles mid-child creation while a `RefPtr` keeps it alive.
+        {
+            let (h0, h1, _) = unwrap_ok!(IoBufferDispatcher::create(0, &[region]));
+            let d0 = h0.dispatcher();
+            let d1_ref = h1.dispatcher().clone();
+
+            let child =
+                unwrap_ok!(d0.create_mappable_vmo_for_region_with(0, |vmo, resizability| {
+                    let res = vmo.create_child_reference(resizability, 0, 0, true)?;
+                    drop(h1);
+                    Ok(res)
+                }));
+            expect_true!(has_peer_closed_signal(d0));
+            drop(child);
+            d1_ref.on_zero_child();
+            let (mapped, pending) = peer_map_counts(&d1_ref);
+            expect_eq!(mapped, 0);
+            expect_eq!(pending, 0);
+            drop(d1_ref);
+        }
+    }
+
+    /// Verifies dropping the final peer `RefPtr` after a concurrent close happens outside the lock.
+    #[test]
+    fn test_last_ref_peer_drop_outside_lock() {
+        let region = rw_map_region();
+        let (h0, h1, _) = unwrap_ok!(IoBufferDispatcher::create(0, &[region]));
+        let d0 = h0.dispatcher();
+        let ep0_vmo = unwrap_ok!(d0.get_vmo(0));
+
+        // `create_mappable_vmo_for_region_with` holds the final `RefPtr` to `peer` after `h1`
+        // closes mid-map, so `drop(peer)` triggers deferred destruction outside `peered.lock()`.
+        let child = unwrap_ok!(d0.create_mappable_vmo_for_region_with(0, |vmo, resizability| {
+            let res = vmo.create_child_reference(resizability, 0, 0, true)?;
+            drop(h1);
+            Ok(res)
+        }));
+        expect_true!(has_peer_closed_signal(d0));
+        expect_false!(ep0_vmo.is_child_observer_valid());
+        drop(child);
     }
 }
