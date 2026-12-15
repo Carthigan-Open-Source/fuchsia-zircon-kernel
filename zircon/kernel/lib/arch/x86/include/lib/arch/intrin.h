@@ -11,10 +11,34 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#ifndef __BINDGEN__
 // Provide the standard Intel x86 intrinsics API via the compiler headers.
 
 #include <immintrin.h>
 #include <x86intrin.h>
+
+// TODO(https://fxbug.dev/595283748): Skip compiler intrinsic headers under
+// bindgen until rust_bindgen uses Clang resource headers matching its own
+// libclang revision.
+#else
+// Declaration-only prototypes for the x86 intrinsics referenced by headers
+// parsed under bindgen. These are not real implementations; they only satisfy
+// libclang type-checking while bindgen generates Rust bindings without parsing
+// <immintrin.h>/<x86intrin.h>.
+#ifdef __cplusplus
+extern "C" {
+#endif
+void _mm_pause(void);
+void _mm_lfence(void);
+unsigned long long __rdtsc(void);
+unsigned long long __rdtscp(unsigned int*);
+unsigned long long _xgetbv(unsigned int);
+void _xsetbv(unsigned int, unsigned long long);
+#ifdef __cplusplus
+}  // extern "C"
+#endif
+#define _rdtsc() __rdtsc()
+#endif
 
 #ifdef __cplusplus
 
