@@ -37,17 +37,15 @@
 #include <ldmsg/ldmsg.h>
 
 #include "asan_impl.h"
+#include "ld/musl-ldsvc.h"
 #include "libc.h"
 #include "relr.h"
 #include "stdio_impl.h"
 #include "threads_impl.h"
 #include "zircon_impl.h"
 
-static void early_init(void);
 static void error(const char*, ...);
 static void debugmsg(const char*, ...);
-static zx_status_t get_library_vmo(const char* name, zx_handle_t* vmo);
-static void loader_svc_config(const char* config);
 
 // These are used for undefined weak definitions.  The value slot contains just
 // the addend; the first entry-point ignores the addend and is cheaper for a
@@ -111,6 +109,7 @@ struct dso {
   size_t phentsize;
   int refcnt;
   zx_handle_t vmar;  // Closed after relocation.
+  zx_handle_t prefetch_vmo;
   Sym* syms;
   uint32_t* hashtab;
   uint32_t* ghashtab;
@@ -207,6 +206,7 @@ static bool log_libs = false;
 static atomic_uintptr_t unlogged_tail;
 
 static zx_handle_t loader_svc = ZX_HANDLE_INVALID;
+static bool loader_svc_needs_config = true;
 
 // Various tools use this value to bootstrap their knowledge of the process.
 // E.g., the list of loaded shared libraries is obtained from here.
@@ -709,6 +709,10 @@ LIBC_NO_SAFESTACK NO_ASAN static void do_relocs(struct dso* dso, zx_handle_t vma
 }
 
 LIBC_NO_SAFESTACK static void unmap_library(struct dso* dso) {
+  if (dso->prefetch_vmo != ZX_HANDLE_INVALID) {
+    _zx_handle_close(dso->prefetch_vmo);
+    dso->prefetch_vmo = ZX_HANDLE_INVALID;
+  }
   if (dso->map && dso->map_len) {
     munmap(dso->map, dso->map_len);
     dso->map = NULL;
@@ -1353,6 +1357,31 @@ LIBC_NO_SAFESTACK static void do_tls_layout(struct dso* p, char* tls_buffer, int
   tls_tail = &p->tls;
 }
 
+LIBC_NO_SAFESTACK const char* _dl_ldsvc_dso_name(const struct dso* dso) {
+  return dso->l_map.l_name;
+}
+
+LIBC_NO_SAFESTACK const char* _dl_ldsvc_dso_needed_by(const struct dso* dso) {
+  return dso->needed_by != NULL ? dso->needed_by->l_map.l_name : NULL;
+}
+
+LIBC_NO_SAFESTACK zx_handle_t* _dl_ldsvc_dso_vmo(struct dso* dso) {
+  return &dso->prefetch_vmo;
+}
+
+LIBC_NO_SAFESTACK static bool ldsvc_prefetch(dl_ldsvc_client_t* ldsvc, const char* name,
+                                             struct dso* module, bool more) {
+  // Defer Config(DYNLINK_LDSVC_CONFIG) until the first dependency request on
+  // the startup loader service.  dl_set_loader_service() clears the flag so a
+  // post-startup custom loader service is never sent Config().
+  const char* config = NULL;
+  if (loader_svc_needs_config) {
+    loader_svc_needs_config = false;
+    config = DYNLINK_LDSVC_CONFIG;
+  }
+  return _dl_ldsvc_client_prefetch(ldsvc, config, name, module, more);
+}
+
 // Dependency loading separates DT_NEEDED discovery from VMO fetching and
 // mapping using "placeholder" struct dso nodes so that multiple dependencies
 // can be queued and prefetched asynchronously before they are mapped:
@@ -1383,6 +1412,7 @@ LIBC_NO_SAFESTACK static struct dso* alloc_dso(const char* name, struct dso* nee
   p->l_map.l_name = p->name;
   memcpy(p->name, name, namelen + 1);
   p->vmar = ZX_HANDLE_INVALID;
+  p->prefetch_vmo = ZX_HANDLE_INVALID;
   dso_set_next(tail, p);
   dso_set_prev(p, tail);
   tail = p;
@@ -1419,6 +1449,7 @@ LIBC_NO_SAFESTACK static zx_status_t finish_load_dso(struct dso* p, struct dso* 
   temp_dso->l_map.l_prev = p->l_map.l_prev;
   temp_dso->refcnt = p->refcnt;
   temp_dso->needed_by = p->needed_by;
+  temp_dso->prefetch_vmo = p->prefetch_vmo;
   memcpy(p, temp_dso, offsetof(struct dso, name));
   assign_module_id(p);
 
@@ -1505,46 +1536,57 @@ LIBC_NO_SAFESTACK static zx_status_t load_library_vmo(zx_handle_t vmo, zx_handle
   return ZX_OK;
 }
 
-LIBC_NO_SAFESTACK static zx_status_t load_library(const char* name, zx_handle_t vmar, int rtld_mode,
-                                                  struct dso* needed_by, struct dso** loaded) {
-  if (!*name)
-    return ZX_ERR_INVALID_ARGS;
+LIBC_NO_SAFESTACK static bool load_library(const char* name, zx_handle_t vmar, int rtld_mode,
+                                           struct dso* needed_by, struct dso** loaded,
+                                           dl_ldsvc_client_t* ldsvc) {
+  if (!*name) {
+    error("Error loading shared library %s: %s", name, _zx_status_get_string(ZX_ERR_INVALID_ARGS));
+    return false;
+  }
 
   *loaded = find_library(name);
-  if (*loaded != NULL)
-    return ZX_OK;
+  if (*loaded != NULL) {
+    return true;
+  }
 
   // The file is not already loaded. Check for RTLD_NOLOAD before
   // proceeding to fetch the file and load it.
   if (rtld_mode & RTLD_NOLOAD) {
     *loaded = NULL;
-    return ZX_OK;
+    return true;
   }
 
-  zx_handle_t vmo;
-  zx_status_t status = get_library_vmo(name, &vmo);
-  if (status == ZX_OK) {
-    status = load_library_vmo(vmo, vmar, name, rtld_mode, needed_by, loaded);
-    _zx_handle_close(vmo);
+  struct dso temp_dso = {
+      .l_map = {.l_name = (char*)name},
+      .prefetch_vmo = ZX_HANDLE_INVALID,
+  };
+  ldsvc_prefetch(ldsvc, name, &temp_dso, false);
+  zx_handle_t vmo = _dl_ldsvc_client_fetch(ldsvc, name, &temp_dso);
+  if (vmo == ZX_HANDLE_INVALID) {
+    return false;
   }
-
-  return status;
+  zx_status_t status = load_library_vmo(vmo, vmar, name, rtld_mode, needed_by, loaded);
+  _zx_handle_close(vmo);
+  if (status != ZX_OK) {
+    error("Error loading shared library %s: %s", name, _zx_status_get_string(status));
+    return false;
+  }
+  return true;
 }
 
 // Breadth-first load all transitive DT_NEEDED dependencies starting at
 // `start`.  Unloaded placeholders (l_map.l_ld == NULL) are fetched, mapped,
 // deduplicated by DT_SONAME against already-loaded DSOs, and finalized before
-// scanning their own DT_NEEDED entries to enqueue further placeholders.
-LIBC_NO_SAFESTACK static void load_deps(struct dso* start, zx_handle_t vmar) {
+// scanning their own DT_NEEDED entries to enqueue and prefetch further
+// placeholders.
+LIBC_NO_SAFESTACK static void load_deps(struct dso* start, zx_handle_t vmar,
+                                        dl_ldsvc_client_t* ldsvc) {
   for (struct dso* p = start; p != NULL;) {
     // Phase 1: if `p` is an unloaded placeholder queued by an earlier DSO's
     // DT_NEEDED scan, fetch, map, deduplicate, and finalize it in place.
     if (p->l_map.l_ld == NULL) {
-      zx_handle_t vmo;
-      zx_status_t status = get_library_vmo(p->l_map.l_name, &vmo);
-      if (status != ZX_OK) {
-        error("Error loading shared library %s: %s (needed by %s)", p->l_map.l_name,
-              _zx_status_get_string(status), p->needed_by->l_map.l_name);
+      zx_handle_t vmo = _dl_ldsvc_client_fetch(ldsvc, p->l_map.l_name, p);
+      if (vmo == ZX_HANDLE_INVALID) {
         if (_dynlink_runtime) {
           longjmp(*rtld_fail, 1);
         }
@@ -1554,7 +1596,7 @@ LIBC_NO_SAFESTACK static void load_deps(struct dso* start, zx_handle_t vmar) {
         continue;
       }
       struct dso temp_dso = {};
-      status = map_library(vmo, vmar, &temp_dso);
+      zx_status_t status = map_library(vmo, vmar, &temp_dso);
       _zx_handle_close(vmo);
       if (status != ZX_OK) {
         error("Error loading shared library %s: %s (needed by %s)", p->l_map.l_name,
@@ -1636,6 +1678,7 @@ LIBC_NO_SAFESTACK static void load_deps(struct dso* start, zx_handle_t vmar) {
       if (p->l_map.l_ld[i].d_tag != DT_NEEDED) {
         continue;
       }
+      --needed_count;
       const char* name = p->strings + p->l_map.l_ld[i].d_un.d_val;
       if (!*name) {
         error("Error loading shared library %s: %s (needed by %s)", name,
@@ -1656,6 +1699,8 @@ LIBC_NO_SAFESTACK static void load_deps(struct dso* start, zx_handle_t vmar) {
           }
           continue;
         }
+        const bool more = needed_count > 0 || dso_next(p) != dep;
+        ldsvc_prefetch(ldsvc, dep->l_map.l_name, dep, more);
       }
       if (deps != NULL) {
         *deps++ = dep;
@@ -2041,11 +2086,18 @@ LIBC_NO_SAFESTACK static void scan_env_strings(const char* strings, const char* 
 LIBC_NO_SAFESTACK static void* dls3(zx_handle_t exec_vmo, zx_handle_t vmar, const char* argv0,
                                     const char* env_strings, const char* env_strings_limit,
                                     uint32_t env_strings_count) {
+  // Temporarily transfer ownership of the loader service channel handle to
+  // ldsvc_client for startup dependency loading; reclaimed below unless we are
+  // about to exit on ldso_fail.
+  dl_ldsvc_client_t ldsvc_client;
+  _dl_ldsvc_client_init(&ldsvc_client, loader_svc);
+  loader_svc = ZX_HANDLE_INVALID;
+
   // First load our own dependencies.  Usually this will be just the
   // vDSO, which is already loaded, so there will be nothing to do.
   // In a sanitized build, we'll depend on the sanitizer runtime DSO
   // and load that now (and its dependencies, such as the unwinder).
-  load_deps(&ldso, vmar);
+  load_deps(&ldso, vmar, &ldsvc_client);
 
   // Now reorder the list so that we appear last, after all our
   // dependencies.  This ensures that e.g. the sanitizer runtime's
@@ -2101,7 +2153,13 @@ LIBC_NO_SAFESTACK static void* dls3(zx_handle_t exec_vmo, zx_handle_t vmar, cons
   // some libraries (sanitizer runtime) before that, so we don't do
   // each library's TLS setup directly in load_library_vmo.
 
-  load_deps(&app, vmar);
+  load_deps(&app, vmar, &ldsvc_client);
+
+  // If startup loading failed, skip draining/destroying ldsvc_client since we
+  // will exit below once remaining relocation diagnostics are reported.
+  if (!ldso_fail) {
+    loader_svc = _dl_ldsvc_client_destroy(&ldsvc_client);
+  }
 
   app.global = 1;
   for (struct dso* p = dso_next(&app); p != NULL; p = dso_next(p)) {
@@ -2265,7 +2323,7 @@ LIBC_NO_SAFESTACK NO_ASAN NO_UBSAN_RISCV64 static dl_start_return_t __dls3(void*
 
   // At this point we can make system calls and have our essential
   // handles, so things are somewhat normal.
-  early_init();
+  __asan_early_init();
 
   // The initial processargs message may not pass the application
   // name or any other arguments, so we check that condition.
@@ -2448,15 +2506,6 @@ LIBC_NO_SAFESTACK NO_ASAN NO_UBSAN_RISCV64 static dl_start_return_t __dls3(void*
   return DL_START_RETURN(entry, start_arg);
 }
 
-// Do sanitizer setup and whatever else must be done before dls3.
-LIBC_NO_SAFESTACK NO_ASAN static void early_init(void) {
-  __asan_early_init();
-#ifdef DYNLINK_LDSVC_CONFIG
-  // Inform the loader service to look for libraries of the right variant.
-  loader_svc_config(DYNLINK_LDSVC_CONFIG);
-#endif
-}
-
 static void set_global(struct dso* p, int global) {
   if (p->global > 0) {
     // Short-circuit if it's already fully global.  Its deps will be too.
@@ -2519,7 +2568,8 @@ __attribute__((visibility("hidden"))) void _dl_iterate_loaded_libs(void) {
 // Perform the fallible loading, dependency loading, and relocation work for
 // dlopen_internal() inside a dedicated setjmp() frame so that all rollback
 // state in dlopen_internal() stays live across longjmp() without UB.
-static struct dso* dlopen_load(zx_handle_t vmo, zx_handle_t vmar, const char* file, int mode) {
+static struct dso* dlopen_load(zx_handle_t vmo, zx_handle_t vmar, const char* file, int mode,
+                               dl_ldsvc_client_t* ldsvc_client) {
   jmp_buf jb;
   rtld_fail = &jb;
   if (setjmp(*rtld_fail)) {
@@ -2527,10 +2577,13 @@ static struct dso* dlopen_load(zx_handle_t vmo, zx_handle_t vmar, const char* fi
   }
 
   struct dso* p;
-  zx_status_t status = (vmo != ZX_HANDLE_INVALID ? load_library_vmo(vmo, vmar, file, mode, head, &p)
-                                                 : load_library(file, vmar, mode, head, &p));
-  if (status != ZX_OK) {
-    error("Error loading shared library %s: %s", file, _zx_status_get_string(status));
+  if (vmo != ZX_HANDLE_INVALID) {
+    zx_status_t status = load_library_vmo(vmo, vmar, file, mode, head, &p);
+    if (status != ZX_OK) {
+      error("Error loading shared library %s: %s", file, _zx_status_get_string(status));
+      return NULL;
+    }
+  } else if (!load_library(file, vmar, mode, head, &p, ldsvc_client)) {
     return NULL;
   }
 
@@ -2544,7 +2597,7 @@ static struct dso* dlopen_load(zx_handle_t vmo, zx_handle_t vmar, const char* fi
 
   // First load handling.
   if (!p->deps) {
-    load_deps(p, vmar);
+    load_deps(p, vmar, ldsvc_client);
     set_global(p, -1);
     reloc_all(p, vmar);
     set_global(p, 0);
@@ -2568,9 +2621,16 @@ static void* dlopen_internal(zx_handle_t vmo, zx_handle_t vmar, const char* file
   struct dl_alloc_checkpoint checkpoint;
   dl_alloc_checkpoint(&checkpoint);
 
-  struct dso* p = dlopen_load(vmo, vmar, file, mode);
+  // Temporarily transfer ownership of loader_svc to ldsvc_client while holding
+  // _dl_wrlock(); returned via _dl_ldsvc_client_destroy() before unlocking.
+  dl_ldsvc_client_t ldsvc_client;
+  _dl_ldsvc_client_init(&ldsvc_client, loader_svc);
+  loader_svc = ZX_HANDLE_INVALID;
+
+  struct dso* p = dlopen_load(vmo, vmar, file, mode, &ldsvc_client);
   rtld_fail = NULL;
   if (p == NULL) {
+    _dl_ldsvc_client_abort(&ldsvc_client);
     // Clean up anything new that was (partially) loaded.
     for (struct dso* q = head; q != NULL; q = dso_next(q)) {
       if (q->global < 0) {
@@ -2600,6 +2660,7 @@ static void* dlopen_internal(zx_handle_t vmo, zx_handle_t vmar, const char* file
       }
     }
     dl_alloc_rollback(&checkpoint);
+    loader_svc = _dl_ldsvc_client_destroy(&ldsvc_client);
     __thread_allocation_release();
     _dlfcn_unlock();
     return NULL;
@@ -2641,6 +2702,7 @@ static void* dlopen_internal(zx_handle_t vmo, zx_handle_t vmar, const char* file
   // head up through new_tail.  Most fields will never change again.
   atomic_store_explicit(&unlogged_tail, (uintptr_t)new_tail, memory_order_release);
 
+  loader_svc = _dl_ldsvc_client_destroy(&ldsvc_client);
   _dlfcn_unlock();
 
   if (log_libs)
@@ -2686,6 +2748,7 @@ zx_handle_t dl_set_loader_service(zx_handle_t new_svc) {
   _dl_wrlock();
   old_svc = loader_svc;
   loader_svc = new_svc;
+  loader_svc_needs_config = false;
   _dlfcn_unlock();
   return old_svc;
 }
@@ -2838,110 +2901,24 @@ int dl_iterate_phdr(int (*callback)(struct dl_phdr_info* info, size_t size, void
 
 __attribute__((__visibility__("hidden"))) void __dl_vseterr(const char*, va_list);
 
-#define LOADER_SVC_MSG_MAX 1024
-
-LIBC_NO_SAFESTACK static zx_status_t loader_svc_rpc(uint64_t ordinal, const void* data, size_t len,
-                                                    zx_handle_t request_handle,
-                                                    zx_handle_t* result) {
-  // Use a static buffer rather than one on the stack to avoid growing
-  // the stack size too much.  Calls to this function are always
-  // serialized anyway, so there is no danger of collision.
-  static ldmsg_req_t req;
-  size_t req_len;
-  zx_status_t status = ldmsg_req_encode(ordinal, &req, &req_len, (const char*)data, len);
-  if (status != ZX_OK) {
-    _zx_handle_close(request_handle);
-    error("message of %zu bytes too large for loader service protocol", len);
-    return status;
-  }
-
-  if (result != NULL) {
-    // Don't return an uninitialized value if the channel call
-    // succeeds but doesn't provide any handles.
-    *result = ZX_HANDLE_INVALID;
-  }
-
-  ldmsg_rsp_t rsp;
-  memset(&rsp, 0, sizeof(rsp));
-
-  zx_channel_call_args_t call = {
-      .wr_bytes = &req,
-      .wr_num_bytes = req_len,
-      .wr_handles = &request_handle,
-      .wr_num_handles = request_handle == ZX_HANDLE_INVALID ? 0 : 1,
-      .rd_bytes = &rsp,
-      .rd_num_bytes = sizeof(rsp),
-      .rd_handles = result,
-      .rd_num_handles = result == NULL ? 0 : 1,
-  };
-
-  uint32_t reply_size;
-  uint32_t handle_count;
-  status = _zx_channel_call(loader_svc, 0, ZX_TIME_INFINITE, &call, &reply_size, &handle_count);
-  if (status != ZX_OK) {
-    error("_zx_channel_call of %u bytes to loader service: %d (%s)", call.wr_num_bytes, status,
-          _zx_status_get_string(status));
-    return status;
-  }
-
-  size_t expected_reply_size = ldmsg_rsp_get_size(&rsp);
-  if (reply_size != expected_reply_size) {
-    error("loader service reply %u bytes != %u", reply_size, expected_reply_size);
-    status = ZX_ERR_INVALID_ARGS;
-    goto err;
-  }
-  if (rsp.header.ordinal != ordinal) {
-    error("loader service reply opcode %u != %u", rsp.header.ordinal, ordinal);
-    status = ZX_ERR_INVALID_ARGS;
-    goto err;
-  }
-  if (rsp.rv != ZX_OK) {
-    // |result| is non-null if |handle_count| > 0, because
-    // |handle_count| <= |rd_num_handles|.
-    if (handle_count > 0 && *result != ZX_HANDLE_INVALID) {
-      error("loader service error %d reply contains handle %#x", rsp.rv, *result);
-      status = ZX_ERR_INVALID_ARGS;
-      goto err;
-    }
-    status = rsp.rv;
-  }
-  return status;
-
-err:
-  if (handle_count > 0) {
-    _zx_handle_close(*result);
-    *result = ZX_HANDLE_INVALID;
-  }
-  return status;
-}
-
-LIBC_NO_SAFESTACK static void loader_svc_config(const char* config) {
-  zx_status_t status =
-      loader_svc_rpc(LDMSG_OP_CONFIG, config, strlen(config), ZX_HANDLE_INVALID, NULL);
-  if (status != ZX_OK)
-    debugmsg("LDMSG_OP_CONFIG(%s): %s\n", config, _zx_status_get_string(status));
-}
-
-LIBC_NO_SAFESTACK static zx_status_t get_library_vmo(const char* name, zx_handle_t* result) {
-  if (loader_svc == ZX_HANDLE_INVALID) {
-    error("cannot look up \"%s\" with no loader service", name);
-    return ZX_ERR_UNAVAILABLE;
-  }
-  return loader_svc_rpc(LDMSG_OP_LOAD_OBJECT, name, strlen(name), ZX_HANDLE_INVALID, result);
-}
-
 LIBC_NO_SAFESTACK zx_status_t dl_clone_loader_service(zx_handle_t* out) {
+  _dlfcn_lock();
   if (loader_svc == ZX_HANDLE_INVALID) {
+    _dlfcn_unlock();
     return ZX_ERR_UNAVAILABLE;
   }
   zx_handle_t h0, h1;
   zx_status_t status;
   if ((status = _zx_channel_create(0, &h0, &h1)) != ZX_OK) {
+    _dlfcn_unlock();
     return status;
   }
   ldmsg_req_t req;
   size_t req_len;
   if ((status = ldmsg_req_encode(LDMSG_OP_CLONE, &req, &req_len, NULL, sizeof(req))) != ZX_OK) {
+    _dlfcn_unlock();
+    _zx_handle_close(h0);
+    _zx_handle_close(h1);
     return status;
   }
 
@@ -2968,6 +2945,7 @@ LIBC_NO_SAFESTACK zx_status_t dl_clone_loader_service(zx_handle_t* out) {
   } else if (rsp.rv != ZX_OK) {
     status = rsp.rv;
   }
+  _dlfcn_unlock();
 
   if (status != ZX_OK) {
     _zx_handle_close(h0);
@@ -3005,6 +2983,8 @@ LIBC_NO_SAFESTACK static void error(const char* fmt, ...) {
   __dl_vseterr(fmt, ap);
   va_end(ap);
 }
+
+__typeof(error) _dl_ldsvc_error __attribute__((alias("error")));
 
 // The _dl_rdlock is held or equivalent.
 void _dl_locked_report_globals(sanitizer_memory_snapshot_callback_t* callback, void* callback_arg) {
