@@ -15,7 +15,7 @@ use crate::debuglog_rs::{dlog_bluescreen_init, dlog_panic_start};
 use crate::jtrace::{TraceBufferType, jtrace_dump};
 use crate::kernel::mp::{MpIpi, MpIpiTarget, cpu_mask_t, cpu_num_to_mask, get_online_mask};
 use crate::kernel::thread::current_get_backtrace;
-use crate::kernel::types::AtomicCpuMask;
+use crate::kernel::types::{AtomicCpuMask, cpu_num_t};
 use crate::platform_rs::debug::platform_serial_drain_tx;
 use crate::platform_rs::efi_bootbyte_set_reason;
 use crate::platform_rs::power::{
@@ -145,6 +145,21 @@ pub fn platform_supports_suspend_system() -> bool {
 
 /// Suspends the entire system from the boot CPU.
 pub fn platform_suspend_system() -> Result<(), Status> {
+    Err(Status::NOT_SUPPORTED)
+}
+
+/// Returns true iff this platform supports [`platform_suspend_off_cpu`].
+pub fn platform_supports_suspend_off_cpu() -> bool {
+    false
+}
+
+/// Powering a CPU off with its state kept is not supported on this platform.
+pub fn platform_suspend_off_cpu() -> Result<(), Status> {
+    Err(Status::NOT_SUPPORTED)
+}
+
+/// Resuming a CPU that was powered off with its state kept is not supported on this platform.
+pub fn platform_resume_off_cpu(_cpu_id: cpu_num_t) -> Result<(), Status> {
     Err(Status::NOT_SUPPORTED)
 }
 

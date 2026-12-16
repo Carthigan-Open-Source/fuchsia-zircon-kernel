@@ -10,10 +10,14 @@
 pub mod dev_init;
 pub mod platform;
 
+#[cfg(ktest)]
+pub use platform::platform_suspend_off_cpu_refuse_for_testing;
 pub use platform::{
     platform_early_init, platform_get_cpu_state, platform_halt_cpu, platform_init,
     platform_is_efi_expected, platform_is_idle_state_supported, platform_mp_cpu_unplug,
-    platform_mp_prep_cpu_unplug, platform_panic_start, platform_prevm_init, platform_specific_halt,
-    platform_start_cpu, platform_supports_cpu_idle, platform_supports_suspend_cpu,
-    platform_supports_suspend_system, platform_suspend_cpu, platform_suspend_system, topology_init,
+    platform_mp_prep_cpu_unplug, platform_panic_start, platform_prevm_init,
+    platform_resume_off_cpu, platform_specific_halt, platform_start_cpu,
+    platform_supports_cpu_idle, platform_supports_suspend_cpu, platform_supports_suspend_off_cpu,
+    platform_supports_suspend_system, platform_suspend_cpu, platform_suspend_off_cpu,
+    platform_suspend_system, topology_init,
 };

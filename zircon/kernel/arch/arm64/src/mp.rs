@@ -637,6 +637,13 @@ pub unsafe fn arch_mp_cpu_hotplug(cpu_id: cpu_num_t) -> Result<(), Status> {
     if crate::kernel::mp::is_cpu_online(cpu_id) {
         return Err(Status::BAD_STATE);
     }
+    // A CPU that is offline but still active in the scheduler was not unplugged or taken offline
+    // for a system suspend, both of which deactivate it first. It is powered off with its state
+    // kept (see `platform_suspend_off_cpu`), and starting it from scratch would run it on top of
+    // its threads, its timers and the stack freed below.
+    if crate::kernel::scheduler::peek_is_active(cpu_id) {
+        return Err(Status::BAD_STATE);
+    }
     // A CPU the platform does not report as powered off may still be starting or halting, with its
     // bootstrap thread on the stack the create frees.
     match platform_get_cpu_state(cpu_id) {

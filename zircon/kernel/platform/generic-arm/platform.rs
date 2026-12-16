@@ -14,7 +14,8 @@ use crate::arch_rs::arm64::{
     MPIDR_EL1_RAW, arch_curr_cpu_num, arch_max_num_cpus, arch_mp_cpu_unplug,
     arch_mp_prep_cpu_unplug, arch_mp_send_ipi, arch_register_mpid, arch_set_num_cpus,
     arm64_create_secondary_stack, arm64_free_secondary_stack, arm64_mmu_early_init,
-    arm64_secondary_start_paddr, clean_dcache_range, cpu_num_to_mpidr, wfi,
+    arm64_secondary_resume_start_paddr, arm64_secondary_start_paddr, clean_dcache_range,
+    cpu_num_to_mpidr, wfi,
 };
 use crate::arch_rs::{disable_ints, ints_disabled};
 use crate::arm_generic_timer::{
@@ -33,7 +34,9 @@ use crate::jtrace::{
 };
 use crate::kernel::align::{CpuAligned, cpu_align_exclusive};
 use crate::kernel::cpu_distance_map::CpuDistanceMap;
-use crate::kernel::mp::{MpIpi, MpIpiTarget, SMP_MAX_CPUS, get_online_mask};
+use crate::kernel::mp::{
+    MpIpi, MpIpiTarget, SMP_MAX_CPUS, get_online_mask, set_curr_cpu_offline, set_curr_cpu_online,
+};
 use crate::kernel::percpu::PerCpu;
 use crate::kernel::relaxed_atomic::RelaxedAtomicBool;
 use crate::kernel::scheduler::ScopedCpuIdleState;
@@ -43,7 +46,7 @@ use crate::lockup_detector::{lockup_percpu_init, lockup_percpu_shutdown};
 use crate::object::ResourceDispatcher;
 use crate::pdev_interrupt::{
     interrupt_get_base_vector, interrupt_get_max_vector, resume_interrupts_curr_cpu,
-    suspend_interrupts_curr_cpu,
+    shutdown_interrupts_curr_cpu, suspend_interrupts_curr_cpu,
 };
 use crate::pdev_power::{
     PowerCpuState, PowerRebootFlags, power_cpu_off, power_cpu_on, power_get_cpu_state,
@@ -66,18 +69,22 @@ use crate::power_management::{
     ControlInterface, IdlePowerState, MAX_IDLE_SELECTION_CANDIDATES, coordination_scope_mask,
 };
 use crate::psci::{
-    CpuPoweredDown, PsciCpuSuspendMaxScope, PsciSuspendMode, psci_cpu_suspend,
-    psci_get_suspend_mode, psci_is_cpu_suspend_supported, psci_is_powerdown_power_state,
-    psci_is_set_suspend_mode_supported, psci_is_system_suspend_supported, psci_might_powerdown,
-    psci_select_cpu_suspend_power_state, psci_set_suspend_mode, psci_system_suspend,
+    CpuPoweredDown, PsciCpuResumeContext, PsciCpuSuspendMaxScope, PsciSuspendMode,
+    psci_cpu_off_resumable, psci_cpu_suspend, psci_get_suspend_mode, psci_is_cpu_suspend_supported,
+    psci_is_powerdown_power_state, psci_is_set_suspend_mode_supported,
+    psci_is_system_suspend_supported, psci_might_powerdown, psci_select_cpu_suspend_power_state,
+    psci_set_suspend_mode, psci_system_suspend,
 };
+#[cfg(ktest)]
+use crate::psci::{PSCI_DENIED_IN_W0, psci_fake_cpu_off_for_test};
+use crate::thread_sampler::{sampler_percpu_init, sampler_percpu_shutdown};
 use crate::vm::pmm;
 use crate::{debuglog_rs as debuglog, persistent_debuglog_rs as persistent_debuglog, topology};
 use boot_options::BootOptions;
 use core::ffi::c_void;
 use core::marker::PhantomData;
 use core::pin::Pin;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
 use debug::{dprintf, ltracef};
 use kprint::kprint;
 use lazy_init::{LazyInit, NoCheck};
@@ -245,6 +252,20 @@ pub fn platform_is_idle_state_supported(
         _ => false,
     }
 }
+
+/// Whether this platform implementation supports powering a CPU off and resuming it in place (see
+/// [`platform_suspend_off_cpu`]). Written on the boot CPU before the secondary CPUs start, and
+/// never afterwards.
+static SUSPEND_OFF_CPU_SUPPORTED: RelaxedAtomicBool = RelaxedAtomicBool::new(false);
+
+/// While a CPU is powered off by [`platform_suspend_off_cpu`], the register state it saved on its
+/// stack, which [`platform_resume_off_cpu`] hands to PSCI CPU_ON. Null otherwise.
+///
+/// Safety invariant: a non-null entry observed while the firmware reports that CPU as off points
+/// to a live, aligned `PsciCpuResumeContext` on that CPU's stack, and stays that way until the CPU
+/// has resumed and cleared the entry.
+static CPU_OFF_CONTEXT: [AtomicPtr<PsciCpuResumeContext>; SMP_MAX_CPUS] =
+    [const { AtomicPtr::new(core::ptr::null_mut()) }; SMP_MAX_CPUS];
 
 /// The platform's crashlog implementation, backed by the persistent RAM range
 /// that `allocate_persistent_ram` carves out for it.
@@ -1601,6 +1622,273 @@ pub unsafe fn platform_suspend_system() -> Result<(), Status> {
     suspend_status
 }
 
+/// Returns true iff this platform supports [`platform_suspend_off_cpu`] and
+/// [`platform_resume_off_cpu`].
+pub fn platform_supports_suspend_off_cpu() -> bool {
+    SUSPEND_OFF_CPU_SUPPORTED.load()
+}
+
+/// If not null, the `fn()` that [`refuse_cpu_off_for_test`] calls before it refuses.
+///
+/// Safety invariant: only ever holds null or a pointer cast from a `fn()`.
+#[cfg(ktest)]
+static BEFORE_REFUSING_CPU_OFF_FOR_TEST: AtomicPtr<()> = AtomicPtr::new(core::ptr::null_mut());
+
+/// Stands in for the firmware's CPU_OFF while tests make it refuse: runs the function the test
+/// gave, then returns PSCI_DENIED.
+#[cfg(ktest)]
+fn refuse_cpu_off_for_test() -> u64 {
+    let before_refusing = BEFORE_REFUSING_CPU_OFF_FOR_TEST.load(Ordering::SeqCst);
+    if !before_refusing.is_null() {
+        // SAFETY: By `BEFORE_REFUSING_CPU_OFF_FOR_TEST`'s safety invariant, a non-null value was
+        // cast from a `fn()`.
+        let before_refusing = unsafe { core::mem::transmute::<*mut (), fn()>(before_refusing) };
+        before_refusing();
+    }
+    PSCI_DENIED_IN_W0
+}
+
+/// Makes the firmware appear to refuse the CPU_OFF of later [`platform_suspend_off_cpu`] calls,
+/// which then fail with `Status::ACCESS_DENIED`, or stops doing so if `before_refusing` is `None`.
+///
+/// The refusal is faked at the PSCI call itself (see [`psci_fake_cpu_off_for_test`]), so
+/// everything else runs as it would for a real one. `before_refusing` runs at that point, on the
+/// CPU that is being refused, with interrupts disabled.
+#[cfg(ktest)]
+pub fn platform_suspend_off_cpu_refuse_for_testing(before_refusing: Option<fn()>) {
+    if let Some(before_refusing) = before_refusing {
+        BEFORE_REFUSING_CPU_OFF_FOR_TEST.store(before_refusing as *mut (), Ordering::SeqCst);
+        psci_fake_cpu_off_for_test(Some(refuse_cpu_off_for_test));
+    } else {
+        psci_fake_cpu_off_for_test(None);
+        BEFORE_REFUSING_CPU_OFF_FOR_TEST.store(core::ptr::null_mut(), Ordering::SeqCst);
+    }
+}
+
+/// Powers the calling secondary CPU off with its state kept. See
+/// [`crate::platform_rs::power::platform_suspend_off_cpu`].
+///
+/// # Safety
+///
+/// The caller must ensure interrupts and preemption are disabled for the duration of the call, that
+/// it is pinned to the calling CPU, which must not be the boot CPU, and that the calling thread is
+/// a kernel-only thread (no `ThreadDispatcher` / user half, because this routine saves only the
+/// minimum required register state) that is not in the middle of running an `mp::sync_exec` task.
+/// The caller must also ensure that nothing unplugs the calling CPU (`mp::unplug_cpu*`) or starts
+/// it (`platform_start_cpu`) from when this is called until it returns.
+///
+/// On `arm64`, the resume resets `TTBR0_EL1` to the root lower page table rather than restoring
+/// any attached user `VmAspace`, and context switches skip reloading `TTBR0_EL1` when switching to
+/// the same `VmAspace` or between a unified `VmAspace` and its paired restricted `VmAspace`
+/// (`old_ttbr == ttbr`), so neither the caller nor any thread on the calling CPU using that
+/// `VmAspace` (or its paired unified/restricted `VmAspace`) may perform any
+/// `TTBR0_EL1`-translated (lower-half) access until `TTBR0_EL1` is reloaded by switching to a
+/// `VmAspace` with a different root page table (or none).
+#[inline(never)]
+pub unsafe fn platform_suspend_off_cpu() -> Result<(), Status> {
+    let cpu_num = arch_curr_cpu_num();
+    ltracef!(
+        "platform_suspend_off_cpu cpu-{} current_boot_time={}\n",
+        cpu_num,
+        current_boot_time().0
+    );
+
+    debug_assert!(!thread::preempt_is_enabled());
+    debug_assert!(ints_disabled());
+    debug_assert!(cpu_num != BOOT_CPU_ID);
+    // Make sure this thread is a kernel-only thread.
+    // Otherwise, we might need to save and restore some vector/floating-point
+    // state since we are going to power down.
+    debug_assert!({
+        // SAFETY: Threading is up whenever a CPU powers off.
+        let current = unsafe { ThreadPtr::current() };
+        // SAFETY: `current` is the running thread, which stays valid while it runs this.
+        unsafe { current.user_thread_raw() }.is_null()
+    });
+
+    if !platform_supports_suspend_off_cpu() {
+        return Err(Status::NOT_SUPPORTED);
+    }
+
+    // SAFETY: Only `platform_init` sets `SUSPEND_OFF_CPU_SUPPORTED`, checked above, and its
+    // contract requires `platform_early_init` to have run.
+    let control_region = unsafe { control_region() };
+
+    // Once this CPU is not online, `mp::sync_exec` stops queuing work for it and stops waiting for
+    // it. An IPI can still race with this (the sender saw the CPU online just before), which is
+    // why the interrupt controller is shut down below.
+    //
+    // Unlike an unplugged CPU, this one comes back with the per-CPU state it had, so anything
+    // broadcast with `mp::sync_exec` while it is off is silently missed here.
+    // SAFETY: The caller has interrupts disabled and is not running an `mp::sync_exec` task.
+    unsafe { set_curr_cpu_offline() };
+
+    // The thread sampler cancels its per-CPU timers with `mp::sync_exec`, which skips this CPU
+    // from here on, and then waits until none is armed. Leave the sampling session now, so that
+    // stopping it does not have to wait for this CPU to come back. This CPU is offline, so a
+    // session that starts concurrently cannot make it join again.
+    // SAFETY: The caller has interrupts disabled.
+    unsafe { sampler_percpu_shutdown() };
+
+    // SAFETY: Interrupts and preemption are disabled on this CPU, which runs threads so its
+    // `PerCpu` is installed, and `lockup_init` ran on the boot CPU before `platform_init` set
+    // `SUSPEND_OFF_CPU_SUPPORTED` (checked above).
+    unsafe { lockup_percpu_shutdown() };
+    let _ = platform_suspend_timer_curr_cpu();
+    // Unlike `platform_suspend_cpu`, shut the interrupt controller down for this CPU instead of
+    // suspending it. Suspending leaves IPIs able to wake the CPU. A CPU that has called CPU_OFF
+    // must not be woken by any interrupt, so everything is masked, and a late IPI stays pending.
+    // SAFETY: Powering a CPU off in place is enabled only by `platform_init`, which runs after
+    // `driver_handoff_post_vm`, where the interrupt controller driver registers its ops. This CPU
+    // is about to power off, and the caller has interrupts disabled.
+    unsafe { shutdown_interrupts_curr_cpu() };
+
+    // For `platform_suspend_cpu`'s coordination, a CPU that is powered off in place counts as
+    // inside the control region, like a suspended one, from here until it has resumed (or failed
+    // to power off). It can be the last CPU to enter. Nothing needs doing then: unlike
+    // CPU_SUSPEND, CPU_OFF takes no power state to select.
+    if !control_region.try_enter() {
+        control_region.close_enter();
+    }
+
+    // The register state is saved on this stack. Publish where, so that the CPU that resumes this
+    // one can pass it to PSCI CPU_ON.
+    //
+    // `platform_resume_off_cpu` reads the pointer only after the firmware reports this CPU as off.
+    // It is the firmware (CPU_OFF, then AFFINITY_INFO reporting OFF) that orders this store, and
+    // the state `psci_cpu_off_resumable` saves, before that read. The release and acquire
+    // orderings cost nothing here and document the intent.
+    let mut context = PsciCpuResumeContext::default();
+    let context_ptr = &raw mut context;
+    let slot = &CPU_OFF_CONTEXT[cpu_num as usize];
+    debug_assert!(slot.load(Ordering::Relaxed).is_null());
+    slot.store(context_ptr, Ordering::Release);
+
+    ltracef!("platform_suspend_off_cpu for cpu-{}, powering off...\n", cpu_num);
+    // If this succeeds, it does not return until another CPU resumes this one, which may be an
+    // arbitrarily long time.
+    // SAFETY:
+    // - The caller meets the interrupt, preemption, pinning, and kernel-only thread (including
+    //   `TTBR0_EL1` / user `VmAspace`) requirements, which are `psci_cpu_off_resumable`'s too.
+    // - `psci_init` has run: `platform_init` sets `SUSPEND_OFF_CPU_SUPPORTED` (checked above) only
+    //   if PSCI reported CPU suspend states.
+    // - `context_ptr` points to `context`, a local of this frame that nothing else reads or writes
+    //   while this CPU runs, so it is non-null, aligned, and valid for reads and writes until the
+    //   call returns.
+    // - The only CPU_ON for this CPU while it is off is the one `platform_resume_off_cpu` issues,
+    //   with `arm64_secondary_resume_start_paddr()` and the pointer published in `slot`: the
+    //   caller keeps this CPU from being started, and hotplug refuses a CPU that is still active
+    //   in the scheduler.
+    // - The interrupt controller was shut down above, so no interrupt wakes this CPU, and the
+    //   timer, interrupt controller and lockup detector state lost on power-off is set up again
+    //   below.
+    let result = unsafe { psci_cpu_off_resumable(context_ptr) };
+    ltracef!(
+        "psci_cpu_off_resumable for cpu-{}, status {}\n",
+        cpu_num,
+        Status::result_into_raw(result)
+    );
+
+    // `platform_resume_off_cpu` reads the pointer whenever the firmware reports this CPU as off.
+    // That is the case again if this CPU is unplugged later, and the read must then see null.
+    slot.store(core::ptr::null_mut(), Ordering::Release);
+
+    debug_assert!(ints_disabled());
+    debug_assert!(arch_curr_cpu_num() == cpu_num);
+
+    // Leave the control region. This works whatever the other CPUs did in the meantime, including
+    // when this CPU never powered off. If every other CPU is inside, this one opens the gate.
+    if !control_region.try_leave() {
+        control_region.open_leave();
+    }
+
+    // Whether this CPU was resumed or never powered off, bring it back to where it was: online,
+    // with its interrupt controller and timer state set up again. An error must not leave the CPU
+    // offline, because it is still active in the scheduler and has threads to run.
+    // SAFETY: As for `shutdown_interrupts_curr_cpu` above.
+    let status = unsafe { resume_interrupts_curr_cpu() };
+    debug_assert!(
+        status.is_ok(),
+        "resume_interrupts_curr_cpu: {}",
+        Status::result_into_raw(status)
+    );
+    // Resuming the interrupt controller marks this CPU online. Be explicit about it anyway.
+    set_curr_cpu_online();
+    let status = platform_resume_timer_curr_cpu();
+    debug_assert!(
+        status.is_ok(),
+        "platform_resume_timer_curr_cpu: {}",
+        Status::result_into_raw(status)
+    );
+    // SAFETY: Interrupts and preemption are disabled on this CPU, which runs threads so its
+    // `PerCpu` is installed, `lockup_percpu_shutdown` above stopped heartbeats on this CPU, and
+    // `lockup_init`, the platform timer, and the global PRNG were initialized before
+    // `platform_init` set `SUSPEND_OFF_CPU_SUPPORTED` (checked above).
+    unsafe { lockup_percpu_init() };
+    // Join the sampling session again, if there is one. This arms a timer, so it comes after the
+    // timer was resumed.
+    // SAFETY: The caller has interrupts disabled.
+    unsafe { sampler_percpu_init() };
+
+    ltracef!(
+        "platform_suspend_off_cpu for cpu-{} current_boot_time={}, done\n",
+        cpu_num,
+        current_boot_time().0
+    );
+
+    result
+}
+
+/// Powers on `cpu_id`, which powered itself off with [`platform_suspend_off_cpu`], so that it
+/// resumes from where it left off. See [`crate::platform_rs::power::platform_resume_off_cpu`].
+///
+/// # Safety
+///
+/// No other CPU may be resuming `cpu_id` at the same time, and the caller must ensure that nothing
+/// unplugs `cpu_id` (`mp::unplug_cpu*`) or starts it (`platform_start_cpu`) during the call.
+pub unsafe fn platform_resume_off_cpu(cpu_id: cpu_num_t) -> Result<(), Status> {
+    if !platform_supports_suspend_off_cpu() {
+        return Err(Status::NOT_SUPPORTED);
+    }
+
+    // The boot CPU is never powered off in place. Reject CPUs that do not exist too: their MPIDR
+    // would read as zero, which names a CPU that does.
+    if cpu_id == BOOT_CPU_ID || cpu_id >= arch_max_num_cpus() || cpu_id as usize >= SMP_MAX_CPUS {
+        return Err(Status::INVALID_ARGS);
+    }
+
+    // The saved context is only stable once `cpu_id` has finished powering off, so do not look at
+    // it before the firmware says so. This also keeps a caller that is too early from issuing a
+    // CPU_ON that the firmware would reject.
+    if platform_get_cpu_state(cpu_id)? != PowerCpuState::Off {
+        return Err(Status::BAD_STATE);
+    }
+
+    // Never pass a null context to CPU_ON. `cpu_id` would then cold boot in
+    // `arm64_secondary_resume_start` on top of its live state instead of resuming. This is the
+    // case for a CPU that is off because it was unplugged.
+    let context = CPU_OFF_CONTEXT[cpu_id as usize].load(Ordering::Acquire);
+    if context.is_null() {
+        return Err(Status::BAD_STATE);
+    }
+
+    // `cpu_id` counts as inside the control region while it is off, and leaves it by itself once
+    // it runs again (see `platform_suspend_off_cpu`), so there is nothing to register here.
+    let resume_entry_paddr = arm64_secondary_resume_start_paddr();
+    let mpid = cpu_num_to_mpidr(cpu_id);
+    // The firmware hands `context` back to `cpu_id` as an integer, and
+    // `arm64_secondary_resume_start` turns it into a pointer again, so expose its provenance.
+    let result =
+        power_cpu_on(mpid, u64::from(resume_entry_paddr), context.expose_provenance() as u64);
+    ltracef!(
+        "Resuming cpu {}, mpid {:#x} returned: {}\n",
+        cpu_id,
+        mpid,
+        Status::result_into_raw(result)
+    );
+    result
+}
+
 /// Start the given cpu, whose MPIDR is `mpid`, in a way the platform finds appropriate. `context`
 /// contains an opaque value passed through to the new cpu for the bootstrap code that the cpu
 /// starts on. Most likely the context is a pointer to a data structure or the stack for the cpu to
@@ -2032,6 +2320,21 @@ pub unsafe fn platform_init() {
 
     // `arm_dap_init` runs at `LK_INIT_LEVEL_ARCH`, before `platform_init`.
     DAP_CONFIGURED.store(arm64_dap_is_configured());
+
+    // Like `platform_suspend_cpu`, powering a CPU off and resuming it in place relies on PSCI and
+    // on the interrupt controller being able to reinitialize the CPU's interrupt state, which
+    // platforms that enable CPU suspend are assumed to support. It also needs the platform to
+    // report CPU power state: `platform_resume_off_cpu` must see a CPU off before it resumes it.
+    // A power driver that cannot report it may not power CPUs off with PSCI CPU_OFF either. The
+    // boot CPU is running this, so a driver that reports state at all must report it as on.
+    let suspend_off_cpu_supported =
+        cpu_suspend_supported && platform_get_cpu_state(BOOT_CPU_ID) == Ok(PowerCpuState::On);
+    SUSPEND_OFF_CPU_SUPPORTED.store(suspend_off_cpu_supported);
+    dprintf!(
+        INFO,
+        "platform_suspend_off_cpu support {}\n",
+        if suspend_off_cpu_supported { "enabled" } else { "disabled" }
+    );
 
     // SAFETY: The caller runs this once, on the boot CPU from a thread whose `Thread` is
     // initialized, after `platform_early_init` and `init_topology` have run and before any

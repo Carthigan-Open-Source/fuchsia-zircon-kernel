@@ -461,6 +461,154 @@ pub unsafe fn platform_suspend_system() -> Result<(), Status> {
     }
 }
 
+/// Returns `true` iff this platform supports [`platform_suspend_off_cpu`] and
+/// [`platform_resume_off_cpu`].
+#[inline]
+pub fn platform_supports_suspend_off_cpu() -> bool {
+    #[cfg(target_arch = "aarch64")]
+    {
+        crate::generic_arm::platform_supports_suspend_off_cpu()
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        crate::platform_pc::power::platform_supports_suspend_off_cpu()
+    }
+    #[cfg(target_arch = "riscv64")]
+    {
+        crate::generic_riscv64::platform::platform_supports_suspend_off_cpu()
+    }
+}
+
+/// Powers the calling secondary CPU off, keeping its state.
+///
+/// This is a second way to power a CPU down, next to [`platform_suspend_cpu`]. A suspended CPU is
+/// woken by any interrupt. A CPU powered off here is not: it masks its interrupts at the interrupt
+/// controller first, so an interrupt that arrives later (e.g. an IPI from a sender that saw the
+/// CPU online a moment earlier) stays pending and does not wake it. The CPU only comes back when
+/// another CPU calls [`platform_resume_off_cpu`]. Unlike an unplugged CPU, it keeps its threads,
+/// timers and other per-CPU state, and stays active in the scheduler.
+///
+/// The CPU marks itself not online for as long as it is off, and online again before this returns.
+/// While it is not online, `mp::sync_exec` skips it, so it misses anything broadcast in that time.
+/// A reschedule IPI sent to it in that time can be lost, so the caller must have the CPU look at
+/// its run queue again after this returns.
+///
+/// This does not wait for anything and gives no signal that the CPU is off. To learn that, poll
+/// [`platform_get_cpu_state`] from another CPU until it reports [`PowerCpuState::Off`].
+///
+/// Returns:
+/// - `Ok(())` once the CPU has been powered off and resumed by [`platform_resume_off_cpu`]. This
+///   can take arbitrarily long, and never happens if nobody resumes the CPU.
+/// - `Err(Status::NOT_SUPPORTED)`, having changed nothing, if unsupported on this platform (see
+///   [`platform_supports_suspend_off_cpu`]).
+/// - Another error if the platform refused to power the CPU off (e.g. `Err(Status::ACCESS_DENIED)`
+///   when firmware runs a Trusted OS on this CPU that cannot move). The CPU did not power off, and
+///   it is online with its interrupt and timer state set up again, exactly as after `Ok(())`. Such
+///   a refusal is likely permanent, so callers should not retry in a loop.
+///
+/// While the CPU is off, `mp::hotplug_cpu_mask` refuses to start it, because it is still active in
+/// the scheduler.
+///
+/// # Safety
+///
+/// The caller must ensure interrupts and preemption are disabled for the duration of the call, that
+/// it is pinned to the calling CPU, which must not be the boot CPU, and that the calling thread is
+/// a kernel-only thread (no `ThreadDispatcher` / user half, because this routine saves only the
+/// minimum required register state) that is not in the middle of running an `mp::sync_exec` task.
+/// The caller must also ensure that nothing unplugs the calling CPU (`mp::unplug_cpu*`) or starts
+/// it (`platform_start_cpu`) from when this is called until it returns.
+///
+/// On `arm64`, the resume resets `TTBR0_EL1` to the root lower page table rather than restoring
+/// any attached user `VmAspace`, and context switches skip reloading `TTBR0_EL1` when switching to
+/// the same `VmAspace` or between a unified `VmAspace` and its paired restricted `VmAspace`
+/// (`old_ttbr == ttbr`), so neither the caller nor any thread on the calling CPU using that
+/// `VmAspace` (or its paired unified/restricted `VmAspace`) may perform any
+/// `TTBR0_EL1`-translated (lower-half) access until `TTBR0_EL1` is reloaded by switching to a
+/// `VmAspace` with a different root page table (or none).
+#[inline]
+pub unsafe fn platform_suspend_off_cpu() -> Result<(), Status> {
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: The caller upholds this function's `# Safety` section, which is the same contract
+        // as `generic_arm::platform_suspend_off_cpu` (including `TTBR0_EL1` / user `VmAspace`).
+        unsafe { crate::generic_arm::platform_suspend_off_cpu() }
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        crate::platform_pc::power::platform_suspend_off_cpu()
+    }
+    #[cfg(target_arch = "riscv64")]
+    {
+        crate::generic_riscv64::platform::platform_suspend_off_cpu()
+    }
+}
+
+/// Powers on `cpu_id`, which powered itself off with [`platform_suspend_off_cpu`], so that it
+/// resumes from where it left off and returns from that call.
+///
+/// This does not wait for `cpu_id`. On success the CPU has been asked to power on. It is running
+/// again once it is back in the online mask (see `mp::is_cpu_online`).
+///
+/// Returns:
+/// - `Ok(())` if the platform accepted the request.
+/// - `Err(Status::NOT_SUPPORTED)` if unsupported on this platform.
+/// - `Err(Status::INVALID_ARGS)` if `cpu_id` is the boot CPU or not a CPU of this system.
+/// - `Err(Status::BAD_STATE)`, without asking the platform to power anything on, if the platform
+///   does not report `cpu_id` as off, or if `cpu_id` is off for another reason (e.g. it was
+///   unplugged). A caller that is merely too early can wait for [`platform_get_cpu_state`] to
+///   report [`PowerCpuState::Off`] and try again.
+/// - Another error if the platform cannot report the state of `cpu_id` or rejects the request. In
+///   that case `cpu_id` stays powered off. It is still active in the scheduler, so threads on it
+///   do not run until a later call succeeds.
+///
+/// Nothing here detects a CPU that the platform agreed to power on but that never comes back.
+///
+/// A caller that has powered several CPUs off must wait until the platform reports each of them off
+/// (see [`platform_get_cpu_state`]) before it powers any of them on again. On some platforms, a CPU
+/// powered on while another one is still powering off may never start, and so may other CPUs
+/// powered on at the same time, although this returns `Ok(())` for each of them.
+///
+/// # Safety
+///
+/// No other CPU may be resuming `cpu_id` at the same time, and the caller must ensure that nothing
+/// unplugs `cpu_id` (`mp::unplug_cpu*`) or starts it (`platform_start_cpu`) during the call.
+#[inline]
+pub unsafe fn platform_resume_off_cpu(cpu_id: cpu_num_t) -> Result<(), Status> {
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: The caller upholds this function's `# Safety` section, which is the same contract
+        // as `generic_arm::platform_resume_off_cpu`.
+        unsafe { crate::generic_arm::platform_resume_off_cpu(cpu_id) }
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        crate::platform_pc::power::platform_resume_off_cpu(cpu_id)
+    }
+    #[cfg(target_arch = "riscv64")]
+    {
+        crate::generic_riscv64::platform::platform_resume_off_cpu(cpu_id)
+    }
+}
+
+/// Makes later calls to [`platform_suspend_off_cpu`] fail with `Status::ACCESS_DENIED` where they
+/// would power the CPU off, as if the platform had refused, or stops doing so if `before_refusing`
+/// is `None`. `before_refusing` runs at the point where the CPU would have powered off, on that
+/// CPU, with interrupts disabled. Has no effect on platforms that do not support
+/// [`platform_suspend_off_cpu`].
+///
+/// For tests only: no firmware we test on refuses to power a CPU off.
+#[cfg(ktest)]
+pub fn platform_suspend_off_cpu_refuse_for_testing(before_refusing: Option<fn()>) {
+    #[cfg(target_arch = "aarch64")]
+    {
+        crate::generic_arm::platform_suspend_off_cpu_refuse_for_testing(before_refusing);
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let _ = before_refusing;
+    }
+}
+
 /// Queries the current power state of `cpu_id` from the platform layer.
 #[inline]
 pub fn platform_get_cpu_state(cpu_id: cpu_num_t) -> Result<PowerCpuState, Status> {

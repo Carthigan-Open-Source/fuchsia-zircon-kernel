@@ -788,6 +788,15 @@ pub fn hotplug_cpu_mask(mut cpu_mask: cpu_mask_t) -> Result<(), Status> {
         return Err(Status::BAD_STATE);
     }
 
+    // A CPU that is not online was not necessarily unplugged.  It may be powered off with its
+    // state kept (see `platform_suspend_off_cpu`), in which case its scheduler is still active and
+    // it still owns threads and timers.  Booting it from scratch would run it on top of that
+    // state, so refuse.  Only whoever powered it off can bring it back.  An unplugged CPU is not
+    // active: it deactivates its scheduler before it goes offline.
+    if (cpu_mask & scheduler::peek_active_mask()) != 0 {
+        return Err(Status::BAD_STATE);
+    }
+
     // Start all of the CPUs first, and then wait for all of them, so that their bring-up overlaps.
     let mut result = Ok(());
     let mut cpus_starting: cpu_mask_t = 0;

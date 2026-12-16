@@ -125,8 +125,8 @@ static LPI_PEND_PA: [AtomicUsize; SMP_MAX_CPUS] = [const { AtomicUsize::new(0) }
 static ITS_CMDQ_VA: AtomicPtr<u8> = AtomicPtr::new(core::ptr::null_mut());
 static ITS_CPU0_RDBASE: AtomicU64 = AtomicU64::new(0);
 
-/// Each CPU's SGI/PPI enable state (GICR_ISENABLER0), saved by `suspend_cpu` and restored by
-/// `resume_cpu`.
+/// Each CPU's SGI/PPI enable state (GICR_ISENABLER0), saved by `suspend_cpu` and `shutdown_cpu`
+/// and restored by `resume_cpu`.
 static SAVED_SGI_PPI_ENABLES: [AtomicU32; SMP_MAX_CPUS] =
     [const { AtomicU32::new(0) }; SMP_MAX_CPUS];
 
@@ -1716,19 +1716,6 @@ fn gic_init_percpu_early(init: PercpuInit) {
     }
 }
 
-/// Returns true if any PPIs are enabled on the calling CPU.
-fn is_ppi_enabled() -> bool {
-    debug_assert!(ints_disabled());
-
-    // PPIs are 16-31.
-    let mask = 0xffff0000u32;
-
-    let cpu_num = curr_cpu_num();
-    let reg = gicr_read32(cpu_num, regs::gicr_icenabler0());
-
-    (reg & mask) != 0
-}
-
 /// Returns true if any SPIs are enabled on the calling CPU.
 fn is_spi_enabled() -> bool {
     debug_assert!(ints_disabled());
@@ -2047,11 +2034,15 @@ impl InterruptControllerOps for Gicv3 {
         // shortly (PSCI_CPU_OFF).  Sending an interrupt to a CPU that's been powered off may result
         // in an "erronerous state" (see Power State Coordination Interface (PSCI) System Software
         // on ARM specification, 5.5.2).  So before we shutdown the GIC, make sure we've
-        // migrated/disabled any and all peripheral interrupts targeted at this CPU (PPIs and SPIs).
+        // migrated/disabled any and all SPIs targeted at this CPU.
         //
-        // Note, we don't perform these checks on the boot CPU because we don't call PSCI_CPU_OFF on
-        // the boot CPU, and we likely still have PPIs and SPIs targeting the boot CPU.
-        debug_assert!(curr_cpu_num() == BOOT_CPU_ID || !is_ppi_enabled());
+        // PPIs are not checked.  A CPU that is powered off with its state kept (see
+        // `platform_suspend_off_cpu`) may still have per-CPU PPIs enabled by other subsystems
+        // (e.g. the hypervisor's maintenance interrupt).  They are masked below, and `resume_cpu`
+        // enables them again.
+        //
+        // Note, we don't perform this check on the boot CPU because we don't call PSCI_CPU_OFF on
+        // the boot CPU, and we likely still have SPIs targeting the boot CPU.
         debug_assert!(curr_cpu_num() == BOOT_CPU_ID || !is_spi_enabled());
         // TODO(maniscalco): If/when we start using LPIs, make sure none are targeted at this CPU.
 
@@ -2076,8 +2067,9 @@ impl InterruptControllerOps for Gicv3 {
         // which can prevent the CPU's power domain (and thus the cluster or the system) from
         // powering down.  The IPI SGIs are still enabled at this point, and an IPI may have arrived
         // after this CPU disabled interrupts (e.g. a reschedule IPI sent while it was going
-        // offline), leaving it pending.  PPIs should already be disabled on a secondary CPU, but
-        // that is only checked by the debug assertions above, so mask them too.
+        // offline), leaving it pending.  An IPI may even be sent after this CPU has powered off,
+        // by a sender that saw it online just before it went offline.  PPIs may also still be
+        // enabled (see above), so mask them too.
         //
         // What matters is that the mask has taken effect before the PE is marked asleep, so wait
         // for it.  An interrupt arriving afterwards is left pending but masked, which is harmless.
@@ -2086,37 +2078,46 @@ impl InterruptControllerOps for Gicv3 {
         //
         // Masking and clearing here cannot cause a lost wakeup:
         //
-        // * This CPU will never handle another interrupt before it is powered off.  It has already
-        //   disabled interrupts and group 1 at its CPU interface (above), and PSCI CPU_OFF does not
-        //   return.  So any interrupt pending here, or arriving later, would go unhandled
-        //   regardless.
+        // * This CPU will not handle another interrupt before it is powered off.  It has already
+        //   disabled interrupts and group 1 at its CPU interface (above).  So any interrupt pending
+        //   here, or arriving later, would go unhandled regardless.  If the attempt to power off
+        //   fails, the caller reinitializes the interrupt state with `resume_cpu`.
         //
         // * Nothing depends on this CPU handling such an interrupt.  It is already offline (see
-        //   mp_set_curr_cpu_online(false) in mp_unplug_current_cpu) and inactive, so mp_reschedule
-        //   no longer targets it, its unpinned threads have been migrated, and any mp_sync_exec
-        //   tasks still queued for it were drained when it was marked offline (and no new ones are
-        //   queued for offline CPUs).  IPIs may still be sent to an offline CPU (e.g. by
-        //   mp_interrupt or a late mp_sync_exec IPI), but they have no work to do there.
+        //   `mp::set_curr_cpu_offline` in `mp::unplug_current_cpu` and in
+        //   `platform_suspend_off_cpu`), so any `mp::sync_exec` tasks still queued for it were
+        //   drained when it was marked offline (and no new ones are queued for offline CPUs).
+        //   IPIs may still be sent to an offline CPU (e.g. by `mp::interrupt` or a late
+        //   `mp::sync_exec` IPI), but they have no work to do there.  An unplugged CPU is also
+        //   inactive, with its unpinned threads migrated away.  A CPU powered off with its state
+        //   kept stays active and keeps its threads, so a reschedule IPI for it can be dropped
+        //   here; whoever resumes it must make it look at its run queue again.
         //
-        // * An offline CPU is brought back online by PSCI CPU_ON, not by an interrupt.  When it
-        //   comes back online, init_percpu_early masks and clears all SGIs and PPIs anyway (as it
-        //   always has), and then init_percpu marks the CPU online and unmasks the IPI SGIs.
+        // * A powered off CPU is brought back by PSCI CPU_ON, not by an interrupt.  When it comes
+        //   back, `init_percpu_early` masks all SGIs and PPIs anyway (both when booting and in
+        //   `resume_cpu`), and then `init_percpu` marks the CPU online and unmasks the IPI SGIs.
         //   Unmasking does not clear pending state, so an IPI sent once the CPU is marked online
         //   but before the IPI SGIs are unmasked is still delivered.
         //
-        // * This function is only called on secondary CPUs going offline (the boot CPU is never
-        //   taken offline).  Suspending a CPU, which must remain wakeable by interrupts, uses
+        // * This function is only called on secondary CPUs that are about to be powered off (the
+        //   boot CPU never is).  Suspending a CPU, which must remain wakeable by interrupts, uses
         //   suspend_cpu, which masks nothing.
         //
         // Nor can the mask be lost in a way that matters.  It only needs to hold while this CPU is
-        // offline, after which init_percpu_early reinitializes the redistributor, and it is
-        // reapplied every time the CPU goes offline (e.g. at the start of every system suspend).
+        // powered off, after which init_percpu_early reinitializes the redistributor, and it is
+        // reapplied every time the CPU is powered off (e.g. at the start of every system suspend).
         // Preserving redistributor state while the CPU is powered off, including across a system
         // suspend, is up to the hardware and firmware, as it is for all other GIC state.
         //
         // Note that Secure SGIs and PPIs cannot be masked from here; masking those is up to
         // firmware.
+        //
+        // Like `suspend_cpu`, first save which SGIs and PPIs are enabled, so that `resume_cpu` can
+        // enable them again if this CPU is powered back on (or fails to power off) with its state
+        // kept.  A CPU that is unplugged and later booted from scratch never reads the saved value.
         let cpu = curr_cpu_num();
+        let enables = gicr_read32(cpu, regs::gicr_isenabler0()) & !reserved_user_sgis();
+        SAVED_SGI_PPI_ENABLES[cpu as usize].store(enables, Ordering::Relaxed);
         gicr_write32(cpu, regs::gicr_icenabler0(), !0);
         gicr_wait_for_rwp(cpu);
         gicr_write32(cpu, regs::gicr_icpendr0(), !0);
@@ -2158,8 +2159,8 @@ impl InterruptControllerOps for Gicv3 {
         gic_init_percpu_early(PercpuInit::Resume);
         self.init_percpu();
 
-        // Restore the SGI/PPI enable state saved by |suspend_cpu|.  GICR_ISENABLER0 is
-        // write-1-to-set, so this only enables, and writing zero is a no-op.
+        // Restore the SGI/PPI enable state saved by `suspend_cpu` or `shutdown_cpu`.
+        // GICR_ISENABLER0 is write-1-to-set, so this only enables, and writing zero is a no-op.
         let cpu = curr_cpu_num();
         let saved = SAVED_SGI_PPI_ENABLES[cpu as usize].swap(0, Ordering::Relaxed);
         gicr_write32(cpu, regs::gicr_isenabler0(), saved);
@@ -3502,5 +3503,79 @@ mod tests {
                 expect_eq!(probed_frames, live_gicr_count - 1);
             }
         }
+    }
+
+    /// Verifies that shutdown_cpu masks SGIs and PPIs and that resume_cpu enables them again.
+    #[test]
+    fn test_shutdown_resume_restores_sgi_ppi_enables() {
+        if GICR_BASE.load(Ordering::Relaxed).is_null() {
+            kprintln!("GICv3 is not in use, skipping test");
+            return true;
+        }
+
+        // Find a PPI (16-31) with no registered handler to enable for the duration of the test.
+        let Some(vector) = (16u32..32).rev().find(|&v| !is_interrupt_registered(v)) else {
+            kprintln!("no unused PPI, skipping test");
+            return true;
+        };
+        let mask = 1u32 << vector;
+        const PPI_MASK: u32 = 0xffff_0000;
+
+        const MAX_POLLS: u32 = 1_000_000;
+        let ipi_vector = IPI_BASE.load(Ordering::Relaxed) + MpIpi::Reschedule as u32;
+        let ipi_mask = 1u32 << ipi_vector;
+
+        let _irqd = InterruptDisableGuard::new();
+        let cpu = curr_cpu_num();
+        if gicr_read32(cpu, regs::gicr_isenabler0()) & mask != 0 {
+            kprintln!("PPI {} is unexpectedly enabled, skipping test", vector);
+            return true;
+        }
+
+        // shutdown_cpu drops pending IPIs.  That is only harmless on a CPU that is offline, which
+        // no `mp::sync_exec` caller waits for.  So go offline first, the way a CPU that powers
+        // off does.  resume_cpu marks the CPU online again.
+        // SAFETY: Interrupts are disabled, and a test does not run inside an `mp::sync_exec` task.
+        unsafe { crate::kernel::mp::set_curr_cpu_offline() };
+
+        gicr_write32(cpu, regs::gicr_isenabler0(), mask);
+        let before = gicr_read32(cpu, regs::gicr_isenabler0());
+
+        // Send a reschedule IPI to ourselves.  Interrupts are disabled, so it remains pending.
+        let send_result = GICV3_DRIVER.send_ipi(cpu_num_to_mask(cpu), MpIpi::Reschedule);
+        let pending_before = (0..MAX_POLLS).any(|_| {
+            libarch::r#yield();
+            is_sgi_ppi_pending(cpu, ipi_vector)
+        });
+
+        GICV3_DRIVER.shutdown_cpu();
+        let while_shut_down = gicr_read32(cpu, regs::gicr_isenabler0());
+        let pending_while_shut_down = is_sgi_ppi_pending(cpu, ipi_vector);
+        let online_while_shut_down = crate::kernel::mp::is_cpu_online(cpu);
+
+        let resume_result = GICV3_DRIVER.resume_cpu();
+        let after = gicr_read32(cpu, regs::gicr_isenabler0());
+        let online_after = crate::kernel::mp::is_cpu_online(cpu);
+
+        // Restore the PPI's original (disabled) state before checking the results.
+        gicr_write32(cpu, regs::gicr_icenabler0(), mask);
+        gicr_wait_for_rwp(cpu);
+
+        expect_ok!(send_result);
+        expect_true!(pending_before);
+        // `init_percpu` enables the kernel IPIs on every CPU, so masking them is observable.
+        expect_eq!(before & ipi_mask, ipi_mask);
+        // Every SGI and PPI is masked, including the kernel IPIs and the PPI enabled above, and
+        // the pending IPI is gone.
+        expect_eq!(while_shut_down & kernel_ipi_sgi_mask(), 0);
+        expect_eq!(while_shut_down & PPI_MASK, 0);
+        expect_false!(pending_while_shut_down);
+        expect_false!(online_while_shut_down);
+        // The same SGIs and PPIs are enabled as before, including the one enabled above, which
+        // nothing but the saved state knows about.
+        expect_ok!(resume_result);
+        expect_eq!(before, after);
+        expect_eq!(after & mask, mask);
+        expect_true!(online_after);
     }
 }

@@ -143,7 +143,12 @@ pub trait InterruptControllerOps: Sync + 'static {
 
     /// Shuts down interrupts for the calling CPU.
     ///
-    /// Should be called before powering off the calling CPU.
+    /// Should be called before powering off the calling CPU. Per-CPU interrupts are masked, so an
+    /// interrupt that arrives afterwards stays pending and cannot wake the CPU.
+    ///
+    /// If the CPU is powered off with its state kept (see `platform_suspend_off_cpu`),
+    /// [`Self::resume_cpu`] reinitializes its interrupt state once it is powered back on, or if
+    /// powering off fails.
     fn shutdown_cpu(&self);
 
     /// Suspends interrupts for the calling CPU.
@@ -153,7 +158,11 @@ pub trait InterruptControllerOps: Sync + 'static {
 
     /// Resumes interrupts for the calling CPU.
     ///
-    /// Should be called after coming out of a hardware suspend state.
+    /// Should be called after coming out of a hardware suspend state, or after
+    /// [`Self::shutdown_cpu`] on a CPU that was powered off with its state kept (or that failed to
+    /// power off). That re-enables IPIs and marks the CPU online. Whether other per-CPU interrupts
+    /// that were enabled before [`Self::shutdown_cpu`] are enabled again is up to the driver
+    /// (GICv3 does so).
     fn resume_cpu(&self) -> Result<(), Status>;
 
     /// Returns `true` if the platform supports MSI.
