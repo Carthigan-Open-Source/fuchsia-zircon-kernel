@@ -75,7 +75,7 @@ template("kernel_shell_script_test") {
   non_cuckoo_script = []
   cuckoo_script = []
   foreach(line, invoker.script) {
-    if (line == "$line") {
+    if (type(line) == "string") {
       non_cuckoo_script += [ line ]
       cuckoo_script += [ line ]
     } else if (line.cuckoo) {
