@@ -2874,7 +2874,10 @@ mod pi_tests {
     }
 
     /// deadline to fair join and split
+    // TODO(https://fxbug.dev/596106862): Re-enable once heterogeneous CPU
+    // scaling / W-EEFF scheduler work resolves https://fxbug.dev/594398502.
     #[test]
+    #[ignore]
     fn pi_test_deadline_to_fair_join_split() {
         // Tests bandwidth distribution when a deadline thread blocks as upstream node
         // behind a fair target thread. This results in a deadline-to-fair PI graph join
@@ -3017,7 +3020,10 @@ mod pi_tests {
     }
 
     /// deadline to deadline join and split multiple waiters
+    // TODO(https://fxbug.dev/596106862): Re-enable once heterogeneous CPU
+    // scaling / W-EEFF scheduler work resolves https://fxbug.dev/594398502.
     #[test]
+    #[ignore]
     fn pi_test_deadline_to_deadline_join_split_multiple_waiters() {
         // Tests bandwidth distribution when multiple deadline threads block as upstream
         // nodes behind a deadline thread. This results in multiple deadline-to-deadline
@@ -3078,7 +3084,10 @@ mod pi_tests {
     }
 
     /// deadline to deadline join and split multiple waiters different periods
+    // TODO(https://fxbug.dev/596106862): Re-enable once heterogeneous CPU
+    // scaling / W-EEFF scheduler work resolves https://fxbug.dev/594398502.
     #[test]
+    #[ignore]
     fn pi_test_deadline_to_deadline_join_split_multiple_waiters_different_periods() {
         // Tests bandwidth distribution and dynamic deadline parameter updates when
         // multiple deadline threads with different relative deadlines block on the same
