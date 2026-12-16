@@ -2899,6 +2899,8 @@ impl VmObject {
     /// Applies the specified operation to all mappings in `[offset, offset + len)`. The provided
     /// `offset` and `len` must both be page aligned and `len` must be non-zero.
     ///
+    /// This does not assert the canary of `self`: the caller is expected to have asserted it.
+    ///
     /// # Safety
     ///
     /// - `token` must witness ownership of `self`'s own object lock (not another VMO's).
@@ -2907,6 +2909,9 @@ impl VmObject {
     ///   (`aspace_unmap_locked_object` for `Unmap`/`UnmapZeroPage`/`UnmapAndHarvest`, or
     ///   `aspace_remove_write_locked_object` for `RemoveWrite`) for every mapping of `self`
     ///   intersecting `[offset, offset + len)`.
+    // Kept out of line so that the mapping walk does not grow the stack frame of
+    // `VmObjectPaged::range_change_update_locked`, which calls itself for each reference child.
+    #[inline(never)]
     pub(super) unsafe fn range_change_update_mappings_locked(
         &self,
         token: &LockToken<'_, VmObjectLockClass>,
@@ -2914,7 +2919,6 @@ impl VmObject {
         len: u64,
         op: RangeChangeOp,
     ) {
-        self.assert_canary();
         self.lock_ref().raw_mutex().assert_held();
         debug_assert!(len != 0);
         debug_assert!(page::is_page_rounded(offset as usize));
