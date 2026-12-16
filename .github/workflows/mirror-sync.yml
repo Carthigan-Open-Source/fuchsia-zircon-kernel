@@ -1,0 +1,159 @@
+# Keeps this unofficial mirror up to date with the kernel folders of
+# https://fuchsia.googlesource.com/fuchsia
+#
+# Only the folders in PATHS are kept, with their history, so commit IDs differ from
+# upstream. The default branch, `mirror`, is the extracted `main` plus this file and
+# the README, because GitHub only runs schedules from the default branch.
+name: Sync from upstream
+
+on:
+  schedule:
+    - cron: "11 2 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: mirror-sync
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    env:
+      GH_TOKEN: ${{ github.token }}
+      UPSTREAM: https://fuchsia.googlesource.com/fuchsia
+      BRANCH: main
+      PATHS: "zircon docs/concepts/kernel docs/reference/kernel_objects docs/reference/syscalls LICENSE PATENTS AUTHORS"
+      LIMIT: "104857600"
+      PARTS: "2"
+    steps:
+      - name: Rebuild the history and update the mirror
+        run: |
+          set -euo pipefail
+          export LC_ALL=C
+          gh auth setup-git
+          github="https://github.com/${GITHUB_REPOSITORY}.git"
+
+          tip=$(git ls-remote "$UPSTREAM" "refs/heads/$BRANCH" | cut -f1)
+          last=$(gh api "repos/$GITHUB_REPOSITORY/commits/mirror" --jq .commit.message | sed -n 's/^Upstream-commit: //p')
+          if [ "$tip" = "$last" ]; then echo "Already up to date."; exit 0; fi
+
+          if [ -n "$PATHS" ]; then
+            git clone -q --bare --single-branch --branch "$BRANCH" "$UPSTREAM" full
+          else
+            git clone -q --bare "$UPSTREAM" full
+            git -C full update-ref -d refs/heads/mirror
+          fi
+          tip=$(git -C full rev-parse "refs/heads/$BRANCH")
+
+          # Find files GitHub would refuse, and the note that takes their place.
+          git -C full cat-file --batch-all-objects --batch-check='%(objecttype) %(objectsize) %(objectname)' |
+            awk -v limit="$LIMIT" '$1 == "blob" && $2 >= limit { print $3, $2 }' > big.txt
+          echo "Files over the size limit: $(wc -l < big.txt)"
+          note=$(printf 'This file was left out of the mirror because GitHub does not accept files over 100 MB.\nOriginal project: %s\n' "$UPSTREAM" | git -C full hash-object -w --stdin)
+
+          cat > filter.py <<'PY'
+          import re, sys
+          whole = re.compile(rb"(author|committer|tagger) [^<>]*<[^<>]*> -?\d+ [+-]\d{4}\n")
+          big = {l.split()[0].encode() for l in open(sys.argv[1])}
+          note = sys.argv[2].encode()
+          drop = sys.argv[3].encode()  # folder to leave out, or empty
+          src, out, n = sys.stdin.buffer, sys.stdout.buffer, 0
+          added = []  # held back so that deletions come first, or "link becomes folder" loses the folder
+          for line in iter(src.readline, b""):
+              if added and not line.startswith((b"M ", b"D ")):
+                  out.writelines(added)
+                  added.clear()
+              if line.startswith(b"data "):  # commit message: copy untouched
+                  out.write(line)
+                  out.write(src.read(int(line[5:])))
+                  continue
+              if line.startswith((b"author ", b"committer ", b"tagger ")) and not whole.fullmatch(line):
+                  # Some very old commits have no date or a broken address; the importer refuses them.
+                  kind, rest = line.rstrip(b"\n").split(b" ", 1)
+                  name, _, mail = rest.partition(b"<")
+                  date = re.search(rb"> *(-?\d+) ([+-]\d{4})$", rest)
+                  when = date.group(1) + b" " + date.group(2) if date else b"0 +0000"
+                  mail = re.sub(rb"[<>]", b"", mail.split(b">")[0])
+                  line = kind + b" " + re.sub(rb"[<>]", b"", name).strip() + b" <" + mail + b"> " + when + b"\n"
+              if drop and line.startswith(b"D ") and line[2:].lstrip(b'"').startswith(drop):
+                  continue
+              if line.startswith(b"M "):
+                  mode, sha, path = line[2:].split(b" ", 2)
+                  if drop and path.lstrip(b'"').startswith(drop):
+                      continue
+                  if sha in big:
+                      n += 1
+                      line = b"M " + mode + b" " + note + b" " + path
+                  added.append(line)
+                  continue
+              out.write(line)
+          out.writelines(added)
+          out.flush()
+          print("Replaced", n, "oversized versions", file=sys.stderr)
+          PY
+
+          # Rebuild the history without them. File contents are shared, not copied.
+          git init -q --bare new
+          echo "$PWD/full/objects" > new/objects/info/alternates
+          # (fast-export swallows the first "--", so it takes two to mark what follows as paths.)
+          if [ -n "$PATHS" ]; then set -- "refs/heads/$BRANCH" -- -- $PATHS; else set -- --all; fi
+          git -C full fast-export --no-data --reencode=no --signed-tags=strip --tag-of-filtered-object=drop "$@" |
+            python3 filter.py big.txt "$note" "${DROP:-}" |
+            git -C new fast-import --quiet --force
+          cd new
+          git config http.postBuffer 2000000000
+          git config gc.auto 0
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          echo "Commits on $BRANCH: $(git rev-list --count "refs/heads/$BRANCH")"
+
+          # Safety check: apart from what was left out on purpose, every branch and tag must hold
+          # exactly the files upstream has. Stop before publishing if not.
+          git for-each-ref --format='%(refname)' refs/heads refs/tags | while read -r ref; do
+            theirs=$(git -C ../full rev-parse -q --verify "$ref^{tree}") || continue
+            git diff-tree -r --no-renames "$theirs" "$(git rev-parse "$ref^{tree}")" -- $PATHS
+          done | awk -F'\t' -v note="$note" -v drop="${DROP:-}" '{ split($1, f, " ") }
+            f[4] != note && !(drop != "" && index($2, drop) == 1)' | sort -u > ../unexpected.txt
+          if [ -s ../unexpected.txt ]; then
+            echo "Unexpected differences from upstream:"; head -20 ../unexpected.txt
+            exit 1
+          fi
+          echo "Checked: $(git for-each-ref refs/heads refs/tags | wc -l) branches and tags match upstream"
+
+          # GitHub rejects a single push over 2 GB, so a large first import goes up in parts.
+          have=$(git ls-remote "$github" "refs/heads/$BRANCH" | cut -f1)
+          if [ -z "$have" ] || ! git merge-base --is-ancestor "$have" "refs/heads/$BRANCH" 2>/dev/null; then
+            git rev-list --first-parent --reverse "refs/heads/$BRANCH" > ../commits.txt
+            total=$(wc -l < ../commits.txt)
+            for i in $(seq 1 "$PARTS"); do
+              sha=$(sed -n "$(( (total * i + PARTS - 1) / PARTS ))p" ../commits.txt)
+              echo "Part $i of $PARTS: $sha"
+              git push -q --force "$github" "$sha:refs/heads/$BRANCH"
+            done
+          fi
+          # Send only what changed, in batches: GitHub times out on thousands of refs at once.
+          git ls-remote --heads --tags --refs "$github" | sort > ../have.txt
+          git for-each-ref --format='%(objectname)%09%(refname)' refs/heads refs/tags | sort > ../want.txt
+          comm -23 ../want.txt ../have.txt | cut -f2 | sed 's/.*/+&:&/' |
+            xargs -r -n 100 git push -q --force "$github"
+
+          # The default branch is upstream plus this job's file (and a README if upstream has none).
+          git fetch -q "$github" +refs/heads/mirror:refs/sync/mirror
+          file=.github/workflows/mirror-sync.yml
+          export GIT_INDEX_FILE="$PWD/mirror.index"
+          git read-tree "refs/heads/$BRANCH"
+          {
+            git ls-tree -r --name-only "refs/heads/$BRANCH" .github/workflows/ |
+              sed "s/^/0 0000000000000000000000000000000000000000\t/"
+            printf '100644 %s 0\t%s\n' "$(git rev-parse "refs/sync/mirror:$file")" "$file"
+            if ! git cat-file -e "refs/heads/$BRANCH:README.md" 2>/dev/null && git cat-file -e refs/sync/mirror:README.md 2>/dev/null; then
+              printf '100644 %s 0\tREADME.md\n' "$(git rev-parse refs/sync/mirror:README.md)"
+            fi
+          } | git update-index --index-info
+          tree=$(git write-tree)
+          commit=$(printf 'Merge upstream %s\n\nUpstream-commit: %s\n' "$BRANCH" "$tip" | git commit-tree "$tree" -p refs/sync/mirror -p "refs/heads/$BRANCH")
+          git push -q "$github" "$commit:refs/heads/mirror"
+          echo "Mirror updated to upstream $tip"
