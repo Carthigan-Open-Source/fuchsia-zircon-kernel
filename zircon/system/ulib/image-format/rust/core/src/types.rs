@@ -34,6 +34,7 @@ pub mod pixel_format {
     pub const A2B10G10R10: u32 = 116;
     pub const P010: u32 = 117;
     pub const R8G8B8: u32 = 118;
+    pub const R16: u32 = 121;
     pub const DO_NOT_CARE: u32 = 0xFFFFFFFE;
 }
 

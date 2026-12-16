@@ -56,7 +56,7 @@ fn pixel_format_properties(value: u32) -> Option<Properties> {
         YUY2 => properties(16, 2, 2, 2, 2),
         R5G6B5 => properties(16, 2, 1, 1, 2),
         R3G3B2 | R2G2B2X2 | L8 | R8 => properties(8, 1, 1, 1, 1),
-        R8G8 => properties(16, 2, 1, 1, 2),
+        R8G8 | R16 => properties(16, 2, 1, 1, 2),
         A2B10G10R10 | A2R10G10B10 => properties(32, 4, 1, 1, 4),
         _ => return None,
     })
@@ -157,6 +157,8 @@ fn pixel_format_sampling_info(value: u32) -> Option<SamplingInfo> {
         P010 => sampling(&[10], &[Yuv]),
         // Expands to RGB or YUV.
         L8 | R8 => sampling(&[8], &[Rgb, Yuv]),
+        // PASSTHROUGH bypasses this check; none of the YUV color spaces support 16-bit samples.
+        R16 => sampling(&[16], &[Rgb]),
         _ => return None,
     })
 }
@@ -271,6 +273,17 @@ mod tests {
         assert_eq!(bits_per_pixel(&goldfish_invalid), Err(Error::UnsupportedPixelFormat));
         assert!(is_supported(&pfm(pixel_format::R8G8, GOOGLE_GOLDFISH_OPTIMAL)));
         assert_eq!(bits_per_pixel(&pfm(pixel_format::P010, LINEAR)), Ok(24));
+        let linear_r16 = pfm(pixel_format::R16, LINEAR);
+        assert!(is_supported(&linear_r16));
+        assert!(is_non_tiled_single_plane(&linear_r16));
+        assert_eq!(bits_per_pixel(&linear_r16), Ok(16));
+        assert_eq!(stride_bytes_per_width_pixel(&linear_r16), Ok(2));
+        assert_eq!(surface_width_min_divisor(&linear_r16), Ok(1));
+        assert_eq!(surface_height_min_divisor(&linear_r16), Ok(1));
+        assert_eq!(sample_alignment(&linear_r16), Ok(2));
+        assert!(is_supported_color_space_for_pixel_format(color_space::PASSTHROUGH, &linear_r16));
+        assert!(is_supported_color_space_for_pixel_format(color_space::SRGB, &linear_r16));
+        assert!(!is_supported_color_space_for_pixel_format(color_space::REC709, &linear_r16));
     }
 
     #[test]

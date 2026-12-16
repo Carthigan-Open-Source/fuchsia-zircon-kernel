@@ -50,6 +50,7 @@ pub(super) fn is_linear_capable(pixel_format: u32) -> bool {
             | pixel_format::L8
             | pixel_format::R8
             | pixel_format::R8G8
+            | pixel_format::R16
             | pixel_format::A2B10G10R10
             | pixel_format::A2R10G10B10
     )
@@ -76,6 +77,7 @@ pub(super) fn linear_size(
         | pixel_format::L8
         | pixel_format::R8
         | pixel_format::R8G8
+        | pixel_format::R16
         | pixel_format::A2B10G10R10
         | pixel_format::A2R10G10B10
         | pixel_format::YUY2 => surface_height.checked_mul(bytes_per_row.into()),
@@ -126,6 +128,7 @@ pub(super) fn linear_is_single_plane(pixel_format: u32) -> bool {
             | pixel_format::L8
             | pixel_format::R8
             | pixel_format::R8G8
+            | pixel_format::R16
             | pixel_format::A2R10G10B10
             | pixel_format::A2B10G10R10
             | pixel_format::YUY2

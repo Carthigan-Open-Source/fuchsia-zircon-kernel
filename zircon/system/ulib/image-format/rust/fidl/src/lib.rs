@@ -299,6 +299,7 @@ const _: () = {
     assert!(pf::A2B10G10R10 == PixelFormat::A2B10G10R10.into_primitive());
     assert!(pf::P010 == PixelFormat::P010.into_primitive());
     assert!(pf::R8G8B8 == PixelFormat::R8G8B8.into_primitive());
+    assert!(pf::R16 == PixelFormat::R16.into_primitive());
     assert!(pf::DO_NOT_CARE == PixelFormat::DoNotCare.into_primitive());
 
     assert!(cs::INVALID == ColorSpace::Invalid.into_primitive());
@@ -427,6 +428,16 @@ mod tests {
         assert!(is_supported_color_space_for_pixel_format(ColorSpace::Passthrough, &nv12));
         let p010 = pfm(PixelFormat::P010, PixelFormatModifier::Linear);
         assert!(is_supported_color_space_for_pixel_format(ColorSpace::Rec2100, &p010));
+        let r16 = pfm(PixelFormat::R16, PixelFormatModifier::Linear);
+        assert!(is_supported(&r16));
+        assert!(is_non_tiled_single_plane(&r16));
+        assert_eq!(bits_per_pixel(&r16), Ok(16));
+        assert_eq!(stride_bytes_per_width_pixel(&r16), Ok(2));
+        assert_eq!(sample_alignment(&r16), Ok(2));
+        assert!(is_supported_color_space_for_pixel_format(ColorSpace::Passthrough, &r16));
+        assert!(is_supported_color_space_for_pixel_format(ColorSpace::Srgb, &r16));
+        assert!(!is_supported_color_space_for_pixel_format(ColorSpace::Rec709, &r16));
+        assert!(!is_supported_color_space_for_pixel_format(ColorSpace::Rec2100, &r16));
     }
 
     #[test]

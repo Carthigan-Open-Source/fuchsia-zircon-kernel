@@ -2,7 +2,8 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-// Generated from the C++ image-format implementation; see image-format-coverage-test.cc.
+// Coverage goldens (originally captured from the legacy C++ implementation to pin the
+// <lib/image-format/image_format.h> contract); see image-format-coverage-test.cc.
 
 // clang-format off
     "INVALID LINEAR: supported=0 protected=1 non_tiled_single_plane=0",
@@ -687,6 +688,37 @@
     "R8G8B8 MOD_DO_NOT_CARE: supported=0 protected=1 non_tiled_single_plane=0",
     "R8G8B8 MOD_INVALID: supported=0 protected=1 non_tiled_single_plane=0",
     "R8G8B8 UNKNOWN_VENDOR: supported=0 protected=1 non_tiled_single_plane=0",
+    "R16 LINEAR: supported=1 protected=1 non_tiled_single_plane=1 bpp=16 stride=2 width_div=1 height_div=1 align=2 row_div=1",
+    "R16 INTEL_X: supported=0 protected=1 non_tiled_single_plane=0",
+    "R16 INTEL_Y: supported=0 protected=1 non_tiled_single_plane=0",
+    "R16 INTEL_YF: supported=0 protected=1 non_tiled_single_plane=0",
+    "R16 INTEL_Y_CCS: supported=0 protected=1 non_tiled_single_plane=0",
+    "R16 INTEL_YF_CCS: supported=0 protected=1 non_tiled_single_plane=0",
+    "R16 INTEL_X_CCS: supported=0 protected=1 non_tiled_single_plane=0",
+    "R16 INTEL_UNKNOWN_TILING: supported=0 protected=1 non_tiled_single_plane=0",
+    "R16 AFBC_16X16: supported=0 protected=1 non_tiled_single_plane=0",
+    "R16 AFBC_32X8: supported=0 protected=1 non_tiled_single_plane=0",
+    "R16 ARM_LINEAR_TE: supported=1 protected=0 non_tiled_single_plane=0 bpp=16 stride=2 width_div=1 height_div=1 align=2 row_div=1",
+    "R16 AFBC_16X16_TE: supported=0 protected=0 non_tiled_single_plane=0",
+    "R16 AFBC_32X8_TE: supported=0 protected=0 non_tiled_single_plane=0",
+    "R16 AFBC_16X16_YUV_TH: supported=0 protected=1 non_tiled_single_plane=0",
+    "R16 AFBC_16X16_SB_SP_YUV: supported=0 protected=1 non_tiled_single_plane=0",
+    "R16 AFBC_16X16_SB_SP_YUV_TE: supported=0 protected=0 non_tiled_single_plane=0",
+    "R16 AFBC_16X16_SB_SP_YUV_TH: supported=0 protected=1 non_tiled_single_plane=0",
+    "R16 AFBC_16X16_SB_SP_YUV_TE_TH: supported=0 protected=0 non_tiled_single_plane=0",
+    "R16 AFBC_32X8_TH: supported=0 protected=1 non_tiled_single_plane=0",
+    "R16 AFBC_32X8_TE_TH: supported=0 protected=0 non_tiled_single_plane=0",
+    "R16 AFBC_16X16_BCH: supported=0 protected=1 non_tiled_single_plane=0",
+    "R16 ARM_LINEAR_TE_YUV: supported=0 protected=0 non_tiled_single_plane=0",
+    "R16 ARM_LINEAR: supported=0 protected=1 non_tiled_single_plane=0",
+    "R16 AFBC_UNKNOWN_BLOCK: supported=0 protected=1 non_tiled_single_plane=0",
+    "R16 GOLDFISH: supported=1 protected=1 non_tiled_single_plane=0 bpp=16 stride=2 width_div=1 height_div=1 align=2 row_div=1",
+    "R16 PVR_FBCDC_8X8_V14: supported=0 protected=1 non_tiled_single_plane=0",
+    "R16 PVR_FBCDC_16X4_V14: supported=0 protected=1 non_tiled_single_plane=0",
+    "R16 PVR_UNKNOWN: supported=0 protected=1 non_tiled_single_plane=0",
+    "R16 MOD_DO_NOT_CARE: supported=0 protected=1 non_tiled_single_plane=0",
+    "R16 MOD_INVALID: supported=0 protected=1 non_tiled_single_plane=0",
+    "R16 UNKNOWN_VENDOR: supported=0 protected=1 non_tiled_single_plane=0",
     "DO_NOT_CARE LINEAR: supported=0 protected=1 non_tiled_single_plane=0",
     "DO_NOT_CARE INTEL_X: supported=0 protected=1 non_tiled_single_plane=0",
     "DO_NOT_CARE INTEL_Y: supported=0 protected=1 non_tiled_single_plane=0",

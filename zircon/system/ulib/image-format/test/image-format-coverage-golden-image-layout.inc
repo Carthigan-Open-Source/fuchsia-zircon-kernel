@@ -2,7 +2,8 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-// Generated from the C++ image-format implementation; see image-format-coverage-test.cc.
+// Coverage goldens (originally captured from the legacy C++ implementation to pin the
+// <lib/image-format/image_format.h> contract); see image-format-coverage-test.cc.
 
 // clang-format off
     "R8G8B8A8 LINEAR: 1920x1080 size=8294400 offsets=[0,-,-,-,-] row_bytes=[7680,-,-,-,-] all=2e8a3d4008bc81bf",
@@ -150,4 +151,7 @@
     "R8G8B8 LINEAR: 1920x1080 size=8294400 offsets=[0,-,-,-,-] row_bytes=[7680,-,-,-,-] all=2e8a3d4008bc81bf",
     "R8G8B8 ARM_LINEAR_TE: 1920x1080 size=8359744 offsets=[0,-,-,8294400,-] row_bytes=[7680,-,-,960,-] all=a21351dcd8e75142",
     "R8G8B8 GOLDFISH: 1920x1080 size=8294400 offsets=[0,-,-,-,-] row_bytes=[7680,-,-,-,-] all=2e8a3d4008bc81bf",
+    "R16 LINEAR: 1920x1080 size=8294400 offsets=[0,-,-,-,-] row_bytes=[7680,-,-,-,-] all=2e8a3d4008bc81bf",
+    "R16 ARM_LINEAR_TE: 1920x1080 size=8359744 offsets=[0,-,-,8294400,-] row_bytes=[7680,-,-,960,-] all=a21351dcd8e75142",
+    "R16 GOLDFISH: 1920x1080 size=8294400 offsets=[0,-,-,-,-] row_bytes=[7680,-,-,-,-] all=2e8a3d4008bc81bf",
 // clang-format on

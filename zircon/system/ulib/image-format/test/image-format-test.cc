@@ -73,19 +73,17 @@ TEST(ImageFormat, LinearComparison_V1_wire) {
   sysmem_v1::wire::PixelFormat linear = {
       .type = sysmem_v1::wire::PixelFormatType::kBgra32,
       .has_format_modifier = true,
-      .format_modifier =
-          {
-              .value = sysmem_v1::wire::kFormatModifierLinear,
-          },
+      .format_modifier = {
+          .value = sysmem_v1::wire::kFormatModifierLinear,
+      },
   };
 
   sysmem_v1::wire::PixelFormat x_tiled = {
       .type = sysmem_v1::wire::PixelFormatType::kBgra32,
       .has_format_modifier = true,
-      .format_modifier =
-          {
-              .value = sysmem_v1::wire::kFormatModifierIntelI915XTiled,
-          },
+      .format_modifier = {
+          .value = sysmem_v1::wire::kFormatModifierIntelI915XTiled,
+      },
   };
 
   EXPECT_TRUE(ImageFormatIsPixelFormatEqual(plain, plain));
@@ -186,10 +184,9 @@ TEST(ImageFormat, LinearRowBytes_V1_wire) {
   sysmem_v1::wire::PixelFormat linear = {
       .type = sysmem_v1::wire::PixelFormatType::kBgra32,
       .has_format_modifier = true,
-      .format_modifier =
-          {
-              .value = sysmem_v1::wire::kFormatModifierLinear,
-          },
+      .format_modifier = {
+          .value = sysmem_v1::wire::kFormatModifierLinear,
+      },
   };
   sysmem_v1::wire::ImageFormatConstraints constraints = {
       .pixel_format = linear,
@@ -212,10 +209,9 @@ TEST(ImageFormat, LinearRowBytesChecked_V1_wire) {
   sysmem_v1::wire::PixelFormat linear = {
       .type = sysmem_v1::wire::PixelFormatType::kBgra32,
       .has_format_modifier = true,
-      .format_modifier =
-          {
-              .value = sysmem_v1::wire::kFormatModifierLinear,
-          },
+      .format_modifier = {
+          .value = sysmem_v1::wire::kFormatModifierLinear,
+      },
   };
   sysmem_v1::wire::ImageFormatConstraints constraints = {
       .pixel_format = linear,
@@ -252,10 +248,9 @@ TEST(ImageFormat, PassThroughColorSpace_V1_wire) {
   fuchsia_sysmem::wire::PixelFormat linear_bgra = {
       .type = fuchsia_sysmem::wire::PixelFormatType::kBgra32,
       .has_format_modifier = true,
-      .format_modifier =
-          {
-              .value = fuchsia_sysmem::kFormatModifierLinear,
-          },
+      .format_modifier = {
+          .value = fuchsia_sysmem::kFormatModifierLinear,
+      },
   };
 
   sysmem_v1::wire::ColorSpace color_space{sysmem_v1::wire::ColorSpaceType::kPassThrough};
@@ -264,10 +259,9 @@ TEST(ImageFormat, PassThroughColorSpace_V1_wire) {
   fuchsia_sysmem::wire::PixelFormat linear_nv12 = {
       .type = fuchsia_sysmem::wire::PixelFormatType::kNv12,
       .has_format_modifier = true,
-      .format_modifier =
-          {
-              .value = fuchsia_sysmem::kFormatModifierLinear,
-          },
+      .format_modifier = {
+          .value = fuchsia_sysmem::kFormatModifierLinear,
+      },
   };
 
   EXPECT_TRUE(ImageFormatIsSupportedColorSpaceForPixelFormat(color_space, linear_nv12));
@@ -591,10 +585,9 @@ TEST(ImageFormat, PlaneByteOffset_V1_wire) {
   sysmem_v1::wire::PixelFormat linear = {
       .type = sysmem_v1::wire::PixelFormatType::kBgra32,
       .has_format_modifier = true,
-      .format_modifier =
-          {
-              .value = sysmem_v1::wire::kFormatModifierLinear,
-          },
+      .format_modifier = {
+          .value = sysmem_v1::wire::kFormatModifierLinear,
+      },
   };
   sysmem_v1::wire::ImageFormatConstraints constraints = {
       .pixel_format = linear,
@@ -647,10 +640,9 @@ TEST(ImageFormat, PlaneByteOffsetChecked_V1_wire) {
   sysmem_v1::wire::PixelFormat linear = {
       .type = sysmem_v1::wire::PixelFormatType::kBgra32,
       .has_format_modifier = true,
-      .format_modifier =
-          {
-              .value = sysmem_v1::wire::kFormatModifierLinear,
-          },
+      .format_modifier = {
+          .value = sysmem_v1::wire::kFormatModifierLinear,
+      },
   };
   sysmem_v1::wire::ImageFormatConstraints constraints = {
       .pixel_format = linear,
@@ -929,10 +921,9 @@ TEST(ImageFormat, TransactionEliminationFormats_V1_wire) {
   sysmem_v1::wire::PixelFormat format = {
       .type = sysmem_v1::wire::PixelFormatType::kBgra32,
       .has_format_modifier = true,
-      .format_modifier =
-          {
-              .value = sysmem_v1::wire::kFormatModifierLinear,
-          },
+      .format_modifier = {
+          .value = sysmem_v1::wire::kFormatModifierLinear,
+      },
   };
   EXPECT_TRUE(ImageFormatCompatibleWithProtectedMemory(format));
 
@@ -978,10 +969,9 @@ TEST(ImageFormat, TransactionEliminationFormatsChecked_V1_wire) {
   sysmem_v1::wire::PixelFormat format = {
       .type = sysmem_v1::wire::PixelFormatType::kBgra32,
       .has_format_modifier = true,
-      .format_modifier =
-          {
-              .value = sysmem_v1::wire::kFormatModifierLinear,
-          },
+      .format_modifier = {
+          .value = sysmem_v1::wire::kFormatModifierLinear,
+      },
   };
   EXPECT_TRUE(ImageFormatCompatibleWithProtectedMemory(format));
 
@@ -1201,10 +1191,9 @@ TEST(ImageFormat, BasicSizes_V1_wire) {
   constexpr uint32_t kStride = 256;
 
   sysmem_v1::wire::ImageFormat2 image_format_bgra32 = {
-      .pixel_format =
-          {
-              .type = sysmem_v1::wire::PixelFormatType::kBgra32,
-          },
+      .pixel_format = {
+          .type = sysmem_v1::wire::PixelFormatType::kBgra32,
+      },
       .coded_width = kWidth,
       .coded_height = kHeight,
       .bytes_per_row = kStride,
@@ -1215,10 +1204,9 @@ TEST(ImageFormat, BasicSizes_V1_wire) {
   EXPECT_EQ(4, ImageFormatSampleAlignment(image_format_bgra32.pixel_format));
 
   sysmem_v1::wire::ImageFormat2 image_format_nv12 = {
-      .pixel_format =
-          {
-              .type = sysmem_v1::wire::PixelFormatType::kNv12,
-          },
+      .pixel_format = {
+          .type = sysmem_v1::wire::PixelFormatType::kNv12,
+      },
       .coded_width = kWidth,
       .coded_height = kHeight,
       .bytes_per_row = kStride,
@@ -1236,10 +1224,9 @@ TEST(ImageFormat, BasicSizesChecked_V1_wire) {
   constexpr uint32_t kStride = 256;
 
   sysmem_v1::wire::ImageFormat2 image_format_bgra32 = {
-      .pixel_format =
-          {
-              .type = sysmem_v1::wire::PixelFormatType::kBgra32,
-          },
+      .pixel_format = {
+          .type = sysmem_v1::wire::PixelFormatType::kBgra32,
+      },
       .coded_width = kWidth,
       .coded_height = kHeight,
       .bytes_per_row = kStride,
@@ -1252,10 +1239,9 @@ TEST(ImageFormat, BasicSizesChecked_V1_wire) {
   EXPECT_EQ(4, ImageFormatSampleAlignment(image_format_bgra32.pixel_format));
 
   sysmem_v1::wire::ImageFormat2 image_format_nv12 = {
-      .pixel_format =
-          {
-              .type = sysmem_v1::wire::PixelFormatType::kNv12,
-          },
+      .pixel_format = {
+          .type = sysmem_v1::wire::PixelFormatType::kNv12,
+      },
       .coded_width = kWidth,
       .coded_height = kHeight,
       .bytes_per_row = kStride,
@@ -1415,10 +1401,9 @@ TEST(ImageFormat, AfbcFlagFormats_V1_wire) {
   sysmem_v1::wire::PixelFormat format = {
       .type = sysmem_v1::wire::PixelFormatType::kBgra32,
       .has_format_modifier = true,
-      .format_modifier =
-          {
-              .value = sysmem_v1::wire::kFormatModifierArmAfbc16X16SplitBlockSparseYuvTe,
-          },
+      .format_modifier = {
+          .value = sysmem_v1::wire::kFormatModifierArmAfbc16X16SplitBlockSparseYuvTe,
+      },
   };
 
   EXPECT_FALSE(ImageFormatCompatibleWithProtectedMemory(format));
@@ -1439,10 +1424,9 @@ TEST(ImageFormat, AfbcFlagFormats_V1_wire) {
   sysmem_v1::wire::PixelFormat tiled_format = {
       .type = sysmem_v1::wire::PixelFormatType::kBgra32,
       .has_format_modifier = true,
-      .format_modifier =
-          {
-              .value = sysmem_v1::wire::kFormatModifierArmAfbc16X16SplitBlockSparseYuvTiledHeader,
-          },
+      .format_modifier = {
+          .value = sysmem_v1::wire::kFormatModifierArmAfbc16X16SplitBlockSparseYuvTiledHeader,
+      },
   };
 
   constraints.pixel_format = tiled_format;
@@ -1461,10 +1445,9 @@ TEST(ImageFormat, AfbcFlagFormatsChecked_V1_wire) {
   sysmem_v1::wire::PixelFormat format = {
       .type = sysmem_v1::wire::PixelFormatType::kBgra32,
       .has_format_modifier = true,
-      .format_modifier =
-          {
-              .value = sysmem_v1::wire::kFormatModifierArmAfbc16X16SplitBlockSparseYuvTe,
-          },
+      .format_modifier = {
+          .value = sysmem_v1::wire::kFormatModifierArmAfbc16X16SplitBlockSparseYuvTe,
+      },
   };
 
   EXPECT_FALSE(ImageFormatCompatibleWithProtectedMemory(format));
@@ -1485,10 +1468,9 @@ TEST(ImageFormat, AfbcFlagFormatsChecked_V1_wire) {
   sysmem_v1::wire::PixelFormat tiled_format = {
       .type = sysmem_v1::wire::PixelFormatType::kBgra32,
       .has_format_modifier = true,
-      .format_modifier =
-          {
-              .value = sysmem_v1::wire::kFormatModifierArmAfbc16X16SplitBlockSparseYuvTiledHeader,
-          },
+      .format_modifier = {
+          .value = sysmem_v1::wire::kFormatModifierArmAfbc16X16SplitBlockSparseYuvTiledHeader,
+      },
   };
 
   constraints.pixel_format = tiled_format;
@@ -1509,10 +1491,9 @@ TEST(ImageFormat, R8G8Formats_V1_wire) {
   sysmem_v1::wire::PixelFormat format = {
       .type = sysmem_v1::wire::PixelFormatType::kR8G8,
       .has_format_modifier = true,
-      .format_modifier =
-          {
-              .value = sysmem_v1::wire::kFormatModifierLinear,
-          },
+      .format_modifier = {
+          .value = sysmem_v1::wire::kFormatModifierLinear,
+      },
   };
 
   sysmem_v1::wire::ImageFormatConstraints constraints = {
@@ -1691,10 +1672,9 @@ TEST(ImageFormat, R8G8FormatsChecked_V1_wire) {
   sysmem_v1::wire::PixelFormat format = {
       .type = sysmem_v1::wire::PixelFormatType::kR8G8,
       .has_format_modifier = true,
-      .format_modifier =
-          {
-              .value = sysmem_v1::wire::kFormatModifierLinear,
-          },
+      .format_modifier = {
+          .value = sysmem_v1::wire::kFormatModifierLinear,
+      },
   };
 
   sysmem_v1::wire::ImageFormatConstraints constraints = {
@@ -1741,10 +1721,9 @@ TEST(ImageFormat, A2R10G10B10_Formats_V1_wire) {
     sysmem_v1::wire::PixelFormat format = {
         .type = pixel_format_type,
         .has_format_modifier = true,
-        .format_modifier =
-            {
-                .value = sysmem_v1::wire::kFormatModifierLinear,
-            },
+        .format_modifier = {
+            .value = sysmem_v1::wire::kFormatModifierLinear,
+        },
     };
 
     sysmem_v1::wire::ImageFormatConstraints constraints = {
@@ -1881,10 +1860,9 @@ TEST(ImageFormat, A2R10G10B10_FormatsChecked_V1_wire) {
     sysmem_v1::wire::PixelFormat format = {
         .type = pixel_format_type,
         .has_format_modifier = true,
-        .format_modifier =
-            {
-                .value = sysmem_v1::wire::kFormatModifierLinear,
-            },
+        .format_modifier = {
+            .value = sysmem_v1::wire::kFormatModifierLinear,
+        },
     };
 
     sysmem_v1::wire::ImageFormatConstraints constraints = {
@@ -2028,12 +2006,11 @@ TEST(ImageFormat, GoldfishOptimal_V1_wire) {
   constexpr uint32_t kStride = kWidth * 6;
 
   sysmem_v1::wire::ImageFormatConstraints linear_constraints = {
-      .pixel_format =
-          {
-              .type = sysmem_v1::wire::PixelFormatType::kBgra32,
-              .has_format_modifier = true,
-              .format_modifier = {.value = sysmem_v1::wire::kFormatModifierLinear},
-          },
+      .pixel_format = {
+          .type = sysmem_v1::wire::PixelFormatType::kBgra32,
+          .has_format_modifier = true,
+          .format_modifier = {.value = sysmem_v1::wire::kFormatModifierLinear},
+      },
       .min_bytes_per_row = kStride,
   };
   auto linear_result = ImageConstraintsToFormat(linear_constraints, kWidth, kHeight);
@@ -2041,12 +2018,11 @@ TEST(ImageFormat, GoldfishOptimal_V1_wire) {
   auto linear_image_format_bgra32 = linear_result.take_value();
 
   sysmem_v1::wire::ImageFormatConstraints goldfish_constraints = {
-      .pixel_format =
-          {
-              .type = sysmem_v1::wire::PixelFormatType::kBgra32,
-              .has_format_modifier = true,
-              .format_modifier = {.value = sysmem_v1::wire::kFormatModifierGoogleGoldfishOptimal},
-          },
+      .pixel_format = {
+          .type = sysmem_v1::wire::PixelFormatType::kBgra32,
+          .has_format_modifier = true,
+          .format_modifier = {.value = sysmem_v1::wire::kFormatModifierGoogleGoldfishOptimal},
+      },
       .min_bytes_per_row = kStride,
   };
   auto goldfish_result = ImageConstraintsToFormat(goldfish_constraints, kWidth, kHeight);
@@ -2154,12 +2130,11 @@ TEST(ImageFormat, GoldfishOptimalChecked_V1_wire) {
   constexpr uint32_t kStride = kWidth * 6;
 
   sysmem_v1::wire::ImageFormatConstraints linear_constraints = {
-      .pixel_format =
-          {
-              .type = sysmem_v1::wire::PixelFormatType::kBgra32,
-              .has_format_modifier = true,
-              .format_modifier = {.value = sysmem_v1::wire::kFormatModifierLinear},
-          },
+      .pixel_format = {
+          .type = sysmem_v1::wire::PixelFormatType::kBgra32,
+          .has_format_modifier = true,
+          .format_modifier = {.value = sysmem_v1::wire::kFormatModifierLinear},
+      },
       .min_bytes_per_row = kStride,
   };
   auto linear_result = ImageConstraintsToFormat(linear_constraints, kWidth, kHeight);
@@ -2167,12 +2142,11 @@ TEST(ImageFormat, GoldfishOptimalChecked_V1_wire) {
   auto linear_image_format_bgra32 = linear_result.take_value();
 
   sysmem_v1::wire::ImageFormatConstraints goldfish_constraints = {
-      .pixel_format =
-          {
-              .type = sysmem_v1::wire::PixelFormatType::kBgra32,
-              .has_format_modifier = true,
-              .format_modifier = {.value = sysmem_v1::wire::kFormatModifierGoogleGoldfishOptimal},
-          },
+      .pixel_format = {
+          .type = sysmem_v1::wire::PixelFormatType::kBgra32,
+          .has_format_modifier = true,
+          .format_modifier = {.value = sysmem_v1::wire::kFormatModifierGoogleGoldfishOptimal},
+      },
       .min_bytes_per_row = kStride,
   };
   auto goldfish_result = ImageConstraintsToFormat(goldfish_constraints, kWidth, kHeight);
@@ -2514,10 +2488,9 @@ TEST(ImageFormat, PvricFormats_V1_wire) {
   sysmem_v1::wire::PixelFormat format = {
       .type = sysmem_v1::wire::PixelFormatType::kBgra32,
       .has_format_modifier = true,
-      .format_modifier =
-          {
-              .value = fidl::ToUnderlying(fuchsia_images2::PixelFormatModifier::kPvrFbcdc16X4V14),
-          },
+      .format_modifier = {
+          .value = fidl::ToUnderlying(fuchsia_images2::PixelFormatModifier::kPvrFbcdc16X4V14),
+      },
   };
   EXPECT_TRUE(ImageFormatIsSupported(format));
   EXPECT_TRUE(ImageFormatCompatibleWithProtectedMemory(format));
@@ -2621,6 +2594,7 @@ TEST(ImageFormat, GoldfishOptimalSupportsOnlyLinearPixelFormats) {
       {fuchsia_images2::PixelFormat::kA2B10G10R10, "A2B10G10R10", true},
       {fuchsia_images2::PixelFormat::kP010, "P010", true},
       {fuchsia_images2::PixelFormat::kR8G8B8, "R8G8B8", true},
+      {fuchsia_images2::PixelFormat::kR16, "R16", true},
       {fuchsia_images2::PixelFormat::kDoNotCare, "DO_NOT_CARE", false},
       {kUnknownPixelFormat, "UNKNOWN_12345", false},
   };
@@ -2686,6 +2660,26 @@ TEST(ImageFormat, TenBitRgbColorSpaces) {
   }
 }
 
+TEST(ImageFormat, R16PropertiesAndColorSpaces) {
+  PixelFormatAndModifier r16(fuchsia_images2::PixelFormat::kR16,
+                             fuchsia_images2::PixelFormatModifier::kLinear);
+  EXPECT_TRUE(ImageFormatIsSupported(r16));
+  EXPECT_TRUE(ImageFormatIsNonTiledSinglePlane(r16));
+  EXPECT_EQ(16u, ImageFormatBitsPerPixel(r16));
+  EXPECT_EQ(2u, ImageFormatStrideBytesPerWidthPixel(r16));
+  EXPECT_EQ(1u, ImageFormatSurfaceWidthMinDivisor(r16));
+  EXPECT_EQ(1u, ImageFormatSurfaceHeightMinDivisor(r16));
+  EXPECT_EQ(2u, ImageFormatSampleAlignment(r16));
+  EXPECT_TRUE(ImageFormatIsSupportedColorSpaceForPixelFormat(
+      fuchsia_images2::ColorSpace::kPassthrough, r16));
+  EXPECT_TRUE(
+      ImageFormatIsSupportedColorSpaceForPixelFormat(fuchsia_images2::ColorSpace::kSrgb, r16));
+  EXPECT_FALSE(
+      ImageFormatIsSupportedColorSpaceForPixelFormat(fuchsia_images2::ColorSpace::kRec709, r16));
+  EXPECT_FALSE(
+      ImageFormatIsSupportedColorSpaceForPixelFormat(fuchsia_images2::ColorSpace::kRec2100, r16));
+}
+
 TEST(ImageFormat, LinearMinimumRowBytesChecksAlignedWidth) {
   sysmem_v2::ImageFormatConstraints constraints;
   constraints.pixel_format() = fuchsia_images2::PixelFormat::kB8G8R8A8;
@@ -2736,12 +2730,11 @@ TEST(ImageFormat, ImageConstraintsToFormatZeroWidthFails) {
 
 TEST(ImageFormat, V1ConversionFailure) {
   sysmem_v1::wire::ImageFormatConstraints constraints = {
-      .pixel_format =
-          {
-              .type = sysmem_v1::wire::PixelFormatType::kBgra32,
-              .has_format_modifier = true,
-              .format_modifier = {.value = sysmem_v1::wire::kFormatModifierLinear},
-          },
+      .pixel_format = {
+          .type = sysmem_v1::wire::PixelFormatType::kBgra32,
+          .has_format_modifier = true,
+          .format_modifier = {.value = sysmem_v1::wire::kFormatModifierLinear},
+      },
       .layers = 2,
   };
   uint32_t row_bytes;
@@ -3085,12 +3078,11 @@ TEST(ImageFormat, UndersizedBytesPerRowIsInvalid) {
   // V1 ImageFormat2: both 0 and non-zero undersized bytes_per_row return invalid/false on fallible
   // overloads (while non-Checked ImageFormatImageSize still panics).
   sysmem_v1::wire::ImageFormat2 v1_afbc = {
-      .pixel_format =
-          {
-              .type = sysmem_v1::wire::PixelFormatType::kBgra32,
-              .has_format_modifier = true,
-              .format_modifier = {.value = sysmem_v1::wire::kFormatModifierArmAfbc16X16},
-          },
+      .pixel_format = {
+          .type = sysmem_v1::wire::PixelFormatType::kBgra32,
+          .has_format_modifier = true,
+          .format_modifier = {.value = sysmem_v1::wire::kFormatModifierArmAfbc16X16},
+      },
       .coded_width = 1920u,
       .coded_height = 1080u,
       .bytes_per_row = 0u,

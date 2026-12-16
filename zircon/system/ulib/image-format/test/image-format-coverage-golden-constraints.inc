@@ -2,7 +2,8 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-// Generated from the C++ image-format implementation; see image-format-coverage-test.cc.
+// Coverage goldens (originally captured from the legacy C++ implementation to pin the
+// <lib/image-format/image_format.h> contract); see image-format-coverage-test.cc.
 
 // clang-format off
     "R8G8B8A8 LINEAR: min_row_bytes(1920)=7680 to_format(1920x1080).bytes_per_row=7680 all=d5991d1656e9acc4",
@@ -150,4 +151,7 @@
     "R8G8B8 LINEAR: min_row_bytes(1920)=5760 to_format(1920x1080).bytes_per_row=5760 all=f41be1a12eeb3fa0",
     "R8G8B8 ARM_LINEAR_TE: min_row_bytes(1920)=5760 to_format(1920x1080).bytes_per_row=5760 all=3957ebefb532f2a8",
     "R8G8B8 GOLDFISH: min_row_bytes(1920)=5760 to_format(1920x1080).bytes_per_row=5760 all=6b7a5fb0518405c8",
+    "R16 LINEAR: min_row_bytes(1920)=3840 to_format(1920x1080).bytes_per_row=3840 all=679effd6e0e7b149",
+    "R16 ARM_LINEAR_TE: min_row_bytes(1920)=3840 to_format(1920x1080).bytes_per_row=3840 all=5697807698b23921",
+    "R16 GOLDFISH: min_row_bytes(1920)=3840 to_format(1920x1080).bytes_per_row=3840 all=b43ea4767363db49",
 // clang-format on

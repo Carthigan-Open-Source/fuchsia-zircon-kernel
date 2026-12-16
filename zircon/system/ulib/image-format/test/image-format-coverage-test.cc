@@ -75,6 +75,7 @@ const NamedPixelFormat kAllPixelFormats[] = {
     {PixelFormat::kA2B10G10R10, "A2B10G10R10"},
     {PixelFormat::kP010, "P010"},
     {PixelFormat::kR8G8B8, "R8G8B8"},
+    {PixelFormat::kR16, "R16"},
     {PixelFormat::kDoNotCare, "DO_NOT_CARE"},
     {kUnknownPixelFormat, "UNKNOWN_PF_200"},
 };
