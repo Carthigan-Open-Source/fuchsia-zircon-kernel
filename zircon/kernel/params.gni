@@ -135,6 +135,7 @@ kernel_test_environments = [
   aemu_env,
   astro_env,
   crosvm_env,
+  iris_env,
   nuc11_env,
   qemu_1cpu_env,
   qemu_env,
