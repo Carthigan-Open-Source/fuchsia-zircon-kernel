@@ -1,0 +1,27 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_cc_library(
+    name = "rseq",
+    testonly = True,
+    srcs = ["rseq.cc"] + select({
+        "@platforms//cpu:arm64": ["rseq-arm64.S"],
+        "@platforms//cpu:riscv64": ["rseq-riscv64.S"],
+        "@platforms//cpu:x86_64": ["rseq-x64.S"],
+        "//conditions:default": [],
+    }),
+    implementation_deps = [
+        "//sdk/lib/fit",
+        "//zircon/kernel/lib/arch",
+        "//zircon/system/ulib/zx",
+        "//zircon/system/ulib/zxtest",
+        "//zircon/system/utest/core:needs-next",
+    ],
+    visibility = ["//zircon/system/utest/core:__pkg__"],
+    alwayslink = True,
+)
