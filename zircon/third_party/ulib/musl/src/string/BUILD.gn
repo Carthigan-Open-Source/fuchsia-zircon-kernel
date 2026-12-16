@@ -21,53 +21,45 @@ group("string") {
   }
 }
 
-# These are the functions the compiler produces implicit calls to.
-source_set("compiler") {
-  visibility = [ ":*" ]
+if (!use_llvm_libc_string_functions) {
+  assert(current_cpu == "arm64")
 
-  deps = [ "//zircon/third_party/ulib/musl:musl_internal" ]
-  if (current_cpu == "arm64") {
+  # These are the functions the compiler produces implicit calls to.
+  source_set("compiler") {
+    visibility = [ ":*" ]
+
+    deps = [ "//zircon/third_party/ulib/musl:musl_internal" ]
+
     # These use '#include "third_party/lib/cortex-strings/src/aarch64/..."'.
     include_dirs = [ "//zircon/" ]
     sources = [
       "aarch64/memcpy.S",
       "aarch64/memset.S",
     ]
-  } else if (current_cpu == "x64") {
-    sources = [
-      "x86_64/memcpy.S",
-      "x86_64/memset.S",
-    ]
-  } else {
-    sources = [
-      "memcpy.c",
-      "memset.c",
-    ]
+
+    if (zircon_toolchain != false) {
+      # When compiling for libc, the C functions should be exported, so don't
+      # compile with default hidden visibility.  The functions aren't annotated
+      # for export so that they can be compiled in non-libc contexts where
+      # their definitions need to have hidden visibility for hermetic linking.
+      configs -= [ "//build/config:symbol_visibility_hidden" ]
+    } else {
+      # When not compiling for libc, the C functions get the default hidden
+      # visibility like all other code.  But the assembly sources need -DHIDDEN
+      # to tell them to use hidden visibility.
+      defines = [ "HIDDEN=1" ]
+    }
   }
 
-  if (zircon_toolchain != false) {
-    # When compiling for libc, the C functions should be exported, so don't
-    # compile with default hidden visibility.  The functions aren't annotated
-    # for export so that they can be compiled in non-libc contexts where their
-    # definitions need to have hidden visibility for hermetic linking.
-    configs -= [ "//build/config:symbol_visibility_hidden" ]
-  } else {
-    # When not compiling for libc, the C functions get the default hidden
-    # visibility like all other code.  But the assembly sources need -DHIDDEN
-    # to tell them to use hidden visibility.
-    defines = [ "HIDDEN=1" ]
-  }
-}
+  source_set("stdmem") {
+    visibility = [ ":*" ]
 
-source_set("stdmem") {
-  visibility = [ ":*" ]
+    deps = [
+      ":compiler",
+      "//zircon/third_party/ulib/musl:musl_internal",
+    ]
+    sources = [ "memrchr.c" ]
 
-  deps = [
-    ":compiler",
-    "//zircon/third_party/ulib/musl:musl_internal",
-  ]
-  sources = [ "memrchr.c" ]
-  if (current_cpu == "arm64") {
     # These use '#include "third_party/lib/cortex-strings/src/aarch64/..."'.
     include_dirs = [ "//zircon/" ]
     sources += [
@@ -75,97 +67,74 @@ source_set("stdmem") {
       "aarch64/memcmp.S",
       "aarch64/memmove.S",
     ]
-  } else {
-    sources += [
-      "memchr.c",
-      "memcmp.c",
-    ]
-    if (current_cpu == "x64") {
-      sources += [ "x86_64/memmove.S" ]
+
+    if (zircon_toolchain != false) {
+      configs -= [ "//build/config:symbol_visibility_hidden" ]
     } else {
-      sources += [ "memmove.c" ]
+      defines = [ "HIDDEN=1" ]
     }
   }
 
-  if (zircon_toolchain != false) {
-    configs -= [ "//build/config:symbol_visibility_hidden" ]
-  } else {
-    defines = [ "HIDDEN=1" ]
-  }
-}
+  source_set("extmem") {
+    visibility = [ ":*" ]
 
-source_set("extmem") {
-  visibility = [ ":*" ]
-
-  deps = [ "//zircon/third_party/ulib/musl:musl_internal" ]
-  sources = [
-    "memccpy.c",
-    "memmem.c",
-  ]
-  if (current_cpu == "x64" && toolchain_variant.tags + [ "asan" ] -
-                              [ "asan" ] == toolchain_variant.tags) {
-    # Only use the assembly version if x86-64 and not sanitized.
-    sources += [ "x86_64/mempcpy.S" ]
-  } else {
+    deps = [ "//zircon/third_party/ulib/musl:musl_internal" ]
+    sources = [
+      "memccpy.c",
+      "memmem.c",
+    ]
     sources += [ "mempcpy.c" ]
+
+    if (zircon_toolchain != false) {
+      configs -= [ "//build/config:symbol_visibility_hidden" ]
+    } else {
+      defines = [ "HIDDEN=1" ]
+    }
+
+    # TODO(https://fxbug.dev/42136089): delete the below and fix compiler warnings
+    configs += [ "//build/config:Wno-conversion" ]
   }
 
-  if (zircon_toolchain != false) {
-    configs -= [ "//build/config:symbol_visibility_hidden" ]
-  } else {
-    defines = [ "HIDDEN=1" ]
-  }
+  source_set("minimal_str") {
+    visibility = [ ":*" ]
 
-  # TODO(https://fxbug.dev/42136089): delete the below and fix compiler warnings
-  configs += [ "//build/config:Wno-conversion" ]
-}
+    deps = [ "//zircon/third_party/ulib/musl:musl_internal" ]
 
-source_set("minimal_str") {
-  visibility = [ ":*" ]
-
-  deps = [ "//zircon/third_party/ulib/musl:musl_internal" ]
-  if (current_cpu == "arm64") {
     # These use '#include "third_party/lib/cortex-strings/src/aarch64/..."'.
     include_dirs = [ "//zircon/" ]
     sources = [
       "aarch64/strlen.S",
       "aarch64/strncmp.S",
     ]
-  } else {
-    sources = [
-      "strlen.c",
-      "strncmp.c",
+
+    if (zircon_toolchain != false) {
+      configs -= [ "//build/config:symbol_visibility_hidden" ]
+    } else {
+      defines = [ "HIDDEN=1" ]
+    }
+  }
+
+  source_set("stdstr") {
+    visibility = [ ":*" ]
+
+    deps = [
+      ":minimal_str",
+      "//zircon/third_party/ulib/musl:musl_internal",
     ]
-  }
+    sources = [
+      "strcat.c",
+      "strcspn.c",
+      "strdup.c",
+      "strncat.c",
+      "strncpy.c",
+      "strpbrk.c",
+      "strrchr.c",
+      "strspn.c",
+      "strstr.c",
+      "strtok.c",
+      "strtok_r.c",
+    ]
 
-  if (zircon_toolchain != false) {
-    configs -= [ "//build/config:symbol_visibility_hidden" ]
-  } else {
-    defines = [ "HIDDEN=1" ]
-  }
-}
-
-source_set("stdstr") {
-  visibility = [ ":*" ]
-
-  deps = [
-    ":minimal_str",
-    "//zircon/third_party/ulib/musl:musl_internal",
-  ]
-  sources = [
-    "strcat.c",
-    "strcspn.c",
-    "strdup.c",
-    "strncat.c",
-    "strncpy.c",
-    "strpbrk.c",
-    "strrchr.c",
-    "strspn.c",
-    "strstr.c",
-    "strtok.c",
-    "strtok_r.c",
-  ]
-  if (current_cpu == "arm64") {
     # These use '#include "third_party/lib/cortex-strings/src/aarch64/..."'.
     include_dirs = [ "//zircon/" ]
     sources += [
@@ -173,22 +142,66 @@ source_set("stdstr") {
       "aarch64/strcmp.S",
       "aarch64/strcpy.S",
     ]
-  } else {
-    sources += [
-      "strchr.c",
-      "strcmp.c",
-      "strcpy.c",
+
+    if (zircon_toolchain != false) {
+      configs -= [ "//build/config:symbol_visibility_hidden" ]
+    } else {
+      defines = [ "HIDDEN=1" ]
+    }
+
+    # TODO(https://fxbug.dev/42136089): delete the below and fix compiler warnings
+    configs += [ "//build/config:Wno-conversion" ]
+  }
+
+  source_set("extstr") {
+    visibility = [ ":*" ]
+
+    deps = [ "//zircon/third_party/ulib/musl:musl_internal" ]
+    sources = [
+      "stpcpy.c",
+      "stpncpy.c",
+      "strcasecmp.c",
+      "strcasestr.c",
+      "strlcat.c",
+      "strlcpy.c",
+      "strncasecmp.c",
+      "strndup.c",
+      "strsep.c",
     ]
+
+    # These use '#include "third_party/lib/cortex-strings/src/aarch64/..."'.
+    include_dirs = [ "//zircon/" ]
+    sources += [
+      "//zircon/third_party/lib/cortex-strings/src/aarch64/strnlen.S",
+      "aarch64/strchrnul.S",
+    ]
+
+    if (zircon_toolchain != false) {
+      configs -= [ "//build/config:symbol_visibility_hidden" ]
+    } else {
+      defines = [ "HIDDEN=1" ]
+    }
   }
 
-  if (zircon_toolchain != false) {
-    configs -= [ "//build/config:symbol_visibility_hidden" ]
-  } else {
-    defines = [ "HIDDEN=1" ]
-  }
+  source_set("bsd") {
+    visibility = [ ":*" ]
 
-  # TODO(https://fxbug.dev/42136089): delete the below and fix compiler warnings
-  configs += [ "//build/config:Wno-conversion" ]
+    deps = [ "//zircon/third_party/ulib/musl:musl_internal" ]
+    sources = [
+      "bcmp.c",
+      "bcopy.c",
+      "bzero.c",
+      "index.c",
+      "rindex.c",
+      "swab.c",
+    ]
+
+    if (zircon_toolchain != false) {
+      configs -= [ "//build/config:symbol_visibility_hidden" ]
+    } else {
+      defines = [ "HIDDEN=1" ]
+    }
+  }
 }
 
 source_set("strerror_r") {
@@ -214,61 +227,5 @@ source_set("strsignal") {
   sources = [ "strsignal.c" ]
   if (zircon_toolchain != false) {
     configs -= [ "//build/config:symbol_visibility_hidden" ]
-  }
-}
-
-source_set("extstr") {
-  visibility = [ ":*" ]
-
-  deps = [ "//zircon/third_party/ulib/musl:musl_internal" ]
-  sources = [
-    "stpcpy.c",
-    "stpncpy.c",
-    "strcasecmp.c",
-    "strcasestr.c",
-    "strlcat.c",
-    "strlcpy.c",
-    "strncasecmp.c",
-    "strndup.c",
-    "strsep.c",
-  ]
-  if (current_cpu == "arm64") {
-    # These use '#include "third_party/lib/cortex-strings/src/aarch64/..."'.
-    include_dirs = [ "//zircon/" ]
-    sources += [
-      "//zircon/third_party/lib/cortex-strings/src/aarch64/strnlen.S",
-      "aarch64/strchrnul.S",
-    ]
-  } else {
-    sources += [
-      "strchrnul.c",
-      "strnlen.c",
-    ]
-  }
-
-  if (zircon_toolchain != false) {
-    configs -= [ "//build/config:symbol_visibility_hidden" ]
-  } else {
-    defines = [ "HIDDEN=1" ]
-  }
-}
-
-source_set("bsd") {
-  visibility = [ ":*" ]
-
-  deps = [ "//zircon/third_party/ulib/musl:musl_internal" ]
-  sources = [
-    "bcmp.c",
-    "bcopy.c",
-    "bzero.c",
-    "index.c",
-    "rindex.c",
-    "swab.c",
-  ]
-
-  if (zircon_toolchain != false) {
-    configs -= [ "//build/config:symbol_visibility_hidden" ]
-  } else {
-    defines = [ "HIDDEN=1" ]
   }
 }
