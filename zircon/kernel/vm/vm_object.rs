@@ -1812,8 +1812,9 @@ type VmObjectForEachCallback =
 ///   (`VmObjectAllVmosLockClass`) or any lock ordered after it.
 /// - `cb` is a valid, non-null `extern "C"` function pointer safe to invoke zero or more times
 ///   with `(vmo, ctx)` while `ALL_VMOS.lock` is held, where `vmo` is a non-null, aligned pointer
-///   carrying full enclosing allocation provenance to a live `VmObject` valid for the duration of
-///   the `cb` call.
+///   derived from `&VmObject` (carrying provenance for `VmObject` only; Rust downcasts such as
+///   `rust_vm_object_as_paged` re-derive enclosing subtype provenance from its exposed address)
+///   and valid for the duration of the `cb` call.
 /// - `cb` does not acquire a strong `RefPtr` (`AddRef`) on any yielded VMO (a dying VMO waiting on
 ///   `ALL_VMOS.lock` may have a zero reference count, where release-build `AddRef` causes
 ///   double-free or use-after-free), and does not drop any upgraded `RefPtr<VmObject>` before
@@ -1833,19 +1834,15 @@ unsafe extern "C" fn rust_vm_object_for_each(
     ctx: *mut c_void,
 ) -> zx_types::zx_status_t {
     let invoke = |vmo: &VmObject| {
-        // SAFETY: Per `# Safety`, `cb` is a valid callback safe to call with
-        // `(vmo.as_raw(), ctx)` while `ALL_VMOS.lock` is held, does not call `AddRef` or drop an
+        // SAFETY: Per `# Safety`, `cb` is a valid callback safe to call with a `&VmObject`-derived
+        // pointer and `ctx` while `ALL_VMOS.lock` is held, does not call `AddRef` or drop an
         // upgraded `RefPtr<VmObject>`, does not re-enter `ALL_VMOS.lock` or mutate `AllVmosList`
         // or any VMO's `global_list_node`, does not write `canary_`/`options_`/padding or perform
         // unsynchronized mutations on `vmo` or its enclosing subtype, does not retain or destroy
-        // `vmo`, and does not unwind across FFI. `vmo.as_raw()` hands C++ a pointer with the
-        // provenance exposed when the enclosing `VmObjectPaged` / `VmObjectPhysical` was
-        // allocated. No callee depends on that: C++ only passes it back to Rust exports that take
-        // `&VmObject`, and the Rust code that downcasts (`VmObject::as_paged`,
-        // `VmObject::destroy_deferred`) re-derives the pointer from the exposed address. `vmo`
-        // remains live and pinned with all fields intact for the entire callback invocation
-        // because `ALL_VMOS.lock` prevents removal or teardown.
-        let status = unsafe { cb(vmo.as_raw(), ctx) };
+        // `vmo`, and does not unwind across FFI. `vmo` remains live and pinned with all fields
+        // intact for the entire callback invocation because `ALL_VMOS.lock` prevents removal or
+        // teardown, and `VmObject` has the same layout and alignment as `bindings::VmObject`.
+        let status = unsafe { cb(core::ptr::from_ref(vmo).cast_mut().cast(), ctx) };
         Status::ok(status)
     };
     // SAFETY: Per `# Safety`, `ALL_VMOS` has been initialized (after `LK_INIT_LEVEL_EARLIEST`);
@@ -1927,18 +1924,6 @@ impl VmObject {
         Ok(rounded)
     }
 
-    /// Domain-specific conversion: returns a raw pointer for `VmObject` carrying the full
-    /// enclosing `VmObjectPaged` / `VmObjectPhysical` allocation provenance.
-    #[inline]
-    pub fn as_raw(&self) -> *mut bindings::VmObject {
-        // Returns a pointer with the provenance exposed when the enclosing `VmObjectPaged` /
-        // `VmObjectPhysical` was allocated, rather than the `size_of::<VmObject>()` bytes that
-        // `&VmObject` covers. Nothing relies on the wider provenance: C++ only passes the
-        // pointer back to Rust exports that take `&VmObject`, and the Rust downcasts (`as_paged`,
-        // `as_physical`, `destroy_deferred`) re-derive it from the exposed address.
-        core::ptr::with_exposed_provenance_mut(core::ptr::from_ref(self).addr())
-    }
-
     /// Domain-specific conversion: constructs a `RefPtr` from an exported pointer.
     ///
     /// Returns `None` if `ptr` is null, or `Some(RefPtr<VmObject>)` adopting the caller's owned
@@ -1985,10 +1970,9 @@ impl VmObject {
 
     /// Pure pointer type cast from `*mut VmObject` to `*mut bindings::VmObject`.
     ///
-    /// This does **not** widen provenance. Do not use it to export a `&VmObject` or
-    /// `RefPtr<VmObject>` to C++ (use [`VmObject::as_raw`] or [`VmObject::into_raw`] instead).
-    /// Only use it on raw pointers that already carry full enclosing allocation provenance or are
-    /// immediately passed to [`VmObject::from_raw`].
+    /// This does **not** widen provenance. Do not use it to export a `RefPtr<VmObject>` to C++
+    /// (use [`VmObject::into_raw`] instead). Only use it on raw pointers that already carry full
+    /// enclosing allocation provenance or are immediately passed to [`VmObject::from_raw`].
     #[inline]
     pub fn cast_raw(ptr: *mut VmObject) -> *mut bindings::VmObject {
         ptr.cast()

@@ -337,7 +337,7 @@ struct ReferenceListTag;
 /// mutated while the object is live resides inside `UnsafeCell` (`KCell`, `DoublyLinkedListNode`,
 /// `DeferredDeleteNode`, or atomics), while `vmo.canary`, `vmo.options`, `cow_pages`, `cow_range`,
 /// and struct padding are immutable while live. `allocate_exposed` exposes full enclosing
-/// allocation provenance before publication, and [`VmObjectPaged::as_raw`] and
+/// allocation provenance before publication, and [`VmObjectPaged::non_null_exposed`] and
 /// [`VmObject::destroy_deferred`] recover that exposed provenance so raw-pointer consumers and
 /// teardown never write or deallocate through read-only `&VmObjectPaged` provenance.
 #[derive(DoublyLinkedListContainable)]
@@ -626,18 +626,6 @@ impl VmObjectPaged {
     /// `VmObject::options` bit indicating operations on this VMO may block on page requests.
     pub const CAN_BLOCK_ON_PAGE_REQUESTS: u32 = 1u32 << 31;
 
-    /// Domain-specific conversion: returns a raw pointer for `VmObjectPaged` carrying the
-    /// full enclosing allocation provenance exposed at construction.
-    #[inline]
-    pub(super) fn as_raw(&self) -> *mut Self {
-        // Recover the full allocation provenance exposed by `allocate_exposed`, rather than casting
-        // `&self` directly (which carries read-only provenance over immutable fields). Every field
-        // of `VmObjectPaged` and its embedded `VmObject` mutated while live resides inside
-        // `UnsafeCell`, while immutable fields (`vmo.canary`, `vmo.options`, `cow_pages`,
-        // `cow_range`, and struct padding) are never mutated while live.
-        core::ptr::with_exposed_provenance_mut(core::ptr::from_ref(self).addr())
-    }
-
     /// Returns a `NonNull<Self>` carrying the full allocation provenance exposed at construction.
     #[inline]
     pub(super) fn non_null_exposed(&self) -> NonNull<Self> {
@@ -899,7 +887,9 @@ impl VmObjectPaged {
             // SAFETY: `token` witnesses `vmo`'s lock (`vmo.cow_pages`'s lock), and `vmo` is a
             // freshly initialized `VmObjectPaged` with full enclosing allocation provenance whose
             // `destroy` clears the backlink under `vmo.cow_pages`'s lock.
-            unsafe { vmo.cow_pages().set_paged_backlink_locked(token, NonNull::new(vmo.as_raw())) };
+            unsafe {
+                vmo.cow_pages().set_paged_backlink_locked(token, Some(vmo.non_null_exposed()))
+            };
             vmo.cow_pages().transition_to_alive_locked(token);
         }
         // SAFETY: `vmo` is in no global list, and only this function adds it to one. The local
@@ -1830,12 +1820,12 @@ impl VmObjectPaged {
             debug_assert!(unsafe { self.cow_pages.get_paged_backlink_locked(token) }.is_none());
             let paged_backlink = popped.get_ref();
             // SAFETY: Per `# Safety`, `token` witnesses `self.cow_pages`'s lock. `paged_backlink`
-            // is a reference sharing `self.cow_pages`, `as_raw` recovers its exposed allocation
-            // provenance, and it clears or replaces the backlink in its own `destroy` before it is
-            // freed.
+            // is a reference sharing `self.cow_pages`, `non_null_exposed` recovers its exposed
+            // allocation provenance, and it clears or replaces the backlink in its own `destroy`
+            // before it is freed.
             unsafe {
                 self.cow_pages
-                    .set_paged_backlink_locked(token, NonNull::new(paged_backlink.as_raw()))
+                    .set_paged_backlink_locked(token, Some(paged_backlink.non_null_exposed()))
             };
             // SAFETY: `paged_backlink` shares `self.cow_pages`, so `token` witnesses the lock
             // guarding its live, initialized reference list, and nothing else borrows that list
@@ -4513,8 +4503,10 @@ impl VmObjectInterface for VmObjectPaged {
                         // and `vmo` is a newly initialized `VmObjectPaged` with full allocation
                         // provenance whose `destroy` clears the backlink under its lock.
                         unsafe {
-                            vmo.cow_pages()
-                                .set_paged_backlink_locked(child_token, NonNull::new(vmo.as_raw()));
+                            vmo.cow_pages().set_paged_backlink_locked(
+                                child_token,
+                                Some(vmo.non_null_exposed()),
+                            );
                         }
                         vmo.cow_pages().transition_to_alive_locked(child_token);
 
@@ -4524,9 +4516,9 @@ impl VmObjectInterface for VmObjectPaged {
                             let list_token = list_guard.as_mut().token_mut();
                             // SAFETY: `list_token` witnesses the singleton
                             // `VmObject::ChildListLock` guarding `vmo.parent`, and `self` carries
-                            // full allocation provenance via `self.as_raw()`.
+                            // full allocation provenance via `self.non_null_exposed()`.
                             *unsafe { vmo.parent.get_mut(list_token) } =
-                                NonNull::new(self.as_raw());
+                                Some(self.non_null_exposed());
 
                             // add the new vmo as a child before we do anything, since its
                             // `destroy` expects to find it in its parent's child list

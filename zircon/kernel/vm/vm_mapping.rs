@@ -2603,7 +2603,7 @@ impl VmMapping {
             object.get_attributed_memory_in_range(self.object_offset(), self.size() as u64);
         kprint::kprint!(
             "vmo {:p}/k{} off {:#x} bytes ({}/{}) ref {} '{:cs}'\n",
-            object.as_raw(),
+            RefPtr::as_ptr(object),
             object.user_id(),
             self.object_offset(),
             counts.uncompressed_bytes,

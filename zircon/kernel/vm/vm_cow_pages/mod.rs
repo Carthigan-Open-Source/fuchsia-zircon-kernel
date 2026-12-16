@@ -108,7 +108,6 @@ define_kcounter!(
 /// Arithmetic methods assume that callers have validated the range (e.g. via
 /// [`VmCowRange::is_bounded_by`]) so that `offset + len` and any transformations do not overflow
 /// or underflow `u64`.
-#[repr(C)]
 #[must_use]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct VmCowRange {
