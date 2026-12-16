@@ -92,7 +92,9 @@ static PAGE_MAP: LazyInit<PageMap> = LazyInit::uninit();
 
 /// Initializes the global `PageMap` before any thread can use it.
 fn page_map_init(_level: init::LkInitLevel) {
-    // SAFETY: Init hooks run once on the primary CPU, before any call to `PageMap::get`.
+    // SAFETY: Init hooks run once on the primary CPU before any call to `PageMap::get`, and
+    // `PAGE_MAP` is a `static LazyInit` accessed only via `Pin<&'static PageMap>` after
+    // initialization and never dropped.
     let Ok(()) = unsafe { Pin::static_ref(&PAGE_MAP).init_pin(PageMap::new()) };
 }
 
@@ -100,19 +102,33 @@ init::lk_init_hook!(page_map, page_map_init, init::LK_INIT_LEVEL_KERNEL);
 
 impl PageMap {
     /// Returns an initializer for an empty `PageMap`.
-    pub fn new() -> impl PinInit<Self, Infallible> {
+    ///
+    /// # Safety
+    ///
+    /// - Every [`Accessor`] obtained from [`Self::make_accessor`] must be dropped (not leaked, for
+    ///   example via `core::mem::forget`), and its drop must complete in a happens-before relation
+    ///   before the `PageMap` (or any enclosing value) begins dropping (so no `UniquePtr<Entry>`
+    ///   drops during an enclosing `Drop`, `PinnedDrop`, or `StackInit::drop`).
+    /// - After the first [`Self::make_accessor`] call that allocates a slab, no `&mut` or
+    ///   `Pin<&mut>` borrow of the `PageMap` or an enclosing value may be created while any slab
+    ///   in the internal [`ObjectCache`] remains alive (including its retained reserve slab when
+    ///   zero [`Accessor`]s are live or after a failed allocation) until all operations and
+    ///   [`Accessor`] drops have completed and the `PageMap` (or an enclosing value whose
+    ///   remaining teardown does not access it) begins dropping.
+    pub unsafe fn new() -> impl PinInit<Self, Infallible> {
         pin_init!(Self {
             lock <- KMutex::init(),
             map <- kcell_init(WavlTree::new()),
             unfindable_entry_count <- Semaphore::new(i64::from(MAX_PIN_COUNT - 1)),
-            // SAFETY: `allocator` is private and allocated only in `make_entry`. `#[guarded]` and
-            // `#[pin_data]` preserve field drop order, so `self.map` (`WavlTree<Key,
-            // UniquePtr<Entry>>`, `IS_MANAGED == true`) synchronously drops all stored entries
-            // before `self.allocator` (even if an `Accessor<'a, T>` is leaked via `mem::forget`),
-            // and `Entry::drop` does not touch `PageMap`. All other `UniquePtr<Entry>` values stay
-            // local to `Pin<&Self>` / `&self` methods (`make_accessor`, `make_entry`, `release`,
-            // bounded by `Accessor<'a, T>`'s `'a` borrow) and finish dropping before `PageMap`
-            // drops.
+            // SAFETY: `allocator` is private and allocated only in `make_entry`, and `PageMap`
+            // exposes no `&mut` methods and has no custom `Drop` impl. Every `Entry` inserted into
+            // `self.map` has at least one live `Accessor<'a, T>` and is erased and dropped
+            // synchronously in `release` when its last `Accessor` drops; all other
+            // `UniquePtr<Entry>` values stay local to `make_accessor` / `make_entry` / `release`
+            // and finish dropping before returning. Forwarded from `PageMap::new`'s `# Safety`
+            // contract, `self.map` is empty with all deallocations complete before `PageMap` (or
+            // any enclosing value) begins dropping, and no invalidating `&mut` or `Pin<&mut>`
+            // borrow occurs while any slab remains alive.
             allocator <- unsafe { ObjectCache::new(/* reserve_slabs */ 1) },
         })
     }
@@ -408,8 +424,11 @@ mod tests {
     /// Tests constructing and destroying `PageMap`s.
     #[test]
     fn page_map_ctor_dtor_test() {
-        stack_pin_init!(let _pm1 = PageMap::new());
-        stack_pin_init!(let _pm2 = PageMap::new());
+        // SAFETY: Neither `PageMap` allocates any `Accessor` or is mutably borrowed after
+        // `stack_pin_init!`.
+        stack_pin_init!(let _pm1 = unsafe { PageMap::new() });
+        // SAFETY: Same as `_pm1` above.
+        stack_pin_init!(let _pm2 = unsafe { PageMap::new() });
     }
 
     #[repr(C)]
@@ -427,7 +446,9 @@ mod tests {
         {
             let vmo = make_vmo(page::SIZE);
             assert_true!(vmo.is_ok());
-            stack_pin_init!(let pm = PageMap::new());
+            // SAFETY: Single-threaded test; every `Accessor` is dropped (never leaked) before `pm`
+            // drops, and `pm` is accessed only via `as_ref()` after `stack_pin_init!`.
+            stack_pin_init!(let pm = unsafe { PageMap::new() });
             let result = pm.as_ref().make_accessor::<SomeStruct>(vmo.unwrap(), 0);
             assert_true!(result.is_ok());
         }
@@ -436,7 +457,9 @@ mod tests {
         {
             let vmo = make_vmo(0);
             assert_true!(vmo.is_ok());
-            stack_pin_init!(let pm = PageMap::new());
+            // SAFETY: Single-threaded test; every `Accessor` is dropped (never leaked) before `pm`
+            // drops, and `pm` is accessed only via `as_ref()` after `stack_pin_init!`.
+            stack_pin_init!(let pm = unsafe { PageMap::new() });
             let result = pm.as_ref().make_accessor::<SomeStruct>(vmo.unwrap(), 0);
             assert_true!(result.is_err());
             assert_err!(result, Status::OUT_OF_RANGE);
@@ -447,7 +470,9 @@ mod tests {
             let vmo = make_vmo(page::SIZE);
             assert_true!(vmo.is_ok());
             let vmo = vmo.unwrap();
-            stack_pin_init!(let pm = PageMap::new());
+            // SAFETY: Single-threaded test; every `Accessor` is dropped (never leaked) before `pm`
+            // drops, and `pm` is accessed only via `as_ref()` after `stack_pin_init!`.
+            stack_pin_init!(let pm = unsafe { PageMap::new() });
 
             // Not out of range.
             {
@@ -506,7 +531,9 @@ mod tests {
             let vmo = make_vmo(page::SIZE);
             assert_true!(vmo.is_ok());
             let vmo = vmo.unwrap();
-            stack_pin_init!(let pm = PageMap::new());
+            // SAFETY: Single-threaded test; every `Accessor` is dropped (never leaked) before `pm`
+            // drops, and `pm` is accessed only via `as_ref()` after `stack_pin_init!`.
+            stack_pin_init!(let pm = unsafe { PageMap::new() });
 
             // Two accessors for the same object.
             let a1 = pm.as_ref().make_accessor::<SomeStruct>(vmo.clone(), 0);
@@ -540,7 +567,9 @@ mod tests {
         let vmo = make_vmo(page::SIZE);
         assert_true!(vmo.is_ok());
         let vmo = vmo.unwrap();
-        stack_pin_init!(let pm = PageMap::new());
+        // SAFETY: Single-threaded test; every `Accessor` is dropped (never leaked) before `pm`
+        // drops, and `pm` is accessed only via `as_ref()` after `stack_pin_init!`.
+        stack_pin_init!(let pm = unsafe { PageMap::new() });
 
         // Two accessors for the same object.
         let accessor = pm.as_ref().make_accessor::<SomeStruct>(vmo.clone(), 0);
@@ -573,7 +602,9 @@ mod tests {
             let vmo = make_vmo(page::SIZE);
             assert_true!(vmo.is_ok());
             let vmo = vmo.unwrap();
-            stack_pin_init!(let pm = PageMap::new());
+            // SAFETY: Single-threaded test; every `Accessor` is dropped (never leaked) before `pm`
+            // drops, and `pm` is accessed only via `as_ref()` after `stack_pin_init!`.
+            stack_pin_init!(let pm = unsafe { PageMap::new() });
             let source = pm.as_ref().make_accessor::<SomeStruct>(vmo.clone(), 0);
             assert_true!(source.is_ok());
             let mut source = source.unwrap();
@@ -592,7 +623,9 @@ mod tests {
             let vmo = make_vmo(page::SIZE);
             assert_true!(vmo.is_ok());
             let vmo = vmo.unwrap();
-            stack_pin_init!(let pm = PageMap::new());
+            // SAFETY: Single-threaded test; every `Accessor` is dropped (never leaked) before `pm`
+            // drops, and `pm` is accessed only via `as_ref()` after `stack_pin_init!`.
+            stack_pin_init!(let pm = unsafe { PageMap::new() });
             let source = pm.as_ref().make_accessor::<SomeStruct>(vmo.clone(), 0);
             assert_true!(source.is_ok());
             let mut source = source.unwrap();
@@ -614,7 +647,9 @@ mod tests {
         let vmo = vmo.unwrap();
         expect_eq!(1, vmo.ref_count().ref_count_debug());
 
-        stack_pin_init!(let pm = PageMap::new());
+        // SAFETY: Single-threaded test; every `Accessor` is dropped (never leaked) before `pm`
+        // drops, and `pm` is accessed only via `as_ref()` after `stack_pin_init!`.
+        stack_pin_init!(let pm = unsafe { PageMap::new() });
 
         // Create an accessor and see that the VMO's ref-count is at least two.  Remember the
         // observed ref-count.

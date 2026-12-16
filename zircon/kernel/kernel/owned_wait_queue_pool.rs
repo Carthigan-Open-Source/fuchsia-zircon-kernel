@@ -34,8 +34,8 @@ static G_POOL: LazyInit<OwnedWaitQueuePool> = LazyInit::uninit();
 
 fn owned_wait_queue_pool_init(_level: init::LkInitLevel) {
     // SAFETY: Called once during single-threaded early boot at `LK_INIT_LEVEL_THREADING - 1`
-    // before any concurrent access to `G_POOL`, and `G_POOL` is a `static LazyInit` that is never
-    // dropped.
+    // before any concurrent access to `G_POOL`, and `G_POOL` is a `static LazyInit` accessed only
+    // via shared references after initialization and never dropped.
     let _ = unsafe { Pin::static_ref(&G_POOL).init_pin(OwnedWaitQueuePool::new()) };
 }
 
@@ -82,11 +82,18 @@ impl OwnedWaitQueuePool {
     ///
     /// The caller must ensure every `OwnedWaitQueue` allocated via [`Self::grow`] is destroyed,
     /// and the completion of its deallocation (`UniquePtr::drop`, including any triggered slab
-    /// release) happens-before the pool begins dropping.
+    /// release) happens-before the pool (or any enclosing value) begins dropping (so no
+    /// deallocation runs during an enclosing `Drop`, `PinnedDrop`, or `StackInit::drop`). In
+    /// addition, after the first allocation via [`Self::grow`], no `&mut` or `Pin<&mut>` borrow of
+    /// the pool or an enclosing value may be created while any slab of the internal cache remains
+    /// alive (including while any allocated queue exists or a `grow` or deallocation is in flight)
+    /// until all allocations and deallocations have completed and the pool (or an enclosing value
+    /// whose remaining teardown does not access it) begins dropping.
     pub unsafe fn new() -> impl PinInit<Self, Infallible> {
         pin_init!(Self {
             // SAFETY: `cache` is private and only allocated from in `Self::grow` (which leaves no
-            // allocation on `Err`); forwarded from `OwnedWaitQueuePool::new`'s `# Safety`
+            // allocation on `Err`, and `OwnedWaitQueuePool` exposes no `&mut` methods and has no
+            // `Drop` impl touching `cache`); forwarded from `OwnedWaitQueuePool::new`'s `# Safety`
             // contract.
             cache <- unsafe { ObjectCache::new(0) },
             lock: KMutex::new(PhantomMutex),
@@ -288,7 +295,8 @@ mod tests {
         // `allocated` (an `Err` allocates nothing, and the post-`shrink()` `grow()` reuses
         // existing capacity). `allocated` is declared after `stack_pool` and drains queued entries
         // on every exit; `b1` and `b2` are freed explicitly below after zeroing `*allocated` with
-        // no intervening early returns.
+        // no intervening early returns. `stack_pool` is accessed only via shared references (no
+        // `&mut` or `Pin<&mut>` reborrow) after `stack_pin_init!`.
         stack_pin_init!(let stack_pool = unsafe { OwnedWaitQueuePool::new() });
         let pool_ref: &OwnedWaitQueuePool = &stack_pool;
         let mut allocated = DropGuard::new(0usize, move |count| {
@@ -366,6 +374,8 @@ mod tests {
         // SAFETY: Single-threaded test. An `Err` from `grow()` leaves no allocation, the second
         // `grow()` after `shrink()` reuses the single existing queue, and `allocated` (declared
         // after `stack_pool`) drains and frees it on every exit before `stack_pool` drops.
+        // `stack_pool` is accessed only via shared references (no `&mut` or `Pin<&mut>` reborrow)
+        // after `stack_pin_init!`.
         stack_pin_init!(let stack_pool = unsafe { OwnedWaitQueuePool::new() });
         let pool_ref: &OwnedWaitQueuePool = &stack_pool;
         let mut allocated = DropGuard::new(0usize, move |count| {
@@ -399,7 +409,9 @@ mod tests {
         // SAFETY: All allocations occur on this thread via `grow()` (an `Err` allocates nothing).
         // Workers are resumed only after all are created, every started worker is joined (or the
         // test panics) before returning, and `allocated` (declared after `stack_pool`) drains and
-        // frees every allocated queue on all exits before `stack_pool` drops.
+        // frees every allocated queue on all exits before `stack_pool` drops. `stack_pool` is
+        // accessed only via shared references (no `&mut` or `Pin<&mut>` reborrow) after
+        // `stack_pin_init!`.
         stack_pin_init!(let stack_pool = unsafe { OwnedWaitQueuePool::new() });
         let pool_ref: &OwnedWaitQueuePool = &stack_pool;
         let mut allocated = DropGuard::new(0usize, move |count| {

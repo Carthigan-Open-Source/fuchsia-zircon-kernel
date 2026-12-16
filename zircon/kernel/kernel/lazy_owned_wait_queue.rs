@@ -470,7 +470,8 @@ mod tests {
     fn get_peek_detach_test() {
         // SAFETY: Single-threaded test. An `Err` from the single `grow()` leaves no allocation,
         // there are no further early returns, and the allocated queue is freed on this thread via
-        // `free_queue` before `stack_pool` drops.
+        // `free_queue` before `stack_pool` drops. `stack_pool` is accessed only via shared
+        // references (no `&mut` or `Pin<&mut>` reborrow) after `stack_pin_init!`.
         stack_pin_init!(let stack_pool = unsafe { OwnedWaitQueuePool::new() });
         unwrap_ok!(stack_pool.grow());
 
@@ -502,7 +503,8 @@ mod tests {
     fn lazy_wrapper_test() {
         // SAFETY: Single-threaded test. An `Err` from the single `grow()` leaves no allocation,
         // there are no further early returns, and the allocated queue is freed on this thread via
-        // `free_queue` before `stack_pool` drops.
+        // `free_queue` before `stack_pool` drops. `stack_pool` is accessed only via shared
+        // references (no `&mut` or `Pin<&mut>` reborrow) after `stack_pin_init!`.
         stack_pin_init!(let stack_pool = unsafe { OwnedWaitQueuePool::new() });
         unwrap_ok!(stack_pool.grow());
 
@@ -563,7 +565,8 @@ mod tests {
         // `run_threads` either starts zero workers on `Err` or joins all workers before returning
         // (panicking on join failure), any borrowed queue is released back into `stack_pool` when
         // the inner block exits, and `allocated` (declared after `stack_pool`) drains and frees
-        // every allocated queue on all exits before `stack_pool` drops.
+        // every allocated queue on all exits before `stack_pool` drops. `stack_pool` is accessed
+        // only via shared references (no `&mut` or `Pin<&mut>` reborrow) after `stack_pin_init!`.
         stack_pin_init!(let stack_pool = unsafe { OwnedWaitQueuePool::new() });
         let pool_ref: &OwnedWaitQueuePool = &stack_pool;
         let mut allocated = DropGuard::new(0usize, move |count| {
@@ -637,7 +640,8 @@ mod tests {
         // `run_threads` either starts zero workers on `Err` or joins all workers before returning
         // (panicking on join failure), every worker releases its borrowed queue before exiting,
         // and `allocated` (declared after `stack_pool`) drains and frees every allocated queue on
-        // all exits before `stack_pool` drops.
+        // all exits before `stack_pool` drops. `stack_pool` is accessed only via shared references
+        // (no `&mut` or `Pin<&mut>` reborrow) after `stack_pin_init!`.
         stack_pin_init!(let stack_pool = unsafe { OwnedWaitQueuePool::new() });
         let pool_ref: &OwnedWaitQueuePool = &stack_pool;
         let mut allocated = DropGuard::new(0usize, move |count| {

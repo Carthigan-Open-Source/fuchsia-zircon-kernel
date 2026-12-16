@@ -91,7 +91,10 @@ impl BlockingPortAllocator {
             // `RefPtr<Self>` (leaked packets keep `Self` alive so `cache` never drops),
             // `free_packet` finishes dropping `UniquePtr<PortPacket>` before dropping
             // `RefPtr<Self>`, and `RefCounted::release`'s release/acquire synchronization ensures
-            // every deallocation happens-before `cache` drops.
+            // every deallocation happens-before `Self` drops. `BlockingPortAllocator` is accessed
+            // solely via shared `RefPtr<Self>` references (no `&mut` or `Pin<&mut>` borrow) until
+            // the final `RefPtr` drops after all allocations and deallocations complete, and its
+            // other fields do not access `cache` during drop.
             cache <- unsafe { ObjectCache::new(PACKET_CACHE_RESERVE_SLABS) },
         })
         .map_err(|_| Status::NO_MEMORY)
