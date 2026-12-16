@@ -2150,8 +2150,8 @@ unsafe impl fbl::PtrTraits for UnmanagedCowPtr {
 
 /// A copy-on-write page hierarchy.
 ///
-/// `repr(C)` because `VmCowPages` is used in `extern "C"` signatures, and C++ uses the reference
-/// count at offset 0.
+/// `repr(C)` because `VmCowPages` is used in `extern "C"` signatures, C++ reads `ref_count` at
+/// offset 0, and the explicit field order below controls layout.
 ///
 /// # Pinning invariants
 ///
@@ -2163,6 +2163,8 @@ unsafe impl fbl::PtrTraits for UnmanagedCowPtr {
 #[pin_data(PinnedDrop)]
 #[repr(C)]
 pub struct VmCowPages {
+    // The fields before `lock` take 64 bytes in every configuration, so that `ref_count`, which
+    // is updated without `lock`, never shares a cache line with `lock`.
     ref_count: RefCounted,
 
     /// magic value
@@ -2192,24 +2194,17 @@ pub struct VmCowPages {
     ///    completed child range updates.
     pending_child_range_updates: AtomicU32,
 
+    /// The page source, if any.
+    page_source: Option<RefPtr<PageSource>>,
+
+    /// `Some` if this is a discardable VMO.
+    // Safety invariant: Immutable after construction. Once `create` has returned, the `cow` back
+    // reference of the tracker points to this node, until `recycle` unlinks the tracker.
+    discardable_tracker: Option<Pin<kalloc::Box<DiscardableVmoTracker>>>,
+
     /// Counts the total number of pages pinned by `commit_range`. If one page is pinned n times, it
     /// contributes n to this count.
     pinned_page_count: KCell<u64, VmCowPagesLockClass>,
-
-    /// Count reclamation events so that we can report them to the user.
-    reclamation_event_count: KCell<u64, VmCowPagesLockClass>,
-
-    /// Count of how many references to this VMO are requesting this be high priority, where
-    /// references include VmMappings and children. If this is >0 then it is considered high
-    /// priority and any kind of reclamation will be disabled. Further, if this is >0 and this has
-    /// a parent, then this will contribute a +1 count towards its parent.
-    ///
-    /// Due to the life cycle of a VmCowPages it is expected that at the point this is destroyed it
-    /// has a count of 0. This is because that to be destroyed we must have no mappings and no
-    /// children, i.e. no references, and so nothing can be contributing to a positive count.
-    ///
-    /// It is an error for this value to ever become negative.
-    high_priority_count: KCell<i64, VmCowPagesLockClass>,
 
     /// Tracks whether this VMO was modified (written / resized) if backed by a pager. This gets
     /// reset to false if `query_pager_vmo_stats_locked` is called with `reset` set to true.
@@ -2243,8 +2238,25 @@ pub struct VmCowPages {
     ///  * All other reads must use acquire semantics.
     ever_pinned: AtomicBool,
 
-    /// Size in bytes of this cow pages range. This will always be a multiple of the page size.
-    size: KCell<u64, VmCowPagesLockClass>,
+    /// Count reclamation events so that we can report them to the user.
+    reclamation_event_count: KCell<u64, VmCowPagesLockClass>,
+
+    // `lock`, followed by the fields that most locked operations use. Without lockdep, the fields
+    // from `lock` to `size` span 64 bytes within the first 128 bytes of the node. `parent`,
+    // `parent_offset` and `parent_limit`, which the walks up the ancestors read together, are next
+    // to each other.
+    /// The lock of this node, which guards every `KCell` field of it. `VmObjectPaged` uses it as
+    /// its own lock.
+    #[pin]
+    lock: VmCowPagesLock,
+
+    /// a tree of pages
+    page_list: KCell<VmPageList, VmCowPagesLockClass>,
+
+    /// parent pointer (may be null)
+    // Wrapped in `ManuallyDrop` so `VmCowPages`'s drop glue omits the unreachable recursive
+    // `RefPtr<VmCowPages>` destructor; `PinnedDrop::drop` asserts that it is `None` in all builds.
+    parent: KCell<ManuallyDrop<Option<RefPtr<VmCowPages>>>, VmCowPagesLockClass>,
 
     /// Offset in the *parent* where this object starts.
     parent_offset: KCell<u64, VmCowPagesLockClass>,
@@ -2255,39 +2267,20 @@ pub struct VmCowPages {
     // part of the released range can still see the parent.
     parent_limit: KCell<u64, VmCowPagesLockClass>,
 
-    /// Offset in our root parent where this object would start if projected onto it. This value
-    /// is used as an efficient summation of accumulated offsets to ensure that an offset projected
-    /// all the way to the root would not overflow a 64-bit integer. Although actual page
-    /// resolution would never reach the root in such a case, a childs full range projected onto
-    /// its parent is used to simplify some operations and so this invariant of not overflowing
-    /// accumulated offsets needs to be maintained.
-    root_parent_offset: KCell<u64, VmCowPagesLockClass>,
+    /// Size in bytes of this cow pages range. This will always be a multiple of the page size.
+    size: KCell<u64, VmCowPagesLockClass>,
 
-    /// Tracks the populated bytes count and its high-water mark.
-    continuous_attribution_tracker: KCell<AttributionTracker, VmCowPagesLockClass>,
-
-    /// a tree of pages
-    page_list: KCell<VmPageList, VmCowPagesLockClass>,
-
-    /// As lock orders are only validated when lockdep is enabled, the storage is only defined if
-    /// lockdep is enabled.
-    #[cfg(with_lock_dep)]
-    lock_order: u64,
-
-    /// parent pointer (may be null)
-    // Wrapped in `ManuallyDrop` so `VmCowPages`'s drop glue omits the unreachable recursive
-    // `RefPtr<VmCowPages>` destructor; `PinnedDrop::drop` asserts that it is `None` in all builds.
-    parent: KCell<ManuallyDrop<Option<RefPtr<VmCowPages>>>, VmCowPagesLockClass>,
-
-    /// The page source, if any.
-    page_source: Option<RefPtr<PageSource>>,
-
-    /// Node for the `children_list` of the parent.
-    // Safety invariant: See `ChildListTag`. It is linked exactly while this `VmCowPages` is in the
-    // `children_list` of its parent.
-    #[pin]
-    #[dll_node(tag = ChildListTag)]
-    child_list_node: DoublyLinkedListNode<VmCowPages>,
+    /// Reference back to a `VmObjectPaged`, which should be valid at all times after creation
+    /// until the `VmObjectPaged` has been destroyed, unless this is a hidden node. We use this in
+    /// places where we have access to the `VmCowPages` and need to look up the "owning"
+    /// `VmObjectPaged` for some information, e.g. when deduping zero pages, for performing cache
+    /// or mapping updates, for inserting references to the reference list.
+    ///
+    /// This is a raw pointer to avoid circular references, the `VmObjectPaged` destructor needs to
+    /// update it.
+    // Safety invariant: While it is `Some`, it points to a live `VmObjectPaged` whose
+    // `cow_pages` is this node, and which clears it with `lock` held before it is freed.
+    paged_ref: KCell<Option<NonNull<vm_object_paged_bindings::VmObjectPaged>>, VmCowPagesLockClass>,
 
     /// list of every child
     // Safety invariant: Every entry points to a live `VmCowPages` other than this one, and is
@@ -2297,6 +2290,23 @@ pub struct VmCowPages {
     // heap by `RefPtr::pin_init`, is not moved, and is dropped in place.
     #[pin]
     children_list: KCell<DoublyLinkedList<UnmanagedCowPtr, ChildListTag>, VmCowPagesLockClass>,
+
+    // Fields that fewer operations use. The fields that only exist in some configurations come
+    // last, so that they do not move any other field.
+    /// Offset in our root parent where this object would start if projected onto it. This value
+    /// is used as an efficient summation of accumulated offsets to ensure that an offset projected
+    /// all the way to the root would not overflow a 64-bit integer. Although actual page
+    /// resolution would never reach the root in such a case, a childs full range projected onto
+    /// its parent is used to simplify some operations and so this invariant of not overflowing
+    /// accumulated offsets needs to be maintained.
+    root_parent_offset: KCell<u64, VmCowPagesLockClass>,
+
+    /// Node for the `children_list` of the parent.
+    // Safety invariant: See `ChildListTag`. It is linked exactly while this `VmCowPages` is in the
+    // `children_list` of its parent.
+    #[pin]
+    #[dll_node(tag = ChildListTag)]
+    child_list_node: DoublyLinkedListNode<VmCowPages>,
 
     /// To support iterating over a subtree a cursor object is used and installed in nodes as they
     /// are iterated. This ensures that if iteration races with any node destruction that the
@@ -2318,27 +2328,25 @@ pub struct VmCowPages {
     #[pin]
     cur_cursor_list: KCell<CurCursorList, VmCowPagesLockClass>,
 
-    /// The lock of this node, which guards every `KCell` field of it. `VmObjectPaged` uses it as
-    /// its own lock.
-    #[pin]
-    lock: VmCowPagesLock,
-
-    /// Reference back to a `VmObjectPaged`, which should be valid at all times after creation
-    /// until the `VmObjectPaged` has been destroyed, unless this is a hidden node. We use this in
-    /// places where we have access to the `VmCowPages` and need to look up the "owning"
-    /// `VmObjectPaged` for some information, e.g. when deduping zero pages, for performing cache
-    /// or mapping updates, for inserting references to the reference list.
+    /// Count of how many references to this VMO are requesting this be high priority, where
+    /// references include VmMappings and children. If this is >0 then it is considered high
+    /// priority and any kind of reclamation will be disabled. Further, if this is >0 and this has
+    /// a parent, then this will contribute a +1 count towards its parent.
     ///
-    /// This is a raw pointer to avoid circular references, the `VmObjectPaged` destructor needs to
-    /// update it.
-    // Safety invariant: While it is `Some`, it points to a live `VmObjectPaged` whose
-    // `cow_pages` is this node, and which clears it with `lock` held before it is freed.
-    paged_ref: KCell<Option<NonNull<vm_object_paged_bindings::VmObjectPaged>>, VmCowPagesLockClass>,
+    /// Due to the life cycle of a VmCowPages it is expected that at the point this is destroyed it
+    /// has a count of 0. This is because that to be destroyed we must have no mappings and no
+    /// children, i.e. no references, and so nothing can be contributing to a positive count.
+    ///
+    /// It is an error for this value to ever become negative.
+    high_priority_count: KCell<i64, VmCowPagesLockClass>,
 
-    /// `Some` if this is a discardable VMO.
-    // Safety invariant: Immutable after construction. Once `create` has returned, the `cow` back
-    // reference of the tracker points to this node, until `recycle` unlinks the tracker.
-    discardable_tracker: Option<Pin<kalloc::Box<DiscardableVmoTracker>>>,
+    /// Tracks the populated bytes count and its high-water mark.
+    continuous_attribution_tracker: KCell<AttributionTracker, VmCowPagesLockClass>,
+
+    /// As lock orders are only validated when lockdep is enabled, the storage is only defined if
+    /// lockdep is enabled.
+    #[cfg(with_lock_dep)]
+    lock_order: u64,
 }
 
 // C++ uses the reference count at the start of a `VmCowPages` as `fbl::RefCounted`, and its lock
@@ -2548,31 +2556,31 @@ const _: () = {
             options,
             children_list_len,
             pending_child_range_updates,
+            page_source,
+            discardable_tracker,
             pinned_page_count,
-            reclamation_event_count,
-            high_priority_count,
             pager_stats_modified,
             life_cycle,
             ever_pinned,
-            size,
+            reclamation_event_count,
+            lock,
+            page_list,
+            parent,
             parent_offset,
             parent_limit,
-            root_parent_offset,
-            continuous_attribution_tracker,
-            page_list,
-            #[cfg(with_lock_dep)]
-            lock_order,
-            parent,
-            page_source,
-            // The intrusive list fields and the paged backlink hold raw pointers, which the manual
-            // impls above vouch for.
-            child_list_node: _,
+            size,
+            // The fields matched with `_`, the intrusive list fields and the paged backlink, hold
+            // raw pointers, which the manual impls above vouch for.
+            paged_ref: _,
             children_list: _,
+            root_parent_offset,
+            child_list_node: _,
             root_cursor_list: _,
             cur_cursor_list: _,
-            lock,
-            paged_ref: _,
-            discardable_tracker,
+            high_priority_count,
+            continuous_attribution_tracker,
+            #[cfg(with_lock_dep)]
+            lock_order,
         } = cow;
         assert_send_sync(ref_count);
         assert_send_sync(canary);
@@ -2580,24 +2588,24 @@ const _: () = {
         assert_send_sync(options);
         assert_send_sync(children_list_len);
         assert_send_sync(pending_child_range_updates);
+        assert_send_sync(page_source);
+        assert_send_sync(discardable_tracker);
         assert_send_sync(pinned_page_count);
-        assert_send_sync(reclamation_event_count);
-        assert_send_sync(high_priority_count);
         assert_send_sync(pager_stats_modified);
         assert_send_sync(life_cycle);
         assert_send_sync(ever_pinned);
-        assert_send_sync(size);
+        assert_send_sync(reclamation_event_count);
+        assert_send_sync(lock);
+        assert_send_sync(page_list);
+        assert_send_sync(parent);
         assert_send_sync(parent_offset);
         assert_send_sync(parent_limit);
+        assert_send_sync(size);
         assert_send_sync(root_parent_offset);
+        assert_send_sync(high_priority_count);
         assert_send_sync(continuous_attribution_tracker);
-        assert_send_sync(page_list);
         #[cfg(with_lock_dep)]
         assert_send_sync(lock_order);
-        assert_send_sync(parent);
-        assert_send_sync(page_source);
-        assert_send_sync(lock);
-        assert_send_sync(discardable_tracker);
     };
 };
 
@@ -6762,29 +6770,29 @@ impl VmCowPages {
             options,
             children_list_len: KCell::new(0),
             pending_child_range_updates: AtomicU32::new(0),
+            page_source,
+            discardable_tracker,
             pinned_page_count: KCell::new(0),
-            reclamation_event_count: KCell::new(0),
-            high_priority_count: KCell::new(0),
             pager_stats_modified: KCell::new(false),
             life_cycle: KCell::new(LifeCycle::Init),
             ever_pinned: AtomicBool::new(false),
-            size: KCell::new(size),
+            reclamation_event_count: KCell::new(0),
+            lock <- KMutex::init(),
+            page_list: KCell::new(VmPageList::new()),
+            parent: KCell::new(ManuallyDrop::new(None)),
             parent_offset: KCell::new(0),
             parent_limit: KCell::new(0),
-            root_parent_offset: KCell::new(0),
-            continuous_attribution_tracker: KCell::new(AttributionTracker::new()),
-            page_list: KCell::new(VmPageList::new()),
-            #[cfg(with_lock_dep)]
-            lock_order,
-            parent: KCell::new(ManuallyDrop::new(None)),
-            page_source,
-            child_list_node: DoublyLinkedListNode::new(),
+            size: KCell::new(size),
+            paged_ref: KCell::new(None),
             children_list <- KCell::pin_init(DoublyLinkedList::new()),
+            root_parent_offset: KCell::new(0),
+            child_list_node: DoublyLinkedListNode::new(),
             root_cursor_list <- KCell::pin_init(DoublyLinkedList::new()),
             cur_cursor_list <- KCell::pin_init(DoublyLinkedList::new()),
-            lock <- KMutex::init(),
-            paged_ref: KCell::new(None),
-            discardable_tracker,
+            high_priority_count: KCell::new(0),
+            continuous_attribution_tracker: KCell::new(AttributionTracker::new()),
+            #[cfg(with_lock_dep)]
+            lock_order,
         }))
         .ok()
     }
