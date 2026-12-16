@@ -4,6 +4,7 @@
 
 #include <lib/trace-engine/fields.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <sstream>
@@ -861,6 +862,11 @@ bool TraceReader::ReadLargeBlob(trace::Chunk& record, trace::RecordHeader header
 }
 
 bool TraceReader::ReadArguments(Chunk& record, size_t count, std::vector<Argument>* out_arguments) {
+  // Each argument consumes at least one 64-bit header word, so capping by
+  // remaining_words() avoids over-allocating on truncated records while still
+  // reserving the exact count for all well-formed records.
+  out_arguments->reserve(out_arguments->size() +
+                         std::min(count, static_cast<size_t>(record.remaining_words())));
   while (count-- > 0) {
     std::optional header_opt = record.ReadUint64();
     if (!header_opt.has_value()) {
