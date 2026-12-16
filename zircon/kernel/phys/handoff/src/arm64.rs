@@ -108,7 +108,7 @@ impl ArchHandoff {
         // no concurrent write to `gPhysHandoff` occurs, and temporary hand-off memory backing
         // `self.psci_cpu_suspend_driver` remains mapped and unmodified for the lifetime of the
         // returned slice.
-        unsafe { self.psci_cpu_suspend_driver.as_slice() }
+        unsafe { self.psci_cpu_suspend_driver.as_ref() }
     }
 
     /// Returns the handed-off ARM SMMUv2 driver configurations.
@@ -125,7 +125,7 @@ impl ArchHandoff {
         // no concurrent write to `gPhysHandoff` occurs, and temporary hand-off memory backing
         // `self.arm_smmu_drivers` remains mapped and unmodified for the lifetime of the returned
         // slice.
-        unsafe { self.arm_smmu_drivers.as_slice() }
+        unsafe { self.arm_smmu_drivers.as_ref() }
     }
 
     /// Returns the handed-off ARM SMMUv3 driver configurations.
@@ -142,7 +142,7 @@ impl ArchHandoff {
         // no concurrent write to `gPhysHandoff` occurs, and temporary hand-off memory backing
         // `self.arm_smmu_v3_drivers` remains mapped and unmodified for the lifetime of the
         // returned slice.
-        unsafe { self.arm_smmu_v3_drivers.as_slice() }
+        unsafe { self.arm_smmu_v3_drivers.as_ref() }
     }
 
     /// Returns the handed-off Iris power CPU energy model domains.
@@ -159,6 +159,6 @@ impl ArchHandoff {
         // no concurrent write to `gPhysHandoff` occurs, and temporary hand-off memory backing
         // `self.iris_power_driver` remains mapped and unmodified for the lifetime of the returned
         // slice.
-        unsafe { self.iris_power_driver.as_slice() }
+        unsafe { self.iris_power_driver.as_ref() }
     }
 }

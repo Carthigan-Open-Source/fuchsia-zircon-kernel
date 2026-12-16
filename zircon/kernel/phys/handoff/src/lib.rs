@@ -274,13 +274,13 @@ impl Vmar {
         // SAFETY: Caller guarantees `self` is a valid `Vmar` initialized by `physboot`, no
         // concurrent write to `gPhysHandoff` occurs, and temporary hand-off memory backing
         // `self.mappings` remains mapped and unmodified for the lifetime of the returned slice.
-        unsafe { self.mappings.as_slice() }
+        unsafe { self.mappings.as_ref() }
     }
 }
 
 /// Compile-time check that `slice`'s element type (`elfldltl::Elf<>::Addr`) matches
 /// `unsafe extern "C" fn()` in size and alignment.
-fn assert_init_array_elem<T, L>(_: &Slice<T, L>) {
+fn assert_init_array_elem<T, S: Storage>(_: &Slice<T, S>) {
     const {
         assert!(size_of::<T>() == size_of::<unsafe extern "C" fn()>());
         assert!(align_of::<T>() == align_of::<unsafe extern "C" fn()>());
@@ -355,7 +355,7 @@ impl Handoff {
         // SAFETY: Caller guarantees `self` is a valid `Handoff` initialized by `physboot`, no
         // concurrent write to `gPhysHandoff` occurs, and temporary hand-off memory backing
         // `self.extra_vmos` remains mapped and unmodified for the lifetime of the returned slice.
-        unsafe { self.extra_vmos.as_slice() }
+        unsafe { self.extra_vmos.as_ref() }
     }
 
     /// Returns the kernel's virtual heap VMAR description, if any.
@@ -385,7 +385,7 @@ impl Handoff {
         // SAFETY: Caller guarantees `self` is a valid `Handoff` initialized by `physboot`, no
         // concurrent write to `gPhysHandoff` occurs, and temporary hand-off memory backing
         // `self.vmars` remains mapped and unmodified for the lifetime of the returned slice.
-        unsafe { self.vmars.as_slice() }
+        unsafe { self.vmars.as_ref() }
     }
 
     /// Returns the VMAR comprising all temporary hand-off mappings.
@@ -428,7 +428,7 @@ impl Handoff {
         // `memalloc::Range` is `#[repr(C)]` and layout-verified against C++ `memalloc::Range`, and
         // `physboot` (`HandoffMemoryType`) populates every element with an initialized valid Rust
         // `memalloc::Type` discriminant.
-        unsafe { self.memory.as_slice() }
+        unsafe { self.memory.as_ref() }
     }
 
     /// Returns special physical memory ranges (not normal RAM known to the PMM) reserved for
@@ -446,7 +446,7 @@ impl Handoff {
         // concurrent write to `gPhysHandoff` occurs, and temporary hand-off memory backing
         // `self.mmio_deny` remains mapped and unmodified for the lifetime of the returned slice.
         // `RegionSpan` is `#[repr(C)]` and layout-verified against `ralloc_region_t`.
-        unsafe { self.mmio_deny.as_slice() }
+        unsafe { self.mmio_deny.as_ref() }
     }
 
     /// Returns the raw pointer and node count of the handed-off CPU topology slice without
@@ -478,13 +478,16 @@ impl Handoff {
     ///
     /// # Safety
     ///
-    /// Must be called at most once during early boot so no aliasing references to the NVRAM range
-    /// are created.
+    /// Must be called at most once during early boot. While the returned slice is live, no other
+    /// `&` or `&mut` reference overlapping the NVRAM range may exist, and it must not be accessed
+    /// through any pointer not derived from the returned slice.
     #[inline]
     pub unsafe fn nvram(&self) -> &'static mut [u8] {
-        // SAFETY: Physboot maps NVRAM as a permanent writable RAM range for the life of the
-        // kernel, and caller guarantees exclusive access.
-        unsafe { self.nvram.as_mut_slice() }
+        // SAFETY: By `Slice`'s invariant, if `len` is nonzero, the pointer is aligned and points
+        // to `len` initialized bytes (otherwise `zr::slice_from_raw_parts_mut` ignores it);
+        // physboot maps NVRAM as writable RAM for the life of the kernel. Caller guarantees no
+        // other overlapping `&` or `&mut` reference or access through another pointer while live.
+        unsafe { zr::slice_from_raw_parts_mut(self.nvram.as_mut_ptr(), self.nvram.len()) }
     }
 
     /// Returns the handed-off EFI memory attributes table bytes.
@@ -498,7 +501,7 @@ impl Handoff {
     pub unsafe fn efi_memory_attributes(&self) -> &[u8] {
         // SAFETY: Caller guarantees no concurrent write to `gPhysHandoff` and that temporary
         // hand-off memory backing `self.efi_memory_attributes` remains mapped and unmodified.
-        unsafe { self.efi_memory_attributes.as_slice() }
+        unsafe { self.efi_memory_attributes.as_ref() }
     }
 
     /// Returns the permanent slice of mapped peripheral MMIO ranges.
@@ -506,6 +509,6 @@ impl Handoff {
     pub fn periph_ranges(&self) -> &'static [MappedMmioRange] {
         // SAFETY: `periph_ranges` points to permanent immutable hand-off memory initialized by
         // physboot before kernel entry.
-        unsafe { self.periph_ranges.as_slice() }
+        unsafe { self.periph_ranges.as_ref() }
     }
 }

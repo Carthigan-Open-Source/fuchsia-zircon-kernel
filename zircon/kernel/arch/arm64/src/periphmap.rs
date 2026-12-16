@@ -25,16 +25,6 @@ use mmio_ptr as _;
 #[cfg(console_enabled)]
 use zx_status::Status;
 
-#[cfg(console_enabled)]
-fn paddr_end(range: &MappedMmioRange) -> u64 {
-    range.paddr().wrapping_add(range.size_bytes() as u64)
-}
-
-#[cfg(console_enabled)]
-fn vaddr_end(range: &MappedMmioRange) -> usize {
-    range.vaddr().wrapping_add(range.size_bytes())
-}
-
 // Backed by permanent hand-off memory.
 static PERIPH_RANGES: AtomicPtr<MappedMmioRange> = AtomicPtr::new(core::ptr::null_mut());
 static PERIPH_RANGES_COUNT: AtomicUsize = AtomicUsize::new(0);
@@ -426,9 +416,9 @@ unsafe extern "C" fn cmd_peripheral_map(argc: c_int, argv: *const CmdArgs, _flag
             kprint!(
                 "Phys [{:016x}, {:016x}) ==> Virt [{:16p}, {:016x}) (len 0x{:08x})\n",
                 range.paddr(),
-                paddr_end(range),
+                range.paddr_end(),
                 range.vaddr(),
-                vaddr_end(range),
+                range.vaddr_end(),
                 range.size_bytes()
             );
         }

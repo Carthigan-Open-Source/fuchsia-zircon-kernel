@@ -53,6 +53,6 @@ impl BootConstants {
     pub fn elf_build_id(&'static self) -> &'static [u8] {
         // SAFETY: `elf_build_id` points directly into the ELF build ID note in immutable kernel
         // RODATA.
-        unsafe { self.elf_build_id.as_slice() }
+        unsafe { self.elf_build_id.as_ref() }
     }
 }

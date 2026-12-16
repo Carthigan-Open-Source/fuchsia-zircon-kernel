@@ -6,326 +6,564 @@
 
 //! Rust counterparts of the definitions in `<phys/handoff/ptr.h>`.
 
+use core::cmp::Ordering;
 use core::ffi::c_char;
 use core::fmt;
 use core::marker::PhantomData;
 use core::ptr::null_mut;
 
-use crate::sys::{Handoff, KernelImage, MappedMmioRange, Permanent, Physical, Temporary};
+use crate::Handoff;
+use crate::sys::{KernelImage, MappedMmioRange, Permanent, Physical, Temporary};
+
+mod sealed {
+    pub trait Sealed {}
+}
+
+/// Rust counterpart of the `PhysHandoffPtrLifetime` concept in
+/// `<phys/handoff/ptr.h>`: the marker types that classify the backing storage
+/// of a hand-off pointer.
+pub trait Storage: sealed::Sealed {}
+
+/// Kinds of [`Storage`] that stay mapped for the life of the kernel and that
+/// the kernel only ever reads through its hand-off pointers: [`Permanent`] and
+/// [`KernelImage`]. That leaves out [`Temporary`], whose memory is reclaimed
+/// when the hand-off ends, and [`Physical`], whose mappings are writable and
+/// may be of device memory.
+pub trait StaticStorage: Storage {}
+
+impl sealed::Sealed for Temporary {}
+impl sealed::Sealed for Permanent {}
+impl sealed::Sealed for KernelImage {}
+impl sealed::Sealed for Physical {}
+
+impl Storage for Temporary {}
+impl Storage for Permanent {}
+impl Storage for KernelImage {}
+impl Storage for Physical {}
+
+impl StaticStorage for Permanent {}
+impl StaticStorage for KernelImage {}
+
+pub type TemporaryPtr<T> = Ptr<T, Temporary>;
+pub type TemporarySlice<T> = Slice<T, Temporary>;
+
+pub type PermanentPtr<T> = Ptr<T, Permanent>;
+pub type PermanentSlice<T> = Slice<T, Permanent>;
+
+pub type KernelImagePtr<T> = Ptr<T, KernelImage>;
+pub type KernelImageSlice<T> = Slice<T, KernelImage>;
+
+pub type PhysicalPtr<T> = Ptr<T, Physical>;
+pub type PhysicalSlice<T> = Slice<T, Physical>;
 
 /// Rust counterpart of `PhysHandoffPtr<T, Lifetime>` in `<phys/handoff/ptr.h>`.
 ///
-/// Safety invariant: `ptr` is either null or a properly aligned pointer valid for lifetime `L`.
+/// A `Ptr` is an address handed off between physboot and the kernel, tagged
+/// with pointee type `T` and storage class `S`. It may be null for an absent
+/// optional pointee.
+///
+/// Safety invariant: if non-null, the address is aligned for `T` and points to
+/// a `T` in `S` storage initialized before the kernel proper is entered.
+/// Enforced on construction by physboot or [`Ptr::new`].
 #[repr(C)]
-pub struct Ptr<T, L> {
+pub struct Ptr<T, S: Storage> {
     ptr: *mut T,
-    _lifetime: PhantomData<L>,
+    _storage: PhantomData<S>,
 }
 
-impl<T, L> Copy for Ptr<T, L> {}
+impl<T, S: Storage> Copy for Ptr<T, S> {}
 
-impl<T, L> Clone for Ptr<T, L> {
+impl<T, S: Storage> Clone for Ptr<T, S> {
     #[inline]
     fn clone(&self) -> Self {
         *self
     }
 }
 
-impl<T, L> fmt::Debug for Ptr<T, L> {
+impl<T, S: Storage> Default for Ptr<T, S> {
+    #[inline]
+    fn default() -> Self {
+        Self::null()
+    }
+}
+
+impl<T, S: Storage> PartialEq for Ptr<T, S> {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.ptr == other.ptr
+    }
+}
+
+impl<T, S: Storage> Eq for Ptr<T, S> {}
+
+impl<T, S: Storage> PartialOrd for Ptr<T, S> {
+    #[inline]
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl<T, S: Storage> Ord for Ptr<T, S> {
+    #[inline]
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.ptr.cmp(&other.ptr)
+    }
+}
+
+impl<T, S: Storage> fmt::Debug for Ptr<T, S> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_tuple("Ptr").field(&self.ptr).finish()
     }
 }
 
-impl<T, L> Ptr<T, L> {
-    /// Constructs a null handoff pointer.
+impl<T, S: Storage> Ptr<T, S> {
+    /// Constructs a null hand-off pointer.
     #[inline]
     pub const fn null() -> Self {
-        Self { ptr: null_mut(), _lifetime: PhantomData }
+        Self { ptr: null_mut(), _storage: PhantomData }
     }
 
-    /// Returns the raw pointer as `*const T` without dereferencing it.
+    /// Returns whether this is a null pointer.
     #[inline]
-    const fn as_raw(&self) -> *const T {
-        self.ptr.cast_const()
+    pub const fn is_null(&self) -> bool {
+        self.ptr.is_null()
     }
 
-    /// Returns the raw pointer as `*mut T` without dereferencing it.
+    /// Returns the address pointed to.
     #[inline]
-    const fn as_raw_mut(&self) -> *mut T {
-        self.ptr
+    pub fn addr(&self) -> usize {
+        self.ptr.addr()
     }
 }
 
 impl<T> Ptr<T, Temporary> {
-    /// Returns the underlying pointer after asserting that temporary handoff memory has not ended.
+    /// Returns the underlying pointer, which is only valid until the hand-off
+    /// ends.
     ///
     /// # Safety
     ///
-    /// The caller must ensure this is not called concurrently with `post_handoff_bootstrap` or
-    /// `end_handoff` mutating `gPhysHandoff`.
+    /// Must not race with a write to `gPhysHandoff`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `gPhysHandoff` is null (before hand-off starts or after it
+    /// ends).
     #[inline]
     pub unsafe fn as_ptr(&self) -> *const T {
         assert!(
-            // SAFETY: Caller guarantees no concurrent write to `gPhysHandoff` is in progress.
+            // SAFETY: Caller guarantees no concurrent write to `gPhysHandoff`
+            // is in progress.
             !unsafe { Handoff::as_ptr() }.is_null(),
             "Pointer no longer valid; phys hand-off has already ended!"
         );
         self.ptr.cast_const()
     }
 
-    /// Borrows the pointee if non-null.
+    /// Borrows the pointee, if this is non-null.
     ///
     /// # Safety
     ///
-    /// The caller must ensure no concurrent write to `gPhysHandoff` occurs, and that if non-null,
-    /// `self` was initialized by physboot to point to a properly aligned, initialized `T` in
-    /// temporary hand-off memory that remains mapped and unmodified for the returned lifetime.
+    /// The caller must ensure that:
+    ///
+    /// * this does not race with a write to `gPhysHandoff`;
+    /// * while the returned reference is live, no overlapping `&mut` reference
+    ///   exists and the pointee is not mutated;
+    /// * the returned reference does not remain live after the hand-off ends.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `gPhysHandoff` is null (before hand-off starts or after it
+    /// ends).
     #[inline]
     pub unsafe fn as_ref(&self) -> Option<&T> {
-        // SAFETY: Caller guarantees no concurrent write to `gPhysHandoff` is in progress.
+        // SAFETY: Caller guarantees no concurrent write to `gPhysHandoff`.
         let ptr = unsafe { self.as_ptr() };
-        // SAFETY: Caller guarantees that if `ptr` is non-null it is properly aligned and points to
-        // an initialized `T` that remains mapped and unmodified for the returned lifetime.
+        // SAFETY: By `Ptr`'s invariant, if non-null, `ptr` is aligned and
+        // points to an initialized `T`. Caller guarantees no overlapping `&mut`
+        // or mutation, and that the reference does not outlive hand-off.
         unsafe { ptr.as_ref() }
     }
 }
 
-impl<T> Ptr<T, Permanent> {
-    /// Returns the underlying permanent handoff pointer.
+impl<T, S: StaticStorage> Ptr<T, S> {
+    /// Returns the underlying pointer, which stays valid for the life of the
+    /// kernel.
     #[inline]
     pub const fn as_ptr(&self) -> *const T {
         self.ptr.cast_const()
+    }
+
+    /// Borrows the pointee, if this is non-null.
+    ///
+    /// # Safety
+    ///
+    /// While the returned reference is live, no overlapping `&mut` reference
+    /// may exist and the pointee must not be mutated.
+    #[inline]
+    pub unsafe fn as_ref(&self) -> Option<&'static T> {
+        // SAFETY: By `Ptr`'s invariant, if non-null, the pointer is aligned and
+        // points to an initialized `T`; `S: StaticStorage` keeps it mapped for
+        // the life of the kernel. Caller guarantees no overlapping `&mut` or
+        // mutation while live.
+        unsafe { self.as_ptr().as_ref() }
     }
 }
 
 impl<T> Ptr<T, KernelImage> {
-    /// Constructs a kernel-image handoff pointer from a pointer into the kernel's own load image.
+    /// Constructs a kernel-image hand-off pointer from a pointer into the
+    /// kernel's own load image. In particular, this is used for populating
+    /// `kZirconAbiSpec` in a `const` initializer.
+    ///
+    /// `Ptr<T, KernelImage>` only exposes read-only accessors. Any write to
+    /// the target happens before the kernel starts, outside of the kernel's
+    /// own mappings.
     ///
     /// # Safety
     ///
-    /// The caller must ensure `ptr` is non-null, properly aligned for `T`, and points inside the
-    /// kernel's own load image (RODATA, RELRO, text, or BSS) that physboot relocates before
-    /// kernel entry.
-    #[inline]
-    pub const unsafe fn new_kernel_image(ptr: *const T) -> Self {
-        Self { ptr: ptr.cast_mut(), _lifetime: PhantomData }
-    }
-
-    /// Returns the underlying kernel-image pointer.
-    #[inline]
-    pub const fn as_ptr(&self) -> *const T {
-        self.ptr.cast_const()
+    /// The caller must uphold the safety invariant of [`Ptr`]: `ptr` must be
+    /// non-null, properly aligned for `T`, and point to a `T` within the
+    /// kernel's own load image that is initialized by the time the kernel
+    /// proper is entered.
+    pub const unsafe fn new(ptr: *const T) -> Self {
+        Self { ptr: ptr.cast_mut(), _storage: PhantomData }
     }
 }
 
-/// Rust counterpart of `PhysHandoffSpan<T, Lifetime>` in `<phys/handoff/ptr.h>`.
+impl<T> Ptr<T, Physical> {
+    /// Returns the underlying pointer, which stays valid and writable for the
+    /// life of the kernel. Accesses to device memory must be volatile.
+    #[inline]
+    pub const fn as_mut_ptr(&self) -> *mut T {
+        self.ptr
+    }
+}
+
+/// Rust counterpart of `PhysHandoffSpan<T, Lifetime>` in
+/// `<phys/handoff/ptr.h>`.
 ///
-/// Safety invariant: instances are constructed only by physboot/FFI with `(ptr, size)` pairs
-/// valid for lifetime `L` (or empty with `size == 0`).
+/// A `Slice` is an address and an element count handed off by physboot, tagged
+/// with element type `T` and storage class `S`.
+///
+/// Safety invariant: if the count is nonzero, the address is aligned for `T`
+/// and points to that many consecutive `T`s in `S` storage, initialized before
+/// the kernel proper is entered. Enforced on construction by physboot.
 #[repr(C)]
-pub struct Slice<T, L> {
-    ptr: Ptr<T, L>,
+pub struct Slice<T, S: Storage> {
+    ptr: Ptr<T, S>,
     size: usize,
 }
 
-impl<T, L> Copy for Slice<T, L> {}
+impl<T, S: Storage> Copy for Slice<T, S> {}
 
-impl<T, L> Clone for Slice<T, L> {
+impl<T, S: Storage> Clone for Slice<T, S> {
     #[inline]
     fn clone(&self) -> Self {
         *self
     }
 }
 
-impl<T, L> fmt::Debug for Slice<T, L> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Slice").field("ptr", &self.ptr).field("size", &self.size).finish()
+impl<T, S: Storage> Default for Slice<T, S> {
+    #[inline]
+    fn default() -> Self {
+        Self { ptr: Ptr::null(), size: 0 }
     }
 }
 
-impl<T, L> Slice<T, L> {
-    /// Returns the number of elements in the slice.
+impl<T, S: Storage> PartialEq for Slice<T, S> {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.ptr == other.ptr && self.size == other.size
+    }
+}
+
+impl<T, S: Storage> Eq for Slice<T, S> {}
+
+impl<T, S: Storage> PartialOrd for Slice<T, S> {
+    #[inline]
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl<T, S: Storage> Ord for Slice<T, S> {
+    #[inline]
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.ptr.cmp(&other.ptr).then(self.size.cmp(&other.size))
+    }
+}
+
+impl<T, S: Storage> fmt::Debug for Slice<T, S> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self { ptr, size } = self;
+        f.debug_struct("Slice").field("ptr", ptr).field("size", size).finish()
+    }
+}
+
+impl<T, S: Storage> Slice<T, S> {
+    /// Returns the number of elements.
     #[inline]
     pub const fn len(&self) -> usize {
         self.size
     }
 
-    /// Returns whether the slice has zero elements.
+    /// Returns whether there are no elements.
     #[inline]
     pub const fn is_empty(&self) -> bool {
         self.size == 0
     }
 
-    /// Returns the raw base pointer without checking handoff lifetime.
+    /// Returns the size in bytes of the memory that the elements occupy.
     #[inline]
-    const fn as_raw_ptr(&self) -> *const T {
-        self.ptr.as_raw()
+    pub const fn size_bytes(&self) -> usize {
+        self.size * size_of::<T>()
+    }
+
+    /// Returns the address of the first element.
+    #[inline]
+    pub fn addr(&self) -> usize {
+        self.ptr.addr()
     }
 }
 
 impl<T> Slice<T, Temporary> {
-    /// Returns the raw pointer and element count after verifying handoff is still active.
+    /// Returns the pointer to the first element, which is only valid until the
+    /// hand-off ends.
     ///
     /// # Safety
     ///
-    /// The caller must ensure this is not called concurrently with `post_handoff_bootstrap` or
-    /// `end_handoff` mutating `gPhysHandoff`.
+    /// Must not race with a write to `gPhysHandoff`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `gPhysHandoff` is null (before hand-off starts or after it
+    /// ends).
     #[inline]
-    pub unsafe fn as_raw_parts(&self) -> (*const T, usize) {
-        // SAFETY: Caller guarantees no concurrent write to `gPhysHandoff` is in progress.
-        (unsafe { self.ptr.as_ptr() }, self.size)
+    pub unsafe fn as_ptr(&self) -> *const T {
+        // SAFETY: Caller guarantees no concurrent write to `gPhysHandoff`.
+        unsafe { self.ptr.as_ptr() }
     }
 
-    /// Borrows the temporary handoff slice as a `&[T]`.
+    /// Returns the pointer to the first element and the element count. The
+    /// pointer is only valid until the hand-off ends.
     ///
     /// # Safety
     ///
-    /// The caller must ensure no concurrent write to `gPhysHandoff` occurs, and that if non-empty,
-    /// `self` was initialized by physboot with `self.len()` contiguous, properly aligned, valid
-    /// `T` elements in temporary hand-off memory that remains mapped and unmodified for the
-    /// lifetime of the returned slice.
+    /// Must not race with a write to `gPhysHandoff`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `gPhysHandoff` is null (before hand-off starts or after it
+    /// ends).
     #[inline]
-    pub unsafe fn as_slice(&self) -> &[T] {
-        // SAFETY: Caller guarantees no concurrent write to `gPhysHandoff` is in progress.
+    pub unsafe fn as_raw_parts(&self) -> (*const T, usize) {
+        // SAFETY: Caller guarantees no concurrent write to `gPhysHandoff`.
+        (unsafe { self.as_ptr() }, self.size)
+    }
+
+    /// Borrows the elements as a `&[T]`.
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure that:
+    ///
+    /// * this does not race with a write to `gPhysHandoff`;
+    /// * while the returned slice is live, no overlapping `&mut` reference
+    ///   exists and the elements are not mutated;
+    /// * the returned slice does not remain live after the hand-off ends.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `gPhysHandoff` is null (before hand-off starts or after it
+    /// ends).
+    #[inline]
+    pub unsafe fn as_ref(&self) -> &[T] {
+        // SAFETY: Caller guarantees no concurrent write to `gPhysHandoff`.
         let (ptr, len) = unsafe { self.as_raw_parts() };
-        // SAFETY: Caller guarantees `ptr` points to `len` contiguous, aligned, initialized `T`
-        // elements that remain mapped and unmodified for the returned lifetime;
-        // `zr::slice_from_raw_parts` handles empty null slices.
+        // SAFETY: By `Slice`'s invariant, if `len` is nonzero, `ptr` is aligned
+        // and points to `len` consecutive initialized `T`s; otherwise
+        // `zr::slice_from_raw_parts` ignores `ptr`. Caller guarantees no
+        // overlapping `&mut` or mutation, and that the slice does not outlive
+        // hand-off.
         unsafe { zr::slice_from_raw_parts(ptr, len) }
     }
 }
 
-impl<T> Slice<T, Permanent> {
-    /// Returns the underlying permanent handoff pointer.
+impl<T, S: StaticStorage> Slice<T, S> {
+    /// Returns the pointer to the first element, which stays valid for the life
+    /// of the kernel.
     #[inline]
     pub const fn as_ptr(&self) -> *const T {
         self.ptr.as_ptr()
     }
 
-    /// Borrows the permanent handoff slice as a `'static` `&[T]`.
+    /// Borrows the elements as a `'static` `&[T]`.
     ///
     /// # Safety
     ///
-    /// The slice must have been initialized by physboot with `self.len()` valid `T` elements in
-    /// permanent hand-off memory that is never mutated afterward.
+    /// While the returned slice is live, no overlapping `&mut` reference may
+    /// exist and the elements must not be mutated.
     #[inline]
-    pub unsafe fn as_slice(&self) -> &'static [T] {
-        // SAFETY: Caller guarantees physboot populated `self.size` valid `T` elements in permanent
-        // hand-off memory; `zr::slice_from_raw_parts` handles empty null slices.
-        unsafe { zr::slice_from_raw_parts(self.ptr.as_ptr(), self.size) }
-    }
-}
-
-impl<T> Slice<T, KernelImage> {
-    /// Returns the underlying kernel-image pointer.
-    #[inline]
-    pub const fn as_ptr(&self) -> *const T {
-        self.ptr.as_ptr()
-    }
-
-    /// Borrows the kernel-image slice as a `'static` `&[T]`.
-    ///
-    /// # Safety
-    ///
-    /// The slice must have been initialized by physboot with `self.len()` valid `T` elements inside
-    /// immutable kernel RODATA/RELRO.
-    #[inline]
-    pub unsafe fn as_slice(&self) -> &'static [T] {
-        // SAFETY: Caller guarantees physboot populated `self.size` valid `T` elements in immutable
-        // kernel image memory; `zr::slice_from_raw_parts` handles empty null slices.
-        unsafe { zr::slice_from_raw_parts(self.ptr.as_ptr(), self.size) }
+    pub unsafe fn as_ref(&self) -> &'static [T] {
+        // SAFETY: By `Slice`'s invariant, if `self.size` is nonzero, the
+        // pointer is aligned and points to `self.size` consecutive initialized
+        // `T`s; otherwise `zr::slice_from_raw_parts` ignores it.
+        // `S: StaticStorage` keeps it mapped for the life of the kernel. Caller
+        // guarantees no overlapping `&mut` or mutation while live.
+        unsafe { zr::slice_from_raw_parts(self.as_ptr(), self.size) }
     }
 }
 
 impl<T> Slice<T, Physical> {
-    /// Borrows the physical slice as a mutable `'static` `&mut [T]`.
-    ///
-    /// # Safety
-    ///
-    /// The caller must guarantee exclusive access to the physical range for `'static` (called at
-    /// most once, with no aliasing references), that the range backs normal mapped writable RAM
-    /// (not device MMIO), and that every element is properly aligned, initialized, and valid for
-    /// `T`.
+    /// Returns the pointer to the first element, which stays valid and writable
+    /// for the life of the kernel. Accesses to device memory must be volatile.
     #[inline]
-    pub unsafe fn as_mut_slice(&self) -> &'static mut [T] {
-        // SAFETY: Caller guarantees exclusive `'static` access to `self.size` contiguous, aligned,
-        // initialized `T` elements in mapped writable RAM; `zr::slice_from_raw_parts_mut` handles
-        // empty null slices.
-        unsafe { zr::slice_from_raw_parts_mut(self.ptr.as_raw_mut(), self.size) }
+    pub const fn as_mut_ptr(&self) -> *mut T {
+        self.ptr.as_mut_ptr()
     }
 }
 
 /// Rust counterpart of `PhysHandoffString<Lifetime>` in `<phys/handoff/ptr.h>`.
 ///
-/// Safety invariant: instances are constructed only by physboot/FFI with byte slices valid for
-/// lifetime `L`.
+/// A `Str` is a [`Slice`] of bytes, with the same safety invariant. The bytes
+/// are not necessarily UTF-8.
 #[repr(C)]
-pub struct Str<L> {
-    slice: Slice<c_char, L>,
+pub struct Str<S: Storage> {
+    slice: Slice<c_char, S>,
 }
 
-impl<L> Copy for Str<L> {}
+impl<S: Storage> Copy for Str<S> {}
 
-impl<L> Clone for Str<L> {
+impl<S: Storage> Clone for Str<S> {
     #[inline]
     fn clone(&self) -> Self {
         *self
     }
 }
 
-impl<L> fmt::Debug for Str<L> {
+impl<S: Storage> Default for Str<S> {
+    #[inline]
+    fn default() -> Self {
+        Self { slice: Slice::default() }
+    }
+}
+
+impl<S: Storage> fmt::Debug for Str<S> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_tuple("Str").field(&self.slice).finish()
     }
 }
 
-impl Str<Permanent> {
-    /// Returns the permanent handoff string bytes as a `'static` slice.
+impl<S: Storage> Str<S> {
+    /// Returns the length of the string in bytes.
+    #[inline]
+    pub const fn len(&self) -> usize {
+        self.slice.len()
+    }
+
+    /// Returns whether the string is empty.
+    #[inline]
+    pub const fn is_empty(&self) -> bool {
+        self.slice.is_empty()
+    }
+}
+
+impl<S: StaticStorage> Str<S> {
+    /// Returns the string bytes as a `'static` slice.
     ///
     /// # Safety
     ///
-    /// The string must have been populated by physboot in permanent immutable hand-off memory.
+    /// While the returned slice is live, no overlapping `&mut` reference may
+    /// exist and the bytes must not be mutated.
     #[inline]
     pub unsafe fn as_bytes(&self) -> &'static [u8] {
-        // SAFETY: `c_char` and `u8` have identical size and alignment (1), and caller guarantees
-        // physboot populated `self.slice.len()` initialized bytes in permanent hand-off memory.
-        unsafe { zr::slice_from_raw_parts(self.slice.as_ptr().cast::<u8>(), self.slice.len()) }
+        let (ptr, len) = (self.slice.as_ptr().cast::<u8>(), self.slice.len());
+        // SAFETY: `c_char` and `u8` share size, alignment (1), and full bit
+        // validity. By `Slice`'s invariant, if `len` is nonzero, `ptr` points
+        // to `len` initialized bytes; otherwise `zr::slice_from_raw_parts`
+        // ignores it. `S: StaticStorage` keeps it mapped for the life of the
+        // kernel. Caller guarantees no overlapping `&mut` or mutation while
+        // live.
+        unsafe { zr::slice_from_raw_parts(ptr, len) }
     }
 }
 
 impl Str<Temporary> {
-    /// Returns the raw byte pointer and length after verifying handoff is still active.
+    /// Returns the pointer to the first byte and the length in bytes. The
+    /// pointer is only valid until the hand-off ends.
     ///
     /// # Safety
     ///
-    /// The caller must ensure this is not called concurrently with `post_handoff_bootstrap` or
-    /// `end_handoff` mutating `gPhysHandoff`.
+    /// Must not race with a write to `gPhysHandoff`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `gPhysHandoff` is null (before hand-off starts or after it
+    /// ends).
     #[inline]
     pub unsafe fn as_raw_parts(&self) -> (*const u8, usize) {
-        // SAFETY: Caller guarantees no concurrent write to `gPhysHandoff` is in progress.
+        // SAFETY: Caller guarantees no concurrent write to `gPhysHandoff`.
         let (ptr, len) = unsafe { self.slice.as_raw_parts() };
         (ptr.cast::<u8>(), len)
+    }
+
+    /// Borrows the temporary hand-off string bytes.
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure that:
+    ///
+    /// * this does not race with a write to `gPhysHandoff`;
+    /// * while the returned slice is live, no overlapping `&mut` reference
+    ///   exists and the bytes are not mutated;
+    /// * the returned slice does not remain live after the hand-off ends.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `gPhysHandoff` is null (before hand-off starts or after it
+    /// ends).
+    #[inline]
+    pub unsafe fn as_bytes(&self) -> &[u8] {
+        // SAFETY: Caller guarantees no concurrent write to `gPhysHandoff`.
+        let (ptr, len) = unsafe { self.as_raw_parts() };
+        // SAFETY: `c_char` and `u8` share size, alignment (1), and full bit
+        // validity. By `Slice`'s invariant, if `len` is nonzero, `ptr` points
+        // to `len` initialized bytes; otherwise `zr::slice_from_raw_parts`
+        // ignores it. Caller guarantees no overlapping `&mut` or mutation, and
+        // that the slice does not outlive hand-off.
+        unsafe { zr::slice_from_raw_parts(ptr, len) }
     }
 }
 
 impl MappedMmioRange {
+    /// Returns the size in bytes of this mapped MMIO range.
+    #[inline]
+    pub const fn size_bytes(&self) -> usize {
+        self.span_.size_bytes()
+    }
+
     /// Returns the base physical address of this mapped MMIO range.
     #[inline]
     pub const fn paddr(&self) -> u64 {
         self.paddr_
     }
 
-    /// Returns the base virtual address of this mapped MMIO range, exposing its pointer
-    /// provenance for downstream MMIO address translation.
+    /// Returns the physical address just past the end of this mapped MMIO
+    /// range.
     #[inline]
-    pub fn vaddr(&self) -> usize {
-        self.span_.as_raw_ptr().expose_provenance()
+    pub const fn paddr_end(&self) -> u64 {
+        self.paddr_ + self.size_bytes() as u64
     }
 
-    /// Returns the size in bytes of this mapped MMIO range.
+    /// Returns the base virtual address of this mapped MMIO range, exposing its
+    /// pointer provenance for downstream MMIO address translation.
     #[inline]
-    pub const fn size_bytes(&self) -> usize {
-        self.span_.len()
+    pub fn vaddr(&self) -> usize {
+        self.span_.as_mut_ptr().expose_provenance()
+    }
+
+    /// Returns the virtual address just past the end of this mapped MMIO range.
+    #[inline]
+    pub fn vaddr_end(&self) -> usize {
+        self.vaddr() + self.size_bytes()
     }
 }

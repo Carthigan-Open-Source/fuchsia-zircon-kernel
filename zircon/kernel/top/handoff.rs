@@ -205,24 +205,27 @@ static ZIRCON_ABI_SPEC: SyncZirconAbiSpec = SyncZirconAbiSpec(ZirconAbiSpec {
     #[cfg(not(sanitize = "safestack"))]
     unsafe_stack: NO_STACK,
     entry: Some(PhysbootHandoff),
-    // SAFETY: `BOOT_CONSTANTS` (`kBootConstants`) is a symbol in the kernel's `.rodata` image.
-    boot_constants: unsafe { phys_handoff::Ptr::new_kernel_image(&raw const BOOT_CONSTANTS) },
+    // SAFETY: `BOOT_CONSTANTS` (`kBootConstants`) is non-null, resides in the kernel's `.rodata`
+    // aligned to `BootConstants` via `.balign` below, and is initialized by physboot before kernel
+    // entry.
+    boot_constants: unsafe { phys_handoff::KernelImagePtr::new(&raw const BOOT_CONSTANTS) },
     kernel_aspace_base: crate::arch_rs::KERNEL_ASPACE_BASE as u64,
     kernel_aspace_size: crate::arch_rs::KERNEL_ASPACE_SIZE as u64,
     #[cfg(any(lk_debuglevel = "2", lk_debuglevel_gt2))]
     // Without debug support, this stays null and physboot will panic if the
     // `kernel.debug.boot-spin` boot option is used.
-    // SAFETY: `DEBUG_BOOT_SPIN_READY` (`gDebugBootSpinReady`) is a `#[repr(transparent)]` wrapper
-    // over `UnsafeCell<u8>` (1-byte size/alignment matching `bool`) in the kernel image; physboot
-    // only prints its relocated address and never reads it as a Rust `bool`.
+    // SAFETY: `DEBUG_BOOT_SPIN_READY` (`gDebugBootSpinReady`) is non-null, lives in the kernel
+    // image, and is a zero-initialized `#[repr(transparent)]` wrapper over `UnsafeCell<u8>`
+    // (matching the 1-byte size and alignment of `bool`).
     debug_boot_spin_ready: unsafe {
-        phys_handoff::Ptr::new_kernel_image((&raw const DEBUG_BOOT_SPIN_READY).cast::<bool>())
+        phys_handoff::KernelImagePtr::new((&raw const DEBUG_BOOT_SPIN_READY).cast::<bool>())
     },
     #[cfg(not(any(lk_debuglevel = "2", lk_debuglevel_gt2)))]
-    debug_boot_spin_ready: phys_handoff::Ptr::null(),
+    debug_boot_spin_ready: phys_handoff::KernelImagePtr::null(),
     // This is just handy for physboot to be able to print out.
-    // SAFETY: `__text_start` is a linker-defined symbol at the start of the kernel's `.text`.
-    text_start: unsafe { phys_handoff::Ptr::new_kernel_image((&raw const __text_start).cast::<u8>()) },
+    // SAFETY: `__text_start` is a non-null, 1-byte-aligned pointer to the start of the kernel's
+    // initialized `.text` section.
+    text_start: unsafe { phys_handoff::KernelImagePtr::new((&raw const __text_start).cast::<u8>()) },
     always_bypass_debuglog: cfg!(enable_kernel_ll_debug),
     kernel_debug_level: KERNEL_DEBUG_LEVEL,
 });
