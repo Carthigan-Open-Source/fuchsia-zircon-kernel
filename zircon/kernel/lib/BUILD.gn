@@ -51,6 +51,7 @@ all_libs = [
   "instrumentation",
   "io",
   "jtrace",
+  "kcmd",
   "kconcurrent",
   "ksync",
   "ktl",
