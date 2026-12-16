@@ -1408,21 +1408,24 @@ impl<T> SingleCache<T> {
 }
 
 /// The pinned per-CPU caches of a `PerCpuCache<T>`.
+///
+/// Each `ObjectCache<T, Single>` is `MAX_CACHE_LINE`-aligned with a `MAX_CACHE_LINE`-multiple
+/// stride (asserted on `SingleCache` / `ObjectCache<(), Single>` above) to prevent false sharing
+/// between adjacent CPUs.
 type CpuCaches<T> = Pin<Box<[ObjectCache<T, Single>]>>;
 
 /// Internal implementation of `ObjectCache<T, PerCpu>`.
 pub struct PerCpuCache<T> {
-    processor_count: usize,
     cpu_caches: CpuCaches<T>,
 }
 
-// SAFETY: `processor_count` is an immutable `usize`, each element of `cpu_caches` is
-// `ObjectCache<T, Single>` (`Send + Sync` when `T: Send`), and dropping `cpu_caches` on another
-// thread frees its backing buffer through thread-safe `kalloc::DefaultAllocator`.
-unsafe impl<T: Send> Send for PerCpuCache<T> {}
-// SAFETY: `processor_count` is immutable and shared access to `PerCpuCache` delegates solely to
-// per-CPU `ObjectCache<T, Single>` instances, which are `Sync` when `T: Send`.
-unsafe impl<T: Send> Sync for PerCpuCache<T> {}
+const _: () = {
+    const fn assert_send_sync<T: Send>() {
+        const fn check<U: Send + Sync>() {}
+        let _ = check::<PerCpuCache<T>>;
+    }
+    let _ = assert_send_sync::<usize>;
+};
 
 /// A page-sized slab allocator cache for objects of type `T`.
 ///
@@ -1584,7 +1587,7 @@ impl<T> ObjectCache<T, PerCpu> {
         })
         .map_err(|_| Status::NO_MEMORY)?;
 
-        Ok(Self { inner: PerCpuCache { processor_count, cpu_caches } })
+        Ok(Self { inner: PerCpuCache { cpu_caches } })
     }
 
     /// Allocates an instance of `T` from the current CPU's slab cache and initializes it in place
@@ -1594,7 +1597,6 @@ impl<T> ObjectCache<T, PerCpu> {
         E: From<Status>,
     {
         let current_cpu = curr_cpu_num() as usize;
-        debug_assert!(current_cpu < self.inner.processor_count);
         self.inner.cpu_caches[current_cpu].allocate_init(init)
     }
 
@@ -1602,8 +1604,8 @@ impl<T> ObjectCache<T, PerCpu> {
     #[cfg(ktest)]
     fn slab_count(&self) -> usize {
         let mut count = 0;
-        for i in 0..self.inner.processor_count {
-            count += self.inner.cpu_caches[i].slab_count();
+        for cache in self.inner.cpu_caches.iter() {
+            count += cache.slab_count();
         }
         count
     }
