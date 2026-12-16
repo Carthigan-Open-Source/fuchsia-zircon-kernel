@@ -1,0 +1,87 @@
+# Copyright 2017 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+# LINT.IfChange
+
+# In $default_toolchain, this is not used directly.  Instead, these headers are
+# also copied by //zircon/public/sysroot and then found implicitly.  For other
+# toolchains, this target is used in $deps (either explicitly in targets or via
+# ${toolchain_variant.source_deps}) of targets that use them or in $public_deps
+# of library or source_set() targets whose $public headers refer to them.
+#
+# source_set() is a template that adds ${toolchain_variant.source_deps} to
+# $deps...which will reach back here.  So this must use basic_source_set() to
+# ensure no implicit effects.
+basic_source_set("public") {
+  public = [
+    "zircon/analyzer.h",
+    "zircon/availability.h",
+    "zircon/availability_levels.inc",
+    "zircon/boot/crash-reason.h",
+    "zircon/compiler.h",
+    "zircon/device/audio.h",
+    "zircon/device/intel-hda.h",
+    "zircon/errors.h",
+    "zircon/features.h",
+    "zircon/fidl.h",
+    "zircon/hw/debug/arm64.h",
+    "zircon/hw/debug/x86.h",
+    "zircon/hw/gpt.h",
+    "zircon/limits.h",
+    "zircon/listnode.h",
+    "zircon/processargs.h",
+    "zircon/rights.h",
+    "zircon/string_view.h",
+    "zircon/syscalls-next.h",
+    "zircon/syscalls.h",
+    "zircon/syscalls/clock.h",
+    "zircon/syscalls/debug.h",
+    "zircon/syscalls/exception.h",
+    "zircon/syscalls/gen/cdecls-next.inc",
+    "zircon/syscalls/gen/cdecls.inc",
+    "zircon/syscalls/gen/testonly-cdecls.inc",
+    "zircon/syscalls/hypervisor.h",
+    "zircon/syscalls/iob.h",
+    "zircon/syscalls/iommu.h",
+    "zircon/syscalls/log.h",
+    "zircon/syscalls/object.h",
+    "zircon/syscalls/policy.h",
+    "zircon/syscalls/port.h",
+    "zircon/syscalls/profile.h",
+    "zircon/syscalls/resource.h",
+    "zircon/syscalls/rseq.h",
+    "zircon/syscalls/sampler.h",
+    "zircon/syscalls/scheduler.h",
+    "zircon/syscalls/smc.h",
+    "zircon/syscalls/system.h",
+    "zircon/syscalls/types.h",
+    "zircon/testonly-syscalls.h",
+    "zircon/time.h",
+    "zircon/tls.h",
+    "zircon/types.h",
+  ]
+
+  # Since this doesn't actually compile any code, don't let it contribute any
+  # implicit link inputs from default configs.
+  configs = []
+
+  public_configs = [ ":public.config" ]
+}
+
+config("public.config") {
+  visibility = [ ":*" ]
+  include_dirs = [ "." ]
+}
+
+# In-tree-only device header excluded from the exported SDK sysroot
+# (`no_export = true` in //sdk/lib/c/sysroot_entries.gni).
+basic_source_set("intel-hda") {
+  visibility = [ "//src/media/audio/*" ]
+  public = [ "zircon/device/intel-hda.h" ]
+  configs = []
+  if (!is_fuchsia) {
+    public_deps = [ ":public" ]
+  }
+}
+# LINT.ThenChange(BUILD.bazel)

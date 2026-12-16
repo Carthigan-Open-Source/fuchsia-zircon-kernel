@@ -1,0 +1,45 @@
+# Copyright 2020 The Fuchsia Authors
+#
+# Use of this source code is governed by a MIT-style
+# license that can be found in the LICENSE file or at
+# https://opensource.org/licenses/MIT
+
+import("//zircon/kernel/kernel_rust_mod.gni")
+
+group("root_resource_filter") {
+  public_deps = [ ":root_resource_filter_rs" ]
+}
+
+kernel_rust_mod("root_resource_filter_rs") {
+  output_name = "root_resource_filter"
+  source_root = "src/mod.rs"
+  sources = [ "src/mod.rs" ]
+  deps = [
+    "//sdk/rust/zx-types",
+    "//src/lib/zr",
+    "//third_party/rust_crates:pin-init",
+    "//zircon/kernel/lib/debug",
+    "//zircon/kernel/lib/init:init_rust",
+    "//zircon/kernel/lib/page:page-rs",
+    "//zircon/kernel/phys/handoff:handoff-rs",
+    "//zircon/kernel/phys/lib/memalloc:memalloc-rs",
+    "//zircon/system/ulib/region-alloc/rust:region-alloc",
+  ]
+  test_deps = [ "//zircon/kernel/lib/unittest:unittest-rs" ]
+}
+
+group("tests") {
+  testonly = true
+}
+
+group("kernel-tests") {
+  testonly = true
+}
+
+group("phys-tests") {
+  testonly = true
+}
+
+group("boot_tests") {
+  testonly = true
+}

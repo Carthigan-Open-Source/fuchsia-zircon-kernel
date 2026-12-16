@@ -1,0 +1,290 @@
+// Copyright 2017 The Fuchsia Authors
+//
+// Use of this source code is governed by a MIT-style
+// license that can be found in the LICENSE file or at
+// https://opensource.org/licenses/MIT
+
+#ifndef ZIRCON_KERNEL_ARCH_ARM64_INCLUDE_ARCH_ARM64_HYPERVISOR_EL2_STATE_H_
+#define ZIRCON_KERNEL_ARCH_ARM64_INCLUDE_ARCH_ARM64_HYPERVISOR_EL2_STATE_H_
+
+#include <lib/arch/arm64/system-asm.h>
+#include <zircon/compiler.h>
+
+// clang-format off
+
+#ifndef __ASSEMBLER__
+#define BIT_32(bit)         (1u << bit)
+#define BIT_64(bit)         (1ul << bit)
+#else
+#define BIT_32(bit)         (0x1 << bit)
+#define BIT_64(bit)         (0x1 << bit)
+#endif
+
+#define SCTLR_EL1_RES1      0x00500800
+#define SCTLR_EL2_RES1      0x30c50830
+
+#define FS_Q0               0
+#define FS_Q(num)           (FS_Q0 + ((num) * 16))
+#define FS_NUM_REGS         32
+#define FS_FPSR             (FS_Q0 + (FS_NUM_REGS * 16))
+#define FS_FPCR             (FS_FPSR + 8)
+
+#define SS_SP_EL0           0
+#define SS_TPIDR_EL0        (SS_SP_EL0 + 8)
+#define SS_TPIDRRO_EL0      (SS_TPIDR_EL0 + 8)
+#define SS_CNTKCTL_EL1      (SS_TPIDRRO_EL0 + 8)
+#define SS_CONTEXTIDR_EL1   (SS_CNTKCTL_EL1 + 8)
+#define SS_CPACR_EL1        (SS_CONTEXTIDR_EL1 + 8)
+#define SS_CSSELR_EL1       (SS_CPACR_EL1 + 8)
+#define SS_ELR_EL1          (SS_CSSELR_EL1 + 8)
+#define SS_ESR_EL1          (SS_ELR_EL1 + 8)
+#define SS_FAR_EL1          (SS_ESR_EL1 + 8)
+#define SS_AFSR0_EL1        (SS_FAR_EL1 + 8)
+#define SS_AFSR1_EL1        (SS_AFSR0_EL1 + 8)
+#define SS_MAIR_EL1         (SS_AFSR1_EL1 + 8)
+#define SS_MDSCR_EL1        (SS_MAIR_EL1 + 8)
+#define SS_PAR_EL1          (SS_MDSCR_EL1 + 8)
+#define SS_SCTLR_EL1        (SS_PAR_EL1 + 8)
+#define SS_SP_EL1           (SS_SCTLR_EL1 + 8)
+#define SS_SPSR_EL1         (SS_SP_EL1 + 8)
+#define SS_TCR_EL1          (SS_SPSR_EL1 + 8)
+#define SS_TPIDR_EL1        (SS_TCR_EL1 + 8)
+#define SS_TTBR0_EL1        (SS_TPIDR_EL1 + 8)
+#define SS_TTBR1_EL1        (SS_TTBR0_EL1 + 8)
+#define SS_VBAR_EL1         (SS_TTBR1_EL1 + 8)
+#define SS_AMAIR_EL1        (SS_VBAR_EL1 + 8)
+#define SS_ELR_EL2          (SS_AMAIR_EL1 + 8)
+#define SS_SPSR_EL2         (SS_ELR_EL2 + 8)
+
+#define HSS_TPIDR_EL0       0
+#define HSS_TPIDRRO_EL0     (HSS_TPIDR_EL0 + 8)
+#define HSS_CPACR_EL1       (HSS_TPIDRRO_EL0 + 8)
+#define HSS_MDSCR_EL1       (HSS_CPACR_EL1 + 8)
+#define HSS_TPIDR_EL1       (HSS_MDSCR_EL1 + 8)
+
+#define ES_RESUME           0
+
+#define GS_X0               (ES_RESUME + 16)
+#define GS_X(num)           (GS_X0 + ((num) * 8))
+#define GS_NUM_REGS         31
+#define GS_FP_STATE         (GS_X(GS_NUM_REGS) + 8)
+#define GS_SYSTEM_STATE     (GS_FP_STATE + FS_FPCR + 8)
+#define GS_CNTV_CTL_EL0     (GS_SYSTEM_STATE + SS_SPSR_EL2 + 8)
+#define GS_CNTV_CVAL_EL0    (GS_CNTV_CTL_EL0 + 8)
+#define GS_ESR_EL2          (GS_CNTV_CVAL_EL0 + 8)
+#define GS_FAR_EL2          (GS_ESR_EL2 + 8)
+#define GS_HPFAR_EL2        (GS_FAR_EL2 + 8)
+#define GS_VMPIDR_EL2       (GS_HPFAR_EL2 + 8)
+
+#define HS_XREGS            (GS_VMPIDR_EL2 + 8)
+// NOTE(abdulla): This differs from GS_X in that it calculates a value relative
+// to host_state.x, and not relative to El2State.
+#define HS_X(num)           ((num) * 8)
+#define HS_NUM_REGS         13
+#define HS_SYSTEM_STATE     (HS_XREGS + HS_X(HS_NUM_REGS))
+
+#define IS_NUM_APRS         0
+#define IS_NUM_LRS          (IS_NUM_APRS + 1)
+#define IS_VMCR             (IS_NUM_LRS + 7)
+#define IS_MISR             (IS_VMCR + 8)
+#define IS_ELRSR            (IS_MISR + 8)
+#define IS_AP0R0            (IS_ELRSR + 8)
+#define IS_MAX_APRS         4
+#define IS_APR(group, num)  (IS_AP0R0 + ((((group) * IS_MAX_APRS) + (num)) * 8))
+#define IS_MAX_APR_GROUPS   2
+#define IS_LR0              IS_APR(IS_MAX_APR_GROUPS - 1, IS_MAX_APRS)
+#define IS_LR(num)          (IS_LR0 + ((num) * 8))
+#define IS_MAX_LRS          64
+
+// clang-format on
+
+#ifndef __ASSEMBLER__
+
+#include <stddef.h>
+#include <zircon/types.h>
+
+typedef uint32_t __ALIGNED(8) algn32_t;
+
+struct FpState {
+  __uint128_t q[FS_NUM_REGS];
+  algn32_t fpsr;
+  algn32_t fpcr;
+};
+
+struct SystemState {
+  uint64_t sp_el0;
+  uint64_t tpidr_el0;
+  uint64_t tpidrro_el0;
+
+  uint64_t cntkctl_el1;
+  uint64_t contextidr_el1;
+  uint64_t cpacr_el1;
+  uint64_t csselr_el1;
+  uint64_t elr_el1;
+  uint64_t esr_el1;
+  uint64_t far_el1;
+  uint64_t afsr0_el1;
+  uint64_t afsr1_el1;
+  uint64_t mair_el1;
+  uint64_t mdscr_el1;
+  uint64_t par_el1;
+  uint64_t sctlr_el1;
+  uint64_t sp_el1;
+  uint64_t spsr_el1;
+  uint64_t tcr_el1;
+  uint64_t tpidr_el1;
+  uint64_t ttbr0_el1;
+  uint64_t ttbr1_el1;
+  uint64_t vbar_el1;
+  uint64_t amair_el1;
+
+  uint64_t elr_el2;
+  uint64_t spsr_el2;
+};
+
+struct HostSystemState {
+  uint64_t tpidr_el0;
+  uint64_t tpidrro_el0;
+  uint64_t cpacr_el1;
+  uint64_t mdscr_el1;
+  uint64_t tpidr_el1;
+};
+
+struct GuestState {
+  uint64_t x[GS_NUM_REGS];
+  FpState fp_state;
+  SystemState system_state;
+
+  // Exit state.
+  algn32_t cntv_ctl_el0;
+  uint64_t cntv_cval_el0;
+  algn32_t esr_el2;
+  uint64_t far_el2;
+  uint64_t hpfar_el2;
+  uint64_t vmpidr_el2;
+};
+
+struct HostState {
+  // We only save X18..X30 from the host, as the host is making an explicit
+  // call into the hypervisor, and therefore is saving the rest of its state.
+  uint64_t x[HS_NUM_REGS];
+  HostSystemState system_state;
+};
+
+struct IchState {
+  uint8_t num_aprs;
+  uint8_t num_lrs;
+  algn32_t vmcr;
+  algn32_t misr;
+  uint64_t elrsr;
+  uint64_t apr[IS_MAX_APR_GROUPS][IS_MAX_APRS];
+  uint64_t lr[IS_MAX_LRS];
+};
+
+struct El2State {
+  bool resume;
+  GuestState guest_state;
+  HostState host_state;
+  IchState ich_state;
+};
+
+// `el2.S` passes these offsets directly as 12-bit unsigned immediates to
+// `add`/`sub` instructions (`0..4096`).
+static_assert(GS_FP_STATE < 4096);
+static_assert(GS_SYSTEM_STATE < 4096);
+static_assert(HS_XREGS < 4096);
+static_assert(HS_SYSTEM_STATE < 4096);
+
+static_assert(offsetof(FpState, q) == FS_Q0);
+static_assert(offsetof(FpState, q[FS_NUM_REGS - 1]) == FS_Q(FS_NUM_REGS - 1));
+static_assert(offsetof(FpState, fpsr) == FS_FPSR);
+static_assert(offsetof(FpState, fpcr) == FS_FPCR);
+
+static_assert(offsetof(SystemState, sp_el0) == SS_SP_EL0);
+static_assert(offsetof(SystemState, tpidr_el0) == SS_TPIDR_EL0);
+static_assert(offsetof(SystemState, tpidrro_el0) == SS_TPIDRRO_EL0);
+static_assert(offsetof(SystemState, cntkctl_el1) == SS_CNTKCTL_EL1);
+static_assert(offsetof(SystemState, contextidr_el1) == SS_CONTEXTIDR_EL1);
+static_assert(offsetof(SystemState, cpacr_el1) == SS_CPACR_EL1);
+static_assert(offsetof(SystemState, csselr_el1) == SS_CSSELR_EL1);
+static_assert(offsetof(SystemState, elr_el1) == SS_ELR_EL1);
+static_assert(offsetof(SystemState, esr_el1) == SS_ESR_EL1);
+static_assert(offsetof(SystemState, far_el1) == SS_FAR_EL1);
+static_assert(offsetof(SystemState, afsr0_el1) == SS_AFSR0_EL1);
+static_assert(offsetof(SystemState, afsr1_el1) == SS_AFSR1_EL1);
+static_assert(offsetof(SystemState, mair_el1) == SS_MAIR_EL1);
+static_assert(offsetof(SystemState, mdscr_el1) == SS_MDSCR_EL1);
+static_assert(offsetof(SystemState, par_el1) == SS_PAR_EL1);
+static_assert(offsetof(SystemState, sctlr_el1) == SS_SCTLR_EL1);
+static_assert(offsetof(SystemState, sp_el1) == SS_SP_EL1);
+static_assert(offsetof(SystemState, spsr_el1) == SS_SPSR_EL1);
+static_assert(offsetof(SystemState, tcr_el1) == SS_TCR_EL1);
+static_assert(offsetof(SystemState, tpidr_el1) == SS_TPIDR_EL1);
+static_assert(offsetof(SystemState, ttbr0_el1) == SS_TTBR0_EL1);
+static_assert(offsetof(SystemState, ttbr1_el1) == SS_TTBR1_EL1);
+static_assert(offsetof(SystemState, vbar_el1) == SS_VBAR_EL1);
+static_assert(offsetof(SystemState, amair_el1) == SS_AMAIR_EL1);
+static_assert(offsetof(SystemState, elr_el2) == SS_ELR_EL2);
+static_assert(offsetof(SystemState, spsr_el2) == SS_SPSR_EL2);
+
+static_assert(offsetof(HostSystemState, tpidr_el0) == HSS_TPIDR_EL0);
+static_assert(offsetof(HostSystemState, tpidrro_el0) == HSS_TPIDRRO_EL0);
+static_assert(offsetof(HostSystemState, cpacr_el1) == HSS_CPACR_EL1);
+static_assert(offsetof(HostSystemState, mdscr_el1) == HSS_MDSCR_EL1);
+static_assert(offsetof(HostSystemState, tpidr_el1) == HSS_TPIDR_EL1);
+
+static_assert(offsetof(El2State, resume) == ES_RESUME);
+
+static_assert(offsetof(El2State, guest_state.x) == GS_X0);
+static_assert(offsetof(El2State, guest_state.x[GS_NUM_REGS - 1]) == GS_X(GS_NUM_REGS - 1));
+static_assert(offsetof(El2State, guest_state.fp_state) == GS_FP_STATE);
+static_assert(offsetof(El2State, guest_state.fp_state.q) == GS_FP_STATE + FS_Q0);
+static_assert(offsetof(El2State, guest_state.system_state) == GS_SYSTEM_STATE);
+static_assert(offsetof(El2State, guest_state.cntv_ctl_el0) == GS_CNTV_CTL_EL0);
+static_assert(offsetof(El2State, guest_state.cntv_cval_el0) == GS_CNTV_CVAL_EL0);
+static_assert(offsetof(El2State, guest_state.vmpidr_el2) == GS_VMPIDR_EL2);
+static_assert(offsetof(El2State, guest_state.esr_el2) == GS_ESR_EL2);
+static_assert(offsetof(El2State, guest_state.far_el2) == GS_FAR_EL2);
+static_assert(offsetof(El2State, guest_state.hpfar_el2) == GS_HPFAR_EL2);
+
+static_assert(offsetof(El2State, host_state.x) == HS_XREGS);
+static_assert(offsetof(El2State, host_state.x[HS_NUM_REGS - 1]) ==
+              HS_XREGS + HS_X(HS_NUM_REGS - 1));
+static_assert(offsetof(El2State, host_state.system_state) == HS_SYSTEM_STATE);
+
+static_assert(offsetof(IchState, num_aprs) == IS_NUM_APRS);
+static_assert(offsetof(IchState, num_lrs) == IS_NUM_LRS);
+static_assert(offsetof(IchState, vmcr) == IS_VMCR);
+static_assert(offsetof(IchState, misr) == IS_MISR);
+static_assert(offsetof(IchState, elrsr) == IS_ELRSR);
+static_assert(offsetof(IchState, apr) == IS_AP0R0);
+static_assert(offsetof(IchState, apr[IS_MAX_APR_GROUPS - 1][IS_MAX_APRS - 1]) ==
+              IS_APR(IS_MAX_APR_GROUPS - 1, IS_MAX_APRS - 1));
+static_assert(offsetof(IchState, lr) == IS_LR0);
+static_assert(offsetof(IchState, lr[IS_MAX_LRS - 1]) == IS_LR(IS_MAX_LRS - 1));
+
+// Assembly offset macros expanding function-like macros (`GS_X`, `HS_X`,
+// `IS_APR`) are skipped by bindgen; export them as constants for Rust
+// layout assertions.
+static constexpr size_t kGsFpStateOffset = GS_FP_STATE;
+static constexpr size_t kGsSystemStateOffset = GS_SYSTEM_STATE;
+static constexpr size_t kGsCntvCtlEl0Offset = GS_CNTV_CTL_EL0;
+static constexpr size_t kGsCntvCvalEl0Offset = GS_CNTV_CVAL_EL0;
+static constexpr size_t kGsEsrEl2Offset = GS_ESR_EL2;
+static constexpr size_t kGsFarEl2Offset = GS_FAR_EL2;
+static constexpr size_t kGsHpfarEl2Offset = GS_HPFAR_EL2;
+static constexpr size_t kGsVmpidrEl2Offset = GS_VMPIDR_EL2;
+static constexpr size_t kHsXregsOffset = HS_XREGS;
+static constexpr size_t kHsSystemStateOffset = HS_SYSTEM_STATE;
+static constexpr size_t kIsLr0Offset = IS_LR0;
+
+__BEGIN_CDECLS
+
+extern zx_status_t arm64_el2_tlbi_ipa(uint64_t vttbr, zx_vaddr_t addr, bool terminal);
+extern zx_status_t arm64_el2_tlbi_vmid(uint64_t vttbr);
+
+__END_CDECLS
+
+#endif  // __ASSEMBLER__
+
+#endif  // ZIRCON_KERNEL_ARCH_ARM64_INCLUDE_ARCH_ARM64_HYPERVISOR_EL2_STATE_H_

@@ -1,0 +1,368 @@
+// Copyright 2017 The Fuchsia Authors
+//
+// Use of this source code is governed by a MIT-style
+// license that can be found in the LICENSE file or at
+// https://opensource.org/licenses/MIT
+
+//! ARM64 hypervisor `Guest` implementation.
+
+use core::pin::Pin;
+use fbl::{Recyclable, RefPtr, UniquePtr};
+use id_allocator::IdAllocator;
+use pin_init::{PinInit, pin_data, pin_init, pinned_drop};
+use zr::static_assert;
+use zx_status::Status;
+use zx_types::{ZX_GUEST_TRAP_BELL, ZX_GUEST_TRAP_IO, ZX_GUEST_TRAP_MEM, zx_gpaddr_t, zx_vaddr_t};
+
+use super::el2_cpu_state::{alloc_vmid, free_vmid};
+use crate::arch_rs::arm64::{arm64_get_boot_el, arm64_mmu_features_vhe};
+use crate::arch_rs::ops::num_spinlocks_held;
+use crate::arch_rs::{blocking_disallowed, ints_disabled};
+use crate::gic_common::gic_get_gicv;
+use crate::hypervisor::aspace::GuestPhysicalAspace;
+use crate::hypervisor::trap_map::TrapMap;
+use crate::ksync_kernel::TrackedMutex;
+use crate::object::PortDispatcher;
+use crate::vm::vm_address_region::VmAddressRegion;
+
+const GICV_ADDRESS: zx_gpaddr_t = 0x8_0000_1000;
+const GICV_SIZE: usize = 0x2000;
+
+/// Maximum VCPUs per guest.
+pub const MAX_GUEST_VCPUS: usize = 8;
+
+/// VPIDs of a guest's VCPUs are allocated in the range [`MIN_VPID`, `MAX_VPID`).
+const MIN_VPID: usize = 0;
+const MAX_VPID: usize = MAX_GUEST_VCPUS;
+const VPID_BITMAP_WORDS: usize = MAX_VPID.div_ceil(usize::BITS as usize);
+
+/// Allocates the VPIDs of a guest's VCPUs.
+type VpidAllocator = IdAllocator<u16, TrackedMutex, MAX_VPID, MIN_VPID, VPID_BITMAP_WORDS>;
+
+// `VpidAllocator::init` only fails if the largest VPID does not fit in a `u16`.
+static_assert!(MAX_VPID - 1 <= u16::MAX as usize);
+
+/// Represents a guest within the hypervisor.
+///
+/// Dropping a guest drops `gpa` (calling `VmAspace::destroy()` ->
+/// `ArmArchVmAspace::disable_updates()` to unmap Stage-2 mappings and flush/detach `vmid` even if
+/// a `VmAddressRegion` handle outlives the guest) before freeing `vmid` (`free_vmid`) and dropping
+/// the remaining fields.
+///
+/// # Safety-usable invariant
+///
+/// Any live `Guest` returned by [`Guest::create`] guarantees:
+///
+/// - The kernel is executing at EL2 with `FEAT_VHE` enabled (`arm64_get_boot_el() >= 2 &&
+///   arm64_mmu_features_vhe()`).
+/// - `El2CpuState` is active with `VTCR_EL2` (including `VTCR_EL2.VS` matching `vmid`'s width)
+///   configured and `MAINTENANCE_VECTOR` unmasked on all CPUs online at creation (and on all
+///   online CPUs provided no CPU hotplug or cold secondary-CPU bringup occurs while guests are
+///   active; see TODO on `alloc_vmid`), and remains active until `Guest` is dropped.
+/// - A GIC hardware interface is registered (`arm_gic_hw_interface_register`).
+/// - `gpa.arch_aspace()` is an initialized guest Stage-2 (`ARCH_ASPACE_FLAG_GUEST`) `ArchVmAspace`
+///   assigned a valid, unique non-zero VMID (`vmid`).
+/// - `LK_INIT_LEVEL_KERNEL` initialization (`thread::init_early()` / `thread_lists_init()`) has
+///   completed (pre-existing assumption of `Guest::create`, which is only invoked from userspace
+///   syscalls or kernel unit tests).
+#[pin_data(PinnedDrop)]
+#[derive(Recyclable)]
+pub struct Guest {
+    // Safety invariant: Holds a currently allocated, unfreed VMID returned by `alloc_vmid()` that
+    // is assigned exclusively to `gpa` and freed only in `PinnedDrop::drop` after `gpa` is
+    // destroyed and released.
+    vmid: u16,
+    // Safety invariant: Initialized on construction and destroyed in `PinnedDrop::drop` (by
+    // assigning `GuestPhysicalAspace::default()`) before `free_vmid(vmid)`.
+    gpa: GuestPhysicalAspace,
+    #[pin]
+    traps: TrapMap,
+    #[pin]
+    vpid_allocator: VpidAllocator,
+}
+
+impl Guest {
+    fn init(vmid: u16, gpa: GuestPhysicalAspace) -> impl PinInit<Self, Status> {
+        pin_init!(Self {
+            vmid,
+            gpa,
+            traps <- TrapMap::new(),
+            vpid_allocator <- VpidAllocator::init(),
+        }? Status)
+    }
+
+    /// Creates a guest.
+    ///
+    /// # Safety-usable invariant
+    ///
+    /// On `Ok(guest)`, `guest` satisfies the [`Guest`] type invariants: the kernel is executing at
+    /// EL2 with `FEAT_VHE` enabled, `El2CpuState` is active with `VTCR_EL2` (matching `vmid`'s
+    /// width) and `MAINTENANCE_VECTOR` configured on all CPUs online at creation (assuming no CPU
+    /// hotplug or cold secondary-CPU bringup while guests are active; see TODO on `alloc_vmid`), a
+    /// GIC hardware interface is registered, `gpa.arch_aspace()` is assigned a valid, unique
+    /// non-zero VMID, and `LK_INIT_LEVEL_KERNEL` initialization (`thread::init_early()` /
+    /// `thread_lists_init()`) has completed (pre-existing assumption of `Guest::create`).
+    pub fn create() -> Result<Pin<UniquePtr<Guest>>, Status> {
+        // Check that the CPU supports VHE.
+        if arm64_get_boot_el() < 2 || !arm64_mmu_features_vhe() {
+            return Err(Status::NOT_SUPPORTED);
+        }
+        assert!(!ints_disabled() && !blocking_disallowed() && num_spinlocks_held() == 0);
+
+        // `arm64_get_boot_el() >= 2 && arm64_mmu_features_vhe()` was checked above, the assertion
+        // above guarantees a normal thread context, and `Guest::create` is only invoked from
+        // userspace syscalls or kernel unit tests after `platform_driver_handoff_early` /
+        // `platform_driver_handoff_post_vm` and `LK_INIT_LEVEL_SMP_READY` have completed so all
+        // boot CPUs are online (CPU hotplug and cold secondary-CPU bringup are not used while
+        // guests are active; see TODO on `alloc_vmid`).
+        let vmid = alloc_vmid()?;
+        let guest = (|| {
+            let gpa = GuestPhysicalAspace::create()?;
+            // SAFETY:
+            // - By `GuestPhysicalAspace::create`'s `# Safety-usable invariant`, `gpa` exclusively
+            //   owns a freshly initialized, undestroyed guest (`ARCH_ASPACE_FLAG_GUEST`)
+            //   `ArchVmAspace` with no mappings installed yet and no concurrent operations on
+            //   `gpa.arch_aspace()`.
+            // - `arm64_get_boot_el() >= 2 && arm64_mmu_features_vhe()` checked above guarantees the
+            //   kernel is executing at EL2 with `FEAT_VHE` enabled.
+            // - By `alloc_vmid()`'s `# Safety-usable invariant`, `vmid` is a freshly allocated,
+            //   non-zero VMID within the active hardware VMID width (`VTCR_EL2.VS`).
+            // - `vmid` is not reassigned to another guest until `gpa` is dropped (either on early
+            //   error return or in `PinnedDrop::drop` before `free_vmid`), which runs
+            //   `VmAspace::destroy()` -> `ArmArchVmAspace::disable_updates()` to unmap, flush, and
+            //   detach `vmid` before `vmid` can be reused (even if a `VmAddressRegion` handle
+            //   outlives `Guest`).
+            unsafe { gpa.arch_aspace().arch_set_asid(vmid) };
+
+            kalloc::Box::try_pin_init(Self::init(vmid, gpa))
+        })()
+        .inspect_err(|_| {
+            // SAFETY: `vmid` was just allocated by `alloc_vmid` above, has not yet been freed, no
+            // `Vcpu` has been created before `guest` is constructed, any `gpa` created above is
+            // already dropped before this cleanup runs, and the assertion above verified normal
+            // thread context.
+            unsafe { free_vmid(vmid) }.expect("failed to free VMID");
+        })?;
+
+        // SAFETY: Only the pointer to the guest moves, not the guest, and the guest is pinned again
+        // below.
+        let guest = unsafe { Pin::into_inner_unchecked(guest) };
+        // SAFETY: `kalloc::Box::into_raw` returns a valid, non-null pointer that is the sole owner
+        // of the guest, and `Recyclable for Guest` frees the guest as a `kalloc::Box`.
+        let guest = unsafe { UniquePtr::from_raw(kalloc::Box::into_raw(guest)) };
+        // SAFETY: `guest` was pinned in place above and nothing moved or dropped it since
+        // `Pin::into_inner_unchecked`. `UniquePtr`'s `Deref`, `DerefMut`, and `Drop`
+        // (`Recyclable::recycle`, which reclaims the `kalloc::Box` in place) never move the
+        // pointee out and drop it in place before deallocation.
+        let guest = unsafe { Pin::new_unchecked(guest) };
+
+        // If `gic_get_gicv` returns `Ok(gicv_paddr)`, we are running GICv2 and need to map GICV. If
+        // it returns `Err(Status::NOT_FOUND)`, we are running GICv3. `Guest::create` only runs
+        // after `platform_driver_handoff_post_vm` (`arm_gic_hw_interface_register`) and in a
+        // normal blockable thread context (asserted above) for `vaddr_to_paddr` on GICv2.
+        match gic_get_gicv() {
+            Ok(gicv_paddr) => {
+                guest.gpa.map_interrupt_controller(GICV_ADDRESS, gicv_paddr, GICV_SIZE)?;
+            }
+            Err(Status::NOT_FOUND) => {}
+            Err(status) => return Err(status),
+        }
+
+        Ok(guest)
+    }
+
+    /// Sets a trap on the guest within the specified address range.
+    pub fn set_trap(
+        &self,
+        kind: u32,
+        addr: zx_vaddr_t,
+        len: usize,
+        port: Option<RefPtr<PortDispatcher>>,
+        key: u64,
+    ) -> Result<(), Status> {
+        match kind {
+            ZX_GUEST_TRAP_MEM => {
+                if port.is_some() {
+                    return Err(Status::INVALID_ARGS);
+                }
+            }
+            ZX_GUEST_TRAP_BELL => {
+                if port.is_none() {
+                    return Err(Status::INVALID_ARGS);
+                }
+            }
+            ZX_GUEST_TRAP_IO => return Err(Status::NOT_SUPPORTED),
+            _ => return Err(Status::INVALID_ARGS),
+        }
+
+        if !page::is_page_rounded(addr) || !page::is_page_rounded(len) {
+            return Err(Status::INVALID_ARGS);
+        }
+        self.gpa.unmap_range(addr, len)?;
+        self.traps.insert_trap(kind, addr, len, port, key)
+    }
+
+    /// Returns the guest physical address space.
+    pub fn address_space(&self) -> &GuestPhysicalAspace {
+        &self.gpa
+    }
+
+    /// Returns the root `VmAddressRegion` of the guest physical address space.
+    pub fn root_vmar(&self) -> RefPtr<VmAddressRegion> {
+        self.gpa.root_vmar()
+    }
+
+    /// Returns the traps of the guest.
+    pub fn traps(&self) -> &TrapMap {
+        &self.traps
+    }
+
+    /// Allocates a VPID for a VCPU of the guest.
+    pub fn try_alloc_vpid(&self) -> Result<u16, Status> {
+        self.vpid_allocator.try_alloc()
+    }
+
+    /// Frees a VPID allocated by `try_alloc_vpid`.
+    pub fn free_vpid(&self, vpid: u16) -> Result<(), Status> {
+        self.vpid_allocator.free(vpid)
+    }
+}
+
+#[pinned_drop]
+impl PinnedDrop for Guest {
+    fn drop(self: Pin<&mut Self>) {
+        assert!(!ints_disabled() && !blocking_disallowed() && num_spinlocks_held() == 0);
+        let this = self.project();
+        let vmid = *this.vmid;
+        // Destroy and release `gpa` before freeing `vmid`. Assigning
+        // `GuestPhysicalAspace::default()` drops the live `GuestPhysicalAspace`
+        // (`VmAspace::destroy()`), unmapping Stage-2 mappings and calling
+        // `ArmArchVmAspace::disable_updates()` to flush `vmid` and detach it
+        // (`MMU_ARM64_UNUSED_ASID`) even if a `VmAddressRegion` handle outlives `Guest`.
+        *this.gpa = GuestPhysicalAspace::default();
+        // SAFETY: `vmid` was allocated by `alloc_vmid` in `Guest::create`, has not yet been freed,
+        // `gpa`'s `ArchVmAspace` has flushed and detached `vmid` above,
+        // `crate::object::Vcpu::create`'s `# Safety` contract requires all `Vcpu`s referencing this
+        // `Guest` to be destroyed before `Guest` is dropped, and the assertion above verified
+        // normal thread context.
+        unsafe { free_vmid(vmid) }.expect("failed to free VMID");
+    }
+}
+
+/// Unit tests for `Guest` and `VpidAllocator`.
+#[cfg(ktest)]
+#[unittest::suite(name = "arm64_hypervisor_guest")]
+mod tests {
+    use super::{Guest, MAX_GUEST_VCPUS, VpidAllocator};
+    use crate::object::PortDispatcher;
+    use crate::vm::arch_vm_aspace::{ARCH_MMU_FLAG_PERM_READ, ARCH_MMU_FLAG_PERM_WRITE};
+    use crate::vm::pmm;
+    use crate::vm::scanner::AutoVmScannerDisable;
+    use crate::vm::vm_address_region::flag as vmar_flag;
+    use crate::vm::vm_object::VmObjectInterface;
+    use crate::vm::vm_object_paged::VmObjectPaged;
+    use pin_init::stack_try_pin_init;
+    use unittest::{
+        assert_lt, assert_ok, expect_eq, expect_err, expect_false, expect_ok, unwrap_ok,
+    };
+    use zx_status::Status;
+    use zx_types::{ZX_GUEST_TRAP_BELL, ZX_GUEST_TRAP_IO, ZX_GUEST_TRAP_MEM};
+
+    /// Verifies allocating and freeing VPIDs across `[0, MAX_GUEST_VCPUS)`.
+    #[test]
+    fn vpid_allocator() {
+        stack_try_pin_init!(let allocator = VpidAllocator::init());
+        let allocator = unwrap_ok!(allocator);
+
+        let mut allocated = [false; MAX_GUEST_VCPUS];
+        for _ in 0..MAX_GUEST_VCPUS {
+            let vpid = unwrap_ok!(allocator.try_alloc());
+            assert_lt!(vpid as usize, MAX_GUEST_VCPUS);
+            expect_false!(allocated[vpid as usize]);
+            allocated[vpid as usize] = true;
+        }
+        expect_err!(allocator.try_alloc(), Status::NO_RESOURCES);
+
+        // A VPID at or beyond `MAX_GUEST_VCPUS` cannot be freed.
+        expect_err!(allocator.free(MAX_GUEST_VCPUS as u16), Status::INVALID_ARGS);
+
+        // A freed VPID can be allocated again, but not freed twice.
+        assert_ok!(allocator.free(0));
+        expect_err!(allocator.free(0), Status::INVALID_ARGS);
+        let vpid = unwrap_ok!(allocator.try_alloc());
+        expect_eq!(vpid, 0);
+    }
+
+    /// Verifies `Guest::set_trap` argument validation, unmapping, and trap insertion.
+    #[test]
+    fn guest_set_trap() {
+        let guest = match Guest::create() {
+            Err(Status::NOT_SUPPORTED) => return true,
+            guest => unwrap_ok!(guest, "Failed to create Guest"),
+        };
+
+        let (port_handle, _) = unwrap_ok!(PortDispatcher::create(0));
+        let port = port_handle.dispatcher();
+
+        // `ZX_GUEST_TRAP_IO` is not supported on ARM64.
+        expect_err!(
+            guest.set_trap(ZX_GUEST_TRAP_IO, 0, page::SIZE, None, 0),
+            Status::NOT_SUPPORTED
+        );
+        // Unknown trap kinds are rejected.
+        expect_err!(guest.set_trap(u32::MAX, 0, page::SIZE, None, 0), Status::INVALID_ARGS);
+
+        // `ZX_GUEST_TRAP_MEM` requires `port` to be `None`; `ZX_GUEST_TRAP_BELL` requires `Some`.
+        expect_err!(
+            guest.set_trap(ZX_GUEST_TRAP_MEM, 0, page::SIZE, Some(port.clone()), 0),
+            Status::INVALID_ARGS
+        );
+        expect_err!(
+            guest.set_trap(ZX_GUEST_TRAP_BELL, 0, page::SIZE, None, 0),
+            Status::INVALID_ARGS
+        );
+
+        // Unaligned `addr` or `len`, or zero `len`, is rejected.
+        expect_err!(
+            guest.set_trap(ZX_GUEST_TRAP_MEM, 1, page::SIZE, None, 0),
+            Status::INVALID_ARGS
+        );
+        expect_err!(guest.set_trap(ZX_GUEST_TRAP_MEM, 0, 1, None, 0), Status::INVALID_ARGS);
+        expect_err!(guest.set_trap(ZX_GUEST_TRAP_MEM, 0, 0, None, 0), Status::INVALID_ARGS);
+
+        // Map a committed page at GPA 0x1000, then verify `set_trap` unmaps it and inserts the
+        // trap.
+        let vmo = unwrap_ok!(VmObjectPaged::create(pmm::ALLOC_FLAG_ANY, 0, page::SIZE as u64));
+        unwrap_ok!(vmo.commit_range(0, vmo.size()));
+        let mapping = unwrap_ok!(guest.root_vmar().create_vm_mapping_no_overwrite(
+            page::SIZE,
+            page::SIZE,
+            0,
+            vmar_flag::SPECIFIC,
+            VmObjectPaged::into_vm_object(vmo),
+            0,
+            ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE,
+        ));
+        // Disable the VM scanner so page harvesting cannot unmap the test mapping concurrently
+        // between `map_range` and `arch_aspace().query`.
+        let _scanner_disable = AutoVmScannerDisable::new();
+        unwrap_ok!(mapping.mapping.map_range(0, page::SIZE, true, false));
+        expect_ok!(guest.gpa.arch_aspace().query(page::SIZE).map(|_| ()));
+
+        expect_ok!(guest.set_trap(ZX_GUEST_TRAP_MEM, page::SIZE, page::SIZE, None, 0x11));
+        expect_err!(guest.gpa.arch_aspace().query(page::SIZE), Status::NOT_FOUND);
+        let mem_trap = unwrap_ok!(guest.traps.find_trap(ZX_GUEST_TRAP_MEM, page::SIZE));
+        expect_eq!(mem_trap.kind(), ZX_GUEST_TRAP_MEM);
+        expect_eq!(mem_trap.key(), 0x11);
+        expect_ok!(guest.set_trap(
+            ZX_GUEST_TRAP_BELL,
+            page::SIZE * 2,
+            page::SIZE,
+            Some(port.clone()),
+            0x22,
+        ));
+        let bell_trap = unwrap_ok!(guest.traps.find_trap(ZX_GUEST_TRAP_BELL, page::SIZE * 2));
+        expect_eq!(bell_trap.kind(), ZX_GUEST_TRAP_BELL);
+        expect_eq!(bell_trap.key(), 0x22);
+    }
+}

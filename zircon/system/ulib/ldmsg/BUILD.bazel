@@ -1,0 +1,32 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+
+package(default_applicable_licenses = ["//:license"])
+
+# Kept in sync with BUILD.gn via LINT.IfChange instead of bazel2gn because
+# BUILD.gn uses standalone Zircon libc/ld configs (`//sdk/lib/c/include:headers`
+# and `//build/config/zircon:no_fuzzer`).
+# LINT.IfChange
+fx_cc_library(
+    name = "ldmsg",
+    srcs = ["ldmsg.c"],
+    hdrs = ["include/ldmsg/ldmsg.h"],
+    implementation_deps = [
+        # It uses <lib/fidl/txn_header.h> for initializing FIDL
+        # transactional message headers.
+        "//sdk/lib/fidl_base:fidl_txn_header",
+    ],
+    includes = ["include"],
+    visibility = [
+        "//sdk/lib/c:__subpackages__",
+        "//sdk/lib/ld:__subpackages__",
+        "//src/lib/loader_service:__pkg__",
+        "//zircon/system/ulib/ldmsg:__subpackages__",
+        "//zircon/third_party/ulib/musl:__subpackages__",
+    ],
+    deps = ["//src/zircon/lib/zircon"],
+)
+# LINT.ThenChange(BUILD.gn)

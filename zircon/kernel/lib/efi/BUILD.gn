@@ -1,0 +1,318 @@
+# Copyright 2019 The Fuchsia Authors
+#
+# Use of this source code is governed by a MIT-style
+# license that can be found in the LICENSE file or at
+# https://opensource.org/licenses/MIT
+
+import("//build/components.gni")
+import("//build/rust/rustc_bindgen.gni")
+import("//zircon/kernel/kernel_rust_crate.gni")
+
+rustc_bindgen("efi-bindings.bindgen") {
+  visibility = [ ":*" ]
+  output_name = "efi_bindings.rs"
+  notice_year = "2026"
+  headers = [ "efi_bindgen.h" ]
+  deps = [ ":headers" ]
+
+  type_allowlist = [
+    "efi_allocate_type",
+    "efi_block_io_media",
+    "efi_block_io_protocol",
+    "efi_boot_services",
+    "efi_capsule_block_descriptor",
+    "efi_capsule_header",
+    "efi_capsule_result_variable_header",
+    "efi_configuration_table",
+    "efi_device_path_hw_memmap",
+    "efi_device_path_protocol",
+    "efi_device_path_to_text_protocol",
+    "efi_disk_io_protocol",
+    "efi_event",
+    "efi_event_notify",
+    "efi_file_info",
+    "efi_file_io_token",
+    "efi_file_protocol",
+    "efi_file_system_info",
+    "efi_graphics_output_blt_operation",
+    "efi_graphics_output_blt_pixel",
+    "efi_graphics_output_mode",
+    "efi_graphics_output_mode_information",
+    "efi_graphics_output_protocol",
+    "efi_graphics_pixel_format",
+    "efi_guid",
+    "efi_handle",
+    "efi_hii_package_list_header",
+    "efi_hii_package_list_protocol",
+    "efi_image_entry_point",
+    "efi_input_key",
+    "efi_interface_type",
+    "efi_ip6_address_info",
+    "efi_ip6_config_data",
+    "efi_ip6_icmp_type",
+    "efi_ip6_mode_data",
+    "efi_ip6_neighbor_cache",
+    "efi_ip6_neighbor_state",
+    "efi_ip6_route_table",
+    "efi_ip_addr",
+    "efi_ipv4_addr",
+    "efi_ipv6_addr",
+    "efi_locate_search_type",
+    "efi_mac_addr",
+    "efi_managed_network_config_data",
+    "efi_managed_network_fragment_data",
+    "efi_managed_network_protocol",
+    "efi_managed_network_receive_data",
+    "efi_managed_network_sync_completion_token",
+    "efi_managed_network_transmit_data",
+    "efi_memory_attributes_table_header",
+    "efi_memory_descriptor",
+    "efi_memory_type",
+    "efi_network_statistics",
+    "efi_open_protocol_information_entry",
+    "efi_parity_type",
+    "efi_physical_addr",
+    "efi_pixel_bitmask",
+    "efi_reset_type",
+    "efi_runtime_services",
+    "efi_serial_io_protocol",
+    "efi_service_binding_protocol",
+    "efi_shell_parameters_protocol",
+    "efi_simple_file_system_protocol",
+    "efi_simple_network_mode",
+    "efi_simple_network_protocol",
+    "efi_simple_network_state",
+    "efi_simple_text_input_protocol",
+    "efi_simple_text_output_protocol",
+    "efi_status",
+    "efi_stop_bits_type",
+    "efi_system_table",
+    "efi_table_header",
+    "efi_tcp6_access_point",
+    "efi_tcp6_close_token",
+    "efi_tcp6_completion_token",
+    "efi_tcp6_config_data",
+    "efi_tcp6_connection_state",
+    "efi_tcp6_connection_token",
+    "efi_tcp6_fragment_data",
+    "efi_tcp6_io_token",
+    "efi_tcp6_listen_token",
+    "efi_tcp6_option",
+    "efi_tcp6_protocol",
+    "efi_tcp6_receive_data",
+    "efi_tcp6_transmit_data",
+    "efi_time",
+    "efi_time_capabilities",
+    "efi_timer_delay",
+    "efi_tpl",
+    "efi_virtual_addr",
+    "serial_io_mode",
+    "simple_text_output_mode",
+  ]
+  var_allowlist = [
+    ".*Guid",
+    ".*Protocol",
+    "CAPSULE_FLAGS_.*",
+    "EFI_.*",
+    "EVT_.*",
+    "TPL_.*",
+    "ZIRCON_.*",
+    "kEfi.*",
+  ]
+
+  layout_tests = true
+  explicit_padding = false
+
+  std_derives = [
+    "default",
+    "eq",
+    "partialeq",
+  ]
+
+  no_debug_types = [
+    "efi_block_io_protocol",
+    "efi_boot_services",
+    "efi_device_path_to_text_protocol",
+    "efi_disk_io_protocol",
+    "efi_file_protocol",
+    "efi_graphics_output_protocol",
+    "efi_managed_network_protocol",
+    "efi_runtime_services",
+    "efi_serial_io_protocol",
+    "efi_service_binding_protocol",
+    "efi_simple_file_system_protocol",
+    "efi_simple_network_protocol",
+    "efi_simple_text_input_protocol",
+    "efi_simple_text_output_protocol",
+    "efi_tcp6_protocol",
+  ]
+
+  replacements = [ [
+        "__BindgenOpaqueArray<\\[u32; 0usize\\]>",
+        "*const ::core::ffi::c_void",
+      ] ]
+
+  additional_bindgen_flags = [
+    "--with-derive-custom-struct=efi_memory_(descriptor|attributes_table_header)=zerocopy::FromBytes,zerocopy::KnownLayout,zerocopy::Immutable",
+    "--newtype-enum=.*",
+    "--no-default=efi_file_info",
+    "--no-default=efi_file_system_info",
+    "--no-partialeq=efi_block_io_protocol",
+    "--no-partialeq=efi_boot_services",
+    "--no-partialeq=efi_capsule_block_descriptor",
+    "--no-partialeq=efi_device_path_to_text_protocol",
+    "--no-partialeq=efi_disk_io_protocol",
+    "--no-partialeq=efi_file_info",
+    "--no-partialeq=efi_file_protocol",
+    "--no-partialeq=efi_file_system_info",
+    "--no-partialeq=efi_graphics_output_protocol",
+    "--no-partialeq=efi_ip_addr",
+    "--no-partialeq=efi_managed_network_protocol",
+    "--no-partialeq=efi_managed_network_sync_completion_token",
+    "--no-partialeq=efi_runtime_services",
+    "--no-partialeq=efi_serial_io_protocol",
+    "--no-partialeq=efi_service_binding_protocol",
+    "--no-partialeq=efi_simple_file_system_protocol",
+    "--no-partialeq=efi_simple_network_protocol",
+    "--no-partialeq=efi_simple_text_input_protocol",
+    "--no-partialeq=efi_simple_text_output_protocol",
+    "--no-partialeq=efi_tcp6_io_token",
+    "--no-partialeq=efi_tcp6_protocol",
+  ]
+}
+
+_bindgen_target = ":efi-bindings.bindgen"
+_bindgen_outputs = get_target_outputs(_bindgen_target)
+
+kernel_rust_crate("efi-rs") {
+  crate_name = "efi"
+  sources = [
+              "src/guids.rs",
+              "src/lib.rs",
+              "src/protocol.rs",
+            ] + _bindgen_outputs
+  inputs = _bindgen_outputs
+  rustenv =
+      [ "EFI_BINDINGS_RS=" + rebase_path(_bindgen_outputs[0], root_build_dir) ]
+  deps = [
+    "//third_party/rust_crates:zerocopy",
+    "//zircon/kernel/bin/rustenv_path",
+    _bindgen_target,
+  ]
+
+  if (!is_kernel) {
+    deps += [
+      ":efi",
+      ":efi-bindgen-c",
+    ]
+    with_unit_tests = true
+  }
+}
+
+if (!is_kernel) {
+  fuchsia_unittest_package("efi-rust-test-pkg") {
+    deps = [ ":efi-rs_test" ]
+  }
+}
+
+group("tests") {
+  testonly = true
+  deps = [ ":efi-rs" ]
+  if (!is_kernel) {
+    deps += [
+      ":efi-rs_test($host_toolchain)",
+      ":efi-rust-test-pkg",
+    ]
+  }
+}
+
+group("kernel-tests") {
+  testonly = true
+}
+
+group("phys-tests") {
+  testonly = true
+}
+
+group("boot_tests") {
+  testonly = true
+}
+
+## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##
+#
+#  ________  _________  ________  ________
+# |\   ____\|\___   ___\\   __  \|\   __  \
+# \ \  \___|\|___ \  \_\ \  \|\  \ \  \|\  \
+#  \ \_____  \   \ \  \ \ \  \\\  \ \   ____\
+#   \|____|\  \   \ \  \ \ \  \\\  \ \  \___|
+#     ____\_\  \   \ \__\ \ \_______\ \__\
+#    |\_________\   \|__|  \|_______|\|__|
+#    \|_________|
+#
+#
+# AUTO-GENERATED - DO NOT EDIT
+#
+# The targets below are auto-generated based on the targets defined in the
+# BUILD.bazel file from the same directory. If you made changes to targets in
+# Bazel, instead of editing this file manually, run:
+#
+#   > fx bazel2gn
+#
+# Please do NOT edit this file directly. Instead, edit the BUILD.bazel file and
+# rerun bazel2gn.
+
+import("//build/tools/bazel2gn/bazel_migration.gni")
+
+static_library("efi") {
+  sources = [ "guids.c" ]
+  visibility = [
+    ":*",
+    "//src/firmware/*",
+    "//src/lib/zbitl/*",
+    "//zircon/kernel/*",
+  ]
+  public_deps = [ ":headers" ]
+}
+
+source_set("efi-bindgen-c") {
+  sources = [
+    "efi_bindgen.c",
+    "efi_bindgen.h",
+  ]
+  deps = [ ":headers" ]
+  visibility = [ ":*" ]
+}
+
+library_headers("headers") {
+  public = [
+    "include/efi/boot-services.h",
+    "include/efi/global-variable.h",
+    "include/efi/protocol/block-io.h",
+    "include/efi/protocol/device-path-to-text.h",
+    "include/efi/protocol/device-path.h",
+    "include/efi/protocol/disk-io.h",
+    "include/efi/protocol/driver-binding.h",
+    "include/efi/protocol/file.h",
+    "include/efi/protocol/graphics-output.h",
+    "include/efi/protocol/ip6.h",
+    "include/efi/protocol/loaded-image.h",
+    "include/efi/protocol/managed-network.h",
+    "include/efi/protocol/pci-root-bridge-io.h",
+    "include/efi/protocol/serial-io.h",
+    "include/efi/protocol/service-binding.h",
+    "include/efi/protocol/shell-parameters.h",
+    "include/efi/protocol/simple-file-system.h",
+    "include/efi/protocol/simple-network.h",
+    "include/efi/protocol/simple-text-input.h",
+    "include/efi/protocol/simple-text-output.h",
+    "include/efi/protocol/tcg2.h",
+    "include/efi/protocol/tcp6.h",
+    "include/efi/protocol/usb-io.h",
+    "include/efi/runtime-services.h",
+    "include/efi/system-table.h",
+    "include/efi/types.h",
+    "include/efi/zircon.h",
+  ]
+  visibility = [ "//*" ]
+  public_deps = [ "//zircon/system/public" ]
+}

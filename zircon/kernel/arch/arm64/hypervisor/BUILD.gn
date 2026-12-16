@@ -1,0 +1,100 @@
+# Copyright 2019 The Fuchsia Authors
+#
+# Use of this source code is governed by a MIT-style
+# license that can be found in the LICENSE file or at
+# https://opensource.org/licenses/MIT
+
+import("//zircon/kernel/kernel_bindgen_crate.gni")
+import("//zircon/kernel/kernel_rust_mod.gni")
+
+source_set("hypervisor") {
+  sources = [
+    "el2.S",
+    "gic/el2.S",
+  ]
+  deps = [
+    ":hypervisor-rs",
+    "//zircon/kernel/arch/arm64:headers",
+    "//zircon/kernel/lib/arch:headers",
+  ]
+}
+
+kernel_bindgen_crate("hypervisor-bindings") {
+  visibility = [ ":*" ]
+  headers = [
+    "//zircon/kernel/arch/arm64/include/arch/arm64/hypervisor/el2_state.h",
+    "//zircon/kernel/arch/arm64/include/arch/arm64/hypervisor/gic/el2.h",
+  ]
+  non_rust_deps = [
+    "//zircon/kernel/arch/arm64:headers",
+    "//zircon/kernel/lib/arch:headers",
+  ]
+  cpp = true
+  notice_year = 2026
+
+  # Layout and constant contract: `el2_state.rs` asserts sizes, alignments, and
+  # field offsets of `El2State` sub-structs and `IchState` against `el2_state.h`
+  # assembly constants, and `gic/mod.rs` shares `IchState`, `IS_MAX_*`, and
+  # `arm64_el2_gicv3_*` assembly entrypoints with `el2_state.h` and `gic/el2.h`.
+  type_allowlist = [ "IchState" ]
+  opaque_types = [ "IchState" ]
+  additional_bindgen_flags = [ "--no-recursive-allowlist" ]
+  function_allowlist = [ "arm64_el2_gicv3_.*" ]
+  var_allowlist = [
+    "ES_.*",
+    "FS_.*",
+    "GS_.*",
+    "HSS_.*",
+    "HS_.*",
+    "IS_.*",
+    "SS_.*",
+    "kGs.*Offset",
+    "kHs.*Offset",
+    "kIsLr0Offset",
+  ]
+  expect_lints = [ "non_upper_case_globals" ]
+  raw_lines = [ "#![no_std]" ]
+}
+
+kernel_rust_mod("hypervisor-rs") {
+  sources = [
+    "el2_cpu_state.rs",
+    "el2_state.rs",
+    "gic/gicv2.rs",
+    "gic/gicv3.rs",
+    "gic/mod.rs",
+    "guest.rs",
+    "mod.rs",
+    "vcpu.rs",
+    "vmexit.rs",
+  ]
+  deps = [
+    ":hypervisor-bindings",
+    "//sdk/rust/zx-status",
+    "//sdk/rust/zx-types",
+    "//src/lib/kalloc",
+    "//src/lib/ksync",
+    "//src/lib/lazy_init:lazy_init_rs",
+    "//src/lib/regio",
+    "//src/lib/zr",
+    "//third_party/rust_crates:pin-init",
+    "//third_party/rust_crates:zerocopy",
+    "//zircon/kernel/dev/interrupt/gic/common:gic-common-rs",
+    "//zircon/kernel/dev/interrupt/gic/v2:gicv2-rs",
+    "//zircon/kernel/dev/psci:psci-rs",
+    "//zircon/kernel/hypervisor:hypervisor-rs",
+    "//zircon/kernel/lib/arch:arch-rs",
+    "//zircon/kernel/lib/debug",
+    "//zircon/kernel/lib/id_allocator:id-allocator-rs",
+    "//zircon/kernel/lib/init:init_rust",
+    "//zircon/kernel/lib/page:page-rs",
+    "//zircon/system/ulib/affine/rust:affine",
+    "//zircon/system/ulib/fbl/rust:fbl",
+  ]
+  test_deps = [ "//zircon/kernel/lib/unittest:unittest-rs" ]
+}
+
+group("kernel-tests") {
+  testonly = true
+  deps = []
+}

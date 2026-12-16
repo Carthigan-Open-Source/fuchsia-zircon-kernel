@@ -1,0 +1,31 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+
+package(default_applicable_licenses = ["//:license"])
+
+# We share just this internal header with fdio so it can implement
+# getifaddrs re-using this address manipulation code.
+fx_cc_library(
+    name = "getifaddrs-internal",
+    hdrs = [
+        "src/network/getifaddrs.h",
+        "src/network/netlink.h",
+    ],
+    includes = ["."],
+    visibility = ["//sdk/lib/fdio:__subpackages__"],
+)
+
+# Internal header exposed for fidlcat's symbol-presence unit test.
+# Bazel-only: GN builds rely on workspace-root include search without a target.
+# @bazel2gn:skip
+fx_cc_library(
+    name = "libc-internal",
+    testonly = True,
+    hdrs = ["src/internal/libc.h"],
+    # Exposes a Fuchsia musl internal header that includes <zircon/...> headers.
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//tools/fidlcat/tests:__pkg__"],
+)

@@ -1,0 +1,560 @@
+// Copyright 2019 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+library zx;
+
+const DEFAULT_JOB_RIGHTS Rights
+        = RIGHTS_BASIC | RIGHTS_IO | RIGHTS_PROPERTY | RIGHTS_POLICY | Rights.ENUMERATE | Rights.DESTROY | Rights.SIGNAL | Rights.MANAGE_JOB | Rights.MANAGE_PROCESS | Rights.MANAGE_THREAD;
+
+const JOB_CRITICAL_PROCESS_RETCODE_NONZERO uint32 = 0x00000001;
+
+const JOB_TERMINATED Signals = 0x00000008;
+const JOB_NO_JOBS Signals = 0x00000010;
+const JOB_NO_PROCESSES Signals = 0x00000020;
+
+@transport("Syscall")
+closed protocol Job {
+    /// ## Summary
+    ///
+    /// Create a new job.
+    ///
+    /// ## Declaration
+    ///
+    /// ```c
+    /// #include <zircon/syscalls.h>
+    ///
+    /// zx_status_t zx_job_create(zx_handle_t parent_job,
+    ///                           uint32_t options,
+    ///                           zx_handle_t* out);
+    /// ```
+    ///
+    /// ## Description
+    ///
+    /// `zx_job_create()` creates a new child [job object](/docs/reference/kernel_objects/job.md) given a
+    /// parent job.
+    ///
+    /// Upon success a handle for the new job is returned.
+    ///
+    /// The kernel keeps track of and restricts the "height" of a job, which is its
+    /// distance from the root job. It is illegal to create a job under a parent whose
+    /// height exceeds an internal "max height" value. (It is, however, legal to create
+    /// a process under such a job.)
+    ///
+    /// Job handles may be waited on (TODO(cpu): expand this)
+    ///
+    /// ## Rights
+    ///
+    /// *parent_job* must be of type `ZX_OBJ_TYPE_JOB` and have `ZX_RIGHT_MANAGE_JOB`.
+    ///
+    /// ## Return value
+    ///
+    /// `zx_job_create()` returns `ZX_OK` and a handle to the new job
+    /// (via *out*) on success.  In the event of failure, a negative error value
+    /// is returned.
+    ///
+    /// ## Errors
+    ///
+    /// `ZX_ERR_BAD_HANDLE`  *parent_job* is not a valid handle.
+    ///
+    /// `ZX_ERR_WRONG_TYPE`  *parent_job* is not a job handle.
+    ///
+    /// `ZX_ERR_INVALID_ARGS`  *options* is nonzero, or *out* is an invalid pointer.
+    ///
+    /// `ZX_ERR_ACCESS_DENIED`  *parent_job* does not have the `ZX_RIGHT_WRITE` or
+    /// `ZX_RIGHT_MANAGE_JOB` right.
+    ///
+    /// `ZX_ERR_OUT_OF_RANGE`  The height of *parent_job* is too large to create a child job.
+    ///
+    /// `ZX_ERR_NO_MEMORY`  Failure due to lack of memory.
+    /// There is no good way for userspace to handle this (unlikely) error.
+    /// In a future build this error will no longer occur.
+    ///
+    /// `ZX_ERR_BAD_STATE`  The parent job object is in the dead state.
+    ///
+    /// ## See also
+    ///
+    ///  - [`zx_object_get_property()`]
+    ///  - [`zx_process_create()`]
+    ///  - [`zx_task_kill()`]
+    ///
+    /// [`zx_object_get_property()`]: object_get_property.md
+    /// [`zx_process_create()`]: process_create.md
+    /// [`zx_task_kill()`]: task_kill.md
+    strict Create(resource struct {
+        parent_job Handle:JOB;
+        options uint32;
+    }) -> (resource struct {
+        out Handle:JOB;
+    }) error Status;
+
+    /// ## Summary
+    ///
+    /// Set job security and resource policies.
+    ///
+    /// ## Declaration
+    ///
+    /// ```c
+    /// #include <zircon/syscalls.h>
+    ///
+    /// zx_status_t zx_job_set_policy(zx_handle_t handle,
+    ///                               uint32_t options,
+    ///                               uint32_t topic,
+    ///                               const void* policy,
+    ///                               uint32_t policy_size);
+    /// ```
+    ///
+    /// ## Description
+    ///
+    /// Sets one or more security and/or resource policies to an empty job. The job's
+    /// effective policies is the combination of the parent's effective policies and
+    /// the policies specified in *policy*. The effect in the case of conflict between
+    /// the existing policies and the new policies is controlled by *options* values:
+    ///
+    /// + `ZX_JOB_POL_RELATIVE` : policy is applied for the conditions not specifically
+    ///   overridden by the parent policy.
+    /// + `ZX_JOB_POL_ABSOLUTE` : policy is applied for all conditions in *policy* or
+    ///   the syscall fails.
+    ///
+    /// After this call succeeds any new child process or child job will have the new
+    /// effective policy applied to it.
+    ///
+    /// *topic* indicates the *policy* format. Supported values are `ZX_JOB_POL_BASIC_V1`,
+    /// `ZX_JOB_POL_BASIC_V2` and `ZX_JOB_POL_TIMER_SLACK`.
+    ///
+    /// ### `ZX_JOB_POL_BASIC_V2 and V1`
+    ///
+    /// A *topic* of `ZX_JOB_POL_BASIC_V2` indicates that *policy* is an array of *count*
+    /// entries of:
+    ///
+    /// ```c
+    /// typedef struct zx_policy_basic {
+    ///     uint32_t condition;
+    ///     uint32_t action;
+    ///     uint32_t flags;
+    /// } zx_policy_basic_v2_t;
+    /// ```
+    ///
+    /// A *topic* of `ZX_JOB_POL_BASIC_V1` indicates that *policy* is an array of *count*
+    /// entries of:
+    ///
+    /// ```c
+    /// // Deprecated. Use zx_policy_basic_v2_t.
+    /// typedef struct zx_policy_basic {
+    ///     uint32_t condition;
+    ///     uint32_t policy;
+    /// } zx_policy_basic_v1_t;
+    /// ```
+    ///
+    /// Where *condition* is one of
+    ///
+    /// + `ZX_POL_BAD_HANDLE` a process under this job is attempting to
+    ///   issue a syscall with an invalid handle.  In this case,
+    ///   `ZX_POL_ACTION_ALLOW` and `ZX_POL_ACTION_DENY` are equivalent:
+    ///   if the syscall returns, it will always return the error
+    ///   `ZX_ERR_BAD_HANDLE`.
+    /// + `ZX_POL_WRONG_OBJECT` a process under this job is attempting to
+    ///   issue a syscall with a handle that does not support such operation.
+    /// + `ZX_POL_VMAR_WX` a process under this job is attempting to map or
+    ///   protect an address region with both `ZX_VM_PERM_WRITE` and
+    ///   `ZX_VM_PERM_EXECUTE` access (via [`zx_vmar_map()`],
+    ///   [`zx_vmar_map_iob()`] or [`zx_vmar_protect()`]).
+    /// + `ZX_POL_NEW_VMO` a process under this job is attempting to create
+    ///   a new vm object.
+    /// + `ZX_POL_NEW_CHANNEL` a process under this job is attempting to create
+    ///   a new channel.
+    /// + `ZX_POL_NEW_EVENT` a process under this job is attempting to create
+    ///   a new event.
+    /// + `ZX_POL_NEW_EVENTPAIR` a process under this job is attempting to create
+    ///   a new event pair.
+    /// + `ZX_POL_NEW_PORT` a process under this job is attempting to create
+    ///   a new port.
+    /// + `ZX_POL_NEW_SOCKET` a process under this job is attempting to create
+    ///   a new socket.
+    /// + `ZX_POL_NEW_FIFO` a process under this job is attempting to create
+    ///   a new fifo.
+    /// + `ZX_POL_NEW_TIMER` a process under this job is attempting to create
+    ///   a new timer.
+    /// + `ZX_POL_NEW_PROCESS` a process under this job is attempting to create
+    ///   a new process.
+    /// + `ZX_POL_NEW_PROFILE` a process under this job is attempting to create
+    ///   a new profile.
+    /// + `ZX_POL_NEW_PAGER` a process under this job is attempting to create
+    ///   a new VMO pager.
+    /// + `ZX_POL_AMBIENT_MARK_VMO_EXEC` a process under this job is attempting
+    ///   to use [`zx_vmo_replace_as_executable()`] with a `ZX_HANDLE_INVALID`
+    ///   as the second argument rather than a valid `ZX_RSRC_KIND_SYSTEM` resource with base
+    ///   `ZX_RSRC_SYSTEM_VMEX_BASE`.
+    /// + `ZX_POL_NEW_ANY` is a special *condition* that stands for all of
+    ///   the above `ZX_NEW` conditions such as `ZX_POL_NEW_VMO`,
+    ///   `ZX_POL_NEW_CHANNEL`, `ZX_POL_NEW_EVENT`, `ZX_POL_NEW_EVENTPAIR`,
+    ///   `ZX_POL_NEW_PORT`, `ZX_POL_NEW_SOCKET`, `ZX_POL_NEW_FIFO`,
+    ///   and any future `ZX_NEW` policy. This will include any new
+    ///   kernel objects that do not require a parent object for creation.
+    /// + `ZX_POL_NEW_IOB` a process under this job is attempting to create
+    ///   a new IOBuffer.
+    ///
+    /// Where *policy* for `ZX_JOB_POL_BASIC_V1` or *action* for `ZX_JOB_POL_BASIC_V2`
+    /// is one of
+    ///
+    /// + `ZX_POL_ACTION_ALLOW`  allow *condition*.
+    /// + `ZX_POL_ACTION_DENY`  prevent *condition*.
+    /// + `ZX_POL_ACTION_ALLOW_EXCEPTION`  generate an exception via the debug port.
+    ///   An exception generated this way acts as a breakpoint. The thread may be
+    ///   resumed after the exception. Once resumed, the *condition* triggering the
+    ///   exception will be allowed to complete as if no policy violation occurred.
+    /// + `ZX_POL_ACTION_DENY_EXCEPTION`  just like `ZX_POL_ACTION_ALLOW_EXCEPTION`,
+    ///   but after resuming, the *condition* will be denied, usually resulting in
+    ///   `ZX_ERR_ACCESS_DENIED`.
+    /// + `ZX_POL_ACTION_KILL`  terminate the process.
+    ///
+    /// Where *flags* is one of
+    ///
+    /// + `ZX_POL_OVERRIDE_ALLOW` Allow to change this policy on child Jobs.
+    /// + `ZX_POL_OVERRIDE_DENY` Don't allow to change this policy on child jobs.
+    ///
+    /// Regardless of the override mode, as long a Job has any children its policy cannot
+    /// be mutated.
+    ///
+    /// ### `ZX_JOB_POL_TIMER_SLACK`
+    ///
+    /// A *topic* of `ZX_JOB_POL_TIMER_SLACK` indicates that *policy* is:
+    ///
+    /// ```c
+    /// typedef struct zx_policy_timer_slack {
+    ///     zx_duration_t min_slack;
+    ///     uint32_t default_mode;
+    /// } zx_policy_timer_slack_t;
+    /// ```
+    ///
+    /// *min_slack* specifies the minimum amount of slack applied to timers and
+    /// deadline-based events created by the job.
+    ///
+    /// If the parent job's *min_slack* is greater than the specified *min_slack* then
+    /// the parent job's value is used instead. In other words, a job's *min_slack* is
+    /// the maximum of the specified value and its parent job's *min_slack*.
+    ///
+    /// *default_mode* specifies how slack will be applied when not otherwise indicated
+    /// by the syscall arguments. A job's *default_mode* may be set regardless of its
+    /// parent job's *default_mode*. The possible values for *default_mode* are:
+    ///
+    /// + `ZX_TIMER_SLACK_CENTER`
+    /// + `ZX_TIMER_SLACK_EARLY`
+    /// + `ZX_TIMER_SLACK_LATE`
+    ///
+    /// See [timer slack](/docs/concepts/kernel/timer_slack.md) for more information.
+    ///
+    /// When setting timer slack policy, *options* must be `ZX_JOB_POL_RELATIVE` and
+    /// `count` must be 1.
+    ///
+    /// ## Rights
+    ///
+    /// *handle* must be of type `ZX_OBJ_TYPE_JOB` and have `ZX_RIGHT_SET_POLICY`.
+    ///
+    /// ## Return value
+    ///
+    /// `zx_job_set_policy()` returns `ZX_OK` on success.  In the event of failure,
+    /// a negative error value is returned.
+    ///
+    /// ## Notes
+    ///
+    /// The `ZX_POL_BAD_HANDLE` policy never applies when calling [`zx_object_get_info()`]
+    /// with the topic `ZX_INFO_HANDLE_VALID`.  All other topics and all other syscalls that
+    /// take handles are subject to the policy if active.
+    ///
+    /// ## Errors
+    ///
+    /// `ZX_ERR_INVALID_ARGS`  *policy* was not a valid pointer, or *count* was 0,
+    /// or *policy* was not `ZX_JOB_POL_RELATIVE` or `ZX_JOB_POL_ABSOLUTE`, or
+    /// *topic* was not `ZX_JOB_POL_BASIC`.
+    ///
+    /// `ZX_ERR_BAD_HANDLE`  *handle* is not valid handle.
+    ///
+    /// `ZX_ERR_WRONG_TYPE`  *handle* is not a job handle.
+    ///
+    /// `ZX_ERR_ACCESS_DENIED`  *handle* does not have `ZX_POL_RIGHT_SET` right.
+    ///
+    /// `ZX_ERR_BAD_STATE`  the job has existing jobs or processes alive.
+    ///
+    /// `ZX_ERR_OUT_OF_RANGE` *count* is bigger than `ZX_POL_MAX` or *condition* is
+    /// bigger than `ZX_POL_MAX`.
+    ///
+    /// `ZX_ERR_ALREADY_EXISTS` existing policy conflicts with the new policy.
+    ///
+    /// `ZX_ERR_NOT_SUPPORTED` an entry in *policy* has an invalid value.
+    ///
+    /// `ZX_ERR_NO_MEMORY`  Failure due to lack of memory.
+    /// There is no good way for userspace to handle this (unlikely) error.
+    /// In a future build this error will no longer occur.
+    ///
+    /// ## See also
+    ///
+    ///  - [`zx_job_create()`]
+    ///  - [`zx_object_get_info()`]
+    ///  - [`zx_process_create()`]
+    ///
+    /// [`zx_job_create()`]: job_create.md
+    /// [`zx_object_get_info()`]: object_get_info.md
+    /// [`zx_process_create()`]: process_create.md
+    /// [`zx_vmar_map()`]: vmar_map.md
+    /// [`zx_vmar_map_iob()`]: vmar_map_iob.md
+    /// [`zx_vmar_protect()`]: vmar_protect.md
+    /// [`zx_vmo_replace_as_executable()`]: vmo_replace_as_executable.md
+    strict SetPolicy(resource struct {
+        handle Handle:JOB;
+        options uint32;
+        topic uint32;
+        @voidptr
+        @size32
+        policy vector<byte>:MAX;
+    }) -> () error Status;
+
+    /// ## Summary
+    ///
+    /// Set a process as critical to a job.
+    ///
+    /// ## Declaration
+    ///
+    /// ```c
+    /// #include <zircon/syscalls.h>
+    ///
+    /// zx_status_t zx_job_set_critical(zx_handle_t job,
+    ///                                 uint32_t options,
+    ///                                 zx_handle_t process);
+    /// ```
+    ///
+    /// ## Description
+    ///
+    /// Sets *process* as critical to *job*. When *process* terminates, *job* will be
+    /// terminated as if [`zx_task_kill()`] was called on it. The return code used will
+    /// be `ZX_TASK_RETCODE_CRITICAL_PROCESS_KILL`.
+    ///
+    /// The *job* specified must be the parent of *process*, or an ancestor.
+    ///
+    /// If *options* is `ZX_JOB_CRITICAL_PROCESS_RETCODE_NONZERO`, then *job* will
+    /// only be terminated if *process* has a non-zero return code.
+    ///
+    /// ## Rights
+    ///
+    /// *job* must have `ZX_RIGHT_DESTROY`.
+    ///
+    /// *process* must have `ZX_RIGHT_WAIT`.
+    ///
+    /// ## Return value
+    ///
+    /// `zx_job_set_critical()` returns `ZX_OK` on success. In the event of failure, a
+    /// negative error value is returned.
+    ///
+    /// ## Errors
+    ///
+    /// `ZX_ERR_BAD_HANDLE`  *job* or *process* is not a valid handle.
+    ///
+    /// `ZX_ERR_WRONG_TYPE`  *job* or *process* is not a job handle.
+    ///
+    /// `ZX_ERR_INVALID_ARGS`  *options* is not 0 or
+    /// `ZX_JOB_CRITICAL_PROCESS_RETCODE_NONZERO`, or *job* is not the parent of
+    /// *process*, or an ancestor.
+    ///
+    /// `ZX_ERR_ALREADY_BOUND`  *process* has already been set as critical to a job.
+    ///
+    /// `ZX_ERR_ACCESS_DENIED`  *job* does not have `ZX_RIGHT_DESTROY` or *process*
+    /// does not have `ZX_RIGHT_WAIT`.
+    ///
+    /// ## See also
+    ///
+    ///  - [`zx_job_create()`]
+    ///  - [`zx_process_create()`]
+    ///  - [`zx_task_kill()`]
+    ///
+    /// [`zx_job_create()`]: job_create.md
+    /// [`zx_process_create()`]: process_create.md
+    /// [`zx_task_kill()`]: task_kill.md
+    strict SetCritical(resource struct {
+        job Handle:JOB;
+        options uint32;
+        process Handle:PROCESS;
+    }) -> () error Status;
+
+    /// ## Summary
+    ///
+    /// Suspend a job and all tasks in its subtree.
+    ///
+    /// ## Declaration
+    ///
+    /// ```c
+    /// #include <zircon/syscalls-next.h>
+    ///
+    /// zx_status_t zx_job_suspend(zx_handle_t handle, zx_handle_t* token);
+    /// ```
+    ///
+    /// ## Description
+    ///
+    /// `zx_job_suspend()` suspends execution of every process and thread in the
+    /// job subtree rooted at *handle*, including child jobs and any processes,
+    /// threads, or child jobs created in the subtree while the returned suspend
+    /// token remains open. Newly created threads in a suspended job subtree
+    /// enter suspension before executing any user-mode or restricted-mode
+    /// instructions.
+    ///
+    /// On success, a handle to a suspend token object
+    /// (`ZX_OBJ_TYPE_SUSPEND_TOKEN`) with `ZX_DEFAULT_SUSPEND_TOKEN_RIGHTS` is
+    /// returned via *token*. Multiple suspend tokens may be open on the same
+    /// job or on nested jobs at once; each task in the subtree remains
+    /// suspended as long as at least one covering suspend token remains open.
+    ///
+    /// Once quiescent, started non-exception threads in the job match
+    /// [`zx_task_suspend()`]'s observable state: they assert
+    /// `ZX_THREAD_SUSPENDED` (clearing `ZX_THREAD_RUNNING`), report
+    /// `ZX_THREAD_STATE_SUSPENDED` via [`zx_object_get_info()`]
+    /// (`ZX_INFO_THREAD`), and support [`zx_thread_read_state()`] and
+    /// [`zx_thread_write_state()`].
+    ///
+    /// Threads blocked in safe interruptible user-facing waits (such as
+    /// blocking syscalls and user-mode page faults) may be suspended in place
+    /// without interrupting their wait. Running threads, runnable threads, and
+    /// threads in non-suspendable kernel operations (such as in-flight
+    /// syscalls, uninterruptible internal kernel lock waits, or kernel-mode
+    /// page faults) finish their current kernel path and suspend before
+    /// executing any user-mode or restricted-mode instructions. If an in-place
+    /// suspended thread's wait completes while suspended, the wait completes
+    /// normally and the thread remains suspended before executing any
+    /// user-mode or restricted-mode instructions, without flickering
+    /// `ZX_THREAD_SUSPENDED` or `ZX_JOB_SUSPENDED`.
+    ///
+    /// [`zx_thread_read_state()`] and [`zx_thread_write_state()`] observe and
+    /// modify architectural state consistent with a thread suspended at a
+    /// user-mode boundary, and any state written via
+    /// [`zx_thread_write_state()`] takes effect on resume without an
+    /// in-progress blocking syscall overwriting registers or user out-pointers.
+    /// Accessing an in-place suspended thread's state may therefore interrupt
+    /// its blocked wait so the syscall retries on resume. Under
+    /// `zx_job_suspend()`, calling [`zx_thread_read_state()`] or
+    /// [`zx_thread_write_state()`] on a thread reporting
+    /// `ZX_THREAD_STATE_SUSPENDED` may block without a deadline until the
+    /// target's register state can be accessed; the wait ends once the target
+    /// thread runs, does not depend on progress by any other userspace task,
+    /// returns `ZX_ERR_BAD_STATE` if all covering suspend tokens close or the
+    /// target terminates while waiting, and is interrupted if the caller is
+    /// killed. `zx_job_suspend()` and [`zx_task_suspend()`] tokens compose in
+    /// any attach and close order: attaching [`zx_task_suspend()`] to a
+    /// process or thread inside a suspended job interrupts any in-place waits
+    /// on that target without transiently clearing `ZX_THREAD_SUSPENDED` or
+    /// `ZX_JOB_SUSPENDED`.
+    ///
+    /// Suspension is asynchronous: affected threads may still be running when
+    /// `zx_job_suspend()` returns. Callers can wait on `ZX_JOB_SUSPENDED` to
+    /// observe when every thread in the subtree has reached a quiescent state.
+    /// Because threads executing in-flight syscalls or kernel-mode page faults
+    /// do not count as quiescent until they finish, any pager or other
+    /// userspace service that kernel-mode work by threads in the suspended job
+    /// depends on (such as a pager backing VMOs touched by syscalls or
+    /// usercopy, or serving [`zx_vmo_op_range()`] `ZX_VMO_OP_COMMIT` on
+    /// pager-backed VMOs) must run outside the suspended job; otherwise the job
+    /// may never become quiescent and `ZX_JOB_SUSPENDED` may never assert.
+    ///
+    /// Invoking [`zx_task_kill()`] on a suspended job, or on any task in its
+    /// subtree, terminates the task promptly without transiently deasserting
+    /// `ZX_JOB_SUSPENDED`.
+    ///
+    /// A calling thread cannot suspend any job whose subtree contains the
+    /// calling process (including the root job), because it would never receive
+    /// the suspend token and would be unable to resume execution.
+    ///
+    /// ## RESUMING
+    ///
+    /// To allow the job subtree to resume, close the suspend token handle.
+    /// Threads still suspended in place in their wait whose architectural state
+    /// was not accessed (and not covered by another suspend token) resume
+    /// waiting in place (`ZX_THREAD_RUNNING` and `ZX_THREAD_STATE_BLOCKED_*`
+    /// are restored) without waking or retrying their syscall; other suspended
+    /// threads (not covered by another suspend token) are unblocked. The order
+    /// in which tasks resume is unspecified. Resuming is asynchronous, so
+    /// threads may not yet be running when [`zx_handle_close()`] returns.
+    ///
+    /// ## SIGNALS AND EXCEPTIONS
+    ///
+    /// Started non-exception threads in a suspended job assert
+    /// `ZX_THREAD_SUSPENDED` (clearing `ZX_THREAD_RUNNING`) once quiescent;
+    /// [`zx_object_get_info()`] (`ZX_INFO_THREAD`) likewise reports
+    /// `ZX_THREAD_STATE_SUSPENDED`. Unstarted threads (`ZX_THREAD_STATE_NEW`),
+    /// threads blocked in an exception (`ZX_THREAD_STATE_BLOCKED_EXCEPTION`),
+    /// and terminating or dead threads retain the same signals and states as
+    /// under [`zx_task_suspend()`].
+    ///
+    /// A job asserts `ZX_JOB_SUSPENDED` while at least one `zx_job_suspend()`
+    /// token covers the job (opened on the job itself or an ancestor job, with
+    /// its suspension applied across the job's subtree) and every thread in its
+    /// subtree is quiescent: created (`zx_thread_create`) but not yet started
+    /// (`ZX_THREAD_STATE_NEW`), suspended (`ZX_THREAD_STATE_SUSPENDED`),
+    /// blocked in an exception (`ZX_THREAD_STATE_BLOCKED_EXCEPTION`), or
+    /// terminating in kernel mode or dead. An empty job asserts
+    /// `ZX_JOB_SUSPENDED` once suspended. Closing the last covering
+    /// `zx_job_suspend()` token clears `ZX_JOB_SUSPENDED` on that job and on
+    /// every descendant job not covered by another token before
+    /// [`zx_handle_close()`] returns (including during handle cleanup when the
+    /// holding process dies). If a job terminates (`ZX_JOB_TERMINATED`) while a
+    /// covering token remains open, `ZX_JOB_SUSPENDED` remains asserted until
+    /// the last covering token closes.
+    ///
+    /// The `ZX_EXCP_PROCESS_STARTING` and `ZX_EXCP_THREAD_STARTING` debug
+    /// exceptions are still sent when tasks start while suspended.
+    ///
+    /// ## Rights
+    ///
+    /// *handle* must be of type `ZX_OBJ_TYPE_JOB` and have `ZX_RIGHT_WRITE` and
+    /// `ZX_RIGHT_ENUMERATE`.
+    ///
+    /// ## Return value
+    ///
+    /// `zx_job_suspend()` returns `ZX_OK` and a handle to the suspend token
+    /// (via *token*) on success. In the event of failure, a negative error
+    /// value is returned.
+    ///
+    /// ## Errors
+    ///
+    /// `ZX_ERR_BAD_HANDLE`  *handle* is not a valid handle.
+    ///
+    /// `ZX_ERR_WRONG_TYPE`  *handle* is not a `ZX_OBJ_TYPE_JOB` handle.
+    ///
+    /// `ZX_ERR_ACCESS_DENIED`  *handle* lacks `ZX_RIGHT_WRITE` or
+    /// `ZX_RIGHT_ENUMERATE`, or *handle* refers to a job whose subtree contains
+    /// the calling process (which is always true of the root job).
+    ///
+    /// `ZX_ERR_INVALID_ARGS`  *token* is an invalid user pointer.
+    ///
+    /// `ZX_ERR_BAD_STATE`  The target job is dying or dead.
+    ///
+    /// `ZX_ERR_NO_MEMORY`  Failure due to lack of memory.
+    ///
+    /// ## See also
+    ///
+    ///  - [`zx_handle_close()`]
+    ///  - [`zx_job_create()`]
+    ///  - [`zx_object_get_info()`]
+    ///  - [`zx_process_create()`]
+    ///  - [`zx_process_start()`]
+    ///  - [`zx_task_kill()`]
+    ///  - [`zx_task_suspend()`]
+    ///  - [`zx_thread_read_state()`]
+    ///  - [`zx_thread_start()`]
+    ///  - [`zx_thread_write_state()`]
+    ///  - [`zx_vmo_op_range()`]
+    ///
+    /// [`zx_handle_close()`]: handle_close.md
+    /// [`zx_job_create()`]: job_create.md
+    /// [`zx_object_get_info()`]: object_get_info.md
+    /// [`zx_process_create()`]: process_create.md
+    /// [`zx_process_start()`]: process_start.md
+    /// [`zx_task_kill()`]: task_kill.md
+    /// [`zx_task_suspend()`]: task_suspend.md
+    /// [`zx_thread_read_state()`]: thread_read_state.md
+    /// [`zx_thread_start()`]: thread_start.md
+    /// [`zx_thread_write_state()`]: thread_write_state.md
+    /// [`zx_vmo_op_range()`]: vmo_op_range.md
+    // @available(added=HEAD)
+    @next
+    strict Suspend(resource struct {
+        handle Handle:JOB;
+    }) -> (resource struct {
+        token Handle:SUSPEND_TOKEN;
+    }) error Status;
+};

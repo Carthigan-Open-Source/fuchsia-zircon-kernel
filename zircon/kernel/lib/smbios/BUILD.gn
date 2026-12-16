@@ -1,0 +1,57 @@
+# Copyright 2019 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+import("//build/components.gni")
+import("//build/rust/rustc_library.gni")
+
+rustc_library("smbios") {
+  name = "smbios"
+  edition = "2024"
+  if (!is_kernel) {
+    with_unit_tests = true
+  }
+
+  sources = [
+    "src/entry_point.rs",
+    "src/lib.rs",
+    "src/string_table.rs",
+    "src/structures.rs",
+    "src/tests.rs",
+  ]
+
+  deps = [
+    "//sdk/rust/zx-status",
+    "//src/lib/zr",
+    "//third_party/rust_crates:zerocopy",
+  ]
+}
+
+if (!is_kernel) {
+  fuchsia_unittest_package("smbios-rust-test-pkg") {
+    package_name = "smbios-rust-test"
+    deps = [ ":smbios_test" ]
+  }
+}
+
+group("tests") {
+  testonly = true
+  if (!is_kernel) {
+    deps = [
+      ":smbios-rust-test-pkg",
+      ":smbios_test($host_toolchain)",
+    ]
+  }
+}
+
+group("kernel-tests") {
+  testonly = true
+}
+
+group("phys-tests") {
+  testonly = true
+}
+
+group("boot_tests") {
+  testonly = true
+}

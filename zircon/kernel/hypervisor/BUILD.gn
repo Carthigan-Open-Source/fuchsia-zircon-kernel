@@ -1,0 +1,51 @@
+# Copyright 2019 The Fuchsia Authors
+#
+# Use of this source code is governed by a MIT-style
+# license that can be found in the LICENSE file or at
+# https://opensource.org/licenses/MIT
+
+import("//build/zircon/zircon_cpu.gni")
+import("//zircon/kernel/kernel_rust_mod.gni")
+
+group("hypervisor") {
+  deps = [
+    ":hypervisor-rs",
+    "//zircon/kernel/arch/$zircon_cpu/hypervisor",
+  ]
+}
+
+kernel_rust_mod("hypervisor-rs") {
+  sources = [
+    "aspace.rs",
+    "cpu.rs",
+    "hypervisor_unittest.rs",
+    "interrupt_tracker.rs",
+    "ktrace.rs",
+    "mod.rs",
+    "page.rs",
+    "state_invalidator.rs",
+    "trap_map.rs",
+  ]
+  deps = [
+    "//sdk/rust/zx-status",
+    "//sdk/rust/zx-types",
+    "//src/lib/kalloc",
+    "//src/lib/ksync",
+    "//src/lib/zr",
+    "//third_party/rust_crates:pin-init",
+    "//zircon/kernel/lib/object_cache:object_cache-rs",
+    "//zircon/kernel/lib/page:page-rs",
+    "//zircon/kernel/lib/range_check:range_check_rs",
+    "//zircon/system/ulib/bitmap/rust:bitmap",
+    "//zircon/system/ulib/fbl/rust:fbl",
+  ]
+  test_deps = [
+    "//zircon/kernel/lib/arch:arch-rs",
+    "//zircon/kernel/lib/unittest:unittest-rs",
+  ]
+}
+
+group("kernel-tests") {
+  testonly = true
+  deps = [ "//zircon/kernel/arch/$zircon_cpu/hypervisor:kernel-tests" ]
+}

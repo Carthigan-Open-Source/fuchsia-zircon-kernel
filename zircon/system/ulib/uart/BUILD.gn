@@ -1,0 +1,166 @@
+# Copyright 2020 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+import("//build/components.gni")
+import("//build/cpp/library_headers.gni")
+import("//build/rust/rustc_bindgen.gni")
+import("//build/rust/rustc_library.gni")
+
+library_headers("headers") {
+  headers = [
+    "lib/uart/all.h",
+    "lib/uart/interrupt.h",
+    "lib/uart/chars-from.h",
+    "lib/uart/dw8250.h",
+    "lib/uart/ns8250.h",
+    "lib/uart/null.h",
+    "lib/uart/pl011.h",
+    "lib/uart/qemu.h",
+    "lib/uart/sync.h",
+    "lib/uart/uart.h",
+  ]
+
+  public_deps = [
+    # Most headers have #include <lib/zbi-format/driver-config.h>.
+    # Most headers have #include <lib/zbi-format/zbi.h>.
+    "//sdk/lib/zbi-format",
+
+    # <lib/uart/uart.h> has #include <lib/arch/intrin.h>.
+    "//zircon/kernel/lib/arch:headers",
+
+    # <lib/uart/ns8250.h> has #include <lib/acpi_lite.h>
+    "//zircon/kernel/lib/acpi_lite:headers",
+
+    # Various headers have #include <lib/devicetree/devicetree.h>
+    "//sdk/lib/devicetree:headers",
+
+    # <lib/uart/uart.h> has #include <lib/zircon-internal/thread_annotations.h>.
+    "//zircon/system/ulib/zircon-internal:headers",
+
+    # <lib/uart/uart.h> has #include <hwreg/mmio.h>.
+    "//zircon/system/ulib/hwreg:headers",
+  ]
+  if (is_kernel) {
+    public_deps += [ "//zircon/kernel/lib/ktl:headers" ]
+  }
+}
+
+static_library("uart") {
+  public_deps = [ ":headers" ]
+
+  sources = [ "parse.cc" ]
+}
+
+rustc_library("uart-rs") {
+  crate_name = "uart"
+  edition = "2024"
+  with_unit_tests = "both"
+  sources = [
+    "src/all.rs",
+    "src/amlogic.rs",
+    "src/config.rs",
+    "src/dw8250.rs",
+    "src/exynos_usi.rs",
+    "src/geni.rs",
+    "src/lib.rs",
+    "src/ns8250.rs",
+    "src/null.rs",
+    "src/parse.rs",
+    "src/pl011.rs",
+  ]
+  deps = [
+    ":uart-bindings",
+    "//sdk/rust/zbi",
+    "//src/lib/zr",
+  ]
+  link_deps = [ ":uart-rs.ffi" ]
+}
+
+source_set("uart-rs.ffi") {
+  visibility = [ ":*" ]
+  if (is_fuchsia) {
+    # ffi.cc uses libc++, which rustc does not link by default.
+    public_configs = [ "//build/config/fuchsia:dynamic_cpp_standard_library" ]
+  }
+  sources = [
+    "ffi.cc",
+    "ffi.h",
+  ]
+  deps = [
+    ":uart",
+    "//sdk/lib/zbi-format",
+  ]
+}
+
+rustc_bindgen("uart-bindings.bindgen") {
+  visibility = [ ":*" ]
+  headers = [ "ffi.h" ]
+  deps = [ ":headers" ]
+  cpp = true
+  output_name = "uart_bindings.rs"
+  type_allowlist = [
+    "UartAllConfigLayout",
+    "UartAllConfigParts",
+  ]
+  opaque_types = [
+    "std::.*",
+    "uart::.*",
+  ]
+  function_blocklist = [ ".*" ]
+  expect_lints = [
+    "non_camel_case_types",
+    "non_upper_case_globals",
+  ]
+  layout_tests = false
+  explicit_padding = false
+  use_core = true
+  notice_year = 2026
+  raw_lines = [ "#![no_std]" ]
+}
+
+rustc_library("uart-bindings") {
+  visibility = [ ":*" ]
+  edition = "2024"
+  source_root = "$target_gen_dir/uart_bindings.rs"
+  sources = [ "$target_gen_dir/uart_bindings.rs" ]
+  deps = [ ":uart-bindings.bindgen" ]
+}
+
+library_headers("uart-mock") {
+  testonly = true
+
+  headers = [ "lib/uart/mock.h" ]
+
+  public_deps = [
+    ":headers",
+
+    # <lib/uart/mock.h> has #include <lib/mock-function/mock-function.h>.
+    "//zircon/system/ulib/mock-function:headers",
+
+    # <lib/uart/mock.h> has #include <hwreg/mock.h>
+    "//zircon/system/ulib/hwreg:hwreg-mock.headers",
+  ]
+  if (is_kernel) {
+    public_deps += [ "//zircon/kernel/lib/ktl:headers" ]
+  }
+}
+
+fuchsia_unittest_package("uart-rs-test-pkg") {
+  package_name = "uart-rs-tests"
+  deps = [ ":uart-rs_test" ]
+}
+
+group("tests") {
+  testonly = true
+  deps = [
+    ":uart-rs-test-pkg",
+    ":uart-rs_test($host_toolchain)",
+    "test:tests",
+  ]
+}
+
+group("e2e_tests") {
+  testonly = true
+  deps = [ "test:e2e_tests" ]
+}

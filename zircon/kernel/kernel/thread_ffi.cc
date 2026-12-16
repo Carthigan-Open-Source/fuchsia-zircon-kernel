@@ -1,0 +1,53 @@
+// Copyright 2026 The Fuchsia Authors
+//
+// Use of this source code is governed by a MIT-style
+// license that can be found in the LICENSE file or at
+// https://opensource.org/licenses/MIT
+
+#include <lib/kconcurrent/chainlock.h>
+
+#include <kernel/thread.h>
+
+// LINT.IfChange(ThreadStallState)
+// Keep `enum class ThreadStallState` in sync with Rust's `ThreadStallState`. It has no fixed
+// underlying type, so it is an `int`, which the Rust mirror matches with #[repr(i32)].
+static_assert(sizeof(ThreadStallState) == 4);
+static_assert(static_cast<int>(ThreadStallState::IgnoredKernelOnly) == 0);
+static_assert(static_cast<int>(ThreadStallState::Inactive) == 1);
+static_assert(static_cast<int>(ThreadStallState::Progressing) == 2);
+static_assert(static_cast<int>(ThreadStallState::Stalling) == 3);
+// LINT.ThenChange(//zircon/kernel/kernel/thread/mod.rs:ThreadStallState)
+
+// LINT.IfChange(ThreadMigrateStage)
+static_assert(sizeof(Thread::MigrateStage) == 1);
+static_assert(static_cast<int>(Thread::MigrateStage::Save) == 0);
+static_assert(static_cast<int>(Thread::MigrateStage::Restore) == 1);
+static_assert(static_cast<int>(Thread::MigrateStage::Exiting) == 2);
+// LINT.ThenChange(//zircon/kernel/kernel/thread/mod.rs:ThreadMigrateStage)
+// NOLINTBEGIN(bugprone-signed-bitwise)
+// LINT.IfChange(thread_flags_and_signals)
+// Keep THREAD_FLAG_* and THREAD_SIGNAL_* in sync with Rust's constants.
+static_assert(THREAD_FLAG_DETACHED == 1 << 0);
+static_assert(THREAD_FLAG_FREE_STRUCT == 1 << 1);
+static_assert(THREAD_FLAG_IDLE == 1 << 2);
+static_assert(THREAD_FLAG_VCPU == 1 << 3);
+static_assert(THREAD_FLAG_RESTRICTED_KICK_PENDING == 1 << 4);
+
+static_assert(THREAD_SIGNAL_KILL == 1 << 0);
+static_assert(THREAD_SIGNAL_SUSPEND == 1 << 1);
+static_assert(THREAD_SIGNAL_POLICY_EXCEPTION == 1 << 2);
+static_assert(THREAD_SIGNAL_RESTRICTED_KICK == 1 << 3);
+static_assert(THREAD_SIGNAL_SAMPLE_STACK == 1 << 4);
+static_assert(THREAD_SIGNAL_CHECK_RSEQ == 1 << 5);
+static_assert(THREAD_SIGNAL_POLICY_KILL == 1 << 6);
+static_assert(THREAD_SIGNAL_USER_EXCEPTION == 1 << 7);
+// LINT.ThenChange(
+//   //zircon/kernel/include/kernel/thread.h:thread_flags_and_signals,
+//   //zircon/kernel/kernel/thread/mod.rs:thread_flags_and_signals,
+// )
+// NOLINTEND(bugprone-signed-bitwise)
+
+// Rust `ChainLock` is a 16-byte pair of atomics (lock token and contention state) with 8-byte
+// alignment; the layout must match because Rust accesses it directly.
+static_assert(sizeof(ChainLock) == 16);
+static_assert(alignof(ChainLock) == 8);

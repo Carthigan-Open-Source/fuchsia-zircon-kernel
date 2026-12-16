@@ -1,0 +1,57 @@
+// Copyright 2016 The Fuchsia Authors
+//
+// Use of this source code is governed by a MIT-style
+// license that can be found in the LICENSE file or at
+// https://opensource.org/licenses/MIT
+#ifndef ZIRCON_KERNEL_VM_INCLUDE_VM_PMM_ARENA_H_
+#define ZIRCON_KERNEL_VM_INCLUDE_VM_PMM_ARENA_H_
+
+#include <zircon/types.h>
+
+#include <fbl/macros.h>
+#include <vm/page.h>
+
+#define PMM_ARENA_FLAG_LO_MEM \
+  (0x1)  // this arena is contained within architecturally-defined 'low memory'
+
+typedef struct pmm_arena_info {
+  char name[16];
+
+  uint flags;
+
+  paddr_t base;
+  size_t size;
+} pmm_arena_info_t;
+
+class PmmArena {
+ public:
+  constexpr PmmArena() = default;
+  ~PmmArena() = default;
+
+  DISALLOW_COPY_ASSIGN_AND_MOVE(PmmArena);
+
+  // accessors
+  paddr_t base() const { return info_.base; }
+  size_t size() const { return info_.size; }
+
+  vm_page_t* get_page(size_t index) { return &page_array_[index]; }
+  size_t get_index(const vm_page_t* page) { return page - page_array_; }
+
+  // helpers
+  bool page_belongs_to_arena(const vm_page* page) const {
+    return (page->paddr() >= base() && page->paddr() < (base() + size()));
+  }
+
+  bool address_in_arena(paddr_t address) const {
+    return (address >= info_.base && address <= info_.base + info_.size - 1);
+  }
+
+ private:
+  pmm_arena_info_t info_ = {};
+  vm_page_t* page_array_ = nullptr;
+  // Marked maybe_unused since the logic of using this is in Rust, but we need to keep the
+  // definition of data structures equivalent.
+  [[maybe_unused]] uint64_t search_hint_ = 0;
+};
+
+#endif  // ZIRCON_KERNEL_VM_INCLUDE_VM_PMM_ARENA_H_

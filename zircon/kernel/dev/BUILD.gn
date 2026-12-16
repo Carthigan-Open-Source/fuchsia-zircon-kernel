@@ -1,0 +1,17 @@
+# Copyright 2021 The Fuchsia Authors
+#
+# Use of this source code is governed by a MIT-style
+# license that can be found in the LICENSE file or at
+# https://opensource.org/licenses/MIT
+
+import("//zircon/kernel/kernel_rust_mod.gni")
+
+kernel_rust_mod("init") {
+  sources = [ "init.rs" ]
+  deps = [ "//zircon/kernel/phys/handoff:handoff-rs" ]
+}
+
+group("kernel-tests") {
+  testonly = true
+  deps = []
+}

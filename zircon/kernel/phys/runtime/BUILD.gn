@@ -1,0 +1,162 @@
+# Copyright 2026 The Fuchsia Authors
+#
+# Use of this source code is governed by a MIT-style
+# license that can be found in the LICENSE file or at
+# https://opensource.org/licenses/MIT
+
+import("//build/cpp/library_headers.gni")
+import("//build/rust/rustc_library.gni")
+import("//build/toolchain/toolchain_environment.gni")
+import("//build/zircon/zircon_cpu.gni")
+import("//zircon/system/ulib/hwreg/hwreg_asm_header.gni")
+
+# The Rust side of the phys runtime.  Every phys_executable() depends on this
+# implicitly; see phys_executable.gni.
+rustc_library("runtime-rs") {
+  name = "phys-runtime"
+  edition = "2024"
+  sources = [
+    "src/boot_options.rs",
+    "src/lib.rs",
+    "src/panic.rs",
+  ]
+  deps = [
+    "//zircon/kernel/lib/arch:arch-rs",
+    "//zircon/kernel/lib/boot-options:boot-options-rs",
+    "//zircon/kernel/lib/libc:rust",
+  ]
+  non_rust_deps = [ ":runtime" ]
+
+  # In a toolchain that enables ubsan, which will be via ubsan-custom since
+  # phys environments are standalone, this crate defines the runtime.
+  if (is_ubsan) {
+    rustflags = [ "--cfg=ubsan" ]
+    sources += [ "src/ubsan.rs" ]
+    deps += [ "//src/lib/ubsan-custom:ubsan-custom-rs" ]
+  }
+}
+
+library_headers("headers") {
+  headers = [
+    "phys/runtime/$zircon_cpu/early-boot.h",
+    "phys/runtime/$zircon_cpu/info.h",
+    "phys/runtime/early-boot.h",
+    "phys/runtime/exception.h",
+    "phys/runtime/info.h",
+    "phys/runtime/main.h",
+    "phys/runtime/self.h",
+    "phys/runtime/stack.h",
+    "phys/runtime/symbolize.h",
+  ]
+  if (zircon_cpu == "arm64") {
+    headers += [ "phys/runtime/arm64/smccc.h" ]
+  }
+
+  public_deps = [
+    # <phys/runtime/arm64/early-boot.h> has #include <lib/arch/cache.h>.
+    # <phys/runtime/arm64/info.h> has #include <lib/arch/arm64/smccc.h>.
+    # <phys/runtime/arm64/smccc.h> has #include <lib/arch/arm64/smccc.h>.
+    # <phys/runtime/main.h> has #include <lib/arch/ticks.h>.
+    # <phys/runtime/riscv64/info.h> has #include <lib/arch/riscv64/feature.h>.
+    # <phys/runtime/stack.h> has #include <lib/arch/backtrace.h>.
+    # <phys/runtime/symbolize.h> has #include <lib/arch/backtrace.h>.
+    "//zircon/kernel/lib/arch:headers",
+
+    # <phys/runtime/early-boot.h> has #include <lib/fit/result.h>.
+    "//sdk/lib/fit",
+
+    # <phys/runtime/early-boot.h> has #include <lib/zbi-format/zbi.h>.
+    "//sdk/lib/zbi-format",
+
+    # <phys/runtime/early-boot.h> has #include <lib/zbitl/view.h>.
+    "//src/lib/zbitl:headers",
+
+    # <phys/runtime/symbolize.h> has #include <lib/symbolizer-markup/writer.h>.
+    "//src/lib/symbolizer-markup:headers",
+  ]
+
+  if (is_kernel) {
+    public_deps += [
+      "//zircon/kernel/lib/ktl:headers",
+      "//zircon/kernel/lib/libc:headers",
+    ]
+  }
+}
+
+if (toolchain_environment == "kernel.phys") {
+  static_library("runtime") {
+    complete_static_lib = true
+
+    public_deps = [ ":headers" ]
+
+    sources = [
+      "$zircon_cpu/reset.cc",
+      "$zircon_cpu/start.S",
+      "exception.cc",
+      "panic.cc",
+      "self-relocation.cc",
+      "self.cc",
+      "stack.cc",
+      "symbolize.cc",
+    ]
+
+    deps = [
+      "//src/lib/elfldltl",
+      "//zircon/kernel/lib/arch",
+      "//zircon/kernel/lib/boot-options",
+      "//zircon/kernel/lib/ktl",
+      "//zircon/kernel/lib/libc",
+      "//zircon/kernel/phys/address-space:headers",
+      "//zircon/kernel/phys/elf",
+      "//zircon/kernel/phys/output",
+      "//zircon/system/ulib/fbl",
+      "//zircon/system/ulib/pretty",
+    ]
+
+    if (zircon_cpu == "arm64") {
+      sources += [
+        "arm64/exception.S",
+        "arm64/psci.S",
+        "arm64/psci.cc",
+        "arm64/psci.h",
+        "arm64/regs.h",
+        "arm64/setup.cc",
+      ]
+      deps += [
+        ":arm64-info-asm",
+        "//sdk/lib/zbi-format",
+        "//src/lib/zbitl",
+        "//zircon/system/ulib/zircon-internal",
+      ]
+    } else if (zircon_cpu == "riscv64") {
+      sources += [
+        "riscv64/exception.S",
+        "riscv64/exception.cc",
+        "riscv64/riscv64.h",
+        "riscv64/setup.cc",
+      ]
+      deps += [
+        ":riscv64-info-asm",
+        "//sdk/lib/zbi-format",
+        "//src/lib/zbitl",
+      ]
+    } else if (zircon_cpu == "x86") {
+      sources += [ "x86/gdt.cc" ]
+      deps += [ "//sdk/lib/fit" ]
+    }
+  }
+}
+
+foreach(cpu,
+        [
+          "arm64",
+          "riscv64",
+        ]) {
+  # Provides "arch-phys-info-asm.h" for assembly.
+  hwreg_asm_header("$cpu-info-asm") {
+    visibility = [ ":*" ]
+    output_name = "arch-phys-info-asm.h"
+    sources = [ "$cpu/gen-arch-phys-info-asm.cc" ]
+    deps = [ ":headers" ]
+  }
+}

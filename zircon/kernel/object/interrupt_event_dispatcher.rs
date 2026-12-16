@@ -1,0 +1,419 @@
+// Copyright 2016 The Fuchsia Authors
+//
+// Use of this source code is governed by a MIT-style
+// license that can be found in the LICENSE file or at
+// https://opensource.org/licenses/MIT
+
+use core::ffi::c_void;
+use debug::dprintf;
+use fbl::RefPtr;
+use zx_status::Status;
+use zx_types::{
+    ZX_INTERRUPT_MODE_DEFAULT, ZX_INTERRUPT_MODE_EDGE_HIGH, ZX_INTERRUPT_MODE_EDGE_LOW,
+    ZX_INTERRUPT_MODE_LEVEL_HIGH, ZX_INTERRUPT_MODE_LEVEL_LOW, ZX_INTERRUPT_MODE_MASK,
+    ZX_INTERRUPT_REMAP_IRQ, ZX_INTERRUPT_TIMESTAMP_MONO, ZX_INTERRUPT_WAKE_VECTOR, zx_rights_t,
+};
+
+use super::handle::KernelHandle;
+use super::interrupt_dispatcher::{
+    INTERRUPT_ALLOW_ACK_WITHOUT_PORT_FOR_TEST, INTERRUPT_MASK_POSTWAIT, INTERRUPT_TIMESTAMP_MONO,
+    INTERRUPT_UNMASK_PREWAIT, INTERRUPT_WAKE_VECTOR, InterruptDispatcher, InterruptKind,
+};
+use crate::counters::define_kcounter;
+#[cfg(target_arch = "aarch64")]
+use crate::dev_interrupt::deactivate_interrupt;
+use crate::dev_interrupt::{
+    InterruptHandler, InterruptPolarity, InterruptTriggerMode, configure_interrupt,
+    get_interrupt_config, is_valid_interrupt, mask_interrupt, register_int_handler,
+    remap_interrupt, unmask_interrupt,
+};
+use crate::wake_vector::Diagnostics;
+
+define_kcounter!(DISPATCHER_INTERRUPT_EVENT_CREATE_COUNT, "dispatcher.interrupt_event.create", Sum);
+define_kcounter!(
+    DISPATCHER_INTERRUPT_EVENT_DESTROY_COUNT,
+    "dispatcher.interrupt_event.destroy",
+    Sum
+);
+
+/// Hardware IRQ interrupt dispatcher variant.
+pub struct InterruptEventDispatcher {
+    vector: u32,
+}
+
+impl Drop for InterruptEventDispatcher {
+    fn drop(&mut self) {
+        DISPATCHER_INTERRUPT_EVENT_DESTROY_COUNT.add(1);
+    }
+}
+
+impl InterruptEventDispatcher {
+    /// Creates a new hardware interrupt dispatcher for `vector` with `options`.
+    pub fn create(
+        mut vector: u32,
+        options: u32,
+        allow_ack_without_port_for_test: bool,
+    ) -> Result<(KernelHandle<InterruptDispatcher>, zx_rights_t), Status> {
+        if !is_valid_interrupt(vector, 0) {
+            return Err(Status::INVALID_ARGS);
+        }
+
+        if (options
+            & !(ZX_INTERRUPT_REMAP_IRQ
+                | ZX_INTERRUPT_MODE_MASK
+                | ZX_INTERRUPT_WAKE_VECTOR
+                | ZX_INTERRUPT_TIMESTAMP_MONO))
+            != 0
+        {
+            return Err(Status::INVALID_ARGS);
+        }
+
+        let mut default_mode = false;
+        let mut tm = InterruptTriggerMode::Edge;
+        let mut pol = InterruptPolarity::Low;
+        match options & ZX_INTERRUPT_MODE_MASK {
+            ZX_INTERRUPT_MODE_DEFAULT => {
+                default_mode = true;
+                if let Err(status) = get_interrupt_config(vector, &mut tm, &mut pol) {
+                    dprintf!(
+                        CRITICAL,
+                        "Internal error fetching IRQ {}'s config ({})\n",
+                        vector,
+                        status.into_raw()
+                    );
+                    return Err(Status::INTERNAL);
+                }
+            }
+            ZX_INTERRUPT_MODE_EDGE_LOW => {
+                tm = InterruptTriggerMode::Edge;
+                pol = InterruptPolarity::Low;
+            }
+            ZX_INTERRUPT_MODE_EDGE_HIGH => {
+                tm = InterruptTriggerMode::Edge;
+                pol = InterruptPolarity::High;
+            }
+            ZX_INTERRUPT_MODE_LEVEL_LOW => {
+                tm = InterruptTriggerMode::Level;
+                pol = InterruptPolarity::Low;
+            }
+            ZX_INTERRUPT_MODE_LEVEL_HIGH => {
+                tm = InterruptTriggerMode::Level;
+                pol = InterruptPolarity::High;
+            }
+            _ => return Err(Status::INVALID_ARGS),
+        }
+
+        let mut interrupt_flags = 0u32;
+
+        if (options & ZX_INTERRUPT_TIMESTAMP_MONO) != 0 {
+            interrupt_flags |= INTERRUPT_TIMESTAMP_MONO;
+        }
+
+        if tm == InterruptTriggerMode::Level {
+            interrupt_flags |= INTERRUPT_UNMASK_PREWAIT | INTERRUPT_MASK_POSTWAIT;
+        }
+
+        if (options & ZX_INTERRUPT_WAKE_VECTOR) != 0 {
+            interrupt_flags |= INTERRUPT_WAKE_VECTOR;
+        }
+
+        if allow_ack_without_port_for_test {
+            interrupt_flags |= INTERRUPT_ALLOW_ACK_WITHOUT_PORT_FOR_TEST;
+        }
+
+        // Remap the vector if we have been asked to do so.
+        if (options & ZX_INTERRUPT_REMAP_IRQ) != 0 {
+            vector = remap_interrupt(vector);
+        }
+
+        // Attempt to construct the dispatcher.
+        // Do not create a KernelHandle until all initialization has succeeded;
+        // if an interrupt already exists on |vector| our on_zero_handles() would
+        // tear down the existing interrupt when creation fails.
+        let disp = InterruptDispatcher::create_raw(interrupt_flags, options, || {
+            DISPATCHER_INTERRUPT_EVENT_CREATE_COUNT.add(1);
+            InterruptKind::Event(Self { vector })
+        })
+        .ok_or(Status::NO_MEMORY)?;
+
+        if !default_mode {
+            configure_interrupt(vector, tm, pol)?;
+        }
+
+        // Register the interrupt
+        let InterruptKind::Event(ev) = disp.state().kind() else {
+            unreachable!();
+        };
+        // SAFETY: `disp` remains alive until `on_zero_handles` / `destroy` calls
+        // `unregister_interrupt_handler` (and on error here, no handler was registered).
+        unsafe { ev.register_interrupt_handler(RefPtr::as_ptr(&disp)) }?;
+
+        // TODO(https://fxbug.dev/348668110): Revisit this logging. Still needed?
+        if (options & ZX_INTERRUPT_WAKE_VECTOR) != 0 {
+            dprintf!(
+                INFO,
+                "creating interrupt wake vector with vector {}, koid {}\n",
+                vector,
+                disp.get_koid()
+            );
+        }
+
+        let _ = unmask_interrupt(vector);
+
+        // Transfer control of the new dispatcher to the creator and we are done.
+        let rights = InterruptDispatcher::default_rights();
+        let handle = KernelHandle::new(disp);
+
+        Ok((handle, rights))
+    }
+
+    pub(super) fn fill_diagnostics(&self, diagnostics_out: &mut Diagnostics) {
+        diagnostics_out.print_extra(format_args!("IRQ {}", self.vector));
+    }
+
+    /// Masks the hardware interrupt vector.
+    pub fn mask_interrupt(&self) {
+        let _ = mask_interrupt(self.vector);
+    }
+
+    /// Unmasks the hardware interrupt vector.
+    pub fn unmask_interrupt(&self) {
+        let _ = unmask_interrupt(self.vector);
+    }
+
+    /// Deactivates the hardware interrupt vector on AArch64.
+    pub fn deactivate_interrupt(&self) {
+        #[cfg(target_arch = "aarch64")]
+        {
+            // deactivate_interrupt only exist in arm64
+            let _ = deactivate_interrupt(self.vector);
+        }
+    }
+
+    /// Registers `disp` as the hardware interrupt handler for `self.vector`.
+    ///
+    /// # Safety
+    ///
+    /// `disp` must point to a valid `InterruptDispatcher` that outlives any registration until
+    /// `unregister_interrupt_handler` is called.
+    unsafe fn register_interrupt_handler(
+        &self,
+        disp: *const InterruptDispatcher,
+    ) -> Result<(), Status> {
+        // SAFETY: `disp` remains valid until `unregister_interrupt_handler` is called.
+        unsafe {
+            register_int_handler(
+                self.vector,
+                InterruptHandler {
+                    cookie: disp.cast_mut().cast(),
+                    r#fn: Some({
+                        extern "C" fn handler(cookie: *mut c_void) {
+                            // SAFETY: `cookie` is a valid `*const InterruptDispatcher`.
+                            unsafe { &*cookie.cast::<InterruptDispatcher>() }.interrupt_handler();
+                        }
+                        handler
+                    }),
+                },
+            )
+        }
+    }
+
+    /// Unregisters the hardware interrupt handler for this vector.
+    pub fn unregister_interrupt_handler(&self) {
+        // SAFETY: Passing `InterruptHandler::DEFAULT` unregisters the handler for `self.vector`.
+        let _ = unsafe { register_int_handler(self.vector, InterruptHandler::DEFAULT) };
+    }
+}
+
+#[cfg(ktest)]
+/// InterruptEventDispatcher unit tests.
+#[unittest::suite(name = "interrupt_event_dispatcher_tests")]
+mod tests {
+    #[cfg(target_arch = "x86_64")]
+    extern "C" fn int_worker(arg: *mut c_void) -> i32 {
+        use crate::arch_rs::arch_x86::apic::ApicInterruptDeliveryMode;
+        use crate::arch_rs::arch_x86::lapic::apic_send_self_ipi;
+        use core::sync::atomic::{AtomicU16, Ordering};
+
+        // SAFETY: `arg` points to a valid `AtomicU16` on the caller's stack until `join`.
+        let state = unsafe { &*arg.cast::<AtomicU16>() };
+        let vec = (state.load(Ordering::SeqCst) & 0xff) as u8;
+        // Loop until anything is set in the high byte of the state.
+        while (state.load(Ordering::SeqCst) & 0xff00) == 0 {
+            apic_send_self_ipi(vec, ApicInterruptDeliveryMode::Fixed);
+            crate::kernel::thread::r#yield();
+        }
+        -1
+    }
+
+    // Tests that if an irq handler fires at the same time as an interrupt dispatcher is destroyed
+    // the system does not deadlock.
+    /// ConcurrentIntEventDispatcherTeardown
+    #[test]
+    fn concurrent_int_event_dispatcher_teardown() {
+        // Generating the interrupt events for this test is necessarily arch specific and is only
+        // implemented for x86 here.
+        #[cfg(target_arch = "x86_64")]
+        {
+            use crate::arch_rs::arch_x86::ioapic::apic_io_fetch_irq_vector;
+            use crate::kernel::thread::{DEFAULT_PRIORITY, create_with_priority};
+            use crate::platform_rs::timer::{DurationMono, current_mono_time};
+            use core::sync::atomic::{AtomicU16, Ordering};
+            use unittest::{assert_ne, expect_ok, unwrap_ok};
+
+            let mut interrupt = None;
+            let mut gsi: u32 = 0;
+            const GSI_SEARCH_MAX: u32 = 24;
+            while gsi < GSI_SEARCH_MAX {
+                if let Ok((handle, _rights)) =
+                    InterruptEventDispatcher::create(gsi, ZX_INTERRUPT_MODE_DEFAULT, false)
+                {
+                    interrupt = Some(handle);
+                    break;
+                }
+                gsi += 1;
+            }
+            assert_ne!(gsi, GSI_SEARCH_MAX, "Failed to find free global interrupt");
+
+            // Find the local vector, put it in the low byte of our shared state.
+            let state = AtomicU16::new(apic_io_fetch_irq_vector(gsi) as u16);
+
+            // Spin up a thread to generate the interrupt. As IPIs cannot be masked this causes the
+            // associated InterruptDispatcher handler to constantly get invoked, which is what we
+            // want.
+            // SAFETY: `int_worker` and `state` are valid until `int_thread.join` completes.
+            let int_thread = unwrap_ok!(unsafe {
+                create_with_priority(
+                    c"int".as_ptr(),
+                    int_worker,
+                    core::ptr::from_ref(&state).cast_mut().cast(),
+                    DEFAULT_PRIORITY,
+                )
+            });
+            // SAFETY: `int_thread` was just created and has not been resumed yet.
+            unsafe { int_thread.resume() };
+
+            // Remove the interrupt and if we don't deadlock and keep executing then all is well.
+            drop(interrupt);
+
+            // Signal the thread by setting bits in the high byte.
+            state.fetch_or(0xff00, Ordering::SeqCst);
+            // Shutdown the test.
+            // SAFETY: `int_thread` has not been joined yet.
+            let status =
+                unsafe { int_thread.join(current_mono_time() + DurationMono::from_seconds(5)) };
+            expect_ok!(status.map(|_| ()));
+        }
+    }
+
+    // Tests that a pending wake event on an InterruptEventDispatcher prevents the system from
+    // entering suspend until the interrupt is acknowledged.
+    /// PendingWakeEventBlocksSuspend
+    #[test]
+    fn pending_wake_event_blocks_suspend() {
+        // Generating the interrupt events for this test is necessarily arch specific and is only
+        // implemented for x86 here.
+        #[cfg(target_arch = "x86_64")]
+        {
+            use crate::arch_rs::arch_x86::apic::ApicInterruptDeliveryMode;
+            use crate::arch_rs::arch_x86::ioapic::apic_io_fetch_irq_vector;
+            use crate::arch_rs::arch_x86::lapic::apic_send_self_ipi;
+            use crate::arch_rs::curr_cpu_num;
+            use crate::kernel::idle_power_thread::IdlePowerThread;
+            use crate::kernel::thread::ThreadPtr;
+            use crate::kernel::types::{BOOT_CPU_ID, cpu_num_to_mask};
+            use crate::platform_rs::timer::{current_boot_time, zx_sec};
+            use unittest::{
+                assert_eq, assert_ne, expect_gt, expect_lt, expect_ne, expect_ok, unwrap_ok,
+            };
+            use zx_types::ZX_INTERRUPT_WAKE_VECTOR;
+
+            let mut interrupt = None;
+            let mut gsi: u32 = 0;
+            const GSI_SEARCH_MAX: u32 = 24;
+            while gsi < GSI_SEARCH_MAX {
+                if let Ok((handle, _rights)) =
+                    InterruptEventDispatcher::create(gsi, ZX_INTERRUPT_WAKE_VECTOR, true)
+                {
+                    interrupt = Some(handle);
+                    break;
+                }
+                gsi += 1;
+            }
+            assert_ne!(gsi, GSI_SEARCH_MAX, "Failed to find free global interrupt");
+            let interrupt = interrupt.unwrap();
+
+            // Migrate to the boot CPU so that we can predict which CPU will handle the interrupt.
+            // SAFETY: Executing in a valid thread context.
+            let current = unsafe { ThreadPtr::current() };
+            // SAFETY: `current` points to the currently running `Thread`.
+            let prev_affinity = unsafe { current.set_cpu_affinity(cpu_num_to_mask(BOOT_CPU_ID)) };
+            let _restore_affinity = zr::defer(|| {
+                // SAFETY: `current` points to the currently running `Thread`.
+                let _ = unsafe { current.set_cpu_affinity(prev_affinity) };
+            });
+            assert_eq!(curr_cpu_num(), BOOT_CPU_ID);
+
+            assert_eq!(IdlePowerThread::pending_wake_events(), 0u64);
+
+            // Make sure suspend entry works before testing suspend abort due to pending wake
+            // events.
+            let resume_at = current_boot_time().0.saturating_add(zx_sec(5));
+            // SAFETY: Executing in a normal kernel unittest thread after `LK_INIT_LEVEL_PLATFORM`
+            // with no spinlocks, `TransitionLock`, or `ChainLockTransaction` held.
+            let _ = unsafe { IdlePowerThread::transition_all_active_to_suspend(resume_at) };
+
+            // Pend a wake event by issuing the IPI.
+            let vector = apic_io_fetch_irq_vector(gsi);
+            apic_send_self_ipi(vector, ApicInterruptDeliveryMode::Fixed);
+            assert_eq!(IdlePowerThread::pending_wake_events(), 1u64);
+
+            // Suspend entry should immediately bounce out with pending wake events.
+            let before = current_boot_time().0;
+            let resume_at = before.saturating_add(zx_sec(5));
+            // SAFETY: Executing in a normal kernel unittest thread after `LK_INIT_LEVEL_PLATFORM`
+            // with no spinlocks, `TransitionLock`, or `ChainLockTransaction` held.
+            let suspend_start =
+                unsafe { IdlePowerThread::transition_all_active_to_suspend(resume_at) };
+            let after = current_boot_time().0;
+            expect_ne!(suspend_start, zx_types::ZX_TIME_INFINITE);
+            expect_lt!(after - before, zx_sec(2));
+            assert_eq!(IdlePowerThread::pending_wake_events(), 1u64);
+
+            // Wait for the interrupt to advance the state machine from TRIGGERED to NEEDACK.
+            let trig_time = unwrap_ok!(interrupt.dispatcher().wait_for_interrupt());
+            expect_gt!(trig_time, 0);
+            assert_eq!(IdlePowerThread::pending_wake_events(), 1u64);
+
+            // Acknowledge the wake event to allow suspend again.
+            expect_ok!(interrupt.dispatcher().ack());
+            assert_eq!(IdlePowerThread::pending_wake_events(), 0u64);
+
+            // Suspend entry should succeed again.
+            let resume_at = current_boot_time().0.saturating_add(zx_sec(5));
+            // SAFETY: Executing in a normal kernel unittest thread after `LK_INIT_LEVEL_PLATFORM`
+            // with no spinlocks, `TransitionLock`, or `ChainLockTransaction` held.
+            let _ = unsafe { IdlePowerThread::transition_all_active_to_suspend(resume_at) };
+
+            // Check that a pending wake event is acknowledged if the interrupt event dispatcher is
+            // destroyed without an explicit acknowledgment.
+            apic_send_self_ipi(vector, ApicInterruptDeliveryMode::Fixed);
+            assert_eq!(IdlePowerThread::pending_wake_events(), 1u64);
+
+            // Suspend entry should immediately bounce out with pending wake events.
+            let resume_at = current_boot_time().0.saturating_add(zx_sec(5));
+            // SAFETY: Executing in a normal kernel unittest thread after `LK_INIT_LEVEL_PLATFORM`
+            // with no spinlocks, `TransitionLock`, or `ChainLockTransaction` held.
+            let _ = unsafe { IdlePowerThread::transition_all_active_to_suspend(resume_at) };
+
+            drop(interrupt);
+            assert_eq!(IdlePowerThread::pending_wake_events(), 0u64);
+
+            // Suspend entry should succeed.
+            let resume_at = current_boot_time().0.saturating_add(zx_sec(5));
+            // SAFETY: Executing in a normal kernel unittest thread after `LK_INIT_LEVEL_PLATFORM`
+            // with no spinlocks, `TransitionLock`, or `ChainLockTransaction` held.
+            let _ = unsafe { IdlePowerThread::transition_all_active_to_suspend(resume_at) };
+        }
+    }
+}

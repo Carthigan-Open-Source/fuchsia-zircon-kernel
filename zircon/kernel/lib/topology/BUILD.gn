@@ -1,0 +1,48 @@
+# Copyright 2019 The Fuchsia Authors
+#
+# Use of this source code is governed by a MIT-style
+# license that can be found in the LICENSE file or at
+# https://opensource.org/licenses/MIT
+
+import("//zircon/kernel/kernel_rust_mod.gni")
+
+kernel_rust_mod("topology_rs") {
+  output_name = "topology"
+  source_root = "src/mod.rs"
+  sources = [
+    "src/mod.rs",
+    "src/tests.rs",
+  ]
+  deps = [
+    "//sdk/rust/zbi",
+    "//sdk/rust/zx-status",
+    "//src/lib/kalloc",
+    "//src/lib/kprint",
+    "//src/lib/lazy_init:lazy_init_rs",
+    "//src/lib/zr",
+    "//third_party/rust_crates:zerocopy",
+    "//zircon/kernel/lib/debug",
+    "//zircon/system/ulib/fbl/rust:fbl",
+  ]
+  test_deps = [ "//zircon/kernel/lib/unittest:unittest-rs" ]
+}
+
+group("topology") {
+  public_deps = [ ":topology_rs" ]
+}
+
+group("tests") {
+  testonly = true
+}
+
+group("kernel-tests") {
+  testonly = true
+}
+
+group("phys-tests") {
+  testonly = true
+}
+
+group("boot_tests") {
+  testonly = true
+}

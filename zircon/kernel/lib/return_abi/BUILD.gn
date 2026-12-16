@@ -1,0 +1,51 @@
+# Copyright 2026 The Fuchsia Authors
+#
+# Use of this source code is governed by a MIT-style
+# license that can be found in the LICENSE file or at
+# https://opensource.org/licenses/MIT
+
+import("//build/components.gni")
+import("//build/rust/rustc_library.gni")
+
+rustc_library("return_abi") {
+  name = "return_abi"
+  edition = "2024"
+  visibility = [ "//zircon/kernel/*" ]
+  sources = [ "src/lib.rs" ]
+  deps = [
+    "//sdk/rust/zx-status",
+    "//src/lib/zr",
+  ]
+  if (!is_kernel) {
+    with_unit_tests = true
+  }
+}
+
+if (!is_kernel) {
+  fuchsia_unittest_package("return-abi-rust-test-pkg") {
+    package_name = "return-abi-rust-test"
+    deps = [ ":return_abi_test" ]
+  }
+}
+
+group("tests") {
+  testonly = true
+  if (!is_kernel) {
+    deps = [
+      ":return-abi-rust-test-pkg",
+      ":return_abi_test($host_toolchain)",
+    ]
+  }
+}
+
+group("kernel-tests") {
+  testonly = true
+}
+
+group("phys-tests") {
+  testonly = true
+}
+
+group("boot_tests") {
+  testonly = true
+}

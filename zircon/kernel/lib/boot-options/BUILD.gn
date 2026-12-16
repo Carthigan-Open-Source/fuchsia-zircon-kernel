@@ -1,0 +1,245 @@
+# Copyright 2020 The Fuchsia Authors
+#
+# Use of this source code is governed by a MIT-style
+# license that can be found in the LICENSE file or at
+# https://opensource.org/licenses/MIT
+
+import("//build/compiled_action.gni")
+import("//build/cpp/library_headers.gni")
+import("//build/rust/rustc_binary.gni")
+import("//build/rust/rustc_library.gni")
+import("//build/testing/golden_files.gni")
+import("//build/toolchain/toolchain_environment.gni")
+import("//zircon/kernel/kernel_bindgen_crate.gni")
+import("//zircon/kernel/kernel_rust_mod.gni")
+
+if (current_toolchain == default_toolchain) {
+  compiled_action("json") {
+    outputs = [ "$root_build_dir/boot-options.json" ]
+    tool = ":generate-json"
+    args = rebase_path(outputs, root_build_dir)
+  }
+
+  action("markdown") {
+    script = "markdown.py"
+    outputs = [ "$root_build_dir/boot-options.md" ]
+    deps = [ ":json" ]
+    sources = get_target_outputs(":json") + [
+                "preamble.md",
+
+                # This comment is here to ensure 'preamble.md' appears
+                # before postamble.md in this list, even after GN reformatting.
+                "postamble.md",
+              ]
+    args = rebase_path(outputs + sources, root_build_dir)
+    validations = [ ":check-markdown" ]
+  }
+
+  golden_files("check-markdown") {
+    deps = [ ":markdown" ]
+
+    sources = get_target_outputs(":markdown")
+    comparisons = [
+      {
+        candidate = sources[0]
+        golden = "//docs/gen/boot-options.md"
+      },
+    ]
+  }
+}
+
+static_library("boot-options") {
+  public_deps = [ ":headers" ]
+
+  complete_static_lib = true
+
+  sources = [
+    "boot-options.cc",
+    "word-view.cc",
+  ]
+  deps = [ "//zircon/system/ulib/uart" ]
+
+  if (is_kernel) {
+    deps += [
+      "//src/lib/lazy_init",
+      "//zircon/kernel/lib/ktl",
+      "//zircon/kernel/lib/libc",
+    ]
+  }
+}
+
+library_headers("headers") {
+  headers = []
+  public_deps = [
+    "//src/lib/stdbind:headers",
+    "//zircon/system/ulib/uart:headers",
+  ]
+  if (is_kernel) {
+    public_deps += [ "//zircon/kernel/lib/ktl:headers" ]
+  }
+}
+
+kernel_bindgen_crate("boot-options-bindings") {
+  visibility = [ ":*" ]
+
+  notice_year = "2026"
+
+  cpp = true
+  headers = [ "include/lib/boot-options/boot-options.h" ]
+  non_rust_deps = [ ":boot-options" ]
+  deps = [ "//src/lib/stdbind:stdbind-rs" ]
+
+  # The layout of BootOptions is compilation-dependent and very load-bearing,
+  # so these tests represent an important regression stop against drift.
+  layout_tests = true
+
+  # It's a big struct and so explicit padding can make it difficult to inspect.
+  explicit_padding = false
+
+  # No functions needed at this time.
+  function_blocklist = [ ".*" ]
+
+  # The arch-specific option types are defined on all architectures, but are
+  # only reachable from BootOptions on their own.
+  type_allowlist = [
+    "Arm64AlternateVbar",
+    "Arm64Atomics",
+    "Arm64PhysPsciReset",
+    "BootOptions",
+    "IntelHwpPolicy",
+    "X86WallclockType",
+  ]
+  type_blocklist = [
+    "BootOptions_WordResult",  # Not needed.
+    "stdbind::optional(_.*)?",  # Ready-made bindings swapped in instead
+    "AutoOr",  # Aliased in raw_lines.
+  ]
+
+  opaque_types = [
+    # On the host, this is a libc struct with fields that are not snake-case.
+    "FILE",
+    "_IO_FILE",
+    "std::.*",
+    "uart::.*",
+  ]
+
+  # Always better.
+  rustified_enum = [ ".*" ]
+
+  expect_lints = [
+    "non_camel_case_types",
+    "non_upper_case_globals",
+  ]
+
+  raw_lines = [
+    "#![no_std]",
+    "use stdbind::Optional as stdbind_optional;",
+    "",
+    "pub type AutoOr<T> = stdbind::Optional<T>;",
+  ]
+
+  replacements = [
+    # A more convenient representation of SmallString.
+    [
+      "pub type SmallString = __BindgenOpaqueArray<\\[u8; ([0-9]+)usize\\]>",
+      "pub type SmallString = [u8; \\1]",
+    ],
+
+    # Drop "k" prefixes since that's a C++-ism that doesn't help with
+    # readability on the Rust side.
+    [
+      "\bk([A-Z0-9])",
+      "\\1",
+    ],
+  ]
+}
+
+rustc_library("boot-options-rs") {
+  crate_name = "boot-options"
+  edition = "2024"
+  with_unit_tests = is_host
+  sources = [
+    "src/arm64.rs",
+    "src/lib.rs",
+    "src/types.rs",
+    "src/x86.rs",
+  ]
+  deps = [
+    ":boot-options-bindings",
+    "//src/lib/stdbind:stdbind-rs",
+    "//src/lib/zr",
+    "//zircon/system/ulib/uart:uart-rs",
+  ]
+  proc_macro_deps = [ "macro:boot-options-macro" ]
+
+  # The storage of the global BootOptions instance is provided from outside
+  # of the crate through link-time hooks, and --cfg=storage selects which of
+  # them it expects; see src/lib.rs.  Outside of these environments there is
+  # no such instance.
+  if (toolchain_environment == "kernel.phys") {
+    # The instance is a mutable one that the phys runtime provides, filled
+    # in as the options are parsed.
+    rustflags = [ "--cfg=storage=\"extern-mut\"" ]
+  } else if (toolchain_environment == "kernel") {
+    # The instance is the read-only one handed off by physboot via
+    # kBootConstants, which the kernel provides.
+    rustflags = [ "--cfg=storage=\"extern\"" ]
+  }
+
+  features = []
+
+  # On the host, BootOptions is serializable.
+  if (is_host) {
+    features += [ "serde" ]
+    deps += [ "//third_party/rust_crates:serde" ]
+    test_deps = [ "//third_party/rust_crates:serde_json" ]
+  }
+}
+
+if (toolchain_environment == "kernel") {
+  kernel_rust_mod("boot-options-cli") {
+    sources = [ "console.rs" ]
+    deps = [
+      ":boot-options-rs",
+      "//zircon/kernel/lib/console:console_rs",
+      "//zircon/kernel/lib/debug",
+    ]
+  }
+}
+
+if (is_host) {
+  # Writes the JSON description of the boot options that their documentation
+  # is generated from.
+  rustc_binary("generate-json") {
+    edition = "2024"
+    source_root = "generate_json.rs"
+    sources = [ "generate_json.rs" ]
+    deps = [
+      ":boot-options-rs",
+      "//third_party/rust_crates:serde_json",
+    ]
+  }
+}
+
+group("tests") {
+  testonly = true
+  deps = [
+    ":boot-options-rs_test($host_toolchain)",
+    "macro:tests",
+    "tests",
+  ]
+}
+
+group("kernel-tests") {
+  testonly = true
+  deps = [ "tests:kernel-tests" ]
+}
+
+group("phys-tests") {
+  testonly = true
+  deps = [ "tests:phys-tests" ]
+}
+
+group("boot_tests") {
+  testonly = true
+}

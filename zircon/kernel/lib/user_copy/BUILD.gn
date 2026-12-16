@@ -1,0 +1,60 @@
+# Copyright 2019 The Fuchsia Authors
+#
+# Use of this source code is governed by a MIT-style
+# license that can be found in the LICENSE file or at
+# https://opensource.org/licenses/MIT
+
+import("//zircon/kernel/kernel_rust_mod.gni")
+
+group("user_copy") {
+  public_deps = [ ":user-copy-rs" ]
+}
+
+group("tests") {
+  testonly = true
+}
+
+group("kernel-tests") {
+  testonly = true
+  deps = [ ":user_copy_rs_kernel_tests" ]
+}
+
+group("phys-tests") {
+  testonly = true
+}
+
+group("boot_tests") {
+  testonly = true
+}
+
+kernel_rust_mod("user-copy-rs") {
+  output_name = "user_copy"
+  source_root = "src/mod.rs"
+  sources = [
+    "src/internal.rs",
+    "src/mod.rs",
+    "src/user_iovec.rs",
+    "src/user_ptr.rs",
+    "src/user_string_view.rs",
+  ]
+  deps = [
+    "//sdk/rust/zx-status",
+    "//sdk/rust/zx-types",
+    "//third_party/rust_crates:zerocopy",
+    "//zircon/system/ulib/fbl/rust:fbl",
+  ]
+}
+
+kernel_rust_mod("user_copy_rs_kernel_tests") {
+  testonly = true
+  source_root = "tests/kernel.rs"
+  sources = [ "tests/kernel.rs" ]
+  deps = [
+    "//sdk/rust/zx-status",
+    "//sdk/rust/zx-types",
+  ]
+  test_deps = [
+    "//src/lib/ksync",
+    "//zircon/kernel/lib/unittest:unittest-rs",
+  ]
+}

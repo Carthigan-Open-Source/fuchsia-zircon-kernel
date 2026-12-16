@@ -1,0 +1,27 @@
+# Copyright 2024 The Fuchsia Authors
+#
+# Use of this source code is governed by a MIT-style
+# license that can be found in the LICENSE file or at
+# https://opensource.org/licenses/MIT
+
+import("//zircon/kernel/kernel_rust_mod.gni")
+
+kernel_rust_mod("moonflower-rs") {
+  output_name = "power_moonflower"
+  source_root = "moonflower.rs"
+  sources = [ "moonflower.rs" ]
+  deps = [
+    "//sdk/rust/zx-status",
+    "//src/lib/regio",
+    "//zircon/kernel/dev/psci:psci-rs",
+    "//zircon/kernel/lib/debug",
+  ]
+  test_deps = [ "//zircon/kernel/lib/unittest:unittest-rs" ]
+}
+
+group("moonflower") {
+  deps = [
+    ":moonflower-rs",
+    "//zircon/kernel/dev/pdev/power",
+  ]
+}

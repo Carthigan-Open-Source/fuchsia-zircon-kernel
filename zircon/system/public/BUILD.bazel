@@ -1,0 +1,104 @@
+# Copyright 2025 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+# The logic in BUILD.gn is too complex for bazel2gn, manually keep these
+# files synchronized.
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+
+package(default_applicable_licenses = ["//:license"])
+
+# LINT.IfChange
+alias(
+    name = "public",
+    actual = select({
+        "@platforms//os:fuchsia": ":public_fuchsia",
+        "//conditions:default": ":public_non_fuchsia",
+    }),
+    visibility = ["//visibility:public"],
+)
+
+# On Fuchsia, these headers are provided by the sysroot. Providing an empty
+# library without `includes` avoids injecting `-isystem zircon/system/public`
+# ahead of the sysroot.
+fx_cc_library(
+    name = "public_fuchsia",
+    srcs = [],
+    hdrs = [],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+)
+
+# On non-Fuchsia platforms (host tools, Linux Starnix vDSO, etc.), provide the
+# headers directly. Do not restrict with HOST_OS_CONSTRAINTS so non-host Linux
+# targets like the Starnix vDSO can depend on this target.
+# Explicitly excludes `zircon/assert.h`, which is a symlink to
+# `//sdk/lib/zircon-assert/zircon/assert.h` owned by `//sdk/lib/zircon-assert`.
+fx_cc_library(
+    name = "public_non_fuchsia",
+    hdrs = [
+        "zircon/analyzer.h",
+        "zircon/availability.h",
+        "zircon/availability_levels.inc",
+        "zircon/boot/crash-reason.h",
+        "zircon/compiler.h",
+        "zircon/device/audio.h",
+        "zircon/device/intel-hda.h",
+        "zircon/errors.h",
+        "zircon/features.h",
+        "zircon/fidl.h",
+        "zircon/hw/debug/arm64.h",
+        "zircon/hw/debug/x86.h",
+        "zircon/hw/gpt.h",
+        "zircon/limits.h",
+        "zircon/listnode.h",
+        "zircon/processargs.h",
+        "zircon/rights.h",
+        "zircon/string_view.h",
+        "zircon/syscalls.h",
+        "zircon/syscalls-next.h",
+        "zircon/syscalls/clock.h",
+        "zircon/syscalls/debug.h",
+        "zircon/syscalls/exception.h",
+        "zircon/syscalls/gen/cdecls.inc",
+        "zircon/syscalls/gen/cdecls-next.inc",
+        "zircon/syscalls/gen/testonly-cdecls.inc",
+        "zircon/syscalls/hypervisor.h",
+        "zircon/syscalls/iob.h",
+        "zircon/syscalls/iommu.h",
+        "zircon/syscalls/log.h",
+        "zircon/syscalls/object.h",
+        "zircon/syscalls/policy.h",
+        "zircon/syscalls/port.h",
+        "zircon/syscalls/profile.h",
+        "zircon/syscalls/resource.h",
+        "zircon/syscalls/rseq.h",
+        "zircon/syscalls/sampler.h",
+        "zircon/syscalls/scheduler.h",
+        "zircon/syscalls/smc.h",
+        "zircon/syscalls/system.h",
+        "zircon/syscalls/types.h",
+        "zircon/testonly-syscalls.h",
+        "zircon/time.h",
+        "zircon/tls.h",
+        "zircon/types.h",
+    ],
+    includes = ["."],
+)
+
+# In-tree-only device header excluded from the exported SDK sysroot
+# (`no_export = true` in //sdk/lib/c/sysroot_entries.gni). Uses
+# strip_include_prefix + include_prefix so it exposes only
+# <zircon/device/intel-hda.h> without shadowing <zircon/...> sysroot headers.
+fx_cc_library(
+    name = "intel-hda",
+    hdrs = ["zircon/device/intel-hda.h"],
+    include_prefix = "zircon/device",
+    strip_include_prefix = "zircon/device",
+    visibility = ["//src/media/audio:__subpackages__"],
+    deps = select({
+        "@platforms//os:fuchsia": [],
+        "//conditions:default": [":public"],
+    }),
+)
+
+# LINT.ThenChange(BUILD.gn)

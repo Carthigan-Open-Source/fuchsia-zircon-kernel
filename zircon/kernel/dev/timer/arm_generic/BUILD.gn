@@ -1,0 +1,32 @@
+# Copyright 2019 The Fuchsia Authors
+#
+# Use of this source code is governed by a MIT-style
+# license that can be found in the LICENSE file or at
+# https://opensource.org/licenses/MIT
+
+import("//zircon/kernel/kernel_rust_mod.gni")
+
+kernel_rust_mod("arm_generic_rs") {
+  sources = [ "arm_generic_timer.rs" ]
+  deps = [
+    "//sdk/rust/zbi",
+    "//sdk/rust/zx-status",
+    "//sdk/rust/zx-types",
+    "//src/lib/regio",
+    "//src/lib/zr",
+    "//zircon/kernel/lib/arch:arch-rs",
+    "//zircon/kernel/lib/boot-options:boot-options-rs",
+    "//zircon/kernel/lib/counters:counters-rs",
+    "//zircon/kernel/lib/debug",
+    "//zircon/kernel/lib/init:init_rust",
+    "//zircon/system/ulib/affine/rust:affine",
+  ]
+  test_deps = [
+    "//src/lib/kprint",
+    "//zircon/kernel/lib/unittest:unittest-rs",
+  ]
+}
+
+group("arm_generic") {
+  deps = [ ":arm_generic_rs" ]
+}

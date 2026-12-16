@@ -1,0 +1,75 @@
+// Copyright 2026 The Fuchsia Authors
+//
+// Use of this source code is governed by a MIT-style
+// license that can be found in the LICENSE file or at
+// https://opensource.org/licenses/MIT
+
+use super::job_dispatcher::{JobDispatcher, JobDispatcherState};
+use super::process_dispatcher::ProcessDispatcher;
+use fbl::RefPtr;
+
+unsafe extern "C" {
+    /// Allocates and constructs a `JobDispatcher`, returning a pointer exported with an acquired
+    /// reference count, or null if memory is exhausted.
+    ///
+    /// # Safety
+    ///
+    /// `parent` must be null or carry an acquired reference count that is transferred to this
+    /// function.
+    pub(super) fn cpp_job_dispatcher_alloc(parent: *mut JobDispatcher) -> *mut JobDispatcher;
+}
+
+// Exported FFI functions for C++ callers:
+
+/// Initializes `JobDispatcherState` in-place.
+///
+/// # Safety
+///
+/// `state` must be a non-null, aligned pointer with exclusive write access to uninitialized memory
+/// for `JobDispatcherState` that remains pinned until dropped in-place by
+/// `rust_job_dispatcher_state_destroy` prior to deallocation. `parent` must be null (root job) or
+/// a valid `JobDispatcher` pointer whose acquired reference count is transferred to this function.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rust_job_dispatcher_state_init(
+    state: *mut JobDispatcherState,
+    parent: *mut JobDispatcher,
+) {
+    // SAFETY: The caller guarantees `parent` is null or carries a transferred reference count.
+    let parent = unsafe { RefPtr::try_from_raw(parent) };
+    let init = JobDispatcherState::init(parent);
+
+    // SAFETY: `__pinned_init` is used directly because `InPlaceWrite::write_pin_init` requires
+    // `'static` storage. The caller guarantees `state` is non-null, aligned, exclusively writable,
+    // and remains pinned until `rust_job_dispatcher_state_destroy` drops it prior to deallocation.
+    let Ok(()) = unsafe { pin_init::PinInit::__pinned_init(init, state) };
+}
+
+/// Unlinks `job` from its parent (finishing the parent's dead transition if `job` was its last
+/// child). Called by `~JobDispatcher()` before `rust_job_dispatcher_state_destroy`, while the job
+/// is still reachable, as a shared object, from its parent's child list.
+///
+/// # Safety
+///
+/// Must only be called once, from `JobDispatcher::~JobDispatcher()` (`ref_count == 0`) prior to
+/// `rust_job_dispatcher_state_destroy`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rust_job_dispatcher_leave_job_tree(job: &JobDispatcher) {
+    // SAFETY: Guaranteed by the caller per this function's `# Safety` contract.
+    unsafe { job.leave_job_tree() };
+}
+
+/// Removes `process` from `job`'s child process list.
+///
+/// # Safety
+///
+/// `process`'s parent job must be `job` (so that if `process` is linked into a child process list
+/// it is `job`'s `procs` list). `process` may already have `ref_count == 0` when called from
+/// `~ProcessDispatcher()`, so no un-upgraded `RefPtr` (`RefPtr::from_ref`) may be formed from it.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rust_job_dispatcher_remove_child_process(
+    job: &JobDispatcher,
+    process: &ProcessDispatcher,
+) {
+    // SAFETY: Guaranteed by the caller per this function's `# Safety` contract.
+    unsafe { job.remove_child_process(process) };
+}

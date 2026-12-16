@@ -1,0 +1,171 @@
+// Copyright 2019 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+library zx;
+
+@transport("Syscall")
+closed protocol Ktrace {
+    // TODO(scottmg): This is another one where it's:
+    //   (handle, data, offset, data_size)
+    // rather than:
+    //   (handle, data, data_size, offset).
+    /// ## Summary
+    ///
+    /// Read FXT kernel trace records from the kernel trace buffers.
+    ///
+    /// ## Declaration
+    ///
+    /// ```c
+    /// #include <zircon/syscalls.h>
+    ///
+    /// zx_status_t zx_ktrace_read(zx_handle_t handle,
+    ///                            void* data,
+    ///                            uint32_t offset,
+    ///                            size_t data_size,
+    ///                            size_t* actual);
+    /// ```
+    ///
+    /// ## Description
+    ///
+    /// `zx_ktrace_read()` consumes pending Fuchsia Trace Format (FXT) records
+    /// from the kernel's per-CPU trace ring buffers into *data* and writes the
+    /// number of bytes copied to *actual*.
+    ///
+    /// If *data* is `NULL`, no trace records are consumed and *actual* is set
+    /// to the total byte capacity required to read all per-CPU buffers (or `0`
+    /// when kernel tracing is disabled via `ktrace.bufsize=0`).
+    ///
+    /// If *data* is non-`NULL`, *data_size* must be at most `UINT32_MAX`. If
+    /// per-CPU trace buffers have not yet been allocated, `0` is written to
+    /// *actual* and `ZX_OK` is returned. Otherwise, *data_size* must be at
+    /// least the total capacity reported by calling `zx_ktrace_read()` with
+    /// `data = NULL`.
+    ///
+    /// *offset* is ignored.
+    ///
+    /// If a copy into *data* fails after bytes have already been consumed from
+    /// an earlier CPU's ring buffer, `zx_ktrace_read()` returns `ZX_OK` with
+    /// *actual* set to the bytes copied prior to the failure so consumed
+    /// records are not lost (assuming *actual* is writable).
+    ///
+    /// ## Rights
+    ///
+    /// *handle* must have resource kind `ZX_RSRC_KIND_SYSTEM` with base
+    /// `ZX_RSRC_SYSTEM_TRACING_BASE`.
+    ///
+    /// ## Return value
+    ///
+    /// `zx_ktrace_read()` returns `ZX_OK` on success.
+    ///
+    /// ## Errors
+    ///
+    /// `ZX_ERR_BAD_HANDLE` *handle* is not a valid handle.
+    ///
+    /// `ZX_ERR_WRONG_TYPE` *handle* is not a resource handle, or is not of kind
+    /// `ZX_RSRC_KIND_SYSTEM`.
+    ///
+    /// `ZX_ERR_OUT_OF_RANGE` *handle* does not cover
+    /// `ZX_RSRC_SYSTEM_TRACING_BASE`.
+    ///
+    /// `ZX_ERR_INVALID_ARGS` *data* is non-`NULL` and *data_size* exceeds
+    /// `UINT32_MAX`, or trace buffers are allocated and *data_size* is smaller
+    /// than the total per-CPU buffer capacity, or *data* is an invalid user
+    /// pointer and no bytes were consumed from an earlier CPU buffer, or
+    /// *actual* is an invalid user pointer (any consumed records are
+    /// discarded).
+    ///
+    /// ## See also
+    ///
+    ///  - [`zx_ktrace_control()`]
+    ///
+    /// [`zx_ktrace_control()`]: ktrace_control.md
+    strict Read(resource struct {
+        handle Handle:RESOURCE;
+        @out
+        @voidptr
+        data experimental_pointer<byte>;
+        offset uint32;
+        data_size usize64;
+    }) -> (struct {
+        actual usize64;
+    }) error Status;
+
+    // TODO(scottmg): syscalls.banjo had the length of |ptr| being |action|?
+    /// ## Summary
+    ///
+    /// Start, stop, or rewind kernel tracing.
+    ///
+    /// ## Declaration
+    ///
+    /// ```c
+    /// #include <zircon/syscalls.h>
+    ///
+    /// zx_status_t zx_ktrace_control(zx_handle_t handle,
+    ///                               uint32_t action,
+    ///                               uint32_t options,
+    ///                               void* ptr);
+    /// ```
+    ///
+    /// ## Description
+    ///
+    /// `zx_ktrace_control()` controls the kernel's per-CPU FXT trace buffers
+    /// according to *action* (defined in `<lib/zircon-internal/ktrace.h>`):
+    ///
+    /// - `KTRACE_ACTION_START`: Allocates per-CPU trace buffers if not yet
+    ///   allocated, enables trace writes, emits initial FXT metadata records
+    ///   (magic number, initialization, interned strings, and live CPU,
+    ///   process, and thread kernel-object records) if tracing was stopped,
+    ///   and sets the enabled category bitmask to *options* (or
+    ///   `KTRACE_GRP_ALL` when *options* is `0`). If tracing is already
+    ///   active, updates the enabled category bitmask without re-emitting
+    ///   startup metadata.
+    /// - `KTRACE_ACTION_STOP`: Disables all trace categories and writes,
+    ///   synchronizes across all online CPUs, and emits any pending
+    ///   dropped-record statistics events into each per-CPU buffer.
+    /// - `KTRACE_ACTION_REWIND`: Disables all trace categories and writes,
+    ///   synchronizes across all online CPUs, drains all unread bytes from
+    ///   each per-CPU buffer, and resets dropped-record statistics without
+    ///   emitting drop-stats events.
+    ///
+    /// *ptr* is ignored.
+    ///
+    /// ## Rights
+    ///
+    /// *handle* must have resource kind `ZX_RSRC_KIND_SYSTEM` with base
+    /// `ZX_RSRC_SYSTEM_TRACING_BASE`.
+    ///
+    /// ## Return value
+    ///
+    /// `zx_ktrace_control()` returns `ZX_OK` on success.
+    ///
+    /// ## Errors
+    ///
+    /// `ZX_ERR_BAD_HANDLE` *handle* is not a valid handle.
+    ///
+    /// `ZX_ERR_WRONG_TYPE` *handle* is not a resource handle, or is not of kind
+    /// `ZX_RSRC_KIND_SYSTEM`.
+    ///
+    /// `ZX_ERR_OUT_OF_RANGE` *handle* does not cover
+    /// `ZX_RSRC_SYSTEM_TRACING_BASE`.
+    ///
+    /// `ZX_ERR_INVALID_ARGS` *action* is not a recognized `KTRACE_ACTION_*`
+    /// value.
+    ///
+    /// `ZX_ERR_NO_MEMORY` *action* is `KTRACE_ACTION_START` and kernel tracing
+    /// is disabled (`ktrace.bufsize=0`) or per-CPU buffer allocation failed.
+    ///
+    /// ## See also
+    ///
+    ///  - [`zx_ktrace_read()`]
+    ///
+    /// [`zx_ktrace_read()`]: ktrace_read.md
+    strict Control(resource struct {
+        handle Handle:RESOURCE;
+        action uint32;
+        options uint32;
+
+        @inout
+        @voidptr
+        ptr experimental_pointer<byte>;
+    }) -> () error Status;
+};

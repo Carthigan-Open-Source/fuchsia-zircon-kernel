@@ -1,0 +1,152 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("@bazel_skylib//rules:copy_file.bzl", "copy_file")
+load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
+load("//build/bazel/rules/host:defs.bzl", "rustc_binary_host_tool")
+load("//build/bazel/rules/host_tests:host_rustc_test.bzl", "host_rustc_test")
+load("//build/bazel/rules/host_tests:host_test_data.bzl", "host_test_data_files")
+load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
+
+package(default_applicable_licenses = ["//:license"])
+
+_LIB_SRCS = [
+    "src/agent.rs",
+    "src/analysis.rs",
+    "src/attribution.rs",
+    "src/checkout.rs",
+    "src/cpu_profile.rs",
+    "src/derive.rs",
+    "src/device.rs",
+    "src/extensions.rs",
+    "src/lib.rs",
+    "src/llm.rs",
+    "src/model.rs",
+    "src/proc.rs",
+    "src/profiles_file.rs",
+    "src/report.rs",
+    "src/report_html.rs",
+    "src/roles.rs",
+    "src/runner.rs",
+    "src/server.rs",
+    "src/stats.rs",
+    "src/summary.rs",
+    "src/tasks.rs",
+    "src/topology.rs",
+    "src/tp/client.rs",
+    "src/tp/fake_tp.rs",
+    "src/tp/mod.rs",
+    "src/tp/queries.rs",
+    "src/tp/session.rs",
+    "src/trace_context.rs",
+    "src/trace_db.rs",
+    "src/ui_daemon.rs",
+    "src/verdict.rs",
+]
+
+_LIB_DEPS = [
+    "//third_party/rust_crates/vendor:anyhow",
+    "//third_party/rust_crates/vendor:chrono",
+    "//third_party/rust_crates/vendor:glob",
+    "//third_party/rust_crates/vendor:indexmap",
+    "//third_party/rust_crates/vendor:regex-lite",
+    "//third_party/rust_crates/vendor:serde",
+    "//third_party/rust_crates/vendor:serde_json",
+    "//third_party/rust_crates/vendor:sha2",
+    "//third_party/rust_crates/vendor:signal-hook",
+    "//third_party/rust_crates/vendor:tempfile",
+]
+
+_TEST_DEPS = []
+
+# zpo's logic, shared by the binary and the tests.
+rustc_library(
+    name = "lib",
+    srcs = _LIB_SRCS,
+    compile_data = [
+        "ui/index.html",
+        "ui/sw.js",
+    ],
+    crate_name = "zpo",
+    edition = "2024",
+    lint_config = "//build/config/rust/lints:clippy_warn_all",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = _LIB_DEPS,
+)
+
+rustc_binary_host_tool(
+    name = "zpo",
+    srcs = ["src/main.rs"],
+    edition = "2024",
+    lint_config = "//build/config/rust/lints:clippy_warn_all",
+    deps = [
+        ":lib",
+        "//third_party/rust_crates/vendor:anyhow",
+        "//third_party/rust_crates/vendor:clap",
+        "//third_party/rust_crates/vendor:serde_json",
+    ],
+)
+
+host_rustc_test(
+    name = "lib_test",
+    crate = ":lib",
+    edition = "2024",
+    lint_config = "//build/config/rust/lints:clippy_warn_all",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = _TEST_DEPS,
+)
+
+# The rule and its output need different names, or Bazel warns that
+# zpo_trace_processor_shell is both a rule and a file.
+copy_file(
+    name = "copy_zpo_trace_processor_shell",
+    src = "//build/prebuilt/third_party/perfetto/trace_processor_shell",
+    out = "zpo_trace_processor_shell",
+    is_executable = True,
+)
+
+# What the GN `bazel_host_tool` installs: the binary and its trace processor.
+filegroup(
+    name = "zpo_with_trace_processor",
+    srcs = [
+        ":copy_zpo_trace_processor_shell",
+        ":zpo",
+    ],
+)
+
+# The trace processor prebuilt is only published for linux-x64, so the
+# end-to-end tests can't build or run on other hosts.
+_E2E_TEST_CONSTRAINTS = HOST_OS_CONSTRAINTS + ["@platforms//cpu:x86_64"]
+
+host_test_data_files(
+    name = "e2e_test_data",
+    testonly = True,
+    srcs = ["//build/prebuilt/third_party/perfetto/trace_processor_shell"],
+    dest_dir = select({
+        "@platforms//cpu:aarch64": "host_arm64/test_data/zpo",
+        "@platforms//cpu:x86_64": "host_x64/test_data/zpo",
+    }),
+    target_compatible_with = _E2E_TEST_CONSTRAINTS,
+)
+
+host_rustc_test(
+    name = "e2e_test",
+    srcs = [
+        "tests/core_tests.rs",
+        "tests/e2e.rs",
+        "tests/fxt_writer.rs",
+    ],
+    crate_root = "tests/e2e.rs",
+    edition = "2024",
+    lint_config = "//build/config/rust/lints:clippy_warn_all",
+    target_compatible_with = _E2E_TEST_CONSTRAINTS,
+    test_data = [":e2e_test_data"],
+    deps = [
+        ":lib",
+        "//third_party/rust_crates/vendor:indexmap",
+        "//third_party/rust_crates/vendor:regex-lite",
+        "//third_party/rust_crates/vendor:serde_json",
+        "//third_party/rust_crates/vendor:tempfile",
+    ],
+)

@@ -1,0 +1,56 @@
+# Copyright 2019 The Fuchsia Authors
+#
+# Use of this source code is governed by a MIT-style
+# license that can be found in the LICENSE file or at
+# https://opensource.org/licenses/MIT
+
+import("//zircon/kernel/kernel_rust_mod.gni")
+
+kernel_rust_mod("generic-arm-rs") {
+  output_name = "generic_arm"
+  source_root = "mod.rs"
+  sources = [
+    "dev_init.rs",
+    "mod.rs",
+    "platform.rs",
+  ]
+  deps = [
+    "//sdk/rust/zbi",
+    "//sdk/rust/zx-status",
+    "//sdk/rust/zx-types",
+    "//src/lib/kprint",
+    "//src/lib/lazy_init:lazy_init_rs",
+    "//src/lib/zr",
+    "//zircon/kernel/lib/arch:arch-rs",
+    "//zircon/kernel/lib/boot-options:boot-options-rs",
+    "//zircon/kernel/lib/debug",
+    "//zircon/kernel/lib/init:init_rust",
+    "//zircon/kernel/phys/handoff:handoff-rs",
+  ]
+  test_deps = [ "//zircon/kernel/lib/unittest:unittest-rs" ]
+}
+
+group("generic-arm") {
+  deps = [
+    ":generic-arm-rs",
+    "//zircon/kernel/dev/hdcp/amlogic_s912",
+    "//zircon/kernel/dev/hw_rng/amlogic_rng",
+    "//zircon/kernel/dev/hw_rng/qcom_rng",
+    "//zircon/kernel/dev/hw_watchdog/generic32",
+    "//zircon/kernel/dev/interrupt/gic/common",
+    "//zircon/kernel/dev/interrupt/gic/v2",
+    "//zircon/kernel/dev/interrupt/gic/v3",
+    "//zircon/kernel/dev/iommu/arm_smmu",
+    "//zircon/kernel/dev/power/iris",
+    "//zircon/kernel/dev/power/moonflower",
+    "//zircon/kernel/dev/power/motmot",
+    "//zircon/kernel/dev/psci",
+    "//zircon/kernel/dev/timer/arm_generic",
+    "//zircon/kernel/dev/timer/armv7_mmio_timer",
+    "//zircon/kernel/dev/timer/sst",
+  ]
+}
+
+group("kernel-tests") {
+  testonly = true
+}

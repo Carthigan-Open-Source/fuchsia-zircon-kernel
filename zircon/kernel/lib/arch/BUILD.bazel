@@ -1,0 +1,130 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+
+package(default_applicable_licenses = ["//:license"])
+
+# This is a partial, Bazel-only target: it only provides <lib/arch/asm.h>,
+# <lib/arch/intrin.h>, and <lib/arch/x86/cpuid.h> (with cpuid.cc), which is
+# all that its current Bazel users need. It is not a migration of this
+# directory: BUILD.gn is hand-written and not generated from this file, and GN's
+# //zircon/kernel/lib/arch is the full static_library.
+fx_cc_library(
+    name = "arch",
+    srcs = ["cpuid.cc"],
+    hdrs = [
+        "include/lib/arch/asm.h",
+        "include/lib/arch/backtrace.h",
+        "include/lib/arch/internal/asm.h",
+        "include/lib/arch/x86/cpuid.h",
+    ] + select({
+        "@platforms//cpu:arm": [
+            "arm/include/lib/arch/asm.h",
+            "arm/include/lib/arch/intrin.h",
+        ],
+        "@platforms//cpu:arm64": [
+            "arm64/include/lib/arch/asm.h",
+            "arm64/include/lib/arch/internal/arch-backtrace.h",
+            "arm64/include/lib/arch/intrin.h",
+        ],
+        "@platforms//cpu:riscv64": [
+            "riscv64/include/lib/arch/asm.h",
+            "riscv64/include/lib/arch/internal/arch-backtrace.h",
+            "riscv64/include/lib/arch/intrin.h",
+        ],
+        "@platforms//cpu:x86_64": [
+            "x86/include/lib/arch/asm.h",
+            "x86/include/lib/arch/internal/arch-backtrace.h",
+            "x86/include/lib/arch/intrin.h",
+        ],
+        "//conditions:default": [],
+    }),
+    includes = select({
+        "@platforms//cpu:arm": ["arm/include"],
+        "@platforms//cpu:arm64": ["arm64/include"],
+        "@platforms//cpu:riscv64": ["riscv64/include"],
+        "@platforms//cpu:x86_64": ["x86/include"],
+        "//conditions:default": [],
+    }) + ["include"],
+    visibility = [
+        "//sdk/lib/c:__subpackages__",
+        "//sdk/lib/ld:__subpackages__",
+        "//src/bringup:__subpackages__",
+        "//src/firmware/paver/test:__pkg__",
+        "//src/memory/stacktrack/instrumentation:__pkg__",
+        "//src/virtualization/tests/hypervisor:__pkg__",
+        "//src/zircon:__subpackages__",
+        "//zircon/kernel:__subpackages__",
+        "//zircon/system:__subpackages__",
+        "//zircon/third_party:__subpackages__",
+    ],
+    deps = [
+        # <lib/arch/x86/cpuid.h> has #include <hwreg/asm.h> and <hwreg/bitfields.h>.
+        "//zircon/system/ulib/hwreg:headers",
+    ] + select({
+        "@platforms//cpu:arm": [],
+        "@platforms//cpu:arm64": [],
+        "@platforms//cpu:riscv64": [],
+        "@platforms//cpu:x86_64": [],
+        "//conditions:default": ["//zircon/kernel/lib/arch/host"],
+    }),
+)
+
+# Partial, Bazel-only headers target providing <lib/arch/asm.h> and
+# <lib/arch/intrin.h> for Bazel consumers such as //src/lib/zbitl:headers and
+# //src/devices/block/drivers/ufs. Per-CPU include directories come before
+# common "include" so <cpu>/include/lib/arch/asm.h takes precedence and can
+# #include_next <lib/arch/asm.h>.
+fx_cc_library(
+    name = "headers",
+    hdrs = [
+        "include/lib/arch/asm.h",
+        "include/lib/arch/backtrace.h",
+        "include/lib/arch/internal/asm.h",
+    ] + select({
+        "@platforms//cpu:arm": [
+            "arm/include/lib/arch/asm.h",
+            "arm/include/lib/arch/intrin.h",
+        ],
+        "@platforms//cpu:arm64": [
+            "arm64/include/lib/arch/asm.h",
+            "arm64/include/lib/arch/internal/arch-backtrace.h",
+            "arm64/include/lib/arch/intrin.h",
+        ],
+        "@platforms//cpu:riscv64": [
+            "riscv64/include/lib/arch/asm.h",
+            "riscv64/include/lib/arch/internal/arch-backtrace.h",
+            "riscv64/include/lib/arch/intrin.h",
+        ],
+        "@platforms//cpu:x86_64": [
+            "x86/include/lib/arch/asm.h",
+            "x86/include/lib/arch/internal/arch-backtrace.h",
+            "x86/include/lib/arch/intrin.h",
+        ],
+        "//conditions:default": [],
+    }),
+    includes = select({
+        "@platforms//cpu:arm": ["arm/include"],
+        "@platforms//cpu:arm64": ["arm64/include"],
+        "@platforms//cpu:riscv64": ["riscv64/include"],
+        "@platforms//cpu:x86_64": ["x86/include"],
+        "//conditions:default": [],
+    }) + ["include"],
+    visibility = [
+        "//sdk/lib/c:__subpackages__",
+        "//sdk/lib/ld:__subpackages__",
+        "//src/devices/block/drivers/ufs:__pkg__",
+        "//src/lib/zbitl:__subpackages__",
+        "//zircon/kernel:__subpackages__",
+        "//zircon/system/ulib/uart:__pkg__",
+    ],
+    deps = select({
+        "@platforms//cpu:arm": [],
+        "@platforms//cpu:arm64": [],
+        "@platforms//cpu:riscv64": [],
+        "@platforms//cpu:x86_64": [],
+        "//conditions:default": ["//zircon/kernel/lib/arch/host"],
+    }),
+)

@@ -1,0 +1,17 @@
+// Copyright 2017 The Fuchsia Authors
+//
+// Use of this source code is governed by a MIT-style
+// license that can be found in the LICENSE file or at
+// https://opensource.org/licenses/MIT
+
+#ifndef ZIRCON_KERNEL_OBJECT_INCLUDE_OBJECT_DIAGNOSTICS_H_
+#define ZIRCON_KERNEL_OBJECT_INCLUDE_OBJECT_DIAGNOSTICS_H_
+
+#include <zircon/types.h>
+
+extern "C" {
+void cpp_dump_orphaned_mapped_vmos(char format_unit);
+void cpp_dump_vm_object_cow_tree(zx_koid_t id);
+}  // extern "C"
+
+#endif  // ZIRCON_KERNEL_OBJECT_INCLUDE_OBJECT_DIAGNOSTICS_H_

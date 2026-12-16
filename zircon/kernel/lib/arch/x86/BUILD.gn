@@ -1,0 +1,57 @@
+# Copyright 2020 The Fuchsia Authors
+#
+# Use of this source code is governed by a MIT-style
+# license that can be found in the LICENSE file or at
+# https://opensource.org/licenses/MIT
+
+import("//build/cpp/library_headers.gni")
+
+library_headers("headers") {
+  visibility = [ "../*" ]
+
+  headers = []
+  public_deps = [
+    # <lib/arch/x86/boot-cpuid.h> has #include
+    # <lib/special-sections/special-sections.h>.
+    "//zircon/kernel/lib/special-sections",
+
+    # <lib/arch/x86/cpuid.h> has #include <hwreg/bitfields.h>.
+    "//zircon/system/ulib/hwreg:headers",
+  ]
+
+  metadata = {
+    ninja_implicit_directory_inputs = [
+      {
+        gn_label = get_label_info(":$target_name", "label_with_toolchain")
+        directories = rebase_path([ "include" ], root_build_dir)
+      },
+    ]
+  }
+}
+
+static_library("x86") {
+  visibility = [ "../*" ]
+
+  complete_static_lib = true
+
+  sources = []
+  deps = [
+    "..:headers",
+    "//zircon/system/ulib/hwreg",
+  ]
+
+  if (is_kernel) {
+    sources += [
+      "boot-cpuid.S",
+      "boot-cpuid.cc",
+      "descriptor-regs.S",
+      "random.cc",
+      "standard-segments.cc",
+    ]
+    deps += [
+      "//zircon/kernel/lib/ktl",
+      "//zircon/kernel/lib/libc",
+      "//zircon/kernel/lib/special-sections",
+    ]
+  }
+}

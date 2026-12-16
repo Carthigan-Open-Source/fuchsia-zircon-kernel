@@ -1,0 +1,46 @@
+# Copyright 2023 The Fuchsia Authors
+#
+# Use of this source code is governed by a MIT-style
+# license that can be found in the LICENSE file or at
+# https://opensource.org/licenses/MIT
+
+import("//zircon/kernel/kernel_rust_mod.gni")
+
+kernel_rust_mod("thread_sampler-rs") {
+  sources = [ "thread_sampler.rs" ]
+  deps = [
+    "//sdk/rust/zx-status",
+    "//sdk/rust/zx-types",
+    "//src/lib/kalloc",
+    "//src/lib/kprint",
+    "//src/lib/ksync",
+    "//third_party/rust_crates:zerocopy",
+    "//zircon/kernel/lib/percpu_writer:percpu_writer-rs",
+    "//zircon/system/ulib/fbl/rust:fbl",
+  ]
+  test_deps = [
+    "//zircon/kernel/lib/page:page-rs",
+    "//zircon/kernel/lib/unittest:unittest-rs",
+  ]
+}
+
+group("thread_sampler") {
+  deps = [ ":thread_sampler-rs" ]
+}
+
+group("tests") {
+  testonly = true
+}
+
+group("kernel-tests") {
+  testonly = true
+  deps = [ "tests" ]
+}
+
+group("phys-tests") {
+  testonly = true
+}
+
+group("boot_tests") {
+  testonly = true
+}

@@ -1,0 +1,383 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("@fuchsia_rules_common//build_flags:build_flags.bzl", "build_flags")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load("//build/bazel/rules/components:cml_shard.bzl", "cml_shard")
+load("//build/bazel/rules/components:expect_includes.bzl", "expect_includes")
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load("//build/bazel/rules/testing:fx_bootfs_test.bzl", "fx_bootfs_test")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+load("//build/bazel/rules/testing:fx_unittest_component.bzl", "fx_unittest_component")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+cml_shard(
+    name = "meta/device-enumeration.shard",
+    includes = ["//sdk/lib/syslog:client.shard"],
+    shard = "meta/device-enumeration.shard.cml",
+)
+
+expect_includes(
+    name = "device-enumeration-shard",
+    includes = [":meta/device-enumeration.shard"],
+)
+
+fx_cc_library(
+    name = "common",
+    srcs = ["common.cc"],
+    hdrs = ["common.h"],
+    aspect_hints = [":device-enumeration-shard"],
+    implementation_deps = [
+        "//sdk/lib/async:async-cpp",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/async-loop:async-loop-default",
+    ],
+    visibility = ["//vendor/google:__subpackages__"],
+    deps = [
+        "//sdk/fidl/fuchsia.driver.development:fuchsia.driver.development_cpp",
+        "//sdk/fidl/fuchsia.sysinfo:fuchsia.sysinfo_cpp",
+        "//sdk/lib/component/incoming/cpp",
+        "//src/lib/fsl",
+        "//zircon/system/ulib/zxtest",
+    ],
+    alwayslink = True,
+)
+
+# GN's bootfs_test() expects the binary at test/device-enumeration-test via
+# distribution_entries metadata, which cc_test_executable() omits.
+# @bazel2gn:raw_attribute:metadata = { distribution_entries = [ { source = rebase_path("$root_out_dir/device-enumeration-test", root_build_dir) destination = "test/device-enumeration-test" label = get_label_info(":device-enumeration", "label_with_toolchain") } ] }
+fx_cc_test_binary(
+    name = "device-enumeration",
+    srcs = [
+        "aemu.cc",
+        "aemu.h",
+        "boards/aemu_x64.cc",
+        "boards/astro.cc",
+        "boards/gce_arm64.cc",
+        "boards/nelson.cc",
+        "boards/nuc11.cc",
+        "boards/qemu_arm64.cc",
+        "boards/qemu_riscv64.cc",
+        "boards/qemu_x64.cc",
+        "boards/sherlock.cc",
+        "boards/vim3.cc",
+        "bootfs_main.cc",
+    ],
+    gn_output_name = "device-enumeration-test",
+    deps = [
+        ":common",
+        "//sdk/fidl/fuchsia.acpi.tables:fuchsia.acpi.tables_cpp",
+        "//sdk/fidl/fuchsia.device:fuchsia.device_cpp",
+    ],
+)
+
+# Tagged manual to keep it out of //zircon/system/utest:bazel_tests and satisfy
+# bazel_no_undiscovered_test_targets until wired into
+# //src/bringup/tests:bootfs_tests_package (https://fxbug.dev/590684026);
+# GN's bootfs_test() above the sentinel currently packages it for bringup.
+fx_bootfs_test(
+    name = "device-enumeration-bootfs-test",
+    binary = ":device-enumeration",
+    tags = ["manual"],
+    test_name = "device-enumeration-test",
+)
+
+# LINT.IfChange(include_packaged_drivers)
+# Hand-maintained as config("include_packaged_drivers") in BUILD.gn.
+# @bazel2gn:skip
+build_flags(
+    name = "include_packaged_drivers",
+    testonly = True,
+    cflags = ["-Dinclude_packaged_drivers"],
+)
+# LINT.ThenChange(//zircon/system/utest/device-enumeration/BUILD.gn:include_packaged_drivers)
+
+# Board-specific packaged versions of the test.
+
+fx_cc_test_binary(
+    name = "device-enumeration-test-aemu_x64-bin",
+    srcs = ["boards/aemu_x64.cc"],
+    build_flags = [":include_packaged_drivers"],
+    deps = [":common"],
+)
+
+fx_unittest_component(
+    name = "device-enumeration-test-aemu_x64-component",
+    binary = ":device-enumeration-test-aemu_x64-bin",
+    component_name = "device-enumeration-test-aemu_x64",
+    test_type = "device",
+)
+
+fx_package(
+    name = "device-enumeration-test-aemu_x64",
+    testonly = True,
+    test_components = [":device-enumeration-test-aemu_x64-component"],
+)
+
+fx_test(
+    name = "device-enumeration-test-aemu_x64-test",
+    environments = ["//build/testing/environments:aemu_x64_env"],
+    package = ":device-enumeration-test-aemu_x64",
+)
+
+fx_cc_test_binary(
+    name = "device-enumeration-test-astro-bin",
+    srcs = ["boards/astro.cc"],
+    build_flags = [":include_packaged_drivers"],
+    deps = [":common"],
+)
+
+fx_unittest_component(
+    name = "device-enumeration-test-astro-component",
+    binary = ":device-enumeration-test-astro-bin",
+    component_name = "device-enumeration-test-astro",
+    test_type = "device",
+)
+
+fx_package(
+    name = "device-enumeration-test-astro",
+    testonly = True,
+    test_components = [":device-enumeration-test-astro-component"],
+    visibility = ["//src/devices/board/drivers/astro:__pkg__"],
+)
+
+fx_test(
+    name = "device-enumeration-test-astro-test",
+    environments = ["//build/testing/environments:astro_env"],
+    package = ":device-enumeration-test-astro",
+)
+
+fx_cc_test_binary(
+    name = "device-enumeration-test-gce_arm64-bin",
+    srcs = ["boards/gce_arm64.cc"],
+    build_flags = [":include_packaged_drivers"],
+    deps = [":common"],
+)
+
+fx_unittest_component(
+    name = "device-enumeration-test-gce_arm64-component",
+    binary = ":device-enumeration-test-gce_arm64-bin",
+    component_name = "device-enumeration-test-gce_arm64",
+    test_type = "device",
+)
+
+fx_package(
+    name = "device-enumeration-test-gce_arm64",
+    testonly = True,
+    test_components = [":device-enumeration-test-gce_arm64-component"],
+)
+
+fx_test(
+    name = "device-enumeration-test-gce_arm64-test",
+    environments = ["//build/testing/environments:gce_arm64_env"],
+    package = ":device-enumeration-test-gce_arm64",
+)
+
+fx_cc_test_binary(
+    name = "device-enumeration-test-nelson-bin",
+    srcs = ["boards/nelson.cc"],
+    build_flags = [":include_packaged_drivers"],
+    deps = [":common"],
+)
+
+fx_unittest_component(
+    name = "device-enumeration-test-nelson-component",
+    binary = ":device-enumeration-test-nelson-bin",
+    component_name = "device-enumeration-test-nelson",
+    test_type = "device",
+)
+
+fx_package(
+    name = "device-enumeration-test-nelson",
+    testonly = True,
+    test_components = [":device-enumeration-test-nelson-component"],
+    visibility = ["//src/devices/board/drivers/nelson:__pkg__"],
+)
+
+fx_test(
+    name = "device-enumeration-test-nelson-test",
+    environments = ["//build/testing/environments:nelson_env"],
+    package = ":device-enumeration-test-nelson",
+)
+
+fx_cc_test_binary(
+    name = "device-enumeration-test-nuc11-bin",
+    srcs = ["boards/nuc11.cc"],
+    build_flags = [":include_packaged_drivers"],
+    deps = [":common"],
+)
+
+fx_unittest_component(
+    name = "device-enumeration-test-nuc11-component",
+    binary = ":device-enumeration-test-nuc11-bin",
+    component_name = "device-enumeration-test-nuc11",
+    test_type = "device",
+)
+
+fx_package(
+    name = "device-enumeration-test-nuc11",
+    testonly = True,
+    test_components = [":device-enumeration-test-nuc11-component"],
+)
+
+fx_test(
+    name = "device-enumeration-test-nuc11-test",
+    environments = ["//build/testing/environments:nuc11_env"],
+    package = ":device-enumeration-test-nuc11",
+)
+
+fx_cc_test_binary(
+    name = "device-enumeration-test-qemu_arm64-bin",
+    srcs = ["boards/qemu_arm64.cc"],
+    build_flags = [":include_packaged_drivers"],
+    deps = [":common"],
+)
+
+fx_unittest_component(
+    name = "device-enumeration-test-qemu_arm64-component",
+    binary = ":device-enumeration-test-qemu_arm64-bin",
+    component_name = "device-enumeration-test-qemu_arm64",
+    test_type = "device",
+)
+
+fx_package(
+    name = "device-enumeration-test-qemu_arm64",
+    testonly = True,
+    test_components = [":device-enumeration-test-qemu_arm64-component"],
+)
+
+fx_test(
+    name = "device-enumeration-test-qemu_arm64-test",
+    environments = ["//build/testing/environments:qemu_arm64_env"],
+    package = ":device-enumeration-test-qemu_arm64",
+)
+
+fx_cc_test_binary(
+    name = "device-enumeration-test-qemu_riscv64-bin",
+    srcs = ["boards/qemu_riscv64.cc"],
+    build_flags = [":include_packaged_drivers"],
+    deps = [":common"],
+)
+
+fx_unittest_component(
+    name = "device-enumeration-test-qemu_riscv64-component",
+    binary = ":device-enumeration-test-qemu_riscv64-bin",
+    component_name = "device-enumeration-test-qemu_riscv64",
+    test_type = "device",
+)
+
+fx_package(
+    name = "device-enumeration-test-qemu_riscv64",
+    testonly = True,
+    test_components = [":device-enumeration-test-qemu_riscv64-component"],
+)
+
+fx_test(
+    name = "device-enumeration-test-qemu_riscv64-test",
+    environments = ["//build/testing/environments:qemu_riscv64_env"],
+    package = ":device-enumeration-test-qemu_riscv64",
+)
+
+fx_cc_test_binary(
+    name = "device-enumeration-test-qemu_x64-bin",
+    srcs = ["boards/qemu_x64.cc"],
+    build_flags = [":include_packaged_drivers"],
+    deps = [":common"],
+)
+
+fx_unittest_component(
+    name = "device-enumeration-test-qemu_x64-component",
+    binary = ":device-enumeration-test-qemu_x64-bin",
+    component_name = "device-enumeration-test-qemu_x64",
+    test_type = "device",
+)
+
+fx_package(
+    name = "device-enumeration-test-qemu_x64",
+    testonly = True,
+    test_components = [":device-enumeration-test-qemu_x64-component"],
+)
+
+fx_test(
+    name = "device-enumeration-test-qemu_x64-test",
+    environments = ["//build/testing/environments:qemu_x64_env"],
+    package = ":device-enumeration-test-qemu_x64",
+)
+
+fx_cc_test_binary(
+    name = "device-enumeration-test-sherlock-bin",
+    srcs = ["boards/sherlock.cc"],
+    build_flags = [":include_packaged_drivers"],
+    deps = [":common"],
+)
+
+fx_unittest_component(
+    name = "device-enumeration-test-sherlock-component",
+    binary = ":device-enumeration-test-sherlock-bin",
+    component_name = "device-enumeration-test-sherlock",
+    test_type = "device",
+)
+
+fx_package(
+    name = "device-enumeration-test-sherlock",
+    testonly = True,
+    test_components = [":device-enumeration-test-sherlock-component"],
+)
+
+fx_test(
+    name = "device-enumeration-test-sherlock-test",
+    environments = ["//build/testing/environments:sherlock_env"],
+    package = ":device-enumeration-test-sherlock",
+)
+
+fx_cc_test_binary(
+    name = "device-enumeration-test-vim3-bin",
+    srcs = ["boards/vim3.cc"],
+    build_flags = [":include_packaged_drivers"],
+    deps = [":common"],
+)
+
+fx_unittest_component(
+    name = "device-enumeration-test-vim3-component",
+    binary = ":device-enumeration-test-vim3-bin",
+    component_name = "device-enumeration-test-vim3",
+    test_type = "device",
+)
+
+fx_package(
+    name = "device-enumeration-test-vim3",
+    testonly = True,
+    test_components = [":device-enumeration-test-vim3-component"],
+)
+
+fx_test(
+    name = "device-enumeration-test-vim3-test",
+    environments = ["//build/testing/environments:vim3_env"],
+    package = ":device-enumeration-test-vim3",
+)
+
+fx_cc_test_binary(
+    name = "device-enumeration-lib-test-bin",
+    srcs = [
+        "aemu.cc",
+        "aemu.h",
+        "aemu-test.cc",
+        "common-test.cc",
+    ],
+    deps = [
+        ":common",
+        "//sdk/fidl/fuchsia.acpi.tables:fuchsia.acpi.tables_cpp",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/async-loop:async-loop-default",
+        "//zircon/system/ulib/zxtest",
+    ],
+)
+
+fx_unittest_package(
+    name = "device-enumeration-lib-tests",
+    unit_tests = [":device-enumeration-lib-test-bin"],
+)

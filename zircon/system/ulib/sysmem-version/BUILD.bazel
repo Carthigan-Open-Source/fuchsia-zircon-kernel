@@ -1,0 +1,32 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_source_library_zx.bzl", "fx_cc_source_library_zx")
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_cc_source_library_zx(
+    name = "sysmem-version",
+    srcs = [
+        "log.h",
+        "sysmem-version.cc",
+    ],
+    hdrs = ["include/lib/sysmem-version/sysmem-version.h"],
+    # TODO(https://fxbug.dev/42176699): This target uses mutable tables which are deprecated,
+    # rather than builders.
+    build_flags = ["//build/cpp:fidl-wire-deprecated-mutable-tables"],
+    implementation_deps = [
+        "//sdk/lib/fidl",
+        "//src/sysmem/bind/fuchsia.amlogic.platform.sysmem.heap:fuchsia.amlogic.platform.sysmem.heap_cpp",
+        "//src/sysmem/bind/fuchsia.goldfish.platform.sysmem.heap:fuchsia.goldfish.platform.sysmem.heap_cpp",
+        "//src/sysmem/bind/fuchsia.sysmem.heap:fuchsia.sysmem.heap_cpp",
+        "//zircon/third_party/ulib/safemath",
+    ],
+    includes = ["include"],
+    visibility = ["//:__subpackages__"],
+    deps = [
+        "//sdk/fidl/fuchsia.sysmem:fuchsia.sysmem_cpp",
+        "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_cpp",
+    ],
+)

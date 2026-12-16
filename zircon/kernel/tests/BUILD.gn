@@ -1,0 +1,170 @@
+# Copyright 2019 The Fuchsia Authors
+#
+# Use of this source code is governed by a MIT-style
+# license that can be found in the LICENSE file or at
+# https://opensource.org/licenses/MIT
+
+import("//build/zircon/migrated_targets.gni")
+import("//build/zircon/zircon_cpu.gni")
+import("//zircon/kernel/kernel_rust_mod.gni")
+import("//zircon/kernel/params.gni")
+
+# See //zircon/kernel/lib/BUILD.gn for the various *tests target names and uses.
+# Each of those is provided here and in //zircon/kernel itself as well.
+
+group("tests") {
+  testonly = true
+}
+
+group("phys-tests") {
+  testonly = true
+  deps = [
+    ":common",
+    "//zircon/kernel/lib:phys-tests",
+  ]
+}
+
+group("boot_tests") {
+  testonly = true
+}
+
+# This is the subset that's compatible with the kernel.phys environment.
+source_set("common") {
+  visibility = [ ":*" ]
+
+  testonly = true
+
+  cflags = [ "-fno-builtin" ]
+  sources = [
+    "multi_file_tests.cc",
+    "printf_tests.cc",
+    "string_view_tests.cc",
+    "unittest_tests.cc",
+  ]
+  deps = [
+    ":zbitl",
+    "//zircon/kernel/lib/ktl",
+    "//zircon/kernel/lib/libc",
+    "//zircon/kernel/lib/unittest",
+    "//zircon/system/ulib/fbl",
+  ]
+
+  if (toolchain_environment == "kernel") {
+    deps += [ "//zircon/kernel/lib/console" ]
+  } else {
+    sources += [
+      "popcount.cc",
+      "relocation_tests.cc",
+      "string_file_tests.cc",
+    ]
+  }
+}
+
+source_set("zbitl") {
+  testonly = true
+  sources = [ "zbitl_tests.cc" ]
+
+  deps = [
+    "//src/lib/zbitl",
+    "//zircon/kernel/lib/ktl",
+    "//zircon/kernel/lib/libc",
+    "//zircon/kernel/lib/unittest",
+  ]
+
+  if (toolchain_environment == "kernel") {
+    deps += [ "//zircon/kernel/lib/console" ]
+  }
+}
+
+if (toolchain_environment == "kernel") {
+  # These are only for the kernel proper.
+  source_set("kernel-tests") {
+    testonly = true
+    cflags = [ "-fno-builtin" ]
+    sources = [
+      "abi_type_validator.cc",
+      "alloc_checker_tests.cc",
+      "interrupt_disable_tests.cc",
+      "ksync_tests.cc",
+      "lock_dep_tests.cc",
+      "variant_tests.cc",
+    ]
+    deps = [
+      ":common",
+      ":tests_rs",
+      "rustlang-support:kernel-tests",
+      "//sdk/lib/zbi-format",
+      "//src/lib/ksync:ksync_kernel_tests",
+      "//zircon/kernel/arch/$zircon_cpu:kernel-tests",
+      "//zircon/kernel/dev:kernel-tests",
+      "//zircon/kernel/hypervisor:kernel-tests",
+      "//zircon/kernel/lib:kernel-tests",
+      "//zircon/kernel/lib/console",
+      "//zircon/kernel/lib/crypto",
+      "//zircon/kernel/lib/debuglog",
+      "//zircon/kernel/lib/fbl",
+      "//zircon/kernel/lib/io",
+      "//zircon/kernel/lib/ktl",
+      "//zircon/kernel/lib/unittest",
+      "//zircon/kernel/object:kernel-tests",
+      "//zircon/kernel/platform:kernel-tests",
+      "//zircon/kernel/vm:kernel-tests",
+      "//zircon/system/ulib/pretty",
+    ]
+    public_deps = [ "//zircon/system/ulib/zx:headers" ]
+  }
+
+  kernel_rust_mod("tests_rs") {
+    testonly = true
+    sources = [
+      "benchmarks.rs",
+      "boot_options_tests.rs",
+      "brwlock_tests.rs",
+      "cache_tests.rs",
+      "clock_tests.rs",
+      "fibo.rs",
+      "heap_tests.rs",
+      "interrupt_disable_tests.rs",
+      "kstack_tests.rs",
+      "lock_dep_tests.rs",
+      "mem_tests.rs",
+      "mmu_tests.rs",
+      "mp_hotplug_tests.rs",
+      "mutex_spin_time_tests.rs",
+      "owned_wait_queue_topology.rs",
+      "pi_tests.rs",
+      "relocation_tests.rs",
+      "scheduler_run_queue_tests.rs",
+      "sleep_tests.rs",
+      "spinner.rs",
+      "string_tests.rs",
+      "tests.rs",
+      "timer_tests.rs",
+      "uart_tests.rs",
+    ]
+    deps = [
+      "//sdk/rust/zx-status",
+      "//sdk/rust/zx-types",
+      "//src/lib/ffl",
+      "//src/lib/kalloc",
+      "//src/lib/kprint",
+      "//src/lib/ksync",
+      "//src/lib/lazy_init",
+      "//src/lib/zr",
+      "//third_party/rust_crates:pin-init",
+      "//third_party/rust_crates:rand",
+      "//zircon/kernel/lib/arch:arch-rs",
+      "//zircon/kernel/lib/boot-options:boot-options-rs",
+      "//zircon/kernel/lib/crypto:crypto-rs",
+      "//zircon/kernel/lib/debug",
+      "//zircon/kernel/lib/init:init_rust",
+      "//zircon/kernel/lib/libc:rust",
+      "//zircon/kernel/lib/page:page-rs",
+      "//zircon/kernel/lib/thread-stack:thread-stack-rs",
+      "//zircon/kernel/lib/unittest:unittest-rs",
+      "//zircon/system/ulib/affine/rust:affine",
+      "//zircon/system/ulib/fbl/rust:fbl",
+      "//zircon/system/ulib/pretty/rust:pretty",
+    ]
+  }
+}

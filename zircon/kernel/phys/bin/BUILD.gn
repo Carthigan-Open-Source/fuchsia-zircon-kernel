@@ -1,0 +1,36 @@
+# Copyright 2026 The Fuchsia Authors
+#
+# Use of this source code is governed by a MIT-style
+# license that can be found in the LICENSE file or at
+# https://opensource.org/licenses/MIT
+
+import("//build/config/compiler_config.gni")
+import("//build/toolchain/toolchain_environment.gni")
+
+if (toolchain_environment == "kernel.phys" ||
+    toolchain_environment == "kernel.efi") {
+  compiler_config("load-pic") {
+    # ZBI executables can be loaded anywhere, so they are linked at 0.
+    linker_flags = [ "-defsym=PHYS_LOAD_ADDRESS=0" ]
+  }
+
+  # The linker script for every phys_executable().
+  compiler_config("phys.ld") {
+    inputs = [ "phys.ld" ]
+    linker_flags = [ "-T" + rebase_path(inputs[0], root_build_dir) ]
+  }
+
+  # This is linked into the special-case phys_executable() tests that
+  # are run directly as QEMU kernels.
+  source_set("qemu-header") {
+    deps = [ ":raw-header" ]
+
+    # Like ZBI executables, those can be loaded anywhere, so they are linked at
+    # 0.
+    public_configs = [ ":load-pic" ]
+  }
+
+  source_set("raw-header") {
+    sources = [ "raw-header.S" ]
+  }
+}

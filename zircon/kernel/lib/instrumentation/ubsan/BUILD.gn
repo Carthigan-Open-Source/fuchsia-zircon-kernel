@@ -1,0 +1,20 @@
+# Copyright 2023 The Fuchsia Authors
+#
+# Use of this source code is governed by a MIT-style
+# license that can be found in the LICENSE file or at
+# https://opensource.org/licenses/MIT
+
+import("//zircon/kernel/kernel_rust_mod.gni")
+
+if (is_kernel) {
+  kernel_rust_mod("ubsan-rs") {
+    sources = [ "runtime.rs" ]
+    deps = [
+      "//src/lib/kprint",
+      "//src/lib/ubsan-custom:ubsan-custom-rs",
+      "//zircon/kernel/lib/boot-options:boot-options-rs",
+      "//zircon/kernel/lib/crashlog",
+      "//zircon/kernel/lib/libc:rust",
+    ]
+  }
+}

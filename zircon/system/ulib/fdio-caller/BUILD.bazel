@@ -1,0 +1,16 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+package(default_applicable_licenses = ["//:license"])
+
+# TODO(https://fxbug.dev/533567823): Remove this stub once out-of-tree deps
+# (like openssh-portable) are updated.
+alias(
+    name = "fdio-caller",
+    actual = "//sdk/lib/fdio-caller",
+    visibility = [
+        "//third_party/openssh-portable:__pkg__",
+        "//vendor/google:__subpackages__",
+    ],
+)

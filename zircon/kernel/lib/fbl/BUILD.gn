@@ -1,0 +1,82 @@
+# Copyright 2019 The Fuchsia Authors
+#
+# Use of this source code is governed by a MIT-style
+# license that can be found in the LICENSE file or at
+# https://opensource.org/licenses/MIT
+
+import("//build/cpp/library_headers.gni")
+import("//zircon/kernel/kernel_rust_mod.gni")
+
+static_library("fbl") {
+  public_deps = [ ":headers" ]
+
+  sources = [ "alloc-checker-new.cc" ]
+  deps = [
+    "//zircon/kernel/lib/heap",
+    "//zircon/system/ulib/fbl",
+  ]
+}
+
+library_headers("headers") {
+  headers = []
+
+  public_deps = [
+    "//zircon/system/ulib/fbl:headers",
+
+    # <fbl/name.h> has #include <ktl/algorithm.h>.
+    "//zircon/kernel/lib/ktl:headers",
+  ]
+}
+
+group("tests") {
+  testonly = true
+}
+
+kernel_rust_mod("gparena") {
+  sources = [ "gparena.rs" ]
+  deps = [
+    "//sdk/rust/zx-status",
+    "//src/lib/kprint",
+    "//src/lib/ksync",
+    "//src/lib/zr",
+    "//third_party/rust_crates:pin-init",
+    "//zircon/kernel/lib/page:page-rs",
+    "//zircon/system/ulib/fbl/rust:fbl",
+  ]
+  test_deps = [
+    "//src/lib/kalloc",
+    "//zircon/kernel/lib/unittest:unittest-rs",
+  ]
+}
+
+kernel_rust_mod("name_tests_rust") {
+  testonly = true
+  source_root = "tests/kernel.rs"
+  sources = [ "tests/kernel.rs" ]
+  deps = [
+    "//third_party/rust_crates:pin-init",
+    "//zircon/system/ulib/fbl/rust:fbl",
+  ]
+  test_deps = [ "//zircon/kernel/lib/unittest:unittest-rs" ]
+}
+
+group("kernel-tests") {
+  testonly = true
+  visibility = [
+    ":*",
+    "//zircon/kernel/lib:kernel-tests",
+  ]
+
+  deps = [
+    ":gparena",
+    ":name_tests_rust",
+  ]
+}
+
+group("phys-tests") {
+  testonly = true
+}
+
+group("boot_tests") {
+  testonly = true
+}

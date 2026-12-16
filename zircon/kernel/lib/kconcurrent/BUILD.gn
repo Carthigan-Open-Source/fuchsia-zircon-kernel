@@ -1,0 +1,62 @@
+# Copyright 2021 The Fuchsia Authors
+#
+# Use of this source code is governed by a MIT-style
+# license that can be found in the LICENSE file or at
+# https://opensource.org/licenses/MIT
+
+import("//build/cpp/library_headers.gni")
+import("//zircon/kernel/kernel_rust_mod.gni")
+
+library_headers("headers") {
+  headers = [ "lib/kconcurrent/chainlock.h" ]
+
+  public_deps = [
+    # Transitive provider of <lib/fxt/interned_string.h> (fxt:headers is
+    # visibility-restricted).
+    "//src/lib/lockdep:headers",
+    "//zircon/system/ulib/concurrent:headers",
+  ]
+}
+
+kernel_rust_mod("kconcurrent_rs") {
+  sources = [
+    "src/chainlock.rs",
+    "src/chainlock_proof.rs",
+    "src/chainlock_transaction.rs",
+    "src/mod.rs",
+  ]
+  deps = [
+    "//src/lib/ksync",
+    "//src/lib/zr",
+    "//zircon/kernel/lib/arch:arch-rs",
+    "//zircon/system/ulib/affine/rust:affine",
+    "//zircon/system/ulib/concurrent/rust:concurrent",
+  ]
+  test_deps = [ "//zircon/kernel/lib/unittest:unittest-rs" ]
+}
+
+source_set("kconcurrent") {
+  sources = [ "chainlock_transaction.cc" ]
+  public_deps = [ ":headers" ]
+  deps = [
+    ":kconcurrent_rs",
+    "//zircon/kernel/lib/arch",
+    "//zircon/system/ulib/concurrent",
+  ]
+}
+
+group("tests") {
+  testonly = true
+}
+
+group("kernel-tests") {
+  testonly = true
+}
+
+group("phys-tests") {
+  testonly = true
+}
+
+group("boot_tests") {
+  testonly = true
+}

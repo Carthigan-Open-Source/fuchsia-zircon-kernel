@@ -1,0 +1,116 @@
+# Copyright 2020 The Fuchsia Authors
+#
+# Use of this source code is governed by a MIT-style
+# license that can be found in the LICENSE file or at
+# https://opensource.org/licenses/MIT
+
+import("//build/config/compiler_config.gni")
+import("//build/zircon/zircon_cpu.gni")
+import("//zircon/kernel/kernel_rust_mod.gni")
+
+_asan_config = [ "//build/config/sanitizers:asan" ]
+_toolchain_configs = toolchain_variant.configs
+is_asan = _toolchain_configs + _asan_config - _asan_config != _toolchain_configs
+
+if (is_kernel) {
+  kernel_rust_mod("asan-rs") {
+    sources = [ "asan.rs" ]
+    deps = [ "//src/lib/zr" ]
+    if (is_asan) {
+      sources += [
+        "asan_init.rs",
+        "asan_internal.rs",
+        "asan_poisoning.rs",
+        "asan_stubs.rs",
+      ]
+      if (zircon_cpu == "x86") {
+        sources += [ "asan_init_x86.rs" ]
+      } else if (zircon_cpu == "arm64") {
+        sources += [ "asan_init_arm64.rs" ]
+      } else if (zircon_cpu == "riscv64") {
+        assert(false, "KASAN is not yet supported on riscv64")
+      } else {
+        assert(false, "unsupported zircon_cpu: $zircon_cpu")
+      }
+      deps += [
+        "//src/lib/kprint",
+        "//zircon/kernel/lib/counters:counters-rs",
+        "//zircon/kernel/lib/init:init_rust",
+        "//zircon/kernel/lib/page:page-rs",
+      ]
+    }
+  }
+}
+
+# LINT.IfChange
+# 1 shadow byte covers 2^3 bytes.
+asan_mapping_scale = 3
+
+# asan_mapping_offset is obtained by substracting KERNEL_VA_BASE >> 3
+# from the place where we intend to put the asan shadow. This has the effect
+# of leaving the region from [0, KERNEL_VA_BASE) unmapped in the shadow, and
+# our mapped shadow covers everything from
+# [KERNEL_VA_BASE, KERNEL_VA_BASE+KERNEL_VA_SIZE)
+#
+# This is used by the compiler to calculate the location in the shadow
+# of a memory address by doing:
+# shadow_addr = asan_mapping_offset + (address >> asan_mapping_scale)
+asan_mapping_offset = "0xdffffff000000000"
+
+# LINT.ThenChange(asan.rs)
+
+group("asan") {
+  if (is_kernel) {
+    deps = [
+      ":asan-rs",
+      "..:headers",
+    ]
+  }
+}
+
+config("kasan-defines") {
+  defines = [
+    "ASAN_MAPPING_SCALE=$asan_mapping_scale",
+    "ASAN_MAPPING_OFFSET=${asan_mapping_offset}UL",
+  ]
+}
+
+compiler_config("kasan") {
+  configs = [ ":kasan-defines" ]
+
+  cflags = [
+    # This tells the instrumentation to treat user-defined operator
+    # new[] like the standard one and check that the array cookie is
+    # not clobbered.  fbl::AllocChecker new[] is the only user-defined
+    # operator new[] in the kernel, and it just wraps the normal
+    # allocation semantics.
+    "-fsanitize-address-poison-custom-array-cookie",
+  ]
+
+  llvm_flags = [
+    # TODO(https://fxbug.dev/42104852): Disable poisoning around stack allocations until later.
+    "-asan-stack=0",
+
+    "-asan-mapping-scale=$asan_mapping_scale",
+
+    "-asan-mapping-offset=$asan_mapping_offset",
+
+    # Avoid GOT-indirected weak symbol references used with
+    # __asan_register_elf_globals
+    "-asan-globals-live-support=false",
+  ]
+
+  # TODO(https://fxbug.dev/542709218): ASan instrumentation on globals are temporarily disabled
+  # for rust because we don't have an easy way of suppressing instrumentation on
+  # globals inside macros. Once we sort that out, we'll come back and turn this
+  # on.
+  rust_llvm_flags = [ "-asan-globals=0" ]
+
+  if (current_cpu == "arm64") {
+    llvm_flags += [
+      # TODO(https://fxbug.dev/42104852): Disable inline instrumentation on arm64 until we
+      # preallocate/pre-map the ASAN shadow.
+      "-asan-instrumentation-with-call-threshold=0",
+    ]
+  }
+}

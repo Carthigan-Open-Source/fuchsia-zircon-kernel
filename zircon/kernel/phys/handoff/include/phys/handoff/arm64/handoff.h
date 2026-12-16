@@ -1,0 +1,98 @@
+// Copyright 2021 The Fuchsia Authors
+//
+// Use of this source code is governed by a MIT-style
+// license that can be found in the LICENSE file or at
+// https://opensource.org/licenses/MIT
+
+#ifndef ZIRCON_KERNEL_PHYS_HANDOFF_INCLUDE_PHYS_HANDOFF_ARM64_HANDOFF_H_
+#define ZIRCON_KERNEL_PHYS_HANDOFF_INCLUDE_PHYS_HANDOFF_ARM64_HANDOFF_H_
+
+#include <lib/boot-options/arm64.h>
+#include <lib/stdbind/optional.h>
+#include <lib/zbi-format/driver-config.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <zircon/tls.h>
+
+#include <phys/handoff/ptr.h>
+
+// The minimal memory region needed to encapsulate the C++ compiler thread ABI.
+struct ArchTempThreadAbi {
+  constexpr const void* tp() const { return static_cast<const void*>(this + 1); }
+
+  uint64_t stack_guard = 0;
+  uint64_t unsafe_stack_pointer = 0;
+};
+
+static_assert(sizeof(ArchTempThreadAbi) + ZX_TLS_STACK_GUARD_OFFSET ==
+              offsetof(ArchTempThreadAbi, stack_guard));
+
+static_assert(sizeof(ArchTempThreadAbi) + ZX_TLS_UNSAFE_SP_OFFSET ==
+              offsetof(ArchTempThreadAbi, unsafe_stack_pointer));
+
+struct ArchPatchInfo {
+  Arm64AlternateVbar alternate_vbar = Arm64AlternateVbar::kNone;
+
+  // This selects the "lse/...", "lse-a55/...", or "llsc/..." alternative for
+  // each of the -moutline-atomics functions (never kAuto).
+  Arm64Atomics atomics = Arm64Atomics::kLlsc;
+};
+
+// This holds (or points to) all arm64-specific data that is handed off from
+// physboot to the kernel proper at boot time.
+struct ArchPhysHandoff {
+  // (ZBI_TYPE_KERNEL_DRIVER, ZBI_KERNEL_DRIVER_AMLOGIC_HDCP) payload.
+  stdbind::optional<zbi_dcfg_amlogic_hdcp_driver_t> amlogic_hdcp_driver;
+
+  // (ZBI_TYPE_KERNEL_DRIVER, ZBI_KERNEL_DRIVER_QCOM_RNG) or
+  stdbind::optional<zbi_dcfg_qcom_rng_t> qcom_rng_driver;
+
+  // (ZBI_TYPE_KERNEL_DRIVER, ZBI_KERNEL_DRIVER_AMLOGIC_RNG) payload
+  stdbind::optional<zbi_dcfg_amlogic_rng_driver_t> amlogic_rng_driver;
+
+  // (ZBI_TYPE_KERNEL_DRIVER, ZBI_KERNEL_DRIVER_ARM_GENERIC_TIMER) payload.
+  stdbind::optional<zbi_dcfg_arm_generic_timer_driver_t> generic_timer_driver;
+
+  // (ZBI_TYPE_KERNEL_DRIVER, ZBI_KERNEL_DRIVER_ARM_GENERIC_TIMER_MMIO) payload.
+  stdbind::optional<zbi_dcfg_arm_generic_timer_mmio_driver_t> generic_timer_mmio_driver;
+
+  // (ZBI_TYPE_KERNEL_DRIVER, ZBI_KERNEL_DRIVER_SST_TIMER) payload.
+  stdbind::optional<zbi_dcfg_sst_timer_driver_t> sst_timer_driver;
+
+  // (ZBI_TYPE_KERNEL_DRIVER, ZBI_KERNEL_DRIVER_ARM_GIC_V2) payload.
+  // At most one of `gic_v2_driver` and `gic_v3_driver` is set; physboot prefers
+  // v3 when the ZBI contains both.
+  stdbind::optional<zbi_dcfg_arm_gic_v2_driver_t> gic_v2_driver;
+
+  // (ZBI_TYPE_KERNEL_DRIVER, ZBI_KERNEL_DRIVER_ARM_GIC_V3) payload.
+  stdbind::optional<zbi_dcfg_arm_gic_v3_driver_t> gic_v3_driver;
+
+  // (ZBI_TYPE_KERNEL_DRIVER, ZBI_KERNEL_DRIVER_ARM_PSCI) payload.
+  stdbind::optional<zbi_dcfg_arm_psci_driver_t> psci_driver;
+
+  // (ZBI_TYPE_KERNEL_DRIVER, ZBI_KERNEL_DRIVER_ARM_PSCI_CPU_SUSPEND_DRIVER) payload.
+  PhysHandoffTemporarySpan<const zbi_dcfg_arm_psci_cpu_suspend_state_t> psci_cpu_suspend_driver;
+
+  // (ZBI_TYPE_KERNEL_DRIVER, ZBI_KERNEL_DRIVER_GENERIC32_WATCHDOG) payload.
+  stdbind::optional<zbi_dcfg_generic32_watchdog_t> generic32_watchdog_driver;
+
+  // (ZBI_TYPE_KERNEL_DRIVER, ZBI_KERNEL_DRIVER_ARM_SMMU_V2) payload.
+  PhysHandoffTemporarySpan<const zbi_dcfg_arm_smmu_v2_driver_t> arm_smmu_drivers;
+
+  // (ZBI_TYPE_KERNEL_DRIVER, ZBI_KERNEL_DRIVER_ARM_SMMU_V3) payload.
+  PhysHandoffTemporarySpan<const zbi_dcfg_arm_smmu_v3_driver_t> arm_smmu_v3_drivers;
+
+  // (ZBI_TYPE_KERNEL_DRIVER, ZBI_KERNEL_DRIVER_MOTMOT_POWER) payload.
+  bool motmot_power_driver = false;
+
+  // (ZBI_TYPE_KERNEL_DRIVER, ZBI_KERNEL_DRIVER_MOONFLOWER_POWER) payload.
+  bool moonflower_power_driver = false;
+
+  // (ZBI_TYPE_KERNEL_DRIVER, ZBI_KERNEL_DRIVER_IRIS_POWER) payload.
+  PhysHandoffTemporarySpan<const zbi_cpu_energy_model_domain_t> iris_power_driver;
+
+  // See ArchPatchInfo, above.
+  Arm64AlternateVbar alternate_vbar = Arm64AlternateVbar::kNone;
+};
+
+#endif  // ZIRCON_KERNEL_PHYS_HANDOFF_INCLUDE_PHYS_HANDOFF_ARM64_HANDOFF_H_

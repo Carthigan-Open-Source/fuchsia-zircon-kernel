@@ -1,0 +1,91 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/cc:fx_cc_library_headers.bzl", "fx_cc_library_headers")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load("//build/bazel/rules/host_tests:host_test.bzl", "host_test")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_cc_library_headers(
+    name = "headers",
+    hdrs = [
+        "include/lib/zircon-internal/align.h",
+        "include/lib/zircon-internal/debug.h",
+        "include/lib/zircon-internal/default_stack_size.h",
+        "include/lib/zircon-internal/device/cpu-trace/goldmont-pm-events.inc",
+        "include/lib/zircon-internal/device/cpu-trace/intel-pm.h",
+        "include/lib/zircon-internal/device/cpu-trace/intel-pm-events.inc",
+        "include/lib/zircon-internal/device/cpu-trace/perf-mon.h",
+        "include/lib/zircon-internal/device/cpu-trace/skylake-misc-events.inc",
+        "include/lib/zircon-internal/device/cpu-trace/skylake-pm-events.inc",
+        "include/lib/zircon-internal/e820.h",
+        "include/lib/zircon-internal/fnv1hash.h",
+        "include/lib/zircon-internal/ktrace.h",
+        "include/lib/zircon-internal/macros.h",
+        "include/lib/zircon-internal/paths.h",
+        "include/lib/zircon-internal/thread_annotations.h",
+        "include/lib/zircon-internal/unique-backtrace.h",
+        "include/lib/zircon-internal/xorshiftrand.h",
+    ],
+    visibility = ["//visibility:public"],
+)
+
+fx_cc_library(
+    name = "zircon-internal",
+    visibility = ["//:__subpackages__"],
+    deps = [":headers"],
+    alwayslink = True,
+)
+
+# TODO(https://fxbug.dev/570694755): Guarded `configs +=` for `//build/config:icf`
+# and `//build/config:linker_gc` cannot be expressed via `build_flags` in
+# bazel2gn without duplicating `//build/config:icf` when already present.
+# @bazel2gn:raw_attribute:_icf = [ "//build/config:icf" ] if (configs + _icf - _icf == configs) { configs += [ "//build/config:icf" ] } _linker_gc = [ "//build/config:linker_gc" ] if (configs + _linker_gc - _linker_gc == configs) { configs += [ "//build/config:linker_gc" ] }
+fx_cc_test_binary(
+    name = "zircon-internal-unittests",
+    srcs = ["unique-backtrace-tests.cc"],
+    # Ensure aggressive ICF is enabled regardless of optimization defaults.
+    # The code-generation switches required for linker GC are also required for
+    # ICF, so make sure those are also enabled.
+    # Handled in GN via raw_attribute above to avoid duplicate configs when
+    # already present.
+    # @bazel2gn:skip
+    build_flags = [
+        "//build/config:icf",
+        "//build/config:linker_gc",
+    ],
+    # Instrumentation can prevent ICF that would otherwise happen in normal
+    # compilation, so the test code needs to know whether to test that ICF
+    # actually happened when expected or not.  (It tests that as a baseline to
+    # verify that its test of preventing ICF is actually meaningful.)
+    defines = select({
+        "//build/bazel/config/variant_features:instrumented_true": ["ICF_WORKS=false"],
+        "//conditions:default": ["ICF_WORKS=true"],
+    }),
+    deps = [
+        ":zircon-internal",
+        "//zircon/system/ulib/zxtest",
+    ] + select({
+        "@platforms//os:fuchsia": [
+            "//src/lib/elfldltl",
+            "//zircon/system/ulib/zx",
+        ],
+        "//conditions:default": [],
+    }),
+)
+
+host_test(
+    name = "zircon-internal-unittests_host_test",
+    binary = ":zircon-internal-unittests",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+)
+
+fx_unittest_package(
+    name = "zircon-internal-tests",
+    unit_tests = [":zircon-internal-unittests"],
+)

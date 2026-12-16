@@ -1,0 +1,8 @@
+Name: musl third_party
+URL: https://git.musl-libc.org/cgit/musl
+Version: 1.1.14
+Revision: 49631b7b6c8b8c055aae5b6948930c219b95fdef
+Security Critical: yes
+
+License: BSD-2-Clause, ISC
+Generated Notice File: NOTICE.fuchsia

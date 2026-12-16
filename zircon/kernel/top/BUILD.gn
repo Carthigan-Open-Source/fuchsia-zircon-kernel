@@ -1,0 +1,95 @@
+# Copyright 2019 The Fuchsia Authors
+#
+# Use of this source code is governed by a MIT-style
+# license that can be found in the LICENSE file or at
+# https://opensource.org/licenses/MIT
+
+import("//build/zircon/zircon_cpu.gni")
+import("//zircon/kernel/kernel_rust_mod.gni")
+import("//zircon/kernel/params.gni")
+
+group("top") {
+  deps = [
+    ":debug",
+    ":main",
+    ":rust_panic",
+    ":top_rust",
+    "//zircon/kernel/arch:arch-rs",
+    "//zircon/kernel/arch/$zircon_cpu",
+    "//zircon/kernel/kernel",
+    "//zircon/kernel/kernel:kernel-rs",
+  ]
+}
+
+source_set("debug") {
+  sources = [ "debug_ffi.cc" ]
+  deps = [
+    ":top_rust",
+    "//zircon/kernel/lib/ktl:headers",
+  ]
+}
+
+group("main") {
+  deps = [
+    "//zircon/kernel/dev:init",
+    "//zircon/kernel/lib/arch",
+    "//zircon/kernel/lib/console",
+    "//zircon/kernel/lib/console:console_rs",
+    "//zircon/kernel/lib/counters",
+    "//zircon/kernel/lib/counters:counters-rs",
+    "//zircon/kernel/lib/heap",
+    "//zircon/kernel/lib/io",
+    "//zircon/kernel/lib/jtrace",
+    "//zircon/kernel/lib/ktrace:ktrace-rs",
+    "//zircon/kernel/lib/lockdep:lockdep-rs",
+    "//zircon/kernel/lib/lockup_detector",
+    "//zircon/kernel/lib/thread_sampler",
+    "//zircon/kernel/lib/userabi",
+    "//zircon/kernel/platform",
+    "//zircon/kernel/platform:platform-rs",
+    "//zircon/kernel/vm",
+    "//zircon/kernel/vm:vm-rs",
+  ]
+}
+
+kernel_rust_mod("rust_panic") {
+  sources = [ "rust_panic.rs" ]
+}
+
+kernel_rust_mod("top_rust") {
+  output_name = "top"
+  source_root = "mod.rs"
+  sources = [
+    "boot_constants.rs",
+    "debug.rs",
+    "debug_ffi.rs",
+    "handoff.rs",
+    "init.rs",
+    "main.rs",
+    "mod.rs",
+    "version.rs",
+  ]
+  deps = [
+    "//sdk/rust/zx-types",
+    "//src/lib/kprint",
+    "//src/lib/zr",
+    "//third_party/rust_crates:zerocopy",
+    "//zircon/kernel/dev:init",
+    "//zircon/kernel/dev/hw_rng",
+    "//zircon/kernel/lib/arch:arch-rs",
+    "//zircon/kernel/lib/boot-options:boot-options-rs",
+    "//zircon/kernel/lib/code-patching:self-test",
+    "//zircon/kernel/lib/crashlog",
+    "//zircon/kernel/lib/debug",
+    "//zircon/kernel/lib/debuglog:debuglog-rs",
+    "//zircon/kernel/lib/init:init_rust",
+    "//zircon/kernel/lib/libc",
+    "//zircon/kernel/lib/libc:rust",
+    "//zircon/kernel/lib/page:page-rs",
+    "//zircon/kernel/lib/thread-stack:thread-stack-rs",
+    "//zircon/kernel/phys/handoff:handoff-rs",
+    "//zircon/kernel/platform",
+    "//zircon/kernel/platform:platform-rs",
+    "//zircon/system/ulib/fbl/rust:fbl",
+  ]
+}

@@ -1,0 +1,26 @@
+# Copyright 2019 The Fuchsia Authors
+#
+# Use of this source code is governed by a MIT-style
+# license that can be found in the LICENSE file or at
+# https://opensource.org/licenses/MIT
+
+import("//zircon/kernel/kernel_rust_mod.gni")
+
+kernel_rust_mod("hw_rng-rs") {
+  visibility = [ ":*" ]
+  sources = [
+    "console.rs",
+    "hw_rng.rs",
+  ]
+  deps = [
+    "//sdk/rust/zx-status",
+    "//src/lib/kprint",
+    "//third_party/rust_crates:zerocopy",
+    "//zircon/kernel/lib/debug",
+    "//zircon/system/ulib/pretty/rust:pretty",
+  ]
+}
+
+group("hw_rng") {
+  deps = [ ":hw_rng-rs" ]
+}

@@ -1,0 +1,67 @@
+# Copyright 2021 The Fuchsia Authors
+#
+# Use of this source code is governed by a MIT-style
+# license that can be found in the LICENSE file or at
+# https://opensource.org/licenses/MIT
+
+import("//zircon/kernel/kernel_rust_crate.gni")
+import("//zircon/kernel/kernel_rust_mod.gni")
+
+group("jtrace") {
+  deps = [ ":jtrace-rs" ]
+}
+
+kernel_rust_crate("jtrace-bindings") {
+  visibility = [
+    ":*",
+    "//zircon/kernel/*",
+  ]
+  source_root = "jtrace_types.rs"
+  sources = [ "jtrace_types.rs" ]
+  deps = [
+    "//sdk/rust/zx-types",
+    "//src/lib/kalloc",
+    "//zircon/system/ulib/fbl/rust:fbl",
+  ]
+}
+
+kernel_rust_mod("jtrace-rs") {
+  sources = [
+    "jtrace.rs",
+    "jtrace_internal.rs",
+    "jtrace_tests.rs",
+  ]
+  deps = [
+    ":jtrace-bindings",
+    "//sdk/rust/zx-types",
+    "//src/lib/kprint",
+    "//src/lib/zr",
+    "//zircon/kernel/lib/arch:arch-rs",
+    "//zircon/kernel/lib/console:console_rs",
+    "//zircon/kernel/lib/debug",
+    "//zircon/kernel/lib/io:io-rs",
+    "//zircon/system/ulib/affine/rust:affine",
+    "//zircon/system/ulib/pretty/rust:pretty",
+  ]
+  test_deps = [
+    "//src/lib/kalloc",
+    "//zircon/kernel/lib/unittest:unittest-rs",
+    "//zircon/system/ulib/fbl/rust:fbl",
+  ]
+}
+
+group("tests") {
+  testonly = true
+}
+
+group("kernel-tests") {
+  testonly = true
+}
+
+group("phys-tests") {
+  testonly = true
+}
+
+group("boot_tests") {
+  testonly = true
+}

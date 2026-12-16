@@ -1,0 +1,157 @@
+# Copyright 2019 The Fuchsia Authors
+#
+# Use of this source code is governed by a MIT-style
+# license that can be found in the LICENSE file or at
+# https://opensource.org/licenses/MIT
+
+import("//build/cpp/library_headers.gni")
+import("//zircon/kernel/kernel_rust_crate.gni")
+import("//zircon/kernel/kernel_rust_mod.gni")
+
+library_headers("headers") {
+  headers = [
+    "lib/crypto/global_prng.h",
+    "lib/crypto/prng.h",
+    "lib/crypto/prng_ffi.h",
+  ]
+
+  public_deps = [
+    ":crypto-entropy-src.headers",
+
+    # <lib/crypto/prng.h> has #include <lib/object-constants.h>.
+    "//zircon/kernel/lib/object-constants:headers",
+
+    # <lib/crypto/prng.h> has #include <ktl/byte.h>.
+    "//zircon/kernel/lib/ktl:headers",
+  ]
+}
+
+library_headers("crypto-entropy-src.headers") {
+  headers = [ "lib/crypto/entropy_pool.h" ]
+}
+
+# The C++ EntropyPool is shared with physboot (which hands a pool over to the
+# kernel), so it stays in C++; the kernel proper uses the layout-identical Rust
+# port in entropy_pool.rs.
+source_set("crypto-entropy-src") {
+  sources = [ "entropy_pool.cc" ]
+  public_deps = [ ":crypto-entropy-src.headers" ]
+  deps = [
+    "boringssl",
+    "//zircon/kernel/lib/ktl",
+    "//zircon/kernel/lib/libc",
+    "//zircon/system/ulib/explicit-memory",
+  ]
+}
+
+source_set("crypto-entropy-test") {
+  sources = [ "entropy_pool_test.cc" ]
+  include_dirs = [ "include" ]
+  deps = [
+    ":crypto-entropy-src",
+    "//zircon/kernel/lib/ktl",
+    "//zircon/kernel/lib/libc",
+    "//zircon/kernel/lib/unittest",
+  ]
+}
+
+# Bindings for the kernel's subset of BoringSSL.
+kernel_rust_crate("boringssl-rs") {
+  visibility = [ ":*" ]
+  crate_name = "boringssl"
+  source_root = "boringssl.rs"
+  sources = [ "boringssl.rs" ]
+  deps = [
+    "boringssl",
+    "//src/lib/zr",
+    "//zircon/kernel/lib/object-constants:object-constants-rs",
+    "//zircon/system/ulib/explicit-memory:explicit-memory-rs",
+  ]
+}
+
+# The Rust counterpart of :crypto-entropy-src. It is a crate of its own, rather
+# than a module of :crypto-rs, so that the phys hand-off crate - which
+# :crypto-rs depends on - can use EntropyPool as well.
+kernel_rust_crate("entropy-pool-rs") {
+  crate_name = "entropy-pool"
+  source_root = "entropy_pool.rs"
+  sources = [ "entropy_pool.rs" ]
+  deps = [
+    ":boringssl-rs",
+    "//src/lib/zr",
+    "//third_party/rust_crates:pin-init",
+    "//zircon/kernel/lib/object-constants:object-constants-rs",
+    "//zircon/system/ulib/explicit-memory:explicit-memory-rs",
+  ]
+  test_deps = [ "//zircon/kernel/lib/unittest:unittest-rs" ]
+}
+
+kernel_rust_mod("crypto-rs") {
+  output_name = "crypto"
+  source_root = "mod.rs"
+  sources = [
+    "entropy/collector.rs",
+    "entropy/hw_rng_collector.rs",
+    "entropy/jitterentropy_collector.rs",
+    "entropy/mod.rs",
+    "entropy/quality_test.rs",
+    "global_prng.rs",
+    "mod.rs",
+    "prng.rs",
+    "prng_ffi.rs",
+  ]
+  deps = [
+    ":boringssl-rs",
+    ":entropy-pool-rs",
+    "//sdk/rust/zx-status",
+    "//sdk/rust/zx-types",
+    "//src/lib/kprint",
+    "//src/lib/ksync",
+    "//src/lib/lazy_init:lazy_init_rs",
+    "//src/lib/zr",
+    "//third_party/rust_crates:pin-init",
+    "//zircon/kernel/lib/arch:arch-rs",
+    "//zircon/kernel/lib/boot-options:boot-options-rs",
+    "//zircon/kernel/lib/init:init_rust",
+    "//zircon/kernel/lib/object-constants:object-constants-rs",
+    "//zircon/kernel/phys/handoff:handoff-rs",
+    "//zircon/system/ulib/explicit-memory:explicit-memory-rs",
+    "//zircon/system/ulib/fbl/rust:fbl",
+    "//zircon/third_party/lib/jitterentropy",
+  ]
+  test_deps = [ "//zircon/kernel/lib/unittest:unittest-rs" ]
+}
+
+static_library("crypto") {
+  public_deps = [ ":headers" ]
+  sources = [ "prng.cc" ]
+  deps = [
+    ":crypto-entropy-src",
+    ":crypto-rs",
+    "boringssl",
+    "//zircon/kernel/dev/hw_rng",
+    "//zircon/kernel/lib/ktl",
+    "//zircon/kernel/lib/object-constants",
+
+    # prng.cc only static_asserts the layout of
+    # <lib/jitterentropy/jitterentropy.h>; the library itself is linked by
+    # :crypto-rs, which calls into it.
+    "//zircon/third_party/lib/jitterentropy:headers",
+  ]
+}
+
+group("tests") {
+  testonly = true
+}
+
+group("kernel-tests") {
+  testonly = true
+}
+
+group("phys-tests") {
+  testonly = true
+}
+
+group("boot_tests") {
+  testonly = true
+}

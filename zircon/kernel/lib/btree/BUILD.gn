@@ -1,0 +1,85 @@
+# Copyright 2025 The Fuchsia Authors
+#
+# Use of this source code is governed by a MIT-style
+# license that can be found in the LICENSE file or at
+# https://opensource.org/licenses/MIT
+
+import("//build/cpp/library_headers.gni")
+import("//build/rust/rustc_test.gni")
+import("//build/toolchain/toolchain_environment.gni")
+import("//zircon/kernel/kernel_rust_mod.gni")
+
+library_headers("headers") {
+  headers = [ "lib/btree.h" ]
+  public_deps = [
+    # The re-exported implementation headers use #include
+    # <fbl/packed_pointer.h> and #include <fbl/ref_ptr.h>.
+    "//zircon/system/ulib/fbl",
+  ]
+}
+
+source_set("btree") {
+  if (toolchain_environment == "kernel") {
+    sources = [ "btree.cc" ]
+    deps = [ ":btree-rs" ]
+  }
+  public_deps = [ ":headers" ]
+}
+
+if (toolchain_environment == "kernel") {
+  kernel_rust_mod("btree-rs") {
+    sources = [
+      "src/global_slab_allocator.rs",
+      "src/mod.rs",
+      "src/node.rs",
+      "src/tree.rs",
+      "src/util.rs",
+    ]
+    deps = [
+      "//src/lib/ksync",
+      "//src/lib/lazy_init:lazy_init_rs",
+      "//third_party/rust_crates:pin-init",
+      "//zircon/kernel/lib/init:init_rust",
+      "//zircon/system/ulib/fbl/rust:fbl",
+    ]
+    test_deps = [
+      "//src/lib/kalloc",
+      "//zircon/kernel/lib/unittest:unittest-rs",
+    ]
+  }
+} else if (is_host) {
+  rustc_test("btree-rs_test") {
+    edition = "2024"
+    source_root = "src/mod.rs"
+    sources = [
+      "src/mod.rs",
+      "src/node.rs",
+      "src/tree.rs",
+      "src/util.rs",
+    ]
+    deps = [
+      "//third_party/rust_crates:rand",
+      "//zircon/system/ulib/fbl/rust:fbl",
+    ]
+  }
+}
+
+group("tests") {
+  testonly = true
+  deps = [
+    ":btree-rs_test($host_toolchain)",
+    "tests",
+  ]
+}
+
+group("kernel-tests") {
+  testonly = true
+}
+
+group("phys-tests") {
+  testonly = true
+}
+
+group("boot_tests") {
+  testonly = true
+}

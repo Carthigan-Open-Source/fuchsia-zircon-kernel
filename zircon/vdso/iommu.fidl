@@ -1,0 +1,319 @@
+// Copyright 2019 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+library zx;
+
+const IOMMU_MAX_DESC_LEN usize64 = 4096;
+
+@transport("Syscall")
+closed protocol Iommu {
+    /// ## Summary
+    ///
+    /// Create a new IOMMU object in the kernel.
+    ///
+    /// ## Declaration
+    ///
+    /// ```c
+    /// #include <zircon/syscalls.h>
+    ///
+    /// zx_status_t zx_iommu_create(zx_handle_t resource,
+    ///                             uint32_t type,
+    ///                             const void* desc,
+    ///                             size_t desc_size,
+    ///                             zx_handle_t* out);
+    /// ```
+    ///
+    /// ## Description
+    ///
+    /// `zx_iommu_create()` creates a new object in the kernel representing an IOMMU device.
+    ///
+    /// The value of *type* determines the interpretation of *desc*.  See below for
+    /// details about the values of *type*.
+    ///
+    /// Upon success, a handle for the new IOMMU is returned.  This handle will have rights
+    /// `ZX_RIGHT_DUPLICATE`, `ZX_RIGHT_TRANSFER`, `ZX_RIGHT_INSPECT`, `ZX_RIGHT_WRITE`, and
+    /// `ZX_RIGHT_OP_CHILDREN`.
+    ///
+    /// ### *type* = `ZX_IOMMU_TYPE_STUB`
+    ///
+    /// This type represents a no-op IOMMU.  It provides no hardware-level protections
+    /// against unauthorized access to memory.  It does allow pinning of physical memory
+    /// pages, to prevent the reuse of a page until the driver using the page says it is
+    /// done with it.
+    ///
+    /// *desc* must be a valid pointer to a value of type `zx_iommu_desc_stub_t`.
+    /// *desc_size* must be `sizeof(zx_iommu_desc_stub_t)`.
+    ///
+    /// ### *type* = `ZX_IOMMU_TYPE_ARM_SMMU`
+    ///
+    /// On `arm64` systems, this type represents an ARM SMMU (SMMUv2 or SMMUv3) hardware
+    /// instance registered with the kernel via the boot ZBI. If the matching SMMU
+    /// instance (or SMMU support globally) is disabled via kernel boot options, a stub
+    /// IOMMU is returned instead.
+    ///
+    /// *desc* must be a valid pointer to a value of type `zx_iommu_desc_arm_smmu_t`,
+    /// where `desc->register_base` is the page-aligned physical MMIO base address of
+    /// the registered SMMU instance (SMMUv3 matches `register_base` exactly; SMMUv2
+    /// currently masks low bits `& ~7` as a transitional compatibility measure).
+    /// *desc_size* must be `sizeof(zx_iommu_desc_arm_smmu_t)`.
+    ///
+    /// ## Rights
+    ///
+    /// *resource* must have resource kind `ZX_RSRC_KIND_SYSTEM` and cover resource base
+    /// `ZX_RSRC_SYSTEM_IOMMU_BASE` (either a dedicated `ZX_RSRC_SYSTEM_IOMMU_BASE`
+    /// resource or the ranged-root system resource).
+    ///
+    /// ## Return value
+    ///
+    /// `zx_iommu_create()` returns `ZX_OK` and a handle to the new IOMMU
+    /// (via *out*) on success.  In the event of failure, a negative error value
+    /// is returned.
+    ///
+    /// ## Errors
+    ///
+    /// `ZX_ERR_BAD_HANDLE`  *resource* is not a valid handle.
+    ///
+    /// `ZX_ERR_WRONG_TYPE`  *resource* is not a system resource handle.
+    ///
+    /// `ZX_ERR_OUT_OF_RANGE`  *resource* does not cover `ZX_RSRC_SYSTEM_IOMMU_BASE`.
+    ///
+    /// `ZX_ERR_NOT_SUPPORTED` *type* is not a defined value or is not
+    /// supported on this system.
+    ///
+    /// `ZX_ERR_INVALID_ARGS`  *desc_size* is larger than `ZX_IOMMU_MAX_DESC_LEN`,
+    /// *desc* is an invalid pointer, *out* is an invalid pointer, or the contents of
+    /// *desc* are not valid for the given *type*.
+    ///
+    /// `ZX_ERR_NOT_FOUND`  For `ZX_IOMMU_TYPE_ARM_SMMU`, `register_base` does not match
+    /// any registered ARM SMMU hardware instance (when SMMU support is disabled by
+    /// default, an unmatched base yields a stub IOMMU instead).
+    ///
+    /// `ZX_ERR_ALREADY_BOUND`  For `ZX_IOMMU_TYPE_ARM_SMMU`, an IOMMU handle for the
+    /// specified hardware instance already exists.
+    ///
+    /// `ZX_ERR_NO_MEMORY`  Failure due to lack of memory.
+    /// There is no good way for userspace to handle this (unlikely) error.
+    /// In a future build this error will no longer occur.
+    ///
+    /// ## See also
+    ///
+    ///  - [`zx_bti_create()`]
+    ///  - [`zx_bti_pin()`]
+    ///  - [`zx_iommu_resume()`]
+    ///  - [`zx_iommu_suspend()`]
+    ///  - [`zx_pmt_unpin()`]
+    ///
+    /// [`zx_bti_create()`]: bti_create.md
+    /// [`zx_bti_pin()`]: bti_pin.md
+    /// [`zx_iommu_resume()`]: iommu_resume.md
+    /// [`zx_iommu_suspend()`]: iommu_suspend.md
+    /// [`zx_pmt_unpin()`]: pmt_unpin.md
+    strict Create(resource struct {
+        resource Handle:RESOURCE;
+        type uint32;
+        @voidptr
+        desc vector<byte>:IOMMU_MAX_DESC_LEN;
+    }) -> (resource struct {
+        out Handle:IOMMU;
+    }) error Status;
+
+    /// ## Summary
+    ///
+    /// Prepare an IOMMU instance for power-off and suspend kernel access to its
+    /// registers.
+    ///
+    /// ## Declaration
+    ///
+    /// ```c
+    /// #include <zircon/syscalls-next.h>
+    ///
+    /// zx_status_t zx_iommu_suspend(zx_handle_t handle, uint32_t options);
+    /// ```
+    ///
+    /// ## Description
+    ///
+    /// `zx_iommu_suspend()` prepares the IOMMU instance referenced by *handle* for
+    /// power removal and prevents further kernel access to its registers until a
+    /// subsequent call to [`zx_iommu_resume()`] is made. *options* must be `0`.
+    ///
+    /// For `ZX_IOMMU_TYPE_STUB` (including disabled ARM SMMU instances backed by a
+    /// stub), `zx_iommu_suspend()` is a no-op and returns `ZX_OK`.
+    ///
+    /// Once `zx_iommu_suspend()` returns successfully, it is safe for the caller to
+    /// remove power and/or clocks from the IOMMU hardware if desired.
+    ///
+    /// Before returning, `zx_iommu_suspend()` waits for any in-flight kernel
+    /// command or fault processing on the IOMMU to complete, configures the IOMMU
+    /// hardware to abort incoming DMA transactions, and disables translation and
+    /// interrupt generation. All Bus Transaction Initiators (BTIs) and pinned
+    /// memory tokens (PMTs) associated with the IOMMU remain valid in kernel
+    /// memory while the IOMMU is suspended; BTI map, unmap, and quarantine
+    /// operations update the in-memory translation tables without touching
+    /// hardware registers, and take effect in hardware once [`zx_iommu_resume()`]
+    /// completes.
+    ///
+    /// Calling `zx_iommu_suspend()` on an IOMMU instance that is already suspended
+    /// (including an instance that was unpowered at boot and has not yet been
+    /// resumed) is a no-op and returns `ZX_OK`.
+    ///
+    /// ### Caller obligations and kernel panics
+    ///
+    /// `zx_iommu_suspend()` must be called while the IOMMU hardware is still powered
+    /// and clocked. Calling `zx_iommu_suspend()` after power or clocks have been
+    /// removed causes the kernel to access unpowered registers, which can trigger an
+    /// asynchronous external abort or bus hang rather than a clean timeout panic.
+    /// Holding an IOMMU handle with `ZX_RIGHT_WRITE` (or the IOMMU system resource
+    /// that can create one) therefore grants the ability to crash the system.
+    ///
+    /// The caller must guarantee that every client device routed through the IOMMU
+    /// (including any bootloader handoff streams) has stopped issuing DMA before
+    /// `zx_iommu_suspend()` is called, and remains unable to issue DMA (powered off or
+    /// held in reset, with no transactions reaching an unpowered IOMMU) across the
+    /// entire power-off window until [`zx_iommu_resume()`] returns `ZX_OK`.
+    ///
+    /// If the IOMMU hardware fails to acknowledge disabling or TLB/queue quiescing
+    /// within the kernel's bounded poll timeout during `zx_iommu_suspend()`, the kernel
+    /// panics rather than returning while hardware might still walk translation tables
+    /// whose pages are subsequently freed.
+    ///
+    /// ## Rights
+    ///
+    /// *handle* must be of type `ZX_OBJ_TYPE_IOMMU` and have `ZX_RIGHT_WRITE`.
+    ///
+    /// ## Return value
+    ///
+    /// Returns `ZX_OK` on success.
+    ///
+    /// ## Errors
+    ///
+    /// `ZX_ERR_BAD_HANDLE`  *handle* is not a valid handle.
+    ///
+    /// `ZX_ERR_WRONG_TYPE`  *handle* is not an IOMMU handle.
+    ///
+    /// `ZX_ERR_ACCESS_DENIED`  *handle* does not have `ZX_RIGHT_WRITE`.
+    ///
+    /// `ZX_ERR_INVALID_ARGS`  *options* is non-zero.
+    ///
+    /// ## See also
+    ///
+    ///  - [`zx_bti_create()`]
+    ///  - [`zx_bti_pin()`]
+    ///  - [`zx_iommu_create()`]
+    ///  - [`zx_iommu_resume()`]
+    ///  - [`zx_pmt_unpin()`]
+    ///
+    /// [`zx_bti_create()`]: bti_create.md
+    /// [`zx_bti_pin()`]: bti_pin.md
+    /// [`zx_iommu_create()`]: iommu_create.md
+    /// [`zx_iommu_resume()`]: iommu_resume.md
+    /// [`zx_pmt_unpin()`]: pmt_unpin.md
+    @blocking
+    @next
+    strict Suspend(resource struct {
+        handle Handle:IOMMU;
+        options uint32;
+    }) -> () error Status;
+
+    /// ## Summary
+    ///
+    /// Re-initialize an IOMMU instance after power-on and resume kernel access to
+    /// its registers.
+    ///
+    /// ## Declaration
+    ///
+    /// ```c
+    /// #include <zircon/syscalls-next.h>
+    ///
+    /// zx_status_t zx_iommu_resume(zx_handle_t handle, uint32_t options);
+    /// ```
+    ///
+    /// ## Description
+    ///
+    /// `zx_iommu_resume()` initializes or re-initializes the IOMMU instance
+    /// referenced by *handle* after either a previous call to [`zx_iommu_suspend()`]
+    /// or the initial power-on of an IOMMU instance that was unpowered at boot
+    /// (`ZBI_ARM_SMMU_V2_FLAGS_OFF_AT_BOOT` or
+    /// `ZBI_ARM_SMMU_V3_FLAGS_OFF_AT_BOOT`). *options* must be `0`.
+    ///
+    /// For `ZX_IOMMU_TYPE_STUB` (including disabled ARM SMMU instances backed by a
+    /// stub), `zx_iommu_resume()` is a no-op and returns `ZX_OK`.
+    ///
+    /// Before returning, `zx_iommu_resume()` programs the IOMMU hardware registers
+    /// from the kernel's in-memory state (regardless of whether the hardware
+    /// actually lost power while suspended), invalidates all hardware
+    /// configuration caches and TLBs, and enables DMA translation and fault
+    /// reporting. Any BTI or PMT changes made while the IOMMU was suspended are
+    /// active in hardware once `zx_iommu_resume()` returns `ZX_OK`. On the first
+    /// `zx_iommu_resume()` of an off-at-boot IOMMU whose address width was not
+    /// carried in boot metadata, pre-created BTIs' `aspace_size` (reported by
+    /// `ZX_INFO_BTI`) may initially report a smaller value and increase, up to the
+    /// size supported by the IOMMU, once `zx_iommu_resume()` completes.
+    ///
+    /// ### Caller obligations and kernel panics
+    ///
+    /// Before calling `zx_iommu_resume()`, the caller must ensure that:
+    ///
+    ///  - Power, clocks, and reset deassertion for the IOMMU hardware have settled.
+    ///  - Any Secure-world or firmware configuration required by Non-secure software
+    ///    (such as Non-secure SMR/context-bank partitioning) has already been restored.
+    ///  - Client devices behind the IOMMU remain unable to issue DMA (powered off or
+    ///    held in reset, with no untrusted driver given control) across the entire
+    ///    power-off window until `zx_iommu_resume()` returns `ZX_OK` (particularly on
+    ///    ARM SMMUv2, which resets into global bypass with `SMMU_sCR0.CLIENTPD == 1`
+    ///    until `zx_iommu_resume()` invalidates SMRs/TLBs and clears `CLIENTPD`).
+    ///
+    /// If the IOMMU's hardware ID registers do not match the values cached at boot (or
+    /// promised in the boot ZBI for an off-at-boot instance), or if the hardware fails
+    /// to acknowledge enable, queue, or invalidation handshakes within the kernel's
+    /// bounded poll timeout, `zx_iommu_resume()` panics the kernel rather than
+    /// continuing with mismatched or unresponsive isolation hardware.
+    ///
+    /// ## Rights
+    ///
+    /// *handle* must be of type `ZX_OBJ_TYPE_IOMMU` and have `ZX_RIGHT_WRITE`.
+    ///
+    /// ## Return value
+    ///
+    /// Returns `ZX_OK` on success.
+    ///
+    /// ## Errors
+    ///
+    /// `ZX_ERR_BAD_HANDLE`  *handle* is not a valid handle.
+    ///
+    /// `ZX_ERR_WRONG_TYPE`  *handle* is not an IOMMU handle.
+    ///
+    /// `ZX_ERR_ACCESS_DENIED`  *handle* does not have `ZX_RIGHT_WRITE`.
+    ///
+    /// `ZX_ERR_INVALID_ARGS`  *options* is non-zero.
+    ///
+    /// `ZX_ERR_NOT_SUPPORTED`  On the first power-on of an off-at-boot ARM SMMUv3
+    /// instance (`ZBI_ARM_SMMU_V3_FLAGS_OFF_AT_BOOT`), the hardware lacks required
+    /// capabilities.
+    ///
+    /// `ZX_ERR_BAD_STATE`  The IOMMU instance is already powered on (not
+    /// suspended).
+    ///
+    /// `ZX_ERR_NO_MEMORY`  Failure due to lack of memory when allocating hardware
+    /// queues or stream table leaves on the first power-on of an off-at-boot ARM SMMUv3
+    /// instance (`ZBI_ARM_SMMU_V3_FLAGS_OFF_AT_BOOT`).
+    ///
+    /// ## See also
+    ///
+    ///  - [`zx_bti_create()`]
+    ///  - [`zx_bti_pin()`]
+    ///  - [`zx_iommu_create()`]
+    ///  - [`zx_iommu_suspend()`]
+    ///  - [`zx_pmt_unpin()`]
+    ///
+    /// [`zx_bti_create()`]: bti_create.md
+    /// [`zx_bti_pin()`]: bti_pin.md
+    /// [`zx_iommu_create()`]: iommu_create.md
+    /// [`zx_iommu_suspend()`]: iommu_suspend.md
+    /// [`zx_pmt_unpin()`]: pmt_unpin.md
+    @blocking
+    @next
+    strict Resume(resource struct {
+        handle Handle:IOMMU;
+        options uint32;
+    }) -> () error Status;
+};

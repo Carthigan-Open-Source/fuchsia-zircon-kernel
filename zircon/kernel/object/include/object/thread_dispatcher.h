@@ -1,0 +1,272 @@
+// Copyright 2016 The Fuchsia Authors
+//
+// Use of this source code is governed by a MIT-style
+// license that can be found in the LICENSE file or at
+// https://opensource.org/licenses/MIT
+
+#ifndef ZIRCON_KERNEL_OBJECT_INCLUDE_OBJECT_THREAD_DISPATCHER_H_
+#define ZIRCON_KERNEL_OBJECT_INCLUDE_OBJECT_THREAD_DISPATCHER_H_
+
+#include <arch.h>
+#include <lib/object-constants.h>
+#include <lib/relaxed_atomic.h>
+#include <sys/types.h>
+#include <zircon/compiler.h>
+#include <zircon/syscalls/debug.h>
+#include <zircon/syscalls/exception.h>
+#include <zircon/syscalls/object.h>
+#include <zircon/types.h>
+
+#include <arch/exception.h>
+#include <fbl/intrusive_double_list.h>
+#include <fbl/ref_counted.h>
+#include <fbl/ref_ptr.h>
+#include <kernel/ffi.h>
+#include <kernel/thread.h>
+#include <ktl/string_view.h>
+#include <object/dispatcher.h>
+#include <object/futex_context.h>
+#include <object/handle.h>
+#include <vm/vm_address_region.h>
+
+class ExceptionDispatcher;
+class Exceptionate;
+class ProcessDispatcher;
+class ThreadDispatcher;
+
+// These are declared ahead of the class because ThreadDispatcher befriends
+// cpp_thread_dispatcher_alloc, and a friend declaration requires the declaration it names to
+// already be visible.
+extern "C" {
+void* rust_thread_dispatcher_get_core_thread_lock(const ThreadDispatcher* thread);
+
+// Allocates and constructs a ThreadDispatcher. The Rust ThreadDispatcher::create() calls this
+// and then attaches a lower-level kernel Thread to the result.
+zx_status_t cpp_thread_dispatcher_alloc(
+    ProcessDispatcher* process, ffi::Uninitialized<KernelHandle<ThreadDispatcher>>* out_handle);
+void cpp_thread_dispatcher_set_core_thread(ThreadDispatcher* thread, Thread* core_thread);
+Thread* cpp_thread_dispatcher_get_core_thread(const ThreadDispatcher* thread);
+void cpp_thread_dispatcher_set_user_entry(ThreadDispatcher* thread, const UserEntryState* entry);
+void cpp_thread_dispatcher_set_is_initial_thread(ThreadDispatcher* thread, bool is_initial_thread);
+int cpp_thread_start_routine_entry(void* thread);
+
+// Rust FFI prototypes:
+void rust_thread_dispatcher_state_init(void* state, const ThreadDispatcher* disp,
+                                       ProcessDispatcher* process);
+void rust_thread_dispatcher_state_destroy(void* state);
+Lock<CriticalMutex>* rust_thread_dispatcher_state_get_lock(const void* state);
+ProcessDispatcher* rust_thread_dispatcher_get_process(const ThreadDispatcher* thread);
+void rust_thread_dispatcher_assert_canary(const ThreadDispatcher* thread);
+bool rust_thread_dispatcher_handle_single_shot_exception(
+    ThreadDispatcher* thread, Exceptionate* exceptionate, zx_excp_type_t exception_type,
+    const arch_exception_context_t* arch_context);
+
+void cpp_thread_dispatcher_reset_core_thread(ThreadDispatcher* thread);
+}
+
+class ThreadDispatcher final : public Dispatcher, public fbl::Recyclable<ThreadDispatcher> {
+ public:
+  using EntryState = UserEntryState;
+
+  ~ThreadDispatcher();
+
+  // Asserts that the Rust ThreadDispatcherState's canary is valid.
+  void AssertCanary() const { rust_thread_dispatcher_assert_canary(this); }
+
+  // Sets whether or not this is the initial thread in its process.
+  // Should only be called by ProcessDispatcher upon adding the initialized thread.
+  void set_is_initial_thread(bool is_initial_thread) { is_initial_thread_ = is_initial_thread; }
+
+  // accessors
+  ProcessDispatcher* process() const { return rust_thread_dispatcher_get_process(this); }
+
+  // Returns the lower level kernel thread backing this dispatcher, or nullptr once
+  // ThreadDispatcher::exiting_current() has cleared it.
+  Thread* core_thread() const TA_REQ(get_lock()) { return core_thread_; }
+
+  // Stores the register values userspace will start executing with. Only meaningful before the
+  // thread has started, so this is not guarded.
+  void set_user_entry(const EntryState& entry) { user_entry_ = entry; }
+
+  // Sends a single-shot exception (which is sent to at most one handler, e.g.
+  // ZX_EXCP_THREAD_STARTING) over |exceptionate| and blocks for a response.
+  //
+  // Internally sets up the required exception state and creates the exception
+  // object from |exception_type| and |context|.
+  //
+  // Preconditions: |this| is the currently executing user thread, interrupts are enabled,
+  // blocking is permitted (!arch_blocking_disallowed()), none of get_lock(), any thread lock,
+  // spinlock, ChainLockTransaction, or lock conflicting with queued deferred object destructors
+  // is held, |context| describes the current thread with any non-null |context.frame| valid,
+  // initialized, and writable for the duration of the call without conflicting Rust references,
+  // and no Rust reference aliases any active DeferredDeleteScope on the calling thread.
+  //
+  // Returns true if the exception was sent.
+  bool HandleSingleShotException(Exceptionate* exceptionate, zx_excp_type_t exception_type,
+                                 const arch_exception_context_t& context) TA_EXCL(get_lock()) {
+    return rust_thread_dispatcher_handle_single_shot_exception(this, exceptionate, exception_type,
+                                                               &context);
+  }
+
+  class CoreThreadObservation {
+   public:
+    CoreThreadObservation() = default;
+    ~CoreThreadObservation() { Release(); }
+
+    void Release() {
+      if (core_thread_ != nullptr) {
+        DEBUG_ASSERT(lock_ != nullptr);
+
+        lock_->AssertHeld();
+        [this]() TA_NO_THREAD_SAFETY_ANALYSIS { lock_->Release(); }();
+
+        core_thread_ = nullptr;
+        lock_ = nullptr;
+      } else {
+        DEBUG_ASSERT(lock_ == nullptr);
+      }
+    }
+
+    Thread* core_thread() const { return core_thread_; }
+
+    CoreThreadObservation(const CoreThreadObservation&) = delete;
+    CoreThreadObservation& operator=(const CoreThreadObservation&) = delete;
+
+    CoreThreadObservation(CoreThreadObservation&& other) { *this = ktl::move(other); }
+
+    CoreThreadObservation& operator=(CoreThreadObservation&& other) {
+      // We should only ever be moving into a CoreThreadObservation instance
+      // which has been default constructed (eg, empty)
+      DEBUG_ASSERT((core_thread_ == nullptr) && (lock_ == nullptr));
+
+      core_thread_ = other.core_thread_;
+      lock_ = other.lock_;
+      other.core_thread_ = nullptr;
+      other.lock_ = nullptr;
+
+      return *this;
+    }
+
+   private:
+    friend class ThreadDispatcher;
+
+    CoreThreadObservation(Thread* core_thread, SpinLock* lock)
+        : core_thread_(core_thread), lock_(lock) {
+      if (lock_ != nullptr) {
+        [this]() TA_NO_THREAD_SAFETY_ANALYSIS { lock_->Acquire(); }();
+      }
+    }
+
+    Thread* core_thread_{nullptr};
+    SpinLock* lock_{nullptr};
+  };
+
+  CoreThreadObservation ObserveCoreThread() TA_REQ(get_lock()) {
+    SpinLock* lock =
+        &static_cast<Lock<SpinLock>*>(rust_thread_dispatcher_get_core_thread_lock(this))->lock();
+    return CoreThreadObservation{core_thread_, lock};
+  }
+
+  // WARNING: The members below, through `get_lock`, are public *only* so that the Rust port of
+  // FutexContext (object/futex_context.rs) can reach them through FFI shims. In C++ they were
+  // private and accessed exclusively by FutexContext via `friend class FutexContext`.
+  //
+  // It is *not* generally correct to use any of them outside of FutexContext. In particular,
+  // holding the locks named in their thread-safety annotations (if any) is strictly insufficient
+  // for safe usage: callers must also follow FutexContext's synchronization protocol (holding the
+  // owning FutexContext's state lock, holding pending-operation references on the involved
+  // threads, and obeying its chain-lock ordering). Do not add new callers.
+  //
+  // TODO(https://fxbug.dev/565800859): Find a better way to hide these from everything other than
+  // FutexContext.
+
+  // Accessors for `blocking_futex_id_`, the ID of the futex this thread is currently waiting on.
+  // These are guarded by FutexContext's own locking protocol, which cannot be expressed with
+  // static thread-safety annotations (see the comment on `blocking_futex_id_`). Relaxed atomics
+  // avoid data races when another thread inspects a proposed owner under a different futex's
+  // `FutexState` lock or concurrently with a timeout/kill/suspend clear; happens-before ordering
+  // for operations on the same futex is established by that futex's `FutexState` lock and
+  // `OwnedWaitQueue` chain locks.
+  //
+  // Only intended for use by FutexContext; see the WARNING above.
+  FutexId blocking_futex_id() const { return FutexId(blocking_futex_id_.load()); }
+  void set_blocking_futex_id(FutexId id) { blocking_futex_id_.store(id.get()); }
+
+  // Exposes this thread's dispatcher lock so that FutexContext can acquire it (as a "null-able"
+  // guard on a potential futex owner) through FFI shims. The lock itself is supplied by the Rust
+  // ThreadDispatcherState's KMutex.
+  //
+  // Only intended for use by FutexContext; see the WARNING above.
+  Lock<CriticalMutex>* get_lock() const;
+
+ private:
+  // The constructor, StartRoutine, and set_core_thread stay private. They are only reachable
+  // through these shims, and friendship does not follow the caller across the FFI boundary, so
+  // the shims themselves are the friends rather than the Rust code that calls them.
+  friend zx_status_t cpp_thread_dispatcher_alloc(
+      ProcessDispatcher* process, ffi::Uninitialized<KernelHandle<ThreadDispatcher>>* out_handle);
+  friend void cpp_thread_dispatcher_set_core_thread(ThreadDispatcher* thread, Thread* core_thread);
+  friend int cpp_thread_start_routine_entry(void* thread);
+
+  explicit ThreadDispatcher(fbl::RefPtr<ProcessDispatcher> process);
+  ThreadDispatcher(const ThreadDispatcher&) = delete;
+  ThreadDispatcher& operator=(const ThreadDispatcher&) = delete;
+
+  friend void cpp_thread_dispatcher_reset_core_thread(ThreadDispatcher* thread)
+      TA_REQ(thread->get_lock());
+
+  // kernel level entry point
+  static int StartRoutine(void* arg);
+
+  // Sets the lower level kernel thread backing this dispatcher.
+  //
+  // Thread safety analysis is disabled here because this runs before the dispatcher has been
+  // published anywhere, so there is nothing to race with and no need to take the lock.
+  void set_core_thread(Thread* core_thread) TA_NO_THREAD_SAFETY_ANALYSIS {
+    core_thread_ = core_thread;
+  }
+
+  // The thread as understood by the lower kernel. This is set to nullptr when
+  // the thread's lifecycle transitions to DEAD.
+  Thread* core_thread_ TA_GUARDED(get_lock()) = nullptr;
+
+  // User thread starting register values.
+  EntryState user_entry_;
+
+  // If true and ancestor job has a debugger attached, thread will block on
+  // start and will send a process start exception.
+  bool is_initial_thread_ = false;
+
+  // The ID of the futex we are currently waiting on, or 0 if we are not
+  // waiting on any futex at the moment.
+  //
+  // Guarded by FutexContext's locking protocol: writes for a normal wait/wake
+  // cycle occur under the owning futex's `FutexState` lock (or while holding
+  // the `OwnedWaitQueue` chain lock), while timeout/kill/suspend clears and
+  // cross-futex owner checks may access this concurrently without holding that
+  // lock. Relaxed atomics avoid C++ data races across those paths.
+  RelaxedAtomic<uintptr_t> blocking_futex_id_{FutexId::Null().get()};
+
+  // Stores the Rust ThreadDispatcherState instance. It currently holds the canary, parent
+  // process reference, state machine, runtime stats, blocked reason, exceptionate, exception
+  // dispatcher, exceptionate type, suspend count, channel waiter, core thread lock, process
+  // thread list node, and state lock; the remaining fields above migrate into it as the methods
+  // that use them move to Rust.
+  OpaqueStorage<kThreadDispatcherStateSize, kThreadDispatcherStateAlign> opaque_storage_;
+
+  friend class fbl::Recyclable<ThreadDispatcher>;
+  void fbl_recycle() { Dispatcher::fbl_recycle(); }
+};
+
+extern "C" {
+uintptr_t cpp_thread_dispatcher_blocking_futex_id(const ThreadDispatcher* thread);
+void cpp_thread_dispatcher_set_blocking_futex_id(ThreadDispatcher* thread, uintptr_t id);
+bool cpp_thread_dispatcher_lock_acquire(ThreadDispatcher* thread);
+void cpp_thread_dispatcher_lock_release(ThreadDispatcher* thread, bool should_clear);
+void cpp_thread_dispatcher_observe_core_thread(
+    ThreadDispatcher* thread, ffi::Uninitialized<ThreadDispatcher::CoreThreadObservation>* out_obs);
+void cpp_thread_dispatcher_release_core_thread_observation(
+    ThreadDispatcher::CoreThreadObservation* obs);
+}
+
+#endif  // ZIRCON_KERNEL_OBJECT_INCLUDE_OBJECT_THREAD_DISPATCHER_H_

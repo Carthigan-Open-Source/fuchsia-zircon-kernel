@@ -1,0 +1,46 @@
+# Copyright 2019 The Fuchsia Authors
+#
+# Use of this source code is governed by a MIT-style
+# license that can be found in the LICENSE file or at
+# https://opensource.org/licenses/MIT
+
+import("//zircon/kernel/kernel_rust_mod.gni")
+
+kernel_rust_mod("gicv2-rs") {
+  output_name = "gicv2"
+  source_root = "arm_gicv2.rs"
+  sources = [
+    "arm_gicv2.rs",
+    "gicv2m.rs",
+    "gicv2m_msi.rs",
+    "regs.rs",
+  ]
+  deps = [
+    "//sdk/rust/zbi",
+    "//sdk/rust/zx-status",
+    "//sdk/rust/zx-types",
+    "//src/lib/kprint",
+    "//src/lib/ksync",
+    "//src/lib/lazy_init:lazy_init_rs",
+    "//src/lib/regio",
+    "//src/lib/zr",
+    "//third_party/rust_crates:pin-init",
+    "//zircon/kernel/lib/debug",
+    "//zircon/kernel/lib/ktrace:ktrace-rs",
+    "//zircon/kernel/lib/page:page-rs",
+    "//zircon/kernel/lib/pow2_range_allocator:pow2-range-allocator-rs",
+    "//zircon/kernel/lib/root_resource_filter:root_resource_filter_rs",
+    "//zircon/kernel/lib/topology:topology_rs",
+  ]
+  test_deps = [ "//zircon/kernel/lib/unittest:unittest-rs" ]
+}
+
+group("v2") {
+  deps = [
+    ":gicv2-rs",
+    "//zircon/kernel/dev/interrupt",
+    "//zircon/kernel/dev/interrupt/gic/common",
+    "//zircon/kernel/dev/pdev/interrupt",
+    "//zircon/kernel/lib/root_resource_filter",
+  ]
+}

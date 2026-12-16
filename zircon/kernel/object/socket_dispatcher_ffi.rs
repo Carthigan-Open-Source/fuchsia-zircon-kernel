@@ -1,0 +1,24 @@
+// Copyright 2026 The Fuchsia Authors
+//
+// Use of this source code is governed by a MIT-style
+// license that can be found in the LICENSE file or at
+// https://opensource.org/licenses/MIT
+
+use super::handle::KernelHandle;
+use super::socket_dispatcher::{SocketDispatcher, SocketDispatcherState};
+use core::mem::MaybeUninit;
+use zx_types::zx_status_t;
+
+unsafe extern "C" {
+    pub(crate) fn cpp_socket_dispatcher_create(
+        holder: *mut (),
+        flags: u32,
+        handle_out: *mut MaybeUninit<KernelHandle<SocketDispatcher>>,
+    ) -> zx_status_t;
+}
+
+crate::object::dispatcher::impl_peered_dispatcher_state_init!(
+    SocketDispatcher,
+    SocketDispatcherState,
+    flags: u32,
+);

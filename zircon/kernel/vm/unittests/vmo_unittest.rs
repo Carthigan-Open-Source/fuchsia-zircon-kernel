@@ -1,0 +1,8724 @@
+// Copyright 2026 The Fuchsia Authors
+//
+// Use of this source code is governed by a MIT-style
+// license that can be found in the LICENSE file or at
+// https://opensource.org/licenses/MIT
+
+/// VMO unit tests.
+#[cfg(ktest)]
+#[unittest::suite]
+mod vmo_rs {
+    use crate::arch_rs::cache::arch_clean_invalidate_cache_range;
+    use crate::kernel::deadline::Deadline;
+    use crate::kernel::event::Event;
+    use crate::kernel::thread::{self, ThreadPtr};
+    use crate::kernel::types::PAddr;
+    use crate::platform_rs::timer::{DurationMono, InstantMono, current_mono_time};
+    use crate::user_copy::UserInOutPtr;
+    use crate::user_memory::UserMemory;
+    use crate::vm::anonymous_page_request::AnonymousPageRequest;
+    use crate::vm::arch_vm_aspace::{
+        ARCH_MMU_FLAG_CACHE_MASK, ARCH_MMU_FLAG_CACHED, ARCH_MMU_FLAG_PERM_READ,
+        ARCH_MMU_FLAG_PERM_USER, ARCH_MMU_FLAG_PERM_WRITE, ARCH_MMU_FLAG_UNCACHED,
+        ARCH_MMU_FLAG_UNCACHED_DEVICE, ARCH_MMU_FLAG_WRITE_COMBINING,
+    };
+    use crate::vm::attribution::{AttributionCounts, FractionalBytes};
+    use crate::vm::compressor::{CompressResult, VmCompressor};
+    use crate::vm::discardable_vmo_tracker::{DiscardablePageCounts, DiscardableVmoTracker};
+    use crate::vm::page::VmPagePtr;
+    use crate::vm::page_queues::PageQueues;
+    use crate::vm::page_source::{MultiPageRequest, PageSource};
+    use crate::vm::physical_page_borrowing_config::ScopedLoaningEnabled;
+    use crate::vm::physmap::{paddr_to_physmap, paddr_to_physmap_ptr};
+    use crate::vm::pinned_vm_object::PinnedVmObject;
+    use crate::vm::pmm::{self, ALLOC_FLAG_ANY, paddr_to_vm_page};
+    use crate::vm::pmm_node::PmmOptDelayReuse;
+    use crate::vm::scanner::AutoVmScannerDisable;
+    use crate::vm::vm_aspace::{Type, VmAspace, vmm_flag};
+    use crate::vm::vm_cow_pages::{
+        DeferredOps, EvictionAction, RangeChangeOp, ReplaceTarget, VmCowPages, VmCowPagesOptions,
+        VmCowRange, VmCowReclaimFailure,
+    };
+    use crate::vm::vm_object::{
+        EvictionHint, Resizability, SnapshotType, SupplyOptions, VmObject, VmObjectInterface,
+        VmObjectInterfaceExt,
+    };
+    use crate::vm::vm_object_paged::VmObjectPaged;
+    use crate::vm::vm_object_physical::VmObjectPhysical;
+    use crate::vm::vm_page_list::VmPageSpliceList;
+    use crate::vm::{fault, vm_address_region as vmar, vmm};
+    use crate::vm_unittests::test_helper::{
+        ARCH_RW_FLAGS, ARCH_RW_USER_FLAGS, StubPageProvider, TestRand,
+        change_vmo_high_priority_count, fill_and_test, fill_and_test_user, fill_region,
+        fill_region_user, make_committed_pager_vmo, make_partially_committed_pager_vmo,
+        make_private_attribution_counts, make_uncommitted_pager_vmo, supply_pager_vmo_pages,
+        test_region, test_region_user, verify_continuous_attribution_bytes,
+    };
+    use core::cell::Cell;
+    use core::ffi::c_void;
+    use core::mem::{DropGuard, MaybeUninit};
+    use core::num::NonZeroI64;
+    use core::sync::atomic::{AtomicBool, Ordering};
+    use core::{ptr, slice};
+    use debug::dprintf;
+    use fbl::{HasRefCount, NameArray, RefPtr, Vector};
+    use kprint::kprintln;
+    use page::SIZE as PAGE_SIZE_USIZE;
+    use pin_init::stack_pin_init;
+    use rand::RngExt as _;
+    use unittest::{
+        assert_eq, assert_err, assert_false, assert_ge, assert_le, assert_lt, assert_ok,
+        assert_true, expect_eq, expect_err, expect_false, expect_gt, expect_le, expect_ne,
+        expect_ok, expect_true, subtest, unwrap_ok, unwrap_some,
+    };
+    use zx_status::Status;
+    use zx_types::ZX_KOID_KERNEL;
+
+    const PAGE_SIZE: u64 = PAGE_SIZE_USIZE as u64;
+
+    /// Helper that tests if all pages in a VMO in the specified range pass the given predicate.
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure that pages attached to the VM object remain attached for the duration
+    /// of the callback.
+    unsafe fn all_pages_match<F>(vmo: &VmObject, offset: u64, len: u64, mut pred: F) -> bool
+    where
+        F: FnMut(VmPagePtr) -> bool,
+    {
+        let mut pred_matches = true;
+        let res = vmo.lookup(
+            offset,
+            len,
+            &mut (&mut pred, &mut pred_matches),
+            |_, pa, (pred, pred_matches)| {
+                let page = paddr_to_vm_page(pa).expect("paddr must map to vm_page");
+                if !pred(page) {
+                    **pred_matches = false;
+                    Status::STOP
+                } else {
+                    Status::NEXT
+                }
+            },
+        );
+        res.is_ok() && pred_matches
+    }
+
+    /// # Safety
+    ///
+    /// The caller must ensure that pages attached to `vmo` remain attached during the check.
+    unsafe fn pages_in_wired_queue(vmo: &VmObject, offset: u64, len: u64) -> bool {
+        // SAFETY: Caller guarantees pages stay attached to the VMO.
+        unsafe {
+            all_pages_match(vmo, offset, len, |page| pmm::page_queues().debug_page_is_wired(page))
+        }
+    }
+
+    /// # Safety
+    ///
+    /// The caller must ensure that pages attached to `vmo` remain attached during the check.
+    unsafe fn pages_in_any_anonymous_queue(vmo: &VmObject, offset: u64, len: u64) -> bool {
+        // SAFETY: Caller guarantees pages stay attached to the VMO.
+        unsafe {
+            all_pages_match(vmo, offset, len, |page| {
+                pmm::page_queues().debug_page_is_any_anonymous(page)
+            })
+        }
+    }
+
+    /// Evicts the loaned `page` at `offset` of `vmo`, returning whether it was evicted.
+    ///
+    /// # Safety
+    ///
+    /// As for `VmCowPages::evict_loaned_page`: the cow pages of `vmo` must be able to evict (a
+    /// user pager backs them), and the caller must be in a blockable context with no
+    /// `VmCowPages` lock, `paged_vmo_lock`, spinlock, current-thread lock, or active
+    /// `ChainLockTransaction` held.
+    unsafe fn evict_loaned_page(vmo: &VmObjectPaged, page: VmPagePtr, offset: u64) -> bool {
+        let cow_pages = vmo.debug_get_cow_pages().expect("paged VMO has backing cow pages");
+        // SAFETY: Per `# Safety`, `cow_pages` can evict and the lock context is as required.
+        unsafe { cow_pages.evict_loaned_page(page, offset) }.is_ok()
+    }
+
+    /// Helper wrapper around reclaiming a page that returns the pages to the pmm.
+    ///
+    /// # Safety
+    ///
+    /// * If `compressor` is `Some(c)`, the caller must exclusively own `c` in the `Ready` state
+    ///   (armed via [`VmCompressor::arm`]), and `c` must belong to the global
+    ///   `pmm::node().get_page_compression()` instance.
+    /// * No `VmCowPages` lock, spinlock, current-thread lock, or active `ChainLockTransaction` may
+    ///   be held.
+    unsafe fn reclaim_cow_pages(
+        cow_pages: &VmCowPages,
+        page: VmPagePtr,
+        offset: u64,
+        hint_action: EvictionAction,
+        compressor: Option<&VmCompressor>,
+    ) -> u64 {
+        // If we've passed a compressor, it's expected we're testing compression.
+        debug_assert!(compressor.is_none() || !cow_pages.can_evict());
+
+        // SAFETY: Per `# Safety`, `compressor` (if `Some`) is exclusively owned in the `Ready`
+        // state from the global `VmCompression`, and no conflicting locks or chain-lock
+        // transaction are held.
+        let reclaimed = unsafe { cow_pages.reclaim_page(page, offset, hint_action, compressor) };
+        if let Ok(success) = reclaimed { success.num_pages } else { 0 }
+    }
+
+    /// Simulates the reclamation thread.
+    ///
+    /// # Safety
+    ///
+    /// * `page` must be a valid `OBJECT`-state page attached to `vmo`.
+    /// * No `VmCowPages` lock, spinlock, current-thread lock, or active `ChainLockTransaction` may
+    ///   be held.
+    unsafe fn reclaim(
+        vmo: &VmObjectPaged,
+        page: VmPagePtr,
+        offset: u64,
+        hint_action: EvictionAction,
+    ) -> u64 {
+        // Move to 'DontNeed' unless the page is dirty, as dirty pages should never be in the
+        // isolate queue.
+        // SAFETY: Per `# Safety`, `page` is attached to `vmo`.
+        if !unsafe { pmm::page_queues().debug_page_is_pager_backed_dirty(page) } {
+            // SAFETY: Per `# Safety`, `page` is attached to `vmo`.
+            unsafe {
+                pmm::page_queues().move_to_reclaim_dont_need(page);
+            }
+        }
+        let cow_pages = vmo.debug_get_cow_pages().expect("paged VMO has backing cow pages");
+        // SAFETY: `compressor` is `None`, and per `# Safety` no conflicting locks or chain-lock
+        // transaction are held.
+        unsafe { reclaim_cow_pages(&cow_pages, page, offset, hint_action, None) }
+    }
+
+    /// Test compression.
+    ///
+    /// # Safety
+    ///
+    /// * The caller must exclusively own `compressor` in the `Ready` state (armed via
+    ///   [`VmCompressor::arm`]), and `compressor` must belong to the global
+    ///   `pmm::node().get_page_compression()` instance.
+    /// * No `VmCowPages` lock, spinlock, current-thread lock, or active `ChainLockTransaction` may
+    ///   be held.
+    unsafe fn compress_page(
+        vmo: &VmObjectPaged,
+        page: VmPagePtr,
+        offset: u64,
+        hint_action: EvictionAction,
+        compressor: &VmCompressor,
+    ) -> u64 {
+        let cow_pages = vmo.debug_get_cow_pages().expect("paged VMO has backing cow pages");
+        // Reclamation won't compress if eviction is possible.
+        debug_assert!(!cow_pages.can_evict());
+        // SAFETY: Per `# Safety`, `compressor` is exclusively owned in the `Ready` state from the
+        // global `VmCompression`, and no conflicting locks or chain-lock transaction are held.
+        unsafe { reclaim_cow_pages(&cow_pages, page, offset, hint_action, Some(compressor)) }
+    }
+
+    /// Creates a vm object.
+    #[test]
+    fn vmo_create_test() {
+        // Creates a vm object.
+        let vmo = unwrap_ok!(VmObjectPaged::create(ALLOC_FLAG_ANY, 0, PAGE_SIZE));
+        // vmo is not contig
+        expect_false!(vmo.is_contiguous());
+        // vmo is not resizable
+        expect_false!(vmo.is_resizable());
+    }
+
+    /// Tests creating a VMO with maximum size and larger than maximum size.
+    #[test]
+    fn vmo_create_maximum_size() {
+        let vmo = VmObjectPaged::create(ALLOC_FLAG_ANY, 0, VmObject::MAX_SIZE);
+        // should be ok
+        expect_ok!(vmo.map(|_| ()));
+
+        let vmo = VmObjectPaged::create(ALLOC_FLAG_ANY, 0, VmObject::MAX_SIZE + PAGE_SIZE);
+        // should be too large
+        expect_eq!(Status::result_into_raw(vmo.map(|_| ())), Status::OUT_OF_RANGE.into_raw());
+    }
+
+    /// Creates a vm object, commits memory.
+    #[test]
+    fn vmo_commit_test() {
+        let _scanner_disable = AutoVmScannerDisable::new();
+
+        let alloc_size = PAGE_SIZE * 16;
+        // vmobject creation
+        let vmo = unwrap_ok!(VmObjectPaged::create(pmm::ALLOC_FLAG_ANY, 0, alloc_size));
+
+        let ret = vmo.commit_range(0, alloc_size);
+        // committing vm object
+        expect_ok!(ret);
+        expect_true!(make_private_attribution_counts(alloc_size, 0) == vmo.get_attributed_memory());
+        expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), alloc_size));
+        // SAFETY: Pages remain attached to `vmo` during assertion.
+        expect_true!(unsafe { pages_in_any_anonymous_queue(vmo.vmo(), 0, alloc_size) });
+    }
+
+    /// Checks that VMOs must be page aligned sizes.
+    #[test]
+    fn vmo_unaligned_size_test() {
+        let _scanner_disable = AutoVmScannerDisable::new();
+
+        let alloc_size = 15;
+        let result = VmObjectPaged::create(ALLOC_FLAG_ANY, 0, alloc_size);
+        assert_eq!(Status::result_into_raw(result.map(|_| ())), Status::INVALID_ARGS.into_raw());
+    }
+
+    /// Checks that attribution via reference doesn't attribute pages unless specifically requested.
+    #[test]
+    fn vmo_reference_attribution_commit_test() {
+        // Creates a vm object, checks that attribution via reference doesn't attribute pages
+        // unless we specifically request it.
+        let _scanner_disable = AutoVmScannerDisable::new();
+
+        let alloc_size = 8 * PAGE_SIZE;
+        let vmo = unwrap_ok!(
+            VmObjectPaged::create(pmm::ALLOC_FLAG_ANY, 0, alloc_size),
+            "vmobject creation\n"
+        );
+
+        let (vmo_reference, _first_child) = unwrap_ok!(
+            vmo.create_child_reference(Resizability::NonResizable, 0, 0, true),
+            "vmobject reference creation\n"
+        );
+
+        let ret = vmo.commit_range(0, alloc_size);
+        expect_ok!(ret, "committing vm object\n");
+        expect_true!(make_private_attribution_counts(alloc_size, 0) == vmo.get_attributed_memory());
+        expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), alloc_size));
+
+        expect_true!(
+            AttributionCounts::zero() == vmo_reference.get_attributed_memory(),
+            "vmo_reference attribution\n"
+        );
+        expect_true!(verify_continuous_attribution_bytes(&vmo_reference, alloc_size));
+
+        expect_true!(
+            make_private_attribution_counts(alloc_size, 0)
+                == vmo_reference.get_attributed_memory_in_reference_owner(),
+            "vmo_reference explicit reference attribution\n"
+        );
+    }
+
+    /// Tests creating a physical VMO and checking its initial properties.
+    #[test]
+    fn vmo_create_physical_test() {
+        // vm page allocation
+        let (vm_page, pa) = unwrap_ok!(pmm::alloc_page(0));
+
+        // vmobject creation
+        let vmo = unwrap_ok!(VmObjectPhysical::create(pa, PAGE_SIZE_USIZE));
+        let cache_policy = vmo.vmo().get_mapping_cache_policy();
+        // check initial cache policy
+        expect_eq!(ARCH_MMU_FLAG_UNCACHED, cache_policy);
+        // check contiguous
+        expect_true!(vmo.is_contiguous());
+
+        drop(vmo);
+        // SAFETY: vm_page was allocated via alloc_page above and is no longer referenced by vmo.
+        unsafe { pmm::free_page(vm_page) };
+    }
+
+    /// Tests pinning ranges in a physical VMO.
+    #[test]
+    fn vmo_physical_pin_test() {
+        let (vm_page, pa) = unwrap_ok!(pmm::alloc_page(0));
+
+        let vmo = unwrap_ok!(VmObjectPhysical::create(pa, PAGE_SIZE_USIZE));
+
+        // Validate we can pin the range.
+        expect_ok!(vmo.commit_range_pinned(0, PAGE_SIZE, false));
+
+        // Pinning out side should fail.
+        expect_eq!(
+            Status::result_into_raw(vmo.commit_range_pinned(PAGE_SIZE, PAGE_SIZE, false)),
+            Status::OUT_OF_RANGE.into_raw()
+        );
+
+        // Unpin for physical VMOs does not currently do anything, but still call it to be API correct.
+        vmo.unpin(0, PAGE_SIZE);
+
+        drop(vmo);
+        // SAFETY: vm_page was allocated via alloc_page above and is no longer referenced by vmo.
+        unsafe { pmm::free_page(vm_page) };
+    }
+
+    /// Tests deferred deletion of a deep chain of physical VMO slices.
+    #[test]
+    fn vmo_physical_slice_deferred_delete_test() {
+        let (vm_page, pa) = unwrap_ok!(pmm::alloc_page(0));
+
+        let mut vmo = VmObjectPhysical::into_vm_object(unwrap_ok!(VmObjectPhysical::create(
+            pa,
+            PAGE_SIZE_USIZE,
+        )));
+        for _ in 0..512 {
+            vmo = unwrap_ok!(vmo.create_child_slice(0, PAGE_SIZE, false));
+        }
+
+        // Dropping the leaf slice triggers deferred deletion of the entire ancestor chain.
+        drop(vmo);
+        // SAFETY: vm_page was allocated via alloc_page above and is no longer referenced by vmo.
+        unsafe { pmm::free_page(vm_page) };
+    }
+
+    /// Creates a vm object that commits contiguous memory.
+    #[test]
+    fn vmo_create_contiguous_test() {
+        let alloc_size = PAGE_SIZE * 16;
+        let vmo = unwrap_ok!(
+            VmObjectPaged::create_contiguous(pmm::ALLOC_FLAG_ANY, alloc_size, 0),
+            "vmobject creation\n"
+        );
+
+        expect_true!(vmo.is_contiguous(), "vmo is contig\n");
+
+        // Contiguous VMOs are not pinned, but they are notionally wired as they will not be
+        // automatically manipulated by the kernel.
+        // SAFETY: Test owns `vmo` and pages remain attached during check.
+        expect_true!(unsafe { pages_in_wired_queue(vmo.vmo(), 0, alloc_size) });
+
+        let mut last_pa = PAddr(0);
+        let lookup_func = |offset, pa: PAddr, last_pa: &mut PAddr| {
+            if offset != 0 && PAddr(last_pa.0 + PAGE_SIZE as usize) != pa {
+                return Status::BAD_STATE;
+            }
+            *last_pa = pa;
+            Status::NEXT
+        };
+        let status = vmo.lookup(0, alloc_size, &mut last_pa, lookup_func);
+        expect_ok!(status, "vmo lookup\n");
+        let first_pa = unwrap_ok!(vmo.lookup_contiguous(0, alloc_size));
+        expect_eq!(first_pa.0 + alloc_size as usize - PAGE_SIZE as usize, last_pa.0);
+        let second_pa = unwrap_ok!(vmo.lookup_contiguous(PAGE_SIZE, PAGE_SIZE));
+        expect_eq!(first_pa.0 + PAGE_SIZE as usize, second_pa.0);
+        expect_eq!(
+            Status::INVALID_ARGS.into_raw(),
+            Status::result_into_raw(vmo.lookup_contiguous(42, PAGE_SIZE).map(|_| ()))
+        );
+        expect_eq!(
+            Status::OUT_OF_RANGE.into_raw(),
+            Status::result_into_raw(
+                vmo.lookup_contiguous(alloc_size - PAGE_SIZE, PAGE_SIZE * 2).map(|_| ())
+            )
+        );
+    }
+
+    /// Tests pinning and decommitting ranges in a Paged VMO.
+    #[test]
+    fn vmo_pin_test() {
+        // Creates paged VMOs, pins them, and tries operations that should unpin.
+        let _scanner_disable = AutoVmScannerDisable::new();
+
+        let alloc_size = PAGE_SIZE * 16;
+        for is_loaning_enabled in [false, true] {
+            let _loaning_guard = ScopedLoaningEnabled::new(is_loaning_enabled);
+
+            // vmobject creation
+            let vmo = unwrap_ok!(VmObjectPaged::create(
+                ALLOC_FLAG_ANY,
+                VmObjectPaged::RESIZABLE,
+                alloc_size
+            ));
+
+            // pinning out of range
+            expect_eq!(
+                Status::result_into_raw(vmo.commit_range_pinned(PAGE_SIZE, alloc_size, false)),
+                Status::OUT_OF_RANGE.into_raw()
+            );
+            // pinning range of len 0
+            expect_eq!(
+                Status::result_into_raw(vmo.commit_range_pinned(PAGE_SIZE, 0, false)),
+                Status::INVALID_ARGS.into_raw()
+            );
+
+            // pinning range
+            expect_ok!(vmo.commit_range_pinned(PAGE_SIZE, 3 * PAGE_SIZE, false));
+            // SAFETY: Test owns vmo and pages remain attached during check.
+            expect_true!(unsafe { pages_in_wired_queue(vmo.vmo(), PAGE_SIZE, 3 * PAGE_SIZE) });
+
+            // decommitting pinned range
+            expect_eq!(
+                Status::result_into_raw(vmo.decommit_range(PAGE_SIZE, 3 * PAGE_SIZE)),
+                Status::BAD_STATE.into_raw()
+            );
+            // decommitting pinned range
+            expect_eq!(
+                Status::result_into_raw(vmo.decommit_range(PAGE_SIZE, PAGE_SIZE)),
+                Status::BAD_STATE.into_raw()
+            );
+            // decommitting pinned range
+            expect_eq!(
+                Status::result_into_raw(vmo.decommit_range(3 * PAGE_SIZE, PAGE_SIZE)),
+                Status::BAD_STATE.into_raw()
+            );
+
+            vmo.unpin(PAGE_SIZE, 3 * PAGE_SIZE);
+            // SAFETY: Test owns vmo and pages remain attached during check.
+            expect_true!(unsafe {
+                pages_in_any_anonymous_queue(vmo.vmo(), PAGE_SIZE, 3 * PAGE_SIZE)
+            });
+
+            // decommitting unpinned range
+            expect_ok!(vmo.decommit_range(PAGE_SIZE, 3 * PAGE_SIZE));
+
+            // pinning range after decommit
+            expect_ok!(vmo.commit_range_pinned(PAGE_SIZE, 3 * PAGE_SIZE, false));
+            // SAFETY: Test owns vmo and pages remain attached during check.
+            expect_true!(unsafe { pages_in_wired_queue(vmo.vmo(), PAGE_SIZE, 3 * PAGE_SIZE) });
+
+            // resizing pinned range
+            expect_eq!(Status::result_into_raw(vmo.resize(0)), Status::BAD_STATE.into_raw());
+
+            vmo.unpin(PAGE_SIZE, 3 * PAGE_SIZE);
+
+            // resizing unpinned range
+            expect_ok!(vmo.resize(0));
+        }
+    }
+
+    /// Creates contiguous VMOs, pins them, and tries operations that should unpin.
+    #[test]
+    fn vmo_pin_contiguous_test() {
+        let _scanner_disable = AutoVmScannerDisable::new();
+
+        let alloc_size = PAGE_SIZE * 16;
+        for is_loaning_enabled in [false, true] {
+            let _loaning_guard = ScopedLoaningEnabled::new(is_loaning_enabled);
+
+            // vmobject creation
+            let vmo = unwrap_ok!(VmObjectPaged::create_contiguous(ALLOC_FLAG_ANY, alloc_size, 0));
+
+            // pinning out of range
+            expect_eq!(
+                Status::result_into_raw(vmo.commit_range_pinned(PAGE_SIZE, alloc_size, false)),
+                Status::OUT_OF_RANGE.into_raw()
+            );
+            // pinning range of len 0
+            expect_eq!(
+                Status::result_into_raw(vmo.commit_range_pinned(PAGE_SIZE, 0, false)),
+                Status::INVALID_ARGS.into_raw()
+            );
+
+            // pinning range
+            expect_ok!(vmo.commit_range_pinned(PAGE_SIZE, 3 * PAGE_SIZE, false));
+            // SAFETY: Test owns vmo and pages remain attached during check.
+            expect_true!(unsafe { pages_in_wired_queue(vmo.vmo(), PAGE_SIZE, 3 * PAGE_SIZE) });
+
+            // decommitting pinned range
+            let status = vmo.decommit_range(PAGE_SIZE, 3 * PAGE_SIZE);
+            if !is_loaning_enabled {
+                expect_eq!(Status::result_into_raw(status), Status::NOT_SUPPORTED.into_raw());
+            } else {
+                expect_eq!(Status::result_into_raw(status), Status::BAD_STATE.into_raw());
+            }
+            let status = vmo.decommit_range(PAGE_SIZE, PAGE_SIZE);
+            if !is_loaning_enabled {
+                expect_eq!(Status::result_into_raw(status), Status::NOT_SUPPORTED.into_raw());
+            } else {
+                expect_eq!(Status::result_into_raw(status), Status::BAD_STATE.into_raw());
+            }
+            let status = vmo.decommit_range(3 * PAGE_SIZE, PAGE_SIZE);
+            if !is_loaning_enabled {
+                expect_eq!(Status::result_into_raw(status), Status::NOT_SUPPORTED.into_raw());
+            } else {
+                expect_eq!(Status::result_into_raw(status), Status::BAD_STATE.into_raw());
+            }
+
+            vmo.unpin(PAGE_SIZE, 3 * PAGE_SIZE);
+            // SAFETY: Test owns vmo and pages remain attached during check.
+            expect_true!(unsafe { pages_in_wired_queue(vmo.vmo(), PAGE_SIZE, 3 * PAGE_SIZE) });
+
+            // decommitting unpinned range
+            let status = vmo.decommit_range(PAGE_SIZE, 3 * PAGE_SIZE);
+            if !is_loaning_enabled {
+                expect_eq!(Status::result_into_raw(status), Status::NOT_SUPPORTED.into_raw());
+            } else {
+                expect_ok!(status);
+            }
+
+            // pinning range after decommit
+            expect_ok!(vmo.commit_range_pinned(PAGE_SIZE, 3 * PAGE_SIZE, false));
+            // SAFETY: Test owns vmo and pages remain attached during check.
+            expect_true!(unsafe { pages_in_wired_queue(vmo.vmo(), PAGE_SIZE, 3 * PAGE_SIZE) });
+
+            vmo.unpin(PAGE_SIZE, 3 * PAGE_SIZE);
+        }
+    }
+
+    /// Tests multiple pin calls on the same pages up to the maximum pin count.
+    #[test]
+    fn vmo_multiple_pin_test() {
+        // Creates a page VMO and pins the same pages multiple times.
+        let _scanner_disable = AutoVmScannerDisable::new();
+
+        let alloc_size = PAGE_SIZE * 16;
+        for is_ppb_enabled in [false, true] {
+            let _loaning_guard = ScopedLoaningEnabled::new(is_ppb_enabled);
+
+            // vmobject creation
+            let vmo = unwrap_ok!(VmObjectPaged::create(ALLOC_FLAG_ANY, 0, alloc_size));
+
+            // pinning whole range
+            expect_ok!(vmo.commit_range_pinned(0, alloc_size, false));
+            // SAFETY: Test owns vmo and pages remain attached during check.
+            expect_true!(unsafe { pages_in_wired_queue(vmo.vmo(), 0, alloc_size) });
+            // pinning subrange
+            expect_ok!(vmo.commit_range_pinned(PAGE_SIZE, 4 * PAGE_SIZE, false));
+            // SAFETY: Test owns vmo and pages remain attached during check.
+            expect_true!(unsafe { pages_in_wired_queue(vmo.vmo(), 0, alloc_size) });
+
+            for _ in 1..crate::vm::page::object::MAX_PIN_COUNT {
+                // pinning first page max times
+                expect_ok!(vmo.commit_range_pinned(0, PAGE_SIZE, false));
+            }
+            // page is pinned too much
+            expect_eq!(
+                Status::result_into_raw(vmo.commit_range_pinned(0, PAGE_SIZE, false)),
+                Status::UNAVAILABLE.into_raw()
+            );
+
+            vmo.unpin(0, alloc_size);
+            // SAFETY: Test owns vmo and pages remain attached during check.
+            expect_true!(unsafe { pages_in_wired_queue(vmo.vmo(), PAGE_SIZE, 4 * PAGE_SIZE) });
+            // SAFETY: Test owns vmo and pages remain attached during check.
+            expect_true!(unsafe {
+                pages_in_any_anonymous_queue(vmo.vmo(), 5 * PAGE_SIZE, alloc_size - 5 * PAGE_SIZE)
+            });
+            // decommitting pinned range
+            expect_eq!(
+                Status::result_into_raw(vmo.decommit_range(PAGE_SIZE, 4 * PAGE_SIZE)),
+                Status::BAD_STATE.into_raw()
+            );
+            // decommitting unpinned range
+            expect_ok!(vmo.decommit_range(5 * PAGE_SIZE, alloc_size - 5 * PAGE_SIZE));
+
+            vmo.unpin(PAGE_SIZE, 4 * PAGE_SIZE);
+            // decommitting unpinned range
+            expect_ok!(vmo.decommit_range(PAGE_SIZE, 4 * PAGE_SIZE));
+
+            for _ in 2..crate::vm::page::object::MAX_PIN_COUNT {
+                vmo.unpin(0, PAGE_SIZE);
+            }
+            // decommitting unpinned range
+            expect_eq!(
+                Status::result_into_raw(vmo.decommit_range(0, PAGE_SIZE)),
+                Status::BAD_STATE.into_raw()
+            );
+
+            vmo.unpin(0, PAGE_SIZE);
+            // decommitting unpinned range
+            expect_ok!(vmo.decommit_range(0, PAGE_SIZE));
+        }
+    }
+
+    /// Creates a contiguous VMO and pins the same pages multiple times.
+    #[test]
+    fn vmo_multiple_pin_contiguous_test() {
+        let _scanner_disable = AutoVmScannerDisable::new();
+
+        let alloc_size = PAGE_SIZE * 16;
+        for is_ppb_enabled in [false, true] {
+            let _loaning_guard = ScopedLoaningEnabled::new(is_ppb_enabled);
+
+            // vmobject creation
+            let vmo = unwrap_ok!(VmObjectPaged::create_contiguous(ALLOC_FLAG_ANY, alloc_size, 0));
+
+            // pinning whole range
+            expect_ok!(vmo.commit_range_pinned(0, alloc_size, false));
+            // SAFETY: Test owns vmo and pages remain attached during check.
+            expect_true!(unsafe { pages_in_wired_queue(vmo.vmo(), 0, alloc_size) });
+            // pinning subrange
+            expect_ok!(vmo.commit_range_pinned(PAGE_SIZE, 4 * PAGE_SIZE, false));
+            // SAFETY: Test owns vmo and pages remain attached during check.
+            expect_true!(unsafe { pages_in_wired_queue(vmo.vmo(), 0, alloc_size) });
+
+            for _ in 1..crate::vm::page::object::MAX_PIN_COUNT {
+                // pinning first page max times
+                expect_ok!(vmo.commit_range_pinned(0, PAGE_SIZE, false));
+            }
+            // page is pinned too much
+            expect_eq!(
+                Status::result_into_raw(vmo.commit_range_pinned(0, PAGE_SIZE, false)),
+                Status::UNAVAILABLE.into_raw()
+            );
+
+            vmo.unpin(0, alloc_size);
+            // SAFETY: Test owns vmo and pages remain attached during check.
+            expect_true!(unsafe { pages_in_wired_queue(vmo.vmo(), PAGE_SIZE, 4 * PAGE_SIZE) });
+            // SAFETY: Test owns vmo and pages remain attached during check.
+            expect_true!(unsafe {
+                pages_in_wired_queue(vmo.vmo(), 5 * PAGE_SIZE, alloc_size - 5 * PAGE_SIZE)
+            });
+
+            let status = vmo.decommit_range(PAGE_SIZE, 4 * PAGE_SIZE);
+            if !is_ppb_enabled {
+                expect_eq!(Status::result_into_raw(status), Status::NOT_SUPPORTED.into_raw());
+            } else {
+                expect_eq!(Status::result_into_raw(status), Status::BAD_STATE.into_raw());
+            }
+            let status = vmo.decommit_range(5 * PAGE_SIZE, alloc_size - 5 * PAGE_SIZE);
+            if !is_ppb_enabled {
+                expect_eq!(Status::result_into_raw(status), Status::NOT_SUPPORTED.into_raw());
+            } else {
+                expect_ok!(status);
+            }
+
+            vmo.unpin(PAGE_SIZE, 4 * PAGE_SIZE);
+            let status = vmo.decommit_range(PAGE_SIZE, 4 * PAGE_SIZE);
+            if !is_ppb_enabled {
+                expect_eq!(Status::result_into_raw(status), Status::NOT_SUPPORTED.into_raw());
+            } else {
+                expect_ok!(status);
+            }
+
+            for _ in 2..crate::vm::page::object::MAX_PIN_COUNT {
+                vmo.unpin(0, PAGE_SIZE);
+            }
+            let status = vmo.decommit_range(0, PAGE_SIZE);
+            if !is_ppb_enabled {
+                expect_eq!(Status::result_into_raw(status), Status::NOT_SUPPORTED.into_raw());
+            } else {
+                expect_eq!(Status::result_into_raw(status), Status::BAD_STATE.into_raw());
+            }
+
+            vmo.unpin(0, PAGE_SIZE);
+            let status = vmo.decommit_range(0, PAGE_SIZE);
+            if !is_ppb_enabled {
+                expect_eq!(Status::result_into_raw(status), Status::NOT_SUPPORTED.into_raw());
+            } else {
+                expect_ok!(status);
+            }
+        }
+    }
+
+    /// Creates a vm object, maps it, drops ref before unmapping.
+    #[test]
+    fn vmo_dropped_ref_test() {
+        let alloc_size = 16 * PAGE_SIZE_USIZE;
+        let vmo = unwrap_ok!(
+            VmObjectPaged::create(pmm::ALLOC_FLAG_ANY, 0, alloc_size as u64),
+            "vmobject creation\n"
+        );
+
+        let ka = VmAspace::kernel_aspace();
+        // SAFETY: The flags and range are appropriate for creating this mapping.
+        let ptr = unsafe {
+            unwrap_ok!(
+                ka.map_object_internal(
+                    VmObjectPaged::into_vm_object(vmo),
+                    &const { NameArray::from_bytes(b"test") },
+                    0,
+                    alloc_size,
+                    0,
+                    vmm_flag::COMMIT,
+                    ARCH_RW_FLAGS,
+                ),
+                "mapping object"
+            )
+        };
+        let ptr: *mut MaybeUninit<u8> = ptr.cast();
+        // SAFETY: `ptr` points to `alloc_size` bytes of memory mapped into `ka`.
+        let ptr = unsafe { slice::from_raw_parts_mut(ptr, alloc_size) };
+
+        // fill with known pattern and test
+        let (ptr, result) = fill_and_test(ptr);
+        expect_true!(result);
+
+        // SAFETY: `ptr` is in a mapping of the root VMAR whose whole VMO range is pinned by a pin
+        // this code owns, and nothing uses that mapping any more.
+        let err = unsafe { ka.free_region(ptr.as_ptr().addr()) };
+        expect_ok!(err, "unmapping object");
+    }
+
+    /// Creates a vm object, maps it, fills it with data, unmaps, maps again somewhere else.
+    #[test]
+    fn vmo_remap_test() {
+        let alloc_size = 16 * PAGE_SIZE_USIZE;
+        let vmo = unwrap_ok!(
+            VmObjectPaged::create(pmm::ALLOC_FLAG_ANY, 0, alloc_size as u64),
+            "vmobject creation\n"
+        );
+
+        let ka = VmAspace::kernel_aspace();
+        // SAFETY: The flags and range are appropriate for creating this mapping.
+        let ptr = unsafe {
+            unwrap_ok!(
+                ka.map_object_internal(
+                    VmObjectPaged::into_vm_object(vmo.clone()),
+                    &const { NameArray::from_bytes(b"test") },
+                    0,
+                    alloc_size,
+                    0,
+                    vmm_flag::COMMIT,
+                    ARCH_RW_FLAGS,
+                ),
+                "mapping object"
+            )
+        };
+        let ptr: *mut MaybeUninit<u8> = ptr.cast();
+        // SAFETY: `ptr` points to `alloc_size` bytes of memory mapped into `ka`.
+        let ptr = unsafe { slice::from_raw_parts_mut(ptr, alloc_size) };
+
+        // fill with known pattern and test.  The initial virtual address will be used
+        // to generate the seed which is used to generate the fill pattern.  Make sure
+        // we save it off right now to use when we test the fill pattern later on
+        // after re-mapping.
+        let fill_seed = ptr.as_ptr().addr();
+        let (ptr, result) = fill_and_test(ptr);
+        expect_true!(result);
+
+        // SAFETY: `ptr` is in a mapping of the root VMAR whose whole VMO range is pinned by a pin
+        // this code owns, and nothing uses that mapping any more.
+        let err = unsafe { ka.free_region(ptr.as_ptr().addr()) };
+        expect_ok!(err, "unmapping object");
+
+        // map it again
+        // SAFETY: The flags and range are appropriate for creating this mapping.
+        let ptr = unsafe {
+            unwrap_ok!(
+                ka.map_object_internal(
+                    VmObjectPaged::into_vm_object(vmo),
+                    &const { NameArray::from_bytes(b"test") },
+                    0,
+                    alloc_size,
+                    0,
+                    vmm_flag::COMMIT,
+                    ARCH_RW_FLAGS,
+                ),
+                "mapping object"
+            )
+        };
+        let ptr: *mut u8 = ptr.cast();
+        // SAFETY: `ptr` points to `alloc_size` bytes of memory mapped into `ka`.
+        let ptr = unsafe { slice::from_raw_parts(ptr, alloc_size) };
+
+        // test that the pattern is still valid.  Be sure to use the original seed we
+        // saved off earlier when verifying.
+        let result = test_region(fill_seed, ptr);
+        expect_true!(result, "testing region for corruption");
+
+        // SAFETY: `ptr` is in a mapping of the root VMAR whose whole VMO range is pinned by a pin
+        // this code owns, and nothing uses that mapping any more.
+        let err = unsafe { ka.free_region(ptr.as_ptr().addr()) };
+        expect_ok!(err, "unmapping object");
+    }
+
+    /// Tests mapping a VMO multiple times simultaneously.
+    #[test]
+    fn vmo_double_remap_test() {
+        // Creates a vm object, maps it, fills it with data, maps it a second time and
+        // third time somwehere else.
+        let alloc_size = 16 * PAGE_SIZE_USIZE;
+        let vmo = unwrap_ok!(
+            VmObjectPaged::create(pmm::ALLOC_FLAG_ANY, 0, alloc_size as u64),
+            "vmobject creation\n"
+        );
+
+        let ka = VmAspace::kernel_aspace();
+        // SAFETY: The flags and range are appropriate for creating this mapping.
+        let ptr = unsafe {
+            unwrap_ok!(
+                ka.map_object_internal(
+                    VmObjectPaged::into_vm_object(vmo.clone()),
+                    &const { NameArray::from_bytes(b"test0") },
+                    0,
+                    alloc_size,
+                    0,
+                    vmm_flag::COMMIT,
+                    ARCH_RW_FLAGS,
+                ),
+                "mapping object"
+            )
+        };
+        let ptr: *mut MaybeUninit<u8> = ptr.cast();
+        // SAFETY: `ptr` points to `alloc_size` bytes of memory mapped into `ka`.
+        let ptr = unsafe { slice::from_raw_parts_mut(ptr, alloc_size) };
+
+        // fill with known pattern and test
+        let (ptr, result) = fill_and_test(ptr);
+        expect_true!(result);
+
+        // map it again
+        // SAFETY: The flags and range are appropriate for creating this mapping.
+        let ptr2 = unsafe {
+            unwrap_ok!(
+                ka.map_object_internal(
+                    VmObjectPaged::into_vm_object(vmo.clone()),
+                    &const { NameArray::from_bytes(b"test1") },
+                    0,
+                    alloc_size,
+                    0,
+                    vmm_flag::COMMIT,
+                    ARCH_RW_FLAGS,
+                ),
+                "mapping object second time"
+            )
+        };
+        let ptr2: *mut u8 = ptr2.cast();
+        // SAFETY: `ptr2` points to `alloc_size` bytes of memory mapped into `ka`.
+        let ptr2 = unsafe { slice::from_raw_parts(ptr2, alloc_size) };
+        expect_ne!(ptr.as_ptr(), ptr2.as_ptr(), "second mapping is different");
+
+        // test that the pattern is still valid
+        let result = test_region(ptr.as_ptr().addr(), ptr2);
+        expect_true!(result, "testing region for corruption");
+
+        // map it a third time with an offset
+        let alloc_offset = PAGE_SIZE_USIZE;
+        // SAFETY: The flags and range are appropriate for creating this mapping.
+        let ptr3 = unsafe {
+            unwrap_ok!(
+                ka.map_object_internal(
+                    VmObjectPaged::into_vm_object(vmo),
+                    &const { NameArray::from_bytes(b"test2") },
+                    alloc_offset as u64,
+                    alloc_size - alloc_offset,
+                    0,
+                    vmm_flag::COMMIT,
+                    ARCH_RW_FLAGS,
+                ),
+                "mapping object third time"
+            )
+        };
+        let ptr3: *mut u8 = ptr3.cast();
+        // SAFETY: `ptr3` points to `alloc_size - alloc_offset` bytes of memory mapped into `ka`.
+        let ptr3 = unsafe { slice::from_raw_parts(ptr3, alloc_size - alloc_offset) };
+        expect_ne!(ptr3.as_ptr(), ptr2.as_ptr(), "third mapping is different");
+        expect_ne!(ptr3.as_ptr(), ptr.as_ptr(), "third mapping is different");
+
+        // test that the pattern is still valid
+        expect_true!(
+            ptr[alloc_offset..alloc_size] == ptr3[..alloc_size - alloc_offset],
+            "testing region for corruption"
+        );
+
+        // SAFETY: `ptr3` is in a mapping of the root VMAR whose whole VMO range is pinned by a pin
+        // this code owns, and nothing uses that mapping any more.
+        let ret = unsafe { ka.free_region(ptr3.as_ptr().addr()) };
+        expect_ok!(ret, "unmapping object third time");
+
+        // SAFETY: `ptr2` is in a mapping of the root VMAR whose whole VMO range is pinned by a pin
+        // this code owns, and nothing uses that mapping any more.
+        let ret = unsafe { ka.free_region(ptr2.as_ptr().addr()) };
+        expect_ok!(ret, "unmapping object second time");
+
+        // SAFETY: `ptr` is in a mapping of the root VMAR whose whole VMO range is pinned by a pin
+        // this code owns, and nothing uses that mapping any more.
+        let ret = unsafe { ka.free_region(ptr.as_ptr().addr()) };
+        expect_ok!(ret, "unmapping object");
+    }
+
+    /// Tests basic read, write, and kernel mapping operations on a paged VMO.
+    #[test]
+    fn vmo_read_write_smoke_test() {
+        let alloc_size = 16 * PAGE_SIZE_USIZE;
+
+        // create object
+        let vmo = unwrap_ok!(
+            VmObjectPaged::create(pmm::ALLOC_FLAG_ANY, 0, alloc_size as u64),
+            "vmobject creation\n"
+        );
+
+        // create test buffer
+        let mut a = Vector::<MaybeUninit<u8>>::new();
+        assert_true!(a.resize_with(alloc_size + 47, MaybeUninit::uninit).is_ok());
+        let a = fill_region(99, &mut a);
+
+        // write to it, make sure it seems to work with valid args
+        let err = vmo.write(0, &a[..0]);
+        expect_ok!(err, "writing to object");
+
+        let err = vmo.write(0, &a[..37]);
+        expect_ok!(err, "writing to object");
+
+        let err = vmo.write(99, &a[..37]);
+        expect_ok!(err, "writing to object");
+
+        // can't write past end
+        let err = vmo.write(0, &a[..alloc_size + 47]);
+        expect_eq!(
+            Status::result_into_raw(err),
+            Status::OUT_OF_RANGE.into_raw(),
+            "writing to object"
+        );
+
+        // can't write past end
+        let err = vmo.write(31, &a[..alloc_size + 47]);
+        expect_eq!(
+            Status::result_into_raw(err),
+            Status::OUT_OF_RANGE.into_raw(),
+            "writing to object"
+        );
+
+        // should return an error because out of range
+        let err = vmo.write((alloc_size + 99) as u64, &a[..42]);
+        expect_eq!(
+            Status::result_into_raw(err),
+            Status::OUT_OF_RANGE.into_raw(),
+            "writing to object"
+        );
+
+        // map the object
+        let ka = VmAspace::kernel_aspace();
+        // SAFETY: The flags and range are appropriate for creating this mapping.
+        let ptr = unsafe {
+            unwrap_ok!(
+                ka.map_object_internal(
+                    VmObjectPaged::into_vm_object(vmo.clone()),
+                    &const { NameArray::from_bytes(b"test") },
+                    0,
+                    alloc_size,
+                    0,
+                    vmm_flag::COMMIT,
+                    ARCH_RW_FLAGS,
+                ),
+                "mapping object"
+            )
+        };
+        let ptr: *mut u8 = ptr.cast();
+        // SAFETY: `ptr` points to `alloc_size` bytes of memory mapped into `ka`.
+        let ptr = unsafe { slice::from_raw_parts(ptr, alloc_size) };
+
+        // write to it at odd offsets
+        let err = vmo.write(31, &a[..4197]);
+        expect_ok!(err, "writing to object");
+        expect_true!(ptr[31..31 + 4197] == a[..4197], "reading from object");
+
+        // write to it, filling the object completely
+        let err = vmo.write(0, &a[..alloc_size]);
+        expect_ok!(err, "writing to object");
+
+        // test that the data was actually written to it
+        let result = test_region(99, ptr);
+        expect_true!(result, "writing to object");
+
+        // unmap it
+        // SAFETY: `ptr` is in a mapping of the root VMAR whose whole VMO range is pinned by a pin
+        // this code owns, and nothing uses that mapping any more.
+        expect_ok!(unsafe { ka.free_region(ptr.as_ptr().addr()) });
+
+        // test that we can read from it
+        let mut b = Vector::<MaybeUninit<u8>>::new();
+        assert_true!(b.resize_with(alloc_size, MaybeUninit::uninit).is_ok());
+
+        let b_init = unwrap_ok!(vmo.read(0, &mut b), "reading from object");
+
+        // validate the buffer is valid
+        expect_true!(b_init == &a[..alloc_size], "reading from object");
+
+        // read from it at an offset
+        let b_init = unwrap_ok!(vmo.read(31, &mut b[..4197]), "reading from object");
+        expect_true!(b_init == &a[31..31 + 4197], "reading from object");
+    }
+
+    /// Tests setting and querying mapping cache policy on physical VMOs.
+    #[test]
+    fn vmo_cache_test() {
+        let (vm_page, pa) = unwrap_ok!(pmm::alloc_page(0));
+        let ka = VmAspace::kernel_aspace();
+        let cache_policy = ARCH_MMU_FLAG_UNCACHED_DEVICE;
+
+        // Test that the flags set/get properly
+        {
+            let vmo =
+                unwrap_ok!(VmObjectPhysical::create(pa, PAGE_SIZE_USIZE), "vmobject creation\n");
+            let mut cache_policy_get = vmo.vmo().get_mapping_cache_policy();
+            expect_ne!(cache_policy, cache_policy_get, "check initial cache policy");
+            // SAFETY: `vmo` has no future mappings.
+            expect_ok!(unsafe { vmo.set_mapping_cache_policy(cache_policy) }, "try set");
+            cache_policy_get = vmo.vmo().get_mapping_cache_policy();
+            expect_eq!(cache_policy, cache_policy_get, "compare flags");
+        }
+
+        // Test valid flags
+        for i in 0..=ARCH_MMU_FLAG_CACHE_MASK {
+            let vmo =
+                unwrap_ok!(VmObjectPhysical::create(pa, PAGE_SIZE_USIZE), "vmobject creation\n");
+            // SAFETY: `vmo` has no future mappings.
+            expect_ok!(unsafe { vmo.set_mapping_cache_policy(i) }, "try setting valid flags");
+        }
+
+        // Test invalid flags
+        for i in (ARCH_MMU_FLAG_CACHE_MASK + 1)..32 {
+            let vmo =
+                unwrap_ok!(VmObjectPhysical::create(pa, PAGE_SIZE_USIZE), "vmobject creation\n");
+            // SAFETY: `vmo` has no future mappings.
+            expect_eq!(
+                Status::result_into_raw(unsafe { vmo.set_mapping_cache_policy(i) }),
+                Status::INVALID_ARGS.into_raw(),
+                "try set with invalid flags"
+            );
+        }
+
+        // Test valid flags with invalid flags
+        // SAFETY: `vmo` has no future mappings.
+        {
+            let vmo =
+                unwrap_ok!(VmObjectPhysical::create(pa, PAGE_SIZE_USIZE), "vmobject creation\n");
+            expect_eq!(
+                Status::result_into_raw(unsafe {
+                    vmo.set_mapping_cache_policy(cache_policy | 0x5)
+                }),
+                Status::INVALID_ARGS.into_raw(),
+                "bad 0x5"
+            );
+            expect_eq!(
+                Status::result_into_raw(unsafe {
+                    vmo.set_mapping_cache_policy(cache_policy | 0xa)
+                }),
+                Status::INVALID_ARGS.into_raw(),
+                "bad 0xA"
+            );
+            expect_eq!(
+                Status::result_into_raw(unsafe {
+                    vmo.set_mapping_cache_policy(cache_policy | 0x55)
+                }),
+                Status::INVALID_ARGS.into_raw(),
+                "bad 0x55"
+            );
+            expect_eq!(
+                Status::result_into_raw(unsafe {
+                    vmo.set_mapping_cache_policy(cache_policy | 0xaa)
+                }),
+                Status::INVALID_ARGS.into_raw(),
+                "bad 0xAA"
+            );
+        }
+
+        // Test that changing policy while mapped is blocked
+        {
+            let vmo =
+                unwrap_ok!(VmObjectPhysical::create(pa, PAGE_SIZE_USIZE), "vmobject creation\n");
+            // SAFETY: The flags and range are appropriate for creating this mapping.
+            let ptr = unsafe {
+                unwrap_ok!(
+                    ka.map_object_internal(
+                        VmObjectPhysical::into_vm_object(vmo.clone()),
+                        &const { NameArray::from_bytes(b"test") },
+                        0,
+                        PAGE_SIZE_USIZE,
+                        0,
+                        vmm_flag::COMMIT,
+                        ARCH_RW_FLAGS,
+                    ),
+                    "map vmo"
+                )
+            };
+            // SAFETY: Cache policy changes are rejected while the VMO has active mappings.
+            expect_eq!(
+                Status::result_into_raw(unsafe { vmo.set_mapping_cache_policy(cache_policy) }),
+                Status::BAD_STATE.into_raw(),
+                "set flags while mapped"
+            );
+            // SAFETY: `ptr` is in a mapping of the root VMAR whose whole VMO range is pinned by a
+            // pin this code owns, and nothing uses that mapping any more.
+            expect_ok!(unsafe { ka.free_region(ptr.addr()) }, "unmap vmo");
+            // SAFETY: `cache_policy` is appropriate for future mappings of `vmo`.
+            expect_ok!(
+                unsafe { vmo.set_mapping_cache_policy(cache_policy) },
+                "set flags after unmapping"
+            );
+            // SAFETY: The flags and range are appropriate for creating this mapping.
+            let ptr = unsafe {
+                unwrap_ok!(
+                    ka.map_object_internal(
+                        VmObjectPhysical::into_vm_object(vmo),
+                        &const { NameArray::from_bytes(b"test") },
+                        0,
+                        PAGE_SIZE_USIZE,
+                        0,
+                        vmm_flag::COMMIT,
+                        ARCH_RW_FLAGS,
+                    ),
+                    "map vmo again"
+                )
+            };
+            // SAFETY: `ptr` is in a mapping of the root VMAR whose whole VMO range is pinned by a
+            // pin this code owns, and nothing uses that mapping any more.
+            expect_ok!(unsafe { ka.free_region(ptr.addr()) }, "unmap vmo");
+        }
+
+        // SAFETY: `vm_page` is a valid allocated PMM page from `pmm::alloc_page` that has not been
+        // freed.
+        unsafe { pmm::free_page(vm_page) };
+    }
+
+    /// Tests lookup and contiguous lookup on uncommitted and committed VMO ranges.
+    #[test]
+    fn vmo_lookup_test() {
+        let _scanner_disable = AutoVmScannerDisable::new();
+
+        let alloc_size = PAGE_SIZE * 16;
+        let vmo = unwrap_ok!(
+            VmObjectPaged::create(pmm::ALLOC_FLAG_ANY, 0, alloc_size),
+            "vmobject creation\n"
+        );
+
+        let mut pages_seen = 0;
+        let lookup_fn = |_offset: u64, _pa: PAddr, pages_seen: &mut usize| {
+            *pages_seen += 1;
+            Status::NEXT
+        };
+        expect_ok!(vmo.lookup(0, alloc_size, &mut pages_seen, lookup_fn));
+        expect_eq!(0, pages_seen, "lookup on uncommitted pages\n");
+        pages_seen = 0;
+
+        let status = vmo.commit_range(PAGE_SIZE, PAGE_SIZE);
+        expect_ok!(status, "committing vm object\n");
+        expect_true!(
+            make_private_attribution_counts(PAGE_SIZE, 0) == vmo.get_attributed_memory(),
+            "committing vm object\n"
+        );
+        expect_true!(
+            verify_continuous_attribution_bytes(vmo.vmo(), PAGE_SIZE),
+            "committing vm object\n"
+        );
+
+        // Should not see any pages in the early range.
+        expect_ok!(vmo.lookup(0, PAGE_SIZE, &mut pages_seen, lookup_fn));
+        expect_eq!(0, pages_seen, "lookup on partially committed pages\n");
+        pages_seen = 0;
+
+        // Should see a committed page if looking at any range covering the committed.
+        expect_ok!(vmo.lookup(0, alloc_size, &mut pages_seen, lookup_fn));
+        expect_eq!(1, pages_seen, "lookup on partially committed pages\n");
+        pages_seen = 0;
+
+        expect_ok!(vmo.lookup(PAGE_SIZE, alloc_size - PAGE_SIZE, &mut pages_seen, lookup_fn));
+        expect_eq!(1, pages_seen, "lookup on partially committed pages\n");
+        pages_seen = 0;
+
+        expect_ok!(vmo.lookup(PAGE_SIZE, PAGE_SIZE, &mut pages_seen, lookup_fn));
+        expect_eq!(1, pages_seen, "lookup on partially committed pages\n");
+        pages_seen = 0;
+
+        // Contiguous lookups of single pages should also succeed
+        let status = vmo.lookup_contiguous(PAGE_SIZE, PAGE_SIZE).map(|_| ());
+        expect_ok!(status, "contiguous lookup of single page\n");
+
+        // Commit the rest
+        let status = vmo.commit_range(0, alloc_size);
+        expect_ok!(status, "committing vm object\n");
+        expect_true!(
+            make_private_attribution_counts(alloc_size, 0) == vmo.get_attributed_memory(),
+            "committing vm object\n"
+        );
+        expect_true!(
+            verify_continuous_attribution_bytes(vmo.vmo(), alloc_size),
+            "committing vm object\n"
+        );
+
+        let status = vmo.lookup(0, alloc_size, &mut pages_seen, lookup_fn);
+        expect_ok!(status, "lookup on partially committed pages\n");
+        expect_eq!(
+            (alloc_size / PAGE_SIZE) as usize,
+            pages_seen,
+            "lookup on partially committed pages\n"
+        );
+        let status = vmo.lookup_contiguous(0, PAGE_SIZE).map(|_| ());
+        expect_ok!(status, "contiguous lookup of single page\n");
+        let status = vmo.lookup_contiguous(0, alloc_size).map(|_| ());
+        expect_false!(status.is_ok(), "contiguous lookup of multiple pages\n");
+    }
+
+    /// Tests that looking up pages in a child slice translates offsets relative to the slice.
+    #[test]
+    fn vmo_lookup_slice_test() {
+        let _scanner_disable = AutoVmScannerDisable::new();
+
+        let alloc_size = PAGE_SIZE * 16;
+        let commit_offset = PAGE_SIZE * 4;
+        let slice_offset = PAGE_SIZE;
+        let slice_size = alloc_size - slice_offset;
+        let vmo = unwrap_ok!(VmObjectPaged::create(pmm::ALLOC_FLAG_ANY, 0, alloc_size));
+
+        // Commit a page in the vmo.
+        assert_ok!(vmo.commit_range(commit_offset, PAGE_SIZE));
+
+        // Create a slice that is offset slightly.
+        let slice = unwrap_ok!(vmo.create_child_slice(slice_offset, slice_size, false));
+
+        // Query the slice and validate we see one page at the offset relative to us, not the parent
+        // it is committed in.
+        let mut offset_seen = u64::MAX;
+
+        let lookup_fn = |offset, _pa: PAddr, offset_seen: &mut u64| {
+            assert!(*offset_seen == u64::MAX);
+            *offset_seen = offset;
+            Status::NEXT
+        };
+        expect_ok!(slice.lookup(0, slice_size, &mut offset_seen, lookup_fn));
+
+        expect_eq!(offset_seen, commit_offset - slice_offset);
+    }
+
+    /// Tests lookup physical address isolation on COW snapshot clone hierarchies.
+    #[test]
+    fn vmo_lookup_clone_test() {
+        let _scanner_disable = AutoVmScannerDisable::new();
+
+        const PAGE_COUNT: usize = 4;
+        let alloc_size: u64 = PAGE_SIZE * PAGE_COUNT as u64;
+        // vmobject creation
+        let vmo = unwrap_ok!(VmObjectPaged::create(ALLOC_FLAG_ANY, 0, alloc_size));
+
+        vmo.vmo().set_user_id(ZX_KOID_KERNEL);
+
+        // Commit the whole original VMO and the first and last page of the clone.
+        // vmobject creation
+        assert_ok!(vmo.commit_range(0, alloc_size));
+
+        // vmobject creation
+        let clone = unwrap_ok!(vmo.create_clone(
+            Resizability::NonResizable,
+            SnapshotType::Full,
+            0,
+            alloc_size,
+            false,
+        ));
+
+        clone.set_user_id(ZX_KOID_KERNEL);
+
+        // vmobject creation
+        assert_ok!(clone.commit_range(0, PAGE_SIZE));
+        // vmobject creation
+        assert_ok!(clone.commit_range(alloc_size - PAGE_SIZE, PAGE_SIZE));
+
+        // Lookup the paddrs for both VMOs.
+        let mut vmo_lookup = [0u64; PAGE_COUNT];
+        let mut clone_lookup = [0u64; PAGE_COUNT];
+        let vmo_lookup_func = |offset, pa: PAddr, vmo_lookup: &mut [u64; PAGE_COUNT]| {
+            vmo_lookup[(offset / PAGE_SIZE) as usize] = pa.into();
+            Status::NEXT
+        };
+        let clone_lookup_func = |offset, pa: PAddr, clone_lookup: &mut [u64; PAGE_COUNT]| {
+            clone_lookup[(offset / PAGE_SIZE) as usize] = pa.into();
+            Status::NEXT
+        };
+        // vmo lookup
+        expect_ok!(vmo.lookup(0, alloc_size, &mut vmo_lookup, vmo_lookup_func));
+        // vmo lookup
+        expect_ok!(clone.lookup(0, alloc_size, &mut clone_lookup, clone_lookup_func));
+
+        // The original VMO is now copy-on-write so we should see none of its pages,
+        // and we should only see the two pages that explicitly committed into the clone.
+        for i in 0..PAGE_COUNT {
+            // Bad paddr
+            expect_eq!(0u64, vmo_lookup[i]);
+            if i == 0 || i == PAGE_COUNT - 1 {
+                // Bad paddr
+                expect_true!(clone_lookup[i] != 0);
+            }
+        }
+    }
+
+    /// Tests that cloning a VMO removes write permissions from existing mappings.
+    #[test]
+    fn vmo_clone_removes_write_test() {
+        let _scanner_disable = AutoVmScannerDisable::new();
+
+        // Create and map a VMO.
+        let vmo =
+            unwrap_ok!(VmObjectPaged::create(pmm::ALLOC_FLAG_ANY, 0, PAGE_SIZE), "vmo create");
+        let vmo = VmObjectPaged::into_vm_object(vmo);
+
+        // Use UserMemory to map the VMO, instead of mapping into the kernel aspace, so that we can
+        // freely cause the mappings to modified as a consequence of the clone operation. Causing
+        // kernel mappings to get modified in such a way is preferably avoided.
+        let mapping =
+            unwrap_ok!(UserMemory::create_from_vmo(vmo.clone(), 0, 0).ok_or(Status::NO_MEMORY));
+        expect_ok!(mapping.commit_and_map(0..PAGE_SIZE_USIZE));
+
+        // Query the aspace and validate there is a writable mapping.
+        let aspace = mapping.aspace();
+        let (paddr_writable, mmu_flags) =
+            unwrap_ok!(aspace.arch_aspace().query(mapping.base()), "query aspace");
+
+        expect_true!((mmu_flags & ARCH_MMU_FLAG_PERM_WRITE) != 0, "mapping is writable check");
+
+        // Clone the VMO, which causes the parent to have to downgrade any mappings to read-only so
+        // that copy-on-write can take place. Need to set a fake user id so that the COW creation
+        // code is happy.
+        vmo.set_user_id(42);
+        let _clone = unwrap_ok!(
+            vmo.create_clone(Resizability::NonResizable, SnapshotType::Full, 0, PAGE_SIZE, true),
+            "create clone"
+        );
+
+        // Aspace should now have a read only mapping with the same underlying page.
+        let (paddr_readable, mmu_flags) =
+            unwrap_ok!(aspace.arch_aspace().query(mapping.base()), "query aspace");
+        expect_false!((mmu_flags & ARCH_MMU_FLAG_PERM_WRITE) != 0, "mapping is read only check");
+        expect_eq!(paddr_writable.0, paddr_readable.0, "mapping has same page");
+    }
+
+    /// Creates a vm object, maps it, precommitted.
+    #[test]
+    fn vmo_precommitted_map_test() {
+        let alloc_size = 16 * PAGE_SIZE_USIZE;
+        let vmo = unwrap_ok!(
+            VmObjectPaged::create(pmm::ALLOC_FLAG_ANY, 0, alloc_size as u64),
+            "vmobject creation\n"
+        );
+
+        let ka = VmAspace::kernel_aspace();
+        // SAFETY: The flags and range are appropriate for creating this mapping.
+        let ptr = unsafe {
+            unwrap_ok!(
+                ka.map_object_internal(
+                    VmObjectPaged::into_vm_object(vmo),
+                    &const { NameArray::from_bytes(b"test") },
+                    0,
+                    alloc_size,
+                    0,
+                    vmm_flag::COMMIT,
+                    ARCH_RW_FLAGS,
+                ),
+                "mapping object"
+            )
+        };
+        let ptr: *mut MaybeUninit<u8> = ptr.cast();
+        // SAFETY: `ptr` points to `alloc_size` bytes of memory mapped into `ka`.
+        let ptr = unsafe { slice::from_raw_parts_mut(ptr, alloc_size) };
+
+        // fill with known pattern and test
+        let (ptr, result) = fill_and_test(ptr);
+        expect_true!(result);
+
+        // SAFETY: `ptr` is in a mapping of the root VMAR whose whole VMO range is pinned by a pin
+        // this code owns, and nothing uses that mapping any more.
+        let err = unsafe { ka.free_region(ptr.as_ptr().addr()) };
+        expect_ok!(err, "unmapping object");
+    }
+
+    /// Verifies that accessing a page in a pager-backed VMO promotes its LRU position.
+    #[test]
+    fn vmo_move_pages_on_access_test() {
+        let _scanner_disable = AutoVmScannerDisable::new();
+
+        let (vmo, [page]) = unwrap_ok!(make_committed_pager_vmo(false, false));
+
+        // SAFETY: `page` is attached to `vmo`.
+        expect_true!(unsafe { pmm::page_queues().debug_page_is_reclaim(page) }.is_some());
+
+        // If we lookup the page then it should be moved to specifically the first page queue.
+        unwrap_ok!(vmo.get_page_blocking(0, fault::flag::SW_FAULT));
+        // SAFETY: `page` is attached to `vmo`.
+        let queue = unsafe { pmm::page_queues().debug_page_is_reclaim(page) }
+            .expect("page is in reclaim queue");
+        expect_eq!(0, queue);
+
+        // Rotate the queues and check the page moves.
+        pmm::page_queues().rotate_reclaim_queues();
+        // SAFETY: `page` is attached to `vmo`.
+        let queue = unsafe { pmm::page_queues().debug_page_is_reclaim(page) }
+            .expect("page is in reclaim queue");
+        expect_eq!(1, queue);
+
+        // Touching the page should move it back to the first queue.
+        unwrap_ok!(vmo.get_page_blocking(0, fault::flag::SW_FAULT));
+        // SAFETY: `page` is attached to `vmo`.
+        let queue = unsafe { pmm::page_queues().debug_page_is_reclaim(page) }
+            .expect("page is in reclaim queue");
+        expect_eq!(0, queue);
+
+        // Touching pages in a child should also move the page to the front of the queues.
+        let child = unwrap_ok!(vmo.create_clone(
+            Resizability::NonResizable,
+            SnapshotType::OnWrite,
+            0,
+            PAGE_SIZE,
+            true
+        ));
+
+        unwrap_ok!(child.get_page_blocking(0, fault::flag::SW_FAULT));
+        // SAFETY: `page` is attached to `vmo`.
+        let queue = unsafe { pmm::page_queues().debug_page_is_reclaim(page) }
+            .expect("page is in reclaim queue");
+        expect_eq!(0, queue);
+        pmm::page_queues().rotate_reclaim_queues();
+        // SAFETY: `page` is attached to `vmo`.
+        let queue = unsafe { pmm::page_queues().debug_page_is_reclaim(page) }
+            .expect("page is in reclaim queue");
+        expect_eq!(1, queue);
+        unwrap_ok!(child.get_page_blocking(0, fault::flag::SW_FAULT));
+        // SAFETY: `page` is attached to `vmo`.
+        let queue = unsafe { pmm::page_queues().debug_page_is_reclaim(page) }
+            .expect("page is in reclaim queue");
+        expect_eq!(0, queue);
+    }
+
+    /// Tests memory attribution under various cloning behaviors.
+    #[test]
+    fn vmo_attribution_clones_test() {
+        // Tests memory attribution under various cloning behaviors - creation of snapshot clones
+        // and slices, removal of clones, committing pages in the original vmo and in the clones.
+        let _scanner_disable = AutoVmScannerDisable::new();
+
+        let vmo = unwrap_ok!(VmObjectPaged::create(pmm::ALLOC_FLAG_ANY, 0, 4 * PAGE_SIZE));
+        // Fake user id to keep the cloning code happy.
+        vmo.vmo().set_user_id(0xff);
+
+        expect_true!(vmo.get_attributed_memory() == AttributionCounts::zero());
+        expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), 0));
+
+        // Commit the first two pages.
+        let status = vmo.commit_range(0, 2 * PAGE_SIZE);
+        assert_ok!(status);
+        expect_true!(
+            vmo.get_attributed_memory() == make_private_attribution_counts(2 * PAGE_SIZE, 0)
+        );
+        expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), 2 * PAGE_SIZE));
+
+        // Create a clone that sees the second and third pages.
+        let clone = unwrap_ok!(vmo.create_clone(
+            Resizability::NonResizable,
+            SnapshotType::Full,
+            PAGE_SIZE,
+            2 * PAGE_SIZE,
+            true,
+        ));
+        clone.set_user_id(0xfc);
+
+        expect_true!(
+            vmo.get_attributed_memory()
+                == AttributionCounts {
+                    uncompressed_bytes: 2 * PAGE_SIZE_USIZE,
+                    private_uncompressed_bytes: PAGE_SIZE_USIZE,
+                    scaled_uncompressed_bytes: FractionalBytes::from_fraction(PAGE_SIZE, 2)
+                        + FractionalBytes::from_whole(PAGE_SIZE),
+                    ..AttributionCounts::zero()
+                }
+        );
+        expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), 2 * PAGE_SIZE));
+
+        expect_true!(
+            clone.get_attributed_memory()
+                == AttributionCounts {
+                    uncompressed_bytes: PAGE_SIZE_USIZE,
+                    scaled_uncompressed_bytes: FractionalBytes::from_fraction(PAGE_SIZE, 2),
+                    ..AttributionCounts::zero()
+                }
+        );
+        expect_true!(verify_continuous_attribution_bytes(&clone, PAGE_SIZE));
+
+        // Commit both pages in the clone.
+        let status = clone.commit_range(0, 2 * PAGE_SIZE);
+        assert_ok!(status);
+        expect_true!(
+            vmo.get_attributed_memory() == make_private_attribution_counts(2 * PAGE_SIZE, 0)
+        );
+        expect_true!(
+            clone.get_attributed_memory() == make_private_attribution_counts(2 * PAGE_SIZE, 0)
+        );
+        expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), 2 * PAGE_SIZE));
+        expect_true!(verify_continuous_attribution_bytes(&clone, 2 * PAGE_SIZE));
+
+        // Commit the last page in the original vmo.
+        let status = vmo.commit_range(3 * PAGE_SIZE, PAGE_SIZE);
+        assert_ok!(status);
+        expect_true!(
+            vmo.get_attributed_memory() == make_private_attribution_counts(3 * PAGE_SIZE, 0)
+        );
+        expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), 3 * PAGE_SIZE));
+
+        // Create a slice that sees all four pages of the original vmo.
+        let slice = unwrap_ok!(vmo.create_child_slice(0, 4 * PAGE_SIZE, true));
+        slice.set_user_id(0xf5);
+
+        expect_true!(
+            vmo.get_attributed_memory() == make_private_attribution_counts(3 * PAGE_SIZE, 0)
+        );
+        expect_true!(
+            clone.get_attributed_memory() == make_private_attribution_counts(2 * PAGE_SIZE, 0)
+        );
+        expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), 3 * PAGE_SIZE));
+        expect_true!(verify_continuous_attribution_bytes(&clone, 2 * PAGE_SIZE));
+        expect_true!(slice.get_attributed_memory() == AttributionCounts::zero());
+
+        // Committing the slice's last page is a no-op (as the page is already committed).
+        let status = slice.commit_range(3 * PAGE_SIZE, PAGE_SIZE);
+        assert_ok!(status);
+        expect_true!(
+            vmo.get_attributed_memory() == make_private_attribution_counts(3 * PAGE_SIZE, 0)
+        );
+        expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), 3 * PAGE_SIZE));
+
+        // Committing the remaining 3 pages in the slice will commit pages in the original vmo.
+        let status = slice.commit_range(0, 4 * PAGE_SIZE);
+        assert_ok!(status);
+        expect_true!(
+            vmo.get_attributed_memory() == make_private_attribution_counts(4 * PAGE_SIZE, 0)
+        );
+        expect_true!(
+            clone.get_attributed_memory() == make_private_attribution_counts(2 * PAGE_SIZE, 0)
+        );
+        expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), 4 * PAGE_SIZE));
+        expect_true!(verify_continuous_attribution_bytes(&clone, 2 * PAGE_SIZE));
+        expect_true!(slice.get_attributed_memory() == AttributionCounts::zero());
+
+        drop(clone);
+        expect_true!(
+            vmo.get_attributed_memory() == make_private_attribution_counts(4 * PAGE_SIZE, 0)
+        );
+        expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), 4 * PAGE_SIZE));
+        expect_true!(slice.get_attributed_memory() == AttributionCounts::zero());
+
+        drop(slice);
+        expect_true!(
+            vmo.get_attributed_memory() == make_private_attribution_counts(4 * PAGE_SIZE, 0)
+        );
+        expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), 4 * PAGE_SIZE));
+    }
+
+    /// Tests memory attribution under various operations.
+    #[test]
+    fn vmo_attribution_ops_test() {
+        // Tests that memory attribution behaves as expected under various operations performed on
+        // the vmo that can change its page list - committing / decommitting pages, reading /
+        // writing, zero range, resizing.
+        let _scanner_disable = AutoVmScannerDisable::new();
+
+        for is_ppb_enabled in [false, true] {
+            dprintf!(INFO, "is_ppb_enabled: {}\n", u32::from(is_ppb_enabled));
+
+            let _scoped_loaning = ScopedLoaningEnabled::new(is_ppb_enabled);
+
+            let vmo = unwrap_ok!(VmObjectPaged::create(
+                pmm::ALLOC_FLAG_ANY,
+                VmObjectPaged::RESIZABLE,
+                4 * PAGE_SIZE,
+            ));
+
+            let mut expected_attribution_counts = AttributionCounts::zero();
+            expected_attribution_counts.uncompressed_bytes = 0;
+            expect_true!(vmo.get_attributed_memory() == expected_attribution_counts);
+            expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), 0));
+
+            let status = vmo.commit_range(0, 4 * PAGE_SIZE);
+            assert_ok!(status);
+            expected_attribution_counts = make_private_attribution_counts(4 * PAGE_SIZE, 0);
+            expect_true!(vmo.get_attributed_memory() == expected_attribution_counts);
+            expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), 4 * PAGE_SIZE));
+
+            // Committing the same range again will be a no-op.
+            let status = vmo.commit_range(0, 4 * PAGE_SIZE);
+            assert_ok!(status);
+            expect_true!(vmo.get_attributed_memory() == expected_attribution_counts);
+            expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), 4 * PAGE_SIZE));
+
+            let status = vmo.decommit_range(0, 4 * PAGE_SIZE);
+            assert_ok!(status);
+            expected_attribution_counts = make_private_attribution_counts(0, 0);
+            expect_true!(vmo.get_attributed_memory() == expected_attribution_counts);
+            expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), 0));
+
+            let status = vmo.commit_range(0, 4 * PAGE_SIZE);
+            assert_ok!(status);
+            expected_attribution_counts = make_private_attribution_counts(4 * PAGE_SIZE, 0);
+            expect_true!(vmo.get_attributed_memory() == expected_attribution_counts);
+            expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), 4 * PAGE_SIZE));
+
+            let status = vmo.decommit_range(0, 4 * PAGE_SIZE);
+            assert_ok!(status);
+            expected_attribution_counts = make_private_attribution_counts(0, 0);
+            expect_true!(vmo.get_attributed_memory() == expected_attribution_counts);
+            expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), 0));
+
+            let mut buf = Vector::<MaybeUninit<u8>>::new();
+            assert_true!(buf.resize_with(2 * PAGE_SIZE_USIZE, MaybeUninit::uninit).is_ok());
+
+            // Read the first two pages.
+            let data = unwrap_ok!(vmo.read(0, &mut buf[..PAGE_SIZE_USIZE * 2]));
+            // Since these are zero pages being read, this won't commit any pages in
+            // the vmo.
+            expect_true!(vmo.get_attributed_memory() == expected_attribution_counts);
+            expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), 0));
+
+            // Write the first two pages, committing them.
+            let status = vmo.write(0, data);
+            assert_ok!(status);
+            expected_attribution_counts = make_private_attribution_counts(2 * PAGE_SIZE, 0);
+            expect_true!(vmo.get_attributed_memory() == expected_attribution_counts);
+            expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), 2 * PAGE_SIZE));
+
+            // Write the last two pages, committing them.
+            let status = vmo.write(2 * PAGE_SIZE, data);
+            assert_ok!(status);
+            expected_attribution_counts = make_private_attribution_counts(4 * PAGE_SIZE, 0);
+            expect_true!(vmo.get_attributed_memory() == expected_attribution_counts);
+            expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), 4 * PAGE_SIZE));
+
+            let status = vmo.resize(2 * PAGE_SIZE);
+            assert_ok!(status);
+            expected_attribution_counts = make_private_attribution_counts(2 * PAGE_SIZE, 0);
+            expect_true!(vmo.get_attributed_memory() == expected_attribution_counts);
+            expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), 2 * PAGE_SIZE));
+
+            // Zero'ing the range will decommit pages.
+            let status = vmo.zero_range(0, 2 * PAGE_SIZE);
+            assert_ok!(status);
+            expected_attribution_counts = make_private_attribution_counts(0, 0);
+            expect_true!(vmo.get_attributed_memory() == expected_attribution_counts);
+            expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), 0));
+        }
+    }
+
+    /// Tests memory attribution under various operations on contiguous VMOs.
+    #[test]
+    fn vmo_attribution_ops_contiguous_test() {
+        let _scanner_disable = AutoVmScannerDisable::new();
+
+        for is_ppb_enabled in [false, true] {
+            dprintf!(INFO, "is_ppb_enabled: {}\n", u32::from(is_ppb_enabled));
+
+            let _loaning_enabled = ScopedLoaningEnabled::new(is_ppb_enabled);
+
+            let vmo = unwrap_ok!(VmObjectPaged::create_contiguous(
+                pmm::ALLOC_FLAG_ANY,
+                4 * PAGE_SIZE,
+                /*alignment_log2=*/ 0,
+            ));
+
+            let mut expected_attribution_counts = make_private_attribution_counts(4 * PAGE_SIZE, 0);
+            expect_true!(vmo.get_attributed_memory() == expected_attribution_counts);
+            expect_true!(verify_continuous_attribution_bytes(
+                vmo.vmo(),
+                expected_attribution_counts.total_bytes() as u64
+            ));
+
+            let status = vmo.commit_range(0, 4 * PAGE_SIZE);
+            assert_ok!(status);
+            expect_true!(vmo.get_attributed_memory() == expected_attribution_counts);
+            expect_true!(verify_continuous_attribution_bytes(
+                vmo.vmo(),
+                expected_attribution_counts.total_bytes() as u64
+            ));
+
+            // Committing the same range again will be a no-op.
+            let status = vmo.commit_range(0, 4 * PAGE_SIZE);
+            assert_ok!(status);
+            expect_true!(vmo.get_attributed_memory() == expected_attribution_counts);
+            expect_true!(verify_continuous_attribution_bytes(
+                vmo.vmo(),
+                expected_attribution_counts.total_bytes() as u64
+            ));
+
+            let status = vmo.decommit_range(0, 4 * PAGE_SIZE);
+            if !is_ppb_enabled {
+                assert_eq!(Status::result_into_raw(status), Status::NOT_SUPPORTED.into_raw());
+                // No change because decommit_range() failed (as expected).
+                debug_assert_eq!(
+                    expected_attribution_counts.uncompressed_bytes,
+                    4 * PAGE_SIZE_USIZE
+                );
+            } else {
+                assert_ok!(status);
+                expected_attribution_counts = make_private_attribution_counts(0, 0);
+            }
+            expect_true!(vmo.get_attributed_memory() == expected_attribution_counts);
+            expect_true!(verify_continuous_attribution_bytes(
+                vmo.vmo(),
+                expected_attribution_counts.total_bytes() as u64
+            ));
+
+            let status = vmo.commit_range(0, 4 * PAGE_SIZE);
+            assert_ok!(status);
+            if !is_ppb_enabled {
+                // expected_attribution_counts don't change because the pages are already present.
+                debug_assert_eq!(
+                    expected_attribution_counts.uncompressed_bytes,
+                    4 * PAGE_SIZE_USIZE
+                );
+            } else {
+                expected_attribution_counts = make_private_attribution_counts(4 * PAGE_SIZE, 0);
+            }
+            expect_true!(vmo.get_attributed_memory() == expected_attribution_counts);
+            expect_true!(verify_continuous_attribution_bytes(
+                vmo.vmo(),
+                expected_attribution_counts.total_bytes() as u64
+            ));
+
+            let status = vmo.decommit_range(0, 4 * PAGE_SIZE);
+            if !is_ppb_enabled {
+                assert_eq!(Status::result_into_raw(status), Status::NOT_SUPPORTED.into_raw());
+                // and expected_attribution_counts don't change because we're zeroing not
+                // decommitting.
+                debug_assert_eq!(
+                    expected_attribution_counts.uncompressed_bytes,
+                    4 * PAGE_SIZE_USIZE
+                );
+            } else {
+                assert_ok!(status);
+                expected_attribution_counts = make_private_attribution_counts(0, 0);
+            }
+            expect_true!(vmo.get_attributed_memory() == expected_attribution_counts);
+            expect_true!(verify_continuous_attribution_bytes(
+                vmo.vmo(),
+                expected_attribution_counts.total_bytes() as u64
+            ));
+
+            let mut buf = Vector::<MaybeUninit<u8>>::new();
+            assert_true!(buf.resize_with(2 * PAGE_SIZE_USIZE, MaybeUninit::uninit).is_ok());
+
+            // Read the first two pages. Reading will still cause pages to get committed.
+            let data = unwrap_ok!(vmo.read(0, &mut buf[..2 * PAGE_SIZE_USIZE]));
+            if !is_ppb_enabled {
+                // and expected_attribution_counts don't change because the pages are already
+                // present.
+                debug_assert_eq!(
+                    expected_attribution_counts.uncompressed_bytes,
+                    4 * PAGE_SIZE_USIZE
+                );
+            } else {
+                expected_attribution_counts = make_private_attribution_counts(2 * PAGE_SIZE, 0);
+            }
+            expect_true!(vmo.get_attributed_memory() == expected_attribution_counts);
+            expect_true!(verify_continuous_attribution_bytes(
+                vmo.vmo(),
+                expected_attribution_counts.total_bytes() as u64
+            ));
+
+            // Write the last two pages, committing them.
+            let status = vmo.write(2 * PAGE_SIZE, &data[..2 * PAGE_SIZE_USIZE]);
+            assert_ok!(status);
+            if !is_ppb_enabled {
+                // and expected_attribution_counts don't change because the pages are already present.
+                debug_assert_eq!(
+                    expected_attribution_counts.uncompressed_bytes,
+                    4 * PAGE_SIZE_USIZE
+                );
+            } else {
+                expected_attribution_counts = make_private_attribution_counts(4 * PAGE_SIZE, 0);
+            }
+            expect_true!(vmo.get_attributed_memory() == expected_attribution_counts);
+            expect_true!(verify_continuous_attribution_bytes(
+                vmo.vmo(),
+                expected_attribution_counts.total_bytes() as u64
+            ));
+
+            // Zero'ing the range will decommit pages. In the case of contiguous VMOs, we don't
+            // decommit pages (so far).
+            let status = vmo.zero_range(0, 2 * PAGE_SIZE);
+            assert_ok!(status);
+            // Zeroing doesn't decommit pages of contiguous VMOs (nor does it commit pages).
+            expect_true!(vmo.get_attributed_memory() == expected_attribution_counts);
+            expect_true!(verify_continuous_attribution_bytes(
+                vmo.vmo(),
+                expected_attribution_counts.total_bytes() as u64
+            ));
+
+            let status = vmo.decommit_range(0, 2 * PAGE_SIZE);
+            if !is_ppb_enabled {
+                assert_eq!(Status::result_into_raw(status), Status::NOT_SUPPORTED.into_raw());
+                debug_assert_eq!(
+                    expected_attribution_counts.uncompressed_bytes,
+                    4 * PAGE_SIZE_USIZE
+                );
+            } else {
+                assert_ok!(status);
+                // We were able to decommit two pages.
+                expected_attribution_counts = make_private_attribution_counts(2 * PAGE_SIZE, 0);
+            }
+            expect_true!(vmo.get_attributed_memory() == expected_attribution_counts);
+            expect_true!(verify_continuous_attribution_bytes(
+                vmo.vmo(),
+                expected_attribution_counts.total_bytes() as u64
+            ));
+
+            // Zero'ing a decommitted range (if is_ppb_enabled is true) should not commit any new
+            // pages. Empty slots in a decommitted contiguous VMO are zero by default, as the
+            // physical page provider will zero these pages on supply.
+            let status = vmo.zero_range(0, 2 * PAGE_SIZE);
+            assert_ok!(status);
+            // The attribution counts should remain unchanged.
+            expect_true!(vmo.get_attributed_memory() == expected_attribution_counts);
+            expect_true!(verify_continuous_attribution_bytes(
+                vmo.vmo(),
+                expected_attribution_counts.total_bytes() as u64
+            ));
+        }
+    }
+
+    /// Tests memory attribution for pager-backed VMO operations.
+    #[test]
+    fn vmo_attribution_pager_test() {
+        // Tests that memory attribution behaves as expected for operations specific to pager-backed
+        // vmo's - supplying pages, creating COW clones.
+        let _scanner_disable = AutoVmScannerDisable::new();
+
+        const NUM_PAGES: usize = 2;
+        let alloc_size = (NUM_PAGES as u64) * PAGE_SIZE;
+        let vmo = unwrap_ok!(make_uncommitted_pager_vmo(
+            NUM_PAGES, /*trap_dirty=*/ false, /*resizable=*/ false
+        ));
+        // Fake user id to keep the cloning code happy.
+        vmo.vmo().set_user_id(0xff);
+
+        expect_true!(vmo.get_attributed_memory() == AttributionCounts::zero());
+        expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), 0));
+
+        // Create an aux VMO to transfer pages into the pager-backed vmo.
+        let aux_vmo = unwrap_ok!(VmObjectPaged::create(
+            pmm::ALLOC_FLAG_ANY,
+            VmObjectPaged::RESIZABLE,
+            alloc_size
+        ));
+
+        expect_true!(aux_vmo.get_attributed_memory() == AttributionCounts::zero());
+        expect_true!(verify_continuous_attribution_bytes(aux_vmo.vmo(), 0));
+
+        let status = aux_vmo.commit_range(0, alloc_size);
+        assert_ok!(status);
+        expect_true!(
+            aux_vmo.get_attributed_memory() == make_private_attribution_counts(2 * PAGE_SIZE, 0)
+        );
+        expect_true!(verify_continuous_attribution_bytes(aux_vmo.vmo(), 2 * PAGE_SIZE));
+
+        stack_pin_init!(let page_list = VmPageSpliceList::new());
+        let status = aux_vmo.take_pages(0, PAGE_SIZE, page_list.as_mut());
+        assert_ok!(status);
+        expect_true!(
+            aux_vmo.get_attributed_memory() == make_private_attribution_counts(PAGE_SIZE, 0)
+        );
+        expect_true!(verify_continuous_attribution_bytes(aux_vmo.vmo(), PAGE_SIZE));
+        expect_true!(vmo.get_attributed_memory() == AttributionCounts::zero());
+        expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), 0));
+
+        let status = vmo.supply_pages(0, PAGE_SIZE, page_list.as_mut(), SupplyOptions::PagerSupply);
+        assert_ok!(status);
+        expect_true!(vmo.get_attributed_memory() == make_private_attribution_counts(PAGE_SIZE, 0));
+        expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), PAGE_SIZE));
+        expect_true!(
+            aux_vmo.get_attributed_memory() == make_private_attribution_counts(PAGE_SIZE, 0)
+        );
+        expect_true!(verify_continuous_attribution_bytes(aux_vmo.vmo(), PAGE_SIZE));
+
+        drop(aux_vmo);
+
+        // Create a COW clone that sees the first page.
+        let clone = unwrap_ok!(vmo.create_clone(
+            Resizability::NonResizable,
+            SnapshotType::OnWrite,
+            0,
+            PAGE_SIZE,
+            true
+        ));
+        clone.set_user_id(0xfc);
+
+        expect_true!(vmo.get_attributed_memory() == make_private_attribution_counts(PAGE_SIZE, 0));
+        expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), PAGE_SIZE));
+        expect_true!(clone.get_attributed_memory() == AttributionCounts::zero());
+        expect_true!(verify_continuous_attribution_bytes(&clone, 0));
+
+        let status = clone.commit_range(0, PAGE_SIZE);
+        assert_ok!(status);
+        expect_true!(vmo.get_attributed_memory() == make_private_attribution_counts(PAGE_SIZE, 0));
+        expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), PAGE_SIZE));
+        expect_true!(
+            clone.get_attributed_memory() == make_private_attribution_counts(PAGE_SIZE, 0)
+        );
+        expect_true!(verify_continuous_attribution_bytes(&clone, PAGE_SIZE));
+
+        drop(clone);
+        expect_true!(vmo.get_attributed_memory() == make_private_attribution_counts(PAGE_SIZE, 0));
+        expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), PAGE_SIZE));
+    }
+
+    /// Tests that memory attribution behaves as expected when zero pages are deduped.
+    #[test]
+    fn vmo_attribution_dedup_test() {
+        // Tests that memory attribution behaves as expected when zero pages are deduped, changing
+        // the no. of committed pages in the vmo.
+        let _scanner_disable = AutoVmScannerDisable::new();
+
+        let vmo = unwrap_ok!(VmObjectPaged::create(pmm::ALLOC_FLAG_ANY, 0, 2 * PAGE_SIZE));
+
+        expect_true!(vmo.get_attributed_memory() == AttributionCounts::zero());
+        expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), 0));
+
+        assert_ok!(vmo.commit_range(0, 2 * PAGE_SIZE));
+        expect_true!(
+            vmo.get_attributed_memory() == make_private_attribution_counts(2 * PAGE_SIZE, 0)
+        );
+        expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), 2 * PAGE_SIZE));
+
+        let (page, _pa) = unwrap_ok!(vmo.get_page_blocking(0, 0));
+
+        // Dedupe the first page.
+        let cow = vmo.debug_get_cow_pages().unwrap();
+        // SAFETY: No `VmCowPages` lock, `paged_vmo_lock`, spinlock, current-thread lock, or
+        // `ChainLockTransaction` is held in this test thread.
+        assert_true!(unsafe { cow.dedup_zero_page(page, 0) });
+        expect_true!(vmo.get_attributed_memory() == make_private_attribution_counts(PAGE_SIZE, 0));
+        expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), PAGE_SIZE));
+
+        // Dedupe the second page.
+        let (page, _pa) = unwrap_ok!(vmo.get_page_blocking(PAGE_SIZE, 0));
+        // SAFETY: No `VmCowPages` lock, `paged_vmo_lock`, spinlock, current-thread lock, or
+        // `ChainLockTransaction` is held in this test thread.
+        assert_true!(unsafe { cow.dedup_zero_page(page, PAGE_SIZE) });
+        expect_true!(vmo.get_attributed_memory() == AttributionCounts::zero());
+        expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), 0));
+
+        // Commit the range again.
+        assert_ok!(vmo.commit_range(0, 2 * PAGE_SIZE));
+        expect_true!(
+            vmo.get_attributed_memory() == make_private_attribution_counts(2 * PAGE_SIZE, 0)
+        );
+        expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), 2 * PAGE_SIZE));
+    }
+
+    /// Tests parent merging and user ID updates when VMO hierarchies collapse.
+    #[test]
+    fn vmo_parent_merge_test() {
+        // Test that a VmObjectPaged that is only referenced by its children gets removed by effectively
+        // merging into its parent and re-homing all the children. This should also drop any VmCowPages
+        // being held open.
+        let vmo = unwrap_ok!(VmObjectPaged::create(ALLOC_FLAG_ANY, 0, PAGE_SIZE));
+        // Set a user ID for testing.
+        vmo.vmo().set_user_id(42);
+
+        let child = unwrap_ok!(vmo.create_clone(
+            Resizability::NonResizable,
+            SnapshotType::Full,
+            0,
+            PAGE_SIZE,
+            false
+        ));
+        child.set_user_id(43);
+
+        expect_eq!(vmo.parent_user_id(), 0);
+        expect_eq!(vmo.vmo().user_id(), 42);
+        expect_eq!(child.user_id(), 43);
+        expect_eq!(child.parent_user_id(), 42);
+
+        // Dropping the parent should re-home the child to an empty parent.
+        drop(vmo);
+        expect_eq!(child.user_id(), 43);
+        expect_eq!(child.parent_user_id(), 0);
+
+        drop(child);
+
+        // Recreate a more interesting 3 level hierarchy with vmo->child->(child2,child3)
+
+        let vmo = unwrap_ok!(VmObjectPaged::create(ALLOC_FLAG_ANY, 0, PAGE_SIZE));
+        vmo.vmo().set_user_id(42);
+        let child = unwrap_ok!(vmo.create_clone(
+            Resizability::NonResizable,
+            SnapshotType::Full,
+            0,
+            PAGE_SIZE,
+            false
+        ));
+        child.set_user_id(43);
+        let child2 = unwrap_ok!(child.create_clone(
+            Resizability::NonResizable,
+            SnapshotType::Full,
+            0,
+            PAGE_SIZE,
+            false
+        ));
+        child2.set_user_id(44);
+        let child3 = unwrap_ok!(child.create_clone(
+            Resizability::NonResizable,
+            SnapshotType::Full,
+            0,
+            PAGE_SIZE,
+            false
+        ));
+        child3.set_user_id(45);
+
+        expect_eq!(vmo.parent_user_id(), 0);
+        expect_eq!(child.parent_user_id(), 42);
+        expect_eq!(child2.parent_user_id(), 43);
+        expect_eq!(child3.parent_user_id(), 43);
+
+        // Drop the intermediate child, child2+3 should get re-homed to vmo
+        drop(child);
+        expect_eq!(child2.parent_user_id(), 42);
+        expect_eq!(child3.parent_user_id(), 42);
+    }
+
+    /// Test that the discardable VMO's lock count is updated as expected via lock and unlock ops.
+    #[test]
+    fn vmo_lock_count_test() {
+        // Create a vmo to lock and unlock from multiple threads.
+        const K_SIZE: u64 = 3 * PAGE_SIZE;
+        let vmo = unwrap_ok!(VmObjectPaged::create(
+            pmm::ALLOC_FLAG_ANY,
+            VmObjectPaged::DISCARDABLE,
+            K_SIZE,
+        ));
+
+        const K_NUM_THREADS: usize = 5;
+        let mut threads: [Option<ThreadPtr>; K_NUM_THREADS] = [None; K_NUM_THREADS];
+        struct ThreadState {
+            vmo: *const VmObjectPaged,
+            did_unlock: bool,
+        }
+        let mut state =
+            [const { ThreadState { vmo: core::ptr::null(), did_unlock: false } }; K_NUM_THREADS];
+
+        extern "C" fn worker(arg: *mut c_void) -> i32 {
+            let state: *mut ThreadState = arg.cast();
+            // SAFETY: `state` is a valid pointer to a `ThreadState` that lives for the duration
+            // of the thread.
+            let state = unsafe { state.as_mut_unchecked() };
+            // SAFETY: `state.vmo` points to a live `VmObjectPaged` that outlives this thread.
+            let vmo = unsafe { state.vmo.as_ref_unchecked() };
+            let mut rand = TestRand::new(state.vmo.addr() as u32);
+
+            // Randomly decide between try-lock and lock.
+            if rand.random() {
+                if let Err(status) = vmo.try_lock_range(0, K_SIZE) {
+                    return status.into_raw();
+                }
+            } else {
+                if let Err(status) = vmo.lock_range(0, K_SIZE) {
+                    return status.into_raw();
+                }
+            }
+
+            // Randomly decide whether to unlock, or leave the vmo locked.
+            if rand.random() {
+                if let Err(status) = vmo.unlock_range(0, K_SIZE) {
+                    return status.into_raw();
+                }
+                state.did_unlock = true;
+            }
+
+            0
+        }
+
+        for i in 0..K_NUM_THREADS {
+            state[i].vmo = &*vmo;
+            state[i].did_unlock = false;
+
+            let state_ptr: *mut ThreadState = &mut state[i];
+            let arg: *mut c_void = state_ptr.cast();
+            // SAFETY: `worker` is a valid entry point and `arg` points to a live `ThreadState`.
+            threads[i] =
+                Some(unwrap_ok!(unsafe { thread::create(c"worker".as_ptr(), worker, arg) }));
+        }
+
+        for t in &threads {
+            // SAFETY: `t` is a valid thread created above and has not been joined or destroyed.
+            unsafe { t.unwrap().resume() };
+        }
+
+        for t in &threads {
+            // SAFETY: `t` is a valid thread that has not yet been joined.
+            let ret = unwrap_ok!(unsafe { t.unwrap().join(InstantMono::INFINITE) });
+            expect_eq!(0, ret);
+        }
+
+        let mut expected_lock_count = K_NUM_THREADS as u64;
+        for s in &state {
+            if s.did_unlock {
+                expected_lock_count -= 1;
+            }
+        }
+
+        expect_eq!(
+            expected_lock_count,
+            vmo.debug_get_cow_pages()
+                .expect("vmo has cow pages")
+                .debug_get_discardable_tracker()
+                .expect("cow has discardable tracker")
+                .debug_get_lock_count()
+        );
+    }
+
+    /// Tests the state transitions for a discardable VMO.
+    #[test]
+    fn vmo_discardable_states_test() {
+        // Tests the state transitions for a discardable VMO. Verifies that a discardable VMO is
+        // discarded only when unlocked, and can be locked / unlocked again after the discard.
+        let _scanner_disable = AutoVmScannerDisable::new();
+
+        let k_size = 3 * PAGE_SIZE;
+        let vmo = unwrap_ok!(VmObjectPaged::create(
+            pmm::ALLOC_FLAG_ANY,
+            VmObjectPaged::DISCARDABLE,
+            k_size
+        ));
+
+        let cow = vmo.debug_get_cow_pages().expect("vmo has cow pages");
+        let tracker = cow.debug_get_discardable_tracker().expect("cow has discardable tracker");
+
+        // A newly created discardable vmo is not on any list yet.
+        expect_false!(tracker.debug_is_unreclaimable());
+        expect_false!(tracker.debug_is_reclaimable());
+        expect_false!(tracker.debug_is_discarded());
+
+        // Lock and commit all pages.
+        expect_ok!(vmo.try_lock_range(0, k_size));
+        expect_ok!(vmo.commit_range(0, k_size));
+        expect_true!(tracker.debug_is_unreclaimable());
+        expect_false!(tracker.debug_is_reclaimable());
+        expect_false!(tracker.debug_is_discarded());
+
+        // Cannot discard when locked.
+        let (page, _) = unwrap_ok!(vmo.get_page_blocking(0, 0));
+        // SAFETY: `page` is attached to `vmo`.
+        expect_false!(unsafe { pmm::page_queues().debug_page_is_reclaim(page) }.is_some());
+        // SAFETY: `compressor` is `None`, and no `VmCowPages` lock, spinlock, current-thread lock,
+        // or `ChainLockTransaction` is held in this test thread.
+        let reclaimed = unsafe { cow.reclaim_page(page, 0, EvictionAction::FollowHint, None) };
+        expect_true!(reclaimed.is_err());
+
+        // Unlock.
+        expect_ok!(vmo.unlock_range(0, k_size));
+        expect_true!(tracker.debug_is_reclaimable());
+        expect_false!(tracker.debug_is_unreclaimable());
+        expect_false!(tracker.debug_is_discarded());
+        if pmm::page_queues().reclaim_is_only_pager_backed() {
+            // SAFETY: `page` is attached to `vmo`.
+            expect_true!(unsafe { pmm::page_queues().debug_page_is_anonymous(page) });
+        } else {
+            // SAFETY: `page` is attached to `vmo`.
+            expect_true!(unsafe { pmm::page_queues().debug_page_is_reclaim(page) }.is_some());
+        }
+
+        // Should be able to discard now.
+        // SAFETY: `compressor` is `None`, and no `VmCowPages` lock, spinlock, current-thread lock,
+        // or `ChainLockTransaction` is held in this test thread.
+        let reclaimed = unsafe { cow.reclaim_page(page, 0, EvictionAction::FollowHint, None) };
+        assert_true!(reclaimed.is_ok());
+        expect_eq!(k_size / PAGE_SIZE, reclaimed.as_ref().unwrap().num_pages);
+        expect_true!(tracker.debug_is_discarded());
+        expect_false!(tracker.debug_is_unreclaimable());
+        expect_false!(tracker.debug_is_reclaimable());
+
+        // Try lock should fail after discard.
+        expect_eq!(
+            Status::result_into_raw(vmo.try_lock_range(0, k_size)),
+            Status::UNAVAILABLE.into_raw()
+        );
+
+        // Lock should succeed.
+        let lock_state = unwrap_ok!(vmo.lock_range(0, k_size));
+        expect_true!(tracker.debug_is_unreclaimable());
+        expect_false!(tracker.debug_is_reclaimable());
+        expect_false!(tracker.debug_is_discarded());
+
+        // Verify the lock state returned.
+        expect_eq!(0, lock_state.offset);
+        expect_eq!(k_size, lock_state.size);
+        expect_eq!(0, lock_state.discarded_offset);
+        expect_eq!(k_size, lock_state.discarded_size);
+
+        expect_ok!(vmo.commit_range(0, k_size));
+        let (page, _) = unwrap_ok!(vmo.get_page_blocking(0, 0));
+        // SAFETY: `page` is attached to `vmo`.
+        expect_false!(unsafe { pmm::page_queues().debug_page_is_reclaim(page) }.is_some());
+
+        // Try lock should succeed now.
+        expect_ok!(vmo.try_lock_range(0, k_size));
+        expect_true!(tracker.debug_is_unreclaimable());
+        // SAFETY: `page` is attached to `vmo`.
+        expect_false!(unsafe { pmm::page_queues().debug_page_is_reclaim(page) }.is_some());
+
+        // Lock count 2->1. So no change in reclaimable state.
+        expect_ok!(vmo.unlock_range(0, k_size));
+        expect_true!(tracker.debug_is_unreclaimable());
+        // SAFETY: `page` is attached to `vmo`.
+        expect_false!(unsafe { pmm::page_queues().debug_page_is_reclaim(page) }.is_some());
+
+        // Unlock.
+        expect_ok!(vmo.unlock_range(0, k_size));
+        expect_true!(tracker.debug_is_reclaimable());
+        expect_false!(tracker.debug_is_unreclaimable());
+        expect_false!(tracker.debug_is_discarded());
+        let (page, _) = unwrap_ok!(vmo.get_page_blocking(0, 0));
+        if pmm::page_queues().reclaim_is_only_pager_backed() {
+            // SAFETY: `page` is attached to `vmo`.
+            expect_true!(unsafe { pmm::page_queues().debug_page_is_anonymous(page) });
+        } else {
+            // SAFETY: `page` is attached to `vmo`.
+            expect_true!(unsafe { pmm::page_queues().debug_page_is_reclaim(page) }.is_some());
+        }
+
+        // Lock again and verify the lock state returned without a discard.
+        let lock_state = unwrap_ok!(vmo.lock_range(0, k_size));
+        expect_true!(tracker.debug_is_unreclaimable());
+        expect_false!(tracker.debug_is_reclaimable());
+        expect_false!(tracker.debug_is_discarded());
+        let (page, _) = unwrap_ok!(vmo.get_page_blocking(0, 0));
+        // SAFETY: `page` is attached to `vmo`.
+        expect_false!(unsafe { pmm::page_queues().debug_page_is_reclaim(page) }.is_some());
+
+        expect_eq!(0, lock_state.offset);
+        expect_eq!(k_size, lock_state.size);
+        expect_eq!(0, lock_state.discarded_offset);
+        expect_eq!(0, lock_state.discarded_size);
+
+        // Unlock and discard again.
+        expect_ok!(vmo.unlock_range(0, k_size));
+        expect_true!(tracker.debug_is_reclaimable());
+        expect_false!(tracker.debug_is_unreclaimable());
+        expect_false!(tracker.debug_is_discarded());
+        let (page, _) = unwrap_ok!(vmo.get_page_blocking(0, 0));
+        if pmm::page_queues().reclaim_is_only_pager_backed() {
+            // SAFETY: `page` is attached to `vmo`.
+            expect_true!(unsafe { pmm::page_queues().debug_page_is_anonymous(page) });
+        } else {
+            // SAFETY: `page` is attached to `vmo`.
+            expect_true!(unsafe { pmm::page_queues().debug_page_is_reclaim(page) }.is_some());
+        }
+
+        let (page, _) = unwrap_ok!(vmo.get_page_blocking(0, 0));
+        // SAFETY: `compressor` is `None`, and no `VmCowPages` lock, spinlock, current-thread lock,
+        // or `ChainLockTransaction` is held in this test thread.
+        let reclaimed = unsafe { cow.reclaim_page(page, 0, EvictionAction::FollowHint, None) };
+        assert_true!(reclaimed.is_ok());
+        expect_eq!(k_size / PAGE_SIZE, reclaimed.as_ref().unwrap().num_pages);
+        expect_true!(tracker.debug_is_discarded());
+        expect_false!(tracker.debug_is_unreclaimable());
+        expect_false!(tracker.debug_is_reclaimable());
+    }
+
+    /// Tests discardable page counts.
+    #[test]
+    fn vmo_discardable_counts_test() {
+        let _scanner_disable = AutoVmScannerDisable::new();
+
+        const NUM_VMOS: usize = 10;
+        let mut vmos: [Option<RefPtr<VmObjectPaged>>; NUM_VMOS] = Default::default();
+
+        // Create some discardable vmos.
+        for (i, vmo) in vmos.iter_mut().enumerate() {
+            *vmo = Some(unwrap_ok!(VmObjectPaged::create(
+                pmm::ALLOC_FLAG_ANY,
+                VmObjectPaged::DISCARDABLE,
+                (i as u64 + 1) * PAGE_SIZE,
+            )));
+        }
+
+        let mut rand = TestRand::new(ptr::from_ref(vmos[0].as_ref().unwrap()).addr() as u32);
+        let mut expected = DiscardablePageCounts { locked: 0, unlocked: 0 };
+
+        // Lock all vmos. Unlock a few. And discard a few unlocked ones.
+        // Compute the expected page counts as a result of these operations.
+        for (i, vmo) in vmos.iter().enumerate() {
+            let vmo = vmo.as_ref().unwrap();
+            expect_ok!(vmo.try_lock_range(0, (i as u64 + 1) * PAGE_SIZE));
+            expect_ok!(vmo.commit_range(0, (i as u64 + 1) * PAGE_SIZE));
+
+            if rand.random() {
+                expect_ok!(vmo.unlock_range(0, (i as u64 + 1) * PAGE_SIZE));
+
+                if rand.random() {
+                    // Discarded pages won't show up under locked or unlocked counts.
+                    let (page, _) = unwrap_ok!(vmo.get_page_blocking(0, 0));
+                    let cow = vmo.debug_get_cow_pages().expect("vmo has cow pages");
+                    // SAFETY: `compressor` is `None`, and no `VmCowPages` lock, spinlock,
+                    // current-thread lock, or `ChainLockTransaction` is held in this test thread.
+                    let reclaimed =
+                        unsafe { cow.reclaim_page(page, 0, EvictionAction::FollowHint, None) };
+                    assert_true!(reclaimed.is_ok());
+                    expect_eq!((i + 1) as u64, reclaimed.unwrap().num_pages);
+                } else {
+                    // Unlocked but not discarded.
+                    expected.unlocked += (i + 1) as u64;
+                }
+            } else {
+                // Locked.
+                expected.locked += (i + 1) as u64;
+            }
+        }
+
+        let counts = DiscardableVmoTracker::debug_discardable_page_counts();
+        // There might be other discardable vmos in the rest of the system, so the actual page
+        // counts might be higher than the expected counts.
+        expect_le!(expected.locked, counts.locked);
+        expect_le!(expected.unlocked, counts.unlocked);
+    }
+
+    /// Tests dirty pages with eviction hints.
+    #[test]
+    fn vmo_dirty_pages_with_hints_test() {
+        let _scanner_disable = AutoVmScannerDisable::new();
+
+        // Create a pager-backed VMO with a single page.
+        let (vmo, [page]) = unwrap_ok!(make_committed_pager_vmo(
+            /*trap_dirty=*/ true, /*resizable=*/ false
+        ));
+
+        // Newly created page should be in the first pager backed page queue.
+        // SAFETY: `page` is attached to `vmo`.
+        let queue = unsafe { pmm::page_queues().debug_page_is_reclaim(page) };
+        expect_true!(queue.is_some());
+        expect_eq!(0, queue.unwrap());
+
+        // Now simulate a write to the page. This should move the page to the dirty queue.
+        assert_ok!(vmo.dirty_pages(0, PAGE_SIZE));
+        // SAFETY: `page` is attached to `vmo`.
+        expect_false!(unsafe { pmm::page_queues().debug_page_is_reclaim(page) }.is_some());
+        // SAFETY: `page` is attached to `vmo`.
+        expect_true!(unsafe { pmm::page_queues().debug_page_is_pager_backed_dirty(page) });
+
+        // Hint DontNeed on the page. It should remain in the dirty queue.
+        assert_ok!(vmo.hint_range(0, PAGE_SIZE, EvictionHint::DontNeed));
+        // SAFETY: `page` is attached to `vmo`.
+        expect_false!(unsafe { pmm::page_queues().debug_page_is_reclaim_isolate(page) });
+        // SAFETY: `page` is attached to `vmo`.
+        expect_false!(unsafe { pmm::page_queues().debug_page_is_reclaim(page) }.is_some());
+        // SAFETY: `page` is attached to `vmo`.
+        expect_true!(unsafe { pmm::page_queues().debug_page_is_pager_backed_dirty(page) });
+
+        // Should not be able to evict a dirty page.
+        // SAFETY: `page` is an `OBJECT`-state page attached to `vmo`, and no `VmCowPages`
+        // lock, spinlock, current-thread lock, or `ChainLockTransaction` is held in this
+        // test thread.
+        assert_eq!(unsafe { reclaim(&vmo, page, 0, EvictionAction::FollowHint) }, 0);
+        expect_true!(
+            make_private_attribution_counts(PAGE_SIZE, 0)
+                == vmo.get_attributed_memory_in_range(0, PAGE_SIZE)
+        );
+
+        // Hint AlwaysNeed on the page. It should remain in the dirty queue.
+        assert_ok!(vmo.hint_range(0, PAGE_SIZE, EvictionHint::AlwaysNeed));
+        // SAFETY: `page` is attached to `vmo`.
+        expect_false!(unsafe { pmm::page_queues().debug_page_is_reclaim(page) }.is_some());
+        // SAFETY: `page` is attached to `vmo`.
+        expect_false!(unsafe { pmm::page_queues().debug_page_is_reclaim_isolate(page) });
+        // SAFETY: `page` is attached to `vmo`.
+        expect_true!(unsafe { pmm::page_queues().debug_page_is_pager_backed_dirty(page) });
+
+        // Clean the page.
+        assert_ok!(vmo.writeback_begin(0, PAGE_SIZE, false));
+        assert_ok!(vmo.writeback_end(0, PAGE_SIZE));
+        // SAFETY: `page` is attached to `vmo`.
+        expect_false!(unsafe { pmm::page_queues().debug_page_is_pager_backed_dirty(page) });
+        // SAFETY: `page` is attached to `vmo`.
+        let queue = unsafe { pmm::page_queues().debug_page_is_reclaim(page) };
+        expect_true!(queue.is_some());
+        expect_eq!(0, queue.unwrap());
+
+        // Eviction should fail still because we hinted AlwaysNeed previously.
+        // SAFETY: `page` is an `OBJECT`-state page attached to `vmo`, and no `VmCowPages`
+        // lock, spinlock, current-thread lock, or `ChainLockTransaction` is held in this
+        // test thread.
+        assert_eq!(unsafe { reclaim(&vmo, page, 0, EvictionAction::FollowHint) }, 0);
+        expect_true!(
+            make_private_attribution_counts(PAGE_SIZE, 0)
+                == vmo.get_attributed_memory_in_range(0, PAGE_SIZE)
+        );
+        // SAFETY: `page` is attached to `vmo`.
+        expect_false!(unsafe { pmm::page_queues().debug_page_is_pager_backed_dirty(page) });
+        // SAFETY: `page` is attached to `vmo`.
+        let queue = unsafe { pmm::page_queues().debug_page_is_reclaim(page) };
+        expect_true!(queue.is_some());
+        expect_eq!(0, queue.unwrap());
+
+        // Eviction should succeed if we ignore the hint.
+        // SAFETY: `page` is an `OBJECT`-state page attached to `vmo`, and no `VmCowPages`
+        // lock, spinlock, current-thread lock, or `ChainLockTransaction` is held in this
+        // test thread.
+        assert_eq!(unsafe { reclaim(&vmo, page, 0, EvictionAction::IgnoreHint) }, 1);
+        expect_true!(AttributionCounts::zero() == vmo.get_attributed_memory_in_range(0, PAGE_SIZE));
+
+        // Reset the vmo and retry some of the same actions as before, this time dirtying
+        // the page *after* hinting.
+        drop(vmo);
+
+        let (vmo, [page]) = unwrap_ok!(make_committed_pager_vmo(
+            /*trap_dirty=*/ true, /*resizable=*/ false
+        ));
+
+        // Newly created page should be in the first pager backed page queue.
+        // SAFETY: `page` is attached to `vmo`.
+        let queue = unsafe { pmm::page_queues().debug_page_is_reclaim(page) };
+        expect_true!(queue.is_some());
+        expect_eq!(0, queue.unwrap());
+
+        // Hint DontNeed on the page. This should move the page to the Isolate queue.
+        assert_ok!(vmo.hint_range(0, PAGE_SIZE, EvictionHint::DontNeed));
+        // SAFETY: `page` is attached to `vmo`.
+        expect_false!(unsafe { pmm::page_queues().debug_page_is_reclaim(page) }.is_some());
+        // SAFETY: `page` is attached to `vmo`.
+        expect_false!(unsafe { pmm::page_queues().debug_page_is_pager_backed_dirty(page) });
+        // SAFETY: `page` is attached to `vmo`.
+        expect_true!(unsafe { pmm::page_queues().debug_page_is_reclaim_isolate(page) });
+
+        // Write to the page now. This should move it to the dirty queue.
+        assert_ok!(vmo.dirty_pages(0, PAGE_SIZE));
+        // SAFETY: `page` is attached to `vmo`.
+        expect_false!(unsafe { pmm::page_queues().debug_page_is_reclaim(page) }.is_some());
+        // SAFETY: `page` is attached to `vmo`.
+        expect_false!(unsafe { pmm::page_queues().debug_page_is_reclaim_isolate(page) });
+        // SAFETY: `page` is attached to `vmo`.
+        expect_true!(unsafe { pmm::page_queues().debug_page_is_pager_backed_dirty(page) });
+
+        // Should not be able to evict a dirty page.
+        // SAFETY: `page` is an `OBJECT`-state page attached to `vmo`, and no `VmCowPages`
+        // lock, spinlock, current-thread lock, or `ChainLockTransaction` is held in this
+        // test thread.
+        assert_eq!(unsafe { reclaim(&vmo, page, 0, EvictionAction::FollowHint) }, 0);
+        expect_true!(
+            make_private_attribution_counts(PAGE_SIZE, 0)
+                == vmo.get_attributed_memory_in_range(0, PAGE_SIZE)
+        );
+    }
+
+    /// Tests that pinning pager-backed pages retains backlink information.
+    #[test]
+    fn vmo_pinning_backlink_test() {
+        // Disable the page scanner as this test would be flaky if our pages get
+        // evicted by someone else.
+        let _scanner_disable = AutoVmScannerDisable::new();
+
+        // Create a pager-backed VMO with two pages, so we can verify a non-zero offset value.
+        let (vmo, [page0, page1]) = unwrap_ok!(make_committed_pager_vmo(false, false));
+
+        // SAFETY: `page0` and `page1` are attached to `vmo`.
+        expect_true!(unsafe { pmm::page_queues().debug_page_is_reclaim(page0) }.is_some());
+        expect_true!(unsafe { pmm::page_queues().debug_page_is_reclaim(page1) }.is_some());
+
+        // Verify backlink information.
+        let cow = vmo.debug_get_cow_pages().expect("cow pages must exist");
+        let cow_ptr = cow.as_raw().cast::<core::ffi::c_void>();
+        // SAFETY: `page0` and `page1` are attached to `vmo`.
+        expect_eq!(unsafe { page0.get_object() }, cow_ptr);
+        expect_eq!(unsafe { page0.get_page_offset() }, 0);
+        expect_eq!(unsafe { page1.get_object() }, cow_ptr);
+        expect_eq!(unsafe { page1.get_page_offset() }, PAGE_SIZE);
+
+        // Pin the pages.
+        let status = vmo.commit_range_pinned(0, 2 * PAGE_SIZE, false);
+        expect_ok!(status);
+
+        // Pages might get swapped out on pinning if they were loaned. Look them up again.
+        let page0 = vmo.debug_get_page(0).expect("page 0 must exist");
+        let page1 = vmo.debug_get_page(PAGE_SIZE).expect("page 1 must exist");
+
+        // SAFETY: `page0` and `page1` are attached to `vmo`.
+        expect_true!(unsafe { pmm::page_queues().debug_page_is_wired(page0) });
+        expect_true!(unsafe { pmm::page_queues().debug_page_is_wired(page1) });
+        expect_false!(unsafe { pmm::page_queues().debug_page_is_reclaim(page0) }.is_some());
+        expect_false!(unsafe { pmm::page_queues().debug_page_is_reclaim(page1) }.is_some());
+
+        // Moving to the wired queue should retain backlink information.
+        // SAFETY: `page0` and `page1` are attached to `vmo`.
+        expect_eq!(unsafe { page0.get_object() }, cow_ptr);
+        expect_eq!(unsafe { page0.get_page_offset() }, 0);
+        expect_eq!(unsafe { page1.get_object() }, cow_ptr);
+        expect_eq!(unsafe { page1.get_page_offset() }, PAGE_SIZE);
+
+        // Unpin the pages.
+        vmo.unpin(0, 2 * PAGE_SIZE);
+
+        // Pages should be back in the pager queue.
+        // SAFETY: `page0` and `page1` are attached to `vmo`.
+        expect_false!(unsafe { pmm::page_queues().debug_page_is_wired(page0) });
+        expect_false!(unsafe { pmm::page_queues().debug_page_is_wired(page1) });
+        expect_true!(unsafe { pmm::page_queues().debug_page_is_reclaim(page0) }.is_some());
+        expect_true!(unsafe { pmm::page_queues().debug_page_is_reclaim(page1) }.is_some());
+
+        // Verify backlink information again.
+        // SAFETY: `page0` and `page1` are attached to `vmo`.
+        expect_eq!(unsafe { page0.get_object() }, cow_ptr);
+        expect_eq!(unsafe { page0.get_page_offset() }, 0);
+        expect_eq!(unsafe { page1.get_object() }, cow_ptr);
+        expect_eq!(unsafe { page1.get_page_offset() }, PAGE_SIZE);
+    }
+
+    /// Tests updating dirty state of pages while they are pinned.
+    #[test]
+    fn vmo_pinning_dirty_state_test() {
+        // Disable the page scanner as this test would be flaky if our pages get
+        // evicted by someone else.
+        let _scanner_disable = AutoVmScannerDisable::new();
+
+        // Create a pager-backed VMO with a single page.
+        let (vmo, [page]) = unwrap_ok!(make_committed_pager_vmo(true, false));
+
+        // Page should be in the pager queue.
+        // SAFETY: `page` is attached to `vmo`.
+        expect_true!(unsafe { pmm::page_queues().debug_page_is_reclaim(page) }.is_some());
+
+        // Pin the page.
+        let status = vmo.commit_range_pinned(0, PAGE_SIZE, false);
+        expect_ok!(status);
+
+        // Pages might get swapped out on pinning if they were loaned. Look up again.
+        let page = vmo.debug_get_page(0).expect("page 0 must exist");
+
+        // Page should be in the wired queue.
+        // SAFETY: `page` is attached to `vmo`.
+        expect_true!(unsafe { pmm::page_queues().debug_page_is_wired(page) });
+        // SAFETY: `page` is attached to `vmo`.
+        expect_false!(unsafe { pmm::page_queues().debug_page_is_reclaim(page) }.is_some());
+
+        // Dirty the page while pinned. So this tests a transition to Dirty with pin count > 0. This
+        // should retain the page in the wired queue.
+        let status = vmo.dirty_pages(0, PAGE_SIZE);
+        expect_ok!(status);
+        // SAFETY: `page` is attached to `vmo`.
+        expect_true!(unsafe { pmm::page_queues().debug_page_is_wired(page) });
+
+        // Unpin the page.
+        vmo.unpin(0, PAGE_SIZE);
+
+        // Page should be back in the pager dirty queue.
+        // SAFETY: `page` is attached to `vmo`.
+        expect_true!(unsafe { pmm::page_queues().debug_page_is_pager_backed_dirty(page) });
+
+        // Start writeback on the page so that its state changes to AwaitingClean. It should still
+        // be in the dirty queue.
+        let status = vmo.writeback_begin(0, PAGE_SIZE, false);
+        expect_ok!(status);
+        // SAFETY: `page` is attached to `vmo`.
+        expect_true!(unsafe { pmm::page_queues().debug_page_is_pager_backed_dirty(page) });
+
+        // Pin for read, so that the dirty state is not changed. But since it is pinned, it should
+        // move to the wired queue.
+        let status = vmo.commit_range_pinned(0, PAGE_SIZE, false);
+        expect_ok!(status);
+        // SAFETY: `page` is attached to `vmo`.
+        expect_true!(unsafe { pmm::page_queues().debug_page_is_wired(page) });
+
+        // Now end the writeback so that the page is cleaned. So this tests a transition to Clean
+        // with pin count > 0.
+        let status = vmo.writeback_end(0, PAGE_SIZE);
+        expect_ok!(status);
+
+        // Page should still be in the wired queue.
+        // SAFETY: `page` is attached to `vmo`.
+        expect_true!(unsafe { pmm::page_queues().debug_page_is_wired(page) });
+
+        // Unpin the page.
+        vmo.unpin(0, PAGE_SIZE);
+
+        // Pages should be back in the pager reclaim queue.
+        // SAFETY: `page` is attached to `vmo`.
+        expect_false!(unsafe { pmm::page_queues().debug_page_is_wired(page) });
+
+        // The only remaining transition is to AwaitingClean with pin count > 0. This cannot happen
+        // because we can only move to AwaitingClean from Dirty, but if a page is Dirty with pin
+        // count > 0, it will never leave the Dirty state.
+    }
+
+    /// Tests that writing to a VMO does not commit pages in its clone.
+    #[test]
+    fn vmo_write_does_not_commit_test() {
+        let _scanner_disable = AutoVmScannerDisable::new();
+
+        // Create a vmo and commit a page to it.
+        let vmo = unwrap_ok!(VmObjectPaged::create(ALLOC_FLAG_ANY, 0, PAGE_SIZE));
+
+        let val: u64 = 42;
+        expect_ok!(vmo.write(0, &val.to_le_bytes()));
+
+        // Create a CoW clone of the vmo.
+        let clone = unwrap_ok!(vmo.create_clone(
+            Resizability::NonResizable,
+            SnapshotType::Full,
+            0,
+            PAGE_SIZE,
+            false
+        ));
+
+        // Querying the page for read in the clone should return it.
+        unwrap_ok!(clone.get_page_blocking(0, 0));
+
+        // Querying for write, without any fault flags, should not work as the page is not committed in
+        // the clone.
+        expect_eq!(
+            Status::result_into_raw(clone.get_page_blocking(0, fault::flag::WRITE).map(|_| ())),
+            Status::NOT_FOUND.into_raw()
+        );
+
+        // Adding a fault flag should cause the lookup to succeed.
+        unwrap_ok!(clone.get_page_blocking(0, fault::flag::WRITE | fault::flag::SW_FAULT));
+    }
+
+    /// Tests dirty page tracking and queue transitions in pager-backed VMOs.
+    #[test]
+    fn vmo_dirty_pages_test() {
+        let _scanner_disable = AutoVmScannerDisable::new();
+
+        // Create a pager-backed VMO with a single page.
+        let (vmo, [page]) = unwrap_ok!(make_committed_pager_vmo(
+            /*trap_dirty=*/ true, /*resizable=*/ false
+        ));
+
+        // Newly created page should be in the first pager backed page queue.
+        // SAFETY: `page` is attached to `vmo`.
+        let queue = unsafe { pmm::page_queues().debug_page_is_reclaim(page) };
+        expect_true!(queue.is_some());
+        expect_eq!(0, queue.unwrap());
+
+        // Rotate the queues and check the page moves.
+        pmm::page_queues().rotate_reclaim_queues();
+        // SAFETY: `page` is attached to `vmo`.
+        let queue = unsafe { pmm::page_queues().debug_page_is_reclaim(page) };
+        expect_true!(queue.is_some());
+        expect_eq!(1, queue.unwrap());
+
+        // Accessing the page should move it back to the first queue.
+        unwrap_ok!(vmo.get_page_blocking(0, fault::flag::SW_FAULT));
+        // SAFETY: `page` is attached to `vmo`.
+        let queue = unsafe { pmm::page_queues().debug_page_is_reclaim(page) };
+        expect_true!(queue.is_some());
+        expect_eq!(0, queue.unwrap());
+
+        // Now simulate a write to the page. This should move the page to the dirty queue.
+        unwrap_ok!(vmo.dirty_pages(0, PAGE_SIZE));
+        // SAFETY: `page` is attached to `vmo`.
+        expect_false!(unsafe { pmm::page_queues().debug_page_is_reclaim(page) }.is_some());
+        // SAFETY: `page` is attached to `vmo`.
+        expect_true!(unsafe { pmm::page_queues().debug_page_is_pager_backed_dirty(page) });
+        expect_gt!(pmm::page_queues().queue_counts().pager_backed_dirty, 0);
+
+        // Should not be able to evict a dirty page.
+        // SAFETY: `page` is an `OBJECT`-state page attached to `vmo`, and no `VmCowPages`
+        // lock, spinlock, current-thread lock, or `ChainLockTransaction` is held in this
+        // test thread.
+        assert_eq!(unsafe { reclaim(&vmo, page, 0, EvictionAction::FollowHint) }, 0);
+        expect_true!(
+            make_private_attribution_counts(PAGE_SIZE, 0)
+                == vmo.get_attributed_memory_in_range(0, PAGE_SIZE)
+        );
+
+        // Accessing the page again should not move the page out of the dirty queue.
+        unwrap_ok!(vmo.get_page_blocking(0, fault::flag::SW_FAULT));
+        // SAFETY: `page` is attached to `vmo`.
+        expect_false!(unsafe { pmm::page_queues().debug_page_is_reclaim(page) }.is_some());
+        // SAFETY: `page` is attached to `vmo`.
+        expect_true!(unsafe { pmm::page_queues().debug_page_is_pager_backed_dirty(page) });
+    }
+
+    /// Tests dirty pages writeback behavior.
+    #[test]
+    fn vmo_dirty_pages_writeback_test() {
+        let _scanner_disable = AutoVmScannerDisable::new();
+
+        // Create a pager-backed VMO with a single page.
+        let (vmo, [page]) = unwrap_ok!(make_committed_pager_vmo(
+            /*trap_dirty=*/ true, /*resizable=*/ false
+        ));
+
+        // Newly created page should be in the first pager backed page queue.
+        // SAFETY: `page` is attached to `vmo`.
+        let queue = unsafe { pmm::page_queues().debug_page_is_reclaim(page) }
+            .expect("page is in reclaim queue");
+        expect_eq!(0, queue);
+
+        // Now simulate a write to the page. This should move the page to the dirty queue.
+        assert_ok!(vmo.dirty_pages(0, PAGE_SIZE));
+        // SAFETY: `page` is attached to `vmo`.
+        expect_false!(unsafe { pmm::page_queues().debug_page_is_reclaim(page) }.is_some());
+        // SAFETY: `page` is attached to `vmo`.
+        expect_true!(unsafe { pmm::page_queues().debug_page_is_pager_backed_dirty(page) });
+
+        // Should not be able to evict a dirty page.
+        // SAFETY: `page` is an `OBJECT`-state page attached to `vmo`, and no `VmCowPages`
+        // lock, spinlock, current-thread lock, or `ChainLockTransaction` is held in this
+        // test thread.
+        assert_eq!(unsafe { reclaim(&vmo, page, 0, EvictionAction::FollowHint) }, 0);
+        expect_true!(
+            make_private_attribution_counts(PAGE_SIZE, 0)
+                == vmo.get_attributed_memory_in_range(0, PAGE_SIZE)
+        );
+
+        // Begin writeback on the page. This should still keep the page in the dirty queue.
+        assert_ok!(vmo.writeback_begin(0, PAGE_SIZE, false));
+        // SAFETY: `page` is attached to `vmo`.
+        expect_false!(unsafe { pmm::page_queues().debug_page_is_reclaim(page) }.is_some());
+        // SAFETY: `page` is attached to `vmo`.
+        expect_true!(unsafe { pmm::page_queues().debug_page_is_pager_backed_dirty(page) });
+
+        // Should not be able to evict a dirty page.
+        // SAFETY: `page` is an `OBJECT`-state page attached to `vmo`, and no `VmCowPages`
+        // lock, spinlock, current-thread lock, or `ChainLockTransaction` is held in this
+        // test thread.
+        assert_eq!(unsafe { reclaim(&vmo, page, 0, EvictionAction::FollowHint) }, 0);
+        expect_true!(
+            make_private_attribution_counts(PAGE_SIZE, 0)
+                == vmo.get_attributed_memory_in_range(0, PAGE_SIZE)
+        );
+
+        // Accessing the page should not move the page out of the dirty queue either.
+        unwrap_ok!(vmo.get_page_blocking(0, fault::flag::SW_FAULT));
+        // SAFETY: `page` is attached to `vmo`.
+        expect_false!(unsafe { pmm::page_queues().debug_page_is_reclaim(page) }.is_some());
+        // SAFETY: `page` is attached to `vmo`.
+        expect_true!(unsafe { pmm::page_queues().debug_page_is_pager_backed_dirty(page) });
+
+        // Should not be able to evict a dirty page.
+        // SAFETY: `page` is an `OBJECT`-state page attached to `vmo`, and no `VmCowPages`
+        // lock, spinlock, current-thread lock, or `ChainLockTransaction` is held in this
+        // test thread.
+        assert_eq!(unsafe { reclaim(&vmo, page, 0, EvictionAction::FollowHint) }, 0);
+        expect_true!(
+            make_private_attribution_counts(PAGE_SIZE, 0)
+                == vmo.get_attributed_memory_in_range(0, PAGE_SIZE)
+        );
+
+        // End writeback on the page. This should finally move the page out of the dirty queue.
+        assert_ok!(vmo.writeback_end(0, PAGE_SIZE));
+        // SAFETY: `page` is attached to `vmo`.
+        expect_false!(unsafe { pmm::page_queues().debug_page_is_pager_backed_dirty(page) });
+        // SAFETY: `page` is attached to `vmo`.
+        let queue = unsafe { pmm::page_queues().debug_page_is_reclaim(page) }
+            .expect("page is in reclaim queue");
+        expect_eq!(0, queue);
+
+        // We should be able to rotate the page as usual.
+        pmm::page_queues().rotate_reclaim_queues();
+        // SAFETY: `page` is attached to `vmo`.
+        let queue = unsafe { pmm::page_queues().debug_page_is_reclaim(page) }
+            .expect("page is in reclaim queue");
+        expect_eq!(1, queue);
+
+        // Another write moves the page back to the Dirty queue.
+        assert_ok!(vmo.dirty_pages(0, PAGE_SIZE));
+        // SAFETY: `page` is attached to `vmo`.
+        expect_false!(unsafe { pmm::page_queues().debug_page_is_reclaim(page) }.is_some());
+        // SAFETY: `page` is attached to `vmo`.
+        expect_true!(unsafe { pmm::page_queues().debug_page_is_pager_backed_dirty(page) });
+
+        // Clean the page again, and try to evict it.
+        assert_ok!(vmo.writeback_begin(0, PAGE_SIZE, false));
+        assert_ok!(vmo.writeback_end(0, PAGE_SIZE));
+        // SAFETY: `page` is attached to `vmo`.
+        expect_false!(unsafe { pmm::page_queues().debug_page_is_pager_backed_dirty(page) });
+        // SAFETY: `page` is attached to `vmo`.
+        let queue = unsafe { pmm::page_queues().debug_page_is_reclaim(page) }
+            .expect("page is in reclaim queue");
+        expect_eq!(0, queue);
+
+        // We should now be able to evict the page.
+        // SAFETY: `page` is an `OBJECT`-state page attached to `vmo`, and no `VmCowPages`
+        // lock, spinlock, current-thread lock, or `ChainLockTransaction` is held in this
+        // test thread.
+        assert_eq!(unsafe { reclaim(&vmo, page, 0, EvictionAction::FollowHint) }, 1);
+        expect_true!(AttributionCounts::zero() == vmo.get_attributed_memory_in_range(0, PAGE_SIZE));
+    }
+
+    /// Tests decommitting and recommitting pages in a contiguous VMO with borrowing.
+    #[test]
+    fn vmo_contiguous_decommit_test() {
+        // Make sure decommitting pages from a contiguous VMO is allowed, and that we get back the
+        // correct pages when committing pages back into a contiguous VMO, even if another VMO was
+        // (temporarily) using those pages.
+        let _loaning_enabled = ScopedLoaningEnabled::new(true);
+
+        const ALLOC_SIZE: usize = PAGE_SIZE_USIZE * 16;
+        const PAGE_COUNT: usize = ALLOC_SIZE / PAGE_SIZE_USIZE;
+        let alloc_size = ALLOC_SIZE as u64;
+        let vmo = unwrap_ok!(
+            VmObjectPaged::create_contiguous(ALLOC_FLAG_ANY, alloc_size, 0),
+            "vmobject creation\n"
+        );
+
+        let mut base_pa = PAddr(usize::MAX);
+        let status = vmo.lookup(0, PAGE_SIZE, &mut base_pa, |offset, pa, base_pa| {
+            assert!(*base_pa == PAddr(usize::MAX));
+            assert!(offset == 0);
+            *base_pa = pa;
+            Status::NEXT
+        });
+        assert_ok!(status, "stash base pa works\n");
+        assert_true!(base_pa != PAddr(usize::MAX));
+
+        let mut borrowed_seen = false;
+
+        // Default to true.
+        let mut page_expected = [true; PAGE_COUNT];
+
+        /// Make sure expected pages (and only expected pages) are present and consistent with start
+        /// physical address of contiguous VMO.
+        fn verify_expected_pages(
+            vmo: &VmObjectPaged,
+            base_pa: PAddr,
+            borrowed_seen: &mut bool,
+            page_expected: &[bool; PAGE_COUNT],
+        ) {
+            struct VerifyLookupCtx {
+                base_pa: PAddr,
+                page_seen: [bool; PAGE_COUNT],
+            }
+
+            let cow = vmo.debug_get_cow_pages().expect("vmo has cow pages");
+            let mut ctx = VerifyLookupCtx { base_pa, page_seen: [false; PAGE_COUNT] };
+            let status = vmo.lookup(0, ALLOC_SIZE as u64, &mut ctx, |offset, pa, ctx| {
+                let index = offset as usize / PAGE_SIZE_USIZE;
+                assert!(!ctx.page_seen[index]);
+                ctx.page_seen[index] = true;
+                if pa.0.wrapping_sub(ctx.base_pa.0) != offset as usize {
+                    return Status::BAD_STATE;
+                }
+                Status::NEXT
+            });
+            assert!(
+                status.is_ok(),
+                "vmo->Lookup() failed - status: {}\n",
+                Status::result_into_raw(status)
+            );
+            for offset in (0..ALLOC_SIZE as u64).step_by(PAGE_SIZE_USIZE) {
+                let page_index = (offset / PAGE_SIZE) as usize;
+                assert!(
+                    page_expected[page_index] == ctx.page_seen[page_index],
+                    "page_expected[page_index] != page_seen[page_index]\n"
+                );
+                let page_from_cow = cow.debug_get_page(offset);
+                let page_from_pmm = paddr_to_vm_page(PAddr(base_pa.0 + offset as usize));
+                let pmm_page = page_from_pmm.expect("paddr must have a page");
+                if page_expected[page_index] {
+                    assert!(page_from_cow.is_some());
+                    assert!(page_from_cow == page_from_pmm);
+                    assert!(cow.debug_is_page(offset));
+                    // SAFETY: `pmm_page` is safe to inspect.
+                    assert!(!unsafe { pmm_page.is_loaned() });
+                } else {
+                    assert!(page_from_cow.is_none());
+                    assert!(cow.debug_is_empty(offset));
+                    // SAFETY: `pmm_page` is safe to inspect.
+                    assert!(unsafe { pmm_page.is_loaned() });
+                    // SAFETY: `pmm_page` is safe to inspect.
+                    if !unsafe { pmm_page.is_free() } {
+                        // It's not in cow, and it's not free, so note that we observed a borrowed
+                        // page.
+                        *borrowed_seen = true;
+                    }
+                }
+                // SAFETY: `pmm_page` is safe to inspect.
+                assert!(!unsafe { pmm_page.is_loan_cancelled() });
+            }
+        }
+        verify_expected_pages(&vmo, base_pa, &mut borrowed_seen, &page_expected);
+        fn track_decommit(
+            vmo: &VmObjectPaged,
+            base_pa: PAddr,
+            borrowed_seen: &mut bool,
+            page_expected: &mut [bool; PAGE_COUNT],
+            start_offset: u64,
+            size: u64,
+        ) {
+            assert!(page::is_aligned(start_offset as usize));
+            assert!(page::is_aligned(size as usize));
+            let end_offset = start_offset + size;
+            for offset in (start_offset..end_offset).step_by(PAGE_SIZE_USIZE) {
+                page_expected[(offset / PAGE_SIZE) as usize] = false;
+            }
+            verify_expected_pages(vmo, base_pa, borrowed_seen, page_expected);
+        }
+
+        fn track_commit(
+            vmo: &VmObjectPaged,
+            base_pa: PAddr,
+            borrowed_seen: &mut bool,
+            page_expected: &mut [bool; PAGE_COUNT],
+            start_offset: u64,
+            size: u64,
+        ) {
+            assert!(page::is_aligned(start_offset as usize));
+            assert!(page::is_aligned(size as usize));
+            let end_offset = start_offset + size;
+            for offset in (start_offset..end_offset).step_by(PAGE_SIZE_USIZE) {
+                page_expected[(offset / PAGE_SIZE) as usize] = true;
+            }
+            verify_expected_pages(vmo, base_pa, borrowed_seen, page_expected);
+        }
+
+        assert_ok!(
+            vmo.decommit_range(PAGE_SIZE, 4 * PAGE_SIZE),
+            "decommit of contiguous VMO pages works\n"
+        );
+        track_decommit(
+            &vmo,
+            base_pa,
+            &mut borrowed_seen,
+            &mut page_expected,
+            PAGE_SIZE,
+            4 * PAGE_SIZE,
+        );
+
+        assert_ok!(
+            vmo.decommit_range(0, 4 * PAGE_SIZE),
+            "decommit of contiguous VMO pages overlapping non-present pages works\n"
+        );
+        track_decommit(&vmo, base_pa, &mut borrowed_seen, &mut page_expected, 0, 4 * PAGE_SIZE);
+
+        assert_ok!(
+            vmo.decommit_range(alloc_size - PAGE_SIZE, PAGE_SIZE),
+            "decommit at end of contiguous VMO works\n"
+        );
+        track_decommit(
+            &vmo,
+            base_pa,
+            &mut borrowed_seen,
+            &mut page_expected,
+            alloc_size - PAGE_SIZE,
+            PAGE_SIZE,
+        );
+
+        assert_ok!(
+            vmo.decommit_range(0, alloc_size),
+            "decommit all overlapping non-present pages\n"
+        );
+        track_decommit(&vmo, base_pa, &mut borrowed_seen, &mut page_expected, 0, alloc_size);
+
+        // Due to concurrent activity of the system, we may not be able to allocate the loaned
+        // pages into a VMO we're creating here, and depending on timing, we may also not observe
+        // the pages being borrowed.  However, it shouldn't take many tries, if we continue to
+        // allocate non-pinned pages to a VMO repeatedly, since loaned pages are preferred for
+        // allocations that can use them.
+        //
+        // We pay attention to whether ASAN is enabled in order to apply a strategy that's optimized
+        // for pages being put on the head (normal) or tail (ASAN) of the free list
+        // (`PmmNode::free_loaned_list_`).
+
+        // Reset borrowed_seen since we should be able to see borrowing _within_ the loop below,
+        // mainly so we can also have the loop below do a `commit_range` to reclaim before the
+        // borrowing VMO is deleted.
+        borrowed_seen = false;
+        let mut complain_deadline =
+            current_mono_time() + DurationMono::from_seconds(5).into_nanos();
+        let mut loop_count: u32 = 0;
+        while !borrowed_seen || loop_count < 5 {
+            // Not super small, in case we end up needing to do multiple iterations of the loop to
+            // see the pages being borrowed, and ASAN is enabled which could require more iterations
+            // of this loop if this size were smaller.  Also hopefully not big enough to fail on
+            // small-ish devices.
+            let (_borrowing_vmo, _pages) = unwrap_ok!(make_committed_pager_vmo::<64>(false, false));
+
+            // Updates borrowing_seen to true, if any pages of vmo are seen to be borrowed (maybe
+            // by borrowing_vmo, or maybe by some other VMO; we don't care which here).
+            verify_expected_pages(&vmo, base_pa, &mut borrowed_seen, &page_expected);
+
+            // We want the last iteration of the loop to have seen borrowing itself, so we're sure
+            // the else case below runs (to commit) before the borrowing VMO is deleted.
+            if loop_count < 5 {
+                borrowed_seen = false;
+            }
+
+            if !borrowed_seen || loop_count < 5 {
+                if !cfg!(sanitize = "address") {
+                    // By committing and de-committing in the loop, we put the pages we're paying
+                    // attention to back at the head of the `free_loaned_list_`, so the next
+                    // iteration of the loop is more likely to see them being borrowed (by
+                    // allocating them).
+                    assert_ok!(
+                        vmo.commit_range(0, 4 * PAGE_SIZE),
+                        "temp commit back to contiguous VMO, to remove from free list\n"
+                    );
+                    track_commit(
+                        &vmo,
+                        base_pa,
+                        &mut borrowed_seen,
+                        &mut page_expected,
+                        0,
+                        4 * PAGE_SIZE,
+                    );
+
+                    assert_ok!(
+                        vmo.decommit_range(0, 4 * PAGE_SIZE),
+                        "decommit back to free list at head of free list\n"
+                    );
+                    track_decommit(
+                        &vmo,
+                        base_pa,
+                        &mut borrowed_seen,
+                        &mut page_expected,
+                        0,
+                        4 * PAGE_SIZE,
+                    );
+                } else {
+                    // By _not_ committing and de-committing in the loop, the pages we're
+                    // allocating in a loop will eventually work through the `free_loaned_list_`,
+                    // even if a large contiguous VMO was decomitted at an inconvenient time.
+                }
+                let now = current_mono_time();
+                if now > complain_deadline {
+                    dprintf!(
+                        INFO,
+                        "!borrowed_seen is persisting longer than expected; still trying...\n"
+                    );
+                    complain_deadline = now + DurationMono::from_seconds(5).into_nanos();
+                }
+            } else {
+                // This covers the case where a page is reclaimed before being freed from the
+                // borrowing VMO.  And by forcing an iteration with loop_count >= 1 with the last
+                // iteration of the loop seeing borrowing durign the last iteration, we cover the
+                // case where we free the pages from the borrowing VMO before reclaiming.
+                assert_ok!(
+                    vmo.commit_range(0, alloc_size),
+                    "committed pages back into contiguous VMO\n"
+                );
+                track_commit(&vmo, base_pa, &mut borrowed_seen, &mut page_expected, 0, alloc_size);
+            }
+            loop_count += 1;
+        }
+
+        assert_ok!(vmo.decommit_range(0, alloc_size), "decommit from contiguous VMO\n");
+
+        assert_ok!(vmo.commit_range(0, alloc_size), "committed pages back into contiguous VMO\n");
+        track_commit(&vmo, base_pa, &mut borrowed_seen, &mut page_expected, 0, alloc_size);
+    }
+
+    /// Tests that decommitting from a contiguous VMO fails when loaning is disabled.
+    #[test]
+    fn vmo_contiguous_decommit_disabled_test() {
+        let _enable_loaning = ScopedLoaningEnabled::new(false);
+
+        let alloc_size = PAGE_SIZE * 16;
+        let vmo = unwrap_ok!(VmObjectPaged::create_contiguous(
+            ALLOC_FLAG_ANY,
+            alloc_size,
+            /*alignment_log2*/ 0
+        ));
+
+        assert_err!(
+            vmo.decommit_range(PAGE_SIZE, 4 * PAGE_SIZE),
+            Status::NOT_SUPPORTED,
+            "decommit fails as expected\n"
+        );
+        assert_err!(
+            vmo.decommit_range(0, 4 * PAGE_SIZE),
+            Status::NOT_SUPPORTED,
+            "decommit fails as expected\n"
+        );
+        assert_err!(
+            vmo.decommit_range(alloc_size - PAGE_SIZE, PAGE_SIZE),
+            Status::NOT_SUPPORTED,
+            "decommit fails as expected\n"
+        );
+    }
+
+    /// Tests that contiguous VMOs can be decommitted when ppb is enabled.
+    #[test]
+    fn vmo_contiguous_decommit_enabled_test() {
+        let _loaning_enabled = ScopedLoaningEnabled::new(true);
+
+        let alloc_size: u64 = PAGE_SIZE * 16;
+        let vmo = unwrap_ok!(VmObjectPaged::create_contiguous(pmm::ALLOC_FLAG_ANY, alloc_size, 0));
+
+        // Scope the memsetting so that the kernel mapping does not keep existing to the point that
+        // the Decommits happen below. As those decommits would need to perform unmaps, and we
+        // prefer to not modify kernel mappings in this way, we just remove the kernel region.
+        {
+            let ka = VmAspace::kernel_aspace();
+            let vmo = VmObjectPaged::into_vm_object(vmo.clone());
+            // SAFETY: The flags and range are appropriate for creating this mapping.
+            let ptr = unwrap_ok!(unsafe {
+                ka.map_object_internal(
+                    vmo,
+                    &const { NameArray::from_bytes(b"test") },
+                    0,
+                    alloc_size as usize,
+                    0,
+                    vmm_flag::COMMIT,
+                    ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE,
+                )
+            });
+
+            let _defer_cleanup_mapping = DropGuard::new(ptr, |ptr| {
+                // SAFETY: `ptr` is in a mapping of the root VMAR whose whole VMO range is pinned
+                // by a pin this code owns, and nothing uses that mapping any more.
+                let res = unsafe { VmAspace::kernel_aspace().free_region(ptr.addr()) };
+                assert!(res.is_ok());
+            });
+            let base: *mut u8 = ptr.cast();
+            // SAFETY: `base` points to a committed mapping of `alloc_size` bytes.
+            let base = unsafe { slice::from_raw_parts_mut(base, alloc_size as usize) };
+
+            for offset in (0..alloc_size as usize).step_by(PAGE_SIZE_USIZE) {
+                base[offset..offset + PAGE_SIZE_USIZE].fill(0x42);
+            }
+        }
+
+        let mut base_pa = PAddr::from(!0);
+        assert_ok!(vmo.lookup(0, PAGE_SIZE, &mut base_pa, |offset, pa, base_pa| {
+            debug_assert_eq!(offset, 0);
+            *base_pa = pa;
+            Status::NEXT
+        }));
+        assert_true!(base_pa != PAddr::from(!0));
+
+        assert_ok!(vmo.decommit_range(PAGE_SIZE, 4 * PAGE_SIZE), "decommit pretends to work\n");
+        assert_ok!(vmo.decommit_range(0, 4 * PAGE_SIZE), "decommit pretends to work\n");
+        assert_ok!(
+            vmo.decommit_range(alloc_size - PAGE_SIZE, PAGE_SIZE),
+            "decommit pretends to work\n"
+        );
+
+        // Make sure decommit removed pages.  Make sure pages which are present are the correct
+        // physical address.
+        for offset in (0..alloc_size).step_by(PAGE_SIZE_USIZE) {
+            let mut page_absent = true;
+            let _ = vmo.lookup(
+                offset,
+                PAGE_SIZE,
+                &mut (&mut page_absent, base_pa, offset),
+                |lookup_offset, pa, (page_absent, base_pa, offset)| {
+                    **page_absent = false;
+                    debug_assert_eq!(*offset, lookup_offset);
+                    debug_assert_eq!(base_pa.0 + *offset as usize, pa.0);
+                    Status::NEXT
+                },
+            );
+            let absent_expected = (offset < 5 * PAGE_SIZE) || (offset == alloc_size - PAGE_SIZE);
+            assert_eq!(absent_expected, page_absent);
+        }
+    }
+
+    /// Tests that a page request outliving a contiguous VMO does not touch freed VmCowPages.
+    #[test]
+    fn vmo_contiguous_page_request_outlives_vmo_test() {
+        // Regression test for https://fxbug.dev/565516649. A PageRequest holds a reference to the
+        // PageSource and therefore the PhysicalPageProvider; if it outlives the contiguous VMO the
+        // provider is destroyed after the VmCowPages and must not dereference it.
+        let _scanner_disable = AutoVmScannerDisable::new();
+        let _loaning_guard = ScopedLoaningEnabled::new(true);
+
+        let alloc_size = 4 * PAGE_SIZE;
+        // Declared outside the VMO's scope so that it is dropped after the VMO.
+        stack_pin_init!(let page_request = MultiPageRequest::new());
+        {
+            let vmo = unwrap_ok!(VmObjectPaged::create_contiguous(ALLOC_FLAG_ANY, alloc_size, 0));
+            // Decommit page 0 so that it is loaned and absent from the VMO.
+            assert_ok!(vmo.decommit_range(0, PAGE_SIZE));
+            // Fault the absent page. The PhysicalPageProvider always operates asynchronously, so
+            // this must return SHOULD_WAIT and leave page_request holding a reference to the
+            // PageSource.
+            // SAFETY: Test owns the VMO and the page request, meeting all underlying safety
+            // obligations.
+            let status =
+                unsafe { vmo.get_page(0, fault::flag::SW_FAULT, Some(page_request.as_ref())) };
+            assert_err!(status.map(|_| ()), Status::SHOULD_WAIT);
+            // Dropping the VMO runs the dead transition (detach + close of the page source) and
+            // frees the VmCowPages, while the PageSource/PhysicalPageProvider stay alive via
+            // page_request.
+            drop(vmo);
+        }
+        // Cancelling (and then dropping) page_request releases the last PageSource reference and
+        // drops PhysicalPageProvider after `VmCowPages::recycle`.
+        page_request.as_ref().cancel_requests();
+    }
+
+    /// Tests cancelling an in-flight contiguous VMO request cannot race in `unloan_range_locked`.
+    #[test]
+    fn vmo_contiguous_cancelled_unloan_race_test() {
+        // Regression test for https://fxbug.dev/591745338.
+        let _scanner_disable = AutoVmScannerDisable::new();
+        let _loaning_guard = ScopedLoaningEnabled::new(true);
+
+        let contiguous_vmo =
+            unwrap_ok!(VmObjectPaged::create_contiguous(ALLOC_FLAG_ANY, 3 * PAGE_SIZE, 0));
+        let base_pa = unwrap_ok!(contiguous_vmo.lookup_contiguous(0, 3 * PAGE_SIZE));
+        let pg0 = unwrap_some!(paddr_to_vm_page(base_pa));
+
+        // Decommit page 0 so it becomes FREE_LOANED, then borrow pages until a pager VMO holds
+        // `pg0`. Under KASAN `free_loaned_list` is FIFO, so drain any pre-existing free loaned
+        // pages ahead of `pg0`. Unrelated loaned pages from other contiguous VMOs may be reclaimed
+        // before `debug_get_page(0)`, so check `== Some(pg0)` before inspecting loaned state.
+        assert_ok!(contiguous_vmo.decommit_range(0, PAGE_SIZE));
+        let mut extra_borrowers: Vector<RefPtr<VmObjectPaged>> = Vector::new();
+        let borrower = loop {
+            let (vmo, [page]) = unwrap_ok!(make_committed_pager_vmo(
+                /*trap_dirty=*/ false, /*resizable=*/ false
+            ));
+            let cow = unwrap_some!(vmo.debug_get_cow_pages());
+            assert_ok!(cow.replace_page_with_loaned(page, 0));
+            if vmo.debug_get_page(0) == Some(pg0) {
+                // SAFETY: `pg0` is currently owned by `vmo` (loaned from `contiguous_vmo`), and
+                // `contiguous_vmo` has not reclaimed it yet.
+                assert_true!(unsafe { pg0.is_loaned() });
+                break vmo;
+            }
+            assert_true!(extra_borrowers.push_back(vmo).is_ok());
+        };
+        let borrower_cow = unwrap_some!(borrower.debug_get_cow_pages());
+
+        // Decommit page 1 as well so Thread 2 can queue a disjoint request on page 1 while
+        // dequeuing and processing `req1` (page 0) first from `pending_requests`. Page 2 stays
+        // committed so we can test concurrent `free_pages` while `unloan_range_locked` is paused.
+        assert_ok!(contiguous_vmo.decommit_range(PAGE_SIZE, PAGE_SIZE));
+
+        // Queue `req1` for page 0 without waiting on it yet.
+        stack_pin_init!(let req1 = MultiPageRequest::new());
+        // SAFETY: `page_request` is `Some` and points to a freshly initialized `MultiPageRequest`
+        // with no active request.
+        let status =
+            unsafe { contiguous_vmo.get_page(0, fault::flag::SW_FAULT, Some(req1.as_ref())) };
+        assert_err!(status.map(|_| ()), Status::SHOULD_WAIT);
+
+        // Hold `borrower_cow`'s lock on a helper thread so that when Thread 2 drops
+        // `loaned_state_lock` in `call_unlocked` and tries to replace/evict `pg0`, it blocks
+        // deterministically inside the `call_unlocked` window.
+        struct HolderArgs<'a> {
+            cow: &'a VmCowPages,
+            locked_event: &'a Event,
+            release_event: &'a Event,
+        }
+        extern "C" fn holder_thread_fn(arg: *mut c_void) -> i32 {
+            // SAFETY: `arg` was created via `ptr::from_ref` from a live `HolderArgs` that outlives
+            // this thread (joined via `guard_thread` before returning).
+            let args = unsafe { &*arg.cast_const().cast::<HolderArgs<'_>>() };
+            ksync::lock!(let _guard = args.cow.lock());
+            args.locked_event.signal();
+            let _ = args.release_event.wait(&Deadline::infinite());
+            0
+        }
+
+        stack_pin_init!(let borrower_locked = Event::init_unsignaled());
+        stack_pin_init!(let release_borrower = Event::init_unsignaled());
+        let guard_thread = |t: ThreadPtr| {
+            DropGuard::new(t, |t| {
+                release_borrower.signal();
+                // SAFETY: `t` has not been joined, detached, or forgotten, is not the current
+                // thread, and has no live `&Thread` references across `join`.
+                let _ = unsafe { t.join(InstantMono::INFINITE) };
+            })
+        };
+
+        let holder_args = HolderArgs {
+            cow: &borrower_cow,
+            locked_event: &borrower_locked,
+            release_event: &release_borrower,
+        };
+        // SAFETY: `holder_thread_fn` and `holder_args` are safe to run on a new thread, and
+        // `holder_guard` joins the thread before `holder_args` is destroyed.
+        let holder_thread = unwrap_ok!(unsafe {
+            thread::spawn(
+                c"unloan-race-holder".as_ptr(),
+                holder_thread_fn,
+                ptr::from_ref(&holder_args).cast_mut().cast(),
+            )
+        });
+        let holder_guard = guard_thread(holder_thread);
+        assert_ok!(borrower_locked.wait(&Deadline::infinite()));
+
+        struct CommitArgs<'a> {
+            vmo: &'a VmObjectPaged,
+            offset: u64,
+            started: AtomicBool,
+            done: AtomicBool,
+        }
+        extern "C" fn commit_thread_fn(arg: *mut c_void) -> i32 {
+            // SAFETY: `arg` was created via `ptr::from_ref` from a live `CommitArgs` that outlives
+            // this thread (joined via `guard_thread` before returning).
+            let args = unsafe { &*arg.cast_const().cast::<CommitArgs<'_>>() };
+            args.started.store(true, Ordering::Release);
+            let res = args.vmo.commit_range(args.offset, PAGE_SIZE);
+            args.done.store(true, Ordering::Release);
+            Status::result_into_raw(res)
+        }
+
+        // Thread 2 commits page 1. Its `wait_on_event` pops `req1` (page 0) first from the FIFO
+        // `pending_requests` queue, calls `cancel_loan(pg0)`, drops `loaned_state_lock` in
+        // `call_unlocked`, and blocks on `borrower_cow.lock()`.
+        let t2_args = CommitArgs {
+            vmo: &contiguous_vmo,
+            offset: PAGE_SIZE,
+            started: AtomicBool::new(false),
+            done: AtomicBool::new(false),
+        };
+        // SAFETY: `commit_thread_fn` and `t2_args` are safe to run on a new thread, and `t2_guard`
+        // joins the thread before `t2_args` is destroyed.
+        let t2 = unwrap_ok!(unsafe {
+            thread::spawn(
+                c"unloan-race-t2".as_ptr(),
+                commit_thread_fn,
+                ptr::from_ref(&t2_args).cast_mut().cast(),
+            )
+        });
+        let t2_guard = guard_thread(t2);
+
+        // Wait until Thread 2 has called `cancel_loan(pg0)`. Polling inside `with_loaned_page`
+        // satisfies `VmPagePtr::is_loan_cancelled`'s `PmmNode` lock contract; `pg0` remains loaned
+        // while `holder_thread` holds `borrower_cow.lock()`.
+        let mut loan_cancelled = false;
+        while !loan_cancelled {
+            assert_false!(t2_args.done.load(Ordering::Acquire));
+            pmm::node().with_loaned_page(pg0, |page| {
+                // SAFETY: `page` is valid and `with_loaned_page` holds `PmmNode`'s loaned pages
+                // lock.
+                loan_cancelled = unsafe { page.is_loan_cancelled() };
+            });
+            if !loan_cancelled {
+                let _ = thread::sleep_relative(DurationMono::from_millis(1));
+            }
+        }
+
+        // Verify that `free_pages` on a different page of the same contiguous VMO does not
+        // deadlock while Thread 2 is paused inside `call_unlocked`. Acquiring `loaned_state_lock`
+        // inside `free_pages` also deterministically proves Thread 2 has entered `call_unlocked`.
+        assert_ok!(contiguous_vmo.decommit_range(2 * PAGE_SIZE, PAGE_SIZE));
+
+        // Cancel `req1` while Thread 2 is still processing it inside `call_unlocked`. This removes
+        // `req1` from `PageSource::outstanding_requests` while `clear_async_request` sees
+        // `!req1.in_container()`.
+        req1.as_ref().cancel_requests();
+
+        // Thread 3 commits page 0. Because `req1` was cancelled, `PageSource` queues a fresh
+        // request for page 0 and Thread 3 enters `wait_on_event` concurrently with Thread 2.
+        let t3_args = CommitArgs {
+            vmo: &contiguous_vmo,
+            offset: 0,
+            started: AtomicBool::new(false),
+            done: AtomicBool::new(false),
+        };
+        // SAFETY: `commit_thread_fn` and `t3_args` are safe to run on a new thread, and `t3_guard`
+        // joins the thread before `t3_args` is destroyed.
+        let t3 = unwrap_ok!(unsafe {
+            thread::spawn(
+                c"unloan-race-t3".as_ptr(),
+                commit_thread_fn,
+                ptr::from_ref(&t3_args).cast_mut().cast(),
+            )
+        });
+        let t3_guard = guard_thread(t3);
+
+        // Wait until Thread 3 has started, queued its overlapping request, and blocked on
+        // `request_processing_lock` (or completed early if serialization failed).
+        while !t3_args.started.load(Ordering::Acquire) {
+            let _ = thread::sleep_relative(DurationMono::from_millis(1));
+        }
+        loop {
+            if t3_args.done.load(Ordering::Acquire) {
+                break;
+            }
+            // SAFETY: `t3_guard` holds `t3`, which has not been joined or destroyed, and this
+            // thread holds no thread lock or active `ChainLockTransaction`.
+            if unsafe { t3_guard.is_blocked() } {
+                break;
+            }
+            let _ = thread::sleep_relative(DurationMono::from_millis(1));
+        }
+        expect_false!(t3_args.done.load(Ordering::Acquire));
+
+        // Release `borrower_cow`'s lock so Thread 2 can finish unloaning and supplying `pg0`.
+        release_borrower.signal();
+
+        // Join worker threads and verify both commits succeeded.
+        // SAFETY: Dismissing each `DropGuard` transfers sole join ownership here; each thread has
+        // not been joined, detached, or forgotten, is not the current thread, and has no live
+        // `&Thread` references across `join`.
+        let t3_ret =
+            unwrap_ok!(unsafe { DropGuard::dismiss(t3_guard).join(InstantMono::INFINITE) });
+        let t2_ret =
+            unwrap_ok!(unsafe { DropGuard::dismiss(t2_guard).join(InstantMono::INFINITE) });
+        let holder_ret =
+            unwrap_ok!(unsafe { DropGuard::dismiss(holder_guard).join(InstantMono::INFINITE) });
+
+        expect_ok!(Status::ok(t2_ret));
+        expect_ok!(Status::ok(t3_ret));
+        expect_eq!(holder_ret, 0);
+
+        // Both page 0 and page 1 must be present at their original contiguous addresses and no
+        // longer loaned or loan-cancelled.
+        let got_pa = unwrap_ok!(contiguous_vmo.lookup_contiguous(0, 2 * PAGE_SIZE));
+        expect_eq!(got_pa.0, base_pa.0);
+        // SAFETY: `pg0` is committed back in `contiguous_vmo` and no longer loaned.
+        expect_false!(unsafe { pg0.is_loaned() });
+        // SAFETY: `pg0` is committed back in `contiguous_vmo` and no longer loaned.
+        expect_false!(unsafe { pg0.is_loan_cancelled() });
+
+        // Re-commit page 2 and exercise one more decommit/borrow/commit cycle on page 0 to ensure
+        // `free_loaned_list` and loaned-page accounting remain intact.
+        assert_ok!(contiguous_vmo.commit_range(2 * PAGE_SIZE, PAGE_SIZE));
+        assert_ok!(contiguous_vmo.decommit_range(0, PAGE_SIZE));
+        let (check_borrower, [check_page]) = unwrap_ok!(make_committed_pager_vmo(
+            /*trap_dirty=*/ false, /*resizable=*/ false
+        ));
+        let check_cow = unwrap_some!(check_borrower.debug_get_cow_pages());
+        assert_ok!(check_cow.replace_page_with_loaned(check_page, 0));
+        assert_ok!(contiguous_vmo.commit_range(0, PAGE_SIZE));
+        let final_pa = unwrap_ok!(contiguous_vmo.lookup_contiguous(0, 3 * PAGE_SIZE));
+        expect_eq!(final_pa.0, base_pa.0);
+        // SAFETY: `pg0` is committed back in `contiguous_vmo` and no longer loaned.
+        expect_false!(unsafe { pg0.is_loaned() });
+        // SAFETY: `pg0` is committed back in `contiguous_vmo` and no longer loaned.
+        expect_false!(unsafe { pg0.is_loan_cancelled() });
+    }
+
+    /// Tests that `PageRequest::wait` clears `src` so reuse across VMOs drops providers unlocked.
+    #[test]
+    fn vmo_contiguous_page_request_reuse_after_wait_test() {
+        // Verify that `PageRequest::wait` drops its `RefPtr<PageSource>` while no locks are held,
+        // so reusing the same `MultiPageRequest` on a second VMO after the first contiguous VMO is
+        // destroyed cannot drop the first `PhysicalPageProvider` (and run `unloan_range`) under the
+        // second VMO's locks in `PageSource::populate_request`.
+        let _scanner_disable = AutoVmScannerDisable::new();
+        let _loaning_guard = ScopedLoaningEnabled::new(true);
+
+        let alloc_size = 4 * PAGE_SIZE;
+        stack_pin_init!(let page_request = MultiPageRequest::new());
+        let _borrower = {
+            let vmo1 = unwrap_ok!(VmObjectPaged::create_contiguous(ALLOC_FLAG_ANY, alloc_size, 0));
+            let base_pa = unwrap_ok!(vmo1.lookup_contiguous(0, alloc_size));
+            let pg1 = unwrap_some!(paddr_to_vm_page(PAddr(base_pa.0 + PAGE_SIZE_USIZE)));
+            // Decommit two pages so page 1 stays loaned when only page 0 is faulted back in.
+            assert_ok!(vmo1.decommit_range(0, 2 * PAGE_SIZE));
+            // Borrow loaned pages until a pager-backed VMO holds `pg1`, so dropping `vmo1` below
+            // exercises `PhysicalPageProvider::drop` -> `unloan_range` -> `replace_page` /
+            // `evict_loaned_page` instead of skipping an unborrowed `FREE_LOANED` page. Under
+            // KASAN `free_loaned_list` is FIFO, so drain any pre-existing free loaned pages ahead
+            // of `pg1`.
+            let mut extra_borrowers: Vector<RefPtr<VmObjectPaged>> = Vector::new();
+            let borrower = loop {
+                let (vmo, [page]) = unwrap_ok!(make_committed_pager_vmo(
+                    /*trap_dirty=*/ false, /*resizable=*/ false
+                ));
+                let cow = unwrap_some!(vmo.debug_get_cow_pages());
+                assert_ok!(cow.replace_page_with_loaned(page, 0));
+                if vmo.debug_get_page(0) == Some(pg1) {
+                    // SAFETY: `pg1` is currently owned by `vmo` (loaned from `vmo1`), and `vmo1`
+                    // has not reclaimed it yet.
+                    assert_true!(unsafe { pg1.is_loaned() });
+                    break vmo;
+                }
+                assert_true!(extra_borrowers.push_back(vmo).is_ok());
+            };
+            let mut waited = false;
+            loop {
+                // SAFETY: Test owns `vmo1` and `page_request`, meeting all underlying safety
+                // obligations.
+                let status =
+                    unsafe { vmo1.get_page(0, fault::flag::SW_FAULT, Some(page_request.as_ref())) };
+                match status {
+                    Ok(_) => break,
+                    Err(Status::SHOULD_WAIT) => {
+                        waited = true;
+                        assert_true!(page_request.as_ref().debug_has_page_source());
+                        assert_ok!(page_request.as_ref().wait(false));
+                        assert_false!(page_request.as_ref().debug_has_page_source());
+                    }
+                    Err(err) => {
+                        assert_ok!(Err::<(), _>(err));
+                    }
+                }
+            }
+            assert_true!(waited);
+            // `page_request.wait()` cleared `src`, so dropping `vmo1` destroys its `PageSource` and
+            // `PhysicalPageProvider` (unloaning `pg1` from `borrower`) here with no VM locks held.
+            // Keep `borrower` alive across the `vmo2.get_page` loop below so that if `src` were
+            // retained, `pg1` would still be borrowed when `vmo2` populates `page_request`.
+            drop(vmo1);
+            borrower
+        };
+
+        let vmo2 = unwrap_ok!(VmObjectPaged::create_contiguous(ALLOC_FLAG_ANY, alloc_size, 0));
+        assert_ok!(vmo2.decommit_range(0, PAGE_SIZE));
+        let mut waited = false;
+        loop {
+            // SAFETY: Test owns `vmo2` and `page_request`, meeting all underlying safety
+            // obligations.
+            let status =
+                unsafe { vmo2.get_page(0, fault::flag::SW_FAULT, Some(page_request.as_ref())) };
+            match status {
+                Ok(_) => break,
+                Err(Status::SHOULD_WAIT) => {
+                    waited = true;
+                    assert_true!(page_request.as_ref().debug_has_page_source());
+                    assert_ok!(page_request.as_ref().wait(false));
+                    assert_false!(page_request.as_ref().debug_has_page_source());
+                }
+                Err(err) => {
+                    assert_ok!(Err::<(), _>(err));
+                }
+            }
+        }
+        assert_true!(waited);
+    }
+
+    /// Tests eviction hints on a VMO.
+    #[test]
+    fn vmo_eviction_hints_test() {
+        let _scanner_disable = AutoVmScannerDisable::new();
+
+        // Create a pager-backed VMO with two pages.
+        let (vmo, mut pages) = unwrap_ok!(make_committed_pager_vmo::<2>(
+            /*trap_dirty=*/ false, /*resizable=*/ false
+        ));
+
+        // Newly created page should be in the first pager backed page queue.
+        // SAFETY: `pages[0]` is attached to `vmo`.
+        let queue = unsafe { pmm::page_queues().debug_page_is_reclaim(pages[0]) }
+            .expect("page is in reclaim queue");
+        expect_eq!(0, queue);
+
+        // Hint that first page is not needed.
+        assert_ok!(vmo.hint_range(0, PAGE_SIZE, EvictionHint::DontNeed));
+
+        // The page should now have moved to the Isolate queue.
+        // SAFETY: `pages[0]` is attached to `vmo`.
+        expect_false!(unsafe { pmm::page_queues().debug_page_is_reclaim(pages[0]) }.is_some());
+        // SAFETY: `pages[0]` is attached to `vmo`.
+        expect_true!(unsafe { pmm::page_queues().debug_page_is_reclaim_isolate(pages[0]) });
+
+        // Hint that the page is always needed.
+        assert_ok!(vmo.hint_range(0, PAGE_SIZE, EvictionHint::AlwaysNeed));
+
+        // If the page was loaned, it will be replaced with a non-loaned page now.
+        pages[0] = vmo.debug_get_page(0).expect("vmo should have a page at offset 0");
+
+        // The page should now have moved to the first LRU queue.
+        // SAFETY: `pages[0]` is attached to `vmo`.
+        expect_false!(unsafe { pmm::page_queues().debug_page_is_reclaim_isolate(pages[0]) });
+        // SAFETY: `pages[0]` is attached to `vmo`.
+        let queue = unsafe { pmm::page_queues().debug_page_is_reclaim(pages[0]) }
+            .expect("page is in reclaim queue");
+        expect_eq!(0, queue);
+
+        // We should not be able to evict the page.
+        // SAFETY: `pages[0]` is an `OBJECT`-state page attached to `vmo`, and no
+        // `VmCowPages` lock, spinlock, current-thread lock, or `ChainLockTransaction` is
+        // held in this test thread.
+        assert_lt!(unsafe { reclaim(&vmo, pages[0], 0, EvictionAction::FollowHint) }, 2);
+        expect_true!(
+            make_private_attribution_counts(PAGE_SIZE, 0)
+                == vmo.get_attributed_memory_in_range(0, PAGE_SIZE)
+        );
+
+        // Hint that the page is not needed again.
+        assert_ok!(vmo.hint_range(0, PAGE_SIZE, EvictionHint::DontNeed));
+
+        // `hint_range()` is allowed to replace the page.
+        pages[0] = vmo.debug_get_page(0).expect("vmo should have a page at offset 0");
+
+        // The page should now have moved to the Isolate queue.
+        // SAFETY: `pages[0]` is attached to `vmo`.
+        expect_false!(unsafe { pmm::page_queues().debug_page_is_reclaim(pages[0]) }.is_some());
+        // SAFETY: `pages[0]` is attached to `vmo`.
+        expect_true!(unsafe { pmm::page_queues().debug_page_is_reclaim_isolate(pages[0]) });
+
+        // We should still not be able to evict the page, the AlwaysNeed hint is sticky.
+        // SAFETY: `pages[0]` is an `OBJECT`-state page attached to `vmo`, and no
+        // `VmCowPages` lock, spinlock, current-thread lock, or `ChainLockTransaction` is
+        // held in this test thread.
+        assert_lt!(unsafe { reclaim(&vmo, pages[0], 0, EvictionAction::FollowHint) }, 2);
+        expect_true!(
+            make_private_attribution_counts(PAGE_SIZE, 0)
+                == vmo.get_attributed_memory_in_range(0, PAGE_SIZE)
+        );
+
+        // Accessing the page should move it out of the Isolate queue.
+        // SAFETY: `pages[0]` is attached to `vmo`.
+        expect_false!(unsafe { pmm::page_queues().debug_page_is_reclaim_isolate(pages[0]) });
+        // SAFETY: `pages[0]` is attached to `vmo`.
+        let queue = unsafe { pmm::page_queues().debug_page_is_reclaim(pages[0]) }
+            .expect("page is in reclaim queue");
+        expect_eq!(0, queue);
+
+        // Verify that the page can be rotated as normal.
+        pmm::page_queues().rotate_reclaim_queues();
+        // SAFETY: `pages[0]` is attached to `vmo`.
+        let queue = unsafe { pmm::page_queues().debug_page_is_reclaim(pages[0]) }
+            .expect("page is in reclaim queue");
+        expect_eq!(1, queue);
+
+        // Touching the page should move it back to the first queue.
+        unwrap_ok!(vmo.get_page_blocking(0, fault::flag::SW_FAULT));
+        // SAFETY: `pages[0]` is attached to `vmo`.
+        let queue = unsafe { pmm::page_queues().debug_page_is_reclaim(pages[0]) }
+            .expect("page is in reclaim queue");
+        expect_eq!(0, queue);
+
+        // We should be able to evict first page when told to override the hint.
+        // SAFETY: `pages[0]` is an `OBJECT`-state page attached to `vmo`, and no
+        // `VmCowPages` lock, spinlock, current-thread lock, or `ChainLockTransaction` is
+        // held in this test thread.
+        assert_ge!(unsafe { reclaim(&vmo, pages[0], 0, EvictionAction::IgnoreHint) }, 1);
+        expect_true!(AttributionCounts::zero() == vmo.get_attributed_memory_in_range(0, PAGE_SIZE));
+
+        // Re-supply pages.
+        let mut pages = unwrap_ok!(supply_pager_vmo_pages::<2>(&vmo, 0));
+
+        // Hint that second page is always needed.
+        assert_ok!(vmo.hint_range(PAGE_SIZE, PAGE_SIZE, EvictionHint::AlwaysNeed));
+        // If the page was loaned, it will be replaced with a non-loaned page now.
+        pages[1] =
+            vmo.debug_get_page(PAGE_SIZE).expect("vmo should have a page at offset PAGE_SIZE");
+        let _ = pages;
+    }
+
+    /// Tests `hint_range(AlwaysNeed)` evicts loaned pages.
+    #[test]
+    fn vmo_always_need_evicts_loaned_test() {
+        let _scanner_disable = AutoVmScannerDisable::new();
+
+        // Depending on which loaned page we get, it may not still be loaned at
+        // the time `hint_range()` is called, so try a few times and make sure we
+        // see non-loaned after `hint_range()` for all the tries.
+        let try_count = 30;
+        for _try_ordinal in 0..try_count {
+            let _enable_loaning = ScopedLoaningEnabled::new(true);
+
+            // create a contiguous VMO so that we are guaranteed to have a place to borrow from
+            let contiguous_vmo = unwrap_ok!(VmObjectPaged::create_contiguous(
+                ALLOC_FLAG_ANY,
+                PAGE_SIZE,
+                /*alignment_log2*/ 0
+            ));
+            assert_ok!(contiguous_vmo.decommit_range(0, PAGE_SIZE));
+
+            // we will replace the only page in vmo with a loaned page
+            let (vmo, [before_page]) = unwrap_ok!(make_committed_pager_vmo(
+                /*trap_dirty*/ false, /*resizable*/ false
+            ));
+            let offset = 0;
+            let cow_pages = vmo.debug_get_cow_pages().expect("paged VMO has backing cow pages");
+            assert_ok!(cow_pages.replace_page_with_loaned(before_page, offset));
+            // The call to `replace_page_with_loaned` may loan vmo's page to a VMO that's
+            // not contiguous_vmo. So, it might get called back, and the rest of the
+            // test must tolerate the vmo's page becoming unloaned at any time.
+
+            // Hint that the page is always needed.
+            assert_ok!(vmo.hint_range(0, PAGE_SIZE, EvictionHint::AlwaysNeed));
+
+            // If the page was still loaned, it will be replaced with a non-loaned page now.
+            let page =
+                vmo.debug_get_page(0).expect("vmo should have a page at offset 0 after hint_range");
+
+            assert_false!(unsafe { page.is_loaned() });
+        }
+    }
+
+    /// Tests eviction hints on clones.
+    #[test]
+    fn vmo_eviction_hints_clone_test() {
+        let _scanner_disable = AutoVmScannerDisable::new();
+
+        // Create a pager-backed VMO with two pages. We will fork a page in a clone later.
+        let (vmo, mut pages) = unwrap_ok!(make_committed_pager_vmo::<2>(
+            /*trap_dirty=*/ false, /*resizable=*/ false
+        ));
+
+        // Newly created pages should be in the first pager backed page queue.
+        // SAFETY: `pages[0]` is attached to `vmo`.
+        let queue = unsafe { pmm::page_queues().debug_page_is_reclaim(pages[0]) }
+            .expect("page is in reclaim queue");
+        expect_eq!(0, queue);
+        // SAFETY: `pages[1]` is attached to `vmo`.
+        let queue = unsafe { pmm::page_queues().debug_page_is_reclaim(pages[1]) }
+            .expect("page is in reclaim queue");
+        expect_eq!(0, queue);
+
+        // Create a clone.
+        let clone = unwrap_ok!(vmo.create_clone(
+            Resizability::NonResizable,
+            SnapshotType::OnWrite,
+            0,
+            2 * PAGE_SIZE,
+            true
+        ));
+
+        // Use the clone to perform a bunch of hinting operations on the first page.
+        // Hint that the page is not needed.
+        assert_ok!(clone.hint_range(0, PAGE_SIZE, EvictionHint::DontNeed));
+
+        // The page should now have moved to the Isolate queue.
+        // SAFETY: `pages[0]` is attached to `vmo`.
+        expect_false!(unsafe { pmm::page_queues().debug_page_is_reclaim(pages[0]) }.is_some());
+        // SAFETY: `pages[0]` is attached to `vmo`.
+        expect_true!(unsafe { pmm::page_queues().debug_page_is_reclaim_isolate(pages[0]) });
+
+        // Hint that the page is always needed.
+        assert_ok!(clone.hint_range(0, PAGE_SIZE, EvictionHint::AlwaysNeed));
+
+        // If the page was loaned, it will be replaced with a non-loaned page now.
+        pages[0] = vmo.debug_get_page(0).expect("vmo should have a page at offset 0");
+
+        // The page should now have moved to the first LRU queue.
+        // SAFETY: `pages[0]` is attached to `vmo`.
+        expect_false!(unsafe { pmm::page_queues().debug_page_is_reclaim_isolate(pages[0]) });
+        // SAFETY: `pages[0]` is attached to `vmo`.
+        let queue = unsafe { pmm::page_queues().debug_page_is_reclaim(pages[0]) }
+            .expect("page is in reclaim queue");
+        expect_eq!(0, queue);
+
+        // Evicting the page should fail.
+        // SAFETY: `pages[0]` is an `OBJECT`-state page attached to `vmo`, and no
+        // `VmCowPages` lock, spinlock, current-thread lock, or `ChainLockTransaction` is
+        // held in this test thread.
+        assert_lt!(unsafe { reclaim(&vmo, pages[0], 0, EvictionAction::FollowHint) }, 2);
+        expect_true!(
+            make_private_attribution_counts(PAGE_SIZE, 0)
+                == vmo.get_attributed_memory_in_range(0, PAGE_SIZE)
+        );
+
+        // Hinting should also work via a clone of a clone.
+        let clone2 = unwrap_ok!(clone.create_clone(
+            Resizability::NonResizable,
+            SnapshotType::OnWrite,
+            0,
+            2 * PAGE_SIZE,
+            true
+        ));
+
+        // Hint that the page is not needed.
+        assert_ok!(clone2.hint_range(0, PAGE_SIZE, EvictionHint::DontNeed));
+
+        // The page should now have moved to the Isolate queue.
+        // SAFETY: `pages[0]` is attached to `vmo`.
+        expect_false!(unsafe { pmm::page_queues().debug_page_is_reclaim(pages[0]) }.is_some());
+        // SAFETY: `pages[0]` is attached to `vmo`.
+        expect_true!(unsafe { pmm::page_queues().debug_page_is_reclaim_isolate(pages[0]) });
+
+        // Hint that the page is always needed.
+        assert_ok!(clone2.hint_range(0, PAGE_SIZE, EvictionHint::AlwaysNeed));
+
+        // If the page was loaned, it will be replaced with a non-loaned page now.
+        pages[0] = vmo.debug_get_page(0).expect("vmo should have a page at offset 0");
+
+        // The page should now have moved to the first LRU queue.
+        // SAFETY: `pages[0]` is attached to `vmo`.
+        expect_false!(unsafe { pmm::page_queues().debug_page_is_reclaim_isolate(pages[0]) });
+        // SAFETY: `pages[0]` is attached to `vmo`.
+        let queue = unsafe { pmm::page_queues().debug_page_is_reclaim(pages[0]) }
+            .expect("page is in reclaim queue");
+        expect_eq!(0, queue);
+
+        // Evicting the page should fail.
+        // SAFETY: `pages[0]` is an `OBJECT`-state page attached to `vmo`, and no
+        // `VmCowPages` lock, spinlock, current-thread lock, or `ChainLockTransaction` is
+        // held in this test thread.
+        assert_lt!(unsafe { reclaim(&vmo, pages[0], 0, EvictionAction::FollowHint) }, 2);
+        expect_true!(
+            make_private_attribution_counts(PAGE_SIZE, 0)
+                == vmo.get_attributed_memory_in_range(0, PAGE_SIZE)
+        );
+
+        // Re supply the second page, in case it was evicted.
+        let [second_page] = unwrap_ok!(supply_pager_vmo_pages(&vmo, 1));
+        pages[1] = second_page;
+
+        // SAFETY: `pages[1]` is attached to `vmo`.
+        expect_true!(unsafe { pmm::page_queues().debug_page_is_reclaim(pages[1]) }.is_some());
+
+        // Verify that hinting still works via the parent VMO.
+        // Hint that the page is not needed again.
+        assert_ok!(vmo.hint_range(0, PAGE_SIZE, EvictionHint::DontNeed));
+
+        // The page should now have moved to the Isolate queue.
+        // SAFETY: `pages[0]` is attached to `vmo`.
+        expect_false!(unsafe { pmm::page_queues().debug_page_is_reclaim(pages[0]) }.is_some());
+        // SAFETY: `pages[0]` is attached to `vmo`.
+        expect_true!(unsafe { pmm::page_queues().debug_page_is_reclaim_isolate(pages[0]) });
+
+        // Fork the page in the clone. And make sure hints no longer apply.
+        let data: u64 = 0xff;
+        assert_ok!(clone.write(0, &data.to_ne_bytes()));
+        expect_true!(
+            make_private_attribution_counts(PAGE_SIZE, 0) == clone.get_attributed_memory()
+        );
+        expect_true!(verify_continuous_attribution_bytes(&clone, PAGE_SIZE));
+
+        // The write will have moved the page to the first page queue, because the page is still
+        // accessed in order to perform the fork. So hint using the parent again to move to the
+        // Isolate queue.
+        assert_ok!(vmo.hint_range(0, PAGE_SIZE, EvictionHint::DontNeed));
+
+        // The page should now have moved to the Isolate queue.
+        // SAFETY: `pages[0]` is attached to `vmo`.
+        expect_false!(unsafe { pmm::page_queues().debug_page_is_reclaim(pages[0]) }.is_some());
+        // SAFETY: `pages[0]` is attached to `vmo`.
+        expect_true!(unsafe { pmm::page_queues().debug_page_is_reclaim_isolate(pages[0]) });
+
+        // Hint that the page is always needed via the clone.
+        assert_ok!(clone.hint_range(0, PAGE_SIZE, EvictionHint::AlwaysNeed));
+
+        // The page should still be in the Isolate queue.
+        // SAFETY: `pages[0]` is attached to `vmo`.
+        expect_false!(unsafe { pmm::page_queues().debug_page_is_reclaim(pages[0]) }.is_some());
+        // SAFETY: `pages[0]` is attached to `vmo`.
+        expect_true!(unsafe { pmm::page_queues().debug_page_is_reclaim_isolate(pages[0]) });
+
+        // Hint that the page is always needed via the second level clone.
+        assert_ok!(clone2.hint_range(0, PAGE_SIZE, EvictionHint::AlwaysNeed));
+
+        // This should move the page out of the the Isolate queue. Since we forked the page in the
+        // intermediate clone *after* this clone was created, it will still refer to the original
+        // page, which is the same as the page in the root.
+        // SAFETY: `pages[0]` is attached to `vmo`.
+        expect_true!(unsafe { pmm::page_queues().debug_page_is_reclaim(pages[0]) }.is_some());
+        // SAFETY: `pages[0]` is attached to `vmo`.
+        expect_false!(unsafe { pmm::page_queues().debug_page_is_reclaim_isolate(pages[0]) });
+
+        // Create another clone that sees the forked page.
+        // Hinting through this clone should have no effect, since it will see the forked page.
+        let clone3 = unwrap_ok!(clone.create_clone(
+            Resizability::NonResizable,
+            SnapshotType::OnWrite,
+            0,
+            2 * PAGE_SIZE,
+            true
+        ));
+
+        // Move the page back to the Isolate queue first.
+        assert_ok!(vmo.hint_range(0, PAGE_SIZE, EvictionHint::DontNeed));
+
+        // The page should now have moved to the Isolate queue.
+        // SAFETY: `pages[0]` is attached to `vmo`.
+        expect_false!(unsafe { pmm::page_queues().debug_page_is_reclaim(pages[0]) }.is_some());
+        // SAFETY: `pages[0]` is attached to `vmo`.
+        expect_true!(unsafe { pmm::page_queues().debug_page_is_reclaim_isolate(pages[0]) });
+
+        // Hint through clone3.
+        assert_ok!(clone3.hint_range(0, PAGE_SIZE, EvictionHint::AlwaysNeed));
+
+        // The page should still be in the Isolate queue.
+        // SAFETY: `pages[0]` is attached to `vmo`.
+        expect_false!(unsafe { pmm::page_queues().debug_page_is_reclaim(pages[0]) }.is_some());
+        // SAFETY: `pages[0]` is attached to `vmo`.
+        expect_true!(unsafe { pmm::page_queues().debug_page_is_reclaim_isolate(pages[0]) });
+
+        // Hint on the second page using clone3. This page hasn't been forked by the intermediate
+        // clone. So clone3 should still be able to see the root page.
+        // First verify that the page is still in queue 0.
+        // SAFETY: `pages[1]` is attached to `vmo`.
+        let queue = unsafe { pmm::page_queues().debug_page_is_reclaim(pages[1]) }
+            .expect("page is in reclaim queue");
+        expect_eq!(0, queue);
+
+        // Hint DontNeed through clone 3.
+        assert_ok!(clone3.hint_range(PAGE_SIZE, PAGE_SIZE, EvictionHint::DontNeed));
+
+        // The page should have moved to the Isolate queue.
+        // SAFETY: `pages[1]` is attached to `vmo`.
+        expect_false!(unsafe { pmm::page_queues().debug_page_is_reclaim(pages[1]) }.is_some());
+        // SAFETY: `pages[1]` is attached to `vmo`.
+        expect_true!(unsafe { pmm::page_queues().debug_page_is_reclaim_isolate(pages[1]) });
+    }
+
+    /// Tests unloaning and evicting loaned pages from VMOs.
+    #[test]
+    fn vmo_unloan_test() {
+        // Disable the page scanner as this test would be flaky if our pages get evicted by someone
+        // else.
+        let _scanner_disable = AutoVmScannerDisable::new();
+
+        let _enable_loaning = ScopedLoaningEnabled::new(true);
+
+        let contiguous_vmo =
+            unwrap_ok!(VmObjectPaged::create_contiguous(ALLOC_FLAG_ANY, 2 * PAGE_SIZE, 0));
+        assert_ok!(contiguous_vmo.decommit_range(0, 2 * PAGE_SIZE));
+
+        let (vmo, [page]) = unwrap_ok!(make_committed_pager_vmo(
+            /*trap_dirty=*/ false, /*resizable=*/ false
+        ));
+        let cow_pages = vmo.debug_get_cow_pages().expect("paged VMO has backing cow pages");
+        assert_ok!(cow_pages.replace_page_with_loaned(page, 0));
+        let page = vmo.debug_get_page(0).expect("vmo should have a page at offset 0");
+        assert_true!(unsafe { page.is_loaned() });
+
+        let (vmo2, [page2]) = unwrap_ok!(make_committed_pager_vmo(
+            /*trap_dirty=*/ false, /*resizable=*/ false
+        ));
+        assert_ok!(
+            vmo2.debug_get_cow_pages()
+                .expect("paged VMO has backing cow pages")
+                .replace_page_with_loaned(page2, 0)
+        );
+        let page2 = vmo2.debug_get_page(0).expect("vmo2 should have a page at offset 0");
+        assert_true!(unsafe { page2.is_loaned() });
+
+        // Shouldn't be able to evict pages from the wrong VMO.
+        // SAFETY: For this and the calls below, `vmo` and `vmo2` are backed by a user pager
+        // (`make_committed_pager_vmo`), and the test holds no lock and runs on a thread that can
+        // block (it commits and pins pages).
+        assert_false!(unsafe { evict_loaned_page(&vmo, page2, 0) });
+        // SAFETY: As above.
+        assert_false!(unsafe { evict_loaned_page(&vmo2, page, 0) });
+
+        // Evicting a loaned page should drop the number of committed pages.
+        expect_true!(make_private_attribution_counts(PAGE_SIZE, 0) == vmo2.get_attributed_memory());
+        expect_true!(verify_continuous_attribution_bytes(vmo2.vmo(), PAGE_SIZE));
+        // SAFETY: As above.
+        assert_true!(unsafe { evict_loaned_page(&vmo2, page2, 0) });
+        expect_true!(AttributionCounts::zero() == vmo2.get_attributed_memory());
+        expect_true!(verify_continuous_attribution_bytes(vmo2.vmo(), 0));
+
+        // Pinned pages should not be evictable.
+        expect_ok!(vmo.commit_range_pinned(0, PAGE_SIZE, false));
+        // SAFETY: As above.
+        assert_false!(unsafe { evict_loaned_page(&vmo, page, 0) });
+        vmo.unpin(0, PAGE_SIZE);
+    }
+
+    /// Tests that replacing a page at an offset that is not page aligned fails.
+    #[test]
+    fn vmo_replace_page_unaligned_offset_test() {
+        // Disable the page scanner as this test would be flaky if our pages get evicted by someone
+        // else.
+        let _scanner_disable = AutoVmScannerDisable::new();
+
+        let (vmo, [page]) = unwrap_ok!(make_committed_pager_vmo(
+            /*trap_dirty=*/ false, /*resizable=*/ false
+        ));
+        let cow_pages = vmo.debug_get_cow_pages().expect("paged VMO has backing cow pages");
+
+        // `page` is committed at offset 0, which each of these offsets rounds down to, and the
+        // replacement must still fail with `Status::NOT_FOUND`.
+        let mut page_request = AnonymousPageRequest::new();
+        for offset in [1, PAGE_SIZE / 2, PAGE_SIZE - 1] {
+            expect_err!(cow_pages.replace_page_with_loaned(page, offset), Status::NOT_FOUND);
+            expect_err!(
+                cow_pages.replace_page(page, offset, ReplaceTarget::NonLoaned(&mut page_request)),
+                Status::NOT_FOUND
+            );
+        }
+        // The page was not replaced.
+        expect_true!(Some(page) == vmo.debug_get_page(0));
+
+        // The same replacement succeeds at the page aligned offset.
+        let new_page = loop {
+            match cow_pages.replace_page(page, 0, ReplaceTarget::NonLoaned(&mut page_request)) {
+                Err(Status::SHOULD_WAIT) => {
+                    assert_ok!(page_request.allocate(true));
+                }
+                res => break unwrap_ok!(res),
+            }
+        };
+        expect_true!(new_page != page);
+        expect_true!(Some(new_page) == vmo.debug_get_page(0));
+    }
+
+    /// Tests that replacing a page in a contiguous VMO is not supported.
+    #[test]
+    fn vmo_replace_page_contiguous_test() {
+        let _scanner_disable = AutoVmScannerDisable::new();
+
+        let vmo = unwrap_ok!(VmObjectPaged::create_contiguous(ALLOC_FLAG_ANY, PAGE_SIZE, 0));
+        let cow_pages = vmo.debug_get_cow_pages().expect("paged VMO has backing cow pages");
+        let page = vmo.debug_get_page(0).expect("contiguous VMO has page at offset 0");
+
+        let mut page_request = AnonymousPageRequest::new();
+        expect_err!(
+            cow_pages.replace_page(page, 0, ReplaceTarget::NonLoaned(&mut page_request)),
+            Status::NOT_SUPPORTED
+        );
+        expect_err!(cow_pages.replace_page_with_loaned(page, 0), Status::NOT_SUPPORTED);
+        expect_true!(Some(page) == vmo.debug_get_page(0));
+    }
+
+    /// # Safety
+    ///
+    /// Must be able to get the paddr for `page`.
+    unsafe fn is_page_zero(page: VmPagePtr) -> bool {
+        // SAFETY: We can obtain the paddr for `page`.
+        let base: *const u64 = paddr_to_physmap(unsafe { page.paddr() }).0 as *const u64;
+        let len = PAGE_SIZE_USIZE / core::mem::size_of::<u64>();
+        // SAFETY: `base` is page-aligned (which satisfies u64 alignment) and contains
+        // `len * size_of::<u64>() == PAGE_SIZE_USIZE` bytes.
+        let page_slice: &[u64] = unsafe { slice::from_raw_parts(base, len) };
+        for &word in page_slice {
+            if word != 0 {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Tests that ZeroRange does not remove pinned pages.
+    #[test]
+    fn vmo_zero_pinned_test() {
+        // Tests that ZeroRange does not remove pinned pages. Regression test for
+        // https://fxbug.dev/42052452.
+
+        // Create a non pager-backed VMO.
+        let vmo = unwrap_ok!(VmObjectPaged::create(pmm::ALLOC_FLAG_ANY, 0, PAGE_SIZE));
+
+        // Pin the page for write.
+        assert_ok!(vmo.commit_range_pinned(0, PAGE_SIZE, true));
+
+        // Write non-zero content to the page.
+        let page = vmo.debug_get_page(0).expect("page must exist");
+        let ptr: *mut u8 = paddr_to_physmap(unsafe { page.paddr() }).0 as *mut u8;
+        // SAFETY: `ptr` points to the kernel physmap for a valid committed page.
+        unsafe { *ptr = 0xff };
+
+        // Zero the page and check that it is not removed.
+        assert_ok!(vmo.zero_range(0, PAGE_SIZE));
+        expect_true!(Some(page) == vmo.debug_get_page(0));
+
+        // The page should be zero.
+        // SAFETY: We can obtain the paddr for `page`.
+        expect_true!(unsafe { is_page_zero(page) });
+
+        vmo.unpin(0, PAGE_SIZE);
+
+        // Create a pager-backed VMO.
+        let (pager_vmo, [_old_page]) = unwrap_ok!(make_committed_pager_vmo(
+            /*trap_dirty=*/ false, /*resizable=*/ true,
+        ));
+
+        // Pin the page for write.
+        assert_ok!(pager_vmo.commit_range_pinned(0, PAGE_SIZE, true));
+
+        // Write non-zero content to the page. Lookup the page again, as pinning might have switched
+        // out the page if it was originally loaned.
+        let old_page = pager_vmo.debug_get_page(0).expect("page must exist");
+        let ptr: *mut u8 = paddr_to_physmap(unsafe { old_page.paddr() }).0 as *mut u8;
+        // SAFETY: `ptr` points to the kernel physmap for a valid committed page.
+        unsafe { *ptr = 0xff };
+
+        // Zero the page and check that it is not removed.
+        assert_ok!(pager_vmo.zero_range(0, PAGE_SIZE));
+        expect_true!(Some(old_page) == pager_vmo.debug_get_page(0));
+
+        // The page should be zero.
+        // SAFETY: We can obtain the paddr for `old_page`.
+        expect_true!(unsafe { is_page_zero(old_page) });
+
+        // Resize the VMO up, and pin a page in the newly extended range.
+        assert_ok!(pager_vmo.resize(2 * PAGE_SIZE));
+        assert_ok!(pager_vmo.commit_range_pinned(PAGE_SIZE, PAGE_SIZE, true));
+
+        // Write non-zero content to the page.
+        let new_page = pager_vmo.debug_get_page(PAGE_SIZE).expect("page must exist");
+        let ptr: *mut u8 = paddr_to_physmap(unsafe { new_page.paddr() }).0 as *mut u8;
+        // SAFETY: `ptr` points to the kernel physmap for a valid committed page.
+        unsafe { *ptr = 0xff };
+
+        // Zero the new page, and ensure that it is not removed.
+        assert_ok!(pager_vmo.zero_range(PAGE_SIZE, PAGE_SIZE));
+        expect_true!(Some(new_page) == pager_vmo.debug_get_page(PAGE_SIZE));
+
+        // The page should be zero.
+        // SAFETY: We can obtain the paddr for `new_page`.
+        expect_true!(unsafe { is_page_zero(new_page) });
+
+        pager_vmo.unpin(0, 2 * PAGE_SIZE);
+    }
+
+    /// Tests partial-page zeroing through a slice of a contiguous VMO.
+    #[test]
+    fn vmo_contiguous_slice_zero_partial_page_test() {
+        let _scanner_disable = AutoVmScannerDisable::new();
+        let _loaning_enabled = ScopedLoaningEnabled::new(true);
+
+        const CHUNK_LEN: usize = 256;
+        let fill = [0xffu8; CHUNK_LEN];
+
+        for policy in [ARCH_MMU_FLAG_CACHED, ARCH_MMU_FLAG_UNCACHED] {
+            let vmo =
+                unwrap_ok!(VmObjectPaged::create_contiguous(ALLOC_FLAG_ANY, 2 * PAGE_SIZE, 0));
+
+            // Fill parent page 1 while cached so any cached->uncached transition cleans and
+            // invalidates the page to RAM.
+            for offset in (0..PAGE_SIZE_USIZE).step_by(CHUNK_LEN) {
+                assert_ok!(vmo.write(PAGE_SIZE + offset as u64, &fill));
+            }
+            let paddr_before = unwrap_ok!(vmo.lookup_contiguous(PAGE_SIZE, PAGE_SIZE));
+
+            // SAFETY: `vmo` is backed by regular RAM and neither `vmo` nor `slice` is ever
+            // mapped, so no future mappings can introduce conflicting memory attributes.
+            assert_ok!(unsafe { vmo.set_mapping_cache_policy(policy) });
+
+            let slice = unwrap_ok!(vmo.create_child_slice(PAGE_SIZE, PAGE_SIZE, false));
+
+            // Decommit parent page 0 so parent offset 0 (the untranslated offset matching slice
+            // offset 0) is loaned/absent while the slice's own page (parent page 1) remains
+            // committed and non-zero.
+            assert_ok!(vmo.decommit_range(0, PAGE_SIZE));
+            expect_true!(vmo.debug_get_page(0).is_none());
+
+            const ZERO_LEN: usize = 16;
+            let res = slice.zero_range(0, ZERO_LEN as u64);
+
+            let paddr_after = unwrap_ok!(vmo.lookup_contiguous(PAGE_SIZE, PAGE_SIZE));
+            expect_eq!(paddr_before.0, paddr_after.0);
+
+            let read_ptr: *const u8 = paddr_to_physmap_ptr(paddr_after);
+            // SAFETY: `read_ptr` is a non-null, page-aligned physmap pointer to a single
+            // committed RAM page (`PAGE_SIZE_USIZE <= isize::MAX`, no wraparound) owned by live
+            // `vmo` with `_scanner_disable` active. Every byte was initialized as a valid `u8`,
+            // and nothing mutates the page while `bytes` is live.
+            let bytes = unsafe { slice::from_raw_parts(read_ptr, PAGE_SIZE_USIZE) };
+
+            if policy == ARCH_MMU_FLAG_CACHED {
+                expect_ok!(res);
+                expect_true!(bytes[..ZERO_LEN].iter().all(|&b| b == 0));
+                expect_true!(bytes[ZERO_LEN..].iter().all(|&b| b == 0xff));
+            } else {
+                expect_err!(res, Status::BAD_STATE);
+                expect_true!(bytes.iter().all(|&b| b == 0xff));
+            }
+        }
+    }
+
+    /// Tests VMO page reclamation.
+    #[test]
+    fn vmo_reclamation_test() {
+        let _scanner_disable = AutoVmScannerDisable::new();
+
+        const NUM_PAGES: usize = 2;
+        let alloc_size = (NUM_PAGES as u64) * PAGE_SIZE;
+
+        let (vmo, [page]) = unwrap_ok!(make_committed_pager_vmo(
+            /*trap_dirty=*/ false, /*resizable=*/ false
+        ));
+
+        // Reclamation should drop the number of committed pages.
+        expect_true!(make_private_attribution_counts(PAGE_SIZE, 0) == vmo.get_attributed_memory());
+        expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), PAGE_SIZE));
+        // SAFETY: `page` is an `OBJECT`-state page attached to `vmo`, and no `VmCowPages`
+        // lock, spinlock, current-thread lock, or `ChainLockTransaction` is held in this
+        // test thread.
+        assert_eq!(unsafe { reclaim(&vmo, page, 0, EvictionAction::FollowHint) }, 1);
+        expect_true!(AttributionCounts::zero() == vmo.get_attributed_memory());
+        expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), 0));
+        expect_gt!(vmo.reclamation_event_count(), 0);
+
+        // Pinned pages should not be reclaimable.
+        let (vmo, pages) = unwrap_ok!(make_committed_pager_vmo::<NUM_PAGES>(
+            /*trap_dirty=*/ false, /*resizable=*/ false
+        ));
+
+        expect_ok!(vmo.commit_range_pinned(0, alloc_size / 2, false));
+        // SAFETY: `pages[0]` is an `OBJECT`-state page attached to `vmo`, and no
+        // `VmCowPages` lock, spinlock, current-thread lock, or `ChainLockTransaction` is
+        // held in this test thread.
+        assert_le!(unsafe { reclaim(&vmo, pages[0], 0, EvictionAction::FollowHint) }, 2);
+        vmo.unpin(0, alloc_size / 2);
+
+        // Trying to reclaim from a VMO with no pages in isolate is considered an 'evict accesed'
+        // failure.
+        let (vmo, pages) = unwrap_ok!(make_committed_pager_vmo::<NUM_PAGES>(
+            /*trap_dirty=*/ false, /*resizable=*/ false
+        ));
+
+        for &page in &pages {
+            // SAFETY: `page` is attached to `vmo`.
+            expect_false!(unsafe { PageQueues::is_page_reclaimable(page) });
+        }
+
+        // SAFETY: `compressor` is `None`, and no `VmCowPages` lock, spinlock, current-thread lock,
+        // or `ChainLockTransaction` is held in this test thread.
+        let reclaimed = unsafe {
+            vmo.debug_get_cow_pages().expect("paged VMO has backing cow pages").reclaim_page(
+                pages[0],
+                0,
+                EvictionAction::FollowHint,
+                None,
+            )
+        };
+
+        expect_true!(reclaimed.is_err());
+        expect_eq!(reclaimed.unwrap_err(), VmCowReclaimFailure::EvictAccessed);
+    }
+
+    /// Tests PinnedVmObject creation, move semantics, and RAII unpinning.
+    #[test]
+    fn vmo_pinned_wrapper_test() {
+        // Porting note: This is a verbatim conversion of the C++ test `vmo_pinned_wrapper_test`.
+        // It preserves move and assignment constructs from the C++ source that are trivial in Rust.
+
+        {
+            let vmo = unwrap_ok!(VmObjectPaged::create(ALLOC_FLAG_ANY, 0, PAGE_SIZE));
+            let vmo = VmObjectPaged::into_vm_object(vmo);
+
+            let mut pinned = unwrap_ok!(PinnedVmObject::create(vmo.clone(), 0, PAGE_SIZE, true));
+            pinned = unwrap_ok!(PinnedVmObject::create(vmo, 0, PAGE_SIZE, true));
+            drop(pinned);
+        }
+
+        {
+            let vmo = unwrap_ok!(VmObjectPaged::create(ALLOC_FLAG_ANY, 0, PAGE_SIZE));
+            let vmo = VmObjectPaged::into_vm_object(vmo);
+
+            let mut pinned = Some(unwrap_ok!(PinnedVmObject::create(vmo, 0, PAGE_SIZE, true)));
+            assert!(pinned.is_some());
+            let empty: Option<PinnedVmObject> = None;
+            pinned = empty;
+            drop(pinned);
+        }
+
+        {
+            let vmo = unwrap_ok!(VmObjectPaged::create(ALLOC_FLAG_ANY, 0, PAGE_SIZE));
+            let vmo = VmObjectPaged::into_vm_object(vmo);
+
+            let pinned = unwrap_ok!(PinnedVmObject::create(vmo, 0, PAGE_SIZE, true));
+            let mut empty: Option<PinnedVmObject> = None;
+            assert!(empty.is_none());
+            empty = Some(pinned);
+            drop(empty);
+        }
+
+        {
+            let vmo = unwrap_ok!(VmObjectPaged::create(ALLOC_FLAG_ANY, 0, PAGE_SIZE));
+            let vmo = VmObjectPaged::into_vm_object(vmo);
+
+            let mut pinned1 = unwrap_ok!(PinnedVmObject::create(vmo.clone(), 0, PAGE_SIZE, true));
+            let pinned2 = unwrap_ok!(PinnedVmObject::create(vmo, 0, PAGE_SIZE, true));
+            pinned1 = pinned2;
+            drop(pinned1);
+        }
+    }
+
+    /// Tests zeroing a range that has pages mapped in the kernel after committed pages.
+    #[test]
+    fn vmo_zero_partially_pinned_range_test() {
+        // Regression test for https://fxbug.dev/504708573. Attempt to zero a range that has pages
+        // mapped in the kernel after committed pages.
+
+        // Ensure that we do not compress pages before ZeroRange acquires the VmCowPage lock, as
+        // this would prevent the unmap round-up optimization from being triggered.
+        let _scanner_disable = AutoVmScannerDisable::new();
+
+        let test_vmo = subtest!(|vmo: RefPtr<VmObject>| {
+            // Commit a page to force an unmap when the range is zeroed.
+            assert_ok!(vmo.commit_range(0, PAGE_SIZE));
+
+            let ka = VmAspace::kernel_aspace();
+            // SAFETY: The flags and range are appropriate for creating this mapping.
+            let ptr = unwrap_ok!(unsafe {
+                ka.map_object_internal(
+                    vmo.clone(),
+                    &const { NameArray::from_bytes(b"test") },
+                    /*offset=*/ PAGE_SIZE,
+                    /*size=*/ PAGE_SIZE_USIZE,
+                    0,
+                    vmm_flag::COMMIT,
+                    ARCH_RW_FLAGS,
+                )
+            });
+            let _cleanup_mapping = DropGuard::new(ptr, |ptr| {
+                // SAFETY: `ptr` is in a mapping of the root VMAR whose whole VMO range is pinned
+                // by a pin this code owns, and nothing uses that mapping any more.
+                let res = unsafe { VmAspace::kernel_aspace().free_region(ptr.addr()) };
+                assert!(res.is_ok());
+            });
+
+            expect_ok!(vmo.zero_range(0, 2 * PAGE_SIZE));
+        });
+
+        {
+            let vmo = unwrap_ok!(VmObjectPaged::create(pmm::ALLOC_FLAG_ANY, 0, 2 * PAGE_SIZE));
+            expect_true!(test_vmo(VmObjectPaged::into_vm_object(vmo)));
+        }
+
+        {
+            let (vmo, _) = unwrap_ok!(make_committed_pager_vmo::<2>(
+                /*trap_dirty=*/ false, /*resizable=*/ false,
+            ));
+            expect_true!(test_vmo(VmObjectPaged::into_vm_object(vmo)));
+        }
+
+        {
+            let (vmo, _) = unwrap_ok!(make_committed_pager_vmo::<2>(
+                /*trap_dirty=*/ false, /*resizable=*/ false,
+            ));
+            let unidirectional_clone = unwrap_ok!(vmo.create_clone(
+                Resizability::NonResizable,
+                SnapshotType::OnWrite,
+                0,
+                2 * PAGE_SIZE,
+                false,
+            ));
+            expect_true!(test_vmo(unidirectional_clone));
+        }
+
+        {
+            // Same as above; use the parent instead of the child though.
+            let (vmo, _) = unwrap_ok!(make_committed_pager_vmo::<2>(
+                /*trap_dirty=*/ false, /*resizable=*/ false,
+            ));
+            let _unidirectional_clone = unwrap_ok!(vmo.create_clone(
+                Resizability::NonResizable,
+                SnapshotType::OnWrite,
+                0,
+                2 * PAGE_SIZE,
+                false,
+            ));
+            expect_true!(test_vmo(VmObjectPaged::into_vm_object(vmo)));
+        }
+
+        {
+            let vmo = unwrap_ok!(VmObjectPaged::create(pmm::ALLOC_FLAG_ANY, 0, 2 * PAGE_SIZE));
+            assert_ok!(vmo.commit_range(0, 2 * PAGE_SIZE));
+
+            let bidirectional_clone = unwrap_ok!(vmo.create_clone(
+                Resizability::NonResizable,
+                SnapshotType::Full,
+                0,
+                2 * PAGE_SIZE,
+                false,
+            ));
+            expect_true!(test_vmo(bidirectional_clone));
+        }
+    }
+
+    /// Tests that dirty pages cannot be deduped.
+    #[test]
+    fn vmo_dedup_dirty_test() {
+        let _scanner_disable = AutoVmScannerDisable::new();
+
+        let (vmo, [page]) = unwrap_ok!(make_committed_pager_vmo(false, false));
+
+        // Our page should now be in a pager backed page queue.
+        // SAFETY: `page` is attached to `vmo`.
+        expect_true!(unsafe { pmm::page_queues().debug_page_is_reclaim(page) }.is_some());
+
+        // The page is clean. We should be able to dedup the page.
+        // SAFETY: No `VmCowPages` lock, `paged_vmo_lock`, spinlock, current-thread lock, or
+        // `ChainLockTransaction` is held in this test thread.
+        expect_true!(unsafe { vmo.debug_get_cow_pages().unwrap().dedup_zero_page(page, 0) });
+
+        // No committed pages remaining.
+        expect_true!(AttributionCounts::zero() == vmo.get_attributed_memory());
+        expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), 0));
+
+        // Write to the page making it dirty.
+        let data = 0xffu8;
+        assert_ok!(vmo.write(0, &[data]));
+
+        // The page should now be dirty.
+        let page = vmo.debug_get_page(0).unwrap();
+        // SAFETY: `page` is attached to `vmo`.
+        expect_true!(unsafe { pmm::page_queues().debug_page_is_pager_backed_dirty(page) });
+
+        // We should not be able to dedup the page.
+        // SAFETY: No `VmCowPages` lock, `paged_vmo_lock`, spinlock, current-thread lock, or
+        // `ChainLockTransaction` is held in this test thread.
+        expect_false!(unsafe { vmo.debug_get_cow_pages().unwrap().dedup_zero_page(page, 0) });
+        expect_true!(make_private_attribution_counts(PAGE_SIZE, 0) == vmo.get_attributed_memory());
+        expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), PAGE_SIZE));
+    }
+
+    /// Tests that snapshot modified behaves as expected
+    #[test]
+    fn vmo_snapshot_modified_test() {
+        let _scanner_disable = AutoVmScannerDisable::new();
+
+        // Create 3 page, pager-backed VMO.
+        const NUM_PAGES: usize = 3;
+        let alloc_size = (NUM_PAGES as u64) * PAGE_SIZE;
+
+        let (vmo, _pages) = unwrap_ok!(make_committed_pager_vmo::<NUM_PAGES>(
+            /*trap_dirty=*/ false, /*resizable=*/ false
+        ));
+        vmo.vmo().set_user_id(42);
+
+        // Snapshot-modified all 3 pages of root.
+        let clone = unwrap_ok!(
+            vmo.create_clone(
+                Resizability::NonResizable,
+                SnapshotType::Modified,
+                0,
+                alloc_size,
+                false,
+            ),
+            "vmobject full clone\n"
+        );
+        clone.set_user_id(43);
+
+        // Hang another snapshot-modified clone off root that only sees the first page.
+        let clone2 = unwrap_ok!(
+            vmo.create_clone(
+                Resizability::NonResizable,
+                SnapshotType::Modified,
+                0,
+                PAGE_SIZE,
+                false,
+            ),
+            "vmobject partial clone\n"
+        );
+        clone2.set_user_id(44);
+
+        // Ensures all pages are attributed to the root VMO, and not the clones, as the root VMO is
+        // not a hidden node.
+        expect_true!(make_private_attribution_counts(alloc_size, 0) == vmo.get_attributed_memory());
+        expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), alloc_size));
+        expect_true!(AttributionCounts::zero() == clone.get_attributed_memory());
+        expect_true!(verify_continuous_attribution_bytes(&clone, 0));
+        expect_true!(AttributionCounts::zero() == clone2.get_attributed_memory());
+        expect_true!(verify_continuous_attribution_bytes(&clone2, 0));
+
+        // COW page into clone & check that it is attributed.
+        let data = 0xffu8;
+        assert_ok!(clone.write(0, &[data]));
+
+        expect_true!(
+            make_private_attribution_counts(PAGE_SIZE, 0) == clone.get_attributed_memory()
+        );
+        expect_true!(verify_continuous_attribution_bytes(&clone, PAGE_SIZE));
+
+        // Try to COW a page into clone2 that it doesn't see.
+        let status = clone2.write(PAGE_SIZE, &[data]);
+        assert_eq!(Status::OUT_OF_RANGE.into_raw(), Status::result_into_raw(status));
+
+        // Call snapshot-modified again on the full clone, which will create a hidden parent.
+        let snapshot = unwrap_ok!(
+            clone.create_clone(
+                Resizability::NonResizable,
+                SnapshotType::Modified,
+                0,
+                PAGE_SIZE * (NUM_PAGES as u64),
+                false,
+            ),
+            "vmobject snapshot-modified\n"
+        );
+
+        // Pages in hidden parent will be attributed to both children.
+        expect_true!(
+            (AttributionCounts {
+                uncompressed_bytes: PAGE_SIZE as usize,
+                scaled_uncompressed_bytes: FractionalBytes::from_fraction(PAGE_SIZE, 2),
+                ..AttributionCounts::zero()
+            }) == clone.get_attributed_memory()
+        );
+        expect_true!(
+            (AttributionCounts {
+                uncompressed_bytes: PAGE_SIZE as usize,
+                scaled_uncompressed_bytes: FractionalBytes::from_fraction(PAGE_SIZE, 2),
+                ..AttributionCounts::zero()
+            }) == snapshot.get_attributed_memory()
+        );
+
+        // Calling CreateClone directly with SnapshotAtLeastOnWrite should upgrade to
+        // snapshot-modified.
+        let _atleastonwrite = unwrap_ok!(
+            clone.create_clone(
+                Resizability::NonResizable,
+                SnapshotType::OnWrite,
+                0,
+                alloc_size,
+                false,
+            ),
+            "vmobject snapshot-at-least-on-write clone.\n"
+        );
+
+        // Create a slice of the first two pages of the root VMO.
+        let slice_size = 2 * PAGE_SIZE;
+        let slice = unwrap_ok!(vmo.create_child_slice(0, slice_size, false), "slice root vmo");
+        slice.set_user_id(45);
+
+        // The oot VMO should have 3 children at this point.
+        assert_eq!(vmo.vmo().num_children(), 3);
+
+        // Snapshot-modified of root-slice should work.
+        let slicesnapshot = unwrap_ok!(
+            slice.create_clone(
+                Resizability::NonResizable,
+                SnapshotType::Modified,
+                0,
+                slice_size,
+                false,
+            ),
+            "snapshot-modified root-slice\n"
+        );
+        slicesnapshot.set_user_id(46);
+
+        // At the VMO level, the slice should see the snapshot as a child.
+        assert_eq!(vmo.vmo().num_children(), 3);
+        assert_eq!(slice.num_children(), 1);
+
+        // The cow pages, however, should be hung off the root VMO.
+        let slicesnapshot_p = VmObject::downcast_paged(slicesnapshot.clone()).expect("is paged");
+        let vmo_cow_pages = vmo.debug_get_cow_pages().expect("vmo has cow pages");
+        let slicesnapshot_cow_pages =
+            slicesnapshot_p.debug_get_cow_pages().expect("slicesnapshot has cow pages");
+
+        assert_eq!(
+            slicesnapshot_cow_pages.debug_get_parent().map(|p| p.as_raw()).unwrap_or_default(),
+            vmo_cow_pages.as_raw()
+        );
+
+        // Create a slice of the clone of the root-slice.
+        let slicesnapshot_slice = unwrap_ok!(
+            slicesnapshot.create_clone(
+                Resizability::NonResizable,
+                SnapshotType::Modified,
+                0,
+                slice_size,
+                false,
+            ),
+            "slice snapshot-modified-root-slice\n"
+        );
+        slicesnapshot_slice.set_user_id(47);
+
+        // Check that snapshot-modified will work again on the snapshot-modified clone of the slice.
+        let slicesnapshot2 = unwrap_ok!(
+            slicesnapshot.create_clone(
+                Resizability::NonResizable,
+                SnapshotType::Modified,
+                0,
+                slice_size,
+                false,
+            ),
+            "snapshot-modified root-slice-snapshot\n"
+        );
+        slicesnapshot2.set_user_id(48);
+
+        // Create a slice of a clone
+        let cloneslice =
+            unwrap_ok!(clone.create_child_slice(0, slice_size, false), "slice root vmo");
+
+        // Snapshot-modified should not be allowed on a slice of a clone.
+        let status = cloneslice.create_clone(
+            Resizability::NonResizable,
+            SnapshotType::Modified,
+            0,
+            slice_size,
+            false,
+        );
+        assert_eq!(
+            Status::NOT_SUPPORTED.into_raw(),
+            Status::result_into_raw(status.map(|_| ())),
+            "snapshot-modified clone-slice\n"
+        );
+
+        // Tests that SnapshotModified will be upgraded to Snapshot when used on an anonymous VMO.
+        let anon_vmo = unwrap_ok!(VmObjectPaged::create(pmm::ALLOC_FLAG_ANY, 0, alloc_size));
+        anon_vmo.vmo().set_user_id(0x49);
+
+        let anon_clone = unwrap_ok!(anon_vmo.create_clone(
+            Resizability::NonResizable,
+            SnapshotType::Modified,
+            0,
+            PAGE_SIZE,
+            true,
+        ));
+        anon_clone.set_user_id(0x50);
+
+        // Check that a hidden, common cow pages was made.
+        let anon_clone_p = VmObject::downcast_paged(anon_clone.clone()).expect("is paged");
+        let anon_vmo_cow_pages = anon_vmo.debug_get_cow_pages().expect("anon_vmo has cow pages");
+        let anon_clone_cow_pages =
+            anon_clone_p.debug_get_cow_pages().expect("anon_clone has cow pages");
+
+        assert_eq!(
+            anon_clone_cow_pages.debug_get_parent().map(|p| p.as_raw()).unwrap_or_default(),
+            anon_vmo_cow_pages.debug_get_parent().map(|p| p.as_raw()).unwrap_or_default()
+        );
+
+        // Snapshot-modified should also be upgraded when used on a SNAPSHOT clone.
+        let anon_snapshot = unwrap_ok!(anon_clone.create_clone(
+            Resizability::NonResizable,
+            SnapshotType::Modified,
+            0,
+            PAGE_SIZE,
+            true,
+        ));
+        anon_snapshot.set_user_id(0x51);
+
+        // Snapshot-modified should not be allowed on a unidirectional chain of length > 2
+        let chain1 = unwrap_ok!(vmo.create_clone(
+            Resizability::NonResizable,
+            SnapshotType::OnWrite,
+            0,
+            PAGE_SIZE,
+            true,
+        ));
+        chain1.set_user_id(0x52);
+        let data1 = 42u64;
+        expect_ok!(chain1.write(0, &data1.to_ne_bytes()[..core::mem::size_of_val(&data)]));
+
+        let chain2 = unwrap_ok!(chain1.create_clone(
+            Resizability::NonResizable,
+            SnapshotType::OnWrite,
+            0,
+            PAGE_SIZE,
+            true,
+        ));
+        chain2.set_user_id(0x51);
+        let data2 = 43u64;
+        expect_ok!(chain2.write(0, &data2.to_ne_bytes()[..core::mem::size_of_val(&data)]));
+
+        let chain_snap = chain2.create_clone(
+            Resizability::NonResizable,
+            SnapshotType::Modified,
+            0,
+            PAGE_SIZE,
+            true,
+        );
+        assert_eq!(
+            Status::NOT_SUPPORTED.into_raw(),
+            Status::result_into_raw(chain_snap.map(|_| ())),
+            "snapshot-modified unidirectional chain\n"
+        );
+    }
+
+    /// Tests concurrent pinning of different ranges in a contiguous VMO with loaned pages.
+    #[test]
+    fn vmo_pin_race_loaned_test() {
+        // Regression test for https://fxbug.dev/42080926. Concurrent pinning of different ranges in
+        // a contiguous VMO that has its pages loaned.
+
+        let _scanner_disable = AutoVmScannerDisable::new();
+
+        let try_count = 5000;
+        for _try_ordinal in 0..try_count {
+            let _enable_loaning = ScopedLoaningEnabled::new(true);
+
+            const NUM_LOANED: usize = 10;
+            let contiguous_vmo = unwrap_ok!(VmObjectPaged::create_contiguous(
+                pmm::ALLOC_FLAG_ANY,
+                ((NUM_LOANED + 1) as u64) * PAGE_SIZE,
+                /*alignment_log2=*/ 0,
+            ));
+            let mut pages: [Option<VmPagePtr>; NUM_LOANED] = [None; NUM_LOANED];
+            for (i, page) in pages.iter_mut().enumerate() {
+                *page = contiguous_vmo.debug_get_page(((i + 1) as u64) * PAGE_SIZE);
+            }
+            let status = contiguous_vmo.decommit_range(PAGE_SIZE, (NUM_LOANED as u64) * PAGE_SIZE);
+            assert_true!(status.is_ok());
+
+            let mut iteration_count = 0;
+            let max_iterations = 1000;
+            let mut loaned = 0;
+            loop {
+                // Create a pager-backed VMO with a single page.
+                let (vmo, [page]) = unwrap_ok!(make_committed_pager_vmo(
+                    /*trap_dirty=*/ false, /*resizable=*/ false,
+                ));
+
+                // make_committed_pager_vmo is not enough to ensure vmo's only page is loaned.
+                // We must explicitly call replace_page_with_loaned.
+                let cow_pages = vmo.debug_get_cow_pages().expect("paged VMO has backing cow pages");
+                let offset = 0;
+                assert_ok!(cow_pages.replace_page_with_loaned(page, offset));
+
+                // vmo's page should be a new page since we replaced the old one with
+                // a loaned page.
+                let page = vmo.debug_get_page(0).expect("vmo should have a page at offset 0");
+
+                iteration_count += 1;
+                for &saved_page in &pages {
+                    if page == saved_page.expect("pages populated") {
+                        // SAFETY: `page` is attached to `vmo` and its loaned state is not mutated
+                        // in parallel.
+                        assert_true!(unsafe { page.is_loaned() });
+                        loaned += 1;
+                    }
+                }
+
+                if !(loaned < NUM_LOANED && iteration_count < max_iterations) {
+                    break;
+                }
+            }
+
+            // If we hit this iteration count, something almost certainly went wrong...
+            assert_true!(iteration_count < max_iterations);
+            assert_eq!(NUM_LOANED, loaned);
+
+            let mut threads: [Option<ThreadPtr>; NUM_LOANED] = [None; NUM_LOANED];
+            struct ThreadState {
+                vmo: *const VmObjectPaged,
+                index: usize,
+            }
+            let mut states =
+                [const { ThreadState { vmo: core::ptr::null(), index: 0 } }; NUM_LOANED];
+
+            extern "C" fn worker(arg: *mut c_void) -> i32 {
+                let state_ptr: *const ThreadState = arg.cast();
+                // SAFETY: `state_ptr` points to a valid, initialized `ThreadState` on the stack
+                // that outlives the thread.
+                let state = unsafe { state_ptr.as_ref_unchecked() };
+                // SAFETY: `state.vmo` points to `contiguous_vmo` which outlives the thread.
+                let vmo = unsafe { state.vmo.as_ref_unchecked() };
+
+                let status = if state.index == 0 {
+                    vmo.commit_range_pinned(0, 2 * PAGE_SIZE, false)
+                } else {
+                    vmo.commit_range_pinned(
+                        ((state.index + 1) as u64) * PAGE_SIZE,
+                        PAGE_SIZE,
+                        false,
+                    )
+                };
+                if status.is_err() {
+                    return -1;
+                }
+                0
+            }
+
+            for i in 0..NUM_LOANED {
+                states[i].vmo = &*contiguous_vmo;
+                states[i].index = i;
+                let state_ptr: *mut ThreadState = &mut states[i];
+                let arg: *mut c_void = state_ptr.cast();
+                // SAFETY: `worker` is a valid entry point and `arg` points to `states[i]` which
+                // outlives the thread.
+                threads[i] =
+                    Some(unwrap_ok!(unsafe { thread::create(c"worker".as_ptr(), worker, arg) }));
+            }
+
+            for thread in &threads {
+                // SAFETY: `thread` is a valid thread pointer and has not been joined or
+                // destroyed.
+                unsafe { thread.unwrap().resume() };
+            }
+
+            for thread in &threads {
+                // SAFETY: `thread` is a valid thread pointer and has not been joined yet.
+                let ret = unwrap_ok!(unsafe { thread.unwrap().join(InstantMono::INFINITE) });
+                expect_eq!(0, ret);
+            }
+
+            for (i, &page) in pages.iter().enumerate() {
+                expect_true!(page == contiguous_vmo.debug_get_page(((i + 1) as u64) * PAGE_SIZE));
+            }
+            contiguous_vmo.unpin(0, ((NUM_LOANED + 1) as u64) * PAGE_SIZE);
+        }
+    }
+
+    /// Tests that a `PageSource` takes a provider reference and releases it when destroyed.
+    #[test]
+    fn page_source_provider_ref_test() {
+        let provider = unwrap_ok!(StubPageProvider::new(false, false));
+        expect_eq!(1, provider.ref_count().ref_count_debug());
+        let src = unwrap_ok!(PageSource::create(provider.clone()));
+        expect_eq!(2, provider.ref_count().ref_count_debug());
+        src.close();
+        drop(src);
+        expect_eq!(1, provider.ref_count().ref_count_debug());
+    }
+
+    /// Tests supplying pages to a pager-backed VMO and its clones.
+    #[test]
+    fn vmo_pager_supply_test() {
+        let _scanner_disable = AutoVmScannerDisable::new();
+
+        const NUM_PAGES: usize = 4;
+        let alloc_size = (NUM_PAGES as u64) * PAGE_SIZE;
+        let half_size = alloc_size / 2;
+        let alloc_size_usize = NUM_PAGES * PAGE_SIZE_USIZE;
+        let half_size_usize = alloc_size_usize / 2;
+
+        // Aux VMO.
+        let aux_vmo = unwrap_ok!(VmObjectPaged::create(
+            pmm::ALLOC_FLAG_ANY,
+            VmObjectPaged::RESIZABLE,
+            alloc_size,
+        ));
+
+        // Pager-backed VMO.
+        let vmo = unwrap_ok!(make_uncommitted_pager_vmo(
+            NUM_PAGES, /*trap_dirty=*/ false, /*resizable=*/ false,
+        ));
+        vmo.vmo().set_user_id(0x42);
+
+        // Supply pager VMO with 2 pages of random data.
+        let mut buf_rand1 = Vector::<MaybeUninit<u8>>::new();
+        assert_true!(buf_rand1.resize_with(half_size_usize, MaybeUninit::uninit).is_ok());
+        let buf_rand1 = fill_region(0x77, &mut buf_rand1[..half_size_usize]);
+        assert_ok!(aux_vmo.write(0, &buf_rand1[..half_size_usize]));
+
+        stack_pin_init!(let sl = VmPageSpliceList::new());
+        expect_ok!(aux_vmo.take_pages(0, half_size, sl.as_mut()));
+        assert_ok!(vmo.supply_pages(0, half_size, sl.as_mut(), SupplyOptions::PagerSupply));
+        debug_assert!(sl.is_processed());
+
+        // Change data in aux vmo.
+        let mut buf_rand2 = Vector::<MaybeUninit<u8>>::new();
+        assert_true!(buf_rand2.resize_with(alloc_size_usize, MaybeUninit::uninit).is_ok());
+        let buf_rand2 = fill_region(0x88, &mut buf_rand2[..alloc_size_usize]);
+        expect_ok!(aux_vmo.write(0, &buf_rand2[..alloc_size_usize]));
+
+        // Supply 4 pages of new data to the VMO.
+        stack_pin_init!(let sl2 = VmPageSpliceList::new());
+        expect_ok!(aux_vmo.take_pages(0, alloc_size, sl2.as_mut()));
+        assert_ok!(vmo.supply_pages(0, alloc_size, sl2.as_mut(), SupplyOptions::PagerSupply));
+        debug_assert!(sl2.is_processed());
+
+        let mut buf_check = Vector::<MaybeUninit<u8>>::new();
+        assert_true!(buf_check.resize_with(alloc_size_usize, MaybeUninit::uninit).is_ok());
+        let buf_check_init = unwrap_ok!(vmo.read(0, &mut buf_check[..alloc_size_usize]));
+
+        // First two shouldn't have been overwritten.
+        let mut cmpres = buf_rand1[..half_size_usize] == buf_check_init[..half_size_usize];
+        expect_true!(cmpres);
+
+        // Second 2 pages should have new data.
+        cmpres = buf_rand2[half_size_usize..half_size_usize + half_size_usize]
+            == buf_check_init[half_size_usize..half_size_usize + half_size_usize];
+        expect_true!(cmpres);
+
+        // VMO should have 4 attributed pages.
+        expect_true!(
+            vmo.get_attributed_memory() == make_private_attribution_counts(4 * PAGE_SIZE, 0)
+        );
+
+        // Clone pager-backed VMO.
+        let clone = unwrap_ok!(vmo.create_clone(
+            Resizability::NonResizable,
+            SnapshotType::Modified,
+            0,
+            alloc_size,
+            true,
+        ));
+        clone.set_user_id(0x43);
+
+        // Vmo is attributed all pages
+        expect_true!(
+            vmo.get_attributed_memory() == make_private_attribution_counts(4 * PAGE_SIZE, 0)
+        );
+        expect_true!(clone.get_attributed_memory() == make_private_attribution_counts(0, 0));
+
+        // New random data in aux_vmo.
+        let mut buf_rand3 = Vector::<MaybeUninit<u8>>::new();
+        assert_true!(buf_rand3.resize_with(alloc_size_usize, MaybeUninit::uninit).is_ok());
+        let buf_rand3 = fill_region(0x99, &mut buf_rand3[..alloc_size_usize]);
+        expect_ok!(aux_vmo.write(0, &buf_rand3[..alloc_size_usize]));
+
+        // Supply 2 pages into the middle of the clone.
+        stack_pin_init!(let sl3 = VmPageSpliceList::new());
+        expect_ok!(aux_vmo.take_pages(PAGE_SIZE, half_size, sl3.as_mut()));
+        assert_ok!(clone.supply_pages(
+            PAGE_SIZE,
+            half_size,
+            sl3.as_mut(),
+            SupplyOptions::TransferData
+        ));
+        debug_assert!(sl3.is_processed());
+
+        // Clone is attributed both pages, VMO is unchanged.
+        expect_true!(
+            clone.get_attributed_memory() == make_private_attribution_counts(2 * PAGE_SIZE, 0)
+        );
+        expect_true!(
+            vmo.get_attributed_memory() == make_private_attribution_counts(4 * PAGE_SIZE, 0)
+        );
+
+        let buf_check_init = unwrap_ok!(clone.read(0, &mut buf_check[..alloc_size_usize]));
+
+        // First and last page in clone should be read from parent.
+        cmpres = buf_rand1[..PAGE_SIZE_USIZE] == buf_check_init[..PAGE_SIZE_USIZE];
+        expect_true!(cmpres);
+        cmpres = buf_rand2[(alloc_size_usize - PAGE_SIZE_USIZE)
+            ..(alloc_size_usize - PAGE_SIZE_USIZE) + PAGE_SIZE_USIZE]
+            == buf_check_init[(alloc_size_usize - PAGE_SIZE_USIZE)
+                ..(alloc_size_usize - PAGE_SIZE_USIZE) + PAGE_SIZE_USIZE];
+        expect_true!(cmpres);
+
+        // Middle pages should be new.
+        cmpres = buf_rand3[PAGE_SIZE_USIZE..PAGE_SIZE_USIZE + half_size_usize]
+            == buf_check_init[PAGE_SIZE_USIZE..PAGE_SIZE_USIZE + half_size_usize];
+        expect_true!(cmpres);
+
+        // Parent should be unchanged.
+        let buf_check_init = unwrap_ok!(vmo.read(0, &mut buf_check[..alloc_size_usize]));
+        cmpres = buf_rand1[..half_size_usize] == buf_check_init[..half_size_usize];
+        expect_true!(cmpres);
+        cmpres = buf_rand2[half_size_usize..half_size_usize + half_size_usize]
+            == buf_check_init[half_size_usize..half_size_usize + half_size_usize];
+        expect_true!(cmpres);
+
+        // New random data in aux_vmo.
+        let mut buf_rand4 = Vector::<MaybeUninit<u8>>::new();
+        assert_true!(buf_rand4.resize_with(alloc_size_usize, MaybeUninit::uninit).is_ok());
+        let buf_rand4 = fill_region(0x99, &mut buf_rand4[..alloc_size_usize]);
+        expect_ok!(aux_vmo.write(0, &buf_rand4[..alloc_size_usize]));
+
+        // Supply new data to all pages of clone.
+        stack_pin_init!(let sl4 = VmPageSpliceList::new());
+        expect_ok!(aux_vmo.take_pages(0, alloc_size, sl4.as_mut()));
+        assert_ok!(clone.supply_pages(0, alloc_size, sl4.as_mut(), SupplyOptions::TransferData));
+        debug_assert!(sl4.is_processed());
+
+        // Clone should have new data.
+        let buf_check_init = unwrap_ok!(clone.read(0, &mut buf_check[..alloc_size_usize]));
+        cmpres = buf_rand4[..alloc_size_usize] == buf_check_init[..alloc_size_usize];
+        expect_true!(cmpres);
+
+        // Parent should be unchanged.
+        let buf_check_init = unwrap_ok!(vmo.read(0, &mut buf_check[..alloc_size_usize]));
+        cmpres = buf_rand1[..half_size_usize] == buf_check_init[..half_size_usize];
+        expect_true!(cmpres);
+        cmpres = buf_rand2[half_size_usize..half_size_usize + half_size_usize]
+            == buf_check_init[half_size_usize..half_size_usize + half_size_usize];
+        expect_true!(cmpres);
+
+        // Each have 4 attributed pages.
+        expect_true!(
+            clone.get_attributed_memory() == make_private_attribution_counts(4 * PAGE_SIZE, 0)
+        );
+        expect_true!(
+            vmo.get_attributed_memory() == make_private_attribution_counts(4 * PAGE_SIZE, 0)
+        );
+
+        // Clone the clone, which should create a hidden node.
+        let clone2 = unwrap_ok!(clone.create_clone(
+            Resizability::NonResizable,
+            SnapshotType::Modified,
+            0,
+            alloc_size,
+            true,
+        ));
+        clone2.set_user_id(0x44);
+
+        // Private attribution counts 0 because pages were moved into hidden node.
+        expect_true!(clone.get_attributed_memory().total_private_bytes() == 0);
+        expect_true!(clone2.get_attributed_memory().total_private_bytes() == 0);
+
+        // Each clone has 2 pages of scaled bytes, as they share 4 pages.
+        expect_true!(
+            clone.get_attributed_memory().total_scaled_bytes()
+                == FractionalBytes::from_whole(2 * PAGE_SIZE)
+        );
+        expect_true!(
+            clone2.get_attributed_memory().total_scaled_bytes()
+                == FractionalBytes::from_whole(2 * PAGE_SIZE)
+        );
+
+        // Change data in aux VMO.
+        let mut buf_rand5 = Vector::<MaybeUninit<u8>>::new();
+        assert_true!(buf_rand5.resize_with(alloc_size_usize, MaybeUninit::uninit).is_ok());
+        let buf_rand5 = fill_region(0xaa, &mut buf_rand5[..alloc_size_usize]);
+        expect_ok!(aux_vmo.write(0, &buf_rand5[..alloc_size_usize]));
+
+        // Supply 2 pages to Clone2.
+        stack_pin_init!(let sl5 = VmPageSpliceList::new());
+        expect_ok!(aux_vmo.take_pages(0, half_size, sl5.as_mut()));
+        assert_ok!(clone2.supply_pages(0, half_size, sl5.as_mut(), SupplyOptions::TransferData));
+        debug_assert!(sl5.is_processed());
+
+        // Clone2 should have the two private pages and 3 scaled pages.
+        expect_true!(clone2.get_attributed_memory().total_private_bytes() == 2 * PAGE_SIZE_USIZE);
+        expect_true!(
+            clone2.get_attributed_memory().total_scaled_bytes()
+                == FractionalBytes::from_whole(3 * PAGE_SIZE)
+        );
+
+        // Clone should now have 3 scaled pages as two are no longer seen by clone2.
+        expect_true!(
+            clone.get_attributed_memory().total_scaled_bytes()
+                == FractionalBytes::from_whole(3 * PAGE_SIZE)
+        );
+    }
+
+    /// Test that unmaps propagated to copy-on-write children are not applied to kernel mappings.
+    #[test]
+    fn vmo_apply_unmap_to_child_with_kernel_mapping_test() {
+        let _scanner_disable = AutoVmScannerDisable::new();
+
+        let (vmo, _) = unwrap_ok!(make_committed_pager_vmo::<4>(
+            /*trap_dirty=*/ false, /*resizable=*/ false
+        ));
+
+        let unidirectional_clone_no_paged = unwrap_ok!(vmo.create_clone(
+            Resizability::NonResizable,
+            SnapshotType::OnWrite,
+            PAGE_SIZE,
+            3 * PAGE_SIZE,
+            false,
+        ));
+        let unidirectional_clone = VmObject::downcast_paged(unidirectional_clone_no_paged);
+        assert_true!(unidirectional_clone.is_some());
+        let unidirectional_clone = unidirectional_clone.unwrap();
+
+        let ka = VmAspace::kernel_aspace();
+        // SAFETY: The flags and range are appropriate for creating this mapping.
+        let ptr = unwrap_ok!(unsafe {
+            ka.map_object_internal(
+                VmObjectPaged::into_vm_object(unidirectional_clone.clone()),
+                &const { NameArray::from_bytes(b"test") },
+                /*offset=*/ PAGE_SIZE,
+                /*size=*/ PAGE_SIZE as usize,
+                0,
+                vmm_flag::COMMIT,
+                ARCH_RW_FLAGS,
+            )
+        });
+        let _cleanup_mapping = DropGuard::new(ptr, |ptr| {
+            // SAFETY: `ptr` is in a mapping of the root VMAR whose whole VMO range is pinned by a
+            // pin this code owns, and nothing uses that mapping any more.
+            let status = unsafe { VmAspace::kernel_aspace().free_region(ptr.addr()) };
+            assert!(status.is_ok());
+        });
+
+        // Show that this is indeed a unidirectional clone, and that the kernel mapping will be
+        // subject to the attempted unmap.
+        let page = unidirectional_clone
+            .debug_get_cow_pages()
+            .expect("clone has cow pages")
+            .debug_get_page(PAGE_SIZE);
+        assert_true!(page.is_some());
+        let page = page.unwrap();
+        // SAFETY: page is attached to unidirectional_clone.
+        expect_gt!(unsafe { page.get_pin_count() }, 0);
+        expect_true!(unidirectional_clone.debug_get_cow_pages().unwrap().debug_is_empty(0));
+        expect_true!(
+            unidirectional_clone.debug_get_cow_pages().unwrap().debug_is_empty(2 * PAGE_SIZE)
+        );
+        expect_eq!(
+            unidirectional_clone
+                .debug_get_cow_pages()
+                .unwrap()
+                .debug_get_parent()
+                .unwrap()
+                .as_raw(),
+            vmo.debug_get_cow_pages().unwrap().as_raw()
+        );
+
+        // This does not crash.
+        expect_ok!(vmo.zero_range(0, 4 * PAGE_SIZE));
+    }
+
+    /// Tests creating a zero-sized always-pinned VMO fails gracefully.
+    #[test]
+    fn vmo_always_pinned_with_no_pages_test() {
+        // Verify that we don't trigger a panic during destruction of an always-pinned, but empty VMO.
+        //
+        // This is a regression test for https://fxbug.dev/511552403.
+
+        let vmo = VmObjectPaged::create(ALLOC_FLAG_ANY, VmObjectPaged::ALWAYS_PINNED, 0);
+        // Note that this call will fail.  That's because we've requested a zero-sized always-pinned
+        // VMO, which is not a valid request.  However, under the hood, we'll make it far enough to create
+        // the VMO even thought it will be destroyed before the call returns.
+        assert_eq!(Status::result_into_raw(vmo.map(|_| ())), Status::INVALID_ARGS.into_raw());
+    }
+
+    /// Verify that lookup_readable_locked works for a simple VMO with all pages committed.
+    #[test]
+    fn vmo_lookup_readable_simple_test() {
+        let _scanner_disable = AutoVmScannerDisable::new();
+
+        let page_count = 4;
+        let alloc_size = PAGE_SIZE * page_count;
+
+        // Create a VMO.
+        let vmo = unwrap_ok!(VmObjectPaged::create(pmm::ALLOC_FLAG_ANY, 0, alloc_size));
+
+        // Commit the whole VMO.
+        let status = vmo.commit_range(0, alloc_size);
+        assert_ok!(status);
+
+        // Lookup readable on the VMO should find all 4 pages.
+        let mut pages_seen = 0;
+        let lookup_fn = |_offset: u64, _pa: PAddr| {
+            pages_seen += 1;
+            Status::NEXT
+        };
+
+        let vmo_cow = vmo.debug_get_cow_pages().expect("vmo has cow pages");
+        let status = vmo_cow.debug_lookup_readable(VmCowRange::new(0, alloc_size), lookup_fn);
+        expect_ok!(status);
+        expect_eq!(page_count, pages_seen);
+    }
+
+    /// Tests that lookup_readable_locked works when a parent VMO lookup segment is split.
+    #[test]
+    fn vmo_lookup_readable_clone_test() {
+        // Verify that lookup_readable_locked works when a parent VMO lookup segment is
+        // immediately followed by a page committed locally in the clone VMO (which splits
+        // the parent lookup). This is a regression test for https://fxbug.dev/513654391.
+        let _scanner_disable = AutoVmScannerDisable::new();
+
+        let page_count = 4;
+        let alloc_size = PAGE_SIZE * page_count;
+
+        // Create a parent VMO.
+        let parent = unwrap_ok!(VmObjectPaged::create(pmm::ALLOC_FLAG_ANY, 0, alloc_size));
+
+        parent.vmo().set_user_id(42);
+
+        // Commit the whole parent VMO.
+        assert_ok!(parent.commit_range(0, alloc_size));
+
+        // Create a COW clone of the parent.
+        let clone_no_paged = unwrap_ok!(parent.create_clone(
+            Resizability::NonResizable,
+            SnapshotType::Full,
+            0,
+            alloc_size,
+            false,
+        ));
+
+        clone_no_paged.set_user_id(43);
+        let clone = VmObject::downcast_paged(clone_no_paged);
+        assert_true!(clone.is_some());
+        let clone = clone.unwrap();
+
+        // Commit page 1 in the clone to split the parent lookup.
+        assert_ok!(clone.commit_range(PAGE_SIZE, PAGE_SIZE));
+
+        // Lookup readable on the clone VMO should find all 4 pages.
+        let mut pages_seen = 0;
+        let lookup_fn = |_offset: u64, _pa: PAddr| {
+            pages_seen += 1;
+            Status::NEXT
+        };
+
+        let clone_cow = clone.debug_get_cow_pages().unwrap();
+        let status = clone_cow.debug_lookup_readable(VmCowRange::new(0, alloc_size), lookup_fn);
+        expect_ok!(status);
+        expect_eq!(page_count, pages_seen);
+    }
+
+    /// Verify that lookup_readable_locked handles uncommitted gaps on an anonymous VMO.
+    #[test]
+    fn vmo_lookup_readable_gap_test() {
+        // Verify that lookup_readable_locked advances the cursor across uncommitted gaps on an
+        // anonymous VMO (`node_has_parent_content_markers() == true`) without overwriting page
+        // offsets or revisiting pages.
+        let _scanner_disable = AutoVmScannerDisable::new();
+
+        let alloc_size = PAGE_SIZE * 4;
+        let vmo = unwrap_ok!(VmObjectPaged::create(pmm::ALLOC_FLAG_ANY, 0, alloc_size));
+
+        // Leave pages 0 and 2 uncommitted; commit only pages 1 and 3.
+        assert_ok!(vmo.commit_range(PAGE_SIZE, PAGE_SIZE));
+        assert_ok!(vmo.commit_range(3 * PAGE_SIZE, PAGE_SIZE));
+
+        let vmo_cow = vmo.debug_get_cow_pages().expect("vmo has cow pages");
+        assert_true!(vmo_cow.node_has_parent_content_markers());
+
+        let expected_pa_1 = unwrap_ok!(vmo.lookup_contiguous(PAGE_SIZE, PAGE_SIZE));
+        let expected_pa_3 = unwrap_ok!(vmo.lookup_contiguous(3 * PAGE_SIZE, PAGE_SIZE));
+
+        let mut seen = [(0u64, PAddr(0)); 4];
+        let mut count = 0usize;
+        let status = vmo_cow.debug_lookup_readable(VmCowRange::new(0, alloc_size), |offset, pa| {
+            if count < seen.len() {
+                seen[count] = (offset, pa);
+            }
+            count += 1;
+            Status::NEXT
+        });
+        expect_ok!(status);
+        expect_eq!(2, count);
+        expect_eq!(PAGE_SIZE, seen[0].0);
+        expect_eq!(expected_pa_1.0, seen[0].1.0);
+        expect_eq!(3 * PAGE_SIZE, seen[1].0);
+        expect_eq!(expected_pa_3.0, seen[1].1.0);
+    }
+
+    /// Tests accessing all offsets of a VMO via GetPage.
+    #[test]
+    fn vmo_get_page_offset_test() {
+        // Test that all offsets of a VMO are accessible via GetPage.
+        //
+        // This is a regression test for https://fxbug.dev/515752748.
+        let _scanner_disable = AutoVmScannerDisable::new();
+
+        let size = 10 * PAGE_SIZE;
+        // Request zero committed pages with [].
+        let (vmo, []) = unwrap_ok!(make_partially_committed_pager_vmo(
+            10, /*trap_dirty=*/ false, /*resizable=*/ false,
+            /*ignore_requests=*/ true
+        ));
+
+        for i in (0..size).step_by(PAGE_SIZE_USIZE) {
+            // Use fault::flag::FAULT_MASK so that GetPage attempts to acquire a page if none is
+            // present in the local page list.
+            stack_pin_init!(let page_request = MultiPageRequest::new());
+            // SAFETY: Test owns the VMO and page request, meeting all underlying safety
+            // obligations.
+            let status =
+                unsafe { vmo.get_page(i, fault::flag::FAULT_MASK, Some(page_request.as_ref())) };
+            if status == Err(Status::SHOULD_WAIT) {
+                // The stub page provider does not support waiting.
+                page_request.as_ref().cancel_requests();
+            } else {
+                expect_ok!(status.map(|_| ()));
+            }
+        }
+    }
+
+    /// Tests that snapshot creation inherits ever_pinned_ into the hidden parent.
+    #[test]
+    fn vmo_ever_pinned_hidden_parent_creation_test() {
+        // Tests that when creating a bidirectional clone (snapshot) of a once-pinned VMO,
+        // the newly created hidden parent correctly inherits the `ever_pinned_` flag.
+        let _scanner_disable = AutoVmScannerDisable::new();
+
+        let vmo_size = PAGE_SIZE;
+
+        // Create root VMO.
+        let vmo = unwrap_ok!(VmObjectPaged::create(0, 0, vmo_size));
+
+        // Commit a page at offset 0.
+        let val: u32 = 0x42;
+        assert_ok!(vmo.write(0, &val.to_le_bytes()));
+
+        let cow = vmo.debug_get_cow_pages().expect("vmo has cow pages");
+
+        // Initially, ever_pinned_ should be false.
+        expect_true!(cow.should_delay_reuse_on_free() == PmmOptDelayReuse::Default);
+
+        // Pin the page.
+        assert_ok!(vmo.commit_range_pinned(0, vmo_size, true));
+
+        // ever_pinned_ should be true.
+        expect_true!(cow.should_delay_reuse_on_free() == PmmOptDelayReuse::Yes);
+
+        // Unpin the page.
+        vmo.unpin(0, vmo_size);
+
+        // ever_pinned_ should still be true.
+        expect_true!(cow.should_delay_reuse_on_free() == PmmOptDelayReuse::Yes);
+
+        // Create a bidirectional clone (snapshot) of the root VMO.
+        let _clone = unwrap_ok!(vmo.create_clone(
+            Resizability::NonResizable,
+            SnapshotType::Full,
+            0,
+            vmo_size,
+            true
+        ));
+
+        // Retrieve the hidden parent.
+        let h_cow = cow.debug_get_parent().expect("cow has parent");
+
+        expect_eq!(PmmOptDelayReuse::Yes, h_cow.should_delay_reuse_on_free());
+        expect_eq!(PmmOptDelayReuse::Default, cow.should_delay_reuse_on_free());
+    }
+
+    /// Tests that page migration into a sibling clone inherits the ever_pinned_ flag.
+    #[test]
+    fn vmo_ever_pinned_page_migration_test() {
+        // Tests that when a once-pinned page is migrated into a sibling clone during copy-on-write
+        // page migration, the sibling clone correctly inherits the `ever_pinned_` flag.
+        let _scanner_disable = AutoVmScannerDisable::new();
+
+        let vmo_size = PAGE_SIZE;
+
+        // Create root VMO.
+        let vmo = unwrap_ok!(VmObjectPaged::create(0, 0, vmo_size));
+
+        // Commit a page at offset 0.
+        let val: u32 = 0x42;
+        assert_ok!(vmo.write(0, &val.to_le_bytes()));
+
+        let _cow = vmo.debug_get_cow_pages().expect("vmo has cow pages");
+
+        // Pin and unpin the page.
+        assert_ok!(vmo.commit_range_pinned(0, vmo_size, true));
+        vmo.unpin(0, vmo_size);
+
+        // Create a bidirectional clone (snapshot) of the root VMO.
+        let clone = unwrap_ok!(vmo.create_clone(
+            Resizability::NonResizable,
+            SnapshotType::Full,
+            0,
+            vmo_size,
+            true
+        ));
+
+        let c_cow = VmObject::downcast_paged(clone.clone())
+            .expect("is paged")
+            .debug_get_cow_pages()
+            .expect("clone has cow pages");
+
+        // The sibling clone is created with ever_pinned_ = false.
+        expect_true!(c_cow.should_delay_reuse_on_free() == PmmOptDelayReuse::Default);
+
+        // Write to the root VMO to fork the page. The original once-pinned page in the hidden
+        // parent is now only visible to the clone.
+        let val2: u32 = 0x43;
+        assert_ok!(vmo.write(0, &val2.to_le_bytes()));
+
+        // Write to the clone to trigger page migration from the hidden parent to the clone.
+        assert_ok!(clone.write(0, &val.to_le_bytes()));
+
+        // The clone should now have ever_pinned_ = true since the once-pinned page was migrated
+        // into it.
+        expect_eq!(PmmOptDelayReuse::Yes, c_cow.should_delay_reuse_on_free());
+    }
+
+    /// Tests that hidden parent collapse and page merge into a child clone inherits ever_pinned_.
+    #[test]
+    fn vmo_ever_pinned_parent_merge_test() {
+        // Tests that when a hidden parent collapses and merges its pages into a child clone, the
+        // child clone correctly inherits the `ever_pinned_` flag.
+        let _scanner_disable = AutoVmScannerDisable::new();
+
+        let vmo_size = PAGE_SIZE;
+
+        // Create root VMO.
+        let vmo = unwrap_ok!(VmObjectPaged::create(0, 0, vmo_size));
+
+        // Commit a page at offset 0.
+        let val: u32 = 0x42;
+        assert_ok!(vmo.write(0, &val.to_le_bytes()));
+
+        let _cow = vmo.debug_get_cow_pages().expect("vmo has cow pages");
+
+        // Pin and unpin the page.
+        assert_ok!(vmo.commit_range_pinned(0, vmo_size, true));
+        vmo.unpin(0, vmo_size);
+
+        // Create a bidirectional clone (snapshot) of the root VMO.
+        let clone = unwrap_ok!(vmo.create_clone(
+            Resizability::NonResizable,
+            SnapshotType::Full,
+            0,
+            vmo_size,
+            true
+        ));
+
+        let c_cow = VmObject::downcast_paged(clone.clone())
+            .expect("is paged")
+            .debug_get_cow_pages()
+            .expect("clone has cow pages");
+
+        // The sibling clone is created with ever_pinned_ = false.
+        expect_true!(c_cow.should_delay_reuse_on_free() == PmmOptDelayReuse::Default);
+
+        // Close the root VMO. This merges the hidden parent's pages into the clone.
+        drop(vmo);
+
+        // The clone should now have ever_pinned_ = true since the hidden parent collapsed and
+        // merged its pages into the clone.
+        expect_eq!(PmmOptDelayReuse::Yes, c_cow.should_delay_reuse_on_free());
+    }
+
+    /// Tests that `take_pages` and `supply_pages` handle a spurious parent content marker.
+    #[test]
+    fn vmo_take_pages_spurious_parent_content_test() {
+        let _scanner_disable = AutoVmScannerDisable::new();
+
+        let Some(compression) = pmm::node().get_page_compression() else {
+            return true;
+        };
+
+        macro_rules! make_vmo_with_spurious_parent_content {
+            () => {{
+                let child: RefPtr<VmObjectPaged>;
+                {
+                    let vmo = unwrap_ok!(VmObjectPaged::create(ALLOC_FLAG_ANY, 0, 2 * PAGE_SIZE));
+
+                    // Commit two pages so we get a bidirectional clone with a hidden parent, then
+                    // write non-zero data to the second page.
+                    assert_ok!(vmo.commit_range(0, 2 * PAGE_SIZE));
+                    let val: u64 = 0xdeadbeef;
+                    assert_ok!(vmo.write(PAGE_SIZE, &val.to_le_bytes()));
+
+                    let clone = unwrap_ok!(vmo.create_clone(
+                        Resizability::NonResizable,
+                        SnapshotType::Full,
+                        0,
+                        2 * PAGE_SIZE,
+                        /*copy_name=*/ false,
+                    ));
+                    child = VmObject::downcast_paged(clone).expect("clone is a paged VMO");
+
+                    let hidden_parent = vmo
+                        .debug_get_cow_pages()
+                        .expect("paged VMO has backing cow pages")
+                        .debug_get_parent()
+                        .expect("bidirectional clone has a hidden parent");
+
+                    let page = hidden_parent
+                        .debug_get_page(0)
+                        .expect("hidden parent has a page at offset 0");
+
+                    stack_pin_init!(let compressor = compression.acquire_compressor());
+                    assert_ok!(compressor.as_mut().get().arm());
+
+                    // SAFETY: `compressor` was acquired from the global
+                    // `pmm::node().get_page_compression()` instance and armed into the `Ready`
+                    // state above, and no `VmCowPages` lock, spinlock, current-thread lock, or
+                    // `ChainLockTransaction` is held in this test thread.
+                    let result = unsafe {
+                        hidden_parent.reclaim_page(
+                            page,
+                            0,
+                            EvictionAction::IgnoreHint,
+                            Some(compressor.as_mut().get()),
+                        )
+                    };
+                    assert_true!(result.is_ok());
+                    expect_eq!(1u64, result.as_ref().unwrap().num_pages);
+                    expect_true!(hidden_parent.debug_is_empty(0));
+                    expect_true!(child.debug_get_cow_pages().unwrap().debug_is_parent_content(0));
+
+                    // Dropping `vmo` merges `hidden_parent` into `child`, leaving `child` with no
+                    // parent, a spurious parent content marker at offset 0, and a page at
+                    // `PAGE_SIZE`.
+                }
+
+                let child_cow = child.debug_get_cow_pages().expect("child has cow pages");
+                expect_true!(child_cow.debug_get_parent().is_none());
+                expect_true!(child_cow.debug_is_parent_content(0));
+                expect_true!(child_cow.debug_is_page(PAGE_SIZE));
+                child
+            }};
+        }
+
+        let src = make_vmo_with_spurious_parent_content!();
+        let src_cow = src.debug_get_cow_pages().expect("src has cow pages");
+
+        stack_pin_init!(let pages = VmPageSpliceList::new());
+        assert_ok!(src.take_pages(0, 2 * PAGE_SIZE, pages.as_mut()));
+        expect_true!(src_cow.debug_is_empty(0));
+        expect_true!(src_cow.debug_is_empty(PAGE_SIZE));
+
+        let dst = make_vmo_with_spurious_parent_content!();
+        assert_ok!(dst.supply_pages(0, 2 * PAGE_SIZE, pages.as_mut(), SupplyOptions::TransferData));
+
+        let mut buf = [MaybeUninit::<u8>::uninit(); 8];
+        let bytes = unwrap_ok!(dst.read(0, &mut buf));
+        expect_eq!(0u64, u64::from_le_bytes(bytes.try_into().unwrap()));
+        let bytes = unwrap_ok!(dst.read(PAGE_SIZE, &mut buf));
+        expect_eq!(0xdeadbeefu64, u64::from_le_bytes(bytes.try_into().unwrap()));
+
+        // Also test supplying a committed page directly over a spurious parent content marker.
+        let dst2 = make_vmo_with_spurious_parent_content!();
+        stack_pin_init!(let page1 = VmPageSpliceList::new());
+        assert_ok!(dst.take_pages(PAGE_SIZE, PAGE_SIZE, page1.as_mut()));
+        assert_ok!(dst2.supply_pages(0, PAGE_SIZE, page1.as_mut(), SupplyOptions::TransferData));
+        let bytes = unwrap_ok!(dst2.read(0, &mut buf));
+        expect_eq!(0xdeadbeefu64, u64::from_le_bytes(bytes.try_into().unwrap()));
+    }
+
+    /// Test stream functionality in kernel objects.
+    #[test]
+    fn vmo_user_stream_size_test() {
+        let _scanner_disable = AutoVmScannerDisable::new();
+
+        // 4 page VMO.
+        let vmo = unwrap_ok!(VmObjectPaged::create(ALLOC_FLAG_ANY, 0, 4 * PAGE_SIZE));
+
+        {
+            ksync::lock!(let vmo_guard = vmo.lock());
+            // SAFETY: `vmo_guard` holds `vmo`'s own VMO lock.
+            expect_eq!(unsafe { vmo.size_locked(vmo_guard.token()) }, 4 * PAGE_SIZE);
+            // Should not have an allocated stream size.
+            // SAFETY: `vmo_guard` holds `vmo`'s own VMO lock.
+            let result = unsafe { vmo.user_stream_size_locked(vmo_guard.token()) };
+            expect_false!(result.is_some());
+        }
+
+        // Give VMO a user-defined stream size of 2 pages.
+        let ssm =
+            unwrap_ok!(crate::vm::stream_size_manager::StreamSizeManager::create(2 * PAGE_SIZE));
+        vmo.set_user_stream_size(Some(ssm));
+
+        {
+            ksync::lock!(let vmo_guard = vmo.lock());
+            // SAFETY: `vmo_guard` holds `vmo`'s own VMO lock.
+            let result = unsafe { vmo.user_stream_size_locked(vmo_guard.token()) };
+            let stream_size = unwrap_some!(result);
+            expect_eq!(stream_size, 2 * PAGE_SIZE);
+
+            // VMO size should be unchanged.
+            // SAFETY: `vmo_guard` holds `vmo`'s own VMO lock.
+            expect_eq!(unsafe { vmo.size_locked(vmo_guard.token()) }, 4 * PAGE_SIZE);
+        }
+    }
+
+    /// Tests committing a VMO containing compressed pages.
+    #[test]
+    fn vmo_commit_compressed_pages_test() {
+        let _scanner_disable = AutoVmScannerDisable::new();
+        // Need a working compressor.
+        let Some(compression) = pmm::node().get_page_compression() else {
+            return true;
+        };
+
+        // Create a VMO and commit some real pages.
+        const PAGES: u64 = 8;
+        let vmo = unwrap_ok!(VmObjectPaged::create(pmm::ALLOC_FLAG_ANY, 0, PAGES * PAGE_SIZE));
+        assert_ok!(vmo.commit_range(0, PAGES * PAGE_SIZE));
+
+        // Validate these are committed.
+        expect_true!(
+            make_private_attribution_counts(PAGES * PAGE_SIZE, 0) == vmo.get_attributed_memory()
+        );
+        expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), PAGES * PAGE_SIZE));
+        // SAFETY: Pages remain attached to `vmo` during assertion.
+        expect_true!(unsafe { pages_in_any_anonymous_queue(vmo.vmo(), 0, PAGES * PAGE_SIZE) });
+
+        // Lookup and compress each page;
+        for i in 0..PAGES {
+            // Write some data (possibly zero) to the page.
+            expect_ok!(vmo.write(i * PAGE_SIZE, &i.to_ne_bytes()));
+            let (page, _) = unwrap_ok!(vmo.get_page_blocking(i * PAGE_SIZE, 0));
+            stack_pin_init!(let compressor = compression.acquire_compressor());
+            assert_ok!(compressor.as_mut().get().arm());
+
+            // SAFETY: `compressor` was acquired from the global
+            // `pmm::node().get_page_compression()` instance and armed into the `Ready` state
+            // above, and no `VmCowPages` lock, spinlock, current-thread lock, or
+            // `ChainLockTransaction` is held in this test thread.
+            let reclaimed = unsafe {
+                compress_page(
+                    &vmo,
+                    page,
+                    i * PAGE_SIZE,
+                    EvictionAction::FollowHint,
+                    compressor.as_mut().get(),
+                )
+            };
+            expect_eq!(reclaimed, 1);
+        }
+
+        // Should be no real pages, and one of the pages should have been deduped to zero and not
+        // even be compressed.
+        expect_true!(
+            make_private_attribution_counts(0, (PAGES - 1) * PAGE_SIZE)
+                == vmo.get_attributed_memory()
+        );
+        expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), (PAGES - 1) * PAGE_SIZE));
+
+        // Now use commit again, this should decompress things.
+        assert_ok!(vmo.commit_range(0, PAGES * PAGE_SIZE));
+
+        expect_true!(
+            make_private_attribution_counts(PAGES * PAGE_SIZE, 0) == vmo.get_attributed_memory()
+        );
+        expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), PAGES * PAGE_SIZE));
+        // SAFETY: Pages remain attached to `vmo` during assertion.
+        expect_true!(unsafe { pages_in_any_anonymous_queue(vmo.vmo(), 0, PAGES * PAGE_SIZE) });
+    }
+
+    /// Creates a vm object, maps it, demand paged.
+    #[test]
+    fn vmo_demand_paged_map_test() {
+        let alloc_size = PAGE_SIZE_USIZE * 16;
+        let vmo = unwrap_ok!(
+            VmObjectPaged::create(pmm::ALLOC_FLAG_ANY, 0, alloc_size as u64),
+            "vmobject creation\n"
+        );
+
+        let aspace = unwrap_some!(
+            VmAspace::create(Type::User, &const { NameArray::from_bytes(b"test aspace") }),
+            "VmAspace::Create pointer"
+        );
+
+        // SAFETY: Running on an initialized thread.
+        let old_aspace = unsafe { thread::current_active_aspace_ptr() };
+        let destroy_ok = Cell::new(false);
+        let aspace = DropGuard::new(aspace, |aspace| {
+            // SAFETY: It is sound to restore the previous address space.
+            unsafe { vmm::set_active_aspace(old_aspace) };
+            destroy_ok.set(aspace.destroy().is_ok());
+        });
+        // SAFETY: `aspace` remains valid while active.
+        unsafe { vmm::set_active_aspace(Some(VmAspace::as_non_null(&aspace))) };
+
+        let mapping_result = unwrap_ok!(
+            aspace.root_vmar().unwrap().create_vm_mapping_no_overwrite(
+                0,
+                alloc_size,
+                0,
+                0,
+                VmObjectPaged::into_vm_object(vmo),
+                0,
+                ARCH_RW_USER_FLAGS,
+            ),
+            "mapping object"
+        );
+
+        let uptr = UserInOutPtr::new(ptr::with_exposed_provenance_mut(mapping_result.base));
+
+        // fill with known pattern and test
+        expect_true!(fill_and_test_user(uptr, alloc_size));
+
+        // Dropping `aspace` restores the old address space and destroys this one now.
+        drop(aspace);
+        expect_true!(destroy_ok.get());
+    }
+
+    /// Tests creating and destroying clones of VMOs with compressed pages.
+    #[test]
+    fn vmo_clones_of_compressed_pages_test() {
+        // Test that when creating or destroying clones that compressed pages, even if forked, do
+        // not need to get unnecessarily uncompressed.
+
+        // Need a compressor.
+        let Some(compression) = pmm::node().get_page_compression() else {
+            return true;
+        };
+
+        let _scanner_disable = AutoVmScannerDisable::new();
+
+        // Create a VMO and make one of its pages compressed.
+        let vmo = unwrap_ok!(VmObjectPaged::create(pmm::ALLOC_FLAG_ANY, 0, PAGE_SIZE));
+        // Set ids so that attribution can work correctly.
+        vmo.vmo().set_user_id(42);
+
+        expect_ok!(vmo.commit_range(0, PAGE_SIZE));
+
+        // Write non-zero data to the page.
+        let data: u64 = 42;
+        expect_ok!(vmo.write(0, &data.to_ne_bytes()));
+
+        expect_true!(make_private_attribution_counts(PAGE_SIZE, 0) == vmo.get_attributed_memory());
+        expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), PAGE_SIZE));
+
+        let (page, _) = unwrap_ok!(vmo.get_page_blocking(0, 0));
+        {
+            stack_pin_init!(let compressor = compression.acquire_compressor());
+            assert_ok!(compressor.as_mut().get().arm());
+            // SAFETY: `compressor` was acquired from the global
+            // `pmm::node().get_page_compression()` instance and armed into the `Ready` state
+            // above, and no `VmCowPages` lock, spinlock, current-thread lock, or
+            // `ChainLockTransaction` is held in this test thread.
+            let reclaimed = unsafe {
+                compress_page(&vmo, page, 0, EvictionAction::FollowHint, compressor.as_mut().get())
+            };
+            expect_eq!(reclaimed, 1);
+        }
+        expect_true!(make_private_attribution_counts(0, PAGE_SIZE) == vmo.get_attributed_memory());
+        expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), PAGE_SIZE));
+
+        // Creating a clone should keep the page compressed.
+        let clone = unwrap_ok!(vmo.create_clone(
+            Resizability::NonResizable,
+            SnapshotType::Full,
+            0,
+            PAGE_SIZE,
+            true,
+        ));
+        clone.set_user_id(43);
+        expect_true!(
+            (AttributionCounts {
+                compressed_bytes: PAGE_SIZE as usize,
+                scaled_compressed_bytes: FractionalBytes::from_fraction(PAGE_SIZE, 2),
+                ..AttributionCounts::zero()
+            }) == vmo.get_attributed_memory()
+        );
+        expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), PAGE_SIZE));
+        expect_true!(
+            (AttributionCounts {
+                compressed_bytes: PAGE_SIZE as usize,
+                scaled_compressed_bytes: FractionalBytes::from_fraction(PAGE_SIZE, 2),
+                ..AttributionCounts::zero()
+            }) == clone.get_attributed_memory()
+        );
+        expect_true!(verify_continuous_attribution_bytes(&clone, PAGE_SIZE));
+
+        // Forking the page into a child will decompress in order to do the copy.
+        expect_ok!(clone.write(0, &data.to_ne_bytes()));
+        expect_true!(make_private_attribution_counts(PAGE_SIZE, 0) == vmo.get_attributed_memory());
+        expect_true!(
+            make_private_attribution_counts(PAGE_SIZE, 0) == clone.get_attributed_memory()
+        );
+        expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), PAGE_SIZE));
+        expect_true!(verify_continuous_attribution_bytes(&clone, PAGE_SIZE));
+
+        // Compress the parent page again by reaching into the hidden VMO parent.
+        let hidden_root =
+            unwrap_some!(vmo.debug_get_cow_pages().expect("vmo has cow pages").debug_get_parent());
+        let page = unwrap_some!(hidden_root.debug_get_page(0));
+        {
+            stack_pin_init!(let compressor = compression.acquire_compressor());
+            assert_ok!(compressor.as_mut().get().arm());
+            // SAFETY: `compressor` was acquired from the global
+            // `pmm::node().get_page_compression()` instance and armed into the `Ready` state
+            // above, and no `VmCowPages` lock, spinlock, current-thread lock, or
+            // `ChainLockTransaction` is held in this test thread.
+            let reclaimed = unsafe {
+                reclaim_cow_pages(
+                    &hidden_root,
+                    page,
+                    0,
+                    EvictionAction::FollowHint,
+                    Some(compressor.as_mut().get()),
+                )
+            };
+            expect_eq!(reclaimed, 1);
+        }
+        expect_true!(make_private_attribution_counts(0, PAGE_SIZE) == vmo.get_attributed_memory());
+        expect_true!(
+            make_private_attribution_counts(PAGE_SIZE, 0) == clone.get_attributed_memory()
+        );
+        expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), PAGE_SIZE));
+        expect_true!(verify_continuous_attribution_bytes(&clone, PAGE_SIZE));
+
+        // Closing the child VMO should allow the now merged VMO to just have the compressed page
+        // without causing it to be decompressed.
+        drop(clone);
+        expect_true!(make_private_attribution_counts(0, PAGE_SIZE) == vmo.get_attributed_memory());
+        expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), PAGE_SIZE));
+    }
+
+    /// Tests that CoW clones mapped into the kernel behave correctly when parent pages compress.
+    #[test]
+    fn vmo_clone_kernel_mapped_compressed_test() {
+        // Test that CoW clones mapped into the kernel behave correctly if a 'parent' page gets
+        // compressed.
+
+        // Need a compressor.
+        let Some(compression) = pmm::node().get_page_compression() else {
+            return true;
+        };
+
+        let _scanner_disable = AutoVmScannerDisable::new();
+
+        // Create a VMO and write to its page to commit it.
+        let vmo = unwrap_ok!(VmObjectPaged::create(pmm::ALLOC_FLAG_ANY, 0, PAGE_SIZE));
+
+        let mut data: u64 = 42;
+        expect_ok!(vmo.write(0, &data.to_ne_bytes()));
+
+        // Now create a child of the VMO and fork the page into it.
+        let clone = unwrap_ok!(vmo.create_clone(
+            Resizability::NonResizable,
+            SnapshotType::Full,
+            0,
+            PAGE_SIZE,
+            true,
+        ));
+        data = 41;
+        expect_ok!(clone.write(0, &data.to_ne_bytes()));
+
+        // Pin and map the clone into the kernel aspace.
+        let _pinned_vmo = unwrap_ok!(PinnedVmObject::create(clone.clone(), 0, PAGE_SIZE, true));
+        let result = unwrap_ok!(
+            VmAspace::kernel_aspace().root_vmar().unwrap().create_vm_mapping_no_overwrite(
+                0,
+                PAGE_SIZE_USIZE,
+                0,
+                vmar::flag::CAN_MAP_READ | vmar::flag::CAN_MAP_WRITE,
+                clone,
+                0,
+                ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE,
+            )
+        );
+        let mapping = DropGuard::new(result.mapping, |mapping| {
+            let _ = mapping.destroy();
+        });
+        assert_ok!(mapping.map_range(0, PAGE_SIZE_USIZE, true, false));
+        let ptr: *const u64 = ptr::with_exposed_provenance(result.base);
+
+        // Should be able to use ptr without a fault.
+        // SAFETY: `ptr` points to a mapped and committed page in the kernel address space.
+        expect_eq!(unsafe { ptr.read_volatile() }, 41);
+
+        // Compress the parent page by reaching into the hidden VMO parent.
+        let hidden_root =
+            unwrap_some!(vmo.debug_get_cow_pages().expect("vmo has cow pages").debug_get_parent());
+        let page = unwrap_some!(hidden_root.debug_get_page(0));
+        {
+            stack_pin_init!(let compressor = compression.acquire_compressor());
+            assert_ok!(compressor.as_mut().get().arm());
+            // Attempt to reclaim the page in the hidden parent. As the clone is a fully committed
+            // and mapped VMO this should *not* cause any of its pages to be unmapped. If it did
+            // this violate the requirement that kernel mappings are always pinned and mapped.
+            // SAFETY: `compressor` was acquired from the global
+            // `pmm::node().get_page_compression()` instance and armed into the `Ready` state
+            // above, and no `VmCowPages` lock, spinlock, current-thread lock, or
+            // `ChainLockTransaction` is held in this test thread.
+            let reclaimed = unsafe {
+                reclaim_cow_pages(
+                    &hidden_root,
+                    page,
+                    0,
+                    EvictionAction::FollowHint,
+                    Some(compressor.as_mut().get()),
+                )
+            };
+            expect_eq!(reclaimed, 1);
+        }
+
+        // Should still be able to touch the ptr;
+        // SAFETY: `ptr` points to a mapped and committed page in the kernel address space.
+        expect_eq!(unsafe { ptr.read_volatile() }, 41);
+    }
+
+    /// Tests that compressing and uncompressing pages in a VMO updates attribution counts.
+    #[test]
+    fn vmo_attribution_compression_test() {
+        // Test that compressing and uncompressing pages in a VMO correctly updates memory
+        // attribution counts.
+
+        // Need a compressor.
+        let Some(compression) = pmm::node().get_page_compression() else {
+            return true;
+        };
+
+        let _scanner_disable = AutoVmScannerDisable::new();
+
+        let vmo = unwrap_ok!(VmObjectPaged::create(pmm::ALLOC_FLAG_ANY, 0, 2 * PAGE_SIZE));
+
+        expect_true!(vmo.get_attributed_memory() == AttributionCounts::zero());
+        expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), 0));
+
+        let mut reclamation_count = vmo.reclamation_event_count();
+
+        // Committing pages should not increment the reclamation count.
+        assert_ok!(vmo.commit_range(0, 2 * PAGE_SIZE));
+        expect_true!(
+            vmo.get_attributed_memory() == make_private_attribution_counts(2 * PAGE_SIZE, 0)
+        );
+        expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), 2 * PAGE_SIZE));
+        expect_eq!(reclamation_count, vmo.reclamation_event_count());
+
+        let val: u64 = 42;
+        expect_ok!(vmo.write(0, &val.to_ne_bytes()));
+        expect_eq!(reclamation_count, vmo.reclamation_event_count());
+
+        // Compress the first page.
+        let (page, _) = unwrap_ok!(vmo.get_page_blocking(0, 0));
+        {
+            stack_pin_init!(let compressor = compression.acquire_compressor());
+            assert_ok!(compressor.as_mut().get().arm());
+            // SAFETY: `compressor` was acquired from the global
+            // `pmm::node().get_page_compression()` instance and armed into the `Ready` state
+            // above, and no `VmCowPages` lock, spinlock, current-thread lock, or
+            // `ChainLockTransaction` is held in this test thread.
+            assert_eq!(
+                unsafe {
+                    compress_page(
+                        &vmo,
+                        page,
+                        0,
+                        EvictionAction::FollowHint,
+                        compressor.as_mut().get(),
+                    )
+                },
+                1
+            );
+        }
+        expect_true!(
+            vmo.get_attributed_memory() == make_private_attribution_counts(PAGE_SIZE, PAGE_SIZE)
+        );
+        expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), 2 * PAGE_SIZE));
+        {
+            let new_reclamation_count = vmo.reclamation_event_count();
+            expect_gt!(new_reclamation_count, reclamation_count);
+            reclamation_count = new_reclamation_count;
+        }
+        // Compress the second page.
+        let (page, _) = unwrap_ok!(vmo.get_page_blocking(PAGE_SIZE, 0));
+        {
+            stack_pin_init!(let compressor = compression.acquire_compressor());
+            assert_ok!(compressor.as_mut().get().arm());
+            // SAFETY: `compressor` was acquired from the global
+            // `pmm::node().get_page_compression()` instance and armed into the `Ready` state
+            // above, and no `VmCowPages` lock, spinlock, current-thread lock, or
+            // `ChainLockTransaction` is held in this test thread.
+            assert_eq!(
+                unsafe {
+                    compress_page(
+                        &vmo,
+                        page,
+                        PAGE_SIZE,
+                        EvictionAction::FollowHint,
+                        compressor.as_mut().get(),
+                    )
+                },
+                1
+            );
+        }
+        expect_true!(vmo.get_attributed_memory() == make_private_attribution_counts(0, PAGE_SIZE));
+        expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), PAGE_SIZE));
+        {
+            let new_reclamation_count = vmo.reclamation_event_count();
+            expect_gt!(new_reclamation_count, reclamation_count);
+            reclamation_count = new_reclamation_count;
+        }
+
+        // Attempting to read the first page will require a decompress.
+        let _ = unwrap_ok!(vmo.get_page_blocking(0, fault::flag::HW_FAULT));
+        expect_true!(vmo.get_attributed_memory() == make_private_attribution_counts(PAGE_SIZE, 0));
+        expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), PAGE_SIZE));
+        expect_eq!(reclamation_count, vmo.reclamation_event_count());
+
+        // Reading the second page will just get the zero page.
+        let _ = unwrap_ok!(vmo.get_page_blocking(PAGE_SIZE, fault::flag::HW_FAULT));
+        expect_true!(vmo.get_attributed_memory() == make_private_attribution_counts(PAGE_SIZE, 0));
+        expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), PAGE_SIZE));
+        expect_eq!(reclamation_count, vmo.reclamation_event_count());
+    }
+
+    /// Test that an unlocked discardable VMO can be discarded as expected.
+    #[test]
+    fn vmo_discard_test() {
+        let _scanner_disable = AutoVmScannerDisable::new();
+
+        // Create a resizable discardable vmo.
+        let size = 3 * PAGE_SIZE;
+        let vmo = unwrap_ok!(VmObjectPaged::create(
+            pmm::ALLOC_FLAG_ANY,
+            VmObjectPaged::DISCARDABLE | VmObjectPaged::RESIZABLE,
+            size,
+        ));
+        expect_eq!(size, vmo.size());
+
+        // Lock and commit all pages. Verify the size.
+        expect_ok!(vmo.try_lock_range(0, size));
+        expect_ok!(vmo.commit_range(0, size));
+        let (page, _) = unwrap_ok!(vmo.get_page_blocking(0, 0));
+        expect_eq!(size, vmo.size());
+        expect_true!(make_private_attribution_counts(size, 0) == vmo.get_attributed_memory());
+        expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), size));
+
+        // Cannot discard when locked.
+        let cow = vmo.debug_get_cow_pages().expect("vmo has cow pages");
+        // SAFETY: `compressor` is `None`, and no `VmCowPages` lock, spinlock, current-thread lock,
+        // or `ChainLockTransaction` is held in this test thread.
+        let reclaimed = unsafe { cow.reclaim_page(page, 0, EvictionAction::FollowHint, None) };
+        expect_true!(reclaimed.is_err());
+        expect_true!(make_private_attribution_counts(size, 0) == vmo.get_attributed_memory());
+        expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), size));
+
+        // Unlock.
+        expect_ok!(vmo.unlock_range(0, size));
+        expect_eq!(size, vmo.size());
+
+        // Page should be in reclaimable queue.
+        if pmm::page_queues().reclaim_is_only_pager_backed() {
+            // SAFETY: `page` is attached to `vmo`.
+            expect_true!(unsafe { pmm::page_queues().debug_page_is_anonymous(page) });
+        } else {
+            // SAFETY: `page` is attached to `vmo`.
+            expect_true!(unsafe { pmm::page_queues().debug_page_is_reclaim(page) }.is_some());
+        }
+
+        let mut reclamation_count = vmo.reclamation_event_count();
+
+        // Should be able to discard now.
+        // SAFETY: `compressor` is `None`, and no `VmCowPages` lock, spinlock, current-thread lock,
+        // or `ChainLockTransaction` is held in this test thread.
+        let reclaimed = unsafe { cow.reclaim_page(page, 0, EvictionAction::FollowHint, None) };
+        assert_true!(reclaimed.is_ok());
+        expect_eq!(size / PAGE_SIZE, reclaimed.unwrap().num_pages);
+        expect_true!(AttributionCounts::zero() == vmo.get_attributed_memory());
+        expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), 0));
+        expect_gt!(vmo.reclamation_event_count(), reclamation_count);
+        // Verify that the size is not affected.
+        expect_eq!(size, vmo.size());
+
+        // Resize the discarded vmo.
+        let new_size = 5 * PAGE_SIZE;
+        expect_ok!(vmo.resize(new_size));
+        expect_eq!(new_size, vmo.size());
+        expect_true!(AttributionCounts::zero() == vmo.get_attributed_memory());
+        expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), 0));
+
+        // Lock the vmo.
+        let _lock_state = unwrap_ok!(vmo.lock_range(0, new_size));
+        expect_eq!(new_size, vmo.size());
+        expect_true!(AttributionCounts::zero() == vmo.get_attributed_memory());
+        expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), 0));
+
+        // Commit and pin some pages, then unlock.
+        expect_ok!(vmo.commit_range_pinned(0, size, false));
+        let (page, _) = unwrap_ok!(vmo.get_page_blocking(0, 0));
+        expect_true!(make_private_attribution_counts(size, 0) == vmo.get_attributed_memory());
+        expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), size));
+        expect_ok!(vmo.unlock_range(0, new_size));
+
+        // Page is pinned, so not in the reclaim queue, but in the wired queue.
+        // SAFETY: `page` is attached to `vmo`.
+        expect_false!(unsafe { pmm::page_queues().debug_page_is_reclaim(page) }.is_some());
+        // SAFETY: `page` is attached to `vmo`.
+        expect_true!(unsafe { pmm::page_queues().debug_page_is_wired(page) });
+
+        reclamation_count = vmo.reclamation_event_count();
+
+        // Cannot discard a vmo with pinned pages.
+        // SAFETY: `compressor` is `None`, and no `VmCowPages` lock, spinlock, current-thread lock,
+        // or `ChainLockTransaction` is held in this test thread.
+        let reclaimed = unsafe { cow.reclaim_page(page, 0, EvictionAction::FollowHint, None) };
+        expect_true!(reclaimed.is_err());
+        expect_eq!(new_size, vmo.size());
+        expect_true!(make_private_attribution_counts(size, 0) == vmo.get_attributed_memory());
+        expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), size));
+        expect_eq!(reclamation_count, vmo.reclamation_event_count());
+
+        // Unpin the pages. Should be able to discard now.
+        vmo.unpin(0, size);
+        if pmm::page_queues().reclaim_is_only_pager_backed() {
+            // SAFETY: `page` is attached to `vmo`.
+            expect_true!(unsafe { pmm::page_queues().debug_page_is_anonymous(page) });
+        } else {
+            // SAFETY: `page` is attached to `vmo`.
+            expect_true!(unsafe { pmm::page_queues().debug_page_is_reclaim(page) }.is_some());
+        }
+        // SAFETY: `compressor` is `None`, and no `VmCowPages` lock, spinlock, current-thread lock,
+        // or `ChainLockTransaction` is held in this test thread.
+        let reclaimed = unsafe { cow.reclaim_page(page, 0, EvictionAction::FollowHint, None) };
+        assert_true!(reclaimed.is_ok());
+        expect_eq!(size / PAGE_SIZE, reclaimed.unwrap().num_pages);
+        expect_eq!(new_size, vmo.size());
+        expect_true!(AttributionCounts::zero() == vmo.get_attributed_memory());
+        expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), 0));
+        expect_gt!(vmo.reclamation_event_count(), reclamation_count);
+
+        // Lock and commit pages, this time by writing them through a user mapping.
+        let _lock_state = unwrap_ok!(vmo.lock_range(0, new_size));
+        let user_memory = unwrap_some!(UserMemory::create_from_vmo(
+            VmObjectPaged::into_vm_object(vmo.clone()),
+            0,
+            0,
+        ));
+        for offset in (0..new_size as usize).step_by(PAGE_SIZE_USIZE) {
+            let val: u8 = 42;
+            expect_ok!(user_memory.put(val, offset));
+        }
+        expect_ok!(vmo.unlock_range(0, new_size));
+        let (page, _) = unwrap_ok!(vmo.get_page_blocking(0, 0));
+        if pmm::page_queues().reclaim_is_only_pager_backed() {
+            // SAFETY: `page` is attached to `vmo`.
+            expect_true!(unsafe { pmm::page_queues().debug_page_is_anonymous(page) });
+        } else {
+            // SAFETY: `page` is attached to `vmo`.
+            expect_true!(unsafe { pmm::page_queues().debug_page_is_reclaim(page) }.is_some());
+        }
+
+        // Cannot discard a non-discardable vmo.
+        let vmo =
+            unwrap_ok!(VmObjectPaged::create(pmm::ALLOC_FLAG_ANY, VmObjectPaged::RESIZABLE, size,));
+        let (page, _) = unwrap_ok!(vmo.get_page_blocking(0, fault::flag::SW_FAULT));
+        let cow = vmo.debug_get_cow_pages().expect("vmo has cow pages");
+        // SAFETY: `compressor` is `None`, and no `VmCowPages` lock, spinlock, current-thread lock,
+        // or `ChainLockTransaction` is held in this test thread.
+        let reclaimed = unsafe { cow.reclaim_page(page, 0, EvictionAction::FollowHint, None) };
+        expect_true!(reclaimed.is_err());
+        expect_eq!(0, vmo.reclamation_event_count());
+    }
+
+    /// Test operations on a discarded VMO and verify expected failures.
+    #[test]
+    fn vmo_discard_failure_test() {
+        let _scanner_disable = AutoVmScannerDisable::new();
+
+        let size = 5 * PAGE_SIZE;
+        let size_usize = 5 * PAGE_SIZE_USIZE;
+        let vmo = unwrap_ok!(VmObjectPaged::create(
+            pmm::ALLOC_FLAG_ANY,
+            VmObjectPaged::DISCARDABLE,
+            size,
+        ));
+
+        let mut buf = Vector::<MaybeUninit<u8>>::new();
+        assert_true!(buf.resize_with(size_usize, || MaybeUninit::new(0)).is_ok());
+
+        let mut fill = Vector::<MaybeUninit<u8>>::new();
+        assert_true!(fill.resize_with(size_usize, MaybeUninit::uninit).is_ok());
+        let fill_init = fill_region(0x77, &mut fill[..size_usize]);
+
+        // Lock and commit all pages, write something and read it back to verify.
+        expect_ok!(vmo.try_lock_range(0, size));
+        expect_ok!(vmo.write(0, fill_init));
+        expect_true!(make_private_attribution_counts(size, 0) == vmo.get_attributed_memory());
+        expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), size));
+        let buf_init = unwrap_ok!(vmo.read(0, &mut buf[..size_usize]));
+        expect_true!(fill_init == buf_init);
+
+        // Create a test user aspace to map the vmo.
+        let aspace = unwrap_some!(VmAspace::create(
+            Type::User,
+            &const { NameArray::from_bytes(b"test aspace") }
+        ));
+
+        // SAFETY: Running on an initialized thread.
+        let old_aspace = unsafe { thread::current_active_aspace_ptr() };
+        let destroy_ok = Cell::new(false);
+        let aspace = DropGuard::new(aspace, |aspace| {
+            // SAFETY: It is sound to restore the previous address space.
+            unsafe { vmm::set_active_aspace(old_aspace) };
+            destroy_ok.set(aspace.destroy().is_ok());
+        });
+        // SAFETY: `aspace` remains valid while active.
+        unsafe { vmm::set_active_aspace(Some(VmAspace::as_non_null(&aspace))) };
+
+        // Map the vmo.
+        let map_size = 3 * PAGE_SIZE;
+        let map_size_usize = 3 * PAGE_SIZE_USIZE;
+        let mapping_result =
+            unwrap_ok!(aspace.root_vmar().unwrap().create_vm_mapping_no_overwrite(
+                0,
+                map_size_usize,
+                0,
+                0,
+                VmObjectPaged::into_vm_object(vmo.clone()),
+                size - map_size,
+                ARCH_RW_USER_FLAGS,
+            ));
+
+        // Fill with a known pattern through the mapping, and verify the contents.
+        let mut uptr = UserInOutPtr::new(ptr::with_exposed_provenance_mut(mapping_result.base));
+        fill_region_user(0x88, uptr, map_size_usize);
+        expect_true!(test_region_user(0x88, uptr, map_size_usize));
+
+        // Unlock and discard.
+        expect_ok!(vmo.unlock_range(0, size));
+        let (page, _) = unwrap_ok!(vmo.get_page_blocking(0, 0));
+        let cow = vmo.debug_get_cow_pages().expect("vmo has cow pages");
+        // SAFETY: `compressor` is `None`, and no `VmCowPages` lock, spinlock, current-thread lock,
+        // or `ChainLockTransaction` is held in this test thread.
+        let reclaimed = unsafe { cow.reclaim_page(page, 0, EvictionAction::FollowHint, None) };
+        assert_true!(reclaimed.is_ok());
+        expect_eq!(size / PAGE_SIZE, reclaimed.unwrap().num_pages);
+        expect_true!(AttributionCounts::zero() == vmo.get_attributed_memory());
+        expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), 0));
+        expect_eq!(size, vmo.size());
+
+        // Reads, writes, commits and pins should fail now.
+        expect_eq!(
+            Status::result_into_raw(vmo.read(0, &mut buf[..size_usize]).map(|_| ())),
+            Status::NOT_FOUND.into_raw()
+        );
+        expect_true!(AttributionCounts::zero() == vmo.get_attributed_memory());
+        expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), 0));
+        // SAFETY: All elements of `buf` were initialized with `MaybeUninit::new(0)`.
+        let buf_slice = unsafe { buf[..size_usize].assume_init_ref() };
+        expect_eq!(Status::result_into_raw(vmo.write(0, buf_slice)), Status::NOT_FOUND.into_raw());
+        expect_true!(AttributionCounts::zero() == vmo.get_attributed_memory());
+        expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), 0));
+        expect_eq!(
+            Status::result_into_raw(vmo.commit_range(0, size)),
+            Status::NOT_FOUND.into_raw()
+        );
+        expect_true!(AttributionCounts::zero() == vmo.get_attributed_memory());
+        expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), 0));
+        expect_eq!(
+            Status::result_into_raw(vmo.commit_range_pinned(0, size, false)),
+            Status::NOT_FOUND.into_raw()
+        );
+        expect_true!(AttributionCounts::zero() == vmo.get_attributed_memory());
+        expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), 0));
+
+        // Decommit and ZeroRange should trivially succeed.
+        expect_ok!(vmo.decommit_range(0, size));
+        expect_true!(AttributionCounts::zero() == vmo.get_attributed_memory());
+        expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), 0));
+        expect_ok!(vmo.zero_range(0, size));
+        expect_true!(AttributionCounts::zero() == vmo.get_attributed_memory());
+        expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), 0));
+
+        // Creating a mapping succeeds.
+        let mapping2_result =
+            unwrap_ok!(aspace.root_vmar().unwrap().create_vm_mapping_no_overwrite(
+                0,
+                map_size_usize,
+                0,
+                0,
+                VmObjectPaged::into_vm_object(vmo.clone()),
+                size - map_size,
+                ARCH_RW_USER_FLAGS,
+            ));
+        expect_true!(AttributionCounts::zero() == vmo.get_attributed_memory());
+        expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), 0));
+
+        // Lock the vmo again.
+        let _lock_state = unwrap_ok!(vmo.lock_range(0, size));
+        expect_true!(AttributionCounts::zero() == vmo.get_attributed_memory());
+        expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), 0));
+        expect_eq!(size, vmo.size());
+
+        // Should be able to read now. Verify that previous contents are lost and zeros are read.
+        let buf_init = unwrap_ok!(vmo.read(0, &mut buf[..size_usize]));
+        fill_init.fill(0);
+        expect_true!(fill_init == buf_init);
+        expect_true!(AttributionCounts::zero() == vmo.get_attributed_memory());
+        expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), 0));
+
+        // Write should succeed as well.
+        let fill_init = fill_region(0x99, &mut fill[..size_usize]);
+        expect_ok!(vmo.write(0, fill_init));
+        expect_true!(make_private_attribution_counts(size, 0) == vmo.get_attributed_memory());
+        expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), size));
+
+        // Verify contents via the mapping.
+        fill_region_user(0xaa, uptr, map_size_usize);
+        expect_true!(test_region_user(0xaa, uptr, map_size_usize));
+
+        // Verify contents via the second mapping created when discarded.
+        uptr = UserInOutPtr::new(ptr::with_exposed_provenance_mut(mapping2_result.base));
+        expect_true!(test_region_user(0xaa, uptr, map_size_usize));
+
+        // The unmapped pages should still be intact after the Write() above.
+        let buf_init = unwrap_ok!(vmo.read(0, &mut buf[..size_usize - map_size_usize]));
+        expect_true!(fill_init[..size_usize - map_size_usize] == *buf_init);
+
+        drop(aspace);
+        expect_true!(destroy_ok.get());
+    }
+
+    /// Tests looking up compressed pages with different fault flags.
+    #[test]
+    fn vmo_lookup_compressed_pages_test() {
+        // using LookupCursor with different kinds of faults reads / writes should correctly
+        // decompress or return an error.
+        let _scanner_disable = AutoVmScannerDisable::new();
+        // Need a working compressor.
+        let Some(compression) = pmm::node().get_page_compression() else {
+            return true;
+        };
+
+        // Create a VMO and commit a real non-zero page
+        let vmo = unwrap_ok!(VmObjectPaged::create(pmm::ALLOC_FLAG_ANY, 0, PAGE_SIZE));
+        let data: u64 = 42;
+        expect_ok!(vmo.write(0, &data.to_ne_bytes()));
+        expect_true!(make_private_attribution_counts(PAGE_SIZE, 0) == vmo.get_attributed_memory());
+        expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), PAGE_SIZE));
+
+        // Compress the page.
+        let (page, _) = unwrap_ok!(vmo.get_page_blocking(0, 0));
+        {
+            stack_pin_init!(let compressor = compression.acquire_compressor());
+            assert_ok!(compressor.as_mut().get().arm());
+            // SAFETY: `compressor` was acquired from the global
+            // `pmm::node().get_page_compression()` instance and armed into the `Ready` state
+            // above, and no `VmCowPages` lock, spinlock, current-thread lock, or
+            // `ChainLockTransaction` is held in this test thread.
+            expect_eq!(
+                unsafe {
+                    compress_page(
+                        &vmo,
+                        page,
+                        0,
+                        EvictionAction::FollowHint,
+                        compressor.as_mut().get(),
+                    )
+                },
+                1
+            );
+        }
+        expect_true!(make_private_attribution_counts(0, PAGE_SIZE) == vmo.get_attributed_memory());
+        expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), PAGE_SIZE));
+
+        // Looking up the page for read or write, without it being a fault, should fail and not
+        // cause the page to get decompressed.
+        expect_true!(vmo.get_page_blocking(0, 0).is_err());
+        expect_true!(make_private_attribution_counts(0, PAGE_SIZE) == vmo.get_attributed_memory());
+        expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), PAGE_SIZE));
+        expect_true!(vmo.get_page_blocking(0, fault::flag::WRITE).is_err());
+        expect_true!(make_private_attribution_counts(0, PAGE_SIZE) == vmo.get_attributed_memory());
+        expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), PAGE_SIZE));
+
+        // Read or write faults should decompress.
+        let _ = unwrap_ok!(vmo.get_page_blocking(0, fault::flag::HW_FAULT));
+        expect_true!(make_private_attribution_counts(PAGE_SIZE, 0) == vmo.get_attributed_memory());
+        expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), PAGE_SIZE));
+        let (page, _) = unwrap_ok!(vmo.get_page_blocking(0, 0));
+        {
+            stack_pin_init!(let compressor = compression.acquire_compressor());
+            assert_ok!(compressor.as_mut().get().arm());
+            // SAFETY: `compressor` was acquired from the global
+            // `pmm::node().get_page_compression()` instance and armed into the `Ready` state
+            // above, and no `VmCowPages` lock, spinlock, current-thread lock, or
+            // `ChainLockTransaction` is held in this test thread.
+            expect_eq!(
+                unsafe {
+                    compress_page(
+                        &vmo,
+                        page,
+                        0,
+                        EvictionAction::FollowHint,
+                        compressor.as_mut().get(),
+                    )
+                },
+                1
+            );
+        }
+        expect_true!(make_private_attribution_counts(0, PAGE_SIZE) == vmo.get_attributed_memory());
+        expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), PAGE_SIZE));
+
+        expect_ok!(
+            vmo.get_page_blocking(0, fault::flag::WRITE | fault::flag::SW_FAULT).map(|_| ())
+        );
+        expect_true!(make_private_attribution_counts(PAGE_SIZE, 0) == vmo.get_attributed_memory());
+        expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), PAGE_SIZE));
+    }
+
+    /// Tests updating dirty state of a high priority VMO.
+    #[test]
+    fn vmo_high_priority_dirty_state_test() {
+        // Disable the page scanner as this test would be flaky if our pages get evicted by someone
+        // else.
+        let _scanner_disable = AutoVmScannerDisable::new();
+
+        // Create a pager-backed VMO with a single page.
+        let (vmo, [page]) = unwrap_ok!(make_committed_pager_vmo(
+            /*trap_dirty=*/ true, /*resizable=*/ false,
+        ));
+
+        // Page should be in the pager queue.
+        // SAFETY: `page` is attached to `vmo`.
+        expect_true!(unsafe { pmm::page_queues().debug_page_is_reclaim(page) }.is_some());
+
+        let change_priority = |delta: i64| {
+            change_vmo_high_priority_count(&vmo, NonZeroI64::new(delta).unwrap());
+        };
+
+        // Mark the VMO as high priority. This will move the page to the high priority queue.
+        change_priority(1);
+        // SAFETY: `page` is attached to `vmo`.
+        expect_true!(unsafe { pmm::page_queues().debug_page_is_high_priority(page) });
+        // SAFETY: `page` is attached to `vmo`.
+        expect_false!(unsafe { pmm::page_queues().debug_page_is_reclaim(page) }.is_some());
+
+        // Dirty the page. The page moves to the dirty queue.
+        assert_ok!(vmo.dirty_pages(0, PAGE_SIZE));
+        // SAFETY: `page` is attached to `vmo`.
+        expect_true!(unsafe { pmm::page_queues().debug_page_is_pager_backed_dirty(page) });
+
+        // Begin writeback. Verify that the page remains in the dirty queue.
+        assert_ok!(vmo.writeback_begin(0, PAGE_SIZE, false));
+        // SAFETY: `page` is attached to `vmo`.
+        expect_true!(unsafe { pmm::page_queues().debug_page_is_pager_backed_dirty(page) });
+
+        // End the writeback. Since the VMO is still high priority, the page will go to the high
+        // priority queue.
+        assert_ok!(vmo.writeback_end(0, PAGE_SIZE));
+        // SAFETY: `page` is attached to `vmo`.
+        expect_true!(unsafe { pmm::page_queues().debug_page_is_high_priority(page) });
+
+        // Remove high priority. The page should come back to the reclaim queue.
+        change_priority(-1);
+        // SAFETY: `page` is attached to `vmo`.
+        expect_true!(unsafe { pmm::page_queues().debug_page_is_reclaim(page) }.is_some());
+        // SAFETY: `page` is attached to `vmo`.
+        expect_false!(unsafe { pmm::page_queues().debug_page_is_high_priority(page) });
+    }
+
+    /// Tests supplying compressed pages to a pager-backed VMO.
+    #[test]
+    fn vmo_supply_compressed_pages_test() {
+        let _scanner_disable = AutoVmScannerDisable::new();
+        // Need a working compressor.
+        let Some(compression) = pmm::node().get_page_compression() else {
+            return true;
+        };
+
+        let vmop = unwrap_ok!(make_uncommitted_pager_vmo(1, false, false));
+
+        let vmo = unwrap_ok!(VmObjectPaged::create(pmm::ALLOC_FLAG_ANY, 0, PAGE_SIZE));
+
+        // Write non-zero data to the VMO so we can compress it.
+        let data: u64 = 42;
+        expect_ok!(vmo.write(0, &data.to_ne_bytes()));
+
+        let (page, _) = unwrap_ok!(vmo.get_page_blocking(0, 0));
+
+        {
+            stack_pin_init!(let compressor = compression.acquire_compressor());
+            assert_ok!(compressor.as_mut().get().arm());
+            // SAFETY: `compressor` was acquired from the global
+            // `pmm::node().get_page_compression()` instance and armed into the `Ready` state
+            // above, and no `VmCowPages` lock, spinlock, current-thread lock, or
+            // `ChainLockTransaction` is held in this test thread.
+            expect_eq!(
+                unsafe {
+                    compress_page(
+                        &vmo,
+                        page,
+                        0,
+                        EvictionAction::FollowHint,
+                        compressor.as_mut().get(),
+                    )
+                },
+                1
+            );
+        }
+        expect_true!(make_private_attribution_counts(0, PAGE_SIZE) == vmo.get_attributed_memory());
+        expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), PAGE_SIZE));
+
+        // Taking the pages should work.
+        stack_pin_init!(let pl = VmPageSpliceList::new());
+        expect_ok!(vmo.take_pages(0, PAGE_SIZE, pl.as_mut()));
+        expect_true!(AttributionCounts::zero() == vmo.get_attributed_memory());
+        expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), 0));
+
+        // After being supplied the pager backed VMO should not have compressed pages.
+        expect_ok!(vmop.supply_pages(0, PAGE_SIZE, pl.as_mut(), SupplyOptions::PagerSupply));
+        expect_true!(make_private_attribution_counts(PAGE_SIZE, 0) == vmop.get_attributed_memory());
+        expect_true!(verify_continuous_attribution_bytes(vmop.vmo(), PAGE_SIZE));
+    }
+
+    /// Test that attempting to reclaim pages from a high priority VMO will not work.
+    #[test]
+    fn vmo_high_priority_reclaim_test() {
+        let _scanner_disable = AutoVmScannerDisable::new();
+
+        let (vmo, [page]) = unwrap_ok!(make_committed_pager_vmo(
+            /*trap_dirty=*/ false, /*resizable=*/ false,
+        ));
+
+        const ADD_HIGH_PRIORITY: NonZeroI64 = NonZeroI64::new(1).unwrap();
+        const REMOVE_HIGH_PRIORITY: NonZeroI64 = NonZeroI64::new(-1).unwrap();
+
+        // Our page should be in a pager backed page queue.
+        // SAFETY: `page` is attached to `vmo`.
+        expect_true!(unsafe { pmm::page_queues().debug_page_is_reclaim(page) }.is_some());
+
+        // Indicate our VMO is high priority.
+        change_vmo_high_priority_count(&vmo, ADD_HIGH_PRIORITY);
+
+        // Our page should now be in a high priority page queue.
+        // SAFETY: `page` is attached to `vmo`.
+        expect_true!(unsafe { pmm::page_queues().debug_page_is_high_priority(page) });
+        expect_gt!(pmm::page_queues().queue_counts().high_priority, 0);
+
+        // Attempting to evict should fail.
+        expect_true!(
+            make_private_attribution_counts(PAGE_SIZE, 0)
+                == vmo.get_attributed_memory_in_range(0, PAGE_SIZE)
+        );
+
+        // Page should still be in the queue.
+        // SAFETY: `page` is attached to `vmo`.
+        expect_true!(unsafe { pmm::page_queues().debug_page_is_high_priority(page) });
+
+        // Attempting to reclaim should fail.
+        // SAFETY: `page` is an `OBJECT`-state page attached to `vmo`, and no `VmCowPages`
+        // lock, spinlock, current-thread lock, or `ChainLockTransaction` is held in this
+        // test thread.
+        assert_eq!(unsafe { reclaim(&vmo, page, 0, EvictionAction::FollowHint) }, 0);
+
+        // Switch to a regular anonymous VMO.
+        change_vmo_high_priority_count(&vmo, REMOVE_HIGH_PRIORITY);
+
+        // Page should be back in the regular pager backed page queue.
+        // SAFETY: `page` is attached to `vmo`.
+        expect_true!(unsafe { pmm::page_queues().debug_page_is_reclaim(page) }.is_some());
+
+        drop(vmo);
+        let vmo = unwrap_ok!(VmObjectPaged::create(pmm::ALLOC_FLAG_ANY, 0, PAGE_SIZE));
+        change_vmo_high_priority_count(&vmo, ADD_HIGH_PRIORITY);
+
+        // Commit a single page.
+        expect_ok!(vmo.commit_range(0, PAGE_SIZE));
+        let page = unwrap_some!(vmo.debug_get_page(0));
+
+        // Deduping as zero should fail.
+        // SAFETY: No `VmCowPages` lock, `paged_vmo_lock`, spinlock, current-thread lock, or
+        // `ChainLockTransaction` is held in this test thread.
+        expect_false!(unsafe { vmo.debug_get_cow_pages().unwrap().dedup_zero_page(page, 0) });
+        expect_true!(Some(page) == vmo.debug_get_page(0));
+
+        // If we have a compressor, then compressing should also fail.
+        if let Some(compression) = pmm::node().get_page_compression() {
+            stack_pin_init!(let compressor = compression.acquire_compressor());
+            assert_ok!(compressor.as_mut().get().arm());
+            // SAFETY: `compressor` was acquired from the global
+            // `pmm::node().get_page_compression()` instance and armed into the `Ready` state
+            // above, and no `VmCowPages` lock, spinlock, current-thread lock, or
+            // `ChainLockTransaction` is held in this test thread.
+            expect_eq!(
+                unsafe {
+                    compress_page(
+                        &vmo,
+                        page,
+                        0,
+                        EvictionAction::IgnoreHint,
+                        compressor.as_mut().get(),
+                    )
+                },
+                0
+            );
+            expect_true!(Some(page) == vmo.debug_get_page(0));
+        }
+
+        change_vmo_high_priority_count(&vmo, REMOVE_HIGH_PRIORITY);
+    }
+
+    /// Tests prefetching a range in a VMO containing compressed pages.
+    #[test]
+    fn vmo_prefetch_compressed_pages_test() {
+        let _scanner_disable = AutoVmScannerDisable::new();
+
+        // Need a working compressor.
+        let Some(compression) = pmm::node().get_page_compression() else {
+            return true;
+        };
+
+        // Create a VMO and commit some pages to it, ensuring they have non-zero content.
+        let vmo = unwrap_ok!(VmObjectPaged::create(pmm::ALLOC_FLAG_ANY, 0, PAGE_SIZE * 2));
+        let data: u64 = 42;
+        expect_ok!(vmo.write(0, &data.to_ne_bytes()));
+        expect_ok!(vmo.write(PAGE_SIZE, &data.to_ne_bytes()));
+        expect_true!(
+            make_private_attribution_counts(2 * PAGE_SIZE, 0) == vmo.get_attributed_memory()
+        );
+        expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), 2 * PAGE_SIZE));
+
+        // Compress the second page.
+        let (page, _) = unwrap_ok!(vmo.get_page_blocking(PAGE_SIZE, 0));
+        {
+            stack_pin_init!(let compressor = compression.acquire_compressor());
+            assert_ok!(compressor.as_mut().get().arm());
+            // SAFETY: `compressor` was acquired from the global
+            // `pmm::node().get_page_compression()` instance and armed into the `Ready` state
+            // above, and no `VmCowPages` lock, spinlock, current-thread lock, or
+            // `ChainLockTransaction` is held in this test thread.
+            assert_true!(
+                unsafe {
+                    compress_page(
+                        &vmo,
+                        page,
+                        PAGE_SIZE,
+                        EvictionAction::FollowHint,
+                        compressor.as_mut().get(),
+                    )
+                } != 0
+            );
+        }
+        expect_true!(
+            make_private_attribution_counts(PAGE_SIZE, PAGE_SIZE) == vmo.get_attributed_memory()
+        );
+        expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), 2 * PAGE_SIZE));
+
+        // Prefetch the entire VMO.
+        expect_ok!(vmo.prefetch_range(0, PAGE_SIZE * 2));
+
+        // Both pages should be back to being uncompressed.
+        expect_true!(
+            make_private_attribution_counts(2 * PAGE_SIZE, 0) == vmo.get_attributed_memory()
+        );
+        expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), 2 * PAGE_SIZE));
+    }
+
+    /// Tests that loaned pages in a parent VMO are reclaimed when a child becomes high priority.
+    #[test]
+    fn vmo_loaned_high_priority_parent_test() {
+        // Test that we can't get loaned pages in high priority VMOs by abusing a lack of
+        // visibility into the parent.
+        let _scanner_disable = AutoVmScannerDisable::new();
+
+        let _loaning_guard = ScopedLoaningEnabled::new(true);
+
+        const PARENT_SIZE_PAGES: usize = 2;
+        let parent_size_bytes = PAGE_SIZE * (PARENT_SIZE_PAGES as u64);
+
+        // create a contiguous VMO so that we are guaranteed to have a place to borrow a page from
+        let contiguous_vmo = unwrap_ok!(VmObjectPaged::create_contiguous(
+            pmm::ALLOC_FLAG_ANY,
+            PAGE_SIZE,
+            /*alignment_log2=*/ 0,
+        ));
+        assert_ok!(contiguous_vmo.decommit_range(0, PAGE_SIZE));
+
+        let (parent_vmo, _) = unwrap_ok!(make_committed_pager_vmo::<PARENT_SIZE_PAGES>(
+            /*trap_dirty=*/ false, /*resizable=*/ false,
+        ));
+
+        let parent_cow = parent_vmo.debug_get_cow_pages().expect("parent has cow pages");
+
+        let child_vmo_no_paged = unwrap_ok!(parent_vmo.create_clone(
+            Resizability::NonResizable,
+            SnapshotType::OnWrite,
+            /*offset=*/ 0,
+            parent_size_bytes,
+            /*copy_name=*/ true,
+        ));
+        let child_vmo = unwrap_some!(VmObject::downcast_paged(child_vmo_no_paged));
+
+        // commit the first child page so that the first parent page becomes inaccessible from the
+        // child
+        assert_ok!(child_vmo.commit_range(0, PAGE_SIZE));
+
+        // replace the parent page with a loaned page
+        let parent_page0 = unwrap_some!(parent_cow.debug_get_page(0));
+        assert_ok!(parent_cow.replace_page_with_loaned(parent_page0, 0));
+
+        let change_priority = |delta: i64| {
+            change_vmo_high_priority_count(&child_vmo, NonZeroI64::new(delta).unwrap());
+        };
+
+        change_priority(1);
+
+        let parent_first_page = parent_cow.debug_get_page(0);
+        // SAFETY: If `parent_first_page` is `Some`, it is attached to `parent_vmo` and its loaned
+        // state is not mutated in parallel.
+        expect_true!(parent_first_page.is_none_or(|p| !unsafe { p.is_loaned() }));
+
+        change_priority(-1);
+    }
+
+    /// Tests that loaned pages cannot remain in a high priority VMO when priority count increases.
+    #[test]
+    fn vmo_loaned_page_in_high_priority_test() {
+        // Tests that loaned pages can't appear in a high priority VMO through manipulation of the
+        // priority count.
+        let _scanner_disable = AutoVmScannerDisable::new();
+
+        let _loaning_guard = ScopedLoaningEnabled::new(true);
+
+        let contiguous_vmo = unwrap_ok!(VmObjectPaged::create_contiguous(
+            pmm::ALLOC_FLAG_ANY,
+            PAGE_SIZE,
+            /*alignment_log2=*/ 0,
+        ));
+        assert_ok!(contiguous_vmo.decommit_range(0, PAGE_SIZE));
+
+        let (vmo, [page0]) = unwrap_ok!(make_committed_pager_vmo(
+            /*trap_dirty=*/ false, /*resizable=*/ false,
+        ));
+
+        let cow = vmo.debug_get_cow_pages().expect("vmo has cow pages");
+
+        assert_ok!(cow.replace_page_with_loaned(page0, 0));
+
+        let change_priority = |delta: i64| {
+            change_vmo_high_priority_count(&vmo, NonZeroI64::new(delta).unwrap());
+        };
+        change_priority(1);
+
+        let page = cow.debug_get_page(0);
+        // we have decommitted the page
+        // SAFETY: If `page` is `Some`, it is attached to `vmo` and its loaned state is not mutated
+        // in parallel.
+        expect_true!(page.is_none_or(|p| !unsafe { p.is_loaned() }));
+
+        // Destructor checks that we go back down to high_priority_count_ == 0
+        change_priority(-1);
+    }
+
+    /// Tests that upgrading clone priority evicts and unmaps loaned parent pages around a pin.
+    #[test]
+    fn vmo_loaned_high_priority_mapped_clone_pinned_test() {
+        let _scanner_disable = AutoVmScannerDisable::new();
+
+        let _loaning_guard = ScopedLoaningEnabled::new(true);
+
+        const NUM_PAGES: usize = 3;
+        let size_bytes = PAGE_SIZE * (NUM_PAGES as u64);
+
+        // Create a contiguous VMO so that we are guaranteed to have two pages to borrow.
+        let contiguous_vmo = unwrap_ok!(VmObjectPaged::create_contiguous(
+            pmm::ALLOC_FLAG_ANY,
+            2 * PAGE_SIZE,
+            /*alignment_log2=*/ 0,
+        ));
+        assert_ok!(contiguous_vmo.decommit_range(0, 2 * PAGE_SIZE));
+
+        let (parent_vmo, pages) = unwrap_ok!(make_committed_pager_vmo::<NUM_PAGES>(
+            /*trap_dirty=*/ false, /*resizable=*/ false,
+        ));
+        let parent_cow = parent_vmo.debug_get_cow_pages().expect("parent has cow pages");
+
+        let child_vmo_no_paged = unwrap_ok!(parent_vmo.create_clone(
+            Resizability::NonResizable,
+            SnapshotType::OnWrite,
+            /*offset=*/ 0,
+            size_bytes,
+            /*copy_name=*/ true,
+        ));
+        let child_vmo = unwrap_some!(VmObject::downcast_paged(child_vmo_no_paged));
+
+        // Map both VMOs with UserMemory, so that the mappings can freely be modified by the
+        // priority change.
+        let parent_object = VmObjectPaged::into_vm_object(parent_vmo.clone());
+        let parent_mapping =
+            unwrap_ok!(UserMemory::create_from_vmo(parent_object, 0, 0).ok_or(Status::NO_MEMORY));
+        let child_object = VmObjectPaged::into_vm_object(child_vmo.clone());
+        let child_mapping =
+            unwrap_ok!(UserMemory::create_from_vmo(child_object, 0, 0).ok_or(Status::NO_MEMORY));
+
+        // Replace the first and the last page of the parent with loaned pages, and pin the page
+        // between them, which a loaned page cannot be.
+        assert_ok!(parent_cow.replace_page_with_loaned(pages[0], 0));
+        assert_ok!(parent_cow.replace_page_with_loaned(pages[2], 2 * PAGE_SIZE));
+        assert_ok!(parent_vmo.commit_range_pinned(PAGE_SIZE, PAGE_SIZE, false));
+
+        // The page stays pinned, and later the child high priority, until the end of the test,
+        // which both have to be undone before the VMOs are destroyed. So from here on only the
+        // `expect_*` checks are used, as they do not return from the test.
+
+        let query = |mapping: &UserMemory, page: usize| {
+            let vaddr = mapping.base() + page * PAGE_SIZE_USIZE;
+            mapping.aspace().arch_aspace().query(vaddr).map(|_| ())
+        };
+
+        // Fault in every page through both mappings, and check that they are all mapped.
+        for page in 0..NUM_PAGES {
+            let index = page * PAGE_SIZE_USIZE / core::mem::size_of::<u64>();
+            expect_ok!(parent_mapping.get::<u64>(index).map(|_| ()));
+            expect_ok!(child_mapping.get::<u64>(index).map(|_| ()));
+            expect_ok!(query(&parent_mapping, page));
+            expect_ok!(query(&child_mapping, page));
+        }
+
+        // Mapping the loaned pages must not have replaced them.
+        for offset in [0, 2 * PAGE_SIZE] {
+            let page = parent_cow.debug_get_page(offset);
+            // SAFETY: If `page` is `Some`, it is attached to `parent_vmo` and its loaned state is
+            // not mutated in parallel.
+            expect_true!(page.is_some_and(|p| unsafe { p.is_loaned() }));
+        }
+
+        let change_priority = |delta: i64| {
+            change_vmo_high_priority_count(&child_vmo, NonZeroI64::new(delta).unwrap());
+        };
+        change_priority(1);
+
+        // The loaned pages were removed from the parent, and the pinned page is still there.
+        expect_true!(parent_cow.debug_get_page(0).is_none());
+        expect_true!(parent_cow.debug_get_page(PAGE_SIZE).is_some());
+        expect_true!(parent_cow.debug_get_page(2 * PAGE_SIZE).is_none());
+
+        // The parent no longer maps the pages that were removed, and still maps the pinned page.
+        expect_err!(query(&parent_mapping, 0), Status::NOT_FOUND);
+        expect_ok!(query(&parent_mapping, 1));
+        expect_err!(query(&parent_mapping, 2), Status::NOT_FOUND);
+
+        // The child no longer maps the pages that were removed either.
+        expect_err!(query(&child_mapping, 0), Status::NOT_FOUND);
+        expect_err!(query(&child_mapping, 2), Status::NOT_FOUND);
+
+        // Destructor checks that we go back down to high_priority_count_ == 0
+        change_priority(-1);
+        parent_vmo.unpin(PAGE_SIZE, PAGE_SIZE);
+    }
+
+    /// Tests leaf VMO operations when a hidden parent page is deduped to the zero page.
+    #[test]
+    fn vmo_dedup_hidden_zero_page_test() {
+        // Test some operations on leaf VMOs, that may have a parent content marker, work correctly
+        // when the hidden node had a page that gets deduped to the zero page.
+        let _scanner_disable = AutoVmScannerDisable::new();
+
+        let vmo_size = PAGE_SIZE * 3;
+
+        // Helper lambda to perform the core test logic with different vmo setups.
+        let test_with_vmo = subtest!(|vmo: RefPtr<VmObjectPaged>| {
+            // Write some zeroes to the middle page to cause it to be committed.
+            let val: u64 = 0;
+            expect_ok!(vmo.write(PAGE_SIZE, &val.to_ne_bytes()));
+            expect_eq!(
+                vmo.get_attributed_memory_in_range(0, vmo_size).private_uncompressed_bytes,
+                PAGE_SIZE_USIZE
+            );
+
+            // Create a clone that sees the parent content.
+            let child = unwrap_ok!(vmo.create_clone(
+                Resizability::NonResizable,
+                SnapshotType::Modified,
+                0,
+                vmo_size,
+                true,
+            ));
+
+            // Expect a hidden hierarchy with both the original vmo and the new child having no
+            // private bytes, but having an uncompressed page shared between them.
+            expect_eq!(
+                vmo.get_attributed_memory_in_range(0, vmo_size).private_uncompressed_bytes,
+                0
+            );
+            expect_eq!(
+                child.get_attributed_memory_in_range(0, vmo_size).private_uncompressed_bytes,
+                0
+            );
+            expect_eq!(
+                vmo.get_attributed_memory_in_range(0, vmo_size).uncompressed_bytes,
+                PAGE_SIZE_USIZE
+            );
+            expect_eq!(
+                child.get_attributed_memory_in_range(0, vmo_size).uncompressed_bytes,
+                PAGE_SIZE_USIZE
+            );
+
+            // Dedupe the page in the hidden parent to the zero page.
+            let hidden_parent = unwrap_some!(
+                vmo.debug_get_cow_pages().expect("vmo has cow pages").debug_get_parent()
+            );
+            let page = unwrap_some!(hidden_parent.debug_get_page(PAGE_SIZE));
+            // SAFETY: No `VmCowPages` lock, `paged_vmo_lock`, spinlock, current-thread lock, or
+            // `ChainLockTransaction` is held in this test thread.
+            expect_true!(unsafe { hidden_parent.dedup_zero_page(page, PAGE_SIZE) });
+
+            // If deduped there should be no content attributed to either leaf VMO.
+            expect_eq!(
+                vmo.get_attributed_memory_in_range(0, vmo_size).private_uncompressed_bytes,
+                0
+            );
+            expect_eq!(
+                child.get_attributed_memory_in_range(0, vmo_size).private_uncompressed_bytes,
+                0
+            );
+            expect_eq!(vmo.get_attributed_memory_in_range(0, vmo_size).uncompressed_bytes, 0);
+            expect_eq!(child.get_attributed_memory_in_range(0, vmo_size).uncompressed_bytes, 0);
+
+            // Zero the child range, validating that any ParentContent markers / zero page markers
+            // are handled correctly.
+            expect_ok!(child.zero_range(PAGE_SIZE, PAGE_SIZE));
+            let mut buf = [MaybeUninit::<u8>::uninit(); 8];
+            let read_bytes = unwrap_ok!(child.read(PAGE_SIZE, &mut buf));
+            expect_eq!(u64::from_ne_bytes(read_bytes.try_into().unwrap()), 0);
+
+            // Write to the original VMO, validating that handling of any ParentContent markers.
+            let _ = vmo.write(PAGE_SIZE, &val.to_ne_bytes());
+            expect_eq!(
+                vmo.get_attributed_memory_in_range(0, vmo_size).private_uncompressed_bytes,
+                PAGE_SIZE_USIZE
+            );
+            expect_eq!(
+                vmo.get_attributed_memory_in_range(0, vmo_size).uncompressed_bytes,
+                PAGE_SIZE_USIZE
+            );
+        });
+
+        // Test with a plain anonymous root vmo
+        {
+            let vmo = unwrap_ok!(VmObjectPaged::create(0, 0, vmo_size));
+            expect_true!(test_with_vmo(vmo));
+        }
+        // Test with a pager backed root in a snapshot modified hierarchy.
+        {
+            let aux_vmo = unwrap_ok!(VmObjectPaged::create(pmm::ALLOC_FLAG_ANY, 0, PAGE_SIZE));
+            let val: u64 = 42;
+            expect_ok!(aux_vmo.write(0, &val.to_ne_bytes()));
+
+            let pager = unwrap_ok!(make_uncommitted_pager_vmo(
+                3, /*trap_dirty=*/ false, /*resizable=*/ false,
+            ));
+
+            stack_pin_init!(let sl = VmPageSpliceList::new());
+            expect_ok!(aux_vmo.take_pages(0, PAGE_SIZE, sl.as_mut()));
+            assert_ok!(pager.supply_pages(
+                PAGE_SIZE,
+                PAGE_SIZE,
+                sl.as_mut(),
+                SupplyOptions::PagerSupply
+            ));
+            debug_assert!(sl.is_processed());
+
+            let vmo = unwrap_ok!(pager.create_clone(
+                Resizability::NonResizable,
+                SnapshotType::Modified,
+                0,
+                vmo_size,
+                true,
+            ));
+            expect_true!(test_with_vmo(unwrap_some!(VmObject::downcast_paged(vmo))));
+        }
+    }
+
+    /// Verifies pinning and per-page lookup on a 64-page non-contiguous VMO.
+    #[test]
+    fn vmo_non_contiguous_slab_pin_test() {
+        // Regression test for https://fxbug.dev/573602747:
+        // Verifies that a 64-page (256 KiB) non-contiguous VMO created with `ALLOC_FLAG_CAN_WAIT`
+        // and pinned via `PinnedVmObject::create` wires all 64 pages and allows per-page physical
+        // address lookup for 4 KiB page-table sub-allocation without requiring physical contiguity
+        // across pages.
+        const SLAB_PAGES: u64 = 64;
+        const SLAB_SIZE: u64 = SLAB_PAGES * PAGE_SIZE;
+
+        let _scanner_disable = AutoVmScannerDisable::new();
+
+        let slab_vmo = unwrap_ok!(VmObjectPaged::create(
+            pmm::ALLOC_FLAG_ANY | pmm::ALLOC_FLAG_CAN_WAIT,
+            0,
+            SLAB_SIZE,
+        ));
+        expect_false!(slab_vmo.is_contiguous());
+
+        let pinned_slab = unwrap_ok!(PinnedVmObject::create(
+            VmObjectPaged::into_vm_object(slab_vmo.clone()),
+            0,
+            SLAB_SIZE,
+            /*write=*/ true,
+        ));
+        // SAFETY: `pinned_slab` keeps all pages in `[0, SLAB_SIZE)` pinned and attached to
+        // `slab_vmo` for the duration of this check.
+        expect_true!(unsafe { pages_in_wired_queue(slab_vmo.vmo(), 0, SLAB_SIZE) });
+
+        for i in 0..SLAB_PAGES {
+            let page_pa = unwrap_ok!(slab_vmo.lookup_contiguous(i * PAGE_SIZE, PAGE_SIZE));
+            expect_ne!(page_pa.0, 0);
+            expect_eq!(page_pa.0 & (PAGE_SIZE_USIZE - 1), 0);
+        }
+
+        drop(pinned_slab);
+    }
+
+    /// Check that committed ranges in children correctly have range updates skipped.
+    #[test]
+    fn vmo_skip_range_update_test() {
+        let _scanner_disable = AutoVmScannerDisable::new();
+        const NUM_PAGES: u64 = 16;
+
+        let vmo = unwrap_ok!(VmObjectPaged::create(ALLOC_FLAG_ANY, 0, PAGE_SIZE * NUM_PAGES));
+
+        expect_ok!(vmo.commit_range(0, PAGE_SIZE * NUM_PAGES));
+
+        let child = unwrap_ok!(vmo.create_clone(
+            Resizability::NonResizable,
+            SnapshotType::Full,
+            0,
+            PAGE_SIZE * NUM_PAGES,
+            false,
+        ));
+
+        // Fork some pages into the child to have some regions that should be able to avoid range
+        // updates.
+        for page in [4, 5, 6, 10, 11, 12] {
+            let data: u64 = 42;
+            expect_ok!(child.write(PAGE_SIZE * page, &data.to_ne_bytes()));
+        }
+
+        // Create a user memory mapping to check if unmaps do and do not get performed.
+        let user_memory = unwrap_some!(UserMemory::create_from_vmo(child, 0, 0));
+
+        // Reach into the hidden parent so we can directly perform range updates.
+        let hidden_parent =
+            unwrap_some!(unwrap_some!(vmo.debug_get_cow_pages()).debug_get_parent());
+
+        struct TestRange {
+            page_start: u64,
+            num_pages: u64,
+            unmapped: &'static [usize],
+        }
+        let test_ranges: &[TestRange] = &[
+            // Simple range that is not covered in the child should get unmapped
+            TestRange { page_start: 0, num_pages: 1, unmapped: &[0] },
+            // Various ranges fully covered by the child should have no unmappings
+            TestRange { page_start: 4, num_pages: 1, unmapped: &[] },
+            TestRange { page_start: 4, num_pages: 3, unmapped: &[] },
+            TestRange { page_start: 6, num_pages: 1, unmapped: &[] },
+            // Ranges that partially touch a single committed range should get trimmed
+            TestRange { page_start: 3, num_pages: 2, unmapped: &[3] },
+            TestRange { page_start: 6, num_pages: 2, unmapped: &[7] },
+            // Range that spans a single gap that sees the parent should get trimmed at both ends to
+            // just that gap.
+            TestRange { page_start: 4, num_pages: 9, unmapped: &[7, 8, 9] },
+            // Spanning across a committed range causes us to still have to unnecessarily unmap.
+            TestRange { page_start: 3, num_pages: 10, unmapped: &[3, 4, 5, 6, 7, 8, 9] },
+            TestRange { page_start: 4, num_pages: 10, unmapped: &[7, 8, 9, 10, 11, 12, 13] },
+            TestRange {
+                page_start: 3,
+                num_pages: 11,
+                unmapped: &[3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13],
+            },
+        ];
+
+        for range in test_ranges {
+            // Ensure all the mappings start populated.
+            for i in 0..NUM_PAGES {
+                let _ = unwrap_ok!(user_memory.get::<u8>((i * PAGE_SIZE) as usize));
+                expect_ok!(
+                    user_memory
+                        .aspace()
+                        .arch_aspace()
+                        .query(user_memory.base() + (i * PAGE_SIZE) as usize)
+                        .map(|_| ())
+                );
+            }
+            // Perform the requested range update.
+            {
+                stack_pin_init!(let deferred = DeferredOps::new(&hidden_parent));
+                ksync::lock!(let guard = hidden_parent.lock());
+                let range_update =
+                    VmCowRange::new(range.page_start * PAGE_SIZE, range.num_pages * PAGE_SIZE);
+                // SAFETY: `guard` holds `hidden_parent`'s own lock, and `deferred` was
+                // constructed for `hidden_parent`.
+                unsafe {
+                    hidden_parent.range_change_update_locked(
+                        guard.token(),
+                        range_update,
+                        RangeChangeOp::Unmap,
+                        Some(deferred),
+                    );
+                }
+            }
+            // Check all the mappings are either there or not there as expected.
+            let mut expected = [true; NUM_PAGES as usize];
+            for &page in range.unmapped {
+                expected[page] = false;
+            }
+            for i in 0..NUM_PAGES {
+                let res = user_memory
+                    .aspace()
+                    .arch_aspace()
+                    .query(user_memory.base() + (i * PAGE_SIZE) as usize);
+                let expected_res =
+                    if expected[i as usize] { Ok(()) } else { Err(Status::NOT_FOUND) };
+                expect_eq!(
+                    Status::result_into_raw(expected_res),
+                    Status::result_into_raw(res.map(|_| ()))
+                );
+            }
+        }
+    }
+
+    /// Checks deferred range updates on a hidden node are not skipped by a racing merge.
+    #[test]
+    fn vmo_deferred_range_update_hidden_merge_test() {
+        // Regression test for https://fxbug.dev/588571433. A child range update deferred on a
+        // hidden node must still reach the mappings of the children of that node, even if, between
+        // the hidden node lock being dropped and the deferred update running, a sibling is closed
+        // such that the hidden node would normally be merged into its remaining child.
+        let _scanner_disable = AutoVmScannerDisable::new();
+
+        const VMO_SIZE: u64 = 2 * PAGE_SIZE;
+        const DATA: u64 = 0x1122334455667788;
+
+        // When `nested` is true the remaining child of the hidden parent is itself another hidden
+        // node, with the mapped VMO as one of its children.
+        let test_with_nesting = subtest!(|nested: bool| {
+            let vmo = unwrap_ok!(VmObjectPaged::create(ALLOC_FLAG_ANY, 0, VMO_SIZE));
+            expect_ok!(vmo.write(0, &DATA.to_ne_bytes()));
+
+            // Create the hierarchy hidden_parent -> [vmo, sibling], with offset 0 owned by
+            // `hidden_parent`.
+            let sibling = unwrap_ok!(vmo.create_clone(
+                Resizability::NonResizable,
+                SnapshotType::Full,
+                0,
+                VMO_SIZE,
+                false,
+            ));
+            let vmo_cow = unwrap_some!(vmo.debug_get_cow_pages());
+            let hidden_parent = unwrap_some!(vmo_cow.debug_get_parent());
+            assert_true!(hidden_parent.debug_is_page(0));
+
+            // Optionally insert a real second hidden node by first committing offset `PAGE_SIZE`
+            // directly in `vmo` so `create_clone` cannot attach to `hidden_parent`, producing
+            // hidden_parent -> [sibling, nested_hidden -> [vmo, nested_child]] while keeping
+            // offset 0 in `hidden_parent`.
+            let (_nested_child, direct_child) = if nested {
+                expect_ok!(vmo.write(PAGE_SIZE, &DATA.to_ne_bytes()));
+                let nested_child = unwrap_ok!(vmo.create_clone(
+                    Resizability::NonResizable,
+                    SnapshotType::Full,
+                    0,
+                    VMO_SIZE,
+                    false,
+                ));
+                let nested_hidden = unwrap_some!(vmo_cow.debug_get_parent());
+                assert_true!(!ptr::eq(&*nested_hidden, &*hidden_parent));
+                assert_true!(
+                    nested_hidden.debug_get_parent().is_some_and(|p| ptr::eq(&*p, &*hidden_parent))
+                );
+                assert_true!(nested_hidden.debug_is_empty(0));
+                assert_true!(nested_hidden.debug_is_page(PAGE_SIZE));
+                (Some(nested_child), nested_hidden)
+            } else {
+                (None, vmo_cow.clone())
+            };
+            assert_true!(
+                direct_child.debug_get_parent().is_some_and(|p| ptr::eq(&*p, &*hidden_parent))
+            );
+
+            // Map `vmo` and fault in a read-only mapping of the page owned by `hidden_parent`.
+            let user_memory = unwrap_some!(UserMemory::create_from_vmo(
+                VmObjectPaged::into_vm_object(vmo.clone()),
+                0,
+                0
+            ));
+            expect_eq!(DATA, unwrap_ok!(user_memory.get::<u64>(0)));
+            expect_ok!(user_memory.aspace().arch_aspace().query(user_memory.base()).map(|_| ()));
+
+            {
+                // Record a deferred child range update on `hidden_parent` in the same way that
+                // operations such as zero page deduplication or compression do, and drop the lock
+                // before the update runs.
+                stack_pin_init!(let deferred = DeferredOps::new(&hidden_parent));
+                {
+                    ksync::lock!(let guard = hidden_parent.lock());
+                    // SAFETY: `guard` holds `hidden_parent`'s own lock, and `deferred` was
+                    // constructed for `hidden_parent`.
+                    unsafe {
+                        hidden_parent.range_change_update_locked(
+                            guard.token(),
+                            VmCowRange::new(0, PAGE_SIZE),
+                            RangeChangeOp::Unmap,
+                            Some(deferred.as_mut()),
+                        );
+                    }
+                }
+                // Closing the sibling would ordinarily merge `hidden_parent` into `direct_child`,
+                // which must not cause the deferred range update to skip `vmo`.
+                drop(sibling);
+            }
+
+            // The merge must have been skipped, leaving `hidden_parent` in place.
+            expect_true!(
+                direct_child.debug_get_parent().is_some_and(|p| ptr::eq(&*p, &*hidden_parent))
+            );
+            // The deferred range update must have removed the mapping in `vmo`.
+            expect_err!(
+                user_memory.aspace().arch_aspace().query(user_memory.base()),
+                Status::NOT_FOUND
+            );
+            // Content should be unchanged when faulted back in.
+            expect_eq!(DATA, unwrap_ok!(user_memory.get::<u64>(0)));
+            let mut buf = [MaybeUninit::<u8>::uninit(); 8];
+            let read_bytes = unwrap_ok!(vmo.read(0, &mut buf));
+            expect_eq!(DATA, u64::from_ne_bytes(unwrap_some!(read_bytes.try_into().ok())));
+        });
+
+        expect_true!(test_with_nesting(false));
+        expect_true!(test_with_nesting(true));
+    }
+
+    /// Checks a hidden node that skipped its merge can be destroyed with leftover markers.
+    #[test]
+    fn vmo_deferred_range_update_hidden_merge_marker_test() {
+        // A hidden node that skips merging due to a pending range update is left with a single
+        // child, and is later destroyed when that child goes away, instead of having its page list
+        // cleared by the merge. Markers in hidden nodes are not precisely share counted, so this
+        // destruction must tolerate leftover markers in the same way a merge does.
+        let _scanner_disable = AutoVmScannerDisable::new();
+
+        let vmo = unwrap_ok!(VmObjectPaged::create(ALLOC_FLAG_ANY, 0, PAGE_SIZE));
+        let zero: u64 = 0;
+        expect_ok!(vmo.write(0, &zero.to_ne_bytes()));
+
+        // Create the hierarchy hidden_parent -> [vmo, sibling] and dedup the page in the hidden
+        // parent to a zero marker.
+        let sibling = unwrap_ok!(vmo.create_clone(
+            Resizability::NonResizable,
+            SnapshotType::Full,
+            0,
+            PAGE_SIZE,
+            false,
+        ));
+        let hidden_parent =
+            unwrap_some!(unwrap_some!(vmo.debug_get_cow_pages()).debug_get_parent());
+        let page = unwrap_some!(hidden_parent.debug_get_page(0));
+        // SAFETY: No `VmCowPages` lock, `paged_vmo_lock`, spinlock, current-thread lock, or
+        // `ChainLockTransaction` is held in this test thread.
+        assert_true!(unsafe { hidden_parent.dedup_zero_page(page, 0) });
+        assert_true!(hidden_parent.debug_is_marker(0));
+
+        // Cloning `vmo` again attaches `clone` directly to `hidden_parent` (3 children) and
+        // increments the marker's share count for `clone`, even though `clone` receives no
+        // `ParentContent` marker for it and therefore does not decrement the share count when
+        // dropped; dropping `clone` removes it without merging, returning `hidden_parent` to 2
+        // children with an over-counted marker.
+        let clone = unwrap_ok!(vmo.create_clone(
+            Resizability::NonResizable,
+            SnapshotType::Full,
+            0,
+            PAGE_SIZE,
+            false,
+        ));
+        drop(clone);
+
+        // Close the sibling with a deferred range update pending on `hidden_parent`, causing it to
+        // skip the merge and remain with `vmo` as its only child.
+        {
+            stack_pin_init!(let deferred = DeferredOps::new(&hidden_parent));
+            {
+                ksync::lock!(let guard = hidden_parent.lock());
+                // SAFETY: `guard` holds `hidden_parent`'s own lock, and `deferred` was
+                // constructed for `hidden_parent`.
+                unsafe {
+                    hidden_parent.range_change_update_locked(
+                        guard.token(),
+                        VmCowRange::new(0, PAGE_SIZE),
+                        RangeChangeOp::Unmap,
+                        Some(deferred.as_mut()),
+                    );
+                }
+            }
+            drop(sibling);
+        }
+        expect_true!(
+            unwrap_some!(vmo.debug_get_cow_pages())
+                .debug_get_parent()
+                .is_some_and(|p| ptr::eq(&*p, &*hidden_parent))
+        );
+
+        // Closing `vmo` dead transitions `hidden_parent`, which is then destroyed when the last
+        // reference is dropped.
+        drop(vmo);
+        drop(hidden_parent);
+    }
+
+    /// Checks child migration and zero-marker forks unmap while parent range update is pending.
+    #[test]
+    fn vmo_deferred_range_update_hidden_migrate_test() {
+        let _scanner_disable = AutoVmScannerDisable::new();
+
+        const DATA: u64 = 0x1122334455667788;
+        const NEW_DATA: u64 = 0x8877665544332211;
+
+        // Part 1: Migrating a page from a hidden parent with a pending child range update (e.g.,
+        // after decompressing a temporary reference while `ReclaimPageForCompression`'s deferred
+        // unmap has not yet run) must synchronously unmap the child's mappings.
+        {
+            let vmo = unwrap_ok!(VmObjectPaged::create(ALLOC_FLAG_ANY, 0, PAGE_SIZE));
+            expect_ok!(vmo.write(0, &DATA.to_ne_bytes()));
+            let sibling = unwrap_ok!(vmo.create_clone(
+                Resizability::NonResizable,
+                SnapshotType::Full,
+                0,
+                PAGE_SIZE,
+                false,
+            ));
+            let hidden_parent =
+                unwrap_some!(unwrap_some!(vmo.debug_get_cow_pages()).debug_get_parent());
+
+            let user_memory = unwrap_some!(UserMemory::create_from_vmo(
+                VmObjectPaged::into_vm_object(vmo.clone()),
+                0,
+                0
+            ));
+            expect_eq!(DATA, unwrap_ok!(user_memory.get::<u64>(0)));
+            expect_ok!(user_memory.aspace().arch_aspace().query(user_memory.base()).map(|_| ()));
+
+            {
+                stack_pin_init!(let deferred = DeferredOps::new(&hidden_parent));
+                {
+                    ksync::lock!(let guard = hidden_parent.lock());
+                    // SAFETY: `guard` holds `hidden_parent`'s own lock, and `deferred` was
+                    // constructed for `hidden_parent`.
+                    unsafe {
+                        hidden_parent.range_change_update_locked(
+                            guard.token(),
+                            VmCowRange::new(0, PAGE_SIZE),
+                            RangeChangeOp::UnmapAndHarvest,
+                            Some(deferred.as_mut()),
+                        );
+                    }
+                }
+                // Dropping `sibling` skips the merge and drops the page's share count to 0.
+                drop(sibling);
+
+                // Writing `vmo` migrates the sole-owned page from `hidden_parent` into `vmo` while
+                // `deferred` has not yet run. The migration must unmap `vmo` immediately, because
+                // once `vmo` owns the page `range_change_update_cow_children` on `hidden_parent`
+                // will skip it.
+                expect_ok!(vmo.write(0, &NEW_DATA.to_ne_bytes()));
+                expect_err!(
+                    user_memory.aspace().arch_aspace().query(user_memory.base()),
+                    Status::NOT_FOUND
+                );
+            }
+
+            expect_eq!(NEW_DATA, unwrap_ok!(user_memory.get::<u64>(0)));
+        }
+
+        // Part 2: Forking or committing a zero marker from a hidden parent with a pending child
+        // range update (e.g., during a concurrent `DedupZeroPage`) must perform a full unmap
+        // instead of `UnmapZeroPage`.
+        let test_zero_marker = subtest!(|write_fault: bool| {
+            let vmo = unwrap_ok!(VmObjectPaged::create(ALLOC_FLAG_ANY, 0, PAGE_SIZE));
+            let zero: u64 = 0;
+            expect_ok!(vmo.write(0, &zero.to_ne_bytes()));
+            let _sibling = unwrap_ok!(vmo.create_clone(
+                Resizability::NonResizable,
+                SnapshotType::Full,
+                0,
+                PAGE_SIZE,
+                false,
+            ));
+            let hidden_parent =
+                unwrap_some!(unwrap_some!(vmo.debug_get_cow_pages()).debug_get_parent());
+            let page = unwrap_some!(hidden_parent.debug_get_page(0));
+            // SAFETY: No `VmCowPages` lock, `paged_vmo_lock`, spinlock, current-thread lock, or
+            // `ChainLockTransaction` is held in this test thread.
+            assert_true!(unsafe { hidden_parent.dedup_zero_page(page, 0) });
+            assert_true!(hidden_parent.debug_is_marker(0));
+
+            let user_memory = unwrap_some!(UserMemory::create_from_vmo(
+                VmObjectPaged::into_vm_object(vmo.clone()),
+                0,
+                0
+            ));
+            expect_eq!(0u64, unwrap_ok!(user_memory.get::<u64>(0)));
+            expect_ok!(user_memory.aspace().arch_aspace().query(user_memory.base()).map(|_| ()));
+
+            {
+                stack_pin_init!(let deferred = DeferredOps::new(&hidden_parent));
+                {
+                    ksync::lock!(let guard = hidden_parent.lock());
+                    // SAFETY: `guard` holds `hidden_parent`'s own lock, and `deferred` was
+                    // constructed for `hidden_parent`.
+                    unsafe {
+                        hidden_parent.range_change_update_locked(
+                            guard.token(),
+                            VmCowRange::new(0, PAGE_SIZE),
+                            RangeChangeOp::Unmap,
+                            Some(deferred.as_mut()),
+                        );
+                    }
+                }
+                if write_fault {
+                    // Exercises `fork_marker_locked` with `CurrentlyFaulting` active.
+                    expect_ok!(user_memory.put(NEW_DATA, 0));
+                    expect_eq!(NEW_DATA, unwrap_ok!(user_memory.get::<u64>(0)));
+                } else {
+                    // Exercises `target_allocate_copy_page_as_result` with the zero page.
+                    expect_ok!(vmo.commit_range(0, PAGE_SIZE));
+                    expect_err!(
+                        user_memory.aspace().arch_aspace().query(user_memory.base()),
+                        Status::NOT_FOUND
+                    );
+                }
+            }
+        });
+
+        expect_true!(test_zero_marker(true));
+        expect_true!(test_zero_marker(false));
+    }
+
+    /// Checks set_mapping_cache_policy rejects VMOs that still have a hidden cow parent.
+    #[test]
+    fn vmo_set_cache_policy_retained_hidden_parent_test() {
+        let _scanner_disable = AutoVmScannerDisable::new();
+
+        const DATA: u64 = 0x1122334455667788;
+
+        // Case 1: Retained single-child hidden parent after a skipped merge.
+        {
+            let vmo = unwrap_ok!(VmObjectPaged::create(ALLOC_FLAG_ANY, 0, PAGE_SIZE));
+            expect_ok!(vmo.write(0, &DATA.to_ne_bytes()));
+            let sibling = unwrap_ok!(vmo.create_clone(
+                Resizability::NonResizable,
+                SnapshotType::Full,
+                0,
+                PAGE_SIZE,
+                false,
+            ));
+            let hidden_parent =
+                unwrap_some!(unwrap_some!(vmo.debug_get_cow_pages()).debug_get_parent());
+
+            {
+                stack_pin_init!(let deferred = DeferredOps::new(&hidden_parent));
+                {
+                    ksync::lock!(let guard = hidden_parent.lock());
+                    // SAFETY: `guard` holds `hidden_parent`'s own lock, and `deferred` was
+                    // constructed for `hidden_parent`.
+                    unsafe {
+                        hidden_parent.range_change_update_locked(
+                            guard.token(),
+                            VmCowRange::new(0, PAGE_SIZE),
+                            RangeChangeOp::Unmap,
+                            Some(deferred.as_mut()),
+                        );
+                    }
+                }
+                drop(sibling);
+            }
+            assert_true!(
+                unwrap_some!(vmo.debug_get_cow_pages())
+                    .debug_get_parent()
+                    .is_some_and(|p| ptr::eq(&*p, &*hidden_parent))
+            );
+
+            // SAFETY: `vmo` has no future mappings.
+            expect_err!(
+                unsafe { vmo.set_mapping_cache_policy(ARCH_MMU_FLAG_UNCACHED) },
+                Status::BAD_STATE
+            );
+            // SAFETY: `vmo` has no future mappings.
+            expect_err!(
+                unsafe { vmo.set_mapping_cache_policy(ARCH_MMU_FLAG_CACHED) },
+                Status::BAD_STATE
+            );
+        }
+
+        // Case 2: Sibling clones sharing a hidden parent after their original parent closes.
+        {
+            let root = unwrap_ok!(VmObjectPaged::create(ALLOC_FLAG_ANY, 0, PAGE_SIZE));
+            expect_ok!(root.write(0, &DATA.to_ne_bytes()));
+            let clone1 = unwrap_ok!(root.create_clone(
+                Resizability::NonResizable,
+                SnapshotType::Full,
+                0,
+                PAGE_SIZE,
+                false,
+            ));
+            let _clone2 = unwrap_ok!(root.create_clone(
+                Resizability::NonResizable,
+                SnapshotType::Full,
+                0,
+                PAGE_SIZE,
+                false,
+            ));
+            drop(root);
+
+            // SAFETY: `clone1` has no future mappings.
+            expect_err!(
+                unsafe { clone1.set_mapping_cache_policy(ARCH_MMU_FLAG_UNCACHED) },
+                Status::BAD_STATE
+            );
+        }
+    }
+
+    /// Attempts to transfer data over a parent content marker slot backed by a zero marker.
+    #[test]
+    fn vmo_zero_marker_transfer_test() {
+        // Need a compressor.
+        let Some(compression) = pmm::node().get_page_compression() else {
+            return true;
+        };
+
+        let _scanner_disable = AutoVmScannerDisable::new();
+
+        const NUM_PAGES: u64 = 1;
+        let alloc_size = NUM_PAGES * PAGE_SIZE;
+
+        let vmo = unwrap_ok!(VmObjectPaged::create(ALLOC_FLAG_ANY, 0, alloc_size));
+
+        assert_ok!(vmo.commit_range(0, alloc_size));
+
+        let _clone1 = unwrap_ok!(vmo.create_clone(
+            Resizability::NonResizable,
+            SnapshotType::Full,
+            0,
+            alloc_size,
+            false,
+        ));
+
+        assert_ok!(vmo.commit_range(0, alloc_size));
+
+        // A second level clone is needed so that the compressor actually inserts a zero marker
+        // instead of simply freeing up the deduped zero page.
+        let _clone2 = unwrap_ok!(vmo.create_clone(
+            Resizability::NonResizable,
+            SnapshotType::Full,
+            0,
+            alloc_size,
+            false,
+        ));
+
+        // Compress the parent page by reaching into the hidden VMO parent.
+        let hidden_root = unwrap_some!(unwrap_some!(vmo.debug_get_cow_pages()).debug_get_parent());
+        let page = unwrap_some!(hidden_root.debug_get_page(0));
+        {
+            stack_pin_init!(let compressor = compression.acquire_compressor());
+            assert_ok!(compressor.as_mut().get().arm());
+            // Attempt to reclaim the page in the hidden parent.
+            // SAFETY: `compressor` was acquired from the global
+            // `pmm::node().get_page_compression()` instance and armed into the `Ready` state
+            // above, and no `VmCowPages` lock, spinlock, current-thread lock, or
+            // `ChainLockTransaction` is held in this test thread.
+            let reclaimed = unsafe {
+                reclaim_cow_pages(
+                    &hidden_root,
+                    page,
+                    0,
+                    EvictionAction::FollowHint,
+                    Some(compressor.as_mut().get()),
+                )
+            };
+            expect_eq!(reclaimed, 1u64);
+        }
+        assert_true!(hidden_root.debug_is_marker(0));
+
+        // Transfer data, overwriting the parent content marker.
+        let aux = unwrap_ok!(VmObjectPaged::create(ALLOC_FLAG_ANY, 0, alloc_size));
+        assert_ok!(aux.commit_range(0, alloc_size));
+
+        stack_pin_init!(let pages = VmPageSpliceList::new());
+        assert_ok!(aux.take_pages(0, alloc_size, pages.as_mut()));
+        assert_ok!(vmo.supply_pages(0, alloc_size, pages.as_mut(), SupplyOptions::TransferData));
+    }
+
+    /// Tests compressing zero pages into a marker in a pager-backed COW hierarchy.
+    #[test]
+    fn vmo_compress_to_marker_pager_test() {
+        let _scanner_disable = AutoVmScannerDisable::new();
+
+        const NUM_PAGES: usize = 2;
+        const VMO_SIZE: u64 = PAGE_SIZE * NUM_PAGES as u64;
+
+        let mut zero_buff = Vector::<u8>::new();
+        assert_true!(zero_buff.resize(VMO_SIZE as usize, 0).is_ok());
+
+        let val: u32 = 42;
+
+        let Some(compression) = pmm::node().get_page_compression() else {
+            kprintln!("No compression, skipping");
+            return true;
+        };
+
+        // Pager VMO
+        let (vmo, _) = unwrap_ok!(make_committed_pager_vmo::<NUM_PAGES>(
+            /*trap_dirty=*/ false, /*resizable=*/ false,
+        ));
+
+        // Clone with pages of zeros
+        let clone1 = unwrap_ok!(vmo.create_clone(
+            Resizability::NonResizable,
+            SnapshotType::Modified,
+            0,
+            VMO_SIZE,
+            true,
+        ));
+
+        assert_ok!(clone1.write(0, &zero_buff));
+
+        // Clone again to move zero pages into hidden node.
+        let clone2 = unwrap_ok!(clone1.create_clone(
+            Resizability::NonResizable,
+            SnapshotType::Modified,
+            0,
+            VMO_SIZE,
+            true,
+        ));
+
+        let clone1_paged = unwrap_some!(VmObject::downcast_paged(clone1.clone()));
+        let cow_pages_hidden =
+            unwrap_some!(unwrap_some!(clone1_paged.debug_get_cow_pages()).debug_get_parent());
+        assert_false!(cow_pages_hidden.tree_has_parent_content_markers());
+        let page0 = unwrap_some!(cow_pages_hidden.debug_get_page(0));
+        // SAFETY: `page0` is attached to `cow_pages_hidden` (so `object` is the active variant),
+        // and nothing can change its share count concurrently: the scanner is disabled and this
+        // test holds the only references to the hierarchy.
+        assert_eq!(1u32, unsafe { page0.get_share_count() });
+        assert_true!(cow_pages_hidden.debug_is_page(0));
+
+        // Compress pages into marker.
+        let page = unwrap_some!(cow_pages_hidden.debug_get_page(0));
+
+        {
+            stack_pin_init!(let compressor = compression.acquire_compressor());
+            assert_ok!(compressor.as_mut().get().arm());
+
+            // SAFETY: `compressor` was acquired from the global
+            // `pmm::node().get_page_compression()` instance and armed into the `Ready` state
+            // above, and no `VmCowPages` lock, spinlock, current-thread lock, or
+            // `ChainLockTransaction` is held in this test thread.
+            let reclaimed = unsafe {
+                reclaim_cow_pages(
+                    &cow_pages_hidden,
+                    page,
+                    0,
+                    EvictionAction::FollowHint,
+                    Some(compressor.as_mut().get()),
+                )
+            };
+            expect_eq!(reclaimed, 1u64);
+        }
+
+        assert_true!(cow_pages_hidden.debug_is_marker(0));
+        assert_eq!(1u32, cow_pages_hidden.debug_get_marker_share_count(0));
+
+        assert_ok!(clone1.write(0, &val.to_ne_bytes()));
+        assert_eq!(0u32, cow_pages_hidden.debug_get_marker_share_count(0));
+
+        drop(clone2);
+        drop(clone1_paged);
+        drop(clone1);
+        drop(vmo);
+    }
+
+    /// Tests compressing zero pages into a marker in an anonymous COW hierarchy.
+    #[test]
+    fn vmo_compress_to_marker_anon_test() {
+        let _scanner_disable = AutoVmScannerDisable::new();
+
+        const NUM_PAGES: usize = 2;
+        const VMO_SIZE: u64 = PAGE_SIZE * NUM_PAGES as u64;
+
+        let mut zero_buff = Vector::<u8>::new();
+        assert_true!(zero_buff.resize(VMO_SIZE as usize, 0).is_ok());
+
+        let val: u32 = 42;
+
+        let Some(compression) = pmm::node().get_page_compression() else {
+            kprintln!("No compression, skipping");
+            return true;
+        };
+
+        // Write to pages.
+        let anon_vmo = unwrap_ok!(VmObjectPaged::create(ALLOC_FLAG_ANY, 0, VMO_SIZE));
+        expect_ok!(anon_vmo.write(0, &val.to_ne_bytes()));
+        expect_ok!(anon_vmo.write(PAGE_SIZE, &val.to_ne_bytes()));
+
+        let anon_clone1 = unwrap_ok!(anon_vmo.create_clone(
+            Resizability::NonResizable,
+            SnapshotType::Modified,
+            0,
+            VMO_SIZE,
+            true,
+        ));
+
+        // Write zeros into clone.
+        assert_ok!(anon_clone1.write(0, &zero_buff));
+
+        let anon_clone2 = unwrap_ok!(anon_clone1.create_clone(
+            Resizability::NonResizable,
+            SnapshotType::Modified,
+            0,
+            VMO_SIZE,
+            true,
+        ));
+
+        let anon_clone1_paged = unwrap_some!(VmObject::downcast_paged(anon_clone1.clone()));
+        let cow_pages_hidden =
+            unwrap_some!(unwrap_some!(anon_clone1_paged.debug_get_cow_pages()).debug_get_parent());
+        assert_true!(cow_pages_hidden.tree_has_parent_content_markers());
+        let page0 = unwrap_some!(cow_pages_hidden.debug_get_page(0));
+        // SAFETY: `page0` is attached to `cow_pages_hidden` (so `object` is the active variant),
+        // and nothing can change its share count concurrently: the scanner is disabled and this
+        // test holds the only references to the hierarchy.
+        assert_eq!(1u32, unsafe { page0.get_share_count() });
+        assert_true!(cow_pages_hidden.debug_is_page(0));
+
+        // Compress pages into marker.
+        let page = unwrap_some!(cow_pages_hidden.debug_get_page(0));
+
+        {
+            stack_pin_init!(let compressor = compression.acquire_compressor());
+            assert_ok!(compressor.as_mut().get().arm());
+
+            // SAFETY: `compressor` was acquired from the global
+            // `pmm::node().get_page_compression()` instance and armed into the `Ready` state
+            // above, and no `VmCowPages` lock, spinlock, current-thread lock, or
+            // `ChainLockTransaction` is held in this test thread.
+            let reclaimed = unsafe {
+                reclaim_cow_pages(
+                    &cow_pages_hidden,
+                    page,
+                    0,
+                    EvictionAction::FollowHint,
+                    Some(compressor.as_mut().get()),
+                )
+            };
+            expect_eq!(reclaimed, 1u64);
+        }
+
+        assert_true!(cow_pages_hidden.debug_is_marker(0));
+        assert_eq!(1u32, cow_pages_hidden.debug_get_marker_share_count(0));
+
+        // Writing to the clone should decrement marker share count.
+        assert_ok!(anon_clone1.write(0, &val.to_ne_bytes()));
+        assert_eq!(0u32, cow_pages_hidden.debug_get_marker_share_count(0));
+
+        // Writing to the second clone should clear the marker from the hidden node
+        assert_ok!(anon_clone2.write(0, &val.to_ne_bytes()));
+        assert_true!(cow_pages_hidden.debug_is_empty(0));
+
+        drop(anon_clone1_paged);
+        drop(anon_clone1);
+        drop(anon_clone2);
+        drop(anon_vmo);
+    }
+
+    struct HiddenMarkerFixture {
+        _root: RefPtr<VmObjectPaged>,
+        c1: RefPtr<VmObjectPaged>,
+        c2: RefPtr<VmObjectPaged>,
+        hidden: RefPtr<VmCowPages>,
+    }
+
+    /// Builds a pager-backed hierarchy whose hidden parent holds `Marker(1)` at offset 0 shared by
+    /// the two returned children.
+    fn make_pager_hidden_marker() -> Result<HiddenMarkerFixture, Status> {
+        let (root, _) =
+            make_committed_pager_vmo::<1>(/*trap_dirty=*/ false, /*resizable=*/ false)?;
+        let c1 = root.create_clone(
+            Resizability::NonResizable,
+            SnapshotType::Modified,
+            0,
+            PAGE_SIZE,
+            true,
+        )?;
+        c1.zero_range(0, PAGE_SIZE)?;
+        let c2 = c1.create_clone(
+            Resizability::NonResizable,
+            SnapshotType::Modified,
+            0,
+            PAGE_SIZE,
+            true,
+        )?;
+        let c1_paged = VmObject::downcast_paged(c1).ok_or(Status::INTERNAL)?;
+        let c2_paged = VmObject::downcast_paged(c2).ok_or(Status::INTERNAL)?;
+        let hidden = c1_paged
+            .debug_get_cow_pages()
+            .and_then(|cow| cow.debug_get_parent())
+            .ok_or(Status::INTERNAL)?;
+        Ok(HiddenMarkerFixture { _root: root, c1: c1_paged, c2: c2_paged, hidden })
+    }
+
+    /// Builds an anonymous hierarchy whose hidden parent holds `Marker(1)` at offset 0 (via zero
+    /// page dedup) shared by the two returned children.
+    fn make_anon_hidden_marker() -> Result<HiddenMarkerFixture, Status> {
+        let val: u32 = 42;
+        let root = VmObjectPaged::create(ALLOC_FLAG_ANY, 0, PAGE_SIZE)?;
+        root.write(0, &val.to_ne_bytes())?;
+        let c1 = root.create_clone(
+            Resizability::NonResizable,
+            SnapshotType::Modified,
+            0,
+            PAGE_SIZE,
+            true,
+        )?;
+        c1.write(0, &0u32.to_ne_bytes())?;
+        let c2 = c1.create_clone(
+            Resizability::NonResizable,
+            SnapshotType::Modified,
+            0,
+            PAGE_SIZE,
+            true,
+        )?;
+        let c1_paged = VmObject::downcast_paged(c1).ok_or(Status::INTERNAL)?;
+        let c2_paged = VmObject::downcast_paged(c2).ok_or(Status::INTERNAL)?;
+        let hidden = c1_paged
+            .debug_get_cow_pages()
+            .and_then(|cow| cow.debug_get_parent())
+            .ok_or(Status::INTERNAL)?;
+        let page = hidden.debug_get_page(0).ok_or(Status::INTERNAL)?;
+        // SAFETY: Test helper invoked only on test threads with no `VmCowPages` lock,
+        // `paged_vmo_lock`, spinlock, current-thread lock, or `ChainLockTransaction` held.
+        if !unsafe { hidden.dedup_zero_page(page, 0) } {
+            return Err(Status::INTERNAL);
+        }
+        Ok(HiddenMarkerFixture { _root: root, c1: c1_paged, c2: c2_paged, hidden })
+    }
+
+    /// Tests that `zero_range` decrements and removes hidden ancestor zero markers.
+    #[test]
+    fn vmo_zero_decrements_hidden_marker_test() {
+        let _scanner_disable = AutoVmScannerDisable::new();
+
+        for fixture in
+            [unwrap_ok!(make_pager_hidden_marker()), unwrap_ok!(make_anon_hidden_marker())]
+        {
+            assert_true!(fixture.hidden.debug_is_marker(0));
+            assert_eq!(1u32, fixture.hidden.debug_get_marker_share_count(0));
+
+            assert_ok!(fixture.c1.zero_range(0, PAGE_SIZE));
+            assert_true!(fixture.hidden.debug_is_marker(0));
+            assert_eq!(0u32, fixture.hidden.debug_get_marker_share_count(0));
+
+            assert_ok!(fixture.c2.zero_range(0, PAGE_SIZE));
+            assert_true!(fixture.hidden.debug_is_empty(0));
+        }
+    }
+
+    /// Tests that `commit_range` decrements and removes hidden ancestor zero markers.
+    #[test]
+    fn vmo_commit_decrements_hidden_marker_test() {
+        let _scanner_disable = AutoVmScannerDisable::new();
+
+        for fixture in
+            [unwrap_ok!(make_pager_hidden_marker()), unwrap_ok!(make_anon_hidden_marker())]
+        {
+            assert_true!(fixture.hidden.debug_is_marker(0));
+            assert_eq!(1u32, fixture.hidden.debug_get_marker_share_count(0));
+
+            // Commit disables zero-fork queue placement and still forks/decrements the marker.
+            assert_ok!(fixture.c1.commit_range(0, PAGE_SIZE));
+            assert_true!(fixture.hidden.debug_is_marker(0));
+            assert_eq!(0u32, fixture.hidden.debug_get_marker_share_count(0));
+            let c1_page =
+                unwrap_some!(unwrap_some!(fixture.c1.debug_get_cow_pages()).debug_get_page(0));
+            if !pmm::page_queues().zero_fork_is_reclaimable() {
+                // SAFETY: `c1_page` is a committed `OBJECT`-state page owned by `fixture.c1` and
+                // assigned to `pmm::page_queues()`. This test holds the sole `RefPtr`s to the VMO
+                // hierarchy in `fixture` and keeps them live across these checks, so no other
+                // caller can mutate, decommit, or destroy them. `_scanner_disable` was acquired
+                // before creating the VMOs/pages, synchronously disabling zero-page scanning,
+                // eviction, aging (freezing `mru_gen` so `lru_thread` cannot reach newly inserted
+                // MRU reclaim-queue pages), and `DebugCompressor`.
+                assert_false!(unsafe {
+                    pmm::page_queues().debug_page_is_anonymous_zero_fork(c1_page)
+                });
+            } else {
+                // SAFETY: `c1_page` is a committed `OBJECT`-state page owned by `fixture.c1` and
+                // assigned to `pmm::page_queues()`. This test holds the sole `RefPtr`s to the VMO
+                // hierarchy in `fixture` and keeps them live across these checks, so no other
+                // caller can mutate, decommit, or destroy them. `_scanner_disable` was acquired
+                // before creating the VMOs/pages, synchronously disabling zero-page scanning,
+                // eviction, aging (freezing `mru_gen` so `lru_thread` cannot reach newly inserted
+                // MRU reclaim-queue pages), and `DebugCompressor`.
+                assert_true!(
+                    unsafe { pmm::page_queues().debug_page_is_reclaim(c1_page) }.is_some()
+                );
+            }
+
+            // A write fault forks with `zero_fork = true` and removes the last share of the
+            // marker.
+            let (c2_page, _) = unwrap_ok!(
+                fixture.c2.get_page_blocking(0, fault::flag::SW_FAULT | fault::flag::WRITE)
+            );
+            assert_true!(fixture.hidden.debug_is_empty(0));
+            if !pmm::page_queues().zero_fork_is_reclaimable() {
+                // SAFETY: `c2_page` is a committed `OBJECT`-state page owned by `fixture.c2` and
+                // assigned to `pmm::page_queues()`. This test holds the sole `RefPtr`s to the VMO
+                // hierarchy in `fixture` and keeps them live across these checks, so no other
+                // caller can mutate, decommit, or destroy them. `_scanner_disable` was acquired
+                // before creating the VMOs/pages, synchronously disabling zero-page scanning,
+                // eviction, aging (freezing `mru_gen` so `lru_thread` cannot reach newly inserted
+                // MRU reclaim-queue pages), and `DebugCompressor`.
+                assert_true!(unsafe {
+                    pmm::page_queues().debug_page_is_anonymous_zero_fork(c2_page)
+                });
+            } else {
+                // SAFETY: `c2_page` is a committed `OBJECT`-state page owned by `fixture.c2` and
+                // assigned to `pmm::page_queues()`. This test holds the sole `RefPtr`s to the VMO
+                // hierarchy in `fixture` and keeps them live across these checks, so no other
+                // caller can mutate, decommit, or destroy them. `_scanner_disable` was acquired
+                // before creating the VMOs/pages, synchronously disabling zero-page scanning,
+                // eviction, aging (freezing `mru_gen` so `lru_thread` cannot reach newly inserted
+                // MRU reclaim-queue pages), and `DebugCompressor`.
+                assert_true!(
+                    unsafe { pmm::page_queues().debug_page_is_reclaim(c2_page) }.is_some()
+                );
+            }
+        }
+    }
+
+    /// Tests that `supply_pages(TransferData)` decrements and removes hidden ancestor zero markers.
+    #[test]
+    fn vmo_supply_decrements_hidden_marker_test() {
+        let _scanner_disable = AutoVmScannerDisable::new();
+
+        fn supply_page(dst: &RefPtr<VmObjectPaged>) -> Result<(), Status> {
+            let aux = VmObjectPaged::create(ALLOC_FLAG_ANY, 0, PAGE_SIZE)?;
+            aux.commit_range(0, PAGE_SIZE)?;
+            stack_pin_init!(let pages = VmPageSpliceList::new());
+            aux.take_pages(0, PAGE_SIZE, pages.as_mut())?;
+            dst.supply_pages(0, PAGE_SIZE, pages.as_mut(), SupplyOptions::TransferData)
+        }
+
+        for fixture in
+            [unwrap_ok!(make_pager_hidden_marker()), unwrap_ok!(make_anon_hidden_marker())]
+        {
+            assert_true!(fixture.hidden.debug_is_marker(0));
+            assert_eq!(1u32, fixture.hidden.debug_get_marker_share_count(0));
+
+            assert_ok!(supply_page(&fixture.c1));
+            assert_true!(fixture.hidden.debug_is_marker(0));
+            assert_eq!(0u32, fixture.hidden.debug_get_marker_share_count(0));
+
+            assert_ok!(supply_page(&fixture.c2));
+            assert_true!(fixture.hidden.debug_is_empty(0));
+        }
+    }
+
+    /// Tests hidden zero marker share-count behavior when cloning in anonymous and pager trees.
+    #[test]
+    fn vmo_clone_hidden_marker_share_count_test() {
+        let _scanner_disable = AutoVmScannerDisable::new();
+        let val: u32 = 42;
+
+        // Anonymous (PCM) tree: cloning c1 gives a3 an empty slot (no ParentContent marker), so a3
+        // does not share `hidden`'s marker and its share count stays 1.
+        let anon = unwrap_ok!(make_anon_hidden_marker());
+        assert_true!(anon.hidden.tree_has_parent_content_markers());
+        assert_eq!(1u32, anon.hidden.debug_get_marker_share_count(0));
+
+        let a3 = unwrap_ok!(anon.c1.create_clone(
+            Resizability::NonResizable,
+            SnapshotType::Modified,
+            0,
+            PAGE_SIZE,
+            true,
+        ));
+        assert_eq!(1u32, anon.hidden.debug_get_marker_share_count(0));
+
+        assert_ok!(anon.c1.write(0, &val.to_ne_bytes()));
+        assert_eq!(0u32, anon.hidden.debug_get_marker_share_count(0));
+        assert_ok!(anon.c2.write(0, &val.to_ne_bytes()));
+        assert_true!(anon.hidden.debug_is_empty(0));
+
+        let mut read_buf = [MaybeUninit::<u8>::uninit(); 4];
+        let bytes = unwrap_ok!(a3.read(0, &mut read_buf));
+        let mut word = [0u8; 4];
+        word.copy_from_slice(bytes);
+        assert_eq!(0u32, u32::from_ne_bytes(word));
+
+        // Pager-backed (non-PCM) tree: cloning c1 gives p3 an empty slot that sees `hidden`'s
+        // marker, so its share count increments to 2 and drops back to empty after all 3 fork.
+        let pager = unwrap_ok!(make_pager_hidden_marker());
+        assert_false!(pager.hidden.tree_has_parent_content_markers());
+        assert_eq!(1u32, pager.hidden.debug_get_marker_share_count(0));
+
+        let p3 = unwrap_ok!(pager.c1.create_clone(
+            Resizability::NonResizable,
+            SnapshotType::Modified,
+            0,
+            PAGE_SIZE,
+            true,
+        ));
+        assert_eq!(2u32, pager.hidden.debug_get_marker_share_count(0));
+
+        assert_ok!(pager.c1.write(0, &val.to_ne_bytes()));
+        assert_eq!(1u32, pager.hidden.debug_get_marker_share_count(0));
+        assert_ok!(pager.c2.write(0, &val.to_ne_bytes()));
+        assert_eq!(0u32, pager.hidden.debug_get_marker_share_count(0));
+        assert_ok!(p3.write(0, &val.to_ne_bytes()));
+        assert_true!(pager.hidden.debug_is_empty(0));
+    }
+
+    /// Tests that read-only map_range(commit=true) decrements hidden zero markers.
+    #[test]
+    fn vmo_map_range_commit_decrements_hidden_marker_test() {
+        let _scanner_disable = AutoVmScannerDisable::new();
+
+        // `VmMapping::map_range(..., commit=true)` requires a VMO that cannot return
+        // `Status::SHOULD_WAIT` (i.e. not pager-backed / `PMM_ALLOC_FLAG_CAN_WAIT`).
+        let fixture = unwrap_ok!(make_anon_hidden_marker());
+        assert_true!(fixture.hidden.debug_is_marker(0));
+        assert_eq!(1u32, fixture.hidden.debug_get_marker_share_count(0));
+
+        let aspace = unwrap_some!(VmAspace::create(
+            Type::User,
+            &const { NameArray::from_bytes(b"test aspace") }
+        ));
+        let destroy_ok = Cell::new(false);
+        {
+            let aspace = DropGuard::new(aspace, |aspace| {
+                destroy_ok.set(aspace.destroy().is_ok());
+            });
+            let root_vmar = unwrap_some!(aspace.root_vmar());
+
+            let map1 = unwrap_ok!(root_vmar.create_vm_mapping_no_overwrite(
+                0,
+                PAGE_SIZE_USIZE,
+                0,
+                0,
+                VmObjectPaged::into_vm_object(fixture.c1.clone()),
+                0,
+                ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_USER,
+            ));
+            assert_ok!(map1.mapping.map_range(0, PAGE_SIZE_USIZE, true, false));
+            assert_true!(fixture.hidden.debug_is_marker(0));
+            assert_eq!(0u32, fixture.hidden.debug_get_marker_share_count(0));
+
+            let map2 = unwrap_ok!(root_vmar.create_vm_mapping_no_overwrite(
+                0,
+                PAGE_SIZE_USIZE,
+                0,
+                0,
+                VmObjectPaged::into_vm_object(fixture.c2.clone()),
+                0,
+                ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_USER,
+            ));
+            assert_ok!(map2.mapping.map_range(0, PAGE_SIZE_USIZE, true, false));
+            assert_true!(fixture.hidden.debug_is_empty(0));
+        }
+        assert_true!(destroy_ok.get());
+    }
+
+    /// Tests that supply_pages with an empty gap decrements hidden zero markers.
+    #[test]
+    fn vmo_supply_gap_decrements_hidden_marker_test() {
+        let _scanner_disable = AutoVmScannerDisable::new();
+
+        fn supply_empty_gap(dst: &RefPtr<VmObjectPaged>) -> Result<(), Status> {
+            let aux = VmObjectPaged::create(ALLOC_FLAG_ANY, 0, PAGE_SIZE)?;
+            stack_pin_init!(let pages = VmPageSpliceList::new());
+            aux.take_pages(0, PAGE_SIZE, pages.as_mut())?;
+            dst.supply_pages(0, PAGE_SIZE, pages.as_mut(), SupplyOptions::TransferData)
+        }
+
+        for fixture in
+            [unwrap_ok!(make_pager_hidden_marker()), unwrap_ok!(make_anon_hidden_marker())]
+        {
+            assert_true!(fixture.hidden.debug_is_marker(0));
+            assert_eq!(1u32, fixture.hidden.debug_get_marker_share_count(0));
+
+            assert_ok!(supply_empty_gap(&fixture.c1));
+            assert_true!(fixture.hidden.debug_is_marker(0));
+            assert_eq!(0u32, fixture.hidden.debug_get_marker_share_count(0));
+
+            assert_ok!(supply_empty_gap(&fixture.c2));
+            assert_true!(fixture.hidden.debug_is_empty(0));
+        }
+    }
+
+    /// Tests that repeated clone cycles do not leak hidden zero marker share counts.
+    #[test]
+    fn vmo_repeated_clone_hidden_marker_no_leak_test() {
+        let _scanner_disable = AutoVmScannerDisable::new();
+        let val: u32 = 42;
+
+        // Path A (anonymous PCM): repeated snapshot clone + drop must not inflate `hidden`'s marker.
+        {
+            let anon = unwrap_ok!(make_anon_hidden_marker());
+            assert_eq!(1u32, anon.hidden.debug_get_marker_share_count(0));
+            for _ in 0..16 {
+                let clone = unwrap_ok!(anon.c1.create_clone(
+                    Resizability::NonResizable,
+                    SnapshotType::Full,
+                    0,
+                    PAGE_SIZE,
+                    false,
+                ));
+                assert_eq!(1u32, anon.hidden.debug_get_marker_share_count(0));
+                drop(clone);
+                assert_eq!(1u32, anon.hidden.debug_get_marker_share_count(0));
+            }
+            assert_ok!(anon.c1.write(0, &val.to_ne_bytes()));
+            assert_eq!(0u32, anon.hidden.debug_get_marker_share_count(0));
+            assert_ok!(anon.c2.write(0, &val.to_ne_bytes()));
+            assert_true!(anon.hidden.debug_is_empty(0));
+        }
+
+        // Path B (pager): repeated snapshot clone + commit + drop must not inflate `hidden`'s
+        // marker.
+        {
+            let pager = unwrap_ok!(make_pager_hidden_marker());
+            assert_eq!(1u32, pager.hidden.debug_get_marker_share_count(0));
+            for _ in 0..16 {
+                let clone = unwrap_ok!(pager.c1.create_clone(
+                    Resizability::NonResizable,
+                    SnapshotType::Modified,
+                    0,
+                    PAGE_SIZE,
+                    false,
+                ));
+                assert_eq!(2u32, pager.hidden.debug_get_marker_share_count(0));
+                assert_ok!(clone.commit_range(0, PAGE_SIZE));
+                assert_eq!(1u32, pager.hidden.debug_get_marker_share_count(0));
+                drop(clone);
+                assert_eq!(1u32, pager.hidden.debug_get_marker_share_count(0));
+            }
+            assert_ok!(pager.c1.write(0, &val.to_ne_bytes()));
+            assert_eq!(0u32, pager.hidden.debug_get_marker_share_count(0));
+            assert_ok!(pager.c2.write(0, &val.to_ne_bytes()));
+            assert_true!(pager.hidden.debug_is_empty(0));
+        }
+    }
+
+    /// Tests zero-fork queue placement when forking a hidden zero marker.
+    #[test]
+    fn vmo_fork_marker_zero_fork_queue_test() {
+        let _scanner_disable = AutoVmScannerDisable::new();
+
+        let vmo = unwrap_ok!(VmObjectPaged::create(ALLOC_FLAG_ANY, 0, PAGE_SIZE));
+        assert_ok!(vmo.commit_range(0, PAGE_SIZE));
+
+        // Clone to move the committed page into a hidden node.
+        let clone = unwrap_ok!(vmo.create_clone(
+            Resizability::NonResizable,
+            SnapshotType::Full,
+            0,
+            PAGE_SIZE,
+            false,
+        ));
+        let hidden = unwrap_some!(unwrap_some!(vmo.debug_get_cow_pages()).debug_get_parent());
+
+        // Dedup the page in the hidden node to a zero marker that both children can see.
+        let page = unwrap_some!(hidden.debug_get_page(0));
+        // SAFETY: No `VmCowPages` lock, `paged_vmo_lock`, spinlock, current-thread lock, or
+        // `ChainLockTransaction` is held in this test thread.
+        assert_true!(unsafe { hidden.dedup_zero_page(page, 0) });
+        assert_true!(hidden.debug_is_marker(0));
+        assert_eq!(1u32, hidden.debug_get_marker_share_count(0));
+
+        // A write fault in the clone forks the marker with zero forks enabled, so the new page is
+        // a zero fork.
+        let (fault_page, _) =
+            unwrap_ok!(clone.get_page_blocking(0, fault::flag::SW_FAULT | fault::flag::WRITE));
+        assert_eq!(0u32, hidden.debug_get_marker_share_count(0));
+        if !pmm::page_queues().zero_fork_is_reclaimable() {
+            // SAFETY: `fault_page` is a committed `OBJECT`-state page owned by `clone` and
+            // assigned to `pmm::page_queues()`. This test holds the sole `RefPtr`s to the VMO
+            // hierarchy (`vmo`, `clone`, `hidden`) and keeps them live across these checks, so no
+            // other caller can mutate, decommit, or destroy them. `_scanner_disable` was acquired
+            // before creating the VMOs/pages, synchronously disabling zero-page scanning, eviction,
+            // aging (freezing `mru_gen` so `lru_thread` cannot reach newly inserted MRU
+            // reclaim-queue pages), and `DebugCompressor`.
+            expect_true!(unsafe {
+                pmm::page_queues().debug_page_is_anonymous_zero_fork(fault_page)
+            });
+            // SAFETY: Same as the preceding `debug_page_is_anonymous_zero_fork` call; no mutating
+            // operation occurs between them.
+            expect_false!(unsafe { pmm::page_queues().debug_page_is_anonymous(fault_page) });
+        } else {
+            // SAFETY: `fault_page` is a committed `OBJECT`-state page owned by `clone` and
+            // assigned to `pmm::page_queues()`. This test holds the sole `RefPtr`s to the VMO
+            // hierarchy (`vmo`, `clone`, `hidden`) and keeps them live across these checks, so no
+            // other caller can mutate, decommit, or destroy them. `_scanner_disable` was acquired
+            // before creating the VMOs/pages, synchronously disabling zero-page scanning, eviction,
+            // aging (freezing `mru_gen` so `lru_thread` cannot reach newly inserted MRU
+            // reclaim-queue pages), and `DebugCompressor`.
+            expect_true!(unsafe { pmm::page_queues().debug_page_is_reclaim(fault_page) }.is_some());
+        }
+
+        // An explicit write in the original VMO forks the marker with zero forks disabled, so the
+        // new page is not a zero fork.
+        let val: u32 = 42;
+        assert_ok!(vmo.write(0, &val.to_ne_bytes()));
+        assert_true!(hidden.debug_is_empty(0));
+        let write_page = unwrap_some!(unwrap_some!(vmo.debug_get_cow_pages()).debug_get_page(0));
+        if !pmm::page_queues().zero_fork_is_reclaimable() {
+            // SAFETY: `write_page` is a committed `OBJECT`-state page owned by `vmo` and assigned
+            // to `pmm::page_queues()`. This test holds the sole `RefPtr`s to the VMO hierarchy
+            // (`vmo`, `clone`, `hidden`) and keeps them live across these checks, so no other
+            // caller can mutate, decommit, or destroy them. `_scanner_disable` was acquired before
+            // creating the VMOs/pages, synchronously disabling zero-page scanning, eviction, aging
+            // (freezing `mru_gen` so `lru_thread` cannot reach newly inserted MRU reclaim-queue
+            // pages), and `DebugCompressor`.
+            expect_true!(unsafe { pmm::page_queues().debug_page_is_anonymous(write_page) });
+            // SAFETY: Same as the preceding `debug_page_is_anonymous` call; no mutating operation
+            // occurs between them.
+            expect_false!(unsafe {
+                pmm::page_queues().debug_page_is_anonymous_zero_fork(write_page)
+            });
+        } else {
+            // SAFETY: `write_page` is a committed `OBJECT`-state page owned by `vmo` and assigned
+            // to `pmm::page_queues()`. This test holds the sole `RefPtr`s to the VMO hierarchy
+            // (`vmo`, `clone`, `hidden`) and keeps them live across these checks, so no other
+            // caller can mutate, decommit, or destroy them. `_scanner_disable` was acquired before
+            // creating the VMOs/pages, synchronously disabling zero-page scanning, eviction, aging
+            // (freezing `mru_gen` so `lru_thread` cannot reach newly inserted MRU reclaim-queue
+            // pages), and `DebugCompressor`.
+            expect_true!(unsafe { pmm::page_queues().debug_page_is_reclaim(write_page) }.is_some());
+        }
+    }
+
+    /// Tests compressed pages transitioned to uncached clean/invalidate caches on decompression.
+    #[test]
+    fn vmo_set_cache_policy_compressed_decompress_test() {
+        let Some(compression) = pmm::node().get_page_compression() else {
+            kprintln!("No compression, skipping");
+            return true;
+        };
+
+        let _scanner_disable = AutoVmScannerDisable::new();
+
+        const NUM_PAGES: u64 = 2;
+        const VMO_SIZE: u64 = NUM_PAGES * PAGE_SIZE;
+        const DATA0: u64 = 0x1122_3344_5566_7788;
+        const DATA1: u64 = 0x8877_6655_4433_2211;
+        const UPDATED0: u64 = 0xAABB_CCDD_EEFF_0011;
+        const UPDATED1: u64 = 0x5566_7788_99AA_BBCC;
+        const POISON: u64 = 0xDEAD_BEEF_CAFE_BABE;
+        const PAGE1_U64_IDX: usize = PAGE_SIZE_USIZE / core::mem::size_of::<u64>();
+
+        for policy in
+            [ARCH_MMU_FLAG_UNCACHED, ARCH_MMU_FLAG_UNCACHED_DEVICE, ARCH_MMU_FLAG_WRITE_COMBINING]
+        {
+            let vmo = unwrap_ok!(VmObjectPaged::create(ALLOC_FLAG_ANY, 0, VMO_SIZE));
+            assert_ok!(vmo.write(0, &DATA0.to_ne_bytes()));
+            assert_ok!(vmo.write(PAGE_SIZE, &DATA1.to_ne_bytes()));
+
+            let cow = unwrap_some!(vmo.debug_get_cow_pages());
+            for i in 0..NUM_PAGES {
+                let offset = i * PAGE_SIZE;
+                let page = unwrap_some!(cow.debug_get_page(offset));
+                stack_pin_init!(let compressor = compression.acquire_compressor());
+                assert_ok!(compressor.as_mut().get().arm());
+                // SAFETY: `page` is at `offset` in `vmo` and `compressor` is armed and exclusively
+                // owned here.
+                let reclaimed = unsafe {
+                    compress_page(
+                        &vmo,
+                        page,
+                        offset,
+                        EvictionAction::FollowHint,
+                        compressor.as_mut().get(),
+                    )
+                };
+                expect_eq!(reclaimed, 1u64);
+                assert_true!(cow.debug_is_reference(offset));
+            }
+
+            expect_true!(
+                make_private_attribution_counts(0, VMO_SIZE) == vmo.get_attributed_memory()
+            );
+
+            // Transition to the non-cached policy while pages are compressed.
+            // SAFETY: `vmo` has no active mappings and `policy` is a valid cache policy.
+            assert_ok!(unsafe { vmo.set_mapping_cache_policy(policy) });
+
+            // Populate a temporary VMO with `POISON`, flush its pages to physical DRAM via an
+            // uncached policy transition, and drop it so `NUM_PAGES` distinct DRAM-poisoned pages
+            // sit at the head of `VmCowPages`'s per-CPU page cache when decompression allocates.
+            {
+                let poison_vmo = unwrap_ok!(VmObjectPaged::create(ALLOC_FLAG_ANY, 0, VMO_SIZE));
+                for i in 0..NUM_PAGES {
+                    assert_ok!(poison_vmo.write(i * PAGE_SIZE, &POISON.to_ne_bytes()));
+                }
+                // SAFETY: `poison_vmo` has no active mappings and `ARCH_MMU_FLAG_UNCACHED` is
+                // valid.
+                assert_ok!(unsafe { poison_vmo.set_mapping_cache_policy(ARCH_MMU_FLAG_UNCACHED) });
+            }
+
+            // Decompress page 1 via `prefetch_range` (`decompress_in_range`).
+            assert_ok!(vmo.prefetch_range(PAGE_SIZE, PAGE_SIZE));
+            assert_true!(cow.debug_is_page(PAGE_SIZE));
+
+            // Map uncached and read page 0 (decompresses on read fault) and page 1 (already
+            // decompressed by prefetch).
+            let user_memory = unwrap_some!(UserMemory::create_from_vmo(
+                VmObjectPaged::into_vm_object(vmo.clone()),
+                0,
+                0,
+            ));
+            expect_eq!(DATA0, unwrap_ok!(user_memory.get::<u64>(0)));
+            expect_eq!(DATA1, unwrap_ok!(user_memory.get::<u64>(PAGE1_U64_IDX)));
+            assert_true!(cow.debug_is_page(0));
+
+            // Deterministically verify no dirty physmap cache lines remain on either page: write
+            // updated values via the uncached mapping, force writeback of any cached physmap lines
+            // via `arch_clean_invalidate_cache_range`, and confirm the uncached writes were not
+            // clobbered.
+            assert_ok!(user_memory.put::<u64>(UPDATED0, 0));
+            assert_ok!(user_memory.put::<u64>(UPDATED1, PAGE1_U64_IDX));
+            for i in 0..NUM_PAGES {
+                let page = unwrap_some!(cow.debug_get_page(i * PAGE_SIZE));
+                // SAFETY: Two operations on `page`:
+                // 1. `page.paddr()`: `page` is owned by live `vmo` and no concurrent reclamation
+                //    runs (scanner disabled, `vmo` is uncached and mapped).
+                // 2. `arch_clean_invalidate_cache_range`: `vaddr` is `page`'s valid physmap
+                //    virtual address, so `[vaddr, vaddr + PAGE_SIZE_USIZE)` is mapped and does not
+                //    wrap.
+                unsafe {
+                    let vaddr = paddr_to_physmap(page.paddr());
+                    arch_clean_invalidate_cache_range(vaddr.0, PAGE_SIZE_USIZE);
+                }
+            }
+            expect_eq!(UPDATED0, unwrap_ok!(user_memory.get::<u64>(0)));
+            expect_eq!(UPDATED1, unwrap_ok!(user_memory.get::<u64>(PAGE1_U64_IDX)));
+
+            expect_true!(
+                make_private_attribution_counts(VMO_SIZE, 0) == vmo.get_attributed_memory()
+            );
+            expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), VMO_SIZE));
+        }
+
+        // Also verify round-tripping `CACHED -> UNCACHED -> CACHED` while compressed keeps pages
+        // intact upon later decompression.
+        {
+            let vmo = unwrap_ok!(VmObjectPaged::create(ALLOC_FLAG_ANY, 0, PAGE_SIZE));
+            assert_ok!(vmo.write(0, &DATA0.to_ne_bytes()));
+            let cow = unwrap_some!(vmo.debug_get_cow_pages());
+            let page = unwrap_some!(cow.debug_get_page(0));
+            {
+                stack_pin_init!(let compressor = compression.acquire_compressor());
+                assert_ok!(compressor.as_mut().get().arm());
+                // SAFETY: `page` is at offset 0 in `vmo` and `compressor` is armed and owned here.
+                let reclaimed = unsafe {
+                    compress_page(
+                        &vmo,
+                        page,
+                        0,
+                        EvictionAction::FollowHint,
+                        compressor.as_mut().get(),
+                    )
+                };
+                expect_eq!(reclaimed, 1u64);
+            }
+            assert_true!(cow.debug_is_reference(0));
+            // SAFETY: `vmo` has no active mappings and both policies are valid.
+            assert_ok!(unsafe { vmo.set_mapping_cache_policy(ARCH_MMU_FLAG_UNCACHED) });
+            // SAFETY: As above.
+            assert_ok!(unsafe { vmo.set_mapping_cache_policy(ARCH_MMU_FLAG_CACHED) });
+            let mut buf = [MaybeUninit::<u8>::uninit(); core::mem::size_of::<u64>()];
+            let read = unwrap_ok!(vmo.read(0, &mut buf));
+            expect_true!(DATA0.to_ne_bytes().as_slice() == read);
+        }
+    }
+
+    /// Tests that `set_mapping_cache_policy` resolves an in-flight temporary compression reference.
+    #[test]
+    fn vmo_set_cache_policy_temp_ref_test() {
+        let Some(compression) = pmm::node().get_page_compression() else {
+            kprintln!("No compression, skipping");
+            return true;
+        };
+
+        let _scanner_disable = AutoVmScannerDisable::new();
+
+        const DATA: u64 = 0x1234_5678_9ABC_DEF0;
+        const UPDATED: u64 = 0x0FED_CBA9_8765_4321;
+
+        let vmo = unwrap_ok!(VmObjectPaged::create(ALLOC_FLAG_ANY, 0, PAGE_SIZE));
+        assert_ok!(vmo.write(0, &DATA.to_ne_bytes()));
+        let cow = unwrap_some!(vmo.debug_get_cow_pages());
+
+        {
+            stack_pin_init!(let compressor_guard = compression.acquire_compressor());
+            let compressor = compressor_guard.get();
+            assert_ok!(compressor.arm());
+
+            // Simulate `ReclaimPageForCompression` installing `temp_ref` and dropping the VMO lock.
+            // SAFETY: `compressor` belongs to the global PMM `VmCompression`, is armed, and is
+            // exclusively owned here; `vmo` has no mappings, children, or pinned/loaned pages; and
+            // we keep `orig_page` valid and unmodified until `compressor.finalize()` below and
+            // free it afterward.
+            let orig_page =
+                unwrap_some!(unsafe { cow.debug_swap_page_for_temp_ref(0, compressor) });
+
+            // Use non-short-circuiting `expect_*!` checks between `debug_swap_page_for_temp_ref`
+            // and `finalize()` so a test failure never drops `compressor_guard` in a non-idle
+            // state or leaks `orig_page`.
+            expect_true!(cow.debug_is_reference(0));
+
+            // Transition cache policy while `temp_ref` is in flight.
+            // SAFETY: `vmo` has no active mappings and `ARCH_MMU_FLAG_UNCACHED` is valid.
+            expect_ok!(unsafe { vmo.set_mapping_cache_policy(ARCH_MMU_FLAG_UNCACHED) });
+
+            // `finish_cache_policy_transition_locked` must have resolved `temp_ref` into a real
+            // page and returned `temp_ref` to the compressor.
+            expect_true!(cow.debug_is_page(0));
+            if let Some(new_page) = cow.debug_get_page(0) {
+                expect_true!(orig_page != new_page);
+            }
+
+            // Complete the simulated concurrent compression; acquire `cow.lock()` around
+            // `is_temp_reference_in_use()` and `take_compression_result()` to satisfy their
+            // `# Safety` contracts.
+            // SAFETY: `compressor` is owned in `State::Started`, `orig_page` remains valid and
+            // unmodified until `finalize()`, no VMO locks or chain-lock transactions are held, and
+            // we run in ordinary blocking thread context.
+            unsafe { compressor.compress() };
+            let res = {
+                ksync::lock!(let _guard = cow.lock());
+                // SAFETY: `compressor` is owned by this test and `_guard` holds `cow.lock()`.
+                let temp_still_in_use = unsafe { compressor.is_temp_reference_in_use() };
+                expect_false!(temp_still_in_use);
+                // SAFETY: `compressor` is owned in `State::Compressed` after `compress()` above,
+                // and `_guard` holds `cow.lock()`.
+                unsafe { compressor.take_compression_result() }
+            };
+            if let CompressResult::CompressedRef(r) = res {
+                // SAFETY: `r` is a valid, owned non-temporary compressed reference produced by
+                // `compressor` above and is not used again.
+                unsafe { compressor.free(r) };
+            }
+            // If a regression left `temp_ref` installed, decompress it before `finalize()` so the
+            // teardown does not panic the kernel on `assert!(!is_temp_reference_in_use())`.
+            if cow.debug_is_reference(0) {
+                let _ = vmo.prefetch_range(0, PAGE_SIZE);
+            }
+            // SAFETY: `compressor` is owned after `compress()` and `temp_ref` has been returned
+            // (either by `set_mapping_cache_policy` or by the fallback `prefetch_range` above).
+            unsafe { compressor.finalize() };
+            // SAFETY: Per `debug_swap_page_for_temp_ref`'s postcondition, `orig_page` is a valid,
+            // non-loaned page unlinked from the page list and page queues, exclusively owned by
+            // this test, and `compressor.finalize()` has completed.
+            unsafe { pmm::node().free_page(orig_page, PmmOptDelayReuse::Default) };
+        }
+
+        // Verify the resolved page is readable with the expected data through an uncached mapping
+        // and has no remaining dirty physmap cache lines.
+        let user_memory = unwrap_some!(UserMemory::create_from_vmo(
+            VmObjectPaged::into_vm_object(vmo.clone()),
+            0,
+            0,
+        ));
+        expect_eq!(DATA, unwrap_ok!(user_memory.get::<u64>(0)));
+        assert_ok!(user_memory.put::<u64>(UPDATED, 0));
+        let page = unwrap_some!(cow.debug_get_page(0));
+        // SAFETY: Two operations on `page`:
+        // 1. `page.paddr()`: `page` is owned by live `vmo` and no concurrent reclamation runs.
+        // 2. `arch_clean_invalidate_cache_range`: `vaddr` is `page`'s valid physmap virtual
+        //    address, so `[vaddr, vaddr + PAGE_SIZE_USIZE)` is mapped and does not wrap.
+        unsafe {
+            let vaddr = paddr_to_physmap(page.paddr());
+            arch_clean_invalidate_cache_range(vaddr.0, PAGE_SIZE_USIZE);
+        }
+        expect_eq!(UPDATED, unwrap_ok!(user_memory.get::<u64>(0)));
+        expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), PAGE_SIZE));
+    }
+
+    /// Tests that `take_pages` and `supply_pages(TransferData)` reject non-cached VMOs.
+    #[test]
+    fn vmo_transfer_data_uncached_test() {
+        let _scanner_disable = AutoVmScannerDisable::new();
+
+        for policy in
+            [ARCH_MMU_FLAG_UNCACHED, ARCH_MMU_FLAG_UNCACHED_DEVICE, ARCH_MMU_FLAG_WRITE_COMBINING]
+        {
+            let cached = unwrap_ok!(VmObjectPaged::create(ALLOC_FLAG_ANY, 0, PAGE_SIZE));
+            assert_ok!(cached.commit_range(0, PAGE_SIZE));
+
+            let uncached = unwrap_ok!(VmObjectPaged::create(ALLOC_FLAG_ANY, 0, PAGE_SIZE));
+            assert_ok!(uncached.commit_range(0, PAGE_SIZE));
+            // SAFETY: `uncached` is never mapped, so it has no future mappings.
+            assert_ok!(unsafe { uncached.set_mapping_cache_policy(policy) });
+
+            // Taking from an uncached VMO must fail with `BAD_STATE`.
+            stack_pin_init!(let take_list = VmPageSpliceList::new());
+            expect_err!(uncached.take_pages(0, PAGE_SIZE, take_list.as_mut()), Status::BAD_STATE);
+
+            // Supplying into an uncached VMO via `TransferData` must fail with `BAD_STATE`.
+            stack_pin_init!(let supply_list = VmPageSpliceList::new());
+            assert_ok!(cached.take_pages(0, PAGE_SIZE, supply_list.as_mut()));
+            expect_err!(
+                uncached.supply_pages(
+                    0,
+                    PAGE_SIZE,
+                    supply_list.as_mut(),
+                    SupplyOptions::TransferData,
+                ),
+                Status::BAD_STATE
+            );
+        }
+    }
+
+    /// Tests that `zero_range` rejects non-cached VMOs and slices across all paths.
+    #[test]
+    fn vmo_zero_range_uncached_test() {
+        let _scanner_disable = AutoVmScannerDisable::new();
+        let _loaning_enabled = ScopedLoaningEnabled::new(true);
+
+        // Uncached contiguous VMO and slice whose target page is loaned/absent.
+        let contig = unwrap_ok!(VmObjectPaged::create_contiguous(ALLOC_FLAG_ANY, 2 * PAGE_SIZE, 0));
+        // SAFETY: `contig` is backed by regular RAM and neither `contig` nor `slice` is ever
+        // mapped, so no future mappings can introduce conflicting memory attributes.
+        assert_ok!(unsafe { contig.set_mapping_cache_policy(ARCH_MMU_FLAG_UNCACHED) });
+        let slice = unwrap_ok!(contig.create_child_slice(PAGE_SIZE, PAGE_SIZE, false));
+
+        // Loan parent page 1 (the slice's own translated page) while parent page 0 stays present.
+        assert_ok!(contig.decommit_range(PAGE_SIZE, PAGE_SIZE));
+        expect_true!(contig.debug_get_page(PAGE_SIZE).is_none());
+        expect_err!(slice.zero_range(0, 0), Status::BAD_STATE);
+        expect_err!(slice.zero_range_untracked(0, 0), Status::BAD_STATE);
+        expect_err!(slice.zero_range(0, 16), Status::BAD_STATE);
+        expect_err!(slice.zero_range(0, PAGE_SIZE), Status::BAD_STATE);
+        expect_err!(contig.zero_range(0, 0), Status::BAD_STATE);
+        expect_err!(contig.zero_range_untracked(0, 0), Status::BAD_STATE);
+        expect_err!(contig.zero_range(PAGE_SIZE, 16), Status::BAD_STATE);
+        expect_err!(contig.zero_range(PAGE_SIZE, PAGE_SIZE), Status::BAD_STATE);
+
+        // Loan parent page 0 as well so both pages are absent.
+        assert_ok!(contig.decommit_range(0, PAGE_SIZE));
+        expect_true!(contig.debug_get_page(0).is_none());
+        expect_err!(slice.zero_range(0, 16), Status::BAD_STATE);
+        expect_err!(contig.zero_range(0, 16), Status::BAD_STATE);
+
+        // Uncached non-contiguous anonymous VMOs (uncommitted and committed).
+        for policy in
+            [ARCH_MMU_FLAG_UNCACHED, ARCH_MMU_FLAG_UNCACHED_DEVICE, ARCH_MMU_FLAG_WRITE_COMBINING]
+        {
+            let uncommitted = unwrap_ok!(VmObjectPaged::create(ALLOC_FLAG_ANY, 0, 2 * PAGE_SIZE));
+            // SAFETY: `uncommitted` is never mapped, so it has no future mappings.
+            assert_ok!(unsafe { uncommitted.set_mapping_cache_policy(policy) });
+            expect_err!(uncommitted.zero_range(0, 0), Status::BAD_STATE);
+            expect_err!(uncommitted.zero_range_untracked(0, 0), Status::BAD_STATE);
+            expect_err!(uncommitted.zero_range(0, 16), Status::BAD_STATE);
+            expect_err!(uncommitted.zero_range(0, PAGE_SIZE), Status::BAD_STATE);
+            expect_err!(uncommitted.zero_range(0, PAGE_SIZE + 16), Status::BAD_STATE);
+            expect_eq!(uncommitted.get_attributed_memory().uncompressed_bytes, 0);
+
+            let committed = unwrap_ok!(VmObjectPaged::create(ALLOC_FLAG_ANY, 0, 2 * PAGE_SIZE));
+            assert_ok!(committed.commit_range(0, 2 * PAGE_SIZE));
+            // SAFETY: `committed` is never mapped, so it has no future mappings.
+            assert_ok!(unsafe { committed.set_mapping_cache_policy(policy) });
+            expect_err!(committed.zero_range(0, 0), Status::BAD_STATE);
+            expect_err!(committed.zero_range_untracked(0, 0), Status::BAD_STATE);
+            expect_err!(committed.zero_range(0, 16), Status::BAD_STATE);
+            expect_err!(committed.zero_range(0, PAGE_SIZE), Status::BAD_STATE);
+            expect_err!(committed.zero_range(0, PAGE_SIZE + 16), Status::BAD_STATE);
+            expect_eq!(committed.get_attributed_memory().uncompressed_bytes, 2 * PAGE_SIZE_USIZE);
+        }
+    }
+
+    /// Tests `get_attributed_memory_range_in_reference_owner` on references, slices, and clones.
+    #[test]
+    fn vmo_attributed_memory_range_in_reference_owner_test() {
+        let _scanner_disable = AutoVmScannerDisable::new();
+
+        let vmo = unwrap_ok!(VmObjectPaged::create(ALLOC_FLAG_ANY, 0, 4 * PAGE_SIZE));
+        vmo.vmo().set_user_id(0xff);
+
+        // Commit pages 0, 2, and 3, leaving page 1 uncommitted.
+        assert_ok!(vmo.commit_range(0, PAGE_SIZE));
+        assert_ok!(vmo.commit_range(2 * PAGE_SIZE, 2 * PAGE_SIZE));
+
+        let (reference, _first_child) =
+            unwrap_ok!(vmo.create_child_reference(Resizability::NonResizable, 0, 0, true));
+        reference.set_user_id(0xfe);
+        let reference_paged = unwrap_some!(reference.as_paged());
+
+        let slice = unwrap_ok!(vmo.create_child_slice(PAGE_SIZE, 2 * PAGE_SIZE, true));
+        slice.set_user_id(0xfd);
+        let slice_paged = unwrap_some!(slice.as_paged());
+
+        for paged in [reference_paged, slice_paged] {
+            expect_true!(
+                paged.get_attributed_memory_range_in_reference_owner(0, 0)
+                    == AttributionCounts::zero()
+            );
+            expect_true!(
+                paged.get_attributed_memory_range_in_reference_owner(PAGE_SIZE, 0)
+                    == AttributionCounts::zero()
+            );
+            // Full owner range includes pages 0 and 3 outside `slice`'s
+            // `[PAGE_SIZE, 3 * PAGE_SIZE)` window.
+            expect_true!(
+                paged.get_attributed_memory_range_in_reference_owner(0, 4 * PAGE_SIZE)
+                    == make_private_attribution_counts(3 * PAGE_SIZE, 0)
+            );
+            // Querying past the owner's size does not trim or overflow.
+            expect_true!(
+                paged.get_attributed_memory_range_in_reference_owner(0, VmObject::MAX_SIZE)
+                    == make_private_attribution_counts(3 * PAGE_SIZE, 0)
+            );
+            expect_true!(
+                paged.get_attributed_memory_range_in_reference_owner(0, PAGE_SIZE)
+                    == make_private_attribution_counts(PAGE_SIZE, 0)
+            );
+            expect_true!(
+                paged.get_attributed_memory_range_in_reference_owner(PAGE_SIZE, PAGE_SIZE)
+                    == AttributionCounts::zero()
+            );
+            expect_true!(
+                paged.get_attributed_memory_range_in_reference_owner(PAGE_SIZE, 2 * PAGE_SIZE)
+                    == make_private_attribution_counts(PAGE_SIZE, 0)
+            );
+            expect_true!(
+                paged.get_attributed_memory_range_in_reference_owner(3 * PAGE_SIZE, PAGE_SIZE)
+                    == make_private_attribution_counts(PAGE_SIZE, 0)
+            );
+        }
+
+        expect_true!(
+            slice_paged.get_attributed_memory_range_in_reference_owner(PAGE_SIZE, 2 * PAGE_SIZE)
+                == slice_paged.get_attributed_memory_in_reference_owner()
+        );
+
+        // Create a full clone covering pages 1 and 2, so page 2 is shared 2 ways in a hidden
+        // parent while pages 0 and 3 remain private to `vmo`.
+        let clone = unwrap_ok!(vmo.create_clone(
+            Resizability::NonResizable,
+            SnapshotType::Full,
+            PAGE_SIZE,
+            2 * PAGE_SIZE,
+            true,
+        ));
+        clone.set_user_id(0xfc);
+
+        let full_owner_shared_counts = AttributionCounts {
+            uncompressed_bytes: 3 * PAGE_SIZE_USIZE,
+            private_uncompressed_bytes: 2 * PAGE_SIZE_USIZE,
+            scaled_uncompressed_bytes: FractionalBytes::from_whole(2 * PAGE_SIZE)
+                + FractionalBytes::from_fraction(PAGE_SIZE, 2),
+            ..AttributionCounts::zero()
+        };
+        let slice_window_shared_counts = AttributionCounts {
+            uncompressed_bytes: PAGE_SIZE_USIZE,
+            scaled_uncompressed_bytes: FractionalBytes::from_fraction(PAGE_SIZE, 2),
+            ..AttributionCounts::zero()
+        };
+
+        for paged in [reference_paged, slice_paged] {
+            expect_true!(
+                paged.get_attributed_memory_range_in_reference_owner(0, 4 * PAGE_SIZE)
+                    == full_owner_shared_counts
+            );
+            expect_true!(
+                paged.get_attributed_memory_range_in_reference_owner(0, VmObject::MAX_SIZE)
+                    == full_owner_shared_counts
+            );
+            expect_true!(
+                paged.get_attributed_memory_range_in_reference_owner(PAGE_SIZE, 2 * PAGE_SIZE)
+                    == slice_window_shared_counts
+            );
+        }
+        expect_true!(
+            slice_paged.get_attributed_memory_range_in_reference_owner(PAGE_SIZE, 2 * PAGE_SIZE)
+                == slice_paged.get_attributed_memory_in_reference_owner()
+        );
+
+        // Drop `vmo` and `reference` so `slice` becomes orphaned (`parent_user_id() == 0`), while
+        // `clone` remains alive sharing page 2 in the hidden parent.
+        drop(vmo);
+        drop(reference);
+        expect_eq!(slice.parent_user_id(), 0);
+
+        let slice_paged = unwrap_some!(slice.as_paged());
+        expect_true!(
+            slice_paged.get_attributed_memory_range_in_reference_owner(0, 4 * PAGE_SIZE)
+                == full_owner_shared_counts
+        );
+        expect_true!(
+            slice_paged.get_attributed_memory_range_in_reference_owner(0, VmObject::MAX_SIZE)
+                == full_owner_shared_counts
+        );
+        expect_true!(
+            slice_paged.get_attributed_memory_range_in_reference_owner(0, PAGE_SIZE)
+                == make_private_attribution_counts(PAGE_SIZE, 0)
+        );
+        expect_true!(
+            slice_paged.get_attributed_memory_range_in_reference_owner(3 * PAGE_SIZE, PAGE_SIZE)
+                == make_private_attribution_counts(PAGE_SIZE, 0)
+        );
+
+        // Dropping `clone` leaves all 3 committed pages private to the orphaned owner again.
+        drop(clone);
+        expect_true!(
+            slice_paged.get_attributed_memory_range_in_reference_owner(0, 4 * PAGE_SIZE)
+                == make_private_attribution_counts(3 * PAGE_SIZE, 0)
+        );
+        expect_true!(
+            slice_paged.get_attributed_memory_range_in_reference_owner(0, VmObject::MAX_SIZE)
+                == make_private_attribution_counts(3 * PAGE_SIZE, 0)
+        );
+    }
+
+    /// Tests that clone creation rolls back share counts on `NOT_SUPPORTED`.
+    #[test]
+    fn vmo_clone_share_count_rollback_test() {
+        let _scanner_disable = AutoVmScannerDisable::new();
+
+        // Create a pager-backed root VMO with one committed page, a unidirectional clone `uni`
+        // that forks its own page, and a child of `uni`. Attempting `SnapshotType::Modified` on
+        // `uni` requires a bidirectional clone, increments share counts first, then fails
+        // `can_bidirectional_clone_locked` (`children_list_len != 0`) with `NOT_SUPPORTED` and
+        // rolls back the share count.
+        let (root_vmo, [root_page]) = unwrap_ok!(make_committed_pager_vmo::<1>(false, false));
+        let uni = unwrap_ok!(root_vmo.create_clone(
+            Resizability::NonResizable,
+            SnapshotType::OnWrite,
+            0,
+            PAGE_SIZE,
+            false,
+        ));
+        let uni = unwrap_some!(uni.as_paged());
+        let val: u32 = 0x55;
+        assert_ok!(uni.write(0, &val.to_le_bytes()));
+        let _grandchild = unwrap_ok!(uni.create_clone(
+            Resizability::NonResizable,
+            SnapshotType::OnWrite,
+            0,
+            PAGE_SIZE,
+            false,
+        ));
+
+        let uni_page = unwrap_some!(uni.debug_get_page(0));
+        // SAFETY: `root_page` and `uni_page` are attached to `root_vmo` and `uni`, and no other
+        // thread is mutating these test VMOs.
+        let before_root_sc = unsafe { root_page.get_share_count() };
+        // SAFETY: As above.
+        let before_uni_sc = unsafe { uni_page.get_share_count() };
+
+        let res = uni.create_clone(
+            Resizability::NonResizable,
+            SnapshotType::Modified,
+            0,
+            PAGE_SIZE,
+            false,
+        );
+        expect_eq!(Status::result_into_raw(res.map(|_| ())), Status::NOT_SUPPORTED.into_raw());
+
+        // SAFETY: As above.
+        expect_eq!(unsafe { root_page.get_share_count() }, before_root_sc);
+        // SAFETY: As above.
+        expect_eq!(unsafe { uni_page.get_share_count() }, before_uni_sc);
+    }
+
+    /// Tests `VmCowPages::create_external` holds and releases a `PageSource` reference.
+    #[test]
+    fn vmo_create_external_test() {
+        let provider = unwrap_ok!(StubPageProvider::new(false, false));
+        // A `PageSource` must be closed before it is dropped, on every way out of the test.
+        let src = DropGuard::new(unwrap_ok!(PageSource::create(provider)), |src| src.close());
+        expect_eq!(1, src.ref_count().ref_count_debug());
+
+        // Valid creation holds a reference to `src` and releases it when dropped.
+        let cow = unwrap_ok!(VmCowPages::create_external(
+            src.clone(),
+            VmCowPagesOptions::PAGE_SOURCE_ROOT | VmCowPagesOptions::USER_PAGER_BACKED_ROOT,
+            PAGE_SIZE,
+        ));
+        expect_eq!(2, src.ref_count().ref_count_debug());
+        drop(cow);
+        expect_eq!(1, src.ref_count().ref_count_debug());
+    }
+
+    /// Smoke-tests `VmCowPages::debug_dump_tree` and verbose `dump_locked` on a hierarchy.
+    #[test]
+    fn vmo_dump_tree_test() {
+        let root_vmo = unwrap_ok!(VmObjectPaged::create(pmm::ALLOC_FLAG_ANY, 0, PAGE_SIZE));
+        unwrap_ok!(root_vmo.commit_range(0, PAGE_SIZE));
+        let _child_vmo = unwrap_ok!(root_vmo.create_clone(
+            Resizability::NonResizable,
+            SnapshotType::OnWrite,
+            0,
+            PAGE_SIZE,
+            false,
+        ));
+        let mut root_cow = unwrap_some!(root_vmo.debug_get_cow_pages());
+        while let Some(parent) = root_cow.debug_get_parent() {
+            root_cow = parent;
+        }
+        root_cow.debug_dump_tree();
+        {
+            ksync::lock!(let guard = root_cow.lock());
+            // SAFETY: `guard` holds `root_cow`'s lock.
+            unsafe { root_cow.dump_locked(guard.token(), 0, true) };
+        }
+    }
+}

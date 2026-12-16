@@ -1,0 +1,102 @@
+# Copyright 2019 The Fuchsia Authors
+#
+# Use of this source code is governed by a MIT-style
+# license that can be found in the LICENSE file or at
+# https://opensource.org/licenses/MIT
+
+import("//build/cpp/library_headers.gni")
+import("//zircon/kernel/kernel_rust_mod.gni")
+
+source_set("platform") {
+  public_deps = [ ":headers" ]
+
+  sources = [
+    "debug_ffi.cc",
+    "power_ffi.cc",
+  ]
+  deps = [
+    ":ffi",
+    "//sdk/lib/zbi-format",
+    "//src/lib/zbitl",
+    "//zircon/kernel/dev/interrupt",
+    "//zircon/kernel/dev/pdev/hw_watchdog",
+    "//zircon/kernel/lib/code-patching:headers",
+    "//zircon/kernel/lib/console",
+    "//zircon/kernel/lib/counters",
+    "//zircon/kernel/lib/crashlog",
+    "//zircon/kernel/lib/debuglog",
+    "//zircon/kernel/lib/ktl",
+    "//zircon/kernel/lib/page",
+    "//zircon/kernel/lib/persistent-debuglog",
+    "//zircon/kernel/lib/root_resource_filter",
+    "//zircon/kernel/phys/handoff",
+    "//zircon/system/ulib/fbl",
+    "//zircon/system/ulib/zx",
+  ]
+}
+
+library_headers("headers") {
+  headers = [ "platform/uart.h" ]
+}
+
+group("kernel-tests") {
+  testonly = true
+  if (current_cpu == "arm64") {
+    deps = [ "generic-arm:kernel-tests" ]
+  } else if (current_cpu == "riscv64") {
+    deps = [ "generic-riscv64:kernel-tests" ]
+  } else if (current_cpu == "x64") {
+    deps = [ "pc:kernel-tests" ]
+  }
+}
+
+source_set("ffi") {
+  deps = [ "//zircon/kernel/lib/ktl" ]
+}
+
+kernel_rust_mod("platform-rs") {
+  output_name = "platform_rs"
+  source_root = "platform.rs"
+  sources = [
+    "crashlog.rs",
+    "debug.rs",
+    "efi.rs",
+    "efi_bootbyte.rs",
+    "efi_crashlog.rs",
+    "efi_test.rs",
+    "halt_helper.rs",
+    "halt_token.rs",
+    "mapped_crashlog.rs",
+    "platform.rs",
+    "power.rs",
+    "ram_crashlog.rs",
+    "suspend_tests.rs",
+    "timer.rs",
+  ]
+  test_deps = [ "//zircon/kernel/lib/unittest:unittest-rs" ]
+  deps = [
+    "//sdk/rust/zbi",
+    "//sdk/rust/zx-status",
+    "//sdk/rust/zx-types",
+    "//src/lib/kalloc",
+    "//src/lib/kprint",
+    "//src/lib/ksync",
+    "//src/lib/lazy_init:lazy_init_rs",
+    "//src/lib/zr",
+    "//third_party/rust_crates:crc",
+    "//third_party/rust_crates:pin-init",
+    "//third_party/rust_crates:zerocopy",
+    "//zircon/kernel/lib/arch:arch-rs",
+    "//zircon/kernel/lib/boot-options:boot-options-rs",
+    "//zircon/kernel/lib/cbuf:cbuf_rs",
+    "//zircon/kernel/lib/debug",
+    "//zircon/kernel/lib/efi:efi-rs",
+    "//zircon/kernel/lib/init:init_rust",
+    "//zircon/kernel/lib/libc:rust",
+    "//zircon/kernel/lib/page:page-rs",
+    "//zircon/kernel/phys/handoff:handoff-rs",
+    "//zircon/kernel/phys/lib/memalloc:memalloc-rs",
+    "//zircon/system/ulib/affine/rust:affine",
+    "//zircon/system/ulib/fbl/rust:fbl",
+  ]
+}

@@ -1,0 +1,29 @@
+# Copyright 2023 The Fuchsia Authors
+#
+# Use of this source code is governed by a MIT-style
+# license that can be found in the LICENSE file or at
+# https://opensource.org/licenses/MIT
+
+import("//zircon/kernel/kernel_rust_mod.gni")
+
+group("hypervisor") {
+  deps = [ ":hypervisor-rs" ]
+}
+
+kernel_rust_mod("hypervisor-rs") {
+  sources = [
+    "guest.rs",
+    "mod.rs",
+    "vcpu.rs",
+  ]
+  deps = [
+    "//sdk/rust/zx-status",
+    "//sdk/rust/zx-types",
+    "//zircon/system/ulib/fbl/rust:fbl",
+  ]
+  test_deps = [ "//zircon/kernel/lib/unittest:unittest-rs" ]
+}
+
+group("kernel-tests") {
+  testonly = true
+}

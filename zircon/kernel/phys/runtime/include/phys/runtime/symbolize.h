@@ -1,0 +1,146 @@
+// Copyright 2020 The Fuchsia Authors
+//
+// Use of this source code is governed by a MIT-style
+// license that can be found in the LICENSE file or at
+// https://opensource.org/licenses/MIT
+
+#ifndef ZIRCON_KERNEL_PHYS_RUNTIME_INCLUDE_PHYS_RUNTIME_SYMBOLIZE_H_
+#define ZIRCON_KERNEL_PHYS_RUNTIME_INCLUDE_PHYS_RUNTIME_SYMBOLIZE_H_
+
+#include <lib/arch/backtrace.h>
+#include <lib/symbolizer-markup/writer.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+
+#include <ktl/optional.h>
+#include <ktl/span.h>
+#include <ktl/string_view.h>
+#include <phys/runtime/main.h>
+#include <phys/runtime/stack.h>
+
+// Adapts a FILE* to the callable interface symbolizer_markup::Writer expects.
+struct CallableFile {
+  FILE* f = nullptr;
+
+  int operator()(ktl::string_view str) const { return f->Write(str); }
+};
+
+// FileMarkupWriter{{stdout}} et al can be used with SymbolizerContext et al.
+using FileMarkupWriter = symbolizer_markup::Writer<CallableFile>;
+
+class ElfImage;
+struct PhysExceptionState;
+class Symbolize;
+
+// The Symbolize instance for the running program, registered on construction.
+extern class Symbolize* gSymbolize;
+
+// Symbolize is the singleton that tracks the loaded ELF modules of the running
+// phys program (itself first, plus anything it loads) and emits symbolizer
+// markup, backtraces, and other diagnostics about them.  On construction it
+// registers itself as `gSymbolize` and emits symbolization markup context.
+class Symbolize {
+ public:
+  template <class BootStackType>
+  struct Stack {
+    BootStackType& boot_stack;
+    ktl::string_view name;
+  };
+
+  struct IsOnStackFunction {
+    bool operator()(const void* ptr) const {
+      return gSymbolize && gSymbolize->IsOnStack(reinterpret_cast<uintptr_t>(ptr));
+    }
+  };
+  using FramePointerBacktrace = arch::FramePointerBacktrace<IsOnStackFunction>;
+
+  Symbolize() = delete;
+  Symbolize(const Symbolize&) = delete;
+
+  explicit Symbolize(const char* name, FILE* f = stdout);
+
+  const char* name() const { return name_; }
+
+  void set_stacks(ktl::span<const Stack<BootStack>> stacks) { stacks_ = stacks; }
+
+  void set_shadow_call_stacks(ktl::span<const Stack<BootShadowCallStack>> stacks) {
+    shadow_call_stacks_ = stacks;
+  }
+
+  bool IsOnStack(uintptr_t sp) const;
+
+  arch::ShadowCallStackBacktrace GetShadowCallStackBacktrace(
+      uintptr_t scsp = arch::GetShadowCallStackPointer()) const;
+
+  FramePointerBacktrace GetFramePointerBacktrace(
+      const arch::CallFrame* fp = static_cast<arch::CallFrame*>(__builtin_frame_address(0))) const {
+    return FramePointerBacktrace::BackTrace(fp);
+  }
+
+  // Print the contextual markup elements describing the main module.
+  void ContextAlways(FILE* log = nullptr);
+
+  // Same, but idempotent: the first call prints and others do nothing.
+  void Context();
+
+  // Print one module's context if Context() has already printed.
+  void ModuleContext(const ElfImage& loaded, unsigned int module_id, bool physical = false);
+
+  // Print the presentation markup element for one frame of a backtrace.
+  void BackTraceFrame(unsigned int n, uintptr_t pc, bool interrupt = false);
+
+  // Print a backtrace, ensuring context has been printed beforehand.
+  // This takes any container of uintptr_t, so FramePointer works.
+  template <typename T>
+  PHYS_SINGLETHREAD void BackTrace(const T& pcs, unsigned int n, unsigned int max) {
+    Context();
+    for (uintptr_t pc : pcs) {
+      if (max != 0 && n >= max) {
+        writer_.Prefix(name_)
+            .Literal("Backtrace truncated before frame #")
+            .DecimalDigits(n)
+            .Newline();
+        break;
+      }
+      BackTraceFrame(n++, pc);
+    }
+  }
+
+  // Print both flavors of backtrace together.  If the optional interrupt_pc
+  // argument is supplied, then it's inserted as frame 0 and marked as exact PC
+  // (whereas all frame-pointer and shadow-call-stack frames are marked as RA).
+  PHYS_SINGLETHREAD void PrintBacktraces(const FramePointerBacktrace& frame_pointers,
+                                         const arch::ShadowCallStackBacktrace& shadow_call_stack,
+                                         ktl::optional<uintptr_t> interrupt_pc = ktl::nullopt);
+
+  // Print the trigger markup element for a dumpfile.
+  void DumpFile(ktl::string_view announce, size_t size_bytes, ktl::string_view sink_name,
+                ktl::string_view vmo_name, ktl::string_view vmo_name_suffix = "");
+
+  // Dump some stack up to the SP.
+  PHYS_SINGLETHREAD void PrintStack(uintptr_t sp,
+                                    ktl::optional<size_t> max_size_bytes = ktl::nullopt);
+
+  // Print out register values.
+  PHYS_SINGLETHREAD void PrintRegisters(const PhysExceptionState& regs);
+
+  // Print out useful details at an exception.
+  PHYS_SINGLETHREAD void PrintException(uint64_t vector, const char* vector_name,
+                                        const PhysExceptionState& regs);
+
+ private:
+  [[gnu::format(printf, 2, 3)]] void Printf(const char* fmt, ...);
+
+  // Register the boot stacks for IsOnStack() and PrintStack().
+  void InitStacks();
+
+  const char* name_;
+  FILE* output_;
+  ktl::span<const Stack<BootStack>> stacks_;
+  ktl::span<const Stack<BootShadowCallStack>> shadow_call_stacks_;
+  FileMarkupWriter writer_;
+  bool context_done_ = false;
+};
+
+#endif  // ZIRCON_KERNEL_PHYS_RUNTIME_INCLUDE_PHYS_RUNTIME_SYMBOLIZE_H_

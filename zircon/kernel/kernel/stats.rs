@@ -1,0 +1,418 @@
+// Copyright 2026 The Fuchsia Authors
+//
+// Use of this source code is governed by a MIT-style
+// license that can be found in the LICENSE file or at
+// https://opensource.org/licenses/MIT
+
+use core::mem::offset_of;
+use core::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use percpu_bindings as bindings;
+
+/// Increments the per-CPU counter `$field` of the CPU the caller runs on when the counter is looked
+/// up (a caller that can migrate may update the previous CPU's counter) with a relaxed atomic add.
+macro_rules! cpu_stats_inc {
+    ($field:ident) => {{
+        let stats = crate::kernel::percpu::PerCpu::get_current().stats.get();
+        // SAFETY: `stats` points to the `CpuStats` of a CPU (the calling one, unless the caller
+        // migrated after `get_current`), which lives in a `'static` `PerCpu` and whose event
+        // counters are only ever updated through atomic operations, so the add is sound on any
+        // CPU's counters. `&raw mut` projects the field place without forming a reference to the
+        // whole struct. `Relaxed` suffices: the counters are statistics that nothing synchronizes
+        // against.
+        unsafe {
+            AtomicU64::from_ptr(&raw mut (*stats).$field).fetch_add(1, Ordering::Relaxed);
+        }
+    }};
+}
+
+/// Per-CPU kernel level statistics.
+#[repr(C)]
+#[derive(Debug, Default, Copy, Clone)]
+pub struct CpuStats {
+    pub last_updated_instant: i64,
+    pub normalized_busy_time: i64,
+    pub idle_time: i64,
+    pub reschedules: u64,
+    pub context_switches: u64,
+    pub preempts: u64,
+    pub yields: u64,
+    /// Hardware interrupts, minus timer interrupts or inter-processor interrupts.
+    pub interrupts: u64,
+    /// Timer interrupts.
+    pub timer_ints: u64,
+    /// Timer callbacks.
+    pub timers: u64,
+    /// Performance monitor interrupts.
+    pub perf_ints: u64,
+    pub syscalls: u64,
+    pub page_faults: u64,
+    /// Reschedule inter-processor interrupts.
+    pub reschedule_ipis: u64,
+    /// Generic inter-processor interrupts.
+    pub generic_ipis: u64,
+    pub active_energy_consumption_nj: u64,
+    pub idle_energy_consumption_nj: u64,
+}
+
+impl CpuStats {
+    /// Creates a zero-initialized [`CpuStats`].
+    pub const fn new() -> Self {
+        Self {
+            last_updated_instant: 0,
+            normalized_busy_time: 0,
+            idle_time: 0,
+            reschedules: 0,
+            context_switches: 0,
+            preempts: 0,
+            yields: 0,
+            interrupts: 0,
+            timer_ints: 0,
+            timers: 0,
+            perf_ints: 0,
+            syscalls: 0,
+            page_faults: 0,
+            reschedule_ipis: 0,
+            generic_ipis: 0,
+            active_energy_consumption_nj: 0,
+            idle_energy_consumption_nj: 0,
+        }
+    }
+
+    /// Reads the atomically-updated fields of `CpuStats` from `src` using `Ordering::Relaxed`
+    /// atomic loads, leaving the queue-lock-synchronized energy fields zeroed.
+    ///
+    /// # Safety
+    ///
+    /// `src` must be a valid, properly aligned pointer to an initialized `CpuStats` whose atomic
+    /// counter fields are only mutated via atomic operations.
+    pub unsafe fn read_atomic_fields_relaxed(src: *mut Self) -> Self {
+        // SAFETY: `src` is a valid, aligned `CpuStats` pointer, and all loaded fields are updated
+        // exclusively via atomic operations. `Ordering::Relaxed` is sufficient because these
+        // independent telemetry counters do not synchronize access to any other memory.
+        unsafe {
+            Self {
+                last_updated_instant: AtomicI64::from_ptr(&raw mut (*src).last_updated_instant)
+                    .load(Ordering::Relaxed),
+                normalized_busy_time: AtomicI64::from_ptr(&raw mut (*src).normalized_busy_time)
+                    .load(Ordering::Relaxed),
+                idle_time: AtomicI64::from_ptr(&raw mut (*src).idle_time).load(Ordering::Relaxed),
+                reschedules: AtomicU64::from_ptr(&raw mut (*src).reschedules)
+                    .load(Ordering::Relaxed),
+                context_switches: AtomicU64::from_ptr(&raw mut (*src).context_switches)
+                    .load(Ordering::Relaxed),
+                preempts: AtomicU64::from_ptr(&raw mut (*src).preempts).load(Ordering::Relaxed),
+                yields: AtomicU64::from_ptr(&raw mut (*src).yields).load(Ordering::Relaxed),
+                interrupts: AtomicU64::from_ptr(&raw mut (*src).interrupts).load(Ordering::Relaxed),
+                timer_ints: AtomicU64::from_ptr(&raw mut (*src).timer_ints).load(Ordering::Relaxed),
+                timers: AtomicU64::from_ptr(&raw mut (*src).timers).load(Ordering::Relaxed),
+                perf_ints: AtomicU64::from_ptr(&raw mut (*src).perf_ints).load(Ordering::Relaxed),
+                syscalls: AtomicU64::from_ptr(&raw mut (*src).syscalls).load(Ordering::Relaxed),
+                page_faults: AtomicU64::from_ptr(&raw mut (*src).page_faults)
+                    .load(Ordering::Relaxed),
+                reschedule_ipis: AtomicU64::from_ptr(&raw mut (*src).reschedule_ipis)
+                    .load(Ordering::Relaxed),
+                generic_ipis: AtomicU64::from_ptr(&raw mut (*src).generic_ipis)
+                    .load(Ordering::Relaxed),
+                active_energy_consumption_nj: 0,
+                idle_energy_consumption_nj: 0,
+            }
+        }
+    }
+
+    /// Copies all fields of `CpuStats` from `src` using `Ordering::Relaxed` atomic loads for the
+    /// atomically-updated counter fields and plain reads for queue-lock-guarded energy fields.
+    ///
+    /// # Safety
+    ///
+    /// `src` must be a valid, properly aligned pointer to an initialized `CpuStats`, and the
+    /// caller must hold the CPU's scheduler queue lock so that `active_energy_consumption_nj` and
+    /// `idle_energy_consumption_nj` are not concurrently modified.
+    pub unsafe fn copy_from_relaxed(src: *mut Self) -> Self {
+        // SAFETY: The caller guarantees `src` is valid and the scheduler queue lock is held.
+        unsafe {
+            Self {
+                active_energy_consumption_nj: (*src).active_energy_consumption_nj,
+                idle_energy_consumption_nj: (*src).idle_energy_consumption_nj,
+                ..Self::read_atomic_fields_relaxed(src)
+            }
+        }
+    }
+}
+
+/// Per-CPU guest statistics (`struct guest_stats`).
+#[repr(C)]
+#[derive(Debug, Default)]
+pub struct GuestStats {
+    pub vm_entries: AtomicU64,
+    pub vm_exits: AtomicU64,
+    pub arch: ArchGuestStats,
+}
+
+impl GuestStats {
+    /// Creates a zero-initialized [`GuestStats`].
+    pub const fn new() -> Self {
+        Self {
+            vm_entries: AtomicU64::new(0),
+            vm_exits: AtomicU64::new(0),
+            arch: ArchGuestStats::new(),
+        }
+    }
+}
+
+/// Architecture-specific per-CPU guest statistics.
+#[cfg(target_arch = "aarch64")]
+#[repr(C)]
+#[derive(Debug, Default)]
+pub struct ArchGuestStats {
+    pub wfi_wfe_instructions: AtomicU64,
+    pub instruction_aborts: AtomicU64,
+    pub data_aborts: AtomicU64,
+    pub system_instructions: AtomicU64,
+    pub smc_instructions: AtomicU64,
+    pub interrupts: AtomicU64,
+}
+
+#[cfg(target_arch = "aarch64")]
+impl ArchGuestStats {
+    /// Creates a zero-initialized [`ArchGuestStats`].
+    pub const fn new() -> Self {
+        Self {
+            wfi_wfe_instructions: AtomicU64::new(0),
+            instruction_aborts: AtomicU64::new(0),
+            data_aborts: AtomicU64::new(0),
+            system_instructions: AtomicU64::new(0),
+            smc_instructions: AtomicU64::new(0),
+            interrupts: AtomicU64::new(0),
+        }
+    }
+}
+
+/// Architecture-specific per-CPU guest statistics.
+#[cfg(target_arch = "x86_64")]
+#[repr(C)]
+#[derive(Debug, Default)]
+pub struct ArchGuestStats {
+    pub interrupts: AtomicU64,
+    pub interrupt_windows: AtomicU64,
+    pub cpuid_instructions: AtomicU64,
+    pub hlt_instructions: AtomicU64,
+    pub control_register_accesses: AtomicU64,
+    pub io_instructions: AtomicU64,
+    pub rdmsr_instructions: AtomicU64,
+    pub wrmsr_instructions: AtomicU64,
+    pub ept_violations: AtomicU64,
+    pub xsetbv_instructions: AtomicU64,
+    pub pause_instructions: AtomicU64,
+    pub vmcall_instructions: AtomicU64,
+}
+
+#[cfg(target_arch = "x86_64")]
+impl ArchGuestStats {
+    /// Creates a zero-initialized [`ArchGuestStats`].
+    pub const fn new() -> Self {
+        Self {
+            interrupts: AtomicU64::new(0),
+            interrupt_windows: AtomicU64::new(0),
+            cpuid_instructions: AtomicU64::new(0),
+            hlt_instructions: AtomicU64::new(0),
+            control_register_accesses: AtomicU64::new(0),
+            io_instructions: AtomicU64::new(0),
+            rdmsr_instructions: AtomicU64::new(0),
+            wrmsr_instructions: AtomicU64::new(0),
+            ept_violations: AtomicU64::new(0),
+            xsetbv_instructions: AtomicU64::new(0),
+            pause_instructions: AtomicU64::new(0),
+            vmcall_instructions: AtomicU64::new(0),
+        }
+    }
+}
+
+/// Architecture-specific per-CPU guest statistics.
+#[cfg(target_arch = "riscv64")]
+#[derive(Debug, Default)]
+pub struct ArchGuestStats;
+
+#[cfg(target_arch = "riscv64")]
+impl ArchGuestStats {
+    /// Creates a zero-initialized [`ArchGuestStats`].
+    pub const fn new() -> Self {
+        Self
+    }
+}
+
+zr::static_assert!(
+    core::mem::size_of::<GuestStats>() == core::mem::size_of::<bindings::guest_stats>()
+);
+zr::static_assert!(
+    core::mem::align_of::<GuestStats>() == core::mem::align_of::<bindings::guest_stats>()
+);
+zr::static_assert!(
+    offset_of!(GuestStats, vm_entries) == offset_of!(bindings::guest_stats, vm_entries)
+);
+zr::static_assert!(offset_of!(GuestStats, vm_exits) == offset_of!(bindings::guest_stats, vm_exits));
+#[cfg(target_arch = "aarch64")]
+const _: () = {
+    zr::static_assert!(
+        offset_of!(GuestStats, arch.wfi_wfe_instructions)
+            == offset_of!(bindings::guest_stats, wfi_wfe_instructions)
+    );
+    zr::static_assert!(
+        offset_of!(GuestStats, arch.instruction_aborts)
+            == offset_of!(bindings::guest_stats, instruction_aborts)
+    );
+    zr::static_assert!(
+        offset_of!(GuestStats, arch.data_aborts) == offset_of!(bindings::guest_stats, data_aborts)
+    );
+    zr::static_assert!(
+        offset_of!(GuestStats, arch.system_instructions)
+            == offset_of!(bindings::guest_stats, system_instructions)
+    );
+    zr::static_assert!(
+        offset_of!(GuestStats, arch.smc_instructions)
+            == offset_of!(bindings::guest_stats, smc_instructions)
+    );
+    zr::static_assert!(
+        offset_of!(GuestStats, arch.interrupts) == offset_of!(bindings::guest_stats, interrupts)
+    );
+};
+#[cfg(target_arch = "x86_64")]
+const _: () = {
+    zr::static_assert!(
+        offset_of!(GuestStats, arch.interrupts) == offset_of!(bindings::guest_stats, interrupts)
+    );
+    zr::static_assert!(
+        offset_of!(GuestStats, arch.interrupt_windows)
+            == offset_of!(bindings::guest_stats, interrupt_windows)
+    );
+    zr::static_assert!(
+        offset_of!(GuestStats, arch.cpuid_instructions)
+            == offset_of!(bindings::guest_stats, cpuid_instructions)
+    );
+    zr::static_assert!(
+        offset_of!(GuestStats, arch.hlt_instructions)
+            == offset_of!(bindings::guest_stats, hlt_instructions)
+    );
+    zr::static_assert!(
+        offset_of!(GuestStats, arch.control_register_accesses)
+            == offset_of!(bindings::guest_stats, control_register_accesses)
+    );
+    zr::static_assert!(
+        offset_of!(GuestStats, arch.io_instructions)
+            == offset_of!(bindings::guest_stats, io_instructions)
+    );
+    zr::static_assert!(
+        offset_of!(GuestStats, arch.rdmsr_instructions)
+            == offset_of!(bindings::guest_stats, rdmsr_instructions)
+    );
+    zr::static_assert!(
+        offset_of!(GuestStats, arch.wrmsr_instructions)
+            == offset_of!(bindings::guest_stats, wrmsr_instructions)
+    );
+    zr::static_assert!(
+        offset_of!(GuestStats, arch.ept_violations)
+            == offset_of!(bindings::guest_stats, ept_violations)
+    );
+    zr::static_assert!(
+        offset_of!(GuestStats, arch.xsetbv_instructions)
+            == offset_of!(bindings::guest_stats, xsetbv_instructions)
+    );
+    zr::static_assert!(
+        offset_of!(GuestStats, arch.pause_instructions)
+            == offset_of!(bindings::guest_stats, pause_instructions)
+    );
+    zr::static_assert!(
+        offset_of!(GuestStats, arch.vmcall_instructions)
+            == offset_of!(bindings::guest_stats, vmcall_instructions)
+    );
+};
+
+zr::static_assert!(core::mem::size_of::<CpuStats>() == 136);
+zr::static_assert!(core::mem::align_of::<CpuStats>() == 8);
+
+/// Increment the reschedule counter for the current CPU.
+#[inline(always)]
+pub fn inc_reschedules() {
+    cpu_stats_inc!(reschedules);
+}
+
+/// Increment the context switch counter for the current CPU.
+#[inline(always)]
+pub fn inc_context_switches() {
+    cpu_stats_inc!(context_switches);
+}
+
+/// Increment the preempt counter for the current CPU.
+#[inline(always)]
+pub fn inc_preempts() {
+    cpu_stats_inc!(preempts);
+}
+
+/// Increment the yield counter for the current CPU.
+#[inline(always)]
+pub fn inc_yields() {
+    cpu_stats_inc!(yields);
+}
+
+/// Increment the interrupt counter for the current CPU.
+#[inline(always)]
+pub fn inc_interrupts() {
+    cpu_stats_inc!(interrupts);
+}
+
+/// Increment the timer interrupt counter for the current CPU.
+// TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can control
+// atomic coverage counter updates.
+#[coverage(off)]
+#[inline(always)]
+pub fn inc_timer_ints() {
+    cpu_stats_inc!(timer_ints);
+}
+
+/// Increment the timer callback counter for the current CPU.
+// TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can control
+// atomic coverage counter updates.
+#[coverage(off)]
+#[inline(always)]
+pub fn inc_timers() {
+    cpu_stats_inc!(timers);
+}
+
+/// Increment the syscall counter for the current CPU.
+#[inline(always)]
+pub fn inc_syscalls() {
+    cpu_stats_inc!(syscalls);
+}
+
+/// Increment the page fault counter for the current CPU.
+#[inline(always)]
+pub fn inc_page_faults() {
+    cpu_stats_inc!(page_faults);
+}
+
+/// Increment the reschedule IPI counter for the current CPU.
+#[inline(always)]
+pub fn inc_reschedule_ipis() {
+    cpu_stats_inc!(reschedule_ipis);
+}
+
+/// Increment the generic IPI counter for the current CPU.
+#[inline(always)]
+pub fn inc_generic_ipis() {
+    cpu_stats_inc!(generic_ipis);
+}
+
+/// Increments a per-CPU guest statistic counter (`GUEST_STATS_INC`).
+///
+/// Uses `Ordering::Relaxed` matching C++ `__ATOMIC_RELAXED`, as these diagnostic telemetry counters
+/// do not synchronize access to any other memory.
+#[macro_export]
+macro_rules! guest_stats_inc {
+    ($($field:ident).+) => {{
+        $crate::kernel::percpu::PerCpu::get_current()
+            .gstats
+            .$($field).+
+            .fetch_add(1, ::core::sync::atomic::Ordering::Relaxed);
+    }};
+}
+
+pub use guest_stats_inc;

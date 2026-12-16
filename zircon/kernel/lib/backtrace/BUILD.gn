@@ -1,0 +1,49 @@
+# Copyright 2020 The Fuchsia Authors
+#
+# Use of this source code is governed by a MIT-style
+# license that can be found in the LICENSE file or at
+# https://opensource.org/licenses/MIT
+
+import("//zircon/kernel/kernel_rust_mod.gni")
+
+group("backtrace") {
+  deps = [ ":backtrace-rs" ]
+}
+
+kernel_rust_mod("backtrace-rs") {
+  sources = [
+    "src/cpu_context_exchange.rs",
+    "src/mod.rs",
+    "src/tests.rs",
+  ]
+  deps = [
+    "//sdk/rust/zx-status",
+    "//zircon/kernel/lib/arch:arch-rs",
+
+    # Provides crate `libc`, for libc::stdio::{FILE, fprintf, stdout}.
+    "//zircon/kernel/lib/libc:rust",
+  ]
+  test_deps = [
+    "//sdk/rust/zx-types",
+    "//src/lib/kprint",
+    "//src/lib/zr",
+    "//third_party/rust_crates:pin-init",
+    "//zircon/kernel/lib/unittest:unittest-rs",
+  ]
+}
+
+group("tests") {
+  testonly = true
+}
+
+group("kernel-tests") {
+  testonly = true
+}
+
+group("phys-tests") {
+  testonly = true
+}
+
+group("boot_tests") {
+  testonly = true
+}

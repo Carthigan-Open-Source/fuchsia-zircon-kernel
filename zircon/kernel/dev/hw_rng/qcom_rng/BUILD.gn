@@ -1,0 +1,30 @@
+# Copyright 2025 The Fuchsia Authors
+#
+# Use of this source code is governed by a MIT-style
+# license that can be found in the LICENSE file or at
+# https://opensource.org/licenses/MIT
+
+import("//zircon/kernel/kernel_rust_mod.gni")
+
+kernel_rust_mod("qcom_rng-rs") {
+  output_name = "qcom_rng"
+  source_root = "qcom_rng.rs"
+  sources = [ "qcom_rng.rs" ]
+  deps = [
+    "//sdk/rust/zbi",
+    "//src/lib/bitrs",
+    "//src/lib/kprint",
+    "//src/lib/ksync",
+    "//src/lib/regio",
+    "//src/lib/zr",
+    "//zircon/system/ulib/explicit-memory:explicit-memory-rs",
+  ]
+  test_deps = [ "//zircon/kernel/lib/unittest:unittest-rs" ]
+}
+
+group("qcom_rng") {
+  deps = [
+    ":qcom_rng-rs",
+    "//zircon/kernel/dev/hw_rng",
+  ]
+}

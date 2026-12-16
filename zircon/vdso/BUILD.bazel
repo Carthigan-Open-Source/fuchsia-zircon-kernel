@@ -1,0 +1,91 @@
+# Copyright 2025 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("@fuchsia_build_info//:args.bzl", "exclude_testonly_syscalls")
+load("//build/bazel/rules/fidl:fidl_library.bzl", "fidl_library")
+
+package(default_applicable_licenses = ["//:license"])
+
+exports_files(
+    [
+        "overview.fidl",
+        "rights.fidl",
+        "zx_common.fidl",
+    ],
+    visibility = ["//zircon/vdso/zx:__subpackages__"],
+)
+
+# This is the zx library used by internal FIDL backends to generate syscall
+# definitions. For the library imported by `using zx;` in regular FIDL
+# libraries, see //zircon/vdso/zx/BUILD.bazel.
+# LINT.IfChange(zx)
+fidl_library(
+    name = "zx",
+    srcs = [
+        "bti.fidl",
+        "cache.fidl",
+        "channel.fidl",
+        "clock.fidl",
+        "counter.fidl",
+        "cprng.fidl",
+        "debug.fidl",
+        "debuglog.fidl",
+        "errors.fidl",
+        "event.fidl",
+        "eventpair.fidl",
+        "exception.fidl",
+        "fifo.fidl",
+        "futex.fidl",
+        "guest.fidl",
+        "handle.fidl",
+        "interrupt.fidl",
+        "iob.fidl",
+        "iommu.fidl",
+        "ioports.fidl",
+        "job.fidl",
+        "ktrace.fidl",
+        "membarrier.fidl",
+        "misc.fidl",
+        "msi.fidl",
+        "object.fidl",
+        "overview.fidl",
+        "pager.fidl",
+        "pmt.fidl",
+        "port.fidl",
+        "process.fidl",
+        "profile.fidl",
+        "resource.fidl",
+        "restricted.fidl",
+        "rights.fidl",
+        "sampler.fidl",
+        "smc.fidl",
+        "socket.fidl",
+        "stream.fidl",
+        "system.fidl",
+        "task.fidl",
+        "thread.fidl",
+        "timer.fidl",
+        "types.fidl",
+        "vcpu.fidl",
+        "vmar.fidl",
+        "vmo.fidl",
+        "zx_common.fidl",
+    ] + ([] if exclude_testonly_syscalls else ["syscall.test.fidl"]),
+    enable_cpp = False,
+    enable_python = False,
+    enable_rust = False,
+    enable_rust_next = False,
+    # TODO(https://fxbug.dev/454449781): Enable zither once Bazel zither_library()
+    # supports `//zircon/vdso:zx` backend overrides and non-Fuchsia backends.
+    enable_zither = False,
+    # TODO(https://fxbug.dev/42061412): Burn these down.
+    experimental_flags = ["zx_c_types"],
+    versioned = "fuchsia",
+    visibility = [
+        "//build/vx:__subpackages__",
+        "//sdk/vx:__subpackages__",
+        "//zircon/tools/zither:__pkg__",
+    ],
+)
+# LINT.ThenChange(BUILD.gn:zx)

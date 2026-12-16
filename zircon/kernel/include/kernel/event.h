@@ -1,0 +1,132 @@
+// Copyright 2016 The Fuchsia Authors
+// Copyright (c) 2008-2014 Travis Geiselbrecht
+//
+// Use of this source code is governed by a MIT-style
+// license that can be found in the LICENSE file or at
+// https://opensource.org/licenses/MIT
+
+#ifndef ZIRCON_KERNEL_INCLUDE_KERNEL_EVENT_H_
+#define ZIRCON_KERNEL_INCLUDE_KERNEL_EVENT_H_
+
+#include <limits.h>
+#include <stdint.h>
+#include <zircon/types.h>
+
+#include <fbl/canary.h>
+#include <kernel/deadline.h>
+#include <kernel/wait.h>
+#include <ktl/atomic.h>
+
+class Event;
+
+extern "C" {
+
+// Rust implementations of the Event methods (kernel/event.rs). The C++ methods of the same name
+// are thin forwarders to these and carry the lock annotations; none may be called with a
+// ChainLockTransaction active.
+zx_status_t rust_event_wait_worker(Event* event, const Deadline* deadline,
+                                   Interruptible interruptible);
+void rust_event_signal(Event* event, zx_status_t wait_result);
+zx_status_t rust_event_unsignal(Event* event);
+// ~Event: asserts the magic and resets the fields; the embedded WaitQueue is destroyed by C++.
+void rust_event_destroy_fields(Event* event);
+
+}  // extern "C"
+
+// Rules for Events and AutounsignalEvents:
+// - Events may be signaled from interrupt context *but* preemption must be
+//   disabled.
+// - Events may not be waited upon from interrupt context.
+// - Standard Events:
+//   - Wake up any waiting threads when signaled.
+//   - Continue to do so (no threads will wait) until unsignaled.
+//   - Stores a single result value when first signaled. This result is
+//     returned to waiters and cleared when unsignaled.
+// - AutounsignalEvents:
+//   - If one or more threads are waiting when signaled, one thread will
+//     be woken up and return.  The signaled state will not be set.
+//   - If no threads are waiting when signaled, the AutounsignalEvent will remain
+//     in the signaled state until a thread attempts to wait (at which
+//     time it will unsignal atomicly and return immediately) or
+//     AutounsignalEvent::Unsignal() is called.
+//   - Stores a single result value when signaled until a thread is woken.
+
+class Event {
+ public:
+  constexpr explicit Event(bool initial = false) : Event(initial, Flags::NONE) {}
+
+  ~Event() { rust_event_destroy_fields(this); }
+
+  Event(const Event&) = delete;
+  Event& operator=(const Event&) = delete;
+
+  // Event::Wait() and other Wait functions will return ZX_OK if already signaled, even if deadline
+  // has passed. They will return ZX_ERR_TIMED_OUT after the deadline passes if the event has not
+  // been signaled.
+
+  // Returns:
+  // ZX_OK - signaled
+  // ZX_ERR_TIMED_OUT - time out expired
+  // ZX_ERR_INTERNAL_INTR_KILLED - thread killed
+  // ZX_ERR_INTERNAL_INTR_RETRY - thread is suspended
+  // Or the |status| which the caller specified in Event::Signal(status)
+  zx_status_t Wait(const Deadline& deadline) { return WaitWorker(deadline, Interruptible::Yes); }
+
+  // No deadline, non interruptible version of Wait().
+  zx_status_t Wait() { return WaitWorker(Deadline::infinite(), Interruptible::No); }
+
+  // Wait until a zx_instant_mono_t deadline.
+  // Interruptible arg allows it to return early with ZX_ERR_INTERNAL_INTR_KILLED if thread
+  // is signaled for kill or with ZX_ERR_INTERNAL_INTR_RETRY if the thread is suspended.
+  zx_status_t WaitDeadline(zx_instant_mono_t deadline, Interruptible interruptible) {
+    return WaitWorker(Deadline::no_slack(deadline), interruptible);
+  }
+
+  // Signals an event.
+  //
+  // All waiting threads are allowed to proceed until such time as Unsignal() is called.
+  //
+  // |wait_result| is the value to return for Wait(), if the wait was successful.
+  void Signal(zx_status_t wait_result = ZX_OK) TA_EXCL(chainlock_transaction_token) {
+    rust_event_signal(this, wait_result);
+  }
+  zx_status_t Unsignal() { return rust_event_unsignal(this); }
+
+ protected:
+  enum Flags : uint32_t {
+    NONE = 0,
+    AUTOUNSIGNAL = 1,
+  };
+
+  // Only our AutounsignalEvent subclass can also access this, to keep the flags private.
+  constexpr Event(bool initial, Flags flags)
+      : magic_(kMagic), result_(initial ? ZX_OK : kNotSignaled), flags_(flags) {}
+
+ private:
+  friend struct EventLayout;
+
+  zx_status_t WaitWorker(const Deadline& deadline, Interruptible interruptible)
+      TA_EXCL(chainlock_transaction_token) {
+    return rust_event_wait_worker(this, &deadline, interruptible);
+  }
+
+  // The constructors initialize these members; everything else, including the destructor, is
+  // implemented in Rust (kernel/event.rs), which shares this layout (see event_layout.h).
+  static constexpr uint32_t kMagic = fbl::magic("evnt");
+  [[maybe_unused]] uint32_t magic_;
+
+  static constexpr zx_status_t kNotSignaled = INT_MAX;
+  [[maybe_unused]] ktl::atomic<zx_status_t> result_;
+
+  [[maybe_unused]] Flags flags_;
+  WaitQueue wait_;
+};
+
+// Only one waiting thread is allowed to proceed.
+class AutounsignalEvent : public Event {
+ public:
+  constexpr explicit AutounsignalEvent(bool initial = false)
+      : Event(initial, Flags::AUTOUNSIGNAL) {}
+};
+
+#endif  // ZIRCON_KERNEL_INCLUDE_KERNEL_EVENT_H_

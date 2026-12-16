@@ -1,0 +1,2262 @@
+// Copyright 2026 The Fuchsia Authors
+//
+// Use of this source code is governed by a MIT-style
+// license that can be found in the LICENSE file or at
+// https://opensource.org/licenses/MIT
+
+//! The environment the driver runs in under host tests: the services [`SmmuEnv`] reaches in
+//! place of the kernel's.
+//!
+//! [`SmmuEnv`]: super::env::SmmuEnv
+//!
+//! - **Physical memory.** Each page has two views: what the CPU sees (its data cache) and what
+//!   is in memory (the point of coherency, which is what SMMU hardware reads). A store by the
+//!   driver lands in the CPU view only; [`clean_dcache_range`] copies it to memory. A page's
+//!   physical address is the host address of its CPU view, so the physmap is the identity.
+//! - **Register frames.** Accesses to a registered frame go to its handler (a hardware model).
+//!   Accesses anywhere else are plain volatile memory accesses, which lets a unit test use an
+//!   array as a register frame.
+//! - **Interrupts**, **pinned VMOs**, and the **`kernel.arm64.smmu-mode` boot option**.
+//!
+//! # One environment per thread
+//!
+//! All state here is thread-local. The standard test harness runs each test on its own thread,
+//! so every test starts with an empty environment and tests can run in parallel. The driver
+//! never starts a thread on the host, and hardware models call its interrupt handlers
+//! synchronously, so "this thread's environment" is always the right one.
+//!
+//! Note that the driver's instance registries (`v2::smmu::INSTANCES` and `v3::smmu::INSTANCES`)
+//! are process-global rather than thread-local: parallel host tests that register SMMU instances
+//! must use distinct fake `mmio_phys` addresses (to avoid `Status::ALREADY_BOUND` collisions),
+//! and tests that invoke `console_cmd` (which iterates global `INSTANCES`) must not run
+//! concurrently with other tests registering instances in separate thread-local environments.
+//!
+//! Observers and handlers are called with no borrow of the environment outstanding: they call
+//! back into it (a hardware model reads memory from its write observer).
+
+use core::cell::UnsafeCell;
+use core::ffi::c_void;
+use core::ptr::NonNull;
+use std::alloc::{Layout, alloc, dealloc};
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::vec::Vec;
+
+use zx_status::Status;
+use zx_status::sys::ZX_OK;
+
+use super::constants::{PAGE_MASK, PAGE_SIZE_USIZE};
+
+#[cfg(not(miri))]
+unsafe extern "C" {
+    fn fflush(stream: *mut c_void) -> core::ffi::c_int;
+}
+
+/// Flushes Rust `stdout`/`stderr` and all open C `stdio` output streams (`kprint` writes via C
+/// `printf`, whose piped buffer would otherwise be lost if an `extern "C"` boundary aborts).
+pub fn flush_host_stdio() {
+    let _ = std::io::Write::flush(&mut std::io::stdout());
+    let _ = std::io::Write::flush(&mut std::io::stderr());
+    #[cfg(not(miri))]
+    // SAFETY: Passing null to ISO C `fflush` flushes all open output streams cleanly.
+    unsafe {
+        let _ = fflush(core::ptr::null_mut());
+    }
+}
+
+fn ensure_panic_flush_hook() {
+    if std::thread::panicking() {
+        return;
+    }
+    static INSTALL: std::sync::Once = std::sync::Once::new();
+    INSTALL.call_once(|| {
+        // `std::panic::update_hook` is still unstable (`panic_update_hook`, rust-lang/rust#92649)
+        // and disallowed under `-Zallow-features=`, so chain via `take_hook` + `set_hook`.
+        let prev = std::panic::take_hook();
+        std::panic::set_hook(std::boxed::Box::new(move |info| {
+            flush_host_stdio();
+            prev(info);
+            flush_host_stdio();
+        }));
+    });
+}
+
+/// What a freshly allocated page is filled with, in both views, so that a page the driver forgot
+/// to initialize does not look like a page of zeroes.
+pub const FRESH_PAGE_FILL: u8 = 0xa5;
+
+/// The `level` passed to the write observer when the writer did not say which translation table
+/// level it believes it is writing (a bulk zero-fill).
+pub const PTE_LEVEL_UNKNOWN: u32 = u32::MAX;
+
+/// Offset of a register frame's virtual address from its physical address.
+const MMIO_VADDR_OFFSET: u64 = 0x1000_0000;
+
+/// Number of independent interrupt tables. A test which drives two SMMU instances side by side
+/// gives each its own.
+const NUM_IRQ_SLOTS: usize = 2;
+
+/// Nanoseconds added to `now_ns` on each simulated [`monotonic_ns`] read.
+const HOST_CLOCK_READ_STEP_NS: i64 = 100;
+
+/// Nanoseconds added to `now_ns` on each simulated [`yield_thread`] call.
+const HOST_YIELD_STEP_NS: i64 = 1_000_000;
+
+/// Observer of a store into a tracked page: `(ctx, page_pa, index, old_val, new_val, level)`.
+pub type WriteObserver = unsafe extern "C" fn(*mut c_void, u64, u32, u64, u64, u32);
+/// Observer of a cache clean: `(ctx, page_pa, offset, size)`.
+pub type CacheCleanObserver = unsafe extern "C" fn(*mut c_void, u64, usize, usize);
+/// Observer of a page being allocated or freed: `(ctx, page_pa)`.
+pub type PageObserver = unsafe extern "C" fn(*mut c_void, u64);
+
+/// Register frame handler entry points: `(ctx, offset[, val])`.
+pub type MmioRead32 = unsafe extern "C" fn(*mut c_void, u64) -> u32;
+/// See [`MmioRead32`].
+pub type MmioWrite32 = unsafe extern "C" fn(*mut c_void, u64, u32);
+/// See [`MmioRead32`].
+pub type MmioRead64 = unsafe extern "C" fn(*mut c_void, u64) -> u64;
+/// See [`MmioRead32`].
+pub type MmioWrite64 = unsafe extern "C" fn(*mut c_void, u64, u64);
+
+/// A page descriptor. Its first two words are the intrusive list node `SmmuPage` links pages
+/// with (see `HostVmPage` in `env.rs`).
+#[repr(C)]
+struct PageRec {
+    queue_node: UnsafeCell<[*mut c_void; 2]>,
+    cpu: *mut u8,
+    poc: *mut u8,
+    // For a page allocated as part of a contiguous run, the physical address of the run's first
+    // page. The run's memory is one allocation, released when its last page is freed.
+    run_base: Option<u64>,
+}
+
+zr::static_assert!(core::mem::offset_of!(PageRec, queue_node) == 0);
+zr::static_assert!(core::mem::size_of::<UnsafeCell<[*mut c_void; 2]>>() == 16);
+zr::static_assert!(core::mem::align_of::<UnsafeCell<[*mut c_void; 2]>>() == 8);
+
+/// Reads `rec.cpu` via raw projection without forming `&PageRec`.
+///
+/// # Safety
+///
+/// `rec` must point to a live, initialized `PageRec`.
+#[inline]
+unsafe fn page_rec_cpu(rec: NonNull<PageRec>) -> *mut u8 {
+    // SAFETY: Caller guarantees `rec` points to a live, initialized `PageRec`; `cpu` is immutable
+    // for the lifetime of the descriptor.
+    unsafe { (&raw const (*rec.as_ptr()).cpu).read() }
+}
+
+/// Reads `rec.poc` via raw projection without forming `&PageRec`.
+///
+/// # Safety
+///
+/// `rec` must point to a live, initialized `PageRec`.
+#[inline]
+unsafe fn page_rec_poc(rec: NonNull<PageRec>) -> *mut u8 {
+    // SAFETY: Caller guarantees `rec` points to a live, initialized `PageRec`; `poc` is immutable
+    // for the lifetime of the descriptor.
+    unsafe { (&raw const (*rec.as_ptr()).poc).read() }
+}
+
+/// Reads `rec.run_base` via raw projection without forming `&PageRec`.
+///
+/// # Safety
+///
+/// `rec` must point to a live, initialized `PageRec`.
+#[inline]
+unsafe fn page_rec_run_base(rec: NonNull<PageRec>) -> Option<u64> {
+    // SAFETY: Caller guarantees `rec` points to a live, initialized `PageRec`; `run_base` is
+    // immutable for the lifetime of the descriptor.
+    unsafe { (&raw const (*rec.as_ptr()).run_base).read() }
+}
+
+/// Reads `rec.queue_node` via raw projection without forming `&PageRec` or `&UnsafeCell`.
+///
+/// # Safety
+///
+/// `rec` must point to a live, initialized `PageRec` with no concurrent mutable access to
+/// `queue_node`.
+#[inline]
+unsafe fn page_rec_queue_node(rec: NonNull<PageRec>) -> [*mut c_void; 2] {
+    // SAFETY: Caller guarantees `rec` points to a live, initialized `PageRec` and `queue_node`
+    // is not concurrently written.
+    unsafe { UnsafeCell::raw_get(&raw const (*rec.as_ptr()).queue_node).read() }
+}
+
+/// A run of physically contiguous pages, allocated as one block per view.
+struct Run {
+    cpu: *mut u8,
+    poc: *mut u8,
+    layout: Layout,
+    pages_left: usize,
+}
+
+#[derive(Clone, Copy)]
+struct Observers {
+    ctx: *mut c_void,
+    on_write: Option<WriteObserver>,
+    on_cache_clean: Option<CacheCleanObserver>,
+    on_page_free: Option<PageObserver>,
+    on_page_alloc: Option<PageObserver>,
+}
+
+impl Default for Observers {
+    fn default() -> Self {
+        Self {
+            ctx: core::ptr::null_mut(),
+            on_write: None,
+            on_cache_clean: None,
+            on_page_free: None,
+            on_page_alloc: None,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct MmioRegion {
+    paddr_base: u64,
+    vaddr_base: u64,
+    size: u64,
+    ctx: *mut c_void,
+    read32: Option<MmioRead32>,
+    write32: Option<MmioWrite32>,
+    read64: Option<MmioRead64>,
+    write64: Option<MmioWrite64>,
+}
+
+#[derive(Clone, Copy)]
+struct IrqState {
+    trigger_mode: u32,
+    polarity: u32,
+    configured: bool,
+    masked: bool,
+    cookie: *mut c_void,
+    handler: Option<unsafe extern "C" fn(*mut c_void)>,
+}
+
+impl Default for IrqState {
+    fn default() -> Self {
+        Self {
+            trigger_mode: 0,
+            polarity: 0,
+            configured: false,
+            masked: true,
+            cookie: core::ptr::null_mut(),
+            handler: None,
+        }
+    }
+}
+
+/// A quarantine warning the driver logged: which BTI, why, and the totals it reported.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct QuarantineWarning {
+    /// The BTI's ID.
+    pub bti_id: u64,
+    /// The BTI's NUL-padded debug name.
+    pub bti_name: [u8; super::constants::ZX_MAX_NAME_LEN],
+    /// Why pages were quarantined or reported leaked.
+    pub reason: super::constants::BtiPageLeakReason,
+    /// Total pages the BTI has quarantined.
+    pub pages: u64,
+    /// Total PMTs the BTI has quarantined.
+    pub pmts: usize,
+}
+
+/// What a pinned VMO is backed by.
+enum VmoPages {
+    Contiguous { base_pa: u64, num_pages: usize },
+    Discontiguous(Vec<u64>),
+}
+
+/// A pinned range of a test VMO.
+pub(crate) struct HostPinnedVmo {
+    pages: VmoPages,
+    offset: u64,
+    size: u64,
+}
+
+impl HostPinnedVmo {
+    /// Constructs a pin of `[pin_offset, pin_offset + pin_size)` of a VMO backed by `total_pages`
+    /// contiguous pages at `base_pa`.
+    pub(crate) fn new_contiguous(
+        base_pa: u64,
+        total_pages: usize,
+        pin_offset: u64,
+        pin_size: u64,
+    ) -> Self {
+        Self {
+            pages: VmoPages::Contiguous { base_pa, num_pages: total_pages },
+            offset: pin_offset,
+            size: pin_size,
+        }
+    }
+
+    /// Constructs a pin of `[pin_offset, pin_offset + pin_size)` of a VMO backed by `page_paddrs`.
+    pub(crate) fn new_discontiguous(page_paddrs: &[u64], pin_offset: u64, pin_size: u64) -> Self {
+        Self {
+            pages: VmoPages::Discontiguous(page_paddrs.to_vec()),
+            offset: pin_offset,
+            size: pin_size,
+        }
+    }
+
+    /// Returns the starting byte offset within the underlying VMO.
+    #[inline]
+    pub(crate) fn offset(&self) -> u64 {
+        self.offset
+    }
+
+    /// Returns the size in bytes of the pinned VMO range.
+    #[inline]
+    pub(crate) fn size(&self) -> u64 {
+        self.size
+    }
+
+    /// Looks up the contiguous physical address for `[offset, offset + size)` in this VMO.
+    pub(crate) fn lookup_contiguous(&self, offset: u64, size: u64) -> Result<u64, Status> {
+        let Ok(offset) = usize::try_from(offset) else {
+            return Err(Status::OUT_OF_RANGE);
+        };
+        let Ok(size) = usize::try_from(size) else {
+            return Err(Status::OUT_OF_RANGE);
+        };
+        if !offset.is_multiple_of(PAGE_SIZE_USIZE)
+            || size == 0
+            || !size.is_multiple_of(PAGE_SIZE_USIZE)
+        {
+            return Err(Status::INVALID_ARGS);
+        }
+        let Some(total_size) = (match &self.pages {
+            VmoPages::Contiguous { num_pages, .. } => num_pages.checked_mul(PAGE_SIZE_USIZE),
+            VmoPages::Discontiguous(pages) => pages.len().checked_mul(PAGE_SIZE_USIZE),
+        }) else {
+            return Err(Status::OUT_OF_RANGE);
+        };
+        if offset >= total_size || size > total_size - offset {
+            return Err(Status::OUT_OF_RANGE);
+        }
+        match &self.pages {
+            VmoPages::Contiguous { base_pa, .. } => {
+                base_pa.checked_add(offset as u64).ok_or(Status::OUT_OF_RANGE)
+            }
+            VmoPages::Discontiguous(pages) => {
+                let start = offset / PAGE_SIZE_USIZE;
+                let first = pages[start];
+                for i in 1..size / PAGE_SIZE_USIZE {
+                    let Some(expected) = first.checked_add((i * PAGE_SIZE_USIZE) as u64) else {
+                        return Err(Status::NOT_FOUND);
+                    };
+                    if pages[start + i] != expected {
+                        return Err(Status::NOT_FOUND);
+                    }
+                }
+                Ok(first)
+            }
+        }
+    }
+}
+
+impl Drop for HostEnv {
+    fn drop(&mut self) {
+        let layout = page_layout();
+        for (_, rec) in self.pages.drain() {
+            // SAFETY: Each entry in `self.pages` was allocated with `Box::into_non_null` in
+            // `pmm_alloc_page` or `pmm_alloc_contiguous` and has not been reclaimed yet.
+            let (cpu, poc, run_base) =
+                unsafe { (page_rec_cpu(rec), page_rec_poc(rec), page_rec_run_base(rec)) };
+            if run_base.is_none() {
+                // SAFETY: Any standalone page remaining in `pages` when the environment is
+                // dropped was allocated with `page_layout()` in `pmm_alloc_page` and never freed
+                // by `pmm_free_page`.
+                unsafe {
+                    dealloc(cpu, layout);
+                    dealloc(poc, layout);
+                }
+            }
+            // SAFETY: `rec` came from `Box::into_non_null` and is no longer referenced after
+            // `drop`.
+            unsafe { drop(std::boxed::Box::from_raw(rec.as_ptr())) };
+        }
+        for run in self.runs.values() {
+            // SAFETY: Any contiguous run remaining in `runs` when the environment is dropped was
+            // allocated with `run.layout` in `pmm_alloc_contiguous` and never freed.
+            unsafe {
+                dealloc(run.cpu, run.layout);
+                dealloc(run.poc, run.layout);
+            }
+        }
+    }
+}
+
+static NEXT_ENV_ID: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
+
+struct HostEnv {
+    // Unique identifier for this `HostEnv` instance.
+    env_id: u64,
+    // Keyed by physical address. Raw heap pointers keep descriptor addresses stable and avoid
+    // `Box` `Unique`/`noalias` retagging while callers mutate `PageRec::queue_node`.
+    pages: HashMap<u64, NonNull<PageRec>>,
+    // Keyed by the physical address of the run's first page.
+    runs: HashMap<u64, Run>,
+    alloc_limit: Option<u64>,
+    observers: Observers,
+    regions: Vec<MmioRegion>,
+    irq_slots: [HashMap<u32, IrqState>; NUM_IRQ_SLOTS],
+    active_irq_slot: usize,
+    boot_option_mode: Vec<u8>,
+    // Work handed to a thread by an interrupt handler, and not yet run: `(worker_id, func, arg)`.
+    deferred_work: Vec<(usize, unsafe extern "C" fn(*const c_void), *const c_void)>,
+    // How many of the next calls to `unmask_interrupt` fail.
+    unmask_failures: u32,
+    // `configure_interrupt` refuses any polarity but high, as Zircon's GICv3 driver does.
+    reject_low_polarity: bool,
+    // The monotonic clock, which only moves when it is read, backed off, or yielded.
+    now_ns: i64,
+    deny_regions: Vec<(u64, usize, u32)>,
+    quarantine_warnings: Vec<QuarantineWarning>,
+}
+
+impl HostEnv {
+    fn new() -> Self {
+        ensure_panic_flush_hook();
+        Self {
+            env_id: NEXT_ENV_ID.fetch_add(1, core::sync::atomic::Ordering::Relaxed),
+            pages: HashMap::new(),
+            runs: HashMap::new(),
+            alloc_limit: None,
+            observers: Observers::default(),
+            regions: Vec::new(),
+            irq_slots: [HashMap::new(), HashMap::new()],
+            active_irq_slot: 0,
+            boot_option_mode: b"enforced".to_vec(),
+            deferred_work: Vec::new(),
+            unmask_failures: 0,
+            reject_low_polarity: false,
+            now_ns: 0,
+            deny_regions: Vec::new(),
+            quarantine_warnings: Vec::new(),
+        }
+    }
+
+    fn region_for(&self, vaddr: u64, width: u64) -> Option<(MmioRegion, u64)> {
+        self.regions
+            .iter()
+            .find(|r| {
+                vaddr >= r.vaddr_base && width <= r.size && vaddr - r.vaddr_base <= r.size - width
+            })
+            .map(|r| (*r, vaddr - r.vaddr_base))
+    }
+}
+
+std::thread_local! {
+    static ENV: RefCell<HostEnv> = RefCell::new(HostEnv::new());
+    static IRQ_DEPTH: Cell<usize> = const { Cell::new(0) };
+    static DEFERRED_WORK_DEPTH: Cell<usize> = const { Cell::new(0) };
+}
+
+fn with_env<R>(f: impl FnOnce(&mut HostEnv) -> R) -> R {
+    ENV.with(|env| f(&mut env.borrow_mut()))
+}
+
+fn page_layout() -> Layout {
+    Layout::from_size_align(PAGE_SIZE_USIZE, PAGE_SIZE_USIZE).expect("page layout")
+}
+
+// ------------------------------------------------------------------
+// Physical memory
+// ------------------------------------------------------------------
+
+/// Allocates a page, writing its descriptor to `*out_page`.
+///
+/// # Safety
+///
+/// `out_page` must be null or properly aligned, non-aliasing, and valid for a write of
+/// `*mut c_void`.
+pub unsafe fn pmm_alloc_page(_alloc_flags: u32, out_page: *mut *mut c_void) -> i32 {
+    if out_page.is_null() {
+        return Status::INVALID_ARGS.into_raw();
+    }
+    let limited = with_env(|env| match env.alloc_limit.as_mut() {
+        Some(0) => true,
+        Some(left) => {
+            *left -= 1;
+            false
+        }
+        None => false,
+    });
+    if limited {
+        return Status::NO_MEMORY.into_raw();
+    }
+
+    // SAFETY: `page_layout()` has non-zero size `PAGE_SIZE_USIZE`.
+    let (cpu, poc) = unsafe { (alloc(page_layout()), alloc(page_layout())) };
+    assert!(!cpu.is_null() && !poc.is_null(), "host out of memory");
+    // SAFETY: Both buffers were just allocated with `PAGE_SIZE_USIZE` bytes.
+    unsafe {
+        core::ptr::write_bytes(cpu, FRESH_PAGE_FILL, PAGE_SIZE_USIZE);
+        core::ptr::write_bytes(poc, FRESH_PAGE_FILL, PAGE_SIZE_USIZE);
+    }
+    let pa = cpu.expose_provenance() as u64;
+    let rec_ptr = std::boxed::Box::into_non_null(std::boxed::Box::new(PageRec {
+        queue_node: UnsafeCell::new([core::ptr::null_mut(); 2]),
+        cpu,
+        poc,
+        run_base: None,
+    }));
+    let observers = with_env(|env| {
+        assert!(env.pages.insert(pa, rec_ptr).is_none(), "duplicate page paddr {pa:#x}");
+        env.observers
+    });
+    // SAFETY: Checked non-null above; the caller guarantees `out_page` is aligned and writable.
+    unsafe { *out_page = rec_ptr.as_ptr().cast() };
+    if let Some(on_alloc) = observers.on_page_alloc {
+        // SAFETY: Registered together with `ctx` by `register_pmm_observers`, which guarantees
+        // `on_alloc(ctx, pa)` is sound and does not unwind foreign exceptions.
+        unsafe { on_alloc(observers.ctx, pa) };
+    }
+    ZX_OK
+}
+
+/// Returns a page to the allocator. It must be zero in both views: anything else means the
+/// driver either left data behind or never cleaned its last stores to memory.
+///
+/// # Safety
+///
+/// `page` must be null or a live descriptor from [`pmm_alloc_page`] or [`paddr_to_vm_page`]
+/// (including pages of a [`pmm_alloc_contiguous`] run) owned by the calling thread's environment,
+/// not yet freed, with no concurrent access to the descriptor or its page views.
+pub unsafe fn pmm_free_page(page: *mut c_void) {
+    let Some(rec) = NonNull::new(page.cast::<PageRec>()) else {
+        return;
+    };
+    // SAFETY: The caller guarantees `page` is a live descriptor with no concurrent access.
+    let (pa, cpu, poc, run_base, queue_node) = unsafe {
+        let cpu = page_rec_cpu(rec);
+        let poc = page_rec_poc(rec);
+        let run_base = page_rec_run_base(rec);
+        let queue_node = page_rec_queue_node(rec);
+        (cpu.addr() as u64, cpu, poc, run_base, queue_node)
+    };
+    // The kernel's allocator puts the page on a list of its own, which asserts that it is on
+    // no other. A page freed while a driver list still links it leaves that list dangling.
+    assert!(
+        queue_node == [core::ptr::null_mut(); 2],
+        "Page at paddr {pa:#x} freed while still linked into a list ({queue_node:?})"
+    );
+    for i in 0..PAGE_SIZE_USIZE {
+        // SAFETY: Both buffers are `PAGE_SIZE_USIZE` bytes and live until deallocated below.
+        let (c, p) = unsafe { (*cpu.add(i), *poc.add(i)) };
+        assert!(
+            c == 0,
+            "Page at paddr {pa:#x} not zeroed in CPU cache view at offset {i:#x} (val={c:#x})"
+        );
+        assert!(
+            p == 0,
+            "Page at paddr {pa:#x} not cleaned/zeroed in PoC DRAM view at offset {i:#x} \
+             (val={p:#x}) before PMM free"
+        );
+    }
+    let observers = with_env(|env| env.observers);
+    if let Some(on_free) = observers.on_page_free {
+        // SAFETY: Registered together with `ctx` by `register_pmm_observers`, which guarantees
+        // `on_free(ctx, pa)` is sound, does not free `page`, and does not unwind foreign
+        // exceptions. The page remains in `env.pages` during the callback.
+        unsafe { on_free(observers.ctx, pa) };
+    }
+    let (removed, finished_run) = with_env(|env| {
+        assert!(
+            env.pages.get(&pa).is_some_and(|entry| *entry == rec),
+            "free of a page at paddr {pa:#x} which is not allocated"
+        );
+        let removed = env.pages.remove(&pa).expect("checked present above");
+        let finished_run = match run_base {
+            None => None,
+            Some(base) => {
+                // The run's memory goes when its last page does.
+                let run = env.runs.get_mut(&base).expect("page belongs to a live run");
+                run.pages_left -= 1;
+                if run.pages_left == 0 { env.runs.remove(&base) } else { None }
+            }
+        };
+        (removed, finished_run)
+    });
+    // SAFETY: `removed` came from `Box::into_non_null` and was just removed from `env.pages`.
+    unsafe { drop(std::boxed::Box::from_raw(removed.as_ptr())) };
+    match run_base {
+        None => {
+            // SAFETY: Both buffers came from `alloc(page_layout())` and are no longer referenced.
+            unsafe {
+                dealloc(cpu, page_layout());
+                dealloc(poc, page_layout());
+            }
+        }
+        Some(_) => {
+            if let Some(run) = finished_run {
+                // SAFETY: Both blocks came from `alloc(run.layout)`, and no page of the run is
+                // referenced any more.
+                unsafe {
+                    dealloc(run.cpu, run.layout);
+                    dealloc(run.poc, run.layout);
+                }
+            }
+        }
+    }
+}
+
+/// Allocates `count` physically contiguous pages aligned to `1 << align_log2` bytes, returning
+/// the physical address of the first. Each page is then an ordinary page: it has a descriptor,
+/// and is freed on its own with [`pmm_free_page`].
+pub fn pmm_alloc_contiguous(count: usize, align_log2: u8) -> Result<u64, Status> {
+    if count == 0 || align_log2 as u32 >= usize::BITS - 1 {
+        return Err(Status::INVALID_ARGS);
+    }
+    let size = count.checked_mul(PAGE_SIZE_USIZE).ok_or(Status::INVALID_ARGS)?;
+    let align = PAGE_SIZE_USIZE.max(1usize << align_log2);
+    let layout = Layout::from_size_align(size, align).map_err(|_| Status::INVALID_ARGS)?;
+    let limited = with_env(|env| match env.alloc_limit.as_mut() {
+        Some(left) if *left < count as u64 => true,
+        Some(left) => {
+            *left -= count as u64;
+            false
+        }
+        None => false,
+    });
+    if limited {
+        return Err(Status::NO_MEMORY);
+    }
+    // SAFETY: `count != 0` and `checked_mul` succeeded, so `layout.size() == size > 0`.
+    let (cpu, poc) = unsafe { (alloc(layout), alloc(layout)) };
+    assert!(!cpu.is_null() && !poc.is_null(), "host out of memory");
+    // SAFETY: Both blocks were just allocated with `size` bytes.
+    unsafe {
+        core::ptr::write_bytes(cpu, FRESH_PAGE_FILL, size);
+        core::ptr::write_bytes(poc, FRESH_PAGE_FILL, size);
+    }
+    let base = cpu.expose_provenance() as u64;
+    let mut observers = with_env(|env| {
+        assert!(env.runs.insert(base, Run { cpu, poc, layout, pages_left: count }).is_none());
+        for i in 0..count {
+            // SAFETY: `i * PAGE_SIZE_USIZE < size`, so both offsets are within their allocations.
+            let (page_cpu, page_poc) =
+                unsafe { (cpu.add(i * PAGE_SIZE_USIZE), poc.add(i * PAGE_SIZE_USIZE)) };
+            let pa = page_cpu.expose_provenance() as u64;
+            let rec_ptr = std::boxed::Box::into_non_null(std::boxed::Box::new(PageRec {
+                queue_node: UnsafeCell::new([core::ptr::null_mut(); 2]),
+                cpu: page_cpu,
+                poc: page_poc,
+                run_base: Some(base),
+            }));
+            assert!(env.pages.insert(pa, rec_ptr).is_none(), "duplicate page paddr {pa:#x}");
+        }
+        env.observers
+    });
+    for i in 0..count {
+        let Some(on_alloc) = observers.on_page_alloc else {
+            break;
+        };
+        // SAFETY: Registered together with `ctx` by `register_pmm_observers`, which guarantees
+        // `on_alloc(ctx, pa)` is sound and does not unwind foreign exceptions.
+        unsafe {
+            on_alloc(observers.ctx, base + (i * PAGE_SIZE_USIZE) as u64);
+        }
+        observers = with_env(|env| env.observers);
+    }
+    Ok(base)
+}
+
+/// Returns the descriptor of the allocated page at `pa`, or null.
+pub fn paddr_to_vm_page(pa: u64) -> *mut c_void {
+    with_env(|env| {
+        env.pages.get(&pa).map_or(core::ptr::null_mut(), |rec| rec.as_ptr().cast::<c_void>())
+    })
+}
+
+/// Returns the physical address of the page `page` describes.
+///
+/// # Safety
+///
+/// `page` must be a non-null, live descriptor from [`pmm_alloc_page`] or [`paddr_to_vm_page`]
+/// (including pages of a [`pmm_alloc_contiguous`] run) owned by the calling thread's environment.
+pub unsafe fn vm_page_paddr(page: *const c_void) -> u64 {
+    debug_assert!(!page.is_null());
+    // SAFETY: The caller guarantees `page` is a non-null live `PageRec` descriptor.
+    let rec = unsafe { NonNull::new_unchecked(page.cast::<PageRec>().cast_mut()) };
+    // SAFETY: `rec` points to a live, initialized `PageRec`.
+    unsafe { page_rec_cpu(rec) }.expose_provenance() as u64
+}
+
+/// Converts a physical address to the address the CPU accesses it at (the identity).
+#[inline]
+pub fn paddr_to_physmap(pa: u64) -> usize {
+    pa as usize
+}
+
+/// Converts an address the CPU accesses memory at back to a physical address (the identity).
+#[inline]
+pub fn physmap_to_paddr(vaddr: usize) -> u64 {
+    vaddr as u64
+}
+
+/// Returns the number of pages currently allocated.
+pub fn pmm_allocated_page_count() -> usize {
+    with_env(|env| env.pages.len())
+}
+
+/// Makes the allocator fail once `limit` more pages have been allocated.
+pub fn pmm_set_allocation_limit(limit: u64) {
+    with_env(|env| env.alloc_limit = Some(limit));
+}
+
+/// Removes the allocation limit.
+pub fn pmm_clear_allocation_limit() {
+    with_env(|env| env.alloc_limit = None);
+}
+
+/// Returns how many more pages may be allocated, if a limit is set.
+pub fn pmm_get_allocation_limit() -> Option<u64> {
+    with_env(|env| env.alloc_limit)
+}
+
+/// Resets the calling thread's environment to its initial state between test runs.
+///
+/// If a failing test leaked pages, their descriptors remain in `pages` so any dangling driver
+/// state cannot use-after-free them and the next `run()` still catches the non-empty PMM.
+pub fn reset() {
+    with_env(|env| {
+        let pages = core::mem::take(&mut env.pages);
+        let runs = core::mem::take(&mut env.runs);
+        *env = HostEnv::new();
+        if !pages.is_empty() {
+            env.pages = pages;
+            env.runs = runs;
+        }
+    });
+}
+
+fn read_view(pa: u64, poc: bool) -> Option<u64> {
+    let offset = (pa & PAGE_MASK) as usize;
+    if !offset.is_multiple_of(8) {
+        return None;
+    }
+    with_env(|env| {
+        let rec = *env.pages.get(&(pa & !PAGE_MASK))?;
+        // SAFETY: `rec` is a live `PageRec` in `env.pages`.
+        let base = unsafe { if poc { page_rec_poc(rec) } else { page_rec_cpu(rec) } };
+        // SAFETY: `offset` is 8-aligned and below `PAGE_SIZE_USIZE`, so the read is within the
+        // buffer.
+        Some(unsafe { base.add(offset).cast::<u64>().read_volatile() })
+    })
+}
+
+/// Reads a 64-bit word as it is in memory (what SMMU hardware would read), or `None` if `pa` is
+/// not in an allocated page.
+pub fn pmm_read_poc_dram64(pa: u64) -> Option<u64> {
+    read_view(pa, true)
+}
+
+/// Reads a 64-bit word as the CPU sees it, or `None` if `pa` is not in an allocated page.
+pub fn pmm_read_cpu_cache64(pa: u64) -> Option<u64> {
+    read_view(pa, false)
+}
+
+/// Replaces `[start, start + len)` of the CPU view with what is in memory, as a data cache
+/// invalidate does. A store by the CPU which was never cleaned is lost.
+pub fn invalidate_dcache_range(start: usize, len: usize) {
+    if len == 0 {
+        return;
+    }
+    let page_pa = (start as u64) & !PAGE_MASK;
+    let offset = start & (PAGE_SIZE_USIZE - 1);
+    assert!(
+        len <= PAGE_SIZE_USIZE - offset,
+        "invalidate_dcache_range({start:#x}, {len:#x}) crosses page boundary"
+    );
+    with_env(|env| {
+        let rec = *env.pages.get(&page_pa).unwrap_or_else(|| {
+            panic!("invalidate_dcache_range on unallocated page paddr {page_pa:#x}")
+        });
+        // SAFETY: `rec` is a live `PageRec` in `env.pages`, and `[offset, offset + len)` is
+        // within both disjoint `PAGE_SIZE_USIZE`-byte buffers.
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                page_rec_poc(rec).add(offset),
+                page_rec_cpu(rec).add(offset),
+                len,
+            );
+        }
+    });
+}
+
+/// Copies `[start, start + len)` of the CPU view to memory, as a data cache clean does.
+pub fn clean_dcache_range(start: usize, len: usize) {
+    if len == 0 {
+        return;
+    }
+    let page_pa = (start as u64) & !PAGE_MASK;
+    let offset = start & (PAGE_SIZE_USIZE - 1);
+    assert!(
+        len <= PAGE_SIZE_USIZE - offset,
+        "clean_dcache_range({start:#x}, {len:#x}) crosses page boundary"
+    );
+    let observers = with_env(|env| {
+        let rec = *env
+            .pages
+            .get(&page_pa)
+            .unwrap_or_else(|| panic!("clean_dcache_range on unallocated page paddr {page_pa:#x}"));
+        // SAFETY: `rec` is a live `PageRec` in `env.pages`, and `[offset, offset + len)` is
+        // within both disjoint `PAGE_SIZE_USIZE`-byte buffers.
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                page_rec_cpu(rec).add(offset),
+                page_rec_poc(rec).add(offset),
+                len,
+            );
+        }
+        env.observers
+    });
+    if let Some(on_clean) = observers.on_cache_clean {
+        // SAFETY: Registered together with `ctx` by `register_pmm_observers`, which guarantees
+        // `on_clean(ctx, ...)` is sound and does not unwind foreign exceptions.
+        unsafe {
+            on_clean(observers.ctx, page_pa, offset, len);
+        }
+    }
+}
+
+/// Returns the unique identifier of the calling thread's active [`HostEnv`].
+pub(crate) fn current_env_id() -> u64 {
+    with_env(|env| env.env_id)
+}
+
+/// Reports that `new_val` is about to be stored into the 64-bit slot at `slot_vaddr`, which
+/// currently holds `old_val`.
+pub fn on_pte_write(slot_vaddr: usize, old_val: u64, new_val: u64, level: u32) {
+    let slot_pa = slot_vaddr as u64;
+    assert!(slot_pa.is_multiple_of(8), "on_pte_write slot {slot_pa:#x} is not 8-byte aligned");
+    let table_pa = slot_pa & !PAGE_MASK;
+    let index = ((slot_pa & PAGE_MASK) / 8) as u32;
+    let observers = with_env(|env| {
+        assert!(
+            env.pages.contains_key(&table_pa),
+            "PTE write on unallocated page table paddr {table_pa:#x}"
+        );
+        env.observers
+    });
+    let Some(on_write) = observers.on_write else {
+        return;
+    };
+    // SAFETY: Registered together with `ctx` by `register_pmm_observers`, which guarantees
+    // `on_write(ctx, ...)` is sound and does not unwind foreign exceptions.
+    unsafe {
+        on_write(observers.ctx, table_pa, index, old_val, new_val, level);
+    }
+}
+
+/// Reports that `len` bytes of 64-bit slots at `table_vaddr` are about to be zero-filled.
+/// Observers see it as a clear of every non-zero slot, at [`PTE_LEVEL_UNKNOWN`].
+///
+/// # Safety
+///
+/// `[table_vaddr, table_vaddr + len)` must be an 8-byte-aligned run of initialized 64-bit slots
+/// within one live allocated page owned by the calling thread's environment, with no concurrent
+/// conflicting writes.
+pub unsafe fn on_table_zero(table_vaddr: usize, len: usize) {
+    let table_pa = (table_vaddr as u64) & !PAGE_MASK;
+    let offset = table_vaddr & (PAGE_SIZE_USIZE - 1);
+    assert!(
+        offset.is_multiple_of(8) && len.is_multiple_of(8) && len <= PAGE_SIZE_USIZE - offset,
+        "on_table_zero({table_vaddr:#x}, {len:#x}) is not a run of descriptors within one page"
+    );
+    let (cpu, mut observers) = with_env(|env| {
+        let rec = *env
+            .pages
+            .get(&table_pa)
+            .unwrap_or_else(|| panic!("Zero-fill of unallocated page table paddr {table_pa:#x}"));
+        // SAFETY: `rec` is a live `PageRec` in `env.pages`.
+        (unsafe { page_rec_cpu(rec) }, env.observers)
+    });
+    if observers.on_write.is_none() {
+        return;
+    }
+    // SAFETY: `offset < PAGE_SIZE_USIZE`, 8-byte aligned, and within the `PAGE_SIZE_USIZE`-byte
+    // CPU view allocation.
+    let slots = unsafe { cpu.add(offset) }.cast::<u64>();
+    for i in 0..len / 8 {
+        let Some(on_write) = observers.on_write else {
+            break;
+        };
+        // SAFETY: `offset + i * 8 + 8 <= PAGE_SIZE_USIZE`, and `on_write` is prohibited from
+        // freeing the reported page.
+        let old_val = unsafe { slots.add(i).read_volatile() };
+        if old_val != 0 {
+            // SAFETY: Registered together with `ctx` by `register_pmm_observers`, which guarantees
+            // `on_write(ctx, ...)` is sound, does not free the reported page, and does not unwind
+            // foreign exceptions.
+            unsafe {
+                on_write(
+                    observers.ctx,
+                    table_pa,
+                    (offset / 8 + i) as u32,
+                    old_val,
+                    0,
+                    PTE_LEVEL_UNKNOWN,
+                );
+            }
+            observers = with_env(|env| env.observers);
+        }
+    }
+}
+
+/// Installs the observers of physical memory, replacing any already installed.
+///
+/// # Safety
+///
+/// - Each provided callback must be sound to invoke with `ctx` until
+///   [`unregister_pmm_observers`], a subsequent [`register_pmm_observers`], or [`reset`] clears
+///   or replaces it.
+/// - Callbacks must not unwind foreign (e.g., C++) exceptions across the `extern "C"` boundary.
+/// - `on_page_free` and `on_write` must not free the reported page.
+pub unsafe fn register_pmm_observers(
+    ctx: *mut c_void,
+    on_write: Option<WriteObserver>,
+    on_cache_clean: Option<CacheCleanObserver>,
+    on_page_free: Option<PageObserver>,
+    on_page_alloc: Option<PageObserver>,
+) {
+    with_env(|env| {
+        env.observers = Observers { ctx, on_write, on_cache_clean, on_page_free, on_page_alloc };
+    });
+}
+
+/// Removes the observers of physical memory.
+pub fn unregister_pmm_observers() {
+    with_env(|env| env.observers = Observers::default());
+}
+
+// ------------------------------------------------------------------
+// Register frames
+// ------------------------------------------------------------------
+
+/// Routes accesses to the register frame of `mmio_size` bytes at physical address
+/// `mmio_phys_base` to the given handler, replacing any handler already there.
+///
+/// # Safety
+///
+/// - Each provided callback must be sound to invoke with `ctx` until
+///   [`unregister_mmio_handler`], a subsequent [`register_mmio_handler`] for `mmio_phys_base`,
+///   or [`reset`] clears or replaces it.
+/// - Callbacks must not unwind foreign (e.g., C++) exceptions across the `extern "C"` boundary.
+pub unsafe fn register_mmio_handler(
+    mmio_phys_base: u64,
+    mmio_size: u64,
+    ctx: *mut c_void,
+    read32: Option<MmioRead32>,
+    write32: Option<MmioWrite32>,
+    read64: Option<MmioRead64>,
+    write64: Option<MmioWrite64>,
+) {
+    let vaddr_base =
+        mmio_phys_base.checked_add(MMIO_VADDR_OFFSET).expect("MMIO virtual address base overflow");
+    assert!(mmio_phys_base.checked_add(mmio_size).is_some(), "MMIO physical range overflow");
+    assert!(vaddr_base.checked_add(mmio_size).is_some(), "MMIO virtual range overflow");
+    with_env(|env| {
+        env.regions.retain(|r| r.paddr_base != mmio_phys_base);
+        env.regions.push(MmioRegion {
+            paddr_base: mmio_phys_base,
+            vaddr_base,
+            size: mmio_size,
+            ctx,
+            read32,
+            write32,
+            read64,
+            write64,
+        });
+    });
+}
+
+/// Stops routing accesses to the register frame at `mmio_phys_base`.
+pub fn unregister_mmio_handler(mmio_phys_base: u64) {
+    with_env(|env| env.regions.retain(|r| r.paddr_base != mmio_phys_base));
+}
+
+/// Returns the virtual address of peripheral physical address `paddr`, or `0` if no register
+/// frame covers it.
+pub fn periph_paddr_to_vaddr(paddr: u64) -> usize {
+    with_env(|env| {
+        env.regions
+            .iter()
+            .find(|r| paddr >= r.paddr_base && paddr - r.paddr_base < r.size)
+            .map_or(0, |r| (r.vaddr_base + (paddr - r.paddr_base)) as usize)
+    })
+}
+
+/// Returns the physical address of peripheral virtual address `vaddr`, or `0` if no register
+/// frame covers it.
+pub fn periph_vaddr_to_paddr(vaddr: usize) -> u64 {
+    let vaddr = vaddr as u64;
+    with_env(|env| {
+        env.regions
+            .iter()
+            .find(|r| vaddr >= r.vaddr_base && vaddr - r.vaddr_base < r.size)
+            .map_or(0, |r| r.paddr_base + (vaddr - r.vaddr_base))
+    })
+}
+
+/// Reads the 32-bit register at `base + offset`.
+///
+/// # Safety
+///
+/// If no registered frame covers `base + offset`, that address must be 4-byte aligned,
+/// initialized, non-aliasing, and valid for a volatile `u32` read with exposed provenance.
+pub unsafe fn mmio_read32(base: usize, offset: u32) -> u32 {
+    let vaddr = (base as u64).checked_add(offset as u64).expect("MMIO address overflow");
+    match with_env(|env| env.region_for(vaddr, 4)) {
+        // SAFETY: Registered together with `ctx` by `register_mmio_handler`, which guarantees
+        // `f(ctx, off)` is sound and does not unwind foreign exceptions.
+        Some((r, off)) => r.read32.map_or(0, |f| unsafe { f(r.ctx, off) }),
+        // SAFETY: No registered frame covers `vaddr`; the caller guarantees `vaddr` is a
+        // 4-byte-aligned, initialized address valid for a volatile `u32` read with exposed
+        // provenance.
+        None => unsafe {
+            core::ptr::with_exposed_provenance::<u32>(vaddr as usize).read_volatile()
+        },
+    }
+}
+
+/// Writes the 32-bit register at `base + offset`.
+///
+/// # Safety
+///
+/// If no registered frame covers `base + offset`, that address must be 4-byte aligned,
+/// non-aliasing, and valid for a volatile `u32` write with exposed provenance.
+pub unsafe fn mmio_write32(base: usize, offset: u32, val: u32) {
+    let vaddr = (base as u64).checked_add(offset as u64).expect("MMIO address overflow");
+    match with_env(|env| env.region_for(vaddr, 4)) {
+        Some((r, off)) => {
+            if let Some(f) = r.write32 {
+                // SAFETY: Registered together with `ctx` by `register_mmio_handler`, which
+                // guarantees `f(ctx, off, val)` is sound and does not unwind foreign exceptions.
+                unsafe { f(r.ctx, off, val) };
+            }
+        }
+        // SAFETY: No registered frame covers `vaddr`; the caller guarantees `vaddr` is a
+        // 4-byte-aligned address valid for a volatile `u32` write with exposed provenance.
+        None => unsafe {
+            core::ptr::with_exposed_provenance_mut::<u32>(vaddr as usize).write_volatile(val);
+        },
+    }
+}
+
+/// Reads the 64-bit register at `base + offset`.
+///
+/// # Safety
+///
+/// If no registered frame covers `base + offset`, that address must be 8-byte aligned,
+/// initialized, non-aliasing, and valid for a volatile `u64` read with exposed provenance.
+pub unsafe fn mmio_read64(base: usize, offset: u32) -> u64 {
+    let vaddr = (base as u64).checked_add(offset as u64).expect("MMIO address overflow");
+    match with_env(|env| env.region_for(vaddr, 8)) {
+        // SAFETY: Registered together with `ctx` by `register_mmio_handler`, which guarantees
+        // `f(ctx, off)` is sound and does not unwind foreign exceptions.
+        Some((r, off)) => r.read64.map_or(0, |f| unsafe { f(r.ctx, off) }),
+        // SAFETY: No registered frame covers `vaddr`; the caller guarantees `vaddr` is an
+        // 8-byte-aligned, initialized address valid for a volatile `u64` read with exposed
+        // provenance.
+        None => unsafe {
+            core::ptr::with_exposed_provenance::<u64>(vaddr as usize).read_volatile()
+        },
+    }
+}
+
+/// Writes the 64-bit register at `base + offset`.
+///
+/// # Safety
+///
+/// If no registered frame covers `base + offset`, that address must be 8-byte aligned,
+/// non-aliasing, and valid for a volatile `u64` write with exposed provenance.
+pub unsafe fn mmio_write64(base: usize, offset: u32, val: u64) {
+    let vaddr = (base as u64).checked_add(offset as u64).expect("MMIO address overflow");
+    match with_env(|env| env.region_for(vaddr, 8)) {
+        Some((r, off)) => {
+            if let Some(f) = r.write64 {
+                // SAFETY: Registered together with `ctx` by `register_mmio_handler`, which
+                // guarantees `f(ctx, off, val)` is sound and does not unwind foreign exceptions.
+                unsafe { f(r.ctx, off, val) };
+            }
+        }
+        // SAFETY: No registered frame covers `vaddr`; the caller guarantees `vaddr` is an
+        // 8-byte-aligned address valid for a volatile `u64` write with exposed provenance.
+        None => unsafe {
+            core::ptr::with_exposed_provenance_mut::<u64>(vaddr as usize).write_volatile(val);
+        },
+    }
+}
+
+// ------------------------------------------------------------------
+// Interrupts
+// ------------------------------------------------------------------
+
+fn with_irq<R>(vector: u32, f: impl FnOnce(&mut IrqState) -> R) -> R {
+    with_env(|env| {
+        let slot = env.active_irq_slot;
+        f(env.irq_slots[slot].entry(vector).or_default())
+    })
+}
+
+/// Records the trigger mode and polarity of `vector`, unless
+/// [`interrupt_mock_reject_low_polarity`] says to refuse them.
+pub fn configure_interrupt(vector: u32, trigger_mode: u32, polarity: u32) -> i32 {
+    if polarity != super::constants::InterruptPolarity::High as u32
+        && with_env(|env| env.reject_low_polarity)
+    {
+        return Status::NOT_SUPPORTED.into_raw();
+    }
+    with_irq(vector, |irq| {
+        irq.trigger_mode = trigger_mode;
+        irq.polarity = polarity;
+        irq.configured = true;
+    });
+    ZX_OK
+}
+
+/// Masks `vector`.
+pub fn mask_interrupt(vector: u32) -> i32 {
+    with_irq(vector, |irq| irq.masked = true);
+    ZX_OK
+}
+
+/// Unmasks `vector`, unless [`interrupt_mock_fail_unmasks`] says that this call fails.
+pub fn unmask_interrupt(vector: u32) -> i32 {
+    let fail = with_env(|env| {
+        let fail = env.unmask_failures != 0;
+        env.unmask_failures = env.unmask_failures.saturating_sub(1);
+        fail
+    });
+    if fail {
+        return Status::NOT_SUPPORTED.into_raw();
+    }
+    with_irq(vector, |irq| irq.masked = false);
+    ZX_OK
+}
+
+/// Makes [`configure_interrupt`] refuse a polarity other than high with
+/// `Status::NOT_SUPPORTED`, as Zircon's GICv3 driver does, or stops it doing so.
+pub fn interrupt_mock_reject_low_polarity(reject: bool) {
+    with_env(|env| env.reject_low_polarity = reject);
+}
+
+/// Makes the next `count` calls to [`unmask_interrupt`] fail with `Status::NOT_SUPPORTED`,
+/// leaving their vector masked.
+pub fn interrupt_mock_fail_unmasks(count: u32) {
+    with_env(|env| env.unmask_failures = count);
+}
+
+/// Installs `handler(cookie)` for `vector` in the active IRQ slot, or removes the handler if
+/// `handler` is `None`.
+///
+/// # Safety
+///
+/// - If `handler` is `Some(f)`, `f(cookie)` must be sound to invoke whenever `vector` is
+///   triggered in the currently active IRQ slot until [`unregister_int_handler`], a replacement
+///   [`register_int_handler`], [`interrupt_mock_reset`], or [`reset`] clears it.
+/// - `f` must not unwind foreign (e.g., C++) exceptions across the `extern "C"` boundary.
+pub unsafe fn register_int_handler(
+    vector: u32,
+    cookie: *mut c_void,
+    handler: Option<unsafe extern "C" fn(*mut c_void)>,
+) -> i32 {
+    with_irq(vector, |irq| {
+        irq.cookie = if handler.is_some() { cookie } else { core::ptr::null_mut() };
+        irq.handler = handler;
+    });
+    ZX_OK
+}
+
+/// Removes the handler of `vector`.
+pub fn unregister_int_handler(vector: u32) -> i32 {
+    // SAFETY: `None` clears the handler without registering a callback.
+    unsafe { register_int_handler(vector, core::ptr::null_mut(), None) }
+}
+
+/// Selects which interrupt table the functions above act on.
+pub fn interrupt_mock_select_slot(slot: u32) {
+    assert!((slot as usize) < NUM_IRQ_SLOTS, "IRQ slot {slot} out of range");
+    with_env(|env| {
+        env.active_irq_slot = slot as usize;
+    });
+}
+
+/// Empties the selected interrupt table.
+pub fn interrupt_mock_reset() {
+    with_env(|env| {
+        let slot = env.active_irq_slot;
+        env.irq_slots[slot].clear();
+    });
+}
+
+/// Returns `(trigger_mode, polarity)` if `vector` has been configured in the active IRQ slot,
+/// or `None` otherwise.
+pub fn interrupt_mock_config(vector: u32) -> Option<(u32, u32)> {
+    with_env(|env| {
+        env.irq_slots[env.active_irq_slot]
+            .get(&vector)
+            .filter(|irq| irq.configured)
+            .map(|irq| (irq.trigger_mode, irq.polarity))
+    })
+}
+
+/// Returns whether `vector` is masked. A vector nothing has touched is.
+pub fn interrupt_mock_is_masked(vector: u32) -> bool {
+    with_env(|env| env.irq_slots[env.active_irq_slot].get(&vector).is_none_or(|irq| irq.masked))
+}
+
+/// Returns whether a handler is currently registered on `vector` (regardless of mask state).
+pub fn interrupt_mock_has_handler(vector: u32) -> bool {
+    with_env(|env| {
+        env.irq_slots[env.active_irq_slot].get(&vector).is_some_and(|irq| irq.handler.is_some())
+    })
+}
+
+/// Calls the interrupt handler of `vector` regardless of whether `vector` is masked, without
+/// draining deferred work, returning whether a handler was registered.
+pub(crate) fn interrupt_mock_force_trigger_handler(vector: u32) -> bool {
+    let handler = with_env(|env| {
+        env.irq_slots[env.active_irq_slot]
+            .get(&vector)
+            .and_then(|irq| irq.handler.map(|h| (h, irq.cookie)))
+    });
+    match handler {
+        Some((handler, cookie)) => {
+            IRQ_DEPTH.set(IRQ_DEPTH.get() + 1);
+            let _depth = zr::defer(|| IRQ_DEPTH.set(IRQ_DEPTH.get().saturating_sub(1)));
+            // SAFETY: Registered together with `cookie` by `register_int_handler`, which
+            // guarantees `handler(cookie)` is sound and does not unwind foreign exceptions.
+            unsafe { handler(cookie) };
+            true
+        }
+        None => false,
+    }
+}
+
+/// Calls only the interrupt handler of `vector` when `vector` is unmasked, without draining
+/// deferred work, returning whether a handler ran.
+pub(crate) fn interrupt_mock_trigger_handler(vector: u32) -> bool {
+    let handler = with_env(|env| {
+        env.irq_slots[env.active_irq_slot]
+            .get(&vector)
+            .filter(|irq| !irq.masked)
+            .and_then(|irq| irq.handler.map(|h| (h, irq.cookie)))
+    });
+    match handler {
+        Some((handler, cookie)) => {
+            IRQ_DEPTH.set(IRQ_DEPTH.get() + 1);
+            let _depth = zr::defer(|| IRQ_DEPTH.set(IRQ_DEPTH.get().saturating_sub(1)));
+            // SAFETY: Registered together with `cookie` by `register_int_handler`, which
+            // guarantees `handler(cookie)` is sound and does not unwind foreign exceptions.
+            unsafe { handler(cookie) };
+            true
+        }
+        None => false,
+    }
+}
+
+/// Calls the handler of `vector` and runs any deferred work it scheduled, returning whether there
+/// was a handler.
+pub fn interrupt_mock_trigger(vector: u32) -> bool {
+    if interrupt_mock_trigger_handler(vector) {
+        // What the handler handed to a thread runs once the outermost IRQ handler (and any
+        // currently running deferred worker turn) has returned.
+        if IRQ_DEPTH.get() == 0 && DEFERRED_WORK_DEPTH.get() == 0 {
+            run_deferred_work();
+        }
+        true
+    } else {
+        false
+    }
+}
+
+// ------------------------------------------------------------------
+// Pinned VMOs
+// ------------------------------------------------------------------
+//
+// `SmmuPinnedVmo` owns `Option<Box<HostPinnedVmo>>` directly on the host. The raw 3-word FFI
+// helpers below remain for standalone `host_env` self-tests.
+
+fn vmo_slot(storage: *mut c_void) -> *mut *mut HostPinnedVmo {
+    storage.cast()
+}
+
+/// # Safety
+///
+/// `storage` must be non-null, pointer-aligned, and point to 3 pointer-sized words of
+/// provenance-preserving storage initialized by [`vmo_create`] (or zeroed/reset) that remains
+/// valid and unmutated for `'a`.
+unsafe fn vmo_ref<'a>(storage: *const c_void) -> Option<&'a HostPinnedVmo> {
+    // SAFETY: The caller guarantees `storage` is pointer-aligned, initialized with either null
+    // or a live `Box::into_raw` `HostPinnedVmo` pointer, and valid for `'a`.
+    unsafe { (*storage.cast::<*const HostPinnedVmo>()).as_ref() }
+}
+
+/// # Safety
+///
+/// `out_pinned_vmo` must be a non-null, pointer-aligned, non-aliasing pointer writable for 3
+/// pointer-sized words of provenance-preserving storage (e.g., `[*mut c_void; 3]` or
+/// 8-byte-aligned `[MaybeUninit<u8>; 24]`, not `[usize; 3]` or `[u8; 24]`).
+unsafe fn vmo_create(pages: VmoPages, pin_offset: u64, pin_size: u64, out_pinned_vmo: *mut c_void) {
+    debug_assert!(!out_pinned_vmo.is_null());
+    let vmo = std::boxed::Box::new(HostPinnedVmo { pages, offset: pin_offset, size: pin_size });
+    // SAFETY: The caller guarantees `out_pinned_vmo` is 3 pointer-aligned, writable words of
+    // provenance-preserving storage.
+    unsafe {
+        core::ptr::write_bytes(out_pinned_vmo.cast::<*mut c_void>(), 0, 3);
+        *vmo_slot(out_pinned_vmo) = std::boxed::Box::into_raw(vmo);
+    }
+}
+
+/// Constructs, in the storage at `out_pinned_vmo`, a pin of `[pin_offset, pin_offset +
+/// pin_size)` of a VMO backed by `total_pages` contiguous pages at `base_pa`.
+///
+/// # Safety
+///
+/// `out_pinned_vmo` must be a non-null, pointer-aligned, non-aliasing pointer to 3 pointer-sized
+/// words of uninitialized provenance-preserving storage (e.g., `[*mut c_void; 3]` or
+/// 8-byte-aligned `[MaybeUninit<u8>; 24]`, not `[usize; 3]` or `[u8; 24]`).
+pub unsafe fn create_contiguous_pinned_vmo(
+    base_pa: u64,
+    total_pages: usize,
+    pin_offset: u64,
+    pin_size: u64,
+    out_pinned_vmo: *mut c_void,
+) {
+    // SAFETY: The caller guarantees `out_pinned_vmo` is 3 pointer-aligned, writable words of
+    // provenance-preserving storage.
+    unsafe {
+        vmo_create(
+            VmoPages::Contiguous { base_pa, num_pages: total_pages },
+            pin_offset,
+            pin_size,
+            out_pinned_vmo,
+        );
+    }
+}
+
+/// Constructs, in the storage at `out_pinned_vmo`, a pin of `[pin_offset, pin_offset +
+/// pin_size)` of a VMO backed by the `num_pages` pages listed at `page_paddrs`.
+///
+/// # Safety
+///
+/// - `out_pinned_vmo` must be a non-null, pointer-aligned, non-aliasing pointer to 3
+///   pointer-sized words of uninitialized provenance-preserving storage (e.g., `[*mut c_void; 3]`
+///   or 8-byte-aligned `[MaybeUninit<u8>; 24]`, not `[usize; 3]` or `[u8; 24]`).
+/// - If `page_paddrs` is non-null and `num_pages > 0`, `page_paddrs` must be 8-byte aligned and
+///   valid for reading `num_pages` initialized `u64` values within one allocation
+///   (`num_pages * size_of::<u64>() <= isize::MAX`).
+pub unsafe fn create_discontiguous_pinned_vmo(
+    page_paddrs: *const u64,
+    num_pages: usize,
+    pin_offset: u64,
+    pin_size: u64,
+    out_pinned_vmo: *mut c_void,
+) {
+    let pages = if page_paddrs.is_null() || num_pages == 0 {
+        Vec::new()
+    } else {
+        // SAFETY: Checked non-null and non-zero above; the caller guarantees `page_paddrs` is
+        // 8-byte aligned and valid for `num_pages` initialized `u64` reads within one allocation.
+        unsafe { core::slice::from_raw_parts(page_paddrs, num_pages) }.to_vec()
+    };
+    // SAFETY: The caller guarantees `out_pinned_vmo` is 3 pointer-aligned, writable words of
+    // provenance-preserving storage.
+    unsafe { vmo_create(VmoPages::Discontiguous(pages), pin_offset, pin_size, out_pinned_vmo) };
+}
+
+/// Returns the offset of the pin within its VMO (`0` if empty).
+///
+/// # Safety
+///
+/// `pinned_vmo` must be non-null, pointer-aligned, and point to initialized provenance-preserving
+/// pinned-VMO storage with no concurrent mutable access.
+pub unsafe fn pinned_vmo_offset(pinned_vmo: *const c_void) -> u64 {
+    // SAFETY: The caller guarantees `pinned_vmo` is pointer-aligned, initialized, and valid for
+    // the duration of this call.
+    unsafe { vmo_ref(pinned_vmo) }.map_or(0, |vmo| vmo.offset)
+}
+
+/// Returns the size of the pin in bytes (`0` if empty).
+///
+/// # Safety
+///
+/// `pinned_vmo` must be non-null, pointer-aligned, and point to initialized provenance-preserving
+/// pinned-VMO storage with no concurrent mutable access.
+pub unsafe fn pinned_vmo_size(pinned_vmo: *const c_void) -> u64 {
+    // SAFETY: The caller guarantees `pinned_vmo` is pointer-aligned, initialized, and valid for
+    // the duration of this call.
+    unsafe { vmo_ref(pinned_vmo) }.map_or(0, |vmo| vmo.size)
+}
+
+/// Looks up the physical address of `[offset, offset + size)` of the VMO, which must be
+/// physically contiguous.
+///
+/// # Safety
+///
+/// - `pinned_vmo` must be null or pointer-aligned and point to initialized provenance-preserving
+///   pinned-VMO storage with no concurrent mutable access.
+/// - `out_paddr` must be null or 8-byte aligned, non-aliasing, and valid for a `u64` write.
+pub unsafe fn pinned_vmo_lookup_contiguous(
+    pinned_vmo: *const c_void,
+    offset: u64,
+    size: usize,
+    out_paddr: *mut u64,
+) -> i32 {
+    if pinned_vmo.is_null() || out_paddr.is_null() {
+        return Status::INVALID_ARGS.into_raw();
+    }
+    // SAFETY: Checked non-null above; the caller guarantees `pinned_vmo` is pointer-aligned,
+    // initialized, and valid for the duration of this call.
+    let Some(vmo) = (unsafe { vmo_ref(pinned_vmo) }) else {
+        return Status::INVALID_ARGS.into_raw();
+    };
+    let paddr = match vmo.lookup_contiguous(offset, size as u64) {
+        Ok(pa) => pa,
+        Err(status) => return status.into_raw(),
+    };
+    // SAFETY: Checked non-null above; the caller guarantees `out_paddr` is aligned and writable.
+    unsafe { *out_paddr = paddr };
+    ZX_OK
+}
+
+/// Empties the pin in place.
+///
+/// # Safety
+///
+/// `pinned_vmo` must be null or pointer-aligned, non-aliasing, and point to initialized
+/// provenance-preserving pinned-VMO storage.
+pub unsafe fn pinned_vmo_reset(pinned_vmo: *mut c_void) {
+    if pinned_vmo.is_null() {
+        return;
+    }
+    // SAFETY: Checked non-null above; the caller guarantees `pinned_vmo` is pointer-aligned,
+    // initialized, and exclusively accessible. Any non-null slot came from `Box::into_raw`.
+    unsafe {
+        let slot = vmo_slot(pinned_vmo);
+        let ptr = core::ptr::replace(slot, core::ptr::null_mut());
+        if !ptr.is_null() {
+            drop(std::boxed::Box::from_raw(ptr));
+        }
+    }
+}
+
+// ------------------------------------------------------------------
+// The rest
+// ------------------------------------------------------------------
+
+/// Maximum non-NUL length of `kernel.arm64.smmu-mode` in Zircon (`SmallString = std::array<char, 160>`
+/// with a trailing NUL terminator).
+const MAX_BOOT_OPTION_MODE_LEN: usize = 159;
+
+/// Copies the `kernel.arm64.smmu-mode` boot option into `out_buf`, returning its length.
+///
+/// # Safety
+///
+/// If `out_buf` is non-null and `out_cap > 0`, `out_buf` must be non-aliasing and valid for
+/// writing `out_cap` bytes within one allocation (`out_cap <= isize::MAX`).
+pub unsafe fn get_boot_option_mode(out_buf: *mut u8, out_cap: usize) -> usize {
+    if out_buf.is_null() || out_cap == 0 {
+        return 0;
+    }
+    with_env(|env| {
+        let len = env.boot_option_mode.len().min(out_cap);
+        // SAFETY: `len <= out_cap`, `out_buf` is non-null and valid for `out_cap` non-overlapping
+        // writes, and `env.boot_option_mode` is valid for `len` reads.
+        unsafe { core::ptr::copy_nonoverlapping(env.boot_option_mode.as_ptr(), out_buf, len) };
+        len
+    })
+}
+
+/// Sets the `kernel.arm64.smmu-mode` boot option. As in the kernel (`SmallString =
+/// std::array<char, 160>` with a trailing NUL), it holds at most [`MAX_BOOT_OPTION_MODE_LEN`]
+/// (159) non-NUL bytes.
+///
+/// # Safety
+///
+/// If `mode_ptr` is non-null and `mode_len > 0`, `mode_ptr` must be valid for reading all
+/// `mode_len` initialized bytes (not only up to the first NUL) within one allocation
+/// (`mode_len <= isize::MAX`).
+pub unsafe fn set_boot_option_mode(mode_ptr: *const u8, mode_len: usize) {
+    let mode = if mode_ptr.is_null() || mode_len == 0 {
+        Vec::new()
+    } else {
+        // SAFETY: Checked non-null and non-zero above; the caller guarantees all `mode_len` bytes
+        // are initialized and readable within one allocation.
+        let bytes = unsafe { core::slice::from_raw_parts(mode_ptr, mode_len) };
+        let end =
+            bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len()).min(MAX_BOOT_OPTION_MODE_LEN);
+        bytes[..end].to_vec()
+    };
+    with_env(|env| env.boot_option_mode = mode);
+}
+
+/// Records a region the driver asked to have denied to user mode.
+pub fn root_resource_filter_add_deny_region(base: u64, size: usize, kind: u32) {
+    with_env(|env| env.deny_regions.push((base, size, kind)));
+}
+
+/// Returns how many regions the driver has asked to have denied to user mode.
+pub fn root_resource_filter_deny_region_count() -> usize {
+    with_env(|env| env.deny_regions.len())
+}
+
+/// Records a quarantine warning the driver logged.
+pub fn record_quarantine_warning(warning: QuarantineWarning) {
+    with_env(|env| env.quarantine_warnings.push(warning));
+}
+
+/// Returns the quarantine warnings logged since the last call, oldest first.
+pub fn take_quarantine_warnings() -> Vec<QuarantineWarning> {
+    with_env(|env| core::mem::take(&mut env.quarantine_warnings))
+}
+
+/// Queues `func(arg)` for `worker_id` to be run in thread context by [`run_deferred_work`]. Work
+/// already queued for the same `worker_id` is not queued again.
+///
+/// # Safety
+///
+/// - `func(arg)` must be sound to invoke whenever [`run_one_deferred_work`],
+///   [`run_deferred_work`], or [`interrupt_mock_trigger`] executes it unless cancelled first via
+///   [`cancel_deferred_work`] or cleared by [`reset`].
+/// - `func` must not unwind foreign (e.g., C++) exceptions across the `extern "C"` boundary.
+pub(crate) unsafe fn defer_work(
+    worker_id: usize,
+    func: unsafe extern "C" fn(*const c_void),
+    arg: *const c_void,
+) {
+    with_env(|env| {
+        if !env.deferred_work.iter().any(|e| e.0 == worker_id) {
+            env.deferred_work.push((worker_id, func, arg));
+        }
+    });
+}
+
+/// Drops any queued work for `worker_id`.
+pub(crate) fn cancel_deferred_work(worker_id: usize) {
+    with_env(|env| env.deferred_work.retain(|e| e.0 != worker_id));
+}
+
+/// Runs a single queued work item without draining items queued during or after that turn,
+/// returning `true` if one ran. Returns `false` without re-entering if a deferred worker turn is
+/// already active on this thread.
+pub(crate) fn run_one_deferred_work() -> bool {
+    if DEFERRED_WORK_DEPTH.get() > 0 {
+        return false;
+    }
+    let next = with_env(|env| (!env.deferred_work.is_empty()).then(|| env.deferred_work.remove(0)));
+    if let Some((_worker_id, func, arg)) = next {
+        DEFERRED_WORK_DEPTH.set(DEFERRED_WORK_DEPTH.get() + 1);
+        let _depth = zr::defer(|| {
+            DEFERRED_WORK_DEPTH.set(DEFERRED_WORK_DEPTH.get().saturating_sub(1));
+        });
+        // SAFETY: Registered together with `arg` by `defer_work`, which guarantees `func(arg)`
+        // is sound and does not unwind foreign exceptions, and not cancelled beforehand.
+        unsafe { func(arg) };
+        true
+    } else {
+        false
+    }
+}
+
+/// Runs queued work until there is none, including any it queues itself. Returns immediately
+/// without re-entering if a deferred worker turn is already active on this thread.
+pub(crate) fn run_deferred_work() {
+    while run_one_deferred_work() {}
+}
+
+/// Reads the monotonic clock, which advances by [`HOST_CLOCK_READ_STEP_NS`] each time it is read.
+pub(crate) fn monotonic_ns() -> i64 {
+    with_env(|env| {
+        env.now_ns += HOST_CLOCK_READ_STEP_NS;
+        env.now_ns
+    })
+}
+
+/// Moves the monotonic clock forward by a non-negative `ns`, for a test of something which waits.
+pub(crate) fn advance_clock(ns: i64) {
+    assert!(ns >= 0, "advance_clock requires non-negative ns ({ns})");
+    with_env(|env| env.now_ns += ns);
+}
+
+/// Stands in for giving up a time slice: [`HOST_YIELD_STEP_NS`] passes.
+pub(crate) fn yield_thread() {
+    with_env(|env| env.now_ns += HOST_YIELD_STEP_NS);
+}
+
+/// Stands in for a bounded poll backoff sleep: advances the monotonic clock by `delay_ns`.
+pub(crate) fn poll_backoff(delay_ns: i64) {
+    assert!(delay_ns > 0, "poll_backoff requires positive delay_ns ({delay_ns})");
+    with_env(|env| env.now_ns += delay_ns);
+}
+
+// ------------------------------------------------------------------
+// Self-tests
+// ------------------------------------------------------------------
+//
+// The hardware models' checks rest on the properties tested here. Each test runs on a thread of
+// its own, and so in an environment of its own.
+
+/// Tests of this module, as `(name, test)` pairs.
+pub const SELF_TESTS: &[(&str, fn() -> bool)] = &[
+    ("fresh_page_is_filled_in_both_views", test_fresh_page_is_filled_in_both_views),
+    ("store_reaches_memory_only_when_cleaned", test_store_reaches_memory_only_when_cleaned),
+    ("free_requires_zero_in_both_views", test_free_requires_zero_in_both_views),
+    ("allocation_limit", test_allocation_limit),
+    ("write_observer_sees_stores_first", test_write_observer_sees_stores_first),
+    ("page_observers", test_page_observers),
+    ("reads_outside_allocated_pages", test_reads_outside_allocated_pages),
+    ("register_frames", test_register_frames),
+    ("interrupts", test_interrupts),
+    ("pinned_vmos", test_pinned_vmos),
+    ("boot_option_mode", test_boot_option_mode),
+    ("environments_are_per_thread", test_environments_are_per_thread),
+    ("contiguous_runs", test_contiguous_runs),
+];
+
+macro_rules! check {
+    ($cond:expr) => {
+        if !$cond {
+            std::eprintln!("host_env check failed at line {}: {}", line!(), stringify!($cond));
+            return false;
+        }
+    };
+}
+
+fn alloc_for_test() -> (*mut c_void, u64) {
+    let mut page = core::ptr::null_mut();
+    // SAFETY: `page` is a valid out-parameter.
+    let status = unsafe { pmm_alloc_page(0, &raw mut page) };
+    assert_eq!(status, ZX_OK);
+    // SAFETY: `page` was just returned by `pmm_alloc_page`.
+    (page, unsafe { vm_page_paddr(page) })
+}
+
+/// # Safety
+///
+/// `page` must be a live descriptor from [`pmm_alloc_page`] or [`paddr_to_vm_page`] for the
+/// page at `pa` in the calling thread's environment, with no concurrent access.
+unsafe fn zero_and_free_for_test(page: *mut c_void, pa: u64) {
+    // SAFETY: Caller guarantees `pa` is the CPU view of a live `PAGE_SIZE_USIZE`-byte page.
+    unsafe {
+        core::ptr::write_bytes(
+            core::ptr::with_exposed_provenance_mut::<u8>(pa as usize),
+            0,
+            PAGE_SIZE_USIZE,
+        );
+    }
+    clean_dcache_range(pa as usize, PAGE_SIZE_USIZE);
+    // SAFETY: Caller guarantees `page` is a live descriptor not yet freed.
+    unsafe {
+        pmm_free_page(page);
+    }
+}
+
+fn test_fresh_page_is_filled_in_both_views() -> bool {
+    let (page, pa) = alloc_for_test();
+    let fill = u64::from_ne_bytes([FRESH_PAGE_FILL; 8]);
+    for offset in [0u64, 8, 2048, 4088] {
+        check!(pmm_read_cpu_cache64(pa + offset) == Some(fill));
+        check!(pmm_read_poc_dram64(pa + offset) == Some(fill));
+    }
+    check!(paddr_to_vm_page(pa) == page);
+    check!(paddr_to_physmap(pa) as u64 == pa && physmap_to_paddr(pa as usize) == pa);
+    check!(pmm_allocated_page_count() == 1);
+    // SAFETY: `(page, pa)` was just allocated by `alloc_for_test`.
+    unsafe { zero_and_free_for_test(page, pa) };
+    check!(pmm_allocated_page_count() == 0);
+    check!(paddr_to_vm_page(pa).is_null());
+    true
+}
+
+fn test_store_reaches_memory_only_when_cleaned() -> bool {
+    let (page, pa) = alloc_for_test();
+    let fill = u64::from_ne_bytes([FRESH_PAGE_FILL; 8]);
+    let slots = core::ptr::with_exposed_provenance_mut::<u64>(pa as usize);
+    // SAFETY: The page is live and 512 slots long.
+    unsafe {
+        slots.add(3).write_volatile(0x1111);
+        slots.add(4).write_volatile(0x2222);
+    }
+    check!(pmm_read_cpu_cache64(pa + 24) == Some(0x1111));
+    check!(pmm_read_poc_dram64(pa + 24) == Some(fill));
+    // Cleaning one slot leaves its neighbor behind.
+    clean_dcache_range(pa as usize + 24, 8);
+    check!(pmm_read_poc_dram64(pa + 24) == Some(0x1111));
+    check!(pmm_read_cpu_cache64(pa + 32) == Some(0x2222));
+    check!(pmm_read_poc_dram64(pa + 32) == Some(fill));
+    // SAFETY: `(page, pa)` was allocated by `alloc_for_test`.
+    unsafe { zero_and_free_for_test(page, pa) };
+    true
+}
+
+fn test_free_requires_zero_in_both_views() -> bool {
+    // Left as allocated: the CPU view was never zeroed.
+    let dirty_cpu = std::thread::spawn(|| {
+        let (page, _pa) = alloc_for_test();
+        // SAFETY: `page` is live.
+        unsafe { pmm_free_page(page) };
+    })
+    .join();
+    check!(dirty_cpu.is_err());
+    // Zero in memory, but the CPU has since stored to it.
+    let stale_cpu = std::thread::spawn(|| {
+        let (page, pa) = alloc_for_test();
+        // SAFETY: `pa` is the CPU view of a live `PAGE_SIZE_USIZE`-byte page.
+        unsafe {
+            core::ptr::write_bytes(
+                core::ptr::with_exposed_provenance_mut::<u8>(pa as usize),
+                0,
+                PAGE_SIZE_USIZE,
+            );
+        }
+        clean_dcache_range(pa as usize, PAGE_SIZE_USIZE);
+        // SAFETY: `pa` is a live page and `page` is its live descriptor.
+        unsafe {
+            core::ptr::with_exposed_provenance_mut::<u64>(pa as usize).add(7).write_volatile(1);
+            pmm_free_page(page);
+        }
+    })
+    .join();
+    check!(stale_cpu.is_err());
+    // A page still linked into a list.
+    let linked = std::thread::spawn(|| {
+        let (page, pa) = alloc_for_test();
+        // SAFETY: `pa` is the CPU view of a live `PAGE_SIZE_USIZE`-byte page.
+        unsafe {
+            core::ptr::write_bytes(
+                core::ptr::with_exposed_provenance_mut::<u8>(pa as usize),
+                0,
+                PAGE_SIZE_USIZE,
+            );
+        }
+        clean_dcache_range(pa as usize, PAGE_SIZE_USIZE);
+        // SAFETY: `page` is a live `PageRec` descriptor whose first word is `queue_node`.
+        unsafe {
+            page.cast::<*mut c_void>().write(core::ptr::without_provenance_mut(0x1000));
+            pmm_free_page(page);
+        }
+    })
+    .join();
+    check!(linked.is_err());
+    // Zeroed, but the zeroes never reached memory.
+    let dirty_poc = std::thread::spawn(|| {
+        let (page, pa) = alloc_for_test();
+        // SAFETY: `pa` is the CPU view of a live `PAGE_SIZE_USIZE`-byte page.
+        unsafe {
+            core::ptr::write_bytes(
+                core::ptr::with_exposed_provenance_mut::<u8>(pa as usize),
+                0,
+                PAGE_SIZE_USIZE,
+            );
+        }
+        clean_dcache_range(pa as usize, PAGE_SIZE_USIZE - 8);
+        // SAFETY: `page` is a live descriptor.
+        unsafe {
+            pmm_free_page(page);
+        }
+    })
+    .join();
+    check!(dirty_poc.is_err());
+    true
+}
+
+fn test_allocation_limit() -> bool {
+    check!(pmm_get_allocation_limit().is_none());
+    pmm_set_allocation_limit(2);
+    let (page_a, pa_a) = alloc_for_test();
+    check!(pmm_get_allocation_limit() == Some(1));
+    let (page_b, pa_b) = alloc_for_test();
+    check!(pmm_get_allocation_limit() == Some(0));
+    let mut page = core::ptr::null_mut();
+    // SAFETY: `page` is a valid out-parameter.
+    check!(unsafe { pmm_alloc_page(0, &raw mut page) } == Status::NO_MEMORY.into_raw());
+    check!(page.is_null());
+    // Freeing does not give allowance back; clearing the limit does.
+    // SAFETY: `(page_a, pa_a)` was allocated by `alloc_for_test`.
+    unsafe { zero_and_free_for_test(page_a, pa_a) };
+    // SAFETY: `page` is a valid out-parameter.
+    check!(unsafe { pmm_alloc_page(0, &raw mut page) } == Status::NO_MEMORY.into_raw());
+    pmm_clear_allocation_limit();
+    let (page_c, pa_c) = alloc_for_test();
+    // SAFETY: `(page_b, pa_b)` and `(page_c, pa_c)` were allocated by `alloc_for_test`.
+    unsafe {
+        zero_and_free_for_test(page_b, pa_b);
+        zero_and_free_for_test(page_c, pa_c);
+    }
+    // SAFETY: A null out-parameter is rejected.
+    check!(unsafe { pmm_alloc_page(0, core::ptr::null_mut()) } == Status::INVALID_ARGS.into_raw());
+    true
+}
+
+#[derive(Default)]
+struct Recorder {
+    writes: Vec<(u64, u32, u64, u64, u32, Option<u64>)>,
+    cleans: Vec<(u64, usize, usize)>,
+    allocs: Vec<u64>,
+    // The page address and whether memory was still readable when the free was reported.
+    frees: Vec<(u64, bool)>,
+}
+
+/// # Safety
+///
+/// `ctx` must be a non-null, aligned pointer to a live `Recorder` with exclusive access for this
+/// callback invocation.
+unsafe extern "C" fn rec_write(ctx: *mut c_void, pa: u64, idx: u32, old: u64, new: u64, lvl: u32) {
+    // SAFETY: Caller guarantees `ctx` points to a live, exclusively accessible `Recorder`.
+    let rec = unsafe { &mut *ctx.cast::<Recorder>() };
+    // What the CPU sees at the time of the report: the store has not been made yet.
+    rec.writes.push((pa, idx, old, new, lvl, pmm_read_cpu_cache64(pa + idx as u64 * 8)));
+}
+
+/// # Safety
+///
+/// `ctx` must be a non-null, aligned pointer to a live `Recorder` with exclusive access for this
+/// callback invocation.
+unsafe extern "C" fn rec_clean(ctx: *mut c_void, pa: u64, offset: usize, size: usize) {
+    // SAFETY: Caller guarantees `ctx` points to a live, exclusively accessible `Recorder`.
+    unsafe { &mut *ctx.cast::<Recorder>() }.cleans.push((pa, offset, size));
+}
+
+/// # Safety
+///
+/// `ctx` must be a non-null, aligned pointer to a live `Recorder` with exclusive access for this
+/// callback invocation.
+unsafe extern "C" fn rec_alloc(ctx: *mut c_void, pa: u64) {
+    // SAFETY: Caller guarantees `ctx` points to a live, exclusively accessible `Recorder`.
+    unsafe { &mut *ctx.cast::<Recorder>() }.allocs.push(pa);
+}
+
+/// # Safety
+///
+/// `ctx` must be a non-null, aligned pointer to a live `Recorder` with exclusive access for this
+/// callback invocation.
+unsafe extern "C" fn rec_free(ctx: *mut c_void, pa: u64) {
+    // SAFETY: Caller guarantees `ctx` points to a live, exclusively accessible `Recorder`.
+    unsafe { &mut *ctx.cast::<Recorder>() }.frees.push((pa, pmm_read_poc_dram64(pa).is_some()));
+}
+
+fn test_write_observer_sees_stores_first() -> bool {
+    let mut rec = Recorder::default();
+    // SAFETY: `rec` outlives the registration, which is unconditionally removed by `_unreg`.
+    unsafe {
+        register_pmm_observers((&raw mut rec).cast(), Some(rec_write), Some(rec_clean), None, None);
+    }
+    let _unreg = zr::defer(unregister_pmm_observers);
+    let (page, pa) = alloc_for_test();
+    let slots = core::ptr::with_exposed_provenance_mut::<u64>(pa as usize);
+    // SAFETY: The page is live; the slots are zeroed, reported, then stored.
+    unsafe {
+        core::ptr::write_bytes(
+            core::ptr::with_exposed_provenance_mut::<u8>(pa as usize),
+            0,
+            PAGE_SIZE_USIZE,
+        );
+        on_pte_write(slots.add(5).addr(), slots.add(5).read_volatile(), 0xabc, 2);
+        slots.add(5).write_volatile(0xabc);
+        slots.add(9).write_volatile(0xdef);
+    }
+    check!(rec.writes.len() == 1);
+    check!(rec.writes[0] == (pa, 5, 0, 0xabc, 2, Some(0)));
+    // A bulk zero is reported as a clear of each non-zero slot in the range, and of no other.
+    // SAFETY: The range is within the live page.
+    unsafe { on_table_zero(pa as usize + 32, 64) };
+    check!(rec.writes.len() == 3);
+    check!(rec.writes[1] == (pa, 5, 0xabc, 0, PTE_LEVEL_UNKNOWN, Some(0xabc)));
+    check!(rec.writes[2] == (pa, 9, 0xdef, 0, PTE_LEVEL_UNKNOWN, Some(0xdef)));
+    clean_dcache_range(pa as usize + 40, 16);
+    check!(rec.cleans == [(pa, 40, 16)]);
+    unregister_pmm_observers();
+    // SAFETY: `(page, pa)` was allocated by `alloc_for_test`.
+    unsafe { zero_and_free_for_test(page, pa) };
+    check!(rec.cleans.len() == 1);
+    true
+}
+
+fn test_page_observers() -> bool {
+    let mut rec = Recorder::default();
+    // SAFETY: `rec` outlives the registration, which is unconditionally removed by `_unreg`.
+    unsafe {
+        register_pmm_observers((&raw mut rec).cast(), None, None, Some(rec_free), Some(rec_alloc));
+    }
+    let _unreg = zr::defer(unregister_pmm_observers);
+    let (page, pa) = alloc_for_test();
+    check!(rec.allocs == [pa]);
+    // SAFETY: `(page, pa)` was allocated by `alloc_for_test`.
+    unsafe { zero_and_free_for_test(page, pa) };
+    // The free is reported while the page can still be read.
+    check!(rec.frees == [(pa, true)]);
+    unregister_pmm_observers();
+    let (page, pa) = alloc_for_test();
+    // SAFETY: `(page, pa)` was allocated by `alloc_for_test`.
+    unsafe { zero_and_free_for_test(page, pa) };
+    check!(rec.allocs.len() == 1 && rec.frees.len() == 1);
+    true
+}
+
+fn test_reads_outside_allocated_pages() -> bool {
+    check!(pmm_read_poc_dram64(0x1234_5000).is_none());
+    check!(pmm_read_cpu_cache64(0x1234_5000).is_none());
+    let (page, pa) = alloc_for_test();
+    // Not aligned to a word.
+    check!(pmm_read_poc_dram64(pa + 4).is_none());
+    check!(pmm_read_cpu_cache64(pa + 4).is_none());
+    // SAFETY: `(page, pa)` was allocated by `alloc_for_test`.
+    unsafe { zero_and_free_for_test(page, pa) };
+    // Freed pages are gone, not zero.
+    check!(pmm_read_poc_dram64(pa).is_none());
+    check!(pmm_read_cpu_cache64(pa).is_none());
+    true
+}
+
+#[derive(Default)]
+struct FakeFrame {
+    log: Vec<(u64, u64, bool)>,
+}
+
+/// # Safety
+///
+/// `ctx` must be a non-null, aligned pointer to a live `FakeFrame` with exclusive access for this
+/// callback invocation.
+unsafe extern "C" fn frame_read32(ctx: *mut c_void, offset: u64) -> u32 {
+    // SAFETY: Caller guarantees `ctx` points to a live, exclusively accessible `FakeFrame`.
+    unsafe { &mut *ctx.cast::<FakeFrame>() }.log.push((offset, 0, false));
+    0x3200_0000 | offset as u32
+}
+
+/// # Safety
+///
+/// `ctx` must be a non-null, aligned pointer to a live `FakeFrame` with exclusive access for this
+/// callback invocation.
+unsafe extern "C" fn frame_write32(ctx: *mut c_void, offset: u64, val: u32) {
+    // SAFETY: Caller guarantees `ctx` points to a live, exclusively accessible `FakeFrame`.
+    unsafe { &mut *ctx.cast::<FakeFrame>() }.log.push((offset, val as u64, true));
+}
+
+/// # Safety
+///
+/// `ctx` must be a non-null, aligned pointer to a live `FakeFrame` with exclusive access for this
+/// callback invocation.
+unsafe extern "C" fn frame_read64(ctx: *mut c_void, offset: u64) -> u64 {
+    // SAFETY: Caller guarantees `ctx` points to a live, exclusively accessible `FakeFrame`.
+    unsafe { &mut *ctx.cast::<FakeFrame>() }.log.push((offset, 0, false));
+    0x6400_0000_0000_0000 | offset
+}
+
+/// # Safety
+///
+/// `ctx` must be a non-null, aligned pointer to a live `FakeFrame` with exclusive access for this
+/// callback invocation.
+unsafe extern "C" fn frame_write64(ctx: *mut c_void, offset: u64, val: u64) {
+    // SAFETY: Caller guarantees `ctx` points to a live, exclusively accessible `FakeFrame`.
+    unsafe { &mut *ctx.cast::<FakeFrame>() }.log.push((offset, val, true));
+}
+
+fn test_register_frames() -> bool {
+    const BASE: u64 = 0x0900_0000;
+    check!(periph_paddr_to_vaddr(BASE) == 0);
+    let mut frame = FakeFrame::default();
+    // SAFETY: `frame` outlives the registration, which is unconditionally removed by `_unreg`.
+    unsafe {
+        register_mmio_handler(
+            BASE,
+            0x1000,
+            (&raw mut frame).cast(),
+            Some(frame_read32),
+            Some(frame_write32),
+            Some(frame_read64),
+            Some(frame_write64),
+        );
+    }
+    let _unreg = zr::defer(|| unregister_mmio_handler(BASE));
+    let vaddr = periph_paddr_to_vaddr(BASE + 0x10);
+    check!(vaddr != 0);
+    check!(periph_vaddr_to_paddr(vaddr) == BASE + 0x10);
+    check!(periph_paddr_to_vaddr(BASE + 0x1000) == 0);
+    let base = periph_paddr_to_vaddr(BASE);
+    // SAFETY: These addresses are in the registered frame, so no memory is touched.
+    unsafe {
+        check!(mmio_read32(base, 0x20) == 0x3200_0020);
+        mmio_write32(base, 0x24, 7);
+        check!(mmio_read64(base, 0x28) == 0x6400_0000_0000_0028);
+        mmio_write64(base, 0x30, 9);
+    }
+    check!(frame.log == [(0x20, 0, false), (0x24, 7, true), (0x28, 0, false), (0x30, 9, true)]);
+    unregister_mmio_handler(BASE);
+    check!(periph_paddr_to_vaddr(BASE) == 0);
+
+    // With no frame registered, an access is an ordinary memory access.
+    let mut backing = [0u64; 4];
+    let raw = (&raw mut backing).expose_provenance();
+    // SAFETY: The accesses are within `backing`.
+    unsafe {
+        mmio_write64(raw, 8, 0x1122_3344_5566_7788);
+        mmio_write32(raw, 16, 0xaabb_ccdd);
+        check!(mmio_read64(raw, 8) == 0x1122_3344_5566_7788);
+        check!(mmio_read32(raw, 16) == 0xaabb_ccdd);
+    }
+    check!(backing[1] == 0x1122_3344_5566_7788);
+    true
+}
+
+/// # Safety
+///
+/// `cookie` must be a non-null, 4-byte-aligned pointer to a live `u32` with exclusive access for
+/// this callback invocation.
+unsafe extern "C" fn count_irq(cookie: *mut c_void) {
+    // SAFETY: Caller guarantees `cookie` points to a live, aligned, exclusively accessible `u32`.
+    unsafe { *cookie.cast::<u32>() += 1 };
+}
+
+fn test_interrupts() -> bool {
+    let mut count = 0u32;
+    let cookie = (&raw mut count).cast::<c_void>();
+    check!(interrupt_mock_config(40).is_none());
+    check!(interrupt_mock_is_masked(40));
+    check!(!interrupt_mock_trigger(40));
+    check!(configure_interrupt(40, 1, 0) == 0);
+    check!(interrupt_mock_config(40) == Some((1, 0)));
+    // SAFETY: `count` outlives the registration, which is unconditionally removed in slot 0 by
+    // `_unreg`.
+    check!(unsafe { register_int_handler(40, cookie, Some(count_irq)) } == 0);
+    let _unreg = zr::defer(|| {
+        interrupt_mock_select_slot(0);
+        let _ = unregister_int_handler(40);
+    });
+    check!(interrupt_mock_has_handler(40));
+    check!(interrupt_mock_is_masked(40));
+    check!(!interrupt_mock_trigger(40));
+    check!(count == 0);
+    check!(unmask_interrupt(40) == 0);
+    check!(!interrupt_mock_is_masked(40));
+    check!(interrupt_mock_trigger(40));
+    check!(count == 1);
+    // The other table knows nothing of it.
+    interrupt_mock_select_slot(1);
+    check!(interrupt_mock_config(40).is_none());
+    check!(interrupt_mock_is_masked(40));
+    check!(!interrupt_mock_trigger(40));
+    interrupt_mock_select_slot(0);
+    check!(interrupt_mock_trigger(40));
+    check!(mask_interrupt(40) == 0);
+    check!(interrupt_mock_is_masked(40));
+    check!(!interrupt_mock_trigger(40));
+    check!(count == 2);
+    check!(unregister_int_handler(40) == 0);
+    check!(!interrupt_mock_has_handler(40));
+    check!(!interrupt_mock_trigger(40));
+    check!(count == 2);
+    check!(unmask_interrupt(40) == 0);
+    interrupt_mock_reset();
+    check!(interrupt_mock_config(40).is_none());
+    check!(interrupt_mock_is_masked(40));
+    true
+}
+
+struct TestPinnedVmo([*mut c_void; 3]);
+
+impl Default for TestPinnedVmo {
+    fn default() -> Self {
+        Self([core::ptr::null_mut(); 3])
+    }
+}
+
+impl TestPinnedVmo {
+    fn as_ptr(&self) -> *const c_void {
+        (&raw const self.0).cast()
+    }
+
+    fn as_mut_ptr(&mut self) -> *mut c_void {
+        (&raw mut self.0).cast()
+    }
+}
+
+impl Drop for TestPinnedVmo {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` is initialized provenance-preserving pinned-VMO storage.
+        unsafe { pinned_vmo_reset(self.as_mut_ptr()) };
+    }
+}
+
+fn test_pinned_vmos() -> bool {
+    let page = PAGE_SIZE_USIZE as u64;
+    let mut storage = TestPinnedVmo::default();
+    let mut pa = 0u64;
+    // SAFETY: `storage` is 3 pointer-sized words of provenance-preserving storage, initialized
+    // by each `create_*` call before subsequent queries and cleaned up by `Drop`.
+    unsafe {
+        create_contiguous_pinned_vmo(0x8000_0000, 4, page, 2 * page, storage.as_mut_ptr());
+        // Moving `[*mut c_void; 3]` via `core::mem::take` must preserve pointer provenance.
+        let mut moved = core::mem::take(&mut storage);
+        check!(pinned_vmo_size(storage.as_ptr()) == 0);
+        check!(
+            pinned_vmo_offset(moved.as_ptr()) == page
+                && pinned_vmo_size(moved.as_ptr()) == 2 * page
+        );
+        check!(
+            pinned_vmo_lookup_contiguous(moved.as_ptr(), page, 2 * PAGE_SIZE_USIZE, &raw mut pa)
+                == 0
+        );
+        check!(pa == 0x8000_1000);
+        check!(
+            pinned_vmo_lookup_contiguous(moved.as_ptr(), 12, PAGE_SIZE_USIZE, &raw mut pa)
+                == Status::INVALID_ARGS.into_raw()
+        );
+        check!(
+            pinned_vmo_lookup_contiguous(
+                moved.as_ptr(),
+                3 * page,
+                2 * PAGE_SIZE_USIZE,
+                &raw mut pa
+            ) == Status::OUT_OF_RANGE.into_raw()
+        );
+
+        pinned_vmo_reset(moved.as_mut_ptr());
+        check!(pinned_vmo_size(moved.as_ptr()) == 0);
+        check!(
+            pinned_vmo_lookup_contiguous(moved.as_ptr(), 0, PAGE_SIZE_USIZE, &raw mut pa)
+                == Status::INVALID_ARGS.into_raw()
+        );
+        pinned_vmo_reset(moved.as_mut_ptr());
+
+        let pages = [0x10_0000u64, 0x10_1000, 0x30_0000];
+        create_discontiguous_pinned_vmo(
+            pages.as_ptr(),
+            pages.len(),
+            0,
+            3 * page,
+            moved.as_mut_ptr(),
+        );
+        check!(
+            pinned_vmo_lookup_contiguous(moved.as_ptr(), 0, 2 * PAGE_SIZE_USIZE, &raw mut pa) == 0
+        );
+        check!(pa == 0x10_0000);
+        check!(
+            pinned_vmo_lookup_contiguous(moved.as_ptr(), 2 * page, PAGE_SIZE_USIZE, &raw mut pa)
+                == 0
+        );
+        check!(pa == 0x30_0000);
+        check!(
+            pinned_vmo_lookup_contiguous(moved.as_ptr(), page, 2 * PAGE_SIZE_USIZE, &raw mut pa)
+                == Status::NOT_FOUND.into_raw()
+        );
+        pinned_vmo_reset(moved.as_mut_ptr());
+
+        // Near-`u64::MAX` discontiguous pages must not wrap and appear contiguous.
+        let wrap_pages = [u64::MAX - page + 1, 0];
+        create_discontiguous_pinned_vmo(
+            wrap_pages.as_ptr(),
+            wrap_pages.len(),
+            0,
+            2 * page,
+            moved.as_mut_ptr(),
+        );
+        check!(
+            pinned_vmo_lookup_contiguous(moved.as_ptr(), 0, 2 * PAGE_SIZE_USIZE, &raw mut pa)
+                == Status::NOT_FOUND.into_raw()
+        );
+    }
+    true
+}
+
+fn boot_option_mode_for_test() -> std::string::String {
+    let mut buf = [0u8; 200];
+    // SAFETY: `buf` is valid for `buf.len()` writes.
+    let len = unsafe { get_boot_option_mode(buf.as_mut_ptr(), buf.len()) };
+    std::string::String::from_utf8_lossy(&buf[..len]).into_owned()
+}
+
+fn test_boot_option_mode() -> bool {
+    check!(boot_option_mode_for_test() == "enforced");
+    let mode = b"passthru";
+    // SAFETY: `mode` is valid for `mode.len()` reads.
+    unsafe { set_boot_option_mode(mode.as_ptr(), mode.len()) };
+    check!(boot_option_mode_for_test() == "passthru");
+    let mut small = [0u8; 4];
+    // SAFETY: `small` is valid for `small.len()` writes.
+    check!(unsafe { get_boot_option_mode(small.as_mut_ptr(), small.len()) } == 4);
+    check!(&small == b"pass");
+    // As in the kernel (`SmallString = std::array<char, 160>`), the option holds at most 159
+    // non-NUL bytes.
+    let long = [b'x'; 300];
+    // SAFETY: `long` is valid for `long.len()` reads.
+    unsafe { set_boot_option_mode(long.as_ptr(), long.len()) };
+    check!(boot_option_mode_for_test().len() == MAX_BOOT_OPTION_MODE_LEN);
+    // SAFETY: Null with length 0 clears the option.
+    unsafe { set_boot_option_mode(core::ptr::null(), 0) };
+    check!(boot_option_mode_for_test().is_empty());
+    root_resource_filter_add_deny_region(0x1000, 0x1000, 0);
+    pmm_set_allocation_limit(3);
+    reset();
+    check!(boot_option_mode_for_test() == "enforced");
+    check!(root_resource_filter_deny_region_count() == 0);
+    check!(pmm_get_allocation_limit().is_none());
+    true
+}
+
+fn test_environments_are_per_thread() -> bool {
+    let (page, pa) = alloc_for_test();
+    let mode = b"disabled";
+    // SAFETY: The pointer is valid for the length given.
+    unsafe { set_boot_option_mode(mode.as_ptr(), mode.len()) };
+    pmm_set_allocation_limit(0);
+    let other = std::thread::spawn(move || {
+        pmm_allocated_page_count() == 0
+            && pmm_get_allocation_limit().is_none()
+            && boot_option_mode_for_test() == "enforced"
+            && pmm_read_poc_dram64(pa).is_none()
+    })
+    .join();
+    check!(matches!(other, Ok(true)));
+    check!(pmm_allocated_page_count() == 1);
+    pmm_clear_allocation_limit();
+    // SAFETY: `(page, pa)` was allocated by `alloc_for_test`.
+    unsafe { zero_and_free_for_test(page, pa) };
+    true
+}
+
+fn test_contiguous_runs() -> bool {
+    check!(pmm_alloc_contiguous(0, 0) == Err(Status::INVALID_ARGS));
+    let Ok(base) = pmm_alloc_contiguous(4, 14) else {
+        return false;
+    };
+    check!(base.is_multiple_of(1 << 14));
+    check!(pmm_allocated_page_count() == 4);
+    let fill = u64::from_ne_bytes([FRESH_PAGE_FILL; 8]);
+    for i in 0..4u64 {
+        let pa = base + i * PAGE_SIZE_USIZE as u64;
+        check!(!paddr_to_vm_page(pa).is_null());
+        check!(pmm_read_poc_dram64(pa) == Some(fill));
+    }
+    // The pages are freed one at a time, in any order.
+    for i in [2u64, 0, 3, 1] {
+        let pa = base + i * PAGE_SIZE_USIZE as u64;
+        // SAFETY: `pa` is a live page of the run allocated above.
+        unsafe { zero_and_free_for_test(paddr_to_vm_page(pa), pa) };
+    }
+    check!(pmm_allocated_page_count() == 0);
+    // Invalid arguments must fail with `INVALID_ARGS` without consuming allocation budget.
+    pmm_set_allocation_limit(3);
+    check!(pmm_alloc_contiguous(1usize << (usize::BITS - 12), 12) == Err(Status::INVALID_ARGS));
+    check!(pmm_alloc_contiguous(1, (usize::BITS - 1) as u8) == Err(Status::INVALID_ARGS));
+    check!(pmm_get_allocation_limit() == Some(3));
+    // The limit counts every page of a run, and a run is all or nothing.
+    check!(pmm_alloc_contiguous(4, 12) == Err(Status::NO_MEMORY));
+    check!(pmm_get_allocation_limit() == Some(3));
+    let Ok(base) = pmm_alloc_contiguous(3, 12) else {
+        return false;
+    };
+    check!(pmm_get_allocation_limit() == Some(0));
+    pmm_clear_allocation_limit();
+    for i in 0..3u64 {
+        let pa = base + i * PAGE_SIZE_USIZE as u64;
+        // SAFETY: `pa` is a live page of the run allocated above.
+        unsafe { zero_and_free_for_test(paddr_to_vm_page(pa), pa) };
+    }
+    true
+}

@@ -1,0 +1,14 @@
+Name: Zircon
+URL: https://fuchsia.googlesource.com/fuchsia
+Revision: HEAD
+Security Critical: yes
+First Party: yes
+
+License: BSD-2-Clause, MIT
+License File: kernel/LICENSE
+License File: scripts/LICENSE
+License File: system/LICENSE
+Non-License File: LICENSE
+
+Description:
+  Zircon kernel and core system.

@@ -1,0 +1,49 @@
+# Copyright 2025 The Fuchsia Authors
+#
+# Use of this source code is governed by a MIT-style
+# license that can be found in the LICENSE file or at
+# https://opensource.org/licenses/MIT
+
+import("//zircon/kernel/kernel_rust_mod.gni")
+
+kernel_rust_mod("control-region-rs") {
+  sources = [ "control_region.rs" ]
+  deps = [
+    "//src/lib/ksync",
+    "//third_party/rust_crates:pin-init",
+    "//zircon/kernel/lib/arch:arch-rs",
+  ]
+}
+
+group("control-region") {
+  public_deps = [ ":control-region-rs" ]
+}
+
+kernel_rust_mod("control-region-tests") {
+  testonly = true
+  sources = [ "tests/kernel.rs" ]
+  deps = [ ":control-region-rs" ]
+  test_deps = [
+    "//src/lib/kprint",
+    "//third_party/rust_crates:pin-init",
+    "//zircon/kernel/lib/arch:arch-rs",
+    "//zircon/kernel/lib/unittest:unittest-rs",
+  ]
+}
+
+group("tests") {
+  testonly = true
+}
+
+group("kernel-tests") {
+  testonly = true
+  deps = [ ":control-region-tests" ]
+}
+
+group("phys-tests") {
+  testonly = true
+}
+
+group("boot_tests") {
+  testonly = true
+}

@@ -1,0 +1,37 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/cc:fx_cc_library_headers.bzl", "fx_cc_library_headers")
+
+package(default_applicable_licenses = ["//:license"])
+
+# Kept in sync with BUILD.gn via LINT.IfChange instead of bazel2gn because
+# BUILD.gn uses `zircon_toolchain` conditions and `complete_static_lib = true`.
+# LINT.IfChange
+fx_cc_library_headers(
+    name = "headers",
+    hdrs = [
+        "include/region-alloc/region.h",
+        "include/region-alloc/region-alloc.h",
+    ],
+    visibility = ["//:__subpackages__"],
+    deps = [
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/zx",
+    ],
+)
+
+fx_cc_library(
+    name = "region-alloc",
+    srcs = ["region-alloc.cc"],
+    implementation_deps = [
+        "//sdk/lib/stdcompat",
+        "//zircon/system/ulib/fbl",
+    ],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//:__subpackages__"],
+    deps = [":headers"],
+)
+# LINT.ThenChange(BUILD.gn)

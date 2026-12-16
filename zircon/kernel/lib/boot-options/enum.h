@@ -1,0 +1,233 @@
+// Copyright 2020 The Fuchsia Authors
+//
+// Use of this source code is governed by a MIT-style
+// license that can be found in the LICENSE file or at
+// https://opensource.org/licenses/MIT
+
+#ifndef ZIRCON_KERNEL_LIB_BOOT_OPTIONS_ENUM_H_
+#define ZIRCON_KERNEL_LIB_BOOT_OPTIONS_ENUM_H_
+
+#include <lib/boot-options/types.h>
+#include <stdio.h>
+#include <zircon/assert.h>
+
+#include <string_view>
+
+// This is specialized for each Enum type with a generic lambda that calls
+// either EnumEnumerator::Case or EnumParser::Case once for each enum value.
+template <typename T>
+constexpr bool Enum = false;  // Will cause errors since it's not callable.
+
+template <>
+inline constexpr auto Enum<OomBehavior> = [](auto&& Switch) {
+  return Switch  //
+      .Case("reboot", OomBehavior::kReboot)
+      .Case("jobkill", OomBehavior::kJobKill);
+};
+
+template <>
+inline constexpr auto Enum<PageTableEvictionPolicy> = [](auto&& Switch) {
+  return Switch  //
+      .Case("always", PageTableEvictionPolicy::kAlways)
+      .Case("never", PageTableEvictionPolicy::kNever)
+      .Case("on_request", PageTableEvictionPolicy::kOnRequest);
+};
+
+template <>
+inline constexpr auto Enum<FairPlacementAffinity> = [](auto&& Switch) {
+  return Switch  //
+      .Case("cluster", FairPlacementAffinity::kCluster)
+      .Case("idle", FairPlacementAffinity::kIdle)
+      .Case("headroom", FairPlacementAffinity::kHeadroom)
+      .Case("queue-time", FairPlacementAffinity::kQueueTime);
+};
+
+template <>
+inline constexpr auto Enum<EntropyTestSource> = [](auto&& Switch) {
+  return Switch  //
+      .Case("hw_rng", EntropyTestSource::kHwRng)
+      .Case("jitterentropy", EntropyTestSource::kJitterEntropy);
+};
+
+template <>
+inline constexpr auto Enum<SerialDebugSyscalls> = [](auto&& Switch) {
+  return Switch  //
+      .Case("false", SerialDebugSyscalls::kDisabled)
+      .Case("true", SerialDebugSyscalls::kEnabled)
+      .Case("output-only", SerialDebugSyscalls::kOutputOnly);
+};
+
+template <>
+inline constexpr auto Enum<RootJobBehavior> = [](auto&& Switch) {
+  return Switch  //
+      .Case("halt", RootJobBehavior::kHalt)
+      .Case("reboot", RootJobBehavior::kReboot)
+      .Case("bootloader", RootJobBehavior::kBootloader)
+      .Case("recovery", RootJobBehavior::kRecovery)
+      .Case("shutdown", RootJobBehavior::kShutdown);
+};
+
+template <>
+inline constexpr auto Enum<ScannerLruAction> = [](auto&& Switch) {
+  return Switch  //
+      .Case("none", ScannerLruAction::kNone)
+      .Case("evict_only", ScannerLruAction::kEvictOnly)
+      .Case("compress_only", ScannerLruAction::kCompressOnly)
+      .Case("evict_and_compress", ScannerLruAction::kEvictAndCompress);
+};
+
+template <>
+inline constexpr auto Enum<CompressionStrategy> = [](auto&& Switch) {
+  return Switch  //
+      .Case("none", CompressionStrategy::kNone)
+      .Case("lz4", CompressionStrategy::kLz4);
+};
+
+template <>
+inline constexpr auto Enum<CompressionStorageStrategy> = [](auto&& Switch) {
+  return Switch  //
+      .Case("none", CompressionStorageStrategy::kNone)
+      .Case("slot", CompressionStorageStrategy::kSlot);
+};
+
+template <>
+inline constexpr auto Enum<CheckFailAction> = [](auto&& Switch) {
+  return Switch  //
+      .Case("oops", CheckFailAction::kOops)
+      .Case("panic", CheckFailAction::kPanic);
+};
+
+template <>
+inline constexpr auto Enum<CheckerEnable> = [](auto&& Switch) {
+  return Switch  //
+      .Case("true", CheckerEnable::kTrue)
+      .Case("false", CheckerEnable::kFalse)
+      .Case("auto", CheckerEnable::kAuto);
+};
+
+#ifdef __aarch64__
+
+template <>
+inline constexpr auto Enum<Arm64PhysPsciReset> = [](auto&& Switch) {
+  return Switch  //
+      .Case("disabled", Arm64PhysPsciReset::kDisabled)
+      .Case("shutdown", Arm64PhysPsciReset::kShutdown)
+      .Case("reboot", Arm64PhysPsciReset::kReboot)
+      .Case("reboot-bootloader", Arm64PhysPsciReset::kRebootBootloader)
+      .Case("reboot-recovery", Arm64PhysPsciReset::kRebootRecovery);
+};
+
+template <>
+inline constexpr auto Enum<Arm64AlternateVbar> = [](auto&& Switch) {
+  return Switch  //
+      .Case("none", Arm64AlternateVbar::kNone)
+      .Case("auto", Arm64AlternateVbar::kAuto)
+      .Case("arch3", Arm64AlternateVbar::kArchWorkaround3)
+      .Case("arch1", Arm64AlternateVbar::kArchWorkaround1)
+      .Case("psci", Arm64AlternateVbar::kPsciVersion)
+      .Case("smccc10", Arm64AlternateVbar::kSmccc10);
+};
+
+template <>
+inline constexpr auto Enum<Arm64Atomics> = [](auto&& Switch) {
+  return Switch  //
+      .Case(Arm64AtomicsName(Arm64Atomics::kAuto), Arm64Atomics::kAuto)
+      .Case(Arm64AtomicsName(Arm64Atomics::kLlsc), Arm64Atomics::kLlsc)
+      .Case(Arm64AtomicsName(Arm64Atomics::kLse), Arm64Atomics::kLse)
+      .Case(Arm64AtomicsName(Arm64Atomics::kLseA55), Arm64Atomics::kLseA55);
+};
+
+#endif  // __aarch64__
+
+#ifdef __x86_64__
+
+template <>
+inline constexpr auto Enum<IntelHwpPolicy> = [](auto&& Switch) {
+  return Switch  //
+      .Case("bios-specified", IntelHwpPolicy::kBiosSpecified)
+      .Case("performance", IntelHwpPolicy::kPerformance)
+      .Case("balanced", IntelHwpPolicy::kBalanced)
+      .Case("power-save", IntelHwpPolicy::kPowerSave)
+      .Case("stable-performance", IntelHwpPolicy::kStablePerformance);
+};
+
+template <>
+inline constexpr auto Enum<X86WallclockType> = [](auto&& Switch) {
+  return Switch  //
+      .Case("auto", X86WallclockType::kAutoDetect)
+      .Case("tsc", X86WallclockType::kTsc)
+      .Case("pit", X86WallclockType::kPit)
+      .Case("hpet", X86WallclockType::kHpet);
+};
+
+#endif  // __x86_64__
+
+// Helpers for enum overrides.
+
+template <typename F>
+class EnumEnumerator {
+ public:
+  explicit EnumEnumerator(F call) : call_(std::move(call)) {}
+
+  template <typename T>
+  constexpr EnumEnumerator& Case(std::string_view name, T /*value*/) {
+    call_(name);
+    return *this;
+  }
+
+ private:
+  F call_;
+};
+
+template <typename T>
+class EnumParser {
+ public:
+  EnumParser(std::string_view name, T* result) : name_(name), result_(result) {}
+  constexpr EnumParser(const EnumParser&) noexcept = delete;
+  constexpr EnumParser(EnumParser&& other) noexcept {
+    result_ = other.result_;
+    name_ = other.name_;
+    other.result_ = nullptr;
+  }
+  ~EnumParser() {
+    ZX_DEBUG_ASSERT_MSG(result_ == nullptr, "Failed to call EnumParser::Check() value: %.*s",
+                        static_cast<int>(name_.size()), name_.data());
+  }
+
+  bool Check() {
+    T* actual = result_;
+    result_ = nullptr;
+    if (actual) {
+      printf("WARN: Ignored unknown value '%.*s' for multiple-choice option %p\n",
+             static_cast<int>(name_.size()), name_.data(), this);
+      printf("WARN: Valid choices are:");
+      Enum<T>(EnumEnumerator{[](std::string_view name) {
+        printf(" %.*s", static_cast<int>(name.size()), name.data());
+      }});
+      printf("\n");
+    }
+    return actual == nullptr;
+  }
+
+  constexpr EnumParser&& Case(std::string_view name, T value) {
+    if (result_ && name == name_) {
+      *result_ = value;
+      result_ = nullptr;
+    }
+    return std::move(*this);
+  }
+
+ private:
+  std::string_view name_;
+  T* result_ = nullptr;
+};
+
+// Deduction guides.
+
+template <typename F>
+EnumEnumerator(F) -> EnumEnumerator<F>;
+
+template <typename T>
+EnumParser(std::string_view, T*) -> EnumParser<T>;
+
+#endif  // ZIRCON_KERNEL_LIB_BOOT_OPTIONS_ENUM_H_

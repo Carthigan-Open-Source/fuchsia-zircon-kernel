@@ -1,0 +1,124 @@
+# Copyright 2026 The Fuchsia Authors
+#
+# Use of this source code is governed by a MIT-style
+# license that can be found in the LICENSE file or at
+# https://opensource.org/licenses/MIT
+
+import("//build/cpp/library_headers.gni")
+import("//build/zircon/zircon_cpu.gni")
+import("//zircon/kernel/phys/test/phys_zbi_test.gni")
+
+library_headers("headers") {
+  headers = [ "phys/handoff-prep/handoff-prep.h" ]
+  public_deps = [
+    "//zircon/kernel/lib/ktl:headers",
+    "//zircon/kernel/lib/libc:headers",
+
+    # <phys/handoff-prep/handoff-prep.h> has #include <lib/zbi-format/zbi.h>.
+    "//sdk/lib/zbi-format",
+
+    # <phys/handoff-prep/handoff-prep.h> has #include
+    # <lib/trivial-allocator/basic-leaky-allocator.h>.
+    "//src/lib/trivial-allocator:headers",
+
+    # <phys/handoff-prep/handoff-prep.h> has #include
+    # <phys/address-space/address-space.h>.
+    "//zircon/kernel/phys/address-space:headers",
+
+    # <phys/handoff-prep/handoff-prep.h> has #include <phys/elf/image.h>.
+    "//zircon/kernel/phys/elf:headers",
+
+    # <phys/handoff-prep/handoff-prep.h> has #include <phys/output/uart.h>.
+    "//zircon/kernel/phys/output:headers",
+
+    # <phys/handoff-prep/handoff-prep.h> has #include
+    # <phys/allocation/allocation.h>.
+    "//zircon/kernel/phys/allocation",
+
+    # <phys/handoff-prep/handoff-prep.h> has #include <lib/memalloc/range.h>.
+    "//zircon/kernel/phys/lib/memalloc:range.headers",
+
+    # <phys/handoff-prep/handoff-prep.h> has #include <phys/memory/new.h>.
+    "//zircon/kernel/phys/memory:headers",
+
+    # <phys/handoff-prep/handoff-prep.h> has #include <phys/handoff/handoff.h>.
+    "//zircon/kernel/phys/handoff:headers",
+
+    # <phys/handoff-prep/handoff-prep.h> has #include
+    # <phys/kernel-package/kernel-package.h>.
+    "//zircon/kernel/phys/kernel-package:headers",
+
+    # <phys/handoff-prep/handoff-prep.h> has #include <fbl/alloc_checker.h>.
+    "//zircon/system/ulib/fbl:headers",
+  ]
+}
+
+source_set("handoff-prep") {
+  sources = [
+    "${zircon_cpu}-handoff-prep.cc",
+    "handoff-entropy.cc",
+    "handoff-entropy.h",
+    "handoff-prep-version.cc",
+    "handoff-prep-vm.cc",
+    "handoff-prep-zbi.cc",
+    "handoff-prep.cc",
+  ]
+  public_deps = [ ":headers" ]
+  deps = [
+    "//sdk/lib/fit",
+    "//sdk/lib/zbi-format",
+    "//src/lib/elfldltl",
+    "//src/lib/llvm-profdata",
+    "//src/lib/stdbind",
+    "//src/lib/symbolizer-markup:headers",
+    "//src/lib/zbitl",
+    "//zircon/kernel/lib/arch",
+    "//zircon/kernel/lib/boot-options",
+    "//zircon/kernel/lib/code-patching",
+    "//zircon/kernel/lib/crypto:crypto-entropy-src",
+    "//zircon/kernel/lib/instrumentation",
+    "//zircon/kernel/lib/ktl",
+    "//zircon/kernel/lib/libc",
+    "//zircon/kernel/phys/address-space",
+    "//zircon/kernel/phys/allocation",
+    "//zircon/kernel/phys/elf",
+    "//zircon/kernel/phys/handoff",
+    "//zircon/kernel/phys/lib/memalloc",
+    "//zircon/kernel/phys/output",
+    "//zircon/kernel/phys/runtime",
+    "//zircon/system/ulib/explicit-memory",
+    "//zircon/system/ulib/fbl",
+    "//zircon/system/ulib/region-alloc:headers",
+    "//zircon/system/ulib/uart",
+  ]
+}
+
+phys_zbi_test("zbi-handoff-entropy-test") {
+  non_rust_deps = [ ":handoff-entropy-test.cpp" ]
+}
+
+source_set("handoff-entropy-test.cpp") {
+  visibility = [ ":*" ]
+  testonly = true
+  sources = [
+    "handoff-entropy-test.cc",
+    "handoff-entropy.cc",
+    "handoff-entropy.h",
+  ]
+  deps = [
+    "//src/lib/zbitl",
+    "//zircon/kernel/lib/boot-options",
+    "//zircon/kernel/lib/crypto:crypto-entropy-src",
+    "//zircon/kernel/lib/ktl",
+    "//zircon/kernel/lib/libc",
+    "//zircon/kernel/lib/unittest",
+    "//zircon/kernel/phys/output",
+    "//zircon/kernel/phys/test:phys-unittest",
+    "//zircon/system/ulib/explicit-memory",
+  ]
+}
+
+group("tests") {
+  testonly = true
+  deps = [ ":zbi-handoff-entropy-test" ]
+}
