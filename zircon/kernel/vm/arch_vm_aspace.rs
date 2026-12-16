@@ -936,39 +936,3 @@ zr::static_assert!(
 zr::static_assert!(
     core::mem::align_of::<ArchMmuFlags>() == core::mem::align_of::<bindings::arch_mmu_flags_t>()
 );
-
-/// C++ FFI entry point for `ArchVmAspace::Query`.
-///
-/// Only called by `zircon/kernel/arch/riscv64/mp.cc`.
-///
-/// # Safety
-///
-/// - `aspace` must be a valid, non-null, properly aligned reference to a live `ArchVmAspace` that
-///   is not concurrently destroyed for the duration of this call.
-/// - If non-null, `paddr` and `mmu_flags` must be properly aligned (`align_of::<PAddr>()` and
-///   `align_of::<ArchMmuFlags>()`), valid for writes without concurrent access for the duration of
-///   this call, and must not alias `*aspace` or each other.
-// SAFETY: `rust_arch_vm_aspace_query` is a unique linker symbol matching `<vm/arch_vm_aspace.h>`.
-#[cfg(target_arch = "riscv64")]
-#[unsafe(no_mangle)]
-unsafe extern "C" fn rust_arch_vm_aspace_query(
-    aspace: &ArchVmAspace,
-    vaddr: usize,
-    paddr: *mut PAddr,
-    mmu_flags: *mut ArchMmuFlags,
-) -> zx_types::zx_status_t {
-    Status::result_into_raw(aspace.query(vaddr).map(|(pa, flags)| {
-        if !paddr.is_null() {
-            // SAFETY: Caller guarantees non-null `paddr` is aligned, valid for writes without
-            // concurrent access for this call, and non-aliasing; `ptr::write` avoids forming
-            // `&mut PAddr` to uninitialized storage.
-            unsafe { paddr.write(pa) };
-        }
-        if !mmu_flags.is_null() {
-            // SAFETY: Caller guarantees non-null `mmu_flags` is aligned, valid for writes without
-            // concurrent access for this call, and non-aliasing; `ptr::write` avoids forming
-            // `&mut ArchMmuFlags` to uninitialized storage.
-            unsafe { mmu_flags.write(flags) };
-        }
-    }))
-}

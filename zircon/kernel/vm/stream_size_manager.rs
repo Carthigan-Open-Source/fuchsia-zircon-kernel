@@ -16,7 +16,6 @@ use fbl::{
 use ksync::{KMutex, KMutexGuard, LockToken, PhantomMutex, guarded};
 use pin_init::{PinInit, pin_data, pin_init, pinned_drop};
 use zx_status::Status;
-use zx_types::{ZX_OK, zx_status_t};
 
 /// Tag for the write queue in `StreamSizeManager`.
 struct WriteQueueTag;
@@ -804,28 +803,6 @@ impl StreamSizeManager {
 }
 
 // C FFI exports for C++ callers
-
-/// Creates a new `StreamSizeManager` via C FFI.
-///
-/// # Safety
-///
-/// `out_ptr` must be a valid, writable pointer to receive the raw `StreamSizeManager` pointer.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_stream_size_manager_create(
-    stream_size: u64,
-    out_ptr: *mut *mut StreamSizeManager,
-) -> zx_status_t {
-    match StreamSizeManager::create(stream_size) {
-        Ok(mgr) => {
-            // SAFETY: Caller guarantees `out_ptr` is valid and writable.
-            unsafe {
-                *out_ptr = RefPtr::into_raw(mgr).cast_mut();
-            }
-            ZX_OK
-        }
-        Err(status) => status.into_raw(),
-    }
-}
 
 /// Recycles a `StreamSizeManager` raw pointer when its reference count drops to zero.
 ///

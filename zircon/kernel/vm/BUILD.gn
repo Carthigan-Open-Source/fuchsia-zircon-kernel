@@ -310,13 +310,10 @@ kernel_bindgen_crate("page-source-bindings") {
   edition = "2024"
   notice_year = 2026
   type_allowlist = [
-    "PageSource",
     "PageSourceProperties",
     "page_request_type",
   ]
-  opaque_types = [ "PageSource" ]
   rustified_enum = [ "page_request_type" ]
-  function_blocklist = [ "PageSource_.*" ]
   additional_bindgen_flags = [ "--no-recursive-allowlist" ]
   raw_lines = [ "#![no_std]" ]
   expect_lints = [ "non_camel_case_types" ]

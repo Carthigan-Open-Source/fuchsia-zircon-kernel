@@ -7,13 +7,7 @@
 #ifndef ZIRCON_KERNEL_VM_INCLUDE_VM_PAGE_SOURCE_H_
 #define ZIRCON_KERNEL_VM_INCLUDE_VM_PAGE_SOURCE_H_
 
-#include <zircon/compiler.h>
-#include <zircon/types.h>
-
-#include <fbl/recycler.h>
-#include <fbl/ref_counted.h>
-#include <kernel/mutex.h>
-#include <ktl/optional.h>
+#include <stdint.h>
 
 // At the high level the goal of the objects here is to
 // 1. Trigger external entities to do work based on VMO operations, such as asking a pager to supply
@@ -55,12 +49,8 @@
 // refer to out of scope stack variables.
 //
 // PageSource, PageRequest, LazyPageRequest and MultiPageRequest are implemented in Rust (see
-// page_source.rs). The C++ PageSource class below is a shell that forwards to the Rust
-// implementation.
-// PageProvider is a Rust trait and has no C++ counterpart.
-
-class PageRequest;
-class PageSource;
+// page_source.rs); PageProvider is a Rust trait. This header holds only the shared enum and
+// properties definitions imported by page-source-bindings.
 
 // The different types of page requests that can exist.
 enum page_request_type : uint32_t {
@@ -91,106 +81,6 @@ struct PageSourceProperties {
 
   // For every entry, if true the PageSource supports the given |page_request_type|.
   const bool supports_request_type[page_request_type::COUNT];
-};
-
-extern "C" {
-// Rust PageSource methods exposed to C++. See page_source.rs.
-void rust_page_source_recycle(PageSource* src);
-void rust_page_source_on_pages_failed(PageSource* src, uint64_t offset, uint64_t len,
-                                      zx_status_t error_status);
-bool rust_page_source_is_valid_internal_failure_code(zx_status_t error_status) __PURE;
-void rust_page_source_detach(PageSource* src);
-void rust_page_source_close(PageSource* src);
-PageSourceProperties rust_page_source_properties(const PageSource* src) __PURE;
-Lock<Mutex>* rust_page_source_paged_vmo_lock(PageSource* src);
-bool rust_page_source_get_provider_koid(const PageSource* src, zx_koid_t* out_koid);
-}
-
-// A page source is responsible for fulfilling page requests from a VMO with backing pages.
-// The PageSource class mostly contains generic functionality around managing
-// the lifecycle of VMO page requests. The PageSource contains an reference to a PageProvider
-// implementation, which is responsible for actually providing the pages. (E.g. for VMOs backed by a
-// userspace pager, the PageProvider is a PagerProxy instance which talks to the userspace pager
-// service.)
-//
-// The synchronous fulfillment of requests is fairly straightforward, with direct calls
-// from the vm object to the PageSource to the PageProvider.
-//
-// For asynchronous requests, the lifecycle is as follows:
-//   1) A vm object requests a page with PageSource::GetPage.
-//   2) PageSource starts tracking the request's PageRequest and then
-//      forwards the request to PageProvider::SendAsyncRequest.
-//   3) The caller waits for the request with PageRequest::Wait.
-//   4) At some point, whatever is backing the PageProvider provides pages
-//      to the vm object (e.g. with `VmObjectPaged::supply_pages`).
-//   5) The vm object calls `PageSource::on_pages_supplied`, which signals
-//      any PageRequests that have been fulfilled.
-//   6) The caller wakes up and queries the vm object again, by which
-//      point the requested page will be present.
-//
-// For a contiguous VMO requesting physical pages back, step 4 above just frees the pages from some
-// other use, and step 6 finds the requested pages available, but not yet present in the VMO,
-// similar to what can happen with a normal PageProvider where pages can be read and then
-// decommitted before the caller queries the vm object again.
-
-// Object which provides pages to a vm_object.
-class PageSource final : public fbl::RefCounted<PageSource>, public fbl::Recyclable<PageSource> {
- public:
-  PageSource() = delete;
-
-  // Fails outstanding page requests in the range [offset, offset + len). Events associated with the
-  // failed page requests are signaled with the |error_status|, and any waiting threads are
-  // unblocked.
-  void OnPagesFailed(uint64_t offset, uint64_t len, zx_status_t error_status) {
-    rust_page_source_on_pages_failed(this, offset, len, error_status);
-  }
-
-  // Returns true if |error_status| is a valid provider failure error code, which can be used with
-  // |OnPagesFailed|.
-  //
-  // This returns true for every error code that PageSource::is_valid_external_failure_code (in
-  // page_source.rs) returns true for, plus any additional error codes that are valid as an
-  // internal PageProvider status but not valid for ZX_PAGER_OP_FAIL.
-  //
-  // ZX_ERR_NO_MEMORY will return true, unlike
-  // PageSource::is_valid_external_failure_code(Status::NO_MEMORY) which returns false.
-  //
-  // Not every error code is supported, since these errors can get returned via a zx_vmo_read() or a
-  // zx_vmo_op_range(), if those calls resulted in a page fault.  So the |error_status| should be a
-  // supported return error code for those syscalls.  An error code need not be specifiable via
-  // ZX_PAGER_OP_FAIL for this function to return true.
-  static bool IsValidInternalFailureCode(zx_status_t error_status) {
-    return rust_page_source_is_valid_internal_failure_code(error_status);
-  }
-
-  // Detaches the source from the VMO. All future calls into the page source will fail. All
-  // pending read transactions are aborted. Pending flush transactions will still
-  // be serviced.
-  void Detach() { rust_page_source_detach(this); }
-
-  // Closes the source. Will call Detach() if the source is not already detached. All pending
-  // transactions will be aborted and all future calls will fail.
-  void Close() { rust_page_source_close(this); }
-
-  // The returned properties can assumed to be const and never change. As such the caller may cache
-  // them.
-  PageSourceProperties properties() const { return rust_page_source_properties(this); }
-
-  // Method for the VmCowPages to retrieve the lock for paged VMOs.
-  // See the Rust `DeferredOps` (vm_cow_pages/mod.rs).
-  Lock<Mutex>* paged_vmo_lock() { return rust_page_source_paged_vmo_lock(this); }
-
-  // Retrieves any koid for the linked page provider.
-  ktl::optional<zx_koid_t> GetProviderKoid() const {
-    zx_koid_t koid;
-    if (!rust_page_source_get_provider_koid(this, &koid)) {
-      return ktl::nullopt;
-    }
-    return koid;
-  }
-
-  // The object is allocated and freed by Rust once the last reference is dropped.
-  void fbl_recycle() { rust_page_source_recycle(this); }
 };
 
 #endif  // ZIRCON_KERNEL_VM_INCLUDE_VM_PAGE_SOURCE_H_

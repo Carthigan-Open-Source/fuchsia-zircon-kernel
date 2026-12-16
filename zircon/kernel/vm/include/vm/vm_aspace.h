@@ -67,14 +67,8 @@ class VmAspace : public fbl::RefCounted<VmAspace>, public fbl::Recyclable<VmAspa
   // RefPtr is destroyed.
   zx_status_t Destroy();
 
-  // simple accessors
-  ArchVmAspace& arch_aspace();
-
   // Returns true if the address space has been destroyed.
   bool is_destroyed() const;
-
-  // accessor for singleton kernel address space
-  static VmAspace* kernel_aspace();
 
  private:
   VmAspace() = delete;
@@ -96,13 +90,8 @@ VmAspace* rust_vm_aspace_create_with_opts(vaddr_t base, size_t size, VmAspace::T
                                           const char (*name)[ZX_MAX_NAME_LEN],
                                           VmAspace::ShareOpt share_opt);
 zx_status_t rust_vm_aspace_destroy(VmAspace* aspace);
-VmAspace* rust_vm_aspace_kernel_aspace();
-ArchVmAspace* rust_vm_aspace_arch_aspace(VmAspace* aspace);
 bool rust_vm_aspace_is_destroyed(const VmAspace* aspace);
 }
-
-inline ArchVmAspace& VmAspace::arch_aspace() { return *rust_vm_aspace_arch_aspace(this); }
-inline VmAspace* VmAspace::kernel_aspace() { return rust_vm_aspace_kernel_aspace(); }
 
 inline fbl::RefPtr<VmAspace> VmAspace::Create(vaddr_t base, size_t size, Type type,
                                               const char (&name)[ZX_MAX_NAME_LEN],

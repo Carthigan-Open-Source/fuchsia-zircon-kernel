@@ -108,9 +108,6 @@ class VmObject : public fbl::ContainableBaseClasses<
   // Used to hold a zircon koid for Dispatcher-wrapped VMOs.
   uint64_t user_id() const;
 
-  // Returns the maximum possible size of a VMO.
-  static size_t max_size() { return MAX_SIZE; }
-
   // Extend this enum when new child types are supported with zx_vmo_create_child().
   // All SNAPSHOT* types are reported as kCowClone, because they all implement CoW semantics, albeit
   // in different ways to provide different guarantees.

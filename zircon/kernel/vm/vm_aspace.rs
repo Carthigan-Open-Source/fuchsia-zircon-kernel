@@ -2115,16 +2115,6 @@ extern "C" fn rust_vm_aspace_destroy(this: &VmAspace) -> Result<(), Status> {
 }
 
 #[unsafe(no_mangle)]
-extern "C" fn rust_vm_aspace_kernel_aspace() -> *mut VmAspace {
-    KERNEL_ASPACE.as_ptr()
-}
-
-#[unsafe(no_mangle)]
-extern "C" fn rust_vm_aspace_arch_aspace(this: &VmAspace) -> &ArchVmAspace {
-    this.arch_aspace()
-}
-
-#[unsafe(no_mangle)]
 extern "C" fn rust_vm_aspace_is_destroyed(this: &VmAspace) -> bool {
     this.is_destroyed()
 }

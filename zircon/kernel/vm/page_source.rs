@@ -1132,19 +1132,6 @@ impl PageSource {
         unsafe { Pin::new_unchecked(request.overlap.get_mut_unchecked(token)) }
     }
 
-    /// Domain-specific conversion: constructs a `&PageSource` from a raw pointer.
-    ///
-    /// # Safety
-    ///
-    /// `ptr` must be a valid, non-null pointer to an initialized `PageSource` that remains live for
-    /// the lifetime `'a`.
-    pub unsafe fn from_raw_ref<'a>(ptr: *const bindings::PageSource) -> &'a Self {
-        let ptr: *const Self = ptr.cast();
-        // SAFETY: The C++ `PageSource` shell is the storage of the Rust `PageSource` at offset 0,
-        // and the caller guarantees `ptr` is valid for `'a`.
-        unsafe { ptr.as_ref_unchecked() }
-    }
-
     /// Returns whether this `PageSource`'s `paged_vmo_lock` is held by the current thread.
     ///
     /// Intended for `debug_assert!`s that both document and check a caller's obligation to hold
@@ -2408,78 +2395,6 @@ impl MultiPageRequest {
         !unsafe { self.anonymous.get().as_ref_unchecked() }.is_active()
             && !self.read_active.get()
             && !self.dirty_active.get()
-    }
-}
-
-/// Recycles a `PageSource` when its reference count drops to zero.
-///
-/// # Safety
-///
-/// `src` must be a valid pointer to a `PageSource` (allocated by `PageSource::create` and exported
-/// via `RefPtr::into_raw`) whose reference count has reached zero.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_page_source_recycle(src: *mut PageSource) {
-    // SAFETY: The caller guarantees `src` is valid and its reference count has reached zero.
-    unsafe { PageSource::recycle(NonNull::new_unchecked(src)) };
-}
-
-/// FFI for `PageSource::on_pages_failed`.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_page_source_on_pages_failed(
-    src: &PageSource,
-    offset: u64,
-    len: u64,
-    error_status: zx_status_t,
-) {
-    src.on_pages_failed(offset, len, Status::err_from_raw(error_status));
-}
-
-/// FFI for `PageSource::is_valid_internal_failure_code`.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_page_source_is_valid_internal_failure_code(
-    error_status: zx_status_t,
-) -> bool {
-    Status::try_from_raw(error_status).is_some_and(PageSource::is_valid_internal_failure_code)
-}
-
-/// FFI for `PageSource::detach`.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_page_source_detach(src: &PageSource) {
-    src.detach();
-}
-
-/// FFI for `PageSource::close`.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_page_source_close(src: &PageSource) {
-    src.close();
-}
-
-/// FFI for `PageSource::properties`.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_page_source_properties(src: &PageSource) -> PageSourceProperties {
-    src.properties()
-}
-
-/// FFI for `PageSource::paged_vmo_lock`.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_page_source_paged_vmo_lock(
-    src: &PageSource,
-) -> *mut KMutex<PagedVmoMutexClass, TrackedMutex> {
-    zr::ToMutPtr::to_mut_ptr(src.paged_vmo_lock())
-}
-
-/// FFI for `PageSource::get_provider_koid`. Returns false if the provider has no koid.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_page_source_get_provider_koid(
-    src: &PageSource,
-    out_koid: &mut MaybeUninit<zx_koid_t>,
-) -> bool {
-    match src.get_provider_koid() {
-        Some(koid) => {
-            out_koid.write(koid);
-            true
-        }
-        None => false,
     }
 }
 

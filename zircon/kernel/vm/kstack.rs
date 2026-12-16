@@ -15,8 +15,8 @@ use super::vm_object_paged::VmObjectPaged;
 use crate::counters::define_kcounter;
 use crate::thread_stack::internal::STACK_GUARD_REGION_SIZE;
 use boot_options::BootOptions;
-use core::ffi::{c_int, c_void};
-use core::mem::{DropGuard, MaybeUninit};
+use core::ffi::c_void;
+use core::mem::DropGuard;
 use core::ops::Deref;
 use core::ptr;
 use debug::{dprintf, ltracef};
@@ -24,7 +24,7 @@ use fbl::{NameArray, RefPtr};
 use kprint::kprint;
 use phys_handoff::ZirconAbiSpecStack;
 use zx_status::Status;
-use zx_types::{ZX_MAX_NAME_LEN, zx_status_t};
+use zx_types::ZX_MAX_NAME_LEN;
 
 #[cfg(all(sanitize = "safestack", not(target_arch = "x86_64")))]
 compile_error!("SafeStack in kernel supported only for x86; use ShadowCallStack");
@@ -429,71 +429,4 @@ impl Drop for KernelStack {
         let result = self.teardown();
         debug_assert!(result.is_ok(), "KernelStack::teardown returned {:?}", result);
     }
-}
-
-// FFI entry points for C++ callers in <vm/kstack.h>.
-
-/// Constructs a `KernelStack` in place, in its pre-init() state.
-#[unsafe(no_mangle)]
-extern "C" fn rust_kernel_stack_construct(stack: &mut MaybeUninit<KernelStack>) {
-    stack.write(KernelStack::default());
-}
-
-/// Destroys a `KernelStack` in place, calling teardown() first.
-///
-/// # Safety
-///
-/// `stack` must point to a valid, initialized `KernelStack` that is not used afterwards.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn rust_kernel_stack_destroy(stack: *mut KernelStack) {
-    // SAFETY: The caller guarantees that `stack` points to a valid, initialized `KernelStack`
-    // that is not used again.
-    unsafe { ptr::drop_in_place(stack) };
-}
-
-/// Forwards `KernelStack::Init`.
-#[unsafe(no_mangle)]
-extern "C" fn rust_kernel_stack_init(stack: &mut KernelStack) -> zx_status_t {
-    Status::result_into_raw(stack.init())
-}
-
-/// Forwards `KernelStack::DumpInfo`.
-#[unsafe(no_mangle)]
-extern "C" fn rust_kernel_stack_dump_info(stack: &KernelStack, debug_level: c_int) {
-    // `dprintf` prints every level at or below the enabled one, so a negative level always
-    // prints, like `CRITICAL`.
-    stack.dump_info(u32::try_from(debug_level).unwrap_or(debug::dprintf::CRITICAL));
-}
-
-/// Forwards `KernelStack::Teardown`.
-#[unsafe(no_mangle)]
-extern "C" fn rust_kernel_stack_teardown(stack: &mut KernelStack) -> zx_status_t {
-    Status::result_into_raw(stack.teardown())
-}
-
-/// Forwards `KernelStack::top`.
-#[unsafe(no_mangle)]
-extern "C" fn rust_kernel_stack_top(stack: &KernelStack) -> usize {
-    stack.top()
-}
-
-/// Forwards `KernelStack::unsafe_base`.
-#[cfg(sanitize = "safestack")]
-#[unsafe(no_mangle)]
-extern "C" fn rust_kernel_stack_unsafe_base(stack: &KernelStack) -> usize {
-    stack.unsafe_base()
-}
-
-/// Forwards `KernelStack::unsafe_top`.
-#[cfg(sanitize = "safestack")]
-#[unsafe(no_mangle)]
-extern "C" fn rust_kernel_stack_unsafe_top(stack: &KernelStack) -> usize {
-    stack.unsafe_top()
-}
-
-/// Forwards `KernelStack::shadow_call_base`.
-#[cfg(sanitize = "shadow-call-stack")]
-#[unsafe(no_mangle)]
-extern "C" fn rust_kernel_stack_shadow_call_base(stack: &KernelStack) -> usize {
-    stack.shadow_call_base()
 }
