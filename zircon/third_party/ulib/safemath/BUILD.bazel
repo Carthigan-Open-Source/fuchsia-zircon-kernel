@@ -4,10 +4,7 @@
 
 load("@rules_cc//cc:cc_library.bzl", "cc_library")
 
-package(
-    default_applicable_licenses = ["//:license"],
-    default_visibility = ["//visibility:public"],
-)
+package(default_applicable_licenses = ["//:license"])
 
 cc_library(
     name = "safemath",
@@ -33,4 +30,5 @@ cc_library(
         "include/safemath/wrapping_math.h",
     ],
     includes = ["include"],
+    visibility = ["//:__subpackages__"],
 )
