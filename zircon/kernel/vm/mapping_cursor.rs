@@ -328,4 +328,18 @@ mod tests {
         expect_eq!(cursor.size(), 0);
         expect_eq!(cursor.page_remaining(), 2 * PAGE_SIZE);
     }
+
+    /// Verifies that consuming the last page at the top of the address space does not overflow.
+    #[test]
+    fn mapping_cursor_top_page() {
+        let top_page = usize::MAX - PAGE_SIZE + 1;
+        let paddrs = [PAddr(0x1000)];
+        let mut cursor = MappingCursor::new(&paddrs, PAGE_SIZE, VAddr(top_page));
+        expect_eq!(cursor.size(), PAGE_SIZE);
+        expect_eq!(cursor.vaddr().0, top_page);
+        // The cursor's vaddr wraps to 0 here; consuming the top page must not overflow.
+        cursor.consume(PAGE_SIZE);
+        expect_eq!(cursor.size(), 0);
+        expect_eq!(cursor.vaddr().0, 0);
+    }
 }

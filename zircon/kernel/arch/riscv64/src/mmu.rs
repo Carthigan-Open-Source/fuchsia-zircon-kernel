@@ -13,9 +13,10 @@ use super::asid_allocator::*;
 use super::vm::is_kernel_address;
 use super::{KERNEL_ASPACE_BASE, KERNEL_ASPACE_SIZE};
 use crate::counters;
-use crate::kernel::types::PAddr;
+use crate::kernel::types::{PAddr, VAddr};
 use crate::top::handoff::{KernelPhysicalAddressOf, physmap_base, physmap_size};
 use crate::vm::arch_vm_aspace::*;
+use crate::vm::mapping_cursor::MappingCursor;
 use crate::vm::page::{VmPage, VmPageDoublyLinkedList, VmPagePtr};
 use crate::vm::page_state::VmPageState;
 use crate::vm::physmap::{is_physmap_phys_addr, paddr_to_physmap_ptr};
@@ -1182,54 +1183,6 @@ enum AspaceRole {
     Unified = 3,
 }
 
-/// Helper struct for tracking physical and virtual address ranges during mapping.
-struct MappingCursor<'a> {
-    paddrs: &'a [PAddr],
-    paddr_idx: usize,
-    paddr_consumed: usize,
-    page_size: usize,
-    /// Address of the next chunk to map. Wraps to 0 after the last chunk of a range that ends
-    /// at 2^64, so only meaningful while `size` is non-zero.
-    vaddr: usize,
-    size: usize,
-}
-
-impl<'a> MappingCursor<'a> {
-    pub fn new(paddrs: &'a [PAddr], page_size: usize, vaddr: usize) -> Self {
-        let size = page_size * paddrs.len();
-        Self { paddrs, paddr_idx: 0, paddr_consumed: 0, page_size, vaddr, size }
-    }
-
-    pub fn consume(&mut self, ps: usize) {
-        debug_assert!(self.size >= ps);
-        self.paddr_consumed += ps;
-        debug_assert!(self.paddr_consumed <= self.page_size);
-        if self.paddr_consumed == self.page_size {
-            self.paddr_idx += 1;
-            self.paddr_consumed = 0;
-        }
-        self.vaddr = self.vaddr.wrapping_add(ps);
-        self.size -= ps;
-    }
-
-    pub fn paddr(&self) -> u64 {
-        debug_assert!(self.paddr_consumed < self.page_size);
-        self.paddrs[self.paddr_idx].0 as u64 + self.paddr_consumed as u64
-    }
-
-    pub fn page_remaining(&self) -> usize {
-        self.page_size - self.paddr_consumed
-    }
-
-    pub fn vaddr(&self) -> usize {
-        self.vaddr
-    }
-
-    pub fn size(&self) -> usize {
-        self.size
-    }
-}
-
 /// Splits a large page table entry (1 GiB or 2 MiB) into a child page table of next-level entries.
 ///
 /// # Safety
@@ -1650,7 +1603,7 @@ unsafe fn map_page_table(
     aspace: &LockedAspace<'_, '_>,
 ) -> Result<(), Status> {
     let block_size = page_size_per_level(level);
-    let mut index = vaddr_to_index(cursor.vaddr(), level);
+    let mut index = vaddr_to_index(cursor.vaddr().0, level);
 
     while index < NUM_PAGE_TABLE_ENTRIES && cursor.size() != 0 {
         // SAFETY: index is within bounds [0..512) of page_table.
@@ -1658,8 +1611,8 @@ unsafe fn map_page_table(
 
         // If we're at an unaligned address, and not trying to map a block larger than 1GB,
         // recurse one more level of the page table tree.
-        let level_valigned = (cursor.vaddr() & (block_size - 1)) == 0;
-        let level_paligned = (cursor.paddr() & (block_size as u64 - 1)) == 0;
+        let level_valigned = (cursor.vaddr().0 & (block_size - 1)) == 0;
+        let level_paligned = (cursor.paddr().0 & (block_size - 1)) == 0;
         if !level_valigned || !level_paligned || cursor.page_remaining() < block_size || level > 2 {
             let page_table_paddr: u64;
             let next_page_table: *mut Pte;
@@ -1732,7 +1685,8 @@ unsafe fn map_page_table(
                 )?;
             }
         } else {
-            let new_pte = paddr_to_pte(cursor.paddr()) | attrs;
+            let paddr = cursor.paddr().0 as u64;
+            let new_pte = paddr_to_pte(paddr) | attrs;
             let valid = pte_is_valid(pte);
 
             if valid && existing_action == ExistingEntryAction::Error {
@@ -1741,7 +1695,7 @@ unsafe fn map_page_table(
                 // Empty case to simplify the other branches.
             } else if valid
                 && existing_action == ExistingEntryAction::Upgrade
-                && pte_paddr(pte) == cursor.paddr()
+                && pte_paddr(pte) == paddr
             {
                 // Doing an upgrade of an existing entry where the output address is not
                 // changing.  This is just a protect, which we can skip if either nothing is
@@ -1752,7 +1706,7 @@ unsafe fn map_page_table(
                     unsafe {
                         core::ptr::write_volatile(page_table.add(index), new_pte);
                     }
-                    cm.as_mut().flush_entry(cursor.vaddr(), Flush::Terminal);
+                    cm.as_mut().flush_entry(cursor.vaddr().0, Flush::Terminal);
                 }
             } else {
                 // Either no current entry, or we are replacing an existing entry with a
@@ -1766,7 +1720,7 @@ unsafe fn map_page_table(
                     unsafe {
                         core::ptr::write_volatile(page_table.add(index), 0);
                     }
-                    cm.as_mut().flush_entry(cursor.vaddr(), Flush::Terminal);
+                    cm.as_mut().flush_entry(cursor.vaddr().0, Flush::Terminal);
                     // Must force the flush to happen now, before installing the new entry.
                     // This will also ensure the page table entries we wrote will be visible
                     // before we install it.
@@ -1784,12 +1738,12 @@ unsafe fn map_page_table(
                     // would only get a spurious page fault.  However, since spurious PFs are
                     // not tolerated in the kernel, we want to do a full flush via the
                     // ConsistencyManager for kernel addresses.
-                    cm.as_mut().flush_entry(cursor.vaddr(), Flush::Terminal);
+                    cm.as_mut().flush_entry(cursor.vaddr().0, Flush::Terminal);
                 } else {
                     // Perform a local sfence.vma on the single page in the local asid.  If
                     // another cpu were to page fault on this user address, it will sfence.vma
                     // in its PF handler.
-                    riscv64_tlb_flush_address_one_asid(cursor.vaddr(), aspace.asid());
+                    riscv64_tlb_flush_address_one_asid(cursor.vaddr().0, aspace.asid());
                     CM_LOCAL_PAGE_INVALIDATE.add(1);
                 }
             }
@@ -1819,8 +1773,7 @@ unsafe fn map_pages(
     let attrs = mmu_flags_to_pte_attr(mmu_flags, aspace.is_kernel());
     let ro = (mmu_flags & (ARCH_MMU_FLAG_PERM_RWX_MASK as u32)) == (ARCH_MMU_FLAG_PERM_READ as u32);
     stack_pin_init!(let cm = ConsistencyManager::new(aspace));
-    let mut cursor = MappingCursor::new(paddrs, page_size, vaddr);
-    let total_size = cursor.size();
+    let mut cursor = MappingCursor::new(paddrs, page_size, VAddr(vaddr));
     // SAFETY: the table passed here is page-aligned with NUM_PAGE_TABLE_ENTRIES
     // entries -- either the root table the aspace owns or the child reached via
     // `paddr_to_physmap` from the non-leaf PTE just read -- which is what the
@@ -1843,7 +1796,7 @@ unsafe fn map_pages(
 
     if let Err(err) = result {
         core::hint::cold_path();
-        let rollback_size = total_size - cursor.size();
+        let rollback_size = cursor.processed_range().size();
         if rollback_size > 0 {
             // SAFETY: the table passed here is page-aligned with NUM_PAGE_TABLE_ENTRIES
             // entries -- either the root table the aspace owns or the child reached via
@@ -3723,20 +3676,6 @@ mod tests {
         assert_true!(cm.full_flush);
     }
 
-    /// Test that consuming the last page at the top of the address space does not overflow.
-    #[test]
-    fn test_mapping_cursor_top_page() {
-        let top_page = usize::MAX - page::SIZE + 1;
-        let paddrs = [PAddr(0x1000)];
-        let mut cursor = MappingCursor::new(&paddrs, page::SIZE, top_page);
-        assert_eq!(cursor.size(), page::SIZE);
-        assert_eq!(cursor.vaddr(), top_page);
-        // The cursor's vaddr wraps to 0 here; consuming the top page must not overflow.
-        cursor.consume(page::SIZE);
-        assert_eq!(cursor.size(), 0);
-        assert_eq!(cursor.vaddr(), 0);
-    }
-
     /// Test `ExistingEntryAction::Upgrade` read-only flush behavior.
     #[test]
     fn test_upgrade_ro_output_addr_bbm() {
@@ -3797,7 +3736,7 @@ mod tests {
                 expect_eq!(cm.tracker.num_pending_tlb_runs, 1);
 
                 let paddrs = [pa0];
-                let mut cursor = MappingCursor::new(&paddrs, page::SIZE, VA);
+                let mut cursor = MappingCursor::new(&paddrs, page::SIZE, VAddr(VA));
                 // SAFETY: `top_table` is the root translation table protected by `guard`.
                 expect_ok!(unsafe {
                     map_page_table(
@@ -3832,7 +3771,7 @@ mod tests {
                 expect_eq!(cm.tracker.num_pending_tlb_runs, 1);
 
                 let paddrs = [pa1];
-                let mut cursor = MappingCursor::new(&paddrs, page::SIZE, VA);
+                let mut cursor = MappingCursor::new(&paddrs, page::SIZE, VAddr(VA));
                 // SAFETY: `top_table` is the root translation table protected by `guard`.
                 expect_ok!(unsafe {
                     map_page_table(
