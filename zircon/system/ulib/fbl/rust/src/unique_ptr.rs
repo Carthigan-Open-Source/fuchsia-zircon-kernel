@@ -15,7 +15,7 @@ use kalloc::AllocError;
 /// T must implement the `Recyclable` trait to define how the object is destroyed.
 /// This allows `UniquePtr` to manage both Rust-allocated objects and C++-allocated
 /// objects.
-#[repr(C)]
+#[repr(transparent)]
 pub struct UniquePtr<T>
 where
     T: Recyclable,
