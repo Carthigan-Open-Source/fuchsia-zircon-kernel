@@ -26,8 +26,8 @@ use super::vm_cow_pages::{
 use super::vm_object::{
     CacheOpType, ChildType, EvictionHint, RangeChangeOp, Resizability, SnapshotType, SupplyOptions,
     UnmanagedVmoPtr, VmObject, VmObjectChildListLockClass, VmObjectInterface, VmObjectInterfaceExt,
-    VmObjectLockClass, VmObjectMutex, VmObjectReadWriteOptions, field_align, field_size, sealed,
-    zx_pager_vmo_stats_t, zx_vmo_lock_state_t,
+    VmObjectLockClass, VmObjectMutex, VmObjectReadWriteOptions, sealed, zx_pager_vmo_stats_t,
+    zx_vmo_lock_state_t,
 };
 use super::vm_page_list::{VmPageList, VmPageSpliceList};
 use super::{fault, pmm};
@@ -55,7 +55,6 @@ use ksync::{KCell, KMutexGuard, LockToken};
 use pin_init::{
     PinInit, pin_data, pin_init, pin_init_from_closure, stack_pin_init, stack_try_pin_init,
 };
-use vm_object_paged_bindings as bindings;
 use zx_status::Status;
 use zx_types::{ZX_CACHE_POLICY_MASK, zx_koid_t};
 
@@ -322,20 +321,16 @@ enum CommitMode {
     Pin { write: bool },
 }
 
-/// Tag for a paged VMO's intrusive reference list (`VmObjectPaged::reference_list`),
-/// binary-compatible with C++ `VmObjectPaged::ReferenceList`
-/// (`fbl::DoublyLinkedListCustomTraits<VmObjectPaged*, ReferenceListTraits>`).
+/// Tag for a paged VMO's intrusive reference list (`VmObjectPaged::reference_list`).
 // Safety invariant: Private to this module; each `VmObjectPaged::reference_list_node_state` is
 // linked in at most one `VmObjectPaged`'s `reference_list` under the shared `VmCowPages` lock.
 struct ReferenceListTag;
 
 /// The main VM object type, based on a copy-on-write set of pages.
 ///
-/// Same layout as the C++ `VmObjectPaged` (asserted against `bindings::VmObjectPaged` and
-/// `VmObjectPagedLayout` below). Embeds `vmo` (`VmObject`) at offset 0 so `&VmObjectPaged` /
-/// `RefPtr<VmObjectPaged>` can upcast to `&VmObject` / `RefPtr<VmObject>`, and
-/// `VmObject::as_paged` / `VmObject::downcast_paged` / `VmObject::destroy_deferred` can downcast
-/// back when `is_paged()`.
+/// Embeds `vmo` (`VmObject`) at offset 0 so `&VmObjectPaged` / `RefPtr<VmObjectPaged>` can upcast
+/// to `&VmObject` / `RefPtr<VmObject>`, and `VmObject::as_paged` / `VmObject::downcast_paged` /
+/// `VmObject::destroy_deferred` can downcast back when `is_paged()`.
 ///
 /// Instances are initialized in place by `UninitVmObjectPaged::init`, in kernel-heap storage from
 /// `allocate_exposed`, and destroyed and freed by [`VmObjectPaged::destroy_deferred`]. Every field
@@ -343,14 +338,13 @@ struct ReferenceListTag;
 /// `DeferredDeleteNode`, or atomics), while `vmo.canary`, `vmo.options`, `cow_pages`, `cow_range`,
 /// and struct padding are immutable while live. `allocate_exposed` exposes full enclosing
 /// allocation provenance before publication, and [`VmObjectPaged::as_raw`] and
-/// [`VmObject::destroy_deferred`] recover that exposed provenance so C++ methods and teardown
-/// never write or deallocate through read-only `&VmObjectPaged` provenance.
-// LINT.IfChange(VmObjectPagedLayout)
+/// [`VmObject::destroy_deferred`] recover that exposed provenance so raw-pointer consumers and
+/// teardown never write or deallocate through read-only `&VmObjectPaged` provenance.
 #[derive(DoublyLinkedListContainable)]
 #[pin_data]
 #[repr(C)]
 pub struct VmObjectPaged {
-    /// Embedded private base VM object at offset 0.
+    /// Embedded base VM object at offset 0.
     #[pin]
     vmo: VmObject,
     /// Node for the owning VMO's `reference_list`, guarded by the shared `VmCowPages` lock.
@@ -409,90 +403,25 @@ pub struct VmObjectPaged {
     /// is only read and used specifically when requested by the user. See `set_user_stream_size`.
     user_stream_size: KCell<Option<RefPtr<StreamSizeManager>>, VmObjectLockClass>,
 }
-// LINT.ThenChange(
-//   //zircon/kernel/vm/include/vm/vm_object_paged.h:VmObjectPagedLayout,
-//   //zircon/kernel/vm/include/vm/vm_object_paged_layout.h:VmObjectPagedLayout,
-// )
 
-// Compile-time layout assertions against the C++ `VmObjectPaged` type via bindgen of
-// `<vm/vm_object_paged_layout.h>`.
 zr::static_assert!(VmObject::MAX_SIZE <= VmPageList::MAX_SIZE);
 zr::static_assert!(
     (ARCH_MMU_FLAG_CACHED | ZX_CACHE_POLICY_MASK as ArchMmuFlags)
         == ZX_CACHE_POLICY_MASK as ArchMmuFlags
 );
-zr::static_assert!(size_of::<VmObjectPaged>() == size_of::<bindings::VmObjectPaged>());
-zr::static_assert!(align_of::<VmObjectPaged>() == align_of::<bindings::VmObjectPaged>());
-zr::static_assert!(size_of::<VmObjectPaged>() == bindings::VmObjectPagedLayout_kSize);
-zr::static_assert!(align_of::<VmObjectPaged>() == bindings::VmObjectPagedLayout_kAlign);
 zr::static_assert!(offset_of!(VmObjectPaged, vmo) == 0);
+// The option bits of `VmObjectPaged` do not overlap `VmObject::PAGED`, the one bit that `VmObject`
+// defines.
 zr::static_assert!(
-    field_size(|v: &VmObjectPaged| &v.vmo) == bindings::VmObjectPagedLayout_kVmoSize
-);
-zr::static_assert!(
-    field_align(|v: &VmObjectPaged| &v.vmo) == bindings::VmObjectPagedLayout_kVmoAlign
-);
-zr::static_assert!(
-    offset_of!(VmObjectPaged, reference_list_node_state)
-        == bindings::VmObjectPagedLayout_kReferenceListNodeStateOffset
-);
-zr::static_assert!(
-    field_size(|v: &VmObjectPaged| &v.reference_list_node_state)
-        == bindings::VmObjectPagedLayout_kReferenceListNodeStateSize
-);
-zr::static_assert!(
-    field_align(|v: &VmObjectPaged| &v.reference_list_node_state)
-        == bindings::VmObjectPagedLayout_kReferenceListNodeStateAlign
-);
-zr::static_assert!(
-    offset_of!(VmObjectPaged, reference_list) == bindings::VmObjectPagedLayout_kReferenceListOffset
-);
-zr::static_assert!(
-    field_size(|v: &VmObjectPaged| &v.reference_list)
-        == bindings::VmObjectPagedLayout_kReferenceListSize
-);
-zr::static_assert!(
-    field_align(|v: &VmObjectPaged| &v.reference_list)
-        == bindings::VmObjectPagedLayout_kReferenceListAlign
-);
-zr::static_assert!(
-    offset_of!(VmObjectPaged, parent) == bindings::VmObjectPagedLayout_kParentOffset
-);
-zr::static_assert!(
-    field_size(|v: &VmObjectPaged| &v.parent) == bindings::VmObjectPagedLayout_kParentSize
-);
-zr::static_assert!(
-    field_align(|v: &VmObjectPaged| &v.parent) == bindings::VmObjectPagedLayout_kParentAlign
-);
-zr::static_assert!(
-    offset_of!(VmObjectPaged, cow_pages) == bindings::VmObjectPagedLayout_kCowPagesOffset
-);
-zr::static_assert!(
-    field_size(|v: &VmObjectPaged| &v.cow_pages) == bindings::VmObjectPagedLayout_kCowPagesSize
-);
-zr::static_assert!(
-    field_align(|v: &VmObjectPaged| &v.cow_pages) == bindings::VmObjectPagedLayout_kCowPagesAlign
-);
-zr::static_assert!(
-    offset_of!(VmObjectPaged, cow_range) == bindings::VmObjectPagedLayout_kCowRangeOffset
-);
-zr::static_assert!(
-    field_size(|v: &VmObjectPaged| &v.cow_range) == bindings::VmObjectPagedLayout_kCowRangeSize
-);
-zr::static_assert!(
-    field_align(|v: &VmObjectPaged| &v.cow_range) == bindings::VmObjectPagedLayout_kCowRangeAlign
-);
-zr::static_assert!(
-    offset_of!(VmObjectPaged, user_stream_size)
-        == bindings::VmObjectPagedLayout_kUserStreamSizeOffset
-);
-zr::static_assert!(
-    field_size(|v: &VmObjectPaged| &v.user_stream_size)
-        == bindings::VmObjectPagedLayout_kUserStreamSizeSize
-);
-zr::static_assert!(
-    field_align(|v: &VmObjectPaged| &v.user_stream_size)
-        == bindings::VmObjectPagedLayout_kUserStreamSizeAlign
+    (VmObjectPaged::RESIZABLE
+        | VmObjectPaged::CONTIGUOUS
+        | VmObjectPaged::SLICE
+        | VmObjectPaged::DISCARDABLE
+        | VmObjectPaged::ALWAYS_PINNED
+        | VmObjectPaged::REFERENCE
+        | VmObjectPaged::CAN_BLOCK_ON_PAGE_REQUESTS)
+        & VmObject::PAGED
+        == 0
 );
 
 // Manual `Send` and `Sync` impls are required because `reference_list_node_state`,
@@ -546,7 +475,7 @@ unsafe impl Send for VmObjectPaged {}
 // - `parent`: Wrapped in `KCell<Option<NonNull<VmObjectPaged>>, VmObjectChildListLockClass>`
 //   (`UnsafeCell`), with every read and write serialized by the singleton
 //   `VmObject::ChildListLock`.
-// - `cow_pages`: Immutable `const` `RefPtr<VmCowPages>` initialized before publication;
+// - `cow_pages`: Immutable `RefPtr<VmCowPages>` initialized before publication;
 //   `VmCowPages` internally synchronizes all concurrent accesses via its `Lock<CriticalMutex>` and
 //   atomic refcount.
 // - `cow_range`: Plain `Copy + Sync` metadata initialized before publication and never mutated
@@ -558,7 +487,7 @@ unsafe impl Send for VmObjectPaged {}
 // - Atomic refcounting and cross-thread `recycle`: Concurrent `RefPtr::from_ref`, `Clone`, and
 //   `Drop` operations across threads synchronize via `vmo.ref_count()`'s atomic counter, ensuring
 //   `VmObjectPaged::recycle` runs only after the final strong reference is released. Non-owning
-//   list walkers (`ALL_VMOS`, `ChildListLock`, and `VmCowPages` `paged_ref_`/`reference_list_`)
+//   list walkers (`ALL_VMOS`, `ChildListLock`, and `VmCowPages` `paged_ref`/`reference_list`)
 //   may still form shared borrows concurrently after `ref_count == 0` until
 //   `VmObjectPaged::destroy_deferred` unlinks under those locks; they only read immutable fields
 //   or access synchronized interior-mutable fields (`UnsafeCell`/atomics), never mutating
@@ -682,24 +611,24 @@ impl Drop for UninitVmObjectPaged {
 
 impl VmObjectPaged {
     /// `VmObject::options` bit indicating this paged VMO can be resized.
-    pub const RESIZABLE: u32 = bindings::VmObjectPaged_kResizable;
+    pub const RESIZABLE: u32 = 1u32 << 1;
     /// `VmObject::options` bit indicating this paged VMO is backed by contiguous physical memory.
-    pub const CONTIGUOUS: u32 = bindings::VmObjectPaged_kContiguous;
+    pub const CONTIGUOUS: u32 = 1u32 << 2;
     /// `VmObject::options` bit indicating this paged VMO is a child slice.
-    pub const SLICE: u32 = bindings::VmObjectPaged_kSlice;
+    pub const SLICE: u32 = 1u32 << 3;
     /// `VmObject::options` bit indicating this paged VMO's pages are discardable by the kernel.
-    pub const DISCARDABLE: u32 = bindings::VmObjectPaged_kDiscardable;
+    pub const DISCARDABLE: u32 = 1u32 << 4;
     /// `VmObject::options` bit indicating this paged VMO's pages are permanently pinned.
-    pub const ALWAYS_PINNED: u32 = bindings::VmObjectPaged_kAlwaysPinned;
+    pub const ALWAYS_PINNED: u32 = 1u32 << 5;
     /// `VmObject::options` bit indicating this paged VMO is a reference child.
-    pub const REFERENCE: u32 = bindings::VmObjectPaged_kReference;
+    pub const REFERENCE: u32 = 1u32 << 6;
     /// `VmObject::options` bit indicating operations on this VMO may block on page requests.
-    pub const CAN_BLOCK_ON_PAGE_REQUESTS: u32 = bindings::VmObjectPaged_kCanBlockOnPageRequests;
+    pub const CAN_BLOCK_ON_PAGE_REQUESTS: u32 = 1u32 << 31;
 
-    /// Domain-specific conversion: returns a raw FFI pointer for `VmObjectPaged` carrying the
+    /// Domain-specific conversion: returns a raw pointer for `VmObjectPaged` carrying the
     /// full enclosing allocation provenance exposed at construction.
     #[inline]
-    pub(super) fn as_raw(&self) -> *mut bindings::VmObjectPaged {
+    pub(super) fn as_raw(&self) -> *mut Self {
         // Recover the full allocation provenance exposed by `allocate_exposed`, rather than casting
         // `&self` directly (which carries read-only provenance over immutable fields). Every field
         // of `VmObjectPaged` and its embedded `VmObject` mutated while live resides inside
@@ -731,12 +660,10 @@ impl VmObjectPaged {
         }
         // Recover full allocation provenance exposed at `VmObjectPaged` construction.
         let ptr = core::ptr::with_exposed_provenance_mut::<Self>(ptr.addr());
-        // SAFETY: `VmObjectPaged` is `#[repr(C)]` with field-by-field layout, offset, size,
-        // alignment, and representation equivalence asserted at compile time against the C++
-        // `VmObjectPaged` via `VmObjectPagedLayout`. Forwarded from caller: `ptr` is non-null,
-        // aligned for `VmObjectPaged`, and points to a live, fully initialized heap-allocated
-        // object recyclable via `VmObjectPaged::recycle` with exposed allocation provenance and one
-        // transferred, already-adopted reference count.
+        // SAFETY: Forwarded from caller: `ptr` is non-null, aligned for `VmObjectPaged`, and
+        // points to a live, fully initialized heap-allocated `VmObjectPaged` recyclable via
+        // `VmObjectPaged::recycle` with exposed allocation provenance and one transferred,
+        // already-adopted reference count.
         Some(unsafe { RefPtr::from_raw(ptr) })
     }
 
@@ -767,19 +694,17 @@ impl VmObjectPaged {
     /// `cow_pages.maybe_dead_transition()`, as holding the `cow_pages` lock before the paged
     /// backlink is cleared guarantees).
     #[inline]
-    pub(super) unsafe fn from_raw_ref<'a>(ptr: *const bindings::VmObjectPaged) -> &'a Self {
+    pub(super) unsafe fn from_raw_ref<'a>(ptr: *const Self) -> &'a Self {
         // Recover full allocation provenance exposed at `VmObjectPaged` construction.
         let ptr = core::ptr::with_exposed_provenance::<Self>(ptr.addr());
-        // SAFETY: `VmObjectPaged` is `#[repr(C)]` with field-by-field layout, offset, size,
-        // alignment, and representation equivalence asserted at compile time against the C++
-        // `VmObjectPaged` via `VmObjectPagedLayout`, and the caller guarantees `ptr` is non-null,
-        // aligned, has exposed full allocation provenance, and points to a live, initialized
-        // `VmObjectPaged` valid for `'a` with no conflicting mutable borrows, writes to immutable
-        // fields, or invalid `AddRef` on a zero-refcount dying object.
+        // SAFETY: Forwarded from caller: `ptr` is non-null, aligned for `VmObjectPaged`, has
+        // exposed full allocation provenance, and points to a live, initialized `VmObjectPaged`
+        // valid for `'a` with no conflicting mutable borrows, writes to immutable fields, or
+        // invalid `AddRef` on a zero-refcount dying object.
         unsafe { ptr.as_ref_unchecked() }
     }
 
-    /// Returns a reference to the `VmObject` private base subobject.
+    /// Returns a reference to the `VmObject` embedded base subobject.
     #[inline]
     pub fn vmo(&self) -> &VmObject {
         &self.vmo
@@ -3044,7 +2969,7 @@ impl VmObjectPaged {
     /// Converts a `RefPtr<VmObjectPaged>` into a base `RefPtr<VmObject>`.
     #[inline]
     pub fn into_vm_object(this: RefPtr<Self>) -> RefPtr<VmObject> {
-        // SAFETY: `VmObject` is the offset-0 private base subobject of `VmObjectPaged` and shares
+        // SAFETY: `VmObject` is the offset-0 embedded base subobject of `VmObjectPaged` and shares
         // the exact same `RefCountedUpgradeable` counter (`VmObjectPaged::ref_count` forwards to
         // `VmObject::ref_count`). `VmObject::recycle` enqueues onto `DeferredDeleter`, which later
         // dispatches via `VmObject::destroy_deferred` to `VmObjectPaged::destroy_deferred` when
@@ -4600,7 +4525,7 @@ impl VmObjectInterface for VmObjectPaged {
                             // `VmObject::ChildListLock` guarding `vmo.parent`, and `self` carries
                             // full allocation provenance via `self.as_raw()`.
                             *unsafe { vmo.parent.get_mut(list_token) } =
-                                NonNull::new(self.as_raw().cast());
+                                NonNull::new(self.as_raw());
 
                             // add the new vmo as a child before we do anything, since its
                             // `destroy` expects to find it in its parent's child list
@@ -4936,7 +4861,7 @@ impl VmObjectPaged {
 // `VmObject::destroy_deferred` / `VmObjectPaged::destroy_deferred` can soundly destroy and free
 // the object through any pointer regardless of provenance. Every `VmObjectPaged` is constructed
 // in place by `UninitVmObjectPaged::init` in storage that `allocate_uninit` returned.
-// `HasRefCount::ref_count` is the single `RefCountedUpgradeable` counter of the private `VmObject`
+// `HasRefCount::ref_count` is the single `RefCountedUpgradeable` counter of the embedded `VmObject`
 // base at offset 0, shared with every `RefPtr<VmObject>` to it, so all `RefPtr`s to the object
 // agree on which release is the last and `recycle` runs exactly once per object. Forwarding to
 // `VmObject::recycle` enqueues the object on `DeferredDeleter`, which later invokes
@@ -5117,25 +5042,29 @@ extern "C" fn rust_vm_object_paged_debug_get_cow_pages(vmo: &VmObjectPaged) -> *
 // `zircon/kernel/vm/vm_object_deferred_delete_tests.cc`.
 #[cfg(ktest)]
 #[unsafe(no_mangle)]
-extern "C" fn rust_vm_object_paged_test_create(size: u64) -> *mut VmObjectPaged {
-    VmObjectPaged::create(0, 0, size).map_or(core::ptr::null_mut(), VmObjectPaged::into_raw)
+extern "C" fn rust_vm_object_paged_test_create(size: u64) -> *mut vm_object_bindings::VmObject {
+    VmObjectPaged::create(0, 0, size)
+        .map_or(core::ptr::null_mut(), |vmo| VmObject::into_raw(VmObjectPaged::into_vm_object(vmo)))
 }
 
 /// Creates a full snapshot clone of the first `size` bytes of `parent` for
 /// `vm_object_deferred_delete_tests.cc`.
 ///
 /// Returns a pointer that owns one reference, for the caller to adopt with
-/// `fbl::ImportFromRawPtr`, or null on failure.
+/// `fbl::ImportFromRawPtr`, or null on failure (including if `parent` is not paged).
 // SAFETY: Symbol name is globally unique and matches the `extern "C"` declaration in
 // `zircon/kernel/vm/vm_object_deferred_delete_tests.cc`.
 #[cfg(ktest)]
 #[unsafe(no_mangle)]
 extern "C" fn rust_vm_object_paged_test_create_clone(
-    parent: &VmObjectPaged,
+    parent: &VmObject,
     size: u64,
 ) -> *mut vm_object_bindings::VmObject {
     parent
-        .create_clone(Resizability::NonResizable, SnapshotType::Full, 0, size, false)
+        .as_paged()
+        .and_then(|paged| {
+            paged.create_clone(Resizability::NonResizable, SnapshotType::Full, 0, size, false).ok()
+        })
         .map_or(core::ptr::null_mut(), VmObject::into_raw)
 }
 

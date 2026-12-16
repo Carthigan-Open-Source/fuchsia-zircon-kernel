@@ -2280,7 +2280,7 @@ pub struct VmCowPages {
     /// update it.
     // Safety invariant: While it is `Some`, it points to a live `VmObjectPaged` whose
     // `cow_pages` is this node, and which clears it with `lock` held before it is freed.
-    paged_ref: KCell<Option<NonNull<vm_object_paged_bindings::VmObjectPaged>>, VmCowPagesLockClass>,
+    paged_ref: KCell<Option<NonNull<VmObjectPaged>>, VmCowPagesLockClass>,
 
     /// list of every child
     // Safety invariant: Every entry points to a live `VmCowPages` other than this one, and is
@@ -5752,7 +5752,7 @@ impl VmCowPages {
     pub(super) unsafe fn set_paged_backlink_locked(
         &self,
         token: &mut LockToken<'_, VmCowPagesLockClass>,
-        paged: Option<NonNull<vm_object_paged_bindings::VmObjectPaged>>,
+        paged: Option<NonNull<VmObjectPaged>>,
     ) {
         // SAFETY: Per `# Safety`, `token` is for the lock of `self`, which guards the backlink.
         *unsafe { self.paged_ref.get_mut(token) } = paged;

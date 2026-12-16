@@ -15,10 +15,10 @@ unsafe extern "C" {
     /// `ClockDispatcherState`.
     ///
     /// Neither `KernelHandle<ClockDispatcher>` (an opaque C++-backed handle)
-    /// nor `VmObjectPaged` (a `#[repr(C)]` Rust mirror of C++ `VmObjectPaged`
-    /// containing Rust wrappers such as `KCell` and `RefPtr`) has a layout
-    /// Rust considers FFI-safe, so the lint has to be silenced here; only raw
-    /// pointers to these objects cross the C ABI boundary.
+    /// nor `VmObjectPaged` (a Rust `#[repr(C)]` type containing Rust wrappers
+    /// such as `KCell` and `RefPtr`) has a layout Rust considers FFI-safe, so
+    /// the lint has to be silenced here; only raw pointers to these objects
+    /// cross the C ABI boundary.
     ///
     /// # Safety
     ///

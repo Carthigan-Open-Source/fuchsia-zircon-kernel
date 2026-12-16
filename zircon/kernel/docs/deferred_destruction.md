@@ -154,15 +154,10 @@ C++ `Dispatcher` subclasses (verified at compile time by
 `fbl_recycle()` to the base class so typed `RefPtr<Derived>` drops always route
 through deferred recycling. For `VmObject`, both Rust `VmObjectPaged` and Rust
 `VmObjectPhysical` embed `VmObject` at offset 0 and share its single reference
-count; the C++ `VmObject` and `VmObjectPaged` facades delete their constructors
-and destructors, and C++ `VmObjectPaged` inherits privately (non-virtually) from
-`VmObject`. Because private inheritance does not expose
-`fbl::Recyclable<VmObject>` to typed `RefPtr<VmObjectPaged>` in C++,
-`VmObjectPaged` must also inherit `fbl::Recyclable<VmObjectPaged>` (forwarding
-`fbl_recycle()` to `VmObject::fbl_recycle()`), and both concrete types' Rust
-`Recyclable` implementations forward to `<VmObject as Recyclable>::recycle` so
-typed derived drops enqueue through a single cold entry point rather than
-destroying directly.
+count; the C++ `VmObject` facade deletes its constructor and destructor, and
+both concrete types' Rust `Recyclable` implementations forward to
+`<VmObject as Recyclable>::recycle` so typed derived drops enqueue through a
+single cold entry point rather than destroying directly.
 
 Because only the `1 -> 0` reference-count transition enqueues an object, the
 caller holds unique ownership of the object and its `DeferredDeleteNode`.

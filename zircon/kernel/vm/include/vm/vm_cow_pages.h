@@ -20,9 +20,6 @@
 #include <vm/vm.h>
 #include <vm/vm_object.h>
 
-// Forward declare this so VmCowPages helpers can accept pointers.
-class VmObjectPaged;
-
 enum class VmCowPagesOptions : uint32_t {
   // Externally-usable flags:
   kNone = 0u,

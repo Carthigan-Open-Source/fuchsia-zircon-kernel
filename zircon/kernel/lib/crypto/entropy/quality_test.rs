@@ -67,7 +67,7 @@ mod enabled {
     #[repr(transparent)]
     pub struct EntropyVmo(pub UnsafeCell<Option<RefPtr<VmObjectPaged>>>);
 
-    // SAFETY: `VmObjectPaged` is an internally synchronized C++ object with an atomic refcount,
+    // SAFETY: `VmObjectPaged` is an internally synchronized object with an atomic refcount,
     // and `ENTROPY_VMO` is written once in `setup_entropy_vmo` (`LK_INIT_LEVEL_VM + 1`) before
     // `userboot` reads it.
     unsafe impl Sync for EntropyVmo {}

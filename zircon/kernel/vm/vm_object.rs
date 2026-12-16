@@ -1562,12 +1562,12 @@ pub struct VmObject {
 // )
 
 /// Compile-time helper returning the size of a struct field's exact declared type.
-pub(super) const fn field_size<S, T>(_: fn(&S) -> &T) -> usize {
+const fn field_size<S, T>(_: fn(&S) -> &T) -> usize {
     size_of::<T>()
 }
 
 /// Compile-time helper returning the alignment of a struct field's exact declared type.
-pub(super) const fn field_align<S, T>(_: fn(&S) -> &T) -> usize {
+const fn field_align<S, T>(_: fn(&S) -> &T) -> usize {
     align_of::<T>()
 }
 
@@ -1751,7 +1751,7 @@ unsafe impl Send for VmObject {}
 // - Concurrent `RefPtr::from_ref`, `Clone`, and `Drop` operations across threads synchronize via
 //   `ref_count`'s atomic counter, ensuring `VmObject::recycle` runs only after the final strong
 //   reference is released. Non-owning list walkers (`ALL_VMOS`, `ChildListLock`, and `VmCowPages`
-//   `paged_ref_`/`reference_list_`) may still form shared borrows concurrently after
+//   `paged_ref`/`reference_list`) may still form shared borrows concurrently after
 //   `ref_count == 0` until `destroy_deferred` unlinks under those locks; they only read immutable
 //   fields or access synchronized interior-mutable fields (`UnsafeCell`/atomics), never mutating
 //   immutable fields or calling `AddRef`.
@@ -1838,10 +1838,12 @@ unsafe extern "C" fn rust_vm_object_for_each(
         // upgraded `RefPtr<VmObject>`, does not re-enter `ALL_VMOS.lock` or mutate `AllVmosList`
         // or any VMO's `global_list_node`, does not write `canary_`/`options_`/padding or perform
         // unsynchronized mutations on `vmo` or its enclosing subtype, does not retain or destroy
-        // `vmo`, and does not unwind across FFI. `vmo.as_raw()` recovers the full enclosing
-        // `VmObjectPaged` / `VmObjectPhysical` allocation provenance exposed at construction
-        // (needed because C++ callbacks may downcast via `DownCastVmObject` / `FromVmObject`), and
-        // `vmo` remains live and pinned with all fields intact for the entire callback invocation
+        // `vmo`, and does not unwind across FFI. `vmo.as_raw()` hands C++ a pointer with the
+        // provenance exposed when the enclosing `VmObjectPaged` / `VmObjectPhysical` was
+        // allocated. No callee depends on that: C++ only passes it back to Rust exports that take
+        // `&VmObject`, and the Rust code that downcasts (`VmObject::as_paged`,
+        // `VmObject::destroy_deferred`) re-derives the pointer from the exposed address. `vmo`
+        // remains live and pinned with all fields intact for the entire callback invocation
         // because `ALL_VMOS.lock` prevents removal or teardown.
         let status = unsafe { cb(vmo.as_raw(), ctx) };
         Status::ok(status)
@@ -1929,11 +1931,11 @@ impl VmObject {
     /// enclosing `VmObjectPaged` / `VmObjectPhysical` allocation provenance.
     #[inline]
     pub fn as_raw(&self) -> *mut bindings::VmObject {
-        // Recover the full enclosing allocation provenance exposed at `VmObjectPaged` /
-        // `VmObjectPhysical` construction. `&VmObject` only has provenance over
-        // `size_of::<VmObject>()` bytes, whereas C++ `VmObject` methods (such as
-        // `DownCastVmObject`) downcast `this` via `FromVmObject()` and access bytes beyond
-        // `size_of::<VmObject>()`.
+        // Returns a pointer with the provenance exposed when the enclosing `VmObjectPaged` /
+        // `VmObjectPhysical` was allocated, rather than the `size_of::<VmObject>()` bytes that
+        // `&VmObject` covers. Nothing relies on the wider provenance: C++ only passes the
+        // pointer back to Rust exports that take `&VmObject`, and the Rust downcasts (`as_paged`,
+        // `as_physical`, `destroy_deferred`) re-derive it from the exposed address.
         core::ptr::with_exposed_provenance_mut(core::ptr::from_ref(self).addr())
     }
 
@@ -1998,7 +2000,7 @@ impl VmObject {
     /// # Safety-usable invariant
     ///
     /// The return value is immutable for the lifetime of `self`. It is `true` if and only if
-    /// `self` is the offset-0 private base subobject of a live `VmObjectPaged`, and `false` if and
+    /// `self` is the offset-0 embedded base subobject of a live `VmObjectPaged`, and `false` if and
     /// only if `self` is the offset-0 embedded base subobject of a live `VmObjectPhysical`.
     #[inline]
     pub fn is_paged(&self) -> bool {
@@ -2030,7 +2032,7 @@ impl VmObject {
         // `size_of::<VmObject>()`.
         let paged = core::ptr::with_exposed_provenance_mut::<VmObjectPaged>(raw.addr());
         // SAFETY: `is_paged()` is true, so by the `VmObject` invariants `raw` is non-null,
-        // properly aligned for `VmObjectPaged`, and points to the offset-0 private base subobject
+        // properly aligned for `VmObjectPaged`, and points to the offset-0 embedded base subobject
         // of a live `VmObjectPaged` whose full allocation provenance was exposed at construction.
         // `RefPtr::into_raw` transferred ownership of the shared reference count without dropping
         // it, and `VmObjectPaged::recycle` forwards to `VmObject::recycle` (enqueuing the same
@@ -2046,7 +2048,7 @@ impl VmObject {
                 core::ptr::from_ref(self).addr(),
             );
             // SAFETY: `self.is_paged()` is true, so by the `VmObject` invariants `ptr` is
-            // non-null, properly aligned for `VmObjectPaged`, and points to the offset-0 private
+            // non-null, properly aligned for `VmObjectPaged`, and points to the offset-0 embedded
             // base subobject of a live `VmObjectPaged` valid for the lifetime of `self`, whose
             // full enclosing allocation provenance was exposed at construction. Every field of
             // `VmObject` and `VmObjectPaged` mutated while live uses interior mutability

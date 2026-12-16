@@ -70,7 +70,7 @@ pub struct DiscardableVmoTracker {
 
     // Count of outstanding lock operations. A non-zero count prevents the kernel from
     // discarding / evicting pages from the VMO to relieve memory pressure (currently only
-    // applicable if `VmObjectPaged::kDiscardable` is set). Note that this does not prevent
+    // applicable if `VmObjectPaged::DISCARDABLE` is set). Note that this does not prevent
     // removal of pages by other means, like decommitting or resizing, since those are
     // explicit actions driven by the user, not by the kernel directly.
     lock_count: KCell<u64, VmCowPagesLockClass>,
