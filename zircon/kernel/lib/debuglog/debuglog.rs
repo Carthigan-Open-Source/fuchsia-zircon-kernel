@@ -572,7 +572,9 @@ impl DLog {
         //
         // WARNING: This string is detected by external tools to detect
         // kernel panics during tests. Changes should be made with care.
+        // LINT.IfChange(zircon_kernel_panic)
         kprint!("\nZIRCON KERNEL PANIC\n\n");
+        // LINT.ThenChange(//zircon/kernel/phys/runtime/panic.cc:zircon_kernel_panic)
 
         // Print uptime, current CPU, and version information.
         kprint!("UPTIME: {}ms, CPU: {}\n", current_boot_time().0 / zx_msec(1), curr_cpu_num());

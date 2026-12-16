@@ -74,6 +74,10 @@ extern "C" void CppPreparePanic() {
     // Release without freeing back to the allocation pool during a panic.
     ktl::ignore = ktl::move(*log).TakeBuffer().release();
   }
+
+  // LINT.IfChange(zircon_kernel_panic)
+  printf("\nZIRCON KERNEL PANIC\n\n");
+  // LINT.ThenChange(//zircon/kernel/lib/debuglog/debuglog.rs:zircon_kernel_panic)
 }
 
 extern "C" PHYS_SINGLETHREAD void CppFinishPanic() {
