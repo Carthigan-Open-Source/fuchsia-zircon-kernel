@@ -425,7 +425,7 @@ zr::static_assert!(
 );
 
 // Manual `Send` and `Sync` impls are required because `reference_list_node_state`,
-// `reference_list`, `parent`, `cow_pages`, and `user_stream_size` contain raw pointers or
+// `reference_list`, `parent`, and `user_stream_size` contain raw pointers or
 // opaque/FFI-bridged refcounted types that do not auto-implement `Send + Sync`.
 //
 // SAFETY: Transferring ownership of, or destroying, a `VmObjectPaged` (including via
@@ -445,8 +445,8 @@ zr::static_assert!(
 //   optional non-owning pointer to an ancestor `VmObjectPaged` on the kernel heap with no
 //   thread-local affinity.
 // - `cow_pages`: Owning `RefPtr<VmCowPages>` to an internally synchronized kernel-heap
-//   `VmCowPages` (atomic `RefCountedUpgradeable` + `Lock<CriticalMutex>`), safe to transfer and
-//   drop from any kernel thread in thread context.
+//   `VmCowPages` (atomic reference count + `VmCowPagesLock`), safe to transfer and drop from
+//   any kernel thread in thread context.
 // - `cow_range`: Plain `Copy + Send` metadata (`VmCowRange { offset: u64, len: u64 }`).
 // - `user_stream_size`: `KCell<Option<RefPtr<StreamSizeManager>>, VmObjectLockClass>` holds an
 //   optional owning `RefPtr` to a kernel-heap `StreamSizeManager` (`#[ref_counted]`,
@@ -476,8 +476,8 @@ unsafe impl Send for VmObjectPaged {}
 //   (`UnsafeCell`), with every read and write serialized by the singleton
 //   `VmObject::ChildListLock`.
 // - `cow_pages`: Immutable `RefPtr<VmCowPages>` initialized before publication;
-//   `VmCowPages` internally synchronizes all concurrent accesses via its `Lock<CriticalMutex>` and
-//   atomic refcount.
+//   `VmCowPages` internally synchronizes all concurrent accesses via its lock and atomic
+//   refcount.
 // - `cow_range`: Plain `Copy + Sync` metadata initialized before publication and never mutated
 //   while live.
 // - `user_stream_size`: Wrapped in `KCell<Option<RefPtr<StreamSizeManager>>, VmObjectLockClass>`
@@ -507,11 +507,12 @@ const _: () = {
             reference_list_node_state: _,
             reference_list: _,
             parent: _,
-            cow_pages: _,
+            cow_pages,
             cow_range,
             user_stream_size: _,
         } = vmo_paged;
         assert_send_sync(vmo);
+        assert_send_sync(cow_pages);
         assert_send_sync(cow_range);
     };
 };
