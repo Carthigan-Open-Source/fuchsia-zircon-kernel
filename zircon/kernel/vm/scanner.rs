@@ -16,7 +16,7 @@ use crate::vm::arch_vm_aspace::{NonTerminalAction, TerminalAction};
 use crate::vm::compression::VmCompression;
 use crate::vm::discardable_vmo_tracker::DiscardableVmoTracker;
 use crate::vm::evictor::{EvictionLevel, EvictionTarget};
-use crate::vm::page_queues::{self, LruAction, PageQueues, VmoBacklink};
+use crate::vm::page_queues::{self, LruAction, PageQueues};
 use crate::vm::pmm;
 use crate::vm::vm_aspace::VmAspace;
 use crate::vm::vm_cow_pages::VmCowPages;
@@ -355,61 +355,31 @@ pub(super) fn wait_for_accessed_scan(update_time: InstantMono) {
 }
 
 /// Attempts to scan for, and dedupe, zero pages. Page candidates are pulled from the
-/// `anonymous_zero_fork` page queue. Each pass snapshots the initial queue depth and considers at
-/// most `min(limit, initial_count)` candidates so concurrent zero-page write faults that
-/// re-enqueue pages during the scan cannot prolong a single pass for up to `limit` iterations.
-/// Returns the number of pages actually deduped.
+/// `anonymous_zero_fork` page queue. It will consider up to `limit` candidates, and return the
+/// number of pages actually deduped.
 /// This is expected to be used internally by the scanner thread, but is exposed for testing,
 /// debugging and other code to use.
 fn do_zero_scan(limit: u64) -> u64 {
-    do_zero_scan_on(pmm::page_queues(), limit, |backlink| {
-        if let Some(cow) = backlink.cow.as_ref() {
-            // SAFETY: `do_zero_scan` is called only from the scanner loop in a blockable
-            // context with no `VmCowPages` lock, `paged_vmo_lock`, spinlock, current-thread
-            // lock, or active `ChainLockTransaction` held.
-            unsafe { cow.dedup_zero_page(backlink.page, backlink.offset) }
-        } else {
-            false
-        }
-    })
-}
-
-fn do_zero_scan_on<F>(page_queues: &PageQueues, limit: u64, mut dedup_fn: F) -> u64
-where
-    F: FnMut(VmoBacklink) -> bool,
-{
     let mut deduped = 0;
     let mut considered = 0;
-    let mut ended_empty = false;
     ZERO_SCAN_REQUESTS.add(1);
-    if limit == 0 {
-        return 0;
-    }
-
-    // Cap each pass to the queue depth observed at entry so concurrent writers re-populating
-    // `ANONYMOUS_ZERO_FORK` with newly forked zero pages cannot keep a pass spinning up to `limit`
-    // on a small working set.
-    let initial_count = page_queues.anonymous_zero_fork_count() as u64;
-    if initial_count == 0 {
-        ZERO_SCAN_ENDS_EMPTY.add(1);
-        return 0;
-    }
-    let pass_limit = core::cmp::min(limit, initial_count);
-
-    while considered < pass_limit {
-        if let Some(backlink) = page_queues.pop_anonymous_zero_fork() {
+    while considered < limit {
+        if let Some(backlink) = pmm::page_queues().pop_anonymous_zero_fork() {
             considered += 1;
-            if dedup_fn(backlink) {
+            if let Some(cow) = backlink.cow.as_ref()
+                && {
+                    // SAFETY: `do_zero_scan` is called only from the scanner loop in a blockable
+                    // context with no `VmCowPages` lock, `paged_vmo_lock`, spinlock, current-thread
+                    // lock, or active `ChainLockTransaction` held.
+                    unsafe { cow.dedup_zero_page(backlink.page, backlink.offset) }
+                }
+            {
                 deduped += 1;
             }
         } else {
-            ended_empty = true;
+            ZERO_SCAN_ENDS_EMPTY.add(1);
             break;
         }
-    }
-
-    if ended_empty || (considered < limit && page_queues.anonymous_zero_fork_count() == 0) {
-        ZERO_SCAN_ENDS_EMPTY.add(1);
     }
 
     ZERO_SCAN_PAGES_SCANNED.add(considered as i64);
@@ -780,298 +750,3 @@ static_command!(
     cmd_scanner,
     CMD_AVAIL_ALWAYS
 );
-
-#[cfg(ktest)]
-#[unittest::suite(name = "scanner")]
-/// Scanner unit tests.
-mod tests {
-    use super::{
-        AutoVmScannerDisable, ZERO_SCAN_ENDS_EMPTY, ZERO_SCAN_PAGES_DEDUPED,
-        ZERO_SCAN_PAGES_SCANNED, ZERO_SCAN_REQUESTS, do_zero_scan_on,
-    };
-    use crate::vm::page::{self as vm_page, VmPage, VmPageObjectState, VmPagePtr, VmPageUnion};
-    use crate::vm::page_queues::{PageQueues, VmoBacklink};
-    use crate::vm::page_state::VmPageState;
-    use crate::vm::vm_object_paged::VmObjectPaged;
-    use fbl::DoublyLinkedListContainable;
-    use page::SIZE as PAGE_SIZE_USIZE;
-    use unittest::{expect_eq, expect_true, unwrap_ok, unwrap_some};
-
-    const PAGE_SIZE: u64 = PAGE_SIZE_USIZE as u64;
-
-    fn initialize_test_page(page: &mut VmPage) -> VmPagePtr {
-        debug_assert!(!page.get_node().in_container());
-        debug_assert!(page.is_free());
-        // SAFETY: We hold a mutable reference to `page` and so have exclusive ownership.
-        unsafe {
-            page.set_state(VmPageState::OBJECT);
-            *page.state_union.get() =
-                VmPageUnion { object: core::mem::ManuallyDrop::new(VmPageObjectState::default()) };
-            VmPagePtr::from_raw(core::ptr::from_ref(page).cast_mut()).unwrap()
-        }
-    }
-
-    struct TestZeroScanPages<'a, const N: usize> {
-        pq: &'a PageQueues,
-        ptrs: [VmPagePtr; N],
-    }
-
-    impl<const N: usize> Drop for TestZeroScanPages<'_, N> {
-        fn drop(&mut self) {
-            for ptr in self.ptrs {
-                // SAFETY: Every pointer in `self.ptrs` was inserted into `self.pq` and remains
-                // assigned to `self.pq` until removed here while `self.pq` and the backing
-                // `VmPage` array are still live. Transitioning back to `FREE` restores the global
-                // `vm_page` state counts adjusted by `initialize_test_page`.
-                unsafe {
-                    self.pq.remove(ptr);
-                    ptr.set_state(VmPageState::FREE);
-                }
-            }
-        }
-    }
-
-    #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-    struct ZeroScanCounters {
-        requests: i64,
-        ends_empty: i64,
-        scanned: i64,
-        deduped: i64,
-    }
-
-    impl ZeroScanCounters {
-        fn diff(self, before: Self) -> Self {
-            Self {
-                requests: self.requests - before.requests,
-                ends_empty: self.ends_empty - before.ends_empty,
-                scanned: self.scanned - before.scanned,
-                deduped: self.deduped - before.deduped,
-            }
-        }
-    }
-
-    fn read_zero_scan_counters() -> ZeroScanCounters {
-        ZeroScanCounters {
-            requests: ZERO_SCAN_REQUESTS.sum_across_all_cpus(),
-            ends_empty: ZERO_SCAN_ENDS_EMPTY.sum_across_all_cpus(),
-            scanned: ZERO_SCAN_PAGES_SCANNED.sum_across_all_cpus(),
-            deduped: ZERO_SCAN_PAGES_DEDUPED.sum_across_all_cpus(),
-        }
-    }
-
-    fn run_zero_scan<F>(
-        pq: &PageQueues,
-        limit: u64,
-        mut dedup_fn: F,
-    ) -> (u64, u64, ZeroScanCounters)
-    where
-        F: FnMut(VmoBacklink) -> bool,
-    {
-        let before = read_zero_scan_counters();
-        let mut callbacks = 0u64;
-        let deduped = do_zero_scan_on(pq, limit, |backlink| {
-            callbacks += 1;
-            dedup_fn(backlink)
-        });
-        let delta = read_zero_scan_counters().diff(before);
-        (callbacks, deduped, delta)
-    }
-
-    /// Bounds a zero-scan pass to the initial queue depth under concurrent re-enqueue.
-    #[test]
-    fn zero_scan_bounds_pass_under_re_enqueue() {
-        let _scanner_disable = AutoVmScannerDisable::new();
-
-        const NUM_PAGES: usize = 4;
-        let vmo = unwrap_ok!(VmObjectPaged::create(0, 0, NUM_PAGES as u64 * PAGE_SIZE));
-        let cow = unwrap_some!(vmo.debug_get_cow_pages());
-
-        let free_before = vm_page::get_count(VmPageState::FREE);
-        let object_before = vm_page::get_count(VmPageState::OBJECT);
-        {
-            let mut pages = core::array::from_fn::<VmPage, NUM_PAGES, _>(|_| VmPage::default());
-            let page_ptrs = pages.each_mut().map(initialize_test_page);
-
-            pin_init::stack_pin_init!(let pq = PageQueues::init());
-
-            for (idx, &ptr) in page_ptrs.iter().enumerate() {
-                // SAFETY: `ptr` is an initialized test page owned by this test, not in any queue,
-                // and `cow` remains live for the duration of the test.
-                unsafe {
-                    pq.set_anonymous_zero_fork(ptr, &cow, idx as u64 * PAGE_SIZE);
-                }
-            }
-            let _guard = TestZeroScanPages { pq: &pq, ptrs: page_ptrs };
-            expect_eq!(pq.anonymous_zero_fork_count(), NUM_PAGES);
-            expect_eq!(pq.queue_counts().anonymous_zero_fork, NUM_PAGES);
-
-            // Simulate a concurrent workload that re-enqueues every scanned page back into
-            // `ANONYMOUS_ZERO_FORK` before the pass finishes.
-            let (callbacks, deduped, delta) = run_zero_scan(&pq, 20_000, |backlink| {
-                // SAFETY: `pop_anonymous_zero_fork` moved `backlink.page` into `ANONYMOUS` under
-                // `pq`, and `pq` and `pages` remain live.
-                unsafe {
-                    pq.move_anonymous_to_anonymous_zero_fork(backlink.page);
-                }
-                true
-            });
-            expect_eq!(callbacks, NUM_PAGES as u64);
-            expect_eq!(deduped, NUM_PAGES as u64);
-            expect_eq!(pq.anonymous_zero_fork_count(), NUM_PAGES);
-            expect_true!(
-                delta
-                    == ZeroScanCounters {
-                        requests: 1,
-                        ends_empty: 0,
-                        scanned: NUM_PAGES as i64,
-                        deduped: NUM_PAGES as i64,
-                    }
-            );
-
-            // Verify the same bound holds when `limit == u64::MAX` (as used by `reclaim_all`) and
-            // when only a subset of candidates dedup.
-            let mut idx = 0u64;
-            let (callbacks, deduped, delta) = run_zero_scan(&pq, u64::MAX, |backlink| {
-                let is_zero = idx.is_multiple_of(2);
-                idx += 1;
-                // SAFETY: `pop_anonymous_zero_fork` moved `backlink.page` into `ANONYMOUS` under
-                // `pq`, and `pq` and `pages` remain live.
-                unsafe {
-                    pq.move_anonymous_to_anonymous_zero_fork(backlink.page);
-                }
-                is_zero
-            });
-            expect_eq!(callbacks, NUM_PAGES as u64);
-            expect_eq!(deduped, (NUM_PAGES / 2) as u64);
-            expect_eq!(pq.anonymous_zero_fork_count(), NUM_PAGES);
-            expect_true!(
-                delta
-                    == ZeroScanCounters {
-                        requests: 1,
-                        ends_empty: 0,
-                        scanned: NUM_PAGES as i64,
-                        deduped: (NUM_PAGES / 2) as i64,
-                    }
-            );
-        }
-        expect_eq!(vm_page::get_count(VmPageState::FREE), free_before);
-        expect_eq!(vm_page::get_count(VmPageState::OBJECT), object_before);
-    }
-
-    /// Verifies zero-scan limits, empty-queue accounting, and mid-pass removals.
-    #[test]
-    fn zero_scan_respects_limit_and_empty_queue() {
-        let _scanner_disable = AutoVmScannerDisable::new();
-
-        const NUM_PAGES: usize = 6;
-        let vmo = unwrap_ok!(VmObjectPaged::create(0, 0, NUM_PAGES as u64 * PAGE_SIZE));
-        let cow = unwrap_some!(vmo.debug_get_cow_pages());
-
-        let free_before = vm_page::get_count(VmPageState::FREE);
-        let object_before = vm_page::get_count(VmPageState::OBJECT);
-        {
-            let mut pages = core::array::from_fn::<VmPage, NUM_PAGES, _>(|_| VmPage::default());
-            let page_ptrs = pages.each_mut().map(initialize_test_page);
-
-            pin_init::stack_pin_init!(let pq = PageQueues::init());
-
-            // Empty queue with `limit == 0`: no work and `queue_emptied` is not incremented.
-            let (callbacks, deduped, delta) = run_zero_scan(&pq, 0, |_| true);
-            expect_eq!(callbacks, 0);
-            expect_eq!(deduped, 0);
-            expect_true!(
-                delta == ZeroScanCounters { requests: 1, ends_empty: 0, scanned: 0, deduped: 0 }
-            );
-
-            // Empty queue with non-zero limit: returns immediately and increments `queue_emptied`.
-            let (callbacks, deduped, delta) = run_zero_scan(&pq, 100, |_| true);
-            expect_eq!(callbacks, 0);
-            expect_eq!(deduped, 0);
-            expect_true!(
-                delta == ZeroScanCounters { requests: 1, ends_empty: 1, scanned: 0, deduped: 0 }
-            );
-
-            for (idx, &ptr) in page_ptrs.iter().enumerate() {
-                // SAFETY: `ptr` is an initialized test page owned by this test, not in any queue,
-                // and `cow` remains live for the duration of the test.
-                unsafe {
-                    pq.set_anonymous_zero_fork(ptr, &cow, idx as u64 * PAGE_SIZE);
-                }
-            }
-            let _guard = TestZeroScanPages { pq: &pq, ptrs: page_ptrs };
-            expect_eq!(pq.anonymous_zero_fork_count(), NUM_PAGES);
-
-            // Non-empty queue with `limit == 0`: pops nothing.
-            let (callbacks, deduped, delta) = run_zero_scan(&pq, 0, |_| true);
-            expect_eq!(callbacks, 0);
-            expect_eq!(deduped, 0);
-            expect_eq!(pq.anonymous_zero_fork_count(), NUM_PAGES);
-            expect_true!(
-                delta == ZeroScanCounters { requests: 1, ends_empty: 0, scanned: 0, deduped: 0 }
-            );
-
-            // `limit < initial_count`: stops at `limit` and leaves remaining pages queued.
-            let (callbacks, deduped, delta) = run_zero_scan(&pq, 2, |_| true);
-            expect_eq!(callbacks, 2);
-            expect_eq!(deduped, 2);
-            expect_eq!(pq.anonymous_zero_fork_count(), NUM_PAGES - 2);
-            expect_eq!(pq.queue_counts().anonymous, 2);
-            expect_true!(
-                delta == ZeroScanCounters { requests: 1, ends_empty: 0, scanned: 2, deduped: 2 }
-            );
-
-            // `limit > initial_count` without re-enqueue: drains remaining pages and records
-            // `queue_emptied`.
-            let (callbacks, deduped, delta) = run_zero_scan(&pq, 100, |_| true);
-            expect_eq!(callbacks, (NUM_PAGES - 2) as u64);
-            expect_eq!(deduped, (NUM_PAGES - 2) as u64);
-            expect_eq!(pq.anonymous_zero_fork_count(), 0);
-            expect_eq!(pq.queue_counts().anonymous, NUM_PAGES);
-            expect_true!(
-                delta
-                    == ZeroScanCounters {
-                        requests: 1,
-                        ends_empty: 1,
-                        scanned: (NUM_PAGES - 2) as i64,
-                        deduped: (NUM_PAGES - 2) as i64,
-                    }
-            );
-
-            // Concurrent removal mid-pass: queue empties before reaching `pass_limit`, recording
-            // `queue_emptied` exactly once.
-            for &ptr in &page_ptrs[..3] {
-                // SAFETY: `ptr` is assigned to `pq` in `ANONYMOUS` and `cow` remains live.
-                unsafe {
-                    pq.move_anonymous_to_anonymous_zero_fork(ptr);
-                }
-            }
-            expect_eq!(pq.anonymous_zero_fork_count(), 3);
-            let mut removed_other = false;
-            let (callbacks, deduped, delta) = run_zero_scan(&pq, 10, |_| {
-                if !removed_other {
-                    for &ptr in &page_ptrs[..3] {
-                        // SAFETY: `ptr` is an initialized test page assigned to `pq`.
-                        if unsafe { pq.debug_page_is_anonymous_zero_fork(ptr) } {
-                            // SAFETY: `ptr` is assigned to `pq` and remains live.
-                            unsafe {
-                                pq.move_to_anonymous(ptr, false);
-                            }
-                            removed_other = true;
-                            break;
-                        }
-                    }
-                }
-                true
-            });
-            expect_true!(removed_other);
-            expect_eq!(callbacks, 2);
-            expect_eq!(deduped, 2);
-            expect_eq!(pq.anonymous_zero_fork_count(), 0);
-            expect_true!(
-                delta == ZeroScanCounters { requests: 1, ends_empty: 1, scanned: 2, deduped: 2 }
-            );
-        }
-        expect_eq!(vm_page::get_count(VmPageState::FREE), free_before);
-        expect_eq!(vm_page::get_count(VmPageState::OBJECT), object_before);
-    }
-}
