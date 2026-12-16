@@ -442,12 +442,18 @@ config("persistent_ram_config") {
 # more information.
 config("kernel_image_max_size") {
   if (target_cpu == "arm64" || target_cpu == "riscv64") {
-    if (toolchain_variant.tags + [ "coverage" ] - [ "coverage" ] !=
-        toolchain_variant.tags) {
-      # 25 MB upperbound for coverage builds.
+    if (toolchain_variant.tags + [
+          "coverage",
+          "profile",
+        ] -
+        [
+          "coverage",
+          "profile",
+        ] != toolchain_variant.tags) {
+      # 25 MiB upper bound for coverage and profile builds.
       kernel_image_max_size = 26214400
     } else {
-      # 14 MB upperbound for non coverage builds.
+      # 14 MiB upper bound for non-coverage, non-profile builds.
       kernel_image_max_size = 14680064
     }
   } else if (target_cpu == "x64") {
