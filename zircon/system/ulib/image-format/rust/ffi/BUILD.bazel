@@ -4,14 +4,56 @@
 
 load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
 load("//build/bazel/rules/rust:rustc_staticlib.bzl", "rustc_staticlib")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
 
 package(default_applicable_licenses = ["//:license"])
 
+# C ABI for the Rust image-format implementation, built two ways (see
+# src/lib.rs). These are only meant to be used by
+# //zircon/system/ulib/image-format and
+# //zircon/system/ulib/image-format/rust-backed.
+#
+# Both define the same symbols, so a binary must not link both.
+
+# Uses Rust std (linked dynamically). For binaries that may also contain Rust
+# std.
+rustc_staticlib(
+    name = "ffi_staticlib",
+    srcs = ["src/lib.rs"],
+    crate_features = ["std"],
+    crate_name = "image_format_ffi",
+    edition = "2024",
+    deps = ["//zircon/system/ulib/image-format/rust/core"],
+)
+
+rustc_test(
+    name = "ffi_staticlib_test",
+    crate = ":ffi_staticlib",
+    crate_features = ["std"],
+    tags = ["manual"],
+)
+
+fx_cc_library(
+    name = "ffi",
+    hdrs = ["image_format_ffi.h"],
+    visibility = [
+        "//zircon/system/ulib/image-format:__pkg__",
+        "//zircon/system/ulib/image-format/rust-backed:__pkg__",
+    ],
+    deps = [":ffi_staticlib"],
+    alwayslink = True,
+)
+
+# Doesn't use Rust std. For contexts without Rust std, such as hermetic static
+# libraries. Defines its own panic handler, and has its own copies of core and
+# compiler_builtins, so it's only used via :ffi_no_std_hermetic below.
 rustc_staticlib(
     name = "ffi_no_std",
     srcs = ["src/lib.rs"],
     # Off-target builds enable "std" so the no_std panic handler (which calls
     # __zx_panic) is not used when linking on non-Fuchsia hosts.
+    # @bazel2gn:skip
     crate_features = select({
         "@platforms//os:fuchsia": [],
         "//conditions:default": ["std"],
@@ -22,9 +64,6 @@ rustc_staticlib(
     deps = ["//zircon/system/ulib/image-format/rust/core"],
 )
 
-# These Bazel targets exist to back `//zircon/system/ulib/image-format` in
-# Bazel; the Rust unit tests (`image-format-ffi-tests`) remain in GN.
-#
 # In GN, `ffi_no_std_hermetic` is a `hermetic_source_set()` over `:ffi_no_std`
 # that localizes `core`, `compiler_builtins`, and the panic handler. Expose the
 # C header and `:ffi_no_std` archive under the same target name here so
@@ -34,6 +73,7 @@ rustc_staticlib(
 # `core`, `compiler_builtins`), so Bazel binaries linking
 # `//zircon/system/ulib/image-format` cannot also link Rust `std` or another
 # `rustc_staticlib`.
+# @bazel2gn:skip
 fx_cc_library(
     name = "ffi_no_std_hermetic",
     hdrs = ["image_format_ffi.h"],
@@ -41,4 +81,9 @@ fx_cc_library(
         "//zircon/system/ulib/image-format:__pkg__",
     ],
     deps = [":ffi_no_std"],
+)
+
+fx_unittest_package(
+    name = "image-format-ffi-tests",
+    unit_tests = [":ffi_staticlib_test"],
 )
