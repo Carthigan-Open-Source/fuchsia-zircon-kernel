@@ -1264,6 +1264,7 @@ impl Scheduler {
             prev
         };
         debug_assert!(!previous_thread.is_null());
+        debug_assert!(previous_thread != current_thread);
 
         // SAFETY: The caller guarantees that an active `ChainLockTransaction` holds
         // both `previous_thread`'s lock and `current_thread`'s lock with the
@@ -1272,10 +1273,11 @@ impl Scheduler {
         unsafe {
             let token = ChainLockTransaction::assert_active();
             let prev_lock = thread_get_lock(previous_thread);
+            let curr_lock = thread_get_lock(current_thread);
             (*prev_lock).assert_acquired(&token);
+            (*curr_lock).assert_held(&token);
             ChainLockTransaction::active_ref(&token).assert_num_locks_held(2);
             ChainLockTransaction::restore_state(*saved_state);
-            let curr_lock = thread_get_lock(current_thread);
             (*curr_lock).sync_token(&token);
             (*prev_lock).sync_token(&token);
             (*prev_lock).release(&token);
@@ -1472,14 +1474,23 @@ impl Scheduler {
         // order to guarantee that we will win arbitration with other active
         // transactions which are not reschedule operations. We will restore this
         // context at the end of the operation (whether we context switched or not).
-        let saved_state = ChainLockTransaction::save_state_and_use_reserved_token(&token);
+        //
+        // Verify `current_thread`'s lock is the held lock before switching to the
+        // reserved token, since `sync_token` cannot check ownership against the
+        // prior token afterward.
         // SAFETY: `current_thread` is valid and its lock is held by the active
-        // transaction, which now uses the reserved token.
+        // transaction per the caller's contract.
         let curr_lock = unsafe {
             let curr_lock = thread_get_lock(current_thread);
-            (*curr_lock).sync_token(&token);
+            (*curr_lock).assert_held(&token);
             curr_lock
         };
+        let saved_state = ChainLockTransaction::save_state_and_use_reserved_token(&token);
+        // SAFETY: `curr_lock` is valid and held by the active transaction, which
+        // now uses the reserved token.
+        unsafe {
+            (*curr_lock).sync_token(&token);
+        }
 
         // Process all threads in the `save_state_list`. We do this before performing any
         // other reschedule operation.
@@ -1657,9 +1668,13 @@ impl Scheduler {
             }
         } else {
             // Restore the transaction state and drop the queue lock before unwinding.
-            // SAFETY: `saved_state` is valid, `curr_lock` is held, and `queue_lock_` is
-            // held on `sched_ptr`.
+            // Verify `curr_lock` is still the sole lock held under the reserved
+            // token before restoring the saved token and syncing it back.
+            ChainLockTransaction::active_ref(&token).assert_num_locks_held(1);
+            // SAFETY: `saved_state` is valid, `curr_lock` is valid and held by the
+            // active transaction, and `queue_lock_` is held on `sched_ptr`.
             unsafe {
+                (*curr_lock).assert_held(&token);
                 ChainLockTransaction::restore_state(saved_state);
                 (*curr_lock).sync_token(&token);
                 cpp_scheduler_unlock_queue(sched_ptr);

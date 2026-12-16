@@ -177,6 +177,17 @@ fn panic_assert_held(lock_token: Token, tx_token: Token) -> ! {
 #[cold]
 #[inline(never)]
 #[track_caller]
+fn panic_sync_token_invalid(lock_token: Token, tx_token: Token) -> ! {
+    panic!(
+        "ChainLock::sync_token invalid token transition (lock token {:#x}, our token {:#x}).",
+        lock_token.value(),
+        tx_token.value()
+    );
+}
+
+#[cold]
+#[inline(never)]
+#[track_caller]
 fn panic_drop_locked(lock_token: Token) -> ! {
     panic!("Destroying locked ChainLock: token={}", lock_token.value());
 }
@@ -536,10 +547,26 @@ impl<T: Transaction> ChainLock<T> {
 
     /// Syncs the held token value of this lock with the current transaction token. Used for saving
     /// and restoring state in special circumstances that use reserved tokens.
+    ///
+    /// Asserts in debug builds that the lock is neither unlocked nor mid-release ([`Token::MAX`])
+    /// and that the transition pairs a reserved token with a dynamic token, matching
+    /// `ChainLockTransaction::replace_token`. Because the active transaction token has already
+    /// been replaced when this is called, callers must still verify ownership against the prior
+    /// token (via [`Self::assert_held`] or [`Self::assert_acquired`]) before switching transaction
+    /// tokens to catch locks held by another transaction of the opposite token class.
     #[inline(always)]
     pub fn sync_token(&self, token: &ChainLockTransactionToken<T>) {
         let transaction = T::active_ref(token);
         let tx_token = transaction.token();
+        if cfg!(debug_assertions) {
+            let lock_token = self.state.load(Ordering::Relaxed);
+            if !lock_token.is_valid()
+                || lock_token == Self::MAX_TOKEN
+                || lock_token.is_reserved() == tx_token.is_reserved()
+            {
+                panic_sync_token_invalid(lock_token, tx_token);
+            }
+        }
         self.state.store(tx_token, Ordering::Release);
     }
 
@@ -1325,6 +1352,72 @@ mod tests {
             },
         );
         assert!(restarted);
+    }
+
+    #[cfg(debug_assertions)]
+    fn call_sync_token_with_state(initial: Token, use_reserved_tx: bool, tag: &'static str) {
+        let lock = ChainLock::new();
+        lock.state.store(initial, Ordering::Relaxed);
+        // Reset before `ChainLock::drop` so unwinding from the expected panic does not abort.
+        let _reset_lock =
+            DropGuard::new(&lock, |l| l.state.store(Token::UNLOCKED, Ordering::Relaxed));
+        ChainLockTransaction::until_done(
+            OPTION_NONE,
+            clt_tag(tag),
+            |token| -> TransactionResult<()> {
+                let _restore = use_reserved_tx.then(|| {
+                    let saved = ChainLockTransaction::save_state_and_use_reserved_token(token);
+                    DropGuard::new(saved, |saved| {
+                        // SAFETY: `saved` was created from the active transaction pinned on this
+                        // stack by `until_done`, and `_restore` drops before `until_done` exits.
+                        unsafe { ChainLockTransaction::restore_state(saved) };
+                    })
+                });
+                let tx_token = ChainLockTransaction::active_ref(token).token();
+                assert_eq!(tx_token.is_reserved(), use_reserved_tx);
+                assert_ne!(tx_token, initial);
+                lock.sync_token(token);
+                DONE.into()
+            },
+        );
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "ChainLock::sync_token invalid token transition (lock token 0x0,")]
+    fn sync_token_unlocked_panics() {
+        // Use a reserved transaction token so `is_reserved()` differs from `Token::UNLOCKED` and
+        // this specifically exercises the `!lock_token.is_valid()` check.
+        call_sync_token_with_state(Token::UNLOCKED, true, "SyncTokenUnlocked");
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(
+        expected = "ChainLock::sync_token invalid token transition (lock token 0xffffffffffffffff,"
+    )]
+    fn sync_token_max_token_panics() {
+        // Use a reserved transaction token so `is_reserved()` differs from `Token::MAX` and this
+        // specifically exercises the mid-release sentinel check.
+        call_sync_token_with_state(Token::MAX, true, "SyncTokenMax");
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "ChainLock::sync_token invalid token transition")]
+    fn sync_token_dynamic_to_dynamic_panics() {
+        let foreign_dynamic = ChainLockTransaction::next_token();
+        assert!(foreign_dynamic.is_valid() && !foreign_dynamic.is_reserved());
+        call_sync_token_with_state(foreign_dynamic, false, "SyncTokenDynamicToDynamic");
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "ChainLock::sync_token invalid token transition")]
+    fn sync_token_reserved_to_reserved_panics() {
+        let foreign_reserved = TestHooks::allocate_reserved_token();
+        assert!(foreign_reserved.is_reserved());
+        call_sync_token_with_state(foreign_reserved, true, "SyncTokenReservedToReserved");
     }
 
     #[test]
