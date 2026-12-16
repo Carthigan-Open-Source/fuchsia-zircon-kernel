@@ -53,6 +53,9 @@ define_kcounter!(PQ_PEEK_PROCESS_LRU_ALL_INACTIVE, "pq.peek.process_lru.all_inac
 
 /// Used to identify the reason that aging is triggered, mostly for debugging and informational
 /// purposes.
+// Widened to 8 bytes so `Result<AgeReason, InstantMono>` lowers to a 16-byte `ScalarPair` instead
+// of returning via a hidden `sret` slot.
+#[repr(u64)]
 #[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
 pub enum AgeReason {
     /// Aging occurred due to the maximum timeout being reached before any other reason could
