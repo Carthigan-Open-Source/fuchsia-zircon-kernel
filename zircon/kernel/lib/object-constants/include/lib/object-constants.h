@@ -183,10 +183,6 @@ constexpr size_t kStreamDispatcherStateSize = 112;
 constexpr size_t kStreamDispatcherStateAlign = 8;
 constexpr size_t kStreamDispatcherStateOffset = 48;
 
-// Size and alignment for SchedulerState::BaseProfile.
-constexpr size_t kSchedulerStateBaseProfileSize = 32;
-constexpr size_t kSchedulerStateBaseProfileAlign = 8;
-
 // Size, alignment, and offset for TimerDispatcherState.
 constexpr size_t kTimerDispatcherStateSize = 200;
 constexpr size_t kTimerDispatcherStateAlign = 8;

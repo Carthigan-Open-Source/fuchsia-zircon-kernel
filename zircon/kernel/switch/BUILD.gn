@@ -410,7 +410,6 @@ config("lock_dep") {
 config("scheduler") {
   visibility = [ ":*" ]
   defines = [
-    "SCHEDULER_EXTRA_INVARIANT_VALIDATION=$scheduler_extra_invariant_validation",
     "SCHEDULER_LOCK_SPIN_TRACING_ENABLED=$scheduler_lock_spin_tracing_enabled",
   ]
   rustflags = [ "--cfg=scheduler_tracing_level=\"$scheduler_tracing_level\"" ]

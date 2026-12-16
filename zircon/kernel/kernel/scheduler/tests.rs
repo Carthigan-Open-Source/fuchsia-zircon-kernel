@@ -275,10 +275,11 @@ mod tests {
             EffectiveProfile::mark_inherited_profile_changed_raw(&raw mut ep);
         }
         #[cfg(scheduler_extra_invariant_validation)]
-        unittest::expect_eq!(
-            ep.dirty_flags,
-            EffectiveProfile::DIRTY_FLAG_BASE_DIRTY | EffectiveProfile::DIRTY_FLAG_INHERITED_DIRTY,
-        );
+        {
+            let both_dirty = EffectiveProfile::DIRTY_FLAG_BASE_DIRTY
+                | EffectiveProfile::DIRTY_FLAG_INHERITED_DIRTY;
+            unittest::expect_eq!(ep.dirty_flags, both_dirty);
+        }
 
         unittest::expect_eq!(ep.weight.raw_value(), orig_weight.raw_value());
         unittest::expect_eq!(ep.capacity_ns.raw_value(), orig_capacity.raw_value());

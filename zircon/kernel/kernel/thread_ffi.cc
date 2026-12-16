@@ -5,23 +5,8 @@
 // https://opensource.org/licenses/MIT
 
 #include <lib/kconcurrent/chainlock.h>
-#include <lib/object-constants.h>
 
-#include <kernel/scheduler_state.h>
 #include <kernel/thread.h>
-
-// LINT.IfChange(thread_state)
-// Keep `enum thread_state` in sync with Rust's `ThreadStateKind`.
-static_assert(sizeof(thread_state) == 1);
-static_assert(THREAD_INITIAL == 0);
-static_assert(THREAD_READY == 1);
-static_assert(THREAD_RUNNING == 2);
-static_assert(THREAD_BLOCKED == 3);
-static_assert(THREAD_BLOCKED_READ_LOCK == 4);
-static_assert(THREAD_SLEEPING == 5);
-static_assert(THREAD_SUSPENDED == 6);
-static_assert(THREAD_DEATH == 7);
-// LINT.ThenChange(//zircon/kernel/kernel/scheduler_state.rs:ThreadStateKind)
 
 // LINT.IfChange(ThreadStallState)
 // Keep `enum class ThreadStallState` in sync with Rust's `ThreadStallState`. It has no fixed
@@ -66,21 +51,3 @@ static_assert(THREAD_SIGNAL_USER_EXCEPTION == 1 << 7);
 // alignment; the layout must match because Rust accesses it directly.
 static_assert(sizeof(ChainLock) == 16);
 static_assert(alignof(ChainLock) == 8);
-
-static_assert(sizeof(SchedulerState::WaitQueueInheritedSchedulerState) == 64,
-              "WaitQueueInheritedSchedulerState size mismatch");
-static_assert(alignof(SchedulerState::WaitQueueInheritedSchedulerState) == 8,
-              "WaitQueueInheritedSchedulerState alignment mismatch");
-static_assert(offsetof(SchedulerState::WaitQueueInheritedSchedulerState, ipvs) == 0,
-              "WaitQueueInheritedSchedulerState ipvs offset mismatch");
-static_assert(offsetof(SchedulerState::WaitQueueInheritedSchedulerState, start_time) == 32,
-              "WaitQueueInheritedSchedulerState start_time offset mismatch");
-static_assert(offsetof(SchedulerState::WaitQueueInheritedSchedulerState, finish_time) == 40,
-              "WaitQueueInheritedSchedulerState finish_time offset mismatch");
-static_assert(offsetof(SchedulerState::WaitQueueInheritedSchedulerState, time_slice_ns) == 48,
-              "WaitQueueInheritedSchedulerState time_slice_ns offset mismatch");
-static_assert(offsetof(SchedulerState::WaitQueueInheritedSchedulerState, time_slice_used_ns) == 56,
-              "WaitQueueInheritedSchedulerState time_slice_used_ns offset mismatch");
-
-static_assert(sizeof(SchedulerState::BaseProfile) == kSchedulerStateBaseProfileSize);
-static_assert(alignof(SchedulerState::BaseProfile) == kSchedulerStateBaseProfileAlign);

@@ -32,11 +32,11 @@ struct ThreadStackStorage {
 };
 
 struct ThreadSchedulerStateStorage {
-  alignas(SchedulerState) unsigned char bytes[sizeof(SchedulerState)];
+  alignas(Thread::kSchedulerStateAlign) unsigned char bytes[Thread::kSchedulerStateSize];
 };
 
 struct ThreadSchedulerQueueStateStorage {
-  alignas(SchedulerQueueState) unsigned char bytes[sizeof(SchedulerQueueState)];
+  alignas(Thread::kSchedulerQueueStateAlign) unsigned char bytes[Thread::kSchedulerQueueStateSize];
 };
 
 struct ThreadLinebufferStorage {
@@ -118,6 +118,13 @@ struct ThreadLayout {
   static_assert(alignof(fbl::RefPtr<ThreadDispatcher>) == alignof(void*));
   static_assert(sizeof(decltype(Thread::owned_wait_queues_)) == sizeof(void*));
   static_assert(alignof(decltype(Thread::owned_wait_queues_)) == alignof(void*));
+  static_assert(sizeof(decltype(Thread::scheduler_state_)) == sizeof(ThreadSchedulerStateStorage));
+  static_assert(alignof(decltype(Thread::scheduler_state_)) ==
+                alignof(ThreadSchedulerStateStorage));
+  static_assert(sizeof(decltype(Thread::scheduler_queue_state_)) ==
+                sizeof(ThreadSchedulerQueueStateStorage));
+  static_assert(alignof(decltype(Thread::scheduler_queue_state_)) ==
+                alignof(ThreadSchedulerQueueStateStorage));
   static_assert(sizeof(Thread::Canary) == sizeof(uint32_t));
   static_assert(sizeof(RelaxedAtomic<VmAspace*>) == sizeof(void*));
   static_assert(sizeof(decltype(Thread::migrate_fn_)) == sizeof(ThreadCallbackStorage));

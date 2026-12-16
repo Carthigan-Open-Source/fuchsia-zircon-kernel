@@ -26,7 +26,6 @@
 #include <kernel/ffi.h>
 #include <kernel/koid.h>
 #include <kernel/preempt_disabled_token.h>
-#include <kernel/scheduler_state.h>
 #include <kernel/spinlock.h>
 #include <kernel/wait.h>
 #include <ktl/array.h>
@@ -402,6 +401,24 @@ struct Thread : public ChainLockable {
 
   using MigrateStage = ThreadMigrateStage;
 
+  // Inline storage size and alignment reserved for the pure-Rust `SchedulerState` (initialized in
+  // Rust and trivially destructible) and `SchedulerQueueState` (initialized and dropped in Rust),
+  // defined in `//zircon/kernel/kernel/scheduler/profile.rs`.
+  //
+  // These literals are unavoidable: bindgen processes `<kernel/thread_layout.h>` into
+  // `thread_layout_bindings`, which the kernel Rust crate depends on, so deriving these sizes from
+  // Rust would create a build cycle. Instead, `//zircon/kernel/kernel/thread/mod.rs` statically
+  // asserts that the Rust types match `ThreadSchedulerStateStorage` and
+  // `ThreadSchedulerQueueStateStorage` in size and alignment.
+  //
+  // Invariant: `SchedulerState` must keep the same size and alignment with and without
+  // `scheduler_extra_invariant_validation` (`EffectiveProfile::dirty_flags` currently fits in
+  // `EffectiveProfile`'s trailing padding).
+  static constexpr size_t kSchedulerStateSize = 248;
+  static constexpr size_t kSchedulerStateAlign = 8;
+  static constexpr size_t kSchedulerQueueStateSize = 40;
+  static constexpr size_t kSchedulerQueueStateAlign = 8;
+
   // Inline storage size and alignment for Rust-owned `Option<MigrateFn>` /
   // `Option<ContextSwitchFn>` (`zr::SendInlineFnMut` with 2-word inline capacity + 1-word static
   // vtable pointer).
@@ -482,19 +499,11 @@ struct Thread : public ChainLockable {
     ktl::array<char, kBufferSize> buffer{};
   };
 
-  // Accessors into Thread state. When the conversion to all-private
-  // members is complete (bug 54383), we can revisit the overall
-  // Thread API.
-
-  thread_state state() const TA_REQ_SHARED(get_lock()) { return scheduler_state_.state(); }
-
   // Accessors for specific flags_ bits.
   bool vcpu() const { return rust_thread_vcpu(this); }
   void set_vcpu(bool value) { rust_thread_set_vcpu(this, value); }
 
   PreemptionState& preemption_state() { return preemption_state_; }
-
-  SchedulerState& scheduler_state() TA_REQ(get_lock()) { return scheduler_state_; }
 
   WaitQueueCollection::ThreadState& wait_queue_state() TA_REQ(get_lock()) {
     return wait_queue_state_;
@@ -526,7 +535,7 @@ struct Thread : public ChainLockable {
   // 4) Any other thread who wishes to access a thread's aspace must do so via
   //    Rust `Thread::get_aspace_ref` or `ChainLockProof::get_aspace_ref_locked`,
   //    which will return a RefPtr to the thread's current aspace as long as the
-  //    thread has not entered the THREAD_DEATH state.
+  //    thread has not entered the `ThreadStateKind::Death` state.
   // 5) Other threads who access a thread's aspace via those methods cannot
   //    assume that either the thread or the aspace is still alive after the
   //    thread's lock is dropped.  At best, they know that the RefPtr is keeping
@@ -589,8 +598,12 @@ struct Thread : public ChainLockable {
   // ktl::atomic is used for type parity with the Rust side (RelaxedAtomicU32 / RelaxedAtomicU64).
   ktl::atomic<uint32_t> flags_{};
   ktl::atomic<uint32_t> signals_;
-  SchedulerState scheduler_state_ TA_GUARDED(get_lock());
-  SchedulerQueueState scheduler_queue_state_ TA_GUARDED(scheduler_variable_lock_);
+  // Rust-owned `SchedulerState` (initialized in Rust and trivially destructible) and
+  // `SchedulerQueueState` (initialized and dropped in Rust).
+  [[maybe_unused]] OpaqueStorage<kSchedulerStateSize, kSchedulerStateAlign> scheduler_state_
+      TA_GUARDED(get_lock());
+  [[maybe_unused]] OpaqueStorage<kSchedulerQueueStateSize, kSchedulerQueueStateAlign>
+      scheduler_queue_state_ TA_GUARDED(scheduler_variable_lock_);
   WaitQueueCollection::ThreadState wait_queue_state_ TA_GUARDED(get_lock());
   // Rust-owned `OwnedWaitQueueList` (`fbl::DoublyLinkedList<NonNull<OwnedWaitQueue>>`),
   // initialized and dropped in Rust.

@@ -10,10 +10,12 @@
 
 #include <assert.h>
 #include <lib/kconcurrent/chainlock.h>
+#include <zircon/time.h>
+#include <zircon/types.h>
 
 #include <fbl/canary.h>
 #include <fbl/intrusive_wavl_tree.h>
-#include <kernel/scheduler_state.h>
+#include <kernel/ffi.h>
 #include <ktl/utility.h>
 
 struct Thread;
@@ -33,17 +35,17 @@ class WaitQueueCollection {
   struct BlockedThreadTreeTraits;
 
  public:
-  using PrimaryKey = SchedTime;
-  static constexpr PrimaryKey kPrimaryKeyZero = PrimaryKey{0};
+  using PrimaryKey = zx_instant_mono_t;
 
   using Key = ktl::pair<PrimaryKey, uintptr_t>;
 
   // Encapsulation of all the per-thread state for the WaitQueueCollection data structure.
   class ThreadState {
    public:
-    ThreadState() = default;
-
-    ~ThreadState() { DEBUG_ASSERT(blocking_wait_queue_ == nullptr); }
+    // `ThreadState` is constructed and destroyed exclusively in Rust (`ThreadState::init` /
+    // `PinnedDrop`).
+    ThreadState() = delete;
+    ~ThreadState() = delete;
 
     // Disallow copying.
     ThreadState(const ThreadState&) = delete;
@@ -53,7 +55,7 @@ class WaitQueueCollection {
     friend struct WaitQueueCollection::BlockedThreadTreeTraits;
 
     // If blocked, a pointer to the WaitQueue the Thread is on.
-    WaitQueueBase* blocking_wait_queue_ = nullptr;
+    [[maybe_unused]] WaitQueueBase* blocking_wait_queue_;
 
     // Node state for existing in WaitQueueCollection::threads_
     fbl::WAVLTreeNodeState<Thread*> blocked_threads_tree_node_;
@@ -61,20 +63,21 @@ class WaitQueueCollection {
     // Primary key used for determining our position in the collection of
     // blocked threads. Pre-computed during insert in order to save a time
     // during insert, rebalance, and search operations.
-    PrimaryKey blocked_threads_tree_sort_key_ = kPrimaryKeyZero;
+    PrimaryKey blocked_threads_tree_sort_key_;
 
     // The minimum relative deadline of this node's subtree, if any.
-    [[maybe_unused]] SchedDuration subtree_min_deadline_{SchedDuration::Max()};
+    [[maybe_unused]] zx_duration_mono_t subtree_min_deadline_;
 
     // Return code if woken up abnormally from suspend, sleep, or block.
-    [[maybe_unused]] zx_status_t blocked_status_ = ZX_OK;
+    [[maybe_unused]] zx_status_t blocked_status_;
 
     // Are we allowed to be interrupted on the current thing we're blocked/sleeping on?
-    [[maybe_unused]] Interruptible interruptible_ = Interruptible::No;
+    [[maybe_unused]] Interruptible interruptible_;
 
     // Storage used by an OwnedWaitQueue, but held within a thread
     // instance, while that thread is blocked in the wait queue.
-    SchedulerState::WaitQueueInheritedSchedulerState inherited_scheduler_state_storage_{};
+    // Rust-owned `WaitQueueInheritedSchedulerState`, initialized and accessed in Rust.
+    [[maybe_unused]] OpaqueStorage<64, 8> inherited_scheduler_state_storage_;
   };
 
   constexpr WaitQueueCollection() {}

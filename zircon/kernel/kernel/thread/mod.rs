@@ -1021,6 +1021,10 @@ static_assert!(
 static_assert!(
     align_of::<scheduler::SchedulerState>() == align_of::<layout::ThreadSchedulerStateStorage>()
 );
+// `PinnedDrop for Thread` skips `scheduler_state` and `Scheduler::initialize_thread` overwrites it
+// via `ptr::write`, so `SchedulerState` must remain trivially destructible and must stay free of
+// self-references (or intrusive links).
+static_assert!(!core::mem::needs_drop::<scheduler::SchedulerState>());
 static_assert!(
     offset_of!(Thread, scheduler_queue_state) == layout::ThreadLayout_kSchedulerQueueStateOffset
 );

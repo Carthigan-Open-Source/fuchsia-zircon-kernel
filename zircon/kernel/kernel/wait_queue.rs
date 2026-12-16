@@ -257,8 +257,8 @@ pub struct ThreadState {
     interruptible: KCell<Interruptible, ThreadLockClass>,
     /// Storage used by an `OwnedWaitQueue`, but held within a thread instance, while that thread
     /// is blocked in the wait queue.
-    // Safety invariant: Accessed only through raw pointers (Rust's
-    // `inherited_scheduler_state_storage()`, or C++'s `&inherited_scheduler_state_storage_`).
+    // Safety invariant: Accessed only through raw pointers via
+    // `inherited_scheduler_state_storage()`.
     // While the thread is blocked in an `OwnedWaitQueue`, it is accessed only while holding that
     // queue's lock (whether or not the queue currently uses it as its storage); otherwise it is
     // accessed only while holding the enclosing `Thread`'s lock.
@@ -310,8 +310,7 @@ static_assert!(
 );
 
 impl ThreadState {
-    /// Returns an in-place initializer for a default [`ThreadState`], matching C++
-    /// `WaitQueueCollection::ThreadState::ThreadState()`'s member initializers.
+    /// Returns an in-place initializer for a default [`ThreadState`].
     #[inline]
     pub fn init() -> impl PinInit<Self, Infallible> {
         pin_init::pin_init!(Self {
@@ -597,7 +596,7 @@ impl WaitQueueCollection {
     pub(crate) fn validate(&self) {
         // TODO(johngro): We could perform a more rigorous check of the two maintained
         // invariants of the threads collection, however we probably only want to do
-        // so if SCHEDULER_EXTRA_INVARIANT_VALIDATION is true.
+        // so if `cfg!(scheduler_extra_invariant_validation)` is true.
     }
 
     /// Passthru for the underlying container's size method.

@@ -4,15 +4,13 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-//! Types and structures for kernel scheduler state (`include/kernel/scheduler_state.h`).
+//! Types and structures for kernel scheduler state.
 
 use crate::kernel::scheduler::{BaseProfile, EffectiveProfile, SchedDeadlineParams, SchedDuration};
 use crate::kernel::types::{cpu_mask_t, cpu_num_t};
 use crate::platform_rs::timer::{DurationMono, InstantMono};
-use object_constants_rs as object_constants;
 
-/// The scheduling state of a thread matching C++ `enum thread_state : uint8_t`.
-// LINT.IfChange(ThreadStateKind)
+/// The scheduling state of a thread.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum ThreadStateKind {
@@ -56,27 +54,26 @@ impl TryFrom<u8> for ThreadStateKind {
     }
 }
 
-// LINT.ThenChange(//zircon/kernel/kernel/thread_ffi.cc:thread_state)
-
-/// Facade for the C++ `SchedulerState` class.
+/// Read-only view of a [`Thread`](crate::kernel::thread::Thread)'s
+/// [`SchedulerState`](crate::kernel::scheduler::SchedulerState).
 ///
 /// # Safety Invariant
 ///
 /// Only shared references to `SchedulerState` are formed, and any `&SchedulerState` must point to
-/// a valid, initialized C++ `SchedulerState` instance whose owning
+/// a valid, initialized [`crate::kernel::scheduler::SchedulerState`] instance whose owning
 /// [`Thread`](crate::kernel::thread::Thread)'s lock is held for the lifetime of the reference.
 #[repr(transparent)]
 pub struct SchedulerState {
     // Safety invariant: `_storage` is private so safe code cannot construct a `SchedulerState` by
     // value; any reference points to a live, initialized `SchedulerState` whose owning `Thread`'s
-    // lock is held. Spanning the whole mirrored struct gives a `&SchedulerState` provenance over
-    // every field the accessors below read, and `Opaque` marks `SchedulerState` as `!Freeze` and
+    // lock is held. Spanning the whole struct gives a `&SchedulerState` provenance over every
+    // field the accessors below read, and `Opaque` marks `SchedulerState` as `!Freeze` and
     // `!Unpin`, since the scheduler mutates the fields under its own locks.
     _storage: zr::Opaque<crate::kernel::scheduler::SchedulerState>,
 }
 
 impl SchedulerState {
-    /// Raw pointer to the mirrored `crate::kernel::scheduler::SchedulerState` this facade stands
+    /// Raw pointer to the underlying `crate::kernel::scheduler::SchedulerState` this view stands
     /// for.
     ///
     /// Never dereferenced into a reference to the whole struct: its fields are guarded by
@@ -115,7 +112,7 @@ impl SchedulerState {
         unsafe { (&raw const (*self.raw()).hard_affinity).read() }
     }
 
-    /// Returns the virtual finish time of the thread (`finish_time()`).
+    /// Returns the virtual finish time of the thread (`finish_time`).
     ///
     /// # Safety
     ///
@@ -138,7 +135,9 @@ impl SchedulerState {
 /// # Safety Invariant
 ///
 /// Only shared references to `WaitQueueEffectiveProfile` are formed, and any such reference points
-/// to a valid, initialized C++ `SchedulerState` for whose lifetime one of these holds:
+/// to a valid, initialized [`crate::kernel::scheduler::SchedulerState`] for whose lifetime one of
+/// these holds:
+///
 /// - the owning [`Thread`](crate::kernel::thread::Thread)'s lock is held;
 /// - the thread is blocked in a wait queue whose lock is held; or
 /// - in unit tests, the thread is in a `WaitQueueCollection` with no enclosing wait queue and the
@@ -161,7 +160,8 @@ pub(super) struct WaitQueueEffectiveProfile {
 }
 
 impl WaitQueueEffectiveProfile {
-    /// Raw pointer to the mirrored `crate::kernel::scheduler::SchedulerState` this view stands for.
+    /// Raw pointer to the underlying `crate::kernel::scheduler::SchedulerState` this view stands
+    /// for.
     #[inline]
     fn raw(&self) -> *const crate::kernel::scheduler::SchedulerState {
         self._storage.get().cast_const()
@@ -177,8 +177,7 @@ impl WaitQueueEffectiveProfile {
         unsafe { &raw const (*self.raw()).effective_profile }
     }
 
-    /// Returns whether the effective profile is a deadline profile
-    /// (`effective_profile().IsDeadline()`).
+    /// Returns whether the effective profile is a deadline profile.
     #[inline]
     pub(super) fn is_deadline(&self) -> bool {
         // SAFETY: The type's safety invariant excludes concurrent writers of `effective_profile`,
@@ -186,8 +185,7 @@ impl WaitQueueEffectiveProfile {
         unsafe { (*self.effective_profile_ptr()).is_deadline() }
     }
 
-    /// Returns the relative deadline of the effective profile
-    /// (`effective_profile().deadline().deadline_ns`); only meaningful when
+    /// Returns the relative deadline of the effective profile; only meaningful when
     /// [`Self::is_deadline`] is `true`.
     ///
     /// # Panics
@@ -202,15 +200,8 @@ impl WaitQueueEffectiveProfile {
     }
 }
 
-/// Wrapper around [`BaseProfile`] matching C++ `SchedulerState::BaseProfile`.
-#[repr(transparent)]
+/// Wrapper around [`BaseProfile`].
 pub struct SchedulerStateBaseProfile(BaseProfile);
-
-zr::static_assert_size_and_align!(
-    SchedulerStateBaseProfile,
-    object_constants::kSchedulerStateBaseProfileSize,
-    object_constants::kSchedulerStateBaseProfileAlign,
-);
 
 impl core::ops::Deref for SchedulerStateBaseProfile {
     type Target = BaseProfile;

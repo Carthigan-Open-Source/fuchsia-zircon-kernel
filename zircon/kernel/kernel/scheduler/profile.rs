@@ -83,8 +83,7 @@ impl SchedDeadlineParams {
         }
     }
 
-    /// Creates a `SchedDeadlineParams` with explicit `utilization`, matching C++
-    /// `SchedDeadlineParams(capacity_ns, deadline_ns, utilization)`.
+    /// Creates a `SchedDeadlineParams` with an explicit precomputed `utilization`.
     #[inline]
     pub fn with_utilization(
         capacity_ns: SchedDuration,
@@ -237,14 +236,6 @@ mod base_profile {
             self.u = BaseProfileUnion { deadline };
         }
     }
-
-    // BaseProfile layout assertions
-    zr::static_assert!(core::mem::size_of::<BaseProfile>() == 32);
-    zr::static_assert!(core::mem::align_of::<BaseProfile>() == 8);
-    zr::static_assert!(core::mem::offset_of!(BaseProfile, discipline) == 0);
-    zr::static_assert!(core::mem::offset_of!(BaseProfile, inheritable) == 4);
-    zr::static_assert!(core::mem::offset_of!(BaseProfile, critical) == 5);
-    zr::static_assert!(core::mem::offset_of!(BaseProfile, u) == 8);
 }
 
 pub use base_profile::BaseProfile;
@@ -678,7 +669,7 @@ pub struct SchedulerState {
     /// NO_RESERVATION_CPU`. Guarded like `deadline_reservation_cpu`.
     pub deadline_reservation_utilization: SchedUtilization,
 
-    /// Preserves `!Unpin` to match C++ deleted copy/move constructors on `SchedulerState`.
+    /// Preserves `!Unpin` so `SchedulerState` stays pinned in place inside `Thread`.
     #[pin]
     _pin: core::marker::PhantomData<core::marker::PhantomPinned>,
 }
@@ -688,8 +679,7 @@ pub struct SchedulerState {
 pub const NO_RESERVATION_CPU: u8 = u8::MAX;
 
 impl SchedulerState {
-    /// Returns an in-place initializer for a default `SchedulerState`, matching C++
-    /// `SchedulerState::SchedulerState()`'s member initializers.
+    /// Returns an in-place initializer for a default `SchedulerState`.
     #[inline]
     pub fn init() -> impl pin_init::PinInit<Self, core::convert::Infallible> {
         pin_init::pin_init!(Self {
@@ -1225,8 +1215,7 @@ pub struct SchedulerQueueState {
 }
 
 impl SchedulerQueueState {
-    /// Returns an in-place initializer for a default `SchedulerQueueState`, matching C++
-    /// `SchedulerQueueState`'s member initializers.
+    /// Returns an in-place initializer for a default `SchedulerQueueState`.
     #[inline]
     pub fn init() -> impl pin_init::PinInit<Self, core::convert::Infallible> {
         pin_init::pin_init!(Self {
@@ -1404,77 +1393,8 @@ impl WaitQueueInheritedSchedulerState {
     }
 }
 
-// SubtreeInvariants layout assertions
-zr::static_assert!(core::mem::size_of::<SubtreeInvariants>() == 16);
-zr::static_assert!(core::mem::align_of::<SubtreeInvariants>() == 8);
-zr::static_assert!(core::mem::offset_of!(SubtreeInvariants, min_finish_time) == 0);
-zr::static_assert!(core::mem::offset_of!(SubtreeInvariants, min_weight) == 8);
-
-// InheritedProfileValues layout assertions
-zr::static_assert!(core::mem::size_of::<InheritedProfileValues>() == 32);
-zr::static_assert!(core::mem::align_of::<InheritedProfileValues>() == 8);
-zr::static_assert!(core::mem::offset_of!(InheritedProfileValues, total_weight) == 0);
-zr::static_assert!(core::mem::offset_of!(InheritedProfileValues, uncapped_utilization) == 8);
-zr::static_assert!(core::mem::offset_of!(InheritedProfileValues, min_deadline) == 16);
-zr::static_assert!(core::mem::offset_of!(InheritedProfileValues, critical_count) == 24);
-
-// EffectiveProfile layout assertions
-zr::static_assert!(core::mem::size_of::<EffectiveProfile>() == 32);
-zr::static_assert!(core::mem::align_of::<EffectiveProfile>() == 8);
-zr::static_assert!(core::mem::offset_of!(EffectiveProfile, weight) == 0);
-zr::static_assert!(core::mem::offset_of!(EffectiveProfile, capacity_ns) == 8);
-zr::static_assert!(core::mem::offset_of!(EffectiveProfile, deadline_ns) == 12);
-zr::static_assert!(core::mem::offset_of!(EffectiveProfile, utilization) == 16);
-zr::static_assert!(core::mem::offset_of!(EffectiveProfile, critical) == 24);
-#[cfg(scheduler_extra_invariant_validation)]
-zr::static_assert!(core::mem::offset_of!(EffectiveProfile, dirty_flags) == 28);
-
-// SchedulerState layout assertions
-zr::static_assert!(core::mem::size_of::<SchedulerState>() == 248);
-zr::static_assert!(core::mem::align_of::<SchedulerState>() == 8);
-zr::static_assert!(core::mem::offset_of!(SchedulerState, start_time) == 0);
-zr::static_assert!(core::mem::offset_of!(SchedulerState, finish_time) == 8);
-zr::static_assert!(core::mem::offset_of!(SchedulerState, activation_count) == 16);
-zr::static_assert!(core::mem::offset_of!(SchedulerState, subtree_invariants) == 24);
-zr::static_assert!(core::mem::offset_of!(SchedulerState, state) == 40);
-zr::static_assert!(core::mem::offset_of!(SchedulerState, demand_migration_pending) == 41);
-zr::static_assert!(core::mem::offset_of!(SchedulerState, demand_migration_target) == 42);
-zr::static_assert!(core::mem::offset_of!(SchedulerState, variable_reservation_cpu) == 43);
-zr::static_assert!(core::mem::offset_of!(SchedulerState, deadline_reservation_cpu) == 44);
-zr::static_assert!(core::mem::offset_of!(SchedulerState, deadline_reservation_slot) == 45);
-zr::static_assert!(core::mem::offset_of!(SchedulerState, base_profile) == 48);
-zr::static_assert!(core::mem::offset_of!(SchedulerState, inherited_profile_values) == 80);
-zr::static_assert!(core::mem::offset_of!(SchedulerState, effective_profile) == 112);
-zr::static_assert!(core::mem::offset_of!(SchedulerState, time_slice_ns) == 144);
-zr::static_assert!(core::mem::offset_of!(SchedulerState, time_slice_used_ns) == 152);
-zr::static_assert!(core::mem::offset_of!(SchedulerState, runtime_ns) == 160);
-zr::static_assert!(core::mem::offset_of!(SchedulerState, expected_runtime_ns) == 168);
-zr::static_assert!(core::mem::offset_of!(SchedulerState, banked_runtime_ns) == 176);
-zr::static_assert!(core::mem::offset_of!(SchedulerState, estimated_energy_consumption_nj) == 184);
-zr::static_assert!(core::mem::offset_of!(SchedulerState, last_started_running) == 192);
-zr::static_assert!(core::mem::offset_of!(SchedulerState, flow_id) == 200);
-zr::static_assert!(core::mem::offset_of!(SchedulerState, curr_cpu) == 208);
-zr::static_assert!(core::mem::offset_of!(SchedulerState, last_cpu) == 212);
-zr::static_assert!(core::mem::offset_of!(SchedulerState, hard_affinity) == 216);
-zr::static_assert!(core::mem::offset_of!(SchedulerState, soft_affinity) == 220);
-zr::static_assert!(core::mem::offset_of!(SchedulerState, demand_migration_next_eval_time) == 224);
-zr::static_assert!(core::mem::offset_of!(SchedulerState, variable_reservation_until) == 232);
-zr::static_assert!(core::mem::offset_of!(SchedulerState, deadline_reservation_utilization) == 240);
-
-// SchedulerQueueState layout assertions
-zr::static_assert!(core::mem::size_of::<SchedulerQueueState>() == 40);
-zr::static_assert!(core::mem::align_of::<SchedulerQueueState>() == 8);
-zr::static_assert!(core::mem::offset_of!(SchedulerQueueState, run_queue_node) == 0);
-zr::static_assert!(core::mem::offset_of!(SchedulerQueueState, stolen_by) == 32);
-zr::static_assert!(core::mem::offset_of!(SchedulerQueueState, active) == 36);
-
-// WaitQueueInheritedSchedulerState layout assertions
+// Layout assertions against C++ opaque storage in `WaitQueueCollection::ThreadState`
+// (`OpaqueStorage<64, 8> inherited_scheduler_state_storage_`). `SchedulerState` and
+// `SchedulerQueueState` are validated against C++ bindgen storage in `thread/mod.rs`.
 zr::static_assert!(core::mem::size_of::<WaitQueueInheritedSchedulerState>() == 64);
 zr::static_assert!(core::mem::align_of::<WaitQueueInheritedSchedulerState>() == 8);
-zr::static_assert!(core::mem::offset_of!(WaitQueueInheritedSchedulerState, ipvs) == 0);
-zr::static_assert!(core::mem::offset_of!(WaitQueueInheritedSchedulerState, start_time) == 32);
-zr::static_assert!(core::mem::offset_of!(WaitQueueInheritedSchedulerState, finish_time) == 40);
-zr::static_assert!(core::mem::offset_of!(WaitQueueInheritedSchedulerState, time_slice_ns) == 48);
-zr::static_assert!(
-    core::mem::offset_of!(WaitQueueInheritedSchedulerState, time_slice_used_ns) == 56
-);

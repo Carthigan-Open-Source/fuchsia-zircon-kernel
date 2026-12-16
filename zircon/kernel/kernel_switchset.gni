@@ -136,9 +136,6 @@ template("kernel_switchset") {
         # <kernel/spinlock.h> has #include <lockdep/lock_policy.h>.
         "//src/lib/lockdep:headers.config",
 
-        # <kernel/{scheduler.h,scheduler_state.h> has #include <ffl/fixed.h>.
-        "//zircon/system/ulib/ffl:headers.config",
-
         # <kernel/thread.h> has #include <lib/kconcurrent/*.h>.
         "//zircon/kernel/lib/kconcurrent:headers.config",
         "//zircon/system/ulib/concurrent:headers.config",
