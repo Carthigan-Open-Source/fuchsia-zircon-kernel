@@ -3341,15 +3341,9 @@ mod tests {
             ///
             /// None; the probe registers without a handle and is never canceled.
             unsafe fn on_cancel(_ctx: *const c_void, _signals: zx_signals_t) {}
-            /// # Safety
-            ///
-            /// None; the probe never matches a port key.
-            unsafe fn matches_key(_ctx: *const c_void, _port: *const c_void, _key: u64) -> bool {
-                false
-            }
 
             Self {
-                observer: CallbackSignalObserver::new(on_match, on_cancel, matches_key),
+                observer: CallbackSignalObserver::new(on_match, on_cancel),
                 registered: Cell::new(false),
                 watched,
                 state: HandleCountProbeState {
@@ -3388,8 +3382,8 @@ mod tests {
             //   `this.state` is destroyed; until then `this` is only reachable via `&Self`
             //   (borrowed by the guard), so it is not mutably aliased while registered.
             // - All preconditions of `CallbackSignalObserver`'s `on_match` (including synchronous
-            //   dispatch inside `add_observer`), `on_cancel`, and `matches_key` callbacks hold
-            //   because `this.observer.set_ctx` initialized the context to `&this.state` above and
+            //   dispatch inside `add_observer`) and `on_cancel` callbacks hold because
+            //   `this.observer.set_ctx` initialized the context to `&this.state` above and
             //   `this.state` remains live while registered.
             // - The calling thread does not hold the watched dispatcher's lock (per `begin`'s
             //   caller contract).

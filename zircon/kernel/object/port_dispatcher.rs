@@ -68,7 +68,7 @@
 //!   while the packet is queued. Because the packet is embedded in the
 //!   observer, releasing it destroys both. This happens when the packet is
 //!   dequeued (`dequeue`) or canceled while still queued
-//!   (`cancel_queued_packet`, `cancel_queued`, `cancel_key`, or
+//!   (`cancel_queued_packet`, `cancel_queued_handle`, `cancel_key`, or
 //!   `on_zero_handles`).
 //!
 //!   If the wait is instead canceled through the `Dispatcher` before the
@@ -83,11 +83,11 @@
 //! ## Cancelation Ordering
 //!
 //! Observers can be canceled by way of the object or the port. Observers are
-//! canceled by the object when the object's handle count reaches zero and when
-//! waits are canceled by `port_cancel`. In this path the `Dispatcher`'s lock is
-//! acquired first and the observer is removed from the `Dispatcher`'s observer
-//! list, then the `PortDispatcher` lock is acquired and the observer is removed
-//! from the `PortDispatcher`'s observer list and may be cleaned up.
+//! canceled by the object when the handle being waited on is closed. In this
+//! path the `Dispatcher`'s lock is acquired first and the observer is removed
+//! from the `Dispatcher`'s observer list, then the `PortDispatcher` lock is
+//! acquired and the observer is removed from the `PortDispatcher`'s observer
+//! list and may be cleaned up.
 //!
 //! When an observer is canceled through the port by way of `port_cancel_key` there
 //! is a lock ordering issue. The `PortDispatcher` lock must be held to iterate
@@ -342,7 +342,7 @@ impl PortPacket {
     }
 
     /// Returns the opaque identity token this packet was created with (compared, never
-    /// dereferenced, by `cancel_queued`).
+    /// dereferenced, by [`PortDispatcher::cancel_queued_handle`]).
     #[inline]
     pub fn handle(&self) -> *const core::ffi::c_void {
         self.handle
@@ -865,13 +865,13 @@ impl PortObserver {
         // now.
     }
 
-    /// Returns true if this observer was registered on `port` with `key`.
-    pub(super) fn matches_key(&self, port: *const core::ffi::c_void, key: u64) -> bool {
+    /// Returns true if this observer was registered with `key`.
+    fn matches_key(&self, key: u64) -> bool {
         // SAFETY: `packet.key` is immutable after construction in `PortObserver::try_new`. Using
         // `key_raw` avoids forming a whole-struct `&PortPacket` reference while another thread may
         // concurrently write `packet.packet_type` under the port lock.
         let packet_key = unsafe { PortPacket::key_raw(self.packet.get()) };
-        key == packet_key && core::ptr::eq(port, RefPtr::as_ptr(&self.port).cast())
+        key == packet_key
     }
 
     /// Marks the observer's embedded packet canceled (`PortObserver::Cancel`).
@@ -1305,10 +1305,10 @@ impl PortDispatcher {
     /// `port_packet` must point to a valid, initialized `PortPacket` that is not currently in
     /// any container, allocated from a `PortAllocator` that remains live until `port_packet` is
     /// freed via [`PortPacket::free`] (or confirmed canceled via [`Self::cancel_queued_packet`]
-    /// returning `true`; bulk cancellation via [`Self::cancel_key`], [`Self::cancel_queued`], or
+    /// returning `true`; bulk cancellation via [`Self::cancel_key`] or
     /// [`Self::cancel_queued_handle`] does not wait for packets already unlinked by concurrent
-    /// [`Self::dequeue`], [`Self::cancel_key`], [`Self::cancel_queued`],
-    /// [`Self::cancel_queued_handle`], or [`Self::on_zero_handles`] calls). On `Ok(())`,
+    /// [`Self::dequeue`], [`Self::cancel_key`], [`Self::cancel_queued_handle`], or
+    /// [`Self::on_zero_handles`] calls). On `Ok(())`,
     /// ownership of `port_packet` is transferred to the port; on `Err(...)`, the caller retains
     /// ownership of `port_packet`.
     pub unsafe fn queue(&self, port_packet: NonNull<PortPacket>) -> Result<(), Status> {
@@ -1753,41 +1753,26 @@ impl PortDispatcher {
         packet_removed
     }
 
-    /// Returns `true` if at least one packet matching `handle` and `key` was removed from the
-    /// queue. Any matching ephemeral `PortPacket`s are removed from the queue and freed.
-    ///
-    /// `handle` is a `HandleRef`, so the caller necessarily holds the handle table lock.
-    #[inline]
-    pub fn cancel_queued(&self, handle: HandleRef<'_>, key: u64) -> bool {
-        self.cancel_queued_handle_key(handle.as_ptr().cast(), key)
-    }
-
     /// Cancels queued packets matching the opaque `handle` token and `key`.
-    ///
-    /// `handle` is only ever compared against the token each packet was created with (never
-    /// dereferenced), so like [`Self::cancel_queued`] this is safe to call with any non-null
-    /// token (e.g. an allocator-owned identity such as the hypervisor `TrapMap`'s).
-    #[inline]
-    pub fn cancel_queued_handle(&self, handle: NonNull<core::ffi::c_void>, key: u64) -> bool {
-        self.cancel_queued_handle_key(handle.as_ptr(), key)
-    }
-
-    /// Returns true if at least one packet was removed from the queue.
-    /// Called under the handle table lock when `handle` is not null.
+    /// Returns `true` if at least one packet was removed from the queue.
     /// Any matching ephemeral `PortPacket`s are removed from the queue and freed.
     ///
-    /// `handle` is an opaque identity token that is compared, never dereferenced: C++ callers
-    /// such as `TrapMap` pass a non-`Handle` pointer, so this takes a raw pointer; Rust callers
-    /// should use [`Self::cancel_queued`] or [`Self::cancel_queued_handle`].
-    fn cancel_queued_handle_key(&self, handle: *const core::ffi::c_void, key: u64) -> bool {
+    /// `handle` is only ever compared against the token each packet was created with (never
+    /// dereferenced), so this is safe to call with any non-null token (e.g. an allocator-owned
+    /// identity such as the hypervisor `TrapMap`'s).
+    pub fn cancel_queued_handle(&self, handle: NonNull<core::ffi::c_void>, key: u64) -> bool {
         self.state().canary.assert();
 
         stack_pin_init!(let free_list = DoublyLinkedList::<*mut PortPacket>::new());
         let packet_removed;
         {
             ksync::lock!(let mut guard = self.state().lock_lock());
-            packet_removed =
-                self.cancel_queued_packets_locked(guard.as_mut(), handle, key, free_list.as_mut());
+            packet_removed = self.cancel_queued_packets_locked(
+                guard.as_mut(),
+                handle.as_ptr(),
+                key,
+                free_list.as_mut(),
+            );
         }
 
         // Free ephemeral packets with the lock dropped (see cancel_queued_packets_locked).
@@ -1828,7 +1813,7 @@ impl PortDispatcher {
         //
         // is_canceled_raw() must be evaluated first: the type field is only written under `lock`,
         // so it is synchronized here, whereas a canceled packet's list node is relinked by the
-        // free_list drain in cancel_queued_handle_key/cancel_key *after* `lock` is released.
+        // free_list drain in cancel_queued_handle/cancel_key *after* `lock` is released.
         // Short-circuiting on the canceled flag therefore never reads a node another thread may
         // be writing.
         // SAFETY: `port_packet` is non-null and `lock` is held.
@@ -1874,7 +1859,8 @@ impl PortDispatcher {
                 let mut fields = guard.as_mut().fields_mut();
                 let mut cursor = fields.observers.as_mut().cursor_front_mut();
                 while let Some(obs) = cursor.get() {
-                    if obs.matches_key(self.as_ffi().cast(), key) {
+                    debug_assert!(core::ptr::eq(self.as_ffi(), RefPtr::as_ptr(&obs.port)));
+                    if obs.matches_key(key) {
                         // SAFETY: `guard` proves `lock` is held, which guards the packet type
                         // field `cancel` writes.
                         unsafe {

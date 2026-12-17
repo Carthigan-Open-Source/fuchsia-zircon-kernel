@@ -1273,7 +1273,7 @@ TEST(Threads, SuspendSingleWaitAsyncSignalDelivery) {
   // RUNNING or SUSPENDED is always asserted.
   ASSERT_OK(test_thread.thread().wait_async(*zx::unowned_port{port}, 0u, ZX_THREAD_SUSPENDED, 0));
   ASSERT_EQ(zx_port_wait(port, 0u, &packet), ZX_ERR_TIMED_OUT);
-  ASSERT_EQ(zx_port_cancel(port, test_thread.thread().get(), 0u), ZX_OK);
+  ASSERT_EQ(zx_port_cancel_key(port, 0u, 0u), ZX_OK);
 
   zx_handle_t suspend_token = ZX_HANDLE_INVALID;
   suspend_thread_synchronous(test_thread.thread().get(), &suspend_token);

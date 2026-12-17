@@ -840,7 +840,7 @@ pub trait DispatcherImpl: DispatcherBase {
     ///
     /// Callers invoke this both before acquiring the dispatcher's `CriticalMutex` (for example, in
     /// `waitable_lock()`) and while holding it (for example, in `update_state_locked_raw`) or the
-    /// handle table read lock (for example, in `sys_port_cancel`), so implementations must not
+    /// handle table read lock (for example, in `make_port_observer`), so implementations must not
     /// acquire locks, block, or access lock-guarded state.
     fn is_waitable(&self) -> bool;
 
@@ -1858,9 +1858,8 @@ impl Dispatcher {
     ///   `on_match` callback, `observer` must remain live, pinned, and not mutably aliased while
     ///   registered (until unlinked via [`Self::remove_observer`] or notified via `on_match` /
     ///   `on_cancel`), and must be unregistered before `self` is destroyed.
-    /// - All preconditions of the concrete observer's `on_match`, `on_cancel`, and `matches_key`
-    ///   callbacks must hold while registered (including synchronous `on_match` dispatch inside
-    ///   `add_observer`).
+    /// - All preconditions of the concrete observer's `on_match` and `on_cancel` callbacks must
+    ///   hold while registered (including synchronous `on_match` dispatch inside `add_observer`).
     /// - The calling thread must not already hold `self`'s lock.
     pub(super) unsafe fn add_observer(
         &self,
@@ -2114,95 +2113,6 @@ impl Dispatcher {
         true
     }
 
-    /// Like [`Self::cancel_if_waitable`], but issued via `zx_port_cancel()`.
-    ///
-    /// Returns `Ok(true)` if an observer was canceled, `Ok(false)` if this dispatcher is waitable
-    /// and no matching observer was found, or `Err(Status::NOT_SUPPORTED)` if this dispatcher is
-    /// not waitable.
-    #[inline]
-    pub fn try_cancel_by_key(
-        &self,
-        handle: HandleRef<'_>,
-        port: &super::port_dispatcher::PortDispatcher,
-        key: u64,
-    ) -> Result<bool, Status> {
-        self.try_cancel_by_key_inner(handle.as_ptr().cast(), core::ptr::from_ref(port).cast(), key)
-    }
-
-    /// Like [`Self::cancel_if_waitable`], but issued via `zx_port_cancel()`.
-    ///
-    /// Returns `true` if an observer was canceled.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `self.is_waitable()` is false.
-    #[cfg(ktest)]
-    #[inline]
-    pub fn cancel_by_key(
-        &self,
-        handle: HandleRef<'_>,
-        port: &super::port_dispatcher::PortDispatcher,
-        key: u64,
-    ) -> bool {
-        self.try_cancel_by_key(handle, port, key)
-            .expect("cancel_by_key called on non-waitable dispatcher")
-    }
-
-    /// Shared implementation of [`Self::try_cancel_by_key`] and test cancel-by-key helpers.
-    fn try_cancel_by_key_inner(
-        &self,
-        handle: *const core::ffi::c_void,
-        port: *const core::ffi::c_void,
-        key: u64,
-    ) -> Result<bool, Status> {
-        let Some(lock) = self.waitable_lock() else {
-            core::hint::cold_path();
-            return Err(Status::NOT_SUPPORTED);
-        };
-
-        ksync::lock!(let _guard = Self::as_kmutex(lock).lock());
-
-        // Ordering: `Acquire` synchronizes with `AcqRel` signal updates (`clear_signals`,
-        // `raise_signals_locked`, `update_state_locked`).
-        let signals = self.signals.load(Ordering::Acquire);
-
-        // Cancel all observers that registered on `handle` matching `(port, key)`.
-        // SAFETY: `_guard` exclusively guards `self.observers`, and `self.observers` is pinned in
-        // place for the lifetime of `self`.
-        let observers = unsafe { Pin::new_unchecked(&mut *self.observers.get()) };
-        let mut cursor = observers.cursor_front_mut();
-        let mut remove_performed = false;
-        while let Some(observer) = cursor.as_ptr() {
-            // SAFETY: `observer` is linked in `self.observers` with its original whole-allocation
-            // provenance (matching its packed `SignalObserverType`), `_guard` holds `self`'s lock,
-            // and `add_observer`/`make_port_observer` guarantee the concrete observer's
-            // `matches_key` preconditions (including `CallbackSignalObserver`'s callback context)
-            // hold while registered.
-            if unsafe {
-                SignalObserver::handle(observer) != handle
-                    || !SignalObserver::matches_key(observer.cast_const(), port, key)
-            } {
-                cursor.move_next();
-                continue;
-            }
-
-            // Unlink and advance the cursor before calling `on_cancel` because handlers such as
-            // `PortObserver::on_cancel` may destroy the observer before returning.
-            let removed = cursor.erase();
-            debug_assert!(removed == Some(observer));
-            // SAFETY: `observer` came directly from `self.observers` with its original
-            // whole-allocation provenance, was just unlinked above, `_guard` holds `self`'s lock,
-            // `add_observer`/`make_port_observer` guarantee the concrete handler's preconditions
-            // hold, and `observer` is not accessed again after this call.
-            unsafe {
-                SignalObserver::on_cancel(observer, signals);
-            }
-            remove_performed = true;
-        }
-
-        Ok(remove_performed)
-    }
-
     /// Signals this dispatcher directly from user space (`zx_object_signal`).
     #[inline]
     pub fn user_signal_self(&self, clear_mask: u32, set_mask: u32) -> Result<(), Status> {
@@ -2313,19 +2223,6 @@ impl Dispatcher {
         let lock = self.get_lock();
         ksync::lock!(let _guard = Self::as_kmutex(lock).lock());
         self.signals_state_locked_raw()
-    }
-
-    /// Cancels observers matching `handle`, `port`, and `key`.
-    #[cfg(ktest)]
-    #[inline]
-    pub fn cancel_by_key_raw(
-        &self,
-        handle: *const core::ffi::c_void,
-        port: *const core::ffi::c_void,
-        key: u64,
-    ) -> bool {
-        self.try_cancel_by_key_inner(handle, port, key)
-            .expect("cancel_by_key called on non-waitable dispatcher")
     }
 }
 
@@ -2442,8 +2339,6 @@ mod tests {
         signals: Cell<zx_signals_t>,
         cancel_called: Cell<bool>,
         match_called: Cell<bool>,
-        port: *const c_void,
-        key: u64,
     }
 
     #[repr(C)]
@@ -2464,14 +2359,6 @@ mod tests {
 
     impl<'a> TestSignalObserver<'a> {
         fn new(dispatcher: &'a Dispatcher) -> Result<Self, Status> {
-            Self::new_with_key(dispatcher, ptr::null(), 0)
-        }
-
-        fn new_with_key(
-            dispatcher: &'a Dispatcher,
-            port: *const c_void,
-            key: u64,
-        ) -> Result<Self, Status> {
             /// # Safety
             ///
             /// `ctx` must point to a valid `TestSignalObserverState`.
@@ -2492,23 +2379,13 @@ mod tests {
                 state.signals.set(signals);
                 state.cancel_called.set(true);
             }
-            /// # Safety
-            ///
-            /// `ctx` must point to a valid `TestSignalObserverState`.
-            unsafe fn matches_key(ctx: *const c_void, port: *const c_void, key: u64) -> bool {
-                // SAFETY: `ctx` points to a valid `TestSignalObserverState`.
-                let state = unsafe { &*ctx.cast::<TestSignalObserverState>() };
-                !state.port.is_null() && port == state.port && key == state.key
-            }
 
             let boxed = Box::try_new(TestSignalObserverInner {
-                observer: CallbackSignalObserver::new(on_match, on_cancel, matches_key),
+                observer: CallbackSignalObserver::new(on_match, on_cancel),
                 state: TestSignalObserverState {
                     signals: Cell::new(ZX_SIGNAL_NONE),
                     cancel_called: Cell::new(false),
                     match_called: Cell::new(false),
-                    port,
-                    key,
                 },
             })
             .map_err(|_| Status::NO_MEMORY)?;
@@ -2542,9 +2419,9 @@ mod tests {
             //   `self.dispatcher` borrows `&'a Dispatcher`, `TestSignalObserver::drop` is
             //   guaranteed to run and unlink `obs_ptr` before `*self.inner` or `self.dispatcher`
             //   is destroyed.
-            // - `set_ctx` in `new_with_key` pointed the callback context at the heap-pinned
-            //   `state` field, which lives until `Drop` reclaims `*self.inner` after unlinking,
-            //   satisfying `on_match`, `on_cancel`, and `matches_key`.
+            // - `set_ctx` in `new` pointed the callback context at the heap-pinned `state` field,
+            //   which lives until `Drop` reclaims `*self.inner` after unlinking, satisfying
+            //   `on_match` and `on_cancel`.
             // - `TestSignalObserver` is private to `mod tests`, whose single-threaded test
             //   functions never hold `self.dispatcher`'s lock.
             let res = unsafe { self.dispatcher.add_observer(obs_ptr, handle, signals) };
@@ -2758,46 +2635,6 @@ mod tests {
         expect_false!(observer.cancel_called());
     }
 
-    /// TestRemoveByKey
-    #[test]
-    fn test_remove_by_key() {
-        let (handle, _rights) = unwrap_ok!(EventDispatcher::create());
-        let tracker = handle.dispatcher();
-        let dummy_handle: usize = 0;
-        let handle_ptr = ptr::from_ref(&dummy_handle).cast::<c_void>();
-        let dummy_handle2: usize = 0;
-        let handle2_ptr = ptr::from_ref(&dummy_handle2).cast::<c_void>();
-        let dummy_port: usize = 0;
-        let port_ptr = ptr::from_ref(&dummy_port).cast::<c_void>();
-        let dummy_port2: usize = 0;
-        let port2_ptr = ptr::from_ref(&dummy_port2).cast::<c_void>();
-        const KEY1: u64 = 1;
-        const KEY2: u64 = 2;
-
-        // Add two observers with different keys.
-        let observer1 = unwrap_ok!(TestSignalObserver::new_with_key(tracker, port_ptr, KEY1));
-        let observer2 = unwrap_ok!(TestSignalObserver::new_with_key(tracker, port_ptr, KEY2));
-        expect_ok!(observer1.add(handle_ptr, TEST_SIGNAL1));
-        expect_ok!(observer2.add(handle_ptr, TEST_SIGNAL2));
-
-        // Cancelling with wrong handle, wrong port, or wrong key does not match.
-        expect_false!(tracker.cancel_by_key_raw(handle2_ptr, port_ptr, KEY1));
-        expect_false!(tracker.cancel_by_key_raw(handle_ptr, port2_ptr, KEY1));
-        expect_false!(tracker.cancel_by_key_raw(handle_ptr, port_ptr, 0x321));
-
-        // Cancel observer 1 by key.
-        expect_true!(tracker.cancel_by_key_raw(handle_ptr, port_ptr, KEY1));
-        expect_false!(observer1.match_called());
-        expect_true!(observer1.cancel_called());
-        expect_false!(observer2.match_called());
-        expect_false!(observer2.cancel_called());
-
-        // Ensure observer 2 still works.
-        tracker.update_state(0, TEST_SIGNAL1 | TEST_SIGNAL2);
-        expect_false!(observer1.match_called());
-        expect_true!(observer2.match_called());
-    }
-
     /// Tests `poll_signals`, `clear_signals`, and lock-free clear via `update_state`.
     #[test]
     fn test_clear_and_poll_signals() {
@@ -2883,7 +2720,7 @@ mod tests {
         expect_eq!(TEST_SIGNAL1, obs2.signals());
     }
 
-    /// Tests `make_port_observer` (non-waitable, level, edge, and `cancel_by_key`).
+    /// Tests `make_port_observer` (non-waitable, level, edge, and cancellation).
     #[test]
     fn test_make_port_observer() {
         const KEY_LEVEL: u64 = 10;
@@ -2894,21 +2731,18 @@ mod tests {
         let port = port_kh.dispatcher().clone();
         let port_handle = unwrap_some!(HandleOwner::make(port_kh, port_rights));
 
-        // Non-waitable dispatcher rejects `make_port_observer`, `cancel_if_waitable`, and
-        // `try_cancel_by_key`.
+        // Non-waitable dispatcher rejects `make_port_observer` and `cancel_if_waitable`.
         expect_err!(
             Dispatcher::make_port_observer(0, port_handle.as_ref(), TEST_SIGNAL1, KEY_LEVEL, &port),
             Status::NOT_SUPPORTED
         );
         expect_false!(port.cancel_if_waitable(port_handle.as_ref()));
-        expect_err!(
-            port.try_cancel_by_key(port_handle.as_ref(), &port, KEY_LEVEL),
-            Status::NOT_SUPPORTED
-        );
 
         let (event_kh, event_rights) = unwrap_ok!(EventDispatcher::create());
         let event = event_kh.dispatcher().clone();
         let event_handle = unwrap_some!(HandleOwner::make(event_kh, event_rights));
+        let event_token =
+            unwrap_some!(NonNull::new(event_handle.as_ref().as_ptr().cast_mut())).cast::<c_void>();
 
         // Set `TEST_SIGNAL1` before registering observers.
         event.update_state(0, TEST_SIGNAL1);
@@ -2921,8 +2755,8 @@ mod tests {
             KEY_LEVEL,
             &port
         ));
-        expect_false!(event.cancel_by_key(event_handle.as_ref(), &port, KEY_LEVEL));
-        expect_true!(port.cancel_queued(event_handle.as_ref(), KEY_LEVEL));
+        expect_true!(port.cancel_queued_handle(event_token, KEY_LEVEL));
+        expect_err!(port.cancel_key(KEY_LEVEL), Status::NOT_FOUND);
 
         // Edge-triggered registration does not match immediately even though `TEST_SIGNAL1` is set;
         // it queues only once `TEST_SIGNAL1` is strobed.
@@ -2933,11 +2767,12 @@ mod tests {
             KEY_EDGE,
             &port
         ));
-        expect_false!(port.cancel_queued(event_handle.as_ref(), KEY_EDGE));
+        expect_false!(port.cancel_queued_handle(event_token, KEY_EDGE));
         event.update_state_with_strobe(0, 0, TEST_SIGNAL1);
-        expect_true!(port.cancel_queued(event_handle.as_ref(), KEY_EDGE));
+        expect_true!(port.cancel_queued_handle(event_token, KEY_EDGE));
+        expect_err!(port.cancel_key(KEY_EDGE), Status::NOT_FOUND);
 
-        // An unmatched port observer can be canceled via `try_cancel_by_key` / `cancel_by_key`.
+        // An unmatched port observer can be canceled via `PortDispatcher::cancel_key`.
         expect_ok!(Dispatcher::make_port_observer(
             0,
             event_handle.as_ref(),
@@ -2945,14 +2780,9 @@ mod tests {
             KEY_CANCEL,
             &port
         ));
-        expect_true!(unwrap_ok!(event.try_cancel_by_key(event_handle.as_ref(), &port, KEY_CANCEL)));
-        expect_false!(unwrap_ok!(event.try_cancel_by_key(
-            event_handle.as_ref(),
-            &port,
-            KEY_CANCEL
-        )));
-        expect_false!(event.cancel_by_key(event_handle.as_ref(), &port, KEY_CANCEL));
-        expect_false!(port.cancel_queued(event_handle.as_ref(), KEY_CANCEL));
+        expect_ok!(port.cancel_key(KEY_CANCEL));
+        expect_err!(port.cancel_key(KEY_CANCEL), Status::NOT_FOUND);
+        expect_false!(port.cancel_queued_handle(event_token, KEY_CANCEL));
 
         // `cancel_if_waitable` returns `true` on waitable dispatchers and cancels matching
         // observers.
@@ -2964,8 +2794,8 @@ mod tests {
             &port
         ));
         expect_true!(event.cancel_if_waitable(event_handle.as_ref()));
-        expect_false!(event.cancel_by_key(event_handle.as_ref(), &port, KEY_CANCEL));
-        expect_false!(port.cancel_queued(event_handle.as_ref(), KEY_CANCEL));
+        expect_err!(port.cancel_key(KEY_CANCEL), Status::NOT_FOUND);
+        expect_false!(port.cancel_queued_handle(event_token, KEY_CANCEL));
     }
 }
 

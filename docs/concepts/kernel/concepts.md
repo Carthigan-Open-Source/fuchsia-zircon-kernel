@@ -170,7 +170,7 @@ pending Signals.
 See: [`zx_port_create()`](/reference/syscalls/port_create.md),
 [`zx_port_queue()`](/reference/syscalls/port_queue.md),
 [`zx_port_wait()`](/reference/syscalls/port_wait.md),
-and [`zx_port_cancel()`](/reference/syscalls/port_cancel.md).
+and [`zx_port_cancel_key()`](/reference/syscalls/port_cancel_key.md).
 
 
 ## Events, event pairs {:#events-event-pairs}

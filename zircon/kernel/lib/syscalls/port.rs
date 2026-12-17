@@ -4,7 +4,6 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-use crate::counters::define_kcounter;
 use crate::kernel::deadline::Deadline;
 use crate::object::{HandleValue, PortDispatcher, ProcessDispatcher, RawPortPacket};
 use crate::platform_rs::timer::InstantUnknown;
@@ -14,17 +13,10 @@ use debug::ltracef;
 use syscalls_macro::syscall;
 use zx_status::Status;
 use zx_types::{
-    ZX_POL_NEW_PORT, ZX_RIGHT_READ, ZX_RIGHT_WAIT, ZX_RIGHT_WRITE, zx_instant_mono_t,
-    zx_port_packet_t,
+    ZX_POL_NEW_PORT, ZX_RIGHT_READ, ZX_RIGHT_WRITE, zx_instant_mono_t, zx_port_packet_t,
 };
 
 const LOCAL_TRACE: u32 = 0;
-
-// Track the number of calls to the two zx_port_cancel.. APIs. We expect the
-// ecosystem to migrate to calling zx_port_cancel_key() over time.
-// TODO(https://fxbug.dev/434997822): Remove this tracking when the migration is complete.
-define_kcounter!(PORT_CANCEL_CALLS, "port.cancel", Sum);
-define_kcounter!(PORT_CANCEL_KEY_CALLS, "port.cancel_key", Sum);
 
 // zx_status_t zx_port_create
 #[syscall]
@@ -90,40 +82,9 @@ pub fn sys_port_wait(
     Ok(())
 }
 
-// zx_status_t zx_port_cancel
-#[syscall]
-pub fn sys_port_cancel(handle: HandleValue, source: HandleValue, key: u64) -> Result<(), Status> {
-    PORT_CANCEL_CALLS.add(1);
-
-    let up = ProcessDispatcher::get_current();
-
-    let port = up.handle_table().get_dispatcher_with_rights::<PortDispatcher>(
-        &up,
-        handle,
-        ZX_RIGHT_WRITE,
-    )?;
-
-    {
-        ksync::lock!(let guard = up.handle_table().read_lock());
-        let watched = up
-            .handle_table()
-            .get_handle_locked(guard.token(), &up, source)
-            .ok_or(Status::BAD_HANDLE)?;
-        if !watched.has_rights(ZX_RIGHT_WAIT) {
-            return Err(Status::ACCESS_DENIED);
-        }
-
-        let dispatcher = watched.dispatcher();
-        let had_observer = dispatcher.try_cancel_by_key(watched, &port, key)?;
-        let packet_removed = port.cancel_queued(watched, key);
-        if had_observer || packet_removed { Ok(()) } else { Err(Status::NOT_FOUND) }
-    }
-}
-
 // zx_status_t zx_port_cancel_key
 #[syscall]
 pub fn sys_port_cancel_key(handle: HandleValue, options: u32, key: u64) -> Result<(), Status> {
-    PORT_CANCEL_KEY_CALLS.add(1);
     if options != 0 {
         return Err(Status::INVALID_ARGS);
     }

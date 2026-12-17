@@ -418,10 +418,6 @@ _ZX_SYSCALL_DECL(pager_supply_pages, zx_status_t, _ZX_SYSCALL_EXTERN_C, 6,
 _ZX_SYSCALL_DECL(pmt_unpin, zx_status_t, _ZX_SYSCALL_EXTERN_C, 1, (handle),
                  (_ZX_SYSCALL_ANNO(release_handle("Fuchsia")) zx_handle_t handle))
 
-_ZX_SYSCALL_DECL(port_cancel, zx_status_t, _ZX_SYSCALL_EXTERN_C, 3, (handle, source, key),
-                 (_ZX_SYSCALL_ANNO(use_handle("Fuchsia")) zx_handle_t handle,
-                  _ZX_SYSCALL_ANNO(use_handle("Fuchsia")) zx_handle_t source, uint64_t key))
-
 _ZX_SYSCALL_DECL(port_cancel_key, zx_status_t, _ZX_SYSCALL_EXTERN_C, 3, (handle, options, key),
                  (_ZX_SYSCALL_ANNO(use_handle("Fuchsia")) zx_handle_t handle, uint32_t options,
                   uint64_t key))

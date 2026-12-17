@@ -117,8 +117,7 @@ impl RootJobObserver {
         // held by the calling thread. Because `inner` is registered once and `Dispatcher` invokes
         // `on_match` either synchronously without enqueuing or after unlinking under `root_job`'s
         // lock (never re-enqueuing), `RootJobObserver::on_match_impl` is called at most once and
-        // non-reentrantly per registration (and `on_cancel_impl` / `matches_key` have no extra
-        // preconditions).
+        // non-reentrantly per registration (and `on_cancel_impl` has no extra preconditions).
         let _ = unsafe {
             root_job.add_observer(
                 inner.as_ptr().cast::<SignalObserver>(),
