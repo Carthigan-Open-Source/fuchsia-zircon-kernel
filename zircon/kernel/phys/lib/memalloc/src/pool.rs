@@ -8,10 +8,11 @@
 //! allocates available regions of RAM among them.
 
 use core::fmt::{self, Write};
-use core::marker::{PhantomData, PhantomPinned};
-use core::mem::MaybeUninit;
+use core::marker::PhantomData;
+use core::mem::{MaybeUninit, offset_of};
 use core::pin::Pin;
 use pin_init::{PinInit, pin_data, pin_init_from_closure, pinned_drop};
+use zr::{Opaque, static_assert};
 
 use crate::range::*;
 
@@ -34,7 +35,6 @@ unsafe extern "C" {
         default_max_addr: u64,
     ) -> bool;
     fn cpp_pool_empty(pool: *const bindings::memalloc_Pool) -> bool;
-    fn cpp_pool_size(pool: *const bindings::memalloc_Pool) -> usize;
     fn cpp_pool_begin(
         pool: *const bindings::memalloc_Pool,
         out: *mut bindings::memalloc_PoolIteratorState,
@@ -84,19 +84,47 @@ unsafe extern "C" {
 
 /// The memory pool.
 ///
-/// For now, the pool is directly managed by C++ logic, and so we wrap a bindgen binding `inner`
-/// to the C++ object.  All methods on `Pool` from Rust will be passed `inner` so that it may be
-/// forwarded back to C++.
+/// This struct mirrors the exact layout of C++ `memalloc::Pool` (verified by `static_assert!`
+/// below) so that fields can be accessed directly from Rust while unported methods still delegate
+/// to C++ via FFI.
 ///
-/// `inner` is a self-referential struct on account of its use of doubly-linked lists.  Since
-/// bindgen cant capture that invariant, we manually make Pool !Unpin by giving it the `_pin`
-/// field.
+/// Because `unused` and `ranges` are self-referential intrusive doubly-linked lists (wrapped in
+/// [`Opaque`], which is `!Unpin`), `Pool` is `!Unpin` and must remain pinned once initialized.
+#[repr(C)]
 #[pin_data(PinnedDrop)]
 pub struct Pool {
-    inner: bindings::memalloc_Pool,
     #[pin]
-    _pin: PhantomPinned,
+    bookkeeping_pointer: Opaque<bindings::memalloc_Pool_BookkeepingAddressToPointer>,
+    #[pin]
+    access_callback: Opaque<bindings::memalloc_Pool_AccessCallback>,
+    #[pin]
+    unused: Opaque<bindings::memalloc_Pool_List>,
+    #[pin]
+    ranges: Opaque<bindings::memalloc_Pool_List>,
+    default_min_addr: u64,
+    default_max_addr: u64,
+    num_ranges: usize,
 }
+
+// Ensure `Pool` has the same layout as C++ `memalloc::Pool`.
+static_assert!(size_of::<Pool>() == size_of::<bindings::memalloc_Pool>());
+static_assert!(align_of::<Pool>() == align_of::<bindings::memalloc_Pool>());
+static_assert!(
+    offset_of!(Pool, bookkeeping_pointer)
+        == offset_of!(bindings::memalloc_Pool, bookkeeping_pointer_)
+);
+static_assert!(
+    offset_of!(Pool, access_callback) == offset_of!(bindings::memalloc_Pool, access_callback_)
+);
+static_assert!(offset_of!(Pool, unused) == offset_of!(bindings::memalloc_Pool, unused_));
+static_assert!(offset_of!(Pool, ranges) == offset_of!(bindings::memalloc_Pool, ranges_));
+static_assert!(
+    offset_of!(Pool, default_min_addr) == offset_of!(bindings::memalloc_Pool, default_min_addr_)
+);
+static_assert!(
+    offset_of!(Pool, default_max_addr) == offset_of!(bindings::memalloc_Pool, default_max_addr_)
+);
+static_assert!(offset_of!(Pool, num_ranges) == offset_of!(bindings::memalloc_Pool, num_ranges_));
 
 impl Pool {
     pub const BOOKKEEPING_CHUNK_SIZE: u64 = bindings::memalloc_Pool_kBookkeepingChunkSize;
@@ -107,10 +135,18 @@ impl Pool {
     pub fn uninit() -> impl PinInit<Self> {
         unsafe {
             pin_init_from_closure(|slot: *mut Self| {
-                cpp_new_pool(&raw mut (*slot).inner);
+                cpp_new_pool(slot.cast());
                 Ok(())
             })
         }
+    }
+
+    fn as_cpp_ptr(self: Pin<&Self>) -> *const bindings::memalloc_Pool {
+        core::ptr::from_ref(self.get_ref()).cast()
+    }
+
+    fn as_cpp_mut_ptr(self: Pin<&mut Self>) -> *mut bindings::memalloc_Pool {
+        unsafe { core::ptr::from_mut(self.get_unchecked_mut()).cast() }
     }
 
     /// Initialize the pool given a memory map.
@@ -168,7 +204,7 @@ impl Pool {
         });
         let ok = unsafe {
             cpp_pool_init(
-                &mut self.get_unchecked_mut().inner,
+                self.as_cpp_mut_ptr(),
                 state.as_mut_ptr(),
                 state.len(),
                 min_addr,
@@ -180,12 +216,12 @@ impl Pool {
 
     /// Yields true if there are no ranges tracked by the pool.
     pub fn is_empty(self: Pin<&Self>) -> bool {
-        unsafe { cpp_pool_empty(&self.inner) }
+        unsafe { cpp_pool_empty(self.as_cpp_ptr()) }
     }
 
     /// The number of ranges tracked by the pool.
     pub fn len(self: Pin<&Self>) -> usize {
-        unsafe { cpp_pool_size(&self.inner) }
+        self.num_ranges
     }
 
     /// Borrow the pool as an iterator to enable searching through the pool's ranges.
@@ -198,7 +234,7 @@ impl Pool {
     ///
     /// This may be called before [`Pool::init`].
     pub fn set_access_callback(self: Pin<&mut Self>, cb: extern "C" fn(u64, u64)) {
-        unsafe { cpp_set_access_callback(&mut self.get_unchecked_mut().inner, cb) };
+        unsafe { cpp_set_access_callback(self.as_cpp_mut_ptr(), cb) };
     }
 
     /// Attempt to allocate physical memory.
@@ -236,7 +272,7 @@ impl Pool {
         let mut addr = 0;
         let ok = unsafe {
             cpp_pool_allocate(
-                &mut self.get_unchecked_mut().inner,
+                self.as_cpp_mut_ptr(),
                 ty,
                 size,
                 alignment,
@@ -263,7 +299,7 @@ impl Pool {
     /// Panics if `addr + size > u64::MAX`.
     pub fn free(self: Pin<&mut Self>, addr: u64, size: u64) -> Result<(), PoolError> {
         assert!(addr.checked_add(size).is_some());
-        let ok = unsafe { cpp_pool_free(&mut self.get_unchecked_mut().inner, addr, size) };
+        let ok = unsafe { cpp_pool_free(self.as_cpp_mut_ptr(), addr, size) };
         if ok { Ok(()) } else { Err(PoolError) }
     }
 
@@ -304,20 +340,14 @@ impl Pool {
         assert!(original.addr().is_multiple_of(min_alignment));
         let mut addr = 0;
         let ok = unsafe {
-            cpp_pool_resize(
-                &mut self.get_unchecked_mut().inner,
-                original,
-                new_size,
-                min_alignment,
-                &mut addr,
-            )
+            cpp_pool_resize(self.as_cpp_mut_ptr(), original, new_size, min_alignment, &mut addr)
         };
         if ok { Ok(addr) } else { Err(PoolError) }
     }
 
     /// Yield the range in the pool containing `addr`, or None if there is no such range.
     pub fn find_containing_range(self: Pin<&Self>, addr: u64) -> Option<Range> {
-        let ptr = unsafe { cpp_pool_find_containing_range(&self.inner, addr) };
+        let ptr = unsafe { cpp_pool_find_containing_range(self.as_cpp_ptr(), addr) };
         if ptr.is_null() { None } else { Some(unsafe { *ptr }) }
     }
 
@@ -343,9 +373,7 @@ impl Pool {
     ) -> Result<(), PoolError> {
         assert!(ty.is_allocated());
         assert!(addr.checked_add(size).is_some());
-        let ok = unsafe {
-            cpp_pool_update_ram_subranges(&mut self.get_unchecked_mut().inner, ty, addr, size)
-        };
+        let ok = unsafe { cpp_pool_update_ram_subranges(self.as_cpp_mut_ptr(), ty, addr, size) };
         if ok { Ok(()) } else { Err(PoolError) }
     }
 
@@ -367,9 +395,7 @@ impl Pool {
         self: Pin<&mut Self>,
         new_capacity_bytes: u64,
     ) -> Result<(), PoolError> {
-        let ok = unsafe {
-            cpp_pool_truncate_total_ram(&mut self.get_unchecked_mut().inner, new_capacity_bytes)
-        };
+        let ok = unsafe { cpp_pool_truncate_total_ram(self.as_cpp_mut_ptr(), new_capacity_bytes) };
         if ok { Ok(()) } else { Err(PoolError) }
     }
 
@@ -379,7 +405,7 @@ impl Pool {
     ///
     /// [`PoolError`] - There are ranges in the pool overlapping with `range`.
     pub fn mark_as_peripheral(self: Pin<&mut Self>, range: &Range) -> Result<(), PoolError> {
-        let ok = unsafe { cpp_pool_mark_as_peripheral(&mut self.get_unchecked_mut().inner, range) };
+        let ok = unsafe { cpp_pool_mark_as_peripheral(self.as_cpp_mut_ptr(), range) };
         if ok { Ok(()) } else { Err(PoolError) }
     }
 
@@ -404,7 +430,7 @@ impl Pool {
         assert!(alignments.iter().all(|&a| a < 64));
         let ok = unsafe {
             cpp_pool_coalesce_peripherals(
-                &mut self.get_unchecked_mut().inner,
+                self.as_cpp_mut_ptr(),
                 alignments.as_ptr(),
                 alignments.len(),
             )
@@ -424,7 +450,7 @@ impl Pool {
 #[pinned_drop]
 impl PinnedDrop for Pool {
     fn drop(self: Pin<&mut Self>) {
-        unsafe { cpp_destroy_pool(&mut self.get_unchecked_mut().inner) };
+        unsafe { cpp_destroy_pool(self.as_cpp_mut_ptr()) };
     }
 }
 
@@ -451,7 +477,7 @@ impl<'a> PoolIterator<'a> {
     fn new(pool: Pin<&'a Pool>) -> Self {
         let mut state = MaybeUninit::<bindings::memalloc_PoolIteratorState>::uninit();
         let state = unsafe {
-            cpp_pool_begin(&pool.inner, state.as_mut_ptr());
+            cpp_pool_begin(pool.as_cpp_ptr(), state.as_mut_ptr());
             state.assume_init()
         };
         Self { state, _pool: PhantomData }
@@ -518,7 +544,7 @@ mod tests {
     fn uninit_test_pool() -> impl PinInit<Pool> {
         unsafe {
             pin_init_from_closure(|slot: *mut Pool| {
-                cpp_new_test_pool(&raw mut (*slot).inner);
+                cpp_new_test_pool(slot.cast());
                 Ok(())
             })
         }

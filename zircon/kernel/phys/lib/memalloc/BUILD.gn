@@ -43,17 +43,23 @@ kernel_bindgen_crate("bindings") {
   raw_lines = [ "#![no_std]" ]
   type_allowlist = [
     "memalloc::Pool",
+    "memalloc::Pool::AccessCallback",
+    "memalloc::Pool::BookkeepingAddressToPointer",
+    "memalloc::Pool::List",
     "memalloc::PoolIteratorState",
     "memalloc::Range",
     "memalloc::Type",
     "memalloc::internal::RangeIterationContext",
   ]
   opaque_types = [
-    "memalloc::Pool",
+    "fbl::.*",
+    "fit::.*",
+    "memalloc::Pool::AccessCallback",
+    "memalloc::Pool::BookkeepingAddressToPointer",
+    "memalloc::Pool::List",
     "memalloc::PoolIteratorState",
     "memalloc::internal::RangeIterationContext",
   ]
-  type_blocklist = [ "memalloc::Pool_.*" ]
   var_allowlist = [
     "memalloc::Pool_kBookkeepingChunkSize",
     "memalloc::Pool_kDefaultMaxAddr",

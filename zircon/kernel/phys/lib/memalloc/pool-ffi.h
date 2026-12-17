@@ -34,8 +34,6 @@ bool cpp_pool_init(Pool* pool, internal::RangeIterationContext* state, size_t st
 
 bool cpp_pool_empty(const Pool* pool);
 
-size_t cpp_pool_size(const Pool* pool);
-
 void cpp_pool_begin(const Pool* pool, PoolIteratorState* out);
 
 const Range* cpp_pool_iter_next(PoolIteratorState* state);
