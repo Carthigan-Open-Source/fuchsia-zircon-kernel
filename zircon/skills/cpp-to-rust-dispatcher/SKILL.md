@@ -106,7 +106,7 @@ When a dispatcher holds a `fbl::RefPtr<T>` to a non-dispatcher C++
 or `Bti`), choose the pattern based on whether `T` has `bindgen`-generated
 bindings:
 
-- **Bindgen-Backed C++ Types** (e.g., `PageSource`, `VmObject`, `VmCowPages`):
+- **Bindgen-Backed C++ Types** (e.g., `PageSource`, `VmObject`):
   If `bindgen` generates `bindings::T`, **do NOT use
   `fbl::impl_opaque_ref_counted_facade!`**. Using that macro replaces the struct
   body with a zero-sized `OpaqueRefCountedFacade<T>` (`size_of::<T>() == 0`),

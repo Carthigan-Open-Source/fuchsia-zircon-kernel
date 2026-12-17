@@ -355,6 +355,22 @@ pub fn reschedule(mut mask: cpu_mask_t, _flags: u32) {
     mask &= scheduler::peek_active_mask();
     mask &= !cpu_num_to_mask(local_cpu);
 
+    // Short-circuit local-only wakeups before touching `MP.online_cpus`.
+    if mask == 0 {
+        return;
+    }
+
+    // Also mask out cpus that are not online.  A cpu that is powered off with its state kept (see
+    // platform_suspend_off_cpu) still has an active scheduler, and must not be sent interrupts.
+    //
+    // This check is racy: a cpu can go offline and power off after it was seen online here.  That
+    // is harmless, because such a cpu masks its interrupts before it powers off, so a late IPI
+    // stays pending and does not wake it.  The reschedule is not needed either: a cpu that comes
+    // back from such a power-off looks at its run queue again (see platform_suspend_off_cpu).
+    // Like `peek_active_mask()` above, this is an advisory hint that synchronizes no non-atomic
+    // state, so `Relaxed` suffices.
+    mask &= MP.online_cpus.load(Ordering::Relaxed);
+
     ltracef!("local {}, post mask target now 0x{:x}\n", local_cpu, mask);
 
     // if we have no work to do, return
@@ -785,6 +801,15 @@ pub fn hotplug_cpu_mask(mut cpu_mask: cpu_mask_t) -> Result<(), Status> {
 
     // Make sure all of the requested CPUs are offline
     if (cpu_mask & get_online_mask()) != 0 {
+        return Err(Status::BAD_STATE);
+    }
+
+    // A CPU that is not online was not necessarily unplugged.  It may be powered off with its
+    // state kept (see `platform_suspend_off_cpu`), in which case its scheduler is still active and
+    // it still owns threads and timers.  Booting it from scratch would run it on top of that
+    // state, so refuse.  Only whoever powered it off can bring it back.  An unplugged CPU is not
+    // active: it deactivates its scheduler before it goes offline.
+    if (cpu_mask & scheduler::peek_active_mask()) != 0 {
         return Err(Status::BAD_STATE);
     }
 

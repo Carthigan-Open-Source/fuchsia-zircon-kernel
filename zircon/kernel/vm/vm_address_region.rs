@@ -3308,7 +3308,7 @@ impl VmAddressRegion {
         region: &RegionOrMappingCommon,
     ) {
         // The removed reference is not the last, as the caller keeps `region` alive.
-        let removed = self.tree_mut(region_token, token).remove_key(&region.base().0);
+        let removed = self.tree_mut(region_token, token).remove_key(region.base().0);
         assert!(removed);
     }
 

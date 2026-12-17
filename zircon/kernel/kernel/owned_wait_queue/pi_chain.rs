@@ -26,6 +26,41 @@ pub(super) trait LockingBehaviorTag {
     const BEHAVIOR: LockingBehavior;
 }
 
+/// [`ChainLockResult`] widened to 8 bytes so `Result<*const c_void, ChainLockResult64>` lowers to
+/// a 16-byte `ScalarPair` instead of returning via a hidden `sret` slot.
+#[repr(u64)]
+#[derive(Clone, Copy)]
+enum ChainLockResult64 {
+    Ok,
+    Retry,
+    Backoff,
+    Cycle,
+}
+
+impl From<ChainLockResult> for ChainLockResult64 {
+    #[inline(always)]
+    fn from(result: ChainLockResult) -> Self {
+        match result {
+            ChainLockResult::Ok => Self::Ok,
+            ChainLockResult::Retry => Self::Retry,
+            ChainLockResult::Backoff => Self::Backoff,
+            ChainLockResult::Cycle => Self::Cycle,
+        }
+    }
+}
+
+impl From<ChainLockResult64> for ChainLockResult {
+    #[inline(always)]
+    fn from(result: ChainLockResult64) -> Self {
+        match result {
+            ChainLockResult64::Ok => Self::Ok,
+            ChainLockResult64::Retry => Self::Retry,
+            ChainLockResult64::Backoff => Self::Backoff,
+            ChainLockResult64::Cycle => Self::Cycle,
+        }
+    }
+}
+
 /// Tag for [`LockingBehavior::RefuseCycle`].
 pub(super) struct RefuseCycle;
 
@@ -244,7 +279,7 @@ impl OwnedWaitQueue {
     /// # Safety
     ///
     /// See [`Self::lock_pi_chain_from_node`].
-    #[inline]
+    #[inline(always)]
     pub(super) unsafe fn lock_pi_chain_common<B: LockingBehaviorTag, S: PiChainNode>(
         start: &S,
         clt_token: &ChainLockTransactionToken,
@@ -252,6 +287,7 @@ impl OwnedWaitQueue {
         // SAFETY: Forwarded from the caller (`pi_chain_node_ref` returns `start` itself, per the
         // `PiChainNode` safety requirements).
         unsafe { Self::lock_pi_chain_from_node::<B>(start.pi_chain_node_ref(), clt_token) }
+            .map_err(ChainLockResult::from)
     }
 
     /// Common handler for PI chain locking, starting from (and including) the node `start`. See
@@ -263,21 +299,21 @@ impl OwnedWaitQueue {
     /// - The active transaction has not been finalized.
     /// - `start` is live, and is the first node this call attempts to lock. If `B` is
     ///   [`RefuseCycle`], `start`'s lock must *not* be held by the active transaction
-    ///   (encountering a held lock downstream of it fails with [`ChainLockResult::Cycle`], after
+    ///   (encountering a held lock downstream of it fails with [`ChainLockResult64::Cycle`], after
     ///   releasing every lock this call acquired). If `B` is [`StopAtCycle`], the lock of `start`
     ///   or of any node downstream of it may already be held by the active transaction: the walk
     ///   stops at the first such node (without acquiring it), and returns it as the stop point.
     /// - If `start` is a wait queue whose magic is [`OWNED_MAGIC`](super::OWNED_MAGIC), its pointer
     ///   meets the requirements of [`Self::downcast_ptr`].
     /// - No proofs or guards for the nodes in `start`'s PI chain are used during the call.
-    /// - If this returns `Err(ChainLockResult::Ok)`, or `Ok(stop_point)`, the caller owns the
+    /// - If this returns `Err(ChainLockResult64::Ok)`, or `Ok(stop_point)`, the caller owns the
     ///   locks acquired by this call (the path from `start` up to, but excluding, `stop_point`),
     ///   and must eventually release them (for example, with [`Self::unlock_pi_chain_common`])
     ///   before the transaction ends.
     unsafe fn lock_pi_chain_from_node<B: LockingBehaviorTag>(
         start: PiChainNodeRef<'_>,
         clt_token: &ChainLockTransactionToken,
-    ) -> Result<*const c_void, ChainLockResult> {
+    ) -> Result<*const c_void, ChainLockResult64> {
         let stop_at_cycle = B::BEHAVIOR == LockingBehavior::StopAtCycle;
         let mut next_thread: Option<&Thread> = None;
         let mut next_wq: Option<NonNull<WaitQueueBase>> = None;
@@ -295,7 +331,7 @@ impl OwnedWaitQueue {
             if !skip_thread_lock {
                 // If we hit the end of the chain, we are done.
                 let Some(thread) = next_thread else {
-                    return Err(ChainLockResult::Ok);
+                    return Err(ChainLockResult64::Ok);
                 };
 
                 // Try to lock the next thread; if we fail, implement the specified locking
@@ -321,7 +357,7 @@ impl OwnedWaitQueue {
                         }
                     }
 
-                    return Err(result);
+                    return Err(result.into());
                 }
                 // We just checked for success, and now hold the thread's lock.
                 // SAFETY: `thread`'s lock was just acquired.
@@ -333,7 +369,7 @@ impl OwnedWaitQueue {
 
             // If we hit the end of the chain, we are done.
             let Some(wq) = next_wq else {
-                return Err(ChainLockResult::Ok);
+                return Err(ChainLockResult64::Ok);
             };
             let wq_stop_point: *const c_void = wq.as_ptr().cast_const().cast();
 
@@ -353,7 +389,7 @@ impl OwnedWaitQueue {
                     unsafe { Self::unlock_pi_chain_from_node(start, wq_stop_point, clt_token) };
                 }
 
-                return Err(result);
+                return Err(result.into());
             }
 
             // SAFETY: `wq`'s lock was just acquired, and it is either `start` (which meets the
@@ -374,13 +410,15 @@ impl OwnedWaitQueue {
     /// # Safety
     ///
     /// See [`Self::lock_pi_chain_from_node`].
-    #[inline]
+    #[inline(always)]
     unsafe fn lock_pi_chain_common_refuse_cycle(
         start: PiChainNodeRef<'_>,
         clt_token: &ChainLockTransactionToken,
     ) -> ChainLockResult {
         // SAFETY: Forwarded from the caller.
-        unsafe { Self::lock_pi_chain_from_node::<RefuseCycle>(start, clt_token) }.unwrap_err()
+        unsafe { Self::lock_pi_chain_from_node::<RefuseCycle>(start, clt_token) }
+            .unwrap_err()
+            .into()
     }
 
     /// Common handler for PI chain unlocking. Releases `start`'s lock, and the locks of the nodes

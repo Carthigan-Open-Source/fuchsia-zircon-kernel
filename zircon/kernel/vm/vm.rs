@@ -436,8 +436,7 @@ pub(crate) unsafe fn vm_end_handoff() {
 }
 
 /// Virtual to physical for kernel addresses.
-#[unsafe(no_mangle)]
-pub extern "C" fn vaddr_to_paddr(va: *const c_void) -> PAddr {
+pub fn vaddr_to_paddr(va: *const c_void) -> PAddr {
     if is_physmap_addr(VAddr(va.addr())) {
         return physmap_to_paddr(VAddr(va.addr()));
     }

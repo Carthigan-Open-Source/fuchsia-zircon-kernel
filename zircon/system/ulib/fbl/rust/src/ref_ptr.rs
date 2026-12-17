@@ -5,7 +5,7 @@
 // https://opensource.org/licenses/MIT
 
 use crate::recyclable::{BoxRecyclable, Recyclable, UninitRecyclable};
-use crate::ref_counted::{HasRefCount, HasRefCountUpgradeable};
+use crate::ref_counted::{HasRefCount, HasRefCountUpgradeable, RefCounted};
 use core::mem::MaybeUninit;
 use core::ops::Deref;
 use core::ptr::NonNull;
@@ -414,14 +414,20 @@ impl<T: HasRefCount + Recyclable + ?Sized> Clone for RefPtr<T> {
 impl<T: HasRefCount + Recyclable + ?Sized> Drop for RefPtr<T> {
     #[inline]
     fn drop(&mut self) {
-        if self.deref().ref_count().release() {
+        let ref_count = core::ptr::from_ref(self.deref().ref_count());
+        // SAFETY: `self` owns one logical reference to the pointee and is being dropped.
+        // `ref_count` is non-null, properly aligned, and points to a live, initialized
+        // `RefCounted` until the atomic decrement completes, and `self` does not access the
+        // pointee again unless `release_raw()` returns `true` (granting unique ownership to
+        // recycle it below).
+        if unsafe { RefCounted::release_raw(ref_count) } {
             core::hint::cold_path();
             // SAFETY: The preconditions of `Recyclable::recycle` hold:
             // - By the invariant of `RefPtr` (see `from_raw`), which `into_unsized` and `cast`
             //   maintain for the `RefPtr` they return, `self.ptr` is properly aligned and points
-            //   to a valid, fully-initialized `T`. `release` returned true, so this was the last
-            //   reference to the object: no other `RefPtr` to it is left, of any type, as they
-            //   all share one `RefCounted`. `release` decrements the count with
+            //   to a valid, fully-initialized `T`. `release_raw` returned true, so this was the
+            //   last reference to the object: no other `RefPtr` to it is left, of any type, as
+            //   they all share one `RefCounted`. `release_raw` decrements the count with
             //   `Ordering::Release` and, when it reaches zero, issues an `Ordering::Acquire`
             //   fence, so every access to the object that another thread made before releasing
             //   its reference happens-before this point and cannot race with `T::recycle`.

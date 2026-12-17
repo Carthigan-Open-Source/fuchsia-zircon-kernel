@@ -1301,8 +1301,13 @@ impl VmCowPages {
 
         let handle_add_page_result = |token: &LockToken<'_, VmCowPagesLockClass>,
                                       deferred: Pin<&mut DeferredOps<'_>>,
-                                      old_page: &mut VmPageOrMarker,
+                                      mut old_page: VmPageOrMarker,
                                       offset: u64| {
+            debug_assert!(
+                !old_page.is_empty()
+                    || (!self.node_has_parent_content_markers()
+                        && self.is_parent_hidden_locked(token))
+            );
             if old_page.is_page() {
                 let page = old_page.release_page();
                 // SAFETY: `page` was just released from `self.page_list` under `self.lock()` and
@@ -1326,11 +1331,7 @@ impl VmCowPages {
                 // `compression` is, it is owned here and it is not used again; if it is the
                 // temporary reference, `self` is the VMO that owns it.
                 unsafe { compression.free(old_page.release_reference()) };
-            } else if old_page.is_parent_content()
-                || (!self.node_has_parent_content_markers()
-                    && old_page.is_empty()
-                    && self.is_parent_hidden_locked(token))
-            {
+            } else if old_page.is_parent_content() || old_page.is_empty() {
                 // If we freed a parent_content_marker, the share count on the initial content
                 // should be decremented as we can no longer see it. Note that the marker may be
                 // spurious (see the comment on `tree_has_parent_content_markers`), in which case
@@ -1578,13 +1579,20 @@ impl VmCowPages {
                                 return add_status;
                             }
                         }
-                        Ok(mut old_page) => {
-                            handle_add_page_result(
-                                token,
-                                deferred.as_mut(),
-                                &mut old_page,
-                                zero_offset,
-                            );
+                        Ok(old_page) => {
+                            // An empty old slot needs `handle_add_page_result` only if the parent
+                            // is hidden and this node does not use parent content markers.
+                            if !old_page.is_empty()
+                                || (!self.node_has_parent_content_markers()
+                                    && self.is_parent_hidden_locked(token))
+                            {
+                                handle_add_page_result(
+                                    token,
+                                    deferred.as_mut(),
+                                    old_page,
+                                    zero_offset,
+                                );
+                            }
                             counters
                                 .new_pages_len
                                 .set(counters.new_pages_len.get() + (::page::SIZE as u64));
@@ -1721,7 +1729,7 @@ impl VmCowPages {
                         // a callback of a raw traversal of `self.page_list`; this closure holds no
                         // such reference, and the traversal it is called from is over the page
                         // list of `pages`.
-                        let mut result = match unsafe {
+                        let result = match unsafe {
                             self.add_page_locked(token, dst_offset, slot, overwrite_policy, None)
                         } {
                             Ok(result) => result,
@@ -1756,7 +1764,14 @@ impl VmCowPages {
                         debug_assert!(
                             overwrite_policy != CanOverwriteSlot::Empty || result.is_empty()
                         );
-                        handle_add_page_result(token, deferred.as_mut(), &mut result, dst_offset);
+                        // An empty old slot needs `handle_add_page_result` only if the parent is
+                        // hidden and this node does not use parent content markers.
+                        if !result.is_empty()
+                            || (!self.node_has_parent_content_markers()
+                                && self.is_parent_hidden_locked(token))
+                        {
+                            handle_add_page_result(token, deferred.as_mut(), result, dst_offset);
+                        }
                     }
 
                     counters

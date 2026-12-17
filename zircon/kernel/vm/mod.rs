@@ -48,6 +48,7 @@ mod vm_address_region_observer;
 pub mod vm_aspace;
 pub mod vm_cow_pages;
 pub mod vm_mapping;
+mod vm_mapping_observer;
 pub mod vm_object;
 pub mod vm_object_paged;
 pub mod vm_object_physical;

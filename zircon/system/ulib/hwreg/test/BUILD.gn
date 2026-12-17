@@ -21,7 +21,6 @@ group("tests") {
   deps = [
     ":libhwreg-test-pkg",
     ":libhwreg-test_host_test($host_toolchain)",
-    "asm:tests",
   ]
 }
 

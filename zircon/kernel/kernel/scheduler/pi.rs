@@ -5,7 +5,8 @@
 // https://opensource.org/licenses/MIT
 
 use super::profile::{
-    EffectiveProfile, QueueDisposition, SchedulerState, WaitQueueInheritedSchedulerState,
+    BaseProfile, EffectiveProfile, InheritedProfileValues, ProfileUpdate, QueueDisposition,
+    SchedulerState, WaitQueueInheritedSchedulerState,
 };
 use super::{
     COUNTER_UPDATE_IN_TRANSITION, K_DEFAULT_FAIR_PERIOD, K_MINIMUM_FAIR_CAPACITY,
@@ -56,7 +57,7 @@ pub(super) trait PiNodeState {
     /// join propagating through intermediate queue nodes is counted once.
     const IS_THREAD: bool;
     /// The node's current effective profile (base profile combined with any
-    /// inherited profile), as of the last `recompute_effective_profile`.
+    /// inherited profile).
     fn effective_profile(&self) -> EffectiveProfile;
     /// Start of the node's current activation period (eligible time). For
     /// deadline nodes this is `finish_time - relative deadline`.
@@ -103,7 +104,7 @@ fn debug_assert_pi_start_before_finish<N: PiNodeState>(
 impl PiNodeState for SchedulerState {
     const IS_THREAD: bool = true;
     fn effective_profile(&self) -> EffectiveProfile {
-        self.effective_profile
+        *self.effective_profile()
     }
     fn start_time(&self) -> SchedTime {
         self.start_time
@@ -131,10 +132,9 @@ impl PiNodeState for SchedulerState {
     }
 }
 
-// OwnedWaitQueues do not need to bother to track the dirty or clean state of
-// their implied effective profile. They have no base profile (only inherited
-// values) which gets turned into an effective profile by `get_effective_profile`
-// during a PI interaction. We can get away with this because OWQs:
+// OwnedWaitQueues have no base profile (only inherited values) which get turned
+// into an effective profile on demand by `get_effective_profile` during a PI
+// interaction. We can get away with this because OWQs:
 //
 // 1) Cannot exist in any collections where their position is determined by
 //    effective profile (otherwise we would need to remove and re-insert the
@@ -174,7 +174,7 @@ impl PiNodeState for WaitQueueInheritedSchedulerState {
 
 // Threads contain internal storage which holds their "effective profile", the
 // combination of their base profile and all of their inherited profile
-// pressure, as well as a set of dirty/clean flags.
+// pressure.
 //
 // Owned wait queues don't have quite the same arrangement. They themselves
 // have no base profile, and their effective profile is really only their
@@ -252,8 +252,11 @@ unsafe fn owq_inherited_state(owq: &OwnedWaitQueue) -> NonNull<WaitQueueInherite
 ///   be used to access the state its lock protects during the call (one may be live, as long as
 ///   nothing obtained through it is used until the call returns, and no reference obtained
 ///   through it may be held across the call).
-unsafe fn pi_common_thread<F>(thread: *mut Thread, update_dynamic_params: F)
-where
+unsafe fn pi_common_thread<F>(
+    thread: *mut Thread,
+    update: ProfileUpdate<'_>,
+    update_dynamic_params: F,
+) where
     F: FnOnce(&mut SchedulerState, &EffectiveProfile, &EffectiveProfile, PiTargetContext),
 {
     let _trace = local_ktrace_begin_scope!(COMMON, "Pi::Common(Thread)");
@@ -322,8 +325,10 @@ where
                 SchedDuration::from_raw(0),
             );
             // SAFETY: `thread`'s lock and `scheduler`'s `queue_lock_` are held.
+            let was_deadline =
+                unsafe { SchedulerState::profile_ref(state_ptr).effective_profile().is_deadline() };
             let scaled_actual_runtime_ns = unsafe {
-                if (*state_ptr).effective_profile.is_deadline() {
+                if was_deadline {
                     (*scheduler).scale_down(actual_runtime_ns)
                 } else {
                     actual_runtime_ns
@@ -339,7 +344,7 @@ where
                     now.mono_time,
                     thread,
                     false,
-                    (*state_ptr).effective_profile.is_deadline(),
+                    was_deadline,
                     actual_runtime_ns,
                 );
                 (*state_ptr).runtime_ns += actual_runtime_ns;
@@ -365,14 +370,15 @@ where
             );
         }
 
-        // Copy the original effective profile before updating it to compute the
-        // changes to the scheduler bookkeeping.
+        // Atomically apply the profile input update and recompute the effective profile
+        // while `thread` is unlinked from any run queue and both locks are held.
         // SAFETY: `thread`'s lock and `scheduler`'s `queue_lock_` are held.
-        let (old_ep, new_ep) = unsafe {
-            let old = (*state_ptr).effective_profile;
-            (*state_ptr).recompute_effective_profile();
-            (old, (*state_ptr).effective_profile)
-        };
+        let old_ep = unsafe { *SchedulerState::profile_ref(state_ptr).effective_profile() };
+        // SAFETY: `thread`'s lock and `scheduler`'s `queue_lock_` are held, `thread` is
+        // unlinked from any run queue or wait queue, and no `SchedulerState` borrow is live.
+        unsafe { SchedulerState::apply_thread_profile_update(thread, update) };
+        // SAFETY: `thread`'s lock and `scheduler`'s `queue_lock_` are held.
+        let new_ep = unsafe { *SchedulerState::profile_ref(state_ptr).effective_profile() };
 
         // Update the scheduler bookkeeping, if necessary.
         let mut bandwidth_demand_changed = false;
@@ -532,33 +538,31 @@ where
             (*scheduler).validate_invariants();
         };
     } else {
-        // The target thread is not runnable; update its effective profile and the
-        // scheduler bookkeeping.
-        // SAFETY: `thread` is valid and its lock is held by the caller.
-        let old_ep = unsafe { (*state_ptr).effective_profile };
+        // The target thread is not runnable; update its profile and wait-queue position
+        // (if blocked) atomically while unlinked from any container.
+        // SAFETY: `thread`'s lock is held exclusively by the caller.
+        let old_ep = unsafe { *SchedulerState::profile_ref(state_ptr).effective_profile() };
         // SAFETY: `thread` is valid and its lock is held by the caller.
         let wq = unsafe { thread_blocking_wait_queue(thread) };
         if !wq.is_null() {
-            // SAFETY: `wq` is non-null, an active `ChainLockTransaction` is held by
-            // caller contract, and `wq`'s lock is held in that transaction, as is `thread`'s
-            // lock, and no other proof or guard for either is used during this call (caller's
-            // contract); the temporary proofs do not escape.
-            // `wq` is the queue `thread` is blocked in, as
-            // `update_blocked_thread_effective_profile` requires.
+            // SAFETY: `wq` is the wait queue `thread` is blocked in, both locks are held in the
+            // active transaction, and these temporary proofs do not escape the block or alias any
+            // live borrow of `thread`'s `SchedulerState`.
             unsafe {
                 let token = ChainLockTransaction::assert_active();
                 let wq: &WaitQueueBase = &*wq;
                 wq.get_lock().assert_acquired(&token);
                 let mut wq_proof = ChainLockProof::assume_held_unchecked(wq);
                 let mut t_proof = ChainLockProof::assume_held_unchecked(&*thread);
-                wq_proof.update_blocked_thread_effective_profile(&mut t_proof);
+                wq_proof.update_blocked_thread_effective_profile(&mut t_proof, update);
             }
         } else {
-            // SAFETY: `thread`'s lock is held exclusively by the caller.
-            unsafe { (*state_ptr).recompute_effective_profile() };
+            // SAFETY: `thread`'s lock is held exclusively, `thread` is detached, and no
+            // `SchedulerState` borrow is live.
+            unsafe { SchedulerState::apply_thread_profile_update(thread, update) };
         }
         // SAFETY: `thread`'s lock is held exclusively by the caller.
-        let new_ep = unsafe { (*state_ptr).effective_profile };
+        let new_ep = unsafe { *SchedulerState::profile_ref(state_ptr).effective_profile() };
         // SAFETY: `thread`'s lock is held exclusively and no other reference to
         // `*state_ptr` is active during `update_dynamic_params`.
         update_dynamic_params(
@@ -1112,69 +1116,47 @@ pub(super) fn update_base_profile_changed_dynamic_params<T: PiNodeState>(
 unsafe fn pi_upstream_thread_base_profile_changed_thread(
     upstream: *const Thread,
     target: *mut Thread,
+    new_ipv: &InheritedProfileValues,
 ) {
     let _trace = local_ktrace_begin_scope!(COMMON, "sched_pi: base profile changed");
     // The base profile of a thread upstream of this target node has changed. We need to
     // do the following:
     //
-    // 1) Recompute the target's effective profile.
+    // 1) Apply `new_ipv` and recompute the target's effective profile.
     // 2) Handle any bookkeeping updates for the scheduler's state, if the target
     //    is a thread which is either RUNNING or READY, and therefore has a
     //    scheduler assigned to it.
     // 3) Handle any updates to the target's dynamic scheduling parameters (e.g.,
     //    start time, finish time, time slice remaining).
     debug_assert!(!core::ptr::eq(upstream, target));
-    // SAFETY: `upstream` and `target` are distinct, valid, and locked by the caller with no
-    // conflicting `SchedulerState` borrows.
+    // SAFETY: Forwarded from the caller.
     unsafe {
-        (*Thread::scheduler_state_raw(target))
-            .effective_profile
-            .assert_dirty_state(EffectiveProfile::DIRTY_FLAG_INHERITED_DIRTY);
-        (*Thread::scheduler_state_raw(upstream))
-            .effective_profile
-            .assert_dirty_state(EffectiveProfile::DIRTY_FLAG_CLEAN);
-    }
-    // SAFETY: `target` is valid and locked (along with any blocking wait queue), interrupts are
-    // disabled, no `queue_lock_` is held, and no conflicting `SchedulerState` borrow is live.
-    unsafe {
-        pi_common_thread(target, |target_state, target_old_ep, target_new_ep, ctx| {
-            update_base_profile_changed_dynamic_params(
-                target_state,
-                target_old_ep,
-                target_new_ep,
-                || ctx,
-            );
-        });
+        pi_common_thread(
+            target,
+            ProfileUpdate::Inherited(new_ipv),
+            |target_state, target_old_ep, target_new_ep, ctx| {
+                update_base_profile_changed_dynamic_params(
+                    target_state,
+                    target_old_ep,
+                    target_new_ep,
+                    || ctx,
+                );
+            },
+        );
     }
 }
 
-/// Called when a thread (`upstream`) in a graph whose target is an
-/// `OwnedWaitQueue` (`target`) changes its base profile in order to update the
-/// target's new effective profile, position in container, and dynamic
-/// scheduling parameters.
+/// Called when a thread in a graph whose target is an `OwnedWaitQueue` (`target`)
+/// changes its base profile to update the target's dynamic scheduling parameters.
 ///
 /// # Panics
 /// Panics if `target`'s `inherited_scheduler_state_storage` is `None`.
 ///
 /// # Safety
-/// - `upstream` must point to a valid, initialized `Thread`, and both `upstream` and `target`
-///   must have their locks held by an active `ChainLockTransaction` with preemption disabled.
-/// - No conflicting `ChainLockProof` or live borrow of `upstream`'s `SchedulerState` or `target`'s
-///   `inherited_scheduler_state_storage` `KCell` or pointed-to `WaitQueueInheritedSchedulerState`
-///   may exist across the call.
-unsafe fn pi_upstream_thread_base_profile_changed_owq(
-    upstream: *const Thread,
-    target: &OwnedWaitQueue,
-) {
+/// See [`pi_common_owq`].
+unsafe fn pi_upstream_thread_base_profile_changed_owq(target: &OwnedWaitQueue) {
     let _trace = local_ktrace_begin_scope!(COMMON, "sched_pi: base profile changed");
-    // SAFETY: `upstream` is valid and locked by the caller with no conflicting `SchedulerState`
-    // borrow.
-    unsafe {
-        (*Thread::scheduler_state_raw(upstream))
-            .effective_profile
-            .assert_dirty_state(EffectiveProfile::DIRTY_FLAG_CLEAN);
-    }
-    // SAFETY: `target` is locked by the caller with no conflicting proof or storage borrow.
+    // SAFETY: Forwarded from the caller.
     unsafe {
         pi_common_owq(
             target,
@@ -1198,34 +1180,29 @@ unsafe fn pi_upstream_thread_base_profile_changed_owq(
 ///   (and the lock of any wait queue `target` is blocked in) are held by an active
 ///   `ChainLockTransaction`, with no conflicting borrow of either thread's `SchedulerState`.
 /// - Interrupts and preemption must be disabled, and no scheduler `queue_lock_` may be held.
-unsafe fn pi_join_thread_thread(upstream: *const Thread, target: *mut Thread) {
+unsafe fn pi_join_thread_thread(
+    upstream: *const Thread,
+    target: *mut Thread,
+    new_ipv: &InheritedProfileValues,
+) {
     let _trace = local_ktrace_begin_scope!(COMMON, "sched_pi: join");
     debug_assert!(!core::ptr::eq(upstream, target));
-    // SAFETY: `upstream` and `target` are distinct, valid, and locked by the caller with no
-    // conflicting `SchedulerState` borrows.
+    // SAFETY: Forwarded from the caller; `upstream` and `target` are distinct threads.
     unsafe {
-        (*Thread::scheduler_state_raw(target))
-            .effective_profile
-            .assert_dirty_state(EffectiveProfile::DIRTY_FLAG_INHERITED_DIRTY);
-        (*Thread::scheduler_state_raw(upstream))
-            .effective_profile
-            .assert_dirty_state(EffectiveProfile::DIRTY_FLAG_CLEAN);
-    }
-    // SAFETY: `target` and `upstream` are distinct, valid, and locked (along with any blocking
-    // wait queue of `target`), interrupts are disabled, no `queue_lock_` is held, and no
-    // conflicting `SchedulerState` borrow is live (`upstream_state` and `target_state` belong to
-    // distinct threads).
-    unsafe {
-        pi_common_thread(target, |target_state, target_old_ep, target_new_ep, ctx| {
-            let upstream_state = &*Thread::scheduler_state_raw(upstream);
-            join_node_to_pi_graph_impl(
-                upstream_state,
-                target_state,
-                target_old_ep,
-                target_new_ep,
-                || ctx,
-            );
-        });
+        pi_common_thread(
+            target,
+            ProfileUpdate::Inherited(new_ipv),
+            |target_state, target_old_ep, target_new_ep, ctx| {
+                let upstream_state = &*Thread::scheduler_state_raw(upstream);
+                join_node_to_pi_graph_impl(
+                    upstream_state,
+                    target_state,
+                    target_old_ep,
+                    target_new_ep,
+                    || ctx,
+                );
+            },
+        );
     }
 }
 
@@ -1242,13 +1219,6 @@ unsafe fn pi_join_thread_thread(upstream: *const Thread, target: *mut Thread) {
 ///   may exist across the call.
 unsafe fn pi_join_thread_owq(upstream: *const Thread, target: &OwnedWaitQueue) {
     let _trace = local_ktrace_begin_scope!(COMMON, "sched_pi: join");
-    // SAFETY: `upstream` is valid and locked by the caller with no conflicting `SchedulerState`
-    // borrow.
-    unsafe {
-        (*Thread::scheduler_state_raw(upstream))
-            .effective_profile
-            .assert_dirty_state(EffectiveProfile::DIRTY_FLAG_CLEAN);
-    }
     // SAFETY: `upstream` and `target` are locked with no conflicting proof or borrow;
     // `SchedulerState` and `WaitQueueInheritedSchedulerState` are distinct subobjects on `Thread`,
     // so `upstream_state` never aliases `target_iss`.
@@ -1282,30 +1252,28 @@ unsafe fn pi_join_thread_owq(upstream: *const Thread, target: &OwnedWaitQueue) {
 /// - No conflicting `ChainLockProof` or live borrow of `target`'s `SchedulerState` or `upstream`'s
 ///   `inherited_scheduler_state_storage` `KCell` or pointed-to `WaitQueueInheritedSchedulerState`
 ///   may exist across the call.
-unsafe fn pi_join_owq_thread(upstream: &OwnedWaitQueue, target: *mut Thread) {
+unsafe fn pi_join_owq_thread(
+    upstream: &OwnedWaitQueue,
+    target: *mut Thread,
+    new_ipv: &InheritedProfileValues,
+) {
     let _trace = local_ktrace_begin_scope!(COMMON, "sched_pi: join");
-    // SAFETY: `target` is valid and locked by the caller with no conflicting `SchedulerState`
-    // borrow.
+    // SAFETY: Forwarded from the caller; `upstream_iss` and `target_state` are disjoint subobjects.
     unsafe {
-        (*Thread::scheduler_state_raw(target))
-            .effective_profile
-            .assert_dirty_state(EffectiveProfile::DIRTY_FLAG_INHERITED_DIRTY);
-    }
-    // SAFETY: `upstream` and `target` are valid and locked (along with any blocking wait queue of
-    // `target`), interrupts are disabled, no `queue_lock_` is held, and no conflicting proof or
-    // borrow is live (`SchedulerState` and `WaitQueueInheritedSchedulerState` are distinct
-    // subobjects on `Thread`, so `upstream_iss` never aliases `target_state`).
-    unsafe {
-        pi_common_thread(target, |target_state, target_old_ep, target_new_ep, ctx| {
-            let upstream_iss = owq_inherited_state(upstream).as_ref();
-            join_node_to_pi_graph_impl(
-                upstream_iss,
-                target_state,
-                target_old_ep,
-                target_new_ep,
-                || ctx,
-            );
-        });
+        pi_common_thread(
+            target,
+            ProfileUpdate::Inherited(new_ipv),
+            |target_state, target_old_ep, target_new_ep, ctx| {
+                let upstream_iss = owq_inherited_state(upstream).as_ref();
+                join_node_to_pi_graph_impl(
+                    upstream_iss,
+                    target_state,
+                    target_old_ep,
+                    target_new_ep,
+                    || ctx,
+                );
+            },
+        );
     }
 }
 
@@ -1351,34 +1319,29 @@ unsafe fn pi_join_owq_owq(upstream: &OwnedWaitQueue, target: &OwnedWaitQueue) {
 ///   (and the lock of any wait queue `target` is blocked in) are held by an active
 ///   `ChainLockTransaction`, with no conflicting borrow of either thread's `SchedulerState`.
 /// - Interrupts and preemption must be disabled, and no scheduler `queue_lock_` may be held.
-unsafe fn pi_split_thread_thread(upstream: *mut Thread, target: *mut Thread) {
+unsafe fn pi_split_thread_thread(
+    upstream: *mut Thread,
+    target: *mut Thread,
+    new_ipv: &InheritedProfileValues,
+) {
     let _trace = local_ktrace_begin_scope!(COMMON, "sched_pi: split");
     debug_assert!(!core::ptr::eq(upstream, target));
-    // SAFETY: `upstream` and `target` are distinct, valid, and locked by the caller with no
-    // conflicting `SchedulerState` borrows.
+    // SAFETY: Forwarded from the caller; `upstream` and `target` are distinct threads.
     unsafe {
-        (*Thread::scheduler_state_raw(target))
-            .effective_profile
-            .assert_dirty_state(EffectiveProfile::DIRTY_FLAG_INHERITED_DIRTY);
-        (*Thread::scheduler_state_raw(upstream))
-            .effective_profile
-            .assert_dirty_state(EffectiveProfile::DIRTY_FLAG_CLEAN);
-    }
-    // SAFETY: `target` and `upstream` are distinct, valid, and locked (along with any blocking
-    // wait queue of `target`), interrupts are disabled, no `queue_lock_` is held, and no
-    // conflicting `SchedulerState` borrow is live (`upstream_state` and `target_state` belong to
-    // distinct threads).
-    unsafe {
-        pi_common_thread(target, |target_state, target_old_ep, target_new_ep, ctx| {
-            let upstream_state = &mut *Thread::scheduler_state_raw(upstream);
-            split_node_from_pi_graph_impl(
-                upstream_state,
-                target_state,
-                target_old_ep,
-                target_new_ep,
-                || ctx,
-            );
-        });
+        pi_common_thread(
+            target,
+            ProfileUpdate::Inherited(new_ipv),
+            |target_state, target_old_ep, target_new_ep, ctx| {
+                let upstream_state = &mut *Thread::scheduler_state_raw(upstream);
+                split_node_from_pi_graph_impl(
+                    upstream_state,
+                    target_state,
+                    target_old_ep,
+                    target_new_ep,
+                    || ctx,
+                );
+            },
+        );
     }
 }
 
@@ -1399,13 +1362,6 @@ unsafe fn pi_split_thread_owq(
     old_target_ep: Option<&EffectiveProfile>,
 ) {
     let _trace = local_ktrace_begin_scope!(COMMON, "sched_pi: split");
-    // SAFETY: `upstream` is valid and locked by the caller with no conflicting `SchedulerState`
-    // borrow.
-    unsafe {
-        (*Thread::scheduler_state_raw(upstream))
-            .effective_profile
-            .assert_dirty_state(EffectiveProfile::DIRTY_FLAG_CLEAN);
-    }
     // SAFETY: `upstream` and `target` are locked with no conflicting proof or borrow;
     // `SchedulerState` and `WaitQueueInheritedSchedulerState` are distinct subobjects on `Thread`,
     // so `upstream_state` never aliases `target_iss`.
@@ -1439,30 +1395,28 @@ unsafe fn pi_split_thread_owq(
 /// - No conflicting `ChainLockProof` or live borrow of `target`'s `SchedulerState` or `upstream`'s
 ///   `inherited_scheduler_state_storage` `KCell` or pointed-to `WaitQueueInheritedSchedulerState`
 ///   may exist across the call.
-unsafe fn pi_split_owq_thread(upstream: &OwnedWaitQueue, target: *mut Thread) {
+unsafe fn pi_split_owq_thread(
+    upstream: &OwnedWaitQueue,
+    target: *mut Thread,
+    new_ipv: &InheritedProfileValues,
+) {
     let _trace = local_ktrace_begin_scope!(COMMON, "sched_pi: split");
-    // SAFETY: `target` is valid and locked by the caller with no conflicting `SchedulerState`
-    // borrow.
+    // SAFETY: Forwarded from the caller; `upstream_iss` and `target_state` are disjoint subobjects.
     unsafe {
-        (*Thread::scheduler_state_raw(target))
-            .effective_profile
-            .assert_dirty_state(EffectiveProfile::DIRTY_FLAG_INHERITED_DIRTY);
-    }
-    // SAFETY: `upstream` and `target` are valid and locked (along with any blocking wait queue of
-    // `target`), interrupts are disabled, no `queue_lock_` is held, and no conflicting proof or
-    // borrow is live (`SchedulerState` and `WaitQueueInheritedSchedulerState` are distinct
-    // subobjects on `Thread`, so `upstream_iss` never aliases `target_state`).
-    unsafe {
-        pi_common_thread(target, |target_state, target_old_ep, target_new_ep, ctx| {
-            let upstream_iss = owq_inherited_state(upstream).as_mut();
-            split_node_from_pi_graph_impl(
-                upstream_iss,
-                target_state,
-                target_old_ep,
-                target_new_ep,
-                || ctx,
-            );
-        });
+        pi_common_thread(
+            target,
+            ProfileUpdate::Inherited(new_ipv),
+            |target_state, target_old_ep, target_new_ep, ctx| {
+                let upstream_iss = owq_inherited_state(upstream).as_mut();
+                split_node_from_pi_graph_impl(
+                    upstream_iss,
+                    target_state,
+                    target_old_ep,
+                    target_new_ep,
+                    || ctx,
+                );
+            },
+        );
     }
 }
 
@@ -1514,6 +1468,16 @@ pub enum PiNodeRef<'a> {
     OwnedWaitQueue(&'a OwnedWaitQueue),
 }
 
+/// Target node for a PI propagation update, pairing a [`Thread`] target with the new
+/// [`InheritedProfileValues`] to apply atomically.
+#[derive(Clone, Copy)]
+pub enum PiTarget<'a> {
+    /// A [`Thread`] target and its updated [`InheritedProfileValues`].
+    Thread(&'a Thread, &'a InheritedProfileValues),
+    /// An [`OwnedWaitQueue`] target whose inherited values were already updated in place.
+    OwnedWaitQueue(&'a OwnedWaitQueue),
+}
+
 /// Implemented by the types which may be nodes in a PI graph ([`Thread`] and [`OwnedWaitQueue`]).
 ///
 /// # Safety
@@ -1549,9 +1513,10 @@ unsafe impl PiNode for OwnedWaitQueue {
     }
 }
 
-/// Updates a thread's effective profile and position in its container at the start of a base
-/// profile update operation, regardless of whether or not the target thread is currently blocked
-/// or currently assigned to a scheduler.
+/// Atomically installs `new_base` as `thread`'s base profile, recomputes its effective profile,
+/// and updates its container position and scheduling parameters at the start of a base profile
+/// update operation, regardless of whether `thread` is currently blocked or assigned to a
+/// scheduler.
 ///
 /// Later on, if the thread happens to be an upstream member of a PI graph whose target is either
 /// an [`OwnedWaitQueue`] or another [`Thread`], [`upstream_thread_base_profile_changed`] will be
@@ -1561,35 +1526,30 @@ unsafe impl PiNode for OwnedWaitQueue {
 ///
 /// The caller must ensure that `thread`'s lock, and every lock in the PI chain downstream of
 /// `thread`, is held by the active transaction, that no scheduler `queue_lock_` is held, that
-/// preemption and interrupts are disabled, and that `thread`'s base profile has just been changed
-/// and marked dirty.
-///
-/// No other `ChainLockProof` or guard for any node of that chain (including the wait queue a
-/// thread in it is blocked in) may be used to access the state its lock protects during the call;
-/// one may be live, as long as nothing obtained through it is used until the call returns, and no
-/// reference obtained through it may be held across the call.
+/// preemption and interrupts are disabled, and that no conflicting proof or borrow exists across
+/// the call.
 #[inline]
-pub unsafe fn thread_base_profile_changed(thread: &Thread, clt_token: &ChainLockTransactionToken) {
+pub unsafe fn thread_base_profile_changed(
+    thread: &Thread,
+    new_base: &BaseProfile,
+    clt_token: &ChainLockTransactionToken,
+) {
     assert_transaction_active(clt_token);
     let thread = thread.as_raw();
-    // The base profile of this thread has changed. While there may or may not be
-    // something downstream of this thread, we need to start by dealing with
-    // updating this thread's static and dynamic scheduling parameters first.
-    // SAFETY: The caller guarantees `thread`'s PI chain is locked, no scheduler `queue_lock_` is
-    // held, preemption and interrupts are disabled, `thread`'s base profile is marked dirty, and no
-    // other proof or guard for a node of the chain is used during the call.
+    // SAFETY: Forwarded from the caller.
     unsafe {
-        (*Thread::scheduler_state_raw(thread))
-            .effective_profile
-            .assert_dirty_state(EffectiveProfile::DIRTY_FLAG_BASE_DIRTY);
-        pi_common_thread(thread, |target_state, target_old_ep, target_new_ep, ctx| {
-            update_base_profile_changed_dynamic_params(
-                target_state,
-                target_old_ep,
-                target_new_ep,
-                || ctx,
-            );
-        });
+        pi_common_thread(
+            thread,
+            ProfileUpdate::Base(new_base),
+            |target_state, target_old_ep, target_new_ep, ctx| {
+                update_base_profile_changed_dynamic_params(
+                    target_state,
+                    target_old_ep,
+                    target_new_ep,
+                    || ctx,
+                );
+            },
+        );
     }
 }
 
@@ -1617,20 +1577,20 @@ pub unsafe fn thread_base_profile_changed(thread: &Thread, clt_token: &ChainLock
 ///   `SchedulerState`, `inherited_scheduler_state_storage` `KCell`, or pointed-to
 ///   `WaitQueueInheritedSchedulerState` may exist across the call.
 #[inline]
-pub unsafe fn upstream_thread_base_profile_changed<T: PiNode>(
+pub unsafe fn upstream_thread_base_profile_changed(
     upstream: &Thread,
-    target: &T,
+    target: PiTarget<'_>,
     clt_token: &ChainLockTransactionToken,
 ) {
     assert_transaction_active(clt_token);
-    match target.pi_node_ref() {
-        PiNodeRef::Thread(t) => {
+    match target {
+        PiTarget::Thread(t, new_ipv) => {
             // SAFETY: Forwarded from the caller.
-            unsafe { pi_upstream_thread_base_profile_changed_thread(upstream, t.as_raw()) }
+            unsafe { pi_upstream_thread_base_profile_changed_thread(upstream, t.as_raw(), new_ipv) }
         }
-        PiNodeRef::OwnedWaitQueue(t) => {
+        PiTarget::OwnedWaitQueue(t) => {
             // SAFETY: Forwarded from the caller.
-            unsafe { pi_upstream_thread_base_profile_changed_owq(upstream, t) }
+            unsafe { pi_upstream_thread_base_profile_changed_owq(t) }
         }
     }
 }
@@ -1655,26 +1615,26 @@ pub unsafe fn upstream_thread_base_profile_changed<T: PiNode>(
 ///   `SchedulerState`, `inherited_scheduler_state_storage` `KCell`, or pointed-to
 ///   `WaitQueueInheritedSchedulerState` may exist across the call.
 #[inline]
-pub unsafe fn join_node_to_pi_graph<U: PiNode, T: PiNode>(
+pub unsafe fn join_node_to_pi_graph<U: PiNode>(
     upstream: &U,
-    target: &T,
+    target: PiTarget<'_>,
     clt_token: &ChainLockTransactionToken,
 ) {
     assert_transaction_active(clt_token);
-    match (upstream.pi_node_ref(), target.pi_node_ref()) {
-        (PiNodeRef::Thread(u), PiNodeRef::Thread(t)) => {
+    match (upstream.pi_node_ref(), target) {
+        (PiNodeRef::Thread(u), PiTarget::Thread(t, new_ipv)) => {
             // SAFETY: Forwarded from the caller.
-            unsafe { pi_join_thread_thread(u, t.as_raw()) }
+            unsafe { pi_join_thread_thread(u, t.as_raw(), new_ipv) }
         }
-        (PiNodeRef::Thread(u), PiNodeRef::OwnedWaitQueue(t)) => {
+        (PiNodeRef::Thread(u), PiTarget::OwnedWaitQueue(t)) => {
             // SAFETY: Forwarded from the caller.
             unsafe { pi_join_thread_owq(u, t) }
         }
-        (PiNodeRef::OwnedWaitQueue(u), PiNodeRef::Thread(t)) => {
+        (PiNodeRef::OwnedWaitQueue(u), PiTarget::Thread(t, new_ipv)) => {
             // SAFETY: Forwarded from the caller.
-            unsafe { pi_join_owq_thread(u, t.as_raw()) }
+            unsafe { pi_join_owq_thread(u, t.as_raw(), new_ipv) }
         }
-        (PiNodeRef::OwnedWaitQueue(u), PiNodeRef::OwnedWaitQueue(t)) => {
+        (PiNodeRef::OwnedWaitQueue(u), PiTarget::OwnedWaitQueue(t)) => {
             // SAFETY: Forwarded from the caller.
             unsafe { pi_join_owq_owq(u, t) }
         }
@@ -1701,29 +1661,29 @@ pub unsafe fn join_node_to_pi_graph<U: PiNode, T: PiNode>(
 ///   `SchedulerState`, `inherited_scheduler_state_storage` `KCell`, or pointed-to
 ///   `WaitQueueInheritedSchedulerState` may exist across the call.
 #[inline]
-pub unsafe fn split_node_from_pi_graph<U: PiNode, T: PiNode>(
+pub unsafe fn split_node_from_pi_graph<U: PiNode>(
     upstream: &U,
-    target: &T,
+    target: PiTarget<'_>,
     old_target_ep: Option<&EffectiveProfile>,
     clt_token: &ChainLockTransactionToken,
 ) {
     assert_transaction_active(clt_token);
-    match (upstream.pi_node_ref(), target.pi_node_ref()) {
-        (PiNodeRef::Thread(u), PiNodeRef::Thread(t)) => {
+    match (upstream.pi_node_ref(), target) {
+        (PiNodeRef::Thread(u), PiTarget::Thread(t, new_ipv)) => {
             debug_assert!(old_target_ep.is_none());
             // SAFETY: Forwarded from the caller.
-            unsafe { pi_split_thread_thread(u.as_raw(), t.as_raw()) }
+            unsafe { pi_split_thread_thread(u.as_raw(), t.as_raw(), new_ipv) }
         }
-        (PiNodeRef::Thread(u), PiNodeRef::OwnedWaitQueue(t)) => {
+        (PiNodeRef::Thread(u), PiTarget::OwnedWaitQueue(t)) => {
             // SAFETY: Forwarded from the caller.
             unsafe { pi_split_thread_owq(u.as_raw(), t, old_target_ep) }
         }
-        (PiNodeRef::OwnedWaitQueue(u), PiNodeRef::Thread(t)) => {
+        (PiNodeRef::OwnedWaitQueue(u), PiTarget::Thread(t, new_ipv)) => {
             debug_assert!(old_target_ep.is_none());
             // SAFETY: Forwarded from the caller.
-            unsafe { pi_split_owq_thread(u, t.as_raw()) }
+            unsafe { pi_split_owq_thread(u, t.as_raw(), new_ipv) }
         }
-        (PiNodeRef::OwnedWaitQueue(u), PiNodeRef::OwnedWaitQueue(t)) => {
+        (PiNodeRef::OwnedWaitQueue(u), PiTarget::OwnedWaitQueue(t)) => {
             // SAFETY: Forwarded from the caller.
             unsafe { pi_split_owq_owq(u, t, old_target_ep) }
         }

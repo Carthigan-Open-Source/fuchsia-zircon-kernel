@@ -8,9 +8,11 @@
 
 #include <object/pager_dispatcher.h>
 
-PagerDispatcher::PagerDispatcher() : Dispatcher(DispatcherKind::kPager, 0u) {
+PagerDispatcher::PagerDispatcher() : dispatcher_storage_(DispatcherKind::kPager, 0u) {
   DISPATCHER_VERIFY_OFFSET(PagerDispatcher, kPagerDispatcherStateOffset);
   rust_pager_dispatcher_state_init(&opaque_storage_, this);
 }
 
 IMPLEMENT_DISPATCHER_RUST_STATE(PagerDispatcher, rust_pager_dispatcher_state_destroy)
+
+IMPLEMENT_DISPATCHER_DELETE(PagerDispatcher, cpp_pager_dispatcher_delete)

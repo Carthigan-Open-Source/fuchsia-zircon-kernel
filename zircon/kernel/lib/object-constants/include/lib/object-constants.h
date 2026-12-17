@@ -28,26 +28,16 @@ constexpr size_t kIommuEnumTagSize = 8;
 constexpr size_t kIommuEnumTagSize = 0;
 #endif
 
-// Layout of Dispatcher and encoding of the DispatcherKind that every Dispatcher stores.
-//
-// Both C++ and Rust access Dispatcher fields directly while C++ still owns construction,
-// destruction, refcounting, and DeferredDeleter, so each offset is asserted on both sides.
+// Size and alignment of Rust `Dispatcher` stored in C++ `OpaqueStorage`, and encoding of the
+// `DispatcherKind` that every `Dispatcher` stores.
 //
 // The kind names the concrete class of the Dispatcher. It is the low byte of a 4-byte canary at
 // kDispatcherKindCanaryOffset whose upper three bytes hold kDispatcherKindCanaryMagic, so the
-// canary still catches corrupt or destroyed Dispatchers, and Rust reads the kind from there to
-// dispatch on the concrete class.
-constexpr size_t kDispatcherSize = 48;
-constexpr size_t kDispatcherAlign = 8;
-constexpr size_t kDispatcherRefCountOffset = 8;
-constexpr size_t kDispatcherKindCanaryOffset = 12;
-constexpr size_t kDispatcherKoidOffset = 16;
-constexpr size_t kDispatcherHandleCountOffset = 24;
-constexpr size_t kDispatcherSignalsOffset = 28;
-constexpr size_t kDispatcherObserversOffset = 32;
-constexpr size_t kDispatcherObserversSize = 8;
-constexpr size_t kDispatcherObserversAlign = 8;
-constexpr size_t kDispatcherDeleteNodeOffset = 40;
+// canary catches corrupt or destroyed Dispatchers and Rust reads the kind from there to dispatch
+// on the concrete class.
+constexpr size_t kDispatcherStorageSize = 40;
+constexpr size_t kDispatcherStorageAlign = 8;
+constexpr size_t kDispatcherKindCanaryOffset = 4;
 // fbl::magic("DISP") with its low byte cleared: the canary reads "DIS" followed by the kind.
 constexpr uint32_t kDispatcherKindCanaryMagic = 0x44495300;
 constexpr uint32_t kDispatcherKindCanaryMagicMask = 0xffffff00;
@@ -65,12 +55,12 @@ constexpr uint8_t kDispatcherKindVariantMemoryStallEvent = 1;
 constexpr size_t kBusTransactionInitiatorDispatcherStateSize =
     56 + kIommuEnumTagSize + kLockClassIdSize;
 constexpr size_t kBusTransactionInitiatorDispatcherStateAlign = 8;
-constexpr size_t kBusTransactionInitiatorDispatcherStateOffset = 48;
+constexpr size_t kBusTransactionInitiatorDispatcherStateOffset = 40;
 
 // Size, alignment, and offset for ClockDispatcherState.
 constexpr size_t kClockDispatcherStateSize = 232;
 constexpr size_t kClockDispatcherStateAlign = 8;
-constexpr size_t kClockDispatcherStateOffset = 48;
+constexpr size_t kClockDispatcherStateOffset = 40;
 
 // Size and alignment for ClockDispatcher.
 constexpr size_t kClockTransformationStorageSize = 112;
@@ -79,57 +69,57 @@ constexpr size_t kClockTransformationStorageAlign = 8;
 // Size, alignment, and offset for ChannelDispatcherState.
 constexpr size_t kChannelDispatcherStateSize = 112;
 constexpr size_t kChannelDispatcherStateAlign = 8;
-constexpr size_t kChannelDispatcherStateOffset = 48;
+constexpr size_t kChannelDispatcherStateOffset = 40;
 
 // Size, alignment, and offset for CounterDispatcherState.
 constexpr size_t kCounterDispatcherStateSize = 64;
 constexpr size_t kCounterDispatcherStateAlign = 8;
-constexpr size_t kCounterDispatcherStateOffset = 48;
+constexpr size_t kCounterDispatcherStateOffset = 40;
 
 // Size, alignment, and offset for EventDispatcherState.
 constexpr size_t kEventDispatcherStateSize = 64;
 constexpr size_t kEventDispatcherStateAlign = 8;
-constexpr size_t kEventDispatcherStateOffset = 48;
+constexpr size_t kEventDispatcherStateOffset = 40;
 
 // Size, alignment, and offset for EventPairDispatcherState.
 constexpr size_t kEventPairDispatcherStateSize = 32;
 constexpr size_t kEventPairDispatcherStateAlign = 8;
-constexpr size_t kEventPairDispatcherStateOffset = 48;
+constexpr size_t kEventPairDispatcherStateOffset = 40;
 
 // Size, alignment, and offset for ExceptionDispatcherState.
 constexpr size_t kExceptionDispatcherStateSize = 160 + kLockClassIdSize;
 constexpr size_t kExceptionDispatcherStateAlign = 8;
-constexpr size_t kExceptionDispatcherStateOffset = 48;
+constexpr size_t kExceptionDispatcherStateOffset = 40;
 
 // Size, alignment, and offset for FifoDispatcherState.
 constexpr size_t kFifoDispatcherStateSize = 72;
 constexpr size_t kFifoDispatcherStateAlign = 8;
-constexpr size_t kFifoDispatcherStateOffset = 48;
+constexpr size_t kFifoDispatcherStateOffset = 40;
 
 // Size, alignment, and offset for GuestDispatcherState.
 constexpr size_t kGuestDispatcherStateSize = 48;
 constexpr size_t kGuestDispatcherStateAlign = 8;
-constexpr size_t kGuestDispatcherStateOffset = 48;
+constexpr size_t kGuestDispatcherStateOffset = 40;
 
 // Size, alignment, and offset for VcpuDispatcherState.
 constexpr size_t kVcpuDispatcherStateSize = 56 + kLockClassIdSize;
 constexpr size_t kVcpuDispatcherStateAlign = 8;
-constexpr size_t kVcpuDispatcherStateOffset = 48;
+constexpr size_t kVcpuDispatcherStateOffset = 40;
 
 // Size, alignment, and offset for IoBufferDispatcherState.
 constexpr size_t kIoBufferDispatcherStateSize = 64;
 constexpr size_t kIoBufferDispatcherStateAlign = 8;
-constexpr size_t kIoBufferDispatcherStateOffset = 48;
+constexpr size_t kIoBufferDispatcherStateOffset = 40;
 
 // Size, alignment, and offset for IoBufferSharedRegionDispatcherState.
 constexpr size_t kIoBufferSharedRegionDispatcherStateSize = 88;
 constexpr size_t kIoBufferSharedRegionDispatcherStateAlign = 8;
-constexpr size_t kIoBufferSharedRegionDispatcherStateOffset = 48;
+constexpr size_t kIoBufferSharedRegionDispatcherStateOffset = 40;
 
 // Size, alignment, and offset for IommuDispatcherState.
 constexpr size_t kIommuDispatcherStateSize = 48 + kIommuEnumTagSize + kLockClassIdSize;
 constexpr size_t kIommuDispatcherStateAlign = 8;
-constexpr size_t kIommuDispatcherStateOffset = 48;
+constexpr size_t kIommuDispatcherStateOffset = 40;
 
 // Size, alignment, and offset for MemoryStallEventDispatcherState. Unlike the others this state
 // sits inside a subclass, after the EventDispatcher state its base class holds.
@@ -141,77 +131,77 @@ constexpr size_t kMemoryStallEventDispatcherStateOffset =
 // Size, alignment, and offset for MsiDispatcherState.
 constexpr size_t kMsiDispatcherStateSize = 64;
 constexpr size_t kMsiDispatcherStateAlign = 8;
-constexpr size_t kMsiDispatcherStateOffset = 48;
+constexpr size_t kMsiDispatcherStateOffset = 40;
 
 // Size, alignment, and offset for LogDispatcherState.
 constexpr size_t kLogDispatcherStateSize = 112;
 constexpr size_t kLogDispatcherStateAlign = 8;
-constexpr size_t kLogDispatcherStateOffset = 48;
+constexpr size_t kLogDispatcherStateOffset = 40;
 
 // Size, alignment, and offset for PagerDispatcherState.
 constexpr size_t kPagerDispatcherStateSize = 120 + (2 * kLockClassIdSize);
 constexpr size_t kPagerDispatcherStateAlign = 8;
-constexpr size_t kPagerDispatcherStateOffset = 48;
+constexpr size_t kPagerDispatcherStateOffset = 40;
 
 // Size, alignment, and offset for PinnedMemoryTokenDispatcherState.
 constexpr size_t kPinnedMemoryTokenDispatcherStateSize = 56 + kIommuEnumTagSize + kLockClassIdSize;
 constexpr size_t kPinnedMemoryTokenDispatcherStateAlign = 8;
-constexpr size_t kPinnedMemoryTokenDispatcherStateOffset = 48;
+constexpr size_t kPinnedMemoryTokenDispatcherStateOffset = 40;
 
 // Size, alignment, and offset for ProfileDispatcherState.
 constexpr size_t kProfileDispatcherStateSize = 88 + kLockClassIdSize;
 constexpr size_t kProfileDispatcherStateAlign = 8;
-constexpr size_t kProfileDispatcherStateOffset = 48;
+constexpr size_t kProfileDispatcherStateOffset = 40;
 
 // Size, alignment, and offset for SamplerDispatcherState.
 constexpr size_t kSamplerDispatcherStateSize = 64;
 constexpr size_t kSamplerDispatcherStateAlign = 8;
-constexpr size_t kSamplerDispatcherStateOffset = 48;
+constexpr size_t kSamplerDispatcherStateOffset = 40;
 
 // Size, alignment, and offset for SuspendTokenDispatcherState.
 constexpr size_t kSuspendTokenDispatcherStateSize = 64;
 constexpr size_t kSuspendTokenDispatcherStateAlign = 8;
-constexpr size_t kSuspendTokenDispatcherStateOffset = 48;
+constexpr size_t kSuspendTokenDispatcherStateOffset = 40;
 
 // Size, alignment, and offset for SocketDispatcherState.
 constexpr size_t kSocketDispatcherStateSize = 88;
 constexpr size_t kSocketDispatcherStateAlign = 8;
-constexpr size_t kSocketDispatcherStateOffset = 48;
+constexpr size_t kSocketDispatcherStateOffset = 40;
 
 // Size and alignment for StreamDispatcherState.
 constexpr size_t kStreamDispatcherStateSize = 112;
 constexpr size_t kStreamDispatcherStateAlign = 8;
-constexpr size_t kStreamDispatcherStateOffset = 48;
+constexpr size_t kStreamDispatcherStateOffset = 40;
 
 // Size, alignment, and offset for TimerDispatcherState.
 constexpr size_t kTimerDispatcherStateSize = 200;
 constexpr size_t kTimerDispatcherStateAlign = 8;
-constexpr size_t kTimerDispatcherStateOffset = 48;
+constexpr size_t kTimerDispatcherStateOffset = 40;
 
 // Size, alignment, and offset for ResourceDispatcherState.
 constexpr size_t kResourceDispatcherStateSize = 128 + kLockClassIdSize;
 constexpr size_t kResourceDispatcherStateAlign = 8;
-constexpr size_t kResourceDispatcherStateOffset = 48;
+constexpr size_t kResourceDispatcherStateOffset = 40;
 
 // Size, alignment, and offset for VmAddressRegionDispatcherState.
 constexpr size_t kVmAddressRegionDispatcherStateSize = 56 + kLockClassIdSize;
 constexpr size_t kVmAddressRegionDispatcherStateAlign = 8;
-constexpr size_t kVmAddressRegionDispatcherStateOffset = 48;
+constexpr size_t kVmAddressRegionDispatcherStateOffset = 40;
 
 // Size, alignment, and offset for VmObjectDispatcherState.
 constexpr size_t kVmObjectDispatcherStateSize = 64 + kLockClassIdSize;
 constexpr size_t kVmObjectDispatcherStateAlign = 8;
-constexpr size_t kVmObjectDispatcherStateOffset = 48;
+constexpr size_t kVmObjectDispatcherStateOffset = 40;
 
 // Size, alignment, and offset for InterruptDispatcherState.
 constexpr size_t kInterruptDispatcherStateSize = 352 + (2 * kLockClassIdSize);
 constexpr size_t kInterruptDispatcherStateAlign = 8;
-constexpr size_t kInterruptDispatcherStateOffset = 48;
+constexpr size_t kInterruptDispatcherStateOffset = 40;
 
 // Size, alignment, and offset for PortDispatcherState.
 constexpr size_t kPortDispatcherStateSize = 176 + (2 * kLockClassIdSize);
 constexpr size_t kPortDispatcherStateAlign = 8;
-constexpr size_t kPortDispatcherStateOffset = 48;
+constexpr size_t kPortDispatcherStateOffset = 40;
 
 // Size, alignment, and field offsets for PortPacket. Both C++ and Rust read and write every
 // field directly, so each offset is asserted on both sides.
@@ -239,7 +229,7 @@ constexpr size_t kFutexContextStorageAlign = 8;
 // base value is taken from the compiler, not computed by hand.
 constexpr size_t kThreadDispatcherStateSize = 344 + (4 * kLockClassIdSize);
 constexpr size_t kThreadDispatcherStateAlign = 8;
-constexpr size_t kThreadDispatcherStateOffset = 120;
+constexpr size_t kThreadDispatcherStateOffset = 112;
 
 // Size, alignment, and offset for ProcessDispatcherState.
 //
@@ -249,7 +239,7 @@ constexpr size_t kThreadDispatcherStateOffset = 120;
 // id when lockdep is enabled. The base value is taken from the compiler, not computed by hand.
 constexpr size_t kProcessDispatcherStateSize = 400 + (4 * kLockClassIdSize);
 constexpr size_t kProcessDispatcherStateAlign = 8;
-constexpr size_t kProcessDispatcherStateOffset = 48;
+constexpr size_t kProcessDispatcherStateOffset = 40;
 
 // Size, alignment, and offset for JobDispatcherState.
 //
@@ -259,7 +249,7 @@ constexpr size_t kProcessDispatcherStateOffset = 48;
 // lockdep is enabled. The base value is taken from the compiler, not computed by hand.
 constexpr size_t kJobDispatcherStateSize = 280 + (3 * kLockClassIdSize);
 constexpr size_t kJobDispatcherStateAlign = 8;
-constexpr size_t kJobDispatcherStateOffset = 48;
+constexpr size_t kJobDispatcherStateOffset = 40;
 
 // Size and alignment for HandleTableStorage (HandleTable).
 #if defined(__riscv)

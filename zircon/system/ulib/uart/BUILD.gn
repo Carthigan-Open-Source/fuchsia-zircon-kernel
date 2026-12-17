@@ -57,9 +57,11 @@ rustc_library("uart-rs") {
   edition = "2024"
   with_unit_tests = "both"
   sources = [
+    "src/acpi.rs",
     "src/all.rs",
     "src/amlogic.rs",
     "src/config.rs",
+    "src/devicetree.rs",
     "src/dw8250.rs",
     "src/exynos_usi.rs",
     "src/geni.rs",
@@ -73,6 +75,7 @@ rustc_library("uart-rs") {
     ":uart-bindings",
     "//sdk/rust/zbi",
     "//src/lib/zr",
+    "//zircon/kernel/lib/acpi_lite/rust:acpi_lite",
   ]
   link_deps = [ ":uart-rs.ffi" ]
 }

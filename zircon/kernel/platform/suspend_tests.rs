@@ -7,26 +7,43 @@
 /// Platform suspend tests.
 #[unittest::suite(name = "platform_suspend_tests")]
 mod tests {
+    #[cfg(target_arch = "aarch64")]
+    use crate::arch_rs::arm64::Arm64PmuSetup;
     use crate::arch_rs::{InterruptDisableGuard, curr_cpu_num};
+    use crate::kconcurrent::{IRQ_SAVE_OPTION, clt_tag, single_chain_lock_guard_owned};
     use crate::kernel::auto_preempt_disabler::AutoPreemptDisabler;
+    use crate::kernel::event::Event;
     use crate::kernel::mp::{self, MpIpiTarget, cpu_num_to_mask};
-    use crate::kernel::scheduler::peek_active_mask;
+    use crate::kernel::scheduler::{peek_active_mask, peek_deep_suspend_mask, peek_is_active};
+    use crate::kernel::scheduler_state::ThreadStateKind;
     use crate::kernel::thread::{self, DEFAULT_PRIORITY, ThreadPtr, sleep_relative};
-    use crate::kernel::types::{BOOT_CPU_ID, cpu_num_t, remove_cpu_from_mask};
+    use crate::kernel::timer::{Timer, ZX_CLOCK_MONOTONIC};
+    use crate::kernel::types::{
+        BOOT_CPU_ID, INVALID_CPU, cpu_num_t, highest_cpu_set, remove_cpu_from_mask,
+    };
+    use crate::pdev_power::PowerCpuState;
     use crate::platform_rs::power::{
-        PlatformAllowDomainPowerDown, platform_supports_suspend_cpu,
-        platform_supports_suspend_system, platform_suspend_cpu, platform_suspend_system,
+        PlatformAllowDomainPowerDown, platform_get_cpu_state, platform_resume_off_cpu,
+        platform_supports_suspend_cpu, platform_supports_suspend_off_cpu,
+        platform_supports_suspend_system, platform_suspend_cpu, platform_suspend_off_cpu,
+        platform_suspend_off_cpu_refuse_for_testing, platform_suspend_system,
     };
     use crate::platform_rs::timer::{
         DurationBoot, DurationMono, InstantMono, current_boot_time, current_mono_time, zx_sec,
     };
+    use crate::thread_sampler::THREAD_SAMPLER;
     use core::ffi::{CStr, c_void};
     use core::marker::PhantomData;
-    use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+    use core::pin::Pin;
+    use core::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU32, Ordering};
     use kprint::kprintln;
-    use unittest::{assert_eq, assert_err, assert_ok, assert_true, subtest, unwrap_ok};
+    use pin_init::stack_pin_init;
+    use unittest::{
+        assert_eq, assert_err, assert_ok, assert_true, expect_eq, expect_err, expect_false,
+        expect_ne, expect_ok, expect_true, subtest, unwrap_ok,
+    };
     use zx_status::Status;
-    use zx_types::{ZX_OK, ZX_TIME_INFINITE};
+    use zx_types::{ZX_OK, ZX_TIME_INFINITE, zx_sampler_config_t};
 
     /// Creates two worker threads pinned to `cpu_a` and `cpu_b` and resumes both only if both
     /// succeed, forgetting `a` if creating `b` fails.
@@ -611,5 +628,1141 @@ mod tests {
         // SAFETY: Normal post-threading test context with no locks or `ChainLockTransaction` held.
         let ok = unsafe { run_system_suspend_test(c"system_suspend_pending_ipi", true, Ok(())) };
         assert_true!(ok);
+    }
+
+    /// Runs `f` on a freshly spawned kernel-only worker thread pinned to `cpu`.
+    ///
+    /// # Safety
+    ///
+    /// As for [`run_on_kernel_thread`], `cpu` must be a valid active CPU number, and `f` must not
+    /// return with any thread lock, scheduler queue lock, or `ChainLockTransaction` held.
+    unsafe fn run_on_cpu<R: Send, F: FnOnce() -> R + Send>(
+        name: &'static CStr,
+        cpu: cpu_num_t,
+        f: F,
+    ) -> Result<R, Status> {
+        let pinned = move || {
+            // SAFETY: Runs on a freshly spawned worker thread in post-threading context with no
+            // locks or `ChainLockTransaction` held, here and (per the caller) when `f` returns.
+            let _restore_affinity = unsafe { pin_current_to_cpu(cpu) };
+            f()
+        };
+        // SAFETY: Context preconditions are forwarded from the caller.
+        unsafe { run_on_kernel_thread(name, pinned) }
+    }
+
+    /// Creates a worker thread pinned to `cpu` and resumes it.
+    ///
+    /// # Safety
+    ///
+    /// - `entry` must be safe to run on a kernel-only worker thread with `arg` (and must neither
+    ///   detach its thread nor change its own CPU affinity).
+    /// - `cpu` must be a valid active CPU number.
+    /// - Must be called in post-threading context where blocking is permitted with no thread lock,
+    ///   scheduler queue lock, spinlock, or active `ChainLockTransaction` held.
+    unsafe fn start_worker_on_cpu(
+        name: &'static CStr,
+        entry: extern "C" fn(*mut c_void) -> i32,
+        cpu: cpu_num_t,
+        arg: *mut c_void,
+    ) -> Result<ThreadPtr, Status> {
+        // SAFETY: `name` is a static `CStr`; `entry`, `arg`, and context preconditions are
+        // forwarded from the caller.
+        let t =
+            unsafe { thread::create_with_priority(name.as_ptr(), entry, arg, DEFAULT_PRIORITY) }?;
+        // SAFETY: `t` is a newly created, non-destroyed `Thread` with no locks or
+        // `ChainLockTransaction` held.
+        unsafe { t.set_cpu_affinity(cpu_num_to_mask(cpu)) };
+        // SAFETY: `t` is a non-idle, non-detached `Initial` thread with no spinlocks or
+        // `ChainLockTransaction` held.
+        unsafe { t.resume() };
+        Ok(t)
+    }
+
+    /// How long the `cpu_off_*` tests wait for something another CPU does before they give up.
+    const CPU_OFF_TIMEOUT: DurationMono = DurationMono::from_seconds(10);
+
+    /// How often the `cpu_off_*` tests look while they wait.
+    const CPU_OFF_POLL_INTERVAL: DurationMono = DurationMono::from_micros(200);
+
+    /// Polls until `condition` holds. Returns false if it does not within [`CPU_OFF_TIMEOUT`].
+    fn wait_until(mut condition: impl FnMut() -> bool) -> bool {
+        let deadline = current_mono_time() + CPU_OFF_TIMEOUT;
+        loop {
+            if condition() {
+                return true;
+            }
+            if current_mono_time() >= deadline {
+                return false;
+            }
+            let _ = sleep_relative(CPU_OFF_POLL_INTERVAL);
+        }
+    }
+
+    /// Returns whether `thread` is blocked.
+    ///
+    /// # Safety
+    ///
+    /// `thread` must point to a live `Thread` that is not joined or destroyed while this runs, and
+    /// the caller must not hold any locks or an active `ChainLockTransaction`.
+    unsafe fn is_blocked(thread: ThreadPtr) -> bool {
+        // SAFETY: The caller guarantees that `thread` stays live while this runs, and
+        // `thread_ref` does not outlive this function.
+        let thread_ref = unsafe { thread.as_ref() };
+        single_chain_lock_guard_owned!(
+            guard,
+            thread_ref,
+            IRQ_SAVE_OPTION,
+            clt_tag!("platform_suspend_tests_is_blocked")
+        );
+        guard.proof().state() == ThreadStateKind::Blocked
+    }
+
+    /// Returns a secondary CPU that is online and active, if there is one.
+    fn pick_secondary_cpu() -> Option<cpu_num_t> {
+        let candidates = mp::get_online_mask() & peek_active_mask() & !cpu_num_to_mask(BOOT_CPU_ID);
+        if candidates == 0 { None } else { Some(highest_cpu_set(candidates)) }
+    }
+
+    /// Returns true iff the platform reports `cpu`'s power state as `want`.
+    fn cpu_state_is(cpu: cpu_num_t, want: PowerCpuState) -> bool {
+        platform_get_cpu_state(cpu) == Ok(want)
+    }
+
+    /// Calls `platform_suspend_off_cpu` on a worker thread pinned to `cpu`, the way its contract
+    /// requires, and returns its result.
+    ///
+    /// # Safety
+    ///
+    /// As for [`run_on_cpu`], and `cpu` must be a secondary CPU that nothing unplugs meanwhile.
+    unsafe fn suspend_off_cpu_on(
+        name: &'static CStr,
+        cpu: cpu_num_t,
+    ) -> Result<Result<(), Status>, Status> {
+        let suspend = || {
+            let _apd = AutoPreemptDisabler::new();
+            let _irqd = InterruptDisableGuard::new();
+            // SAFETY: Runs on a freshly spawned kernel-only worker thread pinned to a secondary
+            // CPU, with preemption and interrupts disabled, outside of any `mp::sync_exec` task.
+            // The caller keeps the CPU from being unplugged, and nothing starts it.
+            unsafe { platform_suspend_off_cpu() }
+        };
+        // SAFETY: Context preconditions are forwarded from the caller, and `suspend` returns
+        // with no locks held.
+        unsafe { run_on_cpu(name, cpu, suspend) }
+    }
+
+    /// Returns the CPU that a new worker thread pinned to `cpu` runs on after sleeping, which
+    /// takes a timer interrupt.
+    ///
+    /// # Safety
+    ///
+    /// As for [`run_on_cpu`].
+    unsafe fn sleep_then_report_cpu_on(
+        name: &'static CStr,
+        cpu: cpu_num_t,
+    ) -> Result<cpu_num_t, Status> {
+        let sleep_then_report = || {
+            let _ = sleep_relative(DurationMono::from_millis(1));
+            curr_cpu_num()
+        };
+        // SAFETY: Context preconditions are forwarded from the caller, and `sleep_then_report`
+        // returns with no locks held.
+        unsafe { run_on_cpu(name, cpu, sleep_then_report) }
+    }
+
+    /// Verifies that `platform_suspend_off_cpu` fails with `NOT_SUPPORTED` when unsupported.
+    #[test]
+    fn cpu_off_not_supported() {
+        if platform_supports_suspend_off_cpu() {
+            kprintln!("platform_suspend_off_cpu is supported, skipping test");
+            return true;
+        }
+        let Some(target) = pick_secondary_cpu() else {
+            kprintln!("no secondary CPU, skipping test");
+            return true;
+        };
+
+        // SAFETY: Normal post-threading test context with no locks or `ChainLockTransaction` held;
+        // `target` is an active secondary CPU, and nothing unplugs it.
+        let status = unwrap_ok!(
+            unsafe { suspend_off_cpu_on(c"cpu_off_not_supported", target) },
+            "failed to create worker thread"
+        );
+        assert_err!(status, Status::NOT_SUPPORTED);
+        // SAFETY: Nothing else resumes, unplugs, or starts `target`.
+        assert_err!(unsafe { platform_resume_off_cpu(target) }, Status::NOT_SUPPORTED);
+        assert_true!(mp::is_cpu_online(target));
+    }
+
+    /// What the threads and the timer of `cpu_off_keeps_state` share.
+    struct CpuOffArgs<'a> {
+        target: cpu_num_t,
+
+        /// Armed by thread A on `target` just before it powers off, to fire while `target` is
+        /// off.
+        timer: Pin<&'a Timer>,
+        timer_deadline: AtomicI64,
+        timer_fired_on: AtomicU32,
+
+        /// Thread B, pinned to `target`, waits on this. Thread A signals it just before powering
+        /// off, so that B sits ready in `target`'s run queue while `target` is off.
+        wake_b: &'a Event,
+        b_waiting: AtomicBool,
+        b_ran_on: AtomicU32,
+
+        /// The CPU thread A is on when `platform_suspend_off_cpu` returns.
+        a_resumed_on: AtomicU32,
+        /// Set once thread A is past `platform_suspend_off_cpu`, or has given up before it.
+        a_done: AtomicBool,
+    }
+
+    /// Verifies that a CPU powered off and resumed in place keeps its timers and threads.
+    #[test]
+    fn cpu_off_keeps_state() {
+        // Powers one secondary CPU off with `platform_suspend_off_cpu` and back on with
+        // `platform_resume_off_cpu`. A timer armed on it and a thread made ready on it before it
+        // powered off must both run on that same CPU afterwards, and not before. On arm64, its PMU
+        // must also be set up again as it was at boot.
+        if !platform_supports_suspend_off_cpu() {
+            kprintln!("platform_suspend_off_cpu is not supported, skipping test");
+            return true;
+        }
+
+        unsafe extern "C" fn timer_fired(_timer: *mut Timer, _now: i64, arg: *mut c_void) {
+            // SAFETY: `arg` points to `args` on the test's stack, and the test cancels the timer
+            // before `args` drops.
+            let args = unsafe { &*arg.cast::<CpuOffArgs<'_>>() };
+            args.timer_fired_on.store(curr_cpu_num(), Ordering::Release);
+        }
+
+        extern "C" fn b_entry(arg_ptr: *mut c_void) -> i32 {
+            // SAFETY: `arg_ptr` points to `args` on the test's stack, which outlives both worker
+            // threads (both are joined before `args` drops).
+            let args = unsafe { &*arg_ptr.cast::<CpuOffArgs<'_>>() };
+            args.b_waiting.store(true, Ordering::Release);
+            let status = args.wake_b.wait_infinite();
+            args.b_ran_on.store(curr_cpu_num(), Ordering::Release);
+            Status::result_into_raw(status)
+        }
+
+        extern "C" fn a_entry(arg_ptr: *mut c_void) -> i32 {
+            // SAFETY: As for `b_entry`.
+            let args = unsafe { &*arg_ptr.cast::<CpuOffArgs<'_>>() };
+            let status = {
+                // With preemption disabled, nothing else runs on this CPU between here and
+                // power-off.
+                let _apd = AutoPreemptDisabler::new();
+                if curr_cpu_num() == args.target {
+                    // Thread B is pinned to this CPU, so this puts it in this CPU's run queue.
+                    args.wake_b.signal();
+
+                    // Arm the timer only once interrupts are disabled. However long it takes to
+                    // get from here to power-off, the timer cannot fire before the CPU is off.
+                    let _irqd = InterruptDisableGuard::new();
+                    let deadline = (current_mono_time() + DurationMono::from_millis(50)).0;
+                    args.timer_deadline.store(deadline, Ordering::Release);
+                    // SAFETY: The timer is pinned on the test's stack and canceled before it or
+                    // `args` drops, nothing else sets or cancels it concurrently, and
+                    // `timer_fired` only reads `args`.
+                    unsafe { args.timer.set_oneshot(deadline, timer_fired, arg_ptr) };
+
+                    // SAFETY: Runs on a kernel-only worker thread pinned to a secondary CPU, with
+                    // preemption and interrupts disabled, outside of any `mp::sync_exec` task.
+                    // The test does not unplug or start this CPU.
+                    let status = unsafe { platform_suspend_off_cpu() };
+                    args.a_resumed_on.store(curr_cpu_num(), Ordering::Release);
+                    status
+                } else {
+                    Err(Status::BAD_STATE)
+                }
+            };
+            args.a_done.store(true, Ordering::Release);
+            Status::result_into_raw(status)
+        }
+
+        // Run this thread on the boot CPU so that it keeps running while the target is off.
+        // SAFETY: Normal post-threading test context with no locks or `ChainLockTransaction` held.
+        let _restore_affinity = unsafe { pin_current_to_cpu(BOOT_CPU_ID) };
+        assert_eq!(BOOT_CPU_ID, curr_cpu_num());
+
+        let online_before = mp::get_online_mask();
+        let active_before = peek_active_mask();
+
+        let Some(target) = pick_secondary_cpu() else {
+            kprintln!("no secondary CPU, skipping test");
+            return true;
+        };
+
+        // The boot CPU is never powered off in place.
+        // SAFETY: Nothing else resumes, unplugs, or starts a CPU.
+        assert_err!(unsafe { platform_resume_off_cpu(BOOT_CPU_ID) }, Status::INVALID_ARGS);
+
+        // Do it twice, to check that a CPU that was resumed can be powered off again.
+        for cycle in 0..2 {
+            kprintln!("powering off cpu-{target} (cycle {cycle})");
+
+            // A CPU that is running cannot be resumed.
+            // SAFETY: Nothing else resumes, unplugs, or starts `target`.
+            assert_err!(unsafe { platform_resume_off_cpu(target) }, Status::BAD_STATE);
+
+            stack_pin_init!(let timer = Timer::init(ZX_CLOCK_MONOTONIC));
+            stack_pin_init!(let wake_b = Event::init_unsignaled());
+            let args = CpuOffArgs {
+                target,
+                timer: timer.as_ref(),
+                timer_deadline: AtomicI64::new(ZX_TIME_INFINITE),
+                timer_fired_on: AtomicU32::new(INVALID_CPU),
+                wake_b: wake_b.as_ref().get_ref(),
+                b_waiting: AtomicBool::new(false),
+                b_ran_on: AtomicU32::new(INVALID_CPU),
+                a_resumed_on: AtomicU32::new(INVALID_CPU),
+                a_done: AtomicBool::new(false),
+            };
+            let args_ptr = core::ptr::from_ref(&args).cast::<c_void>().cast_mut();
+
+            // SAFETY: `args` outlives thread B (joined below), `target` is an active CPU, and
+            // blocking is permitted with no locks or `ChainLockTransaction` held.
+            let b = unwrap_ok!(unsafe {
+                start_worker_on_cpu(c"cpu_off_keeps_state-b", b_entry, target, args_ptr)
+            });
+            expect_true!(wait_until(|| args.b_waiting.load(Ordering::Acquire)));
+            // Give thread B time to block after setting the flag. If it has not blocked yet, the
+            // test still holds: preemption is disabled on the target from before the signal until
+            // after the resume.
+            let _ = sleep_relative(DurationMono::from_millis(1));
+
+            // From here on, do not return before the target has been resumed and both threads
+            // have been joined: they use `args`, and a CPU left powered off would break every
+            // later test. That is why the checks below use `expect_*` rather than `assert_*`.
+            // SAFETY: As for thread B.
+            let a =
+                unsafe { start_worker_on_cpu(c"cpu_off_keeps_state-a", a_entry, target, args_ptr) };
+            expect_true!(a.is_ok());
+
+            let powered_off = a.is_ok() && wait_until(|| cpu_state_is(target, PowerCpuState::Off));
+            expect_true!(powered_off);
+
+            if powered_off {
+                // The CPU is off and not online, but still active: its threads and timers were not
+                // moved.
+                expect_false!(mp::is_cpu_online(target));
+                expect_true!(peek_is_active(target));
+
+                // Let the timer's deadline pass while the CPU is off.
+                let timer_deadline = args.timer_deadline.load(Ordering::Acquire);
+                expect_ne!(ZX_TIME_INFINITE, timer_deadline);
+                if timer_deadline != ZX_TIME_INFINITE {
+                    let _ =
+                        thread::sleep(InstantMono(timer_deadline) + DurationMono::from_millis(20));
+                }
+
+                // Nothing ran on the CPU and nothing was moved off it.
+                expect_eq!(INVALID_CPU, args.timer_fired_on.load(Ordering::Acquire));
+                expect_eq!(INVALID_CPU, args.b_ran_on.load(Ordering::Acquire));
+                expect_eq!(INVALID_CPU, args.a_resumed_on.load(Ordering::Acquire));
+                expect_true!(cpu_state_is(target, PowerCpuState::Off));
+
+                // Hotplug must not start the CPU from scratch on top of the state it kept.
+                expect_err!(mp::hotplug_cpu(target), Status::BAD_STATE);
+                expect_true!(cpu_state_is(target, PowerCpuState::Off));
+            }
+
+            // Resume the target and wait for thread A to come back. If the target was not seen
+            // off in time above, it may still power off later, so keep looking for as long as
+            // thread A is not back.
+            let mut resume_status = None;
+            let a_is_back = a.is_err()
+                || wait_until(|| {
+                    if args.a_done.load(Ordering::Acquire) {
+                        return true;
+                    }
+                    if resume_status != Some(Ok(())) && cpu_state_is(target, PowerCpuState::Off) {
+                        // SAFETY: Nothing else resumes, unplugs, or starts `target`.
+                        resume_status = Some(unsafe { platform_resume_off_cpu(target) });
+                    }
+                    false
+                });
+            // A CPU that stays powered off cannot be worked around: its threads never run again,
+            // and joining thread A would hang. Fail clearly rather than hang.
+            assert!(a_is_back, "cpu-{target} did not come back after being powered off in place");
+            if powered_off {
+                expect_true!(resume_status == Some(Ok(())));
+            }
+
+            if let Ok(a) = a {
+                // SAFETY: `a` is a live, non-detached worker thread joined only here with
+                // `INFINITE`.
+                let a_ret = unsafe { a.join(InstantMono::INFINITE) };
+                expect_true!(a_ret == Ok(ZX_OK));
+            }
+            // Thread A signals this just before it powers off. Signal it here too, in case
+            // thread A did not get that far. Signaling twice is harmless.
+            args.wake_b.signal();
+            // SAFETY: `b` is a live, non-detached worker thread joined only here with `INFINITE`.
+            let b_ret = unsafe { b.join(InstantMono::INFINITE) };
+            expect_true!(b_ret == Ok(ZX_OK));
+
+            // The timer was already due when the CPU came back, so it fires as soon as the CPU
+            // takes interrupts again.
+            if powered_off {
+                let _ = wait_until(|| args.timer_fired_on.load(Ordering::Acquire) != INVALID_CPU);
+            }
+            // Whatever happened above, make sure the callback can no longer run before `args`
+            // drops.
+            let _ = args.timer.cancel();
+
+            if powered_off {
+                expect_eq!(target, args.a_resumed_on.load(Ordering::Acquire));
+                expect_eq!(target, args.b_ran_on.load(Ordering::Acquire));
+                expect_eq!(target, args.timer_fired_on.load(Ordering::Acquire));
+            }
+
+            expect_true!(wait_until(|| cpu_state_is(target, PowerCpuState::On)));
+            expect_eq!(online_before, mp::get_online_mask());
+            expect_eq!(active_before, peek_active_mask());
+
+            // A CPU that was resumed has nothing left to resume from.
+            // SAFETY: Nothing else resumes, unplugs, or starts `target`.
+            expect_err!(unsafe { platform_resume_off_cpu(target) }, Status::BAD_STATE);
+
+            // The CPU takes timer interrupts and runs new threads again.
+            // SAFETY: Normal post-threading test context with no locks or `ChainLockTransaction`
+            // held.
+            let ran_on = unsafe { sleep_then_report_cpu_on(c"cpu_off_keeps_state-c", target) };
+            expect_true!(ran_on == Ok(target));
+
+            // Powering off lost the PMU setup, and the resume path skips `arm64_cpu_early_init`,
+            // so the PSCI driver must have set it up again.
+            #[cfg(target_arch = "aarch64")]
+            {
+                if let Some(boot) = Arm64PmuSetup::expected() {
+                    // SAFETY: Normal post-threading test context with no locks or
+                    // `ChainLockTransaction` held, and `Arm64PmuSetup::current` returns with none
+                    // held.
+                    let now = unsafe {
+                        run_on_cpu(c"cpu_off_keeps_state-pmu", target, Arm64PmuSetup::current)
+                    };
+                    expect_true!(now.is_ok());
+                    if let Ok(Some(now)) = now {
+                        expect_eq!(boot.pmcr_el0, now.pmcr_el0);
+                        expect_eq!(boot.pmcntenset_el0, now.pmcntenset_el0);
+                        expect_eq!(boot.pmuserenr_el0, now.pmuserenr_el0);
+                    }
+                } else if cycle == 0 {
+                    kprintln!("FEAT_PMUv3 is not implemented, so the PMU setup is not checked");
+                }
+            }
+        }
+    }
+
+    /// Verifies that a CPU which the platform refuses to power off is left running.
+    #[test]
+    fn cpu_off_refused() {
+        if !platform_supports_suspend_off_cpu() {
+            kprintln!("platform_suspend_off_cpu is not supported, skipping test");
+            return true;
+        }
+
+        // SAFETY: Normal post-threading test context with no locks or `ChainLockTransaction` held.
+        let _restore_affinity = unsafe { pin_current_to_cpu(BOOT_CPU_ID) };
+        assert_eq!(BOOT_CPU_ID, curr_cpu_num());
+
+        let Some(target) = pick_secondary_cpu() else {
+            kprintln!("no secondary CPU, skipping test");
+            return true;
+        };
+
+        let online_before = mp::get_online_mask();
+        let active_before = peek_active_mask();
+
+        // No firmware we test on refuses CPU_OFF, so have the platform act as if it had.
+        platform_suspend_off_cpu_refuse_for_testing(Some(|| {}));
+        let _stop_refusing = zr::defer(|| platform_suspend_off_cpu_refuse_for_testing(None));
+
+        // Do it twice, to check that the first refusal left the CPU able to try again.
+        for _ in 0..2 {
+            // SAFETY: Normal post-threading test context with no locks or `ChainLockTransaction`
+            // held; `target` is an active secondary CPU, and nothing unplugs it.
+            let status = unwrap_ok!(
+                unsafe { suspend_off_cpu_on(c"cpu_off_refused", target) },
+                "failed to create worker thread"
+            );
+            assert_err!(status, Status::ACCESS_DENIED);
+
+            assert_eq!(online_before, mp::get_online_mask());
+            assert_eq!(active_before, peek_active_mask());
+            assert_true!(cpu_state_is(target, PowerCpuState::On));
+            // Placement no longer avoids it either.
+            assert_eq!(0, peek_deep_suspend_mask() & cpu_num_to_mask(target));
+
+            // A CPU that did not power off has nothing to resume from.
+            // SAFETY: Nothing else resumes, unplugs, or starts `target`.
+            assert_err!(unsafe { platform_resume_off_cpu(target) }, Status::BAD_STATE);
+
+            // The CPU still takes IPIs and timer interrupts, and still runs threads.
+            // SAFETY: `MpIpiTarget::Mask` does not require interrupts to be disabled.
+            unsafe { mp::sync_exec(MpIpiTarget::Mask, cpu_num_to_mask(target), || {}) };
+            // SAFETY: Normal post-threading test context with no locks or `ChainLockTransaction`
+            // held.
+            let ran_on = unsafe { sleep_then_report_cpu_on(c"cpu_off_refused-c", target) };
+            assert_true!(ran_on == Ok(target));
+        }
+    }
+
+    /// Verifies that `platform_resume_off_cpu` does not start a CPU that was unplugged.
+    #[test]
+    fn cpu_off_resume_rejects_unplugged_cpu() {
+        if !platform_supports_suspend_off_cpu() {
+            kprintln!("platform_suspend_off_cpu is not supported, skipping test");
+            return true;
+        }
+
+        // SAFETY: Normal post-threading test context with no locks or `ChainLockTransaction` held.
+        let _restore_affinity = unsafe { pin_current_to_cpu(BOOT_CPU_ID) };
+        assert_eq!(BOOT_CPU_ID, curr_cpu_num());
+
+        let Some(target) = pick_secondary_cpu() else {
+            kprintln!("no secondary CPU, skipping test");
+            return true;
+        };
+
+        assert_ok!(mp::unplug_cpu_mask(cpu_num_to_mask(target), ZX_TIME_INFINITE));
+        // From here on, do not return before the CPU has been plugged back in.
+        let off = wait_until(|| cpu_state_is(target, PowerCpuState::Off));
+        expect_true!(off);
+
+        // The CPU is off, but it did not power itself off in place, so it has no state to resume
+        // from. Resuming it must not start it.
+        // SAFETY: Nothing else resumes, unplugs, or starts `target`.
+        expect_err!(unsafe { platform_resume_off_cpu(target) }, Status::BAD_STATE);
+        expect_false!(mp::is_cpu_online(target));
+        if off {
+            expect_true!(cpu_state_is(target, PowerCpuState::Off));
+        }
+
+        // Hotplug waits until the CPU has finished starting.
+        let hotplug_status = mp::hotplug_cpu(target);
+        assert!(
+            hotplug_status.is_ok(),
+            "mp::hotplug_cpu({}) failed: {}",
+            target,
+            Status::result_into_raw(hotplug_status),
+        );
+        expect_true!(mp::is_cpu_online(target));
+        expect_true!(peek_is_active(target));
+    }
+
+    /// Set once the target of `cpu_off_leaves_sampling_session` is past its power-off.
+    static SAMPLED_TARGET_DONE: AtomicBool = AtomicBool::new(false);
+    /// What `platform_suspend_off_cpu` returned in `cpu_off_leaves_sampling_session`.
+    static SAMPLED_TARGET_STATUS: AtomicI32 = AtomicI32::new(ZX_OK);
+    /// Set once the sampling session of `cpu_off_leaves_sampling_session` has stopped.
+    static SAMPLING_STOPPED: AtomicBool = AtomicBool::new(false);
+    /// What stopping it returned.
+    static SAMPLING_STOP_STATUS: AtomicI32 = AtomicI32::new(ZX_OK);
+
+    /// Verifies that a sampling session can be stopped while a CPU that was in it is powered off.
+    #[test]
+    fn cpu_off_leaves_sampling_session() {
+        // Stopping a session waits until no CPU has a sampling timer armed. A CPU that is powered
+        // off in place keeps its timers but cannot be told to cancel one, so it has to leave the
+        // session before it powers off, and join again when it is back.
+        if !platform_supports_suspend_off_cpu() {
+            kprintln!("platform_suspend_off_cpu is not supported, skipping test");
+            return true;
+        }
+
+        extern "C" fn target_entry(_arg: *mut c_void) -> i32 {
+            let status = {
+                let _apd = AutoPreemptDisabler::new();
+                let _irqd = InterruptDisableGuard::new();
+                // SAFETY: Runs on a kernel-only worker thread pinned to a secondary CPU, with
+                // preemption and interrupts disabled, outside of any `mp::sync_exec` task. The
+                // test does not unplug or start this CPU.
+                unsafe { platform_suspend_off_cpu() }
+            };
+            SAMPLED_TARGET_STATUS.store(Status::result_into_raw(status), Ordering::Release);
+            SAMPLED_TARGET_DONE.store(true, Ordering::Release);
+            ZX_OK
+        }
+
+        extern "C" fn stop_entry(_arg: *mut c_void) -> i32 {
+            let status = THREAD_SAMPLER.stop();
+            SAMPLING_STOP_STATUS.store(Status::result_into_raw(status), Ordering::Release);
+            SAMPLING_STOPPED.store(true, Ordering::Release);
+            ZX_OK
+        }
+
+        // SAFETY: Normal post-threading test context with no locks or `ChainLockTransaction` held.
+        let _restore_affinity = unsafe { pin_current_to_cpu(BOOT_CPU_ID) };
+        assert_eq!(BOOT_CPU_ID, curr_cpu_num());
+
+        let Some(target) = pick_secondary_cpu() else {
+            kprintln!("no secondary CPU, skipping test");
+            return true;
+        };
+
+        SAMPLED_TARGET_DONE.store(false, Ordering::Release);
+        SAMPLED_TARGET_STATUS.store(ZX_OK, Ordering::Release);
+        SAMPLING_STOPPED.store(false, Ordering::Release);
+        SAMPLING_STOP_STATUS.store(ZX_OK, Ordering::Release);
+
+        // Sample often, so that every CPU always has a sampling timer armed.
+        let config =
+            zx_sampler_config_t { period: DurationMono::from_millis(1).0, buffer_size: page::SIZE };
+        assert_ok!(THREAD_SAMPLER.set_up(&config));
+        let _destroy = zr::defer(|| {
+            let _ = THREAD_SAMPLER.destroy();
+        });
+        assert_ok!(THREAD_SAMPLER.start());
+
+        // From here on, do not return before the target has been resumed and every thread has
+        // been joined.
+        // SAFETY: `target_entry` ignores its argument, `target` is an active CPU, and blocking
+        // is permitted with no locks or `ChainLockTransaction` held.
+        let target_thread = unsafe {
+            start_worker_on_cpu(
+                c"cpu_off_sampling-target",
+                target_entry,
+                target,
+                core::ptr::null_mut(),
+            )
+        };
+        expect_true!(target_thread.is_ok());
+        let powered_off =
+            target_thread.is_ok() && wait_until(|| cpu_state_is(target, PowerCpuState::Off));
+        expect_true!(powered_off);
+
+        // Stop the session on another thread, so that this one can resume the target if stopping
+        // gets stuck.
+        // SAFETY: `stop_entry` ignores its argument, the boot CPU is active, and blocking is
+        // permitted with no locks or `ChainLockTransaction` held.
+        let stop_thread = unsafe {
+            start_worker_on_cpu(
+                c"cpu_off_sampling-stop",
+                stop_entry,
+                BOOT_CPU_ID,
+                core::ptr::null_mut(),
+            )
+        };
+        expect_true!(stop_thread.is_ok());
+        if powered_off && stop_thread.is_ok() {
+            // The session stops while the target is still off.
+            expect_true!(wait_until(|| SAMPLING_STOPPED.load(Ordering::Acquire)));
+            expect_true!(cpu_state_is(target, PowerCpuState::Off));
+        }
+
+        let mut resume_status = None;
+        let target_is_back = target_thread.is_err()
+            || wait_until(|| {
+                if SAMPLED_TARGET_DONE.load(Ordering::Acquire) {
+                    return true;
+                }
+                if resume_status != Some(Ok(())) && cpu_state_is(target, PowerCpuState::Off) {
+                    // SAFETY: Nothing else resumes, unplugs, or starts `target`.
+                    resume_status = Some(unsafe { platform_resume_off_cpu(target) });
+                }
+                false
+            });
+        assert!(target_is_back, "cpu-{target} did not come back after being powered off in place");
+
+        if let Ok(target_thread) = target_thread {
+            // SAFETY: `target_thread` is a live, non-detached worker thread joined only here.
+            let ret = unsafe { target_thread.join(InstantMono::INFINITE) };
+            expect_true!(ret == Ok(ZX_OK));
+            expect_eq!(ZX_OK, SAMPLED_TARGET_STATUS.load(Ordering::Acquire));
+        }
+        if let Ok(stop_thread) = stop_thread {
+            // With the target back, stopping finishes in any case.
+            // SAFETY: `stop_thread` is a live, non-detached worker thread joined only here.
+            let ret = unsafe { stop_thread.join(InstantMono::INFINITE) };
+            expect_true!(ret == Ok(ZX_OK));
+            expect_eq!(ZX_OK, SAMPLING_STOP_STATUS.load(Ordering::Acquire));
+        }
+
+        // The target takes part in a new session again.
+        expect_ok!(THREAD_SAMPLER.start());
+        expect_ok!(THREAD_SAMPLER.stop());
+    }
+
+    /// Set by `cpu_off_refused_while_others_suspend` to let go of the CPU it holds at CPU_OFF.
+    static HOLD_AT_CPU_OFF_RELEASE: AtomicBool = AtomicBool::new(false);
+    /// Set once that CPU is held at CPU_OFF.
+    static HOLD_AT_CPU_OFF_REACHED: AtomicBool = AtomicBool::new(false);
+    /// Tells the threads that `cpu_off_refused_while_others_suspend` suspends to stop.
+    static SUSPENDERS_STOP: AtomicBool = AtomicBool::new(false);
+    /// Which CPUs those threads have been about to suspend, as a CPU mask.
+    static SUSPENDERS_ENTERED: AtomicU32 = AtomicU32::new(0);
+    /// The CPUs that `cpu_off_refused_while_others_suspend` suspends, as a CPU mask. The threads
+    /// it starts wake them, rather than every CPU but their own, which would also reach CPUs the
+    /// test knows nothing about.
+    static SUSPENDERS_MASK: AtomicU32 = AtomicU32::new(0);
+    /// What `platform_suspend_off_cpu` returned in `cpu_off_refused_while_others_suspend`.
+    static REFUSED_STATUS: AtomicI32 = AtomicI32::new(ZX_OK);
+
+    /// Verifies that a CPU may be refused power-off while every other CPU is suspended.
+    #[test]
+    fn cpu_off_refused_while_others_suspend() {
+        // `platform_suspend_cpu` keeps track of which CPUs are suspended, so that the last one
+        // to suspend and the first one to wake know that they are. A CPU that powers off in
+        // place takes part in that. Here, one CPU is held at the point where it would power
+        // off, every other CPU suspends meanwhile, so that the last of them finds that it is
+        // the last one, and then the held CPU is refused. It must come out of that and wake
+        // the others, which must all come out of their suspend.
+        if !platform_supports_suspend_off_cpu() {
+            kprintln!("platform_suspend_off_cpu is not supported, skipping test");
+            return true;
+        }
+
+        /// Runs on the target at the point where it would power off.
+        fn hold_at_cpu_off() {
+            HOLD_AT_CPU_OFF_REACHED.store(true, Ordering::Release);
+            while !HOLD_AT_CPU_OFF_RELEASE.load(Ordering::Acquire) {
+                libarch::r#yield();
+            }
+            // The boot CPU suspends right after it lets go of this CPU. Give it time to.
+            let deadline = current_mono_time() + DurationMono::from_millis(20);
+            while current_mono_time() < deadline {
+                libarch::r#yield();
+            }
+        }
+
+        /// Suspends the CPU it runs on until told to stop.
+        fn suspend_until_stopped() {
+            let _apd = AutoPreemptDisabler::new();
+            loop {
+                // An interrupt that is pending makes `platform_suspend_cpu` return. Each time
+                // around, interrupts are enabled for a moment so that it is taken.
+                let _irqd = InterruptDisableGuard::new();
+                if SUSPENDERS_STOP.load(Ordering::Acquire) {
+                    return;
+                }
+                SUSPENDERS_ENTERED.fetch_or(cpu_num_to_mask(curr_cpu_num()), Ordering::Release);
+                // SAFETY: Runs on a kernel-only thread with preemption and interrupts disabled.
+                let _ = unsafe { platform_suspend_cpu(PlatformAllowDomainPowerDown::No) };
+            }
+        }
+
+        extern "C" fn suspender_entry(_arg: *mut c_void) -> i32 {
+            suspend_until_stopped();
+            ZX_OK
+        }
+
+        extern "C" fn target_entry(_arg: *mut c_void) -> i32 {
+            let status = {
+                let _apd = AutoPreemptDisabler::new();
+                let _irqd = InterruptDisableGuard::new();
+                // SAFETY: Runs on a kernel-only worker thread pinned to a secondary CPU, with
+                // preemption and interrupts disabled, outside of any `mp::sync_exec` task. The
+                // test does not unplug or start this CPU.
+                unsafe { platform_suspend_off_cpu() }
+            };
+            REFUSED_STATUS.store(Status::result_into_raw(status), Ordering::Release);
+            // Wake every CPU that suspended meanwhile, whatever happened above. The boot CPU
+            // suspends too once it lets go of this one, and this CPU is in neither mask.
+            SUSPENDERS_STOP.store(true, Ordering::Release);
+            let wake = SUSPENDERS_MASK.load(Ordering::Acquire) | cpu_num_to_mask(BOOT_CPU_ID);
+            mp::interrupt(MpIpiTarget::Mask, wake);
+            ZX_OK
+        }
+
+        // SAFETY: Normal post-threading test context with no locks or `ChainLockTransaction` held.
+        let _restore_affinity = unsafe { pin_current_to_cpu(BOOT_CPU_ID) };
+        assert_eq!(BOOT_CPU_ID, curr_cpu_num());
+
+        let Some(target) = pick_secondary_cpu() else {
+            kprintln!("no secondary CPU, skipping test");
+            return true;
+        };
+        let online_before = mp::get_online_mask();
+        let active_before = peek_active_mask();
+
+        HOLD_AT_CPU_OFF_RELEASE.store(false, Ordering::Release);
+        HOLD_AT_CPU_OFF_REACHED.store(false, Ordering::Release);
+        SUSPENDERS_STOP.store(false, Ordering::Release);
+        SUSPENDERS_ENTERED.store(0, Ordering::Release);
+        REFUSED_STATUS.store(ZX_OK, Ordering::Release);
+
+        platform_suspend_off_cpu_refuse_for_testing(Some(hold_at_cpu_off));
+        let _stop_refusing = zr::defer(|| platform_suspend_off_cpu_refuse_for_testing(None));
+
+        // From here on, do not return before every thread has been told to stop and joined.
+        // Suspend every CPU other than the boot CPU and the target.
+        let mut others = online_before
+            & active_before
+            & !cpu_num_to_mask(BOOT_CPU_ID)
+            & !cpu_num_to_mask(target);
+        let others_mask = others;
+        SUSPENDERS_MASK.store(others_mask, Ordering::Release);
+        let mut suspenders: [Option<ThreadPtr>; 32] = [const { None }; 32];
+        let mut all_started = true;
+        while others != 0 {
+            let cpu = remove_cpu_from_mask(&mut others);
+            // SAFETY: `suspender_entry` ignores its argument, `cpu` is an active CPU, and
+            // blocking is permitted with no locks or `ChainLockTransaction` held.
+            let t = unsafe {
+                start_worker_on_cpu(
+                    c"cpu_off_refused-suspender",
+                    suspender_entry,
+                    cpu,
+                    core::ptr::null_mut(),
+                )
+            };
+            all_started &= t.is_ok();
+            suspenders[cpu as usize] = t.ok();
+        }
+        expect_true!(all_started);
+        // Every one of them, not just that many entries: a CPU that wakes and goes around again
+        // must not stand in for one that has not entered yet.
+        expect_true!(wait_until(|| {
+            SUSPENDERS_ENTERED.load(Ordering::Acquire) & others_mask == others_mask
+        }));
+        // Give the last of them time to get from there to its suspend.
+        let _ = sleep_relative(DurationMono::from_millis(1));
+
+        // SAFETY: `target_entry` ignores its argument, `target` is an active CPU, and blocking
+        // is permitted with no locks or `ChainLockTransaction` held.
+        let target_thread = unsafe {
+            start_worker_on_cpu(
+                c"cpu_off_refused-target",
+                target_entry,
+                target,
+                core::ptr::null_mut(),
+            )
+        };
+        expect_true!(target_thread.is_ok());
+        let held =
+            target_thread.is_ok() && wait_until(|| HOLD_AT_CPU_OFF_REACHED.load(Ordering::Acquire));
+        expect_true!(held);
+
+        if held {
+            // Every other CPU is suspended and the target is held where it would power off. Let
+            // go of the target, and suspend this CPU too, until the target wakes it.
+            HOLD_AT_CPU_OFF_RELEASE.store(true, Ordering::Release);
+            suspend_until_stopped();
+        } else {
+            HOLD_AT_CPU_OFF_RELEASE.store(true, Ordering::Release);
+            SUSPENDERS_STOP.store(true, Ordering::Release);
+            // This CPU never suspended, and neither did the target, so only the others need it.
+            mp::interrupt(MpIpiTarget::Mask, others_mask);
+        }
+
+        if let Ok(target_thread) = target_thread {
+            // SAFETY: `target_thread` is a live, non-detached worker thread joined only here.
+            let ret = unsafe { target_thread.join(InstantMono::INFINITE) };
+            expect_true!(ret == Ok(ZX_OK));
+        }
+        for t in suspenders.into_iter().flatten() {
+            // SAFETY: `t` is a live, non-detached worker thread joined only here.
+            let ret = unsafe { t.join(InstantMono::INFINITE) };
+            expect_true!(ret == Ok(ZX_OK));
+        }
+
+        if held {
+            expect_eq!(Status::ACCESS_DENIED.into_raw(), REFUSED_STATUS.load(Ordering::Acquire));
+        }
+        expect_eq!(online_before, mp::get_online_mask());
+        expect_eq!(active_before, peek_active_mask());
+        expect_true!(cpu_state_is(target, PowerCpuState::On));
+    }
+
+    /// What a thread of `cpu_off_is_avoided` reports.
+    struct PlacementArgs<'a> {
+        /// The thread reports the CPU it is on, waits for this, then reports the CPU it is on
+        /// again.
+        go: &'a Event,
+        first_ran_on: AtomicU32,
+        then_ran_on: AtomicU32,
+    }
+
+    /// Set once the CPU that `cpu_off_is_avoided` powers off is past its power-off.
+    static AVOIDED_TARGET_DONE: AtomicBool = AtomicBool::new(false);
+    /// What `platform_suspend_off_cpu` returned in `cpu_off_is_avoided`.
+    static AVOIDED_TARGET_STATUS: AtomicI32 = AtomicI32::new(ZX_OK);
+
+    /// Verifies that work stays off a CPU that is powered off in place if it can run elsewhere.
+    #[test]
+    fn cpu_off_is_avoided() {
+        // With a CPU powered off with its state kept, threads that can run elsewhere are placed
+        // elsewhere, both when they wake and when an affinity change moves them, and a thread
+        // that can only run there waits for it.
+        if !platform_supports_suspend_off_cpu() {
+            kprintln!("platform_suspend_off_cpu is not supported, skipping test");
+            return true;
+        }
+
+        extern "C" fn placement_entry(arg: *mut c_void) -> i32 {
+            // SAFETY: `arg` points to a `PlacementArgs` on the test's stack, which outlives this
+            // thread (the test joins it before the args drop).
+            let args = unsafe { &*arg.cast::<PlacementArgs<'_>>() };
+            args.first_ran_on.store(curr_cpu_num(), Ordering::Release);
+            let status = args.go.wait_infinite();
+            args.then_ran_on.store(curr_cpu_num(), Ordering::Release);
+            Status::result_into_raw(status)
+        }
+
+        extern "C" fn spin_entry(arg: *mut c_void) -> i32 {
+            // SAFETY: `arg` points to an `AtomicBool` on the test's stack, which outlives this
+            // thread (the test joins it before the flag drops).
+            let stop = unsafe { &*arg.cast::<AtomicBool>() };
+            while !stop.load(Ordering::Acquire) {
+                libarch::r#yield();
+            }
+            ZX_OK
+        }
+
+        extern "C" fn target_entry(_arg: *mut c_void) -> i32 {
+            let status = {
+                let _apd = AutoPreemptDisabler::new();
+                let _irqd = InterruptDisableGuard::new();
+                // SAFETY: Runs on a kernel-only worker thread pinned to a secondary CPU, with
+                // preemption and interrupts disabled, outside of any `mp::sync_exec` task. The
+                // test does not unplug or start this CPU.
+                unsafe { platform_suspend_off_cpu() }
+            };
+            AVOIDED_TARGET_STATUS.store(Status::result_into_raw(status), Ordering::Release);
+            AVOIDED_TARGET_DONE.store(true, Ordering::Release);
+            ZX_OK
+        }
+
+        // SAFETY: Normal post-threading test context with no locks or `ChainLockTransaction` held.
+        let _restore_affinity = unsafe { pin_current_to_cpu(BOOT_CPU_ID) };
+        assert_eq!(BOOT_CPU_ID, curr_cpu_num());
+
+        let online_before = mp::get_online_mask();
+        let active_before = peek_active_mask();
+
+        // `target` is powered off. `other` is a second secondary CPU that stays on, if any.
+        let Some(target) = pick_secondary_cpu() else {
+            kprintln!("no secondary CPU, skipping test");
+            return true;
+        };
+        let others = online_before
+            & active_before
+            & !cpu_num_to_mask(BOOT_CPU_ID)
+            & !cpu_num_to_mask(target);
+        let other = if others == 0 { None } else { Some(highest_cpu_set(others)) };
+        kprintln!("powering off cpu-{target}");
+
+        AVOIDED_TARGET_DONE.store(false, Ordering::Release);
+        AVOIDED_TARGET_STATUS.store(ZX_OK, Ordering::Release);
+
+        stack_pin_init!(let free_go = Event::init_unsignaled());
+        stack_pin_init!(let pinned_go = Event::init_unsignaled());
+        // The moved thread is started later and does not wait.
+        stack_pin_init!(let moved_go = Event::init_signaled());
+        fn new_args(go: &Event) -> PlacementArgs<'_> {
+            PlacementArgs {
+                go,
+                first_ran_on: AtomicU32::new(INVALID_CPU),
+                then_ran_on: AtomicU32::new(INVALID_CPU),
+            }
+        }
+        let free_args = new_args(free_go.as_ref().get_ref());
+        let pinned_args = new_args(pinned_go.as_ref().get_ref());
+        let moved_args = new_args(moved_go.as_ref().get_ref());
+        let as_arg =
+            |args: &PlacementArgs<'_>| core::ptr::from_ref(args).cast::<c_void>().cast_mut();
+        // Returns the CPU in `slot` once a thread has reported one, or `INVALID_CPU` if none does
+        // in time.
+        let reported = |slot: &AtomicU32| {
+            let _ = wait_until(|| slot.load(Ordering::Acquire) != INVALID_CPU);
+            slot.load(Ordering::Acquire)
+        };
+
+        // A thread that is not started until later, when an affinity change moves it while it is
+        // ready.
+        // SAFETY: `moved_args` outlives the thread, which is joined below (or forgotten unstarted
+        // if starting the others fails), and blocking is permitted with no locks or
+        // `ChainLockTransaction` held.
+        let moved_thread = unwrap_ok!(unsafe {
+            thread::create_with_priority(
+                c"cpu_off_is_avoided-moved".as_ptr(),
+                placement_entry,
+                as_arg(&moved_args),
+                DEFAULT_PRIORITY,
+            )
+        });
+        // Two threads that last ran on the target and are blocked. The free one may then run
+        // anywhere. The pinned one may only run on the target.
+        // SAFETY: The args outlive the threads, which are joined below, `target` is an active
+        // CPU, and blocking is permitted with no locks or `ChainLockTransaction` held.
+        let pair = unsafe {
+            start_worker_pair(
+                c"cpu_off_is_avoided-free",
+                placement_entry,
+                target,
+                c"cpu_off_is_avoided-pinned",
+                placement_entry,
+                target,
+                (as_arg(&free_args), as_arg(&pinned_args)),
+            )
+        };
+        if pair.is_err() {
+            // SAFETY: `moved_thread` is an unresumed `Initial` thread not used afterwards.
+            unsafe { moved_thread.forget() };
+        }
+        let (free_thread, pinned_thread) = unwrap_ok!(pair);
+
+        // From here on, do not return before every thread has been joined: they use the args on
+        // this stack. That is why the checks below use `expect_*` rather than `assert_*`.
+        expect_eq!(target, reported(&free_args.first_ran_on));
+        expect_eq!(target, reported(&pinned_args.first_ran_on));
+        // Wait for both threads to block, then let the free one run anywhere.
+        let both_blocked = wait_until(|| {
+            // SAFETY: Both threads stay live until they are joined below, and no locks or
+            // `ChainLockTransaction` are held.
+            unsafe { is_blocked(free_thread) && is_blocked(pinned_thread) }
+        });
+        expect_true!(both_blocked);
+        // SAFETY: `free_thread` is a live thread, and no locks or `ChainLockTransaction` are held.
+        unsafe { free_thread.set_cpu_affinity(online_before) };
+
+        // SAFETY: `target_entry` ignores its argument, `target` is an active CPU, and blocking
+        // is permitted with no locks or `ChainLockTransaction` held.
+        let off_thread = unsafe {
+            start_worker_on_cpu(
+                c"cpu_off_is_avoided-off",
+                target_entry,
+                target,
+                core::ptr::null_mut(),
+            )
+        };
+        expect_true!(off_thread.is_ok());
+        let powered_off =
+            off_thread.is_ok() && wait_until(|| cpu_state_is(target, PowerCpuState::Off));
+        expect_true!(powered_off);
+
+        if powered_off {
+            // While it is off, the CPU is published as deep-suspended.
+            expect_ne!(0, peek_deep_suspend_mask() & cpu_num_to_mask(target));
+
+            // Keep every other CPU busy with two spinning threads. The target, which only has the
+            // thread that powered it off, is then the least loaded CPU and so the natural place
+            // for a thread to go.
+            let stop_spinning = AtomicBool::new(false);
+            let stop_arg = core::ptr::from_ref(&stop_spinning).cast::<c_void>().cast_mut();
+            const SPINNERS_PER_CPU: usize = 2;
+            let mut spinners: [Option<ThreadPtr>; mp::SMP_MAX_CPUS * SPINNERS_PER_CPU] =
+                [const { None }; mp::SMP_MAX_CPUS * SPINNERS_PER_CPU];
+            let mut spinner_count = 0;
+            let mut busy = online_before & active_before & !cpu_num_to_mask(target);
+            while busy != 0 {
+                let cpu = remove_cpu_from_mask(&mut busy);
+                for _ in 0..SPINNERS_PER_CPU {
+                    // SAFETY: `spin_entry` only reads the flag, which outlives the spinners
+                    // (joined below), `cpu` is an active CPU, and blocking is permitted with no
+                    // locks or `ChainLockTransaction` held.
+                    let spinner = unsafe {
+                        start_worker_on_cpu(c"cpu_off_is_avoided-spin", spin_entry, cpu, stop_arg)
+                    };
+                    expect_true!(spinner.is_ok());
+                    if let Ok(spinner) = spinner {
+                        spinners[spinner_count] = Some(spinner);
+                        spinner_count += 1;
+                    }
+                }
+            }
+            // Let the spinners' load show up.
+            let _ = sleep_relative(DurationMono::from_millis(20));
+
+            // A waking thread that last ran on the target, and may run elsewhere, runs elsewhere
+            // now.
+            free_args.go.signal();
+            let free_ran_on = reported(&free_args.then_ran_on);
+            expect_ne!(INVALID_CPU, free_ran_on);
+            expect_ne!(target, free_ran_on);
+
+            // A waking thread that may only run on the target waits for it.
+            pinned_args.go.signal();
+
+            // A ready thread that an affinity change moves off its CPU goes to a CPU that is on,
+            // even though the target has nothing else to run. Keep the thread ready by not letting
+            // it preempt this one.
+            if let Some(other) = other {
+                {
+                    let _apd = AutoPreemptDisabler::new();
+                    // SAFETY: `moved_thread` was created above and has not been resumed, joined or
+                    // detached, and no locks or `ChainLockTransaction` are held.
+                    unsafe {
+                        moved_thread.set_cpu_affinity(cpu_num_to_mask(BOOT_CPU_ID));
+                        moved_thread.resume();
+                        moved_thread
+                            .set_cpu_affinity(cpu_num_to_mask(target) | cpu_num_to_mask(other));
+                    }
+                }
+                expect_eq!(other, reported(&moved_args.first_ran_on));
+            } else {
+                // SAFETY: As above.
+                unsafe { moved_thread.resume() };
+            }
+
+            // The pinned thread has had plenty of time by now, and has not run.
+            let _ = sleep_relative(DurationMono::from_millis(20));
+            expect_eq!(INVALID_CPU, pinned_args.then_ran_on.load(Ordering::Acquire));
+            expect_true!(cpu_state_is(target, PowerCpuState::Off));
+
+            stop_spinning.store(true, Ordering::Release);
+            for spinner in spinners.into_iter().flatten() {
+                // SAFETY: Each spinner is a live, non-detached worker thread joined only here.
+                let ret = unsafe { spinner.join(InstantMono::INFINITE) };
+                expect_true!(ret == Ok(ZX_OK));
+            }
+        } else {
+            // SAFETY: `moved_thread` was created above and has not been resumed, joined or
+            // detached, and no locks or `ChainLockTransaction` are held.
+            unsafe { moved_thread.resume() };
+        }
+
+        // Resume the target and wait for the thread that powered it off to come back. If the
+        // target was not seen off in time above, it may still power off later, so keep looking
+        // for as long as that thread is not back.
+        let mut resume_status = None;
+        let target_is_back = off_thread.is_err()
+            || wait_until(|| {
+                if AVOIDED_TARGET_DONE.load(Ordering::Acquire) {
+                    return true;
+                }
+                if resume_status != Some(Ok(())) && cpu_state_is(target, PowerCpuState::Off) {
+                    // SAFETY: Nothing else resumes, unplugs, or starts `target`.
+                    resume_status = Some(unsafe { platform_resume_off_cpu(target) });
+                }
+                false
+            });
+        // A CPU that stays powered off cannot be worked around: its threads never run again, and
+        // joining them would hang. Fail clearly rather than hang.
+        assert!(target_is_back, "cpu-{target} did not come back after being powered off in place");
+        if powered_off {
+            expect_true!(resume_status == Some(Ok(())));
+        }
+        // Once back, the CPU is no longer published as deep-suspended.
+        expect_eq!(0, peek_deep_suspend_mask() & cpu_num_to_mask(target));
+
+        if let Ok(off_thread) = off_thread {
+            // SAFETY: `off_thread` is a live, non-detached worker thread joined only here.
+            let ret = unsafe { off_thread.join(InstantMono::INFINITE) };
+            expect_true!(ret == Ok(ZX_OK));
+            expect_eq!(ZX_OK, AVOIDED_TARGET_STATUS.load(Ordering::Acquire));
+        }
+
+        // Let every thread finish, whatever happened above. Signaling twice is harmless.
+        free_args.go.signal();
+        pinned_args.go.signal();
+        // SAFETY: Each thread was created and resumed above, and is joined only here.
+        unsafe {
+            expect_true!(free_thread.join(InstantMono::INFINITE) == Ok(ZX_OK));
+            expect_true!(pinned_thread.join(InstantMono::INFINITE) == Ok(ZX_OK));
+            expect_true!(moved_thread.join(InstantMono::INFINITE) == Ok(ZX_OK));
+        }
+
+        if powered_off {
+            // Once the target was back, the pinned thread ran on it.
+            expect_eq!(target, pinned_args.then_ran_on.load(Ordering::Acquire));
+        }
+
+        expect_true!(wait_until(|| cpu_state_is(target, PowerCpuState::On)));
+        expect_eq!(online_before, mp::get_online_mask());
+        expect_eq!(active_before, peek_active_mask());
     }
 }

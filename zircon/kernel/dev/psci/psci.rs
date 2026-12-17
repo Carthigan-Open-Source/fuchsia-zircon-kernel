@@ -20,6 +20,8 @@ use crate::arch_rs::ints_disabled;
 use crate::counters;
 use crate::pdev_power::{PdevPowerOps, PowerCpuState, PowerRebootFlags, pdev_register_power};
 use core::cell::UnsafeCell;
+#[cfg(ktest)]
+use core::sync::atomic::AtomicPtr;
 use core::sync::atomic::{AtomicU32, Ordering};
 use debug::{dprintf, ltrace_entry, ltracef};
 #[cfg(ktest)]
@@ -34,7 +36,9 @@ pub const PSCI64_PSCI_VERSION: u32 = 0x8400_0000;
 // LINT.IfChange(psci_cpu_suspend)
 const PSCI64_CPU_SUSPEND: u32 = 0xC400_0001;
 // LINT.ThenChange(//zircon/kernel/dev/psci/psci-suspend.S:psci_cpu_suspend)
+// LINT.IfChange(psci_cpu_off)
 pub const PSCI64_CPU_OFF: u32 = 0x8400_0002;
+// LINT.ThenChange(//zircon/kernel/dev/psci/psci-suspend.S:psci_cpu_off)
 pub const PSCI64_CPU_ON: u32 = 0xC400_0003;
 const PSCI64_AFFINITY_INFO: u32 = 0xC400_0004;
 const PSCI64_MIGRATE: u32 = 0xC400_0005;
@@ -141,6 +145,21 @@ counters::define_kcounter!(
 counters::define_kcounter!(
     COUNTER_PSCI_SYSTEM_SUSPEND_ALREADY_ON,
     "psci.system_suspend.already_on",
+    Sum
+);
+
+// The number of resumable PSCI CPU_OFF calls (see `psci_cpu_off_resumable`) where the CPU powered
+// off and was later powered back on and resumed.
+counters::define_kcounter!(
+    COUNTER_PSCI_CPU_OFF_RESUMABLE_RESUMED,
+    "psci.cpu_off_resumable.resumed",
+    Sum
+);
+
+// The number of resumable PSCI CPU_OFF calls (see `psci_cpu_off_resumable`) that failed.
+counters::define_kcounter!(
+    COUNTER_PSCI_CPU_OFF_RESUMABLE_FAILED,
+    "psci.cpu_off_resumable.failed",
     Sum
 );
 
@@ -544,7 +563,8 @@ pub fn psci_get_cpu_suspend_states(states: &mut [PsciCpuSuspendState]) -> usize 
 
 /// Holds register state to be saved/restored across a suspend/resume cycle.
 ///
-/// Must be kept in sync with `psci_do_suspend`, `psci_do_system_suspend`, and `psci_do_resume`.
+/// Must be kept in sync with `psci_do_suspend`, `psci_do_system_suspend`, `psci_do_cpu_off`, and
+/// `psci_do_resume`.
 ///
 /// Layout (see save_resume_context in psci-suspend.S):
 ///   regs[0..13]:  daif, sctlr_el1, tcr_el1, vbar_el1, mdscr_el1, cpacr_el1,
@@ -557,7 +577,7 @@ pub fn psci_get_cpu_suspend_states(states: &mut [PsciCpuSuspendState]) -> usize 
 ///   regs[29]:     unused (padding)
 #[repr(C)]
 #[derive(Debug, Default)]
-struct PsciCpuResumeContext {
+pub struct PsciCpuResumeContext {
     regs: [u64; 2 * 15],
 }
 
@@ -638,6 +658,33 @@ unsafe extern "C" {
         entry: u64,
         context: *mut PsciCpuResumeContext,
     ) -> i64;
+
+    /// Saves register state in `context`, then issues PSCI CPU_OFF using `psci_call`.
+    ///
+    /// If the return value is greater than zero, the CPU powered off, was later powered on with
+    /// PSCI CPU_ON at `arm64_secondary_resume_start` with `context`, and got here through
+    /// `psci_do_resume`.
+    ///
+    /// Otherwise the CPU_OFF call returned, which means it failed. The return value is then never
+    /// greater than zero: it is the PSCI error if the call returned one (a negative value), and
+    /// zero if the call returned anything else. CPU_OFF is an SMC32 function, so its result is
+    /// only defined in W0, and only W0 is looked at.
+    ///
+    /// Implemented in assembly.
+    ///
+    /// # Safety
+    ///
+    /// The caller must meet the requirements of [`psci_cpu_off_resumable`], and:
+    ///
+    /// - `psci_call` must be a valid PSCI conduit (`psci_smc_call` or `psci_hvc_call`, as selected
+    ///   by `psci_init`), or a function that returns without powering the CPU off.
+    /// - `context` must be non-null, aligned for `PsciCpuResumeContext`, and valid for reads and
+    ///   writes of a `PsciCpuResumeContext`, with nothing else accessing it, until `psci_do_resume`
+    ///   has restored the CPU state from it on the resume path (that is, until this function
+    ///   returns, by either path).
+    /// - Any PSCI CPU_ON that powers this CPU back on before this function returns must pass the
+    ///   physical address of `arm64_secondary_resume_start` and `context`.
+    fn psci_do_cpu_off(psci_call: PsciCallProc, context: *mut PsciCpuResumeContext) -> i64;
 }
 
 /// Powers off the system. Only returns if the call fails.
@@ -946,6 +993,132 @@ pub unsafe fn psci_system_suspend() -> Result<(), Status> {
             &context,
             result
         ),
+    }
+}
+
+/// If not null, the `fn() -> u64` that [`psci_cpu_off_resumable`] calls instead of the firmware.
+///
+/// Safety invariant: only ever holds null or a pointer cast from a `fn() -> u64`.
+#[cfg(ktest)]
+static FAKE_CPU_OFF_FOR_TEST: AtomicPtr<()> = AtomicPtr::new(core::ptr::null_mut());
+
+/// PSCI_DENIED as a PSCI call returns it: in W0, with the upper half of X0 clear.
+#[cfg(ktest)]
+pub const PSCI_DENIED_IN_W0: u64 = PSCI_DENIED as u32 as u64;
+
+/// Makes later [`psci_cpu_off_resumable`] calls call `fake` where they would issue PSCI CPU_OFF,
+/// and take what it returns as the value the firmware returned in X0, or stops doing so if `fake`
+/// is `None`. The firmware is not called, so the CPU stays on. `fake` runs on the CPU that would
+/// have powered off, with interrupts disabled.
+///
+/// No firmware we test on fails CPU_OFF, so this is how tests reach the code that handles a
+/// CPU_OFF that returns.
+#[cfg(ktest)]
+pub fn psci_fake_cpu_off_for_test(fake: Option<fn() -> u64>) {
+    let fake = fake.map_or(core::ptr::null_mut(), |fake| fake as *mut ());
+    FAKE_CPU_OFF_FOR_TEST.store(fake, Ordering::SeqCst);
+}
+
+/// Stands in for the PSCI conduit while a fake CPU_OFF is set.
+#[cfg(ktest)]
+unsafe extern "C" fn fake_cpu_off_call_for_test(
+    function: u32,
+    _arg0: u64,
+    _arg1: u64,
+    _arg2: u64,
+) -> u64 {
+    debug_assert!(function == PSCI64_CPU_OFF);
+    let fake = FAKE_CPU_OFF_FOR_TEST.load(Ordering::SeqCst);
+    if fake.is_null() {
+        // The fake was removed after `psci_cpu_off_resumable` chose this conduit.
+        return PSCI_DENIED_IN_W0;
+    }
+    // SAFETY: By `FAKE_CPU_OFF_FOR_TEST`'s safety invariant, a non-null value was cast from a
+    // `fn() -> u64`.
+    let fake = unsafe { core::mem::transmute::<*mut (), fn() -> u64>(fake) };
+    fake()
+}
+
+/// Saves the calling CPU's register state in `context`, then powers the calling CPU off with
+/// PSCI CPU_OFF, keeping its state.
+///
+/// Unlike [`psci_cpu_off`], the calling CPU's state is kept. When another CPU later powers this
+/// CPU back on with PSCI CPU_ON, using `arm64_secondary_resume_start` as the entry point and
+/// `context` as the context argument, this CPU restores its register state from `context` and
+/// returns from this call, much like returning from [`psci_cpu_suspend`] after a powerdown.
+///
+/// Returns `Ok(())` once the calling CPU has been powered back on and resumed. Returns an error,
+/// without powering off, if CPU_OFF failed (e.g. `Status::ACCESS_DENIED` if the calling CPU hosts
+/// a Trusted OS that cannot be migrated). A CPU_OFF call that returns has failed, so if it returns
+/// anything other than a PSCI error, this returns `Status::INTERNAL`.
+///
+/// # Safety
+///
+/// [`psci_init`] must have run. Prior to calling, interrupts and preemption must be disabled, and
+/// the caller must be pinned to the calling CPU.
+///
+/// `context` must be non-null, aligned for `PsciCpuResumeContext`, and valid for reads and writes
+/// of a `PsciCpuResumeContext`, with nothing else accessing it, until this returns. Any PSCI
+/// CPU_ON that powers the calling CPU back on before this returns must pass
+/// `arm64_secondary_resume_start_paddr()` as the entry point and `context` as the context.
+///
+/// The caller is responsible for saving and restoring any other CPU-local state that is lost when
+/// the CPU powers off (e.g. timer and interrupt controller state), and for ensuring that no
+/// interrupt can wake the calling CPU while it is powered off.
+///
+/// The calling thread must be a kernel-only thread. Because this routine saves only the minimum
+/// required register state, it is an error to call this function on a thread that has a "user
+/// half" (`ThreadDispatcher`). On `arm64`, the resume resets `TTBR0_EL1` to the root lower page
+/// table rather than restoring any attached user `VmAspace`, and context switches skip reloading
+/// `TTBR0_EL1` when switching to the same `VmAspace` or between a unified `VmAspace` and its
+/// paired restricted `VmAspace` (`old_ttbr == ttbr`), so neither the caller nor any thread on the
+/// calling CPU using that `VmAspace` (or its paired unified/restricted `VmAspace`) may perform any
+/// `TTBR0_EL1`-translated (lower-half) access until `TTBR0_EL1` is reloaded by switching to a
+/// `VmAspace` with a different root page table (or none).
+pub unsafe fn psci_cpu_off_resumable(context: *mut PsciCpuResumeContext) -> Result<(), Status> {
+    ltrace_entry!();
+
+    debug_assert!(ints_disabled());
+    debug_assert!(!context.is_null());
+    debug_assert!(context.is_aligned());
+
+    let psci_call = state().do_psci_call;
+    #[cfg(ktest)]
+    let psci_call: PsciCallProc = if FAKE_CPU_OFF_FOR_TEST.load(Ordering::SeqCst).is_null() {
+        psci_call
+    } else {
+        fake_cpu_off_call_for_test
+    };
+
+    ltracef!(
+        "cpu {}, psci_call_routine 0x{:x}, context {:p}\n",
+        arch_curr_cpu_num(),
+        (psci_call as *const ()).addr(),
+        context
+    );
+    // SAFETY: The caller meets `psci_cpu_off_resumable`'s requirements, which include those on
+    // `context` and on any CPU_ON for this CPU. `psci_call` is the conduit `psci_init` selected
+    // (the caller guarantees that it ran), or in tests a function that just returns.
+    let result = unsafe { psci_do_cpu_off(psci_call, context) };
+
+    if result > 0 {
+        // The CPU powered off and was later powered on and restored from `context`. The context
+        // does not hold the PMU setup, which powering off lost, so set it up again.
+        arm64_pmu_init();
+        COUNTER_PSCI_CPU_OFF_RESUMABLE_RESUMED.add(1);
+        return Ok(());
+    }
+
+    // The CPU_OFF call returned, so it failed, whatever it returned. Never report success:
+    // `psci_do_cpu_off` returns zero for anything that is not a PSCI error, including
+    // PSCI_SUCCESS.
+    COUNTER_PSCI_CPU_OFF_RESUMABLE_FAILED.add(1);
+    if result == 0 {
+        return Err(Status::INTERNAL);
+    }
+    match psci_status_to_zx_status(result as u64) {
+        Err(status) => Err(status),
+        Ok(()) => Err(Status::INTERNAL),
     }
 }
 
@@ -1317,13 +1490,67 @@ mod console {
 mod tests {
     use super::{
         ActiveSuspendMode, ArmPsciCpuSuspendStateFlags, DcfgArmPsciCpuSuspendState,
-        MAX_CPU_SUSPEND_STATES, PSCI_DENIED, PSCI_NOT_SUPPORTED, PSCI_SUCCESS,
-        PSCI64_PSCI_SET_SUSPEND_MODE, PowerStateFormat, PsciCpuSuspendState, PsciSuspendMode,
-        RetainedCpuSuspendStates, Status, cpu_mask_for_count, parse_cpu_suspend_power_states,
+        MAX_CPU_SUSPEND_STATES, PSCI_DENIED, PSCI_INTERNAL_FAILURE, PSCI_NOT_SUPPORTED,
+        PSCI_SUCCESS, PSCI64_PSCI_SET_SUSPEND_MODE, PowerStateFormat, PsciCpuResumeContext,
+        PsciCpuSuspendState, PsciSuspendMode, RetainedCpuSuspendStates, Status, cpu_mask_for_count,
+        parse_cpu_suspend_power_states, psci_cpu_off_resumable, psci_fake_cpu_off_for_test,
         psci_get_cpu_suspend_states, psci_get_suspend_mode, psci_is_cpu_suspend_supported,
         psci_is_set_suspend_mode_supported, system_cpu_mask,
     };
+    use crate::arch_rs::InterruptDisableGuard;
+    use crate::kernel::auto_preempt_disabler::AutoPreemptDisabler;
+    use core::sync::atomic::{AtomicU64, Ordering};
+    use kprint::kprintln;
     use unittest::{assert_eq, assert_err, assert_false, assert_ok, assert_true, unwrap_some};
+
+    /// Verifies that a CPU_OFF call that returns is reported as an error, whatever it returns.
+    #[test]
+    fn test_cpu_off_resumable_that_returns_is_an_error() {
+        // CPU_OFF returns its result in W0. The upper half of X0 is undefined.
+        const fn in_w0(psci_result: i64, upper: u32) -> u64 {
+            ((upper as u64) << 32) | (psci_result as u32 as u64)
+        }
+        let cases = [
+            (in_w0(PSCI_DENIED, 0), Status::ACCESS_DENIED),
+            (in_w0(PSCI_DENIED, 0x1234_5678), Status::ACCESS_DENIED),
+            (in_w0(PSCI_DENIED, 0xffff_ffff), Status::ACCESS_DENIED),
+            (in_w0(PSCI_NOT_SUPPORTED, 0), Status::NOT_SUPPORTED),
+            (in_w0(PSCI_INTERNAL_FAILURE, 0), Status::INTERNAL),
+            // Not a PSCI error that this driver knows.
+            (in_w0(-1000, 0), Status::BAD_STATE),
+            // Not PSCI errors at all. In particular, neither PSCI_SUCCESS nor a positive value
+            // may be taken for a CPU that powered off and was resumed.
+            (in_w0(PSCI_SUCCESS, 0), Status::INTERNAL),
+            (in_w0(PSCI_SUCCESS, 0xffff_ffff), Status::INTERNAL),
+            (in_w0(1, 0), Status::INTERNAL),
+            (in_w0(0x7fff_ffff, 0), Status::INTERNAL),
+        ];
+
+        static RAW_RESULT: AtomicU64 = AtomicU64::new(0);
+        fn fake_cpu_off() -> u64 {
+            RAW_RESULT.load(Ordering::SeqCst)
+        }
+
+        psci_fake_cpu_off_for_test(Some(fake_cpu_off));
+        let _stop_faking = zr::defer(|| psci_fake_cpu_off_for_test(None));
+        for (raw, expected) in cases {
+            RAW_RESULT.store(raw, Ordering::SeqCst);
+            let mut context = PsciCpuResumeContext::default();
+            let status = {
+                let _apd = AutoPreemptDisabler::new();
+                let _irqd = InterruptDisableGuard::new();
+                // SAFETY: `psci_init` ran at boot, interrupts and preemption are disabled, and
+                // `context` is a local that nothing else accesses. With a fake CPU_OFF set, the
+                // call does not reach the firmware, so this CPU stays on, loses no state,
+                // and is never powered on again from `context`.
+                unsafe { psci_cpu_off_resumable(&raw mut context) }
+            };
+            if status != Err(expected) {
+                kprintln!("CPU_OFF returned {:#x}", raw);
+            }
+            assert_err!(status, expected);
+        }
+    }
 
     const CANARY_STATE: PsciCpuSuspendState = PsciCpuSuspendState {
         power_state: 0xcafe_babe,

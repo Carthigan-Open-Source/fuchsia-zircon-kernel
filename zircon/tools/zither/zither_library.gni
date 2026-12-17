@@ -13,21 +13,6 @@ import("//build/toolchain/zircon/user_basic_redirect.gni")
 
 # LINT.IfChange
 
-# TODO(https://fxbug.dev/42172629, https://fxbug.dev/42175173): "cpp"
-supported_zither_backends = [
-  "asm",  # Assembly data layout bindings.
-  "c",  # C data layout bindings.
-  "go",  # Go data layout bindings.
-  "rust",  # Rust data layout bindings.
-  "legacy_syscall_cdecl",  # Legacy C syscall declarations.
-  "zircon_ifs",  # Syscall text ABI bindings.
-  "kernel",  # Internal kernel bindings.
-  "rust_syscall",  # Thin Rust FFI syscall wrappers.
-  "syscall_docs",  # Syscall documentation markdown.
-  "zxgen_curry",  # Direct-vDSO Rust bindings, Lean 4 ABI schema, and ABI
-                  # summary for //sdk/vx.
-]
-
 _clang_format = {
   script = "$clang_prefix/clang-format"
   inputs = [ "//.clang-format" ]
@@ -118,7 +103,9 @@ _rustfmt = {
 #      zither_golden_files(), which compares the Rust goldens verbatim.
 #    - Type: scope
 #
+# TODO(https://fxbug.dev/42172629, https://fxbug.dev/42175173): "cpp"
 supported_zither_backend_info = {
+  # C data layout bindings.
   c = {
     output_namespace = {
       library_name_separator = "."
@@ -130,6 +117,7 @@ supported_zither_backend_info = {
     _library_template = "_zither_c_family_library"
   }
 
+  # Assembly data layout bindings.
   asm = {
     output_namespace = {
       library_name_separator = "."
@@ -141,6 +129,7 @@ supported_zither_backend_info = {
     _library_template = "_zither_c_family_library"
   }
 
+  # Go data layout bindings.
   go = {
     output_namespace = {
       library_name_separator = "/"
@@ -151,6 +140,7 @@ supported_zither_backend_info = {
     _library_template = "_zither_go_library"
   }
 
+  # Rust data layout bindings.
   rust = {
     output_namespace = {
       library_name_separator = "-"
@@ -160,12 +150,14 @@ supported_zither_backend_info = {
     _library_template = "_zither_rust_library"
   }
 
+  # Syscall text ABI bindings.
   zircon_ifs = {
     output_namespace = {
     }
     _library_template = "_zither_zircon_ifs_file"
   }
 
+  # Internal kernel bindings.
   kernel = {
     formatter = _clang_format
     rust_formatter = _rustfmt
@@ -179,6 +171,7 @@ supported_zither_backend_info = {
     _library_template = "_zither_kernel_sources"
   }
 
+  # Legacy C syscall declarations.
   legacy_syscall_cdecl = {
     formatter = _clang_format
     output_namespace = {
@@ -191,6 +184,7 @@ supported_zither_backend_info = {
     _library_template = "_zither_legacy_syscall_cdecl_sources"
   }
 
+  # Thin Rust FFI syscall wrappers.
   rust_syscall = {
     output_namespace = {
       library_name_separator = "-"
@@ -199,12 +193,14 @@ supported_zither_backend_info = {
     _library_template = "_zither_rust_library"
   }
 
+  # Syscall documentation markdown.
   syscall_docs = {
     output_namespace = {
     }
     _library_template = "_zither_syscall_docs"
   }
 
+  # Direct-vDSO Rust bindings, Lean 4 ABI schema, and ABI summary for //sdk/vx.
   zxgen_curry = {
     output_namespace = {
     }
@@ -218,6 +214,8 @@ supported_zither_backend_info = {
     _library_template = "_zither_zxgen_curry_files"
   }
 }
+
+supported_zither_backends = scope_keys(supported_zither_backend_info)
 
 # Internal Zither invocation helper template used by `zither_library()`.
 #
@@ -904,6 +902,7 @@ template("zither_library") {
   assert(defined(invoker.fidl_ir_target),
          "zither_library(\"target_name\") must define `fidl_ir_target`")
 
+  _invoker_keys = scope_keys(invoker)
   foreach(backend, supported_zither_backends) {
     backend_info = {
     }  # Clear from previous iteration.
@@ -927,14 +926,7 @@ template("zither_library") {
 
       output_dir = "${fidl_gen_dir}/${backend}"
 
-      # TODO(crbug.com/gn/328): For some reason, replacing the predicate with
-      # `defined(invoker[backend])` yields an "Assignment had no effect..."
-      # error.
-      if ({
-            forward_variables_from(invoker, [ backend ])
-          } !=
-          {
-          }) {
+      if (_invoker_keys + [ backend ] - [ backend ] != _invoker_keys) {
         forward_variables_from(invoker[backend], "*")
       }
 

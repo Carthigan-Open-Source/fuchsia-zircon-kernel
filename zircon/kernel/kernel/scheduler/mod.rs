@@ -303,14 +303,15 @@ pub use bandwidth_reservation::BandwidthReservationCache;
 pub use diagnostics::{TryDumpResult, get_projected_cpu_stats};
 pub use fair_starvation::{FairStarvationReport, fair_starvation_init};
 pub use pi::{
-    PiNode, PiNodeRef, join_node_to_pi_graph, split_node_from_pi_graph,
+    PiNode, PiNodeRef, PiTarget, join_node_to_pi_graph, split_node_from_pi_graph,
     thread_base_profile_changed, upstream_thread_base_profile_changed,
 };
 pub use power::{DownHoldPreemptTimerAction, PowerLevelControlState, update_power_level};
+pub(crate) use profile::ProfileUpdate;
 pub use profile::{
-    AffinityType, BaseProfile, EffectiveProfile, InheritedProfileValues, QueueDisposition,
-    SchedDeadlineParams, SchedDiscipline, SchedulerQueueState, SchedulerState,
-    WaitQueueInheritedSchedulerState,
+    AffinityType, BaseProfile, EffectiveProfile, InheritedProfileValues, K_MIN_FAIR_WEIGHT,
+    QueueDisposition, SchedDeadlineParams, SchedDiscipline, SchedulerQueueState, SchedulerState,
+    ThreadProfile, WaitQueueInheritedSchedulerState,
 };
 use reschedule::RescheduleTimeslice;
 pub(crate) use reschedule::trampoline_lock_handoff;
@@ -487,16 +488,22 @@ enum CpuIdleState {
     /// represents baseline architectural `WFI`/`HLT`; higher indices represent
     /// deeper platform idle states.
     Idle(u8),
+    /// The CPU is powered off with its state kept (see `platform_suspend_off_cpu`), or is about
+    /// to be. Unlike an idle CPU it cannot be woken by an IPI, so a thread placed on it does not
+    /// run until another CPU powers it back on. It is still active in the scheduler.
+    DeepSuspend,
 }
 
 impl CpuIdleState {
     const ACTIVE_RAW: u16 = 0;
+    const DEEP_SUSPEND_RAW: u16 = u16::MAX;
 
     #[inline]
     const fn to_raw(self) -> u16 {
         match self {
             Self::Active => Self::ACTIVE_RAW,
             Self::Idle(index) => (index as u16) + 1,
+            Self::DeepSuspend => Self::DEEP_SUSPEND_RAW,
         }
     }
 
@@ -504,6 +511,7 @@ impl CpuIdleState {
     const fn from_raw(raw: u16) -> Self {
         match raw {
             Self::ACTIVE_RAW => Self::Active,
+            Self::DEEP_SUSPEND_RAW => Self::DeepSuspend,
             encoded => {
                 let idx = encoded - 1;
                 Self::Idle(if idx > u8::MAX as u16 { u8::MAX } else { idx as u8 })
@@ -525,6 +533,11 @@ impl CpuIdleStateSlot {
     }
 }
 
+/// The CPUs whose published state is [`CpuIdleState::DeepSuspend`]. Kept next to the per-CPU
+/// `cpu_idle_state` slots so that placement can rule these CPUs out with one load instead of
+/// reading every CPU's slot. Almost always zero.
+static DEEP_SUSPEND_CPUS: AtomicCpuMask = AtomicCpuMask::new(0);
+
 /// Publishes `cpu`'s current hardware idle state for lock-free placement reads.
 #[inline]
 fn set_cpu_idle_state(cpu: CpuNum, state: CpuIdleState) {
@@ -537,7 +550,28 @@ fn set_cpu_idle_state(cpu: CpuNum, state: CpuIdleState) {
         // `Relaxed` suffices: `cpu_idle_state` is a standalone advisory placement hint and does
         // not synchronize non-atomic state across CPUs.
         slot.0.store(state.to_raw(), Ordering::Relaxed);
+
+        // Keep `DEEP_SUSPEND_CPUS` in step. Only `cpu` itself publishes its state, so its bit
+        // cannot change under it, and the usual idle transitions only pay for a load. Like the
+        // slot, the mask is an advisory hint that publishes no other data, so `Relaxed` suffices:
+        // a stale read at worst places a thread on a CPU that is off, and that CPU looks at its
+        // run queue again when it comes back.
+        let cpu_mask = cpu_num_to_mask(cpu);
+        if state == CpuIdleState::DeepSuspend {
+            DEEP_SUSPEND_CPUS.fetch_or(cpu_mask, Ordering::Relaxed);
+        } else if (DEEP_SUSPEND_CPUS.load(Ordering::Relaxed) & cpu_mask) != 0 {
+            core::hint::cold_path();
+            DEEP_SUSPEND_CPUS.fetch_and(!cpu_mask, Ordering::Relaxed);
+        }
     }
+}
+
+/// Peek at the CPUs that are in [`CpuIdleState::DeepSuspend`].
+///
+/// Like the active mask, this is a lockless load and can change at any time.
+#[inline]
+pub fn peek_deep_suspend_mask() -> CpuMask {
+    DEEP_SUSPEND_CPUS.load(Ordering::Relaxed)
 }
 
 /// Reads `cpu`'s published hardware idle state without locking.
@@ -552,21 +586,21 @@ fn peek_cpu_idle_state(cpu: CpuNum) -> CpuIdleState {
     CpuIdleState::from_raw(slot.0.load(Ordering::Relaxed))
 }
 
-/// Snapshots published per-CPU hardware idle states once for the CPUs in `idle_mask`, treating
+/// Snapshots published per-CPU hardware idle states once for the CPUs in `cpu_mask`, treating
 /// `calling_cpu` as [`CpuIdleState::Active`]: on architectures where `enter_idle_state()`
 /// transiently unmasks interrupts before returning to `IdlePowerThread` (such as x86 `sti; mwait`
 /// / `sti; hlt`), a waking ISR on `calling_cpu` runs `find_target_cpu` while `calling_cpu`'s slot
 /// still holds `Idle(_)`.
 #[inline]
 fn snapshot_cpu_idle_states(
-    idle_mask: CpuMask,
+    cpu_mask: CpuMask,
     calling_cpu: CpuNum,
 ) -> [CpuIdleState; SMP_MAX_CPUS] {
     let mut states = [CpuIdleState::Active; SMP_MAX_CPUS];
     let mut mask = if (calling_cpu as usize) < SMP_MAX_CPUS {
-        idle_mask & !cpu_num_to_mask(calling_cpu)
+        cpu_mask & !cpu_num_to_mask(calling_cpu)
     } else {
-        idle_mask
+        cpu_mask
     };
     while mask != 0 {
         let cpu = mask.trailing_zeros();
@@ -603,6 +637,35 @@ impl ScopedCpuIdleState {
 }
 
 impl Drop for ScopedCpuIdleState {
+    #[inline]
+    fn drop(&mut self) {
+        set_cpu_idle_state(self.0, CpuIdleState::Active);
+    }
+}
+
+/// RAII guard publishing [`CpuIdleState::DeepSuspend`] on `cpu` and restoring
+/// [`CpuIdleState::Active`] on drop.
+///
+/// Separate from [`ScopedCpuIdleState`] so [`ScopedCpuIdleState::update`] cannot be called on a
+/// deep-suspend guard and overwrite `DeepSuspend` with `Idle(...)`.
+#[must_use = "if unused, the CPU deep-suspend state immediately reverts to Active"]
+pub struct ScopedCpuDeepSuspend(CpuNum);
+
+impl ScopedCpuDeepSuspend {
+    /// Publishes [`CpuIdleState::DeepSuspend`] for `cpu`, which is about to be powered off with
+    /// its state kept, until the returned guard is dropped. Placement then avoids `cpu` (see
+    /// [`peek_deep_suspend_mask`]).
+    ///
+    /// Guards must not be nested with [`ScopedCpuIdleState`] or another `ScopedCpuDeepSuspend` on
+    /// the same `cpu`, as [`Drop`] unconditionally restores [`CpuIdleState::Active`].
+    #[inline]
+    pub fn enter(cpu: CpuNum) -> Self {
+        set_cpu_idle_state(cpu, CpuIdleState::DeepSuspend);
+        Self(cpu)
+    }
+}
+
+impl Drop for ScopedCpuDeepSuspend {
     #[inline]
     fn drop(&mut self) {
         set_cpu_idle_state(self.0, CpuIdleState::Active);
@@ -2222,7 +2285,7 @@ impl Scheduler {
         // SAFETY: `thread` is valid and its lock is held at least shared, so its
         // `SchedulerState` is valid for shared access.
         let state = unsafe { &*Thread::scheduler_state_raw(thread) };
-        let ep = &state.effective_profile;
+        let ep = state.effective_profile();
         debug_assert!(ep.is_fair());
 
         // SAFETY: `queue_lock_` is held.
@@ -2684,9 +2747,9 @@ unsafe fn sched_trace_context_switch(
     current_cpu: CpuNum,
 ) {
     // SAFETY: `current_thread` and `next_thread` are valid and their thread locks are held
-    // exclusively, which excludes every writer of `state` and `effective_profile`. Reading those
-    // fields by value through raw pointers avoids forming `&SchedulerState` or
-    // `&EffectiveProfile`, so concurrent `queue_lock_` writes to queue-guarded fields (after
+    // exclusively, which excludes every writer of `state` and `profile`. Reading `state` through
+    // a raw pointer and borrowing only `profile` via `SchedulerState::profile_ref` avoids forming
+    // `&SchedulerState`, so concurrent `queue_lock_` writes to queue-guarded fields (after
     // `context_switch` releases `queue_lock_`) cannot alias.
     unsafe {
         ktrace::context_switch!(
@@ -2698,16 +2761,16 @@ unsafe fn sched_trace_context_switch(
             "outgoing_weight" => if Thread::is_idle_ptr(current_thread) {
                 IDLE_WEIGHT
             } else {
-                EffectiveProfile::get_weight_or_packed_deadline_params_raw(
-                    &raw const (*Thread::scheduler_state_raw(current_thread)).effective_profile,
-                )
+                SchedulerState::profile_ref(Thread::scheduler_state_raw(current_thread))
+                    .effective_profile()
+                    .get_weight_or_packed_deadline_params()
             },
             "incoming_weight" => if Thread::is_idle_ptr(next_thread) {
                 IDLE_WEIGHT
             } else {
-                EffectiveProfile::get_weight_or_packed_deadline_params_raw(
-                    &raw const (*Thread::scheduler_state_raw(next_thread)).effective_profile,
-                )
+                SchedulerState::profile_ref(Thread::scheduler_state_raw(next_thread))
+                    .effective_profile()
+                    .get_weight_or_packed_deadline_params()
             },
         );
     }
@@ -2723,9 +2786,9 @@ unsafe fn sched_trace_context_switch(
 unsafe fn sched_trace_wakeup(thread: *const Thread, target_cpu: CpuNum) {
     let current_thread = super::thread::current_get();
     // SAFETY: `thread` is valid and its thread lock is held exclusively, which excludes every
-    // writer of `effective_profile`, and `current_thread` is valid on the current CPU (`is_idle`
-    // and `tid` are immutable after thread initialization). Reading `effective_profile` by value
-    // through raw pointers avoids forming `&SchedulerState` or `&EffectiveProfile`.
+    // writer of `profile`, and `current_thread` is valid on the current CPU (`is_idle` and `tid`
+    // are immutable after thread initialization). `SchedulerState::profile_ref` borrows only
+    // `profile` without forming `&SchedulerState`.
     unsafe {
         if !Thread::is_idle_ptr(current_thread) {
             ktrace::thread_wakeup!(
@@ -2735,9 +2798,9 @@ unsafe fn sched_trace_wakeup(thread: *const Thread, target_cpu: CpuNum) {
                 "weight" => if Thread::is_idle_ptr(thread) {
                     IDLE_WEIGHT
                 } else {
-                    EffectiveProfile::get_weight_or_packed_deadline_params_raw(
-                        &raw const (*Thread::scheduler_state_raw(thread)).effective_profile,
-                    )
+                    SchedulerState::profile_ref(Thread::scheduler_state_raw(thread))
+                        .effective_profile()
+                        .get_weight_or_packed_deadline_params()
                 },
                 "waker" => ktrace::Koid(Thread::tid_ptr(current_thread)),
             );
@@ -2749,9 +2812,9 @@ unsafe fn sched_trace_wakeup(thread: *const Thread, target_cpu: CpuNum) {
                 "weight" => if Thread::is_idle_ptr(thread) {
                     IDLE_WEIGHT
                 } else {
-                    EffectiveProfile::get_weight_or_packed_deadline_params_raw(
-                        &raw const (*Thread::scheduler_state_raw(thread)).effective_profile,
-                    )
+                    SchedulerState::profile_ref(Thread::scheduler_state_raw(thread))
+                        .effective_profile()
+                        .get_weight_or_packed_deadline_params()
                 },
             );
         }
@@ -3184,8 +3247,7 @@ pub unsafe fn yield_thread(current_thread: *mut Thread) {
     // SAFETY: `current_thread` is valid and its lock is held exclusively by the caller.
     let (is_fair, start_time) = unsafe {
         let state_ptr = Thread::scheduler_state_raw(current_thread);
-        let is_fair = EffectiveProfile::discipline_raw(&raw const (*state_ptr).effective_profile)
-            == SchedDiscipline::Fair;
+        let is_fair = SchedulerState::profile_ref(state_ptr).effective_profile().is_fair();
         (is_fair, (*state_ptr).start_time)
     };
     if is_fair {
@@ -3462,7 +3524,10 @@ impl Scheduler {
             (*state_ptr).curr_cpu = current_cpu;
             (*state_ptr).last_cpu = current_cpu;
             (*state_ptr).hard_affinity = cpu_num_to_mask(current_cpu);
-            ((*state_ptr).effective_profile.weight, (*state_ptr).expected_runtime_ns)
+            (
+                SchedulerState::profile_ref(state_ptr).effective_profile().weight,
+                (*state_ptr).expected_runtime_ns,
+            )
         };
 
         // Finally, make sure that the thread is the active thread for the scheduler,
@@ -3539,40 +3604,47 @@ impl Scheduler {
             let scheduler = &*scheduler_ptr;
 
             scheduler.assert_in_scheduler(thread);
-            let queue_state = &mut *Thread::scheduler_queue_state_raw(thread);
 
-            let state = &mut *state_ptr;
-            // We are becoming the idle thread. We should currently be running with a
-            // fair (not deadline) profile, and we should not be holding any locks
-            // (therefore, we should not be inheriting any profile pressure).
-            debug_assert!(state.base_profile.is_fair());
-            debug_assert_eq!(state.inherited_profile_values.total_weight.raw_value(), 0);
-            debug_assert_eq!(state.inherited_profile_values.uncapped_utilization.raw_value(), 0);
+            let idle_profile = {
+                let queue_state = &mut *Thread::scheduler_queue_state_raw(thread);
+                let state = &*state_ptr;
+                // We are becoming the idle thread. We should currently be running with a
+                // fair (not deadline) profile, and we should not be holding any locks
+                // (therefore, we should not be inheriting any profile pressure).
+                debug_assert!(state.base_profile().is_fair());
+                debug_assert_eq!(state.inherited_profile_values().total_weight.raw_value(), 0);
+                debug_assert_eq!(
+                    state.inherited_profile_values().uncapped_utilization.raw_value(),
+                    0
+                );
 
-            // We should also be the currently active thread on this core, but no
-            // longer. We are about to either exit, or `unblock_idle`.
-            debug_assert_eq!((*scheduler.state.get()).active_thread, thread);
-            debug_assert!(scheduler.runnable_task_count() > 0);
+                // We should also be the currently active thread on this core, but no
+                // longer. We are about to either exit, or `unblock_idle`.
+                debug_assert_eq!((*scheduler.state.get()).active_thread, thread);
+                debug_assert!(scheduler.runnable_task_count() > 0);
 
-            queue_state.on_remove(INVALID_CPU); // Set active to false.
-            scheduler.set_active_thread(core::ptr::null_mut());
+                queue_state.on_remove(INVALID_CPU); // Set active to false.
+                scheduler.set_active_thread(core::ptr::null_mut());
 
-            let mut weight_total = scheduler.weight_total();
-            weight_total -= state.effective_profile.weight;
-            debug_assert!(weight_total.raw_value() >= 0);
-            scheduler.set_weight_total(weight_total);
+                let mut weight_total = scheduler.weight_total();
+                weight_total -= state.effective_profile().weight;
+                debug_assert!(weight_total.raw_value() >= 0);
+                scheduler.set_weight_total(weight_total);
 
-            let runnable_task_count = scheduler.runnable_task_count();
-            scheduler.set_runnable_task_count(runnable_task_count - 1);
+                let runnable_task_count = scheduler.runnable_task_count();
+                scheduler.set_runnable_task_count(runnable_task_count - 1);
 
-            let delta = SchedDuration::from_raw(-state.expected_runtime_ns.raw_value());
-            scheduler.update_total_expected_runtime(delta);
+                let delta = SchedDuration::from_raw(-state.expected_runtime_ns.raw_value());
+                scheduler.update_total_expected_runtime(delta);
 
-            state
-                .base_profile
-                .set_fair_weight(SchedulerState::convert_priority_to_weight(IDLE_PRIORITY));
-            state.effective_profile.mark_base_profile_changed();
-            state.recompute_effective_profile();
+                BaseProfile::new_fair_with_weight(
+                    SchedulerState::convert_priority_to_weight(IDLE_PRIORITY),
+                    state.base_profile().inheritable,
+                )
+            };
+            // SAFETY: `thread`'s lock and `scheduler`'s `queue_lock_` are held, `thread` is
+            // unlinked, and `queue_state` and `state` above have been dropped.
+            SchedulerState::apply_thread_profile_update(thread, ProfileUpdate::Base(&idle_profile));
         }
     }
 }

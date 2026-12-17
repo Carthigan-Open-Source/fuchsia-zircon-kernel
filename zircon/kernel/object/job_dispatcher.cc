@@ -15,7 +15,8 @@
 #include <ktl/enforce.h>
 
 JobDispatcher::JobDispatcher(fbl::RefPtr<JobDispatcher> parent)
-    : Dispatcher(DispatcherKind::kJob, ZX_JOB_NO_PROCESSES | ZX_JOB_NO_JOBS | ZX_JOB_NO_CHILDREN) {
+    : dispatcher_storage_(DispatcherKind::kJob,
+                          ZX_JOB_NO_PROCESSES | ZX_JOB_NO_JOBS | ZX_JOB_NO_CHILDREN) {
   DISPATCHER_VERIFY_OFFSET(JobDispatcher, kJobDispatcherStateOffset);
   rust_job_dispatcher_state_init(&opaque_storage_, fbl::ExportToRawPtr(&parent));
 }
@@ -27,3 +28,5 @@ JobDispatcher::~JobDispatcher() {
   rust_job_dispatcher_leave_job_tree(this);
   rust_job_dispatcher_state_destroy(&opaque_storage_);
 }
+
+IMPLEMENT_DISPATCHER_DELETE(JobDispatcher, cpp_job_dispatcher_delete)

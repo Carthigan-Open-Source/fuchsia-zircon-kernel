@@ -29,10 +29,8 @@
 #include <vm/attribution.h>
 #include <vm/page.h>
 #include <vm/vm.h>
-#include <vm/vm_mapping_observer.h>
 #include <vm/vm_page_list.h>
 
-class VmMapping;
 class VmAspace;
 class VmObject;
 
@@ -167,26 +165,6 @@ class VmObject : public fbl::ContainableBaseClasses<
     DebugUnpin,
   };
 
-  // Mappings are keyed in the btree primarily by their offset, however as there can be
-  // multiple mappings starting at the same base offset the address of the mapping object is used
-  // as a tiebreaker.
-  struct MappingKey {
-    uint64_t object_offset;
-    VmMapping* mapping;
-    bool operator<(const MappingKey& a) const {
-      if (object_offset != a.object_offset) {
-        return object_offset < a.object_offset;
-      }
-      return mapping < a.mapping;
-    }
-    bool operator==(const MappingKey& a) const {
-      return object_offset == a.object_offset && mapping == a.mapping;
-    }
-  };
-  using MappingTree =
-      btree::BTree<MappingKey, VmMapping*, VmMappingObserver, btree::GlobalSlabAllocator,
-                   btree::DefaultTypeTraits<VmMapping*>, 512>;
-
  private:
   // Constructed by the Rust `VmObject::init` as the offset-0 subobject of a `VmObjectPaged` (with
   // `kPaged` set) or of a `VmObjectPhysical` (with `kPaged` clear), and destroyed in Rust with
@@ -217,7 +195,8 @@ class VmObject : public fbl::ContainableBaseClasses<
   arch_mmu_flags_t cache_policy_ TA_GUARDED(lock()) = ARCH_MMU_FLAG_CACHED;
 
   // list of every mapping
-  MappingTree mapping_list_;
+  // The Rust `MappingTree` (a Rust `btree::BTree`), initialized and destroyed in Rust.
+  [[maybe_unused]] OpaqueStorage<sizeof(void*), alignof(void*)> mapping_list_;
 
   // List of every child. Guarded by the Rust-owned singleton `VmObject::ChildListLock`.
   fbl::TaggedDoublyLinkedList<VmObject*, internal::ChildListTag> children_list_;

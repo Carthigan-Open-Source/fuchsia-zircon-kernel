@@ -2,6 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+mod amu;
 mod cache;
 mod debug;
 mod feature;
@@ -13,6 +14,7 @@ mod pmu;
 mod system;
 mod ticks;
 
+pub use amu::*;
 pub use cache::*;
 pub use debug::*;
 pub use feature::*;

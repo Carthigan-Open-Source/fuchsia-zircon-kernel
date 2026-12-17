@@ -18,20 +18,20 @@
 class FifoDispatcher;
 
 extern "C" {
+void cpp_fifo_dispatcher_delete(Dispatcher* disp);
 zx_status_t cpp_fifo_dispatcher_create(
     void* holder, uint32_t count, uint32_t elem_size, void* data,
     ffi::Uninitialized<KernelHandle<FifoDispatcher>>* handle_out);
 }  // extern "C"
 
-class FifoDispatcher final : public Dispatcher, public fbl::Recyclable<FifoDispatcher> {
+class FifoDispatcher final : private fbl::Recyclable<FifoDispatcher> {
+  DECLARE_DISPATCHER(FifoDispatcher)
+
  public:
   FifoDispatcher(void* holder, uint32_t count, uint32_t elem_size, void* data);
-  ~FifoDispatcher() final;
+  ~FifoDispatcher();
 
  private:
-  friend class fbl::Recyclable<FifoDispatcher>;
-  void fbl_recycle() { Dispatcher::fbl_recycle(); }
-
   OpaqueStorage<kFifoDispatcherStateSize, kFifoDispatcherStateAlign> opaque_storage_;
 };
 

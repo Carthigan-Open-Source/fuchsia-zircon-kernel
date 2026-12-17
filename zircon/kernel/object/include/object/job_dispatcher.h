@@ -30,6 +30,7 @@ class ProcessDispatcher;
 // These are declared ahead of the class because JobDispatcher befriends cpp_job_dispatcher_alloc,
 // and a friend declaration requires the declaration it names to already be visible.
 extern "C" {
+void cpp_job_dispatcher_delete(Dispatcher* disp);
 // Allocates and constructs a JobDispatcher, returning it with an acquired reference (or null on
 // allocation failure). The Rust JobDispatcher::create() and JobDispatcher::create_root_job() call
 // this and then register the job with its parent. |parent| carries an acquired reference (or is
@@ -46,9 +47,11 @@ void rust_job_dispatcher_remove_child_process(JobDispatcher* job, ProcessDispatc
 // C++ shell of the job dispatcher. The job state and the methods operating on it live in the Rust
 // JobDispatcher (object/job_dispatcher.rs); the methods below forward to it for the C++ callers
 // that remain.
-class JobDispatcher final : public Dispatcher, public fbl::Recyclable<JobDispatcher> {
+class JobDispatcher final : private fbl::Recyclable<JobDispatcher> {
+  DECLARE_DISPATCHER(JobDispatcher)
+
  public:
-  ~JobDispatcher() final;
+  ~JobDispatcher();
 
   void RemoveChildProcess(ProcessDispatcher* process) {
     DEBUG_ASSERT(process);
@@ -56,9 +59,6 @@ class JobDispatcher final : public Dispatcher, public fbl::Recyclable<JobDispatc
   }
 
  private:
-  friend class fbl::Recyclable<JobDispatcher>;
-  void fbl_recycle() { Dispatcher::fbl_recycle(); }
-
   // The constructor stays private. It is only reachable through this shim, and friendship does
   // not follow the caller across the FFI boundary, so the shim itself is the friend rather than
   // the Rust code that calls it.

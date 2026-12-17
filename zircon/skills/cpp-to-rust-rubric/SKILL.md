@@ -293,7 +293,7 @@ let fields = guard.as_mut().fields_mut();
   on C++ side that invokes `Recyclable::recycle_ffi`.
 - Unported C++ `fbl::RefCounted` Types (`Opaque<bindings::T>` vs
   `fbl::impl_opaque_ref_counted_facade!`):
-  - **Bindgen-Backed Types** (e.g., `VmObject`, `VmCowPages`, `PageSource`):
+  - **Bindgen-Backed Types** (e.g., `VmObject`, `PageSource`):
     When `bindgen` generates a struct (`bindings::T`) for a C++
     `fbl::RefCounted` type, **do NOT use
     `fbl::impl_opaque_ref_counted_facade!`**. That macro replaces the struct

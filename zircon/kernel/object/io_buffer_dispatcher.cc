@@ -16,7 +16,7 @@ void rust_io_buffer_dispatcher_state_destroy(void* state);
 }  // extern "C"
 
 IoBufferDispatcher::IoBufferDispatcher(void* holder, IobEndpointId endpoint_id, void* shared_state)
-    : Dispatcher(DispatcherKind::kIoBuffer, 0) {
+    : dispatcher_storage_(DispatcherKind::kIoBuffer, 0) {
   DISPATCHER_VERIFY_OFFSET(IoBufferDispatcher, kIoBufferDispatcherStateOffset);
   rust_io_buffer_dispatcher_state_init(&opaque_storage_, holder, static_cast<size_t>(endpoint_id),
                                        shared_state);
@@ -35,3 +35,5 @@ void IoBufferDispatcher::ChildObserver::OnZeroChild() {
 }
 
 IMPLEMENT_DISPATCHER_RUST_STATE(IoBufferDispatcher, rust_io_buffer_dispatcher_state_destroy)
+
+IMPLEMENT_DISPATCHER_DELETE(IoBufferDispatcher, cpp_io_buffer_dispatcher_delete)

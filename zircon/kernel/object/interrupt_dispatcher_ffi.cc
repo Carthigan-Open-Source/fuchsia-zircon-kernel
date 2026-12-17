@@ -11,8 +11,9 @@
 // Immediately after construction, virtual interrupt objects assert
 // ZX_VIRTUAL_INTERRUPT_UNTRIGGERED.
 InterruptDispatcher::InterruptDispatcher(uint32_t flags, uint32_t options)
-    : Dispatcher(DispatcherKind::kInterrupt,
-                 (options & ZX_INTERRUPT_VIRTUAL) ? ZX_VIRTUAL_INTERRUPT_UNTRIGGERED : 0u) {
+    : dispatcher_storage_(DispatcherKind::kInterrupt, (options & ZX_INTERRUPT_VIRTUAL)
+                                                          ? ZX_VIRTUAL_INTERRUPT_UNTRIGGERED
+                                                          : 0u) {
   DISPATCHER_VERIFY_OFFSET(InterruptDispatcher, kInterruptDispatcherStateOffset);
   rust_interrupt_dispatcher_state_init(&opaque_storage_, this, flags, options);
 }
@@ -37,3 +38,5 @@ InterruptDispatcher* cpp_interrupt_dispatcher_create(uint32_t flags, uint32_t op
 }
 
 }  // extern "C"
+
+IMPLEMENT_DISPATCHER_DELETE(InterruptDispatcher, cpp_interrupt_dispatcher_delete)

@@ -8,7 +8,6 @@ use crate::vm::compression::VmCompression;
 use crate::vm::page::VmPagePtr;
 use crate::vm::vm_page_list::ReferenceValue;
 use crate::vm::{physmap, pmm};
-use compressor_bindings as bindings;
 use core::cell::UnsafeCell;
 use core::ptr::NonNull;
 use zx_status::Status;
@@ -20,24 +19,6 @@ pub struct PageAndMetadata {
     pub page: Option<VmPagePtr>,
     pub metadata: u32,
 }
-
-// Compile-time layout assertions against C++ PageAndMetadata.
-zr::static_assert!(
-    core::mem::size_of::<PageAndMetadata>()
-        == core::mem::size_of::<bindings::VmCompressor_PageAndMetadata>()
-);
-zr::static_assert!(
-    core::mem::align_of::<PageAndMetadata>()
-        == core::mem::align_of::<bindings::VmCompressor_PageAndMetadata>()
-);
-zr::static_assert!(
-    core::mem::offset_of!(PageAndMetadata, page)
-        == core::mem::offset_of!(bindings::VmCompressor_PageAndMetadata, page)
-);
-zr::static_assert!(
-    core::mem::offset_of!(PageAndMetadata, metadata)
-        == core::mem::offset_of!(bindings::VmCompressor_PageAndMetadata, metadata)
-);
 
 /// Possible results of a compression attempt. See [`VmCompressor::take_compression_result`] for
 /// details.

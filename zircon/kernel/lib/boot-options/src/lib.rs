@@ -1355,6 +1355,17 @@ pub struct BootOptions {
     #[option("kernel.arm64.disable_spec_mitigations")]
     pub arm64_disable_spec_mitigations: bool,
 
+    /// This enables kernel use of the Arm Activity Monitors Unit (FEAT_AMUv1) when
+    /// supported by hardware. When disabled, the kernel does not access the AMU
+    /// system registers, and the `k amu` console command reads nothing.
+    ///
+    /// Disabled by default because a higher exception level can trap accesses to the
+    /// AMU system registers: EL3 firmware with `CPTR_EL3.TAM`, or EL2 with `CPTR_EL2.TAM`
+    /// when the kernel runs at EL1.
+    #[cfg(target_arch = "aarch64")]
+    #[option("kernel.arm64.enable-amu")]
+    pub arm64_enable_amu: bool,
+
     /// This enables use of ASIDs. True by default if the underlying hardware supports 16-bit ASIDs.
     #[cfg(target_arch = "aarch64")]
     #[option("kernel.arm64.enable-asid", default = true)]

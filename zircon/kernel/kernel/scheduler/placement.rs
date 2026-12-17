@@ -6,8 +6,7 @@
 
 use super::power::lookup_power_cost;
 use super::profile::{
-    AffinityType, EffectiveProfile, NO_RESERVATION_CPU, QueueDisposition, SchedDiscipline,
-    SchedulerState,
+    AffinityType, NO_RESERVATION_CPU, QueueDisposition, SchedDiscipline, SchedulerState,
 };
 use super::run_queue::{DequeueResult, RunQueue, find_earliest_eligible_thread, pin_run_queue};
 use super::{
@@ -16,10 +15,11 @@ use super::{
     K_DEFAULT_FAIR_PERIOD, K_RECIPROCAL_DEFAULT_FAIR_PERIOD, K_THREAD_UTILIZATION_MAX,
     LOCAL_KTRACE_LEVEL, Placement, QueueLockGuard, SCHEDULER_QUEUE_TRACING_ENABLED, SchedDuration,
     SchedProcessingRate, SchedTime, SchedUtilization, SchedWeight, Scheduler, UnblockType,
-    deadline_wake_affinity_enabled, fair_placement_affinity, peek_active_mask, peek_idle_mask,
-    sched_ms, sched_us, scheduler_get, snapshot_cpu_idle_states, thread_blocking_wait_queue,
-    thread_get_lock, thread_name, variable_demand_migration_enabled,
-    variable_demand_placement_enabled, variable_demand_reservation_enabled, wait_queue_get_lock,
+    deadline_wake_affinity_enabled, fair_placement_affinity, peek_active_mask,
+    peek_deep_suspend_mask, peek_idle_mask, sched_ms, sched_us, scheduler_get,
+    snapshot_cpu_idle_states, thread_blocking_wait_queue, thread_get_lock, thread_name,
+    variable_demand_migration_enabled, variable_demand_placement_enabled,
+    variable_demand_reservation_enabled, wait_queue_get_lock,
 };
 use crate::counters::define_kcounter;
 use crate::kconcurrent::{
@@ -186,7 +186,7 @@ impl Scheduler {
         // We need to migrate if the set of CPUs this thread can run on does not
         // include the current CPU.
         let current_cpu_mask = cpu_num_to_mask(self.this_cpu());
-        (state.get_effective_cpu_mask(active_mask) & current_cpu_mask) == 0
+        needs_migration_for_cpu(state, active_mask, current_cpu_mask, peek_deep_suspend_mask)
     }
 
     /// Returns true if the thread owning `state`, whose time slice is expiring on this CPU,
@@ -222,7 +222,9 @@ impl Scheduler {
         // SAFETY: `state` belongs to a thread locked exclusively by the caller, and
         // `queue_lock_` is held.
         unsafe {
-            if (*state).state != ThreadState::Ready || !(*state).effective_profile.is_fair() {
+            if (*state).state != ThreadState::Ready
+                || !SchedulerState::profile_ref(state).effective_profile().is_fair()
+            {
                 return false;
             }
             if now < (*state).demand_migration_next_eval_time {
@@ -274,8 +276,13 @@ impl Scheduler {
         // current power level, and stacking more work on them before they ramp would only move
         // the problem. CPU selection makes the final choice; this is only a filter.
         // SAFETY: `state` belongs to a thread locked by the caller.
-        let mut candidates = unsafe { (*state).get_effective_cpu_mask(peek_active_mask()) }
-            & !cpu_num_to_mask(this_cpu);
+        let mut candidates = unsafe {
+            effective_cpu_mask_avoiding_deep_suspend(
+                &*state,
+                peek_active_mask(),
+                peek_deep_suspend_mask(),
+            )
+        } & !cpu_num_to_mask(this_cpu);
         let placement_demand =
             SchedUtilization::from_raw(max_rate.raw_value()) + DEMAND_MIGRATION_EPSILON;
         let mut target: Option<CpuNum> = None;
@@ -653,9 +660,10 @@ impl ThreadDemand {
         let woken_thread_finish_time = woken_state.finish_time;
         // SAFETY: `woken_thread` is valid.
         let woken_thread_tid = unsafe { Thread::tid_ptr(woken_thread) };
+        let woken_ep = woken_state.effective_profile();
         // A reservation is only consulted for a thread that is still deadline scheduled; a
         // thread that became fair while blocked has its record cleared on insertion anyway.
-        let woken_thread_reservation_cpu = if woken_state.effective_profile.is_deadline() {
+        let woken_thread_reservation_cpu = if woken_ep.is_deadline() {
             woken_state.deadline_reservation_cpu
         } else {
             NO_RESERVATION_CPU
@@ -666,11 +674,8 @@ impl ThreadDemand {
         let deadline_wake_affinity = deadline_wake_affinity_enabled();
         let fair_placement_affinity = fair_placement_affinity();
         let mut preferred_cpu = INVALID_CPU;
-        let woken_thread_weight = if woken_state.effective_profile.is_fair() {
-            woken_state.effective_profile.weight
-        } else {
-            SchedWeight::from_raw(0)
-        };
+        let woken_thread_weight =
+            if woken_ep.is_fair() { woken_ep.weight } else { SchedWeight::from_raw(0) };
         // A thread that has never run is treated as belonging to the current CPU's cluster,
         // which is also where the search for it starts.
         let affinity_cpu = if woken_state.last_cpu != INVALID_CPU {
@@ -688,7 +693,7 @@ impl ThreadDemand {
         // policy does not need.
         let (woken_thread_variable_reserved_until, woken_thread_variable_reservation) =
             if (variable_demand_enabled || variable_demand_reservation_enabled())
-                && woken_state.effective_profile.is_fair()
+                && woken_ep.is_fair()
                 && woken_state.variable_reservation_cpu != NO_RESERVATION_CPU
                 && woken_state.variable_reservation_cpu as CpuNum == woken_state.last_cpu
             {
@@ -699,11 +704,8 @@ impl ThreadDemand {
             } else {
                 (SchedTime::min(), SchedUtilization::from_raw(0))
             };
-        let (woken_utilization, woken_variable_utilization) = if woken_state
-            .effective_profile
-            .is_deadline()
-        {
-            (woken_state.effective_profile.deadline().utilization, SchedUtilization::from_raw(0))
+        let (woken_utilization, woken_variable_utilization) = if woken_ep.is_deadline() {
+            (woken_ep.deadline().utilization, SchedUtilization::from_raw(0))
         } else {
             let estimated = Self::variable_utilization(
                 woken_state.expected_runtime_ns,
@@ -756,7 +758,7 @@ impl ThreadDemand {
                 woken_thread_reserved_utilization,
                 woken_thread_last_cluster,
                 current_thread_cpu: INVALID_CPU,
-                is_fair: woken_state.effective_profile.is_fair(),
+                is_fair: woken_ep.is_fair(),
                 variable_demand_enabled,
                 deadline_wake_affinity,
                 fair_placement_affinity,
@@ -786,9 +788,10 @@ impl ThreadDemand {
         // current thread is running, to allow read-only access to the relevant
         // scheduler state.
         // SAFETY: `scheduler` is valid, interrupts are disabled, and `queue_lock_`
-        // is not already held. We project `current_thread`'s `SchedulerState` and
-        // `EffectiveProfile` via raw pointers because `current_thread`'s lock is not
-        // held here.
+        // is not already held. Holding `queue_lock_` excludes all writers of `current_thread`'s
+        // `profile` (`current_thread` is running on `scheduler`), so `profile_ref` soundly borrows
+        // only `profile`, while other `SchedulerState` fields are projected via raw pointer because
+        // `current_thread`'s lock is not held here.
         let (
             current_utilization,
             current_variable_utilization,
@@ -799,10 +802,10 @@ impl ThreadDemand {
             let _guard = QueueLockGuard::acquire(scheduler);
             (*scheduler).assert_in_scheduler(current_thread);
             let current_state_ptr = Thread::scheduler_state_raw(current_thread);
-            let current_ep_ptr = &raw const (*current_state_ptr).effective_profile;
+            let current_ep = SchedulerState::profile_ref(current_state_ptr).effective_profile();
             debug_assert_eq!((*current_state_ptr).curr_cpu, (*scheduler).this_cpu());
 
-            let curr_discipline = EffectiveProfile::discipline_raw(current_ep_ptr);
+            let curr_discipline = current_ep.discipline();
             // The current thread's runtime estimate is part of its CPU's variable utilization
             // whatever its discipline (see `fair_demand`), so it is latched for both so that
             // `candidate_load` can remove it.
@@ -811,11 +814,11 @@ impl ThreadDemand {
                 variable_demand_enabled,
             );
             let util = if curr_discipline == SchedDiscipline::Deadline {
-                EffectiveProfile::deadline_raw(current_ep_ptr).utilization
+                current_ep.deadline().utilization
             } else {
                 SchedUtilization::from_raw(0)
             };
-            let weight = EffectiveProfile::weight_or_raw(current_ep_ptr, SchedWeight::from_raw(0));
+            let weight = current_ep.weight_or(SchedWeight::from_raw(0));
             let cpu = (*current_state_ptr).curr_cpu;
             let is_fair = curr_discipline == SchedDiscipline::Fair;
             (util, variable_util, cpu, is_fair, weight)
@@ -846,7 +849,7 @@ impl ThreadDemand {
             woken_thread_reserved_utilization,
             woken_thread_last_cluster,
             current_thread_cpu,
-            is_fair: woken_state.effective_profile.is_fair() && current_is_fair,
+            is_fair: woken_ep.is_fair() && current_is_fair,
             variable_demand_enabled,
             deadline_wake_affinity,
             fair_placement_affinity,
@@ -1120,7 +1123,19 @@ fn lookup_cpu_idle_placement_info_slow(
         }
 
         let is_power_gated = matches!(state.power_model(), IdlePowerModel::PowerGated { .. });
-        let active_scope = scope_mask & (active_mask as u64);
+        // Exclude siblings in `DeepSuspend` from `active_scope`, just like inactive/unplugged
+        // CPUs: a CPU powered off in place does not keep the shared cluster awake, even though its
+        // bit remains in `active_mask`.
+        let mut active_scope = scope_mask & (active_mask as u64);
+        let mut peers = active_scope & !cpu_bit;
+        while peers != 0 {
+            let peer_cpu = peers.trailing_zeros();
+            let peer_bit = 1u64 << peer_cpu;
+            peers &= !peer_bit;
+            if peek_state(peer_cpu) == CpuIdleState::DeepSuspend {
+                active_scope &= !peer_bit;
+            }
+        }
         if (active_scope & cpu_bit) != 0
             && (active_scope & !(idle_mask as u64)) == 0
             && all_scope_cpus_cover_deep_idle(
@@ -1873,6 +1888,106 @@ impl CandidatePlacement {
     }
 }
 
+/// Removes the CPUs in `deep_suspend_mask` from the CPUs a thread may be placed on, unless that
+/// leaves the thread nowhere to run.
+///
+/// `available_mask` is the thread's preferred set (see `SchedulerState::get_target_cpu_mask`) and
+/// `hard_available_mask` is every active CPU its hard affinity allows. A thread placed on a
+/// deep-suspended CPU does not run until that CPU is powered back on, and with an empty run queue
+/// such a CPU otherwise looks like the best target. So prefer any other CPU, giving up soft
+/// affinity before settling for a deep-suspended one.
+#[inline]
+pub(super) fn avoid_deep_suspend_cpus(
+    available_mask: CpuMask,
+    hard_available_mask: CpuMask,
+    deep_suspend_mask: CpuMask,
+) -> CpuMask {
+    if (available_mask & deep_suspend_mask) == 0 {
+        return available_mask;
+    }
+    core::hint::cold_path();
+    let preferred = available_mask & !deep_suspend_mask;
+    if preferred != 0 {
+        return preferred;
+    }
+    let hard = hard_available_mask & !deep_suspend_mask;
+    if hard != 0 { hard } else { available_mask }
+}
+
+/// Returns `state`'s effective CPU mask over `active_mask`, avoiding CPUs in `deep_suspend_mask`
+/// unless doing so would leave the thread nowhere to run.
+#[inline]
+pub(super) fn effective_cpu_mask_avoiding_deep_suspend(
+    state: &SchedulerState,
+    active_mask: CpuMask,
+    deep_suspend_mask: CpuMask,
+) -> CpuMask {
+    avoid_deep_suspend_cpus(
+        state.get_effective_cpu_mask(active_mask),
+        state.hard_affinity & active_mask,
+        deep_suspend_mask,
+    )
+}
+
+/// Raw-pointer equivalent of [`effective_cpu_mask_avoiding_deep_suspend`], for callers holding
+/// only the owning scheduler's `queue_lock_`.
+///
+/// # Safety
+///
+/// `state` must point to a valid `SchedulerState` whose `hard_affinity` and `soft_affinity` are
+/// stable for the duration of the call.
+#[inline]
+pub(super) unsafe fn effective_cpu_mask_avoiding_deep_suspend_raw(
+    state: *const SchedulerState,
+    active_mask: CpuMask,
+    deep_suspend_mask: CpuMask,
+) -> CpuMask {
+    // SAFETY: Forwarded from caller; reading the affinity fields through raw pointers avoids
+    // forming a reference to the whole `SchedulerState`.
+    let effective = unsafe { SchedulerState::get_effective_cpu_mask_raw(state, active_mask) };
+    let hard_affinity = unsafe { (*state).hard_affinity };
+    avoid_deep_suspend_cpus(effective, hard_affinity & active_mask, deep_suspend_mask)
+}
+
+/// Returns `state`'s target CPU mask over `active_mask`, avoiding CPUs in `deep_suspend_mask`
+/// unless doing so would leave the thread nowhere to run.
+#[inline]
+pub(super) fn target_cpu_mask_avoiding_deep_suspend(
+    state: &SchedulerState,
+    active_mask: CpuMask,
+    processor_count: usize,
+    deep_suspend_mask: CpuMask,
+) -> CpuMask {
+    avoid_deep_suspend_cpus(
+        state.get_target_cpu_mask(active_mask, processor_count),
+        state.hard_affinity & active_mask,
+        deep_suspend_mask,
+    )
+}
+
+/// Returns true if a ready thread on `current_cpu_mask` needs to migrate off it.
+///
+/// Checks `peek_deep_suspend` only on the cold path where `state.get_effective_cpu_mask` excludes
+/// `current_cpu_mask`. Because the calling CPU is actively running a reschedule, it is not
+/// deep-suspended itself, so excluding deep-suspended CPUs can never drop `current_cpu_mask` from
+/// an effective mask that already contains it.
+#[inline]
+pub(super) fn needs_migration_for_cpu(
+    state: &SchedulerState,
+    active_mask: CpuMask,
+    current_cpu_mask: CpuMask,
+    peek_deep_suspend: impl FnOnce() -> CpuMask,
+) -> bool {
+    let effective = state.get_effective_cpu_mask(active_mask);
+    if (effective & current_cpu_mask) != 0 {
+        return false;
+    }
+    core::hint::cold_path();
+    let effective =
+        avoid_deep_suspend_cpus(effective, state.hard_affinity & active_mask, peek_deep_suspend());
+    (effective & current_cpu_mask) == 0
+}
+
 impl Scheduler {
     /// A helper function used by `find_active_scheduler_for_thread` and
     /// `unblock_common`. Returns a target CPU to place the given thread on, but does
@@ -1920,6 +2035,15 @@ impl Scheduler {
             unsafe { panic_no_available_cpu(thread, hard_affinity, soft_affinity, active_mask) };
         }
 
+        // Skip CPUs that are powered off with their state kept, unless the thread can run nowhere
+        // else. This is racy: a CPU can enter that state right after this check, in which case
+        // the thread waits there until the CPU is powered back on. A thread with a migrate
+        // function, such as a hypervisor vCPU, can also end up on such a CPU: `unblock_common`
+        // sends it back to its last CPU instead of the one picked here, and it waits there too.
+        let deep_suspend_mask = peek_deep_suspend_mask();
+        let available_mask =
+            avoid_deep_suspend_cpus(available_mask, hard_affinity & active_mask, deep_suspend_mask);
+
         local_ktrace_instant!(
             DETAILED,
             "target_mask",
@@ -1960,10 +2084,12 @@ impl Scheduler {
         let power_domain_set = power_state.power_domain_set();
         let idle_mask = peek_idle_mask();
         // Without an energy model no candidate consults per-CPU idle states; skip the remote reads.
+        // Include `deep_suspend_mask` so peers powered off in place by a non-idle thread (not in
+        // `idle_mask`) still snapshot as `DeepSuspend`.
         let idle_states = if power_domain_set.is_empty() {
             [CpuIdleState::Active; SMP_MAX_CPUS]
         } else {
-            snapshot_cpu_idle_states(idle_mask, current_cpu)
+            snapshot_cpu_idle_states(idle_mask | deep_suspend_mask, current_cpu)
         };
 
         // SAFETY: `starting_cpu` is a valid CPU number (`< PerCpu::processor_count()`).
@@ -2042,6 +2168,7 @@ impl Scheduler {
         let current_cpu = self.this_cpu();
         let current_cpu_mask = cpu_num_to_mask(current_cpu);
         let active_cpu_mask = peek_active_mask();
+        let deep_suspend_mask = peek_deep_suspend_mask();
         let variable_demand_enabled = variable_demand_placement_enabled();
         // SAFETY: `exported_*` fields are atomic shadow values.
         let (max_processing_rate, deadline_utilization) = unsafe {
@@ -2129,9 +2256,10 @@ impl Scheduler {
                     // so its affinity masks are stable; the raw accessor avoids forming a
                     // reference because `thread`'s lock is not held.
                     let effective_cpu_mask = unsafe {
-                        SchedulerState::get_effective_cpu_mask_raw(
+                        effective_cpu_mask_avoiding_deep_suspend_raw(
                             Thread::scheduler_state_raw(thread),
                             active_cpu_mask,
+                            deep_suspend_mask,
                         )
                     };
                     (current_cpu_mask & effective_cpu_mask) != 0
@@ -2236,13 +2364,16 @@ impl Scheduler {
                 // run on this CPU. Don't attempt to steal any threads which are
                 // currently in the process of being scheduled.
                 let deadline_predicate = |thread: *mut Thread| -> bool {
-                    // SAFETY: `thread` is enqueued in `scheduler`, whose `queue_lock_` is held.
-                    // We use `EffectiveProfile::deadline_raw` to avoid forming `&EffectiveProfile`
-                    // without `thread`'s lock.
+                    // SAFETY: `thread` is enqueued in `scheduler`, whose `queue_lock_` is held,
+                    // excluding all writers of `profile`; `profile_ref` borrows only `profile`
+                    // without forming `&SchedulerState`.
                     let is_scheduleable = unsafe {
                         let state_ptr = Thread::scheduler_state_raw(thread);
-                        let ep_ptr = &raw const (*state_ptr).effective_profile;
-                        EffectiveProfile::deadline_raw(ep_ptr).utilization <= processing_rate
+                        SchedulerState::profile_ref(state_ptr)
+                            .effective_profile()
+                            .deadline()
+                            .utilization
+                            <= processing_rate
                     };
                     // SAFETY: `thread` is valid and `scheduler`'s `queue_lock_` is held.
                     check_affinity(thread)
@@ -2319,7 +2450,7 @@ impl Scheduler {
                             } else {
                                 SchedUtilization::from_raw(0)
                             },
-                            (*state_ptr).effective_profile.weight,
+                            SchedulerState::profile_ref(state_ptr).effective_profile().weight,
                             core::cmp::max(
                                 source_fair_util - thread_estimate,
                                 SchedUtilization::from_raw(0),
@@ -2921,11 +3052,17 @@ impl Scheduler {
                         // newly hard-pinned target CPU is currently offline, while a thread
                         // already queued on its sole offline pinned CPU stays put.
                         let processor_count = PerCpu::processor_count();
+                        let active_mask = peek_active_mask();
+                        let deep_suspend_mask = peek_deep_suspend_mask();
                         // SAFETY: Both `thread_lock` and `scheduler`'s `queue_lock_` are held.
                         let (prev_aff, target_cpu_mask) = unsafe {
                             let prev = set_affinity(&mut *state_ptr, affinity, affinity_type);
-                            let target_mask = (*state_ptr)
-                                .get_target_cpu_mask(peek_active_mask(), processor_count);
+                            let target_mask = target_cpu_mask_avoiding_deep_suspend(
+                                &*state_ptr,
+                                active_mask,
+                                processor_count,
+                                deep_suspend_mask,
+                            );
                             (prev, target_mask)
                         };
                         previous_affinity = prev_aff;

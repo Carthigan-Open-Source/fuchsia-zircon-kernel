@@ -169,6 +169,21 @@ pub fn platform_suspend_system() -> Result<(), Status> {
     Err(Status::NOT_SUPPORTED)
 }
 
+/// Whether this platform supports `platform_suspend_off_cpu`.
+pub fn platform_supports_suspend_off_cpu() -> bool {
+    false
+}
+
+/// Powering a CPU off with its state kept is not supported on this platform.
+pub fn platform_suspend_off_cpu() -> Result<(), Status> {
+    Err(Status::NOT_SUPPORTED)
+}
+
+/// Resuming a CPU that was powered off with its state kept is not supported on this platform.
+pub fn platform_resume_off_cpu(_cpu_id: cpu_num_t) -> Result<(), Status> {
+    Err(Status::NOT_SUPPORTED)
+}
+
 /// Queries the power state of `cpu_id` from the SEE.
 pub fn platform_get_cpu_state(cpu_id: cpu_num_t) -> Result<PowerCpuState, Status> {
     debug_assert!((cpu_id as usize) < SMP_MAX_CPUS);

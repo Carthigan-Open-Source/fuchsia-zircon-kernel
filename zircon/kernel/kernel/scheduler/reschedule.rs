@@ -182,8 +182,9 @@ impl Scheduler {
         let trace = local_ktrace_begin_scope!(DETAILED, "next_timeslice");
         // SAFETY: `thread` is valid.
         let state_ptr = unsafe { Thread::scheduler_state_raw(thread) };
-        // SAFETY: `thread`'s lock is held exclusively, so its effective profile is stable.
-        let is_fair = unsafe { (*state_ptr).effective_profile.is_fair() };
+        // SAFETY: `thread`'s lock is held exclusively, so its `profile` is stable.
+        let is_fair =
+            unsafe { SchedulerState::profile_ref(state_ptr).effective_profile().is_fair() };
 
         if is_fair {
             // Calculate the time slice before writing it back, as `calculate_timeslice`
@@ -206,7 +207,7 @@ impl Scheduler {
         // capacity on slower processors, however, bandwidth isolation is preserved
         // because CPU selection attempts to keep scaled total capacity below one.
         let remaining = state.remaining_time_slice_ns();
-        let scaled_time_slice_ns = if state.effective_profile.is_deadline() {
+        let scaled_time_slice_ns = if state.effective_profile().is_deadline() {
             // SAFETY: `queue_lock_` is held.
             unsafe { self.scale_up(remaining) }
         } else {
@@ -245,7 +246,7 @@ impl Scheduler {
         // is no longer competing.
         // SAFETY: `state` belongs to a thread locked by the caller.
         let state = unsafe { &*state };
-        !is_idle && state.effective_profile.is_fair() && state.state == ThreadState::Ready
+        !is_idle && state.effective_profile().is_fair() && state.state == ThreadState::Ready
     }
 
     /// Returns a delta value to additively update a predictor. Compares the given
@@ -348,7 +349,8 @@ impl Scheduler {
             // estimator's behavior for an individual thread can be inspected in a trace. Only
             // fair threads contribute to variable demand; deadline threads carry their declared
             // demand instead.
-            if (*state).effective_profile.is_fair() {
+            let is_fair = SchedulerState::profile_ref(state).effective_profile().is_fair();
+            if is_fair {
                 let expected_runtime_ns = (*state).expected_runtime_ns;
                 ktrace::instant!(
                     "kernel:sched-demand",
@@ -365,7 +367,7 @@ impl Scheduler {
             // Adjust the aggregate value by the same amount. The adjustment is only necessary
             // when the thread is active on this CPU, and only fair threads contribute to the
             // variable demand total.
-            if (*queue_state).active && (*state).effective_profile.is_fair() {
+            if (*queue_state).active && is_fair {
                 self.update_total_expected_runtime(delta_ns);
             }
         }
@@ -476,7 +478,8 @@ impl Scheduler {
         // performance ratio. The remaining time slice may become negative due to
         // scheduler overhead.
         // SAFETY: `current_thread`'s lock and `queue_lock_` are held.
-        let is_deadline = unsafe { (*current_state).effective_profile.is_deadline() };
+        let is_deadline =
+            unsafe { SchedulerState::profile_ref(current_state).effective_profile().is_deadline() };
         // SAFETY: `queue_lock_` is held and `current_thread` is the thread running on this CPU.
         unsafe {
             self.account_fair_starvation(
@@ -551,12 +554,20 @@ impl Scheduler {
                  remaining_time_slice_ns       ={:16}",
                 current_cpu,
                 if is_deadline {
-                    (*current_state).effective_profile.deadline().capacity_ns.raw_value()
+                    SchedulerState::profile_ref(current_state)
+                        .effective_profile()
+                        .deadline()
+                        .capacity_ns
+                        .raw_value()
                 } else {
                     0
                 },
                 if is_deadline {
-                    (*current_state).effective_profile.deadline().deadline_ns.raw_value()
+                    SchedulerState::profile_ref(current_state)
+                        .effective_profile()
+                        .deadline()
+                        .deadline_ns
+                        .raw_value()
                 } else {
                     0
                 },
@@ -868,9 +879,9 @@ impl Scheduler {
 
             // Keep track of the weight of the active thread, since it is not in the run
             // queue contributing to the min_weight subtree invariant.
-            let active_thread_weight = if !next_is_idle && (*next_state).effective_profile.is_fair()
-            {
-                (*next_state).effective_profile.weight
+            let next_ep = SchedulerState::profile_ref(next_state).effective_profile();
+            let active_thread_weight = if !next_is_idle && next_ep.is_fair() {
+                next_ep.weight
             } else {
                 SchedWeight::max()
             };
@@ -1122,7 +1133,7 @@ impl Scheduler {
             // eligible before the current time slice expires.
             // SAFETY: `next_thread`'s lock and `queue_lock_` are held.
             preemption_time_ns = unsafe {
-                if (*next_state_ptr).effective_profile.is_fair() {
+                if SchedulerState::profile_ref(next_state_ptr).effective_profile().is_fair() {
                     self.clamp_fair_to_deadline(target, now)
                 } else {
                     self.clamp_deadline_to_relief(
@@ -1160,7 +1171,9 @@ impl Scheduler {
             // TODO(eieio): Eventually update the effective bandwidth for all threads.
             // SAFETY: `next_thread`'s lock and `queue_lock_` are held.
             unsafe {
-                if processing_rate_updated && (*next_state_ptr).effective_profile.is_deadline() {
+                if processing_rate_updated
+                    && SchedulerState::profile_ref(next_state_ptr).effective_profile().is_deadline()
+                {
                     let target = self.next_thread_timeslice(next_thread, now);
                     self.set_target_preemption_time_ns(target);
                 }
@@ -1186,7 +1199,7 @@ impl Scheduler {
             let target = unsafe { self.target_preemption_time_ns() };
             // SAFETY: `next_thread`'s lock and `queue_lock_` are held.
             preemption_time_ns = unsafe {
-                if (*next_state_ptr).effective_profile.is_fair() {
+                if SchedulerState::profile_ref(next_state_ptr).effective_profile().is_fair() {
                     self.clamp_fair_to_deadline(target, now)
                 } else {
                     self.clamp_deadline_to_relief(
@@ -1264,6 +1277,7 @@ impl Scheduler {
             prev
         };
         debug_assert!(!previous_thread.is_null());
+        debug_assert!(previous_thread != current_thread);
 
         // SAFETY: The caller guarantees that an active `ChainLockTransaction` holds
         // both `previous_thread`'s lock and `current_thread`'s lock with the
@@ -1272,10 +1286,11 @@ impl Scheduler {
         unsafe {
             let token = ChainLockTransaction::assert_active();
             let prev_lock = thread_get_lock(previous_thread);
+            let curr_lock = thread_get_lock(current_thread);
             (*prev_lock).assert_acquired(&token);
+            (*curr_lock).assert_held(&token);
             ChainLockTransaction::active_ref(&token).assert_num_locks_held(2);
             ChainLockTransaction::restore_state(*saved_state);
-            let curr_lock = thread_get_lock(current_thread);
             (*curr_lock).sync_token(&token);
             (*prev_lock).sync_token(&token);
             (*prev_lock).release(&token);
@@ -1472,14 +1487,23 @@ impl Scheduler {
         // order to guarantee that we will win arbitration with other active
         // transactions which are not reschedule operations. We will restore this
         // context at the end of the operation (whether we context switched or not).
-        let saved_state = ChainLockTransaction::save_state_and_use_reserved_token(&token);
+        //
+        // Verify `current_thread`'s lock is the held lock before switching to the
+        // reserved token, since `sync_token` cannot check ownership against the
+        // prior token afterward.
         // SAFETY: `current_thread` is valid and its lock is held by the active
-        // transaction, which now uses the reserved token.
+        // transaction per the caller's contract.
         let curr_lock = unsafe {
             let curr_lock = thread_get_lock(current_thread);
-            (*curr_lock).sync_token(&token);
+            (*curr_lock).assert_held(&token);
             curr_lock
         };
+        let saved_state = ChainLockTransaction::save_state_and_use_reserved_token(&token);
+        // SAFETY: `curr_lock` is valid and held by the active transaction, which
+        // now uses the reserved token.
+        unsafe {
+            (*curr_lock).sync_token(&token);
+        }
 
         // Process all threads in the `save_state_list`. We do this before performing any
         // other reschedule operation.
@@ -1505,7 +1529,9 @@ impl Scheduler {
             // `time_slice_ns`, or `time_slice_used_ns`.
             unsafe {
                 let current_state = Thread::scheduler_state_raw(current_thread);
-                debug_assert!((*current_state).effective_profile.is_fair());
+                debug_assert!(
+                    SchedulerState::profile_ref(current_state).effective_profile().is_fair()
+                );
                 (*current_state).time_slice_used_ns = (*current_state).time_slice_ns;
             }
         }
@@ -1657,9 +1683,13 @@ impl Scheduler {
             }
         } else {
             // Restore the transaction state and drop the queue lock before unwinding.
-            // SAFETY: `saved_state` is valid, `curr_lock` is held, and `queue_lock_` is
-            // held on `sched_ptr`.
+            // Verify `curr_lock` is still the sole lock held under the reserved
+            // token before restoring the saved token and syncing it back.
+            ChainLockTransaction::active_ref(&token).assert_num_locks_held(1);
+            // SAFETY: `saved_state` is valid, `curr_lock` is valid and held by the
+            // active transaction, and `queue_lock_` is held on `sched_ptr`.
             unsafe {
+                (*curr_lock).assert_held(&token);
                 ChainLockTransaction::restore_state(saved_state);
                 (*curr_lock).sync_token(&token);
                 cpp_scheduler_unlock_queue(sched_ptr);

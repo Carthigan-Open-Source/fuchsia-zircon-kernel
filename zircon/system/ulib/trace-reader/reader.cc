@@ -4,6 +4,7 @@
 
 #include <lib/trace-engine/fields.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <sstream>
@@ -14,45 +15,17 @@
 
 namespace trace {
 
-namespace {
-
 // Each provider has a string table, a thread table and one or more records.
 // String and Thread records don't have a time stamp. They must be ordered in the
 // order in which the provider emitted them.
 // Trace writers must emit a string/thread record before using it as a reference.
 // docs/development/tracing/trace-format.md#string-references
-struct StringTableEntry {
-  StringTableEntry(trace_string_index_t index, std::string string)
-      : index(index), string(std::move(string)) {}
-
-  trace_string_index_t const index;
-  std::string const string;
-
-  // Used by the hash table.
-  trace_string_index_t GetKey() const { return index; }
-  static size_t GetHash(trace_string_index_t key) { return key; }
-};
-
-struct ThreadTableEntry {
-  ThreadTableEntry(trace_thread_index_t index, const ProcessThread& process_thread)
-      : index(index), process_thread(process_thread) {}
-
-  trace_thread_index_t const index;
-  ProcessThread const process_thread;
-
-  // Used by the hash table.
-  trace_thread_index_t GetKey() const { return index; }
-  static size_t GetHash(trace_thread_index_t key) { return key; }
-};
-
-}  // namespace
-
 struct ProviderInfo {
   ProviderId id;
   std::string name;
 
-  std::unordered_map<trace_string_index_t, StringTableEntry> string_table;
-  std::unordered_map<trace_thread_index_t, ThreadTableEntry> thread_table;
+  std::unordered_map<trace_string_index_t, std::string> string_table;
+  std::unordered_map<trace_thread_index_t, ProcessThread> thread_table;
 };
 
 TraceReader::TraceReader(RecordConsumer record_consumer, ErrorHandler error_handler)
@@ -861,6 +834,11 @@ bool TraceReader::ReadLargeBlob(trace::Chunk& record, trace::RecordHeader header
 }
 
 bool TraceReader::ReadArguments(Chunk& record, size_t count, std::vector<Argument>* out_arguments) {
+  // Each argument consumes at least one 64-bit header word, so capping by
+  // remaining_words() avoids over-allocating on truncated records while still
+  // reserving the exact count for all well-formed records.
+  out_arguments->reserve(out_arguments->size() +
+                         std::min(count, static_cast<size_t>(record.remaining_words())));
   while (count-- > 0) {
     std::optional header_opt = record.ReadUint64();
     if (!header_opt.has_value()) {
@@ -1014,16 +992,14 @@ void TraceReader::RegisterString(trace_string_index_t index, const std::string& 
   ZX_DEBUG_ASSERT(index >= TRACE_ENCODED_STRING_REF_MIN_INDEX &&
                   index <= TRACE_ENCODED_STRING_REF_MAX_INDEX);
 
-  StringTableEntry entry(index, string);
-  current_provider_->string_table.emplace(index, std::move(entry));
+  current_provider_->string_table.emplace(index, string);
 }
 
 void TraceReader::RegisterThread(trace_thread_index_t index, const ProcessThread& process_thread) {
   ZX_DEBUG_ASSERT(index >= TRACE_ENCODED_THREAD_REF_MIN_INDEX &&
                   index <= TRACE_ENCODED_THREAD_REF_MAX_INDEX);
 
-  ThreadTableEntry entry(index, process_thread);
-  current_provider_->thread_table.emplace(index, std::move(entry));
+  current_provider_->thread_table.emplace(index, process_thread);
 }
 
 bool TraceReader::DecodeStringRef(Chunk& chunk, trace_encoded_string_ref_t string_ref,
@@ -1056,7 +1032,7 @@ bool TraceReader::DecodeStringRef(Chunk& chunk, trace_encoded_string_ref_t strin
     ReportError(ss.str());
     return false;
   }
-  *out_string = it->second.string;
+  *out_string = it->second;
   return true;
 }
 
@@ -1084,7 +1060,7 @@ bool TraceReader::DecodeThreadRef(Chunk& chunk, trace_encoded_thread_ref_t threa
     ReportError(ss.str());
     return false;
   }
-  *out_process_thread = it->second.process_thread;
+  *out_process_thread = it->second;
   return true;
 }
 

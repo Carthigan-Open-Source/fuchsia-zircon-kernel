@@ -12,8 +12,6 @@ source_set("vm") {
   public_deps = [ ":headers" ]
 
   sources = [
-    "compression.cc",
-    "pmm_node.cc",
     "vm_object.cc",
     "vm_object_ffi.cc",
     "vm_page_list.cc",
@@ -89,7 +87,7 @@ kernel_bindgen_crate("vm-constants-rs") {
 
 kernel_bindgen_crate("pmm-node-bindings") {
   visibility = [ ":*" ]
-  headers = [ "include/vm/pmm_node_ffi.h" ]
+  headers = [ "include/vm/pmm_node.h" ]
   non_rust_deps = [ ":vm" ]
   cpp = true
 
@@ -372,42 +370,20 @@ kernel_bindgen_crate("vm-object-bindings") {
   cpp = true
 
   notice_year = 2026
-  function_allowlist = [
-    "cpp_vm_object_child_observer_on_zero_child",
-    "cpp_vm_object_mapping_tree_begin",
-    "cpp_vm_object_mapping_tree_construct",
-    "cpp_vm_object_mapping_tree_cursor_eq",
-    "cpp_vm_object_mapping_tree_cursor_get",
-    "cpp_vm_object_mapping_tree_cursor_is_valid",
-    "cpp_vm_object_mapping_tree_cursor_next",
-    "cpp_vm_object_mapping_tree_destroy",
-    "cpp_vm_object_mapping_tree_erase",
-    "cpp_vm_object_mapping_tree_insert",
-  ]
+  function_allowlist = [ "cpp_vm_object_child_observer_on_zero_child" ]
   type_allowlist = [
     "Resizability",
     "SnapshotType",
-    "VmMappingObserver_State",
-    "VmMappingObserverState",
     "VmObject",
     "VmObject_ChildType",
     "VmObject_RangeChangeOp",
     "VmObjectChildObserver",
-    "VmObjectMappingTree",
-    "VmObjectMappingTreeCursor",
     "arch_mmu_flags_t",
   ]
-  type_blocklist = [
-    "VmMapping",
-    "VmObject_AttributionCounts",
-    "VmObject_MappingKey",
-    "VmObject_MappingTree",
-  ]
+  type_blocklist = [ "VmObject_AttributionCounts" ]
   opaque_types = [
     "VmObject",
     "VmObjectChildObserver",
-    "VmObjectMappingTree",
-    "VmObjectMappingTreeCursor",
   ]
   rustified_enum = [
     "Resizability",
@@ -415,10 +391,7 @@ kernel_bindgen_crate("vm-object-bindings") {
     "VmObject_ChildType",
     "VmObject_RangeChangeOp",
   ]
-  function_blocklist = [
-    "VmMappingObserver.*",
-    "VmObject_.*",
-  ]
+  function_blocklist = [ "VmObject_.*" ]
   additional_bindgen_flags = [ "--no-recursive-allowlist" ]
 
   # vm_object.rs asserts that its VmObject matches the layout of these
@@ -427,97 +400,12 @@ kernel_bindgen_crate("vm-object-bindings") {
   var_allowlist = [
     "VmObjectLayout_k.*",
     "VmObject_MAX_SIZE",
-    "kVmObjectMappingTreeCursor.*",
   ]
-  raw_lines = [
-    "#![no_std]",
-    "pub type VmMapping = core::ffi::c_void;",
-  ]
+  raw_lines = [ "#![no_std]" ]
   expect_lints = [
     "non_camel_case_types",
     "non_upper_case_globals",
   ]
-}
-
-kernel_bindgen_crate("compression-bindings") {
-  visibility = [ ":*" ]
-  headers = [ "include/vm/compression_ffi.h" ]
-  non_rust_deps = [ ":vm" ]
-  output_name = "compression_bindings.rs"
-  cpp = true
-
-  edition = "2024"
-  notice_year = 2026
-
-  type_allowlist = [
-    "VmCompression",
-    "VmCompression_CompressorGuard",
-  ]
-  opaque_types = [
-    "VmCompression",
-    "VmCompression_CompressorGuard",
-  ]
-  function_blocklist = [ "VmCompression_.*" ]
-
-  # These are listed individually rather than as "VmCompression_.*" because a
-  # wildcard would also block VmCompression_CompressorGuard, which is
-  # allowlisted above.
-  type_blocklist = [
-    "VmCompression_CompressedRef",
-    "VmCompression_PageAndMetadata",
-    "VmCompressor",
-    "VmCompressor_PageAndMetadata",
-    "zx_status_t",
-  ]
-  additional_bindgen_flags = [ "--no-recursive-allowlist" ]
-
-  raw_lines = [ "#![no_std]" ]
-}
-
-kernel_bindgen_crate("compressor-bindings") {
-  visibility = [ ":*" ]
-  headers = [ "include/vm/compressor.h" ]
-  non_rust_deps = [ ":vm" ]
-  cpp = true
-
-  notice_year = 2026
-
-  type_allowlist = [ "VmCompressor_PageAndMetadata" ]
-  type_blocklist = [ "vm_page_t" ]
-  additional_bindgen_flags = [ "--no-recursive-allowlist" ]
-
-  deps = [ ":page-bindings" ]
-
-  raw_lines = [
-    "#![no_std]",
-    "use page_bindings::vm_page_t;",
-  ]
-}
-
-kernel_bindgen_crate("vm-cow-pages-bindings") {
-  visibility = [ ":*" ]
-  headers = [ "include/vm/vm_cow_pages.h" ]
-  non_rust_deps = [ ":vm" ]
-  cpp = true
-
-  notice_year = 2026
-  type_allowlist = [
-    "VmCowPagesOptions",
-    "VmCowRange",
-  ]
-  var_allowlist = [
-    "VmCowPagesOptions_.*",
-    "kVmCowPagesLock.*",
-    "kVmCowPagesRefCounted.*",
-  ]
-  function_blocklist = [
-    "VmCowPages_.*",
-    "VmCowRange_.*",
-  ]
-  additional_bindgen_flags = [ "--no-recursive-allowlist" ]
-  expect_lints = [ "non_upper_case_globals" ]
-
-  raw_lines = [ "#![no_std]" ]
 }
 
 kernel_rust_mod("vm-rs") {
@@ -571,6 +459,7 @@ kernel_rust_mod("vm-rs") {
     "vm_cow_pages/tests.rs",
     "vm_cow_pages/tree_walk.rs",
     "vm_mapping.rs",
+    "vm_mapping_observer.rs",
     "vm_object.rs",
     "vm_object_paged.rs",
     "vm_object_physical.rs",
@@ -581,8 +470,6 @@ kernel_rust_mod("vm-rs") {
   deps = [
     ":arch-vm-aspace-bindings",
     ":attribution-bindings",
-    ":compression-bindings",
-    ":compressor-bindings",
     ":page-bindings",
     ":page-source-bindings",
     ":pmm-arena-bindings",
@@ -590,7 +477,6 @@ kernel_rust_mod("vm-rs") {
     ":vm-address-region-bindings",
     ":vm-aspace-bindings",
     ":vm-constants-rs",
-    ":vm-cow-pages-bindings",
     ":vm-fault-bindings",
     ":vm-object-bindings",
     ":vm-page-list-bindings",

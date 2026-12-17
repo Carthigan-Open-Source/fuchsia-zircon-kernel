@@ -13,7 +13,8 @@
 #include <object/handle.h>
 #include <object/msi_dispatcher.h>
 
-MsiDispatcher::MsiDispatcher(MsiAllocation* msi_alloc) : Dispatcher(DispatcherKind::kMsi, 0u) {
+MsiDispatcher::MsiDispatcher(MsiAllocation* msi_alloc)
+    : dispatcher_storage_(DispatcherKind::kMsi, 0u) {
   DISPATCHER_VERIFY_OFFSET(MsiDispatcher, kMsiDispatcherStateOffset);
   rust_msi_dispatcher_state_init(&opaque_storage_, this, msi_alloc);
 }
@@ -35,3 +36,5 @@ zx_status_t cpp_msi_dispatcher_create(MsiAllocation* msi_alloc_raw,
 }
 
 }  // extern "C"
+
+IMPLEMENT_DISPATCHER_DELETE(MsiDispatcher, cpp_msi_dispatcher_delete)

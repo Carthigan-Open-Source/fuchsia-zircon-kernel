@@ -24,7 +24,7 @@ zx_status_t cpp_event_dispatcher_create(
 zx_status_t cpp_memory_stall_event_dispatcher_create(
     uint32_t kind, ffi::Uninitialized<KernelHandle<EventDispatcher>>* out_handle) {
   fbl::AllocChecker ac;
-  auto disp = fbl::AdoptRef(new (&ac) MemoryStallEventDispatcher(kind));
+  auto disp = fbl::AdoptRef<EventDispatcher>(new (&ac) MemoryStallEventDispatcher(kind));
   if (!ac.check()) {
     return ZX_ERR_NO_MEMORY;
   }

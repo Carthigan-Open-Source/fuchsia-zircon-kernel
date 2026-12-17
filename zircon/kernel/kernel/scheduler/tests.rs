@@ -15,28 +15,35 @@ mod tests {
     use super::super::placement::{
         CandidateLoad, CandidatePlacement, INTER_CLUSTER_THRESHOLD, INTRA_CLUSTER_THRESHOLD,
         IdlePlacementInfo, PLACEMENT_DEFICIT_MARGIN, PLACEMENT_UNKNOWN_DEMAND_FLOOR,
-        SHALLOW_IDLE_EXIT_LATENCY_THRESHOLD, ThreadDemand, lookup_cpu_idle_placement_info,
-        projected_fair_share, queue_time_from_load, should_steal_fair,
+        SHALLOW_IDLE_EXIT_LATENCY_THRESHOLD, ThreadDemand, avoid_deep_suspend_cpus,
+        effective_cpu_mask_avoiding_deep_suspend, effective_cpu_mask_avoiding_deep_suspend_raw,
+        lookup_cpu_idle_placement_info, needs_migration_for_cpu, projected_fair_share,
+        queue_time_from_load, should_steal_fair, target_cpu_mask_avoiding_deep_suspend,
     };
     use super::super::power::PowerLevelControlState;
     use super::super::profile::{
-        BaseProfile, EffectiveProfile, K_MAX_DEADLINE_WEIGHT, NO_RESERVATION_CPU,
-        SchedDeadlineParams, SchedulerState,
+        BaseProfile, EffectiveProfile, InheritedProfileValues, K_MAX_DEADLINE_WEIGHT,
+        NO_RESERVATION_CPU, SchedDeadlineParams, SchedulerState,
     };
     use super::super::{
         Affine, CpuIdleState, DEEP_IDLE_ACCOUNTING, K_DEFAULT_FAIR_PERIOD, K_MINIMUM_FAIR_CAPACITY,
         K_RECIPROCAL_DEFAULT_FAIR_PERIOD, K_THREAD_UTILIZATION_MAX, MAX_BANDWIDTH_RESERVATIONS,
         MAX_OPP_DOWN_HYSTERESIS_US, PerCpu, QueueLockGuard, RustSchedulerState, SchedDuration,
         SchedProcessingRate, SchedTime, SchedUtilization, SchedWeight, Scheduler,
-        ScopedCpuIdleState, Slope, ZX_TIME_INFINITE, clamp_opp_down_hysteresis_us, cpu_stats_get,
-        peek_cpu_idle_state, pi_target_eligibility_enabled, sched_ms, sched_ns, sched_us,
-        shallow_idle_energy_nj, snapshot_cpu_idle_states,
+        ScopedCpuDeepSuspend, ScopedCpuIdleState, Slope, UnblockType, ZX_TIME_INFINITE,
+        clamp_opp_down_hysteresis_us, cpu_stats_get, peek_active_mask, peek_cpu_idle_state,
+        peek_deep_suspend_mask, pi_target_eligibility_enabled, sched_ms, sched_ns, sched_us,
+        set_cpu_idle_state, shallow_idle_energy_nj, snapshot_cpu_idle_states, thread_get_lock,
     };
     use crate::arch_rs::{InterruptDisableGuard, curr_cpu_num};
+    use crate::kconcurrent::{IRQ_SAVE_OPTION, clt_tag, single_chain_lock_guard};
+    use crate::kernel::mp;
+    use crate::kernel::thread::{DEFAULT_PRIORITY, ThreadPtr, create_etc};
     use crate::kernel::types::{
-        CPU_MASK_ALL, INVALID_CPU, SMP_MAX_CPUS, cpu_num_t as CpuNum, cpu_num_to_mask,
+        BOOT_CPU_ID, CPU_MASK_ALL, INVALID_CPU, SMP_MAX_CPUS, cpu_num_t as CpuNum, cpu_num_to_mask,
     };
     use crate::platform_rs::power::{platform_is_idle_state_supported, platform_supports_cpu_idle};
+    use crate::platform_rs::timer::InstantMono;
     use crate::power_management::{
         ActivePowerLevelConfig, ControlInterface, EnergyModel, IdlePowerModel,
         IdlePowerStateConfig, IdleStateFlags, IdleWakeupPredictor, PowerDomain, PowerDomainConfig,
@@ -157,7 +164,7 @@ mod tests {
         unittest::expect_le!(standard_deviation, error_limit * 341 / 1000); // 1 sigma = 34.1%.
     }
 
-    /// Verifies `EffectiveProfile::get_weight_or_packed_deadline_params_raw` packing logic.
+    /// Verifies `EffectiveProfile::get_weight_or_packed_deadline_params` packing logic.
     #[test]
     fn test_effective_profile_packing_logic() {
         let make_deadline_ep = |capacity_ns: SchedDuration, deadline_ns: SchedDuration| {
@@ -172,12 +179,7 @@ mod tests {
             );
             ep
         };
-        let pack = |ep: &EffectiveProfile| -> i32 {
-            // SAFETY: `ep` is stack-local and valid for the duration of the read.
-            unsafe {
-                EffectiveProfile::get_weight_or_packed_deadline_params_raw(core::ptr::from_ref(ep))
-            }
-        };
+        let pack = |ep: &EffectiveProfile| -> i32 { ep.get_weight_or_packed_deadline_params() };
 
         // Test case 1: Nominal deadline values (multiple of 10us)
         // Capacity 1ms (100 in 10us units), Deadline 10ms (1000 in 10us units)
@@ -235,61 +237,6 @@ mod tests {
             unittest::expect_eq!(pack(&ep), -2_000_500);
             unittest::expect_eq!(ep.weight.raw_value(), K_MAX_DEADLINE_WEIGHT.raw_value());
         }
-    }
-
-    /// Verifies raw-pointer dirty-flag marking on `EffectiveProfile` preserves profile fields.
-    #[test]
-    fn test_effective_profile_mark_dirty_raw() {
-        // The dirty-flag assertions below are active only when
-        // `scheduler_extra_invariant_validation` is enabled; in default builds (`dirty_flags`
-        // absent), the raw helpers are no-ops and this test only verifies that the remaining
-        // profile fields are left intact.
-        let mut ep = EffectiveProfile::new(&BaseProfile::new_deadline(
-            SchedDeadlineParams {
-                capacity_ns: sched_ms(2),
-                deadline_ns: sched_ms(10),
-                utilization: SchedUtilization::from_raw(0),
-            },
-            true,
-        ));
-        let orig_weight = ep.weight;
-        let orig_capacity = ep.capacity_ns;
-        let orig_deadline = ep.deadline_ns;
-        let orig_utilization = ep.utilization;
-        let orig_critical = ep.critical;
-
-        #[cfg(scheduler_extra_invariant_validation)]
-        unittest::expect_eq!(ep.dirty_flags, EffectiveProfile::DIRTY_FLAG_CLEAN);
-
-        // Derive a fresh raw pointer per write so interleaved reads through `ep` never
-        // invalidate a reused tag under Stacked Borrows or Tree Borrows.
-        // SAFETY: `ep` is stack-local and exclusively owned by this test.
-        unsafe {
-            EffectiveProfile::mark_base_profile_changed_raw(&raw mut ep);
-        }
-        #[cfg(scheduler_extra_invariant_validation)]
-        unittest::expect_eq!(ep.dirty_flags, EffectiveProfile::DIRTY_FLAG_BASE_DIRTY);
-
-        // SAFETY: `ep` is stack-local and exclusively owned by this test.
-        unsafe {
-            EffectiveProfile::mark_inherited_profile_changed_raw(&raw mut ep);
-        }
-        #[cfg(scheduler_extra_invariant_validation)]
-        {
-            let both_dirty = EffectiveProfile::DIRTY_FLAG_BASE_DIRTY
-                | EffectiveProfile::DIRTY_FLAG_INHERITED_DIRTY;
-            unittest::expect_eq!(ep.dirty_flags, both_dirty);
-        }
-
-        unittest::expect_eq!(ep.weight.raw_value(), orig_weight.raw_value());
-        unittest::expect_eq!(ep.capacity_ns.raw_value(), orig_capacity.raw_value());
-        unittest::expect_eq!(ep.deadline_ns.raw_value(), orig_deadline.raw_value());
-        unittest::expect_eq!(ep.utilization.raw_value(), orig_utilization.raw_value());
-        unittest::expect_eq!(ep.critical, orig_critical);
-
-        ep.clean();
-        #[cfg(scheduler_extra_invariant_validation)]
-        unittest::expect_eq!(ep.dirty_flags, EffectiveProfile::DIRTY_FLAG_CLEAN);
     }
 
     /// Verifies `BandwidthReservationCache::add` insertion, eviction, and update behavior.
@@ -540,14 +487,10 @@ mod tests {
 
         // If promoted to deadline before `update_thread_timeline` runs, its monotonic
         // deadline parameters must not be overwritten with stale fair times.
-        state.effective_profile.set_deadline(
-            SchedDeadlineParams {
-                capacity_ns: sched_ms(1),
-                deadline_ns: sched_ms(10),
-                utilization: SchedUtilization::from_raw(0),
-            },
+        state.set_base_profile_for_test(BaseProfile::new_deadline(
+            SchedDeadlineParams::new(sched_ms(1), sched_ms(10)),
             false,
-        );
+        ));
         state.start_time = SchedTime::from_raw(5_000);
         state.finish_time = SchedTime::from_raw(15_000);
         // SAFETY: `state` is an unshared local `SchedulerState` with no live references.
@@ -587,18 +530,15 @@ mod tests {
         waiter: &super::super::SchedulerState,
     ) -> (super::super::SchedulerState, EffectiveProfile, EffectiveProfile) {
         let mut target = super::super::SchedulerState::new(BaseProfile::new_fair(16));
-        let params = waiter.effective_profile.deadline();
-        target.inherited_profile_values.uncapped_utilization = params.utilization;
-        target.inherited_profile_values.min_deadline = params.deadline_ns;
-        target.effective_profile.mark_inherited_profile_changed();
-        target.recompute_effective_profile();
-        let old_ep = target.effective_profile;
+        let params = waiter.effective_profile().deadline();
+        let (_, old_ep) = target.set_inherited_profile_values_for_test(InheritedProfileValues {
+            uncapped_utilization: params.utilization,
+            min_deadline: params.deadline_ns,
+            ..InheritedProfileValues::default()
+        });
         assert!(old_ep.is_deadline());
-        target.inherited_profile_values.uncapped_utilization = SchedUtilization::from_raw(0);
-        target.inherited_profile_values.min_deadline = SchedDuration::from_raw(i64::MAX);
-        target.effective_profile.mark_inherited_profile_changed();
-        target.recompute_effective_profile();
-        let new_ep = target.effective_profile;
+        let (_, new_ep) =
+            target.set_inherited_profile_values_for_test(InheritedProfileValues::default());
         assert!(new_ep.is_fair());
         (target, old_ep, new_ep)
     }
@@ -3065,11 +3005,13 @@ mod tests {
             (CpuIdleState::Idle(0), 1),
             (CpuIdleState::Idle(127), 128),
             (CpuIdleState::Idle(u8::MAX), 256),
+            (CpuIdleState::DeepSuspend, u16::MAX),
         ] {
             unittest::expect_eq!(state.to_raw(), raw);
             unittest::expect_true!(CpuIdleState::from_raw(raw) == state);
         }
-        for raw in [257u16, u16::MAX] {
+        // `u16::MAX` encodes `DeepSuspend`, so saturation stops one short of it.
+        for raw in [257u16, u16::MAX - 1] {
             unittest::expect_true!(CpuIdleState::from_raw(raw) == CpuIdleState::Idle(u8::MAX));
         }
         unittest::expect_true!(
@@ -3077,6 +3019,234 @@ mod tests {
                 == CpuIdleState::Active
         );
         unittest::expect_true!(peek_cpu_idle_state(SMP_MAX_CPUS as CpuNum) == CpuIdleState::Active);
+    }
+
+    /// Verifies that `peek_deep_suspend_mask` follows the idle state published for a CPU.
+    #[test]
+    fn test_deep_suspend_mask_follows_idle_state() {
+        // Keep interrupts disabled, so that nothing else runs on this CPU and publishes another
+        // idle state for it meanwhile.
+        let _irqd = InterruptDisableGuard::new();
+        let cpu = curr_cpu_num();
+        let mask = cpu_num_to_mask(cpu);
+        unittest::expect_eq!(0, peek_deep_suspend_mask() & mask);
+        {
+            let _deep_suspend = ScopedCpuDeepSuspend::enter(cpu);
+            unittest::expect_true!(peek_cpu_idle_state(cpu) == CpuIdleState::DeepSuspend);
+            unittest::expect_eq!(mask, peek_deep_suspend_mask() & mask);
+
+            // Passing `idle_mask | deep_suspend_mask` still snapshots `DeepSuspend` for a peer
+            // powered off by a non-idle thread (whose bit is absent from `idle_mask`).
+            let peer_cpu = if cpu == 0 { 1 } else { 0 };
+            let without_mask = snapshot_cpu_idle_states(0, peer_cpu);
+            unittest::expect_true!(without_mask[cpu as usize] == CpuIdleState::Active);
+            let with_mask = snapshot_cpu_idle_states(peek_deep_suspend_mask(), peer_cpu);
+            unittest::expect_true!(with_mask[cpu as usize] == CpuIdleState::DeepSuspend);
+        }
+        unittest::expect_true!(peek_cpu_idle_state(cpu) == CpuIdleState::Active);
+        unittest::expect_eq!(0, peek_deep_suspend_mask() & mask);
+
+        // Any other state clears the CPU from the mask, not only `Active`.
+        set_cpu_idle_state(cpu, CpuIdleState::DeepSuspend);
+        unittest::expect_eq!(mask, peek_deep_suspend_mask() & mask);
+        set_cpu_idle_state(cpu, CpuIdleState::Idle(0));
+        unittest::expect_eq!(0, peek_deep_suspend_mask() & mask);
+        set_cpu_idle_state(cpu, CpuIdleState::Active);
+        unittest::expect_true!(peek_cpu_idle_state(cpu) == CpuIdleState::Active);
+    }
+
+    /// Verifies that `find_target_cpu` itself skips a deep-suspended CPU when it can.
+    #[test]
+    fn test_find_target_cpu_avoids_deep_suspend_cpu() {
+        // `test_avoid_deep_suspend_cpus` covers the rule. This covers that `find_target_cpu`
+        // applies it, without powering anything off: the calling CPU is published as
+        // deep-suspended while interrupts are disabled, so that nothing else can run here and
+        // publish another idle state for it, and a thread that is not in any run queue is placed
+        // directly.
+        unsafe extern "C" fn noop_entry(_arg: *mut core::ffi::c_void) -> i32 {
+            0
+        }
+
+        // Stay on the boot CPU, so that "this CPU" means the same thing throughout.
+        // SAFETY: Kernel unit tests run in normal thread context with no thread lock, scheduler
+        // queue lock, or `ChainLockTransaction` held.
+        let previous_affinity =
+            unsafe { ThreadPtr::current().set_cpu_affinity(cpu_num_to_mask(BOOT_CPU_ID)) };
+        let _restore_affinity = zr::defer(move || {
+            // SAFETY: As above.
+            let _ = unsafe { ThreadPtr::current().set_cpu_affinity(previous_affinity) };
+        });
+        let this_cpu = BOOT_CPU_ID;
+        unittest::assert_eq!(this_cpu, curr_cpu_num());
+        let this_mask = cpu_num_to_mask(this_cpu);
+        let others = peek_active_mask() & mp::get_online_mask() & !this_mask;
+        if others == 0 {
+            kprint::kprintln!("no second CPU, skipping test");
+            return true;
+        }
+        let other_cpu = others.trailing_zeros() as CpuNum;
+        let other_mask = cpu_num_to_mask(other_cpu);
+
+        // A thread that has not been started is not in any run queue, which is what
+        // `find_target_cpu` requires.
+        // SAFETY: A null `t` allocates the `Thread`, `noop_entry` ignores its argument, blocking
+        // is permitted, no `ChainLockTransaction` is active, and the thread is joined below.
+        let t = unittest::unwrap_ok!(unsafe {
+            create_etc(
+                core::ptr::null_mut(),
+                b"find_target_cpu-test",
+                Some(noop_entry),
+                core::ptr::null_mut(),
+                &BaseProfile::new_fair(DEFAULT_PRIORITY),
+                None,
+            )
+        });
+
+        // Places `t` with this CPU published as deep-suspended or not, and returns both the CPU
+        // the placement ran on and the CPU chosen.
+        let place = |deep_suspended: bool| -> (CpuNum, CpuNum) {
+            // SAFETY: `t` is a valid thread that has not been destroyed.
+            let lock = unsafe { &*thread_get_lock(t.as_raw()) };
+            // Holding the thread's lock disables interrupts until the end of this closure.
+            single_chain_lock_guard!(
+                _guard,
+                IRQ_SAVE_OPTION,
+                lock,
+                clt_tag!("test_find_target_cpu_avoids_deep_suspend_cpu")
+            );
+            let current = curr_cpu_num();
+            let _deep_suspend = (deep_suspended && current == this_cpu)
+                .then(|| ScopedCpuDeepSuspend::enter(this_cpu));
+            // SAFETY: `t` is valid and not enqueued in any run queue, its lock is held by
+            // `_guard` with interrupts disabled, and no scheduler's queue lock is held.
+            let chosen = unsafe { Scheduler::find_target_cpu(t.as_raw(), UnblockType::Normal) };
+            (current, chosen)
+        };
+
+        macro_rules! expect_place {
+            ($deep_suspended:expr, $expected:expr) => {{
+                let (ran_on, chosen) = place($deep_suspended);
+                unittest::expect_eq!(this_cpu, ran_on);
+                unittest::expect_eq!($expected, chosen);
+            }};
+        }
+
+        // The thread may run on this CPU or one other, and prefers this one. So this CPU is the
+        // only candidate that honors its soft affinity, and placement must pick it.
+        // SAFETY: `t` is valid, and no thread lock, queue lock or `ChainLockTransaction` is held.
+        unsafe {
+            let _ = t.set_cpu_affinity(this_mask | other_mask);
+            let _ = t.set_soft_cpu_affinity(this_mask);
+        }
+        expect_place!(false, this_cpu);
+        // With this CPU deep-suspended, placement must give up the soft affinity and pick the
+        // other CPU instead.
+        expect_place!(true, other_cpu);
+
+        // A thread that may run nowhere else is still placed on a deep-suspended CPU.
+        // SAFETY: As above.
+        let _ = unsafe { t.set_cpu_affinity(this_mask) };
+        expect_place!(true, this_cpu);
+
+        // Let the thread run and exit.
+        // SAFETY: `t` was created above and has not been resumed, joined or detached; it is
+        // allowed to run on this CPU.
+        let ret = unsafe {
+            t.resume();
+            t.join(InstantMono::INFINITE)
+        };
+        unittest::expect_true!(ret == Ok(0));
+    }
+
+    /// Verifies that placement leaves out deep-suspended CPUs unless the thread has no other CPU.
+    #[test]
+    fn test_avoid_deep_suspend_cpus() {
+        // Nothing is deep-suspended, or nothing the thread can use is.
+        unittest::expect_eq!(avoid_deep_suspend_cpus(0b0111, 0b1111, 0), 0b0111);
+        unittest::expect_eq!(avoid_deep_suspend_cpus(0b0011, 0b0111, 0b1000), 0b0011);
+        // Some of the preferred CPUs are deep-suspended: use the rest of them.
+        unittest::expect_eq!(avoid_deep_suspend_cpus(0b0111, 0b1111, 0b0110), 0b0001);
+        // All of the preferred (soft affinity) CPUs are: fall back to hard affinity.
+        unittest::expect_eq!(avoid_deep_suspend_cpus(0b0110, 0b1111, 0b0110), 0b1001);
+        // Every CPU the thread may use is: it has to be placed on one of them anyway.
+        unittest::expect_eq!(avoid_deep_suspend_cpus(0b0010, 0b0010, 0b0010), 0b0010);
+        unittest::expect_eq!(avoid_deep_suspend_cpus(0b0110, 0b0110, 0b1110), 0b0110);
+    }
+
+    /// Verifies that scheduler mask helpers stay consistent with `avoid_deep_suspend_cpus`.
+    #[test]
+    fn test_deep_suspend_scheduler_masks() {
+        let active_mask = 0b0111;
+        let cpu0 = cpu_num_to_mask(0);
+        let cpu1 = cpu_num_to_mask(1);
+        let cpu2 = cpu_num_to_mask(2);
+
+        // `needs_migration_for_cpu` fast path: when `get_effective_cpu_mask` already includes the
+        // current CPU, `peek_deep_suspend` is not called.
+        let mut state = SchedulerState::new(BaseProfile::new_fair(0));
+        state.hard_affinity = CPU_MASK_ALL;
+        state.soft_affinity = cpu0 | cpu1;
+        let mut peeked = false;
+        unittest::expect_false!(needs_migration_for_cpu(&state, active_mask, cpu0, || {
+            peeked = true;
+            cpu1
+        }));
+        unittest::expect_false!(peeked);
+
+        // `needs_migration_for_cpu` cold path: soft affinity names only deep-suspended `cpu1`,
+        // while hard affinity allows awake `cpu0`. Thread stays on `cpu0` instead of bouncing.
+        state.soft_affinity = cpu1;
+        let mut peeked = false;
+        unittest::expect_false!(needs_migration_for_cpu(&state, active_mask, cpu0, || {
+            peeked = true;
+            cpu1
+        }));
+        unittest::expect_true!(peeked);
+
+        // If `cpu1` is not deep-suspended, soft affinity still asks to migrate off `cpu0`.
+        unittest::expect_true!(needs_migration_for_cpu(&state, active_mask, cpu0, || 0));
+
+        // If hard affinity itself excludes `cpu0`, migration is still required even when `cpu1` is
+        // deep-suspended.
+        state.hard_affinity = cpu1 | cpu2;
+        unittest::expect_true!(needs_migration_for_cpu(&state, active_mask, cpu0, || cpu1));
+
+        // Work stealing (`effective_cpu_mask_avoiding_deep_suspend_raw`) and demand migration
+        // (`effective_cpu_mask_avoiding_deep_suspend`):
+        // - Awake `cpu0` can steal a thread whose soft affinity names only deep-suspended `cpu1`.
+        state.hard_affinity = CPU_MASK_ALL;
+        state.soft_affinity = cpu1;
+        // SAFETY: `state` is a live local value.
+        let steal_mask = unsafe {
+            effective_cpu_mask_avoiding_deep_suspend_raw(&raw const state, active_mask, cpu1)
+        };
+        unittest::expect_eq!(steal_mask, cpu0 | cpu2);
+        unittest::expect_true!((steal_mask & cpu0) != 0);
+
+        // - Demand migration from awake `cpu0` skips deep-suspended peer CPUs (`cpu1 | cpu2`).
+        state.soft_affinity = CPU_MASK_ALL;
+        let demand_candidates =
+            effective_cpu_mask_avoiding_deep_suspend(&state, active_mask, cpu1 | cpu2) & !cpu0;
+        unittest::expect_eq!(demand_candidates, 0);
+
+        // `set_cpu_affinity` (`target_cpu_mask_avoiding_deep_suspend`):
+        // - Setting soft affinity to deep-suspended `cpu1` keeps awake `cpu0` in the target mask.
+        state.hard_affinity = CPU_MASK_ALL;
+        state.soft_affinity = cpu1;
+        let target = target_cpu_mask_avoiding_deep_suspend(&state, active_mask, 4, cpu1);
+        unittest::expect_true!((target & cpu0) != 0);
+
+        // - Widening hard affinity for a thread sitting on deep-suspended `cpu1` drops `cpu1` from
+        //   the target mask so it migrates to an awake CPU instead of staying stranded.
+        state.hard_affinity = cpu0 | cpu1;
+        state.soft_affinity = CPU_MASK_ALL;
+        let target = target_cpu_mask_avoiding_deep_suspend(&state, active_mask, 4, cpu1);
+        unittest::expect_eq!(target, cpu0);
+
+        // - Remaining hard-pinned solely to deep-suspended `cpu1` keeps `cpu1` in the target mask.
+        state.hard_affinity = cpu1;
+        let target = target_cpu_mask_avoiding_deep_suspend(&state, active_mask, 4, cpu1);
+        unittest::expect_eq!(target, cpu1);
     }
 
     /// Verifies `lookup_cpu_idle_placement_info` across topology, race, and config edge cases.
@@ -3203,6 +3373,28 @@ mod tests {
             }),
             553_000,
             true,
+        );
+
+        // Deep-suspended scope peer (`mid_cpu` in `DeepSuspend`, still present in `active_mask`):
+        // treated like an offline peer so `big_cpu` still reports cluster C3 (`553 us`, `true`),
+        // whether or not `mid_cpu`'s bit is set in `idle_mask`.
+        for idle_mask in [both_mask, big_mask] {
+            expect_idle_info!(
+                lookup_cpu_idle_placement_info(&domain_set, big_cpu, both_mask, idle_mask, |c| {
+                    if c == big_cpu { CpuIdleState::Idle(2) } else { CpuIdleState::DeepSuspend }
+                }),
+                553_000,
+                true,
+            );
+        }
+
+        // Candidate CPU itself in `DeepSuspend`: `entered_idle_states` returns `None` -> `ZERO`.
+        expect_idle_info!(
+            lookup_cpu_idle_placement_info(&domain_set, big_cpu, both_mask, both_mask, |_| {
+                CpuIdleState::DeepSuspend
+            }),
+            0,
+            false,
         );
 
         // Registered domain with empty `idle_states: &[]` returns `ZERO`.

@@ -43,7 +43,7 @@ use core::cell::Cell;
 use core::convert::Infallible;
 use core::ffi::c_void;
 use core::marker::PhantomData;
-use core::mem::{self, ManuallyDrop, MaybeUninit, align_of, offset_of, size_of};
+use core::mem::{self, ManuallyDrop, MaybeUninit, offset_of, size_of};
 use core::ops::{ControlFlow, Deref};
 use core::pin::Pin;
 use core::ptr::{self, NonNull};
@@ -62,8 +62,6 @@ use lazy_init::LazyInit;
 use pin_init::{
     PinInit, pin_data, pin_init, pin_init_from_closure, stack_pin_init, stack_try_pin_init,
 };
-use vm_constants_rs as constants;
-use vm_cow_pages_bindings as bindings;
 use zr::Opaque;
 use zx_status::Status;
 use zx_types::{
@@ -110,7 +108,6 @@ define_kcounter!(
 /// Arithmetic methods assume that callers have validated the range (e.g. via
 /// [`VmCowRange::is_bounded_by`]) so that `offset + len` and any transformations do not overflow
 /// or underflow `u64`.
-#[repr(C)]
 #[must_use]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct VmCowRange {
@@ -184,36 +181,6 @@ impl VmCowRange {
         ::range_check::in_range_max(self.offset, self.len, max)
     }
 }
-
-impl From<bindings::VmCowRange> for VmCowRange {
-    #[inline]
-    fn from(bindings_range: bindings::VmCowRange) -> Self {
-        Self::new(bindings_range.offset, bindings_range.len)
-    }
-}
-
-impl From<VmCowRange> for bindings::VmCowRange {
-    #[inline]
-    fn from(range: VmCowRange) -> Self {
-        Self { offset: range.offset, len: range.len }
-    }
-}
-
-::zr::static_assert!(core::mem::size_of::<VmCowRange>() == 16);
-::zr::static_assert!(
-    core::mem::size_of::<VmCowRange>() == core::mem::size_of::<bindings::VmCowRange>()
-);
-::zr::static_assert!(core::mem::align_of::<VmCowRange>() == 8);
-::zr::static_assert!(
-    core::mem::align_of::<VmCowRange>() == core::mem::align_of::<bindings::VmCowRange>()
-);
-::zr::static_assert!(
-    core::mem::offset_of!(VmCowRange, offset)
-        == core::mem::offset_of!(bindings::VmCowRange, offset)
-);
-::zr::static_assert!(
-    core::mem::offset_of!(VmCowRange, len) == core::mem::offset_of!(bindings::VmCowRange, len)
-);
 
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2150,8 +2117,8 @@ unsafe impl fbl::PtrTraits for UnmanagedCowPtr {
 
 /// A copy-on-write page hierarchy.
 ///
-/// `repr(C)` because `VmCowPages` is used in `extern "C"` signatures, C++ reads `ref_count` at
-/// offset 0, and the explicit field order below controls layout.
+/// `repr(C)` because `VmCowPages` is used in `extern "C"` signatures and the explicit field
+/// order below controls layout (including keeping `canary` directly after `ref_count`).
 ///
 /// # Pinning invariants
 ///
@@ -2349,14 +2316,6 @@ pub struct VmCowPages {
     lock_order: u64,
 }
 
-// C++ uses the reference count at the start of a `VmCowPages` as `fbl::RefCounted`, and its lock
-// as `Lock<CriticalMutex>`.
-::zr::static_assert!(offset_of!(VmCowPages, ref_count) == 0);
-::zr::static_assert!(size_of::<RefCounted>() == bindings::kVmCowPagesRefCountedSize);
-::zr::static_assert!(align_of::<RefCounted>() == bindings::kVmCowPagesRefCountedAlign);
-::zr::static_assert!(cfg!(debug_assertions) == constants::kRefCountedAdoptionValidator);
-::zr::static_assert!(size_of::<VmCowPagesLock>() == bindings::kVmCowPagesLockSize);
-::zr::static_assert!(align_of::<VmCowPagesLock>() == bindings::kVmCowPagesLockAlign);
 // The canary directly follows the reference count, with no padding between them.
 ::zr::static_assert!(offset_of!(VmCowPages, canary) == size_of::<RefCounted>());
 // The discardable tracker is boxed so that it only costs a pointer in a `VmCowPages` that is not
@@ -2432,25 +2391,13 @@ bitflags! {
     }
 }
 
-::zr::static_assert!(VmCowPagesOptions::NONE.bits() == bindings::VmCowPagesOptions_kNone);
-::zr::static_assert!(
-    VmCowPagesOptions::USER_PAGER_BACKED_ROOT.bits()
-        == bindings::VmCowPagesOptions_kUserPagerBackedRoot
-);
-::zr::static_assert!(
-    VmCowPagesOptions::PAGE_SOURCE_ROOT.bits() == bindings::VmCowPagesOptions_kPageSourceRoot
-);
-::zr::static_assert!(
-    VmCowPagesOptions::CANNOT_DECOMMIT_ZERO_PAGES.bits()
-        == bindings::VmCowPagesOptions_kCannotDecommitZeroPages
-);
-// The options that C++ can name do not overlap the internal-only ones, which `create` and
+// The external options do not overlap the internal-only ones, which `create` and
 // `create_external` reject.
 ::zr::static_assert!(
     (VmCowPagesOptions::INTERNAL_ONLY_MASK.bits()
-        & (bindings::VmCowPagesOptions_kUserPagerBackedRoot
-            | bindings::VmCowPagesOptions_kPageSourceRoot
-            | bindings::VmCowPagesOptions_kCannotDecommitZeroPages))
+        & (VmCowPagesOptions::USER_PAGER_BACKED_ROOT.bits()
+            | VmCowPagesOptions::PAGE_SOURCE_ROOT.bits()
+            | VmCowPagesOptions::CANNOT_DECOMMIT_ZERO_PAGES.bits()))
         == 0
 );
 
@@ -2514,7 +2461,7 @@ unsafe impl Send for VmCowPages {}
 // - `ref_count` (`fbl::RefCounted`), `ever_pinned` and `pending_child_range_updates` use atomic
 //   operations.
 // - `lock`: `KMutex<VmCowPagesLockClass, TrackedCriticalMutex>` is `Sync`, internally
-//   synchronizing concurrent lock acquisitions across Rust and C++.
+//   synchronizing concurrent lock acquisitions.
 // - Every `KCell<_, VmCowPagesLockClass>` field (`children_list_len`, `pinned_page_count`,
 //   `reclamation_event_count`, `high_priority_count`, `pager_stats_modified`, `life_cycle`,
 //   `size`, `parent_offset`, `parent_limit`, `root_parent_offset`,
@@ -3892,7 +3839,7 @@ impl VmCowPages {
         self.page_list_locked(guard.token()).lookup(offset).is_some_and(|p| p.is_reference())
     }
 
-    /// Simulates the first half of `ReclaimPageForCompression` by swapping the resident page at
+    /// Simulates the first half of `reclaim_page_for_compression` by swapping the resident page at
     /// `offset` for `compressor`'s temporary reference and removing the page from the page queues.
     ///
     /// # Safety
@@ -3968,11 +3915,6 @@ impl VmCowPages {
         &self,
     ) -> impl PinInit<KMutexGuard<'_, VmCowPagesLockClass, TrackedCriticalMutex>, Infallible> {
         self.lock_ref().lock()
-    }
-
-    #[inline]
-    fn lock_raw(&self) -> *mut VmCowPagesLock {
-        (&raw const self.lock).cast_mut()
     }
 
     #[inline]
@@ -4873,7 +4815,7 @@ impl VmCowPages {
         // If the new page is different from the original page, then we must remove the original
         // page from any mappings that reference this node or its descendants. We must also unmap
         // if `page_owner` has a pending child range update (e.g. a concurrent
-        // `ReclaimPageForCompression` whose deferred unmap has not yet run), as `page` may have
+        // `reclaim_page_for_compression` whose deferred unmap has not yet run), as `page` may have
         // been freshly decompressed from a temporary reference while our mappings still point to
         // the old page being reclaimed.
         let do_range_update =
@@ -5006,7 +4948,7 @@ impl VmCowPages {
             )
         };
 
-        // If `marker_owner` has a pending child range update (e.g. a concurrent `DedupZeroPage`
+        // If `marker_owner` has a pending child range update (e.g. a concurrent `dedup_zero_page`
         // whose deferred unmap has not yet run), mappings of `self` may still point to the old
         // page rather than the shared zero page, so perform a full `Unmap` instead of
         // `UnmapZeroPage`.
@@ -6054,9 +5996,9 @@ impl VmCowPages {
             } else if p.is_reference() {
                 // Regular compressed references can stay compressed (decompression will clean and
                 // invalidate if needed). A temporary reference represents an in-flight
-                // `ReclaimPageForCompression` that dropped the VMO lock; convert it back to a real
-                // page via `move_reference` so it is cleaned/invalidated now and the concurrent
-                // compression discards its result upon reacquiring the lock.
+                // `reclaim_page_for_compression` that dropped the VMO lock; convert it back to a
+                // real page via `move_reference` so it is cleaned/invalidated now and the
+                // concurrent compression discards its result upon reacquiring the lock.
                 let compression = compression.get_or_insert_with(|| {
                     pmm::node().get_page_compression().expect("compression must be present")
                 });
@@ -7699,10 +7641,10 @@ impl VmCowPages {
             self.set_not_pinned_locked(token, page, offset);
         }
         // `make_page_from_reference` decompressed into `page` through the cached physmap. If this
-        // VMO has a non-cached mapping policy (e.g. transitioned via `SetMappingCachePolicy` while
-        // compressed), clean and invalidate `page` so uncached mappings observe the decompressed
-        // contents instead of stale physical DRAM and dirty physmap cache lines cannot later
-        // clobber uncached writes.
+        // VMO has a non-cached mapping policy (e.g. transitioned via `set_mapping_cache_policy`
+        // while compressed), clean and invalidate `page` so uncached mappings observe the
+        // decompressed contents instead of stale physical DRAM and dirty physmap cache lines
+        // cannot later clobber uncached writes.
         // SAFETY: Per `# Safety`, `token` witnesses ownership of `self`'s own lock, and we only
         // read the mapping cache policy without calling `RefPtr::from_ref` or `RefPtr::add_ref`.
         if let Some(paged) = unsafe { self.get_paged_backlink_locked(token) }
@@ -8052,33 +7994,6 @@ unsafe fn unlink_discardable_tracker(cow: &VmCowPages, tracker: Pin<&Discardable
     // SAFETY: Per `# Safety`, `tracker` is the discardable tracker of `cow`, and `guard` holds
     // `cow.lock()`.
     unsafe { tracker.remove_from_discardable_list_locked(guard.as_mut().token_mut()) };
-}
-
-/// Destroys and frees `cow`, on behalf of the `fbl::RefPtr` that released the last reference to
-/// it.
-///
-/// See `VmCowPages::recycle` for the context that the last reference to a discardable node must
-/// be released in.
-///
-/// # Safety
-///
-/// `cow` must point to a `VmCowPages` whose reference count has reached zero, and which is not
-/// used afterwards. The pointer may have any provenance.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn rust_vm_cow_pages_recycle(cow: NonNull<VmCowPages>) {
-    // SAFETY: Per `# Safety`, `cow` is a `VmCowPages` that has no references left and is not used
-    // afterwards. Every `VmCowPages` is constructed in place by `RefPtr::pin_init`, so it is one
-    // that `VmCowPages::recycle` can free, through a pointer of any provenance. `VmCowPages` is
-    // `Send`.
-    unsafe { VmCowPages::recycle(cow) };
-}
-
-/// Returns a raw pointer to the lock of `this`.
-#[unsafe(no_mangle)]
-#[expect(unused_attributes, reason = "emit LLVM inlinehint for cross-language ThinLTO")]
-#[inline]
-extern "C" fn rust_vm_cow_pages_lock(this: &VmCowPages) -> *mut VmCowPagesLock {
-    this.lock_raw()
 }
 
 /// Consumes an owned `VmCowPages` reference (as returned by

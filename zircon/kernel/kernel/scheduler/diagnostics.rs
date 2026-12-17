@@ -4,14 +4,15 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-use super::profile::{EffectiveProfile, SchedDiscipline};
+use super::profile::{SchedDiscipline, SchedulerState};
 use super::{
     QueueLockBusy, QueueLockGuard, QueueLockIrqSaveGuard, RawFileWriter, SchedDuration, SchedTime,
     SchedUtilization, SchedWeight, Scheduler, cpu_stats_get, peek_is_idle, scheduler_get,
-    thread_name,
+    thread_get_lock, thread_name,
 };
 use crate::kconcurrent::{
-    ChainLockTransaction, DONE, NO_IRQ_SAVE_OPTION, TransactionResult, clt_tag,
+    AllowFinalized, ChainLockTransaction, DONE, NO_IRQ_SAVE_OPTION, RecordBackoff,
+    TransactionResult, clt_tag,
 };
 use crate::kernel::percpu::PerCpu;
 use crate::kernel::stats::CpuStats;
@@ -22,11 +23,6 @@ use core::fmt::Write;
 use core::mem::MaybeUninit;
 use fbl::NameArray;
 use zx_types::ZX_MAX_NAME_LEN;
-#[cfg(scheduler_extra_invariant_validation)]
-use {
-    super::thread_get_lock,
-    crate::kconcurrent::{AllowFinalized, RecordBackoff},
-};
 
 /// Returns the CPU stats for the given CPU number, forward projected to account for idle or
 /// normalized busy time elapsed since the last relevant state change.
@@ -53,20 +49,12 @@ impl Scheduler {
     /// holding the `chainlock_transaction_token` capability).
     pub unsafe fn validate_invariants_unconditional(&self) {
         let observe_fair_thread = |t: *const Thread| {
-            // We are holding the scheduler's queue lock, and observing threads which
-            // are either active, or members of our queues, so it is OK for us to
-            // read a thread's effective profile discipline, even though we don't
-            // explicitly hold the thread's lock. Other fields of the effective
-            // profile (the dirty flags) may be written by a CPU holding only the
-            // thread's lock, so no reference to the profile is formed here.
-            //
-            // SAFETY: `t` is a valid thread which is active in, or queued on, this
-            // scheduler, and `queue_lock_` is held, which keeps its effective
-            // profile weight stable.
+            // SAFETY: `t` is associated with this scheduler and `queue_lock_` excludes profile
+            // writers; `profile_ref` borrows only `profile` without forming `&SchedulerState`.
             let discipline = unsafe {
-                EffectiveProfile::discipline_raw(
-                    &raw const (*Thread::scheduler_state_raw(t)).effective_profile,
-                )
+                SchedulerState::profile_ref(Thread::scheduler_state_raw(t))
+                    .effective_profile()
+                    .discipline()
             };
             assert!(
                 discipline == SchedDiscipline::Fair,
@@ -75,55 +63,29 @@ impl Scheduler {
                 unsafe { Thread::tid_ptr(t) }
             );
 
-            // If we have dirty tracking enabled for effective profiles (only enabled in
-            // builds with extra scheduler state validation enabled) we can try to make
-            // some extra checks.
-            //
-            // 1) If we know that the current base profile is clean, we can assert that
-            //    the base profile is fair.
-            // 2) If we know that the current IPVs are clean, we can assert that the IPV
-            //    utilization is zero.
-            //
-            // In order to safely observe these things, however, we need to be holding
-            // the thread's lock. Threads can change their base profile or IPVs (and
-            // the flags which indicate if they are dirty or nor) while only holding
-            // their lock. They do not need to be holding the scheduler's queue lock if
-            // the thread happens to be running or ready.
-            //
-            // So, _try_ to get the thread's lock if we don't already hold it, and if we
-            // succeed, go ahead a perform our checks. If we fail to get the lock for
-            // any reason, just skip the checks this time.
-            #[cfg(scheduler_extra_invariant_validation)]
+            // Verify that `base_profile` and `inherited_profile_values` agree with the fair
+            // effective profile whenever we can observe them under `t`'s lock.
             {
                 // Requires `t`'s lock to be held by the current CPU.
                 let extra_checks = |t: *const Thread| {
-                    // SAFETY: `t` is valid and its lock is held by the current CPU (it
-                    // was either already held, or acquired below), so the base profile,
-                    // inherited profile values, and dirty flags cannot change while this
-                    // reference is live. The reference is formed only after the lock is
-                    // held.
+                    // SAFETY: `t` is valid and both `queue_lock_` and `t`'s lock are held.
                     let ss = unsafe { &*Thread::scheduler_state_raw(t) };
-                    let ep = &ss.effective_profile;
-                    let bp = &ss.base_profile;
-                    let ipv = &ss.inherited_profile_values;
+                    let bp = ss.base_profile();
+                    let ipv = ss.inherited_profile_values();
 
-                    if (ep.dirty_flags & EffectiveProfile::DIRTY_FLAG_BASE_DIRTY) == 0 {
-                        assert!(
-                            bp.is_fair(),
-                            "Fair thread {} has clean, but non-fair, base profile",
-                            // SAFETY: `t` is valid.
-                            unsafe { Thread::tid_ptr(t) }
-                        );
-                    }
-                    if (ep.dirty_flags & EffectiveProfile::DIRTY_FLAG_INHERITED_DIRTY) == 0 {
-                        assert!(
-                            ipv.uncapped_utilization == SchedUtilization::from_raw(0),
-                            "Fair thread {} has clean IPV, but non-zero inherited utilization ({})",
-                            // SAFETY: `t` is valid.
-                            unsafe { Thread::tid_ptr(t) },
-                            ipv.uncapped_utilization.raw_value()
-                        );
-                    }
+                    assert!(
+                        bp.is_fair(),
+                        "Fair thread {} has non-fair base profile",
+                        // SAFETY: `t` is valid.
+                        unsafe { Thread::tid_ptr(t) }
+                    );
+                    assert!(
+                        ipv.uncapped_utilization == SchedUtilization::from_raw(0),
+                        "Fair thread {} has non-zero inherited utilization ({})",
+                        // SAFETY: `t` is valid.
+                        unsafe { Thread::tid_ptr(t) },
+                        ipv.uncapped_utilization.raw_value()
+                    );
                 };
 
                 // SAFETY: The caller guarantees that a `ChainLockTransaction` is active
@@ -137,7 +99,7 @@ impl Scheduler {
                     extra_checks(t);
                 } else if lock.try_acquire_with_options(
                     AllowFinalized::Yes,
-                    RecordBackoff::Yes,
+                    RecordBackoff::No,
                     &token,
                 ) {
                     extra_checks(t);
@@ -147,14 +109,11 @@ impl Scheduler {
         };
 
         let observe_deadline_thread = |t: *const Thread| {
-            // See above for the locking rules for accessing the pieces of effective
-            // profile.
-            //
             // SAFETY: See `observe_fair_thread`.
             let discipline = unsafe {
-                EffectiveProfile::discipline_raw(
-                    &raw const (*Thread::scheduler_state_raw(t)).effective_profile,
-                )
+                SchedulerState::profile_ref(Thread::scheduler_state_raw(t))
+                    .effective_profile()
+                    .discipline()
             };
             assert!(
                 discipline == SchedDiscipline::Deadline,
@@ -163,28 +122,24 @@ impl Scheduler {
                 unsafe { Thread::tid_ptr(t) }
             );
 
-            #[cfg(scheduler_extra_invariant_validation)]
             {
                 // Requires `t`'s lock to be held by the current CPU.
                 let extra_checks = |t: *const Thread| {
                     // SAFETY: See `observe_fair_thread`.
                     let ss = unsafe { &*Thread::scheduler_state_raw(t) };
-                    let ep = &ss.effective_profile;
-                    let bp = &ss.base_profile;
-                    let ipv = &ss.inherited_profile_values;
+                    let bp = ss.base_profile();
+                    let ipv = ss.inherited_profile_values();
 
-                    if ep.dirty_flags == EffectiveProfile::DIRTY_FLAG_CLEAN {
-                        assert!(
-                            bp.is_deadline()
-                                || (ipv.uncapped_utilization > SchedUtilization::from_raw(0)),
-                            "Deadline thread {} has a clean effective profile, but neither a \
-                             deadline base profile ({}), nor a non-zero inherited utilization ({})",
-                            // SAFETY: `t` is valid.
-                            unsafe { Thread::tid_ptr(t) },
-                            if bp.is_fair() { "Fair" } else { "Deadline" },
-                            ipv.uncapped_utilization.raw_value()
-                        );
-                    }
+                    assert!(
+                        bp.is_deadline()
+                            || (ipv.uncapped_utilization > SchedUtilization::from_raw(0)),
+                        "Deadline thread {} has neither a deadline base profile ({}) nor a \
+                         non-zero inherited utilization ({})",
+                        // SAFETY: `t` is valid.
+                        unsafe { Thread::tid_ptr(t) },
+                        if bp.is_fair() { "Fair" } else { "Deadline" },
+                        ipv.uncapped_utilization.raw_value()
+                    );
                 };
 
                 // SAFETY: See `observe_fair_thread`.
@@ -195,7 +150,7 @@ impl Scheduler {
                     extra_checks(t);
                 } else if lock.try_acquire_with_options(
                     AllowFinalized::Yes,
-                    RecordBackoff::Yes,
+                    RecordBackoff::No,
                     &token,
                 ) {
                     extra_checks(t);
@@ -223,13 +178,11 @@ impl Scheduler {
         // SAFETY: `queue_lock_` is held, synchronizing access to `active_thread`.
         let active_thread = unsafe { (*self.state.get()).active_thread };
         assert!(!active_thread.is_null());
-        // SAFETY: `active_thread` is non-null and is active on this scheduler, so
-        // reading its effective profile discipline under `queue_lock_` is safe (see
-        // above).
+        // SAFETY: `active_thread` is active on this scheduler and `queue_lock_` is held.
         let active_discipline = unsafe {
-            EffectiveProfile::discipline_raw(
-                &raw const (*Thread::scheduler_state_raw(active_thread)).effective_profile,
-            )
+            SchedulerState::profile_ref(Thread::scheduler_state_raw(active_thread))
+                .effective_profile()
+                .discipline()
         };
         if active_discipline == SchedDiscipline::Fair {
             observe_fair_thread(active_thread);
@@ -468,13 +421,10 @@ impl Scheduler {
         thread: *const Thread,
         is_active: bool,
     ) {
-        // SAFETY: `thread` is associated with this scheduler and `queue_lock_` is held.
-        // We project fields through raw pointers rather than forming `&SchedulerState`
-        // or `&EffectiveProfile` because `dirty_flags` and profile inputs may be
-        // written concurrently under `thread`'s lock alone.
+        // SAFETY: `thread` is associated with this scheduler and `queue_lock_` is held, excluding
+        // profile writers; `profile_ref` borrows only `profile` without forming `&SchedulerState`.
         let (
-            discipline,
-            weight,
+            ep,
             raw_start_time,
             raw_finish_time,
             time_slice_ns,
@@ -483,14 +433,13 @@ impl Scheduler {
             effective_period,
         ) = unsafe {
             let state = Thread::scheduler_state_raw(thread);
-            let ep = &raw const (*state).effective_profile;
+            let ep = *SchedulerState::profile_ref(state).effective_profile();
             let raw_start_time = (*state).start_time;
             let raw_finish_time = (*state).finish_time;
             let time_slice_ns = (*state).time_slice_ns;
             let time_slice_used_ns = (*state).time_slice_used_ns;
             (
-                EffectiveProfile::discipline_raw(ep),
-                (*ep).weight,
+                ep,
                 raw_start_time,
                 raw_finish_time,
                 time_slice_ns,
@@ -505,7 +454,7 @@ impl Scheduler {
         let name = unsafe { thread_name(thread) };
         let prefix = if is_active { "->" } else { "  " };
         let mut writer = RawFileWriter(output_target);
-        if discipline == SchedDiscipline::Fair {
+        if ep.discipline() == SchedDiscipline::Fair {
             // A fair thread that is the active thread has start and finish
             // times on the monotonic timeline. All fair threads in run queues
             // have start and finish times on the variable timeline. Display all
@@ -528,7 +477,7 @@ impl Scheduler {
                 "\t{} name={} weight={} start={} finish={} ts={} ema={} T_e={}",
                 prefix,
                 name,
-                weight,
+                ep.weight,
                 start_time.raw_value(),
                 finish_time.raw_value(),
                 remaining_time_slice_ns.raw_value(),
@@ -536,14 +485,8 @@ impl Scheduler {
                 effective_period.raw_value(),
             );
         } else {
-            // SAFETY: `thread` is a valid deadline thread associated with this scheduler
-            // and `queue_lock_` is held.
-            let (deadline, is_critical) = unsafe {
-                let state = Thread::scheduler_state_raw(thread);
-                let ep = &raw const (*state).effective_profile;
-                (EffectiveProfile::deadline_raw(ep), self.is_critical_deadline_thread(thread))
-            };
-            let critical_str = if is_critical { "critical" } else { "" };
+            let deadline = ep.deadline();
+            let critical_str = if ep.critical { "critical" } else { "" };
             let _ = writeln!(
                 writer,
                 "\t{} name={} deadline=({}, {}) start= {} finish= {} ts= {} ema= {} T_e= {} {}",

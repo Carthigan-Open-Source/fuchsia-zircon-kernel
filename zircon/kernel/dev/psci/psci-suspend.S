@@ -15,6 +15,9 @@
 // LINT.IfChange(psci_system_suspend)
 #define PSCI64_SYSTEM_SUSPEND 0xC400000E
 // LINT.ThenChange(//zircon/kernel/dev/psci/psci.rs:psci_system_suspend)
+// LINT.IfChange(psci_cpu_off)
+#define PSCI64_CPU_OFF 0x84000002
+// LINT.ThenChange(//zircon/kernel/dev/psci/psci.rs:psci_cpu_off)
 
 // TODO(https://fxbug.dev/417553411): See about saving/restoring other
 // architectural state including, sctlr2_el1 and tcr2_el1.
@@ -41,9 +44,10 @@
   mrs x15, tpidrro_el0
   mrs x16, tpidr_el0
   // Note: Vector/SVE registers (Z0-Z31, P0-P15, FFR) are not saved here because
-  // PSCI CPU/system suspend is only invoked from kernel-only threads
-  // (platform_suspend_cpu and platform_suspend_system assert user_thread == nullptr),
-  // after any user thread's FP/SVE state has already been saved on context switch.
+  // PSCI CPU/system suspend and resumable CPU off are only invoked from
+  // kernel-only threads (platform_suspend_cpu, platform_suspend_system and
+  // platform_suspend_off_cpu assert user_thread == nullptr), after any user
+  // thread's FP/SVE state has already been saved on context switch.
   mov x17, xzr
   tbz x9, #16, 0f
   // zcr_el1 (S3_0_c1_c2_0)
@@ -144,9 +148,45 @@
   ret
 .end_function
 
+// Declared in psci.rs as:
+// fn psci_do_cpu_off(psci_call: PsciCallProc,
+//                    context: *mut PsciCpuResumeContext) -> i64;
+.function psci_do_cpu_off, global
+  // x0 - psci_call
+  // x1 - context
+  save_resume_context x1
+
+  // We're about to call psci_call(PSCI64_CPU_OFF, 0, 0, 0), which only returns
+  // if the call fails.  If it succeeds, this CPU is later powered on (CPU_ON)
+  // at |arm64_secondary_resume_start| with |context|, and |psci_do_resume|
+  // returns to *our* caller.  Before issuing the call, stash the lr on the
+  // stack so that we can restore it after a failed call returns and then
+  // return to our caller.
+  mov x5, x0
+  movlit w0, PSCI64_CPU_OFF
+  mov x1, xzr
+  mov x2, xzr
+  mov x3, xzr
+  push_regs lr, xzr
+  blr x5
+  pop_regs lr, xzr
+  // The call returned, so it failed.  A successful resume returns 1 to our
+  // caller directly from |psci_do_resume|, bypassing this code, so nothing
+  // returned from here may be greater than zero.
+  //
+  // CPU_OFF is an SMC32 function so, per SMCCC, its result is returned in W0
+  // and the upper 32 bits of X0 are UNDEFINED.  Sign extend W0 so that a
+  // failure status (e.g. PSCI_DENIED) is returned as such.  Anything else in
+  // W0 (zero or positive, which is not a PSCI error) is returned as zero.
+  sxtw x0, w0
+  cmp w0, #0
+  csel x0, xzr, x0, ge
+  ret
+.end_function
+
 // Not declared in Rust; called from secondary.S on the arm64_secondary_resume_start
-// path, with the PsciCpuResumeContext (psci.rs) that psci_do_suspend or
-// psci_do_system_suspend filled, as if declared:
+// path, with the PsciCpuResumeContext (psci.rs) that psci_do_suspend,
+// psci_do_system_suspend or psci_do_cpu_off filled, as if declared:
 // fn psci_do_resume(context: *mut PsciCpuResumeContext);
 //
 // Caller is expected to have enabled caches and mmu (including setting up

@@ -16,6 +16,7 @@
 class InterruptDispatcher;
 
 extern "C" {
+void cpp_interrupt_dispatcher_delete(Dispatcher* disp);
 
 InterruptDispatcher* cpp_interrupt_dispatcher_create(uint32_t flags, uint32_t options);
 
@@ -26,15 +27,14 @@ void rust_interrupt_dispatcher_state_destroy(void* state);
 
 }  // extern "C"
 
-class InterruptDispatcher final : public Dispatcher, public fbl::Recyclable<InterruptDispatcher> {
+class InterruptDispatcher final : private fbl::Recyclable<InterruptDispatcher> {
+  DECLARE_DISPATCHER(InterruptDispatcher)
+
  public:
-  ~InterruptDispatcher() final;
+  ~InterruptDispatcher();
   InterruptDispatcher& operator=(const InterruptDispatcher&) = delete;
 
  private:
-  friend class fbl::Recyclable<InterruptDispatcher>;
-  void fbl_recycle() { Dispatcher::fbl_recycle(); }
-
   friend InterruptDispatcher* cpp_interrupt_dispatcher_create(uint32_t flags, uint32_t options);
 
   InterruptDispatcher(uint32_t flags, uint32_t options);

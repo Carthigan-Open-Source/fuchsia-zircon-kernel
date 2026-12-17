@@ -10,6 +10,7 @@
 #include <lib/object-constants.h>
 #include <zircon/types.h>
 
+#include <fbl/macros.h>
 #include <kernel/ffi.h>
 #include <object/dispatcher.h>
 #include <object/handle.h>
@@ -17,6 +18,7 @@
 class IommuDispatcher;
 
 extern "C" {
+void cpp_iommu_dispatcher_delete(Dispatcher* disp);
 zx_status_t cpp_iommu_dispatcher_create(
     const void* iommu, ffi::Uninitialized<KernelHandle<IommuDispatcher>>* handle_out);
 
@@ -24,14 +26,13 @@ void rust_iommu_dispatcher_state_init(void* state, const IommuDispatcher* disp, 
 void rust_iommu_dispatcher_state_destroy(void* state);
 }
 
-class IommuDispatcher final : public Dispatcher, public fbl::Recyclable<IommuDispatcher> {
+class IommuDispatcher final : private fbl::Recyclable<IommuDispatcher> {
+  DECLARE_DISPATCHER(IommuDispatcher)
+
  public:
-  ~IommuDispatcher() final;
+  ~IommuDispatcher();
 
  private:
-  friend class fbl::Recyclable<IommuDispatcher>;
-  void fbl_recycle() { Dispatcher::fbl_recycle(); }
-
   friend zx_status_t cpp_iommu_dispatcher_create(
       const void* iommu, ffi::Uninitialized<KernelHandle<IommuDispatcher>>* handle_out);
 

@@ -410,10 +410,6 @@ struct Thread : public ChainLockable {
   // Rust would create a build cycle. Instead, `//zircon/kernel/kernel/thread/mod.rs` statically
   // asserts that the Rust types match `ThreadSchedulerStateStorage` and
   // `ThreadSchedulerQueueStateStorage` in size and alignment.
-  //
-  // Invariant: `SchedulerState` must keep the same size and alignment with and without
-  // `scheduler_extra_invariant_validation` (`EffectiveProfile::dirty_flags` currently fits in
-  // `EffectiveProfile`'s trailing padding).
   static constexpr size_t kSchedulerStateSize = 248;
   static constexpr size_t kSchedulerStateAlign = 8;
   static constexpr size_t kSchedulerQueueStateSize = 40;

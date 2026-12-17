@@ -10,6 +10,7 @@
 #include <lib/object-constants.h>
 #include <zircon/types.h>
 
+#include <fbl/macros.h>
 #include <kernel/ffi.h>
 #include <object/dispatcher.h>
 #include <object/handle.h>
@@ -17,6 +18,7 @@
 class PagerDispatcher;
 
 extern "C" {
+void cpp_pager_dispatcher_delete(Dispatcher* disp);
 zx_status_t cpp_pager_dispatcher_create(
     ffi::Uninitialized<KernelHandle<PagerDispatcher>>* handle_out);
 
@@ -24,14 +26,13 @@ void rust_pager_dispatcher_state_init(void* state, const PagerDispatcher* disp);
 void rust_pager_dispatcher_state_destroy(void* state);
 }
 
-class PagerDispatcher final : public Dispatcher, public fbl::Recyclable<PagerDispatcher> {
+class PagerDispatcher final : private fbl::Recyclable<PagerDispatcher> {
+  DECLARE_DISPATCHER(PagerDispatcher)
+
  public:
-  ~PagerDispatcher() final;
+  ~PagerDispatcher();
 
  private:
-  friend class fbl::Recyclable<PagerDispatcher>;
-  void fbl_recycle() { Dispatcher::fbl_recycle(); }
-
   friend zx_status_t cpp_pager_dispatcher_create(
       ffi::Uninitialized<KernelHandle<PagerDispatcher>>* handle_out);
 

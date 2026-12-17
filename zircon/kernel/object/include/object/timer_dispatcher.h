@@ -17,6 +17,7 @@
 class TimerDispatcher;
 
 extern "C" {
+void cpp_timer_dispatcher_delete(Dispatcher* disp);
 
 zx_status_t cpp_timer_dispatcher_create(
     uint32_t options, zx_clock_t clock_id,
@@ -28,14 +29,13 @@ void rust_timer_dispatcher_state_destroy(void* state);
 
 }  // extern "C"
 
-class TimerDispatcher final : public Dispatcher, public fbl::Recyclable<TimerDispatcher> {
+class TimerDispatcher final : private fbl::Recyclable<TimerDispatcher> {
+  DECLARE_DISPATCHER(TimerDispatcher)
+
  public:
-  ~TimerDispatcher() final;
+  ~TimerDispatcher();
 
  private:
-  friend class fbl::Recyclable<TimerDispatcher>;
-  void fbl_recycle() { Dispatcher::fbl_recycle(); }
-
   friend zx_status_t cpp_timer_dispatcher_create(
       uint32_t options, zx_clock_t clock_id,
       ffi::Uninitialized<KernelHandle<TimerDispatcher>>* handle_out);

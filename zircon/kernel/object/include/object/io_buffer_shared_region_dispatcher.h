@@ -8,6 +8,7 @@
 #define ZIRCON_KERNEL_OBJECT_INCLUDE_OBJECT_IO_BUFFER_SHARED_REGION_DISPATCHER_H_
 
 #include <lib/object-constants.h>
+#include <sys/types.h>
 #include <zircon/types.h>
 
 #include <fbl/ref_ptr.h>
@@ -20,23 +21,22 @@ class VmObjectPaged;
 class IoBufferSharedRegionDispatcher;
 
 extern "C" {
+void cpp_io_buffer_shared_region_dispatcher_delete(Dispatcher* disp);
 zx_status_t cpp_io_buffer_shared_region_dispatcher_create(
     const fbl::RefPtr<VmObjectPaged>& vmo, const fbl::RefPtr<VmMapping>& mapping, vaddr_t base,
     ffi::Uninitialized<KernelHandle<IoBufferSharedRegionDispatcher>>* handle_out);
 }
 
 class IoBufferSharedRegionDispatcher final
-    : public Dispatcher,
-      public fbl::Recyclable<IoBufferSharedRegionDispatcher> {
+    : private fbl::Recyclable<IoBufferSharedRegionDispatcher> {
+  DECLARE_DISPATCHER(IoBufferSharedRegionDispatcher)
+
  public:
   explicit IoBufferSharedRegionDispatcher(const fbl::RefPtr<VmObjectPaged>& vmo,
                                           const fbl::RefPtr<VmMapping>& mapping, vaddr_t base);
-  ~IoBufferSharedRegionDispatcher() override;
+  ~IoBufferSharedRegionDispatcher();
 
  private:
-  friend class fbl::Recyclable<IoBufferSharedRegionDispatcher>;
-  void fbl_recycle() { Dispatcher::fbl_recycle(); }
-
   OpaqueStorage<kIoBufferSharedRegionDispatcherStateSize, kIoBufferSharedRegionDispatcherStateAlign>
       opaque_storage_;
 };

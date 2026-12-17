@@ -48,7 +48,8 @@ use debug::{dprintf, ltrace, ltracef, tracef};
 use init::{LK_INIT_LEVEL_KERNEL, LK_INIT_LEVEL_THREADING, LK_INIT_LEVEL_VM, LkInitLevel};
 use ksync::{KMutex, lock};
 use lazy_init::LazyInit;
-use libarch::arm64::{TTBR0_EL1, TTBR1_EL1, isb};
+use libarch::arm64::paging::TableDescriptor;
+use libarch::arm64::{TTBR0_EL1, TTBR1_EL1, TranslationControlRegisterEl1, isb};
 use pin_init::{PinInit, pin_data, pin_init, pinned_drop, stack_pin_init};
 use zx_status::Status;
 use zx_types::ZX_ARM64_FEATURE_ADDRESS_TAGGING_TBI;
@@ -153,6 +154,16 @@ zr::static_assert!(
 /// tables.
 const MMU_PTE_RES_PARITY: u64 = 1u64 << 56;
 zr::static_assert!((MMU_PTE_ATTR_RES_SOFTWARE & MMU_PTE_RES_PARITY) == MMU_PTE_RES_PARITY);
+
+// `UXNTable` is enforced only when `TCR_EL1.HPD0 == 0` and `TCR2_EL1.PIE == 0` (`TCR2_EL1` is
+// zeroed in `arch.rs`), and must not collide with descriptor type, output address, or
+// software-reserved (AF/parity) bits.
+zr::static_assert!((MMU_TCR_FLAGS_USER & TranslationControlRegisterEl1::HPD0_MASK) == 0);
+zr::static_assert!(
+    (TableDescriptor::UXN_TABLE_MASK
+        & (MMU_PTE_DESCRIPTOR_MASK | MMU_PTE_OUTPUT_ADDR_MASK | MMU_PTE_ATTR_RES_SOFTWARE))
+        == 0
+);
 
 zr::static_assert!(((bindings::kHandoffVirtualAddress as i64) >> MMU_KERNEL_SIZE_SHIFT) == -1);
 zr::static_assert!((bindings::KERNEL_ASPACE_BASE >> MMU_KERNEL_SIZE_SHIFT) == -1);
@@ -1843,7 +1854,11 @@ impl<'a, 'g> LockedAspace<'a, 'g> {
         // with readers, so the explicit release here is added for clarity.
         update_pte(entry, pte, Ordering::Release);
         if index_shift == MMU_USER_TOP_SHIFT {
-            let u_pte = page_table_paddr | MMU_PTE_L012_DESCRIPTOR_TABLE;
+            // Set UXNTable on restricted-region L0 entries mirrored into the unified root table so
+            // normal-mode EL0 cannot fetch instructions from restricted mappings while preserving
+            // read/write access. The restricted root table itself keeps UXNTable clear.
+            let u_pte =
+                page_table_paddr | MMU_PTE_L012_DESCRIPTOR_TABLE | TableDescriptor::UXN_TABLE_MASK;
             // Release: matches the `tt_virt` updater protocol (and `dsb_ishst()` above) to publish
             // the zeroed child page table before its L0 descriptor becomes visible to walkers.
             self.publish_unified_top_level(index, u_pte, Ordering::Release);
@@ -5149,6 +5164,7 @@ mod tests {
             expect_eq!(s_pte & MMU_PTE_DESCRIPTOR_MASK, MMU_PTE_L012_DESCRIPTOR_TABLE);
             expect_eq!(u_pte & MMU_PTE_DESCRIPTOR_MASK, MMU_PTE_L012_DESCRIPTOR_TABLE);
             expect_eq!(s_pte & MMU_PTE_OUTPUT_ADDR_MASK, u_pte & MMU_PTE_OUTPUT_ADDR_MASK);
+            expect_eq!(u_pte & TableDescriptor::UXN_TABLE_MASK, 0);
             expect_eq!(r_pte, MMU_PTE_DESCRIPTOR_INVALID);
         }
 
@@ -5173,6 +5189,8 @@ mod tests {
             expect_eq!(r_pte & MMU_PTE_DESCRIPTOR_MASK, MMU_PTE_L012_DESCRIPTOR_TABLE);
             expect_eq!(u_pte & MMU_PTE_DESCRIPTOR_MASK, MMU_PTE_L012_DESCRIPTOR_TABLE);
             expect_eq!(r_pte & MMU_PTE_OUTPUT_ADDR_MASK, u_pte & MMU_PTE_OUTPUT_ADDR_MASK);
+            expect_eq!(r_pte & TableDescriptor::UXN_TABLE_MASK, 0);
+            expect_eq!(u_pte & TableDescriptor::UXN_TABLE_MASK, TableDescriptor::UXN_TABLE_MASK);
 
             // SAFETY: `restricted` is inactive so unmapping the pages affects no runner.
             expect_ok!(unsafe {

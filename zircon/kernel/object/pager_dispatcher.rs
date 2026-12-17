@@ -146,7 +146,7 @@ impl PagerDispatcher {
     /// Takes `this` as a `RefPtr` rather than `&self` because the new `PagerProxy` keeps a raw
     /// pointer to the dispatcher that it may later make a `RefPtr` from. That needs the
     /// provenance of the whole dispatcher allocation, which `RefPtr::as_ptr` has and a
-    /// `&PagerDispatcher`, a reference covering only the 48-byte `Dispatcher` base subobject,
+    /// `&PagerDispatcher`, a reference covering only the 40-byte `Dispatcher` base subobject,
     /// does not.
     pub fn create_source(
         this: &RefPtr<Self>,

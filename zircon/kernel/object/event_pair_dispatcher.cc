@@ -12,9 +12,11 @@ void rust_event_pair_dispatcher_state_destroy(void* state);
 }  // extern "C"
 
 EventPairDispatcher::EventPairDispatcher(void* holder)
-    : Dispatcher(DispatcherKind::kEventPair, 0u) {
+    : dispatcher_storage_(DispatcherKind::kEventPair, 0u) {
   DISPATCHER_VERIFY_OFFSET(EventPairDispatcher, kEventPairDispatcherStateOffset);
   rust_event_pair_dispatcher_state_init(&opaque_storage_, holder);
 }
 
 IMPLEMENT_DISPATCHER_RUST_STATE(EventPairDispatcher, rust_event_pair_dispatcher_state_destroy)
+
+IMPLEMENT_DISPATCHER_DELETE(EventPairDispatcher, cpp_event_pair_dispatcher_delete)

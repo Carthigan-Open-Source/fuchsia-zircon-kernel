@@ -46,7 +46,7 @@ static_assert(sizeof(fbl::DoublyLinkedListable<PortPacket*>) ==
               "PortPacket list node size mismatch");
 static_assert(sizeof(PortAllocator*) == sizeof(void*), "PortAllocator* must be pointer-sized");
 
-PortDispatcher::PortDispatcher(uint32_t options) : Dispatcher(DispatcherKind::kPort, 0u) {
+PortDispatcher::PortDispatcher(uint32_t options) : dispatcher_storage_(DispatcherKind::kPort, 0u) {
   DISPATCHER_VERIFY_OFFSET(PortDispatcher, kPortDispatcherStateOffset);
   rust_port_dispatcher_state_init(&opaque_storage_, this, options);
 }
@@ -67,3 +67,5 @@ zx_status_t cpp_port_dispatcher_create(
 }
 
 }  // extern "C"
+
+IMPLEMENT_DISPATCHER_DELETE(PortDispatcher, cpp_port_dispatcher_delete)

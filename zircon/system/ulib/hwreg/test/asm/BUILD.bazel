@@ -1,0 +1,58 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
+load("//build/bazel/rules:compiled_action.bzl", "compiled_action")
+load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
+load("//build/bazel/rules/cc:fx_cc_library_headers.bzl", "fx_cc_library_headers")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load("//build/bazel/rules/host_tests:host_test.bzl", "host_test")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_cc_binary(
+    name = "test-header-tool",
+    testonly = True,
+    srcs = ["test-header.cc"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = ["//zircon/system/ulib/hwreg"],
+)
+
+compiled_action(
+    name = "test-header-gen",
+    testonly = True,
+    outs = ["test-header.include/test/reg32.h"],
+    args = [
+        "$(execpath :test-header.include/test/reg32.h)",
+        "test/reg32.h",
+    ],
+    tool = ":test-header-tool",
+)
+
+fx_cc_library_headers(
+    name = "test-header",
+    testonly = True,
+    hdrs = [":test-header.include/test/reg32.h"],
+    include_dir = "test-header.include",
+)
+
+fx_cc_test_binary(
+    name = "hwreg-asm-header-test",
+    srcs = ["test-header-test.cc"],
+    aspect_hints = ["//src/sys/testing/elftest"],
+    deps = [":test-header"],
+)
+
+fx_unittest_package(
+    name = "hwreg-asm-header-test-package",
+    package_name = "hwreg-asm-header-test",
+    unit_tests = [":hwreg-asm-header-test"],
+)
+
+host_test(
+    name = "hwreg-asm-header-test_host_test",
+    binary = ":hwreg-asm-header-test",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+)

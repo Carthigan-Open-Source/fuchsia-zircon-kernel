@@ -24,6 +24,7 @@ enum class IobEndpointId : size_t {
 };
 
 extern "C" {
+void cpp_io_buffer_dispatcher_delete(Dispatcher* disp);
 zx_status_t cpp_io_buffer_dispatcher_create(
     void* holder, size_t endpoint_id, void* shared_state,
     ffi::Uninitialized<KernelHandle<IoBufferDispatcher>>* handle_out);
@@ -33,15 +34,14 @@ VmObjectChildObserver* cpp_io_buffer_dispatcher_as_child_observer(IoBufferDispat
 void rust_io_buffer_dispatcher_on_zero_child(IoBufferDispatcher* disp);
 }  // extern "C"
 
-class IoBufferDispatcher final : public Dispatcher, public fbl::Recyclable<IoBufferDispatcher> {
+class IoBufferDispatcher final : private fbl::Recyclable<IoBufferDispatcher> {
+  DECLARE_DISPATCHER(IoBufferDispatcher)
+
  public:
   explicit IoBufferDispatcher(void* holder, IobEndpointId endpoint_id, void* shared_state);
-  ~IoBufferDispatcher() final;
+  ~IoBufferDispatcher();
 
  private:
-  friend class fbl::Recyclable<IoBufferDispatcher>;
-  void fbl_recycle() { Dispatcher::fbl_recycle(); }
-
   friend VmObjectChildObserver* cpp_io_buffer_dispatcher_as_child_observer(
       IoBufferDispatcher* disp);
 

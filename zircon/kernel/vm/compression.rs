@@ -21,9 +21,7 @@ use crate::vm::slot_page_storage::VmSlotPageStorage;
 use crate::vm::vm::{vm_ktrace_begin_scope, vm_ktrace_duration};
 use crate::vm::{physmap, pmm};
 use boot_options::{BootOptions, CompressionStorageStrategy, CompressionStrategy};
-use compression_bindings as bindings;
 use core::array;
-use core::ffi::c_void;
 use core::mem::MaybeUninit;
 use core::pin::Pin;
 use core::ptr::NonNull;
@@ -253,16 +251,6 @@ pub struct CompressorGuard<'a> {
     instance_guard: KMutexGuard<'a, VmCompressionInstanceLockClass, TrackedMutex>,
     instance: &'a VmCompressor,
 }
-
-// Compile-time layout assertions for CompressorGuard against C++ VmCompression::CompressorGuard.
-zr::static_assert!(
-    core::mem::size_of::<CompressorGuard<'_>>()
-        == core::mem::size_of::<bindings::VmCompression_CompressorGuard>()
-);
-zr::static_assert!(
-    core::mem::align_of::<CompressorGuard<'_>>()
-        == core::mem::align_of::<bindings::VmCompression_CompressorGuard>()
-);
 
 #[pinned_drop]
 impl PinnedDrop for CompressorGuard<'_> {
@@ -522,12 +510,6 @@ impl VmCompression {
             return None;
         };
         Some(compression)
-    }
-
-    /// Domain-specific conversion: returns raw pointer for `bindings::VmCompression`.
-    #[inline]
-    pub fn as_raw(&self) -> *mut bindings::VmCompression {
-        core::ptr::from_ref(self).cast_mut().cast()
     }
 
     /// Retrieve a reference to a [`VmCompressor`], wrapped in the RAII [`CompressorGuard`]. Once
@@ -1025,131 +1007,4 @@ impl VmCompression {
             self.free_temp_reference(reference);
         }
     }
-}
-
-/// Recycles a `VmCompression` raw pointer when its reference count drops to zero.
-///
-/// # Safety
-///
-/// `compression` must be a non-null, valid pointer to a `VmCompression` previously allocated by
-/// [`VmCompression::new`] whose reference count has reached zero. The caller must transfer
-/// exclusive ownership of `compression` and ensure it is not accessed again during or after this
-/// call.
-// SAFETY: Globally unique symbol name matching the C declaration in `vm/compression_ffi.h`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_vm_compression_recycle(compression: *mut VmCompression) {
-    debug_assert!(!compression.is_null());
-    // SAFETY: By this function's `# Safety` precondition, `compression` is non-null (satisfying
-    // `NonNull::new_unchecked`) and points to a uniquely owned `VmCompression` from
-    // `VmCompression::new` whose reference count has reached zero (satisfying
-    // `VmCompression::recycle`).
-    unsafe {
-        VmCompression::recycle(NonNull::new_unchecked(compression));
-    }
-}
-
-/// Decompresses `raw_ref` into `page_dest` and `metadata_dest`.
-///
-/// # Safety
-///
-/// The caller must ensure that `compression` is a valid shared reference, `metadata_dest` is a
-/// valid mutable reference to an initialized `u32`, and the `# Safety` contract of
-/// [`VmCompression::decompress`] is upheld.
-// SAFETY: Globally unique symbol name matching the C declaration in `vm/compression_ffi.h`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_vm_compression_decompress(
-    compression: &VmCompression,
-    raw_ref: u32,
-    page_dest: *mut c_void,
-    metadata_dest: &mut u32,
-) {
-    // SAFETY: Discharged by caller's `# Safety` precondition.
-    unsafe {
-        compression.decompress(CompressedRef::new(raw_ref), page_dest.cast::<u8>(), metadata_dest);
-    }
-}
-
-/// Frees `raw_ref` without decompressing it.
-///
-/// # Safety
-///
-/// The caller must ensure that `compression` is a valid shared reference and uphold the `# Safety`
-/// contract of [`VmCompression::free`].
-// SAFETY: Globally unique symbol name matching the C declaration in `vm/compression_ffi.h`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_vm_compression_free(compression: &VmCompression, raw_ref: u32) {
-    // SAFETY: Discharged by caller's `# Safety` precondition.
-    unsafe {
-        compression.free(CompressedRef::new(raw_ref));
-    }
-}
-
-/// Sets metadata for `raw_ref`.
-///
-/// # Safety
-///
-/// The caller must ensure that `compression` is a valid shared reference and uphold the `# Safety`
-/// contract of [`VmCompression::set_metadata`].
-// SAFETY: Globally unique symbol name matching the C declaration in `vm/compression_ffi.h`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_vm_compression_set_metadata(
-    compression: &VmCompression,
-    raw_ref: u32,
-    metadata: u32,
-) {
-    // SAFETY: Discharged by caller's `# Safety` precondition.
-    unsafe {
-        compression.set_metadata(CompressedRef::new(raw_ref), metadata);
-    }
-}
-
-/// Acquires the compressor instance from `compression` in-place within `out_guard`.
-///
-/// # Safety
-///
-/// The caller must ensure that `compression` is a valid reference that outlives `out_guard`, and
-/// that `out_guard` points to valid, properly aligned, uninitialized storage for a
-/// [`CompressorGuard`] that remains pinned until [`rust_vm_compression_compressor_guard_destroy`]
-/// is called.
-// SAFETY: Globally unique symbol name matching the C declaration in `vm/compression_ffi.h`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_vm_compression_acquire_compressor<'a>(
-    compression: &'a VmCompression,
-    out_guard: *mut CompressorGuard<'a>,
-) {
-    // SAFETY: By this function's `# Safety` precondition, `out_guard` points to valid, aligned,
-    // pinned uninitialized storage for `CompressorGuard`.
-    let Ok(()) = unsafe { compression.acquire_compressor().__pinned_init(out_guard) };
-}
-
-/// Destroys a [`CompressorGuard`] in-place.
-///
-/// # Safety
-///
-/// The caller must ensure that `guard` points to a live, initialized [`CompressorGuard`]
-/// previously initialized by [`rust_vm_compression_acquire_compressor`] that will not be used
-/// again.
-// SAFETY: Globally unique symbol name matching the C declaration in `vm/compression_ffi.h`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_vm_compression_compressor_guard_destroy(
-    guard: *mut CompressorGuard<'_>,
-) {
-    // SAFETY: By this function's `# Safety` precondition, `guard` is valid and initialized and
-    // will not be accessed again.
-    unsafe {
-        core::ptr::drop_in_place(guard);
-    }
-}
-
-/// Returns a pointer to the [`VmCompressor`] guarded by `guard`.
-///
-/// # Safety
-///
-/// The caller must ensure that `guard` is a valid reference to an initialized [`CompressorGuard`].
-// SAFETY: Globally unique symbol name matching the C declaration in `vm/compression_ffi.h`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_vm_compression_compressor_guard_get(
-    guard: &CompressorGuard<'_>,
-) -> *mut VmCompressor {
-    core::ptr::from_ref(guard.get()).cast_mut()
 }

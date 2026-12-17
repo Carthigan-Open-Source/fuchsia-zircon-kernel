@@ -14,9 +14,11 @@ void rust_counter_dispatcher_state_destroy(void* state);
 }  // extern "C"
 
 CounterDispatcher::CounterDispatcher()
-    : Dispatcher(DispatcherKind::kCounter, ZX_COUNTER_NON_POSITIVE) {
+    : dispatcher_storage_(DispatcherKind::kCounter, ZX_COUNTER_NON_POSITIVE) {
   DISPATCHER_VERIFY_OFFSET(CounterDispatcher, kCounterDispatcherStateOffset);
   rust_counter_dispatcher_state_init(&opaque_storage_, this);
 }
 
 IMPLEMENT_DISPATCHER_RUST_STATE(CounterDispatcher, rust_counter_dispatcher_state_destroy)
+
+IMPLEMENT_DISPATCHER_DELETE(CounterDispatcher, cpp_counter_dispatcher_delete)

@@ -30,7 +30,7 @@ ProcessDispatcher::~ProcessDispatcher() {
 ProcessDispatcher::ProcessDispatcher(fbl::RefPtr<ShareableProcessState> shareable_state,
                                      fbl::RefPtr<JobDispatcher> job, ktl::string_view name,
                                      uint32_t flags)
-    : Dispatcher(DispatcherKind::kProcess, 0u) {
+    : dispatcher_storage_(DispatcherKind::kProcess, 0u) {
   DISPATCHER_VERIFY_OFFSET(ProcessDispatcher, kProcessDispatcherStateOffset);
   rust_process_dispatcher_state_init(&opaque_storage_, this, fbl::ExportToRawPtr(&shareable_state),
                                      fbl::ExportToRawPtr(&job), name.data(), name.length(), flags);
@@ -39,3 +39,5 @@ ProcessDispatcher::ProcessDispatcher(fbl::RefPtr<ShareableProcessState> shareabl
 fbl::RefPtr<JobDispatcher> ProcessDispatcher::job() const {
   return fbl::ImportFromRawPtr(rust_process_dispatcher_job(this));
 }
+
+IMPLEMENT_DISPATCHER_DELETE(ProcessDispatcher, cpp_process_dispatcher_delete)

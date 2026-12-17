@@ -20,7 +20,7 @@ void rust_io_buffer_shared_region_dispatcher_state_destroy(void* state);
 
 IoBufferSharedRegionDispatcher::IoBufferSharedRegionDispatcher(
     const fbl::RefPtr<VmObjectPaged>& vmo, const fbl::RefPtr<VmMapping>& mapping, vaddr_t base)
-    : Dispatcher(DispatcherKind::kIoBufferSharedRegion, 0u) {
+    : dispatcher_storage_(DispatcherKind::kIoBufferSharedRegion, 0u) {
   DISPATCHER_VERIFY_OFFSET(IoBufferSharedRegionDispatcher,
                            kIoBufferSharedRegionDispatcherStateOffset);
   rust_io_buffer_shared_region_dispatcher_state_init(&opaque_storage_, this, vmo, mapping, base);
@@ -40,3 +40,6 @@ extern "C" zx_status_t cpp_io_buffer_shared_region_dispatcher_create(
   handle_out->Initialize(ktl::move(disp));
   return ZX_OK;
 }
+
+IMPLEMENT_DISPATCHER_DELETE(IoBufferSharedRegionDispatcher,
+                            cpp_io_buffer_shared_region_dispatcher_delete)

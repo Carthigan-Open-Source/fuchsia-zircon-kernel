@@ -327,6 +327,25 @@ impl ThreadState {
         })
     }
 
+    /// Returns `true` if `blocked_threads_tree_node` is currently linked into a
+    /// [`WaitQueueCollection`] tree, without forming a `&ThreadState`.
+    ///
+    /// # Safety
+    ///
+    /// - `this` must point to a valid, initialized [`ThreadState`] whose enclosing [`Thread`]'s
+    ///   lock is held and, if blocked in a wait queue, that wait queue's lock so no concurrent
+    ///   WAVL rotations mutate `blocked_threads_tree_node`.
+    /// - No `&mut` reference may alias `blocked_threads_tree_node`.
+    #[inline]
+    pub(crate) unsafe fn in_wait_queue_collection_raw(this: *const Self) -> bool {
+        // SAFETY: Caller guarantees `this` is valid and synchronized with no conflicting `&mut`
+        // borrow of `blocked_threads_tree_node`.
+        unsafe {
+            let node = &raw const (*this).blocked_threads_tree_node;
+            (*node).in_container()
+        }
+    }
+
     /// Returns `true` if the thread is currently in a wait queue's tree.
     ///
     /// Deliberately deviates from C++ `InWaitQueue()`, which reads
@@ -1068,19 +1087,23 @@ impl ChainLockProof<'_, WaitQueueBase> {
         unsafe { t.wait_queue_state().set_blocking_wait_queue(None, t.token_mut()) };
     }
 
-    /// Recomputes the effective profile of a thread `t` which is known to be blocked in this wait
-    /// queue, reordering the thread in the queue collection as needed.
+    /// Removes a blocked thread `t` from this wait queue's collection, atomically applies `update`
+    /// to `t`'s profile state and recomputes its effective profile while `t` is unlinked from the
+    /// tree, and re-inserts `t` so augmented `subtree_min_deadline` reflects the updated effective
+    /// profile.
     ///
     /// This method does not deal with the consequences of profile inheritance, and should only
     /// ever be called from the scheduler's PI update code.
     ///
     /// # Safety
     ///
-    /// The caller must ensure that `t.owner()` is currently blocked in `self.owner()`.
-    #[inline]
-    pub unsafe fn update_blocked_thread_effective_profile(
+    /// `t.owner()` must be blocked in `self.owner()`, unlinked from any `RunQueue`, and no live
+    /// Rust reference may alias `t.owner()`'s `SchedulerState` (nor `&mut` alias its
+    /// `SchedulerQueueState` or `wait_queue_state`).
+    pub(crate) unsafe fn update_blocked_thread_effective_profile(
         &mut self,
         t: &mut ChainLockProof<'_, Thread>,
+        update: crate::kernel::scheduler::ProfileUpdate<'_>,
     ) {
         t.owner().assert_canary();
         self.owner().debug_assert_magic_check();
@@ -1096,16 +1119,17 @@ impl ChainLockProof<'_, WaitQueueBase> {
         unsafe {
             self.collection_mut().remove(t);
         }
-        // SAFETY: `t` proves `t.owner()`'s lock is held exclusively, `self` proves the lock of the
-        // wait queue it is blocked in is held, and a blocked thread is not associated with any
-        // scheduler.
+        // SAFETY: `self` and `t` prove both the wait queue lock and thread lock are held,
+        // `t.owner()` was just removed from `self.collection_mut()`, and the caller guarantees it
+        // is not in a `RunQueue` and no aliasing `SchedulerState` borrow is live.
         unsafe {
-            t.recompute_effective_profile();
+            crate::kernel::scheduler::SchedulerState::apply_thread_profile_update(
+                t.owner().as_raw(),
+                update,
+            );
         }
         // SAFETY: `self` proves the wait queue lock is held, and `t.owner()` was just removed from
-        // `self.collection_mut()` (which resets its sort key and subtree min deadline), restoring
-        // the set of threads in `collection` and its `OwnedWaitQueue`
-        // `inherited_scheduler_state_storage` invariant.
+        // `self.collection_mut()`.
         unsafe {
             self.collection_mut().insert(t);
         }
@@ -2659,8 +2683,8 @@ mod tests {
         PREEMPT_DISABLE_AND_IRQ_SAVE_OPTION, clt_tag, single_chain_lock_guard_owned,
     };
     use crate::kernel::scheduler::{
-        K_DEFAULT_FAIR_PERIOD, SchedDeadlineParams, SchedTime, SchedUtilization, SchedWeight,
-        sched_ms, sched_ns, sched_us,
+        BaseProfile, K_DEFAULT_FAIR_PERIOD, SchedDeadlineParams, SchedTime, SchedUtilization,
+        SchedWeight, sched_ms, sched_ns, sched_us,
     };
     use crate::kernel::thread;
     use crate::platform_rs::timer::zx_sec;
@@ -2807,9 +2831,7 @@ mod tests {
         // `scheduler_state` storage and no live references or concurrent accesses to it.
         let ss = unsafe { &mut *t.scheduler_state_ptr() };
 
-        ss.base_profile.set_fair_weight(weight);
-
-        ss.effective_profile.set_fair(ss.base_profile.fair_weight());
+        ss.set_base_profile_for_test(BaseProfile::new_fair_with_weight(weight, true));
 
         ss.start_time = start_time;
 
@@ -2839,14 +2861,15 @@ mod tests {
         // into queue ordering right now.
         let util = SchedUtilization::from(SchedUtilization::from(Fixed::from_integer(1)) / 5);
         let capacity = SchedDuration::from(util * rel_deadline);
-        ss.base_profile.set_deadline(SchedDeadlineParams::new(capacity, rel_deadline));
-
-        ss.effective_profile.set_deadline(ss.base_profile.deadline(), ss.base_profile.critical);
+        let (_, ep) = ss.set_base_profile_for_test(BaseProfile::new_deadline(
+            SchedDeadlineParams::new(capacity, rel_deadline),
+            false,
+        ));
 
         ss.start_time = start_time;
-        ss.time_slice_ns = ss.effective_profile.deadline().capacity_ns;
+        ss.time_slice_ns = ep.deadline().capacity_ns;
         ss.time_slice_used_ns = SchedDuration::from_raw(0);
-        ss.finish_time = ss.start_time + ss.effective_profile.deadline().deadline_ns;
+        ss.finish_time = ss.start_time + ep.deadline().deadline_ns;
     }
 
     struct TestThreads<const N: usize> {

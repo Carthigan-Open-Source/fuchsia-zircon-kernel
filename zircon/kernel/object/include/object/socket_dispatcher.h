@@ -18,19 +18,19 @@
 class SocketDispatcher;
 
 extern "C" {
+void cpp_socket_dispatcher_delete(Dispatcher* disp);
 zx_status_t cpp_socket_dispatcher_create(
     void* holder, uint32_t flags, ffi::Uninitialized<KernelHandle<SocketDispatcher>>* handle_out);
 }  // extern "C"
 
-class SocketDispatcher final : public Dispatcher, public fbl::Recyclable<SocketDispatcher> {
+class SocketDispatcher final : private fbl::Recyclable<SocketDispatcher> {
+  DECLARE_DISPATCHER(SocketDispatcher)
+
  public:
   SocketDispatcher(void* holder, uint32_t flags);
-  ~SocketDispatcher() final;
+  ~SocketDispatcher();
 
  private:
-  friend class fbl::Recyclable<SocketDispatcher>;
-  void fbl_recycle() { Dispatcher::fbl_recycle(); }
-
   OpaqueStorage<kSocketDispatcherStateSize, kSocketDispatcherStateAlign> opaque_storage_;
 };
 

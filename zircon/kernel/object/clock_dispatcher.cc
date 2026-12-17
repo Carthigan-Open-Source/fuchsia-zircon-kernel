@@ -84,9 +84,11 @@ zx_status_t ClockDispatcher::Create(uint64_t options, zx_time_t backstop_time, V
 }
 
 ClockDispatcher::ClockDispatcher(uint64_t options, zx_time_t backstop_time, VmObjectPaged* vmo)
-    : Dispatcher(DispatcherKind::kClock, 0) {
+    : dispatcher_storage_(DispatcherKind::kClock, 0) {
   DISPATCHER_VERIFY_OFFSET(ClockDispatcher, kClockDispatcherStateOffset);
   rust_clock_dispatcher_state_init(&opaque_storage_, *this, options, backstop_time, vmo);
 }
 
 IMPLEMENT_DISPATCHER_RUST_STATE(ClockDispatcher, rust_clock_dispatcher_state_destroy)
+
+IMPLEMENT_DISPATCHER_DELETE(ClockDispatcher, cpp_clock_dispatcher_delete)

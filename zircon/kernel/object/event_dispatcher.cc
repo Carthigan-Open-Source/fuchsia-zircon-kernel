@@ -17,12 +17,13 @@ void rust_memory_stall_event_dispatcher_state_destroy(void* state);
 
 EventDispatcher::EventDispatcher() : EventDispatcher(DispatcherKind::kEvent) {}
 
-EventDispatcher::EventDispatcher(DispatcherKind kind) : Dispatcher(kind, 0u) {
+EventDispatcher::EventDispatcher(DispatcherKind kind) : dispatcher_storage_(kind, 0u) {
   DISPATCHER_VERIFY_OFFSET(EventDispatcher, kEventDispatcherStateOffset);
   rust_event_dispatcher_state_init(&opaque_storage_, this);
 }
 
 IMPLEMENT_DISPATCHER_RUST_STATE(EventDispatcher, rust_event_dispatcher_state_destroy)
+IMPLEMENT_DISPATCHER_DELETE(EventDispatcher, cpp_event_dispatcher_delete)
 
 MemoryStallEventDispatcher::MemoryStallEventDispatcher(uint32_t kind)
     : EventDispatcher(DispatcherKind::kMemoryStallEvent) {
@@ -33,3 +34,5 @@ MemoryStallEventDispatcher::MemoryStallEventDispatcher(uint32_t kind)
 MemoryStallEventDispatcher::~MemoryStallEventDispatcher() {
   rust_memory_stall_event_dispatcher_state_destroy(&opaque_storage_);
 }
+
+IMPLEMENT_DISPATCHER_DELETE(MemoryStallEventDispatcher, cpp_memory_stall_event_dispatcher_delete)

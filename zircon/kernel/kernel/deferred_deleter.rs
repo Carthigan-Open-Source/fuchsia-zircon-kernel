@@ -125,10 +125,8 @@ const ALIGN_MASK: usize = 0b111;
 /// the low two bits of a non-null, at-least-8-byte-aligned (`addr & ALIGN_MASK == 0`) pointer to a
 /// live, uniquely owned (`refcount == 0`) object of the concrete type identified by that tag.
 ///
-/// For [`DeferredDeleteKind::Dispatcher`] the pointer is the address of the C++ `Dispatcher`
-/// *base subobject* (the `this` that `Dispatcher::fbl_recycle` passes to
-/// `DeferredDeleter::EnqueueDispatcher`) of an object allocated with a C++ new-expression, not the
-/// address of the most-derived object.
+/// For [`DeferredDeleteKind::Dispatcher`] the pointer is the offset-0 `Dispatcher` address of a
+/// concrete C++ dispatcher allocation (whose provenance was exposed by `rust_dispatcher_init`).
 ///
 /// For [`DeferredDeleteKind::VmObject`] the pointer is the offset-0 `VmObject` base-subobject
 /// pointer of a live, initialized heap-allocated `VmObjectPaged` or `VmObjectPhysical` (allocated
@@ -154,8 +152,8 @@ const UNQUEUED: Option<TaggedEntry> = Some(NonNull::without_provenance(NonZeroUs
 #[repr(usize)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DeferredDeleteKind {
-    /// C++ `Dispatcher` subclass, queued by the address of its `Dispatcher` base subobject and
-    /// destroyed through the virtual `~Dispatcher` via [`Dispatcher::destroy_deferred`].
+    /// Concrete C++ dispatcher object whose offset-0 `Dispatcher` is queued and destroyed by
+    /// `DispatcherKind` via [`Dispatcher::destroy_deferred`].
     Dispatcher = 0,
     /// `VmObject` (`VmObjectPaged` or `VmObjectPhysical`) destroyed via
     /// [`VmObject::destroy_deferred`].
@@ -269,7 +267,7 @@ impl DeferredDeleteNode {
 unsafe impl Send for DeferredDeleteNode {}
 
 // SAFETY: `DeferredDeleteNode` exposes no safe `&self` accessors to `next`. `next` is read or
-// mutated only under exclusive ownership -- either after `RefCounted::release`'s
+// mutated only under exclusive ownership -- either after `RefCounted::release_raw`'s
 // `Release`/`Acquire` `1 -> 0` synchronization when enqueuing and draining, or via `&mut self` in
 // `Drop::drop`.
 unsafe impl Sync for DeferredDeleteNode {}
@@ -955,11 +953,9 @@ pub(crate) unsafe fn drain_and_detach_current() {
 /// * `ptr` is at least 8-byte aligned (`(ptr.addr().get() & ALIGN_MASK) == 0`).
 /// * `ptr` points to a live, uniquely owned (`refcount == 0`) object of the concrete type
 ///   identified by `kind`, so that the returned entry upholds the [`TaggedEntry`] safety invariant:
-///   - For `Dispatcher`, `ptr` is the address of the C++ `Dispatcher` *base subobject* (the `this`
-///     that `Dispatcher::fbl_recycle` passes to `DeferredDeleter::EnqueueDispatcher`) of an object
-///     allocated with a C++ new-expression, not the address of the most-derived object;
-///     [`destroy_entry`] later frees it via [`Dispatcher::destroy_deferred`] (running `delete`
-///     through that base pointer).
+///   - For `Dispatcher`, `ptr` is the offset-0 `Dispatcher` address of a concrete C++ dispatcher
+///     allocation (whose provenance was exposed by `rust_dispatcher_init`); [`destroy_entry`]
+///     later deletes it via [`Dispatcher::destroy_deferred`].
 ///   - For `VmObject`, `ptr` is the offset-0 `VmObject` base-subobject pointer of a live,
 ///     initialized heap-allocated `VmObjectPaged` or `VmObjectPhysical` (allocated via
 ///     `allocate_exposed`), and any concurrent accesses prior to subtype destructor unlinking use
@@ -1280,8 +1276,8 @@ unsafe fn entry_delete_node(entry: TaggedEntry) -> NonNull<DeferredDeleteNode> {
     match tag {
         x if x == DeferredDeleteKind::Dispatcher as usize => {
             // SAFETY: By the `TaggedEntry` invariant upheld by the caller, a `Dispatcher` tag
-            // makes `ptr` the `Dispatcher` base-subobject address of a live object whose
-            // reference count is zero.
+            // makes `ptr` the offset-0 `Dispatcher` address of a live concrete dispatcher object
+            // whose reference count is zero.
             unsafe { Dispatcher::delete_node_raw(ptr.cast::<Dispatcher>()) }
         }
         x if x == DeferredDeleteKind::VmObject as usize => {
@@ -1337,9 +1333,9 @@ unsafe fn destroy_entry(entry: TaggedEntry) {
     match tag {
         x if x == DeferredDeleteKind::Dispatcher as usize => {
             // SAFETY: By the `TaggedEntry` invariant upheld by the caller, a `Dispatcher` tag
-            // makes `ptr` the `Dispatcher` base-subobject address that `Dispatcher::fbl_recycle`
-            // enqueued for a live, uniquely owned (`refcount == 0`) object allocated with a C++
-            // new-expression. This function's preconditions supply the rest of
+            // makes `ptr` the offset-0 `Dispatcher` address of a live, uniquely owned
+            // (`refcount == 0`) concrete C++ dispatcher allocation (whose provenance was exposed by
+            // `rust_dispatcher_init`). This function's preconditions supply the rest of
             // `destroy_deferred`'s contract verbatim: the node is already unlinked, the calling
             // CPU's current `Thread` pointer is initialized in blockable thread context with
             // interrupts enabled (once the scheduler is active on the calling CPU) and no
@@ -1511,27 +1507,32 @@ pub unsafe extern "C" fn rust_deferred_delete_scope_leave(scope: NonNull<Deferre
 ///
 /// The caller must ensure:
 ///
-/// * `disp` is the valid, 8-byte-aligned `Dispatcher` base-subobject pointer (`this` in
-///   `Dispatcher::fbl_recycle`) of an object allocated with a C++ new-expression whose reference
-///   count has reached zero, `node` points to `disp`'s embedded, unqueued [`DeferredDeleteNode`],
-///   and ownership of `disp` and `node` transfers to the deferred deletion queue.
+/// * `disp` is the valid, 8-byte-aligned offset-0 `Dispatcher` pointer of a concrete C++
+///   dispatcher allocation (whose provenance was exposed by `rust_dispatcher_init`) whose
+///   reference count has reached zero, `node` points to `disp`'s embedded, unqueued
+///   [`DeferredDeleteNode`], and ownership of `disp` and `node` transfers to the deferred deletion
+///   queue.
 /// * The calling CPU's current `Thread` pointer is initialized (after `construct_first_thread` /
 ///   `create_idle_thread`) in blockable thread context (`!blocking_disallowed()`), and any
 ///   installed [`DeferredDeleteScope`] has no aliasing Rust references.
 /// * If no [`DeferredDeleteScope`] is installed on the calling thread, interrupts are enabled (once
 ///   the scheduler is active on the calling CPU) and no spinlocks, `ChainLockTransaction`, or locks
 ///   conflicting with `disp`'s destructor are held.
-#[unsafe(no_mangle)]
-#[expect(unused_attributes, reason = "emit LLVM inlinehint for cross-language ThinLTO")]
+///
+/// # Panics
+///
+/// Panics in all build configurations if `blocking_disallowed()`, because enqueuing from interrupt
+/// context would otherwise append to the interrupted thread's scope.
 #[inline]
-unsafe extern "C" fn rust_deferred_delete_enqueue_dispatcher(
+pub(crate) unsafe fn enqueue_dispatcher(
     disp: NonNull<Dispatcher>,
     node: NonNull<DeferredDeleteNode>,
 ) {
     // SAFETY: Upholds the `tag_ptr` preconditions for `DeferredDeleteKind::Dispatcher` (the
     // `VmObject` and `TestObject` requirements apply only to those kinds): caller guarantees
-    // `disp` is the valid, 8-byte-aligned, uniquely owned (`refcount == 0`) `Dispatcher`
-    // base-subobject pointer of a C++ new-expression allocation.
+    // `disp` is the valid, 8-byte-aligned, uniquely owned (`refcount == 0`) offset-0 `Dispatcher`
+    // pointer of a concrete C++ dispatcher allocation (whose provenance was exposed by
+    // `rust_dispatcher_init`).
     let entry = unsafe { tag_ptr(disp.cast::<u8>(), DeferredDeleteKind::Dispatcher) };
     // SAFETY: Caller transfers unique ownership of `disp` (`entry`) and its embedded unqueued
     // `node`, runs on an initialized `Thread` in blockable thread context, and satisfies
@@ -1623,7 +1624,7 @@ pub(crate) mod tests {
     }
 
     /// Returns `true` if the calling thread currently has an installed `DeferredDeleteScope`.
-    fn has_active_scope() -> bool {
+    pub(crate) fn has_active_scope() -> bool {
         // SAFETY: Kernel unit tests run on an initialized `Thread` in blockable thread context.
         unsafe { super::has_active_scope() }
     }

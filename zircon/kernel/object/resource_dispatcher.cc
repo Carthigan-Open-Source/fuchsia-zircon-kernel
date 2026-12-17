@@ -9,7 +9,7 @@
 ResourceDispatcher::ResourceDispatcher(zx_rsrc_kind_t kind, uint64_t base, size_t size,
                                        uint32_t flags, const char* name, size_t name_size,
                                        void* storage, void* region)
-    : Dispatcher(DispatcherKind::kResource, 0) {
+    : dispatcher_storage_(DispatcherKind::kResource, 0) {
   DISPATCHER_VERIFY_OFFSET(ResourceDispatcher, kResourceDispatcherStateOffset);
   rust_resource_dispatcher_state_init(&opaque_storage_, this, kind, base, size, flags, name,
                                       name_size, storage, region);
@@ -22,3 +22,5 @@ ResourceDispatcher::~ResourceDispatcher() {
   rust_resource_dispatcher_unlink(this);
   rust_resource_dispatcher_state_destroy(&opaque_storage_);
 }
+
+IMPLEMENT_DISPATCHER_DELETE(ResourceDispatcher, cpp_resource_dispatcher_delete)

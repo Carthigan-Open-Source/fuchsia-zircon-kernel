@@ -18,6 +18,7 @@ struct MsiAllocation;
 class MsiDispatcher;
 
 extern "C" {
+void cpp_msi_dispatcher_delete(Dispatcher* disp);
 
 zx_status_t cpp_msi_dispatcher_create(MsiAllocation* msi_alloc_raw,
                                       ffi::Uninitialized<KernelHandle<MsiDispatcher>>* handle_out);
@@ -26,14 +27,13 @@ void rust_msi_dispatcher_state_destroy(void* state);
 
 }  // extern "C"
 
-class MsiDispatcher final : public Dispatcher, public fbl::Recyclable<MsiDispatcher> {
+class MsiDispatcher final : private fbl::Recyclable<MsiDispatcher> {
+  DECLARE_DISPATCHER(MsiDispatcher)
+
  public:
-  ~MsiDispatcher() final;
+  ~MsiDispatcher();
 
  private:
-  friend class fbl::Recyclable<MsiDispatcher>;
-  void fbl_recycle() { Dispatcher::fbl_recycle(); }
-
   friend zx_status_t cpp_msi_dispatcher_create(
       MsiAllocation* msi_alloc_raw, ffi::Uninitialized<KernelHandle<MsiDispatcher>>* handle_out);
   explicit MsiDispatcher(MsiAllocation* msi_alloc);

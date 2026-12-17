@@ -19,6 +19,7 @@ class Vcpu;
 class VcpuDispatcher;
 
 extern "C" {
+void cpp_vcpu_dispatcher_delete(Dispatcher* disp);
 zx_status_t cpp_vcpu_dispatcher_create(
     GuestDispatcher* guest_dispatcher_raw, Vcpu* vcpu_raw,
     ffi::Uninitialized<KernelHandle<VcpuDispatcher>>* handle_out);
@@ -28,14 +29,13 @@ void rust_vcpu_dispatcher_state_init(void* state, void* disp, GuestDispatcher* g
 void rust_vcpu_dispatcher_state_destroy(void* state);
 }
 
-class VcpuDispatcher final : public Dispatcher, public fbl::Recyclable<VcpuDispatcher> {
+class VcpuDispatcher final : private fbl::Recyclable<VcpuDispatcher> {
+  DECLARE_DISPATCHER(VcpuDispatcher)
+
  public:
-  ~VcpuDispatcher() final;
+  ~VcpuDispatcher();
 
  private:
-  friend class fbl::Recyclable<VcpuDispatcher>;
-  void fbl_recycle() { Dispatcher::fbl_recycle(); }
-
   friend zx_status_t cpp_vcpu_dispatcher_create(
       GuestDispatcher* guest_dispatcher_raw, Vcpu* vcpu_raw,
       ffi::Uninitialized<KernelHandle<VcpuDispatcher>>* handle_out);
