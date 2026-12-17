@@ -28,13 +28,10 @@
 #include <sys/uio.h>
 #include <unistd.h>
 #include <zircon/dlfcn.h>
-#include <zircon/fidl.h>
 #include <zircon/process.h>
 #include <zircon/sanitizer.h>
 #include <zircon/status.h>
 #include <zircon/syscalls/log.h>
-
-#include <ldmsg/ldmsg.h>
 
 #include "asan_impl.h"
 #include "ld/musl-ldsvc.h"
@@ -2881,61 +2878,6 @@ int dl_iterate_phdr(int (*callback)(struct dl_phdr_info* info, size_t size, void
 }
 
 __attribute__((__visibility__("hidden"))) void __dl_vseterr(const char*, va_list);
-
-LIBC_NO_SAFESTACK zx_status_t dl_clone_loader_service(zx_handle_t* out) {
-  _dlfcn_lock();
-  zx_handle_t svc = _dl_ldsvc_get();
-  if (svc == ZX_HANDLE_INVALID) {
-    _dlfcn_unlock();
-    return ZX_ERR_UNAVAILABLE;
-  }
-  zx_handle_t h0, h1;
-  zx_status_t status;
-  if ((status = _zx_channel_create(0, &h0, &h1)) != ZX_OK) {
-    _dlfcn_unlock();
-    return status;
-  }
-  ldmsg_req_t req;
-  size_t req_len;
-  if ((status = ldmsg_req_encode(LDMSG_OP_CLONE, &req, &req_len, NULL, sizeof(req))) != ZX_OK) {
-    _dlfcn_unlock();
-    _zx_handle_close(h0);
-    _zx_handle_close(h1);
-    return status;
-  }
-
-  ldmsg_rsp_t rsp;
-  memset(&rsp, 0, sizeof(rsp));
-
-  zx_channel_call_args_t call = {
-      .wr_bytes = &req,
-      .wr_num_bytes = (uint32_t)req_len,
-      .wr_handles = &h1,
-      .wr_num_handles = 1,
-      .rd_bytes = &rsp,
-      .rd_num_bytes = sizeof(rsp),
-      .rd_handles = NULL,
-      .rd_num_handles = 0,
-  };
-  uint32_t reply_size;
-  uint32_t handle_count;
-  if ((status = _zx_channel_call(svc, 0, ZX_TIME_INFINITE, &call, &reply_size, &handle_count)) !=
-      ZX_OK) {
-    // Do nothing.
-  } else if ((reply_size != ldmsg_rsp_get_size(&rsp)) || (rsp.header.ordinal != LDMSG_OP_CLONE)) {
-    status = ZX_ERR_INVALID_ARGS;
-  } else if (rsp.rv != ZX_OK) {
-    status = rsp.rv;
-  }
-  _dlfcn_unlock();
-
-  if (status != ZX_OK) {
-    _zx_handle_close(h0);
-  } else {
-    *out = h0;
-  }
-  return status;
-}
 
 // This can be called before the compiler ABI is set up (e.g. from __dls3 or
 // load_deps), so it must not use stdio: vfprintf and its callees are built
