@@ -1,0 +1,26 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/fuzzing:cc_fuzzer.bzl", "cc_fuzzer")
+load("//build/bazel/rules/fuzzing:fuzzer_component.bzl", "fuzzer_component")
+load("//build/bazel/rules/fuzzing:fuzzer_package.bzl", "fuzzer_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+cc_fuzzer(
+    name = "ldmsg-fuzzer",
+    srcs = ["ldmsg-fuzzer.cc"],
+    deps = ["//zircon/system/ulib/ldmsg"],
+)
+
+fuzzer_component(
+    name = "ldmsg-fuzzer-component",
+    manifest = "meta/ldmsg-fuzzer.cml",
+    deps = [":ldmsg-fuzzer"],
+)
+
+fuzzer_package(
+    name = "ldmsg-fuzzers",
+    cpp_fuzzer_components = [":ldmsg-fuzzer-component"],
+)
