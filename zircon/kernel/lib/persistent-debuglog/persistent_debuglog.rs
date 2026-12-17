@@ -448,7 +448,19 @@ impl PersistentDebugLog {
 
     /// Writes `str` to the persistent dlog, if enabled.  Otherwise, this is a
     /// no-op.
+    // Kept out of line so callers (such as `stdout_write` and `flush_linebuffer_stack`) do not
+    // reserve the single-element `&[str]` slice array on their stack frames.
+    #[inline(never)]
     fn write(&self, str: &[u8]) {
+        self.write_vectored(&[str]);
+    }
+
+    /// Writes `slices` contiguously and atomically to the persistent dlog under a single
+    /// `persistent_log_lock` acquisition, if enabled.  Otherwise, this is a no-op.
+    ///
+    /// If the combined length of `slices` exceeds the ring buffer payload size, only the trailing
+    /// `payload_size` bytes are written, matching `write` on the concatenated input.
+    fn write_vectored(&self, slices: &[&[u8]]) {
         ksync::lock!(
             let mut guard = self.lock_persistent_log_lock_policy::<IrqSavePolicy>()
         );
@@ -458,36 +470,65 @@ impl PersistentDebugLog {
             return;
         };
 
-        // Copy the data into our log
         let payload_size = plog.payload_size as usize;
         let (hdr, payload) = plog.header_and_payload_mut();
-        let todo: usize;
-        let offset: usize;
-        if str.len() > payload_size {
-            todo = payload_size;
-            offset = str.len() - payload_size;
-        } else {
-            todo = str.len();
-            offset = 0;
+
+        // Walk backwards to find the trailing `min(total_len, payload_size)` bytes without risking
+        // `usize` overflow when summing slice lengths.
+        let mut todo = 0usize;
+        let mut start_idx = slices.len();
+        let mut start_offset = 0usize;
+        while start_idx > 0 && todo < payload_size {
+            start_idx -= 1;
+            let slice_len = slices[start_idx].len();
+            let remaining = payload_size - todo;
+            if slice_len >= remaining {
+                start_offset = slice_len - remaining;
+                todo = payload_size;
+                break;
+            }
+            todo += slice_len;
         }
 
+        if todo == 0 {
+            return;
+        }
+
+        // Copy the retained bytes into the ring buffer, wrapping at `payload_size`.
         let rd_ptr = hdr.rd_ptr as usize;
+        let mut wr_ptr = rd_ptr;
+        let mut offset = start_offset;
+        for slice in &slices[start_idx..] {
+            let chunk = &slice[offset..];
+            offset = 0;
+            if chunk.is_empty() {
+                continue;
+            }
+            let space = payload_size - wr_ptr;
+            if space > chunk.len() {
+                payload[wr_ptr..wr_ptr + chunk.len()].copy_from_slice(chunk);
+                wr_ptr += chunk.len();
+            } else {
+                payload[wr_ptr..wr_ptr + space].copy_from_slice(&chunk[..space]);
+                let rem = chunk.len() - space;
+                payload[..rem].copy_from_slice(&chunk[space..]);
+                wr_ptr = rem;
+            }
+        }
+
         let space = payload_size - rd_ptr;
         if space > todo {
-            payload[rd_ptr..rd_ptr + todo].copy_from_slice(&str[offset..offset + todo]);
             clean_cache_range(&payload[rd_ptr..rd_ptr + todo]);
-
-            hdr.rd_ptr += todo as u32;
-            clean_cache_range(hdr.as_bytes());
         } else {
-            payload[rd_ptr..rd_ptr + space].copy_from_slice(&str[offset..offset + space]);
-            payload[..todo - space].copy_from_slice(&str[offset + space..offset + todo]);
             clean_cache_range(&payload[rd_ptr..rd_ptr + space]);
-            clean_cache_range(&payload[..todo - space]);
-
-            hdr.rd_ptr = (todo - space) as u32;
-            clean_cache_range(hdr.as_bytes());
+            if todo > space {
+                clean_cache_range(&payload[..todo - space]);
+            }
         }
+
+        debug_assert_eq!(wr_ptr, if space > todo { rd_ptr + todo } else { todo - space });
+        hdr.rd_ptr = wr_ptr as u32;
+        clean_cache_range(hdr.as_bytes());
     }
 
     /// Fetch a string view which references the recovered crashlog (if any).
@@ -761,6 +802,14 @@ impl<const STORAGE_SIZE: usize> PersistentDebuglogGlobals<STORAGE_SIZE> {
         }
     }
 
+    /// Writes `slices` contiguously and atomically to the persistent dlog, if enabled.
+    /// Otherwise, this is a no-op.
+    fn write_vectored(&self, slices: &[&[u8]]) {
+        if let Some(instance) = self.active_instance() {
+            instance.write_vectored(slices);
+        }
+    }
+
     /// Invalidates the state of the persistent dlog.  This gets called every time we
     /// gracefully reboot, so that we don't end up recovering a dlog after reboot and
     /// end up producing an unnecessary crashlog.
@@ -866,6 +915,12 @@ pub fn persistent_dlog_write(bytes: &[u8]) {
     GLOBAL_PERSISTENT_DEBUGLOG.write(bytes);
 }
 
+/// Writes `slices` contiguously and atomically to the persistent debuglog, if
+/// enabled.  Otherwise, this is a no-op.
+pub fn persistent_dlog_write_vectored(slices: &[&[u8]]) {
+    GLOBAL_PERSISTENT_DEBUGLOG.write_vectored(slices);
+}
+
 /// Invalidates the state of the persistent dlog.  This gets called every time we
 /// gracefully reboot, so that we don't end up recovering a dlog after reboot and
 /// end up producing an unnecessary crashlog.
@@ -922,7 +977,11 @@ crate::console::static_command!(
 #[unittest::suite(name = "pdlog_rust")]
 mod tests {
     use super::{LogHeader, PersistentDebugLog, PersistentDebuglogGlobals};
+    use crate::kernel::thread::{DEFAULT_PRIORITY, create_with_priority};
+    use crate::platform_rs::timer::InstantMono;
+    use core::ffi::c_void;
     use core::ptr::NonNull;
+    use core::sync::atomic::{AtomicBool, Ordering};
     use unittest::{assert_eq, assert_false, assert_ge, assert_true, unwrap_some};
 
     struct Buffer {
@@ -1323,5 +1382,235 @@ mod tests {
             let recovered = unwrap_some!(globals.recovered_log());
             assert_true!(recovered == b"789\nTailkept!\n");
         }
+    }
+
+    /// Tests vectored writes with empty slice lists, empty elements, and inactive logs.
+    #[test]
+    fn pdlog_write_vectored_basic_and_empty_test() {
+        let mut env = unwrap_some!(TestEnvironment::setup(128, 128));
+
+        // Writing before `set_location` is a no-op.
+        env.log.write_vectored(&[b"ignored", b"\n"]);
+        assert_false!(env.hdr().is_magic_valid());
+        assert_eq!(0u32, env.hdr().rd_ptr);
+
+        env.set_location();
+
+        // Empty slice list and all-empty slices leave the log untouched.
+        env.log.write_vectored(&[]);
+        env.log.write_vectored(&[b"", b"", b""]);
+        assert_eq!(0u32, env.hdr().rd_ptr);
+
+        env.log.force_reset();
+        env.set_location();
+        assert_true!(check_recovered_log_is_empty(&env.log));
+
+        // Multi-part records with empty slices interspersed are concatenated verbatim.
+        env.log.write_vectored(&[b"", b"[00001.234] ", b"", b"hello", b"\n", b""]);
+        env.log.write_vectored(&[b"[00002.000] ", b"world\n", b""]);
+        env.log.write_vectored(&[]);
+        assert_eq!(36u32, env.hdr().rd_ptr);
+
+        env.log.force_reset();
+        env.set_location();
+        assert_true!(check_recovered_log_matches(
+            &env.log,
+            &[b"[00001.234] hello\n", b"[00002.000] world\n"],
+        ));
+
+        // `PersistentDebuglogGlobals::write_vectored` respects the deferred-activation gate.
+        let mut log_buffer = unwrap_some!(Buffer::setup(64));
+        let log_ptr = log_buffer.storage.as_mut_ptr();
+        let log_len = log_buffer.capacity as usize;
+        {
+            let runtime = unwrap_some!(RuntimeGlobals::<0>::setup());
+            let globals = runtime.get();
+            // SAFETY: `log_buffer` is valid for `log_len` bytes and outlives `globals`.
+            unsafe { globals.set_location(log_ptr, log_len) };
+            globals.write_vectored(&[b"before ", b"heap\n"]);
+            // SAFETY: Single-threaded test.
+            unsafe { globals.init_heap() };
+            assert_true!(globals.recovered_log().is_none());
+            globals.write_vectored(&[b"after ", b"heap", b"\n"]);
+        }
+        {
+            let runtime = unwrap_some!(RuntimeGlobals::<0>::setup());
+            let globals = runtime.get();
+            // SAFETY: `log_buffer` is valid for `log_len` bytes and outlives `globals`.
+            unsafe { globals.set_location(log_ptr, log_len) };
+            // SAFETY: Single-threaded test.
+            unsafe { globals.init_heap() };
+            let recovered = unwrap_some!(globals.recovered_log());
+            assert_true!(recovered == b"after heap\n");
+        }
+    }
+
+    /// Tests vectored writes wrapping mid-slice, on slice boundaries, and filling the ring.
+    #[test]
+    fn pdlog_write_vectored_wrap_test() {
+        zr::static_assert!(core::mem::size_of::<LogHeader>() == 8);
+        // 24-byte allocation -> 16-byte payload.
+        let mut env = unwrap_some!(TestEnvironment::setup(24, 24));
+        env.set_location();
+
+        // Wrap in the middle of a slice: 12 + (2 + 4 + 2) = 20 -> rd_ptr = 4.
+        env.log.write(b"0123456789ab");
+        env.log.write_vectored(&[b"CD", b"EFGH", b"IJ"]);
+        assert_eq!(4u32, env.hdr().rd_ptr);
+        env.log.force_reset();
+        env.set_location();
+        assert_true!(check_recovered_log_matches(&env.log, &[b"456789abCDEFGHIJ"]));
+
+        // Wrap strictly on a slice boundary: 12 + (4 + 0 + 3) = 19 -> rd_ptr = 3.
+        env.log.write(b"0123456789ab");
+        env.log.write_vectored(&[b"WXYZ", b"", b"123"]);
+        assert_eq!(3u32, env.hdr().rd_ptr);
+        env.log.force_reset();
+        env.set_location();
+        assert_true!(check_recovered_log_matches(&env.log, &[b"3456789abWXYZ123"]));
+
+        // Exact fit to the end of the ring (`todo == space`): rd_ptr wraps to 0.
+        env.log.write(b"0123456789");
+        env.log.write_vectored(&[b"ab", b"cd", b"ef"]);
+        assert_eq!(0u32, env.hdr().rd_ptr);
+        env.log.force_reset();
+        env.set_location();
+        assert_true!(check_recovered_log_matches(&env.log, &[b"0123456789abcdef"]));
+
+        // Exact full-payload write (`todo == payload_size`) from rd_ptr == 0 and rd_ptr == 5.
+        env.log.write_vectored(&[b"ABCD", b"EFGHIJKL", b"MNOP"]);
+        assert_eq!(0u32, env.hdr().rd_ptr);
+        env.log.force_reset();
+        env.set_location();
+        assert_true!(check_recovered_log_matches(&env.log, &[b"ABCDEFGHIJKLMNOP"]));
+
+        env.log.write(b"xxxxx");
+        assert_eq!(5u32, env.hdr().rd_ptr);
+        env.log.write_vectored(&[b"abcd", b"efghijkl", b"mnop"]);
+        assert_eq!(5u32, env.hdr().rd_ptr);
+        env.log.force_reset();
+        env.set_location();
+        assert_true!(check_recovered_log_matches(&env.log, &[b"abcdefghijklmnop"]));
+    }
+
+    /// Tests tail preservation when a vectored write's total length exceeds `payload_size`.
+    #[test]
+    fn pdlog_write_vectored_oversized_tail_test() {
+        zr::static_assert!(core::mem::size_of::<LogHeader>() == 8);
+        // 24-byte allocation -> 16-byte payload.
+        let mut env = unwrap_some!(TestEnvironment::setup(24, 24));
+        env.set_location();
+
+        let cases: [(&[&[u8]], &[u8]); 4] = [
+            // Cut inside the first slice (20 bytes total -> keep last 16).
+            (&[b"01234567", b"89abcdef", b"GHIJ"], b"456789abcdefGHIJ"),
+            // Drop the first slice completely and cut inside the middle slice.
+            (&[b"dropped!", b"0123456789AB", b"", b"CDEFGH", b"\n"], b"3456789ABCDEFGH\n"),
+            // Cut right on a slice boundary with a trailing empty slice.
+            (&[b"prefix", b"0123456789", b"abcdef", b""], b"0123456789abcdef"),
+            // Cut strictly inside the final non-empty slice.
+            (&[b"head", b"mid", b"xxxx0123456789abcdef", b""], b"0123456789abcdef"),
+        ];
+
+        for (initial_prefix, expected_rd_ptr) in [(b"".as_slice(), 0u32), (b"1234567", 7u32)] {
+            for (slices, expected) in cases {
+                if !initial_prefix.is_empty() {
+                    env.log.write(initial_prefix);
+                }
+                assert_eq!(expected_rd_ptr, env.hdr().rd_ptr);
+                env.log.write_vectored(slices);
+                assert_eq!(expected_rd_ptr, env.hdr().rd_ptr);
+
+                env.log.force_reset();
+                env.set_location();
+                assert_true!(check_recovered_log_matches(&env.log, &[expected]));
+            }
+        }
+    }
+
+    /// Tests that concurrent multi-slice `write_vectored` calls do not interleave their slices.
+    #[test]
+    fn pdlog_write_vectored_atomicity_test() {
+        const ITERATIONS: usize = 200;
+        const RECORD_LEN: usize = 7;
+        const MAIN_RECORD: &[u8; RECORD_LEN] = b"AAABBB\n";
+        const WORKER_RECORD: &[u8; RECORD_LEN] = b"111222\n";
+
+        // Large enough to hold all records from both threads without overwriting.
+        let mut env = unwrap_some!(TestEnvironment::setup(4096, 4096));
+        env.set_location();
+
+        struct WorkerArgs {
+            log: *const PersistentDebugLog,
+            start: AtomicBool,
+        }
+
+        extern "C" fn writer_worker(arg: *mut c_void) -> i32 {
+            let args = arg.cast::<WorkerArgs>();
+            // SAFETY: `arg` points to the parent's live, initialized `WorkerArgs`, which outlives
+            // this thread until `worker.join`; `log` is immutable and outlives this thread.
+            let log = unsafe { &*(&raw const (*args).log).read() };
+            // SAFETY: `arg` points to the parent's live `WorkerArgs` with no active mutable
+            // references; field projection avoids forming `&WorkerArgs` across concurrent access.
+            while !unsafe { &(*args).start }.load(Ordering::Acquire) {
+                libarch::r#yield();
+            }
+            for _ in 0..ITERATIONS {
+                log.write_vectored(&[b"111", b"222", b"\n"]);
+            }
+            0
+        }
+
+        let mut worker_args =
+            WorkerArgs { log: core::ptr::from_ref(&*env.log), start: AtomicBool::new(false) };
+        let worker_args_ptr: *mut WorkerArgs = &raw mut worker_args;
+        // SAFETY: `writer_worker` is a valid thread entry point and `worker_args` remains live
+        // until after `worker.join` completes below.
+        let worker = unsafe {
+            create_with_priority(
+                c"pdlog-vec-writer".as_ptr(),
+                writer_worker,
+                worker_args_ptr.cast::<c_void>(),
+                DEFAULT_PRIORITY,
+            )
+        };
+        assert_true!(worker.is_ok());
+        let worker = worker.unwrap();
+        // SAFETY: `worker` was just created and has not been resumed yet.
+        unsafe { worker.resume() };
+
+        // SAFETY: `worker_args_ptr` points to the live `worker_args` local; access through the raw
+        // pointer preserves its provenance until `worker.join` returns.
+        unsafe { &(*worker_args_ptr).start }.store(true, Ordering::Release);
+        for _ in 0..ITERATIONS {
+            env.log.write_vectored(&[b"AAA", b"BBB", b"\n"]);
+        }
+
+        // SAFETY: `worker` was resumed above and is joined once here before `worker_args` or `env`
+        // is dropped.
+        let join_res = unsafe { worker.join(InstantMono::INFINITE) };
+        assert!(join_res.is_ok(), "failed to join pdlog-vec-writer");
+
+        env.log.force_reset();
+        env.set_location();
+        let recovered = unwrap_some!(env.log.recovered_log());
+        assert_eq!(ITERATIONS * 2 * RECORD_LEN, recovered.len());
+        let mut main_count = 0usize;
+        let mut worker_count = 0usize;
+        let mut other_count = 0usize;
+        let (chunks, remainder) = recovered.as_chunks::<RECORD_LEN>();
+        assert_true!(remainder.is_empty());
+        for chunk in chunks {
+            if chunk == MAIN_RECORD {
+                main_count += 1;
+            } else if chunk == WORKER_RECORD {
+                worker_count += 1;
+            } else {
+                other_count += 1;
+            }
+        }
+        assert_eq!(0usize, other_count);
+        assert_eq!(ITERATIONS, main_count);
+        assert_eq!(ITERATIONS, worker_count);
     }
 }
