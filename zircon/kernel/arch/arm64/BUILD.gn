@@ -139,7 +139,6 @@ if (toolchain_environment == "kernel.phys" ||
       "//zircon/kernel/lib/arch",
       "//zircon/kernel/lib/code-patching",
       "//zircon/kernel/lib/syscalls",
-      "//zircon/kernel/lib/userabi:headers",
     ]
     if (toolchain_environment == "kernel") {
       # Provide the functions called by code compiled with :outline-atomics.

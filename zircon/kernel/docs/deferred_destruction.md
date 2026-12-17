@@ -72,9 +72,8 @@ root scope is embedded in `Thread` (`syscall_deferred_delete_scope`) and is
 installed by `enter_syscall_root` and left by `try_leave_empty_syscall_root` /
 `drain_and_leave_syscall_root`. A thread cannot nest syscalls, so one scope per
 thread suffices, and a stack-allocated scope would put an address-escaping local
-in the `#[inline(always)]` `do_syscall` body that is stamped into every
-`wrapper_*` function, costing each of them a SafeStack unsafe-stack frame on
-x86-64 and the tail call into `do_syscall_post`. Because the syscall scope is
+in `syscall_dispatch`, costing every syscall a SafeStack unsafe-stack frame on
+x86-64. Because the syscall scope is
 never nested and is never detached before the syscall returns, its enter and
 leave skip the nesting checks that `enter_raw` / `leave_raw` perform. For the
 same reason the root scope is the one exception to a detached scope having a
@@ -104,10 +103,9 @@ asynchronous work items:
 * Syscalls (`do_syscall_pre` / `do_syscall_post` in
   `zircon/kernel/lib/syscalls/syscalls.rs`), using the root scope embedded in
   `Thread`. `do_syscall_post` only tests whether the scope is empty; draining a
-  non-empty scope, detaching the root scope, and finishing the syscall are
-  flattened into the out-of-line `do_syscall_post_drain` tail callee, which
-  receives the already-loaded `Thread` pointer and first queued entry from
-  `try_leave_empty_syscall_root`.
+  non-empty scope and detaching the root scope are flattened into the
+  out-of-line `drain_syscall_root`, which receives the already-loaded `Thread`
+  pointer and first queued entry from `try_leave_empty_syscall_root`.
 * Hardware page faults (`vmm::page_fault_handler` in `zircon/kernel/vm/vmm.rs`,
   for non-access user-address faults).
 * User exceptions (`dispatch_user_exception` in
@@ -184,7 +182,7 @@ object graphs iteratively in O(1) stack space.
 
 When the outermost scope unwinds, `leave_raw` detaches immediately if `head` is
 `null`. When `head` is non-null, the shared drain loop (`drain_scope_from_first`,
-inlined into `do_syscall_post_drain`, `drain_and_detach_installed`, and
+inlined into `drain_syscall_root`, `drain_and_detach_installed`, and
 `drain_installed`) pops entries starting from the already-loaded first entry
 while keeping the scope registered on `Thread`:
 
@@ -254,10 +252,10 @@ path drains and detaches it explicitly:
   even with interrupts disabled.
 * `restricted_enter` (`zircon/kernel/kernel/restricted.rs`) calls
   `drain_current_on()` before disabling interrupts; if a thread signal is
-  pending, it re-enables interrupts and returns normally through `do_syscall`
-  with the syscall's scope still attached. Otherwise, once committed to
-  entering restricted mode, it calls `detach_empty_on()` before resetting the
-  kernel stack.
+  pending, it re-enables interrupts and returns normally through
+  `syscall_dispatch` with the syscall's scope still attached. Otherwise, once
+  committed to entering restricted mode, it calls `detach_empty_on()` before
+  resetting the kernel stack.
 
 ### 6. Unbounded Waits
 

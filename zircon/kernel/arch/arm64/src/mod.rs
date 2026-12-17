@@ -49,8 +49,9 @@ pub use arch::{arm64_allow_pct_in_el0, arm64_get_boot_el, arm64_pmu_init};
 pub use cache::{clean_dcache_range, invalidate_dcache_range};
 pub use debugger::{arch_get_instruction_pointer, arch_set_return_instruction_pointer};
 pub use exceptions::{
-    ArchExceptionContext, arch_dispatch_user_policy_exception, arch_install_exception_context,
-    arch_remove_exception_context,
+    ArchExceptionContext, SYSCALL_REGS_SOURCE, arch_dispatch_user_policy_exception,
+    arch_install_exception_context, arch_remove_exception_context, set_syscall_return, syscall_arg,
+    syscall_num_and_pc,
 };
 pub use feature::{
     MPIDR_EL1_RAW, arch_cpu_features, arch_cpu_sve_features, arch_dcache_line_size,

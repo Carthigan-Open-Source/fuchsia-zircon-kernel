@@ -12,8 +12,6 @@
 #include <lib/arch/arm64/exception-asm.h>
 #include <lib/arch/arm64/system-asm.h>
 #include <lib/arch/asm.h>
-#include <lib/syscalls/zx-syscall-numbers.h>
-#include <lib/userabi/vdso-arm64.h>
 
 #include "smccc.h"
 
@@ -100,9 +98,7 @@
   iframe.stp x0, x1, -ARM64_IFRAME_SIZE, !
 .endm
 
-// Save x2..x29, the interrupted PC, and SPSR in the iframe.  The saved PC is
-// also left in x10 for easy use later.  Even after this, the sync from EL0
-// case relies on x0..x7 having the incoming syscall argument values preserved.
+// Save x2..x29, the interrupted PC, and SPSR in the iframe.
 .macro iframe.exc.save.common start_label:req
   iframe.foreach.x iframe.stp, x0=skip
 
@@ -209,7 +205,6 @@
   iframe.exc.start
   .cfi.iframe.exc.start.el0
 
-  // This leaves the interrupted PC in x10 where the syscall path checks it.
   iframe.exc.save.common .L.iframe.exc.save.el0.\@
 
   // Fetch the interrupted SP from SP_EL0 and save it in the USP slot.
@@ -437,9 +432,6 @@
     iframe.exc.save.el0
 
     // Collect the Exception Syndrome Register that explains what this is.
-    // If this is a syscall, x0-x7 contain args and x16 contains syscall num.
-    // x10 contains ELR_EL1.
-    // TODO(mcgrathr): make syscall wrappers get args from iframe instead
     mrs x9, esr_el1
     ubfx x11, x9, #ESR_EL1_EC_SHIFT, #ESR_EL1_EC_WIDTH
     cmp x11, #ESR_EC_SVC64          // Check for 64-bit syscall...
@@ -542,7 +534,7 @@ iframe.async_exception32.el0 arm64_el1_exception_serror_lower_a32, \
 
 
 // The smccc11_workaround table has non-default vectors for EL0 entry vectors.
-.macro iframe.smccc11_workaround.el0 name:req, reload_args:req
+.macro iframe.smccc11_workaround.el0 name:req
   .vbar_function arm64_el1_exception_smccc11_workaround_\name
     .label .L.arm64_el1_exception_smccc11_workaround_\name\().start
     iframe.exc.start
@@ -552,13 +544,6 @@ iframe.async_exception32.el0 arm64_el1_exception_serror_lower_a32, \
     .label .L.arm64_el1_exception_smccc11_workaround_\name\().workaround
     smccc_workaround_function_w0
     smccc_conduit
-
-    .if \reload_args
-      // Reload the registers that SMCCC may have clobbered, x0..x3.
-      // These registers are needed by the syscall path.
-      // TODO(mcgrathr): make syscall wrappers get args from iframe instead
-      iframe.foreach.x iframe.ldp, last=3
-    .endif
 
     // Now pick up in the corresponding main vector code just after the
     // prefix that was repeated above.
@@ -570,20 +555,19 @@ iframe.async_exception32.el0 arm64_el1_exception_serror_lower_a32, \
 
 .vbar_table arm64_el1_exception_smccc11_workaround, global, \
             iframe.alternate.stub
-iframe.smccc11_workaround.el0 sync_lower_a64, 1
-iframe.smccc11_workaround.el0 irq_lower_a64, 0
-iframe.smccc11_workaround.el0 serror_lower_a64, 0
-iframe.smccc11_workaround.el0 sync_lower_a32, 1
-iframe.smccc11_workaround.el0 irq_lower_a32, 0
-iframe.smccc11_workaround.el0 serror_lower_a32, 0
+iframe.smccc11_workaround.el0 sync_lower_a64
+iframe.smccc11_workaround.el0 irq_lower_a64
+iframe.smccc11_workaround.el0 serror_lower_a64
+iframe.smccc11_workaround.el0 sync_lower_a32
+iframe.smccc11_workaround.el0 irq_lower_a32
+iframe.smccc11_workaround.el0 serror_lower_a32
 .end_vbar_table
 
 
 // The smccc10_workaround table has non-default vectors for EL0 entry vectors.
 // It differs from the smccc11_workaround table in needing to save registers up
-// through x17 before the SMCCC (1.0) call, and reload all argument registers
-// (up through x7 rather than only up through x3) afterwards.
-.macro iframe.smccc10_workaround.el0 name:req, reload_args:req
+// through x17 before the SMCCC (1.0) call.
+.macro iframe.smccc10_workaround.el0 name:req
   .vbar_function arm64_el1_exception_smccc10_workaround_\name
     .label .L.arm64_el1_exception_smccc10_workaround_\name\().start
     iframe.exc.start
@@ -593,13 +577,6 @@ iframe.smccc11_workaround.el0 serror_lower_a32, 0
     .label .L.arm64_el1_exception_smccc10_workaround_\name\().workaround
     smccc_workaround_function_w0
     smccc_conduit
-
-    .if \reload_args
-      // Reload the argument registers that SMCCC may have clobbered, x0..x7.
-      // These registers are needed by the syscall path.
-      // TODO(mcgrathr): make syscall wrappers get args from iframe instead
-      iframe.foreach.x iframe.ldp, last=7
-    .endif
 
     // Now pick up in the corresponding main vector code just after the
     // prefix that was repeated above.
@@ -611,12 +588,12 @@ iframe.smccc11_workaround.el0 serror_lower_a32, 0
 
 .vbar_table arm64_el1_exception_smccc10_workaround, global, \
             iframe.alternate.stub
-iframe.smccc10_workaround.el0 sync_lower_a64, 1
-iframe.smccc10_workaround.el0 irq_lower_a64, 0
-iframe.smccc10_workaround.el0 serror_lower_a64, 0
-iframe.smccc10_workaround.el0 sync_lower_a32, 1
-iframe.smccc10_workaround.el0 irq_lower_a32, 0
-iframe.smccc10_workaround.el0 serror_lower_a32, 0
+iframe.smccc10_workaround.el0 sync_lower_a64
+iframe.smccc10_workaround.el0 irq_lower_a64
+iframe.smccc10_workaround.el0 serror_lower_a64
+iframe.smccc10_workaround.el0 sync_lower_a32
+iframe.smccc10_workaround.el0 irq_lower_a32
+iframe.smccc10_workaround.el0 serror_lower_a32
 .end_vbar_table
 
 
@@ -738,53 +715,16 @@ iframe.smccc10_workaround.el0 serror_lower_a32, 0
 .end_function
 
 
-// Emit a small trampoline to branch to the wrapper routine for the syscall.
-// Syscall args are in x0-x7 already.  User PC is in x10 and needs to go in the
-// next available argument register, or the stack if out of argument registers.
-// The trampolines are a tightly-packed sequence for each syscall in order of
-// its number.  Each is exactly 16 bytes long (up to 4 instructions).
-.macro syscall_dispatcher nargs, syscall
-  .balign 16
-  .Lsyscall_dispatcher.\syscall\():
-  .if \nargs == 8
-    stp x10, xzr, [sp, #-16]!  // Store an extra word to keep SP aligned.
-    .cfi_adjust_cfa_offset 16
-    bl wrapper_\syscall
-    .add.sp 16
-  .else
-    mov x\nargs, x10
-    bl wrapper_\syscall
-  .endif
-  b .Lpost_syscall
-  .if (. - .Lsyscall_dispatcher.\syscall\()) > 16
-    .error "syscall_dispatcher \nargs, \syscall code too long!"
-  .endif
-.endm
-
 // Clear unused GPRs to constrain speculative execution with user-controlled
 // values.  While this is not a mitigation for any single vulnerability, this
 // does make constructing attacks more difficult - speculatively executed
-// gadgets will execute with most register state clear.
+// gadgets will execute with register state clear.
 // TODO(https://fxbug.dev/42076199): Add to synchronous exception path as well.
 .macro speculation_clear_gprs
-  // x0 - x7 hold syscall arguments from user.
-  // x9 holds ESR_EL1, which should be constant describing the SVC exception.
-  // x10 holds ELR_EL1 (user PC).
-  // x16 holds syscall number from user.
+  // All user register values (including syscall arguments, syscall number, and
+  // user PC) have already been saved in the iframe on the stack.
   // x18 holds kernel shadow_call_sp.
-  // x20 holds kernel percpu_ptr
-  .irp reg,x8,x11,x12,x13,x14,x15,x17,x19,x21,x22,x23,x24,x25,x26,x27,x28,x29,x30
-    mov \reg, xzr
-  .endr
-.endm
-
-// As per speculation_clear_gprs, but adjusted for arm32.
-.macro arm32_speculation_clear_gprs
-  // x18 holds kernel shadow_call_sp.
-  // x20 holds kernel percpu_ptr
-  //
-  // While x13-15 hold arm32 mapping of SP, LR, and PC respectively, the values
-  // have already been saved off.
+  // x20 holds kernel percpu_ptr.
   .irp reg,x0,x1,x2,x3,x4,x5,x6,x7,x8,x9,x10,x11,x12,x13,x14,x15,x16,x17,x19,x21,x22,x23,x24,x25,x26,x27,x28,x29,x30
     mov \reg, xzr
   .endr
@@ -800,7 +740,7 @@ iframe.smccc10_workaround.el0 serror_lower_a32, 0
 //
 .iframe.function.el0 arm32_syscall_dispatcher
 
-  arm32_speculation_clear_gprs
+  speculation_clear_gprs
 
   // If the exception came from an unrestricted task, panic.
   ldr w12, [percpu_ptr, #PERCPU_IN_RESTRICTED_MODE]
@@ -821,16 +761,8 @@ iframe.smccc10_workaround.el0 serror_lower_a32, 0
 //
 // percpu and shadow call stack registers have been restored
 //
-// x0-x7 - contains syscall arguments
-// x9    - contains esr_el1 (not used)
-// x10   - contains elr_el1
-// x16   - contains syscall_num
-// sp    - points to base of iframe
-//
-// Expected state prior to branching to syscall_dispatcher macro:
-//
-// x0-x7  - contains syscall arguments
-// x10    - contains userspace pc
+// sp    - points to base of iframe, which holds the syscall arguments (x0-x7),
+//         the syscall number (x16) and the user PC (ELR)
 //
 .iframe.function.el0 arm64_syscall_dispatcher
 
@@ -840,87 +772,17 @@ iframe.smccc10_workaround.el0 serror_lower_a32, 0
   ldr w12, [percpu_ptr, #PERCPU_IN_RESTRICTED_MODE]
   cbnz w12, .Lrestricted_syscall
 
-  // Verify syscall number and call the unknown handler if bad.
-  cmp x16, #ZX_SYS_COUNT
-  bhs .Lunknown_syscall
-
-  // Spectre V1: If syscall number >= ZX_SYS_COUNT, replace it with zero. The
-  // branch/test above means this can only occur in wrong-path speculative
-  // executions.
-  csel x16, xzr, x16, hs
-  csdb
-
-  // Jump to the right syscall wrapper. The syscall table is an
-  // array of 16 byte aligned routines for each syscall. Each routine
-  // marshalls some arguments, bls to the routine, and then branches
-  // back to .Lpost_syscall (see syscall_dispatcher macro above).
-  adr x12, .Lsyscall_table
-  add x12, x12, x16, lsl #4
-  br x12
-
-  // Prevent speculation through BR.
-  speculation_postfence
+  // The Rust dispatcher reads the syscall number, arguments and PC from the
+  // iframe, writes the result and next PC back into it, and processes any
+  // pending signals.  It returns with interrupts disabled.
+  mov x0, sp
+  bl syscall_dispatch
+  b arm64_exc_shared_restore_lower_el
 
 .Lrestricted_syscall:
   // Move the pointer to the iframe into the first argument.
   mov x0, sp
   bl syscall_from_restricted
   // This does not return.
-
-.Lunknown_syscall:
-  mov x0, x16  // Syscall number in the first argument register.
-  mov x1, x10  // User PC in the second argument register.
-  bl unknown_syscall
-  // Fall through.
-
-.Lpost_syscall:
-  // Upon return from syscall, x0 = status, x1 = thread signalled
-  // Move the status to frame->r[0] for return to userspace.
-  str x0, [sp, ARM64_IFRAME_OFFSET_R]
-
-  // Spectre: ARM64 CPUs may speculatively execute instructions after an SVC
-  // instruction.  The userspace entry code has a speculation barrier;
-  // advance ELR_EL1 past it on the return since it has already done its job.
-  .ifne ARM64_SYSCALL_SPECULATION_BARRIER_SIZE - 12
-    .error "Syscall speculation barrier must be 12 bytes"
-  .endif
-  ldr  x10, [sp, ARM64_IFRAME_OFFSET_ELR]
-  add  x10, x10, ARM64_SYSCALL_SPECULATION_BARRIER_SIZE
-  str  x10, [sp, ARM64_IFRAME_OFFSET_ELR]
-
-  // Check for pending signals. If none, just return.
-  cbz x1, arm64_exc_shared_restore_lower_el
-
-  // Process pending signals, with the iframe as argument.
-  mov x0, sp
-  bl arch_iframe_process_pending_signals
-
-  // Now that it's done, actually return to user mode.
-  b arm64_exc_shared_restore_lower_el
-
-  // The end of the function is the jump table for calling the wrapper
-  // functions.  Each entry is 16 bytes long and naturally aligned so
-  // that the arithmetic above uses the right offset from .Lsyscall_table
-  // for the syscall number.
-  .balign 16
-  .Lsyscall_table:
-
-// One of these macros is invoked by syscalls.inc for each syscall.
-
-// These don't have kernel entry points.
-#define VDSO_SYSCALL(...)
-
-// These are the direct kernel entry points.
-#define KERNEL_SYSCALL(name, type, attrs, nargs, arglist, prototype) \
-  syscall_dispatcher nargs, name
-#define INTERNAL_SYSCALL(...) KERNEL_SYSCALL(__VA_ARGS__)
-#define BLOCKING_SYSCALL(...) KERNEL_SYSCALL(__VA_ARGS__)
-
-#include <lib/syscalls/syscalls.inc>
-
-#undef VDSO_SYSCALL
-#undef KERNEL_SYSCALL
-#undef INTERNAL_SYSCALL
-#undef BLOCKING_SYSCALL
 
 .end_function

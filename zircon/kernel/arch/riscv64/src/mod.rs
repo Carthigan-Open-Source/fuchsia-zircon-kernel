@@ -126,6 +126,7 @@ pub use arch::{
     arch_prevm_init,
 };
 pub use debugger::{arch_get_instruction_pointer, arch_set_return_instruction_pointer};
+pub use exceptions::{SYSCALL_REGS_SOURCE, set_syscall_return, syscall_arg, syscall_num_and_pc};
 pub use feature::{
     arch_cpu_features, arch_cpu_sve_features, arch_dcache_line_size, arch_icache_line_size,
     arch_vm_features,

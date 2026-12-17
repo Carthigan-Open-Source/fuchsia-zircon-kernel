@@ -626,9 +626,9 @@ unsafe fn current_syscall_root() -> (
 /// Root-only counterpart of [`enter_raw`] for the syscall path, where no scope can already be
 /// active: user mode is only entered with no scope installed, and a thread cannot nest syscalls.
 /// The nesting check of [`enter_raw`] is therefore only a `debug_assert!` here. Keeping the scope
-/// in `Thread` rather than on the `#[inline(always)]` `do_syscall` frame also keeps every
-/// `wrapper_*` function free of an address-escaping stack local, which would force a SafeStack
-/// unsafe-stack frame on x86-64 and defeat the tail call into `do_syscall_post`.
+/// in `Thread` rather than on `syscall_dispatch`'s stack frame also keeps `syscall_dispatch` free
+/// of an address-escaping stack local, which would otherwise force a SafeStack unsafe-stack frame
+/// on x86-64.
 ///
 /// # Safety
 ///
@@ -725,8 +725,8 @@ pub(crate) unsafe fn try_leave_empty_syscall_root()
 /// the calling thread pointer.
 ///
 /// Marked `#[inline(always)]` so the syscall postamble's out-of-line slow path
-/// (`do_syscall_post_drain`) flattens the drain loop, root-scope detach, and syscall exit into a
-/// single frame with no extra per-CPU thread loads. Only `thread_slot` is cleared on detach; see
+/// (`drain_syscall_root`) flattens the drain loop and root-scope detach into a single frame with
+/// no extra per-CPU thread loads. Only `thread_slot` is cleared on detach; see
 /// [`DeferredDeleteScope`] for the stale `tail`.
 ///
 /// # Safety

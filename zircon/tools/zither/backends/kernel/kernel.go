@@ -50,14 +50,12 @@ func NewGenerator(cppFormatter, rustFormatter fidlgen.Formatter) *Generator {
 		"LowerCaseWithUnderscores": zither.LowerCaseWithUnderscores,
 		"UpperCaseWithUnderscores": zither.UpperCaseWithUnderscores,
 		"Increment":                func(n int) int { return n + 1 },
-		"IsUserOutHandle":          isUserOutHandle,
 		"RustKernelParameterType":  rustKernelParameterType,
 		"RustKernelReturnType":     rustKernelReturnType,
 		"RustName":                 rust.LowerCaseWithUnderscores,
 		"SyscallIncDecl": func(syscall zither.Syscall) string {
 			return SyscallCDecl(syscall, cDeclMacro)
 		},
-		"UserOutHandles": userOutHandles,
 	}
 	cppGen := fidlgen.NewGenerator("ZirconKernelCppTemplates", templates, cppFormatter, funcs)
 	rustGen := fidlgen.NewGenerator("ZirconKernelRustTemplates", templates, rustFormatter, funcs)
@@ -107,25 +105,4 @@ func (gen *Generator) Generate(summary zither.LibrarySummary, outputDir string) 
 		outputs = append(outputs, output)
 	}
 	return outputs, nil
-}
-
-//
-// Template functions.
-//
-
-// Whether the parameter represents a singular, handle out parameter (that is,
-// not part of an array of handle out parameters).
-func isUserOutHandle(param zither.SyscallParameter) bool {
-	return param.IsStrictOutput() && param.Type.Kind == zither.TypeKindHandle && !param.HasTag(zither.ParameterTagDecayedFromVector)
-}
-
-// Returns the list of user out handles.
-func userOutHandles(syscall zither.Syscall) []zither.SyscallParameter {
-	var outHandles []zither.SyscallParameter
-	for _, param := range syscall.Parameters {
-		if isUserOutHandle(param) {
-			outHandles = append(outHandles, param)
-		}
-	}
-	return outHandles
 }

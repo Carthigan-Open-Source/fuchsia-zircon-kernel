@@ -90,7 +90,6 @@ if (toolchain_base_environment == "kernel") {
   source_set("riscv64") {
     public_deps = [ ":headers" ]
     sources = [
-      "exceptions.S",
       "fpu_asm.S",
       "riscv64_context_switch.S",
       "riscv64_user_copy.S",

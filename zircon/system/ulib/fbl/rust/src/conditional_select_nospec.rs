@@ -59,12 +59,17 @@ pub fn conditional_select_nospec_eq(x: usize, y: usize, a: usize, b: usize) -> u
         //
         // Miri is not run in security-critical contexts and does not support inline assembly.
         any(miri, target_arch = "riscv64") => {
-            if x == y { a } else { b }
+            if x == y {
+                a
+            } else {
+                b
+            }
         }
         target_arch = "aarch64" => {
             let select: usize;
             // SAFETY: CSDB barrier and conditional select are safe to use here to prevent
-            // speculative execution leaks.
+            // speculative execution leaks, and `select` is only written by `csel` after all inputs
+            // have been read (`lateout(reg)`).
             // See "Cache Speculation Side-channels" whitepaper, section "Software Mitigation".
             // "The combination of both a conditional select/conditional move and the new barrier are
             // sufficient to address this problem on ALL Arm implementations..."
@@ -75,7 +80,7 @@ pub fn conditional_select_nospec_eq(x: usize, y: usize, a: usize, b: usize) -> u
                     "csdb",
                     x = in(reg) x,
                     y = in(reg) y,
-                    select = out(reg) select,
+                    select = lateout(reg) select,
                     a = in(reg) a,
                     b = in(reg) b,
                     options(nostack, nomem)
@@ -86,7 +91,9 @@ pub fn conditional_select_nospec_eq(x: usize, y: usize, a: usize, b: usize) -> u
         target_arch = "x86_64" => {
             let mut select = a;
             // SAFETY: CMOVNZ has data dependency on CMP and is safe to use here to prevent
-            // speculative execution leaks.
+            // speculative execution leaks. `select` is only written by `cmovnz` after `cmp` reads
+            // `x` and `y`, and `cmovnz r, r` is a valid no-op if `select` aliases `b`
+            // (`inlateout(reg)`).
             // See "Software Techniques for Managing Speculation on AMD Processors", Mitigation V1-2.
             // See "Analyzing potential bounds check bypass vulnerabilities", Revision 002,
             //   Section 5.2 Bounds clipping
@@ -96,7 +103,7 @@ pub fn conditional_select_nospec_eq(x: usize, y: usize, a: usize, b: usize) -> u
                     "cmovnz {select}, {b}",
                     x = in(reg) x,
                     y = in(reg) y,
-                    select = inout(reg) select,
+                    select = inlateout(reg) select,
                     b = in(reg) b,
                     options(nostack, nomem)
                 );
@@ -119,12 +126,17 @@ pub fn conditional_select_nospec_lt(x: usize, y: usize, a: usize, b: usize) -> u
         //
         // Miri is not run in security-critical contexts and does not support inline assembly.
         any(miri, target_arch = "riscv64") => {
-            if x < y { a } else { b }
+            if x < y {
+                a
+            } else {
+                b
+            }
         }
         target_arch = "aarch64" => {
             let select: usize;
             // SAFETY: CSDB barrier and conditional select are safe to use here to prevent
-            // speculative execution leaks.
+            // speculative execution leaks, and `select` is only written by `csel` after all inputs
+            // have been read (`lateout(reg)`).
             // See "Cache Speculation Side-channels" whitepaper, section "Software Mitigation".
             // "The combination of both a conditional select/conditional move and the new barrier are
             // sufficient to address this problem on ALL Arm implementations..."
@@ -135,7 +147,7 @@ pub fn conditional_select_nospec_lt(x: usize, y: usize, a: usize, b: usize) -> u
                     "csdb",
                     x = in(reg) x,
                     y = in(reg) y,
-                    select = out(reg) select,
+                    select = lateout(reg) select,
                     a = in(reg) a,
                     b = in(reg) b,
                     options(nostack, nomem)
@@ -146,7 +158,9 @@ pub fn conditional_select_nospec_lt(x: usize, y: usize, a: usize, b: usize) -> u
         target_arch = "x86_64" => {
             let mut select = a;
             // SAFETY: CMOVAE has data dependency on CMP and is safe to use here to prevent
-            // speculative execution leaks.
+            // speculative execution leaks. `select` is only written by `cmovae` after `cmp` reads
+            // `x` and `y`, and `cmovae r, r` is a valid no-op if `select` aliases `b`
+            // (`inlateout(reg)`).
             // See "Software Techniques for Managing Speculation on AMD Processors", Mitigation V1-2.
             // See "Analyzing potential bounds check bypass vulnerabilities", Revision 002,
             //   Section 5.2 Bounds clipping
@@ -156,7 +170,7 @@ pub fn conditional_select_nospec_lt(x: usize, y: usize, a: usize, b: usize) -> u
                     "cmovae {select}, {b}",
                     x = in(reg) x,
                     y = in(reg) y,
-                    select = inout(reg) select,
+                    select = inlateout(reg) select,
                     b = in(reg) b,
                     options(nostack, nomem)
                 );

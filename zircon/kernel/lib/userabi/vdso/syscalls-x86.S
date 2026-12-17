@@ -11,6 +11,7 @@
 
 .cfi_sections .eh_frame, .debug_frame
 
+// LINT.IfChange(x86_syscall_abi)
 // The following assembly code converts arguments from the x86-64 SysV
 // ABI's function calling conventions to the conventions used for Zircon
 // syscalls:
@@ -61,5 +62,6 @@
     .endif
   syscall_entry_end \name \public
 .endm
+// LINT.ThenChange(//zircon/kernel/arch/x86/src/exceptions.rs:x86_syscall_abi)
 
 #include "syscalls-stubs.S"

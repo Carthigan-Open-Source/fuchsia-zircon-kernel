@@ -12,7 +12,10 @@ use zx_types::{ZX_POL_NEW_EVENT, ZX_POL_NEW_EVENTPAIR};
 
 const LOCAL_TRACE: u32 = 0;
 
+// `test.rs` also calls `sys_event_create`, so mark it `#[inline]` to keep it inlined into
+// `entry_event_create` like single-caller syscalls (avoiding an extra call and handle spill).
 #[syscall]
+#[inline]
 pub fn sys_event_create(options: u32, out: &mut HandleValue) -> Result<(), Status> {
     ltracef!("options {:#x}\n", options);
 

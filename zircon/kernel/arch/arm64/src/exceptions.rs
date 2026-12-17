@@ -41,7 +41,8 @@ use super::thread::{
 use super::uarch::arm64_uarch_do_spectre_v2_mitigation;
 use super::vm::{detag_ptr, is_user_accessible};
 use super::{
-    GeneralRegsSource, Iframe, KERNEL_ASPACE_BASE, KERNEL_ASPACE_SIZE, arch_copy_from_user,
+    GeneralRegsSource, Iframe, KERNEL_ASPACE_BASE, KERNEL_ASPACE_SIZE, SyscallRegs,
+    arch_copy_from_user,
 };
 use crate::arch_rs::ops::num_spinlocks_held;
 use crate::arch_rs::{disable_ints, enable_ints};
@@ -1098,6 +1099,41 @@ pub unsafe extern "C" fn arm64_unrestricted_arm32_exception(
     platform_halt(PlatformHaltAction::Halt, ZirconCrashReason::Panic);
 }
 
+/// How [`process_pending_signals`] interprets an arm64 [`SyscallRegs`] frame.
+pub const SYSCALL_REGS_SOURCE: GeneralRegsSource = GeneralRegsSource::Iframe;
+
+// LINT.IfChange(arm64_syscall_abi)
+/// Syscall number register (`x16` / IP0) in [`SyscallRegs::r`].
+const SYSCALL_NUM_REG: usize = 16;
+
+/// Returns raw syscall argument register `INDEX` (`x0..x7`, per AAPCS64) from `frame`.
+#[inline(always)]
+pub fn syscall_arg<const INDEX: usize>(frame: &SyscallRegs) -> u64 {
+    const { assert!(INDEX < 8) };
+    frame.r[INDEX]
+}
+
+/// Returns the syscall number (`x16`) and the user return PC (`ELR_EL1`) from `frame`.
+#[inline(always)]
+pub fn syscall_num_and_pc(frame: &SyscallRegs) -> (u64, u64) {
+    (frame.r[SYSCALL_NUM_REG], frame.elr)
+}
+
+/// Stores the syscall's raw return value (`x0`) into `frame` and advances `ELR_EL1` past the
+/// vDSO's post-`svc` speculation barrier.
+#[inline(always)]
+pub fn set_syscall_return(frame: &mut SyscallRegs, status: u64) {
+    frame.r[0] = status;
+    // Skip the vDSO's post-`svc` speculation barrier, which has already done its job.
+    // The ELR is reloaded since it may have been changed while the thread was suspended
+    // inside the syscall.
+    frame.elr = frame.elr.wrapping_add(crate::userabi::ARM64_SYSCALL_SPECULATION_BARRIER_SIZE);
+}
+// LINT.ThenChange(
+//   //zircon/kernel/lib/userabi/vdso/zircon-syscall-arm64.S:arm64_syscall_abi,
+//   //zircon/system/utest/core/bad-syscall/syscall.S:arm64_syscall_abi,
+// )
+
 /// Processes the current thread's pending signals on its way back to user mode.
 ///
 /// # Safety
@@ -1113,7 +1149,7 @@ unsafe fn iframe_process_pending_signals(iframe: *mut Iframe) {
 
 /// Processes the current thread's pending signals on its way back to user mode.
 ///
-/// Called from assembly.
+/// Called from C++ (`ThreadDispatcher::StartRoutine`).
 ///
 /// # Safety
 ///

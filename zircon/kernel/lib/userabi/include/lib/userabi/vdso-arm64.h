@@ -7,6 +7,8 @@
 #ifndef ZIRCON_KERNEL_LIB_USERABI_INCLUDE_LIB_USERABI_VDSO_ARM64_H_
 #define ZIRCON_KERNEL_LIB_USERABI_INCLUDE_LIB_USERABI_VDSO_ARM64_H_
 
+// LINT.IfChange
 #define ARM64_SYSCALL_SPECULATION_BARRIER_SIZE (12)
+// LINT.ThenChange(//zircon/kernel/lib/userabi/vdso.rs, //zircon/kernel/lib/userabi/userabi_ffi.cc)
 
 #endif  // ZIRCON_KERNEL_LIB_USERABI_INCLUDE_LIB_USERABI_VDSO_ARM64_H_

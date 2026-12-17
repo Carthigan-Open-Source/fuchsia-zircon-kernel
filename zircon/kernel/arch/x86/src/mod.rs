@@ -77,6 +77,7 @@ pub use debugger::{
     get_instruction_pointer as arch_get_instruction_pointer,
     set_return_instruction_pointer as arch_set_return_instruction_pointer,
 };
+pub use exceptions::{SYSCALL_REGS_SOURCE, set_syscall_return, syscall_arg, syscall_num_and_pc};
 pub use ioport::IoBitmap;
 pub use mmu::handoff_page_tables_from_physboot;
 pub use mp::{

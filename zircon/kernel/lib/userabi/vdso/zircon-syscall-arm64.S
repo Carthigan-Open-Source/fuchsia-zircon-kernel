@@ -5,9 +5,11 @@
 #include <lib/arch/asm.h>
 #include <lib/userabi/vdso-arm64.h>
 
+// LINT.IfChange(arm64_syscall_abi)
 .macro zircon_syscall num, name, caller
   mov x16, #\num
   svc #0x0
+// LINT.ThenChange(//zircon/kernel/arch/arm64/src/exceptions.rs:arm64_syscall_abi)
 
   // This symbol at the return address identifies this as an approved call
   // site.

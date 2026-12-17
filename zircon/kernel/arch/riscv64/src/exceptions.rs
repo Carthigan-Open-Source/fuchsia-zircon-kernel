@@ -10,13 +10,12 @@ use super::arch::{
     RISCV64_CSR_SSTATUS_SPIE, RISCV64_CSR_SSTATUS_SPP, RISCV64_CSR_STVAL, riscv64_csr_read,
 };
 use super::crashlog::CrashlogRegs;
-use super::restricted::Iframe;
+use super::restricted::{Iframe, SyscallRegs};
 use super::thread::GeneralRegsSource;
 use super::user_copy::{RISCV_CAPTURE_USER_COPY_FAULTS_BIT, arch_copy_from_user};
 use super::vm::is_user_accessible;
 use crate::counters;
 use crate::kernel::interrupt::{IntHandlerSavedState, int_handler_finish, int_handler_start};
-use crate::syscalls_rs::SyscallResult;
 use core::fmt::Write;
 use debug::ltrace::KernelConsoleWriter;
 use debug::{dprintf, ltracef};
@@ -171,12 +170,6 @@ counters::define_kcounter!(EXCEPTIONS_USER, "exceptions.user", Sum);
 fn print_frame(frame: &Iframe) {
     let mut w = KernelConsoleWriter;
     let _ = format_iframe(&mut w, frame);
-}
-
-// C++ kernel runtime hooks called from Rust exception handlers.
-unsafe extern "C" {
-    // Defined in exceptions.S and already `extern "C"`; no shim needed.
-    fn riscv64_syscall_dispatcher(frame: *mut Iframe) -> SyscallResult;
 }
 
 /// Records the faulting register state for the crashlog.
@@ -586,38 +579,80 @@ unsafe fn riscv64_breakpoint_handler(cause: i64, tval: u64, frame: *mut Iframe, 
     let _ = unsafe { try_dispatch_user_exception(ZX_EXCP_SW_BREAKPOINT, cause, tval, frame, 0) };
 }
 
+/// How [`crate::kernel::thread::process_pending_signals`] interprets a riscv64 [`SyscallRegs`]
+/// frame.
+pub const SYSCALL_REGS_SOURCE: GeneralRegsSource = GeneralRegsSource::Iframe;
+
+// LINT.IfChange(riscv64_syscall_abi)
+/// Returns raw syscall argument register `INDEX` (`a0..a7`, per RISC-V psABI) from `frame`.
+#[inline(always)]
+pub fn syscall_arg<const INDEX: usize>(frame: &SyscallRegs) -> u64 {
+    const { assert!(INDEX < 8) };
+    match INDEX {
+        0 => frame.regs.a0,
+        1 => frame.regs.a1,
+        2 => frame.regs.a2,
+        3 => frame.regs.a3,
+        4 => frame.regs.a4,
+        5 => frame.regs.a5,
+        6 => frame.regs.a6,
+        _ => frame.regs.a7,
+    }
+}
+
+/// Returns the syscall number (`t0`) and the user return PC (`sepc`, already stepped past
+/// `ecall` by `riscv64_syscall_handler`) from `frame`.
+#[inline(always)]
+pub fn syscall_num_and_pc(frame: &SyscallRegs) -> (u64, u64) {
+    (frame.regs.t0, frame.regs.pc)
+}
+
+/// Stores the syscall's raw return value (`a0`) into `frame`.
+#[inline(always)]
+pub fn set_syscall_return(frame: &mut SyscallRegs, status: u64) {
+    // The trap handler already stepped the PC past the `ecall`.
+    frame.regs.a0 = status;
+}
+// LINT.ThenChange(
+//   //zircon/kernel/lib/userabi/vdso/zircon-syscall-riscv64.S:riscv64_syscall_abi,
+//   //zircon/system/utest/core/bad-syscall/syscall.S:riscv64_syscall_abi,
+// )
+
 /// System call trap handler.
 ///
 /// # Safety
 ///
-/// The caller must ensure that the calling CPU is in S-mode with interrupts disabled and
-/// `ConstructFirstThread` completed (`THREAD_RUNNING` user thread), `frame` points to a valid,
-/// aligned, writable, unaliased user [`Iframe`] on the current stack, blocking is permitted, and no
-/// spinlocks, thread/dispatcher/lockdep-tracked locks, or active `ChainLockTransaction` are held.
+/// The caller must ensure that:
+/// - The calling CPU is in S-mode with interrupts disabled, per-CPU state initialized (`s11`
+///   pointing to this hart's `riscv64_percpu`), and `ConstructFirstThread` completed
+///   (`THREAD_RUNNING` user thread).
+/// - `frame` is non-null, aligned, initialized, valid for reads and writes, and points to an
+///   unaliased user [`Iframe`] on the current kernel stack.
+/// - Blocking is permitted, no spinlocks, thread/dispatcher/lockdep-tracked locks, or active
+///   `ChainLockTransaction` are held, and no `DeferredDeleteScope` is active.
+/// - When `arch_get_restricted_flag()` is true, the current thread has exclusive access to its
+///   bound `RestrictedState`.
 unsafe fn riscv64_syscall_handler(frame: *mut Iframe) {
     // Advance PC over the ECALL instruction (32-bit).
-    // SAFETY: the syscall path is only entered from the trap stub, which passes a
-    // non-null frame. Stepping pc past the `ecall` is what makes the syscall return
-    // to the instruction after it.
+    // SAFETY: Discharged by this function's `# Safety` contract: `frame` is non-null, aligned,
+    // initialized, valid for reads and writes, and unaliased. Stepping `pc` past the `ecall`
+    // makes the syscall return to the instruction after it.
     unsafe {
         (*frame).regs.pc += 4;
     }
-    // SAFETY: `riscv64_syscall_dispatcher` is the assembly entry in exceptions.S; it
-    // reads the argument registers out of the frame and does not retain the pointer.
-    let ret = unsafe { riscv64_syscall_dispatcher(frame) };
-    // SAFETY: same frame as above; a0 carries the syscall result back to userspace.
-    unsafe {
-        (*frame).regs.a0 = ret.status;
+    // SAFETY: Discharged by this function's `# Safety` contract: `s11` holds this hart's
+    // initialized per-CPU pointer.
+    if unsafe { super::mp::arch_get_restricted_flag() } {
+        // SAFETY: Discharged by this function's `# Safety` contract: the current thread is in
+        // restricted mode with exclusive access to its bound `RestrictedState`, interrupts are
+        // disabled, no `DeferredDeleteScope` is active, and `frame` is its saved syscall frame.
+        unsafe { crate::kernel::restricted::syscall_from_restricted(frame) };
     }
-    if ret.is_signaled != 0 {
-        core::hint::cold_path();
-        // SAFETY: Discharged by this function's `# Safety` contract. No `DeferredDeleteScope` is
-        // active: the trap came from user mode, which is only entered with no scope installed,
-        // and the syscall dispatcher above has left the syscall root scope it installed.
-        unsafe {
-            crate::kernel::thread::process_pending_signals(GeneralRegsSource::Iframe, frame.cast());
-        }
-    }
+    // SAFETY: Discharged by this function's `# Safety` contract and the `!restricted` check above:
+    // this is the syscall path of the current, non-restricted-mode user thread, interrupts are
+    // disabled, blocking is permitted, no locks, `ChainLockTransaction`, or `DeferredDeleteScope`
+    // are active, and `frame` is its live, initialized, unaliased syscall register frame.
+    unsafe { crate::syscalls_rs::syscall_dispatch(frame) };
 }
 
 /// Main trap and exception dispatcher for RISC-V 64.
