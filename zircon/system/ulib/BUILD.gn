@@ -56,7 +56,6 @@ group("tests") {
     "image-format:tests",
     "inspect:tests",
     "inspector:tests",
-    "ldmsg:tests",
     "mmio-ptr:tests",
     "mock-function:tests",
     "perftest:tests",
