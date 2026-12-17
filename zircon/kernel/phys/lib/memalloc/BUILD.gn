@@ -114,6 +114,7 @@ rustc_library("memalloc-rs") {
   edition = "2024"
 
   sources = [
+    "src/algorithm.rs",
     "src/lib.rs",
     "src/pool.rs",
     "src/range.rs",
@@ -128,7 +129,10 @@ rustc_library("memalloc-rs") {
     "//third_party/rust_crates:pin-init",
     "//zircon/system/ulib/pretty/rust:pretty",
   ]
-  test_deps = [ ":pool-test-ffi" ]
+  test_deps = [
+    ":pool-test-ffi",
+    "//third_party/rust_crates:rand",
+  ]
 
   with_unit_tests = "host"
 }
