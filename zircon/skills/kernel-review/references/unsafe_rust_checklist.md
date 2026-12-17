@@ -195,6 +195,13 @@ per-CPU `UnsafeCell` state that an interrupt handler could re-entrantly access
     to alignment and exclusivity). "Valid for writes" alone describes an
     out-pointer; for those, keep `*mut T` or `&mut MaybeUninit<T>` and write
     through it instead of forming `&mut T`.
+*   **`kalloc::Box` is assumed non-aliasing**: For `T: Unpin`, moving or passing
+    a `Box<T>` asserts unique access to its contents (`T: !Unpin` suppresses
+    unique retags on move for pinned self-referential types), so `# Safety` and
+    `// SAFETY:` comments must not rely on another pointer or reference to an
+    `Unpin` pointee staying valid across it. For the `Box::as_ptr` and
+    `Box::as_mut_ptr` rules, see
+    [Provenance review](concurrency_and_provenance.md#provenance-review).
 *   **FFI callback trait execution context and non-aliasing**: When a safe Rust
     trait is invoked from C++ with interrupts disabled or locks/transactions
     held, require `# Execution Context / Panics` docs on the trait and a caller

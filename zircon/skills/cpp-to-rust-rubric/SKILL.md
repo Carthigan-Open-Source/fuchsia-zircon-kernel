@@ -162,6 +162,8 @@ zr::static_assert!(core::mem::align_of::<PortedStruct>() == 8);
 - Use `try_grow(&mut slice, new_len)` and `unsafe { try_shrink(&mut slice,
   new_len) }` for resizing slices.
 - Allocation fails with `kalloc::AllocError`; map it to `Status::NO_MEMORY`.
+- Assume `kalloc::Box` is non-aliasing and write through `Box::as_mut_ptr`; see
+  `zircon/skills/kernel-review/references/concurrency_and_provenance.md`.
 
 ```rust
 let my_box = kalloc::Box::try_new(42u32).map_err(|_| Status::NO_MEMORY)?;
@@ -293,13 +295,12 @@ let fields = guard.as_mut().fields_mut();
   on C++ side that invokes `Recyclable::recycle_ffi`.
 - Unported C++ `fbl::RefCounted` Types (`Opaque<bindings::T>` vs
   `fbl::impl_opaque_ref_counted_facade!`):
-  - **Bindgen-Backed Types** (e.g., `VmObject`, `PageSource`):
-    When `bindgen` generates a struct (`bindings::T`) for a C++
-    `fbl::RefCounted` type, **do NOT use
-    `fbl::impl_opaque_ref_counted_facade!`**. That macro replaces the struct
-    body with a zero-sized `OpaqueRefCountedFacade<T>`, losing the true C++
-    size/alignment (`size_of::<T>() == 0`) and creating a pointer-type mismatch
-    between `*mut Self` and `*mut bindings::T`. Instead, keep `raw:
+  - **Bindgen-Backed Types** (e.g., `VmObject`, `PageSource`): When `bindgen`
+    generates a struct (`bindings::T`) for a C++ `fbl::RefCounted` type, **do
+    NOT use `fbl::impl_opaque_ref_counted_facade!`**. That macro replaces the
+    struct body with a zero-sized `OpaqueRefCountedFacade<T>`, losing the true
+    C++ size/alignment (`size_of::<T>() == 0`) and creating a pointer-type
+    mismatch between `*mut Self` and `*mut bindings::T`. Instead, keep `raw:
     Opaque<bindings::T>` (with `phantom: PhantomData<PhantomPinned>`), define
     `as_raw(&self) -> *mut bindings::T { self.raw.get() }`, and manually
     implement `fbl::HasRefCount` and `fbl::Recyclable` delegating to
@@ -847,7 +848,9 @@ Reviewers and Coders must audit code against this checklist:
 52.  [ ] **Read-Only Provenance on Mutable Raw Pointers**: Mutable raw pointers
      (`*mut T`) are derived from `&mut T`, `UnsafeCell::get()`, `addr_of_mut!`,
      or existing `*mut T` pointers rather than cast from shared references (`&T
-     as *const T as *mut T`).
+     as *const T as *mut T`), and nothing is written through a `kalloc::Box`'s
+     `Box::as_ptr` pointer outside an `UnsafeCell` (writers use
+     `Box::as_mut_ptr`).
 53.  [ ] **Plain `//` Comments Above Item Declarations**: Declaration comments
      above functions, types, fields, and constants (including `pub(crate)` and
      private items not covered by `missing_docs`) use `///` doc comments rather

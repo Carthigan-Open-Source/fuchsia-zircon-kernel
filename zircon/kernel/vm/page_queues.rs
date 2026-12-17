@@ -3108,23 +3108,9 @@ impl PageQueues {
         unreachable!("The debug compressor should not be enabled without debug asserts");
         #[cfg(debug_assertions)]
         {
-            let mut uninit_box =
-                kalloc::Box::<super::debug_compressor::DebugCompressor>::try_new_uninit()
+            let compressor =
+                kalloc::Box::try_pin_init(super::debug_compressor::DebugCompressor::init())
                     .expect("Failed to allocate VmDebugCompressor");
-            let slot = uninit_box.as_mut_ptr();
-            // SAFETY: `slot` is a valid, aligned pointer to uninitialized heap storage inside
-            // `uninit_box`. Once wrapped in `Pin<Box<DebugCompressor>>` below and stored in
-            // `self.debug_compressor`, the allocation remains pinned for the lifetime of
-            // `DebugCompressor`.
-            let _ = unsafe {
-                pin_init::PinInit::__pinned_init(
-                    super::debug_compressor::DebugCompressor::init(),
-                    slot,
-                )
-            };
-            // SAFETY: `DebugCompressor::init()` infallibly initialized `slot` in place, and the
-            // box is never moved out of.
-            let compressor = unsafe { Pin::new_unchecked(uninit_box.assume_init()) };
             compressor.init_thread().expect("Failed to initialize debug compressor thread");
             ksync::lock!(let _guard = self.lock_list_lock());
             // SAFETY: `list_lock` is held, providing exclusive access to `self.debug_compressor`,

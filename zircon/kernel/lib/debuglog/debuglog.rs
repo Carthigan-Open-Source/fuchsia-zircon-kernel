@@ -1849,11 +1849,7 @@ mod tests {
             }))
             .map_err(|_| Status::NO_MEMORY)?;
 
-            // SAFETY: We do not move out of `instance`; we only extract the raw pointer from
-            // `kalloc::Box` and immediately re-pin `instance`.
-            let instance = unsafe { Pin::into_inner_unchecked(instance) };
-            let self_ptr = kalloc::Box::as_ptr(&instance).cast_const().cast::<()>();
-            let instance = unsafe { Pin::new_unchecked(instance) };
+            let self_ptr = core::ptr::from_ref(instance.as_ref().get_ref()).cast::<()>();
             // SAFETY: We only set `output_hook` before starting threads, and `instance` is pinned
             // on the heap and outlives `log`'s threads.
             unsafe {

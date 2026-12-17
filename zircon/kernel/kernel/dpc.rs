@@ -648,7 +648,7 @@ mod dpc_tests {
     use crate::kernel::deadline::Deadline;
     use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
     use pin_init::stack_pin_init;
-    use unittest::{assert_eq, assert_err, assert_true};
+    use unittest::{assert_eq, assert_err, unwrap_ok};
 
     /// basic test of Dpc::Queue
     #[test]
@@ -693,16 +693,8 @@ mod dpc_tests {
 
         const NUM_DPCS: usize = 72;
 
-        let uninit_context = kalloc::Box::<[Context]>::try_new_uninit_slice(NUM_DPCS);
-        assert_true!(uninit_context.is_ok());
-        let mut uninit_context = uninit_context.unwrap();
-        for slot in uninit_context.iter_mut() {
-            // SAFETY: `slot.as_mut_ptr()` points to valid uninitialized `Context` storage in the
-            // heap allocation that will not be moved before `context` is dropped.
-            let _ = unsafe { PinInit::__pinned_init(Context::init(), slot.as_mut_ptr()) };
-        }
-        // SAFETY: Every element in `uninit_context` was initialized above via `Context::init()`.
-        let context = unsafe { uninit_context.assume_init() };
+        let context =
+            unwrap_ok!(kalloc::Box::<[Context]>::try_pin_init_slice(NUM_DPCS, Context::init));
 
         // Init all the DPCs and supporting context.
         for item in context.iter() {

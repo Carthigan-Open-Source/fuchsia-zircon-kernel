@@ -980,12 +980,13 @@ mod tests {
     use crate::kernel::thread::{DEFAULT_PRIORITY, create_with_priority};
     use crate::platform_rs::timer::InstantMono;
     use core::ffi::c_void;
+    use core::pin::Pin;
     use core::ptr::NonNull;
     use core::sync::atomic::{AtomicBool, Ordering};
     use unittest::{assert_eq, assert_false, assert_ge, assert_true, unwrap_some};
 
     struct Buffer {
-        storage: kalloc::Box<[u8]>,
+        storage: NonNull<[u8]>,
         capacity: u32,
     }
 
@@ -995,12 +996,24 @@ mod tests {
                 return None;
             }
             let storage = kalloc::Box::<[u8]>::try_new_zeroed_slice(new_capacity as usize).ok()?;
-            Some(Self { storage, capacity: new_capacity })
+            Some(Self { storage: kalloc::Box::into_non_null(storage), capacity: new_capacity })
+        }
+
+        fn as_mut_ptr(&mut self) -> *mut u8 {
+            self.storage.as_ptr().cast::<u8>()
+        }
+    }
+
+    impl Drop for Buffer {
+        fn drop(&mut self) {
+            // SAFETY: `self.storage` came from `kalloc::Box::into_non_null` in `Buffer::setup`
+            // and is freed exactly once here.
+            drop(unsafe { kalloc::Box::from_non_null(self.storage) });
         }
     }
 
     struct TestEnvironment {
-        log: kalloc::Box<PersistentDebugLog>,
+        log: Pin<kalloc::Box<PersistentDebugLog>>,
         log_buffer: Buffer,
         _recovered_log_buffer: Buffer,
         hdr: NonNull<LogHeader>,
@@ -1010,17 +1023,10 @@ mod tests {
         fn setup(log_size: u32, recovered_size: u32) -> Option<Self> {
             let mut log_buffer = Buffer::setup(log_size)?;
             let mut recovered_log_buffer = Buffer::setup(recovered_size)?;
-            let mut uninit_log = kalloc::Box::<PersistentDebugLog>::try_new_uninit().ok()?;
-            let recovered_ptr = NonNull::new(recovered_log_buffer.storage.as_mut_ptr());
+            let recovered_ptr = NonNull::new(recovered_log_buffer.as_mut_ptr());
             let init = PersistentDebugLog::init(recovered_ptr, recovered_log_buffer.capacity);
-            // SAFETY: `uninit_log.as_mut_ptr()` points to a valid, writable heap allocation for
-            // `PersistentDebugLog` that remains pinned inside `kalloc::Box`.
-            unsafe {
-                let _ = pin_init::PinInit::__pinned_init(init, uninit_log.as_mut_ptr());
-            }
-            // SAFETY: `uninit_log` was initialized in-place by `__pinned_init` above.
-            let log = unsafe { uninit_log.assume_init() };
-            let hdr = NonNull::new(log_buffer.storage.as_mut_ptr().cast::<LogHeader>())?;
+            let log = kalloc::Box::try_pin_init(init).ok()?;
+            let hdr = NonNull::new(log_buffer.as_mut_ptr().cast::<LogHeader>())?;
             Some(Self { log, log_buffer, _recovered_log_buffer: recovered_log_buffer, hdr })
         }
 
@@ -1028,10 +1034,8 @@ mod tests {
             // SAFETY: `self.log_buffer.storage` is a valid heap buffer of
             // `self.log_buffer.capacity` bytes that outlives `self.log`.
             unsafe {
-                self.log.set_location(
-                    self.log_buffer.storage.as_mut_ptr(),
-                    self.log_buffer.capacity as usize,
-                );
+                self.log
+                    .set_location(self.log_buffer.as_mut_ptr(), self.log_buffer.capacity as usize);
             }
         }
 
@@ -1258,7 +1262,7 @@ mod tests {
     #[test]
     fn pdlog_deferred_heap_recovery_test() {
         let mut log_buffer = unwrap_some!(Buffer::setup(128));
-        let log_ptr = log_buffer.storage.as_mut_ptr();
+        let log_ptr = log_buffer.as_mut_ptr();
         let log_len = log_buffer.capacity as usize;
         let hdr = log_ptr.cast::<LogHeader>();
         // SAFETY: `hdr` points to the start of `log_buffer`, which outlives all uses below, and
@@ -1322,7 +1326,7 @@ mod tests {
     #[test]
     fn pdlog_oversized_runtime_log_deferred_test() {
         let mut log_buffer = unwrap_some!(Buffer::setup(128));
-        let log_ptr = log_buffer.storage.as_mut_ptr();
+        let log_ptr = log_buffer.as_mut_ptr();
         let log_len = log_buffer.capacity as usize;
         let hdr = log_ptr.cast::<LogHeader>();
         // SAFETY: `hdr` points to the start of `log_buffer`, which outlives all uses below, and
@@ -1355,7 +1359,7 @@ mod tests {
     #[test]
     fn pdlog_clamped_heap_recovery_window_test() {
         let mut log_buffer = unwrap_some!(Buffer::setup(64));
-        let log_ptr = log_buffer.storage.as_mut_ptr();
+        let log_ptr = log_buffer.as_mut_ptr();
         let log_len = log_buffer.capacity as usize;
 
         // First boot: write a message with embedded nulls and wrap across the 56-byte payload.
@@ -1420,7 +1424,7 @@ mod tests {
 
         // `PersistentDebuglogGlobals::write_vectored` respects the deferred-activation gate.
         let mut log_buffer = unwrap_some!(Buffer::setup(64));
-        let log_ptr = log_buffer.storage.as_mut_ptr();
+        let log_ptr = log_buffer.as_mut_ptr();
         let log_len = log_buffer.capacity as usize;
         {
             let runtime = unwrap_some!(RuntimeGlobals::<0>::setup());

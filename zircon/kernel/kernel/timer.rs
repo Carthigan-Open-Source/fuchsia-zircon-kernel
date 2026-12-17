@@ -1831,10 +1831,9 @@ mod tests {
         current_mono_and_boot_time, current_mono_time, timer_current_boot_ticks,
         timer_current_mono_and_boot_ticks, timer_current_mono_ticks, zx_hour, zx_msec, zx_usec,
     };
-    use core::mem::MaybeUninit;
     use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
     use kprint::kprintln;
-    use pin_init::{InPlaceWrite, stack_pin_init};
+    use pin_init::stack_pin_init;
     use unittest::{
         assert_eq, assert_false, assert_ge, assert_le, assert_lt, assert_true, expect_eq,
         expect_false, expect_true, subtest, unwrap_some,
@@ -2037,18 +2036,11 @@ mod tests {
         // Allocate a bunch of timers and a small buffer.  Set the timers then see that
         // `TimerQueue::print_timer_queues` doesn't overflow the buffer.
         const NUM_TIMERS: usize = 1000;
-        let timers = kalloc::Box::<[Timer]>::try_new_uninit_slice(NUM_TIMERS);
+        let timers = kalloc::Box::<[Timer]>::try_pin_init_slice(NUM_TIMERS, || {
+            Timer::init(ZX_CLOCK_MONOTONIC)
+        });
         assert_true!(timers.is_ok());
-        let Ok(mut timers) = timers else { return false };
-        for slot in timers.iter_mut() {
-            // SAFETY: `slot` is valid, uninitialized storage for a `Timer`. The `Timer` is never
-            // moved out of this heap allocation, and it is dropped before the allocation is
-            // freed, so it stays pinned for as long as it lives.
-            let slot: &'static mut MaybeUninit<Timer> = unsafe { &mut *ptr::from_mut(slot) };
-            let _ = slot.write_pin_init(Timer::init(ZX_CLOCK_MONOTONIC));
-        }
-        // SAFETY: Every element was initialized above.
-        let timers = unsafe { timers.assume_init() };
+        let Ok(timers) = timers else { return false };
         const BUFFER_SIZE: usize = 4096;
         let buffer = kalloc::Box::<[u8]>::try_new_zeroed_slice(BUFFER_SIZE);
         assert_true!(buffer.is_ok());

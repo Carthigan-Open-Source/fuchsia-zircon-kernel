@@ -119,6 +119,13 @@ Evaluate changed and interacting code against Rust provenance rules:
     hardware/VMCS register from which the CPU or assembly later restores a
     register and accesses memory directly, use `.expose_provenance() as u64`
     rather than `.addr() as u64`.
+*   **`kalloc::Box` is assumed non-aliasing**: Treat every `Box<T>` as unique:
+    for `T: Unpin`, moving or passing it asserts unique access to the pointee
+    (`T: !Unpin` suppresses unique retags on move for pinned self-referential
+    types), and nothing may write through the pointer from `Box::as_ptr`
+    (`*const T`) except inside an `UnsafeCell`. Flag writers that use `as_ptr`
+    or `cast_mut()` rather than `Box::as_mut_ptr`, and raw pointers to `Unpin`
+    pointees kept alive across a move of the `Box`.
 *   **Pointer cast hygiene**: Prefer `core::ptr::from_ref(x)` /
     `core::ptr::from_mut(x)` with `.cast::<T>()`, `.cast_const()`,
     `.cast_mut()`, `NonNull::from(&mut slot).cast()` (over

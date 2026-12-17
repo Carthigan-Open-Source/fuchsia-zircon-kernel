@@ -1513,11 +1513,14 @@ impl Thread {
 
     /// Allocates and constructs a `Thread` in place on the kernel heap using fallible allocation.
     fn try_alloc_with(name: &[u8], init_lock_state: bool) -> Option<NonNull<Self>> {
-        let mut storage = kalloc::Box::<Self>::try_new_uninit().ok()?;
+        let storage = kalloc::Box::<Self>::try_new_uninit().ok()?;
+        // Take the pointer out of the `Box` before initializing, so initializing never goes
+        // through a `Box` that is still live.
+        let storage = kalloc::Box::into_non_null(storage).cast::<Self>();
         // SAFETY: `storage` is freshly heap-allocated, aligned, exclusively owned, uninitialized,
         // and stays pinned at its heap address until destroyed in place and freed.
-        unsafe { Self::init_raw(storage.as_mut_ptr(), name, init_lock_state) };
-        Some(kalloc::Box::into_non_null(storage).cast::<Self>())
+        unsafe { Self::init_raw(storage.as_ptr(), name, init_lock_state) };
+        Some(storage)
     }
 
     /// Allocates and constructs a named `Thread` in place on the kernel heap using fallible

@@ -388,8 +388,10 @@ impl VmCompression {
         // SAFETY: The storage is not moved out of its heap allocation, which is pinned again
         // below.
         let boxed_storage = unsafe { Pin::into_inner_unchecked(storage) };
-        let raw_storage: *mut dyn VmCompressedStorage = Box::<S>::into_raw(boxed_storage);
-        // SAFETY: `raw_storage` was just produced by `Box::<S>::into_raw` from a `kalloc::Box`.
+        let raw_storage: *mut dyn VmCompressedStorage =
+            Box::<S>::into_raw_with_allocator(boxed_storage).0;
+        // SAFETY: `raw_storage` was just produced by `Box::<S>::into_raw_with_allocator` from a
+        // `kalloc::Box`.
         let storage: Box<dyn VmCompressedStorage> = unsafe { Box::from_raw(raw_storage) };
         // SAFETY: The contents of `storage` were pinned when passed in and have not been moved.
         let storage = unsafe { Pin::new_unchecked(storage) };
@@ -397,8 +399,10 @@ impl VmCompression {
         // SAFETY: The strategy is not moved out of its heap allocation, which is pinned again
         // below.
         let boxed_strategy = unsafe { Pin::into_inner_unchecked(strategy) };
-        let raw_strategy: *mut dyn VmCompressionStrategy = Box::<C>::into_raw(boxed_strategy);
-        // SAFETY: `raw_strategy` was just produced by `Box::<C>::into_raw` from a `kalloc::Box`.
+        let raw_strategy: *mut dyn VmCompressionStrategy =
+            Box::<C>::into_raw_with_allocator(boxed_strategy).0;
+        // SAFETY: `raw_strategy` was just produced by `Box::<C>::into_raw_with_allocator` from a
+        // `kalloc::Box`.
         let strategy: Box<dyn VmCompressionStrategy> = unsafe { Box::from_raw(raw_strategy) };
         // SAFETY: The contents of `strategy` were pinned when passed in and have not been moved.
         let strategy = unsafe { Pin::new_unchecked(strategy) };

@@ -397,7 +397,7 @@ impl FutexState {
 
     fn try_new() -> Result<UniquePtr<Self>, Status> {
         let uninit = kalloc::Box::<Self>::try_new_uninit().map_err(|_| Status::NO_MEMORY)?;
-        let raw_uninit = kalloc::Box::into_raw(uninit);
+        let raw_uninit = kalloc::Box::into_raw_with_allocator(uninit).0;
         // SAFETY: `raw_uninit` is a valid, uniquely owned pointer to uninitialized heap memory
         // for `FutexState`, and `Self::init()` is infallible.
         unsafe {

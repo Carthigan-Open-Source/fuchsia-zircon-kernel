@@ -891,7 +891,9 @@ impl Vcpu {
         // SAFETY: Only the pointer to the VCPU moves, not the VCPU, and the `UniquePtr` is pinned
         // again below. `Recyclable for Vcpu` frees the VCPU as a `kalloc::Box`.
         let vcpu = unsafe {
-            UniquePtr::from_raw(kalloc::Box::into_raw(Pin::into_inner_unchecked(vcpu_box)))
+            UniquePtr::from_raw(
+                kalloc::Box::into_raw_with_allocator(Pin::into_inner_unchecked(vcpu_box)).0,
+            )
         };
         let vcpu_cb_ptr = VcpuCallbackPtr(UniquePtr::as_ptr(&vcpu));
         // SAFETY: `UniquePtr` never moves its pointee, and the VCPU was pinned above. Wrapping it
