@@ -14,7 +14,8 @@ use core::ffi::c_void;
 use core::pin::Pin;
 use core::ptr::NonNull;
 use debug::ltracef;
-use entropy_pool::{EntropyPool, mandatory_memset};
+use entropy_pool::EntropyPool;
+use explicit_memory::ZeroOnDrop;
 use kprint::kprintln;
 use lazy_init::LazyInit;
 use phys_handoff::{Handoff, Optional, crypto_EntropyPool};
@@ -55,7 +56,7 @@ pub fn add_entropy(buffer: &[u8]) {
 
 // Returns true on success, false on failure.
 fn seed_from(collector: &dyn Collector) -> bool {
-    let mut buf = [0u8; Prng::MIN_ENTROPY];
+    let mut buf = ZeroOnDrop::new([0u8; Prng::MIN_ENTROPY]);
     let mut remaining = collector.bytes_needed(8 * Prng::MIN_ENTROPY);
     if LOCAL_TRACE != 0 {
         let mut name = [0u8; ZX_MAX_NAME_LEN];
@@ -78,7 +79,6 @@ fn seed_from(collector: &dyn Collector) -> bool {
         }
 
         PRNG_INSTANCE.add_entropy(&buf[..result]);
-        mandatory_memset(&mut buf, 0);
         remaining -= result;
     }
     ltracef!("Successfully collected entropy.\n");

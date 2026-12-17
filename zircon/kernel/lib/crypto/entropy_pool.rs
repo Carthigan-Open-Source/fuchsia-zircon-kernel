@@ -12,6 +12,7 @@ use boringssl::{SHA256_DIGEST_LENGTH, Sha256Ctx, sha256};
 use core::convert::Infallible;
 use core::marker::{PhantomData, PhantomPinned};
 use core::pin::Pin;
+use explicit_memory::mandatory_memset;
 use object_constants_rs as object_constants;
 use pin_init::{PinInit, pin_data, pin_init_from_closure, pinned_drop};
 
@@ -21,15 +22,6 @@ pub const MIN_ENTROPY_BYTES: u64 = 32;
 
 /// Maximum allowed size for any collected entropy to be added into the pool.
 pub const MAX_ENTROPY_SIZE: u64 = 1 << 30;
-
-/// Overwrites `dst` with `value` in a way that the compiler is not allowed to optimize away,
-/// even if `dst` is never read again. This is suitable for scrubbing buffers containing sensitive
-/// data.
-pub fn mandatory_memset(dst: &mut [u8], value: u8) {
-    let len = dst.len();
-    // SAFETY: `dst` is an exclusively borrowed, initialized slice of `len` bytes.
-    unsafe { explicit_memory::mandatory_memset(dst.as_mut_ptr(), value.into(), len) };
-}
 
 /// Represents a collection of entropy from multiple sources.
 ///

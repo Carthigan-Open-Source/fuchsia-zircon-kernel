@@ -19,6 +19,8 @@
 
 #![no_std]
 
+use core::mem::MaybeUninit;
+use explicit_memory::ZeroOnDrop;
 use object_constants_rs as object_constants;
 
 /// The length of a SHA-256 digest, in bytes (`SHA256_DIGEST_LENGTH`).
@@ -56,12 +58,12 @@ unsafe extern "C" {
 /// Storage for an opaque C `SHA256_CTX`, driven through `SHA256_Init` / `SHA256_Update` /
 /// `SHA256_Final`.
 ///
-/// Dropping `Sha256Ctx` scrubs the entire context in place via
-/// [`explicit_memory::mandatory_memset`], because `SHA256_Final` (`crypto_md32_final`) leaves the
-/// intermediate digest state (`ctx->h`) intact. Once initialized with [`Sha256Ctx::init`], a
-/// `Sha256Ctx` must remain in place until it goes out of scope so no unwiped stack copy is made.
+/// Dropping `Sha256Ctx` scrubs the entire context in place via [`ZeroOnDrop`], because
+/// `SHA256_Final` (`crypto_md32_final`) leaves the intermediate digest state (`ctx->h`) intact.
+/// Once initialized with [`Sha256Ctx::init`], a `Sha256Ctx` must remain in place until it goes
+/// out of scope so no unwiped stack copy is made.
 #[repr(C, align(4))]
-pub struct Sha256Ctx(zr::OpaqueBytes<{ object_constants::kSha256CtxSize }>);
+pub struct Sha256Ctx(ZeroOnDrop<[MaybeUninit<u8>; object_constants::kSha256CtxSize]>);
 
 zr::static_assert_size_and_align!(
     Sha256Ctx,
@@ -73,7 +75,7 @@ impl Sha256Ctx {
     /// Creates uninitialized context storage; it must be passed to [`Sha256Ctx::init`] before
     /// any other use.
     pub const fn uninit() -> Self {
-        Self(zr::OpaqueBytes::uninit())
+        Self(ZeroOnDrop::new([MaybeUninit::uninit(); object_constants::kSha256CtxSize]))
     }
 
     /// Initializes the context.
@@ -108,22 +110,11 @@ impl Sha256Ctx {
     }
 }
 
-impl Drop for Sha256Ctx {
-    fn drop(&mut self) {
-        // SAFETY: `self.0` owns `size_of::<Self>()` bytes of exclusively borrowed `MaybeUninit`
-        // storage (`Opaque<[u8; kSha256CtxSize]>`), which is valid for writes whether or not
-        // `init` was called.
-        unsafe {
-            explicit_memory::mandatory_memset(self.0.get().cast::<u8>(), 0, size_of::<Self>());
-        }
-    }
-}
-
 /// Writes the SHA-256 digest of `data` to `out`.
 pub fn sha256(data: &[u8], out: &mut [u8; SHA256_DIGEST_LENGTH]) {
     let mut ctx = Sha256Ctx::uninit();
     // SAFETY: `ctx` is valid storage for a `SHA256_CTX`; `init`, `update`, and `finish` are
-    // called in order, and `Sha256Ctx::drop` scrubs `ctx` in place before returning.
+    // called in order, and dropping `ctx` scrubs it in place before returning.
     unsafe {
         Sha256Ctx::init(&mut ctx);
         Sha256Ctx::update(&mut ctx, data);

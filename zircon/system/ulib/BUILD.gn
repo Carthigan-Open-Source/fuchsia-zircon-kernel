@@ -48,6 +48,7 @@ group("tests") {
     "bitmap:tests",
     "concurrent:tests",
     "debugdata:tests",
+    "explicit-memory:tests",
     "fbl:tests",
     "ffl:tests",
     "fzl:tests",

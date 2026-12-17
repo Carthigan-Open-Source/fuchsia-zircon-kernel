@@ -92,11 +92,7 @@ unsafe fn get_entropy(mmio_base: usize, buf: &mut [u8]) -> usize {
         if !status_register.data_ready() {
             if retries == MAX_RETRIES {
                 // We failed to generate enough random data, scrub everything and bail out.
-                let len = buf.len();
-                // SAFETY: `buf` is a valid mutable slice of `len` bytes.
-                unsafe {
-                    mandatory_memset(buf.as_mut_ptr(), 0, len);
-                }
+                mandatory_memset(buf, 0);
                 return 0;
             }
             retries += 1;

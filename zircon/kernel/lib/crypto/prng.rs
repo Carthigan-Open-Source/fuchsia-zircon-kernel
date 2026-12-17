@@ -14,7 +14,7 @@ use entropy_pool::EntropyPool;
 use explicit_memory::ZeroOnDrop;
 use ksync::{KCell, KMutex};
 use object_constants_rs as object_constants;
-use pin_init::{PinInit, pin_data, pin_init, pinned_drop, stack_pin_init};
+use pin_init::{PinInit, pin_data, pin_init, stack_pin_init};
 
 // The first 12 bytes of the in-memory nonce are handed to ChaCha20 directly, which only yields
 // the low 96 bits of the counter on little-endian targets.
@@ -25,7 +25,7 @@ zr::static_assert!(size_of::<EntropyPool>() == CHACHA20_KEY_LENGTH);
 /// This PRNG must be seeded with at least 256 bits of "real" entropy before
 /// being used for cryptographic applications.
 #[ksync::guarded]
-#[pin_data(PinnedDrop)]
+#[pin_data]
 #[repr(C)]
 pub struct Prng {
     // ChaCha20 key (`pool`) and nonce as described in RFC 7539.
@@ -33,7 +33,7 @@ pub struct Prng {
     #[guarded_by(pool_lock)]
     pool: EntropyPool,
     #[guarded_by(pool_lock)]
-    nonce: u128,
+    nonce: ZeroOnDrop<u128>,
 
     // Synchronizes calls to `add_entropy`.
     #[mutex]
@@ -82,7 +82,7 @@ impl Prng {
         let accumulated = pool.contents().len();
         pin_init!(Self {
             pool <- KCell::pin_init(EntropyPool::init_move_from(pool)),
-            nonce: KCell::new(0),
+            nonce: KCell::new(ZeroOnDrop::new(0)),
             add_entropy_lock <- KMutex::init(),
             pool_lock <- KMutex::init(),
             ready <- Event::init(accumulated >= Self::MIN_ENTROPY),
@@ -108,7 +108,7 @@ impl Prng {
     pub(super) fn init_with(data: &[u8], thread_safe: bool) -> impl PinInit<Self, Infallible> + '_ {
         pin_init!(Self {
             pool <- KCell::pin_init(EntropyPool::init()),
-            nonce: KCell::new(0),
+            nonce: KCell::new(ZeroOnDrop::new(0)),
             add_entropy_lock <- KMutex::init(),
             pool_lock <- KMutex::init(),
             ready <- Event::init_unsignaled(),
@@ -174,8 +174,8 @@ impl Prng {
         {
             ksync::lock!(let mut pool_guard = self.lock_pool_lock());
             let fields = pool_guard.as_mut().fields_mut();
-            *fields.nonce += 1;
-            *nonce = *fields.nonce;
+            **fields.nonce += 1;
+            *nonce = **fields.nonce;
             pool.as_mut().clone_from(&fields.pool);
         }
         assert!(*nonce < Self::NONCE_OVERFLOW);
@@ -243,18 +243,6 @@ impl Prng {
     pub fn is_thread_safe(&self) -> bool {
         // Safe to read `is_thread_safe`; it is read-only in a threaded context.
         self.is_thread_safe.load(Ordering::SeqCst)
-    }
-}
-
-#[pinned_drop]
-impl PinnedDrop for Prng {
-    fn drop(self: Pin<&mut Self>) {
-        // `self` is exclusively owned here, so `nonce` is scrubbed without taking `pool_lock`.
-        let this = self.project();
-        let nonce_ptr = core::ptr::from_mut(this.nonce.get_inner_mut()).cast::<u8>();
-        // SAFETY: `nonce_ptr` points to `size_of::<u128>()` exclusively borrowed, initialized
-        // bytes, and all-zeroes is a valid `u128`.
-        unsafe { explicit_memory::mandatory_memset(nonce_ptr, 0, size_of::<u128>()) };
     }
 }
 
