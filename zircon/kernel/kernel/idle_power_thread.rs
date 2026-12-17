@@ -3379,8 +3379,9 @@ mod tests {
     };
     use core::ffi::CStr;
     use core::sync::atomic::AtomicU32;
-    use phys_handoff::{Handoff, Optional};
+    use phys_handoff::Handoff;
     use pin_init::stack_pin_init;
+    use stdbind::Optional;
     #[cfg(target_arch = "aarch64")]
     use unittest::expect_ne;
     use unittest::{

@@ -21,7 +21,7 @@ use debug::dprintf::{INFO, dprintf_enabled};
 use kprint::kprint;
 use ksync::KMutex;
 use lazy_init::{LazyInit, NoCheck};
-use phys_handoff::uart_all_Driver;
+use phys_handoff::UartDriver;
 use pin_init::{PinInit, pin_data, pin_init};
 use zbi::KernelDriverIrqFlags;
 use zx_status::Status;
@@ -82,7 +82,7 @@ zr::static_assert_size_and_align!(UartDriverInfo, 32, 8);
 
 unsafe extern "C" {
     fn cpp_uart_enabled() -> bool;
-    fn cpp_uart_set_driver(serial: *const uart_all_Driver);
+    fn cpp_uart_set_driver(serial: *const UartDriver);
     fn cpp_uart_unparse(buf: *mut c_char, len: usize) -> usize;
     fn cpp_uart_get_driver_info(out: *mut UartDriverInfo);
     fn cpp_uart_init_interrupt(uart_irq: u32);
@@ -910,7 +910,7 @@ pub fn platform_serial_suspended_at() -> InstantBoot {
 /// The caller must ensure this is called once during single-threaded early boot on the boot CPU
 /// with interrupts disabled, before secondary CPUs start and serialized against any concurrent
 /// accesses to the UART statics initialized here.
-pub unsafe fn uart_driver_handoff_early(serial: &uart_all_Driver) {
+pub unsafe fn uart_driver_handoff_early(serial: &UartDriver) {
     // SAFETY: Per the caller contract, this runs once during single-threaded early boot with
     // interrupts disabled, serialized against any concurrent access to these statics and `gUart`.
     // `G_UART_GATE` must be initialized before `cpp_uart_set_driver(serial)` because
@@ -938,7 +938,7 @@ pub unsafe fn uart_driver_handoff_early(serial: &uart_all_Driver) {
 }
 
 /// Post-VM handoff for the UART driver.
-pub fn uart_driver_handoff_post_vm(_serial: &uart_all_Driver) {}
+pub fn uart_driver_handoff_post_vm(_serial: &UartDriver) {}
 
 /// Returns the IRQ vector to register for `irq_num`, or `None` if no IRQ is wired to `irq_num`.
 fn platform_uart_get_irq_number(irq_num: u32) -> Option<u32> {
@@ -959,7 +959,7 @@ fn platform_uart_get_irq_number(irq_num: u32) -> Option<u32> {
 /// Must be called once, after `uart_driver_handoff_early` and after the heap is initialized, and
 /// before anything reads `G_UART_IRQ`, the poll timer, or `RX_QUEUE`. The IRQ handler or poll
 /// timer this function starts is the first such reader.
-pub unsafe fn uart_driver_handoff_late(_serial: &uart_all_Driver) {
+pub unsafe fn uart_driver_handoff_late(_serial: &UartDriver) {
     // This buffer is needed even when serial is disabled, to prevent uninitialized
     // access to it.
     let layout = core::alloc::Layout::from_size_align(RX_QUEUE_SIZE, 1).unwrap();

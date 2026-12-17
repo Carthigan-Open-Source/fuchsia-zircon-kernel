@@ -48,7 +48,8 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use debug::{dprintf, tracef};
 use kprint::kprint;
 use lazy_init::{LazyInit, NoCheck};
-use phys_handoff::{Handoff, Optional};
+use phys_handoff::Handoff;
+use stdbind::Optional;
 #[cfg(ktest)]
 use unittest as _;
 use zx_status::Status;

@@ -6,23 +6,9 @@
 
 //! Dispatch of the physboot driver handoff to the platform's drivers.
 
-use crate::arch_rs::riscv64::timer::{DcfgRiscvGenericTimerDriver, riscv_generic_timer_init_early};
-use crate::plic::{DcfgRiscvPlicDriver, plic_init_early, plic_init_late, plic_init_post_vm};
-use phys_handoff::{
-    ArchHandoff, zbi_dcfg_riscv_generic_timer_driver_t, zbi_dcfg_riscv_plic_driver_t,
-};
-
-fn to_plic_config(cfg: zbi_dcfg_riscv_plic_driver_t) -> DcfgRiscvPlicDriver {
-    DcfgRiscvPlicDriver {
-        mmio_phys: cfg.mmio_phys,
-        size_bytes: cfg.size_bytes,
-        num_irqs: cfg.num_irqs,
-    }
-}
-
-fn to_timer_config(cfg: zbi_dcfg_riscv_generic_timer_driver_t) -> DcfgRiscvGenericTimerDriver {
-    DcfgRiscvGenericTimerDriver { freq_hz: cfg.freq_hz, reserved: cfg.reserved }
-}
+use crate::arch_rs::riscv64::timer::riscv_generic_timer_init_early;
+use crate::plic::{plic_init_early, plic_init_late, plic_init_post_vm};
+use phys_handoff::ArchHandoff;
 
 /// Early driver initialization from the handoff: the PLIC and the generic timer, each only if
 /// physboot handed off a driver configuration for it.
@@ -32,10 +18,10 @@ fn to_timer_config(cfg: zbi_dcfg_riscv_generic_timer_driver_t) -> DcfgRiscvGener
 /// Must be called once, on the boot CPU with interrupts disabled, before secondary CPUs are
 /// started, with the valid physboot `arch_handoff`.
 pub unsafe fn platform_driver_handoff_early(arch_handoff: &ArchHandoff) {
-    if let Some(plic) = Option::from(arch_handoff.plic_driver).map(to_plic_config) {
+    if let Some(plic) = Option::from(arch_handoff.plic_driver) {
         plic_init_early(&plic);
     }
-    if let Some(timer) = Option::from(arch_handoff.generic_timer_driver).map(to_timer_config) {
+    if let Some(timer) = Option::from(arch_handoff.generic_timer_driver) {
         // SAFETY: The caller upholds the one-time, boot-CPU contract above.
         unsafe { riscv_generic_timer_init_early(&timer) };
     }
@@ -48,7 +34,7 @@ pub unsafe fn platform_driver_handoff_early(arch_handoff: &ArchHandoff) {
 /// Must be called once during post-VM boot, on the boot CPU before secondary CPUs are started,
 /// with the valid physboot `arch_handoff`.
 pub unsafe fn platform_driver_handoff_post_vm(arch_handoff: &ArchHandoff) {
-    if let Some(plic) = Option::from(arch_handoff.plic_driver).map(to_plic_config) {
+    if let Some(plic) = Option::from(arch_handoff.plic_driver) {
         plic_init_post_vm(&plic);
     }
 }
@@ -60,7 +46,7 @@ pub unsafe fn platform_driver_handoff_post_vm(arch_handoff: &ArchHandoff) {
 /// Must be called once during late boot, after post-VM handoff and resource-filter
 /// initialization, with the valid physboot `arch_handoff`.
 pub unsafe fn platform_driver_handoff_late(arch_handoff: &ArchHandoff) {
-    if let Some(plic) = Option::from(arch_handoff.plic_driver).map(to_plic_config) {
+    if let Some(plic) = Option::from(arch_handoff.plic_driver) {
         plic_init_late(&plic);
     }
 }
