@@ -39,10 +39,12 @@ zx_status_t StreamDispatcher::Create(
 StreamDispatcher::StreamDispatcher(uint32_t options, VmObjectPaged* vmo,
                                    fbl::RefPtr<StreamSizeManager> stream_size_manager,
                                    zx_off_t seek)
-    : Dispatcher(DispatcherKind::kStream, options) {
+    : dispatcher_storage_(DispatcherKind::kStream, options) {
   DISPATCHER_VERIFY_OFFSET(StreamDispatcher, kStreamDispatcherStateOffset);
   rust_stream_dispatcher_state_init(&opaque_storage_, options, seek, vmo,
                                     fbl::ExportToRawPtr(&stream_size_manager));
 }
 
 IMPLEMENT_DISPATCHER_RUST_STATE(StreamDispatcher, rust_stream_dispatcher_state_destroy)
+
+IMPLEMENT_DISPATCHER_DELETE(StreamDispatcher, cpp_stream_dispatcher_delete)

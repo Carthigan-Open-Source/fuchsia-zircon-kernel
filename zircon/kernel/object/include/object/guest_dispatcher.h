@@ -19,6 +19,7 @@ class Guest;
 class GuestDispatcher;
 
 extern "C" {
+void cpp_guest_dispatcher_delete(Dispatcher* disp);
 zx_status_t cpp_guest_dispatcher_create(
     Guest* guest_raw, ffi::Uninitialized<KernelHandle<GuestDispatcher>>* guest_handle_out);
 
@@ -26,14 +27,13 @@ void rust_guest_dispatcher_state_init(void* state, void* disp, Guest* guest);
 void rust_guest_dispatcher_state_destroy(void* state);
 }
 
-class GuestDispatcher final : public Dispatcher, public fbl::Recyclable<GuestDispatcher> {
+class GuestDispatcher final : private fbl::Recyclable<GuestDispatcher> {
+  DECLARE_DISPATCHER(GuestDispatcher)
+
  public:
-  ~GuestDispatcher() final;
+  ~GuestDispatcher();
 
  private:
-  friend class fbl::Recyclable<GuestDispatcher>;
-  void fbl_recycle() { Dispatcher::fbl_recycle(); }
-
   friend zx_status_t cpp_guest_dispatcher_create(
       Guest* guest_raw, ffi::Uninitialized<KernelHandle<GuestDispatcher>>* guest_handle_out);
   // Passes ownership of `guest` to the Rust `GuestDispatcherState`.

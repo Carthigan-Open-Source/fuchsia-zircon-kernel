@@ -29,6 +29,7 @@ class ProcessDispatcher;
 // cpp_process_dispatcher_alloc, and a friend declaration requires the declaration it names to
 // already be visible.
 extern "C" {
+void cpp_process_dispatcher_delete(Dispatcher* disp);
 // Allocates and constructs a ProcessDispatcher. The Rust ProcessDispatcher::create() calls this
 // and then initializes the address spaces and registers the process with its job.
 zx_status_t cpp_process_dispatcher_alloc(
@@ -51,9 +52,11 @@ void rust_process_dispatcher_on_process_start_for_job_debugger(
 // C++ shell of the process dispatcher. The process state and the methods operating on it live in
 // the Rust ProcessDispatcher (object/process_dispatcher.rs); the methods below forward to it for
 // the C++ callers that remain.
-class ProcessDispatcher final : public Dispatcher, public fbl::Recyclable<ProcessDispatcher> {
+class ProcessDispatcher final : private fbl::Recyclable<ProcessDispatcher> {
+  DECLARE_DISPATCHER(ProcessDispatcher)
+
  public:
-  ~ProcessDispatcher() final;
+  ~ProcessDispatcher();
 
   // Accessors.
   HandleTable& handle_table() { return shareable_state()->handle_table(); }
@@ -64,9 +67,6 @@ class ProcessDispatcher final : public Dispatcher, public fbl::Recyclable<Proces
   Exceptionate* debug_exceptionate() { return rust_process_dispatcher_debug_exceptionate(this); }
 
  private:
-  friend class fbl::Recyclable<ProcessDispatcher>;
-  void fbl_recycle() { Dispatcher::fbl_recycle(); }
-
   // The constructor stays private. It is only reachable through this shim, and friendship does
   // not follow the caller across the FFI boundary, so the shim itself is the friend rather than
   // the Rust code that calls it.

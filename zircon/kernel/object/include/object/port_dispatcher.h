@@ -47,6 +47,7 @@ struct PortPacket final : public fbl::DoublyLinkedListable<PortPacket*> {
 };
 
 extern "C" {
+void cpp_port_dispatcher_delete(Dispatcher* disp);
 
 void rust_port_dispatcher_state_init(void* state, const void* disp, uint32_t options);
 void rust_port_dispatcher_state_destroy(void* state);
@@ -66,9 +67,11 @@ zx_status_t cpp_port_dispatcher_create(
 //  3- Interrupt change notification: zx_interrupt_bind()
 //
 // The state and queue logic live in Rust (port_dispatcher.rs).
-class PortDispatcher final : public Dispatcher, public fbl::Recyclable<PortDispatcher> {
+class PortDispatcher final : private fbl::Recyclable<PortDispatcher> {
+  DECLARE_DISPATCHER(PortDispatcher)
+
  public:
-  ~PortDispatcher() final;
+  ~PortDispatcher();
 
   zx_status_t Queue(PortPacket* port_packet) const {
     return rust_port_dispatcher_queue(this, port_packet);
@@ -78,9 +81,6 @@ class PortDispatcher final : public Dispatcher, public fbl::Recyclable<PortDispa
   }
 
  private:
-  friend class fbl::Recyclable<PortDispatcher>;
-  void fbl_recycle() { Dispatcher::fbl_recycle(); }
-
   friend zx_status_t cpp_port_dispatcher_create(
       uint32_t options, ffi::Uninitialized<KernelHandle<PortDispatcher>>* handle_out);
   explicit PortDispatcher(uint32_t options);

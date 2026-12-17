@@ -19,6 +19,7 @@ class VmObjectPaged;
 class StreamSizeManager;
 
 extern "C" {
+void cpp_stream_dispatcher_delete(Dispatcher* disp);
 zx_status_t cpp_stream_dispatcher_create(
     uint32_t options, VmObjectPaged* raw_vmo, StreamSizeManager* raw_ssm, zx_off_t seek,
     ffi::Uninitialized<KernelHandle<StreamDispatcher>>* handle_out);
@@ -28,7 +29,9 @@ void rust_stream_dispatcher_state_init(void* state, uint32_t options, zx_off_t s
 void rust_stream_dispatcher_state_destroy(void* state);
 }
 
-class StreamDispatcher final : public Dispatcher, public fbl::Recyclable<StreamDispatcher> {
+class StreamDispatcher final : private fbl::Recyclable<StreamDispatcher> {
+  DECLARE_DISPATCHER(StreamDispatcher)
+
  public:
   // Ownership of the caller's reference to `vmo` transfers to the dispatcher only on success. If
   // the allocation fails, the caller still owns it and releases it. The size manager's reference
@@ -37,12 +40,9 @@ class StreamDispatcher final : public Dispatcher, public fbl::Recyclable<StreamD
                             fbl::RefPtr<StreamSizeManager> stream_size_manager, zx_off_t seek,
                             ffi::Uninitialized<KernelHandle<StreamDispatcher>>* handle_out);
 
-  ~StreamDispatcher() final;
+  ~StreamDispatcher();
 
  private:
-  friend class fbl::Recyclable<StreamDispatcher>;
-  void fbl_recycle() { Dispatcher::fbl_recycle(); }
-
   explicit StreamDispatcher(uint32_t options, VmObjectPaged* vmo,
                             fbl::RefPtr<StreamSizeManager> stream_size_manager, zx_off_t seek);
 

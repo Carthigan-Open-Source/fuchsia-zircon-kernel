@@ -38,6 +38,7 @@ class ThreadDispatcher;
 // cpp_thread_dispatcher_alloc, and a friend declaration requires the declaration it names to
 // already be visible.
 extern "C" {
+void cpp_thread_dispatcher_delete(Dispatcher* disp);
 void* rust_thread_dispatcher_get_core_thread_lock(const ThreadDispatcher* thread);
 
 // Allocates and constructs a ThreadDispatcher. The Rust ThreadDispatcher::create() calls this
@@ -64,7 +65,9 @@ bool rust_thread_dispatcher_handle_single_shot_exception(
 void cpp_thread_dispatcher_reset_core_thread(ThreadDispatcher* thread);
 }
 
-class ThreadDispatcher final : public Dispatcher, public fbl::Recyclable<ThreadDispatcher> {
+class ThreadDispatcher final : private fbl::Recyclable<ThreadDispatcher> {
+  DECLARE_DISPATCHER(ThreadDispatcher)
+
  public:
   using EntryState = UserEntryState;
 
@@ -253,9 +256,6 @@ class ThreadDispatcher final : public Dispatcher, public fbl::Recyclable<ThreadD
   // thread list node, and state lock; the remaining fields above migrate into it as the methods
   // that use them move to Rust.
   OpaqueStorage<kThreadDispatcherStateSize, kThreadDispatcherStateAlign> opaque_storage_;
-
-  friend class fbl::Recyclable<ThreadDispatcher>;
-  void fbl_recycle() { Dispatcher::fbl_recycle(); }
 };
 
 extern "C" {

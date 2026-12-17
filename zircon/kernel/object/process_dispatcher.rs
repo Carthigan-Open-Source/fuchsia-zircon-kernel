@@ -109,8 +109,8 @@ const POLICY_ID_TO_POLICY_EXCEPTION: [u32; ZX_POL_MAX as usize] = [
 define_kcounter!(DISPATCHER_PROCESS_CREATE_COUNT, "dispatcher.process.create", Sum);
 define_kcounter!(DISPATCHER_PROCESS_DESTROY_COUNT, "dispatcher.process.destroy", Sum);
 
-// `ProcessDispatcher` reference counts live in the C++ `Dispatcher` base, which derives from
-// `fbl::RefCountedUpgradeable`, so raw child pointers can be upgraded under the parent job's lock.
+// `ProcessDispatcher` reference counts live in the offset-0 Rust `Dispatcher`, which implements
+// `HasRefCountUpgradeable`, so raw child pointers can be upgraded under the parent job's lock.
 impl HasRefCountUpgradeable for ProcessDispatcher {}
 
 impl ProcessDispatcher {

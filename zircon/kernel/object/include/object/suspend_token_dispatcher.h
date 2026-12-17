@@ -16,21 +16,20 @@
 
 class SuspendTokenDispatcher;
 extern "C" {
+void cpp_suspend_token_dispatcher_delete(Dispatcher* disp);
 zx_status_t cpp_suspend_token_dispatcher_create(
     ffi::Uninitialized<KernelHandle<SuspendTokenDispatcher>>* handle_out);
 void rust_suspend_token_dispatcher_state_init(void* state, void* disp);
 void rust_suspend_token_dispatcher_state_destroy(void* state);
 }
 
-class SuspendTokenDispatcher final : public Dispatcher,
-                                     public fbl::Recyclable<SuspendTokenDispatcher> {
+class SuspendTokenDispatcher final : private fbl::Recyclable<SuspendTokenDispatcher> {
+  DECLARE_DISPATCHER(SuspendTokenDispatcher)
+
  public:
-  ~SuspendTokenDispatcher() final;
+  ~SuspendTokenDispatcher();
 
  private:
-  friend class fbl::Recyclable<SuspendTokenDispatcher>;
-  void fbl_recycle() { Dispatcher::fbl_recycle(); }
-
   friend zx_status_t cpp_suspend_token_dispatcher_create(
       ffi::Uninitialized<KernelHandle<SuspendTokenDispatcher>>*);
   SuspendTokenDispatcher();

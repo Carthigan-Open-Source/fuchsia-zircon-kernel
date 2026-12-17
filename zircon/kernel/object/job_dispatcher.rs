@@ -460,8 +460,8 @@ crate::object::dispatcher::impl_dispatcher_facade_with_state!(
     object_constants::kJobDispatcherStateOffset
 );
 
-// `JobDispatcher` reference counts live in the C++ `Dispatcher` base, which derives from
-// `fbl::RefCountedUpgradeable`, so raw child pointers can be upgraded under the parent's lock.
+// `JobDispatcher` reference counts live in the offset-0 Rust `Dispatcher`, which implements
+// `HasRefCountUpgradeable`, so raw child pointers can be upgraded under the parent's lock.
 impl HasRefCountUpgradeable for JobDispatcher {}
 
 impl DoublyLinkedListContainable<JobDispatcher, JobDispatcherRawListTag> for JobDispatcher {

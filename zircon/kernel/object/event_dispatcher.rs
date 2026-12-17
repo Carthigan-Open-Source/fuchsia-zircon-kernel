@@ -160,9 +160,9 @@ impl EventDispatcher {
     /// `MemoryStallEventDispatcherState` at `kMemoryStallEventDispatcherStateOffset` is
     /// initialized.
     unsafe fn memory_stall_state(&self) -> NonNull<MemoryStallEventDispatcherState> {
-        // `self` only grants provenance over the 48-byte `Dispatcher` base; recover provenance
+        // `self` only grants provenance over the 40-byte `Dispatcher` base; recover provenance
         // over the enclosing C++ `MemoryStallEventDispatcher` allocation exposed in
-        // `Dispatcher::Dispatcher()`.
+        // `rust_dispatcher_init`.
         let ptr = core::ptr::with_exposed_provenance_mut::<MemoryStallEventDispatcherState>(
             core::ptr::from_ref(self)
                 .addr()
@@ -170,7 +170,7 @@ impl EventDispatcher {
         );
         // SAFETY: By caller precondition, `self` points to the base of a live
         // `MemoryStallEventDispatcher` allocation whose provenance was exposed by
-        // `rust_dispatcher_expose_provenance`. The C++ constructor statically asserts via
+        // `rust_dispatcher_init`. The C++ constructor statically asserts via
         // `DISPATCHER_VERIFY_OFFSET` that `opaque_storage_` lies at
         // `kMemoryStallEventDispatcherStateOffset` within that allocation, and `OpaqueStorage`
         // guarantees non-null alignment matching `kMemoryStallEventDispatcherStateAlign`.
@@ -258,7 +258,7 @@ impl MemoryStallEventDispatcherState {
         self.canary.assert();
         // `self` only grants provenance over `MemoryStallEventDispatcherState`; recover provenance
         // over the enclosing C++ `MemoryStallEventDispatcher` allocation exposed in
-        // `Dispatcher::Dispatcher()`.
+        // `rust_dispatcher_init`.
         let ptr = core::ptr::with_exposed_provenance::<EventDispatcher>(
             core::ptr::from_ref(self)
                 .addr()
@@ -267,8 +267,7 @@ impl MemoryStallEventDispatcherState {
         // SAFETY: By the type invariant established in `MemoryStallEventDispatcherState::init`,
         // `self` only ever exists at byte offset `kMemoryStallEventDispatcherStateOffset` inside a
         // live `MemoryStallEventDispatcher` allocation whose provenance was exposed by
-        // `rust_dispatcher_expose_provenance` and whose base `EventDispatcher` at offset 0
-        // outlives `self`.
+        // `rust_dispatcher_init` and whose base `EventDispatcher` at offset 0 outlives `self`.
         unsafe { &*ptr }
     }
 }

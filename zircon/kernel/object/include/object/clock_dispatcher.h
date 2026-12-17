@@ -18,6 +18,7 @@ class ClockDispatcher;
 class VmObjectPaged;
 
 extern "C" {
+void cpp_clock_dispatcher_delete(Dispatcher* disp);
 zx_status_t cpp_clock_dispatcher_create(
     uint64_t options, zx_time_t backstop_time, VmObjectPaged* vmo,
     ffi::Uninitialized<KernelHandle<ClockDispatcher>>* handle_out);
@@ -27,19 +28,18 @@ void rust_clock_dispatcher_state_init(void* state, const ClockDispatcher& disp, 
 void rust_clock_dispatcher_state_destroy(void* state);
 }  // extern "C"
 
-class ClockDispatcher final : public Dispatcher, public fbl::Recyclable<ClockDispatcher> {
+class ClockDispatcher final : private fbl::Recyclable<ClockDispatcher> {
+  DECLARE_DISPATCHER(ClockDispatcher)
+
  public:
   // Ownership of the caller's reference to `vmo` transfers to the dispatcher only on success. If
   // the allocation fails, the caller still owns it and releases it.
   static zx_status_t Create(uint64_t options, zx_time_t backstop_time, VmObjectPaged* vmo,
                             ffi::Uninitialized<KernelHandle<ClockDispatcher>>* handle_out);
 
-  ~ClockDispatcher() final;
+  ~ClockDispatcher();
 
  private:
-  friend class fbl::Recyclable<ClockDispatcher>;
-  void fbl_recycle() { Dispatcher::fbl_recycle(); }
-
   ClockDispatcher(uint64_t options, zx_time_t backstop_time, VmObjectPaged* vmo);
 
   OpaqueStorage<kClockDispatcherStateSize, kClockDispatcherStateAlign> opaque_storage_;

@@ -9,10 +9,12 @@
 #include <lib/object-constants.h>
 
 PinnedMemoryTokenDispatcher::PinnedMemoryTokenDispatcher(const void* bti)
-    : Dispatcher(DispatcherKind::kPinnedMemoryToken, 0u) {
+    : dispatcher_storage_(DispatcherKind::kPinnedMemoryToken, 0u) {
   DISPATCHER_VERIFY_OFFSET(PinnedMemoryTokenDispatcher, kPinnedMemoryTokenDispatcherStateOffset);
   rust_pinned_memory_token_dispatcher_state_init(&opaque_storage_, this, bti);
 }
 
 IMPLEMENT_DISPATCHER_RUST_STATE(PinnedMemoryTokenDispatcher,
                                 rust_pinned_memory_token_dispatcher_state_destroy)
+
+IMPLEMENT_DISPATCHER_DELETE(PinnedMemoryTokenDispatcher, cpp_pinned_memory_token_dispatcher_delete)

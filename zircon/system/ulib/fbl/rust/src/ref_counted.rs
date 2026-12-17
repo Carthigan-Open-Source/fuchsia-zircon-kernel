@@ -62,10 +62,35 @@ impl RefCounted {
         assert!(rc >= 1, "AddRef on un-adopted or destroyed object");
     }
 
-    /// Decrement the reference count. Returns true if the object should be destroyed.
+    /// Decrements the reference count through a raw pointer. Returns `true` if the count reached
+    /// zero and the caller now has unique ownership to recycle or destroy the object.
+    ///
+    /// Takes a raw pointer rather than `&self` so no `&RefCounted` function-entry protector
+    /// survives past the atomic decrement if another thread concurrently drops the final reference
+    /// and frees the enclosing object before this function returns.
+    ///
+    /// # Safety
+    ///
+    /// - `this` must be non-null, properly aligned, and point to a live, initialized
+    ///   [`RefCounted`] whose backing allocation remains live until the atomic decrement completes.
+    /// - The caller must own one logical reference to the enclosing object (transferring that
+    ///   reference into this call) and must not access the object through that reference
+    ///   afterwards. If this call returns `true`, the caller now has unique ownership and is
+    ///   responsible for recycling or destroying the object.
     #[must_use = "Release must be checked to determine if the object should be deleted"]
-    pub(crate) fn release(&self) -> bool {
-        let rc = self.ref_count.fetch_sub(1, Ordering::Release);
+    #[inline]
+    pub unsafe fn release_raw(this: *const Self) -> bool {
+        // Form a short-lived `&AtomicI32` solely for `fetch_sub`, with no `&Self` parameter on
+        // `release_raw` itself, so no function-entry protector over `this` outlives the atomic
+        // decrement if another thread concurrently drops the final reference and frees the object.
+        // SAFETY: Caller guarantees `this` is non-null, properly aligned, and points to a live,
+        // initialized `RefCounted` until this atomic decrement completes.
+        let rc = unsafe {
+            let ref_count = &raw const (*this).ref_count;
+            // Release pairs with the Acquire fence below (on the 1 -> 0 release) so all prior
+            // accesses to the enclosing object happen-before recycling/destruction.
+            (*ref_count).fetch_sub(1, Ordering::Release)
+        };
         assert!(rc >= 1, "Release on un-adopted or destroyed object");
         if rc == 1 {
             core::sync::atomic::fence(Ordering::Acquire);
@@ -162,7 +187,13 @@ mod tests {
         let rc = RefCounted::new();
         // SAFETY: No `RefPtr` to `rc` exists.
         unsafe { rc.adopt() };
-        assert!(rc.release()); // returns true, count becomes 0
+        rc.add_ref();
+        // SAFETY: `rc` is live on this stack frame and this test owns two logical references from
+        // `adopt()` and `add_ref()`.
+        assert!(!unsafe { RefCounted::release_raw(core::ptr::from_ref(&rc)) }); // count becomes 1
+        assert_eq!(rc.ref_count_debug(), 1);
+        // SAFETY: `rc` is live on this stack frame and this test owns the remaining reference.
+        assert!(unsafe { RefCounted::release_raw(core::ptr::from_ref(&rc)) }); // count becomes 0
         assert_eq!(rc.ref_count_debug(), 0);
     }
 
@@ -172,7 +203,9 @@ mod tests {
         let rc = RefCounted::new();
         // SAFETY: No `RefPtr` to `rc` exists.
         unsafe { rc.adopt() };
-        assert!(rc.release()); // count becomes 0
+        // SAFETY: `rc` is live on this stack frame and this test owns the sole logical reference
+        // from `adopt()` above.
+        assert!(unsafe { RefCounted::release_raw(core::ptr::from_ref(&rc)) }); // count becomes 0
         rc.add_ref(); // Should panic!
     }
 
@@ -182,7 +215,11 @@ mod tests {
         let rc = RefCounted::new();
         // SAFETY: No `RefPtr` to `rc` exists.
         unsafe { rc.adopt() };
-        assert!(rc.release()); // count becomes 0
-        let _ = rc.release(); // Should panic!
+        // SAFETY: `rc` is live on this stack frame and this test owns the sole logical reference
+        // from `adopt()` above.
+        assert!(unsafe { RefCounted::release_raw(core::ptr::from_ref(&rc)) }); // count becomes 0
+        // SAFETY: Intentionally testing the double-release assertion panic on a live stack
+        // `RefCounted`.
+        let _ = unsafe { RefCounted::release_raw(core::ptr::from_ref(&rc)) }; // Should panic!
     }
 }

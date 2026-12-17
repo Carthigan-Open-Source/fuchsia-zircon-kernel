@@ -210,7 +210,7 @@ impl ThreadDispatcherState {
 impl PinnedDrop for ThreadDispatcherState {
     fn drop(self: core::pin::Pin<&mut Self>) {
         // `self` only grants provenance over `ThreadDispatcherState`; recover provenance over the
-        // enclosing C++ `ThreadDispatcher` allocation exposed in `Dispatcher::Dispatcher()`.
+        // enclosing C++ `ThreadDispatcher` allocation exposed in `rust_dispatcher_init`.
         let disp_ptr = core::ptr::with_exposed_provenance::<ThreadDispatcher>(
             core::ptr::from_ref(self.as_ref().get_ref())
                 .addr()
@@ -243,7 +243,7 @@ impl PinnedDrop for ThreadDispatcherState {
         // If make_runnable hasn't been called, then our core_thread has never run and we need to
         // be the ones to remove it.
         // SAFETY: `disp_ptr` points to the enclosing `ThreadDispatcher` with provenance recovered
-        // over the full C++ allocation exposed in `Dispatcher::Dispatcher()`, and destruction has
+        // over the full C++ allocation exposed in `rust_dispatcher_init`, and destruction has
         // exclusive access because the last reference is gone.
         if !has_started
             && let Some(core_thread) =
@@ -268,10 +268,10 @@ impl ThreadDispatcher {
         (zx_types::ZX_DEFAULT_THREAD_RIGHTS & zx_types::ZX_RIGHT_WAIT) != 0;
 
     /// Returns a raw pointer to the enclosing C++ `ThreadDispatcher` with provenance recovered
-    /// over the full C++ subclass allocation exposed in `Dispatcher::Dispatcher()`.
+    /// over the full C++ subclass allocation exposed in `rust_dispatcher_init`.
     ///
-    /// `&self` only grants provenance over the 48-byte `Dispatcher` base subobject (`[0..48)`), so
-    /// FFI calls into `thread_dispatcher_ffi.cc` that access C++ subclass fields past offset 48
+    /// `&self` only grants provenance over the 40-byte `Dispatcher` base subobject (`[0..40)`), so
+    /// FFI calls into `thread_dispatcher_ffi.cc` that access C++ subclass fields past offset 40
     /// must pass `self.as_cpp_ptr()` instead of deriving a raw pointer directly from `&self`.
     #[inline]
     pub(super) fn as_cpp_ptr(&self) -> *mut Self {
@@ -655,7 +655,7 @@ impl ThreadDispatcher {
         _token: &ksync::LockToken<'_, ThreadDispatcherStateLockClass>,
     ) -> Option<ThreadPtr> {
         // SAFETY: `self.as_cpp_ptr()` recovers provenance over the full C++ `ThreadDispatcher`
-        // allocation exposed in `Dispatcher::Dispatcher()`, and the caller guarantees `_token` was
+        // allocation exposed in `rust_dispatcher_init`, and the caller guarantees `_token` was
         // obtained by locking `self.state().lock`, which guards `core_thread_`.
         let core_thread = unsafe { cpp_thread_dispatcher_get_core_thread(self.as_cpp_ptr()) };
         // SAFETY: A non-null `core_thread_` names the live kernel thread created for this
@@ -756,7 +756,7 @@ impl ThreadDispatcher {
 
         // save the user space entry state and whether this is the initial thread in its process
         // SAFETY: `self.as_cpp_ptr()` recovers provenance over the full C++ `ThreadDispatcher`
-        // allocation exposed in `Dispatcher::Dispatcher()`, `self` is in `Lifecycle::Initialized`
+        // allocation exposed in `rust_dispatcher_init`, `self` is in `Lifecycle::Initialized`
         // (so its kernel thread has not started yet), `guard` holds `self`'s state lock, and
         // `entry` is a live local.
         unsafe {
@@ -1587,7 +1587,7 @@ impl ThreadDispatcher {
             // put ourselves into the dead state
             // Then obtain the core thread lock and reset our core thread pointer.
             // SAFETY: `self.as_cpp_ptr()` recovers provenance over the full C++ `ThreadDispatcher`
-            // allocation exposed in `Dispatcher::Dispatcher()`, and `guard` holds `self`'s state
+            // allocation exposed in `rust_dispatcher_init`, and `guard` holds `self`'s state
             // lock.
             unsafe {
                 self.set_state_locked(guard.as_mut().token_mut(), Lifecycle::Dead);
@@ -2016,7 +2016,7 @@ impl<'a> NullableThreadDispatcherGuard<'a> {
     pub fn new(thread: Option<&'a ThreadDispatcher>) -> Self {
         let should_clear = if let Some(t) = thread {
             // SAFETY: `t.as_cpp_ptr()` recovers provenance over the full C++ `ThreadDispatcher`
-            // allocation exposed in `Dispatcher::Dispatcher()`.
+            // allocation exposed in `rust_dispatcher_init`.
             unsafe { cpp_thread_dispatcher_lock_acquire(t.as_cpp_ptr()) }
         } else {
             false
@@ -2045,7 +2045,7 @@ impl<'a> NullableThreadDispatcherGuard<'a> {
     pub fn release(&mut self) {
         if let Some(t) = self.thread.take() {
             // SAFETY: `t.as_cpp_ptr()` recovers provenance over the full C++ `ThreadDispatcher`
-            // allocation exposed in `Dispatcher::Dispatcher()`, and `t`'s lock was acquired by
+            // allocation exposed in `rust_dispatcher_init`, and `t`'s lock was acquired by
             // `Self::new` and has not yet been released.
             unsafe {
                 cpp_thread_dispatcher_lock_release(t.as_cpp_ptr(), self.should_clear);

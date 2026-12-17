@@ -195,7 +195,7 @@ impl ThreadDispatcher {
     #[inline]
     unsafe fn blocking_futex_id(&self) -> usize {
         // SAFETY: `self.as_cpp_ptr()` recovers provenance over the full C++ `ThreadDispatcher`
-        // allocation exposed in `Dispatcher::Dispatcher()`, and access to `blocking_futex_id_` is
+        // allocation exposed in `rust_dispatcher_init`, and access to `blocking_futex_id_` is
         // synchronized per the caller contract.
         unsafe { cpp_thread_dispatcher_blocking_futex_id(self.as_cpp_ptr()) }
     }
@@ -211,7 +211,7 @@ impl ThreadDispatcher {
     #[inline]
     unsafe fn set_blocking_futex_id(&self, id: usize) {
         // SAFETY: `self.as_cpp_ptr()` recovers provenance over the full C++ `ThreadDispatcher`
-        // allocation exposed in `Dispatcher::Dispatcher()`, and access to `blocking_futex_id_` is
+        // allocation exposed in `rust_dispatcher_init`, and access to `blocking_futex_id_` is
         // synchronized per the caller contract.
         unsafe { cpp_thread_dispatcher_set_blocking_futex_id(self.as_cpp_ptr(), id) }
     }
@@ -242,7 +242,7 @@ impl ThreadDispatcher {
     ) -> CoreThreadObservation {
         let mut obs = MaybeUninit::<CoreThreadObservation>::uninit();
         // SAFETY: `self.as_cpp_ptr()` recovers provenance over the full C++ `ThreadDispatcher`
-        // allocation exposed in `Dispatcher::Dispatcher()`, `self`'s dispatcher lock is held per
+        // allocation exposed in `rust_dispatcher_init`, `self`'s dispatcher lock is held per
         // the caller contract, and `obs` points to valid uninitialized memory that
         // `cpp_thread_dispatcher_observe_core_thread` initializes.
         unsafe {

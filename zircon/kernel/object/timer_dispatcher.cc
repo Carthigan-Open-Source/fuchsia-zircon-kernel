@@ -28,9 +28,11 @@ zx_status_t cpp_timer_dispatcher_create(
 }
 
 TimerDispatcher::TimerDispatcher(uint32_t options, zx_clock_t clock_id)
-    : Dispatcher(DispatcherKind::kTimer, 0u) {
+    : dispatcher_storage_(DispatcherKind::kTimer, 0u) {
   DISPATCHER_VERIFY_OFFSET(TimerDispatcher, kTimerDispatcherStateOffset);
   rust_timer_dispatcher_state_init(&opaque_storage_, this, options, clock_id);
 }
 
 IMPLEMENT_DISPATCHER_RUST_STATE(TimerDispatcher, rust_timer_dispatcher_state_destroy)
+
+IMPLEMENT_DISPATCHER_DELETE(TimerDispatcher, cpp_timer_dispatcher_delete)

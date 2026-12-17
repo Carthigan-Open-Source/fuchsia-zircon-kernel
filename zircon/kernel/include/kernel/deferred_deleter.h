@@ -13,7 +13,6 @@
 #include <kernel/ffi.h>
 
 class DeferredDeleteNode;
-class Dispatcher;
 
 // DeferredDeleteNode and DeferredDeleteScope are implemented in Rust
 // (zircon/kernel/kernel/deferred_deleter.rs). The C++ classes below only reserve OpaqueStorage for
@@ -25,7 +24,6 @@ void rust_deferred_delete_node_init(void* storage);
 void rust_deferred_delete_node_destroy(void* storage);
 void rust_deferred_delete_scope_enter(void* storage);
 void rust_deferred_delete_scope_leave(void* storage);
-void rust_deferred_delete_enqueue_dispatcher(Dispatcher* disp, DeferredDeleteNode* node);
 
 }  // extern "C"
 
@@ -93,26 +91,5 @@ class DeferredDeleteScope {
 
 static_assert(sizeof(DeferredDeleteScope) == 2 * sizeof(uintptr_t));
 static_assert(alignof(DeferredDeleteScope) == alignof(uintptr_t));
-
-// Entry point for enqueuing reference-counted objects onto the current thread's deferred
-// destruction queue.
-//
-// Callers must run on an initialized Thread in blockable thread context
-// (!arch_blocking_disallowed()); EnqueueDispatcher panics in all build configurations otherwise,
-// because enqueuing from interrupt context would corrupt the interrupted thread's scope. If no
-// DeferredDeleteScope is active on the current thread when EnqueueDispatcher is called, interrupts
-// must be enabled (once the scheduler is active on the current CPU) and no spinlocks,
-// ChainLockTransactions, or locks conflicting with the object's destructor may be held so the
-// synchronous iterative fallback can drain immediately.
-class DeferredDeleter {
- public:
-  // |disp| must be the Dispatcher base-subobject pointer (|this| in Dispatcher::fbl_recycle()) of
-  // an object allocated with a new-expression whose reference count has reached zero, and |node|
-  // its embedded, unqueued DeferredDeleteNode. Ownership of both passes to the deferred deletion
-  // queue, which destroys the object with |delete disp| through the virtual ~Dispatcher.
-  static void EnqueueDispatcher(Dispatcher* disp, DeferredDeleteNode* node) {
-    rust_deferred_delete_enqueue_dispatcher(disp, node);
-  }
-};
 
 #endif  // ZIRCON_KERNEL_INCLUDE_KERNEL_DEFERRED_DELETER_H_

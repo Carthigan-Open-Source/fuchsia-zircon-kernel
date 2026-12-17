@@ -12,9 +12,11 @@ void rust_socket_dispatcher_state_destroy(void* state);
 }  // extern "C"
 
 SocketDispatcher::SocketDispatcher(void* holder, uint32_t flags)
-    : Dispatcher(DispatcherKind::kSocket, ZX_SOCKET_WRITABLE) {
+    : dispatcher_storage_(DispatcherKind::kSocket, ZX_SOCKET_WRITABLE) {
   DISPATCHER_VERIFY_OFFSET(SocketDispatcher, kSocketDispatcherStateOffset);
   rust_socket_dispatcher_state_init(&opaque_storage_, holder, flags);
 }
 
 IMPLEMENT_DISPATCHER_RUST_STATE(SocketDispatcher, rust_socket_dispatcher_state_destroy)
+
+IMPLEMENT_DISPATCHER_DELETE(SocketDispatcher, cpp_socket_dispatcher_delete)

@@ -11,6 +11,7 @@
 #include <sys/types.h>
 #include <zircon/types.h>
 
+#include <fbl/macros.h>
 #include <kernel/ffi.h>
 #include <object/dispatcher.h>
 #include <object/handle.h>
@@ -18,6 +19,7 @@
 class BusTransactionInitiatorDispatcher;
 
 extern "C" {
+void cpp_bus_transaction_initiator_dispatcher_delete(Dispatcher* disp);
 zx_status_t cpp_bus_transaction_initiator_dispatcher_create(
     const void* bti,
     ffi::Uninitialized<KernelHandle<BusTransactionInitiatorDispatcher>>* handle_out);
@@ -28,15 +30,13 @@ void rust_bus_transaction_initiator_dispatcher_state_destroy(void* state);
 }
 
 class BusTransactionInitiatorDispatcher final
-    : public Dispatcher,
-      public fbl::Recyclable<BusTransactionInitiatorDispatcher> {
+    : private fbl::Recyclable<BusTransactionInitiatorDispatcher> {
+  DECLARE_DISPATCHER(BusTransactionInitiatorDispatcher)
+
  public:
-  ~BusTransactionInitiatorDispatcher() final;
+  ~BusTransactionInitiatorDispatcher();
 
  private:
-  friend class fbl::Recyclable<BusTransactionInitiatorDispatcher>;
-  void fbl_recycle() { Dispatcher::fbl_recycle(); }
-
   friend zx_status_t cpp_bus_transaction_initiator_dispatcher_create(
       const void* bti,
       ffi::Uninitialized<KernelHandle<BusTransactionInitiatorDispatcher>>* handle_out);

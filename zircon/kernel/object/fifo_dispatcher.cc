@@ -13,9 +13,11 @@ void rust_fifo_dispatcher_state_destroy(void* state);
 }  // extern "C"
 
 FifoDispatcher::FifoDispatcher(void* holder, uint32_t count, uint32_t elem_size, void* data)
-    : Dispatcher(DispatcherKind::kFifo, ZX_FIFO_WRITABLE) {
+    : dispatcher_storage_(DispatcherKind::kFifo, ZX_FIFO_WRITABLE) {
   DISPATCHER_VERIFY_OFFSET(FifoDispatcher, kFifoDispatcherStateOffset);
   rust_fifo_dispatcher_state_init(&opaque_storage_, holder, count, elem_size, data);
 }
 
 IMPLEMENT_DISPATCHER_RUST_STATE(FifoDispatcher, rust_fifo_dispatcher_state_destroy)
+
+IMPLEMENT_DISPATCHER_DELETE(FifoDispatcher, cpp_fifo_dispatcher_delete)

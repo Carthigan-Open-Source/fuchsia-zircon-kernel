@@ -51,7 +51,7 @@ void VmObjectDispatcher::ChildObserver::OnZeroChild() {
 VmObjectDispatcher::VmObjectDispatcher(fbl::RefPtr<VmObject> vmo,
                                        fbl::RefPtr<StreamSizeManager> stream_size_manager,
                                        InitialMutability initial_mutability)
-    : Dispatcher(DispatcherKind::kVmObject, ZX_VMO_ZERO_CHILDREN) {
+    : dispatcher_storage_(DispatcherKind::kVmObject, ZX_VMO_ZERO_CHILDREN) {
   DISPATCHER_VERIFY_OFFSET(VmObjectDispatcher, kVmObjectDispatcherStateOffset);
   rust_vm_object_dispatcher_state_init(&opaque_storage_, this, fbl::ExportToRawPtr(&vmo),
                                        fbl::ExportToRawPtr(&stream_size_manager),
@@ -59,3 +59,5 @@ VmObjectDispatcher::VmObjectDispatcher(fbl::RefPtr<VmObject> vmo,
 }
 
 IMPLEMENT_DISPATCHER_RUST_STATE(VmObjectDispatcher, rust_vm_object_dispatcher_state_destroy)
+
+IMPLEMENT_DISPATCHER_DELETE(VmObjectDispatcher, cpp_vm_object_dispatcher_delete)

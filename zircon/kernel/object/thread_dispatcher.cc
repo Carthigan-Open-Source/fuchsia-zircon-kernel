@@ -8,7 +8,6 @@
 
 #include <assert.h>
 #include <inttypes.h>
-#include <lib/counters.h>
 #include <trace.h>
 #include <zircon/errors.h>
 #include <zircon/rights.h>
@@ -36,7 +35,7 @@ Lock<CriticalMutex>* ThreadDispatcher::get_lock() const {
 }
 
 ThreadDispatcher::ThreadDispatcher(fbl::RefPtr<ProcessDispatcher> process)
-    : Dispatcher(DispatcherKind::kThread, 0u) {
+    : dispatcher_storage_(DispatcherKind::kThread, 0u) {
   DISPATCHER_VERIFY_OFFSET(ThreadDispatcher, kThreadDispatcherStateOffset);
   rust_thread_dispatcher_state_init(&opaque_storage_, this, fbl::ExportToRawPtr(&process));
 }
@@ -91,3 +90,5 @@ int ThreadDispatcher::StartRoutine(void* arg) {
   arch_enter_uspace(&iframe);
   __UNREACHABLE;
 }
+
+IMPLEMENT_DISPATCHER_DELETE(ThreadDispatcher, cpp_thread_dispatcher_delete)

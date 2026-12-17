@@ -18,6 +18,7 @@
 class ResourceDispatcher;
 
 extern "C" {
+void cpp_resource_dispatcher_delete(Dispatcher* disp);
 zx_status_t cpp_resource_dispatcher_create(
     zx_rsrc_kind_t kind, uint64_t base, size_t size, uint32_t flags, const char* name,
     size_t name_size, void* storage, void* region,
@@ -30,14 +31,13 @@ void rust_resource_dispatcher_unlink(ResourceDispatcher* resource);
 void rust_resource_dispatcher_state_destroy(void* state);
 }  // extern "C"
 
-class ResourceDispatcher final : public Dispatcher, public fbl::Recyclable<ResourceDispatcher> {
+class ResourceDispatcher final : private fbl::Recyclable<ResourceDispatcher> {
+  DECLARE_DISPATCHER(ResourceDispatcher)
+
  public:
-  ~ResourceDispatcher() override;
+  ~ResourceDispatcher();
 
  private:
-  friend class fbl::Recyclable<ResourceDispatcher>;
-  void fbl_recycle() { Dispatcher::fbl_recycle(); }
-
   friend zx_status_t cpp_resource_dispatcher_create(
       zx_rsrc_kind_t, uint64_t, size_t, uint32_t, const char*, size_t, void*, void*,
       ffi::Uninitialized<KernelHandle<ResourceDispatcher>>*);

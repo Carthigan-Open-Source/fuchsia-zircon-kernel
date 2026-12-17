@@ -8,73 +8,24 @@
 #define ZIRCON_KERNEL_OBJECT_INCLUDE_OBJECT_DISPATCHER_H_
 
 #include <lib/object-constants.h>
+#include <stddef.h>
 #include <stdint.h>
-#include <string.h>
-#include <zircon/assert.h>
 #include <zircon/compiler.h>
-#include <zircon/errors.h>
-#include <zircon/rights.h>
-#include <zircon/syscalls/object.h>
 #include <zircon/types.h>
 
-#include <fbl/canary.h>
-#include <fbl/macros.h>
 #include <fbl/recycler.h>
-#include <fbl/ref_counted.h>
-#include <fbl/ref_counted_upgradeable.h>
-#include <fbl/ref_ptr.h>
-#include <kernel/deferred_deleter.h>
 #include <kernel/ffi.h>
-#include <kernel/spinlock.h>
-#include <ktl/atomic.h>
-#include <ktl/type_traits.h>
-#include <ktl/unique_ptr.h>
-#include <ktl/utility.h>
-#include <object/handle.h>
 
+// Opaque forward declaration of the Rust-owned `Dispatcher` base (defined in
+// //zircon/kernel/object/dispatcher.rs). Concrete C++ dispatcher classes embed an offset-0
+// `OpaqueStorage` for it via `DECLARE_DISPATCHER(Class)`.
 class Dispatcher;
-
-extern "C" {
-void cpp_dispatcher_recycle(Dispatcher* disp);
-DeferredDeleteNode* cpp_dispatcher_get_delete_node(Dispatcher* disp);
-void cpp_dispatcher_destroy_deferred(Dispatcher* disp);
-
-void rust_dispatcher_expose_provenance(const Dispatcher* disp);
-void rust_dispatcher_observers_init(void* observers);
-void rust_dispatcher_observers_destroy(void* observers);
-zx_koid_t rust_dispatcher_get_koid(const Dispatcher* disp);
-uint32_t rust_dispatcher_current_handle_count(const Dispatcher* disp);
-void rust_dispatcher_on_zero_handles(Dispatcher* disp);
-}
-
-template <typename T>
-struct DispatchTag;
-
-// We suppress -Winvalid-offsetof because Dispatcher has virtual functions,
-// making its subclasses a non-standard-layout class. While offsetof on
-// non-standard-layout types is conditionally supported in C++, in our compiler
-// and ABI the layout is deterministic, and we must validate the exact byte
-// offset of |member| (such as opaque_storage_) for direct pointer arithmetic in Rust FFI.
-#define DISPATCHER_VERIFY_MEMBER_OFFSET(Class, member, offset_const)                         \
-  _Pragma("GCC diagnostic push")                                                             \
-      _Pragma("GCC diagnostic ignored \"-Winvalid-offsetof\"") static_assert(                \
-          offsetof(Class, member) == (offset_const), #Class " " #member " offset mismatch"); \
-  _Pragma("GCC diagnostic pop")
-
-#define DISPATCHER_VERIFY_OFFSET(Class, offset_const)                                            \
-  static_assert(                                                                                 \
-      !ktl::is_base_of_v<Dispatcher, Class> || ktl::is_base_of_v<fbl::Recyclable<Class>, Class>, \
-      #Class " must inherit fbl::Recyclable<" #Class ">");                                       \
-  DISPATCHER_VERIFY_MEMBER_OFFSET(Class, opaque_storage_, offset_const)
-
-#define IMPLEMENT_DISPATCHER_RUST_STATE(Class, destroy_fn) \
-  Class::~Class() { destroy_fn(&opaque_storage_); }
 
 // Names the concrete class of a Dispatcher.
 //
 // The low bits of a kind are the object type of its class, and the bits from
 // kDispatcherKindVariantShift up tell apart classes that share an object type (see
-// <lib/object-constants.h>). Every Dispatcher stores its kind in its DispatcherKindCanary, where
+// <lib/object-constants.h>). Every Dispatcher stores its kind in its kind canary, where
 // Rust reads it to dispatch on the concrete class, so the Rust DispatcherKind in dispatcher.rs
 // lists the same kinds.
 // LINT.IfChange(DispatcherKind)
@@ -116,143 +67,155 @@ enum class DispatcherKind : uint8_t {
 };
 // LINT.ThenChange(//zircon/kernel/object/dispatcher.rs:DispatcherKind)
 
-// Returns the object type of Dispatchers of kind |kind|.
-constexpr zx_obj_type_t DispatcherKindObjType(DispatcherKind kind) {
-  return static_cast<uint8_t>(kind) & kDispatcherKindObjTypeMask;
-}
-
+static_assert(sizeof(DispatcherKind) == sizeof(uint8_t));
 static_assert(kDispatcherKindVariantShift < 8);
 static_assert(ZX_OBJ_TYPE_UPPER_BOUND <= (1u << kDispatcherKindVariantShift));
 static_assert(kDispatcherKindVariantMemoryStallEvent <= (UINT8_MAX >> kDispatcherKindVariantShift),
               "variant tag exceeds bit width");
-static_assert(kDispatcherKindCanaryMagic == (fbl::magic("DISP") & kDispatcherKindCanaryMagicMask));
-static_assert(~kDispatcherKindCanaryMagicMask == UINT8_MAX);
 
-// An fbl::Canary that also holds the DispatcherKind of a Dispatcher: the upper three bytes of its
-// value are kDispatcherKindCanaryMagic and the low byte is the kind. Like fbl::Canary, it is
-// checked by Assert() and on destruction, and zeroed once destroyed.
-class DispatcherKindCanary {
- public:
-  explicit constexpr DispatcherKindCanary(DispatcherKind kind)
-      : value_(kDispatcherKindCanaryMagic | static_cast<uint8_t>(kind)) {}
-
-  ~DispatcherKindCanary() {
-    Assert();
-    *static_cast<volatile uint32_t*>(&value_) = 0;
-  }
-
-  DISALLOW_COPY_ASSIGN_AND_MOVE(DispatcherKindCanary);
-
-  // ZX_ASSERT that the magic part of |value_| is as expected.
-  void Assert() const { AssertMagic(*static_cast<const volatile uint32_t*>(&value_)); }
-
-  // Returns the kind held in |value_|, after asserting that the magic part is as expected.
-  DispatcherKind kind() const {
-    const uint32_t value = value_;
-    AssertMagic(value);
-    return static_cast<DispatcherKind>(value & ~kDispatcherKindCanaryMagicMask);
-  }
-
- private:
-  static void AssertMagic(uint32_t value) {
-    ZX_ASSERT_MSG((value & kDispatcherKindCanaryMagicMask) == kDispatcherKindCanaryMagic,
-                  "Invalid canary (expt: %06xxx, got: %08x)\n", kDispatcherKindCanaryMagic >> 8u,
-                  value);
-  }
-
-  uint32_t value_;
-};
-
-static_assert(sizeof(DispatcherKindCanary) == sizeof(uint32_t));
-
-#define DECLARE_DISPTAG(T, E)              \
-  class T;                                 \
-  template <>                              \
-  struct DispatchTag<T> {                  \
-    static constexpr zx_obj_type_t ID = E; \
-  };
-
-DECLARE_DISPTAG(VmObjectDispatcher, ZX_OBJ_TYPE_VMO)
-
-#undef DECLARE_DISPTAG
-
-// Base class for all kernel objects that can be exposed to user-mode via
-// the syscall API and referenced by handles.
+extern "C" {
+// Initializes a Rust `Dispatcher` in place inside a concrete C++ dispatcher's offset-0 storage and
+// exposes the enclosing allocation's provenance.
 //
-// It implements RefCounted because handles are abstractions to a multiple
-// references from user mode or kernel mode that control the lifetime of
-// the object.
+// `storage` must be non-null, 8-byte aligned, writable for `kDispatcherStorageSize` bytes at
+// offset 0 of a concrete C++ dispatcher allocation matching `kind`, and remain pinned in place
+// until `rust_dispatcher_destroy` runs. `kind` must match the enclosing C++ dispatcher class;
+// panics if `kind` is not a valid `DispatcherKind` discriminant.
+void rust_dispatcher_init(void* storage, uint8_t kind, zx_signals_t signals);
+
+// Destroys a Rust `Dispatcher` in place inside a concrete C++ dispatcher's offset-0 storage.
 //
-// It implements Recyclable because upon final Release() on the RefPtr
-// it might be necessary to implement a destruction pattern that avoids
-// deep recursion since the kernel stack is very limited.
+// `storage` must point with exclusive access to a pinned `Dispatcher` initialized by
+// `rust_dispatcher_init`, with no active observers or deletion-list links, and must not be
+// accessed again after this call.
+void rust_dispatcher_destroy(void* storage);
+
+// Increments the intrusive reference count of a live `disp`.
+void rust_dispatcher_add_ref(const Dispatcher* disp);
+
+// Decrements the intrusive reference count of `disp`, returning `true` if the count reached zero
+// and the caller must recycle `disp` via `rust_dispatcher_recycle`.
 //
-// Runtime state access (koid, handle count, signals, observers, and lock
-// dispatch) lives in Rust (dispatcher.rs), which mirrors this exact 48-byte
-// layout. C++ retains construction, destruction, refcounting, and DeferredDeleter.
-class Dispatcher : private fbl::RefCountedUpgradeable<Dispatcher>,
-                   private fbl::Recyclable<Dispatcher> {
- public:
-  using fbl::RefCountedUpgradeable<Dispatcher>::AddRef;
-  using fbl::RefCountedUpgradeable<Dispatcher>::Release;
-  using fbl::RefCountedUpgradeable<Dispatcher>::Adopt;
-  using fbl::RefCountedUpgradeable<Dispatcher>::AddRefMaybeInDestructor;
+// `disp` must be non-null, properly aligned, and point to a live, initialized `Dispatcher` that
+// remains live until the atomic decrement completes. The caller transfers ownership of one logical
+// reference to `disp` and must not access `disp` through that reference afterwards unless this
+// call returns `true`, in which case the caller now holds unique ownership (`refcount == 0`) and
+// must pass `disp` to `rust_dispatcher_recycle`.
+bool rust_dispatcher_release(const Dispatcher* disp);
 
-  virtual ~Dispatcher();
+// Adopts a freshly constructed `disp` into its first `fbl::RefPtr`.
+//
+// `disp` must have been freshly initialized by `rust_dispatcher_init` and not yet adopted, with no
+// concurrent access to its reference count.
+void rust_dispatcher_adopt(const Dispatcher* disp);
 
-  zx_koid_t get_koid() const { return rust_dispatcher_get_koid(this); }
+// Recycles `disp` after its reference count reached zero, enqueuing it onto the current thread's
+// `DeferredDeleteScope` (or draining iteratively if no scope is active).
+//
+// `disp` must point to a live, uniquely owned (`refcount == 0`) offset-0 `Dispatcher` of a
+// concrete C++ dispatcher allocation initialized by `rust_dispatcher_init`, with an unqueued
+// `delete_node`.
+//
+// Callers (including C++ code dropping the last `fbl::RefPtr<FooDispatcher>`) must run on an
+// initialized `Thread` in blockable thread context (`!arch_blocking_disallowed()`); this function
+// panics in all build configurations otherwise, because enqueuing from interrupt context would
+// corrupt the interrupted thread's scope. No aliasing Rust references to any installed
+// `DeferredDeleteScope` may exist. If no `DeferredDeleteScope` is active on the calling thread,
+// interrupts must be enabled (once the scheduler is active on the calling CPU) and no spinlocks,
+// `ChainLockTransaction`s, or locks conflicting with concrete dispatcher destructors may be held
+// so the synchronous iterative fallback can drain immediately.
+void rust_dispatcher_recycle(Dispatcher* disp);
 
-  // Returns the kind of this dispatcher, which names its concrete class.
-  DispatcherKind kind() const { return kind_canary_.kind(); }
-
-  // Returns the object type of this dispatcher, which is the object type of its kind.
-  zx_obj_type_t get_type() const { return DispatcherKindObjType(kind()); }
-
-  uint32_t current_handle_count() const { return rust_dispatcher_current_handle_count(this); }
-
-  // Called when the last handle to this dispatcher goes away.
-  void on_zero_handles() { rust_dispatcher_on_zero_handles(this); }
-
- protected:
-  // At construction, the object is asserting |signals|. |kind| names the concrete class of the
-  // object.
-  Dispatcher(DispatcherKind kind, zx_signals_t signals);
-
-  void fbl_recycle();
-
- private:
-  friend class fbl::Recyclable<Dispatcher>;
-  friend DeferredDeleteNode* cpp_dispatcher_get_delete_node(Dispatcher* disp);
-  friend void cpp_dispatcher_destroy_deferred(Dispatcher* disp);
-
-  // Holds the kind of this dispatcher, and guards against using a corrupt or destroyed one.
-  DispatcherKindCanary kind_canary_;
-
-  // Read and mutated directly by Rust (dispatcher.rs).
-  [[maybe_unused]] const zx_koid_t koid_;
-  [[maybe_unused]] ktl::atomic<uint32_t> handle_count_;
-  [[maybe_unused]] ktl::atomic<zx_signals_t> signals_;
-
-  // Opaque storage for Rust's `DoublyLinkedList<*mut SignalObserver>`, initialized and destroyed
-  // via `rust_dispatcher_observers_{init,destroy}`.
-  OpaqueStorage<kDispatcherObserversSize, kDispatcherObserversAlign> observers_;
-
-  // Singly-linked node used by unified deferred object destruction.
-  DeferredDeleteNode delete_node_;
-};
-
-// DownCastDispatcher checks if a const Dispatcher* points to a
-// dispatcher of a given dispatcher subclass T and, if so, casts the
-// pointer to const T*, otherwise it returns nullptr. Must be called
-// with a pointer to a valid (non-null) dispatcher.
-
-// const Dispatcher -> const FooDispatcher
-template <typename T>
-const T* DownCastDispatcher(const Dispatcher* disp) {
-  static_assert(ktl::is_const<T>::value, "");
-  return (likely(DispatchTag<typename ktl::remove_const<T>::type>::ID == disp->get_type()))
-             ? static_cast<const T*>(disp)
-             : nullptr;
+uint32_t rust_dispatcher_current_handle_count(const Dispatcher* disp);
+void rust_dispatcher_on_zero_handles(Dispatcher* disp);
 }
+
+namespace internal {
+
+// RAII storage for the Rust `Dispatcher` embedded at offset 0 of every concrete C++ dispatcher
+// class via `DECLARE_DISPATCHER(Class)`. Constructs the Rust `Dispatcher` first and destroys it
+// last.
+class DispatcherStorage {
+ public:
+  DispatcherStorage(DispatcherKind kind, zx_signals_t signals) {
+    rust_dispatcher_init(&storage_, static_cast<uint8_t>(kind), signals);
+  }
+  ~DispatcherStorage() { rust_dispatcher_destroy(&storage_); }
+
+  DispatcherStorage(const DispatcherStorage&) = delete;
+  DispatcherStorage& operator=(const DispatcherStorage&) = delete;
+  DispatcherStorage(DispatcherStorage&&) = delete;
+  DispatcherStorage& operator=(DispatcherStorage&&) = delete;
+
+  Dispatcher* as_dispatcher() {
+    static_assert(offsetof(DispatcherStorage, storage_) == 0);
+    return reinterpret_cast<Dispatcher*>(&storage_);
+  }
+  const Dispatcher* as_dispatcher() const {
+    static_assert(offsetof(DispatcherStorage, storage_) == 0);
+    return reinterpret_cast<const Dispatcher*>(&storage_);
+  }
+
+ private:
+  OpaqueStorage<kDispatcherStorageSize, kDispatcherStorageAlign> storage_;
+};
+
+static_assert(sizeof(DispatcherStorage) == kDispatcherStorageSize);
+static_assert(alignof(DispatcherStorage) == kDispatcherStorageAlign);
+
+}  // namespace internal
+
+// Some concrete dispatchers (such as VmObjectDispatcher, IoBufferDispatcher, and
+// MemoryStallEventDispatcher) are non-standard-layout because of embedded virtual observers or
+// inheritance. While offsetof on non-standard-layout types is conditionally supported in C++, in
+// our compiler and ABI the layout is deterministic, and we must validate the exact byte offset of
+// |member| for direct pointer arithmetic in Rust FFI.
+#define DISPATCHER_VERIFY_MEMBER_OFFSET(Class, member, offset_const)                         \
+  _Pragma("GCC diagnostic push")                                                             \
+      _Pragma("GCC diagnostic ignored \"-Winvalid-offsetof\"") static_assert(                \
+          offsetof(Class, member) == (offset_const), #Class " " #member " offset mismatch"); \
+  _Pragma("GCC diagnostic pop")
+
+#define DISPATCHER_VERIFY_OFFSET(Class, offset_const) \
+  DISPATCHER_VERIFY_MEMBER_OFFSET(Class, opaque_storage_, offset_const)
+
+// Declares the offset-0 Rust `Dispatcher` storage and forwarding methods on a concrete C++
+// dispatcher class. Must appear as the first member declaration of `Class` (which must inherit
+// privately or publicly from `fbl::Recyclable<Class>`) so that `dispatcher_storage_` sits at
+// offset 0, is constructed first, and is destroyed last.
+//
+// Dropping the final `fbl::RefPtr<Class>` invokes `fbl_recycle()` -> `rust_dispatcher_recycle()`;
+// callers must satisfy the thread, blockable-context, interrupt, and lock preconditions documented
+// on `rust_dispatcher_recycle()` above.
+#define DECLARE_DISPATCHER(Class)                                                             \
+ public:                                                                                      \
+  void AddRef() const { rust_dispatcher_add_ref(dispatcher()); }                              \
+  bool Release() const __WARN_UNUSED_RESULT { return rust_dispatcher_release(dispatcher()); } \
+  void Adopt() const { rust_dispatcher_adopt(dispatcher()); }                                 \
+  uint32_t current_handle_count() const {                                                     \
+    return rust_dispatcher_current_handle_count(dispatcher());                                \
+  }                                                                                           \
+  void on_zero_handles() { rust_dispatcher_on_zero_handles(dispatcher()); }                   \
+  static Class* FromDispatcher(Dispatcher* disp) { /* NOLINT(bugprone-macro-parentheses) */   \
+    DISPATCHER_VERIFY_MEMBER_OFFSET(Class, dispatcher_storage_, 0);                           \
+    static_assert(fbl::internal::has_fbl_recycle_v<Class>,                                    \
+                  #Class " must inherit from fbl::Recyclable<" #Class ">");                   \
+    return reinterpret_cast<Class*>(disp);                                                    \
+  }                                                                                           \
+                                                                                              \
+ protected:                                                                                   \
+  void fbl_recycle() { rust_dispatcher_recycle(dispatcher()); }                               \
+                                                                                              \
+ private:                                                                                     \
+  friend class fbl::Recyclable<Class>;                                                        \
+  Dispatcher* dispatcher() { return dispatcher_storage_.as_dispatcher(); }                    \
+  const Dispatcher* dispatcher() const { return dispatcher_storage_.as_dispatcher(); }        \
+  internal::DispatcherStorage dispatcher_storage_;
+
+#define IMPLEMENT_DISPATCHER_RUST_STATE(Class, destroy_fn) \
+  Class::~Class() { destroy_fn(&opaque_storage_); }
+
+#define IMPLEMENT_DISPATCHER_DELETE(Class, delete_fn) \
+  extern "C" void delete_fn(Dispatcher* disp) { delete Class::FromDispatcher(disp); }
 
 #endif  // ZIRCON_KERNEL_OBJECT_INCLUDE_OBJECT_DISPATCHER_H_

@@ -4,9 +4,6 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-use super::dispatcher_ffi::{
-    cpp_dispatcher_destroy_deferred, cpp_dispatcher_get_delete_node, cpp_dispatcher_recycle,
-};
 use super::handle::HandleRef;
 use super::signal_observer::SignalObserver;
 use super::{
@@ -18,7 +15,8 @@ use super::{
     SocketDispatcher, StreamDispatcher, SuspendTokenDispatcher, ThreadDispatcher, TimerDispatcher,
     VcpuDispatcher, VmAddressRegionDispatcher, VmObjectDispatcher,
 };
-use crate::kernel::deferred_deleter::DeferredDeleteNode;
+use crate::counters::define_kcounter;
+use crate::kernel::deferred_deleter::{self, DeferredDeleteNode};
 use crate::kernel::owned_wait_queue::OwnedWaitQueue;
 use crate::ksync_kernel::TrackedCriticalMutex;
 use core::cell::UnsafeCell;
@@ -28,19 +26,17 @@ use core::pin::Pin;
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicU32, Ordering};
 use fbl::{
-    DoublyLinkedList, HasRefCount, Recyclable, RefCounted, RefPtr, pin_make_ref_counted,
-    ref_counted,
+    DoublyLinkedList, HasRefCount, HasRefCountUpgradeable, Recyclable, RefCounted, RefPtr,
+    pin_make_ref_counted, ref_counted,
 };
 use kalloc::AllocError;
 use ksync::{KMutex, LockToken, guarded};
 use object_constants_rs::{
-    kDispatcherAlign, kDispatcherDeleteNodeOffset, kDispatcherHandleCountOffset,
     kDispatcherKindCanaryMagic, kDispatcherKindCanaryMagicMask, kDispatcherKindCanaryOffset,
     kDispatcherKindObjTypeMask, kDispatcherKindVariantMemoryStallEvent,
-    kDispatcherKindVariantShift, kDispatcherKoidOffset, kDispatcherObserversAlign,
-    kDispatcherObserversOffset, kDispatcherObserversSize, kDispatcherRefCountOffset,
-    kDispatcherSignalsOffset, kDispatcherSize,
+    kDispatcherKindVariantShift, kDispatcherStorageAlign, kDispatcherStorageSize,
 };
+use pin_init::{PinInit, Wrapper, pin_data, pin_init, pinned_drop};
 use relaxed_atomic::RelaxedAtomicU64;
 use zx_status::Status;
 use zx_types::{
@@ -79,9 +75,9 @@ pub(in crate::object) mod sealed {
 ///   `Self` and [`Dispatcher`] are layout- and provenance-compatible.
 /// - `Self::TYPE` may be `None` only when `Self` is [`Dispatcher`].
 /// - When `Self::TYPE` is `Some(obj_type)`, `obj_type` must equal the `zx_obj_type_t` reported by
-///   [`Dispatcher::get_type`] for the C++ `Dispatcher` class(es) fronted by `Self`, and every
-///   live `Dispatcher` with that object type must be a valid instance of the C++ class fronted by
-///   `Self`.
+///   [`Dispatcher::get_type`] for the concrete C++ dispatcher class(es) embedding the Rust
+///   `Dispatcher` at offset 0 and fronted by `Self`, and every live `Dispatcher` with that object
+///   type must be a valid instance of the C++ class fronted by `Self`.
 /// - `Self::LockClass` must be the `ksync` lock class of the mutex returned by
 ///   [`DispatcherImpl::get_lock`] on `Self` (or `()` when `Self` exposes no lock of that class in
 ///   Rust).
@@ -240,7 +236,7 @@ pub unsafe trait DispatcherOps: sealed::Sealed {
 /// This macro emits `unsafe impl fbl::IsOpaqueRefCounted` and `unsafe impl DispatcherOps` for
 /// `$type`. Callers must ensure:
 ///
-/// - `$type` fronts a C++ `Dispatcher` class whose `Dispatcher` base subobject is at offset 0.
+/// - `$type` fronts a concrete C++ dispatcher class embedding the Rust `Dispatcher` at offset 0.
 /// - Every live `Dispatcher` whose [`Dispatcher::get_type`] equals `$obj_type` is a valid
 ///   instance of the C++ class fronted by `$type`.
 /// - `$lock_class` is the `ksync` lock class of the mutex returned by [`DispatcherImpl::get_lock`]
@@ -344,16 +340,15 @@ macro_rules! impl_dispatcher_facade_with_state {
                 /// Returns a reference to the underlying state object.
                 #[inline]
                 pub fn state(&self) -> &$state {
-                    // `self` only grants provenance over the 48-byte `Dispatcher` base subobject;
+                    // `self` only grants provenance over the 40-byte `Dispatcher` base subobject;
                     // recover provenance over the enclosing C++ subclass allocation exposed in
-                    // `Dispatcher::Dispatcher()`.
+                    // `rust_dispatcher_init`.
                     let ptr = core::ptr::with_exposed_provenance::<$state>(
                         core::ptr::from_ref(self).addr().wrapping_add($offset_const as usize),
                     );
                     // SAFETY: Every live `$type` embeds an initialized `$state` at `$offset_const`
                     // (verified by `DISPATCHER_VERIFY_OFFSET` in its C++ constructor) within the
-                    // same allocation whose provenance was exposed by
-                    // `rust_dispatcher_expose_provenance`.
+                    // same allocation whose provenance was exposed by `rust_dispatcher_init`.
                     unsafe { &*ptr }
                 }
 
@@ -641,19 +636,32 @@ impl lockdep::LockClass for DispatcherLockClass {
     const FLAGS: lockdep::LockFlags = TrackedCriticalMutex::LOCK_FLAGS;
 }
 
-/// Base struct for kernel Dispatchers, mirroring the C++ `Dispatcher` 48-byte layout.
+// Counts the number of times a dispatcher has been created and destroyed.
+define_kcounter!(DISPATCHER_CREATE_COUNT, "dispatcher.create", Sum);
+define_kcounter!(DISPATCHER_DESTROY_COUNT, "dispatcher.destroy", Sum);
+
+/// Base struct for all kernel objects that can be exposed to user-mode via the syscall API and
+/// referenced by handles.
 ///
-/// C++ still owns construction, destruction, refcounting adoption, and `DeferredDeleter`; Rust owns
-/// runtime state access (koid, handle count, signals, observers, and lock dispatch).
+/// It implements intrusive reference counting (`HasRefCount`, `HasRefCountUpgradeable`) because
+/// handles are abstractions to multiple references from user mode or kernel mode that control the
+/// lifetime of the object.
+///
+/// It implements `Recyclable` because upon final release on `RefPtr` it enqueues itself onto the
+/// current thread's [`deferred_deleter`](crate::kernel::deferred_deleter) queue to unwind
+/// recursive destruction iteratively without overflowing the kernel stack.
+///
+/// Every concrete C++ dispatcher class embeds 40-byte `OpaqueStorage` at offset 0 for this struct
+/// via `DECLARE_DISPATCHER(Class)`.
+#[pin_data(PinnedDrop)]
 #[repr(C, align(8))]
 pub struct Dispatcher {
-    /// C++ vtable pointer placeholder, retained until `virtual ~Dispatcher()` is removed.
-    _vptr: UnsafeCell<*const core::ffi::c_void>,
-    /// Intrusive reference count shared with C++ `fbl::RefCountedUpgradeable<Dispatcher>`.
+    /// Intrusive reference count shared across Rust `RefPtr` and C++ `fbl::RefPtr`.
     ref_count: RefCounted,
-    /// Holds the kind of this dispatcher, and guards against using a corrupt or destroyed one.
-    // TODO(https://fxbug.dev/591874786): Model this with a dedicated `DispatcherKindCanary` struct
-    // once `Dispatcher` construction and destruction move to Rust.
+    /// Holds the kind of this dispatcher in the low byte and `kDispatcherKindCanaryMagic` in the
+    /// upper three bytes, guarding against using a corrupt or destroyed dispatcher. Wrapped in
+    /// [`UnsafeCell`] alongside every other field so [`Dispatcher`] carries zero `Freeze` bytes;
+    /// initialized by `Dispatcher::init` and zeroed in `PinnedDrop`.
     kind_canary: UnsafeCell<u32>,
     /// Immutable kernel object ID. Wrapped in [`UnsafeCell`] alongside every other field so
     /// [`Dispatcher`] and its concrete facades carry zero `Freeze` bytes (required when
@@ -671,34 +679,28 @@ pub struct Dispatcher {
     signals: AtomicU32,
     /// List of observers watching for changes in signals on this dispatcher, guarded by
     /// `self.get_lock()`.
+    // Safety invariant: Initialized in place by `Dispatcher::init`, destroyed while empty under
+    // exclusive ownership in `PinnedDrop`, and otherwise accessed only while holding
+    // `self.get_lock()`. Every linked entry is a non-null, pinned `*mut SignalObserver` with
+    // whole-allocation provenance for its concrete observer subtype.
+    #[pin]
     observers: UnsafeCell<DoublyLinkedList<*mut SignalObserver>>,
-    /// Singly-linked node used by unified deferred object destruction (`DeferredDeleteNode`).
-    // Safety invariant: Mutated only by C++ after `ref_count` reaches zero, when
-    // `Dispatcher::fbl_recycle` enqueues `self` onto `DeferredDeleter`; `DeferredDeleter` unlinks
-    // `_delete_node` before `Dispatcher::destroy_deferred` runs `delete disp` (which runs
-    // `~ConcreteDispatcher()` before `~Dispatcher()`).
-    _delete_node: UnsafeCell<usize>,
+    /// Singly-linked node used by unified deferred object destruction.
+    // Safety invariant: Initialized to `UNQUEUED` in `Dispatcher::init`, stays `UNQUEUED` while
+    // `ref_count > 0`, is enqueued at most once on the `1 -> 0` transition under unique ownership
+    // in `<Dispatcher as Recyclable>::recycle`, and is unlinked back to `UNQUEUED` before
+    // `Dispatcher::destroy_deferred` runs `PinnedDrop`.
+    #[pin]
+    delete_node: DeferredDeleteNode,
 }
 
-zr::static_assert_size_and_align!(Dispatcher, kDispatcherSize, kDispatcherAlign);
-zr::static_assert!(core::mem::offset_of!(Dispatcher, _vptr) == 0);
-zr::static_assert!(core::mem::offset_of!(Dispatcher, ref_count) == kDispatcherRefCountOffset);
+zr::static_assert_size_and_align!(Dispatcher, kDispatcherStorageSize, kDispatcherStorageAlign);
+zr::static_assert!(core::mem::offset_of!(Dispatcher, ref_count) == 0);
 zr::static_assert!(core::mem::offset_of!(Dispatcher, kind_canary) == kDispatcherKindCanaryOffset);
-zr::static_assert!(core::mem::offset_of!(Dispatcher, koid) == kDispatcherKoidOffset);
-zr::static_assert!(core::mem::offset_of!(Dispatcher, handle_count) == kDispatcherHandleCountOffset);
-zr::static_assert!(core::mem::offset_of!(Dispatcher, signals) == kDispatcherSignalsOffset);
-zr::static_assert!(core::mem::offset_of!(Dispatcher, observers) == kDispatcherObserversOffset);
-zr::static_assert_size_and_align!(
-    DoublyLinkedList<*mut SignalObserver>,
-    kDispatcherObserversSize,
-    kDispatcherObserversAlign,
-);
-zr::static_assert!(core::mem::offset_of!(Dispatcher, _delete_node) == kDispatcherDeleteNodeOffset);
-
 // SAFETY: Every mutable field of `Dispatcher` is either atomic (`ref_count`, `handle_count`,
 // `signals`), synchronized by `self.get_lock()` (`observers`), or mutated only under exclusive
-// construction/destruction (`_vptr`, `kind_canary`, `_delete_node`), while `koid` is immutable
-// after construction.
+// construction/destruction (`kind_canary`, `delete_node`), while `koid` is immutable after
+// construction.
 unsafe impl Send for Dispatcher {}
 // SAFETY: Concurrent shared access through `&Dispatcher` synchronizes all reads and writes via
 // atomics (`ref_count`, `handle_count`, `signals`) or `self.get_lock()` (`observers`).
@@ -716,43 +718,77 @@ impl HasRefCount for Dispatcher {
     }
 }
 
-// SAFETY: `Dispatcher` is a C++ `fbl::Recyclable<Dispatcher>` object whose final release delegates
-// to C++ `DeferredDeleter` via `cpp_dispatcher_recycle`, recovering whole-allocation provenance
-// exposed in `Dispatcher::Dispatcher()`.
+impl HasRefCountUpgradeable for Dispatcher {}
+
+// The refcount of this object has reached zero: enqueue self onto the current thread's deferred
+// deletion queue to avoid deep destructor recursion on the small kernel stack.
+// SAFETY: `Dispatcher::recycle` enqueues `ptr` onto the current thread's `DeferredDeleteScope` via
+// `deferred_deleter::enqueue_dispatcher`, which later dispatches concrete teardown via
+// `Dispatcher::destroy_deferred` after recovering whole-allocation provenance.
 unsafe impl Recyclable for Dispatcher {
     /// Enqueues the `Dispatcher` whose final reference has been released onto the current thread's
-    /// `DeferredDeleteScope` via C++ `Dispatcher::fbl_recycle`. Kept out of line so that the
-    /// (cold) last-reference path does not bloat every `RefPtr` release site.
+    /// `DeferredDeleteScope` (or drains iteratively if no scope is active). Kept out of line so
+    /// that the (cold) last-reference path does not bloat every `RefPtr<Dispatcher>` release site.
     ///
     /// # Safety
     ///
-    /// See [`Recyclable::recycle`]. In particular, `ptr` must be properly aligned and point to a
-    /// valid, initialized `Dispatcher` allocated as a C++ `Dispatcher` subclass whose final
-    /// reference has been released, and neither `ptr` nor any pointer or reference derived from it
-    /// may be used after this call.
+    /// See [`Recyclable::recycle`].
     ///
     /// # Panics
     ///
-    /// Panics if the dispatcher's kind canary is corrupt or if called when `blocking_disallowed()`
-    /// (for example, from interrupt context). When no `DeferredDeleteScope` is installed on the
-    /// calling thread, the synchronous fallback drains immediately and requires interrupts enabled
-    /// (once the scheduler is active on the calling CPU) and no spinlocks, `ChainLockTransaction`,
-    /// or locks conflicting with the dispatcher's destructor held; violating these requirements
-    /// panics in debug builds or may deadlock.
+    /// Panics if the dispatcher's kind canary is corrupt, or in all build configurations if called
+    /// when `blocking_disallowed()` (for example, from interrupt context). When no
+    /// `DeferredDeleteScope` is installed on the calling thread, the synchronous fallback drains
+    /// immediately and requires interrupts enabled (once the scheduler is active on the calling
+    /// CPU) and no spinlocks, `ChainLockTransaction`, or locks conflicting with concrete
+    /// dispatcher destructors held; violating these requirements panics in debug builds or may
+    /// deadlock.
     #[cold]
     #[inline(never)]
     unsafe fn recycle(ptr: NonNull<Self>) {
-        // `RefPtr::from_ref` and `make_ref_ptr_upgrade_from_raw(from_ref(...))` produce a `RefPtr`
-        // whose provenance covers only the 48-byte `Dispatcher` base subobject; recover provenance
-        // over the full enclosing C++ subclass allocation exposed in `Dispatcher::Dispatcher()`
-        // before C++ runs `~ConcreteDispatcher()` and `operator delete`.
-        let full_ptr = core::ptr::with_exposed_provenance_mut::<Self>(ptr.as_ptr().addr());
-        // SAFETY: By `Recyclable::recycle`, `ptr` points to a valid, initialized `Dispatcher`
-        // whose final reference was just released and is not used afterwards; `full_ptr` recovers
-        // the enclosing C++ allocation's provenance exposed by `rust_dispatcher_expose_provenance`.
+        // SAFETY: By `Recyclable::recycle`, `ptr` points to a live, initialized `Dispatcher` at
+        // offset 0 of its concrete C++ dispatcher allocation whose final strong reference was just
+        // released, and `kind_canary` is immutable while live (so any concurrent zero-refcount
+        // raw-list walker only forms shared references). The short-lived shared borrow ends before
+        // enqueuing.
+        unsafe { ptr.as_ref().assert_kind_canary() };
+        // SAFETY: `ptr` points to a valid, live `Dispatcher`.
+        let node = unsafe { Self::delete_node_raw(ptr) };
+        // SAFETY: By `Recyclable::recycle` and `Dispatcher`'s type invariants, `ptr` is a valid,
+        // 8-byte-aligned, uniquely owned (`refcount == 0`) offset-0 `Dispatcher` pointer of a
+        // live, initialized heap-allocated concrete C++ dispatcher (whose whole-allocation
+        // provenance was exposed by `rust_dispatcher_init`), with any concurrent zero-refcount
+        // walkers (such as `JobDispatcher` raw child list traversals) restricted to shared
+        // references and synchronized interior-mutable fields (`Dispatcher` has zero `Freeze`
+        // bytes) without mutating immutable fields or calling `AddRef`, and `node` is its embedded
+        // `UNQUEUED` `DeferredDeleteNode` whose ownership transfers to the deferred deletion
+        // queue. Live `RefPtr<Dispatcher>` drops run on an initialized `Thread` (after
+        // `construct_first_thread` / `create_idle_thread`), `enqueue_dispatcher` panics in all
+        // build configurations if `blocking_disallowed()`, any active `DeferredDeleteScope` has no
+        // aliasing Rust references (upheld by scope-entry contracts), and no-scope drops run in
+        // drain-safe thread context (interrupts enabled once the scheduler is active and no
+        // spinlocks, `ChainLockTransaction`, or conflicting locks held).
+        unsafe { deferred_deleter::enqueue_dispatcher(ptr, node) };
+    }
+}
+
+#[pinned_drop]
+impl PinnedDrop for Dispatcher {
+    fn drop(self: Pin<&mut Self>) {
+        self.assert_kind_canary();
+        let this = self.project();
+        // SAFETY: `drop` holds exclusive access to `self`, so no concurrent observer registration
+        // or notification can access `observers`.
+        let observers_empty = unsafe { (*this.observers.as_ref().get_ref().get()).is_empty() };
+        debug_assert!(observers_empty, "Dispatcher destroyed with active observers");
+        // Zero the canary with a volatile write, matching `fbl::Canary` so the compiler cannot
+        // elide the dead store before deallocation and use-after-free reads observe an invalid
+        // canary.
+        // SAFETY: `drop` holds exclusive access to `self.kind_canary`.
         unsafe {
-            cpp_dispatcher_recycle(full_ptr);
+            this.kind_canary.get().write_volatile(0);
         }
+        DISPATCHER_DESTROY_COUNT.add(1);
     }
 }
 
@@ -1193,6 +1229,52 @@ macro_rules! define_dispatcher_kinds {
                     )+
                 }
             }
+
+            /// Destroys and frees `disp` (dispatching concrete C++ `delete` by `DispatcherKind`)
+            /// after it has been unlinked from the deferred deletion queue.
+            ///
+            /// # Safety
+            ///
+            /// The caller must ensure:
+            ///
+            /// * `disp` is the offset-0 `Dispatcher` pointer of a concrete C++ dispatcher
+            ///   allocation (whose provenance was exposed by `rust_dispatcher_init`).
+            /// * The object's reference count has reached zero, the caller owns it exclusively,
+            ///   and its embedded [`DeferredDeleteNode`] is unqueued.
+            /// * Ownership is consumed: neither `disp` nor any pointer or reference derived from
+            ///   it is used after this call.
+            /// * The calling CPU's current `Thread` pointer is initialized (after
+            ///   `construct_first_thread` / `create_idle_thread`) in blockable thread context
+            ///   (`!blocking_disallowed()`), with interrupts enabled once the scheduler is active
+            ///   on the calling CPU, and holds no spinlocks, `ChainLockTransaction`, or locks
+            ///   conflicting with `disp`'s destructor.
+            /// * Any `DeferredDeleteScope` installed on the calling thread has no aliasing Rust
+            ///   references (`&` or `&mut`), since concrete destructors may transitively drop
+            ///   other `Dispatcher`s (or `VmObject`s) and enqueue them via [`Recyclable::recycle`].
+            pub(crate) unsafe fn destroy_deferred(disp: NonNull<Self>) {
+                // Read `kind` while `*disp` is still alive, and drop the temporary `&Dispatcher`
+                // before passing the pointer to C++ `delete`.
+                // SAFETY: `disp` points to a live, uniquely owned `Dispatcher`.
+                let kind = unsafe { disp.as_ref().kind() };
+                // Recover whole-allocation provenance exposed by `rust_dispatcher_init` so C++
+                // `delete` has provenance over the enclosing concrete subclass allocation.
+                let raw = core::ptr::with_exposed_provenance_mut::<Self>(disp.as_ptr().addr());
+                paste::paste! {
+                    match kind {
+                        $(
+                            DispatcherKind::$kind => {
+                                // SAFETY: `kind` matches the concrete C++ subclass of `raw`, which
+                                // is uniquely owned at refcount 0 and will not be accessed again.
+                                unsafe {
+                                    super::dispatcher_ffi::[<cpp_ $kind:snake _dispatcher_delete>](
+                                        raw,
+                                    );
+                                }
+                            }
+                        )+
+                    }
+                }
+            }
         }
 
         // The facade of each kind describes objects of the kind's object type, and is the facade
@@ -1397,19 +1479,60 @@ fn kind_canary_failed(observed: u32) -> ! {
 }
 
 impl Dispatcher {
+    /// Initializes a [`Dispatcher`] in place with concrete `kind` and initial `signals`.
+    ///
+    /// # Safety
+    ///
+    /// Safe [`Dispatcher`] methods (such as `classify`, `downcast`, `get_lock`,
+    /// `get_related_koid`, `user_signal_self`, and `get_name`) and [`Recyclable::recycle`]
+    /// dispatch on `kind` to cast `&Dispatcher` to the concrete subclass facade or C++ deletion
+    /// routine. The caller must ensure either:
+    ///
+    /// - The returned [`PinInit`] initializes offset-0 storage of a pinned, live concrete C++
+    ///   dispatcher allocation matching `kind` whose whole-allocation provenance has been exposed
+    ///   (for example via `expose_provenance`); or
+    /// - When used in tests on standalone `Dispatcher` storage without an enclosing concrete
+    ///   subclass allocation, no concrete facade/state-accessing methods or
+    ///   [`Recyclable::recycle`] are ever invoked on the initialized [`Dispatcher`].
+    #[inline]
+    pub(super) unsafe fn init(
+        kind: DispatcherKind,
+        signals: zx_signals_t,
+    ) -> impl PinInit<Self, Infallible> {
+        let canary = kDispatcherKindCanaryMagic | kind as u32;
+        pin_init!(Self {
+            ref_count: RefCounted::new(),
+            kind_canary: UnsafeCell::new(canary),
+            koid: UnsafeCell::new(crate::kernel::koid::generate()),
+            handle_count: AtomicU32::new(0),
+            signals: AtomicU32::new(signals),
+            observers <- UnsafeCell::pin_init(DoublyLinkedList::new()),
+            delete_node: DeferredDeleteNode::new(),
+            _: {
+                // The creation counter is bumped only when the initializer is applied: a `PinInit`
+                // dropped without being applied would otherwise count a create with no matching
+                // destroy.
+                DISPATCHER_CREATE_COUNT.add(1);
+            },
+        })
+    }
+
     /// Reads the raw 32-bit kind canary of this `Dispatcher`.
     #[inline]
     fn read_kind_canary(&self) -> u32 {
-        // SAFETY: `self.kind_canary` is initialized in C++ `Dispatcher::Dispatcher()` and is only
-        // mutated in `~DispatcherKindCanary()` during exclusive destruction, so reading it from a
-        // live `&self` never races with a write.
+        // SAFETY: `self.kind_canary` is initialized in `Dispatcher::init()` and is only mutated in
+        // `Dispatcher::drop()` during exclusive destruction, so reading it from a live `&self`
+        // never races with a write.
         unsafe { *self.kind_canary.get() }
     }
 
     /// Asserts that this dispatcher's kind canary magic is intact.
     #[inline]
     fn assert_kind_canary(&self) {
-        let value = self.read_kind_canary();
+        // SAFETY: `self.kind_canary` is initialized in `Dispatcher::init()` and is only mutated in
+        // `Dispatcher::drop()` during exclusive destruction. A volatile load matches
+        // `fbl::Canary::assert` so the check is never elided on teardown or corruption checks.
+        let value = unsafe { self.kind_canary.get().read_volatile() };
         if DispatcherKind::raw_from_canary(value).is_none() {
             kind_canary_failed(value);
         }
@@ -1469,49 +1592,40 @@ impl Dispatcher {
         unsafe { &*core::ptr::from_ref(self).cast::<T>() }
     }
 
+    /// Decrements the intrusive reference count of `disp` through a raw pointer, returning `true`
+    /// if the count reached zero and the caller now holds unique ownership to recycle `disp`.
+    ///
+    /// Takes a raw pointer rather than `&self` so no `&Dispatcher` function-entry protector
+    /// survives past the atomic decrement if another thread concurrently drops the final reference
+    /// and frees the enclosing dispatcher before this function returns.
+    ///
+    /// # Safety
+    ///
+    /// - `disp` must be non-null, properly aligned, and point to a live, initialized
+    ///   [`Dispatcher`] that remains live until the atomic decrement completes.
+    /// - The caller must own one logical reference to `disp` (transferring it into this call) and
+    ///   must not access `disp` through that reference afterwards unless this call returns `true`,
+    ///   in which case the caller now holds unique ownership and is responsible for recycling
+    ///   `disp`.
+    #[must_use = "Release must be checked to determine if the object should be recycled"]
+    #[inline]
+    pub(super) unsafe fn release_raw(disp: *const Self) -> bool {
+        // SAFETY: Caller guarantees `disp` is non-null, properly aligned, and points to a live,
+        // initialized `Dispatcher` until the atomic decrement completes, and transfers ownership
+        // of one logical reference into this call.
+        unsafe { RefCounted::release_raw(&raw const (*disp).ref_count) }
+    }
+
     /// Returns a pointer to `disp`'s embedded [`DeferredDeleteNode`].
     ///
     /// # Safety
     ///
-    /// `disp` must be the C++ `Dispatcher` base-subobject pointer of a valid, live `Dispatcher`.
+    /// `disp` must point to a valid, live `Dispatcher`.
     #[inline]
     pub(crate) unsafe fn delete_node_raw(disp: NonNull<Self>) -> NonNull<DeferredDeleteNode> {
-        // SAFETY: Caller guarantees `disp` is the base-subobject pointer of a valid, live
-        // `Dispatcher`.
-        unsafe { cpp_dispatcher_get_delete_node(disp) }
-    }
-
-    /// Destroys and frees `disp` (C++ `delete disp` through the virtual `~Dispatcher`) after it
-    /// has been unlinked from the deferred deletion queue.
-    ///
-    /// # Safety
-    ///
-    /// The caller must ensure:
-    ///
-    /// * `disp` is the `Dispatcher` base-subobject pointer that `Dispatcher::fbl_recycle` passed
-    ///   (as `this`) to `DeferredDeleter::EnqueueDispatcher`, for an object allocated with a C++
-    ///   new-expression, so that `delete` through the virtual `~Dispatcher` is valid.
-    /// * The object's reference count has reached zero, the caller owns it exclusively, and its
-    ///   embedded [`DeferredDeleteNode`] is unqueued.
-    /// * Ownership is consumed: neither `disp` nor any pointer or reference derived from it is
-    ///   used after this call.
-    /// * The calling CPU's current `Thread` pointer is initialized (after `construct_first_thread`
-    ///   / `create_idle_thread`) in blockable thread context (`!blocking_disallowed()`), with
-    ///   interrupts enabled once the scheduler is active on the calling CPU, and holds no
-    ///   spinlocks, `ChainLockTransaction`, or locks conflicting with `disp`'s destructor.
-    /// * Any `DeferredDeleteScope` installed on the calling thread has no aliasing Rust references
-    ///   (`&` or `&mut`), since `~Dispatcher` may transitively drop other `Dispatcher`s and
-    ///   enqueue them via `Dispatcher::fbl_recycle`.
-    #[inline]
-    pub(crate) unsafe fn destroy_deferred(disp: NonNull<Self>) {
-        // SAFETY: Caller guarantees `disp` is the uniquely owned (`refcount == 0`), unqueued
-        // base-subobject pointer of a C++ new-expression allocation, relinquishes it here, runs on
-        // an initialized current `Thread` pointer in blockable thread context with interrupts
-        // enabled (once the scheduler is active on the calling CPU) and no spinlocks,
-        // `ChainLockTransaction`, or conflicting locks held, and holds no aliasing Rust references
-        // (`&` or `&mut`) to any installed `DeferredDeleteScope` (required if `~Dispatcher`
-        // transitively enqueues another `Dispatcher`).
-        unsafe { cpp_dispatcher_destroy_deferred(disp) };
+        // SAFETY: Caller guarantees `disp` points to a valid, live `Dispatcher`, so its
+        // `delete_node` field pointer is in-bounds and non-null.
+        unsafe { NonNull::new_unchecked(&raw mut (*disp.as_ptr()).delete_node) }
     }
 
     /// Returns the ZX object type of this Dispatcher.
@@ -1525,11 +1639,11 @@ impl Dispatcher {
         // In debug builds, `self.kind()` validates both the 24-bit canary magic and that the low
         // byte is a known `DispatcherKind` (catching corruption or C++/Rust enum drift). In
         // release builds, `get_type()` sits on hot handle-lookup paths, so we check only the magic
-        // prefix (matching C++ `DispatcherKindCanary::kind()`) and mask the low byte directly to
-        // avoid the `FROM_RAW` table lookup and extra branch. Both branches produce the same
-        // `zx_obj_type_t` for any valid `Dispatcher` because every `DispatcherKind` stores its
-        // object type in the `kDispatcherKindObjTypeMask` bits and `DispatcherKind::obj_type()`
-        // extracts those exact bits.
+        // prefix and mask the low byte directly to avoid the `FROM_RAW` table lookup and extra
+        // branch. Both branches produce the same `zx_obj_type_t` for any valid `Dispatcher`
+        // because every `DispatcherKind` stores its object type in the
+        // `kDispatcherKindObjTypeMask` bits and `DispatcherKind::obj_type()` extracts those exact
+        // bits.
         if cfg!(debug_assertions) {
             self.kind().obj_type()
         } else {
@@ -1544,8 +1658,7 @@ impl Dispatcher {
     /// Returns the kernel object ID (KOID) of this Dispatcher.
     #[inline]
     pub fn get_koid(&self) -> zx_types::zx_koid_t {
-        // SAFETY: `self.koid` is initialized in C++ `Dispatcher::Dispatcher()` and never mutated
-        // thereafter.
+        // SAFETY: `self.koid` is initialized in `Dispatcher::init()` and never mutated thereafter.
         unsafe { *self.koid.get() }
     }
 
@@ -1833,10 +1946,9 @@ impl Dispatcher {
         (removed, signals)
     }
 
-    /// Returns whether this dispatcher can be viewed as the facade `T`, like the C++
-    /// `DownCastDispatcher<T>` check: every dispatcher is a `Dispatcher` (`T::TYPE` is `None`),
-    /// and a dispatcher is any other facade `T` if its object type matches `T::TYPE`. So a memory
-    /// stall event is an `EventDispatcher`.
+    /// Returns whether this dispatcher can be viewed as the facade `T`: every dispatcher is a
+    /// `Dispatcher` (`T::TYPE` is `None`), and a dispatcher is any other facade `T` if its object
+    /// type matches `T::TYPE`. So a memory stall event is an `EventDispatcher`.
     ///
     /// Every safe cast of a `Dispatcher` to a facade, in [`Dispatcher::downcast`] and the handle
     /// table lookups, checks this.
@@ -2219,9 +2331,10 @@ impl Dispatcher {
 
 impl sealed::Sealed for Dispatcher {}
 
-// SAFETY: `Dispatcher` is the `#[repr(C, align(8))]` base struct mirroring C++ `Dispatcher`,
-// `TYPE` is `None` (allowed only for `Dispatcher`), `LockClass` is `()` (no lock token is
-// exposed on the base type), and `dispatcher(&self)` returns `core::ptr::from_ref(self)`.
+// SAFETY: `Dispatcher` is the `#[repr(C, align(8))]` base struct embedded at offset 0 of every
+// concrete C++ dispatcher, `TYPE` is `None` (allowed only for `Dispatcher`), `LockClass` is `()`
+// (no lock token is exposed on the base type), and `dispatcher(&self)` returns
+// `core::ptr::from_ref(self)`.
 unsafe impl DispatcherOps for Dispatcher {
     type LockClass = ();
     // Every dispatcher is a `Dispatcher`, whatever its object type.
@@ -2861,19 +2974,26 @@ mod tests {
 #[unittest::suite(name = "dispatcher")]
 mod kind_tests {
     use super::{Dispatcher, DispatcherImpl, DispatcherKind, DispatcherRef, DispatcherVisitor};
+    use crate::kernel::deferred_deleter::{self, DeferredDeleteGuard, DeferredDeleteScope};
     use crate::object::dispatcher_ffi::rust_dispatcher_on_zero_handles;
     use crate::object::resource_dispatcher::ResourceStorage;
     use crate::object::virtual_interrupt_dispatcher::VirtualInterruptDispatcher;
     use crate::object::{
         ChannelDispatcher, ClockDispatcher, CounterDispatcher, EventDispatcher,
         EventPairDispatcher, FifoDispatcher, HandleOwner, IoBufferDispatcher, JobDispatcher,
-        PagerDispatcher, PortDispatcher, ProcessDispatcher, ResourceDispatcher, SocketDispatcher,
-        ThreadDispatcher, get_root_job_dispatcher,
+        KernelHandle, PagerDispatcher, PortDispatcher, ProcessDispatcher, ResourceDispatcher,
+        SocketDispatcher, ThreadDispatcher, get_root_job_dispatcher,
     };
-    use object_constants_rs::{kDispatcherKindCanaryMagic, kDispatcherKindCanaryMagicMask};
-    use pin_init::stack_pin_init;
+    use core::mem::MaybeUninit;
+    use core::ptr::NonNull;
+    use fbl::{HasRefCount, Recyclable, RefPtr};
+    use object_constants_rs::{
+        kDispatcherKindCanaryMagic, kDispatcherKindCanaryMagicMask, kDispatcherKindCanaryOffset,
+    };
+    use pin_init::{PinInit, stack_pin_init};
     use unittest::{
-        expect_eq, expect_err, expect_false, expect_ok, expect_true, subtest, unwrap_ok,
+        assert_eq, assert_false, assert_true, expect_eq, expect_err, expect_false, expect_ok,
+        expect_true, subtest, unwrap_ok,
     };
     use zerocopy::FromZeros;
     use zx_status::Status;
@@ -3387,5 +3507,195 @@ mod kind_tests {
         expect_eq!(1, disp2.current_handle_count());
         drop(handle);
         expect_eq!(0, disp2.current_handle_count());
+    }
+
+    /// Tests iterative teardown of a deep `JobDispatcher` chain without an active scope.
+    #[test]
+    fn iterative_teardown_deep_job_chain() {
+        assert_false!(deferred_deleter::tests::has_active_scope());
+
+        let root = get_root_job_dispatcher();
+        let (anchor, _rights) = unwrap_ok!(JobDispatcher::create(0, root.clone()));
+        let anchor_disp: &Dispatcher = anchor.dispatcher();
+        expect_true!(has_signals(anchor_disp, zx_types::ZX_JOB_NO_JOBS));
+
+        // Build a chain down to `max_height == 0`, dropping each intermediate `KernelHandle` so
+        // only each child's parent `RefPtr` keeps its ancestor alive.
+        let mut parent = anchor.dispatcher().clone();
+        let mut depth = 0usize;
+        let mut leaf_handle = None;
+        while let Ok((child, _child_rights)) = JobDispatcher::create(0, parent.clone()) {
+            parent = child.dispatcher().clone();
+            leaf_handle = Some(child);
+            depth += 1;
+        }
+        expect_true!(depth >= 16);
+        expect_false!(has_signals(anchor_disp, zx_types::ZX_JOB_NO_JOBS));
+
+        // Drop the extra `RefPtr` held in `parent`, then drop the sole leaf handle so teardown
+        // cascades up through every intermediate job iteratively.
+        drop(parent);
+        drop(leaf_handle);
+
+        expect_true!(has_signals(anchor_disp, zx_types::ZX_JOB_NO_JOBS));
+    }
+
+    /// Tests deferred teardown of a deep `JobDispatcher` chain inside an active scope.
+    #[test]
+    fn iterative_teardown_deep_job_chain_deferred_scope() {
+        assert_false!(deferred_deleter::tests::has_active_scope());
+
+        let root = get_root_job_dispatcher();
+        let (anchor, _rights) = unwrap_ok!(JobDispatcher::create(0, root.clone()));
+        let anchor_disp: &Dispatcher = anchor.dispatcher();
+        expect_true!(has_signals(anchor_disp, zx_types::ZX_JOB_NO_JOBS));
+
+        let mut parent = anchor.dispatcher().clone();
+        let mut depth = 0usize;
+        let mut leaf_handle = None;
+        while let Ok((child, _child_rights)) = JobDispatcher::create(0, parent.clone()) {
+            parent = child.dispatcher().clone();
+            leaf_handle = Some(child);
+            depth += 1;
+        }
+        expect_true!(depth >= 16);
+        expect_false!(has_signals(anchor_disp, zx_types::ZX_JOB_NO_JOBS));
+
+        {
+            let mut scope = MaybeUninit::<DeferredDeleteScope>::uninit();
+            // SAFETY: `scope` is a fresh stack slot not active on any thread, this kernel unit
+            // test runs on an initialized `Thread` in blockable thread context with interrupts
+            // enabled and no locks held, and `guard` is dropped before `scope` goes out of scope.
+            let _guard = unsafe { DeferredDeleteGuard::enter(&mut scope) };
+            expect_true!(deferred_deleter::tests::has_active_scope());
+
+            drop(parent);
+            drop(leaf_handle);
+
+            // While the outer `DeferredDeleteScope` is active, queued jobs have not yet been
+            // destroyed, so `anchor` still sees its child job.
+            expect_false!(has_signals(anchor_disp, zx_types::ZX_JOB_NO_JOBS));
+        }
+
+        // Exiting the scope drains the entire chain iteratively.
+        expect_false!(deferred_deleter::tests::has_active_scope());
+        expect_true!(has_signals(anchor_disp, zx_types::ZX_JOB_NO_JOBS));
+    }
+
+    /// Tests `Dispatcher::init`, refcounting/upgrade lifecycle, and canary zeroing in `PinnedDrop`.
+    #[test]
+    fn refcount_and_canary_lifecycle() {
+        // SAFETY: This test exercises only `Dispatcher` base methods (`kind`, `get_type`,
+        // `get_koid`, `current_handle_count`, `read_kind_canary`, and `RefCounted` operations) on
+        // standalone stack storage and never invokes concrete facade/state-accessing methods or
+        // `Recyclable::recycle`.
+        let disp_init = unsafe { Dispatcher::init(DispatcherKind::Event, ZX_USER_SIGNAL_0) };
+        stack_pin_init!(let disp_pin = disp_init);
+        let disp: &Dispatcher = &disp_pin;
+
+        expect_eq!(DispatcherKind::Event, disp.kind());
+        expect_eq!(ZX_OBJ_TYPE_EVENT, disp.get_type());
+        expect_true!(disp.get_koid() != ZX_KOID_INVALID);
+        expect_eq!(0, disp.current_handle_count());
+        expect_eq!(
+            kDispatcherKindCanaryMagic | DispatcherKind::Event as u32,
+            disp.read_kind_canary()
+        );
+
+        // SAFETY: `disp` was freshly initialized above and has not yet been adopted.
+        unsafe { disp.ref_count().adopt() };
+        assert_eq!(1, disp.ref_count().ref_count_debug());
+
+        RefPtr::add_ref(disp);
+        assert_eq!(2, disp.ref_count().ref_count_debug());
+
+        // SAFETY: `disp` is live on this stack frame and this test owns the two logical references
+        // from `adopt()` and `add_ref()`.
+        assert_false!(unsafe { Dispatcher::release_raw(disp) });
+        assert_eq!(1, disp.ref_count().ref_count_debug());
+        // SAFETY: `disp` is live on this stack frame and this test owns the remaining logical
+        // reference.
+        assert_true!(unsafe { Dispatcher::release_raw(disp) });
+        assert_eq!(0, disp.ref_count().ref_count_debug());
+
+        // Exercise `RefPtr::make_ref_ptr_upgrade_from_raw` on a heap-allocated `EventDispatcher`
+        // cast to `Dispatcher`, using raw pointers derived from `RefPtr::as_ptr` and
+        // `RefPtr::into_raw` so whole-allocation provenance and `Dispatcher::recycle`
+        // compatibility hold.
+        let (event, _rights) = unwrap_ok!(EventDispatcher::create());
+        let event_disp: RefPtr<Dispatcher> = event.cast().release();
+        assert_eq!(1, event_disp.ref_count().ref_count_debug());
+
+        let raw_live = RefPtr::as_ptr(&event_disp);
+        // SAFETY: `raw_live` comes from `RefPtr::as_ptr` on a live heap-allocated
+        // `EventDispatcher` cast to `Dispatcher`, carries whole-allocation provenance, is
+        // allocated compatibly with `Dispatcher::recycle`, and `event_disp` keeps `*raw_live`
+        // alive for the duration of the call.
+        let upgraded = unsafe { RefPtr::make_ref_ptr_upgrade_from_raw(raw_live) };
+        assert_true!(upgraded.is_some());
+        assert_eq!(2, event_disp.ref_count().ref_count_debug());
+        drop(upgraded);
+        assert_eq!(1, event_disp.ref_count().ref_count_debug());
+
+        // Drop the sole refcount to 0 without recycling yet, verify upgrade returns `None`, then
+        // recycle the heap allocation via `Dispatcher::recycle`.
+        let raw_zero = RefPtr::into_raw(event_disp);
+        // SAFETY: `raw_zero` came from `RefPtr::into_raw` on the sole `RefPtr`, so it is non-null,
+        // properly aligned, and points to a live `Dispatcher` whose single logical reference this
+        // test owns and transfers into `release_raw()`.
+        assert_true!(unsafe { Dispatcher::release_raw(raw_zero) });
+        let mut recycle_guard = zr::defer(|| {
+            // SAFETY: `raw_zero` came from `RefPtr::into_raw` on a heap-allocated
+            // `EventDispatcher` cast to `Dispatcher` (non-null, whole-allocation provenance), and
+            // `release_raw()` returned `true` above so this test holds unique ownership
+            // (`refcount == 0`) with an unqueued `delete_node`. This kernel unit test runs on an
+            // initialized `Thread` in blockable context with interrupts enabled and no locks held.
+            unsafe {
+                <Dispatcher as Recyclable>::recycle(NonNull::new_unchecked(raw_zero.cast_mut()));
+            }
+        });
+        // SAFETY: `raw_zero` remains valid and live until `recycle_guard` runs.
+        assert_eq!(0, unsafe { (*raw_zero).ref_count().ref_count_debug() });
+        // SAFETY: `raw_zero` came from `RefPtr::into_raw` on a live heap-allocated
+        // `EventDispatcher` cast to `Dispatcher`, carries whole-allocation provenance, is
+        // allocated compatibly with `Dispatcher::recycle`, and remains live until `recycle_guard`
+        // runs.
+        let failed_upgrade = unsafe { RefPtr::make_ref_ptr_upgrade_from_raw(raw_zero) };
+        if failed_upgrade.is_some() {
+            // Avoid double-recycling if `failed_upgrade` unexpectedly took ownership.
+            recycle_guard.cancel();
+        }
+        assert_true!(failed_upgrade.is_none());
+        drop(recycle_guard);
+
+        // Dropping a `Dispatcher` in place must assert and zero its kind canary.
+        let mut storage = MaybeUninit::<Dispatcher>::uninit();
+        // SAFETY:
+        // - This test drops `storage` directly via `assume_init_drop` without ever invoking
+        //   concrete facade/state-accessing methods or `Recyclable::recycle`, satisfying
+        //   `Dispatcher::init`.
+        // - `__pinned_init` is used directly because `InPlaceWrite::write_pin_init` requires
+        //   `&'static mut MaybeUninit<T>`. `storage` stays pinned on this stack frame until
+        //   `assume_init_drop` below.
+        let Ok(()) = unsafe {
+            Dispatcher::init(DispatcherKind::Event, 0).__pinned_init(storage.as_mut_ptr())
+        };
+        // SAFETY: `storage` was initialized above, has no observers or list links, and is not
+        // accessed as an initialized `Dispatcher` again.
+        unsafe { storage.assume_init_drop() };
+        let canary_ptr =
+            storage.as_ptr().cast::<u8>().wrapping_add(kDispatcherKindCanaryOffset).cast::<u32>();
+        // SAFETY: `storage` is still live on the stack and `Dispatcher::drop` wrote `0` to the
+        // 4-byte `kind_canary` field with `write_volatile`.
+        expect_eq!(0, unsafe { canary_ptr.read_volatile() });
+
+        // Also exercise concrete deletion through `RefPtr<Dispatcher>` for `MemoryStallEvent`.
+        let (stall, _rights) = unwrap_ok!(EventDispatcher::create_memory_stall(
+            ZX_SYSTEM_MEMORY_STALL_SOME,
+            1_000_000,
+            1_000_000_000,
+        ));
+        let stall_base: KernelHandle<Dispatcher> = stall.cast();
+        drop(stall_base);
     }
 }

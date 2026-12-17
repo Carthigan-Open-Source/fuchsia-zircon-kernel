@@ -11,6 +11,7 @@
 #include <sys/types.h>
 #include <zircon/types.h>
 
+#include <fbl/macros.h>
 #include <kernel/ffi.h>
 #include <object/dispatcher.h>
 #include <object/handle.h>
@@ -19,6 +20,7 @@ class BusTransactionInitiatorDispatcher;
 class PinnedMemoryTokenDispatcher;
 
 extern "C" {
+void cpp_pinned_memory_token_dispatcher_delete(Dispatcher* disp);
 zx_status_t cpp_pinned_memory_token_dispatcher_create(
     const void* bti, ffi::Uninitialized<KernelHandle<PinnedMemoryTokenDispatcher>>* handle_out);
 
@@ -28,15 +30,13 @@ void rust_pinned_memory_token_dispatcher_state_init(void* state,
 void rust_pinned_memory_token_dispatcher_state_destroy(void* state);
 }
 
-class PinnedMemoryTokenDispatcher final : public Dispatcher,
-                                          public fbl::Recyclable<PinnedMemoryTokenDispatcher> {
+class PinnedMemoryTokenDispatcher final : private fbl::Recyclable<PinnedMemoryTokenDispatcher> {
+  DECLARE_DISPATCHER(PinnedMemoryTokenDispatcher)
+
  public:
-  ~PinnedMemoryTokenDispatcher() final;
+  ~PinnedMemoryTokenDispatcher();
 
  private:
-  friend class fbl::Recyclable<PinnedMemoryTokenDispatcher>;
-  void fbl_recycle() { Dispatcher::fbl_recycle(); }
-
   friend zx_status_t cpp_pinned_memory_token_dispatcher_create(
       const void* bti, ffi::Uninitialized<KernelHandle<PinnedMemoryTokenDispatcher>>* handle_out);
 

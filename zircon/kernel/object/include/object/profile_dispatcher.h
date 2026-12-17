@@ -16,17 +16,19 @@
 
 class ProfileDispatcher;
 
-extern "C" zx_status_t cpp_profile_dispatcher_create(
+extern "C" {
+zx_status_t cpp_profile_dispatcher_create(
     void* parsed_info, ffi::Uninitialized<KernelHandle<ProfileDispatcher>>* handle_out);
+void cpp_profile_dispatcher_delete(Dispatcher* disp);
+}
 
-class ProfileDispatcher final : public Dispatcher, public fbl::Recyclable<ProfileDispatcher> {
+class ProfileDispatcher final : private fbl::Recyclable<ProfileDispatcher> {
+  DECLARE_DISPATCHER(ProfileDispatcher)
+
  public:
-  ~ProfileDispatcher() final;
+  ~ProfileDispatcher();
 
  private:
-  friend class fbl::Recyclable<ProfileDispatcher>;
-  void fbl_recycle() { Dispatcher::fbl_recycle(); }
-
   friend zx_status_t cpp_profile_dispatcher_create(
       void* parsed_info, ffi::Uninitialized<KernelHandle<ProfileDispatcher>>* handle_out);
   explicit ProfileDispatcher(void* parsed_info);

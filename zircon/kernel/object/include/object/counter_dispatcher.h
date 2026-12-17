@@ -17,18 +17,18 @@
 class CounterDispatcher;
 
 extern "C" {
+void cpp_counter_dispatcher_delete(Dispatcher* disp);
 zx_status_t cpp_counter_dispatcher_create(
     ffi::Uninitialized<KernelHandle<CounterDispatcher>>* handle_out);
 }
 
-class CounterDispatcher final : public Dispatcher, public fbl::Recyclable<CounterDispatcher> {
+class CounterDispatcher final : private fbl::Recyclable<CounterDispatcher> {
+  DECLARE_DISPATCHER(CounterDispatcher)
+
  public:
-  ~CounterDispatcher() override;
+  ~CounterDispatcher();
 
  private:
-  friend class fbl::Recyclable<CounterDispatcher>;
-  void fbl_recycle() { Dispatcher::fbl_recycle(); }
-
   friend zx_status_t cpp_counter_dispatcher_create(
       ffi::Uninitialized<KernelHandle<CounterDispatcher>>*);
   CounterDispatcher();

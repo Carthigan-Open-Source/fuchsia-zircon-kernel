@@ -19,8 +19,6 @@ source_set("object") {
     "counter_dispatcher.cc",
     "counter_dispatcher_ffi.cc",
     "diagnostics.cc",
-    "dispatcher.cc",
-    "dispatcher_ffi.cc",
     "event_dispatcher.cc",
     "event_dispatcher_ffi.cc",
     "event_pair_dispatcher.cc",
@@ -71,7 +69,6 @@ source_set("object") {
     "//zircon/kernel/dev/iommu",
     "//zircon/kernel/hypervisor",
     "//zircon/kernel/lib/arch",
-    "//zircon/kernel/lib/counters",
     "//zircon/kernel/lib/fasttime:headers",
     "//zircon/kernel/lib/fbl",
     "//zircon/kernel/lib/kconcurrent",
@@ -102,7 +99,7 @@ source_set("kernel-tests") {
 library_headers("headers") {
   headers = []
   public_deps = [
-    # <object/dispatcher.h> has #include <ktl/unique_ptr.h>.
+    # <object/handle.h> has #include <ktl/utility.h>.
     "//zircon/kernel/lib/ktl:headers",
 
     # <object/log_dispatcher.h> and <object/counter_dispatcher.h> have #include

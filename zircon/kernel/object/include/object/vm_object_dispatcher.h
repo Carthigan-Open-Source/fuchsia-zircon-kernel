@@ -22,6 +22,7 @@
 class VmObjectDispatcher;
 
 extern "C" {
+void cpp_vm_object_dispatcher_delete(Dispatcher* disp);
 zx_status_t cpp_vm_object_dispatcher_create(
     VmObject* raw_vmo, StreamSizeManager* raw_ssm, uint32_t initial_mutability,
     ffi::Uninitialized<KernelHandle<VmObjectDispatcher>>* out_handle);
@@ -38,7 +39,9 @@ const fbl::RefPtr<VmObject>* rust_vm_object_dispatcher_get_vmo(const VmObjectDis
 void rust_vm_object_dispatcher_on_zero_child(VmObjectDispatcher* disp);
 }
 
-class VmObjectDispatcher final : public Dispatcher, public fbl::Recyclable<VmObjectDispatcher> {
+class VmObjectDispatcher final : private fbl::Recyclable<VmObjectDispatcher> {
+  DECLARE_DISPATCHER(VmObjectDispatcher)
+
  public:
   // LINT.IfChange(InitialMutability)
   enum class InitialMutability : uint32_t {  // NOLINT(performance-enum-size)
@@ -47,14 +50,11 @@ class VmObjectDispatcher final : public Dispatcher, public fbl::Recyclable<VmObj
   };
   // LINT.ThenChange(//zircon/kernel/object/vm_object_dispatcher.rs:InitialMutability)
 
-  ~VmObjectDispatcher() final;
+  ~VmObjectDispatcher();
 
   const fbl::RefPtr<VmObject>& vmo() const { return *rust_vm_object_dispatcher_get_vmo(this); }
 
  private:
-  friend class fbl::Recyclable<VmObjectDispatcher>;
-  void fbl_recycle() { Dispatcher::fbl_recycle(); }
-
   friend zx_status_t cpp_vm_object_dispatcher_create(
       VmObject* raw_vmo, StreamSizeManager* raw_ssm, uint32_t initial_mutability,
       ffi::Uninitialized<KernelHandle<VmObjectDispatcher>>* out_handle);

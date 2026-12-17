@@ -36,13 +36,14 @@ allocation in C++ classes. It contains a single `next` word:
 * `null` (`0`) when the object is the tail of a `DeferredDeleteScope`.
 * A tagged pointer to the next queued object otherwise.
 
-In `Dispatcher` the node occupies the word that the list node of the previous
-per-thread deleter used, and in `VmObject` it replaces the embedded word of the
-previous deferred deleter, so `sizeof(Dispatcher)` and `sizeof(VmObject)` are
-unchanged. Debug assertions verify that nodes are never double-enqueued or
-destroyed while still linked; in release builds `DeferredDeleteNode::take_next`
-only reads `next` and skips the dead `UNQUEUED` write right before destroying
-the object.
+In the 40-byte Rust `Dispatcher` (embedded in C++ concrete dispatchers via
+`DispatcherStorage`) the node occupies the word that the list node of the
+previous per-thread deleter used without adding size overhead, and in `VmObject`
+it replaces the embedded word of the previous deferred deleter, so
+`sizeof(VmObject)` is unchanged. Debug assertions verify that nodes are never
+double-enqueued or destroyed while still linked; in release builds
+`DeferredDeleteNode::take_next` only reads `next` and skips the dead `UNQUEUED`
+write right before destroying the object.
 
 ### Pointer Tagging (`DeferredDeleteKind`)
 
@@ -146,12 +147,13 @@ released.
 
 When the last reference to a `Dispatcher` or `VmObject` is dropped from either
 C++ (`fbl::RefPtr<T>`, `KernelHandle<T>`) or Rust (`fbl::RefPtr<T>`),
-`Dispatcher::fbl_recycle()` invokes `DeferredDeleter::EnqueueDispatcher` and
-`VmObject::fbl_recycle()` forwards via `rust_vm_object_recycle` to
+`<Dispatcher as Recyclable>::recycle` (invoked directly from Rust or via
+`rust_dispatcher_recycle` from C++) calls `deferred_deleter::enqueue_dispatcher`
+and `VmObject::fbl_recycle()` forwards via `rust_vm_object_recycle` to
 `<VmObject as Recyclable>::recycle` (`deferred_deleter::enqueue_vm_object`). All
-C++ `Dispatcher` subclasses (verified at compile time by
-`DISPATCHER_VERIFY_OFFSET`) inherit `fbl::Recyclable<Derived>` and forward
-`fbl_recycle()` to the base class so typed `RefPtr<Derived>` drops always route
+concrete C++ dispatcher classes declare `fbl::Recyclable<Class>` via
+`DECLARE_DISPATCHER(Class)` (with `MemoryStallEventDispatcher` forwarding to
+`EventDispatcher::fbl_recycle()`) so typed `RefPtr<Class>` drops always route
 through deferred recycling. For `VmObject`, both Rust `VmObjectPaged` and Rust
 `VmObjectPhysical` embed `VmObject` at offset 0 and share its single reference
 count; the C++ `VmObject` facade deletes its constructor and destructor, and
@@ -189,11 +191,11 @@ while keeping the scope registered on `Thread`:
 1. Unlink the head node, resetting its `next` field to `UNQUEUED` in debug
    builds (and updating `tail` back to `&head` if the queue becomes empty).
 2. Destroy the object according to the pointer's `DeferredDeleteKind` tag. A
-   `Dispatcher` is destroyed by `Dispatcher::destroy_deferred`, which runs a
-   C++ `delete` through the `Dispatcher` base pointer and its virtual
-   destructor. A `VmObject` is destroyed by `VmObject::destroy_deferred`, which
-   dispatches by `is_paged()` to `VmObjectPaged::destroy_deferred` or
-   `VmObjectPhysical::destroy_deferred` without re-entering `fbl_recycle()`.
+   `Dispatcher` is destroyed by `Dispatcher::destroy_deferred`, which dispatches
+   concrete C++ `delete` by `DispatcherKind`. A `VmObject` is destroyed by
+   `VmObject::destroy_deferred`, which dispatches by `is_paged()` to
+   `VmObjectPaged::destroy_deferred` or `VmObjectPhysical::destroy_deferred`
+   without re-entering `fbl_recycle()`.
 3. Any child or peer references dropped by that destructor append to `tail` and
    are processed by subsequent iterations of the same flat loop.
 

@@ -11,9 +11,11 @@ void rust_sampler_dispatcher_state_init(void* state, void* disp);
 void rust_sampler_dispatcher_state_destroy(void* state);
 }  // extern "C"
 
-SamplerDispatcher::SamplerDispatcher() : Dispatcher(DispatcherKind::kSampler, 0) {
+SamplerDispatcher::SamplerDispatcher() : dispatcher_storage_(DispatcherKind::kSampler, 0) {
   DISPATCHER_VERIFY_OFFSET(SamplerDispatcher, kSamplerDispatcherStateOffset);
   rust_sampler_dispatcher_state_init(&opaque_storage_, this);
 }
 
 IMPLEMENT_DISPATCHER_RUST_STATE(SamplerDispatcher, rust_sampler_dispatcher_state_destroy)
+
+IMPLEMENT_DISPATCHER_DELETE(SamplerDispatcher, cpp_sampler_dispatcher_delete)

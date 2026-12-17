@@ -18,6 +18,7 @@
 class VmAddressRegionDispatcher;
 
 extern "C" {
+void cpp_vm_address_region_dispatcher_delete(Dispatcher* disp);
 zx_status_t cpp_vmar_dispatcher_create(
     VmAddressRegion* vmar, arch_mmu_flags_t base_arch_mmu_flags,
     ffi::Uninitialized<KernelHandle<VmAddressRegionDispatcher>>* handle_out);
@@ -29,15 +30,13 @@ void rust_vm_address_region_dispatcher_state_init(void* state,
 void rust_vm_address_region_dispatcher_state_destroy(void* state);
 }
 
-class VmAddressRegionDispatcher final : public Dispatcher,
-                                        public fbl::Recyclable<VmAddressRegionDispatcher> {
+class VmAddressRegionDispatcher final : private fbl::Recyclable<VmAddressRegionDispatcher> {
+  DECLARE_DISPATCHER(VmAddressRegionDispatcher)
+
  public:
-  ~VmAddressRegionDispatcher() final;
+  ~VmAddressRegionDispatcher();
 
  private:
-  friend class fbl::Recyclable<VmAddressRegionDispatcher>;
-  void fbl_recycle() { Dispatcher::fbl_recycle(); }
-
   friend zx_status_t cpp_vmar_dispatcher_create(
       VmAddressRegion* vmar, arch_mmu_flags_t base_arch_mmu_flags,
       ffi::Uninitialized<KernelHandle<VmAddressRegionDispatcher>>* handle_out);

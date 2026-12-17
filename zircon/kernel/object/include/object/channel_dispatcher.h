@@ -17,18 +17,18 @@
 class ChannelDispatcher;
 
 extern "C" {
+void cpp_channel_dispatcher_delete(Dispatcher* disp);
 zx_status_t cpp_channel_dispatcher_create(
     void* holder, ffi::Uninitialized<KernelHandle<ChannelDispatcher>>* handle_out);
 }  // extern "C"
 
-class ChannelDispatcher final : public Dispatcher, public fbl::Recyclable<ChannelDispatcher> {
+class ChannelDispatcher final : private fbl::Recyclable<ChannelDispatcher> {
+  DECLARE_DISPATCHER(ChannelDispatcher)
+
  public:
-  ~ChannelDispatcher() final;
+  ~ChannelDispatcher();
 
  private:
-  friend class fbl::Recyclable<ChannelDispatcher>;
-  void fbl_recycle() { Dispatcher::fbl_recycle(); }
-
   friend zx_status_t cpp_channel_dispatcher_create(
       void* holder, ffi::Uninitialized<KernelHandle<ChannelDispatcher>>* handle_out);
   explicit ChannelDispatcher(void* holder);

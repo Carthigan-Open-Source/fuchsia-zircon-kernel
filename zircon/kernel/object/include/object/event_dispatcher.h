@@ -19,13 +19,17 @@ class EventDispatcher;
 extern "C" {
 zx_status_t cpp_event_dispatcher_create(
     ffi::Uninitialized<KernelHandle<EventDispatcher>>* handle_out);
+void cpp_event_dispatcher_delete(Dispatcher* disp);
 zx_status_t cpp_memory_stall_event_dispatcher_create(
     uint32_t kind, ffi::Uninitialized<KernelHandle<EventDispatcher>>* out_handle);
+void cpp_memory_stall_event_dispatcher_delete(Dispatcher* disp);
 }
 
-class EventDispatcher : public Dispatcher, public fbl::Recyclable<EventDispatcher> {
+class EventDispatcher : private fbl::Recyclable<EventDispatcher> {
+  DECLARE_DISPATCHER(EventDispatcher)
+
  public:
-  ~EventDispatcher() override;
+  ~EventDispatcher();
 
   friend zx_status_t cpp_event_dispatcher_create(
       ffi::Uninitialized<KernelHandle<EventDispatcher>>* handle_out);
@@ -35,9 +39,6 @@ class EventDispatcher : public Dispatcher, public fbl::Recyclable<EventDispatche
   explicit EventDispatcher(DispatcherKind kind);
 
  private:
-  friend class fbl::Recyclable<EventDispatcher>;
-  void fbl_recycle() { Dispatcher::fbl_recycle(); }
-
   OpaqueStorage<kEventDispatcherStateSize, kEventDispatcherStateAlign> opaque_storage_;
 };
 
@@ -47,17 +48,22 @@ class EventDispatcher : public Dispatcher, public fbl::Recyclable<EventDispatche
 // Rust, which is also where the observer's callbacks land. See //zircon/kernel/object/
 // event_dispatcher.rs and //zircon/kernel/lib/stall/src/mod.rs.
 class MemoryStallEventDispatcher final : public EventDispatcher,
-                                         public fbl::Recyclable<MemoryStallEventDispatcher> {
+                                         private fbl::Recyclable<MemoryStallEventDispatcher> {
  public:
-  ~MemoryStallEventDispatcher() final;
+  ~MemoryStallEventDispatcher();
+
+  static MemoryStallEventDispatcher* FromDispatcher(Dispatcher* disp) {
+    static_assert(fbl::internal::has_fbl_recycle_v<MemoryStallEventDispatcher>);
+    return static_cast<MemoryStallEventDispatcher*>(EventDispatcher::FromDispatcher(disp));
+  }
 
  private:
   friend class fbl::Recyclable<MemoryStallEventDispatcher>;
-  void fbl_recycle() { Dispatcher::fbl_recycle(); }
-
   friend zx_status_t cpp_memory_stall_event_dispatcher_create(
       uint32_t kind, ffi::Uninitialized<KernelHandle<EventDispatcher>>* out_handle);
   explicit MemoryStallEventDispatcher(uint32_t kind);
+
+  void fbl_recycle() { EventDispatcher::fbl_recycle(); }
 
   OpaqueStorage<kMemoryStallEventDispatcherStateSize, kMemoryStallEventDispatcherStateAlign>
       opaque_storage_;

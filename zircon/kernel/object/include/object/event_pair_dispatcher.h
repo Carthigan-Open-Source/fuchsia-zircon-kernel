@@ -17,19 +17,19 @@
 class EventPairDispatcher;
 
 extern "C" {
+void cpp_event_pair_dispatcher_delete(Dispatcher* disp);
 zx_status_t cpp_event_pair_dispatcher_create(
     void* holder, ffi::Uninitialized<KernelHandle<EventPairDispatcher>>* handle_out);
 }  // extern "C"
 
-class EventPairDispatcher final : public Dispatcher, public fbl::Recyclable<EventPairDispatcher> {
+class EventPairDispatcher final : private fbl::Recyclable<EventPairDispatcher> {
+  DECLARE_DISPATCHER(EventPairDispatcher)
+
  public:
   explicit EventPairDispatcher(void* holder);
-  ~EventPairDispatcher() final;
+  ~EventPairDispatcher();
 
  private:
-  friend class fbl::Recyclable<EventPairDispatcher>;
-  void fbl_recycle() { Dispatcher::fbl_recycle(); }
-
   OpaqueStorage<kEventPairDispatcherStateSize, kEventPairDispatcherStateAlign> opaque_storage_;
 };
 

@@ -16,19 +16,19 @@
 
 class SamplerDispatcher;
 extern "C" {
+void cpp_sampler_dispatcher_delete(Dispatcher* disp);
 zx_status_t cpp_sampler_dispatcher_create(
     ffi::Uninitialized<KernelHandle<SamplerDispatcher>>* handle_out);
 }
 
 // A Sampler manages sampling threads and writing the results out to per cpu buffers.
-class SamplerDispatcher final : public Dispatcher, public fbl::Recyclable<SamplerDispatcher> {
+class SamplerDispatcher final : private fbl::Recyclable<SamplerDispatcher> {
+  DECLARE_DISPATCHER(SamplerDispatcher)
+
  public:
-  ~SamplerDispatcher() final;
+  ~SamplerDispatcher();
 
  private:
-  friend class fbl::Recyclable<SamplerDispatcher>;
-  void fbl_recycle() { Dispatcher::fbl_recycle(); }
-
   friend zx_status_t cpp_sampler_dispatcher_create(
       ffi::Uninitialized<KernelHandle<SamplerDispatcher>>*);
   SamplerDispatcher();
