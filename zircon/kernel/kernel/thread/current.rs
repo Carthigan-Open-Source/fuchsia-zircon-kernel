@@ -560,9 +560,9 @@ pub fn sleep_interruptible(deadline: InstantMono) -> Result<(), Status> {
 }
 
 /// Handles a virtual memory fault in the address space that contains `va`. If there is no aspace
-/// that contains `va`, or we don't have access to it, `Status::NOT_FOUND` is returned. On x86-64,
-/// a normal-mode `fault::flag::INSTRUCTION` fault targeting the process's restricted address space
-/// returns `Status::ACCESS_DENIED`.
+/// that contains `va`, or we don't have access to it, `Status::NOT_FOUND` is returned. On x86-64
+/// and AArch64, a normal-mode `fault::flag::INSTRUCTION` fault (without `fault::flag::ACCESS`)
+/// targeting the process's restricted address space returns `Status::ACCESS_DENIED`.
 ///
 /// # Safety
 ///
@@ -574,7 +574,7 @@ pub fn sleep_interruptible(deadline: InstantMono) -> Result<(), Status> {
 #[inline]
 unsafe fn current_fault(
     va: usize,
-    #[cfg_attr(not(target_arch = "x86_64"), allow(unused_variables))] flags: u32,
+    flags: u32,
     resolve_fault: impl FnOnce(&VmAspace) -> Result<(), Status>,
 ) -> Result<(), Status> {
     if crate::arch_rs::vm::is_kernel_address(va) {
@@ -616,12 +616,17 @@ unsafe fn current_fault(
         let user_thread = unsafe { &*user_thread };
         let proc = user_thread.process();
         let aspace = proc.aspace_at(va);
-        // On x86-64, unified page tables mark mirrored restricted-half PML4 entries NX so normal
-        // mode cannot execute code in restricted memory. Reject normal-mode instruction fetches
-        // targeting the restricted aspace here so they fail with `Status::ACCESS_DENIED` instead
-        // of being resolved against an executable restricted mapping and livelocking in `#PF`.
-        #[cfg(target_arch = "x86_64")]
-        if (flags & crate::vm::fault::flag::INSTRUCTION) != 0
+        // On x86-64 and AArch64, unified page tables mark mirrored restricted-region top-level
+        // entries non-executable (`NX` on x86-64 PML4Es, `UXNTable` on AArch64 L0 descriptors) so
+        // normal mode cannot execute code in restricted memory. Reject normal-mode instruction
+        // fetches targeting the restricted aspace here so they fail with `Status::ACCESS_DENIED`
+        // instead of being resolved against an executable restricted mapping and livelocking.
+        // Access-flag faults (`ACCESS`) are excluded so AArch64 can first restore the leaf AF bit
+        // (which hardware checks before `UXNTable`) and re-trap with a permission fault instead
+        // of leaking an internal access-flag fault code to userspace.
+        if cfg!(any(target_arch = "x86_64", target_arch = "aarch64"))
+            && (flags & (crate::vm::fault::flag::INSTRUCTION | crate::vm::fault::flag::ACCESS))
+                == crate::vm::fault::flag::INSTRUCTION
             && proc.restricted_aspace().is_some_and(|r| core::ptr::eq(r, aspace))
         {
             core::hint::cold_path();
@@ -637,8 +642,9 @@ unsafe fn current_fault(
 /// Handles a page fault on the address space containing `va` for the current thread.
 ///
 /// If there is no address space that contains `va`, or we don't have access to it,
-/// `Status::NOT_FOUND` is returned. On x86-64, a normal-mode `fault::flag::INSTRUCTION` fault
-/// targeting the process's restricted address space returns `Status::ACCESS_DENIED`.
+/// `Status::NOT_FOUND` is returned. On x86-64 and AArch64, a normal-mode `fault::flag::INSTRUCTION`
+/// fault (without `fault::flag::ACCESS`) targeting the process's restricted address space returns
+/// `Status::ACCESS_DENIED`.
 ///
 /// # Safety
 ///
@@ -680,8 +686,9 @@ pub unsafe fn page_fault(va: usize, flags: u32) -> Result<(), Status> {
 /// Handles a soft fault on the address space containing `va` for the current thread.
 ///
 /// If there is no address space that contains `va`, or the thread does not have access to it,
-/// `Status::NOT_FOUND` is returned. On x86-64, a normal-mode `fault::flag::INSTRUCTION` fault
-/// targeting the process's restricted address space returns `Status::ACCESS_DENIED`.
+/// `Status::NOT_FOUND` is returned. On x86-64 and AArch64, a normal-mode `fault::flag::INSTRUCTION`
+/// fault (without `fault::flag::ACCESS`) targeting the process's restricted address space returns
+/// `Status::ACCESS_DENIED`.
 ///
 /// # Safety
 ///
@@ -722,8 +729,9 @@ pub unsafe fn soft_fault(va: usize, flags: u32) -> Result<(), Status> {
 /// thread.
 ///
 /// If there is no address space that contains `va`, or we don't have access to it,
-/// `Status::NOT_FOUND` is returned. On x86-64, a normal-mode `fault::flag::INSTRUCTION` fault
-/// targeting the process's restricted address space returns `Status::ACCESS_DENIED`.
+/// `Status::NOT_FOUND` is returned. On x86-64 and AArch64, a normal-mode `fault::flag::INSTRUCTION`
+/// fault (without `fault::flag::ACCESS`) targeting the process's restricted address space returns
+/// `Status::ACCESS_DENIED`.
 ///
 /// # Safety
 ///
