@@ -355,6 +355,22 @@ pub fn reschedule(mut mask: cpu_mask_t, _flags: u32) {
     mask &= scheduler::peek_active_mask();
     mask &= !cpu_num_to_mask(local_cpu);
 
+    // Short-circuit local-only wakeups before touching `MP.online_cpus`.
+    if mask == 0 {
+        return;
+    }
+
+    // Also mask out cpus that are not online.  A cpu that is powered off with its state kept (see
+    // platform_suspend_off_cpu) still has an active scheduler, and must not be sent interrupts.
+    //
+    // This check is racy: a cpu can go offline and power off after it was seen online here.  That
+    // is harmless, because such a cpu masks its interrupts before it powers off, so a late IPI
+    // stays pending and does not wake it.  The reschedule is not needed either: a cpu that comes
+    // back from such a power-off looks at its run queue again (see platform_suspend_off_cpu).
+    // Like `peek_active_mask()` above, this is an advisory hint that synchronizes no non-atomic
+    // state, so `Relaxed` suffices.
+    mask &= MP.online_cpus.load(Ordering::Relaxed);
+
     ltracef!("local {}, post mask target now 0x{:x}\n", local_cpu, mask);
 
     // if we have no work to do, return

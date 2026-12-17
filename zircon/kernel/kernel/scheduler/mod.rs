@@ -488,16 +488,22 @@ enum CpuIdleState {
     /// represents baseline architectural `WFI`/`HLT`; higher indices represent
     /// deeper platform idle states.
     Idle(u8),
+    /// The CPU is powered off with its state kept (see `platform_suspend_off_cpu`), or is about
+    /// to be. Unlike an idle CPU it cannot be woken by an IPI, so a thread placed on it does not
+    /// run until another CPU powers it back on. It is still active in the scheduler.
+    DeepSuspend,
 }
 
 impl CpuIdleState {
     const ACTIVE_RAW: u16 = 0;
+    const DEEP_SUSPEND_RAW: u16 = u16::MAX;
 
     #[inline]
     const fn to_raw(self) -> u16 {
         match self {
             Self::Active => Self::ACTIVE_RAW,
             Self::Idle(index) => (index as u16) + 1,
+            Self::DeepSuspend => Self::DEEP_SUSPEND_RAW,
         }
     }
 
@@ -505,6 +511,7 @@ impl CpuIdleState {
     const fn from_raw(raw: u16) -> Self {
         match raw {
             Self::ACTIVE_RAW => Self::Active,
+            Self::DEEP_SUSPEND_RAW => Self::DeepSuspend,
             encoded => {
                 let idx = encoded - 1;
                 Self::Idle(if idx > u8::MAX as u16 { u8::MAX } else { idx as u8 })
@@ -526,6 +533,11 @@ impl CpuIdleStateSlot {
     }
 }
 
+/// The CPUs whose published state is [`CpuIdleState::DeepSuspend`]. Kept next to the per-CPU
+/// `cpu_idle_state` slots so that placement can rule these CPUs out with one load instead of
+/// reading every CPU's slot. Almost always zero.
+static DEEP_SUSPEND_CPUS: AtomicCpuMask = AtomicCpuMask::new(0);
+
 /// Publishes `cpu`'s current hardware idle state for lock-free placement reads.
 #[inline]
 fn set_cpu_idle_state(cpu: CpuNum, state: CpuIdleState) {
@@ -538,7 +550,28 @@ fn set_cpu_idle_state(cpu: CpuNum, state: CpuIdleState) {
         // `Relaxed` suffices: `cpu_idle_state` is a standalone advisory placement hint and does
         // not synchronize non-atomic state across CPUs.
         slot.0.store(state.to_raw(), Ordering::Relaxed);
+
+        // Keep `DEEP_SUSPEND_CPUS` in step. Only `cpu` itself publishes its state, so its bit
+        // cannot change under it, and the usual idle transitions only pay for a load. Like the
+        // slot, the mask is an advisory hint that publishes no other data, so `Relaxed` suffices:
+        // a stale read at worst places a thread on a CPU that is off, and that CPU looks at its
+        // run queue again when it comes back.
+        let cpu_mask = cpu_num_to_mask(cpu);
+        if state == CpuIdleState::DeepSuspend {
+            DEEP_SUSPEND_CPUS.fetch_or(cpu_mask, Ordering::Relaxed);
+        } else if (DEEP_SUSPEND_CPUS.load(Ordering::Relaxed) & cpu_mask) != 0 {
+            core::hint::cold_path();
+            DEEP_SUSPEND_CPUS.fetch_and(!cpu_mask, Ordering::Relaxed);
+        }
     }
+}
+
+/// Peek at the CPUs that are in [`CpuIdleState::DeepSuspend`].
+///
+/// Like the active mask, this is a lockless load and can change at any time.
+#[inline]
+pub fn peek_deep_suspend_mask() -> CpuMask {
+    DEEP_SUSPEND_CPUS.load(Ordering::Relaxed)
 }
 
 /// Reads `cpu`'s published hardware idle state without locking.
@@ -553,21 +586,21 @@ fn peek_cpu_idle_state(cpu: CpuNum) -> CpuIdleState {
     CpuIdleState::from_raw(slot.0.load(Ordering::Relaxed))
 }
 
-/// Snapshots published per-CPU hardware idle states once for the CPUs in `idle_mask`, treating
+/// Snapshots published per-CPU hardware idle states once for the CPUs in `cpu_mask`, treating
 /// `calling_cpu` as [`CpuIdleState::Active`]: on architectures where `enter_idle_state()`
 /// transiently unmasks interrupts before returning to `IdlePowerThread` (such as x86 `sti; mwait`
 /// / `sti; hlt`), a waking ISR on `calling_cpu` runs `find_target_cpu` while `calling_cpu`'s slot
 /// still holds `Idle(_)`.
 #[inline]
 fn snapshot_cpu_idle_states(
-    idle_mask: CpuMask,
+    cpu_mask: CpuMask,
     calling_cpu: CpuNum,
 ) -> [CpuIdleState; SMP_MAX_CPUS] {
     let mut states = [CpuIdleState::Active; SMP_MAX_CPUS];
     let mut mask = if (calling_cpu as usize) < SMP_MAX_CPUS {
-        idle_mask & !cpu_num_to_mask(calling_cpu)
+        cpu_mask & !cpu_num_to_mask(calling_cpu)
     } else {
-        idle_mask
+        cpu_mask
     };
     while mask != 0 {
         let cpu = mask.trailing_zeros();
@@ -604,6 +637,35 @@ impl ScopedCpuIdleState {
 }
 
 impl Drop for ScopedCpuIdleState {
+    #[inline]
+    fn drop(&mut self) {
+        set_cpu_idle_state(self.0, CpuIdleState::Active);
+    }
+}
+
+/// RAII guard publishing [`CpuIdleState::DeepSuspend`] on `cpu` and restoring
+/// [`CpuIdleState::Active`] on drop.
+///
+/// Separate from [`ScopedCpuIdleState`] so [`ScopedCpuIdleState::update`] cannot be called on a
+/// deep-suspend guard and overwrite `DeepSuspend` with `Idle(...)`.
+#[must_use = "if unused, the CPU deep-suspend state immediately reverts to Active"]
+pub struct ScopedCpuDeepSuspend(CpuNum);
+
+impl ScopedCpuDeepSuspend {
+    /// Publishes [`CpuIdleState::DeepSuspend`] for `cpu`, which is about to be powered off with
+    /// its state kept, until the returned guard is dropped. Placement then avoids `cpu` (see
+    /// [`peek_deep_suspend_mask`]).
+    ///
+    /// Guards must not be nested with [`ScopedCpuIdleState`] or another `ScopedCpuDeepSuspend` on
+    /// the same `cpu`, as [`Drop`] unconditionally restores [`CpuIdleState::Active`].
+    #[inline]
+    pub fn enter(cpu: CpuNum) -> Self {
+        set_cpu_idle_state(cpu, CpuIdleState::DeepSuspend);
+        Self(cpu)
+    }
+}
+
+impl Drop for ScopedCpuDeepSuspend {
     #[inline]
     fn drop(&mut self) {
         set_cpu_idle_state(self.0, CpuIdleState::Active);

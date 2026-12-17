@@ -5,10 +5,11 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
+use crate::arch_rs::curr_cpu_num;
 #[cfg(console_enabled)]
 use crate::console::{CMD_AVAIL_ALWAYS, CMD_FLAG_PANIC, CmdArgs, static_command};
 use crate::jtrace::jtrace_invalidate;
-use crate::kernel::scheduler::ScopedCpuIdleState;
+use crate::kernel::scheduler::{ScopedCpuDeepSuspend, ScopedCpuIdleState};
 use crate::kernel::types::cpu_num_t;
 use crate::pdev_power::PowerCpuState;
 use crate::pdev_watchdog::{hw_watchdog_pet, hw_watchdog_set_enabled};
@@ -488,6 +489,12 @@ pub fn platform_supports_suspend_off_cpu() -> bool {
 /// another CPU calls [`platform_resume_off_cpu`]. Unlike an unplugged CPU, it keeps its threads,
 /// timers and other per-CPU state, and stays active in the scheduler.
 ///
+/// For as long as it is in here, the CPU is published to the scheduler as
+/// `CpuIdleState::DeepSuspend` (see `ScopedCpuDeepSuspend::enter`), which then places a
+/// thread on it only if the thread can run nowhere else, or if the thread has a migrate function
+/// (such as a hypervisor vCPU) and last ran here. So the caller must not hold a
+/// `ScopedCpuIdleState` or `ScopedCpuDeepSuspend` for this CPU itself.
+///
 /// The CPU marks itself not online for as long as it is off, and online again before this returns.
 /// While it is not online, `mp::sync_exec` skips it, so it misses anything broadcast in that time.
 /// A reschedule IPI sent to it in that time can be lost, so the caller must have the CPU look at
@@ -527,6 +534,16 @@ pub fn platform_supports_suspend_off_cpu() -> bool {
 /// `VmAspace` with a different root page table (or none).
 #[inline]
 pub unsafe fn platform_suspend_off_cpu() -> Result<(), Status> {
+    if !platform_supports_suspend_off_cpu() {
+        return Err(Status::NOT_SUPPORTED);
+    }
+
+    // Tell the scheduler that this CPU is about to stop answering IPIs, so that it stops placing
+    // threads here, and tell it again once the CPU is back. Only the thread running on a CPU
+    // publishes that CPU's idle state, and the caller has preemption disabled, so nothing else can
+    // publish another state for this CPU until this returns.
+    let _deep_suspend = ScopedCpuDeepSuspend::enter(curr_cpu_num());
+
     #[cfg(target_arch = "aarch64")]
     {
         // SAFETY: The caller upholds this function's `# Safety` section, which is the same contract
