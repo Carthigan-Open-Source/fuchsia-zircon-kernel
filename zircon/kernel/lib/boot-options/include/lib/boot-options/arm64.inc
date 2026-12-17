@@ -22,6 +22,8 @@ DEFINE_OPTION("kernel.arm64.debug.dap-rom-soc", SmallString, arm64_debug_dap_rom
 DEFINE_OPTION("kernel.arm64.disable_spec_mitigations", bool, arm64_disable_spec_mitigations,
               {false})
 
+DEFINE_OPTION("kernel.arm64.enable-amu", bool, arm64_enable_amu, {false})
+
 DEFINE_OPTION("kernel.arm64.enable-asid", bool, arm64_enable_asid, {true})
 
 DEFINE_OPTION("kernel.arm64.event-stream.enable", bool, arm64_event_stream_enabled, {true})

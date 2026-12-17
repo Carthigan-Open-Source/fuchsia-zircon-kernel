@@ -275,6 +275,7 @@ if (toolchain_environment == "kernel.phys" ||
     output_name = "arch_arm64"
     source_root = "src/mod.rs"
     sources = [
+      "src/amu.rs",
       "src/arch.rs",
       "src/asid_allocator.rs",
       "src/cache.rs",
@@ -310,6 +311,7 @@ if (toolchain_environment == "kernel.phys" ||
       "hypervisor:hypervisor-rs",
       "//sdk/rust/zx-status",
       "//sdk/rust/zx-types",
+      "//src/lib/ffl",
       "//src/lib/kalloc",
       "//src/lib/kprint",
       "//src/lib/ksync",
