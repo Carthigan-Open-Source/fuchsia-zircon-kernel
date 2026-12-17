@@ -12,3 +12,6 @@ pub const MMIO_SIZE: usize = 0x100 * size_of::<u32>();
 
 /// `ZBI_TYPE_KERNEL_DRIVER` driver type for DesignWare 8250 UART.
 pub const ZBI_DRIVER_TYPE: zbi::KernelDriver = zbi::KernelDriver::DW8250_UART;
+
+/// Devicetree `compatible` strings matching DesignWare APB 8250 UART.
+pub const DEVICETREE_COMPATIBLES: &[&str] = &["snps,dw-apb-uart", "goog,goog-dw-apb-uart"];

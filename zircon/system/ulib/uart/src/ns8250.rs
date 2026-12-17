@@ -50,3 +50,10 @@ pub const LEGACY_PIO_CONFIG: zbi::DcfgSimplePio =
 /// Default QEMU RISC-V 64-bit NS8250 MMIO8 configuration (`0x1000_0000`, IRQ 10).
 pub const QEMU_MMIO8_CONFIG: zbi::DcfgSimple =
     zbi::DcfgSimple { mmio_phys: 0x1000_0000, irq: 10, flags: 0 };
+
+/// Devicetree `compatible` strings matching standard NS8250/NS16550 UARTs.
+pub const DEVICETREE_COMPATIBLES: &[&str] =
+    &["ns8250", "ns16450", "ns16550a", "ns16550", "ns16750", "ns16850"];
+
+/// Devicetree `compatible` strings matching XScale/SpacemiT PXA 8250-compatible UARTs.
+pub const PXA_DEVICETREE_COMPATIBLES: &[&str] = &["spacemit,pxa-uart"];

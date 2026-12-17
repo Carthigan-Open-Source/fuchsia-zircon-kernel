@@ -12,3 +12,6 @@ pub const MMIO_SIZE: usize = 0x4000;
 
 /// `ZBI_TYPE_KERNEL_DRIVER` driver type for Qualcomm QUPv3 GENI UART.
 pub const ZBI_DRIVER_TYPE: zbi::KernelDriver = zbi::KernelDriver::GENI_UART;
+
+/// Devicetree `compatible` strings matching Qualcomm QUPv3 GENI UART.
+pub const DEVICETREE_COMPATIBLES: &[&str] = &["qcom,geni-debug-uart"];

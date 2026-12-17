@@ -21,3 +21,6 @@ pub const QEMU_CONFIG: zbi::DcfgSimple = zbi::DcfgSimple {
     flags: zbi::KernelDriverIrqFlags::LEVEL_TRIGGERED.bits()
         | zbi::KernelDriverIrqFlags::POLARITY_HIGH.bits(),
 };
+
+/// Devicetree `compatible` strings matching ARM PrimeCell PL011 UART.
+pub const DEVICETREE_COMPATIBLES: &[&str] = &["arm,primecell", "arm,pl011"];
