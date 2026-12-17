@@ -15,6 +15,7 @@ bazel_test_suite("bazel_tests") {
     # Exported by :bazel_bootfs_tests instead, only in builds that install
     # them in BootFS.
     "//zircon/system/utest/debugger:debugger-bootfs-test",
+    "//zircon/system/utest/device-enumeration:device-enumeration-bootfs-test",
     "//zircon/system/utest/namespace:namespace-bootfs-test",
     "//zircon/system/utest/paver:paver-bootfs-test",
     "//zircon/system/utest/psutils:ps-bootfs-test",
@@ -33,6 +34,7 @@ bazel_test_suite("bazel_bootfs_tests") {
   visibility = [ "//src/bringup/tests:*" ]
   tests = [
     "//zircon/system/utest/debugger:debugger-bootfs-test",
+    "//zircon/system/utest/device-enumeration:device-enumeration-bootfs-test",
     "//zircon/system/utest/namespace:namespace-bootfs-test",
     "//zircon/system/utest/paver:paver-bootfs-test",
     "//zircon/system/utest/psutils:ps-bootfs-test",
