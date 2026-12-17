@@ -450,28 +450,24 @@ unsafe fn dump_thread_raw(t: *const Thread, match_owner: Option<&CStr>, full_dum
     }
     let runtime = runtime.0;
 
-    // SAFETY: `ss` points to `t`'s `SchedulerState` storage; `EffectiveProfile` raw helpers read
-    // individual fields without forming `&EffectiveProfile`.
-    let ep = unsafe { &raw const (*ss).effective_profile };
+    // SAFETY: `ss` points to `t`'s `SchedulerState` storage; projecting raw pointers avoids
+    // forming `&EffectiveProfile` (unsafe in unlocked panic dumps) or reading `critical: bool`.
+    let ep = unsafe {
+        scheduler::ThreadProfile::effective_profile_ptr(scheduler::SchedulerState::profile_ptr(ss))
+    };
+    // SAFETY: `weight` is an `i64` wrapper (all bit patterns valid) inside `t`'s live storage.
+    let weight = unsafe { (&raw const (*ep).weight).read() };
     let mut profile_buf = [0u8; 64];
-    // SAFETY: `ep` points to `t`'s `EffectiveProfile` storage.
-    let profile_bytes = if unsafe { scheduler::EffectiveProfile::discipline_raw(ep) }
-        == scheduler::SchedDiscipline::Fair
-    {
-        // SAFETY: `ep` points to `t`'s `EffectiveProfile` storage; copy the `Copy` value out
-        // before calling `.raw_value()` so no reference into `*ep` is formed.
-        let weight = unsafe { (*ep).weight }.raw_value();
-        kprint::kformat!(&mut profile_buf, "Fair (w {})", weight)
+    let profile_bytes = if weight >= scheduler::K_MIN_FAIR_WEIGHT {
+        kprint::kformat!(&mut profile_buf, "Fair (w {})", weight.raw_value())
     } else {
-        // SAFETY: `ep` points to `t`'s `EffectiveProfile` storage.
-        debug_assert!(
-            unsafe { scheduler::EffectiveProfile::discipline_raw(ep) }
-                == scheduler::SchedDiscipline::Deadline
-        );
-        // SAFETY: `ep` is a deadline `EffectiveProfile`.
-        let dl = unsafe { scheduler::EffectiveProfile::deadline_raw(ep) };
-        let capacity = dl.capacity_ns.raw_value();
-        let deadline = dl.deadline_ns.raw_value();
+        // SAFETY: `capacity_ns` and `deadline_ns` are `i32` wrappers inside `t`'s live storage.
+        let (capacity, deadline) = unsafe {
+            (
+                (&raw const (*ep).capacity_ns).read().raw_value(),
+                (&raw const (*ep).deadline_ns).read().raw_value(),
+            )
+        };
         kprint::kformat!(&mut profile_buf, "Deadline (c,d = {},{})", capacity, deadline)
     };
 

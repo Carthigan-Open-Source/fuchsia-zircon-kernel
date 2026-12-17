@@ -309,9 +309,9 @@ pub use pi::{
 pub use power::{DownHoldPreemptTimerAction, PowerLevelControlState, update_power_level};
 pub(crate) use profile::ProfileUpdate;
 pub use profile::{
-    AffinityType, BaseProfile, EffectiveProfile, InheritedProfileValues, QueueDisposition,
-    SchedDeadlineParams, SchedDiscipline, SchedulerQueueState, SchedulerState,
-    WaitQueueInheritedSchedulerState,
+    AffinityType, BaseProfile, EffectiveProfile, InheritedProfileValues, K_MIN_FAIR_WEIGHT,
+    QueueDisposition, SchedDeadlineParams, SchedDiscipline, SchedulerQueueState, SchedulerState,
+    ThreadProfile, WaitQueueInheritedSchedulerState,
 };
 use reschedule::RescheduleTimeslice;
 pub(crate) use reschedule::trampoline_lock_handoff;
@@ -2285,7 +2285,7 @@ impl Scheduler {
         // SAFETY: `thread` is valid and its lock is held at least shared, so its
         // `SchedulerState` is valid for shared access.
         let state = unsafe { &*Thread::scheduler_state_raw(thread) };
-        let ep = &state.effective_profile;
+        let ep = state.effective_profile();
         debug_assert!(ep.is_fair());
 
         // SAFETY: `queue_lock_` is held.
@@ -2747,9 +2747,9 @@ unsafe fn sched_trace_context_switch(
     current_cpu: CpuNum,
 ) {
     // SAFETY: `current_thread` and `next_thread` are valid and their thread locks are held
-    // exclusively, which excludes every writer of `state` and `effective_profile`. Reading those
-    // fields by value through raw pointers avoids forming `&SchedulerState` or
-    // `&EffectiveProfile`, so concurrent `queue_lock_` writes to queue-guarded fields (after
+    // exclusively, which excludes every writer of `state` and `profile`. Reading `state` through
+    // a raw pointer and borrowing only `profile` via `SchedulerState::profile_ref` avoids forming
+    // `&SchedulerState`, so concurrent `queue_lock_` writes to queue-guarded fields (after
     // `context_switch` releases `queue_lock_`) cannot alias.
     unsafe {
         ktrace::context_switch!(
@@ -2761,16 +2761,16 @@ unsafe fn sched_trace_context_switch(
             "outgoing_weight" => if Thread::is_idle_ptr(current_thread) {
                 IDLE_WEIGHT
             } else {
-                EffectiveProfile::get_weight_or_packed_deadline_params_raw(
-                    &raw const (*Thread::scheduler_state_raw(current_thread)).effective_profile,
-                )
+                SchedulerState::profile_ref(Thread::scheduler_state_raw(current_thread))
+                    .effective_profile()
+                    .get_weight_or_packed_deadline_params()
             },
             "incoming_weight" => if Thread::is_idle_ptr(next_thread) {
                 IDLE_WEIGHT
             } else {
-                EffectiveProfile::get_weight_or_packed_deadline_params_raw(
-                    &raw const (*Thread::scheduler_state_raw(next_thread)).effective_profile,
-                )
+                SchedulerState::profile_ref(Thread::scheduler_state_raw(next_thread))
+                    .effective_profile()
+                    .get_weight_or_packed_deadline_params()
             },
         );
     }
@@ -2786,9 +2786,9 @@ unsafe fn sched_trace_context_switch(
 unsafe fn sched_trace_wakeup(thread: *const Thread, target_cpu: CpuNum) {
     let current_thread = super::thread::current_get();
     // SAFETY: `thread` is valid and its thread lock is held exclusively, which excludes every
-    // writer of `effective_profile`, and `current_thread` is valid on the current CPU (`is_idle`
-    // and `tid` are immutable after thread initialization). Reading `effective_profile` by value
-    // through raw pointers avoids forming `&SchedulerState` or `&EffectiveProfile`.
+    // writer of `profile`, and `current_thread` is valid on the current CPU (`is_idle` and `tid`
+    // are immutable after thread initialization). `SchedulerState::profile_ref` borrows only
+    // `profile` without forming `&SchedulerState`.
     unsafe {
         if !Thread::is_idle_ptr(current_thread) {
             ktrace::thread_wakeup!(
@@ -2798,9 +2798,9 @@ unsafe fn sched_trace_wakeup(thread: *const Thread, target_cpu: CpuNum) {
                 "weight" => if Thread::is_idle_ptr(thread) {
                     IDLE_WEIGHT
                 } else {
-                    EffectiveProfile::get_weight_or_packed_deadline_params_raw(
-                        &raw const (*Thread::scheduler_state_raw(thread)).effective_profile,
-                    )
+                    SchedulerState::profile_ref(Thread::scheduler_state_raw(thread))
+                        .effective_profile()
+                        .get_weight_or_packed_deadline_params()
                 },
                 "waker" => ktrace::Koid(Thread::tid_ptr(current_thread)),
             );
@@ -2812,9 +2812,9 @@ unsafe fn sched_trace_wakeup(thread: *const Thread, target_cpu: CpuNum) {
                 "weight" => if Thread::is_idle_ptr(thread) {
                     IDLE_WEIGHT
                 } else {
-                    EffectiveProfile::get_weight_or_packed_deadline_params_raw(
-                        &raw const (*Thread::scheduler_state_raw(thread)).effective_profile,
-                    )
+                    SchedulerState::profile_ref(Thread::scheduler_state_raw(thread))
+                        .effective_profile()
+                        .get_weight_or_packed_deadline_params()
                 },
             );
         }
@@ -3247,8 +3247,7 @@ pub unsafe fn yield_thread(current_thread: *mut Thread) {
     // SAFETY: `current_thread` is valid and its lock is held exclusively by the caller.
     let (is_fair, start_time) = unsafe {
         let state_ptr = Thread::scheduler_state_raw(current_thread);
-        let is_fair = EffectiveProfile::discipline_raw(&raw const (*state_ptr).effective_profile)
-            == SchedDiscipline::Fair;
+        let is_fair = SchedulerState::profile_ref(state_ptr).effective_profile().is_fair();
         (is_fair, (*state_ptr).start_time)
     };
     if is_fair {
@@ -3525,7 +3524,10 @@ impl Scheduler {
             (*state_ptr).curr_cpu = current_cpu;
             (*state_ptr).last_cpu = current_cpu;
             (*state_ptr).hard_affinity = cpu_num_to_mask(current_cpu);
-            ((*state_ptr).effective_profile.weight, (*state_ptr).expected_runtime_ns)
+            (
+                SchedulerState::profile_ref(state_ptr).effective_profile().weight,
+                (*state_ptr).expected_runtime_ns,
+            )
         };
 
         // Finally, make sure that the thread is the active thread for the scheduler,
@@ -3609,10 +3611,10 @@ impl Scheduler {
                 // We are becoming the idle thread. We should currently be running with a
                 // fair (not deadline) profile, and we should not be holding any locks
                 // (therefore, we should not be inheriting any profile pressure).
-                debug_assert!(state.base_profile.is_fair());
-                debug_assert_eq!(state.inherited_profile_values.total_weight.raw_value(), 0);
+                debug_assert!(state.base_profile().is_fair());
+                debug_assert_eq!(state.inherited_profile_values().total_weight.raw_value(), 0);
                 debug_assert_eq!(
-                    state.inherited_profile_values.uncapped_utilization.raw_value(),
+                    state.inherited_profile_values().uncapped_utilization.raw_value(),
                     0
                 );
 
@@ -3625,7 +3627,7 @@ impl Scheduler {
                 scheduler.set_active_thread(core::ptr::null_mut());
 
                 let mut weight_total = scheduler.weight_total();
-                weight_total -= state.effective_profile.weight;
+                weight_total -= state.effective_profile().weight;
                 debug_assert!(weight_total.raw_value() >= 0);
                 scheduler.set_weight_total(weight_total);
 
@@ -3637,7 +3639,7 @@ impl Scheduler {
 
                 BaseProfile::new_fair_with_weight(
                     SchedulerState::convert_priority_to_weight(IDLE_PRIORITY),
-                    state.base_profile.inheritable,
+                    state.base_profile().inheritable,
                 )
             };
             // SAFETY: `thread`'s lock and `scheduler`'s `queue_lock_` are held, `thread` is

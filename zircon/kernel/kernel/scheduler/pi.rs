@@ -57,7 +57,7 @@ pub(super) trait PiNodeState {
     /// join propagating through intermediate queue nodes is counted once.
     const IS_THREAD: bool;
     /// The node's current effective profile (base profile combined with any
-    /// inherited profile), as of the last `apply_thread_profile_update`.
+    /// inherited profile).
     fn effective_profile(&self) -> EffectiveProfile;
     /// Start of the node's current activation period (eligible time). For
     /// deadline nodes this is `finish_time - relative deadline`.
@@ -104,7 +104,7 @@ fn debug_assert_pi_start_before_finish<N: PiNodeState>(
 impl PiNodeState for SchedulerState {
     const IS_THREAD: bool = true;
     fn effective_profile(&self) -> EffectiveProfile {
-        self.effective_profile
+        *self.effective_profile()
     }
     fn start_time(&self) -> SchedTime {
         self.start_time
@@ -325,8 +325,10 @@ unsafe fn pi_common_thread<F>(
                 SchedDuration::from_raw(0),
             );
             // SAFETY: `thread`'s lock and `scheduler`'s `queue_lock_` are held.
+            let was_deadline =
+                unsafe { SchedulerState::profile_ref(state_ptr).effective_profile().is_deadline() };
             let scaled_actual_runtime_ns = unsafe {
-                if (*state_ptr).effective_profile.is_deadline() {
+                if was_deadline {
                     (*scheduler).scale_down(actual_runtime_ns)
                 } else {
                     actual_runtime_ns
@@ -342,7 +344,7 @@ unsafe fn pi_common_thread<F>(
                     now.mono_time,
                     thread,
                     false,
-                    (*state_ptr).effective_profile.is_deadline(),
+                    was_deadline,
                     actual_runtime_ns,
                 );
                 (*state_ptr).runtime_ns += actual_runtime_ns;
@@ -371,12 +373,12 @@ unsafe fn pi_common_thread<F>(
         // Atomically apply the profile input update and recompute the effective profile
         // while `thread` is unlinked from any run queue and both locks are held.
         // SAFETY: `thread`'s lock and `scheduler`'s `queue_lock_` are held.
-        let old_ep = unsafe { (*state_ptr).effective_profile };
+        let old_ep = unsafe { *SchedulerState::profile_ref(state_ptr).effective_profile() };
         // SAFETY: `thread`'s lock and `scheduler`'s `queue_lock_` are held, `thread` is
         // unlinked from any run queue or wait queue, and no `SchedulerState` borrow is live.
         unsafe { SchedulerState::apply_thread_profile_update(thread, update) };
         // SAFETY: `thread`'s lock and `scheduler`'s `queue_lock_` are held.
-        let new_ep = unsafe { (*state_ptr).effective_profile };
+        let new_ep = unsafe { *SchedulerState::profile_ref(state_ptr).effective_profile() };
 
         // Update the scheduler bookkeeping, if necessary.
         let mut bandwidth_demand_changed = false;
@@ -539,7 +541,7 @@ unsafe fn pi_common_thread<F>(
         // The target thread is not runnable; update its profile and wait-queue position
         // (if blocked) atomically while unlinked from any container.
         // SAFETY: `thread`'s lock is held exclusively by the caller.
-        let old_ep = unsafe { (*state_ptr).effective_profile };
+        let old_ep = unsafe { *SchedulerState::profile_ref(state_ptr).effective_profile() };
         // SAFETY: `thread` is valid and its lock is held by the caller.
         let wq = unsafe { thread_blocking_wait_queue(thread) };
         if !wq.is_null() {
@@ -560,7 +562,7 @@ unsafe fn pi_common_thread<F>(
             unsafe { SchedulerState::apply_thread_profile_update(thread, update) };
         }
         // SAFETY: `thread`'s lock is held exclusively by the caller.
-        let new_ep = unsafe { (*state_ptr).effective_profile };
+        let new_ep = unsafe { *SchedulerState::profile_ref(state_ptr).effective_profile() };
         // SAFETY: `thread`'s lock is held exclusively and no other reference to
         // `*state_ptr` is active during `update_dynamic_params`.
         update_dynamic_params(

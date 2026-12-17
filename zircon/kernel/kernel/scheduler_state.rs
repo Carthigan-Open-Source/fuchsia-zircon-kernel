@@ -145,11 +145,10 @@ impl SchedulerState {
 ///   `WaitQueueCollection`'s safety invariant allows.
 ///
 /// The other fields of a blocked thread's `SchedulerState` are guarded by its lock or by a
-/// scheduler's `queue_lock_`, so nothing but `effective_profile` is read through this type. A
-/// blocked thread's `effective_profile` (including `dirty_flags`, present only when
-/// `scheduler_extra_invariant_validation` is enabled) is only written with both the thread's lock
-/// and the lock of the queue it is blocked in held, so either lock excludes concurrent writers of
-/// it.
+/// scheduler's `queue_lock_`, so nothing but `profile` is read through this type. A blocked
+/// thread's `profile` (`base_profile`, `inherited_profile_values`, and `effective_profile`) is
+/// only written with both the thread's lock and the lock of the queue it is blocked in held, so
+/// either lock excludes concurrent writers of it.
 #[repr(transparent)]
 pub(super) struct WaitQueueEffectiveProfile {
     // Safety invariant: `_storage` is private so safe code cannot construct a
@@ -167,22 +166,21 @@ impl WaitQueueEffectiveProfile {
         self._storage.get().cast_const()
     }
 
-    /// Raw place of the `effective_profile` field without forming a reference to the whole
+    /// Borrows this thread's `effective_profile` without forming a reference to the whole
     /// `crate::kernel::scheduler::SchedulerState`.
     #[inline]
-    fn effective_profile_ptr(&self) -> *const EffectiveProfile {
-        // SAFETY: `self.raw()` points to the underlying `SchedulerState` that `self` spans, and
-        // `&raw const` projects the `effective_profile` field place without forming a reference
-        // to the whole struct.
-        unsafe { &raw const (*self.raw()).effective_profile }
+    fn effective_profile(&self) -> &EffectiveProfile {
+        // SAFETY: `self.raw()` points to the underlying initialized `SchedulerState` that `self`
+        // spans, the type's safety invariant excludes concurrent writers of `profile`, and
+        // `profile_ref` projects only the `profile` subobject without forming `&SchedulerState`.
+        unsafe { crate::kernel::scheduler::SchedulerState::profile_ref(self.raw()) }
+            .effective_profile()
     }
 
     /// Returns whether the effective profile is a deadline profile.
     #[inline]
     pub(super) fn is_deadline(&self) -> bool {
-        // SAFETY: The type's safety invariant excludes concurrent writers of `effective_profile`,
-        // and only that field is referenced.
-        unsafe { (*self.effective_profile_ptr()).is_deadline() }
+        self.effective_profile().is_deadline()
     }
 
     /// Returns the relative deadline of the effective profile; only meaningful when
@@ -194,8 +192,7 @@ impl WaitQueueEffectiveProfile {
     /// profile. Callers must check [`Self::is_deadline`] first.
     #[inline]
     pub(super) fn deadline_ns(&self) -> DurationMono {
-        // SAFETY: As in `is_deadline`.
-        let deadline = unsafe { (*self.effective_profile_ptr()).deadline() };
+        let deadline = self.effective_profile().deadline();
         DurationMono(deadline.deadline_ns.raw_value())
     }
 }

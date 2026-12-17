@@ -2683,8 +2683,8 @@ mod tests {
         PREEMPT_DISABLE_AND_IRQ_SAVE_OPTION, clt_tag, single_chain_lock_guard_owned,
     };
     use crate::kernel::scheduler::{
-        K_DEFAULT_FAIR_PERIOD, SchedDeadlineParams, SchedTime, SchedUtilization, SchedWeight,
-        sched_ms, sched_ns, sched_us,
+        BaseProfile, K_DEFAULT_FAIR_PERIOD, SchedDeadlineParams, SchedTime, SchedUtilization,
+        SchedWeight, sched_ms, sched_ns, sched_us,
     };
     use crate::kernel::thread;
     use crate::platform_rs::timer::zx_sec;
@@ -2831,9 +2831,7 @@ mod tests {
         // `scheduler_state` storage and no live references or concurrent accesses to it.
         let ss = unsafe { &mut *t.scheduler_state_ptr() };
 
-        ss.base_profile.set_fair_weight(weight);
-
-        ss.effective_profile.set_fair(ss.base_profile.fair_weight());
+        ss.set_base_profile_for_test(BaseProfile::new_fair_with_weight(weight, true));
 
         ss.start_time = start_time;
 
@@ -2863,14 +2861,15 @@ mod tests {
         // into queue ordering right now.
         let util = SchedUtilization::from(SchedUtilization::from(Fixed::from_integer(1)) / 5);
         let capacity = SchedDuration::from(util * rel_deadline);
-        ss.base_profile.set_deadline(SchedDeadlineParams::new(capacity, rel_deadline));
-
-        ss.effective_profile.set_deadline(ss.base_profile.deadline(), ss.base_profile.critical);
+        let (_, ep) = ss.set_base_profile_for_test(BaseProfile::new_deadline(
+            SchedDeadlineParams::new(capacity, rel_deadline),
+            false,
+        ));
 
         ss.start_time = start_time;
-        ss.time_slice_ns = ss.effective_profile.deadline().capacity_ns;
+        ss.time_slice_ns = ep.deadline().capacity_ns;
         ss.time_slice_used_ns = SchedDuration::from_raw(0);
-        ss.finish_time = ss.start_time + ss.effective_profile.deadline().deadline_ns;
+        ss.finish_time = ss.start_time + ep.deadline().deadline_ns;
     }
 
     struct TestThreads<const N: usize> {

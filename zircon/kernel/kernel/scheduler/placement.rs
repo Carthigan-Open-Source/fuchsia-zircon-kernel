@@ -6,8 +6,7 @@
 
 use super::power::lookup_power_cost;
 use super::profile::{
-    AffinityType, EffectiveProfile, NO_RESERVATION_CPU, QueueDisposition, SchedDiscipline,
-    SchedulerState,
+    AffinityType, NO_RESERVATION_CPU, QueueDisposition, SchedDiscipline, SchedulerState,
 };
 use super::run_queue::{DequeueResult, RunQueue, find_earliest_eligible_thread, pin_run_queue};
 use super::{
@@ -223,7 +222,9 @@ impl Scheduler {
         // SAFETY: `state` belongs to a thread locked exclusively by the caller, and
         // `queue_lock_` is held.
         unsafe {
-            if (*state).state != ThreadState::Ready || !(*state).effective_profile.is_fair() {
+            if (*state).state != ThreadState::Ready
+                || !SchedulerState::profile_ref(state).effective_profile().is_fair()
+            {
                 return false;
             }
             if now < (*state).demand_migration_next_eval_time {
@@ -659,9 +660,10 @@ impl ThreadDemand {
         let woken_thread_finish_time = woken_state.finish_time;
         // SAFETY: `woken_thread` is valid.
         let woken_thread_tid = unsafe { Thread::tid_ptr(woken_thread) };
+        let woken_ep = woken_state.effective_profile();
         // A reservation is only consulted for a thread that is still deadline scheduled; a
         // thread that became fair while blocked has its record cleared on insertion anyway.
-        let woken_thread_reservation_cpu = if woken_state.effective_profile.is_deadline() {
+        let woken_thread_reservation_cpu = if woken_ep.is_deadline() {
             woken_state.deadline_reservation_cpu
         } else {
             NO_RESERVATION_CPU
@@ -672,11 +674,8 @@ impl ThreadDemand {
         let deadline_wake_affinity = deadline_wake_affinity_enabled();
         let fair_placement_affinity = fair_placement_affinity();
         let mut preferred_cpu = INVALID_CPU;
-        let woken_thread_weight = if woken_state.effective_profile.is_fair() {
-            woken_state.effective_profile.weight
-        } else {
-            SchedWeight::from_raw(0)
-        };
+        let woken_thread_weight =
+            if woken_ep.is_fair() { woken_ep.weight } else { SchedWeight::from_raw(0) };
         // A thread that has never run is treated as belonging to the current CPU's cluster,
         // which is also where the search for it starts.
         let affinity_cpu = if woken_state.last_cpu != INVALID_CPU {
@@ -694,7 +693,7 @@ impl ThreadDemand {
         // policy does not need.
         let (woken_thread_variable_reserved_until, woken_thread_variable_reservation) =
             if (variable_demand_enabled || variable_demand_reservation_enabled())
-                && woken_state.effective_profile.is_fair()
+                && woken_ep.is_fair()
                 && woken_state.variable_reservation_cpu != NO_RESERVATION_CPU
                 && woken_state.variable_reservation_cpu as CpuNum == woken_state.last_cpu
             {
@@ -705,11 +704,8 @@ impl ThreadDemand {
             } else {
                 (SchedTime::min(), SchedUtilization::from_raw(0))
             };
-        let (woken_utilization, woken_variable_utilization) = if woken_state
-            .effective_profile
-            .is_deadline()
-        {
-            (woken_state.effective_profile.deadline().utilization, SchedUtilization::from_raw(0))
+        let (woken_utilization, woken_variable_utilization) = if woken_ep.is_deadline() {
+            (woken_ep.deadline().utilization, SchedUtilization::from_raw(0))
         } else {
             let estimated = Self::variable_utilization(
                 woken_state.expected_runtime_ns,
@@ -762,7 +758,7 @@ impl ThreadDemand {
                 woken_thread_reserved_utilization,
                 woken_thread_last_cluster,
                 current_thread_cpu: INVALID_CPU,
-                is_fair: woken_state.effective_profile.is_fair(),
+                is_fair: woken_ep.is_fair(),
                 variable_demand_enabled,
                 deadline_wake_affinity,
                 fair_placement_affinity,
@@ -792,9 +788,10 @@ impl ThreadDemand {
         // current thread is running, to allow read-only access to the relevant
         // scheduler state.
         // SAFETY: `scheduler` is valid, interrupts are disabled, and `queue_lock_`
-        // is not already held. We project `current_thread`'s `SchedulerState` and
-        // `EffectiveProfile` via raw pointers because `current_thread`'s lock is not
-        // held here.
+        // is not already held. Holding `queue_lock_` excludes all writers of `current_thread`'s
+        // `profile` (`current_thread` is running on `scheduler`), so `profile_ref` soundly borrows
+        // only `profile`, while other `SchedulerState` fields are projected via raw pointer because
+        // `current_thread`'s lock is not held here.
         let (
             current_utilization,
             current_variable_utilization,
@@ -805,10 +802,10 @@ impl ThreadDemand {
             let _guard = QueueLockGuard::acquire(scheduler);
             (*scheduler).assert_in_scheduler(current_thread);
             let current_state_ptr = Thread::scheduler_state_raw(current_thread);
-            let current_ep_ptr = &raw const (*current_state_ptr).effective_profile;
+            let current_ep = SchedulerState::profile_ref(current_state_ptr).effective_profile();
             debug_assert_eq!((*current_state_ptr).curr_cpu, (*scheduler).this_cpu());
 
-            let curr_discipline = EffectiveProfile::discipline_raw(current_ep_ptr);
+            let curr_discipline = current_ep.discipline();
             // The current thread's runtime estimate is part of its CPU's variable utilization
             // whatever its discipline (see `fair_demand`), so it is latched for both so that
             // `candidate_load` can remove it.
@@ -817,11 +814,11 @@ impl ThreadDemand {
                 variable_demand_enabled,
             );
             let util = if curr_discipline == SchedDiscipline::Deadline {
-                EffectiveProfile::deadline_raw(current_ep_ptr).utilization
+                current_ep.deadline().utilization
             } else {
                 SchedUtilization::from_raw(0)
             };
-            let weight = EffectiveProfile::weight_or_raw(current_ep_ptr, SchedWeight::from_raw(0));
+            let weight = current_ep.weight_or(SchedWeight::from_raw(0));
             let cpu = (*current_state_ptr).curr_cpu;
             let is_fair = curr_discipline == SchedDiscipline::Fair;
             (util, variable_util, cpu, is_fair, weight)
@@ -852,7 +849,7 @@ impl ThreadDemand {
             woken_thread_reserved_utilization,
             woken_thread_last_cluster,
             current_thread_cpu,
-            is_fair: woken_state.effective_profile.is_fair() && current_is_fair,
+            is_fair: woken_ep.is_fair() && current_is_fair,
             variable_demand_enabled,
             deadline_wake_affinity,
             fair_placement_affinity,
@@ -2367,13 +2364,16 @@ impl Scheduler {
                 // run on this CPU. Don't attempt to steal any threads which are
                 // currently in the process of being scheduled.
                 let deadline_predicate = |thread: *mut Thread| -> bool {
-                    // SAFETY: `thread` is enqueued in `scheduler`, whose `queue_lock_` is held.
-                    // We use `EffectiveProfile::deadline_raw` to avoid forming `&EffectiveProfile`
-                    // without `thread`'s lock.
+                    // SAFETY: `thread` is enqueued in `scheduler`, whose `queue_lock_` is held,
+                    // excluding all writers of `profile`; `profile_ref` borrows only `profile`
+                    // without forming `&SchedulerState`.
                     let is_scheduleable = unsafe {
                         let state_ptr = Thread::scheduler_state_raw(thread);
-                        let ep_ptr = &raw const (*state_ptr).effective_profile;
-                        EffectiveProfile::deadline_raw(ep_ptr).utilization <= processing_rate
+                        SchedulerState::profile_ref(state_ptr)
+                            .effective_profile()
+                            .deadline()
+                            .utilization
+                            <= processing_rate
                     };
                     // SAFETY: `thread` is valid and `scheduler`'s `queue_lock_` is held.
                     check_affinity(thread)
@@ -2450,7 +2450,7 @@ impl Scheduler {
                             } else {
                                 SchedUtilization::from_raw(0)
                             },
-                            (*state_ptr).effective_profile.weight,
+                            SchedulerState::profile_ref(state_ptr).effective_profile().weight,
                             core::cmp::max(
                                 source_fair_util - thread_estimate,
                                 SchedUtilization::from_raw(0),

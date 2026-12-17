@@ -22,8 +22,8 @@ mod tests {
     };
     use super::super::power::PowerLevelControlState;
     use super::super::profile::{
-        BaseProfile, EffectiveProfile, K_MAX_DEADLINE_WEIGHT, NO_RESERVATION_CPU,
-        SchedDeadlineParams, SchedulerState,
+        BaseProfile, EffectiveProfile, InheritedProfileValues, K_MAX_DEADLINE_WEIGHT,
+        NO_RESERVATION_CPU, SchedDeadlineParams, SchedulerState,
     };
     use super::super::{
         Affine, CpuIdleState, DEEP_IDLE_ACCOUNTING, K_DEFAULT_FAIR_PERIOD, K_MINIMUM_FAIR_CAPACITY,
@@ -164,7 +164,7 @@ mod tests {
         unittest::expect_le!(standard_deviation, error_limit * 341 / 1000); // 1 sigma = 34.1%.
     }
 
-    /// Verifies `EffectiveProfile::get_weight_or_packed_deadline_params_raw` packing logic.
+    /// Verifies `EffectiveProfile::get_weight_or_packed_deadline_params` packing logic.
     #[test]
     fn test_effective_profile_packing_logic() {
         let make_deadline_ep = |capacity_ns: SchedDuration, deadline_ns: SchedDuration| {
@@ -179,12 +179,7 @@ mod tests {
             );
             ep
         };
-        let pack = |ep: &EffectiveProfile| -> i32 {
-            // SAFETY: `ep` is stack-local and valid for the duration of the read.
-            unsafe {
-                EffectiveProfile::get_weight_or_packed_deadline_params_raw(core::ptr::from_ref(ep))
-            }
-        };
+        let pack = |ep: &EffectiveProfile| -> i32 { ep.get_weight_or_packed_deadline_params() };
 
         // Test case 1: Nominal deadline values (multiple of 10us)
         // Capacity 1ms (100 in 10us units), Deadline 10ms (1000 in 10us units)
@@ -492,14 +487,10 @@ mod tests {
 
         // If promoted to deadline before `update_thread_timeline` runs, its monotonic
         // deadline parameters must not be overwritten with stale fair times.
-        state.effective_profile.set_deadline(
-            SchedDeadlineParams {
-                capacity_ns: sched_ms(1),
-                deadline_ns: sched_ms(10),
-                utilization: SchedUtilization::from_raw(0),
-            },
+        state.set_base_profile_for_test(BaseProfile::new_deadline(
+            SchedDeadlineParams::new(sched_ms(1), sched_ms(10)),
             false,
-        );
+        ));
         state.start_time = SchedTime::from_raw(5_000);
         state.finish_time = SchedTime::from_raw(15_000);
         // SAFETY: `state` is an unshared local `SchedulerState` with no live references.
@@ -539,18 +530,15 @@ mod tests {
         waiter: &super::super::SchedulerState,
     ) -> (super::super::SchedulerState, EffectiveProfile, EffectiveProfile) {
         let mut target = super::super::SchedulerState::new(BaseProfile::new_fair(16));
-        let params = waiter.effective_profile.deadline();
-        target.inherited_profile_values.uncapped_utilization = params.utilization;
-        target.inherited_profile_values.min_deadline = params.deadline_ns;
-        target.effective_profile =
-            EffectiveProfile::compute(&target.base_profile, &target.inherited_profile_values);
-        let old_ep = target.effective_profile;
+        let params = waiter.effective_profile().deadline();
+        let (_, old_ep) = target.set_inherited_profile_values_for_test(InheritedProfileValues {
+            uncapped_utilization: params.utilization,
+            min_deadline: params.deadline_ns,
+            ..InheritedProfileValues::default()
+        });
         assert!(old_ep.is_deadline());
-        target.inherited_profile_values.uncapped_utilization = SchedUtilization::from_raw(0);
-        target.inherited_profile_values.min_deadline = SchedDuration::from_raw(i64::MAX);
-        target.effective_profile =
-            EffectiveProfile::compute(&target.base_profile, &target.inherited_profile_values);
-        let new_ep = target.effective_profile;
+        let (_, new_ep) =
+            target.set_inherited_profile_values_for_test(InheritedProfileValues::default());
         assert!(new_ep.is_fair());
         (target, old_ep, new_ep)
     }

@@ -4,7 +4,7 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-use super::profile::{EffectiveProfile, SchedDeadlineParams, SchedDiscipline};
+use super::profile::{SchedDeadlineParams, SchedulerState};
 use super::{
     QueueLockGuard, RawFileWriter, SchedDuration, SchedTime, Scheduler, scheduler_get, thread_name,
 };
@@ -613,18 +613,15 @@ impl Scheduler {
         next_thread: *mut Thread,
         next_is_idle: bool,
     ) {
-        // SAFETY: `queue_lock_` is held by the caller, which synchronizes the fair run queue.
-        // `next_thread` is associated with this scheduler, so its effective profile is stable
-        // while `queue_lock_` is held; the discipline is read through a raw pointer, without
-        // creating a reference to the profile, as in `dump_thread`.
+        // SAFETY: `queue_lock_` is held and excludes profile writers for `next_thread`;
+        // `profile_ref` borrows only `profile` without forming `&SchedulerState`.
         let (state, starving) = unsafe {
             let next_state = Thread::scheduler_state_raw(next_thread);
             (
                 self.fair_starvation_state(),
                 !next_is_idle
                     && !(*self.fair_run_queue()).is_empty()
-                    && EffectiveProfile::discipline_raw(&raw const (*next_state).effective_profile)
-                        == SchedDiscipline::Deadline,
+                    && SchedulerState::profile_ref(next_state).effective_profile().is_deadline(),
             )
         };
         state.update_clock(now.raw_value(), starving);
@@ -673,8 +670,7 @@ impl Scheduler {
             let running_tid = Thread::tid_ptr(active_thread);
             let active_state = Thread::scheduler_state_raw(active_thread);
             let running_is_deadline =
-                EffectiveProfile::discipline_raw(&raw const (*active_state).effective_profile)
-                    == SchedDiscipline::Deadline;
+                SchedulerState::profile_ref(active_state).effective_profile().is_deadline();
             let running = running_is_deadline
                 .then(|| (running_tid, now - (*active_state).last_started_running.raw_value()));
             let fair_queued = (*(*sched).fair_run_queue()).len();
@@ -781,15 +777,14 @@ impl Scheduler {
         unsafe {
             self.assert_in_scheduler(thread);
             let state = Thread::scheduler_state_raw(thread);
-            let ep = &raw const (*state).effective_profile;
+            let ep = SchedulerState::profile_ref(state).effective_profile();
             info.tid = Thread::tid_ptr(thread);
             info.pid = Thread::pid_ptr(thread);
             info.name = thread_name(thread);
             info.hard_affinity = (*state).hard_affinity;
             info.soft_affinity = (*state).soft_affinity;
             info.last_cpu = (*state).last_cpu;
-            info.deadline = (EffectiveProfile::discipline_raw(ep) == SchedDiscipline::Deadline)
-                .then(|| EffectiveProfile::deadline_raw(ep));
+            info.deadline = ep.is_deadline().then(|| ep.deadline());
         }
     }
 }

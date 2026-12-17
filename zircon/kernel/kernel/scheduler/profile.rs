@@ -304,83 +304,27 @@ pub struct EffectiveProfile {
 }
 
 impl EffectiveProfile {
+    #[inline]
     pub fn discipline(&self) -> SchedDiscipline {
         if self.weight.raw_value() >= 0 { SchedDiscipline::Fair } else { SchedDiscipline::Deadline }
     }
 
-    /// Returns the discipline of the effective profile at `this` without forming a
-    /// reference to it, for use when only the owning scheduler's `queue_lock_` is
-    /// held and other fields (such as the dirty flags) may be concurrently written
-    /// by a CPU holding the thread's lock.
-    ///
-    /// # Safety
-    /// `this` must point to a valid `EffectiveProfile` whose `weight` is stable
-    /// for the duration of the call.
-    pub unsafe fn discipline_raw(this: *const Self) -> SchedDiscipline {
-        // SAFETY: Reading the `weight` field through the raw pointer per the
-        // caller's contract does not create a reference to the whole profile.
-        if unsafe { (*this).weight }.raw_value() >= 0 {
-            SchedDiscipline::Fair
-        } else {
-            SchedDiscipline::Deadline
-        }
-    }
-
-    /// Returns the deadline parameters of the effective profile at `this` without
-    /// forming a reference to it, for use when only the owning scheduler's
-    /// `queue_lock_` is held and other fields (such as the dirty flags) may be
-    /// concurrently written by a CPU holding the thread's lock.
-    ///
-    /// # Safety
-    /// `this` must point to a valid deadline `EffectiveProfile` whose deadline
-    /// fields are stable for the duration of the call.
-    pub unsafe fn deadline_raw(this: *const Self) -> SchedDeadlineParams {
-        // SAFETY: Reading the deadline fields through the raw pointer per the
-        // caller's contract does not create a reference to the whole profile.
-        unsafe {
-            debug_assert!(Self::discipline_raw(this) == SchedDiscipline::Deadline);
-            let cap_fixed = Fixed::<i64, 0>::from_fixed((*this).capacity_ns.into_fixed());
-            let dead_fixed = Fixed::<i64, 0>::from_fixed((*this).deadline_ns.into_fixed());
-            SchedDeadlineParams {
-                capacity_ns: SchedDuration::from(cap_fixed),
-                deadline_ns: SchedDuration::from(dead_fixed),
-                utilization: (*this).utilization,
-            }
-        }
-    }
-
+    #[inline]
     pub fn is_fair(&self) -> bool {
         self.discipline() == SchedDiscipline::Fair
     }
 
+    #[inline]
     pub fn is_deadline(&self) -> bool {
         !self.is_fair()
     }
 
+    #[inline]
     pub fn weight_or(&self, alternative: SchedWeight) -> SchedWeight {
         if self.is_fair() { self.weight } else { alternative }
     }
 
-    /// Like [`Self::weight_or`], for the effective profile at `this`, without forming a
-    /// reference to it, for use when only the owning scheduler's `queue_lock_` is held and other
-    /// fields (such as the dirty flags) may be concurrently written by a CPU holding the thread's
-    /// lock.
-    ///
-    /// # Safety
-    /// `this` must point to a valid `EffectiveProfile` whose `weight` is stable for the duration
-    /// of the call.
-    pub unsafe fn weight_or_raw(this: *const Self, alternative: SchedWeight) -> SchedWeight {
-        // SAFETY: Reading the `weight` field through the raw pointer per the caller's contract
-        // does not create a reference to the whole profile.
-        unsafe {
-            if Self::discipline_raw(this) == SchedDiscipline::Fair {
-                (*this).weight
-            } else {
-                alternative
-            }
-        }
-    }
-
+    #[inline]
     pub fn deadline(&self) -> SchedDeadlineParams {
         debug_assert!(self.is_deadline());
         let cap_fixed = Fixed::<i64, 0>::from_fixed(self.capacity_ns.into_fixed());
@@ -393,12 +337,100 @@ impl EffectiveProfile {
     }
 }
 
-/// Profile input update applied atomically to a thread's profile state.
+/// Profile input update applied atomically to a thread's [`ThreadProfile`].
 #[derive(Clone, Copy)]
 pub(crate) enum ProfileUpdate<'a> {
     Base(&'a BaseProfile),
     Inherited(&'a InheritedProfileValues),
 }
+
+mod thread_profile {
+    use super::{
+        BaseProfile, EffectiveProfile, InheritedProfileValues, ProfileUpdate, SchedWeight,
+    };
+
+    /// Cohesive profile state of a [`Thread`](crate::kernel::thread::Thread); all fields are
+    /// private so `effective_profile` is always updated atomically with `base_profile` and
+    /// `inherited_profile_values`.
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct ThreadProfile {
+        base_profile: BaseProfile,
+        inherited_profile_values: InheritedProfileValues,
+        effective_profile: EffectiveProfile,
+    }
+
+    impl Default for ThreadProfile {
+        #[inline]
+        fn default() -> Self {
+            Self::new(BaseProfile::new_fair_with_weight(SchedWeight::from_raw(0), true))
+        }
+    }
+
+    impl ThreadProfile {
+        #[inline]
+        pub fn new(base_profile: BaseProfile) -> Self {
+            let inherited_profile_values = InheritedProfileValues::default();
+            let effective_profile = EffectiveProfile::new(&base_profile);
+            Self { base_profile, inherited_profile_values, effective_profile }
+        }
+
+        #[inline]
+        pub fn base_profile(&self) -> &BaseProfile {
+            &self.base_profile
+        }
+
+        #[inline]
+        pub fn inherited_profile_values(&self) -> &InheritedProfileValues {
+            &self.inherited_profile_values
+        }
+
+        #[inline]
+        pub fn effective_profile(&self) -> &EffectiveProfile {
+            &self.effective_profile
+        }
+
+        /// Projects a raw pointer to `effective_profile` without forming `&ThreadProfile`
+        /// (for lock-free panic dumps).
+        ///
+        /// # Safety
+        ///
+        /// `this` must point within a live `ThreadProfile` allocation.
+        #[inline]
+        pub unsafe fn effective_profile_ptr(this: *const Self) -> *const EffectiveProfile {
+            // SAFETY: Caller guarantees `this` points within a live `ThreadProfile`.
+            unsafe { &raw const (*this).effective_profile }
+        }
+
+        #[inline]
+        pub(super) fn apply(&mut self, update: ProfileUpdate<'_>) {
+            match update {
+                ProfileUpdate::Base(bp) => {
+                    self.base_profile = *bp;
+                }
+                ProfileUpdate::Inherited(ipv) => {
+                    ipv.assert_consistency();
+                    // Write the fields individually so LLVM does not carry `#[repr(C)]` tail
+                    // padding across registers/spills on hot PI paths; exhaustive
+                    // destructuring ensures new `InheritedProfileValues` fields are caught.
+                    let &InheritedProfileValues {
+                        total_weight,
+                        uncapped_utilization,
+                        min_deadline,
+                        critical_count,
+                    } = ipv;
+                    self.inherited_profile_values.total_weight = total_weight;
+                    self.inherited_profile_values.uncapped_utilization = uncapped_utilization;
+                    self.inherited_profile_values.min_deadline = min_deadline;
+                    self.inherited_profile_values.critical_count = critical_count;
+                }
+            }
+            self.effective_profile.recompute(&self.base_profile, &self.inherited_profile_values);
+        }
+    }
+}
+
+pub use thread_profile::ThreadProfile;
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -419,19 +451,16 @@ pub struct SubtreeInvariants {
 /// Locking: the queue-related fields (`start_time`, `finish_time`,
 /// `time_slice_ns`, `time_slice_used_ns`, `activation_count`, the run queue
 /// node, and `subtree_invariants`) are guarded by the owning scheduler's
-/// `queue_lock_`. Profile state (`base_profile`, `inherited_profile_values`, and
-/// `effective_profile`) is updated atomically under the thread's lock together with
-/// the owning scheduler's `queue_lock_` (if runnable/running) or the blocking wait
-/// queue's lock (if blocked), and while unlinked from any run queue or wait queue.
-/// A `&SchedulerState` may therefore only be formed while the thread's lock is held
-/// (together with the owning scheduler's `queue_lock_` for a `Ready` or `Running`
-/// thread); with only `queue_lock_` held, read the queue-guarded fields and
-/// `effective_profile` through raw-pointer helpers (`(*state_ptr).field`,
-/// `EffectiveProfile::discipline_raw`, `EffectiveProfile::deadline_raw`,
-/// `SchedulerState::get_effective_cpu_mask_raw`), since another CPU holding the
-/// thread's lock may concurrently write non-profile thread-locked fields of the same
-/// object. This is the Rust counterpart of the C++ `MarkHasOwnedThreadAccess` idiom,
-/// with the reference restriction that Rust's aliasing rules additionally require.
+/// `queue_lock_`, while thread-owned fields outside `profile` (`state`,
+/// affinities, demand migration) are written under the thread's lock alone.
+///
+/// `profile` (`base_profile`, `inherited_profile_values`, `effective_profile`)
+/// is written only while holding the thread's lock together with `queue_lock_`
+/// (when associated with a scheduler) or the blocking wait queue's lock (when
+/// blocked), or the thread's lock alone when detached. Holding any one of those
+/// locks excludes all writers of `profile`, so [`SchedulerState::profile_ref`]
+/// may borrow `&ThreadProfile` without forming `&SchedulerState`. A whole-struct
+/// `&SchedulerState` still requires both locks when `Ready` or `Running`.
 #[pin_init::pin_data]
 #[repr(C)]
 pub struct SchedulerState {
@@ -491,9 +520,7 @@ pub struct SchedulerState {
     /// reservation; meaningful only when `deadline_reservation_cpu != NO_RESERVATION_CPU`.
     pub deadline_reservation_slot: u8,
 
-    pub base_profile: BaseProfile,
-    pub inherited_profile_values: InheritedProfileValues,
-    pub effective_profile: EffectiveProfile,
+    profile: ThreadProfile,
 
     /// The current timeslice allocated to the thread.
     pub time_slice_ns: SchedDuration,
@@ -590,9 +617,7 @@ impl SchedulerState {
             variable_reservation_cpu: NO_RESERVATION_CPU,
             deadline_reservation_cpu: NO_RESERVATION_CPU,
             deadline_reservation_slot: 0,
-            base_profile: BaseProfile::new_fair_with_weight(SchedWeight::from_raw(0), true),
-            inherited_profile_values: InheritedProfileValues::default(),
-            effective_profile: EffectiveProfile::default(),
+            profile: ThreadProfile::default(),
             time_slice_ns: SchedDuration::from_raw(0),
             time_slice_used_ns: SchedDuration::from_raw(0),
             runtime_ns: SchedDuration::from_raw(0),
@@ -677,27 +702,13 @@ impl EffectiveProfile {
     /// The packed deadline parameter format renders in decimal as `-CCCCDDDD`, where `CCCC` is the
     /// capacity and `DDDD` is the relative deadline (period), with a precision of 10us. This is
     /// useful for visualization in Perfetto, which only supports 32-bit signed priority values.
-    ///
-    /// Reads `weight` (and, for deadline profiles, `capacity_ns` and `deadline_ns`) by value
-    /// through `this` without forming a reference to `Self` or mutating `weight`, for use in trace
-    /// hooks where `queue_lock_` may not be held.
-    ///
-    /// # Safety
-    ///
-    /// `this` must point to a valid `EffectiveProfile` whose owning thread's lock is held
-    /// exclusively (preventing concurrent writes to `weight`, `capacity_ns`, and `deadline_ns`).
-    pub unsafe fn get_weight_or_packed_deadline_params_raw(this: *const Self) -> i32 {
-        // SAFETY: `this` is valid and `weight` is stable under the owning thread's lock; reading
-        // fields by value through the raw pointer forms no reference to `Self`.
-        let weight = unsafe { (*this).weight };
-        if weight >= K_MIN_FAIR_WEIGHT {
-            return weight.raw_value() as i32;
+    #[inline]
+    pub fn get_weight_or_packed_deadline_params(&self) -> i32 {
+        if self.weight >= K_MIN_FAIR_WEIGHT {
+            return self.weight.raw_value() as i32;
         }
-        // SAFETY: As above; `weight < 0` indicates a deadline profile, so `capacity_ns` and
-        // `deadline_ns` are valid and stable under the owning thread's lock.
-        let (capacity_ns, deadline_ns) = unsafe { ((*this).capacity_ns, (*this).deadline_ns) };
-        let clamped_scaled_capacity = (capacity_ns.raw_value() / 10_000).clamp(1, 9_999);
-        let clamped_scaled_deadline = (deadline_ns.raw_value() / 10_000).clamp(1, 9_999);
+        let clamped_scaled_capacity = (self.capacity_ns.raw_value() / 10_000).clamp(1, 9_999);
+        let clamped_scaled_deadline = (self.deadline_ns.raw_value() / 10_000).clamp(1, 9_999);
         -((clamped_scaled_capacity * 10_000) + clamped_scaled_deadline)
     }
 
@@ -772,14 +783,7 @@ impl SchedulerState {
             demand_migration_pending: false,
             demand_migration_target: 0,
             variable_reservation_cpu: NO_RESERVATION_CPU,
-            base_profile,
-            inherited_profile_values: InheritedProfileValues {
-                total_weight: SchedWeight::from_raw(0),
-                uncapped_utilization: SchedUtilization::from_raw(0),
-                min_deadline: SchedDuration::from_raw(i64::MAX),
-                critical_count: 0,
-            },
-            effective_profile: EffectiveProfile::new(&base_profile),
+            profile: ThreadProfile::new(base_profile),
             time_slice_ns: SchedDuration::from_raw(0),
             time_slice_used_ns: SchedDuration::from_raw(0),
             runtime_ns: SchedDuration::from_raw(0),
@@ -801,8 +805,51 @@ impl SchedulerState {
         }
     }
 
-    /// Atomically applies `update` to `thread`'s profile inputs and recomputes `effective_profile`
-    /// in place.
+    #[inline]
+    pub fn profile(&self) -> &ThreadProfile {
+        &self.profile
+    }
+
+    #[inline]
+    pub fn base_profile(&self) -> &BaseProfile {
+        self.profile.base_profile()
+    }
+
+    #[inline]
+    pub fn inherited_profile_values(&self) -> &InheritedProfileValues {
+        self.profile.inherited_profile_values()
+    }
+
+    #[inline]
+    pub fn effective_profile(&self) -> &EffectiveProfile {
+        self.profile.effective_profile()
+    }
+
+    /// Projects a raw pointer to `profile` without forming `&SchedulerState` (for panic dumps).
+    ///
+    /// # Safety
+    ///
+    /// `this` must point within a live `SchedulerState` allocation.
+    #[inline]
+    pub unsafe fn profile_ptr(this: *const Self) -> *const ThreadProfile {
+        // SAFETY: Caller guarantees `this` points within a live `SchedulerState`.
+        unsafe { &raw const (*this).profile }
+    }
+
+    /// Borrows `this`'s [`ThreadProfile`] without forming `&SchedulerState`.
+    ///
+    /// # Safety
+    ///
+    /// `this` must point to a valid, initialized `SchedulerState` live for `'a`, and no concurrent
+    /// writer of `profile` may run for `'a` (holds under the thread's lock, the owning scheduler's
+    /// `queue_lock_`, or the blocking wait queue's lock).
+    #[inline]
+    pub unsafe fn profile_ref<'a>(this: *const Self) -> &'a ThreadProfile {
+        // SAFETY: `Self::profile_ptr` projects only `profile` and caller excludes writers.
+        unsafe { &*Self::profile_ptr(this) }
+    }
+
+    /// Atomically applies `update` to `thread`'s [`ThreadProfile`] in place.
     ///
     /// # Safety
     ///
@@ -810,7 +857,7 @@ impl SchedulerState {
     ///   the owning scheduler's `queue_lock_` (if `curr_cpu != INVALID_CPU`) or the blocking wait
     ///   queue's lock (if blocked).
     /// - `thread` must not be linked into any `RunQueue` or `WaitQueueCollection`.
-    /// - No live Rust reference may alias `thread`'s profile fields or `SchedulerState` (and no
+    /// - No live Rust reference may alias `thread`'s `ThreadProfile` or `SchedulerState` (and no
     ///   `&mut` may alias `SchedulerQueueState` or `wait_queue_state`).
     #[inline]
     pub(crate) unsafe fn apply_thread_profile_update(
@@ -824,53 +871,44 @@ impl SchedulerState {
                 let node = &raw const (*Thread::scheduler_queue_state_raw(thread)).run_queue_node;
                 !(*node).in_container()
             },
-            "Cannot mutate thread profile while thread is in a RunQueue"
+            "Cannot mutate ThreadProfile while thread is in a RunQueue"
         );
         debug_assert!(
             // SAFETY: Caller holds the required locks and guarantees no `&mut` aliases
             // `wait_queue_state`.
             unsafe { !Thread::is_in_wait_queue_collection_raw(thread) },
-            "Cannot mutate thread profile while thread is in a WaitQueueCollection"
+            "Cannot mutate ThreadProfile while thread is in a WaitQueueCollection"
         );
-        // SAFETY: `thread` is valid per the caller's contract.
-        let state_ptr = unsafe { Thread::scheduler_state_raw(thread) };
-        match update {
-            ProfileUpdate::Base(bp) => {
-                // SAFETY: Caller holds the required locks with no aliasing references.
-                unsafe { (*state_ptr).base_profile = *bp };
-            }
-            ProfileUpdate::Inherited(ipv) => {
-                ipv.assert_consistency();
-                // Write the fields individually so LLVM does not carry `#[repr(C)]` tail padding
-                // across registers/spills on hot PI paths. Exhaustive destructuring ensures the
-                // compiler catches any new field added to `InheritedProfileValues`.
-                let &InheritedProfileValues {
-                    total_weight,
-                    uncapped_utilization,
-                    min_deadline,
-                    critical_count,
-                } = ipv;
-                // SAFETY: `state_ptr` is the live `Thread`'s `SchedulerState` from
-                // `scheduler_state_raw`; by `# Safety`, the caller holds the required locks
-                // exclusively with no aliasing references, so writing each field of
-                // `inherited_profile_values` through `dst` is valid, aligned, and race-free.
-                unsafe {
-                    let dst = &raw mut (*state_ptr).inherited_profile_values;
-                    (*dst).total_weight = total_weight;
-                    (*dst).uncapped_utilization = uncapped_utilization;
-                    (*dst).min_deadline = min_deadline;
-                    (*dst).critical_count = critical_count;
-                }
-            }
-        }
-        // SAFETY: Caller holds the required locks with no aliasing references; `base_profile`,
-        // `inherited_profile_values`, and `effective_profile` are disjoint fields of `*state_ptr`.
+        // SAFETY: Caller holds the required locks and guarantees `thread` is unlinked with no
+        // aliasing references. Projecting `&raw mut (*state_ptr).profile` avoids forming
+        // `&mut SchedulerState`.
         unsafe {
-            let bp = &raw const (*state_ptr).base_profile;
-            let ipv = &raw const (*state_ptr).inherited_profile_values;
-            let ep = &raw mut (*state_ptr).effective_profile;
-            (*ep).recompute(&*bp, &*ipv);
+            let state_ptr = Thread::scheduler_state_raw(thread);
+            let profile_ptr = &raw mut (*state_ptr).profile;
+            (*profile_ptr).apply(update);
         }
+    }
+
+    #[cfg(ktest)]
+    #[inline]
+    pub fn set_base_profile_for_test(
+        &mut self,
+        base_profile: BaseProfile,
+    ) -> (EffectiveProfile, EffectiveProfile) {
+        let old_ep = *self.profile.effective_profile();
+        self.profile.apply(ProfileUpdate::Base(&base_profile));
+        (old_ep, *self.profile.effective_profile())
+    }
+
+    #[cfg(ktest)]
+    #[inline]
+    pub fn set_inherited_profile_values_for_test(
+        &mut self,
+        ipv: InheritedProfileValues,
+    ) -> (EffectiveProfile, EffectiveProfile) {
+        let old_ep = *self.profile.effective_profile();
+        self.profile.apply(ProfileUpdate::Inherited(&ipv));
+        (old_ep, *self.profile.effective_profile())
     }
 
     pub fn remaining_time_slice_ns(&self) -> SchedDuration {
@@ -890,7 +928,7 @@ impl SchedulerState {
     /// Returns the effective CPU mask of the state at `this` without forming a
     /// reference to it, for use when only the owning scheduler's `queue_lock_` is
     /// held and other fields may be concurrently written by a CPU holding the
-    /// thread's lock (see `EffectiveProfile::discipline_raw`).
+    /// thread's lock.
     ///
     /// # Safety
     /// `this` must point to a valid `SchedulerState` whose `hard_affinity` and
@@ -918,26 +956,27 @@ impl SchedulerState {
     ///
     /// # Safety
     ///
-    /// - `state_ptr` must point to a valid, initialized `SchedulerState` whose
-    ///   `effective_profile` weight is stable for reading and whose `start_time`
-    ///   and `finish_time` fields are exclusively writable for the duration of
-    ///   the call.
-    /// - No live Rust reference (`&` or `&mut`) may alias `state_ptr` or its
-    ///   `effective_profile`, `start_time`, or `finish_time` fields for the
-    ///   duration of the call.
+    /// The caller must ensure that, for the duration of the call:
+    ///
+    /// - `state_ptr` points to a valid, initialized `SchedulerState` whose
+    ///   `profile` has no concurrent writers and whose `start_time` and
+    ///   `finish_time` fields are exclusively writable.
+    /// - No live Rust reference (`&` or `&mut`) aliases `state_ptr` or its
+    ///   `profile`, `start_time`, or `finish_time` fields.
     #[inline]
     pub(super) unsafe fn apply_pending_fair_timeline_update(
         state_ptr: *mut Self,
         mono_start_time_ns: SchedTime,
         mono_finish_time_ns: SchedTime,
     ) {
-        // SAFETY: Projecting `effective_profile`, `start_time`, and `finish_time`
-        // through `state_ptr` per the caller's contract avoids forming a
-        // whole-struct `&mut SchedulerState` on a live `Thread`.
+        // SAFETY: `state_ptr` points to a valid, initialized `SchedulerState`
+        // with no concurrent writers of `profile`, `start_time` and
+        // `finish_time` exclusively writable, and no aliasing references per
+        // the caller's contract. `Self::profile_ref` borrows only `profile`
+        // and the timeline fields are written via raw pointer projection,
+        // avoiding a whole-struct `&mut SchedulerState` on a live `Thread`.
         unsafe {
-            if EffectiveProfile::discipline_raw(&raw const (*state_ptr).effective_profile)
-                == SchedDiscipline::Fair
-            {
+            if Self::profile_ref(state_ptr).effective_profile().is_fair() {
                 (*state_ptr).start_time = mono_start_time_ns;
                 (*state_ptr).finish_time = mono_finish_time_ns;
             } else {

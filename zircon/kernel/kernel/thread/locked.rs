@@ -133,29 +133,24 @@ impl<'p> ChainLockProof<'p, Thread> {
     #[inline]
     pub(crate) fn base_profile(&self) -> &scheduler::BaseProfile {
         let p = self.scheduler_state_ptr();
-        // SAFETY: `self` proves `self.owner().lock()` is held, which guards `base_profile`, and
-        // `&(*p).base_profile` projects only the field place without forming a reference to the
-        // whole `scheduler::SchedulerState`.
-        unsafe { &(*p).base_profile }
+        // SAFETY: `self` proves `self.owner().lock()` is held, excluding writers of `profile`.
+        unsafe { scheduler::SchedulerState::profile_ref(p) }.base_profile()
     }
 
     /// Returns this thread's inherited profile values.
     #[inline]
     pub(crate) fn inherited_profile_values(&self) -> &scheduler::InheritedProfileValues {
         let p = self.scheduler_state_ptr();
-        // SAFETY: `self` proves `self.owner().lock()` is held, which guards
-        // `inherited_profile_values`, and `&(*p).inherited_profile_values` projects only that
-        // field.
-        unsafe { &(*p).inherited_profile_values }
+        // SAFETY: As in `base_profile`.
+        unsafe { scheduler::SchedulerState::profile_ref(p) }.inherited_profile_values()
     }
 
     /// Returns this thread's effective profile.
     #[inline]
     pub(crate) fn effective_profile(&self) -> &scheduler::EffectiveProfile {
         let p = self.scheduler_state_ptr();
-        // SAFETY: `self` proves `self.owner().lock()` is held, which guards `effective_profile`,
-        // and `&(*p).effective_profile` projects only that field.
-        unsafe { &(*p).effective_profile }
+        // SAFETY: As in `base_profile`.
+        unsafe { scheduler::SchedulerState::profile_ref(p) }.effective_profile()
     }
 
     /// Returns this thread's dynamic scheduling parameters, as
