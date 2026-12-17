@@ -104,6 +104,8 @@ rustc_bindgen("handoff-rs.bindgen") {
     "arch::EarlyTicks",  # Provided by //zircon/kernel/lib/arch:arch-rs
     "BootOptions",  # Provided by
                     # //zircon/kernel/lib/boot-options:boot-options-rs
+    "crypto::EntropyPool",  # Provided by
+                            # //zircon/kernel/lib/crypto:entropy-pool-rs
     "memalloc::Range",  # Provided by
                         # //zircon/kernel/phys/lib/memalloc:memalloc-rs
     "PhysHandoffPtr(_.*)?",  # Ready-made generic bindings
@@ -155,7 +157,6 @@ rustc_bindgen("handoff-rs.bindgen") {
   opaque_types = [
     "std::.*",
     "uart::.*",
-    "crypto::.*",
     "elfldltl::.*",
   ]
 
@@ -174,6 +175,7 @@ rustc_bindgen("handoff-rs.bindgen") {
   raw_lines = [
     "use super::{ArchHandoff, Ptr, Slice, Str};",
     "use boot_options::BootOptions;",
+    "use entropy_pool::EntropyPool as crypto_EntropyPool;",
     "use libarch::EarlyTicks as arch_EarlyTicks;",
     "use memalloc::Range as memalloc_Range;",
     "use region_alloc::RegionSpan as ralloc_region_t;",
@@ -232,11 +234,11 @@ rustc_bindgen("handoff-rs.bindgen") {
       "pub _bindgen_opaque_blob: [::core::mem::MaybeUninit<\\1>; \\2],",
     ],
 
-    # `crypto::global_prng::early_boot_seed` borrows and scrubs `entropy_pool`
-    # in place during early boot.
+    # Kept crate-private behind `Handoff::consume_entropy_pool()`, which borrows
+    # and shreds the pool in place.
     [
       "pub entropy_pool: (stdbind_optional<[^>]+>),",
-      "pub entropy_pool: ::core::cell::UnsafeCell<\\1>,",
+      "pub(super) entropy_pool: ::core::cell::UnsafeCell<\\1>,",
     ],
 
     # Drop "k" prefixes since that's a C++-ism that doesn't help with
@@ -307,6 +309,7 @@ kernel_rust_crate("handoff-rs") {
     "//zircon/kernel/bin/rustenv_path",
     "//zircon/kernel/lib/arch:arch-rs",
     "//zircon/kernel/lib/boot-options:boot-options-rs",
+    "//zircon/kernel/lib/crypto:entropy-pool-rs",
     "//zircon/kernel/phys/lib/memalloc:memalloc-rs",
     "//zircon/system/ulib/fbl/rust:fbl",
     "//zircon/system/ulib/region-alloc/rust:region-alloc",

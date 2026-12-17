@@ -39,6 +39,8 @@ pub use stdbind::Optional;
 pub use sys::*;
 
 use core::ffi::CStr;
+
+use entropy_pool::EntropyPool;
 use fbl::NameArray;
 use kprint::kprintln;
 use region_alloc::RegionSpan;
@@ -356,6 +358,31 @@ impl Handoff {
         // concurrent write to `gPhysHandoff` occurs, and temporary hand-off memory backing
         // `self.extra_vmos` remains mapped and unmodified for the lifetime of the returned slice.
         unsafe { self.extra_vmos.as_ref() }
+    }
+
+    /// Borrows the handed-off entropy pool in place for the duration of `f`, then clears the slot,
+    /// shredding the pool in place without copying its bytes. Returns `None` if no pool was handed
+    /// off or it was already consumed.
+    ///
+    /// The slot is not cleared if `f` unwinds (the kernel builds with `panic = "abort"`).
+    ///
+    /// # Safety
+    ///
+    /// For the duration of this call (including while `f` executes, and even when returning
+    /// `None`), the hand-off must not end, no other overlapping `&` or `&mut` reference to the
+    /// handed-off entropy pool may exist, and no concurrent or re-entrant access to it may occur.
+    #[inline]
+    pub unsafe fn consume_entropy_pool<R>(&self, f: impl FnOnce(&EntropyPool) -> R) -> Option<R> {
+        // SAFETY: Caller guarantees no other overlapping `&` or `&mut` reference and no concurrent
+        // or re-entrant access to `self.entropy_pool` for the duration of this call (including when
+        // returning `None`).
+        let slot = unsafe { &mut *self.entropy_pool.get() };
+        let Optional::Some(pool) = &*slot else {
+            return None;
+        };
+        let result = f(pool);
+        *slot = Optional::None;
+        Some(result)
     }
 
     /// Returns the kernel's virtual heap VMAR description, if any.
