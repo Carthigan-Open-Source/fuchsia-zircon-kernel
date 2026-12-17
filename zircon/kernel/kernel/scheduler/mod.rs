@@ -303,10 +303,11 @@ pub use bandwidth_reservation::BandwidthReservationCache;
 pub use diagnostics::{TryDumpResult, get_projected_cpu_stats};
 pub use fair_starvation::{FairStarvationReport, fair_starvation_init};
 pub use pi::{
-    PiNode, PiNodeRef, join_node_to_pi_graph, split_node_from_pi_graph,
+    PiNode, PiNodeRef, PiTarget, join_node_to_pi_graph, split_node_from_pi_graph,
     thread_base_profile_changed, upstream_thread_base_profile_changed,
 };
 pub use power::{DownHoldPreemptTimerAction, PowerLevelControlState, update_power_level};
+pub(crate) use profile::ProfileUpdate;
 pub use profile::{
     AffinityType, BaseProfile, EffectiveProfile, InheritedProfileValues, QueueDisposition,
     SchedDeadlineParams, SchedDiscipline, SchedulerQueueState, SchedulerState,
@@ -3539,40 +3540,47 @@ impl Scheduler {
             let scheduler = &*scheduler_ptr;
 
             scheduler.assert_in_scheduler(thread);
-            let queue_state = &mut *Thread::scheduler_queue_state_raw(thread);
 
-            let state = &mut *state_ptr;
-            // We are becoming the idle thread. We should currently be running with a
-            // fair (not deadline) profile, and we should not be holding any locks
-            // (therefore, we should not be inheriting any profile pressure).
-            debug_assert!(state.base_profile.is_fair());
-            debug_assert_eq!(state.inherited_profile_values.total_weight.raw_value(), 0);
-            debug_assert_eq!(state.inherited_profile_values.uncapped_utilization.raw_value(), 0);
+            let idle_profile = {
+                let queue_state = &mut *Thread::scheduler_queue_state_raw(thread);
+                let state = &*state_ptr;
+                // We are becoming the idle thread. We should currently be running with a
+                // fair (not deadline) profile, and we should not be holding any locks
+                // (therefore, we should not be inheriting any profile pressure).
+                debug_assert!(state.base_profile.is_fair());
+                debug_assert_eq!(state.inherited_profile_values.total_weight.raw_value(), 0);
+                debug_assert_eq!(
+                    state.inherited_profile_values.uncapped_utilization.raw_value(),
+                    0
+                );
 
-            // We should also be the currently active thread on this core, but no
-            // longer. We are about to either exit, or `unblock_idle`.
-            debug_assert_eq!((*scheduler.state.get()).active_thread, thread);
-            debug_assert!(scheduler.runnable_task_count() > 0);
+                // We should also be the currently active thread on this core, but no
+                // longer. We are about to either exit, or `unblock_idle`.
+                debug_assert_eq!((*scheduler.state.get()).active_thread, thread);
+                debug_assert!(scheduler.runnable_task_count() > 0);
 
-            queue_state.on_remove(INVALID_CPU); // Set active to false.
-            scheduler.set_active_thread(core::ptr::null_mut());
+                queue_state.on_remove(INVALID_CPU); // Set active to false.
+                scheduler.set_active_thread(core::ptr::null_mut());
 
-            let mut weight_total = scheduler.weight_total();
-            weight_total -= state.effective_profile.weight;
-            debug_assert!(weight_total.raw_value() >= 0);
-            scheduler.set_weight_total(weight_total);
+                let mut weight_total = scheduler.weight_total();
+                weight_total -= state.effective_profile.weight;
+                debug_assert!(weight_total.raw_value() >= 0);
+                scheduler.set_weight_total(weight_total);
 
-            let runnable_task_count = scheduler.runnable_task_count();
-            scheduler.set_runnable_task_count(runnable_task_count - 1);
+                let runnable_task_count = scheduler.runnable_task_count();
+                scheduler.set_runnable_task_count(runnable_task_count - 1);
 
-            let delta = SchedDuration::from_raw(-state.expected_runtime_ns.raw_value());
-            scheduler.update_total_expected_runtime(delta);
+                let delta = SchedDuration::from_raw(-state.expected_runtime_ns.raw_value());
+                scheduler.update_total_expected_runtime(delta);
 
-            state
-                .base_profile
-                .set_fair_weight(SchedulerState::convert_priority_to_weight(IDLE_PRIORITY));
-            state.effective_profile.mark_base_profile_changed();
-            state.recompute_effective_profile();
+                BaseProfile::new_fair_with_weight(
+                    SchedulerState::convert_priority_to_weight(IDLE_PRIORITY),
+                    state.base_profile.inheritable,
+                )
+            };
+            // SAFETY: `thread`'s lock and `scheduler`'s `queue_lock_` are held, `thread` is
+            // unlinked, and `queue_state` and `state` above have been dropped.
+            SchedulerState::apply_thread_profile_update(thread, ProfileUpdate::Base(&idle_profile));
         }
     }
 }

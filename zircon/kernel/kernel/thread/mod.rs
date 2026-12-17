@@ -810,12 +810,11 @@ pub struct Thread {
     // or under `get_lock()`.
     flags: RelaxedAtomicU32,
     signals: RelaxedAtomicU32,
-    // Guard: split (see `scheduler::SchedulerState`). `state`, `base_profile`,
-    // `inherited_profile_values` and the `effective_profile` dirty flags are written under
-    // `get_lock()`; for a thread blocked in a wait queue, its `effective_profile` (dirty flags
-    // included) is written with that queue's lock held as well, and for a `Ready` or `Running`
-    // thread, its `effective_profile` parameters are written with the owning scheduler's
-    // `queue_lock_` held as well. The queue-related members
+    // Guard: split (see `scheduler::SchedulerState`). `base_profile`, `inherited_profile_values`,
+    // and `effective_profile` are updated atomically under `get_lock()` together with the owning
+    // scheduler's `queue_lock_` (when associated with a scheduler) or the blocking wait queue's
+    // lock (when blocked), or under `get_lock()` alone when detached. `state` is written under
+    // `get_lock()`. The queue-related members
     // (`start_time`, `finish_time`, time slices, `activation_count`, the run-queue node,
     // `subtree_invariants`) are written under the owning scheduler's `queue_lock_`. `curr_cpu`
     // and `last_cpu` are written with both the thread's lock and the scheduler's `queue_lock_`
@@ -2254,6 +2253,24 @@ impl Thread {
     #[inline]
     pub fn scheduler_state_ptr(&self) -> *mut scheduler::SchedulerState {
         self.scheduler_state.get().cast::<scheduler::SchedulerState>()
+    }
+
+    /// Returns `true` if the thread at `this` has its wait-queue tree node currently linked into
+    /// a `WaitQueueCollection`, without forming a `&Thread`.
+    ///
+    /// # Safety
+    ///
+    /// `this` must point to a valid, initialized `Thread`; see
+    /// `wait_queue::ThreadState::in_wait_queue_collection_raw` for the required lock and aliasing
+    /// invariants on `wait_queue_state`.
+    #[inline]
+    pub(crate) unsafe fn is_in_wait_queue_collection_raw(this: *const Self) -> bool {
+        // SAFETY: Forwarded from the caller; `&raw const` avoids forming `&Thread`.
+        unsafe {
+            crate::kernel::wait_queue::ThreadState::in_wait_queue_collection_raw(
+                &raw const (*this).wait_queue_state,
+            )
+        }
     }
 
     /// Returns a reference to the global thread list spinlock (`Thread::get_list_lock()`).

@@ -139,15 +139,6 @@ impl<'p> ChainLockProof<'p, Thread> {
         unsafe { &(*p).base_profile }
     }
 
-    /// Returns this thread's base profile mutably.
-    #[inline]
-    pub(crate) fn base_profile_mut(&mut self) -> &mut scheduler::BaseProfile {
-        let p = self.scheduler_state_ptr();
-        // SAFETY: As in `base_profile`; the unique borrow of `self` ensures no other reference to
-        // `base_profile` is live.
-        unsafe { &mut (*p).base_profile }
-    }
-
     /// Returns this thread's inherited profile values.
     #[inline]
     pub(crate) fn inherited_profile_values(&self) -> &scheduler::InheritedProfileValues {
@@ -158,17 +149,6 @@ impl<'p> ChainLockProof<'p, Thread> {
         unsafe { &(*p).inherited_profile_values }
     }
 
-    /// Returns this thread's inherited profile values mutably.
-    #[inline]
-    pub(crate) fn inherited_profile_values_mut(
-        &mut self,
-    ) -> &mut scheduler::InheritedProfileValues {
-        let p = self.scheduler_state_ptr();
-        // SAFETY: As in `inherited_profile_values`; the unique borrow of `self` ensures no other
-        // reference to `inherited_profile_values` is live.
-        unsafe { &mut (*p).inherited_profile_values }
-    }
-
     /// Returns this thread's effective profile.
     #[inline]
     pub(crate) fn effective_profile(&self) -> &scheduler::EffectiveProfile {
@@ -176,76 +156,6 @@ impl<'p> ChainLockProof<'p, Thread> {
         // SAFETY: `self` proves `self.owner().lock()` is held, which guards `effective_profile`,
         // and `&(*p).effective_profile` projects only that field.
         unsafe { &(*p).effective_profile }
-    }
-
-    /// Marks this thread's base profile dirty without forming `&mut EffectiveProfile` or
-    /// `&mut SchedulerState`, so concurrent `queue_lock_` raw-pointer readers of the profile
-    /// parameters on `Ready` or `Running` threads are not aliased.
-    ///
-    /// # Safety
-    ///
-    /// If the thread is blocked in a wait queue, the caller must also hold that queue's lock:
-    /// wait queue ordering hooks form `&EffectiveProfile` (covering `dirty_flags` when
-    /// `scheduler_extra_invariant_validation` is enabled) under the queue's lock alone.
-    #[inline]
-    pub(crate) unsafe fn mark_base_profile_changed(&mut self) {
-        let p = self.scheduler_state_ptr();
-        // SAFETY: `self` proves `self.owner().lock()` is held exclusively and, if the thread is
-        // blocked in a wait queue, the caller holds that queue's lock too. `&raw mut` projects
-        // `effective_profile` without forming a reference to `SchedulerState` or
-        // `EffectiveProfile`, and `mark_base_profile_changed_raw` touches only `dirty_flags`.
-        unsafe {
-            scheduler::EffectiveProfile::mark_base_profile_changed_raw(
-                &raw mut (*p).effective_profile,
-            );
-        }
-    }
-
-    /// Marks this thread's inherited profile dirty without forming `&mut EffectiveProfile` or
-    /// `&mut SchedulerState`, so concurrent `queue_lock_` raw-pointer readers of the profile
-    /// parameters on `Ready` or `Running` threads are not aliased.
-    ///
-    /// # Safety
-    ///
-    /// If the thread is blocked in a wait queue, the caller must also hold that queue's lock:
-    /// wait queue ordering hooks form `&EffectiveProfile` (covering `dirty_flags` when
-    /// `scheduler_extra_invariant_validation` is enabled) under the queue's lock alone.
-    #[inline]
-    pub(crate) unsafe fn mark_inherited_profile_changed(&mut self) {
-        let p = self.scheduler_state_ptr();
-        // SAFETY: As in `mark_base_profile_changed`.
-        unsafe {
-            scheduler::EffectiveProfile::mark_inherited_profile_changed_raw(
-                &raw mut (*p).effective_profile,
-            );
-        }
-    }
-
-    /// Recomputes this thread's effective profile from its `base_profile` and
-    /// `inherited_profile_values` without forming a reference to the whole
-    /// [`scheduler::SchedulerState`].
-    ///
-    /// # Safety
-    ///
-    /// - If the thread is blocked in a wait queue, the caller must also hold that queue's lock
-    ///   (wait queue ordering hooks read `&EffectiveProfile` under the queue's lock alone).
-    /// - If the thread is associated with a scheduler (`Ready` or `Running`), the caller must also
-    ///   hold that scheduler's `queue_lock_` (scheduler paths read `effective_profile` fields
-    ///   under `queue_lock_` alone).
-    #[inline]
-    pub(crate) unsafe fn recompute_effective_profile(&mut self) {
-        let p = self.scheduler_state_ptr();
-        // SAFETY: `self` proves `self.owner().lock()` is held exclusively, which guards
-        // `base_profile` and `inherited_profile_values`, and the caller's contract excludes
-        // concurrent wait-queue and scheduler `queue_lock_` readers of `effective_profile`. Each
-        // field place is projected individually from the raw pointer without forming a reference
-        // to the surrounding `scheduler::SchedulerState`, and the three fields are disjoint.
-        unsafe {
-            let bp = &(*p).base_profile;
-            let ipv = &(*p).inherited_profile_values;
-            let ep = &mut (*p).effective_profile;
-            ep.recompute(bp, ipv);
-        }
     }
 
     /// Returns this thread's dynamic scheduling parameters, as

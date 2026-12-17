@@ -13,8 +13,9 @@ use crate::kconcurrent::{
 };
 use crate::kernel::scheduler;
 use crate::kernel::scheduler::{
-    BaseProfile, EffectiveProfile, InheritedProfileValues, PiNode, PiNodeRef, SchedDiscipline,
-    SchedDuration, SchedUtilization, SchedWeight, WaitQueueInheritedSchedulerState,
+    BaseProfile, EffectiveProfile, InheritedProfileValues, PiNode, PiNodeRef, PiTarget,
+    SchedDiscipline, SchedDuration, SchedUtilization, SchedWeight,
+    WaitQueueInheritedSchedulerState,
 };
 use crate::kernel::thread::{PreemptDisabledToken, Thread};
 use crate::kernel::wait_queue::{ForceInheritance, assert_in_wait_queue};
@@ -139,27 +140,27 @@ pub(crate) trait PropagateOpTag: Copy {
     /// The operation selected by this tag.
     const OP: PropagateOp;
 
-    /// Informs the scheduler of the PI change between `upstream` and `downstream`, and updates
+    /// Informs the scheduler of the PI change between `upstream` and `target`, and updates
     /// the PI kcounters.
     ///
     /// # Panics
     ///
-    /// Panics if `upstream` or `downstream` is an [`OwnedWaitQueue`] whose
+    /// Panics if `upstream` or `target` is an [`OwnedWaitQueue`] whose
     /// `inherited_scheduler_state_storage` is `None`.
     ///
     /// # Safety
     ///
-    /// - `upstream` and `downstream` must be distinct nodes whose locks, along with every lock in
-    ///   the PI chain downstream of `downstream` (including any wait queue `downstream` is blocked
-    ///   in), are held by the active `ChainLockTransaction`.
+    /// - `upstream` and `target` must be distinct nodes whose locks, along with every lock in the
+    ///   PI chain downstream of `target` (including any wait queue `target` is blocked in), are
+    ///   held by the active `ChainLockTransaction`.
     /// - Interrupts and preemption must be disabled, and no scheduler `queue_lock_` may be held on
     ///   the current CPU.
-    /// - No conflicting `ChainLockProof` or live borrow of `upstream`'s or `downstream`'s
+    /// - No conflicting `ChainLockProof` or live borrow of `upstream`'s or `target`'s
     ///   `SchedulerState`, `inherited_scheduler_state_storage` `KCell`, or pointed-to
     ///   `WaitQueueInheritedSchedulerState` may exist across the call.
-    unsafe fn propagate<U: PiNode, D: PiNode>(
+    unsafe fn propagate<U: PiNode>(
         upstream: &U,
-        downstream: &D,
+        target: PiTarget<'_>,
         old_target_ep: Option<&EffectiveProfile>,
         clt_token: &ChainLockTransactionToken,
         preempt_disabled_token: &PreemptDisabledToken,
@@ -189,9 +190,9 @@ impl PropagateOpTag for AddSingleEdgeTag {
     ///
     /// See [`PropagateOpTag::propagate`].
     #[inline]
-    unsafe fn propagate<U: PiNode, D: PiNode>(
+    unsafe fn propagate<U: PiNode>(
         upstream: &U,
-        downstream: &D,
+        target: PiTarget<'_>,
         _old_target_ep: Option<&EffectiveProfile>,
         clt_token: &ChainLockTransactionToken,
         preempt_disabled_token: &PreemptDisabledToken,
@@ -199,9 +200,9 @@ impl PropagateOpTag for AddSingleEdgeTag {
         preempt_disabled_token.assert_held();
         // SAFETY: Forwarded from the caller.
         unsafe {
-            scheduler::join_node_to_pi_graph(upstream, downstream, clt_token);
+            scheduler::join_node_to_pi_graph(upstream, target, clt_token);
         }
-        if D::IS_THREAD {
+        if matches!(target, PiTarget::Thread(..)) {
             PI_PROMOTIONS.add(1);
         }
     }
@@ -214,9 +215,9 @@ impl PropagateOpTag for RemoveSingleEdgeTag {
     ///
     /// See [`PropagateOpTag::propagate`].
     #[inline]
-    unsafe fn propagate<U: PiNode, D: PiNode>(
+    unsafe fn propagate<U: PiNode>(
         upstream: &U,
-        downstream: &D,
+        target: PiTarget<'_>,
         old_target_ep: Option<&EffectiveProfile>,
         clt_token: &ChainLockTransactionToken,
         preempt_disabled_token: &PreemptDisabledToken,
@@ -224,9 +225,9 @@ impl PropagateOpTag for RemoveSingleEdgeTag {
         preempt_disabled_token.assert_held();
         // SAFETY: Forwarded from the caller.
         unsafe {
-            scheduler::split_node_from_pi_graph(upstream, downstream, old_target_ep, clt_token);
+            scheduler::split_node_from_pi_graph(upstream, target, old_target_ep, clt_token);
         }
-        if D::IS_THREAD {
+        if matches!(target, PiTarget::Thread(..)) {
             PI_DEMOTIONS.add(1);
         }
     }
@@ -239,9 +240,9 @@ impl PropagateOpTag for BaseProfileChangedTag {
     ///
     /// See [`PropagateOpTag::propagate`].
     #[inline]
-    unsafe fn propagate<U: PiNode, D: PiNode>(
+    unsafe fn propagate<U: PiNode>(
         upstream: &U,
-        downstream: &D,
+        target: PiTarget<'_>,
         _old_target_ep: Option<&EffectiveProfile>,
         clt_token: &ChainLockTransactionToken,
         preempt_disabled_token: &PreemptDisabledToken,
@@ -258,9 +259,9 @@ impl PropagateOpTag for BaseProfileChangedTag {
         };
         // SAFETY: Forwarded from the caller.
         unsafe {
-            scheduler::upstream_thread_base_profile_changed(upstream, downstream, clt_token);
+            scheduler::upstream_thread_base_profile_changed(upstream, target, clt_token);
         }
-        if D::IS_THREAD {
+        if matches!(target, PiTarget::Thread(..)) {
             PI_BP_CHANGED.add(1);
         }
     }
@@ -417,8 +418,8 @@ impl OwnedWaitQueue {
     /// Assert that a thread (which we have locked exclusively) owns a specific
     /// wait queue, meaning that we should be able to examine parts of that queue's
     /// state (like, whether or not it has any blocked threads, and what the IPVs
-    /// of the queue currently are).  See comments in `apply_ipv_delta_to_thread` for
-    /// details.
+    /// of the queue currently are).  See comments in `compute_updated_thread_ipv`
+    /// for details.
     ///
     /// # Safety
     ///
@@ -462,9 +463,10 @@ impl OwnedWaitQueue {
         ret
     }
 
-    /// Apply a change in IPV to a thread.  When `Some`, `old_ipv` refers to the
-    /// IPV values which need to be removed from the thread's IPVs, while `new_ipv`
-    /// refers to the IPV vales which need to be added to the  thread's IPVs.
+    /// Compute a thread's updated [`InheritedProfileValues`] after applying an IPV
+    /// delta without mutating `thread`.  Keeping the `owned_wait_queues()` scan here
+    /// (outside `queue_lock_`) lets the scheduler apply the result and recompute
+    /// `effective_profile` atomically under the appropriate queue lock.
     ///
     /// 1) When a graph edge is added, `old_ipv` will be `None` as no IPV pressure
     ///    was removed.
@@ -478,15 +480,13 @@ impl OwnedWaitQueue {
     ///
     /// # Safety
     ///
-    /// The caller must ensure that the locks of `thread` and of every node in the PI chain
-    /// downstream of the propagation which reached `thread` (including any wait queue `thread` is
-    /// blocked in, even if it is not an `OwnedWaitQueue`) are held by the active transaction, and
-    /// that no other proof or guard for `thread` is used during the call.
-    unsafe fn apply_ipv_delta_to_thread(
+    /// `thread`'s lock must be held exclusively by the active transaction with no other proof or
+    /// guard for `thread` used during the call.
+    unsafe fn compute_updated_thread_ipv(
         old_ipv: Option<&InheritedProfileValues>,
         new_ipv: Option<&InheritedProfileValues>,
         thread: &Thread,
-    ) {
+    ) -> InheritedProfileValues {
         debug_assert!(old_ipv.is_some() || new_ipv.is_some());
 
         let mut weight_delta = new_ipv.map_or(SchedWeight::from_raw(0), |ipv| ipv.total_weight);
@@ -500,27 +500,17 @@ impl OwnedWaitQueue {
         }
 
         // SAFETY: Forwarded from the caller.
-        let mut thread_proof = unsafe { assume_locked(thread) };
+        let thread_proof = unsafe { assume_locked(thread) };
 
-        // Only the fields of the thread's `SchedulerState` which are guarded by its lock are
-        // accessed (through field projections), since a thread at the end of a PI chain may be in
-        // another CPU's run queue, whose `queue_lock_` guards its other fields.
-        // SAFETY: The caller holds the locks of `thread` and of every downstream node in its PI
-        // chain, which includes the lock of the wait queue `thread` is blocked in, if any.
-        unsafe {
-            thread_proof.mark_inherited_profile_changed();
-        }
-        let thread_min_deadline = {
-            let thread_ipv = thread_proof.inherited_profile_values_mut();
-            thread_ipv.total_weight += weight_delta;
-            thread_ipv.uncapped_utilization += util_delta;
-            thread_ipv.critical_count += critical_delta;
+        let mut updated_ipv = *thread_proof.inherited_profile_values();
+        let thread_min_deadline = updated_ipv.min_deadline;
+        updated_ipv.total_weight += weight_delta;
+        updated_ipv.uncapped_utilization += util_delta;
+        updated_ipv.critical_count += critical_delta;
 
-            debug_assert!(thread_ipv.total_weight >= SchedWeight::from_raw(0));
-            debug_assert!(thread_ipv.uncapped_utilization >= SchedUtilization::from_raw(0));
-            debug_assert!(thread_ipv.critical_count >= 0);
-            thread_ipv.min_deadline
-        };
+        debug_assert!(updated_ipv.total_weight >= SchedWeight::from_raw(0));
+        debug_assert!(updated_ipv.uncapped_utilization >= SchedUtilization::from_raw(0));
+        debug_assert!(updated_ipv.critical_count >= 0);
 
         // If a set of IPVs is going away, and the value which is going away was the
         // minimum, then we need to recompute the new minimum by checking the
@@ -600,12 +590,12 @@ impl OwnedWaitQueue {
             }
         };
 
-        let thread_ipv = thread_proof.inherited_profile_values_mut();
-        thread_ipv.min_deadline = new_min_deadline;
-        thread_ipv.assert_consistency();
+        updated_ipv.min_deadline = new_min_deadline;
+        updated_ipv.assert_consistency();
+        updated_ipv
     }
 
-    /// Apply a change in IPV to an owned wait queue.  See `apply_ipv_delta_to_thread`
+    /// Apply a change in IPV to an owned wait queue.  See `compute_updated_thread_ipv`
     /// for an explanation of the parameters.
     ///
     /// # Safety
@@ -1139,7 +1129,7 @@ impl OwnedWaitQueue {
                         unsafe {
                             Op::propagate(
                                 upstream_node,
-                                owq_iter,
+                                PiTarget::OwnedWaitQueue(owq_iter),
                                 old_owq_ep.as_ref(),
                                 clt_token,
                                 preempt_disabled_token,
@@ -1165,7 +1155,7 @@ impl OwnedWaitQueue {
                         unsafe {
                             Op::propagate(
                                 upstream_node,
-                                owq_iter,
+                                PiTarget::OwnedWaitQueue(owq_iter),
                                 old_owq_ep.as_ref(),
                                 clt_token,
                                 preempt_disabled_token,
@@ -1199,24 +1189,16 @@ impl OwnedWaitQueue {
                 // Propagate from the current `owq_iter` to the current `thread_iter`.
                 // Apply the change in pressure to the next thread in the chain.
                 thread_iter.lock().assert_held(clt_token);
-                // SAFETY: `thread_iter`'s lock and every lock downstream in the PI chain
-                // (including any wait queue it is blocked in) are held.
-                unsafe { Self::apply_ipv_delta_to_thread(lost_ipv, added_ipv, thread_iter) };
-                // SAFETY:
-                // - `upstream_node` and `thread_iter` are distinct nodes in the acyclic locked PI
-                //   chain (disjoint types when `U = OwnedWaitQueue`; strictly downstream via
-                //   `owq_iter.owner_thread()` when `U = Thread`), and their locks plus every lock
-                //   downstream of `thread_iter` (including any wait queue it is blocked in) are
-                //   held by the active transaction.
-                // - Interrupts and preemption are disabled and no scheduler `queue_lock_` is held
-                //   on the current CPU (per caller).
-                // - No external conflicting proof or scheduler/storage borrow exists (per caller),
-                //   and all local `owq_proof`, `*owq_iss`, and `apply_ipv_delta_to_thread` borrows
-                //   above have ended.
+                // SAFETY: `thread_iter`'s lock is held exclusively with no conflicting borrow.
+                let updated_ipv =
+                    unsafe { Self::compute_updated_thread_ipv(lost_ipv, added_ipv, thread_iter) };
+                // SAFETY: `upstream_node` and `thread_iter` are distinct nodes in the locked PI
+                // chain, interrupts/preemption are disabled with no `queue_lock_` held, and all
+                // local borrows above have ended.
                 unsafe {
                     Op::propagate(
                         upstream_node,
-                        thread_iter,
+                        PiTarget::Thread(thread_iter, &updated_ipv),
                         None,
                         clt_token,
                         preempt_disabled_token,
@@ -1286,28 +1268,14 @@ impl OwnedWaitQueue {
                 old_ipvs = Self::snapshot_thread_ipv(&thread_guard.proof(), ForceInheritance::No);
             }
 
-            // Regardless of the state of the thread whose base profile has changed, we
-            // need to update the base profile and let the scheduler know.  The scheduler
-            // code will handle:
-            // 1) Updating our effective profile
-            // 2) Repositioning us in our wait queue (if we are blocked)
-            // 3) Updating our dynamic scheduling parameters (if we are either runnable or
-            //    a blocked deadline thread)
-            // 4) Updating the scheduler's state (if we happen to be a runnable thread).
-            {
-                let mut thread_proof = thread_guard.proof();
-                *thread_proof.base_profile_mut() = *profile;
-                // SAFETY: `thread_guard` holds `thread`'s lock, and `lock_pi_chain_from_thread`
-                // locked the rest of its PI chain, including the wait queue it is blocked in, if
-                // any.
-                unsafe {
-                    thread_proof.mark_base_profile_changed();
-                }
-            }
+            // Pass the new base profile directly into the scheduler, which will atomically
+            // update `base_profile` and `effective_profile`, reposition `thread` if blocked,
+            // and update dynamic parameters and scheduler bookkeeping.
             // SAFETY: The entire PI chain starting from `thread` is locked, the transaction is
-            // finalized, and `thread`'s base profile was just changed.
+            // finalized, interrupts/preemption are disabled with no `queue_lock_` held, and no
+            // conflicting proof or borrow is live (`thread_guard` is unused across the call).
             unsafe {
-                scheduler::thread_base_profile_changed(thread, token);
+                scheduler::thread_base_profile_changed(thread, profile, token);
             }
 
             // Now, if we are blocked in an owned wait queue, propagate the consequences
