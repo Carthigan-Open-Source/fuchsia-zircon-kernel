@@ -1480,10 +1480,6 @@ impl VmObjectPaged {
         size: u64,
         copy_name: bool,
     ) -> Result<(RefPtr<VmObject>, bool), Status> {
-        // If this VMO is contiguous then we allow creating an uncached slice. When zeroing pages
-        // that are reclaimed from having been loaned from a contiguous VMO, we will zero the pages
-        // and flush the zeroes to RAM.
-        let allow_uncached = (options & Self::CONTIGUOUS) != 0;
         options |= Self::REFERENCE;
 
         if self.can_block_on_page_requests() {
@@ -1518,8 +1514,16 @@ impl VmObjectPaged {
 
                 // SAFETY: `token` witnesses `self`'s own VMO lock.
                 let cache_policy = unsafe { self.vmo.get_mapping_cache_policy_locked(token) };
-                // We know that we are not contiguous so we should not be uncached either.
-                if cache_policy != ARCH_MMU_FLAG_CACHED && !allow_uncached {
+                // Allow creating slices of non-cached VMOs (both contiguous and non-contiguous).
+                // Every cache-sensitive `VmCowPages` path (e.g., zero-fill clean+invalidate,
+                // decompression, page replacement, data transfer, and reclaim/dedup skips) keys
+                // off the paged backlink's cache policy. A slice copies its parent's policy under
+                // the shared lock, the backlink re-homes to a surviving reference/slice with the
+                // same policy, and `set_mapping_cache_policy` rejects changes while any parent,
+                // child, or reference exists. Non-slice references stay restricted to cached VMOs
+                // to avoid unnecessarily widening the syscall contract until a use case requires
+                // it.
+                if cache_policy != ARCH_MMU_FLAG_CACHED && !is_slice {
                     break 'locked Err(Status::BAD_STATE);
                 }
 
