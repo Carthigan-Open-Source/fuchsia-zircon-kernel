@@ -56,7 +56,7 @@ use zx_types::{
 };
 
 /// Signals that can be asserted on a ChannelDispatcher by userspace.
-const ALLOWED_SIGNALS: u32 = ZX_USER_SIGNAL_ALL | ZX_CHANNEL_READABLE | ZX_CHANNEL_WRITABLE;
+const ALLOWED_SIGNALS: u32 = ZX_USER_SIGNAL_ALL;
 
 /// Kernel generated transaction IDs have the most significant bit set to distinguish them from
 /// userspace generated transaction IDs.

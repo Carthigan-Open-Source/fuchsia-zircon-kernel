@@ -2828,7 +2828,8 @@ mod kind_tests {
     use zerocopy::FromZeros;
     use zx_status::Status;
     use zx_types::{
-        ZX_COUNTER_SIGNALED, ZX_EVENT_SIGNALED, ZX_EVENTPAIR_PEER_CLOSED, ZX_INTERRUPT_VIRTUAL,
+        ZX_CHANNEL_PEER_CLOSED, ZX_CHANNEL_READABLE, ZX_CHANNEL_WRITABLE, ZX_COUNTER_SIGNALED,
+        ZX_EVENT_SIGNALED, ZX_EVENTPAIR_PEER_CLOSED, ZX_INTERRUPT_VIRTUAL,
         ZX_IOB_ACCESS_EP0_CAN_MAP_READ, ZX_IOB_ACCESS_EP0_CAN_MAP_WRITE,
         ZX_IOB_DISCIPLINE_TYPE_NONE, ZX_IOB_REGION_TYPE_PRIVATE, ZX_KOID_INVALID, ZX_MAX_NAME_LEN,
         ZX_OBJ_TYPE_CHANNEL, ZX_OBJ_TYPE_COUNTER, ZX_OBJ_TYPE_EVENT, ZX_OBJ_TYPE_EVENTPAIR,
@@ -3109,6 +3110,20 @@ mod kind_tests {
         expect_true!(has_signals(disp0, ZX_USER_SIGNAL_0 | ZX_EVENT_SIGNALED));
         expect_eq!(0, disp1.poll_signals() & (ZX_USER_SIGNAL_0 | ZX_EVENT_SIGNALED));
         expect_err!(disp0.user_signal_self(0, ZX_OBJECT_SIGNAL_4), Status::INVALID_ARGS);
+
+        // A channel takes the user signals only, rejecting kernel-owned channel signals.
+        let (ch0, ch1, _rights) = unwrap_ok!(ChannelDispatcher::create());
+        let disp0: &Dispatcher = ch0.dispatcher();
+        let disp1: &Dispatcher = ch1.dispatcher();
+        expect_eq!(ZX_CHANNEL_WRITABLE, disp0.poll_signals());
+        expect_ok!(disp0.user_signal_self(0, ZX_USER_SIGNAL_0));
+        expect_eq!(ZX_CHANNEL_WRITABLE | ZX_USER_SIGNAL_0, disp0.poll_signals());
+        expect_eq!(ZX_CHANNEL_WRITABLE, disp1.poll_signals());
+        for sig in [ZX_CHANNEL_READABLE, ZX_CHANNEL_WRITABLE, ZX_CHANNEL_PEER_CLOSED] {
+            expect_err!(disp0.user_signal_self(0, sig), Status::INVALID_ARGS);
+            expect_err!(disp0.user_signal_self(sig, 0), Status::INVALID_ARGS);
+        }
+        expect_eq!(ZX_CHANNEL_WRITABLE | ZX_USER_SIGNAL_0, disp0.poll_signals());
     }
 
     /// Tests that `user_signal_self` is not supported on non-waitable kinds.
@@ -3165,6 +3180,19 @@ mod kind_tests {
         // Once the last handle to the peer has gone away, there is no peer to signal.
         drop(ep1);
         expect_err!(disp0.user_signal_peer(0, ZX_USER_SIGNAL_0), Status::PEER_CLOSED);
+
+        // A channel lets `user_signal_peer` change user signals only.
+        let (ch0, ch1, _rights) = unwrap_ok!(ChannelDispatcher::create());
+        let disp0: &Dispatcher = ch0.dispatcher();
+        let disp1: &Dispatcher = ch1.dispatcher();
+        expect_ok!(disp0.user_signal_peer(0, ZX_USER_SIGNAL_0));
+        expect_eq!(ZX_CHANNEL_WRITABLE | ZX_USER_SIGNAL_0, disp1.poll_signals());
+        for sig in [ZX_CHANNEL_READABLE, ZX_CHANNEL_WRITABLE, ZX_CHANNEL_PEER_CLOSED] {
+            expect_err!(disp0.user_signal_peer(0, sig), Status::INVALID_ARGS);
+            expect_err!(disp0.user_signal_peer(sig, 0), Status::INVALID_ARGS);
+        }
+        expect_eq!(ZX_CHANNEL_WRITABLE | ZX_USER_SIGNAL_0, disp1.poll_signals());
+        expect_eq!(ZX_CHANNEL_WRITABLE, disp0.poll_signals());
     }
 
     /// Tests that `on_zero_handles` reaches the concrete class however the last handle goes away.

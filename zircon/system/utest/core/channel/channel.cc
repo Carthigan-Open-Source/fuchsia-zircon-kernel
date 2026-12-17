@@ -26,6 +26,7 @@
 #include <zircon/errors.h>
 #include <zircon/rights.h>
 #include <zircon/syscalls/policy.h>
+#include <zircon/syscalls/port.h>
 #include <zircon/types.h>
 
 #include <atomic>
@@ -385,6 +386,111 @@ TEST(ChannelTest, CloseSignalsPeerReturnsPeerClosed) {
   ASSERT_OK(zx::channel::create(0, &local, &remote));
   local.reset();
   ASSERT_EQ(remote.signal_peer(0, ZX_USER_SIGNAL_0), ZX_ERR_PEER_CLOSED);
+}
+
+TEST(ChannelTest, SignalRejectsKernelSignals) {
+  auto get_signals = [](const zx::channel& ch) {
+    zx_signals_t pending = 0;
+    EXPECT_STATUS(ch.wait_one(0, zx::time::infinite_past(), &pending), ZX_ERR_TIMED_OUT);
+    return pending;
+  };
+
+  constexpr zx_signals_t kKernelSignals[] = {
+      ZX_CHANNEL_READABLE,
+      ZX_CHANNEL_WRITABLE,
+      ZX_CHANNEL_PEER_CLOSED,
+  };
+
+  auto expect_kernel_signals_rejected = [&](const zx::channel& self, const zx::channel& peer,
+                                            zx_signals_t expected_self,
+                                            zx_signals_t expected_peer) {
+    for (zx_signals_t sig : kKernelSignals) {
+      EXPECT_STATUS(self.signal(0, sig), ZX_ERR_INVALID_ARGS);
+      EXPECT_STATUS(self.signal(sig, 0), ZX_ERR_INVALID_ARGS);
+      EXPECT_STATUS(self.signal(0, sig | ZX_USER_SIGNAL_0), ZX_ERR_INVALID_ARGS);
+      EXPECT_STATUS(self.signal(sig | ZX_USER_SIGNAL_0, ZX_USER_SIGNAL_1), ZX_ERR_INVALID_ARGS);
+
+      EXPECT_STATUS(self.signal_peer(0, sig), ZX_ERR_INVALID_ARGS);
+      EXPECT_STATUS(self.signal_peer(sig, 0), ZX_ERR_INVALID_ARGS);
+      EXPECT_STATUS(self.signal_peer(0, sig | ZX_USER_SIGNAL_0), ZX_ERR_INVALID_ARGS);
+      EXPECT_STATUS(self.signal_peer(sig | ZX_USER_SIGNAL_0, ZX_USER_SIGNAL_1),
+                    ZX_ERR_INVALID_ARGS);
+
+      EXPECT_EQ(get_signals(self), expected_self);
+      EXPECT_EQ(get_signals(peer), expected_peer);
+    }
+  };
+
+  zx::channel local;
+  zx::channel remote;
+  ASSERT_OK(zx::channel::create(0, &local, &remote));
+
+  // Kernel-owned signals are rejected on an empty channel without mutating signals.
+  expect_kernel_signals_rejected(local, remote, ZX_CHANNEL_WRITABLE, ZX_CHANNEL_WRITABLE);
+
+  // Kernel-owned signals remain rejected while a message is queued on remote.
+  ASSERT_OK(local.write(0, &kChannelData, sizeof(kChannelData), nullptr, 0));
+  constexpr zx_signals_t kQueuedSignals = ZX_CHANNEL_WRITABLE | ZX_CHANNEL_READABLE;
+  ASSERT_EQ(get_signals(remote), kQueuedSignals);
+  expect_kernel_signals_rejected(remote, local, kQueuedSignals, ZX_CHANNEL_WRITABLE);
+  expect_kernel_signals_rejected(local, remote, ZX_CHANNEL_WRITABLE, kQueuedSignals);
+
+  uint32_t data = 0;
+  ASSERT_OK(remote.read(0, &data, nullptr, sizeof(data), 0, nullptr, nullptr));
+  EXPECT_EQ(data, kChannelData);
+  EXPECT_EQ(get_signals(remote), ZX_CHANNEL_WRITABLE);
+
+  // Kernel-owned signals remain rejected on self after the peer closes.
+  local.reset();
+  ASSERT_EQ(get_signals(remote), ZX_CHANNEL_PEER_CLOSED);
+  for (zx_signals_t sig : kKernelSignals) {
+    EXPECT_STATUS(remote.signal(0, sig), ZX_ERR_INVALID_ARGS);
+    EXPECT_STATUS(remote.signal(sig, 0), ZX_ERR_INVALID_ARGS);
+    EXPECT_STATUS(remote.signal(0, sig | ZX_USER_SIGNAL_0), ZX_ERR_INVALID_ARGS);
+    EXPECT_STATUS(remote.signal(sig | ZX_USER_SIGNAL_0, ZX_USER_SIGNAL_1), ZX_ERR_INVALID_ARGS);
+    EXPECT_EQ(get_signals(remote), ZX_CHANNEL_PEER_CLOSED);
+  }
+}
+
+TEST(ChannelTest, RejectedSignalPeerReadableDoesNotSuppressEdgeWait) {
+  zx::channel local;
+  zx::channel remote;
+  ASSERT_OK(zx::channel::create(0, &local, &remote));
+
+  zx::port port;
+  ASSERT_OK(zx::port::create(0, &port));
+
+  ASSERT_STATUS(local.signal_peer(0, ZX_CHANNEL_READABLE), ZX_ERR_INVALID_ARGS);
+
+  zx_signals_t pending = 0;
+  ASSERT_STATUS(remote.wait_one(0, zx::time::infinite_past(), &pending), ZX_ERR_TIMED_OUT);
+  ASSERT_EQ(pending, ZX_CHANNEL_WRITABLE);
+
+  uint32_t data = 0;
+  uint32_t actual_bytes = 0;
+  uint32_t actual_handles = 0;
+  EXPECT_STATUS(remote.read(0, &data, nullptr, sizeof(data), 0, &actual_bytes, &actual_handles),
+                ZX_ERR_SHOULD_WAIT);
+
+  constexpr uint64_t kPortKey = 0x1234;
+  ASSERT_OK(remote.wait_async(port, kPortKey, ZX_CHANNEL_READABLE, ZX_WAIT_ASYNC_EDGE));
+
+  zx_port_packet_t packet = {};
+  EXPECT_STATUS(port.wait(zx::time::infinite_past(), &packet), ZX_ERR_TIMED_OUT);
+
+  ASSERT_OK(local.write(0, &kChannelData, sizeof(kChannelData), nullptr, 0));
+
+  ASSERT_OK(port.wait(zx::time::infinite(), &packet));
+  EXPECT_EQ(packet.key, kPortKey);
+  EXPECT_EQ(packet.type, ZX_PKT_TYPE_SIGNAL_ONE);
+  EXPECT_OK(packet.status);
+  EXPECT_EQ(packet.signal.trigger, ZX_CHANNEL_READABLE);
+  EXPECT_EQ(packet.signal.observed, ZX_CHANNEL_READABLE | ZX_CHANNEL_WRITABLE);
+
+  ASSERT_OK(remote.read(0, &data, nullptr, sizeof(data), 0, &actual_bytes, &actual_handles));
+  EXPECT_EQ(actual_bytes, sizeof(kChannelData));
+  EXPECT_EQ(actual_handles, 0u);
+  EXPECT_EQ(data, kChannelData);
 }
 
 TEST(ChannelTest, OnFlightHandlesSignalledWhenPeerIsClosed) {
