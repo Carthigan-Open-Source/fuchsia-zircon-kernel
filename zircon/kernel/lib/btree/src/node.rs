@@ -1105,12 +1105,26 @@ impl<K: Key, V, S: Copy + Default, const N: usize, const C: bool, const PB: usiz
         unsafe {
             if !node.valid_index(self.index) {
                 core::hint::cold_path();
-                if let Some(next) = node.next() {
-                    self.node = Some(next);
-                    self.index = 0;
-                } else {
-                    self.index = NodeRef::<K, V, S, N, C, PB, NB>::MAX_VALUES;
-                }
+                *self = Self::advance_leaf_from(node);
+            }
+        }
+    }
+
+    /// Slow path of `wrap_in` when advancing past the last item of `node`.
+    ///
+    /// # Safety
+    ///
+    /// `node` is live and its `next` link field is readable (not concurrently mutated).
+    #[cold]
+    #[cfg_attr(debug_assertions, inline(never))]
+    unsafe fn advance_leaf_from(node: NodeRef<K, V, S, N, C, PB, NB>) -> Self {
+        // SAFETY: The caller guarantees `node`'s header and `next` link field are live and
+        // readable, which `NodeRef::next` requires.
+        unsafe {
+            if let Some(next) = node.next() {
+                Self { node: Some(next), index: 0 }
+            } else {
+                Self { node: Some(node), index: NodeRef::<K, V, S, N, C, PB, NB>::MAX_VALUES }
             }
         }
     }

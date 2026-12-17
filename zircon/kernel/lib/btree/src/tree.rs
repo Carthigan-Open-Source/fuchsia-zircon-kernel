@@ -403,7 +403,6 @@ impl<
     /// As [`insert`](Self::insert) without the cursor. Returns `Ok` or the insertion error.
     /// Prefer this to `insert` when the new item's position is not needed: no cursor is returned
     /// through memory, and no position is kept.
-    #[inline]
     pub fn insert_value(&mut self, key: K, value: V) -> Result<(), InsertError<V>> {
         // SAFETY: `mutate` detaches the tree when a panic can unwind.
         self.mutate(|tree| unsafe { tree.insert_internal(key, value, None) })
@@ -419,13 +418,12 @@ impl<
     }
     /// Removes the item whose key is exactly `key` and drops it, returning whether there was one.
     /// Prefer this to `remove` when the item is not needed: no `(K, V)` is returned through memory.
-    #[inline]
-    pub fn remove_key(&mut self, key: &K) -> bool {
+    pub fn remove_key(&mut self, key: K) -> bool {
         if let Some(root) = self.intermediate_root() {
             // SAFETY: `root` is the root of this exclusively borrowed tree, and it is not a leaf.
-            return unsafe { self.remove_walk(root, *key) };
+            return unsafe { self.remove_walk(root, key) };
         }
-        let Some((node, index)) = self.find_item(*key) else {
+        let Some((node, index)) = self.find_item(key) else {
             return false;
         };
         // SAFETY: `find_item` returns an item of this exclusively borrowed tree.
@@ -511,6 +509,9 @@ impl<
     ///
     /// Both can return `Stop` to terminate the walk early and return `Ok`. Any error will also
     /// terminate the walk and be returned to the caller.
+    // Inlined so that callers can keep their walk state in registers. Not forced, so that cold
+    // callers can leave the loop and its `PathTracker` out of line.
+    #[inline]
     pub fn walk<'a, T: ?Sized, E, Subtree, Leaf>(
         &'a self,
         context: &mut T,
@@ -3431,7 +3432,7 @@ impl<
 > Iterator for Iter<'a, K, V, O, A, N, C, PB, NB>
 {
     type Item = (K, &'a V);
-    #[inline]
+    #[inline(always)]
     fn next(&mut self) -> Option<Self::Item> {
         if self.front == self.end {
             core::hint::cold_path();
@@ -5002,13 +5003,13 @@ mod tests {
         }
         for k in 0..5u64 {
             assert_eq!(tree.remove(&k), Some((k, k * 5)));
-            assert!(!tree.remove_key(&k));
+            assert!(!tree.remove_key(k));
             assert!(tree.debug_validate_tree());
         }
         // `remove_key` reports a hit and a miss.
         tree.insert(7, 70).unwrap();
-        assert!(!tree.remove_key(&8));
-        assert!(tree.remove_key(&7));
+        assert!(!tree.remove_key(8));
+        assert!(tree.remove_key(7));
         assert!(tree.find(&7).get().is_none());
         assert!(tree.debug_validate_tree());
     }
@@ -5024,11 +5025,11 @@ mod tests {
             tree.insert(key, DropTracker::new(&drops)).unwrap();
         }
         assert!(tree.intermediate_root().is_none());
-        assert!(!tree.remove_key(&9));
+        assert!(!tree.remove_key(9));
         assert_eq!(drops.get(), 0);
-        assert!(tree.remove_key(&1));
+        assert!(tree.remove_key(1));
         assert_eq!(drops.get(), 1);
-        assert!(!tree.remove_key(&1));
+        assert!(!tree.remove_key(1));
         assert_eq!(drops.get(), 1);
         drop(tree);
         assert_eq!(drops.get(), 3);
@@ -5042,9 +5043,9 @@ mod tests {
         let walks = removal_stats::walks();
         for (removed, key) in [0, 499, 250, 251, 100].into_iter().enumerate() {
             assert!(tree.intermediate_root().is_some());
-            assert!(tree.remove_key(&key));
+            assert!(tree.remove_key(key));
             assert_eq!(drops.get(), removed + 1);
-            assert!(!tree.remove_key(&key));
+            assert!(!tree.remove_key(key));
             assert_eq!(drops.get(), removed + 1);
         }
         assert_eq!(removal_stats::walks(), walks + 10);
@@ -6504,7 +6505,7 @@ mod tests {
                     let _ = tree.iter().rev().count();
                 }
                 8 => {
-                    let _ = tree.remove_key(&key);
+                    let _ = tree.remove_key(key);
                 }
                 9 => {
                     let _ = tree.find_le(&key).get();
@@ -7337,7 +7338,7 @@ mod tests {
     /// and value, and returns whether there was an item.
     fn remove_one(tree: &mut TestTree<'_, u64, u64>, key: u64, use_remove_key: bool) -> bool {
         if use_remove_key {
-            tree.remove_key(&key)
+            tree.remove_key(key)
         } else {
             match tree.remove(&key) {
                 Some(removed) => {

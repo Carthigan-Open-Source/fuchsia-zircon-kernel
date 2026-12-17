@@ -278,7 +278,7 @@ impl ProtectionRanges {
     /// Removes the transition at `key`, which must exist.
     #[inline]
     fn remove_range(&mut self, key: usize) {
-        let removed = self.0.remove_key(&key);
+        let removed = self.0.remove_key(key);
         debug_assert!(removed);
     }
 
