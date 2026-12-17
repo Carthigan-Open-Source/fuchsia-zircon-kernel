@@ -496,7 +496,9 @@ fn sessions_default() -> PathBuf {
 }
 
 fn agent(ctx: &Ctx) -> Option<zpo::agent::Agent> {
-    extensions::agent(&ctx.ext_dirs).map(|(a, cmd)| zpo::agent::Agent::new(a.name, cmd))
+    extensions::agent(&ctx.ext_dirs).map(|(a, cmd)| {
+        zpo::agent::Agent::new(a.name, cmd).with_fuchsia_dir(ctx.fuchsia_dir.clone())
+    })
 }
 
 fn params_json(p: Option<(i64, i64)>) -> Value {
