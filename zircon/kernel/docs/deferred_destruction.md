@@ -199,6 +199,29 @@ while keeping the scope registered on `Thread`:
 3. Any child or peer references dropped by that destructor append to `tail` and
    are processed by subsequent iterations of the same flat loop.
 
+`drain_scope_from_first` holds a timeslice-extension guard (equivalent to
+`AutoExpiringPreemptDisabler` with `DEFAULT_TIMESLICE_EXTENSION`, 150 us,
+projecting `PreemptionState` directly from the caller's `current` `Thread`
+pointer to avoid an extra per-CPU thread load) across the drain loop so
+`CriticalMutex` acquisitions performed by destructors (such as `TheHeapLock` in
+`sized_free`) share a single timeslice extension rather than repeating
+`PreemptionState` relaxed load/store setup and pending-preemption teardown per
+acquisition, while preserving any outer caller-installed extension and bounding
+deferral to one default extension budget. This saves instructions once a drain
+performs at least two `CriticalMutex` acquisitions at the cost of extra
+setup/teardown instructions on single-acquisition drains.
+
+Holding the extension across the drain loop has a preemption trade-off compared
+with narrow lock-scoped extensions (such as `HandleTable::clean` or
+`handle_dup_replace`): it defers local preemption for up to 150 us across
+unguarded destructor work and plain-mutex spins, and contended `CriticalMutex`
+acquisitions inside destructors observe the outer extension and skip rollback
+in `Mutex::acquire_contended_mutex`. If local preemption becomes pending while
+spinning on a contended `CriticalMutex`, toggling `preempt_disabler` enters
+`preempt_reenable_slow` without yielding until the extension expires or the
+spin otherwise terminates. This cannot deadlock because spinning remains
+bounded and blocking still proceeds normally.
+
 `drain_scope_from_first` counts destroyed objects in a single drain pass and
 asserts `destroyed_count <= MAX_DEFERRED_DELETIONS` (`16 * 1024 * 1024`) in
 debug builds to catch unbounded re-queuing bugs while permitting legitimate
