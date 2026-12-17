@@ -75,7 +75,7 @@ def main():
     )
     args = parser.parse_args()
 
-    with open(args.metadata_file, "r") as metadata_file:
+    with open(args.metadata_file) as metadata_file:
         metadata = json.load(metadata_file)
 
     max_size = 0
