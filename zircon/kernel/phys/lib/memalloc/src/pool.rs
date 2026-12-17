@@ -59,10 +59,6 @@ unsafe extern "C" {
         min_alignment: u64,
         out_addr: *mut u64,
     ) -> bool;
-    fn cpp_pool_find_containing_range(
-        pool: *const bindings::memalloc_Pool,
-        addr: u64,
-    ) -> *const Range;
     fn cpp_pool_update_ram_subranges(
         pool: *mut bindings::memalloc_Pool,
         ty: Type,
@@ -347,8 +343,7 @@ impl Pool {
 
     /// Yield the range in the pool containing `addr`, or None if there is no such range.
     pub fn find_containing_range(self: Pin<&Self>, addr: u64) -> Option<Range> {
-        let ptr = unsafe { cpp_pool_find_containing_range(self.as_cpp_ptr(), addr) };
-        if ptr.is_null() { None } else { Some(unsafe { *ptr }) }
+        self.iter().take_while(|r| r.addr() <= addr).find(|r| addr < r.end())
     }
 
     /// Destructively reallocate all RAM types within the given range to `ty`.
