@@ -1638,9 +1638,10 @@ impl<'a> LookupCursor<'a> {
 
         // Skip range change updates in the case where we're forking the singleton zero page so that
         // we can use a more optimal unmap request ourselves. However, if the zero content came from
-        // a hidden owner with a pending child range update (e.g. a concurrent `DedupZeroPage` whose
-        // deferred unmap has not yet run), mappings in `target` may still point to the old page
-        // rather than the shared zero page, so perform a full `Unmap` instead of `UnmapZeroPage`.
+        // a hidden owner with a pending child range update (e.g. a concurrent `dedup_zero_page`
+        // whose deferred unmap has not yet run), mappings in `target` may still point to the old
+        // page rather than the shared zero page, so perform a full `Unmap` instead of
+        // `UnmapZeroPage`.
         let (owner, owner_token) = self.owner_info.owner.locked_or(target, &self.token);
         let unmap_zero_page = source == vm_get_zero_page()
             && owner.pending_child_range_updates_locked(owner_token) == 0;
@@ -2125,7 +2126,7 @@ impl VmCowPages {
         }
     }
 
-    /// Iterates a range within a visible node, invoking a callback for every `VmPageListEntry` the
+    /// Iterates a range within a visible node, invoking a callback for every `VmPageOrMarker` the
     /// node owns (fully or partially) in that range.
     ///
     /// The callback is invoked at most once per each offset within the range, as the node can own

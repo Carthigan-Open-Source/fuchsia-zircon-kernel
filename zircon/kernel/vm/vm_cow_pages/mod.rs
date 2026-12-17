@@ -3839,7 +3839,7 @@ impl VmCowPages {
         self.page_list_locked(guard.token()).lookup(offset).is_some_and(|p| p.is_reference())
     }
 
-    /// Simulates the first half of `ReclaimPageForCompression` by swapping the resident page at
+    /// Simulates the first half of `reclaim_page_for_compression` by swapping the resident page at
     /// `offset` for `compressor`'s temporary reference and removing the page from the page queues.
     ///
     /// # Safety
@@ -4815,7 +4815,7 @@ impl VmCowPages {
         // If the new page is different from the original page, then we must remove the original
         // page from any mappings that reference this node or its descendants. We must also unmap
         // if `page_owner` has a pending child range update (e.g. a concurrent
-        // `ReclaimPageForCompression` whose deferred unmap has not yet run), as `page` may have
+        // `reclaim_page_for_compression` whose deferred unmap has not yet run), as `page` may have
         // been freshly decompressed from a temporary reference while our mappings still point to
         // the old page being reclaimed.
         let do_range_update =
@@ -4948,7 +4948,7 @@ impl VmCowPages {
             )
         };
 
-        // If `marker_owner` has a pending child range update (e.g. a concurrent `DedupZeroPage`
+        // If `marker_owner` has a pending child range update (e.g. a concurrent `dedup_zero_page`
         // whose deferred unmap has not yet run), mappings of `self` may still point to the old
         // page rather than the shared zero page, so perform a full `Unmap` instead of
         // `UnmapZeroPage`.
@@ -5996,9 +5996,9 @@ impl VmCowPages {
             } else if p.is_reference() {
                 // Regular compressed references can stay compressed (decompression will clean and
                 // invalidate if needed). A temporary reference represents an in-flight
-                // `ReclaimPageForCompression` that dropped the VMO lock; convert it back to a real
-                // page via `move_reference` so it is cleaned/invalidated now and the concurrent
-                // compression discards its result upon reacquiring the lock.
+                // `reclaim_page_for_compression` that dropped the VMO lock; convert it back to a
+                // real page via `move_reference` so it is cleaned/invalidated now and the
+                // concurrent compression discards its result upon reacquiring the lock.
                 let compression = compression.get_or_insert_with(|| {
                     pmm::node().get_page_compression().expect("compression must be present")
                 });
@@ -7641,10 +7641,10 @@ impl VmCowPages {
             self.set_not_pinned_locked(token, page, offset);
         }
         // `make_page_from_reference` decompressed into `page` through the cached physmap. If this
-        // VMO has a non-cached mapping policy (e.g. transitioned via `SetMappingCachePolicy` while
-        // compressed), clean and invalidate `page` so uncached mappings observe the decompressed
-        // contents instead of stale physical DRAM and dirty physmap cache lines cannot later
-        // clobber uncached writes.
+        // VMO has a non-cached mapping policy (e.g. transitioned via `set_mapping_cache_policy`
+        // while compressed), clean and invalidate `page` so uncached mappings observe the
+        // decompressed contents instead of stale physical DRAM and dirty physmap cache lines
+        // cannot later clobber uncached writes.
         // SAFETY: Per `# Safety`, `token` witnesses ownership of `self`'s own lock, and we only
         // read the mapping cache policy without calling `RefPtr::from_ref` or `RefPtr::add_ref`.
         if let Some(paged) = unsafe { self.get_paged_backlink_locked(token) }

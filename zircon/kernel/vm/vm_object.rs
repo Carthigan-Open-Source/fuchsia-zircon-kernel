@@ -431,16 +431,16 @@ pub trait VmObjectInterface: sealed::Sealed {
 
     /// Indicates start of writeback for the range `[offset, offset + len)`. Any `Dirty` pages in
     /// the range are transitioned to `AwaitingClean`, in preparation for transition to `Clean`
-    /// when the writeback is done (See `VmCowPages::DirtyState` for details of these states).
-    /// `offset` and `len` must be page aligned. `is_zero_range` specifies whether the caller
-    /// intends to write back the specified range as zeros.
+    /// when the writeback is done (See `vm_cow_pages::pager::DirtyState` for details of these
+    /// states). `offset` and `len` must be page aligned. `is_zero_range` specifies whether the
+    /// caller intends to write back the specified range as zeros.
     fn writeback_begin(&self, _offset: u64, _len: u64, _is_zero_range: bool) -> Result<(), Status> {
         Err(Status::NOT_SUPPORTED)
     }
 
     /// Indicates end of writeback for the range `[offset, offset + len)`. Any `AwaitingClean`
-    /// pages in the range are transitioned to `Clean` (See `VmCowPages::DirtyState` for details of
-    /// these states). `offset` and `len` must be page aligned.
+    /// pages in the range are transitioned to `Clean` (See `vm_cow_pages::pager::DirtyState` for
+    /// details of these states). `offset` and `len` must be page aligned.
     fn writeback_end(&self, _offset: u64, _len: u64) -> Result<(), Status> {
         Err(Status::NOT_SUPPORTED)
     }

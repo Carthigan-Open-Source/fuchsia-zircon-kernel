@@ -591,7 +591,7 @@ mod vm_cow_pages_rs {
                 expect_eq!(PmmOptDelayReuse::Default, cow.should_delay_reuse_on_free());
             }
 
-            // `supply_pages_locked` (C++ `DecrementCowContentShareCount`).
+            // `supply_pages_locked`.
             {
                 let (vmo, _clone) = make_vmos!(pin);
                 let cow = vmo.cow_pages();

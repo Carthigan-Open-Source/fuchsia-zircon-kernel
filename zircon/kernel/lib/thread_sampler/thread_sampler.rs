@@ -872,7 +872,7 @@ impl ThreadSampler {
         // We unfortunately run into some complexity here: while the buffer our samples are in is
         // created by the kernel and is safe to read from, the user memory we are writing to could
         // be pager-backed. This means that when we attempt to write to it as part of the
-        // `VmObjectPaged::ReadUser` call, we cannot be holding locks.
+        // `copy_slice_to_user` call, we cannot be holding locks.
         //
         // During the copy, we'd need to prevent:
         //   1) The buffers being destroyed due to the read handle being `zx_handle_close`'d

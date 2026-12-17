@@ -942,7 +942,7 @@ pub struct PageSource {
 
     /// Lock used by the VMO to perform synchronization across its hierarchy. This lock does not
     /// strictly belong here, but this is a convenient and efficient place to put it.
-    /// See VmCowPages::DeferredOps for more.
+    /// See `vm_cow_pages::DeferredOps` for more.
     #[pin]
     #[mutex]
     paged_vmo_mutex: KMutex<TrackedMutex>,
@@ -1457,7 +1457,7 @@ impl PageSource {
     }
 
     /// Method for the VmCowPages to retrieve the lock for paged VMOs.
-    /// See VmCowPages::DeferredOps.
+    /// See `vm_cow_pages::DeferredOps`.
     #[inline]
     pub fn paged_vmo_lock(&self) -> &KMutex<PagedVmoMutexClass, TrackedMutex> {
         &self.paged_vmo_mutex

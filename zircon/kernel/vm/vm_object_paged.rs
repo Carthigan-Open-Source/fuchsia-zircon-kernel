@@ -935,8 +935,8 @@ impl VmObjectPaged {
             return Err(Status::OUT_OF_RANGE);
         }
 
-        // This function isn't used to create slices or pager-backed VMOs, so VmCowPageOptions can
-        // be NONE.
+        // This function isn't used to create slices or pager-backed VMOs, so `VmCowPagesOptions`
+        // can be `NONE`.
         let cow_pages = VmCowPages::create(
             VmCowPagesOptions::NONE,
             pmm_alloc_flags,

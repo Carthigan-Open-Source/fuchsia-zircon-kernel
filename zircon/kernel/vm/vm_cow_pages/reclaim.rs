@@ -1124,8 +1124,8 @@ impl VmCowPages {
         VM_RECLAIM_FAIL_NO_RECLAMATION_STRATEGY.add(1);
 
         // Either no other strategies, or reclamation failed, so to avoid this page remaining in a
-        // reclamation list we simulate an access. Do not want to place it in the ReclaimFailed
-        // queue since our failure was not based on page contents.
+        // reclamation list we simulate an access. Do not want to place it in the
+        // `PageQueue::FAILED_RECLAIM` queue since our failure was not based on page contents.
         Err(self.mark_accessed_if_owned(page, offset))
     }
 

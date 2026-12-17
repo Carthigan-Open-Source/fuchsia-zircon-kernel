@@ -86,7 +86,7 @@ struct vm_page {
       // Tracks state used to determine whether the page is dirty and its contents need to written
       // back to the page source at some point, and when it has been cleaned. Used for pages backed
       // by a user pager. The three states supported are Clean, Dirty, and AwaitingClean (more
-      // details in VmCowPages::DirtyState).
+      // details in vm_cow_pages::pager::DirtyState).
       uint8_t dirty_state : VM_PAGE_OBJECT_DIRTY_STATE_BITS;
 
       // This struct has no type name and exists inside an unpacked parent and so it really doesn't

@@ -84,11 +84,11 @@ enum SentinelType {
     End,
 }
 
-/// The various dirty states that a zero interval can be in. Refer to VmCowPages::DirtyState for
-/// an explanation of the states. Note that an AwaitingClean state is not encoded in the interval
-/// state bits. This information is instead stored using the awaiting_clean_length for convenience,
-/// where a non-zero length indicates that the interval is AwaitingClean. Doing this affords
-/// more convenient splitting and merging of intervals.
+/// The various dirty states that a zero interval can be in. Refer to
+/// `vm_cow_pages::pager::DirtyState` for an explanation of the states. Note that an AwaitingClean
+/// state is not encoded in the interval state bits. This information is instead stored using the
+/// awaiting_clean_length for convenience, where a non-zero length indicates that the interval is
+/// AwaitingClean. Doing this affords more convenient splitting and merging of intervals.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u32)]
 pub enum ZeroRangeDirtyState {
@@ -1017,7 +1017,7 @@ mod pln_slab {
     /// # Invariants
     ///
     /// Only ever instantiated once in the singleton `PLN_SLAB` static; no other
-    /// `VmPageListNodeSlab` or `KMutex<VmPageListNodeSlabLockClass, _>` instance may be created.
+    /// `VmPageListNodeSlab` instance may be created.
     #[ksync::guarded]
     struct VmPageListNodeSlab {
         /// Mutex that protects `slab`.
@@ -2688,7 +2688,7 @@ impl VmPageList {
             .map_or(core::ptr::null_mut(), NonNull::as_ptr)
     }
 
-    /// Internal helper for AddZeroInterval.
+    /// Internal helper for `add_zero_interval`.
     /// |replace_existing_slot| can optionally be set to true if a zero interval spanning a single
     /// page is being added, and the slot at that offset is already populated (but Empty) and can be
     /// reused.
