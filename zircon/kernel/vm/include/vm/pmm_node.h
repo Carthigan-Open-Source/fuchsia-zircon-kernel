@@ -6,9 +6,7 @@
 #ifndef ZIRCON_KERNEL_VM_INCLUDE_VM_PMM_NODE_H_
 #define ZIRCON_KERNEL_VM_INCLUDE_VM_PMM_NODE_H_
 
-#include <lib/fit/function.h>
 #include <lib/page/size.h>
-#include <lib/zx/result.h>
 
 #include <fbl/canary.h>
 #include <fbl/intrusive_double_list.h>
@@ -48,16 +46,14 @@ class PmmNode;
 // Per numa node collection of pmm arenas and worker threads.
 //
 // This is an opaque handle to a PmmNode that is implemented, and owned, by Rust (see pmm_node.rs).
-// It has no state of its own, cannot be constructed from C++, and forwards all of its methods to
-// Rust. The global instance is retrieved with Pmm::Node().
+// It has no state of its own, cannot be constructed from C++, and forwards its one method to Rust.
+// The global instance is retrieved with Pmm::Node().
 class PmmNode {
  public:
   PmmNode() = delete;
   ~PmmNode() = delete;
 
   DISALLOW_COPY_ASSIGN_AND_MOVE(PmmNode);
-
-  vm_page_t* PaddrToPage(paddr_t addr);
 
   static constexpr int kIndexZeroBits = 3;
 
@@ -68,27 +64,13 @@ class PmmNode {
   // Note: This method is faster than `page_to_index`, about the cost of some basic math
   //       and bit manipulation.
   vm_page_t* IndexToPage(uint32_t index);
-
-  // main allocator routines
-  zx::result<vm_page_t*> AllocPage(uint alloc_flags);
-  void FreePage(vm_page* page, PmmOptDelayReuse delay_reuse = PmmOptDelayReuse::Default);
-  void FreeList(VmPageDoublyLinkedList* list,
-                PmmOptDelayReuse delay_reuse = PmmOptDelayReuse::Default);
-
-  // Begins freeing a loaned page that was previously allocated by `PmmNode::alloc_loaned_page` by
-  // moving into a holding object. It is an error to attempt to free a non loaned page. When this
-  // method is called the |page| must have a valid backlink (i.e. be in the OBJECT state with an
-  // owner set). This backlink should be removed by the |release_page| callback, which is invoked
-  // under the loaned pages lock, prior to transition the page into the holding state. The caller
-  // *must*, at some point in the future, complete the page freeing process by passing the provided
-  // |flph| into a |FinishFreeLoanedPages| call.
-  void BeginFreeLoanedPage(vm_page_t* page, fit::inline_function<void(vm_page_t*)> release_page,
-                           FreeLoanedPagesHolder& flph);
-  // Completes the freeing of any loaned pages in |flph|, after which |flph| is allowed to be
-  // destructed. Once this method is called on a given |flph| that object is effectively 'dead' and
-  // is not allowed to be passed to any PmmNode methods.
-  void FinishFreeLoanedPages(FreeLoanedPagesHolder& flph);
 };
+
+extern "C" vm_page_t* rust_pmm_node_index_to_page(PmmNode* node, uint32_t index);
+
+inline vm_page_t* PmmNode::IndexToPage(uint32_t index) {
+  return rust_pmm_node_index_to_page(this, index);
+}
 
 // Object for managing freeing of loaned pages via a temporary holding object. Can be instantiated
 // on the stack and then passed into different PmmNode methods, the object itself has no publicly

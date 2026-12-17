@@ -36,7 +36,6 @@ use ksync::{KMutex, LockToken, guarded, kcell_init};
 use pin_init::{PinInit, Wrapper, pin_data, pin_init};
 use pmm_node_bindings as bindings;
 use zx_status::Status;
-use zx_types::{zx_paddr_t, zx_status_t};
 
 const LOCAL_TRACE: u32 = 0;
 
@@ -778,7 +777,7 @@ impl PmmNode {
         // (`search_hint`), so forming shared references here never aliases a `&mut`.
         // `used_arena_count` never exceeds `ARENA_COUNT` as `init_arena` refuses to add more arenas
         // than that, so the range is in bounds. Using an unchecked range avoids inlining a panic
-        // path into every caller, including the C++ callers of `PmmNode::PaddrToPage()`.
+        // path into every caller.
         unsafe {
             let used = *self.used_arena_count.get();
             debug_assert!(used <= Self::ARENA_COUNT);
@@ -2933,15 +2932,6 @@ mod witness {
 
 use witness::*;
 
-/// FFI wrapper for [`PmmNode::paddr_to_page`]; see `PmmNode::PaddrToPage()`.
-#[unsafe(no_mangle)]
-extern "C" fn rust_pmm_node_paddr_to_page(
-    node: &PmmNode,
-    addr: zx_paddr_t,
-) -> *mut page_bindings::vm_page_t {
-    node.paddr_to_page(PAddr(addr)).map_or(core::ptr::null_mut(), VmPagePtr::as_ffi)
-}
-
 /// FFI wrapper for [`PmmNode::index_to_page`]; see `PmmNode::IndexToPage()`.
 ///
 /// # Safety
@@ -2954,108 +2944,6 @@ unsafe extern "C" fn rust_pmm_node_index_to_page(
 ) -> *mut page_bindings::vm_page_t {
     // SAFETY: The caller guarantees `index` is a non-zero value returned by `page_to_index`.
     unsafe { node.index_to_page(index) }.as_ffi()
-}
-
-#[unsafe(no_mangle)]
-unsafe extern "C" fn rust_pmm_node_alloc_page(
-    node: *mut PmmNode,
-    alloc_flags: u32,
-    out_page: *mut *mut page_bindings::vm_page_t,
-) -> zx_status_t {
-    // SAFETY: node and out_page are valid pointers.
-    let node = unsafe { &*node };
-    match node.alloc_page(alloc_flags) {
-        Ok(page) => {
-            unsafe { *out_page = page.as_ffi() };
-            zx_types::ZX_OK
-        }
-        Err(status) => status.into_raw(),
-    }
-}
-
-#[unsafe(no_mangle)]
-unsafe extern "C" fn rust_pmm_node_free_page(
-    node: *mut PmmNode,
-    page: *mut page_bindings::vm_page_t,
-    delay_reuse: PmmOptDelayReuse,
-) {
-    // SAFETY: node and page are valid.
-    let node = unsafe { &*node };
-    let page = unsafe { VmPagePtr::from_ffi(page) }.expect("null page");
-    unsafe { node.free_page(page, delay_reuse) };
-}
-
-#[unsafe(no_mangle)]
-unsafe extern "C" fn rust_pmm_node_free_list(
-    node: *mut PmmNode,
-    list: *mut VmPageDoublyLinkedList,
-    delay_reuse: PmmOptDelayReuse,
-) {
-    // SAFETY: node and list are valid and pinned.
-    let node = unsafe { &*node };
-    let list = unsafe { Pin::new_unchecked(&mut *list) };
-    unsafe { node.free_list(list, delay_reuse) };
-}
-
-/// # Safety
-///
-/// * `node` must point to a valid, initialized `PmmNode`.
-/// * `page` must be a valid loaned `vm_page_t` in `VmPageState::OBJECT` owned by the caller.
-/// * `release_page` must be a valid callback that accepts `(page, cookie)`, releases `page` from
-///   its owning page queue while leaving it in `VmPageState::OBJECT`, and does not access `flph`
-///   reentrantly.
-/// * `flph` must be non-null, aligned, and point to a valid, pinned `FreeLoanedPagesHolder` that
-///   has not already been passed to `rust_pmm_node_finish_free_loaned_pages`, accessed only on this
-///   thread (other than `waiters` under `loaned_list_lock`), with no `&mut FreeLoanedPagesHolder`
-///   created while pages remain held in `flph` before `rust_pmm_node_finish_free_loaned_pages`
-///   completes and before `flph` is dropped.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn rust_pmm_node_begin_free_loaned_page(
-    node: *mut PmmNode,
-    page: *mut page_bindings::vm_page_t,
-    release_page: unsafe extern "C" fn(*mut page_bindings::vm_page_t, *mut core::ffi::c_void),
-    cookie: *mut core::ffi::c_void,
-    flph: *mut FreeLoanedPagesHolder,
-) {
-    // SAFETY: Per `# Safety`, `node` points to a valid, initialized `PmmNode`.
-    let node = unsafe { &*node };
-    // SAFETY: Per `# Safety`, `page` points to a valid loaned `vm_page_t`.
-    let page = unsafe { VmPagePtr::from_ffi(page) }.expect("null page");
-    // SAFETY: Per `# Safety`, `flph` is non-null, aligned, and points to a valid, pinned
-    // `FreeLoanedPagesHolder` with no conflicting `&mut` borrow.
-    let flph = unsafe { Pin::new_unchecked(&*flph) };
-    // SAFETY: Per `# Safety`, `page` is valid, loaned, in `VmPageState::OBJECT`, and owned by the
-    // caller; `release_page` is valid with `cookie`, preserves `VmPageState::OBJECT`, and does not
-    // reenter `flph`; and the caller finishes freeing `flph` before dropping it.
-    unsafe {
-        node.begin_free_loaned_page(
-            page,
-            |p| {
-                // SAFETY: Per `# Safety`, `release_page` is a valid callback for `(p, cookie)`.
-                release_page(p.as_ffi(), cookie);
-            },
-            flph,
-        );
-    }
-}
-
-/// # Safety
-///
-/// * `node` must point to a valid, initialized `PmmNode`.
-/// * `flph` must be non-null, aligned, and point to a valid, pinned `FreeLoanedPagesHolder`
-///   accessed only on this thread (other than `waiters` under `loaned_list_lock`), with no
-///   `&mut FreeLoanedPagesHolder` created until this call returns.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn rust_pmm_node_finish_free_loaned_pages(
-    node: *mut PmmNode,
-    flph: *mut FreeLoanedPagesHolder,
-) {
-    // SAFETY: Per `# Safety`, `node` points to a valid, initialized `PmmNode`.
-    let node = unsafe { &*node };
-    // SAFETY: Per `# Safety`, `flph` is non-null, aligned, and points to a valid, pinned
-    // `FreeLoanedPagesHolder` with no conflicting `&mut` borrow.
-    let flph = unsafe { Pin::new_unchecked(&*flph) };
-    node.finish_free_loaned_pages(flph);
 }
 
 /// Unit tests for PmmNode.

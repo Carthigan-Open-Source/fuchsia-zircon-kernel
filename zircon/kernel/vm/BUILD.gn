@@ -12,8 +12,6 @@ source_set("vm") {
   public_deps = [ ":headers" ]
 
   sources = [
-    "compression.cc",
-    "pmm_node.cc",
     "vm_object.cc",
     "vm_object_ffi.cc",
     "vm_page_list.cc",
@@ -89,7 +87,7 @@ kernel_bindgen_crate("vm-constants-rs") {
 
 kernel_bindgen_crate("pmm-node-bindings") {
   visibility = [ ":*" ]
-  headers = [ "include/vm/pmm_node_ffi.h" ]
+  headers = [ "include/vm/pmm_node.h" ]
   non_rust_deps = [ ":vm" ]
   cpp = true
 
@@ -439,61 +437,6 @@ kernel_bindgen_crate("vm-object-bindings") {
   ]
 }
 
-kernel_bindgen_crate("compression-bindings") {
-  visibility = [ ":*" ]
-  headers = [ "include/vm/compression_ffi.h" ]
-  non_rust_deps = [ ":vm" ]
-  output_name = "compression_bindings.rs"
-  cpp = true
-
-  edition = "2024"
-  notice_year = 2026
-
-  type_allowlist = [
-    "VmCompression",
-    "VmCompression_CompressorGuard",
-  ]
-  opaque_types = [
-    "VmCompression",
-    "VmCompression_CompressorGuard",
-  ]
-  function_blocklist = [ "VmCompression_.*" ]
-
-  # These are listed individually rather than as "VmCompression_.*" because a
-  # wildcard would also block VmCompression_CompressorGuard, which is
-  # allowlisted above.
-  type_blocklist = [
-    "VmCompression_CompressedRef",
-    "VmCompression_PageAndMetadata",
-    "VmCompressor",
-    "VmCompressor_PageAndMetadata",
-    "zx_status_t",
-  ]
-  additional_bindgen_flags = [ "--no-recursive-allowlist" ]
-
-  raw_lines = [ "#![no_std]" ]
-}
-
-kernel_bindgen_crate("compressor-bindings") {
-  visibility = [ ":*" ]
-  headers = [ "include/vm/compressor.h" ]
-  non_rust_deps = [ ":vm" ]
-  cpp = true
-
-  notice_year = 2026
-
-  type_allowlist = [ "VmCompressor_PageAndMetadata" ]
-  type_blocklist = [ "vm_page_t" ]
-  additional_bindgen_flags = [ "--no-recursive-allowlist" ]
-
-  deps = [ ":page-bindings" ]
-
-  raw_lines = [
-    "#![no_std]",
-    "use page_bindings::vm_page_t;",
-  ]
-}
-
 kernel_rust_mod("vm-rs") {
   output_name = "vm"
   source_root = "mod.rs"
@@ -555,8 +498,6 @@ kernel_rust_mod("vm-rs") {
   deps = [
     ":arch-vm-aspace-bindings",
     ":attribution-bindings",
-    ":compression-bindings",
-    ":compressor-bindings",
     ":page-bindings",
     ":page-source-bindings",
     ":pmm-arena-bindings",

@@ -22,9 +22,7 @@ use core::pin::Pin;
 use debug::dprintf;
 use kprint::kprint;
 use lazy_init::{LazyInit, NoCheck};
-use page_bindings::vm_page_t;
 use zx_status::Status;
-use zx_types::zx_status_t;
 
 // Number of bytes available in the PMM after kernel init, but before userspace init.
 define_kcounter!(BOOT_MEMORY_BYTES, "boot.memory.post_init_free_bytes", Sum);
@@ -376,7 +374,7 @@ pub fn get_page_compression() -> Option<&'static crate::vm::compression::VmCompr
     node().get_page_compression()
 }
 
-// C++ entry points, declared in <vm/pmm.h>.
+// C++ entry point, declared in <vm/pmm.h>.
 
 /// Returns the global `PmmNode`; see `Pmm::Node()`.
 ///
@@ -385,156 +383,6 @@ pub fn get_page_compression() -> Option<&'static crate::vm::compression::VmCompr
 #[unsafe(no_mangle)]
 extern "C" fn rust_pmm_node() -> *mut PmmNode {
     PMM_NODE.as_ptr()
-}
-
-#[unsafe(no_mangle)]
-extern "C" fn pmm_num_arenas() -> usize {
-    num_arenas()
-}
-
-/// # Safety
-///
-/// `buffer` must be non-null, properly aligned for `PmmArenaInfo`, and valid for exclusive
-/// writes of `buffer_size` bytes.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn pmm_get_arena_info(
-    count: usize,
-    i: u64,
-    buffer: *mut PmmArenaInfo,
-    buffer_size: usize,
-) -> zx_status_t {
-    let num_arenas = num_arenas();
-    let i = i as usize;
-    if count == 0 || i >= num_arenas || count > num_arenas - i {
-        return zx_types::ZX_ERR_OUT_OF_RANGE;
-    }
-    if buffer_size < count * core::mem::size_of::<PmmArenaInfo>() {
-        return zx_types::ZX_ERR_BUFFER_TOO_SMALL;
-    }
-    // SAFETY: `count` is non-zero and the caller guarantees that `buffer` is non-null, aligned,
-    // and exclusively writable for `buffer_size` bytes, which was checked above to hold `count`
-    // elements.
-    let buffer = unsafe {
-        core::slice::from_raw_parts_mut(buffer.cast::<MaybeUninit<PmmArenaInfo>>(), count)
-    };
-    match get_arena_info(i, buffer) {
-        Ok(_) => zx_types::ZX_OK,
-        Err(status) => status.into_raw(),
-    }
-}
-
-/// # Safety
-///
-/// `out_page` must be non-null, properly aligned, and valid for writes. If `out_pa` is non-null,
-/// it must be properly aligned, valid for writes, and disjoint from `*out_page`.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn rust_pmm_alloc_page(
-    alloc_flags: u32,
-    out_page: *mut *mut vm_page_t,
-    out_pa: *mut u64,
-) -> zx_status_t {
-    match alloc_page(alloc_flags) {
-        Ok((page, paddr)) => {
-            // SAFETY: The caller guarantees `out_page` is non-null, aligned, and valid for writes.
-            unsafe { *out_page = page.as_ffi() };
-            if !out_pa.is_null() {
-                // SAFETY: The caller guarantees that when `out_pa` is non-null, it is aligned,
-                // valid for writes, and disjoint from `*out_page`.
-                unsafe { *out_pa = paddr.0 as u64 };
-            }
-            zx_types::ZX_OK
-        }
-        Err(status) => status.into_raw(),
-    }
-}
-
-/// # Safety
-///
-/// `list` must be non-null, properly aligned, and point to a valid, initialized, pinned page list
-/// to which the caller has exclusive access, and the caller must transfer exclusive ownership of
-/// every page on `list` (each a valid allocated, non-loaned PMM page).
-#[unsafe(no_mangle)]
-unsafe extern "C" fn rust_pmm_free(list: *mut VmPageDoublyLinkedList, delay_reuse: bool) {
-    let delay = if delay_reuse { PmmOptDelayReuse::Yes } else { PmmOptDelayReuse::Default };
-    // SAFETY: The caller guarantees that `list` is valid, exclusively accessed, and pinned, and
-    // transfers exclusive ownership of valid allocated, non-loaned pages on `list`.
-    unsafe { free_list_with_delay(Pin::new_unchecked(&mut *list), delay) };
-}
-
-/// # Safety
-///
-/// `page` must be non-null and point to a valid allocated, non-loaned PMM page that is not in any
-/// page queue, and the caller must transfer exclusive ownership of `page`.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn rust_pmm_free_page(page: *mut vm_page_t, delay_reuse: bool) {
-    let delay = if delay_reuse { PmmOptDelayReuse::Yes } else { PmmOptDelayReuse::Default };
-    // SAFETY: The caller guarantees that `page` is non-null and points to a valid page.
-    let page = unsafe { VmPagePtr::from_ffi(page) }.expect("null page");
-    // SAFETY: The caller transfers exclusive ownership of a valid allocated, non-loaned PMM page.
-    unsafe { free_page_with_delay(page, delay) };
-}
-
-/// # Safety
-///
-/// `list` must be non-null, properly aligned, and point to a valid, initialized, pinned page list
-/// to which the caller has exclusive access.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn pmm_alloc_pages(
-    count: usize,
-    alloc_flags: u32,
-    list: *mut VmPageDoublyLinkedList,
-) -> zx_status_t {
-    // SAFETY: The caller guarantees that `list` is valid, exclusively accessed, and pinned; the
-    // C++ list is never moved.
-    let list = unsafe { Pin::new_unchecked(&mut *list) };
-    match alloc_pages(count, alloc_flags, list) {
-        Ok(()) => zx_types::ZX_OK,
-        Err(status) => status.into_raw(),
-    }
-}
-
-/// # Safety
-///
-/// `pa` must be non-null, properly aligned, valid for writes, and disjoint from `*list`. `list`
-/// must be non-null, properly aligned, and point to a valid, initialized, pinned page list to
-/// which the caller has exclusive access.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn pmm_alloc_contiguous(
-    count: usize,
-    alloc_flags: u32,
-    align_log2: u8,
-    pa: *mut u64,
-    list: *mut VmPageDoublyLinkedList,
-) -> zx_status_t {
-    // SAFETY: The caller guarantees that `list` is valid, exclusively accessed, and pinned; the
-    // C++ list is never moved.
-    let list = unsafe { Pin::new_unchecked(&mut *list) };
-    match alloc_contiguous(count, alloc_flags, align_log2, list) {
-        Ok(paddr) => {
-            // SAFETY: The caller guarantees that `pa` is non-null, aligned, valid for writes, and
-            // disjoint from `*list`.
-            unsafe { *pa = paddr.0 as u64 };
-            zx_types::ZX_OK
-        }
-        Err(status) => status.into_raw(),
-    }
-}
-
-/// # Safety
-///
-/// `page` must be a valid page in the `WIRED` state, and the caller must transfer exclusive
-/// ownership of `page`.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn pmm_unwire_page(page: *mut vm_page_t) {
-    // SAFETY: The caller guarantees that `page` is a valid page.
-    let page = unsafe { VmPagePtr::from_ffi(page) }.expect("null page");
-    node().unwire_page(page);
-}
-
-#[cfg(sanitize = "address")]
-#[unsafe(no_mangle)]
-extern "C" fn pmm_asan_poison_all_free_pages() {
-    node().poison_all_free_pages();
 }
 
 /// Kernel console `pmm` command implementation.
