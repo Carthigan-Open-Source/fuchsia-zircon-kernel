@@ -60,57 +60,88 @@ pub trait IoApic {
 /// Representation of a single entry in the interrupt table, including a
 /// lock to ensure a consistent view of the entry.
 #[guarded]
-pub struct InterruptTableEntry {
+struct InterruptTableEntry {
     #[mutex]
     mu: KMutex<TrackedSpinlock>,
 
-    #[guarded_by(mu)]
-    handler: InterruptHandler,
+    /// Handler slot for this vector.
+    // Safety invariant:
+    // - Always contains an initialized `InterruptHandler` (`Copy`).
+    // - While `permanent` is `false`, all reads and writes occur via raw pointers only while
+    //   holding `self.mu`.
+    // - Once `permanent` is stored `true` with `Ordering::Release` (while holding `self.mu`),
+    //   `handler` is never mutated again (except by quiescent `#[cfg(ktest)]`
+    //   `InterruptTableEntry::reset`, whose safety contract forbids concurrent or re-entrant
+    //   dispatches) and may be read locklessly via `self.handler.get().read()` after an
+    //   `Ordering::Acquire` load observes `permanent == true`.
+    handler: core::cell::UnsafeCell<InterruptHandler>,
 
     /// Indicates whether the handler is permanent/immutable and cannot be modified.
     permanent: AtomicBool,
 }
 
+// SAFETY: `InterruptHandler` is `Send + Sync + Copy`, `mu` (`KMutex<TrackedSpinlock>`) is
+// `Send + Sync`, and `permanent` (`AtomicBool`) is `Send + Sync`. Concurrent access to
+// `self.handler` is synchronized by `self.mu` while `permanent == false`, and once `permanent`
+// transitions to `true` via `Ordering::Release` under `self.mu`, `self.handler` becomes read-only
+// (modulo quiescent `#[cfg(ktest)]` `reset`), so `&InterruptTableEntry` is safe to share across
+// threads.
+unsafe impl Sync for InterruptTableEntry {}
+
+const _: () = {
+    const fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<InterruptTableEntry>();
+};
+
 impl InterruptTableEntry {
     /// Pin-initializes the entry.
-    pub fn init() -> impl PinInit<Self, core::convert::Infallible> {
+    fn init() -> impl PinInit<Self, core::convert::Infallible> {
         pin_init!(Self {
             mu <- KMutex::init(),
-            handler: ksync::KCell::new(InterruptHandler::DEFAULT),
+            handler: core::cell::UnsafeCell::new(InterruptHandler::DEFAULT),
             permanent: AtomicBool::new(false),
         })
     }
 
-    pub fn is_permanent(&self) -> bool {
-        // Permanent handlers do not get modified once set, and are only set on startup, so we can use
-        // relaxed loads.
-        self.permanent.load(Ordering::Relaxed)
+    /// Returns whether this entry is permanently bound.
+    ///
+    /// # Safety-usable invariant
+    ///
+    /// Performs an `Ordering::Acquire` load of `self.permanent`, so observing `true`
+    /// synchronizes-with the `Ordering::Release` store in `set_handler` and establishes a
+    /// happens-before edge from writing `self.handler` to subsequent lockless reads in
+    /// `invoke_if_present`.
+    fn is_permanent(&self) -> bool {
+        self.permanent.load(Ordering::Acquire)
     }
 
-    /// Returns true if the handler was present.  Must be called with
+    /// Returns true if the handler was present. Must be called with
     /// interrupts disabled.
-    pub fn invoke_if_present(&self) -> bool {
+    fn invoke_if_present(&self) -> bool {
         if self.is_permanent() {
-            // SAFETY: This violates `LockToken::new`'s safety precondition because we are
-            // creating a token without actually holding the lock. This is safe here because
-            // `permanent` is set to true using Acquire-Release semantics. Once `permanent` is
-            // true, the handler becomes completely immutable, cannot be mutated, and will not
-            // be freed. Therefore, concurrent reads of `self.handler` are safe without lock acquisition.
-            unsafe {
-                let token = ksync::LockToken::new();
-                // SAFETY: As explained above, the handler is permanent/immutable, so reading it
-                // via the token is safe and will not race with any writes.
-                debug_assert!(self.handler.get(&token).present());
-                self.handler.get(&token).invoke();
-            }
+            // SAFETY: `self.handler.get()` is non-null, aligned, and points to an initialized
+            // `InterruptHandler` (`Copy`). `is_permanent()`'s `Ordering::Acquire` load
+            // synchronized with the `Ordering::Release` store in `set_handler` after writing
+            // `self.handler` under `self.mu`. Once `permanent` is true, neither `set_handler` nor
+            // `overwrite_handler` writes `self.handler`, and `#[cfg(ktest)]`
+            // `InterruptTableEntry::reset`'s safety contract forbids concurrent or re-entrant
+            // `invoke_if_present` calls, so this raw read cannot race with any write.
+            let handler = unsafe { self.handler.get().read() };
+            debug_assert!(handler.present());
+            handler.invoke();
             true
         } else {
-            lock!(let guard = self.lock_mu_policy::<crate::ksync_kernel::NoIrqSavePolicy>());
-            let fields = guard.fields();
-            if fields.handler.present() {
-                fields.handler.invoke();
+            lock!(let _guard = self.lock_mu_policy::<crate::ksync_kernel::NoIrqSavePolicy>());
+            // SAFETY: `self.handler.get()` is non-null, aligned, and points to an initialized
+            // `InterruptHandler` (`Copy`). Holding `self.mu` serializes all writes to
+            // `self.handler` (`set_handler`, `overwrite_handler`, and `#[cfg(ktest)]` `reset`),
+            // so this raw read cannot race with any write.
+            let handler = unsafe { self.handler.get().read() };
+            if handler.present() {
+                handler.invoke();
                 true
             } else {
+                core::hint::cold_path();
                 false
             }
         }
@@ -119,32 +150,66 @@ impl InterruptTableEntry {
     /// Set the handler for this entry. If |handler| is nullptr,
     /// clear the entry. Makes no change and returns Err(ALREADY_BOUND) if
     /// |handler| is not nullptr and this entry already has a handler assigned.
-    pub fn set_handler(
-        &self,
-        handler: InterruptHandler,
-        make_permanent: bool,
-    ) -> Result<(), Status> {
-        lock!(let mut guard = self.lock_mu());
-        let fields = guard.fields_mut();
+    #[inline(never)]
+    fn set_handler(&self, handler: InterruptHandler, make_permanent: bool) -> Result<(), Status> {
+        lock!(let _guard = self.lock_mu());
         if self.is_permanent() {
-            return Err(Status::ALREADY_BOUND);
+            Err(Status::ALREADY_BOUND)
+        } else {
+            // SAFETY: `self.handler.get()` is non-null, aligned, and points to an initialized
+            // `InterruptHandler` (`Copy`). `self.mu` is held and `self.permanent` is `false` (and
+            // can only transition to `true` under `self.mu`), so no lockless readers or other
+            // writers can access `self.handler` concurrently.
+            let current = unsafe { self.handler.get().read() };
+            if handler.present() && current.present() {
+                Err(Status::ALREADY_BOUND)
+            } else {
+                // SAFETY: `self.handler.get()` is non-null, aligned, and valid for writes of
+                // `InterruptHandler`. `self.mu` is held and `self.permanent` is `false`, so no
+                // lockless readers or other writers can access `self.handler` concurrently; this
+                // write completes before `self.permanent` is published via `Ordering::Release`
+                // below.
+                unsafe {
+                    self.handler.get().write(handler);
+                }
+                self.permanent.store(make_permanent, Ordering::Release);
+                Ok(())
+            }
         }
-
-        if handler.present() && fields.handler.present() {
-            return Err(Status::ALREADY_BOUND);
-        }
-
-        *fields.handler = handler;
-        self.permanent.store(make_permanent, Ordering::Relaxed);
-        Ok(())
     }
 
-    /// Overwrites the handler unconditionally. Assumes not permanent.
-    pub fn overwrite_handler(&self, handler: InterruptHandler) {
-        lock!(let mut guard = self.lock_mu());
-        let fields = guard.fields_mut();
-        debug_assert!(!self.is_permanent());
-        *fields.handler = handler;
+    /// Overwrites the handler unconditionally. Panics if the entry is permanent.
+    fn overwrite_handler(&self, handler: InterruptHandler) {
+        lock!(let _guard = self.lock_mu());
+        assert!(!self.is_permanent());
+        // SAFETY: `self.handler.get()` is non-null, aligned, and valid for writes of
+        // `InterruptHandler`. `self.mu` is held and `self.permanent` is `false` (checked above,
+        // and only transitions to `true` under `self.mu`), so no lockless readers or other writers
+        // can access `self.handler` concurrently.
+        unsafe {
+            self.handler.get().write(handler);
+        }
+    }
+
+    /// Resets this entry (even if previously permanent) back to `InterruptHandler::DEFAULT`.
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure that no concurrent or re-entrant `invoke_if_present` calls are
+    /// executing on `self`, and that this call happens-after all prior and happens-before any
+    /// subsequent `invoke_if_present` calls on `self`.
+    #[cfg(ktest)]
+    unsafe fn reset(&self) {
+        lock!(let _guard = self.lock_mu());
+        // Relaxed suffices: `self.mu` serializes locked callers and `# Safety` orders dispatches.
+        self.permanent.store(false, Ordering::Relaxed);
+        // SAFETY: `self.handler.get()` is non-null, aligned, and valid for writes of
+        // `InterruptHandler`. `self.mu` serializes all locked accesses, and the caller guarantees
+        // no concurrent or re-entrant `invoke_if_present` calls are active (and strict ordering
+        // with prior/subsequent dispatches), so no lockless reader can race with this write.
+        unsafe {
+            self.handler.get().write(InterruptHandler::DEFAULT);
+        }
     }
 }
 
@@ -182,15 +247,31 @@ impl<I: IoApic> InterruptManager<I> {
         Ok(())
     }
 
+    /// Resets all handler table entries (including permanent entries) and clears the allocation
+    /// bitmap.
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure that no concurrent or re-entrant `invoke_x86_vector` or
+    /// `invoke_if_present` calls are executing on `self`, and that this call happens-after all
+    /// prior and happens-before any subsequent `invoke_x86_vector` or `invoke_if_present` calls
+    /// on `self`, because clearing `permanent` and overwriting a previously permanent entry would
+    /// otherwise race with lockless reads on the permanent dispatch path.
     #[cfg(ktest)]
-    pub fn reset(&self) {
+    unsafe fn reset(&self) {
         lock!(let mut inner = self.lock_mu());
         let fields = inner.fields_mut();
         // Fixed storage can never fail.
         let _ = fields.handler_allocated.reset(X86InterruptVector::COUNT);
         for entry in &self.handler_table {
-            entry.overwrite_handler(InterruptHandler::DEFAULT);
-            entry.permanent.store(false, Ordering::Relaxed);
+            // SAFETY: The caller of `InterruptManager::reset` guarantees no concurrent or
+            // re-entrant `invoke_x86_vector`/`invoke_if_present` calls on `self` and strict
+            // happens-after/happens-before ordering with prior/subsequent dispatches, which
+            // satisfies `InterruptTableEntry::reset`'s contract for every entry in
+            // `self.handler_table`.
+            unsafe {
+                entry.reset();
+            }
         }
     }
 
@@ -601,7 +682,13 @@ mod pc_interrupt_tests {
     fn test_register_interrupt_handler() {
         reset_fake_state();
         let im = get_test_im();
-        im.reset();
+        // SAFETY: This test runs single-threaded under `UNITTEST_LOCK`, spawns no threads, and
+        // `TestIoApic` fires no hardware IRQs, so no `invoke_x86_vector` or `invoke_if_present`
+        // call is active or re-entrant on `im`, and this reset is strictly ordered with respect
+        // to any earlier or later dispatches.
+        unsafe {
+            im.reset();
+        }
         let _ = im.init();
 
         let k_irq1 = 1;
@@ -621,7 +708,13 @@ mod pc_interrupt_tests {
     fn test_register_interrupt_handler_twice() {
         reset_fake_state();
         let im = get_test_im();
-        im.reset();
+        // SAFETY: This test runs single-threaded under `UNITTEST_LOCK`, spawns no threads, and
+        // `TestIoApic` fires no hardware IRQs, so no `invoke_x86_vector` or `invoke_if_present`
+        // call is active or re-entrant on `im`, and this reset is strictly ordered with respect
+        // to any earlier or later dispatches.
+        unsafe {
+            im.reset();
+        }
         let _ = im.init();
 
         let k_irq = 1;
@@ -646,7 +739,13 @@ mod pc_interrupt_tests {
     fn test_unregister_interrupt_handler_not_registered() {
         reset_fake_state();
         let im = get_test_im();
-        im.reset();
+        // SAFETY: This test runs single-threaded under `UNITTEST_LOCK`, spawns no threads, and
+        // `TestIoApic` fires no hardware IRQs, so no `invoke_x86_vector` or `invoke_if_present`
+        // call is active or re-entrant on `im`, and this reset is strictly ordered with respect
+        // to any earlier or later dispatches.
+        unsafe {
+            im.reset();
+        }
         let _ = im.init();
 
         let k_irq1 = 1;
@@ -658,7 +757,13 @@ mod pc_interrupt_tests {
     fn test_register_interrupt_handler_too_many() {
         reset_fake_state();
         let im = get_test_im();
-        im.reset();
+        // SAFETY: This test runs single-threaded under `UNITTEST_LOCK`, spawns no threads, and
+        // `TestIoApic` fires no hardware IRQs, so no `invoke_x86_vector` or `invoke_if_present`
+        // call is active or re-entrant on `im`, and this reset is strictly ordered with respect
+        // to any earlier or later dispatches.
+        unsafe {
+            im.reset();
+        }
         let _ = im.init();
 
         let num_cpu_vectors = X86_INT_PLATFORM_MAX.0 - X86_INT_PLATFORM_BASE.0 + 1;
@@ -683,7 +788,13 @@ mod pc_interrupt_tests {
     #[test]
     fn test_handler_allocation_alignment() {
         let im = get_test_im();
-        im.reset();
+        // SAFETY: This test runs single-threaded under `UNITTEST_LOCK`, spawns no threads, and
+        // `TestIoApic` fires no hardware IRQs, so no `invoke_x86_vector` or `invoke_if_present`
+        // call is active or re-entrant on `im`, and this reset is strictly ordered with respect
+        // to any earlier or later dispatches.
+        unsafe {
+            im.reset();
+        }
         let _ = im.init();
 
         // Allocation in new IM should succeed and be correctly aligned.
@@ -748,7 +859,13 @@ mod pc_interrupt_tests {
     #[test]
     fn test_msi_alloc_target_addr() {
         let im = get_test_im();
-        im.reset();
+        // SAFETY: This test runs single-threaded under `UNITTEST_LOCK`, spawns no threads, and
+        // `TestIoApic` fires no hardware IRQs, so no `invoke_x86_vector` or `invoke_if_present`
+        // call is active or re-entrant on `im`, and this reset is strictly ordered with respect
+        // to any earlier or later dispatches.
+        unsafe {
+            im.reset();
+        }
         let _ = im.init();
 
         let mut block = unwrap_ok!(im.msi_alloc_block(1, false, true));
