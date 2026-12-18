@@ -17,7 +17,9 @@
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use crate::arm_smmu::common::env::SmmuEnv;
+#[cfg(not(is_kernel))]
+use crate::arm_smmu::common::env::HwVisibleWrite;
+use crate::arm_smmu::common::env::{HwStructKind, SmmuEnv};
 use crate::arm_smmu::common::mmio::define_smmu_reg;
 use crate::arm_smmu::common::{PAGE_SIZE, PAGE_SIZE_USIZE};
 
@@ -48,15 +50,31 @@ const _: () = assert!(PAGE_SIZE == 4096);
 /// A stream table entry or context descriptor as it lies in memory.
 pub type CfgStruct = [AtomicU64; CFG_STRUCT_DWORDS];
 
-/// Atomically stores `val` into doubleword `slot` with `Relaxed` ordering.
+/// Atomically stores `val` into doubleword `slot` of a structure of the given `kind` with
+/// `Relaxed` ordering, first reporting the store to the host test hardware model (a no-op in the
+/// kernel).
 ///
 /// Every store into a stream table, a context descriptor, or the command queue goes through this
-/// function, apart from [`zero_and_clean_page`] which zeroes an entire unreachable page.
-/// `AtomicU64` with `Ordering::Relaxed` performs a single-copy 64-bit store without requiring
-/// `&mut` aliasing; visibility of the store to the SMMU hardware is ordered by [`clean_dwords`]
-/// (`dc cvac` + `dsb sy`) and/or `CommandQueue::publish`'s `dsb sy`.
+/// function (apart from [`zero_and_clean_page`] which zeroes an entire unreachable page), so that
+/// the model observes all of them. `AtomicU64` with `Ordering::Relaxed` performs a single-copy
+/// 64-bit store without requiring `&mut` aliasing; visibility of the store to the SMMU hardware is
+/// ordered by [`clean_dwords`] (`dc cvac` + `dsb sy`) and/or `CommandQueue::publish`'s `dsb sy`.
 #[inline]
-pub fn store_dw(slot: &AtomicU64, val: u64) {
+pub fn store_dw(slot: &AtomicU64, kind: HwStructKind, val: u64) {
+    #[cfg(is_kernel)]
+    let _ = kind;
+    #[cfg(not(is_kernel))]
+    {
+        let old_val = slot.load(Ordering::Relaxed);
+        // SAFETY: `slot` is an 8-byte-aligned `&AtomicU64` reference within an allocated page;
+        // `HwVisibleWrite::Structure` does not dereference `vaddr`.
+        unsafe {
+            SmmuEnv::observe_hw_visible_write(
+                slot.as_ptr().addr(),
+                HwVisibleWrite::Structure { kind, old_val, new_val: val },
+            );
+        }
+    }
     slot.store(val, Ordering::Relaxed);
 }
 

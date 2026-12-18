@@ -228,5 +228,6 @@ table_tests! {
     host_env_boot_option_mode => "boot_option_mode",
     host_env_environments_are_per_thread => "environments_are_per_thread",
     host_env_no_page_allocation_under_spinlock => "no_page_allocation_under_spinlock",
+    host_env_device_writes_and_cache_invalidate => "device_writes_and_cache_invalidate",
     host_env_contiguous_runs => "contiguous_runs",
 }

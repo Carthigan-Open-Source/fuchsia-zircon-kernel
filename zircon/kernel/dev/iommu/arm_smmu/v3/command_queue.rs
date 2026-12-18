@@ -24,7 +24,7 @@ use super::structures::{
     CMD_DWORDS, Cmd, clean_dwords, page_dwords, store_dw, zero_and_clean_page,
 };
 use super::utils::poll_until;
-use crate::arm_smmu::common::env::{SmmuEnv, SmmuPage};
+use crate::arm_smmu::common::env::{HwStructKind, SmmuEnv, SmmuPage};
 use crate::arm_smmu::common::vmsav8_64::assert_table_page_addressable;
 use crate::arm_smmu::common::{PAGE_SHIFT, PAGE_SIZE_USIZE};
 
@@ -268,8 +268,8 @@ impl CommandQueue {
             self.wait_for_cons(|this, cons| !this.is_full(cons))?;
         }
         let entry = self.entry(self.prod);
-        store_dw(&entry[0], cmd.dw0.reg_value());
-        store_dw(&entry[1], cmd.dw1.reg_value());
+        store_dw(&entry[0], HwStructKind::Command, cmd.dw0.reg_value());
+        store_dw(&entry[1], HwStructKind::Command, cmd.dw1.reg_value());
         // Not relied on for its `dsb sy`: `publish` has a barrier of its own before the
         // register write which lets the hardware read this entry.
         clean_dwords(entry);

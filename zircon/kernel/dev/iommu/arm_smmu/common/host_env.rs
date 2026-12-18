@@ -423,6 +423,9 @@ struct HostEnv {
     unmask_failures: u32,
     // `configure_interrupt` refuses any polarity but high, as Zircon's GICv3 driver does.
     reject_low_polarity: bool,
+    // A store into hardware-visible memory, or a clean, has been made since the last explicit
+    // memory barrier.
+    unbarriered_hw_store: bool,
     // The monotonic clock, which only moves when it is read, backed off, or yielded.
     now_ns: i64,
     deny_regions: Vec<(u64, usize, u32)>,
@@ -448,6 +451,7 @@ impl HostEnv {
             deferred_work: Vec::new(),
             unmask_failures: 0,
             reject_low_polarity: false,
+            unbarriered_hw_store: false,
             now_ns: 0,
             deny_regions: Vec::new(),
             quarantine_warnings: Vec::new(),
@@ -595,6 +599,7 @@ pub unsafe fn pmm_alloc_page(_alloc_flags: u32, out_page: *mut *mut c_void) -> i
     // SAFETY: Checked non-null above; the caller guarantees `out_page` is aligned and writable.
     unsafe { *out_page = rec_ptr.as_ptr().cast() };
     if let Some(on_alloc) = observers.on_page_alloc {
+        let _guard = UnbarrieredStoreGuard::save();
         // SAFETY: Registered together with `ctx` by `register_pmm_observers`, which guarantees
         // `on_alloc(ctx, pa)` is sound and does not unwind foreign exceptions.
         unsafe { on_alloc(observers.ctx, pa) };
@@ -644,6 +649,7 @@ pub unsafe fn pmm_free_page(page: *mut c_void) {
     }
     let observers = with_env(|env| env.observers);
     if let Some(on_free) = observers.on_page_free {
+        let _guard = UnbarrieredStoreGuard::save();
         // SAFETY: Registered together with `ctx` by `register_pmm_observers`, which guarantees
         // `on_free(ctx, pa)` is sound, does not free `page`, and does not unwind foreign
         // exceptions. The page remains in `env.pages` during the callback.
@@ -737,6 +743,7 @@ pub fn pmm_alloc_contiguous(count: usize, align_log2: u8) -> Result<u64, Status>
         }
         env.observers
     });
+    let _guard = UnbarrieredStoreGuard::save();
     for i in 0..count {
         let Some(on_alloc) = observers.on_page_alloc else {
             break;
@@ -869,8 +876,32 @@ pub fn pmm_read_cpu_cache64(pa: u64) -> Option<u64> {
     read_view(pa, false)
 }
 
-/// Replaces `[start, start + len)` of the CPU view with what is in memory, as a data cache
-/// invalidate does. A store by the CPU which was never cleaned is lost.
+/// Writes a 64-bit word into the `host_env` PoC DRAM view only, as a device (not the CPU) would.
+/// The CPU does not see it until its view of the range is invalidated. Returns `false` if `pa` is
+/// not 8-byte aligned or not in an allocated page.
+pub fn pmm_write_poc_dram64(pa: u64, val: u64) -> bool {
+    let offset = (pa & PAGE_MASK) as usize;
+    if !offset.is_multiple_of(8) {
+        return false;
+    }
+    with_env(|env| match env.pages.get(&(pa & !PAGE_MASK)) {
+        Some(&rec) => {
+            // SAFETY: `rec` is a live `PageRec`, and `offset` is 8-aligned and below
+            // `PAGE_SIZE_USIZE`, so the write is in the buffer.
+            unsafe { page_rec_poc(rec).add(offset).cast::<u64>().write_volatile(val) };
+            true
+        }
+        None => false,
+    })
+}
+
+/// Cache-line granularity modeled by [`invalidate_dcache_range`], matching arm64 `dc ivac` on a
+/// 64-byte data cache line (`CTR_EL0.DminLine`).
+const HOST_DCACHE_LINE_SIZE: usize = 64;
+
+/// Replaces the `HOST_DCACHE_LINE_SIZE`-aligned span covering `[start, start + len)` of the CPU
+/// view with what is in memory, as an arm64 `dc ivac` loop does. Any uncleaned store by the CPU
+/// sharing an invalidated cache line is lost.
 pub fn invalidate_dcache_range(start: usize, len: usize) {
     if len == 0 {
         return;
@@ -881,27 +912,35 @@ pub fn invalidate_dcache_range(start: usize, len: usize) {
         len <= PAGE_SIZE_USIZE - offset,
         "invalidate_dcache_range({start:#x}, {len:#x}) crosses page boundary"
     );
+    let line_start = offset & !(HOST_DCACHE_LINE_SIZE - 1);
+    let line_end = (offset + len).next_multiple_of(HOST_DCACHE_LINE_SIZE);
+    debug_assert!(line_end <= PAGE_SIZE_USIZE);
     with_env(|env| {
         let rec = *env.pages.get(&page_pa).unwrap_or_else(|| {
             panic!("invalidate_dcache_range on unallocated page paddr {page_pa:#x}")
         });
-        // SAFETY: `rec` is a live `PageRec` in `env.pages`, and `[offset, offset + len)` is
-        // within both disjoint `PAGE_SIZE_USIZE`-byte buffers.
+        // SAFETY: `rec` is a live `PageRec` in `env.pages`, and `PAGE_SIZE_USIZE` is a multiple of
+        // `HOST_DCACHE_LINE_SIZE`, so `[line_start, line_end)` is within both disjoint
+        // `PAGE_SIZE_USIZE`-byte buffers.
         unsafe {
             core::ptr::copy_nonoverlapping(
-                page_rec_poc(rec).add(offset),
-                page_rec_cpu(rec).add(offset),
-                len,
+                page_rec_poc(rec).add(line_start),
+                page_rec_cpu(rec).add(line_start),
+                line_end - line_start,
             );
         }
     });
 }
 
 /// Copies `[start, start + len)` of the CPU view to memory, as a data cache clean does.
+///
+/// Intentionally does not round out to `HOST_DCACHE_LINE_SIZE` (64-byte) cache lines: cleaning
+/// only the requested byte range is stricter and catches a driver relying on a neighbor's clean.
 pub fn clean_dcache_range(start: usize, len: usize) {
     if len == 0 {
         return;
     }
+    set_unbarriered_hw_store(true);
     let page_pa = (start as u64) & !PAGE_MASK;
     let offset = start & (PAGE_SIZE_USIZE - 1);
     assert!(
@@ -925,6 +964,7 @@ pub fn clean_dcache_range(start: usize, len: usize) {
         env.observers
     });
     if let Some(on_clean) = observers.on_cache_clean {
+        let _guard = UnbarrieredStoreGuard::save();
         // SAFETY: Registered together with `ctx` by `register_pmm_observers`, which guarantees
         // `on_clean(ctx, ...)` is sound and does not unwind foreign exceptions.
         unsafe {
@@ -938,8 +978,9 @@ pub(crate) fn current_env_id() -> u64 {
     with_env(|env| env.env_id)
 }
 
-/// Reports that `new_val` is about to be stored into the 64-bit slot at `slot_vaddr`, which
-/// currently holds `old_val`.
+/// Reports that `new_val` is about to be stored into the 64-bit slot at `slot_vaddr` (either a
+/// translation-table descriptor or an SMMUv3 structure/command-queue doubleword), which currently
+/// holds `old_val`.
 pub fn on_pte_write(slot_vaddr: usize, old_val: u64, new_val: u64, level: u32) {
     let slot_pa = slot_vaddr as u64;
     assert!(slot_pa.is_multiple_of(8), "on_pte_write slot {slot_pa:#x} is not 8-byte aligned");
@@ -948,13 +989,15 @@ pub fn on_pte_write(slot_vaddr: usize, old_val: u64, new_val: u64, level: u32) {
     let observers = with_env(|env| {
         assert!(
             env.pages.contains_key(&table_pa),
-            "PTE write on unallocated page table paddr {table_pa:#x}"
+            "Hardware-visible write on unallocated page paddr {table_pa:#x} (level {level:#x})"
         );
+        env.unbarriered_hw_store = true;
         env.observers
     });
     let Some(on_write) = observers.on_write else {
         return;
     };
+    let _guard = UnbarrieredStoreGuard::save();
     // SAFETY: Registered together with `ctx` by `register_pmm_observers`, which guarantees
     // `on_write(ctx, ...)` is sound and does not unwind foreign exceptions.
     unsafe {
@@ -982,12 +1025,14 @@ pub unsafe fn on_table_zero(table_vaddr: usize, len: usize) {
             .pages
             .get(&table_pa)
             .unwrap_or_else(|| panic!("Zero-fill of unallocated page table paddr {table_pa:#x}"));
+        env.unbarriered_hw_store = true;
         // SAFETY: `rec` is a live `PageRec` in `env.pages`.
         (unsafe { page_rec_cpu(rec) }, env.observers)
     });
     if observers.on_write.is_none() {
         return;
     }
+    let _guard = UnbarrieredStoreGuard::save();
     // SAFETY: `offset < PAGE_SIZE_USIZE`, 8-byte aligned, and within the `PAGE_SIZE_USIZE`-byte
     // CPU view allocation.
     let slots = unsafe { cpu.add(offset) }.cast::<u64>();
@@ -1146,9 +1191,12 @@ pub fn periph_vaddr_to_paddr(vaddr: usize) -> u64 {
 pub unsafe fn mmio_read32(base: usize, offset: u32) -> u32 {
     let vaddr = (base as u64).checked_add(offset as u64).expect("MMIO address overflow");
     match with_env(|env| env.region_for(vaddr, 4)) {
-        // SAFETY: Registered together with `ctx` by `register_mmio_handler`, which guarantees
-        // `f(ctx, off)` is sound and does not unwind foreign exceptions.
-        Some((r, off)) => r.read32.map_or(0, |f| unsafe { f(r.ctx, off) }),
+        Some((r, off)) => r.read32.map_or(0, |f| {
+            let _guard = UnbarrieredStoreGuard::save();
+            // SAFETY: Registered together with `ctx` by `register_mmio_handler`, which guarantees
+            // `f(ctx, off)` is sound and does not unwind foreign exceptions.
+            unsafe { f(r.ctx, off) }
+        }),
         // SAFETY: No registered frame covers `vaddr`; the caller guarantees `vaddr` is a
         // 4-byte-aligned, initialized address valid for a volatile `u32` read with exposed
         // provenance.
@@ -1169,6 +1217,7 @@ pub unsafe fn mmio_write32(base: usize, offset: u32, val: u32) {
     match with_env(|env| env.region_for(vaddr, 4)) {
         Some((r, off)) => {
             if let Some(f) = r.write32 {
+                let _guard = UnbarrieredStoreGuard::save();
                 // SAFETY: Registered together with `ctx` by `register_mmio_handler`, which
                 // guarantees `f(ctx, off, val)` is sound and does not unwind foreign exceptions.
                 unsafe { f(r.ctx, off, val) };
@@ -1191,9 +1240,12 @@ pub unsafe fn mmio_write32(base: usize, offset: u32, val: u32) {
 pub unsafe fn mmio_read64(base: usize, offset: u32) -> u64 {
     let vaddr = (base as u64).checked_add(offset as u64).expect("MMIO address overflow");
     match with_env(|env| env.region_for(vaddr, 8)) {
-        // SAFETY: Registered together with `ctx` by `register_mmio_handler`, which guarantees
-        // `f(ctx, off)` is sound and does not unwind foreign exceptions.
-        Some((r, off)) => r.read64.map_or(0, |f| unsafe { f(r.ctx, off) }),
+        Some((r, off)) => r.read64.map_or(0, |f| {
+            let _guard = UnbarrieredStoreGuard::save();
+            // SAFETY: Registered together with `ctx` by `register_mmio_handler`, which guarantees
+            // `f(ctx, off)` is sound and does not unwind foreign exceptions.
+            unsafe { f(r.ctx, off) }
+        }),
         // SAFETY: No registered frame covers `vaddr`; the caller guarantees `vaddr` is an
         // 8-byte-aligned, initialized address valid for a volatile `u64` read with exposed
         // provenance.
@@ -1214,6 +1266,7 @@ pub unsafe fn mmio_write64(base: usize, offset: u32, val: u64) {
     match with_env(|env| env.region_for(vaddr, 8)) {
         Some((r, off)) => {
             if let Some(f) = r.write64 {
+                let _guard = UnbarrieredStoreGuard::save();
                 // SAFETY: Registered together with `ctx` by `register_mmio_handler`, which
                 // guarantees `f(ctx, off, val)` is sound and does not unwind foreign exceptions.
                 unsafe { f(r.ctx, off, val) };
@@ -1691,6 +1744,46 @@ pub fn take_v3_translation_fault_logs() -> u32 {
     with_env(|env| core::mem::take(&mut env.v3_translation_fault_logs))
 }
 
+fn set_unbarriered_hw_store(val: bool) {
+    with_env(|env| env.unbarriered_hw_store = val);
+}
+
+/// Saves and restores [`unbarriered_hw_store`] across observer and MMIO callbacks so nested
+/// simulator or hook activity cannot perturb the outer driver code's barrier tracking, while
+/// leaving the outer value readable to the callback on entry.
+struct UnbarrieredStoreGuard(bool);
+
+impl UnbarrieredStoreGuard {
+    #[inline]
+    fn save() -> Self {
+        Self(unbarriered_hw_store())
+    }
+}
+
+impl Drop for UnbarrieredStoreGuard {
+    #[inline]
+    fn drop(&mut self) {
+        set_unbarriered_hw_store(self.0);
+    }
+}
+
+/// An explicit memory barrier (`dsb sy` in the kernel): every store and clean made so far is
+/// complete before anything after it.
+///
+/// The barrier which ends an arm64 cache clean is deliberately not counted here. The driver
+/// keeps an explicit barrier before each register write which lets the hardware read memory, so
+/// that the order does not depend on how the clean is implemented, and this is what lets a
+/// hardware model hold it to that.
+pub fn device_memory_barrier() {
+    set_unbarriered_hw_store(false);
+}
+
+/// Returns `true` if a store into hardware-visible memory, or a clean, has been made since the
+/// last [`device_memory_barrier`].
+pub fn unbarriered_hw_store() -> bool {
+    with_env(|env| env.unbarriered_hw_store)
+}
+
 /// Panics if a spinlock is held or an interrupt handler is running.
 pub(crate) fn assert_may_block(what: &str) {
     assert_no_spinlock_held(what);
@@ -1822,6 +1915,7 @@ pub const SELF_TESTS: &[(&str, fn() -> bool)] = &[
     ("boot_option_mode", test_boot_option_mode),
     ("environments_are_per_thread", test_environments_are_per_thread),
     ("no_page_allocation_under_spinlock", test_no_page_allocation_under_spinlock),
+    ("device_writes_and_cache_invalidate", test_device_writes_and_cache_invalidate),
     ("contiguous_runs", test_contiguous_runs),
 ];
 
@@ -2018,6 +2112,9 @@ unsafe extern "C" fn rec_write(ctx: *mut c_void, pa: u64, idx: u32, old: u64, ne
     let rec = unsafe { &mut *ctx.cast::<Recorder>() };
     // What the CPU sees at the time of the report: the store has not been made yet.
     rec.writes.push((pa, idx, old, new, lvl, pmm_read_cpu_cache64(pa + idx as u64 * 8)));
+    // Mutating barrier state inside an observer must not clear the outer thread's unbarriered
+    // store tracking.
+    device_memory_barrier();
 }
 
 /// # Safety
@@ -2069,14 +2166,98 @@ fn test_write_observer_sees_stores_first() -> bool {
     }
     check!(rec.writes.len() == 1);
     check!(rec.writes[0] == (pa, 5, 0, 0xabc, 2, Some(0)));
+    check!(unbarriered_hw_store());
+    device_memory_barrier();
+    check!(!unbarriered_hw_store());
     // A bulk zero is reported as a clear of each non-zero slot in the range, and of no other.
     // SAFETY: The range is within the live page.
     unsafe { on_table_zero(pa as usize + 32, 64) };
+    check!(unbarriered_hw_store());
     check!(rec.writes.len() == 3);
     check!(rec.writes[1] == (pa, 5, 0xabc, 0, PTE_LEVEL_UNKNOWN, Some(0xabc)));
     check!(rec.writes[2] == (pa, 9, 0xdef, 0, PTE_LEVEL_UNKNOWN, Some(0xdef)));
+
+    // `HwVisibleWrite::Structure` delivers `kind.level_code()` to the write observer.
+    device_memory_barrier();
+    check!(!unbarriered_hw_store());
+    // SAFETY: `slots.add(6)` is a valid 8-byte-aligned slot in the live page.
+    unsafe {
+        crate::arm_smmu::common::SmmuEnv::observe_hw_visible_write(
+            slots.add(6).addr(),
+            crate::arm_smmu::common::env::HwVisibleWrite::Structure {
+                kind: crate::arm_smmu::common::env::HwStructKind::StreamEntry,
+                old_val: slots.add(6).read_volatile(),
+                new_val: 0x1234,
+            },
+        );
+    }
+    check!(unbarriered_hw_store());
+    check!(rec.writes.len() == 4);
+    check!(
+        rec.writes[3]
+            == (
+                pa,
+                6,
+                0,
+                0x1234,
+                crate::arm_smmu::common::env::HwStructKind::StreamEntry.level_code(),
+                Some(0)
+            )
+    );
+
+    // `clean_dcache_range` sets `unbarriered_hw_store()`, and a clean observer that calls
+    // `device_memory_barrier()` does not clear the caller's flag.
+    unsafe extern "C" fn rec_clean_with_dmb(ctx: *mut c_void, pa: u64, offset: usize, size: usize) {
+        device_memory_barrier();
+        // SAFETY: `ctx` is the `Recorder` the test registered.
+        unsafe { &mut *ctx.cast::<Recorder>() }.cleans.push((pa, offset, size));
+    }
+    // SAFETY: `rec` outlives the registration, which is removed below.
+    unsafe {
+        register_pmm_observers(
+            (&raw mut rec).cast(),
+            Some(rec_write),
+            Some(rec_clean_with_dmb),
+            None,
+            None,
+        );
+    }
+    device_memory_barrier();
+    check!(!unbarriered_hw_store());
     clean_dcache_range(pa as usize + 40, 16);
+    check!(unbarriered_hw_store());
     check!(rec.cleans == [(pa, 40, 16)]);
+
+    // MMIO read/write callbacks also preserve `unbarriered_hw_store()` across an internal DMB.
+    unsafe extern "C" fn dmb_read32(_ctx: *mut c_void, _offset: u64) -> u32 {
+        device_memory_barrier();
+        0
+    }
+    unsafe extern "C" fn dmb_write32(_ctx: *mut c_void, _offset: u64, _val: u32) {
+        device_memory_barrier();
+    }
+    const DMB_MMIO_BASE: u64 = 0x0910_0000;
+    // SAFETY: Null context is unused by `dmb_read32`/`dmb_write32`; unregistered immediately below.
+    unsafe {
+        register_mmio_handler(
+            DMB_MMIO_BASE,
+            0x1000,
+            core::ptr::null_mut(),
+            Some(dmb_read32),
+            Some(dmb_write32),
+            None,
+            None,
+        );
+        let base = periph_paddr_to_vaddr(DMB_MMIO_BASE);
+        let _ = mmio_read32(base, 0);
+        check!(unbarriered_hw_store());
+        mmio_write32(base, 0, 1);
+        check!(unbarriered_hw_store());
+    }
+    unregister_mmio_handler(DMB_MMIO_BASE);
+    device_memory_barrier();
+    check!(!unbarriered_hw_store());
+
     unregister_pmm_observers();
     // SAFETY: `(page, pa)` was allocated by `alloc_for_test`.
     unsafe { zero_and_free_for_test(page, pa) };
@@ -2506,6 +2687,40 @@ fn test_no_page_allocation_under_spinlock() -> bool {
     check!(triggered);
     check!(observed_held == 1);
     check!(spinlocks_held() == 0);
+    true
+}
+
+fn test_device_writes_and_cache_invalidate() -> bool {
+    let (page, pa) = alloc_for_test();
+    let fill = u64::from_ne_bytes([FRESH_PAGE_FILL; 8]);
+    // A device's write is in memory, and not yet visible to the CPU.
+    check!(pmm_write_poc_dram64(pa + 16, 0x77));
+    check!(pmm_read_poc_dram64(pa + 16) == Some(0x77));
+    check!(pmm_read_cpu_cache64(pa + 16) == Some(fill));
+    // Uncleaned CPU stores: one inside `[pa + 16, pa + 32)`, one outside that sub-range but in the
+    // same 64-byte cache line (`pa + 40`), and one in the next 64-byte cache line (`pa + 64`).
+    // SAFETY: The page is live.
+    unsafe {
+        let base = core::ptr::with_exposed_provenance_mut::<u64>(pa as usize);
+        base.add(3).write_volatile(0x99);
+        base.add(5).write_volatile(0xaa);
+        base.add(8).write_volatile(0xbb);
+    }
+    // Zero-length invalidate is a no-op (unlike raw arm64 `dc ivac` without a `len == 0` guard).
+    invalidate_dcache_range(pa as usize + 64, 0);
+    check!(pmm_read_cpu_cache64(pa + 64) == Some(0xbb));
+    // Invalidating `[pa + 16, pa + 32)` rounds outward to `[pa, pa + 64)`, showing the CPU the
+    // device's write and discarding uncleaned CPU stores in that 64-byte line while preserving
+    // the adjacent cache line.
+    invalidate_dcache_range(pa as usize + 16, 16);
+    check!(pmm_read_cpu_cache64(pa + 16) == Some(0x77));
+    check!(pmm_read_cpu_cache64(pa + 24) == Some(fill));
+    check!(pmm_read_cpu_cache64(pa + 40) == Some(fill));
+    check!(pmm_read_cpu_cache64(pa + 64) == Some(0xbb));
+    check!(!pmm_write_poc_dram64(pa + 4, 1));
+    check!(!pmm_write_poc_dram64(0x1234_5000, 1));
+    // SAFETY: `(page, pa)` was allocated by `alloc_for_test`.
+    unsafe { zero_and_free_for_test(page, pa) };
     true
 }
 
