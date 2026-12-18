@@ -440,12 +440,6 @@ impl Timer {
     /// - `callback`: the [`Callback`] function to call when the timer expires
     /// - `arg`: the argument to pass to the callback
     ///
-    /// When the timer fires, `callback` is invoked once for `self` in interrupt context with
-    /// interrupts and preemption disabled, [`TimerLock`] not held on the current CPU, and no
-    /// [`ChainLockTransaction`] active on the current CPU. It receives `self` as its first
-    /// argument (non-null, properly aligned for [`Timer`], initialized, and live for the duration
-    /// of the callback with no active mutable references) and `arg` as its third argument.
-    ///
     /// # Safety
     ///
     /// The caller must ensure that:
@@ -467,7 +461,20 @@ impl Timer {
     ///   - not create an `&mut Timer` reference from `timer`, mutate non-`UnsafeCell` bytes of
     ///     `timer`, or drop or move `timer`.
     /// - Neither [`Self::set_deadline`], [`Self::set_oneshot`], nor [`Self::cancel`] is called
-    ///   concurrently on `self` (except from within `callback` itself).
+    ///   concurrently on `self` (except from within `callback` itself; in particular, an
+    ///   in-callback [`Self::set_deadline`] or [`Self::set_oneshot`] may run concurrently with an
+    ///   external [`Self::cancel`]).
+    ///
+    /// If these preconditions hold, when the timer fires `callback` is invoked once for `self` in
+    /// interrupt context with interrupts and preemption disabled, [`TimerLock`] not held on the
+    /// current CPU, and no [`ChainLockTransaction`] active on the current CPU. It receives `self`
+    /// as its first argument (non-null, properly aligned for [`Timer`], initialized, and live for
+    /// the duration of the callback with no active mutable references) and `arg` as its third
+    /// argument. All memory accesses preceding this call happen-before `callback` executes. If
+    /// entered with interrupts disabled, this call keeps interrupts disabled throughout and leaves
+    /// [`TimerLock`] unlocked upon return. If every callback invocation on `self` also keeps
+    /// interrupts disabled throughout, no two callback invocations execute concurrently for the
+    /// same `Timer` (including when re-armed from within a callback).
     pub unsafe fn set_deadline(
         self: Pin<&Self>,
         deadline: &Deadline,
@@ -631,6 +638,16 @@ impl Timer {
     ///
     /// Returns true if the timer was canceled before it was scheduled in a cpu and false otherwise
     /// or if the timer was not scheduled at all.
+    ///
+    /// # Safety-usable invariant
+    ///
+    /// When called from outside `self`'s callback without concurrent calls to
+    /// [`Self::set_deadline`], [`Self::set_oneshot`], [`Self::set_oneshot_or_rearm`], or
+    /// [`Self::cancel`] from outside the callback, and assuming every callback invocation keeps
+    /// interrupts disabled throughout, upon return `self` is neither queued in any timer list nor
+    /// active on any CPU (including if an in-flight callback attempted to re-arm `self` or a
+    /// deferred re-arm was pending), no further callback invocation will start until `self` is
+    /// armed again, and all side effects of any prior callback invocation happen-before return.
     pub fn cancel(&self) -> bool {
         debug_assert!(self.magic == MAGIC);
 

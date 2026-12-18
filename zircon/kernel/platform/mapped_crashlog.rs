@@ -19,7 +19,6 @@ use crate::platform_rs::timer::{
 use core::cmp::{max, min};
 use core::convert::Infallible;
 use core::ffi::{c_char, c_int, c_void};
-use core::marker::PhantomPinned;
 use core::mem::size_of;
 use core::pin::Pin;
 use core::ptr::{NonNull, from_mut, from_ref, null_mut, slice_from_raw_parts_mut};
@@ -86,12 +85,16 @@ const NULL_FILE: FILE = unsafe { FILE::new(Some(null_file_write), null_mut()) };
 #[guarded]
 #[pin_data(PinnedDrop)]
 pub struct MappedCrashlog {
-    // Safety invariant: Either empty (null pointer, len 0), or derived from a `'static`
-    // 8-byte-aligned kernel buffer of initialized bytes (`<= isize::MAX`) whose outward
-    // data-cache-line-aligned range does not wrap around `usize` and remains mapped for the
-    // lifetime of the kernel, created after architectural CPU/cache feature initialization
-    // completed.
+    // Safety invariant: Either empty (null pointer, len 0), or pointing to a single allocated
+    // object derived from `range: &'static mut [u8]` (created after architectural CPU/cache
+    // feature initialization completed), 8-byte aligned, of `len <= isize::MAX` initialized bytes,
+    // carrying active provenance valid for reads and writes and unaliased outside `self` (aside
+    // from `render_target` and `recovered_log.payload`), whose outward data-cache-line-aligned
+    // range does not wrap around `usize` and remains mapped for the lifetime of the kernel.
     crashlog_buffer: *mut [u8],
+    // Safety invariant: Either empty (null pointer, len 0), or derived from `crashlog_buffer` at
+    // `crashlog_buffer + size_of::<RamCrashlogV1>()` with length
+    // `crashlog_buffer.len() - size_of::<RamCrashlogV1>()`.
     render_target: *mut [u8],
 
     recovered_log: RecoveredRamCrashlog,
@@ -99,39 +102,78 @@ pub struct MappedCrashlog {
 
     #[mutex]
     uptime_updater_lock: KMutex<TrackedSpinlock>,
-    #[pin]
-    #[guarded_by(uptime_updater_lock)]
-    uptime_updater_timer: Timer,
+    // Safety invariant: Whenever `uptime_updater_lock` is held and `uptime_updater_enabled` is
+    // `false`, `uptime_updater_timer` is idle (neither queued in any timer list nor active on any
+    // CPU), and no `uptime_updater_callback` invocation is in flight or can start.
     #[guarded_by(uptime_updater_lock)]
     uptime_updater_enabled: bool,
+    // Safety invariant: Structurally pinned for the lifetime of `Self` (`Self` is `!Unpin` and can
+    // only be constructed via `PinInit`). Never accessed via `&mut Timer` or `Pin<&mut Timer>`
+    // while armed or active. `Self::uptime_updater_callback` is the sole callback ever registered
+    // on it, and `set_oneshot` / `set_oneshot_or_rearm` are never called on it. External
+    // `set_deadline`/`cancel` calls are serialized by `uptime_updater_lock`, while
+    // `uptime_updater_callback` re-arms it from within the callback without acquiring
+    // `uptime_updater_lock`.
+    #[pin]
+    uptime_updater_timer: Timer,
 
     /// Make sure we print the crashlog status to the debuglog only once, no matter
     /// how many times [`Self::recover`] is called.
     status_printed_to_debuglog: AtomicBool,
-    #[pin]
-    _pin: PhantomPinned,
+    update_interval: DurationMono,
 }
 
-// SAFETY: `crashlog_buffer`, `render_target`, and `recovered_log.payload` point to persistent RAM
-// wired for the lifetime of the kernel, and mutable state is synchronized by
-// `uptime_updater_lock` or `status_printed_to_debuglog`.
+// SAFETY:
+// - `crashlog_buffer`, `render_target`, and `recovered_log.payload` are either empty/null or point
+//   to a `'static` backing buffer mapped for the lifetime of the kernel; all accesses to that
+//   buffer are serialized by `uptime_updater_lock`, `Timer`'s synchronization/quiescence, and the
+//   `Interface` `# Safety` contracts.
+// - All other fields are `Send + Sync`: `recovered_log`'s scalar fields, `log_recovery_result`,
+//   and `update_interval` are immutable after construction; `uptime_updater_lock` is a
+//   `KMutex<TrackedSpinlock>`; `uptime_updater_enabled` is a `KCell<bool, _>` guarded by
+//   `uptime_updater_lock`; `uptime_updater_timer` is `Timer: Send + Sync`; and
+//   `status_printed_to_debuglog` is `AtomicBool`.
+// - `PinnedDrop::drop` is thread-agnostic because it only calls
+//   `enable_crashlog_uptime_updates(false)` and never deallocates the `'static` buffers.
 unsafe impl Send for MappedCrashlog {}
 // SAFETY: See `Send` safety comment above.
 unsafe impl Sync for MappedCrashlog {}
 
 impl MappedCrashlog {
+    /// Default interval between periodic crashlog uptime updates.
+    const DEFAULT_UPDATE_INTERVAL: DurationMono = DurationMono(zx_sec(1));
+
     /// Creates an in-place initializer for a [`MappedCrashlog`] backed by `range`.
     ///
     /// # Safety
     ///
-    /// If `range` is non-empty and 8-byte aligned, the caller must ensure that:
-    ///
-    /// - Architectural CPU and cache feature initialization has completed before calling this
-    ///   function.
-    /// - The outward range aligned to the architectural data cache line size covering
-    ///   `[range.as_ptr(), range.as_ptr() + range.len())` does not wrap around `usize` and remains
-    ///   a valid mapped kernel address range for the lifetime of the kernel (`'static`).
+    /// - If `range` is non-empty and 8-byte aligned, the caller must ensure that:
+    ///   - Architectural CPU and cache feature initialization has completed before calling this
+    ///     function.
+    ///   - The outward range aligned to the architectural data cache line size covering
+    ///     `[range.as_ptr(), range.as_ptr() + range.len())` does not wrap around `usize` and
+    ///     remains a valid mapped kernel address range for the lifetime of the kernel (`'static`).
+    /// - While uptime updates are enabled (from any call to
+    ///   [`Interface::enable_crashlog_uptime_updates`] with `true` until a subsequent call with
+    ///   `false` returns with no concurrent re-enabling), the initialized `MappedCrashlog` must
+    ///   remain live and free of any `&mut MappedCrashlog` or `Pin<&mut MappedCrashlog>` aliases
+    ///   (including entering `Drop`, e.g., by storing it in `'static` memory or disabling updates
+    ///   before dropping it).
     pub unsafe fn new(range: &'static mut [u8]) -> impl PinInit<Self, Infallible> {
+        // SAFETY: Forwards the caller's `# Safety` contract unchanged.
+        unsafe { Self::new_internal(range, Self::DEFAULT_UPDATE_INTERVAL) }
+    }
+
+    /// Creates an in-place initializer for a [`MappedCrashlog`] backed by `range` using
+    /// `update_interval` between periodic uptime updates.
+    ///
+    /// # Safety
+    ///
+    /// Same as [`Self::new`].
+    unsafe fn new_internal(
+        range: &'static mut [u8],
+        update_interval: DurationMono,
+    ) -> impl PinInit<Self, Infallible> {
         let crashlog_buffer: *mut [u8] =
             if range.is_empty() || !range.as_ptr().cast::<u64>().is_aligned() {
                 slice_from_raw_parts_mut(null_mut(), 0)
@@ -183,10 +225,10 @@ impl MappedCrashlog {
             recovered_log,
             log_recovery_result,
             uptime_updater_lock <- KMutex::init(),
-            uptime_updater_timer <- ksync::kcell_init(Timer::init(ZX_CLOCK_MONOTONIC)),
             uptime_updater_enabled: false.into(),
+            uptime_updater_timer <- Timer::init(ZX_CLOCK_MONOTONIC),
             status_printed_to_debuglog: AtomicBool::new(false),
-            _pin: PhantomPinned,
+            update_interval,
         })
     }
 
@@ -198,67 +240,142 @@ impl MappedCrashlog {
             .is_ok()
     }
 
+    /// Timer callback invoked periodically to stow the current uptime and re-arm the updater
+    /// timer.
+    ///
     /// # Safety
     ///
-    /// `arg` must be a valid pointer to a live [`MappedCrashlog`].
+    /// The caller must ensure that:
+    ///
+    /// - This function is invoked as the [`Timer`] callback for `thiz.uptime_updater_timer` in
+    ///   interrupt context with interrupts and preemption disabled, `TimerLock` not held, and no
+    ///   `ChainLockTransaction` active.
+    /// - `arg` is non-null, properly aligned for [`MappedCrashlog`], and points to a live,
+    ///   initialized, pinned [`MappedCrashlog`] (`thiz`) with no active `&mut MappedCrashlog` or
+    ///   `Pin<&mut MappedCrashlog>` aliases for the duration of this call and across any re-armed
+    ///   invocations until `thiz.uptime_updater_timer.cancel()` called from outside this callback
+    ///   returns.
+    /// - No other code concurrently accesses `thiz.crashlog_buffer` (neither `recover`,
+    ///   `finalize`, `get_render_target` writes, nor another `update_uptime` call) during this
+    ///   call or during any callback re-armed by it until `thiz.uptime_updater_timer.cancel()`
+    ///   called from outside this callback returns.
+    ///
+    /// If these preconditions hold, this callback keeps interrupts disabled throughout and upon
+    /// return, leaves `TimerLock` unlocked and no `ChainLockTransaction` active, does not unwind,
+    /// and does not create `&mut Timer`, mutate non-`UnsafeCell` bytes of `_timer`, or drop/move
+    /// `_timer`.
     unsafe extern "C" fn uptime_updater_callback(
         _timer: *mut Timer,
         _now: zx_instant_mono_t,
         arg: *mut c_void,
     ) {
-        // SAFETY: `arg` was passed as `self` in `update_uptime_locked` and points to a
-        // static-lifetime `MappedCrashlog`.
+        // SAFETY: By this function's `# Safety` contract, `arg` is non-null, properly aligned for
+        // `MappedCrashlog`, and points to a live, initialized `MappedCrashlog` with no active
+        // mutable aliases for the duration of this call.
         let thiz = unsafe { &*arg.cast::<Self>() };
-        ksync::lock!(let mut guard = thiz.lock_uptime_updater_lock());
-        thiz.update_uptime_locked(guard.as_mut());
+        // SAFETY: By this function's `# Safety` contract, this executes inside the callback for
+        // `thiz.uptime_updater_timer`, `thiz` remains live, pinned, and free of
+        // `&mut MappedCrashlog` / `Pin<&mut MappedCrashlog>` aliases until external `cancel()`
+        // returns, and no concurrent access to `thiz.crashlog_buffer` occurs during this call or
+        // any callback re-armed by it until external `cancel()` returns.
+        unsafe {
+            thiz.update_uptime();
+        }
     }
 
-    fn update_uptime_locked(&self, mut guard: Pin<&mut MappedCrashlogUptimeUpdaterLockGuard<'_>>) {
-        if *guard.uptime_updater_enabled() {
-            const DEFAULT_UPDATE_INTERVAL: DurationMono = DurationMono(zx_sec(1));
+    /// Stows the current uptime into the crashlog buffer and arms the next periodic update timer.
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure that:
+    ///
+    /// - Either:
+    ///   - `self.uptime_updater_lock` is held with `uptime_updater_enabled == true` and
+    ///     `self.uptime_updater_timer` idle (not queued in any timer list, not active on any CPU,
+    ///     and not concurrently being set or canceled), or
+    ///   - this call executes from within [`Self::uptime_updater_callback`] for
+    ///     `self.uptime_updater_timer`.
+    /// - `self` remains live, pinned, and free of any `&mut MappedCrashlog` or
+    ///   `Pin<&mut MappedCrashlog>` aliases for the duration of this call and until
+    ///   `self.uptime_updater_timer.cancel()` called from outside [`Self::uptime_updater_callback`]
+    ///   returns.
+    /// - No other access to `self.crashlog_buffer` (including another `update_uptime`, `recover`,
+    ///   `finalize`, or writes through `get_render_target`) runs concurrently with this call or
+    ///   with any callback armed or re-armed by it until that external `cancel()` returns.
+    ///
+    /// If these preconditions hold and this function is entered with interrupts disabled,
+    /// `TimerLock` unlocked, and no active `ChainLockTransaction`, it keeps interrupts disabled
+    /// throughout and upon return, leaves `TimerLock` unlocked and no `ChainLockTransaction`
+    /// active, does not unwind, and does not create `&mut Timer`, mutate non-`UnsafeCell` bytes of
+    /// `self.uptime_updater_timer`, or drop or move it.
+    unsafe fn update_uptime(&self) {
+        // SAFETY: By `self.crashlog_buffer`'s safety invariant, `self.crashlog_buffer` is either
+        // empty (`None`) or a single 8-byte-aligned backing buffer of
+        // `self.crashlog_buffer.len()` initialized bytes (`<= isize::MAX`) created after
+        // architectural CPU/cache feature initialization completed, valid for reads and writes and
+        // unaliased outside `self`, whose outward data-cache-line-aligned range does not wrap
+        // around `usize` and remains mapped for the life of the kernel. By this function's
+        // `# Safety` contract, no other access to `self.crashlog_buffer` occurs concurrently.
+        let _ = unsafe {
+            ram_crashlog_stow(
+                NonNull::new(self.crashlog_buffer.cast::<u8>()),
+                self.crashlog_buffer.len(),
+                None,
+                0,
+                ZirconCrashReason::Unknown,
+                current_boot_time().0,
+                current_mono_time().0,
+            )
+        };
 
-            // SAFETY: By `self.crashlog_buffer`'s safety invariant (established by
-            // `MappedCrashlog::new`), `self.crashlog_buffer` is either empty (`None`) or derived
-            // from `range: &'static mut [u8]` after architectural CPU/cache feature initialization
-            // completed, pointing to a single 8-byte-aligned persistent RAM region of
-            // `self.crashlog_buffer.len()` initialized bytes (`<= isize::MAX`) valid for reads and
-            // writes whose outward data-cache-line-aligned range does not wrap around `usize` and
-            // remains mapped for the life of the kernel. `uptime_updater_lock` serializes
-            // concurrent timer updates, `Interface::recover`'s `# Safety` contract guarantees
-            // `recover` does not run concurrently after `enable_crashlog_uptime_updates(true)`,
-            // and `enable_crashlog_uptime_updates(false)` stops updates before `finalize` runs.
-            let _ = unsafe {
-                ram_crashlog_stow(
-                    NonNull::new(self.crashlog_buffer.cast::<u8>()),
-                    self.crashlog_buffer.len(),
-                    None,
-                    0,
-                    ZirconCrashReason::Unknown,
-                    current_boot_time().0,
-                    current_mono_time().0,
-                )
-            };
-
-            let next_update_time = Deadline::after_mono(
-                DEFAULT_UPDATE_INTERVAL,
-                TimerSlack::new(DurationUnknown(DEFAULT_UPDATE_INTERVAL.0 / 2), SlackMode::Center),
+        let next_update_time = Deadline::after_mono(
+            self.update_interval,
+            TimerSlack::new(DurationUnknown(self.update_interval.0 / 2), SlackMode::Center),
+        );
+        // SAFETY: `MappedCrashlog` is `!Unpin`, has all private fields, and can only be
+        // constructed via `PinInit` (`Self::new` or `Self::new_internal`), so `self` and its
+        // structurally pinned `#[pin]` field `uptime_updater_timer` remain pinned in memory until
+        // dropped.
+        let timer = unsafe { Pin::new_unchecked(&self.uptime_updater_timer) };
+        // SAFETY:
+        // - `timer` (`Pin<&Timer>`) remains pinned, initialized, live, and free of `&mut Timer` /
+        //   `Pin<&mut Timer>` aliases until `Timer::cancel` called from outside the callback
+        //   returns, by this function's `# Safety` contract and `self.uptime_updater_timer`'s
+        //   safety invariant.
+        // - `(Self::uptime_updater_callback, from_ref(self))` satisfies `Timer::set_deadline`'s
+        //   callback contract: `Timer::set_deadline`'s `# Safety` postconditions guarantee the
+        //   callback is invoked for `self.uptime_updater_timer` in interrupt context with
+        //   interrupts and preemption disabled, `TimerLock` not held, and no
+        //   `ChainLockTransaction` active, with happens-before from this stow; because
+        //   `Self::uptime_updater_callback` is the sole callback ever registered on
+        //   `self.uptime_updater_timer` and its `# Safety` postconditions guarantee it keeps
+        //   interrupts disabled throughout, no two callback invocations execute concurrently;
+        //   `from_ref(self)` is non-null, aligned, initialized, live, pinned, and free of
+        //   `&mut MappedCrashlog` / `Pin<&mut MappedCrashlog>` aliases until external `cancel()`
+        //   returns, and this function's `# Safety` contract excludes all other `crashlog_buffer`
+        //   accesses until external `cancel()` returns, discharging
+        //   `Self::uptime_updater_callback`'s `# Safety` preconditions; and
+        //   `Self::uptime_updater_callback`'s `# Safety` postconditions satisfy all callback
+        //   obligations of `Timer::set_deadline`.
+        // - By this function's `# Safety` contract together with `self.uptime_updater_timer`'s and
+        //   `self.uptime_updater_enabled`'s safety invariants, external `set_deadline` and
+        //   `cancel` calls are serialized by `self.uptime_updater_lock`, `set_oneshot` and
+        //   `set_oneshot_or_rearm` are never called on `self.uptime_updater_timer`, no external
+        //   `set_deadline` runs while `Self::uptime_updater_callback` is active, and an
+        //   in-callback `set_deadline` is explicitly permitted concurrently with an external
+        //   `cancel()`.
+        unsafe {
+            timer.set_deadline(
+                &next_update_time,
+                Self::uptime_updater_callback,
+                from_ref(self).cast_mut().cast::<c_void>(),
             );
-            // SAFETY: `self` is pinned in static storage for the life of the kernel,
-            // `Self::uptime_updater_callback` is a valid callback, and `uptime_updater_lock`
-            // serializes all `set_deadline` and `cancel` operations on `uptime_updater_timer`.
-            unsafe {
-                guard.as_mut().uptime_updater_timer_mut().as_ref().set_deadline(
-                    &next_update_time,
-                    Self::uptime_updater_callback,
-                    from_ref(self).cast_mut().cast::<c_void>(),
-                );
-            }
         }
     }
 }
 
 // SAFETY: `self.render_target` is either empty or points into `self.crashlog_buffer` (`'static`
-// persistent RAM), which is valid for writes and unaliased once `enable_crashlog_uptime_updates`
+// backing buffer), which is valid for writes and unaliased once `enable_crashlog_uptime_updates`
 // is disabled during platform halt.
 unsafe impl Interface for MappedCrashlog {
     fn get_render_target(&self) -> *mut [u8] {
@@ -274,17 +391,16 @@ unsafe impl Interface for MappedCrashlog {
 
         // The RAM crashlog module will gracefully handle a `None` buffer or 0 length here;
         // no need to explicitly check that they are valid.
-        // SAFETY: By `self.crashlog_buffer`'s safety invariant (established by
-        // `MappedCrashlog::new`), `self.crashlog_buffer` is either empty (`None`) or derived from
-        // `range: &'static mut [u8]` after architectural CPU/cache feature initialization
-        // completed, pointing to a single 8-byte-aligned persistent RAM region of
-        // `self.crashlog_buffer.len()` initialized bytes (`<= isize::MAX`) valid for reads and
-        // writes whose outward data-cache-line-aligned range does not wrap around `usize` and
-        // remains mapped for the life of the kernel. `self.render_target` is either empty (`None`)
-        // or pre-rendered at `self.crashlog_buffer + size_of::<RamCrashlogV1>()` with
-        // `amt <= self.render_target.len()`. The caller upholds `Interface::finalize`'s `# Safety`
-        // contract (single-threaded halt access with uptime updates disabled and no concurrent
-        // `recover`).
+        // SAFETY: By `self.crashlog_buffer`'s and `self.render_target`'s safety invariants,
+        // `self.crashlog_buffer` is either empty (`None`) or a single 8-byte-aligned backing
+        // buffer of `self.crashlog_buffer.len()` initialized bytes (`<= isize::MAX`) created after
+        // architectural CPU/cache feature initialization completed, valid for reads and writes and
+        // unaliased outside `self` (except by the in-place `self.render_target` at
+        // `self.crashlog_buffer + size_of::<RamCrashlogV1>()`), whose outward
+        // data-cache-line-aligned range does not wrap around `usize` and remains mapped for the
+        // life of the kernel, and `amt <= self.render_target.len()`. The caller upholds
+        // `Interface::finalize`'s `# Safety` contract (single-threaded halt access with uptime
+        // updates disabled and no concurrent `recover` or render-target writes).
         let _ = unsafe {
             ram_crashlog_stow(
                 NonNull::new(self.crashlog_buffer.cast::<u8>()),
@@ -442,16 +558,55 @@ and may contain errors!\n",
         written
     }
 
+    /// Enables or disables periodic uptime updates. See
+    /// [`Interface::enable_crashlog_uptime_updates`].
+    ///
+    /// # Safety-usable invariant
+    ///
+    /// When called with `enabled == false` from outside `MappedCrashlog::uptime_updater_callback`
+    /// and with no subsequent or concurrent call with `enabled == true`, upon return periodic
+    /// uptime updates are disabled (`uptime_updater_timer` is neither queued nor active on any
+    /// CPU), no further `uptime_updater_callback` invocation will start, and all crashlog buffer
+    /// writes performed by prior uptime updates happen-before return.
     fn enable_crashlog_uptime_updates(&self, enabled: bool) {
         ksync::lock!(let mut guard = self.lock_uptime_updater_lock());
 
-        if *guard.uptime_updater_enabled() != enabled {
-            *guard.as_mut().uptime_updater_enabled_mut() = enabled;
-            if *guard.uptime_updater_enabled() {
-                self.update_uptime_locked(guard.as_mut());
-            } else {
-                guard.uptime_updater_timer().cancel();
+        if *guard.uptime_updater_enabled() == enabled {
+            return;
+        }
+
+        if enabled {
+            *guard.as_mut().uptime_updater_enabled_mut() = true;
+            // SAFETY:
+            // - `uptime_updater_lock` is held, `uptime_updater_enabled` was `false` (so by
+            //   `uptime_updater_enabled`'s safety invariant `uptime_updater_timer` is idle), and
+            //   `uptime_updater_enabled` is now `true`.
+            // - By `MappedCrashlog::new`'s `# Safety` contract and `self`'s `PinInit`
+            //   construction, `self` remains live, pinned, and free of `&mut MappedCrashlog` /
+            //   `Pin<&mut MappedCrashlog>` aliases until a subsequent
+            //   `enable_crashlog_uptime_updates(false)` returns with no concurrent re-enabling (or
+            //   forever if never called). The `else` branch below calls external
+            //   `self.uptime_updater_timer.cancel()` under `uptime_updater_lock` before storing
+            //   `false` and returning, and `uptime_updater_callback` never calls
+            //   `enable_crashlog_uptime_updates`.
+            // - `Interface::recover`, `Interface::finalize`, and `Interface`'s render-target
+            //   `# Safety` contracts forbid concurrent buffer accesses while uptime updates are
+            //   enabled, and `uptime_updater_lock` prevents another
+            //   `enable_crashlog_uptime_updates(true)` until `cancel()` completes.
+            unsafe {
+                self.update_uptime();
             }
+        } else {
+            // `uptime_updater_callback` is the sole callback ever registered on
+            // `uptime_updater_timer`, never acquires `uptime_updater_lock`, and keeps interrupts
+            // disabled throughout, so waiting inside `Timer::cancel()` for an in-flight callback
+            // on another CPU cannot deadlock. Holding `uptime_updater_lock` across `cancel()`
+            // serializes concurrent external calls (`set_oneshot` and `set_oneshot_or_rearm` are
+            // never called on `uptime_updater_timer`), and canceling before storing `false`
+            // preserves `uptime_updater_enabled`'s safety invariant at every statement (per
+            // `Timer::cancel`'s `# Safety-usable invariant`).
+            self.uptime_updater_timer.cancel();
+            *guard.as_mut().uptime_updater_enabled_mut() = false;
         }
     }
 }
@@ -459,7 +614,14 @@ and may contain errors!\n",
 #[pinned_drop]
 impl PinnedDrop for MappedCrashlog {
     fn drop(self: Pin<&mut Self>) {
-        // In case `self` is ever destroyed, ensure the timer has been canceled first.
+        // Callers must disable uptime updates before dropping `MappedCrashlog` (per
+        // `MappedCrashlog::new`'s `# Safety` contract); assert in debug builds and cancel here as
+        // defense-in-depth.
+        #[cfg(debug_assertions)]
+        {
+            ksync::lock!(let guard = self.lock_uptime_updater_lock());
+            debug_assert!(!*guard.uptime_updater_enabled());
+        }
         self.enable_crashlog_uptime_updates(false);
     }
 }
@@ -468,12 +630,24 @@ impl PinnedDrop for MappedCrashlog {
 #[cfg(ktest)]
 #[unittest::suite(name = "mapped_crashlog")]
 mod tests {
+    use crate::kernel::mp::{cpu_num_to_mask, get_online_mask};
+    use crate::kernel::scheduler::peek_active_mask;
+    use crate::kernel::thread::{self, ThreadPtr};
+    use crate::kernel::types::{cpu_num_t, remove_cpu_from_mask};
+    use core::marker::PhantomData;
+    use core::mem::DropGuard;
     use kalloc::Box;
     use libc::stdio::StringFile;
     use pin_init::stack_pin_init;
-    use unittest::{assert_gt, assert_ok, assert_true, expect_eq, expect_true, unwrap_some};
+    use unittest::{
+        assert_gt, assert_ok, assert_true, expect_eq, expect_gt, expect_ok, expect_true, unwrap_ok,
+        unwrap_some,
+    };
+    use zerocopy::IntoBytes;
 
     const CRASHLOG_BUFFER_SIZE: usize = 256;
+    zr::static_assert!(CRASHLOG_BUFFER_SIZE.is_multiple_of(size_of::<u64>()));
+    const TEST_INTERVAL: DurationMono = DurationMono::from_micros(100);
     const TEST_PAYLOAD: &[u8] = b"test panic payload\n";
 
     fn contains(haystack: &[u8], needle: &[u8]) -> bool {
@@ -503,18 +677,17 @@ mod tests {
     /// Verify recovered crashlog length matches written bytes without trailing NULs.
     #[test]
     fn recover_length_and_payload_test() {
-        let mut storage = unwrap_some!(
-            Box::<[u64]>::try_new_zeroed_slice(CRASHLOG_BUFFER_SIZE / size_of::<u64>()).ok()
-        );
+        let crashlog_range = unwrap_some!(alloc_leaked_crashlog_range());
         // SAFETY: Kernel unit tests run after architectural CPU/cache feature initialization has
-        // completed. `storage` is an exclusively owned, 8-byte-aligned kernel heap allocation of
+        // completed. By `alloc_leaked_crashlog_range`'s `# Safety-usable invariant`,
+        // `crashlog_range` is an exclusively owned, 8-byte-aligned kernel heap allocation of
         // `CRASHLOG_BUFFER_SIZE` initialized bytes (`<= isize::MAX`) whose outward
         // data-cache-line-aligned range lies within mapped kernel heap pages without wrapping
         // `usize`, and `TEST_PAYLOAD` is a disjoint slice valid for reads of `TEST_PAYLOAD.len()`
         // bytes (`<= isize::MAX`).
         let res = unsafe {
             ram_crashlog_stow(
-                NonNull::new(storage.as_mut_ptr().cast::<u8>()),
+                NonNull::new(crashlog_range.as_mut_ptr()),
                 CRASHLOG_BUFFER_SIZE,
                 Some(NonNull::from_ref(TEST_PAYLOAD).cast::<u8>()),
                 TEST_PAYLOAD.len() as u32,
@@ -525,16 +698,11 @@ mod tests {
         };
         assert_ok!(res);
 
-        let raw_words = Box::into_raw(storage);
-        // SAFETY: `raw_words` comes from `Box::into_raw` with `CRASHLOG_BUFFER_SIZE` initialized,
-        // 8-byte-aligned bytes and is intentionally leaked to satisfy the `'static` lifetime of
-        // `MappedCrashlog::new`.
-        let crashlog_range =
-            unsafe { &mut *slice_from_raw_parts_mut(raw_words.cast::<u8>(), CRASHLOG_BUFFER_SIZE) };
         // SAFETY: Kernel unit tests run after architectural CPU/cache feature initialization has
-        // completed, and `crashlog_range` is a leaked kernel heap allocation whose outward
-        // data-cache-line-aligned range lies within mapped kernel heap pages without wrapping
-        // `usize` and remains mapped for `'static`.
+        // completed; `alloc_leaked_crashlog_range`'s `# Safety-usable invariant` guarantees
+        // `crashlog_range` is a leaked 8-byte-aligned kernel heap allocation whose outward
+        // data-cache-line-aligned range does not wrap `usize` and remains mapped for `'static`;
+        // and uptime updates are never enabled on this test instance.
         let crashlog_init = unsafe { MappedCrashlog::new(crashlog_range) };
         stack_pin_init!(let crashlog = crashlog_init);
 
@@ -561,6 +729,204 @@ mod tests {
         expect_eq!(written_len, string_file.as_bytes().len());
         expect_true!(contains(string_file.as_bytes(), b"ZIRCON REBOOT REASON (KERNEL PANIC)\n\n"));
         expect_true!(contains(string_file.as_bytes(), TEST_PAYLOAD));
+    }
+
+    /// Returns two distinct online, scheduler-active CPUs if at least two exist, or `None`.
+    fn two_active_cpus() -> Option<(cpu_num_t, cpu_num_t)> {
+        let mut mask = get_online_mask() & peek_active_mask();
+        if mask.count_ones() < 2 {
+            return None;
+        }
+        let cpu_a = remove_cpu_from_mask(&mut mask);
+        let cpu_b = remove_cpu_from_mask(&mut mask);
+        Some((cpu_a, cpu_b))
+    }
+
+    /// Allocates and intentionally leaks an 8-byte-aligned zeroed crashlog buffer for `'static`
+    /// use in [`MappedCrashlog::new`] or [`MappedCrashlog::new_internal`].
+    ///
+    /// # Safety-usable invariant
+    ///
+    /// When returning `Some(range)`, `range` is a non-empty, 8-byte-aligned, exclusively owned
+    /// leaked kernel heap allocation of `CRASHLOG_BUFFER_SIZE` initialized bytes (`<= isize::MAX`)
+    /// whose outward data-cache-line-aligned range lies within mapped kernel heap pages without
+    /// wrapping `usize` and remains mapped for `'static`.
+    fn alloc_leaked_crashlog_range() -> Option<&'static mut [u8]> {
+        let storage =
+            Box::<[u64]>::try_new_zeroed_slice(CRASHLOG_BUFFER_SIZE / size_of::<u64>()).ok()?;
+        let raw_words = Box::into_raw(storage);
+        // SAFETY: `raw_words` comes from `Box::into_raw` on a non-empty, zero-initialized `[u64]`
+        // heap allocation, so it is non-null, aligned for `u64`, points to a single live
+        // allocation of initialized elements, and is exclusively owned and intentionally leaked
+        // for `'static` with no other aliases.
+        let words: &'static mut [u64] = unsafe { &mut *raw_words };
+        Some(words.as_mut_bytes())
+    }
+
+    /// Pins the current thread to `cpu` and returns its [`ThreadPtr`] alongside a `!Send + !Sync`
+    /// guard that restores the previous affinity on drop.
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure this is called after `LK_INIT_LEVEL_THREADING` on a live thread, with
+    /// `cpu` online and scheduler-active, and with no lock on the current thread, no scheduler
+    /// queue lock, and no `ChainLockTransaction` active on entry or when the guard drops on this
+    /// same thread.
+    ///
+    /// On return, the returned [`ThreadPtr`] refers to the calling thread and remains valid while
+    /// the calling thread is live.
+    unsafe fn pin_current_to_cpu(cpu: cpu_num_t) -> (ThreadPtr, DropGuard<(), impl FnOnce(())>) {
+        // SAFETY: Caller guarantees post-threading context.
+        let current = unsafe { ThreadPtr::current() };
+        // SAFETY: `current` is the live current thread, `cpu` is online and scheduler-active, and
+        // caller guarantees no lock on `current`, no scheduler queue lock, and no
+        // `ChainLockTransaction` is active.
+        let previous_affinity = unsafe { current.set_cpu_affinity(cpu_num_to_mask(cpu)) };
+        let not_send_sync: PhantomData<*mut ()> = PhantomData;
+        let guard = DropGuard::new((), move |()| {
+            let _not_send_sync = not_send_sync;
+            // SAFETY: The guard is `!Send + !Sync` (the closure captures `not_send_sync`) and
+            // captures `current` and `previous_affinity` immutably, so safe code cannot replace
+            // them through `DropGuard`'s `DerefMut` (`Target = ()`) or move the guard across
+            // threads. Drop therefore runs on this same live thread, and the caller guarantees no
+            // lock on `current`, no scheduler queue lock, and no `ChainLockTransaction` is active.
+            let _ = unsafe { current.set_cpu_affinity(previous_affinity) };
+        });
+        (current, guard)
+    }
+
+    /// Recovers the crashlog header from `crashlog` while periodic uptime updates are quiesced.
+    ///
+    /// # Safety
+    ///
+    /// `crashlog` must be backed by `alloc_leaked_crashlog_range`, periodic uptime updates must be
+    /// disabled (`enable_crashlog_uptime_updates(false)` returned with no concurrent re-enabling),
+    /// and all prior writes to `crashlog.crashlog_buffer` must happen-before this call with no
+    /// concurrent accesses for its duration.
+    unsafe fn recover_idle_crashlog(
+        crashlog: &MappedCrashlog,
+    ) -> Result<RecoveredRamCrashlog, Status> {
+        // SAFETY: By `crashlog.crashlog_buffer`'s safety invariant (backed by
+        // `alloc_leaked_crashlog_range`), the pointer is either empty (`None`, rejected without
+        // dereferencing) or a single 8-byte-aligned allocation valid for reads of
+        // `crashlog.crashlog_buffer.len()` initialized bytes (`<= isize::MAX`, non-wrapping). By
+        // this function's `# Safety` contract (and `MappedCrashlog::enable_crashlog_uptime_updates`
+        // when recovering after disable), prior writes happen-before this call and the buffer is
+        // unmodified for its duration.
+        unsafe {
+            ram_crashlog_recover(
+                NonNull::new(crashlog.crashlog_buffer.cast::<u8>()),
+                crashlog.crashlog_buffer.len(),
+            )
+        }
+    }
+
+    /// Stows a zero-payload marker with `reason`, sleeps briefly, and recovers the header to check
+    /// that no stray timer callback overwrote the buffer.
+    ///
+    /// # Safety
+    ///
+    /// Same as [`recover_idle_crashlog`]; additionally, no concurrent accesses to
+    /// `crashlog.crashlog_buffer` or `crashlog.render_target` may occur across this call (and the
+    /// caller must be in blockable thread context).
+    unsafe fn stow_and_recover_after_quiescence(
+        crashlog: &MappedCrashlog,
+        reason: ZirconCrashReason,
+    ) -> Result<RecoveredRamCrashlog, Status> {
+        // SAFETY: By `crashlog.crashlog_buffer`'s safety invariant (backed by
+        // `alloc_leaked_crashlog_range`), the buffer is either empty (`None`) or a single
+        // 8-byte-aligned allocation of `len()` initialized bytes (`<= isize::MAX`) created after
+        // CPU/cache feature init, valid for reads and writes, non-wrapping outward to cache-line
+        // boundaries, and unaliased outside `crashlog`. By this function's `# Safety` contract,
+        // updates are quiesced and no concurrent access occurs during this call.
+        unsafe {
+            ram_crashlog_stow(
+                NonNull::new(crashlog.crashlog_buffer.cast::<u8>()),
+                crashlog.crashlog_buffer.len(),
+                None,
+                0,
+                reason,
+                current_boot_time().0,
+                current_mono_time().0,
+            )?;
+        }
+        thread::sleep_relative(DurationMono::from_millis(5))?;
+        // SAFETY: The `ram_crashlog_stow` above completed synchronously on this thread, and by
+        // this function's `# Safety` contract updates remain quiesced with no concurrent accesses.
+        unsafe { recover_idle_crashlog(crashlog) }
+    }
+
+    /// Verifies disabling uptime updates from a remote CPU while the callback fires does not hang.
+    #[test]
+    fn uptime_updates_disable_races_with_callback_test() {
+        const ITERATIONS: usize = 400;
+
+        let crashlog_range = unwrap_some!(alloc_leaked_crashlog_range());
+        // SAFETY: Kernel unit tests run after architectural CPU/cache feature initialization has
+        // completed; `alloc_leaked_crashlog_range`'s `# Safety-usable invariant` guarantees
+        // `crashlog_range` is a leaked 8-byte-aligned kernel heap allocation whose outward
+        // data-cache-line-aligned range does not wrap `usize` and stays mapped for `'static`;
+        // `crashlog.into_ref()` below eliminates all `Pin<&mut MappedCrashlog>` aliases before
+        // enabling updates; and `_disable` invokes `enable_crashlog_uptime_updates(false)` (whose
+        // `# Safety-usable invariant` guarantees quiescence) before `crashlog` drops.
+        let crashlog_init = unsafe { MappedCrashlog::new_internal(crashlog_range, TEST_INTERVAL) };
+        stack_pin_init!(let crashlog = crashlog_init);
+        let crashlog = crashlog.into_ref();
+        let _disable = DropGuard::new(crashlog, |crashlog| {
+            crashlog.enable_crashlog_uptime_updates(false);
+        });
+
+        let cpu_pair = two_active_cpus();
+        let pin = cpu_pair.map(|(cpu_a, _)| {
+            // SAFETY: Kernel unit tests run on a live thread after `LK_INIT_LEVEL_THREADING`,
+            // `cpu_a` is online and scheduler-active, and no lock on the current thread, scheduler
+            // queue lock, or `ChainLockTransaction` is active here or when `pin` drops.
+            unsafe { pin_current_to_cpu(cpu_a) }
+        });
+        for i in 0..ITERATIONS {
+            if let (Some((current, _)), Some((cpu_a, _))) = (&pin, cpu_pair) {
+                // SAFETY: `current` is the live current thread (per `pin_current_to_cpu`'s
+                // `# Safety` postcondition), `cpu_a` is online and scheduler-active, and no lock
+                // on `current`, scheduler queue lock, or `ChainLockTransaction` is active.
+                let _ = unsafe { current.set_cpu_affinity(cpu_num_to_mask(cpu_a)) };
+            }
+            crashlog.enable_crashlog_uptime_updates(true);
+
+            if let (Some((current, _)), Some((_, cpu_b))) = (&pin, cpu_pair) {
+                // SAFETY: `current` is the live current thread (per `pin_current_to_cpu`'s
+                // `# Safety` postcondition), `cpu_b` is online and scheduler-active, and no lock
+                // on `current`, scheduler queue lock, or `ChainLockTransaction` is active.
+                let _ = unsafe { current.set_cpu_affinity(cpu_num_to_mask(cpu_b)) };
+            }
+            // Sweep delays across multiple timer periods so `enable(false)` collides with the
+            // periodic callback firing on `cpu_a`.
+            let spin_until =
+                current_mono_time() + DurationMono::from_micros(((i % 200) + 1) as i64);
+            while current_mono_time() < spin_until {
+                libarch::r#yield();
+            }
+            crashlog.enable_crashlog_uptime_updates(false);
+        }
+
+        // Verify periodic timer callbacks actually execute while enabled by checking that the
+        // stowed runtime advances past a timestamp taken after `enable(true)` returns.
+        crashlog.enable_crashlog_uptime_updates(true);
+        let after_enable = current_mono_time();
+        expect_ok!(thread::sleep_relative(DurationMono::from_millis(5)));
+        crashlog.enable_crashlog_uptime_updates(false);
+        // SAFETY: `crashlog` was built from `alloc_leaked_crashlog_range`, is test-local, and
+        // `enable_crashlog_uptime_updates(false)` returned above (guaranteeing quiescence and
+        // happens-before per its `# Safety-usable invariant`).
+        let periodic = unwrap_ok!(unsafe { recover_idle_crashlog(&crashlog) });
+        expect_eq!(periodic.reason, ZirconCrashReason::Unknown as u32);
+        expect_gt!(periodic.runtime, after_enable.0);
+
+        // Verify no stray callback fires or overwrites the finalized crashlog after disabling.
+        // SAFETY: Same as above, and kernel unit tests run in blockable thread context.
+        let recovered = unwrap_ok!(unsafe {
+            stow_and_recover_after_quiescence(&crashlog, ZirconCrashReason::Panic)
+        });
+        expect_eq!(recovered.reason, ZirconCrashReason::Panic as u32);
     }
 
     /// Tests that a disabled-dlog placeholder stays intact alongside a recovered serial log.

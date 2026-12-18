@@ -2578,6 +2578,8 @@ unsafe fn allocate_persistent_ram(range: &'static mut [u8]) {
         // initialization, before anything reads `MAPPED_CRASHLOG`. `crashlog` is a subslice of
         // the page-mapped kernel persistent RAM `range`, so its outward data-cache-line-aligned
         // range does not wrap around `usize` and stays mapped for the life of the kernel.
+        // `MAPPED_CRASHLOG` lives in `'static` storage and is never mutably borrowed or dropped
+        // after `init_pin`.
         let _ =
             unsafe { Pin::static_ref(&MAPPED_CRASHLOG).init_pin(MappedCrashlog::new(crashlog)) };
         // SAFETY: `MAPPED_CRASHLOG` was initialized just above.
