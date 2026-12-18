@@ -2890,15 +2890,84 @@ impl Scheduler {
         unsafe { (*scheduler).set_is_active(is_active) };
     }
 
+    /// Debug-only helper verifying that the calling CPU holds none of the
+    /// `queue_lock_`s for the CPUs in `cpus`. Expects interrupts to already be
+    /// disabled (checked by `Scheduler::reschedule_mask` and `is_held()`).
+    ///
     /// # Safety
-    /// The caller must ensure interrupts are disabled or preemption state is valid,
-    /// and if a `ChainLockTransaction` is active, it holds either 0 locks or only
-    /// `current_thread`'s lock (finalized, with no conflicting `ChainLockProof` or
-    /// live borrow of `current_thread`'s lock-protected state).
-    pub unsafe fn reschedule_mask(cpus_to_reschedule_mask: CpuMask) {
+    /// The caller must ensure `PerCpu::initialize_boot` has completed, so
+    /// `PerCpu::get(cpu)` is valid for every
+    /// `(cpu as usize) < PerCpu::processor_count()`.
+    #[cfg(debug_assertions)]
+    #[cold]
+    #[inline(never)]
+    unsafe fn assert_queue_locks_not_held(cpus: CpuMask) {
+        let processor_count = PerCpu::processor_count();
+        let mut mask = cpus;
+        while mask != 0 {
+            let cpu = mask.trailing_zeros() as CpuNum;
+            // `trailing_zeros` yields ascending CPU indices and
+            // `processor_count <= SMP_MAX_CPUS <= CpuMask::BITS`, so breaking
+            // here skips any out-of-range bits (such as `CPU_MASK_ALL` on
+            // targets where `SMP_MAX_CPUS < CpuMask::BITS`).
+            if (cpu as usize) >= processor_count {
+                break;
+            }
+            mask &= mask - 1;
+            // SAFETY: `(cpu as usize) < processor_count` was just checked,
+            // `PerCpu::processor_count()` is written once during boot and
+            // never shrinks, and `PerCpu::initialize_boot` has completed per
+            // the caller's contract, so `PerCpu::get(cpu)` returns a live,
+            // initialized `&'static PerCpu`.
+            let lock = unsafe { PerCpu::get(cpu) }.scheduler.queue_lock().raw_mutex();
+            assert!(
+                !lock.is_held(),
+                "Scheduler::reschedule_mask called while holding CPU {cpu}'s queue_lock_",
+            );
+        }
+    }
+
+    /// Triggers reschedules on the CPUs in `cpus_to_reschedule_mask`, deferring
+    /// work to the current thread's pending preemption mask when eager
+    /// rescheduling or local preemption is disabled.
+    ///
+    /// # Safety
+    /// The caller must ensure that, for the duration of the call:
+    /// - `PerCpu::initialize_boot` has completed, and the current CPU has a
+    ///   valid, live current [`Thread`] with an initialized preemption state.
+    /// - Interrupts are disabled on the calling CPU.
+    /// - No scheduler `queue_lock_` is held by the current CPU
+    ///   (`TA_EXCL(queue_lock_)`).
+    /// - Unless local preemption is suppressed by a disable count
+    ///   (`preempt_disable_count() > 0 || eager_resched_disable_count() > 0`)
+    ///   or `cpus_to_reschedule_mask` does not include the current CPU:
+    ///   - If a `ChainLockTransaction` is active, it is finalized and holds
+    ///     either 0 locks or only `current_thread`'s lock; `current_thread` is
+    ///     in `ThreadState::Running`; `!arch_rs::blocking_disallowed()` when
+    ///     `num_spinlocks_held() == 0` (and
+    ///     `peek_is_active(arch_rs::curr_cpu_num())` when
+    ///     `num_spinlocks_held() > 0`); and no conflicting `ChainLockProof` or
+    ///     live Rust reference to `current_thread` or its lock-protected state
+    ///     exists across the call.
+    ///   - If no `ChainLockTransaction` is active, [`preempt`]'s preconditions
+    ///     hold (and `peek_is_active(arch_rs::curr_cpu_num())` when
+    ///     `num_spinlocks_held() > 0`).
+    unsafe fn reschedule_mask(cpus_to_reschedule_mask: CpuMask) {
+        debug_assert!(ints_disabled(), "Scheduler::reschedule_mask called with interrupts enabled");
         // Does the local CPU need to be preempted?
         let local_mask = cpu_num_to_mask(crate::arch_rs::curr_cpu_num());
         let local_cpu = cpus_to_reschedule_mask & local_mask;
+
+        #[cfg(debug_assertions)]
+        if crate::arch_rs::ops::num_spinlocks_held() > 0 {
+            // Best-effort subset: checks only the local and targeted CPUs to
+            // avoid O(N) remote `queue_lock_` cache-line reads in debug builds
+            // when a caller holds an unrelated spinlock (full lockdep tracking
+            // awaits https://fxbug.dev/537458631).
+            // SAFETY: `PerCpu::initialize_boot` has completed per the caller's
+            // contract.
+            unsafe { Self::assert_queue_locks_not_held(cpus_to_reschedule_mask | local_mask) };
+        }
 
         let current_thread = super::thread::current_get();
         // SAFETY: `current_thread` is the current CPU's active thread.
@@ -3065,12 +3134,22 @@ pub enum PreemptType {
 /// 4) Reschedule if needed/permitted.
 ///
 /// # Safety
-/// - `thread` must point to a valid, initialized, non-idle `Thread` that is not in any scheduler
+/// The caller must ensure that:
+/// - `PerCpu::initialize_boot` has completed and the current CPU has a valid, live current
+///   [`Thread`] with an initialized preemption state.
+/// - `thread` points to a valid, initialized, non-idle `Thread` that is not in any scheduler
 ///   `RunQueue` or `SaveStateList`, whose lock is held by an active, finalized
 ///   `ChainLockTransaction` (`TA_REQ(chainlock_transaction_token)`, `TA_REL(thread->get_lock())`),
 ///   with no `ChainLockProof` or guard for it live, since this call releases that lock.
-/// - Interrupts must be disabled, and no scheduler's `queue_lock_` may be held
-///   (`TA_EXCL(queue_lock_)`).
+/// - Interrupts are disabled, and no scheduler's `queue_lock_` is held (`TA_EXCL(queue_lock_)`).
+/// - Either local preemption is suppressed by a disable count
+///   (`preempt_disable_count() > 0 || eager_resched_disable_count() > 0`), or `thread`'s lock is
+///   the sole `ChainLock` held by the active transaction (or only `current_thread`'s lock remains
+///   after releasing `thread`'s) and `Scheduler::reschedule_mask`'s active-transaction local
+///   preemption preconditions hold (`ThreadState::Running`, `!arch_rs::blocking_disallowed()` when
+///   `num_spinlocks_held() == 0`, `peek_is_active(arch_rs::curr_cpu_num())` when
+///   `num_spinlocks_held() > 0`, and no conflicting `ChainLockProof` or live reference to
+///   `current_thread` or its lock-protected state).
 unsafe fn unblock_raw(thread: *mut Thread) {
     let trace = local_ktrace_begin_scope!(COMMON, "sched_unblock");
     // SAFETY: The caller guarantees an active `ChainLockTransaction` on the current CPU.
@@ -3085,7 +3164,11 @@ unsafe fn unblock_raw(thread: *mut Thread) {
     // SAFETY: `lock` is a valid pointer to `ChainLock` and was held by the caller.
     unsafe { (*lock).release(&token) };
     drop(trace);
-    // SAFETY: `Scheduler::reschedule_mask` is safe to call after releasing `thread`'s lock.
+    // SAFETY: `thread`'s lock was just released and `unblock_common` released every `queue_lock_`
+    // it acquired. Per the caller's contract, `PerCpu::initialize_boot` has completed, the current
+    // CPU has a live current `Thread` with an initialized preemption state, interrupts are
+    // disabled, no `queue_lock_` is held, and either a preemption disable count is non-zero or the
+    // finalized transaction satisfies `Scheduler::reschedule_mask`'s local-preemption contract.
     unsafe { Scheduler::reschedule_mask(targets.mask()) };
 }
 
@@ -3094,10 +3177,16 @@ unsafe fn unblock_raw(thread: *mut Thread) {
 /// scheduler.
 ///
 /// # Safety
-/// - Every thread in `list` must be a valid, non-idle `Thread` whose lock is
-///   held by an active, finalized `ChainLockTransaction`
-///   (`TA_REQ(chainlock_transaction_token)`).
-/// - Interrupts must be disabled.
+/// The caller must ensure that:
+/// - `PerCpu::initialize_boot` has completed and the current CPU has a valid, live current
+///   [`Thread`] with an initialized preemption state.
+/// - Every thread in `list` is a valid, non-idle `Thread` whose lock is held by an active,
+///   finalized `ChainLockTransaction` (`TA_REQ(chainlock_transaction_token)`).
+/// - Interrupts are disabled, and no scheduler's `queue_lock_` is held (`TA_EXCL(queue_lock_)`).
+/// - Either local preemption is suppressed by a disable count
+///   (`preempt_disable_count() > 0 || eager_resched_disable_count() > 0`), or after releasing all
+///   locks for threads in `list` the active finalized transaction satisfies
+///   `Scheduler::reschedule_mask`'s active-transaction local-preemption preconditions.
 unsafe fn unblock_list_raw(mut list: Pin<&mut UnblockList>) {
     let trace = local_ktrace_begin_scope!(COMMON, "sched_unblock_list");
     // SAFETY: The caller guarantees an active `ChainLockTransaction` on the current CPU.
@@ -3120,7 +3209,11 @@ unsafe fn unblock_list_raw(mut list: Pin<&mut UnblockList>) {
         unsafe { (*lock).release(&token) };
     }
     drop(trace);
-    // SAFETY: All unblocked threads' locks have been released.
+    // SAFETY: Every unblocked thread's lock and every `queue_lock_` acquired by `unblock_common`
+    // has been released. Per the caller's contract, `PerCpu::initialize_boot` has completed, the
+    // current CPU has a live current `Thread` with an initialized preemption state, interrupts are
+    // disabled, no `queue_lock_` is held, and either a preemption disable count is non-zero or the
+    // finalized transaction satisfies `Scheduler::reschedule_mask`'s local-preemption contract.
     unsafe { Scheduler::reschedule_mask(reschedule_mask) };
 }
 
@@ -3156,12 +3249,18 @@ unsafe fn unblock_list_raw(mut list: Pin<&mut UnblockList>) {
 /// multiple reschedules may be necessary in steps 3 and 4.
 ///
 /// # Safety
-/// - `thread` must point to a valid, initialized, non-idle `Thread` that is not in any scheduler
+/// The caller must ensure that:
+/// - `PerCpu::initialize_boot` has completed and the current CPU has a valid, live current
+///   [`Thread`] with an initialized preemption state.
+/// - `thread` points to a valid, initialized, non-idle `Thread` that is not in any scheduler
 ///   `RunQueue` or `SaveStateList`, whose lock is held by an active, finalized
 ///   `ChainLockTransaction` (`TA_REQ(chainlock_transaction_token)`, `TA_REL(thread->get_lock())`),
 ///   with no `ChainLockProof` or guard for it live, since this call releases that lock.
-/// - Interrupts must be disabled, and no scheduler's `queue_lock_` may be held
-///   (`TA_EXCL(queue_lock_)`).
+/// - Interrupts are disabled, and no scheduler's `queue_lock_` is held (`TA_EXCL(queue_lock_)`).
+/// - Either local preemption is suppressed by a disable count
+///   (`preempt_disable_count() > 0 || eager_resched_disable_count() > 0`), or after releasing
+///   `thread`'s lock the active finalized transaction satisfies `Scheduler::reschedule_mask`'s
+///   active-transaction local-preemption preconditions.
 unsafe fn unblock_synchronous_raw(thread: *mut Thread) {
     let trace = local_ktrace_begin_scope!(COMMON, "sched_unblock_sync");
     // SAFETY: The caller guarantees an active `ChainLockTransaction` on the current CPU.
@@ -3181,10 +3280,16 @@ unsafe fn unblock_synchronous_raw(thread: *mut Thread) {
     // reschedule the target CPU, if it is the current CPU.
     let current_cpu = crate::arch_rs::curr_cpu_num();
     if targets.target_cpu == current_cpu {
-        // SAFETY: `Scheduler::reschedule_mask` is safe to call after releasing `thread`'s lock.
+        // SAFETY: `thread`'s lock and any `queue_lock_` acquired by `unblock_common` have been
+        // released. Per the caller's contract, `PerCpu::initialize_boot` has completed, the
+        // current CPU has a live current `Thread` with an initialized preemption state, interrupts
+        // are disabled, no `queue_lock_` is held, and either a preemption disable count is
+        // non-zero or the finalized transaction satisfies `Scheduler::reschedule_mask`'s
+        // local-preemption contract.
         unsafe { Scheduler::reschedule_mask(targets.cpus_to_reschedule) };
     } else {
-        // SAFETY: `Scheduler::reschedule_mask` is safe to call after releasing `thread`'s lock.
+        // SAFETY: Same as the branch above (all `Scheduler::reschedule_mask` obligations are
+        // discharged after releasing `thread`'s lock).
         unsafe { Scheduler::reschedule_mask(targets.mask()) };
     }
 }
@@ -3795,16 +3900,22 @@ pub unsafe fn block(
 ///   thread, or a blocked thread that has been dequeued from its wait queue).
 /// - `thread` is not dereferenced after this call unless the caller otherwise keeps the thread
 ///   alive.
-/// - Interrupts are disabled, and either local preemption is disabled (`!preempt_is_enabled()`) or
-///   `thread`'s lock is the sole `ChainLock` held by the active transaction.
+/// - `PerCpu::initialize_boot` has completed and the current CPU has a valid, live current
+///   [`Thread`] with an initialized preemption state.
+/// - Interrupts are disabled, and either local preemption is disabled via a disable count
+///   (`preempt_disable_count() > 0 || eager_resched_disable_count() > 0`) or `thread`'s lock is
+///   the sole `ChainLock` held by the active transaction (with `current_thread` in
+///   `ThreadState::Running`, `!arch_rs::blocking_disallowed()` when `num_spinlocks_held() == 0`,
+///   `peek_is_active(arch_rs::curr_cpu_num())` when `num_spinlocks_held() > 0`, and no conflicting
+///   `ChainLockProof` or live reference to `current_thread` or its lock-protected state).
 /// - No scheduler's `queue_lock_` is held (`TA_EXCL(queue_lock_)`).
 #[inline(always)]
 pub unsafe fn unblock(thread: ThreadPtr, clt_token: &ChainLockTransactionToken) {
     assert_transaction_active(clt_token);
-    // SAFETY: Forwarded from the caller: `thread` points to a live, non-idle `Thread` that is
-    // ready to be placed into a scheduler run queue, its lock is held by the active, finalized
-    // transaction with no conflicting reference, guard, or proof live, interrupts are disabled,
-    // and no `queue_lock_` is held.
+    // SAFETY: Forwarded from the caller (valid non-idle `thread`, held lock in a finalized
+    // transaction with no conflicting reference/guard/proof, live current thread after
+    // `PerCpu::initialize_boot`, disabled interrupts, no `queue_lock_`, and either a non-zero
+    // preemption disable count or `reschedule_mask`'s local-preemption preconditions).
     unsafe {
         unblock_raw(thread.as_raw());
     }
@@ -3820,10 +3931,7 @@ pub unsafe fn unblock(thread: ThreadPtr, clt_token: &ChainLockTransactionToken) 
 #[inline(always)]
 pub unsafe fn unblock_synchronous(thread: ThreadPtr, clt_token: &ChainLockTransactionToken) {
     assert_transaction_active(clt_token);
-    // SAFETY: Forwarded from the caller: `thread` points to a live, non-idle `Thread` that is
-    // ready to be placed into a scheduler run queue, its lock is held by the active, finalized
-    // transaction with no conflicting reference, guard, or proof live, interrupts are disabled,
-    // and no `queue_lock_` is held.
+    // SAFETY: Forwarded from the caller (same `unblock` preconditions as `unblock_raw`).
     unsafe {
         unblock_synchronous_raw(thread.as_raw());
     }
@@ -3842,8 +3950,17 @@ pub unsafe fn unblock_synchronous(thread: ThreadPtr, clt_token: &ChainLockTransa
 ///   `mark_released` / `assert_acquired`), and is ready to be placed into a scheduler run queue
 ///   (passing ownership of releasing each thread's lock to the scheduler), with no
 ///   `ChainLockProof` or guard for it live.
+/// - `PerCpu::initialize_boot` has completed and the current CPU has a valid, live current
+///   [`Thread`] with an initialized preemption state.
 /// - The active transaction is finalized.
 /// - Interrupts are disabled, and no scheduler's `queue_lock_` is held (`TA_EXCL(queue_lock_)`).
+/// - Either local preemption is disabled via a disable count
+///   (`preempt_disable_count() > 0 || eager_resched_disable_count() > 0`), or after releasing all
+///   locks for threads in `list` the active transaction holds 0 locks (or only `current_thread`'s)
+///   and `current_thread` is in `ThreadState::Running` with `!arch_rs::blocking_disallowed()` when
+///   `num_spinlocks_held() == 0` (`peek_is_active(arch_rs::curr_cpu_num())` when
+///   `num_spinlocks_held() > 0`) and no conflicting `ChainLockProof` or live reference to
+///   `current_thread` or its lock-protected state.
 #[inline]
 pub unsafe fn unblock_list(
     list: Pin<&mut ThreadUnblockList>,
@@ -3855,7 +3972,10 @@ pub unsafe fn unblock_list(
     //   calls mutable element accessors (`front_mut`, `iter_mut`, etc.) on the underlying
     //   `UnblockList`.
     // - Forwarded from the caller: every thread in `list` is a valid, non-idle `Thread` with its
-    //   lock held in the finalized active transaction, and interrupts are disabled.
+    //   lock held in the finalized active transaction, `PerCpu::initialize_boot` has completed
+    //   with a live current thread, interrupts are disabled, no `queue_lock_` is held, and either
+    //   a non-zero preemption disable count or `reschedule_mask`'s local-preemption preconditions
+    //   hold.
     unsafe {
         unblock_list_raw(list.as_list());
     }

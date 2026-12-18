@@ -1416,8 +1416,12 @@ impl Scheduler {
     /// Returns true if the request was sent, false otherwise.
     ///
     /// # Safety
-    /// `self` must be a valid initialized `Scheduler` whose `queue_lock_` is not
-    /// already held by the current CPU (`TA_EXCL(queue_lock_)`).
+    /// The caller must ensure `PerCpu::initialize_boot` has completed, the current
+    /// CPU has a valid, live current `Thread` with an initialized preemption state,
+    /// `self` is a valid initialized `Scheduler`, no scheduler `queue_lock_` is
+    /// already held by the current CPU (`TA_EXCL(queue_lock_)`), and if
+    /// `self.this_cpu()` is the current CPU without a non-zero preemption disable
+    /// count, `Self::reschedule_mask`'s local-preemption preconditions hold.
     pub unsafe fn request_power_level_for_testing(&self, power_level: u8) -> bool {
         let _irqd = crate::arch_rs::InterruptDisableGuard::new();
         let sched_mut = core::ptr::from_ref(self).cast_mut();
@@ -1429,7 +1433,10 @@ impl Scheduler {
                 && self.pend_power_level_request(power_level)
         };
         if need_reschedule {
-            // SAFETY: Interrupts are disabled and `self.this_cpu()` is initialized.
+            // SAFETY: Interrupts are disabled by `_irqd`, `_guard` above was dropped
+            // (so no `queue_lock_` is held per `TA_EXCL(queue_lock_)`), and the
+            // remaining `Self::reschedule_mask` obligations are forwarded from the
+            // caller.
             unsafe { Self::reschedule_mask(cpu_num_to_mask(self.this_cpu())) };
         }
         need_reschedule
@@ -1621,9 +1628,13 @@ impl Scheduler {
     /// Requires `info.len() <= num CPUs`.
     ///
     /// # Safety
-    /// `info.len()` and each `entry.logical_cpu_number` must be valid CPU numbers
-    /// (`< PerCpu::processor_count()`), and no `queue_lock_` may be held by the
-    /// current CPU (`TA_EXCL(queue_lock_)`).
+    /// The caller must ensure `PerCpu::initialize_boot` has completed, the current
+    /// CPU has a valid, live current `Thread` with an initialized preemption state,
+    /// `info.len()` and each `entry.logical_cpu_number` are valid CPU numbers
+    /// (`< PerCpu::processor_count()`), no scheduler `queue_lock_` is held by the
+    /// current CPU (`TA_EXCL(queue_lock_)`), and either a preemption disable count
+    /// is non-zero (or the current CPU is not in `info`) or
+    /// `Self::reschedule_mask`'s local-preemption preconditions hold.
     pub unsafe fn update_processing_rates(info: &mut [zx_types::zx_cpu_performance_info_t]) {
         debug_assert!(info.len() <= PerCpu::processor_count());
         let _irqd = crate::arch_rs::InterruptDisableGuard::new();
@@ -1649,7 +1660,10 @@ impl Scheduler {
             }
         }
 
-        // SAFETY: Interrupts are disabled and no `queue_lock_` is held.
+        // SAFETY: Interrupts are disabled by `_irqd`, every `_guard` acquired in the
+        // loop was dropped (so no `queue_lock_` is held per `TA_EXCL(queue_lock_)`),
+        // and the remaining `Self::reschedule_mask` obligations are forwarded from
+        // the caller.
         unsafe { Self::reschedule_mask(cpus_to_reschedule_mask) };
     }
 
@@ -1713,9 +1727,13 @@ impl Scheduler {
     /// Requires `limits.len() <= num CPUs`.
     ///
     /// # Safety
-    /// `limits.len()` and each `entry.logical_cpu_number` must be valid CPU
-    /// numbers (`< PerCpu::processor_count()`), and no `queue_lock_` may be held by
-    /// the current CPU (`TA_EXCL(queue_lock_)`).
+    /// The caller must ensure `PerCpu::initialize_boot` has completed, the current
+    /// CPU has a valid, live current `Thread` with an initialized preemption state,
+    /// `limits.len()` and each `entry.logical_cpu_number` are valid CPU numbers
+    /// (`< PerCpu::processor_count()`), no scheduler `queue_lock_` is held by the
+    /// current CPU (`TA_EXCL(queue_lock_)`), and either a preemption disable count
+    /// is non-zero (or the current CPU is not in an updated domain) or
+    /// `Self::reschedule_mask`'s local-preemption preconditions hold.
     pub unsafe fn update_processing_limits(limits: &[zx_types::zx_cpu_perf_limit_t]) {
         debug_assert!(limits.len() <= PerCpu::processor_count());
         let _irqd = crate::arch_rs::InterruptDisableGuard::new();
@@ -1778,7 +1796,10 @@ impl Scheduler {
             }
         }
 
-        // SAFETY: Interrupts are disabled and no `queue_lock_` is held.
+        // SAFETY: Interrupts are disabled by `_irqd`, every `_guard` acquired in the
+        // loop was dropped (so no `queue_lock_` is held per `TA_EXCL(queue_lock_)`),
+        // and the remaining `Self::reschedule_mask` obligations are forwarded from
+        // the caller.
         unsafe { Self::reschedule_mask(cpus_to_evaluate_updates) };
     }
     /// Gets the processing limits of up to `limits.len()` CPUs.

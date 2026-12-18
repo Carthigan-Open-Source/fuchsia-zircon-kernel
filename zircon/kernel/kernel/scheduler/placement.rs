@@ -2704,11 +2704,15 @@ impl Scheduler {
     ///
     /// The caller must ensure that:
     ///
+    /// - `PerCpu::initialize_boot` has completed and the current CPU has a valid, live current
+    ///   `Thread` with an initialized preemption state.
     /// - `this` points to the current CPU's initialized `Scheduler`
     ///   (`(*this).this_cpu() == curr_cpu_num()`).
     /// - Interrupts are disabled.
-    /// - No `ChainLockTransaction`, `queue_lock_`, or `Thread::get_list_lock()` is held
-    ///   (`TA_EXCL(chainlock_transaction_token, queue_lock_)`).
+    /// - No `ChainLockTransaction`, scheduler `queue_lock_`, or `Thread::get_list_lock()` is held
+    ///   (`TA_EXCL(chainlock_transaction_token, queue_lock_)`), and if any migrated thread can
+    ///   target the current CPU without a preemption disable count, `Self::reschedule_mask`'s
+    ///   local-preemption preconditions hold.
     pub(crate) unsafe fn migrate_unpinned_threads(this: *mut Self) {
         let _trace = local_ktrace_begin_scope!(COMMON, "sched_migrate_unpinned");
         let current_cpu = crate::arch_rs::curr_cpu_num();
@@ -2939,7 +2943,11 @@ impl Scheduler {
 
         drop(_trace);
         if cpus_to_reschedule_mask != 0 {
-            // SAFETY: Interrupts are disabled and no locks are held.
+            // SAFETY: Per the caller's contract, `PerCpu::initialize_boot` has completed, the
+            // current CPU has a live current `Thread` with an initialized preemption state,
+            // interrupts are disabled, no `ChainLockTransaction` or `queue_lock_` is held
+            // (`_queue_guard` above has been dropped), and `Self::reschedule_mask`'s
+            // local-preemption preconditions hold if `current_cpu` is targeted.
             unsafe { Self::reschedule_mask(cpus_to_reschedule_mask) };
         }
     }
@@ -2948,9 +2956,12 @@ impl Scheduler {
     /// is set, the thread will be migrated to satisfy the new constraint.
     ///
     /// # Safety
-    /// The caller must ensure `thread` points to a valid, initialized `Thread`, that
-    /// no `ChainLockTransaction` is active, and that `thread`'s lock is not held
-    /// (`TA_EXCL(chainlock_transaction_token, thread.get_lock())`).
+    /// The caller must ensure `PerCpu::initialize_boot` has completed, the current CPU has a
+    /// valid, live current `Thread` with an initialized preemption state, `thread` points to a
+    /// valid, initialized `Thread`, no `ChainLockTransaction`, `thread` lock, or scheduler
+    /// `queue_lock_` is held (`TA_EXCL(chainlock_transaction_token, thread.get_lock(),
+    /// queue_lock_)`), and either a preemption disable count is non-zero or
+    /// `Self::reschedule_mask`'s active-transaction local-preemption preconditions hold.
     pub unsafe fn set_cpu_affinity(
         thread: *mut Thread,
         affinity: CpuMask,
@@ -3193,7 +3204,12 @@ impl Scheduler {
                     ktrace::end_scope!(trace);
                     // SAFETY: `thread_lock` was acquired above in `token`.
                     unsafe { (*thread_lock).release(token) };
-                    // SAFETY: Interrupts are disabled and `token` now holds 0 locks.
+                    // SAFETY: `PerCpu::initialize_boot` has completed and the current CPU has a
+                    // live current `Thread` with an initialized preemption state per the caller's
+                    // contract. Interrupts are disabled by `IRQ_SAVE_OPTION`, no `queue_lock_` is
+                    // held (`_queue_guard` dropped above), `token` is finalized and holds 0 locks
+                    // after releasing `thread_lock`, and either a preemption disable count is
+                    // non-zero or `Self::reschedule_mask`'s local-preemption preconditions hold.
                     unsafe { Self::reschedule_mask(cpus_to_reschedule_mask) };
                     return TransactionResult::Value(previous_affinity);
                 }
