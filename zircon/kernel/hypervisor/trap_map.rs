@@ -112,10 +112,7 @@ impl BlockingPortAllocator {
     /// - `port_packet` must have been allocated by that `BlockingPortAllocator` and not yet freed,
     ///   must not be linked in any list, must be exclusively owned by the caller, and must not be
     ///   accessed again afterwards.
-    unsafe extern "C" fn free_packet(
-        allocator: *const PortAllocator,
-        port_packet: NonNull<PortPacket>,
-    ) {
+    unsafe fn free_packet(allocator: *const PortAllocator, port_packet: NonNull<PortPacket>) {
         let this_ptr = allocator.wrapping_byte_sub(offset_of!(Self, allocator)).cast::<Self>();
         // SAFETY: Per this function's contract, `allocator` points to the `allocator` field of a
         // live, adopted `BlockingPortAllocator` with full-allocation provenance and carries the

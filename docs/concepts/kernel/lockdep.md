@@ -368,8 +368,8 @@ produces a message like the following in the kernel log:
 [00002.668] 01032:01039> ZIRCON KERNEL OOPS
 [00002.668] 01032:01039> Lock validation failed for thread 0xffff000001e53598 pid 1032 tid 1039 (userboot:userboot):
 [00002.668] 01032:01039> Reason: Out Of Order
-[00002.668] 01032:01039> Bad lock: name=lockdep::LockClass<SoloDispatcher<ThreadDispatcher, 316111>, Mutex, 282, (lockdep::LockFlags)0> order=0
-[00002.668] 01032:01039> Conflict: name=lockdep::LockClass<SoloDispatcher<ProcessDispatcher, 447439>, Mutex, 282, (lockdep::LockFlags)0> order=0
+[00002.668] 01032:01039> Bad lock: name=lockdep::LockClass<ThreadDispatcher, Mutex, 282, (lockdep::LockFlags)0> order=0
+[00002.668] 01032:01039> Conflict: name=lockdep::LockClass<ProcessDispatcher, Mutex, 282, (lockdep::LockFlags)0> order=0
 [00002.668] 01032:01039> {{{module:0:kernel:elf:0bf16acb54de1ceef7ffb6ee4449c6aafc0ab392}}}
 [00002.668] 01032:01039> {{{mmap:0xffffffff10000000:0x1ae1f0:load:0:rx:0xffffffff00000000}}}
 [00002.668] 01032:01039> {{{mmap:0xffffffff101af000:0x49000:load:0:r:0xffffffff001af000}}}
@@ -407,8 +407,8 @@ Reports from the loop detection thread look like this:
 [00002.000] 00000.00000> Circular lock dependency detected:
 [00002.000] 00000.00000>   lockdep::LockClass<VmObject, fbl::Mutex, 249, (lockdep::LockFlags)0>
 [00002.000] 00000.00000>   lockdep::LockClass<VmAspace, fbl::Mutex, 198, (lockdep::LockFlags)0>
-[00002.000] 00000.00000>   lockdep::LockClass<SoloDispatcher<VmObjectDispatcher>, fbl::Mutex, 362, (lockdep::LockFlags)0>
-[00002.000] 00000.00000>   lockdep::LockClass<SoloDispatcher<PortDispatcher>, fbl::Mutex, 362, (lockdep::LockFlags)0>
+[00002.000] 00000.00000>   lockdep::LockClass<VmObjectDispatcher, fbl::Mutex, 362, (lockdep::LockFlags)0>
+[00002.000] 00000.00000>   lockdep::LockClass<PortDispatcher, fbl::Mutex, 362, (lockdep::LockFlags)0>
 ```
 
 Each of the locks involved in the cycle are reported in a group. Frequently only

@@ -5,18 +5,11 @@
 // https://opensource.org/licenses/MIT
 
 use super::channel_dispatcher::MessageWaiter;
-use super::dispatcher::{DispatcherOps, impl_dispatcher_facade_with_state};
+use super::dispatcher::{DispatcherOps, define_dispatcher};
 use super::exception_dispatcher::{ExceptionDispatcher, ExceptionResponse};
 use super::exceptionate::Exceptionate;
 use super::handle::KernelHandle;
 use super::process_dispatcher::ProcessDispatcher;
-use super::thread_dispatcher_ffi::{
-    cpp_thread_dispatcher_alloc, cpp_thread_dispatcher_get_core_thread,
-    cpp_thread_dispatcher_lock_acquire, cpp_thread_dispatcher_lock_release,
-    cpp_thread_dispatcher_release_core_thread_observation, cpp_thread_dispatcher_reset_core_thread,
-    cpp_thread_dispatcher_set_core_thread, cpp_thread_dispatcher_set_is_initial_thread,
-    cpp_thread_dispatcher_set_user_entry, cpp_thread_start_routine_entry,
-};
 use super::thread_state::{Exception, Lifecycle, ThreadState, lifecycle_to_string};
 #[cfg(target_arch = "aarch64")]
 use crate::arch_rs::debugger::{arch_arm64_sve_supported, arch_get_arm64_sve, arch_set_arm64_sve};
@@ -25,28 +18,37 @@ use crate::arch_rs::debugger::{
     arch_get_vector_regs, arch_set_debug_regs, arch_set_fp_regs, arch_set_general_regs,
     arch_set_single_step, arch_set_vector_regs,
 };
-use crate::arch_rs::{ArchExceptionContext, UserEntryState, ints_disabled};
+use crate::arch_rs::{
+    ArchExceptionContext, GeneralRegsSource, Iframe, UserEntryState, arch_enter_uspace,
+    arch_prepare_uspace, disable_ints, ints_disabled,
+};
 use crate::counters::define_kcounter;
+use crate::kernel::deferred_deleter::{DeferredDeleteGuard, DeferredDeleteScope};
+use crate::kernel::mutex::{CriticalMutexPolicy, Mutex};
+use crate::kernel::relaxed_atomic::RelaxedAtomicUsize;
 use crate::kernel::scheduler_state::{
     DEFAULT_PRIORITY, SchedulerStateBaseProfile, ThreadStateKind,
 };
+use crate::kernel::spinlock::SpinLock;
 use crate::kernel::task_runtime_stats::{TaskRuntimeStats, ThreadRuntimeStats};
-use crate::kernel::thread::{Thread, ThreadPtr, with_exception_context};
+use crate::kernel::thread::{Thread, ThreadPtr, process_pending_signals, with_exception_context};
 use crate::ksync_kernel::{TrackedCriticalMutex, TrackedSpinlock};
 use crate::user_copy::{UserInPtr, UserOutPtr};
+use core::cell::UnsafeCell;
 use core::ffi::c_void;
 use core::mem::MaybeUninit;
-use debug::{ltrace_entry_obj, ltrace_exit_obj, ltracef};
+use debug::{ltrace_entry, ltrace_entry_obj, ltrace_exit_obj, ltracef};
 use fbl::{Canary, DoublyLinkedListContainable, DoublyLinkedListNode, RefPtr};
 use kprint::kprintln;
-use ksync::{KMutex, LockToken, guarded};
+use ksync::{KMutex, LockPolicy, LockToken, guarded};
 use object_constants_rs as object_constants;
 use pin_init::{PinInit, pin_data, pin_init, pinned_drop};
 use zx_status::Status;
 use zx_types::{
-    ZX_EXCEPTION_TARGET_JOB_DEBUGGER, ZX_EXCP_USER, ZX_OBJ_TYPE_THREAD, ZX_THREAD_RUNNING,
-    ZX_THREAD_SUSPENDED, ZX_THREAD_TERMINATED, zx_duration_mono_ticks_t, zx_exception_context_t,
-    zx_exception_report_t, zx_excp_type_t, zx_info_thread_stats_t, zx_info_thread_t, zx_rights_t,
+    ZX_EXCEPTION_TARGET_JOB_DEBUGGER, ZX_EXCP_THREAD_STARTING, ZX_EXCP_USER, ZX_OBJ_TYPE_THREAD,
+    ZX_THREAD_RUNNING, ZX_THREAD_SUSPENDED, ZX_THREAD_TERMINATED, zx_duration_mono_ticks_t,
+    zx_exception_context_t, zx_exception_report_t, zx_excp_type_t, zx_info_thread_stats_t,
+    zx_info_thread_t, zx_rights_t,
 };
 
 use crate::kernel::types::cpu_mask_t;
@@ -77,12 +79,8 @@ impl ExceptionDelivery {
 }
 
 /// Internal state storage for `ThreadDispatcher`.
-///
-/// The remaining `ThreadDispatcher` fields are still C++; they migrate here as the methods
-/// that use them move to Rust.
 #[guarded]
 #[pin_data(PinnedDrop)]
-#[repr(C)]
 pub struct ThreadDispatcherState {
     /// Magic canary value validating structural integrity.
     canary: Canary<{ fbl::magic(b"THRD") }>,
@@ -148,11 +146,34 @@ pub struct ThreadDispatcherState {
     /// requirements when blocking a thread in a futex and declaring a new owner in
     /// the process.
     ///
-    /// It guards the C++ `core_thread_` field, so it has no `#[guarded_by]` users here; C++
-    /// resolves it through `rust_thread_dispatcher_get_core_thread_lock` and acquires it with
-    /// `Guard<SpinLock, IrqSave>`. Declaring it `#[mutex]` registers its lockdep class.
+    /// Writing `core_thread` after publication requires holding both `lock` and
+    /// `core_thread_lock`; reading `core_thread` requires holding either `lock` or
+    /// `core_thread_lock`.
     #[mutex]
-    pub(crate) core_thread_lock: KMutex<TrackedSpinlock>,
+    core_thread_lock: KMutex<TrackedSpinlock>,
+
+    /// Underlying kernel `Thread` backing this dispatcher, cleared to null when the thread
+    /// transitions to `Lifecycle::Dead`.
+    ///
+    /// Safety invariant: Written once during `ThreadDispatcher::create` before publication, and
+    /// cleared once in `reset_core_thread_locked` while holding both `lock` and
+    /// `core_thread_lock`. Readers hold either `lock` or `core_thread_lock` (or have exclusive
+    /// access in `Drop`).
+    core_thread: UnsafeCell<*mut Thread>,
+
+    /// Register values userspace will start executing with. Written once in `make_runnable` under
+    /// `lock` while in `Lifecycle::Initialized` before the kernel thread runs, and read once in
+    /// `thread_start_routine`.
+    user_entry: UnsafeCell<UserEntryState>,
+
+    /// Whether this is the initial thread in its process. Written once in `make_runnable` under
+    /// `lock` before the kernel thread runs, and read once in `thread_start_routine`.
+    is_initial_thread: UnsafeCell<bool>,
+
+    /// ID of the futex this thread is currently waiting on (`0` if none). Synchronized by
+    /// `FutexContext`'s locking protocol; relaxed atomics avoid data races across concurrent
+    /// inspections.
+    pub(super) blocking_futex_id: RelaxedAtomicUsize,
 
     #[mutex]
     pub(super) lock: KMutex<TrackedCriticalMutex>,
@@ -164,18 +185,32 @@ pub struct ThreadDispatcherState {
     dll_node: DoublyLinkedListNode<ThreadDispatcher>,
 }
 
-zr::static_assert_size_and_align!(
-    ThreadDispatcherState,
-    object_constants::kThreadDispatcherStateSize,
-    object_constants::kThreadDispatcherStateAlign,
-);
+// SAFETY:
+// - `canary`, `process`, `runtime_stats`, `blocked_reason`, `exceptionate`, `channel_waiter`,
+//   `core_thread_lock`, `blocking_futex_id`, and `lock` are immutable, atomic, or internally
+//   synchronized `Send + Sync` fields.
+// - `lock` synchronizes `state`, `exception`, `exceptionate_type`, `suspend_count`,
+//   `user_exception_synth_code`, and `user_exception_synth_data`.
+// - `core_thread` is synchronized by the dual-lock protocol (`lock` + `core_thread_lock`);
+//   `user_entry` and `is_initial_thread` are written once under `lock` before
+//   `core_thread.resume()` and read once in `thread_start_routine`; and `dll_node` is synchronized
+//   by `process`'s lock.
+// - `PinnedDrop::drop` runs only at refcount 0 on a deferred-deletion thread with exclusive access
+//   after the thread either never started or reached `Lifecycle::Dying`/`Lifecycle::Dead`,
+//   shrinking the process futex state pool, forgetting an unstarted `core_thread` if any, updating
+//   atomic kcounters, and dropping owned fields with no thread-local affinity.
+unsafe impl Send for ThreadDispatcherState {}
+// SAFETY: See `Send` above; all shared accesses to interior mutable fields are synchronized by
+// `lock`, `core_thread_lock`, `process`'s lock, internal field synchronization, or thread-start
+// happens-before ordering.
+unsafe impl Sync for ThreadDispatcherState {}
 
 impl ThreadDispatcherState {
     /// Initializes the `ThreadDispatcherState` in-place.
     ///
-    /// `dispatcher` is the enclosing `ThreadDispatcher`.
-    pub fn init(
-        dispatcher: &ThreadDispatcher,
+    /// `disp_ptr` is the enclosing `ThreadDispatcher` address (for trace logging).
+    fn init(
+        disp_ptr: *const ThreadDispatcher,
         process: RefPtr<ProcessDispatcher>,
     ) -> impl PinInit<Self, core::convert::Infallible> {
         pin_init!(Self {
@@ -184,7 +219,7 @@ impl ThreadDispatcherState {
                 // live inside the initializer so that they run only when it is applied rather
                 // than when the `PinInit` is constructed: a `PinInit` dropped without being
                 // applied would otherwise bump the create counter with no matching destroy.
-                ltrace_entry_obj!(dispatcher);
+                ltracef!("entry obj {:p}\n", disp_ptr);
                 DISPATCHER_THREAD_CREATE_COUNT.add(1);
                 Canary::new()
             },
@@ -200,6 +235,17 @@ impl ThreadDispatcherState {
             user_exception_synth_data: 0.into(),
             channel_waiter <- MessageWaiter::init(),
             core_thread_lock <- KMutex::init(),
+            core_thread: UnsafeCell::new(core::ptr::null_mut()),
+            user_entry: UnsafeCell::new(UserEntryState {
+                pc: 0,
+                sp: 0,
+                arg1: 0,
+                arg2: 0,
+                tp: 0,
+                abi_reg: 0,
+            }),
+            is_initial_thread: UnsafeCell::new(false),
+            blocking_futex_id: RelaxedAtomicUsize::new(0),
             lock <- KMutex::init(),
             dll_node: DoublyLinkedListNode::new(),
         })
@@ -209,13 +255,11 @@ impl ThreadDispatcherState {
 #[pinned_drop]
 impl PinnedDrop for ThreadDispatcherState {
     fn drop(self: core::pin::Pin<&mut Self>) {
-        // `self` only grants provenance over `ThreadDispatcherState`; recover provenance over the
-        // enclosing C++ `ThreadDispatcher` allocation exposed in `rust_dispatcher_init`.
-        let disp_ptr = core::ptr::with_exposed_provenance::<ThreadDispatcher>(
-            core::ptr::from_ref(self.as_ref().get_ref())
-                .addr()
-                .wrapping_sub(object_constants::kThreadDispatcherStateOffset),
-        );
+        // Recover the enclosing `ThreadDispatcher` address for trace/debug logging.
+        let disp_addr = core::ptr::from_ref(self.as_ref().get_ref())
+            .addr()
+            .wrapping_sub(core::mem::offset_of!(ThreadDispatcher, state));
+        let disp_ptr = core::ptr::with_exposed_provenance::<ThreadDispatcher>(disp_addr);
         ltracef!("entry obj {:p}\n", disp_ptr);
         let this = self.project();
         DISPATCHER_THREAD_DESTROY_COUNT.add(1);
@@ -242,12 +286,10 @@ impl PinnedDrop for ThreadDispatcherState {
 
         // If make_runnable hasn't been called, then our core_thread has never run and we need to
         // be the ones to remove it.
-        // SAFETY: `disp_ptr` points to the enclosing `ThreadDispatcher` with provenance recovered
-        // over the full C++ allocation exposed in `rust_dispatcher_init`, and destruction has
-        // exclusive access because the last reference is gone.
+        // SAFETY: Destruction has exclusive access (`ref_count == 0`), and a non-null
+        // `core_thread` points to the live kernel `Thread` created in `ThreadDispatcher::create`.
         if !has_started
-            && let Some(core_thread) =
-                unsafe { ThreadPtr::from_raw(cpp_thread_dispatcher_get_core_thread(disp_ptr)) }
+            && let Some(core_thread) = unsafe { ThreadPtr::from_raw(*this.core_thread.get_mut()) }
         {
             // Since the Thread is in an initialized state we can directly destruct it.
             // SAFETY: `core_thread` was initialized but never started, so forgetting it is safe.
@@ -256,27 +298,15 @@ impl PinnedDrop for ThreadDispatcherState {
     }
 }
 
-impl_dispatcher_facade_with_state!(
+define_dispatcher!(
     pub struct ThreadDispatcher,
     ThreadDispatcherState,
-    ZX_OBJ_TYPE_THREAD,
-    object_constants::kThreadDispatcherStateOffset
+    ZX_OBJ_TYPE_THREAD
 );
 
 impl ThreadDispatcher {
     pub(crate) const IS_WAITABLE: bool =
         (zx_types::ZX_DEFAULT_THREAD_RIGHTS & zx_types::ZX_RIGHT_WAIT) != 0;
-
-    /// Returns a raw pointer to the enclosing C++ `ThreadDispatcher` with provenance recovered
-    /// over the full C++ subclass allocation exposed in `rust_dispatcher_init`.
-    ///
-    /// `&self` only grants provenance over the 40-byte `Dispatcher` base subobject (`[0..40)`), so
-    /// FFI calls into `thread_dispatcher_ffi.cc` that access C++ subclass fields past offset 40
-    /// must pass `self.as_cpp_ptr()` instead of deriving a raw pointer directly from `&self`.
-    #[inline]
-    pub(super) fn as_cpp_ptr(&self) -> *mut Self {
-        core::ptr::with_exposed_provenance_mut(core::ptr::from_ref(self).addr())
-    }
 }
 
 impl crate::object::DispatcherImpl for ThreadDispatcher {
@@ -471,10 +501,8 @@ impl ThreadDispatcher {
         name: &[u8],
     ) -> Result<(KernelHandle<Self>, zx_rights_t), Status> {
         // Create the user-mode thread and attach it to the process and lower level thread.
-        let process_raw = RefPtr::into_raw(process).cast_mut();
-        // SAFETY: `process_raw` is a valid pointer carrying an acquired refcount.
-        let handle =
-            unsafe { KernelHandle::create(|out| cpp_thread_dispatcher_alloc(process_raw, out)) }?;
+        let disp = Self::alloc_with_state(0, |this, _| ThreadDispatcherState::init(this, process))?;
+        let handle = KernelHandle::new(disp);
 
         let user_thread = RefPtr::as_ptr(handle.dispatcher()).cast_mut();
 
@@ -500,9 +528,10 @@ impl ThreadDispatcher {
         // We haven't yet completed initialization of `user_thread`, and references to it
         // haven't possibly escaped this thread. We can safely set `core_thread` outside the
         // lock.
-        // SAFETY: `user_thread` and `core_thread` are valid pointers.
+        // SAFETY: `handle` is uniquely owned and has not escaped this function yet, so no
+        // concurrent reader or writer of `core_thread` exists.
         unsafe {
-            cpp_thread_dispatcher_set_core_thread(user_thread, core_thread.as_raw());
+            *handle.dispatcher().state().core_thread.get() = core_thread.as_raw();
         }
 
         // The syscall layer will call initialize().
@@ -639,10 +668,11 @@ impl ThreadDispatcher {
     }
 
     /// Returns the lower level kernel thread backing this dispatcher, or `None` if
-    /// `core_thread_` has been cleared.
+    /// [`ThreadDispatcherState::core_thread`] has been cleared.
     ///
-    /// `core_thread_` is still a C++ field, guarded by this object's state lock, so `_token`
-    /// stands in for the `TA_GUARDED(get_lock())` on the C++ side.
+    /// `ThreadDispatcherState::core_thread` is synchronized by `self.state().lock` (for reads)
+    /// and both `self.state().lock` and `self.state().core_thread_lock` (for clearing), so
+    /// `_token` proves the caller holds `self.state().lock`.
     ///
     /// Callers have already asserted the canary before taking the state lock.
     ///
@@ -654,20 +684,93 @@ impl ThreadDispatcher {
         &self,
         _token: &ksync::LockToken<'_, ThreadDispatcherStateLockClass>,
     ) -> Option<ThreadPtr> {
-        // SAFETY: `self.as_cpp_ptr()` recovers provenance over the full C++ `ThreadDispatcher`
-        // allocation exposed in `rust_dispatcher_init`, and the caller guarantees `_token` was
-        // obtained by locking `self.state().lock`, which guards `core_thread_`.
-        let core_thread = unsafe { cpp_thread_dispatcher_get_core_thread(self.as_cpp_ptr()) };
-        // SAFETY: A non-null `core_thread_` names the live kernel thread created for this
+        // SAFETY: Caller guarantees `_token` was obtained by locking `self.state().lock`, and
+        // `core_thread` is only cleared while holding both `lock` and `core_thread_lock`.
+        let core_thread = unsafe { *self.state().core_thread.get() };
+        // SAFETY: A non-null `core_thread` names the live kernel thread created for this
         // dispatcher, which outlives it.
         unsafe { ThreadPtr::from_raw(core_thread) }
     }
 
-    /// Stands in for `TA_GUARDED(get_lock())` on the C++ side.
+    /// Clears `core_thread` to null under `core_thread_lock`.
+    ///
+    /// # Safety
+    ///
+    /// `_token` must have been obtained from locking **this particular instance's** state lock
+    /// (`self.state().lock`), and `core_thread` must currently be non-null.
+    unsafe fn reset_core_thread_locked(
+        &self,
+        _token: &ksync::LockToken<'_, ThreadDispatcherStateLockClass>,
+    ) {
+        ksync::lock!(let _core_guard = self.state().lock_core_thread_lock());
+        // SAFETY: Both `self.state().lock` (per `_token`) and `self.state().core_thread_lock`
+        // (`_core_guard`) are held, granting exclusive access to `core_thread`.
+        unsafe {
+            debug_assert!(!(*self.state().core_thread.get()).is_null());
+            *self.state().core_thread.get() = core::ptr::null_mut();
+        }
+    }
+
+    /// Returns the raw `core_thread` pointer while `self.state().lock` is held (for
+    /// [`CoreThreadObservation`]).
+    ///
+    /// # Safety
+    ///
+    /// `_token` must have been obtained from locking **this particular instance's** state lock
+    /// (`self.state().lock`).
+    #[inline]
+    unsafe fn core_thread_raw_locked(
+        &self,
+        _token: &ksync::LockToken<'_, ThreadDispatcherStateLockClass>,
+    ) -> *mut Thread {
+        // SAFETY: Caller guarantees `_token` holds `self.state().lock`, which prevents any
+        // concurrent write to `core_thread`.
+        unsafe { *self.state().core_thread.get() }
+    }
+
+    /// Acquires `core_thread_lock` and returns a [`CoreThreadObservation`] of `core_thread`.
+    ///
+    /// `core_thread_lock` is a lower level lock which is needed to satisfy some odd
+    /// synchronization requirements when blocking a thread in a futex and declaring a new owner
+    /// in the process. It is held until the returned observation is released or dropped.
+    ///
+    /// Requires the caller to hold this thread's dispatcher lock, as proven by `token`.
+    ///
+    /// # Safety
+    ///
+    /// - `token` must have been obtained from a guard on **this particular instance's**
+    ///   dispatcher lock (e.g. [`NullableThreadDispatcherGuard::token`] for a guard over `self`).
+    ///   A [`ksync::LockToken`] only identifies a lock class, not a lock instance, so the type
+    ///   system cannot enforce this.
+    /// - Interrupts must be disabled on the calling CPU and must remain disabled on the calling
+    ///   CPU until the returned [`CoreThreadObservation`] is released or dropped, and `self` must
+    ///   outlive the returned [`CoreThreadObservation`].
+    /// - Holding the lock is necessary but not sufficient: the caller must also be following
+    ///   `FutexContext`'s synchronization protocol (holding the owning futex context's state lock
+    ///   and pending-operation references for the threads involved, and obeying its lock
+    ///   ordering for `core_thread_lock` relative to chain locks).
+    #[inline]
+    pub(super) unsafe fn observe_core_thread_locked(
+        &self,
+        token: &ksync::LockToken<'_, ThreadDispatcherStateLockClass>,
+    ) -> CoreThreadObservation {
+        // SAFETY: Caller guarantees `token` holds `self.state().lock`, interrupts are disabled on
+        // the calling CPU and remain disabled until the returned observation is released or
+        // dropped, `self` outlives the returned observation, and `self.state().core_thread_lock`
+        // is not already held on this CPU.
+        unsafe {
+            let core_thread = self.core_thread_raw_locked(token);
+            let lock = core::ptr::from_ref(&**self.state().core_thread_lock.raw_mutex());
+            CoreThreadObservation::acquire(core_thread, lock)
+        }
+    }
+
+    /// Returns the lower level kernel thread backing this dispatcher from
+    /// [`ThreadDispatcherState::core_thread`] while `self.state().lock` is held.
     ///
     /// # Panics
     ///
-    /// Panics if the core thread has already been cleared.
+    /// Panics if `ThreadDispatcherState::core_thread` has already been cleared.
     ///
     /// # Safety
     ///
@@ -755,14 +858,13 @@ impl ThreadDispatcher {
         }
 
         // save the user space entry state and whether this is the initial thread in its process
-        // SAFETY: `self.as_cpp_ptr()` recovers provenance over the full C++ `ThreadDispatcher`
-        // allocation exposed in `rust_dispatcher_init`, `self` is in `Lifecycle::Initialized`
-        // (so its kernel thread has not started yet), `guard` holds `self`'s state lock, and
-        // `entry` is a live local.
+        // SAFETY: `self` is in `Lifecycle::Initialized` (so its kernel thread has not started
+        // yet), and `guard` holds `self`'s state lock, so we have exclusive access to `user_entry`
+        // and `is_initial_thread`.
         unsafe {
-            cpp_thread_dispatcher_set_user_entry(self.as_cpp_ptr(), &entry);
-            cpp_thread_dispatcher_set_is_initial_thread(self.as_cpp_ptr(), is_initial_thread);
-        };
+            *self.state().user_entry.get() = entry;
+            *self.state().is_initial_thread.get() = is_initial_thread;
+        }
 
         // update our suspend count to account for our parent state
         if suspended {
@@ -1534,7 +1636,8 @@ impl ThreadDispatcher {
 
         // If this thread was interrupted during `zx_channel_call` and is exiting before calling
         // `zx_channel_call_finish`, cancel its pending channel wait now while still on the exiting
-        // user thread so that `channel_waiter.channel` is `None` before `~ThreadDispatcher()`.
+        // user thread so that `channel_waiter.channel` is `None` before `ThreadDispatcher` is
+        // dropped.
         // SAFETY: Per the caller, `self` is the currently exiting user thread (which owns
         // `channel_waiter`), which will never reenter userspace or issue another syscall, and
         // holds no spinlocks or chain locks and is in a valid state to block.
@@ -1586,12 +1689,11 @@ impl ThreadDispatcher {
             ksync::lock!(let mut guard = self.state().lock_lock());
             // put ourselves into the dead state
             // Then obtain the core thread lock and reset our core thread pointer.
-            // SAFETY: `self.as_cpp_ptr()` recovers provenance over the full C++ `ThreadDispatcher`
-            // allocation exposed in `rust_dispatcher_init`, and `guard` holds `self`'s state
-            // lock.
+            // SAFETY: `guard` holds `self`'s state lock, and `core_thread` is still non-null
+            // because this thread is exiting for the first time.
             unsafe {
                 self.set_state_locked(guard.as_mut().token_mut(), Lifecycle::Dead);
-                cpp_thread_dispatcher_reset_core_thread(self.as_cpp_ptr());
+                self.reset_core_thread_locked(guard.token());
             }
         }
 
@@ -1841,7 +1943,7 @@ impl ThreadDispatcher {
     /// * Interrupts must be enabled and blocking permitted (`!blocking_disallowed()`), no lock
     ///   conflicting with queued deferred object destructors may be held, and no Rust reference
     ///   (`&` or `&mut`) may alias any active `DeferredDeleteScope` on the calling thread.
-    pub unsafe fn handle_single_shot_exception(
+    pub(super) unsafe fn handle_single_shot_exception(
         &self,
         exceptionate: &Exceptionate,
         exception_type: zx_excp_type_t,
@@ -1993,14 +2095,13 @@ impl ThreadDispatcher {
     }
 }
 
-/// Lock class tag for a [`ThreadDispatcher`]'s dispatcher lock (C++
-/// `ThreadDispatcher::get_lock()`), which is the `lock` field of [`ThreadDispatcherState`].
+/// Lock class tag for a [`ThreadDispatcher`]'s state lock (`ThreadDispatcherState::lock`).
 ///
-/// A [`LockToken`] of this class is the Rust analogue of C++'s `TA_REQ(get_lock())`: it proves
-/// that *some* `ThreadDispatcher`'s dispatcher lock is held by the current thread. Because a
-/// `LockToken` is per lock class rather than per lock instance, it does not prove *which*
-/// `ThreadDispatcher`'s lock is held; methods taking such a token remain `unsafe` and require the
-/// caller to guarantee that the token came from the lock of the instance being operated on.
+/// A [`LockToken`] of this class proves that *some* `ThreadDispatcher`'s state lock is held by
+/// the current thread. Because a `LockToken` is per lock class rather than per lock instance, it
+/// does not prove *which* `ThreadDispatcher`'s lock is held; methods taking such a token remain
+/// `unsafe` and require the caller to guarantee that the token came from the lock of the instance
+/// being operated on.
 pub type ThreadDispatcherLockClass = ThreadDispatcherStateLockClass;
 
 /// Optional RAII guard for a [`ThreadDispatcher`]'s critical mutex, mirroring C++
@@ -2008,20 +2109,36 @@ pub type ThreadDispatcherLockClass = ThreadDispatcherStateLockClass;
 pub struct NullableThreadDispatcherGuard<'a> {
     thread: Option<&'a ThreadDispatcher>,
     should_clear: bool,
+    /// Prevents sending or sharing this guard across threads: `CriticalMutexPolicy::release`
+    /// must run on the acquiring thread.
+    _not_send_sync: core::marker::PhantomData<*mut ()>,
 }
 
 impl<'a> NullableThreadDispatcherGuard<'a> {
     /// Acquires `thread`'s dispatcher lock if `thread` is `Some`.
+    ///
+    /// # Safety
+    ///
+    /// If `thread` is `Some`, the calling thread must not already hold `thread`'s dispatcher
+    /// lock (`ThreadDispatcherState::lock`) and must be in a thread context where blocking on
+    /// a kernel critical mutex is permitted.
     #[inline]
-    pub fn new(thread: Option<&'a ThreadDispatcher>) -> Self {
-        let should_clear = if let Some(t) = thread {
-            // SAFETY: `t.as_cpp_ptr()` recovers provenance over the full C++ `ThreadDispatcher`
-            // allocation exposed in `rust_dispatcher_init`.
-            unsafe { cpp_thread_dispatcher_lock_acquire(t.as_cpp_ptr()) }
-        } else {
-            false
-        };
-        Self { thread, should_clear }
+    pub(super) unsafe fn new(thread: Option<&'a ThreadDispatcher>) -> Self {
+        let mut should_clear = false;
+        if let Some(t) = thread {
+            // SAFETY: `t.state().lock` is an initialized `TrackedCriticalMutex`, and the caller
+            // guarantees the calling thread does not already hold it and is in a blockable thread
+            // context. `NullableThreadDispatcherGuard` is `!Send + !Sync` and releases the lock
+            // on this thread in `release()` / `Drop`.
+            unsafe {
+                <CriticalMutexPolicy as LockPolicy<Mutex>>::acquire(
+                    t.state().lock.raw_mutex(),
+                    &mut should_clear,
+                    (),
+                );
+            }
+        }
+        Self { thread, should_clear, _not_send_sync: core::marker::PhantomData }
     }
 
     /// Returns a [`LockToken`] proving that the guarded thread's dispatcher lock is held, or
@@ -2044,11 +2161,13 @@ impl<'a> NullableThreadDispatcherGuard<'a> {
     #[inline]
     pub fn release(&mut self) {
         if let Some(t) = self.thread.take() {
-            // SAFETY: `t.as_cpp_ptr()` recovers provenance over the full C++ `ThreadDispatcher`
-            // allocation exposed in `rust_dispatcher_init`, and `t`'s lock was acquired by
-            // `Self::new` and has not yet been released.
+            // SAFETY: `t.state().lock` was acquired by `Self::new` on this thread (this guard is
+            // `!Send + !Sync`) with `self.should_clear` and has not yet been released.
             unsafe {
-                cpp_thread_dispatcher_lock_release(t.as_cpp_ptr(), self.should_clear);
+                <CriticalMutexPolicy as LockPolicy<Mutex>>::release(
+                    t.state().lock.raw_mutex(),
+                    &mut self.should_clear,
+                );
             }
         }
     }
@@ -2061,30 +2180,45 @@ impl Drop for NullableThreadDispatcherGuard<'_> {
     }
 }
 
-/// RAII observation of a [`ThreadDispatcher`]'s `core_thread_` under
-/// [`ThreadDispatcherState::core_thread_lock`], mirroring C++
-/// `ThreadDispatcher::CoreThreadObservation`.
-#[repr(C)]
+/// RAII observation of a [`ThreadDispatcher`]'s `core_thread` under
+/// [`ThreadDispatcherState::core_thread_lock`].
 pub struct CoreThreadObservation {
     core_thread: *mut Thread,
-    lock: *mut c_void,
+    lock: *const SpinLock,
 }
 
 impl Default for CoreThreadObservation {
     #[inline]
     fn default() -> Self {
-        Self { core_thread: core::ptr::null_mut(), lock: core::ptr::null_mut() }
+        Self { core_thread: core::ptr::null_mut(), lock: core::ptr::null() }
     }
 }
 
-zr::static_assert!(
-    core::mem::size_of::<CoreThreadObservation>() == 2 * core::mem::size_of::<usize>()
-);
-zr::static_assert!(
-    core::mem::align_of::<CoreThreadObservation>() == core::mem::align_of::<usize>()
-);
-
 impl CoreThreadObservation {
+    /// Acquires `lock` and records `core_thread` if `core_thread` is non-null.
+    ///
+    /// # Safety
+    ///
+    /// - Interrupts must already be disabled on the calling CPU, must remain disabled on the
+    ///   calling CPU until this `CoreThreadObservation` is released or dropped, and the calling
+    ///   CPU must not already hold `*lock`.
+    /// - `*lock` must remain alive and pinned until this `CoreThreadObservation` is released or
+    ///   dropped.
+    /// - If `core_thread` is non-null, it must point to the valid kernel `Thread` protected by
+    ///   `*lock`.
+    #[inline]
+    unsafe fn acquire(core_thread: *mut Thread, lock: *const SpinLock) -> Self {
+        if core_thread.is_null() {
+            return Self::default();
+        }
+        debug_assert!(!lock.is_null());
+        // SAFETY: Caller guarantees interrupts are disabled on this CPU (and remain disabled
+        // until release/drop), `*lock` is valid and unheld on this CPU, and `*lock` outlives
+        // this observation until `release()` / `Drop`.
+        unsafe { (*lock).acquire() };
+        Self { core_thread, lock }
+    }
+
     /// Returns the observed [`ThreadPtr`], if any.
     #[inline]
     pub fn core_thread(&self) -> Option<ThreadPtr> {
@@ -2096,10 +2230,20 @@ impl CoreThreadObservation {
     /// Releases `core_thread_lock` if an observation is active.
     #[inline]
     pub fn release(&mut self) {
-        // SAFETY: `self` is a valid `CoreThreadObservation` initialized by `Default` or
-        // `cpp_thread_dispatcher_observe_core_thread`.
-        unsafe {
-            cpp_thread_dispatcher_release_core_thread_observation(core::ptr::from_mut(self));
+        if !self.core_thread.is_null() {
+            debug_assert!(!self.lock.is_null());
+            // SAFETY: `self.lock` was acquired in `Self::acquire` on this CPU, has not been
+            // released yet, and remains valid while interrupts remain disabled on the calling CPU
+            // per `Self::acquire`'s `# Safety` contract.
+            unsafe {
+                let lock = &*self.lock;
+                lock.assert_held();
+                lock.release();
+            }
+            self.core_thread = core::ptr::null_mut();
+            self.lock = core::ptr::null();
+        } else {
+            debug_assert!(self.lock.is_null());
         }
     }
 }
@@ -2166,14 +2310,94 @@ impl Drop for AutoBlocked {
 zr::static_assert!(core::mem::size_of::<Blocked>() == 4);
 zr::static_assert!(core::mem::align_of::<Blocked>() == 4);
 
-/// Trampoline entry routine called by `Thread::Create`.
-///
-/// The body stays in C++ because it builds the architecture-specific iframe and performs the
-/// `arch_enter_uspace()` transition.
+/// Low-level LK entry point for a userspace thread.
 extern "C" fn thread_start_routine(arg: *mut c_void) -> i32 {
+    ltrace_entry!();
+
     // SAFETY: `arg` is the `ThreadDispatcher` pointer handed to `create_with_profile`, and the
-    // core thread cannot run before that dispatcher exists.
-    unsafe { cpp_thread_start_routine_entry(arg) }
+    // core thread retains a `RefPtr<ThreadDispatcher>` via `set_usermode_thread` for its lifetime.
+    let t = unsafe { &*arg.cast::<ThreadDispatcher>() };
+
+    // SAFETY: `user_entry` and `is_initial_thread` were written in `make_runnable` before
+    // `core_thread.resume()` started this thread and are never mutated again.
+    let (user_entry, is_initial_thread) =
+        unsafe { (&*t.state().user_entry.get(), *t.state().is_initial_thread.get()) };
+
+    // IWBN to dump the values just before calling `arch_enter_uspace()` but at that point they're
+    // in `iframe` and may have been modified by the debugger user, and fetching them out of the
+    // iframe will require architecture-specific code. Instead just print them here. This is just
+    // for tracing which is generally off, and the only time the values will have changed is if a
+    // debugger user changes them. KISS.
+    ltracef!(
+        "arch_enter_uspace SP: {:#x} PC: {:#x}, ARG1: {:#x}, ARG2: {:#x}\n",
+        user_entry.sp,
+        user_entry.pc,
+        user_entry.arg1,
+        user_entry.arg2
+    );
+
+    // Initialize an iframe for entry into userspace.
+    // We need all registers accessible from the ZX_EXCP_THREAD_STARTING exception handler (the
+    // debugger wants the thread to look as if the thread is at the first instruction). For
+    // architectural exceptions the general regs are left in the iframe for speed and simplicity.
+    // To keep things simple we use the same scheme.
+    let mut iframe = MaybeUninit::<Iframe>::uninit();
+    // SAFETY: `user_entry` was validated in `make_runnable` and `iframe` points to valid stack
+    // storage for `Iframe`.
+    unsafe { arch_prepare_uspace(user_entry, iframe.as_mut_ptr()) };
+
+    let context = ArchExceptionContext {
+        frame: iframe.as_mut_ptr().cast(),
+        ..ArchExceptionContext::default()
+    };
+
+    {
+        // This function enters userspace without unwinding, so bound the scope with a block:
+        // objects dropped while notifying debuggers are destroyed, and the scope is detached, at
+        // the closing brace while interrupts are still enabled.
+        let mut delete_scope = MaybeUninit::<DeferredDeleteScope>::uninit();
+        // SAFETY: `delete_scope` is a fresh stack slot not active on any thread, this thread is
+        // an initialized running user thread with interrupts enabled, blocking permitted, and no
+        // locks held, and `_delete_guard` is dropped at the end of this block before
+        // `delete_scope` goes out of scope and before `disable_ints()`.
+        let _delete_guard = unsafe { DeferredDeleteGuard::enter(&mut delete_scope) };
+
+        let process = t.process();
+
+        // Notify job debugger if attached.
+        if is_initial_thread {
+            // SAFETY: `t` belongs to `process`, is the current user thread, interrupts are
+            // enabled, blocking is permitted, no locks are held, `context.frame` points to our
+            // live initialized `iframe`, and no Rust reference aliases `delete_scope`.
+            unsafe {
+                process.on_process_start_for_job_debugger(t, &context);
+            }
+        }
+
+        // Notify debugger if attached.
+        // SAFETY: Same as above.
+        unsafe {
+            t.handle_single_shot_exception(
+                process.debug_exceptionate(),
+                ZX_EXCP_THREAD_STARTING,
+                &context,
+            );
+        }
+    }
+
+    disable_ints();
+    // SAFETY: `t` is the running current user thread, interrupts are disabled, `iframe` is a
+    // live, initialized, writable `Iframe` on this thread's kernel stack with no conflicting Rust
+    // references, blocking is permitted, no locks or `ChainLockTransaction` are held, and
+    // `_delete_guard` detached the `DeferredDeleteScope` above.
+    unsafe {
+        process_pending_signals(GeneralRegsSource::Iframe, iframe.as_mut_ptr().cast());
+    }
+
+    // Switch to user mode and start the process.
+    // SAFETY: Interrupts are disabled, `iframe` was initialized by `arch_prepare_uspace` and
+    // updated by any debugger/signal handlers, and no locks are held.
+    unsafe { arch_enter_uspace(iframe.as_ptr()) }
 }
 
 /// In-tree kernel unit tests for `ThreadDispatcher`.
@@ -2190,7 +2414,7 @@ mod tests {
     use super::super::signal_observer::CallbackSignalObserver;
     use super::super::singleton::get_root_job_dispatcher;
     use super::super::wait_signal_observer::WaitSignalObserver;
-    use super::{Blocked, Lifecycle, ThreadDispatcher, cpp_thread_dispatcher_reset_core_thread};
+    use super::{Blocked, Lifecycle, ThreadDispatcher};
     use crate::arch_rs::{ArchExceptionContext, InterruptDisableGuard, UserEntryState};
     use crate::kernel::event::Event;
     use crate::kernel::scheduler_state::{DEFAULT_PRIORITY, SchedulerStateBaseProfile};
@@ -2702,11 +2926,9 @@ mod tests {
             }
             // SAFETY: `guard` holds `thread`'s state lock.
             if let Some(core_thread) = unsafe { thread.try_core_thread_locked(guard.token()) } {
-                let thread_ptr = RefPtr::as_ptr(thread).cast_mut();
-                // SAFETY: `thread_ptr` points to the live `ThreadDispatcher` and `guard` holds the
-                // state lock.
+                // SAFETY: `guard` holds `thread`'s state lock and `core_thread` is non-null.
                 unsafe {
-                    cpp_thread_dispatcher_reset_core_thread(thread_ptr);
+                    thread.reset_core_thread_locked(guard.token());
                 }
                 // SAFETY: `core_thread` was initialized but never started, so forgetting it cleans
                 // up.
@@ -2945,9 +3167,9 @@ mod tests {
             ksync::lock!(let guard = thread.state().lock_lock());
             // SAFETY: `guard` holds `thread`'s state lock.
             if let Some(core_thread) = unsafe { thread.try_core_thread_locked(guard.token()) } {
-                // SAFETY: `thread` is valid and `guard` holds the state lock.
+                // SAFETY: `guard` holds `thread`'s state lock and `core_thread` is non-null.
                 unsafe {
-                    cpp_thread_dispatcher_reset_core_thread(RefPtr::as_ptr(thread).cast_mut());
+                    thread.reset_core_thread_locked(guard.token());
                 }
                 // SAFETY: `core_thread` was initialized but never started, so forgetting it is
                 // safe.
@@ -2976,7 +3198,9 @@ mod tests {
 
             {
                 let _irqd = InterruptDisableGuard::new();
-                // SAFETY: `token` is from `thread`'s state lock and interrupts are disabled.
+                // SAFETY: `token` was obtained from locking `thread`'s own state lock, `_irqd`
+                // keeps interrupts disabled on this CPU until after `obs` drops at block exit,
+                // `thread` outlives `obs`, and no chain locks or `core_thread_lock` are held.
                 let obs = unsafe { thread.observe_core_thread_locked(token) };
                 expect_true!(obs.core_thread().is_some());
             }
@@ -2984,9 +3208,9 @@ mod tests {
             // Reset the core thread under the state lock. A CoreThreadObservation is only valid
             // while the thread still has a core thread, so the reset is verified through the plain
             // accessor rather than by observing again.
-            // SAFETY: `thread` is valid and `guard` holds the state lock.
+            // SAFETY: `token` holds `thread`'s state lock and `core_thread` is non-null.
             unsafe {
-                cpp_thread_dispatcher_reset_core_thread(RefPtr::as_ptr(thread).cast_mut());
+                thread.reset_core_thread_locked(token);
             }
             // SAFETY: `token` was obtained by locking `thread`'s state lock.
             expect_true!(unsafe { thread.try_core_thread_locked(token) }.is_none());
@@ -3165,9 +3389,9 @@ mod tests {
             // SAFETY: `guard` holds `disp`'s state lock.
             let core_thread = unsafe { disp.try_core_thread_locked(guard.token()) };
             expect_true!(core_thread.is_some());
-            // SAFETY: `disp` is valid and `guard` holds the state lock.
+            // SAFETY: `guard` holds `disp`'s state lock and `core_thread` is non-null.
             unsafe {
-                cpp_thread_dispatcher_reset_core_thread(RefPtr::as_ptr(disp).cast_mut());
+                disp.reset_core_thread_locked(guard.token());
             }
             if let Some(core_thread) = core_thread {
                 // SAFETY: `core_thread` was initialized but never started, so forgetting it
@@ -3269,9 +3493,9 @@ mod tests {
             ksync::lock!(let guard = disp.state().lock_lock());
             // SAFETY: `guard` holds `disp`'s state lock.
             if let Some(core_thread) = unsafe { disp.try_core_thread_locked(guard.token()) } {
-                // SAFETY: `disp` is valid and `guard` holds the state lock.
+                // SAFETY: `guard` holds `disp`'s state lock and `core_thread` is non-null.
                 unsafe {
-                    cpp_thread_dispatcher_reset_core_thread(RefPtr::as_ptr(disp).cast_mut());
+                    disp.reset_core_thread_locked(guard.token());
                 }
                 // SAFETY: `core_thread` was initialized but never started, so forgetting it is
                 // safe.
@@ -3438,7 +3662,7 @@ mod tests {
     /// Tests that a killed thread's exception channel is destroyed outside `Exceptionate::lock`.
     #[test]
     fn test_kill_thread_defers_exceptionate_channel_teardown() {
-        // Exercises `StartRoutine` debugger delivery followed by `THREAD_SIGNAL_KILL` in
+        // Exercises `thread_start_routine` debugger delivery followed by `THREAD_SIGNAL_KILL` in
         // `process_pending_signals_slow` -> `current_exit` when `thread.exceptionate()` holds the
         // sole endpoint of a channel whose queued message carries the only handle to an unstarted
         // `ProcessDispatcher`. Destroying that endpoint closes the queued handle, which runs
@@ -3490,7 +3714,7 @@ mod tests {
         drop(thr_exc_ch1);
         expect_eq!(unstarted.current_handle_count(), 1);
 
-        // Bind a process debug exception channel so `StartRoutine` blocks in
+        // Bind a process debug exception channel so `thread_start_routine` blocks in
         // `ZX_EXCP_THREAD_STARTING` before `arch_enter_uspace`.
         let (dbg_ch0, dbg_ch1, _dbg_rights) = unwrap_ok!(ChannelDispatcher::create());
         assert_ok!(process.debug_exceptionate().set_channel(dbg_ch0, 0, 0));
@@ -3527,9 +3751,9 @@ mod tests {
             unwrap_ok!(unsafe { unstarted_probe.begin(zx_types::ZX_TASK_TERMINATED) });
 
         {
-            // `StartRoutine` writes the `ZX_EXCP_THREAD_STARTING` exception to `dbg_ch0`, which
-            // asserts `ZX_CHANNEL_READABLE` on its peer `dbg_ch1`. This block ends the probe's
-            // borrow of `dbg_ch1` before `dbg_ch1` is closed below.
+            // `thread_start_routine` writes the `ZX_EXCP_THREAD_STARTING` exception to `dbg_ch0`,
+            // which asserts `ZX_CHANNEL_READABLE` on its peer `dbg_ch1`. This block ends the
+            // probe's borrow of `dbg_ch1` before `dbg_ch1` is closed below.
             pin_init::stack_pin_init!(let dbg_readable = Event::init_unsignaled());
             let dbg_readable = dbg_readable.into_ref();
             let dbg_probe = core::pin::pin!(HandleCountProbe::new(
@@ -3548,14 +3772,14 @@ mod tests {
             let entry = UserEntryState { pc: 0, sp: 0, arg1: 0, arg2: 0, tp: 0, abi_reg: 0 };
             assert_ok!(thread.start(entry, true), "thread start");
 
-            // Wait until `StartRoutine` has sent `ZX_EXCP_THREAD_STARTING`.
+            // Wait until `thread_start_routine` has sent `ZX_EXCP_THREAD_STARTING`.
             assert_ok!(
                 dbg_readable.wait_deadline(current_mono_time() + TIMEOUT, Interruptible::No)
             );
         }
 
-        // Kill `thread` and close the debugger's end of the channel so `StartRoutine` returns
-        // from the exception into `arch_iframe_process_pending_signals` with `THREAD_SIGNAL_KILL`
+        // Kill `thread` and close the debugger's end of the channel so `thread_start_routine`
+        // returns from the exception into `process_pending_signals` with `THREAD_SIGNAL_KILL`
         // asserted. No `DeferredDeleteScope` is active on the test thread, so closing `dbg_ch1`
         // closes its peer and destroys the queued exception before `drop` returns.
         thread.kill();

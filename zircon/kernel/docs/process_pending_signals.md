@@ -103,8 +103,8 @@ user mode:
 
 * Return from a syscall.
 * Return from an exception or interrupt that was taken in user mode.
-* The first entry into user mode, in `ThreadDispatcher::StartRoutine()` in
-  [`thread_dispatcher.cc`][thread-dispatcher-cc]. This call is what stops a
+* The first entry into user mode, in `thread_start_routine()` in
+  [`thread_dispatcher.rs`][thread-dispatcher-rs]. This call is what stops a
   thread that starts suspended before it runs any user code.
 
 Each architecture has a function named `iframe_process_pending_signals()` that
@@ -992,7 +992,7 @@ small.
 [thread-locked-rs]: /zircon/kernel/kernel/thread/locked.rs
 [thread-h]: /zircon/kernel/include/kernel/thread.h
 [thread-ffi-cc]: /zircon/kernel/kernel/thread_ffi.cc
-[thread-dispatcher-cc]: /zircon/kernel/object/thread_dispatcher.cc
+[thread-dispatcher-rs]: /zircon/kernel/object/thread_dispatcher.rs
 [exception-dispatcher-rs]: /zircon/kernel/object/exception_dispatcher.rs
 [syscalls-rs]: /zircon/kernel/lib/syscalls/syscalls.rs
 [restricted-rs]: /zircon/kernel/kernel/restricted.rs

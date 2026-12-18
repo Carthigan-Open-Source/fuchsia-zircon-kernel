@@ -4,15 +4,10 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-use super::futex_context_ffi::{
-    cpp_thread_dispatcher_blocking_futex_id, cpp_thread_dispatcher_observe_core_thread,
-    cpp_thread_dispatcher_set_blocking_futex_id,
-};
 use super::handle::HandleValue;
 use super::process_dispatcher::ProcessDispatcher;
 use super::thread_dispatcher::{
     AutoBlocked, Blocked, CoreThreadObservation, NullableThreadDispatcherGuard, ThreadDispatcher,
-    ThreadDispatcherLockClass,
 };
 use crate::arch_rs::{CopyContext, InterruptDisableGuard, arch_copy_from_user_capture_faults};
 use crate::kconcurrent::{
@@ -30,7 +25,7 @@ use crate::kernel::wait_queue::{ForceInheritance, Interruptible, ResourceOwnersh
 use crate::ksync_kernel::{NoIrqSavePolicy, TrackedSpinlock};
 use crate::ktrace::{ArgValue, begin_scope_cond};
 use crate::user_copy::{UserInPtr, UserOutPtr};
-use core::mem::{MaybeUninit, size_of};
+use core::mem::size_of;
 use core::pin::Pin;
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
@@ -158,8 +153,8 @@ fn validate_futex_pointer(value_ptr: UserInPtr<zx_futex_t>) -> Result<(), Status
     Ok(())
 }
 
-// These mirror C++ `ThreadDispatcher` members accessed via `friend class FutexContext`, and live
-// here as private methods so that only `FutexContext` can call them.
+// Futex-specific `ThreadDispatcher` helpers that live here as private methods so that only
+// `FutexContext` can call them.
 impl ThreadDispatcher {
     /// Returns the [`ThreadDispatcher`] associated with `thread` (`thread->user_thread()`), or
     /// `None` if `thread` is a kernel-only thread.
@@ -175,80 +170,40 @@ impl ThreadDispatcher {
         unsafe { thread.user_thread_raw().as_ref() }
     }
 
-    /// Returns the ID of the futex this thread is currently waiting on (`blocking_futex_id_`), or
-    /// 0 if it is not waiting on any futex at the moment.
+    /// Returns the ID of the futex this thread is currently waiting on
+    /// (`ThreadDispatcherState::blocking_futex_id`), or 0 if it is not waiting on any futex at
+    /// the moment.
     ///
     /// There is no good (cost free) way to statically express that this thread belongs to a
     /// specific process/futex-context, and therefore that the thread's futex-context lock can be
     /// used to guard this futex ID, so no [`LockToken`] is required here. The underlying field
     /// uses relaxed atomics so concurrent reads under another futex's state lock or alongside a
-    /// timeout/kill/suspend clear are not C++ data races.
+    /// timeout/kill/suspend clear are not Rust data races.
     ///
     /// # Safety
     ///
     /// The caller must follow `FutexContext`'s synchronization protocol for
-    /// `blocking_futex_id_`: depending on context, it must hold the owning `FutexContext`'s state
-    /// lock (with a pending-operation reference keeping the thread's futex state alive), or the
-    /// thread's chain lock during wake/requeue, or be the thread itself after it has been removed
-    /// from all futex wait queues. Merely holding one of these locks outside of that protocol is
-    /// insufficient.
+    /// `ThreadDispatcherState::blocking_futex_id`: depending on context, it must hold the owning
+    /// `FutexContext`'s state lock (with a pending-operation reference keeping the thread's futex
+    /// state alive), or the thread's chain lock during wake/requeue, or be the thread itself after
+    /// it has been removed from all futex wait queues. Merely holding one of these locks outside
+    /// of that protocol is insufficient.
     #[inline]
     unsafe fn blocking_futex_id(&self) -> usize {
-        // SAFETY: `self.as_cpp_ptr()` recovers provenance over the full C++ `ThreadDispatcher`
-        // allocation exposed in `rust_dispatcher_init`, and access to `blocking_futex_id_` is
-        // synchronized per the caller contract.
-        unsafe { cpp_thread_dispatcher_blocking_futex_id(self.as_cpp_ptr()) }
+        self.state().blocking_futex_id.load()
     }
 
-    /// Sets the ID of the futex this thread is currently waiting on (`blocking_futex_id_`), or 0
+    /// Sets the ID of the futex this thread is currently waiting on (`blocking_futex_id`), or 0
     /// if it is not waiting on any futex.
     ///
     /// # Safety
     ///
     /// Same as [`Self::blocking_futex_id`]: the caller must follow `FutexContext`'s
-    /// synchronization protocol for `blocking_futex_id_`. Merely holding one of the locks listed
+    /// synchronization protocol for `blocking_futex_id`. Merely holding one of the locks listed
     /// there outside of that protocol is insufficient.
     #[inline]
     unsafe fn set_blocking_futex_id(&self, id: usize) {
-        // SAFETY: `self.as_cpp_ptr()` recovers provenance over the full C++ `ThreadDispatcher`
-        // allocation exposed in `rust_dispatcher_init`, and access to `blocking_futex_id_` is
-        // synchronized per the caller contract.
-        unsafe { cpp_thread_dispatcher_set_blocking_futex_id(self.as_cpp_ptr(), id) }
-    }
-
-    /// Acquires `core_thread_lock_` and returns a [`CoreThreadObservation`] of `core_thread_`,
-    /// mirroring C++ `ThreadDispatcher::ObserveCoreThread()`.
-    ///
-    /// `core_thread_lock_` is a lower level lock which is needed to satisfy some odd
-    /// synchronization requirements when blocking a thread in a futex and declaring a new owner
-    /// in the process. It is held until the returned observation is released or dropped.
-    ///
-    /// Requires the caller to hold this thread's dispatcher lock, as proven by `_token`.
-    ///
-    /// # Safety
-    ///
-    /// - `_token` must have been obtained from a guard on **this particular instance's**
-    ///   dispatcher lock (e.g. [`NullableThreadDispatcherGuard::token`] for a guard over `self`).
-    ///   A [`LockToken`] only identifies a lock class, not a lock instance, so the type system
-    ///   cannot enforce this.
-    /// - Holding the lock is necessary but not sufficient: the caller must also be following
-    ///   `FutexContext`'s synchronization protocol (holding the owning futex context's state lock
-    ///   and pending-operation references for the threads involved, and obeying its lock
-    ///   ordering for `core_thread_lock_` relative to chain locks).
-    #[inline]
-    pub(crate) unsafe fn observe_core_thread_locked(
-        &self,
-        _token: &LockToken<'_, ThreadDispatcherLockClass>,
-    ) -> CoreThreadObservation {
-        let mut obs = MaybeUninit::<CoreThreadObservation>::uninit();
-        // SAFETY: `self.as_cpp_ptr()` recovers provenance over the full C++ `ThreadDispatcher`
-        // allocation exposed in `rust_dispatcher_init`, `self`'s dispatcher lock is held per
-        // the caller contract, and `obs` points to valid uninitialized memory that
-        // `cpp_thread_dispatcher_observe_core_thread` initializes.
-        unsafe {
-            cpp_thread_dispatcher_observe_core_thread(self.as_cpp_ptr(), &raw mut obs);
-            obs.assume_init()
-        }
+        self.state().blocking_futex_id.store(id);
     }
 }
 
@@ -274,7 +229,7 @@ impl IWakeRequeueHook for WakeHook {
         // holding thread's lock exclusively (as we are doing here).  In order for
         // the thread to run again after this, it must obtain its own lock as it
         // becomes rescheduled, meaning that any mutations we perform to the
-        // blocking_futex_id must be visible to it.
+        // `ThreadDispatcherState::blocking_futex_id` field must be visible to it.
         //
         // TODO(johngro): Consider simply moving the blocking futex ID down to
         // the kernel thread level of things in order to simplify all of this
@@ -282,7 +237,8 @@ impl IWakeRequeueHook for WakeHook {
         // lock.
         // SAFETY: `t` is a valid `ThreadPtr` whose ChainLock is held by the caller.
         if let Some(user_thread) = unsafe { ThreadDispatcher::from_core_thread(t) } {
-            // SAFETY: `t`'s ChainLock is held during the wake operation.
+            // SAFETY: Follows `FutexContext`'s synchronization protocol: `t` was dequeued from the
+            // wait queue during a wake operation and `t`'s ChainLock is held exclusively.
             unsafe { user_thread.set_blocking_futex_id(FutexId::null().get()) };
             // SAFETY: `t` is a valid `ThreadPtr` whose ChainLock is held.
             lock_trace_flow_end!("contend_futex", unsafe { t.lock_flow_id() });
@@ -302,7 +258,8 @@ impl IWakeRequeueHook for RequeueHook<'_, '_> {
         let t = ThreadPtr::from(t.owner());
         // SAFETY: `t` is a valid `ThreadPtr` whose ChainLock is held by the caller.
         if let Some(user_thread) = unsafe { ThreadDispatcher::from_core_thread(t) } {
-            // SAFETY: `t`'s ChainLock is held during the requeue operation.
+            // SAFETY: Follows `FutexContext`'s synchronization protocol: `t` was dequeued from the
+            // wait queue during a requeue operation and `t`'s ChainLock is held exclusively.
             unsafe { user_thread.set_blocking_futex_id(self.new_id.get()) };
         }
 
@@ -950,7 +907,12 @@ impl FutexContext {
                 //    assign our (optional) new owner.
                 // 6. Once we have these locks, we can drop the FutexState lock and proceed with
                 //    the block operation.
-                let mut futex_owner_guard = NullableThreadDispatcherGuard::new(futex_owner_thread);
+                // SAFETY: `futex_wait` runs in blockable user thread context without holding any
+                // `ThreadDispatcher` lock on entry (and releases `futex_owner_guard` before
+                // retrying after a soft fault), so the calling thread does not already hold
+                // `futex_owner_thread`'s dispatcher lock.
+                let mut futex_owner_guard =
+                    unsafe { NullableThreadDispatcherGuard::new(futex_owner_thread) };
                 let irqd = InterruptDisableGuard::new();
                 ksync::lock!(
                     let mut futex_state_guard =
@@ -959,7 +921,9 @@ impl FutexContext {
 
                 // Sanity check, bookkeeping should not indicate that we are blocked on
                 // a futex at this point in time.
-                // SAFETY: `current_thread` is the running thread and cannot be blocked on a futex.
+                // SAFETY: Upholds [`ThreadDispatcher::blocking_futex_id`] under `FutexContext`'s
+                // synchronization protocol: `current_thread` is the running thread (not in any
+                // futex wait queue) and we hold `futex_state_guard` with pending-op `futex_ref`.
                 debug_assert_eq!(
                     unsafe { current_thread.blocking_futex_id() },
                     FutexId::null().get()
@@ -1034,7 +998,11 @@ impl FutexContext {
 
                     // If we have a valid new owner, then verify that this thread is not already
                     // waiting on the target futex.
-                    // SAFETY: `futex_state_guard` and `futex_owner_guard` are held.
+                    // SAFETY: Upholds [`ThreadDispatcher::blocking_futex_id`] under
+                    // `FutexContext`'s synchronization protocol: we hold `futex_state_guard`
+                    // (with pending-op `futex_ref` keeping the target `FutexState` alive) and
+                    // `futex_owner_guard` while checking whether `owner_thread` is waiting on
+                    // `futex_id`.
                     if unsafe { owner_thread.blocking_futex_id() } == futex_id.get() {
                         return Err(Status::INVALID_ARGS);
                     }
@@ -1050,8 +1018,13 @@ impl FutexContext {
                     // same thread's dispatcher lock. We also hold the futex state lock and
                     // are following the `FutexContext` protocol.
                     if !unsafe { owner_thread.is_dying_or_dead_locked(&owner_token) } {
-                        // SAFETY: As above, `owner_token` holds `owner_thread`'s own dispatcher
-                        // lock.
+                        // SAFETY: `owner_token` was obtained from `futex_owner_guard` over
+                        // `owner_thread`, `irqd` (declared before `new_owner_observation`) keeps
+                        // interrupts disabled on the calling CPU until after
+                        // `new_owner_observation` is released or dropped, `owner_thread`
+                        // (`futex_owner_thread`) outlives `new_owner_observation`, and this
+                        // follows `FutexContext`'s protocol (holding `futex_state_guard` and
+                        // pending-op refs, acquiring `core_thread_lock` before chain locks).
                         new_owner_observation =
                             unsafe { owner_thread.observe_core_thread_locked(&owner_token) };
                     }
@@ -1148,8 +1121,9 @@ impl FutexContext {
                 // Record the futex ID of the thread we are about to block on before dropping
                 // `futex_state_guard`, so concurrent `futex_wait` and `futex_requeue` owner checks
                 // that acquire this futex's state lock are guaranteed to observe it.
-                // SAFETY: `current_thread` is the running thread, and its ChainLock, the wait
-                // queue's ChainLock, and `futex_state_guard` are held.
+                // SAFETY: Follows `FutexContext`'s synchronization protocol: `current_thread` is
+                // the running thread about to block, and its ChainLock, the wait queue's
+                // ChainLock, and `futex_state_guard` are all held.
                 unsafe { current_thread.set_blocking_futex_id(futex_id.get()) };
 
                 futex_state_guard.as_mut().release();
@@ -1231,8 +1205,10 @@ impl FutexContext {
         if result.is_ok() {
             // The FutexWake operation should have already cleared our blocking
             // futex ID.
-            // SAFETY: `current_thread` was woken via `FutexWake` which cleared `blocking_futex_id`
-            // under its ChainLock.
+            // SAFETY: Upholds [`ThreadDispatcher::blocking_futex_id`] under `FutexContext`'s
+            // synchronization protocol: `current_thread` is the running thread after being removed
+            // from all futex wait queues (`FutexWake` cleared `blocking_futex_id` under its
+            // ChainLock before waking us).
             debug_assert_eq!(unsafe { current_thread.blocking_futex_id() }, FutexId::null().get());
             return Ok(());
         }
@@ -1251,13 +1227,16 @@ impl FutexContext {
         // we just woke up from.  We need to find the futex we were blocked by, and
         // release our pending op reference to it (potentially returning the
         // FutexState to the free pool in the process).
-        // SAFETY: `current_thread` is the running thread and has already unblocked from the wait
-        // queue, so no Wake/Requeue hook can race on `blocking_futex_id`.
+        // SAFETY: Upholds [`ThreadDispatcher::blocking_futex_id`] under `FutexContext`'s
+        // synchronization protocol: `current_thread` is the running thread after being removed
+        // from all futex wait queues, so no Wake/Requeue hook can race on `blocking_futex_id`.
         let blocking_id = FutexId::from_raw(unsafe { current_thread.blocking_futex_id() });
         debug_assert_ne!(blocking_id, FutexId::null());
 
         let mut futex_ref = self.find_active_futex(blocking_id);
-        // SAFETY: `current_thread` is the running thread and is not in any wait queue.
+        // SAFETY: Follows `FutexContext`'s synchronization protocol: `current_thread` is running
+        // and has already unblocked from the wait queue, so no Wake/Requeue hook can race on
+        // `blocking_futex_id`.
         unsafe { current_thread.set_blocking_futex_id(FutexId::null().get()) };
         // SAFETY: `current_core_thread` is the current thread.
         lock_trace_flow_end!("contend_futex", unsafe { current_core_thread.lock_flow_id() });
@@ -1430,7 +1409,12 @@ impl FutexContext {
 
         loop {
             // See the comment in FutexWait about the structure of lock ordering in this method.
-            let mut requeue_owner_guard = NullableThreadDispatcherGuard::new(requeue_owner_thread);
+            // SAFETY: `futex_requeue` runs in blockable user thread context without holding any
+            // `ThreadDispatcher` lock on entry (and releases `requeue_owner_guard` before retrying
+            // after a soft fault), so the calling thread does not already hold
+            // `requeue_owner_thread`'s dispatcher lock.
+            let mut requeue_owner_guard =
+                unsafe { NullableThreadDispatcherGuard::new(requeue_owner_thread) };
             let mut eager_resched_disabler = AnnotatedAutoEagerReschedDisabler::new();
 
             ksync::lock!(
@@ -1489,8 +1473,10 @@ impl FutexContext {
                 // Verify that the thread we are attempting to make the requeue target's
                 // owner (if any) is not waiting on either the wake futex or the requeue
                 // futex.
-                // SAFETY: Both wake and requeue `FutexState` locks and `requeue_owner_guard` are
-                // held.
+                // SAFETY: Upholds [`ThreadDispatcher::blocking_futex_id`] under `FutexContext`'s
+                // synchronization protocol: we hold both wake and requeue `FutexState` locks (with
+                // pending-op `wake_futex_ref` and `requeue_futex_ref` keeping both states alive)
+                // and `requeue_owner_guard` while checking `owner_thread` against both futex IDs.
                 let owner_blocking_id =
                     FutexId::from_raw(unsafe { owner_thread.blocking_futex_id() });
                 if owner_blocking_id == wake_id || owner_blocking_id == requeue_id {
@@ -1507,8 +1493,8 @@ impl FutexContext {
                     .token()
                     .expect("requeue_owner_guard must hold the requeue owner's dispatcher lock");
                 // `requeue_owner_guard` holds `owner_thread`'s own dispatcher lock, so
-                // `owner_token` proves the lock the lifecycle and `core_thread_` are guarded by.
-                // Checking the lifecycle first also guarantees `core_thread_` is still set: it is
+                // `owner_token` proves the lock the lifecycle and `core_thread` are guarded by.
+                // Checking the lifecycle first also guarantees `core_thread` is still set: it is
                 // only cleared in the same critical section that moves the thread to
                 // `Lifecycle::Dead`.
                 //

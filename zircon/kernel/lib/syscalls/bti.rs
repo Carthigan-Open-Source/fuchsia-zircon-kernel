@@ -338,7 +338,7 @@ pub fn sys_bti_pin(
     //    across `HandleOwner::make` (which moves the `RefPtr` out of
     //    `new_pmt_handle` with no extra atomic reference count updates).
     let Some(handle_owner) = HandleOwner::make(new_pmt_handle, new_pmt_rights) else {
-        // See comment in `ProcessDispatcher::MakeAndAddHandle`.
+        // See comment in `ProcessDispatcher::make_and_add_handle`.
         pmm::node().report_alloc_failure(pmm::AllocFailure {
             r#type: pmm::AllocFailureType::Handle,
             size: 1,

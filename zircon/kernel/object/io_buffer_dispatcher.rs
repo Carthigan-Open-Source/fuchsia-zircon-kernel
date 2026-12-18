@@ -5,13 +5,10 @@
 // https://opensource.org/licenses/MIT
 
 use super::dispatcher::{
-    DispatcherOps, PeerHolder, PeerHolderMuClass, PeeredState,
-    impl_peered_dispatcher_facade_with_state,
+    Dispatcher, DispatcherOps, PeerHolder, PeerHolderMuClass, PeeredState,
+    define_peered_dispatcher, free_exposed,
 };
 use super::handle::{HandleValue, KernelHandle};
-use super::io_buffer_dispatcher_ffi::{
-    cpp_io_buffer_dispatcher_as_child_observer, cpp_io_buffer_dispatcher_create,
-};
 use super::io_buffer_shared_region_dispatcher::IoBufferSharedRegionDispatcher;
 use super::process_dispatcher::ProcessDispatcher;
 use super::vm_object_dispatcher::VmObjectDispatcher;
@@ -30,14 +27,12 @@ use crate::vm::vm_object_paged::VmObjectPaged;
 use core::convert::Infallible;
 use core::mem::MaybeUninit;
 use core::pin::Pin;
+use core::ptr::NonNull;
 use core::{hint, ptr, slice};
 use fbl::{Canary, NameArray, Recyclable, RefPtr, Vector, pin_make_ref_counted, ref_counted};
 use iob::{BlobIdAllocator, Header, ZeroFill};
 use kalloc::{AllocError, Box};
 use ksync::{KMutex, LockToken, PhantomMutex, guarded};
-use object_constants_rs::{
-    kIoBufferDispatcherStateAlign, kIoBufferDispatcherStateOffset, kIoBufferDispatcherStateSize,
-};
 use page;
 use pin_init::{PinInit, pin_data, pin_init, pinned_drop};
 use zx_status::Status;
@@ -50,16 +45,10 @@ use zx_types::{
     ZX_IOB_DISCIPLINE_TYPE_NONE, ZX_IOB_MAX_REGIONS, ZX_IOB_PEER_CLOSED,
     ZX_IOB_REGION_TYPE_PRIVATE, ZX_IOB_REGION_TYPE_SHARED, ZX_MAX_NAME_LEN, ZX_OBJ_TYPE_IOB,
     ZX_RIGHT_MAP, ZX_RIGHT_NONE, ZX_RIGHT_READ, ZX_RIGHT_WRITE, ZX_USER_SIGNAL_ALL, zx_info_iob_t,
-    zx_iob_region_info_t, zx_iob_region_t, zx_iovec_t, zx_koid_t, zx_rights_t, zx_status_t,
+    zx_iob_region_info_t, zx_iob_region_t, zx_iovec_t, zx_koid_t, zx_rights_t,
 };
 
 const ALLOWED_SIGNALS: u32 = ZX_USER_SIGNAL_ALL;
-
-zr::static_assert_size_and_align!(
-    IoBufferDispatcherState,
-    kIoBufferDispatcherStateSize,
-    kIoBufferDispatcherStateAlign,
-);
 
 define_kcounter!(DISPATCHER_IOB_CREATE_COUNT, "dispatcher.iob.create", Sum);
 define_kcounter!(DISPATCHER_IOB_DESTROY_COUNT, "dispatcher.iob.destroy", Sum);
@@ -422,7 +411,6 @@ impl SharedIobState {
 
 #[guarded]
 #[pin_data(PinnedDrop)]
-#[repr(C)]
 pub struct IoBufferDispatcherState {
     canary: Canary<{ fbl::magic(b"IOBD") }>,
 
@@ -452,19 +440,27 @@ pub struct IoBufferDispatcherState {
     // `self.peered.holder.mu` (which is immutable after initialization).
     #[mutex(PeerHolderMuClass<IoBufferDispatcher>)]
     pub mu: KMutex<PhantomMutex>,
+
+    /// Embedded child observer registered with the peer endpoint's region VMOs in `create` and
+    /// cleared in `on_zero_handles_unlocked` and `destroy_deferred`.
+    #[pin]
+    child_observer: VmObjectChildObserver,
 }
 
 impl IoBufferDispatcherState {
     #[inline]
-    pub fn init(
+    fn init(
         holder: RefPtr<PeerHolder<IoBufferDispatcher>>,
-        endpoint_id: usize,
-        shared_state: *mut (),
+        endpoint_id: IobEndpointId,
+        shared_state: RefPtr<SharedIobState>,
     ) -> impl PinInit<Self, Infallible> {
         DISPATCHER_IOB_CREATE_COUNT.add(1);
-        let endpoint_id = if endpoint_id == 0 { IobEndpointId::Ep0 } else { IobEndpointId::Ep1 };
-        // SAFETY: `shared_state` is a valid `SharedIobState` pointer passed via `RefPtr::into_raw`.
-        let shared_state = unsafe { RefPtr::from_raw(shared_state as *mut SharedIobState) };
+        // SAFETY: `child_observer` is embedded inside `IoBufferDispatcherState` inside a pinned
+        // `IoBufferDispatcher` allocated via `allocate_exposed`, and is unregistered in
+        // `IoBufferDispatcher::on_zero_handles_unlocked` and `IoBufferDispatcher::destroy_deferred`
+        // before destruction.
+        let child_observer =
+            unsafe { VmObjectChildObserver::new(IoBufferDispatcher::on_zero_child_observer) };
         pin_init!(Self {
             canary: Canary::new(),
             zero_handles: false.into(),
@@ -475,6 +471,7 @@ impl IoBufferDispatcherState {
             peer_mapped_regions: 0.into(),
             peer_pending_maps: 0.into(),
             mu: KMutex::new(PhantomMutex),
+            child_observer,
         })
     }
 
@@ -505,11 +502,10 @@ impl PinnedDrop for IoBufferDispatcherState {
 //
 // Like channels and sockets, IOBuffers are peered objects; each endpoint represents one side
 // of the memory conversation.
-impl_peered_dispatcher_facade_with_state!(
+define_peered_dispatcher!(
     pub struct IoBufferDispatcher,
     IoBufferDispatcherState,
     ZX_OBJ_TYPE_IOB,
-    kIoBufferDispatcherStateOffset,
     allowed_signals: ALLOWED_SIGNALS,
     on_zero_handles_unlocked: Self::on_zero_handles_unlocked,
     dispatcher_impl: {
@@ -531,12 +527,67 @@ impl IoBufferDispatcher {
         ZX_DEFAULT_IOB_RIGHTS
     }
 
+    /// Destroys and frees an [`IoBufferDispatcher`] from [`Dispatcher::destroy_deferred`].
+    ///
+    /// Clears this endpoint's child observers from all peer region VMOs through a shared `&Self`
+    /// before dropping and freeing storage so concurrent [`VmObject::notify_zero_children`]
+    /// callbacks cannot observe an active `&mut Self` or a freed dispatcher (even if a caller
+    /// bypassed `on_zero_handles` via [`KernelHandle::release`]).
+    ///
+    /// # Safety
+    ///
+    /// - `ptr` must be the offset-0 `Dispatcher` pointer of a uniquely owned (`refcount == 0`),
+    ///   unqueued `IoBufferDispatcher` allocated via `allocate_exposed`, and is consumed by this
+    ///   call.
+    /// - The calling CPU's current `Thread` pointer must be initialized (after
+    ///   `construct_first_thread` / `create_idle_thread`) in blockable thread context
+    ///   (`!blocking_disallowed()`), with interrupts enabled once the scheduler is active on the
+    ///   calling CPU, and holding no spinlocks, `ChainLockTransaction`, or locks conflicting with
+    ///   `IoBufferDispatcher` teardown (including `VmObject::ChildObserverLock`).
+    /// - Any `DeferredDeleteScope` installed on the calling thread must have no aliasing Rust
+    ///   references (`&` or `&mut`), since dropping `IoBufferDispatcherState` may transitively
+    ///   drop deferred-deletion `RefPtr`s (such as the peer `IoBufferDispatcher`, `VmMapping`, or
+    ///   `VmObject`) and enqueue them via [`fbl::Recyclable::recycle`].
+    #[inline(never)]
+    pub(super) unsafe fn destroy_deferred(ptr: NonNull<Dispatcher>) {
+        let raw = NonNull::<Self>::with_exposed_provenance(ptr.addr());
+        {
+            // SAFETY: `raw` is a live, uniquely owned `IoBufferDispatcher` at `ref_count == 0`
+            // whose destruction has not yet formed `&mut Self`.
+            let this = unsafe { raw.as_ref() };
+            this.on_zero_handles_unlocked();
+        }
+        // SAFETY: `on_zero_handles_unlocked()` cleared this endpoint's child observer from every
+        // peer region VMO under `CHILD_OBSERVER_LOCK`, guaranteeing no concurrent
+        // `on_zero_child_observer` callback remains in flight or can start on `raw`; `raw` was
+        // allocated via `allocate_exposed::<Self>()`, and per `# Safety` the caller satisfies the
+        // execution-context, lock, and unaliased-`DeferredDeleteScope` preconditions required by
+        // `free_exposed`.
+        unsafe { free_exposed(raw) };
+    }
+
+    /// Callback invoked by `VmObject::notify_zero_children` via the embedded
+    /// [`VmObjectChildObserver`].
+    ///
+    /// # Safety
+    ///
+    /// `observer` must point to the `child_observer` field of a live [`IoBufferDispatcher`]
+    /// allocated via `allocate_exposed`.
+    unsafe fn on_zero_child_observer(observer: *const VmObjectChildObserver) {
+        let offset = core::mem::offset_of!(Self, state)
+            + core::mem::offset_of!(IoBufferDispatcherState, child_observer);
+        let disp_ptr =
+            core::ptr::with_exposed_provenance::<Self>(observer.addr().wrapping_sub(offset));
+        // SAFETY: Caller guarantees `observer` points to `child_observer` inside a live
+        // `IoBufferDispatcher` allocated via `allocate_exposed`, so `disp_ptr` carries exposed
+        // full-allocation provenance over `Self`.
+        unsafe { (*disp_ptr).on_zero_child() };
+    }
+
     /// Returns the `VmObjectChildObserver` embedded in `this`, which lives as long as the
-    /// dispatcher and whose `OnZeroChild()` calls [`Self::on_zero_child`] on it.
-    fn as_child_observer(this: &RefPtr<Self>) -> *mut VmObjectChildObserver {
-        // SAFETY: `RefPtr::as_ptr(this)` is a non-null pointer to a live `IoBufferDispatcher`
-        // with provenance covering the enclosing C++ allocation.
-        unsafe { cpp_io_buffer_dispatcher_as_child_observer(RefPtr::as_ptr(this).cast_mut()) }
+    /// dispatcher and whose callback calls [`Self::on_zero_child`] on it.
+    fn as_child_observer(this: &RefPtr<Self>) -> *const VmObjectChildObserver {
+        core::ptr::from_ref(&this.state().child_observer)
     }
 
     /// Creates an endpoint pair of `IoBufferDispatcher` objects.
@@ -554,34 +605,24 @@ impl IoBufferDispatcher {
         let regions = Self::create_regions(region_configs)?;
         let shared_state = SharedIobState::create(regions).map_err(|_| Status::NO_MEMORY)?;
 
-        let create_single = |holder: RefPtr<PeerHolder<Self>>,
-                             endpoint_id: IobEndpointId,
-                             shared_state: RefPtr<SharedIobState>|
-         -> Result<KernelHandle<Self>, Status> {
-            // SAFETY: `cpp_io_buffer_dispatcher_create` initializes `out` and adopts `holder` and
-            // `shared_state` when allocating `IoBufferDispatcher` succeeds, and returns
-            // `ZX_ERR_NO_MEMORY` before invoking the constructor (leaving both unadopted) on
-            // failure.
-            unsafe {
-                Self::create_single_with(holder, endpoint_id, shared_state, |h, id, s, out| {
-                    cpp_io_buffer_dispatcher_create(h, id, s, out)
-                })
-            }
-        };
-
-        let handle0 = create_single(holder0, IobEndpointId::Ep0, shared_state.clone())?;
-        let handle1 = create_single(holder1, IobEndpointId::Ep1, shared_state.clone())?;
+        let handle0 = KernelHandle::new(Self::alloc_with_state(0, |_, _| {
+            IoBufferDispatcherState::init(holder0, IobEndpointId::Ep0, shared_state.clone())
+        })?);
+        let handle1 = KernelHandle::new(Self::alloc_with_state(0, |_, _| {
+            IoBufferDispatcherState::init(holder1, IobEndpointId::Ep1, shared_state.clone())
+        })?);
 
         // Now each endpoint can observe the mappings created by the other.
         for region in shared_state.regions.iter() {
-            // SAFETY: `handle0` and `handle1` hold live dispatchers, and `as_child_observer`
-            // returns the `VmObjectChildObserver` embedded in each, which lives as long as its
-            // dispatcher. Its `OnZeroChild()` only calls `on_zero_child`, which may run
-            // concurrently under `ChildObserverLock` on a live dispatcher. Each dispatcher stays
-            // live until its observer is cleared: its `KernelHandle` (and any `HandleOwner` made
-            // from it) keeps it alive until `on_zero_handles` runs `on_zero_handles_unlocked`,
-            // which clears its observer from every peer region VMO before the dispatcher can be
-            // destroyed.
+            // SAFETY: `handle0` and `handle1` hold live dispatchers allocated via
+            // `allocate_exposed`, and `as_child_observer` returns the structurally pinned
+            // `VmObjectChildObserver` embedded in each. Its callback only calls `on_zero_child`,
+            // which may run concurrently under `ChildObserverLock` on a live dispatcher. Each
+            // dispatcher stays live until its observer is cleared: `on_zero_handles` runs
+            // `on_zero_handles_unlocked` when the last handle closes, and `destroy_deferred` also
+            // runs `on_zero_handles_unlocked` through `&Self` before `free_exposed` forms
+            // `&mut Self` (even if `KernelHandle::release` bypassed `on_zero_handles`), clearing
+            // its observer from every peer region VMO before the dispatcher can be destroyed.
             unsafe {
                 region
                     .get_vmo(IobEndpointId::Ep0)
@@ -596,53 +637,6 @@ impl IoBufferDispatcher {
         handle1.dispatcher().init_peer(handle0.dispatcher().clone());
 
         Ok((handle0, handle1, ZX_DEFAULT_IOB_RIGHTS))
-    }
-
-    /// Creates a single endpoint handle using `create_fn`.
-    ///
-    /// # Safety
-    ///
-    /// `create_fn` must either:
-    ///
-    /// - Return `ZX_OK`, initialize `handle_out` with a valid `KernelHandle<Self>`, and take
-    ///   ownership of both the `holder` and `shared_state` raw `RefPtr`s, or
-    /// - Return a non-`ZX_OK` status without adopting `holder` or `shared_state`, leaving both raw
-    ///   `RefPtr`s owned by this call for reclamation.
-    unsafe fn create_single_with(
-        holder: RefPtr<PeerHolder<Self>>,
-        endpoint_id: IobEndpointId,
-        shared_state: RefPtr<SharedIobState>,
-        create_fn: impl FnOnce(
-            *mut (),
-            usize,
-            *mut (),
-            *mut MaybeUninit<KernelHandle<Self>>,
-        ) -> zx_status_t,
-    ) -> Result<KernelHandle<Self>, Status> {
-        let holder_raw = RefPtr::into_raw(holder);
-        let shared_state_raw = RefPtr::into_raw(shared_state);
-        // SAFETY: By this function's safety contract, `create_fn` initializes `out` and adopts
-        // `holder_raw` and `shared_state_raw` on `ZX_OK`, and leaves both unadopted on error.
-        let res = unsafe {
-            KernelHandle::create(|out| {
-                create_fn(
-                    holder_raw.cast_mut().cast(),
-                    endpoint_id as usize,
-                    shared_state_raw.cast_mut().cast(),
-                    out,
-                )
-            })
-        };
-        if res.is_err() {
-            hint::cold_path();
-            // SAFETY: `create_fn` failed without adopting `holder_raw` or `shared_state_raw`, so
-            // both raw pointers still represent the refcounts transferred out above.
-            unsafe {
-                drop(RefPtr::from_raw(holder_raw));
-                drop(RefPtr::from_raw(shared_state_raw));
-            }
-        }
-        res
     }
 
     fn create_regions(
@@ -719,18 +713,19 @@ impl IoBufferDispatcher {
         // A note on resource management:
         //
         // Everything we allocate in this loop ultimately gets owned by the SharedIobState and
-        // will be cleaned up when both PeeredDispatchers are destroyed and drop their reference
+        // will be cleaned up when both peered dispatchers are destroyed and drop their reference
         // to the SharedIobState.
         //
-        // However, there is a complication. The VmoChildObservers have a reference to the
+        // However, there is a complication. The VmObjectChildObservers have a reference to the
         // dispatchers which creates a cycle: IoBufferDispatcher -> SharedIobState -> IobRegion
-        // -> VmObject -> VmoChildObserver -> IoBufferDispatcher.
+        // -> VmObject -> VmObjectChildObserver -> IoBufferDispatcher.
         //
-        // Since the VmoChildObservers keep raw pointers to the dispatchers, we need to be sure
+        // Since the VmObjectChildObservers keep raw pointers to the dispatchers, we need to be sure
         // to reset the corresponding pointers before destroying an IoBufferDispatcher. Otherwise
         // when an IoBufferDispatcher maps a region, it could try to update a destroyed peer.
         //
-        // See: IoBufferDispatcher::on_zero_handles_unlocked.
+        // See: IoBufferDispatcher::on_zero_handles_unlocked and
+        // IoBufferDispatcher::destroy_deferred.
 
         // We effectively duplicate the logic from sys_vmo_create here, but instead of creating
         // a kernel handle and dispatcher, we keep ownership of it and assign it to a region.
@@ -1028,7 +1023,7 @@ impl IoBufferDispatcher {
             return;
         }
         let peer_mapped_regions = guard.as_mut().peer_mapped_regions_mut();
-        // OnZeroChildren gets called every time the number of children is equal to zero. Due to
+        // `on_zero_child` gets called every time the number of children is equal to zero. Due to
         // races, by the time this method is called we could already have children again. This is
         // fine, since all we need to do is ensure that every increment of `peer_mapped_regions` is
         // paired with a decrement.
@@ -1054,7 +1049,7 @@ impl IoBufferDispatcher {
     ) {
         self.state().canary.assert();
         let peer_closed = {
-            // SAFETY: Private hook invoked only from `impl_peered_dispatcher_facade_with_state!`
+            // SAFETY: Private hook invoked only from `define_peered_dispatcher!`
             // `on_zero_handles()` while holding the shared `PeerHolder` mutex synchronizing
             // `self.state().mu` (per its safety invariant), with no overlapping borrows of
             // `self.state()`'s guarded fields.
@@ -1079,10 +1074,9 @@ impl IoBufferDispatcher {
         token: &mut LockToken<'_, PeerHolderMuClass<IoBufferDispatcher>>,
     ) {
         self.state().canary.assert();
-        // SAFETY: Private hook invoked only from `impl_peered_dispatcher_facade_with_state!`
-        // `on_zero_handles()` while holding `self.state().peered.holder.mu` (which synchronizes
-        // `self.state().mu` per its safety invariant), with no overlapping borrows of
-        // `self.state()`'s guarded fields.
+        // SAFETY: Private hook invoked only from `define_peered_dispatcher!` `on_zero_handles()`
+        // while holding `self.state().peered.holder.mu` (which synchronizes `self.state().mu` per
+        // its safety invariant), with no overlapping borrows of `self.state()`'s guarded fields.
         let mut state = unsafe { self.state().guard_mu_mut(token) };
         *state.zero_handles_mut() = true;
     }
@@ -1091,18 +1085,17 @@ impl IoBufferDispatcher {
     /// mutex has been released.
     ///
     /// Clearing observers here (rather than in `on_zero_handles_locked`) avoids inverting the
-    /// `child_observer_lock -> dispatcher.lock` ordering used by `on_zero_child`, and clearing
-    /// them before destruction ensures no concurrent `OnZeroChild()` callback can access `self`
-    /// once destruction begins.
+    /// `ChildObserverLock -> dispatcher.lock` ordering used by `on_zero_child`, and clearing them
+    /// before destruction ensures no concurrent `on_zero_child` callback can access `self` once
+    /// destruction begins.
     fn on_zero_handles_unlocked(&self) {
         let other_id = self.state().endpoint_id.other();
         for region in self.state().shared_state.regions.iter() {
             let vmo = region.get_vmo(other_id);
-            // SAFETY: `vmo` is a valid `RefPtr<VmObject>` owned by `SharedIobState`. Passing
-            // `null_mut()` clears the observer under the VMO's `child_observer_lock`, waiting for
-            // any in-flight `OnZeroChild()` callback to finish before returning.
+            // SAFETY: Passing `ptr::null()` satisfies `VmObject::set_child_observer`'s contract
+            // and synchronizes with any in-flight `on_zero_child` callback before returning.
             unsafe {
-                vmo.set_child_observer(ptr::null_mut());
+                vmo.set_child_observer(ptr::null());
             }
         }
     }
@@ -1172,7 +1165,6 @@ impl IoBufferDispatcher {
 mod tests {
     use super::{
         IoBufferDispatcher, IoBufferSharedRegionDispatcher, IobEndpointId, IobRegionIdAllocator,
-        PeerHolder, SharedIobState, cpp_io_buffer_dispatcher_create,
     };
     use crate::user_copy::UserInPtr;
     use crate::user_memory::UserMemory;
@@ -1678,7 +1670,7 @@ mod tests {
         // d0's observer on endpoint 1's region VMO before d0 enters destruction.
         drop(h0);
 
-        // Dropping child_vmo now must not invoke d0's OnZeroChild callback.
+        // Dropping child_vmo now must not invoke d0's `on_zero_child` callback.
         drop(child_vmo);
         {
             ksync::lock!(let guard = d0.state().peered.lock());
@@ -1960,98 +1952,6 @@ mod tests {
         );
     }
 
-    /// Verifies endpoint allocation failure reclaims shared state and unmaps regions.
-    #[test]
-    fn test_create_single_error_reclaims_shared_state_and_unmaps() {
-        let page_size = page::SIZE as u64;
-        let vmo0 = VmObjectPaged::into_vm_object(unwrap_ok!(VmObjectPaged::create(
-            ALLOC_FLAG_ANY,
-            0,
-            page_size
-        )));
-        let vmo1 = VmObjectPaged::into_vm_object(unwrap_ok!(VmObjectPaged::create(
-            ALLOC_FLAG_ANY,
-            0,
-            page_size
-        )));
-        let kernel_vmo = VmObjectPaged::into_vm_object(unwrap_ok!(VmObjectPaged::create(
-            ALLOC_FLAG_ANY,
-            0,
-            page_size
-        )));
-        let initial_vmo_refs = kernel_vmo.ref_count().ref_count_debug();
-
-        let mut region = zeroed_iob_region();
-        region.r#type = ZX_IOB_REGION_TYPE_PRIVATE;
-        region.access = ZX_IOB_ACCESS_EP0_CAN_MEDIATED_WRITE | ZX_IOB_ACCESS_EP1_CAN_MAP_READ;
-        region.size = page_size;
-        region.discipline.r#type = ZX_IOB_DISCIPLINE_TYPE_ID_ALLOCATOR;
-
-        let regions = unwrap_ok!(IoBufferDispatcher::create_regions_with(1, |_| {
-            IoBufferDispatcher::create_iob_region_variant(
-                vmo0.clone(),
-                vmo1.clone(),
-                kernel_vmo.clone(),
-                &region,
-                vmo0.user_id(),
-                None,
-            )
-        }));
-        let shared_state =
-            unwrap_ok!(SharedIobState::create(regions).map_err(|_| Status::NO_MEMORY));
-        let holder =
-            unwrap_ok!(PeerHolder::<IoBufferDispatcher>::create().map_err(|_| Status::NO_MEMORY));
-        expect_eq!(unwrap_ok!(count_kernel_mappings_for_vmo(&kernel_vmo)), 1);
-
-        // Failing on the first endpoint reclaims both raw pointers immediately.
-        // SAFETY: Closure returns `ZX_ERR_NO_MEMORY` without adopting either raw pointer.
-        let fail_ep0 = unsafe {
-            IoBufferDispatcher::create_single_with(
-                holder.clone(),
-                IobEndpointId::Ep0,
-                shared_state.clone(),
-                |_, _, _, _| Status::NO_MEMORY.into_raw(),
-            )
-        };
-        expect_err!(fail_ep0, Status::NO_MEMORY);
-        expect_eq!(holder.ref_count().ref_count_debug(), 1);
-        expect_eq!(shared_state.ref_count().ref_count_debug(), 1);
-
-        // Succeeding on ep0 and failing on ep1 reclaims ep1's raw pointers, so dropping `handle0`
-        // and `shared_state` tears down the kernel mapping and unpins the VMO.
-        // SAFETY: `cpp_io_buffer_dispatcher_create` adopts both pointers on `ZX_OK` and neither
-        // on error.
-        let handle0 = unwrap_ok!(unsafe {
-            IoBufferDispatcher::create_single_with(
-                holder.clone(),
-                IobEndpointId::Ep0,
-                shared_state.clone(),
-                |h, id, s, out| cpp_io_buffer_dispatcher_create(h, id, s, out),
-            )
-        });
-        // SAFETY: Closure returns `ZX_ERR_NO_MEMORY` without adopting either raw pointer.
-        let fail_ep1 = unsafe {
-            IoBufferDispatcher::create_single_with(
-                holder.clone(),
-                IobEndpointId::Ep1,
-                shared_state.clone(),
-                |_, _, _, _| Status::NO_MEMORY.into_raw(),
-            )
-        };
-        expect_err!(fail_ep1, Status::NO_MEMORY);
-        expect_eq!(holder.ref_count().ref_count_debug(), 2);
-        expect_eq!(shared_state.ref_count().ref_count_debug(), 2);
-
-        drop(handle0);
-        expect_eq!(holder.ref_count().ref_count_debug(), 1);
-        expect_eq!(shared_state.ref_count().ref_count_debug(), 1);
-        drop(shared_state);
-
-        expect_eq!(unwrap_ok!(count_kernel_mappings_for_vmo(&kernel_vmo)), 0);
-        expect_eq!(kernel_vmo.ref_count().ref_count_debug(), initial_vmo_refs);
-        expect_false!(kernel_vmo.debug_is_range_pinned(0, page_size));
-    }
-
     fn has_peer_closed_signal(disp: &IoBufferDispatcher) -> bool {
         ksync::lock!(let guard = disp.state().peered.lock());
         (disp.signals_state_locked(guard.token()) & ZX_IOB_PEER_CLOSED) != 0
@@ -2240,6 +2140,26 @@ mod tests {
         }));
         expect_true!(has_peer_closed_signal(d0));
         expect_false!(ep0_vmo.is_child_observer_valid());
+        drop(child);
+    }
+
+    /// Verifies releasing an `IoBufferDispatcher` still clears its peer region child observers.
+    #[test]
+    fn test_release_clears_child_observer() {
+        let region = rw_map_region();
+        let (h0, h1, _) = unwrap_ok!(IoBufferDispatcher::create(0, &[region]));
+        let ep0_vmo = unwrap_ok!(h0.dispatcher().get_vmo(0));
+        let child = unwrap_ok!(h0.dispatcher().create_mappable_vmo_for_region(0));
+        expect_true!(ep0_vmo.is_child_observer_valid());
+
+        // Release `h1` without invoking `on_zero_handles`, then drop `h0` so `h0`'s
+        // `on_zero_handles` releases the peer `RefPtr` to `h1` and destroys `h1` via
+        // `destroy_deferred` while `ep0_vmo` and `child` remain alive.
+        drop(h1.release());
+        drop(h0);
+        expect_false!(ep0_vmo.is_child_observer_valid());
+
+        // Dropping the last child triggers `notify_zero_children`; it must not touch freed `h1`.
         drop(child);
     }
 }

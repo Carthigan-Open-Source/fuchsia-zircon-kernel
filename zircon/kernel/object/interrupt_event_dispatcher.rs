@@ -136,17 +136,23 @@ impl InterruptEventDispatcher {
         })
         .ok_or(Status::NO_MEMORY)?;
 
-        if !default_mode {
-            configure_interrupt(vector, tm, pol)?;
+        if !default_mode && let Err(status) = configure_interrupt(vector, tm, pol) {
+            disp.mark_destroyed_unregistered();
+            return Err(status);
         }
 
         // Register the interrupt
         let InterruptKind::Event(ev) = disp.state().kind() else {
             unreachable!();
         };
-        // SAFETY: `disp` remains alive until `on_zero_handles` / `destroy` calls
-        // `unregister_interrupt_handler` (and on error here, no handler was registered).
-        unsafe { ev.register_interrupt_handler(RefPtr::as_ptr(&disp)) }?;
+        // SAFETY: `disp` remains alive until `on_zero_handles`, `destroy`, or `teardown` calls
+        // `unregister_interrupt_handler` (and on error here, no handler was registered and
+        // `mark_destroyed_unregistered` prevents `teardown` from touching an existing handler on
+        // `vector`).
+        if let Err(status) = unsafe { ev.register_interrupt_handler(RefPtr::as_ptr(&disp)) } {
+            disp.mark_destroyed_unregistered();
+            return Err(status);
+        }
 
         // TODO(https://fxbug.dev/348668110): Revisit this logging. Still needed?
         if (options & ZX_INTERRUPT_WAKE_VECTOR) != 0 {

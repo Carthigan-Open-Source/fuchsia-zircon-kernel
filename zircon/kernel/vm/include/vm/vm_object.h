@@ -33,15 +33,7 @@
 
 class VmAspace;
 class VmObject;
-
-class VmObjectChildObserver {
- public:
-  // Called anytime a VMO has zero children. This call is synchronized with
-  // |VmObject::set_child_observer|, but is not otherwise synchronized with other VMO operations
-  // such as creating additional children. As such it is the users responsibility to synchronize
-  // with child creation.
-  virtual void OnZeroChild() = 0;
-};
+class VmObjectChildObserver;
 
 // Typesafe enum for resizability arguments.
 enum class Resizability : uint8_t {
@@ -225,7 +217,7 @@ class VmObject : public fbl::ContainableBaseClasses<
 
   // This member, if not null, is used to signal the user facing Dispatcher. Guarded by the
   // Rust-owned singleton `VmObject::ChildObserverLock`.
-  VmObjectChildObserver* child_observer_ = nullptr;
+  const VmObjectChildObserver* child_observer_ = nullptr;
 
   // Singly-linked node used by unified deferred object destruction.
   DeferredDeleteNode delete_node_;

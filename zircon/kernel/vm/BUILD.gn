@@ -11,10 +11,7 @@ import("//zircon/kernel/kernel_rust_mod.gni")
 source_set("vm") {
   public_deps = [ ":headers" ]
 
-  sources = [
-    "vm_object.cc",
-    "vm_object_ffi.cc",
-  ]
+  sources = [ "vm_object.cc" ]
   deps = [
     "//src/lib/lazy_init",
     "//src/lib/zbitl",
@@ -318,28 +315,23 @@ kernel_bindgen_crate("page-source-bindings") {
 kernel_bindgen_crate("vm-object-bindings") {
   visibility = [ ":*" ]
   headers = [
-    "include/vm/vm_object_ffi.h",
+    "include/vm/vm_object.h",
     "include/vm/vm_object_layout.h",
   ]
   non_rust_deps = [ ":vm" ]
   cpp = true
 
   notice_year = 2026
-  function_allowlist = [ "cpp_vm_object_child_observer_on_zero_child" ]
   type_allowlist = [
     "Resizability",
     "SnapshotType",
     "VmObject",
     "VmObject_ChildType",
     "VmObject_RangeChangeOp",
-    "VmObjectChildObserver",
     "arch_mmu_flags_t",
   ]
   type_blocklist = [ "VmObject_AttributionCounts" ]
-  opaque_types = [
-    "VmObject",
-    "VmObjectChildObserver",
-  ]
+  opaque_types = [ "VmObject" ]
   rustified_enum = [
     "Resizability",
     "SnapshotType",

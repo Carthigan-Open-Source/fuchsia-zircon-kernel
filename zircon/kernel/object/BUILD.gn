@@ -11,58 +11,9 @@ source_set("object") {
   public_deps = [ ":headers" ]
 
   sources = [
-    "bus_transaction_initiator_dispatcher.cc",
-    "bus_transaction_initiator_dispatcher_ffi.cc",
-    "channel_dispatcher.cc",
-    "clock_dispatcher.cc",
-    "clock_dispatcher_ffi.cc",
-    "counter_dispatcher.cc",
-    "counter_dispatcher_ffi.cc",
+    "clock_transformation_layout_check.cc",
     "diagnostics.cc",
-    "event_dispatcher.cc",
-    "event_dispatcher_ffi.cc",
-    "event_pair_dispatcher.cc",
-    "event_pair_dispatcher_ffi.cc",
-    "exception_dispatcher.cc",
-    "fifo_dispatcher.cc",
-    "fifo_dispatcher_ffi.cc",
-    "guest_dispatcher.cc",
-    "guest_dispatcher_ffi.cc",
-    "interrupt_dispatcher_ffi.cc",
-    "io_buffer_dispatcher.cc",
-    "io_buffer_dispatcher_ffi.cc",
-    "io_buffer_shared_region_dispatcher.cc",
-    "iommu_dispatcher.cc",
-    "iommu_dispatcher_ffi.cc",
-    "job_dispatcher.cc",
-    "job_dispatcher_ffi.cc",
-    "log_dispatcher.cc",
-    "log_dispatcher_ffi.cc",
-    "msi_dispatcher_ffi.cc",
-    "pager_dispatcher.cc",
-    "pager_dispatcher_ffi.cc",
-    "pinned_memory_token_dispatcher.cc",
-    "pinned_memory_token_dispatcher_ffi.cc",
-    "port_dispatcher.cc",
-    "process_dispatcher.cc",
     "process_dispatcher_ffi.cc",
-    "profile_dispatcher.cc",
-    "resource_dispatcher.cc",
-    "resource_dispatcher_ffi.cc",
-    "sampler_dispatcher.cc",
-    "sampler_dispatcher_ffi.cc",
-    "socket_dispatcher.cc",
-    "socket_dispatcher_ffi.cc",
-    "stream_dispatcher.cc",
-    "suspend_token_dispatcher.cc",
-    "suspend_token_dispatcher_ffi.cc",
-    "thread_dispatcher.cc",
-    "thread_dispatcher_ffi.cc",
-    "timer_dispatcher.cc",
-    "vcpu_dispatcher.cc",
-    "vcpu_dispatcher_ffi.cc",
-    "vm_address_region_dispatcher.cc",
-    "vm_object_dispatcher.cc",
   ]
   deps = [
     ":object-rs",
@@ -71,7 +22,6 @@ source_set("object") {
     "//zircon/kernel/lib/arch",
     "//zircon/kernel/lib/fasttime:headers",
     "//zircon/kernel/lib/fbl",
-    "//zircon/kernel/lib/kconcurrent",
     "//zircon/kernel/lib/ktl",
     "//zircon/kernel/lib/object-constants",
     "//zircon/kernel/lib/page",
@@ -83,32 +33,18 @@ source_set("object") {
   }
 }
 
-# C++ kernel unit tests for behavior that is implemented on the C++ side of the
-# Dispatcher hierarchy. Reached from //zircon/kernel/tests:kernel-tests.
-source_set("kernel-tests") {
-  testonly = true
-  sources = [ "dispatcher_deferred_delete_tests.cc" ]
-  deps = [
-    ":headers",
-    "//zircon/kernel/lib/fbl",
-    "//zircon/kernel/lib/ktl",
-    "//zircon/kernel/lib/unittest",
-  ]
-}
-
 library_headers("headers") {
   headers = []
   public_deps = [
-    # <object/handle.h> has #include <ktl/utility.h>.
+    # <object/shareable_process_state.h> has #include <ktl/atomic.h>.
     "//zircon/kernel/lib/ktl:headers",
 
-    # <object/log_dispatcher.h> and <object/counter_dispatcher.h> have #include
+    # <object/handle_table.h> and <object/futex_context.h> have #include
     # <lib/object-constants.h>.
     "//zircon/kernel/lib/object-constants:headers",
 
-    # <object/process_dispatcher.h> has #include <vm/vm_aspace.h>.
+    # <object/shareable_process_state.h> has #include <vm/vm_aspace.h>.
     "//zircon/kernel/vm:headers",
-    "//zircon/system/ulib/affine",
   ]
 }
 
@@ -116,93 +52,63 @@ kernel_rust_mod("object-rs") {
   sources = [
     "buffer_chain.rs",
     "bus_transaction_initiator_dispatcher.rs",
-    "bus_transaction_initiator_dispatcher_ffi.rs",
     "channel_dispatcher.rs",
-    "channel_dispatcher_ffi.rs",
     "clock_dispatcher.rs",
-    "clock_dispatcher_ffi.rs",
     "counter_dispatcher.rs",
-    "counter_dispatcher_ffi.rs",
     "diagnostics.rs",
     "diagnostics_ffi.rs",
     "dispatcher.rs",
-    "dispatcher_ffi.rs",
     "event_dispatcher.rs",
-    "event_dispatcher_ffi.rs",
     "event_pair_dispatcher.rs",
-    "event_pair_dispatcher_ffi.rs",
     "exception.rs",
     "exception_dispatcher.rs",
-    "exception_dispatcher_ffi.rs",
     "exceptionate.rs",
     "executor.rs",
     "fifo_dispatcher.rs",
-    "fifo_dispatcher_ffi.rs",
     "futex_context.rs",
     "futex_context_ffi.rs",
     "guest_dispatcher.rs",
-    "guest_dispatcher_ffi.rs",
     "handle.rs",
     "handle_table.rs",
     "interrupt_dispatcher.rs",
-    "interrupt_dispatcher_ffi.rs",
     "interrupt_event_dispatcher.rs",
     "io_buffer_dispatcher.rs",
-    "io_buffer_dispatcher_ffi.rs",
     "io_buffer_shared_region_dispatcher.rs",
     "iommu_dispatcher.rs",
-    "iommu_dispatcher_ffi.rs",
     "job_dispatcher.rs",
-    "job_dispatcher_ffi.rs",
     "job_policy.rs",
     "log_dispatcher.rs",
-    "log_dispatcher_ffi.rs",
     "mbuf.rs",
     "memory_watchdog.rs",
     "message_packet.rs",
     "msi_allocation.rs",
     "msi_dispatcher.rs",
-    "msi_dispatcher_ffi.rs",
     "msi_interrupt_dispatcher.rs",
     "object.rs",
     "pager_dispatcher.rs",
-    "pager_dispatcher_ffi.rs",
     "pager_proxy.rs",
     "pinned_memory_token_dispatcher.rs",
-    "pinned_memory_token_dispatcher_ffi.rs",
     "port_dispatcher.rs",
-    "port_dispatcher_ffi.rs",
     "process_dispatcher.rs",
     "process_dispatcher_ffi.rs",
     "profile_dispatcher.rs",
-    "profile_dispatcher_ffi.rs",
     "resource.rs",
     "resource_dispatcher.rs",
-    "resource_dispatcher_ffi.rs",
     "root_job_observer.rs",
     "sampler_dispatcher.rs",
-    "sampler_dispatcher_ffi.rs",
     "signal_observer.rs",
     "singleton.rs",
     "socket_dispatcher.rs",
-    "socket_dispatcher_ffi.rs",
     "stream_dispatcher.rs",
-    "stream_dispatcher_ffi.rs",
     "suspend_token_dispatcher.rs",
-    "suspend_token_dispatcher_ffi.rs",
     "thread_dispatcher.rs",
-    "thread_dispatcher_ffi.rs",
     "thread_state.rs",
     "timer_dispatcher.rs",
-    "timer_dispatcher_ffi.rs",
     "user_handles.rs",
     "vcpu_dispatcher.rs",
-    "vcpu_dispatcher_ffi.rs",
     "virtual_interrupt_dispatcher.rs",
     "vm_address_region_dispatcher.rs",
-    "vm_address_region_dispatcher_ffi.rs",
     "vm_object_dispatcher.rs",
-    "vm_object_dispatcher_ffi.rs",
     "wait_signal_observer.rs",
   ]
 

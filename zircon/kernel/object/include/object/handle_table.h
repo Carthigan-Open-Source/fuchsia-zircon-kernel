@@ -12,17 +12,11 @@
 #include <zircon/types.h>
 
 #include <kernel/ffi.h>
-#include <object/dispatcher.h>
-#include <object/handle.h>
 
 extern "C" {
 void rust_handle_table_init(void* storage);
 void rust_handle_table_destroy(void* storage);
 zx_status_t rust_handle_table_clean(void* storage);
-using HandleTableForEachCallback = zx_status_t (*)(zx_handle_t handle, zx_rights_t rights,
-                                                   const Dispatcher* disp, void* ctx);
-zx_status_t rust_handle_table_for_each_handle(const void* storage, HandleTableForEachCallback cb,
-                                              void* ctx);
 }
 
 // A HandleTable is the data structure which stores the Handles
@@ -37,20 +31,6 @@ class HandleTable {
 
   HandleTable& operator=(const HandleTable&) = delete;
   HandleTable& operator=(HandleTable&&) = delete;
-
-  // Calls the provided
-  // |zx_status_t func(zx_handle_t, zx_rights_t, const Dispatcher*)|
-  // on every handle owned by the handle table. Stops if |func| returns an error,
-  // returning the error value.
-  template <typename T>
-  zx_status_t ForEachHandle(T func) const {
-    auto cb = [](zx_handle_t handle, zx_rights_t rights, const Dispatcher* disp,
-                 void* ctx) -> zx_status_t {
-      auto& f = *static_cast<T*>(ctx);
-      return f(handle, rights, disp);
-    };
-    return rust_handle_table_for_each_handle(&storage_, cb, &func);
-  }
 
   // Called when all the containing ProcessDispatchers have transitioned to the Dead state.
   void Clean() { rust_handle_table_clean(&storage_); }

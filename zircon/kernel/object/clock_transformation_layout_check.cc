@@ -1,18 +1,13 @@
-// Copyright 2019 The Fuchsia Authors
+// Copyright 2026 The Fuchsia Authors
 //
 // Use of this source code is governed by a MIT-style
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-#include "object/clock_dispatcher.h"
-
 #include <lib/arch/intrin.h>
 #include <lib/fasttime/clock.h>
 #include <lib/page/size.h>
 
-#include <fbl/alloc_checker.h>
-#include <fbl/ref_ptr.h>
-#include <ktl/utility.h>
 #include <platform/timer.h>
 
 #include <ktl/enforce.h>
@@ -63,32 +58,6 @@ struct ClockTransformationLayoutCheck {
   static_assert(offsetof(Params, last_error_bounds_update_ticks) == 48);
   static_assert(offsetof(Params, cur_ppm_adj) == 56);
   static_assert(offsetof(Params, _padding) == 60);
-
-  // The storage the Rust `ClockDispatcherState` reserves for a non-mappable
-  // clock must be able to hold the transformation.
-  static_assert(sizeof(Transformation) <= kClockTransformationStorageSize);
-  static_assert(alignof(Transformation) <= kClockTransformationStorageAlign);
 };
 
 }  // namespace fasttime
-
-zx_status_t ClockDispatcher::Create(uint64_t options, zx_time_t backstop_time, VmObjectPaged* vmo,
-                                    ffi::Uninitialized<KernelHandle<ClockDispatcher>>* handle_out) {
-  fbl::AllocChecker ac;
-  auto disp = fbl::AdoptRef(new (&ac) ClockDispatcher(options, backstop_time, vmo));
-  if (!ac.check()) {
-    return ZX_ERR_NO_MEMORY;
-  }
-  handle_out->Initialize(ktl::move(disp));
-  return ZX_OK;
-}
-
-ClockDispatcher::ClockDispatcher(uint64_t options, zx_time_t backstop_time, VmObjectPaged* vmo)
-    : dispatcher_storage_(DispatcherKind::kClock, 0) {
-  DISPATCHER_VERIFY_OFFSET(ClockDispatcher, kClockDispatcherStateOffset);
-  rust_clock_dispatcher_state_init(&opaque_storage_, *this, options, backstop_time, vmo);
-}
-
-IMPLEMENT_DISPATCHER_RUST_STATE(ClockDispatcher, rust_clock_dispatcher_state_destroy)
-
-IMPLEMENT_DISPATCHER_DELETE(ClockDispatcher, cpp_clock_dispatcher_delete)

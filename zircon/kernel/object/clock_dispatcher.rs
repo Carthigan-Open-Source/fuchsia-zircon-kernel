@@ -33,20 +33,11 @@ use zx_types::{
     ZX_CLOCK_UPDATE_OPTION_SYNTHETIC_VALUE_VALID, ZX_CLOCK_UPDATED, ZX_DEFAULT_CLOCK_RIGHTS,
     ZX_MAX_NAME_LEN, ZX_OBJ_TYPE_CLOCK, ZX_RIGHT_MAP, zx_clock_create_args_v1_t,
     zx_clock_details_v1_t, zx_clock_transformation_t, zx_clock_update_args_v1_t,
-    zx_clock_update_args_v2_t, zx_rights_t, zx_time_t,
+    zx_clock_update_args_v2_t, zx_koid_t, zx_rights_t, zx_time_t,
 };
 
-use super::clock_dispatcher_ffi::cpp_clock_dispatcher_create;
 use super::dispatcher::DispatcherOps;
 use super::{KernelHandle, Name};
-
-use object_constants_rs as object_constants;
-
-zr::static_assert_size_and_align!(
-    ClockDispatcherState,
-    object_constants::kClockDispatcherStateSize,
-    object_constants::kClockDispatcherStateAlign,
-);
 
 define_kcounter!(DISPATCHER_CLOCK_CREATE_COUNT, "dispatcher.clock.create", Sum);
 define_kcounter!(DISPATCHER_CLOCK_DESTROY_COUNT, "dispatcher.clock.destroy", Sum);
@@ -199,7 +190,7 @@ zr::static_assert_size_and_align!(ClockTransformationParams, 64, 8);
 /// `//src/starnix/kernel/vdso/vdso_calculate_utc.cc`.  The layout below is
 /// therefore frozen; the matching C++ side assertions (which pin the C++
 /// structure to these same offsets) live in
-/// `//zircon/kernel/object/clock_dispatcher_ffi.cc`.
+/// `//zircon/kernel/object/clock_transformation_layout_check.cc`.
 ///
 /// Because readers in user mode may observe the payloads while this side is
 /// writing them, all payload accesses go through [`SeqLockPayload`], which
@@ -226,12 +217,6 @@ struct ClockTransformation {
     params: SeqLockPayload<ClockTransformationParams>,
 }
 
-zr::static_assert_size_and_align!(
-    ClockTransformation,
-    object_constants::kClockTransformationStorageSize,
-    object_constants::kClockTransformationStorageAlign,
-);
-
 // The transformation must fit in (and be alignable within) the page we hand to
 // user mode.  Mirrors the static_asserts which used to live on
 // `ClockDispatcher::ClockTransformationType`.
@@ -244,7 +229,7 @@ zr::static_assert!(
 
 // The offsets, sizes and alignments below are shared with user mode; see the
 // comment on `ClockTransformation` above and the matching C++ assertions in
-// //zircon/kernel/object/clock_dispatcher_ffi.cc.
+// //zircon/kernel/object/clock_transformation_layout_check.cc.
 zr::static_assert!(core::mem::offset_of!(ClockTransformation, options) == 0);
 zr::static_assert!(core::mem::offset_of!(ClockTransformation, backstop_time) == 8);
 zr::static_assert!(core::mem::offset_of!(ClockTransformation, seq_lock) == 16);
@@ -637,7 +622,6 @@ impl ClockTransformation {
 /// Internal state storage for `ClockDispatcher`.
 #[guarded]
 #[pin_data(PinnedDrop)]
-#[repr(C)]
 pub struct ClockDispatcherState {
     canary: Canary<{ fbl::magic(b"CLOK") }>,
 
@@ -652,6 +636,22 @@ pub struct ClockDispatcherState {
     name: Name<ZX_MAX_NAME_LEN>,
 }
 
+// SAFETY:
+// - `canary`, `lock` (which guards dispatcher signals and observers), `vmo`, and `name` are all
+//   `Send + Sync`.
+// - `transformation` points either to `self.local_storage` (pinned for the lifetime of
+//   `ClockDispatcherState`) or to the pinned physmap page of `self.vmo` (kept alive by `self.vmo`).
+//   Concurrent reads and writes to `*transformation` synchronize through `ClockTransformation`'s
+//   internal `SeqLock`.
+// - `PinnedDrop::drop` runs only at refcount 0 when no concurrent accesses remain, dropping
+//   `*transformation` in place before `local_storage` or `vmo` is destroyed and updating atomic
+//   kcounters, so dropping `ClockDispatcherState` on any deferred-deletion thread is safe.
+unsafe impl Send for ClockDispatcherState {}
+// SAFETY: See `Send` above; shared accesses to `canary`, `lock`, `vmo`, and `name` are `Sync`, and
+// concurrent reads and writes through `transformation` synchronize via `ClockTransformation`'s
+// `SeqLock`.
+unsafe impl Sync for ClockDispatcherState {}
+
 impl ClockDispatcherState {
     /// Initializes the `ClockDispatcherState`.
     ///
@@ -660,8 +660,8 @@ impl ClockDispatcherState {
     /// The caller must ensure that if `vmo` is `Some`, it is an `ALWAYS_PINNED` VMO of at least
     /// `ClockDispatcher::MAPPED_SIZE` bytes with no conflicting writable mappings.
     #[inline]
-    pub(super) unsafe fn init(
-        dispatcher: &ClockDispatcher,
+    unsafe fn init(
+        koid: zx_koid_t,
         options: u64,
         backstop_time: zx_time_t,
         vmo: Option<RefPtr<VmObjectPaged>>,
@@ -692,7 +692,7 @@ impl ClockDispatcherState {
             // Set the user-id of our VMO to be the same as our KOID.  This way, when a
             // mapped clock is enumerated in a diagnostic info call, the KOID of this
             // clock will be what gets reported in the info record.
-            vmo.vmo().set_user_id(dispatcher.get_koid());
+            vmo.vmo().set_user_id(koid);
 
             // Clocks (as kernel objects) currently don't have names, so we cannot use a
             // similar trick to apply a name to how our mapped clock is reported.  For
@@ -732,11 +732,6 @@ impl ClockDispatcherState {
             },
             name <- Name::init(),
             _: {
-                // If we auto-started our clock, update our state.
-                if (options & ZX_CLOCK_OPT_AUTO_START) != 0 {
-                    dispatcher.update_state(0, ZX_CLOCK_STARTED);
-                }
-
                 DISPATCHER_CLOCK_CREATE_COUNT.add(1);
             },
         })
@@ -757,11 +752,10 @@ impl PinnedDrop for ClockDispatcherState {
     }
 }
 
-crate::object::dispatcher::impl_dispatcher_facade_with_state!(
+crate::object::dispatcher::define_dispatcher!(
     pub struct ClockDispatcher,
     ClockDispatcherState,
-    ZX_OBJ_TYPE_CLOCK,
-    object_constants::kClockDispatcherStateOffset
+    ZX_OBJ_TYPE_CLOCK
 );
 
 impl ClockDispatcher {
@@ -866,30 +860,16 @@ impl ClockDispatcher {
             None
         };
 
-        let raw_vmo = vmo.map(VmObjectPaged::into_raw).unwrap_or(core::ptr::null_mut());
-        // SAFETY: `cpp_clock_dispatcher_create` initializes `*out` whenever it returns `ZX_OK`.
-        // `out` is the writable, uninitialized handle that `KernelHandle::create` passes in.
-        // `raw_vmo` is null or came from `VmObjectPaged::into_raw` above, so it meets
-        // `VmObjectPaged::from_raw`'s contract and transfers one reference count, which the new
-        // dispatcher takes only on `ZX_OK`.
-        let handle = unsafe {
-            KernelHandle::create(|out| {
-                cpp_clock_dispatcher_create(options, create_args.backstop_time, raw_vmo, out)
-            })
-        };
-        let handle = match handle {
-            Ok(handle) => handle,
-            Err(status) => {
-                core::hint::cold_path();
-                // SAFETY: `raw_vmo` is null or came from `VmObjectPaged::into_raw` above, which
-                // meets `from_raw`'s contract. `KernelHandle::create` calls its closure exactly
-                // once and returns `Err` only when the closure does not return `ZX_OK` (see its
-                // `# Safety`), so `cpp_clock_dispatcher_create` did not return `ZX_OK` and did not
-                // take the reference count, which is released here once.
-                drop(unsafe { VmObjectPaged::from_raw(raw_vmo) });
-                return Err(status);
+        let initial_signals =
+            if (options & ZX_CLOCK_OPT_AUTO_START) != 0 { ZX_CLOCK_STARTED } else { 0 };
+        let disp = Self::alloc_with_state(initial_signals, |_, base| {
+            // SAFETY: When `vmo` is `Some`, it was created above with `ALWAYS_PINNED` and
+            // `ClockDispatcher::MAPPED_SIZE` bytes and has not been exposed to any mappings yet.
+            unsafe {
+                ClockDispatcherState::init(base.get_koid(), options, create_args.backstop_time, vmo)
             }
-        };
+        })?;
+        let handle = KernelHandle::new(disp);
 
         // The new clock instance should have the default rights, plus the "map" right
         // if the clock was created as map-able.

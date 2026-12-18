@@ -5,10 +5,8 @@
 // https://opensource.org/licenses/MIT
 
 use super::dispatcher::{
-    DispatcherOps, PeerHolder, PeerHolderMuClass, PeeredState,
-    impl_peered_dispatcher_facade_with_state,
+    DispatcherOps, PeerHolder, PeerHolderMuClass, PeeredState, define_peered_dispatcher,
 };
-use super::fifo_dispatcher_ffi::cpp_fifo_dispatcher_create;
 use super::handle::KernelHandle;
 use crate::arch_rs::{
     CopyContext, UserCopyCaptureFaultsError, arch_copy_from_user_capture_faults,
@@ -22,9 +20,6 @@ use core::pin::Pin;
 use fbl::{Canary, RefPtr};
 use kalloc::Box;
 use ksync::{KMutex, PhantomMutex, guarded};
-use object_constants_rs::{
-    kFifoDispatcherStateAlign, kFifoDispatcherStateOffset, kFifoDispatcherStateSize,
-};
 use pin_init::{PinInit, pin_data, pin_init, pinned_drop};
 use zx_status::Status;
 use zx_types::{
@@ -34,18 +29,11 @@ use zx_types::{
 
 const ALLOWED_SIGNALS: u32 = ZX_USER_SIGNAL_ALL;
 
-zr::static_assert_size_and_align!(
-    FifoDispatcherState,
-    kFifoDispatcherStateSize,
-    kFifoDispatcherStateAlign,
-);
-
 define_kcounter!(DISPATCHER_FIFO_CREATE_COUNT, "dispatcher.fifo.create", Sum);
 define_kcounter!(DISPATCHER_FIFO_DESTROY_COUNT, "dispatcher.fifo.destroy", Sum);
 
 #[guarded]
 #[pin_data(PinnedDrop)]
-#[repr(C)]
 pub struct FifoDispatcherState {
     canary: Canary<{ fbl::magic(b"FIFO") }>,
 
@@ -68,23 +56,13 @@ pub struct FifoDispatcherState {
 
 impl FifoDispatcherState {
     /// Returns an initializer for the state of a new `FifoDispatcher`.
-    ///
-    /// # Safety
-    ///
-    /// `data` must come from `Box::into_raw(boxed).cast::<u8>()` for a `Box<[u8]>` of
-    /// `count * elem_size` bytes, and ownership of it transfers to the returned initializer.
-    pub unsafe fn init(
+    fn init(
         holder: RefPtr<PeerHolder<FifoDispatcher>>,
         count: u32,
         elem_size: u32,
-        data: *mut u8,
+        data: Box<[u8]>,
     ) -> impl PinInit<Self, Infallible> {
         DISPATCHER_FIFO_CREATE_COUNT.add(1);
-        let total_size = (count as usize) * (elem_size as usize);
-        // SAFETY: By this function's contract, `data` is a `Box<[u8]>` of `total_size` bytes
-        // released with `Box::into_raw(boxed).cast::<u8>()`.
-        let data_array =
-            unsafe { Box::from_raw(core::ptr::slice_from_raw_parts_mut(data, total_size)) };
         pin_init!(Self {
             canary: Canary::new(),
             peered <- PeeredState::init(holder),
@@ -92,7 +70,7 @@ impl FifoDispatcherState {
             elem_size,
             head: 0.into(),
             tail: 0.into(),
-            data: data_array.into(),
+            data: data.into(),
             mu: KMutex::new(PhantomMutex),
         })
     }
@@ -105,11 +83,10 @@ impl PinnedDrop for FifoDispatcherState {
     }
 }
 
-impl_peered_dispatcher_facade_with_state!(
+define_peered_dispatcher!(
     pub struct FifoDispatcher,
     FifoDispatcherState,
     ZX_OBJ_TYPE_FIFO,
-    kFifoDispatcherStateOffset,
     allowed_signals: ALLOWED_SIGNALS,
 );
 
@@ -140,34 +117,10 @@ impl FifoDispatcher {
         let create_single = |holder: RefPtr<PeerHolder<Self>>,
                              data: Box<[u8]>|
          -> Result<KernelHandle<Self>, Status> {
-            let holder_ptr = RefPtr::into_raw(holder);
-            let data_ptr = Box::into_raw(data).cast::<u8>();
-            // SAFETY: `holder_ptr` transfers an acquired reference count, `data_ptr` is a valid
-            // buffer from `into_raw`, and `cpp_fifo_dispatcher_create` initializes `handle` on
-            // success.
-            let result = unsafe {
-                KernelHandle::create(|out| {
-                    cpp_fifo_dispatcher_create(
-                        holder_ptr as *mut _,
-                        count as u32,
-                        elem_size as u32,
-                        data_ptr,
-                        out,
-                    )
-                })
-            };
-            // Reclaim and free the raw pointers if creation failed.
-            if result.is_err() {
-                core::hint::cold_path();
-                // SAFETY: `cpp_fifo_dispatcher_create` failed without taking ownership of
-                // `holder_ptr` and `data_ptr`, which came from `RefPtr::into_raw` and
-                // `Box::into_raw` of a `Box<[u8]>` of `total_size` bytes above.
-                unsafe {
-                    drop(RefPtr::from_raw(holder_ptr));
-                    drop(Box::from_raw(core::ptr::slice_from_raw_parts_mut(data_ptr, total_size)));
-                }
-            }
-            result
+            let disp = Self::alloc_with_state(ZX_FIFO_WRITABLE, |_, _| {
+                FifoDispatcherState::init(holder, count as u32, elem_size as u32, data)
+            })?;
+            Ok(KernelHandle::new(disp))
         };
 
         let handle0 = create_single(holder0, data0)?;

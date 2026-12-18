@@ -317,7 +317,7 @@ TEST(PortStressTest, CancelKeyActiveObserverRace) {
 }
 
 // What matters here is not so much the return values, but that the system doesn't
-// crash as a result of the order. Refer to the diagram at the top of port_dispatcher.h.
+// crash as a result of the order. Refer to the diagram at the top of port_dispatcher.rs.
 TEST(PortTest, AsyncWaitCloseOrder) {
   constexpr uint64_t kEventKey = 1122;
 

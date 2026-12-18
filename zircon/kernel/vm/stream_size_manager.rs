@@ -351,6 +351,20 @@ pub struct StreamSizeManager {
     stream_size: AtomicU64,
 }
 
+// SAFETY: `StreamSizeManager`'s intrusive `write_q` and `read_q` lists are guarded by `lock`,
+// its reference count and `stream_size` are atomic, and queued `Operation` pointers are only
+// dereferenced under `lock` and unlinked before destruction.
+unsafe impl Send for StreamSizeManager {}
+// SAFETY: Concurrent access through `&StreamSizeManager` synchronizes `write_q` and `read_q` via
+// `lock`, `stream_size` via `AtomicU64`, and the reference count via `RefCounted`.
+unsafe impl Sync for StreamSizeManager {}
+
+const _: () = {
+    const fn assert_send_sync<T: Send + Sync>() {}
+    let _ = assert_send_sync::<StreamSizeManager>;
+    let _ = assert_send_sync::<RefPtr<StreamSizeManager>>;
+};
+
 impl StreamSizeManager {
     /// Create a `StreamSizeManager` with its initial stream size set to `stream_size`.
     pub fn create(stream_size: u64) -> Result<RefPtr<Self>, Status> {

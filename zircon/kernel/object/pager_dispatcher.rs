@@ -14,7 +14,6 @@ use crate::vm::vm_object_paged::VmObjectPaged;
 use core::pin::Pin;
 use fbl::{Canary, DoublyLinkedList, DoublyLinkedListContainable, NameArray, RefPtr};
 use ksync::{KMutex, guarded, kcell_init};
-use object_constants_rs as object_constants;
 use pin_init::{PinInit, pin_data, pin_init, pinned_drop};
 use zx_status::Status;
 use zx_types::{
@@ -25,7 +24,6 @@ use zx_types::{
     zx_vaddr_t, zx_vmo_dirty_range_t,
 };
 
-use super::pager_dispatcher_ffi::cpp_pager_dispatcher_create;
 use super::pager_proxy::{PagerProxy, PagerProxyMtxTokenGuard};
 use super::port_dispatcher::PortDispatcher;
 use super::{KernelHandle, Name};
@@ -34,19 +32,12 @@ use super::{KernelHandle, Name};
 const DEFAULT_RIGHTS: zx_rights_t =
     ZX_RIGHT_INSPECT | ZX_RIGHT_TRANSFER | ZX_RIGHT_ATTACH_VMO | ZX_RIGHT_MANAGE_VMO;
 
-zr::static_assert_size_and_align!(
-    PagerDispatcherState,
-    object_constants::kPagerDispatcherStateSize,
-    object_constants::kPagerDispatcherStateAlign,
-);
-
 define_kcounter!(DISPATCHER_PAGER_CREATE_COUNT, "dispatcher.pager.create", Sum);
 define_kcounter!(DISPATCHER_PAGER_DESTROY_COUNT, "dispatcher.pager.destroy", Sum);
 
 /// Internal state storage for `PagerDispatcher`.
 #[guarded]
 #[pin_data(PinnedDrop)]
-#[repr(C)]
 pub struct PagerDispatcherState {
     canary: Canary<{ fbl::magic(b"PGRD") }>,
 
@@ -79,9 +70,7 @@ unsafe impl Sync for PagerDispatcherState {}
 
 impl PagerDispatcherState {
     /// Initializes the `PagerDispatcherState`.
-    pub fn init(
-        _dispatcher: *const PagerDispatcher,
-    ) -> impl PinInit<Self, core::convert::Infallible> {
+    fn init() -> impl PinInit<Self, core::convert::Infallible> {
         DISPATCHER_PAGER_CREATE_COUNT.add(1);
         pin_init!(Self {
             canary: Canary::new(),
@@ -105,12 +94,11 @@ impl PinnedDrop for PagerDispatcherState {
     }
 }
 
-crate::object::dispatcher::impl_dispatcher_facade_with_state!(
+crate::object::dispatcher::define_dispatcher!(
     /// Dispatcher for a userspace pager service.
     pub struct PagerDispatcher,
     PagerDispatcherState,
-    ZX_OBJ_TYPE_PAGER,
-    object_constants::kPagerDispatcherStateOffset
+    ZX_OBJ_TYPE_PAGER
 );
 
 impl PagerDispatcher {
@@ -136,18 +124,14 @@ impl crate::object::DispatcherImpl for PagerDispatcher {
 impl PagerDispatcher {
     /// Creates a new `PagerDispatcher` and returns its kernel handle and default rights.
     pub fn create() -> Result<(KernelHandle<Self>, zx_rights_t), Status> {
-        // SAFETY: `cpp_pager_dispatcher_create` initializes `out` on `ZX_OK`.
-        let handle = unsafe { KernelHandle::create(|out| cpp_pager_dispatcher_create(out)) }?;
-        Ok((handle, DEFAULT_RIGHTS))
+        let disp = Self::alloc_with_state(0, |_, _| PagerDispatcherState::init())?;
+        Ok((KernelHandle::new(disp), DEFAULT_RIGHTS))
     }
 
     /// Creates a new `PageSource` linked to this pager dispatcher and `port`.
     ///
-    /// Takes `this` as a `RefPtr` rather than `&self` because the new `PagerProxy` keeps a raw
-    /// pointer to the dispatcher that it may later make a `RefPtr` from. That needs the
-    /// provenance of the whole dispatcher allocation, which `RefPtr::as_ptr` has and a
-    /// `&PagerDispatcher`, a reference covering only the 40-byte `Dispatcher` base subobject,
-    /// does not.
+    /// Takes `this` as a `RefPtr` so the new `PagerProxy` stores a raw pointer derived from
+    /// `RefPtr::as_ptr` with full-allocation provenance.
     pub fn create_source(
         this: &RefPtr<Self>,
         port: RefPtr<PortDispatcher>,

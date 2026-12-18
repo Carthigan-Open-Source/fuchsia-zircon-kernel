@@ -10,14 +10,13 @@ use super::dispatcher::Dispatcher;
 use super::process_dispatcher::ProcessDispatcher;
 use crate::counters::define_kcounter;
 use crate::gparena::GPArena;
-use core::mem::MaybeUninit;
 use core::pin::Pin;
 use core::ptr::NonNull;
 use fbl::{DoublyLinkedListNode, HasRefCount, Recyclable, RefPtr};
 use lazy_init::LazyInit;
 use relaxed_atomic::{RelaxedAtomicU32, RelaxedAtomicU64};
 use zx_status::Status;
-use zx_types::{ZX_KOID_INVALID, zx_handle_t, zx_koid_t, zx_rights_t, zx_status_t};
+use zx_types::{ZX_KOID_INVALID, zx_handle_t, zx_koid_t, zx_rights_t};
 
 /// Number of bits reserved in handle values for userspace/fixed tags.
 pub(crate) const HANDLE_RESERVED_BITS: u32 = 2;
@@ -634,7 +633,8 @@ impl HandleOwner {
     where
         T: HasRefCount + Recyclable + DispatcherOps,
     {
-        // SAFETY: `T` implements `DispatcherOps` and is layout-compatible with `Dispatcher`.
+        // SAFETY: `T` implements `DispatcherOps` (embeds `Dispatcher` at offset 0 and shares the
+        // same `HasRefCount` and `Recyclable` implementation).
         let generic = unsafe { dispatcher.cast::<Dispatcher>() };
         Handle::make(generic, rights)
     }
@@ -686,16 +686,12 @@ unsafe impl Send for HandleOwner {}
 ///
 /// This class is thread-unsafe and must be externally synchronized if used
 /// across multiple threads.
-#[repr(transparent)]
 pub struct KernelHandle<T>
 where
     T: HasRefCount + Recyclable + DispatcherOps,
 {
     dispatcher: Option<RefPtr<T>>,
 }
-
-zr::static_assert!(core::mem::size_of::<KernelHandle<Dispatcher>>() == 8);
-zr::static_assert!(core::mem::align_of::<KernelHandle<Dispatcher>>() == 8);
 
 impl<T> Default for KernelHandle<T>
 where
@@ -719,49 +715,6 @@ impl<T> KernelHandle<T>
 where
     T: HasRefCount + Recyclable + DispatcherOps,
 {
-    /// Creates a `KernelHandle<T>` using an initializer closure (typically an FFI call) that
-    /// writes to an uninitialized handle pointer and returns a `zx_status_t`.
-    ///
-    /// # Safety
-    ///
-    /// The caller must ensure that `init` initializes the memory at `*out` with a valid
-    /// `KernelHandle<T>` whenever it returns `ZX_OK` (0).
-    ///
-    /// `create` calls `init` exactly once and returns `Ok` if and only if `init` returns `ZX_OK`.
-    /// Callers rely on this to release on `Err` what `init` takes only on `ZX_OK`.
-    #[inline]
-    pub unsafe fn create(
-        init: impl FnOnce(&mut MaybeUninit<Self>) -> zx_status_t,
-    ) -> Result<Self, Status> {
-        let mut handle = MaybeUninit::<Self>::uninit();
-        let status = init(&mut handle);
-        if let Err(status) = Status::ok(status) {
-            core::hint::cold_path();
-            return Err(status);
-        }
-        // SAFETY: `init` succeeded and initialized `handle`.
-        unsafe { Ok(handle.assume_init()) }
-    }
-
-    /// Creates a `KernelHandle<T>` and rights using an initializer closure that writes
-    /// to uninitialized handle and rights pointers.
-    ///
-    /// # Safety
-    ///
-    /// The caller must ensure that `init` initializes the memory at `*handle_out` and
-    /// `*rights_out` whenever it returns `ZX_OK` (0).
-    #[inline]
-    pub unsafe fn create_with_rights(
-        init: impl FnOnce(&mut MaybeUninit<Self>, &mut MaybeUninit<zx_rights_t>) -> zx_status_t,
-    ) -> Result<(Self, zx_rights_t), Status> {
-        let mut handle = MaybeUninit::<Self>::uninit();
-        let mut rights = MaybeUninit::<zx_rights_t>::uninit();
-        let status = init(&mut handle, &mut rights);
-        Status::ok(status)?;
-        // SAFETY: `init` succeeded and initialized `handle` and `rights`.
-        unsafe { Ok((handle.assume_init(), rights.assume_init())) }
-    }
-
     /// Creates a new `KernelHandle` owning `dispatcher`.
     pub fn new(dispatcher: RefPtr<T>) -> Self {
         debug_assert!(dispatcher.current_handle_count() == 0);
@@ -776,7 +729,8 @@ where
     /// Casts this handle to a generic Dispatcher handle.
     pub fn cast(mut self) -> KernelHandle<Dispatcher> {
         let disp = self.dispatcher.take().expect("KernelHandle was empty");
-        // SAFETY: `T` implements `DispatcherOps` and is layout-compatible with `Dispatcher`.
+        // SAFETY: `T` implements `DispatcherOps` (embeds `Dispatcher` at offset 0 and shares the
+        // same `HasRefCount` and `Recyclable` implementation).
         let cast_disp = unsafe { disp.cast::<Dispatcher>() };
         KernelHandle { dispatcher: Some(cast_disp) }
     }

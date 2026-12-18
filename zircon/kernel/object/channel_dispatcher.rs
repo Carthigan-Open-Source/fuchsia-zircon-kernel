@@ -4,10 +4,9 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-use super::channel_dispatcher_ffi::*;
 use super::dispatcher::{
     DispatcherOps, PeerHolder, PeerHolderMuClass, PeeredState, PeeredStateMuGuard,
-    impl_peered_dispatcher_facade_with_state,
+    define_peered_dispatcher,
 };
 use super::handle::KernelHandle;
 use super::message_packet::{MessagePacket, MessagePacketPtr};
@@ -43,9 +42,6 @@ use fbl::{
     RefPtr, TrackingSize,
 };
 use ksync::{KMutex, PhantomMutex, guarded, kcell_init};
-use object_constants_rs::{
-    kChannelDispatcherStateAlign, kChannelDispatcherStateOffset, kChannelDispatcherStateSize,
-};
 use pin_init::{PinInit, pin_data, pin_init, pinned_drop};
 use zerocopy::{FromBytes, Immutable, IntoBytes};
 use zx_status::Status;
@@ -207,7 +203,6 @@ fn channel_message_flow_id(
 /// Internal state of a `ChannelDispatcher`, synchronized via `channel_lock` and peer holder mutex.
 #[guarded]
 #[pin_data(PinnedDrop)]
-#[repr(C)]
 pub struct ChannelDispatcherState {
     canary: Canary<{ fbl::magic(b"CHAN") }>,
 
@@ -261,17 +256,25 @@ pub struct ChannelDispatcherState {
     mu: KMutex<PhantomMutex>,
 }
 
-zr::static_assert_size_and_align!(
-    ChannelDispatcherState,
-    kChannelDispatcherStateSize,
-    kChannelDispatcherStateAlign,
-);
+// SAFETY:
+// - `canary`, `channel_lock`, `mu`, and `peered` are `Send + Sync` (with `peered` and `txid`
+//   synchronized by `peered.holder.mu`).
+// - `messages`, `max_message_count`, and `peer_has_closed` are synchronized by `channel_lock`.
+// - `waiters` is synchronized by `peered.holder.mu` (`mu`), and every `NonNull<MessageWaiter>`
+//   entry is unlinked under `mu` before either the waiter or the channel is destroyed.
+// - `owner` is read only while holding `peered.holder.mu` or `channel_lock`, and written only while
+//   holding both `peered.holder.mu` and `channel_lock`.
+// - `PinnedDrop::drop` runs only after the refcount reaches 0 (when the peer no longer holds a
+//   reference and all waiters are unlinked), clearing `messages` and updating atomic kcounters, so
+//   dropping `ChannelDispatcherState` on any deferred-deletion thread is safe.
+unsafe impl Send for ChannelDispatcherState {}
+// SAFETY: See `Send` above; all shared accesses to interior-mutable state are synchronized by
+// `channel_lock` and/or `peered.holder.mu`.
+unsafe impl Sync for ChannelDispatcherState {}
 
 impl ChannelDispatcherState {
     /// In-place pinned initializer for `ChannelDispatcherState`.
-    pub(super) fn init(
-        holder: RefPtr<PeerHolder<ChannelDispatcher>>,
-    ) -> impl PinInit<Self, Infallible> {
+    fn init(holder: RefPtr<PeerHolder<ChannelDispatcher>>) -> impl PinInit<Self, Infallible> {
         DISPATCHER_CHANNEL_CREATE_COUNT.add(1);
         pin_init!(Self {
             canary: Canary::new(),
@@ -311,11 +314,10 @@ impl PinnedDrop for ChannelDispatcherState {
     }
 }
 
-impl_peered_dispatcher_facade_with_state!(
+define_peered_dispatcher!(
     pub struct ChannelDispatcher,
     ChannelDispatcherState,
     ZX_OBJ_TYPE_CHANNEL,
-    kChannelDispatcherStateOffset,
     allowed_signals: ALLOWED_SIGNALS,
 );
 
@@ -333,15 +335,10 @@ impl ChannelDispatcher {
 
         let create_single =
             |holder: RefPtr<PeerHolder<Self>>| -> Result<KernelHandle<Self>, Status> {
-                let raw = RefPtr::into_raw(holder);
-                // SAFETY: `raw` is transferred to `ChannelDispatcher` on success, or reclaimed on
-                // failure.
-                unsafe {
-                    KernelHandle::create(|out| {
-                        cpp_channel_dispatcher_create(raw.cast_mut().cast(), out)
-                    })
-                    .inspect_err(|_| drop(RefPtr::from_raw(raw)))
-                }
+                let disp = Self::alloc_with_state(ZX_CHANNEL_WRITABLE, |_, _| {
+                    ChannelDispatcherState::init(holder)
+                })?;
+                Ok(KernelHandle::new(disp))
             };
 
         let handle0 = create_single(holder0)?;
@@ -526,7 +523,7 @@ impl ChannelDispatcher {
             // and waiter queues into two locks instead of a single shared lock, so that we never
             // have to defer preemption. Such a solution gets complicated however, owing to
             // lifecycle issues for the various SignalObservers, and the common locking structure of
-            // PeeredDispatchers. See https://fxbug.dev/42050802. TL;DR - someday, when we have had
+            // peered dispatchers. See https://fxbug.dev/42050802. TL;DR - someday, when we have had
             // the time to carefully refactor the locking here, come back and remove the use of
             // CriticalMutex.
             ksync::lock!(let mut guard = state.peered.lock());
@@ -1002,7 +999,7 @@ impl ChannelDispatcher {
         unsafe { self.state().waiters.get_pinned_mut_locked(token) }
     }
 
-    // PeeredDispatcher implementation.
+    // Peered implementation.
     fn on_zero_handles_locked(&self, token: &mut ksync::LockToken<'_, PeerHolderMuClass<Self>>) {
         self.state().canary.assert();
 

@@ -4,7 +4,6 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-use super::exception_dispatcher_ffi::cpp_exception_dispatcher_create;
 use super::handle::HandleOwner;
 use super::thread_dispatcher::ThreadDispatcher;
 use crate::arch_rs::{ArchExceptionContext, arch_fill_in_exception_context};
@@ -16,7 +15,6 @@ use crate::ksync_kernel::TrackedCriticalMutex;
 use core::ptr::NonNull;
 use fbl::{Canary, RefPtr};
 use ksync::{KMutex, guarded};
-use object_constants_rs as object_constants;
 use pin_init::{PinInit, pin_data, pin_init, pinned_drop};
 use zerocopy::FromZeros;
 use zx_status::Status;
@@ -25,12 +23,6 @@ use zx_types::{
     ZX_EXCEPTION_STATE_THREAD_EXIT, ZX_EXCEPTION_STATE_TRY_NEXT, ZX_EXCP_THREAD_EXITING,
     ZX_OBJ_TYPE_EXCEPTION, zx_exception_report_t, zx_excp_type_t, zx_rights_t,
 };
-
-zr::static_assert_size_and_align!(
-    ExceptionDispatcherState,
-    object_constants::kExceptionDispatcherStateSize,
-    object_constants::kExceptionDispatcherStateAlign,
-);
 
 define_kcounter!(DISPATCHER_EXCEPTION_CREATE_COUNT, "dispatcher.exception.create", Sum);
 define_kcounter!(DISPATCHER_EXCEPTION_DESTROY_COUNT, "dispatcher.exception.destroy", Sum);
@@ -55,7 +47,6 @@ pub(super) enum ExceptionResponse {
 /// Internal state storage for `ExceptionDispatcher`.
 #[guarded]
 #[pin_data(PinnedDrop)]
-#[repr(C)]
 pub struct ExceptionDispatcherState {
     canary: Canary<{ fbl::magic(b"EXCD") }>,
 
@@ -103,8 +94,7 @@ unsafe impl Sync for ExceptionDispatcherState {}
 
 impl ExceptionDispatcherState {
     /// Initializes an `ExceptionDispatcherState` in place.
-    pub fn init(
-        _dispatcher: *const ExceptionDispatcher,
+    fn init(
         thread: RefPtr<ThreadDispatcher>,
         exception_type: zx_excp_type_t,
         report: *const zx_exception_report_t,
@@ -139,7 +129,7 @@ impl PinnedDrop for ExceptionDispatcherState {
     }
 }
 
-crate::object::dispatcher::impl_dispatcher_facade_with_state!(
+crate::object::dispatcher::define_dispatcher!(
     /// Zircon channel-based exception handling uses two primary classes, `ExceptionDispatcher`
     /// and `Exceptionate`.
     ///
@@ -148,8 +138,7 @@ crate::object::dispatcher::impl_dispatcher_facade_with_state!(
     /// state and control functionality.
     pub struct ExceptionDispatcher,
     ExceptionDispatcherState,
-    ZX_OBJ_TYPE_EXCEPTION,
-    object_constants::kExceptionDispatcherStateOffset
+    ZX_OBJ_TYPE_EXCEPTION
 );
 
 impl ExceptionDispatcher {
@@ -213,17 +202,10 @@ impl ExceptionDispatcher {
         report: *const zx_exception_report_t,
         arch_context: *const ArchExceptionContext,
     ) -> Option<RefPtr<Self>> {
-        // SAFETY: `RefPtr::into_raw(thread)` transfers ownership of one reference count to
-        // `cpp_exception_dispatcher_create`, which returns an owned raw pointer or null.
-        unsafe {
-            let raw = cpp_exception_dispatcher_create(
-                RefPtr::into_raw(thread).cast_mut(),
-                exception_type,
-                report,
-                arch_context,
-            );
-            RefPtr::try_from_raw(raw)
-        }
+        Self::alloc_with_state(0, |_, _| {
+            ExceptionDispatcherState::init(thread, exception_type, report, arch_context)
+        })
+        .ok()
     }
 
     /// Returns a reference to the exception's thread.

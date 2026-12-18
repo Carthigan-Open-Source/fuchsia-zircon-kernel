@@ -14,7 +14,6 @@ use super::process_dispatcher::ProcessDispatcher;
 use crate::kernel::thread::AutoExpiringPreemptDisabler;
 use crate::ksync_kernel::TrackedBrwLockPi;
 use core::convert::Infallible;
-use core::ffi::c_void;
 use core::marker::PhantomPinned;
 use core::pin::Pin;
 use core::ptr::NonNull;
@@ -651,12 +650,12 @@ impl HandleTable {
         // yields a valid `RefPtr<Dispatcher>` whose `get_type()` matches `T::TYPE` whenever
         // `T::TYPE` is `Some` (since the `const` assertion above guarantees `T::TYPE` is never
         // `Some(ZX_OBJ_TYPE_NONE)`), so `generic_disp.is::<T>()` holds. By `DispatcherOps`'s
-        // sealed safety contract, `T` is a `#[repr(C, align(8))]` struct with the same size and
-        // alignment as `Dispatcher` starting with `Dispatcher` at offset 0 (`Dispatcher` itself
-        // when `T::TYPE` is `None`, or a concrete facade fronting this dispatcher), sharing the
-        // same `HasRefCount::ref_count` and `Recyclable::recycle`, and preserving `Send + Sync`
-        // thread-safety. `RefPtr<Dispatcher>` retains full-allocation provenance through `InRegs`.
-        let typed_disp = unsafe { generic_disp.cast::<T>() };
+        // sealed safety contract, `T` is a `#[repr(C, align(8))]` concrete dispatcher embedding
+        // `Dispatcher` at offset 0 (or `Dispatcher` itself when `T::TYPE` is `None`), allocated
+        // via `allocate_exposed`, sharing the same `HasRefCount::ref_count` and
+        // `Recyclable::recycle`, and preserving `Send + Sync` thread-safety.
+        // `downcast_ref_ptr_unchecked` recovers exposed full-allocation provenance over `T`.
+        let typed_disp = unsafe { Dispatcher::downcast_ref_ptr_unchecked::<T>(generic_disp) };
         Ok((typed_disp, rights))
     }
 
@@ -938,32 +937,6 @@ pub unsafe extern "C" fn rust_handle_table_destroy(table: *mut HandleTable) {
 pub unsafe extern "C" fn rust_handle_table_clean(table: &HandleTable) -> zx_types::zx_status_t {
     table.clean();
     zx_types::ZX_OK
-}
-
-/// Callback function signature invoked for each handle in a `HandleTable`.
-pub type HandleTableForEachCallback = unsafe extern "C" fn(
-    handle: zx_handle_t,
-    rights: zx_rights_t,
-    disp: *const Dispatcher,
-    ctx: *mut c_void,
-) -> zx_types::zx_status_t;
-
-/// Iterates over all handles in `table` holding the read lock and invokes `cb`.
-///
-/// # Safety
-/// `cb` must be a valid function pointer. `ctx` is passed directly to `cb`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_handle_table_for_each_handle(
-    table: &HandleTable,
-    cb: HandleTableForEachCallback,
-    ctx: *mut c_void,
-) -> zx_types::zx_status_t {
-    let res = table.for_each_handle(|handle, rights, disp| {
-        // SAFETY: `cb` is a valid callback function pointer.
-        let s = unsafe { cb(handle, rights, disp as *const Dispatcher, ctx) };
-        Status::ok(s)
-    });
-    Status::result_into_raw(res)
 }
 
 /// Unit tests for HandleTable.

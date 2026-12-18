@@ -21,10 +21,7 @@ use crate::vm::stream_size_manager::{Operation as StreamSizeManagerOperation, St
 use crate::vm::vm_object::{VmObject, VmObjectInterface};
 use crate::vm::vm_object_paged::VmObjectPaged;
 
-use object_constants_rs as object_constants;
-
 use super::KernelHandle;
-use super::stream_dispatcher_ffi::cpp_stream_dispatcher_create;
 use super::vm_object_dispatcher::VmObjectDispatcher;
 
 layout!({
@@ -57,12 +54,6 @@ impl StreamOptions {
     }
 }
 
-zr::static_assert_size_and_align!(
-    StreamDispatcherState,
-    object_constants::kStreamDispatcherStateSize,
-    object_constants::kStreamDispatcherStateAlign,
-);
-
 define_kcounter!(DISPATCHER_STREAM_CREATE_COUNT, "dispatcher.stream.create", Sum);
 define_kcounter!(DISPATCHER_STREAM_DESTROY_COUNT, "dispatcher.stream.destroy", Sum);
 
@@ -72,7 +63,6 @@ define_kcounter!(DISPATCHER_STREAM_DESTROY_COUNT, "dispatcher.stream.destroy", S
 /// `StreamSizeManager` instance coordinating stream size mutations.
 #[guarded]
 #[pin_data(PinnedDrop)]
-#[repr(C)]
 pub struct StreamDispatcherState {
     canary: Canary<{ fbl::magic(b"STRE") }>,
 
@@ -123,11 +113,10 @@ impl PinnedDrop for StreamDispatcherState {
     }
 }
 
-crate::object::dispatcher::impl_dispatcher_facade_with_state!(
+crate::object::dispatcher::define_dispatcher!(
     pub struct StreamDispatcher,
     StreamDispatcherState,
-    ZX_OBJ_TYPE_STREAM,
-    object_constants::kStreamDispatcherStateOffset
+    ZX_OBJ_TYPE_STREAM
 );
 
 impl StreamDispatcher {
@@ -167,7 +156,7 @@ impl StreamDispatcher {
         Ok((stream_options, required_vmo_rights))
     }
 
-    /// Creates a new StreamDispatcher via C++ and returns its kernel handle and rights.
+    /// Creates a new `StreamDispatcher` and returns its kernel handle and rights.
     pub fn create(
         options: StreamOptions,
         vmo_dispatcher: &VmObjectDispatcher,
@@ -183,38 +172,10 @@ impl StreamDispatcher {
         let ssm = vmo_dispatcher.stream_size_manager()?;
         let vmo = VmObject::downcast_paged(vmo_dispatcher.vmo().clone())
             .expect("stream VMO must be paged");
-        let raw_vmo = VmObjectPaged::into_raw(vmo);
-        // SAFETY: `cpp_stream_dispatcher_create` initializes `*out` whenever it returns `ZX_OK`.
-        // `out` is the writable, uninitialized handle that `KernelHandle::create` passes in.
-        // `raw_vmo` came from `VmObjectPaged::into_raw`, so it is non-null, meets
-        // `VmObjectPaged::from_raw`'s contract and transfers one reference count, which the new
-        // dispatcher takes only on `ZX_OK`. `RefPtr::into_raw(ssm)` is non-null and transfers one
-        // `RefPtr<StreamSizeManager>` count to C++ unconditionally.
-        let handle = unsafe {
-            KernelHandle::create(|out| {
-                cpp_stream_dispatcher_create(
-                    options.bits(),
-                    raw_vmo,
-                    RefPtr::into_raw(ssm).cast_mut(),
-                    seek,
-                    out,
-                )
-            })
-        };
-        let handle = match handle {
-            Ok(handle) => handle,
-            Err(status) => {
-                core::hint::cold_path();
-                // SAFETY: `raw_vmo` came from `VmObjectPaged::into_raw` above, which meets
-                // `from_raw`'s contract. `KernelHandle::create` calls its closure exactly once and
-                // returns `Err` only when the closure does not return `ZX_OK` (see its `# Safety`),
-                // so `cpp_stream_dispatcher_create` did not return `ZX_OK` and did not take the
-                // reference count, which is released here once.
-                drop(unsafe { VmObjectPaged::from_raw(raw_vmo) });
-                return Err(status);
-            }
-        };
-        Ok((handle, rights))
+        let disp = Self::alloc_with_state(options.bits(), |_, _| {
+            StreamDispatcherState::init(options, seek, vmo, ssm)
+        })?;
+        Ok((KernelHandle::new(disp), rights))
     }
 
     fn create_write_op(

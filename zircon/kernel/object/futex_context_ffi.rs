@@ -5,47 +5,11 @@
 // https://opensource.org/licenses/MIT
 
 use super::futex_context::{FutexContext, ProcessType};
-use super::thread_dispatcher::{CoreThreadObservation, ThreadDispatcher};
 use core::ffi::c_void;
-use core::mem::MaybeUninit;
 use core::pin::Pin;
 use pin_init::PinInit;
 use zx_status::Status;
 use zx_types::zx_status_t;
-
-// C++ `ThreadDispatcher` shims (in `thread_dispatcher_ffi.cc`) for members that C++ only exposes
-// to `FutexContext` via `friend class FutexContext`.
-unsafe extern "C" {
-    /// Returns the blocking futex ID of `thread`.
-    ///
-    /// # Safety
-    ///
-    /// `thread` must point to a valid `ThreadDispatcher`.
-    pub(super) fn cpp_thread_dispatcher_blocking_futex_id(thread: *const ThreadDispatcher)
-    -> usize;
-
-    /// Sets the blocking futex ID of `thread`.
-    ///
-    /// # Safety
-    ///
-    /// `thread` must point to a valid `ThreadDispatcher`.
-    pub(super) fn cpp_thread_dispatcher_set_blocking_futex_id(
-        thread: *mut ThreadDispatcher,
-        id: usize,
-    );
-
-    /// Acquires `thread`'s `core_thread_lock_` and initializes `out_obs` with a
-    /// `CoreThreadObservation` via `ThreadDispatcher::ObserveCoreThread()`.
-    ///
-    /// # Safety
-    ///
-    /// `thread` must point to a valid `ThreadDispatcher` whose dispatcher lock is held, and
-    /// `out_obs` must point to valid uninitialized memory for `CoreThreadObservation`.
-    pub(super) fn cpp_thread_dispatcher_observe_core_thread(
-        thread: *mut ThreadDispatcher,
-        out_obs: *mut MaybeUninit<CoreThreadObservation>,
-    );
-}
 
 /// Initializes a `FutexContext` in-place within `storage`.
 ///

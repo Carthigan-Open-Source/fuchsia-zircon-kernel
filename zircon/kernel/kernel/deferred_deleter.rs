@@ -126,7 +126,7 @@ const ALIGN_MASK: usize = 0b111;
 /// live, uniquely owned (`refcount == 0`) object of the concrete type identified by that tag.
 ///
 /// For [`DeferredDeleteKind::Dispatcher`] the pointer is the offset-0 `Dispatcher` address of a
-/// concrete C++ dispatcher allocation (whose provenance was exposed by `rust_dispatcher_init`).
+/// concrete dispatcher allocation created via `allocate_exposed`.
 ///
 /// For [`DeferredDeleteKind::VmObject`] the pointer is the offset-0 `VmObject` base-subobject
 /// pointer of a live, initialized heap-allocated `VmObjectPaged` or `VmObjectPhysical` (allocated
@@ -152,7 +152,7 @@ const UNQUEUED: Option<TaggedEntry> = Some(NonNull::without_provenance(NonZeroUs
 #[repr(usize)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DeferredDeleteKind {
-    /// Concrete C++ dispatcher object whose offset-0 `Dispatcher` is queued and destroyed by
+    /// Concrete dispatcher object whose offset-0 `Dispatcher` is queued and destroyed by
     /// `DispatcherKind` via [`Dispatcher::destroy_deferred`].
     Dispatcher = 0,
     /// `VmObject` (`VmObjectPaged` or `VmObjectPhysical`) destroyed via
@@ -953,9 +953,9 @@ pub(crate) unsafe fn drain_and_detach_current() {
 /// * `ptr` is at least 8-byte aligned (`(ptr.addr().get() & ALIGN_MASK) == 0`).
 /// * `ptr` points to a live, uniquely owned (`refcount == 0`) object of the concrete type
 ///   identified by `kind`, so that the returned entry upholds the [`TaggedEntry`] safety invariant:
-///   - For `Dispatcher`, `ptr` is the offset-0 `Dispatcher` address of a concrete C++ dispatcher
-///     allocation (whose provenance was exposed by `rust_dispatcher_init`); [`destroy_entry`]
-///     later deletes it via [`Dispatcher::destroy_deferred`].
+///   - For `Dispatcher`, `ptr` is the offset-0 `Dispatcher` address of a concrete dispatcher
+///     allocation created via `allocate_exposed`; [`destroy_entry`] later deletes it via
+///     [`Dispatcher::destroy_deferred`].
 ///   - For `VmObject`, `ptr` is the offset-0 `VmObject` base-subobject pointer of a live,
 ///     initialized heap-allocated `VmObjectPaged` or `VmObjectPhysical` (allocated via
 ///     `allocate_exposed`), and any concurrent accesses prior to subtype destructor unlinking use
@@ -1476,14 +1476,13 @@ unsafe fn destroy_entry(entry: TaggedEntry) {
         x if x == DeferredDeleteKind::Dispatcher as usize => {
             // SAFETY: By the `TaggedEntry` invariant upheld by the caller, a `Dispatcher` tag
             // makes `ptr` the offset-0 `Dispatcher` address of a live, uniquely owned
-            // (`refcount == 0`) concrete C++ dispatcher allocation (whose provenance was exposed by
-            // `rust_dispatcher_init`). This function's preconditions supply the rest of
-            // `destroy_deferred`'s contract verbatim: the node is already unlinked, the calling
-            // CPU's current `Thread` pointer is initialized in blockable thread context with
-            // interrupts enabled (once the scheduler is active on the calling CPU) and no
-            // spinlocks, `ChainLockTransaction`, or conflicting locks held, any installed
-            // `DeferredDeleteScope` has no aliasing Rust references (`&` or `&mut`), and ownership
-            // is consumed here.
+            // (`refcount == 0`) concrete dispatcher allocation created via `allocate_exposed`. This
+            // function's preconditions supply the rest of `destroy_deferred`'s contract verbatim:
+            // the node is already unlinked, the calling CPU's current `Thread` pointer is
+            // initialized in blockable thread context with interrupts enabled (once the scheduler
+            // is active on the calling CPU) and no spinlocks, `ChainLockTransaction`, or
+            // conflicting locks held, any installed `DeferredDeleteScope` has no aliasing Rust
+            // references (`&` or `&mut`), and ownership is consumed here.
             unsafe { Dispatcher::destroy_deferred(ptr.cast::<Dispatcher>()) };
         }
         x if x == DeferredDeleteKind::VmObject as usize => {
@@ -1649,11 +1648,10 @@ pub unsafe extern "C" fn rust_deferred_delete_scope_leave(scope: NonNull<Deferre
 ///
 /// The caller must ensure:
 ///
-/// * `disp` is the valid, 8-byte-aligned offset-0 `Dispatcher` pointer of a concrete C++
-///   dispatcher allocation (whose provenance was exposed by `rust_dispatcher_init`) whose
-///   reference count has reached zero, `node` points to `disp`'s embedded, unqueued
-///   [`DeferredDeleteNode`], and ownership of `disp` and `node` transfers to the deferred deletion
-///   queue.
+/// * `disp` is the valid, 8-byte-aligned offset-0 `Dispatcher` pointer of a concrete dispatcher
+///   allocation created via `allocate_exposed` whose reference count has reached zero, `node`
+///   points to `disp`'s embedded, unqueued [`DeferredDeleteNode`], and ownership of `disp` and
+///   `node` transfers to the deferred deletion queue.
 /// * The calling CPU's current `Thread` pointer is initialized (after `construct_first_thread` /
 ///   `create_idle_thread`) in blockable thread context (`!blocking_disallowed()`), and any
 ///   installed [`DeferredDeleteScope`] has no aliasing Rust references.
@@ -1673,8 +1671,7 @@ pub(crate) unsafe fn enqueue_dispatcher(
     // SAFETY: Upholds the `tag_ptr` preconditions for `DeferredDeleteKind::Dispatcher` (the
     // `VmObject` and `TestObject` requirements apply only to those kinds): caller guarantees
     // `disp` is the valid, 8-byte-aligned, uniquely owned (`refcount == 0`) offset-0 `Dispatcher`
-    // pointer of a concrete C++ dispatcher allocation (whose provenance was exposed by
-    // `rust_dispatcher_init`).
+    // pointer of a concrete dispatcher allocation created via `allocate_exposed`.
     let entry = unsafe { tag_ptr(disp.cast::<u8>(), DeferredDeleteKind::Dispatcher) };
     // SAFETY: Caller transfers unique ownership of `disp` (`entry`) and its embedded unqueued
     // `node`, runs on an initialized `Thread` in blockable thread context, and satisfies

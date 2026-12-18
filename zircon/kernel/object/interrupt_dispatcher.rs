@@ -10,17 +10,18 @@ use core::cell::UnsafeCell;
 use core::convert::Infallible;
 use core::mem::MaybeUninit;
 use core::pin::Pin;
+use core::ptr::NonNull;
 use fbl::{Canary, RefPtr};
 use ksync::{KMutex, guarded, lock};
-use object_constants_rs as object_constants;
 use pin_init::{PinInit, pin_data, pin_init, pinned_drop};
 use zx_status::Status;
 use zx_types::{
-    ZX_DEFAULT_INTERRUPT_RIGHTS, ZX_OBJ_TYPE_INTERRUPT, zx_info_interrupt_t, zx_instant_boot_t,
-    zx_koid_t, zx_rights_t, zx_time_t,
+    ZX_DEFAULT_INTERRUPT_RIGHTS, ZX_INTERRUPT_VIRTUAL, ZX_OBJ_TYPE_INTERRUPT,
+    ZX_VIRTUAL_INTERRUPT_UNTRIGGERED, zx_info_interrupt_t, zx_instant_boot_t, zx_koid_t,
+    zx_rights_t, zx_time_t,
 };
 
-use super::interrupt_dispatcher_ffi::cpp_interrupt_dispatcher_create;
+use super::dispatcher::{Dispatcher, free_exposed};
 use super::interrupt_event_dispatcher::InterruptEventDispatcher;
 use super::msi_interrupt_dispatcher::MsiInterruptDispatcher;
 use super::port_dispatcher::{PortDispatcher, PortInterruptPacket};
@@ -178,16 +179,9 @@ impl InterruptKind {
     }
 }
 
-zr::static_assert_size_and_align!(
-    InterruptDispatcherState,
-    object_constants::kInterruptDispatcherStateSize,
-    object_constants::kInterruptDispatcherStateAlign,
-);
-
-/// Rust state embedded inside C++ `InterruptDispatcher`.
+/// Internal state of [`InterruptDispatcher`].
 #[guarded]
 #[pin_data(PinnedDrop)]
-#[repr(C)]
 pub struct InterruptDispatcherState {
     canary: Canary<{ fbl::magic(b"INTD") }>,
     flags: u32,
@@ -244,11 +238,7 @@ unsafe impl Sync for InterruptDispatcherState {}
 
 impl InterruptDispatcherState {
     /// Creates a pin-initializer for `InterruptDispatcherState`.
-    pub(super) fn init(
-        _dispatcher: *const InterruptDispatcher,
-        flags: u32,
-        options: u32,
-    ) -> impl PinInit<Self, Infallible> {
+    fn init(flags: u32, options: u32) -> impl PinInit<Self, Infallible> {
         DISPATCHER_INTERRUPT_CREATE_COUNT.add(1);
         pin_init!(Self {
             canary: Canary::new(),
@@ -298,7 +288,7 @@ impl InterruptDispatcherState {
         // `InterruptDispatcher::create_raw`, which writes `self.kind` before returning any
         // reference to the `InterruptDispatcher` (and before registering any interrupt handler),
         // and `self.kind` remains initialized without mutation until
-        // `InterruptDispatcher::teardown` drops it in `~InterruptDispatcher()` at `ref_count == 0`
+        // `InterruptDispatcher::teardown` drops it in `destroy_deferred` at `ref_count == 0`
         // when no `&Self` exists outside `teardown`.
         unsafe { (*self.kind.get()).assume_init_ref() }
     }
@@ -439,12 +429,11 @@ impl InterruptDispatcherState {
     }
 }
 
-crate::object::dispatcher::impl_dispatcher_facade_with_state!(
+crate::object::dispatcher::define_dispatcher!(
     /// Dispatcher for hardware, MSI, and virtual interrupts.
     pub struct InterruptDispatcher,
     InterruptDispatcherState,
-    ZX_OBJ_TYPE_INTERRUPT,
-    object_constants::kInterruptDispatcherStateOffset
+    ZX_OBJ_TYPE_INTERRUPT
 );
 
 impl InterruptDispatcher {
@@ -486,15 +475,17 @@ impl InterruptDispatcher {
     where
         F: FnOnce() -> InterruptKind,
     {
-        // SAFETY: `cpp_interrupt_dispatcher_create` returns either null on allocation failure or a
-        // freshly allocated, adopted `InterruptDispatcher` whose `InterruptDispatcherState` has
-        // been pin-initialized with an uninitialized `kind` and unlinked `wake_event`.
-        let raw_disp = unsafe { cpp_interrupt_dispatcher_create(flags, options) };
-        if raw_disp.is_null() {
-            return None;
-        }
-        // SAFETY: `raw_disp` is non-null and exported from `fbl::RefPtr<InterruptDispatcher>`.
-        let disp = unsafe { RefPtr::from_raw(raw_disp) };
+        // Immediately after construction, virtual interrupt objects assert
+        // `ZX_VIRTUAL_INTERRUPT_UNTRIGGERED`.
+        let initial_signals = if (options & ZX_INTERRUPT_VIRTUAL) != 0 {
+            ZX_VIRTUAL_INTERRUPT_UNTRIGGERED
+        } else {
+            0
+        };
+        let disp = Self::alloc_with_state(initial_signals, |_, _| {
+            InterruptDispatcherState::init(flags, options)
+        })
+        .ok()?;
         let kind = init_kind();
         // SAFETY: `disp` is uniquely owned here (`init_kind` has no access to `disp`, and kernel
         // builds use `panic = "abort"` so `disp` cannot be dropped before initialization finishes),
@@ -514,34 +505,99 @@ impl InterruptDispatcher {
         Some(disp)
     }
 
-    /// Tears down the variant payload and unlinks the embedded [`WakeEvent`] from the global and
-    /// pending wake-vector lists before [`InterruptDispatcherState`] is dropped in place.
+    /// Marks this newly-constructed dispatcher as destroyed without invoking IRQ teardown.
     ///
-    /// Called from `InterruptDispatcher::~InterruptDispatcher()` while `self` is still accessed
-    /// through a shared reference, before `rust_interrupt_dispatcher_state_destroy` forms an
-    /// exclusive `&mut InterruptDispatcherState` (which would otherwise alias concurrent shared
-    /// `&WakeEvent` accesses on `GLOBAL_LIST` / `PENDING_LIST`).
+    /// Used on error paths in `InterruptEventDispatcher::create` and
+    /// `MsiInterruptDispatcher::create` before `register_interrupt_handler` succeeds so dropping
+    /// the failed dispatcher does not mask, deactivate, or unregister another dispatcher's handler
+    /// on the same vector.
+    pub(super) fn mark_destroyed_unregistered(&self) {
+        lock!(let mut guard = self.state().lock_spinlock());
+        *guard.as_mut().fields_mut().state = InterruptState::Destroyed;
+    }
+
+    /// Destroys and frees an [`InterruptDispatcher`] from [`Dispatcher::destroy_deferred`].
+    ///
+    /// Runs [`Self::teardown`] through a shared `&Self` before dropping and freeing storage so
+    /// concurrent `WakeEvent` list walkers cannot observe an active `&mut Self`.
     ///
     /// # Safety
     ///
-    /// Must only be called once, from `InterruptDispatcher::~InterruptDispatcher()`
-    /// (`ref_count == 0`) prior to `rust_interrupt_dispatcher_state_destroy`, after
-    /// [`Self::create_raw`] has initialized `kind` (and `wake_event`, when `has_wake_event()` is
-    /// `true`).
-    pub(super) unsafe fn teardown(&self) {
+    /// - `ptr` must be the offset-0 `Dispatcher` pointer of a uniquely owned (`refcount == 0`),
+    ///   unqueued `InterruptDispatcher` allocated via `allocate_exposed` and initialized by
+    ///   [`Self::create_raw`], and is consumed by this call.
+    /// - The calling CPU's current `Thread` pointer must be initialized (after
+    ///   `construct_first_thread` / `create_idle_thread`) in blockable thread context
+    ///   (`!blocking_disallowed()`), with interrupts enabled once the scheduler is active on the
+    ///   calling CPU, and holding no spinlocks, `ChainLockTransaction`, or locks conflicting with
+    ///   `InterruptDispatcher` teardown (including `self.state().lock`, `self.state().spinlock`,
+    ///   `PortDispatcher`'s spinlock, and platform interrupt or MSI allocation locks).
+    /// - Any `DeferredDeleteScope` installed on the calling thread must have no aliasing Rust
+    ///   references (`&` or `&mut`), since [`Self::teardown`] and dropping
+    ///   `InterruptDispatcherState` may transitively drop deferred-deletion `RefPtr`s (such as
+    ///   `PortDispatcher`, `VmMapping` / `VmObject`) and enqueue them via
+    ///   [`fbl::Recyclable::recycle`].
+    #[inline(never)]
+    pub(super) unsafe fn destroy_deferred(ptr: NonNull<Dispatcher>) {
+        let raw = NonNull::<Self>::with_exposed_provenance(ptr.addr());
+        // SAFETY: `raw` is a live, uniquely owned `InterruptDispatcher` at `ref_count == 0` whose
+        // `kind` (and `wake_event`, if present) was initialized in `create_raw`; `teardown` is
+        // called once here before `free_exposed` drops the state, and per `# Safety` the caller
+        // satisfies the deferred-deletion execution-context, lock, and
+        // unaliased-`DeferredDeleteScope` preconditions.
+        unsafe { raw.as_ref().teardown() };
+        // SAFETY: `teardown()` has run `self.destroy()`, dropped `kind`, and unlinked
+        // `wake_event`, so no IRQ handlers, bound port packets, or concurrent list walkers remain;
+        // `raw` was allocated via `allocate_exposed::<Self>()` and per `# Safety` the caller
+        // satisfies the deferred-deletion execution-context, lock, and
+        // unaliased-`DeferredDeleteScope` preconditions required by `free_exposed`.
+        unsafe { free_exposed(raw) };
+    }
+
+    /// Tears down the variant payload and unlinks the embedded [`WakeEvent`] from the global and
+    /// pending wake-vector lists before [`InterruptDispatcherState`] is dropped in place.
+    ///
+    /// Called from [`Self::destroy_deferred`] while `self` is still accessed through a shared
+    /// reference, before `free_exposed` forms an exclusive `&mut InterruptDispatcher` (which would
+    /// otherwise alias concurrent shared `&WakeEvent` accesses on `GLOBAL_LIST` / `PENDING_LIST`).
+    ///
+    /// # Safety
+    ///
+    /// - Must only be called once, from [`Self::destroy_deferred`] (`ref_count == 0`) prior to
+    ///   `free_exposed`, after [`Self::create_raw`] has initialized `kind` (and `wake_event`, when
+    ///   `has_wake_event()` is `true`).
+    /// - The calling CPU's current `Thread` pointer must be initialized (after
+    ///   `construct_first_thread` / `create_idle_thread`) in blockable thread context
+    ///   (`!blocking_disallowed()`), with interrupts enabled once the scheduler is active on the
+    ///   calling CPU, and holding no spinlocks, `ChainLockTransaction`, or locks conflicting with
+    ///   `InterruptDispatcher` / `InterruptKind` / `WakeEvent` teardown (including
+    ///   `self.state().lock`, `self.state().spinlock`, `PortDispatcher`'s spinlock, and platform
+    ///   interrupt or MSI allocation locks).
+    /// - Any `DeferredDeleteScope` installed on the calling thread must have no aliasing Rust
+    ///   references (`&` or `&mut`), since dropping `InterruptKind::Msi` may transitively drop
+    ///   deferred-deletion `VmObject` `RefPtr`s (via `VmMapping`).
+    unsafe fn teardown(&self) {
+        // Ensure any registered hardware/MSI IRQ handler is masked, deactivated, and unregistered
+        // and any bound `PortInterruptPacket` is removed from its port before dropping `kind` and
+        // freeing `self` (even if a caller bypassed `on_zero_handles` via `KernelHandle::release`).
+        // Idempotent when `on_zero_handles`, `destroy`, or `mark_destroyed_unregistered` already
+        // set `InterruptState::Destroyed`.
+        let _ = self.destroy();
         let state = self.state();
-        // SAFETY: `create_raw` initialized `state.kind`, `ref_count == 0` guarantees no concurrent
-        // reader of `state.kind` exists (any hardware/MSI IRQ handler was unregistered in
-        // `on_zero_handles` / `destroy`, or never registered on a failed `create` error path), and
-        // `teardown` is called once before `InterruptDispatcherState` is dropped (`MaybeUninit` has
-        // no drop glue).
+        // SAFETY: `create_raw` initialized `state.kind`, `self.destroy()` above guarantees any
+        // hardware/MSI IRQ handler is unregistered and any bound `PortInterruptPacket` is removed
+        // from its port (while `mark_destroyed_unregistered` handles failed `create` paths where no
+        // handler was ever registered), `ref_count == 0` guarantees no concurrent reader of
+        // `state.kind` remains, and `teardown` is called once before `InterruptDispatcherState` is
+        // dropped (`MaybeUninit` has no drop glue).
         unsafe {
             (*state.kind.get()).assume_init_drop();
         }
         if state.has_wake_event() {
             // SAFETY: `create_raw` called `WakeEvent::initialize` because `state.has_wake_event()`
-            // is `true`, `ref_count == 0` guarantees no concurrent `trigger` or `acknowledge` on
-            // `state.wake_event` can run, and `teardown` is called once.
+            // is `true`, `self.destroy()` above unregistered any IRQ handler and `ref_count == 0`
+            // guarantees no concurrent `trigger` or `acknowledge` on `state.wake_event` can run,
+            // and `teardown` is called once.
             unsafe {
                 state.wake_event.destroy();
             }

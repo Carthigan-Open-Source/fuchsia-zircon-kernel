@@ -6,13 +6,12 @@
 
 //! # PortObserver Lifetime and Locking Notes
 //!
-//! This is the canonical copy of these notes; `port_dispatcher.h` points here.
-//!
 //! `PortDispatcher` is responsible for destroying `PortObserver`s (`maybe_reap`
 //! or `on_zero_handles`), however, their destruction may be initiated by
 //! either `Dispatcher` or `PortDispatcher`.
 //!
 //! `PortObserver`s can exist on up to two doubly linked lists:
+//!
 //! - `observers` on `PortDispatcher`
 //! - `DoublyLinkedList<SignalObserver*>` on `Dispatcher`
 //!
@@ -125,9 +124,8 @@
 //! Freeing an ephemeral packet while holding the port lock could result in an ABBA
 //! deadlock.
 
-use super::dispatcher::{Dispatcher, impl_dispatcher_facade_with_state};
+use super::dispatcher::{Dispatcher, define_dispatcher};
 use super::handle::{HandleRef, KernelHandle};
-use super::port_dispatcher_ffi::*;
 use super::process_dispatcher::ProcessDispatcher;
 use super::signal_observer::{SignalObserver, SignalObserverType};
 use super::thread_dispatcher::{AutoBlocked, Blocked};
@@ -157,8 +155,6 @@ use crate::kernel::semaphore::Semaphore;
 use crate::kernel::thread::signal_policy_exception;
 use crate::object_cache::{ObjectCache, PerCpu, UniquePtr};
 use crate::platform_rs::timer::{current_boot_time, current_mono_time};
-
-use object_constants_rs as object_constants;
 
 // Sub-packets overlaid on `zx_port_packet_t::union` (32 bytes).
 #[repr(C)]
@@ -258,14 +254,9 @@ const MAX_ALLOCATED_PACKET_COUNT_PER_PORT: usize = 4096;
 /// Allocator callback table for ephemeral [`PortPacket`]s.
 ///
 /// Packets are returned to their allocator through [`PortPacket::free`].
-#[repr(C)]
 pub struct PortAllocator {
-    free: unsafe extern "C" fn(*const PortAllocator, NonNull<PortPacket>),
+    free: unsafe fn(*const PortAllocator, NonNull<PortPacket>),
 }
-
-zr::static_assert!(size_of::<PortAllocator>() == 8);
-zr::static_assert!(align_of::<PortAllocator>() == 8);
-zr::static_assert!(core::mem::offset_of!(PortAllocator, free) == 0);
 
 // SAFETY: `PortAllocator` only holds a function pointer.
 unsafe impl Send for PortAllocator {}
@@ -274,9 +265,7 @@ unsafe impl Sync for PortAllocator {}
 
 impl PortAllocator {
     /// Creates a new `PortAllocator` that invokes `free` when an ephemeral packet is released.
-    pub const fn new(
-        free: unsafe extern "C" fn(*const PortAllocator, NonNull<PortPacket>),
-    ) -> Self {
+    pub const fn new(free: unsafe fn(*const PortAllocator, NonNull<PortPacket>)) -> Self {
         Self { free }
     }
 }
@@ -287,7 +276,6 @@ impl PortAllocator {
 /// invariants that [`Self::free`] and [`Self::reset_observer`] rely on, so they are read through
 /// accessors and only written by this module.
 #[derive(fbl::DoublyLinkedListContainable)]
-#[repr(C)]
 pub struct PortPacket {
     #[dll_node]
     node: DoublyLinkedListNode<PortPacket>,
@@ -296,29 +284,6 @@ pub struct PortPacket {
     observer: *mut PortObserver,
     allocator: *mut PortAllocator,
 }
-
-zr::static_assert_size_and_align!(
-    PortPacket,
-    object_constants::kPortPacketSize,
-    object_constants::kPortPacketAlign,
-);
-// Both C++ and Rust read and write every field, so pin each offset (mirrored by the C++
-// static_asserts in port_dispatcher.cc).
-zr::static_assert!(
-    core::mem::offset_of!(PortPacket, node) == object_constants::kPortPacketNodeOffset
-);
-zr::static_assert!(
-    core::mem::offset_of!(PortPacket, packet) == object_constants::kPortPacketPacketOffset
-);
-zr::static_assert!(
-    core::mem::offset_of!(PortPacket, handle) == object_constants::kPortPacketHandleOffset
-);
-zr::static_assert!(
-    core::mem::offset_of!(PortPacket, observer) == object_constants::kPortPacketObserverOffset
-);
-zr::static_assert!(
-    core::mem::offset_of!(PortPacket, allocator) == object_constants::kPortPacketAllocatorOffset
-);
 
 // SAFETY: `PortPacket` instances can be transferred across threads when queued on or dequeued from
 // a `PortDispatcher` or slab cache.
@@ -492,7 +457,6 @@ impl PortPacket {
 ///   write is ordered after a `remove_interrupt_packet` / `queue_interrupt_packet` call that
 ///   took the port's `spinlock`.
 #[derive(fbl::DoublyLinkedListContainable)]
-#[repr(C)]
 pub struct PortInterruptPacket {
     #[dll_node]
     node: DoublyLinkedListNode<PortInterruptPacket>,
@@ -667,10 +631,7 @@ impl PortPacketCacheAllocator {
     ///
     /// `port_packet` must have been returned by [`Self::alloc`], must not be linked in any list,
     /// and must be exclusively owned by the caller.
-    unsafe extern "C" fn free_callback(
-        _allocator: *const PortAllocator,
-        port_packet: NonNull<PortPacket>,
-    ) {
+    unsafe fn free_callback(_allocator: *const PortAllocator, port_packet: NonNull<PortPacket>) {
         // SAFETY: Guaranteed by caller.
         unsafe {
             Self.free(port_packet.as_ptr());
@@ -938,15 +899,8 @@ impl PortObserver {
     }
 }
 
-zr::static_assert_size_and_align!(
-    PortDispatcherState,
-    object_constants::kPortDispatcherStateSize,
-    object_constants::kPortDispatcherStateAlign,
-);
-
 #[guarded]
 #[pin_data(PinnedDrop)]
-#[repr(C)]
 pub struct PortDispatcherState {
     canary: Canary<{ fbl::magic(b"PORT") }>,
     options: u32,
@@ -983,15 +937,24 @@ pub struct PortDispatcherState {
     interrupt_packets: DoublyLinkedList<*mut PortInterruptPacket>,
 }
 
+// SAFETY:
+// - `canary` and `options` are immutable after initialization and `Send + Sync`.
+// - `sema`, `lock`, and `spinlock` are internally synchronized and `Send + Sync`.
+// - `lock` synchronizes `zero_handles`, `num_ephemeral_packets`, `packets`, and `observers`, and
+//   `spinlock` synchronizes `interrupt_packets`.
+// - `PinnedDrop::drop` runs only at refcount 0 on a deferred-deletion thread after
+//   `on_zero_handles` has drained all observers and packets, checking `zero_handles` and
+//   `num_ephemeral_packets`, updating atomic kcounters, and dropping `sema` with no thread-local
+//   affinity.
+unsafe impl Send for PortDispatcherState {}
+// SAFETY: See `Send` above; immutable fields (`canary`, `options`) and internally synchronized
+// fields (`sema`, `lock`, `spinlock`) are `Sync`, and all shared accesses to mutable state are
+// synchronized by `lock` or `spinlock`.
+unsafe impl Sync for PortDispatcherState {}
+
 impl PortDispatcherState {
     /// Returns the initializer for a port created with `options`.
-    ///
-    /// `_dispatcher` is part of the signature `impl_dispatcher_state_init!` calls for every
-    /// dispatcher state; `PortDispatcherState` has no back-reference to fill in with it.
-    pub fn init(
-        _dispatcher: *const PortDispatcher,
-        options: u32,
-    ) -> impl PinInit<Self, core::convert::Infallible> {
+    fn init(options: u32) -> impl PinInit<Self, core::convert::Infallible> {
         pin_init!(Self {
             canary: Canary::new(),
             options,
@@ -1038,11 +1001,10 @@ impl PinnedDrop for PortDispatcherState {
 // When a packet from any of the sources arrives to the port, one waiting
 // thread unblocks and gets the packet. In all cases `sema` is used to signal
 // and manage the waiting threads.
-impl_dispatcher_facade_with_state!(
+define_dispatcher!(
     pub struct PortDispatcher,
     PortDispatcherState,
-    zx_types::ZX_OBJ_TYPE_PORT,
-    object_constants::kPortDispatcherStateOffset
+    zx_types::ZX_OBJ_TYPE_PORT
 );
 
 impl PortDispatcher {
@@ -1067,19 +1029,6 @@ impl crate::object::DispatcherImpl for PortDispatcher {
 }
 
 impl PortDispatcher {
-    /// Returns a `*const PortDispatcher` pointer suitable for passing to FFI routines.
-    #[inline]
-    pub fn as_ffi(&self) -> *const Self {
-        self as *const Self
-    }
-
-    /// Returns a `*mut PortDispatcher` pointer suitable for passing to FFI routines that
-    /// take a non-const `PortDispatcher*`.
-    #[inline]
-    pub fn as_ffi_mut(&self) -> *mut Self {
-        self.as_ffi() as *mut Self
-    }
-
     /// Returns the address of the default `PortAllocator` singleton.
     #[inline]
     pub fn default_port_allocator() -> *mut PortAllocator {
@@ -1096,15 +1045,21 @@ impl PortDispatcher {
             return Err(Status::INVALID_ARGS);
         }
 
-        // SAFETY: `cpp_port_dispatcher_create` initializes the out parameter on `ZX_OK`.
-        let handle = unsafe { KernelHandle::create(|h| cpp_port_dispatcher_create(options, h)) }?;
+        let disp = Self::alloc_with_state(0, |_, _| PortDispatcherState::init(options))?;
 
-        Ok((handle, Self::default_rights()))
+        Ok((KernelHandle::new(disp), Self::default_rights()))
     }
 
     /// Returns `true` if this port was created with `ZX_PORT_BIND_TO_INTERRUPT`.
     pub fn can_bind_to_interrupt(&self) -> bool {
         (self.state().options & ZX_PORT_BIND_TO_INTERRUPT) != 0
+    }
+
+    /// Returns `true` if any `PortInterruptPacket` is currently queued on this port.
+    #[cfg(ktest)]
+    pub(super) fn has_queued_interrupt_packets(&self) -> bool {
+        ksync::lock!(let guard = self.state().lock_spinlock());
+        !guard.fields().interrupt_packets.is_empty()
     }
 
     // Not inlined: acquiring the port lock and tearing down packets/observers would otherwise
@@ -1800,7 +1755,7 @@ impl PortDispatcher {
     /// (i.e. is a non-ephemeral packet to which `maybe_reap_locked` has transferred observer
     /// ownership by setting `port_packet.observer`), `port_packet` is freed when this returns
     /// `true` and must not be accessed afterwards.
-    pub unsafe fn cancel_queued_packet(&self, port_packet: *mut PortPacket) -> bool {
+    pub(super) unsafe fn cancel_queued_packet(&self, port_packet: *mut PortPacket) -> bool {
         self.state().canary.assert();
 
         ksync::lock!(let mut guard = self.state().lock_lock());
@@ -1859,7 +1814,7 @@ impl PortDispatcher {
                 let mut fields = guard.as_mut().fields_mut();
                 let mut cursor = fields.observers.as_mut().cursor_front_mut();
                 while let Some(obs) = cursor.get() {
-                    debug_assert!(core::ptr::eq(self.as_ffi(), RefPtr::as_ptr(&obs.port)));
+                    debug_assert!(core::ptr::eq(self, RefPtr::as_ptr(&obs.port)));
                     if obs.matches_key(key) {
                         // SAFETY: `guard` proves `lock` is held, which guards the packet type
                         // field `cancel` writes.
@@ -2035,10 +1990,7 @@ mod tests {
         ///
         /// `allocator` must point to the `allocator` field at offset 0 of a valid
         /// `CountingPortAllocator`.
-        unsafe extern "C" fn counting_free(
-            allocator: *const PortAllocator,
-            _packet: NonNull<PortPacket>,
-        ) {
+        unsafe fn counting_free(allocator: *const PortAllocator, _packet: NonNull<PortPacket>) {
             // SAFETY: Guaranteed by caller.
             let state = unsafe { &*allocator.cast::<CountingPortAllocator>() };
             state.free_count.set(state.free_count.get() + 1);
@@ -2364,7 +2316,7 @@ mod tests {
         /// # Safety
         ///
         /// `allocator` must point to the `allocator` field at offset 0 of a valid `FreeContext`.
-        unsafe extern "C" fn on_free(allocator: *const PortAllocator, packet: NonNull<PortPacket>) {
+        unsafe fn on_free(allocator: *const PortAllocator, packet: NonNull<PortPacket>) {
             // SAFETY: `allocator` is the `allocator` field at offset 0 of a valid `FreeContext`.
             let state = unsafe { &*allocator.cast::<FreeContext<'_>>() };
             state.freed.set(state.freed.get() + 1);

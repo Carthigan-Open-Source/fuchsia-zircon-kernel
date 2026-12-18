@@ -14,17 +14,8 @@ use zx_status::Status;
 use zx_types::{ZX_DEFAULT_IOMMU_RIGHTS, ZX_OBJ_TYPE_IOMMU, zx_rights_t};
 
 use super::KernelHandle;
-use super::dispatcher::impl_dispatcher_facade_with_state;
-use super::iommu_dispatcher_ffi::cpp_iommu_dispatcher_create;
+use super::dispatcher::define_dispatcher;
 use crate::iommu::Iommu;
-
-use object_constants_rs as object_constants;
-
-zr::static_assert_size_and_align!(
-    IommuDispatcherState,
-    object_constants::kIommuDispatcherStateSize,
-    object_constants::kIommuDispatcherStateAlign,
-);
 
 define_kcounter!(DISPATCHER_IOMMU_CREATE_COUNT, "dispatcher.iommu.create", Sum);
 define_kcounter!(DISPATCHER_IOMMU_DESTROY_COUNT, "dispatcher.iommu.destroy", Sum);
@@ -32,7 +23,6 @@ define_kcounter!(DISPATCHER_IOMMU_DESTROY_COUNT, "dispatcher.iommu.destroy", Sum
 /// Internal state storage for `IommuDispatcher`.
 #[guarded]
 #[pin_data(PinnedDrop)]
-#[repr(C)]
 pub struct IommuDispatcherState {
     /// Magic canary value validating structural integrity.
     canary: Canary<{ fbl::magic(b"IOMM") }>,
@@ -47,14 +37,11 @@ pub struct IommuDispatcherState {
 
 impl IommuDispatcherState {
     /// Initializes the `IommuDispatcherState`.
-    pub fn init(
-        _dispatcher: *const IommuDispatcher,
-        iommu: &Iommu,
-    ) -> impl PinInit<Self, core::convert::Infallible> {
+    fn init(iommu: Iommu) -> impl PinInit<Self, core::convert::Infallible> {
         DISPATCHER_IOMMU_CREATE_COUNT.add(1);
         pin_init!(Self {
             canary: Canary::new(),
-            iommu: iommu.clone(),
+            iommu,
             lock <- KMutex::init(),
         })
     }
@@ -74,11 +61,10 @@ impl PinnedDrop for IommuDispatcherState {
     }
 }
 
-impl_dispatcher_facade_with_state!(
+define_dispatcher!(
     pub struct IommuDispatcher,
     IommuDispatcherState,
-    ZX_OBJ_TYPE_IOMMU,
-    object_constants::kIommuDispatcherStateOffset
+    ZX_OBJ_TYPE_IOMMU
 );
 
 impl IommuDispatcher {
@@ -105,11 +91,9 @@ impl IommuDispatcher {
         desc: Box<[u8]>,
     ) -> Result<(KernelHandle<Self>, zx_rights_t), Status> {
         let iommu = Iommu::create(type_param, &desc)?;
-        // SAFETY: `cpp_iommu_dispatcher_create` initializes `handle` on success.
-        let handle =
-            unsafe { KernelHandle::create(|out| cpp_iommu_dispatcher_create(&iommu, out)) }
-                .inspect_err(|_| iommu.abandon_create())?;
-        Ok((handle, ZX_DEFAULT_IOMMU_RIGHTS))
+        let disp = Self::alloc_with_state(0, |_, _| IommuDispatcherState::init(iommu.clone()))
+            .inspect_err(|_| iommu.abandon_create())?;
+        Ok((KernelHandle::new(disp), ZX_DEFAULT_IOMMU_RIGHTS))
     }
 
     /// Returns a reference to the underlying `Iommu`.

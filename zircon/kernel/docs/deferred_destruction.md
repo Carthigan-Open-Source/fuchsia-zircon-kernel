@@ -36,8 +36,8 @@ allocation in C++ classes. It contains a single `next` word:
 * `null` (`0`) when the object is the tail of a `DeferredDeleteScope`.
 * A tagged pointer to the next queued object otherwise.
 
-In the 40-byte Rust `Dispatcher` (embedded in C++ concrete dispatchers via
-`DispatcherStorage`) the node occupies the word that the list node of the
+In the 40-byte Rust `Dispatcher` (embedded at offset 0 in each concrete Rust
+dispatcher struct) the node occupies the word that the list node of the
 previous per-thread deleter used without adding size overhead, and in `VmObject`
 it replaces the embedded word of the previous deferred deleter, so
 `sizeof(VmObject)` is unchanged. Debug assertions verify that nodes are never
@@ -113,10 +113,11 @@ asynchronous work items:
 * DPC worker callbacks (`DpcQueue::do_work` in `zircon/kernel/kernel/dpc.rs`).
 * Pending thread-signal handlers (`process_pending_signals` /
   `process_pending_signals_slow` in `zircon/kernel/kernel/thread/signals.rs` around
+  `ThreadDispatcher::dispatch_user_exception_on_job_debugger`,
   `ProcessDispatcher::kill`, `current_do_suspend`, and
   `current_do_sample_stack`).
-* User thread startup (`ThreadDispatcher::StartRoutine` in
-  `zircon/kernel/object/thread_dispatcher.cc`, around the job-debugger and
+* User thread startup (`thread_start_routine` in
+  `zircon/kernel/object/thread_dispatcher.rs`, around the job-debugger and
   `ZX_EXCP_THREAD_STARTING` notifications).
 * Thread exit (`thread::current_exit` in `zircon/kernel/kernel/thread/lifecycle.rs`,
   around `ThreadDispatcher::exiting_current`).
@@ -143,19 +144,19 @@ released.
 
 ### 2. Enqueue at Reference Count Zero
 
-When the last reference to a `Dispatcher` or `VmObject` is dropped from either
-C++ (`fbl::RefPtr<T>`, `KernelHandle<T>`) or Rust (`fbl::RefPtr<T>`),
-`<Dispatcher as Recyclable>::recycle` (invoked directly from Rust or via
-`rust_dispatcher_recycle` from C++) calls `deferred_deleter::enqueue_dispatcher`
-and `VmObject::fbl_recycle()` forwards via `rust_vm_object_recycle` to
-`<VmObject as Recyclable>::recycle` (`deferred_deleter::enqueue_vm_object`). All
-concrete C++ dispatcher classes declare `fbl::Recyclable<Class>` via
-`DECLARE_DISPATCHER(Class)` (with `MemoryStallEventDispatcher` forwarding to
-`EventDispatcher::fbl_recycle()`) so typed `RefPtr<Class>` drops always route
-through deferred recycling. For `VmObject`, both Rust `VmObjectPaged` and Rust
-`VmObjectPhysical` embed `VmObject` at offset 0 and share its single reference
-count; the C++ `VmObject` facade deletes its constructor and destructor, and
-both concrete types' Rust `Recyclable` implementations forward to
+When the last reference to a `Dispatcher` or `VmObject` is dropped,
+`<Dispatcher as Recyclable>::recycle` calls
+`deferred_deleter::enqueue_dispatcher`, and `VmObject::fbl_recycle()` forwards
+via `rust_vm_object_recycle` to `<VmObject as Recyclable>::recycle`
+(`deferred_deleter::enqueue_vm_object`). All concrete Rust dispatcher structs
+embed `Dispatcher` at offset 0 (with `MemoryStallEventDispatcher` embedding
+`EventDispatcher` at offset 0) and forward their `Recyclable::recycle`
+implementations to `<Dispatcher as Recyclable>::recycle` so typed `RefPtr<T>`
+drops always route through deferred recycling. For `VmObject`, both Rust
+`VmObjectPaged` and Rust `VmObjectPhysical` embed `VmObject` at offset 0 and
+share its single reference count; the C++ `VmObject` facade deletes its
+constructor and destructor, and both concrete types' Rust `Recyclable`
+implementations forward to
 `<VmObject as Recyclable>::recycle` so typed derived drops enqueue through a
 single cold entry point rather than destroying directly.
 
@@ -190,7 +191,7 @@ while keeping the scope registered on `Thread`:
    builds (and updating `tail` back to `&head` if the queue becomes empty).
 2. Destroy the object according to the pointer's `DeferredDeleteKind` tag. A
    `Dispatcher` is destroyed by `Dispatcher::destroy_deferred`, which dispatches
-   concrete C++ `delete` by `DispatcherKind`. A `VmObject` is destroyed by
+   concrete destruction by `DispatcherKind`. A `VmObject` is destroyed by
    `VmObject::destroy_deferred`, which dispatches by `is_paged()` to
    `VmObjectPaged::destroy_deferred` or `VmObjectPhysical::destroy_deferred`
    without re-entering `fbl_recycle()`.
@@ -232,7 +233,7 @@ frames must leave no scope installed and no object queued. Where the path owns
 the scope, a lexical block bounds it, so the scope drains and detaches (with
 interrupts enabled) at the closing brace, before the non-returning call:
 
-* `ThreadDispatcher::StartRoutine` (`zircon/kernel/object/thread_dispatcher.cc`)
+* `thread_start_routine` (`zircon/kernel/object/thread_dispatcher.rs`)
   closes the block around its debugger notifications before it disables
   interrupts and enters user mode.
 * `process_pending_signals_slow` (`zircon/kernel/kernel/thread/signals.rs`) closes the

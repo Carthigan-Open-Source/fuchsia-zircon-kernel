@@ -5,7 +5,6 @@
 // https://opensource.org/licenses/MIT
 
 use super::handle::KernelHandle;
-use super::vm_address_region_dispatcher_ffi::cpp_vmar_dispatcher_create;
 use crate::counters::define_kcounter;
 use crate::kernel::types::VAddr;
 use crate::ksync_kernel::TrackedCriticalMutex;
@@ -21,7 +20,6 @@ use crate::vm::vm_object::{VmObject, VmObjectInterface};
 use core::hint;
 use fbl::{Canary, NameArray, RefPtr};
 use ksync::{KMutex, guarded};
-use object_constants_rs as object_constants;
 use pin_init::{PinInit, pin_data, pin_init, pinned_drop};
 use zx_status::Status;
 use zx_types::{
@@ -34,12 +32,6 @@ use zx_types::{
     ZX_VMAR_OP_COMMIT, ZX_VMAR_OP_DECOMMIT, ZX_VMAR_OP_DONT_NEED, ZX_VMAR_OP_MAP_RANGE,
     ZX_VMAR_OP_PREFETCH, ZX_VMAR_OP_ZERO, zx_info_vmar_t, zx_rights_t,
 };
-
-zr::static_assert_size_and_align!(
-    VmAddressRegionDispatcherState,
-    object_constants::kVmAddressRegionDispatcherStateSize,
-    object_constants::kVmAddressRegionDispatcherStateAlign,
-);
 
 define_kcounter!(DISPATCHER_VMAR_CREATE_COUNT, "dispatcher.vmar.create", Sum);
 define_kcounter!(DISPATCHER_VMAR_DESTROY_COUNT, "dispatcher.vmar.destroy", Sum);
@@ -104,7 +96,6 @@ fn split_syscall_flags(
 /// Internal state storage for `VmAddressRegionDispatcher`.
 #[guarded]
 #[pin_data(PinnedDrop)]
-#[repr(C)]
 pub struct VmAddressRegionDispatcherState {
     canary: Canary<{ fbl::magic(b"VARD") }>,
     /// Safety invariant: `vmar` belongs to a user (`is_user()`) or guest-physical
@@ -117,8 +108,7 @@ pub struct VmAddressRegionDispatcherState {
 
 impl VmAddressRegionDispatcherState {
     /// Initializes the `VmAddressRegionDispatcherState`.
-    pub(super) fn init(
-        _dispatcher: *const VmAddressRegionDispatcher,
+    fn init(
         vmar: RefPtr<VmAddressRegion>,
         base_arch_mmu_flags: ArchMmuFlags,
     ) -> impl PinInit<Self, core::convert::Infallible> {
@@ -142,11 +132,10 @@ impl PinnedDrop for VmAddressRegionDispatcherState {
     }
 }
 
-crate::object::dispatcher::impl_dispatcher_facade_with_state!(
+crate::object::dispatcher::define_dispatcher!(
     pub struct VmAddressRegionDispatcher,
     VmAddressRegionDispatcherState,
-    ZX_OBJ_TYPE_VMAR,
-    object_constants::kVmAddressRegionDispatcherStateOffset
+    ZX_OBJ_TYPE_VMAR
 );
 
 impl VmAddressRegionDispatcher {
@@ -189,20 +178,11 @@ impl VmAddressRegionDispatcher {
             vmar_rights |= ZX_RIGHT_EXECUTE;
         }
 
-        // SAFETY: `RefPtr::into_raw(vmar)` transfers ownership of `vmar` to
-        // `cpp_vmar_dispatcher_create`, which adopts it into `fbl::RefPtr<VmAddressRegion>` and
-        // initializes `out` on `ZX_OK`.
-        let new_handle = unsafe {
-            KernelHandle::create(|out| {
-                cpp_vmar_dispatcher_create(
-                    RefPtr::into_raw(vmar).cast_mut(),
-                    base_arch_mmu_flags,
-                    out,
-                )
-            })
-        }?;
+        let disp = Self::alloc_with_state(0, |_, _| {
+            VmAddressRegionDispatcherState::init(vmar, base_arch_mmu_flags)
+        })?;
 
-        Ok((new_handle, vmar_rights))
+        Ok((KernelHandle::new(disp), vmar_rights))
     }
 
     /// Returns a reference to the underlying `VmAddressRegion`.

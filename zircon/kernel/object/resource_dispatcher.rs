@@ -11,7 +11,7 @@ use core::convert::Infallible;
 use core::ffi::CStr;
 use core::mem::MaybeUninit;
 use core::pin::Pin;
-use core::ptr;
+use core::ptr::{self, NonNull};
 use fbl::{
     Canary, DoublyLinkedList, DoublyLinkedListContainable, DoublyLinkedListNode, RefPtr, UniquePtr,
 };
@@ -20,9 +20,6 @@ use init::LkInitLevel;
 use kprint::kprintln;
 use ksync::{KCell, KMutex, KMutexGuard, LockToken, PhantomMutex, guarded, kcell_init, lock};
 use lazy_init::{LazyInit, NoCheck};
-use object_constants_rs::{
-    kResourceDispatcherStateAlign, kResourceDispatcherStateOffset, kResourceDispatcherStateSize,
-};
 use page;
 use pin_init::{
     InPlaceWrite as _, PinInit, pin_data, pin_init, pin_init_array_from_fn, pinned_drop,
@@ -38,7 +35,7 @@ use zx_types::{
 };
 
 use super::KernelHandle;
-use super::resource_dispatcher_ffi::cpp_resource_dispatcher_create;
+use super::dispatcher::{Dispatcher, free_exposed};
 
 type Region = region_alloc::Region<TrackedMutex>;
 type RegionAllocator = region_alloc::RegionAllocator<TrackedMutex>;
@@ -74,12 +71,6 @@ fn kind_to_string(kind: zx_rsrc_kind_t) -> &'static str {
     assert!(kind < ZX_RSRC_KIND_COUNT);
     KIND_LABELS[kind as usize]
 }
-
-zr::static_assert_size_and_align!(
-    ResourceDispatcherState,
-    kResourceDispatcherStateSize,
-    kResourceDispatcherStateAlign,
-);
 
 /// Bookkeeping and allocator storage for resources.
 #[guarded]
@@ -195,7 +186,6 @@ fn get_region_pool(token: &mut LockToken<'_, ResourcesLock>) -> Result<RefPtr<Re
 /// Internal state storage for `ResourceDispatcher`.
 #[guarded]
 #[pin_data(PinnedDrop)]
-#[repr(C)]
 pub struct ResourceDispatcherState {
     canary: Canary<{ fbl::magic(b"RSRC") }>,
 
@@ -215,31 +205,30 @@ pub struct ResourceDispatcherState {
     name: [u8; ZX_MAX_NAME_LEN],
 }
 
+// SAFETY:
+// - `canary`, `kind`, `flags`, `base`, `size`, and `name` are immutable after initialization and
+//   `Send + Sync`, and `lock` is `Send + Sync`.
+// - `node` is exclusively synchronized by `ResourcesLock`, and `storage` points to a
+//   `ResourceStorage` that outlives this dispatcher and is synchronized by `ResourcesLock`.
+// - `exclusive_region` is owned exclusively and contains no thread-local state.
+// - `PinnedDrop::drop` runs only at refcount 0 on a deferred-deletion thread after
+//   `ResourceDispatcher::unlink` has removed `node` from `ResourceStorage::resource_list`,
+//   checking `!node.in_container()`, updating atomic kcounters, and dropping `exclusive_region`
+//   with no thread-local affinity.
+unsafe impl Send for ResourceDispatcherState {}
+// SAFETY: See `Send` above; immutable fields and `lock` are `Sync`, and all shared accesses to
+// mutable state are synchronized by `ResourcesLock` or `lock`.
+unsafe impl Sync for ResourceDispatcherState {}
+
 impl ResourceDispatcherState {
     /// Initializes a `ResourceDispatcherState`.
-    ///
-    /// # Safety
-    ///
-    /// - `storage` must point to a valid `ResourceStorage` instance.
-    /// - If `region` is non-null, it must be an exclusively owned raw pointer from
-    ///   `UniquePtr::into_raw`.
-    /// - If `name` is non-null and `name_size > 0`, `name` must point to `name_size` bytes of
-    ///   readable memory.
-    #[allow(clippy::too_many_arguments)]
-    #[inline]
-    pub fn init(
-        _dispatcher: *const ResourceDispatcher,
-        kind: zx_rsrc_kind_t,
-        base: u64,
-        size: usize,
-        flags: u32,
-        name: *const core::ffi::c_char,
-        name_size: usize,
-        storage: *mut ResourceStorage,
-        region: *mut Region,
+    fn init(
+        params: ResourceParams<'_>,
+        storage: *const ResourceStorage,
+        exclusive_region: Option<UniquePtr<Region>>,
     ) -> impl PinInit<Self, core::convert::Infallible> {
         DISPATCHER_RESOURCE_CREATE_COUNT.add(1);
-        match kind {
+        match params.kind {
             ZX_RSRC_KIND_MMIO => MMIO_RESOURCE_CREATED.add(1),
             ZX_RSRC_KIND_IRQ => IRQ_RESOURCE_CREATED.add(1),
             ZX_RSRC_KIND_IOPORT => IOPORT_RESOURCE_CREATED.add(1),
@@ -248,29 +237,18 @@ impl ResourceDispatcherState {
             _ => {}
         }
 
-        let exclusive_region = if region.is_null() {
-            None
-        } else {
-            // SAFETY: `region` was created via `UniquePtr::into_raw` and passed in exclusively.
-            Some(unsafe { UniquePtr::from_raw(region) })
-        };
-
         let mut name_buf = [0u8; ZX_MAX_NAME_LEN];
-        if !name.is_null() && name_size > 0 {
-            // SAFETY: Caller guarantees `name` is valid for `name_size` bytes if non-null.
-            let name_slice = unsafe { core::slice::from_raw_parts(name.cast::<u8>(), name_size) };
-            let len = name_slice.len().min(ZX_MAX_NAME_LEN - 1);
-            name_buf[..len].copy_from_slice(&name_slice[..len]);
-        }
+        let len = params.name.len().min(ZX_MAX_NAME_LEN - 1);
+        name_buf[..len].copy_from_slice(&params.name[..len]);
 
         pin_init!(Self {
             canary: Canary::new(),
             node: DoublyLinkedListNode::new(),
             lock <- KMutex::init(),
-            kind,
-            flags,
-            base,
-            size,
+            kind: params.kind,
+            flags: params.flags,
+            base: params.base,
+            size: params.size,
             storage,
             exclusive_region,
             name: name_buf,
@@ -293,11 +271,10 @@ impl PinnedDrop for ResourceDispatcherState {
     }
 }
 
-crate::object::dispatcher::impl_dispatcher_facade_with_state!(
+crate::object::dispatcher::define_dispatcher!(
     pub struct ResourceDispatcher,
     ResourceDispatcherState,
-    ZX_OBJ_TYPE_RESOURCE,
-    kResourceDispatcherStateOffset
+    ZX_OBJ_TYPE_RESOURCE
 );
 
 impl ResourceDispatcher {
@@ -342,21 +319,52 @@ struct ResourceParams<'a> {
 }
 
 impl ResourceDispatcher {
+    /// Destroys and frees a [`ResourceDispatcher`] from [`Dispatcher::destroy_deferred`].
+    ///
+    /// Unlinks `this` from [`ResourceStorage::resource_list`] before dropping and freeing storage
+    /// so concurrent `resource_list` walkers under `ResourcesLock` cannot observe an active
+    /// `&mut Self`.
+    ///
+    /// # Safety
+    ///
+    /// - `ptr` must be the offset-0 `Dispatcher` pointer of a uniquely owned (`refcount == 0`),
+    ///   unqueued `ResourceDispatcher` allocated via `allocate_exposed`, and is consumed by this
+    ///   call.
+    /// - The calling CPU's current `Thread` pointer must be initialized (after
+    ///   `construct_first_thread` / `create_idle_thread`) in blockable thread context
+    ///   (`!blocking_disallowed()`), with interrupts enabled once the scheduler is active on the
+    ///   calling CPU, and holding no spinlocks, `ChainLockTransaction`, or locks conflicting with
+    ///   `ResourceDispatcher` teardown (including `ResourcesLock`).
+    /// - Any `DeferredDeleteScope` installed on the calling thread must have no aliasing Rust
+    ///   references (`&` or `&mut`).
+    #[inline(never)]
+    pub(super) unsafe fn destroy_deferred(ptr: NonNull<Dispatcher>) {
+        let raw = NonNull::<Self>::with_exposed_provenance(ptr.addr());
+        // SAFETY: `raw` is a live, uniquely owned `ResourceDispatcher` at `ref_count == 0` with
+        // full-allocation provenance, `ResourcesLock` is not held, and `unlink` is called once
+        // before `free_exposed`.
+        unsafe { Self::unlink(raw.as_ptr()) };
+        // SAFETY: `raw` has been unlinked from `ResourceStorage::resource_list` so no concurrent
+        // walkers remain, `raw` was allocated via `allocate_exposed::<Self>()`, and per `# Safety`
+        // the caller satisfies the execution-context, lock, and unaliased-`DeferredDeleteScope`
+        // preconditions required by `free_exposed`.
+        unsafe { free_exposed(raw) };
+    }
+
     /// Unlinks `this` from its [`ResourceStorage::resource_list`].
     ///
-    /// Called from `ResourceDispatcher::~ResourceDispatcher()` before [`ResourceDispatcherState`]
-    /// is dropped, while the resource is still a complete shared object that concurrent walks of
-    /// `resource_list` under `ResourcesLock` may reach.
+    /// Called from [`Self::destroy_deferred`] before [`ResourceDispatcherState`] is dropped, while
+    /// the resource is still a complete shared object that concurrent walks of `resource_list`
+    /// under `ResourcesLock` may reach.
     ///
     /// # Safety
     ///
     /// - `this` must be non-null, properly aligned, and point to a valid, live
-    ///   `ResourceDispatcher` with provenance over the entire C++ `ResourceDispatcher` allocation.
-    /// - Must only be called once, from `ResourceDispatcher::~ResourceDispatcher()`
-    ///   (`ref_count == 0`) prior to `rust_resource_dispatcher_state_destroy`, with `ResourcesLock`
-    ///   not held by the calling thread. No un-upgraded `RefPtr` (`RefPtr::from_ref`) may be
-    ///   formed from `this`.
-    pub(super) unsafe fn unlink(this: *mut Self) {
+    ///   `ResourceDispatcher` with provenance over the entire `ResourceDispatcher` allocation.
+    /// - Must only be called once, from [`Self::destroy_deferred`] (`ref_count == 0`) prior to
+    ///   `free_exposed`, with `ResourcesLock` not held by the calling thread. No un-upgraded
+    ///   `RefPtr` (`RefPtr::from_ref`) may be formed from `this`.
+    unsafe fn unlink(this: *mut Self) {
         // SAFETY: Caller guarantees `this` points to a valid, live `ResourceDispatcher` whose
         // state has not yet begun destruction.
         let storage_ptr = unsafe { (*this).state().storage };
@@ -497,38 +505,20 @@ impl ResourceDispatcher {
         token: &mut LockToken<'_, ResourcesLock>,
         exclusive_region: Option<UniquePtr<Region>>,
     ) -> Result<(KernelHandle<Self>, zx_rights_t), Status> {
-        let region_raw = exclusive_region.map_or(ptr::null_mut(), UniquePtr::into_raw);
+        let disp = Self::alloc_with_state(0, |_, _| {
+            ResourceDispatcherState::init(params, ptr::from_ref(storage), exclusive_region)
+        })?;
+        let handle = KernelHandle::new(disp);
 
-        // SAFETY: `cpp_resource_dispatcher_create` allocates and constructs a `ResourceDispatcher`
-        // in C++ using the provided parameters. If creation succeeds, `handle` is tracked in
-        // `storage.resource_list`; if creation fails, `region_raw` is reclaimed.
-        let handle = unsafe {
-            let handle = KernelHandle::create(|out| {
-                cpp_resource_dispatcher_create(
-                    params.kind,
-                    params.base,
-                    params.size,
-                    params.flags,
-                    params.name.as_ptr().cast(),
-                    params.name.len(),
-                    ptr::from_ref(storage).cast_mut(),
-                    region_raw,
-                    out,
-                )
-            })
-            .inspect_err(|_| {
-                if !region_raw.is_null() {
-                    let _ = UniquePtr::from_raw(region_raw);
-                }
-            })?;
-
+        // SAFETY: `ResourcesLock` is held via `token`, `handle` was freshly allocated via
+        // `allocate_exposed`, is not linked in any list yet, and `destroy_deferred` unlinks it
+        // under `ResourcesLock` before freeing.
+        unsafe {
             storage
                 .guard_mu_mut(token)
                 .resource_list_mut()
                 .push_back_raw(RefPtr::as_ptr(handle.dispatcher()).cast_mut());
-
-            handle
-        };
+        }
 
         Ok((handle, ZX_DEFAULT_RESOURCE_RIGHTS))
     }

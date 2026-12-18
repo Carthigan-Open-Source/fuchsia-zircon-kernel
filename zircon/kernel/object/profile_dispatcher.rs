@@ -5,7 +5,6 @@
 // https://opensource.org/licenses/MIT
 
 use crate::ksync_kernel::TrackedCriticalMutex;
-use core::ffi::c_void;
 use fbl::Canary;
 use ksync::{KMutex, guarded};
 use pin_init::{PinInit, pin_data, pin_init, pinned_drop};
@@ -18,7 +17,6 @@ use zx_types::{
 };
 
 use super::KernelHandle;
-use super::profile_dispatcher_ffi::cpp_profile_dispatcher_create;
 use super::thread_dispatcher::ThreadDispatcher;
 use super::vm_address_region_dispatcher::{MemoryPriority, VmAddressRegionDispatcher};
 use crate::counters;
@@ -28,14 +26,6 @@ use crate::kernel::scheduler_state::{
 };
 use crate::kernel::types::cpu_mask_t;
 use crate::platform_rs::timer::DurationMono;
-
-use object_constants_rs as object_constants;
-
-zr::static_assert_size_and_align!(
-    ProfileDispatcherState,
-    object_constants::kProfileDispatcherStateSize,
-    object_constants::kProfileDispatcherStateAlign,
-);
 
 counters::define_kcounter!(DISPATCHER_PROFILE_CREATE_COUNT, "dispatcher.profile.create", Sum);
 counters::define_kcounter!(DISPATCHER_PROFILE_DESTROY_COUNT, "dispatcher.profile.destroy", Sum);
@@ -176,7 +166,6 @@ fn parse_profile_info(info: &zx_profile_info_t) -> Result<ParsedProfileInfo, Sta
 
 #[guarded]
 #[pin_data(PinnedDrop)]
-#[repr(C)]
 pub struct ProfileDispatcherState {
     canary: Canary<{ fbl::magic(b"PROF") }>,
 
@@ -189,21 +178,9 @@ pub struct ProfileDispatcherState {
 }
 
 impl ProfileDispatcherState {
-    /// Initializes a `ProfileDispatcherState` from a pointer to `Option<ParsedProfileInfo>`.
-    ///
-    /// # Safety
-    ///
-    /// `parsed_info` must point to a valid `Some(ParsedProfileInfo)`.
-    pub(super) unsafe fn init(
-        _dispatcher: *const ProfileDispatcher,
-        parsed_info: *mut c_void,
-    ) -> impl PinInit<Self, core::convert::Infallible> {
-        // SAFETY: `parsed_info` points to `Some(ParsedProfileInfo)` on
-        // `ProfileDispatcher::create`'s stack and is consumed at most once.
-        let ParsedProfileInfo { profile, cpu_mask, memory_priority } =
-            unsafe { (*parsed_info.cast::<Option<ParsedProfileInfo>>()).take() }
-                .expect("pre-parsed profile info");
-
+    /// Initializes a `ProfileDispatcherState` from parsed profile parameters.
+    fn init(parsed: ParsedProfileInfo) -> impl PinInit<Self, core::convert::Infallible> {
+        let ParsedProfileInfo { profile, cpu_mask, memory_priority } = parsed;
         DISPATCHER_PROFILE_CREATE_COUNT.add(1);
 
         pin_init!(Self {
@@ -223,11 +200,10 @@ impl PinnedDrop for ProfileDispatcherState {
     }
 }
 
-super::dispatcher::impl_dispatcher_facade_with_state!(
+super::dispatcher::define_dispatcher!(
     pub struct ProfileDispatcher,
     ProfileDispatcherState,
-    ZX_OBJ_TYPE_PROFILE,
-    object_constants::kProfileDispatcherStateOffset
+    ZX_OBJ_TYPE_PROFILE
 );
 
 impl ProfileDispatcher {
@@ -251,13 +227,9 @@ impl crate::object::DispatcherImpl for ProfileDispatcher {
 
 impl ProfileDispatcher {
     pub fn create(info: &zx_profile_info_t) -> Result<(KernelHandle<Self>, zx_rights_t), Status> {
-        let mut parsed = Some(parse_profile_info(info)?);
-        let parsed_ptr = (&raw mut parsed).cast::<c_void>();
-        // SAFETY: `cpp_profile_dispatcher_create` forwards `parsed_ptr` to
-        // `ProfileDispatcherState::init` and initializes `handle` on success.
-        let handle =
-            unsafe { KernelHandle::create(|out| cpp_profile_dispatcher_create(parsed_ptr, out)) }?;
-        Ok((handle, ZX_DEFAULT_PROFILE_RIGHTS))
+        let parsed = parse_profile_info(info)?;
+        let disp = Self::alloc_with_state(0, |_, _| ProfileDispatcherState::init(parsed))?;
+        Ok((KernelHandle::new(disp), ZX_DEFAULT_PROFILE_RIGHTS))
     }
 
     pub fn apply_profile_to_thread(&self, thread: &ThreadDispatcher) -> Result<(), Status> {
