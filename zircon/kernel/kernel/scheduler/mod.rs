@@ -2090,16 +2090,11 @@ impl Scheduler {
         }
     }
 
-    fn trace_processing_rate(
-        &self,
-        rate: SchedProcessingRate,
-        boot_ticks: zx_types::zx_instant_boot_ticks_t,
-    ) {
+    fn trace_processing_rate_now(&self, rate: SchedProcessingRate) {
         let cpu = self.this_cpu();
-        ktrace::cpu_counter_timestamp!(
+        ktrace::cpu_counter!(
             "kernel:power",
             "Rate",
-            ktrace::InstantBootTicks(boot_ticks),
             cpu as u64,
             "CPU" => Self::round_1000(rate)
         );
@@ -3678,19 +3673,24 @@ impl core::fmt::Write for RawFileWriter {
     }
 }
 
-/// Emits the current processing rate (`kernel:power` `Rate`) and constant (deadline) demand
+/// Emits the starting per-domain power counters (`kernel:power` `CpuMask`), legacy per-CPU
+/// processing rate (`kernel:power` `Rate`), and constant (deadline) demand
 /// (`kernel:sched-demand-deadline` `Demand:Constant`) of every active CPU.
 ///
 /// The scheduler otherwise emits these counters only when they change, so a trace would have no
-/// value for a CPU until its first change. KTrace calls this when a trace session starts or changes
-/// categories, so each counter has a known value from the start of the trace.
+/// value for a domain or CPU until its first change. KTrace calls this when a trace session starts
+/// or changes categories, so each counter has a known value from the start of the trace.
 ///
-/// Takes no scheduler locks.
+/// Must be called with interrupts enabled and no scheduler `queue_lock_` held.
 pub fn report_starting_cpu_counters() {
-    if !(ktrace::category_enabled!("kernel:power")
-        || ktrace::category_enabled!("kernel:sched-demand-deadline"))
-    {
+    let trace_power = ktrace::category_enabled!("kernel:power");
+    let trace_demand = ktrace::category_enabled!("kernel:sched-demand-deadline");
+    if !(trace_power || trace_demand) {
         return;
+    }
+
+    if trace_power {
+        power::report_starting_power_domains();
     }
 
     // This runs `report` on each CPU in an IPI. It emits that CPU's `Rate` and `Demand:Constant`
@@ -3698,11 +3698,12 @@ pub fn report_starting_cpu_counters() {
     // changes concurrently being emitted with a later timestamp than the change's own event,
     // making the old value look current:
     //
-    // - `Rate` changes either during the CPU's own reschedule (which timestamps its event before
-    //   storing the new value, with interrupts disabled so the IPI runs strictly before or after)
-    //   or remotely in `update_active_power_level_inner` while this CPU is idle (which timestamps
-    //   its `Rate` event after storing `exported_processing_rate`, so in practice it sorts after
-    //   an event emitted here with the old value).
+    // - `Rate` changes either during the CPU's own reschedule (`update_processing_rate`, which
+    //   timestamps its event after storing `exported_processing_rate`, with interrupts disabled so
+    //   the IPI runs strictly before or after) or remotely in `update_active_power_level_inner`
+    //   while this CPU is idle (which timestamps its `Rate` event after storing
+    //   `exported_processing_rate`, so in practice it sorts after an event emitted here with the
+    //   old value).
     // - `Demand:Constant` can change from another CPU, but its event is timestamped after the new
     //   value is stored, so in practice it sorts after an event emitted here with the old value.
     let report = || {

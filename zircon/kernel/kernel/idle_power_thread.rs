@@ -3974,6 +3974,7 @@ mod tests {
         control_interface: ControlInterface::CpuDriver,
         control_argument: 0,
         processing_rate: 1_000,
+        frequency_khz: 0,
         active_power_nw: 1_000_000,
         static_power_nw: 100_000,
         diagnostic_name: "p0",

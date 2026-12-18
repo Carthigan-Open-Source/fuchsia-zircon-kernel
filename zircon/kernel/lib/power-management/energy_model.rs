@@ -168,6 +168,8 @@ pub struct ActivePowerLevelConfig<'a> {
     pub options: u64,
     /// Non-zero processing rate associated with this active OPP.
     pub processing_rate: u64,
+    /// Nominal clock frequency in kilohertz (kHz), or `0` if unspecified.
+    pub frequency_khz: u32,
     /// Active power consumption in nanowatts while executing at this OPP.
     pub active_power_nw: u64,
     /// Steady-state static leakage power in nanowatts while clock-gated at this OPP's rail voltage.
@@ -258,6 +260,8 @@ pub struct ActivePowerLevel {
     power_cost_nw_per_rate: u64,
     /// Diagnostic name.
     name: NameArray<ZX_MAX_NAME_LEN>,
+    /// Nominal clock frequency in kilohertz (kHz), or `0` if unspecified.
+    frequency_khz: u32,
     /// Sorted 0-based index of this level in its owning [`EnergyModel::active_levels`] slice.
     level: u8,
 }
@@ -319,6 +323,7 @@ impl ActivePowerLevel {
             static_power_nw: config.static_power_nw,
             power_cost_nw_per_rate,
             name,
+            frequency_khz: config.frequency_khz,
             level: level_index,
         }
     }
@@ -327,6 +332,12 @@ impl ActivePowerLevel {
     #[inline]
     pub const fn processing_rate(&self) -> ProcessingRate {
         self.processing_rate
+    }
+
+    /// Nominal clock frequency in kilohertz (kHz), or `0` if unspecified.
+    #[inline]
+    pub const fn frequency_khz(&self) -> u32 {
+        self.frequency_khz
     }
 
     /// Active power consumption in nanowatts while executing at this level.
@@ -399,6 +410,7 @@ impl Default for ActivePowerLevel {
             static_power_nw: 0,
             power_cost_nw_per_rate: 0,
             name: NameArray::EMPTY,
+            frequency_khz: 0,
             level: 0,
         }
     }
@@ -886,6 +898,7 @@ impl EnergyModel {
             let res = active_configs.push_back(ActivePowerLevelConfig {
                 options: 0,
                 processing_rate: step * 10,
+                frequency_khz: (step as u32) * 100_000,
                 active_power_nw: step * 100,
                 static_power_nw: step * 10,
                 control_interface: ControlInterface::CpuDriver,
@@ -1545,11 +1558,12 @@ impl PowerDomainSet {
                 let name = core::str::from_utf8(active_level.name()).unwrap_or("<invalid>");
                 kprintln!(
                     concat!(
-                        "    {:3u}. rate={:<8s} active={:10u} nw static={:10u} nw",
+                        "    {:3u}. rate={:<8s} freq={:u} khz active={:10u} nw static={:10u} nw",
                         " cost={:10u} nw/rate control={:s}({:#x}) name={:s}",
                     ),
                     index,
                     rate.as_str(),
+                    active_level.frequency_khz(),
                     active_level.active_power_nw(),
                     active_level.static_power_nw(),
                     active_level.power_cost_nw_per_rate(),
@@ -1715,6 +1729,7 @@ mod tests {
         let default_level = ActivePowerLevel::default();
         assert_eq!(default_level.level(), 0);
         assert_eq!(default_level.processing_rate().raw_value(), 0);
+        assert_eq!(default_level.frequency_khz(), 0);
         assert_eq!(default_level.active_power_nw(), 0);
         assert_eq!(default_level.static_power_nw(), 0);
         assert_eq!(default_level.power_cost_nw_per_rate(), 0);
@@ -1727,6 +1742,7 @@ mod tests {
         let desc = ActivePowerLevelConfig {
             options: 0,
             processing_rate: 456,
+            frequency_khz: 1_500_000,
             active_power_nw: 789_000,
             static_power_nw: 12_300,
             control_interface: ControlInterface::CpuDriver,
@@ -1737,6 +1753,7 @@ mod tests {
         let level = ActivePowerLevel::new(0, &desc, ActivePowerLevel::USER_PROCESSING_RATE_SCALE);
 
         assert_eq!(level.level(), 0);
+        assert_eq!(level.frequency_khz(), desc.frequency_khz);
         assert_eq!(
             level.processing_rate().raw_value(),
             ActivePowerLevel::to_processing_rate(
@@ -1865,6 +1882,7 @@ mod tests {
             ActivePowerLevelConfig {
                 options: 0,
                 processing_rate: 4,
+                frequency_khz: 2_000_000,
                 active_power_nw: 100,
                 static_power_nw: 3_000_000,
                 control_interface: ControlInterface::CpuDriver,
@@ -1874,6 +1892,7 @@ mod tests {
             ActivePowerLevelConfig {
                 options: 0,
                 processing_rate: 2,
+                frequency_khz: 1_000_000,
                 active_power_nw: 50,
                 static_power_nw: 1_800_000,
                 control_interface: ControlInterface::CpuDriver,
@@ -1883,6 +1902,7 @@ mod tests {
             ActivePowerLevelConfig {
                 options: 0,
                 processing_rate: 4,
+                frequency_khz: 1_800_000,
                 active_power_nw: 80,
                 static_power_nw: 1_500_000,
                 control_interface: ControlInterface::CpuDriver,
@@ -2024,6 +2044,7 @@ mod tests {
             ActivePowerLevelConfig {
                 options: 0,
                 processing_rate: 3,
+                frequency_khz: 0,
                 active_power_nw: 30,
                 static_power_nw: 3,
                 control_interface: ControlInterface::CpuDriver,
@@ -2033,6 +2054,7 @@ mod tests {
             ActivePowerLevelConfig {
                 options: 0,
                 processing_rate: 1,
+                frequency_khz: 0,
                 active_power_nw: 10,
                 static_power_nw: 1,
                 control_interface: ControlInterface::CpuDriver,
@@ -2042,6 +2064,7 @@ mod tests {
             ActivePowerLevelConfig {
                 options: 0,
                 processing_rate: 2,
+                frequency_khz: 0,
                 active_power_nw: 20,
                 static_power_nw: 2,
                 control_interface: ControlInterface::CpuDriver,
@@ -2051,6 +2074,7 @@ mod tests {
             ActivePowerLevelConfig {
                 options: 0,
                 processing_rate: 2,
+                frequency_khz: 0,
                 active_power_nw: 20,
                 static_power_nw: 2,
                 control_interface: ControlInterface::CpuDriver,
@@ -2102,6 +2126,7 @@ mod tests {
         let active = [ActivePowerLevelConfig {
             options: 0,
             processing_rate: 100,
+            frequency_khz: 0,
             active_power_nw: 1_000,
             static_power_nw: 100,
             control_interface: ControlInterface::CpuDriver,
@@ -2214,6 +2239,7 @@ mod tests {
             ActivePowerLevelConfig {
                 options: 0,
                 processing_rate: 4,
+                frequency_khz: 0,
                 active_power_nw: 8,
                 static_power_nw: 1,
                 control_interface: ControlInterface::CpuDriver,
@@ -2223,6 +2249,7 @@ mod tests {
             ActivePowerLevelConfig {
                 options: 0,
                 processing_rate: 8,
+                frequency_khz: 0,
                 active_power_nw: 16,
                 static_power_nw: 2,
                 control_interface: ControlInterface::CpuDriver,
@@ -2259,6 +2286,7 @@ mod tests {
             ActivePowerLevelConfig {
                 options: 0,
                 processing_rate: 50,
+                frequency_khz: 0,
                 active_power_nw: 100,
                 static_power_nw: 10,
                 control_interface: ControlInterface::CpuDriver,
@@ -2268,6 +2296,7 @@ mod tests {
             ActivePowerLevelConfig {
                 options: 0,
                 processing_rate: 150,
+                frequency_khz: 0,
                 active_power_nw: 300,
                 static_power_nw: 20,
                 control_interface: ControlInterface::CpuDriver,
@@ -2279,6 +2308,7 @@ mod tests {
             ActivePowerLevelConfig {
                 options: 0,
                 processing_rate: 500,
+                frequency_khz: 0,
                 active_power_nw: 1000,
                 static_power_nw: 50,
                 control_interface: ControlInterface::CpuDriver,
@@ -2288,6 +2318,7 @@ mod tests {
             ActivePowerLevelConfig {
                 options: 0,
                 processing_rate: 1000,
+                frequency_khz: 0,
                 active_power_nw: 2500,
                 static_power_nw: 90,
                 control_interface: ControlInterface::CpuDriver,
@@ -2433,6 +2464,7 @@ mod tests {
             ActivePowerLevelConfig {
                 options: 0,
                 processing_rate: 200,
+                frequency_khz: 2_400_000,
                 active_power_nw: 2_500_000,
                 static_power_nw: 300_000,
                 control_interface: ControlInterface::CpuDriver,
@@ -2442,6 +2474,7 @@ mod tests {
             ActivePowerLevelConfig {
                 options: 0,
                 processing_rate: 100,
+                frequency_khz: 1_200_000,
                 active_power_nw: 1_000_000,
                 static_power_nw: 400_000,
                 control_interface: ControlInterface::CpuDriver,
@@ -2504,7 +2537,9 @@ mod tests {
 
         let slow_opp = &model.active_levels()[0];
         assert_eq!(slow_opp.level(), 0);
+        assert_eq!(slow_opp.frequency_khz(), 1_200_000);
         assert!(slow_opp.name() == &LONG_NAME.as_bytes()[..ZX_MAX_NAME_LEN - 1]);
+        assert_eq!(model.active_levels()[1].frequency_khz(), 2_400_000);
 
         let transition = model.transitions()[0][1];
         assert!(transition.is_valid());
@@ -2532,6 +2567,7 @@ mod tests {
             ActivePowerLevelConfig {
                 options: 0,
                 processing_rate: 100,
+                frequency_khz: 0,
                 active_power_nw: 1000,
                 static_power_nw: 50,
                 control_interface: ControlInterface::CpuDriver,
@@ -2541,6 +2577,7 @@ mod tests {
             ActivePowerLevelConfig {
                 options: 0,
                 processing_rate: 200,
+                frequency_khz: 0,
                 active_power_nw: 2000,
                 static_power_nw: 80,
                 control_interface: ControlInterface::CpuDriver,
@@ -2575,6 +2612,7 @@ mod tests {
         let valid_level = [ActivePowerLevelConfig {
             options: 0,
             processing_rate: 100,
+            frequency_khz: 0,
             active_power_nw: 1000,
             static_power_nw: 50,
             control_interface: ControlInterface::CpuDriver,
@@ -3038,6 +3076,7 @@ mod kernel_tests {
         let valid_level = [ActivePowerLevelConfig {
             options: 0,
             processing_rate: 100,
+            frequency_khz: 0,
             active_power_nw: 1000,
             static_power_nw: 50,
             control_interface: ControlInterface::CpuDriver,

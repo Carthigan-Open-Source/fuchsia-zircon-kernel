@@ -732,6 +732,7 @@ mod tests {
             ActivePowerLevelConfig {
                 options: POWER_LEVEL_OPTIONS_DOMAIN_INDEPENDENT,
                 processing_rate: 100,
+                frequency_khz: 0,
                 active_power_nw: 1_000_000,
                 static_power_nw: 100_000,
                 control_interface: ControlInterface::CpuDriver,
@@ -741,6 +742,7 @@ mod tests {
             ActivePowerLevelConfig {
                 options: POWER_LEVEL_OPTIONS_DOMAIN_INDEPENDENT,
                 processing_rate: 200,
+                frequency_khz: 0,
                 active_power_nw: 2_000_000,
                 static_power_nw: 200_000,
                 control_interface: ControlInterface::CpuDriver,
@@ -777,6 +779,7 @@ mod tests {
             ActivePowerLevelConfig {
                 options: 0,
                 processing_rate: 100,
+                frequency_khz: 0,
                 active_power_nw: 1_000_000,
                 static_power_nw: 150_000,
                 control_interface: ControlInterface::CpuDriver,
@@ -786,6 +789,7 @@ mod tests {
             ActivePowerLevelConfig {
                 options: 0,
                 processing_rate: 200,
+                frequency_khz: 0,
                 active_power_nw: 2_500_000,
                 static_power_nw: 400_000,
                 control_interface: ControlInterface::CpuDriver,

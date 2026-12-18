@@ -1566,7 +1566,7 @@ impl Scheduler {
         // TODO(eieio): Shed load when total utilization is above the processing rate.
         // SAFETY: `self`'s `queue_lock_` is held.
         let (previous_processing_rate, processing_rate_updated) =
-            unsafe { (self.processing_rate(), self.update_processing_rate(boot_ticks)) };
+            unsafe { (self.processing_rate(), self.update_processing_rate()) };
 
         // CRITICAL: Maintain Coherency of Idle and Busy States
         //

@@ -2895,6 +2895,7 @@ mod tests {
     const TEST_ACTIVE_LEVELS: [ActivePowerLevelConfig<'static>; 1] = [ActivePowerLevelConfig {
         options: 0,
         processing_rate: 1_000,
+        frequency_khz: 0,
         active_power_nw: 1_000_000,
         static_power_nw: 100_000,
         control_interface: ControlInterface::CpuDriver,
@@ -4069,6 +4070,7 @@ mod tests {
             ActivePowerLevelConfig {
                 options: 0,
                 processing_rate: 500,
+                frequency_khz: 0,
                 active_power_nw: 250_000,
                 static_power_nw: 50_000,
                 control_interface: ControlInterface::CpuDriver,
@@ -4078,6 +4080,7 @@ mod tests {
             ActivePowerLevelConfig {
                 options: 0,
                 processing_rate: 1_000,
+                frequency_khz: 0,
                 active_power_nw: 1_000_000,
                 static_power_nw: 100_000,
                 control_interface: ControlInterface::CpuDriver,
