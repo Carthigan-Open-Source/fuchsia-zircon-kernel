@@ -8,9 +8,13 @@ description: >
   ledger, and a flash loop monitor). Supports an interactive in-session fix
   loop (keeping the active conversation context while spawning fresh reviewer
   subagents) or dispatching the standalone kernel-review-loop-workflow Python
-  workflow. Use when running /kernel-review-loop to converge a Fuchsia or
-  Zircon commit before human review. Do NOT use for one-shot read-only reviews
-  (use /kernel-review instead).
+  workflow. Only use when the user invokes /kernel-review-loop or explicitly
+  requests an iterative or unattended multi-round review-fix-review loop to
+  converge a Fuchsia or Zircon commit before human review. Do NOT use for
+  plain one-shot reviews or single-run review-and-fix requests (e.g., "run
+  kernel-review and fix the issues"); instead, run /kernel-review once and,
+  when fixes are requested, fix only those findings without re-running
+  /kernel-review.
 ---
 
 # Kernel review-fix-review loop

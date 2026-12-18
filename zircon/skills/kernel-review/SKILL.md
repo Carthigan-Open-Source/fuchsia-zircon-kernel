@@ -6,10 +6,13 @@ description: >
   Fuchsia code review, Zircon kernel checklists, disassembly, concurrency,
   Rust provenance, unsafe Rust soundness, and formatting, applying staged
   short-circuit gates for iterative review-fix-review cycles and chain-aware
-  filtering against later commits or CLs. Use when running /kernel-review or
-  validating a Fuchsia kernel commit for review readiness. Do NOT use for
-  quick single-pass code reviews (use /review instead), external repositories,
-  or authoring and amending commits.
+  filtering against later commits or CLs. Use when running /kernel-review,
+  validating a Fuchsia kernel commit for review readiness, or handling a
+  single-run review-and-fix request (e.g., "run kernel-review and fix the
+  issues"; /kernel-review itself is read-only, so run it once and fix only
+  that run's findings without looping or re-running /kernel-review). Do NOT
+  use for lightweight quick code reviews (use /review instead), external
+  repositories, or standalone commit authoring and amending.
 ---
 
 # Kernel review
@@ -20,9 +23,10 @@ Evaluate the current Fuchsia Git commit (`HEAD`) using the staged checks below
 and report whether it is ready for human review (or whether an iterative `review
 -> fix -> review` loop should fix blockers before deeper passes).
 
-* DO NOT leave edits in the Git commit or working tree (temporary working-tree
-  changes in Step 5 require a clean tree from Step 0 and must restore the exact
-  saved branch or commit hash).
+* DO NOT leave edits in the Git commit or working tree during the review pass
+  (temporary working-tree changes in Step 5 require a clean tree from Step 0 and
+  must restore the exact saved branch or commit hash; apply requested single-run
+  fixes only after reporting, without re-running `/kernel-review`).
 * DO NOT upload to or manipulate Gerrit unless explicitly instructed.
 
 ## Steps and knobs
@@ -49,6 +53,9 @@ Plain-language knobs when invoking `/kernel-review`:
 
 * **Review mode**: `gated` (default) enforces Gates 1-3 below. Say
   `"exhaustive"`, `"full review"`, or `"no short-circuit"` to bypass them.
+  Single-run requests (including review-and-fix) stay `gated` by default; if a
+  gate stops early, report any skipped tiers instead of re-running
+  `/kernel-review`, and when fixes are requested, fix only that run's findings.
 * **Cycle / re-review context** (optional): Forward any prior findings, commit
   hash, or `"previous pass stopped at Tier N"` to relevant steps so they verify
   fixes first.
