@@ -143,12 +143,14 @@ class PreemptionState {
       }
       return;
     }
-    // Are either of the counters non-zero?  Only take the early return when the preempt
-    // disable count was at least one: the underflow case (count already zero) must fall
-    // through to the slow path, which asserts on it.
+    // Return early when preemption remains disabled: either one of the counters stays non-zero,
+    // or (since old_state != 1 above) an inactive timeslice extension (for example, while holding
+    // a CriticalMutex) is present without Active set. Only take the early return when the preempt
+    // disable count was at least one so the underflow case falls through to the slow path, which
+    // asserts on it.
     if (PreemptDisableCount(old_state) != 0 &&
-        (old_state & (kPreemptDisableMask | kEagerReschedDisableMask)) > 1) {
-      // We've got a non-zero count in one of the counters.
+        ((old_state & TimesliceExtensionFlags::Active) == 0 ||
+         (old_state & (kPreemptDisableMask | kEagerReschedDisableMask)) > 1)) {
       return;
     }
     rust_preemption_state_preempt_reenable_slow(*this, old_state);

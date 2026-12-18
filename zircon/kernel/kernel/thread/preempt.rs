@@ -211,18 +211,21 @@ impl PreemptionState {
             }
             return;
         }
-        // Are either of the counters non-zero?  Only take the early return when the preempt
-        // disable count was at least one: the underflow case (count already zero) must fall
-        // through to the slow path, which asserts on it.
+        // Return early when preemption remains disabled: either one of the counters stays
+        // non-zero, or (since `old_state != 1` above) an inactive timeslice extension (for
+        // example, while holding a `CriticalMutex`) is present without `TIMESLICE_EXTENSION_ACTIVE`
+        // set. Only take the early return when the preempt disable count was at least one so the
+        // underflow case falls through to the slow path, which asserts on it.
         if Self::preempt_disable_count_of(old_state) != 0
-            && (old_state & (Self::PREEMPT_DISABLE_MASK | Self::EAGER_RESCHED_DISABLE_MASK)) > 1
+            && (!Self::has_active_timeslice_extension(old_state)
+                || (old_state & (Self::PREEMPT_DISABLE_MASK | Self::EAGER_RESCHED_DISABLE_MASK))
+                    > 1)
         {
-            // We've got a non-zero count in one of the counters.
             return;
         }
         // SAFETY: The `self`, pairing, and token obligations are forwarded from the caller, and
-        // `old_state` was produced by the `fetch_sub(1)` above with the non-zero counter cases
-        // already returned early.
+        // `old_state` was produced by the `fetch_sub(1)` above with the non-zero counter and
+        // inactive-extension cases already returned early.
         unsafe { self.preempt_reenable_slow(old_state) }
     }
 
