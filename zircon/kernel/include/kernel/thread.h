@@ -508,8 +508,6 @@ struct Thread : public ChainLockable {
     return wait_queue_state_;
   }
 
-  arch_thread& arch() { return arch_; }
-
   KernelStack& stack() { return stack_; }
 
   // Rules for the aspace_ member.
@@ -644,8 +642,9 @@ struct Thread : public ChainLockable {
   ktl::atomic<zx_koid_t> tid_{KernelObjectId::Generate()};
   ktl::atomic<zx_koid_t> pid_{ZX_KOID_INVALID};
 
-  // Architecture-specific stuff.
-  arch_thread arch_{};
+  // Architecture-specific stuff (owned by Rust; only accessed from C++ via offsetof in
+  // current_thread.h on arm64/riscv64).
+  [[maybe_unused]] arch_thread arch_{};
 
   KernelStack stack_;
 
@@ -735,6 +734,8 @@ struct Thread : public ChainLockable {
 // that the hardware pointer holds into Thread.
 #include <arch/current_thread.h>
 Thread* Thread::Current::Get() { return arch_get_current_thread(); }
+
+struct iframe_t;
 
 // Call the arch-specific signal handler. No DeferredDeleteScope may be active on the calling
 // thread: signal handling installs its own and can leave the kernel stack without unwinding.

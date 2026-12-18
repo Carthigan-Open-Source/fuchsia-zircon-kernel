@@ -12,7 +12,7 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 use fbl::NameArray;
 
 use super::mp::{
-    PERCPU_CPU_NUM_OFFSET, PERCPU_DEFAULT_TSS_OFFSET, PERCPU_DIRECT_OFFSET,
+    INTERRUPT_STACK_SIZE, PERCPU_CPU_NUM_OFFSET, PERCPU_DEFAULT_TSS_OFFSET, PERCPU_DIRECT_OFFSET,
     PERCPU_INTERRUPT_STACKS_NMI_OFFSET, PERCPU_KERNEL_SP_OFFSET,
 };
 
@@ -41,10 +41,8 @@ pub const IO_BITMAP_BITS: usize = 65536;
 pub const IO_BITMAP_BYTES: usize = IO_BITMAP_BITS / 8;
 const TSS_BITMAP_OFFSET: usize = offset_of!(Tss64, tss_bitmap);
 
-const INTERRUPT_STACK_SIZE: usize = 4096;
-
 /// Kernel 64-bit code segment selector (`CODE_64_SELECTOR` in `arch/x86/descriptor.h`).
-pub const CODE_64_SELECTOR: u16 = 0x10;
+pub use super::CODE_64_SELECTOR;
 /// Kernel data segment selector (`DATA_SELECTOR`).
 pub const DATA_SELECTOR: u16 = 0x18;
 
@@ -74,7 +72,7 @@ pub unsafe fn disable_ldt() {
     }
 }
 
-/// 64-bit Task State Segment (`tss_64_t` / `tss_t` in `arch/x86.h`).
+/// 64-bit Task State Segment.
 #[repr(C, packed)]
 pub struct Tss64 {
     rsvd0: u32,

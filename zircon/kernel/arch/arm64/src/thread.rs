@@ -15,18 +15,21 @@ use core::ffi::c_void;
 use core::mem::{align_of, offset_of, size_of};
 use core::ptr::{with_exposed_provenance, with_exposed_provenance_mut};
 
-use arm64_thread_bindings::{
-    CURRENT_MDSCR_OFFSET, CURRENT_PERCPU_PTR_OFFSET, MSDCR_EL1_INITIAL_VALUE,
+use arm64_asm_bindings::{
+    ARCH_THREAD_ALIGN, ARCH_THREAD_SIZE, ARCH_THREAD_TP_OFFSET, CURRENT_FPSTATE_OFFSET,
+    CURRENT_MDSCR_OFFSET, CURRENT_PERCPU_PTR_OFFSET, CURRENT_SCSP_OFFSET,
 };
 use debug::{dprintf, ltracef};
 use regio::arm64::{SysReg, spec};
 use zx_types::{ZX_TLS_STACK_GUARD_OFFSET, ZX_TLS_UNSAFE_SP_OFFSET};
 
-use super::fpu::{arm64_fpu_context_switch, arm64_fpu_restore_state, arm64_fpu_save_state};
-use super::mp::{arch_set_restricted_flag, arm64_read_percpu_ptr_for_thread, read_percpu_field};
-use super::registers::arm64_write_hw_debug_regs;
+use super::fpu::{
+    Fpstate, arm64_fpu_context_switch, arm64_fpu_restore_state, arm64_fpu_save_state,
+};
+use super::mp::{Arm64Percpu, arch_set_restricted_flag, arm64_read_percpu_ptr, read_percpu_field};
+use super::registers::{Arm64DebugState, MSDCR_EL1_INITIAL_VALUE, arm64_write_hw_debug_regs};
 use super::uarch::arm64_uarch_do_spectre_v2_mitigation;
-use super::{GeneralRegsSource, device_memory_barrier};
+use super::{GeneralRegsSource, Iframe, device_memory_barrier};
 use crate::kernel::thread::{
     ARCH_OFFSET, Thread, ThreadLockGuard, active_aspace, get_arch, get_shadow_call_base,
     get_stack_top, in_restricted, is_running, is_user_state_saved_locked,
@@ -34,12 +37,66 @@ use crate::kernel::thread::{
 
 const LOCAL_TRACE: u32 = 0;
 
-/// Architecture-specific thread state (`struct arch_thread`).
-type ArchThread = arm64_thread_bindings::arch_thread;
+/// Architecture-specific thread state (`struct arch_thread` in `<arch/arch_thread.h>`).
+#[repr(C)]
+pub(super) struct ArchThread {
+    // The compiler (when it's Clang with -mtp=el1) knows the position of these two fields
+    // relative to TPIDR_EL1, which is what __builtin_thread_pointer() returns. TPIDR_EL1 points
+    // at `sp` (the thread pointer location).
+    pub stack_guard: usize,
+    /// Never used in the kernel, but the ABI needs the space.
+    pub unsafe_sp: usize,
+    pub sp: usize,
 
-/// Byte offset of `arch.thread_pointer_location` within [`Thread`].
-const THREAD_POINTER_LOCATION_OFFSET: usize =
-    ARCH_OFFSET + offset_of!(ArchThread, __bindgen_anon_1.thread_pointer_location);
+    /// Debugger access to userspace general regs while suspended or stopped in an exception.
+    ///
+    /// The regs are saved on the stack and then a pointer is stored here. Null if not suspended
+    /// or not stopped in an exception.
+    // TODO(https://fxbug.dev/42105394): Also null for synthetic exceptions that don't provide
+    // them yet.
+    pub suspended_general_regs: *mut Iframe,
+
+    /// Points to the current CPU's per-CPU struct when the thread is running, used to restore the
+    /// fixed register on exception entry. Swapped on context switch.
+    pub current_percpu_ptr: *mut Arm64Percpu,
+
+    /// Saved pointer to the shadow call sp to restore similar to the percpu ptr above.
+    ///
+    /// Must be placed immediately after `current_percpu_ptr` because code in the exception
+    /// save/restore path in `exceptions.S` uses a double load/store to load both in one
+    /// instruction.
+    pub shadow_call_sp: *mut usize,
+
+    /// If non-zero, address to return to on data fault. Additionally
+    /// `ARM64_DFR_RUN_FAULT_HANDLER_BIT` (in `exceptions.rs`) controls whether the fault handler
+    /// is invoked. If not invoked, resume is called with `Iframe::r[1]` = fault address and
+    /// `Iframe::r[2]` = page fault flags.
+    pub data_fault_resume: u64,
+
+    // User mode's TPIDR and TPIDRRO.
+    //
+    // TODO(https://fxbug.dev/42072547): User mode registers state is stored in two places, on the
+    // stack (`Iframe`) and here. Consider consolidating and moving it all here so that it's in
+    // one place to reduce code complexity.
+    pub tpidr_el0: u64,
+    pub tpidrro_el0: u64,
+
+    /// The value of `mdscr_el1` at the time the thread entered the kernel. Stored here instead of
+    /// the iframe to allow access without needing to be suspended or in an exception.
+    pub mdscr_el1: u64,
+
+    /// Saved FPU state.
+    pub fpstate: Fpstate,
+
+    /// Whether the kernel should keep track of the whole debug state for this thread. Normally
+    /// set explicitly by a user that wants to make use of HW breakpoints or watchpoints.
+    /// Userspace can still read the complete `debug_state` even when false.
+    pub track_debug_state: bool,
+    pub debug_state: Arm64DebugState,
+}
+
+/// Byte offset of the thread pointer location (`sp`) within [`Thread`].
+const THREAD_POINTER_LOCATION_OFFSET: usize = ARCH_OFFSET + offset_of!(ArchThread, sp);
 
 // `arch_get_current_thread` relies on `THREAD_POINTER_LOCATION_OFFSET` preserving 8-byte alignment
 // when subtracting from an 8-byte-aligned `tpidr_el1`.
@@ -49,27 +106,40 @@ zr::static_assert!(THREAD_POINTER_LOCATION_OFFSET.is_multiple_of(8));
 // have the shadow call stack on.
 zr::static_assert!(cfg!(sanitize = "shadow-call-stack"));
 
-// The assembly and compiler-ABI offsets are relative to `thread_pointer_location`, where TPIDR_EL1
-// points.
+// Match the opaque C++ `struct arch_thread` storage and thread pointer offset in
+// `<arch/arch_thread.h>`.
+zr::static_assert!(size_of::<ArchThread>() == ARCH_THREAD_SIZE as usize);
+zr::static_assert!(align_of::<ArchThread>() == ARCH_THREAD_ALIGN as usize);
+zr::static_assert!(offset_of!(ArchThread, sp) == ARCH_THREAD_TP_OFFSET as usize);
+
+// The assembly and compiler-ABI offsets are relative to `sp`, where TPIDR_EL1 points.
 zr::static_assert!(
-    offset_of!(ArchThread, stack_guard) as isize
-        - offset_of!(ArchThread, __bindgen_anon_1.thread_pointer_location) as isize
+    offset_of!(ArchThread, stack_guard) as isize - offset_of!(ArchThread, sp) as isize
         == ZX_TLS_STACK_GUARD_OFFSET
 );
 zr::static_assert!(
-    offset_of!(ArchThread, unsafe_sp) as isize
-        - offset_of!(ArchThread, __bindgen_anon_1.thread_pointer_location) as isize
+    offset_of!(ArchThread, unsafe_sp) as isize - offset_of!(ArchThread, sp) as isize
         == ZX_TLS_UNSAFE_SP_OFFSET
 );
 zr::static_assert!(
-    offset_of!(ArchThread, current_percpu_ptr) as isize
-        - offset_of!(ArchThread, __bindgen_anon_1.thread_pointer_location) as isize
+    offset_of!(ArchThread, current_percpu_ptr) as isize - offset_of!(ArchThread, sp) as isize
         == CURRENT_PERCPU_PTR_OFFSET as isize
 );
 zr::static_assert!(
-    offset_of!(ArchThread, mdscr_el1) as isize
-        - offset_of!(ArchThread, __bindgen_anon_1.thread_pointer_location) as isize
+    offset_of!(ArchThread, shadow_call_sp) as isize - offset_of!(ArchThread, sp) as isize
+        == CURRENT_SCSP_OFFSET as isize
+);
+zr::static_assert!(CURRENT_SCSP_OFFSET == CURRENT_PERCPU_PTR_OFFSET + 8);
+zr::static_assert!(
+    offset_of!(ArchThread, mdscr_el1) as isize - offset_of!(ArchThread, sp) as isize
         == CURRENT_MDSCR_OFFSET as isize
+);
+zr::static_assert!(
+    offset_of!(ArchThread, fpstate) as isize - offset_of!(ArchThread, sp) as isize
+        == CURRENT_FPSTATE_OFFSET as isize
+);
+zr::static_assert!(
+    align_of::<ArchThread>() >= 16 && offset_of!(ArchThread, fpstate).is_multiple_of(16)
 );
 
 /// Returns the calling CPU's current `stack_guard`, read where the compiler's stack protector reads
@@ -216,7 +286,7 @@ pub unsafe fn arch_get_current_compiler_thread_pointer() -> *mut u8 {
 /// The caller must ensure that:
 ///
 /// - `tpidr_el1` is initialized to an at-least-8-byte-aligned thread pointer location (either a
-///   `Thread`'s `arch.thread_pointer_location` or the early-boot thread-ABI handoff region).
+///   `Thread`'s `ArchThread::sp` or the early-boot thread-ABI handoff region).
 /// - `tpidr_el1` is invariant across the enclosing post-inlining function: this function must not
 ///   execute in the same function/inlining scope as [`arch_set_current_thread`] or
 ///   [`arch_thread_construct_first`] (before or after), because `options(pure, nomem)` permits
@@ -256,7 +326,8 @@ pub unsafe fn arch_get_current_thread() -> *mut Thread {
     tp.wrapping_byte_sub(THREAD_POINTER_LOCATION_OFFSET).cast::<Thread>()
 }
 
-/// Points `tpidr_el1` at `t`'s `thread_pointer_location`, which makes `t` the current thread.
+/// Points `tpidr_el1` at `t`'s `ArchThread::sp` (the thread pointer location), which makes `t` the
+/// current thread.
 ///
 /// # Safety
 ///
@@ -308,7 +379,7 @@ pub unsafe extern "C" fn arch_thread_initialize(thread: *mut c_void, entry_point
     // zero out the entire arch state
     // SAFETY: `arch` points at `t`'s `arch_thread`, which nothing else accesses while the caller
     // has exclusive access to the not-running `t`. Every field is an integer, a `bool`, a raw
-    // pointer or a union of those, for which all zero bytes are a valid value.
+    // pointer, or an array / `#[repr(C)]` struct of those, for which all zero bytes are valid.
     unsafe { arch.write(core::mem::zeroed()) };
 
     // Set MDSCR to the default value.
@@ -338,7 +409,7 @@ pub unsafe extern "C" fn arch_thread_initialize(thread: *mut c_void, entry_point
 
     // set the stack pointer
     // SAFETY: As above.
-    unsafe { (*arch).__bindgen_anon_1.sp = frame.expose_provenance() };
+    unsafe { (*arch).sp = frame.expose_provenance() };
     // The shadow call stack grows up.
     // SAFETY: The caller guarantees `t`, and `t`'s arch state is the caller's, as above.
     unsafe {
@@ -381,7 +452,7 @@ pub unsafe extern "C" fn arch_thread_construct_first(thread: *mut c_void) {
 
     // make sure the thread saves a copy of the current cpu pointer
     // SAFETY: As above, `t` is not yet visible to any other code.
-    unsafe { (*arch).current_percpu_ptr = arm64_read_percpu_ptr_for_thread() };
+    unsafe { (*arch).current_percpu_ptr = arm64_read_percpu_ptr() };
 
     // Force the thread pointer immediately to the real struct.  If this
     // function's epilogue checks a stack canary it should read the same guard
@@ -503,7 +574,7 @@ pub unsafe fn arch_context_switch(oldthread: *mut Thread, newthread: *mut Thread
     // Set the current cpu pointer in the new thread's structure so it can be
     // restored on exception entry.
     // SAFETY: The caller holds `newthread`'s lock, and `thread_arch` only offsets the pointer.
-    unsafe { (*thread_arch(newthread)).current_percpu_ptr = arm64_read_percpu_ptr_for_thread() };
+    unsafe { (*thread_arch(newthread)).current_percpu_ptr = arm64_read_percpu_ptr() };
 
     // SAFETY: The caller guarantees `oldthread` is valid and holds its lock with no conflicting
     // `ChainLockProof` or live borrow of `oldthread`'s lock-protected state.
@@ -559,14 +630,14 @@ pub unsafe fn arch_context_switch(oldthread: *mut Thread, newthread: *mut Thread
     // SAFETY: The caller holds both threads' locks, so their arch states are the caller's to use.
     // `oldthread` is running on this stack, and `newthread`'s `sp` and `shadow_call_sp` were saved
     // by its own last switch away or set by `arch_thread_initialize`. TPIDR_EL1 is pointed at
-    // `newthread`'s `thread_pointer_location`, which makes it the current thread.
+    // `newthread`'s `ArchThread::sp`, which makes it the current thread.
     unsafe {
         let old_arch = thread_arch(oldthread);
         let new_arch = thread_arch(newthread);
         arm64_context_switch(
-            &raw mut (*old_arch).__bindgen_anon_1.sp,
-            (*new_arch).__bindgen_anon_1.sp,
-            (&raw const (*new_arch).__bindgen_anon_1.thread_pointer_location).expose_provenance(),
+            &raw mut (*old_arch).sp,
+            (*new_arch).sp,
+            (&raw const (*new_arch).sp).expose_provenance(),
             &raw mut (*old_arch).shadow_call_sp,
             (*new_arch).shadow_call_sp,
         );
@@ -586,7 +657,7 @@ pub unsafe fn arch_dump_thread(thread: *const Thread) {
         dprintf!(INFO, "\tarch: ");
         // SAFETY: As above, so nothing writes `thread`'s saved `sp` (or reads are best effort in a
         // panic).
-        dprintf!(INFO, "sp {:#x}\n", unsafe { (*thread_arch_const(thread)).__bindgen_anon_1.sp });
+        dprintf!(INFO, "sp {:#x}\n", unsafe { (*thread_arch_const(thread)).sp });
     }
 }
 
@@ -617,7 +688,7 @@ pub unsafe fn arch_thread_get_blocked_fp(thread: *const Thread) -> usize {
 #[inline(always)]
 unsafe fn arm64_get_context_switch_frame(thread: *const Thread) -> *const Arm64ContextSwitchFrame {
     // SAFETY: The caller guarantees `thread` and holds its lock, so nothing writes `sp`.
-    with_exposed_provenance(unsafe { (*thread_arch_const(thread)).__bindgen_anon_1.sp })
+    with_exposed_provenance(unsafe { (*thread_arch_const(thread)).sp })
 }
 
 /// Saves the calling CPU's user-mode FPU state and thread pointers into `thread`.

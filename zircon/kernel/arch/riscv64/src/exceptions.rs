@@ -54,7 +54,7 @@ const RISCV64_EXCEPTION_STORE_PAGE_FAULT: i64 = 15;
 pub const VMM_PF_FLAG_NOT_PRESENT: u32 = 1 << 4;
 
 /// Architectural exception context saved during exception handling.
-pub type ArchExceptionContext = riscv64_regs_bindings::arch_exception_context;
+pub type ArchExceptionContext = riscv64_types_bindings::arch_exception_context;
 
 const _: () = {
     assert!(core::mem::size_of::<ArchExceptionContext>() == 32);
@@ -285,7 +285,7 @@ unsafe fn try_dispatch_user_exception(
     EXCEPTIONS_USER.add(1);
 
     let context = ArchExceptionContext {
-        frame,
+        frame: frame.cast(),
         cause,
         tval,
         user_synth_code: error_code,
@@ -914,9 +914,12 @@ pub unsafe fn arch_dump_exception_context(context: &ArchExceptionContext) {
         return;
     }
 
-    // SAFETY: null was ruled out immediately above, and the context's frame points
-    // at the trap frame captured for this exception.
-    let frame = unsafe { &*context.frame };
+    // SAFETY: `context.frame` was null-checked above. `restricted.rs` statically asserts that
+    // `Iframe` matches the size (`RISCV64_IFRAME_SIZE`) and alignment (`RISCV64_IFRAME_ALIGN`) of
+    // opaque `iframe_t` and every `RISCV64_IFRAME_OFFSET_*` field offset. The caller's `# Safety`
+    // contract guarantees `context.frame` is properly aligned and points to a valid, initialized
+    // `Iframe` with no conflicting mutable references for the duration of this borrow.
+    let frame = unsafe { &*context.frame.cast::<Iframe>() };
     print_frame(frame);
     dprintf!(0, "cause  {:18} {}\n", context.cause, cause_to_string(context.cause));
     dprintf!(0, "tval   {:#18x}\n", context.tval);

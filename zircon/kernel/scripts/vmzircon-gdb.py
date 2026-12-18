@@ -631,7 +631,11 @@ class _Amd64KernelExceptionUnwinder(Unwinder):
         self.uintptr_t = gdb.lookup_type("uintptr_t")
         # We assume "unsigned int" is 32 bits.
         self.uint32_t = gdb.lookup_type("unsigned int")
-        self.iframe_ptr_t = gdb.lookup_type("iframe_t").pointer()
+        # C `iframe_t` is opaque byte storage; look up the Rust definition for
+        # named register fields.
+        self.iframe_ptr_t = gdb.lookup_type(
+            "kernel::arch_rs::arch_x86::Iframe",
+        ).pointer()
         # We need to know when the pc is at the point where it has called
         # x86_exception_handler.
         self.at_iframe_setup = self.lookup_minsym(

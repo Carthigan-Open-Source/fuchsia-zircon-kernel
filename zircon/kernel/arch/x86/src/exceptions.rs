@@ -72,7 +72,7 @@ const X86_8BYTE_MASK: u64 = 0xffff_ffff;
 
 /// Architecture-specific exception context passed to user exception dispatch
 /// (`struct arch_exception_context`).
-pub type ArchExceptionContext = x86_registers_bindings::arch_exception_context;
+pub type ArchExceptionContext = x86_types_bindings::arch_exception_context;
 
 zr::static_assert!(size_of::<ArchExceptionContext>() == 32);
 zr::static_assert!(align_of::<ArchExceptionContext>() == 8);

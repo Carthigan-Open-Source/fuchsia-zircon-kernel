@@ -78,7 +78,7 @@ unsafe extern "C" {
     ///   expected to restore to `HCR_EL2_RW | HCR_EL2_E2H | HCR_EL2_TGE`. Host `VBAR_EL2`,
     ///   `CNTHCTL_EL2`, `PAN`, and `DAIF` are preserved across the call.
     /// - `TPIDR_EL1` points to the live calling thread's 16-byte-aligned, wired
-    ///   `arch_thread::thread_pointer_location`, and no other code concurrently accesses
+    ///   `ArchThread::sp`, and no other code concurrently accesses
     ///   `current_thread->arch.fpstate` during the call (upheld while `AutoGich` keeps interrupts
     ///   and preemption disabled and `arm64_el2_enter` masks `DAIF = 0xf`, since context switches
     ///   cannot run and debugger accesses require the thread to be suspended or in an exception).

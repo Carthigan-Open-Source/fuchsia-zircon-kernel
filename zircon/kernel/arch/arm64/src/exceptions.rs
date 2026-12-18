@@ -18,7 +18,7 @@ use core::hint::cold_path;
 use core::mem::{align_of, size_of};
 use core::ptr::with_exposed_provenance;
 
-use arm64_mp_bindings::ARM64_EXCEPTION_FLAG_LOWER_EL;
+use arm64_asm_bindings::ARM64_EXCEPTION_FLAG_LOWER_EL;
 use debug::ltrace::KernelConsoleWriter;
 use debug::ltracef;
 use kprint::kprint;
@@ -78,7 +78,7 @@ zr::static_assert!(
 );
 
 /// The arch-specific part of an exception's context (`struct arch_exception_context`).
-pub type ArchExceptionContext = arm64_mp_bindings::arch_exception_context;
+pub type ArchExceptionContext = arm64_types_bindings::arch_exception_context;
 
 zr::static_assert!(size_of::<ArchExceptionContext>() == 32);
 zr::static_assert!(align_of::<ArchExceptionContext>() == 8);

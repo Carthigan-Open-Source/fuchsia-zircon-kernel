@@ -12,15 +12,15 @@
 use core::ffi::c_void;
 use core::mem::{align_of, offset_of, size_of};
 
-use arm64_thread_bindings::{
+use arm64_types_bindings::{
     zx_arm64_thread_state_debug_regs__bindgen_ty_1, zx_arm64_thread_state_debug_regs_t,
-    zx_arm64_thread_state_fp_regs_t, zx_arm64_thread_state_sve_regs_t,
-    zx_arm64_thread_state_vector_regs_t,
+    zx_arm64_thread_state_fp_regs_t, zx_arm64_thread_state_vector_regs_t,
 };
 use libarch::arm64::{MonitorDebugSystemControlRegister, SavedProgramStatusRegister};
 use zx_status::Status;
 use zx_types::{
-    ZX_ARM64_FEATURE_ISA_SVE, zx_thread_state_general_regs_t, zx_thread_state_single_step_t,
+    ZX_ARM64_FEATURE_ISA_SVE, zx_arm64_thread_state_sve_regs_t, zx_thread_state_general_regs_t,
+    zx_thread_state_single_step_t,
 };
 
 use super::mp::arch_get_restricted_flag;
@@ -111,11 +111,11 @@ pub unsafe extern "C" fn arch_get_general_regs(
         return Err(Status::NOT_SUPPORTED);
     }
 
-    let in_ = suspended_general_regs.cast::<Iframe>();
+    let in_ = suspended_general_regs;
     debug_assert!(!in_.is_null());
-    // SAFETY: `in_` is the `iframe_t` that `arch_set_suspended_general_regs` recorded, which stays
-    // live and unwritten while the thread's user state stays saved. mod.rs pins `Iframe`'s size and
-    // every field offset to the values regs.h asserts for `iframe_t`.
+    // SAFETY: `in_` is the `Iframe` that `arch_set_suspended_general_regs` recorded, which stays
+    // live and unwritten while the thread's user state stays saved. `mod.rs` validates `Iframe`'s
+    // size, alignment, and field offsets against `ARM64_IFRAME_*` in `<arch/regs.h>`.
     let in_ = unsafe { &*in_ };
 
     // SAFETY: The caller guarantees `out`. Each field is written through the raw pointer, so `out`
@@ -185,11 +185,12 @@ pub unsafe extern "C" fn arch_set_general_regs(
         return Err(Status::INVALID_ARGS);
     }
 
-    let out = suspended_general_regs.cast::<Iframe>();
+    let out = suspended_general_regs;
     debug_assert!(!out.is_null());
-    // SAFETY: `out` is the `iframe_t` that `arch_set_suspended_general_regs` recorded, which stays
-    // live, and is not otherwise accessed, while the thread's user state stays saved. mod.rs pins
-    // `Iframe`'s size and every field offset to the values regs.h asserts for `iframe_t`.
+    // SAFETY: `out` is the `Iframe` that `arch_set_suspended_general_regs` recorded, which stays
+    // live, and is not otherwise accessed, while the thread's user state stays saved. `mod.rs`
+    // validates `Iframe`'s size, alignment, and field offsets against `ARM64_IFRAME_*` in
+    // `<arch/regs.h>`.
     let out = unsafe { &mut *out };
 
     out.r = in_.r;
@@ -251,12 +252,12 @@ pub unsafe extern "C" fn arch_get_single_step(
     if suspended_general_regs.is_null() {
         return Err(Status::NOT_SUPPORTED);
     }
-    let regs = suspended_general_regs.cast::<Iframe>();
+    let regs = suspended_general_regs;
 
     let mdscr_ss_enable = (mdscr_el1 & MDSCR_SS_MASK) != 0;
-    // SAFETY: `regs` is the `iframe_t` that `arch_set_suspended_general_regs` recorded, which stays
-    // live and unwritten while the thread's user state stays saved. mod.rs pins `Iframe`'s size and
-    // every field offset to the values regs.h asserts for `iframe_t`.
+    // SAFETY: `regs` is the `Iframe` that `arch_set_suspended_general_regs` recorded, which stays
+    // live and unwritten while the thread's user state stays saved. `mod.rs` validates `Iframe`'s
+    // size, alignment, and field offsets against `ARM64_IFRAME_*` in `<arch/regs.h>`.
     let spsr = unsafe { (*regs).spsr };
     let spsr_ss_enable = (spsr & SS_MASK_SPSR) != 0;
 
@@ -304,10 +305,11 @@ pub unsafe extern "C" fn arch_set_single_step(
     if suspended_general_regs.is_null() {
         return Err(Status::NOT_SUPPORTED);
     }
-    // SAFETY: The pointer is the `iframe_t` that `arch_set_suspended_general_regs` recorded, which
-    // stays live, and is not otherwise accessed, while the thread's user state stays saved. mod.rs
-    // pins `Iframe`'s size and every field offset to the values regs.h asserts for `iframe_t`.
-    let regs = unsafe { &mut *suspended_general_regs.cast::<Iframe>() };
+    // SAFETY: The pointer is the `Iframe` that `arch_set_suspended_general_regs` recorded, which
+    // stays live, and is not otherwise accessed, while the thread's user state stays saved.
+    // `mod.rs` validates `Iframe`'s size, alignment, and field offsets against `ARM64_IFRAME_*` in
+    // `<arch/regs.h>`.
+    let regs = unsafe { &mut *suspended_general_regs };
     // SAFETY: As for the read of `suspended_general_regs` above. The reference covers only
     // `mdscr_el1`.
     let mdscr_el1 = unsafe { &mut (*arch).mdscr_el1 };
@@ -594,9 +596,7 @@ pub unsafe extern "C" fn arch_set_debug_regs(
     thread: *mut Thread,
     in_: *const zx_arm64_thread_state_debug_regs_t,
 ) -> Result<(), Status> {
-    // SAFETY: The fields are integers and arrays of structs of integers, for which all zero bytes
-    // are a valid value.
-    let mut state: Arm64DebugState = unsafe { core::mem::zeroed() };
+    let mut state = Arm64DebugState::default();
     // SAFETY: The caller guarantees `in_`.
     let in_ = unsafe { &*in_ };
 
@@ -666,9 +666,9 @@ pub unsafe fn arch_get_instruction_pointer(
     gregs: *const c_void,
 ) -> usize {
     debug_assert!(source == GeneralRegsSource::Iframe, "invalid source {}\n", source as u32);
-    // SAFETY: The caller guarantees that `gregs` points at a live `iframe_t` that nothing writes.
-    // mod.rs pins `Iframe`'s size and every field offset to the values regs.h asserts for
-    // `iframe_t`.
+    // SAFETY: The caller guarantees that `gregs` points at a live `Iframe` that nothing writes.
+    // `mod.rs` validates `Iframe`'s size, alignment, and field offsets against `ARM64_IFRAME_*` in
+    // `<arch/regs.h>`.
     let elr = unsafe { (*gregs.cast::<Iframe>()).elr };
     elr as usize
 }
@@ -685,9 +685,9 @@ pub unsafe fn arch_set_return_instruction_pointer(
     ip: usize,
 ) -> Result<(), Status> {
     debug_assert!(source == GeneralRegsSource::Iframe, "invalid source {}\n", source as u32);
-    // SAFETY: The caller guarantees that `gregs` points at a live `iframe_t` that nothing else
-    // accesses. mod.rs pins `Iframe`'s size and every field offset to the values regs.h asserts for
-    // `iframe_t`.
+    // SAFETY: The caller guarantees that `gregs` points at a live `Iframe` that nothing else
+    // accesses. `mod.rs` validates `Iframe`'s size, alignment, and field offsets against
+    // `ARM64_IFRAME_*` in `<arch/regs.h>`.
     unsafe { (*gregs.cast::<Iframe>()).elr = ip as u64 };
     Ok(())
 }

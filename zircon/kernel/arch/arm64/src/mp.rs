@@ -8,14 +8,16 @@
 //! arm64 multiprocessor support: CPU topology, IPIs, CPU hotplug and per-CPU state (reached
 //! through the fixed x20 register).
 
-use super::feature::{MPIDR_EL1_RAW, midr_to_microarch};
+use super::feature::{MPIDR_EL1_RAW, arm64_microarch, midr_to_microarch};
 use super::secondary::{arm64_create_secondary_stack, arm64_free_secondary_stack};
 use crate::generic_arm::{platform_get_cpu_state, platform_start_cpu};
 use crate::kernel::mp::{MpIpi, MpIpiTarget, MpUnplugEvent, SMP_MAX_CPUS};
+use crate::kernel::percpu::PerCpu;
 use crate::kernel::types::{INVALID_CPU, cpu_mask_t, cpu_num_t, mask_all_but_one};
 use crate::pdev_power::PowerCpuState;
-use arm64_feature_bindings::arm64_microarch;
-use arm64_mp_bindings::{ARM64_MPIDR_MASK, PERCPU_IN_RESTRICTED_MODE};
+use arm64_asm_bindings::{
+    PERCPU_CPU_NUM_OFFSET, PERCPU_HIGH_LEVEL_PERCPU_OFFSET, PERCPU_IN_RESTRICTED_MODE,
+};
 use core::arch::asm;
 use core::mem::{align_of, offset_of, size_of};
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -25,20 +27,50 @@ use zx_status::Status;
 
 const LOCAL_TRACE: u32 = 0;
 
-/// Per cpu structure, pointed to by a fixed register while in kernel mode.
-/// Aligned on the maximum architectural cache line to avoid cache
-/// line sharing between cpus.
-pub(super) type Arm64Percpu = arm64_mp_bindings::arm64_percpu;
+/// Mask selecting the four `MPIDR_EL1` affinity fields (`Aff3..Aff0`).
+pub(super) const ARM64_MPIDR_MASK: u64 =
+    Mpidr::AFF3_MASK | Mpidr::AFF2_MASK | Mpidr::AFF1_MASK | Mpidr::AFF0_MASK;
+
+/// Per-CPU structure, pointed to by the fixed `x20` register while in kernel mode.
+///
+/// Aligned on the maximum architectural cache line to avoid cache line sharing between CPUs.
+/// Field offsets shared with assembly and C++ inline helpers are validated against
+/// `<arch/arm64/mp.h>`.
+#[repr(C, align(64))]
+pub(super) struct Arm64Percpu {
+    /// Logical CPU number.
+    pub cpu_num: cpu_num_t,
+
+    /// Whether blocking is disallowed. See [`arch_blocking_disallowed`].
+    pub blocking_disallowed: u32,
+
+    /// Number of spinlocks currently held.
+    pub num_spinlocks: u32,
+
+    /// Microarchitecture of this CPU (an [`arm64_microarch`] discriminant).
+    pub microarch: u32,
+
+    /// True if the branch predictor should be invalidated during context switch to mitigate
+    /// Spectre V2 attacks.
+    pub should_invalidate_bp_on_context_switch: bool,
+
+    /// True if the branch predictor should be invalidated on suspicious entries to EL1 from EL0 to
+    /// mitigate Spectre V2 attacks.
+    pub should_invalidate_bp_on_el0_exception: bool,
+
+    /// Pointer providing fast access to the high-level arch-agnostic per-CPU struct.
+    pub high_level_percpu: *mut PerCpu,
+
+    /// Flag to track that we're in restricted mode.
+    pub in_restricted_mode: u32,
+}
 
 zr::static_assert!(size_of::<Arm64Percpu>() == 64);
 zr::static_assert!(align_of::<Arm64Percpu>() == super::MAX_CACHE_LINE);
-zr::static_assert!(offset_of!(Arm64Percpu, cpu_num) == 0);
-zr::static_assert!(offset_of!(Arm64Percpu, blocking_disallowed) == 4);
-zr::static_assert!(offset_of!(Arm64Percpu, num_spinlocks) == 8);
-zr::static_assert!(offset_of!(Arm64Percpu, microarch) == 12);
-zr::static_assert!(offset_of!(Arm64Percpu, should_invalidate_bp_on_context_switch) == 16);
-zr::static_assert!(offset_of!(Arm64Percpu, should_invalidate_bp_on_el0_exception) == 17);
-zr::static_assert!(offset_of!(Arm64Percpu, high_level_percpu) == 24);
+zr::static_assert!(offset_of!(Arm64Percpu, cpu_num) == PERCPU_CPU_NUM_OFFSET as usize);
+zr::static_assert!(
+    offset_of!(Arm64Percpu, high_level_percpu) == PERCPU_HIGH_LEVEL_PERCPU_OFFSET as usize
+);
 zr::static_assert!(
     offset_of!(Arm64Percpu, in_restricted_mode) == PERCPU_IN_RESTRICTED_MODE as usize
 );
@@ -75,13 +107,6 @@ pub(super) fn arm64_read_percpu_ptr() -> *mut Arm64Percpu {
         asm!("mov {percpu}, x20", percpu = lateout(reg) percpu, options(nostack, preserves_flags));
     }
     percpu
-}
-
-/// [`arm64_read_percpu_ptr`] as the pointer type that `arch_thread::current_percpu_ptr` has.
-#[inline(always)]
-pub(super) fn arm64_read_percpu_ptr_for_thread() -> *mut arm64_thread_bindings::arm64_percpu {
-    // Both bindings crates' `arm64_percpu` name the same C++ `struct arm64_percpu`.
-    arm64_read_percpu_ptr().cast()
 }
 
 /// A type that an `arm64_percpu` field has, with the load and store instruction of its width.
@@ -308,7 +333,7 @@ pub(super) unsafe fn arm64_write_percpu_field<T: PercpuField, const OFFSET: usiz
 macro_rules! read_percpu_field {
     ($field:ident) => {
         // SAFETY: The offset and the projection both name `$field`. x20 points at the calling CPU's
-        // `arm64_percpu`, the same assumption C++'s READ_PERCPU_FIELD makes.
+        // `Arm64Percpu`, matching C++'s `arm64_read_percpu_field`.
         unsafe {
             $crate::arch_rs::arm64::mp::arm64_read_percpu_field::<
                 _,
@@ -342,9 +367,8 @@ pub(super) use write_percpu_field;
 // atomic coverage counter updates.
 #[coverage(off)]
 #[inline(always)]
-pub fn arch_get_curr_percpu() -> *mut crate::kernel::percpu::PerCpu {
-    // `arch_setup_percpu` stores a `PerCpu` pointer, cast to the bindings' `percpu`, in the field.
-    read_percpu_field!(high_level_percpu).cast()
+pub fn arch_get_curr_percpu() -> *mut PerCpu {
+    read_percpu_field!(high_level_percpu)
 }
 
 /// Returns the number of the calling CPU.
@@ -416,9 +440,8 @@ pub fn arch_blocking_disallowed() -> bool {
 #[coverage(off)]
 #[inline(always)]
 pub fn arch_set_blocking_disallowed(value: bool) {
-    // SAFETY: x20 points at the calling CPU's `arm64_percpu`, the same assumption C++'s
-    // WRITE_PERCPU_FIELD makes. Any value is valid for the `u32` field, and Rust forms no
-    // reference to it.
+    // SAFETY: x20 points at the calling CPU's `Arm64Percpu` (after `arm64_init_percpu_early`).
+    // Any value is valid for the `u32` field, and Rust forms no reference to it.
     unsafe { write_percpu_field!(blocking_disallowed, u32::from(value)) };
 }
 
@@ -728,9 +751,8 @@ pub unsafe fn arch_quirks_needs_arm_erratum_858921_mitigation() -> bool {
 /// `percpu` must point at the high-level per-CPU structure of `cpu_num` and stay valid for the
 /// kernel's lifetime, because `arch_get_curr_percpu()` dereferences it. The call must be made on
 /// CPU `cpu_num` (with interrupts disabled), or before that CPU starts.
-pub unsafe fn arch_setup_percpu(cpu_num: cpu_num_t, percpu: *mut crate::kernel::percpu::PerCpu) {
+pub unsafe fn arch_setup_percpu(cpu_num: cpu_num_t, percpu: *mut PerCpu) {
     assert!((cpu_num as usize) < SMP_MAX_CPUS);
-    let percpu = percpu.cast::<arm64_mp_bindings::percpu>();
     // SAFETY: `assert!` above guarantees `cpu_num < SMP_MAX_CPUS`. Taking the element's address
     // reads nothing and forms no reference.
     let arch_percpu = unsafe { &raw mut ARM64_PERCPU_ARRAY[cpu_num as usize] };

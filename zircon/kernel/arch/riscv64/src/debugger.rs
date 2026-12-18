@@ -17,7 +17,7 @@ use crate::kernel::thread::{ThreadLockGuard, thread_lock_guard};
 use core::ffi::c_void;
 use debug::ltracef;
 use libarch::riscv64::VectorType;
-use riscv64_thread_bindings::{
+use riscv64_types_bindings::{
     zx_riscv64_thread_state_fp_regs_t, zx_riscv64_thread_state_vector_regs_t,
 };
 use zx_status::Status;

@@ -63,7 +63,7 @@ zr::static_assert!(core::mem::align_of::<DcfgArmGicV3Driver>() == 8);
 
 /// Mask of all the affinity fields of an MPIDR value.
 ///
-/// Mirrors `ARM64_MPIDR_MASK` from `zircon/kernel/arch/arm64/include/arch/arm64/mp.h`.
+/// Mirrors `ARM64_MPIDR_MASK` from `zircon/kernel/arch/arm64/src/mp.rs`.
 const ARM64_MPIDR_MASK: u64 = MultiprocessorAffinityRegister::AFF3_MASK
     | MultiprocessorAffinityRegister::AFF2_MASK
     | MultiprocessorAffinityRegister::AFF1_MASK

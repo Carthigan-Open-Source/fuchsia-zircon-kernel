@@ -148,11 +148,6 @@ if (toolchain_environment == "kernel.phys" ||
 
   library_headers("headers") {
     headers = []
-    public_deps = [
-      # <arch/arm64/hypervisor/el2_state.h> has #include
-      # <lib/arch/arm64/system-asm.h>
-      "//zircon/kernel/lib/arch:headers",
-    ]
   }
 
   kernel_bindgen_crate("arch-arm64-vm-bindings") {
@@ -169,7 +164,6 @@ if (toolchain_environment == "kernel.phys" ||
     headers = [
       "include/arch/kernel_aspace.h",
       "include/arch/arm64/aspace-constants.h",
-      "include/arch/arm64/hypervisor/el2_state.h",
       "include/arch/arm64/mmu.h",
       "../../phys/handoff/include/phys/handoff/handoff.h",
     ]
@@ -179,7 +173,6 @@ if (toolchain_environment == "kernel.phys" ||
       "//zircon/kernel/phys/handoff:headers",
     ]
     raw_lines = [ "#![no_std]" ]
-    function_allowlist = [ "arm64_el2_tlbi_.*" ]
     var_allowlist = [
       "KERNEL_ASPACE_BASE",
       "KERNEL_ASPACE_SIZE",
@@ -190,83 +183,59 @@ if (toolchain_environment == "kernel.phys" ||
       "kHandoffVirtualAddress",
       "kMmu.*",
     ]
-    expect_lints = [
-      "non_camel_case_types",
-      "non_upper_case_globals",
-    ]
+    expect_lints = [ "non_upper_case_globals" ]
     notice_year = 2026
   }
 
-  kernel_bindgen_crate("arm64-feature-bindings") {
-    headers = [ "include/arch/arm64/feature.h" ]
+  kernel_bindgen_crate("arm64-asm-bindings") {
+    visibility = [ ":*" ]
+    headers = [
+      "include/arch/arch_thread.h",
+      "include/arch/arm64.h",
+      "include/arch/arm64/mp.h",
+      "include/arch/regs.h",
+    ]
     cpp = true
     non_rust_deps = [ ":headers" ]
     notice_year = 2026
     raw_lines = [ "#![no_std]" ]
-    type_allowlist = [ "arm64_microarch" ]
-
-    # Every arm64_microarch value Rust reads is produced by midr_to_microarch.
-    # C++ never stores into a location Rust reads as this enum.
-    rustified_enum = [ "arm64_microarch" ]
-    explicit_padding = false
-    expect_lints = [ "non_camel_case_types" ]
+    var_allowlist = [
+      "ARCH_THREAD_.*",
+      "ARM64_EXCEPTION_FLAG_LOWER_EL",
+      "ARM64_IFRAME_.*",
+      "CURRENT_.*_OFFSET",
+      "FPSTATE_.*_OFFSET",
+      "PERCPU_.*",
+    ]
   }
 
-  kernel_bindgen_crate("arm64-mp-bindings") {
-    headers = [ "include/arch/arm64/mp.h" ]
+  kernel_bindgen_crate("arm64-types-bindings") {
+    visibility = [ ":*" ]
+    headers = [
+      "include/arch/arm64.h",
+      "//zircon/system/public/zircon/hw/debug/arm64.h",
+      "//zircon/system/public/zircon/syscalls/debug.h",
+    ]
     cpp = true
     non_rust_deps = [
       ":headers",
-      "//zircon/kernel/lib/ktl:headers",
+      "//zircon/system/public",
     ]
-    notice_year = 2026
-    raw_lines = [ "#![no_std]" ]
-    explicit_padding = false
-    std_derives = [ "default" ]
-
-    # arch_exception_context and ARM64_EXCEPTION_FLAG_LOWER_EL come from
-    # arch/arm64.h, which mp.h includes.
-    type_allowlist = [
-      "arch_exception_context",
-      "arm64_percpu",
-    ]
-    var_allowlist = [
-      "ARM64_EXCEPTION_FLAG_LOWER_EL",
-      "ARM64_MPIDR_MASK",
-      "PERCPU_IN_RESTRICTED_MODE",
-    ]
-    expect_lints = [
-      "non_camel_case_types",
-      "non_upper_case_globals",
-    ]
-  }
-
-  kernel_bindgen_crate("arm64-thread-bindings") {
-    headers = [ "include/arch/arch_thread.h" ]
-    cpp = true
-    non_rust_deps = [ ":headers" ]
     notice_year = 2026
     raw_lines = [ "#![no_std]" ]
     type_allowlist = [
-      "arch_thread",
+      "arch_exception_context",
       "zx_arm64_thread_state_debug_regs_t",
       "zx_arm64_thread_state_fp_regs_t",
-      "zx_arm64_thread_state_sve_regs_t",
       "zx_arm64_thread_state_vector_regs_t",
     ]
     var_allowlist = [
       "ARM64_MAX_HW_BREAKPOINTS",
       "ARM64_MAX_HW_WATCHPOINTS",
-      "CURRENT_MDSCR_OFFSET",
-      "CURRENT_PERCPU_PTR_OFFSET",
-      "FPSTATE_FFR_OFFSET",
-      "FPSTATE_FPCR_OFFSET",
-      "FPSTATE_FPSR_OFFSET",
-      "FPSTATE_P_REGS_OFFSET",
-      "FPSTATE_REGS_OFFSET",
-      "MSDCR_EL1_INITIAL_VALUE",
     ]
     explicit_padding = false
+    std_derives = [ "default" ]
+    layout_tests = true
     expect_lints = [ "non_camel_case_types" ]
   }
 
@@ -304,9 +273,8 @@ if (toolchain_environment == "kernel.phys" ||
     ]
     deps = [
       ":arch-arm64-aspace-bindings",
-      ":arm64-feature-bindings",
-      ":arm64-mp-bindings",
-      ":arm64-thread-bindings",
+      ":arm64-asm-bindings",
+      ":arm64-types-bindings",
       "hypervisor:hypervisor-rs",
       "//sdk/rust/zx-status",
       "//sdk/rust/zx-types",

@@ -41,36 +41,6 @@ struct arch_exception_context {
 static_assert(sizeof(arch_exception_context) == 32);
 static_assert(alignof(arch_exception_context) == 8);
 
-#define IO_BITMAP_BITS 65536
-#define IO_BITMAP_BYTES (IO_BITMAP_BITS / 8)
-
-/*
- * x86-64 TSS structure
- */
-typedef struct {
-  uint32_t rsvd0;
-  uint64_t rsp0;
-  uint64_t rsp1;
-  uint64_t rsp2;
-  uint32_t rsvd1;
-  uint32_t rsvd2;
-  uint64_t ist1;
-  uint64_t ist2;
-  uint64_t ist3;
-  uint64_t ist4;
-  uint64_t ist5;
-  uint64_t ist6;
-  uint64_t ist7;
-  uint32_t rsvd3;
-  uint32_t rsvd4;
-  uint16_t rsvd5;
-  uint16_t iomap_base;
-
-  uint8_t tss_bitmap[IO_BITMAP_BYTES + 1];
-} __PACKED tss_64_t;
-
-typedef tss_64_t tss_t;
-
 static inline void x86_cli() { __asm__ __volatile__("cli"); }
 
 static inline uint64_t x86_read_gs_offset64(uintptr_t offset) {
@@ -79,18 +49,10 @@ static inline uint64_t x86_read_gs_offset64(uintptr_t offset) {
   return ret;
 }
 
-static inline void x86_write_gs_offset64(uintptr_t offset, uint64_t val) {
-  __asm__("movq  %0, %%gs:%1" : : "ir"(val), "m"(*(uint64_t*)(offset)) : "memory");
-}
-
 static inline uint32_t x86_read_gs_offset32(uintptr_t offset) {
   uint32_t ret;
   __asm__("movl  %%gs:%1, %0" : "=r"(ret) : "m"(*(uint32_t*)(offset)));
   return ret;
-}
-
-static inline void x86_write_gs_offset32(uintptr_t offset, uint32_t val) {
-  __asm__("movl   %0, %%gs:%1" : : "ir"(val), "m"(*(uint32_t*)(offset)) : "memory");
 }
 
 typedef uint64_t x86_flags_t;

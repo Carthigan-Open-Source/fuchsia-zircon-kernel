@@ -7,7 +7,8 @@
 #ifndef ZIRCON_KERNEL_ARCH_X86_INCLUDE_ARCH_X86_HYPERVISOR_SVM_STATE_H_
 #define ZIRCON_KERNEL_ARCH_X86_INCLUDE_ARCH_X86_HYPERVISOR_SVM_STATE_H_
 
-// LINT.IfChange(svm_state_offsets)
+// Offsets into `SvmState`, validated at compile time in
+// `//zircon/kernel/arch/x86/hypervisor/svm/state.rs`.
 #define SVM_HS_VMCB_PA 0
 #define SVM_HS_XCR0 (SVM_HS_VMCB_PA + 8)
 
@@ -26,6 +27,5 @@
 #define SVM_GS_R13 (SVM_GS_R12 + 8)
 #define SVM_GS_R14 (SVM_GS_R13 + 8)
 #define SVM_GS_R15 (SVM_GS_R14 + 8)
-// LINT.ThenChange(//zircon/kernel/arch/x86/hypervisor/svm/state.rs:svm_state_offsets)
 
 #endif  // ZIRCON_KERNEL_ARCH_X86_INCLUDE_ARCH_X86_HYPERVISOR_SVM_STATE_H_

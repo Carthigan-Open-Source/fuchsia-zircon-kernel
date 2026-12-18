@@ -9,9 +9,9 @@
 
 use core::sync::atomic::{AtomicBool, Ordering};
 
+use super::mp::ARM64_MPIDR_MASK;
+use super::registers::MSDCR_EL1_INITIAL_VALUE;
 use arch_arm64_aspace_bindings::kMmuTcrFlagsKernel;
-use arm64_mp_bindings::ARM64_MPIDR_MASK;
-use arm64_thread_bindings::MSDCR_EL1_INITIAL_VALUE;
 use boot_options::{Arm64AlternateVbar, BootOptions};
 use debug::{dprintf, ltracef};
 use kprint::kprintln;

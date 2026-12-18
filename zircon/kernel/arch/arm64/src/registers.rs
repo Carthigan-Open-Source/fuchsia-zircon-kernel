@@ -18,12 +18,43 @@ use super::exceptions::alt_hex_lead;
 use super::vm::is_user_accessible;
 use super::{Iframe, isb};
 
-/// Kernel tracking of the current state of the debug registers for a particular thread
-/// (`arm64_debug_state_t`).
-pub(super) type Arm64DebugState = arm64_thread_bindings::arm64_debug_state_t;
+/// Initial value for `MDSCR_EL1` when starting userspace, disabling all debug exceptions.
+///
+/// Instruction Breakpoint Exceptions (software breakpoints) cannot be disabled and `MDSCR_EL1`
+/// does not affect single-step behavior.
+pub(super) const MSDCR_EL1_INITIAL_VALUE: u32 = 0;
 
-const ARM64_MAX_HW_BREAKPOINTS: usize = arm64_thread_bindings::ARM64_MAX_HW_BREAKPOINTS as usize;
-const ARM64_MAX_HW_WATCHPOINTS: usize = arm64_thread_bindings::ARM64_MAX_HW_WATCHPOINTS as usize;
+const ARM64_MAX_HW_BREAKPOINTS: usize = arm64_types_bindings::ARM64_MAX_HW_BREAKPOINTS as usize;
+const ARM64_MAX_HW_WATCHPOINTS: usize = arm64_types_bindings::ARM64_MAX_HW_WATCHPOINTS as usize;
+
+/// Single hardware breakpoint control/value register pair (`DBGBCR<n>_EL1`, `DBGBVR<n>_EL1`).
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+pub(super) struct Arm64HwBreakpoint {
+    pub dbgbcr: u32,
+    pub dbgbvr: u64,
+}
+
+/// Single hardware watchpoint control/value register pair (`DBGWCR<n>_EL1`, `DBGWVR<n>_EL1`).
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+pub(super) struct Arm64HwWatchpoint {
+    pub dbgwcr: u32,
+    pub dbgwvr: u64,
+}
+
+/// Kernel tracking of the current state of the debug registers for a particular thread.
+///
+/// ARMv8 can have from 2 to 16 HW breakpoints and 2 to 16 HW watchpoints. This struct holds all of
+/// them; entries past the platform's implemented count are ignored.
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+pub(super) struct Arm64DebugState {
+    pub hw_bps: [Arm64HwBreakpoint; ARM64_MAX_HW_BREAKPOINTS],
+    pub hw_wps: [Arm64HwWatchpoint; ARM64_MAX_HW_WATCHPOINTS],
+    pub far: u64,
+    pub esr: u32,
+}
 
 // The bank writers accept any index below `DEBUG_BANK_SIZE`.
 zr::static_assert!(ARM64_MAX_HW_BREAKPOINTS == DEBUG_BANK_SIZE);

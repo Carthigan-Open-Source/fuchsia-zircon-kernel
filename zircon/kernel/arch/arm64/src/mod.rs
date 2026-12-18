@@ -191,26 +191,62 @@ fn arm64_feat_pmuv3_enabled() -> bool {
 
 /// Architectural interrupt frame for aarch64 user space entry/exit.
 ///
-/// Layout must exactly match C++ `iframe_t` (`zircon/kernel/arch/arm64/include/arch/regs.h`).
+/// The layout is validated against `ARM64_IFRAME_*` in `<arch/regs.h>` (used by `exceptions.S` and
+/// `uspace_entry.S`). The registers are grouped into adjacent pairs for `ldp`/`stp` and so that
+/// synchronous EL1-to-EL1 exception handlers can point `x29` at the `(r[29], elr)` pair as a
+/// synthetic frame-pointer record for backtracing:
+///
+/// 1. `r[0..30]` are paired (`r[2n]` followed by `r[2n + 1]`).
+/// 2. `elr` immediately follows `r[29]`.
+/// 3. `spsr` immediately follows `elr`.
+/// 4. `usp` immediately follows `lr`.
 #[repr(C)]
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct Iframe {
     pub r: [u64; 30], // x0-x29
-    pub elr: u64,     // ELR_EL1
-    pub spsr: u64,    // SPSR_EL1
-    pub lr: u64,      // x30
-    pub usp: u64,     // SP_EL0
+    /// `ELR_EL1` (must immediately follow `r[29]`).
+    pub elr: u64,
+    /// `SPSR_EL1` (must immediately follow `elr`).
+    pub spsr: u64,
+    /// `x30` (arm64 link register).
+    pub lr: u64,
+    /// `SP_EL0` if from a lower EL, otherwise the `SP` before the iframe was pushed.
+    pub usp: u64,
 }
 
 pub type SyscallRegs = Iframe;
 
-zr::static_assert!(core::mem::size_of::<Iframe>() == 272);
-zr::static_assert!(core::mem::align_of::<Iframe>() == 8);
-zr::static_assert!(core::mem::offset_of!(Iframe, r) == 0);
-zr::static_assert!(core::mem::offset_of!(Iframe, elr) == 240);
-zr::static_assert!(core::mem::offset_of!(Iframe, spsr) == 248);
-zr::static_assert!(core::mem::offset_of!(Iframe, lr) == 256);
-zr::static_assert!(core::mem::offset_of!(Iframe, usp) == 264);
+zr::static_assert!(core::mem::size_of::<Iframe>().is_multiple_of(16));
+zr::static_assert!(
+    core::mem::size_of::<Iframe>() == arm64_asm_bindings::ARM64_IFRAME_SIZE as usize
+);
+zr::static_assert!(
+    core::mem::align_of::<Iframe>() == arm64_asm_bindings::ARM64_IFRAME_ALIGN as usize
+);
+zr::static_assert!(
+    core::mem::offset_of!(Iframe, r) == arm64_asm_bindings::ARM64_IFRAME_OFFSET_R as usize
+);
+zr::static_assert!(
+    core::mem::offset_of!(Iframe, r) + 30 * core::mem::size_of::<u64>()
+        == core::mem::offset_of!(Iframe, elr)
+);
+zr::static_assert!(
+    core::mem::offset_of!(Iframe, elr) == arm64_asm_bindings::ARM64_IFRAME_OFFSET_ELR as usize
+);
+zr::static_assert!(
+    core::mem::offset_of!(Iframe, elr) + core::mem::size_of::<u64>()
+        == core::mem::offset_of!(Iframe, spsr)
+);
+zr::static_assert!(
+    core::mem::offset_of!(Iframe, lr) == arm64_asm_bindings::ARM64_IFRAME_OFFSET_LR as usize
+);
+zr::static_assert!(
+    core::mem::offset_of!(Iframe, usp) == arm64_asm_bindings::ARM64_IFRAME_OFFSET_USP as usize
+);
+zr::static_assert!(
+    core::mem::offset_of!(Iframe, lr) + core::mem::size_of::<u64>()
+        == core::mem::offset_of!(Iframe, usp)
+);
 
 #[allow(unused_imports)]
 pub use arch_types_bindings::{GeneralRegsSource, UserEntryState};

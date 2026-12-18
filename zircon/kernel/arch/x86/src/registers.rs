@@ -6,11 +6,10 @@
 
 use core::cell::UnsafeCell;
 use core::fmt::Write;
-use core::mem::{align_of, size_of};
+use core::mem::{align_of, offset_of, size_of};
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use debug::ltracef;
-use x86_registers_bindings::{x86_debug_state, x86_xsave_area, x86_xsave_legacy_area};
 
 use super::feature::{self, X86CpuidLeafNum};
 use super::x86::{read_msr, x86_get_cr0, x86_get_cr2, x86_get_cr4, x86_set_cr0, x86_set_cr4};
@@ -226,6 +225,19 @@ pub const X86_FLAGS_USER: u64 = X86_FLAGS_CF
     | X86_FLAGS_AC
     | X86_FLAGS_ID;
 
+// Match the subset of register constants shared with C++ and assembly in `<arch/x86/registers.h>`.
+zr::static_assert!(X86_CR0_PE == x86_asm_bindings::X86_CR0_PE as u64);
+zr::static_assert!(X86_CR0_NW == x86_asm_bindings::X86_CR0_NW as u64);
+zr::static_assert!(X86_CR0_CD == x86_asm_bindings::X86_CR0_CD as u64);
+zr::static_assert!(X86_CR0_PG == x86_asm_bindings::X86_CR0_PG as u64);
+zr::static_assert!(X86_CR4_PAE == x86_asm_bindings::X86_CR4_PAE as u64);
+zr::static_assert!(X86_CR4_PGE == x86_asm_bindings::X86_CR4_PGE as u64);
+zr::static_assert!(X86_CR3_BASE_MASK == x86_asm_bindings::X86_CR3_BASE_MASK);
+zr::static_assert!(X86_EFER_LME == x86_asm_bindings::X86_EFER_LME as u64);
+zr::static_assert!(X86_EFER_NXE == x86_asm_bindings::X86_EFER_NXE as u64);
+zr::static_assert!(X86_MSR_IA32_EFER == x86_asm_bindings::X86_MSR_IA32_EFER);
+zr::static_assert!(X86_FLAGS_IF == x86_asm_bindings::X86_FLAGS_IF as u64);
+
 /* DR6 */
 pub const X86_DR6_B0: u64 = 1 << 0;
 pub const X86_DR6_B1: u64 = 1 << 1;
@@ -350,21 +362,73 @@ const XSAVE_MAX_COMPONENTS: usize = 63;
 /// Bit in `XCOMP_BV` field of xsave indicating compacted format.
 const XSAVE_XCOMP_BV_COMPACT: u64 = 1u64 << 63;
 
+/// 128-bit x87/SSE register slot inside [`X86XsaveLegacyArea`].
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct X86Reg128 {
+    pub low: u64,
+    pub high: u64,
+}
+
 /// Legacy x87/SSE save area.
-pub type X86XsaveLegacyArea = x86_xsave_legacy_area;
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct X86XsaveLegacyArea {
+    /// FPU control word.
+    pub fcw: u16,
+    /// FPU status word.
+    pub fsw: u16,
+    /// Abridged FPU tag word (not the same as the FTW register; see Intel manual sec 10.5.1.1).
+    pub ftw: u8,
+    pub reserved: u8,
+    /// FPU opcode.
+    pub fop: u16,
+    /// FPU instruction pointer.
+    pub fip: u64,
+    /// FPU data pointer.
+    pub fdp: u64,
+    /// SSE control/status register.
+    pub mxcsr: u32,
+    pub mxcsr_mask: u32,
+    /// x87/MMX state. For x87 the low 80 bits hold the register; for MMX the low 64 bits.
+    pub st: [X86Reg128; 8],
+    /// SSE registers.
+    pub xmm: [X86Reg128; 16],
+}
 
 zr::static_assert!(size_of::<X86XsaveLegacyArea>() == 416);
 zr::static_assert!(align_of::<X86XsaveLegacyArea>() == 8);
+zr::static_assert!(offset_of!(X86XsaveLegacyArea, mxcsr) == 24);
+zr::static_assert!(offset_of!(X86XsaveLegacyArea, mxcsr_mask) == 28);
+zr::static_assert!(offset_of!(X86XsaveLegacyArea, st) == 32);
+zr::static_assert!(offset_of!(X86XsaveLegacyArea, xmm) == 160);
 
-/// Format described in Intel 3A section 13.4 (`x86_xsave_area`).
-type XsaveArea = x86_xsave_area;
+/// Format described in Intel 3A section 13.4.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct XsaveArea {
+    /// Always valid, even when using the older `fxsave`.
+    legacy: X86XsaveLegacyArea,
+    reserved1: [u8; 96],
+    // The XSAVE header. It and the extended regions are only valid when using xsave, not fxsave.
+    xstate_bv: u64,
+    xcomp_bv: u64,
+    reserved2: [u8; 48],
+}
 
 zr::static_assert!(size_of::<XsaveArea>() == XSAVE_EXTENDED_AREA_OFFSET);
 zr::static_assert!(align_of::<XsaveArea>() == 8);
+zr::static_assert!(offset_of!(XsaveArea, xstate_bv) == 512);
+zr::static_assert!(offset_of!(XsaveArea, xcomp_bv) == 520);
 
-/// Kernel tracking of the current state of the x86 debug registers for a particular thread
-/// (`x86_debug_state_t`).
-pub type X86DebugState = x86_debug_state;
+/// Kernel tracking of the current state of the x86 debug registers for a particular thread.
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct X86DebugState {
+    pub dr: [u64; 4],
+    pub dr6: u64,
+    pub dr7: u64,
+}
 
 zr::static_assert!(size_of::<X86DebugState>() == 48);
 zr::static_assert!(align_of::<X86DebugState>() == 8);
@@ -971,18 +1035,6 @@ zr::static_assert!(
     core::mem::offset_of!(super::thread::ArchThread, extended_register_buffer)
         % align_of::<AlignedInitState>()
         == 0
-);
-zr::static_assert!(
-    // SAFETY: `ArchThread` (`arch_thread`) is a `#[repr(C)]` struct whose fields are primitive
-    // integers, raw pointers, fixed-size arrays thereof, `bool` (`0` is `false`), and
-    // `GeneralRegsSource` (`#[repr(u32)]` with `GeneralRegsSource::None = 0`), for all of which
-    // all-zero bytes are valid, and `size_of_val` only queries the field size at compile time
-    // without reading memory.
-    unsafe {
-        core::mem::size_of_val(
-            &core::mem::zeroed::<super::thread::ArchThread>().extended_register_buffer,
-        )
-    } == X86_MAX_EXTENDED_REGISTER_SIZE
 );
 
 /// Performs an extended register context switch from `old_thread` to `new_thread`.

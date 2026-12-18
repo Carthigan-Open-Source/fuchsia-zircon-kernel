@@ -6,16 +6,16 @@
 
 #include <arch/arch_thread.h>
 #include <arch/arm64/hypervisor/el2_state.h>
-#include <arch/arm64/mmu.h>
 #include <asm.h>
 #include <lib/arch/arm64/feature-asm.h>
+#include <lib/arch/arm64/system-asm.h>
 #include <lib/arch/asm.h>
 #include <zircon/errors.h>
 
 #define ESR_EL2_EC_FP                   0x07
 #define ESR_EL2_EC_SHIFT                26
 
-#define MDCR_EL2_TDOSA                  BIT_32(10)
+#define MDCR_EL2_TDOSA                  (0x1 << 10)
 
 // The switching code here can use the FP / vector registers, though
 // most kernel code cannot.
@@ -77,7 +77,7 @@ reg_xa  .req x11
 
 // Save/restore host FP/SIMD state using current_thread->arch.fpstate (regs,
 // fpcr, and fpsr only; never touches SVE p_regs or ffr). Expects reg_xs to hold
-// the host TPIDR_EL1 (&current_thread->arch.thread_pointer_location) and
+// the host TPIDR_EL1 (&current_thread->arch.sp) and
 // clobbers only reg_xs and reg_xt/reg_wt (cannot call arm64_fpu_* helpers
 // because x0, w1, x8, and x30 hold live guest registers in el2_fp_enter).
 .macro host_fp_state inst

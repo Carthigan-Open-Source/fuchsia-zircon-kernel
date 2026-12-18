@@ -404,7 +404,7 @@
     // it appear (to backtrace code) like we have another frame in our
     // backtrace, but one where the instruction pointer of the frame is the
     // address of the fault itself, instead of being where a `bl` would return
-    // to.  See comments in arch/arm64/include/arch/regs.h for more details.
+    // to.  See `Iframe` in `arch/arm64/src/mod.rs` for more details.
     //
     // TODO(johngro): Currently this code assumes that backtraces will always be
     // computed using frame pointers on the main stack.  Someday, if we want the

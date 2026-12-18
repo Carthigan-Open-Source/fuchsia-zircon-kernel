@@ -21,25 +21,13 @@ source_set("hypervisor") {
 
 kernel_bindgen_crate("hypervisor-bindings") {
   visibility = [ ":*" ]
-  headers = [
-    "//zircon/kernel/arch/arm64/include/arch/arm64/hypervisor/el2_state.h",
-    "//zircon/kernel/arch/arm64/include/arch/arm64/hypervisor/gic/el2.h",
-  ]
-  non_rust_deps = [
-    "//zircon/kernel/arch/arm64:headers",
-    "//zircon/kernel/lib/arch:headers",
-  ]
-  cpp = true
+  headers =
+      [ "//zircon/kernel/arch/arm64/include/arch/arm64/hypervisor/el2_state.h" ]
   notice_year = 2026
 
   # Layout and constant contract: `el2_state.rs` asserts sizes, alignments, and
   # field offsets of `El2State` sub-structs and `IchState` against `el2_state.h`
-  # assembly constants, and `gic/mod.rs` shares `IchState`, `IS_MAX_*`, and
-  # `arm64_el2_gicv3_*` assembly entrypoints with `el2_state.h` and `gic/el2.h`.
-  type_allowlist = [ "IchState" ]
-  opaque_types = [ "IchState" ]
-  additional_bindgen_flags = [ "--no-recursive-allowlist" ]
-  function_allowlist = [ "arm64_el2_gicv3_.*" ]
+  # `#define` constants, and `gic/mod.rs` / `gic/gicv2.rs` read `IS_MAX_*`.
   var_allowlist = [
     "ES_.*",
     "FS_.*",
@@ -48,11 +36,7 @@ kernel_bindgen_crate("hypervisor-bindings") {
     "HS_.*",
     "IS_.*",
     "SS_.*",
-    "kGs.*Offset",
-    "kHs.*Offset",
-    "kIsLr0Offset",
   ]
-  expect_lints = [ "non_upper_case_globals" ]
   raw_lines = [ "#![no_std]" ]
 }
 

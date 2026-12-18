@@ -64,23 +64,27 @@ const NMI_IST_INDEX: u8 = 1;
 const MCE_IST_INDEX: u8 = 2;
 const DBF_IST_INDEX: u8 = 3;
 
-/// Offsets into [`X86Percpu`], used by assembly and `%gs`-relative accessors.
-pub const PERCPU_DIRECT_OFFSET: usize = 0x0;
-pub const PERCPU_CURRENT_THREAD_OFFSET: usize = 0x8;
-pub const ZX_TLS_STACK_GUARD_OFFSET: usize = 0x10;
-pub const ZX_TLS_UNSAFE_SP_OFFSET: usize = 0x18;
-pub const PERCPU_SAVED_USER_SP_OFFSET: usize = 0x20;
-pub const PERCPU_IN_RESTRICTED_MODE: usize = 0x28;
-pub const PERCPU_GPF_RETURN_OFFSET: usize = 0x50;
-pub const PERCPU_CPU_NUM_OFFSET: usize = 0x58;
-pub const PERCPU_NUM_SPINLOCKS_OFFSET: usize = 0x5c;
-pub const PERCPU_LAST_USER_ASPACE_OFFSET: usize = 0x60;
-pub const PERCPU_HIGH_LEVEL_PERCPU_OFFSET: usize = 0x68;
-pub const PERCPU_DEFAULT_TSS_OFFSET: usize = 0x70;
-pub const PERCPU_KERNEL_SP_OFFSET: usize = PERCPU_DEFAULT_TSS_OFFSET + 4;
-pub const PERCPU_INTERRUPT_STACKS_NMI_OFFSET: usize = 0x20e0;
+/// Offsets into [`X86Percpu`], used by assembly, C++, and `%gs`-relative accessors.
+pub const PERCPU_DIRECT_OFFSET: usize = offset_of!(X86Percpu, direct);
+pub const PERCPU_CURRENT_THREAD_OFFSET: usize =
+    x86_asm_bindings::PERCPU_CURRENT_THREAD_OFFSET as usize;
+pub const ZX_TLS_STACK_GUARD_OFFSET: usize = zx_types::ZX_TLS_STACK_GUARD_OFFSET as usize;
+pub const ZX_TLS_UNSAFE_SP_OFFSET: usize = zx_types::ZX_TLS_UNSAFE_SP_OFFSET as usize;
+pub const PERCPU_SAVED_USER_SP_OFFSET: usize =
+    x86_asm_bindings::PERCPU_SAVED_USER_SP_OFFSET as usize;
+pub const PERCPU_IN_RESTRICTED_MODE: usize = x86_asm_bindings::PERCPU_IN_RESTRICTED_MODE as usize;
+pub const PERCPU_GPF_RETURN_OFFSET: usize = x86_asm_bindings::PERCPU_GPF_RETURN_OFFSET as usize;
+pub const PERCPU_CPU_NUM_OFFSET: usize = x86_asm_bindings::PERCPU_CPU_NUM_OFFSET as usize;
+pub const PERCPU_NUM_SPINLOCKS_OFFSET: usize = offset_of!(X86Percpu, num_spinlocks);
+pub const PERCPU_LAST_USER_ASPACE_OFFSET: usize = offset_of!(X86Percpu, last_user_aspace);
+pub const PERCPU_HIGH_LEVEL_PERCPU_OFFSET: usize =
+    x86_asm_bindings::PERCPU_HIGH_LEVEL_PERCPU_OFFSET as usize;
+pub const PERCPU_DEFAULT_TSS_OFFSET: usize = x86_asm_bindings::PERCPU_DEFAULT_TSS_OFFSET as usize;
+pub const PERCPU_KERNEL_SP_OFFSET: usize = x86_asm_bindings::PERCPU_KERNEL_SP_OFFSET as usize;
+pub const PERCPU_INTERRUPT_STACKS_NMI_OFFSET: usize =
+    x86_asm_bindings::PERCPU_INTERRUPT_STACKS_NMI_OFFSET as usize;
 
-pub const INTERRUPT_STACK_SIZE: usize = 4096;
+pub const INTERRUPT_STACK_SIZE: usize = x86_asm_bindings::INTERRUPT_STACK_SIZE as usize;
 
 /// Reserved space for special interrupt stacks (`x86_percpu::interrupt_stacks`).
 #[repr(C, align(16))]
@@ -162,7 +166,7 @@ zr::static_assert!(size_of::<X86Percpu>() == 0x5100);
 zr::static_assert!(align_of::<X86Percpu>() == 64);
 zr::static_assert!(size_of::<InterruptStacks>() == 3 * INTERRUPT_STACK_SIZE);
 
-zr::static_assert!(offset_of!(X86Percpu, direct) == PERCPU_DIRECT_OFFSET);
+zr::static_assert!(offset_of!(X86Percpu, direct) == 0);
 zr::static_assert!(offset_of!(X86Percpu, current_thread) == PERCPU_CURRENT_THREAD_OFFSET);
 zr::static_assert!(offset_of!(X86Percpu, stack_guard) == ZX_TLS_STACK_GUARD_OFFSET);
 zr::static_assert!(offset_of!(X86Percpu, kernel_unsafe_sp) == ZX_TLS_UNSAFE_SP_OFFSET);
@@ -171,8 +175,6 @@ zr::static_assert!(offset_of!(X86Percpu, in_restricted_mode) == PERCPU_IN_RESTRI
 zr::static_assert!(offset_of!(X86Percpu, blocking_disallowed) == 0x2c);
 zr::static_assert!(offset_of!(X86Percpu, gpf_return_target) == PERCPU_GPF_RETURN_OFFSET);
 zr::static_assert!(offset_of!(X86Percpu, cpu_num) == PERCPU_CPU_NUM_OFFSET);
-zr::static_assert!(offset_of!(X86Percpu, num_spinlocks) == PERCPU_NUM_SPINLOCKS_OFFSET);
-zr::static_assert!(offset_of!(X86Percpu, last_user_aspace) == PERCPU_LAST_USER_ASPACE_OFFSET);
 zr::static_assert!(offset_of!(X86Percpu, high_level_percpu) == PERCPU_HIGH_LEVEL_PERCPU_OFFSET);
 zr::static_assert!(offset_of!(X86Percpu, default_tss) == PERCPU_DEFAULT_TSS_OFFSET);
 zr::static_assert!(
@@ -316,7 +318,7 @@ fn mp_use_monitor() -> bool {
     unsafe { *USE_MONITOR.0.get() }
 }
 
-/// Returns a pointer to the calling CPU's `X86Percpu` (`x86_get_percpu()`).
+/// Returns a pointer to the calling CPU's `X86Percpu`.
 ///
 /// # Safety
 ///
@@ -332,7 +334,7 @@ pub unsafe fn get_percpu() -> *mut X86Percpu {
     }
 }
 
-/// Returns a pointer to `cpu_num`'s `X86Percpu` (`x86_percpu_for` / `x86_get_percpu(cpu_num)`).
+/// Returns a pointer to `cpu_num`'s `X86Percpu`.
 ///
 /// # Safety
 ///
@@ -669,7 +671,7 @@ pub unsafe fn set_local_apic_id(apic_id: u32) {
     }
 }
 
-/// Returns `cpu_num`'s local APIC ID (`x86_get_percpu(cpu_num).apic_id`).
+/// Returns `cpu_num`'s local APIC ID (`percpu_for(cpu_num).apic_id`).
 ///
 /// # Safety
 ///
@@ -680,7 +682,7 @@ pub unsafe fn percpu_get_apic_id(cpu_num: cpu_num_t) -> u32 {
     unsafe { (*percpu_for(cpu_num)).apic_id }
 }
 
-/// Returns the calling CPU's local APIC ID (`x86_get_percpu()->apic_id`).
+/// Returns the calling CPU's local APIC ID (`get_percpu().apic_id`).
 ///
 /// # Safety
 ///

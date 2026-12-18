@@ -28,7 +28,7 @@ use super::{GeneralRegsSource, Iframe, SyscallRegs, vm};
 use crate::clt_tag;
 use crate::kernel::thread::{Thread, ThreadLockGuard, thread_lock_guard};
 
-pub use x86_registers_bindings::{
+pub use x86_types_bindings::{
     zx_thread_state_debug_regs_t, zx_thread_state_fp_regs_t, zx_thread_state_vector_regs_t,
 };
 
@@ -358,16 +358,10 @@ pub unsafe fn get_general_regs(
 
         match (*arch).general_regs_source {
             GeneralRegsSource::Iframe => {
-                fill_in_gregs_from_iframe(
-                    out_ptr,
-                    &*(*arch).suspended_general_regs.iframe.cast::<Iframe>(),
-                );
+                fill_in_gregs_from_iframe(out_ptr, &*(*arch).suspended_general_regs.iframe);
             }
             GeneralRegsSource::Syscall => {
-                fill_in_gregs_from_syscall(
-                    out_ptr,
-                    &*(*arch).suspended_general_regs.syscall.cast::<SyscallRegs>(),
-                );
+                fill_in_gregs_from_syscall(out_ptr, &*(*arch).suspended_general_regs.syscall);
             }
             GeneralRegsSource::None => {
                 panic!("unexpected GeneralRegsSource::None");
@@ -441,16 +435,10 @@ pub unsafe fn set_general_regs(
 
         match (*arch).general_regs_source {
             GeneralRegsSource::Iframe => {
-                fill_in_iframe_from_gregs(
-                    &mut *(*arch).suspended_general_regs.iframe.cast::<Iframe>(),
-                    in_,
-                );
+                fill_in_iframe_from_gregs(&mut *(*arch).suspended_general_regs.iframe, in_);
             }
             GeneralRegsSource::Syscall => {
-                fill_in_syscall_from_gregs(
-                    &mut *(*arch).suspended_general_regs.syscall.cast::<SyscallRegs>(),
-                    in_,
-                );
+                fill_in_syscall_from_gregs(&mut *(*arch).suspended_general_regs.syscall, in_);
             }
             GeneralRegsSource::None => {
                 panic!("unexpected GeneralRegsSource::None");
@@ -502,12 +490,8 @@ pub unsafe fn get_single_step(
         }
 
         match (*arch).general_regs_source {
-            GeneralRegsSource::Iframe => {
-                (*(*arch).suspended_general_regs.iframe.cast::<Iframe>()).flags
-            }
-            GeneralRegsSource::Syscall => {
-                (*(*arch).suspended_general_regs.syscall.cast::<SyscallRegs>()).rflags
-            }
+            GeneralRegsSource::Iframe => (*(*arch).suspended_general_regs.iframe).flags,
+            GeneralRegsSource::Syscall => (*(*arch).suspended_general_regs.syscall).rflags,
             GeneralRegsSource::None => {
                 panic!("unexpected GeneralRegsSource::None");
             }
@@ -559,12 +543,8 @@ pub unsafe fn set_single_step(
         }
 
         match (*arch).general_regs_source {
-            GeneralRegsSource::Iframe => {
-                &mut (*(*arch).suspended_general_regs.iframe.cast::<Iframe>()).flags
-            }
-            GeneralRegsSource::Syscall => {
-                &mut (*(*arch).suspended_general_regs.syscall.cast::<SyscallRegs>()).rflags
-            }
+            GeneralRegsSource::Iframe => &mut (*(*arch).suspended_general_regs.iframe).flags,
+            GeneralRegsSource::Syscall => &mut (*(*arch).suspended_general_regs.syscall).rflags,
             GeneralRegsSource::None => {
                 panic!("unexpected GeneralRegsSource::None");
             }

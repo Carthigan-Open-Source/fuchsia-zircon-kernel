@@ -6,19 +6,20 @@
 
 //! Microarchitecture-specific workarounds and optimizations
 
+use super::feature::arm64_microarch;
 use super::mp::read_percpu_field;
 use crate::psci::psci_get_version;
-use arm64_mp_bindings as mp_bindings;
 
 /// Returns whether the calling CPU's microarchitecture needs the Spectre V2 mitigation.
 pub fn arm64_uarch_needs_spectre_v2_mitigation() -> bool {
+    const CORTEX_A57: u32 = arm64_microarch::ARM_CORTEX_A57 as u32;
+    const CORTEX_A72: u32 = arm64_microarch::ARM_CORTEX_A72 as u32;
+    const CORTEX_A73: u32 = arm64_microarch::ARM_CORTEX_A73 as u32;
+    const CORTEX_A75: u32 = arm64_microarch::ARM_CORTEX_A75 as u32;
+    const CN99XX: u32 = arm64_microarch::CAVIUM_CN99XX as u32;
     matches!(
         read_percpu_field!(microarch),
-        mp_bindings::arm64_microarch_ARM_CORTEX_A57
-            | mp_bindings::arm64_microarch_ARM_CORTEX_A72
-            | mp_bindings::arm64_microarch_ARM_CORTEX_A73
-            | mp_bindings::arm64_microarch_ARM_CORTEX_A75
-            | mp_bindings::arm64_microarch_CAVIUM_CN99XX
+        CORTEX_A57 | CORTEX_A72 | CORTEX_A73 | CORTEX_A75 | CN99XX
     )
 }
 
