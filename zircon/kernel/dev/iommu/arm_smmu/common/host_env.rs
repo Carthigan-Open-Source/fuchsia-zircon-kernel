@@ -17,6 +17,9 @@
 //!   Accesses anywhere else are plain volatile memory accesses, which lets a unit test use an
 //!   array as a register frame.
 //! - **Interrupts**, **pinned VMOs**, and the **`kernel.arm64.smmu-mode` boot option**.
+//! - **Spinlocks.** [`HostSpinLock`] stands in for the kernel's spinlock. It is an ordinary
+//!   mutex which counts how many the thread holds, so that the page allocator can refuse to be
+//!   called with one held, as the kernel's does.
 //!
 //! # One environment per thread
 //!
@@ -314,6 +317,7 @@ impl HostPinnedVmo {
 
     /// Looks up the contiguous physical address for `[offset, offset + size)` in this VMO.
     pub(crate) fn lookup_contiguous(&self, offset: u64, size: u64) -> Result<u64, Status> {
+        assert_no_spinlock_held("pinned VMO queried");
         let Ok(offset) = usize::try_from(offset) else {
             return Err(Status::OUT_OF_RANGE);
         };
@@ -353,6 +357,13 @@ impl HostPinnedVmo {
                 Ok(first)
             }
         }
+    }
+}
+
+impl Drop for HostPinnedVmo {
+    fn drop(&mut self) {
+        // In the kernel this unpins the pages, which takes the VMO's lock.
+        assert_no_spinlock_held("pinned VMO released");
     }
 }
 
@@ -456,6 +467,7 @@ std::thread_local! {
     static ENV: RefCell<HostEnv> = RefCell::new(HostEnv::new());
     static IRQ_DEPTH: Cell<usize> = const { Cell::new(0) };
     static DEFERRED_WORK_DEPTH: Cell<usize> = const { Cell::new(0) };
+    static SPINLOCKS_HELD: Cell<u32> = const { Cell::new(0) };
 }
 
 fn with_env<R>(f: impl FnOnce(&mut HostEnv) -> R) -> R {
@@ -464,6 +476,74 @@ fn with_env<R>(f: impl FnOnce(&mut HostEnv) -> R) -> R {
 
 fn page_layout() -> Layout {
     Layout::from_size_align(PAGE_SIZE_USIZE, PAGE_SIZE_USIZE).expect("page layout")
+}
+
+// ------------------------------------------------------------------
+// Spinlocks
+// ------------------------------------------------------------------
+
+/// How a [`HostSpinLock`] is acquired and released.
+pub struct HostSpinLockPolicy;
+
+// SAFETY: `acquire` and `reacquire` take the underlying `RawMutexStorage`, and it keeps every
+// other thread out until `release` releases it.
+unsafe impl ksync::LockPolicy<ksync::RawMutexStorage> for HostSpinLockPolicy {
+    type AcquireArgs = ();
+    type GuardState = ();
+
+    #[inline]
+    unsafe fn acquire(lock: &ksync::RawMutexStorage, _state: &mut Self::GuardState, _args: ()) {
+        lock.lock();
+        SPINLOCKS_HELD.with(|held| held.set(held.get() + 1));
+    }
+
+    #[inline]
+    unsafe fn reacquire(lock: &ksync::RawMutexStorage, state: &mut Self::GuardState) {
+        // SAFETY: The caller upholds the requirements of `acquire`.
+        unsafe { Self::acquire(lock, state, ()) };
+    }
+
+    #[inline]
+    unsafe fn release(lock: &ksync::RawMutexStorage, _state: &mut Self::GuardState) {
+        SPINLOCKS_HELD.with(|held| {
+            held.set(
+                held.get()
+                    .checked_sub(1)
+                    .expect("HostSpinLock released with no spinlock counted as held"),
+            );
+        });
+        // SAFETY: The caller guarantees the current thread holds the lock.
+        unsafe { lock.unlock() };
+    }
+}
+
+// SAFETY: `HostSpinLockPolicy` enforces exclusive mutual exclusion on `ksync::RawMutexStorage`.
+unsafe impl ksync::ExclusiveLockPolicy<ksync::RawMutexStorage> for HostSpinLockPolicy {}
+
+/// What the driver's spinlocks are on the host: a mutex which keeps count of how many of them
+/// the current thread holds.
+///
+/// In the kernel, allocating or freeing a page takes a mutex, which must not be done with a
+/// spinlock held (interrupts are off and the thread cannot block); the kernel asserts on it.
+/// A plain mutex here would let a host test do exactly that without complaint.
+pub type HostSpinLock = ksync::LockdepTracked<
+    ksync::RawMutexStorage,
+    HostSpinLockPolicy,
+    { ksync::LOCK_FLAGS_IRQ_SAFE },
+>;
+
+/// Returns how many [`HostSpinLock`]s the current thread holds.
+pub fn spinlocks_held() -> u32 {
+    SPINLOCKS_HELD.with(Cell::get)
+}
+
+fn assert_no_spinlock_held(what: &str) {
+    let held = spinlocks_held();
+    assert!(
+        held == 0,
+        "{what} with {held} spinlock(s) held (or at interrupt time): in the kernel this blocks or \
+         takes a mutex, which must not be done there"
+    );
 }
 
 // ------------------------------------------------------------------
@@ -480,6 +560,7 @@ pub unsafe fn pmm_alloc_page(_alloc_flags: u32, out_page: *mut *mut c_void) -> i
     if out_page.is_null() {
         return Status::INVALID_ARGS.into_raw();
     }
+    assert_no_spinlock_held("page allocated");
     let limited = with_env(|env| match env.alloc_limit.as_mut() {
         Some(0) => true,
         Some(left) => {
@@ -533,6 +614,7 @@ pub unsafe fn pmm_free_page(page: *mut c_void) {
     let Some(rec) = NonNull::new(page.cast::<PageRec>()) else {
         return;
     };
+    assert_no_spinlock_held("page freed");
     // SAFETY: The caller guarantees `page` is a live descriptor with no concurrent access.
     let (pa, cpu, poc, run_base, queue_node) = unsafe {
         let cpu = page_rec_cpu(rec);
@@ -617,6 +699,7 @@ pub fn pmm_alloc_contiguous(count: usize, align_log2: u8) -> Result<u64, Status>
     let size = count.checked_mul(PAGE_SIZE_USIZE).ok_or(Status::INVALID_ARGS)?;
     let align = PAGE_SIZE_USIZE.max(1usize << align_log2);
     let layout = Layout::from_size_align(size, align).map_err(|_| Status::INVALID_ARGS)?;
+    assert_no_spinlock_held("pages allocated");
     let limited = with_env(|env| match env.alloc_limit.as_mut() {
         Some(left) if *left < count as u64 => true,
         Some(left) => {
@@ -748,6 +831,7 @@ pub fn set_msi_setspi_doorbell_paddr(paddr: Option<u64>) {
 /// If a failing test leaked pages, their descriptors remain in `pages` so any dangling driver
 /// state cannot use-after-free them and the next `run()` still catches the non-empty PMM.
 pub fn reset() {
+    SPINLOCKS_HELD.with(|held| held.set(0));
     with_env(|env| {
         let pages = core::mem::take(&mut env.pages);
         let runs = core::mem::take(&mut env.runs);
@@ -1268,6 +1352,29 @@ pub fn interrupt_mock_has_handler(vector: u32) -> bool {
     })
 }
 
+/// RAII guard marking the current thread as running at interrupt time for the duration of an
+/// interrupt handler call, decrementing `SPINLOCKS_HELD` even if the handler panics.
+struct AtInterruptTime;
+
+impl AtInterruptTime {
+    fn new() -> Self {
+        SPINLOCKS_HELD.with(|held| held.set(held.get() + 1));
+        Self
+    }
+}
+
+impl Drop for AtInterruptTime {
+    fn drop(&mut self) {
+        SPINLOCKS_HELD.with(|held| {
+            held.set(
+                held.get()
+                    .checked_sub(1)
+                    .expect("AtInterruptTime dropped with no spinlock counted as held"),
+            );
+        });
+    }
+}
+
 /// Calls the interrupt handler of `vector` regardless of whether `vector` is masked, without
 /// draining deferred work, returning whether a handler was registered.
 pub(crate) fn interrupt_mock_force_trigger_handler(vector: u32) -> bool {
@@ -1280,6 +1387,7 @@ pub(crate) fn interrupt_mock_force_trigger_handler(vector: u32) -> bool {
         Some((handler, cookie)) => {
             IRQ_DEPTH.set(IRQ_DEPTH.get() + 1);
             let _depth = zr::defer(|| IRQ_DEPTH.set(IRQ_DEPTH.get().saturating_sub(1)));
+            let _irq_guard = AtInterruptTime::new();
             // SAFETY: Registered together with `cookie` by `register_int_handler`, which
             // guarantees `handler(cookie)` is sound and does not unwind foreign exceptions.
             unsafe { handler(cookie) };
@@ -1302,6 +1410,9 @@ pub(crate) fn interrupt_mock_trigger_handler(vector: u32) -> bool {
         Some((handler, cookie)) => {
             IRQ_DEPTH.set(IRQ_DEPTH.get() + 1);
             let _depth = zr::defer(|| IRQ_DEPTH.set(IRQ_DEPTH.get().saturating_sub(1)));
+            // A handler runs at interrupt time, where the page allocator may no more be called
+            // than under a spinlock. Count it as one for as long as the handler runs.
+            let _irq_guard = AtInterruptTime::new();
             // SAFETY: Registered together with `cookie` by `register_int_handler`, which
             // guarantees `handler(cookie)` is sound and does not unwind foreign exceptions.
             unsafe { handler(cookie) };
@@ -1459,6 +1570,7 @@ pub unsafe fn pinned_vmo_lookup_contiguous(
     size: usize,
     out_paddr: *mut u64,
 ) -> i32 {
+    assert_no_spinlock_held("pinned VMO queried");
     if pinned_vmo.is_null() || out_paddr.is_null() {
         return Status::INVALID_ARGS.into_raw();
     }
@@ -1490,8 +1602,8 @@ pub unsafe fn pinned_vmo_reset(pinned_vmo: *mut c_void) {
     // initialized, and exclusively accessible. Any non-null slot came from `Box::into_raw`.
     unsafe {
         let slot = vmo_slot(pinned_vmo);
-        let ptr = core::ptr::replace(slot, core::ptr::null_mut());
-        if !ptr.is_null() {
+        if !(*slot).is_null() {
+            let ptr = core::ptr::replace(slot, core::ptr::null_mut());
             drop(std::boxed::Box::from_raw(ptr));
         }
     }
@@ -1559,6 +1671,7 @@ pub fn root_resource_filter_deny_region_count() -> usize {
 
 /// Records a quarantine warning the driver logged.
 pub fn record_quarantine_warning(warning: QuarantineWarning) {
+    assert_no_spinlock_held("quarantine warning logged");
     with_env(|env| env.quarantine_warnings.push(warning));
 }
 
@@ -1569,12 +1682,29 @@ pub fn take_quarantine_warnings() -> Vec<QuarantineWarning> {
 
 /// Records that `SmmuV3Bti` logged a hardware translation fault.
 pub fn record_v3_translation_fault_log() {
+    assert_no_spinlock_held("translation fault logged");
     with_env(|env| env.v3_translation_fault_logs = env.v3_translation_fault_logs.saturating_add(1));
 }
 
 /// Returns and clears the count of SMMUv3 hardware translation faults logged since the last call.
 pub fn take_v3_translation_fault_logs() -> u32 {
     with_env(|env| core::mem::take(&mut env.v3_translation_fault_logs))
+}
+
+/// Panics if a spinlock is held or an interrupt handler is running.
+pub(crate) fn assert_may_block(what: &str) {
+    assert_no_spinlock_held(what);
+}
+
+/// Panics if a spinlock is held or an interrupt handler is running, enforcing a documented
+/// thread-context contract (e.g. `SmmuWaitEvent::signal` / `unsignal`).
+pub(crate) fn assert_thread_context(what: &str) {
+    let held = spinlocks_held();
+    assert!(
+        held == 0,
+        "{what} with {held} spinlock(s) held (or at interrupt time): violates documented \
+         thread-context contract"
+    );
 }
 
 /// Queues `func(arg)` for `worker_id` to be run in thread context by [`run_deferred_work`]. Work
@@ -1610,6 +1740,7 @@ pub(crate) fn run_one_deferred_work() -> bool {
     if DEFERRED_WORK_DEPTH.get() > 0 {
         return false;
     }
+    assert_no_spinlock_held("deferred work run");
     let next = with_env(|env| (!env.deferred_work.is_empty()).then(|| env.deferred_work.remove(0)));
     if let Some((_worker_id, func, arg)) = next {
         DEFERRED_WORK_DEPTH.set(DEFERRED_WORK_DEPTH.get() + 1);
@@ -1628,6 +1759,7 @@ pub(crate) fn run_one_deferred_work() -> bool {
 /// Runs queued work until there is none, including any it queues itself. Returns immediately
 /// without re-entering if a deferred worker turn is already active on this thread.
 pub(crate) fn run_deferred_work() {
+    assert_no_spinlock_held("deferred work run");
     while run_one_deferred_work() {}
 }
 
@@ -1657,11 +1789,13 @@ pub(crate) fn advance_clock(ns: i64) {
 
 /// Stands in for giving up a time slice: [`HOST_YIELD_STEP_NS`] passes.
 pub(crate) fn yield_thread() {
+    assert_no_spinlock_held("thread yielded");
     with_env(|env| env.now_ns += HOST_YIELD_STEP_NS);
 }
 
 /// Stands in for a bounded poll backoff sleep: advances the monotonic clock by `delay_ns`.
 pub(crate) fn poll_backoff(delay_ns: i64) {
+    assert_no_spinlock_held("poll backoff");
     assert!(delay_ns > 0, "poll_backoff requires positive delay_ns ({delay_ns})");
     with_env(|env| env.now_ns += delay_ns);
 }
@@ -1687,6 +1821,7 @@ pub const SELF_TESTS: &[(&str, fn() -> bool)] = &[
     ("pinned_vmos", test_pinned_vmos),
     ("boot_option_mode", test_boot_option_mode),
     ("environments_are_per_thread", test_environments_are_per_thread),
+    ("no_page_allocation_under_spinlock", test_no_page_allocation_under_spinlock),
     ("contiguous_runs", test_contiguous_runs),
 ];
 
@@ -2288,6 +2423,89 @@ fn test_environments_are_per_thread() -> bool {
     pmm_clear_allocation_limit();
     // SAFETY: `(page, pa)` was allocated by `alloc_for_test`.
     unsafe { zero_and_free_for_test(page, pa) };
+    true
+}
+
+#[ksync::guarded]
+struct TestSpinLock {
+    #[mutex]
+    spin: ksync::KMutex<HostSpinLock>,
+}
+
+fn test_no_page_allocation_under_spinlock() -> bool {
+    /// # Safety
+    ///
+    /// `cookie` must be a non-null, 4-byte-aligned pointer to a live `u32` with exclusive access
+    /// for this callback invocation.
+    unsafe extern "C" fn record_held(cookie: *mut c_void) {
+        // SAFETY: Caller guarantees `cookie` points to a live, aligned, exclusively accessible
+        // `u32`.
+        unsafe { *cookie.cast::<u32>() = spinlocks_held() };
+    }
+    check!(spinlocks_held() == 0);
+    let (page, pa) = alloc_for_test();
+    let _free_page = zr::defer(|| {
+        // SAFETY: `(page, pa)` was allocated by `alloc_for_test` and is freed only after `_guard`
+        // releases the spinlock (when the inner block exits or on early return).
+        unsafe { zero_and_free_for_test(page, pa) };
+    });
+    // Both directions are refused. Each attempt runs on its own thread to isolate the expected
+    // panic.
+    let panic_contains = |err: &Box<dyn core::any::Any + Send>, needle: &str| -> bool {
+        if let Some(s) = err.downcast_ref::<String>() {
+            s.contains(needle)
+        } else if let Some(s) = err.downcast_ref::<&str>() {
+            s.contains(needle)
+        } else {
+            false
+        }
+    };
+    {
+        pin_init::stack_pin_init!(let lock = pin_init::pin_init!(TestSpinLock {
+            spin <- ksync::KMutex::init(),
+        }));
+        ksync::lock!(let _guard = lock.lock_spin());
+        check!(spinlocks_held() == 1);
+        let alloc_under_lock = std::thread::spawn(|| {
+            pin_init::stack_pin_init!(let lock = pin_init::pin_init!(TestSpinLock {
+                spin <- ksync::KMutex::init(),
+            }));
+            ksync::lock!(let _guard = lock.lock_spin());
+            let _ = alloc_for_test();
+        })
+        .join();
+        check!(alloc_under_lock.as_ref().is_err_and(|e| panic_contains(e, "page allocated")));
+        let free_under_lock = std::thread::spawn(|| {
+            let (page, pa) = alloc_for_test();
+            pin_init::stack_pin_init!(let lock = pin_init::pin_init!(TestSpinLock {
+                spin <- ksync::KMutex::init(),
+            }));
+            ksync::lock!(let _guard = lock.lock_spin());
+            // SAFETY: `(page, pa)` was allocated by `alloc_for_test`.
+            unsafe { zero_and_free_for_test(page, pa) };
+        })
+        .join();
+        check!(free_under_lock.as_ref().is_err_and(|e| panic_contains(e, "page freed")));
+    }
+    check!(spinlocks_held() == 0);
+    drop(_free_page);
+
+    // An interrupt handler runs with `spinlocks_held() == 1`, and the count returns to 0 after.
+    let mut observed_held = 0u32;
+    let cookie = (&raw mut observed_held).cast::<c_void>();
+    // SAFETY: `observed_held` outlives the registration, which is unconditionally removed by
+    // `_unreg`.
+    check!(unsafe { register_int_handler(41, cookie, Some(record_held)) } == 0);
+    let _unreg = zr::defer(|| {
+        let _ = unregister_int_handler(41);
+        interrupt_mock_reset();
+    });
+    check!(unmask_interrupt(41) == 0);
+    let triggered = interrupt_mock_trigger(41);
+    drop(_unreg);
+    check!(triggered);
+    check!(observed_held == 1);
+    check!(spinlocks_held() == 0);
     true
 }
 

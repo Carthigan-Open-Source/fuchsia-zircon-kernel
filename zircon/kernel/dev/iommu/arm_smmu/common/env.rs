@@ -38,14 +38,14 @@ use super::smmu_mode::get_smmu_mode_bytes;
 #[cfg(is_kernel)]
 use crate::vm::vm_object::VmObjectInterface;
 
-/// Raw spinlock type alias: uses the kernel's `TrackedSpinlock` in the kernel and
-/// `ksync::RawMutex` in host tests.
+/// Raw spinlock type alias: the kernel's `TrackedSpinlock` in the kernel, and in host tests
+/// (where `TrackedSpinlock` does not exist) a mutex which counts how many are held.
 #[cfg(is_kernel)]
 pub type SmmuRawSpinLock = crate::ksync_kernel::TrackedSpinlock;
 
-/// Raw spinlock type alias for host tests (`ksync::RawMutex`).
+/// Raw spinlock type alias for host tests. See [`host_env::HostSpinLock`].
 #[cfg(not(is_kernel))]
-pub type SmmuRawSpinLock = ksync::RawMutex;
+pub type SmmuRawSpinLock = host_env::HostSpinLock;
 
 /// Raw mutex type alias: uses the kernel's `TrackedMutex` in the kernel and `ksync::RawMutex` in
 /// host tests. Generic code (such as `region_alloc`) is parameterized over this type.
@@ -934,6 +934,7 @@ impl SmmuWaitEvent {
     /// Signals the event.
     #[inline]
     pub(crate) fn signal(&self) {
+        host_env::assert_thread_context("SmmuWaitEvent::signal");
         // `Release` pairs with `wait`'s `Acquire` load so state written before `signal()` is
         // visible once `wait()` observes `true`.
         self.signaled.store(true, core::sync::atomic::Ordering::Release);
@@ -942,6 +943,7 @@ impl SmmuWaitEvent {
     /// Resets the event to the unsignaled state.
     #[inline]
     pub(crate) fn unsignal(&self) {
+        host_env::assert_thread_context("SmmuWaitEvent::unsignal");
         // `Relaxed` is sufficient: `wait()` does not synchronize-with `false`, and callers order
         // `unsignal()` before the matching `signal()` externally.
         self.signaled.store(false, core::sync::atomic::Ordering::Relaxed);
@@ -1675,16 +1677,22 @@ impl SmmuEnv {
         }
     }
 
-    /// Asserts that the caller is in a context that may block (debug-checked in the kernel; wired
-    /// on host in the next change).
+    /// Asserts that the caller may block: in host tests, it holds no spinlock and is not an
+    /// interrupt handler; in kernel debug builds, interrupts are enabled and blocking is allowed.
     #[inline]
     pub(crate) fn assert_may_block(what: &str) {
-        let _ = what;
         #[cfg(is_kernel)]
-        debug_assert!(
-            !crate::arch_rs::ints_disabled() && !crate::arch_rs::blocking_disallowed(),
-            "blocking operation ({what}) called with interrupts disabled or blocking disallowed"
-        );
+        {
+            let _ = what;
+            debug_assert!(
+                !crate::arch_rs::ints_disabled() && !crate::arch_rs::blocking_disallowed(),
+                "blocking operation ({what}) called with interrupts disabled or blocking disallowed"
+            );
+        }
+        #[cfg(not(is_kernel))]
+        {
+            host_env::assert_may_block(what);
+        }
     }
 
     /// Returns the monotonic time in nanoseconds.

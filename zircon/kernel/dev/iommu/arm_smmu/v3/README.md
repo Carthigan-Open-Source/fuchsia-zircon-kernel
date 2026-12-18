@@ -570,3 +570,6 @@ exercised in the kernel suite.
   privileged read, so such a mapping would be readable by a device which presents its
   transactions as privileged.
 - Hardware that forces the stall fault model is not supported.
+- The host tests catch a page being allocated or freed with a spinlock held, but not the heap
+  being used with one held. The kernel asserts on both; booting the kernel with an SMMUv3
+  present (QEMU's `virt` machine has one) is what covers the second.

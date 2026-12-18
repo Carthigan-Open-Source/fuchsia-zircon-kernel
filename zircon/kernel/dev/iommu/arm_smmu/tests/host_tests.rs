@@ -28,7 +28,7 @@ mod arm_smmu;
 use arm_smmu::common::host_env;
 use arm_smmu::unit_tests;
 
-/// Asserts that `test` passes and that it gave back every page it allocated.
+/// Asserts that `test` passes and that it gave back every page and spinlock it took.
 fn run(test: impl FnOnce() -> bool) {
     struct ResetOnExit;
     impl Drop for ResetOnExit {
@@ -40,6 +40,7 @@ fn run(test: impl FnOnce() -> bool) {
     assert_eq!(host_env::pmm_allocated_page_count(), 0, "environment not empty at start");
     let _reset = ResetOnExit;
     assert!(test(), "test reported failure; see the log above");
+    assert_eq!(host_env::spinlocks_held(), 0, "test leaked spinlock");
     assert_eq!(host_env::pmm_allocated_page_count(), 0, "test leaked pages");
 }
 
@@ -114,6 +115,19 @@ unit_tests! {
     smmu_mmio_bounds => test_smmu_mmio_bounds,
     escaped_name => test_escaped_name,
     poll_until => test_poll_until,
+}
+
+#[test]
+#[should_panic(expected = "poll_until")]
+fn poll_until_panics_under_spinlock() {
+    ksync::declare_singleton_lock!(TestSpinLock, arm_smmu::common::SmmuRawSpinLock);
+    run(|| {
+        ksync::lock!(let _guard = TestSpinLock::lock());
+        // Even when `done` returns `true` on the very first poll, `poll_until` asserts upfront that
+        // the caller may block.
+        let _ = arm_smmu::common::utils::poll_until(|| true);
+        true
+    });
 }
 
 #[test]
@@ -213,5 +227,6 @@ table_tests! {
     host_env_pinned_vmos => "pinned_vmos",
     host_env_boot_option_mode => "boot_option_mode",
     host_env_environments_are_per_thread => "environments_are_per_thread",
+    host_env_no_page_allocation_under_spinlock => "no_page_allocation_under_spinlock",
     host_env_contiguous_runs => "contiguous_runs",
 }
