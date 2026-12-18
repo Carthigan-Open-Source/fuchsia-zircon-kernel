@@ -17,7 +17,7 @@ use crate::arch_rs::curr_cpu_num;
 use crate::kernel::mp;
 use crate::vm::arch_vm_aspace::ARCH_MMU_FLAG_PERM_READ;
 use crate::vm::vm::vaddr_to_paddr;
-use crate::vm::vm_aspace::VmAspace;
+use crate::vm::vm_aspace::{Commit, VmAspace};
 
 /// The size of the `clac` instruction.
 const CLAC_SIZE: usize = 3;
@@ -266,7 +266,7 @@ pub(super) unsafe fn idt_setup_readonly() {
                 None,
                 page::SHIFT as u8,
                 paddr,
-                0,
+                Commit::No,
                 ARCH_MMU_FLAG_PERM_READ,
             )
             .expect("Failed to allocate read-only IDT")

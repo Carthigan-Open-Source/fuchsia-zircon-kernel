@@ -50,7 +50,7 @@ use crate::platform_rs::timer::{DurationMono, current_mono_time};
 use crate::vm::arch_vm_aspace::{
     ARCH_MMU_FLAG_PERM_READ, ARCH_MMU_FLAG_PERM_WRITE, ARCH_MMU_FLAG_UNCACHED_DEVICE,
 };
-use crate::vm::vm_aspace::VmAspace;
+use crate::vm::vm_aspace::{Commit, VmAspace};
 
 const LOCAL_TRACE: u32 = 0;
 
@@ -259,7 +259,7 @@ fn arm_dap_init(_level: LkInitLevel) {
                 None,              // requested virtual address
                 page::SHIFT as u8, // alignment log2
                 da.base,           // physical address
-                0,                 // vmm flags
+                Commit::No,        // commit
                 // arch mmu flags
                 ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE | ARCH_MMU_FLAG_UNCACHED_DEVICE,
             )

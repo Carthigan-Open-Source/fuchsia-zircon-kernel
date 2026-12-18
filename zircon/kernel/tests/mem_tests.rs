@@ -17,7 +17,7 @@ use crate::vm::arch_vm_aspace::{
     ARCH_MMU_FLAG_PERM_READ, ARCH_MMU_FLAG_PERM_WRITE, ARCH_MMU_FLAG_UNCACHED,
 };
 use crate::vm::vm::vaddr_to_paddr;
-use crate::vm::vm_aspace::{VmAspace, vmm_flag};
+use crate::vm::vm_aspace::{Commit, VmAspace};
 
 /// # Safety
 ///
@@ -276,7 +276,7 @@ unsafe extern "C" fn mem_test(argc: c_int, argv: *const CmdArgs, _flags: u32) ->
                 len,
                 None,
                 0,
-                vmm_flag::COMMIT,
+                Commit::Yes,
                 ARCH_MMU_FLAG_UNCACHED | ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE,
             )
         };

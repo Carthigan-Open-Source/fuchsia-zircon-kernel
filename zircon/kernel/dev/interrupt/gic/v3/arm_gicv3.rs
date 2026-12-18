@@ -35,7 +35,7 @@ use crate::vm::arch_vm_aspace::{
 use crate::vm::page::VmPageDoublyLinkedList;
 use crate::vm::physmap::paddr_to_physmap;
 use crate::vm::pmm;
-use crate::vm::vm_aspace::VmAspace;
+use crate::vm::vm_aspace::{Commit, VmAspace};
 use core::ffi::c_void;
 use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -806,7 +806,7 @@ unsafe fn map_region_with_flags(
             None,
             page::SHIFT as u8,
             PAddr(phys_base as usize),
-            0,
+            Commit::No,
             mmu_flags,
         )
     }

@@ -30,7 +30,7 @@ use crate::vm::arch_vm_aspace::{
     ARCH_MMU_FLAG_PERM_EXECUTE, ARCH_MMU_FLAG_PERM_READ, ARCH_MMU_FLAG_PERM_WRITE,
 };
 use crate::vm::physmap::paddr_to_physmap;
-use crate::vm::vm_aspace::{Type as VmAspaceType, VmAspace, vmm_flag};
+use crate::vm::vm_aspace::{Commit, Type as VmAspaceType, VmAspace};
 
 const LOCAL_TRACE: u32 = 0;
 
@@ -264,7 +264,7 @@ pub(super) fn x86_bootstrap16_acquire(entry64: usize) -> Result<(*mut c_void, PA
                 Some(bootstrap_phys_addr),
                 page::SHIFT as u8,
                 PAddr(bootstrap_phys_addr),
-                vmm_flag::VALLOC_SPECIFIC,
+                Commit::No,
                 ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE | ARCH_MMU_FLAG_PERM_EXECUTE,
             )
         };
@@ -295,7 +295,7 @@ pub(super) fn x86_bootstrap16_acquire(entry64: usize) -> Result<(*mut c_void, PA
             None,                                               // requested virtual address
             page::SHIFT as u8,                                  // alignment log2
             PAddr(bootstrap_phys_addr),                         // physical address
-            0,                                                  // vmm flags
+            Commit::No,                                         // commit
             ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE, // arch mmu flags
         )
     };
