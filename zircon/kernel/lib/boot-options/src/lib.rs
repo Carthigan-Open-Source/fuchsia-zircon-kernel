@@ -1661,9 +1661,8 @@ extern "C" fn rust_boot_options_get_mut() -> *mut BootOptions {
 /// # Safety
 ///
 /// If `len > 0`, `cmdline` must point to `len` readable and writable bytes.
-#[doc(hidden)]
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_boot_options_set(
+unsafe extern "C" fn rust_boot_options_set(
     opts: &mut BootOptions,
     cmdline: *mut core::ffi::c_char,
     len: usize,

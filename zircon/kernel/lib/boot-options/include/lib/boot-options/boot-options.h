@@ -118,8 +118,11 @@ struct BootOptions {
   // Any complaints are printed via printf.
   //
   // `cmdline` must be valid UTF-8 and, when non-empty, backed by writable
-  // memory that doesn't overlap with `*this`.
-  void SetMany(std::string_view cmdline);
+  // memory that doesn't overlap with `*this`. Only callable where the Rust
+  // `boot-options` crate is linked (i.e., in the kernel and phys).
+  void SetMany(std::string_view cmdline) {
+    rust_boot_options_set(this, const_cast<char*>(cmdline.data()), cmdline.size());
+  }
 
   // Overloads parse values of various types.
   // |Parse| returns true on successfully parsing the value.

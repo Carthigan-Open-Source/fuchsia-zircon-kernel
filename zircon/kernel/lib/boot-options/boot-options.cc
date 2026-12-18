@@ -186,10 +186,6 @@ BootOptions::WordResult BootOptions::ParseWord(std::string_view word) {
   return {key, false};
 }
 
-void BootOptions::SetMany(std::string_view cmdline) {
-  rust_boot_options_set(this, const_cast<char*>(cmdline.data()), cmdline.size());
-}
-
 // Helpers for BootOptions::Parse overloads below.
 
 namespace {
