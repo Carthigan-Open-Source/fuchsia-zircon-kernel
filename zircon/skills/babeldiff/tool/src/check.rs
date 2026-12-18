@@ -944,8 +944,7 @@ fn rust_alloc(rust: &Function, j: usize) -> Option<(OnAllocFailure, Option<Strin
     static RUST_ALLOC: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(concat!(
             r"\b(?:try_new|try_new_uninit|try_new_zeroed|try_new_uninit_slice",
-            r"|try_new_zeroed_slice|try_new_zeroed_init_slice",
-            r"|try_new_zeroed_uninit_slice|try_grow)",
+            r"|try_new_zeroed_slice|try_new_zeroed_init_slice|try_grow)",
             r"(?:_in)?\s*(?:::\s*<[^>]*>\s*)?\(",
         ))
         .unwrap()

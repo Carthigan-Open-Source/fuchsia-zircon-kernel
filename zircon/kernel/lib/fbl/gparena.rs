@@ -972,7 +972,7 @@ mod tests {
 
     /// Allocates a heap-backed slice of `len` `Option<NonNull<u8>>` slots initialized to `None`.
     fn alloc_ptr_slice(len: usize) -> Result<kalloc::Box<[Option<NonNull<u8>>]>, Status> {
-        let slice = kalloc::Box::<[Option<NonNull<u8>>]>::try_new_zeroed_uninit_slice(len)
+        let slice = kalloc::Box::<[Option<NonNull<u8>>]>::try_new_zeroed_slice(len)
             .map_err(|_| Status::NO_MEMORY)?;
         // SAFETY: `Option<NonNull<u8>>` is guaranteed by the null-pointer layout optimization to
         // represent `None` as all-zero bytes.

@@ -533,7 +533,7 @@ mod ktrace_tests {
         assert_eq!(0, unwrap_ok!(call_read_user(user_mem.user_out::<u8>(), total_bufsize)));
 
         let mut dst_uninit =
-            unwrap_some!(Box::<[u8]>::try_new_zeroed_uninit_slice(expected_read_bytes).ok());
+            unwrap_some!(Box::<[u8]>::try_new_zeroed_slice(expected_read_bytes).ok());
         let dst = unwrap_ok!(user_mem.vmo_read(&mut dst_uninit, 0));
         let (pages, rem) = dst.as_chunks::<{ page::SIZE }>();
         assert_true!(rem.is_empty());
