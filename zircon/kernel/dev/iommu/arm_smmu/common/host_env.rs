@@ -1578,6 +1578,16 @@ pub(crate) fn monotonic_ns() -> i64 {
     })
 }
 
+/// Returns a stable per-thread pseudo-CPU number for host tests (distinct across concurrent host
+/// threads, identical on same-thread re-entry).
+pub(crate) fn curr_cpu_num() -> u32 {
+    static NEXT_HOST_CPU: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+    std::thread_local! {
+        static HOST_CPU_ID: u32 = NEXT_HOST_CPU.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    }
+    HOST_CPU_ID.with(|&id| id)
+}
+
 /// Moves the monotonic clock forward by a non-negative `ns`, for a test of something which waits.
 pub(crate) fn advance_clock(ns: i64) {
     assert!(ns >= 0, "advance_clock requires non-negative ns ({ns})");

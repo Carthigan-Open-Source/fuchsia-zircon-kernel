@@ -432,8 +432,9 @@ pub fn test_v3_power_helpers() -> bool {
     use super::context_descriptor::ContextDescriptor;
     use super::context_table::ContextTable;
     use super::smmu::{
-        ExpectedCaps, ExpectedMatch, HwCaps, IdRegs, IdsDifference, compare_expected_flag,
-        compare_expected_sid_bits, compare_id_regs,
+        ExpectedCaps, ExpectedMatch, HwCaps, IdRegs, IdsDifference, REBOOT_QUIESCE_MAX_ITERS,
+        REBOOT_QUIESCE_TIMEOUT_NS, SmmuV3, compare_expected_flag, compare_expected_sid_bits,
+        compare_id_regs, spin_until_bounded_with,
     };
     use super::stream_group::StreamGroup;
     use super::stream_table::StreamTable;
@@ -581,6 +582,87 @@ pub fn test_v3_power_helpers() -> bool {
     check_eq!(unsafe { cd_ptr.as_ref() }[0].load(Ordering::Relaxed), expected_dw0.reg_value());
     cd.set_mode(crate::arm_smmu::v2::BtiMode::Shutdown);
     drop(cd);
+
+    // 6. `spin_until_bounded_with`: immediate completion, clock-based timeout, and stuck-clock
+    //    iteration cap.
+    {
+        let mut clock_calls = 0u32;
+        check!(spin_until_bounded_with(
+            || true,
+            || {
+                clock_calls += 1;
+                0
+            },
+            || {},
+        ));
+        check_eq!(clock_calls, 0);
+
+        let mut now = 100i64;
+        let mut yields = 0u32;
+        let timed_out = !spin_until_bounded_with(
+            || false,
+            || {
+                let cur = now;
+                now += REBOOT_QUIESCE_TIMEOUT_NS / 4;
+                cur
+            },
+            || yields += 1,
+        );
+        check!(timed_out);
+        check_eq!(yields, 3);
+
+        let mut stuck_yields = 0u32;
+        let capped = !spin_until_bounded_with(|| false, || 42, || stuck_yields += 1);
+        check!(capped);
+        check_eq!(stuck_yields, REBOOT_QUIESCE_MAX_ITERS);
+    }
+
+    // 7. `SmmuV3::capture_reboot_gbpa`: honors `ATTR_TYPES_OVR` and `ATTR_PERMS_OVR`, clears
+    //    `Update` and reserved bits, and pairs `ABORT == 1` with incoming attributes.
+    {
+        let mut raw_bypass = Gbpa::from_value(0xffff_ffff);
+        raw_bypass.set_abort(0);
+        let mut both_ovr = Idr1::from_value(0);
+        both_ovr.set_attr_types_ovr(1).set_attr_perms_ovr(1);
+        let captured_both = SmmuV3::capture_reboot_gbpa(raw_bypass, both_ovr);
+        check_eq!(captured_both.update(), 0);
+        check_eq!(captured_both.abort(), 0);
+        check_eq!(captured_both.instcfg(), 0b11);
+        check_eq!(captured_both.privcfg(), 0b11);
+        check_eq!(captured_both.shcfg(), 0b11);
+        check_eq!(captured_both.alloccfg(), 0xf);
+        check_eq!(captured_both.mtcfg(), 1);
+        check_eq!(captured_both.memattr(), 0xf);
+        // All reserved bits (30:21, 15:14, 7:5) and Update (31) must be zero.
+        check_eq!(captured_both.reg_value() & !0x001f_3f1f, 0);
+
+        let mut types_only = Idr1::from_value(0);
+        types_only.set_attr_types_ovr(1);
+        let captured_types = SmmuV3::capture_reboot_gbpa(raw_bypass, types_only);
+        check_eq!(captured_types.shcfg(), 0b11);
+        check_eq!(captured_types.alloccfg(), 0xf);
+        check_eq!(captured_types.mtcfg(), 1);
+        check_eq!(captured_types.memattr(), 0xf);
+        check_eq!(captured_types.instcfg(), 0);
+        check_eq!(captured_types.privcfg(), 0);
+
+        let mut perms_only = Idr1::from_value(0);
+        perms_only.set_attr_perms_ovr(1);
+        let captured_perms = SmmuV3::capture_reboot_gbpa(raw_bypass, perms_only);
+        check_eq!(captured_perms.shcfg(), 0b01);
+        check_eq!(captured_perms.alloccfg(), 0);
+        check_eq!(captured_perms.mtcfg(), 0);
+        check_eq!(captured_perms.memattr(), 0);
+        check_eq!(captured_perms.instcfg(), 0b11);
+        check_eq!(captured_perms.privcfg(), 0b11);
+
+        let captured_none = SmmuV3::capture_reboot_gbpa(raw_bypass, Idr1::from_value(0));
+        check_eq!(captured_none.reg_value(), 0b01 << 12);
+
+        let raw_abort = Gbpa::from_value(0xffff_ffff);
+        let captured_abort = SmmuV3::capture_reboot_gbpa(raw_abort, both_ovr);
+        check_eq!(captured_abort.reg_value(), (1 << 20) | (0b01 << 12));
+    }
 
     true
 }

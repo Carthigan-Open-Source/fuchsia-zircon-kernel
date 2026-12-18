@@ -10,7 +10,7 @@
 use core::convert::Infallible;
 use core::ffi::c_void;
 use core::pin::Pin;
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, Ordering};
 use debug::dprintf;
 use fbl::{
     DefaultObjectTag, DoublyLinkedList, DoublyLinkedListContainable, DoublyLinkedListNode,
@@ -150,6 +150,95 @@ impl GlobalInstanceList {
 }
 
 pub(crate) static INSTANCES: GlobalInstanceList = GlobalInstanceList::new();
+
+/// Bounded spin budget for each register acknowledgment during [`SmmuV3::quiesce_for_reboot`].
+/// Pure spin (no sleeping, no panics) so it is safe from `platform_specific_halt` / panic reboot.
+pub(crate) const REBOOT_QUIESCE_TIMEOUT_NS: i64 = 10_000_000;
+
+/// Safety iteration cap for [`spin_until_bounded`] in case the boot clock is stuck during a
+/// panic.
+pub(crate) const REBOOT_QUIESCE_MAX_ITERS: u32 = 1_000_000;
+
+/// Packed [`RebootNode::state`] bit: node is currently owned by a live `SmmuV3` instance.
+const REBOOT_SLOT_CLAIMED: u64 = 1 << 32;
+/// Packed [`RebootNode::state`] bit: instance MMIO is currently known-powered and driven by this
+/// driver (`quiesce_for_reboot` atomically clears this bit before touching MMIO).
+const REBOOT_SLOT_LIVE: u64 = 1 << 33;
+
+#[inline]
+const fn pack_reboot_state(claimed: bool, mmio_live: bool, reboot_gbpa: u32) -> u64 {
+    (reboot_gbpa as u64)
+        | if claimed { REBOOT_SLOT_CLAIMED } else { 0 }
+        | if mmio_live { REBOOT_SLOT_LIVE } else { 0 }
+}
+
+/// One entry in [`REBOOT_HEAD`], read lock-free during `platform_specific_halt`.
+///
+/// Nodes are allocated on demand via [`kalloc::Box::into_raw`] and never freed. `page0_vaddr` is
+/// immutable once published; `teardown()` clears `state` to `0` so a later instance at the same
+/// `page0_vaddr` can reuse the slot without freeing memory or tearing fields across instances
+/// during lock-free traversal.
+struct RebootNode {
+    /// Mapped virtual base of Page 0; immutable once published in [`REBOOT_HEAD`].
+    page0_vaddr: usize,
+    /// Packed state: bits `31:0` hold target `SMMU_GBPA` (with `Update == 0`), bit 32 is
+    /// [`REBOOT_SLOT_CLAIMED`], and bit 33 is [`REBOOT_SLOT_LIVE`]. `0` means unclaimed.
+    state: AtomicU64,
+    /// Next node in the prepend-only [`REBOOT_HEAD`] list; immutable once published.
+    next: AtomicPtr<RebootNode>,
+}
+
+/// Head of the lock-free prepend-only registry of active SMMUv3 instances for
+/// [`SmmuV3::quiesce_for_reboot`].
+///
+/// `INSTANCES` is guarded by `SmmuV3InstanceLock` (a mutex), which cannot be acquired from
+/// `platform_specific_halt` or panic reboot, and does not contain an instance that panics
+/// mid-`init`. This lock-free list lets the reboot path skip unpowered or disabled instances and
+/// quiesce every live instance without taking any lock or imposing a fixed instance cap.
+static REBOOT_HEAD: AtomicPtr<RebootNode> = AtomicPtr::new(core::ptr::null_mut());
+
+/// [`REBOOT_STATE`] sentinel: warm-reboot quiesce has not started.
+const REBOOT_IDLE: u32 = u32::MAX;
+/// [`REBOOT_STATE`] sentinel: warm-reboot quiesce has finished.
+const REBOOT_DONE: u32 = u32::MAX - 1;
+/// Global warm-reboot quiesce gate. Any value other than [`REBOOT_IDLE`] or [`REBOOT_DONE`] is
+/// the owning CPU number currently running [`SmmuV3::quiesce_for_reboot`].
+///
+/// Coordinates [`SmmuV3::quiesce_for_reboot`] against concurrent callers (preventing a peer CPU
+/// from entering `power_reboot` early while letting same-CPU fault re-entry continue across
+/// remaining SMMUs) and against `init`, `prepare_power_off`, and `reinit_after_power_on`.
+static REBOOT_STATE: AtomicU32 = AtomicU32::new(REBOOT_IDLE);
+
+/// Pure-spin bounded poll with injected clock and yield callbacks (testable counterpart of
+/// [`spin_until_bounded`]). Never blocks, never sleeps, and never panics on timeout.
+pub(crate) fn spin_until_bounded_with(
+    mut done: impl FnMut() -> bool,
+    mut now_ns: impl FnMut() -> i64,
+    mut yield_cpu: impl FnMut(),
+) -> bool {
+    if done() {
+        return true;
+    }
+    let start = now_ns();
+    for _ in 0..REBOOT_QUIESCE_MAX_ITERS {
+        let elapsed = now_ns().saturating_sub(start);
+        if done() {
+            return true;
+        }
+        if elapsed >= REBOOT_QUIESCE_TIMEOUT_NS {
+            return false;
+        }
+        yield_cpu();
+    }
+    done()
+}
+
+/// Pure-spin bounded poll used by [`SmmuV3::quiesce_for_reboot`]. Uses boot time (never pauses
+/// during suspend or spins on monotonic-modifier transitions), never blocks, never sleeps, and
+/// never panics on timeout.
+fn spin_until_bounded(done: impl FnMut() -> bool) -> bool {
+    spin_until_bounded_with(done, SmmuEnv::boot_ns, SmmuEnv::yield_cpu)
+}
 
 /// Number of interrupt vectors an SMMUv3 instance uses: event queue and global error.
 const NUM_IRQS: usize = 2;
@@ -475,6 +564,10 @@ pub struct SmmuV3 {
     pub(crate) power_lock: KMutex<SmmuRawMutex>,
     #[guarded_by(power_lock)]
     pub(crate) power_state: PowerState,
+    /// Node in [`REBOOT_HEAD`], or `None` if not registered (disabled mode, not yet registered, or
+    /// torn down).
+    #[guarded_by(power_lock)]
+    reboot_node: Option<&'static RebootNode>,
     /// Whether the hardware resetting to bypass has been remarked on. See
     /// `reinit_after_power_on`.
     #[guarded_by(power_lock)]
@@ -589,8 +682,14 @@ unsafe impl Sync for SmmuV3 {}
 #[pinned_drop]
 impl PinnedDrop for SmmuV3 {
     fn drop(mut self: Pin<&mut Self>) {
-        // By the time that we destruct, all of our interrupts should be unregistered, and the
-        // hardware disabled: we are about to free the memory it reads. Assert this.
+        // By the time that we destruct, all of our interrupts should be unregistered, our reboot
+        // slot cleared, and the hardware disabled: we are about to free the memory it reads.
+        // Assert this.
+        {
+            let this = self.as_ref().get_ref();
+            ksync::lock!(let power_guard = this.lock_power_lock());
+            assert!(power_guard.reboot_node().is_none());
+        }
         {
             let this = self.as_ref().get_ref();
             ksync::lock!(let irq_guard = this.lock_irq_lock());
@@ -785,6 +884,7 @@ impl SmmuV3 {
                 caps: AtomicU32::new(0),
                 power_lock <- KMutex::init(),
                 power_state: KCell::new(PowerState::NotProbed),
+                reboot_node: KCell::new(None),
                 reset_bypass_logged: KCell::new(false),
                 reinit_while_on_logged: KCell::new(false),
                 irq_cookies: core::cell::UnsafeCell::new([IrqCookie::default(); NUM_IRQS]),
@@ -1017,6 +1117,7 @@ impl SmmuV3 {
 
         ksync::lock!(let guard = self.lock_lock());
         self.disable_hardware(*guard.id_regs());
+        self.unregister_reboot_slot(&mut power_guard);
         self.unregister_interrupts();
         if *power_guard.power_state() == PowerState::On {
             *power_guard.as_mut().power_state_mut() = PowerState::Off;
@@ -1178,6 +1279,12 @@ impl SmmuV3 {
                 // no concurrent `start`/`stop`, `irq_cookies` was initialized by `init_vectors`,
                 // and `teardown()` stops `event_worker` before `self` can be dropped.
                 unsafe { self.start_event_handling() }?;
+                self.register_reboot_slot(
+                    &mut power_guard,
+                    st.page0.base(),
+                    Self::gbpa_bypass_incoming().reg_value(),
+                    false,
+                )?;
                 SmmuEnv::root_resource_filter_add_deny_region(
                     self.phys_reg_base,
                     SMMU_V3_REG_FRAME_SIZE,
@@ -1236,7 +1343,8 @@ impl SmmuV3 {
         //   `SMMU_GBPA` commonly resets to `0x0000_0000`, so copying `0b00` would clobber
         //   `STE_SHCFG_INCOMING` to Non-shareable on untouched hardware.
         let mut ste_dw1 = Self::ste_dw1_for(&ids);
-        if ids.idr1().attr_types_ovr() != 0 && Cr0::read_from(&page0).smmuen() == 0 {
+        let mut reboot_gbpa = Self::gbpa_bypass_incoming();
+        if Cr0::read_from(&page0).smmuen() == 0 {
             // An in-progress bootloader `SMMU_GBPA` update must settle before we sample it.
             if !poll_until(|| Gbpa::read_from(&page0).update() == 0) {
                 panic!(
@@ -1246,7 +1354,8 @@ impl SmmuV3 {
                 );
             }
             let gbpa = Gbpa::read_from(&page0);
-            if gbpa.abort() == 0 {
+            reboot_gbpa = Self::capture_reboot_gbpa(gbpa, ids.idr1());
+            if ids.idr1().attr_types_ovr() != 0 && gbpa.abort() == 0 {
                 if gbpa.mtcfg() != 0 {
                     ste_dw1
                         .set_mtcfg(gbpa.mtcfg() as u64)
@@ -1330,8 +1439,17 @@ impl SmmuV3 {
                 self.name()
             );
         }
+        // Claim/allocate the reboot node before taking `cmdq_lock` or touching hardware so OOM
+        // fails cleanly, then mark it live right before `quiesce` so even a panic during
+        // `bring_up` still restores `reboot_gbpa` and disables the SMMU before `power_reboot`.
+        self.register_reboot_slot(&mut power_guard, page0.base(), reboot_gbpa.reg_value(), false)?;
         {
             ksync::lock!(let mut cmdq_guard = self.lock_cmdq_lock());
+            self.set_reboot_mmio_live(&power_guard, true);
+            if REBOOT_STATE.load(Ordering::SeqCst) != REBOOT_IDLE {
+                self.set_reboot_mmio_live(&power_guard, false);
+                return Err(Status::BAD_STATE);
+            }
             self.quiesce(if adopted_any {
                 GbpaPolicy::BypassForHandoff
             } else {
@@ -2136,6 +2254,9 @@ impl SmmuV3 {
     pub fn prepare_power_off(&self) -> Result<(), Status> {
         SmmuEnv::assert_may_block("SMMUv3 prepared for power-off");
         ksync::lock!(let mut power_guard = self.lock_power_lock());
+        if REBOOT_STATE.load(Ordering::Acquire) != REBOOT_IDLE {
+            return Err(Status::BAD_STATE);
+        }
         if *power_guard.power_state() != PowerState::On {
             return Ok(());
         }
@@ -2181,6 +2302,11 @@ impl SmmuV3 {
             ksync::lock!(let mut cmdq_guard = self.lock_cmdq_lock());
             self.shut_down_registers(&mut cmdq_guard, None)
         };
+        // Mark MMIO no longer live before returning so a reboot after power is removed will not
+        // touch an unpowered register frame. Dekker-check `REBOOT_STATE` after the `SeqCst` clear:
+        // if reboot quiesce already started (and may have consumed `LIVE` and be touching MMIO),
+        // refuse to return `Ok` so the caller does not cut power mid-quiesce.
+        self.set_reboot_mmio_live(&power_guard, false);
         if dropped != 0 {
             // The event queue was stopped and then emptied, so there should be none.
             dprintf!(
@@ -2191,6 +2317,9 @@ impl SmmuV3 {
             );
         }
         *power_guard.as_mut().power_state_mut() = PowerState::Off;
+        if REBOOT_STATE.load(Ordering::SeqCst) != REBOOT_IDLE {
+            return Err(Status::BAD_STATE);
+        }
         dprintf!(INFO, "{} : prepared for power-off\n", self.name());
         Ok(())
     }
@@ -2226,6 +2355,9 @@ impl SmmuV3 {
         SmmuEnv::assert_may_block("SMMUv3 re-initialized");
         {
             ksync::lock!(let mut power_guard = self.lock_power_lock());
+            if REBOOT_STATE.load(Ordering::Acquire) != REBOOT_IDLE {
+                return Err(Status::BAD_STATE);
+            }
             let first = match *power_guard.power_state() {
                 PowerState::On => {
                     // If the power really was cut without `prepare_power_off`, whatever was in
@@ -2258,7 +2390,10 @@ impl SmmuV3 {
 
             // Safe the hardware, before anything else is done to it or asked of it. These three
             // registers are where they are on every SMMUv3, so this needs nothing from the ID
-            // registers.
+            // registers. Mark MMIO live inside `cmdq_lock` right before `quiesce(Abort)` (after
+            // the diagnostic `Gbpa` read) so a fault on an unpowered domain leaves `mmio_live`
+            // false, while a panic during `assert_ids_unchanged` or `bring_up` still restores
+            // `reboot_gbpa` before reboot.
             {
                 ksync::lock!(let _cmdq_guard = self.lock_cmdq_lock());
                 // For the log only; nothing depends on what this reads. An SMMU which is found
@@ -2273,6 +2408,11 @@ impl SmmuV3 {
                         self.name()
                     );
                 }
+                self.set_reboot_mmio_live(&power_guard, true);
+                if REBOOT_STATE.load(Ordering::SeqCst) != REBOOT_IDLE {
+                    self.set_reboot_mmio_live(&power_guard, false);
+                    return Err(Status::BAD_STATE);
+                }
                 self.quiesce(GbpaPolicy::Abort);
             }
 
@@ -2283,7 +2423,12 @@ impl SmmuV3 {
             match *guard.id_regs() {
                 Some(cached) => self.assert_ids_unchanged(&cached, &ids),
                 None => {
-                    self.probe_first(&mut guard, &ids)?;
+                    if let Err(status) = self.probe_first(&mut guard, &ids) {
+                        // Returning `Err` leaves `power_state` off/not-probed, so the caller may
+                        // cut power without calling `prepare_power_off`.
+                        self.set_reboot_mmio_live(&power_guard, false);
+                        return Err(status);
+                    }
                     // It has been seen, and everything fits it, whatever becomes of the rest of
                     // this call: from here on it is an instance which is off, like any other.
                     *power_guard.as_mut().power_state_mut() = PowerState::Off;
@@ -2296,7 +2441,14 @@ impl SmmuV3 {
             // waits and is issued to live hardware.
             {
                 ksync::lock!(let mut cmdq_guard = self.lock_cmdq_lock());
-                self.bring_up(&guard, &mut cmdq_guard)?;
+                if REBOOT_STATE.load(Ordering::Acquire) != REBOOT_IDLE {
+                    self.set_reboot_mmio_live(&power_guard, false);
+                    return Err(Status::BAD_STATE);
+                }
+                if let Err(status) = self.bring_up(&guard, &mut cmdq_guard) {
+                    self.set_reboot_mmio_live(&power_guard, false);
+                    return Err(status);
+                }
             }
             *power_guard.as_mut().power_state_mut() = PowerState::On;
             if first {
@@ -2310,6 +2462,249 @@ impl SmmuV3 {
         // and with it sitting there no later record would either. Schedule once lock-free.
         self.event_worker.schedule();
         Ok(())
+    }
+
+    /// `SMMU_GBPA` configured for bypass with incoming transaction attributes (`ABORT = 0`,
+    /// `SHCFG = 0b01`, all other fields zero, `Update = 0`).
+    #[inline]
+    fn gbpa_bypass_incoming() -> Gbpa {
+        let mut gbpa = Gbpa::from_value(0);
+        gbpa.set_shcfg(GBPA_SHCFG_USE_INCOMING);
+        gbpa
+    }
+
+    /// Captures the boot-time `SMMU_GBPA` value (with `Update == 0` and reserved bits zeroed) to
+    /// restore on warm reboot when `SMMU_CR0.SMMUEN == 0` at boot.
+    ///
+    /// Per ARM IHI 0070H.a section 6.3.15, type/shareability/allocation override fields
+    /// (`SHCFG`, `ALLOCCFG`, `MTCFG`, `MemAttr`) are gated by `SMMU_IDR1.ATTR_TYPES_OVR`, while
+    /// permission override fields (`INSTCFG`, `PRIVCFG`) are gated by `SMMU_IDR1.ATTR_PERMS_OVR`.
+    /// When `ABORT != 0`, attribute fields are ignored and incoming attributes are paired with
+    /// `ABORT = 1`.
+    pub(crate) fn capture_reboot_gbpa(gbpa: Gbpa, idr1: Idr1) -> Gbpa {
+        let mut saved = Self::gbpa_bypass_incoming();
+        if gbpa.abort() != 0 {
+            saved.set_abort(1);
+            return saved;
+        }
+        if idr1.attr_types_ovr() != 0 {
+            saved
+                .set_shcfg(gbpa.shcfg())
+                .set_alloccfg(gbpa.alloccfg())
+                .set_mtcfg(gbpa.mtcfg())
+                .set_memattr(gbpa.memattr());
+        }
+        if idr1.attr_perms_ovr() != 0 {
+            saved.set_instcfg(gbpa.instcfg()).set_privcfg(gbpa.privcfg());
+        }
+        saved
+    }
+
+    /// Claims a reusable same-base tombstone node or allocates and pushes a new node in
+    /// [`REBOOT_HEAD`] for this instance so [`Self::quiesce_for_reboot`] can disable it lock-free
+    /// before `power_reboot`.
+    fn register_reboot_slot(
+        &self,
+        power_guard: &mut Pin<&mut SmmuV3PowerLockGuard<'_>>,
+        page0_vaddr: usize,
+        reboot_gbpa: u32,
+        mmio_live: bool,
+    ) -> Result<(), Status> {
+        if page0_vaddr == 0 {
+            return Ok(());
+        }
+        let packed = pack_reboot_state(true, mmio_live, reboot_gbpa);
+        if let Some(node) = *power_guard.reboot_node() {
+            assert_eq!(node.page0_vaddr, page0_vaddr);
+            node.state.store(packed, Ordering::SeqCst);
+            if mmio_live {
+                SmmuEnv::device_memory_barrier();
+            }
+            return Ok(());
+        }
+        let mut cur = REBOOT_HEAD.load(Ordering::Acquire);
+        while !cur.is_null() {
+            // SAFETY: Nodes in `REBOOT_HEAD` are immortal (`kalloc::Box::into_raw`, never freed),
+            // and `page0_vaddr` and `next` are immutable once published.
+            let node: &'static RebootNode = unsafe { &*cur };
+            if node.page0_vaddr == page0_vaddr
+                && node
+                    .state
+                    .compare_exchange(0, packed, Ordering::SeqCst, Ordering::Relaxed)
+                    .is_ok()
+            {
+                if mmio_live {
+                    SmmuEnv::device_memory_barrier();
+                }
+                *power_guard.as_mut().reboot_node_mut() = Some(node);
+                return Ok(());
+            }
+            cur = node.next.load(Ordering::Relaxed);
+        }
+        let boxed = kalloc::Box::try_new(RebootNode {
+            page0_vaddr,
+            state: AtomicU64::new(packed),
+            next: AtomicPtr::new(core::ptr::null_mut()),
+        })
+        .map_err(|_| Status::NO_MEMORY)?;
+        let node_ptr = kalloc::Box::into_raw(boxed);
+        let mut head = REBOOT_HEAD.load(Ordering::Acquire);
+        loop {
+            // SAFETY: `node_ptr` is uniquely owned until the `Release` CAS publishes it.
+            unsafe { (*node_ptr).next.store(head, Ordering::Relaxed) };
+            match REBOOT_HEAD.compare_exchange_weak(
+                head,
+                node_ptr,
+                Ordering::Release,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(actual) => head = actual,
+            }
+        }
+        if mmio_live {
+            SmmuEnv::device_memory_barrier();
+        }
+        // SAFETY: `node_ptr` is immortal (`kalloc::Box::into_raw`, never freed) and now published
+        // in `REBOOT_HEAD`.
+        *power_guard.as_mut().reboot_node_mut() = Some(unsafe { &*node_ptr });
+        Ok(())
+    }
+
+    /// Updates the `REBOOT_SLOT_LIVE` flag in this instance's [`REBOOT_HEAD`] node, if registered.
+    #[inline]
+    fn set_reboot_mmio_live(&self, power_guard: &SmmuV3PowerLockGuard<'_>, live: bool) {
+        if let Some(node) = *power_guard.reboot_node() {
+            if live {
+                node.state.fetch_or(REBOOT_SLOT_LIVE, Ordering::SeqCst);
+                SmmuEnv::device_memory_barrier();
+            } else {
+                node.state.fetch_and(!REBOOT_SLOT_LIVE, Ordering::SeqCst);
+            }
+        }
+    }
+
+    /// Marks this instance's [`REBOOT_HEAD`] node unclaimed during `teardown()` so it can be
+    /// reused by a later instance at the same `page0_vaddr` without freeing memory that a
+    /// lock-free traversal could read.
+    fn unregister_reboot_slot(&self, power_guard: &mut Pin<&mut SmmuV3PowerLockGuard<'_>>) {
+        if let Some(slot) = power_guard.as_mut().reboot_node_mut().take() {
+            slot.state.store(0, Ordering::Release);
+        }
+    }
+
+    /// Returns the total number of allocated nodes currently in [`REBOOT_HEAD`] (both active and
+    /// reusable tombstones). For tests verifying unbounded registration and tombstone reuse.
+    #[cfg(any(ktest, not(is_kernel)))]
+    pub(crate) fn reboot_node_count_for_test() -> usize {
+        let mut count = 0;
+        let mut cur = REBOOT_HEAD.load(Ordering::Acquire);
+        while !cur.is_null() {
+            count += 1;
+            // SAFETY: Nodes in `REBOOT_HEAD` are immortal, and `next` is immutable once published.
+            cur = unsafe { (*cur).next.load(Ordering::Relaxed) };
+        }
+        count
+    }
+
+    /// Resets [`REBOOT_STATE`] back to [`REBOOT_IDLE`] between host/kernel test cases so a single
+    /// test process can exercise multiple warm-reboot quiesce scenarios.
+    #[cfg(any(ktest, not(is_kernel)))]
+    pub(crate) fn reset_reboot_state_for_test() {
+        REBOOT_STATE.store(REBOOT_IDLE, Ordering::Release);
+    }
+
+    /// Lock-free, non-blocking, non-panicking quiesce of every currently powered and enabled
+    /// SMMUv3 instance for warm reboot (`platform_specific_halt` before `power_reboot`).
+    ///
+    /// On firmware whose PSCI `SYSTEM_RESET` does not reset the SMMU (e.g. AP-only domain reset),
+    /// an SMMUv3 left enabled by this driver would stay enabled pointing at stale kernel tables
+    /// with `SMMU_GBPA.ABORT = 1`, aborting the next boot stage's DMA.
+    ///
+    /// Unlike [`Self::prepare_power_off`], this takes no locks, never sleeps, and never panics:
+    ///
+    /// - Instances that are `Disabled`, `OFF_AT_BOOT` and not yet powered, or already prepared for
+    ///   power-off (`REBOOT_SLOT_LIVE` clear) are skipped without touching their MMIO registers.
+    /// - For each live instance, atomically consumes `REBOOT_SLOT_LIVE` (so a synchronous abort
+    ///   re-entering `platform_specific_halt` cannot fault-loop on the same SMMU), sets
+    ///   `SMMU_GBPA` to the boot-captured value (when `SMMUEN == 0` at boot) or bypass with
+    ///   incoming attributes (`ABORT = 0`, `SHCFG = 0b01`), disables translation and queues
+    ///   (`SMMU_CR0 = 0`, clearing `SMMUEN` before `ATSCHK` when restoring `ABORT == 1` with
+    ///   `ATSCHK` set), and disables interrupts (`SMMU_IRQ_CTRL = 0`), using boot-clock bounded
+    ///   pure-spin waits on `GBPA.Update`, `CR0ACK`, and `IRQ_CTRLACK`, followed by a trailing
+    ///   `device_memory_barrier`.
+    pub fn quiesce_for_reboot() {
+        let me = SmmuEnv::curr_cpu_num();
+        match REBOOT_STATE.compare_exchange(REBOOT_IDLE, me, Ordering::SeqCst, Ordering::Acquire) {
+            Ok(_) => {}
+            Err(REBOOT_DONE) => return,
+            Err(owner) if owner == me => {
+                // Same-CPU re-entry (e.g. synchronous abort on one SMMU re-entered
+                // `platform_specific_halt`): continue walking `REBOOT_HEAD` so remaining SMMUs
+                // are still quiesced; the faulting slot's `LIVE` bit was already consumed.
+            }
+            Err(_) => {
+                // Another CPU is already quiescing; wait (bounded) so we do not enter
+                // `power_reboot` early.
+                let _ = spin_until_bounded(|| REBOOT_STATE.load(Ordering::Acquire) == REBOOT_DONE);
+                return;
+            }
+        }
+
+        let mut cur = REBOOT_HEAD.load(Ordering::Acquire);
+        while !cur.is_null() {
+            // SAFETY: Nodes in `REBOOT_HEAD` are immortal (`kalloc::Box::into_raw`, never freed),
+            // and `page0_vaddr` and `next` are immutable once published.
+            let slot = unsafe { &*cur };
+            cur = slot.next.load(Ordering::Relaxed);
+            let prev = slot.state.fetch_and(!REBOOT_SLOT_LIVE, Ordering::SeqCst);
+            if (prev & REBOOT_SLOT_LIVE) == 0 {
+                continue;
+            }
+            let target_gbpa = prev as u32;
+            // SAFETY: `slot.page0_vaddr` came from `SmmuV3::init_software`'s validated static
+            // peripheral-map / host-test region of size `SMMU_V3_REG_PAGE_SIZE`, is immutable, and
+            // `REBOOT_SLOT_LIVE` was set only while the instance was powered and driven by this
+            // driver. Writing `GBPA`, `CR0 = 0`, and `IRQ_CTRL = 0` during terminal reboot upholds
+            // SMMU invariants.
+            let page0 = unsafe { SmmuMmio::with_size(slot.page0_vaddr, SMMU_V3_REG_PAGE_SIZE) };
+
+            if spin_until_bounded(|| Gbpa::read_from(&page0).update() == 0) {
+                let mut gbpa = Gbpa::from_value(target_gbpa);
+                gbpa.set_update(1).write_to(&page0);
+                let _ = spin_until_bounded(|| Gbpa::read_from(&page0).update() == 0);
+            }
+
+            SmmuEnv::device_memory_barrier();
+            if spin_until_bounded(|| {
+                Cr0::read_from(&page0).reg_value() == Cr0Ack::read_from(&page0).reg_value()
+            }) {
+                let mut cr0 = Cr0::read_from(&page0);
+                let mut cr0_ready = true;
+                if Gbpa::from_value(target_gbpa).abort() != 0
+                    && cr0.smmuen() != 0
+                    && cr0.atschk() != 0
+                {
+                    cr0.set_smmuen(0).write_to(&page0);
+                    cr0_ready = spin_until_bounded(|| Cr0Ack::read_from(&page0).smmuen() == 0);
+                }
+                if cr0_ready {
+                    Cr0::from_value(0).write_to(&page0);
+                    let _ = spin_until_bounded(|| Cr0Ack::read_from(&page0).reg_value() == 0);
+                }
+            }
+
+            if spin_until_bounded(|| {
+                IrqCtrl::read_from(&page0).reg_value() == IrqCtrlAck::read_from(&page0).reg_value()
+            }) {
+                IrqCtrl::from_value(0).write_to(&page0);
+                let _ = spin_until_bounded(|| IrqCtrlAck::read_from(&page0).reg_value() == 0);
+            }
+        }
+
+        // Ensure all Device MMIO writes complete before `power_reboot` executes `smc`/`hvc`.
+        SmmuEnv::device_memory_barrier();
+        REBOOT_STATE.store(REBOOT_DONE, Ordering::Release);
     }
 
     // Checks that the ID registers read as they did when the hardware was first looked at.

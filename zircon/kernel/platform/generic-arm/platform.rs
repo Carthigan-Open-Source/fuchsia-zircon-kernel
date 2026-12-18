@@ -2780,6 +2780,18 @@ pub fn platform_mp_cpu_unplug(cpu_id: cpu_num_t) -> Result<(), Status> {
     arch_mp_cpu_unplug(cpu_id)
 }
 
+/// Disables local interrupts, halts any remaining online peer CPUs, drains the serial TX FIFO,
+/// quiesces any live SMMUv3 instances, and invokes `power_reboot`.
+fn reboot_with_quiesce(flags: PowerRebootFlags) {
+    disable_ints();
+    if (get_online_mask() & !cpu_num_to_mask(arch_curr_cpu_num())) != 0 {
+        halt_other_cpus();
+    }
+    platform_serial_drain_tx();
+    crate::arm_smmu::quiesce_for_reboot();
+    power_reboot(flags);
+}
+
 /// The platform specific actions to be taken in a halt situation: reboots or shuts down as
 /// `suggested_action` asks, drops into the panic shell after a panic unless it reboots, and
 /// otherwise spins forever.
@@ -2789,20 +2801,17 @@ pub fn platform_specific_halt(
     halt_on_panic: bool,
 ) -> ! {
     if suggested_action == PlatformHaltAction::Reboot {
-        platform_serial_drain_tx();
-        power_reboot(if reason == ZirconCrashReason::NoCrash {
+        reboot_with_quiesce(if reason == ZirconCrashReason::NoCrash {
             PowerRebootFlags::Normal
         } else {
             PowerRebootFlags::Panic
         });
         kprint!("reboot failed\n");
     } else if suggested_action == PlatformHaltAction::RebootBootloader {
-        platform_serial_drain_tx();
-        power_reboot(PowerRebootFlags::Bootloader);
+        reboot_with_quiesce(PowerRebootFlags::Bootloader);
         kprint!("reboot-bootloader failed\n");
     } else if suggested_action == PlatformHaltAction::RebootRecovery {
-        platform_serial_drain_tx();
-        power_reboot(PowerRebootFlags::Recovery);
+        reboot_with_quiesce(PowerRebootFlags::Recovery);
         kprint!("reboot-recovery failed\n");
     } else if suggested_action == PlatformHaltAction::Shutdown {
         platform_serial_drain_tx();
@@ -2814,8 +2823,7 @@ pub fn platform_specific_halt(
         thread::current_get_backtrace(&mut bt);
         bt.print();
         if !halt_on_panic {
-            platform_serial_drain_tx();
-            power_reboot(PowerRebootFlags::Panic);
+            reboot_with_quiesce(PowerRebootFlags::Panic);
             kprint!("reboot failed\n");
         }
         dprintf!(ALWAYS, "CRASH: starting debug shell... (reason = {})\n", reason as u32);

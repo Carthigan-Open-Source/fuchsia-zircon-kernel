@@ -1697,6 +1697,35 @@ impl SmmuEnv {
         }
     }
 
+    /// Returns the boot time in nanoseconds.
+    ///
+    /// Unlike [`Self::monotonic_ns`], boot time never pauses during suspend and never spins on a
+    /// `ZX_TIME_INFINITE_PAST` monotonic-modifier transition, so it is safe in halt/panic contexts.
+    #[inline]
+    pub(crate) fn boot_ns() -> i64 {
+        #[cfg(is_kernel)]
+        {
+            crate::platform_rs::timer::current_boot_time().0
+        }
+        #[cfg(not(is_kernel))]
+        {
+            host_env::monotonic_ns()
+        }
+    }
+
+    /// Returns the current CPU number (or a stable per-thread ID in host tests).
+    #[inline]
+    pub(crate) fn curr_cpu_num() -> u32 {
+        #[cfg(is_kernel)]
+        {
+            crate::arch_rs::arch_curr_cpu_num()
+        }
+        #[cfg(not(is_kernel))]
+        {
+            host_env::curr_cpu_num()
+        }
+    }
+
     /// Sleeps for `delay_ns` nanoseconds during a bounded hardware poll backoff (`poll_until`).
     /// Must not be called with a spinlock held or from an interrupt handler.
     #[inline]
