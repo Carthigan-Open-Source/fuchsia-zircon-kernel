@@ -2912,6 +2912,22 @@ impl PageQueues {
         }
     }
 
+    /// Checks if a page is in the failed reclaim queue.
+    ///
+    /// # Safety
+    ///
+    /// The caller must guarantee `page` is owned by a VMO and assigned to this PageQueue for the
+    /// duration of the call.
+    #[cfg(ktest)]
+    pub unsafe fn debug_page_is_failed_reclaim(&self, page: VmPagePtr) -> bool {
+        // SAFETY: Caller guarantees `page` remains a live `VmPage` owned by a VMO for the duration
+        // of the call.
+        let raw = unsafe { page.as_ref() };
+        // SAFETY: Caller guarantees `raw` remains in the `OBJECT` state (so the `object` union arm
+        // is active) across the atomic load.
+        unsafe { raw.get_page_queue_ref() }.load(Ordering::Relaxed) == PageQueue::FAILED_RECLAIM.0
+    }
+
     /// Checks if a page is in the pager backed dirty queue.
     ///
     /// # Safety

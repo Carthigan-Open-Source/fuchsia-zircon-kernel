@@ -299,6 +299,7 @@ fn reclaim_from_global_page_queues(
 #[derive(Default)]
 struct FailureReasons {
     compress_failed: u64,
+    compress_alloc_failed: u64,
     compress_accessed: u64,
     evict_accessed: u64,
     incorrect_page: u64,
@@ -362,6 +363,7 @@ impl ReclaimFailureStats {
         match result {
             Err(failure) => match failure {
                 VmCowReclaimFailure::CompressFailed => "fail:compress",
+                VmCowReclaimFailure::CompressAllocFailed => "fail:compress_alloc",
                 VmCowReclaimFailure::CompressAccessed => "fail:access_c",
                 VmCowReclaimFailure::EvictAccessed => "fail:access_e",
                 VmCowReclaimFailure::IncorrectPage => "fail:incorrect",
@@ -429,6 +431,9 @@ fn diagnose_reclamation_failure(
             VmCowReclaimFailure::CompressFailed => {
                 failure_stats.failure_reasons.compress_failed += 1;
             }
+            VmCowReclaimFailure::CompressAllocFailed => {
+                failure_stats.failure_reasons.compress_alloc_failed += 1;
+            }
             VmCowReclaimFailure::CompressAccessed => {
                 failure_stats.failure_reasons.compress_accessed += 1;
             }
@@ -454,11 +459,12 @@ fn diagnose_reclamation_failure(
     if failure_stats.should_print_livelock() {
         kprint::kprintln!(
             "Evictor failed {:u} reclaims in a row ({:u} for prev page), possible \
-             livelock\ncompress_failed {:u} compress_accessed {:u} evict_accessed {:u} \
-             incorrect_page {:u} other {:u}",
+             livelock\ncompress_failed {:u} compress_alloc_failed {:u} compress_accessed {:u} \
+             evict_accessed {:u} incorrect_page {:u} other {:u}",
             failure_stats.consecutive_reclaim_failures,
             failure_stats.prev_page_evictions,
             failure_stats.failure_reasons.compress_failed,
+            failure_stats.failure_reasons.compress_alloc_failed,
             failure_stats.failure_reasons.compress_accessed,
             failure_stats.failure_reasons.evict_accessed,
             failure_stats.failure_reasons.incorrect_page,
@@ -938,24 +944,39 @@ impl Evictor {
                 has_test_reclaim,
             );
 
-            if let Ok(success) = reclaimed_result {
-                let num_pages = success.num_pages;
-                let num_loaned_pages = success.num_loaned_pages;
+            match reclaimed_result {
+                Ok(success) => {
+                    let num_pages = success.num_pages;
+                    let num_loaned_pages = success.num_loaned_pages;
 
-                match success.type_ {
-                    VmCowReclaimType::Evict => {
-                        counts.pager_backed += num_pages;
-                        counts.pager_backed_loaned += num_loaned_pages;
-                    }
-                    VmCowReclaimType::Discard => {
-                        debug_assert_eq!(num_loaned_pages, 0);
-                        counts.discardable += num_pages;
-                    }
-                    VmCowReclaimType::Compress => {
-                        debug_assert_eq!(num_loaned_pages, 0);
-                        counts.compressed += num_pages;
+                    match success.type_ {
+                        VmCowReclaimType::Evict => {
+                            counts.pager_backed += num_pages;
+                            counts.pager_backed_loaned += num_loaned_pages;
+                        }
+                        VmCowReclaimType::Discard => {
+                            debug_assert_eq!(num_loaned_pages, 0);
+                            counts.discardable += num_pages;
+                        }
+                        VmCowReclaimType::Compress => {
+                            debug_assert_eq!(num_loaned_pages, 0);
+                            counts.compressed += num_pages;
+                        }
                     }
                 }
+                Err(VmCowReclaimFailure::CompressAllocFailed) => {
+                    // Intentionally abort the rest of this pass, including any pager-backed or
+                    // discardable pages queued behind the failed candidate (causing
+                    // `evict_until_targets_met` to stop if zero non-loaned pages were freed in
+                    // the pass). `PageQueues::peek_isolate` only peeks the head of shared isolate
+                    // lists, so skipping compressible candidates in place is not supported, and
+                    // recycling them through MRU could livelock under sustained allocation or
+                    // storage failure as pages age back into the isolate queue. This matches
+                    // `compressor.arm()` failure returning `None` in
+                    // `reclaim_from_global_page_queues` to stop the pass.
+                    break;
+                }
+                Err(_) => {}
             }
 
             // Re-check after each step so `disable_eviction` stops an in-flight (including
@@ -1041,125 +1062,103 @@ mod tests {
         ReclaimFunction, TriggerReason,
     };
     use crate::vm::scanner::AutoVmScannerDisable;
-    use crate::vm::vm_cow_pages::{VmCowReclaimSuccess, VmCowReclaimType};
+    use crate::vm::vm_cow_pages::{VmCowReclaimFailure, VmCowReclaimSuccess, VmCowReclaimType};
     use crate::vm_unittests::test_helper::TestRand;
-    use core::convert::Infallible;
     use core::ffi::c_void;
     use core::mem::DropGuard;
     use core::sync::atomic::{AtomicU64, Ordering};
-    use pin_init::{PinInit, pin_data, pin_init, stack_pin_init};
+    use fbl::{Recyclable, RefPtr, make_ref_counted, pin_make_ref_counted, ref_counted};
+    use kalloc::AllocError;
+    use pin_init::{pin_data, pin_init, stack_pin_init};
     use rand::Rng;
     use unittest::{assert_eq, expect_eq, expect_ge, expect_true, unwrap_ok};
     use zx_status::Status;
 
+    #[ref_counted]
+    #[derive(Recyclable)]
+    #[repr(C)]
     struct TestPmmNodeState {
         free_pages: AtomicU64,
         total_evictions: AtomicU64,
         max_evictions: AtomicU64,
-    }
-
-    #[derive(Copy, Clone)]
-    struct StatePtr(*const TestPmmNodeState);
-
-    // SAFETY: `TestPmmNodeState` only contains atomics, so concurrent shared access across threads
-    // is sound as long as the pointee remains live.
-    unsafe impl Send for StatePtr {}
-    // SAFETY: `TestPmmNodeState` only contains atomics, so concurrent shared access across threads
-    // is sound as long as the pointee remains live.
-    unsafe impl Sync for StatePtr {}
-
-    impl StatePtr {
-        /// # Safety
-        ///
-        /// The caller must ensure that `self.0` points to an initialized `TestPmmNodeState` that
-        /// outlives `'a`.
-        unsafe fn as_ref<'a>(self) -> &'a TestPmmNodeState {
-            // SAFETY: The caller guarantees `self.0` is valid and initialized for `'a`.
-            unsafe { &*self.0 }
-        }
+        reclaim_calls: AtomicU64,
+        /// When less than `u64::MAX`, return `CompressAllocFailed` starting at this 0-based
+        /// `reclaim_calls` index (and stop returning candidates after `COMPRESS_ALLOC_FAIL_LIMIT`
+        /// consecutive failures so a regression fails the assertion instead of hanging).
+        compress_alloc_fail_after: AtomicU64,
     }
 
     /// Custom pmm node to link with the evictor under test. Facilitates verifying the free count
     /// which is not possible with the global pmm node.
+    #[ref_counted]
+    #[derive(Recyclable)]
     #[pin_data]
+    #[repr(C)]
     struct TestPmmNode {
         #[pin]
         evictor: Evictor,
-        // Safety invariant: `state` is initialized before `evictor` and outlives `evictor`
-        // (because struct fields are dropped in declaration order: `evictor` is dropped before
-        // `state`). `state` remains pinned for the lifetime of `TestPmmNode`.
-        state: TestPmmNodeState,
+        state: RefPtr<TestPmmNodeState>,
     }
 
     impl TestPmmNode {
-        fn new(discardable: bool) -> impl PinInit<Self, Infallible> {
-            let init = move |slot: *mut Self| {
-                // SAFETY: `slot` points to valid, aligned, uninitialized storage for `Self`.
-                unsafe {
-                    core::ptr::addr_of_mut!((*slot).state).write(TestPmmNodeState {
-                        free_pages: AtomicU64::new(0),
-                        total_evictions: AtomicU64::new(0),
-                        max_evictions: AtomicU64::new(u64::MAX),
-                    });
-                }
-                // SAFETY: `slot` is non-null and we only compute the field address of `state`.
-                let state_ptr = StatePtr(unsafe { core::ptr::addr_of!((*slot).state) });
-                let reclaim_fn = ReclaimFunction::new(move |_compression, _eviction_level| {
-                    // SAFETY: `TestPmmNode` is pinned (`!Unpin`) and `evictor` is declared
-                    // before `state`, so `evictor` (and its callbacks) is dropped before
-                    // `state` and `state_ptr` remains valid for the lifetime of `reclaim_fn`.
-                    let state = unsafe { state_ptr.as_ref() };
-                    if state.total_evictions.load(Ordering::Relaxed)
-                        >= state.max_evictions.load(Ordering::Relaxed)
-                    {
+        fn new(discardable: bool) -> Result<RefPtr<Self>, AllocError> {
+            let state = make_ref_counted!(TestPmmNodeState {
+                free_pages: AtomicU64::new(0),
+                total_evictions: AtomicU64::new(0),
+                max_evictions: AtomicU64::new(u64::MAX),
+                reclaim_calls: AtomicU64::new(0),
+                compress_alloc_fail_after: AtomicU64::new(u64::MAX),
+            })?;
+            let reclaim_state = state.clone();
+            let free_state = state.clone();
+            let reclaim_fn = ReclaimFunction::new(move |_compression, _eviction_level| {
+                let call_idx = reclaim_state.reclaim_calls.fetch_add(1, Ordering::Relaxed);
+                let fail_after = reclaim_state.compress_alloc_fail_after.load(Ordering::Relaxed);
+                if call_idx >= fail_after {
+                    const COMPRESS_ALLOC_FAIL_LIMIT: u64 = 10;
+                    if call_idx - fail_after >= COMPRESS_ALLOC_FAIL_LIMIT {
                         return None;
                     }
-                    if discardable {
-                        // Discardable VMOs get freed in their entirety, which could be any
-                        // amount of pages. Claiming 10 here is a bit arbitrary, and could be
-                        // made configurable if/when there are some tests that need it.
-                        state.free_pages.fetch_add(10, Ordering::Relaxed);
-                        state.total_evictions.fetch_add(10, Ordering::Relaxed);
-                        return Some(Ok(VmCowReclaimSuccess {
-                            type_: VmCowReclaimType::Discard,
-                            num_pages: 10,
-                            num_loaned_pages: 0,
-                        }));
-                    }
-                    state.free_pages.fetch_add(1, Ordering::Relaxed);
-                    state.total_evictions.fetch_add(1, Ordering::Relaxed);
-                    Some(Ok(VmCowReclaimSuccess {
-                        type_: VmCowReclaimType::Evict,
-                        num_pages: 1,
+                    return Some(Err(VmCowReclaimFailure::CompressAllocFailed));
+                }
+                if reclaim_state.total_evictions.load(Ordering::Relaxed)
+                    >= reclaim_state.max_evictions.load(Ordering::Relaxed)
+                {
+                    return None;
+                }
+                if discardable {
+                    // Discardable VMOs get freed in their entirety, which could be any amount of
+                    // pages. Claiming 10 here is a bit arbitrary, and could be made configurable
+                    // if/when there are some tests that need it.
+                    reclaim_state.free_pages.fetch_add(10, Ordering::Relaxed);
+                    reclaim_state.total_evictions.fetch_add(10, Ordering::Relaxed);
+                    return Some(Ok(VmCowReclaimSuccess {
+                        type_: VmCowReclaimType::Discard,
+                        num_pages: 10,
                         num_loaned_pages: 0,
-                    }))
-                });
-                let free_pages_fn = FreePagesFunction::new(move || {
-                    // SAFETY: `TestPmmNode` is pinned (`!Unpin`) and `evictor` is dropped
-                    // before `state`, so `state_ptr` remains valid for the lifetime of
-                    // `free_pages_fn`.
-                    let state = unsafe { state_ptr.as_ref() };
-                    state.free_pages.load(Ordering::Relaxed)
-                });
-                // SAFETY: `slot` is non-null and `evictor_slot` points to the uninitialized
-                // `evictor` field of `Self`.
-                let evictor_slot = unsafe { core::ptr::addr_of_mut!((*slot).evictor) };
-                // SAFETY: `evictor_slot` points to valid, aligned, uninitialized storage for
-                // `Evictor` that will remain pinned.
-                unsafe {
-                    Evictor::init_for_test(reclaim_fn, free_pages_fn)
-                        .__pinned_init(evictor_slot)?;
+                    }));
                 }
-                // SAFETY: `evictor_slot` was just initialized above, remains pinned for the
-                // lifetime of `TestPmmNode`, and no concurrent calls can occur during init.
-                unsafe {
-                    (*evictor_slot).enable_eviction(true);
-                }
-                Ok(())
-            };
-            // SAFETY: `init` initializes all fields of `Self` (`state` and `evictor`) in place at
-            // `slot`.
-            unsafe { pin_init::pin_init_from_closure(init) }
+                reclaim_state.free_pages.fetch_add(1, Ordering::Relaxed);
+                reclaim_state.total_evictions.fetch_add(1, Ordering::Relaxed);
+                Some(Ok(VmCowReclaimSuccess {
+                    type_: VmCowReclaimType::Evict,
+                    num_pages: 1,
+                    num_loaned_pages: 0,
+                }))
+            });
+            let free_pages_fn =
+                FreePagesFunction::new(move || free_state.free_pages.load(Ordering::Relaxed));
+            let node = pin_make_ref_counted!(Self {
+                evictor <- Evictor::init_for_test(reclaim_fn, free_pages_fn),
+                state,
+            })?;
+            // SAFETY: `pin_make_ref_counted!` has finished initializing `node` on the heap, where
+            // it remains pinned (no `&mut Self` is exposed while the `RefPtr` is live, and
+            // `Evictor` is `!Unpin`) until `RefPtr::drop` runs `Evictor`'s `PinnedDrop` and joins
+            // the eviction thread. `node` has not been shared yet, so no concurrent calls or locks
+            // on `node.evictor` exist.
+            unsafe { node.evictor.enable_eviction(true) };
+            Ok(node)
         }
 
         fn get_eviction_target(&self) -> EvictionTarget {
@@ -1189,13 +1188,21 @@ mod tests {
         fn uncap_evictions(&self) {
             self.state.max_evictions.store(u64::MAX, Ordering::Relaxed);
         }
+
+        fn set_compress_alloc_fail_after(&self, count: u64) {
+            self.state.compress_alloc_fail_after.store(count, Ordering::Relaxed);
+        }
+
+        fn reclaim_calls(&self) -> u64 {
+            self.state.reclaim_calls.load(Ordering::Relaxed)
+        }
     }
 
     /// Test that a one shot eviction target can be set as expected.
     #[test]
     fn evictor_set_target_test() {
         let _scanner_disable = AutoVmScannerDisable::new();
-        stack_pin_init!(let node = TestPmmNode::new(false));
+        let node = unwrap_ok!(TestPmmNode::new(false));
         let mut rng = TestRand::new(12345);
 
         let expected = EvictionTarget {
@@ -1225,7 +1232,7 @@ mod tests {
     #[test]
     fn evictor_combine_targets_test() {
         let _scanner_disable = AutoVmScannerDisable::new();
-        stack_pin_init!(let node = TestPmmNode::new(false));
+        let node = unwrap_ok!(TestPmmNode::new(false));
         let mut rng = TestRand::new(67890);
 
         const NUM_TARGETS: usize = 5;
@@ -1264,7 +1271,7 @@ mod tests {
     #[test]
     fn evictor_pager_backed_test() {
         let _scanner_disable = AutoVmScannerDisable::new();
-        stack_pin_init!(let node = TestPmmNode::new(false));
+        let node = unwrap_ok!(TestPmmNode::new(false));
 
         let mut target = EvictionTarget {
             pending: true,
@@ -1321,7 +1328,7 @@ mod tests {
     #[test]
     fn evictor_discardable_test() {
         let _scanner_disable = AutoVmScannerDisable::new();
-        stack_pin_init!(let node = TestPmmNode::new(true));
+        let node = unwrap_ok!(TestPmmNode::new(true));
 
         let mut target = EvictionTarget {
             pending: true,
@@ -1381,7 +1388,7 @@ mod tests {
     fn evictor_free_target_test() {
         let _scanner_disable = AutoVmScannerDisable::new();
         // Only evict from pager backed vmos.
-        stack_pin_init!(let node = TestPmmNode::new(false));
+        let node = unwrap_ok!(TestPmmNode::new(false));
 
         let mut target = EvictionTarget {
             pending: true,
@@ -1468,7 +1475,7 @@ mod tests {
     #[test]
     fn evictor_external_target_test() {
         let _scanner_disable = AutoVmScannerDisable::new();
-        stack_pin_init!(let node = TestPmmNode::new(false));
+        let node = unwrap_ok!(TestPmmNode::new(false));
         let mut rng = TestRand::new(54321);
 
         let expected = EvictionTarget {
@@ -1512,7 +1519,7 @@ mod tests {
     #[test]
     fn evictor_min_target_carried_over_test() {
         let _scanner_disable = AutoVmScannerDisable::new();
-        stack_pin_init!(let node = TestPmmNode::new(false));
+        let node = unwrap_ok!(TestPmmNode::new(false));
 
         let target = EvictionTarget {
             pending: true,
@@ -1569,7 +1576,7 @@ mod tests {
         // Hold `AutoVmScannerDisable` so the global evictor cannot modify global kcounters
         // concurrently while this test snapshots `Evictor::get_global_stats`.
         let _scanner_disable = AutoVmScannerDisable::new();
-        stack_pin_init!(let test_node = TestPmmNode::new(true));
+        let test_node = unwrap_ok!(TestPmmNode::new(true));
 
         let eviction_bytes = EVICTION_PAGES * page::SIZE as u64;
         let stats_before = Evictor::get_global_stats();
@@ -1766,5 +1773,39 @@ mod tests {
         );
         expect_eq!(after.counts.non_loaned_total(), 0);
         expect_eq!(state.reclaim_calls.load(Ordering::Relaxed), 1);
+    }
+
+    /// Test that `evict_page_queues` stops the current pass on `CompressAllocFailed`.
+    #[test]
+    fn evictor_compress_alloc_fail_stops_test() {
+        let _scanner_disable = AutoVmScannerDisable::new();
+
+        // Immediate failure stops after a single reclaim attempt with zero pages evicted.
+        let immediate = unwrap_ok!(TestPmmNode::new(false));
+        immediate.set_compress_alloc_fail_after(0);
+        let res = immediate.evictor().evict_synchronous(
+            10 * page::SIZE as u64,
+            0,
+            EvictionLevel::IncludeNewest,
+            Output::NoPrint,
+            TriggerReason::Other,
+        );
+        expect_eq!(res.counts.non_loaned_total(), 0);
+        expect_eq!(immediate.reclaim_calls(), 1);
+
+        // Progress before failure returns the evicted page, then `evict_until_targets_met` retries
+        // once and stops when the next pass immediately sees `CompressAllocFailed`.
+        let after_one = unwrap_ok!(TestPmmNode::new(false));
+        after_one.set_compress_alloc_fail_after(1);
+        let res = after_one.evictor().evict_synchronous(
+            10 * page::SIZE as u64,
+            0,
+            EvictionLevel::IncludeNewest,
+            Output::NoPrint,
+            TriggerReason::Other,
+        );
+        expect_eq!(res.counts.pager_backed, 1);
+        expect_eq!(res.counts.non_loaned_total(), 1);
+        expect_eq!(after_one.reclaim_calls(), 3);
     }
 }

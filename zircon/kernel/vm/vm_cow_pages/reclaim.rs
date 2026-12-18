@@ -44,6 +44,7 @@ define_kcounter!(VM_RECLAIM_EVICT_FAIL_PAGE_ACCESSED, "vm.reclaim.evict.fail.pag
 
 define_kcounter!(VM_RECLAIM_COMPRESS_SUCCESS, "vm.reclaim.compress.success", Sum);
 define_kcounter!(VM_RECLAIM_COMPRESS_FAIL, "vm.reclaim.compress.fail", Sum);
+define_kcounter!(VM_RECLAIM_COMPRESS_FAIL_ALLOC, "vm.reclaim.compress.fail.alloc", Sum);
 define_kcounter!(VM_RECLAIM_COMPRESS_ZERO, "vm.reclaim.compress.zero", Sum);
 define_kcounter!(VM_VMO_COMPRESS_MARKER, "vm.vmo.compress.marker", Sum);
 define_kcounter!(VM_VMO_COMPRESS_ZERO_SLOT, "vm.vmo.compress.zero_slot", Sum);
@@ -67,6 +68,7 @@ pub enum VmCowReclaimFailure {
     EvictAccessed,
     CompressAccessed,
     CompressFailed,
+    CompressAllocFailed,
     IncorrectPage,
     Other,
 }
@@ -565,19 +567,64 @@ impl VmCowPages {
         Ok(())
     }
 
+    /// Test-only entry point for `reclaim_page_for_compression` using a locally owned
+    /// [`VmCompressor`].
+    ///
+    /// # Safety
+    ///
+    /// * `offset` must be page aligned: the page is unmapped using a range starting at `offset`.
+    /// * `self.page_source().is_none()` and `self.discardable_tracker().is_none()` must hold (so
+    ///   `self` is an anonymous, non-discardable VMO and `self.can_decommit_zero_pages()` holds).
+    /// * The caller must exclusively own `compressor` in the `Ready` state (armed via
+    ///   [`VmCompressor::arm`]), and `compressor` must belong to the global
+    ///   `pmm::node().get_page_compression()` instance (or, in `#[cfg(ktest)]` callers, to a local
+    ///   [`VmCompression`] only when no other thread can access, inspect, mutate, or destroy
+    ///   `self` while `self`'s lock is dropped during the call and `compressor` never produces
+    ///   [`CompressResult::CompressedRef`]).
+    /// * No `VmCowPages` lock, root `PageSource::paged_vmo_lock()`, spinlock, current-thread lock,
+    ///   or active `ChainLockTransaction` may be held (non-interrupt, blockable thread context;
+    ///   `compressor.compress()` may block, and `DeferredOps` and ancestor locks may be acquired).
+    ///
+    /// # Safety-usable invariant
+    ///
+    /// On `Err(e)` with `e != VmCowReclaimFailure::IncorrectPage`, `page` was not freed and
+    /// remains a live `OBJECT`-state page owned by `self` in `pmm_page_queues()` when `self`'s
+    /// lock is released. On every return path, `compressor` is left idle (`Ready` or `Finalized`).
+    #[cfg(ktest)]
+    pub unsafe fn debug_reclaim_page_for_compression(
+        &self,
+        page: VmPagePtr,
+        offset: u64,
+        compressor: &VmCompressor,
+    ) -> Result<VmCowReclaimSuccess, VmCowReclaimFailure> {
+        self.assert_canary();
+        // SAFETY: Caller upholds all preconditions of `reclaim_page_for_compression` (mirrored
+        // verbatim above).
+        unsafe { self.reclaim_page_for_compression(page, offset, compressor) }
+    }
+
     /// Internal helper for performing reclamation via compression on an anonymous VMO.
     ///
     /// # Safety
     ///
     /// * `offset` must be page aligned: the page is unmapped using a range starting at `offset`.
-    /// * `self.page_source().is_none()` must hold (so `self` is anonymous and
-    ///   `self.can_decommit_zero_pages()` holds).
+    /// * `self.page_source().is_none()` and `self.discardable_tracker().is_none()` must hold (so
+    ///   `self` is an anonymous, non-discardable VMO and `self.can_decommit_zero_pages()` holds).
     /// * The caller must exclusively own `compressor` in the `Ready` state (armed via
     ///   [`VmCompressor::arm`]), and `compressor` must belong to the global
-    ///   `pmm::node().get_page_compression()` instance.
+    ///   `pmm::node().get_page_compression()` instance (unless, in `#[cfg(ktest)]` callers, no
+    ///   other thread can access, inspect, mutate, or destroy `self` while `self`'s lock is
+    ///   dropped during the call and `compressor` never produces
+    ///   [`CompressResult::CompressedRef`]).
     /// * No `VmCowPages` lock, root `PageSource::paged_vmo_lock()`, spinlock, current-thread lock,
-    ///   or active `ChainLockTransaction` may be held (blockable thread context;
+    ///   or active `ChainLockTransaction` may be held (non-interrupt, blockable thread context;
     ///   `compressor.compress()` may block, and `DeferredOps` and ancestor locks may be acquired).
+    ///
+    /// # Safety-usable invariant
+    ///
+    /// On `Err(e)` with `e != VmCowReclaimFailure::IncorrectPage`, `page` was not freed and
+    /// remains a live `OBJECT`-state page owned by `self` in `pmm_page_queues()` when `self`'s
+    /// lock is released. On every return path, `compressor` is left idle (`Ready` or `Finalized`).
     #[inline(never)]
     unsafe fn reclaim_page_for_compression(
         &self,
@@ -772,12 +819,29 @@ impl VmCowPages {
                         // an `OBJECT`-state page just installed back into `self.page_list` and not
                         // currently in any page queue.
                         unsafe { self.set_not_pinned_locked(token, page, offset) };
-                        // TODO(https://fxbug.dev/525876000): Marking this page as failing
-                        // reclamation will prevent it from ever being tried again. As compression
-                        // might succeed if the contents change, we should consider moving the page
-                        // out of this queue if it is modified.
-                        // SAFETY: `page` was just inserted into the page queues under `token`.
-                        unsafe { pmm_page_queues().compress_failed(page) };
+                        let failure = match fail.reason {
+                            CompressFailReason::Incompressible => {
+                                // TODO(https://fxbug.dev/525876000): Marking this page as failing
+                                // reclamation will prevent it from ever being tried again. As
+                                // compression might succeed if the contents change, we should
+                                // consider moving the page out of this queue if it is modified.
+                                // SAFETY: `page` was just inserted into the page queues under
+                                // `token`.
+                                unsafe { pmm_page_queues().compress_failed(page) };
+                                VM_RECLAIM_COMPRESS_FAIL.add(1);
+                                VmCowReclaimFailure::CompressFailed
+                            }
+                            CompressFailReason::AllocationFailed => {
+                                // Leave the page in the queue `set_not_pinned_locked` chose (MRU
+                                // when anonymous pages are reclaimable and the VMO remains
+                                // eligible, or `HIGH_PRIORITY`/`ANONYMOUS` otherwise) so a
+                                // transient allocation or storage failure does not permanently
+                                // quarantine a potentially compressible page, while keeping it out
+                                // of the isolate queue (removed before compression above).
+                                VM_RECLAIM_COMPRESS_FAIL_ALLOC.add(1);
+                                VmCowReclaimFailure::CompressAllocFailed
+                            }
+                        };
                         // Defensively clean and invalidate if the VMO transitioned to a non-cached
                         // policy while the lock was dropped
                         // (`finish_cache_policy_transition_locked` should have already resolved the
@@ -808,8 +872,7 @@ impl VmCowPages {
                             }
                         }
                         // Page stays owned by the VMO.
-                        VM_RECLAIM_COMPRESS_FAIL.add(1);
-                        (old_ref, Err(VmCowReclaimFailure::CompressFailed))
+                        (old_ref, Err(failure))
                     }
                     CompressResult::Zero => {
                         // Check if we can clear the slot, or if we need to insert a marker. Unlike
@@ -1665,7 +1728,7 @@ impl VmCowPages {
 
     /// Dumps all the reclamation counters to the debuglog.
     pub fn debug_dump_reclaim_counters() {
-        const COUNTERS: [(&str, Counter); 13] = [
+        const COUNTERS: [(&str, Counter); 14] = [
             // Per reclaim attempt.
             ("discardable", VM_RECLAIM_FAIL_DISCARDABLE),
             ("no strategy", VM_RECLAIM_FAIL_NO_RECLAMATION_STRATEGY),
@@ -1679,6 +1742,7 @@ impl VmCowPages {
             ("evict vmo high priority", VM_RECLAIM_EVICT_FAIL_PAGE_VMO_HIGH_PRIORITY),
             ("evict accessed", VM_RECLAIM_EVICT_FAIL_PAGE_ACCESSED),
             // Compression.
+            ("compress alloc", VM_RECLAIM_COMPRESS_FAIL_ALLOC),
             ("compress accessed", VM_RECLAIM_COMPRESS_FAIL_PAGE_ACCESSED),
             ("compress vmo high priority", VM_RECLAIM_COMPRESS_FAIL_VMO_HIGH_PRIORITY),
             ("compress uncached", VM_RECLAIM_COMPRESS_FAIL_UNCACHED),

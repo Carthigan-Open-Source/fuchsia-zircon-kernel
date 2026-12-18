@@ -34,7 +34,7 @@ use crate::kernel::types::PAddr;
 use crate::ksync_kernel::{CriticalMutexOrderedPolicy, TrackedCriticalMutex, TrackedMutex};
 use crate::page_cache::PageCache;
 use crate::vm::compression::VmCompression;
-use crate::vm::compressor::{CompressResult, PageAndMetadata, VmCompressor};
+use crate::vm::compressor::{CompressFailReason, CompressResult, PageAndMetadata, VmCompressor};
 use crate::vm::discardable_vmo_tracker::{DiscardableState, DiscardableVmoTracker};
 use crate::vm::pmm_node::{FreeLoanedPagesHolder, PmmOptDelayReuse};
 use bitflags::bitflags;
