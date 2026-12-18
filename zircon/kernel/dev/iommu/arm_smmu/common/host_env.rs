@@ -399,6 +399,8 @@ struct HostEnv {
     // Keyed by the physical address of the run's first page.
     runs: HashMap<u64, Run>,
     alloc_limit: Option<u64>,
+    max_ram_paddr_exclusive: Option<u64>,
+    msi_setspi_doorbell_paddr: Option<u64>,
     observers: Observers,
     regions: Vec<MmioRegion>,
     irq_slots: [HashMap<u32, IrqState>; NUM_IRQ_SLOTS],
@@ -414,6 +416,7 @@ struct HostEnv {
     now_ns: i64,
     deny_regions: Vec<(u64, usize, u32)>,
     quarantine_warnings: Vec<QuarantineWarning>,
+    v3_translation_fault_logs: u32,
 }
 
 impl HostEnv {
@@ -424,6 +427,8 @@ impl HostEnv {
             pages: HashMap::new(),
             runs: HashMap::new(),
             alloc_limit: None,
+            max_ram_paddr_exclusive: None,
+            msi_setspi_doorbell_paddr: None,
             observers: Observers::default(),
             regions: Vec::new(),
             irq_slots: [HashMap::new(), HashMap::new()],
@@ -435,15 +440,14 @@ impl HostEnv {
             now_ns: 0,
             deny_regions: Vec::new(),
             quarantine_warnings: Vec::new(),
+            v3_translation_fault_logs: 0,
         }
     }
 
     fn region_for(&self, vaddr: u64, width: u64) -> Option<(MmioRegion, u64)> {
         self.regions
             .iter()
-            .find(|r| {
-                vaddr >= r.vaddr_base && width <= r.size && vaddr - r.vaddr_base <= r.size - width
-            })
+            .find(|r| range_contains(r.vaddr_base, r.size, vaddr, width))
             .map(|r| (*r, vaddr - r.vaddr_base))
     }
 }
@@ -717,6 +721,28 @@ pub fn pmm_get_allocation_limit() -> Option<u64> {
     with_env(|env| env.alloc_limit)
 }
 
+/// Returns the configured exclusive upper bound of system PMM RAM physical addresses (`0` when
+/// unset).
+pub fn max_ram_paddr_exclusive() -> u64 {
+    with_env(|env| env.max_ram_paddr_exclusive.unwrap_or(0))
+}
+
+/// Sets or clears the simulated exclusive upper bound of system PMM RAM physical addresses.
+pub fn set_max_ram_paddr_exclusive(limit: Option<u64>) {
+    with_env(|env| env.max_ram_paddr_exclusive = limit);
+}
+
+/// Returns the simulated 32-bit SPI set-pending MSI doorbell physical address (`GICD_SETSPI_NSR`),
+/// or `None` when the simulated interrupt controller does not support message-based SPIs.
+pub fn msi_setspi_doorbell_paddr() -> Option<u64> {
+    with_env(|env| env.msi_setspi_doorbell_paddr)
+}
+
+/// Sets or clears the simulated 32-bit SPI set-pending MSI doorbell physical address.
+pub fn set_msi_setspi_doorbell_paddr(paddr: Option<u64>) {
+    with_env(|env| env.msi_setspi_doorbell_paddr = paddr);
+}
+
 /// Resets the calling thread's environment to its initial state between test runs.
 ///
 /// If a failing test leaked pages, their descriptors remain in `pages` so any dangling driver
@@ -979,13 +1005,38 @@ pub fn unregister_mmio_handler(mmio_phys_base: u64) {
     with_env(|env| env.regions.retain(|r| r.paddr_base != mmio_phys_base));
 }
 
+/// Returns `true` if the half-open range `[addr, addr + len)` is non-empty, does not wrap, and
+/// lies entirely within `[range_base, range_base + range_len)` without wrapping.
+fn range_contains(range_base: u64, range_len: u64, addr: u64, len: u64) -> bool {
+    if len == 0 || addr < range_base {
+        return false;
+    }
+    let Some(end) = addr.checked_add(len) else {
+        return false;
+    };
+    let Some(range_end) = range_base.checked_add(range_len) else {
+        return false;
+    };
+    end <= range_end
+}
+
 /// Returns the virtual address of peripheral physical address `paddr`, or `0` if no register
 /// frame covers it.
 pub fn periph_paddr_to_vaddr(paddr: u64) -> usize {
+    periph_paddr_range_to_vaddr(paddr, 1)
+}
+
+/// Returns the virtual base address of peripheral physical range `[paddr, paddr + len)`, or `0`
+/// if `len == 0`, `paddr + len` wraps, or no single register frame covers the entire range.
+pub fn periph_paddr_range_to_vaddr(paddr: u64, len: usize) -> usize {
+    let len = len as u64;
     with_env(|env| {
         env.regions
             .iter()
-            .find(|r| paddr >= r.paddr_base && paddr - r.paddr_base < r.size)
+            .find(|r| {
+                r.vaddr_base.checked_add(r.size).is_some()
+                    && range_contains(r.paddr_base, r.size, paddr, len)
+            })
             .map_or(0, |r| (r.vaddr_base + (paddr - r.paddr_base)) as usize)
     })
 }
@@ -997,7 +1048,7 @@ pub fn periph_vaddr_to_paddr(vaddr: usize) -> u64 {
     with_env(|env| {
         env.regions
             .iter()
-            .find(|r| vaddr >= r.vaddr_base && vaddr - r.vaddr_base < r.size)
+            .find(|r| range_contains(r.vaddr_base, r.size, vaddr, 1))
             .map_or(0, |r| r.paddr_base + (vaddr - r.vaddr_base))
     })
 }
@@ -1514,6 +1565,16 @@ pub fn record_quarantine_warning(warning: QuarantineWarning) {
 /// Returns the quarantine warnings logged since the last call, oldest first.
 pub fn take_quarantine_warnings() -> Vec<QuarantineWarning> {
     with_env(|env| core::mem::take(&mut env.quarantine_warnings))
+}
+
+/// Records that `SmmuV3Bti` logged a hardware translation fault.
+pub fn record_v3_translation_fault_log() {
+    with_env(|env| env.v3_translation_fault_logs = env.v3_translation_fault_logs.saturating_add(1));
+}
+
+/// Returns and clears the count of SMMUv3 hardware translation faults logged since the last call.
+pub fn take_v3_translation_fault_logs() -> u32 {
+    with_env(|env| core::mem::take(&mut env.v3_translation_fault_logs))
 }
 
 /// Queues `func(arg)` for `worker_id` to be run in thread context by [`run_deferred_work`]. Work

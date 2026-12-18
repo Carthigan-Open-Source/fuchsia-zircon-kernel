@@ -1296,6 +1296,10 @@ impl SmmuEnv {
             }
             max_end
         }
+        #[cfg(not(is_kernel))]
+        {
+            host_env::max_ram_paddr_exclusive()
+        }
     }
 
     /// Returns the physical address of the platform interrupt controller's 32-bit SPI set-pending
@@ -1305,6 +1309,10 @@ impl SmmuEnv {
         #[cfg(is_kernel)]
         {
             crate::pdev_interrupt::interrupt_get_msi_setspi_doorbell_paddr().map(|pa| pa.0 as u64)
+        }
+        #[cfg(not(is_kernel))]
+        {
+            host_env::msi_setspi_doorbell_paddr()
         }
     }
 

@@ -26,8 +26,11 @@ pub(crate) mod utils;
 pub(crate) use crate::arm_smmu::common::utils::{Bitmask128, BtiMode, bti_mode_to_string};
 #[cfg(any(ktest, not(is_kernel)))]
 pub(crate) use context_bank::ContextBank;
+#[cfg(is_kernel)]
 pub(crate) use smmu::SmmuV2;
+#[cfg(is_kernel)]
 pub(crate) use smmu_bti::SmmuV2Bti;
+#[cfg(is_kernel)]
 pub(crate) use smmu_pmt::SmmuV2Pmt;
 #[cfg(any(ktest, not(is_kernel)))]
 pub(crate) use stream_match_reg::StreamMatchRegGroup;
