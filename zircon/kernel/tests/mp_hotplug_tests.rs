@@ -13,6 +13,7 @@ mod mp_hotplug_tests {
     use core::marker::{PhantomData, PhantomPinned};
     use core::ptr::NonNull;
     use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering};
+    use kalloc::prelude::*;
 
     use kprint::kprintln;
     use pin_init::{pin_data, pin_init, pin_init_array_from_fn, stack_pin_init};

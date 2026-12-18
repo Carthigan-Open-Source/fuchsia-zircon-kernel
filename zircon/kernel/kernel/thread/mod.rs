@@ -18,6 +18,7 @@ use fbl::{
     DoublyLinkedList, DoublyLinkedListContainable, DoublyLinkedListNode, NameArray, RefPtr,
     SinglyLinkedListContainable, SinglyLinkedListNode,
 };
+use kalloc::prelude::*;
 use ksync::{KCell, LockToken};
 use lazy_init::LazyInit;
 use pin_init::{PinInit, pin_data, pinned_drop};

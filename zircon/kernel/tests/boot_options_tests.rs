@@ -9,6 +9,7 @@
 #[unittest::suite(name = "boot_options")]
 mod boot_options_tests {
     use core::mem::MaybeUninit;
+    use kalloc::prelude::*;
 
     use boot_options::BootOptions;
     use kalloc::Box;

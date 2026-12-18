@@ -15,6 +15,7 @@ use core::fmt::Write as _;
 use core::sync::atomic::{AtomicU32, Ordering};
 use debug::dprintf;
 use fbl::RefPtr;
+use kalloc::prelude::*;
 use zx_status::Status;
 
 use crate::arm_smmu::common::mmio::SmmuMmio;

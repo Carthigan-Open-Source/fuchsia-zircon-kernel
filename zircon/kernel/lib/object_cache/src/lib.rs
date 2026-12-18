@@ -42,6 +42,7 @@ use fbl::{
     ManagedPtr, MutPtr, PtrTraits, Recyclable, RefCounted, RefPtr, magic,
 };
 use kalloc::Box;
+use kalloc::prelude::*;
 use ksync::{KCell, KMutex};
 use pin_init::{Init, PinInit, pin_data, pin_init, pinned_drop};
 use return_abi::Status64;

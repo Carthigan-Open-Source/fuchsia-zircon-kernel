@@ -56,6 +56,7 @@ use fbl::{
     UninitRecyclable,
 };
 use kalloc::AllocError;
+use kalloc::prelude::*;
 use kprint::kprintln;
 use ksync::{Adoptable, KCell, KMutex, KMutexGuard, LockClass, LockToken};
 use lazy_init::LazyInit;

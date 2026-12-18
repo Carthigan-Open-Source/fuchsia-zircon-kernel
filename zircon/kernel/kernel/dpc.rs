@@ -647,6 +647,7 @@ mod dpc_tests {
     };
     use crate::kernel::deadline::Deadline;
     use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+    use kalloc::prelude::*;
     use pin_init::stack_pin_init;
     use unittest::{assert_eq, assert_err, unwrap_ok};
 

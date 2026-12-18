@@ -37,6 +37,8 @@ pub use fxt_layout::{
     RecordType as TestRecordType,
 };
 use kalloc::Box;
+// Also reaches the tests through their `use super::super::*`.
+use kalloc::prelude::*;
 pub use kstring::interned_string::InternedString;
 pub use kstring::{declare_interned_string, intern_string};
 use lazy_init::LazyInit;

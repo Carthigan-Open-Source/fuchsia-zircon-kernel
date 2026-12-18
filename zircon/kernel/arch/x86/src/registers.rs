@@ -1841,6 +1841,7 @@ pub unsafe fn print_frame(frame: *const Iframe, file: &mut impl Write) {
 mod tests {
     use crate::arch_rs::InterruptDisableGuard;
     use kalloc::Box;
+    use kalloc::prelude::*;
     use unittest::{expect_eq, expect_false, expect_true, unwrap_ok, unwrap_some};
 
     #[repr(C, align(64))]

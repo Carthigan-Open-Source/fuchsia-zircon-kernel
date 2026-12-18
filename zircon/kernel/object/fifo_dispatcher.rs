@@ -19,6 +19,7 @@ use core::convert::Infallible;
 use core::pin::Pin;
 use fbl::{Canary, RefPtr};
 use kalloc::Box;
+use kalloc::prelude::*;
 use ksync::{KMutex, PhantomMutex, guarded};
 use pin_init::{PinInit, pin_data, pin_init, pinned_drop};
 use zx_status::Status;

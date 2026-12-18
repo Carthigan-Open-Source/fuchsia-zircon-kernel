@@ -783,6 +783,7 @@ mod tests {
     use core::ffi::c_void;
     use core::ptr::{self, NonNull};
     use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use kalloc::prelude::*;
     use pin_init::{pin_data, pin_init, stack_pin_init, stack_try_pin_init};
     use unittest::{
         assert_ok, assert_true, expect_eq, expect_false, expect_true, test_helper, unwrap_ok,

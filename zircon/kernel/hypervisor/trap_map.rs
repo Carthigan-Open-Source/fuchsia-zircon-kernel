@@ -16,6 +16,7 @@ use fbl::{
     Recyclable, RefPtr, UniquePtr, WavlTree, WavlTreeContainable, WavlTreeKeyable, WavlTreeNode,
     pin_make_ref_counted, ref_counted,
 };
+use kalloc::prelude::*;
 use ksync::{KCell, LockClass};
 use pin_init::{PinInit, pin_data, pin_init, pinned_drop};
 use range_check::intersects_offset_len;

@@ -12,6 +12,7 @@ use crate::user_copy::UserOutPtr;
 use core::mem::size_of;
 use core::pin::Pin;
 use kalloc::Box;
+use kalloc::prelude::*;
 use ksync::{KCell, LockToken};
 use pin_init::{PinInit, pin_data, pin_init, pinned_drop};
 use zx_status::Status;

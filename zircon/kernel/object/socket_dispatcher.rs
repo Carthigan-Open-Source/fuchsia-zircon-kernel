@@ -649,6 +649,7 @@ mod tests {
     use core::ffi::c_char;
     use core::mem::MaybeUninit;
     use kalloc::Box;
+    use kalloc::prelude::*;
     use unittest::{expect_eq, expect_ok, expect_true};
     use zx_status::Status;
     use zx_types::{

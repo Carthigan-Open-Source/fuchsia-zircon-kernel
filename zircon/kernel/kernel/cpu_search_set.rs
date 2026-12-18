@@ -545,6 +545,7 @@ impl CpuSearchSet {
 #[unittest::suite(name = "cpu_search_set_tests")]
 mod tests {
     use core::pin::Pin;
+    use kalloc::prelude::*;
     use unittest::{
         assert_eq, assert_false, assert_gt, expect_eq, expect_true, test_helper, unwrap_some,
     };

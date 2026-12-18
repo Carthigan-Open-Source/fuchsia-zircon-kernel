@@ -95,6 +95,7 @@ use core::ffi::c_void;
 use core::mem::MaybeUninit;
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicUsize, Ordering};
+use kalloc::prelude::*;
 use libarch::yield_processor;
 use registers::{
     COUNTER_SUBVIEW_SIZE, CntCtl, MMIO_FRAME_SIZE, RegisterMmio, TIMER_SUBVIEW_SIZE, cnt_base,

@@ -17,6 +17,7 @@ mod lockup_detector_tests {
     use boot_options::BootOptions;
     #[cfg(target_arch = "aarch64")]
     use fbl::NameArray;
+    use kalloc::prelude::*;
     use libc::stdio::StringFile;
     #[cfg(target_arch = "aarch64")]
     use unittest::{assert_eq, assert_err, assert_false, assert_ok, assert_true, unwrap_some};

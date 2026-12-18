@@ -21,6 +21,7 @@ use debug::dprintf;
 #[cfg(ktest)]
 use fbl::{NameArray, RefPtr};
 use kalloc::Box;
+use kalloc::prelude::*;
 use zx_status::Status;
 
 use super::context_bank::{INVALIDATE_ALL_PAGE_COUNT_THRESHOLD, UNUSED_ASID};

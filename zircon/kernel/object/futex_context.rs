@@ -34,6 +34,7 @@ use fbl::{
     DefaultHashable, DoublyLinkedList, DoublyLinkedListContainable, DoublyLinkedListNode,
     HashTable, HashTableKeyable, UniquePtr,
 };
+use kalloc::prelude::*;
 use ksync::{KCell, KMutex, LockToken, guarded, kcell_init};
 use object_constants_rs::{kFutexContextStorageAlign, kFutexContextStorageSize};
 use pin_init::{PinInit, pin_data, pin_init, pinned_drop};

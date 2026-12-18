@@ -1179,6 +1179,7 @@ mod tests {
     use fbl::{HasRefCount, RefPtr};
     use iob::{BlobIdAllocator, Header, Index, ZeroFill};
     use kalloc::Box;
+    use kalloc::prelude::*;
     use page;
     use unittest::{
         expect_eq, expect_err, expect_false, expect_nonnull, expect_ok, expect_true, unwrap_ok,

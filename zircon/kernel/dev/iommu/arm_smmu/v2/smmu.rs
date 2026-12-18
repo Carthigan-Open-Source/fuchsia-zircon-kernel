@@ -18,6 +18,7 @@ use fbl::{
     NameArray, Recyclable, RefPtr, TrackingSize, pin_make_ref_counted,
 };
 use kalloc::Box;
+use kalloc::prelude::*;
 #[cfg(is_kernel)]
 use ksync::KMutexGuard;
 use ksync::{KCell, KMutex, LockToken};

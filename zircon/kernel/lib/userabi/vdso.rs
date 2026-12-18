@@ -42,6 +42,7 @@ use debug::dprintf;
 use debug::ltracef;
 use fbl::{NameArray, RefPtr};
 use kalloc::Box;
+use kalloc::prelude::*;
 use ksync::LockToken;
 use page::SIZE as PAGE_SIZE;
 use phys_handoff::ElfImage;

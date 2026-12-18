@@ -10,6 +10,7 @@ use core::cell::UnsafeCell;
 use core::mem::ManuallyDrop;
 use core::sync::atomic::{AtomicU64, Ordering};
 use core::{cmp, fmt, slice};
+use kalloc::prelude::*;
 use kalloc::{Allocator, Box, DefaultAllocator};
 use zx_status::Status;
 

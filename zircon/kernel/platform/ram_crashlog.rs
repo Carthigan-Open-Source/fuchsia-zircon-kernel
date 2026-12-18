@@ -649,6 +649,7 @@ pub unsafe fn ram_crashlog_recover(
 #[unittest::suite(name = "ram_crashlog")]
 mod tests {
     use kalloc::Box;
+    use kalloc::prelude::*;
     use unittest::{
         assert_err, assert_ok, expect_eq, expect_err, expect_false, expect_ok, expect_true,
         unwrap_ok, unwrap_some,

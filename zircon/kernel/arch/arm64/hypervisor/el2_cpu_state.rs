@@ -9,6 +9,7 @@
 use core::pin::Pin;
 
 use id_allocator::IdAllocator;
+use kalloc::prelude::*;
 use ksync::{KCell, KMutex};
 use lazy_init::LazyInit;
 use libarch::arm64::{

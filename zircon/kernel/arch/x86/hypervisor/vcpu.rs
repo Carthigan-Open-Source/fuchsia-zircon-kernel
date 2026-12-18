@@ -11,6 +11,7 @@ use core::mem::{ManuallyDrop, align_of, offset_of, size_of};
 use core::pin::Pin;
 use core::ptr::NonNull;
 use fbl::{Recyclable, UniquePtr};
+use kalloc::prelude::*;
 use pin_init::{Init, PinInit, pin_data, pin_init, pinned_drop};
 use zr::static_assert;
 use zx_status::Status;

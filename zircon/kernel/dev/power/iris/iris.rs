@@ -32,6 +32,7 @@ use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, AtomicI64, AtomicPtr, AtomicU32, AtomicU64, Ordering};
 use debug::dprintf;
 use kalloc::Box;
+use kalloc::prelude::*;
 use lazy_init::{LazyInit, NoCheck};
 use regio::{MmioBank, Offset, RwSafe};
 #[cfg(ktest)]

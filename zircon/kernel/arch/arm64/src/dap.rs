@@ -22,6 +22,7 @@ use coresight::{
 use debug::{dprintf, ltrace_entry, ltracef};
 use fbl::NameArray;
 use init::{LK_INIT_LEVEL_ARCH, LkInitFlags, LkInitLevel};
+use kalloc::prelude::*;
 use kprint::kprint;
 #[cfg(console_enabled)]
 use libc::stdio::stdout;

@@ -35,6 +35,7 @@ use {
     crate::kernel::types::{INVALID_CPU, cpu_mask_t, cpu_num_to_mask, remove_cpu_from_mask},
     debug::dprintf,
     kalloc::Box,
+    kalloc::prelude::*,
     kprint::kprintln,
     zx_types::{ZX_CPU_PERF_LIMIT_TYPE_RATE, zx_cpu_perf_limit_t},
 };

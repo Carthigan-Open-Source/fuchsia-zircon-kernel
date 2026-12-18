@@ -36,6 +36,9 @@ use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
 use affine::{Ratio, Round};
 use debug::ltracef;
 use fbl::{DoublyLinkedList, DoublyLinkedListContainable, DoublyLinkedListNode};
+// Also reaches the ktest suite through its `use super::*`.
+#[cfg(any(console_enabled, ktest))]
+use kalloc::prelude::*;
 use ksync::{KCell, KMutexGuard, LockToken, kcell_init, source_tag};
 use libarch::device_memory_barrier;
 use libc::stdio::StringFile;

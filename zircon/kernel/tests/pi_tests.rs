@@ -39,6 +39,7 @@ use core::ops::Deref;
 use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, Ordering};
 use fbl::{Recyclable, RefPtr, UninitRecyclable, UniquePtr, pin_make_ref_counted, ref_counted};
+use kalloc::prelude::*;
 use kprint::kprintln;
 use lazy_init::LazyInit;
 use pin_init::{

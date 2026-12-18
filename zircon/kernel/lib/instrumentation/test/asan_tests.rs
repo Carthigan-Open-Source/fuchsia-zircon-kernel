@@ -15,6 +15,7 @@ mod tests {
     use core::ffi::c_void;
     use core::mem::size_of;
     use core::ptr;
+    use kalloc::prelude::*;
 
     #[cfg(not(target_arch = "x86_64"))]
     use fbl::NameArray;

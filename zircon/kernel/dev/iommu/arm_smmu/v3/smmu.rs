@@ -16,6 +16,7 @@ use fbl::{
     DefaultObjectTag, DoublyLinkedList, DoublyLinkedListContainable, DoublyLinkedListNode,
     NameArray, Recyclable, RefPtr, TrackingSize, pin_make_ref_counted,
 };
+use kalloc::prelude::*;
 #[cfg(is_kernel)]
 use ksync::KMutexGuard;
 use ksync::{KCell, KMutex, LockToken};

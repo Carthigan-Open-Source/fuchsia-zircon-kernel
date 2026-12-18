@@ -175,6 +175,7 @@ impl Drop for TestDomainFixture {
 /// Kernel CPU power level controller tests.
 #[unittest::suite(name = "pm_controller")]
 mod tests {
+    use kalloc::prelude::*;
     use unittest::{
         assert_eq, assert_ge, assert_ne, assert_ok, expect_eq, expect_err, expect_false, expect_ne,
         expect_true, unwrap_ok, unwrap_some,

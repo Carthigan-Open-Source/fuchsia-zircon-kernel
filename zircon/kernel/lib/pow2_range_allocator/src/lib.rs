@@ -15,6 +15,7 @@ use core::pin::Pin;
 use debug::{ltracef, tracef};
 use fbl::{DoublyLinkedList, DoublyLinkedListContainable, DoublyLinkedListNode};
 use kalloc::Box;
+use kalloc::prelude::*;
 use pin_init::{PinInit, pin_data, pin_init, pinned_drop};
 use zx_status::Status;
 

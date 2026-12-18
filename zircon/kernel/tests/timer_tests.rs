@@ -10,6 +10,7 @@ use core::ffi::{c_int, c_void};
 use core::ptr;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use kalloc::Box;
+use kalloc::prelude::*;
 
 use kprint::{kformat, kprintln};
 use pin_init::stack_pin_init;

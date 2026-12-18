@@ -115,6 +115,7 @@ mod console_tests {
     use core::ffi::CStr;
     use core::sync::atomic::{AtomicI32, AtomicU32, Ordering};
     use fbl::RefPtr;
+    use kalloc::prelude::*;
     use unittest::{
         assert_eq, assert_true, expect_eq, expect_false, expect_lt, expect_ne, expect_true,
         unwrap_ok, unwrap_some,

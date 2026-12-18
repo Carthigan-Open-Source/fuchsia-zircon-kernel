@@ -15,6 +15,7 @@ use core::ptr::{self, NonNull};
 use debug::ltracef;
 use fbl::RefPtr;
 use kalloc::Box;
+use kalloc::prelude::*;
 use zx_status::Status;
 use zx_types::{zx_exception_report_t, zx_restricted_state_t};
 

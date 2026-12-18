@@ -215,6 +215,7 @@ mod tests {
     use crate::vm::pmm;
     use crate::vm::vm_object_paged::VmObjectPaged;
     use kalloc::Box;
+    use kalloc::prelude::*;
     use unittest::{expect_eq, expect_err, expect_false, expect_true, unwrap_ok};
     use zx_status::Status;
     use zx_types::{ZX_IOMMU_TYPE_STUB, zx_iommu_desc_stub_t};

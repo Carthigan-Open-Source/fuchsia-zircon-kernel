@@ -12,6 +12,7 @@ use core::borrow::Borrow;
 use core::marker::PhantomData;
 use core::pin::Pin;
 use core::ptr::NonNull;
+use kalloc::prelude::*;
 use kalloc::{AllocError, Box};
 
 /// Trait that types must implement to expose the key used to store them in a `HashTable`.

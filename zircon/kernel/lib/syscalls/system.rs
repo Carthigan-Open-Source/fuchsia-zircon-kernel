@@ -15,6 +15,7 @@ use crate::platform_rs::halt_helper::platform_graceful_halt_helper;
 use crate::platform_rs::power::{PlatformHaltAction, ZirconCrashReason};
 use crate::platform_rs::timer::InstantMono;
 use crate::user_copy::{UserInPtr, UserOutPtr};
+use kalloc::prelude::*;
 use syscalls_macro::syscall;
 use zx_status::Status;
 use zx_types::*;

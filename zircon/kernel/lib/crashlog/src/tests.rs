@@ -7,6 +7,7 @@
 /// crashlog tests
 #[unittest::suite(name = "crashlog")]
 mod crashlog_tests {
+    use kalloc::prelude::*;
     use kprint::kprintln;
     use unittest::{
         assert_eq, assert_gt, assert_le, assert_ok, assert_true, expect_eq, expect_false,

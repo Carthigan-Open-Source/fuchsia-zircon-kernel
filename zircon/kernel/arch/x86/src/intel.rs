@@ -220,6 +220,7 @@ mod tests {
     };
     use super::super::fake_msr_access::{FakeMsr, FakeMsrAccess};
     use super::super::feature::{X86VendorList, x86_get_vendor};
+    use kalloc::prelude::*;
     use unittest::{expect_eq, expect_false, expect_true};
 
     fn intel_make_microcode_checksum(patch: &[u32]) -> u32 {

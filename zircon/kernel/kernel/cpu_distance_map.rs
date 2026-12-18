@@ -6,6 +6,7 @@
 
 use crate::kernel::types::cpu_num_t;
 use debug::dprintf;
+use kalloc::prelude::*;
 use lazy_init::LazyInit;
 use zerocopy::FromZeros;
 

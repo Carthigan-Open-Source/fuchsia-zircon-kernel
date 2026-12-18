@@ -55,6 +55,7 @@ mod tests {
     use core::pin::Pin;
     use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, Ordering};
     use fbl::{WavlTreeAugmentedInvariantObserverTraits, WavlTreeContainable, WavlTreeKeyable};
+    use kalloc::prelude::*;
     use kprint::kprintln;
     use pin_init::{PinInit, pin_data, pinned_drop};
     use thread_layout_bindings as layout;

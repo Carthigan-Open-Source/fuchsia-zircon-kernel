@@ -49,6 +49,7 @@ use fbl::{
     Canary, DoublyLinkedList, DoublyLinkedListNode, NameArray, RefPtr, SinglyLinkedListNode,
 };
 use kalloc::Box;
+use kalloc::prelude::*;
 use ksync::{KMutex, KOnceCell, guarded};
 use pin_init::{PinInit, pin_data, pin_init, pinned_drop};
 use zx_status::Status;

@@ -128,6 +128,7 @@ pub(super) fn asid_free(asid: u16) -> Result<(), Status> {
 /// Tests for asid allocator
 #[unittest::suite(name = "asid")]
 mod tests {
+    use kalloc::prelude::*;
     use unittest::{
         assert_eq, assert_ge, assert_le, assert_ok, assert_true, test_helper, unwrap_ok,
     };

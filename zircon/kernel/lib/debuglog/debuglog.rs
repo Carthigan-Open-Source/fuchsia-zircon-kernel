@@ -1810,6 +1810,7 @@ mod tests {
     use crate::kernel::mp::{cpu_num_to_mask, get_online_mask};
     use crate::kernel::thread::DEFAULT_PRIORITY;
     use crate::kernel::types::cpu_num_t;
+    use kalloc::prelude::*;
     use zx_types::ZX_KOID_INVALID;
 
     struct DLogOutputTestBuffer {

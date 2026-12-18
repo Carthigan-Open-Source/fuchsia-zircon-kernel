@@ -155,7 +155,8 @@ zr::static_assert!(core::mem::align_of::<PortedStruct>() == 8);
 
 - Kernel code must **never** use standard `alloc::boxed::Box` or collections
   that panic on OOM.
-- Use `kalloc::Box::try_new(val)` for single values.
+- Import `kalloc::prelude::*`, which has the fallible constructors, and use
+  `kalloc::Box::try_new(val)` for single values.
 - Use `kalloc::Box::<[T]>::try_new_zeroed_init_slice(len)` for slices of
   `FromZeros` types; the slice it returns is already initialized. Otherwise use
   `try_new_uninit_slice(len)` and `assume_init()` once every element is written.
@@ -166,6 +167,8 @@ zr::static_assert!(core::mem::align_of::<PortedStruct>() == 8);
   `zircon/skills/kernel-review/references/concurrency_and_provenance.md`.
 
 ```rust
+use kalloc::prelude::*;
+
 let my_box = kalloc::Box::try_new(42u32).map_err(|_| Status::NO_MEMORY)?;
 let slice =
     kalloc::Box::<[u32]>::try_new_zeroed_init_slice(10).map_err(|_| Status::NO_MEMORY)?;

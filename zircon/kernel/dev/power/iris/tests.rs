@@ -23,6 +23,7 @@ mod tests {
     use crate::pdev_power::pdev_swap_power_for_test;
     use crate::power_management::EnergyModel;
     use core::cell::UnsafeCell;
+    use kalloc::prelude::*;
     use unittest::{
         assert_eq, assert_err, assert_false, assert_ok, assert_true, unwrap_ok, unwrap_some,
     };

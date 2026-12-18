@@ -26,6 +26,7 @@ mod compression_rs {
     use crate::vm::vm_object_paged::VmObjectPaged;
     use core::mem::{DropGuard, MaybeUninit};
     use kalloc::Box;
+    use kalloc::prelude::*;
     use page::SIZE as PAGE_SIZE_USIZE;
     use pin_init::stack_pin_init;
     use unittest::{

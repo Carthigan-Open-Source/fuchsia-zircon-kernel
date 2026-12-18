@@ -12,6 +12,7 @@ use core::slice;
 use debug::kernel_oops;
 use fbl::NameArray;
 use kalloc::Box;
+use kalloc::prelude::*;
 use kprint::{kprint, kprintln};
 use ksync::KMutex;
 use lazy_init::{LazyInit, NoCheck};
@@ -57,7 +58,7 @@ fn get_testcases() -> Option<Box<[TestSuiteRegistration]>> {
     // Safety: the section holds `count` contiguous registrations.
     let registrations = unsafe { slice::from_raw_parts(start, count as usize) };
 
-    let mut sorted = Box::try_from(registrations).ok()?;
+    let mut sorted = Box::try_clone_from_slice(registrations).ok()?;
     sorted.sort_unstable_by(|a, b| a.name().cmp(b.name()));
     Some(sorted)
 }

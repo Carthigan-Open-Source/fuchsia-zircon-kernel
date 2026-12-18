@@ -21,6 +21,7 @@ mod slab_rs {
     use core::pin::Pin;
     use core::ptr::NonNull;
     use kalloc::Box;
+    use kalloc::prelude::*;
     use pin_init::{PinInit, pin_data, pin_init, stack_pin_init};
     use rand::RngExt as _;
     use rand::seq::SliceRandom;

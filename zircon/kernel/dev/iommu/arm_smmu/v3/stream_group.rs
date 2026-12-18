@@ -18,6 +18,7 @@ use core::ptr::NonNull;
 use core::sync::atomic::Ordering;
 
 use fbl::{Recyclable, UniquePtr};
+use kalloc::prelude::*;
 use kalloc::{AllocError, Box};
 use zx_status::Status;
 

@@ -24,6 +24,7 @@ use crate::kernel::types::{
 use core::ffi::{CStr, c_int};
 use debug::dprintf;
 use kalloc::Box;
+use kalloc::prelude::*;
 use kprint::kprintln;
 use zx_status::Status;
 use zx_types::{ZX_CPU_PERF_LIMIT_TYPE_RATE, zx_cpu_perf_limit_t};

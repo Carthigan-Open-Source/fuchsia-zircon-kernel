@@ -308,6 +308,7 @@ pub unsafe fn gicv2_hw_interface_register() {
 mod tests {
     use core::mem::size_of_val;
     use kalloc::Box;
+    use kalloc::prelude::*;
     use regio::{MmioPtr, RwSafe};
     use unittest::{expect_eq, unwrap_ok};
 

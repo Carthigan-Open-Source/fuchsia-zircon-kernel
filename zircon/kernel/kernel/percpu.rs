@@ -11,6 +11,7 @@ use core::pin::Pin;
 use core::sync::atomic::{AtomicPtr, AtomicU64, AtomicUsize, Ordering, compiler_fence};
 
 use debug::dprintf;
+use kalloc::prelude::*;
 use percpu_bindings as bindings;
 use pin_init::{PinInit, pin_data, pin_init};
 

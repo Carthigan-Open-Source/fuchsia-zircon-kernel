@@ -14,6 +14,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 use crate::ksync_kernel::IrqSavePolicy;
 use crate::vm::heap::HEAP_MAX_ALLOC_SIZE;
+use kalloc::prelude::*;
 #[cfg(console_enabled)]
 use kprint::kprint;
 use kprint::kprintln;

@@ -28,6 +28,8 @@ use core::ptr::NonNull;
 use core::sync::atomic::{AtomicBool, AtomicI64, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 use debug::kernel_oops;
 use fbl::{BoundedVec, DoublyLinkedListContainable, RefPtr};
+#[cfg(debug_assertions)]
+use kalloc::prelude::*;
 use kprint::{kformat, kprintln};
 use ksync::{KMutex, LockToken, guarded, kcell_init};
 use page_bindings::vm_page_state;

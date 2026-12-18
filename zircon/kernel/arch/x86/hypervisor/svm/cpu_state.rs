@@ -11,6 +11,7 @@ use core::pin::Pin;
 use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use debug::dprintf;
 use kalloc::Box;
+use kalloc::prelude::*;
 use ksync::{KCell, KMutex};
 use lazy_init::{LazyInit, NoCheck};
 use pin_init::pin_init;

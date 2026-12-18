@@ -13,6 +13,7 @@ use core::sync::atomic::{AtomicU8, AtomicUsize};
 
 use crate::kernel::deferred_deleter::{DeferredDeleteGuard, DeferredDeleteScope};
 use console_env::BOOT_TEST_SUCCESS_STRING;
+use kalloc::prelude::*;
 use kprint::{kprint, kprintln};
 use ksync::KMutex;
 use lazy_init::{LazyInit, NoCheck};

@@ -637,6 +637,7 @@ mod tests {
     use core::marker::PhantomData;
     use core::mem::DropGuard;
     use kalloc::Box;
+    use kalloc::prelude::*;
     use libc::stdio::StringFile;
     use pin_init::stack_pin_init;
     use unittest::{

@@ -67,6 +67,8 @@ const DISPATCHER_KIND_VARIANT_MEMORY_STALL_EVENT: u8 = 1;
 /// so [`Dispatcher`] downcasts and deferred deletion can recover full provenance from an offset-0
 /// `Dispatcher` pointer or reference.
 pub(super) fn allocate_exposed<T>() -> Result<NonNull<MaybeUninit<T>>, AllocError> {
+    use kalloc::prelude::*;
+
     let ptr = kalloc::Box::into_non_null(kalloc::Box::try_new_uninit()?);
     ptr.as_ptr().expose_provenance();
     Ok(ptr)
@@ -2453,6 +2455,7 @@ mod tests {
     use core::ffi::c_void;
     use core::ptr::{self, NonNull};
     use kalloc::Box;
+    use kalloc::prelude::*;
     use unittest::{
         expect_eq, expect_err, expect_false, expect_ok, expect_true, unwrap_ok, unwrap_some,
     };
