@@ -264,13 +264,18 @@ impl<
     }
     /// Return a cursor to the first item whose key is greater than or equal to `key`, or `end()`
     /// if no such item.
-    #[inline]
+    // Always inlined alongside `lower_bound_position` so LLVM does not push the out-of-line
+    // boundary onto this wrapper in debug builds.
+    #[inline(always)]
     pub fn lower_bound(&self, key: &K) -> Cursor<'_, K, V, O, A, N, C, PB, NB> {
         Cursor { pos: self.lower_bound_position(*key), _tree: PhantomData }
     }
     /// The position of the first item whose key is greater than or equal to `key`, or the end
     /// position.
-    #[inline]
+    /// Always inlined: a lower-bound search opens every range traversal, and with debug-build
+    /// precondition checks LLVM otherwise emits it out of line, costing each traversal a call even
+    /// on an empty tree.
+    #[inline(always)]
     fn lower_bound_position(&self, key: K) -> Location<K, V, O, N, C, PB, NB> {
         let Some(mut cur) = self.root else {
             return Position::default();
@@ -347,7 +352,7 @@ impl<
         CursorMut { tree: self, pos }
     }
     /// As [`lower_bound`](Self::lower_bound), with an exclusive cursor.
-    #[inline]
+    #[inline(always)]
     pub fn lower_bound_mut(&mut self, key: &K) -> CursorMut<'_, K, V, O, A, N, C, PB, NB> {
         let pos = self.lower_bound_position(*key);
         CursorMut { tree: self, pos }
@@ -855,7 +860,9 @@ impl<
     /// # Safety-usable invariant
     /// When `Some((node, index))` is returned, `node` is a live leaf of `self` and
     /// `index < node.count()`, so slot `index` holds an initialized value.
-    #[inline]
+    // Always inlined so debug-build precondition checks do not emit exact-key lookups out of line
+    // on hot paths (including `get`, `find`, and `contains_key`).
+    #[inline(always)]
     fn find_item(&self, key: K) -> Option<(TreeNode<K, V, O, N, C, PB, NB>, u32)> {
         let pos = self.upper_bound_slot_internal(key, None);
         match pos.node {
@@ -3009,7 +3016,7 @@ impl<
         self.is_valid()
     }
     /// Moves to the first item whose key is greater than or equal to `key`, or to `end()`.
-    #[inline]
+    #[inline(always)]
     pub fn seek_lower_bound(&mut self, key: &K) {
         self.pos = self.tree.lower_bound_position(*key);
     }
@@ -3684,7 +3691,9 @@ impl<'a, K: Key, V, A: Allocator, const N: usize, const C: bool, const PB: usize
     Iterator for IterMut<'a, K, V, A, N, C, PB, NB>
 {
     type Item = (K, &'a mut V);
-    #[inline]
+    // Always inlined so debug builds keep the iterator in registers instead of passing `&mut self`
+    // to an out-of-line `next` (which forces an unsafe-stack spill under SafeStack).
+    #[inline(always)]
     fn next(&mut self) -> Option<Self::Item> {
         if self.front == self.end {
             core::hint::cold_path();

@@ -2470,14 +2470,16 @@ impl VmCowPages {
             }
             debug_assert!(c.has_parent_locked(c_token));
 
-            // SAFETY: `c`'s lock is held (`cur`, or `token` for `self`). The cursor is either
-            // stored in `lookup` alongside `cur`, which keeps holding that lock, or is not used
-            // again once `cur` moves on to the parent. Nothing conflicts with it: this function
-            // only reads `c`'s page list, and only through the cursor, and once the cursor has been
-            // handed to the caller in `lookup`, per `# Safety` no node is inserted into or removed
-            // from that list, and no slot is written under a reference of the cursor, for as long
-            // as the cursor is used (see `page_list_locked_ptr_unchecked` and
-            // `VmPageListCursor::new`).
+            // SAFETY: `c`'s lock is held (`cur`, or `token` for `self`), so
+            // `page_list_locked_ptr_unchecked` returns a non-null, aligned pointer to `c`'s live,
+            // initialized `VmPageList`, and nothing writes it or holds a conflicting `&mut`
+            // reference during this call. The cursor is either stored in `lookup` alongside `cur`,
+            // which keeps holding that lock, or is not used again once `cur` moves on to the
+            // parent. Nothing conflicts with it: this function only reads `c`'s page list, and
+            // only through the cursor, and once the cursor has been handed to the caller in
+            // `lookup`, per `# Safety` no node is inserted into or removed from that list, and no
+            // slot is written under a reference of the cursor, for as long as the cursor is used
+            // (see `page_list_locked_ptr_unchecked` and `VmPageListCursor::new`).
             let mut cursor = unsafe {
                 VmPageList::lookup_nearest_mut_cursor_raw(
                     c.page_list_locked_ptr_unchecked(c_token),
@@ -2569,13 +2571,15 @@ impl VmCowPages {
             cur.as_mut().move_from(parent);
         }
         let (c, c_token) = cur.locked_or(self, token);
-        // SAFETY: `c`'s lock is held (`cur`, or `token` for `self`), and `PageLookup` keeps
-        // `cursor` alongside `cur` so that it is not used past the lock hold (see the invariant on
-        // `PageLookup`). Nothing conflicts with it: no other access to `c`'s page list is made
-        // here, and once the cursor has been handed to the caller in `lookup`, per `# Safety` no
-        // node is inserted into or removed from that list, and no slot is written under a reference
-        // of the cursor, for as long as the cursor is used (see `page_list_locked_ptr_unchecked`
-        // and `VmPageListCursor::new`).
+        // SAFETY: `c`'s lock is held (`cur`, or `token` for `self`), so
+        // `page_list_locked_ptr_unchecked` returns a non-null, aligned pointer to `c`'s live,
+        // initialized `VmPageList`, and nothing writes it or holds a conflicting `&mut` reference
+        // during this call. `PageLookup` keeps `cursor` alongside `cur` so that it is not used
+        // past the lock hold (see the invariant on `PageLookup`). Nothing conflicts with it: no
+        // other access to `c`'s page list is made here, and once the cursor has been handed to the
+        // caller in `lookup`, per `# Safety` no node is inserted into or removed from that list,
+        // and no slot is written under a reference of the cursor, for as long as the cursor is
+        // used (see `page_list_locked_ptr_unchecked` and `VmPageListCursor::new`).
         let cursor = unsafe {
             VmPageList::lookup_mut_cursor_raw(c.page_list_locked_ptr_unchecked(c_token), offset)
         };

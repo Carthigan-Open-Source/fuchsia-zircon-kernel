@@ -486,7 +486,7 @@ pub struct PmmNode {
 }
 
 zr::static_assert!(PmmNode::ARENA_COUNT == (1 << PmmNode::ARENA_BITS));
-// C++ code that packs page indices (see <vm/vm_page_list.h>) relies on this value.
+// Keep in sync with C++ `PmmNode::kIndexZeroBits`.
 zr::static_assert!(PmmNode::INDEX_ZERO_BITS == bindings::PmmNode_kIndexZeroBits);
 // `page_to_index` packs a 1-based page index (`get_index(page) + 1`), so `MAX_PAGES_PER_ARENA`
 // must fit without overflowing the `u32` representation when shifted into place.

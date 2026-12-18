@@ -47,11 +47,27 @@ impl<T: Recyclable> UniquePtr<T> {
     }
 
     /// Returns the raw pointer to the object.
+    ///
+    /// # Safety-usable invariant
+    ///
+    /// Returns the stored non-null pointer directly without creating a shared reference to the
+    /// pointee, so the returned pointer preserves the allocation's original provenance (including
+    /// write provenance when allocated or constructed via [`Self::try_new`] or [`Self::from_raw`])
+    /// and does not invalidate other raw pointers into the pointee. Callers that cast the returned
+    /// pointer to `*mut T` remain responsible for upholding aliasing and synchronization rules.
     pub fn as_ptr(this: &Self) -> *const T {
         this.ptr.as_ptr()
     }
 
     /// Returns a mutable raw pointer to the object.
+    ///
+    /// # Safety-usable invariant
+    ///
+    /// Returns the stored non-null pointer directly without creating a mutable reference to the
+    /// pointee, so the returned pointer preserves the allocation's original provenance (including
+    /// write provenance when allocated or constructed via [`Self::try_new`] or [`Self::from_raw`])
+    /// and does not invalidate other raw pointers into the pointee. Callers remain responsible for
+    /// upholding aliasing and synchronization rules when accessing through the returned pointer.
     pub fn as_mut_ptr(this: &mut Self) -> *mut T {
         this.ptr.as_ptr()
     }

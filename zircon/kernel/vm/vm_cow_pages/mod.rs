@@ -1342,7 +1342,8 @@ impl<'a> AddPageTransaction<'a> {
     ///   has been called on it, so `slot` is `Some`).
     /// * The `VmCowPages` lock that was held when it was begun must still be held, and no mutating
     ///   page-list operation other than through this transaction may have been performed since.
-    /// * `pl` must be a valid pointer to the `VmPageList` the slot was looked up in.
+    /// * `pl` must be non-null, properly aligned, and point to the live, initialized `VmPageList`
+    ///   the slot was looked up in.
     /// * No `&mut` reference to the slot, or to the node or list it is in, may be live across the
     ///   call: the slot is read through a shared reference. If the slot is empty (so
     ///   `return_empty_slot` runs), no outer raw traversal of `*pl` may be active and no reference
@@ -1358,12 +1359,12 @@ impl<'a> AddPageTransaction<'a> {
             slot_ptr.as_ref().is_empty()
         };
         if is_empty {
-            // SAFETY: `is_empty` implies this slot was empty/newly allocated (not an existing
-            // populated slot visited during a raw traversal); caller guarantees exclusive access
-            // to `*pl` when returning an empty slot, and per `# Safety` `self.slot` came from
-            // `*pl` with no mutating page-list operation since, so the node holding `self.offset`
-            // is still in `*pl`.
-            unsafe { pl.as_mut_unchecked().return_empty_slot(self.offset) };
+            // SAFETY: Per `# Safety`, `pl` is non-null, properly aligned, and points to the live,
+            // initialized `VmPageList`; `is_empty` implies this slot was empty/newly allocated
+            // (not an existing populated slot visited during a raw traversal), so per `# Safety`
+            // no outer raw traversal, concurrent access, or other reference to `*pl` is live and
+            // `*pl` may be borrowed exclusively.
+            unsafe { pl.as_mut_unchecked() }.return_empty_slot(self.offset);
         }
     }
 
@@ -4197,9 +4198,7 @@ impl VmCowPages {
         {
             core::hint::cold_path();
             if is_empty {
-                // SAFETY: `lookup_or_allocate_ptr_raw` returned a live slot at `offset` above and
-                // no node has been erased since, so its node is present in `self.page_list`.
-                unsafe { self.page_list_locked_mut(token).return_empty_slot(offset) };
+                self.page_list_locked_mut(token).return_empty_slot(offset);
             }
             return Err(status);
         }
