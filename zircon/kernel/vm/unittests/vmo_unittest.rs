@@ -69,7 +69,7 @@ mod vmo_rs {
     use unittest::{
         assert_eq, assert_err, assert_false, assert_ge, assert_le, assert_lt, assert_ok,
         assert_true, expect_eq, expect_err, expect_false, expect_gt, expect_le, expect_ne,
-        expect_ok, expect_true, subtest, unwrap_ok, unwrap_some,
+        expect_ok, expect_true, subtest, test_helper, unwrap_ok, unwrap_some,
     };
     use zx_status::Status;
     use zx_types::ZX_KOID_KERNEL;
@@ -4270,7 +4270,8 @@ mod vmo_rs {
         // this would prevent the unmap round-up optimization from being triggered.
         let _scanner_disable = AutoVmScannerDisable::new();
 
-        let test_vmo = subtest!(|vmo: RefPtr<VmObject>| {
+        #[test_helper]
+        fn test_vmo(vmo: RefPtr<VmObject>) -> bool {
             // Commit a page to force an unmap when the range is zeroed.
             assert_ok!(vmo.commit_range(0, PAGE_SIZE));
 
@@ -4295,7 +4296,7 @@ mod vmo_rs {
             });
 
             expect_ok!(vmo.zero_range(0, 2 * PAGE_SIZE));
-        });
+        }
 
         {
             let vmo = unwrap_ok!(VmObjectPaged::create(pmm::ALLOC_FLAG_ANY, 0, 2 * PAGE_SIZE));
@@ -7042,7 +7043,8 @@ mod vmo_rs {
 
         // When `nested` is true the remaining child of the hidden parent is itself another hidden
         // node, with the mapped VMO as one of its children.
-        let test_with_nesting = subtest!(|nested: bool| {
+        #[test_helper]
+        fn test_with_nesting(nested: bool) -> bool {
             let vmo = unwrap_ok!(VmObjectPaged::create(ALLOC_FLAG_ANY, 0, VMO_SIZE));
             expect_ok!(vmo.write(0, &DATA.to_ne_bytes()));
 
@@ -7133,7 +7135,7 @@ mod vmo_rs {
             let mut buf = [MaybeUninit::<u8>::uninit(); 8];
             let read_bytes = unwrap_ok!(vmo.read(0, &mut buf));
             expect_eq!(DATA, u64::from_ne_bytes(unwrap_some!(read_bytes.try_into().ok())));
-        });
+        }
 
         expect_true!(test_with_nesting(false));
         expect_true!(test_with_nesting(true));
@@ -7281,7 +7283,8 @@ mod vmo_rs {
         // Part 2: Forking or committing a zero marker from a hidden parent with a pending child
         // range update (e.g., during a concurrent `DedupZeroPage`) must perform a full unmap
         // instead of `UnmapZeroPage`.
-        let test_zero_marker = subtest!(|write_fault: bool| {
+        #[test_helper]
+        fn test_zero_marker(write_fault: bool) -> bool {
             let vmo = unwrap_ok!(VmObjectPaged::create(ALLOC_FLAG_ANY, 0, PAGE_SIZE));
             let zero: u64 = 0;
             expect_ok!(vmo.write(0, &zero.to_ne_bytes()));
@@ -7336,7 +7339,7 @@ mod vmo_rs {
                     );
                 }
             }
-        });
+        }
 
         expect_true!(test_zero_marker(true));
         expect_true!(test_zero_marker(false));

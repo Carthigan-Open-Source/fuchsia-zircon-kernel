@@ -4693,7 +4693,7 @@ mod tests {
     use regio::arm64::{SysReg, spec};
     use unittest::{
         assert_false, assert_ne, assert_ok, assert_true, expect_eq, expect_ne, expect_ok,
-        expect_true, subtest,
+        expect_true, subtest, test_helper,
     };
 
     const TEST_VIRTUAL_ADDRESS: usize = 1usize << 30; // arbitrary address
@@ -5276,23 +5276,23 @@ mod tests {
             unsafe { arm_wsr64!("ttbr0_el1", 0u64) };
             isb();
 
-            let switch =
-                subtest!(|from: Option<&ArmArchVmAspace>, to: Option<&ArmArchVmAspace>| {
-                    // SAFETY: Interrupts are disabled, `from` is what the previous switch left
-                    // active on this CPU (kernel-only at first), and nothing accesses user memory
-                    // while one of the test aspaces is active.
-                    unsafe { ArmArchVmAspace::context_switch(from, to) };
+            #[test_helper]
+            fn switch(from: Option<&ArmArchVmAspace>, to: Option<&ArmArchVmAspace>) -> bool {
+                // SAFETY: Interrupts are disabled, `from` is what the previous switch left
+                // active on this CPU (kernel-only at first), and nothing accesses user memory
+                // while one of the test aspaces is active.
+                unsafe { ArmArchVmAspace::context_switch(from, to) };
 
-                    let (expected_ttbr, expected_tcr) = match to {
-                        Some(aspace) => (
-                            (u64::from(aspace.arch_asid()) << 48) | aspace.arch_table_phys(),
-                            MMU_TCR_FLAGS_USER,
-                        ),
-                        None => (0, MMU_TCR_FLAGS_KERNEL),
-                    };
-                    expect_eq!(expected_ttbr, SysReg::<spec::TTBR0_EL1, u64>::new().read());
-                    expect_eq!(expected_tcr, SysReg::<spec::TCR_EL1, u64>::new().read());
-                });
+                let (expected_ttbr, expected_tcr) = match to {
+                    Some(aspace) => (
+                        (u64::from(aspace.arch_asid()) << 48) | aspace.arch_table_phys(),
+                        MMU_TCR_FLAGS_USER,
+                    ),
+                    None => (0, MMU_TCR_FLAGS_KERNEL),
+                };
+                expect_eq!(expected_ttbr, SysReg::<spec::TTBR0_EL1, u64>::new().read());
+                expect_eq!(expected_tcr, SysReg::<spec::TCR_EL1, u64>::new().read());
+            }
 
             // Every kind of switch into and out of a restricted aspace: from and to kernel-only,
             // its unified aspace, and an unrelated user aspace.

@@ -240,61 +240,54 @@ pub fn supply_pager_vmo_pages<const N: usize>(
 ///
 /// The caller must ensure that the calling CPU has a valid, initialized current `Thread` whose
 /// active `VmAspace` remains valid for the duration of this call.
+#[unittest::test_helper]
 pub unsafe fn verify_mapped_page_range(
     base: usize,
     mapping_size: usize,
     expected_mapped_page_count: usize,
 ) -> bool {
-    let run = unittest::subtest!(|| {
-        // SAFETY: By this function's `# Safety` contract, the calling CPU has a valid current
-        // `Thread` whose active `VmAspace` remains valid across the queries in this call.
-        let active_aspace =
-            unittest::unwrap_some!(unsafe { crate::kernel::thread::current_active_aspace() });
+    // SAFETY: By this function's `# Safety` contract, the calling CPU has a valid current
+    // `Thread` whose active `VmAspace` remains valid across the queries in this call.
+    let active_aspace =
+        unittest::unwrap_some!(unsafe { crate::kernel::thread::current_active_aspace() });
 
-        // All pages up to expected_mapped_page_count should have been faulted.
-        let mut offset = 0usize;
-        while offset < expected_mapped_page_count * page::SIZE {
-            let (_paddr_writable, mmu_flags) =
-                unittest::unwrap_ok!(active_aspace.arch_aspace().query(base + offset));
-            unittest::expect_true!((mmu_flags & ARCH_MMU_FLAG_PERM_READ) != 0);
-            offset += page::SIZE;
-        }
+    // All pages up to expected_mapped_page_count should have been faulted.
+    let mut offset = 0usize;
+    while offset < expected_mapped_page_count * page::SIZE {
+        let (_paddr_writable, mmu_flags) =
+            unittest::unwrap_ok!(active_aspace.arch_aspace().query(base + offset));
+        unittest::expect_true!((mmu_flags & ARCH_MMU_FLAG_PERM_READ) != 0);
+        offset += page::SIZE;
+    }
 
-        // Remaining pages should not have been faulted in.
-        while offset < mapping_size {
-            unittest::assert_err!(
-                active_aspace.arch_aspace().query(base + offset),
-                Status::NOT_FOUND
-            );
-            offset += page::SIZE;
-        }
-    });
-    run()
+    // Remaining pages should not have been faulted in.
+    while offset < mapping_size {
+        unittest::assert_err!(active_aspace.arch_aspace().query(base + offset), Status::NOT_FOUND);
+        offset += page::SIZE;
+    }
 }
 
 /// Verifies that `vmo` has `expected_bytes` tracked by the continuous attribution system.
 ///
 /// This test helper must only be called on paged, non-slice VMOs.
+#[unittest::test_helper]
 pub fn verify_continuous_attribution_bytes(vmo: &VmObject, expected_bytes: u64) -> bool {
-    let run = unittest::subtest!(|| {
-        let paged = unittest::unwrap_some!(
-            vmo.as_paged(),
-            "only paged VMOs have a continuously tracked populated bytes count"
-        );
-        unittest::expect_ne!(
-            ChildType::kSlice,
-            paged.child_type(),
-            "slice VMOs do not have a continuously tracked populated bytes count"
-        );
+    let paged = unittest::unwrap_some!(
+        vmo.as_paged(),
+        "only paged VMOs have a continuously tracked populated bytes count"
+    );
+    unittest::expect_ne!(
+        ChildType::kSlice,
+        paged.child_type(),
+        "slice VMOs do not have a continuously tracked populated bytes count"
+    );
 
-        if cfg!(feature = "experimental_continuous_per_vmo_attribution_enabled") {
-            let cow_pages = unittest::unwrap_some!(paged.debug_get_cow_pages());
-            let tracked_slots = cow_pages.debug_get_populated_slots_count() as u64;
-            let tracked_bytes = (page::SIZE as u64) * tracked_slots;
-            unittest::expect_eq!(expected_bytes, tracked_bytes);
-        }
-    });
-    run()
+    if cfg!(feature = "experimental_continuous_per_vmo_attribution_enabled") {
+        let cow_pages = unittest::unwrap_some!(paged.debug_get_cow_pages());
+        let tracked_slots = cow_pages.debug_get_populated_slots_count() as u64;
+        let tracked_bytes = (page::SIZE as u64) * tracked_slots;
+        unittest::expect_eq!(expected_bytes, tracked_bytes);
+    }
 }
 
 /// Helper function that produces a filled out [`AttributionCounts`] for testing simple VMOs that

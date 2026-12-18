@@ -1627,7 +1627,7 @@ mod tests {
     use pin_init::stack_pin_init;
     use unittest::{
         assert_eq, assert_true, expect_eq, expect_err, expect_gt, expect_ok, expect_true,
-        unwrap_ok, unwrap_some,
+        test_helper, unwrap_ok, unwrap_some,
     };
 
     static TEST_SLAB_COUNTERS: SlabCounters = SlabCounters::new();
@@ -1789,77 +1789,78 @@ mod tests {
         }
     }
 
+    #[test_helper]
     fn object_cache_tests<const RETAIN_SLABS: usize, const SLAB_COUNT: usize, M: TestCacheMode>()
     -> bool {
-        (unittest::subtest!(|retain_slabs: usize, slab_count: usize| {
-            TestObject::reset_counts();
-            assert_eq!(0, TestObject::constructor_count());
-            assert_eq!(0, TestObject::destructor_count());
+        let retain_slabs: usize = RETAIN_SLABS;
+        let slab_count: usize = SLAB_COUNT;
+        TestObject::reset_counts();
+        assert_eq!(0, TestObject::constructor_count());
+        assert_eq!(0, TestObject::destructor_count());
 
-            TEST_SLAB_COUNTERS.reset();
-            assert_eq!(0, TEST_SLAB_COUNTERS.allocated());
-            assert_eq!(0, TEST_SLAB_COUNTERS.freed());
+        TEST_SLAB_COUNTERS.reset();
+        assert_eq!(0, TEST_SLAB_COUNTERS.allocated());
+        assert_eq!(0, TEST_SLAB_COUNTERS.freed());
 
-            let objects_per_slab = ObjectCache::<TestObject>::OBJECTS_PER_SLAB;
-            let object_count = objects_per_slab * slab_count;
+        let objects_per_slab = ObjectCache::<TestObject>::OBJECTS_PER_SLAB;
+        let object_count = objects_per_slab * slab_count;
 
-            {
-                // SAFETY: Single-threaded test. `objects` is declared immediately after
-                // `object_cache`, so reverse drop order drops every allocated `UniquePtr` before
-                // `object_cache` on both normal and early-return exits (if `objects.reserve`
-                // fails, nothing has been allocated yet), and no `&mut` or `Pin<&mut>` borrow of
-                // `object_cache` is ever taken after creation.
-                let object_cache = unsafe { M::create_cache(retain_slabs) };
-                assert_true!(object_cache.is_some());
-                let object_cache = object_cache.unwrap();
-                let mut objects = Vector::<Option<UniquePtr<TestObject>>>::new();
-                assert_true!(objects.reserve(object_count).is_ok());
+        {
+            // SAFETY: Single-threaded test. `objects` is declared immediately after
+            // `object_cache`, so reverse drop order drops every allocated `UniquePtr` before
+            // `object_cache` on both normal and early-return exits (if `objects.reserve`
+            // fails, nothing has been allocated yet), and no `&mut` or `Pin<&mut>` borrow of
+            // `object_cache` is ever taken after creation.
+            let object_cache = unsafe { M::create_cache(retain_slabs) };
+            assert_true!(object_cache.is_some());
+            let object_cache = object_cache.unwrap();
+            let mut objects = Vector::<Option<UniquePtr<TestObject>>>::new();
+            assert_true!(objects.reserve(object_count).is_ok());
 
-                // Stay on one CPU during the following tests to verify numeric properties of a
-                // single per-CPU cache. Accounting for CPU migration during the tests would make
-                // them overly complicated for little value.
-                let _affinity = AffinityGuard::pin_to_current_cpu();
+            // Stay on one CPU during the following tests to verify numeric properties of a
+            // single per-CPU cache. Accounting for CPU migration during the tests would make
+            // them overly complicated for little value.
+            let _affinity = AffinityGuard::pin_to_current_cpu();
 
-                expect_eq!(0usize, object_cache.slab_count());
-                expect_eq!(0, TestObject::constructor_count());
+            expect_eq!(0usize, object_cache.slab_count());
+            expect_eq!(0, TestObject::constructor_count());
+            expect_eq!(0, TestObject::destructor_count());
+
+            for i in 0..object_count {
+                let result = object_cache.allocate(TestObject::new(i as i32));
+                assert_true!(result.is_ok());
+                let ptr = result.unwrap();
+                expect_eq!((i + 1) as i32, TestObject::constructor_count());
                 expect_eq!(0, TestObject::destructor_count());
+                expect_eq!(i as i32, ptr.data);
 
-                for i in 0..object_count {
-                    let result = object_cache.allocate(TestObject::new(i as i32));
-                    assert_true!(result.is_ok());
-                    let ptr = result.unwrap();
-                    expect_eq!((i + 1) as i32, TestObject::constructor_count());
-                    expect_eq!(0, TestObject::destructor_count());
-                    expect_eq!(i as i32, ptr.data);
-
-                    assert_true!(objects.push_back(Some(ptr)).is_ok());
-                }
-                expect_eq!(slab_count, object_cache.slab_count());
-                expect_eq!(slab_count as i32, TEST_SLAB_COUNTERS.allocated());
-                expect_eq!(0, TEST_SLAB_COUNTERS.freed());
-
-                // Release the first slab worth of objects.
-                for i in 0..objects_per_slab {
-                    objects[i] = None;
-                    expect_eq!(object_count as i32, TestObject::constructor_count());
-                    expect_eq!((i + 1) as i32, TestObject::destructor_count());
-                }
-                let expected_freed = if slab_count <= retain_slabs { 0 } else { 1 };
-                expect_eq!(slab_count as i32, TEST_SLAB_COUNTERS.allocated());
-                expect_eq!(expected_freed, TEST_SLAB_COUNTERS.freed());
-                expect_eq!(
-                    TEST_SLAB_COUNTERS.allocated() - TEST_SLAB_COUNTERS.freed(),
-                    object_cache.slab_count() as i32
-                );
-
-                objects.clear();
-
-                expect_eq!(TestObject::constructor_count(), TestObject::destructor_count());
-                expect_eq!(object_count as i32, TestObject::destructor_count());
+                assert_true!(objects.push_back(Some(ptr)).is_ok());
             }
+            expect_eq!(slab_count, object_cache.slab_count());
+            expect_eq!(slab_count as i32, TEST_SLAB_COUNTERS.allocated());
+            expect_eq!(0, TEST_SLAB_COUNTERS.freed());
+
+            // Release the first slab worth of objects.
+            for i in 0..objects_per_slab {
+                objects[i] = None;
+                expect_eq!(object_count as i32, TestObject::constructor_count());
+                expect_eq!((i + 1) as i32, TestObject::destructor_count());
+            }
+            let expected_freed = if slab_count <= retain_slabs { 0 } else { 1 };
+            expect_eq!(slab_count as i32, TEST_SLAB_COUNTERS.allocated());
+            expect_eq!(expected_freed, TEST_SLAB_COUNTERS.freed());
+            expect_eq!(
+                TEST_SLAB_COUNTERS.allocated() - TEST_SLAB_COUNTERS.freed(),
+                object_cache.slab_count() as i32
+            );
+
+            objects.clear();
+
             expect_eq!(TestObject::constructor_count(), TestObject::destructor_count());
-            expect_eq!(TEST_SLAB_COUNTERS.allocated(), TEST_SLAB_COUNTERS.freed());
-        }))(RETAIN_SLABS, SLAB_COUNT)
+            expect_eq!(object_count as i32, TestObject::destructor_count());
+        }
+        expect_eq!(TestObject::constructor_count(), TestObject::destructor_count());
+        expect_eq!(TEST_SLAB_COUNTERS.allocated(), TEST_SLAB_COUNTERS.freed());
     }
 
     /// object_cache_tests<0, 2, Single>
@@ -1978,55 +1979,50 @@ mod tests {
         expect_eq!(TEST_SLAB_COUNTERS.allocated(), TEST_SLAB_COUNTERS.freed());
     }
 
+    #[test_helper]
     fn failing_init_test<M: TestCacheMode>() -> bool {
-        (unittest::subtest!(|| {
-            TestObject::reset_counts();
-            TEST_SLAB_COUNTERS.reset();
+        TestObject::reset_counts();
+        TEST_SLAB_COUNTERS.reset();
 
-            // SAFETY: Single-threaded test. Passing `Err(Status::BAD_STATE)` causes `allocate_init`
-            // to reclaim the slot synchronously via `delete_raw` before returning `Err`,
-            // `.map(|_| ())` drops any unexpected `UniquePtr` on the spot, and `live` is declared
-            // after `object_cache` and dropped via explicit `drop(live)` (or reverse declaration
-            // order on early return). Every deallocation completes before `object_cache` drops at
-            // scope exit, and no `&mut` or `Pin<&mut>` borrow of `object_cache` is ever taken
-            // after creation.
-            let object_cache = unsafe { M::create_cache(0) };
-            let object_cache = unwrap_some!(object_cache);
-            let _affinity = AffinityGuard::pin_to_current_cpu();
+        // SAFETY: Single-threaded test. Passing `Err(Status::BAD_STATE)` causes `allocate_init`
+        // to reclaim the slot synchronously via `delete_raw` before returning `Err`,
+        // `.map(|_| ())` drops any unexpected `UniquePtr` on the spot, and `live` is declared
+        // after `object_cache` and dropped via explicit `drop(live)` (or reverse declaration
+        // order on early return). Every deallocation completes before `object_cache` drops at
+        // scope exit, and no `&mut` or `Pin<&mut>` borrow of `object_cache` is ever taken
+        // after creation.
+        let object_cache = unsafe { M::create_cache(0) };
+        let object_cache = unwrap_some!(object_cache);
+        let _affinity = AffinityGuard::pin_to_current_cpu();
 
-            expect_err!(
-                object_cache
-                    .allocate_init(Err::<TestObject, Status>(Status::BAD_STATE))
-                    .map(|_| ()),
-                Status::BAD_STATE
-            );
-            expect_eq!(0usize, object_cache.slab_count());
-            expect_eq!(1, TEST_SLAB_COUNTERS.allocated());
-            expect_eq!(1, TEST_SLAB_COUNTERS.freed());
-            expect_eq!(0, TestObject::constructor_count());
-            expect_eq!(0, TestObject::destructor_count());
+        expect_err!(
+            object_cache.allocate_init(Err::<TestObject, Status>(Status::BAD_STATE)).map(|_| ()),
+            Status::BAD_STATE
+        );
+        expect_eq!(0usize, object_cache.slab_count());
+        expect_eq!(1, TEST_SLAB_COUNTERS.allocated());
+        expect_eq!(1, TEST_SLAB_COUNTERS.freed());
+        expect_eq!(0, TestObject::constructor_count());
+        expect_eq!(0, TestObject::destructor_count());
 
-            // Also cover failing `Init` on the lock-skipping fast path
-            // (`1 < avail < ENTRIES_PER_SLAB`).
-            zr::static_assert!(ObjectCache::<TestObject>::OBJECTS_PER_SLAB >= 4);
-            let live = unwrap_ok!(object_cache.allocate(TestObject::new(7)));
-            expect_eq!(1usize, object_cache.slab_count());
-            expect_err!(
-                object_cache
-                    .allocate_init(Err::<TestObject, Status>(Status::BAD_STATE))
-                    .map(|_| ()),
-                Status::BAD_STATE
-            );
-            expect_eq!(1usize, object_cache.slab_count());
-            expect_eq!(2, TEST_SLAB_COUNTERS.allocated());
-            expect_eq!(1, TEST_SLAB_COUNTERS.freed());
-            expect_eq!(1, TestObject::constructor_count());
-            expect_eq!(0, TestObject::destructor_count());
-            drop(live);
-            expect_eq!(0usize, object_cache.slab_count());
-            expect_eq!(2, TEST_SLAB_COUNTERS.freed());
-            expect_eq!(1, TestObject::destructor_count());
-        }))()
+        // Also cover failing `Init` on the lock-skipping fast path
+        // (`1 < avail < ENTRIES_PER_SLAB`).
+        zr::static_assert!(ObjectCache::<TestObject>::OBJECTS_PER_SLAB >= 4);
+        let live = unwrap_ok!(object_cache.allocate(TestObject::new(7)));
+        expect_eq!(1usize, object_cache.slab_count());
+        expect_err!(
+            object_cache.allocate_init(Err::<TestObject, Status>(Status::BAD_STATE)).map(|_| ()),
+            Status::BAD_STATE
+        );
+        expect_eq!(1usize, object_cache.slab_count());
+        expect_eq!(2, TEST_SLAB_COUNTERS.allocated());
+        expect_eq!(1, TEST_SLAB_COUNTERS.freed());
+        expect_eq!(1, TestObject::constructor_count());
+        expect_eq!(0, TestObject::destructor_count());
+        drop(live);
+        expect_eq!(0usize, object_cache.slab_count());
+        expect_eq!(2, TEST_SLAB_COUNTERS.freed());
+        expect_eq!(1, TestObject::destructor_count());
     }
 
     /// Verifies failing `Init` reclaims a new slab when `reserve_slabs == 0` (`Single`).
@@ -2545,6 +2541,7 @@ mod tests {
         }
     }
 
+    #[test_helper]
     fn run_alloc_free_race<T: RaceTestObject>(reserve_slabs: usize, iterations: usize) -> bool {
         // Releases `THREAD_COUNT` workers together behind `start` so their alloc/free/trim loops
         // overlap. Note: the final slab-count and tag invariants are deterministic; hitting any
@@ -2633,95 +2630,93 @@ mod tests {
             i32::from(!ok)
         }
 
-        (unittest::subtest!(|| {
-            assert_true!(reserve_slabs <= 1 && iterations > 0);
-            TEST_SLAB_COUNTERS.reset();
+        assert_true!(reserve_slabs <= 1 && iterations > 0);
+        TEST_SLAB_COUNTERS.reset();
 
-            stack_pin_init!(let control = pin_init!(AllocFreeRaceControl::<T> {
-                // SAFETY: Every resumed worker frees its local `held` objects before exiting and is
-                // joined below (or by `workers`' `DropGuard`, declared after `control`, panicking
-                // on join error) before `control` begins dropping, establishing happens-before
-                // with all worker deallocations. `control` is accessed only via shared references
-                // (no `&mut` or `Pin<&mut>` reborrow) after `stack_pin_init!`, and its remaining
-                // fields do not access `cache` during drop.
-                cache <- unsafe {
-                    ObjectCache::<T>::new_with_counters(reserve_slabs, &TEST_SLAB_COUNTERS)
-                },
-                iterations,
-                next_worker_id: AtomicUsize::new(0),
-                ready: AtomicUsize::new(0),
-                all_ready <- Event::init_unsignaled(),
-                start <- Event::init_unsignaled(),
-            }));
+        stack_pin_init!(let control = pin_init!(AllocFreeRaceControl::<T> {
+            // SAFETY: Every resumed worker frees its local `held` objects before exiting and is
+            // joined below (or by `workers`' `DropGuard`, declared after `control`, panicking
+            // on join error) before `control` begins dropping, establishing happens-before
+            // with all worker deallocations. `control` is accessed only via shared references
+            // (no `&mut` or `Pin<&mut>` reborrow) after `stack_pin_init!`, and its remaining
+            // fields do not access `cache` during drop.
+            cache <- unsafe {
+                ObjectCache::<T>::new_with_counters(reserve_slabs, &TEST_SLAB_COUNTERS)
+            },
+            iterations,
+            next_worker_id: AtomicUsize::new(0),
+            ready: AtomicUsize::new(0),
+            all_ready <- Event::init_unsignaled(),
+            start <- Event::init_unsignaled(),
+        }));
 
-            // Register cleanup before spawning so any early return unblocks and joins every resumed
-            // worker before stack-local `control` drops.
-            let mut workers = DropGuard::new([None::<ThreadPtr>; THREAD_COUNT], |workers| {
-                control.start.signal();
-                for thread in workers.into_iter().flatten() {
-                    // SAFETY: Every thread stored in `workers` was resumed immediately before
-                    // insertion, never detached or forgotten, and is taken once here in normal
-                    // blockable test-thread context with no locks or `ChainLockTransaction` held.
-                    let _ = unsafe { join_worker(thread) };
-                }
-            });
-
-            let control_ptr =
-                core::ptr::from_ref(control.as_ref().get_ref()).cast_mut().cast::<c_void>();
-            let mut spawned = 0;
-            for idx in 0..THREAD_COUNT {
-                // SAFETY: `c"ObjectCacheAllocFree"` is NUL-terminated, `alloc_free_race_worker`
-                // borrows `control_ptr` as `&AllocFreeRaceControl<T>` (`Sync`) which outlives every
-                // resumed worker joined below (or by `workers`' `DropGuard`), and the test runs in
-                // normal blockable thread context with no active `ChainLockTransaction`.
-                let thread = match unsafe {
-                    create_thread(
-                        c"ObjectCacheAllocFree".as_ptr(),
-                        alloc_free_race_worker::<T>,
-                        control_ptr,
-                    )
-                } {
-                    Ok(t) => t,
-                    Err(err) => {
-                        expect_ok!(err);
-                        break;
-                    }
-                };
-                // SAFETY: `thread` is a non-idle thread created above, has not been resumed,
-                // joined, destroyed, or forgotten, is not detached, and the test runs with no
-                // spinlocks or `ChainLockTransaction` held.
-                unsafe { thread.resume() };
-                workers[idx] = Some(thread);
-                spawned += 1;
-            }
-
-            if spawned == THREAD_COUNT {
-                expect_ok!(control.all_ready.wait(&worker_wait_deadline()));
-            }
+        // Register cleanup before spawning so any early return unblocks and joins every resumed
+        // worker before stack-local `control` drops.
+        let mut workers = DropGuard::new([None::<ThreadPtr>; THREAD_COUNT], |workers| {
             control.start.signal();
+            for thread in workers.into_iter().flatten() {
+                // SAFETY: Every thread stored in `workers` was resumed immediately before
+                // insertion, never detached or forgotten, and is taken once here in normal
+                // blockable test-thread context with no locks or `ChainLockTransaction` held.
+                let _ = unsafe { join_worker(thread) };
+            }
+        });
 
-            let mut all_ok = spawned == THREAD_COUNT;
-            for slot in workers.iter_mut() {
-                if let Some(thread) = slot.take() {
-                    // SAFETY: `thread` is exclusively owned, not the calling thread, resumed
-                    // immediately before insertion into `workers`, never detached or forgotten,
-                    // taken once here with no live `&Thread` reference across `join`, and joined
-                    // in normal blockable thread context with neither its thread lock,
-                    // `Thread::get_list_lock()`, nor any `ChainLockTransaction` held.
-                    let code = unsafe { join_worker(thread) };
-                    expect_eq!(0, code);
-                    all_ok &= code == 0;
+        let control_ptr =
+            core::ptr::from_ref(control.as_ref().get_ref()).cast_mut().cast::<c_void>();
+        let mut spawned = 0;
+        for idx in 0..THREAD_COUNT {
+            // SAFETY: `c"ObjectCacheAllocFree"` is NUL-terminated, `alloc_free_race_worker`
+            // borrows `control_ptr` as `&AllocFreeRaceControl<T>` (`Sync`) which outlives every
+            // resumed worker joined below (or by `workers`' `DropGuard`), and the test runs in
+            // normal blockable thread context with no active `ChainLockTransaction`.
+            let thread = match unsafe {
+                create_thread(
+                    c"ObjectCacheAllocFree".as_ptr(),
+                    alloc_free_race_worker::<T>,
+                    control_ptr,
+                )
+            } {
+                Ok(t) => t,
+                Err(err) => {
+                    expect_ok!(err);
+                    break;
                 }
-            }
-            let _ = DropGuard::dismiss(workers);
+            };
+            // SAFETY: `thread` is a non-idle thread created above, has not been resumed,
+            // joined, destroyed, or forgotten, is not detached, and the test runs with no
+            // spinlocks or `ChainLockTransaction` held.
+            unsafe { thread.resume() };
+            workers[idx] = Some(thread);
+            spawned += 1;
+        }
 
-            if all_ok {
-                let allocated = TEST_SLAB_COUNTERS.allocated();
-                expect_eq!(reserve_slabs, control.cache.slab_count());
-                expect_gt!(allocated, 0);
-                expect_eq!(allocated - reserve_slabs as i32, TEST_SLAB_COUNTERS.freed());
+        if spawned == THREAD_COUNT {
+            expect_ok!(control.all_ready.wait(&worker_wait_deadline()));
+        }
+        control.start.signal();
+
+        let mut all_ok = spawned == THREAD_COUNT;
+        for slot in workers.iter_mut() {
+            if let Some(thread) = slot.take() {
+                // SAFETY: `thread` is exclusively owned, not the calling thread, resumed
+                // immediately before insertion into `workers`, never detached or forgotten,
+                // taken once here with no live `&Thread` reference across `join`, and joined
+                // in normal blockable thread context with neither its thread lock,
+                // `Thread::get_list_lock()`, nor any `ChainLockTransaction` held.
+                let code = unsafe { join_worker(thread) };
+                expect_eq!(0, code);
+                all_ok &= code == 0;
             }
-        }))()
+        }
+        let _ = DropGuard::dismiss(workers);
+
+        if all_ok {
+            let allocated = TEST_SLAB_COUNTERS.allocated();
+            expect_eq!(reserve_slabs, control.cache.slab_count());
+            expect_gt!(allocated, 0);
+            expect_eq!(allocated - reserve_slabs as i32, TEST_SLAB_COUNTERS.freed());
+        }
     }
 
     /// Concurrent allocate/free/trim/retention races across `TestObject` and `OneEntryObject`.

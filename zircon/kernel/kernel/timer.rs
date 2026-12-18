@@ -2125,7 +2125,7 @@ mod tests {
     use pin_init::stack_pin_init;
     use unittest::{
         assert_eq, assert_false, assert_ge, assert_le, assert_lt, assert_true, expect_eq,
-        expect_false, expect_gt, expect_lt, expect_true, subtest, unwrap_some,
+        expect_false, expect_gt, expect_lt, expect_true, test_helper, unwrap_some,
     };
     use zx_types::{ZX_TIME_INFINITE, ZX_TIME_INFINITE_PAST};
 
@@ -2584,6 +2584,7 @@ mod tests {
     /// The caller must ensure this is called from a live kernel thread after
     /// `LK_INIT_LEVEL_THREADING`, with interrupts enabled and no thread lock, scheduler queue lock,
     /// or `ChainLockTransaction` active.
+    #[test_helper]
     unsafe fn run_trylock_or_cancel_test(test_name: &str, cancel_while_locked: bool) -> bool {
         #[cfg(target_arch = "x86_64")]
         {
@@ -2591,7 +2592,6 @@ mod tests {
             // TODO(https://fxbug.dev/42166211): Test is disabled because it can deadlock with TLB
             // invalidation, which uses synchronous IPIs.
             kprintln!("test is disabled on x86, see https://fxbug.dev/42166211");
-            true
         }
 
         #[cfg(not(target_arch = "x86_64"))]
@@ -2602,103 +2602,101 @@ mod tests {
                 return true;
             }
 
-            (subtest!(|| {
-                // Capture and restore the unittest thread's affinity on exit so subsequent tests in
-                // the suite do not stay constrained off `timer_cpu`.
-                // SAFETY: The caller's `# Safety` contract guarantees a live kernel thread after
-                // `LK_INIT_LEVEL_THREADING`.
-                let current = unsafe { ThreadPtr::current() };
-                // SAFETY: `current` is the live current thread, and the caller's `# Safety`
-                // contract guarantees no thread lock or `ChainLockTransaction` is active.
-                let prev_affinity = unsafe { current.get_cpu_affinity() };
-                let _restore_affinity = zr::defer(move || {
-                    // SAFETY: `current` is the live current thread, and interrupts and locks are
-                    // restored/released before this guard drops, so no thread lock, scheduler queue
-                    // lock, or `ChainLockTransaction` is active.
-                    let _ = unsafe { current.set_cpu_affinity(prev_affinity) };
-                });
+            // Capture and restore the unittest thread's affinity on exit so subsequent tests in
+            // the suite do not stay constrained off `timer_cpu`.
+            // SAFETY: The caller's `# Safety` contract guarantees a live kernel thread after
+            // `LK_INIT_LEVEL_THREADING`.
+            let current = unsafe { ThreadPtr::current() };
+            // SAFETY: `current` is the live current thread, and the caller's `# Safety`
+            // contract guarantees no thread lock or `ChainLockTransaction` is active.
+            let prev_affinity = unsafe { current.get_cpu_affinity() };
+            let _restore_affinity = zr::defer(move || {
+                // SAFETY: `current` is the live current thread, and interrupts and locks are
+                // restored/released before this guard drops, so no thread lock, scheduler queue
+                // lock, or `ChainLockTransaction` is active.
+                let _ = unsafe { current.set_cpu_affinity(prev_affinity) };
+            });
 
-                let arg = TrylockTimerArgs {
-                    result: AtomicI32::new(0),
-                    timer_fired: AtomicBool::new(false),
-                    wait: AtomicBool::new(true),
-                    lock: ChainLock::new(),
-                };
-                stack_pin_init!(let t = Timer::init(ZX_CLOCK_MONOTONIC));
-                let t = t.into_ref();
+            let arg = TrylockTimerArgs {
+                result: AtomicI32::new(0),
+                timer_fired: AtomicBool::new(false),
+                wait: AtomicBool::new(true),
+                lock: ChainLock::new(),
+            };
+            stack_pin_init!(let t = Timer::init(ZX_CLOCK_MONOTONIC));
+            let t = t.into_ref();
 
-                {
-                    let _block_interrupts = InterruptDisableGuard::new();
+            {
+                let _block_interrupts = InterruptDisableGuard::new();
 
-                    let timer_cpu: cpu_num_t = curr_cpu_num();
-                    let deadline =
-                        Deadline::after_mono(DurationMono::from_micros(100), TimerSlack::none());
-                    // SAFETY:
-                    // - `t` is pinned on the stack (`Pin<&Timer>`) and canceled below before `t`
-                    //   and `arg` go out of scope.
-                    // - No `&mut Timer` or `Pin<&mut Timer>` references to `t` exist or are used
-                    //   while `t` is scheduled or executing its callback (`t` was converted via
-                    //   `Pin::into_ref`).
-                    // - Neither `set_deadline`, `set_oneshot`, nor `cancel` is called concurrently
-                    //   on `t`.
-                    // - `arg` (`&TrylockTimerArgs`) remains live and initialized with no active
-                    //   mutable references until after `t.cancel()` returns, and
-                    //   `Timer::set_deadline` guarantees `timer_trylock_cb` receives `t`
-                    //   valid/unaliased and runs in interrupt context with interrupts disabled,
-                    //   `TimerLock` not held, and no `ChainLockTransaction` active, satisfying
-                    //   `timer_trylock_cb`'s `# Safety` contract.
-                    unsafe {
-                        t.set_deadline(
-                            &deadline,
-                            timer_trylock_cb,
-                            ptr::from_ref(&arg).cast_mut().cast(),
-                        );
-                    }
-
-                    // The timer is set to run on timer_cpu, switch to a different CPU, acquire the
-                    // lock then signal the callback to proceed.
-                    // SAFETY: `current` is the live current thread, and the caller's `# Safety`
-                    // contract guarantees no thread lock, scheduler queue lock, or
-                    // `ChainLockTransaction` is active.
-                    unsafe {
-                        current.set_cpu_affinity(!cpu_num_to_mask(timer_cpu));
-                    }
-                    debug_assert!(curr_cpu_num() != timer_cpu);
-                }
-
-                {
-                    single_chain_lock_guard!(
-                        _guard,
-                        IRQ_SAVE_OPTION,
-                        &arg.lock,
-                        clt_tag!("run_trylock_or_cancel_test")
+                let timer_cpu: cpu_num_t = curr_cpu_num();
+                let deadline =
+                    Deadline::after_mono(DurationMono::from_micros(100), TimerSlack::none());
+                // SAFETY:
+                // - `t` is pinned on the stack (`Pin<&Timer>`) and canceled below before `t`
+                //   and `arg` go out of scope.
+                // - No `&mut Timer` or `Pin<&mut Timer>` references to `t` exist or are used
+                //   while `t` is scheduled or executing its callback (`t` was converted via
+                //   `Pin::into_ref`).
+                // - Neither `set_deadline`, `set_oneshot`, nor `cancel` is called concurrently
+                //   on `t`.
+                // - `arg` (`&TrylockTimerArgs`) remains live and initialized with no active
+                //   mutable references until after `t.cancel()` returns, and
+                //   `Timer::set_deadline` guarantees `timer_trylock_cb` receives `t`
+                //   valid/unaliased and runs in interrupt context with interrupts disabled,
+                //   `TimerLock` not held, and no `ChainLockTransaction` active, satisfying
+                //   `timer_trylock_cb`'s `# Safety` contract.
+                unsafe {
+                    t.set_deadline(
+                        &deadline,
+                        timer_trylock_cb,
+                        ptr::from_ref(&arg).cast_mut().cast(),
                     );
-
-                    while !arg.timer_fired.load(Ordering::SeqCst) {
-                        libarch::r#yield();
-                    }
-
-                    // Callback should now be running. Tell it to stop waiting and start trylocking.
-                    arg.wait.store(false, Ordering::SeqCst);
-
-                    if cancel_while_locked {
-                        // See that `Timer::cancel` returns false indicating that the timer ran.
-                        expect_false!(t.cancel());
-                    }
                 }
+
+                // The timer is set to run on timer_cpu, switch to a different CPU, acquire the
+                // lock then signal the callback to proceed.
+                // SAFETY: `current` is the live current thread, and the caller's `# Safety`
+                // contract guarantees no thread lock, scheduler queue lock, or
+                // `ChainLockTransaction` is active.
+                unsafe {
+                    current.set_cpu_affinity(!cpu_num_to_mask(timer_cpu));
+                }
+                debug_assert!(curr_cpu_num() != timer_cpu);
+            }
+
+            {
+                single_chain_lock_guard!(
+                    _guard,
+                    IRQ_SAVE_OPTION,
+                    &arg.lock,
+                    clt_tag!("run_trylock_or_cancel_test")
+                );
+
+                while !arg.timer_fired.load(Ordering::SeqCst) {
+                    libarch::r#yield();
+                }
+
+                // Callback should now be running. Tell it to stop waiting and start trylocking.
+                arg.wait.store(false, Ordering::SeqCst);
 
                 if cancel_while_locked {
-                    // See that the timer failed to acquire the lock.
-                    expect_eq!(Status::TIMED_OUT.into_raw(), arg.result.load(Ordering::SeqCst));
-                } else {
                     // See that `Timer::cancel` returns false indicating that the timer ran.
                     expect_false!(t.cancel());
-
-                    // Note, we cannot assert the value of arg.result. We have both released the
-                    // lock and canceled the timer, but we don't know which of these events the
-                    // timer observed first.
                 }
-            }))()
+            }
+
+            if cancel_while_locked {
+                // See that the timer failed to acquire the lock.
+                expect_eq!(Status::TIMED_OUT.into_raw(), arg.result.load(Ordering::SeqCst));
+            } else {
+                // See that `Timer::cancel` returns false indicating that the timer ran.
+                expect_false!(t.cancel());
+
+                // Note, we cannot assert the value of arg.result. We have both released the
+                // lock and canceled the timer, but we don't know which of these events the
+                // timer observed first.
+            }
         }
     }
 
@@ -2819,106 +2817,105 @@ mod tests {
         Some((cpu_a, cpu_b))
     }
 
+    #[test_helper]
     fn run_cross_cpu_rearm_test(cancel_while_active: bool) -> bool {
         let Some((cpu_a, cpu_b)) = find_two_online_cpus() else {
             kprintln!("skipping cross-CPU rearm test, not enough online cpus");
             return true;
         };
 
-        (subtest!(|| {
-            // Pin the test thread to `cpu_a` and restore its affinity on exit.
-            // SAFETY: Kernel unit tests run on a live thread after `LK_INIT_LEVEL_THREADING` with
-            // no thread lock, scheduler queue lock, or `ChainLockTransaction` active.
-            let current = unsafe { ThreadPtr::current() };
-            // SAFETY: Same as above.
-            let prev_affinity = unsafe { current.get_cpu_affinity() };
-            let _restore_affinity = zr::defer(move || {
-                // SAFETY: Restores affinity on the live current thread with no locks held.
-                let _ = unsafe { current.set_cpu_affinity(prev_affinity) };
-            });
-            // SAFETY: Same as above.
-            let _ = unsafe { current.set_cpu_affinity(cpu_num_to_mask(cpu_a)) };
+        // Pin the test thread to `cpu_a` and restore its affinity on exit.
+        // SAFETY: Kernel unit tests run on a live thread after `LK_INIT_LEVEL_THREADING` with
+        // no thread lock, scheduler queue lock, or `ChainLockTransaction` active.
+        let current = unsafe { ThreadPtr::current() };
+        // SAFETY: Same as above.
+        let prev_affinity = unsafe { current.get_cpu_affinity() };
+        let _restore_affinity = zr::defer(move || {
+            // SAFETY: Restores affinity on the live current thread with no locks held.
+            let _ = unsafe { current.set_cpu_affinity(prev_affinity) };
+        });
+        // SAFETY: Same as above.
+        let _ = unsafe { current.set_cpu_affinity(cpu_num_to_mask(cpu_a)) };
 
-            stack_pin_init!(let timer = Timer::init(ZX_CLOCK_MONOTONIC));
-            let timer = timer.into_ref();
-            let mut arg = RearmTimerArgs {
-                timer: ptr::from_ref(timer.get_ref()),
-                expected_worker_cpu: cpu_b,
-                cancel_while_active,
-                worker_ready: AtomicBool::new(false),
-                in_first_cb: AtomicBool::new(false),
-                release_first_cb: AtomicBool::new(false),
-                fire_count: AtomicU32::new(0),
-                worker_on_other_cpu: AtomicBool::new(false),
-                cancel_result: AtomicBool::new(true),
-            };
-            // Derive the worker and callback argument from the `arg` place itself rather than
-            // from a shared reference, so the pointer is not narrowed to read-only provenance.
-            let arg_typed: *mut RearmTimerArgs = &raw mut arg;
-            let arg_ptr: *mut c_void = arg_typed.cast();
+        stack_pin_init!(let timer = Timer::init(ZX_CLOCK_MONOTONIC));
+        let timer = timer.into_ref();
+        let mut arg = RearmTimerArgs {
+            timer: ptr::from_ref(timer.get_ref()),
+            expected_worker_cpu: cpu_b,
+            cancel_while_active,
+            worker_ready: AtomicBool::new(false),
+            in_first_cb: AtomicBool::new(false),
+            release_first_cb: AtomicBool::new(false),
+            fire_count: AtomicU32::new(0),
+            worker_on_other_cpu: AtomicBool::new(false),
+            cancel_result: AtomicBool::new(true),
+        };
+        // Derive the worker and callback argument from the `arg` place itself rather than
+        // from a shared reference, so the pointer is not narrowed to read-only provenance.
+        let arg_typed: *mut RearmTimerArgs = &raw mut arg;
+        let arg_ptr: *mut c_void = arg_typed.cast();
 
-            // SAFETY: `rearm_worker_thread` is a valid thread entry point and `arg` stays live
-            // until after `worker.join` completes below.
-            let worker = unsafe {
-                create_with_priority(
-                    c"timer-rearm-worker".as_ptr(),
-                    rearm_worker_thread,
-                    arg_ptr,
-                    DEFAULT_PRIORITY,
-                )
-            };
-            assert_true!(worker.is_ok());
-            let worker = worker.unwrap();
-            // SAFETY: `worker` was just created and is not yet resumed; no locks or CLT held.
-            let _ = unsafe { worker.set_cpu_affinity(cpu_num_to_mask(cpu_b)) };
-            // SAFETY: `worker` was just created and is not yet resumed.
-            unsafe { worker.resume() };
+        // SAFETY: `rearm_worker_thread` is a valid thread entry point and `arg` stays live
+        // until after `worker.join` completes below.
+        let worker = unsafe {
+            create_with_priority(
+                c"timer-rearm-worker".as_ptr(),
+                rearm_worker_thread,
+                arg_ptr,
+                DEFAULT_PRIORITY,
+            )
+        };
+        assert_true!(worker.is_ok());
+        let worker = worker.unwrap();
+        // SAFETY: `worker` was just created and is not yet resumed; no locks or CLT held.
+        let _ = unsafe { worker.set_cpu_affinity(cpu_num_to_mask(cpu_b)) };
+        // SAFETY: `worker` was just created and is not yet resumed.
+        unsafe { worker.resume() };
 
-            // SAFETY: `arg_typed` points to the live, initialized `arg` local; access through
-            // `arg_typed` until `worker.join()` and `timer.cancel()` return so `arg_ptr`'s
-            // provenance remains valid.
-            while !unsafe { &(*arg_typed).worker_ready }.load(Ordering::Acquire) {
-                libarch::r#yield();
-            }
+        // SAFETY: `arg_typed` points to the live, initialized `arg` local; access through
+        // `arg_typed` until `worker.join()` and `timer.cancel()` return so `arg_ptr`'s
+        // provenance remains valid.
+        while !unsafe { &(*arg_typed).worker_ready }.load(Ordering::Acquire) {
+            libarch::r#yield();
+        }
 
-            // Arm the timer on `cpu_a`. When it fires, `rearm_test_cb` runs on `cpu_a` while the
-            // worker on `cpu_b` calls `set_oneshot_or_rearm` (and optionally `cancel`).
-            // SAFETY: `timer` is pinned on the stack and canceled below before `timer` and `arg`
-            // are dropped; `rearm_test_cb` and `arg_ptr` uphold `set_oneshot_or_rearm`'s contract.
-            unsafe {
-                timer.set_oneshot_or_rearm(ZX_TIME_INFINITE_PAST, rearm_test_cb, arg_ptr);
-            }
+        // Arm the timer on `cpu_a`. When it fires, `rearm_test_cb` runs on `cpu_a` while the
+        // worker on `cpu_b` calls `set_oneshot_or_rearm` (and optionally `cancel`).
+        // SAFETY: `timer` is pinned on the stack and canceled below before `timer` and `arg`
+        // are dropped; `rearm_test_cb` and `arg_ptr` uphold `set_oneshot_or_rearm`'s contract.
+        unsafe {
+            timer.set_oneshot_or_rearm(ZX_TIME_INFINITE_PAST, rearm_test_cb, arg_ptr);
+        }
 
-            // Soundness requires joining `worker` before `arg` and `timer` go out of scope.
-            // SAFETY: `worker` was resumed above and is joined once here.
-            let join_res = unsafe { worker.join(InstantMono::INFINITE) };
-            assert!(join_res.is_ok(), "failed to join timer-rearm-worker");
+        // Soundness requires joining `worker` before `arg` and `timer` go out of scope.
+        // SAFETY: `worker` was resumed above and is joined once here.
+        let join_res = unsafe { worker.join(InstantMono::INFINITE) };
+        assert!(join_res.is_ok(), "failed to join timer-rearm-worker");
 
-            if cancel_while_active {
-                // Give the system a brief window to confirm no spurious second firing occurs.
-                let _ = sleep_relative(DurationMono::from_millis(1));
-                expect_false!(timer.cancel());
-                expect_true!(arg.worker_on_other_cpu.load(Ordering::Acquire));
-                expect_false!(arg.cancel_result.load(Ordering::Acquire));
-                expect_eq!(1u32, arg.fire_count.load(Ordering::Acquire));
-            } else {
-                let mut saw_second = false;
-                for _ in 0..1000 {
-                    // SAFETY: `arg_typed` points to the live, initialized `arg` local; access
-                    // through `arg_typed` until `timer.cancel()` returns so `arg_ptr`'s provenance
-                    // remains valid while `rearm_test_cb` may still run.
-                    if unsafe { &(*arg_typed).fire_count }.load(Ordering::Acquire) >= 2 {
-                        saw_second = true;
-                        break;
-                    }
-                    let _ = sleep_relative(DurationMono::from_millis(1));
+        if cancel_while_active {
+            // Give the system a brief window to confirm no spurious second firing occurs.
+            let _ = sleep_relative(DurationMono::from_millis(1));
+            expect_false!(timer.cancel());
+            expect_true!(arg.worker_on_other_cpu.load(Ordering::Acquire));
+            expect_false!(arg.cancel_result.load(Ordering::Acquire));
+            expect_eq!(1u32, arg.fire_count.load(Ordering::Acquire));
+        } else {
+            let mut saw_second = false;
+            for _ in 0..1000 {
+                // SAFETY: `arg_typed` points to the live, initialized `arg` local; access
+                // through `arg_typed` until `timer.cancel()` returns so `arg_ptr`'s provenance
+                // remains valid while `rearm_test_cb` may still run.
+                if unsafe { &(*arg_typed).fire_count }.load(Ordering::Acquire) >= 2 {
+                    saw_second = true;
+                    break;
                 }
-                let _ = timer.cancel();
-                expect_true!(arg.worker_on_other_cpu.load(Ordering::Acquire));
-                expect_true!(saw_second);
-                expect_eq!(2u32, arg.fire_count.load(Ordering::Acquire));
+                let _ = sleep_relative(DurationMono::from_millis(1));
             }
-        }))()
+            let _ = timer.cancel();
+            expect_true!(arg.worker_on_other_cpu.load(Ordering::Acquire));
+            expect_true!(saw_second);
+            expect_eq!(2u32, arg.fire_count.load(Ordering::Acquire));
+        }
     }
 
     /// Verifies that `Timer::set_oneshot_or_rearm` coalesces when the timer is already queued.

@@ -21,7 +21,7 @@ mod lockup_detector_tests {
     #[cfg(target_arch = "aarch64")]
     use unittest::{assert_eq, assert_err, assert_false, assert_ok, assert_true, unwrap_some};
     use unittest::{
-        expect_eq, expect_false, expect_ge, expect_lt, expect_true, subtest, unwrap_ok,
+        expect_eq, expect_false, expect_ge, expect_lt, expect_true, subtest, test_helper, unwrap_ok,
     };
     use zr::defer;
     #[cfg(target_arch = "aarch64")]
@@ -190,19 +190,21 @@ mod lockup_detector_tests {
                 assert_eq!(0, bt.size());
             }
 
-            let check_backtrace =
-                subtest!(|bt: &Backtrace,
-                          size: usize,
-                          slot0: usize,
-                          slot1: usize,
-                          top_of_stack_value: usize| {
-                    assert_eq!(size, bt.size());
-                    expect_eq!(slot0, bt.data()[0]);
-                    expect_eq!(slot1, bt.data()[1]);
-                    for (offset, &addr) in bt.data()[2..size].iter().enumerate() {
-                        expect_eq!(top_of_stack_value - offset, addr);
-                    }
-                });
+            #[test_helper]
+            fn check_backtrace(
+                bt: &Backtrace,
+                size: usize,
+                slot0: usize,
+                slot1: usize,
+                top_of_stack_value: usize,
+            ) -> bool {
+                assert_eq!(size, bt.size());
+                expect_eq!(slot0, bt.data()[0]);
+                expect_eq!(slot1, bt.data()[1]);
+                for (offset, &addr) in bt.data()[2..size].iter().enumerate() {
+                    expect_eq!(top_of_stack_value - offset, addr);
+                }
+            }
 
             // Misaligned SCSP.
             {
@@ -521,17 +523,17 @@ mod lockup_detector_tests {
                 TryDumpResult::HolderUnknown => kprint::kprint!("HolderUnknown"),
             }
         }
-        let expect_dump_result =
-            subtest!(|name: &str, expected: TryDumpResult, actual: TryDumpResult| {
-                if actual != expected {
-                    kprint::kprint!("{:s}: expected ", name);
-                    print_dump_result(expected);
-                    kprint::kprint!(", got ");
-                    print_dump_result(actual);
-                    kprint::kprint!("\n");
-                }
-                expect_true!(actual == expected);
-            });
+        #[test_helper]
+        fn expect_dump_result(name: &str, expected: TryDumpResult, actual: TryDumpResult) -> bool {
+            if actual != expected {
+                kprint::kprint!("{:s}: expected ", name);
+                print_dump_result(expected);
+                kprint::kprint!(", got ");
+                print_dump_result(actual);
+                kprint::kprint!("\n");
+            }
+            expect_true!(actual == expected);
+        }
 
         expect_true!(expect_dump_result("held_zero", TryDumpResult::SelfHeld, held_zero_res));
         expect_true!(expect_dump_result("held_nonzero", TryDumpResult::SelfHeld, held_nonzero_res));

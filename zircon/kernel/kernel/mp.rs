@@ -1464,7 +1464,7 @@ mod tests {
     use crate::platform_rs::timer::{InstantUnknown, current_mono_time};
     use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
     use kprint::kprintln;
-    use unittest::{assert_eq, assert_false, assert_true, subtest};
+    use unittest::{assert_eq, assert_false, assert_true, test_helper};
 
     /// Verifies querying online CPU mask and per-CPU online status.
     #[test]
@@ -1555,7 +1555,8 @@ mod tests {
     /// mp_sync_exec_preempt_disabled
     #[test]
     fn mp_sync_exec_preempt_disabled() {
-        let test_with_target_mask = subtest!(|target: MpIpiTarget, mask: cpu_mask_t| {
+        #[test_helper]
+        fn test_with_target_mask(target: MpIpiTarget, mask: cpu_mask_t) -> bool {
             assert_true!(preempt_is_enabled());
             debug_assert!(target != MpIpiTarget::AllButLocal || ints_disabled());
 
@@ -1572,7 +1573,7 @@ mod tests {
             assert_false!(preempt_enabled.load(Ordering::Relaxed));
 
             assert_true!(preempt_is_enabled());
-        });
+        }
 
         // 1. ALL
         assert_true!(test_with_target_mask(MpIpiTarget::All, /* ignored */ 0));

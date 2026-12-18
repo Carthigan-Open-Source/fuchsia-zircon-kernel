@@ -33,7 +33,7 @@ mod preempt_disable_tests {
     use pin_init::{pin_init, stack_pin_init};
     use unittest::{
         assert_eq, assert_ne, assert_true, expect_eq, expect_false, expect_ne, expect_true,
-        subtest, unwrap_ok,
+        subtest, test_helper, unwrap_ok,
     };
     use zx_types::zx_instant_mono_t;
 
@@ -415,63 +415,61 @@ mod preempt_disable_tests {
     /// `setup_and_run_with` is used to setup test conditions and run the `func` test case.
     ///
     /// `func` receives an Event that it should signal to unblock the `waiter` thread (see above).
+    #[test_helper]
     fn setup_and_run_with(func: &dyn Fn(&Event) -> bool) -> bool {
-        (subtest!(|func: &dyn Fn(&Event) -> bool| {
-            // Make sure we restore this thread's affinity.
-            // SAFETY: Threading is initialized by the time unit tests run.
-            let current = unsafe { ThreadPtr::current() };
+        // Make sure we restore this thread's affinity.
+        // SAFETY: Threading is initialized by the time unit tests run.
+        let current = unsafe { ThreadPtr::current() };
+        // SAFETY: The current thread is alive for the duration of this test.
+        let affinity = unsafe { current.get_cpu_affinity() };
+        let _cleanup = zr::defer(move || {
             // SAFETY: The current thread is alive for the duration of this test.
-            let affinity = unsafe { current.get_cpu_affinity() };
-            let _cleanup = zr::defer(move || {
-                // SAFETY: The current thread is alive for the duration of this test.
-                unsafe { current.set_cpu_affinity(affinity) };
-            });
+            unsafe { current.set_cpu_affinity(affinity) };
+        });
 
-            stack_pin_init!(let event = Event::init_unsignaled());
-            let args =
-                Args { event: core::ptr::from_ref(&*event), started: AtomicBool::new(false) };
+        stack_pin_init!(let event = Event::init_unsignaled());
+        let args = Args { event: core::ptr::from_ref(&*event), started: AtomicBool::new(false) };
 
-            let target_cpu = BOOT_CPU_ID;
+        let target_cpu = BOOT_CPU_ID;
 
-            // Migrate the current thread to the target CPU and bind a |waiter| thread to the same
-            // CPU.
-            let mask = cpu_num_to_mask(target_cpu);
-            // SAFETY: The current thread is alive for the duration of this test.
-            unsafe { current.set_cpu_affinity(mask) };
-            // SAFETY: `waiter` is a valid thread entry point, and `args` and `event` outlive the
-            // thread, which `_cleanup_waiter` joins below.
-            let t = unwrap_ok!(unsafe {
-                create_with_priority(
-                    c"test_local_preempt_pending".as_ptr(),
-                    waiter,
-                    core::ptr::from_ref(&args).cast_mut().cast(),
-                    DEFAULT_PRIORITY,
-                )
-            });
-            let _cleanup_waiter = zr::defer(|| {
-                event.signal();
-                // SAFETY: `t` is joined exactly once, here.
-                let _ = unsafe { t.join(InstantMono::INFINITE) };
-            });
-            // SAFETY: `t` has not been joined yet.
-            unsafe { t.set_cpu_affinity(mask) };
+        // Migrate the current thread to the target CPU and bind a |waiter| thread to the same
+        // CPU.
+        let mask = cpu_num_to_mask(target_cpu);
+        // SAFETY: The current thread is alive for the duration of this test.
+        unsafe { current.set_cpu_affinity(mask) };
+        // SAFETY: `waiter` is a valid thread entry point, and `args` and `event` outlive the
+        // thread, which `_cleanup_waiter` joins below.
+        let t = unwrap_ok!(unsafe {
+            create_with_priority(
+                c"test_local_preempt_pending".as_ptr(),
+                waiter,
+                core::ptr::from_ref(&args).cast_mut().cast(),
+                DEFAULT_PRIORITY,
+            )
+        });
+        let _cleanup_waiter = zr::defer(|| {
+            event.signal();
+            // SAFETY: `t` is joined exactly once, here.
+            let _ = unsafe { t.join(InstantMono::INFINITE) };
+        });
+        // SAFETY: `t` has not been joined yet.
+        unsafe { t.set_cpu_affinity(mask) };
 
-            // Start the |waiter| and spin until we know that it has started running and then
-            // blocked.
-            // SAFETY: `t` was just created and has not been resumed or joined yet.
-            unsafe { t.resume() };
-            loop {
-                r#yield();
-                // SAFETY: `t` has not been joined yet.  (`is_blocked` checks the scheduler state
-                // under `t`'s lock, as the C++ `SingleChainLockGuard` scope does.)
-                if args.started.load(Ordering::SeqCst) && unsafe { t.is_blocked() } {
-                    break;
-                }
+        // Start the |waiter| and spin until we know that it has started running and then
+        // blocked.
+        // SAFETY: `t` was just created and has not been resumed or joined yet.
+        unsafe { t.resume() };
+        loop {
+            r#yield();
+            // SAFETY: `t` has not been joined yet.  (`is_blocked` checks the scheduler state
+            // under `t`'s lock, as the C++ `SingleChainLockGuard` scope does.)
+            if args.started.load(Ordering::SeqCst) && unsafe { t.is_blocked() } {
+                break;
             }
+        }
 
-            // At this point we know the |waiter| is blocked on the event.
-            expect_true!(func(&event));
-        }))(func)
+        // At this point we know the |waiter| is blocked on the event.
+        expect_true!(func(&event));
     }
 
     /// Unblocking a thread pinned to the current CPU marks the CPU for preemption.

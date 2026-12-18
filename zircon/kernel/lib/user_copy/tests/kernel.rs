@@ -536,266 +536,260 @@ mod tests {
         }
     }
 
+    #[unittest::test_helper]
     fn test_addresses_outside_user_range(capture_faults: bool) -> bool {
-        let run = unittest::subtest!(|capture_faults: bool| {
-            // User copy routines can operate on user addresses whose values may be outside
-            // the range of [USER_ASPACE_BASE, USER_ASPACE_BASE + USER_ASPACE_SIZE]. If a
-            // user_copy function accepts an address that userspace would normally fault on
-            // when accessed, then user_copy will page fault on that address.
+        // User copy routines can operate on user addresses whose values may be outside
+        // the range of [USER_ASPACE_BASE, USER_ASPACE_BASE + USER_ASPACE_SIZE]. If a
+        // user_copy function accepts an address that userspace would normally fault on
+        // when accessed, then user_copy will page fault on that address.
+        //
+        // Test to make sure that we fault on anything that userspace would normally
+        // fault on. If we do fault or receive something that isn't accessible to the
+        // user (determined by the arch), then Status::INVALID_ARGS is returned. If
+        // there was a fault, then fault info should be provided.
+        const TEST_BUFFER_LEN: usize = 32;
+        let test_buffer = [0u8; TEST_BUFFER_LEN];
+        const _: () = assert!(
+            (TEST_BUFFER_LEN * 2) < USER_ASPACE_BASE,
+            "Insufficient space before start of user address space for test buffer"
+        );
+        const _: () = assert!(
+            (TEST_BUFFER_LEN * 2) < (usize::MAX - (USER_ASPACE_BASE + USER_ASPACE_SIZE)),
+            "Insufficient space after end of user address space for test buffer."
+        );
+
+        struct TestCase {
+            test_addr: usize,
+            expected_status: Status,
+
+            /// The user_copy functions that capture faults indicate a failure by returning
+            /// `Status::INVALID_ARGS`. This can mean two things: it failed on the
+            /// `is_user_accessible_range` check, or it failed on the actual copy and page
+            /// faulted. Page fault info is only provided for the second scenario. This field is
+            /// for making sure that we also check the page fault information is provided
+            /// because we expect the user_copy function to fail from a page fault rather than
+            /// the `is_user_accessible_range` check.
+            expected_fault: bool,
+        }
+
+        const TEST_CASES: &[TestCase] = &[
+            // These addresses will result in Status::INVALID_ARGS when copying to and
+            // from a user pointer because we fault on bad addresses.
+
+            // Explicit check of null
+            TestCase { test_addr: 0, expected_status: Status::INVALID_ARGS, expected_fault: true },
+            // Entirely before USER_ASPACE_BASE
+            TestCase {
+                test_addr: USER_ASPACE_BASE - (TEST_BUFFER_LEN * 2),
+                expected_status: Status::INVALID_ARGS,
+                expected_fault: true,
+            },
+            // Overlapping USER_ASPACE_BASE
+            TestCase {
+                test_addr: USER_ASPACE_BASE - (TEST_BUFFER_LEN / 2),
+                expected_status: Status::INVALID_ARGS,
+                expected_fault: true,
+            },
+            #[cfg(target_arch = "aarch64")]
+            // These addresses will result in Status::INVALID_ARGS when copying to a
+            // user pointer because we fault on a bad address.
+
+            // Entirely after USER_ASPACE_BASE + USER_ASPACE_SIZE
+            TestCase {
+                test_addr: USER_ASPACE_BASE + USER_ASPACE_SIZE + TEST_BUFFER_LEN,
+                expected_status: Status::INVALID_ARGS,
+                expected_fault: true,
+            },
+            #[cfg(target_arch = "aarch64")]
+            // Overlapping USER_ASPACE_BASE + USER_ASPACE_SIZE
+            TestCase {
+                test_addr: USER_ASPACE_BASE + USER_ASPACE_SIZE - (TEST_BUFFER_LEN / 2),
+                expected_status: Status::INVALID_ARGS,
+                expected_fault: true,
+            },
+            #[cfg(target_arch = "aarch64")]
+            // On AArch64, an address is considered accessible to the user if bit 55
+            // is zero. This implies addresses above 2^55 that don't set that bit are
+            // considered accessible to the user, but the user_copy operation would
+            // still fault on them.
             //
-            // Test to make sure that we fault on anything that userspace would normally
-            // fault on. If we do fault or receive something that isn't accessible to the
-            // user (determined by the arch), then Status::INVALID_ARGS is returned. If
-            // there was a fault, then fault info should be provided.
-            const TEST_BUFFER_LEN: usize = 32;
-            let test_buffer = [0u8; TEST_BUFFER_LEN];
-            const _: () = assert!(
-                (TEST_BUFFER_LEN * 2) < USER_ASPACE_BASE,
-                "Insufficient space before start of user address space for test buffer"
-            );
-            const _: () = assert!(
-                (TEST_BUFFER_LEN * 2) < (usize::MAX - (USER_ASPACE_BASE + USER_ASPACE_SIZE)),
-                "Insufficient space after end of user address space for test buffer."
-            );
+            // These addresses will result in Status::INVALID_ARGS when copying to and
+            // from a user pointer either because bit 55 is not zero or there was a
+            // page fault.
 
-            struct TestCase {
-                test_addr: usize,
-                expected_status: Status,
+            // Start at 2^55
+            TestCase {
+                test_addr: 1usize << 55,
+                expected_status: Status::INVALID_ARGS,
+                expected_fault: false,
+            },
+            #[cfg(target_arch = "aarch64")]
+            // Slightly after 2^55 (bit 55 is set)
+            TestCase {
+                test_addr: (1usize << 55) + TEST_BUFFER_LEN,
+                expected_status: Status::INVALID_ARGS,
+                expected_fault: false,
+            },
+            #[cfg(target_arch = "aarch64")]
+            // Overlapping 2^55
+            TestCase {
+                test_addr: (1usize << 55) - TEST_BUFFER_LEN / 2,
+                expected_status: Status::INVALID_ARGS,
+                expected_fault: false,
+            },
+            #[cfg(target_arch = "aarch64")]
+            // These addresses will result in Status::INVALID_ARGS when copying to a
+            // user pointer because we fault on a bad address.
 
-                /// The user_copy functions that capture faults indicate a failure by returning
-                /// `Status::INVALID_ARGS`. This can mean two things: it failed on the
-                /// `is_user_accessible_range` check, or it failed on the actual copy and page
-                /// faulted. Page fault info is only provided for the second scenario. This field is
-                /// for making sure that we also check the page fault information is provided
-                /// because we expect the user_copy function to fail from a page fault rather than
-                /// the `is_user_accessible_range` check.
-                expected_fault: bool,
-            }
-
-            const TEST_CASES: &[TestCase] = &[
-                // These addresses will result in Status::INVALID_ARGS when copying to and
-                // from a user pointer because we fault on bad addresses.
-
-                // Explicit check of null
-                TestCase {
-                    test_addr: 0,
-                    expected_status: Status::INVALID_ARGS,
-                    expected_fault: true,
-                },
-                // Entirely before USER_ASPACE_BASE
-                TestCase {
-                    test_addr: USER_ASPACE_BASE - (TEST_BUFFER_LEN * 2),
-                    expected_status: Status::INVALID_ARGS,
-                    expected_fault: true,
-                },
-                // Overlapping USER_ASPACE_BASE
-                TestCase {
-                    test_addr: USER_ASPACE_BASE - (TEST_BUFFER_LEN / 2),
-                    expected_status: Status::INVALID_ARGS,
-                    expected_fault: true,
-                },
-                #[cfg(target_arch = "aarch64")]
-                // These addresses will result in Status::INVALID_ARGS when copying to a
-                // user pointer because we fault on a bad address.
-
-                // Entirely after USER_ASPACE_BASE + USER_ASPACE_SIZE
-                TestCase {
-                    test_addr: USER_ASPACE_BASE + USER_ASPACE_SIZE + TEST_BUFFER_LEN,
-                    expected_status: Status::INVALID_ARGS,
-                    expected_fault: true,
-                },
-                #[cfg(target_arch = "aarch64")]
-                // Overlapping USER_ASPACE_BASE + USER_ASPACE_SIZE
-                TestCase {
-                    test_addr: USER_ASPACE_BASE + USER_ASPACE_SIZE - (TEST_BUFFER_LEN / 2),
-                    expected_status: Status::INVALID_ARGS,
-                    expected_fault: true,
-                },
-                #[cfg(target_arch = "aarch64")]
-                // On AArch64, an address is considered accessible to the user if bit 55
-                // is zero. This implies addresses above 2^55 that don't set that bit are
-                // considered accessible to the user, but the user_copy operation would
-                // still fault on them.
-                //
-                // These addresses will result in Status::INVALID_ARGS when copying to and
-                // from a user pointer either because bit 55 is not zero or there was a
-                // page fault.
-
-                // Start at 2^55
-                TestCase {
-                    test_addr: 1usize << 55,
-                    expected_status: Status::INVALID_ARGS,
-                    expected_fault: false,
-                },
-                #[cfg(target_arch = "aarch64")]
-                // Slightly after 2^55 (bit 55 is set)
-                TestCase {
-                    test_addr: (1usize << 55) + TEST_BUFFER_LEN,
-                    expected_status: Status::INVALID_ARGS,
-                    expected_fault: false,
-                },
-                #[cfg(target_arch = "aarch64")]
-                // Overlapping 2^55
-                TestCase {
-                    test_addr: (1usize << 55) - TEST_BUFFER_LEN / 2,
-                    expected_status: Status::INVALID_ARGS,
-                    expected_fault: false,
-                },
-                #[cfg(target_arch = "aarch64")]
-                // These addresses will result in Status::INVALID_ARGS when copying to a
-                // user pointer because we fault on a bad address.
-
-                // End right before 2^55
-                TestCase {
-                    test_addr: (1usize << 55) - TEST_BUFFER_LEN,
-                    expected_status: Status::INVALID_ARGS,
-                    expected_fault: true,
-                },
-                #[cfg(target_arch = "aarch64")]
-                // Way beyond 2^55 (bit 55 is not set). Note that this is effectively a null
-                // pointer with a tag of 1.
-                TestCase {
-                    test_addr: 1usize << 56,
-                    expected_status: Status::INVALID_ARGS,
-                    expected_fault: true,
-                },
-                #[cfg(target_arch = "x86_64")]
-                // On x86_64, an address is considered accessible to the user if everything
-                // above bit 47 is zero. Passing an address that doesn't meet this constraint
-                // will cause the user_copy to fail without performing the copy.
-
-                // Entirely after USER_ASPACE_BASE + USER_ASPACE_SIZE
-                TestCase {
-                    test_addr: USER_ASPACE_BASE + USER_ASPACE_SIZE + TEST_BUFFER_LEN,
-                    expected_status: Status::INVALID_ARGS,
-                    expected_fault: true,
-                },
-                #[cfg(target_arch = "x86_64")]
-                // Overlapping USER_ASPACE_BASE + USER_ASPACE_SIZE
-                TestCase {
-                    test_addr: USER_ASPACE_BASE + USER_ASPACE_SIZE - (TEST_BUFFER_LEN / 2),
-                    expected_status: Status::INVALID_ARGS,
-                    expected_fault: true,
-                },
-                #[cfg(target_arch = "x86_64")]
-                // Start at 2^48
-                TestCase {
-                    test_addr: 1usize << 48,
-                    expected_status: Status::INVALID_ARGS,
-                    expected_fault: false,
-                },
-                #[cfg(target_arch = "x86_64")]
-                // Overlapping 2^48
-                TestCase {
-                    test_addr: (1usize << 48) - TEST_BUFFER_LEN / 2,
-                    expected_status: Status::INVALID_ARGS,
-                    expected_fault: false,
-                },
-                #[cfg(target_arch = "x86_64")]
-                // Additionally, all virtual addresses (including virtual mode user addresses) must
-                // be "canonical" addresses.  For machines with 48 bit virtual addresses (an
-                // assumption currently validated in "kernel/arch/x86/src/mmu.rs"), this means that
-                // virtual addresses in the range from [0x0000'8000'0000'0000,
-                // 0xFFFF'8000'0000'0000) are considered to be "non-canonical" and will generate a
-                // GPF if they are accessed.  See https://en.wikipedia.org/wiki/X86-64 "Canonical
-                // form addresses" for more details.
-                //
-                // Make sure that user-copy operations consider these addresses to be invalid, and
-                // do not produce faults if we attempt to access them via a user-copy operation.
-                TestCase {
-                    test_addr: 0x0000_8000_0000_0000,
-                    expected_status: Status::INVALID_ARGS,
-                    expected_fault: false,
-                },
-                #[cfg(target_arch = "x86_64")]
-                TestCase {
-                    test_addr: 0xFFFF_7FFF_FFFF_FFFF,
-                    expected_status: Status::INVALID_ARGS,
-                    expected_fault: false,
-                },
-                #[cfg(target_arch = "x86_64")]
-                TestCase {
-                    test_addr: 0x1234_5678_9ABC_DEF0,
-                    expected_status: Status::INVALID_ARGS,
-                    expected_fault: false,
-                },
-            ];
-
+            // End right before 2^55
+            TestCase {
+                test_addr: (1usize << 55) - TEST_BUFFER_LEN,
+                expected_status: Status::INVALID_ARGS,
+                expected_fault: true,
+            },
+            #[cfg(target_arch = "aarch64")]
+            // Way beyond 2^55 (bit 55 is not set). Note that this is effectively a null
+            // pointer with a tag of 1.
+            TestCase {
+                test_addr: 1usize << 56,
+                expected_status: Status::INVALID_ARGS,
+                expected_fault: true,
+            },
             #[cfg(target_arch = "x86_64")]
-            // Test vectors (above) rely on the current compile time assumption that the
-            // number of virtual address bits in use is 48.  If this ever changes, the
-            // tests will need to be updated.
-            const _: () = assert!(
-                crate::arch_rs::vm::X86_CANONICAL_ADDRESS_MASK == !((1usize << 47) - 1),
-                "The number of x64 virtual address is no longer 48. Unit test vectors need update."
-            );
+            // On x86_64, an address is considered accessible to the user if everything
+            // above bit 47 is zero. Passing an address that doesn't meet this constraint
+            // will cause the user_copy to fail without performing the copy.
 
-            for test_case in TEST_CASES {
-                #[cfg_attr(not(target_arch = "aarch64"), expect(unused_mut))]
-                let mut test_addr = test_case.test_addr;
-                #[cfg(target_arch = "aarch64")]
-                {
-                    // TODO(https://fxbug.dev/42175395): We strip the tag here because tags are not
-                    // relayed to user_copy page fault information. The only user of this page fault
-                    // info is the deferred kernel exception handler (via VmAspace::SoftFault), but
-                    // that does not operate on tags. We would like to rethink how user_copy
-                    // exception info is handled, but that's outside the scope of TBI.
-                    test_addr = crate::arch_rs::vm::detag_ptr(test_addr);
-                }
+            // Entirely after USER_ASPACE_BASE + USER_ASPACE_SIZE
+            TestCase {
+                test_addr: USER_ASPACE_BASE + USER_ASPACE_SIZE + TEST_BUFFER_LEN,
+                expected_status: Status::INVALID_ARGS,
+                expected_fault: true,
+            },
+            #[cfg(target_arch = "x86_64")]
+            // Overlapping USER_ASPACE_BASE + USER_ASPACE_SIZE
+            TestCase {
+                test_addr: USER_ASPACE_BASE + USER_ASPACE_SIZE - (TEST_BUFFER_LEN / 2),
+                expected_status: Status::INVALID_ARGS,
+                expected_fault: true,
+            },
+            #[cfg(target_arch = "x86_64")]
+            // Start at 2^48
+            TestCase {
+                test_addr: 1usize << 48,
+                expected_status: Status::INVALID_ARGS,
+                expected_fault: false,
+            },
+            #[cfg(target_arch = "x86_64")]
+            // Overlapping 2^48
+            TestCase {
+                test_addr: (1usize << 48) - TEST_BUFFER_LEN / 2,
+                expected_status: Status::INVALID_ARGS,
+                expected_fault: false,
+            },
+            #[cfg(target_arch = "x86_64")]
+            // Additionally, all virtual addresses (including virtual mode user addresses) must
+            // be "canonical" addresses.  For machines with 48 bit virtual addresses (an
+            // assumption currently validated in "kernel/arch/x86/src/mmu.rs"), this means that
+            // virtual addresses in the range from [0x0000'8000'0000'0000,
+            // 0xFFFF'8000'0000'0000) are considered to be "non-canonical" and will generate a
+            // GPF if they are accessed.  See https://en.wikipedia.org/wiki/X86-64 "Canonical
+            // form addresses" for more details.
+            //
+            // Make sure that user-copy operations consider these addresses to be invalid, and
+            // do not produce faults if we attempt to access them via a user-copy operation.
+            TestCase {
+                test_addr: 0x0000_8000_0000_0000,
+                expected_status: Status::INVALID_ARGS,
+                expected_fault: false,
+            },
+            #[cfg(target_arch = "x86_64")]
+            TestCase {
+                test_addr: 0xFFFF_7FFF_FFFF_FFFF,
+                expected_status: Status::INVALID_ARGS,
+                expected_fault: false,
+            },
+            #[cfg(target_arch = "x86_64")]
+            TestCase {
+                test_addr: 0x1234_5678_9ABC_DEF0,
+                expected_status: Status::INVALID_ARGS,
+                expected_fault: false,
+            },
+        ];
 
-                {
-                    let user = UserInPtr::<u8>::new(with_exposed_provenance(test_addr));
-                    let mut read_buf = [MaybeUninit::<u8>::uninit(); TEST_BUFFER_LEN];
+        #[cfg(target_arch = "x86_64")]
+        // Test vectors (above) rely on the current compile time assumption that the
+        // number of virtual address bits in use is 48.  If this ever changes, the
+        // tests will need to be updated.
+        const _: () = assert!(
+            crate::arch_rs::vm::X86_CANONICAL_ADDRESS_MASK == !((1usize << 47) - 1),
+            "The number of x64 virtual address is no longer 48. Unit test vectors need update."
+        );
 
-                    if capture_faults {
-                        let ret = user.copy_slice_from_user_capture_faults(&mut read_buf);
-                        expect_err!(ret.as_ref().map_err(|e| e.status), test_case.expected_status);
-                        let fault_info = ret.as_ref().err().and_then(|e| e.fault_info);
-                        if test_case.expected_fault {
-                            expect_true!(fault_info.is_some());
-                            if let Some(fault_info) = fault_info {
-                                expect_eq!(
-                                    fault_info.pf_va,
-                                    test_addr,
-                                    "Page faulted on the user address"
-                                );
-                            }
-                        } else {
-                            expect_true!(fault_info.is_none());
+        for test_case in TEST_CASES {
+            #[cfg_attr(not(target_arch = "aarch64"), expect(unused_mut))]
+            let mut test_addr = test_case.test_addr;
+            #[cfg(target_arch = "aarch64")]
+            {
+                // TODO(https://fxbug.dev/42175395): We strip the tag here because tags are not
+                // relayed to user_copy page fault information. The only user of this page fault
+                // info is the deferred kernel exception handler (via VmAspace::SoftFault), but
+                // that does not operate on tags. We would like to rethink how user_copy
+                // exception info is handled, but that's outside the scope of TBI.
+                test_addr = crate::arch_rs::vm::detag_ptr(test_addr);
+            }
+
+            {
+                let user = UserInPtr::<u8>::new(with_exposed_provenance(test_addr));
+                let mut read_buf = [MaybeUninit::<u8>::uninit(); TEST_BUFFER_LEN];
+
+                if capture_faults {
+                    let ret = user.copy_slice_from_user_capture_faults(&mut read_buf);
+                    expect_err!(ret.as_ref().map_err(|e| e.status), test_case.expected_status);
+                    let fault_info = ret.as_ref().err().and_then(|e| e.fault_info);
+                    if test_case.expected_fault {
+                        expect_true!(fault_info.is_some());
+                        if let Some(fault_info) = fault_info {
+                            expect_eq!(
+                                fault_info.pf_va,
+                                test_addr,
+                                "Page faulted on the user address"
+                            );
                         }
                     } else {
-                        let ret = user.copy_slice_from_user(&mut read_buf);
-                        expect_err!(ret, test_case.expected_status);
+                        expect_true!(fault_info.is_none());
                     }
-                }
-
-                {
-                    let user = UserOutPtr::<u8>::new(with_exposed_provenance_mut(test_addr));
-
-                    if capture_faults {
-                        let ret = user.copy_slice_to_user_capture_faults(&test_buffer);
-                        expect_err!(ret.as_ref().map_err(|e| e.status), test_case.expected_status);
-                        let fault_info = ret.as_ref().err().and_then(|e| e.fault_info);
-                        if test_case.expected_fault {
-                            expect_true!(fault_info.is_some());
-                            if let Some(fault_info) = fault_info {
-                                expect_eq!(
-                                    fault_info.pf_va,
-                                    test_addr,
-                                    "Page faulted on the user address"
-                                );
-                            }
-                        } else {
-                            expect_true!(fault_info.is_none());
-                        }
-                    } else {
-                        let ret = user.copy_slice_to_user(&test_buffer);
-                        expect_err!(ret, test_case.expected_status);
-                    }
+                } else {
+                    let ret = user.copy_slice_from_user(&mut read_buf);
+                    expect_err!(ret, test_case.expected_status);
                 }
             }
-        });
-        run(capture_faults)
+
+            {
+                let user = UserOutPtr::<u8>::new(with_exposed_provenance_mut(test_addr));
+
+                if capture_faults {
+                    let ret = user.copy_slice_to_user_capture_faults(&test_buffer);
+                    expect_err!(ret.as_ref().map_err(|e| e.status), test_case.expected_status);
+                    let fault_info = ret.as_ref().err().and_then(|e| e.fault_info);
+                    if test_case.expected_fault {
+                        expect_true!(fault_info.is_some());
+                        if let Some(fault_info) = fault_info {
+                            expect_eq!(
+                                fault_info.pf_va,
+                                test_addr,
+                                "Page faulted on the user address"
+                            );
+                        }
+                    } else {
+                        expect_true!(fault_info.is_none());
+                    }
+                } else {
+                    let ret = user.copy_slice_to_user(&test_buffer);
+                    expect_err!(ret, test_case.expected_status);
+                }
+            }
+        }
     }
 
     /// user_copy_test_addresses_outside_user_range

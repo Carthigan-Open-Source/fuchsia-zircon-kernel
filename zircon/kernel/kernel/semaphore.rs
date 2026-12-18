@@ -646,8 +646,8 @@ mod tests {
     use core::sync::atomic::{AtomicBool, AtomicU32};
     use pin_init::stack_pin_init;
     use unittest::{
-        assert_eq, assert_err, assert_ge, assert_ok, assert_true, expect_eq, expect_true, subtest,
-        unwrap_ok, unwrap_some,
+        assert_eq, assert_err, assert_ge, assert_ok, assert_true, expect_eq, expect_true,
+        test_helper, unwrap_ok, unwrap_some,
     };
 
     /// Exercises basic semaphore initialization, posting, and non-blocking waits.
@@ -872,78 +872,77 @@ mod tests {
 
     /// Tests waking or signaling a thread blocked in `wait` (`Interruptible::Yes`) or
     /// `wait_infinite` (`Interruptible::No`).
+    #[test_helper]
     fn run_signal_test(signal: Signal, interruptible: Interruptible) -> bool {
-        (subtest!(|signal: Signal, interruptible: Interruptible| {
-            stack_pin_init!(let sema = Semaphore::new(0));
-            assert_eq!(0, sema.count());
-            assert_eq!(0u64, sema.num_waiters());
+        stack_pin_init!(let sema = Semaphore::new(0));
+        assert_eq!(0, sema.count());
+        assert_eq!(0u64, sema.num_waiters());
 
-            let args = WaiterArgs { sema: &sema, interruptible };
-            // SAFETY: `wait_sema_thread` only reads `args`, and `waiter` is joined below before
-            // `args` or `sema` go out of scope.
-            let waiter = unwrap_ok!(unsafe {
-                spawn_waiter(wait_sema_thread, core::ptr::from_ref(&args).cast_mut().cast())
-            });
+        let args = WaiterArgs { sema: &sema, interruptible };
+        // SAFETY: `wait_sema_thread` only reads `args`, and `waiter` is joined below before
+        // `args` or `sema` go out of scope.
+        let waiter = unwrap_ok!(unsafe {
+            spawn_waiter(wait_sema_thread, core::ptr::from_ref(&args).cast_mut().cast())
+        });
 
-            // SAFETY: `waiter` has not been joined yet.
-            while !unsafe { waiter.is_blocked() } {
-                let _ = thread::sleep_relative(DurationMono(zx_msec(1)));
+        // SAFETY: `waiter` has not been joined yet.
+        while !unsafe { waiter.is_blocked() } {
+            let _ = thread::sleep_relative(DurationMono(zx_msec(1)));
+        }
+
+        // Use non-fatal checks until the waiter has been woken and joined, so that it never
+        // outlives `sema`.
+        expect_eq!(-1, sema.count());
+        expect_eq!(1u64, sema.num_waiters());
+
+        let (expected_error, expected_count) = match signal {
+            Signal::Post => {
+                sema.post(None);
+                (zx_types::ZX_OK, 0)
             }
-
-            // Use non-fatal checks until the waiter has been woken and joined, so that it never
-            // outlives `sema`.
-            expect_eq!(-1, sema.count());
-            expect_eq!(1u64, sema.num_waiters());
-
-            let (expected_error, expected_count) = match signal {
-                Signal::Post => {
+            Signal::PostQueue => {
+                stack_pin_init!(let queue = OwnedWaitQueue::init());
+                sema.post(Some(&queue));
+                // `queue` now has the waiter as its owner, which must be released before
+                // `queue` is dropped (an `OwnedWaitQueue` must not be destroyed while owned).
+                queue.reset_owner_if_no_waiters();
+                (zx_types::ZX_OK, 0)
+            }
+            Signal::Kill => {
+                // SAFETY: `waiter` has not been joined yet.
+                unsafe { waiter.kill() };
+                if interruptible == Interruptible::Yes {
+                    (zx_types::ZX_ERR_INTERNAL_INTR_KILLED, -1)
+                } else {
                     sema.post(None);
                     (zx_types::ZX_OK, 0)
                 }
-                Signal::PostQueue => {
-                    stack_pin_init!(let queue = OwnedWaitQueue::init());
-                    sema.post(Some(&queue));
-                    // `queue` now has the waiter as its owner, which must be released before
-                    // `queue` is dropped (an `OwnedWaitQueue` must not be destroyed while owned).
-                    queue.reset_owner_if_no_waiters();
+            }
+            Signal::Suspend => {
+                // SAFETY: `waiter` has not been joined yet.
+                let _ = unsafe { waiter.suspend() };
+                if interruptible == Interruptible::Yes {
+                    (zx_types::ZX_ERR_INTERRUPTED_RETRY, -1)
+                } else {
+                    sema.post(None);
                     (zx_types::ZX_OK, 0)
                 }
-                Signal::Kill => {
-                    // SAFETY: `waiter` has not been joined yet.
-                    unsafe { waiter.kill() };
-                    if interruptible == Interruptible::Yes {
-                        (zx_types::ZX_ERR_INTERNAL_INTR_KILLED, -1)
-                    } else {
-                        sema.post(None);
-                        (zx_types::ZX_OK, 0)
-                    }
-                }
-                Signal::Suspend => {
-                    // SAFETY: `waiter` has not been joined yet.
-                    let _ = unsafe { waiter.suspend() };
-                    if interruptible == Interruptible::Yes {
-                        (zx_types::ZX_ERR_INTERRUPTED_RETRY, -1)
-                    } else {
-                        sema.post(None);
-                        (zx_types::ZX_OK, 0)
-                    }
-                }
-            };
-
-            // SAFETY: `waiter` has not been joined yet.
-            let retcode = unwrap_ok!(unsafe { waiter.join(InstantMono::INFINITE) });
-            assert_eq!(expected_error, retcode);
-            assert_eq!(expected_count, sema.count());
-            assert_eq!(0u64, sema.num_waiters());
-
-            if expected_count < 0 {
-                // The interrupted waiter left a negative count with an empty queue, which the
-                // next `post` repairs.
-                sema.post(None);
-                assert_eq!(1, sema.count());
-                assert_eq!(0u64, sema.num_waiters());
             }
-        }))(signal, interruptible)
+        };
+
+        // SAFETY: `waiter` has not been joined yet.
+        let retcode = unwrap_ok!(unsafe { waiter.join(InstantMono::INFINITE) });
+        assert_eq!(expected_error, retcode);
+        assert_eq!(expected_count, sema.count());
+        assert_eq!(0u64, sema.num_waiters());
+
+        if expected_count < 0 {
+            // The interrupted waiter left a negative count with an empty queue, which the
+            // next `post` repairs.
+            sema.post(None);
+            assert_eq!(1, sema.count());
+            assert_eq!(0u64, sema.num_waiters());
+        }
     }
 
     /// A thread blocked in `wait` is woken by `post`.

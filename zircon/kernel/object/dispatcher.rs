@@ -2949,7 +2949,7 @@ mod kind_tests {
     use pin_init::{PinInit, stack_pin_init};
     use unittest::{
         assert_eq, assert_false, assert_true, expect_eq, expect_err, expect_false, expect_ok,
-        expect_true, subtest, unwrap_ok,
+        expect_true, test_helper, unwrap_ok,
     };
     use zerocopy::FromZeros;
     use zx_status::Status;
@@ -2986,15 +2986,13 @@ mod kind_tests {
     }
 
     /// Checks that `disp` has kind `kind`, and that every path reports object type `obj_type`.
+    #[test_helper]
     fn check_kind(disp: &Dispatcher, kind: DispatcherKind, obj_type: zx_obj_type_t) -> bool {
-        let check = subtest!(|disp: &Dispatcher, kind: DispatcherKind, obj_type: zx_obj_type_t| {
-            expect_eq!(kind, disp.kind());
-            expect_eq!(obj_type, kind.obj_type());
-            expect_eq!(obj_type, disp.get_type());
-            expect_eq!(obj_type, disp.as_dyn().base().get_type());
-            expect_eq!(obj_type, disp.visit(VisitObjType));
-        });
-        check(disp, kind, obj_type)
+        expect_eq!(kind, disp.kind());
+        expect_eq!(obj_type, kind.obj_type());
+        expect_eq!(obj_type, disp.get_type());
+        expect_eq!(obj_type, disp.as_dyn().base().get_type());
+        expect_eq!(obj_type, disp.visit(VisitObjType));
     }
 
     /// Tests the kinds and object types of dispatchers of several classes.
