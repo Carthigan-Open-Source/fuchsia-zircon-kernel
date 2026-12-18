@@ -2,13 +2,13 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-#include <stdio.h>
-#include <unistd.h>
-
 #include <lib/zx/channel.h>
 #include <lib/zx/event.h>
+#include <stdio.h>
+#include <unistd.h>
 #include <zircon/syscalls.h>
 #include <zircon/types.h>
+
 #include <zxtest/zxtest.h>
 
 namespace {
@@ -41,9 +41,9 @@ TEST(CleanupTest, CloseOneEndWriteFails) {
 
   zx::event event;
   ASSERT_OK(zx::event::create(0, &event));
-  zx_handle_t handle = event.get();
+  zx_handle_t handle = event.release();
   ASSERT_STATUS(ZX_ERR_PEER_CLOSED, a.write(0, kMessage, sizeof(kMessage), &handle, 1));
-  ASSERT_STATUS(ZX_ERR_BAD_HANDLE, event.signal(0, ZX_EVENT_SIGNALED));
+  ASSERT_STATUS(ZX_ERR_NOT_FOUND, zx_handle_check_valid(handle));
 }
 
 TEST(CleanupTest, MessageHandlesAreClosed) {
@@ -61,8 +61,9 @@ TEST(CleanupTest, MessageHandlesAreClosed) {
   ASSERT_OK(zx::channel::create(0, &a, &b));
   ASSERT_OK(zx::channel::create(0, &c, &d));
 
-  zx_handle_t handle = d.get();
+  zx_handle_t handle = d.release();
   ASSERT_OK(a.write(0, kMessage, sizeof(kMessage), &handle, 1));
+  ASSERT_STATUS(ZX_ERR_NOT_FOUND, zx_handle_check_valid(handle));
 
   a.reset();
   b.reset();
