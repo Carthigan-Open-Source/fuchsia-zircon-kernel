@@ -36,7 +36,7 @@ extern percpu** rust_percpu_processor_index;
 
 struct percpu {
  private:
-  static constexpr size_t kTimerQueueSize = 32;
+  static constexpr size_t kTimerQueueSize = 56;
   static constexpr size_t kTimerQueueAlign = 8;
 
   // Matches Rust `CpuSearchSet`: a `cpu_count`, `ordered_cpus[SMP_MAX_CPUS]` of two-word entries,
