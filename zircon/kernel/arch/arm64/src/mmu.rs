@@ -15,6 +15,7 @@ use super::cache::{
     arm64_clean_cache_range_pou, invalidate_global_instruction_cache,
 };
 use super::feature::Arm64AsidWidth;
+use super::hypervisor::{arm64_el2_tlbi_ipa, arm64_el2_tlbi_vmid};
 use super::vm::is_kernel_address;
 use crate::counters;
 #[cfg(debug_assertions)]
@@ -1571,9 +1572,16 @@ impl<'a, 'g> LockedAspace<'a, 'g> {
                 self.flush_tlb_entry_for_all_asids(vaddr, terminal);
             }
             ArmAspaceType::Guest => {
+                zr::static_assert!(MMU_GUEST_SIZE_SHIFT <= 52);
+                debug_assert_eq!(vaddr >> 52, 0);
                 let vttbr = arm64_vttbr(asid, self.aspace.tt_phys.load(Ordering::Relaxed));
-                // SAFETY: `vttbr` encodes the valid VMID and stage-2 table address for this guest.
-                let status = unsafe { bindings::arm64_el2_tlbi_ipa(vttbr, vaddr, terminal) };
+                // SAFETY: `ArmArchVmAspace::arch_set_asid` requires EL2h execution with `FEAT_VHE`
+                // and a non-zero VMID fitting `VTCR_EL2.VS`; guest TLB flushes run in the normal
+                // host EL2h environment where `HCR_EL2` is `HCR_EL2_RW | HCR_EL2_E2H |
+                // HCR_EL2_TGE` and no guest `VTTBR_EL2` is active. `vttbr` carries that VMID and
+                // this guest's root Stage-2 table address, and `vaddr` lies within the guest
+                // address space (`< 1 << MMU_GUEST_SIZE_SHIFT <= 1 << 52`).
+                let status = unsafe { arm64_el2_tlbi_ipa(vttbr, vaddr, terminal) };
                 debug_assert_eq!(status, zx_status::sys::ZX_OK);
             }
         }
@@ -1602,9 +1610,12 @@ impl<'a, 'g> LockedAspace<'a, 'g> {
             }
             ArmAspaceType::Guest => {
                 let vttbr = arm64_vttbr(asid, self.aspace.tt_phys.load(Ordering::Relaxed));
-                // SAFETY: `vttbr` encodes this guest aspace's VMID and root Stage-2 table physical
-                // address.
-                let status = unsafe { bindings::arm64_el2_tlbi_vmid(vttbr) };
+                // SAFETY: `ArmArchVmAspace::arch_set_asid` requires EL2h execution with `FEAT_VHE`
+                // and a non-zero VMID fitting `VTCR_EL2.VS`; guest TLB flushes run in the normal
+                // host EL2h environment where `HCR_EL2` is `HCR_EL2_RW | HCR_EL2_E2H |
+                // HCR_EL2_TGE` and no guest `VTTBR_EL2` is active. `vttbr` carries that VMID and
+                // this guest's root Stage-2 table address.
+                let status = unsafe { arm64_el2_tlbi_vmid(vttbr) };
                 debug_assert_eq!(status, zx_status::sys::ZX_OK);
             }
         }

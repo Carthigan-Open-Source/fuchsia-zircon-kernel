@@ -661,6 +661,16 @@ mod preempt_disable_tests {
             expect_true!(should_clear);
             mutex.assert_held();
             expect_false!(preemption_state.preempt_is_enabled());
+
+            // Exercise the inactive timeslice extension fast path before activating it below.
+            {
+                let _apd = AutoPreemptDisabler::new();
+                expect_eq!(1, preemption_state.preempt_disable_count());
+                expect_false!(preemption_state.preempt_is_enabled());
+            }
+            expect_eq!(0, preemption_state.preempt_disable_count());
+            expect_false!(preemption_state.preempt_is_enabled());
+
             expect_false!(preemption_state.evaluate_timeslice_extension());
             expect_false!(preemption_state.preempt_is_enabled());
 

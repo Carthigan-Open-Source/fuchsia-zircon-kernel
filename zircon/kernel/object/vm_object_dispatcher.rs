@@ -4,11 +4,8 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-use super::dispatcher::DispatcherOps;
+use super::dispatcher::{Dispatcher, DispatcherOps, free_exposed};
 use super::handle::KernelHandle;
-use super::vm_object_dispatcher_ffi::{
-    cpp_vm_object_dispatcher_as_child_observer, cpp_vm_object_dispatcher_create,
-};
 use crate::counters::define_kcounter;
 use crate::ksync_kernel::TrackedCriticalMutex;
 use crate::user_copy::{UserInOutPtr, UserInPtr, UserOutPtr};
@@ -16,16 +13,16 @@ use crate::vm::arch_vm_aspace::ArchMmuFlags;
 use crate::vm::stream_size_manager::{Operation as StreamSizeManagerOperation, StreamSizeManager};
 use crate::vm::vm_object::{
     CacheOpType, ChildType, EvictionHint, RangeChangeOp, Resizability, SnapshotType, VmObject,
-    VmObjectInterface, VmObjectInterfaceExt, VmObjectReadWriteOptions, VmObjectRef,
-    zx_vmo_lock_state_t,
+    VmObjectChildObserver, VmObjectInterface, VmObjectInterfaceExt, VmObjectReadWriteOptions,
+    VmObjectRef, zx_vmo_lock_state_t,
 };
 use crate::vm::vm_object_paged::VmObjectPaged;
 use boot_options::BootOptions;
 use core::mem::MaybeUninit;
+use core::ptr::NonNull;
 use debug::ltracef;
 use fbl::{Canary, NameArray, RefPtr};
 use ksync::{KMutex, LockToken, guarded};
-use object_constants_rs as object_constants;
 use pin_init::{PinInit, pin_data, pin_init, pinned_drop};
 use zx_status::Status;
 use zx_types::{
@@ -49,18 +46,12 @@ const ZX_INFO_VMO_TYPE_PHYSICAL: u32 = 0;
 define_kcounter!(DISPATCHER_VMO_CREATE_COUNT, "dispatcher.vmo.create", Sum);
 define_kcounter!(DISPATCHER_VMO_DESTROY_COUNT, "dispatcher.vmo.destroy", Sum);
 
-// LINT.IfChange(InitialMutability)
 /// Specifies initial mutability for `VmObjectDispatcher`.
-#[repr(u32)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InitialMutability {
-    Mutable = 0,
-    Immutable = 1,
+    Mutable,
+    Immutable,
 }
-// LINT.ThenChange(//zircon/kernel/object/include/object/vm_object_dispatcher.h:InitialMutability)
-
-zr::static_assert!(core::mem::size_of::<InitialMutability>() == 4);
-zr::static_assert!(core::mem::align_of::<InitialMutability>() == 4);
 
 /// Specifies how a VMO is owned when generating `zx_info_vmo_t`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -73,7 +64,6 @@ pub enum VmoOwnership {
 /// Internal state of a `VmObjectDispatcher`.
 #[guarded]
 #[pin_data(PinnedDrop)]
-#[repr(C)]
 pub struct VmObjectDispatcherState {
     canary: Canary<{ fbl::magic(b"VMOD") }>,
     // Indicates whether the VMO was immutable at creation time.
@@ -92,22 +82,25 @@ pub struct VmObjectDispatcherState {
     stream_size_mgr: Option<RefPtr<StreamSizeManager>>,
     #[mutex]
     lock: KMutex<TrackedCriticalMutex>,
+    /// Embedded child observer registered with `vmo` in `create_with_ssm` and cleared in
+    /// `on_zero_handles` and `destroy_deferred`.
+    #[pin]
+    child_observer: VmObjectChildObserver,
 }
-
-zr::static_assert_size_and_align!(
-    VmObjectDispatcherState,
-    object_constants::kVmObjectDispatcherStateSize,
-    object_constants::kVmObjectDispatcherStateAlign,
-);
 
 impl VmObjectDispatcherState {
     /// Initializes a `VmObjectDispatcherState`.
-    pub fn init(
-        _dispatcher: *const VmObjectDispatcher,
+    fn init(
         vmo: RefPtr<VmObject>,
         stream_size_mgr: Option<RefPtr<StreamSizeManager>>,
         initial_mutability: InitialMutability,
     ) -> impl PinInit<Self, core::convert::Infallible> {
+        // SAFETY: `child_observer` is embedded inside `VmObjectDispatcherState` inside a pinned
+        // `VmObjectDispatcher` allocated via `allocate_exposed`, and is unregistered in
+        // `VmObjectDispatcher::on_zero_handles` and `VmObjectDispatcher::destroy_deferred` before
+        // destruction.
+        let child_observer =
+            unsafe { VmObjectChildObserver::new(VmObjectDispatcher::on_zero_child_observer) };
         pin_init!(Self {
             canary: {
                 DISPATCHER_VMO_CREATE_COUNT.add(1);
@@ -117,6 +110,7 @@ impl VmObjectDispatcherState {
             vmo,
             stream_size_mgr: stream_size_mgr.into(),
             lock <- KMutex::init(),
+            child_observer,
         })
     }
 }
@@ -132,11 +126,10 @@ impl PinnedDrop for VmObjectDispatcherState {
     }
 }
 
-crate::object::dispatcher::impl_dispatcher_facade_with_state!(
+crate::object::dispatcher::define_dispatcher!(
     pub struct VmObjectDispatcher,
     VmObjectDispatcherState,
-    ZX_OBJ_TYPE_VMO,
-    object_constants::kVmObjectDispatcherStateOffset
+    ZX_OBJ_TYPE_VMO
 );
 
 impl VmObjectDispatcher {
@@ -254,6 +247,66 @@ impl VmObjectDispatcher {
         ZX_DEFAULT_VMO_RIGHTS
     }
 
+    /// Destroys and frees a [`VmObjectDispatcher`] from [`Dispatcher::destroy_deferred`].
+    ///
+    /// Clears `self.vmo()`'s child observer through a shared `&Self` before dropping and freeing
+    /// storage so concurrent [`VmObject::notify_zero_children`] callbacks cannot observe an active
+    /// `&mut Self` or a freed dispatcher (even if a caller bypassed `on_zero_handles` via
+    /// [`KernelHandle::release`]).
+    ///
+    /// # Safety
+    ///
+    /// - `ptr` must be the offset-0 `Dispatcher` pointer of a uniquely owned (`refcount == 0`),
+    ///   unqueued `VmObjectDispatcher` allocated via `allocate_exposed`, and is consumed by this
+    ///   call.
+    /// - The calling CPU's current `Thread` pointer must be initialized (after
+    ///   `construct_first_thread` / `create_idle_thread`) in blockable thread context
+    ///   (`!blocking_disallowed()`), with interrupts enabled once the scheduler is active on the
+    ///   calling CPU, and holding no spinlocks, `ChainLockTransaction`, or locks conflicting with
+    ///   `VmObjectDispatcher` teardown (including `VmObject::ChildObserverLock`).
+    /// - Any `DeferredDeleteScope` installed on the calling thread must have no aliasing Rust
+    ///   references (`&` or `&mut`), since dropping `VmObjectDispatcherState` may transitively
+    ///   drop deferred-deletion `RefPtr`s (such as `VmObject`) and enqueue them via
+    ///   [`fbl::Recyclable::recycle`].
+    #[inline(never)]
+    pub(super) unsafe fn destroy_deferred(ptr: NonNull<Dispatcher>) {
+        let raw = NonNull::<Self>::with_exposed_provenance(ptr.addr());
+        {
+            // SAFETY: `raw` is a live, uniquely owned `VmObjectDispatcher` at `ref_count == 0`
+            // whose destruction has not yet formed `&mut Self`.
+            let this = unsafe { raw.as_ref() };
+            // SAFETY: Passing null clears the child observer under `CHILD_OBSERVER_LOCK` and waits
+            // for any in-flight `on_zero_child_observer` callback to return.
+            unsafe {
+                this.vmo().set_child_observer(core::ptr::null());
+            }
+        }
+        // SAFETY: Clearing the child observer under `CHILD_OBSERVER_LOCK` guarantees no concurrent
+        // `on_zero_child_observer` callback remains in flight or can start on `raw`; `raw` was
+        // allocated via `allocate_exposed::<Self>()`, and per `# Safety` the caller satisfies the
+        // execution-context, lock, and unaliased-`DeferredDeleteScope` preconditions required by
+        // `free_exposed`.
+        unsafe { free_exposed(raw) };
+    }
+
+    /// Callback invoked by `VmObject::notify_zero_children` via the embedded
+    /// [`VmObjectChildObserver`].
+    ///
+    /// # Safety
+    ///
+    /// `observer` must point to the `child_observer` field of a live [`VmObjectDispatcher`]
+    /// allocated via `allocate_exposed`.
+    unsafe fn on_zero_child_observer(observer: *const VmObjectChildObserver) {
+        let offset = core::mem::offset_of!(Self, state)
+            + core::mem::offset_of!(VmObjectDispatcherState, child_observer);
+        let disp_ptr =
+            core::ptr::with_exposed_provenance::<Self>(observer.addr().wrapping_sub(offset));
+        // SAFETY: Caller guarantees `observer` points to `child_observer` inside a live
+        // `VmObjectDispatcher` allocated via `allocate_exposed`, so `disp_ptr` carries exposed
+        // full-allocation provenance over `Self`.
+        unsafe { (*disp_ptr).on_zero_child() };
+    }
+
     /// Creates a `VmObjectDispatcher` wrapping `vmo` and an optional `StreamSizeManager`.
     pub fn create_with_ssm(
         vmo: &VmObject,
@@ -261,32 +314,20 @@ impl VmObjectDispatcher {
         initial_mutability: InitialMutability,
     ) -> Result<(KernelHandle<Self>, zx_rights_t), Status> {
         let vmo_ref = RefPtr::from_ref(vmo);
-        let raw_ssm = match stream_size_manager.clone() {
-            Some(ssm) => RefPtr::into_raw(ssm).cast_mut(),
-            None => core::ptr::null_mut(),
-        };
-        let raw_vmo = VmObject::into_raw(vmo_ref).cast();
-        // SAFETY: `raw_vmo` and `raw_ssm` transfer ownership of their reference counts to
-        // `cpp_vm_object_dispatcher_create`, which initializes `handle_out` on `ZX_OK`.
-        let new_handle = unsafe {
-            KernelHandle::create(|handle_out| {
-                cpp_vm_object_dispatcher_create(raw_vmo, raw_ssm, initial_mutability, handle_out)
-            })
-        }?;
+        let disp = Self::alloc_with_state(ZX_VMO_ZERO_CHILDREN, |_, _| {
+            VmObjectDispatcherState::init(vmo_ref, stream_size_manager.clone(), initial_mutability)
+        })?;
+        let new_handle = KernelHandle::new(disp);
 
         let disp = new_handle.dispatcher();
-        // SAFETY: `RefPtr::as_ptr(disp)` is a non-null pointer to a live `VmObjectDispatcher`
-        // with provenance covering the enclosing C++ allocation.
-        // `cpp_vm_object_dispatcher_as_child_observer` returns the `VmObjectChildObserver`
-        // embedded in `disp`, which lives as long as `disp`. Its `OnZeroChild()` only calls
-        // `on_zero_child`, which may run concurrently under `ChildObserverLock` on a live
-        // dispatcher. `disp` is live until the observer is cleared: `new_handle` keeps it alive,
-        // and `on_zero_handles` clears the observer when the last handle is closed, before `disp`
-        // can be destroyed.
+        // SAFETY: `child_observer` is structurally pinned inside `disp` (allocated via
+        // `allocate_exposed`), `on_zero_child_observer` only calls `on_zero_child` (safe to run
+        // concurrently under `ChildObserverLock` on a live dispatcher), and both `on_zero_handles`
+        // (when the last handle closes) and `destroy_deferred` (before `free_exposed` forms
+        // `&mut Self`, even if `KernelHandle::release` bypassed `on_zero_handles`) clear the
+        // observer before `disp` can be destroyed.
         unsafe {
-            let observer =
-                cpp_vm_object_dispatcher_as_child_observer(RefPtr::as_ptr(disp).cast_mut());
-            disp.vmo().set_child_observer(observer);
+            disp.vmo().set_child_observer(core::ptr::from_ref(&disp.state().child_observer));
         }
 
         disp.vmo().set_user_stream_size(stream_size_manager);
@@ -381,12 +422,15 @@ impl VmObjectDispatcher {
     }
 
     /// Invoked when the last handle to this dispatcher is closed.
+    // Not inlined: acquiring `CHILD_OBSERVER_LOCK` via `set_child_observer` would otherwise inline
+    // into `Dispatcher::visit<OnZeroHandles>`, forcing a stack frame on every dispatcher kind.
+    #[inline(never)]
     pub fn on_zero_handles(&self) {
         // Clear when handle count reaches zero rather in the destructor because we're retaining a
         // VmObject that might call back into `self` via VmObjectChildObserver when it's destroyed.
         // SAFETY: Passing null clears the child observer.
         unsafe {
-            self.vmo().set_child_observer(core::ptr::null_mut());
+            self.vmo().set_child_observer(core::ptr::null());
         }
     }
 
@@ -1115,10 +1159,36 @@ mod tests {
         ));
         unittest::expect_eq!(disp.poll_signals() & ZX_VMO_ZERO_CHILDREN, 0);
 
-        // Destroying the last child makes the VMO call `OnZeroChild()` on the observer embedded in
-        // the dispatcher, which has to find its way back to `disp` to assert the signal.
+        // Destroying the last child makes the VMO call `on_zero_child()` on the observer embedded
+        // in the dispatcher, which has to find its way back to `disp` to assert the signal.
         drop(child_vmo);
         unittest::expect_eq!(disp.poll_signals() & ZX_VMO_ZERO_CHILDREN, ZX_VMO_ZERO_CHILDREN);
+    }
+
+    /// Verifies releasing a `VmObjectDispatcher` still clears the VMO's child observer.
+    #[test]
+    fn test_vm_object_dispatcher_release_clears_child_observer() {
+        let paged_vmo = unittest::unwrap_ok!(VmObjectPaged::create(0, 0, page::SIZE as u64));
+        let (handle, _) = unittest::unwrap_ok!(VmObjectDispatcher::create(
+            paged_vmo.vmo(),
+            page::SIZE as u64,
+            InitialMutability::Mutable,
+        ));
+        let child_vmo = unittest::unwrap_ok!(handle.dispatcher().create_child(
+            zx_types::ZX_VMO_CHILD_SNAPSHOT,
+            0,
+            page::SIZE as u64,
+            true
+        ));
+        unittest::expect_true!(paged_vmo.vmo().is_child_observer_valid());
+
+        // Bypass `on_zero_handles` by releasing the `RefPtr` from `KernelHandle` and dropping it.
+        drop(handle.release());
+        unittest::expect_false!(paged_vmo.vmo().is_child_observer_valid());
+
+        // Dropping the last child triggers `notify_zero_children`; it must not touch the freed
+        // dispatcher.
+        drop(child_vmo);
     }
 
     /// Tests set_size and set_stream_size on VmObjectDispatcher.

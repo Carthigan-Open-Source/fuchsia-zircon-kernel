@@ -6,6 +6,9 @@
 
 //! Dispatch of the physboot driver handoff to the platform's drivers.
 
+use phys_handoff::{ArchHandoff, ArmGicDriver};
+use stdbind::Optional;
+
 use crate::amlogic_rng::amlogic_rng_init;
 use crate::amlogic_s912_hdcp::amlogic_s912_hdcp_init;
 use crate::arm_generic_timer::{arm_generic_timer_init, arm_generic_timer_init_post_vm};
@@ -23,7 +26,6 @@ use crate::power_motmot::motmot_power_init_early;
 use crate::psci::psci_init;
 use crate::qcom_rng::qcom_rng_init;
 use crate::sst_timer::sst_timer_init;
-use phys_handoff::{ArchHandoff, ArmGicDriver, Optional};
 
 /// Early driver initialization from the handoff: GIC, generic 32-bit watchdog, ARM generic timer,
 /// PSCI, and platform power drivers, each only if physboot handed off a configuration for it.

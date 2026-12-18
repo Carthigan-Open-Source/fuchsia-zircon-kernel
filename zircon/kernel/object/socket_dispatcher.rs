@@ -6,11 +6,10 @@
 
 use super::dispatcher::{
     DispatcherOps, PeerHolder, PeerHolderMuClass, PeeredState, PeeredStateMuGuard,
-    impl_peered_dispatcher_facade_with_state,
+    define_peered_dispatcher,
 };
 use super::handle::KernelHandle;
 use super::mbuf::MBufChain;
-use super::socket_dispatcher_ffi::cpp_socket_dispatcher_create;
 use crate::counters::define_kcounter;
 use crate::ksync_kernel::TrackedCriticalMutex;
 use crate::user_copy::{UserInPtr, UserOutPtr};
@@ -19,9 +18,6 @@ use core::pin::Pin;
 use debug::ltrace_entry;
 use fbl::{Canary, RefPtr};
 use ksync::{KMutex, PhantomMutex, guarded};
-use object_constants_rs::{
-    kSocketDispatcherStateAlign, kSocketDispatcherStateOffset, kSocketDispatcherStateSize,
-};
 use pin_init::{PinInit, pin_data, pin_init, pinned_drop};
 use zx_status::Status;
 use zx_types::{
@@ -35,12 +31,6 @@ use zx_types::{
 const ALLOWED_SIGNALS: u32 = ZX_USER_SIGNAL_ALL;
 
 const LOCAL_TRACE: u32 = 0;
-
-zr::static_assert_size_and_align!(
-    SocketDispatcherState,
-    kSocketDispatcherStateSize,
-    kSocketDispatcherStateAlign,
-);
 
 define_kcounter!(DISPATCHER_SOCKET_CREATE_COUNT, "dispatcher.socket.create", Sum);
 define_kcounter!(DISPATCHER_SOCKET_DESTROY_COUNT, "dispatcher.socket.destroy", Sum);
@@ -119,7 +109,6 @@ pub enum ReadType {
 /// The shared `mu` lock protects all state members below.
 #[guarded]
 #[pin_data(PinnedDrop)]
-#[repr(C)]
 pub struct SocketDispatcherState {
     canary: Canary<{ fbl::magic(b"SOCK") }>,
 
@@ -170,16 +159,15 @@ impl PinnedDrop for SocketDispatcherState {
     }
 }
 
-impl_peered_dispatcher_facade_with_state!(
+define_peered_dispatcher!(
     pub struct SocketDispatcher,
     SocketDispatcherState,
     ZX_OBJ_TYPE_SOCKET,
-    kSocketDispatcherStateOffset,
     allowed_signals: ALLOWED_SIGNALS,
 );
 
 impl SocketDispatcher {
-    /// Creates a new SocketDispatcher pair and returns their kernel handles and rights.
+    /// Creates a new `SocketDispatcher` pair and returns their kernel handles and rights.
     pub fn create(
         flags: u32,
     ) -> Result<(KernelHandle<Self>, KernelHandle<Self>, zx_rights_t), Status> {
@@ -194,13 +182,10 @@ impl SocketDispatcher {
 
         let create_single =
             |holder: RefPtr<PeerHolder<Self>>| -> Result<KernelHandle<Self>, Status> {
-                // SAFETY: `RefPtr::into_raw(holder)` converts the valid reference into a raw
-                // pointer, and `cpp_socket_dispatcher_create` initializes `handle` on success.
-                unsafe {
-                    KernelHandle::create(|out| {
-                        cpp_socket_dispatcher_create(RefPtr::into_raw(holder) as *mut _, flags, out)
-                    })
-                }
+                let disp = Self::alloc_with_state(ZX_SOCKET_WRITABLE, |_, _| {
+                    SocketDispatcherState::init(holder, flags)
+                })?;
+                Ok(KernelHandle::new(disp))
             };
 
         let handle0 = create_single(holder0)?;

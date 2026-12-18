@@ -680,7 +680,7 @@ bazel_test_suite("bazel_tests") {
 }
 
 # Compiles the Rust goldens of the kernel backend against a stubbed kernel
-# environment; its unit tests exercise the generated syscall wrappers.
+# environment; its unit tests check the generated syscall dispatch table.
 rustc_library("zx_test_kernel_rust_goldens") {
   visibility = [ ":*" ]
   testonly = true

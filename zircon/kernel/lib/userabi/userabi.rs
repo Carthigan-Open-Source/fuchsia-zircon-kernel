@@ -9,6 +9,8 @@ pub mod resource;
 pub mod vdso;
 
 pub use elf::{HandoffEnd, HandoffEndElf};
+#[cfg(target_arch = "aarch64")]
+pub use vdso::ARM64_SYSCALL_SPECULATION_BARRIER_SIZE;
 pub use vdso::{VDso, valid_syscall_pc};
 
 use crate::counters::{

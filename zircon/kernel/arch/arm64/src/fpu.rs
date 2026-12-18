@@ -7,9 +7,9 @@
 
 //! arm64 FPU state save and restore for user threads.
 
-use core::mem::offset_of;
+use core::mem::{align_of, offset_of, size_of};
 
-use arm64_thread_bindings::{
+use arm64_asm_bindings::{
     FPSTATE_FFR_OFFSET, FPSTATE_FPCR_OFFSET, FPSTATE_FPSR_OFFSET, FPSTATE_P_REGS_OFFSET,
     FPSTATE_REGS_OFFSET,
 };
@@ -23,10 +23,25 @@ use crate::kernel::thread::{Thread, is_user_thread};
 
 const LOCAL_TRACE: u32 = 0;
 
-/// Saved FPU state (`struct fpstate`).
-type Fpstate = arm64_thread_bindings::fpstate;
+/// Saved FPU and SVE predicate state (`FPSTATE_*` offsets in `<arch/arch_thread.h>`).
+///
+/// Aligned to 16 bytes for optimal vector load/store instructions in `fpu_asm.S`.
+#[repr(C, align(16))]
+pub(super) struct Fpstate {
+    pub regs: [u64; 64],
+    pub fpcr: u32,
+    pub fpsr: u32,
+
+    // SVE extensions (assuming 128-bit VL max for context save).
+    /// 32 bytes for P0-P15 (16 regs * 2 bytes each).
+    pub p_regs: [u16; 16],
+    /// First-fault register (2 bytes used, 2 bytes allocated; 6 bytes trailing struct padding).
+    pub ffr: u16,
+}
 
 // fpu_asm.S reaches the fields at these offsets.
+zr::static_assert!(size_of::<Fpstate>() == 560);
+zr::static_assert!(align_of::<Fpstate>() == 16);
 zr::static_assert!(offset_of!(Fpstate, regs) == FPSTATE_REGS_OFFSET as usize);
 zr::static_assert!(offset_of!(Fpstate, fpcr) == FPSTATE_FPCR_OFFSET as usize);
 zr::static_assert!(offset_of!(Fpstate, fpsr) == FPSTATE_FPSR_OFFSET as usize);

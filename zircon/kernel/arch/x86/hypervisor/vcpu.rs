@@ -421,8 +421,11 @@ impl Vcpu {
         // SAFETY: Only the pointer to the VCPU moves, not the VCPU, and the `UniquePtr` is pinned
         // again below. `Recyclable for Vcpu` frees the VCPU as a `kalloc::Box` after running
         // `teardown_shared`.
-        let vcpu =
-            unsafe { UniquePtr::from_raw(kalloc::Box::into_raw(Pin::into_inner_unchecked(vcpu))) };
+        let vcpu = unsafe {
+            UniquePtr::from_raw(
+                kalloc::Box::into_raw_with_allocator(Pin::into_inner_unchecked(vcpu)).0,
+            )
+        };
         // Capture root allocation provenance before pinning/borrowing so long-lived thread
         // callbacks and VMX `HOST_RSP` do not round-trip through `UniquePtr::deref`.
         let vcpu_ptr = UniquePtr::as_ptr(&vcpu);

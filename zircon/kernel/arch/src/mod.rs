@@ -503,7 +503,7 @@ pub unsafe fn get_current_compiler_thread_pointer() -> *mut u8 {
 ///   holds either null or an `align_of::<Thread>()`-aligned `Thread` pointer with exposed
 ///   provenance.
 /// - On arm64 and riscv64, `tpidr_el1`/`tp` holds an at-least-8-byte-aligned thread pointer
-///   location (`arch_thread::thread_pointer_location` or the early-boot thread-ABI handoff
+///   location (`ArchThread::sp` or the early-boot thread-ABI handoff
 ///   region), and `tpidr_el1`/`tp` is invariant across the enclosing post-inlining function: this
 ///   function must not execute in the same post-inlining function as a mutating
 ///   [`ops::thread_construct_first`] (before or after), because those reads use

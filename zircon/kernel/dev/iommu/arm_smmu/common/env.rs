@@ -373,8 +373,9 @@ impl SmmuWorker {
     ///
     /// Note: because `init()` captures the address of `Self` into `self.dpc`'s `arg` pointer,
     /// heap allocations of `SmmuWorker` (or structs containing it) should be initialized from the
-    /// root allocation provenance (e.g., `Arc`/`Box::try_new_uninit` + `Box::into_raw` +
-    /// `__pinned_init`) rather than through a reborrowed `DerefMut` pointer.
+    /// root allocation provenance (e.g., `kalloc::Box::try_pin_init`, or `try_new_uninit` +
+    /// `into_raw_with_allocator` + `__pinned_init` for raw/custom smart pointers) rather than
+    /// through a reborrowed `DerefMut` pointer.
     pub(crate) fn init() -> impl pin_init::PinInit<Self, core::convert::Infallible> {
         pin_init::pin_init!(&this in Self {
             dpc: Dpc::new(Self::dpc_thunk, Some(this)),

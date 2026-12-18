@@ -547,24 +547,57 @@ pub fn platform_restore_cntkctl_curr_cpu() {
 /// Suspend the platform timer for the calling CPU.
 ///
 /// It is an error to call this function with interrupts enabled.
-pub fn platform_suspend_timer_curr_cpu() -> Result<(), Status> {
+///
+/// # Safety
+///
+/// Interrupt controller ops must have been registered via `register_interrupt_controller`, and
+/// `arm_generic_timer_init` must have initialized `TIMER_IRQ`.
+pub unsafe fn platform_suspend_timer_curr_cpu() -> Result<(), Status> {
     platform_save_cntkctl_curr_cpu();
+    // Mask before clearing the active timer control register so an error return leaves the
+    // hardware timer enabled.
+    // SAFETY: Caller guarantees interrupt controller ops are registered and `TIMER_IRQ` is
+    // initialized by `arm_generic_timer_init`.
+    unsafe { mask_interrupt(InterruptVector(TIMER_IRQ.load(Ordering::Relaxed)))? };
+    write_ctl(0);
+    Ok(())
+}
+
+/// Restores `CNTKCTL_EL1`, disables the local timer (`CTL == 0`), and unmasks the per-CPU timer
+/// interrupt after a CPU suspend without forcing an immediate oneshot timer interrupt.
+///
+/// Writing `CTL = 0` before unmasking ensures a warm reset's architecturally `UNKNOWN`
+/// `CNT*_CTL`/`CVAL` reset state cannot spuriously assert the level-sensitive PPI. The local timer
+/// remains disabled until the caller reprograms the comparator (for example via
+/// `TimerQueue::update_platform_timer`).
+///
+/// It is an error to call this function with interrupts enabled.
+///
+/// # Safety
+///
+/// Interrupt controller ops must have been registered via `register_interrupt_controller`, and
+/// `arm_generic_timer_init` must have initialized `TIMER_IRQ`.
+pub unsafe fn platform_restore_timer_curr_cpu() -> Result<(), Status> {
+    platform_restore_cntkctl_curr_cpu();
     write_ctl(0);
 
-    // SAFETY: The interrupt controller ops are registered before CPU suspend, and `TIMER_IRQ`
-    // holds the vector chosen by `arm_generic_timer_init`.
-    unsafe { mask_interrupt(InterruptVector(TIMER_IRQ.load(Ordering::Relaxed))) }
+    // SAFETY: Caller guarantees interrupt controller ops are registered and `TIMER_IRQ` is
+    // initialized by `arm_generic_timer_init`.
+    unsafe { unmask_interrupt(InterruptVector(TIMER_IRQ.load(Ordering::Relaxed))) }
 }
 
 /// Resume the platform timer for the calling CPU.
 ///
 /// It is an error to call this function with interrupts enabled.
-pub fn platform_resume_timer_curr_cpu() -> Result<(), Status> {
-    platform_restore_cntkctl_curr_cpu();
-
-    // SAFETY: The interrupt controller ops are registered before CPU resume, and `TIMER_IRQ`
-    // holds the vector chosen by `arm_generic_timer_init`.
-    let _ = unsafe { unmask_interrupt(InterruptVector(TIMER_IRQ.load(Ordering::Relaxed))) };
+///
+/// # Safety
+///
+/// Interrupt controller ops must have been registered via `register_interrupt_controller`, and
+/// `arm_generic_timer_init` must have initialized `TIMER_IRQ`.
+pub unsafe fn platform_resume_timer_curr_cpu() -> Result<(), Status> {
+    // Preserve the historical behavior of kicking the timer even if unmasking fails.
+    // SAFETY: Forwarded from caller.
+    let _ = unsafe { platform_restore_timer_curr_cpu() };
 
     // Kick the timer to get things going again.
     //

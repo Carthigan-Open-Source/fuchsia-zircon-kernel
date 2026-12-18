@@ -4,36 +4,13 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-use super::exceptionate::Exceptionate;
-use super::handle::KernelHandle;
 use super::handle_table::HandleTable;
-use super::job_dispatcher::JobDispatcher;
-use super::process_dispatcher::{ProcessDispatcher, ProcessDispatcherState, ShareableProcessState};
-use super::thread_dispatcher::ThreadDispatcher;
-use crate::arch_rs::ArchExceptionContext;
-use crate::vm::vm_aspace::{ShareOpt, VmAspace};
-use core::mem::MaybeUninit;
-use fbl::{NameArray, RefPtr};
-use zx_types::{ZX_MAX_NAME_LEN, zx_status_t, zx_vaddr_t};
+use super::process_dispatcher::ShareableProcessState;
+use crate::vm::vm_aspace::ShareOpt;
+use fbl::NameArray;
+use zx_types::{ZX_MAX_NAME_LEN, zx_vaddr_t};
 
 unsafe extern "C" {
-    /// Allocates and constructs a `ProcessDispatcher`, initializing `out_handle` with a
-    /// `KernelHandle` owning it.
-    ///
-    /// # Safety
-    ///
-    /// `shareable_state` and `job` must carry acquired reference counts that are transferred to
-    /// the constructor. `name_ptr` must point to `name_len` readable bytes, and `out_handle`
-    /// must point to valid uninitialized storage.
-    pub(super) fn cpp_process_dispatcher_alloc(
-        shareable_state: *mut ShareableProcessState,
-        job: *mut JobDispatcher,
-        name_ptr: *const core::ffi::c_char,
-        name_len: usize,
-        flags: u32,
-        out_handle: *mut MaybeUninit<KernelHandle<ProcessDispatcher>>,
-    ) -> zx_status_t;
-
     /// Allocates a new `ShareableProcessState`, returning an acquired reference or null on OOM.
     pub(super) fn cpp_shareable_process_state_create() -> *mut ShareableProcessState;
 
@@ -123,77 +100,5 @@ unsafe extern "C" {
     /// `cpp_shareable_process_state_initialize` has returned `true`.
     pub(super) fn cpp_shareable_process_state_aspace(
         state: *const ShareableProcessState,
-    ) -> *mut VmAspace;
-}
-
-// Exported FFI functions for C++ callers:
-
-/// Initializes `ProcessDispatcherState` in-place.
-///
-/// # Safety
-///
-/// `state` must point to valid uninitialized memory for `ProcessDispatcherState`.
-/// `shareable_state` and `job` must carry acquired reference counts, and `name_ptr` must point to
-/// `name_len` readable bytes whenever `name_len > 0`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_process_dispatcher_state_init(
-    state: *mut ProcessDispatcherState,
-    disp: &ProcessDispatcher,
-    shareable_state: *mut ShareableProcessState,
-    job: *mut JobDispatcher,
-    name_ptr: *const core::ffi::c_char,
-    name_len: usize,
-    flags: u32,
-) {
-    // SAFETY: The caller transferred reference counts on `shareable_state` and `job`, guarantees
-    // `name_ptr` is readable for `name_len` bytes, and that `state` points to uninitialized
-    // storage of the right size and alignment.
-    unsafe {
-        let shareable_state = RefPtr::from_raw(shareable_state);
-        let job = RefPtr::from_raw(job);
-        let name = zr::slice_from_raw_parts(name_ptr.cast(), name_len);
-        let _ = pin_init::PinInit::__pinned_init(
-            ProcessDispatcherState::init(disp, shareable_state, job, name, flags),
-            state,
-        );
-    }
-}
-
-/// Returns the process's job with an acquired reference count.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_process_dispatcher_job(process: &ProcessDispatcher) -> *mut JobDispatcher {
-    RefPtr::into_raw(process.job().clone()).cast_mut()
-}
-
-/// Returns the process's debug `Exceptionate`.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_process_dispatcher_debug_exceptionate(
-    process: &ProcessDispatcher,
-) -> &Exceptionate {
-    process.debug_exceptionate()
-}
-
-/// Returns a borrowed pointer to the process's `ShareableProcessState`.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_process_dispatcher_shareable_state(
-    process: &ProcessDispatcher,
-) -> *mut ShareableProcessState {
-    RefPtr::as_ptr(&process.state().shareable_state).cast_mut()
-}
-
-/// Notifies attached job debuggers that `thread` is starting `process`.
-///
-/// # Safety
-///
-/// The caller must uphold the [`ProcessDispatcher::on_process_start_for_job_debugger`]
-/// preconditions for `process`, `thread`, and `context`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_process_dispatcher_on_process_start_for_job_debugger(
-    process: &ProcessDispatcher,
-    thread: &ThreadDispatcher,
-    context: &ArchExceptionContext,
-) {
-    // SAFETY: The caller upholds the `ProcessDispatcher::on_process_start_for_job_debugger`
-    // preconditions per this function's `# Safety` contract.
-    unsafe { process.on_process_start_for_job_debugger(thread, context) };
+    ) -> *mut core::ffi::c_void;
 }

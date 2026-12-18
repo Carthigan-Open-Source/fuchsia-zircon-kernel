@@ -317,7 +317,7 @@ TEST(PortStressTest, CancelKeyActiveObserverRace) {
 }
 
 // What matters here is not so much the return values, but that the system doesn't
-// crash as a result of the order. Refer to the diagram at the top of port_dispatcher.h.
+// crash as a result of the order. Refer to the diagram at the top of port_dispatcher.rs.
 TEST(PortTest, AsyncWaitCloseOrder) {
   constexpr uint64_t kEventKey = 1122;
 
@@ -509,7 +509,7 @@ TEST(PortTest, CancelEventKey) {
   }
 
   // We cancel before it is signaled so no packets from |13| are seen.
-  EXPECT_OK(port.cancel(event, 13u));
+  EXPECT_OK(port.cancel_key(0u, 13u));
 
   for (int ix = 0; ix != 2; ++ix) {
     EXPECT_OK(event.signal(0u, ZX_EVENT_SIGNALED));
@@ -533,7 +533,7 @@ TEST(PortTest, CancelEventKey) {
   }
 
   // We cancel after the packet has been delivered.
-  EXPECT_EQ(port.cancel(event, 128u), ZX_ERR_NOT_FOUND);
+  EXPECT_EQ(port.cancel_key(0u, 128u), ZX_ERR_NOT_FOUND);
 
   EXPECT_EQ(wait_count, 2);
   EXPECT_EQ(key_sum, keys[0] + keys[2]);
@@ -555,9 +555,9 @@ TEST(PortTest, CancelEventKeyAfter) {
   EXPECT_OK(ev[1].signal(0u, ZX_EVENT_SIGNALED));
 
   // We cancel after the first two signals and before the third. So it should
-  // test both cases with queued packets and no-yet-fired packets.
-  EXPECT_OK(port.cancel(ev[1], 3u));
-  EXPECT_OK(port.cancel(ev[2], 3u));
+  // test both cases with queued packets and not-yet-fired packets.
+  EXPECT_OK(port.cancel_key(0u, 3u));
+  EXPECT_EQ(port.cancel_key(0u, 3u), ZX_ERR_NOT_FOUND);
 
   EXPECT_OK(ev[2].signal(0u, ZX_EVENT_SIGNALED));
 
@@ -1051,9 +1051,9 @@ TEST(PortTest, EdgeTriggerCancel) {
   ASSERT_OK(event.wait_async(port, key2, ZX_EVENT_SIGNALED, ZX_WAIT_ASYNC_EDGE));
   ASSERT_OK(event.wait_async(port, key3, ZX_EVENT_SIGNALED, ZX_WAIT_ASYNC_EDGE));
 
-  EXPECT_OK(port.cancel(event, key2));
+  EXPECT_OK(port.cancel_key(0u, key2));
   ASSERT_OK(event.signal(0u, ZX_EVENT_SIGNALED));
-  EXPECT_OK(port.cancel(event, key3));
+  EXPECT_OK(port.cancel_key(0u, key3));
 
   zx_port_packet_t packet;
   ASSERT_OK(port.wait(zx::time::infinite(), &packet));
@@ -1185,7 +1185,7 @@ TEST(PortStressTest, WaitSignalCancel) {
   // This tests a race that existed between the port observer
   // removing itself from the event and the cancellation logic which is
   // also working with the same internal object. The net effect of the
-  // bug is that port_cancel() would fail with ZX_ERR_NOT_FOUND.
+  // bug is that port_cancel_key() would fail with ZX_ERR_NOT_FOUND.
   //
   // When running on real hardware or KVM-accelerated emulation
   // a good number to set for kStressCount is 50000000.
@@ -1207,7 +1207,7 @@ TEST(PortStressTest, WaitSignalCancel) {
         break;
       }
 
-      *return_status = port->cancel(*event, key);
+      *return_status = port->cancel_key(0u, key);
       if (*return_status != ZX_OK) {
         break;
       }
@@ -1648,43 +1648,6 @@ TEST(PortTest, WaitNullPacket) {
 
   // Passing null packet pointer returns ZX_ERR_INVALID_ARGS.
   EXPECT_EQ(zx_port_wait(port.get(), ZX_TIME_INFINITE, nullptr), ZX_ERR_INVALID_ARGS);
-}
-
-TEST(PortTest, CancelWrongType) {
-  zx::event event;
-  ASSERT_OK(zx::event::create(0u, &event));
-
-  zx::event source;
-  ASSERT_OK(zx::event::create(0u, &source));
-
-  // Passing non-port handle to zx_port_cancel returns ZX_ERR_WRONG_TYPE.
-  EXPECT_EQ(zx_port_cancel(event.get(), source.get(), 0u), ZX_ERR_WRONG_TYPE);
-}
-
-TEST(PortTest, CancelAccessDenied) {
-  zx::port port;
-  ASSERT_OK(zx::port::create(0u, &port));
-
-  zx::event event;
-  ASSERT_OK(zx::event::create(0u, &event));
-
-  // 1. Port lacks WRITE
-  zx::port reduced_port;
-  ASSERT_OK(port.duplicate(ZX_DEFAULT_PORT_RIGHTS & ~ZX_RIGHT_WRITE, &reduced_port));
-  EXPECT_EQ(reduced_port.cancel(event, 0u), ZX_ERR_ACCESS_DENIED);
-
-  // 2. Source lacks WAIT
-  zx::event reduced_event;
-  ASSERT_OK(event.duplicate(ZX_DEFAULT_EVENT_RIGHTS & ~ZX_RIGHT_WAIT, &reduced_event));
-  EXPECT_EQ(port.cancel(reduced_event, 0u), ZX_ERR_ACCESS_DENIED);
-}
-
-TEST(PortTest, CancelBadSourceHandle) {
-  zx::port port;
-  ASSERT_OK(zx::port::create(0u, &port));
-
-  // Passing ZX_HANDLE_INVALID returns ZX_ERR_BAD_HANDLE.
-  EXPECT_EQ(port.cancel(*zx::unowned_event(ZX_HANDLE_INVALID), 0u), ZX_ERR_BAD_HANDLE);
 }
 
 TEST(PortTest, CancelKeyWrongType) {

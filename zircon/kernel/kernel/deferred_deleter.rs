@@ -126,7 +126,7 @@ const ALIGN_MASK: usize = 0b111;
 /// live, uniquely owned (`refcount == 0`) object of the concrete type identified by that tag.
 ///
 /// For [`DeferredDeleteKind::Dispatcher`] the pointer is the offset-0 `Dispatcher` address of a
-/// concrete C++ dispatcher allocation (whose provenance was exposed by `rust_dispatcher_init`).
+/// concrete dispatcher allocation created via `allocate_exposed`.
 ///
 /// For [`DeferredDeleteKind::VmObject`] the pointer is the offset-0 `VmObject` base-subobject
 /// pointer of a live, initialized heap-allocated `VmObjectPaged` or `VmObjectPhysical` (allocated
@@ -152,7 +152,7 @@ const UNQUEUED: Option<TaggedEntry> = Some(NonNull::without_provenance(NonZeroUs
 #[repr(usize)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DeferredDeleteKind {
-    /// Concrete C++ dispatcher object whose offset-0 `Dispatcher` is queued and destroyed by
+    /// Concrete dispatcher object whose offset-0 `Dispatcher` is queued and destroyed by
     /// `DispatcherKind` via [`Dispatcher::destroy_deferred`].
     Dispatcher = 0,
     /// `VmObject` (`VmObjectPaged` or `VmObjectPhysical`) destroyed via
@@ -626,9 +626,9 @@ unsafe fn current_syscall_root() -> (
 /// Root-only counterpart of [`enter_raw`] for the syscall path, where no scope can already be
 /// active: user mode is only entered with no scope installed, and a thread cannot nest syscalls.
 /// The nesting check of [`enter_raw`] is therefore only a `debug_assert!` here. Keeping the scope
-/// in `Thread` rather than on the `#[inline(always)]` `do_syscall` frame also keeps every
-/// `wrapper_*` function free of an address-escaping stack local, which would force a SafeStack
-/// unsafe-stack frame on x86-64 and defeat the tail call into `do_syscall_post`.
+/// in `Thread` rather than on `syscall_dispatch`'s stack frame also keeps `syscall_dispatch` free
+/// of an address-escaping stack local, which would otherwise force a SafeStack unsafe-stack frame
+/// on x86-64.
 ///
 /// # Safety
 ///
@@ -725,8 +725,8 @@ pub(crate) unsafe fn try_leave_empty_syscall_root()
 /// the calling thread pointer.
 ///
 /// Marked `#[inline(always)]` so the syscall postamble's out-of-line slow path
-/// (`do_syscall_post_drain`) flattens the drain loop, root-scope detach, and syscall exit into a
-/// single frame with no extra per-CPU thread loads. Only `thread_slot` is cleared on detach; see
+/// (`drain_syscall_root`) flattens the drain loop and root-scope detach into a single frame with
+/// no extra per-CPU thread loads. Only `thread_slot` is cleared on detach; see
 /// [`DeferredDeleteScope`] for the stale `tail`.
 ///
 /// # Safety
@@ -755,12 +755,12 @@ pub(crate) unsafe fn drain_and_leave_syscall_root(
         let thread_slot = deferred_delete_slot_on(current);
         (scope, thread_slot)
     };
-    // SAFETY: Caller guarantees the current `Thread` pointer is initialized on this CPU, `scope`
-    // is installed as the outermost scope on the calling thread with `first_entry` at its head and
-    // no aliasing Rust references (`&` or `&mut`), in blockable thread context, with interrupts
-    // enabled (once the scheduler is active on the calling CPU) and no spinlocks,
+    // SAFETY: Caller guarantees `current` is the calling CPU's initialized, valid, live `Thread`
+    // in blockable thread context, `scope` is installed as the outermost scope on the calling
+    // thread with `first_entry` at its head and no aliasing Rust references (`&` or `&mut`), and
+    // interrupts are enabled (once the scheduler is active on the calling CPU) with no spinlocks,
     // `ChainLockTransaction`, or conflicting locks held.
-    unsafe { drain_scope_from_first(scope, first_entry) };
+    unsafe { drain_scope_from_first(current, scope, first_entry) };
     // SAFETY: `drain_scope_from_first` leaves `scope` installed in `thread_slot` and returns once
     // `head` is `None`. Only `thread_slot` is cleared; the syscall root scope is never nested and
     // is re-initialized on the next `enter_syscall_root`.
@@ -953,9 +953,9 @@ pub(crate) unsafe fn drain_and_detach_current() {
 /// * `ptr` is at least 8-byte aligned (`(ptr.addr().get() & ALIGN_MASK) == 0`).
 /// * `ptr` points to a live, uniquely owned (`refcount == 0`) object of the concrete type
 ///   identified by `kind`, so that the returned entry upholds the [`TaggedEntry`] safety invariant:
-///   - For `Dispatcher`, `ptr` is the offset-0 `Dispatcher` address of a concrete C++ dispatcher
-///     allocation (whose provenance was exposed by `rust_dispatcher_init`); [`destroy_entry`]
-///     later deletes it via [`Dispatcher::destroy_deferred`].
+///   - For `Dispatcher`, `ptr` is the offset-0 `Dispatcher` address of a concrete dispatcher
+///     allocation created via `allocate_exposed`; [`destroy_entry`] later deletes it via
+///     [`Dispatcher::destroy_deferred`].
 ///   - For `VmObject`, `ptr` is the offset-0 `VmObject` base-subobject pointer of a live,
 ///     initialized heap-allocated `VmObjectPaged` or `VmObjectPhysical` (allocated via
 ///     `allocate_exposed`), and any concurrent accesses prior to subtype destructor unlinking use
@@ -1121,11 +1121,72 @@ unsafe fn enqueue_without_scope(entry: TaggedEntry, node: NonNull<DeferredDelete
     unsafe { leave_raw(scope_ptr) };
 }
 
+/// Local RAII guard equivalent to [`thread::AutoExpiringPreemptDisabler`] that projects
+/// [`PreemptionState`](thread::PreemptionState) from an already-loaded `current` thread pointer
+/// instead of calling [`thread::current_get`].
+///
+/// Reusing `current` avoids an extra per-CPU current-thread load and callee-saved register in
+/// out-of-line drain frames such as `do_syscall_post_drain`.
+#[must_use = "if unused, the timeslice extension is cleared immediately"]
+struct DrainTimesliceExtension {
+    // Safety invariant: `current` is the calling CPU's initialized, valid, live `Thread` in
+    // blockable thread context (`!blocking_disallowed()`), and remains valid on the same thread
+    // for the guard's lifetime because this type is `!Send + !Sync`.
+    current: *mut thread::Thread,
+    should_clear: bool,
+}
+
+static_assert_not_impl!(DrainTimesliceExtension: Send);
+static_assert_not_impl!(DrainTimesliceExtension: Sync);
+
+impl DrainTimesliceExtension {
+    /// Sets a timeslice extension for `max_deferral_duration` on `current` if one is not already
+    /// present, returning a guard that clears it on drop iff this call installed it.
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure `current` is the calling CPU's initialized, valid, live
+    /// [`Thread`](thread::Thread) in blockable thread context (`!blocking_disallowed()`), and that
+    /// blocking remains allowed on the same thread when the returned guard is dropped.
+    #[inline(always)]
+    unsafe fn new(
+        current: *mut thread::Thread,
+        max_deferral_duration: crate::platform_rs::timer::DurationMono,
+    ) -> Self {
+        debug_assert!(!current.is_null());
+        // SAFETY: Caller guarantees `current` is the calling CPU's valid, live `Thread`.
+        // `Thread::preemption_state_ptr` projects its `PreemptionState` field without forming
+        // `&Thread`, and the temporary `&PreemptionState` ends when `set_timeslice_extension`
+        // returns.
+        let should_clear = unsafe {
+            (*thread::Thread::preemption_state_ptr(current))
+                .set_timeslice_extension(max_deferral_duration.0)
+        };
+        Self { current, should_clear }
+    }
+}
+
+impl Drop for DrainTimesliceExtension {
+    #[inline(always)]
+    fn drop(&mut self) {
+        if self.should_clear {
+            // SAFETY: By the `DrainTimesliceExtension` safety invariant and `!Send + !Sync`,
+            // `self.current` is still the calling CPU's valid, live `Thread` in blockable thread
+            // context. `Thread::preemption_state_ptr` projects its `PreemptionState` field without
+            // forming `&Thread`.
+            unsafe {
+                (*thread::Thread::preemption_state_ptr(self.current)).clear_timeslice_extension();
+            }
+        }
+    }
+}
+
 /// Core iterative drain loop shared by [`drain_and_leave_syscall_root`],
 /// [`drain_and_detach_installed`], and [`drain_installed`].
 ///
 /// Starts directly from the already-loaded `first_entry` so callers do not pay for a second `head`
-/// load and null check before destroying the first object. `scope` remains registered on the
+/// load and null check before destroying the first object, and reuses the caller's `current`
+/// thread pointer for timeslice-extension setup and teardown. `scope` remains registered on the
 /// calling thread throughout the loop so any objects dropped inside destructors are appended to
 /// the tail of `scope` and destroyed in subsequent iterations.
 ///
@@ -1133,15 +1194,51 @@ unsafe fn enqueue_without_scope(entry: TaggedEntry, node: NonNull<DeferredDelete
 ///
 /// The caller must ensure:
 ///
-/// * The calling CPU's current `Thread` pointer is initialized (after `construct_first_thread` /
-///   `create_idle_thread`) in blockable thread context (`!blocking_disallowed()`).
+/// * `current` is the calling CPU's initialized, valid, live [`Thread`](thread::Thread) (after
+///   `construct_first_thread` / `create_idle_thread`) in blockable thread context
+///   (`!blocking_disallowed()`).
 /// * `scope` is installed on the calling thread without aliasing Rust references (`&` or `&mut`),
 ///   and `scope.head` currently holds `Some(first_entry)` where `first_entry` upholds the
 ///   [`TaggedEntry`] safety invariant.
 /// * Interrupts are enabled (once the scheduler is active on the calling CPU), and no spinlocks,
 ///   `ChainLockTransaction`, or locks conflicting with queued object destructors are held.
 #[inline(always)]
-unsafe fn drain_scope_from_first(scope: NonNull<DeferredDeleteScope>, first_entry: TaggedEntry) {
+unsafe fn drain_scope_from_first(
+    current: *mut thread::Thread,
+    scope: NonNull<DeferredDeleteScope>,
+    first_entry: TaggedEntry,
+) {
+    // SAFETY: Forwarded from caller.
+    unsafe {
+        drain_scope_from_first_with_extension(
+            current,
+            scope,
+            first_entry,
+            thread::AutoExpiringPreemptDisabler::DEFAULT_TIMESLICE_EXTENSION,
+        );
+    }
+}
+
+/// Core iterative drain loop parameterized by the timeslice-extension duration held across the
+/// drain pass.
+///
+/// Production callers invoke [`drain_scope_from_first`] with
+/// [`thread::AutoExpiringPreemptDisabler::DEFAULT_TIMESLICE_EXTENSION`]; kernel unit tests pass
+/// `DurationMono::INFINITE` to verify extension presence deterministically without racing a
+/// 150 us expiry under emulation or sanitizers.
+///
+/// # Safety
+///
+/// Same preconditions as [`drain_scope_from_first`].
+#[inline(always)]
+unsafe fn drain_scope_from_first_with_extension(
+    current: *mut thread::Thread,
+    scope: NonNull<DeferredDeleteScope>,
+    first_entry: TaggedEntry,
+    extension_duration: crate::platform_rs::timer::DurationMono,
+) {
+    debug_assert!(current == thread::current_get());
+    debug_assert!(!current.is_null());
     debug_assert!(
         !crate::arch_rs::blocking_disallowed(),
         "cannot drain deferred object deletions when blocking is disallowed",
@@ -1156,6 +1253,18 @@ unsafe fn drain_scope_from_first(scope: NonNull<DeferredDeleteScope>, first_entr
             || !crate::kernel::scheduler::peek_is_active(crate::arch_rs::curr_cpu_num()),
         "cannot drain deferred object deletions with interrupts disabled once scheduler is active",
     );
+
+    // Amortize timeslice-extension setup and teardown (`PreemptionState` relaxed loads/stores and
+    // pending-preemption checks) across `CriticalMutex` acquisitions (such as `TheHeapLock` in
+    // `sized_free`) performed while draining this scope, reusing `current` to avoid an extra
+    // per-CPU thread load. This saves instructions once a drain performs at least two
+    // `CriticalMutex` acquisitions, trading off extra setup/teardown work on single-acquisition
+    // drains and wider local preemption deferral across destructors (see
+    // `zircon/kernel/docs/deferred_destruction.md`).
+    // SAFETY: Caller guarantees `current` is the calling CPU's initialized, valid, live `Thread`
+    // in blockable thread context (`!blocking_disallowed()`), and this guard is dropped at the end
+    // of this function on the same thread in blockable thread context.
+    let _preempt_disable = unsafe { DrainTimesliceExtension::new(current, extension_duration) };
 
     // SAFETY: `scope` is valid and exclusively accessed by the calling thread.
     let head_slot = unsafe { DeferredDeleteScope::head_slot(scope) };
@@ -1226,14 +1335,14 @@ unsafe fn drain_and_detach_installed(
     scope: NonNull<DeferredDeleteScope>,
     first_entry: TaggedEntry,
 ) {
-    // SAFETY: This function's preconditions are those of `drain_scope_from_first` (initialized
-    // current `Thread`, `scope` installed with `first_entry` at `head` -- which upholds the
-    // `TaggedEntry` invariant -- and no aliasing `&`/`&mut` references, blockable thread context,
-    // interrupts enabled, and no conflicting locks).
-    unsafe { drain_scope_from_first(scope, first_entry) };
-    // SAFETY: `scope` is installed on the calling thread, so the calling CPU's current `Thread`
-    // pointer is initialized.
-    let thread_slot = unsafe { current_deferred_delete_slot() };
+    let current = thread::current_get();
+    // SAFETY: This function's preconditions are those of `drain_scope_from_first` (`current` is
+    // the calling CPU's initialized, valid, live `Thread`, `scope` is installed with `first_entry`
+    // at `head` -- which upholds the `TaggedEntry` invariant -- and no aliasing `&`/`&mut`
+    // references, blockable thread context, interrupts enabled, and no conflicting locks).
+    unsafe { drain_scope_from_first(current, scope, first_entry) };
+    // SAFETY: `current` is the calling CPU's initialized, valid, live `Thread`.
+    let thread_slot = unsafe { deferred_delete_slot_on(current) };
     // SAFETY: Draining leaves `scope` installed in `thread_slot` and returns once `head` is
     // `None`, and the caller guarantees no Rust reference aliases `scope`.
     unsafe { detach_installed_empty(scope, thread_slot) };
@@ -1256,9 +1365,42 @@ unsafe fn drain_and_detach_installed(
 ///   `ChainLockTransaction`, or locks conflicting with queued object destructors are held.
 #[inline(never)]
 unsafe fn drain_installed(scope: NonNull<DeferredDeleteScope>, first_entry: TaggedEntry) {
-    // SAFETY: This function's preconditions are those of `drain_scope_from_first` (every entry
-    // queued on `scope.head` upholds the `TaggedEntry` invariant).
-    unsafe { drain_scope_from_first(scope, first_entry) };
+    let current = thread::current_get();
+    // SAFETY: This function's preconditions are those of `drain_scope_from_first` (`current` is
+    // the calling CPU's initialized, valid, live `Thread`, and every entry queued on `scope.head`
+    // upholds the `TaggedEntry` invariant).
+    unsafe { drain_scope_from_first(current, scope, first_entry) };
+}
+
+/// Test-only helper that drains the calling thread's active [`DeferredDeleteScope`] using an
+/// explicit `extension_duration` (such as `DurationMono::INFINITE`), leaving the scope installed.
+///
+/// # Safety
+///
+/// Same preconditions as [`drain_current`].
+#[cfg(ktest)]
+unsafe fn drain_current_with_extension(
+    extension_duration: crate::platform_rs::timer::DurationMono,
+) {
+    let current = thread::current_get();
+    // SAFETY: Caller guarantees an initialized `Thread` in blockable thread context.
+    let thread_slot = unsafe { deferred_delete_slot_on(current) };
+    // SAFETY: `thread_slot` belongs to the calling thread.
+    let Some(scope) = (unsafe { thread_slot.read() }) else {
+        return;
+    };
+    // SAFETY: `scope` points to the calling thread's installed `DeferredDeleteScope`.
+    let head_slot = unsafe { DeferredDeleteScope::head_slot(scope) };
+    // SAFETY: `head_slot` is initialized and owned by the calling thread.
+    if let Some(first_entry) = unsafe { head_slot.read() } {
+        // SAFETY: Caller guarantees `current` is the calling CPU's initialized `Thread` in
+        // blockable thread context, `scope` is installed on the calling thread with `first_entry`
+        // at its head and no aliasing Rust references (`&` or `&mut`), and interrupts/locks satisfy
+        // the drain preconditions when queued objects are present.
+        unsafe {
+            drain_scope_from_first_with_extension(current, scope, first_entry, extension_duration);
+        }
+    }
 }
 
 /// Returns the embedded [`DeferredDeleteNode`] pointer for a tagged queue `entry`.
@@ -1334,14 +1476,13 @@ unsafe fn destroy_entry(entry: TaggedEntry) {
         x if x == DeferredDeleteKind::Dispatcher as usize => {
             // SAFETY: By the `TaggedEntry` invariant upheld by the caller, a `Dispatcher` tag
             // makes `ptr` the offset-0 `Dispatcher` address of a live, uniquely owned
-            // (`refcount == 0`) concrete C++ dispatcher allocation (whose provenance was exposed by
-            // `rust_dispatcher_init`). This function's preconditions supply the rest of
-            // `destroy_deferred`'s contract verbatim: the node is already unlinked, the calling
-            // CPU's current `Thread` pointer is initialized in blockable thread context with
-            // interrupts enabled (once the scheduler is active on the calling CPU) and no
-            // spinlocks, `ChainLockTransaction`, or conflicting locks held, any installed
-            // `DeferredDeleteScope` has no aliasing Rust references (`&` or `&mut`), and ownership
-            // is consumed here.
+            // (`refcount == 0`) concrete dispatcher allocation created via `allocate_exposed`. This
+            // function's preconditions supply the rest of `destroy_deferred`'s contract verbatim:
+            // the node is already unlinked, the calling CPU's current `Thread` pointer is
+            // initialized in blockable thread context with interrupts enabled (once the scheduler
+            // is active on the calling CPU) and no spinlocks, `ChainLockTransaction`, or
+            // conflicting locks held, any installed `DeferredDeleteScope` has no aliasing Rust
+            // references (`&` or `&mut`), and ownership is consumed here.
             unsafe { Dispatcher::destroy_deferred(ptr.cast::<Dispatcher>()) };
         }
         x if x == DeferredDeleteKind::VmObject as usize => {
@@ -1507,11 +1648,10 @@ pub unsafe extern "C" fn rust_deferred_delete_scope_leave(scope: NonNull<Deferre
 ///
 /// The caller must ensure:
 ///
-/// * `disp` is the valid, 8-byte-aligned offset-0 `Dispatcher` pointer of a concrete C++
-///   dispatcher allocation (whose provenance was exposed by `rust_dispatcher_init`) whose
-///   reference count has reached zero, `node` points to `disp`'s embedded, unqueued
-///   [`DeferredDeleteNode`], and ownership of `disp` and `node` transfers to the deferred deletion
-///   queue.
+/// * `disp` is the valid, 8-byte-aligned offset-0 `Dispatcher` pointer of a concrete dispatcher
+///   allocation created via `allocate_exposed` whose reference count has reached zero, `node`
+///   points to `disp`'s embedded, unqueued [`DeferredDeleteNode`], and ownership of `disp` and
+///   `node` transfers to the deferred deletion queue.
 /// * The calling CPU's current `Thread` pointer is initialized (after `construct_first_thread` /
 ///   `create_idle_thread`) in blockable thread context (`!blocking_disallowed()`), and any
 ///   installed [`DeferredDeleteScope`] has no aliasing Rust references.
@@ -1531,8 +1671,7 @@ pub(crate) unsafe fn enqueue_dispatcher(
     // SAFETY: Upholds the `tag_ptr` preconditions for `DeferredDeleteKind::Dispatcher` (the
     // `VmObject` and `TestObject` requirements apply only to those kinds): caller guarantees
     // `disp` is the valid, 8-byte-aligned, uniquely owned (`refcount == 0`) offset-0 `Dispatcher`
-    // pointer of a concrete C++ dispatcher allocation (whose provenance was exposed by
-    // `rust_dispatcher_init`).
+    // pointer of a concrete dispatcher allocation created via `allocate_exposed`.
     let entry = unsafe { tag_ptr(disp.cast::<u8>(), DeferredDeleteKind::Dispatcher) };
     // SAFETY: Caller transfers unique ownership of `disp` (`entry`) and its embedded unqueued
     // `node`, runs on an initialized `Thread` in blockable thread context, and satisfies
@@ -1602,22 +1741,36 @@ pub(crate) mod tests {
     use zx_status::Status;
     use zx_types::ZX_KOID_INVALID;
 
-    /// Fixed-capacity destruction order recorder used in unit tests without heap allocation.
+    /// Returns `true` iff preemption is disabled solely by a timeslice extension (both hard
+    /// disable counts are zero while `preempt_is_enabled()` is false).
+    fn has_timeslice_extension_only() -> bool {
+        crate::kernel::thread::preempt_disable_count() == 0
+            && crate::kernel::thread::eager_resched_disable_count() == 0
+            && !crate::kernel::thread::preempt_is_enabled()
+    }
+
+    /// Fixed-capacity destruction order and timeslice-extension recorder used in unit tests
+    /// without heap allocation.
     struct OrderLog {
         ids: [usize; 4],
+        /// Whether preemption was deferred solely by a timeslice extension during each destructor.
+        /// Defaults to `false` so unrecorded slots fail closed.
+        has_timeslice_extension: [bool; 4],
         len: usize,
     }
 
     impl OrderLog {
         /// Creates an empty `OrderLog`.
         const fn new() -> Self {
-            Self { ids: [0; 4], len: 0 }
+            Self { ids: [0; 4], has_timeslice_extension: [false; 4], len: 0 }
         }
 
-        /// Appends `id` if capacity remains.
-        fn push(&mut self, id: usize) {
+        /// Appends `id` and whether preemption was deferred solely by a timeslice extension during
+        /// its destructor if capacity remains.
+        fn push(&mut self, id: usize, has_timeslice_extension: bool) {
             if self.len < self.ids.len() {
                 self.ids[self.len] = id;
+                self.has_timeslice_extension[self.len] = has_timeslice_extension;
                 self.len += 1;
             }
         }
@@ -1697,7 +1850,7 @@ pub(crate) mod tests {
                 // SAFETY: Single-threaded test owns `order_log` and no aliasing reference is held
                 // while draining.
                 let log = unsafe { log_ptr.as_mut() };
-                log.push(self.id);
+                log.push(self.id, has_timeslice_extension_only());
             }
         }
     }
@@ -2585,5 +2738,112 @@ pub(crate) mod tests {
             expect_false!(has_active_scope());
             expect_eq!(event.current_handle_count(), 0);
         }
+    }
+
+    /// Verifies drain timeslice extension deferral, balance, and nesting.
+    #[test]
+    fn drain_timeslice_extension_and_nesting() {
+        use crate::kernel::thread::{AutoExpiringPreemptDisabler, preempt_is_enabled};
+        use crate::platform_rs::timer::DurationMono;
+
+        assert_false!(has_active_scope());
+        assert_true!(preempt_is_enabled());
+
+        let destroyed = AtomicUsize::new(0);
+        // Only this thread touches `destroyed`, so `Relaxed` suffices.
+        let destroyed_count = || destroyed.load(Ordering::Relaxed);
+
+        // Verify deterministically (via `DurationMono::INFINITE` to avoid racing a 150 us expiry
+        // under emulation or sanitizers) that destructors run with preemption deferred solely by a
+        // timeslice extension across intervening `TheHeapLock` frees and `Dispatcher` teardown,
+        // and that preemption is restored once draining finishes.
+        {
+            let mut order = OrderLog::new();
+            let order_ptr = NonNull::from_mut(&mut order);
+            let (channel, event) = unwrap_ok!(channel_owning_event_handle());
+            {
+                let mut scope = MaybeUninit::<DeferredDeleteScope>::uninit();
+                // SAFETY: `scope` is fresh stack storage not active on any thread, and `_guard` is
+                // dropped normally at block exit in blockable thread context with interrupts
+                // enabled and no locks held.
+                let _guard = unsafe { DeferredDeleteGuard::enter(&mut scope) };
+
+                let child = ChainNode::new_ref(2, &destroyed, Some(order_ptr), None);
+                let parent = ChainNode::new_ref(1, &destroyed, Some(order_ptr), Some(child));
+                drop(parent);
+                drop(channel);
+                expect_eq!(destroyed_count(), 0);
+                expect_eq!(event.current_handle_count(), 1);
+
+                // SAFETY: Running on an initialized `Thread` in blockable thread context with
+                // interrupts enabled, no conflicting locks held, and no aliasing Rust references to
+                // the active `DeferredDeleteScope`.
+                unsafe { drain_current_with_extension(DurationMono::INFINITE) };
+                expect_true!(preempt_is_enabled());
+            }
+            expect_eq!(destroyed_count(), 2);
+            expect_eq!(event.current_handle_count(), 0);
+            expect_eq!(order.len, 2);
+            expect_eq!(order.ids[0], 1);
+            expect_eq!(order.ids[1], 2);
+            expect_true!(order.has_timeslice_extension[0]);
+            expect_true!(order.has_timeslice_extension[1]);
+            expect_true!(preempt_is_enabled());
+        }
+
+        // Draining through the default 150 us extension path (`DeferredDeleteGuard` exit) without
+        // an outer extension must restore preemption cleanly. Do not assert mid-drain deferral
+        // under 150 us, as the extension could expire under emulation or sanitizers.
+        {
+            let (channel, event) = unwrap_ok!(channel_owning_event_handle());
+            {
+                let mut scope = MaybeUninit::<DeferredDeleteScope>::uninit();
+                // SAFETY: As above; `_guard` is dropped normally at block exit in blockable
+                // thread context with interrupts enabled and no locks held.
+                let _guard = unsafe { DeferredDeleteGuard::enter(&mut scope) };
+
+                let child = ChainNode::new_ref(4, &destroyed, None, None);
+                let parent = ChainNode::new_ref(3, &destroyed, None, Some(child));
+                drop(parent);
+                drop(channel);
+                expect_eq!(destroyed_count(), 2);
+                expect_eq!(event.current_handle_count(), 1);
+            }
+            expect_eq!(destroyed_count(), 4);
+            expect_eq!(event.current_handle_count(), 0);
+            expect_true!(preempt_is_enabled());
+        }
+
+        // Inside an outer timeslice extension, draining must preserve the caller's extension.
+        {
+            let _outer_ext = AutoExpiringPreemptDisabler::new(DurationMono::INFINITE);
+            expect_true!(has_timeslice_extension_only());
+
+            let mut order = OrderLog::new();
+            let order_ptr = NonNull::from_mut(&mut order);
+            let (channel, event) = unwrap_ok!(channel_owning_event_handle());
+            {
+                let mut scope = MaybeUninit::<DeferredDeleteScope>::uninit();
+                // SAFETY: As above; `_guard` is dropped normally at block exit in blockable
+                // thread context with interrupts enabled and no locks held.
+                let _guard = unsafe { DeferredDeleteGuard::enter(&mut scope) };
+
+                let child = ChainNode::new_ref(6, &destroyed, Some(order_ptr), None);
+                let parent = ChainNode::new_ref(5, &destroyed, Some(order_ptr), Some(child));
+                drop(parent);
+                drop(channel);
+            }
+
+            expect_eq!(destroyed_count(), 6);
+            expect_eq!(event.current_handle_count(), 0);
+            expect_eq!(order.len, 2);
+            expect_eq!(order.ids[0], 5);
+            expect_eq!(order.ids[1], 6);
+            expect_true!(order.has_timeslice_extension[0]);
+            expect_true!(order.has_timeslice_extension[1]);
+            expect_true!(has_timeslice_extension_only());
+        }
+        expect_true!(preempt_is_enabled());
+        expect_false!(has_active_scope());
     }
 }

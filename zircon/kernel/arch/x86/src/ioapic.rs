@@ -16,7 +16,7 @@ use crate::ksync_kernel::TrackedSpinlock;
 use crate::vm::arch_vm_aspace::{
     ARCH_MMU_FLAG_PERM_READ, ARCH_MMU_FLAG_PERM_WRITE, ARCH_MMU_FLAG_UNCACHED_DEVICE,
 };
-use crate::vm::vm_aspace::VmAspace;
+use crate::vm::vm_aspace::{Commit, VmAspace};
 #[allow(unused_imports)]
 use core::ffi::c_int;
 use core::fmt::Write;
@@ -266,7 +266,7 @@ pub fn apic_io_init_safe(io_apic_descs: &[IoApicDescriptor], overrides: &[IoApic
                         None,
                         page::SHIFT as u8,
                         crate::kernel::types::PAddr(paddr_page_base),
-                        0,
+                        Commit::No,
                         ARCH_MMU_FLAG_PERM_READ
                             | ARCH_MMU_FLAG_PERM_WRITE
                             | ARCH_MMU_FLAG_UNCACHED_DEVICE,

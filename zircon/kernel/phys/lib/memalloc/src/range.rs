@@ -40,6 +40,26 @@ macro_rules! define_type_enum {
                     $variant = bindings::memalloc_Type::[<k $variant>] as u64,
                 )*
             }
+
+            #[cfg_attr(
+                not(test),
+                expect(dead_code, reason = "only used by algorithm, not yet wired into Pool::init")
+            )]
+            impl $name {
+                /// All variants in declaration order.
+                pub(crate) const ALL: &[Self] = &[$(Self::$variant),*];
+
+                /// Maps a variant to its dense index in `0..Self::COUNT`.
+                pub(crate) const fn index(self) -> usize {
+                    #[repr(usize)]
+                    enum Index {
+                        $($variant,)*
+                    }
+                    match self {
+                        $(Self::$variant => Index::$variant as usize,)*
+                    }
+                }
+            }
         }
     };
 }
@@ -143,6 +163,8 @@ static_assert!(size_of::<Type>() == size_of::<bindings::memalloc_Type>());
 static_assert!(align_of::<Type>() == align_of::<bindings::memalloc_Type>());
 
 impl Type {
+    /// Total number of variants.
+    pub(crate) const COUNT: usize = Self::ALL.len();
     /// Memalloc reserves the discriminant values above 2^32 to enumerate its own types.
     pub const MIN_ALLOCATED_VALUE: u64 = bindings::memalloc_kMinAllocatedTypeValue;
 
@@ -302,23 +324,19 @@ impl Range {
     }
 }
 
-impl PartialOrd for Range {
-    /// Order ranges lexicographically.
+impl Ord for Range {
+    /// Order ranges lexicographically by start address, then size, then [`Type`] discriminant.
     ///
-    /// Comparisons are not type sensitive unless both the start address and size are equal to each
-    /// other, in which case different types yields a `None`.
+    /// When both start and end are equal, the range with the lower [`Type`] discriminant orders
+    /// first.
+    fn cmp(&self, other: &Range) -> Ordering {
+        (self.addr, self.size, self.ty as u64).cmp(&(other.addr, other.size, other.ty as u64))
+    }
+}
+
+impl PartialOrd for Range {
     fn partial_cmp(&self, other: &Range) -> Option<Ordering> {
-        match (self.addr.cmp(&other.addr), self.size.cmp(&other.size)) {
-            (Ordering::Equal, Ordering::Equal) => {
-                if self.ty == other.ty {
-                    Some(Ordering::Equal)
-                } else {
-                    None
-                }
-            }
-            (Ordering::Equal, size_ord) => Some(size_ord),
-            (addr_ord, _) => Some(addr_ord),
-        }
+        Some(self.cmp(other))
     }
 }
 
@@ -733,21 +751,28 @@ mod tests {
         assert_eq!(b.partial_cmp(&a), Some(Ordering::Greater));
     }
 
-    // Identical bounds compare `Equal` if types match, or `None` if types differ.
+    // Identical bounds compare `Equal` if types match, or by `Type` discriminant if types differ.
     //
     // a: [   FreeRam   )
     // b: [   FreeRam   )
     // c: [  Peripheral )
+    // d: [   Kernel    )
     //
-    // a == b
-    // a == c is undefined.
+    // a == b < c < d
     #[test]
     fn range_test_partial_cmp_eq() {
         let a = Range::new(0, 0x1000, Type::FreeRam);
         let b = Range::new(0, 0x1000, Type::FreeRam);
         let c = Range::new(0, 0x1000, Type::Peripheral);
+        let d = Range::new(0, 0x1000, Type::Kernel);
+        assert_eq!(a.cmp(&b), Ordering::Equal);
         assert_eq!(a.partial_cmp(&b), Some(Ordering::Equal));
-        assert_eq!(a.partial_cmp(&c), None);
+        assert_eq!(a.cmp(&c), Ordering::Less);
+        assert_eq!(c.cmp(&a), Ordering::Greater);
+        assert_eq!(a.partial_cmp(&c), Some(Ordering::Less));
+        assert_eq!(c.partial_cmp(&a), Some(Ordering::Greater));
+        assert_eq!(c.cmp(&d), Ordering::Less);
+        assert_eq!(d.cmp(&c), Ordering::Greater);
     }
 
     // [`Range::slice_from_zbi_mem_ranges`] zeroes `reserved`, saturates overflowing lengths, and

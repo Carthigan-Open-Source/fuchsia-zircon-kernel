@@ -7,8 +7,8 @@
 #ifndef ZIRCON_KERNEL_ARCH_RISCV64_INCLUDE_ARCH_RISCV64_H_
 #define ZIRCON_KERNEL_ARCH_RISCV64_INCLUDE_ARCH_RISCV64_H_
 
-// The remaining CSR definitions are those used by C++ and assembly code.  Rust
-// code uses its own definitions in src/arch.rs.
+// CSR definitions used by C++ and assembly code, validated at compile time against the Rust
+// definitions in `//zircon/kernel/arch/riscv64/src/arch.rs`.
 #define RISCV64_CSR_SMODE_BITS (1 << 8)
 
 #define RISCV64_CSR_SSTATUS (0x000 | RISCV64_CSR_SMODE_BITS)
@@ -23,9 +23,8 @@
 
 #define RISCV64_CSR_VTYPE_VILL (1ul << 63)
 
-// LINT.IfChange(riscv64_context_switch_frame)
-// Byte offsets corresponding to the fields of `Riscv64ContextSwitchFrame` in
-// `zircon/kernel/arch/riscv64/src/thread.rs`.
+// Byte offsets corresponding to the fields of `Riscv64ContextSwitchFrame`. Validated at compile
+// time in `//zircon/kernel/arch/riscv64/src/thread.rs`.
 #define CONTEXT_SWITCH_FRAME_OFFSET_RA (0 * 8)
 #define CONTEXT_SWITCH_FRAME_OFFSET_TP (1 * 8)
 #define CONTEXT_SWITCH_FRAME_OFFSET_GP (2 * 8)
@@ -42,13 +41,10 @@
 #define CONTEXT_SWITCH_FRAME_OFFSET_S10 (13 * 8)
 
 #define SIZEOF_CONTEXT_SWITCH_FRAME (14 * 8)
-// LINT.ThenChange(//zircon/kernel/arch/riscv64/src/thread.rs:riscv64_context_switch_frame)
 
 #ifndef __ASSEMBLER__
 
 #include <sys/types.h>
-
-static_assert(SIZEOF_CONTEXT_SWITCH_FRAME % 16u == 0u);
 
 #define __ASM_STR(x) #x
 

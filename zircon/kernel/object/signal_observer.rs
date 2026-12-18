@@ -160,7 +160,7 @@ impl SignalObserver {
         unsafe { *(*observer).triggering_signals.get() }
     }
 
-    // The three callbacks below switch on the packed `SignalObserverType` and forward to the
+    // The two callbacks below switch on the packed `SignalObserverType` and forward to the
     // concrete observer's handler. Concrete handlers deliberately do not reuse the base names on a
     // shared trait so they cannot be mistaken for dynamic overrides.
 
@@ -313,49 +313,6 @@ impl SignalObserver {
             }
         }
     }
-
-    /// Determine if this observer matches the given `port` and `key`.
-    ///
-    /// If `true`, this object will be removed.
-    ///
-    /// WARNING: This is called under `Dispatcher`'s lock.
-    ///
-    /// # Safety
-    ///
-    /// - `observer` must point to the `SignalObserver` base subobject at offset 0 of a valid, live
-    ///   concrete observer matching its packed [`SignalObserverType`], with provenance over the
-    ///   entire concrete observer allocation.
-    /// - The watched `Dispatcher`'s lock must be held by the caller.
-    /// - All preconditions of the concrete observer's key-matching handler (such as
-    ///   `CallbackSignalObserver`'s callback context under `#[cfg(ktest)]`) must hold.
-    #[inline]
-    pub(super) unsafe fn matches_key(observer: *const Self, port: *const c_void, key: u64) -> bool {
-        // Only port observers (and test callback observers) carry a (port, key) identity; every
-        // other observer type never matches.
-        // SAFETY: `observer` is a valid, live `SignalObserver` constructed via `Self::new` and the
-        // caller holds the watched `Dispatcher`'s lock.
-        let observer_type = unsafe {
-            let raw_options = *(*observer).options.get();
-            Self::observer_type(raw_options)
-        };
-        match observer_type {
-            SignalObserverType::Port => {
-                // SAFETY: Caller upholds the `SignalObserver::matches_key` preconditions, and the
-                // packed tag identifies `observer` as the offset-0 base of a live `PortObserver`
-                // with whole-allocation provenance.
-                unsafe { (*observer.cast::<PortObserver>()).matches_key(port, key) }
-            }
-            #[cfg(ktest)]
-            SignalObserverType::Callback => {
-                // SAFETY: Caller upholds the `SignalObserver::matches_key` preconditions
-                // (including `CallbackSignalObserver`'s callback context invariant), and the
-                // packed tag identifies `observer` as the offset-0 base of a live
-                // `CallbackSignalObserver` with whole-allocation provenance.
-                unsafe { (*observer.cast::<CallbackSignalObserver>()).matches_key_impl(port, key) }
-            }
-            SignalObserverType::WaitSignal | SignalObserverType::RootJob => false,
-        }
-    }
 }
 
 /// A [`SignalObserver`] for kernel unit tests that forwards each callback to a function pointer
@@ -367,7 +324,6 @@ pub(super) struct CallbackSignalObserver {
     ctx: Cell<*const c_void>,
     on_match: unsafe fn(*const c_void, zx_signals_t),
     on_cancel: unsafe fn(*const c_void, zx_signals_t),
-    matches_key: unsafe fn(*const c_void, *const c_void, u64) -> bool,
 }
 
 #[cfg(ktest)]
@@ -380,14 +336,12 @@ impl CallbackSignalObserver {
     pub(super) fn new(
         on_match: unsafe fn(*const c_void, zx_signals_t),
         on_cancel: unsafe fn(*const c_void, zx_signals_t),
-        matches_key: unsafe fn(*const c_void, *const c_void, u64) -> bool,
     ) -> Self {
         Self {
             base: SignalObserver::new(SignalObserverType::Callback, 0),
             ctx: Cell::new(core::ptr::null()),
             on_match,
             on_cancel,
-            matches_key,
         }
     }
 
@@ -400,8 +354,7 @@ impl CallbackSignalObserver {
     /// `CallbackSignalObserver`.
     pub(super) fn as_signal_observer_ptr(&self) -> *mut SignalObserver {
         // Every byte mutated through the returned pointer lives inside `UnsafeCell` (`base` and
-        // `ctx`), while `on_match` / `on_cancel` / `matches_key` are only ever read through
-        // `*const Self`.
+        // `ctx`), while `on_match` / `on_cancel` are only ever read through `*const Self`.
         core::ptr::from_ref(self).cast::<SignalObserver>().cast_mut()
     }
 
@@ -439,17 +392,5 @@ impl CallbackSignalObserver {
             let observer = &*this;
             (observer.on_cancel)(observer.ctx.get(), signals);
         }
-    }
-
-    /// Handles key-matching queries dispatched by [`SignalObserver::matches_key`].
-    ///
-    /// # Safety
-    ///
-    /// - The caller must uphold the [`SignalObserver::matches_key`] preconditions.
-    /// - `self.ctx` must satisfy the safety contract of `self.matches_key`.
-    unsafe fn matches_key_impl(&self, port: *const c_void, key: u64) -> bool {
-        // SAFETY: Caller upholds the `SignalObserver::matches_key` and callback context
-        // preconditions.
-        unsafe { (self.matches_key)(self.ctx.get(), port, key) }
     }
 }

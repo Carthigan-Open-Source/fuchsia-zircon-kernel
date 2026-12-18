@@ -30,7 +30,7 @@ use crate::root_resource_filter::root_resource_filter_add_deny_region;
 use crate::vm::arch_vm_aspace::{
     ARCH_MMU_FLAG_PERM_READ, ARCH_MMU_FLAG_PERM_WRITE, ARCH_MMU_FLAG_UNCACHED_DEVICE,
 };
-use crate::vm::vm_aspace::VmAspace;
+use crate::vm::vm_aspace::{Commit, VmAspace};
 use core::ffi::c_void;
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU32, AtomicU64, Ordering};
@@ -684,7 +684,7 @@ unsafe fn map_region(
             None,
             page::SHIFT as u8,
             PAddr(phys_base as usize),
-            0,
+            Commit::No,
             ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE | ARCH_MMU_FLAG_UNCACHED_DEVICE,
         )?
     };

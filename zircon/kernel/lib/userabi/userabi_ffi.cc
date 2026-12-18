@@ -5,6 +5,9 @@
 // https://opensource.org/licenses/MIT
 
 #include <lib/fasttime/internal/abi.h>
+#ifdef __aarch64__
+#include <lib/userabi/vdso-arm64.h>
+#endif
 #include <lib/userabi/vdso-constants.h>
 #include <stddef.h>
 #include <stdio.h>
@@ -40,3 +43,9 @@ static_assert(offsetof(fasttime::internal::TimeValues, _padding) == 43);
 // vdso.rs mirrors this as TIME_VALUES_VMO_NAME.
 static_assert(sizeof(kTimeValuesVmoName) == sizeof("time_values") &&
               __builtin_memcmp(kTimeValuesVmoName, "time_values", sizeof("time_values")) == 0);
+#ifdef __aarch64__
+// LINT.IfChange
+static_assert(ARM64_SYSCALL_SPECULATION_BARRIER_SIZE == 12);
+// LINT.ThenChange(//zircon/kernel/lib/userabi/include/lib/userabi/vdso-arm64.h,
+// //zircon/kernel/lib/userabi/vdso.rs)
+#endif

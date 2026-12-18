@@ -1124,6 +1124,11 @@ impl PageQueues {
                 kprintln!("[pq]: Warning synchronize_with_aging iterated {iterations} times");
             }
             ksync::lock!(let mut guard = self.lock_lock());
+            // If aging is disabled (for example under `AutoVmScannerDisable`), do not advance
+            // `mru_gen` on behalf of an in-flight `peek_isolate` caller.
+            if *guard.fields().aging_disabled {
+                return;
+            }
             // If the LRU queue can be processed, then aging already happened and there's no
             // need to wait for it.
             if self.can_increment_lru_gen_locked(guard.token()) {
@@ -2907,6 +2912,22 @@ impl PageQueues {
         }
     }
 
+    /// Checks if a page is in the failed reclaim queue.
+    ///
+    /// # Safety
+    ///
+    /// The caller must guarantee `page` is owned by a VMO and assigned to this PageQueue for the
+    /// duration of the call.
+    #[cfg(ktest)]
+    pub unsafe fn debug_page_is_failed_reclaim(&self, page: VmPagePtr) -> bool {
+        // SAFETY: Caller guarantees `page` remains a live `VmPage` owned by a VMO for the duration
+        // of the call.
+        let raw = unsafe { page.as_ref() };
+        // SAFETY: Caller guarantees `raw` remains in the `OBJECT` state (so the `object` union arm
+        // is active) across the atomic load.
+        unsafe { raw.get_page_queue_ref() }.load(Ordering::Relaxed) == PageQueue::FAILED_RECLAIM.0
+    }
+
     /// Checks if a page is in the pager backed dirty queue.
     ///
     /// # Safety
@@ -3108,23 +3129,9 @@ impl PageQueues {
         unreachable!("The debug compressor should not be enabled without debug asserts");
         #[cfg(debug_assertions)]
         {
-            let mut uninit_box =
-                kalloc::Box::<super::debug_compressor::DebugCompressor>::try_new_uninit()
+            let compressor =
+                kalloc::Box::try_pin_init(super::debug_compressor::DebugCompressor::init())
                     .expect("Failed to allocate VmDebugCompressor");
-            let slot = uninit_box.as_mut_ptr();
-            // SAFETY: `slot` is a valid, aligned pointer to uninitialized heap storage inside
-            // `uninit_box`. Once wrapped in `Pin<Box<DebugCompressor>>` below and stored in
-            // `self.debug_compressor`, the allocation remains pinned for the lifetime of
-            // `DebugCompressor`.
-            let _ = unsafe {
-                pin_init::PinInit::__pinned_init(
-                    super::debug_compressor::DebugCompressor::init(),
-                    slot,
-                )
-            };
-            // SAFETY: `DebugCompressor::init()` infallibly initialized `slot` in place, and the
-            // box is never moved out of.
-            let compressor = unsafe { Pin::new_unchecked(uninit_box.assume_init()) };
             compressor.init_thread().expect("Failed to initialize debug compressor thread");
             ksync::lock!(let _guard = self.lock_list_lock());
             // SAFETY: `list_lock` is held, providing exclusive access to `self.debug_compressor`,
@@ -3327,6 +3334,7 @@ mod tests {
     use crate::vm::page_state::VmPageState;
     use crate::vm::vm_object_paged::VmObjectPaged;
     use crate::vm_unittests::test_helper::make_uncommitted_pager_vmo;
+    use core::sync::atomic::Ordering;
     use fbl::DoublyLinkedListContainable;
     use page::SIZE as PAGE_SIZE_USIZE;
     use unittest::{assert_true, expect_eq, expect_false, expect_true, unwrap_ok, unwrap_some};
@@ -4394,5 +4402,29 @@ mod tests {
             page_queues.remove(high_priority_page_pointer);
         }
         expect_true!(page_queues.get_reclaim_queue_counts() == ReclaimCounts::default());
+    }
+
+    /// Tests that `synchronize_with_aging` does not advance `mru_gen` while aging is disabled.
+    #[test]
+    fn pq_synchronize_with_aging_disabled() {
+        pin_init::stack_pin_init!(let pq = PageQueues::init());
+        // Drain `lru_gen` down to `NUM_ACTIVE_QUEUES` behind `mru_gen` so `synchronize_with_aging`
+        // cannot exit early via `can_increment_lru_gen_locked`. `PageQueues::init` initializes
+        // `last_age_time` to `ZX_TIME_INFINITE_PAST`, so timeout aging is immediately pending and
+        // `scanner::needs_accessed_scan` is false without triggering an accessed scan.
+        let mru_before = pq.mru_gen.load(Ordering::Relaxed);
+        pq.process_lru_queue(mru_before - NUM_ACTIVE_QUEUES as u64, None);
+        assert_true!(pq.lru_gen.load(Ordering::Relaxed) == mru_before - NUM_ACTIVE_QUEUES as u64);
+
+        pq.disable_aging();
+        pq.synchronize_with_aging();
+        expect_eq!(pq.mru_gen.load(Ordering::Relaxed), mru_before);
+        expect_true!(pq.peek_isolate(NUM_ACTIVE_QUEUES).is_none());
+        expect_eq!(pq.mru_gen.load(Ordering::Relaxed), mru_before);
+
+        // Once re-enabled, the same pending timeout advances `mru_gen` by one generation.
+        pq.enable_aging();
+        pq.synchronize_with_aging();
+        expect_eq!(pq.mru_gen.load(Ordering::Relaxed), mru_before + 1);
     }
 }

@@ -11,7 +11,6 @@
 #ifndef __ASSEMBLER__
 
 #include <stddef.h>
-#include <stdint.h>
 #include <sys/types.h>
 
 #include <kernel/cpu.h>
@@ -30,21 +29,6 @@ void arch_clean_cache_range(vaddr_t start, size_t len);
 
 // Give the specific arch a chance to override some routines.
 #include <arch/arch_ops.h>
-
-// The arch_blocking_disallowed() flag is used to check that in-kernel interrupt
-// handlers do not do any blocking operations.  This is a per-CPU flag.
-// Various blocking operations, such as mutex.Acquire(), contain assertions
-// that arch_blocking_disallowed() is false.
-//
-// arch_blocking_disallowed() should only be true when interrupts are
-// disabled.
-inline bool arch_blocking_disallowed() { return READ_PERCPU_FIELD(blocking_disallowed); }
-
-inline void arch_set_blocking_disallowed(bool value) {
-  WRITE_PERCPU_FIELD(blocking_disallowed, value);
-}
-
-inline uint32_t arch_num_spinlocks_held() { return READ_PERCPU_FIELD(num_spinlocks); }
 
 #endif  // !__ASSEMBLER__
 

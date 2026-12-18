@@ -130,9 +130,9 @@ impl<'e> WaitSignalObserver<'e> {
         // the caller guarantees `self` is not already registered (checked by `debug_assert!`
         // above), `self_ref.event` points to `event` which outlives registration per the caller's
         // contract (satisfying `on_match_impl`, including synchronous dispatch inside
-        // `add_observer`, and `on_cancel_impl`, while `matches_key` is a no-op returning
-        // `false`), `dispatcher` is kept alive in `self_ref.dispatcher` until `end` unregisters
-        // `self`, and the caller guarantees `dispatcher`'s lock is not held.
+        // `add_observer`, and `on_cancel_impl`), `dispatcher` is kept alive in
+        // `self_ref.dispatcher` until `end` unregisters `self`, and the caller guarantees
+        // `dispatcher`'s lock is not held.
         unsafe {
             dispatcher.add_observer(base_ptr, handle.as_ptr().cast(), watched_signals)?;
         }

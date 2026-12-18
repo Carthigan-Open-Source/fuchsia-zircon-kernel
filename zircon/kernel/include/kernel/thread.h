@@ -143,12 +143,14 @@ class PreemptionState {
       }
       return;
     }
-    // Are either of the counters non-zero?  Only take the early return when the preempt
-    // disable count was at least one: the underflow case (count already zero) must fall
-    // through to the slow path, which asserts on it.
+    // Return early when preemption remains disabled: either one of the counters stays non-zero,
+    // or (since old_state != 1 above) an inactive timeslice extension (for example, while holding
+    // a CriticalMutex) is present without Active set. Only take the early return when the preempt
+    // disable count was at least one so the underflow case falls through to the slow path, which
+    // asserts on it.
     if (PreemptDisableCount(old_state) != 0 &&
-        (old_state & (kPreemptDisableMask | kEagerReschedDisableMask)) > 1) {
-      // We've got a non-zero count in one of the counters.
+        ((old_state & TimesliceExtensionFlags::Active) == 0 ||
+         (old_state & (kPreemptDisableMask | kEagerReschedDisableMask)) > 1)) {
       return;
     }
     rust_preemption_state_preempt_reenable_slow(*this, old_state);
@@ -508,8 +510,6 @@ struct Thread : public ChainLockable {
     return wait_queue_state_;
   }
 
-  arch_thread& arch() { return arch_; }
-
   KernelStack& stack() { return stack_; }
 
   // Rules for the aspace_ member.
@@ -644,8 +644,9 @@ struct Thread : public ChainLockable {
   ktl::atomic<zx_koid_t> tid_{KernelObjectId::Generate()};
   ktl::atomic<zx_koid_t> pid_{ZX_KOID_INVALID};
 
-  // Architecture-specific stuff.
-  arch_thread arch_{};
+  // Architecture-specific stuff (owned by Rust; only accessed from C++ via offsetof in
+  // current_thread.h on arm64/riscv64).
+  [[maybe_unused]] arch_thread arch_{};
 
   KernelStack stack_;
 
@@ -735,6 +736,8 @@ struct Thread : public ChainLockable {
 // that the hardware pointer holds into Thread.
 #include <arch/current_thread.h>
 Thread* Thread::Current::Get() { return arch_get_current_thread(); }
+
+struct iframe_t;
 
 // Call the arch-specific signal handler. No DeferredDeleteScope may be active on the calling
 // thread: signal handling installs its own and can leave the kernel stack without unwinding.

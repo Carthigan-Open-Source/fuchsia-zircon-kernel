@@ -3,6 +3,7 @@
 # found in the LICENSE file.
 
 load("//build/bazel/rules/cc:fx_cc_static_library_zx.bzl", "fx_cc_static_library_zx")
+load("//build/bazel/rules/host_tests:host_rustc_test.bzl", "host_rustc_test")
 load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
 
 package(default_applicable_licenses = ["//:license"])
@@ -30,4 +31,10 @@ rustc_library(
     link_deps = [":explicit-memory"],
     visibility = ["//:__subpackages__"],
     deps = ["//third_party/rust_crates/vendor:zerocopy"],
+)
+
+host_rustc_test(
+    name = "explicit-memory-rs_test",
+    crate = ":explicit-memory-rs",
+    edition = "2024",
 )

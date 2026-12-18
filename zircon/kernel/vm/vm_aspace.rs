@@ -74,12 +74,11 @@ define_kcounter!(VM_ASPACE_LAST_FAULT_HIT, "vm.aspace.last_fault.hit", Sum);
 define_kcounter!(VM_ASPACE_LAST_FAULT_MISS, "vm.aspace.last_fault.miss", Sum);
 
 /// For region creation routines
-pub mod vmm_flag {
-    /// allocate at specific address
-    pub const VALLOC_SPECIFIC: u32 = 1 << 0;
-
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Commit {
     /// commit memory up front (no demand paging)
-    pub const COMMIT: u32 = 1 << 1;
+    Yes,
+    No,
 }
 
 #[repr(u8)]
@@ -1658,6 +1657,8 @@ impl VmAspace {
     /// Assumes a flat VMAR structure in which all VMOs are mapped as children of the root.
     /// Will assert if used on user address spaces.
     ///
+    /// If `specific` is `Some`, allocate at that specific address.
+    ///
     /// # Safety
     ///
     /// The cache policy in `arch_mmu_flags` is appropriate for all mappings of
@@ -1671,19 +1672,19 @@ impl VmAspace {
         specific: Option<usize>,
         align_pow2: u8,
         paddr: PAddr,
-        mut vmm_flags: u32,
+        commit: Commit,
         mut arch_mmu_flags: ArchMmuFlags,
     ) -> Result<usize, Status> {
         self.canary.assert();
         ltracef!(
-            "aspace {:p} name '{}' size {:#x} ptr {:p} paddr {:#x} vmm_flags 0x{:x} \
+            "aspace {:p} name '{}' size {:#x} ptr {:p} paddr {:#x} commit {:?} \
              arch_mmu_flags 0x{:x}\n",
             self,
             name,
             size,
             ptr::without_provenance::<c_void>(specific.unwrap_or(0)),
             paddr.0,
-            vmm_flags,
+            commit,
             arch_mmu_flags
         );
 
@@ -1704,7 +1705,7 @@ impl VmAspace {
 
         // force it to be mapped up front
         // TODO: add new flag to precisely mean pre-map
-        vmm_flags |= vmm_flag::COMMIT;
+        let commit = Commit::Yes;
 
         // Apply the cache policy
         // SAFETY: The cache policy is appropriate for all future mappings of `vmo`.
@@ -1724,7 +1725,7 @@ impl VmAspace {
                 size,
                 specific,
                 align_pow2,
-                vmm_flags,
+                commit,
                 arch_mmu_flags,
             )
         }
@@ -1735,6 +1736,8 @@ impl VmAspace {
     /// Assumes a flat VMAR structure in which all VMOs are mapped as children of the root.
     /// Will assert if used on user address spaces.
     ///
+    /// If `specific` is `Some`, allocate at that specific address.
+    ///
     /// # Safety
     ///
     /// Creating a mapping with the specified range and flags is sound.
@@ -1744,19 +1747,19 @@ impl VmAspace {
         size: usize,
         specific: Option<usize>,
         align_pow2: u8,
-        vmm_flags: u32,
+        commit: Commit,
         arch_mmu_flags: ArchMmuFlags,
     ) -> Result<usize, Status> {
         self.canary.assert();
         ltracef!(
-            "aspace {:p} name '{}' size 0x{:x} ptr {:p} align {} vmm_flags 0x{:x} \
+            "aspace {:p} name '{}' size 0x{:x} ptr {:p} align {} commit {:?} \
              arch_mmu_flags 0x{:x}\n",
             self,
             name,
             size,
             ptr::without_provenance::<c_void>(specific.unwrap_or(0)),
             align_pow2,
-            vmm_flags,
+            commit,
             arch_mmu_flags
         );
 
@@ -1765,8 +1768,8 @@ impl VmAspace {
             return Err(Status::INVALID_ARGS);
         }
 
-        // test for invalid flags
-        if vmm_flags & vmm_flag::COMMIT == 0 {
+        // test for an invalid commit
+        if commit == Commit::No {
             return Err(Status::INVALID_ARGS);
         }
 
@@ -1783,7 +1786,7 @@ impl VmAspace {
                 size,
                 specific,
                 align_pow2,
-                vmm_flags,
+                commit,
                 arch_mmu_flags,
             )
         }
@@ -1856,7 +1859,7 @@ impl VmAspace {
         offset: u64,
         size: usize,
         align_pow2: u8,
-        vmm_flags: u32,
+        commit: Commit,
         arch_mmu_flags: ArchMmuFlags,
     ) -> Result<*mut c_void, Status> {
         // SAFETY: Creating a mapping with the specified range and flags is sound.
@@ -1868,7 +1871,7 @@ impl VmAspace {
                 size,
                 None,
                 align_pow2,
-                vmm_flags,
+                commit,
                 arch_mmu_flags,
             )
         }
@@ -1889,13 +1892,13 @@ impl VmAspace {
         size: usize,
         specific: Option<usize>,
         align_pow2: u8,
-        vmm_flags: u32,
+        commit: Commit,
         arch_mmu_flags: ArchMmuFlags,
     ) -> Result<usize, Status> {
         self.canary.assert();
         ltracef!(
-            "aspace {:p} name '{}' vmo {:p}, offset {:#x} size {:#x} ptr {:p} align {} vmm_flags \
-             {:#x} arch_mmu_flags {:#x}\n",
+            "aspace {:p} name '{}' vmo {:p}, offset {:#x} size {:#x} ptr {:p} align {} commit \
+             {:?} arch_mmu_flags {:#x}\n",
             self,
             name,
             RefPtr::as_ptr(&vmo),
@@ -1903,7 +1906,7 @@ impl VmAspace {
             size,
             ptr::without_provenance::<c_void>(specific.unwrap_or(0)),
             align_pow2,
-            vmm_flags,
+            commit,
             arch_mmu_flags
         );
 
@@ -1918,12 +1921,9 @@ impl VmAspace {
         }
 
         let mut vmar_offset: usize = 0;
+        let mut vmar_flags = 0;
         // if they're asking for a specific spot or starting address, copy the address
-        if vmm_flags & vmm_flag::VALLOC_SPECIFIC != 0 {
-            // can't ask for a specific spot and then not provide one
-            let Some(addr) = specific else {
-                return Err(Status::INVALID_ARGS);
-            };
+        if let Some(addr) = specific {
             vmar_offset = addr;
 
             // check that it's page aligned
@@ -1932,10 +1932,6 @@ impl VmAspace {
             }
 
             vmar_offset -= self.base();
-        }
-
-        let mut vmar_flags = 0;
-        if vmm_flags & vmm_flag::VALLOC_SPECIFIC != 0 {
             vmar_flags |= vmar_flag::SPECIFIC;
         }
 
@@ -1944,7 +1940,8 @@ impl VmAspace {
         // long-term.
         vmar_flags |= vmar_flag::CAN_RWX_FLAGS;
 
-        // TODO: Enforce all callers to be passing `vmm_flag::COMMIT`.
+        // TODO: Enforce all callers to be passing `Commit::Yes`; the range is committed here
+        // either way.
         vmo.commit_range_pinned(offset, size as u64, true)?;
 
         // allocate a region and put it in the aspace list
@@ -1959,8 +1956,8 @@ impl VmAspace {
         )?;
 
         // if we're committing it, map the region now
-        // TODO: Enforce all callers to be passing `vmm_flag::COMMIT`.
-        if vmm_flags & vmm_flag::COMMIT != 0 {
+        // TODO: Enforce all callers to be passing `Commit::Yes`.
+        if commit == Commit::Yes {
             r.mapping.map_range(0, size, true, false)?;
         }
 

@@ -33,7 +33,7 @@ use crate::kernel::thread::{
 use crate::kernel::timer::{Timer, ZX_CLOCK_MONOTONIC};
 use crate::ksync_kernel::{NoIrqSavePolicy, TrackedMonitoredSpinlock, TrackedMutex};
 use crate::persistent_debuglog_rs::{
-    persistent_dlog_enabled, persistent_dlog_init_early, persistent_dlog_write,
+    persistent_dlog_enabled, persistent_dlog_init_early, persistent_dlog_write_vectored,
 };
 use crate::platform_rs::debug::{
     platform_dputs_thread, platform_serial_discard_writes_while_suspended, platform_serial_enabled,
@@ -128,6 +128,15 @@ zr::static_assert!((dlog_hdr_set(0xFFF, 0xFFF) & DLOG_PREAMBLE_SKIP_PERSIST) == 
 /// Assembly buffer size with room for a maximum-length log payload, formatted header, and
 /// trailing newline.
 const RENDERED_LOG_BUF_SIZE: usize = DLOG_MAX_DATA + 128;
+
+/// Maximum byte length of a header rendered by `DLog::format_header`:
+/// `"["` (1) + `i32::MIN` (11) + `"."` (1) + `000..=999` (3) + `"] "` (2)
+/// + `u64::MAX` (20) + `":"` (1) + `u64::MAX` (20) + `"> "` (2) = 61 bytes.
+const MAX_RENDERED_HEADER_LEN: usize = 1 + 11 + 1 + 3 + 2 + 20 + 1 + 20 + 2;
+
+/// Stack buffer size for rendering a single debuglog header, rounded up to 64 bytes.
+const RENDERED_HEADER_BUF_SIZE: usize = 64;
+zr::static_assert!(MAX_RENDERED_HEADER_LEN <= RENDERED_HEADER_BUF_SIZE);
 
 /// Controls whether a debuglog record is also written to the persistent debuglog.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -233,8 +242,84 @@ type OutputHook = (unsafe fn(*const (), &[u8]), *const ());
 #[derive(Clone, Copy)]
 struct PersistHook {
     is_enabled: unsafe fn(*const ()) -> bool,
-    persist: unsafe fn(*const (), &[u8]),
+    persist: unsafe fn(*const (), &[&[u8]]),
     ctx: *const (),
+}
+
+/// Writes formatted header bytes directly into `target` (truncating at `target.len()`), or counts
+/// the total rendered length when `target` is `None`, without a scratch buffer or `snprintf`.
+struct HeaderWriter<'a> {
+    target: Option<&'a mut [u8]>,
+    pos: usize,
+}
+
+impl HeaderWriter<'_> {
+    #[inline]
+    fn push_byte(&mut self, byte: u8) {
+        match &mut self.target {
+            None => self.pos += 1,
+            Some(out) => {
+                if let Some(slot) = out.get_mut(self.pos) {
+                    *slot = byte;
+                    self.pos += 1;
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn push_bytes(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.push_byte(byte);
+        }
+    }
+
+    /// Formats `val` in base 10, zero-padded on the left to at least `min_width` digits (matching
+    /// `printf` `%0<min_width>llu`).
+    fn push_u64(&mut self, mut val: u64, min_width: usize) {
+        let mut digit_len = 1usize;
+        let mut tmp = val;
+        while tmp >= 10 {
+            tmp /= 10;
+            digit_len += 1;
+        }
+        let width = digit_len.max(min_width);
+        match &mut self.target {
+            None => self.pos += width,
+            Some(out) => {
+                let start = self.pos;
+                if start >= out.len() {
+                    return;
+                }
+                // Write digits from least to most significant directly into `out` so no temporary
+                // stack buffer is needed; indices past `out.len()` are simply dropped to preserve
+                // prefix truncation.
+                let end = start + width;
+                let mut idx = end;
+                while idx > start {
+                    idx -= 1;
+                    let digit = b'0' + (val % 10) as u8;
+                    val /= 10;
+                    if let Some(slot) = out.get_mut(idx) {
+                        *slot = digit;
+                    }
+                }
+                self.pos = end.min(out.len());
+            }
+        }
+    }
+
+    /// Formats `val` in base 10, zero-padded on the left to at least `min_width` total bytes
+    /// including any leading `'-'` (matching `printf` `%0<min_width>lld`).
+    #[inline]
+    fn push_i32(&mut self, val: i32, min_width: usize) {
+        if val < 0 {
+            self.push_byte(b'-');
+            self.push_u64(u64::from(val.unsigned_abs()), min_width.saturating_sub(1));
+        } else {
+            self.push_u64(val as u64, min_width);
+        }
+    }
 }
 
 /// The debuglog maintains a circular buffer of debuglog records,
@@ -771,19 +856,14 @@ impl DLog {
         Ok(())
     }
 
-    // Kept out of line so `write_with_persist` does not reserve the 352-byte render buffer on its
-    // stack frame when persistent debuglog is inactive.
+    // Kept out of line so `write_with_persist` does not reserve the header buffer on its stack
+    // frame when persistent debuglog is inactive.
     #[inline(never)]
     fn format_and_persist_record(&self, hdr: &DlogHeader, bytes: &[u8]) {
-        let mut pdlog_buf = [0u8; RENDERED_LOG_BUF_SIZE];
-        let mut pdlog_file = StringFile::new(&mut pdlog_buf);
-        let hdr_len = Self::format_header(Some(pdlog_file.available_region()), hdr);
-        pdlog_file.skip(hdr_len);
-        pdlog_file.write(bytes);
-        if bytes.last() != Some(&b'\n') {
-            pdlog_file.write(b"\n");
-        }
-        self.persist_log_message(pdlog_file.as_bytes());
+        let mut hdr_buf = [0u8; RENDERED_HEADER_BUF_SIZE];
+        let hdr_len = Self::format_header(Some(&mut hdr_buf), hdr);
+        let trailing_newline: &[u8] = if bytes.last() == Some(&b'\n') { b"" } else { b"\n" };
+        self.persist_log_message(&[&hdr_buf[..hdr_len], bytes, trailing_newline]);
     }
 
     /// Replays any records currently queued in the debuglog ring buffer to the persistent debuglog.
@@ -895,17 +975,17 @@ impl DLog {
             && persistent_dlog_enabled()
     }
 
-    fn persist_log_message(&self, log: &[u8]) {
+    fn persist_log_message(&self, slices: &[&[u8]]) {
         #[cfg(ktest)]
         // SAFETY: `persist_hook` is only written in `DLogPersistTest::new` before `self` is used.
         if let Some(hook) = unsafe { *self.persist_hook.get() } {
             // SAFETY: `DLogPersistTest::new` sets `hook.ctx` to a pinned `DLogPersistTest` that
             // outlives `self`.
-            unsafe { (hook.persist)(hook.ctx, log) };
+            unsafe { (hook.persist)(hook.ctx, slices) };
             return;
         }
         if core::ptr::eq(core::ptr::from_ref(self), DLOG.as_ptr().cast_const()) {
-            persistent_dlog_write(log);
+            persistent_dlog_write_vectored(slices);
         }
     }
 
@@ -920,23 +1000,21 @@ impl DLog {
     ///    which was consumed*. It will never exceed the length of the target
     ///    buffer.
     fn format_header(target: Option<&mut [u8]>, hdr: &DlogHeader) -> usize {
-        let mut buf = [0u8; 64];
-        let rendered = kformat!(
-            &mut buf,
-            "[{:05}.{:03}] {:05u}:{:05u}> ",
-            (hdr.timestamp / zx_sec(1)) as i32,
-            ((hdr.timestamp / zx_msec(1)) as u64 % 1000) as i32,
-            hdr.pid,
-            hdr.tid
-        );
-        match target {
-            None => rendered.len(),
-            Some(out) => {
-                let len = out.len().min(rendered.len());
-                out[..len].copy_from_slice(&rendered[..len]);
-                len
-            }
-        }
+        // Format `"[%05d.%03d] %05llu:%05llu> "` directly without `kformat!`/`snprintf` so
+        // callers in IRQ or lockup-detector contexts avoid a scratch buffer and nested `vfprintf`.
+        let secs = (hdr.timestamp / zx_sec(1)) as i32;
+        let msecs = (hdr.timestamp / zx_msec(1)) as u64 % 1000;
+        let mut writer = HeaderWriter { target, pos: 0 };
+        writer.push_byte(b'[');
+        writer.push_i32(secs, 5);
+        writer.push_byte(b'.');
+        writer.push_u64(msecs, 3);
+        writer.push_bytes(b"] ");
+        writer.push_u64(hdr.pid, 5);
+        writer.push_byte(b':');
+        writer.push_u64(hdr.tid, 5);
+        writer.push_bytes(b"> ");
+        writer.pos
     }
 
     /// A small helper alias for `format_header` which helps to make it a bit more
@@ -1771,11 +1849,7 @@ mod tests {
             }))
             .map_err(|_| Status::NO_MEMORY)?;
 
-            // SAFETY: We do not move out of `instance`; we only extract the raw pointer from
-            // `kalloc::Box` and immediately re-pin `instance`.
-            let instance = unsafe { Pin::into_inner_unchecked(instance) };
-            let self_ptr = kalloc::Box::as_ptr(&instance).cast_const().cast::<()>();
-            let instance = unsafe { Pin::new_unchecked(instance) };
+            let self_ptr = core::ptr::from_ref(instance.as_ref().get_ref()).cast::<()>();
             // SAFETY: We only set `output_hook` before starting threads, and `instance` is pinned
             // on the heap and outlives `log`'s threads.
             unsafe {
@@ -2700,20 +2774,25 @@ mod tests {
         /// # Safety
         ///
         /// `ctx` must point to a valid `DLogPersistTest` instance.
-        unsafe fn persist_log_message_hook(ctx: *const (), log: &[u8]) {
+        unsafe fn persist_log_message_hook(ctx: *const (), slices: &[&[u8]]) {
             // SAFETY: `ctx` points to the pinned `DLogPersistTest` instance.
             let this = unsafe { &*ctx.cast::<Self>() };
             ksync::lock!(let mut guard = this.lock_persist_lock());
             let buf = guard.as_mut().buffer_mut();
-            let copy_len = log.len().min(buf.persisted_buffer.len());
-            buf.persisted_buffer[..copy_len].copy_from_slice(&log[..copy_len]);
-            buf.last_persisted_len = copy_len;
+            let mut last_len = 0;
+            for slice in slices {
+                let copy_len = slice.len().min(buf.persisted_buffer.len() - last_len);
+                buf.persisted_buffer[last_len..last_len + copy_len]
+                    .copy_from_slice(&slice[..copy_len]);
+                last_len += copy_len;
 
-            let avail = buf.history_buffer.len() - buf.history_len;
-            let append_len = log.len().min(avail);
-            buf.history_buffer[buf.history_len..buf.history_len + append_len]
-                .copy_from_slice(&log[..append_len]);
-            buf.history_len += append_len;
+                let avail = buf.history_buffer.len() - buf.history_len;
+                let append_len = slice.len().min(avail);
+                buf.history_buffer[buf.history_len..buf.history_len + append_len]
+                    .copy_from_slice(&slice[..append_len]);
+                buf.history_len += append_len;
+            }
+            buf.last_persisted_len = last_len;
             buf.persist_calls += 1;
         }
     }
@@ -2875,5 +2954,136 @@ mod tests {
         unittest::expect_eq!(0u32, rec.hdr.preamble);
         unittest::expect_eq!(NO_PERSIST.len() as u16, rec.hdr.datalen);
         unittest::assert_err!(reader.read(0, &mut rec).map(|_| ()), Status::SHOULD_WAIT);
+    }
+
+    /// Verify `DLog::format_header` matches `kformat!`, `None` measurement, and prefix truncation.
+    #[test]
+    fn format_header_test() {
+        let cases: &[(i64, u64, u64, Option<&[u8]>)] = &[
+            (0, 0, 0, Some(b"[00000.000] 00000:00000> ")),
+            (12 * zx_sec(1) + 34 * zx_msec(1), 123, 4567, Some(b"[00012.034] 00123:04567> ")),
+            (zx_msec(1) - 1, 1, 2, Some(b"[00000.000] 00001:00002> ")),
+            (-1, 0, 0, Some(b"[00000.000] 00000:00000> ")),
+            (-zx_msec(1), 0, 0, Some(b"[00000.615] 00000:00000> ")),
+            (-zx_sec(1), 7, 8, Some(b"[-0001.616] 00007:00008> ")),
+            (-zx_sec(1) - 500 * zx_msec(1), 0, 0, Some(b"[-0001.116] 00000:00000> ")),
+            (-9_999 * zx_sec(1), 0, 0, None),
+            (-10_000 * zx_sec(1), 0, 0, None),
+            (-12_345 * zx_sec(1), 0, 0, None),
+            (
+                99_999 * zx_sec(1) + 999 * zx_msec(1),
+                99_999,
+                99_999,
+                Some(b"[99999.999] 99999:99999> "),
+            ),
+            (
+                100_000 * zx_sec(1) + 5 * zx_msec(1),
+                100_000,
+                9_876_543_210,
+                Some(b"[100000.005] 100000:9876543210> "),
+            ),
+            (
+                (i32::MAX as i64) * zx_sec(1) + 999 * zx_msec(1),
+                u64::MAX,
+                0,
+                Some(b"[2147483647.999] 18446744073709551615:00000> "),
+            ),
+            ((i32::MIN as i64) * zx_sec(1), u64::MAX, u64::MAX, None),
+            (i64::MIN, u64::MAX, 42, None),
+            (i64::MAX, 42, u64::MAX, None),
+        ];
+
+        for &(timestamp, pid, tid, exact) in cases {
+            let hdr = DlogHeader { timestamp, pid, tid, ..DlogHeader::new_zeroed() };
+            let mut ref_buf = [0u8; RENDERED_HEADER_BUF_SIZE];
+            let expected = kformat!(
+                &mut ref_buf,
+                "[{:05}.{:03}] {:05u}:{:05u}> ",
+                (hdr.timestamp / zx_sec(1)) as i32,
+                ((hdr.timestamp / zx_msec(1)) as u64 % 1000) as i32,
+                hdr.pid,
+                hdr.tid
+            );
+            if let Some(exact) = exact {
+                unittest::expect_true!(expected == exact);
+            }
+            unittest::expect_le!(expected.len(), MAX_RENDERED_HEADER_LEN);
+            unittest::expect_eq!(expected.len(), DLog::format_header(None, &hdr));
+
+            const SENTINEL: u8 = 0xAA;
+            let mut out = [SENTINEL; RENDERED_HEADER_BUF_SIZE + 4];
+            for cap in 0..=expected.len() + 2 {
+                out.fill(SENTINEL);
+                let written = DLog::format_header(Some(&mut out[..cap]), &hdr);
+                let want = cap.min(expected.len());
+                unittest::assert_eq!(want, written);
+                unittest::expect_true!(out[..written] == expected[..want]);
+                unittest::expect_true!(out[written..].iter().all(|&b| b == SENTINEL));
+            }
+        }
+
+        // Confirm the worst-case header hits `MAX_RENDERED_HEADER_LEN` exactly and fits in
+        // `RENDERED_HEADER_BUF_SIZE`.
+        let max_hdr = DlogHeader {
+            timestamp: (i32::MIN as i64) * zx_sec(1),
+            pid: u64::MAX,
+            tid: u64::MAX,
+            ..DlogHeader::new_zeroed()
+        };
+        unittest::expect_eq!(MAX_RENDERED_HEADER_LEN, DLog::format_header(None, &max_hdr));
+    }
+
+    /// Verify `DLog::format_and_persist_record` streams header, payload, and newline atomically.
+    #[test]
+    fn format_and_persist_record_test() {
+        let log = DLogPersistTest::new(false);
+        unittest::assert_true!(log.is_ok());
+        let log = log.unwrap();
+
+        let hdr = DlogHeader {
+            timestamp: 12 * zx_sec(1) + 345 * zx_msec(1),
+            pid: 42,
+            tid: 999_999,
+            ..DlogHeader::new_zeroed()
+        };
+
+        let cases: &[(&[u8], &[u8])] = &[
+            (b"hello", b"[00012.345] 00042:999999> hello\n"),
+            (b"hello\n", b"[00012.345] 00042:999999> hello\n"),
+            (b"", b"[00012.345] 00042:999999> \n"),
+            (b"\n", b"[00012.345] 00042:999999> \n"),
+        ];
+        for (i, &(payload, expected)) in cases.iter().enumerate() {
+            log.log.format_and_persist_record(&hdr, payload);
+            ksync::lock!(let guard = log.lock_persist_lock());
+            let buf = guard.buffer();
+            unittest::expect_eq!(i + 1, buf.persist_calls);
+            unittest::expect_true!(&buf.persisted_buffer[..buf.last_persisted_len] == expected);
+        }
+
+        // Worst-case header plus maximum-length payload without a trailing newline.
+        let max_hdr = DlogHeader {
+            timestamp: (i32::MIN as i64) * zx_sec(1),
+            pid: u64::MAX,
+            tid: u64::MAX,
+            ..DlogHeader::new_zeroed()
+        };
+        let mut expected_hdr = [0u8; RENDERED_HEADER_BUF_SIZE];
+        let expected_hdr_len = DLog::format_header(Some(&mut expected_hdr), &max_hdr);
+        unittest::assert_eq!(MAX_RENDERED_HEADER_LEN, expected_hdr_len);
+        let max_payload = [b'x'; DLOG_MAX_DATA];
+        log.log.format_and_persist_record(&max_hdr, &max_payload);
+        {
+            ksync::lock!(let guard = log.lock_persist_lock());
+            let buf = guard.buffer();
+            let last = &buf.persisted_buffer[..buf.last_persisted_len];
+            unittest::expect_eq!(cases.len() + 1, buf.persist_calls);
+            unittest::assert_eq!(expected_hdr_len + DLOG_MAX_DATA + 1, last.len());
+            unittest::expect_true!(last[..expected_hdr_len] == expected_hdr[..expected_hdr_len]);
+            unittest::expect_true!(
+                &last[expected_hdr_len..expected_hdr_len + DLOG_MAX_DATA] == max_payload.as_slice()
+            );
+            unittest::expect_eq!(b'\n', last[last.len() - 1]);
+        }
     }
 }

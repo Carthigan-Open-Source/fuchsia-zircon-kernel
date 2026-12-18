@@ -64,7 +64,7 @@ static_assert(alignof(DeferredDeleteNode) == alignof(uintptr_t));
 // Invariants:
 // - Must be constructed on the stack of an initialized Thread in blockable thread context
 //   (!arch_blocking_disallowed()), and must remain live, unmodified, and unaliased until its
-//   destructor completes. A function that never returns (such as ThreadDispatcher::StartRoutine)
+//   destructor completes. A function that never returns (such as thread_start_routine)
 //   must bound the scope with a block that ends before it disables interrupts or leaves the kernel
 //   stack; the one exception is a thread that exits underneath the scope, where thread exit drains
 //   and detaches it.

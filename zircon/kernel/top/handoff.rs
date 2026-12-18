@@ -10,7 +10,7 @@ use core::mem::offset_of;
 use core::ptr::{NonNull, null_mut};
 
 use boot_options::BootOptions;
-use fbl::{RefPtr, Vector};
+use fbl::{NameArray, RefPtr, Vector};
 use init::LkInitLevel;
 use libarch::EarlyTicks;
 use page::{SIZE as PAGE_SIZE, is_page_rounded};
@@ -204,7 +204,7 @@ static ZIRCON_ABI_SPEC: SyncZirconAbiSpec = SyncZirconAbiSpec(ZirconAbiSpec {
     unsafe_stack: crate::thread_stack::UNSAFE_STACK,
     #[cfg(not(sanitize = "safestack"))]
     unsafe_stack: NO_STACK,
-    entry: Some(PhysbootHandoff),
+    entry: PhysbootHandoff,
     // SAFETY: `BOOT_CONSTANTS` (`kBootConstants`) is non-null, resides in the kernel's `.rodata`
     // aligned to `BootConstants` via `.balign` below, and is initialized by physboot before kernel
     // entry.
@@ -337,11 +337,11 @@ init::lk_init_hook!(TimelineCounters, timeline_counters, init::LK_INIT_LEVEL_PLA
 ///
 /// The kernel physmap must be initialized (`post_handoff_bootstrap`), and `phys_vmo` must describe
 /// page-aligned, wired physical pages owned exclusively by the kernel and not already wrapped in
-/// any VMO, and `phys_vmo` must satisfy [`phys_handoff::Vmo::name_array`].
+/// any VMO, and `phys_vmo.vm_object.name` must satisfy [`NameArray::from_array_ref`].
 unsafe fn create_phys_vmo(phys_vmo: &phys_handoff::Vmo) -> RefPtr<VmObject> {
-    // SAFETY: Caller guarantees `phys_vmo` satisfies `phys_handoff::Vmo::name_array`'s
+    // SAFETY: Caller guarantees `phys_vmo.vm_object.name` satisfies `NameArray::from_array_ref`'s
     // preconditions.
-    let name = unsafe { phys_vmo.name_array() };
+    let name = unsafe { NameArray::from_array_ref(&phys_vmo.vm_object.name) };
     debug_assert!(!name.as_bytes().is_empty());
 
     let size_bytes = phys_vmo.size_bytes::<PAGE_SIZE>();
@@ -382,7 +382,7 @@ fn create_handle(vmo: RefPtr<VmObject>, stream_size: usize, writable: bool) -> H
 ///
 /// The kernel physmap must be initialized (`post_handoff_bootstrap`), and `phys_vmo` must describe
 /// page-aligned, wired physical pages owned exclusively by the kernel and not already wrapped in
-/// any VMO, and `phys_vmo` must satisfy [`phys_handoff::Vmo::name_array`].
+/// any VMO, and `phys_vmo.vm_object.name` must satisfy [`NameArray::from_array_ref`].
 unsafe fn create_phys_vmo_handle(phys_vmo: &phys_handoff::Vmo, writable: bool) -> HandleOwner {
     // SAFETY: Forwarded from caller.
     create_handle(unsafe { create_phys_vmo(phys_vmo) }, phys_vmo.stream_size, writable)
@@ -399,7 +399,7 @@ fn create_stub_vmo_handle() -> HandleOwner {
 /// Temporary hand-off memory backing `image.vmar` must still be mapped and live, the kernel
 /// physmap must be initialized (`post_handoff_bootstrap`), and `image.vmo` must describe
 /// page-aligned, wired physical pages owned exclusively by the kernel and not already wrapped in
-/// any VMO, and `image.vmo` must satisfy [`phys_handoff::Vmo::name_array`].
+/// any VMO, and `image.vmo.vm_object.name` must satisfy [`NameArray::from_array_ref`].
 unsafe fn create_phys_elf(image: &ElfImage) -> HandoffEndElf {
     debug_assert!(image.vmar.base == 0);
     let mut elf = HandoffEndElf {
@@ -491,9 +491,9 @@ pub extern "C" fn KernelPhysicalAddressOf(va: usize) -> usize {
 ///
 /// Must be called at most once on the primary CPU after `post_handoff_bootstrap` initialized
 /// `gPhysHandoff` from `physboot` (so `Handoff` and its `phys_handoff::Vmo` / `ElfImage` entries
-/// satisfy [`phys_handoff::Vmo::name_array`], physmap, and exclusive-wired-page preconditions) and
-/// after all consumers of `gPhysHandoff` and temporary hand-off memory have completed, with no
-/// remaining references into temporary hand-off memory.
+/// have names satisfying [`NameArray::from_array_ref`] and satisfy physmap and
+/// exclusive-wired-page preconditions) and after all consumers of `gPhysHandoff` and temporary
+/// hand-off memory have completed, with no remaining references into temporary hand-off memory.
 pub unsafe fn end_handoff() -> HandoffEnd {
     // SAFETY: Caller guarantees `gPhysHandoff`, initialized by `physboot`, is still valid prior to
     // hand-off teardown, temporary hand-off memory remains live until `vm_end_handoff` below, and

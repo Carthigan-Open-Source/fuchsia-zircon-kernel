@@ -19,17 +19,8 @@ use zx_types::{ZX_DEFAULT_PMT_RIGHTS, ZX_OBJ_TYPE_PMT, zx_rights_t};
 
 use super::KernelHandle;
 use super::bus_transaction_initiator_dispatcher::BusTransactionInitiatorDispatcher;
-use super::pinned_memory_token_dispatcher_ffi::cpp_pinned_memory_token_dispatcher_create;
-
-use object_constants_rs as object_constants;
 
 const LOCAL_TRACE: u32 = 0;
-
-zr::static_assert_size_and_align!(
-    PinnedMemoryTokenDispatcherState,
-    object_constants::kPinnedMemoryTokenDispatcherStateSize,
-    object_constants::kPinnedMemoryTokenDispatcherStateAlign,
-);
 
 define_kcounter!(
     DISPATCHER_PINNED_MEMORY_TOKEN_CREATE_COUNT,
@@ -45,7 +36,6 @@ define_kcounter!(
 /// Internal state storage for `PinnedMemoryTokenDispatcher`.
 #[guarded]
 #[pin_data(PinnedDrop)]
-#[repr(C)]
 pub struct PinnedMemoryTokenDispatcherState {
     /// Magic canary value validating structural integrity.
     canary: Canary<{ fbl::magic(b"PIMT") }>,
@@ -70,15 +60,14 @@ pub struct PinnedMemoryTokenDispatcherState {
 
 impl PinnedMemoryTokenDispatcherState {
     /// Initializes the `PinnedMemoryTokenDispatcherState`.
-    pub fn init(
-        _dispatcher: *const PinnedMemoryTokenDispatcher,
-        bti: &RefPtr<BusTransactionInitiatorDispatcher>,
+    fn init(
+        bti: RefPtr<BusTransactionInitiatorDispatcher>,
     ) -> impl PinInit<Self, core::convert::Infallible> {
         DISPATCHER_PINNED_MEMORY_TOKEN_CREATE_COUNT.add(1);
         pin_init!(Self {
             canary: Canary::new(),
             kernel_cleanup_needed: true.into(),
-            bti: bti.clone(),
+            bti,
             pmt: None.into(),
             lock <- KMutex::init(),
         })
@@ -98,12 +87,11 @@ impl PinnedDrop for PinnedMemoryTokenDispatcherState {
     }
 }
 
-crate::object::dispatcher::impl_dispatcher_facade_with_state!(
+crate::object::dispatcher::define_dispatcher!(
     /// Dispatcher representing a token of memory pinned by a Bus Transaction Initiator.
     pub struct PinnedMemoryTokenDispatcher,
     PinnedMemoryTokenDispatcherState,
-    ZX_OBJ_TYPE_PMT,
-    object_constants::kPinnedMemoryTokenDispatcherStateOffset
+    ZX_OBJ_TYPE_PMT
 );
 
 impl PinnedMemoryTokenDispatcher {
@@ -142,10 +130,9 @@ impl PinnedMemoryTokenDispatcher {
         debug_assert!(page::is_aligned(pinned_vmo.size() as usize));
         debug_assert!(pinned_vmo.vmo().is_some());
 
-        // SAFETY: `cpp_pinned_memory_token_dispatcher_create` initializes `out` on `ZX_OK`.
-        let handle = unsafe {
-            KernelHandle::create(|out| cpp_pinned_memory_token_dispatcher_create(&bti, out))
-        }?;
+        let handle = KernelHandle::new(Self::alloc_with_state(0, |_, _| {
+            PinnedMemoryTokenDispatcherState::init(bti)
+        })?);
 
         // TODO(b/502262026): It feels like whether or not we require a contiguous
         // mapping should come as a flag from user mode, not as an expectation based

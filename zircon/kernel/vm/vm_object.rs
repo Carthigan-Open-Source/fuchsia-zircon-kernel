@@ -25,6 +25,7 @@ use crate::user_copy::{UserInPtr, UserOutPtr};
 use bitflags::bitflags;
 use core::convert::Infallible;
 use core::ffi::c_void;
+use core::marker::PhantomPinned;
 use core::mem::{MaybeUninit, align_of, offset_of, size_of};
 use core::pin::Pin;
 use core::ptr::NonNull;
@@ -47,7 +48,35 @@ const LOCAL_TRACE: u32 = 0;
 
 pub use bindings::{
     Resizability, SnapshotType, VmObject_ChildType as ChildType,
-    VmObject_RangeChangeOp as RangeChangeOp, VmObjectChildObserver,
+    VmObject_RangeChangeOp as RangeChangeOp,
+};
+
+/// Observer embedded in a dispatcher and notified when a [`VmObject`]'s child count drops to zero.
+///
+/// The callback is synchronized with [`VmObject::set_child_observer`] by `CHILD_OBSERVER_LOCK`,
+/// but is not otherwise synchronized with other VMO operations such as creating additional
+/// children; the observer implementation is responsible for synchronizing with child creation.
+pub struct VmObjectChildObserver {
+    on_zero_child: unsafe fn(*const Self),
+    _pin: PhantomPinned,
+}
+
+impl VmObjectChildObserver {
+    /// Creates a new [`VmObjectChildObserver`] whose callback is `on_zero_child`.
+    ///
+    /// # Safety
+    ///
+    /// When registered on a [`VmObject`] via [`VmObject::set_child_observer`], `on_zero_child`
+    /// must be safe to call with the registered pointer to `self` while `CHILD_OBSERVER_LOCK` is
+    /// held, for as long as the observer remains registered.
+    pub const unsafe fn new(on_zero_child: unsafe fn(*const Self)) -> Self {
+        Self { on_zero_child, _pin: PhantomPinned }
+    }
+}
+
+const _: () = {
+    const fn assert_send_sync<T: Send + Sync>() {}
+    let _ = assert_send_sync::<VmObjectChildObserver>;
 };
 
 /// Hint type for [`VmObjectInterface::hint_range`].
@@ -1197,10 +1226,10 @@ pub struct VmObject {
     /// is no mechanism to get access to a VMO via this name.
     name: KCell<NameArray<ZX_MAX_NAME_LEN>, VmObjectLockClass>,
     /// This member, if not null, is used to signal the user-facing dispatcher.
-    // Safety invariant: Either null or a valid pointer to a live `VmObjectChildObserver` safe for
-    // `OnZeroChild()` invocations while `CHILD_OBSERVER_LOCK` is held until cleared via
-    // `set_child_observer(null_mut())` or until `self` is destroyed.
-    child_observer: KCell<*mut VmObjectChildObserver, VmObjectChildObserverLockClass>,
+    // Safety invariant: Either null or a valid pointer to a live, pinned `VmObjectChildObserver`
+    // safe for `on_zero_child` callback invocations while `CHILD_OBSERVER_LOCK` is held until
+    // cleared via `set_child_observer(null())` or until `self` is destroyed.
+    child_observer: KCell<*const VmObjectChildObserver, VmObjectChildObserverLockClass>,
     /// Singly-linked node used by unified deferred object destruction.
     // Safety invariant: Stays `UNQUEUED` while `self` is live, is enqueued at most once on the
     // `1 -> 0` reference-count transition under exclusive teardown ownership, and is unlinked
@@ -1569,7 +1598,7 @@ impl VmObject {
             mapping_list_len: KCell::new(0),
             children_list_len: KCell::new(0),
             name: KCell::new(NameArray::EMPTY),
-            child_observer: KCell::new(core::ptr::null_mut()),
+            child_observer: KCell::new(core::ptr::null()),
             delete_node: DeferredDeleteNode::new(),
             global_list_node: {
                 ltracef!("{:p}\n", this.as_ptr());
@@ -2217,10 +2246,11 @@ impl VmObject {
         let observer = *unsafe { self.child_observer.get(observer_guard.token()) };
         if !observer.is_null() {
             // SAFETY: By `VmObject::child_observer`'s safety invariant (enforced by
-            // `set_child_observer`), any non-null `child_observer` remains valid and safe for
-            // `OnZeroChild()` invocations while `CHILD_OBSERVER_LOCK` is held.
+            // `set_child_observer` and `VmObjectChildObserver::new`), any non-null `child_observer`
+            // points to a live, pinned `VmObjectChildObserver` whose `on_zero_child` callback is
+            // safe to invoke with `observer` while `CHILD_OBSERVER_LOCK` is held.
             unsafe {
-                bindings::cpp_vm_object_child_observer_on_zero_child(observer);
+                ((*observer).on_zero_child)(observer);
             }
         }
     }
@@ -2258,12 +2288,16 @@ impl VmObject {
     ///
     /// The associated `VmObjectDispatcher` will set an observer to notify user mode.
     ///
+    /// Acquires `ChildObserverLock` before updating the observer pointer, so passing
+    /// `core::ptr::null()` synchronizes with and waits for any in-flight `on_zero_child` callback
+    /// to finish before returning.
+    ///
     /// # Safety
     ///
-    /// `child_observer` must be null or point to a valid `VmObjectChildObserver` that remains live
-    /// and safe for concurrent `OnZeroChild()` invocations under `ChildObserverLock` until cleared
-    /// via `set_child_observer(core::ptr::null_mut())` or until `self` is destroyed.
-    pub unsafe fn set_child_observer(&self, child_observer: *mut VmObjectChildObserver) {
+    /// `child_observer` must be null or point to a live, pinned `VmObjectChildObserver` whose
+    /// `on_zero_child` callback is safe to invoke with `child_observer` under `ChildObserverLock`
+    /// until cleared via `set_child_observer(core::ptr::null())` or until `self` is destroyed.
+    pub unsafe fn set_child_observer(&self, child_observer: *const VmObjectChildObserver) {
         ksync::lock!(let mut guard = self.child_observer_lock().lock());
         // SAFETY: `guard` holds the singleton `CHILD_OBSERVER_LOCK` guarding
         // `self.child_observer`.
@@ -4633,7 +4667,7 @@ mod tests {
         expect_err!(phys.write(0, &[]), Status::NOT_SUPPORTED);
     }
 
-    /// Tests `remove_child` via `Adoptable`, `set_child_observer`, and `OnZeroChild` delivery.
+    /// Tests `remove_child` via `Adoptable`, `set_child_observer`, and `on_zero_child` delivery.
     #[test]
     fn vmo_child_observer_and_remove_child_test() {
         let _scanner_disable = AutoVmScannerDisable::new();
@@ -4686,7 +4720,7 @@ mod tests {
         expect_eq!(parent.num_children(), 2);
         expect_eq!(handle.dispatcher().poll_signals() & ZX_VMO_ZERO_CHILDREN, 0);
 
-        // Removing the first of two remaining children must NOT trigger `OnZeroChild`.
+        // Removing the first of two remaining children must NOT trigger `on_zero_child`.
         {
             ksync::lock!(let mut adopt = parent.child_list_lock().lock_adoptable());
             // SAFETY: `child1` is linked in `parent`'s `children_list`.
@@ -4698,7 +4732,8 @@ mod tests {
         expect_eq!(handle.dispatcher().poll_signals() & ZX_VMO_ZERO_CHILDREN, 0);
 
         // Removing the last remaining child must release `ChildListLock`, acquire
-        // `CHILD_OBSERVER_LOCK`, and trigger `OnZeroChild` (re-asserting `ZX_VMO_ZERO_CHILDREN`).
+        // `CHILD_OBSERVER_LOCK`, and trigger `on_zero_child` (re-asserting
+        // `ZX_VMO_ZERO_CHILDREN`).
         {
             ksync::lock!(let mut adopt = parent.child_list_lock().lock_adoptable());
             // SAFETY: `child2` is linked in `parent`'s `children_list`.
@@ -4768,7 +4803,7 @@ mod tests {
         expect_eq!(phys_parent.num_children(), 2);
         expect_eq!(phys_handle.dispatcher().poll_signals() & ZX_VMO_ZERO_CHILDREN, 0);
 
-        // Dropping the first of two slices must not trigger `OnZeroChild`.
+        // Dropping the first of two slices must not trigger `on_zero_child`.
         drop(phys_slice1);
         expect_eq!(phys_parent.num_children(), 1);
         expect_eq!(phys_handle.dispatcher().poll_signals() & ZX_VMO_ZERO_CHILDREN, 0);

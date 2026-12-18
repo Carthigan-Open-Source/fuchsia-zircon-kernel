@@ -2,6 +2,11 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+group("tests") {
+  testonly = true
+  deps = [ ":explicit-memory-rs_test($host_toolchain)" ]
+}
+
 ## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##
 #
 #  ________  _________  ________  ________
@@ -43,4 +48,13 @@ rustc_library("explicit-memory-rs") {
   link_deps = [ ":explicit-memory" ]
   visibility = [ "//*" ]
   deps = [ "//third_party/rust_crates:zerocopy" ]
+}
+if (is_host) {
+  rustc_test("explicit-memory-rs_test") {
+    sources = [ "bytes.rs" ]
+    source_root = "bytes.rs"
+    edition = "2024"
+    link_deps = [ ":explicit-memory" ]
+    deps = [ "//third_party/rust_crates:zerocopy" ]
+  }
 }

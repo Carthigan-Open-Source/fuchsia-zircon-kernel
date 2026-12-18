@@ -245,17 +245,17 @@ Defined in [`//zircon/kernel/kernel_bindgen_crate.gni`](/zircon/kernel/kernel_bi
 Generates Rust FFI bindings from C/C++ kernel headers using `rustc_bindgen` and exposes them as an
 external crate. Example:
 ```gn
-kernel_bindgen_crate("arm64-feature-bindings") {
-  headers = [ "include/arch/arm64/feature.h" ]
+kernel_bindgen_crate("arm64-asm-bindings") {
+  headers = [ "include/arch/regs.h" ]
   cpp = true
   non_rust_deps = [ ":headers" ]
   raw_lines = [ "#![no_std]" ]
-  type_allowlist = [ "arm64_microarch" ]
+  var_allowlist = [ "ARM64_IFRAME_.*" ]
 }
 ```
 In Rust code:
 ```rust
-use arm64_feature_bindings as bindings;
+use arm64_asm_bindings as bindings;
 ```
 
 ## How to Manage Libraries and Dependencies

@@ -30,7 +30,7 @@ use crate::vm::arch_vm_aspace::{
     ARCH_MMU_FLAG_PERM_EXECUTE, ARCH_MMU_FLAG_PERM_READ, ARCH_MMU_FLAG_PERM_WRITE,
 };
 use crate::vm::physmap::paddr_to_physmap;
-use crate::vm::vm_aspace::{Type as VmAspaceType, VmAspace, vmm_flag};
+use crate::vm::vm_aspace::{Commit, Type as VmAspaceType, VmAspace};
 
 const LOCAL_TRACE: u32 = 0;
 
@@ -38,19 +38,6 @@ const LOCAL_TRACE: u32 = 0;
 pub const X86_BOOTSTRAP16_BUFFER_SIZE: usize = 3 * page::SIZE;
 
 const MB: usize = 1024 * 1024;
-const CODE_64_SELECTOR: u32 = 0x10;
-
-// LINT.IfChange
-const BCD_PHYS_BOOTSTRAP_PML4_OFFSET: usize = 0;
-const BCD_PHYS_KERNEL_PML4_OFFSET: usize = 4;
-const BCD_PHYS_GDTR_OFFSET: usize = 10;
-const BCD_PHYS_LM_ENTRY_OFFSET: usize = 16;
-const BCD_LM_CS_OFFSET: usize = 20;
-const BCD_VIRT_LM_HIGH_ENTRY_OFFSET: usize = 24;
-const BCD_CPU_COUNTER_OFFSET: usize = 32;
-const BCD_CPU_WAITING_OFFSET: usize = 36;
-const BCD_PER_CPU_BASE_OFFSET: usize = 44;
-// LINT.ThenChange(//zircon/kernel/arch/x86/include/arch/x86/bootstrap16.h)
 
 /// Common 16-bit bootstrap header (`X86Bootstrap16Data`).
 #[repr(C)]
@@ -107,22 +94,47 @@ zr::static_assert!(size_of::<X86ApBootstrapData>() == 44 + 16 * (SMP_MAX_CPUS - 
 zr::static_assert!(align_of::<X86ApBootstrapData>() == 1);
 zr::static_assert!(size_of::<X86ApBootstrapData>() <= page::SIZE);
 zr::static_assert!(
-    offset_of!(X86Bootstrap16Data, phys_bootstrap_pml4) == BCD_PHYS_BOOTSTRAP_PML4_OFFSET
+    offset_of!(X86Bootstrap16Data, phys_bootstrap_pml4)
+        == x86_asm_bindings::BCD_PHYS_BOOTSTRAP_PML4_OFFSET as usize
 );
-zr::static_assert!(offset_of!(X86Bootstrap16Data, phys_kernel_pml4) == BCD_PHYS_KERNEL_PML4_OFFSET);
-zr::static_assert!(offset_of!(X86Bootstrap16Data, phys_gdtr_limit) == BCD_PHYS_GDTR_OFFSET);
-zr::static_assert!(offset_of!(X86Bootstrap16Data, phys_gdtr_base) == BCD_PHYS_GDTR_OFFSET + 2);
 zr::static_assert!(
-    offset_of!(X86Bootstrap16Data, phys_long_mode_entry) == BCD_PHYS_LM_ENTRY_OFFSET
+    offset_of!(X86Bootstrap16Data, phys_kernel_pml4)
+        == x86_asm_bindings::BCD_PHYS_KERNEL_PML4_OFFSET as usize
 );
-zr::static_assert!(offset_of!(X86Bootstrap16Data, long_mode_cs) == BCD_LM_CS_OFFSET);
 zr::static_assert!(
-    offset_of!(X86Bootstrap16Data, virt_long_mode_high_entry) == BCD_VIRT_LM_HIGH_ENTRY_OFFSET
+    offset_of!(X86Bootstrap16Data, phys_gdtr_limit)
+        == x86_asm_bindings::BCD_PHYS_GDTR_OFFSET as usize
 );
-zr::static_assert!(offset_of!(X86ApBootstrapData, hdr) == BCD_PHYS_BOOTSTRAP_PML4_OFFSET);
-zr::static_assert!(offset_of!(X86ApBootstrapData, cpu_id_counter) == BCD_CPU_COUNTER_OFFSET);
-zr::static_assert!(offset_of!(X86ApBootstrapData, cpu_waiting_mask) == BCD_CPU_WAITING_OFFSET);
-zr::static_assert!(offset_of!(X86ApBootstrapData, per_cpu) == BCD_PER_CPU_BASE_OFFSET);
+zr::static_assert!(
+    offset_of!(X86Bootstrap16Data, phys_gdtr_base)
+        == x86_asm_bindings::BCD_PHYS_GDTR_OFFSET as usize + 2
+);
+zr::static_assert!(
+    offset_of!(X86Bootstrap16Data, phys_long_mode_entry)
+        == x86_asm_bindings::BCD_PHYS_LM_ENTRY_OFFSET as usize
+);
+zr::static_assert!(
+    offset_of!(X86Bootstrap16Data, long_mode_cs) == x86_asm_bindings::BCD_LM_CS_OFFSET as usize
+);
+zr::static_assert!(
+    offset_of!(X86Bootstrap16Data, virt_long_mode_high_entry)
+        == x86_asm_bindings::BCD_VIRT_LM_HIGH_ENTRY_OFFSET as usize
+);
+zr::static_assert!(
+    offset_of!(X86ApBootstrapData, hdr)
+        == x86_asm_bindings::BCD_PHYS_BOOTSTRAP_PML4_OFFSET as usize
+);
+zr::static_assert!(
+    offset_of!(X86ApBootstrapData, cpu_id_counter)
+        == x86_asm_bindings::BCD_CPU_COUNTER_OFFSET as usize
+);
+zr::static_assert!(
+    offset_of!(X86ApBootstrapData, cpu_waiting_mask)
+        == x86_asm_bindings::BCD_CPU_WAITING_OFFSET as usize
+);
+zr::static_assert!(
+    offset_of!(X86ApBootstrapData, per_cpu) == x86_asm_bindings::BCD_PER_CPU_BASE_OFFSET as usize
+);
 
 /// Physical base address of the reserved 3-page low-memory 16-bit bootstrap buffer.
 ///
@@ -264,7 +276,7 @@ pub(super) fn x86_bootstrap16_acquire(entry64: usize) -> Result<(*mut c_void, PA
                 Some(bootstrap_phys_addr),
                 page::SHIFT as u8,
                 PAddr(bootstrap_phys_addr),
-                vmm_flag::VALLOC_SPECIFIC,
+                Commit::No,
                 ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE | ARCH_MMU_FLAG_PERM_EXECUTE,
             )
         };
@@ -295,7 +307,7 @@ pub(super) fn x86_bootstrap16_acquire(entry64: usize) -> Result<(*mut c_void, PA
             None,                                               // requested virtual address
             page::SHIFT as u8,                                  // alignment log2
             PAddr(bootstrap_phys_addr),                         // physical address
-            0,                                                  // vmm flags
+            Commit::No,                                         // commit
             ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE, // arch mmu flags
         )
     };
@@ -414,7 +426,7 @@ pub(super) fn x86_bootstrap16_acquire(entry64: usize) -> Result<(*mut c_void, PA
             phys_gdtr_limit: (temp_gdt_len - 1) as u16,
             phys_gdtr_base: temp_gdt_phys_addr as u32,
             phys_long_mode_entry: long_mode_entry as u32,
-            long_mode_cs: CODE_64_SELECTOR,
+            long_mode_cs: u32::from(super::CODE_64_SELECTOR),
             virt_long_mode_high_entry,
         });
     }

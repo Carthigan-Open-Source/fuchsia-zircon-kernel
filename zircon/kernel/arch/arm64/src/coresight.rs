@@ -22,7 +22,7 @@ use crate::console::{CMD_AVAIL_NORMAL, CmdArgs, static_command};
 use crate::kernel::types::{INVALID_CPU, PAddr};
 use crate::vm::arch_vm_aspace::{ARCH_MMU_FLAG_PERM_READ, ARCH_MMU_FLAG_UNCACHED_DEVICE};
 use crate::vm::vm::vaddr_to_paddr;
-use crate::vm::vm_aspace::VmAspace;
+use crate::vm::vm_aspace::{Commit, VmAspace};
 
 /// At the time of writing this, all observed ROM tables on the supported ARM
 /// boards fit within an 8MiB address range. Increase as needed.
@@ -262,7 +262,7 @@ unsafe extern "C" fn cmd_coresight(argc: c_int, argv: *const CmdArgs, _flags: u3
                 None,               // Requested virtual address
                 page::SHIFT as u8,  // Alignment log2
                 paddr,              // Physical address
-                0,                  // VMM flags
+                Commit::No,         // Commit
                 ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_UNCACHED_DEVICE, // MMU flags
             )
         } {

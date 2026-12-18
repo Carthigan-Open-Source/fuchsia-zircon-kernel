@@ -6,6 +6,7 @@
 
 #![no_std]
 
+use core::cell::UnsafeCell;
 use core::mem::ManuallyDrop;
 use core::sync::atomic::{AtomicU64, Ordering};
 use core::{cmp, fmt, slice};
@@ -132,10 +133,10 @@ impl Reservation<'_> {
 ///
 /// The caller is responsible for ensuring that there is at most one reader and one writer; no
 /// internal synchronization is provided to enforce single-producer or single-consumer exclusivity.
-/// `Buffer<A>` is automatically `Send + Sync` when `A` is; shared (`Sync`) access is sound only
-/// because every ring-access method taking `&self` ([`Self::reserve_shared`], [`Self::read`],
-/// [`Self::drain`]) is `unsafe` and requires callers to uphold single-producer / single-consumer
-/// exclusivity.
+/// `Buffer<A>` is `Send` when `A: Send` and `Sync` when `A: Sync`; shared (`Sync`) access is
+/// sound only because every ring-access method taking `&self` ([`Self::reserve_shared`],
+/// [`Self::read`], [`Self::drain`]) is `unsafe` and requires callers to uphold single-producer /
+/// single-consumer exclusivity.
 ///
 /// Backing storage is allocated dynamically during construction. The requested size must be a
 /// non-zero power of two not exceeding `MAX_STORAGE_SIZE` (2 GiB).
@@ -151,13 +152,20 @@ pub struct Buffer<A: Allocator = DefaultAllocator> {
     // - `storage` has a power-of-two byte length in `1..=Self::MAX_STORAGE_SIZE as usize`,
     //   zero-initialized in `try_new_in` and never replaced or resized until `Buffer` is dropped.
     // - `self.storage` must not be dereferenced (`self.storage.len()` or `&*self.storage`) while a
-    //   producer or consumer may be active, because `Box::deref` materializes `&[u8]` over the
-    //   entire `[0..size)` ring while a concurrent producer may hold `&mut [u8]` over a disjoint
-    //   writable sub-range, violating Stacked/Tree Borrows. Always project via
-    //   `kalloc::Box::as_ptr(&self.storage)`, which does not materialize a reference and remains
-    //   valid for both reads and writes.
-    storage: Box<[u8], A>,
+    //   producer or consumer may be active, because `Box::deref` materializes `&[UnsafeCell<u8>]`
+    //   over the entire `[0..size)` ring while a concurrent producer may hold `&mut [u8]` over a
+    //   disjoint writable sub-range, violating Stacked/Tree Borrows. Always project via
+    //   `Box::as_ptr(&self.storage)`, which does not materialize a reference. Its contract
+    //   forbids writing through the pointer except inside an `UnsafeCell`, and the ring is
+    //   `UnsafeCell` bytes, so writes through it are allowed.
+    storage: Box<[UnsafeCell<u8>], A>,
 }
+
+// SAFETY: `combined_pointers` is an `AtomicU64`, `A: Sync`, and every `&self` method that reads
+// or writes `storage` (`reserve_shared`, `read`, `drain`) is `unsafe` and requires callers to
+// enforce single-producer / single-consumer exclusivity over disjoint sub-ranges via
+// `Box::as_ptr(&self.storage)`.
+unsafe impl<A: Allocator + Sync> Sync for Buffer<A> {}
 
 impl<A: Allocator> fmt::Debug for Buffer<A> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -176,7 +184,7 @@ impl<A: Allocator> Buffer<A> {
             return Err(Status::INVALID_ARGS);
         }
 
-        let storage = Box::<[u8], A>::try_new_zeroed_slice_in(size as usize, allocator)
+        let storage = Box::<[UnsafeCell<u8>], A>::try_new_zeroed_slice_in(size as usize, allocator)
             .map_err(|_| Status::NO_MEMORY)?;
 
         Ok(Self { combined_pointers: AtomicU64::new(0), storage })
@@ -248,15 +256,16 @@ impl<A: Allocator> Buffer<A> {
             return Err(Status::NO_SPACE);
         }
 
-        let storage_ptr = raw.cast::<u8>();
+        let storage_ptr = raw.cast::<u8>().cast_mut();
         let write_offset = self.pointer_to_offset(initial_state.write);
         let ring_break_distance = storage_len - write_offset;
         let bytes_before_break = cmp::min(size, ring_break_distance);
 
         // SAFETY:
-        // - `raw` was projected via `kalloc::Box::as_ptr(&self.storage)`, which does not
-        //   materialize a reference over `[0..raw.len())` and remains valid for reads and writes,
-        //   pointing to a live, initialized allocation of `storage_len` bytes.
+        // - `raw` was projected via `Box::as_ptr(&self.storage)`, which does not materialize a
+        //   reference over `[0..raw.len())`, and points to a live, initialized allocation of
+        //   `storage_len` bytes. `UnsafeCell<u8>` is `#[repr(transparent)]` over `u8`, and
+        //   `Box::as_ptr` permits writes inside an `UnsafeCell`.
         // - `write_offset < storage_len` and `write_offset + bytes_before_break <= storage_len`,
         //   so the sub-slice lies within the single `storage` allocation.
         // - By `# Safety`, single-producer exclusivity prevents overlapping producer reservations,
@@ -330,16 +339,17 @@ impl<A: Allocator> Buffer<A> {
 
         let raw = Box::as_ptr(&self.storage);
         let storage_size = raw.len();
-        let storage_ptr = raw.cast::<u8>().cast_const();
+        let storage_ptr = raw.cast::<u8>();
         let amount_to_copy = cmp::min(available_data, len) as usize;
         let read_offset = self.pointer_to_offset(initial_state.read) as usize;
         let ring_break_distance = storage_size - read_offset;
         let bytes_before_break = cmp::min(amount_to_copy, ring_break_distance);
 
         // SAFETY:
-        // - `raw` was projected via `kalloc::Box::as_ptr(&self.storage)`, which does not
-        //   materialize a reference over `[0..storage_size)` and remains valid for reads and
-        //   writes, pointing to a live, initialized allocation of `storage_size` bytes.
+        // - `raw` was projected via `Box::as_ptr(&self.storage)`, which does not materialize a
+        //   reference over `[0..storage_size)`, and points to a live, initialized allocation of
+        //   `storage_size` bytes. `UnsafeCell<u8>` is `#[repr(transparent)]` over `u8`, so
+        //   casting `raw` to `*const u8` preserves element layout for read-only slicing.
         // - `read_offset < storage_size` and `read_offset + bytes_before_break <= storage_size`.
         // - By `# Safety`, single-consumer exclusivity holds (including across `copy_fn`) and any
         //   concurrent producer obeys `reserve_shared`; `amount_to_copy <= available_data` (loaded
@@ -508,6 +518,12 @@ impl Buffer<DefaultAllocator> {
 mod tests {
     use super::*;
     use kalloc::NoOpAllocator;
+
+    #[test]
+    fn test_buffer_sync_when_allocator_sync() {
+        fn assert_sync<T: Sync>() {}
+        assert_sync::<Buffer<NoOpAllocator>>();
+    }
 
     #[test]
     fn test_ring_pointers_from_combined() {
@@ -981,11 +997,11 @@ mod tests {
         reservation.write(&data).unwrap();
         reservation.commit().unwrap();
 
-        let ring = &*spsc.storage;
-        assert_eq!(ring[15], 1);
-        assert_eq!(ring[0], 2);
-        assert_eq!(ring[1], 3);
-        assert_eq!(ring[2], 4);
+        let ring = &mut *spsc.storage;
+        assert_eq!(*ring[15].get_mut(), 1);
+        assert_eq!(*ring[0].get_mut(), 2);
+        assert_eq!(*ring[1].get_mut(), 3);
+        assert_eq!(*ring[2].get_mut(), 4);
     }
 
     #[test]

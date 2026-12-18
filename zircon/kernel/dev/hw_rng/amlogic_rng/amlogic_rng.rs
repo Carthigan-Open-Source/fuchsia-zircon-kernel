@@ -50,9 +50,7 @@ impl HwRngOps for AmlogicRng {
             // Retry until RNG is ready.
             while !rng_is_ready() {
                 if retry > MAX_RETRY {
-                    // SAFETY: `dest` points to writable memory of `buf.len()` (`len + total_read`)
-                    // bytes.
-                    unsafe { mandatory_memset(dest, 0, len + total_read) };
+                    mandatory_memset(buf, 0);
                     return 0;
                 }
 
@@ -74,15 +72,7 @@ impl HwRngOps for AmlogicRng {
                     read_size,
                 );
             }
-            // SAFETY: `read_buf` is a live local `u32`, valid for writes of `size_of::<u32>()`
-            // bytes.
-            unsafe {
-                mandatory_memset(
-                    core::ptr::from_mut(&mut read_buf).cast::<u8>(),
-                    0,
-                    core::mem::size_of::<u32>(),
-                );
-            }
+            mandatory_memset(&mut read_buf, 0);
 
             total_read += read_size;
             len -= read_size;

@@ -9,7 +9,6 @@
 use core::fmt::{self, Write};
 use core::sync::atomic::{AtomicU32, Ordering};
 
-use arm64_feature_bindings::arm64_microarch;
 use debug::dprintf;
 use kprint::kprint;
 use libarch::arm64::{
@@ -45,6 +44,58 @@ use super::{arm64_feature_test, isb};
 use crate::kernel::bits::{bit, bits, bits_shift};
 use crate::kernel::mp::SMP_MAX_CPUS;
 use crate::kernel::types::cpu_num_t;
+
+/// Identified ARM64 CPU microarchitecture.
+#[allow(non_camel_case_types, clippy::upper_case_acronyms)]
+#[repr(u32)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum arm64_microarch {
+    UNKNOWN,
+
+    ARM_CORTEX_A32,
+    ARM_CORTEX_A35,
+    ARM_CORTEX_A53,
+    ARM_CORTEX_A55,
+    ARM_CORTEX_A57,
+    ARM_CORTEX_A65,
+    ARM_CORTEX_A65AE,
+    ARM_CORTEX_A72,
+    ARM_CORTEX_A73,
+    ARM_CORTEX_A75,
+    ARM_CORTEX_A76,
+    ARM_CORTEX_A76AE,
+    ARM_CORTEX_A77,
+    ARM_CORTEX_A78,
+    ARM_CORTEX_A78AE,
+    ARM_CORTEX_A78C,
+    ARM_CORTEX_A510,
+    ARM_CORTEX_A520,
+    ARM_CORTEX_A710,
+    ARM_CORTEX_A715,
+    ARM_CORTEX_A720,
+    ARM_CORTEX_A725,
+    ARM_CORTEX_X1,
+    ARM_CORTEX_X1C,
+    ARM_CORTEX_X2,
+    ARM_CORTEX_X3,
+    ARM_CORTEX_X4,
+    ARM_CORTEX_X925,
+    ARM_NEOVERSE_E1,
+    ARM_NEOVERSE_N1,
+    ARM_NEOVERSE_N2,
+    ARM_NEOVERSE_V1,
+
+    CAVIUM_CN88XX,
+    CAVIUM_CN99XX,
+
+    APPLE_UNKNOWN,
+
+    AMPERE_UNKNOWN,
+    AMPERE_1,
+    AMPERE_1A,
+
+    QEMU_TCG,
+}
 
 /// Cache size parameters.
 #[derive(Clone, Copy)]
@@ -182,7 +233,7 @@ pub const fn arch_vm_features() -> u32 {
 /// `MultiprocessorAffinityRegister::from` would debug-assert the RES1 bit 31.
 pub const MPIDR_EL1_RAW: SysReg<spec::MPIDR_EL1, u64> = SysReg::new();
 
-/// `MPIDR_MT` from `<arch/arm64/mp.h>`, which is defined as `(0x1ULL < 24)`: a comparison, so 1.
+/// Historically defined as `(0x1ULL < 24)` in `<arch/arm64/mp.h>`: a comparison, so 1.
 const MPIDR_MT: u64 = 1;
 
 /// One cache level's instruction or data cache, from CCSIDR_EL1.

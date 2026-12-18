@@ -36,8 +36,6 @@ bool cpp_pool_init(Pool* pool, internal::RangeIterationContext* state, size_t st
 
 bool cpp_pool_empty(const Pool* pool) { return pool->empty(); }
 
-size_t cpp_pool_size(const Pool* pool) { return pool->size(); }
-
 void cpp_pool_begin(const Pool* pool, PoolIteratorState* out) {
   new (out) PoolIteratorState{.front = pool->begin(), .back = pool->end()};
 }
@@ -78,11 +76,6 @@ bool cpp_pool_resize(Pool* pool, const Range* original, uint64_t new_size, uint6
   }
   *out_addr = result.value();
   return true;
-}
-
-const Range* cpp_pool_find_containing_range(const Pool* pool, uint64_t addr) {
-  auto it = pool->FindContainingRange(addr);
-  return it == pool->end() ? nullptr : &*it;
 }
 
 bool cpp_pool_update_ram_subranges(Pool* pool, Type type, uint64_t addr, uint64_t size) {

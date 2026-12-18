@@ -24,6 +24,37 @@ const EL2_GICV3_MAX_LRS: usize = 16;
 static_assert!(EL2_GICV3_MAX_APRS == MAX_APRS);
 static_assert!(EL2_GICV3_MAX_LRS <= MAX_LRS);
 
+// Implemented in assembly (`gic/el2.S`).
+unsafe extern "C" {
+    /// Reads GICv3 `ICH_*_EL2` state into `state` and zeroes `ICH_HCR_EL2`.
+    ///
+    /// # Safety
+    ///
+    /// The caller must uphold [`el2_gicv3_read_gich_state`]'s hardware and count preconditions,
+    /// ensure `state` is non-null, 8-byte aligned, and valid for reads and writes of
+    /// `size_of::<IchState>()` bytes with exclusive access for the duration of the call (with
+    /// `num_aprs` and `num_lrs` initialized), and ensure `num_aprs <= EL2_GICV3_MAX_APRS` and
+    /// `num_lrs <= EL2_GICV3_MAX_LRS` for the computed jump tables in `gic/el2.S`.
+    fn arm64_el2_gicv3_read_gich_state(state: *mut IchState);
+
+    /// Writes `state` and `hcr` into GICv3 `ICH_*_EL2` registers.
+    ///
+    /// # Safety
+    ///
+    /// The caller must uphold [`el2_gicv3_write_gich_state`]'s hardware and count preconditions,
+    /// ensure `state` is non-null, 8-byte aligned, and valid for reads of `size_of::<IchState>()`
+    /// initialized register bytes with no concurrent mutation for the duration of the call, and
+    /// ensure `num_aprs <= EL2_GICV3_MAX_APRS` and `num_lrs <= EL2_GICV3_MAX_LRS`.
+    fn arm64_el2_gicv3_write_gich_state(state: *const IchState, hcr: u64);
+
+    /// Reads the calling CPU's `ICH_VTR_EL2` register.
+    ///
+    /// # Safety
+    ///
+    /// Same hardware preconditions as [`el2_gicv3_read_gich_vtr`].
+    fn arm64_el2_gicv3_read_gich_vtr() -> u32;
+}
+
 /// Reads the calling CPU's GICv3 `ICH_*_EL2` registers into `state` and zeroes `ICH_HCR_EL2`.
 ///
 /// # Panics
@@ -46,21 +77,18 @@ unsafe fn el2_gicv3_read_gich_state(state: &mut IchState) {
     // Protect the computed jump tables in `gic/el2.S` against out-of-bounds branches.
     assert!(usize::from(state.num_aprs) <= EL2_GICV3_MAX_APRS);
     assert!(usize::from(state.num_lrs) <= EL2_GICV3_MAX_LRS);
-    // SAFETY: `el2_state::IchState` matches the layout and alignment of
-    // `hypervisor_bindings::IchState` (verified by `static_assert!` in `el2_state.rs`).
-    // `state: &mut IchState` guarantees a non-null, 8-byte aligned pointer valid for reads and
-    // writes of `size_of::<IchState>()` bytes within a single live allocation with exclusive access
-    // for the duration of this call (and `el2.S` writes only valid integer register fields). The
-    // release asserts enforce the `gic/el2.S` jump-table bounds (`state.num_aprs <=
-    // EL2_GICV3_MAX_APRS` and `state.num_lrs <= EL2_GICV3_MAX_LRS`), and the caller guarantees EL2
-    // execution with GICv3/v4 system registers implemented, `ICC_SRE_EL2.SRE == 1`, interrupts and
-    // preemption disabled on the calling CPU, and counts within hardware-implemented `ICH_VTR_EL2`
-    // limits.
-    unsafe {
-        hypervisor_bindings::arm64_el2_gicv3_read_gich_state(
-            ptr::from_mut(state).cast::<hypervisor_bindings::IchState>(),
-        );
-    }
+    // SAFETY: `IchState`'s layout matches `IS_*` in `el2_state.h` (verified by `static_assert!` in
+    // `el2_state.rs`). `state: &mut IchState` guarantees a non-null, 8-byte aligned pointer valid
+    // for reads and writes of `size_of::<IchState>()` bytes within a single live allocation with
+    // exclusive access for the duration of this call, and `gic/el2.S` does not retain `state` past
+    // return. `gic/el2.S` writes only valid integer register fields (its 64-bit `str` stores to
+    // `IS_VMCR` and `IS_MISR` also overwrite `Algn32`'s 4-byte trailing padding, which is within
+    // the 8-byte `#[repr(C, align(8))]` field). The release asserts enforce the `gic/el2.S`
+    // jump-table bounds (`state.num_aprs <= EL2_GICV3_MAX_APRS` and `state.num_lrs <=
+    // EL2_GICV3_MAX_LRS`), and the caller guarantees EL2 execution with GICv3/v4 system registers
+    // implemented, `ICC_SRE_EL2.SRE == 1`, interrupts and preemption disabled on the calling CPU,
+    // and counts within hardware-implemented `ICH_VTR_EL2` limits.
+    unsafe { arm64_el2_gicv3_read_gich_state(ptr::from_mut(state)) };
 }
 
 /// Writes `state` and `hcr` into the calling CPU's GICv3 `ICH_*_EL2` system registers.
@@ -85,22 +113,16 @@ unsafe fn el2_gicv3_write_gich_state(state: &IchState, hcr: u32) {
     // Protect the computed jump tables in `gic/el2.S` against out-of-bounds branches.
     assert!(usize::from(state.num_aprs) <= EL2_GICV3_MAX_APRS);
     assert!(usize::from(state.num_lrs) <= EL2_GICV3_MAX_LRS);
-    // SAFETY: `el2_state::IchState` matches the layout and alignment of
-    // `hypervisor_bindings::IchState` (verified by `static_assert!` in `el2_state.rs`).
-    // `state: &IchState` guarantees a non-null, 8-byte aligned pointer valid for reads of
-    // `size_of::<IchState>()` bytes within a single live allocation with no concurrent mutation for
-    // the duration of this call, and `el2.S` loads `vmcr` with a 32-bit `ldr` so `Algn32` padding
-    // is never read. The release asserts enforce the `gic/el2.S` jump-table bounds (`state.num_aprs
-    // <= EL2_GICV3_MAX_APRS` and `state.num_lrs <= EL2_GICV3_MAX_LRS`), and the caller guarantees
-    // EL2 execution with GICv3/v4 system registers implemented, `ICC_SRE_EL2.SRE == 1`, interrupts
-    // and preemption disabled on the calling CPU, and counts within hardware-implemented
-    // `ICH_VTR_EL2` limits.
-    unsafe {
-        hypervisor_bindings::arm64_el2_gicv3_write_gich_state(
-            ptr::from_ref(state).cast::<hypervisor_bindings::IchState>(),
-            u64::from(hcr),
-        );
-    }
+    // SAFETY: `IchState`'s layout matches `IS_*` in `el2_state.h` (verified by `static_assert!` in
+    // `el2_state.rs`). `state: &IchState` guarantees a non-null, 8-byte aligned pointer valid for
+    // reads of `size_of::<IchState>()` bytes within a single live allocation with no concurrent
+    // mutation for the duration of this call, `gic/el2.S` does not retain `state` past return, and
+    // `gic/el2.S` loads `vmcr` with a 32-bit `ldr` so `Algn32` padding is never read. The release
+    // asserts enforce the `gic/el2.S` jump-table bounds (`state.num_aprs <= EL2_GICV3_MAX_APRS`
+    // and `state.num_lrs <= EL2_GICV3_MAX_LRS`), and the caller guarantees EL2 execution with
+    // GICv3/v4 system registers implemented, `ICC_SRE_EL2.SRE == 1`, interrupts and preemption
+    // disabled on the calling CPU, and counts within hardware-implemented `ICH_VTR_EL2` limits.
+    unsafe { arm64_el2_gicv3_write_gich_state(ptr::from_ref(state), u64::from(hcr)) };
 }
 
 /// Reads the calling CPU's `ICH_VTR_EL2` system register.
@@ -114,5 +136,5 @@ unsafe fn el2_gicv3_write_gich_state(state: &IchState, hcr: u32) {
 unsafe fn el2_gicv3_read_gich_vtr() -> u32 {
     // SAFETY: Forwarded from the caller, which guarantees EL2 execution with `ICH_VTR_EL2`
     // implemented and `ICC_SRE_EL2.SRE == 1`.
-    unsafe { hypervisor_bindings::arm64_el2_gicv3_read_gich_vtr() }
+    unsafe { arm64_el2_gicv3_read_gich_vtr() }
 }

@@ -34,7 +34,7 @@ mod vmo_rs {
     use crate::vm::pmm::{self, ALLOC_FLAG_ANY, paddr_to_vm_page};
     use crate::vm::pmm_node::PmmOptDelayReuse;
     use crate::vm::scanner::AutoVmScannerDisable;
-    use crate::vm::vm_aspace::{Type, VmAspace, vmm_flag};
+    use crate::vm::vm_aspace::{Commit, Type, VmAspace};
     use crate::vm::vm_cow_pages::{
         DeferredOps, EvictionAction, RangeChangeOp, ReplaceTarget, VmCowPages, VmCowPagesOptions,
         VmCowRange, VmCowReclaimFailure,
@@ -716,7 +716,7 @@ mod vmo_rs {
                     0,
                     alloc_size,
                     0,
-                    vmm_flag::COMMIT,
+                    Commit::Yes,
                     ARCH_RW_FLAGS,
                 ),
                 "mapping object"
@@ -755,7 +755,7 @@ mod vmo_rs {
                     0,
                     alloc_size,
                     0,
-                    vmm_flag::COMMIT,
+                    Commit::Yes,
                     ARCH_RW_FLAGS,
                 ),
                 "mapping object"
@@ -788,7 +788,7 @@ mod vmo_rs {
                     0,
                     alloc_size,
                     0,
-                    vmm_flag::COMMIT,
+                    Commit::Yes,
                     ARCH_RW_FLAGS,
                 ),
                 "mapping object"
@@ -830,7 +830,7 @@ mod vmo_rs {
                     0,
                     alloc_size,
                     0,
-                    vmm_flag::COMMIT,
+                    Commit::Yes,
                     ARCH_RW_FLAGS,
                 ),
                 "mapping object"
@@ -854,7 +854,7 @@ mod vmo_rs {
                     0,
                     alloc_size,
                     0,
-                    vmm_flag::COMMIT,
+                    Commit::Yes,
                     ARCH_RW_FLAGS,
                 ),
                 "mapping object second time"
@@ -880,7 +880,7 @@ mod vmo_rs {
                     alloc_offset as u64,
                     alloc_size - alloc_offset,
                     0,
-                    vmm_flag::COMMIT,
+                    Commit::Yes,
                     ARCH_RW_FLAGS,
                 ),
                 "mapping object third time"
@@ -975,7 +975,7 @@ mod vmo_rs {
                     0,
                     alloc_size,
                     0,
-                    vmm_flag::COMMIT,
+                    Commit::Yes,
                     ARCH_RW_FLAGS,
                 ),
                 "mapping object"
@@ -1104,7 +1104,7 @@ mod vmo_rs {
                         0,
                         PAGE_SIZE_USIZE,
                         0,
-                        vmm_flag::COMMIT,
+                        Commit::Yes,
                         ARCH_RW_FLAGS,
                     ),
                     "map vmo"
@@ -1133,7 +1133,7 @@ mod vmo_rs {
                         0,
                         PAGE_SIZE_USIZE,
                         0,
-                        vmm_flag::COMMIT,
+                        Commit::Yes,
                         ARCH_RW_FLAGS,
                     ),
                     "map vmo again"
@@ -1377,7 +1377,7 @@ mod vmo_rs {
                     0,
                     alloc_size,
                     0,
-                    vmm_flag::COMMIT,
+                    Commit::Yes,
                     ARCH_RW_FLAGS,
                 ),
                 "mapping object"
@@ -3118,7 +3118,7 @@ mod vmo_rs {
                     0,
                     alloc_size as usize,
                     0,
-                    vmm_flag::COMMIT,
+                    Commit::Yes,
                     ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE,
                 )
             });
@@ -4283,7 +4283,7 @@ mod vmo_rs {
                     /*offset=*/ PAGE_SIZE,
                     /*size=*/ PAGE_SIZE_USIZE,
                     0,
-                    vmm_flag::COMMIT,
+                    Commit::Yes,
                     ARCH_RW_FLAGS,
                 )
             });
@@ -5022,7 +5022,7 @@ mod vmo_rs {
                 /*offset=*/ PAGE_SIZE,
                 /*size=*/ PAGE_SIZE as usize,
                 0,
-                vmm_flag::COMMIT,
+                Commit::Yes,
                 ARCH_RW_FLAGS,
             )
         });

@@ -56,11 +56,19 @@ use zx_types::{
 
 const LOCAL_TRACE: u32 = 0;
 
-// TODO(https://fxbug.dev/517301686): `VdsoFeatures`, `VdsoConstants`, `TimeValues` and
-// `TIME_VALUES_VMO_NAME` are hand-written mirrors of `vdso_constants` in
-// lib/userabi/vdso-constants.h and of `fasttime::internal::TimeValues` /
-// `kTimeValuesVmoName` in lib/fasttime/internal/abi.h, kept in sync by the layout assertions
-// below and in userabi_ffi.cc. They should come from bindgen crates owned by those libraries.
+// TODO(https://fxbug.dev/517301686): `ARM64_SYSCALL_SPECULATION_BARRIER_SIZE`, `VdsoFeatures`,
+// `VdsoConstants`, `TimeValues` and `TIME_VALUES_VMO_NAME` are hand-written mirrors of
+// lib/userabi/vdso-arm64.h, `vdso_constants` in lib/userabi/vdso-constants.h, and
+// `fasttime::internal::TimeValues` / `kTimeValuesVmoName` in lib/fasttime/internal/abi.h, kept in
+// sync by the assertions below and in userabi_ffi.cc. They should come from bindgen crates owned
+// by those libraries.
+
+/// Size of the speculation barrier following the `svc` instruction in the arm64 vDSO, which the
+/// return to user mode skips over.
+// LINT.IfChange
+#[cfg(target_arch = "aarch64")]
+pub const ARM64_SYSCALL_SPECULATION_BARRIER_SIZE: u64 = 12;
+// LINT.ThenChange(//zircon/kernel/lib/userabi/include/lib/userabi/vdso-arm64.h, //zircon/kernel/lib/userabi/userabi_ffi.cc)
 
 /// Bit maps indicating features (the `features` member of [`VdsoConstants`]).
 #[repr(C)]

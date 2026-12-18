@@ -13,32 +13,6 @@ use zr::static_assert;
 
 use super::super::common::regs::{edx_eax, split_edx_eax};
 
-// LINT.IfChange(vmx_state_offsets)
-const VS_RESUME: usize = 0;
-
-const HS_RSP: usize = VS_RESUME + 8;
-const HS_XCR0: usize = HS_RSP + 8;
-
-const GS_RAX: usize = HS_XCR0 + 8;
-const GS_RCX: usize = GS_RAX + 8;
-const GS_RDX: usize = GS_RCX + 8;
-const GS_RBX: usize = GS_RDX + 8;
-const GS_RBP: usize = GS_RBX + 8;
-const GS_RSI: usize = GS_RBP + 8;
-const GS_RDI: usize = GS_RSI + 8;
-const GS_R8: usize = GS_RDI + 8;
-const GS_R9: usize = GS_R8 + 8;
-const GS_R10: usize = GS_R9 + 8;
-const GS_R11: usize = GS_R10 + 8;
-const GS_R12: usize = GS_R11 + 8;
-const GS_R13: usize = GS_R12 + 8;
-const GS_R14: usize = GS_R13 + 8;
-const GS_R15: usize = GS_R14 + 8;
-const GS_CR2: usize = GS_R15 + 8;
-// LINT.ThenChange(
-//   //zircon/kernel/arch/x86/include/arch/x86/hypervisor/vmx_state.h:vmx_state_offsets
-// )
-
 /// Holds the register state used to restore a host.
 #[repr(C)]
 #[derive(Default)]
@@ -133,24 +107,30 @@ macro_rules! gs_offset {
     };
 }
 
-static_assert!(offset_of!(VmxState, resume) == VS_RESUME);
+static_assert!(offset_of!(VmxState, resume) == hypervisor_bindings::VS_RESUME as usize);
 
-static_assert!(offset_of!(VmxState, host_state) + offset_of!(HostState, rsp) == HS_RSP);
-static_assert!(offset_of!(VmxState, host_state) + offset_of!(HostState, xcr0) == HS_XCR0);
+static_assert!(
+    offset_of!(VmxState, host_state) + offset_of!(HostState, rsp)
+        == hypervisor_bindings::HS_RSP as usize
+);
+static_assert!(
+    offset_of!(VmxState, host_state) + offset_of!(HostState, xcr0)
+        == hypervisor_bindings::HS_XCR0 as usize
+);
 
-static_assert!(gs_offset!(rax) == GS_RAX);
-static_assert!(gs_offset!(rbx) == GS_RBX);
-static_assert!(gs_offset!(rcx) == GS_RCX);
-static_assert!(gs_offset!(rdx) == GS_RDX);
-static_assert!(gs_offset!(rdi) == GS_RDI);
-static_assert!(gs_offset!(rsi) == GS_RSI);
-static_assert!(gs_offset!(rbp) == GS_RBP);
-static_assert!(gs_offset!(r8) == GS_R8);
-static_assert!(gs_offset!(r9) == GS_R9);
-static_assert!(gs_offset!(r10) == GS_R10);
-static_assert!(gs_offset!(r11) == GS_R11);
-static_assert!(gs_offset!(r12) == GS_R12);
-static_assert!(gs_offset!(r13) == GS_R13);
-static_assert!(gs_offset!(r14) == GS_R14);
-static_assert!(gs_offset!(r15) == GS_R15);
-static_assert!(gs_offset!(cr2) == GS_CR2);
+static_assert!(gs_offset!(rax) == hypervisor_bindings::GS_RAX as usize);
+static_assert!(gs_offset!(rbx) == hypervisor_bindings::GS_RBX as usize);
+static_assert!(gs_offset!(rcx) == hypervisor_bindings::GS_RCX as usize);
+static_assert!(gs_offset!(rdx) == hypervisor_bindings::GS_RDX as usize);
+static_assert!(gs_offset!(rdi) == hypervisor_bindings::GS_RDI as usize);
+static_assert!(gs_offset!(rsi) == hypervisor_bindings::GS_RSI as usize);
+static_assert!(gs_offset!(rbp) == hypervisor_bindings::GS_RBP as usize);
+static_assert!(gs_offset!(r8) == hypervisor_bindings::GS_R8 as usize);
+static_assert!(gs_offset!(r9) == hypervisor_bindings::GS_R9 as usize);
+static_assert!(gs_offset!(r10) == hypervisor_bindings::GS_R10 as usize);
+static_assert!(gs_offset!(r11) == hypervisor_bindings::GS_R11 as usize);
+static_assert!(gs_offset!(r12) == hypervisor_bindings::GS_R12 as usize);
+static_assert!(gs_offset!(r13) == hypervisor_bindings::GS_R13 as usize);
+static_assert!(gs_offset!(r14) == hypervisor_bindings::GS_R14 as usize);
+static_assert!(gs_offset!(r15) == hypervisor_bindings::GS_R15 as usize);
+static_assert!(gs_offset!(cr2) == hypervisor_bindings::GS_CR2 as usize);

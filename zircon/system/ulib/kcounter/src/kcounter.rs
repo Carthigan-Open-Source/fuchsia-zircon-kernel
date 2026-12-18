@@ -145,8 +145,6 @@ fn should_include(entry: &Descriptor) -> bool {
         b"handles.made",
         b"init.target.time.msec",
         b"init.userboot.time.msec",
-        b"port.cancel",
-        b"port.cancel_key",
         b"profile.create",
         b"profile.set",
     ];

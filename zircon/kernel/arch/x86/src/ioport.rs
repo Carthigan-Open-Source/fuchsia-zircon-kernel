@@ -243,15 +243,8 @@ impl IoBitmap {
             // Optimistically allocate a bitmap structure if we don't have one, and
             // we'll see if we actually need this allocation later. In the common
             // case, when we make the allocation we will use it.
-            let mut uninit =
-                kalloc::Box::<RleBitmap>::try_new_uninit().map_err(|_| Status::NO_MEMORY)?;
-            // SAFETY: `uninit.as_mut_ptr()` points to valid, aligned, uninitialized
-            // heap memory for `RleBitmap` that remains pinned until `Box::drop` drops it in
-            // place, and `RleBitmap::new()` is infallible.
-            optimistic_bitmap = Some(unsafe {
-                let _ = RleBitmap::new().__pinned_init(uninit.as_mut_ptr());
-                Pin::new_unchecked(uninit.assume_init())
-            });
+            optimistic_bitmap =
+                Some(kalloc::Box::try_pin_init(RleBitmap::new()).map_err(|_| Status::NO_MEMORY)?);
         }
 
         // Create a free-list in case any of our bitmap operations need to free any

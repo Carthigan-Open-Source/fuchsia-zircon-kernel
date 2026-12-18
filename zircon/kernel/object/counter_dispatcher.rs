@@ -15,25 +15,13 @@ use zx_types::{
     zx_rights_t,
 };
 
-use super::counter_dispatcher_ffi::cpp_counter_dispatcher_create;
-
 use super::{DispatcherOps, KernelHandle};
-
-use object_constants_rs as object_constants;
-
-// Ensure size and alignment match the constants in object-constants.
-zr::static_assert_size_and_align!(
-    CounterDispatcherState,
-    object_constants::kCounterDispatcherStateSize,
-    object_constants::kCounterDispatcherStateAlign,
-);
 
 define_kcounter!(DISPATCHER_COUNTER_CREATE_COUNT, "dispatcher.counter.create", Sum);
 define_kcounter!(DISPATCHER_COUNTER_DESTROY_COUNT, "dispatcher.counter.destroy", Sum);
 
 #[guarded]
 #[pin_data(PinnedDrop)]
-#[repr(C)]
 pub struct CounterDispatcherState {
     canary: Canary<{ fbl::magic(b"CNTR") }>,
 
@@ -45,9 +33,7 @@ pub struct CounterDispatcherState {
 }
 
 impl CounterDispatcherState {
-    pub fn init(
-        _dispatcher: *const CounterDispatcher,
-    ) -> impl PinInit<Self, core::convert::Infallible> {
+    fn init() -> impl PinInit<Self, core::convert::Infallible> {
         DISPATCHER_COUNTER_CREATE_COUNT.add(1);
         pin_init!(Self {
             canary: Canary::new(),
@@ -64,11 +50,10 @@ impl PinnedDrop for CounterDispatcherState {
     }
 }
 
-crate::object::dispatcher::impl_dispatcher_facade_with_state!(
+crate::object::dispatcher::define_dispatcher!(
     pub struct CounterDispatcher,
     CounterDispatcherState,
-    ZX_OBJ_TYPE_COUNTER,
-    object_constants::kCounterDispatcherStateOffset
+    ZX_OBJ_TYPE_COUNTER
 );
 
 impl CounterDispatcher {
@@ -147,10 +132,10 @@ impl CounterDispatcher {
         }
     }
 
-    /// Creates a new CounterDispatcher via C++ and returns its kernel handle and rights.
+    /// Creates a new `CounterDispatcher` and returns its kernel handle and rights.
     pub fn create() -> Result<(KernelHandle<Self>, zx_rights_t), Status> {
-        // SAFETY: `cpp_counter_dispatcher_create` initializes the handle on success.
-        let handle = unsafe { KernelHandle::create(|out| cpp_counter_dispatcher_create(out)) }?;
-        Ok((handle, ZX_DEFAULT_COUNTER_RIGHTS))
+        let disp =
+            Self::alloc_with_state(ZX_COUNTER_NON_POSITIVE, |_, _| CounterDispatcherState::init())?;
+        Ok((KernelHandle::new(disp), ZX_DEFAULT_COUNTER_RIGHTS))
     }
 }

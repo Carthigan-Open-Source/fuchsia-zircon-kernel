@@ -329,6 +329,22 @@ pub struct MBufChain {
     size: usize,
 }
 
+// SAFETY:
+// - `buffers` exclusively owns the PMM-allocated `MBuf` nodes, which contain no thread-local state
+//   and can be accessed or freed from any thread.
+// - `read_cursor_off` and `size` are plain `usize` values (`Send + Sync`).
+// - `PinnedDrop::drop` frees all owned PMM `MBuf` nodes via `free_mbufs` with no thread-local
+//   affinity, so dropping on another thread (including a deferred-deletion thread) is sound.
+unsafe impl Send for MBufChain {}
+// SAFETY: `MBufChain` has no interior mutability; `&MBufChain` only permits shared reads of
+// `read_cursor_off`, `size`, and the owned `MBuf` nodes in `buffers`.
+unsafe impl Sync for MBufChain {}
+
+const _: () = {
+    const fn assert_send_sync<T: Send + Sync>() {}
+    let _ = assert_send_sync::<MBufChain>;
+};
+
 impl MBufChain {
     /// Although the maximum size of the data in an MBuf is a kernel implementation detail, it is
     /// visible to user space. To avoid unintentionally changing it when modifying other data

@@ -7,6 +7,9 @@
 #ifndef ZIRCON_KERNEL_ARCH_ARM64_INCLUDE_ARCH_CURRENT_THREAD_H_
 #define ZIRCON_KERNEL_ARCH_ARM64_INCLUDE_ARCH_CURRENT_THREAD_H_
 
+#include <stddef.h>
+
+#include <arch/arch_thread.h>
 #include <ktl/byte.h>
 
 // Routines to directly access the current thread pointer out of the current
@@ -29,7 +32,7 @@ static inline Thread* arch_get_current_thread() {
   // for us to rely on computing this member offset via offsetof.
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Winvalid-offsetof"
-  tp -= offsetof(Thread, arch_.thread_pointer_location);
+  tp -= offsetof(Thread, arch_) + ARCH_THREAD_TP_OFFSET;
 #pragma GCC diagnostic pop
 
   return reinterpret_cast<Thread*>(tp);

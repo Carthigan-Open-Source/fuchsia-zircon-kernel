@@ -2440,7 +2440,7 @@ mod dpc_worker_test {
     use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
     use debug::dprintf;
-    use pin_init::{PinInit, stack_pin_init};
+    use pin_init::stack_pin_init;
     use zx_types::{ZX_OK, ZX_TIME_INFINITE};
 
     use crate::arm_smmu::common::env::SmmuWorker;
@@ -2451,16 +2451,9 @@ mod dpc_worker_test {
     use crate::kernel::thread;
     use crate::platform_rs::timer::{DurationMono, InstantMono};
 
-    /// Heap-allocates and pin-initializes an [`SmmuWorker`] directly from root allocation
-    /// provenance (avoiding `kalloc::Box::try_pin_init`'s intermediate `DerefMut` reborrow).
+    /// Heap-allocates and pin-initializes an [`SmmuWorker`].
     fn pin_init_worker_box() -> Option<Pin<kalloc::Box<SmmuWorker>>> {
-        let uninit = kalloc::Box::<SmmuWorker>::try_new_uninit().ok()?;
-        let ptr = kalloc::Box::into_raw(uninit).cast::<SmmuWorker>();
-        // SAFETY: `ptr` is the non-null, aligned, exclusively writable root heap allocation
-        // pointer from `kalloc::Box::into_raw`, initialized in place and pinned until dropped.
-        let Ok(()) = unsafe { SmmuWorker::init().__pinned_init(ptr) };
-        // SAFETY: `ptr` was just fully initialized above and was allocated by `kalloc::Box`.
-        Some(unsafe { Pin::new_unchecked(kalloc::Box::from_raw(ptr)) })
+        kalloc::Box::try_pin_init(SmmuWorker::init()).ok()
     }
 
     /// Tests `SmmuWorker` on Zircon's `DpcRunner` (`QueueType::General`): no-op `schedule` while
@@ -2611,8 +2604,8 @@ mod dpc_worker_test {
         // Helper thread entry that calls `stop()` and immediately drops the heap-allocated
         // `Pin<Box<SmmuWorker>>` to verify there is no use-after-free on `dpc_thunk` exit.
         extern "C" fn stop_and_drop_entry(arg: *mut c_void) -> i32 {
-            // SAFETY: `arg` was produced by `Box::into_raw(Pin::into_inner_unchecked(worker))` and
-            // transferred uniquely to this thread.
+            // SAFETY: `arg` was produced by `kalloc::Box::into_raw_with_allocator` of the unpinned
+            // `worker` and transferred uniquely to this thread.
             let worker =
                 unsafe { Pin::new_unchecked(kalloc::Box::from_raw(arg.cast::<SmmuWorker>())) };
             worker.stop();
@@ -2710,7 +2703,8 @@ mod dpc_worker_test {
 
         // SAFETY: Ownership of the pinned heap `SmmuWorker` is transferred to
         // `stop_and_drop_entry`.
-        let raw_worker = unsafe { kalloc::Box::into_raw(Pin::into_inner_unchecked(worker)) };
+        let raw_worker =
+            unsafe { kalloc::Box::into_raw_with_allocator(Pin::into_inner_unchecked(worker)).0 };
         // SAFETY: `stop_and_drop_entry` owns `raw_worker` and is joined below.
         let Ok(stopper) = (unsafe {
             thread::spawn(c"smmu_worker_stop_q".as_ptr(), stop_and_drop_entry, raw_worker.cast())
@@ -2807,7 +2801,9 @@ mod dpc_worker_test {
 
             // SAFETY: Ownership of the pinned heap `SmmuWorker` is transferred to
             // `stop_and_drop_entry`.
-            let raw_worker = unsafe { kalloc::Box::into_raw(Pin::into_inner_unchecked(worker)) };
+            let raw_worker = unsafe {
+                kalloc::Box::into_raw_with_allocator(Pin::into_inner_unchecked(worker)).0
+            };
             let name = if self_reschedule {
                 c"smmu_worker_stop_r".as_ptr()
             } else {

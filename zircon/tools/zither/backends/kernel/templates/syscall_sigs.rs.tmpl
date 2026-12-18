@@ -21,7 +21,7 @@ use zx_types::*;
 {{- range . }}
 
 #[allow(non_camel_case_types)]
-pub type {{ LowerCaseWithUnderscores . }} = extern "C" fn(
+pub type {{ LowerCaseWithUnderscores . }} = fn(
 {{- range .Parameters }}
     {{ RustKernelParameterType . }},
 {{- end }}

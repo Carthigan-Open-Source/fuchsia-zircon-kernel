@@ -4,9 +4,7 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-use super::dispatcher::{
-    DispatcherOps, impl_dispatcher_facade_with_state, impl_dispatcher_state_init,
-};
+use super::dispatcher::{DispatcherOps, define_dispatcher};
 use super::handle::KernelHandle;
 use crate::arch_rs::{CopyContext, UserCopyCaptureFaultsError, arch_copy_from_user_capture_faults};
 use crate::kernel::thread::soft_fault;
@@ -26,22 +24,12 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use core::{cmp, ptr};
 use fbl::{Canary, RefPtr};
 use ksync::{KMutex, guarded};
-use object_constants_rs::{
-    kIoBufferSharedRegionDispatcherStateAlign, kIoBufferSharedRegionDispatcherStateOffset,
-    kIoBufferSharedRegionDispatcherStateSize,
-};
 use pin_init::{PinInit, pin_data, pin_init, pinned_drop};
 use zx_status::Status;
 use zx_types::{
     ZX_DEFAULT_IOB_SHARED_REGION_RIGHTS, ZX_IOB_SHARED_REGION_UPDATED,
-    ZX_OBJ_TYPE_IOB_SHARED_REGION, zx_iovec_t, zx_rights_t, zx_status_t,
+    ZX_OBJ_TYPE_IOB_SHARED_REGION, zx_iovec_t, zx_rights_t,
 };
-
-zr::static_assert_size_and_align!(
-    IoBufferSharedRegionDispatcherState,
-    kIoBufferSharedRegionDispatcherStateSize,
-    kIoBufferSharedRegionDispatcherStateAlign,
-);
 
 /// The header used with the mediated write ring buffer discipline.
 #[repr(C)]
@@ -56,7 +44,6 @@ const _: () = assert!(HEADER_SIZE == size_of::<Header>());
 
 #[guarded]
 #[pin_data(PinnedDrop)]
-#[repr(C)]
 pub struct IoBufferSharedRegionDispatcherState {
     canary: Canary<{ fbl::magic(b"IOSR") }>,
     vmo: RefPtr<VmObjectPaged>,
@@ -68,8 +55,7 @@ pub struct IoBufferSharedRegionDispatcherState {
 }
 
 impl IoBufferSharedRegionDispatcherState {
-    pub fn init(
-        _dispatcher: *const IoBufferSharedRegionDispatcher,
+    fn init(
         vmo: &RefPtr<VmObjectPaged>,
         mapping: &RefPtr<VmMapping>,
         base: VAddr,
@@ -91,11 +77,10 @@ impl PinnedDrop for IoBufferSharedRegionDispatcherState {
     }
 }
 
-impl_dispatcher_facade_with_state!(
+define_dispatcher!(
     pub struct IoBufferSharedRegionDispatcher,
     IoBufferSharedRegionDispatcherState,
-    ZX_OBJ_TYPE_IOB_SHARED_REGION,
-    kIoBufferSharedRegionDispatcherStateOffset
+    ZX_OBJ_TYPE_IOB_SHARED_REGION
 );
 
 impl IoBufferSharedRegionDispatcher {
@@ -115,24 +100,6 @@ impl crate::object::DispatcherImpl for IoBufferSharedRegionDispatcher {
     }
 }
 
-impl_dispatcher_state_init!(
-    IoBufferSharedRegionDispatcher,
-    IoBufferSharedRegionDispatcherState,
-    vmo: &RefPtr<VmObjectPaged>,
-    mapping: &RefPtr<VmMapping>,
-    base: VAddr,
-);
-
-#[allow(improper_ctypes)]
-unsafe extern "C" {
-    fn cpp_io_buffer_shared_region_dispatcher_create(
-        vmo: &RefPtr<VmObjectPaged>,
-        mapping: &RefPtr<VmMapping>,
-        base: VAddr,
-        handle_out: *mut MaybeUninit<KernelHandle<IoBufferSharedRegionDispatcher>>,
-    ) -> zx_status_t;
-}
-
 impl IoBufferSharedRegionDispatcher {
     /// Creates a new `IoBufferSharedRegionDispatcher`.
     pub fn create(size: u64) -> Result<(KernelHandle<Self>, zx_rights_t), Status> {
@@ -147,13 +114,10 @@ impl IoBufferSharedRegionDispatcher {
             map_size,
             |mapping, len| mapping.map_range(0, len, true, false),
             |vmo, mapping, base| {
-                // SAFETY: `cpp_io_buffer_shared_region_dispatcher_create` initializes `handle` on
-                // success.
-                unsafe {
-                    KernelHandle::create(|out| {
-                        cpp_io_buffer_shared_region_dispatcher_create(vmo, mapping, base, out)
-                    })
-                }
+                let disp = Self::alloc_with_state(0, |_, _| {
+                    IoBufferSharedRegionDispatcherState::init(vmo, mapping, base)
+                })?;
+                Ok(KernelHandle::new(disp))
             },
         )
     }

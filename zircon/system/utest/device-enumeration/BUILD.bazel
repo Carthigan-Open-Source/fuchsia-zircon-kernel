@@ -47,9 +47,7 @@ fx_cc_library(
     alwayslink = True,
 )
 
-# GN's bootfs_test() expects the binary at test/device-enumeration-test via
-# distribution_entries metadata, which cc_test_executable() omits.
-# @bazel2gn:raw_attribute:metadata = { distribution_entries = [ { source = rebase_path("$root_out_dir/device-enumeration-test", root_build_dir) destination = "test/device-enumeration-test" label = get_label_info(":device-enumeration", "label_with_toolchain") } ] }
+# @bazel2gn:skip
 fx_cc_test_binary(
     name = "device-enumeration",
     srcs = [
@@ -67,7 +65,6 @@ fx_cc_test_binary(
         "boards/vim3.cc",
         "bootfs_main.cc",
     ],
-    gn_output_name = "device-enumeration-test",
     deps = [
         ":common",
         "//sdk/fidl/fuchsia.acpi.tables:fuchsia.acpi.tables_cpp",
@@ -75,15 +72,11 @@ fx_cc_test_binary(
     ],
 )
 
-# Tagged manual to keep it out of //zircon/system/utest:bazel_tests and satisfy
-# bazel_no_undiscovered_test_targets until wired into
-# //src/bringup/tests:bootfs_tests_package (https://fxbug.dev/590684026);
-# GN's bootfs_test() above the sentinel currently packages it for bringup.
 fx_bootfs_test(
     name = "device-enumeration-bootfs-test",
     binary = ":device-enumeration",
-    tags = ["manual"],
     test_name = "device-enumeration-test",
+    visibility = ["//src/bringup/tests:__pkg__"],
 )
 
 # LINT.IfChange(include_packaged_drivers)

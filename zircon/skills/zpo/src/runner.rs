@@ -60,6 +60,19 @@ impl std::fmt::Display for ProfileUnavailable {
 
 impl std::error::Error for ProfileUnavailable {}
 
+fn load_command(command: &str, fuchsia_dir: &Path) -> std::process::Command {
+    let mut cmd = std::process::Command::new("/bin/sh");
+    cmd.arg("-c")
+        .arg(command)
+        .current_dir(fuchsia_dir)
+        .env("FUCHSIA_DIR", fuchsia_dir)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .process_group(0);
+    cmd
+}
+
 /// The captures that count: everything but the CPU profile captures.
 pub fn regular_captures(info: &Value) -> Vec<Value> {
     captures(info).into_iter().filter(|c| !truthy(c.get("profile"))).collect()
@@ -644,14 +657,7 @@ impl Runner {
                 trace_out = with_suffix(out, ".trace.fxt");
             }
             if ld.mode == "automated" && !ld.command.is_empty() {
-                let child = std::process::Command::new("/bin/sh")
-                    .arg("-c")
-                    .arg(&ld.command)
-                    .current_dir(dev.fuchsia_dir())
-                    .stdin(std::process::Stdio::null())
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
-                    .process_group(0)
+                let child = load_command(&ld.command, dev.fuchsia_dir())
                     .spawn()
                     .context("could not start the load command")?;
                 proc_child = Some(child);
@@ -1819,5 +1825,17 @@ mod tests {
         }
         assert_eq!(std::fs::read_dir(d.path()).unwrap().count(), 1);
         assert_eq!(std::fs::read_to_string(&path).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn automated_load_sees_fuchsia_dir() {
+        let d = tempfile::tempdir().unwrap();
+        let status =
+            load_command("printf '%s' \"$FUCHSIA_DIR\" > seen", d.path()).status().unwrap();
+        assert!(status.success());
+        assert_eq!(
+            std::fs::read_to_string(d.path().join("seen")).unwrap(),
+            d.path().display().to_string()
+        );
     }
 }

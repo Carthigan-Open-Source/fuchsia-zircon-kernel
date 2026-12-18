@@ -31,7 +31,7 @@ To avoid this problem:
     [`zx_thread_write_state()`][thread_write_state].
 
 *   We disallow setting the thread entry point to a non-canonical address in
-    `ThreadDispatcher::MakeRunnable()`.
+    `ThreadDispatcher::make_runnable()`.
 
 *   We disallow setting non-userspace addresses in
     [`zx_thread_start()`][thread_start] and [`zx_process_start()`][process_start].

@@ -73,11 +73,12 @@ unsafe fn platform_save_bootloader_data() {
         // `usize` and stays mapped and exclusively owned by `MAPPED_CRASHLOG` for the life of the
         // kernel. `platform_save_bootloader_data` runs at most once during single-threaded early
         // boot after `post_handoff_bootstrap` and `arch_early_init` have completed architectural
-        // CPU/cache feature initialization.
-        unsafe {
-            let _ = Pin::static_ref(&MAPPED_CRASHLOG).init_pin(MappedCrashlog::new(range));
-            let _ = PlatformCrashlog::bind(MAPPED_CRASHLOG.get_unchecked());
-        }
+        // CPU/cache feature initialization, and `MAPPED_CRASHLOG` lives in `'static` storage and
+        // is never mutably borrowed or dropped after `init_pin`.
+        let Ok(()) =
+            unsafe { Pin::static_ref(&MAPPED_CRASHLOG).init_pin(MappedCrashlog::new(range)) };
+        // SAFETY: The infallible `init_pin` above just initialized `MAPPED_CRASHLOG`.
+        let _ = PlatformCrashlog::bind(unsafe { MAPPED_CRASHLOG.get_unchecked() });
     }
 }
 

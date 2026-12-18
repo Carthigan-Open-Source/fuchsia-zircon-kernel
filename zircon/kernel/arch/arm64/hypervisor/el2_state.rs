@@ -4,7 +4,10 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-//! Guest and host EL2 register state structures (`<arch/arm64/hypervisor/el2_state.h>`).
+//! Guest and host EL2 register state structures.
+//!
+//! Field offsets and bounds are validated at compile time against
+//! `<arch/arm64/hypervisor/el2_state.h>`, which `el2.S` and `gic/el2.S` include.
 
 use core::mem::{align_of, offset_of, size_of};
 use hypervisor_bindings as bindings;
@@ -30,8 +33,7 @@ const IS_MAX_APR_GROUPS: usize = bindings::IS_MAX_APR_GROUPS as usize;
 /// Maximum GICH list registers in [`IchState`].
 pub const IS_MAX_LRS: usize = bindings::IS_MAX_LRS as usize;
 
-/// 8-byte-aligned 32-bit register slot (`algn32_t` in `el2_state.h`), accessed via 64-bit
-/// loads/stores in `el2.S`.
+/// 8-byte-aligned 32-bit register slot, accessed via 64-bit loads/stores in `el2.S`.
 ///
 /// The upper 4 bytes are trailing struct padding so assembly writes (such as ARMv8.7+
 /// `ESR_EL2.ISS2`) need not preserve specific values, and derived `PartialEq`/`Eq`/`Debug`
@@ -44,7 +46,7 @@ static_assert!(size_of::<Algn32>() == 8);
 static_assert!(align_of::<Algn32>() == 8);
 static_assert!(offset_of!(Algn32, 0) == 0);
 
-/// Saved floating-point and SIMD register state (`struct FpState` in `el2_state.h`).
+/// Saved floating-point and SIMD register state (`FS_*` offsets in `el2_state.h`).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Zeroable)]
 pub struct FpState {
@@ -62,7 +64,7 @@ static_assert!(offset_of!(FpState, q) == bindings::FS_Q0 as usize);
 static_assert!(offset_of!(FpState, fpsr) == bindings::FS_FPSR as usize);
 static_assert!(offset_of!(FpState, fpcr) == bindings::FS_FPCR as usize);
 
-/// Saved EL0/EL1/EL2 guest system registers (`struct SystemState` in `el2_state.h`).
+/// Saved EL0/EL1/EL2 guest system registers (`SS_*` offsets in `el2_state.h`).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, Zeroable)]
 pub struct SystemState {
@@ -151,7 +153,7 @@ static_assert!(offset_of!(SystemState, amair_el1) == bindings::SS_AMAIR_EL1 as u
 static_assert!(offset_of!(SystemState, elr_el2) == bindings::SS_ELR_EL2 as usize);
 static_assert!(offset_of!(SystemState, spsr_el2) == bindings::SS_SPSR_EL2 as usize);
 
-/// Saved host system registers across guest entry (`struct HostSystemState` in `el2_state.h`).
+/// Saved host system registers across guest entry (`HSS_*` offsets in `el2_state.h`).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, Zeroable)]
 pub struct HostSystemState {
@@ -175,7 +177,7 @@ static_assert!(offset_of!(HostSystemState, cpacr_el1) == bindings::HSS_CPACR_EL1
 static_assert!(offset_of!(HostSystemState, mdscr_el1) == bindings::HSS_MDSCR_EL1 as usize);
 static_assert!(offset_of!(HostSystemState, tpidr_el1) == bindings::HSS_TPIDR_EL1 as usize);
 
-/// Saved guest CPU and VM-exit state (`struct GuestState` in `el2_state.h`).
+/// Saved guest CPU and VM-exit state (`GS_*` offsets in `el2_state.h`).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Zeroable)]
 pub struct GuestState {
@@ -201,7 +203,7 @@ pub struct GuestState {
     pub vmpidr_el2: u64,
 }
 
-static_assert!(size_of::<GuestState>() == (bindings::kHsXregsOffset - bindings::GS_X0 as usize));
+static_assert!(size_of::<GuestState>() == (bindings::HS_XREGS as usize - bindings::GS_X0 as usize));
 static_assert!(align_of::<GuestState>() == 16);
 
 impl GuestState {
@@ -215,7 +217,7 @@ impl GuestState {
     }
 }
 
-/// Saved host CPU state (`struct HostState` in `el2_state.h`).
+/// Saved host CPU state (`HS_*` offsets in `el2_state.h`).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Zeroable)]
 pub struct HostState {
@@ -229,17 +231,17 @@ pub struct HostState {
 static_assert!(offset_of!(HostState, x) == 0);
 static_assert!(
     offset_of!(HostState, system_state)
-        == bindings::kHsSystemStateOffset - bindings::kHsXregsOffset
+        == bindings::HS_SYSTEM_STATE as usize - bindings::HS_XREGS as usize
 );
 static_assert!(
     size_of::<HostState>()
-        == ((bindings::kHsSystemStateOffset - bindings::kHsXregsOffset)
+        == ((bindings::HS_SYSTEM_STATE as usize - bindings::HS_XREGS as usize)
             + size_of::<HostSystemState>())
         .next_multiple_of(align_of::<HostState>())
 );
 static_assert!(align_of::<HostState>() == 8);
 
-/// Saved virtual interrupt controller register state (`struct IchState` in `el2_state.h`).
+/// Saved virtual interrupt controller register state (`IS_*` offsets in `el2_state.h`).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Zeroable)]
 pub struct IchState {
@@ -260,17 +262,17 @@ pub struct IchState {
     pub lr: [u64; IS_MAX_LRS],
 }
 
-static_assert!(size_of::<IchState>() == size_of::<bindings::IchState>());
-static_assert!(align_of::<IchState>() == align_of::<bindings::IchState>());
+static_assert!(size_of::<IchState>() == bindings::IS_SIZE as usize);
+static_assert!(align_of::<IchState>() == 8);
 static_assert!(offset_of!(IchState, num_aprs) == bindings::IS_NUM_APRS as usize);
 static_assert!(offset_of!(IchState, num_lrs) == bindings::IS_NUM_LRS as usize);
 static_assert!(offset_of!(IchState, vmcr) == bindings::IS_VMCR as usize);
 static_assert!(offset_of!(IchState, misr) == bindings::IS_MISR as usize);
 static_assert!(offset_of!(IchState, elrsr) == bindings::IS_ELRSR as usize);
 static_assert!(offset_of!(IchState, apr) == bindings::IS_AP0R0 as usize);
-static_assert!(offset_of!(IchState, lr) == bindings::kIsLr0Offset);
+static_assert!(offset_of!(IchState, lr) == bindings::IS_LR0 as usize);
 
-/// Complete EL2 guest/host/GICH context (`struct El2State` in `el2_state.h`).
+/// Complete EL2 guest/host/GICH context (`ES_*`/`GS_*`/`HS_*` offsets in `el2_state.h`).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Zeroable)]
 pub struct El2State {
@@ -284,17 +286,33 @@ pub struct El2State {
     pub ich_state: IchState,
 }
 
+// `el2.S` passes these offsets directly as 12-bit unsigned immediates to `add`/`sub` (`0..4096`).
+static_assert!((bindings::GS_FP_STATE as usize) < 4096);
+static_assert!((bindings::GS_SYSTEM_STATE as usize) < 4096);
+static_assert!((bindings::HS_XREGS as usize) < 4096);
+static_assert!((bindings::HS_SYSTEM_STATE as usize) < 4096);
+
 static_assert!(size_of::<El2State>() == 1808);
 static_assert!(align_of::<El2State>() == 16);
 static_assert!(offset_of!(El2State, resume) == bindings::ES_RESUME as usize);
 static_assert!(offset_of!(El2State, guest_state.x) == bindings::GS_X0 as usize);
-static_assert!(offset_of!(El2State, guest_state.fp_state) == bindings::kGsFpStateOffset);
-static_assert!(offset_of!(El2State, guest_state.system_state) == bindings::kGsSystemStateOffset);
-static_assert!(offset_of!(El2State, guest_state.cntv_ctl_el0) == bindings::kGsCntvCtlEl0Offset);
-static_assert!(offset_of!(El2State, guest_state.cntv_cval_el0) == bindings::kGsCntvCvalEl0Offset);
-static_assert!(offset_of!(El2State, guest_state.esr_el2) == bindings::kGsEsrEl2Offset);
-static_assert!(offset_of!(El2State, guest_state.far_el2) == bindings::kGsFarEl2Offset);
-static_assert!(offset_of!(El2State, guest_state.hpfar_el2) == bindings::kGsHpfarEl2Offset);
-static_assert!(offset_of!(El2State, guest_state.vmpidr_el2) == bindings::kGsVmpidrEl2Offset);
-static_assert!(offset_of!(El2State, host_state.x) == bindings::kHsXregsOffset);
-static_assert!(offset_of!(El2State, host_state.system_state) == bindings::kHsSystemStateOffset);
+static_assert!(offset_of!(El2State, guest_state.fp_state) == bindings::GS_FP_STATE as usize);
+static_assert!(
+    offset_of!(El2State, guest_state.fp_state.q)
+        == bindings::GS_FP_STATE as usize + bindings::FS_Q0 as usize
+);
+static_assert!(
+    offset_of!(El2State, guest_state.system_state) == bindings::GS_SYSTEM_STATE as usize
+);
+static_assert!(
+    offset_of!(El2State, guest_state.cntv_ctl_el0) == bindings::GS_CNTV_CTL_EL0 as usize
+);
+static_assert!(
+    offset_of!(El2State, guest_state.cntv_cval_el0) == bindings::GS_CNTV_CVAL_EL0 as usize
+);
+static_assert!(offset_of!(El2State, guest_state.esr_el2) == bindings::GS_ESR_EL2 as usize);
+static_assert!(offset_of!(El2State, guest_state.far_el2) == bindings::GS_FAR_EL2 as usize);
+static_assert!(offset_of!(El2State, guest_state.hpfar_el2) == bindings::GS_HPFAR_EL2 as usize);
+static_assert!(offset_of!(El2State, guest_state.vmpidr_el2) == bindings::GS_VMPIDR_EL2 as usize);
+static_assert!(offset_of!(El2State, host_state.x) == bindings::HS_XREGS as usize);
+static_assert!(offset_of!(El2State, host_state.system_state) == bindings::HS_SYSTEM_STATE as usize);

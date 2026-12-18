@@ -9,198 +9,15 @@
 #include <arch/x86/mp.h>
 #include <lib/code-patching/asm.h>
 #include <arch/code-patches/case-id-asm.h>
-#include <lib/syscalls/zx-syscall-numbers.h>
 
 #define DW_REG_rsp        0x7
 #define DW_REG_rip        0x10
-
-// These macros ensure the stack pointer remains 16-byte aligned.
-.macro pre_push n
-.if \n % 2 == 1
-    push_value $0
-.endif
-.endm
-
-.macro post_pop n
-    add_to_sp ((\n + (\n % 2)) * 8)
-.endm
-
-#define ZERO_COMMON_UNUSED_REGISTERS \
-    xorl %eax, %eax;  \
-    xorl %ebx, %ebx;  \
-    xorl %ebp, %ebp;  \
-    xorq %r10, %r10;  \
-    xorq %r11, %r11;  \
-    xorq %r12, %r12;  \
-    xorq %r13, %r13;  \
-    xorq %r14, %r14;  \
-    xorq %r15, %r15
-
-// Macros for preparing ABI conformant calls for syscall wrappers.
-// Shuffles syscall arguments into x86-64 ABI locations before
-// calling C++ syscall handlers.
-// Zeros unused registers to constrain speculative execution in syscall
-// handlers with user-passed register values.
-.macro pre_args n
-.if \n > 5
-    // We use the stack for arguments 6, 7, and 8.
-    pre_push (\n - 5)
-.endif
-
-.if \n == 0
-    // syscall_0(rip)
-    //
-    // rip   from rcx to rdi
-    mov %rcx, %rdi
-    xorl %ecx, %ecx
-    xorl %edx, %edx
-    xorl %esi, %esi
-    xorq %r8, %r8
-    xorq %r9, %r9
-    ZERO_COMMON_UNUSED_REGISTERS
-.elseif \n == 1
-    // syscall_1(arg_1, rip)
-    //
-    // arg_1 from rdi to rdi
-    // rip   from rcx to rsi
-    mov %rcx, %rsi
-    xorl %ecx, %ecx
-    xorl %edx, %edx
-    xorq %r8, %r8
-    xorq %r9, %r9
-    ZERO_COMMON_UNUSED_REGISTERS
-.elseif \n == 2
-    // syscall_2(arg_1, arg_2, rip)
-    //
-    // arg_1 from rdi to rdi
-    // arg_2 from rsi to rsi
-    // rip   from rcx to rdx
-    mov %rcx, %rdx
-    xorl %ecx, %ecx
-    xorq %r8, %r8
-    xorq %r9, %r9
-    ZERO_COMMON_UNUSED_REGISTERS
-.elseif \n == 3
-    // syscall_3(arg_1, arg_2, arg_3, rip)
-    //
-    // arg_1 from rdi to rdi
-    // arg_2 from rsi to rsi
-    // arg_3 from rdx to rdx
-    // rip   from rcx to rcx
-    xorq %r8, %r8
-    xorq %r9, %r9
-    ZERO_COMMON_UNUSED_REGISTERS
-.elseif \n == 4
-    // syscall_4(arg_1, arg_2, arg_3, arg_4, rip)
-    //
-    // arg_1 from rdi to rdi
-    // arg_2 from rsi to rsi
-    // arg_3 from rdx to rdx
-    // arg_4 from r10 to rcx
-    // rip   from rcx to r8
-    mov %rcx, %r8
-    mov %r10, %rcx
-    xorq %r9, %r9
-    ZERO_COMMON_UNUSED_REGISTERS
-.elseif \n == 5
-    // syscall_5(arg_1, arg_2, arg_3, arg_4, arg_5, rip)
-    //
-    // arg_1 from rdi to rdi
-    // arg_2 from rsi to rsi
-    // arg_3 from rdx to rdx
-    // arg_4 from r10 to rcx
-    // arg_5 from r8  to r8
-    // rip   from rcx to r9
-    mov %rcx, %r9
-    mov %r10, %rcx
-    ZERO_COMMON_UNUSED_REGISTERS
-.elseif \n == 6
-    // syscall_6(arg_1, arg_2, arg_3, arg_4, arg_5, arg_6, rip)
-    //
-    // arg_1 from rdi to rdi
-    // arg_2 from rsi to rsi
-    // arg_3 from rdx to rdx
-    // arg_4 from r10 to rcx
-    // arg_5 from r8  to r8
-    // arg_6 from r9  to r9
-    // rip   from rcx to (rsp)
-    push_value %rcx
-    mov  %r10, %rcx
-    ZERO_COMMON_UNUSED_REGISTERS
-.elseif \n == 7
-    // syscall_7(arg_1, arg_2, arg_3, arg_4, arg_5, arg_6, arg_7, rip)
-    //
-    // arg_1 from rdi to rdi
-    // arg_2 from rsi to rsi
-    // arg_3 from rdx to rdx
-    // arg_4 from r10 to rcx
-    // arg_5 from r8  to r8
-    // arg_6 from r9  to r9
-    // arg_7 from r12 to (rsp)
-    // rip   from rcx to 8(rsp)
-    push_value %rcx
-    push_value %r12
-    mov  %r10, %rcx
-    ZERO_COMMON_UNUSED_REGISTERS
-.elseif \n == 8
-    // syscall_8(arg_1, arg_2, arg_3, arg_4, arg_5, arg_6, arg_7, arg_8, rip)
-    //
-    // arg_1 from rdi to rdi
-    // arg_2 from rsi to rsi
-    // arg_3 from rdx to rdx
-    // arg_4 from r10 to rcx
-    // arg_5 from r8  to r8
-    // arg_6 from r9  to r9
-    // arg_7 from r12 to (%rsp)
-    // arg_8 from r13 to 8(%rsp)
-    // rip   from rcx to 16(%rsp)
-    push_value %rcx
-    push_value %r13
-    push_value %r12
-    mov %r10, %rcx
-    ZERO_COMMON_UNUSED_REGISTERS
-.endif
-.endm
-
-.macro post_args n
-.if \n > 5
-    // We use the stack for arguments 6, 7, and 8.
-    post_pop (\n - 5)
-.endif
-
-    JMP_AND_SPECULATION_POSTFENCE(x86_syscall_cleanup_and_return)
-.endm
 
 .macro cfi_outermost_frame
     // TODO(dje): IWBN to use .cfi_undefined here, but gdb didn't properly
     // handle initial attempts. Need to try again (or file gdb bug).
     cfi_register_is_zero DW_REG_rsp
     cfi_register_is_zero DW_REG_rip
-.endm
-
-// Adds a label for making the syscall and adds it to the jump table.
-.macro syscall_dispatch nargs, name
-    .pushsection .text.syscall-dispatch,"ax",%progbits
-    .balign 16
-    LOCAL_FUNCTION(x86_syscall_call_\name)
-        // See x86_syscall for why this is here.
-        cfi_outermost_frame
-        pre_args \nargs
-        call wrapper_\name
-        post_args \nargs
-    END_FUNCTION(x86_syscall_call_\name)
-    .popsection
-    .pushsection .data.rel.ro.syscall-table,"aw",%progbits
-        .quad x86_syscall_call_\name
-    .popsection
-.endm
-
-// Adds the label for the jump table.
-.macro start_syscall_dispatch
-    .pushsection .data.rel.ro.syscall-table,"aw",%progbits
-    .balign 8
-    .Lcall_wrapper_table:
-    .popsection
 .endm
 
 .text
@@ -213,6 +30,7 @@
     // CS loaded with kernel CS from IA32_STAR
     // SS loaded with kernel CS + 8 from IA32_STAR
 
+    // LINT.IfChange(x86_syscall_abi)
     // args passed:
     //  rax - syscall # and return
     //  rbx - saved
@@ -230,6 +48,7 @@
     //  r13 - arg 8
     //  r14 - saved
     //  r15 - saved
+    // LINT.ThenChange(//zircon/kernel/arch/x86/src/exceptions.rs:x86_syscall_abi)
     //
 .balign 16
 FUNCTION_LABEL(x86_syscall)
@@ -282,72 +101,48 @@ FUNCTION_LABEL(x86_syscall)
     // At this point:
     //   rsp points at a syscall_regs_t struct
     //   rsp is 16-byte aligned
-    //
-    // Any changes to the stack here need to be reflected in
-    // pre_push and post_pop macros above to maintain alignment.
 
     // check to see if we're in restricted mode
     cmpl    $0, %gs:PERCPU_IN_RESTRICTED_MODE
     jne     .Lrestricted_syscall
 
-    // Bounds-check system call number and jump to handler.
+    // Zero registers holding user values that the kernel does not need, to
+    // constrain speculative execution in the syscall path with user-controlled
+    // values.  The syscall number, arguments and return address are all read
+    // from the syscall_regs_t.
+    xorl    %eax, %eax
+    xorl    %ebx, %ebx
+    xorl    %ecx, %ecx
+    xorl    %edx, %edx
+    xorl    %esi, %esi
+    xorl    %ebp, %ebp
+    xorq    %r8, %r8
+    xorq    %r9, %r9
+    xorq    %r10, %r10
     xorq    %r11, %r11
-    cmp     $ZX_SYS_COUNT, %rax
-    jae     .Lunknown_syscall
-    // Spectre V1: If syscall number >= ZX_SYS_COUNT, replace it with zero. The test/branch above
-    // means this can only occur in wrong-path speculative executions.  It's critical to the
-    // correctness of the mitigation that the following comparison is performed using cmov rather
-    // than a test / conditional branch.
-    cmovge   %r11, %rax
-    leaq    .Lcall_wrapper_table(%rip), %r11
-    movq    (%r11,%rax,8), %r11
-    // Spectre V2: Use retpoline to invoke system call handler.
-    JMP_AND_SPECULATION_POSTFENCE(__x86_indirect_thunk_r11)
-.Lunknown_syscall:
-    mov     %rax, %rdi // move the syscall number into the 0 arg slot
-    mov     %rcx, %rsi // pc into arg 1
-    call    unknown_syscall
-    JMP_AND_SPECULATION_POSTFENCE(x86_syscall_cleanup_and_return)
+    xorq    %r12, %r12
+    xorq    %r13, %r13
+    xorq    %r14, %r14
+    xorq    %r15, %r15
 
-.Lrestricted_syscall:
+    // The Rust dispatcher reads the syscall number, arguments and return
+    // address from the syscall_regs_t, writes the result back into it, and
+    // processes any pending signals.  It returns with interrupts disabled.
     mov     %rsp, %rdi
-    call     syscall_from_restricted
-    // There is no path that returns from this call, but if it did, trap.
-    ud2
+    call    syscall_dispatch
 
-END_FUNCTION(x86_syscall)
-
-.balign 16
-    // All the syscall wrapper routines return to here.
-LOCAL_FUNCTION_LABEL(x86_syscall_cleanup_and_return)
-    .cfi_startproc simple
     // At this point:
-    //   rax = syscall result
-    //   rdx = non-zero if thread was signaled
-    //   rsp = address of syscall_regs_t
-
-    // Save syscall result to the syscall_regs_t on the stack to ensure it's not trashed
-    // by upcoming function calls and to ensure debuggers can see and modify it if the thread was
-    // suspened.
-    movq    %rax, (%rsp)
-
-    // Move the thread-signaled indicator to a callee-saved register to ensure it's not trashed by
-    // upcoming function calls.
-    movq    %rdx, %r12
+    //   rsp = address of syscall_regs_t, holding the syscall result in rax
+    //   interrupts are disabled and pending signals have been processed
 
     // Spectre V1: If the syscall is going to return certain errors, flush the L1D$
     // TODO(https://fxbug.dev/42108888): Can this be folded together w/ MD_CLEAR below?
-    test    %rax, %rax
+    movq    (%rsp), %rdi
+    test    %rdi, %rdi
     jz      1f
-    movq    %rax, %rdi
     call    x86_cpu_maybe_l1d_flush
 1:
 
-    // Was the thread signaled?
-    test    %r12, %r12
-    jnz     .Lthread_signaled
-
-.Lreturn_from_syscall:
 #if LK_DEBUGLEVEL > 2
     // Ensure that interrupts are disabled on all paths to here.
     // If they are not, enter a spinloop.
@@ -366,6 +161,8 @@ syscall_maybe_mds_buff_overwrite:
     .code_patching.start CASE_ID_MDS_TAA_MITIGATION
     call mds_buff_overwrite
     .code_patching.end
+
+    .cfi_remember_state
 
     // Restore general purpose registers just before returning.
     //
@@ -405,29 +202,11 @@ syscall_maybe_mds_buff_overwrite:
     // docs/sysret_problem.md for how we avoid that.
     sysretq
 
-.Lthread_signaled:
-    // Pass a pointer to the syscall_regs_t struct as first arg.
-    movq    %rsp, %rdi
-    call    x86_syscall_process_pending_signals
-    JMP_AND_SPECULATION_POSTFENCE(.Lreturn_from_syscall)
-END_FUNCTION(x86_syscall_cleanup_and_return)
+.Lrestricted_syscall:
+    .cfi_restore_state
+    mov     %rsp, %rdi
+    call    syscall_from_restricted
+    // There is no path that returns from this call, but if it did, trap.
+    ud2
 
-// One of these macros is invoked by syscalls.inc for each syscall.
-
-// These don't have kernel entry points.
-#define VDSO_SYSCALL(...)
-
-// These are the direct kernel entry points.
-#define KERNEL_SYSCALL(name, type, attrs, nargs, arglist, prototype) \
-  syscall_dispatch nargs, name
-#define INTERNAL_SYSCALL(...) KERNEL_SYSCALL(__VA_ARGS__)
-#define BLOCKING_SYSCALL(...) KERNEL_SYSCALL(__VA_ARGS__)
-
-start_syscall_dispatch
-
-#include <lib/syscalls/syscalls.inc>
-
-#undef VDSO_SYSCALL
-#undef KERNEL_SYSCALL
-#undef INTERNAL_SYSCALL
-#undef BLOCKING_SYSCALL
+END_FUNCTION(x86_syscall)

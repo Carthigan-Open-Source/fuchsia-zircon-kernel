@@ -367,9 +367,11 @@ impl MsiInterruptDispatcher {
         let InterruptKind::Msi(msi) = disp.state().kind() else {
             unreachable!();
         };
-        // SAFETY: `disp` remains alive until `on_zero_handles` / `destroy` calls
-        // `unregister_interrupt_handler`.
+        // SAFETY: `disp` remains alive until `on_zero_handles`, `destroy`, or `teardown` calls
+        // `unregister_interrupt_handler` (and on error here, `mark_destroyed_unregistered`
+        // prevents `teardown` from running IRQ teardown for an unregistered handler).
         if let Err(status) = unsafe { msi.register_interrupt_handler(RefPtr::as_ptr(&disp)) } {
+            disp.mark_destroyed_unregistered();
             ltracef!(
                 "Failed to register interrupt handler for msi id {} (vector {}): {}\n",
                 msi_id,
@@ -1220,8 +1222,13 @@ mod tests {
 
         // This test verifies that although our allocation order was Alloc -> 1 -> 2,
         // freeing in the same order behaves properly due to the reference ownership.
+        // Releasing `interrupt1` bypasses `on_zero_handles`; `InterruptDispatcher::teardown`
+        // must still unregister its IRQ handler before freeing the dispatcher.
+        REGISTER_CALL_COUNT.store(0, Ordering::Relaxed);
         drop(interrupt1.release());
+        expect_eq!(1u32, REGISTER_CALL_COUNT.load(Ordering::Relaxed));
         drop(interrupt2);
+        expect_eq!(2u32, REGISTER_CALL_COUNT.load(Ordering::Relaxed));
     }
 
     /// Test that MSI and MSI-X do not mask/unmask per interrupt

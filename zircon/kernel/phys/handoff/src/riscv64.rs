@@ -9,7 +9,7 @@
 use libarch::riscv64::RiscvFeatures;
 use stdbind::Optional;
 
-use crate::sys::{zbi_dcfg_riscv_generic_timer_driver_t, zbi_dcfg_riscv_plic_driver_t};
+use crate::bindings;
 
 /// This holds (or points to) all riscv64-specific data that is handed off from physboot to the
 /// kernel proper at boot time.
@@ -21,8 +21,15 @@ pub struct ArchHandoff {
     pub cpu_features: RiscvFeatures,
 
     /// (`ZBI_TYPE_KERNEL_DRIVER`, `ZBI_KERNEL_DRIVER_RISCV_PLIC`) payload.
-    pub plic_driver: Optional<zbi_dcfg_riscv_plic_driver_t>,
+    pub plic_driver: Optional<zbi::DcfgRiscvPlicDriver>,
 
     /// (`ZBI_TYPE_KERNEL_DRIVER`, `ZBI_KERNEL_DRIVER_RISCV_GENERIC_TIMER`) payload.
-    pub generic_timer_driver: Optional<zbi_dcfg_riscv_generic_timer_driver_t>,
+    pub generic_timer_driver: Optional<zbi::DcfgRiscvGenericTimerDriver>,
 }
+
+check_cpp_layout!(struct ArchHandoff as bindings::ArchPhysHandoff {
+    boot_hart_id,
+    cpu_features,
+    plic_driver,
+    generic_timer_driver,
+});

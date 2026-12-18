@@ -46,8 +46,8 @@ mod aspace_rs {
         self as vmar, MemoryPriority, VmAddressRegion, VmAddressRegionOpChildren,
     };
     use crate::vm::vm_aspace::{
-        GUEST_PHYSICAL_ASPACE_BASE, GUEST_PHYSICAL_ASPACE_SIZE, ShareOpt, Type, VmAspace, VmUsage,
-        vmm_flag,
+        Commit, GUEST_PHYSICAL_ASPACE_BASE, GUEST_PHYSICAL_ASPACE_SIZE, ShareOpt, Type, VmAspace,
+        VmUsage,
     };
     use crate::vm::vm_mapping::VmMapping;
     use crate::vm::vm_object::{
@@ -139,7 +139,7 @@ mod aspace_rs {
                 alloc_size,
                 None,
                 0,
-                vmm_flag::COMMIT,
+                Commit::Yes,
                 ARCH_RW_FLAGS,
             )
         };
@@ -221,11 +221,11 @@ mod aspace_rs {
         expect_ok!(err, "VmAspace::Destroy");
     }
 
-    /// Checks that `alloc_contiguous` fails when missing `vmm_flag::COMMIT`.
+    /// Checks that `alloc_contiguous` fails when missing `Commit::Yes`.
     #[test]
-    fn vmm_alloc_contiguous_missing_flag_commit_fails() {
-        // should have vmm_flag::COMMIT
-        let zero_vmm_flags = 0u32;
+    fn vmm_alloc_contiguous_without_commit_fails() {
+        // should have `Commit::Yes`
+        let commit = Commit::No;
         // SAFETY: Creating a mapping of a new contiguous VMO is sound.
         let err = unsafe {
             VmAspace::kernel_aspace().alloc_contiguous(
@@ -233,7 +233,7 @@ mod aspace_rs {
                 PAGE_SIZE_USIZE,
                 None,
                 0,
-                zero_vmm_flags,
+                commit,
                 ARCH_RW_FLAGS,
             )
         };
@@ -251,7 +251,7 @@ mod aspace_rs {
                 zero_size,
                 None,
                 0,
-                vmm_flag::COMMIT,
+                Commit::Yes,
                 ARCH_RW_FLAGS,
             )
         };

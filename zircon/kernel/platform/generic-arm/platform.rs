@@ -19,8 +19,9 @@ use crate::arch_rs::arm64::{
 };
 use crate::arch_rs::{disable_ints, ints_disabled};
 use crate::arm_generic_timer::{
-    platform_restore_cntkctl_curr_cpu, platform_resume_timer_curr_cpu,
-    platform_save_cntkctl_curr_cpu, platform_suspend_timer_curr_cpu,
+    platform_restore_cntkctl_curr_cpu, platform_restore_timer_curr_cpu,
+    platform_resume_timer_curr_cpu, platform_save_cntkctl_curr_cpu, platform_stop_timer,
+    platform_suspend_timer_curr_cpu,
 };
 use crate::backtrace::Backtrace;
 #[cfg(console_enabled)]
@@ -63,7 +64,7 @@ use crate::platform_rs::power::{
     ZirconCrashReason,
 };
 use crate::platform_rs::timer::{
-    DurationMono, current_boot_time, current_mono_time, timer_current_boot_ticks,
+    DurationMono, InstantBoot, current_boot_time, current_mono_time, timer_current_boot_ticks,
 };
 use crate::power_management::{
     ControlInterface, IdlePowerState, MAX_IDLE_SELECTION_CANDIDATES, coordination_scope_mask,
@@ -77,6 +78,7 @@ use crate::psci::{
 };
 #[cfg(ktest)]
 use crate::psci::{PSCI_DENIED_IN_W0, psci_fake_cpu_off_for_test};
+use crate::sst_timer::{sst_timer_arm_deadline, sst_timer_disarm, sst_timer_set_handler};
 use crate::thread_sampler::{sampler_percpu_init, sampler_percpu_shutdown};
 use crate::vm::pmm;
 use crate::{debuglog_rs as debuglog, persistent_debuglog_rs as persistent_debuglog, topology};
@@ -84,7 +86,7 @@ use boot_options::BootOptions;
 use core::ffi::c_void;
 use core::marker::PhantomData;
 use core::pin::Pin;
-use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU64, Ordering};
 use debug::{dprintf, ltracef};
 use kprint::kprint;
 use lazy_init::{LazyInit, NoCheck};
@@ -150,6 +152,28 @@ cpu_align_exclusive! {
 }
 static PSCI_IDLE_VOTED_SCOPES: [CpuAligned<AtomicU64>; SMP_MAX_CPUS] =
     [const { CpuAligned::new(AtomicU64::new(0)) }; SMP_MAX_CPUS];
+
+/// Set `Release` by [`platform_init_idle_wakeup_timer`] once an always-on idle wakeup timer is
+/// active so [`platform_prepare_psci_idle`] promotes `StateType`-compatible OSI candidates only
+/// when `LOCAL_TIMER_STOPS` domain states are actually selectable.
+static IDLE_WAKEUP_TIMER_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+const OSI_TIMER_STOP_RETENTION_BIT: u8 = 1 << 0;
+const OSI_TIMER_STOP_POWERDOWN_BIT: u8 = 1 << 1;
+
+/// Per-CPU bitmask of PSCI `StateType`s (`OSI_TIMER_STOP_RETENTION_BIT` and/or
+/// `OSI_TIMER_STOP_POWERDOWN_BIT`) used by enabled multi-CPU `LOCAL_TIMER_STOPS` domain states in
+/// that CPU's registered energy model.
+///
+/// Updated under the CPU's scheduler `queue_lock_` in [`platform_on_idle_states_updated`] and read
+/// in [`platform_prepare_psci_idle`] so any shallower OSI candidate `S` that EL3 could legally
+/// promote into an enclosing `LOCAL_TIMER_STOPS` domain state `D` (`!is_powerdown(D) ||
+/// is_powerdown(S)`) is promoted to `local_timer_stops = true` at pack time. This closes the
+/// check-to-SMC ABA lost-wakeup window even when `D` is absent from the horizon-filtered
+/// `candidates` slice and allows [`PSCI_IDLE_VOTED_SCOPES`] to remain a single `AtomicU64` per CPU
+/// (assuming all CPUs sharing a hardware domain state agree on its `LOCAL_TIMER_STOPS` property).
+static PSCI_OSI_DOMAIN_TIMER_STOP_TYPES: [CpuAligned<AtomicU8>; SMP_MAX_CPUS] =
+    [const { CpuAligned::new(AtomicU8::new(0)) }; SMP_MAX_CPUS];
 
 /// Maximum number of distinct PSCI `power_state` IDs permanently disabled after firmware returns
 /// `Status::INVALID_ARGS` on a per-CPU state or under platform-coordinated mode.
@@ -267,6 +291,80 @@ static SUSPEND_OFF_CPU_SUPPORTED: RelaxedAtomicBool = RelaxedAtomicBool::new(fal
 static CPU_OFF_CONTEXT: [AtomicPtr<PsciCpuResumeContext>; SMP_MAX_CPUS] =
     [const { AtomicPtr::new(core::ptr::null_mut()) }; SMP_MAX_CPUS];
 
+/// Returns the `OSI_TIMER_STOP_*` bitmask of PSCI `StateType`s used by enabled multi-CPU
+/// `LOCAL_TIMER_STOPS` domain states covering `cpu_num` in `idle_states`.
+fn compute_osi_domain_timer_stop_types<F, D>(
+    cpu_num: cpu_num_t,
+    idle_states: &[IdlePowerState],
+    mut is_powerdown: F,
+    mut is_disabled: D,
+) -> u8
+where
+    F: FnMut(u32) -> bool,
+    D: FnMut(u32) -> bool,
+{
+    if cpu_num >= u64::BITS {
+        return 0;
+    }
+    let cpu_bit = 1u64 << cpu_num;
+    let mut bits = 0u8;
+    for state in idle_states {
+        if !state.local_timer_stops() || state.control() != ControlInterface::ArmPsci {
+            continue;
+        }
+        let scope = coordination_scope_mask(state.scope_cpu_mask());
+        if scope == 0 || (scope & cpu_bit) == 0 {
+            continue;
+        }
+        let Ok(power_state) = u32::try_from(state.control_argument()) else {
+            continue;
+        };
+        if is_disabled(power_state) {
+            continue;
+        }
+        if is_powerdown(power_state) {
+            bits |= OSI_TIMER_STOP_POWERDOWN_BIT;
+        } else {
+            bits |= OSI_TIMER_STOP_RETENTION_BIT;
+        }
+    }
+    bits
+}
+
+/// Returns `true` when an OSI peer entering an enabled enclosing `LOCAL_TIMER_STOPS` domain state
+/// with `StateType` bits `osi_timer_stop_types` could legally promote a core resting in a state
+/// with `target_is_powerdown` (`!is_powerdown(D) || is_powerdown(S)`).
+#[inline]
+const fn osi_state_type_may_stop_timer(
+    osi_timer_stop_types: u8,
+    target_is_powerdown: bool,
+) -> bool {
+    (osi_timer_stop_types & OSI_TIMER_STOP_RETENTION_BIT) != 0
+        || (target_is_powerdown && (osi_timer_stop_types & OSI_TIMER_STOP_POWERDOWN_BIT) != 0)
+}
+
+/// Refreshes [`PSCI_OSI_DOMAIN_TIMER_STOP_TYPES`] for `cpu_num` whenever its registered energy
+/// model idle states change.
+///
+/// Called under `cpu_num`'s scheduler `queue_lock_` with interrupts disabled.
+pub fn platform_on_idle_states_updated(cpu_num: cpu_num_t, idle_states: &[IdlePowerState]) {
+    let cpu_idx = cpu_num as usize;
+    if cpu_idx >= SMP_MAX_CPUS {
+        return;
+    }
+    let bits = if platform_supports_cpu_idle() {
+        compute_osi_domain_timer_stop_types(
+            cpu_num,
+            idle_states,
+            psci_is_powerdown_power_state,
+            is_psci_state_disabled,
+        )
+    } else {
+        0
+    };
+    PSCI_OSI_DOMAIN_TIMER_STOP_TYPES[cpu_idx].get().store(bits, Ordering::Release);
+}
+
 /// The platform's crashlog implementation, backed by the persistent RAM range
 /// that `allocate_persistent_ram` carves out for it.
 static MAPPED_CRASHLOG: LazyInit<MappedCrashlog, NoCheck> = LazyInit::uninit();
@@ -380,6 +478,36 @@ pub fn platform_supports_suspend_system() -> bool {
     SYSTEM_SUSPEND_SUPPORTED.load()
 }
 
+/// Registers `handler` with this platform's always-on idle wakeup timer (if present) and enables
+/// its interrupt.
+// TODO(https://fxbug.dev/596000235): Unify SST and `Armv7MmioTimer` behind a shared
+// lock-order-safe always-on wakeup timer abstraction for `IdleWakeupBroadcast` and
+// `SuspendWakeupTimer`.
+pub fn platform_init_idle_wakeup_timer(handler: fn()) -> Result<(), Status> {
+    sst_timer_set_handler(handler)?;
+    IDLE_WAKEUP_TIMER_ACTIVE.store(true, Ordering::Release);
+    Ok(())
+}
+
+/// Programs this platform's always-on idle wakeup timer to fire at `deadline` relative to `now`
+/// (`ZX_CLOCK_BOOT`), returning the effective armed boot instant (`<= deadline`) or `None` if no
+/// always-on wakeup timer is available.
+///
+/// Must be called with interrupts disabled.
+pub fn platform_arm_idle_wakeup_timer(
+    now: InstantBoot,
+    deadline: InstantBoot,
+) -> Option<InstantBoot> {
+    sst_timer_arm_deadline(now.0, deadline.0).map(InstantBoot)
+}
+
+/// Disarms this platform's always-on idle wakeup timer and clears any latched interrupt state.
+///
+/// Must be called with interrupts disabled.
+pub fn platform_disarm_idle_wakeup_timer() {
+    sst_timer_disarm();
+}
+
 // TODO(https://fxbug.dev/417558115): Expand to include a deadline parameter
 // that's used to wake the CPU based on the boot time clock.
 /// Suspends the calling CPU. If `allow_domain` is [`PlatformAllowDomainPowerDown::Yes`], the power
@@ -454,9 +582,14 @@ pub unsafe fn platform_suspend_cpu(
         // `PerCpu` is installed, and `lockup_init` ran on the boot CPU before `platform_init` set
         // `CPU_SUSPEND_SUPPORTED` (checked above).
         unsafe { lockup_percpu_shutdown() };
-        let _ = platform_suspend_timer_curr_cpu();
         // SAFETY: CPU suspend is enabled only by `platform_init`, which runs after
-        // `driver_handoff_post_vm`, where the interrupt controller driver registers its ops.
+        // `driver_handoff_post_vm` (where the interrupt controller registers its ops) and
+        // `arm_generic_timer_init` (which initializes `TIMER_IRQ`).
+        if unsafe { platform_suspend_timer_curr_cpu() }.is_err() {
+            // Keep the pre-existing suspend behavior: never leave the local comparator armed.
+            platform_stop_timer();
+        }
+        // SAFETY: Same as above (`driver_handoff_post_vm` registered interrupt controller ops).
         let _ = unsafe { suspend_interrupts_curr_cpu() };
     }
 
@@ -512,7 +645,8 @@ pub unsafe fn platform_suspend_cpu(
             "resume_interrupts_curr_cpu: {}",
             Status::result_into_raw(status)
         );
-        let status = platform_resume_timer_curr_cpu();
+        // SAFETY: As for `platform_suspend_timer_curr_cpu` above.
+        let status = unsafe { platform_resume_timer_curr_cpu() };
         debug_assert!(
             status.is_ok(),
             "platform_resume_timer_curr_cpu: {}",
@@ -629,6 +763,8 @@ struct PsciIdleTarget {
     /// Minimum remaining sleep duration required across all domain peers before the last core
     /// entering a multi-CPU domain state may request it (`IdlePowerState::min_effective_sleep_ns`).
     min_effective_sleep: DurationMono,
+    /// `true` when entering this state stops the calling CPU's local architectural timer.
+    local_timer_stops: bool,
 }
 
 /// Ordered deepest-to-shallowest chain of PSCI runtime idle targets packed inside
@@ -649,6 +785,7 @@ impl PsciIdleCandidates {
                 state_index: 0,
                 candidate_pos: 0,
                 min_effective_sleep: DurationMono::ZERO,
+                local_timer_stops: false,
             }; MAX_PSCI_IDLE_CANDIDATES],
             len: 0,
         }
@@ -695,6 +832,7 @@ impl PsciIdleCandidates {
                 state_index: state.state_index(),
                 candidate_pos: pos as u8,
                 min_effective_sleep: DurationMono::from_nanos(min_effective_sleep_ns),
+                local_timer_stops: state.local_timer_stops(),
             });
             debug_assert!(pushed);
         }
@@ -704,6 +842,32 @@ impl PsciIdleCandidates {
     #[inline]
     fn as_slice(&self) -> &[PsciIdleTarget] {
         &self.targets[..usize::from(self.len)]
+    }
+
+    /// Promotes `local_timer_stops` to `true` on any candidate whose PSCI `StateType` is
+    /// compatible with an enabled enclosing OSI `LOCAL_TIMER_STOPS` domain state
+    /// (`osi_timer_stop_types`), ensuring both wakeup broadcast registration and local-timer
+    /// suspend/restore run on every entry into that candidate.
+    fn apply_osi_domain_timer_stop_coverage<F>(
+        &mut self,
+        osi_timer_stop_types: u8,
+        mut is_powerdown: F,
+    ) where
+        F: FnMut(u32) -> bool,
+    {
+        if osi_timer_stop_types == 0 {
+            return;
+        }
+        for target in &mut self.targets[..usize::from(self.len)] {
+            if !target.local_timer_stops
+                && osi_state_type_may_stop_timer(
+                    osi_timer_stop_types,
+                    is_powerdown(target.power_state),
+                )
+            {
+                target.local_timer_stops = true;
+            }
+        }
     }
 
     #[inline]
@@ -956,16 +1120,78 @@ pub struct PreparedPsciIdle {
     cpu_idx: usize,
     cpu_bit: u64,
     candidates: PsciIdleCandidates,
+    local_timer_stops: bool,
     _not_send_sync: PhantomData<*mut ()>,
+}
+
+impl PreparedPsciIdle {
+    /// Returns `true` when any PSCI state that [`platform_enter_psci_idle`] may request for `self`
+    /// (or that EL3 may promote this CPU into under OSI mode with an active wakeup timer) stops
+    /// the calling CPU's local architectural timer.
+    ///
+    /// Computed at [`platform_prepare_psci_idle`] via [`Self::finalize_candidates`] across every
+    /// candidate eligible under the active PSCI suspend mode (all candidates under OSI or pure
+    /// platform coordination, or only per-CPU candidates when `SET_SUSPEND_MODE` is supported
+    /// without OSI).
+    #[inline]
+    pub const fn local_timer_stops(&self) -> bool {
+        self.local_timer_stops
+    }
+
+    #[inline]
+    fn local_timer_stops_for_mode<D>(
+        candidates: &[PsciIdleTarget],
+        osi_enabled: bool,
+        set_suspend_mode_supported: bool,
+        mut is_disabled: D,
+    ) -> bool
+    where
+        D: FnMut(u32) -> bool,
+    {
+        let domains_clamped = !osi_enabled && set_suspend_mode_supported;
+        candidates.iter().any(|candidate| {
+            candidate.local_timer_stops
+                && (!domains_clamped || candidate.scope_cpu_mask == 0)
+                && !is_disabled(candidate.power_state)
+        })
+    }
+
+    /// Applies OSI domain timer-stop coverage promotion when an always-on wakeup timer is active
+    /// and returns whether any candidate eligible under the active PSCI suspend mode stops the
+    /// local architectural timer.
+    #[inline]
+    fn finalize_candidates<F, D>(
+        candidates: &mut PsciIdleCandidates,
+        osi_enabled: bool,
+        set_suspend_mode_supported: bool,
+        wakeup_timer_active: bool,
+        osi_timer_stop_types: u8,
+        is_powerdown: F,
+        is_disabled: D,
+    ) -> bool
+    where
+        F: FnMut(u32) -> bool,
+        D: FnMut(u32) -> bool,
+    {
+        if osi_enabled && wakeup_timer_active {
+            candidates.apply_osi_domain_timer_stop_coverage(osi_timer_stop_types, is_powerdown);
+        }
+        Self::local_timer_stops_for_mode(
+            candidates.as_slice(),
+            osi_enabled,
+            set_suspend_mode_supported,
+            is_disabled,
+        )
+    }
 }
 
 /// Pre-checks PSCI suspend-mode and peer-idle eligibility for `candidates` without publishing the
 /// calling CPU in [`PSCI_IDLE_CPU_MASK`] yet.
 ///
 /// Deferring the [`PSCI_IDLE_CPU_MASK`] update until [`platform_enter_psci_idle`] finishes local
-/// `CNTKCTL_EL1` save and GIC CPU-interface teardown narrows the window in which sibling cores
-/// observe this CPU as idle and request a domain `CPU_SUSPEND` before this CPU reaches EL3; any
-/// remaining race is resolved by firmware returning `DENIED` and cascading down the remaining
+/// timer, `CNTKCTL_EL1` save, and GIC CPU-interface teardown narrows the window in which sibling
+/// cores observe this CPU as idle and request a domain `CPU_SUSPEND` before this CPU reaches EL3;
+/// any remaining race is resolved by firmware returning `DENIED` and cascading down the remaining
 /// candidates.
 ///
 /// Return contract:
@@ -1001,12 +1227,29 @@ pub unsafe fn platform_prepare_psci_idle(
         core::hint::cold_path();
         return Err(Status::NOT_SUPPORTED);
     }
-    let candidates = PsciIdleCandidates::from_idle_states(candidates)?;
+    let mut candidates = PsciIdleCandidates::from_idle_states(candidates)?;
     if candidates.is_empty() {
         return Ok(None);
     }
 
     let cpu_bit = 1u64 << cpu_num;
+    let osi_enabled = psci_get_suspend_mode() == PsciSuspendMode::OsInitiated;
+    let set_suspend_mode_supported = psci_is_set_suspend_mode_supported();
+    let wakeup_timer_active = IDLE_WAKEUP_TIMER_ACTIVE.load(Ordering::Acquire);
+    let osi_timer_stop_types = if osi_enabled && wakeup_timer_active {
+        PSCI_OSI_DOMAIN_TIMER_STOP_TYPES[cpu_idx].get().load(Ordering::Acquire)
+    } else {
+        0
+    };
+    let local_timer_stops = PreparedPsciIdle::finalize_candidates(
+        &mut candidates,
+        osi_enabled,
+        set_suspend_mode_supported,
+        wakeup_timer_active,
+        osi_timer_stop_types,
+        psci_is_powerdown_power_state,
+        is_psci_state_disabled,
+    );
     let slice = candidates.as_slice();
     if slice.iter().all(|c| c.scope_cpu_mask != 0 || is_psci_state_disabled(c.power_state))
         && resolve_psci_entry_plan(
@@ -1015,8 +1258,8 @@ pub unsafe fn platform_prepare_psci_idle(
                 cpu_bit,
                 online_mask: u64::from(get_online_mask()),
                 idle_mask: PSCI_IDLE_CPU_MASK.get().load(Ordering::Acquire),
-                osi_enabled: psci_get_suspend_mode() == PsciSuspendMode::OsInitiated,
-                set_suspend_mode_supported: psci_is_set_suspend_mode_supported(),
+                osi_enabled,
+                set_suspend_mode_supported,
             },
             &mut PsciEntryQueries {
                 peer_voted_scope: load_peer_voted_scope,
@@ -1029,25 +1272,142 @@ pub unsafe fn platform_prepare_psci_idle(
         return Ok(None);
     }
 
-    Ok(Some(PreparedPsciIdle { cpu_idx, cpu_bit, candidates, _not_send_sync: PhantomData }))
+    Ok(Some(PreparedPsciIdle {
+        cpu_idx,
+        cpu_bit,
+        candidates,
+        local_timer_stops,
+        _not_send_sync: PhantomData,
+    }))
+}
+
+/// Hardware operations invoked by [`PsciIdleHwState`], monomorphized to [`PlatformPsciIdleHwOps`]
+/// in production and injectable with a recording fake in kernel unit tests.
+trait PsciIdleHwOps {
+    fn is_powerdown(&self, power_state: u32) -> bool;
+
+    /// # Safety
+    ///
+    /// Interrupts and preemption must be disabled on the calling CPU, and interrupt controller ops
+    /// plus `TIMER_IRQ` must be initialized (`CPU_SUSPEND_SUPPORTED == true`).
+    unsafe fn suspend_timer(&mut self) -> Result<(), Status>;
+
+    /// # Safety
+    ///
+    /// Same preconditions as [`Self::suspend_timer`], paired in LIFO order with a preceding
+    /// successful [`Self::suspend_timer`] call while interrupts are not suspended.
+    unsafe fn restore_timer(&mut self) -> Result<(), Status>;
+
+    fn save_cntkctl(&mut self);
+    fn restore_cntkctl(&mut self);
+
+    /// # Safety
+    ///
+    /// Interrupts must be disabled on the calling CPU and `PerCpu` must be initialized.
+    unsafe fn rearm_local_timer(&mut self);
+
+    /// # Safety
+    ///
+    /// Interrupts and preemption must be disabled on the calling CPU, and interrupt controller ops
+    /// must be registered (`CPU_SUSPEND_SUPPORTED == true`).
+    unsafe fn suspend_ints(&mut self) -> Result<(), Status>;
+
+    /// # Safety
+    ///
+    /// Same preconditions as [`Self::suspend_ints`], paired with a preceding successful
+    /// [`Self::suspend_ints`] call.
+    unsafe fn resume_ints(&mut self) -> Result<(), Status>;
+}
+
+struct PlatformPsciIdleHwOps;
+
+impl PsciIdleHwOps for PlatformPsciIdleHwOps {
+    #[inline]
+    fn is_powerdown(&self, power_state: u32) -> bool {
+        psci_is_powerdown_power_state(power_state)
+    }
+
+    #[inline]
+    unsafe fn suspend_timer(&mut self) -> Result<(), Status> {
+        // SAFETY: Forwarded from `PsciIdleHwState`.
+        unsafe { platform_suspend_timer_curr_cpu() }
+    }
+
+    #[inline]
+    unsafe fn restore_timer(&mut self) -> Result<(), Status> {
+        // SAFETY: Forwarded from `PsciIdleHwState`.
+        unsafe { platform_restore_timer_curr_cpu() }
+    }
+
+    #[inline]
+    fn save_cntkctl(&mut self) {
+        platform_save_cntkctl_curr_cpu();
+    }
+
+    #[inline]
+    fn restore_cntkctl(&mut self) {
+        platform_restore_cntkctl_curr_cpu();
+    }
+
+    #[inline]
+    unsafe fn rearm_local_timer(&mut self) {
+        // Re-arm (or stop) the local comparator from this CPU's cached `next_timer_deadline`
+        // without acquiring the global `TimerLock`; an expired deadline fires as soon as
+        // interrupts are re-enabled.
+        // SAFETY: Running on the owning CPU with interrupts disabled.
+        unsafe { PerCpu::get_current().timer_queue.rearm_platform_timer_from_cache() };
+    }
+
+    #[inline]
+    unsafe fn suspend_ints(&mut self) -> Result<(), Status> {
+        // SAFETY: Forwarded from `PsciIdleHwState`.
+        unsafe { suspend_interrupts_curr_cpu() }
+    }
+
+    #[inline]
+    unsafe fn resume_ints(&mut self) -> Result<(), Status> {
+        // SAFETY: Forwarded from `PsciIdleHwState`.
+        unsafe { resume_interrupts_curr_cpu() }
+    }
 }
 
 /// Tracks hardware state modified on the calling CPU for an in-flight runtime PSCI idle transition
-/// and rolls back any active hardware teardown on drop unless consumed by [`Self::restore`].
+/// and rolls back any active timer or GIC teardown on drop unless consumed by [`Self::restore`].
+///
+/// Bound to the calling CPU (`!Send + !Sync`) so suspended local timer or GIC state cannot be sent
+/// to or dropped on another CPU.
 ///
 /// # Safety Invariant
 ///
-/// Constructed only inside [`platform_enter_psci_idle`] with interrupts and preemption disabled,
-/// `TimerLock` not held, and `CPU_SUSPEND_SUPPORTED == true` (upheld by [`PreparedPsciIdle`]).
-struct PsciIdleHwState {
+/// Constructed only inside [`platform_enter_psci_idle`] with interrupts and preemption disabled
+/// and `CPU_SUSPEND_SUPPORTED == true` (upheld by [`PreparedPsciIdle`]). While
+/// `self.ints_suspended || self.timer_suspended`, interrupts and preemption must remain disabled on
+/// the same CPU until [`Self::restore`] or [`Drop::drop`] restores the hardware state.
+struct PsciIdleHwState<O: PsciIdleHwOps = PlatformPsciIdleHwOps> {
+    timer_suspended: bool,
     cntkctl_saved: bool,
     ints_suspended: bool,
+    ops: O,
+    _not_send_sync: PhantomData<*mut ()>,
 }
 
-impl PsciIdleHwState {
+impl PsciIdleHwState<PlatformPsciIdleHwOps> {
     #[inline]
     const fn new() -> Self {
-        Self { cntkctl_saved: false, ints_suspended: false }
+        Self::with_ops(PlatformPsciIdleHwOps)
+    }
+}
+
+impl<O: PsciIdleHwOps> PsciIdleHwState<O> {
+    #[inline]
+    const fn with_ops(ops: O) -> Self {
+        Self {
+            timer_suspended: false,
+            cntkctl_saved: false,
+            ints_suspended: false,
+            ops,
+            _not_send_sync: PhantomData,
+        }
     }
 
     #[inline]
@@ -1055,31 +1415,27 @@ impl PsciIdleHwState {
         self.ints_suspended
     }
 
-    /// Synchronizes `CNTKCTL_EL1` save state and the GIC CPU interface to match `target`'s
-    /// power-down state prior to `psci_cpu_suspend`.
+    /// Synchronizes the calling CPU's local architectural timer, `CNTKCTL_EL1` save state, and GIC
+    /// CPU interface to match `target`'s `local_timer_stops` and power-down state prior to
+    /// `psci_cpu_suspend`.
     ///
     /// # Safety
     ///
     /// Interrupts and preemption must be disabled on the calling CPU, and `CPU_SUSPEND_SUPPORTED`
-    /// must be `true` (ensuring the interrupt controller ops are initialized).
+    /// must be `true` (ensuring `PerCpu`, the timer, and interrupt controller ops are
+    /// initialized). If this leaves `ints_suspended || timer_suspended`, interrupts and preemption
+    /// must remain disabled on the same CPU until [`Self::restore`] or [`Drop::drop`] runs.
     #[inline(never)]
     unsafe fn sync(&mut self, target: PsciIdleTarget) -> Result<(), Status> {
-        let target_powerdown = psci_is_powerdown_power_state(target.power_state);
-        if target_powerdown {
-            if !self.cntkctl_saved {
-                platform_save_cntkctl_curr_cpu();
-                self.cntkctl_saved = true;
-            }
-            if !self.ints_suspended {
-                // SAFETY: Interrupt controller ops are registered before `CPU_SUSPEND_SUPPORTED`
-                // is set.
-                unsafe { suspend_interrupts_curr_cpu()? };
-                self.ints_suspended = true;
-            }
-        } else if self.ints_suspended {
+        let target_powerdown = self.ops.is_powerdown(target.power_state);
+        if self.ints_suspended
+            && (!target_powerdown || self.timer_suspended != target.local_timer_stops)
+        {
             core::hint::cold_path();
-            // SAFETY: Matches `suspend_interrupts_curr_cpu` above.
-            let status = unsafe { resume_interrupts_curr_cpu() };
+            // Wake the GIC redistributor and restore `SAVED_SGI_PPI_ENABLES` in strict LIFO order
+            // before mutating `TIMER_IRQ`'s enable bit in `GICR_ISENABLER0` / `GICR_ICENABLER0`.
+            // SAFETY: Matches `suspend_ints` below.
+            let status = unsafe { self.ops.resume_ints() };
             debug_assert!(
                 status.is_ok(),
                 "resume_interrupts_curr_cpu: {}",
@@ -1088,17 +1444,52 @@ impl PsciIdleHwState {
             self.ints_suspended = false;
         }
 
+        if target.local_timer_stops {
+            if !self.timer_suspended {
+                // SAFETY: Interrupt controller ops and `TIMER_IRQ` are initialized before
+                // `CPU_SUSPEND_SUPPORTED` is set.
+                unsafe { self.ops.suspend_timer()? };
+                self.timer_suspended = true;
+                self.cntkctl_saved = true;
+            }
+        } else if self.timer_suspended {
+            core::hint::cold_path();
+            // SAFETY: Matches `suspend_timer` above.
+            let status = unsafe { self.ops.restore_timer() };
+            debug_assert!(
+                status.is_ok(),
+                "platform_restore_timer_curr_cpu: {}",
+                Status::result_into_raw(status)
+            );
+            // Re-enable and reprogram the local hardware comparator from the cached tick deadline
+            // after leaving a suspended timer state.
+            // SAFETY: Running on the owning CPU with interrupts disabled.
+            unsafe { self.ops.rearm_local_timer() };
+            self.timer_suspended = false;
+        }
+
+        if target_powerdown {
+            if !self.cntkctl_saved {
+                self.ops.save_cntkctl();
+                self.cntkctl_saved = true;
+            }
+            if !self.ints_suspended {
+                // SAFETY: Interrupt controller ops are registered before `CPU_SUSPEND_SUPPORTED`
+                // is set.
+                unsafe { self.ops.suspend_ints()? };
+                self.ints_suspended = true;
+            }
+        }
+
         Ok(())
     }
 
-    /// Restores the GIC CPU interface, and `CNTKCTL_EL1` and the local timer comparator (if
-    /// powered down), consuming this guard so [`Drop`] does not run a redundant rollback.
+    /// Restores the GIC CPU interface and local architectural timer / `CNTKCTL_EL1`, consuming
+    /// this guard so [`Drop`] does not run a redundant rollback.
     ///
     /// # Safety
     ///
-    /// Interrupts and preemption must be disabled on the calling CPU, `TimerLock` must not be
-    /// held, and `CPU_SUSPEND_SUPPORTED` must be `true` (ensuring `PerCpu`, the timer, and
-    /// interrupt controller ops are initialized).
+    /// Same preconditions as [`Self::sync`].
     #[inline]
     unsafe fn restore(mut self, powered_down: CpuPoweredDown) {
         // SAFETY: Forwarded from caller.
@@ -1110,13 +1501,13 @@ impl PsciIdleHwState {
     ///
     /// # Safety
     ///
-    /// Same preconditions as [`Self::restore`].
+    /// Same preconditions as [`Self::sync`].
     #[inline(never)]
     unsafe fn restore_in_place(&mut self, powered_down: CpuPoweredDown) {
         if self.ints_suspended {
             self.ints_suspended = false;
-            // SAFETY: Matches `suspend_interrupts_curr_cpu` in `sync`.
-            let status = unsafe { resume_interrupts_curr_cpu() };
+            // SAFETY: Matches `suspend_ints` in `sync`.
+            let status = unsafe { self.ops.resume_ints() };
             debug_assert!(
                 status.is_ok(),
                 "resume_interrupts_curr_cpu: {}",
@@ -1124,20 +1515,35 @@ impl PsciIdleHwState {
             );
         }
 
-        if powered_down == CpuPoweredDown::Yes {
-            platform_restore_cntkctl_curr_cpu();
-            // Core warm reset clears core-local timer registers; reprogram the hardware comparator
-            // to match `TimerQueue`.
-            // SAFETY: Interrupts are disabled on the calling CPU and `TimerLock` is not held.
-            unsafe { PerCpu::get_current().timer_queue.update_platform_timer() };
+        if self.timer_suspended {
+            self.timer_suspended = false;
+            // SAFETY: Matches `suspend_timer` in `sync`.
+            let status = unsafe { self.ops.restore_timer() };
+            debug_assert!(
+                status.is_ok(),
+                "platform_restore_timer_curr_cpu: {}",
+                Status::result_into_raw(status)
+            );
+            // Re-arm (or stop) the local hardware timer from this CPU's cached
+            // `next_timer_deadline` without acquiring `TimerLock` or injecting an artificial
+            // `platform_set_oneshot_timer(0)` interrupt when no timer has expired.
+            // SAFETY: Running on the owning CPU with interrupts disabled.
+            unsafe { self.ops.rearm_local_timer() };
+        } else if powered_down == CpuPoweredDown::Yes {
+            self.ops.restore_cntkctl();
+            // Core warm reset leaves core-local timer registers in an architecturally UNKNOWN
+            // state; reprogram (or stop) the hardware comparator from this CPU's cached
+            // `next_timer_deadline` without acquiring `TimerLock`.
+            // SAFETY: Running on the owning CPU with interrupts disabled.
+            unsafe { self.ops.rearm_local_timer() };
         }
     }
 }
 
-impl Drop for PsciIdleHwState {
+impl<O: PsciIdleHwOps> Drop for PsciIdleHwState<O> {
     #[inline]
     fn drop(&mut self) {
-        if self.ints_suspended {
+        if self.ints_suspended || self.timer_suspended {
             core::hint::cold_path();
             // SAFETY: Upheld by `PsciIdleHwState`'s safety invariant; an early drop happens before
             // `psci_cpu_suspend` succeeds, so the CPU did not power down.
@@ -1178,12 +1584,13 @@ impl Drop for PsciIdleMaskGuard {
 /// Enters the runtime PSCI `CPU_SUSPEND` idle state prepared by [`platform_prepare_psci_idle`],
 /// updating `idle_state` when platform coordination or firmware denial narrows the active state.
 ///
-/// Saves `CNTKCTL_EL1` and suspends the GIC CPU interface when the target PSCI `power_state`
-/// specifies a power-down state, and only then publishes the calling CPU in [`PSCI_IDLE_CPU_MASK`]
-/// (when any candidate targets a multi-CPU domain) to resolve last-man domain entry against live
-/// peer remaining deadlines (`domain_peer_remaining`) immediately before `psci_cpu_suspend`. When
-/// no other online peer exists in a domain scope, the peer-deadline check short-circuits to
-/// allowed without calling `domain_peer_remaining`.
+/// Suspends the local architectural timer when `target.local_timer_stops` is `true`, saves
+/// `CNTKCTL_EL1` and suspends the GIC CPU interface when the target PSCI `power_state` specifies a
+/// power-down state, and only then publishes the calling CPU in [`PSCI_IDLE_CPU_MASK`] (when any
+/// candidate targets a multi-CPU domain) to resolve last-man domain entry against live peer
+/// remaining deadlines (`domain_peer_remaining`) immediately before `psci_cpu_suspend`. When no
+/// other online peer exists in a domain scope, the peer-deadline check short-circuits to allowed
+/// without calling `domain_peer_remaining`.
 ///
 /// Unlike CPU unplug and whole-system suspend, this path leaves per-CPU lockup heartbeats active
 /// (so healthy cores wake every heartbeat period) and skips power-down PSCI states whenever
@@ -1213,9 +1620,12 @@ impl Drop for PsciIdleMaskGuard {
 /// interrupts and preemption kept disabled, `TimerLock`, `DLog` / `DputcSpinLock`, and scheduler /
 /// `WaitQueue` chain locks not held, `idle_state` entered for the calling CPU, the calling thread
 /// being a kernel-only thread (no attached user `VmAspace`; see [`platform_suspend_cpu`] for the
-/// `arm64` `TTBR0_EL1` requirement), a wakeup interrupt source configured, and a
+/// `arm64` `TTBR0_EL1` requirement), a wakeup interrupt source configured, a
 /// `domain_peer_remaining` callback that preserves interrupts/preemption disabled and does not
-/// acquire forbidden locks.
+/// acquire forbidden locks, and, when `prepared.local_timer_stops()` is `true`, the calling CPU's
+/// armed local comparator deadline (if finite) registered with the always-on idle wakeup timer for
+/// the entire call (this function suspends the local timer and may enter a `LOCAL_TIMER_STOPS`
+/// domain state).
 #[inline(never)]
 pub unsafe fn platform_enter_psci_idle(
     prepared: PreparedPsciIdle,
@@ -1259,7 +1669,7 @@ pub unsafe fn platform_enter_psci_idle(
     };
 
     // Declared before `mask_guard` so any early return unregisters `PSCI_IDLE_CPU_MASK` before
-    // restoring the GIC CPU interface.
+    // restoring the GIC CPU interface and local timer.
     let mut hw_state = PsciIdleHwState::new();
     // SAFETY: Interrupts and preemption are disabled, and `PreparedPsciIdle`'s safety invariant
     // guarantees `CPU_SUSPEND_SUPPORTED == true`.
@@ -1440,9 +1850,8 @@ pub unsafe fn platform_enter_psci_idle(
         Ok(powered_down) => powered_down,
         Err(_) => CpuPoweredDown::No,
     };
-    // SAFETY: Restores GIC and `CNTKCTL_EL1`/timer comparator (if powered down);
-    // `PreparedPsciIdle` guarantees `CPU_SUSPEND_SUPPORTED == true` and caller guarantees
-    // `TimerLock` is not held.
+    // SAFETY: Restores GIC and local timer/`CNTKCTL_EL1`; `PreparedPsciIdle` guarantees
+    // `CPU_SUSPEND_SUPPORTED == true`.
     unsafe { hw_state.restore(powered_down) };
 
     if newly_disabled_count != 0 {
@@ -1547,9 +1956,14 @@ pub unsafe fn platform_suspend_system() -> Result<(), Status> {
     // SAFETY: Interrupts and preemption are disabled on the boot CPU, and `lockup_init` and the
     // boot CPU's `PerCpu` were initialized before `platform_init` set `SYSTEM_SUSPEND_SUPPORTED`.
     unsafe { lockup_percpu_shutdown() };
-    let _ = platform_suspend_timer_curr_cpu();
     // SAFETY: System suspend is enabled only by `platform_init`, which runs after
-    // `driver_handoff_post_vm`, where the interrupt controller driver registers its ops.
+    // `driver_handoff_post_vm` (where the interrupt controller registers its ops) and
+    // `arm_generic_timer_init` (which initializes `TIMER_IRQ`).
+    if unsafe { platform_suspend_timer_curr_cpu() }.is_err() {
+        // Keep the pre-existing suspend behavior: never leave the local comparator armed.
+        platform_stop_timer();
+    }
+    // SAFETY: Same as above (`driver_handoff_post_vm` registered interrupt controller ops).
     let _ = unsafe { suspend_interrupts_curr_cpu() };
 
     if let Err(status) = power_system_suspend() {
@@ -1601,7 +2015,8 @@ pub unsafe fn platform_suspend_system() -> Result<(), Status> {
         "resume_interrupts_curr_cpu: {}",
         Status::result_into_raw(status)
     );
-    let status = platform_resume_timer_curr_cpu();
+    // SAFETY: As for `platform_suspend_timer_curr_cpu` above.
+    let status = unsafe { platform_resume_timer_curr_cpu() };
     debug_assert!(
         status.is_ok(),
         "platform_resume_timer_curr_cpu: {}",
@@ -1734,7 +2149,14 @@ pub unsafe fn platform_suspend_off_cpu() -> Result<(), Status> {
     // `PerCpu` is installed, and `lockup_init` ran on the boot CPU before `platform_init` set
     // `SUSPEND_OFF_CPU_SUPPORTED` (checked above).
     unsafe { lockup_percpu_shutdown() };
-    let _ = platform_suspend_timer_curr_cpu();
+    // SAFETY: Powering a CPU off in place is enabled only by `platform_init` (which sets
+    // `SUSPEND_OFF_CPU_SUPPORTED`, checked above), after `driver_handoff_post_vm` (where the
+    // interrupt controller registers its ops) and `arm_generic_timer_init` (which initializes
+    // `TIMER_IRQ`). Interrupts are disabled (`debug_assert!(ints_disabled())` above).
+    if unsafe { platform_suspend_timer_curr_cpu() }.is_err() {
+        // Keep the pre-existing suspend behavior: never leave the local comparator armed.
+        platform_stop_timer();
+    }
     // Unlike `platform_suspend_cpu`, shut the interrupt controller down for this CPU instead of
     // suspending it. Suspending leaves IPIs able to wake the CPU. A CPU that has called CPU_OFF
     // must not be woken by any interrupt, so everything is masked, and a late IPI stays pending.
@@ -1814,7 +2236,10 @@ pub unsafe fn platform_suspend_off_cpu() -> Result<(), Status> {
     );
     // Resuming the interrupt controller marks this CPU online. Be explicit about it anyway.
     set_curr_cpu_online();
-    let status = platform_resume_timer_curr_cpu();
+    // SAFETY: As for `platform_suspend_timer_curr_cpu` above (`SUSPEND_OFF_CPU_SUPPORTED` is set
+    // after `driver_handoff_post_vm` and `arm_generic_timer_init`, and interrupts are disabled per
+    // `debug_assert!(ints_disabled())` above).
+    let status = unsafe { platform_resume_timer_curr_cpu() };
     debug_assert!(
         status.is_ok(),
         "platform_resume_timer_curr_cpu: {}",
@@ -2153,6 +2578,8 @@ unsafe fn allocate_persistent_ram(range: &'static mut [u8]) {
         // initialization, before anything reads `MAPPED_CRASHLOG`. `crashlog` is a subslice of
         // the page-mapped kernel persistent RAM `range`, so its outward data-cache-line-aligned
         // range does not wrap around `usize` and stays mapped for the life of the kernel.
+        // `MAPPED_CRASHLOG` lives in `'static` storage and is never mutably borrowed or dropped
+        // after `init_pin`.
         let _ =
             unsafe { Pin::static_ref(&MAPPED_CRASHLOG).init_pin(MappedCrashlog::new(crashlog)) };
         // SAFETY: `MAPPED_CRASHLOG` was initialized just above.
@@ -2543,15 +2970,20 @@ pub unsafe extern "C" fn topology_init() {
 mod tests {
     use super::{
         ControlInterface, CpuIdleError, CpuPoweredDown, DeniedRetryPlan, DisabledPsciStates,
-        DurationMono, IdlePowerState, MAX_DISABLED_PSCI_STATES, PSCI_IDLE_CPU_MASK, PsciEntryEnv,
-        PsciEntryPlan, PsciEntryQueries, PsciIdleCandidates, PsciIdleTarget, PsciRetryCursor,
-        Status, effective_voted_scope, filter_domain_eligible_idle_mask,
-        is_psci_state_disabled_with, plan_denied_retry, resolve_psci_entry_plan,
+        DurationMono, IdlePowerState, MAX_DISABLED_PSCI_STATES, OSI_TIMER_STOP_POWERDOWN_BIT,
+        OSI_TIMER_STOP_RETENTION_BIT, Ordering, PSCI_IDLE_CPU_MASK,
+        PSCI_OSI_DOMAIN_TIMER_STOP_TYPES, PreparedPsciIdle, PsciEntryEnv, PsciEntryPlan,
+        PsciEntryQueries, PsciIdleCandidates, PsciIdleHwOps, PsciIdleHwState, PsciIdleTarget,
+        PsciRetryCursor, SMP_MAX_CPUS, Status, arch_curr_cpu_num,
+        compute_osi_domain_timer_stop_types, cpu_num_t, effective_voted_scope,
+        filter_domain_eligible_idle_mask, is_psci_state_disabled_with, plan_denied_retry,
+        platform_is_idle_state_supported, platform_on_idle_states_updated, resolve_psci_entry_plan,
         should_disable_on_invalid_args,
     };
+    use crate::arch_rs::InterruptDisableGuard;
     use crate::kernel::align::is_in_cpu_align_exclusive;
     use crate::power_management::{IdlePowerModel, IdlePowerStateConfig, IdleStateFlags};
-    use unittest::{expect_eq, expect_false, expect_true};
+    use unittest::{expect_eq, expect_false, expect_true, unwrap_ok};
 
     const C2_CPU: PsciIdleTarget = PsciIdleTarget {
         power_state: 0x4000_0003,
@@ -2559,6 +2991,7 @@ mod tests {
         state_index: 1,
         candidate_pos: 0,
         min_effective_sleep: DurationMono::from_micros(500),
+        local_timer_stops: true,
     };
     const C2_STANDBY: PsciIdleTarget = PsciIdleTarget {
         power_state: 0x0000_0001,
@@ -2566,6 +2999,7 @@ mod tests {
         state_index: 1,
         candidate_pos: 0,
         min_effective_sleep: DurationMono::from_micros(100),
+        local_timer_stops: false,
     };
     const C3_CLUSTER: PsciIdleTarget = PsciIdleTarget {
         power_state: 0x4001_0033,
@@ -2573,6 +3007,7 @@ mod tests {
         state_index: 2,
         candidate_pos: 0,
         min_effective_sleep: DurationMono::from_millis(4),
+        local_timer_stops: true,
     };
     const C3_CLUSTER_RETENTION: PsciIdleTarget = PsciIdleTarget {
         power_state: 0x0001_0013,
@@ -2580,6 +3015,7 @@ mod tests {
         state_index: 2,
         candidate_pos: 0,
         min_effective_sleep: DurationMono::from_millis(4),
+        local_timer_stops: false,
     };
     const C4_SYSTEM: PsciIdleTarget = PsciIdleTarget {
         power_state: 0x4002_0043,
@@ -2587,6 +3023,7 @@ mod tests {
         state_index: 3,
         candidate_pos: 0,
         min_effective_sleep: DurationMono::from_millis(10),
+        local_timer_stops: true,
     };
 
     /// Verifies `PsciIdleCandidates` ordering, capacity, and `IdlePowerState` unpacking.
@@ -2619,14 +3056,14 @@ mod tests {
         expect_eq!(normalized.as_slice()[1].scope_cpu_mask, 0);
 
         // `from_idle_states` filters to `ControlInterface::ArmPsci` + `u32` arguments, normalizes
-        // single-CPU scopes, and preserves each surviving state's original slice index in
-        // `candidate_pos`.
-        let mk = |idx, iface, arg, scope, min_res| {
+        // single-CPU scopes, propagates `local_timer_stops`, and preserves each surviving state's
+        // original slice index in `candidate_pos`.
+        let mk = |idx, iface, arg, scope, min_res, flags| {
             IdlePowerState::new(
                 idx,
                 &IdlePowerStateConfig {
                     power_model: IdlePowerModel::PowerGated { residual_power_nw: 0 },
-                    flags: IdleStateFlags::empty(),
+                    flags,
                     min_residency_ns: min_res,
                     entry_latency_ns: 100,
                     exit_latency_ns: 200,
@@ -2641,10 +3078,24 @@ mod tests {
         expect_true!(empty.is_empty());
 
         let mixed = [
-            mk(4, ControlInterface::RiscvSbi, 0x1, 0xff, 5_000),
-            mk(3, ControlInterface::ArmPsci, 0x4001_0033, 0xe0, 4_000),
-            mk(2, ControlInterface::ArmPsci, u64::from(u32::MAX) + 1, 0, 2_000),
-            mk(1, ControlInterface::ArmPsci, 0x4000_0003, 1 << 5, 1_000),
+            mk(4, ControlInterface::RiscvSbi, 0x1, 0xff, 5_000, IdleStateFlags::LOCAL_TIMER_STOPS),
+            mk(
+                3,
+                ControlInterface::ArmPsci,
+                0x4001_0033,
+                0xe0,
+                4_000,
+                IdleStateFlags::LOCAL_TIMER_STOPS,
+            ),
+            mk(
+                2,
+                ControlInterface::ArmPsci,
+                u64::from(u32::MAX) + 1,
+                0,
+                2_000,
+                IdleStateFlags::empty(),
+            ),
+            mk(1, ControlInterface::ArmPsci, 0x4000_0003, 1 << 5, 1_000, IdleStateFlags::empty()),
         ];
         let unpacked = PsciIdleCandidates::from_idle_states(&mixed).unwrap();
         expect_eq!(unpacked.as_slice().len(), 2);
@@ -2653,11 +3104,13 @@ mod tests {
         expect_eq!(unpacked.as_slice()[0].candidate_pos, 1);
         expect_eq!(unpacked.as_slice()[0].scope_cpu_mask, 0xe0);
         expect_eq!(unpacked.as_slice()[0].min_effective_sleep.into_nanos(), 4_000);
+        expect_true!(unpacked.as_slice()[0].local_timer_stops);
         expect_eq!(unpacked.as_slice()[1].power_state, 0x4000_0003);
         expect_eq!(unpacked.as_slice()[1].state_index, 1);
         expect_eq!(unpacked.as_slice()[1].candidate_pos, 3);
         expect_eq!(unpacked.as_slice()[1].scope_cpu_mask, 0);
         expect_eq!(unpacked.as_slice()[1].min_effective_sleep.into_nanos(), 1_000);
+        expect_false!(unpacked.as_slice()[1].local_timer_stops);
 
         // Slices whose entries are all filtered out (non-`ArmPsci`, out-of-`u32`, or overflowing
         // `min_effective_sleep_ns`) unpack cleanly to an empty chain.
@@ -3790,5 +4243,815 @@ mod tests {
     #[test]
     fn psci_idle_cpu_mask_is_cpu_align_exclusive() {
         expect_true!(is_in_cpu_align_exclusive(core::ptr::from_ref(PSCI_IDLE_CPU_MASK.get())));
+    }
+
+    /// Verifies `PreparedPsciIdle::local_timer_stops_for_mode` across OSI, PC, and disabled states.
+    #[test]
+    fn prepared_psci_idle_local_timer_stops_respects_mode_clamp() {
+        struct Case<'a> {
+            name: &'static str,
+            candidates: &'a [PsciIdleTarget],
+            osi_enabled: bool,
+            set_suspend_mode_supported: bool,
+            disabled_power_state: Option<u32>,
+            expected: bool,
+        }
+
+        let mixed_3tier = [C4_SYSTEM, C3_CLUSTER_RETENTION, C2_STANDBY];
+        let clamped_with_c2 = [C4_SYSTEM, C3_CLUSTER, C2_CPU];
+        let domain_only = [C4_SYSTEM, C3_CLUSTER];
+        let c2_cpu_only = [C2_CPU];
+        let c2_standby_only = [C2_STANDBY];
+        let retention_and_standby = [C3_CLUSTER_RETENTION, C2_STANDBY];
+
+        let cases = [
+            Case {
+                name: "OSI counts timer-stopping domain candidate",
+                candidates: &mixed_3tier,
+                osi_enabled: true,
+                set_suspend_mode_supported: true,
+                disabled_power_state: None,
+                expected: true,
+            },
+            Case {
+                name: "pure PC counts timer-stopping domain candidate",
+                candidates: &mixed_3tier,
+                osi_enabled: false,
+                set_suspend_mode_supported: false,
+                disabled_power_state: None,
+                expected: true,
+            },
+            Case {
+                name: "disabled timer-stopping domain candidate does not require wakeup support",
+                candidates: &mixed_3tier,
+                osi_enabled: true,
+                set_suspend_mode_supported: true,
+                disabled_power_state: Some(C4_SYSTEM.power_state),
+                expected: false,
+            },
+            Case {
+                name: "SET_SUSPEND_MODE without OSI clamps domain candidates",
+                candidates: &mixed_3tier,
+                osi_enabled: false,
+                set_suspend_mode_supported: true,
+                disabled_power_state: None,
+                expected: false,
+            },
+            Case {
+                name: "SET_SUSPEND_MODE without OSI still counts per-CPU timer-stopping state",
+                candidates: &clamped_with_c2,
+                osi_enabled: false,
+                set_suspend_mode_supported: true,
+                disabled_power_state: None,
+                expected: true,
+            },
+            Case {
+                name: "OSI with disabled C4 still counts remaining timer-stopping candidates",
+                candidates: &clamped_with_c2,
+                osi_enabled: true,
+                set_suspend_mode_supported: true,
+                disabled_power_state: Some(C4_SYSTEM.power_state),
+                expected: true,
+            },
+            Case {
+                name: "SET_SUSPEND_MODE without OSI ignores domains when per-CPU state is disabled",
+                candidates: &clamped_with_c2,
+                osi_enabled: false,
+                set_suspend_mode_supported: true,
+                disabled_power_state: Some(C2_CPU.power_state),
+                expected: false,
+            },
+            Case {
+                name: "SET_SUSPEND_MODE without OSI clamps domain-only chain",
+                candidates: &domain_only,
+                osi_enabled: false,
+                set_suspend_mode_supported: true,
+                disabled_power_state: None,
+                expected: false,
+            },
+            Case {
+                name: "per-CPU timer-stopping candidate is never clamped",
+                candidates: &c2_cpu_only,
+                osi_enabled: false,
+                set_suspend_mode_supported: true,
+                disabled_power_state: None,
+                expected: true,
+            },
+            Case {
+                name: "non-timer-stopping per-CPU standby returns false",
+                candidates: &c2_standby_only,
+                osi_enabled: true,
+                set_suspend_mode_supported: true,
+                disabled_power_state: None,
+                expected: false,
+            },
+            Case {
+                name: "non-timer-stopping retention domain plus standby returns false",
+                candidates: &retention_and_standby,
+                osi_enabled: true,
+                set_suspend_mode_supported: true,
+                disabled_power_state: None,
+                expected: false,
+            },
+        ];
+
+        for case in cases {
+            let actual = PreparedPsciIdle::local_timer_stops_for_mode(
+                case.candidates,
+                case.osi_enabled,
+                case.set_suspend_mode_supported,
+                |ps| Some(ps) == case.disabled_power_state,
+            );
+            expect_eq!(actual, case.expected, case.name);
+        }
+    }
+
+    /// Verifies OSI domain `StateType` coverage closes the mixed-flag check-to-SMC ABA window.
+    #[test]
+    fn osi_domain_timer_stop_coverage_closes_mixed_flag_aba() {
+        let is_pd = |ps: u32| (ps & (1 << 30)) != 0;
+        let mk = |idx, iface, arg: u64, scope, flags| {
+            IdlePowerState::new(
+                idx,
+                &IdlePowerStateConfig {
+                    power_model: IdlePowerModel::PowerGated { residual_power_nw: 100 },
+                    flags,
+                    min_residency_ns: 1_000,
+                    entry_latency_ns: 100,
+                    exit_latency_ns: 100,
+                    scope_cpu_mask: scope,
+                    control_interface: iface,
+                    control_argument: arg,
+                    diagnostic_name: "test-osi",
+                },
+            )
+        };
+
+        let c2_standby_state = mk(
+            1,
+            ControlInterface::ArmPsci,
+            u64::from(C2_STANDBY.power_state),
+            0,
+            IdleStateFlags::empty(),
+        );
+        let c2_cpu_no_ts = mk(
+            2,
+            ControlInterface::ArmPsci,
+            u64::from(C2_CPU.power_state),
+            0,
+            IdleStateFlags::empty(),
+        );
+        let c2_cpu_ts = mk(
+            2,
+            ControlInterface::ArmPsci,
+            u64::from(C2_CPU.power_state),
+            0,
+            IdleStateFlags::LOCAL_TIMER_STOPS,
+        );
+        let c3_ret_ts = mk(
+            3,
+            ControlInterface::ArmPsci,
+            u64::from(C3_CLUSTER_RETENTION.power_state),
+            C3_CLUSTER_RETENTION.scope_cpu_mask,
+            IdleStateFlags::LOCAL_TIMER_STOPS,
+        );
+        let c3_pd_ts = mk(
+            4,
+            ControlInterface::ArmPsci,
+            u64::from(C3_CLUSTER.power_state),
+            C3_CLUSTER.scope_cpu_mask,
+            IdleStateFlags::LOCAL_TIMER_STOPS,
+        );
+
+        // Empty, non-domain, single-CPU-scoped, non-timer-stopping domain, out-of-scope,
+        // out-of-range CPU, non-ArmPsci, oversized arg, and disabled domain states yield `0`.
+        let non_psci_domain = mk(
+            5,
+            ControlInterface::ArmWfi,
+            u64::from(C3_CLUSTER.power_state),
+            C3_CLUSTER.scope_cpu_mask,
+            IdleStateFlags::LOCAL_TIMER_STOPS,
+        );
+        let wide_arg_domain = mk(
+            6,
+            ControlInterface::ArmPsci,
+            u64::from(u32::MAX) + 1,
+            C3_CLUSTER.scope_cpu_mask,
+            IdleStateFlags::LOCAL_TIMER_STOPS,
+        );
+        let c3_pd_no_ts = mk(
+            7,
+            ControlInterface::ArmPsci,
+            u64::from(C3_CLUSTER.power_state),
+            C3_CLUSTER.scope_cpu_mask,
+            IdleStateFlags::empty(),
+        );
+        let c3_ret_no_ts = mk(
+            8,
+            ControlInterface::ArmPsci,
+            u64::from(C3_CLUSTER_RETENTION.power_state),
+            C3_CLUSTER_RETENTION.scope_cpu_mask,
+            IdleStateFlags::empty(),
+        );
+        let single_cpu_scope_ts = mk(
+            9,
+            ControlInterface::ArmPsci,
+            u64::from(C2_CPU.power_state),
+            1 << 6,
+            IdleStateFlags::LOCAL_TIMER_STOPS,
+        );
+        expect_eq!(compute_osi_domain_timer_stop_types(6, &[], is_pd, |_| false), 0);
+        expect_eq!(compute_osi_domain_timer_stop_types(64, &[c3_pd_ts], is_pd, |_| false), 0);
+        expect_eq!(
+            compute_osi_domain_timer_stop_types(
+                6,
+                &[
+                    c2_standby_state,
+                    c2_cpu_ts,
+                    c3_pd_no_ts,
+                    c3_ret_no_ts,
+                    single_cpu_scope_ts,
+                    non_psci_domain,
+                    wide_arg_domain,
+                ],
+                is_pd,
+                |_| false
+            ),
+            0
+        );
+        expect_eq!(
+            compute_osi_domain_timer_stop_types(0, &[c2_cpu_no_ts, c3_pd_ts], is_pd, |_| false),
+            0
+        );
+        expect_eq!(
+            compute_osi_domain_timer_stop_types(6, &[c2_cpu_no_ts, c3_pd_ts], is_pd, |ps| {
+                ps == C3_CLUSTER.power_state
+            }),
+            0
+        );
+
+        // Power-down `LOCAL_TIMER_STOPS` domain sets only `OSI_TIMER_STOP_POWERDOWN_BIT`,
+        // retention `LOCAL_TIMER_STOPS` domain sets only `OSI_TIMER_STOP_RETENTION_BIT`, and both
+        // together set both bits.
+        expect_eq!(
+            compute_osi_domain_timer_stop_types(6, &[c2_standby_state, c3_pd_ts], is_pd, |_| {
+                false
+            }),
+            OSI_TIMER_STOP_POWERDOWN_BIT
+        );
+        expect_eq!(
+            compute_osi_domain_timer_stop_types(6, &[c2_standby_state, c3_ret_ts], is_pd, |_| {
+                false
+            }),
+            OSI_TIMER_STOP_RETENTION_BIT
+        );
+        expect_eq!(
+            compute_osi_domain_timer_stop_types(6, &[c3_ret_ts, c3_pd_ts], is_pd, |_| false),
+            OSI_TIMER_STOP_RETENTION_BIT | OSI_TIMER_STOP_POWERDOWN_BIT
+        );
+
+        // Already-`true` `local_timer_stops` targets are never demoted back to `false` under any
+        // `osi_timer_stop_types` mask (monotonicity).
+        let c2_standby_ts = mk(
+            1,
+            ControlInterface::ArmPsci,
+            u64::from(C2_STANDBY.power_state),
+            0,
+            IdleStateFlags::LOCAL_TIMER_STOPS,
+        );
+        let mut preserve_ts =
+            unwrap_ok!(PsciIdleCandidates::from_idle_states(&[c2_cpu_ts, c2_standby_ts]));
+        preserve_ts.apply_osi_domain_timer_stop_coverage(OSI_TIMER_STOP_POWERDOWN_BIT, is_pd);
+        expect_true!(preserve_ts.as_slice()[0].local_timer_stops);
+        expect_true!(preserve_ts.as_slice()[1].local_timer_stops);
+        preserve_ts.apply_osi_domain_timer_stop_coverage(0, is_pd);
+        expect_true!(preserve_ts.as_slice()[0].local_timer_stops);
+        expect_true!(preserve_ts.as_slice()[1].local_timer_stops);
+
+        // Verify `PreparedPsciIdle::finalize_candidates` composes `osi_enabled`,
+        // `wakeup_timer_active`, OSI promotion, and `local_timer_stops_for_mode` in order.
+        struct FinalizeCase {
+            name: &'static str,
+            osi_enabled: bool,
+            set_suspend_mode_supported: bool,
+            wakeup_timer_active: bool,
+            osi_timer_stop_types: u8,
+            disabled_power_state: Option<u32>,
+            expected_c0_ts: bool,
+            expected_c1_ts: bool,
+            expected_prepared_ts: bool,
+        }
+
+        let finalize_cases = [
+            FinalizeCase {
+                name: "OSI + active wakeup timer promotes powerdown C2 and sets prepared flag",
+                osi_enabled: true,
+                set_suspend_mode_supported: true,
+                wakeup_timer_active: true,
+                osi_timer_stop_types: OSI_TIMER_STOP_POWERDOWN_BIT,
+                disabled_power_state: None,
+                expected_c0_ts: true,
+                expected_c1_ts: false,
+                expected_prepared_ts: true,
+            },
+            FinalizeCase {
+                name: "OSI + active wakeup timer with retention domain promotes both states",
+                osi_enabled: true,
+                set_suspend_mode_supported: true,
+                wakeup_timer_active: true,
+                osi_timer_stop_types: OSI_TIMER_STOP_RETENTION_BIT,
+                disabled_power_state: None,
+                expected_c0_ts: true,
+                expected_c1_ts: true,
+                expected_prepared_ts: true,
+            },
+            FinalizeCase {
+                name: "OSI + inactive wakeup timer skips promotion and keeps prepared flag false",
+                osi_enabled: true,
+                set_suspend_mode_supported: true,
+                wakeup_timer_active: false,
+                osi_timer_stop_types: OSI_TIMER_STOP_POWERDOWN_BIT,
+                disabled_power_state: None,
+                expected_c0_ts: false,
+                expected_c1_ts: false,
+                expected_prepared_ts: false,
+            },
+            FinalizeCase {
+                name: "non-OSI skips promotion even with active wakeup timer",
+                osi_enabled: false,
+                set_suspend_mode_supported: false,
+                wakeup_timer_active: true,
+                osi_timer_stop_types: OSI_TIMER_STOP_POWERDOWN_BIT | OSI_TIMER_STOP_RETENTION_BIT,
+                disabled_power_state: None,
+                expected_c0_ts: false,
+                expected_c1_ts: false,
+                expected_prepared_ts: false,
+            },
+            FinalizeCase {
+                name: "osi_timer_stop_types == 0 promotes neither candidate",
+                osi_enabled: true,
+                set_suspend_mode_supported: true,
+                wakeup_timer_active: true,
+                osi_timer_stop_types: 0,
+                disabled_power_state: None,
+                expected_c0_ts: false,
+                expected_c1_ts: false,
+                expected_prepared_ts: false,
+            },
+            FinalizeCase {
+                name: "disabled promoted candidate does not set prepared flag",
+                osi_enabled: true,
+                set_suspend_mode_supported: true,
+                wakeup_timer_active: true,
+                osi_timer_stop_types: OSI_TIMER_STOP_POWERDOWN_BIT,
+                disabled_power_state: Some(C2_CPU.power_state),
+                expected_c0_ts: true,
+                expected_c1_ts: false,
+                expected_prepared_ts: false,
+            },
+        ];
+
+        for case in finalize_cases {
+            let mut candidates =
+                unwrap_ok!(PsciIdleCandidates::from_idle_states(&[c2_cpu_no_ts, c2_standby_state]));
+            let prepared_ts = PreparedPsciIdle::finalize_candidates(
+                &mut candidates,
+                case.osi_enabled,
+                case.set_suspend_mode_supported,
+                case.wakeup_timer_active,
+                case.osi_timer_stop_types,
+                is_pd,
+                |ps| Some(ps) == case.disabled_power_state,
+            );
+            expect_eq!(candidates.as_slice()[0].local_timer_stops, case.expected_c0_ts, case.name);
+            expect_eq!(candidates.as_slice()[1].local_timer_stops, case.expected_c1_ts, case.name);
+            expect_eq!(prepared_ts, case.expected_prepared_ts, case.name);
+        }
+    }
+
+    /// Verifies `platform_on_idle_states_updated` populates and clears OSI timer-stop masks.
+    #[test]
+    fn platform_on_idle_states_updated_tracks_and_clears_osi_timer_stop_types() {
+        let _irqd = InterruptDisableGuard::new();
+        let cpu = arch_curr_cpu_num();
+        let cpu_idx = cpu as usize;
+        let orig = PSCI_OSI_DOMAIN_TIMER_STOP_TYPES[cpu_idx].get().load(Ordering::Acquire);
+        let _restore = zr::defer(|| {
+            PSCI_OSI_DOMAIN_TIMER_STOP_TYPES[cpu_idx].get().store(orig, Ordering::Release);
+        });
+
+        // Out-of-range CPU numbers are ignored without touching valid slots.
+        PSCI_OSI_DOMAIN_TIMER_STOP_TYPES[cpu_idx]
+            .get()
+            .store(OSI_TIMER_STOP_POWERDOWN_BIT, Ordering::Release);
+        platform_on_idle_states_updated(SMP_MAX_CPUS as cpu_num_t, &[]);
+        expect_eq!(
+            PSCI_OSI_DOMAIN_TIMER_STOP_TYPES[cpu_idx].get().load(Ordering::Acquire),
+            OSI_TIMER_STOP_POWERDOWN_BIT
+        );
+
+        let peer_cpu = (cpu + 1) % (SMP_MAX_CPUS as u32);
+        let domain_mask = (1u64 << cpu) | (1u64 << peer_cpu);
+        // Set both bit 16 (original PSCI format) and bit 30 (extended format) with synthetic
+        // non-colliding IDs so `pd_ps` classifies as power-down under either firmware format while
+        // `ret_ps` clears both. Derive expected bits via `platform_is_idle_state_supported` so
+        // boards with `DAP_CONFIGURED == true` (which disable power-down states) stay accurate.
+        let pd_ps: u64 = (1u64 << 16) | (1u64 << 30) | 0x0000_00ff;
+        let ret_ps: u64 = 0x0000_00fe;
+        let mk_domain = |index: u8, ps: u64| {
+            IdlePowerState::new(
+                index,
+                &IdlePowerStateConfig {
+                    power_model: IdlePowerModel::PowerGated { residual_power_nw: 1_000 },
+                    flags: IdleStateFlags::LOCAL_TIMER_STOPS,
+                    min_residency_ns: 1_000,
+                    entry_latency_ns: 100,
+                    exit_latency_ns: 100,
+                    scope_cpu_mask: domain_mask,
+                    control_interface: ControlInterface::ArmPsci,
+                    control_argument: ps,
+                    diagnostic_name: "test-osi-updated",
+                },
+            )
+        };
+        let pd_domain = mk_domain(1, pd_ps);
+        let ret_domain = mk_domain(2, ret_ps);
+        let expected_pd = if platform_is_idle_state_supported(ControlInterface::ArmPsci, pd_ps) {
+            OSI_TIMER_STOP_POWERDOWN_BIT
+        } else {
+            0
+        };
+        let expected_ret = if platform_is_idle_state_supported(ControlInterface::ArmPsci, ret_ps) {
+            OSI_TIMER_STOP_RETENTION_BIT
+        } else {
+            0
+        };
+
+        platform_on_idle_states_updated(cpu, &[pd_domain]);
+        expect_eq!(
+            PSCI_OSI_DOMAIN_TIMER_STOP_TYPES[cpu_idx].get().load(Ordering::Acquire),
+            expected_pd
+        );
+
+        platform_on_idle_states_updated(cpu, &[ret_domain]);
+        expect_eq!(
+            PSCI_OSI_DOMAIN_TIMER_STOP_TYPES[cpu_idx].get().load(Ordering::Acquire),
+            expected_ret
+        );
+
+        platform_on_idle_states_updated(cpu, &[pd_domain, ret_domain]);
+        expect_eq!(
+            PSCI_OSI_DOMAIN_TIMER_STOP_TYPES[cpu_idx].get().load(Ordering::Acquire),
+            expected_pd | expected_ret
+        );
+
+        platform_on_idle_states_updated(cpu, &[]);
+        expect_eq!(PSCI_OSI_DOMAIN_TIMER_STOP_TYPES[cpu_idx].get().load(Ordering::Acquire), 0);
+    }
+
+    /// Verifies `PsciIdleHwState` LIFO timer/GIC sequencing across transitions, errors, and drop.
+    #[test]
+    fn psci_idle_hw_state_lifo_transitions_and_rollback() {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum HwOp {
+            SuspendTimer,
+            RestoreTimer,
+            SaveCntkctl,
+            RestoreCntkctl,
+            RearmLocalTimer,
+            SuspendInts,
+            ResumeInts,
+        }
+
+        struct FakeHwLog {
+            ops: [HwOp; 16],
+            len: usize,
+            fail_suspend_timer: bool,
+            fail_suspend_ints: bool,
+        }
+
+        impl FakeHwLog {
+            fn new() -> Self {
+                Self {
+                    ops: [HwOp::SaveCntkctl; 16],
+                    len: 0,
+                    fail_suspend_timer: false,
+                    fail_suspend_ints: false,
+                }
+            }
+
+            fn push(&mut self, op: HwOp) {
+                self.ops[self.len] = op;
+                self.len += 1;
+            }
+
+            fn take_matches(&mut self, expected: &[HwOp]) -> bool {
+                let len = self.len;
+                self.len = 0;
+                &self.ops[..len] == expected
+            }
+        }
+
+        impl PsciIdleHwOps for &mut FakeHwLog {
+            fn is_powerdown(&self, power_state: u32) -> bool {
+                (power_state & 1) != 0
+            }
+
+            unsafe fn suspend_timer(&mut self) -> Result<(), Status> {
+                self.push(HwOp::SuspendTimer);
+                if self.fail_suspend_timer { Err(Status::NOT_SUPPORTED) } else { Ok(()) }
+            }
+
+            unsafe fn restore_timer(&mut self) -> Result<(), Status> {
+                self.push(HwOp::RestoreTimer);
+                Ok(())
+            }
+
+            fn save_cntkctl(&mut self) {
+                self.push(HwOp::SaveCntkctl);
+            }
+
+            fn restore_cntkctl(&mut self) {
+                self.push(HwOp::RestoreCntkctl);
+            }
+
+            unsafe fn rearm_local_timer(&mut self) {
+                self.push(HwOp::RearmLocalTimer);
+            }
+
+            unsafe fn suspend_ints(&mut self) -> Result<(), Status> {
+                self.push(HwOp::SuspendInts);
+                if self.fail_suspend_ints { Err(Status::NOT_SUPPORTED) } else { Ok(()) }
+            }
+
+            unsafe fn resume_ints(&mut self) -> Result<(), Status> {
+                self.push(HwOp::ResumeInts);
+                Ok(())
+            }
+        }
+
+        let mk_target = |powerdown: bool, local_timer_stops: bool| PsciIdleTarget {
+            power_state: u32::from(powerdown),
+            scope_cpu_mask: 0,
+            state_index: 1,
+            candidate_pos: 0,
+            min_effective_sleep: DurationMono::from_micros(100),
+            local_timer_stops,
+        };
+        let pd_ts = mk_target(true, true);
+        let pd_no_ts = mk_target(true, false);
+        let ret_ts = mk_target(false, true);
+        let ret_no_ts = mk_target(false, false);
+
+        // 1. Retention non-timer-stopping is a no-op across sync and restore.
+        let mut log = FakeHwLog::new();
+        {
+            let mut hw = PsciIdleHwState::with_ops(&mut log);
+            // SAFETY: Fake ops have no hardware side effects.
+            expect_true!(unsafe { hw.sync(ret_no_ts) } == Ok(()));
+            expect_false!(hw.ints_suspended());
+            // SAFETY: Fake ops have no hardware side effects.
+            unsafe { hw.restore(CpuPoweredDown::No) };
+        }
+        expect_true!(log.take_matches(&[]), "ret_no_ts sync+restore");
+
+        // 2. Power-down + timer-stopping: `suspend_timer` saves `CNTKCTL_EL1` (no separate
+        //    `SaveCntkctl`), second `sync` is idempotent, and both `Yes` and `No` restores run
+        //    strict LIFO `ResumeInts -> RestoreTimer -> RearmLocalTimer`.
+        for powered_down in [CpuPoweredDown::Yes, CpuPoweredDown::No] {
+            let mut log = FakeHwLog::new();
+            {
+                let mut hw = PsciIdleHwState::with_ops(&mut log);
+                // SAFETY: Fake ops have no hardware side effects.
+                expect_true!(unsafe { hw.sync(pd_ts) } == Ok(()));
+                expect_true!(hw.ints_suspended());
+                // SAFETY: Fake ops have no hardware side effects.
+                expect_true!(unsafe { hw.sync(pd_ts) } == Ok(()));
+                // SAFETY: Fake ops have no hardware side effects.
+                unsafe { hw.restore(powered_down) };
+            }
+            expect_true!(
+                log.take_matches(&[
+                    HwOp::SuspendTimer,
+                    HwOp::SuspendInts,
+                    HwOp::ResumeInts,
+                    HwOp::RestoreTimer,
+                    HwOp::RearmLocalTimer,
+                ]),
+                "pd_ts sync+idempotent+restore"
+            );
+        }
+
+        // 3. Power-down without timer-stopping restores `CNTKCTL_EL1` and rearms the comparator
+        //    only when `CpuPoweredDown::Yes`.
+        {
+            let mut log = FakeHwLog::new();
+            {
+                let mut hw = PsciIdleHwState::with_ops(&mut log);
+                // SAFETY: Fake ops have no hardware side effects.
+                expect_true!(unsafe { hw.sync(pd_no_ts) } == Ok(()));
+                expect_true!(hw.ints_suspended());
+                // SAFETY: Fake ops have no hardware side effects.
+                unsafe { hw.restore(CpuPoweredDown::Yes) };
+            }
+            expect_true!(
+                log.take_matches(&[
+                    HwOp::SaveCntkctl,
+                    HwOp::SuspendInts,
+                    HwOp::ResumeInts,
+                    HwOp::RestoreCntkctl,
+                    HwOp::RearmLocalTimer,
+                ]),
+                "pd_no_ts powered down"
+            );
+        }
+        {
+            let mut log = FakeHwLog::new();
+            {
+                let mut hw = PsciIdleHwState::with_ops(&mut log);
+                // SAFETY: Fake ops have no hardware side effects.
+                expect_true!(unsafe { hw.sync(pd_no_ts) } == Ok(()));
+                // SAFETY: Fake ops have no hardware side effects.
+                unsafe { hw.restore(CpuPoweredDown::No) };
+            }
+            expect_true!(
+                log.take_matches(&[HwOp::SaveCntkctl, HwOp::SuspendInts, HwOp::ResumeInts]),
+                "pd_no_ts warm return"
+            );
+        }
+
+        // 4. Retention + timer-stopping suspends and restores the local timer without touching
+        //    GIC suspend state.
+        {
+            let mut log = FakeHwLog::new();
+            {
+                let mut hw = PsciIdleHwState::with_ops(&mut log);
+                // SAFETY: Fake ops have no hardware side effects.
+                expect_true!(unsafe { hw.sync(ret_ts) } == Ok(()));
+                expect_false!(hw.ints_suspended());
+                // SAFETY: Fake ops have no hardware side effects.
+                unsafe { hw.restore(CpuPoweredDown::No) };
+            }
+            expect_true!(
+                log.take_matches(&[HwOp::SuspendTimer, HwOp::RestoreTimer, HwOp::RearmLocalTimer]),
+                "ret_ts sync+restore"
+            );
+        }
+
+        // 5. Denied-retry cascade `(pd_ts) -> (pd_no_ts)` toggles timer in strict LIFO order
+        //    outside GIC suspend and skips redundant `SaveCntkctl`.
+        {
+            let mut log = FakeHwLog::new();
+            {
+                let mut hw = PsciIdleHwState::with_ops(&mut log);
+                // SAFETY: Fake ops have no hardware side effects.
+                expect_true!(unsafe { hw.sync(pd_ts) } == Ok(()));
+                // SAFETY: Fake ops have no hardware side effects.
+                expect_true!(unsafe { hw.sync(pd_no_ts) } == Ok(()));
+                expect_true!(hw.ints_suspended());
+                // SAFETY: Fake ops have no hardware side effects.
+                unsafe { hw.restore(CpuPoweredDown::No) };
+            }
+            expect_true!(
+                log.take_matches(&[
+                    HwOp::SuspendTimer,
+                    HwOp::SuspendInts,
+                    HwOp::ResumeInts,
+                    HwOp::RestoreTimer,
+                    HwOp::RearmLocalTimer,
+                    HwOp::SuspendInts,
+                    HwOp::ResumeInts,
+                ]),
+                "pd_ts -> pd_no_ts LIFO cascade"
+            );
+        }
+
+        // 6. Promotion transition `(pd_no_ts) -> (pd_ts)` resumes GIC before suspending the local
+        //    timer and re-suspends GIC afterward.
+        {
+            let mut log = FakeHwLog::new();
+            {
+                let mut hw = PsciIdleHwState::with_ops(&mut log);
+                // SAFETY: Fake ops have no hardware side effects.
+                expect_true!(unsafe { hw.sync(pd_no_ts) } == Ok(()));
+                // SAFETY: Fake ops have no hardware side effects.
+                expect_true!(unsafe { hw.sync(pd_ts) } == Ok(()));
+                expect_true!(hw.ints_suspended());
+                // SAFETY: Fake ops have no hardware side effects.
+                unsafe { hw.restore(CpuPoweredDown::Yes) };
+            }
+            expect_true!(
+                log.take_matches(&[
+                    HwOp::SaveCntkctl,
+                    HwOp::SuspendInts,
+                    HwOp::ResumeInts,
+                    HwOp::SuspendTimer,
+                    HwOp::SuspendInts,
+                    HwOp::ResumeInts,
+                    HwOp::RestoreTimer,
+                    HwOp::RearmLocalTimer,
+                ]),
+                "pd_no_ts -> pd_ts LIFO promotion"
+            );
+        }
+
+        // 7. Cascade `(pd_ts) -> (ret_ts) -> (ret_no_ts)` keeps the timer suspended across the
+        //    first step and restores it cleanly on the second step, leaving `Drop` a no-op.
+        {
+            let mut log = FakeHwLog::new();
+            {
+                let mut hw = PsciIdleHwState::with_ops(&mut log);
+                // SAFETY: Fake ops have no hardware side effects.
+                expect_true!(unsafe { hw.sync(pd_ts) } == Ok(()));
+                // SAFETY: Fake ops have no hardware side effects.
+                expect_true!(unsafe { hw.sync(ret_ts) } == Ok(()));
+                expect_false!(hw.ints_suspended());
+                // SAFETY: Fake ops have no hardware side effects.
+                expect_true!(unsafe { hw.sync(ret_no_ts) } == Ok(()));
+                expect_false!(hw.ints_suspended());
+            }
+            expect_true!(
+                log.take_matches(&[
+                    HwOp::SuspendTimer,
+                    HwOp::SuspendInts,
+                    HwOp::ResumeInts,
+                    HwOp::RestoreTimer,
+                    HwOp::RearmLocalTimer,
+                ]),
+                "pd_ts -> ret_ts -> ret_no_ts cascade"
+            );
+        }
+
+        // 8. Error on `suspend_timer` leaves `timer_suspended == false` so `Drop` performs no
+        //    rollback.
+        {
+            let mut log = FakeHwLog::new();
+            log.fail_suspend_timer = true;
+            {
+                let mut hw = PsciIdleHwState::with_ops(&mut log);
+                // SAFETY: Fake ops have no hardware side effects.
+                expect_true!(unsafe { hw.sync(pd_ts) } == Err(Status::NOT_SUPPORTED));
+                expect_false!(hw.ints_suspended());
+            }
+            expect_true!(log.take_matches(&[HwOp::SuspendTimer]), "suspend_timer failure rollback");
+        }
+
+        // 9. Error on `suspend_ints` after `suspend_timer` succeeded rolls back only the timer on
+        //    `Drop`.
+        {
+            let mut log = FakeHwLog::new();
+            log.fail_suspend_ints = true;
+            {
+                let mut hw = PsciIdleHwState::with_ops(&mut log);
+                // SAFETY: Fake ops have no hardware side effects.
+                expect_true!(unsafe { hw.sync(pd_ts) } == Err(Status::NOT_SUPPORTED));
+                expect_false!(hw.ints_suspended());
+            }
+            expect_true!(
+                log.take_matches(&[
+                    HwOp::SuspendTimer,
+                    HwOp::SuspendInts,
+                    HwOp::RestoreTimer,
+                    HwOp::RearmLocalTimer,
+                ]),
+                "suspend_ints failure rollback"
+            );
+        }
+
+        // 10. Early `Drop` after full `sync(pd_ts)` (e.g., `Canceled` before PSCI SMC) restores
+        //     GIC before timer in strict LIFO order.
+        {
+            let mut log = FakeHwLog::new();
+            {
+                let mut hw = PsciIdleHwState::with_ops(&mut log);
+                // SAFETY: Fake ops have no hardware side effects.
+                expect_true!(unsafe { hw.sync(pd_ts) } == Ok(()));
+            }
+            expect_true!(
+                log.take_matches(&[
+                    HwOp::SuspendTimer,
+                    HwOp::SuspendInts,
+                    HwOp::ResumeInts,
+                    HwOp::RestoreTimer,
+                    HwOp::RearmLocalTimer,
+                ]),
+                "early drop LIFO rollback"
+            );
+        }
+
+        // 11. Early `Drop` after `sync(pd_no_ts)` (`ints_suspended: true, timer_suspended: false`)
+        //     resumes GIC without touching timer restore.
+        {
+            let mut log = FakeHwLog::new();
+            {
+                let mut hw = PsciIdleHwState::with_ops(&mut log);
+                // SAFETY: Fake ops have no hardware side effects.
+                expect_true!(unsafe { hw.sync(pd_no_ts) } == Ok(()));
+            }
+            expect_true!(
+                log.take_matches(&[HwOp::SaveCntkctl, HwOp::SuspendInts, HwOp::ResumeInts]),
+                "early drop ints_suspended-only rollback"
+            );
+        }
     }
 }

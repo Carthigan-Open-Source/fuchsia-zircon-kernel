@@ -467,10 +467,7 @@ impl PagerProxy {
     /// provenance of that proxy's allocation (as the pointer `create` stores in `packet` does),
     /// and `port_packet` must be that proxy's `packet`, which the port it was queued on has just
     /// released: the port no longer links or accesses it (see `PortPacket::free`).
-    unsafe extern "C" fn free_packet(
-        allocator: *const PortAllocator,
-        port_packet: NonNull<PortPacket>,
-    ) {
+    unsafe fn free_packet(allocator: *const PortAllocator, port_packet: NonNull<PortPacket>) {
         let proxy = allocator.wrapping_byte_sub(offset_of!(Self, allocator)).cast::<Self>();
         debug_assert!(
             port_packet.as_ptr().cast_const()

@@ -112,10 +112,7 @@ impl BlockingPortAllocator {
     /// - `port_packet` must have been allocated by that `BlockingPortAllocator` and not yet freed,
     ///   must not be linked in any list, must be exclusively owned by the caller, and must not be
     ///   accessed again afterwards.
-    unsafe extern "C" fn free_packet(
-        allocator: *const PortAllocator,
-        port_packet: NonNull<PortPacket>,
-    ) {
+    unsafe fn free_packet(allocator: *const PortAllocator, port_packet: NonNull<PortPacket>) {
         let this_ptr = allocator.wrapping_byte_sub(offset_of!(Self, allocator)).cast::<Self>();
         // SAFETY: Per this function's contract, `allocator` points to the `allocator` field of a
         // live, adopted `BlockingPortAllocator` with full-allocation provenance and carries the
@@ -453,11 +450,12 @@ impl TrapMap {
             None => None,
         };
         let uninit = kalloc::Box::<Trap>::try_new_uninit().map_err(|_| Status::NO_MEMORY)?;
-        let ptr = kalloc::Box::into_raw(uninit).cast::<Trap>();
+        let ptr = kalloc::Box::into_raw_with_allocator(uninit).0.cast::<Trap>();
         // SAFETY: `ptr` is the non-null, aligned, exclusively writable root heap allocation
-        // pointer from `kalloc::Box::into_raw`, which remains pinned until dropped in place via
-        // `Trap::recycle` (avoiding `kalloc::Box::try_pin_init`'s intermediate `DerefMut` reborrow
-        // so `self_ptr` and `UniquePtr` share identical root allocation provenance).
+        // pointer from `kalloc::Box::into_raw_with_allocator`, which remains pinned until dropped
+        // in place via `Trap::recycle`. Taking the raw pointer before initializing avoids moving
+        // a `Box<Trap>` after `Trap::new` captures `self_ptr`, so `self_ptr` and `UniquePtr` share
+        // identical root allocation provenance.
         let Ok(()) = unsafe { Trap::new(kind, addr, len, port_trap, key).__pinned_init(ptr) };
         // SAFETY: `ptr` was just fully initialized above, is uniquely owned, and was allocated via
         // `kalloc::Box` matching `Trap::recycle` (`UniquePtr::deref_mut` is never called on

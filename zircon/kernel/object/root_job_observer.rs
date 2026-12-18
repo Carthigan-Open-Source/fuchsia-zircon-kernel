@@ -117,8 +117,7 @@ impl RootJobObserver {
         // held by the calling thread. Because `inner` is registered once and `Dispatcher` invokes
         // `on_match` either synchronously without enqueuing or after unlinking under `root_job`'s
         // lock (never re-enqueuing), `RootJobObserver::on_match_impl` is called at most once and
-        // non-reentrantly per registration (and `on_cancel_impl` / `matches_key` have no extra
-        // preconditions).
+        // non-reentrantly per registration (and `on_cancel_impl` has no extra preconditions).
         let _ = unsafe {
             root_job.add_observer(
                 inner.as_ptr().cast::<SignalObserver>(),
@@ -182,11 +181,12 @@ impl RootJobObserver {
         #[cfg(ktest)]
         {
             let inner = this.cast::<RootJobObserverInner>();
-            // SAFETY: `inner` points to a live `RootJobObserverInner` whose `callback` field is
-            // never mutated after allocation until `Drop` completes `remove_observer` under
-            // `root_job`'s lock. Projecting to `callback` only reads that disjoint field, and the
-            // shared borrow ends before invoking `callback_ptr`.
-            let callback_ptr = unsafe { (*inner).callback.as_ref().map(Box::as_ptr) };
+            // SAFETY: `inner` points to a live `RootJobObserverInner`. `on_match_impl` runs at most
+            // once, non-reentrantly, under `root_job`'s lock, and no other code accesses `callback`
+            // until `Drop` completes `remove_observer` under that lock. Projecting to `callback`
+            // exclusively borrows only that disjoint field, and the borrow ends before invoking
+            // `callback_ptr`.
+            let callback_ptr = unsafe { (*inner).callback.as_mut().map(Box::as_mut_ptr) };
             if let Some(callback_ptr) = callback_ptr {
                 // SAFETY: `callback_ptr` points to the heap-allocated closure owned by this
                 // observer. `on_match_impl` runs at most once under `root_job`'s lock, and `Drop`

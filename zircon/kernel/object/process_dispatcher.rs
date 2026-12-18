@@ -8,18 +8,17 @@ use super::Name;
 use super::diagnostics::{
     VmarMapsInfoWriter, VmoInfoWriter, get_process_vmos, get_vm_aspace_maps, get_vm_aspace_vmos,
 };
-use super::dispatcher::DispatcherOps;
+use super::dispatcher::{Dispatcher, DispatcherOps, free_exposed};
 use super::exceptionate::Exceptionate;
 use super::handle::{HandleOwner, HandleValue, KernelHandle};
 use super::handle_table::HandleTable;
 use super::job_dispatcher::{JobDispatcher, JobEnumerator};
 use super::job_policy::JobPolicy;
 use super::process_dispatcher_ffi::{
-    cpp_process_dispatcher_alloc, cpp_shareable_process_state_aspace,
-    cpp_shareable_process_state_create, cpp_shareable_process_state_decrement_share_count,
-    cpp_shareable_process_state_futex_context, cpp_shareable_process_state_handle_table,
-    cpp_shareable_process_state_increment_share_count, cpp_shareable_process_state_initialize,
-    cpp_shareable_process_state_share_count,
+    cpp_shareable_process_state_aspace, cpp_shareable_process_state_create,
+    cpp_shareable_process_state_decrement_share_count, cpp_shareable_process_state_futex_context,
+    cpp_shareable_process_state_handle_table, cpp_shareable_process_state_increment_share_count,
+    cpp_shareable_process_state_initialize, cpp_shareable_process_state_share_count,
 };
 use super::root_job_observer::RootJobObserver;
 use super::singleton::get_root_job_dispatcher;
@@ -47,12 +46,10 @@ use core::ptr::NonNull;
 use core::sync::atomic::{AtomicBool, Ordering};
 use debug::{ltrace_entry_obj, ltracef, ltracef_level};
 use fbl::{
-    Canary, DoublyLinkedList, DoublyLinkedListNode, HasRefCountUpgradeable, NameArray, RefPtr,
-    SinglyLinkedListNode,
+    Canary, DoublyLinkedList, DoublyLinkedListNode, NameArray, RefPtr, SinglyLinkedListNode,
 };
 use kalloc::Box;
 use ksync::{KMutex, KOnceCell, guarded};
-use object_constants_rs as object_constants;
 use pin_init::{PinInit, pin_data, pin_init, pinned_drop};
 use zx_status::Status;
 use zx_types::{
@@ -108,10 +105,6 @@ const POLICY_ID_TO_POLICY_EXCEPTION: [u32; ZX_POL_MAX as usize] = [
 
 define_kcounter!(DISPATCHER_PROCESS_CREATE_COUNT, "dispatcher.process.create", Sum);
 define_kcounter!(DISPATCHER_PROCESS_DESTROY_COUNT, "dispatcher.process.destroy", Sum);
-
-// `ProcessDispatcher` reference counts live in the offset-0 Rust `Dispatcher`, which implements
-// `HasRefCountUpgradeable`, so raw child pointers can be upgraded under the parent job's lock.
-impl HasRefCountUpgradeable for ProcessDispatcher {}
 
 impl ProcessDispatcher {
     pub(crate) const IS_WAITABLE: bool = true;
@@ -343,7 +336,8 @@ impl ShareableProcessState {
     unsafe fn aspace_ptr(&self) -> NonNull<VmAspace> {
         // SAFETY: `self` is a valid `ShareableProcessState` whose `aspace_` was populated by
         // `initialize` (guaranteed by the caller) and remains non-null for the lifetime of `self`.
-        let aspace = unsafe { cpp_shareable_process_state_aspace(self.as_ffi()) };
+        let aspace =
+            unsafe { cpp_shareable_process_state_aspace(self.as_ffi()) }.cast::<VmAspace>();
         // SAFETY: `aspace` is non-null, as `initialize` returned `true` (caller's guarantee).
         unsafe { NonNull::new_unchecked(aspace) }
     }
@@ -352,7 +346,6 @@ impl ShareableProcessState {
 /// Internal state storage for `ProcessDispatcher`.
 #[guarded]
 #[pin_data(PinnedDrop)]
-#[repr(C)]
 pub struct ProcessDispatcherState {
     /// Magic canary value validating structural integrity.
     canary: Canary<{ fbl::magic(b"PROC") }>,
@@ -479,19 +472,26 @@ pub struct ProcessDispatcherState {
     lock: KMutex<TrackedCriticalMutex>,
 }
 
-zr::static_assert_size_and_align!(
-    ProcessDispatcherState,
-    object_constants::kProcessDispatcherStateSize,
-    object_constants::kProcessDispatcherStateAlign,
-);
+// SAFETY: `policy` (`UnsafeCell<JobPolicy>`) is only mutated at most once before publication
+// under the parent job's `lock` (in `JobDispatcher::add_child_process`) and is immutable
+// thereafter for lock-free reads; `thread_list` and other `#[guarded_by(lock)]` fields are
+// synchronized by `lock`; `raw_job_list_node` is synchronized by the parent job's `lock`;
+// `job_list_node` is used exclusively by the single `JobDispatcher::kill` transition out of
+// `State::Ready`; and all remaining fields are immutable, write-once (`KOnceCell`), atomic, or
+// internally synchronized.
+unsafe impl Send for ProcessDispatcherState {}
+// SAFETY: See `Send` above; `policy` is immutable after publication for lock-free reads, and all
+// shared accesses to mutable state are synchronized by `lock`, the parent job's `lock`, or
+// internal synchronization primitives.
+unsafe impl Sync for ProcessDispatcherState {}
 
 impl ProcessDispatcherState {
     /// Initializes the `ProcessDispatcherState` in-place.
     ///
-    /// `dispatcher` is the enclosing `ProcessDispatcher`. `flags` is accepted for symmetry with
-    /// `ProcessDispatcher::create()` but is unused.
-    pub(super) fn init(
-        dispatcher: &ProcessDispatcher,
+    /// `disp_ptr` is the enclosing `ProcessDispatcher` address (for trace logging). `flags` is
+    /// accepted for symmetry with `ProcessDispatcher::create()` but is unused.
+    fn init(
+        disp_ptr: *const ProcessDispatcher,
         shareable_state: RefPtr<ShareableProcessState>,
         job: RefPtr<JobDispatcher>,
         proc_name: &[u8],
@@ -527,7 +527,7 @@ impl ProcessDispatcherState {
                 // Creation side effects (trace logging and incrementing the creation counter)
                 // run only when the initializer is applied: a `PinInit` dropped without being
                 // applied would otherwise bump the create counter with no matching destroy.
-                ltrace_entry_obj!(dispatcher);
+                ltracef!("entry obj {:p}\n", disp_ptr);
                 DISPATCHER_PROCESS_CREATE_COUNT.add(1);
             },
         })
@@ -551,11 +551,10 @@ impl PinnedDrop for ProcessDispatcherState {
     }
 }
 
-crate::object::dispatcher::impl_dispatcher_facade_with_state!(
+crate::object::dispatcher::define_dispatcher!(
     pub struct ProcessDispatcher,
     ProcessDispatcherState,
-    ZX_OBJ_TYPE_PROCESS,
-    object_constants::kProcessDispatcherStateOffset
+    ZX_OBJ_TYPE_PROCESS
 );
 
 /// A wrapper around a raw pointer to the current [`ProcessDispatcher`].
@@ -719,32 +718,65 @@ impl ProcessDispatcher {
         ))
     }
 
-    /// Allocates and constructs a `ProcessDispatcher` (the C++ constructor), returning the
-    /// `KernelHandle` that owns it.
+    /// Destroys and frees a [`ProcessDispatcher`] from [`Dispatcher::destroy_deferred`].
+    ///
+    /// Removes this process from its parent job's raw child list through a shared `&Self` before
+    /// dropping and freeing storage so concurrent tree walks holding the parent job's lock cannot
+    /// observe an active `&mut Self`.
+    ///
+    /// # Safety
+    ///
+    /// - `ptr` must be the offset-0 `Dispatcher` pointer of a uniquely owned (`refcount == 0`),
+    ///   unqueued `ProcessDispatcher` allocated via `allocate_exposed`, and is consumed by this
+    ///   call.
+    /// - The calling CPU's current `Thread` pointer must be initialized (after
+    ///   `construct_first_thread` / `create_idle_thread`) in blockable thread context
+    ///   (`!blocking_disallowed()`), with interrupts enabled once the scheduler is active on the
+    ///   calling CPU, and holding no spinlocks, `ChainLockTransaction`, or locks conflicting with
+    ///   `ProcessDispatcher` teardown (including the parent job's `lock` and ancestor job locks).
+    /// - Any `DeferredDeleteScope` installed on the calling thread must have no aliasing Rust
+    ///   references (`&` or `&mut`), since unlinking from the parent job and dropping
+    ///   `ProcessDispatcherState` may transitively drop deferred-deletion `RefPtr`s (such as
+    ///   `JobDispatcher`, `ChannelDispatcher`, `VmAspace`, or `VmObject`) and enqueue them via
+    ///   [`fbl::Recyclable::recycle`].
+    #[inline(never)]
+    pub(super) unsafe fn destroy_deferred(ptr: NonNull<Dispatcher>) {
+        let raw = NonNull::<Self>::with_exposed_provenance(ptr.addr());
+        {
+            // SAFETY: `raw` is a live, uniquely owned `ProcessDispatcher` at `ref_count == 0`
+            // whose destruction has not yet formed `&mut Self`.
+            let this = unsafe { raw.as_ref() };
+            ltrace_entry_obj!(this);
+            // Remove ourselves from the parent job's raw ref to us. Note that this might have been
+            // called when transitioning to `ProcessState::Dead`. The `JobDispatcher` can handle
+            // double calls.
+            // SAFETY: `this.job()` is `this`'s parent job (and its `lock` is not held per
+            // `# Safety`), and `remove_child_process` never forms an un-upgraded `RefPtr` from
+            // `this` at `ref_count == 0`.
+            unsafe {
+                this.job().remove_child_process(this);
+            }
+        }
+        // SAFETY: This process has been unlinked from its parent job's `procs` list so no
+        // concurrent tree walks can reach it; `raw` was allocated via `allocate_exposed::<Self>()`
+        // and the caller satisfies the deferred-deletion execution-context, lock, and
+        // unaliased-`DeferredDeleteScope` preconditions required by `free_exposed`.
+        unsafe { free_exposed(raw) };
+        ltracef!("exit obj {:p}\n", raw.as_ptr());
+    }
+
+    /// Allocates and constructs a `ProcessDispatcher`, returning the `KernelHandle` that owns it.
     fn alloc(
         shareable_state: RefPtr<ShareableProcessState>,
         job: RefPtr<JobDispatcher>,
         name: &[u8],
         flags: u32,
     ) -> Option<KernelHandle<Self>> {
-        let shareable_state_raw = RefPtr::into_raw(shareable_state).cast_mut();
-        let job_raw = RefPtr::into_raw(job).cast_mut();
-        // SAFETY: Both raw pointers carry an acquired reference count that the constructor
-        // takes ownership of, `name` is readable for `name.len()` bytes, and
-        // `cpp_process_dispatcher_alloc` initializes `out` on success.
-        unsafe {
-            KernelHandle::create(|out| {
-                cpp_process_dispatcher_alloc(
-                    shareable_state_raw,
-                    job_raw,
-                    name.as_ptr().cast(),
-                    name.len(),
-                    flags,
-                    out,
-                )
-            })
-            .ok()
-        }
+        Self::alloc_with_state(0, |this, _| {
+            ProcessDispatcherState::init(this, shareable_state, job, name, flags)
+        })
+        .ok()
+        .map(KernelHandle::new)
     }
 
     /// Returns a wrapper that dereferences to the current [`ProcessDispatcher`].
@@ -1477,7 +1509,7 @@ impl ProcessDispatcher {
         // consistent, and JobDispatcher::EnumerateChildren's order makes
         // sense. We don't need `lock` when calling remove_child_process
         // here. https://fxbug.dev/42105735
-        // SAFETY: `self.state().job` is `self`'s parent job.
+        // SAFETY: `self.state().job` is `self`'s parent job, and `lock` is not held.
         unsafe { self.state().job.remove_child_process(self) };
 
         // If we are critical to a job, we need to take action. Similar to the above
@@ -1938,7 +1970,7 @@ impl ProcessDispatcher {
     {
         let Some(handle) = HandleOwner::make(handle, rights) else {
             // Report handle allocation failure in order to trigger an OOM action. We do this for
-            // two reasons. First, syscalls that create PeeredDispatchers can end up "leaking"
+            // two reasons. First, syscalls that create peered dispatchers can end up "leaking"
             // handles in some cases (see https://fxbug.dev/379936010#comment8). Second, usermode
             // programs are generally not equipped to deal with handle allocation failure. The
             // system is likely hosed if we get here.
@@ -2141,19 +2173,6 @@ impl ProcessDispatcher {
         }
 
         Ok((actual + actual2 + actual3, available + available2 + available3))
-    }
-
-    /// Returns a `*const ProcessDispatcher` pointer suitable for passing to FFI routines.
-    #[inline]
-    pub fn as_ffi(&self) -> *const Self {
-        core::ptr::from_ref(self)
-    }
-
-    /// Returns a `*mut ProcessDispatcher` pointer suitable for passing to FFI routines that
-    /// take a non-const `ProcessDispatcher*`.
-    #[inline]
-    pub fn as_ffi_mut(&self) -> *mut Self {
-        self.as_ffi().cast_mut()
     }
 }
 

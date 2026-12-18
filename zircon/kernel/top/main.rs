@@ -240,10 +240,10 @@ unsafe fn lk_main_post_thread_init(handoff_time: EarlyTicks) -> ! {
         dprintf!(SPEW, "initializing vm\n");
         // `vm_init` runs once, after `vm_init_preheap` and `heap_init` and before the
         // `LK_INIT_LEVEL_VM` hooks enable break-before-make. Physboot populated `gPhysHandoff`
-        // (including `phys_handoff::Vmar` and `phys_handoff::Mapping` names satisfying
-        // `phys_handoff::Vmar::name_array` and `phys_handoff::Mapping::name_array`), maps each
-        // `phys_handoff::Vmar` with its `phys_handoff::Mapping` permissions, and no Rust reference
-        // into those mappings is live yet.
+        // (with `phys_handoff::Vmar` and `phys_handoff::Mapping` names satisfying
+        // `fbl::NameArray::from_array_ref`), maps each `phys_handoff::Vmar` with its
+        // `phys_handoff::Mapping` permissions, and no Rust reference into those mappings is live
+        // yet.
         crate::vm::vm::vm_init();
         lk_primary_cpu_init_level(LK_INIT_LEVEL_VM, LK_INIT_LEVEL_INTC - 1);
 

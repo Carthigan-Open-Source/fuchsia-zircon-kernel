@@ -12,8 +12,37 @@ use core::fmt;
 use core::marker::PhantomData;
 use core::ptr::null_mut;
 
-use crate::Handoff;
-use crate::sys::{KernelImage, MappedMmioRange, Permanent, Physical, Temporary};
+use crate::{Handoff, bindings};
+
+/// Storage marker for hand-off pointers into normal RAM handed off as
+/// `memalloc::Type::TemporaryPhysHandoff`.
+///
+/// These are normal pages (mapped in the physmap as well as this virtual
+/// mapping), but the kernel reclaims them in `end_handoff`, so they are
+/// referenced only in [`Handoff`] and not in `BootConstants`.
+pub enum Temporary {}
+
+/// Storage marker for hand-off pointers into normal RAM handed off as
+/// `memalloc::Type::PermanentPhysHandoff`.
+///
+/// These are normal pages (mapped in the physmap as well as this virtual
+/// mapping), but wired forever in the kernel. These pointers can live anywhere.
+pub enum Permanent {}
+
+/// Storage marker for hand-off pointers into the kernel's own ELF load image.
+///
+/// This is not quite normal RAM: its pages are handed off as
+/// `memalloc::Type::Kernel` and managed by the VM system (and wired forever),
+/// but it is kept out of the physmap, so in the kernel proper it is only
+/// directly accessible through protected mappings.
+pub enum KernelImage {}
+
+/// Storage marker for hand-off pointers to physical pages (whether normal or
+/// MMIO) that are outside the VM system's management of physical pages (PMM).
+///
+/// These mappings stay wired forever in the kernel; the pointers can live
+/// anywhere.
+pub enum Physical {}
 
 mod sealed {
     pub trait Sealed {}
@@ -55,6 +84,9 @@ pub type KernelImageSlice<T> = Slice<T, KernelImage>;
 
 pub type PhysicalPtr<T> = Ptr<T, Physical>;
 pub type PhysicalSlice<T> = Slice<T, Physical>;
+
+pub type TemporaryStr = Str<Temporary>;
+pub type PermanentStr = Str<Permanent>;
 
 /// Rust counterpart of `PhysHandoffPtr<T, Lifetime>` in `<phys/handoff/ptr.h>`.
 ///
@@ -534,31 +566,45 @@ impl Str<Temporary> {
     }
 }
 
+/// Rust counterpart of `MappedMmioRange` in `<phys/handoff/ptr.h>`: a mapped
+/// MMIO region is a [`Physical`] slice that also carries its physical address.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct MappedMmioRange {
+    slice: PhysicalSlice<u8>,
+    paddr: u64,
+}
+
+check_cpp_layout!(struct MappedMmioRange as bindings::MappedMmioRange {
+    slice => span_,
+    paddr => paddr_,
+});
+
 impl MappedMmioRange {
     /// Returns the size in bytes of this mapped MMIO range.
     #[inline]
     pub const fn size_bytes(&self) -> usize {
-        self.span_.size_bytes()
+        self.slice.size_bytes()
     }
 
     /// Returns the base physical address of this mapped MMIO range.
     #[inline]
     pub const fn paddr(&self) -> u64 {
-        self.paddr_
+        self.paddr
     }
 
     /// Returns the physical address just past the end of this mapped MMIO
     /// range.
     #[inline]
     pub const fn paddr_end(&self) -> u64 {
-        self.paddr_ + self.size_bytes() as u64
+        self.paddr + self.size_bytes() as u64
     }
 
     /// Returns the base virtual address of this mapped MMIO range, exposing its
     /// pointer provenance for downstream MMIO address translation.
     #[inline]
     pub fn vaddr(&self) -> usize {
-        self.span_.as_mut_ptr().expose_provenance()
+        self.slice.as_mut_ptr().expose_provenance()
     }
 
     /// Returns the virtual address just past the end of this mapped MMIO range.

@@ -964,12 +964,12 @@ TEST(ProcessTest, ProcessStartWriteThreadState) {
 // Given that the 'standard' lock ordering is handle table and then dispatcher, this is really
 // testing that ZX_INFO_PROCESS_VMOS doesn't acquire in the other order.
 //
-// object_wait_async and port_cancel are used as syscalls that will allow us to hold the handle
-// table lock whilst operating on a process in a way that requires grabbing the dispatcher lock.
-// This represents the 'correct' ordering.
+// object_wait_async holds the handle table lock while operating on a process in a way that
+// requires grabbing the dispatcher lock, representing the 'correct' ordering. port_cancel_key
+// clears the wait between loop iterations without holding the handle table lock.
 TEST(ProcessTest, ProcessWaitAsyncCancelSelf) {
   // Start up a thread in a mini-process that is given a copy of the process handle and will
-  // create a port and infinitely loop doing process.wait_async(port) + port.cancel(process)
+  // create a port and infinitely loop doing process.wait_async(port) + port.cancel_key()
   zx::process process;
   zx::vmar vmar;
 

@@ -14,11 +14,10 @@ use zx_status::Status;
 use zx_types::*;
 
 #[allow(non_camel_case_types)]
-pub type channel_create =
-    extern "C" fn(u32, &mut HandleValue, &mut HandleValue) -> Result<(), Status>;
+pub type channel_create = fn(u32, &mut HandleValue, &mut HandleValue) -> Result<(), Status>;
 
 #[allow(non_camel_case_types)]
-pub type channel_read = extern "C" fn(
+pub type channel_read = fn(
     HandleValue,
     u32,
     UserOutPtr<u8>,
@@ -30,45 +29,38 @@ pub type channel_read = extern "C" fn(
 ) -> Result<(), Status>;
 
 #[allow(non_camel_case_types)]
-pub type channel_write = extern "C" fn(
-    HandleValue,
-    u32,
-    UserInPtr<u8>,
-    u32,
-    UserInPtr<zx_handle_t>,
-    u32,
-) -> Result<(), Status>;
+pub type channel_write =
+    fn(HandleValue, u32, UserInPtr<u8>, u32, UserInPtr<zx_handle_t>, u32) -> Result<(), Status>;
 
 #[allow(non_camel_case_types)]
-pub type clock_get_monotonic = extern "C" fn() -> zx_time_t;
+pub type clock_get_monotonic = fn() -> zx_time_t;
 
 #[allow(non_camel_case_types)]
-pub type clock_get_monotonic_via_kernel = extern "C" fn() -> zx_time_t;
+pub type clock_get_monotonic_via_kernel = fn() -> zx_time_t;
 
 #[allow(non_camel_case_types)]
-pub type handle_close_many = extern "C" fn(UserInPtr<zx_handle_t>, usize) -> Result<(), Status>;
+pub type handle_close_many = fn(UserInPtr<zx_handle_t>, usize) -> Result<(), Status>;
 
 #[allow(non_camel_case_types)]
-pub type ktrace_control =
-    extern "C" fn(HandleValue, u32, u32, UserInOutPtr<u8>) -> Result<(), Status>;
+pub type ktrace_control = fn(HandleValue, u32, u32, UserInOutPtr<u8>) -> Result<(), Status>;
 
 #[allow(non_camel_case_types)]
-pub type nanosleep = extern "C" fn(zx_time_t) -> Result<(), Status>;
+pub type nanosleep = fn(zx_time_t) -> Result<(), Status>;
 
 #[allow(non_camel_case_types)]
-pub type process_exit = extern "C" fn(i64) -> ();
+pub type process_exit = fn(i64) -> ();
 
 #[allow(non_camel_case_types)]
-pub type syscall_next = extern "C" fn() -> ();
+pub type syscall_next = fn() -> ();
 
 #[allow(non_camel_case_types)]
-pub type syscall_test0 = extern "C" fn() -> ();
+pub type syscall_test0 = fn() -> ();
 
 #[allow(non_camel_case_types)]
-pub type syscall_test1 = extern "C" fn() -> ();
+pub type syscall_test1 = fn() -> ();
 
 #[allow(non_camel_case_types)]
-pub type syscall_test2 = extern "C" fn() -> ();
+pub type syscall_test2 = fn() -> ();
 
 #[allow(non_camel_case_types)]
-pub type system_get_page_size = extern "C" fn() -> u32;
+pub type system_get_page_size = fn() -> u32;

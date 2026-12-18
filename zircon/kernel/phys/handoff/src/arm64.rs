@@ -9,8 +9,17 @@
 use boot_options::Arm64AlternateVbar;
 use stdbind::Optional;
 
-use crate::Slice;
-use crate::sys::Temporary;
+use crate::bindings;
+use crate::ptr::{Slice, Temporary};
+
+/// The ARM GIC driver configuration handed off from physboot, if any.
+#[derive(Clone, Copy, Debug)]
+pub enum ArmGicDriver<'a> {
+    /// GICv2 driver configuration (`ZBI_KERNEL_DRIVER_ARM_GIC_V2`).
+    V2(&'a zbi::DcfgArmGicV2Driver),
+    /// GICv3 driver configuration (`ZBI_KERNEL_DRIVER_ARM_GIC_V3`).
+    V3(&'a zbi::DcfgArmGicV3Driver),
+}
 
 /// This holds (or points to) all arm64-specific data that is handed off from physboot to the
 /// kernel proper at boot time.
@@ -71,14 +80,25 @@ pub struct ArchHandoff {
     pub alternate_vbar: Arm64AlternateVbar,
 }
 
-/// The ARM GIC driver configuration handed off from physboot, if any.
-#[derive(Clone, Copy, Debug)]
-pub enum ArmGicDriver<'a> {
-    /// GICv2 driver configuration (`ZBI_KERNEL_DRIVER_ARM_GIC_V2`).
-    V2(&'a zbi::DcfgArmGicV2Driver),
-    /// GICv3 driver configuration (`ZBI_KERNEL_DRIVER_ARM_GIC_V3`).
-    V3(&'a zbi::DcfgArmGicV3Driver),
-}
+check_cpp_layout!(struct ArchHandoff as bindings::ArchPhysHandoff {
+    amlogic_hdcp_driver,
+    qcom_rng_driver,
+    amlogic_rng_driver,
+    generic_timer_driver,
+    generic_timer_mmio_driver,
+    sst_timer_driver,
+    gic_v2_driver,
+    gic_v3_driver,
+    psci_driver,
+    psci_cpu_suspend_driver,
+    generic32_watchdog_driver,
+    arm_smmu_drivers,
+    arm_smmu_v3_drivers,
+    motmot_power_driver,
+    moonflower_power_driver,
+    iris_power_driver,
+    alternate_vbar,
+});
 
 impl ArchHandoff {
     /// Returns the handed-off ARM GIC driver configuration, if any.

@@ -69,6 +69,11 @@ pub type ArchDcacheLineSizeFn = fn() -> u32;
 pub type ArchIcacheLineSizeFn = fn() -> u32;
 pub type ArchVmFeaturesFn = fn() -> u32;
 
+// Syscall register ABI function pointer type aliases.
+pub type ArchSyscallArgFn<SyscallRegs> = fn(&SyscallRegs) -> u64;
+pub type ArchSyscallNumAndPcFn<SyscallRegs> = fn(&SyscallRegs) -> (u64, u64);
+pub type ArchSetSyscallReturnFn<SyscallRegs> = fn(&mut SyscallRegs, u64);
+
 // Restricted mode function pointer type aliases.
 pub type ArchValidateStatePreRestrictedEntryFn = fn(&zx_restricted_state_t) -> Result<(), Status>;
 pub type ArchSaveStatePreRestrictedEntryFn<NormalState> = fn(&mut NormalState);
@@ -136,6 +141,13 @@ macro_rules! assert_arch_signatures {
             let _: ArchDcacheLineSizeFn = $arch::arch_dcache_line_size;
             let _: ArchIcacheLineSizeFn = $arch::arch_icache_line_size;
             let _: ArchVmFeaturesFn = $arch::arch_vm_features;
+
+            // Syscall register ABI signatures
+            let _: GeneralRegsSource = $arch::SYSCALL_REGS_SOURCE;
+            let _: ArchSyscallArgFn<$arch::SyscallRegs> = $arch::syscall_arg::<0>;
+            let _: ArchSyscallArgFn<$arch::SyscallRegs> = $arch::syscall_arg::<7>;
+            let _: ArchSyscallNumAndPcFn<$arch::SyscallRegs> = $arch::syscall_num_and_pc;
+            let _: ArchSetSyscallReturnFn<$arch::SyscallRegs> = $arch::set_syscall_return;
 
             // Restricted mode signatures
             let _: ArchValidateStatePreRestrictedEntryFn =

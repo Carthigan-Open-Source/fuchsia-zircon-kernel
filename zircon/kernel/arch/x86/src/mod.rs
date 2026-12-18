@@ -77,6 +77,7 @@ pub use debugger::{
     get_instruction_pointer as arch_get_instruction_pointer,
     set_return_instruction_pointer as arch_set_return_instruction_pointer,
 };
+pub use exceptions::{SYSCALL_REGS_SOURCE, set_syscall_return, syscall_arg, syscall_num_and_pc};
 pub use ioport::IoBitmap;
 pub use mmu::handoff_page_tables_from_physboot;
 pub use mp::{
@@ -118,6 +119,7 @@ pub struct CpuAlignMarker;
 
 /// Kernel 64-bit code segment selector (GDT index 2: `2 << 3 = 0x10`).
 pub const CODE_64_SELECTOR: u16 = 0x10;
+zr::static_assert!(CODE_64_SELECTOR as u32 == x86_asm_bindings::CODE_64_SELECTOR);
 
 /// 32-bit compatibility user code selector (GDT index 4 with Requested Privilege Level 3:
 /// `(4 << 3) | 3 = 0x23`), used as the `IA32_STAR[63:48]` base.
@@ -137,9 +139,12 @@ const USER_CODE_64_SELECTOR: u64 = 0x30 | 3;
 /// [amd/vol2]: 4.5.1 Segment Selectors.
 const USER_DATA_SELECTOR: u64 = 0x28 | 3;
 
+/// Registers saved on entering the kernel via interrupt or fault (`X86_IFRAME_*` in
+/// `<arch/regs.h>`). Looked up by DWARF path in `//zircon/kernel/scripts/vmzircon-gdb.py`.
 #[repr(C)]
 #[derive(Debug, Default, Clone, Copy)]
 pub struct Iframe {
+    // Pushed by common handler.
     pub rdi: u64,
     pub rsi: u64,
     pub rbp: u64,
@@ -155,8 +160,11 @@ pub struct Iframe {
     pub r13: u64,
     pub r14: u64,
     pub r15: u64,
+    /// Pushed by stub.
     pub vector: u64,
+    /// Pushed by interrupt or stub.
     pub err_code: u64,
+    // Pushed by interrupt.
     pub ip: u64,
     pub cs: u64,
     pub flags: u64,
@@ -164,6 +172,9 @@ pub struct Iframe {
     pub user_ss: u64,
 }
 
+/// User general-purpose integer registers saved during syscalls.
+///
+/// Layout must stay in sync with `syscall.S`.
 #[repr(C)]
 #[derive(Debug, Default, Clone, Copy)]
 pub struct SyscallRegs {
@@ -184,33 +195,76 @@ pub struct SyscallRegs {
     pub r15: u64,
     pub rip: u64,
     pub rflags: u64,
+    /// Last field so `syscall.S` can simply `pop %rsp` when returning from a syscall.
     pub rsp: u64,
 }
 
-zr::static_assert!(core::mem::size_of::<Iframe>() == 176);
-zr::static_assert!(core::mem::align_of::<Iframe>() == 8);
-zr::static_assert!(core::mem::offset_of!(Iframe, rdi) == 0);
-zr::static_assert!(core::mem::offset_of!(Iframe, rsi) == 8);
-zr::static_assert!(core::mem::offset_of!(Iframe, rbp) == 16);
-zr::static_assert!(core::mem::offset_of!(Iframe, rbx) == 24);
-zr::static_assert!(core::mem::offset_of!(Iframe, rdx) == 32);
-zr::static_assert!(core::mem::offset_of!(Iframe, rcx) == 40);
-zr::static_assert!(core::mem::offset_of!(Iframe, rax) == 48);
-zr::static_assert!(core::mem::offset_of!(Iframe, r8) == 56);
-zr::static_assert!(core::mem::offset_of!(Iframe, r9) == 64);
-zr::static_assert!(core::mem::offset_of!(Iframe, r10) == 72);
-zr::static_assert!(core::mem::offset_of!(Iframe, r11) == 80);
-zr::static_assert!(core::mem::offset_of!(Iframe, r12) == 88);
-zr::static_assert!(core::mem::offset_of!(Iframe, r13) == 96);
-zr::static_assert!(core::mem::offset_of!(Iframe, r14) == 104);
-zr::static_assert!(core::mem::offset_of!(Iframe, r15) == 112);
-zr::static_assert!(core::mem::offset_of!(Iframe, vector) == 120);
+zr::static_assert!(core::mem::size_of::<Iframe>() == x86_asm_bindings::X86_IFRAME_SIZE as usize);
+zr::static_assert!(core::mem::align_of::<Iframe>() == x86_asm_bindings::X86_IFRAME_ALIGN as usize);
+zr::static_assert!(
+    core::mem::offset_of!(Iframe, rdi) == x86_asm_bindings::X86_IFRAME_OFFSET_RDI as usize
+);
+zr::static_assert!(
+    core::mem::offset_of!(Iframe, rsi) == x86_asm_bindings::X86_IFRAME_OFFSET_RSI as usize
+);
+zr::static_assert!(
+    core::mem::offset_of!(Iframe, rbp) == x86_asm_bindings::X86_IFRAME_OFFSET_RBP as usize
+);
+zr::static_assert!(
+    core::mem::offset_of!(Iframe, rbx) == x86_asm_bindings::X86_IFRAME_OFFSET_RBX as usize
+);
+zr::static_assert!(
+    core::mem::offset_of!(Iframe, rdx) == x86_asm_bindings::X86_IFRAME_OFFSET_RDX as usize
+);
+zr::static_assert!(
+    core::mem::offset_of!(Iframe, rcx) == x86_asm_bindings::X86_IFRAME_OFFSET_RCX as usize
+);
+zr::static_assert!(
+    core::mem::offset_of!(Iframe, rax) == x86_asm_bindings::X86_IFRAME_OFFSET_RAX as usize
+);
+zr::static_assert!(
+    core::mem::offset_of!(Iframe, r8) == x86_asm_bindings::X86_IFRAME_OFFSET_R8 as usize
+);
+zr::static_assert!(
+    core::mem::offset_of!(Iframe, r9) == x86_asm_bindings::X86_IFRAME_OFFSET_R9 as usize
+);
+zr::static_assert!(
+    core::mem::offset_of!(Iframe, r10) == x86_asm_bindings::X86_IFRAME_OFFSET_R10 as usize
+);
+zr::static_assert!(
+    core::mem::offset_of!(Iframe, r11) == x86_asm_bindings::X86_IFRAME_OFFSET_R11 as usize
+);
+zr::static_assert!(
+    core::mem::offset_of!(Iframe, r12) == x86_asm_bindings::X86_IFRAME_OFFSET_R12 as usize
+);
+zr::static_assert!(
+    core::mem::offset_of!(Iframe, r13) == x86_asm_bindings::X86_IFRAME_OFFSET_R13 as usize
+);
+zr::static_assert!(
+    core::mem::offset_of!(Iframe, r14) == x86_asm_bindings::X86_IFRAME_OFFSET_R14 as usize
+);
+zr::static_assert!(
+    core::mem::offset_of!(Iframe, r15) == x86_asm_bindings::X86_IFRAME_OFFSET_R15 as usize
+);
+zr::static_assert!(
+    core::mem::offset_of!(Iframe, vector) == x86_asm_bindings::X86_IFRAME_OFFSET_VECTOR as usize
+);
 zr::static_assert!(core::mem::offset_of!(Iframe, err_code) == 128);
-zr::static_assert!(core::mem::offset_of!(Iframe, ip) == 136);
-zr::static_assert!(core::mem::offset_of!(Iframe, cs) == 144);
-zr::static_assert!(core::mem::offset_of!(Iframe, flags) == 152);
-zr::static_assert!(core::mem::offset_of!(Iframe, user_sp) == 160);
-zr::static_assert!(core::mem::offset_of!(Iframe, user_ss) == 168);
+zr::static_assert!(
+    core::mem::offset_of!(Iframe, ip) == x86_asm_bindings::X86_IFRAME_OFFSET_IP as usize
+);
+zr::static_assert!(
+    core::mem::offset_of!(Iframe, cs) == x86_asm_bindings::X86_IFRAME_OFFSET_CS as usize
+);
+zr::static_assert!(
+    core::mem::offset_of!(Iframe, flags) == x86_asm_bindings::X86_IFRAME_OFFSET_FLAGS as usize
+);
+zr::static_assert!(
+    core::mem::offset_of!(Iframe, user_sp) == x86_asm_bindings::X86_IFRAME_OFFSET_USER_SP as usize
+);
+zr::static_assert!(
+    core::mem::offset_of!(Iframe, user_ss) == x86_asm_bindings::X86_IFRAME_OFFSET_USER_SS as usize
+);
 
 zr::static_assert!(core::mem::size_of::<SyscallRegs>() == 144);
 zr::static_assert!(core::mem::align_of::<SyscallRegs>() == 8);

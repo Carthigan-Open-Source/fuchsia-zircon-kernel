@@ -9,7 +9,7 @@
 #[cfg(console_enabled)]
 use crate::console::{CMD_AVAIL_ALWAYS, CmdArgs, static_command};
 use crate::vm::arch_vm_aspace::{ARCH_MMU_FLAG_CACHED, ARCH_MMU_FLAG_PERM_READ};
-use crate::vm::vm_aspace::VmAspace;
+use crate::vm::vm_aspace::{Commit, VmAspace};
 use core::ptr::NonNull;
 use fbl::NameArray;
 use lazy_init::LazyInit;
@@ -68,7 +68,7 @@ unsafe fn map_range(paddr: u64, len: usize) -> Result<(NonNull<u8>, usize), Stat
             None,
             page::SHIFT as u8,
             crate::kernel::types::PAddr(paddr_base),
-            0,
+            Commit::No,
             ARCH_MMU_FLAG_CACHED | ARCH_MMU_FLAG_PERM_READ,
         )
     }?;

@@ -6,10 +6,9 @@
 
 use super::Name;
 use super::channel_dispatcher::ChannelDispatcher;
-use super::dispatcher::DispatcherOps;
+use super::dispatcher::{Dispatcher, DispatcherOps, free_exposed};
 use super::exceptionate::Exceptionate;
 use super::handle::KernelHandle;
-use super::job_dispatcher_ffi::cpp_job_dispatcher_alloc;
 use super::job_policy::JobPolicy;
 use super::process_dispatcher::ProcessDispatcher;
 use super::root_job_observer::RootJobObserver;
@@ -26,12 +25,11 @@ use core::pin::Pin;
 use core::ptr::NonNull;
 use fbl::{
     BoundedVec, Canary, DoublyLinkedList, DoublyLinkedListContainable, DoublyLinkedListNode,
-    HasRefCount, HasRefCountUpgradeable, InlineArray, IsOpaqueRefCounted, Recyclable, RefPtr,
-    SinglyLinkedList, SinglyLinkedListContainable, SinglyLinkedListNode, TrackingSize, ref_counted,
+    HasRefCount, HasRefCountUpgradeable, InlineArray, Recyclable, RefPtr, SinglyLinkedList,
+    SinglyLinkedListContainable, SinglyLinkedListNode, TrackingSize, ref_counted,
 };
 use kalloc::{AllocError, Box};
 use ksync::{KMutex, LOCK_FLAGS_NESTABLE, guarded};
-use object_constants_rs as object_constants;
 use pin_init::{PinInit, pin_data, pin_init, pinned_drop, stack_pin_init, stack_try_pin_init};
 use zx_status::Status;
 use zx_types::{
@@ -278,7 +276,6 @@ impl core::ops::Deref for DebugExceptionate {
 /// Internal state storage for [`JobDispatcher`].
 #[guarded]
 #[pin_data(PinnedDrop)]
-#[repr(C)]
 pub struct JobDispatcherState {
     /// Canary value verifying a live `JobDispatcherState`.
     canary: Canary<{ fbl::magic(b"JOBD") }>,
@@ -359,11 +356,24 @@ pub struct JobDispatcherState {
     lock: KMutex<TrackedCriticalMutex>,
 }
 
-zr::static_assert_size_and_align!(
-    JobDispatcherState,
-    object_constants::kJobDispatcherStateSize,
-    object_constants::kJobDispatcherStateAlign,
-);
+// SAFETY:
+// - `canary`, `max_height`, and `parent` (`Option<RefPtr<JobDispatcher>>`) are immutable after
+//   initialization and `Send + Sync`.
+// - `name` and `exceptionate` are internally synchronized and `Send + Sync`.
+// - `lock` is `Send + Sync` and synchronizes `return_code`, `state`, `kill_on_oom`, `jobs`,
+//   `procs`, `debug_exceptionates`, `exited_process_runtime_stats`, and (after publication in
+//   `JobDispatcher::add_child_job`) `policy`.
+// - `raw_list_node` is synchronized by the parent job's `lock`, and `list_node` is used
+//   exclusively by the single `JobDispatcher::kill` transition out of `State::Ready` under the
+//   parent job's `lock`.
+// - `PinnedDrop::drop` runs only at refcount 0 on a deferred-deletion thread after
+//   `JobDispatcher::leave_job_tree` has unlinked the job from its parent, updating atomic kcounters
+//   and dropping owned fields with no thread-local affinity.
+unsafe impl Send for JobDispatcherState {}
+// SAFETY: See `Send` above; immutable fields (`canary`, `max_height`, `parent`) and internally
+// synchronized fields (`name`, `exceptionate`, `lock`) are `Sync`, and all shared accesses to
+// mutable state are synchronized by `lock` or the parent job's `lock`.
+unsafe impl Sync for JobDispatcherState {}
 
 impl JobDispatcherState {
     /// Initializes the `JobDispatcherState` in-place.
@@ -435,7 +445,7 @@ impl JobDispatcherStateLockTokenGuardMut<'_, '_> {
     }
 }
 
-crate::object::dispatcher::impl_dispatcher_facade_with_state!(
+crate::object::dispatcher::define_dispatcher!(
     /// Implements the Job object kernel interface. Each Job has a parent
     /// Job and zero or more child Jobs and zero or more Child processes. This
     /// creates a DAG (tree) that connects every living task in the system.
@@ -456,13 +466,8 @@ crate::object::dispatcher::impl_dispatcher_facade_with_state!(
     /// the single child Job of the root job is given to the userboot process.
     pub struct JobDispatcher,
     JobDispatcherState,
-    ZX_OBJ_TYPE_JOB,
-    object_constants::kJobDispatcherStateOffset
+    ZX_OBJ_TYPE_JOB
 );
-
-// `JobDispatcher` reference counts live in the offset-0 Rust `Dispatcher`, which implements
-// `HasRefCountUpgradeable`, so raw child pointers can be upgraded under the parent's lock.
-impl HasRefCountUpgradeable for JobDispatcher {}
 
 impl DoublyLinkedListContainable<JobDispatcher, JobDispatcherRawListTag> for JobDispatcher {
     /// The node through which the parent's raw `jobs` list links this job.
@@ -518,21 +523,62 @@ impl JobDispatcher {
         ZX_DEFAULT_JOB_RIGHTS
     }
 
+    /// Destroys and frees a [`JobDispatcher`] from [`Dispatcher::destroy_deferred`].
+    ///
+    /// Leaves the job tree through a shared `&Self` before dropping and freeing storage so
+    /// concurrent tree walks holding the parent job's lock cannot observe an active `&mut Self`.
+    ///
+    /// # Safety
+    ///
+    /// - `ptr` must be the offset-0 `Dispatcher` pointer of a uniquely owned (`refcount == 0`),
+    ///   unqueued `JobDispatcher` allocated via `allocate_exposed`, and is consumed by this call.
+    /// - The calling CPU's current `Thread` pointer must be initialized (after
+    ///   `construct_first_thread` / `create_idle_thread`) in blockable thread context
+    ///   (`!blocking_disallowed()`), with interrupts enabled once the scheduler is active on the
+    ///   calling CPU, and holding no spinlocks, `ChainLockTransaction`, or locks conflicting with
+    ///   `JobDispatcher` teardown (including `self.state().lock` and parent/ancestor job locks).
+    /// - Any `DeferredDeleteScope` installed on the calling thread must have no aliasing Rust
+    ///   references (`&` or `&mut`), since leaving the job tree and dropping `JobDispatcherState`
+    ///   may transitively drop deferred-deletion `RefPtr`s (such as parent `JobDispatcher` or
+    ///   exception `ChannelDispatcher`s) and enqueue them via [`fbl::Recyclable::recycle`].
+    #[inline(never)]
+    pub(super) unsafe fn destroy_deferred(ptr: NonNull<Dispatcher>) {
+        let raw = NonNull::<Self>::with_exposed_provenance(ptr.addr());
+        // SAFETY: `raw` is a live, uniquely owned `JobDispatcher` at `ref_count == 0` with
+        // full-allocation provenance; `leave_job_tree` is called once before `free_exposed`, and
+        // per `# Safety` the caller satisfies the execution-context, lock, and
+        // unaliased-`DeferredDeleteScope` preconditions.
+        unsafe { raw.as_ref().leave_job_tree() };
+        // SAFETY: `leave_job_tree()` has unlinked this job from its parent's `jobs` list so no
+        // concurrent tree walks can reach it; `raw` was allocated via `allocate_exposed::<Self>()`
+        // and the caller satisfies the deferred-deletion execution-context, lock, and
+        // unaliased-`DeferredDeleteScope` preconditions required by `free_exposed`.
+        unsafe { free_exposed(raw) };
+    }
+
     /// Unlinks this job from its parent and, if that was the parent's last child, finishes the
     /// parent's dead transition.
     ///
-    /// Called from the C++ destructor before [`JobDispatcherState`] is dropped. The job must still
-    /// be a complete, shared object at that point: until it has left the parent's `jobs` list, a
-    /// tree walk holding the parent's lock can reach it (and, in
+    /// Called from [`Self::destroy_deferred`] before [`JobDispatcherState`] is dropped. The job
+    /// must still be a complete, shared object at that point: until it has left the parent's
+    /// `jobs` list, a tree walk holding the parent's lock can reach it (and, in
     /// [`Self::collect_jobs_with_oom_bit`], lock it) and only then learn from the failed refcount
     /// upgrade that it is dying.
     ///
     /// # Safety
     ///
-    /// Must only be called once, from `JobDispatcher::~JobDispatcher()` (`ref_count == 0`) prior
-    /// to `rust_job_dispatcher_state_destroy`, with `self.state().lock` not held by the calling
-    /// thread. No un-upgraded `RefPtr` (`RefPtr::from_ref`) may be formed from `self`.
-    pub(super) unsafe fn leave_job_tree(&self) {
+    /// - Must only be called once, from [`Self::destroy_deferred`] (`ref_count == 0`) prior to
+    ///   `free_exposed`. No un-upgraded `RefPtr` (`RefPtr::from_ref`) may be formed from `self`.
+    /// - The calling CPU's current `Thread` pointer must be initialized (after
+    ///   `construct_first_thread` / `create_idle_thread`) in blockable thread context
+    ///   (`!blocking_disallowed()`), with interrupts enabled once the scheduler is active on the
+    ///   calling CPU, and holding no spinlocks, `ChainLockTransaction`, or locks conflicting with
+    ///   job-tree teardown (including `self.state().lock` and parent/ancestor job locks).
+    /// - Any `DeferredDeleteScope` installed on the calling thread must have no aliasing Rust
+    ///   references (`&` or `&mut`), since `finish_dead_transition_unlocked` may shut down
+    ///   ancestor exceptionates and transitively drop deferred-deletion `ChannelDispatcher`
+    ///   `RefPtr`s.
+    unsafe fn leave_job_tree(&self) {
         if let Some(parent) = self.remove_from_job_trees_unlocked() {
             parent.finish_dead_transition_unlocked();
         }
@@ -573,11 +619,7 @@ impl JobDispatcher {
         mut func: impl FnMut(&RefPtr<T>) -> Result<(), Status>,
     ) -> (LiveRefsArray<T>, Result<(), Status>)
     where
-        T: HasRefCount
-            + Recyclable
-            + HasRefCountUpgradeable
-            + IsOpaqueRefCounted
-            + DoublyLinkedListContainable<T, Tag>,
+        T: HasRefCount + Recyclable + HasRefCountUpgradeable + DoublyLinkedListContainable<T, Tag>,
     {
         let count = children.len();
 
@@ -632,17 +674,8 @@ impl JobDispatcher {
         mut func: impl FnMut(RefPtr<T>) -> Result<(), Status>,
     ) -> Result<(), Status>
     where
-        T: HasRefCount
-            + Recyclable
-            + HasRefCountUpgradeable
-            + IsOpaqueRefCounted
-            + DoublyLinkedListContainable<T, Tag>,
+        T: HasRefCount + Recyclable + HasRefCountUpgradeable + DoublyLinkedListContainable<T, Tag>,
     {
-        const {
-            let expected = core::mem::size_of::<crate::object::Dispatcher>();
-            assert!(core::mem::size_of::<T>() == expected);
-        };
-
         // Convert child raw pointers into RefPtrs. This is tricky and requires
         // special logic on the RefPtr class to handle a ref count that can be
         // zero.
@@ -657,11 +690,11 @@ impl JobDispatcher {
 
         for craw in children.forward_iter() {
             // SAFETY: `craw` is linked into `children`, and a child only unlinks itself (in
-            // `remove_child_job` / `remove_child_process`) under the `lock` the caller holds, so
-            // its `Dispatcher` base stays valid and initialized for the duration of this call even
-            // if its reference count has already dropped to zero. `T` wraps `Dispatcher`, whose
-            // fields are all atomic or inside `UnsafeCell`, so `craw: &T` carries zero `Freeze`
-            // bytes.
+            // `remove_child_job` / `remove_child_process` called via `&T` in `destroy_deferred`)
+            // under the `lock` the caller holds, before `free_exposed` ever forms `&mut T` or
+            // drops `T`. Thus `*craw` stays live and unaliased by any `&mut T` for the duration of
+            // this call even if its reference count has already dropped to zero, and `craw`
+            // carries full-allocation provenance over `T`.
             let cref = unsafe { RefPtr::make_ref_ptr_upgrade_from_raw(core::ptr::from_ref(craw)) };
             let Some(cref) = cref else {
                 continue;
@@ -711,16 +744,12 @@ impl JobDispatcher {
         Ok((new_handle, Self::default_rights()))
     }
 
-    /// Allocates and constructs a `JobDispatcher` (the C++ constructor), returning `None` if
-    /// memory is exhausted.
+    /// Allocates and constructs a `JobDispatcher`, returning `None` if memory is exhausted.
     fn alloc(parent: Option<RefPtr<JobDispatcher>>) -> Option<RefPtr<Self>> {
-        let parent_raw =
-            parent.map_or(core::ptr::null_mut(), |parent| RefPtr::into_raw(parent).cast_mut());
-        // SAFETY: `parent_raw` is null or carries an acquired reference count that
-        // `cpp_job_dispatcher_alloc` takes ownership of (even on allocation failure), and
-        // `cpp_job_dispatcher_alloc` returns null or a pointer exported with an acquired reference
-        // count.
-        unsafe { RefPtr::try_from_raw(cpp_job_dispatcher_alloc(parent_raw)) }
+        Self::alloc_with_state(ZX_JOB_NO_PROCESSES | ZX_JOB_NO_JOBS | ZX_JOB_NO_CHILDREN, |_, _| {
+            JobDispatcherState::init(parent)
+        })
+        .ok()
     }
 
     /// Returns the koid of the parent job, or 0 for the root job.
@@ -845,8 +874,8 @@ impl JobDispatcher {
     ///
     /// `process`'s parent job must be `self` (so that if `process` is linked into a child process
     /// list it is `self.state().procs` protected by `self.state().lock`). `process` may already
-    /// have `ref_count == 0` when called from `~ProcessDispatcher()`, so no un-upgraded `RefPtr`
-    /// (`RefPtr::from_ref`) may be formed from `process`.
+    /// have `ref_count == 0` when called from [`ProcessDispatcher::destroy_deferred`], so no
+    /// un-upgraded `RefPtr` (`RefPtr::from_ref`) may be formed from `process`.
     pub(super) unsafe fn remove_child_process(&self, process: &ProcessDispatcher) {
         self.state().canary.assert();
 
@@ -1332,8 +1361,8 @@ impl JobDispatcher {
             "JobDispatcher::enumerate_children_recursive requires an active DeferredDeleteScope",
         );
         // SAFETY: The release-build assertion above verified that a `DeferredDeleteScope` is
-        // active on the current thread, and the `# Safety` contracts of
-        // `DeferredDeleteGuard::enter`, `leave_raw`, `detach_empty_on`, and
+        // active on the current thread for the entire recursive walk, and the `# Safety` contracts
+        // of `DeferredDeleteGuard::enter`, `leave_raw`, `detach_empty_on`, and
         // `drain_and_detach_current` forbid dropping or detaching an active outermost scope (even
         // when empty) while an inner operation relies on it, so no `je` callback can detach the
         // enclosing scope during the recursive walk.
@@ -1347,8 +1376,8 @@ impl JobDispatcher {
     /// A [`deferred_deleter::DeferredDeleteScope`] must be active on the current thread for the
     /// entire recursive walk so that dropping a child `RefPtr` inside
     /// [`Self::take_each_child_locked`] only performs an O(1) deferred-delete enqueue instead of
-    /// invoking `~ProcessDispatcher` / `~JobDispatcher` while ancestor `JobDispatcher` locks are
-    /// held.
+    /// invoking [`ProcessDispatcher::destroy_deferred`] / [`JobDispatcher::destroy_deferred`]
+    /// while ancestor `JobDispatcher` locks are held.
     unsafe fn enumerate_children_recursive_inner(&self, je: &mut dyn JobEnumerator) -> bool {
         self.state().canary.assert();
 
@@ -1366,8 +1395,8 @@ impl JobDispatcher {
         // SAFETY: `guard` holds `lock`, from which `procs` is projected; `visit_proc` keeps
         // `guard` continuously held without mutating `procs`; and the caller guarantees an active
         // `DeferredDeleteScope` on this thread, so dropping `proc` at the end of `visit_proc`
-        // only enqueues destruction in O(1) without running `~ProcessDispatcher` under any job
-        // lock.
+        // only enqueues destruction in O(1) without running `ProcessDispatcher::destroy_deferred`
+        // under any job lock.
         if unsafe { Self::take_each_child_locked(guard.procs(), &mut visit_proc) }.is_err() {
             return false;
         }
@@ -1377,7 +1406,8 @@ impl JobDispatcher {
                 return Err(Status::STOP);
             }
             // TODO(kulakowski): This recursive call can overflow the stack.
-            // SAFETY: The caller guarantees a `DeferredDeleteScope` is active on this thread.
+            // SAFETY: The caller guarantees a `DeferredDeleteScope` is active on this thread for
+            // the entire recursive walk.
             if unsafe { job.enumerate_children_recursive_inner(je) } {
                 Ok(())
             } else {
@@ -1387,7 +1417,8 @@ impl JobDispatcher {
         // SAFETY: `guard` holds `lock`, from which `jobs` is projected; `visit_job` keeps `guard`
         // continuously held without mutating `jobs`; and the caller guarantees an active
         // `DeferredDeleteScope` on this thread, so dropping `job` at the end of `visit_job` only
-        // enqueues destruction in O(1) without running `~JobDispatcher` under any job lock.
+        // enqueues destruction in O(1) without running `JobDispatcher::destroy_deferred` under any
+        // job lock.
         unsafe { Self::take_each_child_locked(guard.jobs(), &mut visit_job) }.is_ok()
     }
 
@@ -2366,7 +2397,7 @@ mod job_dispatcher_tests {
         expect_true!(after_a.cpu_ticks >= before_exit.cpu_ticks);
         expect_true!(after_a.queue_ticks >= before_exit.queue_ticks);
 
-        // SAFETY: `root` is `proc_a`'s parent job.
+        // SAFETY: `root` is `proc_a`'s parent job, and `proc_a` is live via `KernelHandle`.
         unsafe { root.remove_child_process(proc_a.dispatcher()) };
         expect_true!(root.get_task_runtime_stats() == after_a);
 
@@ -2982,10 +3013,10 @@ mod job_dispatcher_tests {
             /// Koid of the trailing sibling job visited after both subtrees return.
             sibling_koid: zx_koid_t,
             /// Event owned by `proc_job`'s exceptionate; handle count drops to 0 on
-            /// `~ProcessDispatcher` -> `~JobDispatcher`.
+            /// `ProcessDispatcher::destroy_deferred` -> `JobDispatcher::destroy_deferred`.
             proc_event: &'a RefPtr<EventDispatcher>,
             /// Event owned by `grandchild_job`'s exceptionate; handle count drops to 0 on
-            /// `~JobDispatcher`.
+            /// `JobDispatcher::destroy_deferred`.
             job_event: &'a RefPtr<EventDispatcher>,
             /// Extra reference held across `proc_job`'s unlock so the worker's
             /// `remove_child_process` completes and leaves this as the sole remaining ref.
@@ -3033,7 +3064,8 @@ mod job_dispatcher_tests {
                         return false;
                     }
                     // Drop the sole remaining reference to `child_proc` while `root`'s lock is
-                    // still held; `~ProcessDispatcher` must be deferred until `root`'s lock drops.
+                    // still held; `ProcessDispatcher::destroy_deferred` must be deferred until
+                    // `root`'s lock drops.
                     drop(self.held_proc.take());
                     self.proc_event_handles_under_lock = self.proc_event.current_handle_count();
                     self.job_event_handles_under_lock = self.job_event.current_handle_count();

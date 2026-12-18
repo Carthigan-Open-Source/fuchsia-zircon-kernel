@@ -25,7 +25,10 @@ kernel_rust_mod("persistent-debuglog-rs") {
     "//zircon/kernel/lib/console:console_rs",
     "//zircon/kernel/lib/init:init_rust",
   ]
-  test_deps = [ "//zircon/kernel/lib/unittest:unittest-rs" ]
+  test_deps = [
+    "//zircon/kernel/lib/arch:arch-rs",
+    "//zircon/kernel/lib/unittest:unittest-rs",
+  ]
 }
 
 group("tests") {

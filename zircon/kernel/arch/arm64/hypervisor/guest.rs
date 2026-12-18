@@ -147,9 +147,10 @@ impl Guest {
         // SAFETY: Only the pointer to the guest moves, not the guest, and the guest is pinned again
         // below.
         let guest = unsafe { Pin::into_inner_unchecked(guest) };
-        // SAFETY: `kalloc::Box::into_raw` returns a valid, non-null pointer that is the sole owner
-        // of the guest, and `Recyclable for Guest` frees the guest as a `kalloc::Box`.
-        let guest = unsafe { UniquePtr::from_raw(kalloc::Box::into_raw(guest)) };
+        // SAFETY: `kalloc::Box::into_raw_with_allocator` returns a valid, non-null pointer that is
+        // the sole owner of the guest, and `Recyclable for Guest` frees the guest as a
+        // `kalloc::Box`.
+        let guest = unsafe { UniquePtr::from_raw(kalloc::Box::into_raw_with_allocator(guest).0) };
         // SAFETY: `guest` was pinned in place above and nothing moved or dropped it since
         // `Pin::into_inner_unchecked`. `UniquePtr`'s `Deref`, `DerefMut`, and `Drop`
         // (`Recyclable::recycle`, which reclaims the `kalloc::Box` in place) never move the

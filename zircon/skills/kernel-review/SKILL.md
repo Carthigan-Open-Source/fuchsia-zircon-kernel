@@ -5,10 +5,14 @@ description: >
   message, multi-arch build and test, C++-to-Rust porting parity, upstream
   Fuchsia code review, Zircon kernel checklists, disassembly, concurrency,
   Rust provenance, unsafe Rust soundness, and formatting, applying staged
-  short-circuit gates for iterative review-fix-review cycles. Use when running
-  /kernel-review or validating a Fuchsia kernel commit for review readiness.
-  Do NOT use for quick single-pass code reviews (use /review instead),
-  external repositories, or authoring and amending commits.
+  short-circuit gates for iterative review-fix-review cycles and chain-aware
+  filtering against later commits or CLs. Use when running /kernel-review,
+  validating a Fuchsia kernel commit for review readiness, or handling a
+  single-run review-and-fix request (e.g., "run kernel-review and fix the
+  issues"; /kernel-review itself is read-only, so run it once and fix only
+  that run's findings without looping or re-running /kernel-review). Do NOT
+  use for lightweight quick code reviews (use /review instead), external
+  repositories, or standalone commit authoring and amending.
 ---
 
 # Kernel review
@@ -19,9 +23,10 @@ Evaluate the current Fuchsia Git commit (`HEAD`) using the staged checks below
 and report whether it is ready for human review (or whether an iterative `review
 -> fix -> review` loop should fix blockers before deeper passes).
 
-* DO NOT leave edits in the Git commit or working tree (temporary working-tree
-  changes in Step 5 require a clean tree from Step 0 and must restore the exact
-  saved branch or commit hash).
+* DO NOT leave edits in the Git commit or working tree during the review pass
+  (temporary working-tree changes in Step 5 require a clean tree from Step 0 and
+  must restore the exact saved branch or commit hash; apply requested single-run
+  fixes only after reporting, without re-running `/kernel-review`).
 * DO NOT upload to or manipulate Gerrit unless explicitly instructed.
 
 ## Steps and knobs
@@ -42,11 +47,15 @@ Tier | Step | Check | Model | Artifact | Default / Knob
 2 | 7 | Unsafe Rust and provenance | `inherit` | `step7_unsafe_and_provenance.md` | Auto: unsafe/ptrs/pin changed
 3 | 4a | Upstream Fuchsia code review (`review`) | `inherit` | `step4a_fuchsia_review.md`, `scratch/step4a_review.json` | Always (`standard` / `deep`)
 4 | 5 | Performance and code generation | `flash` (A), `inherit` (B) | `scratch/` disasm, `step5_performance.md` | `none`, `brief`, `thorough`
+5 | 9 | Chain-aware comment filter | `flash` (root `inherit` escalation) | `step9_chain_filter.md` (if dropped), `scratch/chain_filter.json` | Auto: later CLs exist; `"no chain"`
 
 Plain-language knobs when invoking `/kernel-review`:
 
 * **Review mode**: `gated` (default) enforces Gates 1-3 below. Say
   `"exhaustive"`, `"full review"`, or `"no short-circuit"` to bypass them.
+  Single-run requests (including review-and-fix) stay `gated` by default; if a
+  gate stops early, report any skipped tiers instead of re-running
+  `/kernel-review`, and when fixes are requested, fix only that run's findings.
 * **Cycle / re-review context** (optional): Forward any prior findings, commit
   hash, or `"previous pass stopped at Tier N"` to relevant steps so they verify
   fixes first.
@@ -66,6 +75,13 @@ Plain-language knobs when invoking `/kernel-review`:
 * **Performance analysis** (Step 5): `none` (default), `brief` (also the default
   for `"performance analysis"` without `"thorough"`), or `thorough`; see
   [performance_codegen.md](references/performance_codegen.md).
+* **Chain awareness** (Step 9): `auto` (default: discover local and Gerrit later
+  commits/CLs, fail-open on errors). Disable with `"no chain"` / `"ignore
+  chain"`, restrict to local stacks with `"local chain only"`, pin a forked
+  local branch with `"chain tip <rev>"`, or pass a Gerrit change/patchset/host
+  or pre-fetched `--related-json` / `chain_index.json` path (callers that amend
+  `HEAD` across rounds should reuse Round 1's `chain_index.json` or pass `"no
+  chain"`).
 
 ## Process
 
@@ -108,8 +124,9 @@ synthesize results in `## Report`.
   until every sibling finishes before reading their artifacts in a single
   batched turn of parallel `read_file` calls.
 * **Tree/build isolation**: Step 5's temporary `HEAD~1` checkouts or candidate
-  edits must never run concurrently with Step 2 builds or siblings reading the
-  working tree. Step 8 is strictly read-only.
+  edits must never run concurrently with Step 2 builds, the background
+  `chain_context.py discover` task, or siblings reading the working tree. Step 8
+  is strictly read-only.
 
 ### Severity tags and short-circuit gates
 
@@ -123,18 +140,23 @@ synthesize results in `## Report`.
   phrasing, `TODO` format, minor naming/spelling/import cleanups, isolated
   `cold_path()` or `#[inline]` hints, or single-line lint fixes.
 * **Gate 1 (after Tier 1: Steps 1, 2, 3a, 8)**: Short-circuit on Step 2
-  build/test failure (after diagnosing non-trivial failures) or widespread Step
-  3a `babeldiff` mismatches. Do **not** short-circuit solely for `[LOCAL]`
-  issues.
+  build/test failure (after diagnosing non-trivial failures; never deferrable to
+  Step 9) or widespread Step 3a `babeldiff` mismatches. Do **not** short-circuit
+  solely for `[LOCAL]` issues.
 * **Gate 2 (after Tier 2: Steps 3b, 4b, 6, 7)**: Short-circuit on **any
   `[INVASIVE]` finding**, skipping Tier 3 and Step 5 and proceeding to `##
   Report` with `NEEDS_FIXES_SHORT_CIRCUITED`.
 * **Gate 3 (after Tier 3: Step 4a)**: Run requested Step 5 **only** when Tiers
   1-3 produced **zero** blocking or code-modifying findings; otherwise defer
   Step 5 until code stabilizes.
+* **Chain-aware gate check (`gated` mode)**: When `chain_descendants > 0` and
+  Gate 2 or Gate 3 would trigger, run Step 9 on findings collected so far
+  (caching verdicts in `scratch/chain_filter.json`) and short-circuit/defer only
+  if qualifying findings survive.
 
-In `exhaustive` mode, ignore Gates 1-3 and launch all applicable steps after
-Step 0 (still waiting for Step 2 and all tree-reading siblings before Step 5).
+In `exhaustive` mode, ignore Gates 1-3, launch all applicable steps after Step 0
+(still waiting for Step 2 and all tree-reading siblings before Step 5), and run
+Step 9 once before `## Report`.
 
 ### 0. Pre-flight commit triage
 
@@ -148,8 +170,9 @@ diff; or `jj` equivalents if `.jj` exists) and write:
         `--project` (`fuchsia`, `vendor/google`, or Gerrit project), resolved
         immutable commit hash (not `HEAD` or `@-`), branch name (or `detached`),
         and clean-tree status.
-    2.  Full commit message, subject `[tag]`, `Bug:`/`Fixed:`, and `Test:`
-        footers.
+    2.  Full commit message, subject `[tag]`, `Bug:`/`Fixed:`, `Test:`, and
+        `Change-Id:` footers (plus any caller-supplied Gerrit change, patchset,
+        or host).
     3.  `git show --stat`, `+insertions/-deletions`, modified file paths
         (relative to owning repo root), and changed line ranges per file.
     4.  Required Step 2 architectures (per `## Steps and knobs`) and whether
@@ -178,6 +201,17 @@ diff; or `jj` equivalents if `.jj` exists) and write:
 
 Return only the two paths, compact metadata, and applicability flags via
 `send_message`.
+
+Unless `"no chain"` or a pre-fetched index was supplied, in the same turn that
+dispatches Tier 1 (or Tiers 1-3 in `exhaustive` mode), launch one read-only
+`run_command` calling `<skill_dir>/scripts/chain_context.py discover` (relative
+to this `SKILL.md`, via `fuchsia-vendored-python`,
+`<fuchsia_repo_root>/scripts/fuchsia-vendored-python`, or `python3` 3.10+) with
+`--repo-root=<owning_repo_root> --rev=<sha> --vcs=<git|jj>
+--source=<auto|local|gerrit> --out=<Artifact Directory
+Path>/scratch/chain_index.json` (plus optional `--change`, `--patchset`,
+`--host`, `--project`, `--change-id`, `--chain-tip`, `--related-json`). Do
+**not** pass `scratch/chain_index.json` to Steps 1-8.
 
 ### 1. Commit message (Tier 1)
 
@@ -313,17 +347,32 @@ Run a strictly read-only evaluation of
 [formatting_and_lint.md](references/formatting_and_lint.md) and tag all findings
 `[LOCAL]`.
 
+### 9. Chain-aware comment filter (Tier 5)
+
+Skip when disabled, `chain_descendants == 0`, or zero deduplicated candidate
+findings remain (without reading the reference file). Otherwise follow
+[chain_awareness.md](references/chain_awareness.md): Stage A deterministically
+auto-keeps the first three `Always KEEP` categories in
+[chain_awareness.md](references/chain_awareness.md#keep-vs-drop-decision-rules)
+and runs `chain_context.py fetch-diffs` into a per-pass
+`scratch/chain/pass-<tag>` dir for matched files/symbols (skipping Stage B if
+`entries_fetched == 0`); Stage B runs a `flash` batch (`KEEP` / `DROP` /
+`ESCALATE`), and the root agent (`inherit`) resolves any `ESCALATE` items
+directly before finalizing `## Report`.
+
 ## Report
 
 After batch-reading the final wave's artifacts (including
 `scratch/step4a_review.json` alongside `step4a_fuchsia_review.md` when Tier 3
-ran) and completing any Step 4a re-dispatch, call
-`manage_subagents(Action="kill", ConversationIds=[...])` (when available) with
-only the IDs spawned by this review so idle subagents and any lingering
-background tasks are terminated; logs and artifacts are preserved, and these
-subagents use the inherited workspace. Deduplicate overlapping findings across
-steps (preserving `[INVASIVE]`/`[LOCAL]` and `[Pre-existing]` tags plus concrete
-`file:line` anchors), and emit:
+ran) and completing any Step 4a re-dispatch, deduplicate overlapping findings
+across steps (preserving `[INVASIVE]`/`[LOCAL]` and `[Pre-existing]` tags plus
+concrete `file:line` anchors), run Step 9 if applicable (including resolving any
+`ESCALATE` items), await or stop the background `chain_context.py discover` task
+(via `manage_task`, if started, and always before Step 5 checkouts or finishing
+`## Report`), then call `manage_subagents(Action="kill", ConversationIds=[...])`
+(when available) with only the IDs spawned by this review (including Step 9) so
+idle subagents are terminated; logs and artifacts are preserved, and these
+subagents use the inherited workspace. Emit:
 
 1.  **Machine-readable gate summary**: Write `scratch/kernel_review_gate.json`:
 
@@ -336,16 +385,32 @@ steps (preserving `[INVASIVE]`/`[LOCAL]` and `[Pre-existing]` tags plus concrete
       "steps_skipped_short_circuit": ["3b", "4b", "6", "7", "4a", "5"],
       "steps_skipped_na": [],
       "invasive_count": 1,
-      "local_count": 2
+      "local_count": 2,
+      "chain_descendants": 0,
+      "chain_dropped_count": 0,
+      "chain_filter_status": "clean | partial | skipped"
     }
     ```
 
-    Use `"stopped_after_tier": "complete"` when no gate short-circuited. On the
-    small-diff fast path, list Tier 2 step IDs evaluated by the combined Zircon
-    Specialist in `steps_run` and non-applicable ones in `steps_skipped_na`.
+    Use post-filter `verdict` (`READY` when all findings were dropped and no
+    gate short-circuited), `invasive_count`, and `local_count`, and always emit
+    the `chain_*` fields (`chain_descendants: 0`, `chain_dropped_count: 0`, and
+    `chain_filter_status: "skipped"` when disabled): `"partial"` whenever
+    discovery or any `fetch-diffs` pass warned, truncated, skipped a stale
+    entry, or errored; `"skipped"` when clean and Step 9 was skipped (disabled,
+    `chain_descendants == 0`, or zero candidate findings); `"clean"` when Step 9
+    ran with no warnings, truncations, skipped stale entries, or errors
+    (including `entries_fetched == 0`). Use `"stopped_after_tier": "complete"`
+    when no gate short-circuited. On the small-diff fast path, list Tier 2 step
+    IDs evaluated by the combined Zircon Specialist in `steps_run` and
+    non-applicable ones in `steps_skipped_na`.
 
 2.  **Concise user-facing summary**: Lead with a status header (`Verdict`,
-    `Mode`, `Stopped after`, `Steps run`, and any `Steps skipped
-    (short-circuited)`), followed by deduplicated `[INVASIVE]` and `[LOCAL]`
-    actionable findings with `file:line` anchors and a ready/not-ready
-    recommendation.
+    `Mode`, `Stopped after`, `Steps run`, any `Steps skipped (short-circuited)`,
+    and a 1-line `Chain filter` note when `chain_dropped_count > 0` or
+    `chain_filter_status == "partial"`, linking `step9_chain_filter.md` only
+    when `chain_dropped_count > 0` rather than listing dropped items inline, and
+    summarizing the warning inline when `chain_dropped_count == 0`). Follow with
+    **only** the surviving deduplicated `[INVASIVE]` and `[LOCAL]` actionable
+    findings with `file:line` anchors (callers posting review comments must use
+    only these) and a ready/not-ready recommendation.

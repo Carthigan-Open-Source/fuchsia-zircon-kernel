@@ -15,15 +15,6 @@ use zx_status::Status;
 use zx_types::{ZX_DEFAULT_SAMPLER_RIGHTS, ZX_OBJ_TYPE_SAMPLER, zx_rights_t, zx_sampler_config_t};
 
 use super::KernelHandle;
-use super::sampler_dispatcher_ffi::cpp_sampler_dispatcher_create;
-
-use object_constants_rs as object_constants;
-
-zr::static_assert_size_and_align!(
-    SamplerDispatcherState,
-    object_constants::kSamplerDispatcherStateSize,
-    object_constants::kSamplerDispatcherStateAlign,
-);
 
 define_kcounter!(DISPATCHER_SAMPLER_CREATE_COUNT, "dispatcher.sampler.create", Sum);
 define_kcounter!(DISPATCHER_SAMPLER_DESTROY_COUNT, "dispatcher.sampler.destroy", Sum);
@@ -31,7 +22,6 @@ define_kcounter!(DISPATCHER_SAMPLER_DESTROY_COUNT, "dispatcher.sampler.destroy",
 /// Internal state storage for `SamplerDispatcher`.
 #[guarded]
 #[pin_data(PinnedDrop)]
-#[repr(C)]
 pub struct SamplerDispatcherState {
     canary: Canary<{ fbl::magic(b"SAMP") }>,
 
@@ -41,9 +31,7 @@ pub struct SamplerDispatcherState {
 
 impl SamplerDispatcherState {
     /// Initializes the `SamplerDispatcherState`.
-    pub fn init(
-        _dispatcher: *const SamplerDispatcher,
-    ) -> impl PinInit<Self, core::convert::Infallible> {
+    fn init() -> impl PinInit<Self, core::convert::Infallible> {
         DISPATCHER_SAMPLER_CREATE_COUNT.add(1);
         pin_init!(Self {
             canary: Canary::new(),
@@ -59,11 +47,10 @@ impl PinnedDrop for SamplerDispatcherState {
     }
 }
 
-crate::object::dispatcher::impl_dispatcher_facade_with_state!(
+crate::object::dispatcher::define_dispatcher!(
     pub struct SamplerDispatcher,
     SamplerDispatcherState,
-    ZX_OBJ_TYPE_SAMPLER,
-    object_constants::kSamplerDispatcherStateOffset
+    ZX_OBJ_TYPE_SAMPLER
 );
 
 impl SamplerDispatcher {
@@ -102,14 +89,11 @@ impl SamplerDispatcher {
     ) -> Result<(KernelHandle<Self>, zx_rights_t), Status> {
         crate::thread_sampler::THREAD_SAMPLER.set_up(config)?;
         let rights = Self::default_rights();
-        // SAFETY: `KernelHandle::create` passes a valid, writable `MaybeUninit` pointer `out` to
-        // the closure, and `cpp_sampler_dispatcher_create` initializes `out` with a newly
-        // constructed `KernelHandle<SamplerDispatcher>` on `ZX_OK`.
-        let handle = unsafe { KernelHandle::create(|out| cpp_sampler_dispatcher_create(out)) }
-            .inspect_err(|_| {
+        let disp =
+            Self::alloc_with_state(0, |_, _| SamplerDispatcherState::init()).inspect_err(|_| {
                 let _ = crate::thread_sampler::THREAD_SAMPLER.destroy();
             })?;
-        Ok((handle, rights))
+        Ok((KernelHandle::new(disp), rights))
     }
 
     /// Starts sampling session for this sampler.

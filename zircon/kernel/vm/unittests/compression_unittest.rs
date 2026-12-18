@@ -9,19 +9,28 @@
 #[unittest::suite]
 mod compression_rs {
     use crate::vm::compression::{
-        StrategyCompressResult, VmCompressedStorage, VmCompression, VmCompressionStrategy,
+        MemoryUsage, StrategyCompressResult, VmCompressedStorage, VmCompression,
+        VmCompressionStrategy,
     };
-    use crate::vm::compressor::{CompressResult, CompressedRef, PageAndMetadata};
+    use crate::vm::compressor::{
+        CompressFailReason, CompressResult, CompressedRef, PageAndMetadata,
+    };
     use crate::vm::lz4_compressor::VmLz4Compressor;
     use crate::vm::page::VmPagePtr;
     use crate::vm::physmap::paddr_to_physmap;
     use crate::vm::pmm;
+    use crate::vm::scanner::AutoVmScannerDisable;
     use crate::vm::slot_page_storage::{NUM_SLOTS, SLOT_SIZE, VmSlotPageStorage};
+    use crate::vm::vm_cow_pages::VmCowReclaimFailure;
+    use crate::vm::vm_object::VmObjectInterface;
+    use crate::vm::vm_object_paged::VmObjectPaged;
     use core::mem::{DropGuard, MaybeUninit};
     use kalloc::Box;
     use page::SIZE as PAGE_SIZE_USIZE;
     use pin_init::stack_pin_init;
-    use unittest::{assert_ok, assert_true, expect_eq, expect_true, unwrap_ok, unwrap_some};
+    use unittest::{
+        assert_ok, assert_true, expect_eq, expect_false, expect_true, unwrap_ok, unwrap_some,
+    };
 
     /// # Safety
     ///
@@ -374,6 +383,7 @@ mod compression_rs {
             };
             expect_true!(fail.src_page.page == Some(page));
             expect_eq!(METADATA_UPDATE, fail.src_page.metadata);
+            expect_eq!(CompressFailReason::Incompressible, fail.reason);
 
             // SAFETY: `temp_ref` is returned before `finalize`, and `page` is freed afterwards.
             unsafe {
@@ -381,6 +391,180 @@ mod compression_rs {
                 compressor.finalize();
                 pmm::free_page(page);
             }
+        }
+    }
+
+    /// Storage implementation whose `store` always fails, simulating storage allocation failure.
+    struct FailingStorage;
+
+    // SAFETY:
+    // 1. `store` returns `(None, Some(page))` without modifying `page`, so the returned page is
+    //    still a valid, uniquely owned PMM page in the `Alloc` state that is not in any list, and
+    //    by the kernel physmap invariant its physmap mapping is valid for reads and exclusive
+    //    writes of `page::SIZE` initialized bytes.
+    // 2-3. Vacuously satisfied: `store` never returns `Some(reference)`, so the remaining methods
+    //    are unreachable under their `# Safety` contracts.
+    unsafe impl VmCompressedStorage for FailingStorage {
+        unsafe fn store(
+            &self,
+            page: VmPagePtr,
+            _len: usize,
+        ) -> (Option<CompressedRef>, Option<VmPagePtr>) {
+            (None, Some(page))
+        }
+
+        unsafe fn free(&self, _reference: CompressedRef) {
+            unreachable!("FailingStorage never returns a CompressedRef");
+        }
+
+        unsafe fn compressed_data(&self, _reference: CompressedRef) -> (&[u8], u32) {
+            unreachable!("FailingStorage never returns a CompressedRef");
+        }
+
+        unsafe fn get_metadata(&self, _reference: CompressedRef) -> u32 {
+            unreachable!("FailingStorage never returns a CompressedRef");
+        }
+
+        unsafe fn set_metadata(&self, _reference: CompressedRef, _metadata: u32) {
+            unreachable!("FailingStorage never returns a CompressedRef");
+        }
+
+        fn dump(&self) {}
+
+        fn get_memory_usage(&self) -> MemoryUsage {
+            MemoryUsage::default()
+        }
+    }
+
+    /// Test that storage allocation failure reports `AllocationFailed` and preserves metadata.
+    #[test]
+    fn compression_storage_fail_test() {
+        // Note: the buffer-page `pmm::alloc_page(0)` failure branch in `VmCompression::compress`
+        // is not exercised directly at runtime because `alloc_flags == 0` bypasses
+        // delayed-allocation injection and only fails when the global PMM `free_list` is
+        // exhausted.
+        const COMPRESSION_THRESHOLD: usize = PAGE_SIZE_USIZE * 70 / 100;
+        const METADATA_START: u32 = 0x12345678;
+        const METADATA_UPDATE: u32 = 0x87654321;
+
+        let lz4 = unwrap_some!(VmLz4Compressor::create());
+        let storage = core::pin::Pin::new(unwrap_ok!(Box::try_new(FailingStorage)));
+        let compression = unwrap_ok!(VmCompression::new(storage, lz4, COMPRESSION_THRESHOLD));
+
+        let (page, _) = unwrap_ok!(pmm::alloc_page(0));
+        let page_guard = DropGuard::new(page, |p| {
+            // SAFETY: `p` is a non-loaned page from `pmm::alloc_page(0)` that is exclusively owned
+            // by this test, not in any page queue, and not previously freed; `finalize_guard` and
+            // `compressor_guard` are declared later so `compressor` is finalized before drop.
+            unsafe { pmm::free_page(p) };
+        });
+        // SAFETY: `*page_guard` was just allocated from the PMM and is exclusively owned.
+        unsafe { write_pattern(*page_guard, PAGE_SIZE_USIZE, 0) };
+
+        stack_pin_init!(let compressor_guard = compression.acquire_compressor());
+        let compressor = compressor_guard.get();
+        assert_ok!(compressor.arm());
+
+        // SAFETY: We exclusively own `compressor` in `Ready`, `*page_guard` stays live and
+        // unmodified until `finalize`, and this test owns the logical VMO lock for `temp_ref`.
+        let temp_ref = unsafe {
+            compressor.start(PageAndMetadata { page: Some(*page_guard), metadata: METADATA_START })
+        };
+
+        // SAFETY: `compressor` is in `Started`, `*page_guard` stays live and unmodified, and no
+        // locks or active `ChainLockTransaction` are held in this blockable ktest context.
+        unsafe { compressor.compress() };
+        let finalize_guard = DropGuard::new(temp_ref, |r| {
+            // SAFETY: `r` is the active `temp_ref` from `start`, and this test holds the logical
+            // VMO lock for the duration of the call.
+            unsafe { compressor.return_temp_reference(r) };
+            // SAFETY: We exclusively own `compressor` in `Compressed` (established by `compress()`
+            // above), and `return_temp_reference` just ended all use of the temporary reference.
+            unsafe { compressor.finalize() };
+        });
+        // SAFETY: `*finalize_guard` is the active `temp_ref` and this test owns its logical VMO
+        // lock.
+        unsafe { compression.set_metadata(*finalize_guard, METADATA_UPDATE) };
+
+        // SAFETY: We own `compressor` in `Compressed` and hold the logical VMO lock for
+        // `temp_ref`.
+        let result = unsafe { compressor.take_compression_result() };
+        assert_true!(matches!(result, CompressResult::Fail(_)));
+        let CompressResult::Fail(fail) = result else { unreachable!() };
+        expect_true!(fail.src_page.page == Some(*page_guard));
+        expect_eq!(METADATA_UPDATE, fail.src_page.metadata);
+        expect_eq!(CompressFailReason::AllocationFailed, fail.reason);
+
+        let stats = compression.get_stats();
+        expect_eq!(1u64, stats.total_page_compression_attempts);
+        expect_eq!(1u64, stats.failed_page_compression_attempts);
+    }
+
+    /// Test that reclaim only moves pages to `FAILED_RECLAIM` when incompressible.
+    #[test]
+    fn reclaim_page_compress_fail_reason_test() {
+        let _scanner_disable = AutoVmScannerDisable::new();
+        let pq = pmm::page_queues();
+
+        let vmo = unwrap_ok!(VmObjectPaged::create(pmm::ALLOC_FLAG_ANY, 0, PAGE_SIZE_USIZE as u64));
+        assert_ok!(vmo.commit_range(0, PAGE_SIZE_USIZE as u64));
+        let (page, _) = unwrap_ok!(vmo.get_page_blocking(0, 0));
+        // Write a compressible non-zero pattern so strategy compression succeeds.
+        // SAFETY: `page` is owned by `vmo` and no other actor accesses this private unmapped VMO.
+        unsafe { write_pattern(page, PAGE_SIZE_USIZE, 0) };
+        let cow = unwrap_some!(vmo.debug_get_cow_pages());
+
+        // Storage allocation failure must not quarantine the page in `FAILED_RECLAIM`.
+        let lz4 = unwrap_some!(VmLz4Compressor::create());
+        let storage = core::pin::Pin::new(unwrap_ok!(Box::try_new(FailingStorage)));
+        let alloc_fail_comp =
+            unwrap_ok!(VmCompression::new(storage, lz4, PAGE_SIZE_USIZE * 70 / 100));
+        {
+            stack_pin_init!(let guard = alloc_fail_comp.acquire_compressor());
+            assert_ok!(guard.get().arm());
+            // SAFETY: `page` is owned by `vmo` and assigned to `pq`.
+            unsafe { pq.move_to_reclaim_dont_need(page) };
+            // SAFETY: `offset` is 0 (page aligned); `cow` is anonymous and non-discardable; `guard`
+            // is exclusively owned and armed in `Ready`; `vmo` is uniquely owned and unmapped,
+            // `AutoVmScannerDisable` disables the scanner, eviction thread, aging, and
+            // `DebugCompressor`, and `COMMAND_LOCK` serializes `k ut` against `ALL_VMOS` console
+            // walkers (e.g. `dump_locked`); `FailingStorage` never returns `Some(CompressedRef)`;
+            // and this runs in non-interrupt, blockable ktest context with no conflicting locks or
+            // active `ChainLockTransaction` held.
+            let res = unsafe { cow.debug_reclaim_page_for_compression(page, 0, guard.get()) };
+            assert_true!(res == Err(VmCowReclaimFailure::CompressAllocFailed));
+            // SAFETY: By `debug_reclaim_page_for_compression`'s `# Safety-usable invariant` (and
+            // the `assert_true!` above ruling out `Ok` and `IncorrectPage`), `page` remains a live
+            // `OBJECT`-state page owned by `vmo` in `pq` for the duration of each call below.
+            expect_false!(unsafe { pq.debug_page_is_failed_reclaim(page) });
+            if pq.reclaim_is_only_pager_backed() {
+                // SAFETY: Same as `debug_page_is_failed_reclaim` above.
+                expect_true!(unsafe { pq.debug_page_is_anonymous(page) });
+            } else {
+                // SAFETY: Same as `debug_page_is_failed_reclaim` above.
+                expect_true!(unsafe { pq.debug_page_is_reclaim(page) } == Some(0usize));
+            }
+        }
+
+        // Incompressible failure (threshold 0) must still quarantine the page when anonymous pages
+        // are reclaimable. Reuse `FailingStorage` so `incomp` cannot produce a `CompressedRef` by
+        // construction; threshold 0 makes `VmLz4Compressor` fail before `store`, yielding
+        // `CompressFailed` rather than `CompressAllocFailed`.
+        let lz4 = unwrap_some!(VmLz4Compressor::create());
+        let storage = core::pin::Pin::new(unwrap_ok!(Box::try_new(FailingStorage)));
+        let incomp = unwrap_ok!(VmCompression::new(storage, lz4, 0));
+        {
+            stack_pin_init!(let guard = incomp.acquire_compressor());
+            assert_ok!(guard.get().arm());
+            // SAFETY: Same as the `alloc_fail_comp` call above; `FailingStorage` never returns
+            // `Some(CompressedRef)`, so `incomp` cannot produce `CompressResult::CompressedRef`.
+            let res = unsafe { cow.debug_reclaim_page_for_compression(page, 0, guard.get()) };
+            assert_true!(res == Err(VmCowReclaimFailure::CompressFailed));
+            // SAFETY: By `debug_reclaim_page_for_compression`'s `# Safety-usable invariant` (and
+            // the `assert_true!` above), `page` remains owned by `vmo` in `pq` for this call.
+            expect_eq!(!pq.reclaim_is_only_pager_backed(), unsafe {
+                pq.debug_page_is_failed_reclaim(page)
+            });
         }
     }
 

@@ -64,5 +64,6 @@ mod vcpu;
 mod vmar;
 mod vmo;
 
-#[allow(unused_imports)]
-pub use syscalls::SyscallResult;
+/// Called by the riscv64 syscall trap handler; the other architectures call it from assembly.
+#[cfg(target_arch = "riscv64")]
+pub use syscalls::syscall_dispatch;

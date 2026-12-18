@@ -21,10 +21,7 @@ use zx_types::{
 };
 
 use super::guest_dispatcher::GuestDispatcher;
-use super::vcpu_dispatcher_ffi::cpp_vcpu_dispatcher_create;
 use super::{KernelHandle, Vcpu};
-
-use object_constants_rs as object_constants;
 
 /// Default rights assigned to a VcpuDispatcher handle (`ZX_DEFAULT_VCPU_RIGHTS`).
 pub const DEFAULT_RIGHTS: zx_rights_t = ZX_RIGHT_TRANSFER
@@ -36,19 +33,12 @@ pub const DEFAULT_RIGHTS: zx_rights_t = ZX_RIGHT_TRANSFER
     | ZX_RIGHT_EXECUTE
     | ZX_RIGHT_SIGNAL;
 
-zr::static_assert_size_and_align!(
-    VcpuDispatcherState,
-    object_constants::kVcpuDispatcherStateSize,
-    object_constants::kVcpuDispatcherStateAlign,
-);
-
 define_kcounter!(DISPATCHER_VCPU_CREATE_COUNT, "dispatcher.vcpu.create", Sum);
 define_kcounter!(DISPATCHER_VCPU_DESTROY_COUNT, "dispatcher.vcpu.destroy", Sum);
 
 /// Internal state storage for `VcpuDispatcher`.
 #[guarded]
 #[pin_data(PinnedDrop)]
-#[repr(C)]
 pub struct VcpuDispatcherState {
     /// Magic canary value validating structural integrity.
     canary: Canary<{ fbl::magic(b"VCPU") }>,
@@ -66,19 +56,11 @@ pub struct VcpuDispatcherState {
     lock: KMutex<TrackedCriticalMutex>,
 }
 
-// Fields are dropped in declaration order, which for a `repr(C)` struct is also offset order, so
-// this checks that `vcpu` is dropped before `guest_dispatcher`.
-zr::static_assert!(
-    core::mem::offset_of!(VcpuDispatcherState, vcpu)
-        < core::mem::offset_of!(VcpuDispatcherState, guest_dispatcher)
-);
-
 impl VcpuDispatcherState {
     /// Initializes the `VcpuDispatcherState`.
-    pub fn init(
-        _dispatcher: *const VcpuDispatcher,
-        guest_dispatcher: RefPtr<GuestDispatcher>,
+    fn init(
         vcpu: Pin<UniquePtr<Vcpu>>,
+        guest_dispatcher: RefPtr<GuestDispatcher>,
     ) -> impl PinInit<Self, core::convert::Infallible> {
         DISPATCHER_VCPU_CREATE_COUNT.add(1);
         pin_init!(Self {
@@ -97,12 +79,11 @@ impl PinnedDrop for VcpuDispatcherState {
     }
 }
 
-crate::object::dispatcher::impl_dispatcher_facade_with_state!(
+crate::object::dispatcher::define_dispatcher!(
     /// Dispatcher for hypervisor VCPU objects.
     pub struct VcpuDispatcher,
     VcpuDispatcherState,
-    ZX_OBJ_TYPE_VCPU,
-    object_constants::kVcpuDispatcherStateOffset
+    ZX_OBJ_TYPE_VCPU
 );
 
 impl VcpuDispatcher {
@@ -146,8 +127,8 @@ impl VcpuDispatcher {
         // executing this check.
         assert!(!current.is_null() && unsafe { &*current }.detached());
         // SAFETY: `guest_dispatcher` holds a `Guest` created via `Guest::create` and outlives
-        // `vcpu` because `VcpuDispatcherState` declares `vcpu` before `guest_dispatcher` (and the
-        // error path below drops `vcpu_raw` before `guest_dispatcher_raw`). Neither
+        // `vcpu` because `VcpuDispatcherState` (and `VcpuInitArgs` on allocation failure) declares
+        // `vcpu` before `guest_dispatcher`, so `vcpu` is always dropped first. Neither
         // `GuestDispatcher` nor `VcpuDispatcherState` exposes `&mut Guest` or `&mut Vcpu`. Holding
         // a live `GuestDispatcher` guarantees `LK_INIT_LEVEL_KERNEL` (including
         // `thread::init_early()` / `thread_lists_init()`) has completed (via `Guest`'s
@@ -157,28 +138,20 @@ impl VcpuDispatcher {
         // `ChainLockTransaction`s, which disable interrupts).
         let vcpu = unsafe { Vcpu::create(guest_dispatcher.guest(), entry) }?;
 
-        // SAFETY: The VCPU stays pinned, as ownership is only passed through C++ to
-        // `rust_vcpu_dispatcher_state_init`, which pins it again, or returned below.
-        let vcpu_raw = UniquePtr::into_raw(unsafe { Pin::into_inner_unchecked(vcpu) });
-        let guest_dispatcher_raw = RefPtr::into_raw(guest_dispatcher).cast_mut();
-        // SAFETY: `cpp_vcpu_dispatcher_create` takes ownership of the guest reference and the
-        // `Vcpu`, and initializes `out`, on `ZX_OK`, and leaves their ownership with the caller
-        // otherwise.
-        let handle = unsafe {
-            KernelHandle::create(|out| {
-                cpp_vcpu_dispatcher_create(guest_dispatcher_raw, vcpu_raw, out)
-            })
+        // Bundle `vcpu` before `guest_dispatcher` so Rust's declaration-order drop rule guarantees
+        // `vcpu` is dropped before `guest_dispatcher` even if `alloc_with_state` fails on OOM
+        // before running the initializer closure.
+        struct VcpuInitArgs {
+            vcpu: Pin<UniquePtr<Vcpu>>,
+            guest_dispatcher: RefPtr<GuestDispatcher>,
         }
-        .inspect_err(|_| {
-            // SAFETY: `cpp_vcpu_dispatcher_create` failed, so these are still the sole owners of
-            // the `Vcpu` and the guest reference released above. The `Vcpu` is dropped first.
-            unsafe {
-                drop(UniquePtr::from_raw(vcpu_raw));
-                drop(RefPtr::from_raw(guest_dispatcher_raw));
-            }
+        let args = VcpuInitArgs { vcpu, guest_dispatcher };
+        let disp = Self::alloc_with_state(0, |_, _| {
+            let VcpuInitArgs { vcpu, guest_dispatcher } = args;
+            VcpuDispatcherState::init(vcpu, guest_dispatcher)
         })?;
 
-        Ok((handle, Self::default_rights()))
+        Ok((KernelHandle::new(disp), Self::default_rights()))
     }
 
     /// Enters the guest, returning once the guest traps, faults, or is kicked.

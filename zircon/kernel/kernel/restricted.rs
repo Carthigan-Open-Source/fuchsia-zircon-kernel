@@ -175,8 +175,8 @@ pub unsafe fn restricted_enter(vector_table_ptr: usize, context: usize) -> Resul
 
     // Drain any deferred object deletions queued earlier in this syscall while interrupts are
     // enabled, since entering restricted mode resets the kernel stack without unwinding
-    // `do_syscall`. Fetch `current` once and reuse it across the signal check and detach below so
-    // the hot entry path avoids redundant per-CPU thread loads and slot reads.
+    // `syscall_dispatch`. Fetch `current` once and reuse it across the signal check and detach
+    // below so the hot entry path avoids redundant per-CPU thread loads and slot reads.
     let current = crate::kernel::thread::current_get();
     // SAFETY: Caller guarantees an initialized user `Thread` in blockable thread context
     // (`!blocking_disallowed()`) with interrupts enabled, no locks or active `ChainLockTransaction`
@@ -193,8 +193,8 @@ pub unsafe fn restricted_enter(vector_table_ptr: usize, context: usize) -> Resul
         return Err(Status::INTERRUPTED_RETRY);
     }
 
-    // We are now committed to not returning through `do_syscall`; detach the enclosing syscall's
-    // empty deferred-deletion scope before resetting the kernel stack.
+    // We are now committed to not returning through `syscall_dispatch`; detach the enclosing
+    // syscall's empty deferred-deletion scope before resetting the kernel stack.
     if let Some(scope) = active_scope {
         // SAFETY: Caller guarantees an initialized user `Thread` in blockable thread context
         // (`!blocking_disallowed()`) without aliasing Rust references to `scope`.
@@ -204,7 +204,7 @@ pub unsafe fn restricted_enter(vector_table_ptr: usize, context: usize) -> Resul
         // deferred-delete object would take the synchronous fallback, which needs interrupts
         // enabled: the rest of this function therefore releases no such reference (it only borrows
         // the current `ProcessDispatcher` and its restricted aspace) and keeps interrupts disabled
-        // until it enters user/restricted mode without returning to `do_syscall`.
+        // until it enters user/restricted mode without returning to `syscall_dispatch`.
         unsafe { crate::kernel::deferred_deleter::detach_empty_on(current, scope) };
     }
 

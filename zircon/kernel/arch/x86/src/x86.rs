@@ -310,7 +310,7 @@ pub fn mds_buff_overwrite() {
     ffi::mds_buff_overwrite();
 }
 
-/// Returns the user `fs_base` of `thread` (`thread->arch().fs_base`).
+/// Returns the user `fs_base` of `thread` (`ArchThread::fs_base`).
 ///
 /// # Safety
 ///
@@ -325,7 +325,7 @@ pub unsafe fn x86_thread_fs_base(thread: *const Thread) -> usize {
 }
 
 /// Returns the buffer that holds the saved extended register state of `thread`
-/// (`thread->arch().extended_register_buffer`).
+/// (`ArchThread::extended_register_buffer`).
 ///
 /// # Safety
 ///

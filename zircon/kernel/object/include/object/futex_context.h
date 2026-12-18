@@ -10,26 +10,7 @@
 #include <lib/object-constants.h>
 #include <zircon/types.h>
 
-#include <arch/vm.h>
 #include <kernel/ffi.h>
-
-class FutexId {
- public:
-  explicit constexpr FutexId(uintptr_t id) : id_(id) {}
-  constexpr uintptr_t get() const { return id_; }
-
-  static inline constexpr FutexId Null() {
-    // Since user address spaces always start above 0, 0 is never a legal
-    // address and we are free to use it as a sentinel value.
-    static_assert(USER_ASPACE_BASE > 0);
-    return FutexId{};
-  }
-
- private:
-  constexpr FutexId() : id_(0) {}
-
-  uintptr_t id_;
-};
 
 extern "C" {
 

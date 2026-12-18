@@ -15,11 +15,11 @@
 
 // LINT.IfChange(x86_current_thread)
 static inline Thread* arch_get_current_thread() {
-  // Read directly from gs, rather than via x86_get_percpu()->current_thread,
+  // Read directly from gs, rather than loading a percpu pointer and dereferencing it,
   // so that this is atomic.  Otherwise, we could context switch between the
   // read of percpu from gs and the read of the current_thread pointer, and
-  // discover the current thread on a different CPU
-  return READ_PERCPU_FIELD(current_thread);
+  // discover the current thread on a different CPU.
+  return x86_read_percpu_field<Thread*, PERCPU_CURRENT_THREAD_OFFSET>();
 }
 // LINT.ThenChange(//zircon/kernel/arch/x86/src/thread.rs:x86_current_thread)
 

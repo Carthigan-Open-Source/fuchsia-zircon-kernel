@@ -9,30 +9,9 @@
 #include <fbl/alloc_checker.h>
 #include <fbl/ref_ptr.h>
 #include <kernel/ffi.h>
-#include <ktl/string_view.h>
-#include <object/handle.h>
-#include <object/job_dispatcher.h>
-#include <object/process_dispatcher.h>
 #include <object/shareable_process_state.h>
 
 extern "C" {
-
-zx_status_t cpp_process_dispatcher_alloc(
-    ShareableProcessState* shareable_state, JobDispatcher* job, const char* name_ptr,
-    size_t name_len, uint32_t flags,
-    ffi::Uninitialized<KernelHandle<ProcessDispatcher>>* out_handle) {
-  fbl::RefPtr<ShareableProcessState> shareable_state_ref = fbl::ImportFromRawPtr(shareable_state);
-  fbl::RefPtr<JobDispatcher> job_ref = fbl::ImportFromRawPtr(job);
-  fbl::AllocChecker ac;
-  auto process =
-      fbl::AdoptRef(new (&ac) ProcessDispatcher(ktl::move(shareable_state_ref), ktl::move(job_ref),
-                                                ktl::string_view(name_ptr, name_len), flags));
-  if (!ac.check()) {
-    return ZX_ERR_NO_MEMORY;
-  }
-  out_handle->Initialize(KernelHandle<ProcessDispatcher>(ktl::move(process)));
-  return ZX_OK;
-}
 
 ShareableProcessState* cpp_shareable_process_state_create() {
   fbl::AllocChecker ac;

@@ -265,7 +265,7 @@ mod console {
     use crate::vm::arch_vm_aspace::{
         ARCH_MMU_FLAG_PERM_READ, ARCH_MMU_FLAG_PERM_WRITE, ARCH_MMU_FLAG_UNCACHED_DEVICE,
     };
-    use crate::vm::vm_aspace::{Type, VmAspace};
+    use crate::vm::vm_aspace::{Commit, Type, VmAspace};
     use core::ffi::{c_int, c_void};
     use core::pin::Pin;
     use fbl::{NameArray, RefPtr};
@@ -425,7 +425,7 @@ mod console {
                     None,
                     align,
                     PAddr(args[2].arg_uint as usize),
-                    0,
+                    Commit::No,
                     ARCH_MMU_FLAG_UNCACHED_DEVICE
                         | ARCH_MMU_FLAG_PERM_READ
                         | ARCH_MMU_FLAG_PERM_WRITE,
@@ -452,7 +452,7 @@ mod console {
                     args[2].arg_uint as usize,
                     None,
                     align,
-                    0,
+                    Commit::No,
                     ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE,
                 )
             };

@@ -7,7 +7,9 @@
 //! zpo does not talk to any agent itself. An extension (see
 //! [`crate::extensions`]) names a backend executable, which zpo runs as
 //! `<backend> <verb>` with a JSON request on stdin; the backend prints a JSON
-//! reply on stdout and exits 0, or prints an error and exits non-zero.
+//! reply on stdout and exits 0, or prints an error and exits non-zero. When
+//! configured with [`Agent::with_fuchsia_dir`], zpo sets `FUCHSIA_DIR` in the
+//! backend's environment.
 //!
 //! | verb           | request                                   | reply                                        |
 //! |----------------|-------------------------------------------|----------------------------------------------|
@@ -73,6 +75,7 @@ const ASK_GRACE_S: u64 = 120;
 pub struct Agent {
     pub name: String,
     pub command: PathBuf,
+    fuchsia_dir: Option<PathBuf>,
     runner: Arc<dyn Runner>,
 }
 
@@ -82,13 +85,20 @@ impl std::fmt::Debug for Agent {
         f.debug_struct("Agent")
             .field("name", &self.name)
             .field("command", &self.command)
+            .field("fuchsia_dir", &self.fuchsia_dir)
             .finish_non_exhaustive()
     }
 }
 
 impl Agent {
     pub fn new(name: String, command: PathBuf) -> Self {
-        Agent { name, command, runner: Arc::new(HostRunner) }
+        Agent { name, command, fuchsia_dir: None, runner: Arc::new(HostRunner) }
+    }
+
+    /// Sets `FUCHSIA_DIR` in the backend's environment.
+    pub fn with_fuchsia_dir(mut self, dir: PathBuf) -> Self {
+        self.fuchsia_dir = Some(dir);
+        self
     }
 
     /// Uses another runner (tests).
@@ -102,14 +112,25 @@ impl Agent {
         let dir = tempfile::tempdir()?;
         let req_path = dir.path().join("request.json");
         std::fs::write(&req_path, serde_json::to_vec(req)?)?;
-        let args = vec![
-            "/bin/sh".to_string(),
-            "-c".to_string(),
-            "exec \"$0\" \"$1\" < \"$2\"".to_string(),
-            self.command.display().to_string(),
-            verb.to_string(),
-            req_path.display().to_string(),
-        ];
+        let args = match &self.fuchsia_dir {
+            Some(root) if !root.as_os_str().is_empty() => vec![
+                "/bin/sh".to_string(),
+                "-c".to_string(),
+                "export FUCHSIA_DIR=\"$3\"; exec \"$0\" \"$1\" < \"$2\"".to_string(),
+                self.command.display().to_string(),
+                verb.to_string(),
+                req_path.display().to_string(),
+                root.display().to_string(),
+            ],
+            _ => vec![
+                "/bin/sh".to_string(),
+                "-c".to_string(),
+                "exec \"$0\" \"$1\" < \"$2\"".to_string(),
+                self.command.display().to_string(),
+                verb.to_string(),
+                req_path.display().to_string(),
+            ],
+        };
         let out = self.runner.run(&args, timeout).with_context(|| {
             format!("could not run the {} backend {}", self.name, self.command.display())
         })?;
@@ -231,5 +252,20 @@ mod tests {
         let (ok, hint) = a.info();
         assert!(!ok);
         assert!(hint.contains("not running"));
+    }
+
+    #[test]
+    fn exports_fuchsia_dir_to_backend() {
+        let (d, a) = backend(
+            "#!/bin/sh\nprintf '%s' \"$FUCHSIA_DIR\" > \"$(dirname \"$0\")/seen\"\n\
+             echo '{\"text\": \"ok\"}'\n",
+        );
+        let checkout = d.path().join("my checkout");
+        let a = a.with_fuchsia_dir(checkout.clone());
+        assert_eq!(a.ask("p", "t", 10, "m").unwrap(), "ok");
+        assert_eq!(
+            std::fs::read_to_string(d.path().join("seen")).unwrap(),
+            checkout.display().to_string()
+        );
     }
 }

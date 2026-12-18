@@ -63,6 +63,29 @@ pub const RISCV64_CSR_SSTATUS_SD: u64 = 1 << 63;
 
 pub const RISCV64_CSR_VTYPE_VILL: u64 = 1 << 63;
 
+// Match the subset of CSR constants shared with assembly and C++ in `<arch/riscv64.h>`.
+zr::static_assert!(RISCV64_CSR_SMODE_BITS as u32 == riscv64_asm_bindings::RISCV64_CSR_SMODE_BITS);
+zr::static_assert!(RISCV64_CSR_SSTATUS as u32 == riscv64_asm_bindings::RISCV64_CSR_SSTATUS);
+zr::static_assert!(RISCV64_CSR_SSCRATCH as u32 == riscv64_asm_bindings::RISCV64_CSR_SSCRATCH);
+zr::static_assert!(RISCV64_CSR_SSTATUS_SIE == riscv64_asm_bindings::RISCV64_CSR_SSTATUS_SIE as u64);
+zr::static_assert!(
+    RISCV64_CSR_SSTATUS_VS_CLEAN == riscv64_asm_bindings::RISCV64_CSR_SSTATUS_VS_CLEAN as u64
+);
+zr::static_assert!(
+    RISCV64_CSR_SSTATUS_VS_DIRTY == riscv64_asm_bindings::RISCV64_CSR_SSTATUS_VS_DIRTY as u64
+);
+zr::static_assert!(
+    RISCV64_CSR_SSTATUS_FS_CLEAN == riscv64_asm_bindings::RISCV64_CSR_SSTATUS_FS_CLEAN as u64
+);
+zr::static_assert!(
+    RISCV64_CSR_SSTATUS_FS_DIRTY == riscv64_asm_bindings::RISCV64_CSR_SSTATUS_FS_DIRTY as u64
+);
+zr::static_assert!(RISCV64_CSR_SSTATUS_SUM == riscv64_asm_bindings::RISCV64_CSR_SSTATUS_SUM as u64);
+// Bindgen emits `1ul << 63` as `i64::MIN`; compare its bit pattern via `cast_unsigned()`.
+zr::static_assert!(
+    RISCV64_CSR_VTYPE_VILL == riscv64_asm_bindings::RISCV64_CSR_VTYPE_VILL.cast_unsigned()
+);
+
 const RISCV64_CSR_SIE_SSIE: u64 = 1 << 1;
 pub const RISCV64_CSR_SIE_STIE: u64 = 1 << 5;
 const RISCV64_CSR_SIE_SEIE: u64 = 1 << 9;

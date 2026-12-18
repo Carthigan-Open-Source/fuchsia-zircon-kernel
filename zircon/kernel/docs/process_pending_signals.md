@@ -103,35 +103,33 @@ user mode:
 
 * Return from a syscall.
 * Return from an exception or interrupt that was taken in user mode.
-* The first entry into user mode, in `ThreadDispatcher::StartRoutine()` in
-  [`thread_dispatcher.cc`][thread-dispatcher-cc]. This call is what stops a
+* The first entry into user mode, in `thread_start_routine()` in
+  [`thread_dispatcher.rs`][thread-dispatcher-rs]. This call is what stops a
   thread that starts suspended before it runs any user code.
 
 Each architecture has a function named `iframe_process_pending_signals()` that
 calls PPS with `GeneralRegsSource::Iframe`. Each architecture exports that
-function to assembly and C++ callers as `arch_iframe_process_pending_signals()`.
+function to C++ callers as `arch_iframe_process_pending_signals()`.
 The architecture-specific call sites are:
 
-* arm64: `.Lpost_syscall` in [`exceptions.S`][arm64-exceptions-s] for
-  syscalls, and `arm64_sync_exception()` and `arm64_irq()` in
+* All architectures: `syscall_dispatch()` in [`syscalls.rs`][syscalls-rs] for
+  syscalls. It calls `process_pending_signals()` directly, passing
+  `GeneralRegsSource::Syscall` on x86-64 and `GeneralRegsSource::Iframe`
+  elsewhere.
+* arm64: `arm64_sync_exception()` and `arm64_irq()` in
   [`exceptions.rs`][arm64-exceptions-rs] for exceptions and interrupts.
-* riscv64: `riscv64_syscall_handler()` for syscalls, and
-  `riscv64_exception_handler()` for exceptions and interrupts. Both are in
-  [`exceptions.rs`][riscv64-exceptions-rs]. The syscall handler calls
-  `process_pending_signals()` directly.
-* x86-64: `x86_syscall_cleanup_and_return` in [`syscall.S`][x86-syscall-s]
-  for syscalls, and `exception_handler()` in
-  [`exceptions.rs`][x86-exceptions-rs] for exceptions and interrupts. The
-  syscall path calls `x86_syscall_process_pending_signals()`, which passes
-  `GeneralRegsSource::Syscall`. The exported symbols are defined in
+* riscv64: `riscv64_exception_handler()` in
+  [`exceptions.rs`][riscv64-exceptions-rs] for exceptions and interrupts.
+* x86-64: `exception_handler()` in [`exceptions.rs`][x86-exceptions-rs] for
+  exceptions and interrupts. The exported symbol is defined in
   [`exceptions_ffi.rs`][x86-exceptions-ffi-rs].
 
 The call sites share the following behavior:
 
 * **Syscall exit tests before it calls.** `do_syscall_post()` in
   [`syscalls.rs`][syscalls-rs] disables interrupts and then samples whether the
-  signal word is nonzero. On arm64 and x86-64, the syscall exit path calls PPS
-  only if the word was nonzero. The exception and interrupt handlers listed
+  signal word is nonzero. `syscall_dispatch()` calls PPS only if the word was
+  nonzero. The exception and interrupt handlers listed
   above call PPS without testing the word, and PPS returns after one load if
   no signal is pending.
 * **Syscall exit stores the return value first.** The exit path writes the
@@ -144,9 +142,9 @@ The call sites share the following behavior:
   which preemption and blocking are disabled, and PPS needs both.
   [Invariants](#invariants) explains why preemption comes first.
 * **riscv64 calls PPS on every return from a syscall.** Syscalls arrive
-  through the common trap handler. The syscall handler calls PPS if the
+  through the common trap handler. `syscall_dispatch()` calls PPS if the
   syscall reported signals. The common handler then calls PPS, as it does for
-  every trap from user mode. After a call from the syscall handler, the common
+  every trap from user mode. After a call from `syscall_dispatch()`, the common
   handler's call finds no signals unless one was raised in between.
 
 ## Caller contract
@@ -994,15 +992,13 @@ small.
 [thread-locked-rs]: /zircon/kernel/kernel/thread/locked.rs
 [thread-h]: /zircon/kernel/include/kernel/thread.h
 [thread-ffi-cc]: /zircon/kernel/kernel/thread_ffi.cc
-[thread-dispatcher-cc]: /zircon/kernel/object/thread_dispatcher.cc
+[thread-dispatcher-rs]: /zircon/kernel/object/thread_dispatcher.rs
 [exception-dispatcher-rs]: /zircon/kernel/object/exception_dispatcher.rs
 [syscalls-rs]: /zircon/kernel/lib/syscalls/syscalls.rs
 [restricted-rs]: /zircon/kernel/kernel/restricted.rs
 [lockup-detector]: /zircon/kernel/lib/lockup_detector/README.md
-[arm64-exceptions-s]: /zircon/kernel/arch/arm64/exceptions.S
 [arm64-exceptions-rs]: /zircon/kernel/arch/arm64/src/exceptions.rs
 [riscv64-exceptions-rs]: /zircon/kernel/arch/riscv64/src/exceptions.rs
-[x86-syscall-s]: /zircon/kernel/arch/x86/syscall.S
 [x86-exceptions-rs]: /zircon/kernel/arch/x86/src/exceptions.rs
 [x86-exceptions-ffi-rs]: /zircon/kernel/arch/x86/src/exceptions_ffi.rs
 [no-pending-signal]: #no-entry-to-user-mode-with-a-signal-pending

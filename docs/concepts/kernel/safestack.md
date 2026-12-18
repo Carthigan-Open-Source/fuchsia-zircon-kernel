@@ -112,9 +112,9 @@ C or C++ code using those constructs does not need to do anything new.
 
 The context-switch code in the kernel handles switching the unsafe stack
 pointer.  On x86, this is explicit in the code: `%gs` points to the
-`struct x86_percpu`, which has a member `kernel_unsafe_sp` at
+`X86Percpu`, which has a member `kernel_unsafe_sp` at
 `ZX_TLS_UNSAFE_SP_OFFSET`; `arch_context_switch` copies this into the
-`unsafe_sp` field of the old thread's `struct arch_thread` and then
+`unsafe_sp` field of the old thread's `ArchThread` and then
 copies the new thread's `unsafe_sp` into `kernel_unsafe_sp`.  On ARM64,
 this is implicitly done by `set_current_thread`, because that changes
 the `TPIDR_EL1` special register, which points directly into the

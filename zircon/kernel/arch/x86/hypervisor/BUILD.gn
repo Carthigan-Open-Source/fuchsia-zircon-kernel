@@ -4,7 +4,24 @@
 # license that can be found in the LICENSE file or at
 # https://opensource.org/licenses/MIT
 
+import("//zircon/kernel/kernel_bindgen_crate.gni")
 import("//zircon/kernel/kernel_rust_mod.gni")
+
+kernel_bindgen_crate("hypervisor-bindings") {
+  visibility = [ ":*" ]
+  headers = [
+    "//zircon/kernel/arch/x86/include/arch/x86/hypervisor/svm_state.h",
+    "//zircon/kernel/arch/x86/include/arch/x86/hypervisor/vmx_state.h",
+  ]
+  notice_year = 2026
+  raw_lines = [ "#![no_std]" ]
+  var_allowlist = [
+    "GS_.*",
+    "HS_.*",
+    "SVM_.*",
+    "VS_RESUME",
+  ]
+}
 
 source_set("hypervisor") {
   sources = [
@@ -49,6 +66,7 @@ kernel_rust_mod("hypervisor-rs") {
     "vmx/vmexit.rs",
   ]
   deps = [
+    ":hypervisor-bindings",
     "//sdk/rust/zx-status",
     "//sdk/rust/zx-types",
     "//src/lib/kalloc",

@@ -2108,24 +2108,14 @@ impl VmCowPages {
                 }
                 // Ensure we're making forward progress.
                 debug_assert!(state.end - state.start >= (::page::SIZE as u64));
-                // SAFETY: `compare_func` above only accepts interval start and interval end
-                // sentinels, so the traversal only reports the non-empty part of one interval of
-                // `self.page_list` that falls in `[next_start_offset, end_offset)`: there is an
-                // interval `[S, E]` with `S <= state.start < state.end <= E + page::SIZE`, where
-                // `state.start` is `S` (or `next_start_offset` inside the interval) and
-                // `state.end` is one page past `E` (or `end_offset` inside the interval).
-                // `VmCowPages` only creates and modifies `self.page_list` through `VmPageList`'s
-                // APIs, which keep every interval well formed (an interval start sentinel at `S`
-                // and its matching interval end sentinel at `E` in the same dirty state, with no
-                // slot strictly between them populated), and it populates or returns every slot
-                // that it allocates, so the list holds no empty `VmPageListNode`. Slot offsets are
-                // multiples of the page size, `next_start_offset` and `end_offset` are
-                // page-aligned because `range` is (per `# Safety`), and nothing has modified the
-                // list since the traversal (`self`'s lock is held).
-                let populate_status = unsafe {
-                    self.page_list_locked_mut(token)
-                        .populate_slots_in_interval(state.start, state.end)
-                };
+                // `compare_func` above only accepts interval start and interval end sentinels, so
+                // the traversal only reports the non-empty part of one interval of
+                // `self.page_list` that falls in `[next_start_offset, end_offset)`: `[state.start,
+                // state.end)` is page-aligned and lies within a single well-formed interval with
+                // no empty nodes in between.
+                let populate_status = self
+                    .page_list_locked_mut(token)
+                    .populate_slots_in_interval(state.start, state.end);
                 if let Err(st) = populate_status {
                     core::hint::cold_path();
                     debug_assert_eq!(st, Status::NO_MEMORY);

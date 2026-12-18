@@ -7,6 +7,7 @@
 #include <lib/maybe-standalone-test/maybe-standalone.h>
 #include <lib/zx/bti.h>
 #include <lib/zx/iommu.h>
+#include <lib/zx/vmar.h>
 #include <lib/zx/vmo.h>
 #include <limits.h>
 #include <zircon/syscalls/iommu.h>
@@ -562,6 +563,73 @@ TEST(VmoSliceTestCase, AttributedCounts) {
   data = 0;
   ASSERT_OK(slice.read(&data, 0, sizeof(data)));
   EXPECT_EQ(val, data);
+}
+
+TEST(VmoSliceTestCase, NonContiguousUncachedSlice) {
+  const size_t page_size = zx_system_get_page_size();
+  for (const uint32_t policy : {ZX_CACHE_POLICY_WRITE_COMBINING, ZX_CACHE_POLICY_UNCACHED,
+                                ZX_CACHE_POLICY_UNCACHED_DEVICE}) {
+    zx::vmo parent;
+    ASSERT_OK(zx::vmo::create(2 * page_size, 0, &parent));
+    ASSERT_OK(parent.set_cache_policy(policy));
+    ASSERT_OK(parent.op_range(ZX_VMO_OP_COMMIT, 0, 2 * page_size, nullptr, 0));
+
+    zx::vmo slice;
+    ASSERT_OK(parent.create_child(ZX_VMO_CHILD_SLICE, 0, 2 * page_size, &slice));
+
+    zx_info_vmo_t info = {};
+    ASSERT_OK(slice.get_info(ZX_INFO_VMO, &info, sizeof(info), nullptr, nullptr));
+    EXPECT_EQ(policy, info.cache_policy);
+
+    // Non-cached VMO read/write syscalls remain forbidden on slices.
+    uint32_t val = 0;
+    EXPECT_EQ(ZX_ERR_BAD_STATE, slice.read(&val, 0, sizeof(val)));
+    EXPECT_EQ(ZX_ERR_BAD_STATE, slice.write(&val, 0, sizeof(val)));
+
+    // Non-slice children remain forbidden on non-cached parents and slices.
+    zx::vmo bad_child;
+    EXPECT_EQ(ZX_ERR_BAD_STATE, parent.create_child(ZX_VMO_CHILD_REFERENCE, 0, 0, &bad_child));
+    EXPECT_EQ(ZX_ERR_NOT_SUPPORTED, slice.create_child(ZX_VMO_CHILD_REFERENCE, 0, 0, &bad_child));
+    EXPECT_EQ(ZX_ERR_BAD_STATE,
+              slice.create_child(ZX_VMO_CHILD_SNAPSHOT, 0, page_size, &bad_child));
+
+    // Cache policy cannot be mutated while parent/slice relationship exists.
+    EXPECT_EQ(ZX_ERR_BAD_STATE, parent.set_cache_policy(ZX_CACHE_POLICY_CACHED));
+    EXPECT_EQ(ZX_ERR_BAD_STATE, slice.set_cache_policy(ZX_CACHE_POLICY_CACHED));
+
+    // Nested slice also inherits the non-cached policy.
+    zx::vmo grandchild;
+    ASSERT_OK(slice.create_child(ZX_VMO_CHILD_SLICE, page_size, page_size, &grandchild));
+    zx_info_vmo_t grandchild_info = {};
+    ASSERT_OK(grandchild.get_info(ZX_INFO_VMO, &grandchild_info, sizeof(grandchild_info), nullptr,
+                                  nullptr));
+    EXPECT_EQ(policy, grandchild_info.cache_policy);
+
+    // Dropping parent does not allow mutating the surviving slice's cache policy.
+    parent.reset();
+    grandchild.reset();
+    EXPECT_EQ(ZX_ERR_BAD_STATE, slice.set_cache_policy(ZX_CACHE_POLICY_CACHED));
+
+    // Uncommitted parent -> slice -> drop parent -> commit and map via slice (exercises
+    // paged_backlink re-homing to a non-cached slice).
+    zx::vmo uncommitted_parent;
+    ASSERT_OK(zx::vmo::create(page_size, 0, &uncommitted_parent));
+    ASSERT_OK(uncommitted_parent.set_cache_policy(policy));
+
+    zx::vmo orphan_slice;
+    ASSERT_OK(uncommitted_parent.create_child(ZX_VMO_CHILD_SLICE, 0, page_size, &orphan_slice));
+    uncommitted_parent.reset();
+
+    ASSERT_OK(orphan_slice.op_range(ZX_VMO_OP_COMMIT, 0, page_size, nullptr, 0));
+    zx_vaddr_t vaddr = 0;
+    ASSERT_OK(zx::vmar::root_self()->map(ZX_VM_PERM_READ, 0, orphan_slice, 0, page_size, &vaddr));
+    auto unmap = fit::defer(
+        [vaddr, page_size] { EXPECT_OK(zx::vmar::root_self()->unmap(vaddr, page_size)); });
+    const uint64_t* words = reinterpret_cast<const uint64_t*>(vaddr);
+    for (size_t i = 0; i < page_size / sizeof(uint64_t); ++i) {
+      ASSERT_EQ(0u, words[i]);
+    }
+  }
 }
 
 }  // namespace

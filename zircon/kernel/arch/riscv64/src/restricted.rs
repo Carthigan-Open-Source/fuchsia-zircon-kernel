@@ -7,6 +7,7 @@
 //! Restricted execution mode state management, transitions, and register handling for RISC-V 64.
 
 use super::vm::is_user_accessible;
+use core::mem::{align_of, offset_of, size_of};
 use debug::ltracef;
 use zx_status::Status;
 use zx_types::{zx_restricted_state_t, zx_thread_state_general_regs_t};
@@ -47,14 +48,120 @@ fn get_sstatus_fp_v() -> u64 {
     }
 }
 
-/// Architectural interrupt/trap frame holding registers saved across mode transitions.
-pub type Iframe = riscv64_regs_bindings::iframe_t;
-pub type SyscallRegs = riscv64_regs_bindings::syscall_regs_t;
+/// Architectural interrupt/trap frame holding registers saved on entering the kernel via
+/// architectural exception (`RISCV64_IFRAME_*` in `<arch/regs.h>`).
+#[repr(C, align(16))]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Iframe {
+    pub status: u64,
+    pub regs: zx_thread_state_general_regs_t,
+}
 
-zr::static_assert!(core::mem::size_of::<Iframe>() == 272);
-zr::static_assert!(core::mem::align_of::<Iframe>() == 16);
-zr::static_assert!(core::mem::size_of::<SyscallRegs>() == core::mem::size_of::<Iframe>());
-zr::static_assert!(core::mem::align_of::<SyscallRegs>() == core::mem::align_of::<Iframe>());
+/// Registers saved on entering the kernel via syscall.
+pub type SyscallRegs = Iframe;
+
+zr::static_assert!(size_of::<Iframe>().is_multiple_of(16));
+zr::static_assert!(size_of::<Iframe>() == riscv64_asm_bindings::RISCV64_IFRAME_SIZE as usize);
+zr::static_assert!(align_of::<Iframe>() == riscv64_asm_bindings::RISCV64_IFRAME_ALIGN as usize);
+zr::static_assert!(
+    offset_of!(Iframe, status) == riscv64_asm_bindings::RISCV64_IFRAME_OFFSET_STATUS as usize
+);
+zr::static_assert!(
+    offset_of!(Iframe, regs.pc) == riscv64_asm_bindings::RISCV64_IFRAME_OFFSET_PC as usize
+);
+zr::static_assert!(
+    offset_of!(Iframe, regs.ra) == riscv64_asm_bindings::RISCV64_IFRAME_OFFSET_RA as usize
+);
+zr::static_assert!(
+    offset_of!(Iframe, regs.sp) == riscv64_asm_bindings::RISCV64_IFRAME_OFFSET_SP as usize
+);
+zr::static_assert!(
+    offset_of!(Iframe, regs.gp) == riscv64_asm_bindings::RISCV64_IFRAME_OFFSET_GP as usize
+);
+zr::static_assert!(
+    offset_of!(Iframe, regs.tp) == riscv64_asm_bindings::RISCV64_IFRAME_OFFSET_TP as usize
+);
+zr::static_assert!(
+    offset_of!(Iframe, regs.t0) == riscv64_asm_bindings::RISCV64_IFRAME_OFFSET_T0 as usize
+);
+zr::static_assert!(
+    offset_of!(Iframe, regs.t1) == riscv64_asm_bindings::RISCV64_IFRAME_OFFSET_T1 as usize
+);
+zr::static_assert!(
+    offset_of!(Iframe, regs.t2) == riscv64_asm_bindings::RISCV64_IFRAME_OFFSET_T2 as usize
+);
+zr::static_assert!(
+    offset_of!(Iframe, regs.s0) == riscv64_asm_bindings::RISCV64_IFRAME_OFFSET_S0 as usize
+);
+zr::static_assert!(
+    offset_of!(Iframe, regs.s1) == riscv64_asm_bindings::RISCV64_IFRAME_OFFSET_S1 as usize
+);
+zr::static_assert!(
+    offset_of!(Iframe, regs.a0) == riscv64_asm_bindings::RISCV64_IFRAME_OFFSET_A0 as usize
+);
+zr::static_assert!(
+    offset_of!(Iframe, regs.a1) == riscv64_asm_bindings::RISCV64_IFRAME_OFFSET_A1 as usize
+);
+zr::static_assert!(
+    offset_of!(Iframe, regs.a2) == riscv64_asm_bindings::RISCV64_IFRAME_OFFSET_A2 as usize
+);
+zr::static_assert!(
+    offset_of!(Iframe, regs.a3) == riscv64_asm_bindings::RISCV64_IFRAME_OFFSET_A3 as usize
+);
+zr::static_assert!(
+    offset_of!(Iframe, regs.a4) == riscv64_asm_bindings::RISCV64_IFRAME_OFFSET_A4 as usize
+);
+zr::static_assert!(
+    offset_of!(Iframe, regs.a5) == riscv64_asm_bindings::RISCV64_IFRAME_OFFSET_A5 as usize
+);
+zr::static_assert!(
+    offset_of!(Iframe, regs.a6) == riscv64_asm_bindings::RISCV64_IFRAME_OFFSET_A6 as usize
+);
+zr::static_assert!(
+    offset_of!(Iframe, regs.a7) == riscv64_asm_bindings::RISCV64_IFRAME_OFFSET_A7 as usize
+);
+zr::static_assert!(
+    offset_of!(Iframe, regs.s2) == riscv64_asm_bindings::RISCV64_IFRAME_OFFSET_S2 as usize
+);
+zr::static_assert!(
+    offset_of!(Iframe, regs.s3) == riscv64_asm_bindings::RISCV64_IFRAME_OFFSET_S3 as usize
+);
+zr::static_assert!(
+    offset_of!(Iframe, regs.s4) == riscv64_asm_bindings::RISCV64_IFRAME_OFFSET_S4 as usize
+);
+zr::static_assert!(
+    offset_of!(Iframe, regs.s5) == riscv64_asm_bindings::RISCV64_IFRAME_OFFSET_S5 as usize
+);
+zr::static_assert!(
+    offset_of!(Iframe, regs.s6) == riscv64_asm_bindings::RISCV64_IFRAME_OFFSET_S6 as usize
+);
+zr::static_assert!(
+    offset_of!(Iframe, regs.s7) == riscv64_asm_bindings::RISCV64_IFRAME_OFFSET_S7 as usize
+);
+zr::static_assert!(
+    offset_of!(Iframe, regs.s8) == riscv64_asm_bindings::RISCV64_IFRAME_OFFSET_S8 as usize
+);
+zr::static_assert!(
+    offset_of!(Iframe, regs.s9) == riscv64_asm_bindings::RISCV64_IFRAME_OFFSET_S9 as usize
+);
+zr::static_assert!(
+    offset_of!(Iframe, regs.s10) == riscv64_asm_bindings::RISCV64_IFRAME_OFFSET_S10 as usize
+);
+zr::static_assert!(
+    offset_of!(Iframe, regs.s11) == riscv64_asm_bindings::RISCV64_IFRAME_OFFSET_S11 as usize
+);
+zr::static_assert!(
+    offset_of!(Iframe, regs.t3) == riscv64_asm_bindings::RISCV64_IFRAME_OFFSET_T3 as usize
+);
+zr::static_assert!(
+    offset_of!(Iframe, regs.t4) == riscv64_asm_bindings::RISCV64_IFRAME_OFFSET_T4 as usize
+);
+zr::static_assert!(
+    offset_of!(Iframe, regs.t5) == riscv64_asm_bindings::RISCV64_IFRAME_OFFSET_T5 as usize
+);
+zr::static_assert!(
+    offset_of!(Iframe, regs.t6) == riscv64_asm_bindings::RISCV64_IFRAME_OFFSET_T6 as usize
+);
 
 /// Validates that register state is safe prior to restricted mode entry.
 pub fn validate_state_pre_restricted_entry(state: &zx_restricted_state_t) -> Result<(), Status> {

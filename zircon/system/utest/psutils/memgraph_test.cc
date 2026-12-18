@@ -9,6 +9,7 @@
 #include <lib/zx/time.h>
 #include <lib/zx/vmar.h>
 #include <lib/zx/vmo.h>
+#include <zircon/rights.h>
 #include <zircon/syscalls.h>
 #include <zircon/syscalls/iob.h>
 #include <zircon/syscalls/object.h>
@@ -51,14 +52,17 @@ TEST(PsUtilsMemgraph, OnJob) {
   EXPECT_TRUE(child_output.str().contains("\"parent\": \"j/"));
   EXPECT_TRUE(child_output.str().contains("\"name\": \"memgraph-test-job\""));
 
-  std::ostringstream invalid_output;
-  JsonTaskEnumerator invalid_enumerator(/*self_koid=*/0, /*show_threads=*/true,
-                                        /*show_vmos=*/false, /*show_handle_stats=*/false,
-                                        invalid_output);
-  EXPECT_OK(invalid_enumerator.OnJob(/*depth=*/1, ZX_HANDLE_INVALID, /*koid=*/1234,
-                                     /*parent_koid=*/5678));
-  EXPECT_TRUE(invalid_enumerator.partial_failures().empty());
-  EXPECT_TRUE(invalid_output.str().contains("\"name\": \"<UNKNOWN>\""));
+  zx::job no_rights_job;
+  ASSERT_OK(job.replace(ZX_RIGHT_NONE, &no_rights_job));
+
+  std::ostringstream no_rights_output;
+  JsonTaskEnumerator no_rights_enumerator(/*self_koid=*/0, /*show_threads=*/true,
+                                          /*show_vmos=*/false, /*show_handle_stats=*/false,
+                                          no_rights_output);
+  EXPECT_OK(no_rights_enumerator.OnJob(/*depth=*/1, no_rights_job.get(), /*koid=*/1234,
+                                       /*parent_koid=*/5678));
+  EXPECT_TRUE(no_rights_enumerator.partial_failures().empty());
+  EXPECT_TRUE(no_rights_output.str().contains("\"name\": \"<UNKNOWN>\""));
 }
 
 TEST(PsUtilsMemgraph, OnProcessLiveWithVmosAndHandleStats) {
@@ -221,17 +225,20 @@ TEST(PsUtilsMemgraph, OnProcessReportsScaledBytesForCowClone) {
   EXPECT_TRUE(verified);
 }
 
-TEST(PsUtilsMemgraph, OnProcessInvalidHandleRecordsPartialFailure) {
+TEST(PsUtilsMemgraph, OnProcessAccessDeniedRecordsPartialFailure) {
+  zx::process no_rights_process;
+  ASSERT_OK(zx::process::self()->duplicate(ZX_RIGHT_NONE, &no_rights_process));
+
   std::ostringstream out;
   JsonTaskEnumerator json_task_enumerator(/*self_koid=*/0, /*show_threads=*/true,
                                           /*show_vmos=*/true, /*show_handle_stats=*/true, out);
-  EXPECT_OK(json_task_enumerator.OnProcess(/*depth=*/1, ZX_HANDLE_INVALID, /*koid=*/1234,
+  EXPECT_OK(json_task_enumerator.OnProcess(/*depth=*/1, no_rights_process.get(), /*koid=*/1234,
                                            /*parent_koid=*/5678));
 
   ASSERT_EQ(json_task_enumerator.partial_failures().size(), 3u);
-  EXPECT_EQ(json_task_enumerator.partial_failures()[0], ZX_ERR_BAD_HANDLE);
-  EXPECT_EQ(json_task_enumerator.partial_failures()[1], ZX_ERR_BAD_HANDLE);
-  EXPECT_EQ(json_task_enumerator.partial_failures()[2], ZX_ERR_BAD_HANDLE);
+  EXPECT_EQ(json_task_enumerator.partial_failures()[0], ZX_ERR_ACCESS_DENIED);
+  EXPECT_EQ(json_task_enumerator.partial_failures()[1], ZX_ERR_ACCESS_DENIED);
+  EXPECT_EQ(json_task_enumerator.partial_failures()[2], ZX_ERR_ACCESS_DENIED);
   EXPECT_TRUE(out.str().contains("\"name\": \"<UNKNOWN>\""));
 }
 
@@ -302,15 +309,18 @@ TEST(PsUtilsMemgraph, OnThread) {
   EXPECT_TRUE(new_output.str().contains("\"name\": \"memgraph-test-thread\""));
   EXPECT_TRUE(new_output.str().contains("\"state\": \"NEW\""));
 
-  std::ostringstream invalid_output;
-  JsonTaskEnumerator invalid_enumerator(/*self_koid=*/0, /*show_threads=*/true,
-                                        /*show_vmos=*/false, /*show_handle_stats=*/false,
-                                        invalid_output);
-  EXPECT_OK(invalid_enumerator.OnThread(/*depth=*/2, ZX_HANDLE_INVALID, /*koid=*/1234,
-                                        /*parent_koid=*/5678));
-  ASSERT_EQ(invalid_enumerator.partial_failures().size(), 1u);
-  EXPECT_EQ(invalid_enumerator.partial_failures()[0], ZX_ERR_BAD_HANDLE);
-  EXPECT_TRUE(invalid_output.str().contains("\"name\": \"<UNKNOWN>\""));
+  zx::thread no_rights_thread;
+  ASSERT_OK(thread.replace(ZX_RIGHT_NONE, &no_rights_thread));
+
+  std::ostringstream no_rights_output;
+  JsonTaskEnumerator no_rights_enumerator(/*self_koid=*/0, /*show_threads=*/true,
+                                          /*show_vmos=*/false, /*show_handle_stats=*/false,
+                                          no_rights_output);
+  EXPECT_OK(no_rights_enumerator.OnThread(/*depth=*/2, no_rights_thread.get(), /*koid=*/1234,
+                                          /*parent_koid=*/5678));
+  ASSERT_EQ(no_rights_enumerator.partial_failures().size(), 1u);
+  EXPECT_EQ(no_rights_enumerator.partial_failures()[0], ZX_ERR_ACCESS_DENIED);
+  EXPECT_TRUE(no_rights_output.str().contains("\"name\": \"<UNKNOWN>\""));
 }
 
 TEST(PsUtilsMemgraph, WalkJobTree) {

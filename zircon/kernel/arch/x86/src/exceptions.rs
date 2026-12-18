@@ -72,7 +72,7 @@ const X86_8BYTE_MASK: u64 = 0xffff_ffff;
 
 /// Architecture-specific exception context passed to user exception dispatch
 /// (`struct arch_exception_context`).
-pub type ArchExceptionContext = x86_registers_bindings::arch_exception_context;
+pub type ArchExceptionContext = x86_types_bindings::arch_exception_context;
 
 zr::static_assert!(size_of::<ArchExceptionContext>() == 32);
 zr::static_assert!(align_of::<ArchExceptionContext>() == 8);
@@ -1114,30 +1114,45 @@ pub(super) unsafe fn exception_handler(frame: *mut Iframe) {
     );
 }
 
-/// Processes pending thread signals on the current thread at syscall exit
-/// (`x86_syscall_process_pending_signals`).
-///
-/// # Safety
-///
-/// The caller must uphold the [`thread::process_pending_signals`] preconditions for
-/// [`GeneralRegsSource::Syscall`] and `gregs`. In particular:
-///
-/// - `%gs.base` points to the current CPU's `x86_percpu` and `ConstructFirstThread` has completed,
-///   with the current thread in the `THREAD_RUNNING` state.
-/// - Interrupts are disabled on entry.
-/// - `gregs` points to a valid, live, writable [`SyscallRegs`] frame on the current thread's
-///   kernel stack with no conflicting Rust references for the duration of the call.
-/// - Blocking is permitted, and no spinlocks, thread lock, dispatcher locks, lockdep-tracked
-///   locks, or active `ChainLockTransaction` are held.
-/// - No `DeferredDeleteScope` is active on the calling thread.
+/// How [`thread::process_pending_signals`] interprets an x86-64 [`SyscallRegs`] frame.
+pub const SYSCALL_REGS_SOURCE: GeneralRegsSource = GeneralRegsSource::Syscall;
+
+// LINT.IfChange(x86_syscall_abi)
+/// Returns raw syscall argument register `INDEX` from `frame` (SysV AMD64 registers, with
+/// `r10` replacing `syscall`-clobbered `rcx` and `r12`/`r13` carrying arguments 6 and 7).
 #[inline(always)]
-pub(super) unsafe fn syscall_process_pending_signals(gregs: *mut SyscallRegs) {
-    debug_assert!(!gregs.is_null());
-    // SAFETY: Discharged by this function's `# Safety` contract.
-    unsafe {
-        thread::process_pending_signals(GeneralRegsSource::Syscall, gregs.cast::<c_void>());
+pub fn syscall_arg<const INDEX: usize>(frame: &SyscallRegs) -> u64 {
+    const { assert!(INDEX < 8) };
+    match INDEX {
+        0 => frame.rdi,
+        1 => frame.rsi,
+        2 => frame.rdx,
+        3 => frame.r10,
+        4 => frame.r8,
+        5 => frame.r9,
+        6 => frame.r12,
+        _ => frame.r13,
     }
 }
+
+/// Returns the syscall number (`rax`) and the user return PC (`rip`, saved from `rcx` by
+/// `x86_syscall`) from `frame`.
+#[inline(always)]
+pub fn syscall_num_and_pc(frame: &SyscallRegs) -> (u64, u64) {
+    (frame.rax, frame.rip)
+}
+
+/// Stores the syscall's raw return value (`rax`) into `frame`.
+#[inline(always)]
+pub fn set_syscall_return(frame: &mut SyscallRegs, status: u64) {
+    frame.rax = status;
+}
+// LINT.ThenChange(
+//   //zircon/kernel/arch/x86/syscall.S:x86_syscall_abi,
+//   //zircon/kernel/lib/userabi/vdso/syscalls-x86.S:x86_syscall_abi,
+//   //zircon/kernel/lib/userabi/vdso/zircon-syscall-x86.S:x86_syscall_abi,
+//   //zircon/system/utest/core/bad-syscall/syscall.S:x86_syscall_abi,
+// )
 
 /// Processes pending thread signals on the current thread at interrupt/exception exit
 /// (`arch_iframe_process_pending_signals`).

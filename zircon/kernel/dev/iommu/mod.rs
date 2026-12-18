@@ -85,19 +85,10 @@ zr::static_assert!(core::mem::size_of::<QueryAddressResult>() == 16);
 zr::static_assert!(core::mem::align_of::<QueryAddressResult>() == 8);
 // LINT.ThenChange(//zircon/kernel/dev/iommu/arm_smmu/common/constants.rs:IommuQueryTypes)
 
-// `Iommu`, `Bti`, and `Pmt` are embedded inside `#[repr(C)]` `*DispatcherState` structs backed by
-// C++ `OpaqueStorage`, so their layout must be explicitly specified rather than left to
-// `repr(Rust)`. On non-`aarch64` targets `Stub` is the sole variant, so `repr(transparent)` keeps
-// each enum pointer-sized (8 bytes) with `NonNull` niche optimization for `Option<Pmt>` rather
-// than paying 8 bytes of tag and padding on every dispatcher. On `aarch64`, `repr(C, u8)` fixes a
-// 16-byte `(u8 tag + pad + RefPtr)` layout matching `kIommuEnumTagSize` in `object-constants.h`.
-
 /// Closed enum over supported kernel IOMMU controller implementations.
 ///
 /// `Iommu` holds a `RefPtr` per variant rather than a `dyn` trait object, eliminating vtable
-/// indirection and avoiding double heap allocation (`SoloDispatcher` + `RefPtr`).
-#[cfg_attr(target_arch = "aarch64", repr(C, u8))]
-#[cfg_attr(not(target_arch = "aarch64"), repr(transparent))]
+/// indirection and avoiding double heap allocation (`IommuDispatcher` + `RefPtr`).
 #[derive(Clone)]
 pub enum Iommu {
     /// Pass-through stub IOMMU.
@@ -245,8 +236,6 @@ impl Iommu {
 ///
 /// `Bti` holds a `RefPtr` per variant rather than a `dyn` trait object, eliminating vtable
 /// indirection and avoiding double heap allocation.
-#[cfg_attr(target_arch = "aarch64", repr(C, u8))]
-#[cfg_attr(not(target_arch = "aarch64"), repr(transparent))]
 #[derive(Clone)]
 pub enum Bti {
     /// Pass-through stub BTI.
@@ -363,7 +352,7 @@ impl Bti {
     }
 
     /// Called when the `BusTransactionInitiatorDispatcher` which owns this BTI reaches the end of
-    /// its user-mode life (`SoloDispatcher::on_zero_handles`), or when that dispatcher could not
+    /// its user-mode life (`DispatcherOps::on_zero_handles`), or when that dispatcher could not
     /// be created after [`Iommu::create_bti`] succeeded, after which no new PMTs can be created on
     /// this BTI. Lets the driver level know in case there is cleanup to be done.
     pub fn on_dispatcher_zero_handles(&self) {
@@ -499,8 +488,6 @@ impl Bti {
 ///
 /// `Pmt` holds a `RefPtr` per variant rather than a `dyn` trait object, eliminating vtable
 /// indirection and avoiding double heap allocation.
-#[cfg_attr(target_arch = "aarch64", repr(C, u8))]
-#[cfg_attr(not(target_arch = "aarch64"), repr(transparent))]
 #[derive(Clone)]
 pub enum Pmt {
     /// Pass-through stub PMT.
@@ -585,18 +572,3 @@ impl Pmt {
         self.size() / (page::SIZE as u64)
     }
 }
-
-#[cfg(target_arch = "aarch64")]
-const EXPECTED_IOMMU_ENUM_SIZE: usize = 16;
-#[cfg(not(target_arch = "aarch64"))]
-const EXPECTED_IOMMU_ENUM_SIZE: usize = 8;
-
-zr::static_assert!(core::mem::size_of::<Iommu>() == EXPECTED_IOMMU_ENUM_SIZE);
-zr::static_assert!(core::mem::align_of::<Iommu>() == 8);
-zr::static_assert!(core::mem::size_of::<Bti>() == EXPECTED_IOMMU_ENUM_SIZE);
-zr::static_assert!(core::mem::align_of::<Bti>() == 8);
-zr::static_assert!(core::mem::size_of::<Pmt>() == EXPECTED_IOMMU_ENUM_SIZE);
-zr::static_assert!(core::mem::align_of::<Pmt>() == 8);
-// `PinnedMemoryTokenDispatcherState` embeds `Option<Pmt>`, relying on niche optimization.
-zr::static_assert!(core::mem::size_of::<Option<Pmt>>() == EXPECTED_IOMMU_ENUM_SIZE);
-zr::static_assert!(core::mem::align_of::<Option<Pmt>>() == 8);

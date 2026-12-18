@@ -13,29 +13,6 @@ use zr::static_assert;
 
 use super::super::common::regs::{edx_eax, split_edx_eax};
 
-// LINT.IfChange(svm_state_offsets)
-const SVM_HS_VMCB_PA: usize = 0;
-const SVM_HS_XCR0: usize = SVM_HS_VMCB_PA + 8;
-
-const SVM_GS_VMCB_PA: usize = SVM_HS_XCR0 + 8;
-const SVM_GS_RCX: usize = SVM_GS_VMCB_PA + 8;
-const SVM_GS_RDX: usize = SVM_GS_RCX + 8;
-const SVM_GS_RBX: usize = SVM_GS_RDX + 8;
-const SVM_GS_RBP: usize = SVM_GS_RBX + 8;
-const SVM_GS_RSI: usize = SVM_GS_RBP + 8;
-const SVM_GS_RDI: usize = SVM_GS_RSI + 8;
-const SVM_GS_R8: usize = SVM_GS_RDI + 8;
-const SVM_GS_R9: usize = SVM_GS_R8 + 8;
-const SVM_GS_R10: usize = SVM_GS_R9 + 8;
-const SVM_GS_R11: usize = SVM_GS_R10 + 8;
-const SVM_GS_R12: usize = SVM_GS_R11 + 8;
-const SVM_GS_R13: usize = SVM_GS_R12 + 8;
-const SVM_GS_R14: usize = SVM_GS_R13 + 8;
-const SVM_GS_R15: usize = SVM_GS_R14 + 8;
-// LINT.ThenChange(
-//   //zircon/kernel/arch/x86/include/arch/x86/hypervisor/svm_state.h:svm_state_offsets
-// )
-
 /// Host state needed around an AMD SVM `VMRUN`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -120,24 +97,28 @@ pub(super) struct SvmState {
     pub(super) guest_state: SvmGuestState,
 }
 
-static_assert!(offset_of!(SvmState, host_state.vmcb_pa) == SVM_HS_VMCB_PA);
-static_assert!(offset_of!(SvmState, host_state.xcr0) == SVM_HS_XCR0);
+static_assert!(
+    offset_of!(SvmState, host_state.vmcb_pa) == hypervisor_bindings::SVM_HS_VMCB_PA as usize
+);
+static_assert!(offset_of!(SvmState, host_state.xcr0) == hypervisor_bindings::SVM_HS_XCR0 as usize);
 
-static_assert!(offset_of!(SvmState, guest_state.vmcb_pa) == SVM_GS_VMCB_PA);
-static_assert!(offset_of!(SvmState, guest_state.rcx) == SVM_GS_RCX);
-static_assert!(offset_of!(SvmState, guest_state.rdx) == SVM_GS_RDX);
-static_assert!(offset_of!(SvmState, guest_state.rbx) == SVM_GS_RBX);
-static_assert!(offset_of!(SvmState, guest_state.rbp) == SVM_GS_RBP);
-static_assert!(offset_of!(SvmState, guest_state.rsi) == SVM_GS_RSI);
-static_assert!(offset_of!(SvmState, guest_state.rdi) == SVM_GS_RDI);
-static_assert!(offset_of!(SvmState, guest_state.r8) == SVM_GS_R8);
-static_assert!(offset_of!(SvmState, guest_state.r9) == SVM_GS_R9);
-static_assert!(offset_of!(SvmState, guest_state.r10) == SVM_GS_R10);
-static_assert!(offset_of!(SvmState, guest_state.r11) == SVM_GS_R11);
-static_assert!(offset_of!(SvmState, guest_state.r12) == SVM_GS_R12);
-static_assert!(offset_of!(SvmState, guest_state.r13) == SVM_GS_R13);
-static_assert!(offset_of!(SvmState, guest_state.r14) == SVM_GS_R14);
-static_assert!(offset_of!(SvmState, guest_state.r15) == SVM_GS_R15);
+static_assert!(
+    offset_of!(SvmState, guest_state.vmcb_pa) == hypervisor_bindings::SVM_GS_VMCB_PA as usize
+);
+static_assert!(offset_of!(SvmState, guest_state.rcx) == hypervisor_bindings::SVM_GS_RCX as usize);
+static_assert!(offset_of!(SvmState, guest_state.rdx) == hypervisor_bindings::SVM_GS_RDX as usize);
+static_assert!(offset_of!(SvmState, guest_state.rbx) == hypervisor_bindings::SVM_GS_RBX as usize);
+static_assert!(offset_of!(SvmState, guest_state.rbp) == hypervisor_bindings::SVM_GS_RBP as usize);
+static_assert!(offset_of!(SvmState, guest_state.rsi) == hypervisor_bindings::SVM_GS_RSI as usize);
+static_assert!(offset_of!(SvmState, guest_state.rdi) == hypervisor_bindings::SVM_GS_RDI as usize);
+static_assert!(offset_of!(SvmState, guest_state.r8) == hypervisor_bindings::SVM_GS_R8 as usize);
+static_assert!(offset_of!(SvmState, guest_state.r9) == hypervisor_bindings::SVM_GS_R9 as usize);
+static_assert!(offset_of!(SvmState, guest_state.r10) == hypervisor_bindings::SVM_GS_R10 as usize);
+static_assert!(offset_of!(SvmState, guest_state.r11) == hypervisor_bindings::SVM_GS_R11 as usize);
+static_assert!(offset_of!(SvmState, guest_state.r12) == hypervisor_bindings::SVM_GS_R12 as usize);
+static_assert!(offset_of!(SvmState, guest_state.r13) == hypervisor_bindings::SVM_GS_R13 as usize);
+static_assert!(offset_of!(SvmState, guest_state.r14) == hypervisor_bindings::SVM_GS_R14 as usize);
+static_assert!(offset_of!(SvmState, guest_state.r15) == hypervisor_bindings::SVM_GS_R15 as usize);
 
 // Implemented in assembly (`svm/svm.S`).
 unsafe extern "C" {
