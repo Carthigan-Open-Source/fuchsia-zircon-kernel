@@ -241,9 +241,9 @@ unsafe impl Sync for Evictor {}
 impl PinnedDrop for Evictor {
     fn drop(self: Pin<&mut Self>) {
         // SAFETY: `self` is being dropped so no concurrent calls to `enable_eviction`,
-        // `disable_eviction`, or `debug_get_evictor_thread` can occur, neither `lock` nor
-        // `eviction_lock` is held by the current thread, and `drop` is not called from the
-        // eviction thread itself.
+        // `disable_eviction`, or `debug_get_evictor_thread` can occur; the caller holds no locks
+        // that eviction may acquire (including `lock` and `eviction_lock`); and `drop` is not
+        // called from the eviction thread itself.
         unsafe {
             self.disable_eviction();
         }
@@ -547,23 +547,25 @@ impl Evictor {
         }
     }
 
-    /// Called from the scanner to disable all eviction if needed, will shut down any in existing
-    /// eviction thread. It is a responsibility of the scanner to not have multiple concurrent
-    /// calls to this and `enable_eviction`.
+    /// Called from the scanner to disable all eviction if needed, shutting down any existing
+    /// eviction thread and waiting for any in-flight synchronous eviction pass to finish. It is
+    /// the responsibility of the scanner to not have multiple concurrent calls to this and
+    /// `enable_eviction`.
     ///
     /// # Safety
     ///
     /// The caller must ensure that:
     /// - This method is not called concurrently with `enable_eviction`, `disable_eviction`, or
     ///   `debug_get_evictor_thread`.
-    /// - The current thread does not hold `self.lock` or `self.eviction_lock`, and is not the
-    ///   eviction thread itself.
+    /// - The current thread is not the eviction thread itself and does not hold `self.lock`,
+    ///   `self.eviction_lock`, or any lock that eviction may acquire (such as VMO, aspace,
+    ///   `PageQueues`, or `AccessedScannerLock`).
     pub unsafe fn disable_eviction(&self) {
         let eviction_thread: ThreadPtr;
         {
             // Grab the lock and update any state. We cannot actually wait for the eviction thread
-            // to complete whilst the lock is held, however.
-            ksync::lock!(let _guard = self.lock_lock(source_tag!()));
+            // or any in-flight synchronous eviction whilst `self.lock` is held.
+            ksync::lock!(let mut guard = self.lock_lock(source_tag!()));
             // It's an error to call this in parallel with another `disable_eviction` call.
             assert!(!self.eviction_thread_exiting.load(Ordering::SeqCst));
             // SAFETY: By the `eviction_thread` field invariant and the caller's guarantee of no
@@ -572,24 +574,30 @@ impl Evictor {
             let Some(thread) =
                 (unsafe { ThreadPtr::from_raw(self.eviction_thread.load(Ordering::Relaxed)) })
             else {
+                debug_assert!(!*guard.eviction_enabled());
                 return;
             };
             eviction_thread = thread;
+            // Clear `eviction_enabled` before releasing `self.lock` so in-flight passes in
+            // `evict_page_queues` exit promptly and new synchronous callers cannot start.
+            *guard.as_mut().eviction_enabled_mut() = false;
             self.eviction_thread_exiting.store(true, Ordering::SeqCst);
             self.eviction_signal.signal();
         }
-        // Now with the lock dropped wait for the thread to complete. Use a locally cached copy of
-        // the pointer so that even if the scanner performs a concurrent `enable_eviction` call
-        // we should not crash or have races, although the eviction thread may fail to join.
+        // Now with the lock dropped wait for the thread to complete.
         // SAFETY: `eviction_thread` is a valid live kernel thread that has been signaled to exit
         // and has not been joined yet.
         let res = unsafe { eviction_thread.join(InstantMono::INFINITE) };
         debug_assert_eq!(res, Ok(0));
+        // Drain any in-flight synchronous `evict_page_queues` pass that entered before
+        // `eviction_enabled` became `false`. Callers acquiring `eviction_lock` afterwards observe
+        // `eviction_enabled == false` under `self.lock` and return immediately.
         {
-            ksync::lock!(let mut guard = self.lock_lock(source_tag!()));
-            // Now update the state to indicate that eviction is disabled.
+            ksync::lock!(let _evict_guard = self.lock_eviction_lock());
+        }
+        {
+            ksync::lock!(let _guard = self.lock_lock(source_tag!()));
             self.eviction_thread.store(core::ptr::null_mut(), Ordering::Relaxed);
-            *guard.as_mut().eviction_enabled_mut() = false;
             self.eviction_thread_exiting.store(false, Ordering::SeqCst);
         }
     }
@@ -830,18 +838,13 @@ impl Evictor {
             return EvictionResult::default();
         }
 
-        // Helper to read the total_evicted counts under the lock.
-        let read_counts = || {
-            ksync::lock!(let guard = self.lock_eviction_lock());
-            *guard.total_evicted()
-        };
-
         // Take a snapshot of the eviction counts at the beginning of our attempts.
-        let starting_counts = read_counts();
+        let starting_counts =
+            ksync::with_lock(self.lock_eviction_lock(), |guard| *guard.total_evicted());
         let starting_non_loaned = starting_counts.non_loaned_total();
 
         let mut free_target_reached = false;
-        loop {
+        let ending_counts = loop {
             // Lock the eviction attempts so that we don't overshoot the free pages target.
             ksync::lock!(let mut evict_guard = self.lock_eviction_lock());
 
@@ -862,7 +865,7 @@ impl Evictor {
             }
             if pages_to_free == 0 {
                 // The targets have been met. No more eviction is required right now.
-                break;
+                break *evict_guard.total_evicted();
             }
 
             // Cap the number of pages to free so that we do not monopolize the eviction_lock,
@@ -879,13 +882,18 @@ impl Evictor {
             // Should we fail to free any pages then we give up and consider the eviction request
             // complete.
             if pages_freed.non_loaned_total() == 0 {
-                break;
+                break *evict_guard.total_evicted();
             }
             *evict_guard.as_mut().total_evicted_mut() += pages_freed;
-        }
+            // Exit before releasing `eviction_lock` if eviction was disabled mid-pass so we do not
+            // re-acquire `eviction_lock` after `disable_eviction` returns or resume if re-enabled.
+            if !self.is_eviction_enabled() {
+                break *evict_guard.total_evicted();
+            }
+        };
 
         // Return the difference of the current eviction counts compared to when we started.
-        EvictionResult { counts: read_counts() - starting_counts, free_target_reached }
+        EvictionResult { counts: ending_counts - starting_counts, free_target_reached }
     }
 
     // Evict the requested number of `target_pages` from vmos by querying the page queues. The
@@ -948,6 +956,12 @@ impl Evictor {
                         counts.compressed += num_pages;
                     }
                 }
+            }
+
+            // Re-check after each step so `disable_eviction` stops an in-flight (including
+            // uncapped OOM) pass promptly instead of waiting for `target_pages` or exhaustion.
+            if counts.non_loaned_total() < target_pages && !self.is_eviction_enabled() {
+                break;
             }
         }
 
@@ -1018,6 +1032,10 @@ impl Evictor {
 #[cfg(ktest)]
 #[unittest::suite(name = "evictor_rust")]
 mod tests {
+    use crate::kernel::deadline::{Deadline, TimerSlack};
+    use crate::kernel::event::Event;
+    use crate::kernel::thread::{self, ThreadPtr};
+    use crate::platform_rs::timer::{DurationMono, InstantMono};
     use crate::vm::evictor::{
         EvictedPageCounts, EvictionLevel, EvictionTarget, Evictor, FreePagesFunction, Output,
         ReclaimFunction, TriggerReason,
@@ -1026,10 +1044,13 @@ mod tests {
     use crate::vm::vm_cow_pages::{VmCowReclaimSuccess, VmCowReclaimType};
     use crate::vm_unittests::test_helper::TestRand;
     use core::convert::Infallible;
+    use core::ffi::c_void;
+    use core::mem::DropGuard;
     use core::sync::atomic::{AtomicU64, Ordering};
-    use pin_init::{PinInit, pin_data, stack_pin_init};
+    use pin_init::{PinInit, pin_data, pin_init, stack_pin_init};
     use rand::Rng;
-    use unittest::{assert_eq, expect_eq, expect_ge};
+    use unittest::{assert_eq, expect_eq, expect_ge, expect_true, unwrap_ok};
+    use zx_status::Status;
 
     struct TestPmmNodeState {
         free_pages: AtomicU64,
@@ -1586,5 +1607,164 @@ mod tests {
             stats_after_non_oom.discarded_oom + oom_result.counts.discardable
         );
         expect_eq!(stats_after_oom.discarded_other, stats_after_non_oom.discarded_other);
+    }
+
+    /// Test that `disable_eviction` stops and waits for an in-flight synchronous eviction pass.
+    #[test]
+    fn evictor_disable_drains_synchronous_test() {
+        #[pin_data]
+        struct ReclaimState {
+            #[pin]
+            entered: Event,
+            #[pin]
+            release: Event,
+            reclaim_calls: AtomicU64,
+        }
+
+        #[derive(Copy, Clone)]
+        struct ReclaimStatePtr(*const ReclaimState);
+
+        // SAFETY: `ReclaimState` only contains `Event`s and an atomic counter (all `Send + Sync`),
+        // so concurrent shared access across threads is sound while the pointee remains live.
+        unsafe impl Send for ReclaimStatePtr {}
+        // SAFETY: Same as `Send` above.
+        unsafe impl Sync for ReclaimStatePtr {}
+
+        impl ReclaimStatePtr {
+            /// # Safety
+            ///
+            /// `self.0` must point to a live, initialized `ReclaimState` for `'a`, with no
+            /// concurrent mutable borrow of that `ReclaimState`.
+            unsafe fn as_ref<'a>(self) -> &'a ReclaimState {
+                // SAFETY: Guaranteed by caller.
+                unsafe { &*self.0 }
+            }
+        }
+
+        struct DisableArgs<'a> {
+            evictor: &'a Evictor,
+            disable_done: &'a Event,
+        }
+
+        extern "C" fn evict_entry(arg: *mut c_void) -> i32 {
+            // SAFETY: `arg` was created via `core::ptr::from_ref` from a live, initialized
+            // `Evictor` that stays live and free of `&mut` borrows until `evict_guard` joins this
+            // thread.
+            let evictor = unsafe { &*arg.cast_const().cast::<Evictor>() };
+            let _ = evictor.evict_synchronous(
+                10 * page::SIZE as u64,
+                0,
+                EvictionLevel::IncludeNewest,
+                Output::NoPrint,
+                TriggerReason::OOM,
+            );
+            0
+        }
+
+        extern "C" fn disable_entry(arg: *mut c_void) -> i32 {
+            // SAFETY: `arg` was created via `core::ptr::from_ref` from a live, initialized
+            // `DisableArgs` that stays live until `disable_guard` joins this thread.
+            let args = unsafe { &*arg.cast_const().cast::<DisableArgs<'_>>() };
+            // SAFETY: Sole `disable_eviction` call while `args.evictor` is enabled (no concurrent
+            // `enable_eviction`, `disable_eviction`, or `debug_get_evictor_thread`), this thread is
+            // not the eviction thread, and it holds no locks.
+            unsafe { args.evictor.disable_eviction() };
+            args.disable_done.signal();
+            0
+        }
+
+        let _scanner_disable = AutoVmScannerDisable::new();
+        stack_pin_init!(let state = pin_init!(ReclaimState {
+            entered <- Event::init_unsignaled(),
+            release <- Event::init_unsignaled(),
+            reclaim_calls: AtomicU64::new(0),
+        }));
+        let state_ptr = ReclaimStatePtr(core::ptr::from_ref(&*state));
+        let reclaim_fn = ReclaimFunction::new(move |_, _| {
+            // SAFETY: `state_ptr` was derived after `stack_pin_init!` finished initializing
+            // `state`. Reverse stack drop order joins both helper threads and drops `evictor`
+            // (stopping `eviction-thread` and dropping this callback) before `state`, and `state`
+            // is never mutably borrowed again until drop.
+            let state = unsafe { state_ptr.as_ref() };
+            if state.reclaim_calls.fetch_add(1, Ordering::Relaxed) == 0 {
+                state.entered.signal();
+                let _ = state.release.wait_infinite();
+            }
+            Some(Ok(VmCowReclaimSuccess {
+                type_: VmCowReclaimType::Evict,
+                num_pages: 1,
+                num_loaned_pages: 0,
+            }))
+        });
+        let free_fn = FreePagesFunction::new(|| 0);
+        stack_pin_init!(let evictor = Evictor::init_for_test(reclaim_fn, free_fn));
+        // SAFETY: `evictor` is pinned on the stack and remains valid until `disable_eviction` or
+        // `drop` completes, no concurrent `enable_eviction`, `disable_eviction`, or
+        // `debug_get_evictor_thread` calls occur, and no locks are held.
+        unsafe { evictor.enable_eviction(false) };
+        stack_pin_init!(let disable_done = Event::init_unsignaled());
+
+        let guard_thread = |t: ThreadPtr| {
+            DropGuard::new(t, |t: ThreadPtr| {
+                // Signal `release` before joining so early teardown cannot deadlock on
+                // `evict_entry`.
+                state.release.signal();
+                // SAFETY: `t` was spawned and resumed by `thread::spawn`, has not been joined,
+                // detached, or forgotten, and is not the current thread.
+                let _ = unsafe { t.join(InstantMono::INFINITE) };
+            })
+        };
+
+        // SAFETY: `evict_entry` expects a pointer to `evictor`, and `evict_guard` ensures the
+        // thread is released and joined before `evictor` is dropped.
+        let evict_thread = unwrap_ok!(unsafe {
+            thread::spawn(
+                c"evict-sync-test".as_ptr(),
+                evict_entry,
+                core::ptr::from_ref(&*evictor).cast_mut().cast(),
+            )
+        });
+        let evict_guard = guard_thread(evict_thread);
+        let _ = state.entered.wait_infinite();
+
+        let disable_args = DisableArgs { evictor: &evictor, disable_done: &disable_done };
+        // SAFETY: `disable_entry` expects a pointer to `disable_args`, and `disable_guard` ensures
+        // the thread is joined before `disable_args` is dropped.
+        let disable_thread = unwrap_ok!(unsafe {
+            thread::spawn(
+                c"evict-disable-test".as_ptr(),
+                disable_entry,
+                core::ptr::from_ref(&disable_args).cast_mut().cast(),
+            )
+        });
+        let disable_guard = guard_thread(disable_thread);
+
+        // `disable_eviction` must stay blocked while `evict_entry` is inside `reclaim_fn`.
+        let wait_res = disable_done
+            .wait(&Deadline::after_mono(DurationMono::from_millis(20), TimerSlack::none()));
+        expect_true!(wait_res == Err(Status::TIMED_OUT));
+
+        state.release.signal();
+        let _ = disable_done.wait_infinite();
+        drop(disable_guard);
+        drop(evict_guard);
+
+        expect_true!(disable_done.is_signaled());
+        expect_eq!(state.reclaim_calls.load(Ordering::Relaxed), 1);
+        expect_eq!(
+            ksync::with_lock(evictor.lock_eviction_lock(), |g| g.total_evicted().pager_backed),
+            1
+        );
+
+        // Subsequent synchronous eviction calls observe `eviction_enabled == false`.
+        let after = evictor.evict_synchronous(
+            10 * page::SIZE as u64,
+            0,
+            EvictionLevel::IncludeNewest,
+            Output::NoPrint,
+            TriggerReason::OOM,
+        );
+        expect_eq!(after.counts.non_loaned_total(), 0);
+        expect_eq!(state.reclaim_calls.load(Ordering::Relaxed), 1);
     }
 }

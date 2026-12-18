@@ -197,8 +197,8 @@ extern "C" fn scanner_request_thread(_arg: *mut c_void) -> i32 {
         if (op & SCANNER_OP_DISABLE) != 0 {
             op &= !SCANNER_OP_DISABLE;
             // Make sure no eviction is happening either.
-            // SAFETY: The scanner thread serializes `enable_eviction` and `disable_eviction` calls
-            // and is not the eviction thread.
+            // SAFETY: The scanner thread serializes `enable_eviction` and `disable_eviction` calls,
+            // is not the eviction thread, and holds no locks.
             unsafe {
                 pmm::evictor().disable_eviction();
             }
