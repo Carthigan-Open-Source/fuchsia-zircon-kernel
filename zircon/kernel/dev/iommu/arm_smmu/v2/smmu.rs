@@ -1206,7 +1206,7 @@ impl SmmuV2 {
         const UNIT_TEST_FAKE_REG_WORDS: usize =
             TEST_REG_PAGES * (PAGE_SIZE_USIZE / core::mem::size_of::<u64>());
 
-        let fake_regs = Box::<[u64]>::try_new_zeroed_slice(UNIT_TEST_FAKE_REG_WORDS)
+        let fake_regs = Box::<[u64]>::try_new_zeroed_init_slice(UNIT_TEST_FAKE_REG_WORDS)
             .map_err(|_| Status::NO_MEMORY)?;
         let raw_regs = Box::into_non_null(fake_regs);
         let mut free_raw_regs = zr::defer(|| {

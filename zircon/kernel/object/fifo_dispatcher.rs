@@ -111,8 +111,10 @@ impl FifoDispatcher {
         let holder0 = PeerHolder::<Self>::create().map_err(|_| Status::NO_MEMORY)?;
         let holder1 = holder0.clone();
 
-        let data0 = Box::<[u8]>::try_new_zeroed_slice(total_size).map_err(|_| Status::NO_MEMORY)?;
-        let data1 = Box::<[u8]>::try_new_zeroed_slice(total_size).map_err(|_| Status::NO_MEMORY)?;
+        let data0 =
+            Box::<[u8]>::try_new_zeroed_init_slice(total_size).map_err(|_| Status::NO_MEMORY)?;
+        let data1 =
+            Box::<[u8]>::try_new_zeroed_init_slice(total_size).map_err(|_| Status::NO_MEMORY)?;
 
         let create_single = |holder: RefPtr<PeerHolder<Self>>,
                              data: Box<[u8]>|

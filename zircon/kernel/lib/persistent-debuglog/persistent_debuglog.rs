@@ -995,7 +995,8 @@ mod tests {
             if new_capacity == 0 {
                 return None;
             }
-            let storage = kalloc::Box::<[u8]>::try_new_zeroed_slice(new_capacity as usize).ok()?;
+            let storage =
+                kalloc::Box::<[u8]>::try_new_zeroed_init_slice(new_capacity as usize).ok()?;
             Some(Self { storage: kalloc::Box::into_non_null(storage), capacity: new_capacity })
         }
 

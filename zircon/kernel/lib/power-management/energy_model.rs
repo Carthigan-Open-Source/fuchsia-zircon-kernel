@@ -1635,7 +1635,7 @@ pub fn set_rate_limits(cpu_mask_in: u64, min_rate: u64, max_rate: u64) -> Result
         return Ok(());
     }
 
-    let mut limits = Box::<[zx_cpu_perf_limit_t]>::try_new_zeroed_slice(cpu_count)
+    let mut limits = Box::<[zx_cpu_perf_limit_t]>::try_new_zeroed_init_slice(cpu_count)
         .map_err(|_| Status::NO_MEMORY)?;
 
     for i in 0..cpu_count {

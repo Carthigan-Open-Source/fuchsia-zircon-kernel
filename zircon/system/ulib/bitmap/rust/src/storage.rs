@@ -51,7 +51,7 @@ impl Storage for DefaultStorage {
     fn allocate(&mut self, size: usize) -> Result<(), Status> {
         let usize_size = core::mem::size_of::<usize>();
         let num_elements = size.div_ceil(usize_size);
-        let new_storage = kalloc::Box::<[usize]>::try_new_zeroed_slice(num_elements)
+        let new_storage = kalloc::Box::<[usize]>::try_new_zeroed_init_slice(num_elements)
             .map_err(|_| Status::NO_MEMORY)?;
         self.storage = new_storage;
         Ok(())

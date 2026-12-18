@@ -273,7 +273,7 @@ unsafe extern "C" fn run_unittests(argc: c_int, argv: *const CmdArgs, _flags: u3
         return -1;
     };
     let num_tests = if run_all { testcases.len() } else { 1 };
-    let mut failed: Box<[usize]> = match Box::try_new_zeroed_slice(num_tests) {
+    let mut failed: Box<[usize]> = match Box::try_new_zeroed_init_slice(num_tests) {
         Ok(b) => b,
         Err(_) => {
             kprintln!("failed to allocate memory for test results");

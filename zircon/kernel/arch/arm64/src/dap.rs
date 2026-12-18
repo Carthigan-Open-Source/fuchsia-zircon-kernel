@@ -229,7 +229,8 @@ fn arm_dap_init(_level: LkInitLevel) {
     // allocate a list of parsed dap structures, to be filled in by each cpu as they run their init
     // hook
     {
-        let Ok(dp) = kalloc::Box::<[DebugPort]>::try_new_zeroed_slice(arch_max_num_cpus() as usize)
+        let Ok(dp) =
+            kalloc::Box::<[DebugPort]>::try_new_zeroed_init_slice(arch_max_num_cpus() as usize)
         else {
             return;
         };

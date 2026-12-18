@@ -1670,7 +1670,7 @@ impl ProcessDispatcher {
         ksync::lock!(let guard = self.state().lock_lock());
         let n = guard.thread_list().iter().count();
         let mut threads =
-            Box::<[zx_koid_t]>::try_new_zeroed_slice(n).map_err(|_| Status::NO_MEMORY)?;
+            Box::<[zx_koid_t]>::try_new_zeroed_init_slice(n).map_err(|_| Status::NO_MEMORY)?;
         let mut i = 0;
         for thread in guard.thread_list().iter() {
             threads[i] = thread.get_koid();

@@ -1014,7 +1014,7 @@ impl WakeEvent {
                     pending_guard.as_mut().call_unlocked(|| {
                         if entry_side_buffer_len > 0 {
                             if let Ok(buf) =
-                                Box::<[zx_wake_source_report_entry_t]>::try_new_zeroed_slice(
+                                Box::<[zx_wake_source_report_entry_t]>::try_new_zeroed_init_slice(
                                     entry_side_buffer_len,
                                 )
                             {

@@ -386,8 +386,8 @@ impl<'a> VDsoMutator<'a> {
         assert!(fill_size.is_multiple_of(size_of::<Insn>()));
         fill_size /= size_of::<Insn>();
         if fill_size > self.trap_fill.len() {
-            let mut trap_fill =
-                Box::<[Insn]>::try_new_zeroed_slice(fill_size).expect("trap_fill alloc failed");
+            let mut trap_fill = Box::<[Insn]>::try_new_zeroed_init_slice(fill_size)
+                .expect("trap_fill alloc failed");
             for slot in &mut *trap_fill {
                 *slot = TRAP_FILL;
             }

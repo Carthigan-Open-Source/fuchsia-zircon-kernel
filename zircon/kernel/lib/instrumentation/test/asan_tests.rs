@@ -118,7 +118,7 @@ mod tests {
         const SIZES: [usize; 12] = [1, 2, 3, 5, 7, 8, 9, 11, 15, 16, 17, 19];
 
         const BUF_SZ: usize = 1024;
-        let buf = unwrap_ok!(Box::<[u8]>::try_new_zeroed_slice(BUF_SZ));
+        let buf = unwrap_ok!(Box::<[u8]>::try_new_zeroed_init_slice(BUF_SZ));
         let bufptr = buf.as_ptr().addr();
         let _unpoison = zr::defer(|| {
             // SAFETY: `buf` outlives `_unpoison` and is backed by KASAN shadow memory.
@@ -141,7 +141,7 @@ mod tests {
     #[test]
     fn test_poisoning_heap_partial() {
         const BUF_SZ: usize = 128;
-        let buf = unwrap_ok!(Box::<[u8]>::try_new_zeroed_slice(BUF_SZ));
+        let buf = unwrap_ok!(Box::<[u8]>::try_new_zeroed_init_slice(BUF_SZ));
         let bufptr = buf.as_ptr().addr();
         let _unpoison = zr::defer(|| {
             // SAFETY: `buf` outlives `_unpoison` and is backed by KASAN shadow memory.
@@ -167,7 +167,7 @@ mod tests {
     #[test]
     fn unaligned_poison() {
         const BUF_SZ: usize = 128;
-        let buf = unwrap_ok!(Box::<[u8]>::try_new_zeroed_slice(BUF_SZ));
+        let buf = unwrap_ok!(Box::<[u8]>::try_new_zeroed_init_slice(BUF_SZ));
         let bufptr = buf.as_ptr().addr();
         let _unpoison = zr::defer(|| {
             // SAFETY: `buf` outlives `_unpoison` and is backed by KASAN shadow memory.
@@ -229,7 +229,7 @@ mod tests {
     #[test]
     fn small_poison() {
         const BUF_SZ: usize = 128;
-        let buf = unwrap_ok!(Box::<[u8]>::try_new_zeroed_slice(BUF_SZ));
+        let buf = unwrap_ok!(Box::<[u8]>::try_new_zeroed_init_slice(BUF_SZ));
         let bufptr = buf.as_ptr().addr();
         let _unpoison = zr::defer(|| {
             // SAFETY: `buf` outlives `_unpoison` and is backed by KASAN shadow memory.

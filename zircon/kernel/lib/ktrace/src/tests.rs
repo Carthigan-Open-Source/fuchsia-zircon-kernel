@@ -442,7 +442,7 @@ mod ktrace_tests {
         assert_ok!(ktrace.control_impl(KTRACE_ACTION_REWIND, 0));
         assert_true!(assert_control_state(&ktrace, page_u32, false, false, 0));
 
-        let mut page_buf = unwrap_some!(Box::<[u8]>::try_new_zeroed_slice(page::SIZE).ok());
+        let mut page_buf = unwrap_some!(Box::<[u8]>::try_new_zeroed_init_slice(page::SIZE).ok());
         page_buf.fill(0xff);
 
         assert_ok!(ktrace.control_impl(KTRACE_ACTION_START, KTRACE_GRP_META));
@@ -495,7 +495,7 @@ mod ktrace_tests {
             Status::INVALID_ARGS
         );
 
-        let mut src = unwrap_some!(Box::<[u8]>::try_new_zeroed_slice(total_bufsize).ok());
+        let mut src = unwrap_some!(Box::<[u8]>::try_new_zeroed_init_slice(total_bufsize).ok());
         let full_header = make_record_header(RecordType::Metadata, (page::SIZE / 8) as u16);
         for cpu in 0..num_cpus {
             let base = cpu * page::SIZE;
@@ -607,11 +607,11 @@ mod ktrace_tests {
             })
         };
 
-        let mut src = unwrap_some!(Box::<[u8]>::try_new_zeroed_slice(page::SIZE).ok());
+        let mut src = unwrap_some!(Box::<[u8]>::try_new_zeroed_init_slice(page::SIZE).ok());
         for (i, b) in src.iter_mut().enumerate() {
             *b = (i.wrapping_mul(17) ^ 0xa5) as u8;
         }
-        let mut dst = unwrap_some!(Box::<[u8]>::try_new_zeroed_slice(page::SIZE).ok());
+        let mut dst = unwrap_some!(Box::<[u8]>::try_new_zeroed_init_slice(page::SIZE).ok());
 
         for (action, drain) in [
             (Action::Write, false),
@@ -869,7 +869,7 @@ mod ktrace_tests {
         let t_after = KTrace::timestamp().0 as u64;
 
         let mut words_buf =
-            unwrap_some!(Box::<[u64]>::try_new_zeroed_slice((percpu_size as usize) / 8).ok());
+            unwrap_some!(Box::<[u64]>::try_new_zeroed_init_slice((percpu_size as usize) / 8).ok());
         let buffers = unwrap_some!(ktrace.buffers());
         // SAFETY: Test-local `ktrace` has no concurrent consumers.
         let words = unwrap_ok!(unsafe { read_test_words(&buffers[target_cpu], &mut words_buf) });

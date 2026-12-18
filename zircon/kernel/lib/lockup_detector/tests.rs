@@ -389,7 +389,8 @@ mod lockup_detector_tests {
     /// `try_dump_with_active_thread_to` fails fast when `queue_lock_` is held.
     #[test]
     fn try_dump_scheduler_when_queue_lock_held() {
-        let mut dump_buf: kalloc::Box<[u8]> = unwrap_ok!(kalloc::Box::try_new_zeroed_slice(4096));
+        let mut dump_buf: kalloc::Box<[u8]> =
+            unwrap_ok!(kalloc::Box::try_new_zeroed_init_slice(4096));
 
         const SELF_HELD_TIMEOUT_NS: i64 = zx_msec(500);
         let (
@@ -667,7 +668,7 @@ mod lockup_detector_tests {
                 // Allocate output buffer before wedging `target_cpu` so we never block on
                 // `TheHeapLock` while `target_cpu` holds `queue_lock_` with interrupts disabled.
                 let mut buf: kalloc::Box<[u8]> =
-                    unwrap_ok!(kalloc::Box::try_new_zeroed_slice(4096));
+                    unwrap_ok!(kalloc::Box::try_new_zeroed_init_slice(4096));
 
                 // SAFETY: Kernel unit tests run on a live thread after `LK_INIT_LEVEL_THREADING`
                 // with no locks or `ChainLockTransaction` held.

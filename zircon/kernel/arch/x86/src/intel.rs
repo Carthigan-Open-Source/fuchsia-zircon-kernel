@@ -231,7 +231,8 @@ mod tests {
     fn test_x64_intel_ucode_loader() {
         // x86_intel_check_microcode_patch checks if a microcode patch is suitable for a particular
         // CPU. Test that its match logic works for various CPUs and conditions we commonly use.
-        let mut fake_patch = kalloc::Box::<[u32]>::try_new_zeroed_slice(512).unwrap();
+        let mut fake_patch =
+            unittest::unwrap_ok!(kalloc::Box::<[u32]>::try_new_zeroed_init_slice(512));
         let mut fake_msrs = FakeMsrAccess::default();
         fake_msrs.msrs[0] = FakeMsr {
             index: X86_MSR_IA32_PLATFORM_ID,
@@ -317,7 +318,8 @@ mod tests {
             static DATA: TestDataSet = TestDataSet::EMPTY;
             let cpu = FakeCpuId::new(&DATA);
             let mut msrs = FakeWriteMsr::default();
-            let mut fake_patch = kalloc::Box::<[u32]>::try_new_zeroed_slice(512).unwrap();
+            let mut fake_patch =
+                unittest::unwrap_ok!(kalloc::Box::<[u32]>::try_new_zeroed_init_slice(512));
 
             // Expect that a patch == current patch is not loaded.
             // SAFETY: Guarded by physical Intel x86-64 host check in ring 0.

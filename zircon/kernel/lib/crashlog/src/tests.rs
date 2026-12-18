@@ -38,7 +38,7 @@ mod crashlog_tests {
     #[test]
     fn no_crash_test() {
         let mut buffer =
-            unwrap_some!(kalloc::Box::<[u8]>::try_new_zeroed_slice(LARGE_BUFFER_SIZE).ok());
+            unwrap_some!(kalloc::Box::<[u8]>::try_new_zeroed_init_slice(LARGE_BUFFER_SIZE).ok());
 
         // NoCrash should currently produce no crash payload at all.
         let len = crashlog_to_string(&mut buffer, ZirconCrashReason::NoCrash as u32);
@@ -49,7 +49,7 @@ mod crashlog_tests {
     #[test]
     fn panic_wdt_test() {
         let mut buffer =
-            unwrap_some!(kalloc::Box::<[u8]>::try_new_zeroed_slice(LARGE_BUFFER_SIZE).ok());
+            unwrap_some!(kalloc::Box::<[u8]>::try_new_zeroed_init_slice(LARGE_BUFFER_SIZE).ok());
 
         // Panic and SoftwareWatchdog reasons should produce all of the sections.
         const REASONS: [ZirconCrashReason; 2] =
@@ -87,7 +87,7 @@ mod crashlog_tests {
     #[test]
     fn oom_root_job_test() {
         let mut buffer =
-            unwrap_some!(kalloc::Box::<[u8]>::try_new_zeroed_slice(LARGE_BUFFER_SIZE).ok());
+            unwrap_some!(kalloc::Box::<[u8]>::try_new_zeroed_init_slice(LARGE_BUFFER_SIZE).ok());
 
         // OOM and UserspaceRootJobTermination reasons should produce all of the
         // sections, except for the debugging context and panic buffer.
@@ -126,7 +126,7 @@ mod crashlog_tests {
     #[test]
     fn unknown_test() {
         let mut buffer =
-            unwrap_some!(kalloc::Box::<[u8]>::try_new_zeroed_slice(LARGE_BUFFER_SIZE).ok());
+            unwrap_some!(kalloc::Box::<[u8]>::try_new_zeroed_init_slice(LARGE_BUFFER_SIZE).ok());
 
         // Unknown reasons should include just the banner.
         const REASONS: [u32; 2] = [ZirconCrashReason::Unknown as u32, 0xbaadf00d];
@@ -211,7 +211,7 @@ mod crashlog_tests {
         const NOTE: &[u8] = b"DEBUG UART SUSPENDED";
 
         let mut buffer =
-            unwrap_some!(kalloc::Box::<[u8]>::try_new_zeroed_slice(LARGE_BUFFER_SIZE).ok());
+            unwrap_some!(kalloc::Box::<[u8]>::try_new_zeroed_init_slice(LARGE_BUFFER_SIZE).ok());
 
         // Not suspended, so there should be no note.
         let len = crashlog_to_string(&mut buffer, ZirconCrashReason::Panic as u32);

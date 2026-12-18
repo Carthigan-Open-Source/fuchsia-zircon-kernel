@@ -187,7 +187,7 @@ pub fn sys_system_get_performance_info(
     match topic {
         ZX_CPU_PERF_SCALE => {
             let mut info =
-                kalloc::Box::<[zx_cpu_performance_info_t]>::try_new_zeroed_slice(info_count)
+                kalloc::Box::<[zx_cpu_performance_info_t]>::try_new_zeroed_init_slice(info_count)
                     .map_err(|_| Status::NO_MEMORY)?;
             // SAFETY: `info.len() == info_count == num_cpus` and no scheduler queue lock is held
             // on the syscall entry path.
@@ -198,7 +198,7 @@ pub fn sys_system_get_performance_info(
         }
         ZX_CPU_DEFAULT_PERF_SCALE => {
             let mut info =
-                kalloc::Box::<[zx_cpu_performance_info_t]>::try_new_zeroed_slice(info_count)
+                kalloc::Box::<[zx_cpu_performance_info_t]>::try_new_zeroed_init_slice(info_count)
                     .map_err(|_| Status::NO_MEMORY)?;
             // SAFETY: `info.len() == info_count == num_cpus` and no scheduler queue lock is held
             // on the syscall entry path.
@@ -208,8 +208,9 @@ pub fn sys_system_get_performance_info(
             Ok(())
         }
         ZX_CPU_PERF_LIMIT => {
-            let mut info = kalloc::Box::<[zx_cpu_perf_limit_t]>::try_new_zeroed_slice(info_count)
-                .map_err(|_| Status::NO_MEMORY)?;
+            let mut info =
+                kalloc::Box::<[zx_cpu_perf_limit_t]>::try_new_zeroed_init_slice(info_count)
+                    .map_err(|_| Status::NO_MEMORY)?;
             // SAFETY: `info.len() == info_count == num_cpus` and no scheduler queue lock is held
             // on the syscall entry path.
             unsafe { Scheduler::get_processing_limits(&mut info) };

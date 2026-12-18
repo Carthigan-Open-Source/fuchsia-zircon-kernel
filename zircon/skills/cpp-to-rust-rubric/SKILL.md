@@ -156,8 +156,8 @@ zr::static_assert!(core::mem::align_of::<PortedStruct>() == 8);
 - Kernel code must **never** use standard `alloc::boxed::Box` or collections
   that panic on OOM.
 - Use `kalloc::Box::try_new(val)` for single values.
-- Use `kalloc::Box::<[T]>::try_new_zeroed_slice(len)` for slices of `FromZeros`
-  types; the slice it returns is already initialized. Otherwise use
+- Use `kalloc::Box::<[T]>::try_new_zeroed_init_slice(len)` for slices of
+  `FromZeros` types; the slice it returns is already initialized. Otherwise use
   `try_new_uninit_slice(len)` and `assume_init()` once every element is written.
 - Use `try_grow(&mut slice, new_len)` and `unsafe { try_shrink(&mut slice,
   new_len) }` for resizing slices.
@@ -168,7 +168,7 @@ zr::static_assert!(core::mem::align_of::<PortedStruct>() == 8);
 ```rust
 let my_box = kalloc::Box::try_new(42u32).map_err(|_| Status::NO_MEMORY)?;
 let slice =
-    kalloc::Box::<[u32]>::try_new_zeroed_slice(10).map_err(|_| Status::NO_MEMORY)?;
+    kalloc::Box::<[u32]>::try_new_zeroed_init_slice(10).map_err(|_| Status::NO_MEMORY)?;
 ```
 
 ### 3.3. Pointer Safety, `NonNull`, & Strict Provenance

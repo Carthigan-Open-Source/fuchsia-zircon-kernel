@@ -516,7 +516,7 @@ impl PerCpu {
         // Compute the processing rate of each CPU.
         {
             if let Ok(mut performance_class) =
-                kalloc::Box::<[u8]>::try_new_zeroed_slice(processor_count)
+                kalloc::Box::<[u8]>::try_new_zeroed_init_slice(processor_count)
             {
                 let mut max_performance_class: u8 = 0;
                 for i in 0..(processor_count as cpu_num_t) {

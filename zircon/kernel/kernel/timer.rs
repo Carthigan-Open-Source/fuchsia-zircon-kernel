@@ -2082,7 +2082,7 @@ unsafe extern "C" fn cmd_timers(
 
     // allocate a buffer to dump the timer queue into to avoid reentrancy issues with the
     // timer spinlock
-    let Ok(mut buf) = kalloc::Box::<[u8]>::try_new_zeroed_slice(timer_buffer_size) else {
+    let Ok(mut buf) = kalloc::Box::<[u8]>::try_new_zeroed_init_slice(timer_buffer_size) else {
         return Status::NO_MEMORY.into_raw();
     };
 
@@ -2331,7 +2331,7 @@ mod tests {
         assert_true!(timers.is_ok());
         let Ok(timers) = timers else { return false };
         const BUFFER_SIZE: usize = 4096;
-        let buffer = kalloc::Box::<[u8]>::try_new_zeroed_slice(BUFFER_SIZE);
+        let buffer = kalloc::Box::<[u8]>::try_new_zeroed_init_slice(BUFFER_SIZE);
         assert_true!(buffer.is_ok());
         let Ok(mut buffer) = buffer else { return false };
         // Fill the buffer with a pattern so we can detect overflow.

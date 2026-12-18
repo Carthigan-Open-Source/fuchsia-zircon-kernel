@@ -356,7 +356,7 @@ fn bench_cset_wide() {
 
 #[inline(never)]
 fn bench_memcpy() {
-    let Ok(mut buf) = kalloc::Box::<[u8]>::try_new_zeroed_slice(BUFSIZE) else {
+    let Ok(mut buf) = kalloc::Box::<[u8]>::try_new_zeroed_init_slice(BUFSIZE) else {
         tracef!("error: calloc failed\n");
         return;
     };
