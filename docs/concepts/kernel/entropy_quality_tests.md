@@ -86,28 +86,28 @@ test suite.
 Some of our entropy sources are read during boot, before userspace is started.
 To test these entropy sources in a realistic environment, we run the tests
 during boot. The relevant code is in
-`kernel/lib/crypto/entropy/quality\_test.cpp`, but the basic idea is that the
-kernel allocates a large static buffer to hold test data during early boot
+`//zircon/kernel/lib/crypto/entropy/quality_test.rs`, and the basic idea is that
+the kernel allocates a large static buffer to hold test data during early boot
 (before the VMM is up, so before it's possible to allocate a VMO). Later on, the
-data is copied into a VMO, and the VMO is passed to userboot and devmgr, where
-it's presented as a pseudo-file at `/boot/kernel/debug/entropy.bin`. Userspace
-apps can read this file and export the data (by copying to persistent storage or
-using the network, for example).
+data is copied into a VMO, and userboot forwards it to component manager, which
+presents it as a pseudo-file at `/boot/kernel/debug/entropy.bin`. Userspace tools
+can read this file and export the data for offline analysis.
 
 ### Boot-time tests: building
 
 Since the boot-time entropy test requires that a large block of memory be
 permanently reserved (for the temporary, pre-VMM buffer), we don't usually build
-the entropy test mode into the kernel. The tests are enabled by passing the
-`ENABLE_ENTROPY_COLLECTOR_TEST` flag at build time, e.g. by adding the line
+the entropy test mode into the kernel. The tests are enabled by passing
+`ENABLE_ENTROPY_COLLECTOR_TEST=1` in `kernel_extra_defines` via `fx set`:
 
-```
-EXTERNAL_DEFINES += ENABLE_ENTROPY_COLLECTOR_TEST=1
+```posix-terminal
+fx set <product>.<board> --args='kernel_extra_defines=["ENABLE_ENTROPY_COLLECTOR_TEST=1"]'
 ```
 
-to `local.mk`. Currently, there's also a build-time constant,
-`ENTROPY_COLLECTOR_TEST_MAXLEN`, which (if provided) is the size of the
-statically allocated buffer. The default value if unspecified is 1MiB.
+You can also pass `ENTROPY_COLLECTOR_TEST_MAXLEN=<bytes>` in
+`kernel_extra_defines` to override the statically allocated sample buffer size
+(default 1 MiB), or `JITTERENTROPY_MEM_SIZE=<bytes>` to override
+jitterentropy's working memory buffer size (default 64 KiB).
 
 ### Boot-time tests: configuring
 
@@ -125,7 +125,7 @@ The boot-time tests will run automatically during boot, as long as the correct
 kernel cmdlines are passed (if there are problems with the cmdlines, error
 messages will be printed instead). The tests run just before the first stage of
 RNG seeding, which happens at LK\_INIT\_LEVEL\_PLATFORM\_EARLY, shortly before
-the heap the VMM are brought up. If running a large test, boot will often slow
+the heap and VMM are brought up. If running a large test, boot will often slow
 down noticeably. For example, collecting 128kB of data from jitterentropy on
 rpi3 can take around a minute, depending on the parameter values.
 
@@ -143,51 +143,35 @@ userspace HWRNG driver. Can test the VMO-rewriting mechanism first.
 ## Test data export
 
 Test data is saved in `/boot/kernel/debug/entropy.bin` in the Zircon system
-under test. So far I've usually exported the data file manually via `netcp`.
-Other options include `scp` if you build with the correct Fuchsia packages, or
-saving to persistent storage.
+under test. Copy it to your host machine with `ffx component copy` (works over
+both USB and network targets) or `fx cp`:
+
+```posix-terminal
+ffx component copy /bootstrap/console-launcher::in::/boot/kernel/debug/entropy.bin ./entropy.bin
+```
 
 ## Running the NIST test suite {:#running-the-nist-test-suite}
 
-Note: The NIST tests aren't actually mirrored in Fuchsia yet. Today, you need
-to clone the tests from the [NIST SP800-90B Entropy Assessment][nist-entropy-assessment]{:.external}
+Note: The NIST tests aren't mirrored in Fuchsia. Clone and build them from the
+[NIST SP800-90B Entropy Assessment][nist-entropy-assessment]{:.external}
 repository.
 
-The NIST test suite has three entry points (as of the version committed on Oct.
-25, 2016): `iid_main.py`, `noniid_main.py`, and `restart.py`. The two "main"
-scripts perform the bulk of the work. The `iid_main.py` script is meant for
-entropy sources that produce independent, identically distributed data samples.
-Most of the testing is to validate the iid condition. Many entropy sources will
-not be iid, so the `noniid_main.py` test implements several entropy estimators
-that don't require iid data.
-
-Note that the test binaries from the NIST repo are Python scripts without a
-shebang line, so you probably need to explicitly call `python3` on the command
-line when invoking them.
-
-The first two scripts take two arguments, both mandatory: the data file to read,
-and the number of significant bits per sample (if less than 8, only the low `N`
-bits will be used from each byte). They optionally accept a `-v` flag to produce
-verbose output or `-h` for help.
-
-The `noniid_main.py` also optionally accepts a `-u <int>` flag that can reduce
-the number of bits below the `N` value passed in the second mandatory argument.
-I'm not entirely sure why this flag is provided; it seems functionally
-redundant, but passing it does change the verbose output slightly. My best guess
-is that this is provided because the noniid Markov test only works on samples of
-at most 6 bits, so 7- or 8-bit datasets will be reduced to their low 6 bits for
-this test. In contrast, all the iid tests can run on 8-bit samples.
-
-A sample invocation of the `iid_main.py` script:
+The C++ NIST SP800-90B suite (under `cpp/`) provides three main tools:
+`ea_iid`, `ea_non_iid`, and `ea_restart`. The `ea_iid` tool validates
+independent, identically distributed (IID) entropy sources, while `ea_non_iid`
+estimates min-entropy for non-IID sources (such as jitterentropy, where
+consecutive timing samples are not independent):
 
 ```posix-terminal
-python3 -- $FUCHSIA_DIR/third_party/sp800-90b-entropy-assessment/iid_main.py -v /path/to/datafile.bin 8
+make -C /path/to/SP800-90B_EntropyAssessment/cpp non_iid
+/path/to/SP800-90B_EntropyAssessment/cpp/ea_non_iid ./entropy.bin 8
 ```
 
-The `restart.py` script takes the same two arguments, plus a third argument: the
-min-entropy estimate returned by a previous run of `iid_main.py` or
-`noniid_main.py`. This document doesn't describe restart tests. For now, see
-NIST SP800-90B for more details.
+`ea_non_iid` reports both `H_original` (byte-level estimate) and `H_bitstring`
+(bit-level estimate), and uses `min(H_original, 8 * H_bitstring)` as the
+conservative min-entropy estimate in bits per byte. See the NIST SP800-90B
+repository documentation for additional options and restart testing
+(`ea_restart`).
 
 ## Future directions
 
