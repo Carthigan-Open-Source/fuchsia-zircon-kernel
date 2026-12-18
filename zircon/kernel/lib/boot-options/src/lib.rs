@@ -1656,6 +1656,34 @@ extern "C" fn rust_boot_options_get_mut() -> *mut BootOptions {
     boot_options_extern_storage_mut()
 }
 
+/// A shim around BootOptions::set() which is callable from C++.
+///
+/// # Safety
+///
+/// If `len > 0`, `cmdline` must point to `len` readable and writable bytes.
+#[doc(hidden)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rust_boot_options_set(
+    opts: &mut BootOptions,
+    cmdline: *mut core::ffi::c_char,
+    len: usize,
+) {
+    struct KprintWriter;
+
+    impl fmt::Write for KprintWriter {
+        fn write_str(&mut self, text: &str) -> fmt::Result {
+            kprint::kprint!("{text:s}");
+            Ok(())
+        }
+    }
+
+    // SAFETY: Per the safety contract above, when `len > 0`, `cmdline` is
+    // non-null and valid for reads and writes of `len` bytes.
+    let bytes = unsafe { zr::slice_from_raw_parts_mut(cmdline.cast::<u8>(), len) };
+    let cmdline = core::str::from_utf8_mut(bytes).expect("kernel command line is not valid UTF-8");
+    opts.set(cmdline, &mut KprintWriter);
+}
+
 /// Calls `f` with the name and value of each whitespace-separated word of a
 /// kernel command line in order: a word is either "name=value" or just
 /// "name", for which the value is empty.

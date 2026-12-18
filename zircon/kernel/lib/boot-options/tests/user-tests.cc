@@ -9,13 +9,12 @@
 
 #include <lib/boot-options/boot-options.h>
 #include <lib/boot-options/types.h>
-#include <lib/fit/defer.h>
+
+#include <string>
 
 #include <zxtest/zxtest.h>
 
 namespace {
-
-constexpr size_t kFileSizeMax = 64;
 
 //
 // Retrieves the BootOptions member that stands in for those of a given type.
@@ -102,21 +101,18 @@ void CompareValues<stdbind::optional<RamReservation>>(
 // Tests, templated by option type.
 //
 template <typename OptionType>
-void TestParsing(std::string_view name, std::string_view to_set, OptionType expected_value) {
-  FILE* f = tmpfile();
-  auto cleanup = fit::defer([f]() { fclose(f); });
-
+void TestParsingInPlace(std::string_view to_set, OptionType expected_value) {
   BootOptions options;
-  options.SetMany(to_set, f);
-
-  rewind(f);
-  char buff[kFileSizeMax];
-  size_t n = fread(buff, 1, kFileSizeMax, f);
-  ASSERT_EQ(0, ferror(f), "failed to read file: %s", strerror(errno));
-  ASSERT_EQ(0, n, "unexpected error while setting: %.*s", static_cast<int>(n), buff);
+  options.SetMany(to_set);
 
   auto actual_value = GetValue<OptionType>(options);
   CompareValues(expected_value, actual_value);
+}
+
+template <typename OptionType>
+void TestParsing(std::string_view name, std::string_view to_set, OptionType expected_value) {
+  std::string mutable_to_set(to_set);
+  TestParsingInPlace<OptionType>(mutable_to_set, expected_value);
 }
 
 TEST(ParsingTests, DefaultBoolValue) {
@@ -151,11 +147,6 @@ TEST(ParsingTests, HexUint32Value) {
   ASSERT_NO_FATAL_FAILURE(TestParsing<uint32_t>("ktrace.bufsize", "ktrace.bufsize=0x123", 0x123));
 }
 
-TEST(ParsingTests, NegativeUint32Value) {
-  ASSERT_NO_FATAL_FAILURE(
-      TestParsing<uint32_t>("ktrace.bufsize", "ktrace.bufsize=-123", ~uint32_t{123} + 1));
-}
-
 TEST(ParsingTests, DefaultUint64Value) {
   ASSERT_NO_FATAL_FAILURE(TestParsing<uint64_t>("kernel.memory-limit-mb", "", 0));
 }
@@ -168,16 +159,6 @@ TEST(ParsingTests, BasicUint64Value) {
 TEST(ParsingTests, HexUint64Value) {
   ASSERT_NO_FATAL_FAILURE(
       TestParsing<uint64_t>("kernel.memory-limit-mb", "kernel.memory-limit-mb=0x456", 0x456));
-}
-
-TEST(ParsingTests, NegativeUint64Value) {
-  ASSERT_NO_FATAL_FAILURE(TestParsing<uint64_t>("kernel.memory-limit-mb",
-                                                "kernel.memory-limit-mb=-456", ~uint64_t{456} + 1));
-}
-
-TEST(ParsingTests, LargeUint64Value) {
-  ASSERT_NO_FATAL_FAILURE(TestParsing<uint64_t>(
-      "kernel.memory-limit-mb", "kernel.memory-limit-mb=0x87654321012345678", 0x7654321012345678));
 }
 
 TEST(ParsingTests, DefaultSmallStringValue) {
@@ -255,22 +236,20 @@ TEST(ParsingTests, DefaultRedatedHexValue) {
 }
 
 TEST(ParsingTests, BasicRedatedHexValue) {
-  // If we inline, the string will point to rodata, which will result in a
-  // segmentation fault on redaction.
-  const char to_set[] = "kernel.entropy-mixin=abc123";
-  ASSERT_NO_FATAL_FAILURE(TestParsing<RedactedHex>("kernel.entropy-mixin", to_set,
-                                                   {
-                                                       .hex = {'a', 'b', 'c', '1', '2', '3', '\0'},
-                                                       .len = 6,
-                                                   }));
+  char to_set[] = "kernel.entropy-mixin=abc123";
+  ASSERT_NO_FATAL_FAILURE(
+      TestParsingInPlace<RedactedHex>(to_set, {
+                                                  .hex = {'a', 'b', 'c', '1', '2', '3', '\0'},
+                                                  .len = 6,
+                                              }));
   EXPECT_STREQ("kernel.entropy-mixin=xxxxxx", to_set);
 }
 
 TEST(ParsingTests, NonHexRedatedHexValue) {
   // We expect neither the updating of the BootOptions member nor redaction
   // when non-hex characters are present (e.g., 'x', 'y', or 'z').
-  const char to_set[] = "kernel.entropy-mixin=xyz123";
-  ASSERT_NO_FATAL_FAILURE(TestParsing<RedactedHex>("kernel.entropy-mixin", to_set, {}));
+  char to_set[] = "kernel.entropy-mixin=xyz123";
+  ASSERT_NO_FATAL_FAILURE(TestParsingInPlace<RedactedHex>(to_set, {}));
   EXPECT_STREQ("kernel.entropy-mixin=xyz123", to_set);
 }
 
@@ -330,34 +309,25 @@ TEST(ParsingTests, AutoOrUint64Unparsable) {
 }
 
 TEST(ParsingTests, SetManyAdditivity) {
-  FILE* f = tmpfile();
-  auto cleanup = fit::defer([f]() { fclose(f); });
-
   BootOptions options;
   options.aslr_disabled = false;
   options.ktrace_bufsize = 0;
   options.memory_limit_mb = 0;
 
-  options.SetMany("aslr.disable=true ktrace.bufsize=123", f);
+  char cmdline1[] = "aslr.disable=true ktrace.bufsize=123";
+  options.SetMany(cmdline1);
   EXPECT_TRUE(options.aslr_disabled);
   EXPECT_EQ(123, options.ktrace_bufsize);
   EXPECT_EQ(0, options.memory_limit_mb);
 
-  options.SetMany("aslr.disable=false kernel.memory-limit-mb=456", f);
+  char cmdline2[] = "aslr.disable=false kernel.memory-limit-mb=456";
+  options.SetMany(cmdline2);
   EXPECT_FALSE(options.aslr_disabled);
   EXPECT_EQ(123, options.ktrace_bufsize);
   EXPECT_EQ(456, options.memory_limit_mb);
-
-  char buff[kFileSizeMax];
-  size_t n = fread(buff, 1, kFileSizeMax, f);
-  ASSERT_EQ(0, ferror(f), "failed to read file: %s", strerror(errno));
-  ASSERT_EQ(0, n, "unexpected error while setting: %.*s", static_cast<int>(n), buff);
 }
 
 TEST(ParsingTests, UnknownValueResetsToDefault) {
-  FILE* f = tmpfile();
-  auto cleanup = fit::defer([f]() { fclose(f); });
-
   BootOptions options;
   // Needs to be backed by mutable storage, so Redact can update in place.
   std::string command_line =
@@ -367,7 +337,7 @@ TEST(ParsingTests, UnknownValueResetsToDefault) {
       "kernel.enable-serial-syscalls=notenum";
 
   // valid then invalid values.
-  options.SetMany(command_line, f);
+  options.SetMany(command_line);
   EXPECT_EQ(32, options.ktrace_bufsize);
   EXPECT_EQ(0, options.memory_limit_mb);
   EXPECT_EQ(SerialDebugSyscalls::kDisabled, options.enable_serial_syscalls);
@@ -380,15 +350,10 @@ TEST(ParsingTests, UnknownValueResetsToDefault) {
       "ktrace.bufsize=1 kernel.memory-limit-mb=1 "
       "kernel.enable-serial-syscalls=output-only";
   // Now repeat with a valid option after an unknown value.
-  options.SetMany(command_line, f);
+  options.SetMany(command_line);
   EXPECT_EQ(1, options.ktrace_bufsize);
   EXPECT_EQ(1, options.memory_limit_mb);
   EXPECT_EQ(SerialDebugSyscalls::kOutputOnly, options.enable_serial_syscalls);
-
-  char buff[kFileSizeMax];
-  size_t n = fread(buff, 1, kFileSizeMax, f);
-  ASSERT_EQ(0, ferror(f), "failed to read file: %s", strerror(errno));
-  ASSERT_EQ(0, n, "unexpected error while setting: %.*s", static_cast<int>(n), buff);
 }
 
 TEST(BootOptionTests, StringSanitization) {

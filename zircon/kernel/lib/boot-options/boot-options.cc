@@ -99,8 +99,6 @@ std::optional<int64_t> BootOptions::ParseInt(std::string_view value, std::string
 
 namespace {
 
-constexpr char kComplainPrefix[] = "kernel";
-
 // This names an arbitrary index for each member.  This explicit indirection
 // avoids having a constexpr table of string_view constants, which doesn't fly
 // for pure PIC.
@@ -156,12 +154,6 @@ std::optional<Index> FindOption(std::string_view name) {
   return std::nullopt;
 }
 
-// The length of the longest option name.
-constexpr size_t kMaxNameLen =
-    OptionName(*std::max_element(kSortedNames.begin(), kSortedNames.end(), [](Index a, Index b) {
-      return OptionName(a).size() < OptionName(b).size();
-    })).size();
-
 }  // namespace
 
 BootOptions::WordResult BootOptions::ParseWord(std::string_view word) {
@@ -194,26 +186,8 @@ BootOptions::WordResult BootOptions::ParseWord(std::string_view word) {
   return {key, false};
 }
 
-void BootOptions::SetMany(std::string_view cmdline, FILE* complain) {
-  bool verbose = complain != nullptr;
-  if (!complain) {
-    complain = stdout;
-  }
-  for (auto word : WordView(cmdline)) {
-    if (auto result = ParseWord(word);
-        !result.known &&
-        (verbose ||
-         result.key.substr(0, std::string_view(kComplainPrefix).size()) == kComplainPrefix)) {
-      if (result.key.size() > kMaxNameLen) {
-        fprintf(complain, "NOTE: Unrecognized kernel option %zu characters long (max %zu)\n",
-                result.key.size(), kMaxNameLen);
-      } else {
-        char name[kMaxNameLen + 1];
-        name[SanitizeString(name, kMaxNameLen, result.key)] = '\0';
-        fprintf(complain, "WARN: Kernel ignored unrecognized option '%s'\n", name);
-      }
-    }
-  }
+void BootOptions::SetMany(std::string_view cmdline) {
+  rust_boot_options_set(this, const_cast<char*>(cmdline.data()), cmdline.size());
 }
 
 // Helpers for BootOptions::Parse overloads below.

@@ -8,6 +8,7 @@ import("//build/compiled_action.gni")
 import("//build/cpp/library_headers.gni")
 import("//build/rust/rustc_binary.gni")
 import("//build/rust/rustc_library.gni")
+import("//build/rust/rustc_staticlib.gni")
 import("//build/testing/golden_files.gni")
 import("//build/toolchain/toolchain_environment.gni")
 import("//zircon/kernel/kernel_bindgen_crate.gni")
@@ -51,7 +52,9 @@ if (current_toolchain == default_toolchain) {
 static_library("boot-options") {
   public_deps = [ ":headers" ]
 
-  complete_static_lib = true
+  if (is_kernel) {
+    complete_static_lib = true
+  }
 
   sources = [
     "boot-options.cc",
@@ -65,6 +68,8 @@ static_library("boot-options") {
       "//zircon/kernel/lib/ktl",
       "//zircon/kernel/lib/libc",
     ]
+  } else {
+    deps += [ ":boot-options-ffi" ]
   }
 }
 
@@ -86,7 +91,7 @@ kernel_bindgen_crate("boot-options-bindings") {
 
   cpp = true
   headers = [ "include/lib/boot-options/boot-options.h" ]
-  non_rust_deps = [ ":boot-options" ]
+  non_rust_deps = [ ":headers" ]
   deps = [ "//src/lib/stdbind:stdbind-rs" ]
 
   # The layout of BootOptions is compilation-dependent and very load-bearing,
@@ -166,6 +171,7 @@ rustc_library("boot-options-rs") {
   ]
   deps = [
     ":boot-options-bindings",
+    "//src/lib/kprint",
     "//src/lib/stdbind:stdbind-rs",
     "//src/lib/zr",
     "//zircon/system/ulib/uart:uart-rs",
@@ -193,6 +199,17 @@ rustc_library("boot-options-rs") {
     features += [ "serde" ]
     deps += [ "//third_party/rust_crates:serde" ]
     test_deps = [ "//third_party/rust_crates:serde_json" ]
+  }
+}
+
+if (!is_kernel) {
+  rustc_staticlib("boot-options-ffi") {
+    visibility = [ ":*" ]
+    crate_name = "boot_options_ffi"
+    edition = "2024"
+    source_root = "host-ffi.rs"
+    sources = [ source_root ]
+    deps = [ ":boot-options-rs" ]
   }
 }
 
