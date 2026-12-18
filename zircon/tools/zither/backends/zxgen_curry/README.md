@@ -18,11 +18,16 @@ The following files are generated directly within the output directory:
 * `vx_vdso_gen.rs`: a direct-vDSO dispatch table, its initialization from the
   vDSO image, and naked AArch64 trampolines for each syscall, written against
   the `vx_types` and `vx_vdso` crates;
-* `zx.lean`: a definitions-only Lean 4 module (zero theorems, zero tactics,
+* `zx.lean`: a definitions-only Lean 4 `module` (zero theorems, zero tactics,
   zero imports outside Lean `Init`) declaring the lowered constants, bits,
-  enums, struct layouts, and selected syscall ABI descriptors directly in
-  namespace `Sdk.Vx.Tcb.Zircon.Types` (checked in at
-  `//sdk/vx/tcb/zircon/types/Zx.lean` and verified by `:zx_golden_test`).
+  enums, struct layouts, and selected syscall ABI descriptors in namespace
+  `Sdk.Vx.Tcb.Zircon.Types` by default (overridable via `-lean-namespace`;
+  checked in at `//sdk/vx/tcb/zircon/types/Zx.lean` and verified by
+  `:zx_golden_test`);
+* `zx_syscalls.lean`: a definitions-only Lean 4 `module` declaring kernel trap
+  syscall numbers (`ZX_SYS_<name>`), `ZX_SYS_COUNT`, and `syscallNumbers` in
+  `zx-syscall-numbers.h` order (namespace `Sdk.Vx.Tcb.Zircon.SyscallNumbers` by
+  default, overridable via `-lean-syscalls-namespace`).
 
 ## Syscall selection
 
@@ -31,7 +36,10 @@ By default, bindings are generated for all syscalls not annotated with
 instead takes a comma-separated list of C syscall names (e.g.,
 `-syscalls=zx_handle_close,zx_channel_read`), giving the exact syscalls for
 which bindings are generated and their order within the dispatch table.
-Unknown, duplicate, or `@internal` syscalls are rejected.
+Unknown, duplicate, or `@internal` syscalls are rejected unless
+`-allow-internal-syscalls` is passed (intended for generating Lean TCB ABI
+descriptors of `@internal` kernel-trap entry points, not runtime vDSO
+dispatch tables).
 
 ## GN integration
 

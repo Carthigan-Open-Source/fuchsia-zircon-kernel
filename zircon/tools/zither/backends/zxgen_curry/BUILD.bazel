@@ -36,5 +36,6 @@ fidlgentest_go_test(
     target_compatible_with = HOST_OS_CONSTRAINTS,
     deps = [
         "//third_party/golibs:github.com/google/go-cmp/cmp",
+        "//zircon/tools/zither/backends/kernel",
     ],
 )
