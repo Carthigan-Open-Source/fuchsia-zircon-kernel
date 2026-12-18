@@ -1164,7 +1164,7 @@ impl SmmuV2 {
             irq_lock <- KMutex::init(),
             global_irqs: KCell::new(Box::empty_slice()),
             context_irqs: KCell::new(Box::empty_slice()),
-            irq_live: KCell::new(true),
+            irq_live: KCell::new(false),
             in_flight_event <- SmmuWaitEvent::init(),
             context_irq_without_fault_logged: AtomicBool::new(false),
             global_irq_without_fault_logged: AtomicBool::new(false),
@@ -2089,9 +2089,12 @@ impl SmmuV2 {
         *power_guard.as_mut().known_ids_mut() = (!off_at_boot)
             .then(|| [idr0.reg_value(), idr1.reg_value(), idr2.reg_value(), idr7.reg_value()]);
         {
-            // The lines of an instance without power stay masked until it has some.
-            ksync::lock!(let mut irq_guard = self.lock_irq_lock());
-            *irq_guard.as_mut().irq_live_mut() = !off_at_boot;
+            // Keep `irq_live` false while registering interrupt handlers so any line left unmasked
+            // by firmware that fires before `mask_interrupt` runs is immediately masked without
+            // touching SMMU MMIO or scheduling `fault_worker`. Enabled below once IRQ registration
+            // finishes.
+            ksync::lock!(let irq_guard = self.lock_irq_lock());
+            debug_assert!(!*irq_guard.irq_live());
         }
 
         if off_at_boot {
@@ -2137,6 +2140,13 @@ impl SmmuV2 {
             self.fault_worker.start(fault_worker_thunk, core::ptr::from_ref(self).cast());
         }
         self.register_context_irqs()?;
+        {
+            // All IRQ lines are now registered and masked; allow handlers to service faults once
+            // lines are unmasked below (by `adopt_smrg` for adopted banks, or at the end of `init`
+            // for global IRQs). Instances off at boot keep `irq_live == false` until powered on.
+            ksync::lock!(let mut irq_guard = self.lock_irq_lock());
+            *irq_guard.as_mut().irq_live_mut() = !off_at_boot;
+        }
 
         // Reserve our registers so that they cannot be accessed by user mode.
         SmmuEnv::root_resource_filter_add_deny_region(
@@ -2474,8 +2484,11 @@ impl SmmuV2 {
         let base_ptr = unsafe { (&mut *cookies.get()).as_mut_ptr() };
 
         for i in 0..len {
-            // Validate, configure, and mask the interrupt with `irq_lock` held (interrupts off),
-            // dropping `irq_lock` only around `register_int_handler` below.
+            // Validate the IRQ definition, establish ownership with `register_int_handler`
+            // (`irq_lock` dropped) before mutating interrupt state, then mask and configure the
+            // interrupt with `irq_lock` held (interrupts off). Registering first ensures an
+            // `ALREADY_BOUND` collision leaves an existing owner's mask and trigger/polarity
+            // configuration untouched.
             let def = V::slice(&irq_guard)[i].irq_def();
             // SAFETY: `i < len` matches the `cookies` allocation length from `allocate_*_irqs`.
             let v_ptr = unsafe { base_ptr.add(i).cast::<c_void>() };
@@ -2492,43 +2505,13 @@ impl SmmuV2 {
                 return Err(Status::INVALID_ARGS);
             }
 
-            if let Err(status) =
-                SmmuEnv::configure_interrupt(def.num, def.trigger_mode(), def.polarity())
-            {
-                dprintf!(
-                    INFO,
-                    "{} : Failed to configure {} IRQ num {:#04x} (flags {:#04x}, err {}). {}\n",
-                    self.name(),
-                    V::KIND,
-                    def.num,
-                    def.flags.bits(),
-                    status.into_raw(),
-                    configure_failure_hint(status)
-                );
-                return Err(status);
-            }
-
-            if let Err(status) = SmmuEnv::mask_interrupt(def.num) {
-                dprintf!(
-                    INFO,
-                    "{} : Failed to mask {} IRQ num {:#04x} (flags {:#04x}, err {}).\n",
-                    self.name(),
-                    V::KIND,
-                    def.num,
-                    def.flags.bits(),
-                    status.into_raw()
-                );
-                return Err(status);
-            }
-
             // `irq_lock` is dropped before registering our interrupt handler.
             //
             // The interrupt drivers have a central lock (call it `A`) which is held during calls
             // to register/unregister, and also during dispatch before calling the registered
             // callback, which acquires `irq_lock` (after `A`). Registering with `irq_lock` held
-            // would acquire them in the opposite order. This cannot actually deadlock, since the
-            // interrupt was masked above and cannot fire, but tools like lockdep would see the
-            // potential for it.
+            // would acquire them in the opposite order and risk an AB-BA deadlock if the line was
+            // left unmasked before we mask it below.
             //
             // SAFETY: `v_ptr` points to `cookies[i]`, which remains valid until
             // `unregister_interrupts` completes.
@@ -2547,7 +2530,38 @@ impl SmmuV2 {
                 return Err(status);
             }
 
+            // Mark registered immediately so `unregister_interrupts` cleans up this handler if
+            // `mask_interrupt` or `configure_interrupt` fails below.
             V::slice_mut(irq_guard.as_mut())[i].set_registered(true);
+
+            if let Err(status) = SmmuEnv::mask_interrupt(def.num) {
+                dprintf!(
+                    INFO,
+                    "{} : Failed to mask {} IRQ num {:#04x} (flags {:#04x}, err {}).\n",
+                    self.name(),
+                    V::KIND,
+                    def.num,
+                    def.flags.bits(),
+                    status.into_raw()
+                );
+                return Err(status);
+            }
+
+            if let Err(status) =
+                SmmuEnv::configure_interrupt(def.num, def.trigger_mode(), def.polarity())
+            {
+                dprintf!(
+                    INFO,
+                    "{} : Failed to configure {} IRQ num {:#04x} (flags {:#04x}, err {}). {}\n",
+                    self.name(),
+                    V::KIND,
+                    def.num,
+                    def.flags.bits(),
+                    status.into_raw(),
+                    configure_failure_hint(status)
+                );
+                return Err(status);
+            }
         }
 
         Ok(())

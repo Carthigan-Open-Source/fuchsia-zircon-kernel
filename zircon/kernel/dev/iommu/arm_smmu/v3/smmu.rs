@@ -2870,8 +2870,11 @@ impl SmmuV3 {
 
     fn register_irqs(&self) -> Result<(), Status> {
         for i in 0..NUM_IRQS {
-            // As for SMMUv2, validate, configure and mask the interrupt with `irq_lock` held
-            // (interrupts off), and drop the lock only around the registration below.
+            // As for SMMUv2, establish ownership with `register_int_handler` (`irq_lock` dropped)
+            // before mutating interrupt state, then mask and configure the interrupt with
+            // `irq_lock` held (interrupts off). Registering first ensures an `ALREADY_BOUND`
+            // collision leaves an existing owner's mask and trigger/polarity configuration
+            // untouched.
             let (def, v_ptr) = {
                 ksync::lock!(let irq_guard = self.lock_irq_lock());
                 let vec = irq_guard.irqs()[i];
@@ -2882,39 +2885,11 @@ impl SmmuV3 {
                 // SAFETY: `irq_cookies` is a fixed-size array initialized once in `init` before
                 // any handler is registered; raw pointer projection creates no `&` or `&mut`.
                 let v_ptr = unsafe { (&raw mut (*self.irq_cookies.get())[i]).cast::<c_void>() };
-
-                if let Err(status) =
-                    SmmuEnv::configure_interrupt(def.num, def.trigger_mode(), def.polarity())
-                {
-                    dprintf!(
-                        INFO,
-                        "{} : Failed to configure IRQ num {:#04x} (flags {:#04x}, err {}). {}\n",
-                        self.name(),
-                        def.num,
-                        def.flags.bits(),
-                        status.into_raw(),
-                        configure_failure_hint(status)
-                    );
-                    return Err(status);
-                }
-
-                if let Err(status) = SmmuEnv::mask_interrupt(def.num) {
-                    dprintf!(
-                        INFO,
-                        "{} : Failed to mask IRQ num {:#04x} (flags {:#04x}, err {}).\n",
-                        self.name(),
-                        def.num,
-                        def.flags.bits(),
-                        status.into_raw()
-                    );
-                    return Err(status);
-                }
-
                 (def, v_ptr)
             };
 
             // `irq_lock` is dropped before registering our interrupt handler; see the comment
-            // in the SMMUv2 driver's `register_global_irqs`.
+            // in the SMMUv2 driver's `register_irqs`.
             // SAFETY: `v_ptr` points to `irq_cookies[i]`, which remains valid until
             // `unregister_interrupts` completes.
             if let Err(status) = unsafe { SmmuEnv::register_int_handler(def.num, v_ptr, irq_thunk) }
@@ -2931,7 +2906,36 @@ impl SmmuV3 {
             }
 
             ksync::lock!(let mut irq_guard = self.lock_irq_lock());
+            // Mark registered immediately so `teardown()` -> `unregister_interrupts()` cleans up
+            // this handler if `mask_interrupt` or `configure_interrupt` fails below.
             irq_guard.as_mut().irqs_mut()[i].registered = true;
+
+            if let Err(status) = SmmuEnv::mask_interrupt(def.num) {
+                dprintf!(
+                    INFO,
+                    "{} : Failed to mask IRQ num {:#04x} (flags {:#04x}, err {}).\n",
+                    self.name(),
+                    def.num,
+                    def.flags.bits(),
+                    status.into_raw()
+                );
+                return Err(status);
+            }
+
+            if let Err(status) =
+                SmmuEnv::configure_interrupt(def.num, def.trigger_mode(), def.polarity())
+            {
+                dprintf!(
+                    INFO,
+                    "{} : Failed to configure IRQ num {:#04x} (flags {:#04x}, err {}). {}\n",
+                    self.name(),
+                    def.num,
+                    def.flags.bits(),
+                    status.into_raw(),
+                    configure_failure_hint(status)
+                );
+                return Err(status);
+            }
         }
 
         Ok(())
@@ -3041,6 +3045,15 @@ impl SmmuV3 {
             // power, so this cannot be reading a register as it goes.
             ksync::lock!(let irq_guard = self.lock_irq_lock());
             if !*irq_guard.irq_live() {
+                core::hint::cold_path();
+                // Mask the line in case it was left unmasked (e.g. by firmware before
+                // `register_irqs` reaches `mask_interrupt`) so a level-triggered line cannot
+                // livelock on EOI.
+                for vec in irq_guard.irqs().iter() {
+                    if (vec.sources & IRQ_SOURCE_GERROR) != 0 {
+                        let _ = SmmuEnv::mask_interrupt(vec.irq_def.num);
+                    }
+                }
                 return;
             }
             // An error is active while its bit differs between GERROR and GERRORN, and is
@@ -3135,7 +3148,14 @@ impl SmmuV3 {
             ksync::lock!(let mut irq_guard = self.lock_irq_lock());
             if !*irq_guard.irq_live() {
                 core::hint::cold_path();
-                // Spurious: our lines are masked while the hardware is not in use.
+                // Mask the line in case it was left unmasked (e.g. by firmware before
+                // `register_irqs` reaches `mask_interrupt`) so a level-triggered line cannot
+                // livelock on EOI.
+                for vec in irq_guard.irqs().iter() {
+                    if (vec.sources & IRQ_SOURCE_EVENTQ) != 0 {
+                        let _ = SmmuEnv::mask_interrupt(vec.irq_def.num);
+                    }
+                }
                 return;
             }
             self.fill_event_ring(&mut irq_guard);
