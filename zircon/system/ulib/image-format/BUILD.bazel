@@ -39,7 +39,7 @@ fx_cc_library(
 
 fx_cc_source_library_zx(
     name = "image-format",
-    srcs = ["rust-backed/image_format.cc"],
+    srcs = ["//zircon/system/ulib/image-format/rust-backed:image_format.cc"],
     hdrs = ["include/lib/image-format/image_format.h"],
     implementation_deps = [
         "//sdk/lib/zircon-assert",
