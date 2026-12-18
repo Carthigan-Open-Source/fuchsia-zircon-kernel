@@ -7,7 +7,8 @@
 //! The kernel charges deadline capacity in *normalized* work:
 //! `time_slice_used_ns += runtime_ns * processing_rate(cpu)`, where the rate is
 //! 1.0 for the fastest core at its top operating point. zpo reads the rates
-//! the kernel used from the trace's `kernel:power` `Rate:CPU:n` counters; this
+//! the kernel used from the trace's `kernel:power` `CpuMask:Rate:m` or legacy
+//! `Rate:CPU:n` counters; this
 //! module supplies what the trace cannot: which CPUs share a performance
 //! domain, each domain's top rate, and the roles in `/boot/config/profiles/`.
 //!

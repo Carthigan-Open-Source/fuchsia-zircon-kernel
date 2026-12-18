@@ -235,7 +235,7 @@ How the numbers are derived (so you can argue with them):
     has its own, different period keeps it and is flagged.
 *   **capacity**: p99 of the thread's *normalized* work per period window:
     runtime × CPU processing rate, which is what the kernel charges (from the
-    trace's `kernel:power` `Rate:CPU:n` counters; zpo requires them). The capacity is the upper 95% bootstrap confidence
+    trace's `kernel:power` `CpuMask:Rate:m` / `Rate:CPU:n` counters; zpo requires them). The capacity is the upper 95% bootstrap confidence
     bound of that p99, pooled over the repeats of the condition, rounded up to
     10 µs: it covers the sampling error of the measured p99 instead of a fixed
     margin, since a deadline thread's quota is hard. Never lower than
@@ -390,7 +390,7 @@ no "why" link.
 | device still shows an old commit date after OTA | `build-info` on some products does not track your checkout; trust the merkle check (`zpo ota` prints it). |
 | `zpo needs trace processor v59 or newer` | update the checkout and rebuild zpo; warm sessions need `server unix`. |
 | `no trace processor at …` | rebuild zpo (`fx build //zircon/skills/zpo`), which installs it next to the binary. |
-| note: `the trace has no kernel:power Rate:CPU counters` | the trace was recorded without the `kernel:power` category (or on an older kernel where every CPU stayed at one operating point, before Zircon began reporting starting rates at trace start). zpo then charges each CPU at its domain's top rate, which can only overstate work. |
+| note: `the trace has no kernel:power processing rate counters` | the trace was recorded without the `kernel:power` category (or on an older kernel where every CPU stayed at one operating point, before Zircon began reporting starting rates at trace start). zpo then charges each CPU at its domain's top rate, which can only overstate work. |
 | "CPU fit checks unavailable" before measuring, or the note "CPU fit not checked" on proposals | the device's image has a `cpuctl` from before it printed which CPUs are in each domain, or its CPU driver does not report real core IDs (zpo uses them only when they are distinct and number the CPUs 0 to N-1). Measuring and the proposed capacities work as usual; only the check that a proposal's utilization fits its CPUs is skipped. Sync your checkout and put a newer image on the device to enable it. |
 | big `blocked_unknown` share | the waker was outside the trace or the chain is deeper than `--max-depth 6`; increase the depth or the buffer. |
 | the verdict says "scheduling" but proposals are "unchanged" | the waiting threads already have adequate profiles: it is contention or placement, not a missing contract (see [Reading a verdict](#reading-a-verdict)). |

@@ -101,9 +101,9 @@ fn same_traced(a_ns: i64, b_ns: i64) -> bool {
         == crate::roles::as_traced_us(b_ns.div_euclid(NS_PER_US))
 }
 
-/// Processing rate per (cpu, ts), from the trace's `Rate:CPU` counters.
-/// Analysis requires them; a CPU the trace has no counter for is charged at
-/// its domain's top rate, which can only overstate work.
+/// Processing rate per (cpu, ts), from the trace's `CpuMask:Rate` (or legacy
+/// `Rate:CPU`) counters. Analysis requires them; a CPU the trace has no counter
+/// for is charged at its domain's top rate, which can only overstate work.
 pub struct RateModel<'a> {
     tr: &'a Trace,
     topo: &'a Topology,
@@ -123,9 +123,9 @@ impl std::fmt::Debug for RateModel<'_> {
 impl<'a> RateModel<'a> {
     pub fn new(tr: &'a Trace, topo: &'a Topology) -> Self {
         let source = if tr.has_rates {
-            "trace kernel:power Rate:CPU counters"
+            "trace kernel:power rate counters"
         } else {
-            "the domains' top rates (the trace has no Rate:CPU counters)"
+            "the domains' top rates (the trace has no kernel:power rate counters)"
         };
         RateModel { tr, topo, source: source.into() }
     }

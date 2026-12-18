@@ -207,7 +207,7 @@ pub struct Trace {
     /// cpu -> IRQs sorted by ts, in the order the CPUs first appear.
     pub irqs: IndexMap<i64, Vec<Irq>>,
     /// cpu -> sorted (ts, rate); 1.0 is the reference core at its max OPP,
-    /// from kernel:power `Rate:CPU:n`.
+    /// from kernel:power `CpuMask:Rate:m` or legacy `Rate:CPU:n`.
     pub rates: IndexMap<i64, Vec<(i64, f64)>>,
     pub has_rates: bool,
     pub ncpu: i64,

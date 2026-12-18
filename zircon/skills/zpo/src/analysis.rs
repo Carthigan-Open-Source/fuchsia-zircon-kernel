@@ -130,14 +130,14 @@ pub fn analyze(
 ) -> anyhow::Result<AnalysisResult> {
     let mut notes = Vec::new();
     // The kernel charges run time scaled by each CPU's processing rate. A trace
-    // lacks Rate:CPU counters if `kernel:power` was not enabled (or on an older
-    // kernel where every CPU stayed at one operating point). Charging each CPU
-    // at its domain's top rate can only overstate work, which errs toward
-    // reporting throttling.
+    // lacks rate counters (`CpuMask:Rate` or legacy `Rate:CPU`) if `kernel:power`
+    // was not enabled (or on an older kernel where every CPU stayed at one
+    // operating point). Charging each CPU at its domain's top rate can only
+    // overstate work, which errs toward reporting throttling.
     if !tr.has_rates {
         notes.push(
-            "the trace has no kernel:power Rate:CPU counters (`kernel:power` may not have been \
-             enabled); each CPU is charged at its domain's top rate"
+            "the trace has no kernel:power processing rate counters (`kernel:power` may not have \
+             been enabled); each CPU is charged at its domain's top rate"
                 .to_string(),
         );
     }
@@ -402,7 +402,7 @@ mod tests {
             analyze(&tr, tasks::parse("thread:p/t").unwrap(), None, MAX_JOBS, MAX_DEPTH).unwrap();
         assert!(res.jobs.len() >= 29, "{}", res.jobs.len());
         assert!(
-            res.notes.iter().any(|n| n.contains("no kernel:power Rate:CPU counters")),
+            res.notes.iter().any(|n| n.contains("no kernel:power processing rate counters")),
             "{:?}",
             res.notes
         );
