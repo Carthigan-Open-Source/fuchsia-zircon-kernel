@@ -2518,14 +2518,21 @@ impl SmmuV2 {
             if let Err(status) = irq_guard.as_mut().call_unlocked(|| unsafe {
                 SmmuEnv::register_int_handler(def.num, v_ptr, V::THUNK)
             }) {
+                let hint = if status == Status::ALREADY_BOUND {
+                    " The boot data names the same interrupt line more than once (or another \
+                     driver holds it); this driver needs a line of its own for each interrupt."
+                } else {
+                    ""
+                };
                 dprintf!(
                     INFO,
-                    "{} : Failed to register {} IRQ num {:#04x} (flags {:#04x}, err {}).\n",
+                    "{} : Failed to register {} IRQ num {:#04x} (flags {:#04x}, err {}).{}\n",
                     self.name(),
                     V::KIND,
                     def.num,
                     def.flags.bits(),
-                    status.into_raw()
+                    status.into_raw(),
+                    hint
                 );
                 return Err(status);
             }

@@ -2875,17 +2875,18 @@ impl SmmuV3 {
             // `irq_lock` held (interrupts off). Registering first ensures an `ALREADY_BOUND`
             // collision leaves an existing owner's mask and trigger/polarity configuration
             // untouched.
-            let (def, v_ptr) = {
+            let (def, v_ptr, duplicates_eventq) = {
                 ksync::lock!(let irq_guard = self.lock_irq_lock());
                 let vec = irq_guard.irqs()[i];
                 if vec.sources == 0 {
                     continue;
                 }
                 let def = vec.irq_def;
+                let duplicates_eventq = i == 1 && def.num == irq_guard.irqs()[0].irq_def.num;
                 // SAFETY: `irq_cookies` is a fixed-size array initialized once in `init` before
                 // any handler is registered; raw pointer projection creates no `&` or `&mut`.
                 let v_ptr = unsafe { (&raw mut (*self.irq_cookies.get())[i]).cast::<c_void>() };
-                (def, v_ptr)
+                (def, v_ptr, duplicates_eventq)
             };
 
             // `irq_lock` is dropped before registering our interrupt handler; see the comment
@@ -2894,13 +2895,23 @@ impl SmmuV3 {
             // `unregister_interrupts` completes.
             if let Err(status) = unsafe { SmmuEnv::register_int_handler(def.num, v_ptr, irq_thunk) }
             {
+                let hint = if status != Status::ALREADY_BOUND {
+                    ""
+                } else if duplicates_eventq {
+                    " The boot data names the same interrupt line for eventq and gerror; a shared \
+                     event/error line must be described with COMBINED_IRQ."
+                } else {
+                    " Another driver or SMMU instance already holds this interrupt line; each \
+                     interrupt must be unique."
+                };
                 dprintf!(
                     INFO,
-                    "{} : Failed to register IRQ num {:#04x} (flags {:#04x}, err {}).\n",
+                    "{} : Failed to register IRQ num {:#04x} (flags {:#04x}, err {}).{}\n",
                     self.name(),
                     def.num,
                     def.flags.bits(),
-                    status.into_raw()
+                    status.into_raw(),
+                    hint
                 );
                 return Err(status);
             }
