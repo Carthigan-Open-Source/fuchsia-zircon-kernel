@@ -1124,6 +1124,11 @@ impl PageQueues {
                 kprintln!("[pq]: Warning synchronize_with_aging iterated {iterations} times");
             }
             ksync::lock!(let mut guard = self.lock_lock());
+            // If aging is disabled (for example under `AutoVmScannerDisable`), do not advance
+            // `mru_gen` on behalf of an in-flight `peek_isolate` caller.
+            if *guard.fields().aging_disabled {
+                return;
+            }
             // If the LRU queue can be processed, then aging already happened and there's no
             // need to wait for it.
             if self.can_increment_lru_gen_locked(guard.token()) {
@@ -3313,6 +3318,7 @@ mod tests {
     use crate::vm::page_state::VmPageState;
     use crate::vm::vm_object_paged::VmObjectPaged;
     use crate::vm_unittests::test_helper::make_uncommitted_pager_vmo;
+    use core::sync::atomic::Ordering;
     use fbl::DoublyLinkedListContainable;
     use page::SIZE as PAGE_SIZE_USIZE;
     use unittest::{assert_true, expect_eq, expect_false, expect_true, unwrap_ok, unwrap_some};
@@ -4380,5 +4386,29 @@ mod tests {
             page_queues.remove(high_priority_page_pointer);
         }
         expect_true!(page_queues.get_reclaim_queue_counts() == ReclaimCounts::default());
+    }
+
+    /// Tests that `synchronize_with_aging` does not advance `mru_gen` while aging is disabled.
+    #[test]
+    fn pq_synchronize_with_aging_disabled() {
+        pin_init::stack_pin_init!(let pq = PageQueues::init());
+        // Drain `lru_gen` down to `NUM_ACTIVE_QUEUES` behind `mru_gen` so `synchronize_with_aging`
+        // cannot exit early via `can_increment_lru_gen_locked`. `PageQueues::init` initializes
+        // `last_age_time` to `ZX_TIME_INFINITE_PAST`, so timeout aging is immediately pending and
+        // `scanner::needs_accessed_scan` is false without triggering an accessed scan.
+        let mru_before = pq.mru_gen.load(Ordering::Relaxed);
+        pq.process_lru_queue(mru_before - NUM_ACTIVE_QUEUES as u64, None);
+        assert_true!(pq.lru_gen.load(Ordering::Relaxed) == mru_before - NUM_ACTIVE_QUEUES as u64);
+
+        pq.disable_aging();
+        pq.synchronize_with_aging();
+        expect_eq!(pq.mru_gen.load(Ordering::Relaxed), mru_before);
+        expect_true!(pq.peek_isolate(NUM_ACTIVE_QUEUES).is_none());
+        expect_eq!(pq.mru_gen.load(Ordering::Relaxed), mru_before);
+
+        // Once re-enabled, the same pending timeout advances `mru_gen` by one generation.
+        pq.enable_aging();
+        pq.synchronize_with_aging();
+        expect_eq!(pq.mru_gen.load(Ordering::Relaxed), mru_before + 1);
     }
 }
