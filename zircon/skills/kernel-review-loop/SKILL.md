@@ -39,6 +39,7 @@ Execution mode       | `in-session` | `in-session` (current agent fixes; fresh r
 `extra_arches`       | `[]`         | Extra Step 2 architectures (e.g., `"also arm64"`)
 `perf`               | `none`       | `none`, `brief`, or `thorough` (Step 5)
 `upstream_effort`    | `standard`   | `standard` or `deep` (Step 4a)
+`chain`              | `auto`       | `auto`, `local` (`"local chain only"`), or `none` (`"no chain"` / `"ignore chain"`) (Step 9)
 `coder_type`         | `self`       | Workflow mode only: `"self"` or `"cpp-to-rust-coder"`
 
 ## Mode A: Standalone deterministic workflow (`workflow` mode)
@@ -53,8 +54,8 @@ When the caller requests `"workflow"`, `"unattended"`, or `"subagent fixer"`
       `"<fuchsia_repo_root>/.agents/workflows/kernel-review-loop-workflow/workflow.py"`
     * `Description`: `"Run gated /kernel-review -> fix -> review loop on HEAD"`
     * `Args`: map the parsed knobs (`workspace_root`, `repo`, `max_rounds`,
-      `skip_build`, `extra_arches`, `perf`, `upstream_effort`, `coder_type`,
-      `stop_on_local_only`).
+      `skip_build`, `extra_arches`, `perf`, `upstream_effort`, `chain`,
+      `coder_type`, `stop_on_local_only`).
 3.  Wait for the workflow to finish and present its round-by-round summary table
     and any remaining findings or rubric-conflict escalations.
 
@@ -93,7 +94,10 @@ For each round `r`:
     * Read and follow `<fuchsia_repo_root>/zircon/skills/kernel-review/SKILL.md`
       in **`gated`** mode (short-circuiting at Gates 1-3).
     * Apply the caller's knobs (`skip_build`, `extra_arches`, `perf`,
-      `upstream_effort`).
+      `upstream_effort`, `chain`).
+    * On Round `r > 1`, when `chain != "none"` and the outer loop saved a valid
+      `chain_index_path` from Round 1, pass it as a pre-fetched chain index so
+      amending `HEAD` mid-stack does not detach local descendants from Step 9.
     * On Round `r > 1`, pass the **cumulative prior round ledger** (all previous
       rounds' findings by step and fixes applied) with the explicit rule: do
       **not** ask to revert an earlier round's fix unless it introduced a
@@ -101,13 +105,17 @@ For each round `r`:
       codegen vs. Step 3b `babeldiff` parity or Step 4a simplification)
       explicitly instead.
     * Write `scratch/kernel_review_gate.json` in its own artifact directory and
-      return the concrete absolute `gate_json_path` alongside the verdict,
-      `stopped_after_tier`, `invasive_count`, `local_count`, and deduplicated
-      actionable findings (with originating step IDs and file/symbol anchors).
+      return the concrete absolute `gate_json_path` and (if created) concrete
+      absolute `chain_index_path` alongside the verdict, `stopped_after_tier`,
+      `invasive_count`, `local_count`, and deduplicated actionable findings
+      (with originating step IDs and file/symbol anchors).
 3.  Wait for the reviewer subagent to finish (do not poll in a loop), confirm
     `git status --porcelain` is still clean and `git rev-parse HEAD` still
-    matches `prev_head` (stop and report `reviewer_mutated_repo` if not), and
-    read the returned `gate_json_path` alongside its findings.
+    matches `prev_head` (stop and report `reviewer_mutated_repo` if not), read
+    the returned `gate_json_path` alongside its findings, and, when `chain !=
+    "none"` and no index is saved yet, record the returned `chain_index_path`
+    (after verifying it is an existing absolute file path) for reuse on
+    subsequent rounds.
 
 ### 3. Evaluate convergence and oscillation
 

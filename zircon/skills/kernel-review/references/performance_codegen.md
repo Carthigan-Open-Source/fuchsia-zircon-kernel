@@ -76,7 +76,10 @@ working-tree guard) into `<Artifact Directory Path>/scratch/`, and run
 ### Phase B: Assembly and stack analysis
 
 Analyze the scratch disassembly files and source diff in one pass and write
-`step5_performance.md`. Explicitly check for:
+`step5_performance.md`. Label each finding as either a **regression vs.
+baseline** (introduced by `HEAD`) or a **non-regression improvement**
+(pre-existing, parity-preserving, or new uncalled code with no `HEAD~1`
+regression). Explicitly check for:
 
 *   **Unnecessary or excessive stack usage and SafeStack spills**:
     *   **Address-taking assertions on hot paths (`lk_debug_level_2`)**: Prefer
