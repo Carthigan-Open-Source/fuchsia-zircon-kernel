@@ -70,6 +70,36 @@ pub use zx_status::sys as __sys;
 ///
 pub use unittest_macro::suite;
 
+/// Turns a function into a test helper that tracks its own assertion status.
+///
+/// The function must be declared `-> bool`; the macro supplies the returned value: `true` if all
+/// assertions in it passed, `false` otherwise. Within it, `expect_*!` record failures to the
+/// helper's own status rather than the calling test's, and `assert_*!` and `unwrap_*!` return
+/// `false` early from the helper without returning from the caller. The caller decides what to do
+/// with the result, typically `assert_true!(helper(..))` or `expect_true!(helper(..))`. The
+/// function is `#[must_use]`, so ignoring the result is a warning; do not add `#[must_use]`
+/// yourself, which is an error.
+///
+/// The body must evaluate to `()` and must not contain an explicit `return true`: the signature
+/// returns a boolean, so an early `return true` compiles but silently drops the failures that
+/// earlier `expect_*!` calls recorded.
+///
+/// This is the function form of [`subtest!`]; prefer it for helpers that do not capture locals.
+///
+/// # Example
+/// ```rust,ignore
+/// #[test_helper]
+/// fn check_value(value: u32) -> bool {
+///     expect_eq!(value, 42);
+/// }
+///
+/// #[test]
+/// fn my_case() {
+///     expect_true!(check_value(42));
+/// }
+/// ```
+pub use unittest_macro::test_helper;
+
 use kprint::kprintln;
 
 #[doc(hidden)]
@@ -697,6 +727,8 @@ macro_rules! unwrap_some {
 /// `unwrap_*!`) return `false` early from the subtest without returning from the enclosing test.
 ///
 /// Returns `bool`: `true` if all assertions in the subtest passed, `false` otherwise.
+///
+/// For a named helper that captures no locals, use [`test_helper`] instead.
 #[macro_export]
 macro_rules! subtest {
     (|| $body:block $(,)?) => {
@@ -733,7 +765,7 @@ mod tests {
     use std::cell::{Cell, RefCell};
     use std::vec::Vec;
 
-    use super::{TestSuiteRegistration, suite};
+    use super::{TestSuiteRegistration, suite, test_helper};
 
     unsafe extern "C" {
         static __start_unittest_testcases: TestSuiteRegistration;
@@ -1475,6 +1507,85 @@ mod tests {
             expect_false!(failing(true));
             expect_true!(failing(false));
         }
+
+        #[test_helper]
+        fn helper_with_expect(should_fail: bool, reached: &Cell<bool>) -> bool {
+            expect_true!(!should_fail);
+            reached.set(true);
+        }
+
+        #[test_helper]
+        fn helper_with_assert(should_fail: bool, reached: &Cell<bool>) -> bool {
+            assert_true!(!should_fail);
+            reached.set(true);
+        }
+
+        #[test_helper]
+        fn helper_with_unwrap_ok(
+            value: Result<u32, zx_status::Status>,
+            reached: &Cell<bool>,
+        ) -> bool {
+            let _ = unwrap_ok!(value);
+            reached.set(true);
+        }
+
+        #[test_helper]
+        fn helper_with_unwrap_some(value: Option<u32>, reached: &Cell<bool>) -> bool {
+            let _ = unwrap_some!(value);
+            reached.set(true);
+        }
+
+        #[test_helper]
+        fn helper_with_user_all_ok(all_ok: bool) -> bool {
+            expect_true!(all_ok);
+        }
+
+        /// Test that #[test_helper] returns whether its assertions passed.
+        #[test]
+        fn test_helper_status() {
+            let reached = Cell::new(false);
+            expect_true!(helper_with_expect(false, &reached));
+            expect_true!(reached.get());
+            reached.set(false);
+            expect_false!(helper_with_expect(true, &reached));
+            expect_true!(reached.get());
+        }
+
+        /// Test that a parameter named like the macro's own status is not shadowed by it.
+        #[test]
+        fn test_helper_hygiene() {
+            expect_true!(helper_with_user_all_ok(true));
+            expect_false!(helper_with_user_all_ok(false));
+        }
+
+        /// Test that a failed assert in a #[test_helper] returns early, without failing the caller.
+        #[test]
+        fn test_helper_assert_returns_early() {
+            let reached = Cell::new(false);
+            expect_true!(helper_with_assert(false, &reached));
+            expect_true!(reached.get());
+            reached.set(false);
+            expect_false!(helper_with_assert(true, &reached));
+            expect_false!(reached.get());
+        }
+
+        /// Test that a failed unwrap in a #[test_helper] returns early, without failing the caller.
+        #[test]
+        fn test_helper_unwrap_returns_early() {
+            let reached = Cell::new(false);
+            expect_true!(helper_with_unwrap_ok(Ok(1), &reached));
+            expect_true!(reached.get());
+            reached.set(false);
+            expect_false!(helper_with_unwrap_ok(Err(zx_status::Status::INTERNAL), &reached));
+            expect_false!(reached.get());
+
+            reached.set(false);
+            expect_true!(helper_with_unwrap_some(Some(1), &reached));
+            expect_true!(reached.get());
+            reached.set(false);
+            expect_false!(helper_with_unwrap_some(None, &reached));
+            expect_false!(reached.get());
+        }
     }
 
     #[test]
@@ -1589,10 +1700,18 @@ mod tests {
             unsafe { CStr::from_ptr(suite.desc) }.to_str().unwrap(),
             "Subtests description."
         );
-        std::assert_eq!(suite.test_cnt, 1);
-        let case = unsafe { &*suite.tests };
-        std::assert_eq!(unsafe { CStr::from_ptr(case.name) }.to_bytes(), b"test_shadowing");
-        assert!((case.fn_)());
+        std::assert_eq!(suite.test_cnt, 5);
+        let cases = suite.cases();
+        std::assert!(cases.iter().map(|case| case.name()).eq([
+            "test_shadowing",
+            "test_helper_status",
+            "test_helper_hygiene",
+            "test_helper_assert_returns_early",
+            "test_helper_unwrap_returns_early",
+        ]));
+        for case in cases {
+            assert!((case.fn_)());
+        }
     }
 
     #[test]

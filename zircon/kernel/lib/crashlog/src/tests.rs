@@ -10,7 +10,7 @@ mod crashlog_tests {
     use kprint::kprintln;
     use unittest::{
         assert_eq, assert_gt, assert_le, assert_ok, assert_true, expect_eq, expect_false,
-        expect_gt, expect_lt, expect_true, subtest, unwrap_some,
+        expect_gt, expect_lt, expect_true, test_helper, unwrap_some,
     };
     use zx_status::Status;
 
@@ -26,14 +26,12 @@ mod crashlog_tests {
         text.windows(needle.len()).any(|window| window == needle)
     }
 
+    #[test_helper]
     fn expect_banner(text: &[u8]) -> bool {
-        let check = subtest!(|text: &[u8]| {
-            expect_true!(contains(text, b"ZIRCON REBOOT REASON"));
-            expect_true!(contains(text, b"UPTIME"));
-            expect_true!(contains(text, b"build ID"));
-            expect_true!(contains(text, b"zx_system_get_version_string:"));
-        });
-        check(text)
+        expect_true!(contains(text, b"ZIRCON REBOOT REASON"));
+        expect_true!(contains(text, b"UPTIME"));
+        expect_true!(contains(text, b"build ID"));
+        expect_true!(contains(text, b"zx_system_get_version_string:"));
     }
 
     /// NoCrash

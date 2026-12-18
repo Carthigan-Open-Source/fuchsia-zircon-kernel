@@ -25,7 +25,11 @@ later in Tier 3 after Gate 2 passes, or in parallel in `exhaustive` mode).
     false`, they cannot be used directly in a spawned
     `extern "C" fn(...) -> i32` thread entry; wrap the thread body in
     `unittest::subtest!` and report its `bool` result back to the test (and
-    never `.unwrap()` / `.expect(...)` inside the thread either). Inside
+    never `.unwrap()` / `.expect(...)` inside the thread either). A helper
+    function that uses these macros should be annotated with
+    `#[unittest::test_helper]` and declared `-> bool`, which gives it its own
+    status and makes it return whether its assertions passed, rather than
+    wrapping its body in a `subtest!` closure. Inside
     IRQ-disabled or spinlock critical sections, **must** use non-short-circuiting
     `expect_true!`, `expect_eq!`, etc., rather than `assert_*`, so a failure
     does not early-return while holding a spinlock or leaving interrupts
