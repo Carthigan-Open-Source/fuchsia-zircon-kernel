@@ -96,6 +96,13 @@ impl FutexId {
     }
 }
 
+/// Private kernel-to-vDSO status that `futex_swap` returns when it is interrupted (e.g. by thread
+/// suspend) before performing the wake on `wake_ptr`. `_zx_futex_swap`
+/// (lib/userabi/vdso/zx_futex_swap.cc) restarts the whole swap on it, so it never reaches the
+/// caller. Defined in `//zircon/vdso/errors.fidl` (`ERR_INTERNAL_INTR_SWAP_RESTART = -503`).
+const ZX_ERR_INTERNAL_INTR_SWAP_RESTART: Status =
+    Status::err_from_raw(zx_types::ZX_ERR_INTERNAL_INTR_SWAP_RESTART);
+
 // Gets a reference to the thread that the user is asserting is the new owner of
 // the futex.  The thread must have the same futex context as the caller since
 // futexes may not be owned by threads with different futex contexts.  In addition,
@@ -1139,8 +1146,10 @@ impl FutexContext {
                 // thread has woken and become rescheduled, and we will need to drop it
                 // ourselves as we unwind.
                 let block_result = {
-                    let blocking_tid = new_owner
-                        // SAFETY: `new_owner`'s ChainLock is held.
+                    let blocking_tid = locking_details
+                        .new_owner()
+                        // SAFETY: The validated `new_owner`'s ChainLock is held by
+                        // `locking_details` until `block_and_assign_owner_locked` drops it.
                         .map(|owner| unsafe { owner.tid() })
                         .unwrap_or(ZX_KOID_INVALID);
                     let _block_tracer = begin_scope_cond!(
@@ -1198,6 +1207,15 @@ impl FutexContext {
             }
         };
 
+        self.finish_futex_wait(result, &current_thread, current_core_thread)
+    }
+
+    fn finish_futex_wait(
+        &self,
+        result: Result<(), Status>,
+        current_thread: &ThreadDispatcher,
+        current_core_thread: ThreadPtr,
+    ) -> Result<(), Status> {
         // If we were woken by another thread, then our block result will be ZX_OK.
         // We know that the thread has handled releasing our pending op reference, and
         // has reset our blocking futex ID to zero.  No special action should be
@@ -1207,8 +1225,8 @@ impl FutexContext {
             // futex ID.
             // SAFETY: Upholds [`ThreadDispatcher::blocking_futex_id`] under `FutexContext`'s
             // synchronization protocol: `current_thread` is the running thread after being removed
-            // from all futex wait queues (`FutexWake` cleared `blocking_futex_id` under its
-            // ChainLock before waking us).
+            // from all futex wait queues (`FutexWake` / `FutexSwap` cleared `blocking_futex_id`
+            // under its ChainLock before waking us).
             debug_assert_eq!(unsafe { current_thread.blocking_futex_id() }, FutexId::null().get());
             return Ok(());
         }
@@ -1559,6 +1577,339 @@ impl FutexContext {
 
         // Now just return.  The futex states will return to the pool as needed.
         Ok(())
+    }
+
+    /// Atomically wakes at most one thread waiting on `wake_ptr` (clearing `wake_ptr`'s owner, the
+    /// same as `futex_wake`) and blocks the caller on `wait_ptr` if `*wait_ptr == current_value`
+    /// (assigning `new_futex_owner` as `wait_ptr`'s owner, the same as `futex_wait`).
+    ///
+    /// If `*wait_ptr != current_value`, the wake on `wake_ptr` still occurs and the call returns
+    /// `Err(Status::BAD_STATE)` without blocking.
+    ///
+    /// May block on page requests and must be called without locks held.
+    pub fn futex_swap(
+        &self,
+        wake_ptr: UserInPtr<zx_futex_t>,
+        wait_ptr: UserInPtr<zx_futex_t>,
+        current_value: i32,
+        new_futex_owner: HandleValue,
+        deadline: &Deadline,
+    ) -> Result<(), Status> {
+        ltrace_entry!();
+
+        // As we may need to perform fault resolution later, ensure our caller is not holding any
+        // locks.
+        lockdep::assert_no_locks_held();
+
+        validate_futex_pointer(wake_ptr)?;
+        validate_futex_pointer(wait_ptr)?;
+        // Unlike `wait_ptr` (which is range-checked when read below), `wake_ptr` is never
+        // dereferenced directly, so reject a `wake_ptr` outside the user address space here.
+        if !crate::arch_rs::vm::is_user_accessible_range(
+            wake_ptr.as_ptr() as usize,
+            size_of::<zx_futex_t>(),
+        ) {
+            return Err(Status::INVALID_ARGS);
+        }
+
+        let wake_id = FutexId::new(wake_ptr);
+        let wait_id = FutexId::new(wait_ptr);
+        if wake_id == wait_id {
+            return Err(Status::INVALID_ARGS);
+        }
+
+        // Activate `FutexState`s for both `wake_ptr` and `wait_ptr` under `pool_lock` (matching
+        // `futex_requeue`; `grow_futex_state_pool` reserves two `FutexState`s per thread, and
+        // `wake_futex_ref` is released before blocking on `wait_ptr`) so two-futex serialization
+        // and pre-wake fault restart (`ZX_ERR_INTERNAL_INTR_SWAP_RESTART`) hold even when
+        // `wake_ptr` had no prior waiters.
+        let (mut wake_futex_ref, mut wait_futex_ref) = {
+            ksync::lock!(let mut ref_lookup_guard = self.lock_pool_lock());
+            let wake_ref = self.activate_futex_locked(wake_id, ref_lookup_guard.as_mut());
+            let wait_ref = self.activate_futex_locked(wait_id, ref_lookup_guard.as_mut());
+            debug_assert!(!wake_ref.is_null());
+            debug_assert!(!wait_ref.is_null());
+            (wake_ref, wait_ref)
+        };
+
+        // Validate the proposed new owner outside of any FutexState locks, but take no action just
+        // yet (see https://fxbug.dev/42109683 and the comment in `futex_wait`).
+        let validator_result = validate_futex_owner(new_futex_owner);
+        let futex_owner_thread = validator_result.as_ref().ok().and_then(Option::as_deref);
+
+        // SAFETY: Called from a running user thread context.
+        let current_core_thread = unsafe { ThreadPtr::current() };
+        let current_thread = ThreadDispatcher::get_current();
+
+        let result = loop {
+            // Step 1: Take the `new_futex_owner` ThreadDispatcher mutex before any spinlock.
+            // SAFETY: `futex_swap` runs in blockable user thread context without holding any
+            // `ThreadDispatcher` lock on entry (and releases `futex_owner_guard` before retrying
+            // after a soft fault), so the calling thread does not already hold
+            // `futex_owner_thread`'s dispatcher lock.
+            let mut futex_owner_guard =
+                unsafe { NullableThreadDispatcherGuard::new(futex_owner_thread) };
+            // Step 2: Disable eager rescheduling (preemption and remote reschedule IPIs) and
+            // interrupts.
+            let mut preempt_disabler = AnnotatedAutoEagerReschedDisabler::new();
+            let irqd = InterruptDisableGuard::new();
+            // Step 3: Take both FutexState spinlocks in deadlock-free address order. Interrupts
+            // are already disabled by `irqd`, so use `NoIrqSavePolicy` to avoid redundant IRQ
+            // save/disable/restore on the swap hot path.
+            ksync::lock!(
+                let mut futex_guards =
+                    FutexState::lock_lock_multiple_policy::<2, NoIrqSavePolicy>([
+                        wake_futex_ref.state(),
+                        wait_futex_ref.state(),
+                    ])
+            );
+
+            // SAFETY: `current_thread` is the running thread and cannot be blocked on a futex.
+            debug_assert_eq!(unsafe { current_thread.blocking_futex_id() }, FutexId::null().get());
+
+            // Step 4: Read `*wait_ptr`. On page fault, drop everything, resolve via `soft_fault`,
+            // and retry.
+            let mut value: i32 = 0;
+            // SAFETY: `value` is a valid stack `i32` and `wait_ptr` is a user pointer.
+            let copy_result = unsafe {
+                arch_copy_from_user_capture_faults(
+                    (&raw mut value).cast(),
+                    wait_ptr.as_ptr().cast(),
+                    size_of::<i32>(),
+                    CopyContext::BlockingNotAllowed,
+                )
+            };
+            if let Err(copy_err) = copy_result {
+                futex_guards.as_mut().release();
+                drop(irqd);
+                futex_owner_guard.release();
+                preempt_disabler.enable();
+                if let Some(fault) = copy_err.fault_info {
+                    // Pass `pf_flag::USER` so that `soft_fault` is suspendable while waiting on a
+                    // user pager: no wake has occurred yet, so `Status::INTERRUPTED_RETRY` can
+                    // cleanly restart the entire syscall via `ZX_ERR_INTERNAL_INTR_SWAP_RESTART`.
+                    // SAFETY: Called in blockable user thread context (`!blocking_disallowed()`)
+                    // after releasing all futex locks, re-enabling interrupts, and re-enabling
+                    // eager rescheduling, with no spinlocks, `ChainLockTransaction`, or
+                    // conflicting locks held and no aliasing Rust references to the syscall's
+                    // active `DeferredDeleteScope`.
+                    match unsafe {
+                        soft_fault(fault.pf_va, fault.pf_flags | crate::vm::fault::flag::USER)
+                    } {
+                        Ok(()) => {
+                            // Drain any `VmObject` queued during `soft_fault` (for example, a VMO
+                            // concurrently unmapped during fault resolution) before looping back to
+                            // re-acquire futex locks and block indefinitely in `futex_swap`.
+                            lockdep::assert_no_locks_held();
+                            // SAFETY: Same context as `soft_fault` above: blockable user thread
+                            // with interrupts enabled, no aliasing Rust references to the active
+                            // `DeferredDeleteScope`, `lockdep::assert_no_locks_held()` above checks
+                            // no lockdep-tracked locks are held (when lockdep is enabled), and all
+                            // futex locks, spinlocks, and `ChainLockTransaction`s were released
+                            // above.
+                            unsafe { drain_current() };
+                            continue;
+                        }
+                        // Interrupted (e.g. by thread suspend) before the wake on `wake_ptr`:
+                        // `_zx_futex_swap` restarts the whole swap on this private status.
+                        Err(Status::INTERRUPTED_RETRY) => {
+                            return Err(ZX_ERR_INTERNAL_INTR_SWAP_RESTART);
+                        }
+                        Err(status) => return Err(status),
+                    }
+                }
+                return Err(copy_err.status);
+            }
+
+            // Step 5: Check `*wait_ptr != current_value`.
+            // On mismatch, still wake at most one waiter from `wake_ptr` (clearing `wake_ptr`'s
+            // owner, same as `zx_futex_wake(1)`) and return `ZX_ERR_BAD_STATE` without blocking.
+            if value != current_value {
+                futex_owner_guard.release();
+                let mut hook = WakeHook;
+                let wake_result = wake_futex_ref.state().waiters.wake_threads(1, &mut hook);
+                wake_futex_ref.set_extra_refs(wake_result.woken);
+                return Err(Status::BAD_STATE);
+            }
+
+            if let Err(&status) = validator_result.as_ref() {
+                if status == Status::BAD_HANDLE {
+                    let _ =
+                        ProcessDispatcher::get_current().enforce_basic_policy(ZX_POL_BAD_HANDLE);
+                }
+                return Err(status);
+            }
+
+            // Validate the proposed owner of `wait_ptr`, then observe its core thread and release
+            // the owner's ThreadDispatcher mutex. Note that `owner_thread` is allowed to be
+            // waiting on `wake_ptr` (the common binder call case `W == new_futex_owner`), so we
+            // only reject if `owner_thread` is `current_thread` or is already waiting on
+            // `wait_ptr`.
+            let mut new_owner_observation = CoreThreadObservation::default();
+            if let Some(owner_thread) = futex_owner_thread {
+                if core::ptr::eq(owner_thread, &*current_thread) {
+                    return Err(Status::INVALID_ARGS);
+                }
+                // SAFETY: Both `FutexState` spinlocks and `futex_owner_guard` are held.
+                if unsafe { owner_thread.blocking_futex_id() } == wait_id.get() {
+                    return Err(Status::INVALID_ARGS);
+                }
+                let owner_token = futex_owner_guard
+                    .token()
+                    .expect("futex_owner_guard must hold the futex owner's dispatcher lock");
+                // SAFETY: `owner_token` was obtained from `futex_owner_guard`, which holds
+                // `owner_thread`'s own dispatcher lock, and we hold the `FutexState` spinlocks.
+                if !unsafe { owner_thread.is_dying_or_dead_locked(&owner_token) } {
+                    // SAFETY: `owner_token` proves `owner_thread`'s dispatcher lock is held, and
+                    // we hold the `FutexState` spinlocks and pending-operation references.
+                    new_owner_observation =
+                        unsafe { owner_thread.observe_core_thread_locked(&owner_token) };
+                }
+            }
+
+            futex_owner_guard.release();
+
+            // Step 6: Open ONE `ChainLockTransaction` covering `wake_ptr` OWQ + head waiter `W`,
+            // and `wait_ptr` OWQ + caller + `new_futex_owner` + downstream PI chain.
+            // SAFETY: Called from a running thread context.
+            let current_kernel_thread = unsafe { ThreadPtr::current().as_ref() };
+            let mut state_saver = NO_IRQ_SAVE_OPTION.save_state();
+            let transaction = ChainLockTransaction::new_unregistered(
+                clt_tag!("FutexContext::FutexSwap"),
+                0,
+                false,
+            );
+            // SAFETY: `transaction` stays in this stack slot and is dropped before `state_saver`
+            // and `irqd`; no other transaction is active on entry.
+            let token = unsafe { transaction.register() };
+
+            let new_owner = new_owner_observation.core_thread();
+            let mut wake_hook = WakeHook;
+            let (
+                mut swap_details,
+                wake_waiters_guard,
+                wait_waiters_guard,
+                mut current_thread_guard,
+            ) = loop {
+                // SAFETY: `current_kernel_thread` is the running thread, `new_owner` is kept valid
+                // by `new_owner_observation`, `wake_futex_ref` and `wait_futex_ref` are distinct
+                // (`wake_id != wait_id`), and no chain locks are held.
+                if let Some(locked) = unsafe {
+                    wait_futex_ref.state().waiters.lock_for_swap_operation_or_backoff(
+                        &wake_futex_ref.state().waiters,
+                        current_kernel_thread,
+                        new_owner.map(|owner| owner.as_ref()),
+                        &mut wake_hook,
+                        &token,
+                    )
+                } {
+                    break locked;
+                }
+                transaction.assert_num_locks_held(0);
+                state_saver.relax(&transaction);
+            };
+
+            ChainLockTransaction::finalize(&token);
+
+            // Step 7: Drop the new owner observation and both `FutexState` spinlocks.
+            new_owner_observation.release();
+
+            // Record the futex ID of `wait_ptr` before dropping `futex_guards`, so concurrent
+            // `futex_wait`, `futex_requeue`, and `futex_swap` owner checks that acquire `wait_ptr`'s
+            // state lock are guaranteed to observe it. This is safe before
+            // `dequeue_swap_wake_waiter_locked` and `wake_futex_ref.release()` because
+            // `current_thread` is guaranteed to block on `wait_ptr` (there are no error returns
+            // between here and `block_and_assign_owner_for_swap_locked`) and `blocking_futex_id` is
+            // cleared unconditionally after `block_and_assign_owner_for_swap_locked` returns.
+            // SAFETY: `current_thread` is the running thread, and its ChainLock, `wait_ptr`'s
+            // wait queue ChainLock, and `futex_guards` (covering `wait_ptr`'s `FutexState` lock)
+            // are held.
+            unsafe { current_thread.set_blocking_futex_id(wait_id.get()) };
+
+            futex_guards.as_mut().release();
+
+            // Dequeue at most 1 waiter `W` from `wake_ptr`'s OWQ (clearing `wake_ptr`'s owner,
+            // keeping `W`'s ChainLock held in `swap_details`, and releasing `wake_ptr`'s OWQ lock
+            // unless `old_owner_stop_point == wake_owq` or `new_owner_stop_point == wake_owq`, in
+            // which case `swap_details.wake_guard` retains `wake_owq`'s ChainLock until
+            // `block_and_assign_owner_for_swap_locked` finishes PI propagation and drops
+            // `chain_guard`).
+            //
+            // Release `wake_futex_ref` before blocking so the caller never pins `wake_ptr`'s
+            // `FutexState` while blocked on `wait_ptr`. Releasing `wake_futex_ref` here is sound
+            // even when `swap_details.wake_guard` is retained: `wake_owq` can only be a stop point
+            // for `old_wait_owner` or `new_owner` if at least one non-woken waiter `T != W`
+            // remains blocked in `wake_owq`, whose `PendingOpRef` keeps `wake_ptr`'s
+            // `pending_operation_count >= 1` while `wake_owq`'s ChainLock is held (preventing
+            // `FutexState` recycling while `swap_details.wake_guard` borrows `&OwnedWaitQueue`).
+            // Note that `release()` acquires `pool_lock` inside the finalized
+            // `ChainLockTransaction` (following `RequeueHook::on_wake_or_requeue`).
+            // SAFETY: Preemption is disabled by `preempt_disabler`.
+            let preempt_disabled_token = unsafe { PreemptDisabledToken::new() };
+            // SAFETY: `swap_details` and `wake_waiters_guard` were produced by
+            // `lock_for_swap_operation_or_backoff` in the finalized transaction.
+            let woken_count = unsafe {
+                OwnedWaitQueue::dequeue_swap_wake_waiter_locked(
+                    wake_waiters_guard,
+                    &mut swap_details,
+                    &mut wake_hook,
+                    &token,
+                    &preempt_disabled_token,
+                )
+            };
+            wake_futex_ref.set_extra_refs(woken_count);
+            wake_futex_ref.release();
+
+            let _by = AutoBlocked::new(Blocked::FUTEX);
+
+            let block_result = {
+                let blocking_tid = swap_details
+                    .new_owner()
+                    // SAFETY: The validated `new_owner`'s ChainLock is held by `swap_details`
+                    // until `block_and_assign_owner_for_swap_locked` drops it.
+                    .map(|owner| unsafe { owner.tid() })
+                    .unwrap_or(ZX_KOID_INVALID);
+                let _block_tracer = begin_scope_cond!(
+                    FUTEX_BLOCK_TRACING_ENABLED,
+                    "kernel:sched",
+                    "futex_block",
+                    "futex_id" => wait_id.get() as u64,
+                    "blocking_tid" => blocking_tid,
+                );
+
+                lock_trace_duration!(
+                    "Futex::Swap",
+                    "futex_id" => ArgValue::Pointer(wait_id.get()),
+                );
+
+                // SAFETY: `current_core_thread` is the current thread with its ChainLock held.
+                let flow_id = unsafe { current_core_thread.take_next_lock_flow_id() };
+                lock_trace_flow_begin!("contend_futex", flow_id);
+
+                let mut current_thread_proof = current_thread_guard.proof();
+                // SAFETY: All required ChainLocks are held in the finalized transaction, and
+                // `wait_futex_ref` keeps `wait_ptr`'s `FutexState` alive until this call returns.
+                unsafe {
+                    OwnedWaitQueue::block_and_assign_owner_for_swap_locked(
+                        wait_waiters_guard,
+                        &mut current_thread_proof,
+                        deadline,
+                        &mut swap_details,
+                        ResourceOwnership::Normal,
+                        Interruptible::Yes,
+                        ForceInheritance::No,
+                        &token,
+                        &preempt_disabled_token,
+                    )
+                }
+            };
+
+            wait_futex_ref.cancel_ref();
+            current_thread_guard.release();
+            break block_result;
+        };
+
+        self.finish_futex_wait(result, &current_thread, current_core_thread)
     }
 
     /// Get the KOID of the current owner of the specified futex, if any, or ZX_KOID_INVALID if

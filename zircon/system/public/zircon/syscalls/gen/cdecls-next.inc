@@ -15,6 +15,12 @@ _ZX_SYSCALL_DECL(debug_resume, zx_status_t, _ZX_SYSCALL_EXTERN_C, 1, (resource),
 _ZX_SYSCALL_DECL(debug_suspend, zx_status_t, _ZX_SYSCALL_EXTERN_C, 1, (resource),
                  (_ZX_SYSCALL_ANNO(use_handle("Fuchsia")) zx_handle_t resource))
 
+_ZX_SYSCALL_DECL(futex_swap, zx_status_t, _ZX_SYSCALL_EXTERN_C, 5,
+                 (wake_ptr, wait_ptr, current_value, new_futex_owner, deadline),
+                 (const zx_futex_t* wake_ptr, const zx_futex_t* wait_ptr, int32_t current_value,
+                  _ZX_SYSCALL_ANNO(use_handle("Fuchsia")) zx_handle_t new_futex_owner,
+                  zx_instant_mono_t deadline))
+
 _ZX_SYSCALL_DECL(iob_allocate_id, zx_status_t, _ZX_SYSCALL_EXTERN_C, 6,
                  (handle, options, region_index, blob, blob_size, id),
                  (_ZX_SYSCALL_ANNO(use_handle("Fuchsia")) zx_handle_t handle,

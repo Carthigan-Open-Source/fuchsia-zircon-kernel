@@ -8,7 +8,7 @@ use super::pi_chain::StopAtCycle;
 use super::propagate::{ADD_SINGLE_EDGE_OP, REMOVE_SINGLE_EDGE_OP};
 use super::{
     IWakeRequeueHook, OWNED_MAGIC, OwnedWaitQueue, ThreadUnblockList, assume_locked,
-    assume_synchronized_read_only, raw_lock, thread_stop_point,
+    assume_synchronized_read_only, raw_lock, thread_stop_point, unlock_owner_chain,
 };
 use crate::kconcurrent::{
     Action, ChainLock, ChainLockProof, ChainLockResult, ChainLockTransaction,
@@ -25,6 +25,10 @@ use core::marker::PhantomData;
 use core::pin::Pin;
 use core::ptr::NonNull;
 use pin_init::{PinInit, pin_data};
+
+/// The guards held after a successful [`OwnedWaitQueue::lock_for_requeue_operation_or_backoff`]:
+/// those of the wake queue and of the requeue target.
+type RequeueGuards<'a> = (OwnerGuard<'a, OwnedWaitQueue>, OwnerGuard<'a, OwnedWaitQueue>);
 
 /// The lists of locked threads selected for waking and requeueing during a
 /// [`OwnedWaitQueue::wake_and_requeue`] operation.
@@ -605,6 +609,48 @@ impl ChainLockProof<'_, OwnedWaitQueue> {
         }
     }
 
+    /// Removes the waiter `t` from this queue along with its PI contribution, after calling
+    /// `wake_hooks`. `t` is left blocked, but in no wait queue, for the caller to unblock.
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure that `t` is blocked in this queue, and that the PI chain downstream
+    /// of this queue is locked by the active (finalized) transaction.
+    #[inline(always)]
+    pub(super) unsafe fn dequeue_waiter_locked<H: IWakeRequeueHook + ?Sized>(
+        &mut self,
+        t: &mut ChainLockProof<'_, Thread>,
+        wake_hooks: &mut H,
+        force_inheritance: ForceInheritance,
+        clt_token: &ChainLockTransactionToken,
+        preempt_disabled_token: &PreemptDisabledToken,
+    ) {
+        // Call the user's hook, allowing them to maintain any internal bookkeeping
+        // they need to maintain.
+        wake_hooks.on_wake_or_requeue(t);
+
+        // Remove this thread from our collection, then remove its contributions to
+        // our IPVs.
+        let old_target_ep = self.has_deadline_pressure().then(|| self.get_effective_profile());
+        // SAFETY: `t` is blocked in this queue, and the storage is updated below.
+        unsafe { self.as_base().dequeue(t, Ok(())) };
+        // SAFETY: `t` was just removed from this queue, and the caller guarantees that the PI
+        // chain downstream of this queue is locked by the finalized transaction.
+        unsafe {
+            OwnedWaitQueue::begin_propagate_thread_owq(
+                t,
+                self,
+                REMOVE_SINGLE_EDGE_OP,
+                force_inheritance,
+                old_target_ep.as_ref(),
+                clt_token,
+                preempt_disabled_token,
+            );
+        }
+        // SAFETY: `t` was just removed from this queue's collection.
+        unsafe { self.update_sched_state_storage_thread_removed(t) };
+    }
+
     /// Dequeues a locked waiter `t` from `self`, propagates the PI removal, and assigns `t` as the
     /// new owner of `self` if `option == WakeOption::AssignOwner` and waiters remain.
     ///
@@ -628,33 +674,17 @@ impl ChainLockProof<'_, OwnedWaitQueue> {
         {
             // SAFETY: `t`'s lock is held and no other proof or guard for it is live.
             let mut t_proof = unsafe { assume_locked(t) };
-
-            // Call the user's hook, allowing them to maintain any internal bookkeeping
-            // they need to maintain.
-            wake_hooks.on_wake_or_requeue(&mut t_proof);
-
-            // Remove this thread from our collection, then remove its contributions to
-            // our IPVs.
-            let old_target_ep = self.has_deadline_pressure().then(|| self.get_effective_profile());
-            // SAFETY: `t` is blocked in this queue, and the storage is updated below.
-            unsafe { self.as_base().dequeue(&mut t_proof, Ok(())) };
-            // SAFETY: `t` was just removed from this queue. Per `# Safety`,
-            // `self.owner_thread().is_none()`, so `self` has no downstream PI chain: there are no
-            // further nodes downstream of `self` whose locks must be held, and the locks of `t`
-            // and `self` are proven held by `t_proof` and `self`.
+            // SAFETY: `t` is blocked in this queue, and the caller guarantees that the PI chain
+            // downstream of this queue is locked by the finalized transaction.
             unsafe {
-                OwnedWaitQueue::begin_propagate_thread_owq(
+                self.dequeue_waiter_locked(
                     &mut t_proof,
-                    self,
-                    REMOVE_SINGLE_EDGE_OP,
+                    wake_hooks,
                     force_inheritance,
-                    old_target_ep.as_ref(),
                     clt_token,
                     preempt_disabled_token,
                 );
             }
-            // SAFETY: `t` was just removed from this queue's collection.
-            unsafe { self.update_sched_state_storage_thread_removed(&mut t_proof) };
         }
 
         // If we still have blocked threads, and we are supposed to make this thread
@@ -1099,7 +1129,7 @@ impl OwnedWaitQueue {
         requeue_hooks: &mut RH,
         requeue_locking_details_out: Pin<&mut RequeueLockingDetails>,
         clt_token: &'a ChainLockTransactionToken,
-    ) -> Option<(OwnerGuard<'a, Self>, OwnerGuard<'a, Self>)> {
+    ) -> Option<RequeueGuards<'a>> {
         // Helpers which will release the locks for the threads we just locked,
         // taking them off their unblock lists in the process, if we have to backoff
         // and retry.
@@ -1132,27 +1162,6 @@ impl OwnedWaitQueue {
             unsafe {
                 unlock_and_clear_thread_list(threads.wake_threads, clt_token);
                 unlock_and_clear_thread_list(threads.requeue_threads, clt_token);
-            }
-        }
-
-        // A helper which we can use to unlock owner chains we may be holding during
-        // a backoff situation.
-        //
-        // # Safety
-        //
-        // If `owner` is `Some` and is not `stop`, the chain starting from `owner` must be locked
-        // up to `stop`.
-        unsafe fn unlock_owner_chain(
-            owner: Option<ThreadPtr>,
-            stop: *const c_void,
-            clt_token: &ChainLockTransactionToken,
-        ) {
-            if let Some(owner) = owner.filter(|owner| thread_stop_point(Some(*owner)) != stop) {
-                // SAFETY: The owner is a live thread whose lock is held (per the caller).
-                let owner: &Thread = unsafe { owner.as_ref() };
-                owner.lock().assert_acquired(clt_token);
-                // SAFETY: Forwarded from the caller.
-                unsafe { OwnedWaitQueue::unlock_pi_chain_common(owner, stop, clt_token) };
             }
         }
 
@@ -1643,64 +1652,36 @@ impl OwnedWaitQueue {
 
         // Step 1, remove the target of the wait-queue (this) and unlock its chain,
         // assuming that it has any unique nodes in it.
-        if let Some(old_owner) = guard.proof().owner_thread() {
-            // SAFETY: Forwarded from the caller.
-            unsafe {
-                guard.proof().assign_owner_internal(None, clt_token, preempt_disabled_token);
-            }
-
-            // Don't attempt to unlock this chain if the old owner of the wake-queue is
-            // the same as the old owner stop-point.  The implication here is that the
-            // old-wake-queue-owner locking chain overlaps 100% with one of the other
-            // chains currently held, but which has yet to be dealt with.  For example,
-            // the old owner of the wake-queue could be the same as the old owner of the
-            // requeue-target, or the proposed new owner of the requeue-target.  We need
-            // to keep holding those chains until later on in the process (after we have
-            // dealt with their effects).
-            if thread_stop_point(Some(old_owner)) != *details.old_wake_queue_owner_stop_point {
-                // SAFETY: The old owner's chain is still locked, so it is live.
-                let old_owner: &Thread = unsafe { old_owner.as_ref() };
-                old_owner.lock().assert_acquired(clt_token);
-                // SAFETY: The old owner's chain is locked up to its stop point.
-                unsafe {
-                    Self::unlock_pi_chain_common(
-                        old_owner,
-                        *details.old_wake_queue_owner_stop_point,
-                        clt_token,
-                    );
-                }
-            }
+        //
+        // Don't attempt to unlock this chain if the old owner of the wake-queue is
+        // the same as the old owner stop-point.  The implication here is that the
+        // old-wake-queue-owner locking chain overlaps 100% with one of the other
+        // chains currently held, but which has yet to be dealt with.  For example,
+        // the old owner of the wake-queue could be the same as the old owner of the
+        // requeue-target, or the proposed new owner of the requeue-target.  We need
+        // to keep holding those chains until later on in the process (after we have
+        // dealt with their effects).
+        // SAFETY: Forwarded from the caller.
+        unsafe {
+            guard.proof().remove_owner_and_unlock_chain_locked(
+                *details.old_wake_queue_owner_stop_point,
+                clt_token,
+                preempt_disabled_token,
+            );
         }
 
         // Step 2: If the requeue target has an owner, and that owner is changing,
         // remove the existing owner and unlock the unique nodes in its chain.
         let requeue_owner_changed =
             requeue_target_guard.proof().owner_thread() != *details.new_requeue_target_owner;
-        if let Some(old_requeue_owner) =
-            requeue_target_guard.proof().owner_thread().filter(|_| requeue_owner_changed)
-        {
+        if requeue_owner_changed {
             // SAFETY: Forwarded from the caller.
             unsafe {
-                requeue_target_guard.proof().assign_owner_internal(
-                    None,
+                requeue_target_guard.proof().remove_owner_and_unlock_chain_locked(
+                    *details.old_requeue_target_owner_stop_point,
                     clt_token,
                     preempt_disabled_token,
                 );
-            }
-            if thread_stop_point(Some(old_requeue_owner))
-                != *details.old_requeue_target_owner_stop_point
-            {
-                // SAFETY: The old requeue owner's chain is still locked, so it is live.
-                let old_requeue_owner: &Thread = unsafe { old_requeue_owner.as_ref() };
-                old_requeue_owner.lock().assert_acquired(clt_token);
-                // SAFETY: The old requeue owner's chain is locked up to its stop point.
-                unsafe {
-                    Self::unlock_pi_chain_common(
-                        old_requeue_owner,
-                        *details.old_requeue_target_owner_stop_point,
-                        clt_token,
-                    );
-                }
             }
         }
 

@@ -30,7 +30,6 @@ core_tests = [
   "event-pair",
   "exceptions",
   "fifo",
-  "futex",
   "handle-close",
   "handle-dup",
   "handle-info",
@@ -62,6 +61,7 @@ core_tests = [
 # test, but not a standalone bootfs test.
 # TODO(https://fxbug.dev/42170954): Remove this once standalone bootfs tests can access the next vDSO.
 requires_next_vdso = [
+  "futex",
   "iob",
   "rseq",
 
@@ -259,7 +259,9 @@ if (is_fuchsia) {
       "//zircon/system/ulib/zxtest",
     ]
 
-    deps += all_bootfs_tests + unified_only
+    # Keep futex in unified core-tests and core-tests-stable-vdso after moving
+    # it to `requires_next_vdso` for standalone bootfs exclusion.
+    deps += all_bootfs_tests + [ "futex" ] + unified_only
 
     # LTO for this target requires a massive amount of memory.
     # Remotely: run on a bigger RBE worker

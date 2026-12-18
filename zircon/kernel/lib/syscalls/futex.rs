@@ -120,6 +120,36 @@ pub fn sys_futex_requeue_single_owner(
     })
 }
 
+// zx_status_t zx_futex_swap_noretry
+#[syscall]
+pub fn sys_futex_swap_noretry(
+    wake_ptr: UserInPtr<zx_futex_t>,
+    wait_ptr: UserInPtr<zx_futex_t>,
+    current_value: i32,
+    new_futex_owner: HandleValue,
+    deadline: zx_instant_mono_t,
+) -> Result<(), Status> {
+    ltracef!(
+        "wake_futex {:p} wait_futex {:p} current {}\n",
+        wake_ptr.as_ptr(),
+        wait_ptr.as_ptr(),
+        current_value
+    );
+
+    ProcessDispatcher::with_current(|dispatcher| {
+        let slack = dispatcher.get_timer_slack_policy();
+        let slack_deadline = Deadline::new(InstantUnknown(deadline), slack);
+
+        dispatcher.futex_context().futex_swap(
+            wake_ptr,
+            wait_ptr,
+            current_value,
+            new_futex_owner,
+            &slack_deadline,
+        )
+    })
+}
+
 #[syscall]
 pub fn sys_futex_get_owner(
     value_ptr: UserInPtr<zx_futex_t>,

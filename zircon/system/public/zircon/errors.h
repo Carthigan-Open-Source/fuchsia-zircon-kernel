@@ -226,4 +226,9 @@
 // not be seen outside of the VDSO.
 #define ZX_ERR_INTERNAL_INTR_KILLED (-502)
 
+// A futex swap was interrupted before performing its wake and must be
+// restarted by the VDSO. This is a private error that should not be seen
+// outside of the VDSO.
+#define ZX_ERR_INTERNAL_INTR_SWAP_RESTART (-503)
+
 #endif  // ZIRCON_ERRORS_H_

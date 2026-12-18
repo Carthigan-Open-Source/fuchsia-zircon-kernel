@@ -16,7 +16,7 @@ mod tests {
         IRQ_SAVE_OPTION, OwnerGuard, PREEMPT_DISABLE_AND_IRQ_SAVE_OPTION, TransactionResult,
         clt_tag, single_chain_lock_guard_owned,
     };
-    use crate::kernel::deadline::Deadline;
+    use crate::kernel::deadline::{Deadline, TimerSlack};
     use crate::kernel::scheduler;
     use crate::kernel::thread::{
         self, AnnotatedAutoEagerReschedDisabler, PreemptDisabledToken, Thread, ThreadPtr,
@@ -1430,5 +1430,407 @@ mod tests {
         );
         expect_true!(locked_res_2 == WakeThreadsResult::default());
         expect_true!(owq_ref.lock().is_unlocked());
+    }
+
+    /// Observations from a 3-step `OwnedWaitQueue` swap operation.
+    struct SwapObservations {
+        validated_new_owner: Option<ThreadPtr>,
+        dequeued: u32,
+        wake_owq_locked_after_dequeue: bool,
+        result: Result<(), Status>,
+    }
+
+    /// Executes `lock_for_swap_operation_or_backoff` -> `dequeue_swap_wake_waiter_locked` ->
+    /// `block_and_assign_owner_for_swap_locked` on the current thread and returns observations.
+    fn swap_current_thread<H: IWakeRequeueHook>(
+        wake_owq: &OwnedWaitQueue,
+        wait_owq: &OwnedWaitQueue,
+        new_owner: Option<&Thread>,
+        hooks: &mut H,
+        deadline: Deadline,
+    ) -> SwapObservations {
+        // SAFETY: Called from a running kernel thread.
+        let current = unsafe { ThreadPtr::current().as_ref() };
+        let _eager_resched_disabler = AnnotatedAutoEagerReschedDisabler::new();
+        // SAFETY: Preemption is disabled by `_eager_resched_disabler`.
+        let preempt_token = unsafe { PreemptDisabledToken::new() };
+        ChainLockTransaction::until_done(
+            IRQ_SAVE_OPTION,
+            clt_tag!("owq_rust_test_swap"),
+            |token| -> TransactionResult<SwapObservations> {
+                // SAFETY: No locks are held, `wake_owq` and `wait_owq` are distinct, `current` is
+                // the running thread, and `new_owner` (if any) is kept alive by the test.
+                let Some((mut details, wake_guard, wait_guard, mut current_guard)) = (unsafe {
+                    wait_owq.lock_for_swap_operation_or_backoff(
+                        wake_owq, current, new_owner, hooks, token,
+                    )
+                }) else {
+                    return Action::Backoff.into();
+                };
+                ChainLockTransaction::finalize(token);
+                let validated_new_owner = details.new_owner();
+                // SAFETY: `wake_guard` and `details` came from
+                // `lock_for_swap_operation_or_backoff` in this finalized transaction.
+                let dequeued = unsafe {
+                    OwnedWaitQueue::dequeue_swap_wake_waiter_locked(
+                        wake_guard,
+                        &mut details,
+                        hooks,
+                        token,
+                        &preempt_token,
+                    )
+                };
+                let wake_owq_locked_after_dequeue = !wake_owq.lock().is_unlocked();
+                let mut current_proof = current_guard.proof();
+                // SAFETY: `wait_guard` and `details` were prepared above in the finalized
+                // transaction with preemption disabled.
+                let result = unsafe {
+                    OwnedWaitQueue::block_and_assign_owner_for_swap_locked(
+                        wait_guard,
+                        &mut current_proof,
+                        &deadline,
+                        &mut details,
+                        ResourceOwnership::Normal,
+                        Interruptible::No,
+                        ForceInheritance::No,
+                        token,
+                        &preempt_token,
+                    )
+                };
+                current_guard.release();
+                TransactionResult::Value(SwapObservations {
+                    validated_new_owner,
+                    dequeued,
+                    wake_owq_locked_after_dequeue,
+                    result,
+                })
+            },
+        )
+    }
+
+    /// Returns the front waiter currently queued in `owq`, if any.
+    fn peek_front_waiter(owq: &OwnedWaitQueue) -> Option<ThreadPtr> {
+        single_chain_lock_guard_owned!(
+            scope,
+            owq,
+            IRQ_SAVE_OPTION,
+            clt_tag!("owq_rust_test_peek_front")
+        );
+        scope.proof().peek_front()
+    }
+
+    /// Verifies `new_owner_stop_point == wake_owq` retains `wake_guard` across dequeue.
+    #[test]
+    fn swap_new_owner_stop_point_at_wake_owq() {
+        stack_pin_init!(let wake_owq = OwnedWaitQueue::init());
+        stack_pin_init!(let wait_owq = OwnedWaitQueue::init());
+        let wake_ref: &OwnedWaitQueue = &wake_owq;
+        let wait_ref: &OwnedWaitQueue = &wait_owq;
+        let queues = [wake_ref, wait_ref];
+
+        let ctx1 = WaiterContext::new(wake_ref, None);
+        let ctx2 = WaiterContext::new(wake_ref, None);
+        // SAFETY: `w1` and `w2` are joined before `ctx1`, `ctx2`, and `queues` are dropped.
+        let w1 = unwrap_ok!(unsafe { spawn_waiter(&ctx1, &queues) });
+        let w2 = unwrap_ok!(unsafe { spawn_waiter(&ctx2, &queues) });
+
+        let front = peek_front_waiter(wake_ref).expect("wake_owq should have a front waiter");
+        let (head, non_head) = if front == w1.thread() { (w1, w2) } else { (w2, w1) };
+
+        let mut hooks = DefaultWakeHooks;
+        let deadline = Deadline::after_mono(DurationMono::from_millis(10), TimerSlack::none());
+        // SAFETY: `non_head` is alive and blocked in `wake_owq`.
+        let obs = swap_current_thread(
+            wake_ref,
+            wait_ref,
+            Some(unsafe { non_head.thread().as_ref() }),
+            &mut hooks,
+            deadline,
+        );
+        expect_eq!(obs.dequeued, 1);
+        expect_true!(obs.validated_new_owner == Some(non_head.thread()));
+        expect_true!(obs.wake_owq_locked_after_dequeue);
+        assert_err!(obs.result, Status::TIMED_OUT);
+        expect_true!(wake_ref.lock().is_unlocked());
+        expect_true!(wait_ref.lock().is_unlocked());
+
+        assert_eq!(unwrap_ok!(head.join()), 0);
+        let wake_rest = wake_ref.wake_threads(u32::MAX, &mut DefaultWakeHooks);
+        expect_eq!(wake_rest.woken, 1);
+        assert_eq!(unwrap_ok!(non_head.join()), 0);
+    }
+
+    /// Verifies `old_owner_stop_point == wake_owq` retains `wake_guard` and clears old owner.
+    #[test]
+    fn swap_old_owner_stop_point_at_wake_owq() {
+        stack_pin_init!(let wake_owq = OwnedWaitQueue::init());
+        stack_pin_init!(let wait_owq = OwnedWaitQueue::init());
+        let wake_ref: &OwnedWaitQueue = &wake_owq;
+        let wait_ref: &OwnedWaitQueue = &wait_owq;
+        let queues = [wake_ref, wait_ref];
+
+        let ctx1 = WaiterContext::new(wake_ref, None);
+        let ctx2 = WaiterContext::new(wake_ref, None);
+        // SAFETY: Waiters are joined before contexts and queues are dropped.
+        let w1 = unwrap_ok!(unsafe { spawn_waiter(&ctx1, &queues) });
+        let w2 = unwrap_ok!(unsafe { spawn_waiter(&ctx2, &queues) });
+
+        let front = peek_front_waiter(wake_ref).expect("wake_owq should have a front waiter");
+        let (head, non_head) = if front == w1.thread() { (w1, w2) } else { (w2, w1) };
+
+        // Block `u` in `wait_owq` owned by `non_head` (whose PI chain stops at `wake_owq`).
+        let u_ctx = WaiterContext::new(wait_ref, Some(non_head.thread()));
+        // SAFETY: `u` is joined before `u_ctx`, `non_head`, and `queues` are dropped.
+        let u = unwrap_ok!(unsafe { spawn_waiter(&u_ctx, &queues) });
+        assert_true!(observe_owner(wait_ref) == Some(non_head.thread()));
+
+        let mut hooks = DefaultWakeHooks;
+        let deadline = Deadline::after_mono(DurationMono::from_millis(10), TimerSlack::none());
+        let obs = swap_current_thread(wake_ref, wait_ref, None, &mut hooks, deadline);
+        expect_eq!(obs.dequeued, 1);
+        expect_true!(obs.validated_new_owner.is_none());
+        expect_true!(obs.wake_owq_locked_after_dequeue);
+        assert_err!(obs.result, Status::TIMED_OUT);
+        expect_true!(observe_owner(wait_ref).is_none());
+
+        assert_eq!(unwrap_ok!(head.join()), 0);
+        let _ = wake_ref.wake_threads(u32::MAX, &mut DefaultWakeHooks);
+        let _ = wait_ref.wake_threads(u32::MAX, &mut DefaultWakeHooks);
+        assert_eq!(unwrap_ok!(u.join()), 0);
+        assert_eq!(unwrap_ok!(non_head.join()), 0);
+    }
+
+    /// Verifies swap locking when `old_wait_owner == W` and when `old_wait_owner == current_thread`.
+    #[test]
+    fn swap_old_wait_owner_is_woken_or_current() {
+        // Case 1: `old_wait_owner == W` (the head waiter being woken from `wake_owq`).
+        {
+            stack_pin_init!(let wake_owq = OwnedWaitQueue::init());
+            stack_pin_init!(let wait_owq = OwnedWaitQueue::init());
+            let wake_ref: &OwnedWaitQueue = &wake_owq;
+            let wait_ref: &OwnedWaitQueue = &wait_owq;
+            let queues = [wake_ref, wait_ref];
+
+            let w_ctx = WaiterContext::new(wake_ref, None);
+            // SAFETY: Waiters are joined before contexts and queues are dropped.
+            let w = unwrap_ok!(unsafe { spawn_waiter(&w_ctx, &queues) });
+            let u_ctx = WaiterContext::new(wait_ref, Some(w.thread()));
+            let u = unwrap_ok!(unsafe { spawn_waiter(&u_ctx, &queues) });
+            assert_true!(observe_owner(wait_ref) == Some(w.thread()));
+
+            let mut hooks = DefaultWakeHooks;
+            let deadline = Deadline::after_mono(DurationMono::from_millis(10), TimerSlack::none());
+            let obs = swap_current_thread(wake_ref, wait_ref, None, &mut hooks, deadline);
+            expect_eq!(obs.dequeued, 1);
+            expect_true!(obs.validated_new_owner.is_none());
+            assert_err!(obs.result, Status::TIMED_OUT);
+            expect_true!(observe_owner(wait_ref).is_none());
+
+            assert_eq!(unwrap_ok!(w.join()), 0);
+            let _ = wait_ref.wake_threads(u32::MAX, &mut DefaultWakeHooks);
+            assert_eq!(unwrap_ok!(u.join()), 0);
+        }
+
+        // Case 2: `old_wait_owner == current_thread`.
+        {
+            stack_pin_init!(let wake_owq = OwnedWaitQueue::init());
+            stack_pin_init!(let wait_owq = OwnedWaitQueue::init());
+            let wake_ref: &OwnedWaitQueue = &wake_owq;
+            let wait_ref: &OwnedWaitQueue = &wait_owq;
+            let queues = [wake_ref, wait_ref];
+
+            // SAFETY: Called from a running kernel thread.
+            let current_ptr = unsafe { ThreadPtr::current() };
+            let w_ctx = WaiterContext::new(wake_ref, None);
+            // SAFETY: Waiters are joined before contexts and queues are dropped.
+            let w = unwrap_ok!(unsafe { spawn_waiter(&w_ctx, &queues) });
+            let u_ctx = WaiterContext::new(wait_ref, Some(current_ptr));
+            let u = unwrap_ok!(unsafe { spawn_waiter(&u_ctx, &queues) });
+            assert_true!(observe_owner(wait_ref) == Some(current_ptr));
+
+            let mut hooks = DefaultWakeHooks;
+            let deadline = Deadline::after_mono(DurationMono::from_millis(10), TimerSlack::none());
+            // SAFETY: `w` is alive until joined below.
+            let obs = swap_current_thread(
+                wake_ref,
+                wait_ref,
+                Some(unsafe { w.thread().as_ref() }),
+                &mut hooks,
+                deadline,
+            );
+            expect_eq!(obs.dequeued, 1);
+            expect_true!(obs.validated_new_owner == Some(w.thread()));
+            assert_err!(obs.result, Status::TIMED_OUT);
+            expect_true!(!owns_any_queue(unsafe { current_ptr.as_ref() }));
+
+            assert_eq!(unwrap_ok!(w.join()), 0);
+            let _ = wait_ref.wake_threads(u32::MAX, &mut DefaultWakeHooks);
+            assert_eq!(unwrap_ok!(u.join()), 0);
+        }
+    }
+
+    /// Verifies cycle and exiting rejection of `new_owner` clears `wait_owq`'s `old_wait_owner`.
+    #[test]
+    fn swap_rejects_cycle_and_exiting_new_owner_with_old_wait_owner() {
+        // Case 1: Cycle rejection (`cycle_owner` is blocked in `mid_owq` owned by `current`).
+        {
+            stack_pin_init!(let wake_owq = OwnedWaitQueue::init());
+            stack_pin_init!(let wait_owq = OwnedWaitQueue::init());
+            stack_pin_init!(let mid_owq = OwnedWaitQueue::init());
+            stack_pin_init!(let hold_owq = OwnedWaitQueue::init());
+            let wake_ref: &OwnedWaitQueue = &wake_owq;
+            let wait_ref: &OwnedWaitQueue = &wait_owq;
+            let mid_ref: &OwnedWaitQueue = &mid_owq;
+            let hold_ref: &OwnedWaitQueue = &hold_owq;
+            let queues = [wake_ref, wait_ref, mid_ref, hold_ref];
+
+            // SAFETY: Called from a running kernel thread.
+            let current_ptr = unsafe { ThreadPtr::current() };
+            let old_owner_ctx = WaiterContext::new(hold_ref, None);
+            let w_ctx = WaiterContext::new(wake_ref, None);
+            let cycle_ctx = WaiterContext::new(mid_ref, Some(current_ptr));
+            // SAFETY: All waiters are joined before contexts and queues are dropped.
+            let old_owner = unwrap_ok!(unsafe { spawn_waiter(&old_owner_ctx, &queues) });
+            let w = unwrap_ok!(unsafe { spawn_waiter(&w_ctx, &queues) });
+            let cycle_owner = unwrap_ok!(unsafe { spawn_waiter(&cycle_ctx, &queues) });
+            let u_ctx = WaiterContext::new(wait_ref, Some(old_owner.thread()));
+            let u = unwrap_ok!(unsafe { spawn_waiter(&u_ctx, &queues) });
+            assert_true!(observe_owner(wait_ref) == Some(old_owner.thread()));
+
+            let mut hooks = DefaultWakeHooks;
+            let deadline = Deadline::after_mono(DurationMono::from_millis(10), TimerSlack::none());
+            // SAFETY: `cycle_owner` is alive until joined below.
+            let obs = swap_current_thread(
+                wake_ref,
+                wait_ref,
+                Some(unsafe { cycle_owner.thread().as_ref() }),
+                &mut hooks,
+                deadline,
+            );
+            expect_eq!(obs.dequeued, 1);
+            expect_true!(obs.validated_new_owner.is_none());
+            assert_err!(obs.result, Status::TIMED_OUT);
+            expect_true!(observe_owner(wait_ref).is_none());
+
+            assert_eq!(unwrap_ok!(w.join()), 0);
+            let _ = wait_ref.wake_threads(u32::MAX, &mut DefaultWakeHooks);
+            let _ = mid_ref.wake_threads(u32::MAX, &mut DefaultWakeHooks);
+            let _ = hold_ref.wake_threads(u32::MAX, &mut DefaultWakeHooks);
+            assert_eq!(unwrap_ok!(u.join()), 0);
+            assert_eq!(unwrap_ok!(cycle_owner.join()), 0);
+            assert_eq!(unwrap_ok!(old_owner.join()), 0);
+        }
+
+        // Case 2: Exiting rejection (`exiting` has `!can_own_wait_queues()`).
+        {
+            extern "C" fn immediate_exit_entry(_arg: *mut c_void) -> i32 {
+                0
+            }
+
+            stack_pin_init!(let wake_owq = OwnedWaitQueue::init());
+            stack_pin_init!(let wait_owq = OwnedWaitQueue::init());
+            stack_pin_init!(let hold_owq = OwnedWaitQueue::init());
+            let wake_ref: &OwnedWaitQueue = &wake_owq;
+            let wait_ref: &OwnedWaitQueue = &wait_owq;
+            let hold_ref: &OwnedWaitQueue = &hold_owq;
+            let queues = [wake_ref, wait_ref, hold_ref];
+
+            let old_owner_ctx = WaiterContext::new(hold_ref, None);
+            let w_ctx = WaiterContext::new(wake_ref, None);
+            // SAFETY: Waiters are joined before contexts and queues are dropped.
+            let old_owner = unwrap_ok!(unsafe { spawn_waiter(&old_owner_ctx, &queues) });
+            let w = unwrap_ok!(unsafe { spawn_waiter(&w_ctx, &queues) });
+            let u_ctx = WaiterContext::new(wait_ref, Some(old_owner.thread()));
+            let u = unwrap_ok!(unsafe { spawn_waiter(&u_ctx, &queues) });
+            assert_true!(observe_owner(wait_ref) == Some(old_owner.thread()));
+
+            // Spawn a thread that immediately exits; since it is neither joined nor detached,
+            // its `Thread` stays valid in `THREAD_DEATH` with `can_own_wait_queues() == false`.
+            // SAFETY: `exiting` is joined below before returning.
+            let exiting_thread = unwrap_ok!(unsafe {
+                thread::spawn(
+                    c"owq_rust_exiting".as_ptr(),
+                    immediate_exit_entry,
+                    core::ptr::null_mut(),
+                )
+            });
+            let exiting = Waiter { thread: exiting_thread, cleanup_queues: &queues, joined: false };
+            let exit_deadline = current_mono_time() + WAITER_BLOCK_TIMEOUT;
+            loop {
+                let can_own = {
+                    // SAFETY: `exiting.thread()` stays alive until joined.
+                    let exiting_ref = unsafe { exiting.thread().as_ref() };
+                    single_chain_lock_guard_owned!(
+                        scope,
+                        exiting_ref,
+                        IRQ_SAVE_OPTION,
+                        clt_tag!("owq_rust_test_check_can_own")
+                    );
+                    scope.proof().can_own_wait_queues()
+                };
+                if !can_own {
+                    break;
+                }
+                assert_true!(current_mono_time() < exit_deadline);
+                thread::r#yield();
+            }
+
+            let mut hooks = DefaultWakeHooks;
+            let deadline = Deadline::after_mono(DurationMono::from_millis(10), TimerSlack::none());
+            // SAFETY: `exiting.thread()` stays alive until joined below.
+            let obs = swap_current_thread(
+                wake_ref,
+                wait_ref,
+                Some(unsafe { exiting.thread().as_ref() }),
+                &mut hooks,
+                deadline,
+            );
+            expect_eq!(obs.dequeued, 1);
+            expect_true!(obs.validated_new_owner.is_none());
+            assert_err!(obs.result, Status::TIMED_OUT);
+            expect_true!(observe_owner(wait_ref).is_none());
+
+            assert_eq!(unwrap_ok!(w.join()), 0);
+            assert_eq!(unwrap_ok!(exiting.join()), 0);
+            let _ = wait_ref.wake_threads(u32::MAX, &mut DefaultWakeHooks);
+            let _ = hold_ref.wake_threads(u32::MAX, &mut DefaultWakeHooks);
+            assert_eq!(unwrap_ok!(u.join()), 0);
+            assert_eq!(unwrap_ok!(old_owner.join()), 0);
+        }
+    }
+
+    /// Verifies `wake_hooks.allow(w) == false` keeps `w` blocked while clearing `wake_owq` owner.
+    #[test]
+    fn swap_wake_hook_denies_waiter() {
+        stack_pin_init!(let wake_owq = OwnedWaitQueue::init());
+        stack_pin_init!(let wait_owq = OwnedWaitQueue::init());
+        stack_pin_init!(let hold_owq = OwnedWaitQueue::init());
+        let wake_ref: &OwnedWaitQueue = &wake_owq;
+        let wait_ref: &OwnedWaitQueue = &wait_owq;
+        let hold_ref: &OwnedWaitQueue = &hold_owq;
+        let queues = [wake_ref, wait_ref, hold_ref];
+
+        let owner_ctx = WaiterContext::new(hold_ref, None);
+        // SAFETY: Waiters are joined before contexts and queues are dropped.
+        let wake_owner = unwrap_ok!(unsafe { spawn_waiter(&owner_ctx, &queues) });
+        let w_ctx = WaiterContext::new(wake_ref, Some(wake_owner.thread()));
+        let w = unwrap_ok!(unsafe { spawn_waiter(&w_ctx, &queues) });
+        assert_true!(observe_owner(wake_ref) == Some(wake_owner.thread()));
+
+        let mut hooks = CountHook { deny: true, ..CountHook::default() };
+        let deadline = Deadline::after_mono(DurationMono::from_millis(10), TimerSlack::none());
+        let obs = swap_current_thread(wake_ref, wait_ref, None, &mut hooks, deadline);
+        expect_eq!(hooks.allow_count, 1);
+        expect_eq!(hooks.wake_count, 0);
+        expect_eq!(obs.dequeued, 0);
+        assert_err!(obs.result, Status::TIMED_OUT);
+        expect_true!(observe_owner(wake_ref).is_none());
+        expect_true!(peek_front_waiter(wake_ref) == Some(w.thread()));
+
+        let wake_res = wake_ref.wake_threads(1, &mut DefaultWakeHooks);
+        expect_eq!(wake_res.woken, 1);
+        let _ = hold_ref.wake_threads(u32::MAX, &mut DefaultWakeHooks);
+        assert_eq!(unwrap_ok!(w.join()), 0);
+        assert_eq!(unwrap_ok!(wake_owner.join()), 0);
     }
 }

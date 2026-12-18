@@ -6,18 +6,23 @@
 
 use super::pi_chain::{RefuseCycle, StopAtCycle};
 use super::propagate::{ADD_SINGLE_EDGE_OP, REMOVE_SINGLE_EDGE_OP};
-use super::{OWNED_MAGIC, OwnedWaitQueue, assume_locked, same_thread, thread_stop_point};
+use super::{
+    IWakeRequeueHook, OWNED_MAGIC, OwnedWaitQueue, assume_locked, assume_synchronized_read_only,
+    raw_lock, same_thread, thread_stop_point, unlock_owner_chain,
+};
 use crate::kconcurrent::{
     Action, ChainLockProof, ChainLockResult, ChainLockTransaction, ChainLockTransactionToken,
     ChainLocked, DONE, EAGER_RESCHED_DISABLE_AND_IRQ_SAVE_OPTION, IRQ_SAVE_OPTION, OwnerGuard,
-    TransactionResult, assert_no_transaction_active, assert_transaction_active, clt_tag,
-    debug_assert_lock_not_held, debug_assert_no_transaction_active,
+    TransactionResult, acquire_both_or_backoff, assert_no_transaction_active,
+    assert_transaction_active, clt_tag, debug_assert_lock_not_held,
+    debug_assert_no_transaction_active,
 };
 use crate::kernel::deadline::Deadline;
+use crate::kernel::scheduler;
 use crate::kernel::scheduler_state::ThreadStateKind;
 use crate::kernel::thread::{PreemptDisabledToken, Thread, ThreadPtr};
 use crate::kernel::wait_queue::{
-    ForceInheritance, Interruptible, ResourceOwnership, WaitQueueBase,
+    ForceInheritance, Interruptible, ResourceOwnership, WaitQueueBase, assert_in_wait_queue,
 };
 use core::ffi::c_void;
 use core::ptr::NonNull;
@@ -61,6 +66,43 @@ impl Default for BAAOLockingDetails {
 
 /// Alias for [`BAAOLockingDetails`], used when locking for an owner replacement.
 type ReplaceOwnerLockingDetails = BAAOLockingDetails;
+
+/// Details of the locking performed in order to prepare for a fused wake-one +
+/// block-and-assign-owner (`futex_swap`) operation. See
+/// [`OwnedWaitQueue::lock_for_swap_operation_or_backoff`] for details.
+#[must_use]
+pub struct SwapLockingDetails<'a> {
+    /// The waiter selected to be woken from the wake queue (if any).
+    woken: Option<OwnerGuard<'a, Thread>>,
+    /// The owner change of the wait queue.
+    baao: BAAOLockingDetails,
+    new_owner_stop_point: *const c_void,
+    /// Opaque identity of the node at which unlocking the wake queue's old owner's PI chain
+    /// stops; compared by address only and never dereferenced.
+    old_wake_queue_owner_stop_point: *const c_void,
+    /// The wake queue's guard, kept by [`OwnedWaitQueue::dequeue_swap_wake_waiter_locked`] while
+    /// one of the wait queue's owner chains runs through the wake queue.
+    wake_guard: Option<OwnerGuard<'a, OwnedWaitQueue>>,
+}
+
+impl SwapLockingDetails<'_> {
+    /// Returns the validated new owner of the wait queue recorded during the swap lock operation,
+    /// if any.
+    #[inline]
+    pub const fn new_owner(&self) -> Option<ThreadPtr> {
+        self.baao.new_owner()
+    }
+}
+
+/// The details and guards held after a successful
+/// [`OwnedWaitQueue::lock_for_swap_operation_or_backoff`]: the locking details, and the guards of
+/// the wake queue, of the wait queue, and of the blocking thread.
+pub type SwapGuards<'a> = (
+    SwapLockingDetails<'a>,
+    OwnerGuard<'a, OwnedWaitQueue>,
+    OwnerGuard<'a, OwnedWaitQueue>,
+    OwnerGuard<'a, Thread>,
+);
 
 impl OwnedWaitQueue {
     /// Releases ownership of all wait queues currently owned by `t` and updates bookkeeping as
@@ -774,6 +816,67 @@ impl ChainLockProof<'_, OwnedWaitQueue> {
         self.validate_sched_state_storage();
     }
 
+    /// Removes this queue's owner (if any), then unlocks the old owner's PI chain up to
+    /// `old_owner_stop_point` (see [`unlock_owner_chain`]). Returns the old owner.
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure that the active transaction is finalized, and that the PI chain
+    /// starting from this queue's owner (if any) is locked by it up to `old_owner_stop_point`,
+    /// with no proofs or guards for its nodes live.
+    #[inline(always)]
+    pub(super) unsafe fn remove_owner_and_unlock_chain_locked(
+        &mut self,
+        old_owner_stop_point: *const c_void,
+        clt_token: &ChainLockTransactionToken,
+        preempt_disabled_token: &PreemptDisabledToken,
+    ) -> Option<ThreadPtr> {
+        let old_owner = self.owner_thread()?;
+        // SAFETY: Forwarded from the caller.
+        unsafe {
+            self.assign_owner_internal(None, clt_token, preempt_disabled_token);
+            unlock_owner_chain(Some(old_owner), old_owner_stop_point, clt_token);
+        }
+        Some(old_owner)
+    }
+
+    /// Completes an owner change whose old owner (if `owner_changed`) has already been removed by
+    /// [`Self::remove_owner_and_unlock_chain_locked`]: assigns `new_owner` (if `owner_changed`),
+    /// then unlocks the PI chain of the (new) owner up to `new_owner_stop_point`.
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure that the active transaction is finalized, and that the PI chain
+    /// starting from `new_owner` (if any) is locked by it up to `new_owner_stop_point`, with no
+    /// proofs or guards for its nodes live.
+    #[inline(always)]
+    unsafe fn finish_owner_change_locked(
+        &mut self,
+        owner_changed: bool,
+        new_owner: Option<ThreadPtr>,
+        new_owner_stop_point: *const core::ffi::c_void,
+        clt_token: &ChainLockTransactionToken,
+        preempt_disabled_token: &PreemptDisabledToken,
+    ) {
+        if owner_changed {
+            debug_assert!(self.owner_thread().is_none());
+            if let Some(new_owner) = new_owner {
+                // SAFETY: The new owner's chain is locked, so it is live.
+                let new_owner: &Thread = unsafe { new_owner.as_ref() };
+                new_owner.lock().assert_held(clt_token);
+                // SAFETY: The new owner's chain is locked (per the caller).
+                unsafe {
+                    self.assign_owner_internal(Some(new_owner), clt_token, preempt_disabled_token)
+                };
+            }
+        }
+
+        // Whether or not it changed, the owner (if any) is now the validated new owner.
+        debug_assert!(self.owner_thread() == new_owner);
+        // SAFETY: Forwarded from the caller.
+        unsafe { unlock_owner_chain(self.owner_thread(), new_owner_stop_point, clt_token) };
+    }
+
     /// Clears any current owner of `self` and unlocks its downstream PI chain.
     ///
     /// # Safety
@@ -791,16 +894,13 @@ impl ChainLockProof<'_, OwnedWaitQueue> {
         clt_token: &ChainLockTransactionToken,
         preempt_disabled_token: &PreemptDisabledToken,
     ) {
-        if let Some(old_owner) = self.owner_thread() {
-            // SAFETY: Forwarded from the caller.
-            unsafe { self.assign_owner_internal(None, clt_token, preempt_disabled_token) };
-            // SAFETY: `old_owner` was the owner of this queue, and its chain is still locked.
-            let old_owner: &Thread = unsafe { old_owner.as_ref() };
-            old_owner.lock().assert_acquired(clt_token);
-            // SAFETY: The chain starting from `old_owner` is locked (per the caller).
-            unsafe {
-                OwnedWaitQueue::unlock_pi_chain_common(old_owner, core::ptr::null(), clt_token);
-            }
+        // SAFETY: Forwarded from the caller.
+        unsafe {
+            self.remove_owner_and_unlock_chain_locked(
+                core::ptr::null(),
+                clt_token,
+                preempt_disabled_token,
+            );
         }
     }
 }
@@ -1082,6 +1182,7 @@ impl OwnedWaitQueue {
     ///   locks are released by this call, consuming `guard`, and must not be unlocked again by the
     ///   caller).
     #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
     pub unsafe fn block_and_assign_owner_locked(
         guard: OwnerGuard<'_, Self>,
         current_thread: &mut ChainLockProof<'_, Thread>,
@@ -1093,6 +1194,282 @@ impl OwnedWaitQueue {
         clt_token: &ChainLockTransactionToken,
         preempt_disabled_token: &PreemptDisabledToken,
     ) -> Result<(), Status> {
+        // SAFETY: A single-queue BAAO is identical to a fused swap with no woken thread.
+        unsafe {
+            Self::block_and_assign_owner_common_locked(
+                guard,
+                current_thread,
+                deadline,
+                details,
+                None,
+                resource_ownership,
+                interruptible,
+                force_inheritance,
+                clt_token,
+                preempt_disabled_token,
+            )
+        }
+    }
+
+    /// Obtains all of the locks needed for a fused wake-one + block-and-assign-owner
+    /// (`futex_swap`) operation, which wakes at most one waiter `W` of `wake_owq`, then blocks
+    /// `current_thread` in `self` while assigning `new_owner` as `self`'s owner.
+    ///
+    /// This is a [`Self::lock_for_requeue_operation_or_backoff`] of `wake_owq` into `self`, which
+    /// wakes at most one thread, requeues none, and locks `current_thread` as the blocking
+    /// thread. As with a requeue, `new_owner` is rejected (replaced with no owner) if it cannot
+    /// own wait queues, or if its PI chain runs into `self` or `current_thread`, since that would
+    /// form a cycle once `current_thread` blocks in `self`. Its chain may run into `wake_owq` or
+    /// `W`, which is about to be woken. In particular, `W` may be `new_owner` itself, in which
+    /// case the PI edge lands on a runnable `W`.
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure that:
+    /// - The active transaction has not yet been finalized, and no locks are held.
+    /// - `current_thread` is the valid, currently executing [`Thread`] in `THREAD_RUNNING` state.
+    /// - `self` and `wake_owq` are distinct [`OwnedWaitQueue`] instances.
+    /// - If this call returns `Some`, the caller finalizes the transaction, then calls
+    ///   [`Self::dequeue_swap_wake_waiter_locked`] followed by
+    ///   [`Self::block_and_assign_owner_for_swap_locked`] (and then releases the returned
+    ///   `current_thread` guard) without intervening mutations to the queues or locks.
+    pub unsafe fn lock_for_swap_operation_or_backoff<'a, H: IWakeRequeueHook + ?Sized>(
+        &'a self,
+        wake_owq: &'a OwnedWaitQueue,
+        current_thread: &'a Thread,
+        new_owner: Option<&Thread>,
+        wake_hooks: &mut H,
+        clt_token: &'a ChainLockTransactionToken,
+    ) -> Option<SwapGuards<'a>> {
+        debug_assert!(!core::ptr::eq(self, wake_owq));
+        // SAFETY: No proof or guard for either queue is live.
+        if !acquire_both_or_backoff(
+            unsafe { raw_lock(wake_owq) },
+            unsafe { raw_lock(self) },
+            clt_token,
+        ) {
+            return None;
+        }
+        // SAFETY: Both queue locks were just acquired, and no other proof or guard is live.
+        let (mut wake_guard, mut wait_guard) = unsafe {
+            (
+                OwnerGuard::adopt_unchecked(wake_owq, clt_token),
+                OwnerGuard::adopt_unchecked(self, clt_token),
+            )
+        };
+        let current_thread_guard = OwnerGuard::acquire_or_backoff(current_thread, clt_token)?;
+
+        let woken = if let Some(w) = wake_guard.proof().peek_front() {
+            // SAFETY: `w` is blocked in `wake_owq` whose lock is held.
+            let w: &Thread = unsafe { w.as_ref() };
+            assert_in_wait_queue(
+                &unsafe { assume_synchronized_read_only(w) },
+                &wake_guard.proof().as_base(),
+            );
+            // SAFETY: `w` is blocked in `wake_owq` whose lock is held by `wake_guard` in the active transaction.
+            if unsafe { wake_hooks.allow(w) } {
+                Some(OwnerGuard::acquire_or_backoff(w, clt_token)?)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let lock_chain = |owner: Option<ThreadPtr>| -> Result<*const c_void, ()> {
+            let Some(owner) = owner else { return Ok(core::ptr::null()) };
+            // SAFETY: `owner` is a live thread (either `new_owner` or the owner of a locked queue)
+            // and the transaction is not finalized.
+            match unsafe {
+                Self::lock_pi_chain_common::<StopAtCycle, Thread>(owner.as_ref(), clt_token)
+            } {
+                Err(ChainLockResult::Backoff) => Err(()),
+                Err(lock_res) => {
+                    debug_assert!(lock_res == ChainLockResult::Ok);
+                    Ok(core::ptr::null())
+                }
+                Ok(stop) => Ok(stop),
+            }
+        };
+
+        let mut validated_new_owner = new_owner.map(ThreadPtr::from);
+        let mut new_owner_stop_point = lock_chain(validated_new_owner).ok()?;
+        if let Some(new_owner) = new_owner {
+            let woken_ptr = woken.as_ref().map(OwnerGuard::owner);
+            let stop_ok = new_owner_stop_point.is_null()
+                || core::ptr::addr_eq(new_owner_stop_point, wake_owq)
+                || woken_ptr.is_some_and(|w| core::ptr::addr_eq(new_owner_stop_point, w));
+            // SAFETY: When `stop_ok` is true, `new_owner`'s lock is held (`new_owner` is a thread,
+            // so `new_owner != wake_owq`, and if `new_owner_stop_point == woken`, `woken`'s lock is
+            // held).
+            if !stop_ok || !unsafe { assume_locked(new_owner) }.can_own_wait_queues() {
+                // SAFETY: The chain starting from `new_owner` was locked up to
+                // `new_owner_stop_point`.
+                unsafe {
+                    unlock_owner_chain(validated_new_owner, new_owner_stop_point, clt_token);
+                }
+                validated_new_owner = None;
+                new_owner_stop_point = core::ptr::null();
+            }
+        }
+
+        let old_wait_owner =
+            wait_guard.proof().owner_thread().filter(|&o| Some(o) != validated_new_owner);
+        let Ok(old_owner_stop_point) = lock_chain(old_wait_owner) else {
+            // SAFETY: `validated_new_owner`'s chain was locked above.
+            unsafe { unlock_owner_chain(validated_new_owner, new_owner_stop_point, clt_token) };
+            return None;
+        };
+
+        let Ok(old_wake_queue_owner_stop_point) = lock_chain(wake_guard.proof().owner_thread())
+        else {
+            // SAFETY: The owner chains unlocked here were locked above.
+            unsafe {
+                unlock_owner_chain(old_wait_owner, old_owner_stop_point, clt_token);
+                unlock_owner_chain(validated_new_owner, new_owner_stop_point, clt_token);
+            }
+            return None;
+        };
+
+        let details = SwapLockingDetails {
+            woken,
+            baao: BAAOLockingDetails {
+                new_owner: validated_new_owner,
+                stop_point: old_owner_stop_point,
+            },
+            new_owner_stop_point,
+            old_wake_queue_owner_stop_point,
+            wake_guard: None,
+        };
+        Some((details, wake_guard, wait_guard, current_thread_guard))
+    }
+
+    /// Removes the owner of `wake_guard`'s queue and dequeues its waiter selected by
+    /// [`Self::lock_for_swap_operation_or_backoff`] (if any), the same as a wake operation would,
+    /// except that the waiter stays blocked (and locked, in `details`) for
+    /// [`Self::block_and_assign_owner_for_swap_locked`] to unblock. Releases `wake_guard`, unless
+    /// an owner chain of the wait queue runs through it. Returns the number of threads dequeued (0
+    /// or 1).
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure that `wake_guard` and `details` were produced by a preceding
+    /// successful [`Self::lock_for_swap_operation_or_backoff`] in the active transaction, which
+    /// has since been finalized, with no intervening mutations.
+    pub unsafe fn dequeue_swap_wake_waiter_locked<'a, H: IWakeRequeueHook + ?Sized>(
+        mut wake_guard: OwnerGuard<'a, Self>,
+        details: &mut SwapLockingDetails<'a>,
+        wake_hooks: &mut H,
+        clt_token: &ChainLockTransactionToken,
+        preempt_disabled_token: &PreemptDisabledToken,
+    ) -> u32 {
+        assert_transaction_active(clt_token);
+        preempt_disabled_token.assert_held();
+        {
+            let mut wake_owq = wake_guard.proof();
+            debug_assert!(wake_owq.owner().magic() == OWNED_MAGIC);
+            // SAFETY: The old owner's chain is locked up to its stop point (per the caller), and
+            // the transaction is finalized.
+            unsafe {
+                wake_owq.remove_owner_and_unlock_chain_locked(
+                    details.old_wake_queue_owner_stop_point,
+                    clt_token,
+                    preempt_disabled_token,
+                );
+            }
+            if let Some(woken) = details.woken.as_mut() {
+                // SAFETY: `woken` is blocked in this queue, which no longer has an owner (and so
+                // no downstream PI chain), and the transaction is finalized.
+                unsafe {
+                    wake_owq.dequeue_waiter_locked(
+                        &mut woken.proof(),
+                        wake_hooks,
+                        ForceInheritance::No,
+                        clt_token,
+                        preempt_disabled_token,
+                    );
+                }
+            }
+            wake_owq.validate_sched_state_storage();
+        }
+
+        // An owner chain of the wait queue which stops at this queue still needs this queue's
+        // lock until the PI effects of the owner change have been propagated through it.
+        let wake_owq_ptr: *const c_void = core::ptr::from_ref(wake_guard.owner()).cast();
+        let old_owner_stop_point = details.baao.stop_point;
+        let new_owner_stop_point = details.new_owner_stop_point;
+        if old_owner_stop_point == wake_owq_ptr || new_owner_stop_point == wake_owq_ptr {
+            details.wake_guard = Some(wake_guard);
+        } else {
+            wake_guard.release();
+        }
+        u32::from(details.woken.is_some())
+    }
+
+    /// Blocks `current_thread` in `wait_guard`'s queue while assigning the new owner validated by
+    /// [`Self::lock_for_swap_operation_or_backoff`]. The waiter dequeued by
+    /// [`Self::dequeue_swap_wake_waiter_locked`] (if any) is woken before `current_thread` blocks.
+    ///
+    /// The steps are those of [`Self::block_and_assign_owner_locked`] (see the comments there),
+    /// applied to the owner change and the locks recorded in `details`.
+    ///
+    /// # Safety
+    ///
+    /// As [`Self::block_and_assign_owner_locked`], except that `wait_guard` and `details` must
+    /// come from a preceding [`Self::lock_for_swap_operation_or_backoff`] and
+    /// [`Self::dequeue_swap_wake_waiter_locked`] in the active (finalized) transaction, with no
+    /// intervening mutations.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn block_and_assign_owner_for_swap_locked(
+        wait_guard: OwnerGuard<'_, Self>,
+        current_thread: &mut ChainLockProof<'_, Thread>,
+        deadline: &Deadline,
+        details: &mut SwapLockingDetails<'_>,
+        resource_ownership: ResourceOwnership,
+        interruptible: Interruptible,
+        force_inheritance: ForceInheritance,
+        clt_token: &ChainLockTransactionToken,
+        preempt_disabled_token: &PreemptDisabledToken,
+    ) -> Result<(), Status> {
+        let baao = details.baao;
+        unsafe {
+            Self::block_and_assign_owner_common_locked(
+                wait_guard,
+                current_thread,
+                deadline,
+                &baao,
+                Some(details),
+                resource_ownership,
+                interruptible,
+                force_inheritance,
+                clt_token,
+                preempt_disabled_token,
+            )
+        }
+    }
+
+    /// Shared implementation of [`Self::block_and_assign_owner_locked`] (`swap: None`)
+    /// and [`Self::block_and_assign_owner_for_swap_locked`].
+    #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
+    unsafe fn block_and_assign_owner_common_locked(
+        wait_guard: OwnerGuard<'_, Self>,
+        current_thread: &mut ChainLockProof<'_, Thread>,
+        deadline: &Deadline,
+        details: &BAAOLockingDetails,
+        mut swap: Option<&mut SwapLockingDetails<'_>>,
+        resource_ownership: ResourceOwnership,
+        interruptible: Interruptible,
+        force_inheritance: ForceInheritance,
+        clt_token: &ChainLockTransactionToken,
+        preempt_disabled_token: &PreemptDisabledToken,
+    ) -> Result<(), Status> {
+        // `chain_guard` (if any) guards the wake queue, at which one of the owner chains for
+        // `details` / `swap` stops, so it stays locked until those chains have been dealt with.
+        // `successor` (if any) is the locked waiter dequeued from it.
+        let chain_guard = swap.as_mut().and_then(|s| s.wake_guard.take());
+        let successor = swap.as_mut().and_then(|s| s.woken.take());
+
         assert_transaction_active(clt_token);
         preempt_disabled_token.assert_held();
         debug_assert!(core::ptr::eq(
@@ -1100,14 +1477,14 @@ impl OwnedWaitQueue {
             // SAFETY: Multi-threading is initialized when blocking a thread.
             unsafe { ThreadPtr::current() }.as_raw()
         ));
-        debug_assert!(guard.owner().magic() == OWNED_MAGIC);
+        debug_assert!(wait_guard.owner().magic() == OWNED_MAGIC);
         debug_assert!(current_thread.state() == ThreadStateKind::Running);
         let active_clt =
             (!cfg!(lk_debuglevel = "0")).then(|| ChainLockTransaction::active_ref(clt_token));
         let current_thread_ptr = Some(ThreadPtr::from(current_thread.owner()));
 
         let this: *const WaitQueueBase = {
-            let mut guard = guard;
+            let mut guard = wait_guard;
 
             // TODO(johngro):
             //
@@ -1128,9 +1505,8 @@ impl OwnedWaitQueue {
             // have taken care of that for us. If the there is a change of owner
             // happening, start by releasing the current owner.  After this, the PI chain
             // starting from our previous owner (if any) should be released.
-            let owner = guard.proof().owner_thread();
-            let owner_changed = owner != details.new_owner;
-            if let Some(old_owner) = owner.filter(|_| owner_changed) {
+            let owner_changed = guard.proof().owner_thread() != details.new_owner;
+            if owner_changed {
                 // Remove our old owner, then release the locks which had been held on the
                 // old owner path, stopping early if we need to do to (see
                 // `lock_for_baao_operation_or_backoff` for details).  Note, if the old owner
@@ -1140,39 +1516,24 @@ impl OwnedWaitQueue {
                 // since it is currently running.
                 // SAFETY: Forwarded from the caller; `current_thread` is not used during the
                 // call.
-                unsafe {
-                    guard.proof().assign_owner_internal(None, clt_token, preempt_disabled_token);
-                }
-                if current_thread_ptr != Some(old_owner) {
-                    // SAFETY: The old owner's chain is still locked, so it is live.
-                    let old_owner_ref: &Thread = unsafe { old_owner.as_ref() };
-                    // Do not unlock the old owner chain if the old owner is the same as the
-                    // stop point.  This can happen if the new owner chain intersects the old
-                    // owner chain start at the old owner itself. In this case, the new owner
-                    // chain is a superset of the old owner chain, and all of the locks will
-                    // be properly released as we finish propagation down the new owner chain.
-                    if thread_stop_point(Some(old_owner)) != details.stop_point {
-                        old_owner_ref.lock().assert_acquired(clt_token);
-                        // SAFETY: The old owner's chain is locked up to `details.stop_point`.
-                        unsafe {
-                            Self::unlock_pi_chain_common(
-                                old_owner_ref,
-                                details.stop_point,
-                                clt_token,
-                            );
-                        }
-                    } else {
-                        old_owner_ref.lock().assert_held(clt_token);
-                    }
-                } else {
-                    debug_assert!(details.stop_point == thread_stop_point(current_thread_ptr));
-                }
+                let old_owner = unsafe {
+                    guard.proof().remove_owner_and_unlock_chain_locked(
+                        details.stop_point,
+                        clt_token,
+                        preempt_disabled_token,
+                    )
+                };
+                debug_assert!(
+                    old_owner != current_thread_ptr
+                        || details.stop_point == thread_stop_point(current_thread_ptr)
+                );
             }
 
             // Perform the first half of the `block_etc` operation.  This will attempt to add
             // an edge between the thread which is blocking, and the OWQ it is blocking in
             // (this).  We know that this cannot produce a cycle in the graph because we
-            // know that this OWQ does not currently have an owner.
+            // know that either this OWQ does not currently have an owner (if the owner
+            // changed), or its existing owner's chain was validated to be cycle-free.
             //
             // If the block preamble fails, then the state of the actual wait queue is
             // unchanged and we can just get out now.
@@ -1215,33 +1576,27 @@ impl OwnedWaitQueue {
                 // Otherwise, if the owner has not changed, and we still have an old owner,
                 // don't forget to unlock the old owner chain before propagating our error
                 // out.
-                if owner_changed {
-                    debug_assert!(guard.proof().owner_thread().is_none());
-                    if let Some(new_owner) = details.new_owner {
-                        // SAFETY: The new owner's chain is locked, so it is live.
-                        let new_owner: &Thread = unsafe { new_owner.as_ref() };
-                        new_owner.lock().assert_acquired(clt_token);
-                        // SAFETY: The new owner's chain is locked (per the caller).
-                        unsafe {
-                            guard.proof().assign_owner_internal(
-                                Some(new_owner),
-                                clt_token,
-                                preempt_disabled_token,
-                            );
-                            Self::unlock_pi_chain_common(new_owner, core::ptr::null(), clt_token);
-                        }
-                    }
-                } else if let Some(owner) = guard.proof().owner_thread() {
-                    // SAFETY: The owner's chain is locked, so it is live.
-                    let owner: &Thread = unsafe { owner.as_ref() };
-                    owner.lock().assert_acquired(clt_token);
-                    // SAFETY: The owner's chain is locked (per the caller).
-                    unsafe { Self::unlock_pi_chain_common(owner, core::ptr::null(), clt_token) };
+                // SAFETY: Forwarded from the caller.
+                unsafe {
+                    guard.proof().finish_owner_change_locked(
+                        owner_changed,
+                        details.new_owner,
+                        swap.as_ref().map_or(core::ptr::null(), |s| s.new_owner_stop_point),
+                        clt_token,
+                        preempt_disabled_token,
+                    );
                 }
 
-                // Now drop our lock and get out.  We should be holding only the current
-                // thread's lock as we exit.
+                // Now drop our locks, wake our successor (if any), and get out.  We should
+                // be holding only the current thread's lock as we exit.
+                drop(chain_guard);
                 guard.release();
+                if let Some(successor) = successor {
+                    let thread_ptr = ThreadPtr::from(successor.into_unguarded());
+                    // SAFETY: `successor` was dequeued from its wait queue, and the transaction
+                    // is finalized.
+                    unsafe { scheduler::unblock(thread_ptr, clt_token) };
+                }
                 if let Some(active_clt) = active_clt {
                     active_clt.assert_num_locks_held(1);
                 }
@@ -1277,38 +1632,33 @@ impl OwnedWaitQueue {
             //    at the start of this routine.  We need to assign the new owner now, and
             //    then unlock the chain starting from the new owner.
             //
-            if owner_changed {
-                debug_assert!(guard.proof().owner_thread().is_none());
-                if let Some(new_owner) = details.new_owner {
-                    // SAFETY: The new owner's chain is locked, so it is live.
-                    let new_owner: &Thread = unsafe { new_owner.as_ref() };
-                    new_owner.lock().assert_acquired(clt_token);
-                    // SAFETY: The new owner's chain is locked (per the caller).
-                    unsafe {
-                        guard.proof().assign_owner_internal(
-                            Some(new_owner),
-                            clt_token,
-                            preempt_disabled_token,
-                        );
-                        Self::unlock_pi_chain_common(new_owner, core::ptr::null(), clt_token);
-                    }
-                }
-            } else if let Some(owner) = guard.proof().owner_thread() {
-                // SAFETY: The owner's chain is locked, so it is live.
-                let owner: &Thread = unsafe { owner.as_ref() };
-                owner.lock().assert_acquired(clt_token);
-                // SAFETY: The owner's chain is locked (per the caller).
-                unsafe { Self::unlock_pi_chain_common(owner, core::ptr::null(), clt_token) };
+            // SAFETY: Forwarded from the caller.
+            unsafe {
+                guard.proof().finish_owner_change_locked(
+                    owner_changed,
+                    details.new_owner,
+                    swap.as_ref().map_or(core::ptr::null(), |s| s.new_owner_stop_point),
+                    clt_token,
+                    preempt_disabled_token,
+                );
             }
 
-            // OK, we are almost done at this point in time.  We have dealt with all of
-            // the ownership and PI related bookkeeping, and we have added the blocking
-            // thread to this owned wait queue.  We can now drop the OWQ lock and finish
-            // the BAAO operation by calling `block_etc_postamble`.  When we return from the
-            // block operation, we should have re-acquired the current thread's lock
-            // (however, it may be with a different lock token).
+            // OK, we are almost done at this point in time.  We have dealt with all of the
+            // ownership and PI related bookkeeping, and we have added the blocking thread
+            // to this owned wait queue.  We can now drop the OWQ locks, wake our swap
+            // successor (if any), and finish the BAAO operation by calling
+            // block_etc_postamble.  When we return from the block operation, we should have
+            // re-acquired the current thread's lock (however, it may be with a different
+            // lock token).
+            drop(chain_guard);
             let this: *const WaitQueueBase = core::ptr::from_ref(guard.owner()).cast();
             guard.release();
+            if let Some(successor) = successor {
+                let thread_ptr = ThreadPtr::from(successor.into_unguarded());
+                // SAFETY: `successor` was dequeued from its wait queue, and the transaction
+                // is finalized.
+                unsafe { scheduler::unblock(thread_ptr, clt_token) };
+            }
             if let Some(active_clt) = active_clt {
                 active_clt.assert_num_locks_held(1);
             }
@@ -1331,7 +1681,7 @@ impl OwnedWaitQueue {
         //
         // DANGER!! DANGER!! DANGER!! DANGER!! DANGER!! DANGER!! DANGER!! DANGER!!
         //
-        // SAFETY: `block_etc_preamble` succeeded, the queue lock has been released,
+        // SAFETY: `block_etc_preamble` succeeded, the queue locks have been released,
         // `current_thread.owner().lock()` is the only held chain lock in the finalized
         // transaction, `this` was captured before releasing the queue lock, and the caller
         // upholds the blocking preconditions.

@@ -4,7 +4,9 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-use crate::kconcurrent::{ChainLock, ChainLockProof, ChainLocked, ClassedChainLock};
+use crate::kconcurrent::{
+    ChainLock, ChainLockProof, ChainLockTransactionToken, ChainLocked, ClassedChainLock,
+};
 use crate::kernel::scheduler::WaitQueueInheritedSchedulerState;
 use crate::kernel::thread::{Thread, ThreadPtr, UnblockList};
 use crate::kernel::wait_queue::{WaitQueueBase, WaitQueueCollection, WaitQueueLockClass};
@@ -90,6 +92,33 @@ fn same_thread(a: Option<ThreadPtr>, b: Option<&Thread>) -> bool {
 #[inline]
 fn thread_stop_point(t: Option<ThreadPtr>) -> *const c_void {
     t.map_or(core::ptr::null(), |t| t.as_ptr().cast())
+}
+
+/// Unlocks the PI chain starting from `owner` (if any), stopping at `stop`.
+///
+/// Do not unlock the old owner chain if the old owner is the same as the
+/// stop point.  This can happen if the new owner chain intersects the old
+/// owner chain start at the old owner itself. In this case, the new owner
+/// chain is a superset of the old owner chain, and all of the locks will
+/// be properly released as we finish propagation down the new owner chain.
+///
+/// # Safety
+///
+/// If `owner` is `Some` and is not `stop`, the chain starting from `owner` must be locked by the
+/// active transaction up to `stop`, with no proofs or guards for its nodes live.
+#[inline(always)]
+unsafe fn unlock_owner_chain(
+    owner: Option<ThreadPtr>,
+    stop: *const c_void,
+    clt_token: &ChainLockTransactionToken,
+) {
+    if let Some(owner) = owner.filter(|owner| thread_stop_point(Some(*owner)) != stop) {
+        // SAFETY: The owner is a live thread whose lock is held (per the caller).
+        let owner: &Thread = unsafe { owner.as_ref() };
+        owner.lock().assert_acquired(clt_token);
+        // SAFETY: Forwarded from the caller.
+        unsafe { OwnedWaitQueue::unlock_pi_chain_common(owner, stop, clt_token) };
+    }
 }
 
 /// Hook interface for injecting into wake and requeue operations to be used during thread
