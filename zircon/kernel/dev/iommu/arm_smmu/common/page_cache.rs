@@ -17,7 +17,7 @@
 use zx_status::Status;
 
 use super::constants::PAGE_SIZE_USIZE;
-use super::env::{SmmuEnv, SmmuPage};
+use super::env::{SmmuEnv, SmmuPage, TableCacheEvent};
 use super::vmsav8_64::zero_table_page;
 
 /// Default PMM allocation flags (`PMM_ALLOC_FLAG_ANY = 0`).
@@ -90,6 +90,7 @@ impl PageCache {
     /// cache is empty.
     pub fn get_page(&mut self) -> Result<SmmuPage, Status> {
         if let Some(page) = self.head {
+            SmmuEnv::observe_table_cache(TableCacheEvent::Reused, Some(page));
             // SAFETY: `page` is owned by `self`'s intrusive doubly-linked list, and `&mut self`
             // guarantees exclusive access to the list pointers.
             unsafe {
@@ -156,6 +157,7 @@ impl PageCache {
     /// - All 4 KiB of `page` must already be zeroed and cleaned to the Point of Coherency.
     pub unsafe fn return_page(&mut self, page: SmmuPage) {
         debug_assert!(self.in_flight_pages > 0);
+        SmmuEnv::observe_table_cache(TableCacheEvent::Retired, Some(page));
         // SAFETY: Caller guarantees `page` is a live page checked out from this `PageCache` and is
         // not currently linked into any list.
         unsafe {
@@ -176,6 +178,10 @@ impl PageCache {
     /// Trims the cache down to at most `max_pages` cached pages by splitting the oldest pages off
     /// of the back of the list and freeing them back to the PMM in a single batch.
     pub fn trim(&mut self, max_pages: u32) {
+        // Reported whether or not anything is freed: a trim is only safe once every page
+        // retired since the last one has had its invalidation completed, and the caller cannot
+        // know how full the cache is.
+        SmmuEnv::observe_table_cache(TableCacheEvent::Trim, None);
         if max_pages < self.cache_entries {
             // Retain the `max_pages` most recently returned pages at the front of the list. Split
             // the excess pages off of the back of the list, and return them to the PMM all at

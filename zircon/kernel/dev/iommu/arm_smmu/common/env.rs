@@ -1005,6 +1005,20 @@ impl SmmuWaitEvent {
     }
 }
 
+/// What a `PageCache` is doing with translation table pages, as reported to
+/// [`SmmuEnv::observe_table_cache`].
+#[repr(u32)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TableCacheEvent {
+    /// A table page was unlinked from its translation tables and put in the cache. The hardware
+    /// may still walk into it until the invalidation which follows has completed.
+    Retired = 0,
+    /// A page was taken out of the cache to be used as a table again.
+    Reused = 1,
+    /// The cache is about to be trimmed: pages may go back to the PMM.
+    Trim = 2,
+}
+
 /// Zero-cost environment façade for SMMU page-table and page-cache operations.
 ///
 /// [`SmmuEnv`] provides a unified static API over PMM allocation, physmap conversion, cache
@@ -1318,6 +1332,26 @@ impl SmmuEnv {
                     }
                 }
             }
+        }
+    }
+
+    /// Tells the host simulation hardware model what a `PageCache` is about to do with a
+    /// translation table page (`None` for [`TableCacheEvent::Trim`]). Compiles to a zero-cost
+    /// no-op in production kernel builds.
+    ///
+    /// A page kept in the cache is not freed, so the model would otherwise see nothing between a
+    /// table being unlinked and, some unrelated unmap later, its page reaching the PMM. With
+    /// this it can hold the driver to the order which makes the cache safe: nothing leaves the
+    /// cache, to the PMM or for reuse, while a retired table still awaits its invalidation.
+    #[inline]
+    pub fn observe_table_cache(event: TableCacheEvent, page: Option<SmmuPage>) {
+        #[cfg(is_kernel)]
+        {
+            let _ = (event, page);
+        }
+        #[cfg(not(is_kernel))]
+        {
+            host_env::on_table_cache_event(event as u32, page.map_or(0, |p| p.paddr()));
         }
     }
 
@@ -1644,6 +1678,22 @@ impl SmmuEnv {
         // SAFETY: Guaranteed by the caller.
         unsafe {
             host_env::set_unpin_observer(Some(on_page_unpinned));
+        }
+    }
+
+    /// Adds an observer of [`SmmuEnv::observe_table_cache`], called with the event's code and
+    /// the page's physical address (zero for a trim).
+    ///
+    /// # Safety
+    /// As for [`SmmuEnv::host_register_pmm_observers`], which must have been called first.
+    #[cfg(not(is_kernel))]
+    #[inline]
+    pub unsafe fn host_set_table_cache_observer(
+        on_table_cache: unsafe extern "C" fn(*mut c_void, u32, u64),
+    ) {
+        // SAFETY: Guaranteed by the caller.
+        unsafe {
+            host_env::set_table_cache_observer(Some(on_table_cache));
         }
     }
 

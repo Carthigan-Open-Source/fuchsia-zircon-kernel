@@ -111,6 +111,8 @@ pub type WriteObserver = unsafe extern "C" fn(*mut c_void, u64, u32, u64, u64, u
 pub type CacheCleanObserver = unsafe extern "C" fn(*mut c_void, u64, usize, usize);
 /// Observer of a page being allocated or freed: `(ctx, page_pa)`.
 pub type PageObserver = unsafe extern "C" fn(*mut c_void, u64);
+/// Observer of a translation table page cache: `(ctx, event code, page paddr)`.
+pub type TableCacheObserver = unsafe extern "C" fn(*mut c_void, u32, u64);
 
 /// Register frame handler entry points: `(ctx, offset[, val])`.
 pub type MmioRead32 = unsafe extern "C" fn(*mut c_void, u64) -> u32;
@@ -202,6 +204,7 @@ struct Observers {
     on_page_free: Option<PageObserver>,
     on_page_alloc: Option<PageObserver>,
     on_page_unpinned: Option<PageObserver>,
+    on_table_cache: Option<TableCacheObserver>,
 }
 
 impl Default for Observers {
@@ -213,6 +216,7 @@ impl Default for Observers {
             on_page_free: None,
             on_page_alloc: None,
             on_page_unpinned: None,
+            on_table_cache: None,
         }
     }
 }
@@ -1120,6 +1124,7 @@ pub unsafe fn register_pmm_observers(
             on_page_free,
             on_page_alloc,
             on_page_unpinned: None,
+            on_table_cache: None,
         };
     });
 }
@@ -1133,6 +1138,25 @@ pub unsafe fn register_pmm_observers(
 /// As for [`register_pmm_observers`], with whose `ctx` the callback is called.
 pub unsafe fn set_unpin_observer(on_page_unpinned: Option<PageObserver>) {
     with_env(|env| env.observers.on_page_unpinned = on_page_unpinned);
+}
+
+/// Adds, to the observers registered by [`register_pmm_observers`], one which is told what the
+/// driver's translation table page caches do. See `SmmuEnv::observe_table_cache`.
+///
+/// # Safety
+///
+/// As for [`register_pmm_observers`], with whose `ctx` the callback is called.
+pub unsafe fn set_table_cache_observer(on_table_cache: Option<TableCacheObserver>) {
+    with_env(|env| env.observers.on_table_cache = on_table_cache);
+}
+
+/// Reports a translation table page cache event to the observer, if there is one.
+pub fn on_table_cache_event(code: u32, page_pa: u64) {
+    let observers = with_env(|env| env.observers);
+    if let Some(on_table_cache) = observers.on_table_cache {
+        // SAFETY: Registered together with `ctx` by `register_pmm_observers`.
+        unsafe { on_table_cache(observers.ctx, code, page_pa) };
+    }
 }
 
 /// Removes the observers of physical memory.

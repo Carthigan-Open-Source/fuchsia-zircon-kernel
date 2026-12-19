@@ -24,7 +24,7 @@ use zx_status::Status;
 use crate::arm_smmu::common::constants::{
     IOMMU_FLAG_PERM_EXECUTE, IOMMU_FLAG_PERM_READ, IOMMU_FLAG_PERM_WRITE, PAGE_SIZE_USIZE,
 };
-use crate::arm_smmu::common::env::SmmuPage;
+use crate::arm_smmu::common::env::{SmmuPage, TableCacheEvent};
 use crate::arm_smmu::common::test_model::{
     AbstractIommuSpec, AccessPrivilege, BtiHandle, DmaFaultType, DmaTranslationResult, HwUse,
     MAX_MODEL_BTIS, MAX_MODEL_PMTS, MAX_SIM_CONTEXT_BANKS, PmtHandle, SimPhysMem,
@@ -808,6 +808,7 @@ impl SimSmmuV2 {
                 Self::pmm_on_page_alloc_cb,
             );
             SmmuEnv::host_set_unpin_observer(Self::pmm_on_page_unpinned_cb);
+            SmmuEnv::host_set_table_cache_observer(Self::table_cache_cb);
         }
     }
 
@@ -2300,6 +2301,21 @@ impl SimSmmuV2 {
         unsafe {
             let this = &mut *ctx.cast::<Self>();
             this.stage1_tlb.on_page_free(&mut this.phys_mem, page_pa);
+        }
+    }
+
+    /// Observer of the driver's translation table page caches, registered with `host_env`.
+    ///
+    /// # Safety
+    /// `ctx` must be a valid, non-null pointer to an active `SimSmmuV2`.
+    unsafe extern "C" fn table_cache_cb(ctx: *mut c_void, event: u32, page_pa: u64) {
+        // SAFETY: `ctx` was registered by `SimSmmuV2::activate` and points to a valid model.
+        let tlb = unsafe { &mut (*ctx.cast::<Self>()).stage1_tlb };
+        match event {
+            e if e == TableCacheEvent::Retired as u32 => tlb.on_table_retired(page_pa),
+            e if e == TableCacheEvent::Reused as u32 => tlb.on_table_reused(page_pa),
+            e if e == TableCacheEvent::Trim as u32 => tlb.on_table_cache_trim(),
+            _ => unreachable!("unexpected TableCacheEvent: {event}"),
         }
     }
 
@@ -3849,6 +3865,69 @@ fn detector_table_freed_while_in_walk_cache() -> bool {
     true
 }
 
+/// Table pages retired to a page cache must not be trimmed, reused, or left un-invalidated at
+/// quiescence before their covering TLBI + sync completes.
+fn detector_table_cache_ordering() -> bool {
+    let Some(mut f) = DetectorFixture::new() else {
+        return false;
+    };
+    let root = f.alloc_table();
+    let l1 = f.alloc_table();
+    let other = f.alloc_table();
+    f.write(root, 0, make_table_entry(l1), 0);
+    f.clean(root);
+    f.enable_context(root);
+    detector_check!(f.expect_no_hazard("table linked"));
+
+    // Valid order: retire, invalidate + sync, then trim and reuse.
+    f.write(root, 0, 0, 0);
+    f.clean(root);
+    SmmuEnv::observe_table_cache(TableCacheEvent::Retired, SmmuEnv::paddr_to_page(l1));
+    f.tlbi_asid();
+    f.sync();
+    SmmuEnv::observe_table_cache(TableCacheEvent::Trim, None);
+    SmmuEnv::observe_table_cache(TableCacheEvent::Reused, SmmuEnv::paddr_to_page(l1));
+    detector_check!(f.expect_no_hazard("retire, TLBI + sync, trim, reuse"));
+
+    // Re-link and retire without invalidating.
+    f.write(root, 0, make_table_entry(l1), 0);
+    f.clean(root);
+    f.write(root, 0, 0, 0);
+    f.clean(root);
+    SmmuEnv::observe_table_cache(TableCacheEvent::Retired, SmmuEnv::paddr_to_page(l1));
+
+    // Trim before invalidation.
+    SmmuEnv::observe_table_cache(TableCacheEvent::Trim, None);
+    detector_check!(f.expect_hazard("trim before TLBI", "Page cache trimmed while 1 retired"));
+
+    // Reuse of the still-referenced retired table before invalidation.
+    SmmuEnv::observe_table_cache(TableCacheEvent::Reused, SmmuEnv::paddr_to_page(l1));
+    detector_check!(
+        f.expect_hazard("reuse retired table before TLBI", "taken out of the page cache for reuse")
+    );
+
+    // Reuse of an unrelated cached page while a retired table still awaits invalidation.
+    SmmuEnv::observe_table_cache(TableCacheEvent::Reused, SmmuEnv::paddr_to_page(other));
+    detector_check!(f.expect_hazard(
+        "reuse other cached page before TLBI",
+        "while 1 retired table page(s) still await"
+    ));
+
+    // Retired table left un-invalidated at quiescence.
+    detector_check!(!f.hw.verify_quiescent());
+    detector_check!(f.expect_hazard(
+        "retired table left un-invalidated at quiescence",
+        "were never invalidated by the end of the operation"
+    ));
+
+    // Completing invalidation clears the retired table cleanly.
+    f.tlbi_asid();
+    f.sync();
+    detector_check!(f.hw.verify_quiescent());
+    detector_check!(f.expect_no_hazard("retired table invalidated"));
+    true
+}
+
 /// A table descriptor that is valid in PoC DRAM points at memory which is not an allocated page.
 fn detector_walk_reaches_unallocated_table() -> bool {
     let Some(mut f) = DetectorFixture::new() else {
@@ -4767,6 +4846,7 @@ pub const MODEL_DETECTOR_SELF_TESTS: &[(&str, fn() -> bool)] = &[
     ("StaleEntryAtQuiescence", detector_stale_entry_at_quiescence),
     ("WrittenThenClearedWithoutTlbi", detector_written_then_cleared_without_tlbi),
     ("TableFreedWhileInWalkCache", detector_table_freed_while_in_walk_cache),
+    ("TableCacheOrdering", detector_table_cache_ordering),
     ("PinnedPageReleasedWhileMapped", detector_pinned_page_released_while_mapped),
     ("WalkReachesUnallocatedTable", detector_walk_reaches_unallocated_table),
     ("TableReplacedWithoutTlbi", detector_table_replaced_without_tlbi),
