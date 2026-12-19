@@ -1394,6 +1394,15 @@ pub fn unregister_pmm_observers() {
     with_env(|env| env.observers = Observers::default());
 }
 
+/// Removes the observers of physical memory if they were registered with `ctx`.
+pub fn unregister_pmm_observers_for_ctx(ctx: *const c_void) {
+    with_env(|env| {
+        if env.observers.ctx.cast_const() == ctx {
+            env.observers = Observers::default();
+        }
+    });
+}
+
 // ------------------------------------------------------------------
 // Register frames
 // ------------------------------------------------------------------
@@ -1438,6 +1447,13 @@ pub unsafe fn register_mmio_handler(
 /// Stops routing accesses to the register frame at `mmio_phys_base`.
 pub fn unregister_mmio_handler(mmio_phys_base: u64) {
     with_env(|env| env.regions.retain(|r| r.paddr_base != mmio_phys_base));
+}
+
+/// Stops routing accesses to the register frame at `mmio_phys_base` only if it is still owned by
+/// `ctx`, preventing a dropped model from unregistering a replacement model's frame at the same
+/// base address.
+pub fn unregister_mmio_handler_for_ctx(mmio_phys_base: u64, ctx: *mut c_void) {
+    with_env(|env| env.regions.retain(|r| !(r.paddr_base == mmio_phys_base && r.ctx == ctx)));
 }
 
 /// Returns `true` if the half-open range `[addr, addr + len)` is non-empty, does not wrap, and
@@ -1697,9 +1713,32 @@ pub unsafe fn register_int_handler(
 }
 
 /// Removes the handler of `vector`.
+///
+/// If `vector` is not registered in the currently selected IRQ slot, falls back to clearing it in
+/// any other slot. This cross-slot fallback only resolves unique vectors; callers sharing vector
+/// numbers across slots must select their slot with [`interrupt_mock_select_slot`] before
+/// unregistering.
 pub fn unregister_int_handler(vector: u32) -> i32 {
-    // SAFETY: `None` clears the handler without registering a callback.
-    unsafe { register_int_handler(vector, core::ptr::null_mut(), None) }
+    with_env(|env| {
+        let active = env.active_irq_slot;
+        let cleared_active = env.irq_slots[active].get_mut(&vector).is_some_and(|irq| {
+            let had = irq.handler.is_some();
+            irq.cookie = core::ptr::null_mut();
+            irq.handler = None;
+            had
+        });
+        if !cleared_active {
+            for (slot_idx, slot) in env.irq_slots.iter_mut().enumerate() {
+                if slot_idx != active
+                    && let Some(irq) = slot.get_mut(&vector)
+                {
+                    irq.cookie = core::ptr::null_mut();
+                    irq.handler = None;
+                }
+            }
+        }
+    });
+    ZX_OK
 }
 
 /// Selects which interrupt table the functions above act on.
@@ -3225,11 +3264,17 @@ fn test_page_observers() -> bool {
     unsafe { zero_and_free_for_test(page, pa) };
     // The free is reported while the page can still be read.
     check!(rec.frees == [(pa, true)]);
-    unregister_pmm_observers();
+    let other = Recorder::default();
+    unregister_pmm_observers_for_ctx((&raw const other).cast());
+    let (page2, pa2) = alloc_for_test();
+    // SAFETY: `(page2, pa2)` was allocated by `alloc_for_test`.
+    unsafe { zero_and_free_for_test(page2, pa2) };
+    check!(rec.allocs.len() == 2 && rec.frees.len() == 2);
+    unregister_pmm_observers_for_ctx((&raw const rec).cast());
     let (page, pa) = alloc_for_test();
     // SAFETY: `(page, pa)` was allocated by `alloc_for_test`.
     unsafe { zero_and_free_for_test(page, pa) };
-    check!(rec.allocs.len() == 1 && rec.frees.len() == 1);
+    check!(rec.allocs.len() == 2 && rec.frees.len() == 2);
     true
 }
 
@@ -3381,7 +3426,10 @@ fn test_interrupts() -> bool {
     check!(interrupt_mock_is_masked(40));
     check!(!interrupt_mock_trigger(40));
     check!(count == 2);
+    // Unregistering while another slot is selected still clears the slot that holds `vector`.
+    interrupt_mock_select_slot(1);
     check!(unregister_int_handler(40) == 0);
+    interrupt_mock_select_slot(0);
     check!(!interrupt_mock_has_handler(40));
     check!(!interrupt_mock_trigger(40));
     check!(count == 2);

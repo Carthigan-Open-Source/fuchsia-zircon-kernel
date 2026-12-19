@@ -22,8 +22,8 @@
 //!   overlapping there is no one "before", so a round is accepted if there is an order of its
 //!   requests in which every result seen and the state the driver is left in are what the
 //!   specification gives ([`explain`]). The order must keep each thread's own, and must put a
-//!   request which had returned before one which had not yet been made. Only the fault state and the
-//!   quarantine of each BTI depend on the order; everything else a request does is the same
+//!   request which had returned before one which had not yet been made. Only the fault state and
+//!   the quarantine of each BTI depend on the order; everything else a request does is the same
 //!   whenever it is done.
 //! - **Then the usual comparison** of what the hardware lets each device reach with what the
 //!   specification says, by the caller, with nothing running.
@@ -171,11 +171,11 @@ pub trait MtHarness {
     /// the stream) and delivers whatever interrupts are pending and unmasked (always). It
     /// returns whether the hardware recorded a fault for the access, which the driver must then
     /// act on, and whether an interrupt handler ran.
-    fn mt_device(&mut self) -> Box<dyn FnMut(Option<u16>) -> (bool, bool) + Send>;
+    fn mt_device(&self) -> Box<dyn FnMut(Option<u16>) -> (bool, bool) + Send + '_>;
 
     /// Something which makes a step of a power transition, returning whether the driver
     /// reported success.
-    fn mt_power(&mut self) -> Box<dyn FnMut(MtPowerStep) -> bool + Send>;
+    fn mt_power(&self) -> Box<dyn FnMut(MtPowerStep) -> bool + Send + '_>;
     /// Notes that the round's power transition, if it had one, is over, and whether every step
     /// of it succeeded: the hardware is in use again.
     fn mt_power_done(&mut self, succeeded: bool);
@@ -659,7 +659,6 @@ pub fn run_round<H: MtHarness>(h: &mut H, round: &MtRound) -> Option<Vec<Vec<MtO
     }
 
     let device = Mutex::new(h.mt_device());
-    let mut power = h.mt_power();
     let power_succeeded = AtomicBool::new(true);
     let faults = round.faults.clone();
     // For each fault, whether the hardware recorded it.
@@ -707,6 +706,7 @@ pub fn run_round<H: MtHarness>(h: &mut H, round: &MtRound) -> Option<Vec<Vec<MtO
         // Whoever sequences the power. A few turns are given up before each step, so that
         // where the steps fall among the requests differs from round to round.
         if round.power != MtPower::Stays {
+            let mut power = h.mt_power();
             let power_succeeded = &power_succeeded;
             let mut pauses = round.schedule_seed.rotate_left(17);
             bodies.push(Box::new(move || {
@@ -815,7 +815,8 @@ pub fn run_round<H: MtHarness>(h: &mut H, round: &MtRound) -> Option<Vec<Vec<MtO
                     let spec = h.mt_spec();
                     let overlaps = (0..MAX_MODEL_BTIS).any(|idx| {
                         let other = spec.bti(idx);
-                        other.occupied && ((other.sid_val ^ id) & !(other.sid_mask | mask)) == 0
+                        spec.bti_is_bound_in_hw(idx)
+                            && ((other.sid_val ^ id) & !(other.sid_mask | mask)) == 0
                     });
                     let as_expected = match result {
                         Ok(_) => !overlaps,
@@ -856,7 +857,8 @@ pub fn run_round<H: MtHarness>(h: &mut H, round: &MtRound) -> Option<Vec<Vec<MtO
     spans.extend(fault_spans.into_inner().unwrap().into_iter().map(|span| std::vec![span]));
     let Some(order) = explain(&steps, &spans, &start, &end) else {
         give_up!(
-            "no order of the requests leaves the BTIs as the driver has them.\n  steps: {:?}\n  begun and over: {:?}\n  (fault state, quarantined) before: {:?}\n  after: {:?}",
+            "no order of the requests leaves the BTIs as the driver has them.\n  steps: {:?}\n  \
+             begun and over: {:?}\n  (fault state, quarantined) before: {:?}\n  after: {:?}",
             steps,
             spans,
             &start[..],

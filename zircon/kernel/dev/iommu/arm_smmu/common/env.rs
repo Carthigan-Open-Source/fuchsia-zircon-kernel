@@ -1592,35 +1592,35 @@ impl SmmuEnv {
     /// Returns the number of physical pages currently allocated from `host_env`.
     #[cfg(not(is_kernel))]
     #[inline]
-    pub fn host_pmm_allocated_page_count() -> usize {
+    pub(crate) fn host_pmm_allocated_page_count() -> usize {
         host_env::pmm_allocated_page_count()
     }
 
     /// Sets the maximum number of allocated physical pages allowed by `host_env`.
     #[cfg(not(is_kernel))]
     #[inline]
-    pub fn host_pmm_set_allocation_limit(limit: u64) {
+    pub(crate) fn host_pmm_set_allocation_limit(limit: u64) {
         host_env::pmm_set_allocation_limit(limit);
     }
 
     /// Clears any physical page allocation limit on `host_env`.
     #[cfg(not(is_kernel))]
     #[inline]
-    pub fn host_pmm_clear_allocation_limit() {
+    pub(crate) fn host_pmm_clear_allocation_limit() {
         host_env::pmm_clear_allocation_limit();
     }
 
     /// Returns the current remaining physical page allocation limit on `host_env`.
     #[cfg(not(is_kernel))]
     #[inline]
-    pub fn host_pmm_get_allocation_limit() -> Option<u64> {
+    pub(crate) fn host_pmm_get_allocation_limit() -> Option<u64> {
         host_env::pmm_get_allocation_limit()
     }
 
     /// Reads a 64-bit word from `host_env` PoC DRAM view at physical address `pa`.
     #[cfg(not(is_kernel))]
     #[inline]
-    pub fn host_pmm_read_poc_dram64(pa: u64) -> Option<u64> {
+    pub(crate) fn host_pmm_read_poc_dram64(pa: u64) -> Option<u64> {
         host_env::pmm_read_poc_dram64(pa)
     }
 
@@ -1628,36 +1628,38 @@ impl SmmuEnv {
     /// Returns `false` if `pa` is not 8-byte aligned or not in an allocated page.
     #[cfg(not(is_kernel))]
     #[inline]
-    pub fn host_pmm_write_poc_dram64(pa: u64, val: u64) -> bool {
+    pub(crate) fn host_pmm_write_poc_dram64(pa: u64, val: u64) -> bool {
         host_env::pmm_write_poc_dram64(pa, val)
     }
 
     /// Compares the two views of the page at `page_pa`. See `host_env::pmm_first_view_mismatch`.
     #[cfg(not(is_kernel))]
     #[inline]
-    pub fn host_pmm_first_view_mismatch(page_pa: u64) -> Option<(usize, u64, u64)> {
+    pub(crate) fn host_pmm_first_view_mismatch(page_pa: u64) -> Option<(usize, u64, u64)> {
         host_env::pmm_first_view_mismatch(page_pa)
     }
 
     /// Reads a 64-bit word from `host_env` CPU L1/L2 cache view at physical address `pa`.
     #[cfg(not(is_kernel))]
     #[inline]
-    pub fn host_pmm_read_cpu_cache64(pa: u64) -> Option<u64> {
+    pub(crate) fn host_pmm_read_cpu_cache64(pa: u64) -> Option<u64> {
         host_env::pmm_read_cpu_cache64(pa)
     }
 
     /// Registers a Rust MMIO callback handler in `host_env`.
     ///
     /// # Safety
-    /// - `ctx` must remain valid for the callbacks until
+    /// - `ctx` must remain pinned and valid for the callbacks until
     ///   [`SmmuEnv::host_unregister_mmio_handler`] is called.
+    /// - `ctx`'s pointee must use interior mutability (`UnsafeCell`) and never coexist with a live
+    ///   `&mut` reference while callbacks may run (including reentrantly during interrupt delivery
+    ///   or deferred work, since `host_env` drops its `RefCell` borrow across callback
+    ///   invocations).
     /// - Invoking `read32`, `write32`, `read64`, and `write64` with `ctx` and any in-bounds offset
-    ///   (including re-entrantly, since `host_env` drops its `RefCell` borrow across callback
-    ///   invocations) must be sound and must not unwind foreign exceptions across the `extern "C"`
-    ///   boundary.
+    ///   must be sound and must not unwind across the `extern "C"` callback boundary.
     #[cfg(not(is_kernel))]
     #[inline]
-    pub unsafe fn host_register_mmio_handler(
+    pub(crate) unsafe fn host_register_mmio_handler(
         mmio_phys_base: u64,
         mmio_size: u64,
         ctx: *mut c_void,
@@ -1683,22 +1685,37 @@ impl SmmuEnv {
     /// Unregisters a Rust MMIO callback handler from `host_env`.
     #[cfg(not(is_kernel))]
     #[inline]
-    pub fn host_unregister_mmio_handler(mmio_phys_base: u64) {
+    pub(crate) fn host_unregister_mmio_handler(mmio_phys_base: u64) {
         host_env::unregister_mmio_handler(mmio_phys_base);
+    }
+
+    /// Unregisters a Rust MMIO callback handler from `host_env` only if its registered context
+    /// matches `ctx`.
+    #[cfg(not(is_kernel))]
+    #[inline]
+    pub(crate) fn host_unregister_mmio_handler_for_ctx(
+        mmio_phys_base: u64,
+        ctx: *mut core::ffi::c_void,
+    ) {
+        host_env::unregister_mmio_handler_for_ctx(mmio_phys_base, ctx);
     }
 
     /// Registers Rust observer callbacks on `host_env`.
     ///
     /// # Safety
-    /// - `ctx` must remain valid for the callbacks until
-    ///   [`SmmuEnv::host_unregister_pmm_observers`] is called.
+    /// - `ctx` must remain pinned and valid for the callbacks until unregistered via
+    ///   [`SmmuEnv::host_unregister_pmm_observers`] or
+    ///   [`SmmuEnv::host_unregister_pmm_observers_for_ctx`].
+    /// - `ctx`'s pointee must use interior mutability (`UnsafeCell`) and never coexist with a live
+    ///   `&mut` reference while callbacks may run (including reentrantly during driver operations
+    ///   or interrupt delivery, since `host_env` drops its `RefCell` borrow across callback
+    ///   invocations).
     /// - Invoking `on_pte_write`, `on_cache_clean`, `on_page_free`, and `on_page_alloc` with `ctx`
-    ///   and any valid `host_env` arguments (including re-entrantly, since `host_env` drops its
-    ///   `RefCell` borrow across callback invocations) must be sound and must not unwind foreign
-    ///   exceptions across the `extern "C"` boundary.
+    ///   and any valid `host_env` arguments must be sound and must not unwind across the
+    ///   `extern "C"` callback boundary.
     #[cfg(not(is_kernel))]
     #[inline]
-    pub unsafe fn host_register_pmm_observers(
+    pub(crate) unsafe fn host_register_pmm_observers(
         ctx: *mut c_void,
         on_pte_write: unsafe extern "C" fn(*mut c_void, u64, u32, u64, u64, u32),
         on_cache_clean: unsafe extern "C" fn(*mut c_void, u64, usize, usize),
@@ -1724,7 +1741,7 @@ impl SmmuEnv {
     /// As for [`SmmuEnv::host_register_pmm_observers`], which must have been called first.
     #[cfg(not(is_kernel))]
     #[inline]
-    pub unsafe fn host_set_unpin_observer(
+    pub(crate) unsafe fn host_set_unpin_observer(
         on_page_unpinned: unsafe extern "C" fn(*mut c_void, u64),
     ) {
         // SAFETY: Guaranteed by the caller.
@@ -1740,7 +1757,7 @@ impl SmmuEnv {
     /// As for [`SmmuEnv::host_register_pmm_observers`], which must have been called first.
     #[cfg(not(is_kernel))]
     #[inline]
-    pub unsafe fn host_set_table_cache_observer(
+    pub(crate) unsafe fn host_set_table_cache_observer(
         on_table_cache: unsafe extern "C" fn(*mut c_void, u32, u64, usize),
     ) {
         // SAFETY: Guaranteed by the caller.
@@ -1775,28 +1792,35 @@ impl SmmuEnv {
     /// Unregisters observer callbacks on `host_env`.
     #[cfg(not(is_kernel))]
     #[inline]
-    pub fn host_unregister_pmm_observers() {
+    pub(crate) fn host_unregister_pmm_observers() {
         host_env::unregister_pmm_observers();
+    }
+
+    /// Unregisters observer callbacks on `host_env` if registered with `ctx`.
+    #[cfg(not(is_kernel))]
+    #[inline]
+    pub(crate) fn host_unregister_pmm_observers_for_ctx(ctx: *const c_void) {
+        host_env::unregister_pmm_observers_for_ctx(ctx);
     }
 
     /// Selects the active interrupt table slot (`0` or `1`) in `host_env`.
     #[cfg(not(is_kernel))]
     #[inline]
-    pub fn host_interrupt_mock_select_slot(slot: u32) {
+    pub(crate) fn host_interrupt_mock_select_slot(slot: u32) {
         host_env::interrupt_mock_select_slot(slot);
     }
 
     /// Resets the active interrupt table slot in `host_env`.
     #[cfg(not(is_kernel))]
     #[inline]
-    pub fn host_interrupt_mock_reset() {
+    pub(crate) fn host_interrupt_mock_reset() {
         host_env::interrupt_mock_reset();
     }
 
     /// Returns `true` if `vector` is currently masked in `host_env`.
     #[cfg(not(is_kernel))]
     #[inline]
-    pub fn host_interrupt_mock_is_masked(vector: u32) -> bool {
+    pub(crate) fn host_interrupt_mock_is_masked(vector: u32) -> bool {
         host_env::interrupt_mock_is_masked(vector)
     }
 
@@ -1804,14 +1828,14 @@ impl SmmuEnv {
     /// Zircon's GICv3 driver does, or stops it doing so.
     #[cfg(not(is_kernel))]
     #[inline]
-    pub fn host_interrupt_mock_reject_low_polarity(reject: bool) {
+    pub(crate) fn host_interrupt_mock_reject_low_polarity(reject: bool) {
         host_env::interrupt_mock_reject_low_polarity(reject);
     }
 
     /// Makes the next `count` unmasks of any interrupt fail in `host_env`.
     #[cfg(not(is_kernel))]
     #[inline]
-    pub fn host_interrupt_mock_fail_unmasks(count: u32) {
+    pub(crate) fn host_interrupt_mock_fail_unmasks(count: u32) {
         host_env::interrupt_mock_fail_unmasks(count);
     }
 
@@ -1819,7 +1843,7 @@ impl SmmuEnv {
     /// handler ran.
     #[cfg(not(is_kernel))]
     #[inline]
-    pub fn host_interrupt_mock_trigger(vector: u32) -> bool {
+    pub(crate) fn host_interrupt_mock_trigger(vector: u32) -> bool {
         host_env::interrupt_mock_trigger(vector)
     }
 
@@ -1827,7 +1851,7 @@ impl SmmuEnv {
     /// handler handed to a thread for [`SmmuEnv::host_run_deferred_work`].
     #[cfg(not(is_kernel))]
     #[inline]
-    pub fn host_interrupt_mock_trigger_handler(vector: u32) -> bool {
+    pub(crate) fn host_interrupt_mock_trigger_handler(vector: u32) -> bool {
         host_env::interrupt_mock_trigger_handler(vector)
     }
 
@@ -1835,7 +1859,7 @@ impl SmmuEnv {
     /// mask state).
     #[cfg(not(is_kernel))]
     #[inline]
-    pub fn host_interrupt_mock_has_handler(vector: u32) -> bool {
+    pub(crate) fn host_interrupt_mock_has_handler(vector: u32) -> bool {
         host_env::interrupt_mock_has_handler(vector)
     }
 
@@ -1847,17 +1871,10 @@ impl SmmuEnv {
         host_env::interrupt_mock_force_trigger_handler(vector)
     }
 
-    /// Flushes Rust `stdout`/`stderr` and C `stdio` output streams on the host.
-    #[cfg(not(is_kernel))]
-    #[inline]
-    pub fn host_flush_stdio() {
-        host_env::flush_host_stdio();
-    }
-
     /// Has `action` run when the driver next reaches `point` (after passing it `skip` times):
     /// see `host_env`, "Test hooks".
     #[cfg(not(is_kernel))]
-    pub fn host_add_test_hook(
+    pub(crate) fn host_add_test_hook(
         point: host_env::TestPoint,
         skip: u32,
         what: &'static str,
@@ -1868,13 +1885,13 @@ impl SmmuEnv {
 
     /// Returns how many test hooks have not run.
     #[cfg(not(is_kernel))]
-    pub fn host_pending_test_hooks() -> usize {
+    pub(crate) fn host_pending_test_hooks() -> usize {
         host_env::pending_test_hooks()
     }
 
     /// Forgets every test hook which has not run.
     #[cfg(not(is_kernel))]
-    pub fn host_clear_test_hooks() {
+    pub(crate) fn host_clear_test_hooks() {
         host_env::clear_test_hooks();
     }
 
@@ -1895,7 +1912,7 @@ impl SmmuEnv {
     /// Sets the `arm_smmu_mode` boot option string in host test builds.
     #[cfg(not(is_kernel))]
     #[inline]
-    pub fn host_set_boot_option_mode(mode: &str) {
+    pub(crate) fn host_set_boot_option_mode(mode: &str) {
         // SAFETY: `mode` is a valid byte slice for the duration of the call.
         unsafe {
             host_env::set_boot_option_mode(mode.as_ptr(), mode.len());

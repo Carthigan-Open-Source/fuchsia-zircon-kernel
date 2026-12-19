@@ -139,17 +139,21 @@ pub const MAX_HAZARD_TEXT: usize = 224;
 
 /// One formatted hardware-model hazard report.
 #[derive(Clone, Copy)]
-pub struct HazardRecord {
+pub(crate) struct HazardRecord {
     len: usize,
     text: [u8; MAX_HAZARD_TEXT],
 }
 
 impl HazardRecord {
-    const EMPTY: Self = Self { len: 0, text: [0u8; MAX_HAZARD_TEXT] };
-
     /// Returns the formatted text of this hazard.
     pub fn as_str(&self) -> &str {
         core::str::from_utf8(&self.text[..self.len]).unwrap_or("<hazard text is not UTF-8>")
+    }
+}
+
+impl fmt::Debug for HazardRecord {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("HazardRecord").field(&self.as_str()).finish()
     }
 }
 
@@ -172,6 +176,12 @@ impl fmt::Write for HazardRecord {
 pub struct HazardLog {
     total: usize,
     records: [HazardRecord; MAX_HAZARD_RECORDS],
+}
+
+impl fmt::Debug for HazardLog {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HazardLog").field("total", &self.total).finish_non_exhaustive()
+    }
 }
 
 impl HazardLog {
@@ -250,21 +260,19 @@ pub struct DmaTranslationResult {
     pub fault: DmaFaultType,
     /// Translated physical address when `fault == DmaFaultType::None` (or `0` on fault).
     pub paddr: u64,
-    /// Translation table level (`0..=3`) where a fault occurred (or `3` on stage-1 leaf hit).
-    pub fault_level: u32,
 }
 
 impl DmaTranslationResult {
     /// Constructs a successful [`DmaTranslationResult`] translating to `paddr`.
     #[inline]
     pub const fn ok(paddr: u64) -> Self {
-        Self { fault: DmaFaultType::None, paddr, fault_level: 0 }
+        Self { fault: DmaFaultType::None, paddr }
     }
 
     /// Constructs a faulting [`DmaTranslationResult`] with `fault`.
     #[inline]
     pub const fn fault(fault: DmaFaultType) -> Self {
-        Self { fault, paddr: 0, fault_level: 0 }
+        Self { fault, paddr: 0 }
     }
 
     /// Returns `true` if the DMA translation succeeded (`fault == DmaFaultType::None`).
@@ -453,6 +461,16 @@ impl SimPhysMem {
     }
 }
 
+impl fmt::Debug for SimPhysMem {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SimPhysMem")
+            .field("allocated_count", &self.allocated_count)
+            .field("cache_clean_count", &self.cache_clean_count)
+            .field("pmm_alloc_limit", &self.pmm_alloc_limit)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Stage-1 context bank configuration snapshot used by [`SimStage1TlbAndPwc`].
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Stage1CbConfig {
@@ -464,7 +482,10 @@ pub struct Stage1CbConfig {
     pub epd0: bool,
     /// Root translation table physical base address (`TTBR0 & VALID_ADDR_MASK`).
     pub ttbr0_paddr: u64,
-    /// 16-bit ASID extracted from `TTBR0[63:48]`.
+    /// VMID tagging translations from this context (`CBAR.VMID` in SMMUv2, `0` when Stage-2 is
+    /// absent).
+    pub vmid: u16,
+    /// 16-bit effective ASID for this context.
     pub asid: u16,
     /// `TCR.T0SZ` input address size offset (`64 - T0SZ` bits).
     pub t0sz: u32,
@@ -484,6 +505,11 @@ pub struct Stage1CbConfig {
     /// enforce it. When set, a next-level table address or page output address which does not
     /// fit is an address size fault.
     pub output_addr_bits: Option<u32>,
+    /// Whether `ttbr0_paddr` was freshly written on a context whose walks are not yet enabled
+    /// (`!enabled || epd0`) and has not been enabled, freed, or retired since. Distinguishes a
+    /// pre-enable root setup from a stale `TTBR0` value left in a disabled register across bank
+    /// stop, reset, or page reuse.
+    pub track_disabled_root: bool,
 }
 
 /// Privilege of a transaction as seen by the stage 1 permission check.
@@ -504,14 +530,16 @@ pub enum AccessPrivilege {
 ///
 /// The simulated cache holds descriptors from every level of the walk: levels `0..=2` model the
 /// Page Walk Cache (PWC) and level `3` models the IOTLB. It is multi-version: two entries may
-/// share `(asid, level, iova_prefix)` and differ in `pte`, which is itself a hazard (hardware
-/// could use either).
+/// share `(vmid, asid, level, iova_prefix)` and differ in `pte`, which is itself a hazard
+/// (hardware could use either).
 #[derive(Clone, Copy, Debug, Default)]
 struct CacheEntry {
     /// Whether this hash slot is currently occupied.
     occupied: bool,
     /// Translation table level (`0..=3`) the descriptor was read at.
     level: u8,
+    /// VMID of the context that loaded this descriptor.
+    vmid: u16,
     /// 16-bit ASID of the context that loaded this descriptor.
     asid: u16,
     /// Input address covered by the descriptor, aligned down to the level's span.
@@ -529,6 +557,8 @@ struct TableOwnership {
     occupied: bool,
     /// Physical address of the 4 KiB translation table page.
     table_pa: u64,
+    /// VMID of the owning context bank.
+    vmid: u16,
     /// 16-bit ASID of the owning context bank.
     asid: u16,
     /// Index of the owning context bank.
@@ -550,6 +580,8 @@ enum InvalKind {
     None = 0,
     /// Every cached entry.
     All,
+    /// Every cached entry tagged with a VMID (`SMMU_CBn_TLBIALL`).
+    Vmid,
     /// Every cached entry tagged with an ASID.
     Asid,
     /// The leaf entry and every walk-cache entry covering one address, for one ASID.
@@ -572,6 +604,7 @@ struct PendingInval {
     /// belongs to the architecture-version adapter (for SMMUv2: a context bank index, or a
     /// value meaning "the global register space").
     scope: u32,
+    vmid: u16,
     asid: u16,
     va: u64,
     /// Number of 4 KiB pages covered starting at `va` (`1` for single-page invalidations).
@@ -646,6 +679,8 @@ pub struct SimStage1TlbAndPwc {
     cbs: [Stage1CbConfig; MAX_SIM_CONTEXT_BANKS],
     cache: [CacheEntry; MAX_CACHE_SLOTS],
     cache_count: usize,
+    cache_min_slot: usize,
+    cache_max_slot: usize,
     cache_overflowed: bool,
     table_ownership: [TableOwnership; MAX_TRACKED_TABLES],
     tables_overflowed: bool,
@@ -670,6 +705,17 @@ pub struct SimStage1TlbAndPwc {
     hazards: HazardLog,
 }
 
+impl fmt::Debug for SimStage1TlbAndPwc {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SimStage1TlbAndPwc")
+            .field("cache_count", &self.cache_count)
+            .field("pending_count", &self.pending_count)
+            .field("retired_count", &self.retired_count)
+            .field("hazards", &self.hazards)
+            .finish_non_exhaustive()
+    }
+}
+
 impl SimStage1TlbAndPwc {
     /// Initializes a zeroed [`SimStage1TlbAndPwc`] in place at `ptr`.
     ///
@@ -691,11 +737,27 @@ impl SimStage1TlbAndPwc {
         }
     }
 
+    #[inline]
+    fn clear_cache_all(&mut self) {
+        if self.cache_count != 0 {
+            self.cache[self.cache_min_slot..=self.cache_max_slot].fill(CacheEntry::default());
+            self.cache_count = 0;
+        }
+    }
+
+    #[inline]
+    fn occupied_cache_slice(&self) -> &[CacheEntry] {
+        if self.cache_count == 0 {
+            &[]
+        } else {
+            &self.cache[self.cache_min_slot..=self.cache_max_slot]
+        }
+    }
+
     /// Resets all cached PWC/IOTLB state, tracked tables, pending invalidations, and counters.
     pub fn reset(&mut self) {
         self.cbs.fill(Stage1CbConfig::default());
-        self.cache.fill(CacheEntry::default());
-        self.cache_count = 0;
+        self.clear_cache_all();
         self.cache_overflowed = false;
         self.table_ownership.fill(TableOwnership::default());
         self.tables_overflowed = false;
@@ -750,7 +812,7 @@ impl SimStage1TlbAndPwc {
         self.tlb_inval_count
     }
 
-    /// Returns the total number of completed TLB synchronization operations.
+    /// Returns the total number of initiated TLB synchronization operations.
     #[inline]
     pub const fn tlb_sync_count(&self) -> usize {
         self.tlb_sync_count
@@ -776,18 +838,23 @@ impl SimStage1TlbAndPwc {
         self.cache_count
     }
 
-    /// Updates the Stage-1 configuration snapshot for context bank `cb_idx` and, if enabled,
-    /// registers its root translation table page and performs an initial speculative walk.
+    /// Updates the Stage-1 configuration snapshot for context bank `cb_idx`, registers its root
+    /// translation table page when `TTBR0` is active (or freshly installed prior to enabling), and
+    /// performs an initial speculative walk if translation is enabled.
     pub fn update_cb_config(&mut self, phys_mem: &SimPhysMem, cb_idx: u32, cfg: Stage1CbConfig) {
         let idx = cb_idx as usize;
         if idx >= MAX_SIM_CONTEXT_BANKS {
             return;
         }
         self.cbs[idx] = cfg;
-        if cfg.enabled && cfg.va64 && !cfg.epd0 && cfg.ttbr0_paddr != 0 {
-            self.walk_gen = self.walk_gen.wrapping_add(1);
-            self.track_table(cfg.ttbr0_paddr, cfg.asid, cb_idx, 0, 0);
-            self.speculative_walk_cb(phys_mem, cb_idx);
+        if cfg.va64 && cfg.ttbr0_paddr != 0 {
+            if cfg.enabled && !cfg.epd0 {
+                self.walk_gen = self.walk_gen.wrapping_add(1);
+                self.track_table(cfg.ttbr0_paddr, cfg.vmid, cfg.asid, cb_idx, 0, 0);
+                self.speculative_walk_cb(phys_mem, cb_idx);
+            } else if cfg.track_disabled_root && phys_mem.is_page_allocated(cfg.ttbr0_paddr) {
+                self.track_table(cfg.ttbr0_paddr, cfg.vmid, cfg.asid, cb_idx, 0, 0);
+            }
         }
     }
 
@@ -796,8 +863,7 @@ impl SimStage1TlbAndPwc {
     /// held can no longer be used. A model which calls this is responsible for requiring a full
     /// invalidation before translation starts again.
     pub fn discard_all_cached(&mut self) {
-        self.cache.fill(CacheEntry::default());
-        self.cache_count = 0;
+        self.clear_cache_all();
         self.pending_count = 0;
         self.retired_count = 0;
     }
@@ -810,6 +876,22 @@ impl SimStage1TlbAndPwc {
             syncing: false,
             syncers: 0,
             scope,
+            vmid: 0,
+            asid: 0,
+            va: 0,
+            pages: 0,
+        });
+    }
+
+    /// Posts a VMID-wide invalidation (`SMMU_CBn_TLBIALL`) to the invalidation resource `scope`. It
+    /// has no effect until a sync covering `scope` is begun and then completes.
+    pub fn queue_inval_vmid(&mut self, scope: u32, vmid: u16) {
+        self.post_inval(PendingInval {
+            kind: InvalKind::Vmid,
+            syncing: false,
+            syncers: 0,
+            scope,
+            vmid,
             asid: 0,
             va: 0,
             pages: 0,
@@ -818,12 +900,13 @@ impl SimStage1TlbAndPwc {
 
     /// Posts an ASID-wide invalidation to the invalidation resource `scope`. It has no effect
     /// until a sync covering `scope` is begun and then completes.
-    pub fn queue_inval_asid(&mut self, scope: u32, asid: u16) {
+    pub fn queue_inval_asid(&mut self, scope: u32, vmid: u16, asid: u16) {
         self.post_inval(PendingInval {
             kind: InvalKind::Asid,
             syncing: false,
             syncers: 0,
             scope,
+            vmid,
             asid,
             va: 0,
             pages: 0,
@@ -833,13 +916,14 @@ impl SimStage1TlbAndPwc {
     /// Posts an invalidation by address (leaf and walk-cache entries) to the invalidation
     /// resource `scope`. It has no effect until a sync covering `scope` is begun and then
     /// completes.
-    pub fn queue_inval_va(&mut self, scope: u32, asid: u16, iova_page: u64) {
+    pub fn queue_inval_va(&mut self, scope: u32, vmid: u16, asid: u16, iova_page: u64) {
         let va = iova_page & !PAGE_MASK;
         self.post_inval(PendingInval {
             kind: InvalKind::Va,
             syncing: false,
             syncers: 0,
             scope,
+            vmid,
             asid,
             va,
             pages: 1,
@@ -849,13 +933,14 @@ impl SimStage1TlbAndPwc {
     /// Posts a "last level only" invalidation by address to the invalidation resource `scope`:
     /// it discards the leaf entry but leaves walk-cache entries in place. It has no effect until
     /// a sync covering `scope` is begun and then completes.
-    pub fn queue_inval_va_leaf(&mut self, scope: u32, asid: u16, iova_page: u64) {
+    pub fn queue_inval_va_leaf(&mut self, scope: u32, vmid: u16, asid: u16, iova_page: u64) {
         let va = iova_page & !PAGE_MASK;
         self.post_inval(PendingInval {
             kind: InvalKind::VaLeaf,
             syncing: false,
             syncers: 0,
             scope,
+            vmid,
             asid,
             va,
             pages: 1,
@@ -868,6 +953,7 @@ impl SimStage1TlbAndPwc {
     pub fn queue_inval_va_range(
         &mut self,
         scope: u32,
+        vmid: u16,
         asid: u16,
         iova_page: u64,
         pages: u64,
@@ -878,7 +964,16 @@ impl SimStage1TlbAndPwc {
         }
         let va = iova_page & !PAGE_MASK;
         let kind = if leaf { InvalKind::VaLeaf } else { InvalKind::Va };
-        self.post_inval(PendingInval { kind, syncing: false, syncers: 0, scope, asid, va, pages });
+        self.post_inval(PendingInval {
+            kind,
+            syncing: false,
+            syncers: 0,
+            scope,
+            vmid,
+            asid,
+            va,
+            pages,
+        });
     }
 
     fn post_inval(&mut self, op: PendingInval) {
@@ -889,7 +984,8 @@ impl SimStage1TlbAndPwc {
         } else if !self.pending_overflowed {
             self.pending_overflowed = true;
             self.record_hazard_fmt(format_args!(
-                "Model capacity exceeded: more than {MAX_PENDING_INVALS} TLB invalidations posted without a completed sync (raise MAX_PENDING_INVALS)"
+                "Model capacity exceeded: more than {MAX_PENDING_INVALS} TLB invalidations posted \
+                 without a completed sync (raise MAX_PENDING_INVALS)"
             ));
         }
     }
@@ -924,23 +1020,28 @@ impl SimStage1TlbAndPwc {
             }
             match op.kind {
                 InvalKind::None => {}
-                InvalKind::All => {
-                    self.cache.fill(CacheEntry::default());
-                    self.cache_count = 0;
+                InvalKind::All => self.clear_cache_all(),
+                InvalKind::Vmid => self.remove_cache_entries_where(|e| e.vmid == op.vmid),
+                InvalKind::Asid => {
+                    self.remove_cache_entries_where(|e| e.vmid == op.vmid && e.asid == op.asid)
                 }
-                InvalKind::Asid => self.remove_cache_entries_where(|e| e.asid == op.asid),
                 InvalKind::Va => {
                     // An invalidation by VA that is not "last level only" discards the leaf entry
                     // and every cached walk-cache descriptor that covers the address or range.
                     if op.pages <= 1 {
                         for level in 0..4u32 {
-                            self.remove_cache_key(op.asid, level, level_prefix(op.va, level));
+                            self.remove_cache_key(
+                                op.vmid,
+                                op.asid,
+                                level,
+                                level_prefix(op.va, level),
+                            );
                         }
                     } else {
                         let start = op.va;
                         let end = start.saturating_add(op.pages.saturating_mul(PAGE_SIZE));
                         self.remove_cache_entries_where(|e| {
-                            if e.asid != op.asid {
+                            if e.vmid != op.vmid || e.asid != op.asid {
                                 return false;
                             }
                             let span = 1u64 << level_shift(e.level as u32);
@@ -950,12 +1051,13 @@ impl SimStage1TlbAndPwc {
                 }
                 InvalKind::VaLeaf => {
                     if op.pages <= 1 {
-                        self.remove_cache_key(op.asid, 3, level_prefix(op.va, 3));
+                        self.remove_cache_key(op.vmid, op.asid, 3, level_prefix(op.va, 3));
                     } else {
                         let start = op.va;
                         let end = start.saturating_add(op.pages.saturating_mul(PAGE_SIZE));
                         self.remove_cache_entries_where(|e| {
-                            e.asid == op.asid
+                            e.vmid == op.vmid
+                                && e.asid == op.asid
                                 && e.level == 3
                                 && e.iova_prefix >= start
                                 && e.iova_prefix < end
@@ -985,7 +1087,7 @@ impl SimStage1TlbAndPwc {
     /// Returns a cached descriptor which points at `page_pa` as a next-level table, or which was
     /// read out of `page_pa`.
     fn cache_reference_to(&self, page_pa: u64) -> Option<CacheEntry> {
-        self.cache
+        self.occupied_cache_slice()
             .iter()
             .find(|slot| {
                 slot.occupied
@@ -1102,11 +1204,13 @@ impl SimStage1TlbAndPwc {
         // reports a disagreement.
         self.descriptor_write_count += 1;
         let claimed_level = level;
-        let level = match self.find_table_owner(page_pa) {
+        let owner = self.find_table_owner(page_pa);
+        let level = match owner {
             Some(owner) => {
                 if claimed_level != DESCRIPTOR_LEVEL_UNKNOWN && owner.level != claimed_level {
                     self.record_hazard_fmt(format_args!(
-                        "Descriptor write claims level {} but table {:#x} is linked at level {} [index {}: new {:#x}]",
+                        "Descriptor write claims level {} but table {:#x} is linked at level {} \
+                         [index {}: new {:#x}]",
                         claimed_level, page_pa, owner.level, entry_idx, new_val
                     ));
                 }
@@ -1120,38 +1224,44 @@ impl SimStage1TlbAndPwc {
         if (new_val & VALID_ENTRY_BIT) == 0 {
             if new_val != 0 {
                 self.record_hazard_fmt(format_args!(
-                    "Wrote non-zero invalid descriptor [table {:#x} index {} level {}: old {:#x} -> new {:#x}]",
+                    "Wrote non-zero invalid descriptor [table {:#x} index {} level {}: old {:#x} \
+                     -> new {:#x}]",
                     page_pa, entry_idx, level, old_cpu_val, new_val
                 ));
             }
         } else if level < 3 {
             if !is_table_entry(new_val) {
                 self.record_hazard_fmt(format_args!(
-                    "Wrote valid non-table descriptor at intermediate level [table {:#x} index {} level {}: new {:#x}]",
+                    "Wrote valid non-table descriptor at intermediate level [table {:#x} index {} \
+                     level {}: new {:#x}]",
                     page_pa, entry_idx, level, new_val
                 ));
             } else if (new_val & TABLE_HIER_ATTR_MASK) != 0 {
                 self.record_hazard_fmt(format_args!(
-                    "Wrote table descriptor with hierarchical attribute bits [63:59] set, which the model does not apply [table {:#x} index {} level {}: new {:#x}]",
+                    "Wrote table descriptor with hierarchical attribute bits [63:59] set, which \
+                     the model does not apply [table {:#x} index {} level {}: new {:#x}]",
                     page_pa, entry_idx, level, new_val
                 ));
             }
-        } else {
+        } else if level == 3 {
             if (new_val & PAGE_ENTRY_BIT) == 0 {
                 self.record_hazard_fmt(format_args!(
-                    "Wrote valid L3 descriptor missing PAGE_ENTRY_BIT [table {:#x} index {}: new {:#x}]",
+                    "Wrote valid L3 descriptor missing PAGE_ENTRY_BIT [table {:#x} index {}: \
+                     new {:#x}]",
                     page_pa, entry_idx, new_val
                 ));
             }
             if (new_val & PAGE_ENTRY_ACCESS_FLAG_BIT) == 0 {
                 self.record_hazard_fmt(format_args!(
-                    "Valid leaf PTE written with AF=0 (hardware PTE update hazard) [table {:#x} index {}: new {:#x}]",
+                    "Valid leaf PTE written with AF=0 (hardware PTE update hazard) [table {:#x} \
+                     index {}: new {:#x}]",
                     page_pa, entry_idx, new_val
                 ));
             }
             if (new_val & PAGE_ENTRY_DBM_BIT) != 0 {
                 self.record_hazard_fmt(format_args!(
-                    "Valid leaf PTE written with DBM=1 (hardware dirty-bit update hazard) [table {:#x} index {}: new {:#x}]",
+                    "Valid leaf PTE written with DBM=1 (hardware dirty-bit update hazard) \
+                     [table {:#x} index {}: new {:#x}]",
                     page_pa, entry_idx, new_val
                 ));
             }
@@ -1160,7 +1270,8 @@ impl SimStage1TlbAndPwc {
             // an invalidation by ASID. A driver which depends on neither must never write one.
             if (new_val & PAGE_ENTRY_NOT_GLOBAL_BIT) == 0 {
                 self.record_hazard_fmt(format_args!(
-                    "Valid leaf PTE written with nG=0 (a global TLB entry is not confined to its address space) [table {:#x} index {}: new {:#x}]",
+                    "Valid leaf PTE written with nG=0 (a global TLB entry is not confined to its \
+                     address space) [table {:#x} index {}: new {:#x}]",
                     page_pa, entry_idx, new_val
                 ));
             }
@@ -1179,12 +1290,13 @@ impl SimStage1TlbAndPwc {
             && prev_val != new_val
         {
             self.record_hazard_fmt(format_args!(
-                "Break-Before-Make violation: valid descriptor overwritten with a different valid descriptor [table {:#x} index {} level {}: cpu old {:#x}, poc {:#x} -> new {:#x}]",
+                "Break-Before-Make violation: valid descriptor overwritten with a different valid \
+                 descriptor [table {:#x} index {} level {}: cpu old {:#x}, poc {:#x} -> new {:#x}]",
                 page_pa, entry_idx, level, old_cpu_val, poc_val, new_val
             ));
         }
 
-        let Some(owner) = self.find_table_owner(page_pa) else {
+        let Some(owner) = owner else {
             return;
         };
         if (new_val & VALID_ENTRY_BIT) == 0 {
@@ -1194,35 +1306,89 @@ impl SimStage1TlbAndPwc {
         let entry_iova = owner.base_iova + ((entry_idx as u64) << level_shift(owner.level));
 
         // The CPU cache may write this line back at any instant. If the PWC/IOTLB still holds a
-        // different valid descriptor for the same `(asid, level, iova)` because an earlier break
-        // was never invalidated and synced, hardware could use either one.
-        if let Some(stale) = self.find_other_version(owner.asid, owner.level, entry_iova, new_val) {
+        // different valid descriptor for the same `(vmid, asid, level, iova)` because an earlier
+        // break was never invalidated and synced, hardware could use either one.
+        if let Some(stale) =
+            self.find_other_version(owner.vmid, owner.asid, owner.level, entry_iova, new_val)
+        {
             self.record_hazard_fmt(format_args!(
-                "Break-Before-Make violation: valid descriptor written while a different un-invalidated version is still cached (missing TLBI/TLBSYNC) [asid {:#x} level {} iova {:#x}: cached {:#x} vs new {:#x}]",
+                "Break-Before-Make violation: valid descriptor written while a different \
+                 un-invalidated version is still cached (missing TLBI/TLBSYNC) [asid {:#x} \
+                 level {} iova {:#x}: cached {:#x} vs new {:#x}]",
                 owner.asid, owner.level, entry_iova, stale, new_val
             ));
         }
 
-        // The dirty line may already have been written back and walked. From this instant the
-        // new descriptor counts as cached until it is invalidated and synced, even if the driver
-        // clears it again before ever cleaning it.
-        let cb = self.cbs[owner.cb_idx as usize];
-        if cb.enabled && cb.va64 && !cb.epd0 && cb.ttbr0_paddr != 0 && cb.asid == owner.asid {
-            self.load_descriptor(owner.asid, owner.level, entry_iova, new_val, page_pa);
+        // The dirty line may already have been written back and walked by any enabled context
+        // sharing `(owner.vmid, owner.asid)`. From this instant the new descriptor counts as cached
+        // until it is invalidated and synced, even if the driver clears it again before ever
+        // cleaning it.
+        if self.cbs.iter().any(|cb| {
+            cb.enabled
+                && cb.va64
+                && !cb.epd0
+                && cb.ttbr0_paddr != 0
+                && cb.vmid == owner.vmid
+                && cb.asid == owner.asid
+        }) {
+            self.load_descriptor(owner.vmid, owner.asid, owner.level, entry_iova, new_val, page_pa);
         }
 
         if owner.level < 3 && is_table_entry(new_val) {
             let child_pa = get_table_entry_paddr(new_val);
-            self.track_table(child_pa, owner.asid, owner.cb_idx, owner.level + 1, entry_iova);
+            self.track_table(
+                child_pa,
+                owner.vmid,
+                owner.asid,
+                owner.cb_idx,
+                owner.level + 1,
+                entry_iova,
+            );
         }
     }
 
-    /// Observes a `clean_dcache_range` call and performs an eager speculative walk over PoC DRAM.
-    pub fn on_cache_clean(&mut self, phys_mem: &SimPhysMem, start_pa: u64, _len: usize) {
-        if !phys_mem.is_page_allocated(start_pa & !PAGE_MASK) {
+    /// Observes a `clean_dcache_range` call and performs an eager speculative walk over PoC DRAM
+    /// for any enabled Stage-1 context whose tracked translation tables overlap `[start_pa,
+    /// start_pa + len)`.
+    pub fn on_cache_clean(&mut self, phys_mem: &SimPhysMem, start_pa: u64, len: usize) {
+        if len == 0 {
             return;
         }
-        self.eager_speculative_walk_all(phys_mem);
+        let first_page = start_pa & !PAGE_MASK;
+        let last_page = start_pa.saturating_add((len - 1) as u64) & !PAGE_MASK;
+        const _: () = assert!(MAX_SIM_CONTEXT_BANKS <= u128::BITS as usize);
+        let mut cbs_to_walk = 0u128;
+        let mut page_pa = first_page;
+        loop {
+            if phys_mem.is_page_allocated(page_pa) {
+                for slot in &self.table_ownership {
+                    if slot.occupied && slot.table_pa == page_pa {
+                        for (cb_idx, cb) in self.cbs.iter().enumerate() {
+                            if cb.enabled
+                                && (cb_idx as u32 == slot.cb_idx
+                                    || (cb.vmid == slot.vmid && cb.asid == slot.asid))
+                            {
+                                cbs_to_walk |= 1u128 << cb_idx;
+                            }
+                        }
+                    }
+                }
+                for (cb_idx, cb) in self.cbs.iter().enumerate() {
+                    if cb.enabled && cb.ttbr0_paddr == page_pa {
+                        cbs_to_walk |= 1u128 << cb_idx;
+                    }
+                }
+            }
+            if page_pa >= last_page {
+                break;
+            }
+            page_pa += PAGE_SIZE;
+        }
+        while cbs_to_walk != 0 {
+            let cb_idx = cbs_to_walk.trailing_zeros();
+            cbs_to_walk &= cbs_to_walk - 1;
+            self.speculative_walk_cb(phys_mem, cb_idx);
+        }
     }
 
     /// Observes a physical page free of `page_pa`, verifying that no dirty cache lines, active
@@ -1243,7 +1409,8 @@ impl SimStage1TlbAndPwc {
             .any(|op| op.syncing && (op.syncers & (1u16 << me)) != 0)
         {
             self.record_hazard_fmt(format_args!(
-                "Page {page_pa:#x} freed while a TLB sync is still in progress (completion was not awaited)"
+                "Page {page_pa:#x} freed while a TLB sync is still in progress (completion was not \
+                 awaited)"
             ));
         }
 
@@ -1253,7 +1420,8 @@ impl SimStage1TlbAndPwc {
             let cb = self.cbs[cb_idx];
             if cb.enabled && !cb.epd0 && cb.ttbr0_paddr == page_pa {
                 self.record_hazard_fmt(format_args!(
-                    "Use-after-free hazard: page {:#x} freed while installed as TTBR0 of enabled context {}",
+                    "Use-after-free hazard: page {:#x} freed while installed as TTBR0 of enabled \
+                     context {}",
                     page_pa, cb_idx
                 ));
                 break;
@@ -1270,7 +1438,8 @@ impl SimStage1TlbAndPwc {
             let poc = phys_mem.read_poc_dram64(pa);
             if cpu != poc {
                 self.record_hazard_fmt(format_args!(
-                    "Page {:#x} freed with dirty CPU cache lines not cleaned to PoC [offset {:#x}: cpu {:?} vs poc {:?}]",
+                    "Page {:#x} freed with dirty CPU cache lines not cleaned to PoC [offset {:#x}: \
+                     cpu {:?} vs poc {:?}]",
                     page_pa, offset, cpu, poc
                 ));
                 break;
@@ -1283,7 +1452,9 @@ impl SimStage1TlbAndPwc {
         // freed before its invalidation was issued and synced.
         if let Some(e) = self.cache_reference_to(page_pa) {
             self.record_hazard_fmt(format_args!(
-                "Premature page-table free before TLBI/TLBSYNC: page {:#x} still referenced by cached descriptor [asid {:#x} level {} iova {:#x}: pte {:#x} read from table {:#x}]",
+                "Premature page-table free before TLBI/TLBSYNC: page {:#x} still referenced by \
+                 cached descriptor [asid {:#x} level {} iova {:#x}: pte {:#x} read from \
+                 table {:#x}]",
                 page_pa, e.asid, e.level, e.iova_prefix, e.pte, e.table_pa
             ));
         }
@@ -1305,7 +1476,7 @@ impl SimStage1TlbAndPwc {
     /// cache is all that needs checking.
     pub fn on_page_unpinned(&mut self, page_pa: u64) {
         let found = self
-            .cache
+            .occupied_cache_slice()
             .iter()
             .find(|e| e.occupied && e.level == 3 && get_table_entry_paddr(e.pte) == page_pa)
             .copied();
@@ -1328,6 +1499,7 @@ impl SimStage1TlbAndPwc {
         perms: u32,
         privilege: AccessPrivilege,
     ) -> DmaTranslationResult {
+        self.last_walk_level = 0;
         let idx = cb_idx as usize;
         if idx >= MAX_SIM_CONTEXT_BANKS || !self.cbs[idx].enabled {
             return DmaTranslationResult::fault(DmaFaultType::TranslationFault);
@@ -1341,7 +1513,7 @@ impl SimStage1TlbAndPwc {
         // can still hit if the driver did not invalidate and sync the TLB.
         if cfg.epd0 {
             let iova_page = iova & !PAGE_MASK;
-            if let Some(stale) = self.find_other_version(cfg.asid, 3, iova_page, 0) {
+            if let Some(stale) = self.find_other_version(cfg.vmid, cfg.asid, 3, iova_page, 0) {
                 self.record_hazard_fmt(format_args!(
                     "Stale IOTLB hit with EPD0=1 (missing TLBI/TLBSYNC) [cb {} asid {:#x} iova {:#x}: cached {:#x}]",
                     cb_idx, cfg.asid, iova, stale
@@ -1355,24 +1527,32 @@ impl SimStage1TlbAndPwc {
         }
         // Check `TCR.T0SZ`: this 4-level Level-0 walker models VMSAv8-64 4KB input spaces with
         // `16 <= T0SZ <= 24` (`2^(64 - T0SZ)` bytes). Outside `16..=24`, hardware either starts
-        // walking at Level 1/2 (`25..=39`) or faults `T0SZ` (`< 16` or `> 39` without LPA2), so
-        // report a model hazard if a translating context uses an unsupported `T0SZ`.
+        // walking at Level 1/2 (`25..=39`) or faults `T0SZ` (`< 16` or `> 39` without LPA2) as a
+        // Level-0 Translation Fault before any descriptor walk begins, so report a model hazard if
+        // a translating context uses an unsupported `T0SZ`.
         if !(16..=24).contains(&cfg.t0sz) {
             self.record_hazard_fmt(format_args!(
-                "Translating context configured with unsupported T0SZ {} (4-level 4KB walker requires 16..=24) [cb {} iova {:#x}]",
+                "Translating context configured with unsupported T0SZ {} (4-level 4KB walker \
+                 requires 16..=24) [cb {} iova {:#x}]",
                 cfg.t0sz, cb_idx, iova
             ));
             return DmaTranslationResult::fault(DmaFaultType::TranslationFault);
         }
-        let max_va = 1u64 << (64 - cfg.t0sz);
-        if iova >= max_va {
+        if (iova >> (64 - cfg.t0sz)) != 0 {
             // Outside the lower region. Addresses in the upper region are resolved through a
             // second root unless that is disabled, and the model has no second root.
-            let upper_start =
-                if cfg.t1sz == 0 { 0 } else { 0u64.wrapping_sub(1u64 << (64 - cfg.t1sz)) };
-            if !cfg.epd1 && iova >= upper_start {
+            let upper_start = if cfg.t1sz == 0 {
+                0
+            } else if cfg.t1sz >= 64 {
+                u64::MAX
+            } else {
+                0u64.wrapping_sub(1u64 << (64 - cfg.t1sz))
+            };
+            if !cfg.epd1 && cfg.t1sz < 64 && iova >= upper_start {
                 self.record_hazard_fmt(format_args!(
-                    "Access to the upper input address region with EPD1 == 0: hardware would walk the second translation table root, which the driver never sets up [cb {} iova {:#x}]",
+                    "Access to the upper input address region with EPD1 == 0: hardware would walk \
+                     the second translation table root, which the driver never sets up [cb {} \
+                     iova {:#x}]",
                     cb_idx, iova
                 ));
             }
@@ -1381,10 +1561,10 @@ impl SimStage1TlbAndPwc {
 
         let iova_page = iova & !PAGE_MASK;
         let page_offset = iova & PAGE_MASK;
+        let vmid = cfg.vmid;
         let asid = cfg.asid;
 
         let mut table_pa = cfg.ttbr0_paddr;
-        self.last_walk_level = 0;
         for level in 0..4u32 {
             self.last_walk_level = level;
             let prefix = level_prefix(iova_page, level);
@@ -1396,10 +1576,12 @@ impl SimStage1TlbAndPwc {
             if (pte & VALID_ENTRY_BIT) == 0 {
                 // PoC DRAM says "no translation". If a valid version is still cached, hardware
                 // can still translate through it.
-                if let Some(stale) = self.find_other_version(asid, level, prefix, pte) {
+                if let Some(stale) = self.find_other_version(vmid, asid, level, prefix, pte) {
                     if !self.mid_operation {
                         self.record_hazard_fmt(format_args!(
-                            "Stale PWC/IOTLB hit on a descriptor that is invalid in PoC DRAM (missing TLBI/TLBSYNC) [cb {} asid {:#x} level {} iova {:#x}: cached {:#x}]",
+                            "Stale PWC/IOTLB hit on a descriptor that is invalid in PoC DRAM \
+                             (missing TLBI/TLBSYNC) [cb {} asid {:#x} level {} iova {:#x}: \
+                             cached {:#x}]",
                             cb_idx, asid, level, iova, stale
                         ));
                     }
@@ -1408,14 +1590,16 @@ impl SimStage1TlbAndPwc {
                 return DmaTranslationResult::fault(DmaFaultType::TranslationFault);
             }
 
-            if let Some(other) = self.find_other_version(asid, level, prefix, pte) {
+            if let Some(other) = self.find_other_version(vmid, asid, level, prefix, pte) {
                 self.record_hazard_fmt(format_args!(
-                    "PWC/IOTLB holds a version that disagrees with PoC DRAM (missing cache clean or TLBI/TLBSYNC) [cb {} asid {:#x} level {} iova {:#x}: cached {:#x} vs poc {:#x}]",
+                    "PWC/IOTLB holds a version that disagrees with PoC DRAM (missing cache \
+                     clean or TLBI/TLBSYNC) [cb {} asid {:#x} level {} iova {:#x}: \
+                     cached {:#x} vs poc {:#x}]",
                     cb_idx, asid, level, iova, other, pte
                 ));
                 return DmaTranslationResult::fault(DmaFaultType::TlbConflict);
             }
-            self.load_descriptor(asid, level, prefix, pte, table_pa);
+            self.load_descriptor(vmid, asid, level, prefix, pte, table_pa);
 
             if level < 3 {
                 if !is_table_entry(pte) {
@@ -1437,14 +1621,16 @@ impl SimStage1TlbAndPwc {
             }
             if (pte & PAGE_ENTRY_ACCESS_FLAG_BIT) == 0 {
                 self.record_hazard_fmt(format_args!(
-                    "Hardware walked valid leaf PTE with AF=0 [cb {} asid {:#x} iova {:#x}: pte {:#x}]",
+                    "Hardware walked valid leaf PTE with AF=0 [cb {} asid {:#x} iova {:#x}: \
+                     pte {:#x}]",
                     cb_idx, asid, iova, pte
                 ));
                 return DmaTranslationResult::fault(DmaFaultType::AccessFlagFault);
             }
             if (pte & PAGE_ENTRY_DBM_BIT) != 0 {
                 self.record_hazard_fmt(format_args!(
-                    "Hardware walked valid leaf PTE with DBM=1 [cb {} asid {:#x} iova {:#x}: pte {:#x}]",
+                    "Hardware walked valid leaf PTE with DBM=1 [cb {} asid {:#x} iova {:#x}: \
+                     pte {:#x}]",
                     cb_idx, asid, iova, pte
                 ));
             }
@@ -1480,7 +1666,8 @@ impl SimStage1TlbAndPwc {
                 self.pending.iter().take(self.pending_count).filter(|op| op.syncing).count();
             let posted = self.pending_count;
             self.record_hazard_fmt(format_args!(
-                "TLB invalidation posted but not synced to completion at the end of an operation [{posted} posted, of which {syncing} have a sync in progress]"
+                "TLB invalidation posted but not synced to completion at the end of an operation \
+                 [{posted} posted, of which {syncing} have a sync in progress]"
             ));
         }
 
@@ -1494,13 +1681,15 @@ impl SimStage1TlbAndPwc {
 
         if let Some((page_pa, offset, cpu, poc)) = phys_mem.first_uncleaned_store() {
             self.record_hazard_fmt(format_args!(
-                "Page {page_pa:#x} holds a store which was not cleaned to PoC by the end of the operation [offset {offset:#x}: cpu {cpu:#x} vs poc {poc:#x}]"
+                "Page {page_pa:#x} holds a store which was not cleaned to PoC by the end of the \
+                 operation [offset {offset:#x}: cpu {cpu:#x} vs poc {poc:#x}]"
             ));
         }
 
         if phys_mem.tracking_overflowed() {
             self.record_hazard_fmt(format_args!(
-                "Model capacity exceeded: more than {MAX_SIM_ALLOCATED_PAGES} pages allocated (raise MAX_SIM_ALLOCATED_PAGES)"
+                "Model capacity exceeded: more than {MAX_SIM_ALLOCATED_PAGES} pages allocated \
+                 (raise MAX_SIM_ALLOCATED_PAGES)"
             ));
         }
 
@@ -1508,17 +1697,29 @@ impl SimStage1TlbAndPwc {
         // driver's own reasoning) assumes.
         for cb_idx in 0..MAX_SIM_CONTEXT_BANKS {
             let cb = self.cbs[cb_idx];
-            if !(cb.enabled && cb.va64 && !cb.epd0 && cb.ttbr0_paddr != 0) {
+            if !cb.enabled || cb.epd0 {
+                continue;
+            }
+            if !cb.va64 {
+                self.record_hazard_fmt(format_args!(
+                    "Context {cb_idx} is translating with VA64 == false (only VMSAv8-64 is \
+                     supported)"
+                ));
+                continue;
+            }
+            if cb.ttbr0_paddr == 0 {
                 continue;
             }
             if !cb.epd1 {
                 self.record_hazard_fmt(format_args!(
-                    "Context {cb_idx} is translating with EPD1 == 0: upper-region addresses would walk a second translation table root which the driver never sets up"
+                    "Context {cb_idx} is translating with EPD1 == 0: upper-region addresses would \
+                     walk a second translation table root which the driver never sets up"
                 ));
             }
             if cb.ha || cb.hd {
                 self.record_hazard_fmt(format_args!(
-                    "Context {} is translating with hardware translation table updates enabled (HA={}, HD={})",
+                    "Context {} is translating with hardware translation table updates enabled \
+                     (HA={}, HD={})",
                     cb_idx, cb.ha, cb.hd
                 ));
             }
@@ -1528,18 +1729,30 @@ impl SimStage1TlbAndPwc {
                     cb_idx, cb.tg0
                 ));
             }
+            if !(16..=24).contains(&cb.t0sz) {
+                self.record_hazard_fmt(format_args!(
+                    "Context {cb_idx} is translating with unsupported T0SZ={} (4-level 4KB walker \
+                     requires 16..=24)",
+                    cb.t0sz
+                ));
+            }
         }
 
         // Collect a bounded number of violations first; recording needs `&mut self`.
         const MAX_REPORTED: usize = 4;
         let mut stale = [(CacheEntry::default(), None::<u64>); MAX_REPORTED];
         let mut stale_count = 0usize;
-        for slot in &self.cache {
+        for slot in self.occupied_cache_slice() {
             if !slot.occupied {
                 continue;
             }
-            let current =
-                self.walk_poc_to_level(phys_mem, slot.asid, slot.level as u32, slot.iova_prefix);
+            let current = self.walk_poc_to_level(
+                phys_mem,
+                slot.vmid,
+                slot.asid,
+                slot.level as u32,
+                slot.iova_prefix,
+            );
             if current != Some(slot.pte) {
                 if stale_count < MAX_REPORTED {
                     stale[stale_count] = (*slot, current);
@@ -1549,7 +1762,9 @@ impl SimStage1TlbAndPwc {
         }
         for (e, current) in stale.iter().take(stale_count.min(MAX_REPORTED)) {
             self.record_hazard_fmt(format_args!(
-                "Stale cached descriptor at the end of an operation (missing TLBI/TLBSYNC) [asid {:#x} level {} iova {:#x}: cached {:#x} read from table {:#x}, PoC walk now yields {:x?}; {} stale in total]",
+                "Stale cached descriptor at the end of an operation (missing TLBI/TLBSYNC) \
+                 [asid {:#x} level {} iova {:#x}: cached {:#x} read from table {:#x}, PoC walk now \
+                 yields {:x?}; {} stale in total]",
                 e.asid, e.level, e.iova_prefix, e.pte, e.table_pa, current, stale_count
             ));
         }
@@ -1557,12 +1772,13 @@ impl SimStage1TlbAndPwc {
         !self.has_hazard()
     }
 
-    /// Walks PoC DRAM from the root of the enabled context using `asid` and returns the
+    /// Walks PoC DRAM from the root of the enabled context using `(vmid, asid)` and returns the
     /// descriptor a walk for `iova` reads at `level`, or `None` if no enabled context uses
-    /// `asid` or the walk cannot reach that level.
+    /// `(vmid, asid)` or the walk cannot reach that level.
     fn walk_poc_to_level(
         &self,
         phys_mem: &SimPhysMem,
+        vmid: u16,
         asid: u16,
         level: u32,
         iova: u64,
@@ -1573,6 +1789,7 @@ impl SimStage1TlbAndPwc {
                 && !cb.epd0
                 && cb.ttbr0_paddr != 0
                 && (16..=24).contains(&cb.t0sz)
+                && cb.vmid == vmid
                 && cb.asid == asid
         })?;
         if iova >= (1u64 << (64 - cb.t0sz)) {
@@ -1609,17 +1826,20 @@ impl SimStage1TlbAndPwc {
         }
         if !(16..=24).contains(&cfg.t0sz) {
             self.record_hazard_fmt(format_args!(
-                "Translating context configured with unsupported T0SZ {} (4-level 4KB walker requires 16..=24) [cb {}]",
+                "Translating context configured with unsupported T0SZ {} (4-level 4KB walker \
+                 requires 16..=24) [cb {}]",
                 cfg.t0sz, cb_idx
             ));
             return;
         }
-        self.speculative_walk_table(phys_mem, cfg.asid, cb_idx, cfg.ttbr0_paddr, 0, 0);
+        self.speculative_walk_table(phys_mem, cfg.vmid, cfg.asid, cb_idx, cfg.ttbr0_paddr, 0, 0);
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn speculative_walk_table(
         &mut self,
         phys_mem: &SimPhysMem,
+        vmid: u16,
         asid: u16,
         cb_idx: u32,
         table_pa: u64,
@@ -1630,13 +1850,14 @@ impl SimStage1TlbAndPwc {
         // allocated page means hardware can walk freed (or never-owned) memory.
         if phys_mem.read_poc_dram64(table_pa).is_none() {
             self.record_hazard_fmt(format_args!(
-                "Speculative walk reached unallocated table page {:#x} [asid {:#x} level {} base iova {:#x}]",
+                "Speculative walk reached unallocated table page {:#x} [asid {:#x} level {} base \
+                 iova {:#x}]",
                 table_pa, asid, level, base_iova
             ));
             return;
         }
 
-        self.track_table(table_pa, asid, cb_idx, level, base_iova);
+        self.track_table(table_pa, vmid, asid, cb_idx, level, base_iova);
         let shift = level_shift(level);
 
         for idx in 0..512u64 {
@@ -1646,7 +1867,8 @@ impl SimStage1TlbAndPwc {
             if (pte & VALID_ENTRY_BIT) == 0 {
                 if pte != 0 {
                     self.record_hazard_fmt(format_args!(
-                        "Speculative walk found non-zero invalid PTE in PoC DRAM [asid {:#x} table {:#x} level {} index {}: pte {:#x}]",
+                        "Speculative walk found non-zero invalid PTE in PoC DRAM [asid {:#x} \
+                         table {:#x} level {} index {}: pte {:#x}]",
                         asid, table_pa, level, idx, pte
                     ));
                 }
@@ -1655,34 +1877,39 @@ impl SimStage1TlbAndPwc {
             let entry_iova = base_iova + (idx << shift);
 
             // Hardware may load any valid descriptor it can reach. A second, different version
-            // for the same `(asid, level, iova)` means an earlier one was never invalidated.
-            if let Some(other) = self.find_other_version(asid, level, entry_iova, pte) {
+            // for the same `(vmid, asid, level, iova)` means an earlier one was never invalidated.
+            if let Some(other) = self.find_other_version(vmid, asid, level, entry_iova, pte) {
                 // Report each conflicting pair once, when the new version is first loaded.
-                if !self.has_version(asid, level, entry_iova, pte) {
+                if !self.has_version(vmid, asid, level, entry_iova, pte) {
                     self.record_hazard_fmt(format_args!(
-                        "Multi-version PWC/IOTLB conflict: new descriptor loaded while a different version is still cached [asid {:#x} level {} iova {:#x}: cached {:#x} vs loaded {:#x}]",
+                        "Multi-version PWC/IOTLB conflict: new descriptor loaded while a different \
+                         version is still cached [asid {:#x} level {} iova {:#x}: cached {:#x} vs \
+                         loaded {:#x}]",
                         asid, level, entry_iova, other, pte
                     ));
                 }
             }
-            self.load_descriptor(asid, level, entry_iova, pte, table_pa);
+            self.load_descriptor(vmid, asid, level, entry_iova, pte, table_pa);
 
             if level < 3 {
                 if !is_table_entry(pte) {
                     self.record_hazard_fmt(format_args!(
-                        "Speculative walk found valid non-table descriptor at intermediate level [asid {:#x} table {:#x} level {} index {}: pte {:#x}]",
+                        "Speculative walk found valid non-table descriptor at intermediate level \
+                         [asid {:#x} table {:#x} level {} index {}: pte {:#x}]",
                         asid, table_pa, level, idx, pte
                     ));
                     continue;
                 }
                 if (pte & TABLE_HIER_ATTR_MASK) != 0 {
                     self.record_hazard_fmt(format_args!(
-                        "Speculative walk found table descriptor with hierarchical attribute bits [63:59] set [asid {:#x} table {:#x} level {} index {}: pte {:#x}]",
+                        "Speculative walk found table descriptor with hierarchical attribute bits \
+                         [63:59] set [asid {:#x} table {:#x} level {} index {}: pte {:#x}]",
                         asid, table_pa, level, idx, pte
                     ));
                 }
                 self.speculative_walk_table(
                     phys_mem,
+                    vmid,
                     asid,
                     cb_idx,
                     get_table_entry_paddr(pte),
@@ -1691,19 +1918,22 @@ impl SimStage1TlbAndPwc {
                 );
             } else if (pte & PAGE_ENTRY_BIT) == 0 {
                 self.record_hazard_fmt(format_args!(
-                    "Speculative walk found valid L3 descriptor missing PAGE_ENTRY_BIT [asid {:#x} table {:#x} index {}: pte {:#x}]",
+                    "Speculative walk found valid L3 descriptor missing PAGE_ENTRY_BIT [asid {:#x} \
+                     table {:#x} index {}: pte {:#x}]",
                     asid, table_pa, idx, pte
                 ));
             } else {
                 if (pte & PAGE_ENTRY_ACCESS_FLAG_BIT) == 0 {
                     self.record_hazard_fmt(format_args!(
-                        "Speculative walk found valid leaf PTE with AF=0 [asid {:#x} table {:#x} index {}: pte {:#x}]",
+                        "Speculative walk found valid leaf PTE with AF=0 [asid {:#x} table {:#x} \
+                         index {}: pte {:#x}]",
                         asid, table_pa, idx, pte
                     ));
                 }
                 if (pte & PAGE_ENTRY_DBM_BIT) != 0 {
                     self.record_hazard_fmt(format_args!(
-                        "Speculative walk found valid leaf PTE with DBM=1 [asid {:#x} table {:#x} index {}: pte {:#x}]",
+                        "Speculative walk found valid leaf PTE with DBM=1 [asid {:#x} table {:#x} \
+                         index {}: pte {:#x}]",
                         asid, table_pa, idx, pte
                     ));
                 }
@@ -1711,21 +1941,41 @@ impl SimStage1TlbAndPwc {
         }
     }
 
-    fn track_table(&mut self, table_pa: u64, asid: u16, cb_idx: u32, level: u32, base_iova: u64) {
+    fn track_table(
+        &mut self,
+        table_pa: u64,
+        vmid: u16,
+        asid: u16,
+        cb_idx: u32,
+        level: u32,
+        base_iova: u64,
+    ) {
         let walk_gen = self.walk_gen;
         for i in 0..self.table_ownership.len() {
             let slot = self.table_ownership[i];
             if slot.occupied && slot.table_pa == table_pa {
                 if slot.last_walk_gen == walk_gen
-                    && (slot.asid != asid || slot.level != level || slot.base_iova != base_iova)
+                    && (slot.vmid != vmid
+                        || slot.asid != asid
+                        || slot.level != level
+                        || slot.base_iova != base_iova)
                 {
                     self.record_hazard_fmt(format_args!(
                         "Translation table page {:#x} aliased within one walk pass: \
-                         (asid {:#x}, level {}, base {:#x}) vs (asid {:#x}, level {}, base {:#x})",
-                        table_pa, slot.asid, slot.level, slot.base_iova, asid, level, base_iova
+                         (vmid {:#x}, asid {:#x}, level {}, base {:#x}) vs (vmid {:#x}, asid {:#x}, level {}, base {:#x})",
+                        table_pa,
+                        slot.vmid,
+                        slot.asid,
+                        slot.level,
+                        slot.base_iova,
+                        vmid,
+                        asid,
+                        level,
+                        base_iova
                     ));
                 }
                 let slot = &mut self.table_ownership[i];
+                slot.vmid = vmid;
                 slot.asid = asid;
                 slot.cb_idx = cb_idx;
                 slot.level = level;
@@ -1739,6 +1989,7 @@ impl SimStage1TlbAndPwc {
                 *slot = TableOwnership {
                     occupied: true,
                     table_pa,
+                    vmid,
                     asid,
                     cb_idx,
                     level,
@@ -1753,7 +2004,8 @@ impl SimStage1TlbAndPwc {
         if !self.tables_overflowed {
             self.tables_overflowed = true;
             self.record_hazard_fmt(format_args!(
-                "Model capacity exceeded: more than {MAX_TRACKED_TABLES} translation table pages in use (raise MAX_TRACKED_TABLES)"
+                "Model capacity exceeded: more than {MAX_TRACKED_TABLES} translation table pages \
+                 in use (raise MAX_TRACKED_TABLES)"
             ));
         }
     }
@@ -1784,13 +2036,17 @@ impl SimStage1TlbAndPwc {
         ((mixed ^ (mixed >> 29)) as usize) & (MAX_CACHE_SLOTS - 1)
     }
 
-    /// Returns `true` if the cache holds exactly `pte` for `(asid, level, iova_prefix)`.
-    fn has_version(&self, asid: u16, level: u32, iova_prefix: u64, pte: u64) -> bool {
+    /// Returns `true` if the cache holds exactly `pte` for `(vmid, asid, level, iova_prefix)`.
+    fn has_version(&self, vmid: u16, asid: u16, level: u32, iova_prefix: u64, pte: u64) -> bool {
+        if self.cache_count == 0 {
+            return false;
+        }
         let mut idx = Self::cache_hash(asid, level, iova_prefix);
         // Linear probing with backward-shift deletion: a probe chain never contains a hole.
         while self.cache[idx].occupied {
             let e = &self.cache[idx];
-            if e.asid == asid
+            if e.vmid == vmid
+                && e.asid == asid
                 && e.level as u32 == level
                 && e.iova_prefix == iova_prefix
                 && e.pte == pte
@@ -1802,13 +2058,24 @@ impl SimStage1TlbAndPwc {
         false
     }
 
-    /// Returns a cached descriptor for `(asid, level, iova_prefix)` whose value differs from
+    /// Returns a cached descriptor for `(vmid, asid, level, iova_prefix)` whose value differs from
     /// `pte`, if any.
-    fn find_other_version(&self, asid: u16, level: u32, iova_prefix: u64, pte: u64) -> Option<u64> {
+    fn find_other_version(
+        &self,
+        vmid: u16,
+        asid: u16,
+        level: u32,
+        iova_prefix: u64,
+        pte: u64,
+    ) -> Option<u64> {
+        if self.cache_count == 0 {
+            return None;
+        }
         let mut idx = Self::cache_hash(asid, level, iova_prefix);
         while self.cache[idx].occupied {
             let e = &self.cache[idx];
-            if e.asid == asid
+            if e.vmid == vmid
+                && e.asid == asid
                 && e.level as u32 == level
                 && e.iova_prefix == iova_prefix
                 && e.pte != pte
@@ -1820,9 +2087,10 @@ impl SimStage1TlbAndPwc {
         None
     }
 
-    /// Adds `pte` to the set of cached versions for `(asid, level, iova_prefix)`.
+    /// Adds `pte` to the set of cached versions for `(vmid, asid, level, iova_prefix)`.
     fn load_descriptor(
         &mut self,
+        vmid: u16,
         asid: u16,
         level: u32,
         iova_prefix: u64,
@@ -1832,7 +2100,8 @@ impl SimStage1TlbAndPwc {
         let mut idx = Self::cache_hash(asid, level, iova_prefix);
         while self.cache[idx].occupied {
             let e = &mut self.cache[idx];
-            if e.asid == asid
+            if e.vmid == vmid
+                && e.asid == asid
                 && e.level as u32 == level
                 && e.iova_prefix == iova_prefix
                 && e.pte == pte
@@ -1849,14 +2118,29 @@ impl SimStage1TlbAndPwc {
             if !self.cache_overflowed {
                 self.cache_overflowed = true;
                 self.record_hazard_fmt(format_args!(
-                    "Model capacity exceeded: more than {} cached descriptors (raise MAX_CACHE_SLOTS)",
+                    "Model capacity exceeded: more than {} cached descriptors (raise \
+                     MAX_CACHE_SLOTS)",
                     (MAX_CACHE_SLOTS / 4) * 3
                 ));
             }
             return;
         }
-        self.cache[idx] =
-            CacheEntry { occupied: true, level: level as u8, asid, iova_prefix, pte, table_pa };
+        if self.cache_count == 0 {
+            self.cache_min_slot = idx;
+            self.cache_max_slot = idx;
+        } else {
+            self.cache_min_slot = self.cache_min_slot.min(idx);
+            self.cache_max_slot = self.cache_max_slot.max(idx);
+        }
+        self.cache[idx] = CacheEntry {
+            occupied: true,
+            level: level as u8,
+            vmid,
+            asid,
+            iova_prefix,
+            pte,
+            table_pa,
+        };
         self.cache_count += 1;
     }
 
@@ -1889,12 +2173,19 @@ impl SimStage1TlbAndPwc {
         }
     }
 
-    /// Removes every cached version for `(asid, level, iova_prefix)`.
-    fn remove_cache_key(&mut self, asid: u16, level: u32, iova_prefix: u64) {
+    /// Removes every cached version for `(vmid, asid, level, iova_prefix)`.
+    fn remove_cache_key(&mut self, vmid: u16, asid: u16, level: u32, iova_prefix: u64) {
+        if self.cache_count == 0 {
+            return;
+        }
         let mut idx = Self::cache_hash(asid, level, iova_prefix);
         while self.cache[idx].occupied {
             let e = &self.cache[idx];
-            if e.asid == asid && e.level as u32 == level && e.iova_prefix == iova_prefix {
+            if e.vmid == vmid
+                && e.asid == asid
+                && e.level as u32 == level
+                && e.iova_prefix == iova_prefix
+            {
                 // Removal may shift another member of the chain into `idx`; examine it again.
                 self.remove_cache_slot(idx);
             } else {
@@ -1905,8 +2196,11 @@ impl SimStage1TlbAndPwc {
 
     /// Removes every cached entry for which `pred` returns `true`.
     fn remove_cache_entries_where(&mut self, pred: impl Fn(&CacheEntry) -> bool) {
-        let mut idx = 0;
-        while idx < MAX_CACHE_SLOTS {
+        if self.cache_count == 0 {
+            return;
+        }
+        let mut idx = self.cache_min_slot;
+        while idx <= self.cache_max_slot && self.cache_count != 0 {
             if self.cache[idx].occupied && pred(&self.cache[idx]) {
                 // Removal may shift a later entry into `idx`; examine it again.
                 self.remove_cache_slot(idx);
@@ -1919,11 +2213,14 @@ impl SimStage1TlbAndPwc {
 
 /// Abstract BTI entry in [`AbstractIommuSpec`].
 #[derive(Clone, Copy, Default)]
-pub struct SpecBti {
-    /// Whether this BTI slot is currently occupied.
+pub(crate) struct SpecBti {
+    /// Whether this BTI slot is currently occupied by an open harness handle.
     pub occupied: bool,
     /// Whether the final user-mode dispatcher handle to this BTI has been closed.
     pub dispatcher_closed: bool,
+    /// Whether this BTI outlived its last user handle because it still held active PMTs (or, in
+    /// `Passthru` mode, quarantined PMTs) and has not yet reached `on_end_of_life`.
+    pub orphaned: bool,
     /// Whether this BTI is currently in `BtiMode::Fault`.
     pub in_fault: bool,
     /// Whether every stream of this BTI has been aborted because its device did something no
@@ -1947,9 +2244,21 @@ impl SpecBti {
     }
 }
 
+impl fmt::Debug for SpecBti {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SpecBti")
+            .field("occupied", &self.occupied)
+            .field("dispatcher_closed", &self.dispatcher_closed)
+            .field("orphaned", &self.orphaned)
+            .field("in_fault", &self.in_fault)
+            .field("bti_id", &self.bti_id)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Abstract PMT entry in [`AbstractIommuSpec`].
 #[derive(Clone, Copy)]
-pub struct SpecPmt {
+pub(crate) struct SpecPmt {
     /// Whether this PMT slot is currently occupied.
     pub occupied: bool,
     /// Index of the owning BTI in `AbstractIommuSpec::btis`.
@@ -1972,6 +2281,19 @@ pub struct SpecPmt {
     pub discontig_pas: [u64; MAX_DISCONTIG_PAGES],
     /// Number of valid entries in `discontig_pas`.
     pub discontig_count: usize,
+}
+
+impl fmt::Debug for SpecPmt {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SpecPmt")
+            .field("occupied", &self.occupied)
+            .field("bti_idx", &self.bti_idx)
+            .field("pinned", &self.pinned)
+            .field("quarantined", &self.quarantined)
+            .field("iova_base", &self.iova_base)
+            .field("size", &self.size)
+            .finish_non_exhaustive()
+    }
 }
 
 impl SpecPmt {
@@ -2005,6 +2327,16 @@ pub struct AbstractIommuSpec {
     violated: bool,
     btis: [SpecBti; MAX_MODEL_BTIS],
     pmts: [SpecPmt; MAX_MODEL_PMTS],
+}
+
+impl fmt::Debug for AbstractIommuSpec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AbstractIommuSpec")
+            .field("mode", &self.mode)
+            .field("smmu_created", &self.smmu_created)
+            .field("violated", &self.violated)
+            .finish_non_exhaustive()
+    }
 }
 
 impl AbstractIommuSpec {
@@ -2079,6 +2411,7 @@ impl AbstractIommuSpec {
         self.btis[bti_idx] = SpecBti {
             occupied: true,
             dispatcher_closed: false,
+            orphaned: false,
             in_fault: false,
             streams_aborted: false,
             bti_id,
@@ -2086,6 +2419,38 @@ impl AbstractIommuSpec {
             sid_mask,
             name: [0u8; ZX_MAX_NAME_LEN],
         };
+    }
+
+    /// Returns `true` if `bti_idx` is still bound to its stream IDs in hardware (either its user
+    /// handle is still open or it is orphaned awaiting end of life).
+    #[inline]
+    pub fn bti_is_bound_in_hw(&self, bti_idx: usize) -> bool {
+        let bti = &self.btis[bti_idx];
+        (bti.occupied && !bti.dispatcher_closed) || bti.orphaned
+    }
+
+    /// Returns `true` if `bti_idx` is completely unused by any open/orphaned BTI or PMT and may be
+    /// reused for a newly created BTI.
+    pub fn is_bti_slot_free(&self, bti_idx: usize) -> bool {
+        !self.btis[bti_idx].occupied
+            && !self.btis[bti_idx].orphaned
+            && !self.pmts.iter().any(|p| p.occupied && p.bti_idx == bti_idx)
+    }
+
+    fn reap_dead_bti(&mut self, bti_idx: usize) {
+        if self.btis[bti_idx].occupied || self.btis[bti_idx].orphaned {
+            return;
+        }
+        let has_open_unquarantined =
+            self.pmts.iter().any(|p| p.occupied && p.bti_idx == bti_idx && !p.quarantined);
+        if !has_open_unquarantined {
+            for pmt in &mut self.pmts {
+                if pmt.occupied && pmt.bti_idx == bti_idx {
+                    pmt.clear();
+                }
+            }
+            self.btis[bti_idx] = SpecBti::default();
+        }
     }
 
     /// Updates the expected BTI debug name for `bti_idx`.
@@ -2099,12 +2464,18 @@ impl AbstractIommuSpec {
 
     /// Records `on_dispatcher_zero_handles` on `bti_idx`.
     pub fn on_bti_zero_handles(&mut self, bti_idx: usize) {
+        let has_active = self.pmts.iter().any(|p| p.occupied && p.bti_idx == bti_idx && p.pinned);
+        let has_quarantined =
+            self.pmts.iter().any(|p| p.occupied && p.bti_idx == bti_idx && p.quarantined);
         self.btis[bti_idx].dispatcher_closed = true;
+        self.btis[bti_idx].orphaned =
+            if has_quarantined && self.mode != ArmSmmuMode::Enforced { true } else { has_active };
     }
 
     /// Records dropping the backend's BTI handle at `bti_idx`.
     pub fn on_bti_dropped(&mut self, bti_idx: usize) {
         self.btis[bti_idx].occupied = false;
+        self.reap_dead_bti(bti_idx);
     }
 
     /// Sets the expected fault state for `bti_idx`.
@@ -2122,18 +2493,20 @@ impl AbstractIommuSpec {
     where
         F: Fn(u32) -> Option<u32>,
     {
-        for bti in &mut self.btis {
-            if bti.occupied && context_for_stream(bti.sid_val) == Some(context) {
-                bti.in_fault = true;
+        for idx in 0..MAX_MODEL_BTIS {
+            if self.bti_is_bound_in_hw(idx)
+                && context_for_stream(self.btis[idx].sid_val) == Some(context)
+            {
+                self.btis[idx].in_fault = true;
             }
         }
     }
 
     /// Sets the expected fault state for any active BTI matching `stream_id`.
     pub fn set_bti_fault_by_stream_id(&mut self, stream_id: u32, in_fault: bool) {
-        for bti in &mut self.btis {
-            if bti.occupied && bti.matches_stream_id(stream_id) {
-                bti.in_fault = in_fault;
+        for idx in 0..MAX_MODEL_BTIS {
+            if self.bti_is_bound_in_hw(idx) && self.btis[idx].matches_stream_id(stream_id) {
+                self.btis[idx].in_fault = in_fault;
             }
         }
     }
@@ -2141,10 +2514,10 @@ impl AbstractIommuSpec {
     /// Records that every stream of the BTI owning `stream_id` has been aborted, which also puts
     /// the BTI in fault mode.
     pub fn set_bti_streams_aborted_by_stream_id(&mut self, stream_id: u32) {
-        for bti in &mut self.btis {
-            if bti.occupied && bti.matches_stream_id(stream_id) {
-                bti.in_fault = true;
-                bti.streams_aborted = true;
+        for idx in 0..MAX_MODEL_BTIS {
+            if self.bti_is_bound_in_hw(idx) && self.btis[idx].matches_stream_id(stream_id) {
+                self.btis[idx].in_fault = true;
+                self.btis[idx].streams_aborted = true;
             }
         }
     }
@@ -2175,7 +2548,8 @@ impl AbstractIommuSpec {
         if end.is_none_or(|end| end > self.expected_bti_aspace_size()) {
             dprintf!(
                 INFO,
-                "[AbstractIommuSpec VIOLATION] bti {} mapping [{:#x}, +{:#x}) lies outside the address space\n",
+                "[AbstractIommuSpec VIOLATION] bti {} mapping [{:#x}, +{:#x}) lies outside the \
+                 address space\n",
                 bti_idx,
                 iova_base,
                 size
@@ -2191,7 +2565,8 @@ impl AbstractIommuSpec {
             if iova_base < other.iova_base + other.size && other.iova_base < end {
                 dprintf!(
                     INFO,
-                    "[AbstractIommuSpec VIOLATION] bti {} mapping [{:#x}, +{:#x}) overlaps live mapping [{:#x}, +{:#x})\n",
+                    "[AbstractIommuSpec VIOLATION] bti {} mapping [{:#x}, +{:#x}) overlaps live \
+                     mapping [{:#x}, +{:#x})\n",
                     bti_idx,
                     iova_base,
                     size,
@@ -2285,19 +2660,30 @@ impl AbstractIommuSpec {
     /// unmaps its IOVA region immediately, increments the BTI's quarantine count, and places the
     /// BTI into the fault state.
     pub fn on_pmt_zero_handles(&mut self, pmt_idx: usize) {
+        let bti_idx = self.pmts[pmt_idx].bti_idx;
         if self.pmts[pmt_idx].pinned {
             self.pmts[pmt_idx].pinned = false;
             self.pmts[pmt_idx].quarantined = true;
-            let bti_idx = self.pmts[pmt_idx].bti_idx;
             self.btis[bti_idx].in_fault = true;
+        }
+        if self.btis[bti_idx].orphaned {
+            let has_active =
+                self.pmts.iter().any(|p| p.occupied && p.bti_idx == bti_idx && p.pinned);
+            let has_quarantined =
+                self.pmts.iter().any(|p| p.occupied && p.bti_idx == bti_idx && p.quarantined);
+            if !has_active && (!has_quarantined || self.mode == ArmSmmuMode::Enforced) {
+                self.btis[bti_idx].orphaned = false;
+            }
         }
     }
 
     /// Records dropping the test harness's PMT handle at `pmt_idx`.
     pub fn on_pmt_dropped(&mut self, pmt_idx: usize) {
+        let bti_idx = self.pmts[pmt_idx].bti_idx;
         if !self.pmts[pmt_idx].quarantined {
             self.pmts[pmt_idx].clear();
         }
+        self.reap_dead_bti(bti_idx);
     }
 
     /// Returns the expected `pmo_count` (active + quarantined PMTs) for `bti_idx`.
@@ -2340,13 +2726,13 @@ impl AbstractIommuSpec {
 
     /// Returns a reference to the `SpecBti` at `bti_idx`.
     #[inline]
-    pub const fn bti(&self, bti_idx: usize) -> &SpecBti {
+    pub(crate) const fn bti(&self, bti_idx: usize) -> &SpecBti {
         &self.btis[bti_idx]
     }
 
     /// Returns a reference to the `SpecPmt` at `pmt_idx`.
     #[inline]
-    pub const fn pmt(&self, pmt_idx: usize) -> &SpecPmt {
+    pub(crate) const fn pmt(&self, pmt_idx: usize) -> &SpecPmt {
         &self.pmts[pmt_idx]
     }
 
@@ -2363,12 +2749,10 @@ impl AbstractIommuSpec {
         }
 
         // Find the BTI owning `stream_id`. A BTI remains bound in hardware until its handle is
-        // dropped AND all of its active PMTs have been unpinned.
+        // closed AND it is no longer orphaned by active (or, in Passthru mode, quarantined) PMTs.
         let mut matched_bti_idx = None;
         for (idx, bti) in self.btis.iter().enumerate() {
-            let has_active_pmts =
-                self.pmts.iter().any(|p| p.occupied && p.bti_idx == idx && p.pinned);
-            if (bti.occupied || has_active_pmts) && bti.matches_stream_id(stream_id) {
+            if self.bti_is_bound_in_hw(idx) && bti.matches_stream_id(stream_id) {
                 if matched_bti_idx.is_some() {
                     return DmaTranslationResult::fault(DmaFaultType::StreamMatchConflict);
                 }
@@ -2442,17 +2826,18 @@ impl AbstractIommuSpec {
             return true;
         }
         for (i, a) in self.btis.iter().enumerate() {
-            if !a.occupied {
+            if !self.bti_is_bound_in_hw(i) {
                 continue;
             }
             let Some(ctx_a) = context_for_stream(a.sid_val) else {
                 continue;
             };
             for (j, b) in self.btis.iter().enumerate().skip(i + 1) {
-                if b.occupied && context_for_stream(b.sid_val) == Some(ctx_a) {
+                if self.bti_is_bound_in_hw(j) && context_for_stream(b.sid_val) == Some(ctx_a) {
                     dprintf!(
                         INFO,
-                        "[AbstractIommuSpec VIOLATION] BTIs {} (sid {:#x}) and {} (sid {:#x}) are both routed to context {}\n",
+                        "[AbstractIommuSpec VIOLATION] BTIs {} (sid {:#x}) and {} (sid {:#x}) are \
+                         both routed to context {}\n",
                         i,
                         a.sid_val,
                         j,
@@ -2494,7 +2879,8 @@ impl AbstractIommuSpec {
             if actual != expected {
                 dprintf!(
                     INFO,
-                    "[AbstractIommuSpec MISMATCH] sid={:#x} iova={:#x} perms={:#x}: actual={:?} != expected={:?}\n",
+                    "[AbstractIommuSpec MISMATCH] sid={:#x} iova={:#x} perms={:#x}: actual={:?} != \
+                     expected={:?}\n",
                     stream_id,
                     iova,
                     perms,
@@ -2678,8 +3064,8 @@ pub trait SmmuUnderTest {
     /// Returns the 64-bit BTI ID of `bti`.
     fn bti_id(&mut self, bti: BtiHandle) -> u64;
 
-    /// Writes `bti`'s debug name into `out_name`.
-    fn bti_get_name(&mut self, bti: BtiHandle, out_name: &mut [u8; ZX_MAX_NAME_LEN]);
+    /// Returns `bti`'s NUL-padded debug name.
+    fn bti_get_name(&mut self, bti: BtiHandle) -> [u8; ZX_MAX_NAME_LEN];
 
     /// Sets `bti`'s debug name from `name`.
     fn bti_set_name(&mut self, bti: BtiHandle, name: &[u8]);
@@ -2763,14 +3149,14 @@ pub trait SmmuUnderTest {
     /// Returns the total number of TLB invalidation operations performed by this backend.
     fn tlb_inval_count(&self) -> usize;
 
-    /// Returns the total number of TLB sync operations performed by this backend.
+    /// Returns the total number of TLB sync operations initiated by this backend.
     fn tlb_sync_count(&self) -> usize;
 
     /// Returns `true` if the hardware model detected any coherency or ordering hazard.
     fn has_hazard(&self) -> bool;
 
     /// Returns the description of the first detected hazard, or `""` if none.
-    fn hazard_reason(&self) -> &str;
+    fn hazard_reason(&self) -> std::string::String;
 
     /// Returns the number of hazards detected since the last reset or clear.
     fn hazard_count(&self) -> usize;
@@ -2805,7 +3191,7 @@ pub trait SmmuUnderTest {
     fn create_smmu(&mut self) -> Result<(), Status>;
 
     /// Attempts to create a duplicate SMMU instance without replacing the active instance (used
-    /// to verify `ZX_ERR_ALREADY_BOUND`).
+    /// to verify `Status::ALREADY_BOUND`).
     fn try_create_duplicate_smmu(&mut self) -> Result<(), Status>;
 
     /// Returns an identifier for the stage 1 translation context the hardware currently routes

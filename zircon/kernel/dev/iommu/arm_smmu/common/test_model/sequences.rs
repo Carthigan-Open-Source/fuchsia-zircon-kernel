@@ -127,12 +127,11 @@ pub fn run_designed_boundary_straddling_and_reclamation<S: SmmuUnderTest>(sut: &
     seq_check_eq!(sut.bti_aspace_size(bti), sut.spec_expected_bti_aspace_size());
     seq_check_eq!(sut.bti_id(bti), STREAM_ID as u64);
 
-    // Verify BTI debug name getter/setter (initially empty matching `fbl::Name`).
-    let mut name_buf = [0xffu8; ZX_MAX_NAME_LEN];
-    sut.bti_get_name(bti, &mut name_buf);
+    // Verify BTI debug name getter/setter (initially empty).
+    let name_buf = sut.bti_get_name(bti);
     seq_check_eq!(name_buf[0], 0);
     sut.bti_set_name(bti, b"CustomBti23");
-    sut.bti_get_name(bti, &mut name_buf);
+    let name_buf = sut.bti_get_name(bti);
     seq_check_eq!(&name_buf[..11], b"CustomBti23");
     seq_check_eq!(name_buf[11], 0);
 

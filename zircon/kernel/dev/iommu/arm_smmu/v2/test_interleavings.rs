@@ -61,7 +61,7 @@ pub fn run_interleaved_close_before_fault_worker(sut: &mut RustSmmuV2Harness) ->
         seq_check!(sut.take_context_fault(SID));
         // Taken, and not dealt with: the BTI knows nothing of it yet.
         seq_check!(!sut.bti_in_fault_state(bti));
-        seq_check!(sut.hw.context_line_masked(cb));
+        seq_check!(sut.hw().context_line_masked(cb));
 
         // The close waits, and the worker runs while it does.
         sut.inject(TestPoint::Sleep, 0, Injected::RunFaultWorker);
@@ -111,7 +111,7 @@ pub fn run_interleaved_release_before_fault_worker(sut: &mut RustSmmuV2Harness) 
         seq_check!(!sut.bti_in_fault_state(bti));
         // The fault is still there for the worker, and its line is as the handler left it.
         seq_check!(!sut.is_context_fault_status_cleared(cb));
-        seq_check!(sut.hw.context_line_masked(cb));
+        seq_check!(sut.hw().context_line_masked(cb));
         sut.run_fault_worker();
         seq_check!(sut.bti_in_fault_state(bti));
         seq_check!(sut.is_context_fault_status_cleared(cb));
@@ -121,7 +121,7 @@ pub fn run_interleaved_release_before_fault_worker(sut: &mut RustSmmuV2Harness) 
         // Now there is something to release, and the line is listened to again.
         sut.bti_release_quarantine(bti);
         seq_check!(!sut.bti_in_fault_state(bti));
-        seq_check!(!sut.hw.context_line_masked(cb));
+        seq_check!(!sut.hw().context_line_masked(cb));
         seq_check!(sut.is_context_fault_irq_enabled(cb));
         seq_check!(sut.verify_invariants());
 
@@ -166,7 +166,7 @@ pub fn run_interleaved_leak_before_fault_worker(sut: &mut RustSmmuV2Harness) -> 
         sut.run_fault_worker();
         seq_check!(sut.bti_in_fault_state(bti));
         seq_check!(!sut.is_context_fault_irq_enabled(cb));
-        seq_check!(sut.hw.context_line_masked(cb));
+        seq_check!(sut.hw().context_line_masked(cb));
         seq_check!(sut.verify_invariants());
 
         // Released, it reports faults again.
@@ -231,13 +231,17 @@ pub fn run_interleaved_release_during_prepare_power_off(sut: &mut RustSmmuV2Harn
             seq_check!(sut.verify_invariants());
 
             let point = match moment {
-                0 => {
-                    TestPoint::Mmio { paddr: sut.hw.cb_reg_paddr(cb_first, CB_SCTLR), write: true }
+                0 => TestPoint::Mmio {
+                    paddr: sut.hw().cb_reg_paddr(cb_first, CB_SCTLR),
+                    write: true,
+                },
+                1 => TestPoint::Mmio {
+                    paddr: sut.hw().cb_reg_paddr(cb_second, CB_SCTLR),
+                    write: true,
+                },
+                _ => {
+                    TestPoint::Mmio { paddr: sut.hw().gr0_reg_paddr(GR0_TLBIALLNSNH), write: true }
                 }
-                1 => {
-                    TestPoint::Mmio { paddr: sut.hw.cb_reg_paddr(cb_second, CB_SCTLR), write: true }
-                }
-                _ => TestPoint::Mmio { paddr: sut.hw.gr0_reg_paddr(GR0_TLBIALLNSNH), write: true },
             };
             // (At its own bank's stop the release would need the lock the stop holds: the
             // other BTI's is released there instead, which is what a second thread could do.)
@@ -325,12 +329,15 @@ pub fn run_interleaved_unpin_during_reinit(sut: &mut RustSmmuV2Harness) -> bool 
         // Whose pin goes, and when. (A BTI's own turn holds its lock, which its unpin needs:
         // at one BTI's turn it is the other's pin which goes.)
         let (point, gone) = match moment {
-            0 => (TestPoint::Mmio { paddr: sut.hw.gr0_reg_paddr(GR0_TLBIALLNSNH), write: true }, 0),
-            1 => {
-                (TestPoint::Mmio { paddr: sut.hw.cb_reg_paddr(cb_first, CB_TTBR0), write: true }, 2)
+            0 => {
+                (TestPoint::Mmio { paddr: sut.hw().gr0_reg_paddr(GR0_TLBIALLNSNH), write: true }, 0)
             }
+            1 => (
+                TestPoint::Mmio { paddr: sut.hw().cb_reg_paddr(cb_first, CB_TTBR0), write: true },
+                2,
+            ),
             _ => (
-                TestPoint::Mmio { paddr: sut.hw.cb_reg_paddr(cb_second, CB_TTBR0), write: true },
+                TestPoint::Mmio { paddr: sut.hw().cb_reg_paddr(cb_second, CB_TTBR0), write: true },
                 0,
             ),
         };
@@ -432,7 +439,7 @@ pub fn run_interleaved_release_as_delivery_ends(sut: &mut RustSmmuV2Harness) -> 
         sut.run_fault_worker();
         seq_check!(sut.injected_all_done());
         seq_check!(!sut.bti_in_fault_state(bti));
-        seq_check!(!sut.hw.context_line_masked(cb));
+        seq_check!(!sut.hw().context_line_masked(cb));
         seq_check!(sut.is_context_fault_irq_enabled(cb));
         seq_check!(sut.verify_invariants());
         // And the next fault is heard.
@@ -471,7 +478,7 @@ pub fn run_interleaved_release_during_close(sut: &mut RustSmmuV2Harness) -> bool
         // with masking).
         seq_check!(sut.inject_stream_fault(u32::from(SID)));
         seq_check!(sut.bti_in_fault_state(bti));
-        seq_check!(sut.hw.force_context_irq_handler_only(cb));
+        seq_check!(sut.hw().force_context_irq_handler_only(cb));
 
         // While the close waits: the release (which must be a no-op because `zero_handles` is
         // already set), a check that the closing BTI stayed in `BtiMode::Fault`, and then the
@@ -492,7 +499,7 @@ pub fn run_interleaved_release_during_close(sut: &mut RustSmmuV2Harness) -> bool
         sut.inject(TestPoint::Sleep, 0, Injected::RunFaultWorker);
         sut.drop_bti(bti);
         seq_check!(sut.injected_all_done());
-        seq_check!(sut.hw.context_line_masked(cb));
+        seq_check!(sut.hw().context_line_masked(cb));
         seq_check!(!sut.is_context_fault_irq_enabled(cb));
         seq_check!(sut.is_context_fault_status_cleared(cb));
         seq_check!(sut.verify_invariants());
@@ -625,7 +632,7 @@ pub fn run_interleaved_fault_during_power_off_drain(sut: &mut RustSmmuV2Harness)
         // triggering `irq_first` mid-drain is suppressed (returns `false`) and `power_stop_bank`
         // harvests `cb_first`'s latched fault instead.
         seq_check!(sut.take_context_fault(SIDS[1]));
-        sut.hw.latch_context_fault(cb_first as usize, 0x2, 0xbad0_0000, 0x1, SIDS[0]);
+        sut.hw().latch_context_fault(cb_first as usize, 0x2, 0xbad0_0000, 0x1, SIDS[0]);
         let irq_first = sut.base_context_irq_num() + cb_first;
         crate::arm_smmu::common::SmmuEnv::host_add_test_hook(
             TestPoint::Named("v2.fault_worker.delivered"),
@@ -647,8 +654,8 @@ pub fn run_interleaved_fault_during_power_off_drain(sut: &mut RustSmmuV2Harness)
             seq_check!(!smmu.host_context_irq_in_flight(cb_second));
         }
         seq_check!(sut.injected_all_done());
-        sut.spec.set_bti_fault_by_stream_id(u32::from(SIDS[0]), true);
-        sut.spec.set_bti_fault_by_stream_id(u32::from(SIDS[1]), true);
+        sut.spec_mut().set_bti_fault_by_stream_id(u32::from(SIDS[0]), true);
+        sut.spec_mut().set_bti_fault_by_stream_id(u32::from(SIDS[1]), true);
         seq_check!(sut.bti_in_fault_state(first));
         seq_check!(sut.bti_in_fault_state(second));
         seq_check!(sut.verify_invariants());
@@ -725,7 +732,7 @@ pub fn run_interleaved_concurrent_fault_lock_and_in_flight(sut: &mut RustSmmuV2H
             let prepare_ok_out = prepare_ok.clone();
             let waiter = worker_in_fault_lock.clone();
             let mut power = sut.mt_power();
-            sut.hw.activate();
+            sut.hw().activate();
             let _ = host_env::run_concurrently(
                 seed,
                 std::vec![
@@ -739,15 +746,15 @@ pub fn run_interleaved_concurrent_fault_lock_and_in_flight(sut: &mut RustSmmuV2H
                     }),
                 ],
             );
-            sut.hw.deactivate();
+            sut.hw().deactivate();
             host_env::set_work_has_own_thread(false);
             host_env::clear_test_hooks();
 
-            sut.spec.set_bti_fault_by_stream_id(u32::from(SID_A), true);
+            sut.spec_mut().set_bti_fault_by_stream_id(u32::from(SID_A), true);
             seq_check!(worker_in_fault_lock.load(Ordering::Acquire));
             seq_check!(prepare_ok.load(Ordering::Acquire));
             seq_check!(sut.bti_in_fault_state(bti));
-            seq_check!(sut.hw.first_unmasked_line().is_none());
+            seq_check!(sut.hw().first_unmasked_line().is_none());
             seq_check!(!sut.has_hazard());
 
             sut.hw_power_on();
@@ -842,15 +849,15 @@ pub fn run_interleaved_concurrent_fault_lock_and_in_flight(sut: &mut RustSmmuV2H
                 }));
             }
 
-            sut.hw.activate();
+            sut.hw().activate();
             let _ = host_env::run_concurrently(seed, tasks);
-            sut.hw.deactivate();
+            sut.hw().deactivate();
             host_env::set_work_has_own_thread(false);
             host_env::clear_test_hooks();
 
-            sut.spec.on_bti_release_quarantine(bti.0);
-            sut.spec.on_bti_zero_handles(bti.0);
-            sut.spec.on_bti_dropped(bti.0);
+            sut.spec_mut().on_bti_release_quarantine(bti.0);
+            sut.spec_mut().on_bti_zero_handles(bti.0);
+            sut.spec_mut().on_bti_dropped(bti.0);
             seq_check!(worker_mid_delivery.load(Ordering::Acquire));
             seq_check!(power_ok.load(Ordering::Acquire));
 

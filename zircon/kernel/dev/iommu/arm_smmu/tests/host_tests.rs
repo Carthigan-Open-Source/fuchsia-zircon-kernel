@@ -518,6 +518,11 @@ fn randomized_mini_stress_fresh_seed() {
 table_tests! {
     // Some of these drive a driver instance as well as the model.
     MODEL_DETECTOR_SELF_TESTS, with_driver, every_model_detector_self_test_is_a_test:
+    detector_cb_tlbiall_vmid_scope => "CbTlbiallVmidScope",
+    detector_early_fault_plvl_is_zero => "EarlyFaultPlvlIsZero",
+    detector_t0sz_zero_max_iova_and_va32_quiescence => "T0szZeroMaxIovaAndVa32Quiescence",
+    harness_s1p_disabled_refused_and_large_num_cb => "S1pDisabledRefusedAndLargeNumCb",
+    harness_orphaned_passthru_quarantine_and_slot_reuse => "OrphanedPassthruQuarantineAndSlotReuse",
     detector_bulk_zero_is_observed => "BulkZeroIsObserved",
     detector_tlbiallh_and_stlbiall_do_not_flush_nsnh => "TlbiallhAndStlbiallDoNotFlushNsnh",
     detector_free_of_active_root => "FreeOfActiveRoot",
@@ -769,7 +774,8 @@ fn concurrent_stress<S: arm_smmu::common::test_model::SmmuUnderTest>(
         println!("concurrent_mini_stress ({what}, {mode:?}): {stats:?}");
         if !ok {
             println!(
-                "concurrent_mini_stress: FAILED on {what}, {mode:?}; replay with ARM_SMMU_MODEL_SEED={:#x}",
+                "concurrent_mini_stress: FAILED on {what}, {mode:?}; replay with \
+                 ARM_SMMU_MODEL_SEED={:#x}",
                 if mode == ArmSmmuMode::Enforced { seed } else { seed.wrapping_sub(1) }
             );
             return false;
@@ -840,7 +846,8 @@ fn long_concurrent_stress() {
                 );
                 if !ok {
                     println!(
-                        "long_concurrent_stress: FAILED on SMMUv2, {mode:?}, ARM_SMMU_MODEL_SEED={seed:#x}"
+                        "long_concurrent_stress: FAILED on SMMUv2, {mode:?}, \
+                         ARM_SMMU_MODEL_SEED={seed:#x}"
                     );
                 }
                 ok
@@ -858,7 +865,8 @@ fn long_concurrent_stress() {
                 );
                 if !ok {
                     println!(
-                        "long_concurrent_stress: FAILED on SMMUv3, {mode:?}, ARM_SMMU_MODEL_SEED={seed:#x}"
+                        "long_concurrent_stress: FAILED on SMMUv3, {mode:?}, \
+                         ARM_SMMU_MODEL_SEED={seed:#x}"
                     );
                 }
                 ok
@@ -875,7 +883,8 @@ fn long_concurrent_stress() {
         times_round += 1;
     }
     println!(
-        "long_concurrent_stress: {total:?} ({v2_rounds} rounds on SMMUv2, {v3_rounds} on SMMUv3) in {:?}",
+        "long_concurrent_stress: {total:?} ({v2_rounds} rounds on SMMUv2, {v3_rounds} on SMMUv3) \
+         in {:?}",
         start.elapsed()
     );
     // A run which was given the time for both and did not reach one of them tested less than
@@ -968,7 +977,9 @@ fn long_randomized_stress_all_hardware_variants() {
                     for mode in [ArmSmmuMode::Enforced, ArmSmmuMode::Passthru] {
                         if !sequences::run_randomized_mini_stress(sut, mode, seed, STEPS) {
                             println!(
-                                "long_randomized_stress: FAILED on SMMUv3 variant \"{what}\"{power} (period {period}), {mode:?}, ARM_SMMU_MODEL_SEED={seed:#x}"
+                                "long_randomized_stress: FAILED on SMMUv3 \
+                                 variant \"{what}\"{power} (period {period}), {mode:?}, \
+                                 ARM_SMMU_MODEL_SEED={seed:#x}"
                             );
                             sut.set_power_cycling(0);
                             return false;

@@ -79,12 +79,12 @@ struct RawFixture {
     // Extra pages a test allocated, zeroed and freed when the fixture is dropped.
     extra_pages: [u64; 8],
     // Declared last: the components above report to the model as they are dropped.
-    hw: kalloc::Box<SimSmmuV3>,
+    hw: core::pin::Pin<kalloc::Box<SimSmmuV3>>,
 }
 
 impl RawFixture {
     fn new(cfg: SimV3Config) -> Option<Self> {
-        let mut hw = SimSmmuV3::new_boxed(
+        let hw = SimSmmuV3::new_boxed(
             DEFAULT_V3_MODEL_MMIO_PHYS,
             DEFAULT_V3_MODEL_EVENTQ_IRQ,
             DEFAULT_V3_MODEL_GERROR_IRQ,
@@ -271,9 +271,9 @@ impl RawFixture {
                 INFO,
                 "DETECTOR SELF-TEST FAILURE: {}: unexpected hazard: {}\n",
                 what,
-                self.hw.stage1_tlb.hazard_reason()
+                self.hw.hazard_reason()
             );
-            self.hw.stage1_tlb.clear_hazard();
+            self.hw.clear_hazard();
             return false;
         }
         true
@@ -281,7 +281,7 @@ impl RawFixture {
 
     // Checks that a hazard whose description contains `needle` was reported, and clears it.
     fn expect_hazard(&mut self, what: &str, needle: &str) -> bool {
-        let found = self.hw.stage1_tlb.hazards().contains(needle);
+        let found = self.hw.hazards_contain(needle);
         if !found {
             dprintf!(
                 INFO,
@@ -289,10 +289,10 @@ impl RawFixture {
                  first hazard is \"{}\"\n",
                 what,
                 needle,
-                self.hw.stage1_tlb.hazard_reason()
+                self.hw.hazard_reason()
             );
         }
-        self.hw.stage1_tlb.clear_hazard();
+        self.hw.clear_hazard();
         found
     }
 
@@ -321,7 +321,7 @@ impl RawFixture {
                 self.free_extra_page(pa);
             }
         }
-        self.hw.stage1_tlb.clear_hazard();
+        self.hw.clear_hazard();
     }
 }
 
@@ -490,7 +490,7 @@ fn detector_disabled_with_bypass() -> bool {
     drop(f);
 
     // A bootloader's handoff stream is kept running while the driver brings the SMMU up.
-    let Some(mut f) = RawFixture::new(SimV3Config::default()) else {
+    let Some(f) = RawFixture::new(SimV3Config::default()) else {
         return false;
     };
     let mut policy = policy;
@@ -835,14 +835,14 @@ fn detector_table_cache_ordering() -> bool {
     unmap_and_retire();
     SmmuEnv::observe_table_cache(TableCacheEvent::Trim, None, 2);
     SmmuEnv::observe_table_cache(TableCacheEvent::Reused, SmmuEnv::paddr_to_page(other), 2);
-    seq_check!(!f.hw.stage1_tlb.has_hazard());
+    seq_check!(!f.hw.has_hazard());
     SmmuEnv::observe_table_cache(TableCacheEvent::Trim, None, 1);
-    seq_check!(f.hw.stage1_tlb.hazards().contains("Page cache trimmed while 1 retired"));
-    f.hw.stage1_tlb.clear_hazard();
+    seq_check!(f.hw.hazards_contain("Page cache trimmed while 1 retired"));
+    f.hw.clear_hazard();
     // Taken back out before the invalidation.
     SmmuEnv::observe_table_cache(TableCacheEvent::Reused, l3_page, 1);
-    seq_check!(f.hw.stage1_tlb.hazards().contains("taken out of the page cache for reuse"));
-    f.hw.stage1_tlb.clear_hazard();
+    seq_check!(f.hw.hazards_contain("taken out of the page cache for reuse"));
+    f.hw.clear_hazard();
     // Never invalidated at all.
     seq_check!(!f.hw.verify_quiescent());
     seq_check!(f.expect_hazard("retired, never invalidated", "were never invalidated"));
@@ -1004,7 +1004,7 @@ fn detector_msi_address_left_set() -> bool {
         return false;
     };
     write_irq_ctrl(&f, both);
-    seq_check!(f.hw.stage1_tlb.hazards().contains("global error interrupt was enabled"));
+    seq_check!(f.hw.hazards_contain("global error interrupt was enabled"));
     seq_check!(f.expect_hazard("MSI address left set", "event queue interrupt was enabled"));
     true
 }
@@ -1020,7 +1020,7 @@ fn detector_enabled_with_unknown_caches() -> bool {
     let mut cr0 = Cr0::from_value(0);
     cr0.set_cmdqen(1).set_eventqen(1).set_smmuen(1);
     f.write_cr0(cr0);
-    seq_check!(f.hw.stage1_tlb.hazards().contains("without a completed CMD_CFGI_ALL"));
+    seq_check!(f.hw.hazards_contain("without a completed CMD_CFGI_ALL"));
     seq_check!(f.expect_hazard("TLB not emptied", "without a completed all-entries TLB"));
     true
 }
@@ -1339,7 +1339,7 @@ fn detector_stale_caches_after_disable() -> bool {
         seq_check!(f.sync(&[Cmd::cfgi_all()]));
         cr0.set_eventqen(1).set_smmuen(1);
         f.write_cr0(cr0);
-        seq_check!(!f.hw.stage1_tlb.hazards().contains("without a completed CMD_CFGI_ALL"));
+        seq_check!(!f.hw.hazards_contain("without a completed CMD_CFGI_ALL"));
         seq_check!(f.expect_hazard("TLB not emptied", "without a completed all-entries TLB"));
 
         // Both emptied: clean.
@@ -1490,16 +1490,16 @@ pub fn run_v3_designed_init_and_global_config(sut: &mut RustSmmuV3Harness) -> bo
     for mode in ["enforced", "passthru"] {
         sut.reset_default(mode);
         seq_check_eq!(sut.create_smmu(), Ok(()));
-        seq_check_eq!(sut.hw.read_cr0(), EXPECT_CR0);
-        seq_check_eq!(sut.hw.read_cr1(), EXPECT_CR1);
-        seq_check_eq!(sut.hw.read_cr2(), EXPECT_CR2);
-        seq_check_eq!(sut.hw.read_irq_ctrl(), EXPECT_IRQ_CTRL);
+        seq_check_eq!(sut.hw().read_cr0(), EXPECT_CR0);
+        seq_check_eq!(sut.hw().read_cr1(), EXPECT_CR1);
+        seq_check_eq!(sut.hw().read_cr2(), EXPECT_CR2);
+        seq_check_eq!(sut.hw().read_irq_ctrl(), EXPECT_IRQ_CTRL);
         // Once enabled, a later disable must not open a bypass.
-        seq_check_eq!(sut.hw.read_gbpa(), EXPECT_GBPA);
+        seq_check_eq!(sut.hw().read_gbpa(), EXPECT_GBPA);
         // Two-level, SPLIT 6, covering all 12 stream ID bits of the default hardware.
-        seq_check_eq!(sut.hw.read_strtab_base_cfg(), (1 << 16) | (6 << 6) | 12);
+        seq_check_eq!(sut.hw().read_strtab_base_cfg(), (1 << 16) | (6 << 6) | 12);
         // The caches were given a defined starting state before the SMMU was enabled.
-        seq_check!(sut.hw.cfgi_count() >= 1);
+        seq_check!(sut.hw().cfgi_count() >= 1);
         seq_check!(sut.tlb_sync_count() >= 1);
         seq_check!(sut.verify_invariants());
 
@@ -1510,7 +1510,7 @@ pub fn run_v3_designed_init_and_global_config(sut: &mut RustSmmuV3Harness) -> bo
                 DmaFaultType::UnmappedStream
             );
         }
-        seq_check_eq!(sut.hw.events_recorded(), 0);
+        seq_check_eq!(sut.hw().events_recorded(), 0);
 
         // The instance can be fetched once, and cannot be created twice. `SmmuV3::fetch` matches
         // `register_base` verbatim (no low-bit masking).
@@ -1525,8 +1525,8 @@ pub fn run_v3_designed_init_and_global_config(sut: &mut RustSmmuV3Harness) -> bo
 
         sut.destroy_smmu();
         // Torn down: disabled again, and nothing left allocated.
-        seq_check_eq!(sut.hw.read_cr0(), 0);
-        seq_check_eq!(sut.hw.read_irq_ctrl(), 0);
+        seq_check_eq!(sut.hw().read_cr0(), 0);
+        seq_check_eq!(sut.hw().read_irq_ctrl(), 0);
         seq_check!(!sut.has_hazard());
         seq_check_eq!(sut.pmm_allocated_page_count(), 0);
     }
@@ -1556,14 +1556,14 @@ pub fn run_v3_designed_init_and_global_config(sut: &mut RustSmmuV3Harness) -> bo
         };
         let bad_flags =
             DcfgArmSmmuV3Driver { flags: ArmSmmuV3Flags::from_bits_retain(1 << 31), ..valid };
-        sut.hw.activate();
+        sut.hw().activate();
         // SAFETY: Host test environment; `bad_flags` is rejected by early ZBI validation before
         // touching MMIO, and the simulated register frame is activated above.
         let res = unsafe { SmmuV3::create(&bad_flags) };
-        sut.hw.deactivate();
+        sut.hw().deactivate();
         seq_check!(matches!(res, Err(Status::INVALID_ARGS)));
-        seq_check_eq!(sut.hw.read_cr0(), 0);
-        seq_check_eq!(sut.hw.cmd_count(), 0);
+        seq_check_eq!(sut.hw().read_cr0(), 0);
+        seq_check_eq!(sut.hw().cmd_count(), 0);
         seq_check!(!sut.has_hazard());
         seq_check_eq!(sut.pmm_allocated_page_count(), 0);
     }
@@ -1581,8 +1581,8 @@ pub fn run_v3_designed_init_and_global_config(sut: &mut RustSmmuV3Harness) -> bo
             let refused = sut.create_smmu();
             SmmuEnv::host_interrupt_mock_reject_low_polarity(false);
             seq_check_eq!(refused, Err(Status::NOT_SUPPORTED));
-            seq_check_eq!(sut.hw.read_cr0(), 0);
-            seq_check_eq!(sut.hw.cmd_count(), 0);
+            seq_check_eq!(sut.hw().read_cr0(), 0);
+            seq_check_eq!(sut.hw().cmd_count(), 0);
             seq_check!(!sut.has_hazard());
             seq_check_eq!(sut.pmm_allocated_page_count(), 0);
             seq_check_eq!(sut.create_smmu(), Ok(()));
@@ -1628,10 +1628,10 @@ pub fn run_v3_designed_init_and_global_config(sut: &mut RustSmmuV3Harness) -> bo
     // Disabled: the hardware is left exactly as it was found, and user mode gets a stub.
     sut.reset_default("disabled");
     seq_check_eq!(sut.create_smmu(), Ok(()));
-    seq_check_eq!(sut.hw.read_cr0(), 0);
-    seq_check_eq!(sut.hw.read_cr1(), 0);
-    seq_check_eq!(sut.hw.read_gbpa(), 0);
-    seq_check_eq!(sut.hw.cmd_count(), 0);
+    seq_check_eq!(sut.hw().read_cr0(), 0);
+    seq_check_eq!(sut.hw().read_cr1(), 0);
+    seq_check_eq!(sut.hw().read_gbpa(), 0);
+    seq_check_eq!(sut.hw().cmd_count(), 0);
     seq_check_eq!(sut.pmm_allocated_page_count(), 0);
     seq_check_eq!(sut.fetch_smmu(), Ok(false));
     seq_check_eq!(
@@ -1665,8 +1665,8 @@ pub fn run_v3_designed_unsupported_hardware(sut: &mut RustSmmuV3Harness) -> bool
             dprintf!(INFO, "MODEL SEQUENCE FAILURE: {}: create returned {:?}\n", what, res);
             return false;
         }
-        seq_check_eq!(sut.hw.read_cr0(), 0);
-        seq_check_eq!(sut.hw.cmd_count(), 0);
+        seq_check_eq!(sut.hw().read_cr0(), 0);
+        seq_check_eq!(sut.hw().cmd_count(), 0);
         seq_check!(!sut.has_hazard());
         seq_check_eq!(sut.pmm_allocated_page_count(), 0);
     }
@@ -1849,11 +1849,11 @@ const GBPA_OFFSET: u64 = 0x44;
 
 // Checks that the registers hold what the driver programs, as after initialization.
 fn check_programmed_registers(sut: &RustSmmuV3Harness) -> bool {
-    seq_check_eq!(sut.hw.read_cr0(), EXPECT_CR0);
-    seq_check_eq!(sut.hw.read_cr1(), EXPECT_CR1);
-    seq_check_eq!(sut.hw.read_cr2(), EXPECT_CR2);
-    seq_check_eq!(sut.hw.read_irq_ctrl(), EXPECT_IRQ_CTRL);
-    seq_check_eq!(sut.hw.read_gbpa(), EXPECT_GBPA);
+    seq_check_eq!(sut.hw().read_cr0(), EXPECT_CR0);
+    seq_check_eq!(sut.hw().read_cr1(), EXPECT_CR1);
+    seq_check_eq!(sut.hw().read_cr2(), EXPECT_CR2);
+    seq_check_eq!(sut.hw().read_irq_ctrl(), EXPECT_IRQ_CTRL);
+    seq_check_eq!(sut.hw().read_gbpa(), EXPECT_GBPA);
     true
 }
 
@@ -1917,18 +1917,18 @@ pub fn run_v3_designed_power_off_and_reinit(sut: &mut RustSmmuV3Harness) -> bool
         seq_check!(sut.verify_invariants());
 
         // Prepared: nothing gets through any more, handoff streams included.
-        let syncs = sut.hw.sync_count();
+        let syncs = sut.hw().sync_count();
         seq_check_eq!(sut.prepare_power_off(), Ok(()));
-        seq_check!(sut.hw.sync_count() > syncs);
+        seq_check!(sut.hw().sync_count() > syncs);
         // Translation was stopped first, with the queues still up; then every cache was
         // emptied, and a CMD_SYNC completed after that. Only then is nothing which began
         // before still in progress. (That no pinned page is released before then, by a BTI
         // whose commands are already being dropped, is for the model to report.)
-        seq_check!(sut.hw.syncs_since_translation_stopped() >= 1);
-        seq_check!(sut.hw.drained_since_translation_stopped());
-        seq_check_eq!(sut.hw.read_cr0(), 0);
-        seq_check_eq!(sut.hw.read_irq_ctrl(), 0);
-        seq_check_eq!(sut.hw.read_gbpa(), EXPECT_GBPA);
+        seq_check!(sut.hw().syncs_since_translation_stopped() >= 1);
+        seq_check!(sut.hw().drained_since_translation_stopped());
+        seq_check_eq!(sut.hw().read_cr0(), 0);
+        seq_check_eq!(sut.hw().read_irq_ctrl(), 0);
+        seq_check_eq!(sut.hw().read_gbpa(), EXPECT_GBPA);
         seq_check!(sut.verify_invariants());
         for sid in [SID_A, SID_B, SID_C, SID_HANDOFF] {
             seq_check_eq!(sut.translate_dma(sid, iova_a, rw).fault, DmaFaultType::UnmappedStream);
@@ -1936,7 +1936,7 @@ pub fn run_v3_designed_power_off_and_reinit(sut: &mut RustSmmuV3Harness) -> bool
         if power_removed {
             sut.hw_power_off();
         }
-        let cmds = sut.hw.cmd_count();
+        let cmds = sut.hw().cmd_count();
 
         // A second request to prepare does nothing; the power may be gone already.
         seq_check_eq!(sut.prepare_power_off(), Ok(()));
@@ -1963,21 +1963,21 @@ pub fn run_v3_designed_power_off_and_reinit(sut: &mut RustSmmuV3Harness) -> bool
         sut.pmt_unpin_and_drop(pmt_c);
         sut.drop_bti(bti_c);
         // Nor does an interrupt on one of its lines, or the console.
-        sut.hw.fire_spurious_interrupts();
+        sut.hw().fire_spurious_interrupts();
         if let Some(smmu) = sut.smmu_ref().cloned() {
-            sut.hw.activate();
+            sut.hw().activate();
             smmu.cmd_dump_regs();
             smmu.cmd_show();
-            sut.hw.deactivate();
+            sut.hw().deactivate();
         }
-        seq_check_eq!(sut.hw.off_access_count(), 0);
-        seq_check_eq!(sut.hw.cmd_count(), cmds);
+        seq_check_eq!(sut.hw().off_access_count(), 0);
+        seq_check_eq!(sut.hw().cmd_count(), cmds);
         if !power_removed {
             // (Without power there is no register to hold anything. That none was accessed
             // is the check two lines up.)
-            seq_check_eq!(sut.hw.read_cr0(), 0);
-            seq_check_eq!(sut.hw.read_irq_ctrl(), 0);
-            seq_check_eq!(sut.hw.read_gbpa(), EXPECT_GBPA);
+            seq_check_eq!(sut.hw().read_cr0(), 0);
+            seq_check_eq!(sut.hw().read_irq_ctrl(), 0);
+            seq_check_eq!(sut.hw().read_gbpa(), EXPECT_GBPA);
         }
         seq_check!(sut.verify_invariants());
 
@@ -1987,7 +1987,7 @@ pub fn run_v3_designed_power_off_and_reinit(sut: &mut RustSmmuV3Harness) -> bool
             // SMMU which resets to bypass lets everything through, and nothing in the kernel
             // can help that: whoever sequences power must keep its devices from DMA until
             // `reinit_after_power_on` has returned.
-            let before = sut.hw.translate_dma(SID_A as u32, iova_a, rw);
+            let before = sut.hw().translate_dma(SID_A as u32, iova_a, rw);
             if reset_gbpa_abort {
                 seq_check_eq!(before.fault, DmaFaultType::UnmappedStream);
             } else {
@@ -2001,8 +2001,8 @@ pub fn run_v3_designed_power_off_and_reinit(sut: &mut RustSmmuV3Harness) -> bool
         if power_removed {
             // The first register written was GBPA, with ABORT, and nothing else was so much as
             // read before that.
-            seq_check_eq!(sut.hw.first_write_since_power_on(), Some(GBPA_OFFSET));
-            seq_check_eq!(sut.hw.accesses_before_safe(), 0);
+            seq_check_eq!(sut.hw().first_write_since_power_on(), Some(GBPA_OFFSET));
+            seq_check_eq!(sut.hw().accesses_before_safe(), 0);
         }
         seq_check!(check_programmed_registers(sut));
         seq_check!(sut.verify_invariants());
@@ -2030,9 +2030,9 @@ pub fn run_v3_designed_power_off_and_reinit(sut: &mut RustSmmuV3Harness) -> bool
             seq_check!(sut.verify_invariants());
         }
         // So are global errors.
-        sut.hw.inject_global_error(2);
+        sut.hw().inject_global_error(2);
         seq_check!(sut.verify_invariants());
-        seq_check!(sut.hw.global_errors_acknowledged());
+        seq_check!(sut.hw().global_errors_acknowledged());
 
         // And again, straight away, with nothing done in between.
         seq_check_eq!(sut.prepare_power_off(), Ok(()));
@@ -2046,7 +2046,7 @@ pub fn run_v3_designed_power_off_and_reinit(sut: &mut RustSmmuV3Harness) -> bool
         // keeps of it, although records were taken out of it before the power went.
         if enforced {
             seq_check!(sut.inject_stream_fault(SID_A));
-            seq_check!(sut.hw.event_queue_empty());
+            seq_check!(sut.hw().event_queue_empty());
             seq_check!(sut.bti_in_fault_state(bti_a));
             sut.bti_release_quarantine(bti_a);
             seq_check!(sut.verify_invariants());
@@ -2073,10 +2073,10 @@ pub fn run_v3_designed_power_off_and_reinit(sut: &mut RustSmmuV3Harness) -> bool
     };
     seq_check_eq!(sut.translate_dma(SID_A, 0x9000, rw), DmaTranslationResult::ok(0x9000));
     // A transaction no correctly working device sends (C_BAD_SUBSTREAMID), not yet handled.
-    sut.hw.inject_event(SID_A as u32, 0x08);
+    sut.hw().inject_event(SID_A as u32, 0x08);
     seq_check_eq!(sut.prepare_power_off(), Ok(()));
-    sut.spec.set_bti_streams_aborted_by_stream_id(SID_A);
-    seq_check!(sut.hw.event_queue_empty());
+    sut.spec_mut().set_bti_streams_aborted_by_stream_id(SID_A);
+    seq_check!(sut.hw().event_queue_empty());
     sut.hw_power_off();
     sut.hw_power_on();
     seq_check_eq!(sut.reinit_after_power_on(), Ok(()));
@@ -2099,11 +2099,11 @@ pub fn run_v3_designed_power_off_and_reinit(sut: &mut RustSmmuV3Harness) -> bool
         let Ok(bti) = sut.create_bti(SID_A as u64) else {
             return false;
         };
-        sut.hw.hold_event(SID_A as u32, 0x08);
+        sut.hw().hold_event(SID_A as u32, 0x08);
         seq_check_eq!(sut.prepare_power_off(), Ok(()));
-        sut.spec.set_bti_streams_aborted_by_stream_id(SID_A);
-        seq_check!(sut.hw.event_queue_empty());
-        seq_check_eq!(sut.hw.events_dropped(), 0);
+        sut.spec_mut().set_bti_streams_aborted_by_stream_id(SID_A);
+        seq_check!(sut.hw().event_queue_empty());
+        seq_check_eq!(sut.hw().events_dropped(), 0);
         seq_check!(sut.bti_in_fault_state(bti));
         if power_removed {
             sut.hw_power_off();
@@ -2131,14 +2131,14 @@ pub fn run_v3_designed_power_off_and_reinit(sut: &mut RustSmmuV3Harness) -> bool
         return false;
     };
     seq_check!(sut.verify_invariants());
-    sut.hw.set_event_flood(Some(0x66));
+    sut.hw().set_event_flood(Some(0x66));
     seq_check_eq!(sut.prepare_power_off(), Ok(()));
     seq_check!(!sut.has_hazard());
-    seq_check!(sut.hw.flood_count() > 0);
-    seq_check!(sut.hw.event_queue_empty());
-    seq_check_eq!(sut.hw.read_cr0(), 0);
+    seq_check!(sut.hw().flood_count() > 0);
+    seq_check!(sut.hw().event_queue_empty());
+    seq_check_eq!(sut.hw().read_cr0(), 0);
     seq_check!(sut.verify_invariants());
-    sut.hw.set_event_flood(None);
+    sut.hw().set_event_flood(None);
     sut.pmt_unpin_and_drop(pmt);
     seq_check_eq!(sut.reinit_after_power_on(), Ok(()));
     seq_check!(sut.verify_invariants());
@@ -2154,10 +2154,10 @@ pub fn run_v3_designed_power_off_and_reinit(sut: &mut RustSmmuV3Harness) -> bool
     for power_removed in [false, true] {
         sut.reset_default("enforced");
         // (At boot too, for a stream nobody owns yet.)
-        sut.hw.record_event_at_enable(0x66, 0x08);
+        sut.hw().record_event_at_enable(0x66, 0x08);
         seq_check_eq!(sut.create_smmu(), Ok(()));
         seq_check!(sut.verify_invariants());
-        seq_check!(sut.hw.event_queue_empty());
+        seq_check!(sut.hw().event_queue_empty());
         let Ok(bti) = sut.create_bti(SID_A as u64) else {
             return false;
         };
@@ -2166,13 +2166,13 @@ pub fn run_v3_designed_power_off_and_reinit(sut: &mut RustSmmuV3Harness) -> bool
             sut.hw_power_off();
             sut.hw_power_on();
         }
-        let recorded = sut.hw.events_recorded();
-        sut.hw.record_event_at_enable(SID_A as u32, 0x08);
+        let recorded = sut.hw().events_recorded();
+        sut.hw().record_event_at_enable(SID_A as u32, 0x08);
         seq_check_eq!(sut.reinit_after_power_on(), Ok(()));
-        seq_check_eq!(sut.hw.events_recorded(), recorded + 1);
-        sut.spec.set_bti_streams_aborted_by_stream_id(SID_A);
+        seq_check_eq!(sut.hw().events_recorded(), recorded + 1);
+        sut.spec_mut().set_bti_streams_aborted_by_stream_id(SID_A);
         seq_check!(sut.verify_invariants());
-        seq_check!(sut.hw.event_queue_empty());
+        seq_check!(sut.hw().event_queue_empty());
         seq_check!(sut.bti_in_fault_state(bti));
         sut.bti_release_quarantine(bti);
         seq_check!(sut.verify_invariants());
@@ -2194,9 +2194,9 @@ pub fn run_v3_designed_power_off_and_reinit(sut: &mut RustSmmuV3Harness) -> bool
         Some(Status::NOT_SUPPORTED)
     );
     SmmuEnv::host_interrupt_mock_fail_unmasks(0);
-    seq_check_eq!(sut.hw.read_cr0(), 0);
-    seq_check_eq!(sut.hw.read_irq_ctrl(), 0);
-    seq_check_eq!(sut.hw.read_gbpa(), EXPECT_GBPA);
+    seq_check_eq!(sut.hw().read_cr0(), 0);
+    seq_check_eq!(sut.hw().read_irq_ctrl(), 0);
+    seq_check_eq!(sut.hw().read_gbpa(), EXPECT_GBPA);
     seq_check!(!sut.has_hazard());
     seq_check_eq!(sut.pmm_allocated_page_count(), 0);
 
@@ -2223,19 +2223,19 @@ pub fn run_v3_designed_power_off_and_reinit(sut: &mut RustSmmuV3Harness) -> bool
         SmmuEnv::host_interrupt_mock_fail_unmasks(1);
         seq_check_eq!(sut.reinit_after_power_on(), Err(Status::NOT_SUPPORTED));
         SmmuEnv::host_interrupt_mock_fail_unmasks(0);
-        seq_check_eq!(sut.hw.read_cr0(), 0);
-        seq_check_eq!(sut.hw.read_irq_ctrl(), 0);
-        seq_check_eq!(sut.hw.read_gbpa(), EXPECT_GBPA);
+        seq_check_eq!(sut.hw().read_cr0(), 0);
+        seq_check_eq!(sut.hw().read_irq_ctrl(), 0);
+        seq_check_eq!(sut.hw().read_gbpa(), EXPECT_GBPA);
         seq_check!(sut.verify_invariants());
         // It is off, not on, and not unknown: a BTI still works on memory alone, and a second
         // attempt is a re-initialization like any other.
         seq_check_eq!(sut.prepare_power_off(), Ok(()));
-        let cmds = sut.hw.cmd_count();
+        let cmds = sut.hw().cmd_count();
         let Ok(pmt2) = sut.bti_map_contiguous(bti, 0xb000_0000, 2, 0, 2 * PAGE_SIZE, rw, true)
         else {
             return false;
         };
-        seq_check_eq!(sut.hw.cmd_count(), cmds);
+        seq_check_eq!(sut.hw().cmd_count(), cmds);
         seq_check_eq!(sut.reinit_after_power_on(), Ok(()));
         seq_check!(check_programmed_registers(sut));
         seq_check!(sut.verify_invariants());
@@ -2261,7 +2261,7 @@ pub fn run_v3_designed_power_off_and_reinit(sut: &mut RustSmmuV3Harness) -> bool
         }
         sut.drop_bti(bti);
         sut.destroy_smmu();
-        seq_check_eq!(sut.hw.off_access_count(), 0);
+        seq_check_eq!(sut.hw().off_access_count(), 0);
         seq_check!(!sut.has_hazard());
         seq_check_eq!(sut.pmm_allocated_page_count(), 0);
     }
@@ -2276,8 +2276,8 @@ pub fn run_v3_designed_power_off_and_reinit(sut: &mut RustSmmuV3Harness) -> bool
     sut.hw_power_off();
     sut.hw_power_on();
     seq_check_eq!(sut.reinit_after_power_on(), Ok(()));
-    seq_check_eq!(sut.hw.first_write_since_power_on(), None);
-    seq_check_eq!(sut.hw.cmd_count(), 0);
+    seq_check_eq!(sut.hw().first_write_since_power_on(), None);
+    seq_check_eq!(sut.hw().cmd_count(), 0);
     sut.destroy_smmu();
     seq_check!(SmmuV3::find_by_phys_base(DEFAULT_V3_MODEL_MMIO_PHYS).is_none());
     seq_check!(!sut.has_hazard());
@@ -2319,20 +2319,20 @@ fn run_off_at_boot_scenario(sut: &mut RustSmmuV3Harness, mode: &str, cfg: SimV3C
     seq_check!(sut.bti_in_fault_state(bti_b));
     seq_check!(sut.verify_invariants());
     seq_check_eq!(sut.prepare_power_off(), Ok(()));
-    sut.hw.fire_spurious_interrupts();
-    seq_check_eq!(sut.hw.off_access_count(), 0);
+    sut.hw().fire_spurious_interrupts();
+    seq_check_eq!(sut.hw().off_access_count(), 0);
     seq_check!(!sut.has_hazard());
 
     // Powered for the first time.
     sut.hw_power_on();
     seq_check_eq!(sut.reinit_after_power_on(), Ok(()));
     seq_check!(!sut.has_hazard());
-    seq_check_eq!(sut.hw.first_write_since_power_on(), Some(GBPA_OFFSET));
-    seq_check_eq!(sut.hw.accesses_before_safe(), 0);
-    seq_check_eq!(sut.hw.read_gbpa(), EXPECT_GBPA);
-    seq_check_eq!(sut.hw.read_cr0(), EXPECT_CR0 | if cfg.ats { 1 << 4 } else { 0 });
-    seq_check_eq!(sut.hw.read_strtab_base_cfg() & 0x3f, cfg.sid_bits);
-    seq_check_eq!((sut.hw.read_strtab_base_cfg() >> 16) & 0x3, u32::from(cfg.sid_bits > 6));
+    seq_check_eq!(sut.hw().first_write_since_power_on(), Some(GBPA_OFFSET));
+    seq_check_eq!(sut.hw().accesses_before_safe(), 0);
+    seq_check_eq!(sut.hw().read_gbpa(), EXPECT_GBPA);
+    seq_check_eq!(sut.hw().read_cr0(), EXPECT_CR0 | if cfg.ats { 1 << 4 } else { 0 });
+    seq_check_eq!(sut.hw().read_strtab_base_cfg() & 0x3f, cfg.sid_bits);
+    seq_check_eq!((sut.hw().read_strtab_base_cfg() >> 16) & 0x3, u32::from(cfg.sid_bits > 6));
     // The handoff stream ID was not adopted.
     seq_check!(!sut.translate_dma(0x0c, 0x5000, rw).is_ok());
     // What was built before fits the hardware: the model checks every structure it loads, and
@@ -2349,7 +2349,7 @@ fn run_off_at_boot_scenario(sut: &mut RustSmmuV3Harness, mode: &str, cfg: SimV3C
         // Its context descriptor was made for 8-bit ASIDs and 48-bit output, and now holds
         // what a BTI created on this hardware would have been given: ASID is CD[63:48], with
         // the driver's marker in the upper byte where there is one; IPS is CD[34:32].
-        let Some(dw0) = sut.hw.cached_cd_dw(ctx, 0) else {
+        let Some(dw0) = sut.hw().cached_cd_dw(ctx, 0) else {
             return false;
         };
         seq_check_eq!((dw0 >> 56) as u8, if cfg.asid16 { 0x5a } else { 0 });
@@ -2427,25 +2427,25 @@ pub fn run_v3_designed_off_at_boot(sut: &mut RustSmmuV3Harness) -> bool {
         return false;
     };
     seq_check_eq!(smmu.sid_bits(), 16);
-    sut.hw.activate();
+    sut.hw().activate();
     // Beyond what the hardware will turn out to have. Created behind the harness's back: the
     // reference specification has no notion of a BTI no transaction can reach.
     let Ok(beyond) = smmu.create_bti(0x2000) else {
         return false;
     };
     seq_check_eq!(smmu.create_bti(0x1_0000).err(), Some(Status::INVALID_ARGS));
-    sut.hw.deactivate();
+    sut.hw().deactivate();
     sut.hw_power_on();
     seq_check_eq!(sut.reinit_after_power_on(), Ok(()));
     seq_check_eq!(smmu.sid_bits(), 12);
     seq_check_eq!(exec_only_pin(sut, bti), Ok(()));
-    sut.hw.activate();
+    sut.hw().activate();
     seq_check_eq!(smmu.create_bti(0x2001).err(), Some(Status::INVALID_ARGS));
     // The BTI which was early is still there, and still works as far as its holder can tell.
     seq_check_eq!(beyond.bti_id(), 0x2000);
     beyond.on_dispatcher_zero_handles();
     drop(beyond);
-    sut.hw.deactivate();
+    sut.hw().deactivate();
     seq_check!(sut.verify_invariants());
     sut.drop_bti(bti);
     drop(smmu);
@@ -2484,7 +2484,7 @@ pub fn run_v3_designed_off_at_boot(sut: &mut RustSmmuV3Harness) -> bool {
         if powered {
             sut.hw_power_on();
             seq_check_eq!(sut.reinit_after_power_on(), Ok(()));
-            seq_check_eq!(sut.hw.read_strtab_base_cfg() & 0x3f, 10);
+            seq_check_eq!(sut.hw().read_strtab_base_cfg() & 0x3f, 10);
         }
         seq_check_eq!(sut.create_bti(0x400).err(), Some(Status::INVALID_ARGS));
         seq_check_eq!(exec_only_pin(sut, bti), Err(Status::NOT_SUPPORTED));
@@ -2496,7 +2496,7 @@ pub fn run_v3_designed_off_at_boot(sut: &mut RustSmmuV3Harness) -> bool {
         return false;
     };
     // The stream table entries do force every stream to unprivileged, since the hardware can.
-    seq_check_eq!(sut.hw.cached_ste_dw(0x05, 1).map(|dw1| (dw1 >> 48) & 0x3), Some(0b10));
+    seq_check_eq!(sut.hw().cached_ste_dw(0x05, 1).map(|dw1| (dw1 >> 48) & 0x3), Some(0b10));
     seq_check!(sut.verify_invariants());
     sut.pmt_unpin_and_drop(pmt);
     sut.drop_bti(bti);
@@ -2534,13 +2534,13 @@ pub fn run_v3_designed_off_at_boot(sut: &mut RustSmmuV3Harness) -> bool {
     sut.hw_power_on();
     for _ in 0..2 {
         seq_check_eq!(sut.reinit_after_power_on(), Err(Status::NOT_SUPPORTED));
-        seq_check_eq!(sut.hw.read_gbpa(), EXPECT_GBPA);
-        seq_check_eq!(sut.hw.read_cr0(), 0);
-        seq_check_eq!(sut.hw.read_irq_ctrl(), 0);
-        seq_check_eq!(sut.hw.cmd_count(), 0);
+        seq_check_eq!(sut.hw().read_gbpa(), EXPECT_GBPA);
+        seq_check_eq!(sut.hw().read_cr0(), 0);
+        seq_check_eq!(sut.hw().read_irq_ctrl(), 0);
+        seq_check_eq!(sut.hw().cmd_count(), 0);
         for sid in [0x05u32, 0x06, 0x100] {
             seq_check_eq!(
-                sut.hw.translate_dma(sid, 0x20_0000, IOMMU_FLAG_PERM_READ).fault,
+                sut.hw().translate_dma(sid, 0x20_0000, IOMMU_FLAG_PERM_READ).fault,
                 DmaFaultType::UnmappedStream
             );
         }
@@ -2582,9 +2582,9 @@ pub fn run_v3_designed_off_at_boot(sut: &mut RustSmmuV3Harness) -> bool {
     seq_check!(!sut.has_hazard());
     seq_check_eq!(sut.create_bti(0x1234).err(), Some(Status::INVALID_ARGS));
     // One it does have is told as ever.
-    let cmds = sut.hw.cmd_count();
+    let cmds = sut.hw().cmd_count();
     sut.drop_bti(bti);
-    seq_check!(sut.hw.cmd_count() > cmds);
+    seq_check!(sut.hw().cmd_count() > cmds);
     sut.destroy_smmu();
     seq_check!(!sut.has_hazard());
     seq_check_eq!(sut.pmm_allocated_page_count(), 0);
@@ -2601,8 +2601,8 @@ pub fn run_v3_designed_off_at_boot(sut: &mut RustSmmuV3Harness) -> bool {
     for allowed in [0u64, 1] {
         sut.pmm_set_allocation_limit(allowed);
         seq_check_eq!(sut.reinit_after_power_on(), Err(Status::NO_MEMORY));
-        seq_check_eq!(sut.hw.read_cr0(), 0);
-        seq_check_eq!(sut.hw.read_gbpa(), EXPECT_GBPA);
+        seq_check_eq!(sut.hw().read_cr0(), 0);
+        seq_check_eq!(sut.hw().read_gbpa(), EXPECT_GBPA);
         seq_check_eq!(sut.pmm_allocated_page_count(), allocated);
         seq_check!(!sut.has_hazard());
     }
@@ -2621,15 +2621,15 @@ pub fn run_v3_designed_off_at_boot(sut: &mut RustSmmuV3Harness) -> bool {
     sut.reset_with_config("disabled", off);
     seq_check_eq!(sut.create_smmu(), Ok(()));
     seq_check_eq!(sut.fetch_smmu(), Ok(false));
-    seq_check_eq!(sut.hw.off_access_count(), 0);
+    seq_check_eq!(sut.hw().off_access_count(), 0);
     sut.hw_power_on();
     seq_check_eq!(sut.reinit_after_power_on(), Ok(()));
-    seq_check_eq!(sut.hw.first_write_since_power_on(), None);
+    seq_check_eq!(sut.hw().first_write_since_power_on(), None);
     seq_check_eq!(sut.smmu_ref().map(|smmu| smmu.sid_bits()), Some(16));
     seq_check_eq!(sut.prepare_power_off(), Ok(()));
     sut.hw_power_off();
     sut.hw_power_on();
-    sut.hw.corrupt_id_registers();
+    sut.hw().corrupt_id_registers();
     seq_check_eq!(sut.reinit_after_power_on(), Ok(()));
     seq_check_eq!(sut.smmu_ref().map(|smmu| smmu.sid_bits()), Some(16));
     sut.destroy_smmu();
@@ -2737,22 +2737,22 @@ pub fn run_v3_designed_bootloader_handoff(sut: &mut RustSmmuV3Harness) -> bool {
         seq_check_eq!(sut.create_smmu_with_handoff(&handoff), Ok(()));
         seq_check!(!sut.has_hazard());
         // While it was set up, the handoff devices bypassed with the bootloader's attributes.
-        seq_check_eq!(sut.hw.last_bypass_gbpa(), Some(BOOT_GBPA));
+        seq_check_eq!(sut.hw().last_bypass_gbpa(), Some(BOOT_GBPA));
         // Transactions bypassed while the SMMU was being set up, for the sake of the handoff
         // devices, but a later disable must not open that bypass again.
-        seq_check_eq!(sut.hw.read_gbpa(), EXPECT_GBPA);
-        seq_check_eq!(sut.hw.read_cr0(), EXPECT_CR0);
+        seq_check_eq!(sut.hw().read_gbpa(), EXPECT_GBPA);
+        seq_check_eq!(sut.hw().read_cr0(), EXPECT_CR0);
 
         for sid in [0x20u32, 0x140, 0x141, 0x142, 0x143] {
             seq_check_eq!(
-                sut.hw.translate_dma(sid, 0x9876_5000, IOMMU_FLAG_PERM_WRITE),
+                sut.hw().translate_dma(sid, 0x9876_5000, IOMMU_FLAG_PERM_WRITE),
                 DmaTranslationResult::ok(0x9876_5000)
             );
         }
         // Their neighbours, and everything else, are aborted.
         for sid in [0x1fu32, 0x21, 0x13f, 0x144, 0x0, 0xfff] {
             seq_check_eq!(
-                sut.hw.translate_dma(sid, 0x9876_5000, IOMMU_FLAG_PERM_WRITE).fault,
+                sut.hw().translate_dma(sid, 0x9876_5000, IOMMU_FLAG_PERM_WRITE).fault,
                 DmaFaultType::UnmappedStream
             );
         }
@@ -2776,10 +2776,10 @@ pub fn run_v3_designed_bootloader_handoff(sut: &mut RustSmmuV3Harness) -> bool {
         sut.drop_bti(bti);
         seq_check!(sut.verify_invariants());
         seq_check_eq!(
-            sut.hw.translate_dma(0x20, 0x1000, IOMMU_FLAG_PERM_READ),
+            sut.hw().translate_dma(0x20, 0x1000, IOMMU_FLAG_PERM_READ),
             DmaTranslationResult::ok(0x1000)
         );
-        seq_check_eq!(sut.hw.events_recorded(), 0);
+        seq_check_eq!(sut.hw().events_recorded(), 0);
 
         sut.destroy_smmu();
         seq_check!(!sut.has_hazard());
@@ -2814,14 +2814,14 @@ pub fn run_v3_designed_fault_handling(sut: &mut RustSmmuV3Harness) -> bool {
             return false;
         };
         // R (bit 45) is set: faults are recorded.
-        seq_check_eq!(sut.hw.cached_cd_dw(ctx, 0).map(|dw| (dw >> 45) & 1), Some(1));
+        seq_check_eq!(sut.hw().cached_cd_dw(ctx, 0).map(|dw| (dw >> 45) & 1), Some(1));
 
         // A permitted access is not a fault.
         seq_check_eq!(
             sut.device_access(SID, iova, IOMMU_FLAG_PERM_READ),
             DmaTranslationResult::ok(0xe000_0000)
         );
-        seq_check_eq!(sut.hw.events_recorded(), 0);
+        seq_check_eq!(sut.hw().events_recorded(), 0);
         seq_check!(!sut.bti_in_fault_state(bti));
 
         // A write to a read-only page is: one event, and the BTI is quarantined.
@@ -2829,19 +2829,19 @@ pub fn run_v3_designed_fault_handling(sut: &mut RustSmmuV3Harness) -> bool {
             sut.device_access(SID, iova, IOMMU_FLAG_PERM_WRITE).fault,
             DmaFaultType::PermissionFault
         );
-        seq_check_eq!(sut.hw.events_recorded(), 1);
+        seq_check_eq!(sut.hw().events_recorded(), 1);
         seq_check!(sut.bti_in_fault_state(bti));
         seq_check!(!sut.bti_in_fault_state(other));
         seq_check!(sut.verify_invariants());
         // The hardware was told to stop recording this context's faults...
-        seq_check_eq!(sut.hw.cached_cd_dw(ctx, 0).map(|dw| (dw >> 45) & 1), Some(0));
+        seq_check_eq!(sut.hw().cached_cd_dw(ctx, 0).map(|dw| (dw >> 45) & 1), Some(0));
         // ...so a device which keeps faulting produces no further events...
         for i in 0..20u64 {
             seq_check!(
                 !sut.device_access(SID, 0x4000_0000 + i * PAGE_SIZE, IOMMU_FLAG_PERM_READ).is_ok()
             );
         }
-        seq_check_eq!(sut.hw.events_recorded(), 1);
+        seq_check_eq!(sut.hw().events_recorded(), 1);
         // ...while translation is unchanged: what was pinned can still be read.
         seq_check_eq!(
             sut.device_access(SID, iova, IOMMU_FLAG_PERM_READ),
@@ -2857,10 +2857,10 @@ pub fn run_v3_designed_fault_handling(sut: &mut RustSmmuV3Harness) -> bool {
         // Released from quarantine, it records faults again.
         sut.bti_release_quarantine(bti);
         seq_check!(!sut.bti_in_fault_state(bti));
-        seq_check_eq!(sut.hw.cached_cd_dw(ctx, 0).map(|dw| (dw >> 45) & 1), Some(1));
+        seq_check_eq!(sut.hw().cached_cd_dw(ctx, 0).map(|dw| (dw >> 45) & 1), Some(1));
         seq_check!(sut.verify_invariants());
         seq_check!(sut.inject_stream_fault(SID));
-        seq_check_eq!(sut.hw.events_recorded(), 2);
+        seq_check_eq!(sut.hw().events_recorded(), 2);
         seq_check!(sut.bti_in_fault_state(bti));
         // Injecting again finds the context quiet.
         seq_check!(!sut.inject_stream_fault(SID));
@@ -2869,20 +2869,20 @@ pub fn run_v3_designed_fault_handling(sut: &mut RustSmmuV3Harness) -> bool {
         seq_check!(!sut.bti_in_fault_state(other));
         seq_check!(sut.inject_stream_fault(OTHER_SID));
         seq_check!(sut.bti_in_fault_state(other));
-        seq_check_eq!(sut.hw.events_recorded(), 3);
+        seq_check_eq!(sut.hw().events_recorded(), 3);
 
         // A stream nobody owns is aborted silently.
         seq_check_eq!(
             sut.device_access(0x63, 0x1000, IOMMU_FLAG_PERM_READ).fault,
             DmaFaultType::UnmappedStream
         );
-        seq_check_eq!(sut.hw.events_recorded(), 3);
+        seq_check_eq!(sut.hw().events_recorded(), 3);
 
         // A global error is logged and acknowledged.
-        sut.hw.inject_global_error(2);
-        seq_check!(!sut.hw.global_errors_acknowledged());
-        seq_check!(sut.hw.service_pending_interrupts().gerror);
-        seq_check!(sut.hw.global_errors_acknowledged());
+        sut.hw().inject_global_error(2);
+        seq_check!(!sut.hw().global_errors_acknowledged());
+        seq_check!(sut.hw().service_pending_interrupts().gerror);
+        seq_check!(sut.hw().global_errors_acknowledged());
 
         seq_check!(sut.verify_invariants());
         sut.pmt_unpin_and_drop(pmt);
@@ -2893,7 +2893,7 @@ pub fn run_v3_designed_fault_handling(sut: &mut RustSmmuV3Harness) -> bool {
             sut.device_access(SID, iova, IOMMU_FLAG_PERM_READ).fault,
             DmaFaultType::UnmappedStream
         );
-        seq_check_eq!(sut.hw.events_recorded(), 3);
+        seq_check_eq!(sut.hw().events_recorded(), 3);
         sut.destroy_smmu();
         seq_check!(!sut.has_hazard());
         seq_check_eq!(sut.pmm_allocated_page_count(), 0);
@@ -2978,15 +2978,15 @@ pub fn run_v3_designed_event_burst(sut: &mut RustSmmuV3Harness) -> bool {
         let Ok(bti) = sut.create_bti(SID as u64) else {
             return false;
         };
-        let irq = sut.hw.eventq_irq();
+        let irq = sut.hw().eventq_irq();
         for burst in [1usize, EVENT_RING_SIZE - 1, EVENT_RING_SIZE, EVENT_RING_SIZE + 1, 100, 128] {
-            let before = sut.hw.events_recorded();
+            let before = sut.hw().events_recorded();
             for _ in 0..burst {
-                sut.hw.inject_event(QUIET_SID, EVT_C_BAD_SUBSTREAMID);
+                sut.hw().inject_event(QUIET_SID, EVT_C_BAD_SUBSTREAMID);
             }
-            seq_check_eq!(sut.hw.events_recorded(), before + burst);
-            seq_check!(sut.hw.service_pending_interrupts().eventq);
-            seq_check!(sut.hw.event_queue_empty());
+            seq_check_eq!(sut.hw().events_recorded(), before + burst);
+            seq_check!(sut.hw().service_pending_interrupts().eventq);
+            seq_check!(sut.hw().event_queue_empty());
             seq_check!(!SmmuEnv::host_interrupt_mock_is_masked(irq));
             seq_check!(sut.verify_invariants());
         }
@@ -3049,16 +3049,16 @@ pub fn run_v3_designed_forbidden_transactions(sut: &mut RustSmmuV3Harness) -> bo
             seq_check!(sut.inject_forbidden_event(SID, code));
             seq_check!(sut.bti_in_fault_state(bti));
             seq_check_eq!(
-                sut.hw.translate_dma(SID as u32, iova, rw).fault,
+                sut.hw().translate_dma(SID as u32, iova, rw).fault,
                 DmaFaultType::UnmappedStream
             );
             seq_check!(sut.verify_invariants());
             seq_check_eq!(map(sut, bti, 0x7300_0000).err(), Some(Status::BAD_STATE));
             // Events which were already on their way are taken without further ado.
-            let recorded = sut.hw.events_recorded();
+            let recorded = sut.hw().events_recorded();
             seq_check!(sut.inject_forbidden_event(SID, code));
             seq_check!(sut.inject_forbidden_event(SID, EVT_C_BAD_SUBSTREAMID));
-            seq_check_eq!(sut.hw.events_recorded(), recorded + 2);
+            seq_check_eq!(sut.hw().events_recorded(), recorded + 2);
             seq_check!(sut.verify_invariants());
 
             // A BTI with several streams loses all of them to an event on one.
@@ -3066,7 +3066,7 @@ pub fn run_v3_designed_forbidden_transactions(sut: &mut RustSmmuV3Harness) -> bo
             seq_check!(sut.bti_in_fault_state(group));
             for sid in 0x0108..=0x010b {
                 seq_check_eq!(
-                    sut.hw.translate_dma(sid, 0x1000, IOMMU_FLAG_PERM_READ).fault,
+                    sut.hw().translate_dma(sid, 0x1000, IOMMU_FLAG_PERM_READ).fault,
                     DmaFaultType::UnmappedStream
                 );
             }
@@ -3097,7 +3097,7 @@ pub fn run_v3_designed_forbidden_transactions(sut: &mut RustSmmuV3Harness) -> bo
                 seq_check!(sut.inject_forbidden_event(HANDOFF, code));
             }
             seq_check_eq!(
-                sut.hw.translate_dma(HANDOFF as u32, 0x5000, rw),
+                sut.hw().translate_dma(HANDOFF as u32, 0x5000, rw),
                 DmaTranslationResult::ok(0x5000)
             );
             seq_check!(sut.verify_invariants());
@@ -3129,7 +3129,7 @@ pub fn run_v3_designed_stream_ids_and_limits(sut: &mut RustSmmuV3Harness) -> boo
     let Some(smmu) = sut.smmu_ref().cloned() else {
         return false;
     };
-    sut.hw.activate();
+    sut.hw().activate();
 
     // The default hardware has 12 stream ID bits.
     seq_check_eq!(smmu.sid_bits(), 12);
@@ -3146,15 +3146,15 @@ pub fn run_v3_designed_stream_ids_and_limits(sut: &mut RustSmmuV3Harness) -> boo
     };
     seq_check_eq!(group.bti_id(), (0x43u64 << 32) | 0x800);
     let members = [0x800u32, 0x801, 0x802, 0x803, 0x840, 0x841, 0x842, 0x843];
-    let ctx = sut.hw.context_for_stream(0x800);
+    let ctx = sut.hw().context_for_stream(0x800);
     seq_check!(ctx.is_some());
     for sid in members {
-        seq_check_eq!(sut.hw.context_for_stream(sid), ctx);
+        seq_check_eq!(sut.hw().context_for_stream(sid), ctx);
     }
-    seq_check!(sut.hw.context_for_stream(0x804).is_none());
-    seq_check!(sut.hw.context_for_stream(0x7ff).is_none());
+    seq_check!(sut.hw().context_for_stream(0x804).is_none());
+    seq_check!(sut.hw().context_for_stream(0x7ff).is_none());
     seq_check_eq!(smmu.create_bti(0x841).err(), Some(Status::ALREADY_EXISTS));
-    seq_check!(sut.hw.verify_quiescent());
+    seq_check!(sut.hw().verify_quiescent());
 
     // Context descriptors run out after `MAX_CONTEXTS` translating BTIs.
     let count = (MAX_CONTEXTS as usize) - 1;
@@ -3171,11 +3171,11 @@ pub fn run_v3_designed_stream_ids_and_limits(sut: &mut RustSmmuV3Harness) -> boo
         }
     }
     seq_check_eq!(smmu.create_bti(0x400).err(), Some(Status::NO_RESOURCES));
-    seq_check!(sut.hw.verify_quiescent());
+    seq_check!(sut.hw().verify_quiescent());
     // Every one of them has its own context and its own ASID.
     for a in [0u32, 1, 63, 64, 126] {
         for b in [2u32, 65, 125] {
-            seq_check!(sut.hw.context_for_stream(a) != sut.hw.context_for_stream(b));
+            seq_check!(sut.hw().context_for_stream(a) != sut.hw().context_for_stream(b));
         }
     }
     // Giving one back makes room for exactly one more.
@@ -3186,9 +3186,9 @@ pub fn run_v3_designed_stream_ids_and_limits(sut: &mut RustSmmuV3Harness) -> boo
         return false;
     };
     seq_check_eq!(smmu.create_bti(0x401).err(), Some(Status::NO_RESOURCES));
-    seq_check!(sut.hw.context_for_stream(0x400).is_some());
-    seq_check!(sut.hw.context_for_stream(17).is_none());
-    seq_check!(sut.hw.verify_quiescent());
+    seq_check!(sut.hw().context_for_stream(0x400).is_some());
+    seq_check!(sut.hw().context_for_stream(17).is_none());
+    seq_check!(sut.hw().verify_quiescent());
 
     replacement.on_dispatcher_zero_handles();
     drop(replacement);
@@ -3199,8 +3199,8 @@ pub fn run_v3_designed_stream_ids_and_limits(sut: &mut RustSmmuV3Harness) -> boo
             bti.on_dispatcher_zero_handles();
         }
     }
-    seq_check!(sut.hw.verify_quiescent());
-    sut.hw.deactivate();
+    seq_check!(sut.hw().verify_quiescent());
+    sut.hw().deactivate();
     drop(smmu);
     sut.destroy_smmu();
     seq_check!(!sut.has_hazard());

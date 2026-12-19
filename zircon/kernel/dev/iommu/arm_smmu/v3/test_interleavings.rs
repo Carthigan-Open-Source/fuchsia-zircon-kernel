@@ -333,7 +333,7 @@ pub fn run_v3_interleaved_release_drains_pending_event(sut: &mut RustSmmuV3Harne
             }),
         );
 
-        sut.hw.activate();
+        sut.hw().activate();
         let batch_popped_waiter = batch_popped.clone();
         let _ = host_env::run_concurrently(
             seed,
@@ -355,7 +355,7 @@ pub fn run_v3_interleaved_release_drains_pending_event(sut: &mut RustSmmuV3Harne
                 }),
             ],
         );
-        sut.hw.deactivate();
+        sut.hw().deactivate();
         host_env::set_work_has_own_thread(false);
         host_env::clear_test_hooks();
 

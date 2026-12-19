@@ -644,7 +644,7 @@ pub fn run_designed_console_number_arguments(sut: &mut RustSmmuV2Harness) -> boo
     seq_check!(run(&[("--id", 0), ("0", 0), ("show", 0), ("--id", 0), ("0", 0), ("all", 0)]) != 0);
     // And a state-changing command acts on what was named, not on what an option displaced.
     seq_check_eq!(run(&[("--id", 0), ("0", 0), ("isids", 0), ("-v", 0), ("bti", 0), ("0", 0)]), 0);
-    sut.spec.set_bti_streams_aborted_by_stream_id(0x006a);
+    sut.spec_mut().set_bti_streams_aborted_by_stream_id(0x006a);
     seq_check!(!sut.translate_dma(0x006a, 0x1234_0000, IOMMU_FLAG_PERM_READ).is_ok());
     sut.bti_release_quarantine(bti);
     seq_check!(sut.verify_invariants());
@@ -681,7 +681,7 @@ pub fn run_designed_fetch_follows_instance_mode(sut: &mut RustSmmuV2Harness) -> 
     // while non-masked offsets (`| 8`) miss the instance and fall back to `Ok(None)` (`StubIommu`)
     // when disabled by default.
     {
-        let legacy_lsb = zx_iommu_desc_arm_smmu_t { register_base: sut.hw.mmio_phys_base() | 1 };
+        let legacy_lsb = zx_iommu_desc_arm_smmu_t { register_base: sut.hw().mmio_phys_base() | 1 };
         let bytes = unsafe {
             core::slice::from_raw_parts(
                 (&raw const legacy_lsb).cast::<u8>(),
@@ -694,7 +694,7 @@ pub fn run_designed_fetch_follows_instance_mode(sut: &mut RustSmmuV2Harness) -> 
         bound.unbind_user_mode();
         drop(bound);
 
-        let mismatched = zx_iommu_desc_arm_smmu_t { register_base: sut.hw.mmio_phys_base() | 8 };
+        let mismatched = zx_iommu_desc_arm_smmu_t { register_base: sut.hw().mmio_phys_base() | 8 };
         let bytes = unsafe {
             core::slice::from_raw_parts(
                 (&raw const mismatched).cast::<u8>(),
@@ -715,7 +715,7 @@ pub fn run_designed_fetch_follows_instance_mode(sut: &mut RustSmmuV2Harness) -> 
     sut.reset_default("enforced");
     seq_check_eq!(sut.create_smmu(), Ok(()));
     {
-        let legacy_lsb = zx_iommu_desc_arm_smmu_t { register_base: sut.hw.mmio_phys_base() | 1 };
+        let legacy_lsb = zx_iommu_desc_arm_smmu_t { register_base: sut.hw().mmio_phys_base() | 1 };
         let bytes = unsafe {
             core::slice::from_raw_parts(
                 (&raw const legacy_lsb).cast::<u8>(),
@@ -728,7 +728,7 @@ pub fn run_designed_fetch_follows_instance_mode(sut: &mut RustSmmuV2Harness) -> 
         bound.unbind_user_mode();
         drop(bound);
 
-        let mismatched = zx_iommu_desc_arm_smmu_t { register_base: sut.hw.mmio_phys_base() | 8 };
+        let mismatched = zx_iommu_desc_arm_smmu_t { register_base: sut.hw().mmio_phys_base() | 8 };
         let bytes = unsafe {
             core::slice::from_raw_parts(
                 (&raw const mismatched).cast::<u8>(),
@@ -808,9 +808,9 @@ pub fn run_designed_context_interrupt_without_fault(sut: &mut RustSmmuV2Harness)
 
         // More than once: the line is listened to again each time.
         for _ in 0..3 {
-            seq_check!(sut.hw.fire_context_interrupt_without_fault(cb));
+            seq_check!(sut.hw().fire_context_interrupt_without_fault(cb));
             seq_check!(!sut.bti_in_fault_state(bti));
-            seq_check!(!sut.hw.context_line_masked(cb));
+            seq_check!(!sut.hw().context_line_masked(cb));
             seq_check!(sut.translate_dma(u32::from(SID), iova, rw).is_ok());
             seq_check!(sut.verify_invariants());
         }
@@ -818,7 +818,7 @@ pub fn run_designed_context_interrupt_without_fault(sut: &mut RustSmmuV2Harness)
         // A fault is still a fault.
         seq_check!(sut.inject_stream_fault(u32::from(SID)));
         seq_check!(sut.bti_in_fault_state(bti));
-        seq_check!(sut.hw.context_line_masked(cb));
+        seq_check!(sut.hw().context_line_masked(cb));
         seq_check!(sut.is_context_fault_status_cleared(cb));
         seq_check!(sut.verify_invariants());
 
@@ -828,15 +828,15 @@ pub fn run_designed_context_interrupt_without_fault(sut: &mut RustSmmuV2Harness)
         // deliveries re-arm the line, and the fifth leaves the vector masked so a stuck line
         // cannot storm the fault worker.
         for _ in 0..4 {
-            seq_check!(sut.hw.fire_context_interrupt_without_fault(cb));
-            seq_check!(!sut.hw.context_line_masked(cb));
+            seq_check!(sut.hw().fire_context_interrupt_without_fault(cb));
+            seq_check!(!sut.hw().context_line_masked(cb));
         }
-        seq_check!(sut.hw.fire_context_interrupt_without_fault(cb));
-        seq_check!(sut.hw.context_line_masked(cb));
+        seq_check!(sut.hw().fire_context_interrupt_without_fault(cb));
+        seq_check!(sut.hw().context_line_masked(cb));
         seq_check!(!sut.bti_in_fault_state(bti));
         sut.drop_bti(bti);
         // The bank is nobody's now, and its line is masked: nothing to deliver.
-        seq_check!(!sut.hw.fire_context_interrupt_without_fault(cb));
+        seq_check!(!sut.hw().fire_context_interrupt_without_fault(cb));
         sut.destroy_smmu();
         seq_check!(sut.verify_invariants());
         seq_check_eq!(sut.pmm_allocated_page_count(), 0);
@@ -879,13 +879,13 @@ pub fn run_designed_adopted_context_interrupt_without_fault(sut: &mut RustSmmuV2
         seq_check!(sut.is_context_fault_status_cleared(1));
         seq_check!(sut.is_context_fault_status_cleared(2));
         seq_check!(sut.is_context_fault_irq_enabled(2));
-        seq_check!(!sut.hw.context_line_masked(2));
+        seq_check!(!sut.hw().context_line_masked(2));
 
         // Spurious interrupts on the adopted bank must re-unmask the line and keep `SCTLR.CFIE == 1`
         // so subsequent real faults on the adopted stream remain observable.
         for _ in 0..3 {
-            seq_check!(sut.hw.fire_context_interrupt_without_fault(2));
-            seq_check!(!sut.hw.context_line_masked(2));
+            seq_check!(sut.hw().fire_context_interrupt_without_fault(2));
+            seq_check!(!sut.hw().context_line_masked(2));
             seq_check!(sut.is_context_fault_irq_enabled(2));
             seq_check_eq!(
                 sut.translate_dma(0x0050, 0x1234_0000, IOMMU_FLAG_PERM_READ),
@@ -896,7 +896,7 @@ pub fn run_designed_adopted_context_interrupt_without_fault(sut: &mut RustSmmuV2
 
         // A real fault on the adopted bank is still caught and masks the line (`SCTLR.CFIE = 0`).
         seq_check!(sut.inject_context_fault_irq(2, 0x2, 0xbad0_0000, 0x1, 0x0050));
-        seq_check!(sut.hw.context_line_masked(2));
+        seq_check!(sut.hw().context_line_masked(2));
         seq_check!(!sut.is_context_fault_irq_enabled(2));
         seq_check!(sut.is_context_fault_status_cleared(2));
 
@@ -924,11 +924,11 @@ pub fn run_designed_unowned_pending_irq_cleared_on_reuse(sut: &mut RustSmmuV2Har
         return false;
     };
     sut.drop_bti(bti_probe);
-    seq_check!(sut.hw.context_line_masked(cb));
+    seq_check!(sut.hw().context_line_masked(cb));
 
     // Deliver a late/spurious hard IRQ on unowned `cb` without running `fault_worker` yet, leaving
     // `vec.pending = true` and `fault_worker` queued.
-    seq_check!(sut.hw.force_context_irq_handler_only(cb));
+    seq_check!(sut.hw().force_context_irq_handler_only(cb));
 
     // Before `fault_worker` runs, allocate a new BTI on `cb` (`associate_bti_irq` must clear the
     // stale `pending` bit and unmask the line).
@@ -939,9 +939,9 @@ pub fn run_designed_unowned_pending_irq_cleared_on_reuse(sut: &mut RustSmmuV2Har
 
     // Drain the queued `fault_worker`: the new BTI must NOT have its bank inspected or modified for
     // the pre-association IRQ.
-    sut.hw.run_deferred_work();
+    sut.hw().run_deferred_work();
     seq_check!(!sut.bti_in_fault_state(bti));
-    seq_check!(!sut.hw.context_line_masked(cb));
+    seq_check!(!sut.hw().context_line_masked(cb));
     seq_check!(sut.translate_dma(0x22, addr.device_vaddr, rw).is_ok());
     seq_check!(sut.verify_invariants());
 
@@ -950,10 +950,10 @@ pub fn run_designed_unowned_pending_irq_cleared_on_reuse(sut: &mut RustSmmuV2Har
     // `in_flight_event` until `fault_worker` finishes and signals it.
     sut.pmt_unpin_and_drop(pmt);
     sut.latch_context_fault(cb, 0x2, 0xbad0_0000, 0x1, 0x22);
-    seq_check!(sut.hw.force_context_irq_handler_only(cb));
+    seq_check!(sut.hw().force_context_irq_handler_only(cb));
     sut.drop_bti(bti);
     seq_check!(sut.is_context_fault_status_cleared(cb));
-    seq_check!(sut.hw.context_line_masked(cb));
+    seq_check!(sut.hw().context_line_masked(cb));
     seq_check!(sut.verify_invariants());
 
     sut.destroy_smmu();
@@ -993,12 +993,12 @@ pub fn run_designed_fault_worker_bounded_fairness(sut: &mut RustSmmuV2Harness) -
     // Latch faults and trigger ONLY the hard IRQ handlers on all 12 banks simultaneously.
     for &(cb, sid, _) in &ordered {
         sut.latch_context_fault(cb, 0x2, 0xbad0_0000 + u64::from(cb) * PAGE_SIZE, 0x1, sid);
-        seq_check!(sut.hw.force_context_irq_handler_only(cb));
+        seq_check!(sut.hw().force_context_irq_handler_only(cb));
     }
 
     // First DPC turn: delivers exactly 8 faults (`0..8`) and reschedules `fault_worker` with
     // `fault_scan_cursor == 8`.
-    seq_check!(sut.hw.run_one_deferred_work());
+    seq_check!(sut.hw().run_one_deferred_work());
     for &(cb, _, bti) in &ordered[..8] {
         seq_check!(sut.bti_in_fault_state(bti));
         seq_check!(sut.is_context_fault_status_cleared(cb));
@@ -1013,12 +1013,12 @@ pub fn run_designed_fault_worker_bounded_fairness(sut: &mut RustSmmuV2Harness) -
         sut.bti_release_quarantine(bti);
         seq_check!(!sut.bti_in_fault_state(bti));
         sut.latch_context_fault(cb, 0x2, 0xbad1_0000 + u64::from(cb) * PAGE_SIZE, 0x1, sid);
-        seq_check!(sut.hw.force_context_irq_handler_only(cb));
+        seq_check!(sut.hw().force_context_irq_handler_only(cb));
     }
 
     // Second DPC turn: starts at `fault_scan_cursor == 8`, so high-index banks `8..12` are
     // serviced first (along with `0..4`), leaving `4..8` for the third turn.
-    seq_check!(sut.hw.run_one_deferred_work());
+    seq_check!(sut.hw().run_one_deferred_work());
     for &(_, _, bti) in &ordered[8..] {
         seq_check!(sut.bti_in_fault_state(bti));
     }
@@ -1030,8 +1030,8 @@ pub fn run_designed_fault_worker_bounded_fairness(sut: &mut RustSmmuV2Harness) -
     }
 
     // Drain the third DPC turn: all 12 banks are now serviced and no further work is queued.
-    seq_check!(sut.hw.run_one_deferred_work());
-    seq_check!(!sut.hw.run_one_deferred_work());
+    seq_check!(sut.hw().run_one_deferred_work());
+    seq_check!(!sut.hw().run_one_deferred_work());
     for &(cb, _, bti) in &ordered {
         seq_check!(sut.bti_in_fault_state(bti));
         seq_check!(sut.is_context_fault_status_cleared(cb));
@@ -1115,27 +1115,28 @@ pub fn run_designed_power_off_and_reinit(sut: &mut RustSmmuV2Harness) -> bool {
         let replaced: [(u32, u64, u32); 2] =
             [(0, 0x34, 0x0000_0042), (spare_cb, 0x3c, 0x0011_2233)];
         for (cb, offset, val) in inherited.into_iter().chain(replaced) {
-            sut.hw.poke_cb(cb, offset, val);
+            sut.hw().poke_cb(cb, offset, val);
         }
         // And in `TCR2` of every bank the driver was given, what it must not keep: hardware
         // updates of the access flag and dirty state on (`HA`, `HD`), a sign extension
         // position (`SEP`) of bit 35, and `TBI0` and `HAD0` set.
-        for cb in 0..sut.hw.os_cbs() {
-            sut.hw.preset_cb_tcr2(cb, (1 << 10) | (1 << 11) | (0b001 << 15) | (1 << 5) | (1 << 8));
+        for cb in 0..sut.hw().os_cbs() {
+            sut.hw()
+                .preset_cb_tcr2(cb, (1 << 10) | (1 << 11) | (0b001 << 15) | (1 << 5) | (1 << 8));
         }
         seq_check_eq!(sut.create_smmu_with_handoff(&[SID_HANDOFF as u32]), Ok(()));
-        for cb in 0..sut.hw.os_cbs() {
-            let tcr2 = sut.hw.peek_cb(cb, 0x10);
+        for cb in 0..sut.hw().os_cbs() {
+            let tcr2 = sut.hw().peek_cb(cb, 0x10);
             seq_check_eq!(tcr2 & ((1 << 10) | (1 << 11)), 0);
             seq_check_eq!((tcr2 >> 15) & 0x7, 0b111);
             // The whole register is the driver's: `SEP`, `AS`, and the output size.
             seq_check_eq!(tcr2 & !0x7, (0b111 << 15) | (1 << 4));
         }
         for (cb, offset, _) in replaced {
-            seq_check_eq!(sut.hw.peek_cb(cb, offset), 0);
+            seq_check_eq!(sut.hw().peek_cb(cb, offset), 0);
         }
         for (cb, offset, val) in inherited {
-            seq_check_eq!(sut.hw.peek_cb(cb, offset), val);
+            seq_check_eq!(sut.hw().peek_cb(cb, offset), val);
         }
         let (Ok(bti_a), Ok(bti_b)) = (sut.create_bti(SID_A as u64), sut.create_bti(SID_B as u64))
         else {
@@ -1167,7 +1168,7 @@ pub fn run_designed_power_off_and_reinit(sut: &mut RustSmmuV2Harness) -> bool {
         // Up to here the driver has read no register it does not also write: boot, and
         // everything a BTI does, make the reads they made before there was a shadow. The
         // registers it only inherits are read when they are about to be lost, and not before.
-        seq_check_eq!(sut.hw.inherit_only_reads(), 0);
+        seq_check_eq!(sut.hw().inherit_only_reads(), 0);
         let (Some(cb_a), Some(cb_b)) =
             (sut.context_for_stream(u32::from(SID_A)), sut.context_for_stream(u32::from(SID_B)))
         else {
@@ -1182,7 +1183,7 @@ pub fn run_designed_power_off_and_reinit(sut: &mut RustSmmuV2Harness) -> bool {
         seq_check_eq!(sut.prepare_power_off(), Ok(()));
         seq_check!(sut.is_irq_masked(irq_a));
         seq_check!(sut.is_irq_masked(irq_b));
-        seq_check!(sut.hw.inherit_only_reads() > 0);
+        seq_check!(sut.hw().inherit_only_reads() > 0);
         seq_check!(sut.verify_invariants());
         for sid in [SID_A, SID_B, SID_C, SID_HANDOFF] {
             seq_check!(!sut.translate_dma(u32::from(sid), iova_a, rw).is_ok());
@@ -1215,8 +1216,8 @@ pub fn run_designed_power_off_and_reinit(sut: &mut RustSmmuV2Harness) -> bool {
         sut.pmt_unpin_and_drop(pmt_c);
         sut.drop_bti(bti_c);
         // Nor does an interrupt on one of its lines.
-        sut.hw.fire_spurious_interrupts();
-        seq_check_eq!(sut.hw.off_access_count(), 0);
+        sut.hw().fire_spurious_interrupts();
+        seq_check_eq!(sut.hw().off_access_count(), 0);
         seq_check!(sut.verify_invariants());
         if !power_removed {
             // Still faulting everything, whatever the BTIs did meanwhile.
@@ -1231,7 +1232,7 @@ pub fn run_designed_power_off_and_reinit(sut: &mut RustSmmuV2Harness) -> bool {
             // in the kernel can help that: whoever sequences power must keep its devices from
             // DMA until `reinit_after_power_on` has returned.
             seq_check_eq!(
-                sut.hw.translate_dma(SID_A, iova_a, rw),
+                sut.hw().translate_dma(SID_A, iova_a, rw),
                 DmaTranslationResult::ok(iova_a)
             );
             seq_check!(!sut.has_hazard());
@@ -1250,18 +1251,18 @@ pub fn run_designed_power_off_and_reinit(sut: &mut RustSmmuV2Harness) -> bool {
         // line of the bank C had and gave back masked. No other line is unmasked.
         seq_check!(!sut.is_irq_masked(irq_a));
         seq_check!(!sut.is_irq_masked(irq_b));
-        for cb in 0..sut.hw.hardware_config().num_cb {
+        for cb in 0..sut.hw().hardware_config().num_cb {
             let irq = sut.base_context_irq_num() + cb;
             seq_check!(irq == irq_a || irq == irq_b || sut.is_irq_masked(irq));
         }
         // What the driver inherited and never wrote is back too.
         for (cb, offset, val) in inherited {
-            seq_check_eq!(sut.hw.peek_cb(cb, offset), val);
+            seq_check_eq!(sut.hw().peek_cb(cb, offset), val);
         }
         // What is not ours was not touched, by boot or by the power cycle: neither the
         // registers, nor the interrupt lines of banks we were not given.
-        seq_check!(sut.hw.firmware_registers_untouched());
-        seq_check_eq!(sut.hw.foreign_line_with_handler(), None);
+        seq_check!(sut.hw().firmware_registers_untouched());
+        seq_check_eq!(sut.hw().foreign_line_with_handler(), None);
 
         // The hardware does what the BTIs now hold: A's old and new pins translate, B's are
         // gone, C is gone, and the handoff stream bypasses again.
@@ -1306,7 +1307,7 @@ pub fn run_designed_power_off_and_reinit(sut: &mut RustSmmuV2Harness) -> bool {
         // taken when the SMMU is prepared for power-off, is not lost with the power: its BTI
         // is in fault mode, as it would have been, and can be released as usual.
         if enforced {
-            sut.hw.latch_context_fault(cb_a as usize, 0x2, 0xbad0_0000, 0x1, SID_A);
+            sut.hw().latch_context_fault(cb_a as usize, 0x2, 0xbad0_0000, 0x1, SID_A);
             seq_check_eq!(sut.prepare_power_off(), Ok(()));
             seq_check!(sut.bti_in_fault_state(bti_a));
             seq_check!(sut.verify_invariants());
@@ -1387,7 +1388,7 @@ pub fn run_designed_power_off_and_reinit(sut: &mut RustSmmuV2Harness) -> bool {
         }
         sut.drop_bti(bti);
         sut.destroy_smmu();
-        seq_check_eq!(sut.hw.off_access_count(), 0);
+        seq_check_eq!(sut.hw().off_access_count(), 0);
         seq_check!(sut.verify_invariants());
         seq_check_eq!(sut.pmm_allocated_page_count(), 0);
     }
@@ -1445,13 +1446,13 @@ fn run_off_at_boot_scenario(
     seq_check_eq!(provisional_aspace_size, if enforced { 1u64 << 32 } else { u64::MAX });
     seq_check!(sut.verify_invariants());
     seq_check_eq!(sut.prepare_power_off(), Ok(()));
-    sut.hw.fire_spurious_interrupts();
-    seq_check_eq!(sut.hw.off_access_count(), 0);
+    sut.hw().fire_spurious_interrupts();
+    seq_check_eq!(sut.hw().off_access_count(), 0);
     seq_check!(!sut.has_hazard());
 
     // Powered for the first time. Until it is re-initialized, it lets everything through.
     sut.hw_power_on();
-    seq_check_eq!(sut.hw.translate_dma(SID_A, 0x9000, rw), DmaTranslationResult::ok(0x9000));
+    seq_check_eq!(sut.hw().translate_dma(SID_A, 0x9000, rw), DmaTranslationResult::ok(0x9000));
     seq_check_eq!(sut.reinit_after_power_on(), Ok(()));
     seq_check!(!sut.has_hazard());
     // What was built before is in the hardware: every register the driver has a value for
@@ -1567,7 +1568,7 @@ pub fn run_designed_off_at_boot(sut: &mut RustSmmuV2Harness) -> bool {
         sut.create_smmu_with_boot_data(|config| config.num_context_banks_override = 0),
         Err(Status::INVALID_ARGS)
     );
-    seq_check_eq!(sut.hw.off_access_count(), 0);
+    seq_check_eq!(sut.hw().off_access_count(), 0);
     seq_check!(!sut.has_hazard());
 
     // Default zeroed params (powered at boot): the instance is taken to be powered, as usual.
@@ -1603,20 +1604,20 @@ pub fn run_designed_off_at_boot(sut: &mut RustSmmuV2Harness) -> bool {
             Err(Status::INVALID_ARGS)
         );
     }
-    seq_check_eq!(sut.hw.off_access_count(), 0);
+    seq_check_eq!(sut.hw().off_access_count(), 0);
     seq_check!(!sut.has_hazard());
 
     // The console's register dump reads nothing of an instance which is not in use.
     sut.reset_with_config("enforced", off);
     seq_check_eq!(sut.create_smmu(), Ok(()));
     sut.console_dump_regs();
-    seq_check_eq!(sut.hw.off_access_count(), 0);
+    seq_check_eq!(sut.hw().off_access_count(), 0);
     sut.hw_power_on();
     seq_check_eq!(sut.reinit_after_power_on(), Ok(()));
     seq_check_eq!(sut.prepare_power_off(), Ok(()));
     sut.hw_power_off();
     sut.console_dump_regs();
-    seq_check_eq!(sut.hw.off_access_count(), 0);
+    seq_check_eq!(sut.hw().off_access_count(), 0);
     sut.hw_power_on();
     seq_check_eq!(sut.reinit_after_power_on(), Ok(()));
     sut.destroy_smmu();
@@ -1639,20 +1640,20 @@ pub fn run_designed_off_at_boot(sut: &mut RustSmmuV2Harness) -> bool {
         );
         seq_check_eq!(sut.fetch_smmu(), Ok(false));
         sut.console_dump_regs();
-        seq_check_eq!(sut.hw.off_access_count(), 0);
+        seq_check_eq!(sut.hw().off_access_count(), 0);
         sut.hw_power_on();
         let cr0 = sut.read_gr0_cr0();
         seq_check_eq!(sut.reinit_after_power_on(), Ok(()));
         seq_check_eq!(sut.read_gr0_cr0(), cr0);
-        let reads = sut.hw.register_access_count();
+        let reads = sut.hw().register_access_count();
         sut.console_dump_regs();
         // In `disabled` mode, `dumpregs` discovers the register layout lazily from live `IDR1`
         // rather than relying on boot data, so both `wrong = false` and `wrong = true` dump cleanly.
-        seq_check!(sut.hw.register_access_count() > reads);
+        seq_check!(sut.hw().register_access_count() > reads);
         seq_check_eq!(sut.prepare_power_off(), Ok(()));
         sut.hw_power_off();
         sut.console_dump_regs();
-        seq_check_eq!(sut.hw.off_access_count(), 0);
+        seq_check_eq!(sut.hw().off_access_count(), 0);
         sut.destroy_smmu();
         seq_check!(sut.verify_invariants());
         seq_check_eq!(sut.pmm_allocated_page_count(), 0);
@@ -1729,7 +1730,7 @@ pub fn run_designed_bank_reuse_after_fault(sut: &mut RustSmmuV2Harness) -> bool 
             // A fault which nobody takes: the bank's interrupt is off, or its line masked.
             // (Where the BTI had not faulted before, its interrupt is enabled; the BTI is
             // closed before the interrupt is serviced.)
-            sut.hw.latch_context_fault(cb as usize, 0x2, 0xbad0_0000, 0x1, SID_OLD);
+            sut.hw().latch_context_fault(cb as usize, 0x2, 0xbad0_0000, 0x1, SID_OLD);
             seq_check!(!sut.is_context_fault_status_cleared(cb));
             sut.drop_bti(old);
             // The bank is back in the pool, with nothing recorded in it.
@@ -1780,13 +1781,13 @@ pub fn run_designed_downstream_memory_type(sut: &mut RustSmmuV2Harness) -> bool 
         sut.reset_default(mode);
         seq_check_eq!(sut.create_smmu_with_handoff(&[SID_HANDOFF as u32]), Ok(()));
         // No BTI yet: the stream is not routed anywhere, and nothing leaves at all.
-        seq_check_eq!(sut.hw.downstream_memattr(SID, 0b1111), None);
+        seq_check_eq!(sut.hw().downstream_memattr(SID, 0b1111), None);
         let bti = seq_try!(sut.create_bti(SID as u64));
         let pmt = seq_try!(sut.bti_map_contiguous(bti, 0x8000_0000, 2, 0, 2 * PAGE_SIZE, rw, true));
         seq_check!(sut.verify_invariants());
         for incoming in TYPES {
             let expected = if enforced { 0b1111 } else { incoming };
-            seq_check_eq!(sut.hw.downstream_memattr(SID, incoming), Some(expected));
+            seq_check_eq!(sut.hw().downstream_memattr(SID, incoming), Some(expected));
         }
         // The same after the BTI has been through fault mode and back.
         sut.pmt_leak_and_drop(pmt);
@@ -1795,7 +1796,7 @@ pub fn run_designed_downstream_memory_type(sut: &mut RustSmmuV2Harness) -> bool 
         seq_check!(sut.verify_invariants());
         for incoming in TYPES {
             let expected = if enforced { 0b1111 } else { incoming };
-            seq_check_eq!(sut.hw.downstream_memattr(SID, incoming), Some(expected));
+            seq_check_eq!(sut.hw().downstream_memattr(SID, incoming), Some(expected));
         }
         sut.drop_bti(bti);
         sut.destroy_smmu();
@@ -1831,10 +1832,10 @@ pub fn run_designed_console_lock(sut: &mut RustSmmuV2Harness) -> bool {
         let Some(driver_smmu) = sut.smmu_ref().cloned() else {
             return false;
         };
-        sut.hw.activate();
+        sut.hw().activate();
         driver_bti.cmd_lock(&driver_smmu, 0);
-        sut.hw.deactivate();
-        sut.spec.set_bti_fault_by_stream_id(u32::from(SID), true);
+        sut.hw().deactivate();
+        sut.spec_mut().set_bti_fault_by_stream_id(u32::from(SID), true);
         seq_check!(sut.bti_in_fault_state(bti));
         // Reported: the line is listened to and the bank's own enable is set.
         seq_check!(!sut.is_irq_masked(irq));
@@ -1842,7 +1843,7 @@ pub fn run_designed_console_lock(sut: &mut RustSmmuV2Harness) -> bool {
         seq_check!(sut.verify_invariants());
         // A spurious (`FSR == 0`) interrupt before the promised fault must re-unmask the line
         // because `SCTLR.CFIE == 1`.
-        seq_check!(sut.hw.fire_context_interrupt_without_fault(cb));
+        seq_check!(sut.hw().fire_context_interrupt_without_fault(cb));
         seq_check!(!sut.is_irq_masked(irq));
         seq_check!(sut.is_context_fault_irq_enabled(cb));
         // Once the promised fault fires, `take_context_fault` clears `SCTLR.CFIE = 0` and keeps
@@ -1850,9 +1851,9 @@ pub fn run_designed_console_lock(sut: &mut RustSmmuV2Harness) -> bool {
         seq_check!(sut.inject_stream_fault(u32::from(SID)));
         seq_check!(sut.is_irq_masked(irq));
         seq_check!(!sut.is_context_fault_irq_enabled(cb));
-        seq_check!(!sut.hw.fire_context_interrupt_without_fault(cb));
-        seq_check!(sut.hw.force_context_irq_handler_only(cb));
-        sut.hw.run_deferred_work();
+        seq_check!(!sut.hw().fire_context_interrupt_without_fault(cb));
+        seq_check!(sut.hw().force_context_irq_handler_only(cb));
+        sut.hw().run_deferred_work();
         seq_check!(sut.is_irq_masked(irq));
         seq_check!(!sut.is_context_fault_irq_enabled(cb));
         sut.bti_release_quarantine(bti);

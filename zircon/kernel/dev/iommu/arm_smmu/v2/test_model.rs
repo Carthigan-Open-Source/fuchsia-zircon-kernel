@@ -144,6 +144,35 @@ pub struct SimHardwareConfig {
     pub os_num_cb: Option<u32>,
 }
 
+impl SimHardwareConfig {
+    /// Encoded `IDR1.NUMPAGENDXB` (`Number of pages = 2^(NUMPAGENDXB + 1)`), sized so that
+    /// `num_cb` context bank pages fit while keeping at least 16 pages (`NUMPAGENDXB = 3`).
+    #[inline]
+    pub const fn numpagendxb(&self) -> u32 {
+        if self.num_cb <= 16 {
+            3
+        } else if self.num_cb <= 32 {
+            4
+        } else if self.num_cb <= 64 {
+            5
+        } else {
+            6
+        }
+    }
+
+    /// Number of pages in each half of the SMMUv2 MMIO aperture (`2^(NUMPAGENDXB + 1)`).
+    #[inline]
+    pub const fn num_pages(&self) -> u64 {
+        1u64 << (self.numpagendxb() + 1)
+    }
+
+    /// Page size in bytes (`65536` when `pgshift_is_64k`, `4096` otherwise).
+    #[inline]
+    pub const fn page_size(&self) -> u64 {
+        if self.pgshift_is_64k { 65536 } else { 4096 }
+    }
+}
+
 impl Default for SimHardwareConfig {
     fn default() -> Self {
         Self {
@@ -252,14 +281,12 @@ struct ContextBankRegs {
     tlb_poll_remaining: u32,
 }
 
-/// SMMUv2 hardware simulation model combining `GR0`, `GR1`, and `CB[0..num_cb]` MMIO
-/// registers with [`SimPhysMem`] and [`SimStage1TlbAndPwc`].
-pub struct SimSmmuV2 {
+/// Mutable internal state of [`SimSmmuV2`], protected by a non-reentrant host [`std::sync::Mutex`]
+/// so synchronous MMIO, PMM, and interrupt callbacks never alias an outer `&SimSmmuV2` reference
+/// and `&SimSmmuV2` is `Send` across [`crate::arm_smmu::common::host_env::run_concurrently`]
+/// threads.
+struct SimSmmuV2State {
     cfg: SimHardwareConfig,
-    mmio_phys_base: u64,
-    global_irq_num: u32,
-    base_context_irq_num: u32,
-    irq_slot: u32,
     smr_implemented_mask: u32,
     /// Whether a `sTLBGSYNC` has been written whose completion has not yet been read back.
     global_sync_active: bool,
@@ -298,6 +325,9 @@ pub struct SimSmmuV2 {
     /// Stream match registers which have been written since the model was last powered on.
     /// Until then they hold their UNKNOWN reset values.
     smr_written: [bool; MAX_SIM_CONTEXT_BANKS],
+    /// Context banks whose `TTBR0` has been freshly written while translation walks are disabled
+    /// and has not been enabled, freed, or retired since.
+    cb_ttbr0_pre_enable: [bool; MAX_SIM_CONTEXT_BANKS],
     /// Whether the model has lost and regained power since it was reset.
     power_cycled: bool,
     /// See [`SimSmmuV2::inherit_only_reads`].
@@ -307,42 +337,99 @@ pub struct SimSmmuV2 {
     /// Context banks whose fault interrupt handler has run and whose fault worker has not
     /// (`take_pending_context_interrupts`, `run_fault_worker`).
     taken_context_irqs: u128,
-    pub phys_mem: SimPhysMem,
-    pub stage1_tlb: SimStage1TlbAndPwc,
+    phys_mem: SimPhysMem,
+    stage1_tlb: SimStage1TlbAndPwc,
+}
+
+/// SMMUv2 hardware simulation model combining `GR0`, `GR1`, and `CB[0..num_cb]` MMIO
+/// registers with [`SimPhysMem`] and [`SimStage1TlbAndPwc`].
+///
+/// # Safety invariant
+///
+/// `SimSmmuV2` is only constructed via [`SimSmmuV2::new_boxed`] as a heap-pinned
+/// `Pin<kalloc::Box<Self>>` (`PhantomPinned`), so its address remains stable for `host_env`
+/// MMIO and PMM observer callbacks until [`Drop`], which unregisters them for `self`.
+pub struct SimSmmuV2 {
+    mmio_phys_base: u64,
+    global_irq_num: u32,
+    base_context_irq_num: u32,
+    irq_slot: u32,
+    state: std::sync::Mutex<std::boxed::Box<SimSmmuV2State>>,
+    _pin: core::marker::PhantomPinned,
+}
+
+impl core::fmt::Debug for SimSmmuV2 {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("SimSmmuV2")
+            .field("mmio_phys_base", &self.mmio_phys_base)
+            .field("global_irq_num", &self.global_irq_num)
+            .field("base_context_irq_num", &self.base_context_irq_num)
+            .field("irq_slot", &self.irq_slot)
+            .finish_non_exhaustive()
+    }
 }
 
 impl SimSmmuV2 {
-    /// Allocates and initializes a new [`SimSmmuV2`] on the heap.
+    #[inline]
+    fn with_state<R>(&self, f: impl FnOnce(&SimSmmuV2State) -> R) -> R {
+        let state = self.state.try_lock().expect("reentrant SimSmmuV2 state borrow");
+        f(&state)
+    }
+
+    #[inline]
+    fn with_state_mut<R>(&self, f: impl FnOnce(&mut SimSmmuV2State) -> R) -> R {
+        let mut state = self.state.try_lock().expect("reentrant SimSmmuV2 state borrow");
+        f(&mut state)
+    }
+
+    /// Allocates and initializes a new pinned [`SimSmmuV2`] on the heap without activating global
+    /// MMIO or PMM callbacks yet.
     pub fn new_boxed(
         mmio_phys_base: u64,
         global_irq_num: u32,
         base_context_irq_num: u32,
         irq_slot: u32,
-    ) -> Result<kalloc::Box<Self>, Status> {
-        let mut uninit = kalloc::Box::<Self>::try_new_uninit().map_err(|_| Status::NO_MEMORY)?;
-        let ptr = uninit.as_mut_ptr();
-        // SAFETY: `ptr` points to a freshly allocated `SimSmmuV2` box. We zero-fill the backing
-        // memory and explicitly initialize every non-zero-valid field (`phys_mem`, `stage1_tlb`,
-        // `cfg`, and the fixed identifiers) before calling `assume_init`.
-        let mut boxed = unsafe {
-            core::ptr::write_bytes(ptr.cast::<u8>(), 0, core::mem::size_of::<Self>());
-            SimPhysMem::init_in_place(&raw mut (*ptr).phys_mem);
-            SimStage1TlbAndPwc::init_in_place(&raw mut (*ptr).stage1_tlb);
-            (&raw mut (*ptr).cfg).write(SimHardwareConfig::default());
-            (&raw mut (*ptr).mmio_phys_base).write(mmio_phys_base);
-            (&raw mut (*ptr).global_irq_num).write(global_irq_num);
-            (&raw mut (*ptr).base_context_irq_num).write(base_context_irq_num);
-            (&raw mut (*ptr).irq_slot).write(irq_slot);
+    ) -> Result<core::pin::Pin<kalloc::Box<Self>>, Status> {
+        let mut uninit = std::boxed::Box::<SimSmmuV2State>::new_uninit();
+        let state_ptr = uninit.as_mut_ptr();
+        // SAFETY: `state_ptr` points to a freshly allocated `SimSmmuV2State` box. All
+        // integer/bool/array fields are valid when zero-filled, and `cfg` (containing
+        // `Option<u32>`), `phys_mem`, and `stage1_tlb` are explicitly written via raw pointers
+        // before `assume_init`.
+        let state = unsafe {
+            core::ptr::write_bytes(
+                state_ptr.cast::<u8>(),
+                0,
+                core::mem::size_of::<SimSmmuV2State>(),
+            );
+            (&raw mut (*state_ptr).cfg).write(SimHardwareConfig::default());
+            (&raw mut (*state_ptr).zbi_config.mmio_phys).write(mmio_phys_base);
+            SimPhysMem::init_in_place(&raw mut (*state_ptr).phys_mem);
+            SimStage1TlbAndPwc::init_in_place(&raw mut (*state_ptr).stage1_tlb);
             uninit.assume_init()
         };
-        boxed.reset_with_config(SimHardwareConfig::default());
-        Ok(boxed)
+        let boxed = kalloc::Box::try_new(Self {
+            mmio_phys_base,
+            global_irq_num,
+            base_context_irq_num,
+            irq_slot,
+            state: std::sync::Mutex::new(state),
+            _pin: core::marker::PhantomPinned,
+        })
+        .map_err(|_| Status::NO_MEMORY)?;
+        // SAFETY: `boxed` owns a dedicated heap allocation whose pointee is `!Unpin` and is
+        // never moved out of the box.
+        let pinned = unsafe { core::pin::Pin::new_unchecked(boxed) };
+        pinned.with_state_mut(|s| s.reset_state_with_config(SimHardwareConfig::default()));
+        SmmuEnv::host_interrupt_mock_select_slot(irq_slot);
+        SmmuEnv::host_interrupt_mock_reset();
+        Ok(pinned)
     }
 
     /// Returns the hardware configuration this model was last reset with.
     #[inline]
-    pub const fn hardware_config(&self) -> SimHardwareConfig {
-        self.cfg
+    pub fn hardware_config(&self) -> SimHardwareConfig {
+        self.with_state(|s| s.cfg)
     }
 
     /// Returns the MMIO physical base address of this hardware model.
@@ -369,12 +456,685 @@ impl SimSmmuV2 {
         self.irq_slot
     }
 
-    /// Returns the register page size in bytes (`4096` or `65536`).
+    /// Returns the total MMIO aperture size in bytes (`2 * num_pages * page_size`).
     #[inline]
-    const fn page_size(&self) -> u64 {
-        if self.cfg.pgshift_is_64k { 65536 } else { 4096 }
+    pub fn mmio_size(&self) -> u64 {
+        self.with_state(|s| s.cfg.page_size() * s.cfg.num_pages() * 2)
     }
 
+    /// Resets the hardware model and reconfigures `IDR0..IDR7` according to `cfg`.
+    pub fn reset_with_config(&self, cfg: SimHardwareConfig) {
+        SmmuEnv::host_clear_test_hooks();
+        self.with_state_mut(|s| s.reset_state_with_config(cfg));
+        SmmuEnv::host_interrupt_mock_select_slot(self.irq_slot);
+        SmmuEnv::host_interrupt_mock_reset();
+        self.activate();
+    }
+
+    /// Returns how many stream match register groups the OS has been given.
+    pub fn os_smrgs(&self) -> u32 {
+        self.with_state(|s| s.os_smrgs())
+    }
+
+    /// Returns how many context banks the OS has been given.
+    pub fn os_cbs(&self) -> u32 {
+        self.with_state(|s| s.os_cbs())
+    }
+
+    /// Returns `true` if every register which is not the OS's still holds what its owner put
+    /// there.
+    pub fn firmware_registers_untouched(&self) -> bool {
+        self.with_state(|s| s.firmware_registers_untouched())
+    }
+
+    /// Returns how many times a register which the driver never writes, and so can only want
+    /// to read in order to keep it across a power cycle, has been read.
+    #[inline]
+    pub fn inherit_only_reads(&self) -> usize {
+        self.with_state(|s| s.inherit_only_reads)
+    }
+
+    /// Says whether the register accesses which follow are a harness's own and not the driver's.
+    pub fn set_harness_reading(&self, reading: bool) {
+        self.with_state_mut(|s| s.harness_reading = reading);
+    }
+
+    /// Tells the model that what its TLB holds is not known: the hardware has lost power, or
+    /// come out of reset.
+    pub fn stop_translating(&self) {
+        self.with_state_mut(|s| s.stop_translating());
+    }
+
+    /// Tells the model that the driver has reported the hardware prepared for power-off.
+    pub fn note_driver_stopped(&self) {
+        self.with_state_mut(|s| s.enable_awaits_flush = true);
+    }
+
+    /// Removes the model's power. Its registers are gone until [`SimSmmuV2::power_on`].
+    pub fn power_off(&self) {
+        self.with_state_mut(|s| s.power_off());
+    }
+
+    /// Gives the model power again in its architectural reset state.
+    pub fn power_on(&self) {
+        self.with_state_mut(|s| s.power_on());
+    }
+
+    /// Reads a 32-bit register of context bank `cb` as the hardware holds it.
+    pub fn peek_cb(&self, cb: u32, offset: u64) -> u32 {
+        self.with_state_mut(|s| s.read_cb_32(cb, offset))
+    }
+
+    /// Sets `TCR2` of context bank `cb` to what a bootloader or a reset left in it, without
+    /// the checks made of a value the driver writes.
+    pub fn preset_cb_tcr2(&self, cb: u32, val: u32) {
+        self.with_state_mut(|s| s.cbs[cb as usize].tcr2 = val);
+    }
+
+    /// Writes a 32-bit register of context bank `cb`, as a bootloader would have before the
+    /// driver started.
+    pub fn poke_cb(&self, cb: u32, offset: u64, val: u32) {
+        self.with_state_mut(|s| s.write_cb_32(cb, offset, val));
+    }
+
+    /// Returns `true` if the model has power.
+    #[inline]
+    pub fn is_powered(&self) -> bool {
+        self.with_state(|s| s.powered)
+    }
+
+    /// Returns the number of register accesses made while the model had no power.
+    #[inline]
+    pub fn off_access_count(&self) -> usize {
+        self.with_state(|s| s.off_access_count)
+    }
+
+    /// Returns the number of register accesses made since the model was reset.
+    pub fn register_access_count(&self) -> usize {
+        self.with_state(|s| s.access_count)
+    }
+
+    /// Changes one of the model's ID registers, as hardware would appear to have done if it
+    /// were read before it was ready.
+    pub fn corrupt_id_registers(&self) {
+        self.with_state_mut(|s| s.gr0.idr1 ^= 0x3);
+    }
+
+    /// Runs the driver's handler for each of its interrupts whether or not it is asserted or
+    /// masked: an interrupt line of hardware without power is not a signal of anything.
+    ///
+    /// Each line is unmasked first, as it is if the interrupt was taken just before the driver
+    /// masked it. A handler which then returns with its line still unmasked is reported: a
+    /// line which is stuck asserted would fire again at once, for ever.
+    pub fn fire_spurious_interrupts(&self) {
+        self.activate();
+        let os_cbs = self.os_cbs();
+        // (Of the OS's banks. The interrupt line of a bank which is firmware's is not this
+        // driver's to field, and it has no handler there: `foreign_line_with_handler`.)
+        let lines = core::iter::once(self.global_irq_num)
+            .chain((0..os_cbs).map(|cb| self.base_context_irq_num + cb));
+        for line in lines {
+            let was_masked = SmmuEnv::host_interrupt_mock_is_masked(line);
+            if let Err(status) = SmmuEnv::unmask_interrupt(line) {
+                self.with_state_mut(|s| {
+                    s.stage1_tlb.record_hazard_fmt(format_args!(
+                        "Failed to unmask interrupt {line:#x} for spurious delivery: {status:?}"
+                    ));
+                });
+            }
+            let ran = SmmuEnv::host_interrupt_mock_trigger(line);
+            if ran && !SmmuEnv::host_interrupt_mock_is_masked(line) {
+                self.with_state_mut(|s| {
+                    s.stage1_tlb.record_hazard_fmt(format_args!(
+                        "The handler of interrupt {line:#x} returned with its line unmasked while \
+                         the SMMU was not in use"
+                    ));
+                });
+            }
+            if !ran && was_masked {
+                if let Err(status) = SmmuEnv::mask_interrupt(line) {
+                    self.with_state_mut(|s| {
+                        s.stage1_tlb.record_hazard_fmt(format_args!(
+                            "Failed to re-mask interrupt {line:#x} after spurious delivery: \
+                             {status:?}"
+                        ));
+                    });
+                }
+            }
+        }
+        self.deactivate();
+    }
+
+    /// Returns the first interrupt line of a context bank which is not the OS's on which
+    /// something has registered a handler, if any.
+    pub fn foreign_line_with_handler(&self) -> Option<u32> {
+        SmmuEnv::host_interrupt_mock_select_slot(self.irq_slot);
+        let (os_cbs, num_cb) = self.with_state(|s| (s.os_cbs(), s.cfg.num_cb));
+        (os_cbs..num_cb)
+            .map(|cb| self.base_context_irq_num + cb)
+            .find(|line| SmmuEnv::host_interrupt_mock_has_handler(*line))
+    }
+
+    /// Delivers the fault interrupt of context bank `cb` with nothing recorded in the bank, if
+    /// its line is unmasked: an interrupt which is not a fault. Returns `true` if a handler
+    /// ran.
+    pub fn fire_context_interrupt_without_fault(&self, cb: u32) -> bool {
+        self.with_state(|s| assert_eq!(s.cbs[cb as usize].fsr, 0));
+        let line = self.base_context_irq_num + cb;
+        SmmuEnv::host_interrupt_mock_select_slot(self.irq_slot);
+        if SmmuEnv::host_interrupt_mock_is_masked(line) {
+            return false;
+        }
+        self.activate();
+        let ran = SmmuEnv::host_interrupt_mock_trigger(line);
+        self.deactivate();
+        ran
+    }
+
+    /// Runs the driver's handler, and only the handler, for every context fault interrupt which
+    /// is asserted, enabled and unmasked: the interrupts have been taken, and the thread which
+    /// deals with them has not run yet (`run_fault_worker`). Returns the banks. The caller has
+    /// made this model the active one.
+    pub fn take_pending_context_interrupts(&self) -> u128 {
+        let mut taken = 0u128;
+        let num_cb = self.with_state(|s| (s.cfg.num_cb as usize).min(MAX_SIM_CONTEXT_BANKS));
+        for cb in 0..num_cb {
+            let deliverable = self.with_state(|s| {
+                s.context_irq_deliverable(cb, self.irq_slot, self.base_context_irq_num)
+            });
+            if deliverable
+                && SmmuEnv::host_interrupt_mock_trigger_handler(
+                    self.base_context_irq_num + (cb as u32),
+                )
+            {
+                taken |= 1u128 << cb;
+            }
+        }
+        self.with_state_mut(|s| s.taken_context_irqs |= taken);
+        taken
+    }
+
+    /// Runs the driver's fault worker, as its thread would once it was scheduled. Returns the
+    /// banks, of those whose interrupt had been taken, whose `FSR` transitioned from non-zero
+    /// before the worker ran to zero afterwards: the ones it actually consumed and delivered a
+    /// fault for. The caller has made this model the active one.
+    pub fn run_fault_worker(&self) -> u128 {
+        let before_fsr = self.with_state_mut(|s| {
+            let num_cb = (s.cfg.num_cb as usize).min(MAX_SIM_CONTEXT_BANKS);
+            let mut before_fsr = 0u128;
+            for cb in 0..num_cb {
+                if (s.taken_context_irqs & (1u128 << cb)) != 0 && s.cbs[cb].fsr != 0 {
+                    before_fsr |= 1u128 << cb;
+                }
+            }
+            s.taken_context_irqs = 0;
+            before_fsr
+        });
+        SmmuEnv::host_run_deferred_work();
+        self.with_state(|s| {
+            let num_cb = (s.cfg.num_cb as usize).min(MAX_SIM_CONTEXT_BANKS);
+            let mut with_fault = 0u128;
+            for cb in 0..num_cb {
+                if (before_fsr & (1u128 << cb)) != 0 && s.cbs[cb].fsr == 0 {
+                    with_fault |= 1u128 << cb;
+                }
+            }
+            with_fault
+        })
+    }
+
+    /// Clears any `taken_context_irqs` bits for banks whose `FSR` has already been cleared (for
+    /// example when deferred work drained indirectly).
+    pub fn reconcile_taken_context_irqs(&self) {
+        self.with_state_mut(|s| {
+            let num_cb = (s.cfg.num_cb as usize).min(MAX_SIM_CONTEXT_BANKS);
+            for cb in 0..num_cb {
+                if s.cbs[cb].fsr == 0 {
+                    s.taken_context_irqs &= !(1u128 << cb);
+                }
+            }
+        });
+    }
+
+    /// Returns the physical address of the register at `offset` in context bank `cb`'s page,
+    /// for a test hook at an access to it.
+    pub fn cb_reg_paddr(&self, cb: u32, offset: u64) -> u64 {
+        self.with_state(|s| {
+            let page_size = s.cfg.page_size();
+            self.mmio_phys_base + page_size * (s.cfg.num_pages() + u64::from(cb)) + offset
+        })
+    }
+
+    /// Returns the physical address of the register at `offset` in global register space 0.
+    pub fn gr0_reg_paddr(&self, offset: u64) -> u64 {
+        self.mmio_phys_base + offset
+    }
+
+    /// Returns whether the fault interrupt line of context bank `cb` is masked.
+    pub fn context_line_masked(&self, cb: u32) -> bool {
+        SmmuEnv::host_interrupt_mock_select_slot(self.irq_slot);
+        SmmuEnv::host_interrupt_mock_is_masked(self.base_context_irq_num + cb)
+    }
+
+    /// Returns the first of the OS's interrupt lines which is not masked, if any.
+    pub fn first_unmasked_line(&self) -> Option<u32> {
+        let os_cbs = self.os_cbs();
+        SmmuEnv::host_interrupt_mock_select_slot(self.irq_slot);
+        core::iter::once(self.global_irq_num)
+            .chain((0..os_cbs).map(|cb| self.base_context_irq_num + cb))
+            .find(|line| !SmmuEnv::host_interrupt_mock_is_masked(*line))
+    }
+
+    /// Activates this hardware model's MMIO region, PMM observer callbacks, interrupt table slot,
+    /// and PMM allocation limit.
+    pub fn activate(&self) {
+        SmmuEnv::host_interrupt_mock_select_slot(self.irq_slot);
+        let mmio_size = self.with_state(|s| {
+            s.phys_mem.activate_allocation_limit();
+            s.cfg.page_size() * s.cfg.num_pages() * 2
+        });
+        let ctx = core::ptr::from_ref(self).cast_mut().cast::<c_void>();
+        // SAFETY: `self` is heap-pinned inside `Pin<kalloc::Box<SimSmmuV2>>`, mutates interior
+        // state strictly through `UnsafeCell<SimSmmuV2State>`, and unregisters its MMIO and PMM
+        // callbacks in `Drop`.
+        unsafe {
+            SmmuEnv::host_register_mmio_handler(
+                self.mmio_phys_base,
+                mmio_size,
+                ctx,
+                Self::mmio_read32_cb,
+                Self::mmio_write32_cb,
+                Self::mmio_read64_cb,
+                Self::mmio_write64_cb,
+            );
+            SmmuEnv::host_register_pmm_observers(
+                ctx,
+                Self::pmm_on_pte_write_cb,
+                Self::pmm_on_cache_clean_cb,
+                Self::pmm_on_page_free_cb,
+                Self::pmm_on_page_alloc_cb,
+            );
+            SmmuEnv::host_set_unpin_observer(Self::pmm_on_page_unpinned_cb);
+            SmmuEnv::host_set_table_cache_observer(Self::table_cache_cb);
+        }
+    }
+
+    /// Saves the current PMM allocation limit back into `phys_mem` after an operation.
+    #[inline]
+    pub fn deactivate(&self) {
+        self.with_state_mut(|s| s.phys_mem.save_allocation_limit());
+    }
+
+    /// Populates `zbi_config` in place matching this hardware model's MMIO base, IRQ numbers,
+    /// and `handoff_smrs`.
+    pub fn prepare_zbi_config(&self, handoff_smrs: &[u32]) {
+        self.with_state_mut(|s| {
+            s.prepare_zbi_config(
+                handoff_smrs,
+                self.mmio_phys_base,
+                self.global_irq_num,
+                self.base_context_irq_num,
+            )
+        });
+    }
+
+    /// Mutates the prepared [`DcfgArmSmmuV2Driver`] in place via `alter`.
+    pub fn alter_zbi_config(&self, alter: impl FnOnce(&mut DcfgArmSmmuV2Driver)) {
+        self.with_state_mut(|s| alter(&mut s.zbi_config));
+    }
+
+    /// Returns a copy of the [`DcfgArmSmmuV2Driver`] prepared by [`Self::prepare_zbi_config`].
+    #[inline]
+    pub fn zbi_config(&self) -> DcfgArmSmmuV2Driver {
+        self.with_state(|s| s.zbi_config)
+    }
+
+    /// Preconfigures a bootloader SMRG and optional Context Bank before `SmmuV2::create`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn preconfigure_bootloader_smrg(
+        &self,
+        smrg_idx: u32,
+        sid: u16,
+        mask: u16,
+        s2cr_type: u32,
+        cb_ndx: u32,
+        cbar_type: u32,
+        sctlr_m: bool,
+        va64: bool,
+        configure_cb: bool,
+    ) {
+        self.with_state_mut(|s| {
+            s.preconfigure_bootloader_smrg(
+                smrg_idx,
+                sid,
+                mask,
+                s2cr_type,
+                cb_ndx,
+                cbar_type,
+                sctlr_m,
+                va64,
+                configure_cb,
+            );
+        });
+    }
+
+    /// Directly sets simulated `SMMU_SMRn` without modifying `sCR0.CLIENTPD` or triggering
+    /// `write_gr0_32` routing checks (used to model post-reset UNKNOWN `SMRn` contents).
+    pub fn poke_gr0_smr(&self, idx: u32, val: u32) {
+        self.with_state_mut(|s| s.poke_gr0_smr(idx, val));
+    }
+
+    /// Returns the memory type (as a `MemAttr` encoding, IHI 0062D.c section 9.4) with which a
+    /// transaction of `stream_id` which the device presents as `incoming` leaves the SMMU, by
+    /// the rules of section 2.4, or `None` if the stream is not routed to a context bank.
+    ///
+    /// Only what the driver's configurations use is modelled: a stage 1 context bank with
+    /// stage 2 bypass. `S2CR` makes the first transformation (if its `MTCFG` is set); then
+    /// either the bank's `SCTLR` (bank not translating, and its `MTCFG` set) or the translation
+    /// table, by `MAIR0` attribute 0 (bank translating), gives the stage 1 type; and `CBAR`
+    /// supplies the stage 2 type, which can only strengthen it.
+    pub fn downstream_memattr(&self, stream_id: u16, incoming: u8) -> Option<u8> {
+        self.with_state(|s| s.downstream_memattr(stream_id, incoming))
+    }
+
+    /// Finds the Context Bank index currently serving `stream_id` in `GR0_SMR` / `GR0_S2CR`.
+    pub fn find_context_bank_for_stream_id(&self, stream_id: u16) -> Option<u32> {
+        self.with_state(|s| s.find_context_bank_for_stream_id(stream_id))
+    }
+
+    /// Runs the driver's handler for every fault interrupt which is asserted, enabled and
+    /// unmasked, and reports which ones ran.
+    pub fn service_pending_interrupts(&self) -> ServicedInterrupts {
+        let mut serviced = ServicedInterrupts::default();
+        self.activate();
+        let (global_deliverable, num_cb) = self.with_state(|s| {
+            (s.global_irq_deliverable(self.irq_slot, self.global_irq_num), s.effective_num_cb())
+        });
+        if global_deliverable {
+            serviced.global = SmmuEnv::host_interrupt_mock_trigger(self.global_irq_num);
+            if serviced.global {
+                self.with_state_mut(|s| {
+                    if s.global_irq_deliverable(self.irq_slot, self.global_irq_num) {
+                        let gfsr = s.gr0.gfsr;
+                        s.stage1_tlb.record_hazard_fmt(format_args!(
+                            "Global fault handler returned with the interrupt still asserted, \
+                             enabled and unmasked (GFSR={gfsr:#x}): it would fire again immediately"
+                        ));
+                    }
+                });
+            }
+        }
+        for cb in 0..num_cb {
+            if !self.with_state(|s| {
+                s.context_irq_deliverable(cb, self.irq_slot, self.base_context_irq_num)
+            }) {
+                continue;
+            }
+            if SmmuEnv::host_interrupt_mock_trigger(self.base_context_irq_num + (cb as u32)) {
+                serviced.contexts |= 1u128 << cb;
+                self.with_state_mut(|s| {
+                    if s.context_irq_deliverable(cb, self.irq_slot, self.base_context_irq_num) {
+                        let fsr = s.cbs[cb].fsr;
+                        s.stage1_tlb.record_hazard_fmt(format_args!(
+                            "Context {cb} fault handler returned with the interrupt still \
+                             asserted, enabled and unmasked (FSR={fsr:#x}): it would fire again \
+                             immediately"
+                        ));
+                    }
+                });
+            }
+        }
+        self.with_state_mut(|s| s.taken_context_irqs &= !serviced.contexts);
+        if serviced.global || serviced.contexts != 0 {
+            self.reconcile_taken_context_irqs();
+        }
+        self.deactivate();
+        serviced
+    }
+
+    /// Records a global fault with a syndrome chosen by the test, then delivers the global fault
+    /// interrupt if the driver has it enabled and unmasked. Returns `true` if the handler ran.
+    pub fn inject_global_fault_irq(
+        &self,
+        gfsr: u32,
+        gfar: u64,
+        gfsynr0: u32,
+        gfsynr1: u32,
+    ) -> bool {
+        self.with_state_mut(|s| s.latch_global_fault(gfsr, gfar, gfsynr0, gfsynr1));
+        self.service_pending_interrupts().global
+    }
+
+    /// Records a context fault on `cb_idx` with a syndrome chosen by the test, then delivers
+    /// every fault interrupt the driver has enabled and unmasked. Reports which handlers ran.
+    pub fn inject_context_fault_irq(
+        &self,
+        cb_idx: u32,
+        fsr: u32,
+        far: u64,
+        fsynr0: u32,
+        cbfrsynra_sid: u16,
+    ) -> ServicedInterrupts {
+        let cb = cb_idx as usize;
+        self.with_state_mut(|s| {
+            assert!(cb < s.cfg.num_cb as usize);
+            s.latch_context_fault(cb, fsr, far, fsynr0, cbfrsynra_sid);
+        });
+        self.service_pending_interrupts()
+    }
+
+    /// Returns `true` if the global fault address and syndrome registers are all zero.
+    pub fn global_fault_syndrome_is_clear(&self) -> bool {
+        self.with_state(|s| s.gr0.gfar == 0 && s.gr0.gfsynr0 == 0 && s.gr0.gfsynr1 == 0)
+    }
+
+    /// Invokes the registered context fault interrupt handler of `cb` directly (even if the line
+    /// was masked, modelling an in-flight GIC delivery) without draining deferred `fault_worker`
+    /// items yet.
+    pub(crate) fn force_context_irq_handler_only(&self, cb: u32) -> bool {
+        let line = self.base_context_irq_num + cb;
+        SmmuEnv::host_interrupt_mock_select_slot(self.irq_slot);
+        self.activate();
+        let ran = SmmuEnv::host_interrupt_mock_force_trigger_handler(line);
+        self.deactivate();
+        ran
+    }
+
+    /// Runs a single queued deferred work item with this hardware model active.
+    pub(crate) fn run_one_deferred_work(&self) -> bool {
+        self.activate();
+        let ran = SmmuEnv::host_run_one_deferred_work();
+        self.deactivate();
+        ran
+    }
+
+    /// Drains all queued deferred work items with this hardware model active.
+    pub(crate) fn run_deferred_work(&self) {
+        self.activate();
+        SmmuEnv::host_run_deferred_work();
+        self.reconcile_taken_context_irqs();
+        self.deactivate();
+    }
+
+    /// Records a context fault without delivering interrupts.
+    pub fn latch_context_fault(&self, cb: usize, fsr: u32, far: u64, fsynr0: u32, sid: u16) {
+        self.with_state_mut(|s| s.latch_context_fault(cb, fsr, far, fsynr0, sid));
+    }
+
+    /// Simulates one access by a device. If it faults, the fault is recorded as the hardware
+    /// would record it and the fault interrupt is delivered if enabled and unmasked.
+    pub fn device_access(
+        &self,
+        stream_id: u16,
+        iova: u64,
+        access_perms: u32,
+    ) -> (DmaTranslationResult, ServicedInterrupts) {
+        let res =
+            self.with_state_mut(|s| s.device_access_latch_only(stream_id, iova, access_perms));
+        let serviced = self.service_pending_interrupts();
+        (res, serviced)
+    }
+
+    /// Simulates a hardware DMA translation for `(stream_id, iova, access_perms)`.
+    pub fn translate_dma(
+        &self,
+        stream_id: u16,
+        iova: u64,
+        access_perms: u32,
+    ) -> DmaTranslationResult {
+        self.with_state_mut(|s| s.translate_dma(stream_id, iova, access_perms))
+    }
+
+    /// Checks the invariants that must hold whenever no driver operation is in progress.
+    pub fn verify_quiescent(&self) -> bool {
+        self.with_state_mut(|s| s.stage1_tlb.verify_quiescent(&s.phys_mem))
+    }
+
+    /// Returns `true` if an ordering or coherency hazard has been detected.
+    pub fn has_hazard(&self) -> bool {
+        self.with_state(|s| s.stage1_tlb.has_hazard())
+    }
+
+    /// Returns the description of the first detected hazard, or `""` if none.
+    pub fn hazard_reason(&self) -> std::string::String {
+        self.with_state(|s| std::string::String::from(s.stage1_tlb.hazard_reason()))
+    }
+
+    /// Returns `true` if any recorded hazard contains `needle`.
+    pub fn hazards_contain(&self, needle: &str) -> bool {
+        self.with_state(|s| s.stage1_tlb.hazards().contains(needle))
+    }
+
+    /// Returns the number of hazards detected since the last reset or clear.
+    pub fn hazard_count(&self) -> usize {
+        self.with_state(|s| s.stage1_tlb.hazards().count())
+    }
+
+    /// Clears any recorded hazard state.
+    pub fn clear_hazard(&self) {
+        self.with_state_mut(|s| s.stage1_tlb.clear_hazard());
+    }
+
+    /// Records a formatted hazard on the underlying [`SimStage1TlbAndPwc`].
+    pub fn record_hazard_fmt(&self, args: core::fmt::Arguments<'_>) {
+        self.with_state_mut(|s| s.stage1_tlb.record_hazard_fmt(args));
+    }
+
+    /// Sets `mid_operation` on the underlying [`SimStage1TlbAndPwc`].
+    pub fn set_mid_operation(&self, mid: bool) {
+        self.with_state_mut(|s| s.stage1_tlb.set_mid_operation(mid));
+    }
+
+    /// Returns the number of queued TLB invalidation operations.
+    pub fn tlb_inval_count(&self) -> usize {
+        self.with_state(|s| s.stage1_tlb.tlb_inval_count())
+    }
+
+    /// Returns the number of initiated TLB synchronization operations.
+    pub fn tlb_sync_count(&self) -> usize {
+        self.with_state(|s| s.stage1_tlb.tlb_sync_count())
+    }
+
+    /// Returns the number of descriptor writes observed in tracked translation tables.
+    pub fn descriptor_write_count(&self) -> usize {
+        self.with_state(|s| s.stage1_tlb.descriptor_write_count())
+    }
+
+    /// Returns the last stage-1 walk level recorded by `translate_stage1`.
+    pub fn last_walk_level(&self) -> u32 {
+        self.with_state(|s| s.stage1_tlb.last_walk_level())
+    }
+
+    /// Sets the PMM allocation limit in `phys_mem` and activates it.
+    pub fn pmm_set_allocation_limit(&self, limit: u64) {
+        self.with_state_mut(|s| {
+            s.phys_mem.set_allocation_limit(limit);
+            s.phys_mem.activate_allocation_limit();
+        });
+    }
+
+    /// Clears the PMM allocation limit in `phys_mem` and activates it.
+    pub fn pmm_clear_allocation_limit(&self) {
+        self.with_state_mut(|s| {
+            s.phys_mem.clear_allocation_limit();
+            s.phys_mem.activate_allocation_limit();
+        });
+    }
+
+    /// Reads the saved PMM allocation limit in `phys_mem`.
+    pub fn pmm_allocation_limit(&self) -> Option<u64> {
+        self.with_state(|s| s.phys_mem.allocation_limit())
+    }
+
+    /// Sets the saved PMM allocation limit in `phys_mem` without activating it.
+    pub fn pmm_store_allocation_limit(&self, limit: Option<u64>) {
+        self.with_state_mut(|s| match limit {
+            Some(l) => s.phys_mem.set_allocation_limit(l),
+            None => s.phys_mem.clear_allocation_limit(),
+        });
+    }
+
+    /// Returns the number of pages currently allocated in `phys_mem`.
+    pub fn pmm_allocated_page_count(&self) -> usize {
+        self.with_state(|s| s.phys_mem.allocated_page_count())
+    }
+
+    /// Returns the number of CPU cache cleans observed in `phys_mem`.
+    pub fn cache_clean_count(&self) -> usize {
+        self.with_state(|s| s.phys_mem.cache_clean_count())
+    }
+
+    /// Reads a 64-bit word from PoC DRAM via `phys_mem`.
+    pub fn read_poc_dram64(&self, pa: u64) -> Option<u64> {
+        self.with_state(|s| s.phys_mem.read_poc_dram64(pa))
+    }
+
+    fn effective_asid(&self, idx: usize) -> u16 {
+        self.with_state(|s| s.effective_asid(idx))
+    }
+
+    fn note_access(&self, offset: u64, write: bool) -> bool {
+        self.with_state_mut(|s| s.note_access(offset, write))
+    }
+
+    fn read32(&self, offset: u64) -> u32 {
+        self.with_state_mut(|s| s.read32(offset))
+    }
+
+    fn write32(&self, offset: u64, val: u32) {
+        self.with_state_mut(|s| s.write32(offset, val));
+    }
+
+    fn read_gr0_32(&self, offset: u64) -> u32 {
+        self.with_state_mut(|s| s.read_gr0_32(offset))
+    }
+
+    fn write_gr0_32(&self, offset: u64, val: u32) {
+        self.with_state_mut(|s| s.write_gr0_32(offset, val));
+    }
+
+    fn read_gr1_32(&self, offset: u64) -> u32 {
+        self.with_state_mut(|s| s.read_gr1_32(offset))
+    }
+
+    fn write_gr1_32(&self, offset: u64, val: u32) {
+        self.with_state_mut(|s| s.write_gr1_32(offset, val));
+    }
+
+    fn read_cb_32(&self, cb_ndx: u32, offset: u64) -> u32 {
+        self.with_state_mut(|s| s.read_cb_32(cb_ndx, offset))
+    }
+
+    fn write_cb_32(&self, cb_ndx: u32, offset: u64, val: u32) {
+        self.with_state_mut(|s| s.write_cb_32(cb_ndx, offset, val));
+    }
+
+    fn write_cb_64(&self, cb_ndx: u32, offset: u64, val: u64) {
+        self.with_state_mut(|s| s.write_cb_64(cb_ndx, offset, val));
+    }
+}
+
+impl SimSmmuV2State {
     /// Returns `true` if `smr` is valid and matches `stream_id`.
     #[inline]
     const fn smr_matches(&self, smr: u32, stream_id: u16) -> bool {
@@ -386,14 +1146,20 @@ impl SimSmmuV2 {
         ((stream_id ^ id) & !mask) == 0
     }
 
-    /// Returns the total MMIO aperture size in bytes (`2 * num_pages * page_size`).
     #[inline]
-    pub const fn mmio_size(&self) -> u64 {
-        self.page_size() * 16 * 2
+    fn effective_num_smrg(&self) -> usize {
+        (self.cfg.num_smrg as usize).min(MAX_SIM_CONTEXT_BANKS)
     }
 
-    /// Resets the hardware model and reconfigures `IDR0..IDR7` according to `cfg`.
-    pub fn reset_with_config(&mut self, cfg: SimHardwareConfig) {
+    #[inline]
+    fn effective_num_cb(&self) -> usize {
+        (self.cfg.num_cb as usize).min(MAX_SIM_CONTEXT_BANKS)
+    }
+
+    fn reset_state_with_config(&mut self, cfg: SimHardwareConfig) {
+        // `IDR0.NUMSMRG` and `IDR1.NUMCB` are 8-bit fields (0..=255); tests intentionally pass
+        // reserved values > 128 (e.g. 129) to verify driver rejection, while model loops clamp to
+        // `MAX_SIM_CONTEXT_BANKS`.
         assert!(
             cfg.num_cb <= 255,
             "SimHardwareConfig::num_cb ({}) exceeds 8-bit IDR1.NUMCB",
@@ -411,7 +1177,6 @@ impl SimSmmuV2 {
             );
         }
         self.cfg = cfg;
-        SmmuEnv::host_clear_test_hooks();
         self.global_sync_active = false;
         self.tlbg_poll_remaining = 0;
         self.gr0.reset();
@@ -426,6 +1191,7 @@ impl SimSmmuV2 {
         self.tlbi_all_syncing = false;
         self.enable_awaits_flush = !cfg.powered_at_boot;
         self.smr_written.fill(true);
+        self.cb_ttbr0_pre_enable.fill(false);
         self.power_cycled = false;
         self.inherit_only_reads = 0;
         self.harness_reading = false;
@@ -452,8 +1218,8 @@ impl SimSmmuV2 {
         idr0 |= cfg.num_smrg & 0xff; // NUMSMRG
         self.gr0.idr0 = idr0;
 
-        // IDR1: PAGESIZE (bit 31), NUMPAGENDXB = 3 (16 pages), NUMCB = cfg.num_cb.
-        let mut idr1 = (3u32 << 28) | (cfg.num_cb & 0xff);
+        // IDR1: PAGESIZE (bit 31), NUMPAGENDXB (bits [30:28]), NUMCB = cfg.num_cb.
+        let mut idr1 = (cfg.numpagendxb() << 28) | (cfg.num_cb & 0xff);
         if cfg.pgshift_is_64k {
             idr1 |= 1u32 << 31;
         }
@@ -468,20 +1234,14 @@ impl SimSmmuV2 {
         let sid_mask = (1u32 << cfg.num_sid_bits.min(15)) - 1;
         self.smr_implemented_mask = (sid_mask << 16) | sid_mask;
         self.restore_firmware_registers();
-
-        SmmuEnv::host_interrupt_mock_select_slot(self.irq_slot);
-        SmmuEnv::host_interrupt_mock_reset();
-        self.activate();
     }
 
-    /// Returns how many stream match register groups the OS has been given.
-    pub fn os_smrgs(&self) -> u32 {
+    fn os_smrgs(&self) -> u32 {
         let promised_less = !self.cfg.powered_at_boot && self.cfg.promise_less;
         self.cfg.os_num_smrg.unwrap_or(self.cfg.num_smrg - if promised_less { 4 } else { 0 })
     }
 
-    /// Returns how many context banks the OS has been given.
-    pub fn os_cbs(&self) -> u32 {
+    fn os_cbs(&self) -> u32 {
         let promised_less = !self.cfg.powered_at_boot && self.cfg.promise_less;
         self.cfg.os_num_cb.unwrap_or(self.cfg.num_cb - if promised_less { 2 } else { 0 })
     }
@@ -494,12 +1254,16 @@ impl SimSmmuV2 {
 
     // Puts every register which is not the OS's in the state its owner keeps it in.
     fn restore_firmware_registers(&mut self) {
-        for i in (self.os_smrgs() as usize)..(self.cfg.num_smrg as usize) {
+        let num_smrg = (self.cfg.num_smrg as usize).min(MAX_SIM_CONTEXT_BANKS);
+        let os_smrg = (self.os_smrgs() as usize).min(num_smrg);
+        for i in os_smrg..num_smrg {
             self.gr0.smr[i] = Self::FIRMWARE_SMR & self.smr_implemented_mask;
             self.gr0.s2cr[i] = 2 << 16;
             self.smr_written[i] = true;
         }
-        for i in (self.os_cbs() as usize)..(self.cfg.num_cb as usize) {
+        let num_cb = (self.cfg.num_cb as usize).min(MAX_SIM_CONTEXT_BANKS);
+        let os_cb = (self.os_cbs() as usize).min(num_cb);
+        for i in os_cb..num_cb {
             self.gr1.cbar[i] = 0;
             self.gr1.cba2r[i] = 0;
             self.gr1.cbfrsynra[i] = 0;
@@ -507,39 +1271,20 @@ impl SimSmmuV2 {
         }
     }
 
-    /// Returns `true` if every register which is not the OS's still holds what its owner put
-    /// there.
-    pub fn firmware_registers_untouched(&self) -> bool {
-        ((self.os_smrgs() as usize)..(self.cfg.num_smrg as usize)).all(|i| {
+    fn firmware_registers_untouched(&self) -> bool {
+        let num_smrg = (self.cfg.num_smrg as usize).min(MAX_SIM_CONTEXT_BANKS);
+        let os_smrg = (self.os_smrgs() as usize).min(num_smrg);
+        let num_cb = (self.cfg.num_cb as usize).min(MAX_SIM_CONTEXT_BANKS);
+        let os_cb = (self.os_cbs() as usize).min(num_cb);
+        (os_smrg..num_smrg).all(|i| {
             self.gr0.smr[i] == Self::FIRMWARE_SMR & self.smr_implemented_mask
                 && self.gr0.s2cr[i] == 2 << 16
-        }) && ((self.os_cbs() as usize)..(self.cfg.num_cb as usize))
+        }) && (os_cb..num_cb)
             .all(|i| self.cbs[i].actlr == Self::FIRMWARE_ACTLR && self.cbs[i].sctlr == 0)
     }
 
-    /// Returns how many times a register which the driver never writes, and so can only want
-    /// to read in order to keep it across a power cycle, has been read: `SMMU_sACR`, and a
-    /// context bank's `ACTLR`, `CONTEXTIDR` and `MAIRn`. The driver before it kept a shadow read
-    /// none of these, and booting must still read none.
-    #[inline]
-    pub const fn inherit_only_reads(&self) -> usize {
-        self.inherit_only_reads
-    }
-
-    /// Says whether the register accesses which follow are a harness's own (a comparison of the
-    /// hardware with what the driver believes of it, say) and not the driver's.
-    pub fn set_harness_reading(&mut self, reading: bool) {
-        self.harness_reading = reading;
-    }
-
-    /// Tells the model that what its TLB holds is not known: the hardware has lost power, or
-    /// come out of reset. The model forgets what the TLB held and stops following the context
-    /// banks, and requires every TLB entry to be invalidated before a stream may be matched
-    /// again.
-    ///
-    /// Not for a driver which has only prepared the hardware for power-off: then the TLB is
-    /// as real as ever, and the model keeps following it ([`SimSmmuV2::note_driver_stopped`]).
-    pub fn stop_translating(&mut self) {
+    fn stop_translating(&mut self) {
+        self.cb_ttbr0_pre_enable.fill(false);
         for cb in 0..self.cfg.num_cb {
             self.stage1_tlb.update_cb_config(&self.phys_mem, cb, Stage1CbConfig::default());
         }
@@ -549,21 +1294,7 @@ impl SimSmmuV2 {
         self.tlbi_all_syncing = false;
     }
 
-    /// Tells the model that the driver has reported the hardware prepared for power-off.
-    ///
-    /// The model goes on following the context banks and its TLB exactly as before; nothing
-    /// is forgotten. What this arms is one check of the driver's own rule, that a context bank
-    /// is enabled in the hardware only while its BTI's register code is live. From here until
-    /// the driver re-initializes the hardware its BTIs change their translation tables with
-    /// the invalidations dropped, so the driver must not enable a bank which can walk a table
-    /// until it has emptied the TLB, with the bank disabled, on the way back. The model cannot
-    /// see whose register code is live; it can see a bank enabled before that invalidation.
-    pub fn note_driver_stopped(&mut self) {
-        self.enable_awaits_flush = true;
-    }
-
-    /// Removes the model's power. Its registers are gone until [`SimSmmuV2::power_on`].
-    pub fn power_off(&mut self) {
+    fn power_off(&mut self) {
         if !self.powered {
             return;
         }
@@ -576,10 +1307,11 @@ impl SimSmmuV2 {
     /// clear; and everything else (table 9-2 of the specification gives no reset value for it)
     /// holding something unhelpful, including stream match registers which are valid and route to
     /// context banks which are enabled.
-    pub fn power_on(&mut self) {
+    fn power_on(&mut self) {
         if self.powered {
             return;
         }
+        self.cb_ttbr0_pre_enable.fill(false);
         let (idr0, idr1, idr2, idr7) = (self.gr0.idr0, self.gr0.idr1, self.gr0.idr2, self.gr0.idr7);
         self.gr0.reset();
         self.gr1.reset();
@@ -593,7 +1325,7 @@ impl SimSmmuV2 {
         self.gr0.gfsynr0 = 0x3;
         self.gr0.gfsynr1 = 0x7fff;
         let num_cb = self.cfg.num_cb.max(1);
-        for i in 0..(self.cfg.num_smrg as usize) {
+        for i in 0..(self.cfg.num_smrg as usize).min(MAX_SIM_CONTEXT_BANKS) {
             // Every third one valid, each for a different stream ID, routed for translation
             // through some context bank or (every other one of those) to bypass.
             let valid = if i.is_multiple_of(3) { 1u32 << 31 } else { 0 };
@@ -601,7 +1333,7 @@ impl SimSmmuV2 {
                 (valid | ((i as u32) * 0x11)) & (self.smr_implemented_mask | (1 << 31));
             self.gr0.s2cr[i] = if i.is_multiple_of(2) { (i as u32) % num_cb } else { 1 << 16 };
         }
-        for i in 0..(self.cfg.num_cb as usize) {
+        for i in 0..(self.cfg.num_cb as usize).min(MAX_SIM_CONTEXT_BANKS) {
             self.gr1.cbar[i] = 0x0001_0000 | ((i as u32) & 1) << 17;
             self.gr1.cba2r[i] = (i as u32) & 1;
             self.cbs[i] = ContextBankRegs {
@@ -635,193 +1367,14 @@ impl SimSmmuV2 {
         self.stop_translating();
     }
 
-    /// Reads a 32-bit register of context bank `cb` as the hardware holds it.
-    pub fn peek_cb(&mut self, cb: u32, offset: u64) -> u32 {
-        self.read_cb_32(cb, offset)
-    }
-
-    /// Sets `TCR2` of context bank `cb` to what a bootloader or a reset left in it, without
-    /// the checks made of a value the driver writes.
-    pub fn preset_cb_tcr2(&mut self, cb: u32, val: u32) {
-        self.cbs[cb as usize].tcr2 = val;
-    }
-
-    /// Writes a 32-bit register of context bank `cb`, as a bootloader would have before the
-    /// driver started.
-    pub fn poke_cb(&mut self, cb: u32, offset: u64, val: u32) {
-        self.write_cb_32(cb, offset, val);
-    }
-
-    /// Returns `true` if the model has power.
-    #[inline]
-    pub const fn is_powered(&self) -> bool {
-        self.powered
-    }
-
-    /// Returns the number of register accesses made while the model had no power.
-    #[inline]
-    pub const fn off_access_count(&self) -> usize {
-        self.off_access_count
-    }
-
-    /// Returns the number of register accesses made since the model was reset.
-    pub const fn register_access_count(&self) -> usize {
-        self.access_count
-    }
-
-    /// Changes one of the model's ID registers, as hardware would appear to have done if it
-    /// were read before it was ready.
-    pub fn corrupt_id_registers(&mut self) {
-        self.gr0.idr1 ^= 0x3;
-    }
-
-    /// Runs the driver's handler for each of its interrupts whether or not it is asserted or
-    /// masked: an interrupt line of hardware without power is not a signal of anything.
-    ///
-    /// Each line is unmasked first, as it is if the interrupt was taken just before the driver
-    /// masked it. A handler which then returns with its line still unmasked is reported: a
-    /// line which is stuck asserted would fire again at once, for ever.
-    pub fn fire_spurious_interrupts(&mut self) {
-        self.activate();
-        // (Of the OS's banks. The interrupt line of a bank which is firmware's is not this
-        // driver's to field, and it has no handler there: `foreign_line_with_handler`.)
-        let lines = core::iter::once(self.global_irq_num)
-            .chain((0..self.os_cbs()).map(|cb| self.base_context_irq_num + cb));
-        for line in lines {
-            let was_masked = SmmuEnv::host_interrupt_mock_is_masked(line);
-            if let Err(status) = SmmuEnv::unmask_interrupt(line) {
-                self.stage1_tlb.record_hazard_fmt(format_args!(
-                    "Failed to unmask interrupt {line:#x} for spurious delivery: {status:?}"
-                ));
-            }
-            let ran = SmmuEnv::host_interrupt_mock_trigger(line);
-            if ran && !SmmuEnv::host_interrupt_mock_is_masked(line) {
-                self.stage1_tlb.record_hazard_fmt(format_args!(
-                    "The handler of interrupt {line:#x} returned with its line unmasked while the SMMU was not in use"
-                ));
-            }
-            if !ran && was_masked {
-                if let Err(status) = SmmuEnv::mask_interrupt(line) {
-                    self.stage1_tlb.record_hazard_fmt(format_args!(
-                        "Failed to re-mask interrupt {line:#x} after spurious delivery: {status:?}"
-                    ));
-                }
-            }
-        }
-        self.deactivate();
-    }
-
-    /// Returns the first interrupt line of a context bank which is not the OS's on which
-    /// something has registered a handler, if any.
-    pub fn foreign_line_with_handler(&mut self) -> Option<u32> {
-        SmmuEnv::host_interrupt_mock_select_slot(self.irq_slot);
-        (self.os_cbs()..self.cfg.num_cb)
-            .map(|cb| self.base_context_irq_num + cb)
-            .find(|line| SmmuEnv::host_interrupt_mock_has_handler(*line))
-    }
-
-    /// Delivers the fault interrupt of context bank `cb` with nothing recorded in the bank, if
-    /// its line is unmasked: an interrupt which is not a fault. Returns `true` if a handler
-    /// ran.
-    pub fn fire_context_interrupt_without_fault(&mut self, cb: u32) -> bool {
-        assert_eq!(self.cbs[cb as usize].fsr, 0);
-        let line = self.base_context_irq_num + cb;
-        SmmuEnv::host_interrupt_mock_select_slot(self.irq_slot);
-        if SmmuEnv::host_interrupt_mock_is_masked(line) {
-            return false;
-        }
-        self.activate();
-        let ran = SmmuEnv::host_interrupt_mock_trigger(line);
-        self.deactivate();
-        ran
-    }
-
-    /// Runs the driver's handler, and only the handler, for every context fault interrupt which
-    /// is asserted, enabled and unmasked: the interrupts have been taken, and the thread which
-    /// deals with them has not run yet (`run_fault_worker`). Returns the banks. The caller has
-    /// made this model the active one.
-    pub fn take_pending_context_interrupts(&mut self) -> u128 {
-        let mut taken = 0u128;
-        for cb in 0..(self.cfg.num_cb as usize).min(MAX_SIM_CONTEXT_BANKS) {
-            if self.context_irq_deliverable(cb)
-                && SmmuEnv::host_interrupt_mock_trigger_handler(
-                    self.base_context_irq_num + (cb as u32),
-                )
-            {
-                taken |= 1u128 << cb;
-            }
-        }
-        self.taken_context_irqs |= taken;
-        taken
-    }
-
-    /// Runs the driver's fault worker, as its thread would once it was scheduled. Returns the
-    /// banks, of those whose interrupt had been taken, whose `FSR` transitioned from non-zero
-    /// before the worker ran to zero afterwards: the ones it actually consumed and delivered a
-    /// fault for. The caller has made this model the active one.
-    pub fn run_fault_worker(&mut self) -> u128 {
-        let num_cb = (self.cfg.num_cb as usize).min(MAX_SIM_CONTEXT_BANKS);
-        let mut before_fsr = 0u128;
-        for cb in 0..num_cb {
-            if (self.taken_context_irqs & (1u128 << cb)) != 0 && self.cbs[cb].fsr != 0 {
-                before_fsr |= 1u128 << cb;
-            }
-        }
-        self.taken_context_irqs = 0;
-        SmmuEnv::host_run_deferred_work();
-        let mut with_fault = 0u128;
-        for cb in 0..num_cb {
-            if (before_fsr & (1u128 << cb)) != 0 && self.cbs[cb].fsr == 0 {
-                with_fault |= 1u128 << cb;
-            }
-        }
-        with_fault
-    }
-
-    /// Clears any `taken_context_irqs` bits for banks whose `FSR` has already been cleared (for
-    /// example when deferred work drained indirectly).
-    pub fn reconcile_taken_context_irqs(&mut self) {
-        let num_cb = (self.cfg.num_cb as usize).min(MAX_SIM_CONTEXT_BANKS);
-        for cb in 0..num_cb {
-            if self.cbs[cb].fsr == 0 {
-                self.taken_context_irqs &= !(1u128 << cb);
-            }
-        }
-    }
-
-    /// Returns the physical address of the register at `offset` in context bank `cb`'s page,
-    /// for a test hook at an access to it.
-    pub fn cb_reg_paddr(&self, cb: u32, offset: u64) -> u64 {
-        let page_size = if self.cfg.pgshift_is_64k { 65536u64 } else { 4096u64 };
-        self.mmio_phys_base + page_size * (16 + u64::from(cb)) + offset
-    }
-
-    /// Returns the physical address of the register at `offset` in global register space 0.
-    pub fn gr0_reg_paddr(&self, offset: u64) -> u64 {
-        self.mmio_phys_base + offset
-    }
-
-    /// Returns whether the fault interrupt line of context bank `cb` is masked.
-    pub fn context_line_masked(&self, cb: u32) -> bool {
-        SmmuEnv::host_interrupt_mock_select_slot(self.irq_slot);
-        SmmuEnv::host_interrupt_mock_is_masked(self.base_context_irq_num + cb)
-    }
-
-    /// Returns the first of the OS's interrupt lines which is not masked, if any.
-    pub fn first_unmasked_line(&self) -> Option<u32> {
-        core::iter::once(self.global_irq_num)
-            .chain((0..self.os_cbs()).map(|cb| self.base_context_irq_num + cb))
-            .find(|line| !SmmuEnv::host_interrupt_mock_is_masked(*line))
-    }
-
     // Reports an access to a register which is not the OS's, and counts reads of registers
     // which are only ever read in order to be kept.
     fn check_whose_register(&mut self, offset: u64, write: bool) {
         if self.harness_reading {
             return;
         }
-        let page_size = self.page_size();
-        let cb0_offset = page_size * 16;
+        let page_size = self.cfg.page_size();
+        let cb0_offset = page_size * self.cfg.num_pages();
         let (os_smrgs, os_cbs) = (u64::from(self.os_smrgs()), u64::from(self.os_cbs()));
         let indexed =
             |base: u64, off: u64| (off >= base && off < base + 4 * 128).then(|| (off - base) / 4);
@@ -857,7 +1410,8 @@ impl SimSmmuV2 {
         }
         if let Some((what, i)) = foreign {
             self.stage1_tlb.record_hazard_fmt(format_args!(
-                "Register {offset:#x} of {what} {i} was {}: the boot data did not give it to the OS",
+                "Register {offset:#x} of {what} {i} was {}: the boot data did not give it to the \
+                 OS",
                 if write { "written" } else { "read" }
             ));
         }
@@ -878,46 +1432,14 @@ impl SimSmmuV2 {
         false
     }
 
-    /// Activates this hardware model's MMIO region, PMM observer callbacks, interrupt table slot,
-    /// and PMM allocation limit.
-    pub fn activate(&mut self) {
-        SmmuEnv::host_interrupt_mock_select_slot(self.irq_slot);
-        self.phys_mem.activate_allocation_limit();
-        let ctx = (&raw mut *self).cast::<c_void>();
-        // SAFETY: `self` is heap-allocated inside a `kalloc::Box<SimSmmuV2>` and
-        // unregisters its MMIO and PMM callbacks in `Drop`.
-        unsafe {
-            SmmuEnv::host_register_mmio_handler(
-                self.mmio_phys_base,
-                self.mmio_size(),
-                ctx,
-                Self::mmio_read32_cb,
-                Self::mmio_write32_cb,
-                Self::mmio_read64_cb,
-                Self::mmio_write64_cb,
-            );
-            SmmuEnv::host_register_pmm_observers(
-                ctx,
-                Self::pmm_on_pte_write_cb,
-                Self::pmm_on_cache_clean_cb,
-                Self::pmm_on_page_free_cb,
-                Self::pmm_on_page_alloc_cb,
-            );
-            SmmuEnv::host_set_unpin_observer(Self::pmm_on_page_unpinned_cb);
-            SmmuEnv::host_set_table_cache_observer(Self::table_cache_cb);
-        }
-    }
-
-    /// Saves the current PMM allocation limit back into `self.phys_mem` after an operation.
-    #[inline]
-    pub fn deactivate(&mut self) {
-        self.phys_mem.save_allocation_limit();
-    }
-
-    /// Populates `self.zbi_config` in place matching this hardware model's MMIO base, IRQ numbers,
-    /// and `handoff_smrs`.
-    pub fn prepare_zbi_config(&mut self, handoff_smrs: &[u32]) {
-        self.zbi_config.mmio_phys = self.mmio_phys_base;
+    fn prepare_zbi_config(
+        &mut self,
+        handoff_smrs: &[u32],
+        mmio_phys_base: u64,
+        global_irq_num: u32,
+        base_context_irq_num: u32,
+    ) {
+        self.zbi_config.mmio_phys = mmio_phys_base;
         self.zbi_config.num_context_banks_override = 0;
         self.zbi_config.num_smr_override = 0;
         self.zbi_config.params = DcfgArmSmmuV2Params {
@@ -948,8 +1470,7 @@ impl SimSmmuV2 {
             }
             self.zbi_config.params = DcfgArmSmmuV2Params {
                 flags,
-                // NUMPAGENDXB is 3 in this model.
-                numpagendxb: 3,
+                numpagendxb: self.cfg.numpagendxb() as u8,
                 numsidb: less(self.cfg.num_sid_bits, 1) as u8,
                 // IDR2.OAS is 5 (48 bits) in this model.
                 oas: 5,
@@ -961,10 +1482,10 @@ impl SimSmmuV2 {
         self.zbi_config.irq_cnt = 1 + (num_cb as u32);
         self.zbi_config.irqs.fill(DcfgArmSmmuIrq { num: 0, flags: ArmSmmuIrqFlags::empty() });
         self.zbi_config.irqs[0] =
-            DcfgArmSmmuIrq { num: self.global_irq_num, flags: ArmSmmuIrqFlags::ACTIVE_HIGH };
+            DcfgArmSmmuIrq { num: global_irq_num, flags: ArmSmmuIrqFlags::ACTIVE_HIGH };
         for (i, slot) in self.zbi_config.irqs.iter_mut().skip(1).take(num_cb).enumerate() {
             *slot = DcfgArmSmmuIrq {
-                num: self.base_context_irq_num + (i as u32),
+                num: base_context_irq_num + (i as u32),
                 flags: ArmSmmuIrqFlags::ACTIVE_HIGH,
             };
         }
@@ -974,23 +1495,8 @@ impl SimSmmuV2 {
         self.zbi_config.handoff_smr_cnt = copy_len as u32;
     }
 
-    /// Returns the in-place [`DcfgArmSmmuV2Driver`] for a test to alter after
-    /// [`Self::prepare_zbi_config`].
-    #[inline]
-    pub fn zbi_config_mut(&mut self) -> &mut DcfgArmSmmuV2Driver {
-        &mut self.zbi_config
-    }
-
-    /// Returns a reference to the in-place [`DcfgArmSmmuV2Driver`] prepared by
-    /// [`Self::prepare_zbi_config`].
-    #[inline]
-    pub const fn zbi_config(&self) -> &DcfgArmSmmuV2Driver {
-        &self.zbi_config
-    }
-
-    /// Preconfigures a bootloader SMRG and optional Context Bank before `SmmuV2::create`.
     #[allow(clippy::too_many_arguments)]
-    pub fn preconfigure_bootloader_smrg(
+    fn preconfigure_bootloader_smrg(
         &mut self,
         smrg_idx: u32,
         sid: u16,
@@ -1027,25 +1533,14 @@ impl SimSmmuV2 {
         self.gr0.s2cr[idx] = s2cr;
     }
 
-    /// Directly sets simulated `SMMU_SMRn` without modifying `sCR0.CLIENTPD` or triggering
-    /// `write_gr0_32` routing checks (used to model post-reset UNKNOWN `SMRn` contents).
-    pub fn poke_gr0_smr(&mut self, idx: u32, val: u32) {
+    fn poke_gr0_smr(&mut self, idx: u32, val: u32) {
         let idx = idx as usize;
         assert!(idx < self.cfg.num_smrg as usize);
         self.gr0.smr[idx] = val;
     }
 
-    /// Returns the memory type (as a `MemAttr` encoding, IHI 0062D.c section 9.4) with which a
-    /// transaction of `stream_id` which the device presents as `incoming` leaves the SMMU, by
-    /// the rules of section 2.4, or `None` if the stream is not routed to a context bank.
-    ///
-    /// Only what the driver's configurations use is modelled: a stage 1 context bank with
-    /// stage 2 bypass. `S2CR` makes the first transformation (if its `MTCFG` is set); then
-    /// either the bank's `SCTLR` (bank not translating, and its `MTCFG` set) or the translation
-    /// table, by `MAIR0` attribute 0 (bank translating), gives the stage 1 type; and `CBAR`
-    /// supplies the stage 2 type, which can only strengthen it.
-    pub fn downstream_memattr(&self, stream_id: u16, incoming: u8) -> Option<u8> {
-        let (s2cr, cb) = (0..(self.cfg.num_smrg as usize))
+    fn downstream_memattr(&self, stream_id: u16, incoming: u8) -> Option<u8> {
+        let (s2cr, cb) = (0..(self.cfg.num_smrg as usize).min(MAX_SIM_CONTEXT_BANKS))
             .find_map(|i| {
                 let smr = self.gr0.smr[i];
                 let id = (smr & self.sid_mask()) as u16;
@@ -1088,9 +1583,8 @@ impl SimSmmuV2 {
         })
     }
 
-    /// Finds the Context Bank index currently serving `stream_id` in `GR0_SMR` / `GR0_S2CR`.
-    pub fn find_context_bank_for_stream_id(&self, stream_id: u16) -> Option<u32> {
-        for i in 0..(self.cfg.num_smrg as usize) {
+    fn find_context_bank_for_stream_id(&self, stream_id: u16) -> Option<u32> {
+        for i in 0..(self.cfg.num_smrg as usize).min(MAX_SIM_CONTEXT_BANKS) {
             if self.smr_matches(self.gr0.smr[i], stream_id) {
                 let s2cr = self.gr0.s2cr[i];
                 let s2cr_type = (s2cr >> S2CR_TYPE_SHIFT) & S2CR_TYPE_MASK;
@@ -1103,130 +1597,22 @@ impl SimSmmuV2 {
         None
     }
 
-    /// Returns `true` if the global fault interrupt is asserted and would reach the CPU: a global
-    /// fault is recorded, `sCR0.GFIE` (bit 2) is set, and the interrupt is not masked.
-    fn global_irq_deliverable(&self) -> bool {
+    fn global_irq_deliverable(&self, irq_slot: u32, global_irq_num: u32) -> bool {
         if !self.powered || self.gr0.gfsr == 0 || (self.gr0.cr0 & SCR0_GFIE) == 0 {
             return false;
         }
-        SmmuEnv::host_interrupt_mock_select_slot(self.irq_slot);
-        !SmmuEnv::host_interrupt_mock_is_masked(self.global_irq_num)
+        SmmuEnv::host_interrupt_mock_select_slot(irq_slot);
+        !SmmuEnv::host_interrupt_mock_is_masked(global_irq_num)
     }
 
-    /// Returns `true` if context bank `cb`'s fault interrupt is asserted and would reach the CPU:
-    /// a fault is recorded in `FSR`, `SCTLR.CFIE` (bit 6) is set, and the interrupt is not masked.
-    fn context_irq_deliverable(&self, cb: usize) -> bool {
+    fn context_irq_deliverable(&self, cb: usize, irq_slot: u32, base_context_irq_num: u32) -> bool {
         if !self.powered || self.cbs[cb].fsr == 0 || (self.cbs[cb].sctlr & SCTLR_CFIE) == 0 {
             return false;
         }
-        SmmuEnv::host_interrupt_mock_select_slot(self.irq_slot);
-        !SmmuEnv::host_interrupt_mock_is_masked(self.base_context_irq_num + (cb as u32))
+        SmmuEnv::host_interrupt_mock_select_slot(irq_slot);
+        !SmmuEnv::host_interrupt_mock_is_masked(base_context_irq_num + (cb as u32))
     }
 
-    /// Runs the driver's handler for every fault interrupt which is asserted, enabled and
-    /// unmasked, and reports which ones ran.
-    ///
-    /// Fault interrupts are level-sensitive: one stays asserted for as long as its status
-    /// register is non-zero. A fault recorded while the interrupt was disabled or masked is
-    /// therefore delivered later, as soon as the driver enables and unmasks it again. Harnesses
-    /// call this after every driver operation, which is when such a deferred interrupt would
-    /// reach the CPU. (It cannot be called from inside a register write: the driver may hold
-    /// the locks its handler takes.)
-    pub fn service_pending_interrupts(&mut self) -> ServicedInterrupts {
-        let mut serviced = ServicedInterrupts::default();
-        self.activate();
-        if self.global_irq_deliverable() {
-            serviced.global = SmmuEnv::host_interrupt_mock_trigger(self.global_irq_num);
-            if serviced.global && self.global_irq_deliverable() {
-                let gfsr = self.gr0.gfsr;
-                self.stage1_tlb.record_hazard_fmt(format_args!(
-                    "Global fault handler returned with the interrupt still asserted, enabled and unmasked (GFSR={gfsr:#x}): it would fire again immediately"
-                ));
-            }
-        }
-        for cb in 0..(self.cfg.num_cb as usize) {
-            if !self.context_irq_deliverable(cb) {
-                continue;
-            }
-            if SmmuEnv::host_interrupt_mock_trigger(self.base_context_irq_num + (cb as u32)) {
-                serviced.contexts |= 1u128 << cb;
-                if self.context_irq_deliverable(cb) {
-                    let fsr = self.cbs[cb].fsr;
-                    self.stage1_tlb.record_hazard_fmt(format_args!(
-                        "Context {cb} fault handler returned with the interrupt still asserted, enabled and unmasked (FSR={fsr:#x}): it would fire again immediately"
-                    ));
-                }
-            }
-        }
-        self.taken_context_irqs &= !serviced.contexts;
-        if serviced.global || serviced.contexts != 0 {
-            self.reconcile_taken_context_irqs();
-        }
-        self.deactivate();
-        serviced
-    }
-
-    /// Records a global fault with a syndrome chosen by the test, then delivers the global fault
-    /// interrupt if the driver has it enabled and unmasked. Returns `true` if the handler ran.
-    pub fn inject_global_fault_irq(
-        &mut self,
-        gfsr: u32,
-        gfar: u64,
-        gfsynr0: u32,
-        gfsynr1: u32,
-    ) -> bool {
-        self.latch_global_fault(gfsr, gfar, gfsynr0, gfsynr1);
-        self.service_pending_interrupts().global
-    }
-
-    /// Records a context fault on `cb_idx` with a syndrome chosen by the test, then delivers
-    /// every fault interrupt the driver has enabled and unmasked. Reports which handlers ran.
-    pub fn inject_context_fault_irq(
-        &mut self,
-        cb_idx: u32,
-        fsr: u32,
-        far: u64,
-        fsynr0: u32,
-        cbfrsynra_sid: u16,
-    ) -> ServicedInterrupts {
-        let cb = cb_idx as usize;
-        assert!(cb < self.cfg.num_cb as usize);
-        self.latch_context_fault(cb, fsr, far, fsynr0, cbfrsynra_sid);
-        self.service_pending_interrupts()
-    }
-
-    /// Returns `true` if the global fault address and syndrome registers are all zero.
-    pub fn global_fault_syndrome_is_clear(&self) -> bool {
-        self.gr0.gfar == 0 && self.gr0.gfsynr0 == 0 && self.gr0.gfsynr1 == 0
-    }
-
-    /// Invokes the registered context fault interrupt handler of `cb` directly (even if the line
-    /// was masked, modelling an in-flight GIC delivery) without draining deferred `fault_worker`
-    /// items yet.
-    pub fn force_context_irq_handler_only(&mut self, cb: u32) -> bool {
-        let line = self.base_context_irq_num + cb;
-        SmmuEnv::host_interrupt_mock_select_slot(self.irq_slot);
-        self.activate();
-        let ran = SmmuEnv::host_interrupt_mock_force_trigger_handler(line);
-        self.deactivate();
-        ran
-    }
-
-    /// Runs a single queued deferred work item with this hardware model active.
-    pub fn run_one_deferred_work(&mut self) -> bool {
-        self.activate();
-        let ran = SmmuEnv::host_run_one_deferred_work();
-        self.deactivate();
-        ran
-    }
-
-    /// Drains all queued deferred work items with this hardware model active.
-    pub fn run_deferred_work(&mut self) {
-        self.activate();
-        SmmuEnv::host_run_deferred_work();
-        self.reconcile_taken_context_irqs();
-        self.deactivate();
-    }
     /// Records a global fault. A fault which arrives while one is already recorded sets `MULTI`
     /// (bit 31) and does not overwrite the first fault's syndrome.
     fn latch_global_fault(&mut self, gfsr: u32, gfar: u64, gfsynr0: u32, gfsynr1: u32) {
@@ -1240,9 +1626,7 @@ impl SimSmmuV2 {
         self.gr0.gfsynr1 = gfsynr1;
     }
 
-    /// Records a context fault. A fault which arrives while one is already recorded sets `MULTI`
-    /// (bit 31) and does not overwrite the first fault's syndrome.
-    pub fn latch_context_fault(&mut self, cb: usize, fsr: u32, far: u64, fsynr0: u32, sid: u16) {
+    fn latch_context_fault(&mut self, cb: usize, fsr: u32, far: u64, fsynr0: u32, sid: u16) {
         if self.cbs[cb].fsr != 0 {
             self.cbs[cb].fsr |= fsr | (1u32 << 31);
             return;
@@ -1253,40 +1637,31 @@ impl SimSmmuV2 {
         self.gr1.cbfrsynra[cb] = sid as u32;
     }
 
-    /// Simulates one access by a device. If it faults, the fault is recorded as the hardware
-    /// would record it and the fault interrupt is delivered if enabled and unmasked.
-    pub fn device_access(
+    fn device_access_latch_only(
         &mut self,
         stream_id: u16,
         iova: u64,
         access_perms: u32,
-    ) -> (DmaTranslationResult, ServicedInterrupts) {
+    ) -> DmaTranslationResult {
         let res = self.translate_dma(stream_id, iova, access_perms);
         let is_write = (access_perms & IOMMU_FLAG_PERM_WRITE) != 0;
         let is_exec = (access_perms & IOMMU_FLAG_PERM_EXECUTE) != 0;
         match res.fault {
-            // Not an access the hardware reports: it succeeded, or the result is one of the
-            // model's own diagnostics for a stale cache.
             DmaFaultType::None | DmaFaultType::StaleTlbHit | DmaFaultType::TlbConflict => {}
-            // Global faults: sGFSR.USF is bit 1 and sGFSR.SMCF is bit 2. sGFSYNR0.WNR is bit 1
-            // and IND is bit 3. sGFSYNR1 holds the stream ID.
             DmaFaultType::UnmappedStream | DmaFaultType::StreamMatchConflict => {
                 let gfsr =
                     if res.fault == DmaFaultType::UnmappedStream { 1u32 << 1 } else { 1u32 << 2 };
                 let gfsynr0 = (u32::from(is_write) << 1) | (u32::from(is_exec) << 3);
                 self.latch_global_fault(gfsr, iova, gfsynr0, stream_id as u32);
             }
-            // Context faults: FSR.TF is bit 1, AFF bit 2, PF bit 3, ASF bit 7. FSYNR0 holds the
-            // level in PLVL (bits [1:0]), WNR in bit 4, IND in bit 6 and the context bank index
-            // in S1CBNDX (bits [23:16]). CBFRSYNRA holds the stream ID.
             DmaFaultType::TranslationFault
             | DmaFaultType::PermissionFault
             | DmaFaultType::AccessFlagFault
             | DmaFaultType::AddressSizeFault => {
-                // Only a stream routed to a context bank reports there. (A stream whose S2CR
-                // type is "fault" is terminated without a context to report in.)
+                let num_cb = (self.cfg.num_cb as usize).min(MAX_SIM_CONTEXT_BANKS);
                 if let Some(cb_ndx) = self.find_context_bank_for_stream_id(stream_id)
-                    && (cb_ndx as usize) < self.cfg.num_cb as usize
+                    && (cb_ndx as usize) < num_cb
+                    && ((self.gr1.cbar[cb_ndx as usize] >> 16) & 0x3) == 1
                 {
                     let fsr = match res.fault {
                         DmaFaultType::PermissionFault => 1u32 << 3,
@@ -1302,11 +1677,10 @@ impl SimSmmuV2 {
                 }
             }
         }
-        (res, self.service_pending_interrupts())
+        res
     }
 
-    /// Simulates a hardware DMA translation for `(stream_id, iova, access_perms)`.
-    pub fn translate_dma(
+    fn translate_dma(
         &mut self,
         stream_id: u16,
         iova: u64,
@@ -1324,7 +1698,13 @@ impl SimSmmuV2 {
 
         // 2. Match stream_id against valid SMRGs.
         let mut matched_smrg = None;
-        for (i, &smr) in self.gr0.smr.iter().enumerate().take(self.cfg.num_smrg as usize) {
+        for (i, &smr) in self
+            .gr0
+            .smr
+            .iter()
+            .enumerate()
+            .take((self.cfg.num_smrg as usize).min(MAX_SIM_CONTEXT_BANKS))
+        {
             if self.smr_matches(smr, stream_id) {
                 if matched_smrg.is_some() {
                     return DmaTranslationResult::fault(DmaFaultType::StreamMatchConflict);
@@ -1369,17 +1749,15 @@ impl SimSmmuV2 {
             return DmaTranslationResult::ok(iova);
         }
 
-        // 5. `CBAR.TYPE` (bits [17:16]) selects what the context bank does. Only "stage 1 with
-        // stage 2 bypass" (0b01) yields a stage 1 translation result. "Stage 1 with stage 2
-        // fault" (0b10) faults every transaction. A stage 2 or nested context is never what this
-        // driver intends to route a stream to.
+        // 5. `CBAR.TYPE` (bits [17:16]) selects what the context bank does.
         let cbar_type = (self.gr1.cbar[cb_ndx as usize] >> 16) & 0x3;
         match cbar_type {
             1 => {}
             2 => return DmaTranslationResult::fault(DmaFaultType::TranslationFault),
             _ => {
                 self.stage1_tlb.record_hazard_fmt(format_args!(
-                    "Stream {stream_id:#x} is routed to context bank {cb_ndx} whose CBAR.TYPE is {cbar_type} (not a stage 1 context)"
+                    "Stream {stream_id:#x} is routed to context bank {cb_ndx} whose CBAR.TYPE \
+                     is {cbar_type} (not a stage 1 context)"
                 ));
                 return DmaTranslationResult::fault(DmaFaultType::TranslationFault);
             }
@@ -1390,18 +1768,13 @@ impl SimSmmuV2 {
         let privilege = match (s2cr >> 24) & 0x3 {
             2 => AccessPrivilege::Unprivileged,
             3 => AccessPrivilege::Privileged,
-            // 0b00 is "as presented". 0b01 is reserved while `IDR2.DIPANS == 0`, which is what
-            // this model advertises.
             _ => AccessPrivilege::AsPresented,
         };
         let mut perms = access_perms;
         match (s2cr >> 26) & 0x3 {
-            // Forced to data: an instruction fetch is checked as a read.
             2 if (perms & IOMMU_FLAG_PERM_EXECUTE) != 0 => {
                 perms = (perms & !IOMMU_FLAG_PERM_EXECUTE) | IOMMU_FLAG_PERM_READ;
             }
-            // Forced to instruction: a read is checked as an instruction fetch. Writes are
-            // always data in SMMUv2.
             3 if (perms & IOMMU_FLAG_PERM_READ) != 0 => {
                 perms = (perms & !IOMMU_FLAG_PERM_READ) | IOMMU_FLAG_PERM_EXECUTE;
             }
@@ -1409,12 +1782,6 @@ impl SimSmmuV2 {
         }
 
         self.stage1_tlb.translate_stage1(&self.phys_mem, cb_ndx, iova, perms, privilege)
-    }
-
-    /// Checks the invariants that must hold whenever no driver operation is in progress. See
-    /// [`SimStage1TlbAndPwc::verify_quiescent`].
-    pub fn verify_quiescent(&mut self) -> bool {
-        self.stage1_tlb.verify_quiescent(&self.phys_mem)
     }
 
     /// Returns the mask of implemented stream ID bits (`IDR0.NUMSIDB` of them).
@@ -1445,7 +1812,8 @@ impl SimSmmuV2 {
     fn check_tlbi_asid(&mut self, idx: usize, asid: u16) {
         if !self.asid_is_16_bit(idx) && (asid >> 8) != 0 {
             self.stage1_tlb.record_hazard_fmt(format_args!(
-                "TLB invalidation on context bank {idx} names ASID {asid:#x} while TCR2.AS == 0: the upper 8 bits must be written as 0"
+                "TLB invalidation on context bank {idx} names ASID {asid:#x} while TCR2.AS == 0: \
+                 the upper 8 bits must be written as 0"
             ));
         }
     }
@@ -1457,11 +1825,18 @@ impl SimSmmuV2 {
             return;
         }
         let cb = &self.cbs[idx];
+        let enabled = (cb.sctlr & 0x1) != 0;
+        let epd0 = (cb.tcr & (1u32 << 7)) != 0;
+        if enabled && !epd0 {
+            self.cb_ttbr0_pre_enable[idx] = false;
+        }
+        let cb = &self.cbs[idx];
         let cfg = Stage1CbConfig {
-            enabled: (cb.sctlr & 0x1) != 0,
+            enabled,
             va64: (self.gr1.cba2r[idx] & 0x1) != 0,
-            epd0: (cb.tcr & (1u32 << 7)) != 0,
+            epd0,
             ttbr0_paddr: cb.ttbr0 & VALID_ADDR_MASK,
+            vmid: (self.gr1.cbar[idx] & 0xff) as u16,
             asid: self.effective_asid(idx),
             t0sz: cb.tcr & 0x3f,
             tg0: (cb.tcr >> 14) & 0x3,
@@ -1482,6 +1857,7 @@ impl SimSmmuV2 {
             } else {
                 None
             },
+            track_disabled_root: self.cb_ttbr0_pre_enable[idx],
         };
         self.stage1_tlb.update_cb_config(&self.phys_mem, cb_ndx, cfg);
     }
@@ -1501,13 +1877,15 @@ impl SimSmmuV2 {
         if (self.gr0.cr0 & 0x1) != 0 {
             return;
         }
-        let enforced =
-            SmmuEnv::boot_option_smmu_mode(Some(self.mmio_phys_base)) == ArmSmmuMode::Enforced;
-        let num_smrg = self.cfg.num_smrg as usize;
+        let enforced = self.cfg.s1p
+            && SmmuEnv::boot_option_smmu_mode(Some(self.zbi_config.mmio_phys))
+                == ArmSmmuMode::Enforced;
+        let num_smrg = self.effective_num_smrg();
 
         if enforced && (self.gr0.cr0 & (1u32 << 10)) == 0 {
             self.stage1_tlb.record_hazard_fmt(format_args!(
-                "After {cause}: client transactions are enabled with sCR0.USFCFG == 0 in enforced mode, so a stream which matches nothing bypasses translation"
+                "After {cause}: client transactions are enabled with sCR0.USFCFG == 0 in enforced \
+                 mode, so a stream which matches nothing bypasses translation"
             ));
         }
 
@@ -1529,7 +1907,8 @@ impl SimSmmuV2 {
                 let (other_id, other_mask) = (other & sid_mask, (other >> 16) & sid_mask);
                 if ((id ^ other_id) & !(mask | other_mask) & sid_mask) == 0 {
                     self.stage1_tlb.record_hazard_fmt(format_args!(
-                        "After {cause}: stream match registers {i} ({smr:#x}) and {j} ({other:#x}) are both valid and match a common stream ID"
+                        "After {cause}: stream match registers {i} ({smr:#x}) and {j} ({other:#x}) \
+                         are both valid and match a common stream ID"
                     ));
                 }
             }
@@ -1541,14 +1920,16 @@ impl SimSmmuV2 {
             match (s2cr >> 16) & 0x3 {
                 0 => {
                     let cb_ndx = (s2cr & 0xff) as usize;
-                    if cb_ndx >= self.cfg.num_cb as usize {
+                    if cb_ndx >= self.effective_num_cb() {
                         // Reported by `verify_smrg_enable_ordering`.
                         continue;
                     }
                     let cbar_type = (self.gr1.cbar[cb_ndx] >> 16) & 0x3;
                     if cbar_type != 1 && cbar_type != 2 {
                         self.stage1_tlb.record_hazard_fmt(format_args!(
-                            "After {cause}: valid stream match register {i} ({smr:#x}) routes to context bank {cb_ndx} whose CBAR.TYPE is {cbar_type} (not a stage 1 context)"
+                            "After {cause}: valid stream match register {i} ({smr:#x}) routes to \
+                             context bank {cb_ndx} whose CBAR.TYPE is {cbar_type} (not a stage 1 \
+                             context)"
                         ));
                     } else if (self.cbs[cb_ndx].sctlr & 0x1) != 0
                         && (self.cbs[cb_ndx].tcr & (1u32 << 7)) == 0
@@ -1565,7 +1946,10 @@ impl SimSmmuV2 {
                         // with the named bit set goes to `TTBR1`, which is disabled.
                         let tcr2 = self.cbs[cb_ndx].tcr2;
                         self.stage1_tlb.record_hazard_fmt(format_args!(
-                            "After {cause}: valid stream match register {i} ({smr:#x}) routes to translating context bank {cb_ndx} whose TCR2.SEP is not 0b111 (TCR2 {tcr2:#x}): input addresses with the sign bit it names set would fault"
+                            "After {cause}: valid stream match register {i} ({smr:#x}) routes to \
+                             translating context bank {cb_ndx} whose TCR2.SEP is not 0b111 \
+                             (TCR2 {tcr2:#x}): input addresses with the sign bit it names set \
+                             would fault"
                         ));
                     } else if ((self.gr1.cbar[cb_ndx] >> 12) & 0xf) != 0b1111
                         || ((self.gr1.cbar[cb_ndx] >> 8) & 0x3) != 0b11
@@ -1577,7 +1961,10 @@ impl SimSmmuV2 {
                         // field nobody wrote, makes every one of them Device-nGnRnE.
                         let cbar = self.gr1.cbar[cb_ndx];
                         self.stage1_tlb.record_hazard_fmt(format_args!(
-                            "After {cause}: valid stream match register {i} ({smr:#x}) routes to context bank {cb_ndx} whose CBAR ({cbar:#x}) strengthens the memory type or shareability of every transaction at stage 2 (MemAttr must be 0b1111 and BPSHCFG 0b11 to change nothing)"
+                            "After {cause}: valid stream match register {i} ({smr:#x}) routes to \
+                             context bank {cb_ndx} whose CBAR ({cbar:#x}) strengthens the memory \
+                             type or shareability of every transaction at stage 2 (MemAttr must be \
+                             0b1111 and BPSHCFG 0b11 to change nothing)"
                         ));
                     } else if (self.cbs[cb_ndx].sctlr & 0x1) != 0
                         && (self.cbs[cb_ndx].tcr & (1u32 << 7)) == 0
@@ -1588,17 +1975,22 @@ impl SimSmmuV2 {
                         // Device memory type (or UNPREDICTABLE), not memory.
                         let mair0 = self.cbs[cb_ndx].prrr_mair0;
                         self.stage1_tlb.record_hazard_fmt(format_args!(
-                            "After {cause}: valid stream match register {i} ({smr:#x}) routes to translating context bank {cb_ndx} whose MAIR0 ({mair0:#x}) does not make attribute 0 normal memory"
+                            "After {cause}: valid stream match register {i} ({smr:#x}) routes to \
+                             translating context bank {cb_ndx} whose MAIR0 ({mair0:#x}) does not \
+                             make attribute 0 normal memory"
                         ));
                     } else if enforced && (self.cbs[cb_ndx].sctlr & 0x1) == 0 {
                         self.stage1_tlb.record_hazard_fmt(format_args!(
-                            "After {cause}: valid stream match register {i} ({smr:#x}) routes to context bank {cb_ndx} whose SCTLR.M is 0, so its streams bypass translation in enforced mode"
+                            "After {cause}: valid stream match register {i} ({smr:#x}) routes to \
+                             context bank {cb_ndx} whose SCTLR.M is 0, so its streams bypass \
+                             translation in enforced mode"
                         ));
                     }
                 }
                 1 if enforced => {
                     self.stage1_tlb.record_hazard_fmt(format_args!(
-                        "After {cause}: valid stream match register {i} ({smr:#x}) has a bypass-type S2CR ({s2cr:#x}) in enforced mode"
+                        "After {cause}: valid stream match register {i} ({smr:#x}) has a \
+                         bypass-type S2CR ({s2cr:#x}) in enforced mode"
                     ));
                 }
                 _ => {}
@@ -1613,20 +2005,24 @@ impl SimSmmuV2 {
             return;
         }
         let cb_ndx = (s2cr & 0xff) as usize;
-        if cb_ndx >= self.cfg.num_cb as usize {
-            self.stage1_tlb.record_hazard("SMRG enabled pointing to out-of-range Context Bank");
+        if cb_ndx >= self.effective_num_cb() {
+            self.stage1_tlb.record_hazard_fmt(format_args!(
+                "SMRG {smrg_idx} enabled pointing to out-of-range Context Bank {cb_ndx} (NUMCB={})",
+                self.cfg.num_cb
+            ));
             return;
         }
         if self.stage1_tlb.has_incomplete_inval(SyncScope::Only(cb_ndx as u32)) {
-            self.stage1_tlb.record_hazard(
-                "SMRG enabled while Context Bank still has unsynchronized TLBI operations",
-            );
+            self.stage1_tlb.record_hazard_fmt(format_args!(
+                "SMRG {smrg_idx} enabled while Context Bank {cb_ndx} still has unsynchronized TLBI \
+                 operations"
+            ));
         }
     }
 
     fn read32(&mut self, offset: u64) -> u32 {
-        let page_size = if self.cfg.pgshift_is_64k { 65536u64 } else { 4096u64 };
-        let cb0_offset = page_size * 16;
+        let page_size = self.cfg.page_size();
+        let cb0_offset = page_size * self.cfg.num_pages();
 
         if offset < page_size {
             return self.read_gr0_32(offset);
@@ -1637,17 +2033,18 @@ impl SimSmmuV2 {
         if offset >= cb0_offset {
             let cb_ndx = ((offset - cb0_offset) / page_size) as u32;
             let cb_off = (offset - cb0_offset) % page_size;
-            if cb_ndx < self.cfg.num_cb {
+            if (cb_ndx as usize) < self.effective_num_cb() {
                 return self.read_cb_32(cb_ndx, cb_off);
             }
         }
-        self.stage1_tlb.record_hazard("Read32 out-of-range MMIO offset");
+        self.stage1_tlb
+            .record_hazard_fmt(format_args!("Read32 out-of-range MMIO offset {offset:#x}"));
         0
     }
 
     fn write32(&mut self, offset: u64, val: u32) {
-        let page_size = if self.cfg.pgshift_is_64k { 65536u64 } else { 4096u64 };
-        let cb0_offset = page_size * 16;
+        let page_size = self.cfg.page_size();
+        let cb0_offset = page_size * self.cfg.num_pages();
 
         if offset < page_size {
             self.write_gr0_32(offset, val);
@@ -1660,40 +2057,44 @@ impl SimSmmuV2 {
         if offset >= cb0_offset {
             let cb_ndx = ((offset - cb0_offset) / page_size) as u32;
             let cb_off = (offset - cb0_offset) % page_size;
-            if cb_ndx < self.cfg.num_cb {
+            if (cb_ndx as usize) < self.effective_num_cb() {
                 self.write_cb_32(cb_ndx, cb_off, val);
                 return;
             }
         }
-        self.stage1_tlb.record_hazard("Write32 out-of-range MMIO offset");
+        self.stage1_tlb.record_hazard_fmt(format_args!(
+            "Write32 out-of-range MMIO offset {offset:#x} (val={val:#x})"
+        ));
     }
 
     fn read64(&mut self, offset: u64) -> u64 {
-        let page_size = if self.cfg.pgshift_is_64k { 65536u64 } else { 4096u64 };
-        let cb0_offset = page_size * 16;
+        let page_size = self.cfg.page_size();
+        let cb0_offset = page_size * self.cfg.num_pages();
 
         if offset < page_size {
             if offset == 0x040 {
                 // GFAR (64-bit)
                 return self.gr0.gfar;
             }
-            self.stage1_tlb.record_hazard("Read64 unexpected GR0 offset");
+            self.stage1_tlb
+                .record_hazard_fmt(format_args!("Read64 unexpected GR0 offset {offset:#x}"));
             return 0;
         }
         if offset >= cb0_offset {
             let cb_ndx = ((offset - cb0_offset) / page_size) as u32;
             let cb_off = (offset - cb0_offset) % page_size;
-            if cb_ndx < self.cfg.num_cb {
+            if (cb_ndx as usize) < self.effective_num_cb() {
                 return self.read_cb_64(cb_ndx, cb_off);
             }
         }
-        self.stage1_tlb.record_hazard("Read64 out-of-range MMIO offset");
+        self.stage1_tlb
+            .record_hazard_fmt(format_args!("Read64 out-of-range MMIO offset {offset:#x}"));
         0
     }
 
     fn write64(&mut self, offset: u64, val: u64) {
-        let page_size = if self.cfg.pgshift_is_64k { 65536u64 } else { 4096u64 };
-        let cb0_offset = page_size * 16;
+        let page_size = self.cfg.page_size();
+        let cb0_offset = page_size * self.cfg.num_pages();
 
         if offset < page_size {
             if offset == 0x040 {
@@ -1701,18 +2102,22 @@ impl SimSmmuV2 {
                 self.gr0.gfar = val;
                 return;
             }
-            self.stage1_tlb.record_hazard("Write64 unexpected GR0 offset");
+            self.stage1_tlb.record_hazard_fmt(format_args!(
+                "Write64 unexpected GR0 offset {offset:#x} (val={val:#x})"
+            ));
             return;
         }
         if offset >= cb0_offset {
             let cb_ndx = ((offset - cb0_offset) / page_size) as u32;
             let cb_off = (offset - cb0_offset) % page_size;
-            if cb_ndx < self.cfg.num_cb {
+            if (cb_ndx as usize) < self.effective_num_cb() {
                 self.write_cb_64(cb_ndx, cb_off, val);
                 return;
             }
         }
-        self.stage1_tlb.record_hazard("Write64 out-of-range MMIO offset");
+        self.stage1_tlb.record_hazard_fmt(format_args!(
+            "Write64 out-of-range MMIO offset {offset:#x} (val={val:#x})"
+        ));
     }
 
     fn read_gr0_32(&mut self, offset: u64) -> u32 {
@@ -1751,7 +2156,7 @@ impl SimSmmuV2 {
                     // Every entry has been invalidated. The TLB is known again (empty), and
                     // the model goes back to following the context banks as they now stand.
                     self.tlb_unknown = false;
-                    for cb in 0..self.cfg.num_cb {
+                    for cb in 0..self.effective_num_cb() as u32 {
                         self.sync_cb_to_stage1_tlb(cb);
                     }
                 }
@@ -1760,24 +2165,25 @@ impl SimSmmuV2 {
             }
             _ => {}
         }
+        let num_smrg = (self.cfg.num_smrg as usize).min(MAX_SIM_CONTEXT_BANKS);
         if (0x800..0x800 + 4 * 128).contains(&offset) && offset.is_multiple_of(4) {
             let idx = ((offset - 0x800) / 4) as usize;
-            if idx >= self.cfg.num_smrg as usize {
-                self.unmodelled("read of unimplemented SMR beyond NUMSMRG:", "GR0", offset, 0);
-                return 0;
+            if idx < num_smrg {
+                return self.gr0.smr[idx];
             }
-            return self.gr0.smr[idx];
+            self.unmodelled("read of unimplemented SMR beyond NUMSMRG:", "GR0", offset, 0);
+            return 0;
         }
         if (0xc00..0xc00 + 4 * 128).contains(&offset) && offset.is_multiple_of(4) {
             let idx = ((offset - 0xc00) / 4) as usize;
-            if idx >= self.cfg.num_smrg as usize {
-                self.unmodelled("read of unimplemented S2CR beyond NUMSMRG:", "GR0", offset, 0);
-                return 0;
+            if idx < num_smrg {
+                return self.gr0.s2cr[idx];
             }
-            return self.gr0.s2cr[idx];
+            self.unmodelled("read of unimplemented S2CR beyond NUMSMRG:", "GR0", offset, 0);
+            return 0;
         }
         // Registers which exist but which this model has no state for read as zero: sCR1 (0x004),
-        // IDR3-IDR6 (0x02c-0x038) and the low half of the 64-bit sGFAR (0x040, 0x044).
+        // IDR3-IDR6 (0x02c-0x038) and the low and high halves of the 64-bit sGFAR (0x040, 0x044).
         if matches!(offset, 0x004 | 0x02c | 0x030 | 0x034 | 0x038 | 0x040 | 0x044) {
             return 0;
         }
@@ -1801,13 +2207,15 @@ impl SimSmmuV2 {
                     // Client transactions are being enabled after a reset.
                     if self.tlb_unknown {
                         self.stage1_tlb.record_hazard_fmt(format_args!(
-                            "sCR0.CLIENTPD cleared ({val:#x}) before every TLB entry was invalidated since reset: the state of the TLBs is UNPREDICTABLE"
+                            "sCR0.CLIENTPD cleared ({val:#x}) before every TLB entry was \
+                             invalidated since reset: the state of the TLBs is UNPREDICTABLE"
                         ));
                     }
                     let num_smrg = self.os_smrgs() as usize;
                     if let Some(i) = self.smr_written[..num_smrg].iter().position(|w| !w) {
                         self.stage1_tlb.record_hazard_fmt(format_args!(
-                            "sCR0.CLIENTPD cleared ({val:#x}) while stream match register {i} still holds its UNKNOWN reset value"
+                            "sCR0.CLIENTPD cleared ({val:#x}) while stream match register {i} \
+                             still holds its UNKNOWN reset value"
                         ));
                     }
                 }
@@ -1819,7 +2227,7 @@ impl SimSmmuV2 {
                         "sCR0.EXIDENABLE set ({val:#x}): extended stream IDs are not modelled"
                     ));
                 }
-                for cb in 0..self.cfg.num_cb {
+                for cb in 0..self.effective_num_cb() as u32 {
                     self.sync_cb_to_stage1_tlb(cb);
                 }
                 self.check_routing("a write to sCR0");
@@ -1884,9 +2292,10 @@ impl SimSmmuV2 {
             }
             _ => {}
         }
+        let num_smrg = (self.cfg.num_smrg as usize).min(MAX_SIM_CONTEXT_BANKS);
         if (0x800..0x800 + 4 * 128).contains(&offset) && offset.is_multiple_of(4) {
             let idx = ((offset - 0x800) / 4) as usize;
-            if idx >= self.cfg.num_smrg as usize {
+            if idx >= num_smrg {
                 self.unmodelled(
                     "write to unimplemented SMR beyond NUMSMRG:",
                     "GR0",
@@ -1900,7 +2309,8 @@ impl SimSmmuV2 {
             self.smr_written[idx] = true;
             if valid_bit != 0 && self.tlb_unknown && (self.gr0.cr0 & 0x1) == 0 {
                 self.stage1_tlb.record_hazard_fmt(format_args!(
-                    "Stream match register {idx} made valid ({val:#x}) while the TLB holds unknown contents: nothing has invalidated it since translation stopped"
+                    "Stream match register {idx} made valid ({val:#x}) while the TLB holds unknown \
+                     contents: nothing has invalidated it since translation stopped"
                 ));
             }
             if valid_bit != 0 {
@@ -1911,7 +2321,7 @@ impl SimSmmuV2 {
         }
         if (0xc00..0xc00 + 4 * 128).contains(&offset) && offset.is_multiple_of(4) {
             let idx = ((offset - 0xc00) / 4) as usize;
-            if idx >= self.cfg.num_smrg as usize {
+            if idx >= num_smrg {
                 self.unmodelled(
                     "write to unimplemented S2CR beyond NUMSMRG:",
                     "GR0",
@@ -1931,29 +2341,24 @@ impl SimSmmuV2 {
     }
 
     fn read_gr1_32(&mut self, offset: u64) -> u32 {
+        let num_cb = (self.cfg.num_cb as usize).min(MAX_SIM_CONTEXT_BANKS);
         if offset < 0x400 && offset.is_multiple_of(4) {
             let idx = (offset / 4) as usize;
-            if idx >= self.cfg.num_cb as usize {
-                self.unmodelled("read of unimplemented CBAR beyond NUMCB:", "GR1", offset, 0);
-                return 0;
+            if idx < num_cb {
+                return self.gr1.cbar[idx];
             }
-            return self.gr1.cbar[idx];
         }
         if (0x400..0x800).contains(&offset) && offset.is_multiple_of(4) {
             let idx = ((offset - 0x400) / 4) as usize;
-            if idx >= self.cfg.num_cb as usize {
-                self.unmodelled("read of unimplemented CBFRSYNRA beyond NUMCB:", "GR1", offset, 0);
-                return 0;
+            if idx < num_cb {
+                return self.gr1.cbfrsynra[idx];
             }
-            return self.gr1.cbfrsynra[idx];
         }
         if (0x800..0xc00).contains(&offset) && offset.is_multiple_of(4) {
             let idx = ((offset - 0x800) / 4) as usize;
-            if idx >= self.cfg.num_cb as usize {
-                self.unmodelled("read of unimplemented CBA2R beyond NUMCB:", "GR1", offset, 0);
-                return 0;
+            if idx < num_cb {
+                return self.gr1.cba2r[idx];
             }
-            return self.gr1.cba2r[idx];
         }
         self.unmodelled("32-bit read of", "GR1", offset, 0);
         0
@@ -1985,57 +2390,40 @@ impl SimSmmuV2 {
         });
         if let Some(i) = routed {
             self.stage1_tlb.record_hazard_fmt(format_args!(
-                "{what} of context bank {idx} written while the bank is translating and stream match register {i} still routes to it: a transaction in progress could be handled with part of the old configuration and part of the new"
+                "{what} of context bank {idx} written while the bank is translating and stream \
+                 match register {i} still routes to it: a transaction in progress could be handled \
+                 with part of the old configuration and part of the new"
             ));
         }
     }
 
     fn write_gr1_32(&mut self, offset: u64, val: u32) {
+        let num_cb = (self.cfg.num_cb as usize).min(MAX_SIM_CONTEXT_BANKS);
         if offset < 0x400 && offset.is_multiple_of(4) {
             let idx = (offset / 4) as usize;
-            if idx >= self.cfg.num_cb as usize {
-                self.unmodelled(
-                    "write to unimplemented CBAR beyond NUMCB:",
-                    "GR1",
-                    offset,
-                    val as u64,
-                );
+            if idx < num_cb {
+                self.check_live_reconfiguration(idx, "CBAR");
+                self.gr1.cbar[idx] = val;
+                self.sync_cb_to_stage1_tlb(idx as u32);
+                self.check_routing("a write to CBAR");
                 return;
             }
-            self.check_live_reconfiguration(idx, "CBAR");
-            self.gr1.cbar[idx] = val;
-            self.check_routing("a write to CBAR");
-            return;
         }
         if (0x400..0x800).contains(&offset) && offset.is_multiple_of(4) {
             let idx = ((offset - 0x400) / 4) as usize;
-            if idx >= self.cfg.num_cb as usize {
-                self.unmodelled(
-                    "write to unimplemented CBFRSYNRA beyond NUMCB:",
-                    "GR1",
-                    offset,
-                    val as u64,
-                );
+            if idx < num_cb {
+                self.gr1.cbfrsynra[idx] = val;
                 return;
             }
-            self.gr1.cbfrsynra[idx] = val;
-            return;
         }
         if (0x800..0xc00).contains(&offset) && offset.is_multiple_of(4) {
             let idx = ((offset - 0x800) / 4) as usize;
-            if idx >= self.cfg.num_cb as usize {
-                self.unmodelled(
-                    "write to unimplemented CBA2R beyond NUMCB:",
-                    "GR1",
-                    offset,
-                    val as u64,
-                );
+            if idx < num_cb {
+                self.check_live_reconfiguration(idx, "CBA2R");
+                self.gr1.cba2r[idx] = val;
+                self.sync_cb_to_stage1_tlb(idx as u32);
                 return;
             }
-            self.check_live_reconfiguration(idx, "CBA2R");
-            self.gr1.cba2r[idx] = val;
-            self.sync_cb_to_stage1_tlb(idx as u32);
-            return;
         }
         self.unmodelled("32-bit write to", "GR1", offset, val as u64);
     }
@@ -2108,7 +2496,9 @@ impl SimSmmuV2 {
                     && (self.cbs[idx].tcr & (1 << 7)) == 0
                 {
                     self.stage1_tlb.record_hazard_fmt(format_args!(
-                        "Context bank {idx} enabled (SCTLR {val:#x}) with a table walk enabled before the TLB was emptied on the way back from power-off: whoever owns its tables has been changing them with the invalidations dropped"
+                        "Context bank {idx} enabled (SCTLR {val:#x}) with a table walk enabled \
+                         before the TLB was emptied on the way back from power-off: whoever owns \
+                         its tables has been changing them with the invalidations dropped"
                     ));
                 }
                 self.cbs[idx].sctlr = val;
@@ -2125,7 +2515,9 @@ impl SimSmmuV2 {
             0x010 => {
                 // TCR2: verify HA (bit 10) and HD (bit 11) are 0 (hardware PTE updates disabled).
                 if (val & ((1u32 << 10) | (1u32 << 11))) != 0 {
-                    self.stage1_tlb.record_hazard("Context Bank wrote non-zero TCR2.HA/HD");
+                    self.stage1_tlb.record_hazard_fmt(format_args!(
+                        "Context Bank {cb_ndx} wrote non-zero TCR2.HA/HD (val={val:#x})"
+                    ));
                 }
                 self.check_live_reconfiguration(idx, "TCR2");
                 self.cbs[idx].tcr2 = val;
@@ -2174,21 +2566,17 @@ impl SimSmmuV2 {
             0x610 => {
                 // TLBIASID
                 let asid = (val & 0xffff) as u16;
+                let vmid = (self.gr1.cbar[idx] & 0xff) as u16;
                 self.check_tlbi_asid(idx, asid);
-                self.stage1_tlb.queue_inval_asid(cb_ndx, asid);
+                self.stage1_tlb.queue_inval_asid(cb_ndx, vmid, asid);
             }
             0x618 => {
                 // TLBIALL takes no argument. For a non-secure stage 1 context it "only has to
                 // apply to TLB entries associated with the VMID" of the context bank (IHI
-                // 0062D.c section 16.5.30), so the least a driver can rely on is: every entry of
-                // every context bank which shares this bank's VMID (CBAR bits [7:0]).
-                let vmid = self.gr1.cbar[idx] & 0xff;
-                for other in 0..(self.cfg.num_cb as usize) {
-                    if (self.gr1.cbar[other] & 0xff) == vmid {
-                        let asid = self.effective_asid(other);
-                        self.stage1_tlb.queue_inval_asid(cb_ndx, asid);
-                    }
-                }
+                // 0062D.c section 16.5.30), covering both current and retired ASIDs under this
+                // bank's VMID (CBAR bits [7:0]).
+                let vmid = (self.gr1.cbar[idx] & 0xff) as u16;
+                self.stage1_tlb.queue_inval_vmid(cb_ndx, vmid);
             }
             0x7f0 => {
                 // TLBSYNC
@@ -2234,6 +2622,7 @@ impl SimSmmuV2 {
             0x020 => {
                 self.check_live_reconfiguration(idx, "TTBR0");
                 self.cbs[idx].ttbr0 = val;
+                self.cb_ttbr0_pre_enable[idx] = (val & VALID_ADDR_MASK) != 0;
                 self.sync_cb_to_stage1_tlb(cb_ndx);
             }
             0x028 => {
@@ -2250,32 +2639,33 @@ impl SimSmmuV2 {
             0x600 => {
                 // TLBIVA_AArch64: bits [63:48] = ASID, bits [43:0] = VA[55:12].
                 let asid = (val >> 48) as u16;
+                let vmid = (self.gr1.cbar[idx] & 0xff) as u16;
                 let va = (val & 0x0000_0fff_ffff_ffff) << 12;
                 self.check_tlbi_asid(idx, asid);
-                self.stage1_tlb.queue_inval_va(cb_ndx, asid, va);
+                self.stage1_tlb.queue_inval_va(cb_ndx, vmid, asid, va);
             }
             0x620 => {
                 // TLBIVAL_AArch64: as TLBIVA, but only the last level entry is invalidated.
                 let asid = (val >> 48) as u16;
+                let vmid = (self.gr1.cbar[idx] & 0xff) as u16;
                 let va = (val & 0x0000_0fff_ffff_ffff) << 12;
                 self.check_tlbi_asid(idx, asid);
-                self.stage1_tlb.queue_inval_va_leaf(cb_ndx, asid, va);
+                self.stage1_tlb.queue_inval_va_leaf(cb_ndx, vmid, asid, va);
             }
             _ => self.unmodelled("64-bit write to", "context bank", offset, val),
         }
     }
+}
 
+impl SimSmmuV2 {
     /// 32-bit MMIO read callback registered with `host_env`.
     ///
     /// # Safety
     /// `ctx` must be a valid, non-null pointer to an active `SimSmmuV2`.
     unsafe extern "C" fn mmio_read32_cb(ctx: *mut c_void, offset: u64) -> u32 {
-        // SAFETY: `ctx` was registered by `SimSmmuV2::activate` and points to a valid
-        // `SimSmmuV2`.
-        unsafe {
-            let this = &mut *ctx.cast::<Self>();
-            if this.note_access(offset, false) { this.read32(offset) } else { 0 }
-        }
+        // SAFETY: `ctx` was registered by `SimSmmuV2::activate` and points to a pinned `SimSmmuV2`.
+        let this = unsafe { &*ctx.cast::<Self>() };
+        this.with_state_mut(|s| if s.note_access(offset, false) { s.read32(offset) } else { 0 })
     }
 
     /// 32-bit MMIO write callback registered with `host_env`.
@@ -2283,14 +2673,13 @@ impl SimSmmuV2 {
     /// # Safety
     /// `ctx` must be a valid, non-null pointer to an active `SimSmmuV2`.
     unsafe extern "C" fn mmio_write32_cb(ctx: *mut c_void, offset: u64, val: u32) {
-        // SAFETY: `ctx` was registered by `SimSmmuV2::activate` and points to a valid
-        // `SimSmmuV2`.
-        unsafe {
-            let this = &mut *ctx.cast::<Self>();
-            if this.note_access(offset, true) {
-                this.write32(offset, val);
+        // SAFETY: `ctx` was registered by `SimSmmuV2::activate` and points to a pinned `SimSmmuV2`.
+        let this = unsafe { &*ctx.cast::<Self>() };
+        this.with_state_mut(|s| {
+            if s.note_access(offset, true) {
+                s.write32(offset, val);
             }
-        }
+        });
     }
 
     /// 64-bit MMIO read callback registered with `host_env`.
@@ -2298,12 +2687,9 @@ impl SimSmmuV2 {
     /// # Safety
     /// `ctx` must be a valid, non-null pointer to an active `SimSmmuV2`.
     unsafe extern "C" fn mmio_read64_cb(ctx: *mut c_void, offset: u64) -> u64 {
-        // SAFETY: `ctx` was registered by `SimSmmuV2::activate` and points to a valid
-        // `SimSmmuV2`.
-        unsafe {
-            let this = &mut *ctx.cast::<Self>();
-            if this.note_access(offset, false) { this.read64(offset) } else { 0 }
-        }
+        // SAFETY: `ctx` was registered by `SimSmmuV2::activate` and points to a pinned `SimSmmuV2`.
+        let this = unsafe { &*ctx.cast::<Self>() };
+        this.with_state_mut(|s| if s.note_access(offset, false) { s.read64(offset) } else { 0 })
     }
 
     /// 64-bit MMIO write callback registered with `host_env`.
@@ -2311,14 +2697,13 @@ impl SimSmmuV2 {
     /// # Safety
     /// `ctx` must be a valid, non-null pointer to an active `SimSmmuV2`.
     unsafe extern "C" fn mmio_write64_cb(ctx: *mut c_void, offset: u64, val: u64) {
-        // SAFETY: `ctx` was registered by `SimSmmuV2::activate` and points to a valid
-        // `SimSmmuV2`.
-        unsafe {
-            let this = &mut *ctx.cast::<Self>();
-            if this.note_access(offset, true) {
-                this.write64(offset, val);
+        // SAFETY: `ctx` was registered by `SimSmmuV2::activate` and points to a pinned `SimSmmuV2`.
+        let this = unsafe { &*ctx.cast::<Self>() };
+        this.with_state_mut(|s| {
+            if s.note_access(offset, true) {
+                s.write64(offset, val);
             }
-        }
+        });
     }
 
     /// Page-table entry write observer callback registered with `host_env`.
@@ -2333,19 +2718,11 @@ impl SimSmmuV2 {
         new_val: u64,
         level: u32,
     ) {
-        // SAFETY: `ctx` was registered by `SimSmmuV2::activate` and points to a valid
-        // `SimSmmuV2`.
-        unsafe {
-            let this = &mut *ctx.cast::<Self>();
-            this.stage1_tlb.on_pte_write(
-                &this.phys_mem,
-                page_pa,
-                entry_idx,
-                old_val,
-                new_val,
-                level,
-            );
-        }
+        // SAFETY: `ctx` was registered by `SimSmmuV2::activate` and points to a pinned `SimSmmuV2`.
+        let this = unsafe { &*ctx.cast::<Self>() };
+        this.with_state_mut(|s| {
+            s.stage1_tlb.on_pte_write(&s.phys_mem, page_pa, entry_idx, old_val, new_val, level);
+        });
     }
 
     /// CPU cache clean observer callback registered with `host_env`.
@@ -2358,15 +2735,14 @@ impl SimSmmuV2 {
         offset: usize,
         size: usize,
     ) {
-        // SAFETY: `ctx` was registered by `SimSmmuV2::activate` and points to a valid
-        // `SimSmmuV2`.
-        unsafe {
-            let this = &mut *ctx.cast::<Self>();
-            if this.phys_mem.is_page_allocated(page_pa) {
-                this.phys_mem.on_cache_clean();
-                this.stage1_tlb.on_cache_clean(&this.phys_mem, page_pa + (offset as u64), size);
+        // SAFETY: `ctx` was registered by `SimSmmuV2::activate` and points to a pinned `SimSmmuV2`.
+        let this = unsafe { &*ctx.cast::<Self>() };
+        this.with_state_mut(|s| {
+            if s.phys_mem.is_page_allocated(page_pa) {
+                s.phys_mem.on_cache_clean();
+                s.stage1_tlb.on_cache_clean(&s.phys_mem, page_pa + (offset as u64), size);
             }
-        }
+        });
     }
 
     /// Physical page free observer callback registered with `host_env`.
@@ -2374,12 +2750,16 @@ impl SimSmmuV2 {
     /// # Safety
     /// `ctx` must be a valid, non-null pointer to an active `SimSmmuV2`.
     unsafe extern "C" fn pmm_on_page_free_cb(ctx: *mut c_void, page_pa: u64) {
-        // SAFETY: `ctx` was registered by `SimSmmuV2::activate` and points to a valid
-        // `SimSmmuV2`.
-        unsafe {
-            let this = &mut *ctx.cast::<Self>();
-            this.stage1_tlb.on_page_free(&mut this.phys_mem, page_pa);
-        }
+        // SAFETY: `ctx` was registered by `SimSmmuV2::activate` and points to a pinned `SimSmmuV2`.
+        let this = unsafe { &*ctx.cast::<Self>() };
+        this.with_state_mut(|s| {
+            for (i, cb) in s.cbs.iter().enumerate() {
+                if (cb.ttbr0 & VALID_ADDR_MASK) == page_pa {
+                    s.cb_ttbr0_pre_enable[i] = false;
+                }
+            }
+            s.stage1_tlb.on_page_free(&mut s.phys_mem, page_pa);
+        });
     }
 
     /// Observer of the driver's translation table page caches, registered with `host_env`.
@@ -2387,14 +2767,28 @@ impl SimSmmuV2 {
     /// # Safety
     /// `ctx` must be a valid, non-null pointer to an active `SimSmmuV2`.
     unsafe extern "C" fn table_cache_cb(ctx: *mut c_void, event: u32, page_pa: u64, cache: usize) {
-        // SAFETY: `ctx` was registered by `SimSmmuV2::activate` and points to a valid model.
-        let tlb = unsafe { &mut (*ctx.cast::<Self>()).stage1_tlb };
-        match event {
-            e if e == TableCacheEvent::Retired as u32 => tlb.on_table_retired(page_pa, cache),
-            e if e == TableCacheEvent::Reused as u32 => tlb.on_table_reused(page_pa, cache),
-            e if e == TableCacheEvent::Trim as u32 => tlb.on_table_cache_trim(cache),
+        // SAFETY: `ctx` was registered by `SimSmmuV2::activate` and points to a pinned `SimSmmuV2`.
+        let this = unsafe { &*ctx.cast::<Self>() };
+        this.with_state_mut(|s| match event {
+            e if e == TableCacheEvent::Retired as u32 => {
+                for (i, cb) in s.cbs.iter().enumerate() {
+                    if (cb.ttbr0 & VALID_ADDR_MASK) == page_pa {
+                        s.cb_ttbr0_pre_enable[i] = false;
+                    }
+                }
+                s.stage1_tlb.on_table_retired(page_pa, cache)
+            }
+            e if e == TableCacheEvent::Reused as u32 => {
+                for (i, cb) in s.cbs.iter().enumerate() {
+                    if (cb.ttbr0 & VALID_ADDR_MASK) == page_pa {
+                        s.cb_ttbr0_pre_enable[i] = false;
+                    }
+                }
+                s.stage1_tlb.on_table_reused(page_pa, cache)
+            }
+            e if e == TableCacheEvent::Trim as u32 => s.stage1_tlb.on_table_cache_trim(cache),
             _ => unreachable!("unexpected TableCacheEvent: {event}"),
-        }
+        });
     }
 
     /// Observer of the last pin of a page being released, registered with `host_env`.
@@ -2402,11 +2796,11 @@ impl SimSmmuV2 {
     /// # Safety
     /// `ctx` must be a valid, non-null pointer to an active `SimSmmuV2`.
     unsafe extern "C" fn pmm_on_page_unpinned_cb(ctx: *mut c_void, page_pa: u64) {
-        // SAFETY: `ctx` was registered by `SimSmmuV2::activate` and points to a valid
-        // `SimSmmuV2`.
-        unsafe {
-            (*ctx.cast::<Self>()).stage1_tlb.on_page_unpinned(page_pa);
-        }
+        // SAFETY: `ctx` was registered by `SimSmmuV2::activate` and points to a pinned `SimSmmuV2`.
+        let this = unsafe { &*ctx.cast::<Self>() };
+        this.with_state_mut(|s| {
+            s.stage1_tlb.on_page_unpinned(page_pa);
+        });
     }
 
     /// Physical page allocation observer callback registered with `host_env`.
@@ -2414,86 +2808,86 @@ impl SimSmmuV2 {
     /// # Safety
     /// `ctx` must be a valid, non-null pointer to an active `SimSmmuV2`.
     unsafe extern "C" fn pmm_on_page_alloc_cb(ctx: *mut c_void, page_pa: u64) {
-        // SAFETY: `ctx` was registered by `SimSmmuV2::activate` and points to a valid
-        // `SimSmmuV2`.
-        unsafe {
-            let this = &mut *ctx.cast::<Self>();
-            this.phys_mem.on_page_alloc(page_pa);
-        }
+        // SAFETY: `ctx` was registered by `SimSmmuV2::activate` and points to a pinned `SimSmmuV2`.
+        let this = unsafe { &*ctx.cast::<Self>() };
+        this.with_state_mut(|s| {
+            s.phys_mem.on_page_alloc(page_pa);
+        });
     }
 
     /// Reads `GR0_sCR0`.
     #[inline]
-    pub const fn read_gr0_cr0(&self) -> u32 {
-        self.gr0.cr0
+    pub fn read_gr0_cr0(&self) -> u32 {
+        self.with_state(|s| s.gr0.cr0)
     }
 
     /// Reads `GR0_SMR[idx]`.
     #[inline]
-    pub const fn read_gr0_smr(&self, idx: u32) -> u32 {
-        self.gr0.smr[idx as usize]
+    pub fn read_gr0_smr(&self, idx: u32) -> u32 {
+        self.with_state(|s| s.gr0.smr[idx as usize])
     }
 
     /// Reads `GR0_S2CR[idx]`.
     #[inline]
-    pub const fn read_gr0_s2cr(&self, idx: u32) -> u32 {
-        self.gr0.s2cr[idx as usize]
+    pub fn read_gr0_s2cr(&self, idx: u32) -> u32 {
+        self.with_state(|s| s.gr0.s2cr[idx as usize])
     }
 
     /// Reads `GR0_sGFSR`.
     #[inline]
-    pub const fn read_gr0_gfsr(&self) -> u32 {
-        self.gr0.gfsr
+    pub fn read_gr0_gfsr(&self) -> u32 {
+        self.with_state(|s| s.gr0.gfsr)
     }
 
     /// Reads `GR1_CBAR[cb_idx]`.
     #[inline]
-    pub const fn read_gr1_cbar(&self, cb_idx: u32) -> u32 {
-        self.gr1.cbar[cb_idx as usize]
+    pub fn read_gr1_cbar(&self, cb_idx: u32) -> u32 {
+        self.with_state(|s| s.gr1.cbar[cb_idx as usize])
     }
 
     /// Reads `GR1_CBA2R[cb_idx]`.
     #[inline]
-    pub const fn read_gr1_cba2r(&self, cb_idx: u32) -> u32 {
-        self.gr1.cba2r[cb_idx as usize]
+    pub fn read_gr1_cba2r(&self, cb_idx: u32) -> u32 {
+        self.with_state(|s| s.gr1.cba2r[cb_idx as usize])
     }
 
     /// Reads `CB_SCTLR` for `cb_idx`.
     #[inline]
-    pub const fn read_cb_sctlr(&self, cb_idx: u32) -> u32 {
-        self.cbs[cb_idx as usize].sctlr
+    pub fn read_cb_sctlr(&self, cb_idx: u32) -> u32 {
+        self.with_state(|s| s.cbs[cb_idx as usize].sctlr)
     }
 
     /// Reads `CB_TCR` for `cb_idx`.
     #[inline]
-    pub const fn read_cb_tcr(&self, cb_idx: u32) -> u32 {
-        self.cbs[cb_idx as usize].tcr
+    pub fn read_cb_tcr(&self, cb_idx: u32) -> u32 {
+        self.with_state(|s| s.cbs[cb_idx as usize].tcr)
     }
 
     /// Reads `CB_TCR2` for `cb_idx`.
     #[inline]
-    pub const fn read_cb_tcr2(&self, cb_idx: u32) -> u32 {
-        self.cbs[cb_idx as usize].tcr2
+    pub fn read_cb_tcr2(&self, cb_idx: u32) -> u32 {
+        self.with_state(|s| s.cbs[cb_idx as usize].tcr2)
     }
 
     /// Reads `CB_TTBR0` for `cb_idx`.
     #[inline]
-    pub const fn read_cb_ttbr0(&self, cb_idx: u32) -> u64 {
-        self.cbs[cb_idx as usize].ttbr0
+    pub fn read_cb_ttbr0(&self, cb_idx: u32) -> u64 {
+        self.with_state(|s| s.cbs[cb_idx as usize].ttbr0)
     }
 
     /// Reads `CB_FSR` for `cb_idx`.
     #[inline]
-    pub const fn read_cb_fsr(&self, cb_idx: u32) -> u32 {
-        self.cbs[cb_idx as usize].fsr
+    pub fn read_cb_fsr(&self, cb_idx: u32) -> u32 {
+        self.with_state(|s| s.cbs[cb_idx as usize].fsr)
     }
 }
 
 impl Drop for SimSmmuV2 {
     fn drop(&mut self) {
+        let ctx = core::ptr::from_ref(self).cast_mut().cast();
         SmmuEnv::host_clear_test_hooks();
-        SmmuEnv::host_unregister_mmio_handler(self.mmio_phys_base);
-        SmmuEnv::host_unregister_pmm_observers();
+        SmmuEnv::host_unregister_mmio_handler_for_ctx(self.mmio_phys_base, ctx);
+        SmmuEnv::host_unregister_pmm_observers_for_ctx(ctx);
     }
 }
 
@@ -2526,8 +2920,8 @@ impl Drop for PendingUnpinPmt {
 /// Native Rust [`SmmuUnderTest`] harness driving `v2::SmmuV2`, `v2::SmmuV2Bti`, and `v2::SmmuV2Pmt`
 /// against an owned [`SimSmmuV2`] and [`AbstractIommuSpec`].
 pub struct RustSmmuV2Harness {
-    pub hw: kalloc::Box<SimSmmuV2>,
-    pub spec: kalloc::Box<AbstractIommuSpec>,
+    hw: std::rc::Rc<core::pin::Pin<kalloc::Box<SimSmmuV2>>>,
+    spec: std::rc::Rc<core::cell::RefCell<kalloc::Box<AbstractIommuSpec>>>,
     in_driver_call: std::rc::Rc<core::cell::Cell<bool>>,
     smmu: Option<RefPtr<SmmuV2>>,
     fetched_smmu: Option<RefPtr<SmmuV2>>,
@@ -2547,6 +2941,15 @@ pub struct RustSmmuV2Harness {
     // The most `boot_off_ops` has been when an SMMU was first powered. Not cleared by a reset.
     most_boot_off_ops: u32,
     power_cycle_failed: bool,
+}
+
+impl core::fmt::Debug for RustSmmuV2Harness {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("RustSmmuV2Harness")
+            .field("hw_use", &self.hw_use)
+            .field("smmu_created", &self.smmu.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 /// Something a test has done inside a driver operation, at a point of its choosing, as another
@@ -2570,98 +2973,76 @@ pub enum Injected {
     ExpectInterruptInFlight(u32),
 }
 
-/// The parts of a harness which an injected operation uses. Both are heap allocations of their
-/// own, which is what lets something running inside one of the harness's operations use them:
-/// the operation itself is in the middle of a call into the driver, and is not using either.
-#[derive(Clone, Copy)]
-struct InjectionParts {
-    // Safety invariant: valid for the lifetime of the owning `RustSmmuV2Harness` and only
-    // dereferenced while `in_driver_call` is true (so no harness borrow of `hw` is live).
-    hw: *mut SimSmmuV2,
-    // Safety invariant: valid for the lifetime of the owning `RustSmmuV2Harness` and only
-    // dereferenced while `in_driver_call` is true (so no harness borrow of `spec` is live).
-    spec: *mut AbstractIommuSpec,
-}
-
 zr::static_assert!(MAX_SIM_CONTEXT_BANKS <= u128::BITS as usize);
 
-impl InjectionParts {
-    /// Latches a context fault on `stream_id`'s bank and takes its interrupt handler.
-    ///
-    /// # Safety
-    ///
-    /// The harness `self` came from must be alive, its model must be active, and nothing else may
-    /// hold a reference to `self.hw` while this call runs.
-    unsafe fn context_fault(self, stream_id: u16) -> bool {
-        // SAFETY: Caller guarantees `self.hw` is valid and unaliased.
-        let hw = unsafe { &mut *self.hw };
-        let Some(cb) = hw.find_context_bank_for_stream_id(stream_id) else {
-            return false;
-        };
-        if (cb as usize) >= (hw.cfg.num_cb as usize).min(MAX_SIM_CONTEXT_BANKS) {
-            return false;
-        }
-        // FSR.TF (bit 1), a recognizable fault address, and an arbitrary non-zero FSYNR0.
-        hw.latch_context_fault(cb as usize, 0x2, 0xbad0_0000, 0x1, stream_id);
-        (hw.take_pending_context_interrupts() & (1u128 << cb)) != 0
+fn trigger_context_fault_on(hw: &SimSmmuV2, stream_id: u16) -> bool {
+    let Some(cb) = hw.find_context_bank_for_stream_id(stream_id) else {
+        return false;
+    };
+    if (cb as usize) >= hw.with_state(SimSmmuV2State::effective_num_cb) {
+        return false;
     }
+    // FSR.TF (bit 1), a recognizable fault address, and an arbitrary non-zero FSYNR0.
+    hw.latch_context_fault(cb as usize, 0x2, 0xbad0_0000, 0x1, stream_id);
+    (hw.take_pending_context_interrupts() & (1u128 << cb)) != 0
+}
 
-    /// Runs the driver's fault worker and updates `self.spec` for any banks whose fault was consumed.
-    ///
-    /// # Safety
-    ///
-    /// The harness `self` came from must be alive, its model must be active, and nothing else may
-    /// hold a reference to `self.hw` or `self.spec` while this call runs.
-    unsafe fn run_fault_worker(self) {
-        // SAFETY: Caller guarantees `self.hw` and `self.spec` are valid and unaliased.
-        let (hw, spec) = unsafe { (&mut *self.hw, &mut *self.spec) };
-        let mut with_fault = hw.run_fault_worker();
-        // The worker puts the BTI which holds a bank into its fault state if the bank had a
-        // fault to deliver, and only then.
-        while with_fault != 0 {
-            let cb = with_fault.trailing_zeros();
-            with_fault &= with_fault - 1;
-            spec.set_bti_fault_by_context(cb, |sid| {
-                u16::try_from(sid).ok().and_then(|s| hw.find_context_bank_for_stream_id(s))
-            });
-        }
+fn run_fault_worker_on(hw: &SimSmmuV2, spec: &core::cell::RefCell<kalloc::Box<AbstractIommuSpec>>) {
+    let mut with_fault = hw.run_fault_worker();
+    // Defer borrowing `spec` until after `hw.run_fault_worker()` returns so any nested hook
+    // running inside the worker cannot overlap with a `RefCell` borrow.
+    let mut spec = spec.borrow_mut();
+    // The worker puts the BTI which holds a bank into its fault state if the bank had a
+    // fault to deliver, and only then.
+    while with_fault != 0 {
+        let cb = with_fault.trailing_zeros();
+        with_fault &= with_fault - 1;
+        spec.set_bti_fault_by_context(cb, |sid| {
+            u16::try_from(sid).ok().and_then(|s| hw.find_context_bank_for_stream_id(s))
+        });
     }
 }
 
 impl RustSmmuV2Harness {
+    /// Returns a shared reference to the pinned [`SimSmmuV2`] hardware model.
+    #[inline]
+    pub fn hw(&self) -> &SimSmmuV2 {
+        self.hw.as_ref().as_ref().get_ref()
+    }
+
+    /// Returns a shared borrow of the [`AbstractIommuSpec`].
+    #[inline]
+    pub fn spec(&self) -> core::cell::Ref<'_, AbstractIommuSpec> {
+        core::cell::Ref::map(self.spec.borrow(), |b| &**b)
+    }
+
+    /// Returns a mutable borrow of the [`AbstractIommuSpec`].
+    #[inline]
+    pub fn spec_mut(&mut self) -> core::cell::RefMut<'_, AbstractIommuSpec> {
+        core::cell::RefMut::map(self.spec.borrow_mut(), |b| &mut **b)
+    }
+
     fn enter_driver_call(&self) -> DriverCallGuard {
         let prev = self.in_driver_call.replace(true);
         DriverCallGuard { in_driver_call: self.in_driver_call.clone(), prev }
-    }
-
-    fn injection_parts(&mut self) -> InjectionParts {
-        InjectionParts { hw: &raw mut *self.hw, spec: &raw mut *self.spec }
     }
 
     /// A device on `stream_id` faults and its context bank's fault interrupt is taken, if it is
     /// enabled: the handler runs and the fault worker does not, until `run_fault_worker`.
     /// Returns whether the handler ran.
     pub fn take_context_fault(&mut self, stream_id: u16) -> bool {
-        let parts = self.injection_parts();
-        self.hw.activate();
         let _driver_call = self.enter_driver_call();
-        // SAFETY: Our own parts, `self.hw` is active, and neither `self.hw` nor `self.spec` is
-        // borrowed here.
-        let taken = unsafe { parts.context_fault(stream_id) };
-        drop(_driver_call);
+        self.hw.activate();
+        let taken = trigger_context_fault_on(self.hw(), stream_id);
         self.hw.deactivate();
         taken
     }
 
     /// Runs the driver's fault worker, as its thread would.
     pub fn run_fault_worker(&mut self) {
-        let parts = self.injection_parts();
-        self.hw.activate();
         let _driver_call = self.enter_driver_call();
-        // SAFETY: Our own parts, `self.hw` is active, and neither `self.hw` nor `self.spec` is
-        // borrowed here.
-        unsafe { parts.run_fault_worker() };
-        drop(_driver_call);
+        self.hw.activate();
+        run_fault_worker_on(self.hw(), &self.spec);
         self.hw.deactivate();
     }
 
@@ -2677,7 +3058,8 @@ impl RustSmmuV2Harness {
     /// runs inside: there is one thread, and either would never return. The host environment
     /// ends the test run if it does not.
     pub fn inject(&mut self, point: TestPoint, skip: u32, op: Injected) {
-        let parts = self.injection_parts();
+        let hw = self.hw.clone();
+        let spec = self.spec.clone();
         let in_driver_call = self.in_driver_call.clone();
         let (what, action): (&'static str, std::boxed::Box<dyn FnOnce()>) = match op {
             Injected::ContextFault(stream_id) => (
@@ -2687,11 +3069,7 @@ impl RustSmmuV2Harness {
                         in_driver_call.get(),
                         "injected hook ran outside an active driver call on its harness"
                     );
-                    // SAFETY: `in_driver_call` is true, so the harness is alive and in a driver
-                    // call with its model active and no harness borrow of `hw`.
-                    unsafe {
-                        parts.context_fault(stream_id);
-                    }
+                    trigger_context_fault_on(hw.as_ref().as_ref().get_ref(), stream_id);
                 }),
             ),
             Injected::RunFaultWorker => (
@@ -2701,9 +3079,7 @@ impl RustSmmuV2Harness {
                         in_driver_call.get(),
                         "injected hook ran outside an active driver call on its harness"
                     );
-                    // SAFETY: `in_driver_call` is true, so the harness is alive and in a driver
-                    // call with its model active and no harness borrow of `hw` or `spec`.
-                    unsafe { parts.run_fault_worker() };
+                    run_fault_worker_on(hw.as_ref().as_ref().get_ref(), &spec);
                 }),
             ),
             Injected::ReleaseQuarantine(bti) => {
@@ -2716,9 +3092,7 @@ impl RustSmmuV2Harness {
                             "injected hook ran outside an active driver call on its harness"
                         );
                         bti_ref.release_quarantine();
-                        // SAFETY: `in_driver_call` is true, so the harness is alive with no
-                        // overlapping borrow of `spec`.
-                        unsafe { (*parts.spec).on_bti_release_quarantine(bti.0) };
+                        spec.borrow_mut().on_bti_release_quarantine(bti.0);
                     }),
                 )
             }
@@ -2734,15 +3108,11 @@ impl RustSmmuV2Harness {
                         );
                         let pmt_ref = pending.0.take().expect("PMT still held");
                         pmt_ref.release_pinned_memory();
-                        // SAFETY: `in_driver_call` is true and no driver call is running here, so
-                        // `spec` is valid and unaliased for this call.
-                        unsafe { (*parts.spec).on_pmt_unpinned(pmt.0) };
+                        spec.borrow_mut().on_pmt_unpinned(pmt.0);
                         pmt_ref.on_dispatcher_zero_handles();
-                        // SAFETY: Same as above.
-                        unsafe { (*parts.spec).on_pmt_zero_handles(pmt.0) };
+                        spec.borrow_mut().on_pmt_zero_handles(pmt.0);
                         drop(pmt_ref);
-                        // SAFETY: Same as above.
-                        unsafe { (*parts.spec).on_pmt_dropped(pmt.0) };
+                        spec.borrow_mut().on_pmt_dropped(pmt.0);
                     }),
                 )
             }
@@ -2756,10 +3126,10 @@ impl RustSmmuV2Harness {
                             "injected hook ran outside an active driver call on its harness"
                         );
                         if !smmu.host_context_irq_in_flight(cb) {
-                            // SAFETY: `in_driver_call` is true and no driver call is running here,
-                            // so `hw` is valid and unaliased for this call.
-                            unsafe { &mut *parts.hw }.stage1_tlb.record_hazard_fmt(format_args!(
-                                "No fault interrupt of context bank {cb} is in flight at {point:?}: a BTI could be shut down under one which has been taken"
+                            hw.record_hazard_fmt(format_args!(
+                                "No fault interrupt of context bank {cb} is in flight \
+                                 at {point:?}: a BTI could be shut down under one which has been \
+                                 taken"
                             ));
                         }
                     }),
@@ -2783,7 +3153,7 @@ impl RustSmmuV2Harness {
             let cb = contexts.trailing_zeros();
             contexts &= contexts - 1;
             let hw = &self.hw;
-            self.spec.set_bti_fault_by_context(cb, |sid| {
+            self.spec.borrow_mut().set_bti_fault_by_context(cb, |sid| {
                 u16::try_from(sid).ok().and_then(|s| hw.find_context_bank_for_stream_id(s))
             });
         }
@@ -2817,8 +3187,8 @@ impl RustSmmuV2Harness {
             spec_uninit.assume_init()
         };
         Ok(Self {
-            hw,
-            spec,
+            hw: std::rc::Rc::new(hw),
+            spec: std::rc::Rc::new(core::cell::RefCell::new(spec)),
             in_driver_call: std::rc::Rc::new(core::cell::Cell::new(false)),
             smmu: None,
             fetched_smmu: None,
@@ -2910,16 +3280,16 @@ impl RustSmmuV2Harness {
     }
 
     fn create_from_boot_data(&mut self) -> Result<(), Status> {
-        let zbi_cfg = *self.hw.zbi_config();
+        let zbi_cfg = self.hw.zbi_config();
         self.hw.activate();
         let _driver_call = self.enter_driver_call();
         let res = SmmuV2::create(&zbi_cfg);
         drop(_driver_call);
         self.hw.deactivate();
         let smmu = res?;
+        let mode = smmu.op_mode();
         self.smmu = Some(smmu);
-        let mode = self.mode();
-        self.spec.on_smmu_created(mode);
+        self.spec.borrow_mut().on_smmu_created(mode);
         self.hw_use = if self.hw.is_powered() && mode != ArmSmmuMode::Disabled {
             HwUse::On
         } else {
@@ -2936,7 +3306,7 @@ impl RustSmmuV2Harness {
         alter: impl FnOnce(&mut DcfgArmSmmuV2Driver),
     ) -> Result<(), Status> {
         self.hw.prepare_zbi_config(&[]);
-        alter(self.hw.zbi_config_mut());
+        self.hw.alter_zbi_config(alter);
         self.create_from_boot_data()
     }
 
@@ -2958,7 +3328,10 @@ impl RustSmmuV2Harness {
     }
 
     fn mode(&self) -> ArmSmmuMode {
-        SmmuEnv::boot_option_smmu_mode(Some(self.hw.mmio_phys_base))
+        self.smmu.as_ref().map_or_else(
+            || SmmuEnv::boot_option_smmu_mode(Some(self.hw.mmio_phys_base())),
+            |smmu| smmu.op_mode(),
+        )
     }
 
     /// Tells the driver to prepare the SMMU for power-off.
@@ -3019,7 +3392,7 @@ impl RustSmmuV2Harness {
         if res.is_ok() {
             if self.awaiting_first_power_on {
                 self.most_boot_off_ops = self.most_boot_off_ops.max(self.boot_off_ops);
-                self.spec.set_enforced_aspace_size(
+                self.spec.borrow_mut().set_enforced_aspace_size(
                     crate::arm_smmu::common::constants::DEFAULT_TTBR0_ADDR_SPACE_SZ,
                 );
             }
@@ -3088,15 +3461,13 @@ impl RustSmmuV2Harness {
     // back. (That a first power-on can fail for want of memory, and be tried again, has a
     // sequence of its own.)
     fn first_power_on(&mut self) {
-        let limit = self.hw.phys_mem.allocation_limit();
-        self.hw.phys_mem.clear_allocation_limit();
+        let limit = self.hw.pmm_allocation_limit();
+        self.hw.pmm_clear_allocation_limit();
         self.hw_power_on();
         if self.reinit_after_power_on().is_err() {
             self.power_cycle_failed = true;
         }
-        if let Some(limit) = limit {
-            self.hw.phys_mem.set_allocation_limit(limit);
-        }
+        self.hw.pmm_store_allocation_limit(limit);
     }
 
     /// Returns the largest number of operations which power cycling has let happen on an SMMU
@@ -3215,7 +3586,7 @@ pub trait SmmuV2UnderTest: SmmuUnderTest {
     fn create_smmu_with_handoff(&mut self, handoff_smrs: &[u32]) -> Result<(), Status>;
 
     /// Attempts to create a duplicate SMMU instance with `handoff_smrs` without replacing the
-    /// active instance (used to verify `ZX_ERR_ALREADY_BOUND`).
+    /// active instance (used to verify `Status::ALREADY_BOUND`).
     fn try_create_duplicate_smmu_with_handoff(
         &mut self,
         handoff_smrs: &[u32],
@@ -3275,17 +3646,17 @@ impl MtHarness for RustSmmuV2Harness {
             return false;
         }
         self.hw.activate();
-        self.hw.stage1_tlb.set_mid_operation(true);
+        self.hw.set_mid_operation(true);
         true
     }
 
     fn mt_end(&mut self) {
-        self.hw.stage1_tlb.set_mid_operation(false);
+        self.hw.set_mid_operation(false);
         self.hw.deactivate();
     }
 
     fn mt_spec(&mut self) -> &mut AbstractIommuSpec {
-        &mut self.spec
+        std::rc::Rc::get_mut(&mut self.spec).expect("no live inject hooks during mt_spec").get_mut()
     }
 
     fn mt_bti(&self, bti: BtiHandle) -> Option<Self::Bti> {
@@ -3297,7 +3668,7 @@ impl MtHarness for RustSmmuV2Harness {
     }
 
     fn mt_bti_slot_free(&self, slot: usize) -> bool {
-        self.btis[slot].is_none()
+        self.btis[slot].is_none() && self.spec.borrow().is_bti_slot_free(slot)
     }
 
     fn mt_store_bti(&mut self, slot: usize, bti: Self::Bti) {
@@ -3321,60 +3692,51 @@ impl MtHarness for RustSmmuV2Harness {
         std::boxed::Box::new(move |bti_id| smmu.create_bti(bti_id))
     }
 
-    fn mt_device(&mut self) -> std::boxed::Box<dyn FnMut(Option<u16>) -> (bool, bool) + Send> {
-        let hw_addr = (&raw mut *self.hw).expose_provenance();
-        // SAFETY: The model is a heap allocation of its own which outlives the round, and the
-        // round's threads, which are the only users of it during the round, run one at a time.
-        // (They reach it in the middle of each other, as an interrupt handler's register
-        // accesses reach it in the middle of `service_pending_interrupts` in any test.)
-        std::boxed::Box::new(move |fault| unsafe {
-            let hw = core::ptr::with_exposed_provenance_mut::<SimSmmuV2>(hw_addr);
+    fn mt_device(&self) -> std::boxed::Box<dyn FnMut(Option<u16>) -> (bool, bool) + Send + '_> {
+        let hw = self.hw();
+        std::boxed::Box::new(move |fault| {
             let out;
             if let Some(stream_id) = fault {
                 // Recorded if the stream is routed to a context bank, and the access is not one
                 // the model answers with a diagnostic of its own.
-                let has_bank = (*hw).find_context_bank_for_stream_id(stream_id).is_some();
+                let has_bank = hw.find_context_bank_for_stream_id(stream_id).is_some();
                 let (res, serviced) =
-                    (*hw).device_access(stream_id, MT_NEVER_MAPPED_IOVA, IOMMU_FLAG_PERM_READ);
+                    hw.device_access(stream_id, MT_NEVER_MAPPED_IOVA, IOMMU_FLAG_PERM_READ);
                 out = (
                     has_bank && is_reported_fault(res.fault),
                     serviced.global || serviced.contexts != 0,
                 );
             } else {
-                let serviced = (*hw).service_pending_interrupts();
+                let serviced = hw.service_pending_interrupts();
                 out = (false, serviced.global || serviced.contexts != 0);
             }
             // (Both end by making the model inactive, which only puts the allocation limit
             // aside.)
-            (*hw).activate();
+            hw.activate();
             out
         })
     }
 
-    fn mt_power(&mut self) -> std::boxed::Box<dyn FnMut(MtPowerStep) -> bool + Send> {
+    fn mt_power(&self) -> std::boxed::Box<dyn FnMut(MtPowerStep) -> bool + Send + '_> {
         let smmu = self.smmu.clone().expect("checked by the caller's `mt_begin`");
-        let hw_addr = (&raw mut *self.hw).expose_provenance();
-        // SAFETY: As in `mt_device`.
-        std::boxed::Box::new(move |step| unsafe {
-            let hw = core::ptr::with_exposed_provenance_mut::<SimSmmuV2>(hw_addr);
-            match step {
-                MtPowerStep::Prepare => {
-                    let ok = smmu.prepare_power_off().is_ok();
-                    if ok {
-                        (*hw).note_driver_stopped();
-                    }
-                    ok
+        let hw = self.hw();
+        std::boxed::Box::new(move |step| match step {
+            MtPowerStep::Prepare => {
+                let ok = smmu.prepare_power_off().is_ok();
+                if ok {
+                    hw.note_driver_stopped();
                 }
-                MtPowerStep::Off => {
-                    (*hw).power_off();
-                    true
-                }
-                MtPowerStep::On => {
-                    (*hw).power_on();
-                    true
-                }
-                MtPowerStep::Reinit => smmu.reinit_after_power_on().is_ok(),
+                ok
             }
+            MtPowerStep::Off => {
+                hw.power_off();
+                true
+            }
+            MtPowerStep::On => {
+                hw.power_on();
+                true
+            }
+            MtPowerStep::Reinit => smmu.reinit_after_power_on().is_ok(),
         })
     }
 
@@ -3427,8 +3789,8 @@ impl SmmuUnderTest for RustSmmuV2Harness {
 
     fn set_boot_option_mode(&mut self, mode_str: &str) {
         SmmuEnv::host_set_boot_option_mode(mode_str);
-        let mode = Self::parse_mode_from_str(mode_str, self.hw.mmio_phys_base);
-        self.spec.set_mode(mode);
+        let mode = Self::parse_mode_from_str(mode_str, self.hw.mmio_phys_base());
+        self.spec.borrow_mut().set_mode(mode);
     }
 
     unsafe fn validate_mode_cstr(&mut self, mode_str: *const c_char) -> bool {
@@ -3447,7 +3809,7 @@ impl SmmuUnderTest for RustSmmuV2Harness {
 
     fn fetch_smmu(&mut self) -> Result<bool, Status> {
         zr::static_assert!(core::mem::size_of::<zx_iommu_desc_arm_smmu_t>() == 8);
-        let desc_bytes = self.hw.mmio_phys_base.to_ne_bytes();
+        let desc_bytes = self.hw.mmio_phys_base().to_ne_bytes();
         self.hw.activate();
         let _driver_call = self.enter_driver_call();
         let res = SmmuV2::fetch(&desc_bytes);
@@ -3477,15 +3839,16 @@ impl SmmuUnderTest for RustSmmuV2Harness {
 
     fn destroy_smmu(&mut self) {
         self.cleanup_handles();
-        self.spec.on_smmu_destroyed();
+        self.spec.borrow_mut().on_smmu_destroyed();
     }
 
     fn create_bti(&mut self, bti_id: u64) -> Result<BtiHandle, Status> {
         if self.smmu.is_none() {
             return Err(Status::BAD_STATE);
         }
-        let free_idx =
-            self.btis.iter().position(|slot| slot.is_none()).ok_or(Status::NO_RESOURCES)?;
+        let free_idx = (0..MAX_MODEL_BTIS)
+            .find(|&idx| self.btis[idx].is_none() && self.spec.borrow().is_bti_slot_free(idx))
+            .ok_or(Status::NO_RESOURCES)?;
 
         let cycling = self.begin_power_cycle();
         self.hw.activate();
@@ -3500,7 +3863,7 @@ impl SmmuUnderTest for RustSmmuV2Harness {
                 let sid_mask = ((bti_id >> 16) & 0x7fff) as u32;
                 let sid_val = ((bti_id & 0x7fff) as u32) & !sid_mask;
                 let canon_bti_id = (u64::from(sid_mask) << 16) | u64::from(sid_val);
-                self.spec.on_bti_created(free_idx, canon_bti_id, sid_val, sid_mask);
+                self.spec.borrow_mut().on_bti_created(free_idx, canon_bti_id, sid_val, sid_mask);
                 Ok(BtiHandle(free_idx))
             }
             Err(status) => Err(status),
@@ -3514,10 +3877,10 @@ impl SmmuUnderTest for RustSmmuV2Harness {
         if let Some((bti_ref, closed)) = self.btis[bti.0].take() {
             if !closed {
                 bti_ref.on_dispatcher_zero_handles();
-                self.spec.on_bti_zero_handles(bti.0);
+                self.spec.borrow_mut().on_bti_zero_handles(bti.0);
             }
             drop(bti_ref);
-            self.spec.on_bti_dropped(bti.0);
+            self.spec.borrow_mut().on_bti_dropped(bti.0);
         }
         drop(_driver_call);
         self.hw.deactivate();
@@ -3530,7 +3893,7 @@ impl SmmuUnderTest for RustSmmuV2Harness {
         let _driver_call = self.enter_driver_call();
         if let Some((bti_ref, _)) = self.btis[bti.0].as_ref() {
             bti_ref.release_quarantine();
-            self.spec.on_bti_release_quarantine(bti.0);
+            self.spec.borrow_mut().on_bti_release_quarantine(bti.0);
         }
         drop(_driver_call);
         self.hw.deactivate();
@@ -3566,16 +3929,17 @@ impl SmmuUnderTest for RustSmmuV2Harness {
         self.btis[bti.0].as_ref().map(|(b, _)| b.bti_id()).unwrap_or(0)
     }
 
-    fn bti_get_name(&mut self, bti: BtiHandle, out_name: &mut [u8; ZX_MAX_NAME_LEN]) {
-        if let Some((bti_ref, _)) = self.btis[bti.0].as_ref() {
-            *out_name = bti_ref.get_name().into_array();
-        }
+    fn bti_get_name(&mut self, bti: BtiHandle) -> [u8; ZX_MAX_NAME_LEN] {
+        self.btis[bti.0]
+            .as_ref()
+            .map(|(bti_ref, _)| bti_ref.get_name().into_array())
+            .unwrap_or([0u8; ZX_MAX_NAME_LEN])
     }
 
     fn bti_set_name(&mut self, bti: BtiHandle, name: &[u8]) {
         if let Some((bti_ref, _)) = self.btis[bti.0].as_ref() {
             bti_ref.set_name(name);
-            self.spec.on_bti_set_name(bti.0, name);
+            self.spec.borrow_mut().on_bti_set_name(bti.0, name);
         }
     }
 
@@ -3615,7 +3979,7 @@ impl SmmuUnderTest for RustSmmuV2Harness {
                 let iova_base = match pmt.query_address(0, PAGE_SIZE as usize) {
                     Ok(q) => q.device_vaddr,
                     Err(status) => {
-                        self.hw.stage1_tlb.record_hazard_fmt(format_args!(
+                        self.hw.record_hazard_fmt(format_args!(
                             "query_address(0, PAGE_SIZE) failed after contiguous map: {status:?}"
                         ));
                         self.pmts[free_pmt_idx] = Some(pmt);
@@ -3623,7 +3987,7 @@ impl SmmuUnderTest for RustSmmuV2Harness {
                     }
                 };
                 self.pmts[free_pmt_idx] = Some(pmt);
-                self.spec.on_pmt_mapped_contiguous(
+                self.spec.borrow_mut().on_pmt_mapped_contiguous(
                     free_pmt_idx,
                     bti.0,
                     iova_base,
@@ -3671,7 +4035,7 @@ impl SmmuUnderTest for RustSmmuV2Harness {
                 let iova_base = match pmt.query_address(0, PAGE_SIZE as usize) {
                     Ok(q) => q.device_vaddr,
                     Err(status) => {
-                        self.hw.stage1_tlb.record_hazard_fmt(format_args!(
+                        self.hw.record_hazard_fmt(format_args!(
                             "query_address(0, PAGE_SIZE) failed after discontiguous map: {status:?}"
                         ));
                         self.pmts[free_pmt_idx] = Some(pmt);
@@ -3681,7 +4045,7 @@ impl SmmuUnderTest for RustSmmuV2Harness {
                 let start_page = (pin_offset / PAGE_SIZE) as usize;
                 let num_pages = (pin_size / PAGE_SIZE) as usize;
                 self.pmts[free_pmt_idx] = Some(pmt);
-                self.spec.on_pmt_mapped_discontiguous(
+                self.spec.borrow_mut().on_pmt_mapped_discontiguous(
                     free_pmt_idx,
                     bti.0,
                     iova_base,
@@ -3713,7 +4077,7 @@ impl SmmuUnderTest for RustSmmuV2Harness {
         let _driver_call = self.enter_driver_call();
         if let Some(pmt_ref) = self.pmts[pmt.0].as_ref() {
             pmt_ref.release_pinned_memory();
-            self.spec.on_pmt_unpinned(pmt.0);
+            self.spec.borrow_mut().on_pmt_unpinned(pmt.0);
         }
         drop(_driver_call);
         self.hw.deactivate();
@@ -3726,9 +4090,9 @@ impl SmmuUnderTest for RustSmmuV2Harness {
         let _driver_call = self.enter_driver_call();
         if let Some(pmt_ref) = self.pmts[pmt.0].take() {
             pmt_ref.on_dispatcher_zero_handles();
-            self.spec.on_pmt_zero_handles(pmt.0);
+            self.spec.borrow_mut().on_pmt_zero_handles(pmt.0);
             drop(pmt_ref);
-            self.spec.on_pmt_dropped(pmt.0);
+            self.spec.borrow_mut().on_pmt_dropped(pmt.0);
         }
         drop(_driver_call);
         self.hw.deactivate();
@@ -3746,45 +4110,43 @@ impl SmmuUnderTest for RustSmmuV2Harness {
     }
 
     fn pmm_set_allocation_limit(&mut self, limit: u64) {
-        self.hw.phys_mem.set_allocation_limit(limit);
-        self.hw.phys_mem.activate_allocation_limit();
+        self.hw.pmm_set_allocation_limit(limit);
     }
 
     fn pmm_clear_allocation_limit(&mut self) {
-        self.hw.phys_mem.clear_allocation_limit();
-        self.hw.phys_mem.activate_allocation_limit();
+        self.hw.pmm_clear_allocation_limit();
     }
 
     fn pmm_allocated_page_count(&self) -> usize {
-        self.hw.phys_mem.allocated_page_count()
+        self.hw.pmm_allocated_page_count()
     }
 
     fn cache_clean_count(&self) -> usize {
-        self.hw.phys_mem.cache_clean_count()
+        self.hw.cache_clean_count()
     }
 
     fn tlb_inval_count(&self) -> usize {
-        self.hw.stage1_tlb.tlb_inval_count()
+        self.hw.tlb_inval_count()
     }
 
     fn tlb_sync_count(&self) -> usize {
-        self.hw.stage1_tlb.tlb_sync_count()
+        self.hw.tlb_sync_count()
     }
 
     fn has_hazard(&self) -> bool {
-        self.hw.stage1_tlb.has_hazard()
+        self.hw.has_hazard()
     }
 
-    fn hazard_reason(&self) -> &str {
-        self.hw.stage1_tlb.hazard_reason()
+    fn hazard_reason(&self) -> std::string::String {
+        self.hw.hazard_reason()
     }
 
     fn hazard_count(&self) -> usize {
-        self.hw.stage1_tlb.hazards().count()
+        self.hw.hazard_count()
     }
 
     fn clear_hazards(&mut self) {
-        self.hw.stage1_tlb.clear_hazard();
+        self.hw.clear_hazard();
     }
 
     fn translate_dma(&mut self, stream_id: u32, iova: u64, perms: u32) -> DmaTranslationResult {
@@ -3796,15 +4158,15 @@ impl SmmuUnderTest for RustSmmuV2Harness {
     }
 
     fn spec_translate_dma(&self, stream_id: u32, iova: u64, perms: u32) -> DmaTranslationResult {
-        self.spec.translate_dma(stream_id, iova, perms)
+        self.spec.borrow().translate_dma(stream_id, iova, perms)
     }
 
     fn spec_expected_bti_aspace_size(&self) -> u64 {
-        self.spec.expected_bti_aspace_size()
+        self.spec.borrow().expected_bti_aspace_size()
     }
 
     fn read_poc_dram64(&self, pa: u64) -> Option<u64> {
-        self.hw.phys_mem.read_poc_dram64(pa)
+        self.hw.read_poc_dram64(pa)
     }
 
     fn verify_invariants(&mut self) -> bool {
@@ -3870,13 +4232,13 @@ impl SmmuUnderTest for RustSmmuV2Harness {
                 return false;
             }
         }
-        if !self.spec.verify_distinct_contexts(|sid| {
+        if !self.spec.borrow().verify_distinct_contexts(|sid| {
             u16::try_from(sid).ok().and_then(|s| self.hw.find_context_bank_for_stream_id(s))
         }) {
             return false;
         }
-        let hw = &mut *self.hw;
-        self.spec.verify_all_mappings(|sid, iova, perms| match u16::try_from(sid) {
+        let hw = self.hw();
+        self.spec.borrow().verify_all_mappings(|sid, iova, perms| match u16::try_from(sid) {
             Ok(s) => hw.translate_dma(s, iova, perms),
             Err(_) => DmaTranslationResult::fault(DmaFaultType::UnmappedStream),
         })
@@ -3918,7 +4280,7 @@ impl SmmuUnderTest for RustSmmuV2Harness {
             *root = Stage1Root {
                 context: cb as u32,
                 enabled: (self.hw.read_cb_sctlr(cb as u32) & 1) != 0,
-                asid: (ttbr0 >> 48) as u16,
+                asid: self.hw.effective_asid(cb),
                 root_pa: ttbr0 & VALID_ADDR_MASK,
             };
         }
@@ -3978,12 +4340,15 @@ impl SmmuV2UnderTest for RustSmmuV2Harness {
     fn reset_with_config(&mut self, mode_str: &str, cfg: SimHardwareConfig) {
         self.cleanup_handles();
         SmmuEnv::host_set_boot_option_mode(mode_str);
-        let mode = Self::parse_mode_from_str(mode_str, self.hw.mmio_phys_base);
-        self.spec.reset(mode);
-        if !cfg.powered_at_boot {
-            // An off-at-boot SMMUv2 starts provisionally capped at the architectural 32-bit
-            // minimum until first power-on probes `IDR2.UBS`.
-            self.spec.set_enforced_aspace_size(1u64 << 32);
+        let mode = Self::parse_mode_from_str(mode_str, self.hw.mmio_phys_base());
+        {
+            let mut spec = self.spec.borrow_mut();
+            spec.reset(mode);
+            if !cfg.powered_at_boot {
+                // An off-at-boot SMMUv2 starts provisionally capped at the architectural 32-bit
+                // minimum until first power-on probes `IDR2.UBS`.
+                spec.set_enforced_aspace_size(1u64 << 32);
+            }
         }
         self.hw.reset_with_config(cfg);
         self.hw_use = HwUse::NotOurs;
@@ -4023,11 +4388,11 @@ impl SmmuV2UnderTest for RustSmmuV2Harness {
     }
 
     fn global_irq_num(&self) -> u32 {
-        self.hw.global_irq_num
+        self.hw.global_irq_num()
     }
 
     fn base_context_irq_num(&self) -> u32 {
-        self.hw.base_context_irq_num
+        self.hw.base_context_irq_num()
     }
 
     fn create_smmu_with_handoff(&mut self, handoff_smrs: &[u32]) -> Result<(), Status> {
@@ -4040,7 +4405,7 @@ impl SmmuV2UnderTest for RustSmmuV2Harness {
         handoff_smrs: &[u32],
     ) -> Result<(), Status> {
         self.hw.prepare_zbi_config(handoff_smrs);
-        let zbi_cfg = *self.hw.zbi_config();
+        let zbi_cfg = self.hw.zbi_config();
         self.hw.activate();
         let _driver_call = self.enter_driver_call();
         let res = SmmuV2::create(&zbi_cfg);
@@ -4100,7 +4465,7 @@ impl SmmuV2UnderTest for RustSmmuV2Harness {
     }
 
     fn is_irq_masked(&mut self, vector: u32) -> bool {
-        SmmuEnv::host_interrupt_mock_select_slot(self.hw.irq_slot);
+        SmmuEnv::host_interrupt_mock_select_slot(self.hw.irq_slot());
         SmmuEnv::host_interrupt_mock_is_masked(vector)
     }
 
@@ -4132,6 +4497,8 @@ const FIXTURE_CB: u32 = 0;
 const FIXTURE_CBAR: u32 = (1 << 16) | (0b1111 << 12) | (0b11 << 8);
 /// `TCR2` as the fixture programs it: `SEP` upstream, 16-bit ASIDs, 48-bit output.
 const FIXTURE_TCR2: u32 = (0b111 << 15) | (1 << 4) | 5;
+/// `TCR` as the fixture programs it: `EPD1`, `T0SZ = 16` (48-bit input).
+const FIXTURE_TCR: u32 = (1 << 23) | 16;
 /// Stream ID used by the detector self-tests.
 const FIXTURE_SID: u16 = 0x0010;
 /// ASID used by the detector self-tests.
@@ -4145,7 +4512,7 @@ const FIXTURE_ASID: u16 = 0x5a00;
 /// driver (which does not make the mistakes), so they program the simulated registers and write
 /// descriptors directly.
 struct DetectorFixture {
-    hw: kalloc::Box<SimSmmuV2>,
+    hw: core::pin::Pin<kalloc::Box<SimSmmuV2>>,
     pages: [Option<SmmuPage>; MAX_FIXTURE_PAGES],
 }
 
@@ -4167,6 +4534,7 @@ impl DetectorFixture {
                 return None;
             }
         };
+        hw.activate();
         // The routing checks depend on the operating mode the driver was asked for.
         SmmuEnv::host_set_boot_option_mode("enforced");
         Some(Self { hw, pages: [None; MAX_FIXTURE_PAGES] })
@@ -4181,6 +4549,7 @@ impl DetectorFixture {
 
     /// Allocates a translation table page which is zero in both the CPU and PoC views.
     fn alloc_table(&mut self) -> u64 {
+        self.hw.activate();
         let page = SmmuEnv::alloc_page(0).expect("fixture page allocation");
         let slot = self.pages.iter_mut().find(|p| p.is_none()).expect("fixture page slot");
         *slot = Some(page);
@@ -4194,6 +4563,7 @@ impl DetectorFixture {
     /// observer.
     fn zero_and_clean(&mut self, table_pa: u64) {
         self.assert_owned(table_pa);
+        self.hw.activate();
         let vaddr = SmmuEnv::paddr_to_physmap(table_pa);
         // SAFETY: `vaddr` is the physmap address of a page owned by this fixture.
         unsafe {
@@ -4212,6 +4582,7 @@ impl DetectorFixture {
     /// Writes descriptor `val` into the CPU view of `table_pa[idx]`, as the driver would.
     fn write(&mut self, table_pa: u64, idx: usize, val: u64, level: u32) {
         self.assert_owned(table_pa);
+        self.hw.activate();
         // SAFETY: `table_pa` is a page owned by this fixture.
         let table = unsafe { table_slice(SmmuEnv::paddr_to_physmap(table_pa)) };
         write_pte(&table[idx], val, level);
@@ -4220,6 +4591,7 @@ impl DetectorFixture {
     /// Cleans the whole of `table_pa` to the PoC.
     fn clean(&mut self, table_pa: u64) {
         self.assert_owned(table_pa);
+        self.hw.activate();
         // SAFETY: This is the physmap address of a page owned by this fixture.
         unsafe {
             SmmuEnv::clean_dcache_range(SmmuEnv::paddr_to_physmap(table_pa), PAGE_SIZE_USIZE);
@@ -4228,6 +4600,7 @@ impl DetectorFixture {
 
     /// Returns `table_pa` to the PMM. The page must already be zero in both views.
     fn free(&mut self, table_pa: u64) {
+        self.hw.activate();
         let slot = self
             .pages
             .iter_mut()
@@ -4245,7 +4618,8 @@ impl DetectorFixture {
         // CBAR: stage 1 with stage 2 bypass, and a stage 2 attribute step which changes nothing.
         self.hw.write_gr1_32(4 * u64::from(FIXTURE_CB), FIXTURE_CBAR);
         self.hw.write_gr1_32(0x800 + 4 * u64::from(FIXTURE_CB), 1); // CBA2R.VA64
-        self.hw.write_cb_32(FIXTURE_CB, 0x010, FIXTURE_TCR2); // TCR2: SEP upstream, 16-bit ASIDs, 48-bit output
+        // TCR2: SEP upstream, 16-bit ASIDs, 48-bit output.
+        self.hw.write_cb_32(FIXTURE_CB, 0x010, FIXTURE_TCR2);
         self.hw.write_cb_32(FIXTURE_CB, 0x038, 0xff); // MAIR0: attribute 0 is normal memory
         self.hw.write_cb_64(FIXTURE_CB, 0x020, (u64::from(FIXTURE_ASID) << 48) | root_pa); // TTBR0
         self.hw.write_cb_32(FIXTURE_CB, 0x030, (1 << 23) | 16); // TCR: EPD1, T0SZ = 16
@@ -4303,12 +4677,12 @@ impl DetectorFixture {
 
     /// Checks that no hazard has been recorded so far.
     fn expect_no_hazard(&mut self, what: &str) -> bool {
-        if self.hw.stage1_tlb.has_hazard() {
+        if self.hw.has_hazard() {
             debug::dprintf!(
                 INFO,
                 "DETECTOR SELF-TEST FAILURE: {}: unexpected hazard: {}\n",
                 what,
-                self.hw.stage1_tlb.hazard_reason()
+                self.hw.hazard_reason()
             );
             return false;
         }
@@ -4317,18 +4691,19 @@ impl DetectorFixture {
 
     /// Checks that a hazard whose text contains `needle` was recorded, then clears all hazards.
     fn expect_hazard(&mut self, what: &str, needle: &str) -> bool {
-        let found = self.hw.stage1_tlb.hazards().contains(needle);
+        let found = self.hw.hazards_contain(needle);
         if !found {
             debug::dprintf!(
                 INFO,
-                "DETECTOR SELF-TEST FAILURE: {}: expected a hazard containing \"{}\" ({} recorded, first: \"{}\")\n",
+                "DETECTOR SELF-TEST FAILURE: {}: expected a hazard containing \"{}\" ({} recorded, \
+                 first: \"{}\")\n",
                 what,
                 needle,
-                self.hw.stage1_tlb.hazards().count(),
-                self.hw.stage1_tlb.hazard_reason()
+                self.hw.hazard_count(),
+                self.hw.hazard_reason()
             );
         }
-        self.hw.stage1_tlb.clear_hazard();
+        self.hw.clear_hazard();
         found
     }
 }
@@ -4441,7 +4816,7 @@ fn detector_table_cache_ordering() -> bool {
     // hazard while `l1` is retired to cache 1.
     SmmuEnv::observe_table_cache(TableCacheEvent::Trim, None, 2);
     SmmuEnv::observe_table_cache(TableCacheEvent::Reused, SmmuEnv::paddr_to_page(other), 2);
-    detector_check!(!f.hw.stage1_tlb.has_hazard());
+    detector_check!(!f.hw.has_hazard());
 
     // Trim before invalidation.
     SmmuEnv::observe_table_cache(TableCacheEvent::Trim, None, 1);
@@ -4826,18 +5201,18 @@ fn detector_unsupported_context_config() -> bool {
     f.hw.write_cb_32(FIXTURE_CB, 0x030, (1 << 23) | 16);
 
     f.hw.write_cb_32(FIXTURE_CB, 0x010, (1 << 10) | FIXTURE_TCR2); // TCR2.HA
-    f.hw.stage1_tlb.clear_hazard();
+    f.hw.clear_hazard();
     detector_check!(!f.hw.verify_quiescent());
     detector_check!(f.expect_hazard("HA set", "hardware translation table updates enabled"));
     f.hw.write_cb_32(FIXTURE_CB, 0x010, FIXTURE_TCR2);
-    f.hw.stage1_tlb.clear_hazard();
+    f.hw.clear_hazard();
 
     // A sign extension position other than "as the upstream bus has it": bit 31, then bit 47.
     for sep in [0b000u32, 0b101] {
         f.hw.write_cb_32(FIXTURE_CB, 0x010, (FIXTURE_TCR2 & !(0b111 << 15)) | (sep << 15));
         detector_check!(f.expect_hazard("SEP names a bit", "TCR2.SEP is not 0b111"));
         f.hw.write_cb_32(FIXTURE_CB, 0x010, FIXTURE_TCR2);
-        f.hw.stage1_tlb.clear_hazard();
+        f.hw.clear_hazard();
     }
 
     // A `CBAR` whose stage 2 attributes are not the weakest: the memory type (zero, as an
@@ -4852,7 +5227,7 @@ fn detector_unsupported_context_config() -> bool {
         detector_check!(f.expect_hazard(what, "strengthens the memory type or shareability"));
         f.hw.write_gr1_32(4 * u64::from(FIXTURE_CB), FIXTURE_CBAR);
         f.hw.write_cb_32(FIXTURE_CB, 0x030, (1 << 23) | 16);
-        f.hw.stage1_tlb.clear_hazard();
+        f.hw.clear_hazard();
     }
     // What leaves the SMMU, by section 2.4: through a translating bank the table's type, here
     // write-back, whatever the device presented; made Device by a `CBAR.MemAttr` of zero.
@@ -4864,7 +5239,7 @@ fn detector_unsupported_context_config() -> bool {
     f.hw.write_cb_32(FIXTURE_CB, 0x030, (1 << 23) | (1 << 7) | 16);
     f.hw.write_gr1_32(4 * u64::from(FIXTURE_CB), FIXTURE_CBAR);
     f.hw.write_cb_32(FIXTURE_CB, 0x030, (1 << 23) | 16);
-    f.hw.stage1_tlb.clear_hazard();
+    f.hw.clear_hazard();
 
     // A bank which a stream is being translated through has its configuration rewritten: the
     // registers which say what kind of bank it is, and its table base. Once its walk has been
@@ -4876,7 +5251,7 @@ fn detector_unsupported_context_config() -> bool {
             if stopped {
                 f.hw.write_cb_32(FIXTURE_CB, 0x030, (1 << 23) | (1 << 7) | 16);
             }
-            f.hw.stage1_tlb.clear_hazard();
+            f.hw.clear_hazard();
             if in_gr1 {
                 let at = offset + 4 * u64::from(FIXTURE_CB);
                 let val = f.hw.read_gr1_32(at);
@@ -4891,7 +5266,7 @@ fn detector_unsupported_context_config() -> bool {
             } else {
                 detector_check!(f.expect_hazard(what, "written while the bank is translating"));
             }
-            f.hw.stage1_tlb.clear_hazard();
+            f.hw.clear_hazard();
         }
     }
 
@@ -4902,7 +5277,7 @@ fn detector_unsupported_context_config() -> bool {
     f.clean(t[0]);
     f.tlbi_asid();
     f.sync();
-    f.hw.stage1_tlb.clear_hazard();
+    f.hw.clear_hazard();
     true
 }
 
@@ -4978,7 +5353,7 @@ fn detector_asid_width() -> bool {
     f.hw.write_cb_32(FIXTURE_CB, 0x010, FIXTURE_TCR2); // TCR2.AS = 1
     // (This fixture pokes `TCR2` of a bank which is in use, which is reported in its own
     // right. That is not what is being looked at here.)
-    f.hw.stage1_tlb.clear_hazard();
+    f.hw.clear_hazard();
     f.tlbi_asid();
     f.sync();
     detector_check!(f.expect_no_hazard("16-bit ASID with AS == 1"));
@@ -4998,26 +5373,26 @@ fn detector_transient_misrouting() -> bool {
     f.hw.write_gr0_32(0x804, (1 << 31) | 0x20); // SMR1: valid, stream 0x20
     detector_check!(f.expect_hazard("SMR valid before S2CR", "bypass-type S2CR"));
     f.hw.write_gr0_32(0x804, 0);
-    f.hw.stage1_tlb.clear_hazard();
+    f.hw.clear_hazard();
 
     // Two valid match registers match the same stream.
     f.hw.write_gr0_32(0xc04, (2 << 24) | FIXTURE_CB);
     f.hw.write_gr0_32(0x804, (1 << 31) | (FIXTURE_SID as u32));
     detector_check!(f.expect_hazard("overlapping SMRs", "match a common stream ID"));
     f.hw.write_gr0_32(0x804, 0);
-    f.hw.stage1_tlb.clear_hazard();
+    f.hw.clear_hazard();
 
     // The context's MMU is switched off while a stream is still routed to it.
     f.hw.write_cb_32(FIXTURE_CB, 0x000, 0);
     detector_check!(f.expect_hazard("SCTLR.M cleared under a live stream", "SCTLR.M is 0"));
     f.hw.write_cb_32(FIXTURE_CB, 0x000, 1);
-    f.hw.stage1_tlb.clear_hazard();
+    f.hw.clear_hazard();
 
     // Unmatched streams are allowed to bypass.
     f.hw.write_gr0_32(0x000, 0);
     detector_check!(f.expect_hazard("USFCFG clear", "USFCFG == 0"));
     f.hw.write_gr0_32(0x000, 1 << 10);
-    f.hw.stage1_tlb.clear_hazard();
+    f.hw.clear_hazard();
     true
 }
 
@@ -5037,6 +5412,21 @@ fn detector_unmodelled_register_access() -> bool {
     detector_check!(f.expect_hazard("unmodelled GR0 write", "unmodelled GR0 register"));
     f.hw.write_gr0_32(0x800 + 4 * 100, 1 << 31); // SMR100, beyond NUMSMRG
     detector_check!(f.expect_hazard("SMR beyond NUMSMRG", "beyond NUMSMRG"));
+    let _ = f.hw.read_gr0_32(0x800 + 4 * 100); // SMR100 read beyond NUMSMRG
+    detector_check!(f.expect_hazard("SMR read beyond NUMSMRG", "beyond NUMSMRG"));
+    let _ = f.hw.read_gr0_32(0xc00 + 4 * 100); // S2CR100 read beyond NUMSMRG
+    detector_check!(f.expect_hazard("S2CR read beyond NUMSMRG", "beyond NUMSMRG"));
+    let _ = f.hw.read_gr1_32(0x200); // CBAR128, beyond NUMCB and MAX_SIM_CONTEXT_BANKS
+    detector_check!(f.expect_hazard("GR1 read beyond NUMCB", "unmodelled GR1 register"));
+    f.hw.write_gr1_32(0x200, 0);
+    detector_check!(f.expect_hazard("GR1 write beyond NUMCB", "unmodelled GR1 register"));
+    // CBAR.TYPE == 2 (Stage 1 with Stage 2 fault) must not latch CB_FSR on a translation fault.
+    f.hw.write_gr1_32(4 * u64::from(FIXTURE_CB), (FIXTURE_CBAR & !(0x3 << 16)) | (2 << 16));
+    f.hw.clear_hazard();
+    let _ = f
+        .hw
+        .with_state_mut(|s| s.device_access_latch_only(FIXTURE_SID, 0x2000, IOMMU_FLAG_PERM_READ));
+    detector_check!(f.hw.with_state(|s| s.cbs[FIXTURE_CB as usize].fsr) == 0);
     true
 }
 
@@ -5098,12 +5488,12 @@ fn detector_malformed_descriptors() -> bool {
     f.write(t[3], 1, make_page_entry(0x9000_0000, IOMMU_FLAG_PERM_READ) | (1 << 51), 3);
     detector_check!(f.expect_hazard("DBM set", "DBM=1"));
     f.write(t[3], 1, 0, 3);
-    f.hw.stage1_tlb.clear_hazard();
+    f.hw.clear_hazard();
 
     f.write(t[3], 1, make_page_entry(0x9000_0000, IOMMU_FLAG_PERM_READ) & !(1 << 11), 3);
     detector_check!(f.expect_hazard("global leaf", "nG=0"));
     f.write(t[3], 1, 0, 3);
-    f.hw.stage1_tlb.clear_hazard();
+    f.hw.clear_hazard();
 
     f.write(t[3], 2, 0x9000_0000, 3);
     detector_check!(f.expect_hazard("non-zero invalid", "non-zero invalid descriptor"));
@@ -5112,7 +5502,7 @@ fn detector_malformed_descriptors() -> bool {
     f.write(t[1], 1, 0x4000_0000 | (1 << 10) | 1, 1); // valid, bit 1 clear: a block
     detector_check!(f.expect_hazard("block descriptor", "non-table descriptor"));
     f.write(t[1], 1, 0, 1);
-    f.hw.stage1_tlb.clear_hazard();
+    f.hw.clear_hazard();
 
     f.write(t[3], 3, 0x9000_0000 | (1 << 10) | 1, 3); // valid, bit 1 clear at level 3
     detector_check!(f.expect_hazard("level 3 without page bit", "missing PAGE_ENTRY_BIT"));
@@ -5121,7 +5511,7 @@ fn detector_malformed_descriptors() -> bool {
     f.clean(t[3]);
     f.tlbi_asid();
     f.sync();
-    f.hw.stage1_tlb.clear_hazard();
+    f.hw.clear_hazard();
     true
 }
 
@@ -5177,7 +5567,7 @@ fn detector_power_and_reset_state() -> bool {
 
     // Client transactions enabled straight away.
     f.hw.write_gr0_32(0x000, 1 << 10);
-    detector_check!(f.hw.stage1_tlb.hazards().contains("before every TLB entry was invalidated"));
+    detector_check!(f.hw.hazards_contain("before every TLB entry was invalidated"));
     detector_check!(
         f.expect_hazard("CLIENTPD cleared first", "still holds its UNKNOWN reset value")
     );
@@ -5190,7 +5580,7 @@ fn detector_power_and_reset_state() -> bool {
         f.hw.write_gr0_32(0xc00 + 4 * i, 2 << 16);
     }
     f.hw.write_gr0_32(0x000, 1 << 10);
-    detector_check!(!f.hw.stage1_tlb.hazards().contains("UNKNOWN reset value"));
+    detector_check!(!f.hw.hazards_contain("UNKNOWN reset value"));
     detector_check!(
         f.expect_hazard("TLB not invalidated", "before every TLB entry was invalidated")
     );
@@ -5234,7 +5624,7 @@ fn detector_power_and_reset_state() -> bool {
 
     // Now sync the posted `TLBIALLNSNH`: clears `tlb_unknown`.
     f.global_sync();
-    f.hw.stage1_tlb.clear_hazard();
+    f.hw.clear_hazard();
     true
 }
 
@@ -5300,7 +5690,7 @@ fn detector_interrupt_delivery() -> bool {
     // A second fault while one is recorded sets MULTI and keeps the first syndrome.
     let _ = f.hw.device_access(FIXTURE_SID, 0x20_0000, IOMMU_FLAG_PERM_READ);
     detector_check!(f.hw.read_cb_fsr(FIXTURE_CB) == ((1 << 31) | (1 << 1)));
-    f.hw.stage1_tlb.clear_hazard();
+    f.hw.clear_hazard();
 
     // Clearing the status (write one to clear) deasserts it.
     f.hw.write_cb_32(FIXTURE_CB, 0x058, u32::MAX);
@@ -5349,10 +5739,10 @@ fn harness_detects_spec_mismatch() -> bool {
         }
     };
     detector_check!(h.verify_invariants());
-    let iova = h.spec.pmt(pmt.0).iova_base;
+    let iova = h.spec().pmt(pmt.0).iova_base;
 
     // Tell the specification the mapping targets different memory than the driver mapped.
-    h.spec.on_pmt_mapped_contiguous(
+    h.spec_mut().on_pmt_mapped_contiguous(
         pmt.0,
         bti.0,
         iova,
@@ -5361,7 +5751,7 @@ fn harness_detects_spec_mismatch() -> bool {
         IOMMU_FLAG_PERM_READ,
     );
     detector_check!(!h.verify_invariants());
-    h.spec.on_pmt_mapped_contiguous(
+    h.spec_mut().on_pmt_mapped_contiguous(
         pmt.0,
         bti.0,
         iova,
@@ -5372,7 +5762,7 @@ fn harness_detects_spec_mismatch() -> bool {
     detector_check!(h.verify_invariants());
 
     // Tell the specification the driver handed out a range overlapping the live mapping.
-    h.spec.on_pmt_mapped_contiguous(
+    h.spec_mut().on_pmt_mapped_contiguous(
         pmt.0 + 1,
         bti.0,
         iova + PAGE_SIZE,
@@ -5380,7 +5770,7 @@ fn harness_detects_spec_mismatch() -> bool {
         PAGE_SIZE,
         IOMMU_FLAG_PERM_READ,
     );
-    detector_check!(h.spec.violated());
+    detector_check!(h.spec().violated());
     detector_check!(!h.verify_invariants());
 
     h.pmt_unpin_and_drop(pmt);
@@ -5397,13 +5787,13 @@ fn detector_bulk_zero_is_observed() -> bool {
     };
     f.write(t[3], 7, make_page_entry(0x9000_0000, IOMMU_FLAG_PERM_READ), 3);
     f.write(t[3], 9, make_page_entry(0xa000_0000, IOMMU_FLAG_PERM_READ), 3);
-    let before = f.hw.stage1_tlb.descriptor_write_count();
+    let before = f.hw.descriptor_write_count();
     // SAFETY: `t[3]` is a table page owned by the fixture.
     unsafe {
         zero_table_page(SmmuEnv::paddr_to_physmap(t[3]));
     }
     // Three descriptors were valid: index 0 (from the fixture), 7 and 9.
-    detector_check!(f.hw.stage1_tlb.descriptor_write_count() == before + 3);
+    detector_check!(f.hw.descriptor_write_count() == before + 3);
     detector_check!(f.expect_no_hazard("bulk zero"));
     f.clean(t[3]);
     f.tlbi_asid();
@@ -5443,11 +5833,378 @@ fn detector_tlbiallh_and_stlbiall_do_not_flush_nsnh() -> bool {
     true
 }
 
+/// Early stage-1 faults (`T0SZ` range or `EPD0 == 1`) latch `CBn_FSYNR0.PLVL == 0` even after a
+/// prior level-3 walk populated `last_walk_level`.
+fn detector_early_fault_plvl_is_zero() -> bool {
+    let Some((mut f, _t)) = fixture_with_one_mapping() else {
+        return false;
+    };
+    // First fault at level 3 (L0..L2 valid, L3[1] invalid) so `last_walk_level` reaches 3.
+    let (res, _) = f.hw.device_access(FIXTURE_SID, 0x1040, IOMMU_FLAG_PERM_READ);
+    detector_check!(res.fault == DmaFaultType::TranslationFault);
+    detector_check!((f.hw.read_cb_32(FIXTURE_CB, 0x068) & 0x3) == 3);
+    f.hw.write_cb_32(FIXTURE_CB, 0x058, u32::MAX);
+
+    // Out-of-range IOVA faults at level 0 before walking any table.
+    let (res, _) = f.hw.device_access(FIXTURE_SID, 1u64 << 48, IOMMU_FLAG_PERM_READ);
+    detector_check!(res.fault == DmaFaultType::TranslationFault);
+    detector_check!((f.hw.read_cb_32(FIXTURE_CB, 0x068) & 0x3) == 0);
+    f.hw.write_cb_32(FIXTURE_CB, 0x058, u32::MAX);
+
+    // Re-seed `last_walk_level = 3`, then set `TCR.EPD0 = 1`. Before a TLB invalidation, the
+    // previously cached leaf at `0x40` still hits as `StaleTlbHit`; after `TLBIASID` + `TLBSYNC`,
+    // `EPD0 = 1` faults with `TranslationFault` and `PLVL == 0`.
+    let _ = f.hw.device_access(FIXTURE_SID, 0x1040, IOMMU_FLAG_PERM_READ);
+    detector_check!((f.hw.read_cb_32(FIXTURE_CB, 0x068) & 0x3) == 3);
+    f.hw.write_cb_32(FIXTURE_CB, 0x058, u32::MAX);
+    f.hw.write_cb_32(FIXTURE_CB, 0x030, FIXTURE_TCR | (1 << 7));
+    f.hw.clear_hazard();
+    let (res, _) = f.hw.device_access(FIXTURE_SID, 0x40, IOMMU_FLAG_PERM_READ);
+    detector_check!(res.fault == DmaFaultType::StaleTlbHit);
+    detector_check!(
+        f.expect_hazard("EPD0=1 with stale cached leaf", "Stale IOTLB hit with EPD0=1")
+    );
+    f.tlbi_asid();
+    f.sync();
+    let (res, _) = f.hw.device_access(FIXTURE_SID, 0x40, IOMMU_FLAG_PERM_READ);
+    detector_check!(res.fault == DmaFaultType::TranslationFault);
+    detector_check!((f.hw.read_cb_32(FIXTURE_CB, 0x068) & 0x3) == 0);
+    f.hw.write_cb_32(FIXTURE_CB, 0x058, u32::MAX);
+    f.hw.write_cb_32(FIXTURE_CB, 0x030, FIXTURE_TCR);
+    f.hw.clear_hazard();
+    detector_check!(f.expect_no_hazard("early fault PLVL restored"));
+    true
+}
+
+/// Valid 48-bit input range (`TCR.T0SZ == 16`) translates `(1 << 48) - 1`, unsupported `T0SZ`
+/// values outside `16..=24` (`T0SZ == 0` and `T0SZ == 40`) report hazards, roots installed before
+/// `SCTLR.M = 1` are tracked for descriptor writes, and an enabled AArch32 context bank
+/// (`CBA2R.VA64 == 0`) is rejected at quiescence.
+fn detector_t0sz_zero_max_iova_and_va32_quiescence() -> bool {
+    let Some(mut f) = DetectorFixture::new() else {
+        return false;
+    };
+    let t = [f.alloc_table(), f.alloc_table(), f.alloc_table(), f.alloc_table()];
+    f.write(t[3], 511, make_page_entry(0x8000_0000, IOMMU_FLAG_PERM_READ), 3);
+    f.clean(t[3]);
+    for level in (0..3usize).rev() {
+        f.write(t[level], 511, make_table_entry(t[level + 1]), level as u32);
+        f.clean(t[level]);
+    }
+    f.hw.write_gr1_32(4 * FIXTURE_CB as u64, FIXTURE_CBAR);
+    f.hw.write_gr1_32(0x800 + 4 * FIXTURE_CB as u64, 1);
+    f.hw.write_cb_32(FIXTURE_CB, 0x010, FIXTURE_TCR2);
+    f.hw.write_cb_32(FIXTURE_CB, 0x030, FIXTURE_TCR); // T0SZ = 16
+    f.hw.write_cb_32(FIXTURE_CB, 0x038, 0xff);
+    f.hw.write_cb_64(FIXTURE_CB, 0x020, ((FIXTURE_ASID as u64) << 48) | t[0]);
+    f.hw.write_cb_32(FIXTURE_CB, 0x000, 1);
+    f.hw.write_gr0_32(0x068, 0);
+    f.global_sync();
+    f.hw.write_gr0_32(0xc00, (2 << 24) | FIXTURE_CB);
+    f.hw.write_gr0_32(0x800, (1 << 31) | (FIXTURE_SID as u32));
+    f.hw.write_gr0_32(0x000, 1 << 10);
+
+    let res = f.translate((1u64 << 48) - 1, IOMMU_FLAG_PERM_READ);
+    detector_check!(res == DmaTranslationResult::ok(0x8000_0fff));
+    detector_check!(
+        f.translate(1u64 << 48, IOMMU_FLAG_PERM_READ).fault == DmaFaultType::TranslationFault
+    );
+    detector_check!(f.expect_no_hazard("T0SZ == 16 max IOVA"));
+
+    // Unsupported `T0SZ == 0` and `T0SZ == 40` outside `16..=24` are flagged by the walker and at
+    // quiescence.
+    f.hw.write_cb_32(FIXTURE_CB, 0x030, FIXTURE_TCR & !0x3f); // T0SZ = 0
+    detector_check!(f.expect_hazard("T0SZ == 0 speculative walk", "unsupported T0SZ 0"));
+    detector_check!(
+        f.translate(0xfff, IOMMU_FLAG_PERM_READ).fault == DmaFaultType::TranslationFault
+    );
+    detector_check!(f.expect_hazard("T0SZ == 0 translate", "unsupported T0SZ 0"));
+    f.hw.write_cb_32(FIXTURE_CB, 0x030, (FIXTURE_TCR & !0x3f) | 40); // T0SZ = 40
+    f.hw.clear_hazard();
+    detector_check!(!f.hw.verify_quiescent());
+    detector_check!(f.expect_hazard("T0SZ == 40 quiescence", "unsupported T0SZ=40"));
+    f.hw.write_cb_32(FIXTURE_CB, 0x030, FIXTURE_TCR);
+    f.hw.clear_hazard();
+    detector_check!(f.expect_no_hazard("T0SZ == 16 restored"));
+
+    // Root table installed on a disabled context bank (`SCTLR.M == 0`) is already tracked for
+    // descriptor hygiene checks before `SCTLR.M` is set.
+    let disabled_cb = FIXTURE_CB + 1;
+    let pre_root = f.alloc_table();
+    f.hw.write_gr1_32(4 * disabled_cb as u64, FIXTURE_CBAR);
+    f.hw.write_gr1_32(0x800 + 4 * disabled_cb as u64, 1);
+    f.hw.write_cb_32(disabled_cb, 0x010, FIXTURE_TCR2);
+    f.hw.write_cb_32(disabled_cb, 0x030, FIXTURE_TCR);
+    f.hw.write_cb_64(disabled_cb, 0x020, (((FIXTURE_ASID + 1) as u64) << 48) | pre_root);
+    f.write(pre_root, 0, 0x9000_0000, 0);
+    detector_check!(f.expect_hazard("pre-enable root write tracked", "non-zero invalid"));
+    f.write(pre_root, 0, 0, 0);
+    f.clean(pre_root);
+    // Enable `disabled_cb`, then stop it (`SCTLR.M = 0`) without zeroing `TTBR0` (as
+    // `power_stop_bank` does), free `pre_root`, and reuse a newly allocated page as an L3 table:
+    // re-syncing all banks via `sCR0` must not claim that stale disabled `TTBR0` as level 0.
+    f.hw.write_cb_32(disabled_cb, 0x038, 0xff);
+    f.hw.write_cb_32(disabled_cb, 0x000, 1);
+    f.hw.write_cb_32(disabled_cb, 0x000, 0);
+    f.hw.write_cb_32(disabled_cb, 0x610, (FIXTURE_ASID + 1) as u32);
+    f.hw.write_cb_32(disabled_cb, 0x7f0, 0);
+    while (f.hw.read_cb_32(disabled_cb, 0x7f4) & 1) != 0 {}
+    f.free(pre_root);
+    let reused_as_l3 = f.alloc_table();
+    f.hw.write_gr0_32(0x000, 1 << 10);
+    f.write(reused_as_l3, 0, make_page_entry(0x8000_0000, IOMMU_FLAG_PERM_READ), 3);
+    detector_check!(f.expect_no_hazard("stopped bank stale TTBR0 not re-tracked"));
+    f.write(reused_as_l3, 0, 0, 3);
+    f.clean(reused_as_l3);
+    f.free(reused_as_l3);
+    f.hw.write_cb_64(disabled_cb, 0x020, 0);
+    detector_check!(f.expect_no_hazard("pre-enable root cleaned up"));
+
+    // Enabled bank with `CBA2R.VA64 == 0` and `EPD0 == 0` fails `verify_quiescent`.
+    f.hw.write_gr1_32(0x800 + 4 * FIXTURE_CB as u64, 0);
+    f.hw.clear_hazard();
+    detector_check!(!f.hw.verify_quiescent());
+    detector_check!(f.expect_hazard("VA32 enabled at quiescence", "VA64 == false"));
+    f.hw.write_gr1_32(0x800 + 4 * FIXTURE_CB as u64, 1);
+    f.hw.clear_hazard();
+    true
+}
+
+/// Hardware without stage-1 translation (`IDR0.S1TS == 0`) is refused with `NOT_SUPPORTED` in
+/// `enforced` and `passthru` modes (both powered at boot and off at boot) without writing to
+/// hardware, and accepted in `disabled` mode; `num_cb = 32` expands the SMMUv2 aperture to
+/// `NUMPAGENDXB == 4` (32 pages per half).
+fn harness_s1p_disabled_refused_and_large_num_cb() -> bool {
+    let Ok(mut h) = RustSmmuV2Harness::new_default() else {
+        return false;
+    };
+    for powered_at_boot in [true, false] {
+        let no_s1 =
+            SimHardwareConfig { s1p: false, powered_at_boot, ..SimHardwareConfig::default() };
+        for mode in ["enforced", "passthru"] {
+            h.reset_with_config(mode, no_s1);
+            let cr0_before = if powered_at_boot { Some(h.read_gr0_cr0()) } else { None };
+            detector_check!(h.create_smmu() == Err(Status::NOT_SUPPORTED));
+            if let Some(cr0) = cr0_before {
+                detector_check!(h.read_gr0_cr0() == cr0);
+            }
+            detector_check!(!h.has_hazard());
+            detector_check!(h.pmm_allocated_page_count() == 0);
+        }
+        h.reset_with_config("disabled", no_s1);
+        detector_check!(h.create_smmu().is_ok());
+        detector_check!(!h.has_hazard());
+        h.destroy_smmu();
+    }
+
+    // `num_cb = 32` requires 32 pages (`NUMPAGENDXB = 4`), placing context banks 16..31 in the
+    // expanded second half of the MMIO frame.
+    h.reset_with_config(
+        "enforced",
+        SimHardwareConfig { num_cb: 32, num_smrg: 32, ..SimHardwareConfig::default() },
+    );
+    detector_check!(((h.hw().read_gr0_32(0x024) >> 28) & 0x7) == 4);
+    detector_check!(h.hw().mmio_size() == 32 * 2 * 4096);
+    detector_check!(h.create_smmu().is_ok());
+    let Some(smmu) = h.smmu.clone() else {
+        return false;
+    };
+    h.hw().activate();
+    let mut raw_btis: [Option<RefPtr<SmmuV2Bti>>; 20] = [const { None }; 20];
+    let mut create_ok = true;
+    for (i, slot) in raw_btis.iter_mut().enumerate() {
+        let Ok(bti) = smmu.create_bti(0x0010 + i as u64) else {
+            create_ok = false;
+            break;
+        };
+        *slot = Some(bti);
+    }
+    let used_upper_bank = create_ok
+        && (0..20u16)
+            .any(|i| h.hw().find_context_bank_for_stream_id(0x0010 + i).is_some_and(|cb| cb >= 16));
+    for slot in &mut raw_btis {
+        if let Some(bti) = slot.take() {
+            bti.on_dispatcher_zero_handles();
+            drop(bti);
+        }
+    }
+    h.hw().deactivate();
+    if !create_ok {
+        drop(smmu);
+        h.destroy_smmu();
+        return false;
+    }
+    detector_check!(used_upper_bank);
+    detector_check!(!h.has_hazard());
+    detector_check!(h.verify_invariants());
+    drop(smmu);
+    h.destroy_smmu();
+    true
+}
+
+fn check_orphaned_passthru_quarantine_and_slot_reuse<S: SmmuUnderTest>(sut: &mut S) -> bool {
+    let perms = IOMMU_FLAG_PERM_READ | IOMMU_FLAG_PERM_WRITE;
+    sut.reset_default("passthru");
+    detector_check!(sut.create_smmu().is_ok());
+
+    // Leak a PMT, then close the BTI so it remains permanently orphaned and faulted in Passthru
+    // mode. Its specification slot must stay reserved, and DMA on its stream must report
+    // `TranslationFault` rather than `UnmappedStream`.
+    let Ok(bti0) = sut.create_bti(0x0041) else {
+        return false;
+    };
+    let Ok(pmt0) = sut.bti_map_contiguous(bti0, 0x6000_0000, 2, 0, 2 * PAGE_SIZE, perms, true)
+    else {
+        return false;
+    };
+    sut.pmt_leak_and_drop(pmt0);
+    sut.drop_bti(bti0);
+    detector_check!(
+        sut.spec_translate_dma(0x0041, 0x6000_0000, IOMMU_FLAG_PERM_READ).fault
+            == DmaFaultType::TranslationFault
+    );
+    detector_check!(
+        sut.translate_dma(0x0041, 0x6000_0000, IOMMU_FLAG_PERM_READ).fault
+            == DmaFaultType::TranslationFault
+    );
+
+    // Creating a second BTI must not overwrite `bti0`'s orphaned slot in `AbstractIommuSpec`.
+    let Ok(bti1) = sut.create_bti(0x0042) else {
+        return false;
+    };
+    detector_check!(bti1.0 != bti0.0);
+    let Ok(pmt1) = sut.bti_map_contiguous(bti1, 0x6100_0000, 1, 0, PAGE_SIZE, perms, true) else {
+        return false;
+    };
+    detector_check!(sut.verify_invariants());
+    sut.pmt_unpin_and_drop(pmt1);
+    sut.drop_bti(bti1);
+
+    // Reverse order: close the BTI first while its PMT is still pinned, then close the pinned
+    // PMT handle so quarantine happens after the harness BTI handle is already gone.
+    let Ok(bti2) = sut.create_bti(0x0043) else {
+        return false;
+    };
+    let Ok(pmt2) = sut.bti_map_contiguous(bti2, 0x6200_0000, 1, 0, PAGE_SIZE, perms, true) else {
+        return false;
+    };
+    sut.drop_bti(bti2);
+    sut.pmt_close(pmt2);
+    detector_check!(!sut.has_hazard());
+    detector_check!(
+        sut.translate_dma(0x0043, 0x6200_0000, IOMMU_FLAG_PERM_READ).fault
+            == DmaFaultType::TranslationFault
+    );
+    detector_check!(sut.verify_invariants());
+
+    sut.destroy_smmu();
+    let _ = crate::arm_smmu::common::host_env::take_quarantine_warnings();
+    true
+}
+
+/// Orphaned quarantined BTIs in `Passthru` mode keep their `AbstractIommuSpec` slots and fault
+/// predictions across subsequent BTI creations on both SMMUv2 and SMMUv3 harnesses.
+fn harness_orphaned_passthru_quarantine_and_slot_reuse() -> bool {
+    let Ok(mut v2) = RustSmmuV2Harness::new_default() else {
+        return false;
+    };
+    detector_check!(check_orphaned_passthru_quarantine_and_slot_reuse(&mut v2));
+    drop(v2);
+
+    let Ok(mut v3) = crate::arm_smmu::v3::test_model::RustSmmuV3Harness::new_default() else {
+        return false;
+    };
+    detector_check!(check_orphaned_passthru_quarantine_and_slot_reuse(&mut v3));
+    true
+}
+
+/// `CBn_TLBIALL` (`0x618`) invalidates all cached entries under the context bank's VMID
+/// (including retired ASIDs) while preserving cached entries belonging to other VMIDs.
+fn detector_cb_tlbiall_vmid_scope() -> bool {
+    let Some(mut f) = DetectorFixture::new() else {
+        return false;
+    };
+    let t = [f.alloc_table(), f.alloc_table(), f.alloc_table(), f.alloc_table()];
+    let u = [f.alloc_table(), f.alloc_table(), f.alloc_table(), f.alloc_table()];
+
+    f.write(t[3], 0, make_page_entry(0x8000_0000, IOMMU_FLAG_PERM_READ), 3);
+    f.clean(t[3]);
+    f.write(u[3], 0, make_page_entry(0x9000_0000, IOMMU_FLAG_PERM_READ), 3);
+    f.clean(u[3]);
+    for level in (0..3usize).rev() {
+        f.write(t[level], 0, make_table_entry(t[level + 1]), level as u32);
+        f.clean(t[level]);
+        f.write(u[level], 0, make_table_entry(u[level + 1]), level as u32);
+        f.clean(u[level]);
+    }
+
+    // CB0 uses VMID 5, ASID 0x1001; CB1 uses VMID 9, ASID 0x2002.
+    f.hw.write_gr1_32(0, FIXTURE_CBAR | 5);
+    f.hw.write_gr1_32(0x800, 1);
+    f.hw.write_cb_32(0, 0x010, FIXTURE_TCR2);
+    f.hw.write_cb_32(0, 0x038, 0xff);
+    f.hw.write_cb_64(0, 0x020, (0x1001u64 << 48) | t[0]);
+    f.hw.write_cb_32(0, 0x030, FIXTURE_TCR);
+    f.hw.write_cb_32(0, 0x000, 1);
+
+    f.hw.write_gr1_32(4, FIXTURE_CBAR | 9);
+    f.hw.write_gr1_32(0x804, 1);
+    f.hw.write_cb_32(1, 0x010, FIXTURE_TCR2);
+    f.hw.write_cb_32(1, 0x038, 0xff);
+    f.hw.write_cb_64(1, 0x020, (0x2002u64 << 48) | u[0]);
+    f.hw.write_cb_32(1, 0x030, FIXTURE_TCR);
+    f.hw.write_cb_32(1, 0x000, 1);
+
+    f.hw.write_gr0_32(0x000, 1 << 10);
+    f.hw.write_gr0_32(0xc00, 2 << 24);
+    f.hw.write_gr0_32(0x800, (1 << 31) | 0x0010);
+    f.hw.write_gr0_32(0xc04, (2 << 24) | 1);
+    f.hw.write_gr0_32(0x804, (1 << 31) | 0x0011);
+
+    detector_check!(f.hw.translate_dma(0x0010, 0, IOMMU_FLAG_PERM_READ).paddr == 0x8000_0000);
+    detector_check!(f.hw.translate_dma(0x0011, 0, IOMMU_FLAG_PERM_READ).paddr == 0x9000_0000);
+    detector_check!(f.expect_no_hazard("both VMIDs warmed"));
+
+    // Retire ASID 0x1001 on CB0 (VMID 5), switch CB0 to ASID 0x1002, and unmap both leaf PTEs.
+    f.hw.write_gr0_32(0x800, 0);
+    f.hw.write_cb_32(0, 0x000, 0);
+    f.write(t[3], 0, 0, 3);
+    f.clean(t[3]);
+    f.hw.write_cb_64(0, 0x020, (0x1002u64 << 48) | t[0]);
+    f.hw.write_cb_32(0, 0x000, 1);
+    f.hw.write_gr0_32(0x800, (1 << 31) | 0x0010);
+
+    f.write(u[3], 0, 0, 3);
+    f.clean(u[3]);
+
+    // `CB0_TLBIALL` (0x618) + sync must flush retired ASID 0x1001 under VMID 5, while leaving
+    // CB1's stale entry under VMID 9 intact.
+    f.hw.write_cb_32(0, 0x618, 0);
+    f.sync();
+    detector_check!(
+        f.hw.translate_dma(0x0011, 0, IOMMU_FLAG_PERM_READ).fault == DmaFaultType::StaleTlbHit
+    );
+    detector_check!(f.expect_hazard("other VMID kept", "Stale PWC/IOTLB hit"));
+
+    // Flush CB1's ASID 0x2002; quiescence now passes only if retired ASID 0x1001 was already
+    // evicted by `CB0_TLBIALL`.
+    f.hw.write_cb_32(1, 0x610, 0x2002);
+    f.hw.write_cb_32(1, 0x7f0, 0);
+    while f.hw.read_cb_32(1, 0x7f4) != 0 {}
+    detector_check!(f.hw.verify_quiescent());
+    true
+}
+
 /// The hardware model's detector and harness self-tests, as `(name, test)` pairs. Detector
 /// entries drive the model directly (no driver), make one deliberate mistake, and check that it
 /// is reported; `harness_*` entries also instantiate a driver and touch process-wide driver
 /// state.
 pub const MODEL_DETECTOR_SELF_TESTS: &[(&str, fn() -> bool)] = &[
+    ("CbTlbiallVmidScope", detector_cb_tlbiall_vmid_scope),
+    ("EarlyFaultPlvlIsZero", detector_early_fault_plvl_is_zero),
+    ("T0szZeroMaxIovaAndVa32Quiescence", detector_t0sz_zero_max_iova_and_va32_quiescence),
+    ("S1pDisabledRefusedAndLargeNumCb", harness_s1p_disabled_refused_and_large_num_cb),
+    ("OrphanedPassthruQuarantineAndSlotReuse", harness_orphaned_passthru_quarantine_and_slot_reuse),
     ("BulkZeroIsObserved", detector_bulk_zero_is_observed),
     ("TlbiallhAndStlbiallDoNotFlushNsnh", detector_tlbiallh_and_stlbiall_do_not_flush_nsnh),
     ("FreeOfActiveRoot", detector_free_of_active_root),
