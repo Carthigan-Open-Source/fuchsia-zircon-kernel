@@ -247,6 +247,37 @@ unit_tests! {
 // Model-based sequences
 // ------------------------------------------------------------------
 
+/// Every sequence is run by a test here. A sequence is a `pub fn run_...` in one of the
+/// sequence files; one which nothing in this file names would compile, and never run
+/// (`dead_code` is allowed on `arm_smmu`).
+#[test]
+fn every_sequence_is_a_test() {
+    let this_file = include_str!("host_tests.rs");
+    let sequence_files = [
+        include_str!("../common/test_model/sequences.rs"),
+        include_str!("../v2/test_sequences.rs"),
+        include_str!("../v3/test_sequences.rs"),
+    ];
+    let mut count = 0;
+    for file in sequence_files {
+        for line in file.lines() {
+            let Some(rest) = line.strip_prefix("pub fn run_") else {
+                continue;
+            };
+            let end = rest.find(['(', '<']).expect("a function name ends somewhere");
+            let name = format!("::run_{}", &rest[..end]);
+            // Followed by something which is not part of a longer name.
+            let named = this_file.match_indices(&name).any(|(at, _)| {
+                !this_file[at + name.len()..]
+                    .starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
+            });
+            assert!(named, "sequence {} is not run by any test", &name[2..]);
+            count += 1;
+        }
+    }
+    assert!(count >= 30, "found only {count} sequences: has their declaration style changed?");
+}
+
 #[test]
 fn designed_init_and_global_config() {
     run_sequence(test_sequences::run_designed_init_and_global_config);
@@ -330,6 +361,11 @@ fn designed_refused_interrupt_configuration() {
 #[test]
 fn designed_bank_reuse_after_fault() {
     run_sequence(test_sequences::run_designed_bank_reuse_after_fault);
+}
+
+#[test]
+fn designed_privilege_forced() {
+    run_sequence(test_sequences::run_designed_privilege_forced);
 }
 
 #[test]

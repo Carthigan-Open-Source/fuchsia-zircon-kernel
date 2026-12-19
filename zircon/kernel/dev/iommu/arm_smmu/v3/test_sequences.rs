@@ -1460,23 +1460,6 @@ pub const V3_DETECTOR_SELF_TESTS: &[(&str, fn() -> bool)] = &[
     ("ExpectedCapabilityComparisons", expected_capability_comparisons),
 ];
 
-/// Runs every test in [`V3_DETECTOR_SELF_TESTS`].
-pub fn run_v3_detector_self_tests() -> bool {
-    let mut ok = true;
-    for (name, test) in V3_DETECTOR_SELF_TESTS {
-        dprintf!(INFO, "[SMMUv3 detector self-test] {}\n", name);
-        if !test() {
-            dprintf!(INFO, "[SMMUv3 detector self-test] {} FAILED\n", name);
-            ok = false;
-        }
-        if SmmuEnv::host_pmm_allocated_page_count() != 0 {
-            dprintf!(INFO, "[SMMUv3 detector self-test] {} leaked pages\n", name);
-            ok = false;
-        }
-    }
-    ok
-}
-
 // ============================================================================
 // Driver sequences
 // ============================================================================

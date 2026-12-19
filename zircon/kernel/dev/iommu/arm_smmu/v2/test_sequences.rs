@@ -20,7 +20,8 @@ use super::test_model::{
     DEFAULT_RUST_MODEL_MMIO_PHYS, RustSmmuV2Harness, SimHardwareConfig, SmmuV2UnderTest,
 };
 use crate::arm_smmu::common::constants::{
-    ArmSmmuMode, IOMMU_FLAG_PERM_READ, IOMMU_FLAG_PERM_WRITE, PAGE_SIZE, PAGE_SIZE_USIZE,
+    ArmSmmuMode, IOMMU_FLAG_PERM_EXECUTE, IOMMU_FLAG_PERM_READ, IOMMU_FLAG_PERM_WRITE, PAGE_SIZE,
+    PAGE_SIZE_USIZE,
 };
 use crate::arm_smmu::common::test_model::sequences::{seq_check, seq_check_eq, seq_try};
 use crate::arm_smmu::common::test_model::{DmaFaultType, DmaTranslationResult, SmmuUnderTest};
@@ -2110,4 +2111,42 @@ pub fn run_designed_power_cycling_under_load(sut: &mut RustSmmuV2Harness) -> boo
     sut.set_power_cycling(0);
     sut.set_default_config(SimHardwareConfig::default());
     ok
+}
+
+/// Designed sequence: the privilege a stream's transactions are given. A stage 1 descriptor
+/// cannot deny a read to a privileged access, so an execute-only pin is only execute-only
+/// because the driver forces every transaction of the stream to unprivileged
+/// (`S2CR.PRIVCFG`). A device which could present its reads as privileged would otherwise read
+/// what it was only allowed to execute.
+pub fn run_designed_privilege_forced(sut: &mut RustSmmuV2Harness) -> bool {
+    dprintf!(INFO, "[Backend: {}] DesignedPrivilegeForced\n", sut.backend_name());
+    const SID: u16 = 0x2a;
+    sut.reset_default("enforced");
+    seq_check_eq!(sut.create_smmu(), Ok(()));
+    let bti = seq_try!(sut.create_bti(SID as u64));
+    let pmt = seq_try!(sut.bti_map_contiguous(
+        bti,
+        0x6000_0000,
+        2,
+        0,
+        2 * PAGE_SIZE,
+        IOMMU_FLAG_PERM_EXECUTE,
+        false,
+    ));
+    let addr = seq_try!(sut.pmt_query_address(pmt, 0, PAGE_SIZE_USIZE));
+    let iova = addr.device_vaddr + 0x80;
+    seq_check!(sut.translate_dma(u32::from(SID), iova, IOMMU_FLAG_PERM_EXECUTE).is_ok());
+    for perm in [IOMMU_FLAG_PERM_READ, IOMMU_FLAG_PERM_WRITE] {
+        seq_check_eq!(
+            sut.translate_dma(u32::from(SID), iova, perm).fault,
+            DmaFaultType::PermissionFault
+        );
+    }
+    seq_check!(sut.verify_invariants());
+    sut.pmt_unpin_and_drop(pmt);
+    sut.drop_bti(bti);
+    sut.destroy_smmu();
+    seq_check!(sut.verify_invariants());
+    seq_check_eq!(sut.pmm_allocated_page_count(), 0);
+    true
 }
