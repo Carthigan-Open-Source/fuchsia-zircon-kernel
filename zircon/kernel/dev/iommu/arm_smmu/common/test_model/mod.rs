@@ -2315,6 +2315,13 @@ impl AbstractIommuSpec {
         F: FnMut(u32, u64, u32) -> DmaTranslationResult,
     {
         const ENTRIES_PER_TABLE: u64 = 512;
+        // Distinct 8-byte-aligned in-page probe offsets so even/odd pages do not always test the
+        // same low address bits.
+        const EVEN_PAGE_PROBE_OFFSET: u64 = 0x40;
+        const ODD_PAGE_PROBE_OFFSET: u64 = 0xfc8;
+        // XOR mask applied to `iova` for per-permission probes so they hit a distinct
+        // 8-byte-aligned offset within the same 4 KiB page as the primary `pmt.perms` check.
+        const PERM_PROBE_OFFSET_XOR: u64 = 0x18;
 
         if self.violated {
             return false;
@@ -2369,21 +2376,24 @@ impl AbstractIommuSpec {
                         continue;
                     }
                     // Vary the offset within the page so that it is not always the same low bits.
-                    let offset = if (page_idx & 1) == 0 { 0x40 } else { 0xfc8 };
+                    let offset = if (page_idx & 1) == 0 {
+                        EVEN_PAGE_PROBE_OFFSET
+                    } else {
+                        ODD_PAGE_PROBE_OFFSET
+                    };
                     let iova = pmt.iova_base + page_idx * PAGE_SIZE + offset;
                     if !check(stream_id, iova, pmt.perms) {
                         return false;
                     }
-                }
-
-                // Each kind of access on its own, at the first and last page. For a mapping which
-                // does not grant one of them, this is a probe which must be denied.
-                let last_page = pmt.iova_base + pmt.size - PAGE_SIZE;
-                for perm in [IOMMU_FLAG_PERM_READ, IOMMU_FLAG_PERM_WRITE, IOMMU_FLAG_PERM_EXECUTE] {
-                    if !check(stream_id, pmt.iova_base + 0x10, perm)
-                        || !check(stream_id, last_page + 0xff0, perm)
+                    // Each kind of access on its own, on every page checked. For a mapping which
+                    // does not grant one of them, this is a probe which must be denied: asking for
+                    // exactly what was granted, above, cannot show a page which grants too much.
+                    for perm in
+                        [IOMMU_FLAG_PERM_READ, IOMMU_FLAG_PERM_WRITE, IOMMU_FLAG_PERM_EXECUTE]
                     {
-                        return false;
+                        if !check(stream_id, iova ^ PERM_PROBE_OFFSET_XOR, perm) {
+                            return false;
+                        }
                     }
                 }
 
