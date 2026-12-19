@@ -102,6 +102,7 @@ use crate::arm_smmu::common::constants::{
     IOMMU_FLAG_PERM_EXECUTE, IOMMU_FLAG_PERM_READ, IOMMU_FLAG_PERM_WRITE,
 };
 use crate::arm_smmu::common::env::{HwStructKind, TableCacheEvent};
+pub use crate::arm_smmu::common::host_env::TestPoint;
 use crate::arm_smmu::common::test_model::{
     AbstractIommuSpec, AccessPrivilege, BtiHandle, DmaFaultType, DmaTranslationResult, HwUse,
     MAX_MODEL_BTIS, MAX_MODEL_PMTS, MAX_SIM_CONTEXT_BANKS, PmtHandle, SimPhysMem,
@@ -617,6 +618,7 @@ impl SimSmmuV3 {
 
     /// Resets the model to its power-on state with hardware configuration `cfg`.
     pub fn reset_with_config(&mut self, cfg: SimV3Config) {
+        SmmuEnv::host_clear_test_hooks();
         self.cfg = cfg;
         self.regs = Regs::default();
         self.cr0_ack_polls = 0;
@@ -3252,8 +3254,35 @@ impl SimSmmuV3 {
 
 impl Drop for SimSmmuV3 {
     fn drop(&mut self) {
+        SmmuEnv::host_clear_test_hooks();
         SmmuEnv::host_unregister_mmio_handler(self.mmio_phys_base);
         SmmuEnv::host_unregister_pmm_observers();
+    }
+}
+
+/// RAII guard marking that the harness is currently executing a call into the driver.
+struct DriverCallGuard {
+    in_driver_call: std::rc::Rc<core::cell::Cell<bool>>,
+    prev: bool,
+}
+
+impl Drop for DriverCallGuard {
+    fn drop(&mut self) {
+        self.in_driver_call.set(self.prev);
+    }
+}
+
+/// Drop guard for a PMT moved into [`InjectedV3::UnpinAndClose`] so an unfired hook still unpins
+/// and closes the PMT cleanly when test hooks are cleared during teardown.
+struct PendingUnpinPmtV3(Option<RefPtr<SmmuV3Pmt>>);
+
+impl Drop for PendingUnpinPmtV3 {
+    fn drop(&mut self) {
+        if let Some(pmt) = self.0.take() {
+            pmt.release_pinned_memory();
+            pmt.on_dispatcher_zero_handles();
+            drop(pmt);
+        }
     }
 }
 
@@ -3282,6 +3311,7 @@ const fn empty_zbi_v3_config() -> DcfgArmSmmuV3Driver {
 /// sequences drive both drivers.
 pub struct RustSmmuV3Harness {
     mode: ArmSmmuMode,
+    in_driver_call: std::rc::Rc<core::cell::Cell<bool>>,
     // The hardware configuration `reset_default` selects.
     default_cfg: SimV3Config,
     zbi_config: DcfgArmSmmuV3Driver,
@@ -3343,6 +3373,7 @@ impl RustSmmuV3Harness {
         };
         Ok(Self {
             mode: ArmSmmuMode::Disabled,
+            in_driver_call: std::rc::Rc::new(core::cell::Cell::new(false)),
             default_cfg: SimV3Config::default(),
             zbi_config: empty_zbi_v3_config(),
             smmu: None,
@@ -3370,7 +3401,11 @@ impl RustSmmuV3Harness {
     }
 
     fn cleanup_handles(&mut self) {
+        // A sequence which gave up halfway may have left something to be done at a point which
+        // was never reached. (The closures hold BTIs and PMTs.)
         self.hw.activate();
+        SmmuEnv::host_clear_test_hooks();
+        self.in_driver_call.set(false);
         for slot in &mut self.pmts {
             if let Some(pmt) = slot.take() {
                 pmt.release_pinned_memory();
@@ -3452,7 +3487,9 @@ impl RustSmmuV3Harness {
             return Err(Status::BAD_STATE);
         };
         self.hw.activate();
+        let _driver_call = self.enter_driver_call();
         let res = smmu.prepare_power_off();
+        drop(_driver_call);
         self.hw.deactivate();
         if res.is_ok() && self.hw_use == HwUse::On {
             self.hw_use = HwUse::Prepared;
@@ -3478,7 +3515,9 @@ impl RustSmmuV3Harness {
             return Err(Status::BAD_STATE);
         };
         self.hw.activate();
+        let _driver_call = self.enter_driver_call();
         let res = smmu.reinit_after_power_on();
+        drop(_driver_call);
         self.hw.deactivate();
         if res.is_ok() {
             if self.awaiting_first_power_on {
@@ -3629,9 +3668,11 @@ impl RustSmmuV3Harness {
             handoff_count: self.zbi_config.handoff_stream_id_cnt as usize,
         }));
         self.hw.activate();
+        let _driver_call = self.enter_driver_call();
         // SAFETY: Host test environment; `self.zbi_config.mmio_phys` points to the simulated
         // SMMUv3 register frame activated above.
         let res = unsafe { SmmuV3::create(&self.zbi_config) };
+        drop(_driver_call);
         self.hw.deactivate();
         let smmu = res?;
         self.smmu = Some(smmu);
@@ -3696,8 +3737,10 @@ impl RustSmmuV3Harness {
     pub fn inject_forbidden_event(&mut self, stream_id: u32, code: u64) -> bool {
         self.power_on_to_observe();
         self.hw.activate();
+        let _driver_call = self.enter_driver_call();
         self.hw.inject_event(stream_id, code);
         let serviced = self.hw.service_pending_interrupts();
+        drop(_driver_call);
         self.hw.deactivate();
         if serviced.eventq {
             self.spec.set_bti_streams_aborted_by_stream_id(stream_id);
@@ -3712,6 +3755,128 @@ impl RustSmmuV3Harness {
         if serviced.eventq {
             self.spec.set_bti_fault_by_stream_id(stream_id, true);
         }
+    }
+}
+
+/// Something a test has done inside a driver operation, at a point of its choosing, as another
+/// thread or another CPU would have ([`RustSmmuV3Harness::inject`]).
+#[derive(Clone, Copy, Debug)]
+pub enum InjectedV3 {
+    /// A device on this stream reads an address which is never mapped. If that is recorded as
+    /// an event, the event queue's interrupt is taken and the event worker runs.
+    StreamFault(u16),
+    /// `zx_bti_release_quarantine`.
+    ReleaseQuarantine(BtiHandle),
+    /// `zx_pmt_unpin`, and the PMT's handle closed. The handle is the injected operation's
+    /// from the moment it is given to `inject`.
+    UnpinAndClose(PmtHandle),
+}
+
+impl RustSmmuV3Harness {
+    fn enter_driver_call(&self) -> DriverCallGuard {
+        let prev = self.in_driver_call.replace(true);
+        DriverCallGuard { in_driver_call: self.in_driver_call.clone(), prev }
+    }
+
+    /// Has `op` done when the driver next reaches `point`, having passed it `skip` times
+    /// before: inside whichever of this harness's operations gets there, on this thread, as
+    /// another thread or CPU could have done it at that moment. Several given for the same
+    /// time are done in the order they were given.
+    ///
+    /// The reference specification is told of `op` when it is done, which is before it is told
+    /// of the operation it was done inside.
+    ///
+    /// `op` must not need a lock the driver holds at `point`, nor wait for the operation it
+    /// runs inside: there is one thread, and either would never return. The host environment
+    /// ends the test run if it does not.
+    pub fn inject(&mut self, point: TestPoint, skip: u32, op: InjectedV3) {
+        // The model and the specification are heap allocations of their own, which is what
+        // lets something running inside one of this harness's operations use them: the
+        // operation is in the middle of a call into the driver, and is using neither.
+        let hw: *mut SimSmmuV3 = &raw mut *self.hw;
+        let spec: *mut AbstractIommuSpec = &raw mut *self.spec;
+        let in_driver_call = self.in_driver_call.clone();
+        let (what, action): (&'static str, std::boxed::Box<dyn FnOnce()>) = match op {
+            InjectedV3::StreamFault(stream_id) => (
+                "a faulting access and its event",
+                std::boxed::Box::new(move || {
+                    assert!(
+                        in_driver_call.get(),
+                        "injected hook ran outside an active driver call on its harness"
+                    );
+                    // SAFETY: `in_driver_call` is true, so the harness is alive and in a driver
+                    // call with its model active and no harness borrow of `hw` or `spec`.
+                    unsafe {
+                        // Deactivate first so the outer operation's remaining PMM allocation
+                        // budget is saved before `device_access` activates the model, then
+                        // reactivate afterwards so the outer operation gets its budget back.
+                        (*hw).deactivate();
+                        let (_, serviced) = (*hw).device_access(
+                            stream_id as u32,
+                            NEVER_MAPPED_IOVA,
+                            IOMMU_FLAG_PERM_READ,
+                        );
+                        (*hw).activate();
+                        if serviced.eventq {
+                            (*spec).set_bti_fault_by_stream_id(u32::from(stream_id), true);
+                        }
+                    }
+                }),
+            ),
+            InjectedV3::ReleaseQuarantine(bti) => {
+                let bti_ref = self.btis[bti.0].as_ref().expect("a BTI to release").0.clone();
+                (
+                    "zx_bti_release_quarantine",
+                    std::boxed::Box::new(move || {
+                        assert!(
+                            in_driver_call.get(),
+                            "injected hook ran outside an active driver call on its harness"
+                        );
+                        bti_ref.release_quarantine();
+                        // SAFETY: `in_driver_call` is true and no driver call is running here, so
+                        // `spec` is valid and unaliased.
+                        unsafe { (*spec).on_bti_release_quarantine(bti.0) };
+                    }),
+                )
+            }
+            InjectedV3::UnpinAndClose(pmt) => {
+                let mut pending =
+                    PendingUnpinPmtV3(Some(self.pmts[pmt.0].take().expect("a PMT to unpin")));
+                (
+                    "zx_pmt_unpin and the close of its handle",
+                    std::boxed::Box::new(move || {
+                        assert!(
+                            in_driver_call.get(),
+                            "injected hook ran outside an active driver call on its harness"
+                        );
+                        let pmt_ref = pending.0.take().expect("PMT still held");
+                        pmt_ref.release_pinned_memory();
+                        // SAFETY: `in_driver_call` is true and no driver call is running here, so
+                        // `spec` is valid and unaliased for this call.
+                        unsafe { (*spec).on_pmt_unpinned(pmt.0) };
+                        pmt_ref.on_dispatcher_zero_handles();
+                        // SAFETY: Same as above.
+                        unsafe { (*spec).on_pmt_zero_handles(pmt.0) };
+                        drop(pmt_ref);
+                        // SAFETY: Same as above.
+                        unsafe { (*spec).on_pmt_dropped(pmt.0) };
+                    }),
+                )
+            }
+        };
+        SmmuEnv::host_add_test_hook(point, skip, what, action);
+    }
+
+    /// Returns whether everything given to `inject` has been done. If not, the operation meant
+    /// to reach the point did not, and the test has not tested what it set out to.
+    pub fn injected_all_done(&self) -> bool {
+        SmmuEnv::host_pending_test_hooks() == 0
+    }
+
+    /// Returns the physical address of the register at `offset`, for a test hook at an access
+    /// to it.
+    pub fn reg_paddr(&self, offset: u64) -> u64 {
+        self.hw.mmio_phys_base() + offset
     }
 }
 
@@ -3757,7 +3922,9 @@ impl SmmuUnderTest for RustSmmuV3Harness {
             )
         };
         self.hw.activate();
+        let _driver_call = self.enter_driver_call();
         let res = SmmuV3::fetch(desc_bytes);
+        drop(_driver_call);
         self.hw.deactivate();
         match res {
             Ok(Some(smmu)) => {
@@ -3771,11 +3938,13 @@ impl SmmuUnderTest for RustSmmuV3Harness {
 
     fn release_fetched_smmu(&mut self) {
         self.hw.activate();
+        let _driver_call = self.enter_driver_call();
         // As the IOMMU dispatcher does when its last handle is closed: the binding ends with
         // the reference.
         if let Some(smmu) = self.fetched_smmu.take() {
             smmu.unbind_user_mode();
         }
+        drop(_driver_call);
         self.hw.deactivate();
     }
 
@@ -3794,7 +3963,9 @@ impl SmmuUnderTest for RustSmmuV3Harness {
         let v3_bti_id = Self::to_v3_bti_id(bti_id);
         let cycling = self.begin_power_cycle();
         self.hw.activate();
+        let _driver_call = self.enter_driver_call();
         let res = self.smmu.as_ref().expect("checked above").create_bti(v3_bti_id);
+        drop(_driver_call);
         self.hw.deactivate();
         self.end_power_cycle(cycling);
         match res {
@@ -3814,6 +3985,7 @@ impl SmmuUnderTest for RustSmmuV3Harness {
     fn drop_bti(&mut self, bti: BtiHandle) {
         let cycling = self.begin_power_cycle();
         self.hw.activate();
+        let _driver_call = self.enter_driver_call();
         if let Some((bti_ref, closed)) = self.btis[bti.0].take() {
             if !closed {
                 bti_ref.on_dispatcher_zero_handles();
@@ -3822,6 +3994,7 @@ impl SmmuUnderTest for RustSmmuV3Harness {
             drop(bti_ref);
             self.spec.on_bti_dropped(bti.0);
         }
+        drop(_driver_call);
         self.hw.deactivate();
         self.end_power_cycle(cycling);
     }
@@ -3829,10 +4002,12 @@ impl SmmuUnderTest for RustSmmuV3Harness {
     fn bti_release_quarantine(&mut self, bti: BtiHandle) {
         let cycling = self.begin_power_cycle();
         self.hw.activate();
+        let _driver_call = self.enter_driver_call();
         if let Some((bti_ref, _)) = self.btis[bti.0].as_ref() {
             bti_ref.release_quarantine();
             self.spec.on_bti_release_quarantine(bti.0);
         }
+        drop(_driver_call);
         self.hw.deactivate();
         self.end_power_cycle(cycling);
     }
@@ -3900,7 +4075,9 @@ impl SmmuUnderTest for RustSmmuV3Harness {
 
         let cycling = self.begin_power_cycle();
         self.hw.activate();
+        let _driver_call = self.enter_driver_call();
         let res = self.btis[bti.0].as_ref().expect("checked above").0.map(vmo, perms, req);
+        drop(_driver_call);
         self.hw.deactivate();
         self.end_power_cycle(cycling);
         match res {
@@ -3946,7 +4123,9 @@ impl SmmuUnderTest for RustSmmuV3Harness {
 
         let cycling = self.begin_power_cycle();
         self.hw.activate();
+        let _driver_call = self.enter_driver_call();
         let res = self.btis[bti.0].as_ref().expect("checked above").0.map(vmo, perms, req);
+        drop(_driver_call);
         self.hw.deactivate();
         self.end_power_cycle(cycling);
         match res {
@@ -3985,10 +4164,12 @@ impl SmmuUnderTest for RustSmmuV3Harness {
     fn pmt_unpin(&mut self, pmt: PmtHandle) {
         let cycling = self.begin_power_cycle();
         self.hw.activate();
+        let _driver_call = self.enter_driver_call();
         if let Some(pmt_ref) = self.pmts[pmt.0].as_ref() {
             pmt_ref.release_pinned_memory();
             self.spec.on_pmt_unpinned(pmt.0);
         }
+        drop(_driver_call);
         self.hw.deactivate();
         self.end_power_cycle(cycling);
     }
@@ -3996,6 +4177,7 @@ impl SmmuUnderTest for RustSmmuV3Harness {
     fn pmt_close(&mut self, pmt: PmtHandle) {
         let cycling = self.begin_power_cycle();
         self.hw.activate();
+        let _driver_call = self.enter_driver_call();
         if let Some(pmt_ref) = self.pmts[pmt.0].take() {
             // Closing a pin which is still pinned leaks it, and its BTI is quarantined.
             let spec_pmt = self.spec.pmt(pmt.0);
@@ -4010,13 +4192,16 @@ impl SmmuUnderTest for RustSmmuV3Harness {
             self.hw.set_leaked_pin_streams(None);
             self.spec.on_pmt_dropped(pmt.0);
         }
+        drop(_driver_call);
         self.hw.deactivate();
         self.end_power_cycle(cycling);
     }
 
     fn device_access(&mut self, stream_id: u32, iova: u64, perms: u32) -> DmaTranslationResult {
         self.power_on_to_observe();
+        let _driver_call = self.enter_driver_call();
         let (res, serviced) = self.hw.device_access(stream_id, iova, perms);
+        drop(_driver_call);
         self.note_stream_fault(stream_id, serviced);
         self.normalize(stream_id, iova, perms, res)
     }
@@ -4081,7 +4266,9 @@ impl SmmuUnderTest for RustSmmuV3Harness {
         // An interrupt which became deliverable during the last operation fires now. Nothing
         // but a device access raises the event queue interrupt, and those are accounted for
         // where they are made, so there is nothing to tell the specification here.
+        let _driver_call = self.enter_driver_call();
         let _ = self.hw.service_pending_interrupts();
+        drop(_driver_call);
         if !self.hw.verify_quiescent() {
             return false;
         }
@@ -4185,9 +4372,11 @@ impl SmmuUnderTest for RustSmmuV3Harness {
     fn try_create_duplicate_smmu(&mut self) -> Result<(), Status> {
         self.prepare_zbi_config(&[]);
         self.hw.activate();
+        let _driver_call = self.enter_driver_call();
         // SAFETY: Host test environment; `self.zbi_config.mmio_phys` points to the simulated
         // SMMUv3 register frame activated above.
         let res = unsafe { SmmuV3::create(&self.zbi_config) };
+        drop(_driver_call);
         self.hw.deactivate();
         match res {
             Ok(dup) => {
@@ -4209,8 +4398,10 @@ impl SmmuUnderTest for RustSmmuV3Harness {
         // fault mode records nothing.
         self.power_on_to_observe();
         self.hw.activate();
+        let _driver_call = self.enter_driver_call();
         let (_, serviced) =
             self.hw.device_access(stream_id, NEVER_MAPPED_IOVA, IOMMU_FLAG_PERM_READ);
+        drop(_driver_call);
         self.hw.deactivate();
         self.note_stream_fault(stream_id, serviced);
         serviced.eventq

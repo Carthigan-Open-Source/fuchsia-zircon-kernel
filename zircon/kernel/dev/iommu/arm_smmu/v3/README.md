@@ -546,6 +546,13 @@ takes the least convenient reading of what an SMMU may cache and when.
   queue, limits, power), and detector self-tests: most of them break one of the rules above on
   purpose and check that the model reports it (the same table holds a few tests of the driver's
   helpers). A rule with no detector self-test is not being checked.
+- `test_interleavings.rs` has sequences in which a second thing happens in the middle of a first:
+  a fault during a pin, a BTI's holder acting during a power transition. The tests have one
+  thread, so the second thing is done at a chosen point inside the first, on that thread
+  (`../common/host_env.rs`, "Test hooks"). Where the driver offers nothing to act at (no register
+  access, allocation or sleep between two steps) it has a named point, `SmmuEnv::test_point`,
+  which is nothing in the kernel build. These test the interleavings somebody thought of. They
+  are not a substitute for running the driver on more than one CPU.
 
 Power: the model can lose power (any register access is then reported) and comes back in reset
 state, with every register whose reset value is UNKNOWN holding something unhelpful, its caches

@@ -2295,6 +2295,7 @@ impl SmmuV3 {
         // device did, a fault noted) and must not be lost with the power, so handle them now,
         // as the event worker would. This ends: nothing is being added. A BTI which acts on a
         // record changes memory only; its commands are dropped, which the above made right.
+        SmmuEnv::test_point("v3.prepare_power_off.commands_dropped");
         self.process_events();
 
         // Then stop: interrupts, the command queue, and every path of ours which touches a

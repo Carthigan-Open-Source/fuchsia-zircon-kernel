@@ -59,6 +59,7 @@ if (is_host) {
       "../v3/stream_group.rs",
       "../v3/stream_table.rs",
       "../v3/structures.rs",
+      "../v3/test_interleavings.rs",
       "../v3/test_model.rs",
       "../v3/test_sequences.rs",
       "../v3/unit_tests.rs",

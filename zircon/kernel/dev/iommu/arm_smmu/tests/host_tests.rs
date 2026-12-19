@@ -39,7 +39,7 @@ use arm_smmu::unit_tests;
 use arm_smmu::v2::test_model::{MODEL_DETECTOR_SELF_TESTS, RustSmmuV2Harness, SimHardwareConfig};
 use arm_smmu::v2::{test_interleavings, test_sequences};
 use arm_smmu::v3::test_model::{RustSmmuV3Harness, SimV3Config};
-use arm_smmu::v3::test_sequences as v3_sequences;
+use arm_smmu::v3::{test_interleavings as v3_interleavings, test_sequences as v3_sequences};
 
 /// Asserts that `test` passes and that it gave back every page and spinlock it took.
 fn run(test: impl FnOnce() -> bool) {
@@ -257,6 +257,7 @@ fn every_sequence_is_a_test() {
         include_str!("../common/test_model/sequences.rs"),
         include_str!("../v2/test_interleavings.rs"),
         include_str!("../v2/test_sequences.rs"),
+        include_str!("../v3/test_interleavings.rs"),
         include_str!("../v3/test_sequences.rs"),
     ];
     let mut count = 0;
@@ -642,6 +643,17 @@ v3_sequences! {
 }
 
 // The sequences only SMMUv3 needs.
+// Chosen interleavings (SMMUv3).
+v3_sequences! {
+    v3_interleaved_fault_during_pin => v3_interleavings::run_v3_interleaved_fault_during_pin,
+    v3_interleaved_fault_and_release_before_pin =>
+        v3_interleavings::run_v3_interleaved_fault_and_release_before_pin,
+    v3_interleaved_bti_operations_during_prepare_power_off =>
+        v3_interleavings::run_v3_interleaved_bti_operations_during_prepare_power_off,
+    v3_interleaved_bti_operations_during_reinit =>
+        v3_interleavings::run_v3_interleaved_bti_operations_during_reinit,
+}
+
 v3_sequences! {
     v3_designed_init_and_global_config => v3_sequences::run_v3_designed_init_and_global_config,
     v3_designed_unsupported_hardware => v3_sequences::run_v3_designed_unsupported_hardware,

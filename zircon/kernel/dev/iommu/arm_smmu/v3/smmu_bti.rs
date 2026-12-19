@@ -502,6 +502,7 @@ impl SmmuV3Bti {
         if observed_mode != BtiMode::Translation && req_contig == RequireContiguousMapping::Yes {
             pinned_vmo.lookup_contiguous(vmo_offset, vmo_size)?;
         }
+        SmmuEnv::test_point("v3.map.mode_observed");
 
         // Perform our mapping if we are in translation mode. Then, create our
         // PMT, giving it ownership of any new mapping we just created.
@@ -530,6 +531,7 @@ impl SmmuV3Bti {
                 SmmuV3Pmt::create(self, &mut pmt_guard, pinned_vmo, observed_mode, mapped_location)
             }
             .ok_or(Status::NO_MEMORY)?;
+            SmmuEnv::test_point("v3.map.pmt_created");
 
             // Now enter our lock and attempt to finish the mapping operation. We need to
             // hold the state of the BTI constant during the rest of the process.

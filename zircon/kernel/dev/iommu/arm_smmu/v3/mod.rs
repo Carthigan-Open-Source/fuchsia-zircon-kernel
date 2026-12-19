@@ -63,6 +63,8 @@ pub(crate) mod stream_group;
 pub(crate) mod stream_table;
 pub(crate) mod structures;
 #[cfg(not(is_kernel))]
+pub(crate) mod test_interleavings;
+#[cfg(not(is_kernel))]
 pub(crate) mod test_model;
 #[cfg(not(is_kernel))]
 pub(crate) mod test_sequences;
