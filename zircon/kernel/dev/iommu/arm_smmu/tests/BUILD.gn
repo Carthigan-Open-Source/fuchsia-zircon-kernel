@@ -25,6 +25,7 @@ if (is_host) {
       "../common/mod.rs",
       "../common/page_cache.rs",
       "../common/smmu_mode.rs",
+      "../common/test_model/concurrent.rs",
       "../common/test_model/mod.rs",
       "../common/test_model/sequences.rs",
       "../common/translation_table.rs",

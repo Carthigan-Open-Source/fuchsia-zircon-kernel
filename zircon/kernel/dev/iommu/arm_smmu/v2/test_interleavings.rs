@@ -6,24 +6,40 @@
 
 //! Sequences which test what the SMMUv2 driver does when two things happen at once.
 //!
-//! The host tests have one thread. Here, what a second thread or another CPU's interrupt
-//! handler would do in the middle of an operation is done at a chosen point inside it, on the
-//! same thread (`RustSmmuV2Harness::inject`, and `host_env`'s "Test hooks"). Each sequence is
-//! one interleaving which the driver's locking or ordering was designed for, made to happen.
-//! They find nothing nobody thought of: that takes real concurrency.
+//! Most sequences here run on one thread, injecting what a second thread or another CPU's
+//! interrupt handler would do at a chosen point inside an operation (`RustSmmuV2Harness::inject`,
+//! and `host_env`'s "Test hooks"). Sequences that need genuine multi-thread lock contention or
+//! blocking waits (such as `run_interleaved_concurrent_fault_lock_and_in_flight`) drive multiple
+//! cooperatively scheduled threads via `host_env::run_concurrently`. Each sequence targets a
+//! specific interleaving the driver's locking or ordering was designed for.
 //!
 //! The interrupt handler and the fault worker are also run separately here
 //! (`take_context_fault`, `run_fault_worker`), with other operations between the two, which is
 //! the simplest interleaving of all and needs no injection.
 
+use core::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
 use debug::dprintf;
 
 use super::test_model::{Injected, RustSmmuV2Harness, SmmuV2UnderTest, TestPoint};
 use crate::arm_smmu::common::constants::{IOMMU_FLAG_PERM_READ, IOMMU_FLAG_PERM_WRITE, PAGE_SIZE};
+use crate::arm_smmu::common::env::SmmuEnv;
+use crate::arm_smmu::common::host_env;
 use crate::arm_smmu::common::test_model::SmmuUnderTest;
+use crate::arm_smmu::common::test_model::concurrent::{MtHarness, MtPowerStep};
 use crate::arm_smmu::common::test_model::sequences::{seq_check, seq_check_eq, seq_try};
 
 const RW: u32 = IOMMU_FLAG_PERM_READ | IOMMU_FLAG_PERM_WRITE;
+
+fn wait_until(flag: &AtomicBool, label: &str) {
+    let mut spins = 0u32;
+    while !flag.load(Ordering::Acquire) {
+        spins += 1;
+        assert!(spins < 10_000, "timed out waiting for {label}");
+        SmmuEnv::host_yield_thread();
+    }
+}
 
 /// A BTI is closed between its fault interrupt being taken and the fault worker running.
 ///
@@ -595,9 +611,10 @@ pub fn run_interleaved_fault_during_power_off_drain(sut: &mut RustSmmuV2Harness)
         else {
             return false;
         };
-        let (Some(cb_first), Some(cb_second)) =
-            (sut.context_for_stream(u32::from(SIDS[0])), sut.context_for_stream(u32::from(SIDS[1])))
-        else {
+        let (Some(cb_first), Some(cb_second)) = (
+            sut.context_for_stream(u32::from(SIDS[0])),
+            sut.context_for_stream(u32::from(SIDS[1])),
+        ) else {
             return false;
         };
         seq_check!(cb_first < cb_second);
@@ -654,6 +671,217 @@ pub fn run_interleaved_fault_during_power_off_drain(sut: &mut RustSmmuV2Harness)
         sut.destroy_smmu();
         seq_check!(!sut.has_hazard());
         seq_check_eq!(sut.pmm_allocated_page_count(), 0);
+    }
+    true
+}
+
+/// Exercises multi-threaded `fault_lock` contention and `vec.in_flight` / `in_flight_event`
+/// synchronization across `fault_worker`, `prepare_power_off`, `shutdown_bti`, and
+/// `release_quarantine`.
+///
+/// Covers two multi-threaded scenarios across seeds and operating modes:
+/// 1. `fault_worker` pops a pending context bank and pauses at `"v2.fault_worker.next"` while
+///    holding `fault_lock`, and a second thread calls `prepare_power_off()`. `drain_context_faults`
+///    blocks on `fault_lock` until `fault_worker` finishes placing the BTI into `Fault` mode, so
+///    the fault state survives power-off and re-initialization.
+/// 2. `fault_worker` pauses mid-delivery (`"v2.fault_worker.next"` or
+///    `"v2.fault_worker.delivered"`) with `vec.in_flight == true` while concurrent threads close
+///    the BTI (`shutdown_bti` waiting on `in_flight_event` under `SmmuV2::lock`), call
+///    `release_quarantine`, and (for half the seeds) call `prepare_power_off()`, verifying
+///    deadlock-free lock ordering, clean context bank recycling, and zero page leaks.
+pub fn run_interleaved_concurrent_fault_lock_and_in_flight(sut: &mut RustSmmuV2Harness) -> bool {
+    dprintf!(INFO, "[Backend: {}] InterleavedConcurrentFaultLockAndInFlight\n", sut.backend_name());
+    const SID_A: u16 = 0x5b;
+    const SID_B: u16 = 0x5c;
+
+    // Scenario 1: `fault_lock` contention between `fault_worker` and `prepare_power_off` +
+    // immediate `power_off`. Without `fault_lock`, `prepare_power_off` would finish and power off
+    // the SMMU while `fault_worker` is paused at `"v2.fault_worker.next"` before reading `FSR`.
+    for mode in ["enforced", "passthru"] {
+        for seed in 1..=4u64 {
+            sut.reset_default(mode);
+            seq_check_eq!(sut.create_smmu(), Ok(()));
+            let Ok(bti) = sut.create_bti(SID_A as u64) else {
+                return false;
+            };
+
+            host_env::set_work_has_own_thread(true);
+            seq_check!(sut.take_context_fault(SID_A));
+            seq_check!(!sut.bti_in_fault_state(bti));
+
+            let worker_in_fault_lock = Arc::new(AtomicBool::new(false));
+            let worker_in_fault_lock_hook = worker_in_fault_lock.clone();
+            host_env::add_send_test_hook(
+                TestPoint::Named("v2.fault_worker.next"),
+                0,
+                "pause fault_worker under fault_lock before prepare_power_off",
+                std::boxed::Box::new(move || {
+                    worker_in_fault_lock_hook.store(true, Ordering::Release);
+                    SmmuEnv::host_yield_thread();
+                }),
+            );
+
+            let prepare_ok = Arc::new(AtomicBool::new(false));
+            let prepare_ok_out = prepare_ok.clone();
+            let waiter = worker_in_fault_lock.clone();
+            let mut power = sut.mt_power();
+            sut.hw.activate();
+            let _ = host_env::run_concurrently(
+                seed,
+                std::vec![
+                    std::boxed::Box::new(|| {
+                        host_env::run_deferred_work_as_worker();
+                    }),
+                    std::boxed::Box::new(move || {
+                        wait_until(&waiter, "v2.fault_worker.next");
+                        let ok = power(MtPowerStep::Prepare) && power(MtPowerStep::Off);
+                        prepare_ok_out.store(ok, Ordering::Release);
+                    }),
+                ],
+            );
+            sut.hw.deactivate();
+            host_env::set_work_has_own_thread(false);
+            host_env::clear_test_hooks();
+
+            sut.spec.set_bti_fault_by_stream_id(u32::from(SID_A), true);
+            seq_check!(worker_in_fault_lock.load(Ordering::Acquire));
+            seq_check!(prepare_ok.load(Ordering::Acquire));
+            seq_check!(sut.bti_in_fault_state(bti));
+            seq_check!(sut.hw.first_unmasked_line().is_none());
+            seq_check!(!sut.has_hazard());
+
+            sut.hw_power_on();
+            seq_check_eq!(sut.reinit_after_power_on(), Ok(()));
+            seq_check!(sut.bti_in_fault_state(bti));
+            seq_check!(sut.verify_invariants());
+
+            sut.bti_release_quarantine(bti);
+            seq_check!(!sut.bti_in_fault_state(bti));
+            seq_check!(sut.verify_invariants());
+
+            sut.drop_bti(bti);
+            sut.destroy_smmu();
+            seq_check!(!sut.has_hazard());
+            seq_check_eq!(sut.pmm_allocated_page_count(), 0);
+        }
+    }
+
+    // Scenario 2: `vec.in_flight` + `in_flight_event` across `fault_worker`, `shutdown_bti`,
+    // `release_quarantine`, and (for seeds 5..=8) `prepare_power_off`.
+    for mode in ["enforced", "passthru"] {
+        for seed in 1..=8u64 {
+            let point = if seed % 2 == 0 {
+                TestPoint::Named("v2.fault_worker.next")
+            } else {
+                TestPoint::Named("v2.fault_worker.delivered")
+            };
+            let with_power_off = seed > 4;
+
+            sut.reset_default(mode);
+            seq_check_eq!(sut.create_smmu(), Ok(()));
+            let Ok(bti) = sut.create_bti(SID_B as u64) else {
+                return false;
+            };
+            let Some(cb) = sut.context_for_stream(u32::from(SID_B)) else {
+                return false;
+            };
+            if mode == "enforced" {
+                let Ok(pmt) = sut.bti_map_contiguous(bti, 0x8000_0000, 1, 0, PAGE_SIZE, RW, true)
+                else {
+                    return false;
+                };
+                sut.pmt_close(pmt);
+            }
+
+            let Some(bti_close) = sut.mt_take_bti(bti) else {
+                return false;
+            };
+            let bti_release = bti_close.clone();
+
+            host_env::set_work_has_own_thread(true);
+            seq_check!(sut.take_context_fault(SID_B));
+
+            let worker_mid_delivery = Arc::new(AtomicBool::new(false));
+            let worker_mid_hook = worker_mid_delivery.clone();
+            host_env::add_send_test_hook(
+                point,
+                0,
+                "pause fault_worker with vec.in_flight set",
+                std::boxed::Box::new(move || {
+                    worker_mid_hook.store(true, Ordering::Release);
+                    SmmuEnv::host_yield_thread();
+                }),
+            );
+
+            let w_close = worker_mid_delivery.clone();
+            let w_release = worker_mid_delivery.clone();
+            let power_ok = Arc::new(AtomicBool::new(!with_power_off));
+            let mut tasks: std::vec::Vec<std::boxed::Box<dyn FnOnce() + Send>> = std::vec![
+                std::boxed::Box::new(|| {
+                    host_env::run_deferred_work_as_worker();
+                }),
+                std::boxed::Box::new(move || {
+                    wait_until(&w_close, "fault_worker mid-delivery (close)");
+                    bti_close.on_dispatcher_zero_handles();
+                    drop(bti_close);
+                }),
+                std::boxed::Box::new(move || {
+                    wait_until(&w_release, "fault_worker mid-delivery (release)");
+                    bti_release.release_quarantine();
+                    drop(bti_release);
+                }),
+            ];
+            if with_power_off {
+                let w_power = worker_mid_delivery.clone();
+                let power_ok_out = power_ok.clone();
+                let mut power = sut.mt_power();
+                tasks.push(std::boxed::Box::new(move || {
+                    wait_until(&w_power, "fault_worker mid-delivery (power)");
+                    let ok = power(MtPowerStep::Prepare) && power(MtPowerStep::Off);
+                    power_ok_out.store(ok, Ordering::Release);
+                }));
+            }
+
+            sut.hw.activate();
+            let _ = host_env::run_concurrently(seed, tasks);
+            sut.hw.deactivate();
+            host_env::set_work_has_own_thread(false);
+            host_env::clear_test_hooks();
+
+            sut.spec.on_bti_release_quarantine(bti.0);
+            sut.spec.on_bti_zero_handles(bti.0);
+            sut.spec.on_bti_dropped(bti.0);
+            seq_check!(worker_mid_delivery.load(Ordering::Acquire));
+            seq_check!(power_ok.load(Ordering::Acquire));
+
+            if with_power_off {
+                sut.hw_power_on();
+                seq_check_eq!(sut.reinit_after_power_on(), Ok(()));
+            }
+            seq_check!(sut.is_context_fault_status_cleared(cb));
+            seq_check!(sut.verify_invariants());
+
+            // Reuse the recycled context bank with a fresh BTI to prove no stale `pending` or
+            // `in_flight` state survived teardown.
+            let Ok(reused) = sut.create_bti((SID_B + 1) as u64) else {
+                return false;
+            };
+            seq_check_eq!(sut.context_for_stream(u32::from(SID_B + 1)), Some(cb));
+            seq_check!(!sut.bti_in_fault_state(reused));
+            let Ok(pmt2) = sut.bti_map_contiguous(reused, 0x8010_0000, 1, 0, PAGE_SIZE, RW, true)
+            else {
+                return false;
+            };
+            let Ok(addr2) = sut.pmt_query_address(pmt2, 0, PAGE_SIZE as usize) else {
+                return false;
+            };
+            seq_check!(sut.translate_dma(u32::from(SID_B + 1), addr2.device_vaddr, RW).is_ok());
+            sut.pmt_unpin_and_drop(pmt2);
+            sut.drop_bti(reused);
+            sut.destroy_smmu();
+            seq_check!(!sut.has_hazard());
+            seq_check_eq!(sut.pmm_allocated_page_count(), 0);
+        }
     }
     true
 }

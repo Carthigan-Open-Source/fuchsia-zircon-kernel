@@ -6,15 +6,21 @@
 
 //! Sequences which test what the SMMUv3 driver does when two things happen at once.
 //!
-//! As `v2/test_interleavings.rs`: the host tests have one thread, and what a second thread
-//! would do in the middle of an operation is done at a chosen point inside it, on the same
-//! thread (`RustSmmuV3Harness::inject`, and `host_env`'s "Test hooks").
+//! As `v2/test_interleavings.rs`: most sequences run on one thread, injecting what a second
+//! thread would do at a chosen point inside an operation (`RustSmmuV3Harness::inject`, and
+//! `host_env`'s "Test hooks"), while sequences that require multi-thread lock contention or
+//! blocking waits drive cooperatively scheduled threads via `host_env::run_concurrently`.
+
+use core::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 use debug::dprintf;
 use zx_status::Status;
 
 use super::test_model::{InjectedV3, RustSmmuV3Harness, TestPoint};
 use crate::arm_smmu::common::constants::{IOMMU_FLAG_PERM_READ, IOMMU_FLAG_PERM_WRITE, PAGE_SIZE};
+use crate::arm_smmu::common::env::SmmuEnv;
+use crate::arm_smmu::common::host_env;
 use crate::arm_smmu::common::test_model::SmmuUnderTest;
 use crate::arm_smmu::common::test_model::sequences::{seq_check, seq_check_eq, seq_try};
 
@@ -202,6 +208,180 @@ pub fn run_v3_interleaved_bti_operations_during_reinit(sut: &mut RustSmmuV3Harne
     for mode in ["enforced", "passthru"] {
         let point = TestPoint::Mmio { paddr: sut.reg_paddr(REG_IDR0), write: false };
         seq_check!(release_and_unpin_during(sut, mode, point, false));
+    }
+    true
+}
+
+/// Checks `SmmuV3Bti::release_quarantine` event-drain and idempotency semantics under
+/// `SmmuV3::event_lock`.
+///
+/// Covers three cases:
+/// 1. An operational BTI has an unserviced fault queued for `event_worker`. Calling
+///    `release_quarantine` while the BTI is not yet in `BtiMode::Fault` is an idempotent no-op
+///    and does not forgive the unreported fault; when `event_worker` runs, the BTI enters
+///    `BtiMode::Fault`.
+/// 2. A fault event has been recorded and queued for `event_worker` without the worker running
+///    yet, and the BTI is already in `BtiMode::Fault` (e.g. from a leaked PMT).
+///    `release_quarantine` drains `process_events()` to empty and restores `BtiMode::Translation`
+///    so a later wakeup of `event_worker` finds nothing left to re-fault.
+/// 3. Same setup, except `event_worker` has already popped the fault batch under `irq_lock` and
+///    dropped `irq_lock` (`"v3.process_events.batch_popped"`) when another thread calls
+///    `release_quarantine`. `event_lock` holds `release_quarantine` until the worker finishes
+///    dispatching the batch, so `release_quarantine` recovers the BTI instead of racing ahead and
+///    letting the in-flight batch re-fault it afterwards.
+pub fn run_v3_interleaved_release_drains_pending_event(sut: &mut RustSmmuV3Harness) -> bool {
+    dprintf!(INFO, "[Backend: {}] V3InterleavedReleaseDrainsPendingEvent\n", sut.backend_name());
+    const SID: u16 = 0x63;
+
+    // Case 1: Operational BTI with an unserviced fault -- `release_quarantine` must not drain and
+    // forgive the unreported fault.
+    sut.reset_default("enforced");
+    seq_check_eq!(sut.create_smmu(), Ok(()));
+    let Ok(bti) = sut.create_bti(SID as u64) else {
+        return false;
+    };
+    host_env::set_work_has_own_thread(true);
+    let faulted = sut.inject_stream_fault(u32::from(SID));
+    let unserviced_before_release = !sut.bti_in_fault_state(bti);
+    // Call the BTI directly so the reference model stays in sync with the worker actually
+    // delivering the fault below.
+    if let Some(bti_ref) = sut.bti_ref(bti).cloned() {
+        bti_ref.release_quarantine();
+    } else {
+        return false;
+    }
+    host_env::run_deferred_work_as_worker();
+    host_env::set_work_has_own_thread(false);
+    seq_check!(faulted);
+    seq_check!(unserviced_before_release);
+    seq_check!(sut.bti_in_fault_state(bti));
+    sut.bti_release_quarantine(bti);
+    seq_check!(!sut.bti_in_fault_state(bti));
+    seq_check!(sut.verify_invariants());
+    sut.drop_bti(bti);
+    sut.destroy_smmu();
+    seq_check!(!sut.has_hazard());
+    seq_check_eq!(sut.pmm_allocated_page_count(), 0);
+
+    // Case 2: BTI is already in `BtiMode::Fault` (via a leaked PMT) while an earlier fault event
+    // is still queued for `event_worker`. `release_quarantine` drains the queue to empty before
+    // restoring operational mode so the worker cannot re-fault the BTI afterwards.
+    sut.reset_default("enforced");
+    seq_check_eq!(sut.create_smmu(), Ok(()));
+    let Ok(bti) = sut.create_bti(SID as u64) else {
+        return false;
+    };
+    let Ok(leak_pmt) = sut.bti_map_contiguous(bti, 0x8020_0000, 1, 0, PAGE_SIZE, RW, true) else {
+        return false;
+    };
+    host_env::set_work_has_own_thread(true);
+    let faulted = sut.inject_stream_fault(u32::from(SID));
+    let unserviced_before_leak = !sut.bti_in_fault_state(bti);
+    sut.pmt_leak_and_drop(leak_pmt);
+    let faulted_before_release = sut.bti_in_fault_state(bti);
+    sut.bti_release_quarantine(bti);
+    host_env::run_deferred_work_as_worker();
+    host_env::set_work_has_own_thread(false);
+    seq_check!(faulted);
+    seq_check!(unserviced_before_leak);
+    seq_check!(faulted_before_release);
+    seq_check!(!sut.bti_in_fault_state(bti));
+    seq_check!(sut.verify_invariants());
+    let Ok(pmt) = sut.bti_map_contiguous(bti, 0x8000_0000, 1, 0, PAGE_SIZE, RW, true) else {
+        return false;
+    };
+    let Ok(addr) = sut.pmt_query_address(pmt, 0, PAGE_SIZE as usize) else {
+        return false;
+    };
+    seq_check!(sut.translate_dma(u32::from(SID), addr.device_vaddr, RW).is_ok());
+    sut.pmt_unpin_and_drop(pmt);
+    sut.drop_bti(bti);
+    sut.destroy_smmu();
+    seq_check!(!sut.has_hazard());
+    seq_check_eq!(sut.pmm_allocated_page_count(), 0);
+
+    // Case 3: BTI is already in `BtiMode::Fault`, and `event_worker` has popped the earlier fault
+    // batch and dropped `irq_lock` when a second thread calls `release_quarantine`.
+    for seed in 1..=4u64 {
+        sut.reset_default("enforced");
+        seq_check_eq!(sut.create_smmu(), Ok(()));
+        let Ok(bti) = sut.create_bti(SID as u64) else {
+            return false;
+        };
+        let Ok(leak_pmt) = sut.bti_map_contiguous(bti, 0x8030_0000, 1, 0, PAGE_SIZE, RW, true)
+        else {
+            return false;
+        };
+        let Some(bti_ref) = sut.bti_ref(bti).cloned() else {
+            return false;
+        };
+        host_env::set_work_has_own_thread(true);
+        let faulted = sut.inject_stream_fault(u32::from(SID));
+        let unserviced_before_race = !sut.bti_in_fault_state(bti);
+        sut.pmt_leak_and_drop(leak_pmt);
+        let faulted_before_race = sut.bti_in_fault_state(bti);
+
+        let batch_popped = Arc::new(AtomicBool::new(false));
+        let batch_popped_hook = batch_popped.clone();
+        host_env::add_send_test_hook(
+            TestPoint::Named("v3.process_events.batch_popped"),
+            0,
+            "switch to release_quarantine after batch pop",
+            std::boxed::Box::new(move || {
+                batch_popped_hook.store(true, Ordering::Release);
+                SmmuEnv::host_yield_thread();
+            }),
+        );
+
+        sut.hw.activate();
+        let batch_popped_waiter = batch_popped.clone();
+        let _ = host_env::run_concurrently(
+            seed,
+            std::vec![
+                std::boxed::Box::new(|| {
+                    host_env::run_deferred_work_as_worker();
+                }),
+                std::boxed::Box::new(move || {
+                    let mut spins = 0u32;
+                    while !batch_popped_waiter.load(Ordering::Acquire) {
+                        spins += 1;
+                        assert!(
+                            spins < 10_000,
+                            "event_worker never reached v3.process_events.batch_popped"
+                        );
+                        SmmuEnv::host_yield_thread();
+                    }
+                    bti_ref.release_quarantine();
+                }),
+            ],
+        );
+        sut.hw.deactivate();
+        host_env::set_work_has_own_thread(false);
+        host_env::clear_test_hooks();
+
+        seq_check!(faulted);
+        seq_check!(unserviced_before_race);
+        seq_check!(faulted_before_race);
+        seq_check!(batch_popped.load(Ordering::Acquire));
+        // Prove the concurrent `bti_ref.release_quarantine()` waited for `event_worker` and
+        // recovered `bti` out of `BtiMode::Fault` before updating the reference model's state
+        // below.
+        seq_check!(!sut.bti_in_fault_state(bti));
+        sut.bti_release_quarantine(bti);
+        seq_check!(sut.verify_invariants());
+
+        let Ok(pmt) = sut.bti_map_contiguous(bti, 0x8010_0000, 1, 0, PAGE_SIZE, RW, true) else {
+            return false;
+        };
+        let Ok(addr) = sut.pmt_query_address(pmt, 0, PAGE_SIZE as usize) else {
+            return false;
+        };
+        seq_check!(sut.translate_dma(u32::from(SID), addr.device_vaddr, RW).is_ok());
+        sut.pmt_unpin_and_drop(pmt);
+        sut.drop_bti(bti);
+        sut.destroy_smmu();
+        seq_check!(!sut.has_hazard());
+        seq_check_eq!(sut.pmm_allocated_page_count(), 0);
     }
     true
 }

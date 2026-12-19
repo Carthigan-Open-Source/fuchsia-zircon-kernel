@@ -25,6 +25,7 @@ Rust ones.
 | The `Iommu`, `Bti` and `Pmt` types which dispatch to this driver or the stub IOMMU | `../mod.rs`, `../stub.rs` |
 | Host tests (`fx test arm_smmu_tests`) | `tests/host_tests.rs`, with the hardware model in `v2/test_model.rs` and `common/test_model/` |
 | Host tests of what happens when two things happen at once | `v2/test_interleavings.rs`, `v3/test_interleavings.rs`; the mechanism is in `common/host_env.rs`, "Test hooks" |
+| Host tests which run the driver on several threads | `common/test_model/concurrent.rs`; the mechanism is in `common/host_env.rs`, "Threads" |
 | In-kernel tests (`k ut arm_smmu`, `k ut arm_smmu_v2`) | `unit_tests.rs`, `v2/unit_tests.rs` |
 | The SMMUv3 driver, which this document does not describe | `v3/`, and [`v3/README.md`](v3/README.md) |
 
@@ -1358,8 +1359,9 @@ is enabled again only once the BTI's register code reaches the hardware again.
    ASID are invalidated and the invalidation completed; the bank is disabled (`SCTLR = 0`); its
    flag is cleared. (All under one hold of the lock. A thread which is waiting for the lock to
    unpin memory gets it with the flag clear, and releases the memory with no invalidation of
-   its own. Adopted banks wait for step 5's global invalidation before clearing `SCTLR = 0`.)
-   Unowned context banks are filled under `SmmuV2::lock`.
+   its own. The tests which run several threads found that with the invalidation left to step 5,
+   which is after the lock is released. Adopted banks wait for step 5's global invalidation before
+   clearing `SCTLR = 0`.) Unowned context banks are filled under `SmmuV2::lock`.
 5. Every TLB entry is invalidated and the invalidation completed (section 9.3), and adopted banks
    are disabled (`SCTLR = 0`), followed by a device memory barrier. Nothing can start another
    invalidation after it.

@@ -611,6 +611,8 @@ v2_interleavings! {
         test_interleavings::run_interleaved_fault_and_release_before_pin,
     interleaved_fault_during_power_off_drain =>
         test_interleavings::run_interleaved_fault_during_power_off_drain,
+    interleaved_concurrent_fault_lock_and_in_flight =>
+        test_interleavings::run_interleaved_concurrent_fault_lock_and_in_flight,
 }
 
 // ------------------------------------------------------------------
@@ -665,6 +667,8 @@ v3_sequences! {
         v3_interleavings::run_v3_interleaved_bti_operations_during_prepare_power_off,
     v3_interleaved_bti_operations_during_reinit =>
         v3_interleavings::run_v3_interleaved_bti_operations_during_reinit,
+    v3_interleaved_release_drains_pending_event =>
+        v3_interleavings::run_v3_interleaved_release_drains_pending_event,
 }
 
 v3_sequences! {
@@ -722,6 +726,161 @@ fn v3_randomized_mini_stress_fresh_seed() {
     run_v3_sequence(|sut| {
         sequences::run_randomized_mini_stress(sut, ArmSmmuMode::Passthru, seed.wrapping_add(1), 300)
     });
+}
+
+// ------------------------------------------------------------------
+// Several threads at once
+// ------------------------------------------------------------------
+
+/// Fixed number of concurrent stress rounds per operating mode in the default mini-stress tests.
+///
+/// Using a fixed round count keeps default CQ runs fast (~2-4 s) and makes `ARM_SMMU_MODEL_SEED`
+/// replay deterministic regardless of host speed or sanitizer overhead; wall-clock soaking lives
+/// in `long_concurrent_stress`.
+const CONCURRENT_MINI_ROUNDS: usize = 60;
+
+/// Runs `rounds` rounds of concurrent requests against `sut` in each mode.
+///
+/// The seed is new every time, and printed: a seed chooses the requests and the order in which
+/// the threads take turns, so set `ARM_SMMU_MODEL_SEED` to it to see a failure again. That
+/// works on the build which failed. Change the driver, a model or a test and the same seed is
+/// a different run.
+fn concurrent_stress<S: arm_smmu::common::test_model::SmmuUnderTest>(
+    what: &str,
+    sut: &mut S,
+    rounds: usize,
+) -> bool {
+    use arm_smmu::common::test_model::concurrent;
+    let seed = fresh_model_seed();
+    println!("concurrent_mini_stress ({what}): ARM_SMMU_MODEL_SEED={seed:#x}");
+    host_env::flush_host_stdio();
+    for (mode, seed) in
+        [(ArmSmmuMode::Enforced, seed), (ArmSmmuMode::Passthru, seed.wrapping_add(1))]
+    {
+        let mut stats = concurrent::MtStressStats::default();
+        let ok = concurrent::run_concurrent_mini_stress(
+            sut,
+            mode,
+            seed,
+            rounds,
+            std::time::Duration::MAX,
+            &mut stats,
+        );
+        println!("concurrent_mini_stress ({what}, {mode:?}): {stats:?}");
+        if !ok {
+            println!(
+                "concurrent_mini_stress: FAILED on {what}, {mode:?}; replay with ARM_SMMU_MODEL_SEED={:#x}",
+                if mode == ArmSmmuMode::Enforced { seed } else { seed.wrapping_sub(1) }
+            );
+            return false;
+        }
+    }
+    true
+}
+
+/// The check of a round's results is itself checked: see `concurrent::test_explain`.
+#[test]
+fn concurrent_round_oracle() {
+    run(arm_smmu::common::test_model::concurrent::test_explain);
+}
+
+#[test]
+fn concurrent_mini_stress() {
+    run_sequence(|sut| concurrent_stress("SMMUv2", sut, CONCURRENT_MINI_ROUNDS));
+}
+
+#[test]
+fn v3_concurrent_mini_stress() {
+    run_v3_sequence(|sut| concurrent_stress("SMMUv3", sut, CONCURRENT_MINI_ROUNDS));
+}
+
+/// A long run of the concurrent sequences: both drivers in both modes, over and over with a
+/// new seed each time, until a time budget is spent. Not run by default:
+///
+/// ```text
+/// ARM_SMMU_STRESS_SECONDS=600 arm_smmu_tests --ignored --nocapture long_concurrent_stress
+/// ```
+///
+/// `ARM_SMMU_STRESS_SECONDS` defaults to 600. A failure prints the seed, the driver and the
+/// mode; replay it by setting `ARM_SMMU_MODEL_SEED` to that seed, on the same build.
+#[test]
+#[ignore = "long: run it by name, with --ignored"]
+fn long_concurrent_stress() {
+    use arm_smmu::common::test_model::concurrent;
+    const ROUNDS: usize = 50;
+    let budget = std::time::Duration::from_secs(
+        std::env::var("ARM_SMMU_STRESS_SECONDS")
+            .ok()
+            .map(|text| text.trim().parse().expect("ARM_SMMU_STRESS_SECONDS is a number"))
+            .unwrap_or(600),
+    );
+    let first_seed = fresh_model_seed();
+    let start = std::time::Instant::now();
+    let mut total = concurrent::MtStressStats::default();
+    let mut times_round = 0u64;
+    let (mut v2_rounds, mut v3_rounds) = (0usize, 0usize);
+    while start.elapsed() < budget {
+        let seed = first_seed.wrapping_add(times_round.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+        println!("long_concurrent_stress: pass {times_round}, ARM_SMMU_MODEL_SEED={seed:#x}");
+        host_env::flush_host_stdio();
+        for (mode, mode_seed) in
+            [(ArmSmmuMode::Enforced, seed), (ArmSmmuMode::Passthru, seed.wrapping_add(1))]
+        {
+            // (Each run counts its own rounds: the count is also where a run stops.)
+            let mut v2_stats = concurrent::MtStressStats::default();
+            let left = budget.saturating_sub(start.elapsed());
+            run_sequence(|sut| {
+                let ok = concurrent::run_concurrent_mini_stress(
+                    sut,
+                    mode,
+                    mode_seed,
+                    ROUNDS,
+                    left / 2,
+                    &mut v2_stats,
+                );
+                if !ok {
+                    println!(
+                        "long_concurrent_stress: FAILED on SMMUv2, {mode:?}, ARM_SMMU_MODEL_SEED={seed:#x}"
+                    );
+                }
+                ok
+            });
+            let mut v3_stats = concurrent::MtStressStats::default();
+            let left = budget.saturating_sub(start.elapsed());
+            run_v3_sequence(|sut| {
+                let ok = concurrent::run_concurrent_mini_stress(
+                    sut,
+                    mode,
+                    mode_seed,
+                    ROUNDS,
+                    left,
+                    &mut v3_stats,
+                );
+                if !ok {
+                    println!(
+                        "long_concurrent_stress: FAILED on SMMUv3, {mode:?}, ARM_SMMU_MODEL_SEED={seed:#x}"
+                    );
+                }
+                ok
+            });
+            for stats in [v2_stats, v3_stats] {
+                total.rounds += stats.rounds;
+                total.requests += stats.requests;
+                total.shared_bti_requests += stats.shared_bti_requests;
+                total.power_rounds += stats.power_rounds;
+            }
+            v2_rounds += v2_stats.rounds;
+            v3_rounds += v3_stats.rounds;
+        }
+        times_round += 1;
+    }
+    println!(
+        "long_concurrent_stress: {total:?} ({v2_rounds} rounds on SMMUv2, {v3_rounds} on SMMUv3) in {:?}",
+        start.elapsed()
+    );
+    // A run which was given the time for both and did not reach one of them tested less than
+    // it says.
+    assert!(budget.as_secs() < 10 || (v2_rounds != 0 && v3_rounds != 0));
 }
 
 /// A long run of the randomized stress sequence: SMMUv2, and SMMUv3 on every simulated hardware

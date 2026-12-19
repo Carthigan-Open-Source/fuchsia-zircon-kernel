@@ -13,6 +13,7 @@
 //! accesses and translation contexts. Operations in terms of stream match registers, context
 //! banks and SMMUv2 fault registers live in `v2::test_model::SmmuV2UnderTest`.
 
+pub mod concurrent;
 pub mod sequences;
 
 use core::ffi::c_char;
@@ -2819,6 +2820,14 @@ pub trait SmmuUnderTest {
     /// Unlike [`Self::device_access`] this does not depend on what is mapped, so it also works
     /// when the stream is not being translated.
     fn inject_stream_fault(&mut self, stream_id: u32) -> bool;
+
+    /// Makes the requests of `round` on threads of their own, concurrently, and returns what
+    /// became of each, or `None` if what the driver did is not what the requests do in any
+    /// order. See [`concurrent::run_round`].
+    fn run_concurrent_round(
+        &mut self,
+        round: &concurrent::MtRound,
+    ) -> Option<std::vec::Vec<std::vec::Vec<concurrent::MtOutcome>>>;
 
     /// Writes the hardware's current stage 1 translation contexts into `out` and returns how
     /// many there are.

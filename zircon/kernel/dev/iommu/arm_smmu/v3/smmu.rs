@@ -3265,6 +3265,7 @@ impl SmmuV3 {
                     }
                 }
             }
+            SmmuEnv::test_point("v3.process_events.batch_popped");
 
             if let Some((vector, status)) = unmask_err {
                 dprintf!(

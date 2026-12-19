@@ -107,6 +107,9 @@ use crate::arm_smmu::common::constants::{
 };
 use crate::arm_smmu::common::env::{HwStructKind, TableCacheEvent};
 pub use crate::arm_smmu::common::host_env::TestPoint;
+use crate::arm_smmu::common::test_model::concurrent::{
+    MtHarness, MtOutcome, MtPowerStep, MtRound, is_reported_fault, run_round,
+};
 use crate::arm_smmu::common::test_model::{
     AbstractIommuSpec, AccessPrivilege, BtiHandle, DmaFaultType, DmaTranslationResult, HwUse,
     MAX_MODEL_BTIS, MAX_MODEL_PMTS, MAX_SIM_CONTEXT_BANKS, PmtHandle, SimPhysMem,
@@ -2011,7 +2014,12 @@ impl SimSmmuV3 {
         if self.eventq_irq_pending && !SmmuEnv::host_interrupt_mock_is_masked(eventq_irq) {
             self.eventq_irq_pending = false;
             serviced.eventq = SmmuEnv::host_interrupt_mock_trigger(eventq_irq);
-            if serviced.eventq && !self.eventq_empty() {
+            if serviced.eventq
+                && self.powered
+                && self.eventqen()
+                && !SmmuEnv::host_interrupt_mock_is_masked(eventq_irq)
+                && !self.eventq_empty()
+            {
                 // The interrupt is only raised again when the queue next goes from empty to
                 // non-empty, so a handler must not leave records behind.
                 let (prod, cons) = (self.regs.eventq_prod, self.regs.eventq_cons);
@@ -2025,7 +2033,10 @@ impl SimSmmuV3 {
                 self.gerror_irq_pending = false;
             }
         }
-        if self.gerror_irq_pending && !SmmuEnv::host_interrupt_mock_is_masked(gerror_irq) {
+        if self.powered
+            && self.gerror_irq_pending
+            && !SmmuEnv::host_interrupt_mock_is_masked(gerror_irq)
+        {
             self.gerror_irq_pending = false;
             serviced.gerror = SmmuEnv::host_interrupt_mock_trigger(gerror_irq);
         }
@@ -3904,6 +3915,154 @@ impl Drop for RustSmmuV3Harness {
     }
 }
 
+impl MtHarness for RustSmmuV3Harness {
+    type Bti = RefPtr<SmmuV3Bti>;
+    type Pmt = RefPtr<SmmuV3Pmt>;
+
+    fn mt_begin(&mut self) -> bool {
+        // The harness makes no power transition of its own around a round's requests (a
+        // round has its own), and the hardware must be in use when a round starts.
+        if self.smmu.is_none() || self.power_cycle_period != 0 || self.awaiting_first_power_on {
+            return false;
+        }
+        self.hw.activate();
+        self.hw.stage1_tlb.set_mid_operation(true);
+        true
+    }
+
+    fn mt_end(&mut self) {
+        self.hw.stage1_tlb.set_mid_operation(false);
+        self.hw.deactivate();
+    }
+
+    fn mt_spec(&mut self) -> &mut AbstractIommuSpec {
+        &mut self.spec
+    }
+
+    fn mt_bti(&self, bti: BtiHandle) -> Option<Self::Bti> {
+        self.btis[bti.0].as_ref().map(|(bti, _)| bti.clone())
+    }
+
+    fn mt_take_bti(&mut self, bti: BtiHandle) -> Option<Self::Bti> {
+        self.btis[bti.0].take().map(|(bti, _)| bti)
+    }
+
+    fn mt_bti_slot_free(&self, slot: usize) -> bool {
+        self.btis[slot].is_none()
+    }
+
+    fn mt_store_bti(&mut self, slot: usize, bti: Self::Bti) {
+        self.btis[slot] = Some((bti, false));
+    }
+
+    fn mt_take_pmt(&mut self, pmt: PmtHandle) -> Option<Self::Pmt> {
+        self.pmts[pmt.0].take()
+    }
+
+    fn mt_pmt_slot_free(&self, slot: usize) -> bool {
+        self.pmts[slot].is_none()
+    }
+
+    fn mt_store_pmt(&mut self, slot: usize, pmt: Self::Pmt) {
+        self.pmts[slot] = Some(pmt);
+    }
+
+    fn mt_bti_creator(&self) -> std::boxed::Box<dyn Fn(u64) -> Result<Self::Bti, Status> + Send> {
+        let smmu = self.smmu.clone().expect("checked by the caller's `mt_begin`");
+        std::boxed::Box::new(move |bti_id| smmu.create_bti(Self::to_v3_bti_id(bti_id)))
+    }
+
+    fn mt_device(&mut self) -> std::boxed::Box<dyn FnMut(Option<u16>) -> (bool, bool) + Send> {
+        let hw_addr = (&raw mut *self.hw).expose_provenance();
+        // SAFETY: The model is a heap allocation of its own which outlives the round, and the
+        // round's threads, which are the only users of it during the round, run one at a time.
+        // (They reach it in the middle of each other, as an interrupt handler's register
+        // accesses reach it in the middle of `service_pending_interrupts` in any test.)
+        std::boxed::Box::new(move |fault| unsafe {
+            let hw = core::ptr::with_exposed_provenance_mut::<SimSmmuV3>(hw_addr);
+            let out;
+            if let Some(stream_id) = fault {
+                // Recorded if the stream is translated with events on, and the access is not
+                // one the model answers with a diagnostic of its own.
+                let records =
+                    matches!((*hw).route(stream_id as u32), Route::Stage1 { record: true, .. });
+                let (res, serviced) =
+                    (*hw).device_access(stream_id as u32, NEVER_MAPPED_IOVA, IOMMU_FLAG_PERM_READ);
+                out = (records && is_reported_fault(res.fault), serviced.eventq || serviced.gerror);
+            } else {
+                let serviced = (*hw).service_pending_interrupts();
+                out = (false, serviced.eventq || serviced.gerror);
+            }
+            // (Both end by making the model inactive, which only puts the allocation limit
+            // aside.)
+            (*hw).activate();
+            out
+        })
+    }
+
+    fn mt_power(&mut self) -> std::boxed::Box<dyn FnMut(MtPowerStep) -> bool + Send> {
+        let smmu = self.smmu.clone().expect("checked by the caller's `mt_begin`");
+        let hw_addr = (&raw mut *self.hw).expose_provenance();
+        // SAFETY: As in `mt_device`.
+        std::boxed::Box::new(move |step| unsafe {
+            let hw = core::ptr::with_exposed_provenance_mut::<SimSmmuV3>(hw_addr);
+            match step {
+                MtPowerStep::Prepare => smmu.prepare_power_off().is_ok(),
+                MtPowerStep::Off => {
+                    (*hw).power_off();
+                    true
+                }
+                MtPowerStep::On => {
+                    (*hw).power_on();
+                    true
+                }
+                MtPowerStep::Reinit => smmu.reinit_after_power_on().is_ok(),
+            }
+        })
+    }
+
+    fn mt_power_done(&mut self, succeeded: bool) {
+        if !succeeded {
+            self.power_cycle_failed = true;
+        }
+        self.hw_use = if self.mode == ArmSmmuMode::Disabled { HwUse::NotOurs } else { HwUse::On };
+    }
+
+    fn mt_close_bti(bti: Self::Bti) {
+        bti.on_dispatcher_zero_handles();
+    }
+
+    fn mt_map(
+        bti: &Self::Bti,
+        vmo: SmmuPinnedVmo,
+        perms: u32,
+        contiguous: RequireContiguousMapping,
+    ) -> Result<Self::Pmt, Status> {
+        bti.map(vmo, perms, contiguous)
+    }
+
+    fn mt_pmt_iova(pmt: &Self::Pmt) -> u64 {
+        pmt.query_address(0, PAGE_SIZE as usize).map(|q| q.device_vaddr).unwrap_or(0)
+    }
+
+    fn mt_unpin(pmt: Self::Pmt) {
+        pmt.release_pinned_memory();
+        pmt.on_dispatcher_zero_handles();
+    }
+
+    fn mt_leak(pmt: Self::Pmt) {
+        pmt.on_dispatcher_zero_handles();
+    }
+
+    fn mt_release_quarantine(bti: &Self::Bti) {
+        bti.release_quarantine();
+    }
+
+    fn mt_bti_state(bti: &Self::Bti) -> (bool, usize) {
+        (bti.in_fault_state(), bti.quarantine_count())
+    }
+}
+
 impl SmmuUnderTest for RustSmmuV3Harness {
     fn backend_name(&self) -> &'static str {
         "Rust(v3)"
@@ -4427,5 +4586,9 @@ impl SmmuUnderTest for RustSmmuV3Harness {
 
     fn stage1_roots(&self, out: &mut [Stage1Root; MAX_SIM_CONTEXT_BANKS]) -> usize {
         self.hw.stage1_roots(out)
+    }
+
+    fn run_concurrent_round(&mut self, round: &MtRound) -> Option<Vec<Vec<MtOutcome>>> {
+        run_round(self, round)
     }
 }
