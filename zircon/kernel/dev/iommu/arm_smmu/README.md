@@ -1218,6 +1218,9 @@ Hardware, or a hypervisor in front of it, which did not take the write is a pani
 (A fourth read-back, of `ACTLR` at boot on MMU-500 or after a power cycle, is only logged; see
 Power.)
 
+The host tests check, wherever a model-based sequence checks its invariants (after an operation
+or a group of them) and the hardware is in use, that each register the shadow has a value for
+holds that value in the hardware.
 
 An instance in `disabled` mode has no shadow: the driver only ever looks at its hardware.
 
