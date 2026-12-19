@@ -165,6 +165,18 @@ fn poll_until_panics_under_spinlock() {
 }
 
 #[test]
+#[should_panic(expected = "mutex taken")]
+fn mutex_panics_under_spinlock() {
+    ksync::declare_singleton_lock!(TestSpinLockForMutex, arm_smmu::common::SmmuRawSpinLock);
+    ksync::declare_singleton_lock!(TestMutexUnderSpinLock, arm_smmu::common::SmmuRawMutex);
+    run(|| {
+        ksync::lock!(let _spin = TestSpinLockForMutex::lock());
+        ksync::lock!(let _mutex = TestMutexUnderSpinLock::lock());
+        true
+    });
+}
+
+#[test]
 fn host_smmu_worker_dedupes_per_worker_id_not_shared_arg() {
     run(|| {
         use core::ffi::c_void;

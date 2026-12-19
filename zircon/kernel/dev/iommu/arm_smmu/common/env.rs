@@ -47,14 +47,14 @@ pub type SmmuRawSpinLock = crate::ksync_kernel::TrackedSpinlock;
 #[cfg(not(is_kernel))]
 pub type SmmuRawSpinLock = host_env::HostSpinLock;
 
-/// Raw mutex type alias: uses the kernel's `TrackedMutex` in the kernel and `ksync::RawMutex` in
-/// host tests. Generic code (such as `region_alloc`) is parameterized over this type.
+/// Raw mutex type alias: the kernel's `TrackedMutex` in the kernel, and in host tests a lock which
+/// a test that runs several threads can see being taken. See `host_env::HostMutex`.
 #[cfg(is_kernel)]
 pub type SmmuRawMutex = crate::ksync_kernel::TrackedMutex;
 
-/// Raw mutex type alias for host tests (`ksync::RawMutex`).
+/// Raw mutex type alias for host tests. See [`host_env::HostMutex`].
 #[cfg(not(is_kernel))]
-pub type SmmuRawMutex = ksync::RawMutex;
+pub type SmmuRawMutex = host_env::HostMutex;
 
 pub use debug::DRIVER_OOPS_BANNER;
 
