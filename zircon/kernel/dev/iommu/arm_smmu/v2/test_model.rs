@@ -807,6 +807,7 @@ impl SimSmmuV2 {
                 Self::pmm_on_page_free_cb,
                 Self::pmm_on_page_alloc_cb,
             );
+            SmmuEnv::host_set_unpin_observer(Self::pmm_on_page_unpinned_cb);
         }
     }
 
@@ -2299,6 +2300,18 @@ impl SimSmmuV2 {
         unsafe {
             let this = &mut *ctx.cast::<Self>();
             this.stage1_tlb.on_page_free(&mut this.phys_mem, page_pa);
+        }
+    }
+
+    /// Observer of the last pin of a page being released, registered with `host_env`.
+    ///
+    /// # Safety
+    /// `ctx` must be a valid, non-null pointer to an active `SimSmmuV2`.
+    unsafe extern "C" fn pmm_on_page_unpinned_cb(ctx: *mut c_void, page_pa: u64) {
+        // SAFETY: `ctx` was registered by `SimSmmuV2::activate` and points to a valid
+        // `SimSmmuV2`.
+        unsafe {
+            (*ctx.cast::<Self>()).stage1_tlb.on_page_unpinned(page_pa);
         }
     }
 
@@ -3890,6 +3903,42 @@ fn detector_stale_leaf_hit() -> bool {
     true
 }
 
+/// A pinned page is released while a leaf descriptor (in memory or cached) still translates
+/// to it. Releasing one of two pins is fine; releasing the last pin before unmap + TLBI +
+/// sync is reported as a hazard; releasing it after unmap + TLBI + sync is accepted.
+fn detector_pinned_page_released_while_mapped() -> bool {
+    let Some((mut f, t)) = fixture_with_one_mapping() else {
+        return false;
+    };
+    const PAGE_PA: u64 = 0x8000_0000;
+    detector_check!(f.expect_no_hazard("one mapping"));
+
+    // Two pins on the same page: releasing the first leaves the page pinned.
+    let vmo_a = SmmuPinnedVmo::new_contiguous_with_offset(PAGE_PA, 1, 0, PAGE_SIZE);
+    let vmo_b = SmmuPinnedVmo::new_contiguous_with_offset(PAGE_PA, 1, 0, PAGE_SIZE);
+    drop(vmo_a);
+    detector_check!(f.expect_no_hazard("first of two pins released"));
+
+    // Releasing the last pin while still mapped in memory is a hazard.
+    drop(vmo_b);
+    detector_check!(f.expect_hazard("pinned page released while mapped", "Pinned page"));
+
+    // Unmapping without TLBI + sync still leaves the leaf cached, so releasing is a hazard.
+    let vmo_c = SmmuPinnedVmo::new_contiguous_with_offset(PAGE_PA, 1, 0, PAGE_SIZE);
+    f.write(t[3], 0, 0, 3);
+    f.clean(t[3]);
+    drop(vmo_c);
+    detector_check!(f.expect_hazard("pinned page released before TLBI + sync", "Pinned page"));
+
+    // After TLBI + sync the page is no longer reachable and releasing the pin is accepted.
+    let vmo_d = SmmuPinnedVmo::new_contiguous_with_offset(PAGE_PA, 1, 0, PAGE_SIZE);
+    f.tlbi_va(0);
+    f.sync();
+    drop(vmo_d);
+    detector_check!(f.expect_no_hazard("pinned page released after unmap + TLBI + sync"));
+    true
+}
+
 /// A leaf is cleared in the CPU view and invalidated, but the clear is never cleaned to the PoC,
 /// so the sync reloads the old descriptor and remapping the slot triggers a Break-Before-Make
 /// hazard.
@@ -4718,6 +4767,7 @@ pub const MODEL_DETECTOR_SELF_TESTS: &[(&str, fn() -> bool)] = &[
     ("StaleEntryAtQuiescence", detector_stale_entry_at_quiescence),
     ("WrittenThenClearedWithoutTlbi", detector_written_then_cleared_without_tlbi),
     ("TableFreedWhileInWalkCache", detector_table_freed_while_in_walk_cache),
+    ("PinnedPageReleasedWhileMapped", detector_pinned_page_released_while_mapped),
     ("WalkReachesUnallocatedTable", detector_walk_reaches_unallocated_table),
     ("TableReplacedWithoutTlbi", detector_table_replaced_without_tlbi),
     ("StaleLeafHit", detector_stale_leaf_hit),

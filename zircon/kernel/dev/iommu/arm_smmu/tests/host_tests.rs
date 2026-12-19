@@ -485,6 +485,7 @@ table_tests! {
     detector_stale_entry_at_quiescence => "StaleEntryAtQuiescence",
     detector_written_then_cleared_without_tlbi => "WrittenThenClearedWithoutTlbi",
     detector_table_freed_while_in_walk_cache => "TableFreedWhileInWalkCache",
+    detector_pinned_page_released_while_mapped => "PinnedPageReleasedWhileMapped",
     detector_walk_reaches_unallocated_table => "WalkReachesUnallocatedTable",
     detector_table_replaced_without_tlbi => "TableReplacedWithoutTlbi",
     detector_stale_leaf_hit => "StaleLeafHit",

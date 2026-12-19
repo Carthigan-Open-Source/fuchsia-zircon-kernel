@@ -201,6 +201,7 @@ struct Observers {
     on_cache_clean: Option<CacheCleanObserver>,
     on_page_free: Option<PageObserver>,
     on_page_alloc: Option<PageObserver>,
+    on_page_unpinned: Option<PageObserver>,
 }
 
 impl Default for Observers {
@@ -211,6 +212,7 @@ impl Default for Observers {
             on_cache_clean: None,
             on_page_free: None,
             on_page_alloc: None,
+            on_page_unpinned: None,
         }
     }
 }
@@ -279,6 +281,16 @@ pub(crate) struct HostPinnedVmo {
 }
 
 impl HostPinnedVmo {
+    fn new(pages: VmoPages, pin_offset: u64, pin_size: u64) -> Self {
+        let vmo = Self { pages, offset: pin_offset, size: pin_size };
+        with_env(|env| {
+            for pa in vmo_pinned_pages(&vmo) {
+                *env.pin_counts.entry(pa).or_insert(0) += 1;
+            }
+        });
+        vmo
+    }
+
     /// Constructs a pin of `[pin_offset, pin_offset + pin_size)` of a VMO backed by `total_pages`
     /// contiguous pages at `base_pa`.
     pub(crate) fn new_contiguous(
@@ -287,20 +299,12 @@ impl HostPinnedVmo {
         pin_offset: u64,
         pin_size: u64,
     ) -> Self {
-        Self {
-            pages: VmoPages::Contiguous { base_pa, num_pages: total_pages },
-            offset: pin_offset,
-            size: pin_size,
-        }
+        Self::new(VmoPages::Contiguous { base_pa, num_pages: total_pages }, pin_offset, pin_size)
     }
 
     /// Constructs a pin of `[pin_offset, pin_offset + pin_size)` of a VMO backed by `page_paddrs`.
     pub(crate) fn new_discontiguous(page_paddrs: &[u64], pin_offset: u64, pin_size: u64) -> Self {
-        Self {
-            pages: VmoPages::Discontiguous(page_paddrs.to_vec()),
-            offset: pin_offset,
-            size: pin_size,
-        }
+        Self::new(VmoPages::Discontiguous(page_paddrs.to_vec()), pin_offset, pin_size)
     }
 
     /// Returns the starting byte offset within the underlying VMO.
@@ -364,6 +368,31 @@ impl Drop for HostPinnedVmo {
     fn drop(&mut self) {
         // In the kernel this unpins the pages, which takes the VMO's lock.
         assert_no_spinlock_held("pinned VMO released");
+        // Pages no pin holds any more go back to their VMO, and from there to the PMM.
+        let (released, mut observers) = with_env(|env| {
+            let mut released = Vec::new();
+            for pa in vmo_pinned_pages(self) {
+                let count = env.pin_counts.get_mut(&pa).expect("released page was pinned");
+                *count -= 1;
+                if *count == 0 {
+                    env.pin_counts.remove(&pa);
+                    released.push(pa);
+                }
+            }
+            (released, env.observers)
+        });
+        for pa in released {
+            let Some(on_page_unpinned) = observers.on_page_unpinned else {
+                break;
+            };
+            // SAFETY: Registered together with `ctx` by `register_pmm_observers` /
+            // `set_unpin_observer`, which guarantees `on_page_unpinned(ctx, pa)` is sound and does
+            // not unwind foreign exceptions.
+            unsafe {
+                on_page_unpinned(observers.ctx, pa);
+            }
+            observers = with_env(|env| env.observers);
+        }
     }
 }
 
@@ -409,6 +438,8 @@ struct HostEnv {
     pages: HashMap<u64, NonNull<PageRec>>,
     // Keyed by the physical address of the run's first page.
     runs: HashMap<u64, Run>,
+    // How many live pins cover each page of a test VMO, keyed by physical address.
+    pin_counts: HashMap<u64, u32>,
     alloc_limit: Option<u64>,
     max_ram_paddr_exclusive: Option<u64>,
     msi_setspi_doorbell_paddr: Option<u64>,
@@ -439,6 +470,7 @@ impl HostEnv {
         Self {
             env_id: NEXT_ENV_ID.fetch_add(1, core::sync::atomic::Ordering::Relaxed),
             pages: HashMap::new(),
+            pin_counts: HashMap::new(),
             runs: HashMap::new(),
             alloc_limit: None,
             max_ram_paddr_exclusive: None,
@@ -842,10 +874,12 @@ pub fn reset() {
     with_env(|env| {
         let pages = core::mem::take(&mut env.pages);
         let runs = core::mem::take(&mut env.runs);
+        let pin_counts = core::mem::take(&mut env.pin_counts);
         *env = HostEnv::new();
         if !pages.is_empty() {
             env.pages = pages;
             env.runs = runs;
+            env.pin_counts = pin_counts;
         }
     });
 }
@@ -1079,8 +1113,26 @@ pub unsafe fn register_pmm_observers(
     on_page_alloc: Option<PageObserver>,
 ) {
     with_env(|env| {
-        env.observers = Observers { ctx, on_write, on_cache_clean, on_page_free, on_page_alloc };
+        env.observers = Observers {
+            ctx,
+            on_write,
+            on_cache_clean,
+            on_page_free,
+            on_page_alloc,
+            on_page_unpinned: None,
+        };
     });
+}
+
+/// Adds, to the observers registered by [`register_pmm_observers`], one which is told when the
+/// last pin of a page of a test VMO is released: from then on the page is the PMM's to hand to
+/// anyone, exactly as a freed page is.
+///
+/// # Safety
+///
+/// As for [`register_pmm_observers`], with whose `ctx` the callback is called.
+pub unsafe fn set_unpin_observer(on_page_unpinned: Option<PageObserver>) {
+    with_env(|env| env.observers.on_page_unpinned = on_page_unpinned);
 }
 
 /// Removes the observers of physical memory.
@@ -1512,6 +1564,21 @@ unsafe fn vmo_ref<'a>(storage: *const c_void) -> Option<&'a HostPinnedVmo> {
     unsafe { (*storage.cast::<*const HostPinnedVmo>()).as_ref() }
 }
 
+// Returns the physical addresses of the pages a pin holds: those of `[offset, offset + size)`
+// which the VMO has.
+fn vmo_pinned_pages(vmo: &HostPinnedVmo) -> Vec<u64> {
+    let first = (vmo.offset as usize) / PAGE_SIZE_USIZE;
+    let count = (vmo.size as usize).div_ceil(PAGE_SIZE_USIZE);
+    (first..first.saturating_add(count))
+        .filter_map(|i| match &vmo.pages {
+            VmoPages::Contiguous { base_pa, num_pages } => {
+                (i < *num_pages).then(|| base_pa + (i * PAGE_SIZE_USIZE) as u64)
+            }
+            VmoPages::Discontiguous(pages) => pages.get(i).copied(),
+        })
+        .collect()
+}
+
 /// # Safety
 ///
 /// `out_pinned_vmo` must be a non-null, pointer-aligned, non-aliasing pointer writable for 3
@@ -1519,7 +1586,7 @@ unsafe fn vmo_ref<'a>(storage: *const c_void) -> Option<&'a HostPinnedVmo> {
 /// 8-byte-aligned `[MaybeUninit<u8>; 24]`, not `[usize; 3]` or `[u8; 24]`).
 unsafe fn vmo_create(pages: VmoPages, pin_offset: u64, pin_size: u64, out_pinned_vmo: *mut c_void) {
     debug_assert!(!out_pinned_vmo.is_null());
-    let vmo = std::boxed::Box::new(HostPinnedVmo { pages, offset: pin_offset, size: pin_size });
+    let vmo = std::boxed::Box::new(HostPinnedVmo::new(pages, pin_offset, pin_size));
     // SAFETY: The caller guarantees `out_pinned_vmo` is 3 pointer-aligned, writable words of
     // provenance-preserving storage.
     unsafe {

@@ -1631,6 +1631,22 @@ impl SmmuEnv {
         }
     }
 
+    /// Adds an observer of the last pin of a page of a test VMO being released. See
+    /// `host_env::set_unpin_observer`.
+    ///
+    /// # Safety
+    /// As for [`SmmuEnv::host_register_pmm_observers`], which must have been called first.
+    #[cfg(not(is_kernel))]
+    #[inline]
+    pub unsafe fn host_set_unpin_observer(
+        on_page_unpinned: unsafe extern "C" fn(*mut c_void, u64),
+    ) {
+        // SAFETY: Guaranteed by the caller.
+        unsafe {
+            host_env::set_unpin_observer(Some(on_page_unpinned));
+        }
+    }
+
     /// Moves the host's monotonic clock forward by `ns`.
     #[cfg(not(is_kernel))]
     #[inline]

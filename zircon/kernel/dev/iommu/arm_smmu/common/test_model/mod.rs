@@ -587,6 +587,9 @@ const fn level_prefix(iova: u64, level: u32) -> u64 {
 ///    has been begun and then observed to complete).
 /// 5. Dirty or premature page-table page frees while still referenced by cached PWC/IOTLB
 ///    entries, at any level.
+/// 6. Pinned pages released while a leaf descriptor, in memory or cached, still translates to
+///    them.
+///
 pub struct SimStage1TlbAndPwc {
     cbs: [Stage1CbConfig; MAX_SIM_CONTEXT_BANKS],
     cache: [CacheEntry; MAX_CACHE_SLOTS],
@@ -1054,6 +1057,27 @@ impl SimStage1TlbAndPwc {
         }
 
         self.untrack_table(page_pa);
+    }
+
+    /// Observes the last pin of the page at `page_pa` being released: the page goes back to its
+    /// VMO and from there to the PMM, which may hand it to anyone. Any descriptor which still
+    /// translates to it, in memory or cached, lets a device reach whatever the page holds next.
+    ///
+    /// Every valid descriptor hardware can reach is in the cache (it is loaded eagerly), so the
+    /// cache is all that needs checking.
+    pub fn on_page_unpinned(&mut self, page_pa: u64) {
+        let found = self
+            .cache
+            .iter()
+            .find(|e| e.occupied && e.level == 3 && get_table_entry_paddr(e.pte) == page_pa)
+            .copied();
+        if let Some(e) = found {
+            self.record_hazard_fmt(format_args!(
+                "Pinned page {:#x} released while a device can still reach it (unmap, TLBI and \
+                 TLBSYNC must come first) [asid {:#x} iova {:#x}: pte {:#x} read from table {:#x}]",
+                page_pa, e.asid, e.iova_prefix, e.pte, e.table_pa
+            ));
+        }
     }
 
     /// Simulates a Stage-1 DMA translation for `(cb_idx, iova, perms)` using only `poc_dram_view`
