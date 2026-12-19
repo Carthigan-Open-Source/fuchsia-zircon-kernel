@@ -2891,6 +2891,7 @@ impl SmmuV2 {
             if wake_waiter {
                 self.in_flight_event.signal();
             }
+            SmmuEnv::test_point("v2.fault_worker.next");
 
             let Some((idx, irq_num, target)) = found else {
                 *fault_guard.as_mut().fault_scan_cursor_mut() = new_cursor;
@@ -2924,6 +2925,14 @@ impl SmmuV2 {
                 );
             }
 
+            // The delivery is done. `in_flight` says "an interrupt of this bank has been taken
+            // and not yet dealt with", which a BTI being shut down waits out. It is one flag
+            // for however many interrupts that is, so it is only cleared on the next iteration's
+            // `irq_lock` critical section when none is waiting: another may have been taken while
+            // this one was being dealt with (the line can be re-enabled meanwhile, by a quarantine
+            // being released), and that one is still to come round this loop (or the next
+            // scheduled pass).
+            SmmuEnv::test_point("v2.fault_worker.delivered");
             prev_idx = Some(idx);
         }
     }

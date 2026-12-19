@@ -587,6 +587,16 @@ v2_interleavings! {
     interleaved_release_during_prepare_power_off =>
         test_interleavings::run_interleaved_release_during_prepare_power_off,
     interleaved_unpin_during_reinit => test_interleavings::run_interleaved_unpin_during_reinit,
+    interleaved_second_fault_during_delivery =>
+        test_interleavings::run_interleaved_second_fault_during_delivery,
+    interleaved_release_as_delivery_ends =>
+        test_interleavings::run_interleaved_release_as_delivery_ends,
+    interleaved_release_during_close => test_interleavings::run_interleaved_release_during_close,
+    interleaved_fault_during_pin => test_interleavings::run_interleaved_fault_during_pin,
+    interleaved_fault_and_release_before_pin =>
+        test_interleavings::run_interleaved_fault_and_release_before_pin,
+    interleaved_fault_during_power_off_drain =>
+        test_interleavings::run_interleaved_fault_during_power_off_drain,
 }
 
 // ------------------------------------------------------------------

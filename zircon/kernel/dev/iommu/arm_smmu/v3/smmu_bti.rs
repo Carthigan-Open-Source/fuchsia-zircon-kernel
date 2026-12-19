@@ -689,12 +689,13 @@ impl SmmuV3Bti {
             let Some(smmu) = guard.smmu().clone() else {
                 return;
             };
-            // Nor does one whose last handle has gone but which still has PMTs. For any direct
-            // call arriving after `on_dispatcher_zero_handles`, treat it as if it had never been
-            // made: an orphaned BTI's end of life is decided as its PMTs go, from the quarantine
-            // counts as they were when it was orphaned. Clearing them here could leave a BTI with
-            // no handles, no PMTs and nothing left to end its life.
-            if *pmt_guard.orphaned() {
+            // Nor does one whose last handle has gone (`zero_handles`), whether it is currently
+            // shutting down in `on_end_of_life` or orphaned waiting on PMTs. For any direct call
+            // arriving after `on_dispatcher_zero_handles`, treat it as if it had never been made:
+            // a closing BTI must not be reprogrammed back to live DMA, and an orphaned BTI's end
+            // of life is decided as its PMTs go from the quarantine counts as they were when it
+            // was orphaned.
+            if *pmt_guard.zero_handles() {
                 return;
             }
             let op_mode = smmu.op_mode();

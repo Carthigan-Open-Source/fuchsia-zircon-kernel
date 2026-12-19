@@ -340,3 +340,320 @@ pub fn run_interleaved_unpin_during_reinit(sut: &mut RustSmmuV2Harness) -> bool 
     }
     true
 }
+
+/// A second fault is taken while the fault worker is finishing with the first.
+///
+/// The worker has put the BTI into its fault state and let go of the BTI. At that moment the
+/// BTI's holder releases the quarantine, which listens to the bank's interrupt again, and the
+/// device faults again: a second interrupt of the same bank, taken before the worker has said
+/// that it is done with the first. The worker must not then say that nothing is in flight: a
+/// BTI being shut down would stop waiting, with a delivery still to come. It goes round again
+/// instead and delivers the second fault.
+pub fn run_interleaved_second_fault_during_delivery(sut: &mut RustSmmuV2Harness) -> bool {
+    dprintf!(INFO, "[Backend: {}] InterleavedSecondFaultDuringDelivery\n", sut.backend_name());
+    const SID: u16 = 0x54;
+    let delivered = TestPoint::Named("v2.fault_worker.delivered");
+    let next = TestPoint::Named("v2.fault_worker.next");
+    for mode in ["enforced", "passthru"] {
+        sut.reset_default(mode);
+        seq_check_eq!(sut.create_smmu(), Ok(()));
+        let Ok(bti) = sut.create_bti(SID as u64) else {
+            return false;
+        };
+        let Some(cb) = sut.context_for_stream(u32::from(SID)) else {
+            return false;
+        };
+
+        seq_check!(sut.take_context_fault(SID));
+        sut.inject(delivered, 0, Injected::ReleaseQuarantine(bti));
+        sut.inject(delivered, 0, Injected::ContextFault(SID));
+        // The worker's second time round (its first is the one which is under way by then).
+        sut.inject(next, 1, Injected::ExpectInterruptInFlight(cb));
+        sut.run_fault_worker();
+        seq_check!(sut.injected_all_done());
+        seq_check!(!sut.has_hazard());
+        // The second fault was delivered: the BTI is in its fault state again, and nothing is
+        // left over.
+        seq_check!(sut.bti_in_fault_state(bti));
+        seq_check!(sut.is_context_fault_status_cleared(cb));
+        seq_check!(sut.verify_invariants());
+
+        // Nothing is in flight now, so this does not wait.
+        sut.drop_bti(bti);
+        seq_check!(sut.verify_invariants());
+        sut.destroy_smmu();
+        seq_check!(!sut.has_hazard());
+        seq_check_eq!(sut.pmm_allocated_page_count(), 0);
+    }
+    true
+}
+
+/// A quarantine is released as the fault worker finishes delivering the fault.
+///
+/// The worker has put the BTI into its fault state and has not yet said that it is done. The
+/// release must listen to the bank's interrupt again all the same: the worker is finished with
+/// the bank and the BTI, and nothing else will. (It once returned early, seeing an interrupt
+/// in flight, and the BTI could then not report a fault until its next release.)
+pub fn run_interleaved_release_as_delivery_ends(sut: &mut RustSmmuV2Harness) -> bool {
+    dprintf!(INFO, "[Backend: {}] InterleavedReleaseAsDeliveryEnds\n", sut.backend_name());
+    const SID: u16 = 0x55;
+    for mode in ["enforced", "passthru"] {
+        sut.reset_default(mode);
+        seq_check_eq!(sut.create_smmu(), Ok(()));
+        let Ok(bti) = sut.create_bti(SID as u64) else {
+            return false;
+        };
+        let Some(cb) = sut.context_for_stream(u32::from(SID)) else {
+            return false;
+        };
+
+        seq_check!(sut.take_context_fault(SID));
+        sut.inject(
+            TestPoint::Named("v2.fault_worker.delivered"),
+            0,
+            Injected::ReleaseQuarantine(bti),
+        );
+        sut.run_fault_worker();
+        seq_check!(sut.injected_all_done());
+        seq_check!(!sut.bti_in_fault_state(bti));
+        seq_check!(!sut.hw.context_line_masked(cb));
+        seq_check!(sut.is_context_fault_irq_enabled(cb));
+        seq_check!(sut.verify_invariants());
+        // And the next fault is heard.
+        seq_check!(sut.inject_stream_fault(u32::from(SID)));
+        seq_check!(sut.bti_in_fault_state(bti));
+        sut.bti_release_quarantine(bti);
+        seq_check!(sut.verify_invariants());
+
+        sut.drop_bti(bti);
+        sut.destroy_smmu();
+        seq_check!(!sut.has_hazard());
+        seq_check_eq!(sut.pmm_allocated_page_count(), 0);
+    }
+    true
+}
+
+/// A quarantine is released while a faulted BTI is being closed.
+///
+/// The close has set `zero_handles`, taken the bank's interrupt away from the BTI, and is waiting
+/// for an interrupt which is in flight. A direct `release_quarantine` call arriving in that window
+/// must return early without leaving `BtiMode::Fault`, reprogramming a closing passthru BTI back
+/// to live bypass DMA, or listening to the bank's interrupt again.
+pub fn run_interleaved_release_during_close(sut: &mut RustSmmuV2Harness) -> bool {
+    dprintf!(INFO, "[Backend: {}] InterleavedReleaseDuringClose\n", sut.backend_name());
+    const SID: u16 = 0x56;
+    for mode in ["enforced", "passthru"] {
+        sut.reset_default(mode);
+        seq_check_eq!(sut.create_smmu(), Ok(()));
+        let bti = seq_try!(sut.create_bti(SID as u64));
+        let Some(cb) = sut.context_for_stream(u32::from(SID)) else {
+            return false;
+        };
+
+        // Put the BTI into `BtiMode::Fault` first, then force-trigger the context IRQ handler so
+        // an interrupt is in flight on an already-faulted BTI (modelling a GIC delivery that raced
+        // with masking).
+        seq_check!(sut.inject_stream_fault(u32::from(SID)));
+        seq_check!(sut.bti_in_fault_state(bti));
+        seq_check!(sut.hw.force_context_irq_handler_only(cb));
+
+        // While the close waits: the release (which must be a no-op because `zero_handles` is
+        // already set), a check that the closing BTI stayed in `BtiMode::Fault`, and then the
+        // worker which ends the wait.
+        sut.inject(TestPoint::Sleep, 0, Injected::ReleaseQuarantine(bti));
+        let bti_check = sut.bti_ref(bti).expect("bti is open").clone();
+        crate::arm_smmu::common::SmmuEnv::host_add_test_hook(
+            TestPoint::Sleep,
+            0,
+            "closing faulted BTI stays faulted after release_quarantine",
+            std::boxed::Box::new(move || {
+                assert!(
+                    bti_check.in_fault_state(),
+                    "release_quarantine moved closing faulted BTI out of Fault mode"
+                );
+            }),
+        );
+        sut.inject(TestPoint::Sleep, 0, Injected::RunFaultWorker);
+        sut.drop_bti(bti);
+        seq_check!(sut.injected_all_done());
+        seq_check!(sut.hw.context_line_masked(cb));
+        seq_check!(!sut.is_context_fault_irq_enabled(cb));
+        seq_check!(sut.is_context_fault_status_cleared(cb));
+        seq_check!(sut.verify_invariants());
+
+        sut.destroy_smmu();
+        seq_check!(!sut.has_hazard());
+        seq_check_eq!(sut.pmm_allocated_page_count(), 0);
+    }
+    true
+}
+
+/// A device faults while memory is being pinned for it.
+///
+/// `map` looks at the BTI's mode, makes the mapping and the PMT without the BTI's lock, and
+/// looks again before the PMT becomes one of the BTI's. A fault which arrives in between, at
+/// either of two moments, must make the pin fail and leave nothing mapped: a BTI in its fault
+/// state has no new pins, and its device gets at nothing.
+pub fn run_interleaved_fault_during_pin(sut: &mut RustSmmuV2Harness) -> bool {
+    dprintf!(INFO, "[Backend: {}] InterleavedFaultDuringPin\n", sut.backend_name());
+    const SID: u16 = 0x57;
+    for mode in ["enforced", "passthru"] {
+        for point in ["v2.map.mode_observed", "v2.map.pmt_created"] {
+            sut.reset_default(mode);
+            seq_check_eq!(sut.create_smmu(), Ok(()));
+            let Ok(bti) = sut.create_bti(SID as u64) else {
+                return false;
+            };
+            sut.inject(TestPoint::Named(point), 0, Injected::ContextFault(SID));
+            sut.inject(TestPoint::Named(point), 0, Injected::RunFaultWorker);
+            seq_check_eq!(
+                sut.bti_map_contiguous(bti, 0x8000_0000, 2, 0, 2 * PAGE_SIZE, RW, true).err(),
+                Some(zx_status::Status::BAD_STATE)
+            );
+            seq_check!(sut.injected_all_done());
+            seq_check!(sut.bti_in_fault_state(bti));
+            seq_check!(sut.verify_invariants());
+
+            // Released, the same pin succeeds, and is the only thing mapped.
+            sut.bti_release_quarantine(bti);
+            let Ok(pmt) = sut.bti_map_contiguous(bti, 0x8000_0000, 2, 0, 2 * PAGE_SIZE, RW, true)
+            else {
+                return false;
+            };
+            seq_check!(sut.verify_invariants());
+            sut.pmt_unpin_and_drop(pmt);
+            sut.drop_bti(bti);
+            sut.destroy_smmu();
+            seq_check!(!sut.has_hazard());
+            seq_check_eq!(sut.pmm_allocated_page_count(), 0);
+        }
+    }
+    true
+}
+
+/// A device faults, and its BTI's quarantine is released, just before memory is pinned.
+///
+/// Both happen after `map` has looked at the BTI's mode and before it has made anything. The
+/// mode is back where `map` saw it, and the pin goes ahead: it is a pin made after the release,
+/// which is allowed. (A release cannot happen any later in a pin than this: it needs the lock
+/// `map` holds from here on.)
+pub fn run_interleaved_fault_and_release_before_pin(sut: &mut RustSmmuV2Harness) -> bool {
+    dprintf!(INFO, "[Backend: {}] InterleavedFaultAndReleaseBeforePin\n", sut.backend_name());
+    const SID: u16 = 0x58;
+    let point = TestPoint::Named("v2.map.mode_observed");
+    for mode in ["enforced", "passthru"] {
+        sut.reset_default(mode);
+        seq_check_eq!(sut.create_smmu(), Ok(()));
+        let Ok(bti) = sut.create_bti(SID as u64) else {
+            return false;
+        };
+        sut.inject(point, 0, Injected::ContextFault(SID));
+        sut.inject(point, 0, Injected::RunFaultWorker);
+        sut.inject(point, 0, Injected::ReleaseQuarantine(bti));
+        let Ok(pmt) = sut.bti_map_contiguous(bti, 0x8000_0000, 2, 0, 2 * PAGE_SIZE, RW, true)
+        else {
+            return false;
+        };
+        seq_check!(sut.injected_all_done());
+        seq_check!(!sut.bti_in_fault_state(bti));
+        seq_check!(sut.verify_invariants());
+        let Ok(addr) = sut.pmt_query_address(pmt, 0, PAGE_SIZE as usize) else {
+            return false;
+        };
+        seq_check_eq!(sut.translate_dma(u32::from(SID), addr.device_vaddr, RW).is_ok(), true);
+        // And its faults are still heard.
+        seq_check!(sut.inject_stream_fault(u32::from(SID)));
+        seq_check!(sut.bti_in_fault_state(bti));
+        seq_check!(sut.verify_invariants());
+
+        sut.pmt_unpin_and_drop(pmt);
+        sut.bti_release_quarantine(bti);
+        sut.drop_bti(bti);
+        sut.destroy_smmu();
+        seq_check!(!sut.has_hazard());
+        seq_check_eq!(sut.pmm_allocated_page_count(), 0);
+    }
+    true
+}
+
+/// A context fault latched on a lower-numbered context bank (`cb_first`, bank `0`) before
+/// `prepare_power_off` whose IRQ was not delivered before `prepare_power_off` masked all IRQ
+/// lines and cleared `irq_live`.
+///
+/// While `prepare_power_off`'s `drain_context_faults()` is mid-scan delivering `cb_second`
+/// (bank `1`), an attempted IRQ trigger on `cb_first` observes that the line is already masked;
+/// `power_stop_bank` then harvests `cb_first`'s latched fault so both BTIs preserve their `Fault`
+/// state across power-off and re-initialization.
+pub fn run_interleaved_fault_during_power_off_drain(sut: &mut RustSmmuV2Harness) -> bool {
+    dprintf!(INFO, "[Backend: {}] InterleavedFaultDuringPowerOffDrain\n", sut.backend_name());
+    const SIDS: [u16; 2] = [0x59, 0x5a];
+    for mode in ["enforced", "passthru"] {
+        sut.reset_default(mode);
+        seq_check_eq!(sut.create_smmu(), Ok(()));
+        let (Ok(first), Ok(second)) =
+            (sut.create_bti(SIDS[0] as u64), sut.create_bti(SIDS[1] as u64))
+        else {
+            return false;
+        };
+        let (Some(cb_first), Some(cb_second)) =
+            (sut.context_for_stream(u32::from(SIDS[0])), sut.context_for_stream(u32::from(SIDS[1])))
+        else {
+            return false;
+        };
+        seq_check!(cb_first < cb_second);
+
+        // Bank `cb_second` has already had its interrupt handler run (`pending == true`). Bank
+        // `cb_first` latched a fault before the streams were stopped; because `prepare_power_off`
+        // masks all context IRQ lines and clears `irq_live` before `drain_context_faults()`,
+        // triggering `irq_first` mid-drain is suppressed (returns `false`) and `power_stop_bank`
+        // harvests `cb_first`'s latched fault instead.
+        seq_check!(sut.take_context_fault(SIDS[1]));
+        sut.hw.latch_context_fault(cb_first as usize, 0x2, 0xbad0_0000, 0x1, SIDS[0]);
+        let irq_first = sut.base_context_irq_num() + cb_first;
+        crate::arm_smmu::common::SmmuEnv::host_add_test_hook(
+            TestPoint::Named("v2.fault_worker.delivered"),
+            0,
+            "context IRQ on bank 0 already masked during power-off drain",
+            std::boxed::Box::new(move || {
+                assert!(!crate::arm_smmu::common::SmmuEnv::host_interrupt_mock_trigger_handler(
+                    irq_first
+                ));
+            }),
+        );
+
+        seq_check_eq!(sut.prepare_power_off(), Ok(()));
+        {
+            let Some(smmu) = sut.smmu_ref() else {
+                return false;
+            };
+            seq_check!(!smmu.host_context_irq_in_flight(cb_first));
+            seq_check!(!smmu.host_context_irq_in_flight(cb_second));
+        }
+        seq_check!(sut.injected_all_done());
+        sut.spec.set_bti_fault_by_stream_id(u32::from(SIDS[0]), true);
+        sut.spec.set_bti_fault_by_stream_id(u32::from(SIDS[1]), true);
+        seq_check!(sut.bti_in_fault_state(first));
+        seq_check!(sut.bti_in_fault_state(second));
+        seq_check!(sut.verify_invariants());
+
+        sut.hw_power_off();
+        sut.hw_power_on();
+        seq_check_eq!(sut.reinit_after_power_on(), Ok(()));
+        seq_check!(sut.bti_in_fault_state(first));
+        seq_check!(sut.bti_in_fault_state(second));
+        seq_check!(sut.verify_invariants());
+
+        sut.bti_release_quarantine(first);
+        sut.bti_release_quarantine(second);
+        seq_check!(!sut.bti_in_fault_state(first));
+        seq_check!(!sut.bti_in_fault_state(second));
+        seq_check!(sut.verify_invariants());
+
+        sut.drop_bti(first);
+        sut.drop_bti(second);
+        sut.destroy_smmu();
+        seq_check!(!sut.has_hazard());
+        seq_check_eq!(sut.pmm_allocated_page_count(), 0);
+    }
+    true
+}
