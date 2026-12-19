@@ -371,6 +371,11 @@ fn designed_fetch_follows_instance_mode() {
 }
 
 #[test]
+fn designed_large_unmap_reclaims_tables() {
+    run_sequence(sequences::run_designed_large_unmap_reclaims_tables);
+}
+
+#[test]
 fn designed_split_pmt_lifecycle() {
     run_sequence(sequences::run_designed_split_pmt_lifecycle);
 }

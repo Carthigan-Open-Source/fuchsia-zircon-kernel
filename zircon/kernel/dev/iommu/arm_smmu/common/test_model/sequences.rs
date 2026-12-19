@@ -241,6 +241,65 @@ pub fn run_designed_boundary_straddling_and_reclamation<S: SmmuUnderTest>(sut: &
 }
 
 // ============================================================================
+// Designed ("White-Box") Sequence: One Unmap Which Reclaims More Tables Than The Cache Keeps
+// ============================================================================
+
+/// Maps and unmaps, in one pin each, ranges whose unmap reclaims more translation table pages
+/// than an address space keeps cached.
+///
+/// An address space keeps a few reclaimed table pages (`DEFAULT_MAX_PAGE_CACHE_ENTRIES`) and
+/// frees the rest. In a small unmap the pages freed are old ones, long since invalidated, so
+/// freeing them before the TLB invalidation of that unmap would do no harm and go unnoticed.
+/// Only when one unmap reclaims more tables than the cache holds do tables which the hardware
+/// may still walk go straight back to the PMM, and that is where the order matters.
+pub fn run_designed_large_unmap_reclaims_tables<S: SmmuUnderTest>(sut: &mut S) -> bool {
+    dprintf!(INFO, "[Backend: {}] DesignedLargeUnmapReclaimsTables\n", sut.backend_name());
+    sut.reset_default("enforced");
+    seq_check_eq!(sut.create_smmu(), Ok(()));
+
+    const STREAM_ID: u16 = 0x0105;
+    let Ok(bti) = sut.create_bti(STREAM_ID as u64) else {
+        return false;
+    };
+    let rw = IOMMU_FLAG_PERM_READ | IOMMU_FLAG_PERM_WRITE;
+    // A small pin which stays, so that the tables above the leaf level are never reclaimed and
+    // the large unmaps below reclaim leaf tables only.
+    let Ok(keep) = sut.bti_map_contiguous(bti, 0x9000_0000, 1, 0, PAGE_SIZE, rw, false) else {
+        return false;
+    };
+    // Six and then nine leaf tables' worth, each more than the cache keeps. Twice over, so that
+    // the second round starts with a full cache.
+    for round in 0..2u64 {
+        for (tables, base_pa) in [(6usize, 0x1_0000_0000u64), (9, 0x2_0000_0000)] {
+            let pages = tables * 512;
+            let Ok(pmt) = sut.bti_map_contiguous(
+                bti,
+                base_pa + round * 0x1000_0000,
+                pages,
+                0,
+                (pages as u64) * PAGE_SIZE,
+                rw,
+                false,
+            ) else {
+                return false;
+            };
+            seq_check!(sut.verify_invariants());
+            let pages_mapped = sut.pmm_allocated_page_count();
+            sut.pmt_unpin_and_drop(pmt);
+            seq_check!(sut.verify_invariants());
+            // More than the cache keeps went back to the PMM in that one unmap.
+            seq_check!(sut.pmm_allocated_page_count() + 2 <= pages_mapped);
+        }
+    }
+    sut.pmt_unpin_and_drop(keep);
+    sut.drop_bti(bti);
+    sut.destroy_smmu();
+    seq_check!(!sut.has_hazard());
+    seq_check_eq!(sut.pmm_allocated_page_count(), 0);
+    true
+}
+
+// ============================================================================
 // 3. Designed ("White-Box") Sequence: Permission Encoding & Enforcement (R/W/X)
 // ============================================================================
 
