@@ -1642,7 +1642,8 @@ impl VmObjectPaged {
     /// owner's (`VmCowPages`) offset space.
     ///
     /// `self` must be a reference (or slice, which is a reference internally). Unlike
-    /// [`VmObjectInterface::get_attributed_memory_in_reference_owner`], `offset` and `len` are not
+    /// [`VmObjectInterface::get_attributed_memory_in_reference_owner`] and
+    /// [`Self::get_attributed_memory_in_range_through_reference`], `offset` and `len` are not
     /// translated or clamped by a slice's window, nor are they trimmed to the owner's size. Both
     /// `offset` and `len` must be page-aligned (`page::SIZE`) without overflowing `u64`.
     ///
@@ -1659,6 +1660,67 @@ impl VmObjectPaged {
         ksync::lock!(let guard = self.lock_ordered());
         self.cow_pages
             .get_attributed_memory_in_range_locked(guard.token(), VmCowRange::new(offset, len))
+    }
+
+    /// Returns the memory attributed in the reference owner (`self.cow_pages`) to `self`'s
+    /// VMO-relative byte range `[offset_bytes, offset_bytes + len_bytes)`.
+    ///
+    /// `self` must be a reference (or slice, which is a reference internally). Unlike
+    /// [`Self::get_attributed_memory_range_in_reference_owner`], `offset_bytes` and `len_bytes`
+    /// are in `self`'s own offset space: they are trimmed to `self`'s current size under the VMO
+    /// lock and translated through `self.cow_range` (matching
+    /// [`VmObjectInterface::get_attributed_memory_in_reference_owner`], which is equivalent to
+    /// passing `(0, u64::MAX)`).
+    ///
+    /// Returns [`AttributionCounts::zero()`] if `offset_bytes` is past `self`'s size or if
+    /// `offset_bytes + len_bytes` overflows `u64`.
+    ///
+    /// # Panics
+    ///
+    /// Panics in debug builds if `!self.is_reference()`, or if after trimming to `self`'s size
+    /// `offset_bytes` or the trimmed length is not page-aligned.
+    pub fn get_attributed_memory_in_range_through_reference(
+        &self,
+        offset_bytes: u64,
+        len_bytes: u64,
+    ) -> AttributionCounts {
+        debug_assert!(self.is_reference());
+        ksync::lock!(let guard = self.lock_ordered());
+        // SAFETY: `guard` holds `self`'s own VMO lock.
+        unsafe {
+            self.get_attributed_memory_in_vmo_range_locked(guard.token(), offset_bytes, len_bytes)
+        }
+    }
+
+    /// Returns the memory attributed in `self.cow_pages` to `self`'s VMO-relative range
+    /// `[offset_bytes, offset_bytes + len_bytes)`, trimmed to `self.size_locked(token)` and
+    /// translated through `self.cow_range`.
+    ///
+    /// Unlike [`Self::get_attributed_memory_in_range_locked`], this does not return zero for
+    /// references and does not increment `VMO_ATTRIBUTION_QUERIES`.
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure `token` witnesses ownership of `self`'s own VMO lock (not another
+    /// VMO's).
+    unsafe fn get_attributed_memory_in_vmo_range_locked(
+        &self,
+        token: &LockToken<'_, VmObjectLockClass>,
+        offset_bytes: u64,
+        len_bytes: u64,
+    ) -> AttributionCounts {
+        // SAFETY: Per `# Safety`, `token` witnesses ownership of `self`'s own VMO lock.
+        let size = unsafe { self.size_locked(token) };
+        let Some(new_len_bytes) =
+            ::range_check::trim_range_offset_len(offset_bytes, len_bytes, size)
+        else {
+            return AttributionCounts::zero();
+        };
+
+        let cow_range = self
+            .get_cow_range(offset_bytes, new_len_bytes)
+            .expect("trimmed range must fit in cow_range");
+        self.cow_pages.get_attributed_memory_in_range_locked(token, cow_range)
     }
 
     /// See `VmObjectInterface::get_attributed_memory_in_range`.
@@ -1685,17 +1747,7 @@ impl VmObjectPaged {
         }
         assert!(self.cow_range.offset == 0);
         // SAFETY: Per `# Safety`, `token` witnesses ownership of `self`'s own VMO lock.
-        let size = unsafe { self.size_locked(token) };
-        let Some(new_len_bytes) =
-            ::range_check::trim_range_offset_len(offset_bytes, len_bytes, size)
-        else {
-            return AttributionCounts::zero();
-        };
-
-        let cow_range = self
-            .get_cow_range(offset_bytes, new_len_bytes)
-            .expect("trimmed range must fit in cow_range");
-        self.cow_pages.get_attributed_memory_in_range_locked(token, cow_range)
+        unsafe { self.get_attributed_memory_in_vmo_range_locked(token, offset_bytes, len_bytes) }
     }
 
     /// Tears down `self` after its last reference was released and before its fields are
@@ -4777,15 +4829,7 @@ impl VmObjectInterface for VmObjectPaged {
     }
 
     fn get_attributed_memory_in_reference_owner(&self) -> AttributionCounts {
-        debug_assert!(self.is_reference());
-        ksync::lock!(let guard = self.lock_ordered());
-        // SAFETY: `guard` holds `self`'s own VMO lock.
-        let size = unsafe { self.size_locked(guard.token()) };
-        let cow_range = self.get_cow_range(0, size);
-        self.cow_pages.get_attributed_memory_in_range_locked(
-            guard.token(),
-            cow_range.expect("0..size_locked must fit in cow_range"),
-        )
+        self.get_attributed_memory_in_range_through_reference(0, u64::MAX)
     }
 
     fn get_attributed_memory(&self) -> AttributionCounts {

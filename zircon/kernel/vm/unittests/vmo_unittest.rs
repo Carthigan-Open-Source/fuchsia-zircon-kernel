@@ -8631,6 +8631,147 @@ mod vmo_rs {
         );
     }
 
+    /// Tests `get_attributed_memory_in_range_through_reference` on references, slices, and clones.
+    #[test]
+    fn vmo_attributed_memory_in_range_through_reference_test() {
+        let _scanner_disable = AutoVmScannerDisable::new();
+
+        let vmo = unwrap_ok!(VmObjectPaged::create(ALLOC_FLAG_ANY, 0, 4 * PAGE_SIZE));
+        vmo.vmo().set_user_id(0xff);
+
+        // Commit pages 0, 2, and 3, leaving page 1 uncommitted.
+        assert_ok!(vmo.commit_range(0, PAGE_SIZE));
+        assert_ok!(vmo.commit_range(2 * PAGE_SIZE, 2 * PAGE_SIZE));
+
+        let (reference, _first_child) =
+            unwrap_ok!(vmo.create_child_reference(Resizability::NonResizable, 0, 0, true));
+        reference.set_user_id(0xfe);
+        let reference_paged = unwrap_some!(reference.as_paged());
+
+        let slice = unwrap_ok!(vmo.create_child_slice(PAGE_SIZE, 2 * PAGE_SIZE, true));
+        slice.set_user_id(0xfd);
+        let slice_paged = unwrap_some!(slice.as_paged());
+
+        // Plain reference sees the full `[0, 4 * PAGE_SIZE)` owner window and trims ranges past
+        // its size.
+        expect_true!(
+            reference_paged.get_attributed_memory_in_range_through_reference(0, 0)
+                == AttributionCounts::zero()
+        );
+        expect_true!(
+            reference_paged.get_attributed_memory_in_range_through_reference(0, u64::MAX)
+                == reference_paged.get_attributed_memory_in_reference_owner()
+        );
+        expect_true!(
+            reference_paged
+                .get_attributed_memory_in_range_through_reference(PAGE_SIZE, u64::MAX - PAGE_SIZE)
+                == make_private_attribution_counts(2 * PAGE_SIZE, 0)
+        );
+        expect_true!(
+            reference_paged
+                .get_attributed_memory_in_range_through_reference(4 * PAGE_SIZE, PAGE_SIZE)
+                == AttributionCounts::zero()
+        );
+        // Overflowing `offset + len` returns zero (matching `get_attributed_memory_in_range`).
+        expect_true!(
+            reference_paged.get_attributed_memory_in_range_through_reference(PAGE_SIZE, u64::MAX)
+                == AttributionCounts::zero()
+        );
+
+        // Slice over `[PAGE_SIZE, 3 * PAGE_SIZE)` translates VMO-relative offsets by `PAGE_SIZE`
+        // and trims to its `2 * PAGE_SIZE` window.
+        // Slice `[0, PAGE_SIZE)` -> owner `[PAGE_SIZE, 2 * PAGE_SIZE)` (uncommitted).
+        expect_true!(
+            slice_paged.get_attributed_memory_in_range_through_reference(0, PAGE_SIZE)
+                == AttributionCounts::zero()
+        );
+        // Slice `[PAGE_SIZE, 2 * PAGE_SIZE)` -> owner `[2 * PAGE_SIZE, 3 * PAGE_SIZE)` (committed).
+        expect_true!(
+            slice_paged
+                .get_attributed_memory_in_range_through_reference(PAGE_SIZE, u64::MAX - PAGE_SIZE)
+                == make_private_attribution_counts(PAGE_SIZE, 0)
+        );
+        // Querying past the slice end clamps to the slice window and does not include owner page 3.
+        expect_true!(
+            slice_paged.get_attributed_memory_in_range_through_reference(0, 4 * PAGE_SIZE)
+                == make_private_attribution_counts(PAGE_SIZE, 0)
+        );
+        expect_true!(
+            slice_paged.get_attributed_memory_in_range_through_reference(0, u64::MAX)
+                == slice_paged.get_attributed_memory_in_reference_owner()
+        );
+        expect_true!(
+            slice_paged.get_attributed_memory_in_range_through_reference(2 * PAGE_SIZE, PAGE_SIZE)
+                == AttributionCounts::zero()
+        );
+
+        // Create a full clone covering owner pages 1 and 2 so owner page 2 (slice page 1) is
+        // shared 2 ways, then orphan the slice by dropping `vmo` and `reference`.
+        let clone = unwrap_ok!(vmo.create_clone(
+            Resizability::NonResizable,
+            SnapshotType::Full,
+            PAGE_SIZE,
+            2 * PAGE_SIZE,
+            true,
+        ));
+        clone.set_user_id(0xfc);
+        drop(vmo);
+        drop(reference);
+        expect_eq!(slice.parent_user_id(), 0);
+
+        let shared_page_counts = AttributionCounts {
+            uncompressed_bytes: PAGE_SIZE_USIZE,
+            scaled_uncompressed_bytes: FractionalBytes::from_fraction(PAGE_SIZE, 2),
+            ..AttributionCounts::zero()
+        };
+        expect_true!(
+            slice_paged.get_attributed_memory_in_range_through_reference(0, PAGE_SIZE)
+                == AttributionCounts::zero()
+        );
+        expect_true!(
+            slice_paged
+                .get_attributed_memory_in_range_through_reference(PAGE_SIZE, u64::MAX - PAGE_SIZE)
+                == shared_page_counts
+        );
+
+        drop(clone);
+        expect_true!(
+            slice_paged
+                .get_attributed_memory_in_range_through_reference(PAGE_SIZE, u64::MAX - PAGE_SIZE)
+                == make_private_attribution_counts(PAGE_SIZE, 0)
+        );
+
+        // Resizable reference observes current size under the VMO lock across shrinks and grows.
+        let resizable = unwrap_ok!(VmObjectPaged::create(
+            ALLOC_FLAG_ANY,
+            VmObjectPaged::RESIZABLE,
+            3 * PAGE_SIZE,
+        ));
+        assert_ok!(resizable.commit_range(0, 3 * PAGE_SIZE));
+        let (resizable_reference, _) =
+            unwrap_ok!(resizable.create_child_reference(Resizability::Resizable, 0, 0, true));
+        let resizable_reference_paged = unwrap_some!(resizable_reference.as_paged());
+
+        expect_true!(
+            resizable_reference_paged
+                .get_attributed_memory_in_range_through_reference(PAGE_SIZE, u64::MAX - PAGE_SIZE)
+                == make_private_attribution_counts(2 * PAGE_SIZE, 0)
+        );
+        assert_ok!(resizable.resize(PAGE_SIZE));
+        expect_true!(
+            resizable_reference_paged
+                .get_attributed_memory_in_range_through_reference(PAGE_SIZE, u64::MAX - PAGE_SIZE)
+                == AttributionCounts::zero()
+        );
+        assert_ok!(resizable.resize(3 * PAGE_SIZE));
+        assert_ok!(resizable.commit_range(2 * PAGE_SIZE, PAGE_SIZE));
+        expect_true!(
+            resizable_reference_paged
+                .get_attributed_memory_in_range_through_reference(PAGE_SIZE, u64::MAX - PAGE_SIZE)
+                == make_private_attribution_counts(PAGE_SIZE, 0)
+        );
+    }
+
     /// Tests that clone creation rolls back share counts on `NOT_SUPPORTED`.
     #[test]
     fn vmo_clone_share_count_rollback_test() {
