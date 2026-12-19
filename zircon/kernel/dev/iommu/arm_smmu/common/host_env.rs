@@ -17,16 +17,20 @@
 //!   Accesses anywhere else are plain volatile memory accesses, which lets a unit test use an
 //!   array as a register frame.
 //! - **Interrupts**, **pinned VMOs**, and the **`kernel.arm64.smmu-mode` boot option**.
-//! - **Spinlocks.** [`HostSpinLock`] stands in for the kernel's spinlock. It is an ordinary
-//!   mutex which counts how many the thread holds, so that the page allocator can refuse to be
-//!   called with one held, as the kernel's does.
+//! - **Locks.** [`HostSpinLock`] and [`HostMutex`] stand in for the kernel's spinlock and
+//!   mutex. A spinlock counts how many the thread holds, so that the page allocator and a mutex
+//!   can refuse to be used with one held, as the kernel's do.
+//! - **Threads.** A test can run the driver on several threads which take turns in an order
+//!   chosen by a seed: [`run_concurrently`].
 //!
-//! # One environment per thread
+//! # One environment per test
 //!
-//! All state here is thread-local. The standard test harness runs each test on its own thread,
-//! so every test starts with an empty environment and tests can run in parallel. The driver
-//! never starts a thread on the host, and hardware models call its interrupt handlers
-//! synchronously, so "this thread's environment" is always the right one.
+//! Each thread has an environment of its own. The standard test harness runs each test on its
+//! own thread, so every test starts with an empty environment and tests can run in parallel.
+//! The driver never starts a thread on the host, and hardware models call its interrupt
+//! handlers synchronously, so "this thread's environment" is the right one. The threads a test
+//! starts with [`run_concurrently`] are given the environment of the thread which started
+//! them, and only one of them runs at a time.
 //!
 //! Note that the driver's instance registries (`v2::smmu::INSTANCES` and `v3::smmu::INSTANCES`)
 //! are process-global rather than thread-local: parallel host tests that register SMMU instances
@@ -40,9 +44,11 @@
 use core::cell::UnsafeCell;
 use core::ffi::c_void;
 use core::ptr::NonNull;
+use core::sync::atomic::{AtomicBool, Ordering};
 use std::alloc::{Layout, alloc, dealloc};
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::vec::Vec;
 
 use zx_status::Status;
@@ -455,13 +461,15 @@ struct HostEnv {
     boot_option_mode: Vec<u8>,
     // Work handed to a thread by an interrupt handler, and not yet run: `(worker_id, func, arg)`.
     deferred_work: Vec<(usize, unsafe extern "C" fn(*const c_void), *const c_void)>,
+    // The `worker_id`s of the work which is being run now. A worker is one thread: its function is
+    // never run twice at once.
+    running_work: Vec<usize>,
+    // Queued work is left for a thread which calls `run_deferred_work_as_worker`.
+    work_has_own_thread: bool,
     // How many of the next calls to `unmask_interrupt` fail.
     unmask_failures: u32,
     // `configure_interrupt` refuses any polarity but high, as Zircon's GICv3 driver does.
     reject_low_polarity: bool,
-    // A store into hardware-visible memory, or a clean, has been made since the last explicit
-    // memory barrier.
-    unbarriered_hw_store: bool,
     // The monotonic clock, which only moves when it is read, backed off, or yielded.
     now_ns: i64,
     deny_regions: Vec<(u64, usize, u32)>,
@@ -488,9 +496,10 @@ impl HostEnv {
             active_irq_slot: 0,
             boot_option_mode: b"enforced".to_vec(),
             deferred_work: Vec::new(),
+            running_work: Vec::new(),
+            work_has_own_thread: false,
             unmask_failures: 0,
             reject_low_polarity: false,
-            unbarriered_hw_store: false,
             now_ns: 0,
             deny_regions: Vec::new(),
             quarantine_warnings: Vec::new(),
@@ -507,15 +516,45 @@ impl HostEnv {
     }
 }
 
+/// An environment, and the scheduler of the threads which share it.
+struct SharedEnv {
+    state: Mutex<HostEnv>,
+    sched: Sched,
+}
+
+// SAFETY: An environment holds raw pointers to pages and to hardware models, and test-hook
+// closures. It is reached by the thread of the test which made it and by the threads that test
+// starts with `run_concurrently`, of which one runs at a time; `state` serializes the rest.
+// Non-`Send` test hooks (`add_test_hook`) are rejected inside `run_concurrently` and asserted
+// absent on entry to `run_concurrently`, so any hook invoked or dropped on a worker thread was
+// registered via `add_send_test_hook` (`FnOnce() + Send`).
+unsafe impl Send for SharedEnv {}
+// SAFETY: As above.
+unsafe impl Sync for SharedEnv {}
+
 std::thread_local! {
-    static ENV: RefCell<HostEnv> = RefCell::new(HostEnv::new());
+    static ENV: RefCell<Arc<SharedEnv>> = RefCell::new(Arc::new(SharedEnv {
+        state: Mutex::new(HostEnv::new()),
+        sched: Sched::new(),
+    }));
     static IRQ_DEPTH: Cell<usize> = const { Cell::new(0) };
     static DEFERRED_WORK_DEPTH: Cell<usize> = const { Cell::new(0) };
     static SPINLOCKS_HELD: Cell<u32> = const { Cell::new(0) };
+    // A store into hardware-visible memory, or a clean, has been made by this thread since its
+    // last explicit memory barrier. Per thread, as a barrier is per CPU: one thread's store says
+    // nothing about what another may publish.
+    static UNBARRIERED_HW_STORE: Cell<bool> = const { Cell::new(false) };
+    // Which of the threads of a `run_concurrently` this is, if it is one.
+    static SCHED_SLOT: Cell<Option<usize>> = const { Cell::new(None) };
 }
 
 fn with_env<R>(f: impl FnOnce(&mut HostEnv) -> R) -> R {
-    ENV.with(|env| f(&mut env.borrow_mut()))
+    ENV.with(|env| {
+        let env = env.borrow();
+        // A panic with the environment borrowed has been reported by whoever panicked.
+        let mut state = env.state.lock().unwrap_or_else(PoisonError::into_inner);
+        f(&mut state)
+    })
 }
 
 fn page_layout() -> Layout {
@@ -523,32 +562,109 @@ fn page_layout() -> Layout {
 }
 
 // ------------------------------------------------------------------
-// Spinlocks
+// Locks
 // ------------------------------------------------------------------
+
+/// What is under both of the driver's kinds of lock on the host.
+///
+/// It is a lock of our own, not the host's mutex, so that a thread of a [`run_concurrently`]
+/// which cannot have it gives way to another through the scheduler: such a thread blocking in
+/// the operating system would stop every thread, since it is the one whose turn it is.
+pub struct HostRawLock {
+    locked: AtomicBool,
+}
+
+impl HostRawLock {
+    const fn new() -> Self {
+        Self { locked: AtomicBool::new(false) }
+    }
+
+    fn try_lock(&self) -> bool {
+        self.locked.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_ok()
+    }
+
+    fn addr(&self) -> usize {
+        core::ptr::from_ref(self).addr()
+    }
+
+    fn lock(&self) {
+        if SCHED_SLOT.get().is_some() {
+            schedule_point("lock", false);
+            while !self.try_lock() {
+                sched_block_on(self.addr());
+            }
+        } else {
+            // Tests which drive a driver instance take turns (`with_driver` in the host tests),
+            // so outside a `run_concurrently` a lock is as good as never contended.
+            while !self.try_lock() {
+                std::thread::yield_now();
+            }
+        }
+    }
+
+    /// # Safety
+    ///
+    /// The current thread must hold the lock.
+    unsafe fn unlock(&self) {
+        self.locked.store(false, Ordering::Release);
+        if SCHED_SLOT.get().is_some() && !std::thread::panicking() {
+            sched_unblock(self.addr());
+            schedule_point("unlock", false);
+        }
+    }
+}
+
+// SAFETY: `HostRawLock` is a 1-byte `AtomicBool` (non-zero-sized) whose address uniquely
+// identifies the lock storage.
+unsafe impl ksync::RawLock for HostRawLock {
+    type DefaultPolicy = HostSpinLockPolicy;
+
+    #[inline]
+    unsafe fn init(
+        _class_id: *const c_void,
+    ) -> impl ksync::pin_init::PinInit<Self, core::convert::Infallible> {
+        // SAFETY: The closure initializes `slot` and returns `Ok`.
+        unsafe {
+            ksync::pin_init::pin_init_from_closure(move |slot: *mut Self| {
+                slot.write(Self::new());
+                Ok(())
+            })
+        }
+    }
+
+    #[inline]
+    fn as_mut_ptr(&self) -> *mut c_void {
+        core::ptr::from_ref(self).cast_mut().cast()
+    }
+}
+
+impl ksync::ConstRawLock for HostRawLock {
+    const INIT: Self = Self::new();
+}
 
 /// How a [`HostSpinLock`] is acquired and released.
 pub struct HostSpinLockPolicy;
 
-// SAFETY: `acquire` and `reacquire` take the underlying `RawMutexStorage`, and it keeps every
+// SAFETY: `acquire` and `reacquire` take the underlying `HostRawLock`, and it keeps every
 // other thread out until `release` releases it.
-unsafe impl ksync::LockPolicy<ksync::RawMutexStorage> for HostSpinLockPolicy {
+unsafe impl ksync::LockPolicy<HostRawLock> for HostSpinLockPolicy {
     type AcquireArgs = ();
     type GuardState = ();
 
     #[inline]
-    unsafe fn acquire(lock: &ksync::RawMutexStorage, _state: &mut Self::GuardState, _args: ()) {
+    unsafe fn acquire(lock: &HostRawLock, _state: &mut Self::GuardState, _args: ()) {
         lock.lock();
         SPINLOCKS_HELD.with(|held| held.set(held.get() + 1));
     }
 
     #[inline]
-    unsafe fn reacquire(lock: &ksync::RawMutexStorage, state: &mut Self::GuardState) {
+    unsafe fn reacquire(lock: &HostRawLock, state: &mut Self::GuardState) {
         // SAFETY: The caller upholds the requirements of `acquire`.
         unsafe { Self::acquire(lock, state, ()) };
     }
 
     #[inline]
-    unsafe fn release(lock: &ksync::RawMutexStorage, _state: &mut Self::GuardState) {
+    unsafe fn release(lock: &HostRawLock, _state: &mut Self::GuardState) {
         SPINLOCKS_HELD.with(|held| {
             held.set(
                 held.get()
@@ -561,20 +677,89 @@ unsafe impl ksync::LockPolicy<ksync::RawMutexStorage> for HostSpinLockPolicy {
     }
 }
 
-// SAFETY: `HostSpinLockPolicy` enforces exclusive mutual exclusion on `ksync::RawMutexStorage`.
-unsafe impl ksync::ExclusiveLockPolicy<ksync::RawMutexStorage> for HostSpinLockPolicy {}
+// SAFETY: `HostSpinLockPolicy` enforces exclusive mutual exclusion on `HostRawLock`.
+unsafe impl ksync::ExclusiveLockPolicy<HostRawLock> for HostSpinLockPolicy {}
 
-/// What the driver's spinlocks are on the host: a mutex which keeps count of how many of them
+/// What the driver's spinlocks are on the host: a lock which keeps count of how many of them
 /// the current thread holds.
 ///
 /// In the kernel, allocating or freeing a page takes a mutex, which must not be done with a
 /// spinlock held (interrupts are off and the thread cannot block); the kernel asserts on it.
-/// A plain mutex here would let a host test do exactly that without complaint.
-pub type HostSpinLock = ksync::LockdepTracked<
-    ksync::RawMutexStorage,
-    HostSpinLockPolicy,
-    { ksync::LOCK_FLAGS_IRQ_SAFE },
->;
+/// A plain lock here would let a host test do exactly that without complaint.
+pub type HostSpinLock =
+    ksync::LockdepTracked<HostRawLock, HostSpinLockPolicy, { ksync::LOCK_FLAGS_IRQ_SAFE }>;
+
+/// What the driver's mutexes are on the host.
+///
+/// Taking one with a spinlock held, or from an interrupt handler, is refused, as the kernel
+/// refuses it.
+#[repr(transparent)]
+pub struct HostMutex(HostRawLock);
+
+impl HostMutex {
+    /// Lock validation flags (unused on host).
+    pub const LOCK_FLAGS: ksync::LockFlags = 0;
+
+    /// Returns an unlocked mutex. (`class_id` is what lock validation would use.)
+    pub const fn const_init(_class_id: *const c_void) -> Self {
+        Self(HostRawLock::new())
+    }
+}
+
+/// How a [`HostMutex`] is acquired and released.
+pub struct HostMutexPolicy;
+
+// SAFETY: `acquire` and `reacquire` take the lock which `HostMutex` wraps, and it keeps every other
+// thread out until `release` releases it.
+unsafe impl ksync::LockPolicy<HostMutex> for HostMutexPolicy {
+    type AcquireArgs = ();
+    type GuardState = ();
+
+    #[inline]
+    unsafe fn acquire(lock: &HostMutex, _state: &mut Self::GuardState, _args: ()) {
+        assert_no_spinlock_held("mutex taken");
+        lock.0.lock();
+    }
+
+    #[inline]
+    unsafe fn reacquire(lock: &HostMutex, state: &mut Self::GuardState) {
+        // SAFETY: The caller upholds the requirements of `acquire`.
+        unsafe { Self::acquire(lock, state, ()) };
+    }
+
+    #[inline]
+    unsafe fn release(lock: &HostMutex, _state: &mut Self::GuardState) {
+        // SAFETY: The caller guarantees the current thread holds the lock.
+        unsafe { lock.0.unlock() };
+    }
+}
+
+// SAFETY: `HostMutexPolicy` enforces exclusive mutual exclusion on `HostMutex`.
+unsafe impl ksync::ExclusiveLockPolicy<HostMutex> for HostMutexPolicy {}
+
+// SAFETY: `HostMutex` wraps a lock which is not zero-sized, and `as_mut_ptr` is `self`'s own
+// address.
+unsafe impl ksync::RawLock for HostMutex {
+    type DefaultPolicy = HostMutexPolicy;
+
+    #[inline]
+    unsafe fn init(
+        class_id: *const c_void,
+    ) -> impl ksync::pin_init::PinInit<Self, core::convert::Infallible> {
+        // SAFETY: The closure initializes `slot` and returns `Ok`.
+        unsafe {
+            ksync::pin_init::pin_init_from_closure(move |slot: *mut Self| {
+                slot.write(Self::const_init(class_id));
+                Ok(())
+            })
+        }
+    }
+
+    #[inline]
+    fn as_mut_ptr(&self) -> *mut c_void {
+        core::ptr::from_ref(self).cast_mut().cast()
+    }
+}
 
 /// Returns how many [`HostSpinLock`]s the current thread holds.
 pub fn spinlocks_held() -> u32 {
@@ -605,6 +790,7 @@ pub unsafe fn pmm_alloc_page(_alloc_flags: u32, out_page: *mut *mut c_void) -> i
         return Status::INVALID_ARGS.into_raw();
     }
     assert_no_spinlock_held("page allocated");
+    schedule_point("alloc", false);
     let limited = with_env(|env| match env.alloc_limit.as_mut() {
         Some(0) => true,
         Some(left) => {
@@ -660,6 +846,7 @@ pub unsafe fn pmm_free_page(page: *mut c_void) {
         return;
     };
     assert_no_spinlock_held("page freed");
+    schedule_point("free", false);
     // SAFETY: The caller guarantees `page` is a live descriptor with no concurrent access.
     let (pa, cpu, poc, run_base, queue_node) = unsafe {
         let cpu = page_rec_cpu(rec);
@@ -746,6 +933,7 @@ pub fn pmm_alloc_contiguous(count: usize, align_log2: u8) -> Result<u64, Status>
     let align = PAGE_SIZE_USIZE.max(1usize << align_log2);
     let layout = Layout::from_size_align(size, align).map_err(|_| Status::INVALID_ARGS)?;
     assert_no_spinlock_held("pages allocated");
+    schedule_point("alloc", false);
     let limited = with_env(|env| match env.alloc_limit.as_mut() {
         Some(left) if *left < count as u64 => true,
         Some(left) => {
@@ -878,7 +1066,9 @@ pub fn set_msi_setspi_doorbell_paddr(paddr: Option<u64>) {
 /// If a failing test leaked pages, their descriptors remain in `pages` so any dangling driver
 /// state cannot use-after-free them and the next `run()` still catches the non-empty PMM.
 pub fn reset() {
-    SPINLOCKS_HELD.with(|held| held.set(0));
+    assert!(SCHED_SLOT.get().is_none(), "host_env::reset called inside run_concurrently");
+    SPINLOCKS_HELD.set(0);
+    UNBARRIERED_HW_STORE.set(false);
     let hooks = with_env(|env| {
         let pages = core::mem::take(&mut env.pages);
         let runs = core::mem::take(&mut env.runs);
@@ -1008,6 +1198,7 @@ pub fn clean_dcache_range(start: usize, len: usize) {
     if len == 0 {
         return;
     }
+    schedule_point("clean", false);
     set_unbarriered_hw_store(true);
     let page_pa = (start as u64) & !PAGE_MASK;
     let offset = start & (PAGE_SIZE_USIZE - 1);
@@ -1054,12 +1245,13 @@ pub fn on_pte_write(slot_vaddr: usize, old_val: u64, new_val: u64, level: u32) {
     assert!(slot_pa.is_multiple_of(8), "on_pte_write slot {slot_pa:#x} is not 8-byte aligned");
     let table_pa = slot_pa & !PAGE_MASK;
     let index = ((slot_pa & PAGE_MASK) / 8) as u32;
+    schedule_point("store", false);
     let observers = with_env(|env| {
         assert!(
             env.pages.contains_key(&table_pa),
             "Hardware-visible write on unallocated page paddr {table_pa:#x} (level {level:#x})"
         );
-        env.unbarriered_hw_store = true;
+        UNBARRIERED_HW_STORE.set(true);
         env.observers
     });
     let Some(on_write) = observers.on_write else {
@@ -1088,12 +1280,13 @@ pub unsafe fn on_table_zero(table_vaddr: usize, len: usize) {
         offset.is_multiple_of(8) && len.is_multiple_of(8) && len <= PAGE_SIZE_USIZE - offset,
         "on_table_zero({table_vaddr:#x}, {len:#x}) is not a run of descriptors within one page"
     );
+    schedule_point("zero", false);
     let (cpu, mut observers) = with_env(|env| {
         let rec = *env
             .pages
             .get(&table_pa)
             .unwrap_or_else(|| panic!("Zero-fill of unallocated page table paddr {table_pa:#x}"));
-        env.unbarriered_hw_store = true;
+        UNBARRIERED_HW_STORE.set(true);
         // SAFETY: `rec` is a live `PageRec` in `env.pages`.
         (unsafe { page_rec_cpu(rec) }, env.observers)
     });
@@ -1304,6 +1497,7 @@ pub fn periph_vaddr_to_paddr(vaddr: usize) -> u64 {
 pub unsafe fn mmio_read32(base: usize, offset: u32) -> u32 {
     let vaddr = (base as u64).checked_add(offset as u64).expect("MMIO address overflow");
     let was_registered = at_mmio_test_point(vaddr, false);
+    schedule_point("read", false);
     match with_env(|env| env.region_for(vaddr, 4)) {
         Some((r, off)) => r.read32.map_or(0, |f| {
             let _guard = UnbarrieredStoreGuard::save();
@@ -1333,6 +1527,7 @@ pub unsafe fn mmio_read32(base: usize, offset: u32) -> u32 {
 pub unsafe fn mmio_write32(base: usize, offset: u32, val: u32) {
     let vaddr = (base as u64).checked_add(offset as u64).expect("MMIO address overflow");
     let was_registered = at_mmio_test_point(vaddr, true);
+    schedule_point("write", false);
     match with_env(|env| env.region_for(vaddr, 4)) {
         Some((r, off)) => {
             if let Some(f) = r.write32 {
@@ -1365,6 +1560,7 @@ pub unsafe fn mmio_write32(base: usize, offset: u32, val: u32) {
 pub unsafe fn mmio_read64(base: usize, offset: u32) -> u64 {
     let vaddr = (base as u64).checked_add(offset as u64).expect("MMIO address overflow");
     let was_registered = at_mmio_test_point(vaddr, false);
+    schedule_point("read", false);
     match with_env(|env| env.region_for(vaddr, 8)) {
         Some((r, off)) => r.read64.map_or(0, |f| {
             let _guard = UnbarrieredStoreGuard::save();
@@ -1394,6 +1590,7 @@ pub unsafe fn mmio_read64(base: usize, offset: u32) -> u64 {
 pub unsafe fn mmio_write64(base: usize, offset: u32, val: u64) {
     let vaddr = (base as u64).checked_add(offset as u64).expect("MMIO address overflow");
     let was_registered = at_mmio_test_point(vaddr, true);
+    schedule_point("write", false);
     match with_env(|env| env.region_for(vaddr, 8)) {
         Some((r, off)) => {
             if let Some(f) = r.write64 {
@@ -1446,12 +1643,14 @@ pub fn configure_interrupt(vector: u32, trigger_mode: u32, polarity: u32) -> i32
 
 /// Masks `vector`.
 pub fn mask_interrupt(vector: u32) -> i32 {
+    schedule_point("mask", false);
     with_irq(vector, |irq| irq.masked = true);
     ZX_OK
 }
 
 /// Unmasks `vector`, unless [`interrupt_mock_fail_unmasks`] says that this call fails.
 pub fn unmask_interrupt(vector: u32) -> i32 {
+    schedule_point("unmask", false);
     let fail = with_env(|env| {
         let fail = env.unmask_failures != 0;
         env.unmask_failures = env.unmask_failures.saturating_sub(1);
@@ -1886,7 +2085,7 @@ pub fn take_v3_translation_fault_logs() -> u32 {
 }
 
 fn set_unbarriered_hw_store(val: bool) {
-    with_env(|env| env.unbarriered_hw_store = val);
+    UNBARRIERED_HW_STORE.set(val);
 }
 
 /// Saves and restores [`unbarriered_hw_store`] across observer and MMIO callbacks so nested
@@ -1922,7 +2121,7 @@ pub fn device_memory_barrier() {
 /// Returns `true` if a store into hardware-visible memory, or a clean, has been made since the
 /// last [`device_memory_barrier`].
 pub fn unbarriered_hw_store() -> bool {
-    with_env(|env| env.unbarriered_hw_store)
+    UNBARRIERED_HW_STORE.get()
 }
 
 /// Panics if a spinlock is held or an interrupt handler is running.
@@ -1947,8 +2146,8 @@ pub(crate) fn assert_thread_context(what: &str) {
 /// # Safety
 ///
 /// - `func(arg)` must be sound to invoke whenever [`run_one_deferred_work`],
-///   [`run_deferred_work`], or [`interrupt_mock_trigger`] executes it unless cancelled first via
-///   [`cancel_deferred_work`] or cleared by [`reset`].
+///   [`run_deferred_work`], [`run_deferred_work_as_worker`], or [`interrupt_mock_trigger`]
+///   executes it unless cancelled first via [`cancel_deferred_work`] or cleared by [`reset`].
 /// - `func` must not unwind foreign (e.g., C++) exceptions across the `extern "C"` boundary.
 pub(crate) unsafe fn defer_work(
     worker_id: usize,
@@ -1962,21 +2161,47 @@ pub(crate) unsafe fn defer_work(
     });
 }
 
-/// Drops any queued work for `worker_id`.
+/// Drops any queued work for `worker_id` and waits until any active turn of `worker_id` on
+/// another thread has finished.
 pub(crate) fn cancel_deferred_work(worker_id: usize) {
-    with_env(|env| env.deferred_work.retain(|e| e.0 != worker_id));
+    assert_no_spinlock_held("worker stopped");
+    loop {
+        let running = with_env(|env| {
+            env.deferred_work.retain(|e| e.0 != worker_id);
+            env.running_work.contains(&worker_id)
+        });
+        if !running {
+            break;
+        }
+        if in_concurrent_run() {
+            sched_wait_for_other("worker_stop");
+        } else {
+            panic!(
+                "cancel_deferred_work({worker_id}) called while worker {worker_id} is running on \
+                 the same thread"
+            );
+        }
+    }
 }
 
-/// Runs a single queued work item without draining items queued during or after that turn,
-/// returning `true` if one ran. Returns `false` without re-entering if a deferred worker turn is
-/// already active on this thread.
-pub(crate) fn run_one_deferred_work() -> bool {
+/// Has queued work wait for a call to [`run_deferred_work_as_worker`], or stops that. For a
+/// test in which the driver's worker is a thread beside the one which takes its interrupts.
+pub fn set_work_has_own_thread(own_thread: bool) {
+    with_env(|env| env.work_has_own_thread = own_thread);
+}
+
+fn run_one_deferred_work_as_worker() -> bool {
     if DEFERRED_WORK_DEPTH.get() > 0 {
         return false;
     }
     assert_no_spinlock_held("deferred work run");
-    let next = with_env(|env| (!env.deferred_work.is_empty()).then(|| env.deferred_work.remove(0)));
-    if let Some((_worker_id, func, arg)) = next {
+    let next = with_env(|env| {
+        let at = env.deferred_work.iter().position(|w| !env.running_work.contains(&w.0))?;
+        let work = env.deferred_work.remove(at);
+        env.running_work.push(work.0);
+        Some(work)
+    });
+    if let Some((worker_id, func, arg)) = next {
         DEFERRED_WORK_DEPTH.set(DEFERRED_WORK_DEPTH.get() + 1);
         let _depth = zr::defer(|| {
             DEFERRED_WORK_DEPTH.set(DEFERRED_WORK_DEPTH.get().saturating_sub(1));
@@ -1985,17 +2210,36 @@ pub(crate) fn run_one_deferred_work() -> bool {
         // SAFETY: Registered together with `arg` by `defer_work`, which guarantees `func(arg)`
         // is sound and does not unwind foreign exceptions, and not cancelled beforehand.
         unsafe { func(arg) };
+        with_env(|env| env.running_work.retain(|running| *running != worker_id));
         true
     } else {
         false
     }
 }
 
-/// Runs queued work until there is none, including any it queues itself. Returns immediately
-/// without re-entering if a deferred worker turn is already active on this thread.
-pub(crate) fn run_deferred_work() {
+/// Runs a single queued work item without draining items queued during or after that turn,
+/// returning `true` if one ran. Does nothing while [`set_work_has_own_thread`] is active or a
+/// deferred worker turn is already active on this thread.
+pub(crate) fn run_one_deferred_work() -> bool {
     assert_no_spinlock_held("deferred work run");
-    while run_one_deferred_work() {}
+    if with_env(|env| env.work_has_own_thread) { false } else { run_one_deferred_work_as_worker() }
+}
+
+/// Runs queued work until there is none, including any it queues itself.
+///
+/// Does nothing while a test has a thread of its own for this
+/// ([`set_work_has_own_thread`]).
+pub fn run_deferred_work() {
+    if !with_env(|env| env.work_has_own_thread) {
+        run_deferred_work_as_worker();
+    }
+}
+
+/// As [`run_deferred_work`], whatever [`set_work_has_own_thread`] says. Work whose worker is
+/// already running on another thread is left queued: that thread runs it again when it is done.
+pub fn run_deferred_work_as_worker() {
+    assert_no_spinlock_held("deferred work run");
+    while run_one_deferred_work_as_worker() {}
 }
 
 /// Reads the monotonic clock, which advances by [`HOST_CLOCK_READ_STEP_NS`] each time it is read.
@@ -2025,14 +2269,392 @@ pub(crate) fn advance_clock(ns: i64) {
 /// Stands in for giving up a time slice: [`HOST_YIELD_STEP_NS`] passes.
 pub(crate) fn yield_thread() {
     assert_no_spinlock_held("thread yielded");
+    schedule_point("yield", true);
     with_env(|env| env.now_ns += HOST_YIELD_STEP_NS);
 }
 
-/// Stands in for a bounded poll backoff sleep: advances the monotonic clock by `delay_ns`.
+/// Stands in for a bounded poll backoff sleep: yields to the concurrent scheduler if active and
+/// advances the monotonic clock by `delay_ns`.
 pub(crate) fn poll_backoff(delay_ns: i64) {
     assert_no_spinlock_held("poll backoff");
     assert!(delay_ns > 0, "poll_backoff requires positive delay_ns ({delay_ns})");
+    schedule_point("poll_backoff", true);
     with_env(|env| env.now_ns += delay_ns);
+}
+
+// ------------------------------------------------------------------
+// Threads
+// ------------------------------------------------------------------
+//
+// A test can have several threads use the driver at once: [`run_concurrently`]. They are real
+// threads which share the test's environment, but only one of them runs at any moment, and a
+// scheduler seeded by the test chooses which, at each *schedule point*: wherever the driver
+// enters this environment (a register access, a store to hardware-visible memory, a clean, a
+// page allocated or freed, an interrupt line masked or unmasked, a named test point), wherever
+// it takes or releases a lock, and wherever it sleeps or yields. So a seed is a schedule, and a
+// failure can be run again. (On the same build: change the driver, a model or a test and the
+// schedule points move, and the seed is a different schedule.)
+//
+// What this cannot show is anything finer than a schedule point. Two threads which use the same
+// memory under no lock, with no schedule point between one's read and its write, are never
+// interleaved there.
+//
+// A thread which waits for a lock another holds gives way through the scheduler, which is how
+// a deadlock is seen: no thread can run. That, and a panic on one of the threads, end the test
+// run, with the seed: the other threads are stopped in the middle of the driver and cannot be
+// unwound.
+
+/// The most threads a [`run_concurrently`] can have.
+pub const MAX_CONCURRENT_THREADS: usize = 8;
+
+/// How many of the latest schedule points are kept for the report of a failure.
+const SCHED_TRACE_LEN: usize = 48;
+
+/// How many schedule points one run may pass. A thread which waits for something which never
+/// happens passes them for ever.
+const SCHED_POINT_LIMIT: u64 = 50_000_000;
+
+#[derive(Clone, Copy)]
+struct SchedThread {
+    // The lock this thread cannot have, by address, until whoever holds it lets go.
+    waiting_for: Option<usize>,
+    finished: bool,
+}
+
+struct SchedState {
+    seed: u64,
+    rng: u64,
+    // A thread carries on past an ordinary schedule point unless one in this many says not.
+    switch_odds: u64,
+    threads: Vec<SchedThread>,
+    // The thread whose turn it is.
+    current: usize,
+    points: u64,
+    switches: u64,
+    trace: VecDeque<(usize, &'static str)>,
+}
+
+struct Sched {
+    state: Mutex<SchedState>,
+    turn: [Condvar; MAX_CONCURRENT_THREADS],
+    all_finished: Condvar,
+}
+
+impl Sched {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(SchedState {
+                seed: 0,
+                rng: 0,
+                switch_odds: 1,
+                threads: Vec::new(),
+                current: 0,
+                points: 0,
+                switches: 0,
+                trace: VecDeque::new(),
+            }),
+            turn: [const { Condvar::new() }; MAX_CONCURRENT_THREADS],
+            all_finished: Condvar::new(),
+        }
+    }
+}
+
+impl SchedState {
+    // SplitMix64.
+    fn next_random(&mut self) -> u64 {
+        self.rng = self.rng.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.rng;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+
+    // One of the threads which could run now, other than `me`, chosen at random.
+    fn another_runnable(&mut self, me: usize) -> Option<usize> {
+        let runnable = |(i, t): (usize, &SchedThread)| {
+            (i != me && !t.finished && t.waiting_for.is_none()).then_some(i)
+        };
+        let count = self.threads.iter().enumerate().filter_map(runnable).count();
+        if count == 0 {
+            return None;
+        }
+        let nth = (self.next_random() % count as u64) as usize;
+        self.threads.iter().enumerate().filter_map(runnable).nth(nth)
+    }
+
+    fn note(&mut self, thread: usize, what: &'static str) {
+        if self.trace.len() == SCHED_TRACE_LEN {
+            self.trace.pop_front();
+        }
+        self.trace.push_back((thread, what));
+    }
+
+    fn report(&self, why: &str) -> std::string::String {
+        use core::fmt::Write;
+        let mut out = std::string::String::new();
+        let _ = writeln!(
+            out,
+            "host_env: {why}\n  in a run of {} threads with schedule seed {:#x}, after {} schedule \
+             points and {} switches",
+            self.threads.len(),
+            self.seed,
+            self.points,
+            self.switches
+        );
+        for (i, t) in self.threads.iter().enumerate() {
+            let state = match (t.finished, t.waiting_for) {
+                (true, _) => std::string::String::from("finished"),
+                (false, Some(lock)) => std::format!("waiting for the lock at {lock:#x}"),
+                (false, None) if i == self.current => std::string::String::from("running"),
+                (false, None) => std::string::String::from("runnable"),
+            };
+            let _ = writeln!(out, "  thread {i}: {state}");
+        }
+        let _ = write!(out, "  latest schedule points (thread:what):");
+        for (thread, what) in &self.trace {
+            let _ = write!(out, " {thread}:{what}");
+        }
+        out
+    }
+}
+
+// Ends the test run. Written past the test harness's capture of output, which is lost when
+// the process ends this way.
+fn sched_fatal(report: &str) -> ! {
+    use std::io::Write;
+    let _ = writeln!(std::io::stderr(), "\n{report}\nEnding the test run.");
+    std::process::abort();
+}
+
+fn with_sched<R>(f: impl FnOnce(&Sched) -> R) -> R {
+    ENV.with(|env| f(&env.borrow().sched))
+}
+
+fn sched_lock(sched: &Sched) -> std::sync::MutexGuard<'_, SchedState> {
+    sched.state.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+// Gives the turn to `next` and waits for it to come back to `me`.
+fn sched_switch<'a>(
+    sched: &'a Sched,
+    mut state: std::sync::MutexGuard<'a, SchedState>,
+    me: usize,
+    next: usize,
+) {
+    state.current = next;
+    state.switches += 1;
+    sched.turn[next].notify_one();
+    while state.current != me {
+        state = sched.turn[me].wait(state).unwrap_or_else(PoisonError::into_inner);
+    }
+}
+
+/// A schedule point: if this is one of the threads of a [`run_concurrently`], another of them
+/// may run from here until its own next schedule point chooses this one again. With
+/// `give_way`, another does run if any can: for a thread which is waiting for something only
+/// another thread will do.
+pub(crate) fn schedule_point(what: &'static str, give_way: bool) {
+    if std::thread::panicking() {
+        return;
+    }
+    let Some(me) = SCHED_SLOT.get() else {
+        return;
+    };
+    with_sched(|sched| {
+        let mut state = sched_lock(sched);
+        state.points += 1;
+        state.note(me, what);
+        if state.points > SCHED_POINT_LIMIT {
+            sched_fatal(&state.report(
+                "livelock: the threads have passed more schedule points than any test needs",
+            ));
+        }
+        if !give_way && !state.next_random().is_multiple_of(state.switch_odds) {
+            return;
+        }
+        if let Some(next) = state.another_runnable(me) {
+            sched_switch(sched, state, me, next);
+        }
+    });
+}
+
+/// Yields to another runnable thread in a [`run_concurrently`] run, aborting immediately if no
+/// other thread is runnable (deadlock).
+pub(crate) fn sched_wait_for_other(what: &'static str) {
+    let Some(me) = SCHED_SLOT.get() else {
+        return;
+    };
+    if std::thread::panicking() {
+        with_sched(|sched| {
+            let state = sched_lock(sched);
+            sched_fatal(
+                &state.report(&std::format!("thread {me} waited at {what} while unwinding")),
+            );
+        });
+    }
+    with_sched(|sched| {
+        let mut state = sched_lock(sched);
+        state.points += 1;
+        state.note(me, what);
+        if state.points > SCHED_POINT_LIMIT {
+            sched_fatal(&state.report(
+                "livelock: the threads have passed more schedule points than any test needs",
+            ));
+        }
+        let Some(next) = state.another_runnable(me) else {
+            sched_fatal(&state.report(&std::format!(
+                "deadlock: thread {me} is waiting at {what} with no other runnable thread"
+            )));
+        };
+        sched_switch(sched, state, me, next);
+    });
+}
+
+// The current thread cannot have the lock at `lock`: another runs until the lock is released
+// and this thread is chosen again.
+fn sched_block_on(lock: usize) {
+    let me = SCHED_SLOT.get().expect("a thread of a concurrent run");
+    if std::thread::panicking() {
+        with_sched(|sched| {
+            let state = sched_lock(sched);
+            sched_fatal(
+                &state
+                    .report(&std::format!("thread {me} blocked on lock {lock:#x} while unwinding")),
+            );
+        });
+    }
+    with_sched(|sched| {
+        let mut state = sched_lock(sched);
+        state.points += 1;
+        state.note(me, "blocked");
+        state.threads[me].waiting_for = Some(lock);
+        let Some(next) = state.another_runnable(me) else {
+            sched_fatal(&state.report("deadlock: every thread is waiting for a lock"));
+        };
+        sched_switch(sched, state, me, next);
+    });
+}
+
+// The lock at `lock` has been released: whoever was waiting for it can try again.
+fn sched_unblock(lock: usize) {
+    with_sched(|sched| {
+        for thread in &mut sched_lock(sched).threads {
+            if thread.waiting_for == Some(lock) {
+                thread.waiting_for = None;
+            }
+        }
+    });
+}
+
+/// What a [`run_concurrently`] did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ConcurrentRun {
+    /// How many schedule points its threads passed.
+    pub points: u64,
+    /// At how many of them the turn went to another thread.
+    pub switches: u64,
+}
+
+/// Runs `bodies`, each on a thread of its own, in this thread's environment, one at a time, in
+/// an order chosen by `seed` (see "Threads" above), and returns when all have returned.
+///
+/// A body which panics, or a deadlock, ends the test run.
+pub fn run_concurrently(
+    seed: u64,
+    bodies: Vec<std::boxed::Box<dyn FnOnce() + Send + '_>>,
+) -> ConcurrentRun {
+    assert!(SCHED_SLOT.get().is_none(), "run_concurrently from inside one");
+    assert!(bodies.len() <= MAX_CONCURRENT_THREADS, "too many threads");
+    assert_no_spinlock_held("threads started");
+    assert!(
+        with_env(|env| env.test_hooks.iter().all(|h| h.is_send)),
+        "non-Send test hooks cannot be pending on entry to run_concurrently; use add_send_test_hook"
+    );
+    if bodies.is_empty() {
+        return ConcurrentRun { points: 0, switches: 0 };
+    }
+    let env = ENV.with(|env| env.borrow().clone());
+    {
+        let mut state = sched_lock(&env.sched);
+        state.seed = seed;
+        state.rng = seed;
+        // Some runs switch at nearly every point and some hardly at all: a thread which is
+        // rarely interrupted gets far into an operation before another starts, and one which
+        // is always interrupted never does.
+        state.switch_odds = [1, 2, 4, 8, 32, 128][(state.next_random() % 6) as usize];
+        state.threads = std::vec![SchedThread { waiting_for: None, finished: false }; bodies.len()];
+        state.points = 0;
+        state.switches = 0;
+        state.trace.clear();
+        // Nobody's turn until every thread is waiting for it.
+        state.current = usize::MAX;
+    }
+    std::thread::scope(|scope| {
+        for (me, body) in bodies.into_iter().enumerate() {
+            let env = env.clone();
+            scope.spawn(move || {
+                ENV.with(|mine| *mine.borrow_mut() = env.clone());
+                SCHED_SLOT.set(Some(me));
+                {
+                    let mut state = sched_lock(&env.sched);
+                    while state.current != me {
+                        state =
+                            env.sched.turn[me].wait(state).unwrap_or_else(PoisonError::into_inner);
+                    }
+                }
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(body));
+                let mut state = sched_lock(&env.sched);
+                if let Err(panic) = result {
+                    let message = panic
+                        .downcast_ref::<&str>()
+                        .map(|s| std::string::String::from(*s))
+                        .or_else(|| panic.downcast_ref::<std::string::String>().cloned())
+                        .unwrap_or_default();
+                    sched_fatal(&state.report(&std::format!("thread {me} panicked: {message}")));
+                }
+                let leaked_spinlocks = SPINLOCKS_HELD.get();
+                if leaked_spinlocks != 0 {
+                    sched_fatal(&state.report(&std::format!(
+                        "thread {me} finished while holding {leaked_spinlocks} spinlock(s)"
+                    )));
+                }
+                state.threads[me].finished = true;
+                state.note(me, "finished");
+                if state.threads.iter().all(|t| t.finished) {
+                    env.sched.all_finished.notify_one();
+                } else if let Some(next) = state.another_runnable(me) {
+                    state.current = next;
+                    state.switches += 1;
+                    env.sched.turn[next].notify_one();
+                } else {
+                    sched_fatal(&state.report(
+                        "deadlock: a thread finished holding a lock the others are waiting for",
+                    ));
+                }
+            });
+        }
+        let mut state = sched_lock(&env.sched);
+        let first = (state.next_random() % state.threads.len() as u64) as usize;
+        state.current = first;
+        env.sched.turn[first].notify_one();
+        while !state.threads.iter().all(|t| t.finished) {
+            state = env.sched.all_finished.wait(state).unwrap_or_else(PoisonError::into_inner);
+        }
+    });
+    let state = sched_lock(&env.sched);
+    ConcurrentRun { points: state.points, switches: state.switches }
+}
+
+/// Returns a number for the current thread which no other thread of the same
+/// [`run_concurrently`] has, and which is zero outside one. For a hardware model which has to
+/// tell what one thread is in the middle of from what another is.
+pub fn concurrent_thread_id() -> usize {
+    SCHED_SLOT.get().map_or(0, |slot| slot + 1)
+}
+
+/// Returns whether the current thread is one of the threads of a [`run_concurrently`].
+pub fn in_concurrent_run() -> bool {
+    SCHED_SLOT.get().is_some()
 }
 
 // ------------------------------------------------------------------
@@ -2067,6 +2689,8 @@ struct TestHook {
     skip: u32,
     /// For the watchdog's message.
     what: &'static str,
+    /// Whether `action` was registered as `Send` (safe to invoke or drop on worker threads).
+    is_send: bool,
     action: std::boxed::Box<dyn FnOnce()>,
 }
 
@@ -2076,13 +2700,31 @@ const TEST_HOOK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20
 /// Has `action` run the next time the driver reaches `point`, or the time after `skip` such
 /// times. It runs once. Several given for the same time run in the order they were given.
 /// `what` describes it, for the message if it never returns.
+///
+/// Only for single-threaded tests (`!in_concurrent_run()`); use [`add_send_test_hook`] for hooks
+/// that may fire inside [`run_concurrently`].
 pub fn add_test_hook(
     point: TestPoint,
     skip: u32,
     what: &'static str,
     action: std::boxed::Box<dyn FnOnce()>,
 ) {
-    with_env(|env| env.test_hooks.push(TestHook { point, skip, what, action }));
+    assert!(
+        !in_concurrent_run(),
+        "add_test_hook called inside run_concurrently; use add_send_test_hook"
+    );
+    with_env(|env| env.test_hooks.push(TestHook { point, skip, what, is_send: false, action }));
+}
+
+/// Like [`add_test_hook`], but requires `action: Send` so it may safely be invoked or dropped by
+/// worker threads inside [`run_concurrently`].
+pub fn add_send_test_hook(
+    point: TestPoint,
+    skip: u32,
+    what: &'static str,
+    action: std::boxed::Box<dyn FnOnce() + Send>,
+) {
+    with_env(|env| env.test_hooks.push(TestHook { point, skip, what, is_send: true, action }));
 }
 
 /// Returns how many test hooks have not run. A test which set one and whose operation never
@@ -2100,6 +2742,9 @@ pub fn clear_test_hooks() {
 /// The driver has reached `point`: runs the hooks waiting for it whose turn has come, in the
 /// order they were added.
 pub fn at_test_point(point: TestPoint) {
+    if let TestPoint::Named(name) = point {
+        schedule_point(name, false);
+    }
     let due = with_env(|env| {
         let mut due = Vec::new();
         let mut at = 0;
@@ -2218,6 +2863,7 @@ pub const SELF_TESTS: &[(&str, fn() -> bool)] = &[
     ("device_writes_and_cache_invalidate", test_device_writes_and_cache_invalidate),
     ("contiguous_runs", test_contiguous_runs),
     ("test_hooks", test_test_hooks),
+    ("concurrent_threads", test_concurrent_threads),
 ];
 
 macro_rules! check {
@@ -2771,6 +3417,105 @@ impl Drop for TestPinnedVmo {
     }
 }
 
+// Two threads each add one to a counter `rounds` times, with a schedule point between reading
+// it and writing it back, under `lock` if there is one. Returns the counter, and the order in
+// which the threads made their additions.
+fn count_concurrently(seed: u64, rounds: u32, lock: Option<&HostMutex>) -> (u32, Vec<u8>) {
+    use core::sync::atomic::AtomicU32;
+    use ksync::LockPolicy;
+    let counter = AtomicU32::new(0);
+    let order = Mutex::new(Vec::new());
+    let body = |me: u8| {
+        let (counter, order) = (&counter, &order);
+        std::boxed::Box::new(move || {
+            for _ in 0..rounds {
+                let mut entry = ();
+                if let Some(lock) = lock {
+                    // SAFETY: `entry` is the lock's (empty) entry and outlives the release.
+                    unsafe { HostMutexPolicy::acquire(lock, &mut entry, ()) };
+                }
+                let seen = counter.load(Ordering::Relaxed);
+                let _ = mask_interrupt(0x7000 + me as u32);
+                counter.store(seen + 1, Ordering::Relaxed);
+                order.lock().unwrap().push(me);
+                if let Some(lock) = lock {
+                    // SAFETY: This thread holds `lock`, acquired above with `entry`.
+                    unsafe { HostMutexPolicy::release(lock, &mut entry) };
+                }
+            }
+        }) as std::boxed::Box<dyn FnOnce() + Send + '_>
+    };
+    let run = run_concurrently(seed, std::vec![body(0), body(1)]);
+    assert!(run.points >= 2 * rounds as u64);
+    (counter.load(Ordering::Relaxed), order.into_inner().unwrap())
+}
+
+fn test_concurrent_threads() -> bool {
+    check!(!in_concurrent_run());
+    // The threads are in this thread's environment: a page one of them allocates is here
+    // afterwards, and they see what this thread set.
+    pmm_set_allocation_limit(5);
+    let page = Mutex::new((0usize, 0u64));
+    let saw = Mutex::new((false, None));
+    let run = run_concurrently(
+        1,
+        std::vec![
+            std::boxed::Box::new(|| {
+                let (p, pa) = alloc_for_test();
+                *page.lock().unwrap() = (p.expose_provenance(), pa);
+            }) as std::boxed::Box<dyn FnOnce() + Send + '_>,
+            std::boxed::Box::new(|| {
+                *saw.lock().unwrap() = (in_concurrent_run(), pmm_get_allocation_limit());
+            }),
+        ],
+    );
+    check!(run.points >= 1);
+    let saw = *saw.lock().unwrap();
+    check!(saw.0);
+    check!(matches!(saw.1, Some(4 | 5)));
+    check!(pmm_allocated_page_count() == 1);
+    pmm_clear_allocation_limit();
+    let (page_addr, pa) = *page.lock().unwrap();
+    let page = core::ptr::with_exposed_provenance_mut::<c_void>(page_addr);
+    // SAFETY: `(page, pa)` was allocated by `alloc_for_test` in the concurrent run.
+    unsafe { zero_and_free_for_test(page, pa) };
+    check!(!in_concurrent_run());
+
+    // A seed is a schedule; and the schedules differ, and some of them interleave the threads
+    // between a read and its write.
+    const ROUNDS: u32 = 50;
+    let mut lost_updates = 0;
+    let mut orders = Vec::new();
+    for seed in 0..24u64 {
+        let (count, order) = count_concurrently(seed, ROUNDS, None);
+        check!(count <= 2 * ROUNDS);
+        check!(order.len() == 2 * ROUNDS as usize);
+        if count < 2 * ROUNDS {
+            lost_updates += 1;
+        }
+        check!(count_concurrently(seed, ROUNDS, None) == (count, order.clone()));
+        if !orders.contains(&order) {
+            orders.push(order);
+        }
+    }
+    check!(lost_updates >= 12);
+    check!(orders.len() >= 12);
+
+    // A lock keeps the threads apart, whatever the schedule, and they still take turns.
+    let lock = HostMutex::const_init(core::ptr::null());
+    let mut orders = Vec::new();
+    for seed in 0..24u64 {
+        let (count, order) = count_concurrently(seed, ROUNDS, Some(&lock));
+        check!(count == 2 * ROUNDS);
+        if !orders.contains(&order) {
+            orders.push(order);
+        }
+    }
+    check!(orders.len() >= 12);
+    let _ = interrupt_mock_reset();
+    true
+}
+
 fn test_test_hooks() -> bool {
     use std::rc::Rc;
     let _cleanup = zr::defer(|| {
@@ -2832,11 +3577,11 @@ fn test_test_hooks() -> bool {
 
     // A sleep, the driver's interrupt handler and its worker apart, and a hook from a hook.
     /// # Safety
-    /// `arg` must be non-null, aligned, and point to a valid, exclusively accessible `u32`.
+    /// `arg` must be non-null, aligned, and point to a valid `AtomicU32`.
     unsafe extern "C" fn work(arg: *const c_void) {
-        // SAFETY: By the caller's `# Safety` contract, `arg` points to a valid `u32` owned by
-        // `test_test_hooks` on this thread with no overlapping references.
-        unsafe { *arg.cast_mut().cast::<u32>() += 1 };
+        // SAFETY: By the caller's `# Safety` contract, `arg` points to a live `AtomicU32`.
+        unsafe { &*arg.cast::<core::sync::atomic::AtomicU32>() }
+            .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     }
     /// # Safety
     /// `arg` must be non-null, aligned, and point to a valid `SmmuWaitEvent`.
@@ -2849,15 +3594,15 @@ fn test_test_hooks() -> bool {
         // deferred work queue (cancelled by `zr::defer!` above).
         unsafe { defer_work(1, work, arg.cast_const()) };
     }
-    let mut worked = 0u32;
-    let cookie = (&raw mut worked).cast::<c_void>();
+    let worked = core::sync::atomic::AtomicU32::new(0);
+    let cookie = (&raw const worked).cast_mut().cast::<c_void>();
     check!(configure_interrupt(41, 1, 0) == 0);
     // SAFETY: `worked` outlives the registration and deferred work (cleaned up by `zr::defer!`).
     check!(unsafe { register_int_handler(41, cookie, Some(handler)) } == 0);
     check!(!interrupt_mock_trigger_handler(41));
     check!(unmask_interrupt(41) == 0);
     check!(interrupt_mock_trigger_handler(41));
-    check!(worked == 0);
+    check!(worked.load(core::sync::atomic::Ordering::Relaxed) == 0);
     pin_init::stack_pin_init!(let wait_event = super::env::SmmuWaitEvent::init());
     let wait_event_ptr = core::ptr::from_ref(&*wait_event);
     let inner = note("inner");
@@ -2873,12 +3618,12 @@ fn test_test_hooks() -> bool {
         }),
     );
     wait_event.wait();
-    check!(worked == 1);
+    check!(worked.load(core::sync::atomic::Ordering::Relaxed) == 1);
     wait_event.unsignal();
     // SAFETY: `wait_event` outlives `wait()` below and `cancel_deferred_work(2)` runs on exit.
     unsafe { defer_work(2, signal_work, (&raw const *wait_event).cast()) };
     wait_event.wait();
-    check!(worked == 1);
+    check!(worked.load(core::sync::atomic::Ordering::Relaxed) == 1);
     check!(pending_test_hooks() == 1);
     // One which is never reached is still there to be counted, and can be dropped.
     clear_test_hooks();

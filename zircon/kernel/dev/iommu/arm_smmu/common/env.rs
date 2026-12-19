@@ -352,8 +352,9 @@ impl WorkerState {
 ///
 /// In the kernel this runs on [`DpcRunner`]'s [`QueueType::General`] queue using an inline [`Dpc`]
 /// node, so scheduling allocates nothing and queues at most one [`Dpc`] per worker. On the host
-/// the function is queued in `host_env` and normally runs once the simulated interrupt handler
-/// which scheduled it has returned (`host_env::interrupt_mock_trigger`).
+/// the function runs as soon as the simulated interrupt handler which scheduled it has returned
+/// (`host_env::interrupt_mock_trigger`), unless the test has given the worker a thread of its
+/// own (`host_env::set_work_has_own_thread`).
 #[cfg(is_kernel)]
 #[pin_init::pin_data(PinnedDrop)]
 pub(crate) struct SmmuWorker {
@@ -725,6 +726,7 @@ enum HostWorkerState {
     Queued { owner_env_id: u64, func: unsafe extern "C" fn(*const c_void), arg: *const c_void },
     Running { owner_env_id: u64, func: unsafe extern "C" fn(*const c_void), arg: *const c_void },
     Rerun { owner_env_id: u64, func: unsafe extern "C" fn(*const c_void), arg: *const c_void },
+    Stopping,
 }
 
 /// The host form of the worker: see the kernel one above.
@@ -822,6 +824,9 @@ impl SmmuWorker {
                     );
                 }
             }
+            HostWorkerState::Stopping => {
+                *guard = HostWorkerState::Stopped;
+            }
             _ => unreachable!("SmmuWorker state corrupted while Running"),
         }
     }
@@ -853,7 +858,7 @@ impl SmmuWorker {
     pub(crate) fn schedule(&self) {
         let mut guard = self.state.lock().unwrap();
         match *guard {
-            HostWorkerState::Stopped => {}
+            HostWorkerState::Stopped | HostWorkerState::Stopping => {}
             HostWorkerState::Idle { owner_env_id, func, arg } => {
                 assert_eq!(
                     owner_env_id,
@@ -893,24 +898,46 @@ impl SmmuWorker {
     /// See the kernel form.
     pub(crate) fn stop(&self) {
         SmmuEnv::assert_may_block("SmmuWorker::stop");
-        let mut guard = self.state.lock().unwrap();
-        match *guard {
-            HostWorkerState::Stopped => {}
-            HostWorkerState::Running { .. } | HostWorkerState::Rerun { .. } => {
-                panic!(
-                    "SmmuWorker::stop called while callback is running (re-entrant stop is not \
-                     supported)"
-                );
+        let wait_for_running = {
+            let mut guard = self.state.lock().unwrap();
+            match *guard {
+                HostWorkerState::Stopped => false,
+                HostWorkerState::Stopping => {
+                    panic!("concurrent SmmuWorker::stop calls are not supported");
+                }
+                HostWorkerState::Running { owner_env_id, .. }
+                | HostWorkerState::Rerun { owner_env_id, .. } => {
+                    assert_eq!(
+                        owner_env_id,
+                        host_env::current_env_id(),
+                        "SmmuWorker::stop called from a different host_env than start()"
+                    );
+                    if host_env::in_concurrent_run() {
+                        *guard = HostWorkerState::Stopping;
+                        true
+                    } else {
+                        panic!(
+                            "SmmuWorker::stop called while callback is running (re-entrant stop \
+                             is not supported)"
+                        );
+                    }
+                }
+                HostWorkerState::Idle { owner_env_id, .. }
+                | HostWorkerState::Queued { owner_env_id, .. } => {
+                    assert_eq!(
+                        owner_env_id,
+                        host_env::current_env_id(),
+                        "SmmuWorker::stop called from a different host_env than start()"
+                    );
+                    host_env::cancel_deferred_work(self.worker_id());
+                    *guard = HostWorkerState::Stopped;
+                    false
+                }
             }
-            HostWorkerState::Idle { owner_env_id, .. }
-            | HostWorkerState::Queued { owner_env_id, .. } => {
-                assert_eq!(
-                    owner_env_id,
-                    host_env::current_env_id(),
-                    "SmmuWorker::stop called from a different host_env than start()"
-                );
-                host_env::cancel_deferred_work(self.worker_id());
-                *guard = HostWorkerState::Stopped;
+        };
+        if wait_for_running {
+            while matches!(*self.state.lock().unwrap(), HostWorkerState::Stopping) {
+                host_env::sched_wait_for_other("worker_stop");
             }
         }
     }
@@ -991,8 +1018,9 @@ impl SmmuWaitEvent {
         self.signaled.store(false, core::sync::atomic::Ordering::Relaxed);
     }
 
-    /// Waits for the event to be signaled, firing [`host_env::TestPoint::Sleep`] and driving
-    /// pending single-threaded deferred work if needed.
+    /// Waits for the event to be signaled, firing [`host_env::TestPoint::Sleep`] and either
+    /// yielding through [`host_env::schedule_point`] in a concurrent run or driving pending
+    /// single-threaded deferred work.
     #[inline]
     pub(crate) fn wait(&self) {
         SmmuEnv::assert_may_block("SmmuWaitEvent::wait");
@@ -1001,10 +1029,21 @@ impl SmmuWaitEvent {
             host_env::at_test_point(host_env::TestPoint::Sleep);
         }
         while !self.signaled.load(core::sync::atomic::Ordering::Acquire) {
-            assert!(
-                host_env::run_one_deferred_work(),
-                "SmmuWaitEvent::wait blocked with no deferred work to signal it"
-            );
+            if host_env::in_concurrent_run() {
+                let ran_work = host_env::run_one_deferred_work();
+                if !self.signaled.load(core::sync::atomic::Ordering::Acquire) {
+                    if ran_work {
+                        host_env::schedule_point("event_wait", true);
+                    } else {
+                        host_env::sched_wait_for_other("event_wait");
+                    }
+                }
+            } else {
+                assert!(
+                    host_env::run_one_deferred_work(),
+                    "SmmuWaitEvent::wait blocked with no deferred work to signal it"
+                );
+            }
         }
     }
 }

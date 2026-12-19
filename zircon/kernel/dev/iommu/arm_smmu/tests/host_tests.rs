@@ -561,6 +561,7 @@ table_tests! {
     host_env_device_writes_and_cache_invalidate => "device_writes_and_cache_invalidate",
     host_env_contiguous_runs => "contiguous_runs",
     host_env_test_hooks => "test_hooks",
+    host_env_concurrent_threads => "concurrent_threads",
 }
 
 // ------------------------------------------------------------------
