@@ -871,7 +871,7 @@ fn merged_checks(rows: &mut [Row], cpp: &Function, rust: &Function) {
 /// How a failed allocation is handled.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum OnAllocFailure {
-    /// An assertion or panic: `ASSERT_TRUE(ac.check())`, `unwrap_some!`.
+    /// An assertion or panic: `ASSERT_TRUE(ac.check())`, `unwrap_some!`, `unwrap_ok!`.
     Assert,
     /// An early return: `if (!ac.check()) { return ...; }`, `let-else`, `?`.
     Return,
@@ -944,7 +944,7 @@ fn rust_alloc(rust: &Function, j: usize) -> Option<(OnAllocFailure, Option<Strin
     static RUST_ALLOC: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(concat!(
             r"\b(?:try_new|try_new_uninit|try_new_zeroed|try_new_uninit_slice",
-            r"|try_new_zeroed_slice|try_new_zeroed_uninit_slice|try_grow)",
+            r"|try_new_zeroed_slice|try_new_zeroed_init_slice|try_grow)",
             r"(?:_in)?\s*(?:::\s*<[^>]*>\s*)?\(",
         ))
         .unwrap()
@@ -953,9 +953,9 @@ fn rust_alloc(rust: &Function, j: usize) -> Option<(OnAllocFailure, Option<Strin
     static ADAPTER: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(r"^\s*\.\s*(?:ok|map_err|ok_or|ok_or_else)\s*\(").unwrap()
     });
-    // `unwrap_some!(` with the allocation as its argument.
-    static UNWRAP_SOME: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(r"\bunwrap_some!\s*\(\s*[\w:<>\[\]\s]*$").unwrap()
+    // `unwrap_some!(` or `unwrap_ok!(` with the allocation as its argument.
+    static UNWRAP_MACRO: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"\bunwrap_(?:some|ok)!\s*\(\s*[\w:<>\[\]\s]*$").unwrap()
     });
     // `let ... else`, `if let Err(..)` and `if let None`, whose body runs on
     // failure.
@@ -977,7 +977,7 @@ fn rust_alloc(rust: &Function, j: usize) -> Option<(OnAllocFailure, Option<Strin
         Some(OnAllocFailure::Return)
     } else if rest.starts_with(".unwrap()")
         || rest.starts_with(".expect(")
-        || (rest.starts_with(')') && UNWRAP_SOME.is_match(prefix))
+        || (rest.starts_with(')') && UNWRAP_MACRO.is_match(prefix))
     {
         Some(OnAllocFailure::Assert)
     } else if matches!(v.kind, UnitKind::If | UnitKind::ElseIf)

@@ -25,6 +25,7 @@ use super::context_table::{ContextTable, MAX_CONTEXTS};
 use super::structures::{
     CD_MAIR0_NORMAL_WB, CdDw0, CdDw1, CdDw3, CfgStruct, clean_dwords, store_dw,
 };
+use crate::arm_smmu::common::env::HwStructKind;
 use crate::arm_smmu::common::utils::BtiMode;
 use crate::arm_smmu::common::{DEFAULT_TCR_T0SZ, DEFAULT_TTBR0_ADDR_SPACE_SZ, DeviceAspace};
 
@@ -125,7 +126,7 @@ impl ContextDescriptor {
             let record = self.mode == BtiMode::Translation;
             let dw0 = CdDw0::stage1(self.asid, self.ips, Self::DEFAULT_T0SZ, record);
             let cd = self.dwords();
-            store_dw(&cd[0], dw0.reg_value());
+            store_dw(&cd[0], HwStructKind::ContextDesc, dw0.reg_value());
             // Not relied on for its `dsb sy`: the hardware is disabled, and is only enabled
             // again by a register write which has a barrier of its own before it.
             clean_dwords(&cd[..1]);
@@ -215,16 +216,20 @@ impl ContextDescriptor {
                     // valid bit.
                     let mut dw3 = CdDw3::from_value(0);
                     dw3.set_mair0(CD_MAIR0_NORMAL_WB);
-                    store_dw(&cd[1], CdDw1::for_root(self.root_paddr).reg_value());
-                    store_dw(&cd[3], dw3.reg_value());
-                    store_dw(&cd[0], dw0.reg_value());
+                    store_dw(
+                        &cd[1],
+                        HwStructKind::ContextDesc,
+                        CdDw1::for_root(self.root_paddr).reg_value(),
+                    );
+                    store_dw(&cd[3], HwStructKind::ContextDesc, dw3.reg_value());
+                    store_dw(&cd[0], HwStructKind::ContextDesc, dw0.reg_value());
                     // The `dsb sy` which ends this clean is relied on. The caller's next step
                     // is to store a stream table entry which points here, and the hardware may
                     // fetch through that entry as soon as it is in memory, before any command
                     // is issued. The whole descriptor must be in memory by then.
                     clean_dwords(cd);
                 } else {
-                    store_dw(&cd[0], dw0.reg_value());
+                    store_dw(&cd[0], HwStructKind::ContextDesc, dw0.reg_value());
                     // Not relied on for its `dsb sy`: the caller invalidates the hardware's
                     // copy next, and `CommandQueue::publish` has a barrier of its own.
                     clean_dwords(&cd[..1]);
@@ -236,7 +241,7 @@ impl ContextDescriptor {
                 // publishes them with `dsb sy`.
                 for dw in cd.iter() {
                     if dw.load(Ordering::Relaxed) != 0 {
-                        store_dw(dw, 0);
+                        store_dw(dw, HwStructKind::ContextDesc, 0);
                     }
                 }
                 clean_dwords(cd);

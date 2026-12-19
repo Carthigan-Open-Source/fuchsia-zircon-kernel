@@ -1157,6 +1157,7 @@ mod tests {
     use crate::vm::vm_address_region::flag as vmar_flag;
     use crate::vm::vm_object::VmObjectInterface;
     use crate::vm::vm_object_paged::VmObjectPaged;
+    use kalloc::prelude::*;
     use libarch::arm64::{
         InstructionSetAttributeRegister1, InstructionSetAttributeRegister2,
         ProcessorFeatureRegister0, ProcessorFeatureRegister1,

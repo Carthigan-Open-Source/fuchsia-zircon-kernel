@@ -34,6 +34,9 @@ extern "C" {
 [[gnu::const]] const BootOptions* rust_boot_options_get();
 [[gnu::const]] BootOptions* rust_boot_options_get_mut();
 
+// Sets options from a UTF-8 command line: see BootOptions::SetMany().
+void rust_boot_options_set(BootOptions* opts, char* cmdline, size_t len);
+
 #ifdef _KERNEL
 // Constructs a default BootOptions at `opts`. Used only by
 // //zircon/kernel/tests/boot_options_tests.rs to check that the Rust defaults
@@ -112,8 +115,14 @@ struct BootOptions {
   // can be called multiple times with separate command line fragments.  Each
   // word is processed in order and sets its corresponding member in this
   // struct, replacing any earlier option argument or the initial default.
-  // If complain is set, print messages there if a key is not recognized.
-  void SetMany(std::string_view cmdline, FILE* complain = nullptr);
+  // Any complaints are printed via printf.
+  //
+  // `cmdline` must be valid UTF-8 and, when non-empty, backed by writable
+  // memory that doesn't overlap with `*this`. Only callable where the Rust
+  // `boot-options` crate is linked (i.e., in the kernel and phys).
+  void SetMany(std::string_view cmdline) {
+    rust_boot_options_set(this, const_cast<char*>(cmdline.data()), cmdline.size());
+  }
 
   // Overloads parse values of various types.
   // |Parse| returns true on successfully parsing the value.

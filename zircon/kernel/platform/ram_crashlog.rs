@@ -649,6 +649,7 @@ pub unsafe fn ram_crashlog_recover(
 #[unittest::suite(name = "ram_crashlog")]
 mod tests {
     use kalloc::Box;
+    use kalloc::prelude::*;
     use unittest::{
         assert_err, assert_ok, expect_eq, expect_err, expect_false, expect_ok, expect_true,
         unwrap_ok, unwrap_some,
@@ -726,7 +727,7 @@ from the earth."
 
     /// Allocates an 8-byte-aligned, zeroed crashlog test buffer on the heap.
     fn alloc_test_buffer() -> Option<Box<[u64]>> {
-        Box::<[u64]>::try_new_zeroed_slice(CRASHLOG_BUFFER_SIZE / size_of::<u64>()).ok()
+        Box::<[u64]>::try_new_zeroed_init_slice(CRASHLOG_BUFFER_SIZE / size_of::<u64>()).ok()
     }
 
     /// Verifies that stowing rejects a null buffer or a null payload with non-zero length.

@@ -11,6 +11,7 @@ use core::cell::UnsafeCell;
 use core::mem::{MaybeUninit, align_of, offset_of, size_of};
 use core::ptr::NonNull;
 use core::sync::atomic::Ordering;
+use kalloc::prelude::*;
 use pin_init::{Init, init};
 use zr::static_assert;
 use zx_status::Status;

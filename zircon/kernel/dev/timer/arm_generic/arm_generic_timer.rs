@@ -925,98 +925,88 @@ mod arm_clock_tests {
         if a > 0 { a as u64 } else { a.wrapping_neg() as u64 }
     }
 
+    #[unittest::test_helper]
     fn test_time_conversion_check_result(a: u64, b: u64, limit: u64) -> bool {
-        (unittest::subtest!(|a: u64, b: u64, limit: u64| {
-            if a != b {
-                let diff = abs_int64(a.wrapping_sub(b) as i64);
-                assert_le!(diff, limit);
-            }
-        }))(a, b, limit)
+        if a != b {
+            let diff = abs_int64(a.wrapping_sub(b) as i64);
+            assert_le!(diff, limit);
+        }
     }
 
-    fn test_time_to_ticks(cntfrq: u32) -> bool {
-        (unittest::subtest!(|cntfrq_arg: u32| {
-            let mut cntfrq = cntfrq_arg;
-            let time_to_ticks: Ratio;
-            if cntfrq == CUR_TEST_FREQ {
-                let tps = ticks_per_second() as u64;
-                assert_le!(tps, u32::MAX as u64);
-                cntfrq = tps as u32;
-                time_to_ticks = timer_get_ticks_to_time_ratio().inverse();
-            } else {
-                time_to_ticks =
-                    arm_generic_timer_compute_conversion_factors::<false>(cntfrq).inverse();
+    #[unittest::test_helper]
+    fn test_time_to_ticks(mut cntfrq: u32) -> bool {
+        let time_to_ticks: Ratio;
+        if cntfrq == CUR_TEST_FREQ {
+            let tps = ticks_per_second() as u64;
+            assert_le!(tps, u32::MAX as u64);
+            cntfrq = tps as u32;
+            time_to_ticks = timer_get_ticks_to_time_ratio().inverse();
+        } else {
+            time_to_ticks = arm_generic_timer_compute_conversion_factors::<false>(cntfrq).inverse();
+        }
+
+        const VECTORS: [u64; 6] = [
+            0,
+            1,
+            60 * 60 * 24,
+            60 * 60 * 24 * 365,
+            60 * 60 * 24 * (365 * 10 + 2),
+            60 * 60 * 24 * (365 * 100 + 2),
+        ];
+
+        for vec in VECTORS {
+            let cntpct = time_to_ticks.scale::<{ Round::DOWN }>(vec as i64) as u64;
+            const NANOS_PER_SEC: u64 = zx_sec(1) as u64;
+            let expected_cntpct = (cntfrq as u64 * vec + (NANOS_PER_SEC / 2)) / NANOS_PER_SEC;
+
+            if !test_time_conversion_check_result(cntpct, expected_cntpct, 1) {
+                kprintln!(
+                    "FAIL: zx_time_to_ticks({}): got {}, expect {}",
+                    vec,
+                    cntpct,
+                    expected_cntpct
+                );
+                assert_true!(false);
             }
-
-            const VECTORS: [u64; 6] = [
-                0,
-                1,
-                60 * 60 * 24,
-                60 * 60 * 24 * 365,
-                60 * 60 * 24 * (365 * 10 + 2),
-                60 * 60 * 24 * (365 * 100 + 2),
-            ];
-
-            for vec in VECTORS {
-                let cntpct = time_to_ticks.scale::<{ Round::DOWN }>(vec as i64) as u64;
-                const NANOS_PER_SEC: u64 = zx_sec(1) as u64;
-                let expected_cntpct = (cntfrq as u64 * vec + (NANOS_PER_SEC / 2)) / NANOS_PER_SEC;
-
-                if !test_time_conversion_check_result(cntpct, expected_cntpct, 1) {
-                    kprintln!(
-                        "FAIL: zx_time_to_ticks({}): got {}, expect {}",
-                        vec,
-                        cntpct,
-                        expected_cntpct
-                    );
-                    assert_true!(false);
-                }
-            }
-        }))(cntfrq)
+        }
     }
 
-    fn test_ticks_to_time(cntfrq: u32) -> bool {
-        (unittest::subtest!(|cntfrq_arg: u32| {
-            let mut cntfrq = cntfrq_arg;
-            let ticks_to_time: Ratio;
-            if cntfrq == CUR_TEST_FREQ {
-                let tps = ticks_per_second() as u64;
-                assert_le!(tps, u32::MAX as u64);
-                cntfrq = tps as u32;
-                ticks_to_time = timer_get_ticks_to_time_ratio();
-            } else {
-                ticks_to_time = arm_generic_timer_compute_conversion_factors::<false>(cntfrq);
-            }
+    #[unittest::test_helper]
+    fn test_ticks_to_time(mut cntfrq: u32) -> bool {
+        let ticks_to_time: Ratio;
+        if cntfrq == CUR_TEST_FREQ {
+            let tps = ticks_per_second() as u64;
+            assert_le!(tps, u32::MAX as u64);
+            cntfrq = tps as u32;
+            ticks_to_time = timer_get_ticks_to_time_ratio();
+        } else {
+            ticks_to_time = arm_generic_timer_compute_conversion_factors::<false>(cntfrq);
+        }
 
-            const VECTORS: [u64; 5] = [
-                1,
-                60 * 60 * 24,
-                60 * 60 * 24 * 365,
-                60 * 60 * 24 * (365 * 10 + 2),
-                60 * 60 * 24 * (365 * 50 + 2),
-            ];
+        const VECTORS: [u64; 5] = [
+            1,
+            60 * 60 * 24,
+            60 * 60 * 24 * 365,
+            60 * 60 * 24 * (365 * 10 + 2),
+            60 * 60 * 24 * (365 * 50 + 2),
+        ];
 
-            for vec in VECTORS {
-                let expected_zx_time: zx_time_t = zx_sec(vec as i64);
-                let cntpct = cntfrq as u64 * vec;
-                let zx_time: zx_time_t = ticks_to_time.scale::<{ Round::DOWN }>(cntpct as i64);
+        for vec in VECTORS {
+            let expected_zx_time: zx_time_t = zx_sec(vec as i64);
+            let cntpct = cntfrq as u64 * vec;
+            let zx_time: zx_time_t = ticks_to_time.scale::<{ Round::DOWN }>(cntpct as i64);
 
-                let limit = (1000u64 * 1000).div_ceil(cntfrq as u64);
-                if !test_time_conversion_check_result(
+            let limit = (1000u64 * 1000).div_ceil(cntfrq as u64);
+            if !test_time_conversion_check_result(zx_time as u64, expected_zx_time as u64, limit) {
+                kprintln!(
+                    "ticks_to_zx_time(0x{:x}): got 0x{:x}, expect 0x{:x}",
+                    cntpct,
                     zx_time as u64,
-                    expected_zx_time as u64,
-                    limit,
-                ) {
-                    kprintln!(
-                        "ticks_to_zx_time(0x{:x}): got 0x{:x}, expect 0x{:x}",
-                        cntpct,
-                        zx_time as u64,
-                        expected_zx_time as u64
-                    );
-                    assert_true!(false);
-                }
+                    expected_zx_time as u64
+                );
+                assert_true!(false);
             }
-        }))(cntfrq)
+        }
     }
 
     /// Time --> Ticks (min freq)

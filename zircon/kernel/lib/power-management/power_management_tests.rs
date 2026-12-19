@@ -28,6 +28,10 @@ use crate::kernel::thread::{self, ThreadPtr};
 use crate::kernel::timer::{Timer, ZX_CLOCK_MONOTONIC};
 use crate::kernel::types::cpu_num_to_mask;
 use crate::ksync_kernel::TrackedSpinlock;
+use crate::ktrace::{
+    EventType, KTrace, TEST_KTRACE_GRP_POWER, TestArgumentHeader, TestArgumentType,
+    TestEventRecordHeader, TestRecordHeader, TestRecordType,
+};
 
 const IDLE_STATES: usize = 1;
 const ACTIVE_LEVELS: usize = 4;
@@ -171,9 +175,10 @@ impl Drop for TestDomainFixture {
 /// Kernel CPU power level controller tests.
 #[unittest::suite(name = "pm_controller")]
 mod tests {
+    use kalloc::prelude::*;
     use unittest::{
-        assert_eq, assert_ge, assert_ne, assert_ok, expect_eq, expect_err, expect_ne, expect_true,
-        unwrap_ok, unwrap_some,
+        assert_eq, assert_ge, assert_ne, assert_ok, expect_eq, expect_err, expect_false, expect_ne,
+        expect_true, unwrap_ok, unwrap_some,
     };
 
     macro_rules! expect_controller_request {
@@ -772,5 +777,326 @@ mod tests {
         let req = unwrap_some!(pending);
         expect_eq!(req.control_argument, u64::from(MAX_POWER_LEVEL));
         expect_true!(fixture.domain.down_hold_deadline_ns_for_testing().is_none());
+    }
+
+    /// Decoded `kernel:power` FXT event for kernel unit tests.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum CapturedPowerEvent {
+        CpuMask { cpus_mask: u64, rate: u64, freq_khz: u64, opp: u64 },
+        Rate { cpu: u64, rate: u64 },
+    }
+
+    /// Decodes `kernel:power` `CpuMask` and `Rate` events from captured FXT words.
+    fn visit_power_events(words: &[u64], mut visitor: impl FnMut(CapturedPowerEvent)) {
+        let mut cursor = words;
+        while let Some(&raw) = cursor.first() {
+            let rec_hdr = TestRecordHeader::from(raw);
+            let len = usize::from(rec_hdr.record_size());
+            if len == 0 || len > cursor.len() {
+                break;
+            }
+            let (rec, rest) = cursor.split_at(len);
+            cursor = rest;
+            if rec_hdr.record_type() != TestRecordType::Event || rec.len() < 4 {
+                continue;
+            }
+            let ev_hdr = TestEventRecordHeader::from(raw);
+            if KTrace::resolve_interned_string_for_test(ev_hdr.category_ref())
+                != Some("kernel:power")
+            {
+                continue;
+            }
+            let Some(name) = KTrace::resolve_interned_string_for_test(ev_hdr.name_ref()) else {
+                continue;
+            };
+            let mut arg_cursor = &rec[4..];
+            let mut rate_arg = None;
+            let mut freq_arg = None;
+            let mut opp_arg = None;
+            let mut cpu_rate_arg = None;
+            for _ in 0..ev_hdr.arg_count() {
+                let Some(&arg_raw) = arg_cursor.first() else {
+                    break;
+                };
+                let arg_hdr = TestArgumentHeader::from(arg_raw);
+                let arg_len = usize::from(arg_hdr.size_words());
+                if arg_len == 0 || arg_len > arg_cursor.len() {
+                    break;
+                }
+                let (arg_words, next_args) = arg_cursor.split_at(arg_len);
+                arg_cursor = next_args;
+                let value = match arg_hdr.arg_type() {
+                    TestArgumentType::Uint32 => Some(u64::from(arg_hdr.value_bits())),
+                    TestArgumentType::Uint64 if arg_words.len() >= 2 => Some(arg_words[1]),
+                    _ => None,
+                };
+                if let (Some(arg_name), Some(val)) =
+                    (KTrace::resolve_interned_string_for_test(arg_hdr.name_ref()), value)
+                {
+                    match arg_name {
+                        "Rate" => rate_arg = Some(val),
+                        "Freq" => freq_arg = Some(val),
+                        "OPP" => opp_arg = Some(val),
+                        "CPU" => cpu_rate_arg = Some(val),
+                        _ => {}
+                    }
+                }
+            }
+
+            let decoded = match (ev_hdr.event_type(), name) {
+                (EventType::Counter, "CpuMask") => {
+                    if let (Some(&counter_id), Some(rate), Some(freq_khz), Some(opp)) =
+                        (arg_cursor.first(), rate_arg, freq_arg, opp_arg)
+                    {
+                        Some(CapturedPowerEvent::CpuMask {
+                            cpus_mask: counter_id,
+                            rate,
+                            freq_khz,
+                            opp,
+                        })
+                    } else {
+                        None
+                    }
+                }
+                (EventType::Counter, "Rate") => {
+                    if let (Some(&counter_id), Some(rate)) = (arg_cursor.first(), cpu_rate_arg) {
+                        Some(CapturedPowerEvent::Rate { cpu: counter_id, rate })
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            };
+            if let Some(ev) = decoded {
+                visitor(ev);
+            }
+        }
+    }
+
+    /// Verifies per-domain `CpuMask` starting and transition trace events.
+    #[test]
+    fn scheduler_domain_power_tracing() {
+        let fixture = unwrap_ok!(TestDomainFixture::new());
+        assert_eq!(fixture.domain_ptr(), fixture.installed_domain_ptr());
+
+        // Pin to the fixture CPU so `update_power_level` and `report_starting_cpu_counters`
+        // observe the fixture's `PowerDomainSet` on the current CPU.
+        // SAFETY: Kernel unit tests run in a live thread after `LK_INIT_LEVEL_THREADING`.
+        let current = unsafe { ThreadPtr::current() };
+        let cpu = fixture.scheduler.this_cpu();
+        let target_mask = cpu_num_to_mask(cpu);
+        // SAFETY: `current` is the live current thread and no locks are held.
+        let previous_affinity = unsafe { current.set_cpu_affinity(target_mask) };
+        let _restore_affinity = zr::defer(move || {
+            // SAFETY: `current` is live and no locks are held when `_restore_affinity` drops.
+            unsafe {
+                current.set_cpu_affinity(previous_affinity);
+            }
+        });
+
+        // Start from `LOW_POWER_LEVEL` (rate=250, freq=100_000 kHz, opp=0).
+        assert_ok!(fixture.scheduler.update_active_power_level(LOW_POWER_LEVEL));
+
+        let mut words = unwrap_some!(kalloc::Box::<[u64]>::try_new_zeroed_init_slice(512).ok());
+        let mut res_high = Err(Status::INTERNAL);
+        let mut res_noop = Err(Status::INTERNAL);
+        let mut res_max = Err(Status::INTERNAL);
+        // SAFETY: Kernel unit tests run after SMP bringup in a live kernel thread with interrupts
+        // enabled, blocking permitted, and no spinlocks held; the closure returns normally without
+        // terminating the thread.
+        let word_count = unwrap_ok!(unsafe {
+            KTrace::capture_for_test(TEST_KTRACE_GRP_POWER, &mut words, || {
+                scheduler::report_starting_cpu_counters();
+
+                // Transition to `HIGH_POWER_LEVEL` (rate=750, freq=300_000 kHz, opp=2).
+                res_high = scheduler::update_power_level(
+                    fixture.domain.id(),
+                    fixture.controller.id(),
+                    ControlInterface::CpuDriver,
+                    u64::from(HIGH_POWER_LEVEL),
+                );
+                // No-op transition to the same level must not emit a duplicate `CpuMask` event.
+                res_noop = scheduler::update_power_level(
+                    fixture.domain.id(),
+                    fixture.controller.id(),
+                    ControlInterface::CpuDriver,
+                    u64::from(HIGH_POWER_LEVEL),
+                );
+                // Transition to `MAX_POWER_LEVEL` (rate=1000, freq=400_000 kHz, opp=3).
+                res_max = scheduler::update_power_level(
+                    fixture.domain.id(),
+                    fixture.controller.id(),
+                    ControlInterface::CpuDriver,
+                    u64::from(MAX_POWER_LEVEL),
+                );
+            })
+        });
+        let _ = unwrap_ok!(res_high);
+        expect_eq!(unwrap_ok!(res_noop), 0u32);
+        let _ = unwrap_ok!(res_max);
+
+        let mut cpu_mask_counters = [None; 4];
+        let mut cpu_mask_counter_count = 0usize;
+        visit_power_events(&words[..word_count], |ev| match ev {
+            CapturedPowerEvent::CpuMask { .. } => {
+                if cpu_mask_counter_count < cpu_mask_counters.len() {
+                    cpu_mask_counters[cpu_mask_counter_count] = Some(ev);
+                }
+                cpu_mask_counter_count += 1;
+            }
+            CapturedPowerEvent::Rate { .. } => {}
+        });
+
+        // Expect starting level 0, transition to level 2, and transition to level 3 (no duplicate
+        // for the no-op transition to level 2).
+        assert_eq!(cpu_mask_counter_count, 3usize);
+        expect_true!(
+            cpu_mask_counters[0]
+                == Some(CapturedPowerEvent::CpuMask {
+                    cpus_mask: fixture.domain.cpus(),
+                    rate: 250,
+                    freq_khz: 100_000,
+                    opp: u64::from(LOW_POWER_LEVEL),
+                })
+        );
+        expect_true!(
+            cpu_mask_counters[1]
+                == Some(CapturedPowerEvent::CpuMask {
+                    cpus_mask: fixture.domain.cpus(),
+                    rate: 750,
+                    freq_khz: 300_000,
+                    opp: u64::from(HIGH_POWER_LEVEL),
+                })
+        );
+        expect_true!(
+            cpu_mask_counters[2]
+                == Some(CapturedPowerEvent::CpuMask {
+                    cpus_mask: fixture.domain.cpus(),
+                    rate: 1000,
+                    freq_khz: 400_000,
+                    opp: u64::from(MAX_POWER_LEVEL),
+                })
+        );
+    }
+
+    /// Verifies update_processing_rate avoids duplicate Rate events and reconciles stale exports.
+    #[test]
+    fn scheduler_rate_trace_deduplication_and_reconciliation() {
+        let fixture = unwrap_ok!(TestDomainFixture::new());
+        assert_eq!(fixture.domain_ptr(), fixture.installed_domain_ptr());
+
+        // Pin to the fixture CPU so scheduler reschedules do not race with our manual calls to
+        // `update_processing_rate_for_testing`.
+        // SAFETY: Kernel unit tests run in a live thread after `LK_INIT_LEVEL_THREADING`.
+        let current = unsafe { ThreadPtr::current() };
+        let cpu = fixture.scheduler.this_cpu();
+        let target_mask = cpu_num_to_mask(cpu);
+        // SAFETY: `current` is the live current thread and no locks are held.
+        let previous_affinity = unsafe { current.set_cpu_affinity(target_mask) };
+        let _restore_affinity = zr::defer(move || {
+            // SAFETY: `current` is live and no locks are held when `_restore_affinity` drops.
+            unsafe {
+                current.set_cpu_affinity(previous_affinity);
+            }
+        });
+
+        let rate_medium =
+            fixture.domain.model().active_levels()[MEDIUM_POWER_LEVEL as usize].processing_rate();
+        let rate_high =
+            fixture.domain.model().active_levels()[HIGH_POWER_LEVEL as usize].processing_rate();
+
+        // Synchronize `processing_rate`, `updated_processing_rate`, and `exported_processing_rate`
+        // to `HIGH_POWER_LEVEL` (750).
+        assert_ok!(fixture.scheduler.update_active_power_level(HIGH_POWER_LEVEL));
+        let _ = fixture.scheduler.update_processing_rate_for_testing();
+        expect_eq!(
+            fixture.scheduler.exported_processing_rate_for_testing().raw_value(),
+            rate_high.raw_value()
+        );
+
+        let mut words = unwrap_some!(kalloc::Box::<[u64]>::try_new_zeroed_init_slice(512).ok());
+        let mut s1_set = Err(Status::INTERNAL);
+        let mut s1_first = false;
+        let mut s1_second = true;
+        let mut s2_set = Err(Status::INTERNAL);
+        let mut s2_updated = false;
+        let mut s3_set_med = Err(Status::INTERNAL);
+        let mut s3_set_high = Err(Status::INTERNAL);
+        let mut s3_updated = true;
+        // SAFETY: Kernel unit tests run after SMP bringup in a live kernel thread with interrupts
+        // enabled, blocking permitted, and no spinlocks held; the closure returns normally without
+        // terminating the thread (inner `InterruptDisableGuard`s drop before returning).
+        let word_count = unwrap_ok!(unsafe {
+            KTrace::capture_for_test(TEST_KTRACE_GRP_POWER, &mut words, || {
+                // Disable interrupts across each manual state transition + `update_processing_rate`
+                // pair so preemptions cannot latch `updated_processing_rate` behind our back.
+                {
+                    let _irqd = arch_rs::InterruptDisableGuard::new();
+
+                    // Scenario 1 (busy transition): `HIGH` -> `MEDIUM` updates `exported` and
+                    // emits exactly one `Rate` event (`500`).
+                    s1_set = fixture.scheduler.update_active_power_level(MEDIUM_POWER_LEVEL);
+                    s1_first = fixture.scheduler.update_processing_rate_for_testing();
+                    s1_second = fixture.scheduler.update_processing_rate_for_testing();
+                }
+
+                {
+                    let _irqd = arch_rs::InterruptDisableGuard::new();
+
+                    // Scenario 2 (pre-exported idle wake): simulate `update_active_power_level_inner`
+                    // having already published `exported = HIGH` while idle. `update_processing_rate`
+                    // must latch `processing_rate = HIGH` without emitting a duplicate `Rate` event.
+                    s2_set = fixture.scheduler.update_active_power_level(HIGH_POWER_LEVEL);
+                    fixture.scheduler.set_exported_processing_rate_for_testing(rate_high);
+                    s2_updated = fixture.scheduler.update_processing_rate_for_testing();
+                }
+
+                {
+                    let _irqd = arch_rs::InterruptDisableGuard::new();
+
+                    // Scenario 3 (idle `HIGH` -> `MEDIUM`, then busy wake `MEDIUM` -> `HIGH`):
+                    // `processing_rate` is still `HIGH`, `exported` was left at `MEDIUM`, and
+                    // `has_pending_power_coefficient_update` is true. `update_processing_rate`
+                    // must return `false` (`processing_rate` unchanged) yet reconcile `exported`
+                    // back to `HIGH` and emit one `Rate` event (`750`).
+                    s3_set_med = fixture.scheduler.update_active_power_level(MEDIUM_POWER_LEVEL);
+                    fixture.scheduler.set_exported_processing_rate_for_testing(rate_medium);
+                    s3_set_high = fixture.scheduler.update_active_power_level(HIGH_POWER_LEVEL);
+                    s3_updated = fixture.scheduler.update_processing_rate_for_testing();
+                }
+            })
+        });
+        assert_ok!(s1_set);
+        expect_true!(s1_first);
+        expect_false!(s1_second);
+        assert_ok!(s2_set);
+        expect_true!(s2_updated);
+        assert_ok!(s3_set_med);
+        assert_ok!(s3_set_high);
+        expect_false!(s3_updated);
+
+        expect_eq!(
+            fixture.scheduler.exported_processing_rate_for_testing().raw_value(),
+            rate_high.raw_value()
+        );
+
+        let mut rates = [None; 4];
+        let mut rate_count = 0usize;
+        visit_power_events(&words[..word_count], |ev| {
+            if let CapturedPowerEvent::Rate { cpu: ev_cpu, .. } = ev
+                && ev_cpu == u64::from(cpu)
+            {
+                if rate_count < rates.len() {
+                    rates[rate_count] = Some(ev);
+                }
+                rate_count += 1;
+            }
+        });
+
+        // Expect exactly 2 `Rate` events on `cpu`: 500 (Scenario 1) and 750 (Scenario 3), with
+        // zero duplicate in Scenario 2.
+        assert_eq!(rate_count, 2usize);
+        expect_true!(rates[0] == Some(CapturedPowerEvent::Rate { cpu: u64::from(cpu), rate: 500 }));
+        expect_true!(rates[1] == Some(CapturedPowerEvent::Rate { cpu: u64::from(cpu), rate: 750 }));
     }
 }

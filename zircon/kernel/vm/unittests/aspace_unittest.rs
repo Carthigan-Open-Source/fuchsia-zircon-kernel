@@ -73,7 +73,7 @@ mod aspace_rs {
     use pin_init::stack_pin_init;
     use unittest::{
         assert_eq, assert_err, assert_ne, assert_nonnull, assert_ok, assert_true, expect_eq,
-        expect_err, expect_false, expect_ne, expect_ok, expect_true, subtest, unwrap_ok,
+        expect_err, expect_false, expect_ne, expect_ok, expect_true, test_helper, unwrap_ok,
         unwrap_some,
     };
     use zx_status::Status;
@@ -460,86 +460,81 @@ mod aspace_rs {
     /// Touch mappings in an aspace and ensure we can correctly harvest the accessed bits.
     /// This test takes an optional tag that is placed in the top byte of the address when
     /// performing a user_copy.
+    #[test_helper]
     fn vmaspace_accessed_test(tag: u8) -> bool {
-        let run = subtest!(|tag: u8| {
-            let _scanner_disable = AutoVmScannerDisable::new();
+        let _scanner_disable = AutoVmScannerDisable::new();
 
-            // Create some memory we can map touch to test accessed tracking on. Needs to be created
-            // from user pager backed memory as harvesting is allowed to be limited to just that.
-            let (vmo, [page]) = unwrap_ok!(make_committed_pager_vmo::<1>(
-                /*trap_dirty=*/ false, /*resizable=*/ false,
-            ));
-            let mem = unwrap_some!(UserMemory::create_from_vmo(
-                VmObjectPaged::into_vm_object(vmo),
-                tag,
-                0
-            ));
+        // Create some memory we can map touch to test accessed tracking on. Needs to be created
+        // from user pager backed memory as harvesting is allowed to be limited to just that.
+        let (vmo, [page]) = unwrap_ok!(make_committed_pager_vmo::<1>(
+            /*trap_dirty=*/ false, /*resizable=*/ false,
+        ));
+        let mem =
+            unwrap_some!(UserMemory::create_from_vmo(VmObjectPaged::into_vm_object(vmo), tag, 0));
 
-            assert_ok!(mem.commit_and_map(0..PAGE_SIZE_USIZE));
+        assert_ok!(mem.commit_and_map(0..PAGE_SIZE_USIZE));
 
-            // Initial accessed state is undefined, so harvest it away.
-            harvest_access_bits(NonTerminalAction::Retain, TerminalAction::UpdateAgeAndHarvest);
+        // Initial accessed state is undefined, so harvest it away.
+        harvest_access_bits(NonTerminalAction::Retain, TerminalAction::UpdateAgeAndHarvest);
 
-            // Grab the current queue for the page and then rotate the page queues. This means any
-            // future, correct, access harvesting should result in a new page queue.
-            // SAFETY: `page` is valid and attached to a VM object.
-            let mut current_queue =
-                unsafe { page.as_ref().get_page_queue_ref().load(Ordering::SeqCst) };
-            pmm::page_queues().rotate_reclaim_queues();
+        // Grab the current queue for the page and then rotate the page queues. This means any
+        // future, correct, access harvesting should result in a new page queue.
+        // SAFETY: `page` is valid and attached to a VM object.
+        let mut current_queue =
+            unsafe { page.as_ref().get_page_queue_ref().load(Ordering::SeqCst) };
+        pmm::page_queues().rotate_reclaim_queues();
 
-            // Read from the mapping to (hopefully) set the accessed bit.
-            consume_value(unwrap_ok!(mem.get::<i32>(0)));
-            // Harvest it to move it in the page queue.
-            harvest_access_bits(NonTerminalAction::Retain, TerminalAction::UpdateAgeAndHarvest);
+        // Read from the mapping to (hopefully) set the accessed bit.
+        consume_value(unwrap_ok!(mem.get::<i32>(0)));
+        // Harvest it to move it in the page queue.
+        harvest_access_bits(NonTerminalAction::Retain, TerminalAction::UpdateAgeAndHarvest);
 
-            // SAFETY: `page` is valid and attached to a VM object.
-            expect_ne!(current_queue, unsafe {
-                page.as_ref().get_page_queue_ref().load(Ordering::SeqCst)
-            });
-            // SAFETY: `page` is valid and attached to a VM object.
-            current_queue = unsafe { page.as_ref().get_page_queue_ref().load(Ordering::SeqCst) };
-
-            // Rotating and harvesting again should not make the queue change since we have not
-            // accessed it.
-            pmm::page_queues().rotate_reclaim_queues();
-            harvest_access_bits(NonTerminalAction::Retain, TerminalAction::UpdateAgeAndHarvest);
-            // SAFETY: `page` is valid and attached to a VM object.
-            expect_eq!(current_queue, unsafe {
-                page.as_ref().get_page_queue_ref().load(Ordering::SeqCst)
-            });
-
-            // Set the accessed bit again, and make sure it does now harvest.
-            pmm::page_queues().rotate_reclaim_queues();
-            consume_value(unwrap_ok!(mem.get::<i32>(0)));
-            harvest_access_bits(NonTerminalAction::Retain, TerminalAction::UpdateAgeAndHarvest);
-            // SAFETY: `page` is valid and attached to a VM object.
-            expect_ne!(current_queue, unsafe {
-                page.as_ref().get_page_queue_ref().load(Ordering::SeqCst)
-            });
-
-            // Set the accessed bit and update age without harvesting.
-            consume_value(unwrap_ok!(mem.get::<i32>(0)));
-            harvest_access_bits(NonTerminalAction::Retain, TerminalAction::UpdateAge);
-            // SAFETY: `page` is valid and attached to a VM object.
-            current_queue = unsafe { page.as_ref().get_page_queue_ref().load(Ordering::SeqCst) };
-
-            // Now if we rotate and update again, we should re-age the page.
-            pmm::page_queues().rotate_reclaim_queues();
-            harvest_access_bits(NonTerminalAction::Retain, TerminalAction::UpdateAge);
-            // SAFETY: `page` is valid and attached to a VM object.
-            expect_ne!(current_queue, unsafe {
-                page.as_ref().get_page_queue_ref().load(Ordering::SeqCst)
-            });
-            // SAFETY: `page` is valid and attached to a VM object.
-            current_queue = unsafe { page.as_ref().get_page_queue_ref().load(Ordering::SeqCst) };
-            pmm::page_queues().rotate_reclaim_queues();
-            harvest_access_bits(NonTerminalAction::Retain, TerminalAction::UpdateAge);
-            // SAFETY: `page` is valid and attached to a VM object.
-            expect_ne!(current_queue, unsafe {
-                page.as_ref().get_page_queue_ref().load(Ordering::SeqCst)
-            });
+        // SAFETY: `page` is valid and attached to a VM object.
+        expect_ne!(current_queue, unsafe {
+            page.as_ref().get_page_queue_ref().load(Ordering::SeqCst)
         });
-        run(tag)
+        // SAFETY: `page` is valid and attached to a VM object.
+        current_queue = unsafe { page.as_ref().get_page_queue_ref().load(Ordering::SeqCst) };
+
+        // Rotating and harvesting again should not make the queue change since we have not
+        // accessed it.
+        pmm::page_queues().rotate_reclaim_queues();
+        harvest_access_bits(NonTerminalAction::Retain, TerminalAction::UpdateAgeAndHarvest);
+        // SAFETY: `page` is valid and attached to a VM object.
+        expect_eq!(current_queue, unsafe {
+            page.as_ref().get_page_queue_ref().load(Ordering::SeqCst)
+        });
+
+        // Set the accessed bit again, and make sure it does now harvest.
+        pmm::page_queues().rotate_reclaim_queues();
+        consume_value(unwrap_ok!(mem.get::<i32>(0)));
+        harvest_access_bits(NonTerminalAction::Retain, TerminalAction::UpdateAgeAndHarvest);
+        // SAFETY: `page` is valid and attached to a VM object.
+        expect_ne!(current_queue, unsafe {
+            page.as_ref().get_page_queue_ref().load(Ordering::SeqCst)
+        });
+
+        // Set the accessed bit and update age without harvesting.
+        consume_value(unwrap_ok!(mem.get::<i32>(0)));
+        harvest_access_bits(NonTerminalAction::Retain, TerminalAction::UpdateAge);
+        // SAFETY: `page` is valid and attached to a VM object.
+        current_queue = unsafe { page.as_ref().get_page_queue_ref().load(Ordering::SeqCst) };
+
+        // Now if we rotate and update again, we should re-age the page.
+        pmm::page_queues().rotate_reclaim_queues();
+        harvest_access_bits(NonTerminalAction::Retain, TerminalAction::UpdateAge);
+        // SAFETY: `page` is valid and attached to a VM object.
+        expect_ne!(current_queue, unsafe {
+            page.as_ref().get_page_queue_ref().load(Ordering::SeqCst)
+        });
+        // SAFETY: `page` is valid and attached to a VM object.
+        current_queue = unsafe { page.as_ref().get_page_queue_ref().load(Ordering::SeqCst) };
+        pmm::page_queues().rotate_reclaim_queues();
+        harvest_access_bits(NonTerminalAction::Retain, TerminalAction::UpdateAge);
+        // SAFETY: `page` is valid and attached to a VM object.
+        expect_ne!(current_queue, unsafe {
+            page.as_ref().get_page_queue_ref().load(Ordering::SeqCst)
+        });
     }
 
     /// Touch mappings in an aspace and ensure accessed bits are correctly harvested.
@@ -2004,19 +1999,17 @@ mod aspace_rs {
 
     /// Expects `mapping` to start at `base` and to have one page per element of `perms`, with
     /// those read, write and execute permissions.
+    #[test_helper]
     fn expect_page_perms(mapping: &VmMapping, base: usize, perms: &[ArchMmuFlags]) -> bool {
-        let run = subtest!(|| {
-            assert_eq!(base, mapping.base().0);
-            assert_eq!(perms.len() * PAGE_SIZE_USIZE, mapping.size());
-            for (i, &expected) in perms.iter().enumerate() {
-                let actual = page_perms(mapping, base + i * PAGE_SIZE_USIZE);
-                if actual != expected {
-                    kprintln!("page {i}: expected {expected:#x}, got {actual:#x}");
-                }
-                assert_eq!(expected, actual);
+        assert_eq!(base, mapping.base().0);
+        assert_eq!(perms.len() * PAGE_SIZE_USIZE, mapping.size());
+        for (i, &expected) in perms.iter().enumerate() {
+            let actual = page_perms(mapping, base + i * PAGE_SIZE_USIZE);
+            if actual != expected {
+                kprintln!("page {i}: expected {expected:#x}, got {actual:#x}");
             }
-        });
-        run()
+            assert_eq!(expected, actual);
+        }
     }
 
     /// Changes the protection of an 8 page mapping at `base`, whose pages are read and write, so
@@ -2026,6 +2019,7 @@ mod aspace_rs {
     /// `mapping` is the mapping, in `root_vmar`. `ro` and `other` are the flags to protect with.
     /// `other` differs in its permissions from `ro` and is allowed for `mapping`: read and write
     /// for a user mapping, read and execute for a kernel mapping, which cannot gain write.
+    #[test_helper]
     fn check_protection_ranges(
         root_vmar: &VmAddressRegion,
         mapping: &VmMapping,
@@ -2033,74 +2027,69 @@ mod aspace_rs {
         ro: ArchMmuFlags,
         other: ArchMmuFlags,
     ) -> bool {
-        let run = subtest!(|| {
-            const R: ArchMmuFlags = ARCH_MMU_FLAG_PERM_READ;
-            const RW: ArchMmuFlags = ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE;
-            const PERMS: ArchMmuFlags =
-                ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE | ARCH_MMU_FLAG_PERM_EXECUTE;
-            // The permissions of the pages that `other` sets.
-            let o = other & PERMS;
-            let page = |i: usize| base + i * PAGE_SIZE_USIZE;
-            // The mapping that contains `va`, if there is one.
-            let mapping_at =
-                |va: usize| root_vmar.find_region(VAddr(va)).and_then(|r| r.into_vm_mapping());
-            assert_true!(expect_page_perms(mapping, base, &[RW; 8]));
+        const R: ArchMmuFlags = ARCH_MMU_FLAG_PERM_READ;
+        const RW: ArchMmuFlags = ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE;
+        const PERMS: ArchMmuFlags =
+            ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE | ARCH_MMU_FLAG_PERM_EXECUTE;
+        // The permissions of the pages that `other` sets.
+        let o = other & PERMS;
+        let page = |i: usize| base + i * PAGE_SIZE_USIZE;
+        // The mapping that contains `va`, if there is one.
+        let mapping_at =
+            |va: usize| root_vmar.find_region(VAddr(va)).and_then(|r| r.into_vm_mapping());
+        assert_true!(expect_page_perms(mapping, base, &[RW; 8]));
 
-            // SAFETY: Every range has non-zero page-aligned size, page-aligned base (as
-            // `mapping.base()` is page-aligned), and lies within `mapping`. `ro` and `other` have
-            // no cache flags and are valid for `mapping`, which has no pages mapped in the aspace,
-            // nothing else accesses the range, and no Rust reference into that memory is live.
-            unsafe {
-                // A range inside the mapping adds two transitions.
-                assert_ok!(mapping.debug_protect(page(2), PAGE_SIZE_USIZE, ro));
-                assert_true!(expect_page_perms(mapping, base, &[RW, RW, R, RW, RW, RW, RW, RW]));
-                // A range that ends at the end of the mapping adds one transition and no end
-                // node.
-                assert_ok!(mapping.debug_protect(page(5), 3 * PAGE_SIZE_USIZE, ro));
-                assert_true!(expect_page_perms(mapping, base, &[RW, RW, R, RW, RW, R, R, R]));
-                // A range inside the mapping that merges with the end range removes the end
-                // transition.
-                assert_ok!(mapping.debug_protect(page(4), PAGE_SIZE_USIZE, ro));
-                assert_true!(expect_page_perms(mapping, base, &[RW, RW, R, RW, R, R, R, R]));
-                // A range that starts at a transition and has another one strictly inside it
-                // removes both.
-                assert_ok!(mapping.debug_protect(page(3), 2 * PAGE_SIZE_USIZE, ro));
-                assert_true!(expect_page_perms(mapping, base, &[RW, RW, R, R, R, R, R, R]));
-                // Two more ranges, of one page each, give the middle and the right mapping
-                // transitions to keep, copy and erase below.
-                assert_ok!(mapping.debug_protect(page(4), PAGE_SIZE_USIZE, other));
-                assert_ok!(mapping.debug_protect(page(7), PAGE_SIZE_USIZE, other));
-                assert_true!(expect_page_perms(mapping, base, &[RW, RW, R, R, o, R, R, o]));
-            }
-            let middle = [o, R, R, o];
+        // SAFETY: Every range has non-zero page-aligned size, page-aligned base (as
+        // `mapping.base()` is page-aligned), and lies within `mapping`. `ro` and `other` have no
+        // cache flags and are valid for `mapping`, which has no pages mapped in the aspace, nothing
+        // else accesses the range, and no Rust reference into that memory is live.
+        unsafe {
+            // A range inside the mapping adds two transitions.
+            assert_ok!(mapping.debug_protect(page(2), PAGE_SIZE_USIZE, ro));
+            assert_true!(expect_page_perms(mapping, base, &[RW, RW, R, RW, RW, RW, RW, RW]));
+            // A range that ends at the end of the mapping adds one transition and no end node.
+            assert_ok!(mapping.debug_protect(page(5), 3 * PAGE_SIZE_USIZE, ro));
+            assert_true!(expect_page_perms(mapping, base, &[RW, RW, R, RW, RW, R, R, R]));
+            // A range inside the mapping that merges with the end range removes the end transition.
+            assert_ok!(mapping.debug_protect(page(4), PAGE_SIZE_USIZE, ro));
+            assert_true!(expect_page_perms(mapping, base, &[RW, RW, R, RW, R, R, R, R]));
+            // A range that starts at a transition and has another one strictly inside it removes
+            // both.
+            assert_ok!(mapping.debug_protect(page(3), 2 * PAGE_SIZE_USIZE, ro));
+            assert_true!(expect_page_perms(mapping, base, &[RW, RW, R, R, R, R, R, R]));
+            // Two more ranges, of one page each, give the middle and the right mapping transitions
+            // to keep, copy and erase below.
+            assert_ok!(mapping.debug_protect(page(4), PAGE_SIZE_USIZE, other));
+            assert_ok!(mapping.debug_protect(page(7), PAGE_SIZE_USIZE, other));
+            assert_true!(expect_page_perms(mapping, base, &[RW, RW, R, R, o, R, R, o]));
+        }
+        let middle = [o, R, R, o];
 
-            // Unmap the middle, so the protection ranges are copied to the right mapping and
-            // erased from the left one.
-            // SAFETY: As above, and the range is a page-aligned strict subrange of the mapping.
-            assert_ok!(unsafe { mapping.debug_unmap(page(3), PAGE_SIZE_USIZE) });
-            let left = unwrap_some!(mapping_at(base));
-            assert_true!(expect_page_perms(&left, base, &[RW, RW, R]));
-            let right = unwrap_some!(mapping_at(page(4)));
-            assert_true!(expect_page_perms(&right, page(4), &middle));
+        // Unmap the middle, so the protection ranges are copied to the right mapping and erased
+        // from the left one.
+        // SAFETY: As above, and the range is a page-aligned strict subrange of the mapping.
+        assert_ok!(unsafe { mapping.debug_unmap(page(3), PAGE_SIZE_USIZE) });
+        let left = unwrap_some!(mapping_at(base));
+        assert_true!(expect_page_perms(&left, base, &[RW, RW, R]));
+        let right = unwrap_some!(mapping_at(page(4)));
+        assert_true!(expect_page_perms(&right, page(4), &middle));
 
-            // Unmap a prefix of the right mapping, which keeps its other protection ranges.
-            // SAFETY: As above.
-            assert_ok!(unsafe { right.debug_unmap(page(4), PAGE_SIZE_USIZE) });
-            let right = unwrap_some!(mapping_at(page(5)));
-            assert_true!(expect_page_perms(&right, page(5), &middle[1..]));
+        // Unmap a prefix of the right mapping, which keeps its other protection ranges.
+        // SAFETY: As above.
+        assert_ok!(unsafe { right.debug_unmap(page(4), PAGE_SIZE_USIZE) });
+        let right = unwrap_some!(mapping_at(page(5)));
+        assert_true!(expect_page_perms(&right, page(5), &middle[1..]));
 
-            // Unmap a suffix of the right mapping and of the left one.
-            // SAFETY: As above.
-            assert_ok!(unsafe { right.debug_unmap(page(7), PAGE_SIZE_USIZE) });
-            let right = unwrap_some!(mapping_at(page(5)));
-            assert_true!(expect_page_perms(&right, page(5), &middle[1..3]));
-            let left = unwrap_some!(mapping_at(base));
-            // SAFETY: As above.
-            assert_ok!(unsafe { left.debug_unmap(page(2), PAGE_SIZE_USIZE) });
-            let left = unwrap_some!(mapping_at(base));
-            assert_true!(expect_page_perms(&left, base, &[RW, RW]));
-        });
-        run()
+        // Unmap a suffix of the right mapping and of the left one.
+        // SAFETY: As above.
+        assert_ok!(unsafe { right.debug_unmap(page(7), PAGE_SIZE_USIZE) });
+        let right = unwrap_some!(mapping_at(page(5)));
+        assert_true!(expect_page_perms(&right, page(5), &middle[1..3]));
+        let left = unwrap_some!(mapping_at(base));
+        // SAFETY: As above.
+        assert_ok!(unsafe { left.debug_unmap(page(2), PAGE_SIZE_USIZE) });
+        let left = unwrap_some!(mapping_at(base));
+        assert_true!(expect_page_perms(&left, base, &[RW, RW]));
     }
 
     /// Tests the protection ranges of a mapping through `protect` and `unmap` of its ranges.
@@ -3963,137 +3952,136 @@ mod aspace_rs {
         is_user_accessible_range(vaddr, len)
     }
 
+    #[test_helper]
     fn check_user_accessible_range_test(spectre_validation: bool) -> bool {
-        let run = subtest!(|spectre_validation: bool| {
-            use crate::arch_rs::USER_ASPACE_BASE;
+        use crate::arch_rs::USER_ASPACE_BASE;
 
-            let mut va: usize;
-            let mut len: usize;
+        let mut va: usize;
+        let mut len: usize;
 
-            // Test address of zero.
-            va = 0;
+        // Test address of zero.
+        va = 0;
+        len = PAGE_SIZE_USIZE;
+        expect_true!(check_user_accessible_range(va, len, spectre_validation));
+
+        // Test address and length of zero (both are valid).
+        va = 0;
+        len = 0;
+        expect_true!(check_user_accessible_range(va, len, spectre_validation));
+
+        // Test very end of address space and zero length (this is invalid since the start has bit
+        // 55 set despite zero length).
+        va = usize::MAX;
+        len = 0;
+        expect_false!(check_user_accessible_range(va, len, spectre_validation));
+
+        // Test a regular user address.
+        va = USER_ASPACE_BASE;
+        len = PAGE_SIZE_USIZE;
+        expect_true!(check_user_accessible_range(va, len, spectre_validation));
+
+        // Test zero-length on a regular user address.
+        va = USER_ASPACE_BASE;
+        len = 0;
+        expect_true!(check_user_accessible_range(va, len, spectre_validation));
+
+        // Test overflow past 64 bits.
+        va = USER_ASPACE_BASE;
+        len = (usize::MAX - va).wrapping_add(1);
+        expect_false!(check_user_accessible_range(va, len, spectre_validation));
+
+        #[cfg(target_arch = "aarch64")]
+        {
+            use crate::arch_rs::vm::is_user_accessible;
+
+            // On aarch64, an address is accessible to the user if bit 55 is zero.
+
+            // Test starting on a bad user address.
+            let bad_addr_mask = 1usize << 55;
+            va = bad_addr_mask | USER_ASPACE_BASE;
             len = PAGE_SIZE_USIZE;
-            expect_true!(check_user_accessible_range(va, len, spectre_validation));
+            expect_false!(check_user_accessible_range(va, len, spectre_validation));
 
-            // Test address and length of zero (both are valid).
-            va = 0;
+            // Test zero-length on a bad user address.
+            va = bad_addr_mask | USER_ASPACE_BASE;
             len = 0;
+            expect_false!(check_user_accessible_range(va, len, spectre_validation));
+
+            // Test 2^55 is in the range of `[va, va+len)`, ending on a bad user address.
+            va = USER_ASPACE_BASE;
+            len = bad_addr_mask;
+            expect_false!(check_user_accessible_range(va, len, spectre_validation));
+
+            // Test this returns false if any address within the range of `[va, va+len)`
+            // contains a value where bit 55 is set. This also implies there are many
+            // gaps in ranges above 2^56.
+            //
+            // Here both the start and end values are valid, but this range contains an
+            // address that is invalid.
+            va = 0;
+            len = 0x017f_ffff_ffff_ffff; // Bits 0-56 (except 55) are set.
+            assert_true!(is_user_accessible(va));
+            assert_true!(is_user_accessible(va + len));
+            expect_false!(check_user_accessible_range(va, len, spectre_validation));
+
+            // Test the range of the largest value less than 2^55 and the smallest value
+            // greater than 2^55 where bit 55 == 0.
+            va = (1usize << 55) - 1;
+            len = 0x0080_0000_0000_0001; // End = `va` + `len` = 2^56.
+            expect_false!(check_user_accessible_range(va, len, spectre_validation));
+
+            // Be careful not to just check that 2^55 is in the range. We really want to
+            // check whenever bit 55 is flipped in the range.
+            va = 0x017f_ffff_ffff_ffff; // Start above 2^56. Bit 55 is not set.
+            // End = `va` + `len` = `0x200_0000_0000_0000`. This is above 2^56 and bit 55 also is
+            // not set.
+            len = 0x0080_0000_0000_0001;
+            assert_true!(is_user_accessible(va));
+            assert_true!(is_user_accessible(va + len));
+            expect_false!(check_user_accessible_range(va, len, spectre_validation));
+
+            va = USER_ASPACE_BASE;
+            len = (1usize << 57) + 1;
+            expect_false!(check_user_accessible_range(va, len, spectre_validation));
+
+            // Test a range above 2^56 where bit 55 is never set.
+            va = 0x0170_0000_0000_0000;
+            len = 0x000f_ffff_ffff_ffff;
             expect_true!(check_user_accessible_range(va, len, spectre_validation));
 
-            // Test very end of address space and zero length (this is invalid since the start has bit 55 set
-            // despite zero length).
+            // Test a range right below 2^55 where bit 55 is never set.
+            va = 0x0070_0000_0000_0000;
+            len = 0x000f_ffff_ffff_ffff;
+            expect_true!(check_user_accessible_range(va, len, spectre_validation));
+
+            // Test the last valid user space address with a tag of 0.
             va = usize::MAX;
+            va &= !(0xffusize << 56); // Set tag to zero.
+            va &= !bad_addr_mask; // Ensure valid user address.
             len = 0;
-            expect_false!(check_user_accessible_range(va, len, spectre_validation));
+            expect_true!(check_user_accessible_range(va, len, spectre_validation));
+        }
 
-            // Test a regular user address.
-            va = USER_ASPACE_BASE;
+        #[cfg(target_arch = "x86_64")]
+        {
+            // On x86_64, an address is accessible to the user if bits 48-63 are zero.
+
+            // Test a bad user address.
+            let bad_addr_mask = 1usize << 48;
+            va = bad_addr_mask | USER_ASPACE_BASE;
             len = PAGE_SIZE_USIZE;
-            expect_true!(check_user_accessible_range(va, len, spectre_validation));
-
-            // Test zero-length on a regular user address.
-            va = USER_ASPACE_BASE;
-            len = 0;
-            expect_true!(check_user_accessible_range(va, len, spectre_validation));
-
-            // Test overflow past 64 bits.
-            va = USER_ASPACE_BASE;
-            len = (usize::MAX - va).wrapping_add(1);
             expect_false!(check_user_accessible_range(va, len, spectre_validation));
 
-            #[cfg(target_arch = "aarch64")]
-            {
-                use crate::arch_rs::vm::is_user_accessible;
+            // Test zero-length on a bad user address.
+            va = bad_addr_mask | USER_ASPACE_BASE;
+            len = 0;
+            expect_false!(check_user_accessible_range(va, len, spectre_validation));
 
-                // On aarch64, an address is accessible to the user if bit 55 is zero.
-
-                // Test starting on a bad user address.
-                let bad_addr_mask = 1usize << 55;
-                va = bad_addr_mask | USER_ASPACE_BASE;
-                len = PAGE_SIZE_USIZE;
-                expect_false!(check_user_accessible_range(va, len, spectre_validation));
-
-                // Test zero-length on a bad user address.
-                va = bad_addr_mask | USER_ASPACE_BASE;
-                len = 0;
-                expect_false!(check_user_accessible_range(va, len, spectre_validation));
-
-                // Test 2^55 is in the range of `[va, va+len)`, ending on a bad user address.
-                va = USER_ASPACE_BASE;
-                len = bad_addr_mask;
-                expect_false!(check_user_accessible_range(va, len, spectre_validation));
-
-                // Test this returns false if any address within the range of `[va, va+len)`
-                // contains a value where bit 55 is set. This also implies there are many
-                // gaps in ranges above 2^56.
-                //
-                // Here both the start and end values are valid, but this range contains an
-                // address that is invalid.
-                va = 0;
-                len = 0x017f_ffff_ffff_ffff; // Bits 0-56 (except 55) are set.
-                assert_true!(is_user_accessible(va));
-                assert_true!(is_user_accessible(va + len));
-                expect_false!(check_user_accessible_range(va, len, spectre_validation));
-
-                // Test the range of the largest value less than 2^55 and the smallest value
-                // greater than 2^55 where bit 55 == 0.
-                va = (1usize << 55) - 1;
-                len = 0x0080_0000_0000_0001; // End = `va` + `len` = 2^56.
-                expect_false!(check_user_accessible_range(va, len, spectre_validation));
-
-                // Be careful not to just check that 2^55 is in the range. We really want to
-                // check whenever bit 55 is flipped in the range.
-                va = 0x017f_ffff_ffff_ffff; // Start above 2^56. Bit 55 is not set.
-                // End = `va` + `len` = `0x200_0000_0000_0000`. This is above 2^56 and bit 55 also is not set.
-                len = 0x0080_0000_0000_0001;
-                assert_true!(is_user_accessible(va));
-                assert_true!(is_user_accessible(va + len));
-                expect_false!(check_user_accessible_range(va, len, spectre_validation));
-
-                va = USER_ASPACE_BASE;
-                len = (1usize << 57) + 1;
-                expect_false!(check_user_accessible_range(va, len, spectre_validation));
-
-                // Test a range above 2^56 where bit 55 is never set.
-                va = 0x0170_0000_0000_0000;
-                len = 0x000f_ffff_ffff_ffff;
-                expect_true!(check_user_accessible_range(va, len, spectre_validation));
-
-                // Test a range right below 2^55 where bit 55 is never set.
-                va = 0x0070_0000_0000_0000;
-                len = 0x000f_ffff_ffff_ffff;
-                expect_true!(check_user_accessible_range(va, len, spectre_validation));
-
-                // Test the last valid user space address with a tag of 0.
-                va = usize::MAX;
-                va &= !(0xffusize << 56); // Set tag to zero.
-                va &= !bad_addr_mask; // Ensure valid user address.
-                len = 0;
-                expect_true!(check_user_accessible_range(va, len, spectre_validation));
-            }
-
-            #[cfg(target_arch = "x86_64")]
-            {
-                // On x86_64, an address is accessible to the user if bits 48-63 are zero.
-
-                // Test a bad user address.
-                let bad_addr_mask = 1usize << 48;
-                va = bad_addr_mask | USER_ASPACE_BASE;
-                len = PAGE_SIZE_USIZE;
-                expect_false!(check_user_accessible_range(va, len, spectre_validation));
-
-                // Test zero-length on a bad user address.
-                va = bad_addr_mask | USER_ASPACE_BASE;
-                len = 0;
-                expect_false!(check_user_accessible_range(va, len, spectre_validation));
-
-                // Test ending on a bad user address.
-                va = USER_ASPACE_BASE;
-                len = bad_addr_mask;
-                expect_false!(check_user_accessible_range(va, len, spectre_validation));
-            }
-        });
-        run(spectre_validation)
+            // Test ending on a bad user address.
+            va = USER_ASPACE_BASE;
+            len = bad_addr_mask;
+            expect_false!(check_user_accessible_range(va, len, spectre_validation));
+        }
     }
 
     /// Tests `is_user_accessible_range`.

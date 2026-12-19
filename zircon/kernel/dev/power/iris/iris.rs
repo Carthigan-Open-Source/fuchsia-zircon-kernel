@@ -32,6 +32,7 @@ use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, AtomicI64, AtomicPtr, AtomicU32, AtomicU64, Ordering};
 use debug::dprintf;
 use kalloc::Box;
+use kalloc::prelude::*;
 use lazy_init::{LazyInit, NoCheck};
 use regio::{MmioBank, Offset, RwSafe};
 #[cfg(ktest)]
@@ -867,6 +868,7 @@ fn build_domain_energy_model<'a>(
             uninit_active[write_idx].write(ActivePowerLevelConfig {
                 options: 0,
                 processing_rate: rate,
+                frequency_khz: opp.frequency_khz,
                 active_power_nw: power_nw,
                 static_power_nw,
                 control_interface: ControlInterface::CpuDriver,

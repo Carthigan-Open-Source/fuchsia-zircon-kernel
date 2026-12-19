@@ -126,12 +126,13 @@ pub fn irqs() -> Query {
     }
 }
 
-/// The kernel's per-CPU processing rate counters (kernel:power).
+/// The kernel's processing rate counters (`kernel:power` `CpuMask:Rate:m` and legacy `Rate:CPU:n`).
 pub fn rates() -> Query {
     Query {
         name: "rates",
         sql: "SELECT ct.name AS name, c.ts AS ts, c.value AS value FROM counter_track ct \
-              JOIN counter c ON c.track_id = ct.id WHERE ct.name LIKE 'Rate:CPU:%'"
+              JOIN counter c ON c.track_id = ct.id \
+              WHERE ct.name LIKE 'Rate:CPU:%' OR ct.name LIKE 'CpuMask:Rate:%'"
             .into(),
         cols: &["name", "ts", "value"],
         order: "name, ts",

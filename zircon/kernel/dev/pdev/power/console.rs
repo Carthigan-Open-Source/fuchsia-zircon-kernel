@@ -24,6 +24,7 @@ use crate::kernel::types::{
 use core::ffi::{CStr, c_int};
 use debug::dprintf;
 use kalloc::Box;
+use kalloc::prelude::*;
 use kprint::kprintln;
 use zx_status::Status;
 use zx_types::{ZX_CPU_PERF_LIMIT_TYPE_RATE, zx_cpu_perf_limit_t};
@@ -124,7 +125,7 @@ unsafe fn rppm_update_processing_limits(
     let mut cpu_mask = cpu_mask_val as cpu_mask_t;
     let cpu_count = cpu_mask.count_ones() as usize;
 
-    let mut limits = Box::<[zx_cpu_perf_limit_t]>::try_new_zeroed_slice(cpu_count)
+    let mut limits = Box::<[zx_cpu_perf_limit_t]>::try_new_zeroed_init_slice(cpu_count)
         .map_err(|_| Status::NO_MEMORY)?;
 
     for i in 0..cpu_count {

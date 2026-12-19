@@ -426,3 +426,101 @@ fn cli_and_ui_reach_the_same_conclusion() {
     }
     ctx.sessions.kill_started();
 }
+
+#[test]
+fn cpu_mask_power_counters_and_fallback_work() {
+    // Build a trace where:
+    // - Overlapping CpuMask tracks cover CPU 2: `CpuMask:Rate:4` (`1 << 2`) at
+    //   `ts = 0` and `CpuMask:Rate:12` (`(1 << 2) | (1 << 3)`) at `ts = 10_000`
+    //   and `15_000`. Because `queries::rates()` orders by `(name, ts)`,
+    //   `"CpuMask:Rate:12"` arrives before `"CpuMask:Rate:4"`, verifying that
+    //   `Trace::finalize()` re-sorts `tr.rates` chronologically before binary
+    //   search.
+    // - CPU 63 (`1u64 << 63`) verifies full unsigned 64-bit counter_id parsing.
+    // - Covered CPU 2 also has a conflicting legacy `Rate:CPU:2` that must be
+    //   ignored.
+    // - Uncovered CPU 0 has multiple legacy `Rate:CPU:0` samples, verifying
+    //   multi-sample fallback.
+    let mut w = Writer::new();
+    w.process(KERNEL, "kernel");
+    w.process(APP, "app");
+    w.thread(CPU2, KERNEL, "cpu-2");
+    w.thread(APP_T, APP, "main");
+    w.switch(0, 2, 0, IDLE, BLOCKED, APP_T, 20);
+    w.switch(50, 2, APP_T, 20, BLOCKED, 0, IDLE);
+    let mask_2: u64 = 1 << 2;
+    let mask_2_3: u64 = (1 << 2) | (1 << 3);
+    w.counter_multi(
+        0,
+        KERNEL,
+        CPU2,
+        "kernel:power",
+        "CpuMask",
+        mask_2,
+        &[
+            fxt_writer::Arg::U64("Rate", 500),
+            fxt_writer::Arg::U64("Freq", 1_000_000),
+            fxt_writer::Arg::U64("OPP", 1),
+        ],
+    );
+    w.counter_multi(
+        10_000,
+        KERNEL,
+        CPU2,
+        "kernel:power",
+        "CpuMask",
+        mask_2_3,
+        &[
+            fxt_writer::Arg::U64("Rate", 800),
+            fxt_writer::Arg::U64("Freq", 1_600_000),
+            fxt_writer::Arg::U64("OPP", 2),
+        ],
+    );
+    w.counter_multi(
+        15_000,
+        KERNEL,
+        CPU2,
+        "kernel:power",
+        "CpuMask",
+        mask_2_3,
+        &[
+            fxt_writer::Arg::U64("Rate", 1000),
+            fxt_writer::Arg::U64("Freq", 2_000_000),
+            fxt_writer::Arg::U64("OPP", 3),
+        ],
+    );
+    // Bit-63 CPU mask exercises unsigned 64-bit decimal parsing through Perfetto.
+    w.counter_multi(
+        0,
+        KERNEL,
+        CPU2,
+        "kernel:power",
+        "CpuMask",
+        1u64 << 63,
+        &[
+            fxt_writer::Arg::U64("Rate", 900),
+            fxt_writer::Arg::U64("Freq", 2_000_000),
+            fxt_writer::Arg::U64("OPP", 3),
+        ],
+    );
+    // Conflicting legacy Rate on covered CPU 2 must be ignored.
+    w.counter(0, KERNEL, CPU2, "kernel:power", "Rate", "CPU", 2, 123);
+    // Uncovered CPU 0 falls back to legacy Rate:CPU:0 across multiple samples.
+    w.counter(0, KERNEL, CPU2, "kernel:power", "Rate", "CPU", 0, 650);
+    w.counter(15_000, KERNEL, CPU2, "kernel:power", "Rate", "CPU", 0, 950);
+    w.instant(20_000, APP, APP_T, "gfx", "end");
+
+    let e = env_with(100_000, w.bytes());
+    let tr = zpo::trace_db::load(&e.sessions, &e.trace, &|_| {}).unwrap();
+    assert!(tr.has_rates);
+    assert_eq!(tr.rates.get(&2), Some(&vec![(0, 0.5), (10_000, 0.8), (15_000, 1.0)]));
+    assert_eq!(tr.rates.get(&3), Some(&vec![(10_000, 0.8), (15_000, 1.0)]));
+    assert_eq!(tr.rates.get(&63), Some(&vec![(0, 0.9)]));
+    assert_eq!(tr.rates.get(&0), Some(&vec![(0, 0.65), (15_000, 0.95)]));
+    assert!(!tr.rates.contains_key(&1));
+    assert_eq!(tr.rate_at(2, 5_000, 0.0), 0.5);
+    assert_eq!(tr.rate_at(2, 12_000, 0.0), 0.8);
+    assert_eq!(tr.rate_at(2, 18_000, 0.0), 1.0);
+    assert_eq!(tr.rate_at(0, 5_000, 0.0), 0.65);
+    assert_eq!(tr.rate_at(0, 18_000, 0.0), 0.95);
+}

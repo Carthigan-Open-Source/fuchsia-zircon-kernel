@@ -17,6 +17,7 @@ use core::pin::Pin;
 use core::ptr::{self, NonNull};
 use fbl::{Canary, DoublyLinkedListContainable};
 use kalloc::Box;
+use kalloc::prelude::*;
 use kprint::kprintln;
 use ksync::{KMutex, guarded, kcell_init};
 use page_bindings::vm_page_state;

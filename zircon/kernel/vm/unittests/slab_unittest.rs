@@ -21,6 +21,7 @@ mod slab_rs {
     use core::pin::Pin;
     use core::ptr::NonNull;
     use kalloc::Box;
+    use kalloc::prelude::*;
     use pin_init::{PinInit, pin_data, pin_init, stack_pin_init};
     use rand::RngExt as _;
     use rand::seq::SliceRandom;
@@ -241,8 +242,9 @@ mod slab_rs {
         // Track every allocation so that they can be freed without their IDs if any ID is invalid.
         let mut objects =
             unwrap_some!(Box::<[NonNull<c_void>]>::try_new_uninit_slice(NUM_OBJECTS).ok());
-        let mut by_id =
-            unwrap_some!(Box::<[Option<NonNull<c_void>>]>::try_new_zeroed_slice(NUM_OBJECTS).ok());
+        let mut by_id = unwrap_some!(
+            Box::<[Option<NonNull<c_void>>]>::try_new_zeroed_init_slice(NUM_OBJECTS).ok()
+        );
         let mut ids_valid = true;
         let mut allocated = 0;
 

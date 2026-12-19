@@ -26,6 +26,7 @@ mod compression_rs {
     use crate::vm::vm_object_paged::VmObjectPaged;
     use core::mem::{DropGuard, MaybeUninit};
     use kalloc::Box;
+    use kalloc::prelude::*;
     use page::SIZE as PAGE_SIZE_USIZE;
     use pin_init::stack_pin_init;
     use unittest::{
@@ -728,7 +729,7 @@ mod compression_rs {
     fn lz4_compress_smoke_test() {
         let lz4 = unwrap_some!(VmLz4Compressor::create());
 
-        let mut src = unwrap_some!(Box::<[u8]>::try_new_zeroed_slice(PAGE_SIZE_USIZE).ok());
+        let mut src = unwrap_some!(Box::<[u8]>::try_new_zeroed_init_slice(PAGE_SIZE_USIZE).ok());
         let mut compressed = unwrap_some!(Box::<[u8]>::try_new_uninit_slice(PAGE_SIZE_USIZE).ok());
         let mut uncompressed =
             unwrap_some!(Box::<[u8]>::try_new_uninit_slice(PAGE_SIZE_USIZE).ok());
@@ -758,7 +759,7 @@ mod compression_rs {
     fn lz4_zero_dedupe_test() {
         let lz4 = unwrap_some!(VmLz4Compressor::create());
 
-        let mut zero = unwrap_some!(Box::<[u8]>::try_new_zeroed_slice(PAGE_SIZE_USIZE).ok());
+        let mut zero = unwrap_some!(Box::<[u8]>::try_new_zeroed_init_slice(PAGE_SIZE_USIZE).ok());
         let mut dst = unwrap_some!(Box::<[u8]>::try_new_uninit_slice(PAGE_SIZE_USIZE).ok());
 
         // Check the zero page is determined to be zero.
@@ -787,7 +788,7 @@ mod compression_rs {
     fn lz4_compress_fail_test() {
         let lz4 = unwrap_some!(VmLz4Compressor::create());
 
-        let mut src = unwrap_some!(Box::<[u8]>::try_new_zeroed_slice(PAGE_SIZE_USIZE).ok());
+        let mut src = unwrap_some!(Box::<[u8]>::try_new_zeroed_init_slice(PAGE_SIZE_USIZE).ok());
         let mut dst = unwrap_some!(Box::<[u8]>::try_new_uninit_slice(PAGE_SIZE_USIZE).ok());
         const LIMIT: usize = 8;
         const SENTINEL: u8 = 0xaa;
@@ -862,7 +863,7 @@ mod compression_rs {
     fn lz4_small_offset_and_long_match_test() {
         let lz4 = unwrap_some!(VmLz4Compressor::create_with_acceleration(1));
 
-        let mut src = unwrap_some!(Box::<[u8]>::try_new_zeroed_slice(PAGE_SIZE_USIZE).ok());
+        let mut src = unwrap_some!(Box::<[u8]>::try_new_zeroed_init_slice(PAGE_SIZE_USIZE).ok());
         let mut compressed = unwrap_some!(Box::<[u8]>::try_new_uninit_slice(PAGE_SIZE_USIZE).ok());
         let mut uncompressed =
             unwrap_some!(Box::<[u8]>::try_new_uninit_slice(PAGE_SIZE_USIZE).ok());
@@ -896,7 +897,7 @@ mod compression_rs {
     fn lz4_long_literals_and_boundaries_test() {
         let lz4 = unwrap_some!(VmLz4Compressor::create());
 
-        let mut src = unwrap_some!(Box::<[u8]>::try_new_zeroed_slice(PAGE_SIZE_USIZE).ok());
+        let mut src = unwrap_some!(Box::<[u8]>::try_new_zeroed_init_slice(PAGE_SIZE_USIZE).ok());
         let mut compressed = unwrap_some!(Box::<[u8]>::try_new_uninit_slice(PAGE_SIZE_USIZE).ok());
         let mut uncompressed =
             unwrap_some!(Box::<[u8]>::try_new_uninit_slice(PAGE_SIZE_USIZE).ok());
@@ -971,7 +972,7 @@ mod compression_rs {
     /// Test compression and decompression across extreme acceleration configurations.
     #[test]
     fn lz4_acceleration_modes_test() {
-        let mut src = unwrap_some!(Box::<[u8]>::try_new_zeroed_slice(PAGE_SIZE_USIZE).ok());
+        let mut src = unwrap_some!(Box::<[u8]>::try_new_zeroed_init_slice(PAGE_SIZE_USIZE).ok());
         let mut compressed = unwrap_some!(Box::<[u8]>::try_new_uninit_slice(PAGE_SIZE_USIZE).ok());
         let mut uncompressed =
             unwrap_some!(Box::<[u8]>::try_new_uninit_slice(PAGE_SIZE_USIZE).ok());
@@ -999,7 +1000,7 @@ mod compression_rs {
             ));
 
             // Zero page detection must hold for every acceleration value.
-            let zero = unwrap_some!(Box::<[u8]>::try_new_zeroed_slice(PAGE_SIZE_USIZE).ok());
+            let zero = unwrap_some!(Box::<[u8]>::try_new_zeroed_init_slice(PAGE_SIZE_USIZE).ok());
             expect_true!(lz4.compress(&zero, &mut compressed) == StrategyCompressResult::Zero);
         }
     }

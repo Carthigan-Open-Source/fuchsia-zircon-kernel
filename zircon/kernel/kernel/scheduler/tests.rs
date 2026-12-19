@@ -10,7 +10,8 @@ mod tests {
     use super::super::bandwidth_reservation::BandwidthReservationCache;
     use super::super::pi::{
         PiNodeState, PiTargetContext, join_deadline_pi_nodes, join_node_to_pi_graph_impl,
-        split_node_from_pi_graph_impl, update_base_profile_changed_dynamic_params,
+        split_node_from_pi_graph_impl, thread_base_profile_changed,
+        update_base_profile_changed_dynamic_params,
     };
     use super::super::placement::{
         CandidateLoad, CandidatePlacement, INTER_CLUSTER_THRESHOLD, INTRA_CLUSTER_THRESHOLD,
@@ -35,10 +36,18 @@ mod tests {
         peek_deep_suspend_mask, pi_target_eligibility_enabled, sched_ms, sched_ns, sched_us,
         set_cpu_idle_state, shallow_idle_energy_nj, snapshot_cpu_idle_states, thread_get_lock,
     };
+    use crate::arch_rs::ops::num_spinlocks_held;
     use crate::arch_rs::{InterruptDisableGuard, curr_cpu_num};
-    use crate::kconcurrent::{IRQ_SAVE_OPTION, clt_tag, single_chain_lock_guard};
+    use crate::kconcurrent::{
+        ChainLockGuard, ChainLockTransaction, ChainLockTransactionToken,
+        EAGER_RESCHED_DISABLE_AND_IRQ_SAVE_OPTION, IRQ_SAVE_OPTION,
+        PREEMPT_DISABLE_AND_IRQ_SAVE_OPTION, TransactionResult, clt_tag, single_chain_lock_guard,
+    };
     use crate::kernel::mp;
-    use crate::kernel::thread::{DEFAULT_PRIORITY, ThreadPtr, create_etc};
+    use crate::kernel::thread::{
+        DEFAULT_PRIORITY, Thread, ThreadPtr, create_etc, eager_resched_disable_count,
+        preempt_disable_count, preempts_pending,
+    };
     use crate::kernel::types::{
         BOOT_CPU_ID, CPU_MASK_ALL, INVALID_CPU, SMP_MAX_CPUS, cpu_num_t as CpuNum, cpu_num_to_mask,
     };
@@ -2895,6 +2904,7 @@ mod tests {
     const TEST_ACTIVE_LEVELS: [ActivePowerLevelConfig<'static>; 1] = [ActivePowerLevelConfig {
         options: 0,
         processing_rate: 1_000,
+        frequency_khz: 0,
         active_power_nw: 1_000_000,
         static_power_nw: 100_000,
         control_interface: ControlInterface::CpuDriver,
@@ -4069,6 +4079,7 @@ mod tests {
             ActivePowerLevelConfig {
                 options: 0,
                 processing_rate: 500,
+                frequency_khz: 0,
                 active_power_nw: 250_000,
                 static_power_nw: 50_000,
                 control_interface: ControlInterface::CpuDriver,
@@ -4078,6 +4089,7 @@ mod tests {
             ActivePowerLevelConfig {
                 options: 0,
                 processing_rate: 1_000,
+                frequency_khz: 0,
                 active_power_nw: 1_000_000,
                 static_power_nw: 100_000,
                 control_interface: ControlInterface::CpuDriver,
@@ -5020,5 +5032,95 @@ mod tests {
         }
         // `_restore_state` already restored the original domain set and accounting, `_irqd` drops
         // next (re-enabling interrupts), and `retired` then runs `mp::sync_exec` before freeing.
+    }
+
+    /// Verifies PI base-profile updates drop `queue_lock_` before rescheduling.
+    #[test]
+    fn test_pi_thread_base_profile_changed_drops_queue_lock_before_reschedule() {
+        // Exercises the local `Running` thread under both disable options.
+        // Drop-before-reschedule ordering is enforced by the
+        // `#[cfg(debug_assertions)]` (`LK_DEBUGLEVEL >= 2`) check inside
+        // `Scheduler::reschedule_mask`; without `debug_assertions`, the checks
+        // below only inspect post-return state.
+        for use_eager_resched_disable in [false, true] {
+            let mut body = |token: &ChainLockTransactionToken| {
+                // SAFETY: Kernel unit tests run after multi-threading and
+                // `PerCpu::initialize_boot` are initialized.
+                let current = unsafe { ThreadPtr::current() };
+                let current_ptr = current.as_raw();
+                // SAFETY: `thread_get_lock` returns `current`'s `ChainLock`
+                // pointer, which is non-null, aligned, live for the full
+                // transaction (past `drop(guard)` below, while `current` is
+                // executing), and interior-mutable with no `&mut ChainLock`.
+                let lock = unsafe { &*thread_get_lock(current_ptr) };
+                let guard = ChainLockGuard::new(lock, token);
+                ChainLockTransaction::finalize(token);
+                // SAFETY: `current_ptr` is a running `Thread` whose
+                // `SchedulerState` is initialized and whose `ChainLock` is held
+                // exclusively by `guard` with no conflicting borrow; the shared
+                // borrow ends immediately when `BaseProfile` is copied.
+                let base_profile = unsafe {
+                    *SchedulerState::profile_ref(Thread::scheduler_state_raw(current_ptr))
+                        .base_profile()
+                };
+                let local_mask = cpu_num_to_mask(curr_cpu_num());
+                // SAFETY: `current` is the running thread (non-null, aligned
+                // per `ThreadPtr`, live for the call, and not queued), and
+                // interrupts are disabled with `current`'s `ChainLock` held by
+                // `guard`, excluding concurrent `&mut` subfield borrows.
+                let current_ref = unsafe { current.as_ref() };
+                // SAFETY: `PerCpu::initialize_boot` has completed and `current`
+                // is the live running thread with an initialized preemption
+                // state (and not blocked in any wait queue, so `guard` locks
+                // the entire PI chain). The enclosing `until_done` option
+                // (`PREEMPT_DISABLE_AND_IRQ_SAVE_OPTION` or
+                // `EAGER_RESCHED_DISABLE_AND_IRQ_SAVE_OPTION`) disables
+                // interrupts and sets a non-zero disable count. Normal
+                // unit-test thread context holds no scheduler `queue_lock_`,
+                // and no conflicting proof or borrow is live across the call.
+                unsafe {
+                    thread_base_profile_changed(current_ref, &base_profile, token);
+                }
+                let queue_lock_held =
+                    PerCpu::get_current().scheduler.queue_lock().raw_mutex().is_held();
+                let spinlocks_held = num_spinlocks_held();
+                let pending = preempts_pending();
+                let preempt_count = preempt_disable_count();
+                let eager_count = eager_resched_disable_count();
+                drop(guard);
+                TransactionResult::Value((
+                    queue_lock_held,
+                    spinlocks_held,
+                    local_mask,
+                    pending,
+                    preempt_count,
+                    eager_count,
+                ))
+            };
+            let (queue_lock_held, spinlocks_held, local_mask, pending, preempt_count, eager_count) =
+                if use_eager_resched_disable {
+                    ChainLockTransaction::until_done(
+                        EAGER_RESCHED_DISABLE_AND_IRQ_SAVE_OPTION,
+                        clt_tag!("test_pi_reschedule_eager_disable"),
+                        &mut body,
+                    )
+                } else {
+                    ChainLockTransaction::until_done(
+                        PREEMPT_DISABLE_AND_IRQ_SAVE_OPTION,
+                        clt_tag!("test_pi_reschedule_preempt_disable"),
+                        &mut body,
+                    )
+                };
+            unittest::expect_false!(queue_lock_held);
+            unittest::expect_eq!(spinlocks_held, 0);
+            unittest::expect_true!((pending & local_mask) != 0);
+            if use_eager_resched_disable {
+                unittest::expect_eq!(preempt_count, 0);
+                unittest::expect_true!(eager_count > 0);
+            } else {
+                unittest::expect_true!(preempt_count > 0);
+                unittest::expect_eq!(eager_count, 0);
+            }
+        }
     }
 }

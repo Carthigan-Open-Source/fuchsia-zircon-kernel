@@ -36,7 +36,10 @@ use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
 use affine::{Ratio, Round};
 use debug::ltracef;
 use fbl::{DoublyLinkedList, DoublyLinkedListContainable, DoublyLinkedListNode};
-use ksync::{KCell, LockToken, kcell_init, source_tag};
+// Also reaches the ktest suite through its `use super::*`.
+#[cfg(any(console_enabled, ktest))]
+use kalloc::prelude::*;
+use ksync::{KCell, KMutexGuard, LockToken, kcell_init, source_tag};
 use libarch::device_memory_barrier;
 use libc::stdio::StringFile;
 use pin_init::{PinInit, pin_data, pin_init, pinned_drop};
@@ -53,7 +56,9 @@ use crate::kernel::percpu::PerCpu;
 use crate::kernel::scheduler;
 use crate::kernel::stats::{inc_timer_ints, inc_timers};
 use crate::kernel::types::cpu_num_t;
-use crate::ksync_kernel::{NoIrqSavePolicy, declare_singleton_monitored_spinlock};
+use crate::ksync_kernel::{
+    NoIrqSavePolicy, TrackedMonitoredSpinlock, declare_singleton_monitored_spinlock,
+};
 use crate::platform_rs::timer::{
     InstantBoot, InstantMono, InstantMonoTicks, current_boot_time, current_mono_time,
     platform_set_oneshot_timer, platform_stop_timer, timer_convert_mono_to_raw_ticks,
@@ -257,6 +262,15 @@ impl AtomicCallback {
 /// a [`TimerList`].
 struct TimerQueueTag;
 
+/// Whether a [`Timer`] wakes a deeply idle CPU or may be deferred until the CPU wakes for another
+/// reason.
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum TimerWakeup {
+    Waking = 0,
+    Deferrable = 1,
+}
+
 /// A kernel timer.
 ///
 /// Timers may be removed from an arbitrary [`TimerQueue`], so they are removed from their list
@@ -298,6 +312,9 @@ pub struct Timer {
     /// True if a concurrent [`Timer::set_oneshot_or_rearm`] requested that this timer be re-armed
     /// once its currently executing callback returns.
     rearm: KCell<Cell<bool>, TimerLock>,
+
+    /// Whether this timer wakes a deeply idle CPU or may be deferred across runtime deep idle.
+    wakeup: TimerWakeup,
 }
 
 // `struct percpu` reserves `OpaqueStorage<72, 8>` for its `Timer` fields; `percpu.rs` also checks
@@ -312,11 +329,11 @@ unsafe impl Send for Timer {}
 
 // SAFETY: All interior mutability accessible through a shared `&Timer` reference is
 // synchronized across CPUs: `scheduled_time`, `slack`, and `rearm` are `KCell`s guarded by
-// `TimerLock`; `callback`, `arg`, `active_cpu`, and `cancel` are atomics; `magic` and `clock_id`
-// are immutable after initialization; and `node` (whose `UnsafeCell`s make `Timer` `!Sync` by
-// default) is private, with a private `TimerQueueTag` so external code cannot invoke
-// `DoublyLinkedListContainable::get_node(&timer)` to access `node` outside `TimerLock`. Within
-// this module, `node` is only modified or traversed under `TimerLock`, except for the
+// `TimerLock`; `callback`, `arg`, `active_cpu`, and `cancel` are atomics; `magic`, `clock_id`,
+// and `wakeup` are immutable after initialization; and `node` (whose `UnsafeCell`s make
+// `Timer` `!Sync` by default) is private, with a private `TimerQueueTag` so external code cannot
+// invoke `DoublyLinkedListContainable::get_node(&timer)` to access `node` outside `TimerLock`.
+// Within this module, `node` is only modified or traversed under `TimerLock`, except for the
 // `in_container()` reads during destruction in `PinnedDrop::drop` and the immediately following
 // `DoublyLinkedListNode::drop`. Those drop-time reads cannot race with a remote CPU traversing
 // `node` through a raw `NonNull<Timer>` in a `TimerList` because safe callers cannot link `node`,
@@ -329,8 +346,10 @@ unsafe impl Send for Timer {}
 unsafe impl Sync for Timer {}
 
 impl Timer {
-    /// Creates an in-place initializer for a `Timer` on the clock `clock_id`.
-    pub fn init(clock_id: u32) -> impl PinInit<Self, core::convert::Infallible> {
+    fn init_with_wakeup(
+        clock_id: u32,
+        wakeup: TimerWakeup,
+    ) -> impl PinInit<Self, core::convert::Infallible> {
         pin_init!(Self {
             node: DoublyLinkedListNode::new(),
             magic: MAGIC,
@@ -342,7 +361,22 @@ impl Timer {
             active_cpu: TimerSyncVar::new(AtomicU32::new(INVALID_CPU)),
             cancel: TimerSyncVar::new(AtomicBool::new(false)),
             rearm: KCell::new(Cell::new(false)),
+            wakeup,
         })
+    }
+
+    /// Creates an in-place initializer for a waking `Timer` on the clock `clock_id`.
+    pub fn init(clock_id: u32) -> impl PinInit<Self, core::convert::Infallible> {
+        Self::init_with_wakeup(clock_id, TimerWakeup::Waking)
+    }
+
+    /// Creates an in-place initializer for a deferrable `Timer` on the clock `clock_id`.
+    ///
+    /// Deferrable timers live on separate monotonic and boot lists so waking timers never coalesce
+    /// onto them, while `next_waking_timer_deadline` tracks the earliest waking deadline
+    /// independently of deferrable timers.
+    pub fn init_deferrable(clock_id: u32) -> impl PinInit<Self, core::convert::Infallible> {
+        Self::init_with_wakeup(clock_id, TimerWakeup::Deferrable)
     }
 
     #[inline]
@@ -400,33 +434,43 @@ impl Timer {
         self.rearm(token).set(false);
         // We don't need to modify active_cpu because it is managed by timer_tick().
 
-        ltracef!("scheduled time {}\n", self.scheduled_time(token).get().0);
+        debug_assert!(ints_disabled());
+        ltracef!("timer {:p}, cpu {}, scheduled {}\n", self, curr_cpu_num(), when.0);
 
         let timer_queue = &PerCpu::get_current().timer_queue;
+        let timer_list = timer_queue.list_for(self.clock_id, self.wakeup);
         // SAFETY: `self` is not in any list, and the caller's `# Safety` contract guarantees that
         // it remains pinned, initialized, live, and free of `&mut Timer` aliases until
         // `Timer::cancel` called from outside `callback` returns (which cannot happen while `self`
         // is still linked in a list).
-        unsafe { timer_queue.insert(token, self, earliest_deadline, latest_deadline) };
+        unsafe {
+            TimerQueue::insert_into_timer_list(
+                token,
+                timer_list,
+                self,
+                earliest_deadline,
+                latest_deadline,
+            );
+        }
 
-        match self.clock_id {
-            ZX_CLOCK_MONOTONIC => {
-                let timer_list = TimerQueue::list(&timer_queue.monotonic_timer_list, token);
-                if timer_list.front().is_some_and(|t| ptr::eq(t, self)) {
+        if TimerQueue::list(timer_list, token).front().is_some_and(|t| ptr::eq(t, self)) {
+            match self.clock_id {
+                ZX_CLOCK_MONOTONIC => {
                     // SAFETY: `timer_queue` is the current CPU's queue, and the caller guarantees
                     // interrupts are disabled while `TimerLock` is held.
-                    unsafe { timer_queue.update_platform_timer_mono(InstantMono(when.0)) };
+                    unsafe {
+                        timer_queue.update_platform_timer_mono(InstantMono(when.0), self.wakeup);
+                    }
                 }
-            }
-            ZX_CLOCK_BOOT => {
-                let timer_list = TimerQueue::list(&timer_queue.boot_timer_list, token);
-                if timer_list.front().is_some_and(|t| ptr::eq(t, self)) {
+                ZX_CLOCK_BOOT => {
                     // SAFETY: `timer_queue` is the current CPU's queue, and the caller guarantees
                     // interrupts are disabled while `TimerLock` is held.
-                    unsafe { timer_queue.update_platform_timer_boot(InstantBoot(when.0)) };
+                    unsafe {
+                        timer_queue.update_platform_timer_boot(InstantBoot(when.0), self.wakeup);
+                    }
                 }
+                _ => {}
             }
-            _ => {}
         }
         TIMER_CREATED_COUNTER.add(1);
     }
@@ -691,15 +735,8 @@ impl Timer {
             // Save the old head of the *current* CPU's queue so later we can see if we
             // modified the head of that queue and need to update the local hardware
             // timer.
-            let mut oldhead: Option<NonNull<Timer>> = None;
-            let timer_list = if self.clock_id == ZX_CLOCK_MONOTONIC {
-                &timer_queue.monotonic_timer_list
-            } else {
-                &timer_queue.boot_timer_list
-            };
-            if !TimerQueue::list(timer_list, token).is_empty() {
-                oldhead = TimerQueue::list(timer_list, token).front().map(NonNull::from);
-            }
+            let timer_list = timer_queue.list_for(self.clock_id, self.wakeup);
+            let oldhead = TimerQueue::list(timer_list, token).front().map(NonNull::from);
 
             // Remove this Timer from whatever TimerQueue it's on, which may not be the
             // current CPU's queue.
@@ -724,22 +761,14 @@ impl Timer {
             // will update the hardware timer accordingly. This "lazy" update avoids the
             // need to IPI the other CPU to update its hardware timer.
             if oldhead == Some(self.as_ptr()) {
-                // The Timer we're canceling was at head of this queue, so see if we
-                // should update platform timer.
-                if !TimerQueue::list(timer_list, token).is_empty() {
-                    // SAFETY: `timer_queue` is the current CPU's queue, and holding `TimerLock`
-                    // (acquired with `IrqSavePolicy`) keeps interrupts disabled.
-                    unsafe { timer_queue.update_platform_timer_locked(token) };
-                } else {
-                    // SAFETY: As above, `timer_queue` is the current CPU's queue and interrupts
-                    // are disabled.
-                    let next_timer_deadline = unsafe { timer_queue.next_timer_deadline() };
-                    if next_timer_deadline == ZX_TIME_INFINITE {
-                        ltracef!(
-                            "clearing old hw timer, preempt timer not set, nothing in the queue\n"
-                        );
-                        platform_stop_timer();
-                    }
+                // The Timer we're canceling was at the head of this queue (possibly emptying it),
+                // so recompute both `next_waking_timer_deadline` and `next_timer_deadline`,
+                // reprogramming or stopping the platform timer only if the overall deadline
+                // changed.
+                // SAFETY: `timer_queue` is the current CPU's queue, and holding `TimerLock`
+                // (acquired with `IrqSavePolicy`) keeps interrupts disabled.
+                unsafe {
+                    timer_queue.update_platform_timer_locked(token, PlatformTimerWrite::IfChanged);
                 }
             }
         } else {
@@ -849,13 +878,23 @@ type TimerList = DoublyLinkedList<NonNull<Timer>, TimerQueueTag>;
 #[pin_data]
 #[repr(C)]
 pub struct TimerQueue {
-    /// Timers on the monotonic timeline are placed in this list.
+    /// Waking timers on the monotonic timeline are placed in this list.
     #[pin]
     monotonic_timer_list: KCell<TimerList, TimerLock>,
 
-    /// Timers on the boot timeline are placed in this list.
+    /// Waking timers on the boot timeline are placed in this list.
     #[pin]
     boot_timer_list: KCell<TimerList, TimerLock>,
+
+    /// Deferrable timers on the monotonic timeline are placed in this list. Kept separate from
+    /// waking lists so waking timers never coalesce onto deferrable deadlines and idle queries stay
+    /// O(1).
+    #[pin]
+    deferrable_monotonic_timer_list: KCell<TimerList, TimerLock>,
+
+    /// Deferrable timers on the boot timeline are placed in this list.
+    #[pin]
+    deferrable_boot_timer_list: KCell<TimerList, TimerLock>,
 
     /// This TimerQueue's preemption deadline. `ZX_TIME_INFINITE` means not set.
     ///
@@ -863,18 +902,40 @@ pub struct TimerQueue {
     /// [`TimerQueue::transition_off_cpu`], while the owning CPU is offline).
     preempt_timer_deadline: UnsafeCell<InstantMono>,
 
-    /// This TimerQueue's deadline for its platform timer or `ZX_TIME_INFINITE` if not set.
-    /// The deadline is stored in raw platform ticks, as that is the unit used by the
-    /// `platform_set_oneshot_timer` API.
+    /// This TimerQueue's deadline for its platform timer across all timers (waking, deferrable,
+    /// and preemption) or `ZX_TIME_INFINITE` if not set. Stored in raw platform ticks, as that is
+    /// the unit used by the `platform_set_oneshot_timer` API.
     ///
     /// Only accessed by the owning CPU with interrupts disabled (or, by
     /// [`TimerQueue::transition_off_cpu`], while the owning CPU is offline).
     next_timer_deadline: UnsafeCell<i64>,
+
+    /// Cached lower bound on this TimerQueue's earliest waking deadline (waking monotonic timers,
+    /// waking boot timers, and the preemption timer, excluding deferrable timers), or
+    /// `ZX_TIME_INFINITE` if no waking timer is set. Stored in raw platform ticks.
+    ///
+    /// Like `next_timer_deadline`, this value may stay stale-early until recomputed (for example,
+    /// after `preempt_reset` moves the preemption deadline later or to `INFINITE`, a cross-CPU
+    /// `Timer::cancel` removes the earliest waking timer, or the monotonic clock is paused).
+    /// Always satisfies `next_timer_deadline <= next_waking_timer_deadline`. Only accessed by the
+    /// owning CPU with interrupts disabled (or, by [`TimerQueue::transition_off_cpu`], while the
+    /// owning CPU is offline).
+    next_waking_timer_deadline: UnsafeCell<i64>,
 }
 
-// `struct percpu` reserves `OpaqueStorage<32, 8>` for `timer_queue`; `percpu.rs` also checks this
+/// Controls whether [`TimerQueue::update_platform_timer_locked_with`] writes the platform timer
+/// unconditionally or only when the recomputed overall deadline differs from the cached one.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum PlatformTimerWrite {
+    /// Always reprogram (or stop) hardware (required on resume and after `tick`).
+    Always,
+    /// Skip writing hardware when `next_timer_deadline` is unchanged (used on local head cancel).
+    IfChanged,
+}
+
+// `struct percpu` reserves `OpaqueStorage<56, 8>` for `timer_queue`; `percpu.rs` also checks this
 // size and alignment against the bindgen view of `struct percpu`.
-static_assert!(size_of::<TimerQueue>() == 32);
+static_assert!(size_of::<TimerQueue>() == 56);
 static_assert!(align_of::<TimerQueue>() == 8);
 
 /// Snapshot of the calling CPU's armed hardware timer comparator deadline produced by
@@ -898,9 +959,22 @@ impl TimerQueue {
         pin_init!(Self {
             monotonic_timer_list <- kcell_init(TimerList::new()),
             boot_timer_list <- kcell_init(TimerList::new()),
+            deferrable_monotonic_timer_list <- kcell_init(TimerList::new()),
+            deferrable_boot_timer_list <- kcell_init(TimerList::new()),
             preempt_timer_deadline: UnsafeCell::new(InstantMono(ZX_TIME_INFINITE)),
             next_timer_deadline: UnsafeCell::new(ZX_TIME_INFINITE),
+            next_waking_timer_deadline: UnsafeCell::new(ZX_TIME_INFINITE),
         })
+    }
+
+    #[inline]
+    fn list_for(&self, clock_id: u32, wakeup: TimerWakeup) -> &KCell<TimerList, TimerLock> {
+        match (clock_id == ZX_CLOCK_MONOTONIC, wakeup) {
+            (true, TimerWakeup::Waking) => &self.monotonic_timer_list,
+            (false, TimerWakeup::Waking) => &self.boot_timer_list,
+            (true, TimerWakeup::Deferrable) => &self.deferrable_monotonic_timer_list,
+            (false, TimerWakeup::Deferrable) => &self.deferrable_boot_timer_list,
+        }
     }
 
     /// Returns `timer_list` for reading.
@@ -992,6 +1066,24 @@ impl TimerQueue {
         unsafe { *self.next_timer_deadline.get() = deadline };
     }
 
+    /// # Safety
+    ///
+    /// Same as [`Self::preempt_timer_deadline`].
+    #[inline]
+    unsafe fn next_waking_timer_deadline(&self) -> i64 {
+        // SAFETY: The caller guarantees exclusive access to the owning CPU's state.
+        unsafe { *self.next_waking_timer_deadline.get() }
+    }
+
+    /// # Safety
+    ///
+    /// Same as [`Self::preempt_timer_deadline`].
+    #[inline]
+    unsafe fn set_next_waking_timer_deadline(&self, deadline: i64) {
+        // SAFETY: The caller guarantees exclusive access to the owning CPU's state.
+        unsafe { *self.next_waking_timer_deadline.get() = deadline };
+    }
+
     /// Converts the given monotonic timestamp to the raw ticks value it corresponds to.
     /// Returns `None` if the monotonic clock is paused.
     fn convert_monotonic_time_to_raw_ticks(mono: InstantMono) -> Option<i64> {
@@ -1044,11 +1136,11 @@ impl TimerQueue {
     /// without acquiring [`TimerLock`] or reprogramming hardware.
     ///
     /// Because `next_timer_deadline` is not raised when `preempt_reset` moves the preemption
-    /// deadline later or to `INFINITE`, or when a cross-CPU or list-emptying `Timer::cancel`
-    /// removes the earliest timer, the hardware comparator may be armed earlier than the current
-    /// timer list heads and preemption deadline; sizing idle residency against
-    /// `next_timer_deadline` matches when the hardware timer will actually wake this CPU while
-    /// avoiding global `TimerLock` contention on every idle entry.
+    /// deadline later or to `INFINITE`, or when a cross-CPU `Timer::cancel` removes the earliest
+    /// timer, the hardware comparator may be armed earlier than the current timer list heads and
+    /// preemption deadline; sizing idle residency against `next_timer_deadline` matches when the
+    /// hardware timer will actually wake this CPU while avoiding global `TimerLock` contention on
+    /// every idle entry.
     ///
     /// # Safety
     ///
@@ -1115,10 +1207,8 @@ impl TimerQueue {
         }
     }
 
-    /// `update_platform_timer` updates the platform's oneshot timer to the minimum of:
-    /// 1. The scheduled time of the head of the monotonic timer queue.
-    /// 2. The scheduled time of the head of the boot timer queue.
-    /// 3. The preemption timer deadline.
+    /// `update_platform_timer` updates the platform's oneshot timer and cached waking/all
+    /// deadlines to the minimum across the monotonic, boot, deferrable, and preemption queues.
     ///
     /// This can only be called when interrupts are disabled.
     ///
@@ -1130,76 +1220,143 @@ impl TimerQueue {
         ksync::lock!(let mut guard = TimerLock::lock_policy::<NoIrqSavePolicy>(source_tag!()));
         // SAFETY: The caller guarantees that this runs on the CPU that owns `self` with interrupts
         // disabled.
-        unsafe { self.update_platform_timer_locked(guard.as_mut().token_mut()) };
+        unsafe {
+            self.update_platform_timer_locked(
+                guard.as_mut().token_mut(),
+                PlatformTimerWrite::Always,
+            );
+        }
     }
 
     /// # Safety
     ///
     /// The caller must be running on the CPU that owns `self` with interrupts disabled.
-    unsafe fn update_platform_timer_locked(&self, token: &mut LockToken<'_, TimerLock>) {
-        debug_assert!(ints_disabled());
-        let mut timer_deadline: i64 = ZX_TIME_INFINITE;
+    unsafe fn update_platform_timer_locked(
+        &self,
+        token: &mut LockToken<'_, TimerLock>,
+        hw_write: PlatformTimerWrite,
+    ) {
+        // SAFETY: Forwarded from the caller.
+        unsafe {
+            self.update_platform_timer_locked_with(
+                token,
+                hw_write,
+                |raw_ticks| {
+                    let _ = platform_set_oneshot_timer(raw_ticks);
+                },
+                platform_stop_timer,
+            );
+        }
+    }
 
-        // The monotonic deadline should be the minimum of the preemption timer and the front of
-        // the monotonic timer list.
+    /// Testable core of [`Self::update_platform_timer_locked`].
+    ///
+    /// # Safety
+    ///
+    /// The caller must be running on the CPU that owns `self` with interrupts disabled.
+    unsafe fn update_platform_timer_locked_with(
+        &self,
+        token: &mut LockToken<'_, TimerLock>,
+        hw_write: PlatformTimerWrite,
+        set_oneshot: impl FnOnce(i64),
+        stop: impl FnOnce(),
+    ) {
+        debug_assert!(ints_disabled());
+        let mut waking_deadline: i64 = ZX_TIME_INFINITE;
+
+        // The waking monotonic deadline is the minimum of the preemption timer and the front of
+        // the waking monotonic timer list.
         // SAFETY: The caller guarantees that this runs on the CPU that owns `self` with interrupts
         // disabled.
-        let mut mono_time_deadline = unsafe { self.preempt_timer_deadline() };
+        let mut waking_mono_time = unsafe { self.preempt_timer_deadline() };
         let monotonic_timer_list = Self::list(&self.monotonic_timer_list, token);
         if let Some(front) = monotonic_timer_list.front() {
-            mono_time_deadline =
-                mono_time_deadline.min(InstantMono(front.scheduled_time(token).get().0));
+            waking_mono_time =
+                waking_mono_time.min(InstantMono(front.scheduled_time(token).get().0));
         }
-        let mono_ticks_deadline = Self::convert_monotonic_time_to_raw_ticks(mono_time_deadline);
-        if let Some(mono_ticks_deadline) = mono_ticks_deadline {
-            timer_deadline = mono_ticks_deadline;
+        if let Some(mono_ticks) = Self::convert_monotonic_time_to_raw_ticks(waking_mono_time) {
+            waking_deadline = mono_ticks;
         }
 
-        // Check if we have a boot timer with a sooner scheduled time and update the timer deadline
-        // accordingly.
+        // Check if we have a waking boot timer with a sooner scheduled time.
+        let mut waking_boot_time = InstantBoot(ZX_TIME_INFINITE);
         let boot_timer_list = Self::list(&self.boot_timer_list, token);
         if let Some(front) = boot_timer_list.front() {
-            let boot_deadline = Self::convert_boot_time_to_raw_ticks(InstantBoot(
-                front.scheduled_time(token).get().0,
-            ));
-            timer_deadline = timer_deadline.min(boot_deadline);
+            waking_boot_time = InstantBoot(front.scheduled_time(token).get().0);
+            let boot_ticks = Self::convert_boot_time_to_raw_ticks(waking_boot_time);
+            waking_deadline = waking_deadline.min(boot_ticks);
         }
 
-        // Update the platform oneshot timer to the resulting timer deadline.
-        ltracef!("rescheduling timer for {} ticks from update_platform_timer\n", timer_deadline);
-        let _ = platform_set_oneshot_timer(timer_deadline);
+        // Include deferrable timers in the active hardware comparator deadline while keeping
+        // `waking_deadline` restricted to waking timers and preemption. Both tick conversions are
+        // monotone non-decreasing, so skip converting a deferrable head at or after the same
+        // clock's waking deadline.
+        let mut timer_deadline = waking_deadline;
+        if let Some(front) = Self::list(&self.deferrable_monotonic_timer_list, token).front() {
+            let def_mono_time = InstantMono(front.scheduled_time(token).get().0);
+            if def_mono_time < waking_mono_time
+                && let Some(mono_ticks) = Self::convert_monotonic_time_to_raw_ticks(def_mono_time)
+            {
+                timer_deadline = timer_deadline.min(mono_ticks);
+            }
+        }
+        if let Some(front) = Self::list(&self.deferrable_boot_timer_list, token).front() {
+            let def_boot_time = InstantBoot(front.scheduled_time(token).get().0);
+            if def_boot_time < waking_boot_time {
+                let boot_ticks = Self::convert_boot_time_to_raw_ticks(def_boot_time);
+                timer_deadline = timer_deadline.min(boot_ticks);
+            }
+        }
+
         // SAFETY: As above.
-        unsafe { self.set_next_timer_deadline(timer_deadline) };
+        let prev_deadline = unsafe { self.next_timer_deadline() };
+        if hw_write == PlatformTimerWrite::Always || timer_deadline != prev_deadline {
+            // Update or stop the platform oneshot timer to the resulting timer deadline.
+            if timer_deadline < ZX_TIME_INFINITE {
+                ltracef!(
+                    "rescheduling timer for {} ticks (waking {}) from update_platform_timer\n",
+                    timer_deadline,
+                    waking_deadline
+                );
+                set_oneshot(timer_deadline);
+            } else {
+                core::hint::cold_path();
+                ltracef!("stopping platform timer from update_platform_timer\n");
+                stop();
+            }
+        }
+        // SAFETY: As above.
+        unsafe {
+            self.set_next_timer_deadline(timer_deadline);
+            self.set_next_waking_timer_deadline(waking_deadline);
+        }
     }
 
-    /// The `update_platform_timer_*` methods are used to update the platform's oneshot timer to
-    /// the minimum of the existing deadline (stored in `next_timer_deadline`) and the given
-    /// `new_deadline`. The two separate variations of this method are provided for convenience,
-    /// so that callers can provide either a montonic or a boot timestamp depending on the context
-    /// they're operating in. Using one of these functions is a bit more efficient than calling
-    /// [`Self::update_platform_timer`], as they do not need to check the head of both the boot
-    /// and monotonic timer queues before updating the platform oneshot timer.
-    ///
-    /// These can only be called when interrupts are disabled.
+    /// Lowers cached `next_waking_timer_deadline` (when `wakeup` is [`TimerWakeup::Waking`]) and
+    /// `next_timer_deadline` (reprogramming hardware) independently if `deadline_raw_ticks` is
+    /// earlier.
     ///
     /// # Safety
     ///
     /// The caller must be running on the CPU that owns `self` with interrupts disabled.
-    unsafe fn update_platform_timer_boot(&self, new_deadline: InstantBoot) {
-        debug_assert!(ints_disabled());
-
-        // Do not set the platform timer if we were passed an infinite deadline.
-        if new_deadline.0 == ZX_TIME_INFINITE {
-            return;
+    unsafe fn update_platform_timer_raw_ticks(&self, deadline_raw_ticks: i64, wakeup: TimerWakeup) {
+        if wakeup == TimerWakeup::Waking {
+            // SAFETY: The caller guarantees that this runs on the CPU that owns `self` with
+            // interrupts disabled.
+            let next_waking = unsafe { self.next_waking_timer_deadline() };
+            if deadline_raw_ticks >= next_waking {
+                // `next_timer_deadline <= next_waking_timer_deadline` always holds, so a waking
+                // deadline that is not earlier than `next_waking` cannot lower either cache.
+                return;
+            }
+            // SAFETY: As above.
+            unsafe { self.set_next_waking_timer_deadline(deadline_raw_ticks) };
         }
-
-        let deadline_raw_ticks = Self::convert_boot_time_to_raw_ticks(new_deadline);
-        // SAFETY: The caller guarantees that this runs on the CPU that owns `self` with interrupts
-        // disabled.
+        // SAFETY: As above.
         let next_timer_deadline = unsafe { self.next_timer_deadline() };
         if deadline_raw_ticks < next_timer_deadline {
             ltracef!(
-                "rescheduling timer for {} ticks from update_platform_timer_boot, next: {} \n",
+                "rescheduling timer for {} ticks, next: {}\n",
                 deadline_raw_ticks,
                 next_timer_deadline
             );
@@ -1209,20 +1366,32 @@ impl TimerQueue {
         }
     }
 
-    /// The `update_platform_timer_*` methods are used to update the platform's oneshot timer to
-    /// the minimum of the existing deadline (stored in `next_timer_deadline`) and the given
-    /// `new_deadline`. The two separate variations of this method are provided for convenience,
-    /// so that callers can provide either a montonic or a boot timestamp depending on the context
-    /// they're operating in. Using one of these functions is a bit more efficient than calling
-    /// [`Self::update_platform_timer`], as they do not need to check the head of both the boot
-    /// and monotonic timer queues before updating the platform oneshot timer.
-    ///
-    /// These can only be called when interrupts are disabled.
+    /// Lowers the cached platform timer deadlines (and reprograms hardware if needed) for a boot
+    /// timestamp without scanning all queues.
     ///
     /// # Safety
     ///
     /// The caller must be running on the CPU that owns `self` with interrupts disabled.
-    unsafe fn update_platform_timer_mono(&self, new_deadline: InstantMono) {
+    unsafe fn update_platform_timer_boot(&self, new_deadline: InstantBoot, wakeup: TimerWakeup) {
+        debug_assert!(ints_disabled());
+
+        // Do not set the platform timer if we were passed an infinite deadline.
+        if new_deadline.0 == ZX_TIME_INFINITE {
+            return;
+        }
+
+        let deadline_raw_ticks = Self::convert_boot_time_to_raw_ticks(new_deadline);
+        // SAFETY: Forwarded from the caller.
+        unsafe { self.update_platform_timer_raw_ticks(deadline_raw_ticks, wakeup) };
+    }
+
+    /// Lowers the cached platform timer deadlines (and reprograms hardware if needed) for a
+    /// monotonic timestamp without scanning all queues.
+    ///
+    /// # Safety
+    ///
+    /// The caller must be running on the CPU that owns `self` with interrupts disabled.
+    unsafe fn update_platform_timer_mono(&self, new_deadline: InstantMono, wakeup: TimerWakeup) {
         debug_assert!(ints_disabled());
 
         // Do not set the platform timer if we were passed an infinite deadline.
@@ -1237,19 +1406,8 @@ impl TimerQueue {
             return;
         };
 
-        // SAFETY: The caller guarantees that this runs on the CPU that owns `self` with interrupts
-        // disabled.
-        let next_timer_deadline = unsafe { self.next_timer_deadline() };
-        if deadline_raw_ticks < next_timer_deadline {
-            ltracef!(
-                "rescheduling timer for {} ticks from update_platform_timer_mono, next: {}\n",
-                deadline_raw_ticks,
-                next_timer_deadline
-            );
-            let _ = platform_set_oneshot_timer(deadline_raw_ticks);
-            // SAFETY: As above.
-            unsafe { self.set_next_timer_deadline(deadline_raw_ticks) };
-        }
+        // SAFETY: Forwarded from the caller.
+        unsafe { self.update_platform_timer_raw_ticks(deadline_raw_ticks, wakeup) };
     }
 
     /// Add `timer` to this TimerQueue, possibly coalescing deadlines as well.
@@ -1258,6 +1416,7 @@ impl TimerQueue {
     ///
     /// `timer` must not be in any list, and must stay pinned and alive until it is removed from
     /// the list.
+    #[cfg(ktest)]
     unsafe fn insert(
         &self,
         token: &mut LockToken<'_, TimerLock>,
@@ -1272,11 +1431,7 @@ impl TimerQueue {
             curr_cpu_num(),
             timer.scheduled_time(token).get().0
         );
-        let timer_list = if timer.clock_id == ZX_CLOCK_MONOTONIC {
-            &self.monotonic_timer_list
-        } else {
-            &self.boot_timer_list
-        };
+        let timer_list = self.list_for(timer.clock_id, timer.wakeup);
         // SAFETY: The caller upholds the requirements on `timer`.
         unsafe {
             Self::insert_into_timer_list(
@@ -1289,12 +1444,12 @@ impl TimerQueue {
         };
     }
 
-    /// A helper function for [`Self::insert`] that inserts the given timer into the given timer
-    /// list.
+    /// Inserts `timer` into `timer_list`, possibly coalescing its deadline with an existing entry.
     ///
     /// # Safety
     ///
-    /// Same as [`Self::insert`].
+    /// `timer` must not be in any list, and must stay pinned and alive until it is removed from
+    /// `timer_list`. Interrupts must be disabled (guaranteed while [`TimerLock`] is held).
     unsafe fn insert_into_timer_list(
         token: &mut LockToken<'_, TimerLock>,
         timer_list: &KCell<TimerList, TimerLock>,
@@ -1448,7 +1603,7 @@ impl TimerQueue {
         // disabled.
         unsafe { self.set_preempt_timer_deadline(deadline) };
         // SAFETY: As above.
-        unsafe { self.update_platform_timer_mono(deadline) };
+        unsafe { self.update_platform_timer_mono(deadline, TimerWakeup::Waking) };
     }
 
     /// Returns true if the preemption deadline is set and will definitely fire in the future. A
@@ -1479,7 +1634,10 @@ impl TimerQueue {
         // The platform timer has fired, so no deadline is set.
         // SAFETY: The caller guarantees that this runs on the CPU that owns `self` with interrupts
         // disabled.
-        unsafe { self.set_next_timer_deadline(ZX_TIME_INFINITE) };
+        unsafe {
+            self.set_next_timer_deadline(ZX_TIME_INFINITE);
+            self.set_next_waking_timer_deadline(ZX_TIME_INFINITE);
+        }
 
         // Service the preemption timer before acquiring the timer lock.
         // SAFETY: As above.
@@ -1492,25 +1650,64 @@ impl TimerQueue {
             unsafe { scheduler::timer_tick() };
         }
 
-        // Tick both of the timer lists.
-        Self::tick_internal(now.into(), cpu, &self.monotonic_timer_list);
-        Self::tick_internal(boot_now.into(), cpu, &self.boot_timer_list);
+        // Acquire `TimerLock` once across waking lists, deferrable lists, and platform timer
+        // reprogramming (dropping and re-acquiring around individual callbacks). Service waking
+        // lists first so waking-timer dispatch latency is unaffected by deferrable callbacks, and
+        // check each head inline to avoid out-of-line `tick_internal` calls on empty/future lists.
+        ksync::lock!(let mut guard = TimerLock::lock_policy::<NoIrqSavePolicy>(source_tag!()));
+        let mono_now: InstantUnknown = now.into();
+        let boot_now: InstantUnknown = boot_now.into();
+        let mut token = guard.as_mut().token_mut();
+        if Self::list(&self.monotonic_timer_list, token)
+            .front()
+            .is_some_and(|t| mono_now >= t.scheduled_time(token).get())
+        {
+            Self::tick_internal(guard.as_mut(), mono_now, cpu, &self.monotonic_timer_list);
+            token = guard.as_mut().token_mut();
+        }
+        if Self::list(&self.boot_timer_list, token)
+            .front()
+            .is_some_and(|t| boot_now >= t.scheduled_time(token).get())
+        {
+            Self::tick_internal(guard.as_mut(), boot_now, cpu, &self.boot_timer_list);
+            token = guard.as_mut().token_mut();
+        }
+        if Self::list(&self.deferrable_monotonic_timer_list, token)
+            .front()
+            .is_some_and(|t| mono_now >= t.scheduled_time(token).get())
+        {
+            Self::tick_internal(
+                guard.as_mut(),
+                mono_now,
+                cpu,
+                &self.deferrable_monotonic_timer_list,
+            );
+            token = guard.as_mut().token_mut();
+        }
+        if Self::list(&self.deferrable_boot_timer_list, token)
+            .front()
+            .is_some_and(|t| boot_now >= t.scheduled_time(token).get())
+        {
+            Self::tick_internal(guard.as_mut(), boot_now, cpu, &self.deferrable_boot_timer_list);
+            token = guard.as_mut().token_mut();
+        }
 
         // Update the platform timer.
-        // SAFETY: As above, and `TimerLock` is not held.
-        unsafe { self.update_platform_timer() };
+        // SAFETY: As above, and `TimerLock` is held.
+        unsafe { self.update_platform_timer_locked(token, PlatformTimerWrite::Always) };
     }
 
     /// This is called by [`Self::tick`], and processes all timers with scheduled times less than
     /// `now`, which is either a monotonic or a boot instant depending on the timeline
     /// `timer_list` is operating on.
     fn tick_internal(
+        mut guard: Pin<
+            &mut KMutexGuard<'static, TimerLock, TrackedMonitoredSpinlock, NoIrqSavePolicy>,
+        >,
         now: InstantUnknown,
         cpu: cpu_num_t,
         timer_list: &KCell<TimerList, TimerLock>,
     ) {
-        ksync::lock!(let mut guard = TimerLock::lock_policy::<NoIrqSavePolicy>(source_tag!()));
-
         loop {
             let token = guard.as_mut().token_mut();
 
@@ -1662,6 +1859,52 @@ impl TimerQueue {
         None
     }
 
+    /// Merges `source_list` into `dest_list` and, if `dest_list`'s head changed, lowers the
+    /// corresponding monotonic cached deadline(s) on `self`.
+    ///
+    /// # Safety
+    ///
+    /// The caller must be running on the CPU that owns `self` with interrupts disabled.
+    #[inline]
+    unsafe fn transition_mono_list(
+        &self,
+        token: &mut LockToken<'_, TimerLock>,
+        source_list: &KCell<TimerList, TimerLock>,
+        dest_list: &KCell<TimerList, TimerLock>,
+        wakeup: TimerWakeup,
+    ) {
+        if let Some(new_head) = Self::transition_timer_list(token, source_list, dest_list) {
+            // SAFETY: `new_head` is the head of `dest_list`, which is guarded by `TimerLock`
+            // (held).
+            let scheduled_time = unsafe { new_head.as_ref() }.scheduled_time(token).get();
+            // SAFETY: Forwarded from the caller.
+            unsafe { self.update_platform_timer_mono(InstantMono(scheduled_time.0), wakeup) };
+        }
+    }
+
+    /// Merges `source_list` into `dest_list` and, if `dest_list`'s head changed, lowers the
+    /// corresponding boot cached deadline(s) on `self`.
+    ///
+    /// # Safety
+    ///
+    /// The caller must be running on the CPU that owns `self` with interrupts disabled.
+    #[inline]
+    unsafe fn transition_boot_list(
+        &self,
+        token: &mut LockToken<'_, TimerLock>,
+        source_list: &KCell<TimerList, TimerLock>,
+        dest_list: &KCell<TimerList, TimerLock>,
+        wakeup: TimerWakeup,
+    ) {
+        if let Some(new_head) = Self::transition_timer_list(token, source_list, dest_list) {
+            // SAFETY: `new_head` is the head of `dest_list`, which is guarded by `TimerLock`
+            // (held).
+            let scheduled_time = unsafe { new_head.as_ref() }.scheduled_time(token).get();
+            // SAFETY: Forwarded from the caller.
+            unsafe { self.update_platform_timer_boot(InstantBoot(scheduled_time.0), wakeup) };
+        }
+    }
+
     /// Internal routine used when bringing cpus online/offline.
     ///
     /// Moves `source`'s timers (except its preemption timer) to this TimerQueue.
@@ -1678,28 +1921,35 @@ impl TimerQueue {
         ksync::lock!(let mut guard = TimerLock::lock(source_tag!()));
         let token = guard.as_mut().token_mut();
 
-        // Transition both timer lists. This may update the platform timer.
-        let new_mono_head = Self::transition_timer_list(
-            token,
-            &source.monotonic_timer_list,
-            &self.monotonic_timer_list,
-        );
-        if let Some(new_mono_head) = new_mono_head {
-            // SAFETY: `new_mono_head` is the head of `self.monotonic_timer_list`, which is guarded
-            // by `TimerLock` (held).
-            let scheduled_time = unsafe { new_mono_head.as_ref() }.scheduled_time(token).get();
-            // SAFETY: The caller guarantees that this runs on the CPU that owns `self`, and
-            // holding `TimerLock` (acquired with `IrqSavePolicy`) keeps interrupts disabled.
-            unsafe { self.update_platform_timer_mono(InstantMono(scheduled_time.0)) };
-        }
-        let new_boot_head =
-            Self::transition_timer_list(token, &source.boot_timer_list, &self.boot_timer_list);
-        if let Some(new_boot_head) = new_boot_head {
-            // SAFETY: `new_boot_head` is the head of `self.boot_timer_list`, which is guarded by
-            // `TimerLock` (held).
-            let scheduled_time = unsafe { new_boot_head.as_ref() }.scheduled_time(token).get();
-            // SAFETY: As above.
-            unsafe { self.update_platform_timer_boot(InstantBoot(scheduled_time.0)) };
+        // Transition waking and deferrable timer lists directly to avoid materializing a tuple
+        // array on the stack under `TimerLock`.
+        // SAFETY: The caller guarantees that this runs on the CPU that owns `self`, and holding
+        // `TimerLock` (acquired with `IrqSavePolicy`) keeps interrupts disabled.
+        unsafe {
+            self.transition_mono_list(
+                token,
+                &source.monotonic_timer_list,
+                &self.monotonic_timer_list,
+                TimerWakeup::Waking,
+            );
+            self.transition_boot_list(
+                token,
+                &source.boot_timer_list,
+                &self.boot_timer_list,
+                TimerWakeup::Waking,
+            );
+            self.transition_mono_list(
+                token,
+                &source.deferrable_monotonic_timer_list,
+                &self.deferrable_monotonic_timer_list,
+                TimerWakeup::Deferrable,
+            );
+            self.transition_boot_list(
+                token,
+                &source.deferrable_boot_timer_list,
+                &self.deferrable_boot_timer_list,
+                TimerWakeup::Deferrable,
+            );
         }
 
         // The old TimerQueue has no tasks left, so reset the deadlines.
@@ -1707,6 +1957,8 @@ impl TimerQueue {
         unsafe { source.set_preempt_timer_deadline(InstantMono::INFINITE) };
         // SAFETY: As above.
         unsafe { source.set_next_timer_deadline(ZX_TIME_INFINITE) };
+        // SAFETY: As above.
+        unsafe { source.set_next_waking_timer_deadline(ZX_TIME_INFINITE) };
     }
 
     /// A helper function for [`Self::print_timer_queues`] that prints all of the timers in the
@@ -1743,20 +1995,42 @@ impl TimerQueue {
         let token = guard.as_mut().token_mut();
         for (i, percpu) in PerCpu::iter() {
             if is_cpu_online(i) {
+                let mono_now: InstantUnknown = current_mono_time().into();
+                let boot_now: InstantUnknown = current_boot_time().into();
                 let _ = writeln!(buffer, "cpu {}:", i);
                 Self::print_timer_list(
                     token,
-                    current_mono_time().into(),
+                    mono_now,
                     &percpu.timer_queue.monotonic_timer_list,
                     &mut buffer,
                 );
                 let _ = writeln!(buffer, "boot timers:");
                 Self::print_timer_list(
                     token,
-                    current_boot_time().into(),
+                    boot_now,
                     &percpu.timer_queue.boot_timer_list,
                     &mut buffer,
                 );
+                if !Self::list(&percpu.timer_queue.deferrable_monotonic_timer_list, token)
+                    .is_empty()
+                {
+                    let _ = writeln!(buffer, "deferrable monotonic timers:");
+                    Self::print_timer_list(
+                        token,
+                        mono_now,
+                        &percpu.timer_queue.deferrable_monotonic_timer_list,
+                        &mut buffer,
+                    );
+                }
+                if !Self::list(&percpu.timer_queue.deferrable_boot_timer_list, token).is_empty() {
+                    let _ = writeln!(buffer, "deferrable boot timers:");
+                    Self::print_timer_list(
+                        token,
+                        boot_now,
+                        &percpu.timer_queue.deferrable_boot_timer_list,
+                        &mut buffer,
+                    );
+                }
             }
         }
         // Null terminate the buffer.
@@ -1780,6 +2054,7 @@ impl core::fmt::Display for PrintfPtr {
 ///
 /// The caller must ensure that this function is called from the timer interrupt with interrupts
 /// disabled, and that [`TimerLock`] is not held on the current CPU.
+#[inline(never)]
 pub unsafe fn timer_tick() {
     debug_assert!(ints_disabled());
 
@@ -1810,7 +2085,7 @@ unsafe extern "C" fn cmd_timers(
 
     // allocate a buffer to dump the timer queue into to avoid reentrancy issues with the
     // timer spinlock
-    let Ok(mut buf) = kalloc::Box::<[u8]>::try_new_zeroed_slice(timer_buffer_size) else {
+    let Ok(mut buf) = kalloc::Box::<[u8]>::try_new_zeroed_init_slice(timer_buffer_size) else {
         return Status::NO_MEMORY.into_raw();
     };
 
@@ -1844,7 +2119,7 @@ mod tests {
         AutoPreemptDisabler, DEFAULT_PRIORITY, ThreadPtr, create_with_priority, sleep_relative,
     };
     use crate::platform_rs::timer::{
-        CurrentTicksObservation, DurationMono, DurationUnknown, current_boot_time,
+        CurrentTicksObservation, DurationBoot, DurationMono, DurationUnknown, current_boot_time,
         current_mono_and_boot_time, current_mono_time, timer_current_boot_ticks,
         timer_current_mono_and_boot_ticks, timer_current_mono_ticks, zx_hour, zx_msec, zx_usec,
     };
@@ -1853,7 +2128,7 @@ mod tests {
     use pin_init::stack_pin_init;
     use unittest::{
         assert_eq, assert_false, assert_ge, assert_le, assert_lt, assert_true, expect_eq,
-        expect_false, expect_true, subtest, unwrap_some,
+        expect_false, expect_gt, expect_lt, expect_true, test_helper, unwrap_some,
     };
     use zx_types::{ZX_TIME_INFINITE, ZX_TIME_INFINITE_PAST};
 
@@ -2059,7 +2334,7 @@ mod tests {
         assert_true!(timers.is_ok());
         let Ok(timers) = timers else { return false };
         const BUFFER_SIZE: usize = 4096;
-        let buffer = kalloc::Box::<[u8]>::try_new_zeroed_slice(BUFFER_SIZE);
+        let buffer = kalloc::Box::<[u8]>::try_new_zeroed_init_slice(BUFFER_SIZE);
         assert_true!(buffer.is_ok());
         let Ok(mut buffer) = buffer else { return false };
         // Fill the buffer with a pattern so we can detect overflow.
@@ -2312,6 +2587,7 @@ mod tests {
     /// The caller must ensure this is called from a live kernel thread after
     /// `LK_INIT_LEVEL_THREADING`, with interrupts enabled and no thread lock, scheduler queue lock,
     /// or `ChainLockTransaction` active.
+    #[test_helper]
     unsafe fn run_trylock_or_cancel_test(test_name: &str, cancel_while_locked: bool) -> bool {
         #[cfg(target_arch = "x86_64")]
         {
@@ -2319,7 +2595,6 @@ mod tests {
             // TODO(https://fxbug.dev/42166211): Test is disabled because it can deadlock with TLB
             // invalidation, which uses synchronous IPIs.
             kprintln!("test is disabled on x86, see https://fxbug.dev/42166211");
-            true
         }
 
         #[cfg(not(target_arch = "x86_64"))]
@@ -2330,103 +2605,101 @@ mod tests {
                 return true;
             }
 
-            (subtest!(|| {
-                // Capture and restore the unittest thread's affinity on exit so subsequent tests in
-                // the suite do not stay constrained off `timer_cpu`.
-                // SAFETY: The caller's `# Safety` contract guarantees a live kernel thread after
-                // `LK_INIT_LEVEL_THREADING`.
-                let current = unsafe { ThreadPtr::current() };
-                // SAFETY: `current` is the live current thread, and the caller's `# Safety`
-                // contract guarantees no thread lock or `ChainLockTransaction` is active.
-                let prev_affinity = unsafe { current.get_cpu_affinity() };
-                let _restore_affinity = zr::defer(move || {
-                    // SAFETY: `current` is the live current thread, and interrupts and locks are
-                    // restored/released before this guard drops, so no thread lock, scheduler queue
-                    // lock, or `ChainLockTransaction` is active.
-                    let _ = unsafe { current.set_cpu_affinity(prev_affinity) };
-                });
+            // Capture and restore the unittest thread's affinity on exit so subsequent tests in
+            // the suite do not stay constrained off `timer_cpu`.
+            // SAFETY: The caller's `# Safety` contract guarantees a live kernel thread after
+            // `LK_INIT_LEVEL_THREADING`.
+            let current = unsafe { ThreadPtr::current() };
+            // SAFETY: `current` is the live current thread, and the caller's `# Safety`
+            // contract guarantees no thread lock or `ChainLockTransaction` is active.
+            let prev_affinity = unsafe { current.get_cpu_affinity() };
+            let _restore_affinity = zr::defer(move || {
+                // SAFETY: `current` is the live current thread, and interrupts and locks are
+                // restored/released before this guard drops, so no thread lock, scheduler queue
+                // lock, or `ChainLockTransaction` is active.
+                let _ = unsafe { current.set_cpu_affinity(prev_affinity) };
+            });
 
-                let arg = TrylockTimerArgs {
-                    result: AtomicI32::new(0),
-                    timer_fired: AtomicBool::new(false),
-                    wait: AtomicBool::new(true),
-                    lock: ChainLock::new(),
-                };
-                stack_pin_init!(let t = Timer::init(ZX_CLOCK_MONOTONIC));
-                let t = t.into_ref();
+            let arg = TrylockTimerArgs {
+                result: AtomicI32::new(0),
+                timer_fired: AtomicBool::new(false),
+                wait: AtomicBool::new(true),
+                lock: ChainLock::new(),
+            };
+            stack_pin_init!(let t = Timer::init(ZX_CLOCK_MONOTONIC));
+            let t = t.into_ref();
 
-                {
-                    let _block_interrupts = InterruptDisableGuard::new();
+            {
+                let _block_interrupts = InterruptDisableGuard::new();
 
-                    let timer_cpu: cpu_num_t = curr_cpu_num();
-                    let deadline =
-                        Deadline::after_mono(DurationMono::from_micros(100), TimerSlack::none());
-                    // SAFETY:
-                    // - `t` is pinned on the stack (`Pin<&Timer>`) and canceled below before `t`
-                    //   and `arg` go out of scope.
-                    // - No `&mut Timer` or `Pin<&mut Timer>` references to `t` exist or are used
-                    //   while `t` is scheduled or executing its callback (`t` was converted via
-                    //   `Pin::into_ref`).
-                    // - Neither `set_deadline`, `set_oneshot`, nor `cancel` is called concurrently
-                    //   on `t`.
-                    // - `arg` (`&TrylockTimerArgs`) remains live and initialized with no active
-                    //   mutable references until after `t.cancel()` returns, and
-                    //   `Timer::set_deadline` guarantees `timer_trylock_cb` receives `t`
-                    //   valid/unaliased and runs in interrupt context with interrupts disabled,
-                    //   `TimerLock` not held, and no `ChainLockTransaction` active, satisfying
-                    //   `timer_trylock_cb`'s `# Safety` contract.
-                    unsafe {
-                        t.set_deadline(
-                            &deadline,
-                            timer_trylock_cb,
-                            ptr::from_ref(&arg).cast_mut().cast(),
-                        );
-                    }
-
-                    // The timer is set to run on timer_cpu, switch to a different CPU, acquire the
-                    // lock then signal the callback to proceed.
-                    // SAFETY: `current` is the live current thread, and the caller's `# Safety`
-                    // contract guarantees no thread lock, scheduler queue lock, or
-                    // `ChainLockTransaction` is active.
-                    unsafe {
-                        current.set_cpu_affinity(!cpu_num_to_mask(timer_cpu));
-                    }
-                    debug_assert!(curr_cpu_num() != timer_cpu);
-                }
-
-                {
-                    single_chain_lock_guard!(
-                        _guard,
-                        IRQ_SAVE_OPTION,
-                        &arg.lock,
-                        clt_tag!("run_trylock_or_cancel_test")
+                let timer_cpu: cpu_num_t = curr_cpu_num();
+                let deadline =
+                    Deadline::after_mono(DurationMono::from_micros(100), TimerSlack::none());
+                // SAFETY:
+                // - `t` is pinned on the stack (`Pin<&Timer>`) and canceled below before `t`
+                //   and `arg` go out of scope.
+                // - No `&mut Timer` or `Pin<&mut Timer>` references to `t` exist or are used
+                //   while `t` is scheduled or executing its callback (`t` was converted via
+                //   `Pin::into_ref`).
+                // - Neither `set_deadline`, `set_oneshot`, nor `cancel` is called concurrently
+                //   on `t`.
+                // - `arg` (`&TrylockTimerArgs`) remains live and initialized with no active
+                //   mutable references until after `t.cancel()` returns, and
+                //   `Timer::set_deadline` guarantees `timer_trylock_cb` receives `t`
+                //   valid/unaliased and runs in interrupt context with interrupts disabled,
+                //   `TimerLock` not held, and no `ChainLockTransaction` active, satisfying
+                //   `timer_trylock_cb`'s `# Safety` contract.
+                unsafe {
+                    t.set_deadline(
+                        &deadline,
+                        timer_trylock_cb,
+                        ptr::from_ref(&arg).cast_mut().cast(),
                     );
-
-                    while !arg.timer_fired.load(Ordering::SeqCst) {
-                        libarch::r#yield();
-                    }
-
-                    // Callback should now be running. Tell it to stop waiting and start trylocking.
-                    arg.wait.store(false, Ordering::SeqCst);
-
-                    if cancel_while_locked {
-                        // See that `Timer::cancel` returns false indicating that the timer ran.
-                        expect_false!(t.cancel());
-                    }
                 }
+
+                // The timer is set to run on timer_cpu, switch to a different CPU, acquire the
+                // lock then signal the callback to proceed.
+                // SAFETY: `current` is the live current thread, and the caller's `# Safety`
+                // contract guarantees no thread lock, scheduler queue lock, or
+                // `ChainLockTransaction` is active.
+                unsafe {
+                    current.set_cpu_affinity(!cpu_num_to_mask(timer_cpu));
+                }
+                debug_assert!(curr_cpu_num() != timer_cpu);
+            }
+
+            {
+                single_chain_lock_guard!(
+                    _guard,
+                    IRQ_SAVE_OPTION,
+                    &arg.lock,
+                    clt_tag!("run_trylock_or_cancel_test")
+                );
+
+                while !arg.timer_fired.load(Ordering::SeqCst) {
+                    libarch::r#yield();
+                }
+
+                // Callback should now be running. Tell it to stop waiting and start trylocking.
+                arg.wait.store(false, Ordering::SeqCst);
 
                 if cancel_while_locked {
-                    // See that the timer failed to acquire the lock.
-                    expect_eq!(Status::TIMED_OUT.into_raw(), arg.result.load(Ordering::SeqCst));
-                } else {
                     // See that `Timer::cancel` returns false indicating that the timer ran.
                     expect_false!(t.cancel());
-
-                    // Note, we cannot assert the value of arg.result. We have both released the
-                    // lock and canceled the timer, but we don't know which of these events the
-                    // timer observed first.
                 }
-            }))()
+            }
+
+            if cancel_while_locked {
+                // See that the timer failed to acquire the lock.
+                expect_eq!(Status::TIMED_OUT.into_raw(), arg.result.load(Ordering::SeqCst));
+            } else {
+                // See that `Timer::cancel` returns false indicating that the timer ran.
+                expect_false!(t.cancel());
+
+                // Note, we cannot assert the value of arg.result. We have both released the
+                // lock and canceled the timer, but we don't know which of these events the
+                // timer observed first.
+            }
         }
     }
 
@@ -2547,106 +2820,105 @@ mod tests {
         Some((cpu_a, cpu_b))
     }
 
+    #[test_helper]
     fn run_cross_cpu_rearm_test(cancel_while_active: bool) -> bool {
         let Some((cpu_a, cpu_b)) = find_two_online_cpus() else {
             kprintln!("skipping cross-CPU rearm test, not enough online cpus");
             return true;
         };
 
-        (subtest!(|| {
-            // Pin the test thread to `cpu_a` and restore its affinity on exit.
-            // SAFETY: Kernel unit tests run on a live thread after `LK_INIT_LEVEL_THREADING` with
-            // no thread lock, scheduler queue lock, or `ChainLockTransaction` active.
-            let current = unsafe { ThreadPtr::current() };
-            // SAFETY: Same as above.
-            let prev_affinity = unsafe { current.get_cpu_affinity() };
-            let _restore_affinity = zr::defer(move || {
-                // SAFETY: Restores affinity on the live current thread with no locks held.
-                let _ = unsafe { current.set_cpu_affinity(prev_affinity) };
-            });
-            // SAFETY: Same as above.
-            let _ = unsafe { current.set_cpu_affinity(cpu_num_to_mask(cpu_a)) };
+        // Pin the test thread to `cpu_a` and restore its affinity on exit.
+        // SAFETY: Kernel unit tests run on a live thread after `LK_INIT_LEVEL_THREADING` with
+        // no thread lock, scheduler queue lock, or `ChainLockTransaction` active.
+        let current = unsafe { ThreadPtr::current() };
+        // SAFETY: Same as above.
+        let prev_affinity = unsafe { current.get_cpu_affinity() };
+        let _restore_affinity = zr::defer(move || {
+            // SAFETY: Restores affinity on the live current thread with no locks held.
+            let _ = unsafe { current.set_cpu_affinity(prev_affinity) };
+        });
+        // SAFETY: Same as above.
+        let _ = unsafe { current.set_cpu_affinity(cpu_num_to_mask(cpu_a)) };
 
-            stack_pin_init!(let timer = Timer::init(ZX_CLOCK_MONOTONIC));
-            let timer = timer.into_ref();
-            let mut arg = RearmTimerArgs {
-                timer: ptr::from_ref(timer.get_ref()),
-                expected_worker_cpu: cpu_b,
-                cancel_while_active,
-                worker_ready: AtomicBool::new(false),
-                in_first_cb: AtomicBool::new(false),
-                release_first_cb: AtomicBool::new(false),
-                fire_count: AtomicU32::new(0),
-                worker_on_other_cpu: AtomicBool::new(false),
-                cancel_result: AtomicBool::new(true),
-            };
-            // Derive the worker and callback argument from the `arg` place itself rather than
-            // from a shared reference, so the pointer is not narrowed to read-only provenance.
-            let arg_typed: *mut RearmTimerArgs = &raw mut arg;
-            let arg_ptr: *mut c_void = arg_typed.cast();
+        stack_pin_init!(let timer = Timer::init(ZX_CLOCK_MONOTONIC));
+        let timer = timer.into_ref();
+        let mut arg = RearmTimerArgs {
+            timer: ptr::from_ref(timer.get_ref()),
+            expected_worker_cpu: cpu_b,
+            cancel_while_active,
+            worker_ready: AtomicBool::new(false),
+            in_first_cb: AtomicBool::new(false),
+            release_first_cb: AtomicBool::new(false),
+            fire_count: AtomicU32::new(0),
+            worker_on_other_cpu: AtomicBool::new(false),
+            cancel_result: AtomicBool::new(true),
+        };
+        // Derive the worker and callback argument from the `arg` place itself rather than
+        // from a shared reference, so the pointer is not narrowed to read-only provenance.
+        let arg_typed: *mut RearmTimerArgs = &raw mut arg;
+        let arg_ptr: *mut c_void = arg_typed.cast();
 
-            // SAFETY: `rearm_worker_thread` is a valid thread entry point and `arg` stays live
-            // until after `worker.join` completes below.
-            let worker = unsafe {
-                create_with_priority(
-                    c"timer-rearm-worker".as_ptr(),
-                    rearm_worker_thread,
-                    arg_ptr,
-                    DEFAULT_PRIORITY,
-                )
-            };
-            assert_true!(worker.is_ok());
-            let worker = worker.unwrap();
-            // SAFETY: `worker` was just created and is not yet resumed; no locks or CLT held.
-            let _ = unsafe { worker.set_cpu_affinity(cpu_num_to_mask(cpu_b)) };
-            // SAFETY: `worker` was just created and is not yet resumed.
-            unsafe { worker.resume() };
+        // SAFETY: `rearm_worker_thread` is a valid thread entry point and `arg` stays live
+        // until after `worker.join` completes below.
+        let worker = unsafe {
+            create_with_priority(
+                c"timer-rearm-worker".as_ptr(),
+                rearm_worker_thread,
+                arg_ptr,
+                DEFAULT_PRIORITY,
+            )
+        };
+        assert_true!(worker.is_ok());
+        let worker = worker.unwrap();
+        // SAFETY: `worker` was just created and is not yet resumed; no locks or CLT held.
+        let _ = unsafe { worker.set_cpu_affinity(cpu_num_to_mask(cpu_b)) };
+        // SAFETY: `worker` was just created and is not yet resumed.
+        unsafe { worker.resume() };
 
-            // SAFETY: `arg_typed` points to the live, initialized `arg` local; access through
-            // `arg_typed` until `worker.join()` and `timer.cancel()` return so `arg_ptr`'s
-            // provenance remains valid.
-            while !unsafe { &(*arg_typed).worker_ready }.load(Ordering::Acquire) {
-                libarch::r#yield();
-            }
+        // SAFETY: `arg_typed` points to the live, initialized `arg` local; access through
+        // `arg_typed` until `worker.join()` and `timer.cancel()` return so `arg_ptr`'s
+        // provenance remains valid.
+        while !unsafe { &(*arg_typed).worker_ready }.load(Ordering::Acquire) {
+            libarch::r#yield();
+        }
 
-            // Arm the timer on `cpu_a`. When it fires, `rearm_test_cb` runs on `cpu_a` while the
-            // worker on `cpu_b` calls `set_oneshot_or_rearm` (and optionally `cancel`).
-            // SAFETY: `timer` is pinned on the stack and canceled below before `timer` and `arg`
-            // are dropped; `rearm_test_cb` and `arg_ptr` uphold `set_oneshot_or_rearm`'s contract.
-            unsafe {
-                timer.set_oneshot_or_rearm(ZX_TIME_INFINITE_PAST, rearm_test_cb, arg_ptr);
-            }
+        // Arm the timer on `cpu_a`. When it fires, `rearm_test_cb` runs on `cpu_a` while the
+        // worker on `cpu_b` calls `set_oneshot_or_rearm` (and optionally `cancel`).
+        // SAFETY: `timer` is pinned on the stack and canceled below before `timer` and `arg`
+        // are dropped; `rearm_test_cb` and `arg_ptr` uphold `set_oneshot_or_rearm`'s contract.
+        unsafe {
+            timer.set_oneshot_or_rearm(ZX_TIME_INFINITE_PAST, rearm_test_cb, arg_ptr);
+        }
 
-            // Soundness requires joining `worker` before `arg` and `timer` go out of scope.
-            // SAFETY: `worker` was resumed above and is joined once here.
-            let join_res = unsafe { worker.join(InstantMono::INFINITE) };
-            assert!(join_res.is_ok(), "failed to join timer-rearm-worker");
+        // Soundness requires joining `worker` before `arg` and `timer` go out of scope.
+        // SAFETY: `worker` was resumed above and is joined once here.
+        let join_res = unsafe { worker.join(InstantMono::INFINITE) };
+        assert!(join_res.is_ok(), "failed to join timer-rearm-worker");
 
-            if cancel_while_active {
-                // Give the system a brief window to confirm no spurious second firing occurs.
-                let _ = sleep_relative(DurationMono::from_millis(1));
-                expect_false!(timer.cancel());
-                expect_true!(arg.worker_on_other_cpu.load(Ordering::Acquire));
-                expect_false!(arg.cancel_result.load(Ordering::Acquire));
-                expect_eq!(1u32, arg.fire_count.load(Ordering::Acquire));
-            } else {
-                let mut saw_second = false;
-                for _ in 0..1000 {
-                    // SAFETY: `arg_typed` points to the live, initialized `arg` local; access
-                    // through `arg_typed` until `timer.cancel()` returns so `arg_ptr`'s provenance
-                    // remains valid while `rearm_test_cb` may still run.
-                    if unsafe { &(*arg_typed).fire_count }.load(Ordering::Acquire) >= 2 {
-                        saw_second = true;
-                        break;
-                    }
-                    let _ = sleep_relative(DurationMono::from_millis(1));
+        if cancel_while_active {
+            // Give the system a brief window to confirm no spurious second firing occurs.
+            let _ = sleep_relative(DurationMono::from_millis(1));
+            expect_false!(timer.cancel());
+            expect_true!(arg.worker_on_other_cpu.load(Ordering::Acquire));
+            expect_false!(arg.cancel_result.load(Ordering::Acquire));
+            expect_eq!(1u32, arg.fire_count.load(Ordering::Acquire));
+        } else {
+            let mut saw_second = false;
+            for _ in 0..1000 {
+                // SAFETY: `arg_typed` points to the live, initialized `arg` local; access
+                // through `arg_typed` until `timer.cancel()` returns so `arg_ptr`'s provenance
+                // remains valid while `rearm_test_cb` may still run.
+                if unsafe { &(*arg_typed).fire_count }.load(Ordering::Acquire) >= 2 {
+                    saw_second = true;
+                    break;
                 }
-                let _ = timer.cancel();
-                expect_true!(arg.worker_on_other_cpu.load(Ordering::Acquire));
-                expect_true!(saw_second);
-                expect_eq!(2u32, arg.fire_count.load(Ordering::Acquire));
+                let _ = sleep_relative(DurationMono::from_millis(1));
             }
-        }))()
+            let _ = timer.cancel();
+            expect_true!(arg.worker_on_other_cpu.load(Ordering::Acquire));
+            expect_true!(saw_second);
+            expect_eq!(2u32, arg.fire_count.load(Ordering::Acquire));
+        }
     }
 
     /// Verifies that `Timer::set_oneshot_or_rearm` coalesces when the timer is already queued.
@@ -2963,5 +3235,693 @@ mod tests {
             // SAFETY: Running on the owning CPU with interrupts disabled.
             unsafe { PerCpu::get_current().timer_queue.rearm_platform_timer_from_cache() };
         }
+    }
+
+    /// Drains all four lists of an isolated test [`TimerQueue`] under [`TimerLock`] so stack
+    /// timers never panic on drop if a test fails or routes a timer unexpectedly.
+    fn drain_all_lists(tq: &TimerQueue, token: &mut LockToken<'_, TimerLock>) {
+        for list in [
+            &tq.monotonic_timer_list,
+            &tq.boot_timer_list,
+            &tq.deferrable_monotonic_timer_list,
+            &tq.deferrable_boot_timer_list,
+        ] {
+            while TimerQueue::list_mut(list, token).pop_front().is_some() {}
+        }
+    }
+
+    /// Verifies deferrable list separation, no waking coalescing, and independent waking deadlines.
+    #[test]
+    fn deferrable_timers_separate_queues_and_deadlines() {
+        stack_pin_init!(let timer_queue = TimerQueue::init());
+        let timer_queue = timer_queue.into_ref();
+        stack_pin_init!(let def_boot = Timer::init_deferrable(ZX_CLOCK_BOOT));
+        let def_boot = def_boot.into_ref();
+        stack_pin_init!(let wake_boot = Timer::init(ZX_CLOCK_BOOT));
+        let wake_boot = wake_boot.into_ref();
+
+        let _cleanup = zr::defer(|| {
+            ksync::lock!(let mut guard = TimerLock::lock(source_tag!()));
+            drain_all_lists(&timer_queue, guard.as_mut().token_mut());
+        });
+
+        let both = current_mono_and_boot_time();
+        let now_boot = both.boot_time.0;
+        let def_time = InstantBoot(now_boot + zx_msec(1_000));
+        let wake_time = InstantBoot(now_boot + zx_msec(5_000));
+        let preempt_time = InstantMono(both.mono_time.0 + zx_msec(4_000));
+        let def_ticks = TimerQueue::convert_boot_time_to_raw_ticks(def_time);
+        let wake_ticks = TimerQueue::convert_boot_time_to_raw_ticks(wake_time);
+        let preempt_ticks = unwrap_some!(
+            TimerQueue::convert_monotonic_time_to_raw_ticks(preempt_time),
+            "monotonic clock running during unittest"
+        );
+
+        let (
+            all_after_def,
+            waking_after_def,
+            wake_scheduled,
+            wake_slack,
+            all_after_wake,
+            waking_after_wake,
+            all_locked,
+            waking_locked,
+            all_emptied,
+            waking_emptied,
+            emptied_set,
+            emptied_stopped,
+            all_preempt,
+            waking_preempt,
+            all_preempt_locked,
+            waking_preempt_locked,
+            preempt_set,
+            preempt_stopped,
+            all_raised,
+            waking_raised,
+            raised_set,
+            raised_stopped,
+            all_fully_empty,
+            waking_fully_empty,
+            empty_set,
+            empty_stopped,
+        ) = {
+            let _irq_guard = InterruptDisableGuard::new();
+            let _restore_hw = zr::defer(|| {
+                // SAFETY: Running on the owning CPU with interrupts still disabled.
+                unsafe { PerCpu::get_current().timer_queue.rearm_platform_timer_from_cache() };
+            });
+            ksync::lock!(let mut guard = TimerLock::lock_policy::<NoIrqSavePolicy>(source_tag!()));
+            let token = guard.as_mut().token_mut();
+
+            // Insert a deferrable boot timer at +1 s, then a waking boot timer at +5 s with huge
+            // early slack that overlaps +1 s. Separate lists prevent waking from coalescing early
+            // onto the deferrable timer.
+            def_boot.scheduled_time(token).set(InstantUnknown(def_time.0));
+            // SAFETY: `def_boot` is stack-pinned, unlinked by `_cleanup`, and not in any list.
+            unsafe {
+                timer_queue.insert(
+                    token,
+                    &def_boot,
+                    InstantUnknown(def_time.0),
+                    InstantUnknown(def_time.0),
+                );
+            }
+            // SAFETY: Isolated `timer_queue`, interrupts disabled, and `_restore_hw` restores HW.
+            let (all_after_def, waking_after_def) = unsafe {
+                timer_queue.update_platform_timer_boot(def_time, TimerWakeup::Deferrable);
+                (timer_queue.next_timer_deadline(), timer_queue.next_waking_timer_deadline())
+            };
+
+            wake_boot.scheduled_time(token).set(InstantUnknown(wake_time.0));
+            // SAFETY: `wake_boot` is stack-pinned, unlinked by `_cleanup`, and not in any list.
+            unsafe {
+                timer_queue.insert(
+                    token,
+                    &wake_boot,
+                    InstantUnknown(now_boot),
+                    InstantUnknown(wake_time.0),
+                );
+            }
+            let wake_scheduled = wake_boot.scheduled_time(token).get().0;
+            let wake_slack = wake_boot.slack(token).get().0;
+
+            // Lowering waking deadline at +5 s behind the +1 s deferrable head must lower
+            // `next_waking_timer_deadline` independently while keeping `next_timer_deadline` at
+            // +1 s.
+            // SAFETY: Isolated `timer_queue`, interrupts disabled, and `_restore_hw` restores HW.
+            let (all_after_wake, waking_after_wake) = unsafe {
+                timer_queue.update_platform_timer_boot(wake_time, TimerWakeup::Waking);
+                (timer_queue.next_timer_deadline(), timer_queue.next_waking_timer_deadline())
+            };
+
+            // Recomputing via `update_platform_timer_locked` matches both cached deadlines, and
+            // emptying the waking list restores `next_waking_timer_deadline` to `ZX_TIME_INFINITE`
+            // while skipping the hardware write (`IfChanged`) because `next_timer_deadline` stays
+            // at `def_ticks`.
+            // SAFETY: Same as above.
+            let (all_locked, waking_locked) = unsafe {
+                timer_queue.update_platform_timer_locked(token, PlatformTimerWrite::Always);
+                (timer_queue.next_timer_deadline(), timer_queue.next_waking_timer_deadline())
+            };
+
+            let _ = TimerQueue::list_mut(&timer_queue.boot_timer_list, token).pop_front();
+            let mut emptied_set = None;
+            let mut emptied_stopped = false;
+            // SAFETY: Same as above.
+            let (all_emptied, waking_emptied) = unsafe {
+                timer_queue.update_platform_timer_locked_with(
+                    token,
+                    PlatformTimerWrite::IfChanged,
+                    |ticks| emptied_set = Some(ticks),
+                    || emptied_stopped = true,
+                );
+                (timer_queue.next_timer_deadline(), timer_queue.next_waking_timer_deadline())
+            };
+
+            // Arming preemption behind the +1 s deferrable head lowers `next_waking_timer_deadline`
+            // independently, and `PlatformTimerWrite::Always` still programs hardware even when
+            // `next_timer_deadline` is unchanged.
+            // SAFETY: Same as above.
+            let (all_preempt, waking_preempt) = unsafe {
+                timer_queue.preempt_reset(preempt_time);
+                (timer_queue.next_timer_deadline(), timer_queue.next_waking_timer_deadline())
+            };
+            let mut preempt_set = None;
+            let mut preempt_stopped = false;
+            // SAFETY: Same as above.
+            let (all_preempt_locked, waking_preempt_locked) = unsafe {
+                timer_queue.update_platform_timer_locked_with(
+                    token,
+                    PlatformTimerWrite::Always,
+                    |ticks| preempt_set = Some(ticks),
+                    || preempt_stopped = true,
+                );
+                (timer_queue.next_timer_deadline(), timer_queue.next_waking_timer_deadline())
+            };
+
+            // Removing the earlier deferrable head while preemption remains armed changes the
+            // overall deadline to `preempt_ticks`, so `IfChanged` must reprogram hardware.
+            let _ =
+                TimerQueue::list_mut(&timer_queue.deferrable_boot_timer_list, token).pop_front();
+            let mut raised_set = None;
+            let mut raised_stopped = false;
+            // SAFETY: Same as above.
+            let (all_raised, waking_raised) = unsafe {
+                timer_queue.update_platform_timer_locked_with(
+                    token,
+                    PlatformTimerWrite::IfChanged,
+                    |ticks| raised_set = Some(ticks),
+                    || raised_stopped = true,
+                );
+                (timer_queue.next_timer_deadline(), timer_queue.next_waking_timer_deadline())
+            };
+
+            // Clearing preemption then drives the all-empty path, invoking `stop` (not
+            // `set_oneshot`) and resetting both caches to `ZX_TIME_INFINITE`.
+            let mut empty_set = None;
+            let mut empty_stopped = false;
+            // SAFETY: Same as above.
+            let (all_fully_empty, waking_fully_empty) = unsafe {
+                timer_queue.set_preempt_timer_deadline(InstantMono::INFINITE);
+                timer_queue.update_platform_timer_locked_with(
+                    token,
+                    PlatformTimerWrite::IfChanged,
+                    |ticks| empty_set = Some(ticks),
+                    || empty_stopped = true,
+                );
+                (timer_queue.next_timer_deadline(), timer_queue.next_waking_timer_deadline())
+            };
+
+            (
+                all_after_def,
+                waking_after_def,
+                wake_scheduled,
+                wake_slack,
+                all_after_wake,
+                waking_after_wake,
+                all_locked,
+                waking_locked,
+                all_emptied,
+                waking_emptied,
+                emptied_set,
+                emptied_stopped,
+                all_preempt,
+                waking_preempt,
+                all_preempt_locked,
+                waking_preempt_locked,
+                preempt_set,
+                preempt_stopped,
+                all_raised,
+                waking_raised,
+                raised_set,
+                raised_stopped,
+                all_fully_empty,
+                waking_fully_empty,
+                empty_set,
+                empty_stopped,
+            )
+        };
+        expect_eq!(all_after_def, def_ticks);
+        expect_eq!(waking_after_def, ZX_TIME_INFINITE);
+        expect_eq!(wake_scheduled, wake_time.0);
+        expect_eq!(wake_slack, 0);
+        expect_eq!(all_after_wake, def_ticks);
+        expect_eq!(waking_after_wake, wake_ticks);
+        expect_eq!(all_locked, def_ticks);
+        expect_eq!(waking_locked, wake_ticks);
+        expect_eq!(all_emptied, def_ticks);
+        expect_eq!(waking_emptied, ZX_TIME_INFINITE);
+        expect_true!(emptied_set.is_none());
+        expect_false!(emptied_stopped);
+        expect_eq!(all_preempt, def_ticks);
+        expect_eq!(waking_preempt, preempt_ticks);
+        expect_eq!(all_preempt_locked, def_ticks);
+        expect_eq!(waking_preempt_locked, preempt_ticks);
+        expect_eq!(unwrap_some!(preempt_set), def_ticks);
+        expect_false!(preempt_stopped);
+        expect_eq!(all_raised, preempt_ticks);
+        expect_eq!(waking_raised, preempt_ticks);
+        expect_eq!(unwrap_some!(raised_set), preempt_ticks);
+        expect_false!(raised_stopped);
+        expect_eq!(all_fully_empty, ZX_TIME_INFINITE);
+        expect_eq!(waking_fully_empty, ZX_TIME_INFINITE);
+        expect_true!(empty_set.is_none());
+        expect_true!(empty_stopped);
+    }
+
+    /// Verifies live deferrable timers fire, cancel cleanly, and migrate on `transition_off_cpu`.
+    #[test]
+    fn deferrable_timer_fires_cancels_and_transitions_off_cpu() {
+        // 1. Live deferrable boot timer fires normally on an active CPU. Pin affinity so the
+        //    thread's waking sleep timer keeps waking the CPU that owns `def_timer` even under
+        //    governed deep idle.
+        // SAFETY: Called from normal kernel unittest thread context with no spinlocks held.
+        let orig_affinity = unsafe { ThreadPtr::current().get_cpu_affinity() };
+        let _restore_affinity = zr::defer(move || {
+            // SAFETY: Restores the original CPU affinity on exit.
+            let _ = unsafe { ThreadPtr::current().set_cpu_affinity(orig_affinity) };
+        });
+        let pin_cpu = {
+            let _ap = AutoPreemptDisabler::new();
+            curr_cpu_num()
+        };
+        // SAFETY: `pin_cpu` is online and no spinlocks are held.
+        let _ = unsafe { ThreadPtr::current().set_cpu_affinity(cpu_num_to_mask(pin_cpu)) };
+
+        let fired = AtomicBool::new(false);
+        unsafe extern "C" fn mark_fired(_timer: *mut Timer, _now: i64, arg: *mut c_void) {
+            // SAFETY: `arg` points to `fired` on this test's stack, which stays live until
+            // `def_timer.cancel()` returns.
+            unsafe { &*arg.cast::<AtomicBool>() }.store(true, Ordering::Release);
+        }
+        stack_pin_init!(let def_timer = Timer::init_deferrable(ZX_CLOCK_BOOT));
+        let def_timer = def_timer.into_ref();
+        let deadline = Deadline::after_boot(DurationBoot(zx_msec(2)), TimerSlack::none());
+        // SAFETY: `def_timer` is stack-pinned and canceled before exit; `fired` stays live until
+        // `cancel()` completes.
+        unsafe {
+            def_timer.set_deadline(&deadline, mark_fired, ptr::from_ref(&fired).cast_mut().cast());
+        }
+        let wait_deadline = current_boot_time().0.saturating_add(zx_msec(500));
+        while !fired.load(Ordering::Acquire) && current_boot_time().0 < wait_deadline {
+            let _ = sleep_relative(DurationMono::from_millis(1));
+        }
+        let _ = def_timer.cancel();
+        assert_true!(fired.load(Ordering::Acquire));
+
+        // 2. Arming deferrable monotonic/boot timers via `set_oneshot` must lower only
+        //    `next_timer_deadline` (not `next_waking_timer_deadline`), and canceling the earliest
+        //    waking or deferrable timer immediately recomputes both cached deadlines.
+        stack_pin_init!(let cancel_wake = Timer::init(ZX_CLOCK_BOOT));
+        let cancel_wake = cancel_wake.into_ref();
+        stack_pin_init!(let cancel_def_mono = Timer::init_deferrable(ZX_CLOCK_MONOTONIC));
+        let cancel_def_mono = cancel_def_mono.into_ref();
+        stack_pin_init!(let cancel_def = Timer::init_deferrable(ZX_CLOCK_BOOT));
+        let cancel_def = cancel_def.into_ref();
+        let def_mono_ticks = unwrap_some!(
+            TimerQueue::convert_monotonic_time_to_raw_ticks(InstantMono(zx_msec(1))),
+            "monotonic clock running during unittest"
+        );
+        let def_ticks = TimerQueue::convert_boot_time_to_raw_ticks(InstantBoot(zx_msec(1)));
+        let (
+            def_mono_canceled,
+            waking_init,
+            waking_after_def_mono,
+            all_after_def_mono,
+            waking_before_def_boot,
+            waking_after_def_boot,
+            all_after_def_boot,
+            wake_canceled,
+            def_canceled,
+            waking_before,
+            waking_after,
+            all_after,
+            all_after_def_cancel,
+        ) = {
+            let _ap = AutoPreemptDisabler::new();
+            let _irq_guard = InterruptDisableGuard::new();
+            let tq = &PerCpu::get_current().timer_queue;
+            // Use `zx_msec(1)` and `0` while interrupts are disabled so each test timer becomes
+            // the earliest head ahead of all live timers without firing.
+            // SAFETY: Running on the owning CPU with interrupts disabled.
+            let waking_init = unsafe { tq.next_waking_timer_deadline() };
+            // SAFETY: `cancel_def_mono` is stack-pinned and canceled below before dropping.
+            unsafe { cancel_def_mono.set_oneshot(zx_msec(1), noop_cb, ptr::null_mut()) };
+            // SAFETY: Running on the owning CPU with interrupts disabled.
+            let (waking_after_def_mono, all_after_def_mono) =
+                unsafe { (tq.next_waking_timer_deadline(), tq.next_timer_deadline()) };
+            let def_mono_canceled = cancel_def_mono.cancel();
+
+            // SAFETY: Running on the owning CPU with interrupts disabled.
+            let waking_before_def_boot = unsafe { tq.next_waking_timer_deadline() };
+            // SAFETY: `cancel_def` is stack-pinned and canceled below before dropping.
+            unsafe { cancel_def.set_oneshot(zx_msec(1), noop_cb, ptr::null_mut()) };
+            // SAFETY: Running on the owning CPU with interrupts disabled.
+            let (waking_after_def_boot, all_after_def_boot) =
+                unsafe { (tq.next_waking_timer_deadline(), tq.next_timer_deadline()) };
+
+            // SAFETY: `cancel_wake` is stack-pinned and canceled below before dropping.
+            unsafe { cancel_wake.set_oneshot(0, noop_cb, ptr::null_mut()) };
+            // SAFETY: Running on the owning CPU with interrupts disabled.
+            let waking_before = unsafe { tq.next_waking_timer_deadline() };
+            let wake_canceled = cancel_wake.cancel();
+            // SAFETY: Running on the owning CPU with interrupts disabled.
+            let (waking_after, all_after) =
+                unsafe { (tq.next_waking_timer_deadline(), tq.next_timer_deadline()) };
+            let def_canceled = cancel_def.cancel();
+            // SAFETY: Running on the owning CPU with interrupts disabled.
+            let all_after_def_cancel = unsafe { tq.next_timer_deadline() };
+            (
+                def_mono_canceled,
+                waking_init,
+                waking_after_def_mono,
+                all_after_def_mono,
+                waking_before_def_boot,
+                waking_after_def_boot,
+                all_after_def_boot,
+                wake_canceled,
+                def_canceled,
+                waking_before,
+                waking_after,
+                all_after,
+                all_after_def_cancel,
+            )
+        };
+        expect_true!(def_mono_canceled);
+        expect_eq!(waking_after_def_mono, waking_init);
+        expect_eq!(all_after_def_mono, def_mono_ticks);
+        expect_eq!(waking_after_def_boot, waking_before_def_boot);
+        expect_eq!(all_after_def_boot, def_ticks);
+        expect_true!(wake_canceled);
+        expect_true!(def_canceled);
+        expect_gt!(waking_after, waking_before);
+        expect_eq!(all_after, def_ticks);
+        expect_lt!(all_after, waking_after);
+        expect_gt!(all_after_def_cancel, def_ticks);
+
+        // 3. `transition_off_cpu` migrates waking and deferrable (boot + monotonic) timers into
+        //    the destination's corresponding lists and resets all three deadlines on `source`.
+        stack_pin_init!(let src = TimerQueue::init());
+        let src = src.into_ref();
+        stack_pin_init!(let dst = TimerQueue::init());
+        let dst = dst.into_ref();
+        stack_pin_init!(let src_def_boot = Timer::init_deferrable(ZX_CLOCK_BOOT));
+        let src_def_boot = src_def_boot.into_ref();
+        stack_pin_init!(let src_def_mono = Timer::init_deferrable(ZX_CLOCK_MONOTONIC));
+        let src_def_mono = src_def_mono.into_ref();
+        stack_pin_init!(let src_wake = Timer::init(ZX_CLOCK_MONOTONIC));
+        let src_wake = src_wake.into_ref();
+
+        let _cleanup = zr::defer(|| {
+            ksync::lock!(let mut guard = TimerLock::lock(source_tag!()));
+            let token = guard.as_mut().token_mut();
+            drain_all_lists(&src, token);
+            drain_all_lists(&dst, token);
+        });
+
+        let both = current_mono_and_boot_time();
+        // Schedule `def_mono_when` earlier than `def_boot_when` so `dst.next_timer_deadline`
+        // directly proves `transition_off_cpu` propagates the deferrable monotonic list head.
+        let def_mono_when = InstantMono(both.mono_time.0 + zx_msec(1_000));
+        let def_boot_when = InstantBoot(both.boot_time.0 + zx_msec(2_000));
+        let wake_when = InstantMono(both.mono_time.0 + zx_msec(5_000));
+        let def_mono_ticks = unwrap_some!(
+            TimerQueue::convert_monotonic_time_to_raw_ticks(def_mono_when),
+            "monotonic clock running during unittest"
+        );
+        let wake_ticks = unwrap_some!(
+            TimerQueue::convert_monotonic_time_to_raw_ticks(wake_when),
+            "monotonic clock running during unittest"
+        );
+
+        let (
+            src_all,
+            src_waking,
+            src_preempt,
+            dst_all,
+            dst_waking,
+            src_lists_empty,
+            dst_lists_match,
+        ) = {
+            let _irq_guard = InterruptDisableGuard::new();
+            let _restore_hw = zr::defer(|| {
+                // SAFETY: Running on the owning CPU with interrupts still disabled.
+                unsafe { PerCpu::get_current().timer_queue.rearm_platform_timer_from_cache() };
+            });
+            {
+                ksync::lock!(
+                    let mut guard = TimerLock::lock_policy::<NoIrqSavePolicy>(source_tag!())
+                );
+                let token = guard.as_mut().token_mut();
+                src_def_boot.scheduled_time(token).set(InstantUnknown(def_boot_when.0));
+                src_def_mono.scheduled_time(token).set(InstantUnknown(def_mono_when.0));
+                src_wake.scheduled_time(token).set(InstantUnknown(wake_when.0));
+                // SAFETY: Timers are stack-pinned, not in any list, and unlinked by `_cleanup`.
+                unsafe {
+                    src.insert(
+                        token,
+                        &src_def_boot,
+                        InstantUnknown(def_boot_when.0),
+                        InstantUnknown(def_boot_when.0),
+                    );
+                    src.insert(
+                        token,
+                        &src_def_mono,
+                        InstantUnknown(def_mono_when.0),
+                        InstantUnknown(def_mono_when.0),
+                    );
+                    src.insert(
+                        token,
+                        &src_wake,
+                        InstantUnknown(wake_when.0),
+                        InstantUnknown(wake_when.0),
+                    );
+                    src.set_preempt_timer_deadline(wake_when);
+                    src.set_next_timer_deadline(def_mono_ticks);
+                    src.set_next_waking_timer_deadline(wake_ticks);
+                }
+            }
+            // SAFETY: `src` and `dst` are distinct isolated test queues with interrupts disabled,
+            // and `_restore_hw` restores the current CPU's hardware comparator before IRQs enable.
+            let (src_all, src_waking, src_preempt, dst_all, dst_waking) = unsafe {
+                dst.transition_off_cpu(&src);
+                (
+                    src.next_timer_deadline(),
+                    src.next_waking_timer_deadline(),
+                    src.preempt_timer_deadline(),
+                    dst.next_timer_deadline(),
+                    dst.next_waking_timer_deadline(),
+                )
+            };
+            let (src_lists_empty, dst_lists_match) = {
+                ksync::lock!(
+                    let mut guard = TimerLock::lock_policy::<NoIrqSavePolicy>(source_tag!())
+                );
+                let token = guard.as_mut().token_mut();
+                let src_empty = TimerQueue::list(&src.monotonic_timer_list, token).is_empty()
+                    && TimerQueue::list(&src.boot_timer_list, token).is_empty()
+                    && TimerQueue::list(&src.deferrable_monotonic_timer_list, token).is_empty()
+                    && TimerQueue::list(&src.deferrable_boot_timer_list, token).is_empty();
+                let dst_ok = TimerQueue::list(&dst.monotonic_timer_list, token)
+                    .front()
+                    .is_some_and(|t| ptr::eq(t, src_wake.get_ref()))
+                    && TimerQueue::list(&dst.deferrable_monotonic_timer_list, token)
+                        .front()
+                        .is_some_and(|t| ptr::eq(t, src_def_mono.get_ref()))
+                    && TimerQueue::list(&dst.deferrable_boot_timer_list, token)
+                        .front()
+                        .is_some_and(|t| ptr::eq(t, src_def_boot.get_ref()));
+                (src_empty, dst_ok)
+            };
+            (
+                src_all,
+                src_waking,
+                src_preempt,
+                dst_all,
+                dst_waking,
+                src_lists_empty,
+                dst_lists_match,
+            )
+        };
+        expect_eq!(src_all, ZX_TIME_INFINITE);
+        expect_eq!(src_waking, ZX_TIME_INFINITE);
+        expect_eq!(src_preempt.0, InstantMono::INFINITE.0);
+        expect_eq!(dst_all, def_mono_ticks);
+        expect_eq!(dst_waking, wake_ticks);
+        expect_true!(src_lists_empty);
+        expect_true!(dst_lists_match);
+    }
+
+    /// Verifies lockup timer deferral, waking-before-deferrable tick order, and deferrable re-arm.
+    #[test]
+    fn deferrable_monotonic_tick_order_and_rearm() {
+        // 1. Verify `PerCpu::lockup_detector_timer` is configured as deferrable.
+        {
+            let _ap = AutoPreemptDisabler::new();
+            expect_true!(
+                PerCpu::get_current().lockup_detector_timer.wakeup == TimerWakeup::Deferrable
+            );
+        }
+
+        // 2. Verify `TimerQueue::tick` services waking lists (monotonic + boot) before deferrable
+        //    lists (monotonic + boot) even when deferrable deadlines are earlier, and that
+        //    `set_oneshot_or_rearm` from a deferrable callback keeps the timer on its deferrable
+        //    list without lowering `next_waking_timer_deadline`.
+        struct OrderRecorder {
+            next_seq: AtomicU32,
+            wake_mono_seq: AtomicU32,
+            wake_boot_seq: AtomicU32,
+            def_mono_seq: AtomicU32,
+            def_boot_seq: AtomicU32,
+            rearm_deadline: i64,
+        }
+
+        unsafe extern "C" fn record_wake_mono(_t: *mut Timer, _now: i64, arg: *mut c_void) {
+            // SAFETY: `arg` points to `OrderRecorder` on this test's stack.
+            let rec = unsafe { &*arg.cast::<OrderRecorder>() };
+            rec.wake_mono_seq
+                .store(rec.next_seq.fetch_add(1, Ordering::Relaxed) + 1, Ordering::Relaxed);
+        }
+        unsafe extern "C" fn record_wake_boot(_t: *mut Timer, _now: i64, arg: *mut c_void) {
+            // SAFETY: `arg` points to `OrderRecorder` on this test's stack.
+            let rec = unsafe { &*arg.cast::<OrderRecorder>() };
+            rec.wake_boot_seq
+                .store(rec.next_seq.fetch_add(1, Ordering::Relaxed) + 1, Ordering::Relaxed);
+        }
+        unsafe extern "C" fn record_def_mono(_t: *mut Timer, _now: i64, arg: *mut c_void) {
+            // SAFETY: `arg` points to `OrderRecorder` on this test's stack.
+            let rec = unsafe { &*arg.cast::<OrderRecorder>() };
+            rec.def_mono_seq
+                .store(rec.next_seq.fetch_add(1, Ordering::Relaxed) + 1, Ordering::Relaxed);
+        }
+        unsafe extern "C" fn record_def_boot_and_rearm(t: *mut Timer, _now: i64, arg: *mut c_void) {
+            // SAFETY: `arg` points to `OrderRecorder` on this test's stack and `t` is pinned.
+            let rec = unsafe { &*arg.cast::<OrderRecorder>() };
+            rec.def_boot_seq
+                .store(rec.next_seq.fetch_add(1, Ordering::Relaxed) + 1, Ordering::Relaxed);
+            // SAFETY: `t` is pinned on this test's stack and unlinked by `_cleanup`.
+            let timer_pin = unsafe { Pin::new_unchecked(&*t) };
+            // SAFETY: `t` is currently firing (`active_cpu != INVALID_CPU`), remains pinned,
+            // initialized, live, and free of `&mut Timer`/`Pin<&mut Timer>` aliases until
+            // `_cleanup` calls `def_boot.cancel()` outside this callback, no concurrent
+            // `set_deadline`/`set_oneshot`/`cancel` runs on `t`, and `(noop_cb, null)` is sound to
+            // invoke in interrupt context (leaves interrupts disabled, holds no locks, does not
+            // unwind, and does not touch `t` or `arg`).
+            unsafe {
+                timer_pin.set_oneshot_or_rearm(rec.rearm_deadline, noop_cb, ptr::null_mut());
+            }
+        }
+
+        let both = current_mono_and_boot_time();
+        // Schedule `future_mono_when` (+1 h) earlier than `rearm_boot_when` (+2 h) so `all_after`
+        // proves `update_platform_timer_locked` propagates `deferrable_monotonic_timer_list`
+        // without risking early expiration on slow QEMU runs.
+        let future_mono_when = InstantMono(both.mono_time.0 + zx_hour(1));
+        let future_mono_ticks = unwrap_some!(
+            TimerQueue::convert_monotonic_time_to_raw_ticks(future_mono_when),
+            "monotonic clock running during unittest"
+        );
+        let rearm_boot_when = InstantBoot(both.boot_time.0 + zx_hour(2));
+
+        let recorder = OrderRecorder {
+            next_seq: AtomicU32::new(0),
+            wake_mono_seq: AtomicU32::new(0),
+            wake_boot_seq: AtomicU32::new(0),
+            def_mono_seq: AtomicU32::new(0),
+            def_boot_seq: AtomicU32::new(0),
+            rearm_deadline: rearm_boot_when.0,
+        };
+        let rec_ptr = ptr::from_ref(&recorder).cast_mut().cast();
+
+        stack_pin_init!(let tq = TimerQueue::init());
+        let tq = tq.into_ref();
+        stack_pin_init!(let wake_mono = Timer::init(ZX_CLOCK_MONOTONIC));
+        let wake_mono = wake_mono.into_ref();
+        stack_pin_init!(let wake_boot = Timer::init(ZX_CLOCK_BOOT));
+        let wake_boot = wake_boot.into_ref();
+        stack_pin_init!(let def_mono = Timer::init_deferrable(ZX_CLOCK_MONOTONIC));
+        let def_mono = def_mono.into_ref();
+        stack_pin_init!(let def_boot = Timer::init_deferrable(ZX_CLOCK_BOOT));
+        let def_boot = def_boot.into_ref();
+        stack_pin_init!(let future_def_mono = Timer::init_deferrable(ZX_CLOCK_MONOTONIC));
+        let future_def_mono = future_def_mono.into_ref();
+
+        let _cleanup = zr::defer(|| {
+            // Cancel `def_boot` outside its callback before dropping it to uphold
+            // `set_oneshot_or_rearm`'s `# Safety` contract, then drain all four lists of `tq`.
+            let _ = def_boot.cancel();
+            ksync::lock!(let mut guard = TimerLock::lock(source_tag!()));
+            drain_all_lists(&tq, guard.as_mut().token_mut());
+        });
+
+        let (all_after, waking_after, boot_empty, def_boot_has_rearmed, def_mono_has_future) = {
+            let _ap = AutoPreemptDisabler::new();
+            let _irq_guard = InterruptDisableGuard::new();
+            let _restore_hw = zr::defer(|| {
+                // SAFETY: Running on the owning CPU with interrupts still disabled.
+                unsafe { PerCpu::get_current().timer_queue.rearm_platform_timer_from_cache() };
+            });
+            {
+                ksync::lock!(
+                    let mut guard = TimerLock::lock_policy::<NoIrqSavePolicy>(source_tag!())
+                );
+                let token = guard.as_mut().token_mut();
+                // Arm deferrable timers earlier (`now - 10 ms`) than waking timers (`now - 1 ms`)
+                // to prove waking lists still dispatch before deferrable lists.
+                let due_wake_mono = InstantUnknown(both.mono_time.0 - zx_msec(1));
+                let due_wake_boot = InstantUnknown(both.boot_time.0 - zx_msec(1));
+                let due_def_mono = InstantUnknown(both.mono_time.0 - zx_msec(10));
+                let due_def_boot = InstantUnknown(both.boot_time.0 - zx_msec(10));
+                let future_def = InstantUnknown(future_mono_when.0);
+
+                for (t, dl, cb, arg) in [
+                    (&wake_mono, due_wake_mono, record_wake_mono as Callback, rec_ptr),
+                    (&wake_boot, due_wake_boot, record_wake_boot as Callback, rec_ptr),
+                    (&def_mono, due_def_mono, record_def_mono as Callback, rec_ptr),
+                    (&def_boot, due_def_boot, record_def_boot_and_rearm as Callback, rec_ptr),
+                    (&future_def_mono, future_def, noop_cb as Callback, ptr::null_mut()),
+                ] {
+                    t.scheduled_time(token).set(dl);
+                    t.callback.store(Some(cb), Ordering::Relaxed);
+                    t.arg.store(arg, Ordering::Relaxed);
+                    // SAFETY: Timers are stack-pinned, not in any list, and unlinked by `_cleanup`.
+                    unsafe { tq.insert(token, t, dl, dl) };
+                }
+            }
+            // SAFETY: Isolated `tq` with interrupts disabled and `_restore_hw` restoring hardware.
+            unsafe { tq.tick(curr_cpu_num()) };
+            // SAFETY: Isolated `tq` with interrupts disabled.
+            let (all_after, waking_after) =
+                unsafe { (tq.next_timer_deadline(), tq.next_waking_timer_deadline()) };
+            let (boot_empty, def_boot_has_rearmed, def_mono_has_future) = {
+                ksync::lock!(
+                    let mut guard = TimerLock::lock_policy::<NoIrqSavePolicy>(source_tag!())
+                );
+                let token = guard.as_mut().token_mut();
+                (
+                    TimerQueue::list(&tq.boot_timer_list, token).is_empty(),
+                    TimerQueue::list(&tq.deferrable_boot_timer_list, token)
+                        .front()
+                        .is_some_and(|t| ptr::eq(t, def_boot.get_ref())),
+                    TimerQueue::list(&tq.deferrable_monotonic_timer_list, token)
+                        .front()
+                        .is_some_and(|t| ptr::eq(t, future_def_mono.get_ref())),
+                )
+            };
+            (all_after, waking_after, boot_empty, def_boot_has_rearmed, def_mono_has_future)
+        };
+
+        let wm = recorder.wake_mono_seq.load(Ordering::Relaxed);
+        let wb = recorder.wake_boot_seq.load(Ordering::Relaxed);
+        let dm = recorder.def_mono_seq.load(Ordering::Relaxed);
+        let db = recorder.def_boot_seq.load(Ordering::Relaxed);
+        expect_true!(wm != 0 && wb != 0 && dm != 0 && db != 0);
+        expect_eq!(recorder.next_seq.load(Ordering::Relaxed), 4);
+        expect_lt!(wm.max(wb), dm.min(db));
+        expect_eq!(waking_after, ZX_TIME_INFINITE);
+        expect_eq!(all_after, future_mono_ticks);
+        expect_true!(boot_empty);
+        expect_true!(def_boot_has_rearmed);
+        expect_true!(def_mono_has_future);
     }
 }

@@ -39,6 +39,7 @@ use core::ops::Deref;
 use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, Ordering};
 use fbl::{Recyclable, RefPtr, UninitRecyclable, UniquePtr, pin_make_ref_counted, ref_counted};
+use kalloc::prelude::*;
 use kprint::kprintln;
 use lazy_init::LazyInit;
 use pin_init::{
@@ -46,7 +47,7 @@ use pin_init::{
 };
 use unittest::{
     assert_eq, assert_false, assert_le, assert_lt, assert_true, expect_eq, expect_false, expect_ge,
-    expect_gt, expect_le, expect_lt, expect_ne, expect_true, subtest,
+    expect_gt, expect_le, expect_lt, expect_ne, expect_true, subtest, test_helper,
 };
 use zx_status::Status;
 use zx_types::{zx_duration_mono_t, zx_instant_mono_t};
@@ -214,62 +215,61 @@ impl ThreadEffectiveProfileObserver {
         self.observed_profile = t.snapshot_effective_profile();
     }
 
+    #[test_helper]
     fn verify_expected_effective_profile(&self, eep: &ExpectedEffectiveProfile) -> bool {
-        (subtest!(|eep: &ExpectedEffectiveProfile| {
-            let expected_fair = (eep.base.discipline == SchedDiscipline::Fair)
-                && (eep.ipvs.uncapped_utilization == SchedUtilization::from_raw(0));
-            assert_eq!(expected_fair, self.observed_profile.is_fair());
+        let expected_fair = (eep.base.discipline == SchedDiscipline::Fair)
+            && (eep.ipvs.uncapped_utilization == SchedUtilization::from_raw(0));
+        assert_eq!(expected_fair, self.observed_profile.is_fair());
 
-            if self.observed_profile.is_fair() {
-                let expected = SchedWeight::from(eep.base.fair_weight + eep.ipvs.total_weight);
-                expect_eq!(expected.raw_value(), self.observed_profile.weight.raw_value());
-            } else {
-                let mut effective_utilization = eep.ipvs.uncapped_utilization;
-                let mut effective_deadline = eep.ipvs.min_deadline;
-                let effective_critical = eep.ipvs.critical_count > 0;
+        if self.observed_profile.is_fair() {
+            let expected = SchedWeight::from(eep.base.fair_weight + eep.ipvs.total_weight);
+            expect_eq!(expected.raw_value(), self.observed_profile.weight.raw_value());
+        } else {
+            let mut effective_utilization = eep.ipvs.uncapped_utilization;
+            let mut effective_deadline = eep.ipvs.min_deadline;
+            let effective_critical = eep.ipvs.critical_count > 0;
 
-                if eep.base.discipline == SchedDiscipline::Deadline {
-                    effective_utilization += eep.base.deadline.utilization;
-                    effective_deadline =
-                        core::cmp::min(effective_deadline, eep.base.deadline.deadline_ns);
-                }
-                effective_utilization = core::cmp::min(
-                    effective_utilization,
-                    SchedUtilization::from(ffl::Fixed::from_integer(1)),
-                );
-
-                let effective_capacity =
-                    SchedDuration::from(effective_deadline * effective_utilization);
-                assert_le!(effective_capacity.raw_value(), effective_deadline.raw_value());
-
-                // Rounding can cause differences between expressions that derive capacity
-                // from utilization and deadline and expressions that derive utilization
-                // from capacity and deadline. For this reason, use the constructor that
-                // takes all three values to ensure consistent test comparisons. The two
-                // parameter constructor that derives utilization from the given capacity
-                // and deadline may produce a slightly different utilization value than the
-                // effective utilization value here.
-                let expected = SchedDeadlineParams::with_utilization(
-                    effective_capacity,
-                    effective_deadline,
-                    effective_utilization,
-                );
-
-                expect_eq!(
-                    expected.capacity_ns.raw_value(),
-                    self.observed_profile.deadline().capacity_ns.raw_value()
-                );
-                expect_eq!(
-                    expected.deadline_ns.raw_value(),
-                    self.observed_profile.deadline().deadline_ns.raw_value()
-                );
-                expect_eq!(
-                    expected.utilization.raw_value(),
-                    self.observed_profile.deadline().utilization.raw_value()
-                );
-                expect_eq!(effective_critical, self.observed_profile.critical);
+            if eep.base.discipline == SchedDiscipline::Deadline {
+                effective_utilization += eep.base.deadline.utilization;
+                effective_deadline =
+                    core::cmp::min(effective_deadline, eep.base.deadline.deadline_ns);
             }
-        }))(eep)
+            effective_utilization = core::cmp::min(
+                effective_utilization,
+                SchedUtilization::from(ffl::Fixed::from_integer(1)),
+            );
+
+            let effective_capacity =
+                SchedDuration::from(effective_deadline * effective_utilization);
+            assert_le!(effective_capacity.raw_value(), effective_deadline.raw_value());
+
+            // Rounding can cause differences between expressions that derive capacity
+            // from utilization and deadline and expressions that derive utilization
+            // from capacity and deadline. For this reason, use the constructor that
+            // takes all three values to ensure consistent test comparisons. The two
+            // parameter constructor that derives utilization from the given capacity
+            // and deadline may produce a slightly different utilization value than the
+            // effective utilization value here.
+            let expected = SchedDeadlineParams::with_utilization(
+                effective_capacity,
+                effective_deadline,
+                effective_utilization,
+            );
+
+            expect_eq!(
+                expected.capacity_ns.raw_value(),
+                self.observed_profile.deadline().capacity_ns.raw_value()
+            );
+            expect_eq!(
+                expected.deadline_ns.raw_value(),
+                self.observed_profile.deadline().deadline_ns.raw_value()
+            );
+            expect_eq!(
+                expected.utilization.raw_value(),
+                self.observed_profile.deadline().utilization.raw_value()
+            );
+            expect_eq!(effective_critical, self.observed_profile.critical);
+        }
     }
 }
 
@@ -900,193 +900,180 @@ impl TestThread {
 
     /// Create a thread, setting its entry point and initial profile in
     /// the process, but do not start it yet.
+    #[test_helper]
     fn create(&self, initial_profile: RefPtr<Profile>) -> bool {
-        (subtest!(|initial_profile: RefPtr<Profile>| {
-            assert_true!(self.thread_ptr().is_none());
-            // SAFETY: `self.state()` is checked to be `Initial`, so no worker thread is running.
-            assert_true!(unsafe { (*self.initial_profile.get()).is_none() });
-            assert_eq!(self.state(), TestThreadState::Initial);
+        assert_true!(self.thread_ptr().is_none());
+        // SAFETY: `self.state()` is checked to be `Initial`, so no worker thread is running.
+        assert_true!(unsafe { (*self.initial_profile.get()).is_none() });
+        assert_eq!(self.state(), TestThreadState::Initial);
 
-            // SAFETY: No worker thread exists yet; exclusive access on the test runner thread.
-            unsafe {
-                *self.initial_profile.get() = Some(initial_profile);
-            }
-            // SAFETY: `thread_entry_trampoline` is a valid entry point and `self` remains valid
-            // until the thread is joined or forgotten in `reset`.
-            let created = unsafe {
-                create_with_priority(
-                    c"pi_test_thread".as_ptr(),
-                    Self::thread_entry_trampoline,
-                    core::ptr::from_ref(self).cast_mut().cast(),
-                    DEFAULT_PRIORITY,
-                )
-            };
-            assert_true!(created.is_ok());
-            let thread_ptr = created.unwrap();
-            // SAFETY: No worker thread has been resumed yet.
-            unsafe {
-                *self.thread.get() = Some(thread_ptr);
-            }
-            self.initial_profile().apply(self.thread());
+        // SAFETY: No worker thread exists yet; exclusive access on the test runner thread.
+        unsafe {
+            *self.initial_profile.get() = Some(initial_profile);
+        }
+        // SAFETY: `thread_entry_trampoline` is a valid entry point and `self` remains valid
+        // until the thread is joined or forgotten in `reset`.
+        let created = unsafe {
+            create_with_priority(
+                c"pi_test_thread".as_ptr(),
+                Self::thread_entry_trampoline,
+                core::ptr::from_ref(self).cast_mut().cast(),
+                DEFAULT_PRIORITY,
+            )
+        };
+        assert_true!(created.is_ok());
+        let thread_ptr = created.unwrap();
+        // SAFETY: No worker thread has been resumed yet.
+        unsafe {
+            *self.thread.get() = Some(thread_ptr);
+        }
+        self.initial_profile().apply(self.thread());
 
-            self.set_state(TestThreadState::Created);
-        }))(initial_profile)
+        self.set_state(TestThreadState::Created);
     }
 
     /// Start the thread, have it do nothing but wait to be allowed to exit.
+    #[test_helper]
     fn do_stall(&self) -> bool {
-        (subtest!(|this: &Self| {
-            assert_eq!(this.state(), TestThreadState::Created);
-            // SAFETY: The worker thread has not been resumed yet (`state == Created`).
-            assert_false!(unsafe { (*this.op.get()).is_some() });
+        assert_eq!(self.state(), TestThreadState::Created);
+        // SAFETY: The worker thread has not been resumed yet (`state == Created`).
+        assert_false!(unsafe { (*self.op.get()).is_some() });
 
-            // SAFETY: The worker thread has not been resumed yet, and the closure captures
-            // nothing.
-            unsafe {
-                (*this.op.get()).set(|| {});
-            }
+        // SAFETY: The worker thread has not been resumed yet, and the closure captures
+        // nothing.
+        unsafe {
+            (*self.op.get()).set(|| {});
+        }
 
-            this.set_state(TestThreadState::WaitingToStart);
-            // SAFETY: `this.thread_ptr()` was created in `create` and has not been resumed yet.
-            unsafe { this.thread_ptr().unwrap().resume() };
+        self.set_state(TestThreadState::WaitingToStart);
+        // SAFETY: `self.thread_ptr()` was created in `create` and has not been resumed yet.
+        unsafe { self.thread_ptr().unwrap().resume() };
 
-            assert_true!(this.wait_for(TestThreadCondition::Blocked));
-        }))(self)
+        assert_true!(self.wait_for(TestThreadCondition::Blocked));
     }
 
     /// Start the thread and have it block on a standard wait queue.
+    #[test_helper]
     fn block_on_wait_queue(&self, wq: &WaitQueue, relative_timeout: DurationMono) -> bool {
-        (subtest!(|this: &Self, wq: &WaitQueue, relative_timeout: DurationMono| {
-            assert_eq!(this.state(), TestThreadState::Created);
-            // SAFETY: The worker thread has not been resumed yet (`state == Created`).
-            assert_false!(unsafe { (*this.op.get()).is_some() });
+        assert_eq!(self.state(), TestThreadState::Created);
+        // SAFETY: The worker thread has not been resumed yet (`state == Created`).
+        assert_false!(unsafe { (*self.op.get()).is_some() });
 
-            let op = move || {
-                let timeout = if relative_timeout == DurationMono::INFINITE {
-                    Deadline::infinite()
-                } else {
-                    Deadline::after_mono(
-                        relative_timeout,
-                        crate::kernel::deadline::TimerSlack::none(),
-                    )
-                };
-
-                ChainLockTransaction::until_done(
-                    PREEMPT_DISABLE_AND_IRQ_SAVE_OPTION,
-                    clt_tag!("TestThread::BlockOnWaitQueue (pi_tests)"),
-                    |token| {
-                        // SAFETY: `current_get()` returns a valid pointer to the currently
-                        // executing thread, and `as_chain_lock()` is used here solely to acquire
-                        // both locks in `acquire_both_or_backoff` before adopting them into
-                        // `OwnerGuard`s below.
-                        let (current_thread, acquired) = unsafe {
-                            let current_thread = &*current_get();
-                            let acquired = acquire_both_or_backoff(
-                                current_thread.lock().as_chain_lock(),
-                                wq.lock().as_chain_lock(),
-                                token,
-                            );
-                            (current_thread, acquired)
-                        };
-                        if !acquired {
-                            return TransactionResult::BACKOFF;
-                        }
-                        // SAFETY: Both `current_thread` and `wq` locks were acquired above via
-                        // `acquire_both_or_backoff`.
-                        let (mut current_guard, wq_guard) = unsafe {
-                            (
-                                OwnerGuard::adopt_unchecked(current_thread, token),
-                                OwnerGuard::adopt_unchecked(wq, token),
-                            )
-                        };
-
-                        ChainLockTransaction::finalize(token);
-                        // SAFETY: `current_guard` holds the current running thread's lock,
-                        // `wq_guard` holds `wq`'s lock, and the transaction is finalized.
-                        let _ = unsafe {
-                            WaitQueue::block(
-                                wq_guard,
-                                &mut current_guard.proof(),
-                                &timeout,
-                                Interruptible::Yes,
-                                token,
-                            )
-                        };
-                        current_guard.release();
-                        TransactionResult::DONE
-                    },
-                );
+        let op = move || {
+            let timeout = if relative_timeout == DurationMono::INFINITE {
+                Deadline::infinite()
+            } else {
+                Deadline::after_mono(relative_timeout, crate::kernel::deadline::TimerSlack::none())
             };
-            // SAFETY: The worker thread has not been resumed yet, and `wq` outlives the worker
-            // thread's execution of `op`.
-            unsafe {
-                (*this.op.get()).set(op);
-            }
 
-            this.set_state(TestThreadState::WaitingToStart);
-            // SAFETY: `this.thread_ptr()` was created in `create` and has not been resumed yet.
-            unsafe { this.thread_ptr().unwrap().resume() };
+            ChainLockTransaction::until_done(
+                PREEMPT_DISABLE_AND_IRQ_SAVE_OPTION,
+                clt_tag!("TestThread::BlockOnWaitQueue (pi_tests)"),
+                |token| {
+                    // SAFETY: `current_get()` returns a valid pointer to the currently
+                    // executing thread, and `as_chain_lock()` is used here solely to acquire
+                    // both locks in `acquire_both_or_backoff` before adopting them into
+                    // `OwnerGuard`s below.
+                    let (current_thread, acquired) = unsafe {
+                        let current_thread = &*current_get();
+                        let acquired = acquire_both_or_backoff(
+                            current_thread.lock().as_chain_lock(),
+                            wq.lock().as_chain_lock(),
+                            token,
+                        );
+                        (current_thread, acquired)
+                    };
+                    if !acquired {
+                        return TransactionResult::BACKOFF;
+                    }
+                    // SAFETY: Both `current_thread` and `wq` locks were acquired above via
+                    // `acquire_both_or_backoff`.
+                    let (mut current_guard, wq_guard) = unsafe {
+                        (
+                            OwnerGuard::adopt_unchecked(current_thread, token),
+                            OwnerGuard::adopt_unchecked(wq, token),
+                        )
+                    };
 
-            assert_true!(this.wait_for(TestThreadCondition::Blocked));
-        }))(self, wq, relative_timeout)
+                    ChainLockTransaction::finalize(token);
+                    // SAFETY: `current_guard` holds the current running thread's lock,
+                    // `wq_guard` holds `wq`'s lock, and the transaction is finalized.
+                    let _ = unsafe {
+                        WaitQueue::block(
+                            wq_guard,
+                            &mut current_guard.proof(),
+                            &timeout,
+                            Interruptible::Yes,
+                            token,
+                        )
+                    };
+                    current_guard.release();
+                    TransactionResult::DONE
+                },
+            );
+        };
+        // SAFETY: The worker thread has not been resumed yet, and `wq` outlives the worker
+        // thread's execution of `op`.
+        unsafe {
+            (*self.op.get()).set(op);
+        }
+
+        self.set_state(TestThreadState::WaitingToStart);
+        // SAFETY: `self.thread_ptr()` was created in `create` and has not been resumed yet.
+        unsafe { self.thread_ptr().unwrap().resume() };
+
+        assert_true!(self.wait_for(TestThreadCondition::Blocked));
     }
 
     /// Start the thread and have it block on an owned wait queue, declaring the
     /// specified test thread to be the owner of that queue in the process.
+    #[test_helper]
     fn block_on_owned_wait_queue(
         &self,
         owned_wq: &OwnedWaitQueue,
         owner: Option<&TestThread>,
         relative_timeout: DurationMono,
     ) -> bool {
-        (subtest!(|this: &Self,
-                   owned_wq: &OwnedWaitQueue,
-                   owner: Option<&TestThread>,
-                   relative_timeout: DurationMono| {
-            assert_eq!(this.state(), TestThreadState::Created);
-            // SAFETY: The worker thread has not been resumed yet (`state == Created`).
-            assert_false!(unsafe { (*this.op.get()).is_some() });
+        assert_eq!(self.state(), TestThreadState::Created);
+        // SAFETY: The worker thread has not been resumed yet (`state == Created`).
+        assert_false!(unsafe { (*self.op.get()).is_some() });
 
-            let owner_thrd = owner.map(TestThread::thread);
-            let op = move || {
-                let _eager_resched_disabler = AnnotatedAutoEagerReschedDisabler::new();
-                // SAFETY: Preemption is disabled by `_eager_resched_disabler`.
-                let preempt_disabled = unsafe { PreemptDisabledToken::new() };
+        let owner_thrd = owner.map(TestThread::thread);
+        let op = move || {
+            let _eager_resched_disabler = AnnotatedAutoEagerReschedDisabler::new();
+            // SAFETY: Preemption is disabled by `_eager_resched_disabler`.
+            let preempt_disabled = unsafe { PreemptDisabledToken::new() };
 
-                let timeout = if relative_timeout == DurationMono::INFINITE {
-                    Deadline::infinite()
-                } else {
-                    Deadline::after_mono(
-                        relative_timeout,
-                        crate::kernel::deadline::TimerSlack::none(),
-                    )
-                };
-
-                // SAFETY: `owned_wq` and `owner_thrd` remain valid for the duration of the test,
-                // and preemption is disabled via `preempt_disabled`.
-                let _ = unsafe {
-                    owned_wq.block_and_assign_owner(
-                        &timeout,
-                        owner_thrd,
-                        ResourceOwnership::Normal,
-                        Interruptible::Yes,
-                        &preempt_disabled,
-                    )
-                };
+            let timeout = if relative_timeout == DurationMono::INFINITE {
+                Deadline::infinite()
+            } else {
+                Deadline::after_mono(relative_timeout, crate::kernel::deadline::TimerSlack::none())
             };
 
-            // SAFETY: The worker thread has not been resumed yet, and `owned_wq` and `owner`
-            // remain valid while the worker thread executes `op`.
-            unsafe {
-                (*this.op.get()).set(op);
-            }
+            // SAFETY: `owned_wq` and `owner_thrd` remain valid for the duration of the test,
+            // and preemption is disabled via `preempt_disabled`.
+            let _ = unsafe {
+                owned_wq.block_and_assign_owner(
+                    &timeout,
+                    owner_thrd,
+                    ResourceOwnership::Normal,
+                    Interruptible::Yes,
+                    &preempt_disabled,
+                )
+            };
+        };
 
-            this.set_state(TestThreadState::WaitingToStart);
-            // SAFETY: `this.thread_ptr()` was created in `create` and has not been resumed yet.
-            unsafe { this.thread_ptr().unwrap().resume() };
+        // SAFETY: The worker thread has not been resumed yet, and `owned_wq` and `owner`
+        // remain valid while the worker thread executes `op`.
+        unsafe {
+            (*self.op.get()).set(op);
+        }
 
-            assert_true!(this.wait_for(TestThreadCondition::Blocked));
-        }))(self, owned_wq, owner, relative_timeout)
+        self.set_state(TestThreadState::WaitingToStart);
+        // SAFETY: `self.thread_ptr()` was created in `create` and has not been resumed yet.
+        unsafe { self.thread_ptr().unwrap().resume() };
+
+        assert_true!(self.wait_for(TestThreadCondition::Blocked));
     }
 
     /// Start the thread and run a custom lambda.
@@ -1095,115 +1082,112 @@ impl TestThread {
     ///
     /// Any references captured by `op` must remain valid until the thread finishes running `op`
     /// and is reset/joined.
+    #[test_helper]
     unsafe fn run_op<'a, F>(&self, op: F) -> bool
     where
         F: FnMut() + 'a,
     {
-        let mut op_opt = Some(op);
-        (subtest!(|this: &Self| {
-            assert_eq!(this.state(), TestThreadState::Created);
-            // SAFETY: The worker thread has not been resumed yet (`state == Created`).
-            assert_false!(unsafe { (*this.op.get()).is_some() });
+        assert_eq!(self.state(), TestThreadState::Created);
+        // SAFETY: The worker thread has not been resumed yet (`state == Created`).
+        assert_false!(unsafe { (*self.op.get()).is_some() });
 
-            // SAFETY: The worker thread has not been resumed yet, and the caller guarantees that
-            // any references captured by `op` outlive the worker thread's execution of `op`.
-            unsafe {
-                (*this.op.get()).set(op_opt.take().unwrap());
-            }
+        // SAFETY: The worker thread has not been resumed yet, and the caller guarantees that
+        // any references captured by `op` outlive the worker thread's execution of `op`.
+        unsafe {
+            (*self.op.get()).set(op);
+        }
 
-            this.set_state(TestThreadState::WaitingToStart);
-            // SAFETY: `this.thread_ptr()` was created in `create` and has not been resumed yet.
-            unsafe { this.thread_ptr().unwrap().resume() };
+        self.set_state(TestThreadState::WaitingToStart);
+        // SAFETY: `self.thread_ptr()` was created in `create` and has not been resumed yet.
+        unsafe { self.thread_ptr().unwrap().resume() };
 
-            assert_true!(this.wait_for(TestThreadCondition::Started));
-        }))(self)
+        assert_true!(self.wait_for(TestThreadCondition::Started));
     }
 
     /// Reset the thread back to its initial state.  If `explicit_kill` is true,
     /// then do not wait for the thread to exit normally if it has been started.
     /// Simply send it the kill signal.
+    #[test_helper]
     fn reset(&self, explicit_kill: bool) -> bool {
-        (subtest!(|explicit_kill: bool| {
-            // If we are explicitly killing the thread as part of the test, then we
-            // should not expect the shutdown barrier to be cleared.
-            if !explicit_kill {
-                expect_true!(Self::allow_shutdown().is_signaled());
-            }
+        // If we are explicitly killing the thread as part of the test, then we
+        // should not expect the shutdown barrier to be cleared.
+        if !explicit_kill {
+            expect_true!(Self::allow_shutdown().is_signaled());
+        }
 
-            match self.state() {
-                TestThreadState::Initial => {}
-                TestThreadState::Created => {
-                    // Created but not started?  `forget` seems to be the proper way to
-                    // cleanup a thread which was never started.
-                    let thread_ptr = self.thread_ptr();
-                    assert!(thread_ptr.is_some());
-                    // SAFETY: The thread was created in `create` and never resumed, so `forget`
-                    // consumes it without starting or joining it.
-                    unsafe {
-                        thread_ptr.unwrap().forget();
-                        *self.thread.get() = None;
-                    }
-                }
-                TestThreadState::WaitingToStart
-                | TestThreadState::Started
-                | TestThreadState::WaitingForShutdown
-                | TestThreadState::Shutdown => {
-                    let thread_ptr = self.thread_ptr();
-                    assert!(thread_ptr.is_some());
-                    let thread_ptr = thread_ptr.unwrap();
-
-                    // If we are explicitly killing the thread, send it the kill signal now.
-                    if explicit_kill {
-                        // SAFETY: `thread_ptr` is a valid, unjoined thread.
-                        unsafe { thread_ptr.kill() };
-                    }
-
-                    // The thread should be on its way to termination as we speak.  Attempt to
-                    // join it with a relatively short timeout.  If this fails, print a
-                    // warning and try again with an infinite timeout.  Why try with a short
-                    // timeout and then an infinite timeout?  We might be running in an
-                    // emulated or virtualized environment and things may take a lot longer
-                    // than they otherwise would.  By timing out quickly and printing a
-                    // warning, we can hopefully make it easier for a developer to figure out
-                    // what's going on in the case where the second join hangs forever.
-                    let timeout = DurationMono(zx_msec(500));
-                    let join_deadline =
-                        Deadline::after_mono(timeout, crate::kernel::deadline::TimerSlack::none());
-                    // SAFETY: `thread_ptr` is joined here. If the first `join` times out, the
-                    // thread remains valid for the retry with `InstantMono::INFINITE`.
-                    let mut res = unsafe { thread_ptr.join(InstantMono(join_deadline.when().0)) };
-                    if res == Err(Status::TIMED_OUT) {
-                        kprintln!(
-                            "Timed out while joining thread {:p}, retrying with infinite timeout",
-                            thread_ptr.as_ptr()
-                        );
-                        // SAFETY: The first `join` timed out, so `thread_ptr` has not been joined
-                        // yet.
-                        res = unsafe { thread_ptr.join(InstantMono::INFINITE) };
-                    }
-                    if let Err(err) = res {
-                        panic!(
-                            "join of thread {:p} failed with {}",
-                            thread_ptr.as_ptr(),
-                            err.into_raw()
-                        );
-                    }
-                    // SAFETY: The worker thread has exited and been joined.
-                    unsafe {
-                        *self.thread.get() = None;
-                    }
+        match self.state() {
+            TestThreadState::Initial => {}
+            TestThreadState::Created => {
+                // Created but not started?  `forget` seems to be the proper way to
+                // cleanup a thread which was never started.
+                let thread_ptr = self.thread_ptr();
+                assert!(thread_ptr.is_some());
+                // SAFETY: The thread was created in `create` and never resumed, so `forget`
+                // consumes it without starting or joining it.
+                unsafe {
+                    thread_ptr.unwrap().forget();
+                    *self.thread.get() = None;
                 }
             }
+            TestThreadState::WaitingToStart
+            | TestThreadState::Started
+            | TestThreadState::WaitingForShutdown
+            | TestThreadState::Shutdown => {
+                let thread_ptr = self.thread_ptr();
+                assert!(thread_ptr.is_some());
+                let thread_ptr = thread_ptr.unwrap();
 
-            self.set_state(TestThreadState::Initial);
-            // SAFETY: Any worker thread has been forgotten or joined above, so `self.op` and
-            // `self.initial_profile` are exclusively accessed on the test runner thread.
-            unsafe {
-                (*self.op.get()).clear();
-                *self.initial_profile.get() = None;
+                // If we are explicitly killing the thread, send it the kill signal now.
+                if explicit_kill {
+                    // SAFETY: `thread_ptr` is a valid, unjoined thread.
+                    unsafe { thread_ptr.kill() };
+                }
+
+                // The thread should be on its way to termination as we speak.  Attempt to
+                // join it with a relatively short timeout.  If this fails, print a
+                // warning and try again with an infinite timeout.  Why try with a short
+                // timeout and then an infinite timeout?  We might be running in an
+                // emulated or virtualized environment and things may take a lot longer
+                // than they otherwise would.  By timing out quickly and printing a
+                // warning, we can hopefully make it easier for a developer to figure out
+                // what's going on in the case where the second join hangs forever.
+                let timeout = DurationMono(zx_msec(500));
+                let join_deadline =
+                    Deadline::after_mono(timeout, crate::kernel::deadline::TimerSlack::none());
+                // SAFETY: `thread_ptr` is joined here. If the first `join` times out, the
+                // thread remains valid for the retry with `InstantMono::INFINITE`.
+                let mut res = unsafe { thread_ptr.join(InstantMono(join_deadline.when().0)) };
+                if res == Err(Status::TIMED_OUT) {
+                    kprintln!(
+                        "Timed out while joining thread {:p}, retrying with infinite timeout",
+                        thread_ptr.as_ptr()
+                    );
+                    // SAFETY: The first `join` timed out, so `thread_ptr` has not been joined
+                    // yet.
+                    res = unsafe { thread_ptr.join(InstantMono::INFINITE) };
+                }
+                if let Err(err) = res {
+                    panic!(
+                        "join of thread {:p} failed with {}",
+                        thread_ptr.as_ptr(),
+                        err.into_raw()
+                    );
+                }
+                // SAFETY: The worker thread has exited and been joined.
+                unsafe {
+                    *self.thread.get() = None;
+                }
             }
-            assert_true!(self.thread_ptr().is_none());
-        }))(explicit_kill)
+        }
+
+        self.set_state(TestThreadState::Initial);
+        // SAFETY: Any worker thread has been forgotten or joined above, so `self.op` and
+        // `self.initial_profile` are exclusively accessed on the test runner thread.
+        unsafe {
+            (*self.op.get()).clear();
+            *self.initial_profile.get() = None;
+        }
+        assert_true!(self.thread_ptr().is_none());
     }
 
     fn thread_entry(&self) -> i32 {
@@ -1236,183 +1220,182 @@ impl TestThread {
         0
     }
 
+    #[test_helper]
     fn wait_for(&self, condition: TestThreadCondition) -> bool {
-        (subtest!(|condition: TestThreadCondition| {
-            let timeout = zx_sec(10);
-            let poll_interval = DurationMono(zx_usec(100));
-            let deadline = current_mono_time().0 + timeout;
+        let timeout = zx_sec(10);
+        let poll_interval = DurationMono(zx_usec(100));
+        let deadline = current_mono_time().0 + timeout;
 
-            loop {
-                match condition {
-                    TestThreadCondition::Blocked => {
-                        let cur_state = self.tstate();
+        loop {
+            match condition {
+                TestThreadCondition::Blocked => {
+                    let cur_state = self.tstate();
 
-                        if cur_state == ThreadStateKind::Blocked {
-                            break;
-                        }
-
-                        if cur_state != ThreadStateKind::Running {
-                            assert_eq!(ThreadStateKind::Ready, cur_state);
-                        }
+                    if cur_state == ThreadStateKind::Blocked {
+                        break;
                     }
-                    TestThreadCondition::Started => {
-                        // `Started` is transient for an op that returns rather than blocks:
-                        // the worker moves on to `WaitingForShutdown` as soon as the op
-                        // completes, which on a single CPU can happen before this thread
-                        // gets to poll at all. Any state at or past `Started` satisfies
-                        // the condition.
-                        if matches!(
-                            self.state(),
-                            TestThreadState::Started
-                                | TestThreadState::WaitingForShutdown
-                                | TestThreadState::Shutdown
-                        ) {
-                            break;
-                        }
-                    }
-                    TestThreadCondition::WaitingForShutdown => {
-                        if self.state() == TestThreadState::WaitingForShutdown {
-                            break;
-                        }
+
+                    if cur_state != ThreadStateKind::Running {
+                        assert_eq!(ThreadStateKind::Ready, cur_state);
                     }
                 }
-
-                let now = current_mono_time().0;
-                assert_lt!(now, deadline);
-                let _ = sleep_relative(poll_interval);
+                TestThreadCondition::Started => {
+                    // `Started` is transient for an op that returns rather than blocks:
+                    // the worker moves on to `WaitingForShutdown` as soon as the op
+                    // completes, which on a single CPU can happen before this thread
+                    // gets to poll at all. Any state at or past `Started` satisfies
+                    // the condition.
+                    if matches!(
+                        self.state(),
+                        TestThreadState::Started
+                            | TestThreadState::WaitingForShutdown
+                            | TestThreadState::Shutdown
+                    ) {
+                        break;
+                    }
+                }
+                TestThreadCondition::WaitingForShutdown => {
+                    if self.state() == TestThreadState::WaitingForShutdown {
+                        break;
+                    }
+                }
             }
-        }))(condition)
+
+            let now = current_mono_time().0;
+            assert_lt!(now, deadline);
+            let _ = sleep_relative(poll_interval);
+        }
     }
 }
 
+#[test_helper]
 fn pi_test_cycle(inheritable_profiles: InheritableProfile) -> bool {
-    (subtest!(|inheritable_profiles: InheritableProfile| {
-        let _pboost = AutoProfileBooster::new();
+    let _pboost = AutoProfileBooster::new();
 
-        // Deliberately create a cycle and make sure that we don't hang or otherwise
-        // exhibit bad behavior.
-        #[pin_data]
-        struct Link {
-            thread: TestThread,
-            #[pin]
-            link: LockedOwnedWaitQueue,
-            profile: RefCell<Option<RefPtr<Profile>>>,
-        }
+    // Deliberately create a cycle and make sure that we don't hang or otherwise
+    // exhibit bad behavior.
+    #[pin_data]
+    struct Link {
+        thread: TestThread,
+        #[pin]
+        link: LockedOwnedWaitQueue,
+        profile: RefCell<Option<RefPtr<Profile>>>,
+    }
 
-        const CYCLE_LEN: usize = 4;
-        stack_pin_init!(
-            let nodes = pin_init_array_from_fn::<_, CYCLE_LEN, _, _>(|_| {
-                pin_init!(Link {
-                    thread: TestThread::default(),
-                    link <- LockedOwnedWaitQueue::init(),
-                    profile: RefCell::new(None),
-                })
+    const CYCLE_LEN: usize = 4;
+    stack_pin_init!(
+        let nodes = pin_init_array_from_fn::<_, CYCLE_LEN, _, _>(|_| {
+            pin_init!(Link {
+                thread: TestThread::default(),
+                link <- LockedOwnedWaitQueue::init(),
+                profile: RefCell::new(None),
             })
-        );
-        let nodes: &[Link; CYCLE_LEN] = nodes.into_ref().get_ref();
+        })
+    );
+    let nodes: &[Link; CYCLE_LEN] = nodes.into_ref().get_ref();
 
-        // At the end of the tests, success or failure, be sure to clean up.
-        let _cleanup = zr::defer(|| {
-            TestThread::clear_shutdown_barrier();
-            for n in nodes {
-                n.link.release_all_threads();
+    // At the end of the tests, success or failure, be sure to clean up.
+    let _cleanup = zr::defer(|| {
+        TestThread::clear_shutdown_barrier();
+        for n in nodes {
+            n.link.release_all_threads();
+        }
+        for n in nodes {
+            let _ = n.thread.reset(false);
+        }
+    });
+
+    // Create each of the profiles and assign them to each of the threads.
+    for tndx in 0..nodes.len() as u32 {
+        print_loop_iter!(tndx, print_tndx);
+
+        let delta_weight = SchedWeight::from(i64::from(tndx) * TEST_EPSILON_WEIGHT);
+        let tgt_weight = SchedWeight::from(TEST_LOWEST_WEIGHT + delta_weight);
+        assert_le!(tgt_weight.raw_value(), TEST_HIGHEST_WEIGHT.raw_value());
+        let profile = FairProfile::create(tgt_weight, inheritable_profiles);
+        assert_true!(profile.is_some());
+        let profile = profile.unwrap();
+        *nodes[tndx as usize].profile.borrow_mut() = Some(profile.clone());
+        assert_true!(nodes[tndx as usize].thread.create(profile));
+
+        print_tndx.cancel();
+    }
+
+    // Let each thread run, blocking it on its own link and declaring the next
+    // thread in the list to be the owner of the link.  When we hit the last
+    // thread, we attempt to form a cycle.
+    //
+    // As of today, the OwnedWaitQueue code will refuse to create the cycle and
+    // will "fix" the problem by allowing the thread to block, but declaring the
+    // owner of the OWQ the thread is blocking in to be no one.  Our threads are
+    // in ascending priority order, so we should not see any changes to the
+    // effective priority of any of the threads.
+    //
+    // Eventually, however, the Block operation will completely fail instead of
+    // allowing the cycle to come into existence.  It will not change the owner,
+    // nor will it block the thread in question. Instead, it will return an error.
+    // This test will need to be updated when that day arrives.
+    for tndx in 0..nodes.len() {
+        print_loop_iter!(tndx, print_tndx);
+
+        let owner_thread = &nodes[(tndx + 1) % nodes.len()].thread;
+        let link = &nodes[tndx].link;
+        assert_true!(nodes[tndx].thread.block_on_owned_wait_queue(
+            link,
+            Some(owner_thread),
+            DurationMono::INFINITE,
+        ));
+
+        for validation_ndx in 0..=tndx {
+            print_loop_iter!(validation_ndx, print_validation_ndx);
+
+            // The profile of each link in the chain should be the combination of its
+            // base profile and all of the threads in the chain which are blocked
+            // behind it.
+            let mut expected_profile = ExpectedEffectiveProfile::default();
+            nodes[validation_ndx]
+                .thread
+                .initial_profile()
+                .set_expected_base_profile(&mut expected_profile);
+            for i in 1..=validation_ndx {
+                let thread = &nodes[validation_ndx - i].thread;
+                thread.initial_profile().accumulate_expected_pressure(&mut expected_profile);
             }
-            for n in nodes {
-                let _ = n.thread.reset(false);
-            }
-        });
 
-        // Create each of the profiles and assign them to each of the threads.
-        for tndx in 0..nodes.len() as u32 {
-            print_loop_iter!(tndx, print_tndx);
+            let mut observer = ThreadEffectiveProfileObserver::default();
+            observer.observe(nodes[validation_ndx].thread.thread());
+            assert_true!(observer.verify_expected_effective_profile(&expected_profile));
 
-            let delta_weight = SchedWeight::from(i64::from(tndx) * TEST_EPSILON_WEIGHT);
-            let tgt_weight = SchedWeight::from(TEST_LOWEST_WEIGHT + delta_weight);
-            assert_le!(tgt_weight.raw_value(), TEST_HIGHEST_WEIGHT.raw_value());
-            let profile = FairProfile::create(tgt_weight, inheritable_profiles);
-            assert_true!(profile.is_some());
-            let profile = profile.unwrap();
-            *nodes[tndx as usize].profile.borrow_mut() = Some(profile.clone());
-            assert_true!(nodes[tndx as usize].thread.create(profile));
+            // Every OWQ in the test vector should be owned by the thread after it in
+            // the sequence, except for the last OWQ.  We tried to assign it to be
+            // owned by the first thread when we tried to create the cycle, but the
+            // implementation should have refused and left the queue with no owner.
+            let observe_owner = |queue: &OwnedWaitQueue| -> *const Thread {
+                single_chain_lock_guard_owned!(
+                    guard,
+                    queue,
+                    IRQ_SAVE_OPTION,
+                    clt_tag!("pi_test_cycle")
+                );
+                guard.proof().queue_owner().map_or(core::ptr::null(), |p| p.as_ptr())
+            };
 
-            print_tndx.cancel();
+            let expected_owner: *const Thread = if tndx < (nodes.len() - 1) {
+                core::ptr::from_ref(nodes[tndx + 1].thread.thread())
+            } else {
+                core::ptr::null()
+            };
+            let observed_owner = observe_owner(&nodes[tndx].link);
+            assert_eq!(expected_owner, observed_owner);
+
+            print_validation_ndx.cancel();
         }
 
-        // Let each thread run, blocking it on its own link and declaring the next
-        // thread in the list to be the owner of the link.  When we hit the last
-        // thread, we attempt to form a cycle.
-        //
-        // As of today, the OwnedWaitQueue code will refuse to create the cycle and
-        // will "fix" the problem by allowing the thread to block, but declaring the
-        // owner of the OWQ the thread is blocking in to be no one.  Our threads are
-        // in ascending priority order, so we should not see any changes to the
-        // effective priority of any of the threads.
-        //
-        // Eventually, however, the Block operation will completely fail instead of
-        // allowing the cycle to come into existence.  It will not change the owner,
-        // nor will it block the thread in question. Instead, it will return an error.
-        // This test will need to be updated when that day arrives.
-        for tndx in 0..nodes.len() {
-            print_loop_iter!(tndx, print_tndx);
-
-            let owner_thread = &nodes[(tndx + 1) % nodes.len()].thread;
-            let link = &nodes[tndx].link;
-            assert_true!(nodes[tndx].thread.block_on_owned_wait_queue(
-                link,
-                Some(owner_thread),
-                DurationMono::INFINITE,
-            ));
-
-            for validation_ndx in 0..=tndx {
-                print_loop_iter!(validation_ndx, print_validation_ndx);
-
-                // The profile of each link in the chain should be the combination of its
-                // base profile and all of the threads in the chain which are blocked
-                // behind it.
-                let mut expected_profile = ExpectedEffectiveProfile::default();
-                nodes[validation_ndx]
-                    .thread
-                    .initial_profile()
-                    .set_expected_base_profile(&mut expected_profile);
-                for i in 1..=validation_ndx {
-                    let thread = &nodes[validation_ndx - i].thread;
-                    thread.initial_profile().accumulate_expected_pressure(&mut expected_profile);
-                }
-
-                let mut observer = ThreadEffectiveProfileObserver::default();
-                observer.observe(nodes[validation_ndx].thread.thread());
-                assert_true!(observer.verify_expected_effective_profile(&expected_profile));
-
-                // Every OWQ in the test vector should be owned by the thread after it in
-                // the sequence, except for the last OWQ.  We tried to assign it to be
-                // owned by the first thread when we tried to create the cycle, but the
-                // implementation should have refused and left the queue with no owner.
-                let observe_owner = |queue: &OwnedWaitQueue| -> *const Thread {
-                    single_chain_lock_guard_owned!(
-                        guard,
-                        queue,
-                        IRQ_SAVE_OPTION,
-                        clt_tag!("pi_test_cycle")
-                    );
-                    guard.proof().queue_owner().map_or(core::ptr::null(), |p| p.as_ptr())
-                };
-
-                let expected_owner: *const Thread = if tndx < (nodes.len() - 1) {
-                    core::ptr::from_ref(nodes[tndx + 1].thread.thread())
-                } else {
-                    core::ptr::null()
-                };
-                let observed_owner = observe_owner(&nodes[tndx].link);
-                assert_eq!(expected_owner, observed_owner);
-
-                print_validation_ndx.cancel();
-            }
-
-            print_tndx.cancel();
-        }
-    }))(inheritable_profiles)
+        print_tndx.cancel();
+    }
 }
 
+#[test_helper]
 fn pi_test_deadline_join_split_helper<const NUM_PRESSURE_THREADS: usize, F>(
     active_profile: &RefPtr<Profile>,
     pressure_profiles: &[RefPtr<Profile>; NUM_PRESSURE_THREADS],
@@ -1423,234 +1406,231 @@ fn pi_test_deadline_join_split_helper<const NUM_PRESSURE_THREADS: usize, F>(
 where
     F: FnMut(&TestThread, &[TestThread; NUM_PRESSURE_THREADS]) -> bool,
 {
-    (subtest!(|| {
-        const RETRY_WARNING_COUNT: usize = 10000;
-        let mut retry_count: usize = 0;
-        let mut retry_test: bool;
+    const RETRY_WARNING_COUNT: usize = 10000;
+    let mut retry_count: usize = 0;
+    let mut retry_test: bool;
 
-        let owq_count = |owq: &LockedOwnedWaitQueue| -> u32 {
-            let owq_base: &OwnedWaitQueue = owq;
-            single_chain_lock_guard_owned!(
-                guard,
-                owq_base,
-                IRQ_SAVE_OPTION,
-                clt_tag!("pi_tests::bandwidth_inheritance_poll")
+    let owq_count = |owq: &LockedOwnedWaitQueue| -> u32 {
+        let owq_base: &OwnedWaitQueue = owq;
+        single_chain_lock_guard_owned!(
+            guard,
+            owq_base,
+            IRQ_SAVE_OPTION,
+            clt_tag!("pi_tests::bandwidth_inheritance_poll")
+        );
+        guard.proof().count()
+    };
+
+    loop {
+        retry_test = false;
+        let activation_count_changed = AtomicBool::new(false);
+
+        stack_pin_init!(let owq1 = LockedOwnedWaitQueue::init());
+        let owq1: &LockedOwnedWaitQueue = owq1.into_ref().get_ref();
+        stack_pin_init!(let owq2 = LockedOwnedWaitQueue::init());
+        let owq2: &LockedOwnedWaitQueue = owq2.into_ref().get_ref();
+        let active_thread = TestThread::default();
+        let pressure_threads: [TestThread; NUM_PRESSURE_THREADS] =
+            core::array::from_fn(|_| TestThread::default());
+
+        let print_state = |tag: &str| {
+            let active_snapshot = active_thread.snapshot();
+            kprintln!(
+                "\n\t{:<10s}\t{:<20s}  {:>14s}  {:>14s}  {:>14s}  {:>14s}  {:>6s}  {:>14s}",
+                tag,
+                "THREAD",
+                "REM_TS",
+                "SLICE",
+                "START",
+                "FINISH",
+                "ACT",
+                "CURRENT"
             );
-            guard.proof().count()
-        };
-
-        loop {
-            retry_test = false;
-            let activation_count_changed = AtomicBool::new(false);
-
-            stack_pin_init!(let owq1 = LockedOwnedWaitQueue::init());
-            let owq1: &LockedOwnedWaitQueue = owq1.into_ref().get_ref();
-            stack_pin_init!(let owq2 = LockedOwnedWaitQueue::init());
-            let owq2: &LockedOwnedWaitQueue = owq2.into_ref().get_ref();
-            let active_thread = TestThread::default();
-            let pressure_threads: [TestThread; NUM_PRESSURE_THREADS] =
-                core::array::from_fn(|_| TestThread::default());
-
-            let print_state = |tag: &str| {
-                let active_snapshot = active_thread.snapshot();
-                kprintln!(
-                    "\n\t{:<10s}\t{:<20s}  {:>14s}  {:>14s}  {:>14s}  {:>14s}  {:>6s}  {:>14s}",
-                    tag,
-                    "THREAD",
-                    "REM_TS",
-                    "SLICE",
-                    "START",
-                    "FINISH",
-                    "ACT",
-                    "CURRENT"
-                );
+            kprintln!(
+                "\t{:<10s}\t{:<20s}  {:>14}  {:>14}  {:>14}  {:>14}  {:>6}  {:>14}",
+                "",
+                "active_thread",
+                active_snapshot.remaining_time_slice_ns.raw_value(),
+                active_snapshot.time_slice_ns.raw_value(),
+                active_snapshot.start_time.raw_value(),
+                active_snapshot.finish_time.raw_value(),
+                active_snapshot.activation_count,
+                active_snapshot.current_time.raw_value()
+            );
+            for (i, pt) in pressure_threads.iter().enumerate() {
+                let pressure_snapshot = pt.snapshot();
+                let mut name = FixedStringBuffer::<32>::new();
+                let _ = write!(&mut name, "pressure_thread{}", i + 1);
                 kprintln!(
                     "\t{:<10s}\t{:<20s}  {:>14}  {:>14}  {:>14}  {:>14}  {:>6}  {:>14}",
                     "",
-                    "active_thread",
-                    active_snapshot.remaining_time_slice_ns.raw_value(),
-                    active_snapshot.time_slice_ns.raw_value(),
-                    active_snapshot.start_time.raw_value(),
-                    active_snapshot.finish_time.raw_value(),
-                    active_snapshot.activation_count,
-                    active_snapshot.current_time.raw_value()
+                    name.as_str(),
+                    pressure_snapshot.remaining_time_slice_ns.raw_value(),
+                    pressure_snapshot.time_slice_ns.raw_value(),
+                    pressure_snapshot.start_time.raw_value(),
+                    pressure_snapshot.finish_time.raw_value(),
+                    pressure_snapshot.activation_count,
+                    pressure_snapshot.current_time.raw_value()
                 );
-                for (i, pt) in pressure_threads.iter().enumerate() {
-                    let pressure_snapshot = pt.snapshot();
-                    let mut name = FixedStringBuffer::<32>::new();
-                    let _ = write!(&mut name, "pressure_thread{}", i + 1);
-                    kprintln!(
-                        "\t{:<10s}\t{:<20s}  {:>14}  {:>14}  {:>14}  {:>14}  {:>6}  {:>14}",
-                        "",
-                        name.as_str(),
-                        pressure_snapshot.remaining_time_slice_ns.raw_value(),
-                        pressure_snapshot.time_slice_ns.raw_value(),
-                        pressure_snapshot.start_time.raw_value(),
-                        pressure_snapshot.finish_time.raw_value(),
-                        pressure_snapshot.activation_count,
-                        pressure_snapshot.current_time.raw_value()
-                    );
-                }
-            };
-
-            let _cleanup = zr::defer(|| {
-                TestThread::clear_shutdown_barrier();
-                owq1.release_all_threads();
-                owq2.release_all_threads();
-                for t in &pressure_threads {
-                    let _ = t.reset(false);
-                }
-                let _ = active_thread.reset(false);
-            });
-
-            TestThread::reset_shutdown_barrier();
-
-            assert_true!(active_thread.create(active_profile.clone()));
-            for i in 0..NUM_PRESSURE_THREADS {
-                assert_true!(pressure_threads[i].create(pressure_profiles[i].clone()));
             }
+        };
 
-            // All of the threads have been created, bound to their respective profiles,
-            // and are waiting to run their assigned operations. Pause the test for a
-            // duration sufficient for all of the thread's periods to have expired, such
-            // that each thread will receive a new activation. This makes it easier to
-            // ensure the initial conditions are deterministic.
-            let mut max_period = active_profile.period();
-            for p in pressure_profiles {
-                max_period = core::cmp::max(max_period, p.period());
-            }
-            let _ = sleep_relative(DurationMono(max_period));
-
-            // Sample the time after the threads have been created and their initial
-            // activations have expired, but before the active thread starts executing.
-            // This will be our baseline for measuring elapsed time.
-            let start_time: zx_instant_mono_t = current_mono_time().0;
-
-            // Have the active thread block on owq1, then have the pressure threads block
-            // on owq1.
-            let active_op = || {
-                print_state("start active");
-
-                // Wait for all pressure threads to block on owq1.
-                while (owq_count(owq1) as usize) != NUM_PRESSURE_THREADS {
-                    let _ = sleep_relative(DurationMono(zx_msec(1)));
-                }
-
-                print_state("pre-spin");
-                let pre_spin_activation_count = active_thread.activation_count();
-
-                // Spin for a measurable duration (i.e. the expected consumed capacity) to
-                // ensure that the active thread has accumulated a significant portion of
-                // its capacity before splitting from owq1.
-                let spin_until = current_mono_time().0 + spin_duration;
-                while current_mono_time().0 < spin_until {
-                    // Spin to consume time slice.
-                }
-
-                let post_spin_activation_count = active_thread.activation_count();
-                if post_spin_activation_count != pre_spin_activation_count {
-                    activation_count_changed.store(true, Ordering::SeqCst);
-                }
-
-                print_state("post-spin");
-
-                // Unblock the pressure threads, returning unused capacity.
-                owq1.release_all_threads();
-
-                print_state("post-release");
-
-                // Block on owq2 to freeze state for observation.
-                let _eager_resched_disabler = AnnotatedAutoEagerReschedDisabler::new();
-                // SAFETY: Preemption is disabled by `_eager_resched_disabler`, and `owq2` remains
-                // valid for the duration of the test.
-                unsafe {
-                    let preempt_disabled = PreemptDisabledToken::new();
-                    let _ = owq2.block_and_assign_owner(
-                        &Deadline::infinite(),
-                        None,
-                        ResourceOwnership::Normal,
-                        Interruptible::Yes,
-                        &preempt_disabled,
-                    );
-                }
-            };
-            // SAFETY: All borrowed locals (`owq1`, `owq2`, `owq_count`, `print_state`,
-            // `activation_count_changed`, `active_thread`) are declared before `_cleanup`, which
-            // joins `active_thread` before any of those locals go out of scope.
-            let started_ok = unsafe { active_thread.run_op(active_op) };
-            assert_true!(started_ok);
-
-            // Custom operation for pressure threads: block on owq1, then owq2.
-            let pressure_op = || {
-                print_state("start pressure");
-
-                let _eager_resched_disabler = AnnotatedAutoEagerReschedDisabler::new();
-                // SAFETY: Preemption is disabled by `_eager_resched_disabler`, and `owq1`, `owq2`,
-                // and `active_thread` remain valid for the duration of the test.
-                unsafe {
-                    let preempt_disabled = PreemptDisabledToken::new();
-                    let _ = owq1.block_and_assign_owner(
-                        &Deadline::infinite(),
-                        Some(active_thread.thread()),
-                        ResourceOwnership::Normal,
-                        Interruptible::Yes,
-                        &preempt_disabled,
-                    );
-                    let _ = owq2.block_and_assign_owner(
-                        &Deadline::infinite(),
-                        None,
-                        ResourceOwnership::Normal,
-                        Interruptible::Yes,
-                        &preempt_disabled,
-                    );
-                }
-            };
-
-            for t in &pressure_threads {
-                // SAFETY: `owq1`, `owq2`, `active_thread`, and `print_state` outlive `_cleanup`,
-                // which joins all `pressure_threads` before any captured local is dropped.
-                let pressure_started_ok = unsafe { t.run_op(pressure_op) };
-                assert_true!(pressure_started_ok);
-            }
-
-            // Wait for all threads to block on owq2.
-            while (owq_count(owq2) as usize) != NUM_PRESSURE_THREADS + 1 {
-                let _ = sleep_relative(DurationMono(zx_msec(5)));
-            }
-
-            // Sample the time after all threads block on owq2. This will be our
-            // end time for measuring elapsed time.
-            let end_time: zx_instant_mono_t = current_mono_time().0;
-
-            print_state("end");
-
-            // If the total elapsed time is too long, or the activation count changed,
-            // assume VM time loss occurred and retry.
-            if end_time - start_time > retry_duration
-                || activation_count_changed.load(Ordering::SeqCst)
-            {
-                retry_test = true;
-            } else {
-                expect_true!(verify_fn(&active_thread, &pressure_threads));
-            }
-
+        let _cleanup = zr::defer(|| {
+            TestThread::clear_shutdown_barrier();
+            owq1.release_all_threads();
             owq2.release_all_threads();
             for t in &pressure_threads {
-                assert_true!(t.wait_for(TestThreadCondition::WaitingForShutdown));
+                let _ = t.reset(false);
             }
+            let _ = active_thread.reset(false);
+        });
 
-            retry_count += 1;
-            expect_ne!(
-                retry_count,
-                RETRY_WARNING_COUNT,
-                "Reached retry limit due to suspected time loss"
-            );
+        TestThread::reset_shutdown_barrier();
 
-            if !retry_test {
-                break;
-            }
+        assert_true!(active_thread.create(active_profile.clone()));
+        for i in 0..NUM_PRESSURE_THREADS {
+            assert_true!(pressure_threads[i].create(pressure_profiles[i].clone()));
         }
-    }))()
+
+        // All of the threads have been created, bound to their respective profiles,
+        // and are waiting to run their assigned operations. Pause the test for a
+        // duration sufficient for all of the thread's periods to have expired, such
+        // that each thread will receive a new activation. This makes it easier to
+        // ensure the initial conditions are deterministic.
+        let mut max_period = active_profile.period();
+        for p in pressure_profiles {
+            max_period = core::cmp::max(max_period, p.period());
+        }
+        let _ = sleep_relative(DurationMono(max_period));
+
+        // Sample the time after the threads have been created and their initial
+        // activations have expired, but before the active thread starts executing.
+        // This will be our baseline for measuring elapsed time.
+        let start_time: zx_instant_mono_t = current_mono_time().0;
+
+        // Have the active thread block on owq1, then have the pressure threads block
+        // on owq1.
+        let active_op = || {
+            print_state("start active");
+
+            // Wait for all pressure threads to block on owq1.
+            while (owq_count(owq1) as usize) != NUM_PRESSURE_THREADS {
+                let _ = sleep_relative(DurationMono(zx_msec(1)));
+            }
+
+            print_state("pre-spin");
+            let pre_spin_activation_count = active_thread.activation_count();
+
+            // Spin for a measurable duration (i.e. the expected consumed capacity) to
+            // ensure that the active thread has accumulated a significant portion of
+            // its capacity before splitting from owq1.
+            let spin_until = current_mono_time().0 + spin_duration;
+            while current_mono_time().0 < spin_until {
+                // Spin to consume time slice.
+            }
+
+            let post_spin_activation_count = active_thread.activation_count();
+            if post_spin_activation_count != pre_spin_activation_count {
+                activation_count_changed.store(true, Ordering::SeqCst);
+            }
+
+            print_state("post-spin");
+
+            // Unblock the pressure threads, returning unused capacity.
+            owq1.release_all_threads();
+
+            print_state("post-release");
+
+            // Block on owq2 to freeze state for observation.
+            let _eager_resched_disabler = AnnotatedAutoEagerReschedDisabler::new();
+            // SAFETY: Preemption is disabled by `_eager_resched_disabler`, and `owq2` remains
+            // valid for the duration of the test.
+            unsafe {
+                let preempt_disabled = PreemptDisabledToken::new();
+                let _ = owq2.block_and_assign_owner(
+                    &Deadline::infinite(),
+                    None,
+                    ResourceOwnership::Normal,
+                    Interruptible::Yes,
+                    &preempt_disabled,
+                );
+            }
+        };
+        // SAFETY: All borrowed locals (`owq1`, `owq2`, `owq_count`, `print_state`,
+        // `activation_count_changed`, `active_thread`) are declared before `_cleanup`, which
+        // joins `active_thread` before any of those locals go out of scope.
+        let started_ok = unsafe { active_thread.run_op(active_op) };
+        assert_true!(started_ok);
+
+        // Custom operation for pressure threads: block on owq1, then owq2.
+        let pressure_op = || {
+            print_state("start pressure");
+
+            let _eager_resched_disabler = AnnotatedAutoEagerReschedDisabler::new();
+            // SAFETY: Preemption is disabled by `_eager_resched_disabler`, and `owq1`, `owq2`,
+            // and `active_thread` remain valid for the duration of the test.
+            unsafe {
+                let preempt_disabled = PreemptDisabledToken::new();
+                let _ = owq1.block_and_assign_owner(
+                    &Deadline::infinite(),
+                    Some(active_thread.thread()),
+                    ResourceOwnership::Normal,
+                    Interruptible::Yes,
+                    &preempt_disabled,
+                );
+                let _ = owq2.block_and_assign_owner(
+                    &Deadline::infinite(),
+                    None,
+                    ResourceOwnership::Normal,
+                    Interruptible::Yes,
+                    &preempt_disabled,
+                );
+            }
+        };
+
+        for t in &pressure_threads {
+            // SAFETY: `owq1`, `owq2`, `active_thread`, and `print_state` outlive `_cleanup`,
+            // which joins all `pressure_threads` before any captured local is dropped.
+            let pressure_started_ok = unsafe { t.run_op(pressure_op) };
+            assert_true!(pressure_started_ok);
+        }
+
+        // Wait for all threads to block on owq2.
+        while (owq_count(owq2) as usize) != NUM_PRESSURE_THREADS + 1 {
+            let _ = sleep_relative(DurationMono(zx_msec(5)));
+        }
+
+        // Sample the time after all threads block on owq2. This will be our
+        // end time for measuring elapsed time.
+        let end_time: zx_instant_mono_t = current_mono_time().0;
+
+        print_state("end");
+
+        // If the total elapsed time is too long, or the activation count changed,
+        // assume VM time loss occurred and retry.
+        if end_time - start_time > retry_duration || activation_count_changed.load(Ordering::SeqCst)
+        {
+            retry_test = true;
+        } else {
+            expect_true!(verify_fn(&active_thread, &pressure_threads));
+        }
+
+        owq2.release_all_threads();
+        for t in &pressure_threads {
+            assert_true!(t.wait_for(TestThreadCondition::WaitingForShutdown));
+        }
+
+        retry_count += 1;
+        expect_ne!(
+            retry_count,
+            RETRY_WARNING_COUNT,
+            "Reached retry limit due to suspected time loss"
+        );
+
+        if !retry_test {
+            break;
+        }
+    }
 }
 
 fn pi_test_deadline_join_split_helper_uniform<const NUM_PRESSURE_THREADS: usize, F>(

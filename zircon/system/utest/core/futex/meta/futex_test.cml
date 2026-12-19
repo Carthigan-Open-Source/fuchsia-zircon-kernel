@@ -1,0 +1,18 @@
+// Copyright 2026 The Fuchsia Authors
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    include: [
+        "//sdk/lib/syslog/client.shard.cml",
+
+        // elf_test_create_raw_processes_runner does not set use_next_vdso; use
+        // the ambient_exec variant which provides both @next vDSO and
+        // job_policy_create_raw_processes.
+        "//src/sys/test_runners/elf/create_raw_processes_ambient_exec.shard.cml",
+    ],
+    program: {
+        binary: "test/core-futex",
+        use_next_vdso: "true",
+        job_policy_create_raw_processes: "true",
+    },
+}

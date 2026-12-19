@@ -28,6 +28,7 @@ use fbl::{
     HasRefCount, HasRefCountUpgradeable, InlineArray, Recyclable, RefPtr, SinglyLinkedList,
     SinglyLinkedListContainable, SinglyLinkedListNode, TrackingSize, ref_counted,
 };
+use kalloc::prelude::*;
 use kalloc::{AllocError, Box};
 use ksync::{KMutex, LOCK_FLAGS_NESTABLE, guarded};
 use pin_init::{PinInit, pin_data, pin_init, pinned_drop, stack_pin_init, stack_try_pin_init};

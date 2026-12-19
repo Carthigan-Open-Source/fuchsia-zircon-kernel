@@ -1179,6 +1179,7 @@ mod tests {
     use fbl::{HasRefCount, RefPtr};
     use iob::{BlobIdAllocator, Header, Index, ZeroFill};
     use kalloc::Box;
+    use kalloc::prelude::*;
     use page;
     use unittest::{
         expect_eq, expect_err, expect_false, expect_nonnull, expect_ok, expect_true, unwrap_ok,
@@ -1324,7 +1325,7 @@ mod tests {
     #[test]
     fn test_blob_id_allocator_allocation_and_index_layout() {
         const BUF_SIZE: usize = 1024;
-        let mut buf = Box::<[u64]>::try_new_zeroed_slice(BUF_SIZE / 8).expect("allocation failed");
+        let mut buf = unwrap_ok!(Box::<[u64]>::try_new_zeroed_init_slice(BUF_SIZE / 8));
         let base = buf.as_mut_ptr() as usize;
 
         let slice = unsafe { slice::from_raw_parts_mut(base as *mut u8, BUF_SIZE) };
@@ -1367,7 +1368,7 @@ mod tests {
     #[test]
     fn test_blob_id_allocator_out_of_memory() {
         const BUF_SIZE: usize = 64;
-        let mut buf = Box::<[u64]>::try_new_zeroed_slice(BUF_SIZE / 8).expect("allocation failed");
+        let mut buf = unwrap_ok!(Box::<[u64]>::try_new_zeroed_init_slice(BUF_SIZE / 8));
         let base = buf.as_mut_ptr() as usize;
 
         let slice = unsafe { slice::from_raw_parts_mut(base as *mut u8, BUF_SIZE) };
@@ -1395,7 +1396,7 @@ mod tests {
     #[test]
     fn test_blob_id_allocator_corruption_detection() {
         const BUF_SIZE: usize = 128;
-        let mut buf = Box::<[u64]>::try_new_zeroed_slice(BUF_SIZE / 8).expect("allocation failed");
+        let mut buf = unwrap_ok!(Box::<[u64]>::try_new_zeroed_init_slice(BUF_SIZE / 8));
         let base = buf.as_mut_ptr() as usize;
 
         let slice = unsafe { slice::from_raw_parts_mut(base as *mut u8, BUF_SIZE) };

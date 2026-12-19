@@ -18,6 +18,7 @@ use core::ptr::NonNull;
 use core::sync::atomic::Ordering;
 
 use fbl::{Recyclable, UniquePtr};
+use kalloc::prelude::*;
 use kalloc::{AllocError, Box};
 use zx_status::Status;
 
@@ -25,7 +26,7 @@ use super::stream_table::StreamTable;
 use super::structures::{CFG_STRUCT_BYTES, CfgStruct, Cmd, SteConfig, SteDw0, store_dw};
 use super::utils::StreamIdSet;
 use crate::arm_smmu::common::PAGE_SIZE_USIZE;
-use crate::arm_smmu::common::env::SmmuEnv;
+use crate::arm_smmu::common::env::{HwStructKind, SmmuEnv};
 
 /// A BTI's stream table entries.
 #[derive(Recyclable)]
@@ -131,7 +132,7 @@ impl StreamGroup {
             // alive, and we are the only writer to `ste[0]` (disjoint from `StreamTable::finalize`'s
             // atomic `ste[1]` writes while disabled).
             let ste = unsafe { ste.as_ref() };
-            store_dw(&ste[0], dw0.reg_value());
+            store_dw(&ste[0], HwStructKind::StreamEntry, dw0.reg_value());
         }
         // Coalesce cache cleans across contiguous `CfgStruct` runs within the same 4 KiB leaf
         // page so each contiguous run issues a single `clean_dcache_range` / `dsb sy` while

@@ -7,6 +7,7 @@
 use core::mem::MaybeUninit;
 use core::ops::{Deref, DerefMut};
 use core::pin::Pin;
+use kalloc::prelude::*;
 use kalloc::{AllocError, Allocator, Box, DefaultAllocator};
 use pin_init::Init;
 

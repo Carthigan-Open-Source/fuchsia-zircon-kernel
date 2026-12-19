@@ -56,17 +56,20 @@ var supportedBackends = []string{
 
 // Flag values, grouped into a struct to be kept out of the global namespace.
 var flags struct {
-	irFile            string
-	backend           string
-	outputManifest    string
-	outputDir         string
-	outputNamespace   string
-	sourceDir         string
-	formatter         string
-	formatterArgs     flagmisc.StringsValue
-	rustFormatter     string
-	rustFormatterArgs flagmisc.StringsValue
-	syscalls          string
+	irFile                string
+	backend               string
+	outputManifest        string
+	outputDir             string
+	outputNamespace       string
+	sourceDir             string
+	formatter             string
+	formatterArgs         flagmisc.StringsValue
+	rustFormatter         string
+	rustFormatterArgs     flagmisc.StringsValue
+	syscalls              string
+	leanNamespace         string
+	leanSyscallsNamespace string
+	allowInternalSyscalls bool
 }
 
 func init() {
@@ -114,6 +117,15 @@ applies to the non-Rust outputs`)
 		`A comma-separated list of the syscalls (e.g., "zx_handle_close,zx_channel_read") for which
 the zxgen_curry backend should generate bindings, in dispatch table order. By default, bindings
 are generated for all non-internal syscalls, in lexicographic order`)
+
+	flag.StringVar(&flags.leanNamespace, "lean-namespace", "",
+		`Overrides the Lean 4 namespace emitted in zx.lean by the zxgen_curry backend`)
+
+	flag.StringVar(&flags.leanSyscallsNamespace, "lean-syscalls-namespace", "",
+		`Overrides the Lean 4 namespace emitted in zx_syscalls.lean by the zxgen_curry backend`)
+
+	flag.BoolVar(&flags.allowInternalSyscalls, "allow-internal-syscalls", false,
+		`Allow the zxgen_curry backend to select @internal syscalls (for Lean TCB ABI descriptors)`)
 }
 
 func main() {
@@ -156,11 +168,26 @@ func main() {
 		os.Exit(1)
 	}
 
-	// Only the zxgen_curry backend supports a syscall allowlist.
-	if flags.syscalls != "" && flags.backend != zxgenCurryBackend {
-		logger.Errorf(ctx, "backend %q does not support `-syscalls` (%q)",
-			flags.backend, flags.syscalls)
-		os.Exit(1)
+	// Only the zxgen_curry backend supports a syscall allowlist and Lean namespace overrides.
+	if flags.backend != zxgenCurryBackend {
+		for _, opt := range []struct {
+			name, val string
+		}{
+			{"-syscalls", flags.syscalls},
+			{"-lean-namespace", flags.leanNamespace},
+			{"-lean-syscalls-namespace", flags.leanSyscallsNamespace},
+		} {
+			if opt.val != "" {
+				logger.Errorf(ctx, "backend %q does not support `%s` (%q)",
+					flags.backend, opt.name, opt.val)
+				os.Exit(1)
+			}
+		}
+		if flags.allowInternalSyscalls {
+			logger.Errorf(ctx, "backend %q does not support `-allow-internal-syscalls`",
+				flags.backend)
+			os.Exit(1)
+		}
 	}
 
 	var gen generator
@@ -198,7 +225,12 @@ func main() {
 		if flags.syscalls != "" {
 			syscalls = strings.Split(flags.syscalls, ",")
 		}
-		gen = zxgen_curry.NewGenerator(f, syscalls)
+		gen = zxgen_curry.NewGeneratorWithOptions(f, zxgen_curry.Options{
+			Syscalls:              syscalls,
+			LeanNamespace:         flags.leanNamespace,
+			LeanSyscallsNamespace: flags.leanSyscallsNamespace,
+			AllowInternalSyscalls: flags.allowInternalSyscalls,
+		})
 	default:
 		logger.Errorf(ctx, "unrecognized `-backend` value: %q", flags.backend)
 		os.Exit(1)

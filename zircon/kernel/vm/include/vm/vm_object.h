@@ -24,9 +24,7 @@
 #include <kernel/lockdep.h>
 #include <kernel/mutex.h>
 #include <ktl/type_traits.h>
-#include <ktl/utility.h>
 #include <vm/arch_vm_aspace.h>
-#include <vm/attribution.h>
 #include <vm/page.h>
 #include <vm/vm.h>
 #include <vm/vm_page_list.h>
@@ -56,11 +54,6 @@ namespace internal {
 struct ChildListTag {};
 }  // namespace internal
 
-extern "C" {
-using VmObjectForEachCallback = zx_status_t (*)(VmObject* vmo, void* ctx);
-zx_status_t rust_vm_object_for_each(VmObjectForEachCallback cb, void* ctx);
-}
-
 // Common VMO base class embedded at offset 0 by the Rust `VmObjectPaged`
 // (`//zircon/kernel/vm/vm_object_paged.rs`) and `VmObjectPhysical`
 // (`//zircon/kernel/vm/vm_object_physical.rs`).
@@ -86,61 +79,7 @@ class VmObject : public fbl::ContainableBaseClasses<
   // public API
   Lock<CriticalMutex>* lock() const;
 
-  using AttributionCounts = struct vm::AttributionCounts;
-
-  bool is_child_observer_valid() const;
-
-  // Returns a null-terminated name, or the empty string if set_name() has not
-  // been called.
-  void get_name(char (&out_name)[ZX_MAX_NAME_LEN]) const TA_EXCL(lock());
-
-  // Returns a user ID associated with this VMO, or zero.
-  // Used to hold a zircon koid for Dispatcher-wrapped VMOs.
-  uint64_t user_id() const;
-
-  // Extend this enum when new child types are supported with zx_vmo_create_child().
-  // All SNAPSHOT* types are reported as kCowClone, because they all implement CoW semantics, albeit
-  // in different ways to provide different guarantees.
-  enum ChildType : uint8_t { kNotChild, kCowClone, kSlice, kReference };
-
-  uint32_t num_mappings() const;
-
-  // Returns true if this VMO is mapped into any VmAspace whose is_user()
-  // returns true.
-  bool IsMappedByUser() const;
-
   uint32_t num_children() const;
-
-  // Calls the provided |func(const VmObject&)| on every VMO in the system,
-  // from oldest to newest. Stops if |func| returns an error, returning the
-  // error value.
-  //
-  // Requires post-LK_INIT_LEVEL_EARLIEST boot phase and holds the Rust-owned
-  // global VMO list lock (`AllVmosList::lock`) across all invocations; see
-  // ForEachRef for callback rules.
-  template <typename T>
-  static zx_status_t ForEach(T func) {
-    return ForEachRef([&func](VmObject* vmo) { return func(static_cast<const VmObject&>(*vmo)); });
-  }
-
-  // Same as ForEach but passes VmObject*.
-  //
-  // Must be called after LK_INIT_LEVEL_EARLIEST in blockable thread context
-  // without holding `AllVmosList::lock` or any lock ordered after it. |func|
-  // must not re-enter `AllVmosList::lock`, must not call AddRef (yielded VMOs
-  // may have refcount 0 while entering destruction), and must not drop an
-  // upgraded RefPtr before ForEachRef returns.
-  template <typename T>
-  static zx_status_t ForEachRef(T func) {
-    auto cb = [](VmObject* vmo, void* ctx) -> zx_status_t {
-      auto& f = *static_cast<T*>(ctx);
-      return f(vmo);
-    };
-    return rust_vm_object_for_each(cb, &func);
-  }
-
-  // If this VMO has any mappings, return the maximal range spanning all the mappings.
-  ktl::optional<ktl::pair<uint64_t, uint64_t>> GetMaximalMappedRange() const;
 
   // Different operations that RangeChangeUpdate* can perform against any VmMappings that are found.
   enum class RangeChangeOp : uint8_t {

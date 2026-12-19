@@ -8,6 +8,7 @@ use crate::object::{HandleValue, IommuDispatcher, ProcessDispatcher, validate_sy
 use crate::user_copy::UserInPtr;
 use debug::ltracef;
 use kalloc::Box;
+use kalloc::prelude::*;
 use syscalls_macro::syscall;
 use zx_status::Status;
 use zx_types::{ZX_IOMMU_MAX_DESC_LEN, ZX_RIGHT_WRITE, ZX_RSRC_SYSTEM_IOMMU_BASE};

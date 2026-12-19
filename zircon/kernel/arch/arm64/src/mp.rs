@@ -614,6 +614,7 @@ pub fn arch_mp_init_percpu() {
 pub unsafe fn arch_flush_state_and_halt(flush_done: *const MpUnplugEvent) -> ! {
     debug_assert!(crate::arch_rs::ints_disabled());
     crate::kernel::thread::preempt_disable();
+    super::amu::save_for_power_down();
     // SAFETY: Caller guarantees `flush_done` satisfies `MpUnplugEvent::signal_raw`'s safety
     // contract (non-null, properly aligned, live, initialized, pinned, no `&mut` aliases, alive
     // until `signal_raw` publishes its spinlock unlock store) and no spinlocks or active

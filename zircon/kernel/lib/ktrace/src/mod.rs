@@ -30,11 +30,21 @@ use fxt_layout::{
     KernelObjectRecordHeader, MAGIC_RECORD_HEADER, RecordHeader, RecordType, StringRecordHeader,
     StringRefHeader, ThreadWakeupRecordHeader,
 };
+#[cfg(ktest)]
+pub use fxt_layout::{
+    ArgumentHeader as TestArgumentHeader, ArgumentType as TestArgumentType,
+    EventRecordHeader as TestEventRecordHeader, RecordHeader as TestRecordHeader,
+    RecordType as TestRecordType,
+};
 use kalloc::Box;
+// Also reaches the tests through their `use super::super::*`.
+use kalloc::prelude::*;
 pub use kstring::interned_string::InternedString;
 pub use kstring::{declare_interned_string, intern_string};
 use lazy_init::LazyInit;
 use pin_init::{PinInit, pin_init};
+#[cfg(ktest)]
+pub use zircon_internal::ktrace::KTRACE_GRP_POWER as TEST_KTRACE_GRP_POWER;
 use zircon_internal::ktrace::*;
 use zx_status::Status;
 use zx_types::ZX_OBJ_TYPE_THREAD;
@@ -984,6 +994,95 @@ impl KTrace {
         };
         TEST_OVERRIDE_KTRACE.store(ptr::from_ref(self), Ordering::Release);
         f()
+    }
+
+    /// Runs `f` with a thread-local test `KTrace` instance recording `categories`, then copies all
+    /// captured FXT words across all per-CPU buffers into `dst` and returns the number of words
+    /// written.
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure that:
+    ///
+    /// - The calling CPU is executing in kernel thread context with a valid, initialized current
+    ///   [`Thread`](crate::kernel::thread::Thread) (`!current_get().is_null()`).
+    /// - Interrupts are enabled, blocking is permitted, and no spinlocks are held (this function
+    ///   acquires `KTraceControl::lock` (`KMutex`), allocates per-CPU kernel-aspace buffers, and
+    ///   calls `mp::sync_exec(MpIpiTarget::All, ...)` via `KTRACE_ACTION_STOP`).
+    /// - `f` does not terminate the current thread (for example via `thread::current_exit`)
+    ///   without returning or unwinding, ensuring the thread-local override guard clears the test
+    ///   override before the temporary `KTrace` instance is dropped.
+    /// - While this call is active, no secondary CPU in early bringup before per-CPU
+    ///   thread-pointer setup (for example, x86 `%gs.base` initialization in `secondary_entry`)
+    ///   reaches a ktrace tracepoint (i.e. called after SMP bringup).
+    #[cfg(ktest)]
+    pub unsafe fn capture_for_test(
+        categories: u32,
+        dst: &mut [u64],
+        f: impl FnOnce(),
+    ) -> Result<usize, Status> {
+        let Some(ktrace) = Self::new_for_test() else {
+            return Err(Status::NO_MEMORY);
+        };
+        let page_u32 = page::SIZE as u32;
+        ktrace.init(page_u32 * max_num_cpus(), 0);
+        if categories != 0 {
+            ktrace.start_impl(categories)?;
+        }
+        // SAFETY: Preconditions forwarded from the caller.
+        unsafe {
+            ktrace.with_thread_local_override(f);
+        }
+        ktrace.control_impl(KTRACE_ACTION_STOP, 0)?;
+
+        let mut total_words = 0usize;
+        if let Some(buffers) = ktrace.buffers() {
+            for buf in buffers {
+                let avail = buf.available_bytes();
+                if avail == 0 {
+                    continue;
+                }
+                let remaining_bytes = (dst.len() - total_words) * core::mem::size_of::<u64>();
+                if (avail as usize) > remaining_bytes {
+                    return Err(Status::BUFFER_TOO_SMALL);
+                }
+                let out_bytes: &mut [u8] =
+                    zerocopy::IntoBytes::as_mut_bytes(&mut dst[total_words..]);
+                // SAFETY: `ktrace` has been stopped via `KTRACE_ACTION_STOP` (which quiesces all
+                // writers via `sync_exec`), so we have exclusive consumer access to `buf`.
+                let read_bytes = unsafe {
+                    buf.read(
+                        |offset, src| {
+                            let off = offset as usize;
+                            let end = off.checked_add(src.len()).ok_or(Status::OUT_OF_RANGE)?;
+                            let slot =
+                                out_bytes.get_mut(off..end).ok_or(Status::BUFFER_TOO_SMALL)?;
+                            slot.copy_from_slice(src);
+                            Ok(())
+                        },
+                        avail,
+                    )
+                }? as usize;
+                if !read_bytes.is_multiple_of(core::mem::size_of::<u64>()) {
+                    return Err(Status::BAD_STATE);
+                }
+                total_words += read_bytes / core::mem::size_of::<u64>();
+            }
+        }
+        Ok(total_words)
+    }
+
+    /// Resolves an interned string ID from the kernel's `.data.rel.ro` FXT string table (for
+    /// tests).
+    #[cfg(ktest)]
+    pub fn resolve_interned_string_for_test(id: u16) -> Option<&'static str> {
+        // SAFETY: Same `.data.rel.ro` interned string table invariants as `emit_starting_records`.
+        for interned in unsafe { InternedString::iter_section() } {
+            if interned.id() == id {
+                return interned.as_c_str().to_str().ok();
+            }
+        }
+        None
     }
 
     /// Cold helper resolving the active `KTrace` instance when a `ktest` thread-local override is

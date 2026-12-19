@@ -1732,6 +1732,7 @@ pub(crate) mod tests {
     use core::ptr::NonNull;
     use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
     use fbl::{HasRefCount, NameArray, Recyclable, RefCounted, RefPtr, ref_counted};
+    use kalloc::prelude::*;
     use kalloc::{AllocError, Box};
     use pin_init::stack_pin_init;
     use unittest::{

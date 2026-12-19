@@ -67,6 +67,8 @@ const DISPATCHER_KIND_VARIANT_MEMORY_STALL_EVENT: u8 = 1;
 /// so [`Dispatcher`] downcasts and deferred deletion can recover full provenance from an offset-0
 /// `Dispatcher` pointer or reference.
 pub(super) fn allocate_exposed<T>() -> Result<NonNull<MaybeUninit<T>>, AllocError> {
+    use kalloc::prelude::*;
+
     let ptr = kalloc::Box::into_non_null(kalloc::Box::try_new_uninit()?);
     ptr.as_ptr().expose_provenance();
     Ok(ptr)
@@ -2453,6 +2455,7 @@ mod tests {
     use core::ffi::c_void;
     use core::ptr::{self, NonNull};
     use kalloc::Box;
+    use kalloc::prelude::*;
     use unittest::{
         expect_eq, expect_err, expect_false, expect_ok, expect_true, unwrap_ok, unwrap_some,
     };
@@ -2949,7 +2952,7 @@ mod kind_tests {
     use pin_init::{PinInit, stack_pin_init};
     use unittest::{
         assert_eq, assert_false, assert_true, expect_eq, expect_err, expect_false, expect_ok,
-        expect_true, subtest, unwrap_ok,
+        expect_true, test_helper, unwrap_ok,
     };
     use zerocopy::FromZeros;
     use zx_status::Status;
@@ -2986,15 +2989,13 @@ mod kind_tests {
     }
 
     /// Checks that `disp` has kind `kind`, and that every path reports object type `obj_type`.
+    #[test_helper]
     fn check_kind(disp: &Dispatcher, kind: DispatcherKind, obj_type: zx_obj_type_t) -> bool {
-        let check = subtest!(|disp: &Dispatcher, kind: DispatcherKind, obj_type: zx_obj_type_t| {
-            expect_eq!(kind, disp.kind());
-            expect_eq!(obj_type, kind.obj_type());
-            expect_eq!(obj_type, disp.get_type());
-            expect_eq!(obj_type, disp.as_dyn().base().get_type());
-            expect_eq!(obj_type, disp.visit(VisitObjType));
-        });
-        check(disp, kind, obj_type)
+        expect_eq!(kind, disp.kind());
+        expect_eq!(obj_type, kind.obj_type());
+        expect_eq!(obj_type, disp.get_type());
+        expect_eq!(obj_type, disp.as_dyn().base().get_type());
+        expect_eq!(obj_type, disp.visit(VisitObjType));
     }
 
     /// Tests the kinds and object types of dispatchers of several classes.

@@ -649,6 +649,7 @@ mod tests {
     use core::ffi::c_char;
     use core::mem::MaybeUninit;
     use kalloc::Box;
+    use kalloc::prelude::*;
     use unittest::{expect_eq, expect_ok, expect_true};
     use zx_status::Status;
     use zx_types::{
@@ -667,7 +668,7 @@ mod tests {
         let mem = UserMemory::create(alloc_size)?;
         mem.commit_and_map(0..alloc_size).ok()?;
         // Heap-allocate the staging chunk to keep it off the 8 KiB kernel stack when inlined.
-        let mut chunk = Box::try_new_zeroed_slice(core::cmp::min(CHUNK_SIZE, size)).ok()?;
+        let mut chunk = Box::try_new_zeroed_init_slice(core::cmp::min(CHUNK_SIZE, size)).ok()?;
         let mut offset = 0;
         while offset < size {
             let to_write = core::cmp::min(chunk.len(), size - offset);
@@ -742,8 +743,7 @@ mod tests {
         // Heap-allocate `read_buffer` (`SIZE` = 3357 bytes) to avoid overflowing the 8 KiB kernel
         // stack when interrupted during the read loop.
         let (out_mem, out_ptr) = make_user_out(1).unwrap();
-        let mut read_buffer =
-            Box::try_new_zeroed_slice(SIZE).expect("failed to allocate read buffer");
+        let mut read_buffer = unittest::unwrap_ok!(Box::try_new_zeroed_init_slice(SIZE));
         for (i, slot) in read_buffer.iter_mut().enumerate() {
             let bytes_read = d1.read(ReadType::Consume, out_ptr, 1).expect("failed to read");
             expect_eq!(bytes_read, 1);

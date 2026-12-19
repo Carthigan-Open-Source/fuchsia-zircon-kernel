@@ -22,6 +22,7 @@ use core::pin::Pin;
 use core::ptr::NonNull;
 use fbl::{DoublyLinkedList, DoublyLinkedListContainable, DoublyLinkedListNode, UniquePtr};
 use kalloc::Box;
+use kalloc::prelude::*;
 use pin_init::{PinInit, pin_data, pin_init};
 use zx_status::Status;
 

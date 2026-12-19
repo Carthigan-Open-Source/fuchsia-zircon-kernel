@@ -40,7 +40,7 @@ mod tests {
     use pin_init::stack_pin_init;
     use unittest::{
         assert_eq, assert_err, assert_ok, assert_true, expect_eq, expect_err, expect_false,
-        expect_ne, expect_ok, expect_true, subtest, unwrap_ok,
+        expect_ne, expect_ok, expect_true, test_helper, unwrap_ok,
     };
     use zx_status::Status;
     use zx_types::{ZX_OK, ZX_TIME_INFINITE, zx_sampler_config_t};
@@ -508,92 +508,91 @@ mod tests {
     ///
     /// Must be called in post-threading context where blocking is permitted, with no thread lock,
     /// scheduler queue lock, spinlock, or active `ChainLockTransaction` held.
+    #[test_helper]
     unsafe fn run_system_suspend_test(
         name: &'static CStr,
         pend_ipi: bool,
         expected: Result<(), Status>,
     ) -> bool {
-        (subtest!(|| {
-            if cfg!(target_arch = "riscv64") {
-                // TODO(https://fxbug.dev/42086046): Re-enable when RISC-V supports CPU hotplug.
-                kprintln!("skipping test, hotplug only supported on x64 and arm64");
-                return true;
-            }
+        if cfg!(target_arch = "riscv64") {
+            // TODO(https://fxbug.dev/42086046): Re-enable when RISC-V supports CPU hotplug.
+            kprintln!("skipping test, hotplug only supported on x64 and arm64");
+            return true;
+        }
 
-            // SAFETY: Caller guarantees post-threading context with no locks or transaction held;
-            // `_restore_cpus` drops before `_restore_affinity` so CPUs return before affinity does.
-            let _restore_affinity = unsafe { pin_current_to_cpu(BOOT_CPU_ID) };
-            assert_eq!(BOOT_CPU_ID, curr_cpu_num());
+        // SAFETY: Caller guarantees post-threading context with no locks or transaction held;
+        // `_restore_cpus` drops before `_restore_affinity` so CPUs return before affinity does.
+        let _restore_affinity = unsafe { pin_current_to_cpu(BOOT_CPU_ID) };
+        assert_eq!(BOOT_CPU_ID, curr_cpu_num());
 
-            let online_before = mp::get_online_mask();
-            let _restore_cpus = zr::defer(move || {
-                let to_hotplug = online_before & !mp::get_online_mask();
-                if to_hotplug != 0 {
-                    let status = mp::hotplug_cpu_mask(to_hotplug);
+        let online_before = mp::get_online_mask();
+        let _restore_cpus = zr::defer(move || {
+            let to_hotplug = online_before & !mp::get_online_mask();
+            if to_hotplug != 0 {
+                let status = mp::hotplug_cpu_mask(to_hotplug);
+                assert!(
+                    status.is_ok(),
+                    "mp::hotplug_cpu_mask({:#x}) failed: {}",
+                    to_hotplug,
+                    Status::result_into_raw(status),
+                );
+                // Bound the wait so that a CPU which fails to come back produces a clear
+                // failure rather than a hang. Subsequent tests could not run correctly without
+                // it anyway.
+                let deadline = current_mono_time() + DurationMono::from_seconds(10);
+                while (mp::get_online_mask() & to_hotplug) != to_hotplug
+                    || (peek_active_mask() & to_hotplug) != to_hotplug
+                {
                     assert!(
-                        status.is_ok(),
-                        "mp::hotplug_cpu_mask({:#x}) failed: {}",
+                        current_mono_time() < deadline,
+                        "timed out waiting for CPUs {:#x} to come online \
+                         (online {:#x}, active {:#x})",
                         to_hotplug,
-                        Status::result_into_raw(status),
+                        mp::get_online_mask(),
+                        peek_active_mask(),
                     );
-                    // Bound the wait so that a CPU which fails to come back produces a clear
-                    // failure rather than a hang. Subsequent tests could not run correctly without
-                    // it anyway.
-                    let deadline = current_mono_time() + DurationMono::from_seconds(10);
-                    while (mp::get_online_mask() & to_hotplug) != to_hotplug
-                        || (peek_active_mask() & to_hotplug) != to_hotplug
-                    {
-                        assert!(
-                            current_mono_time() < deadline,
-                            "timed out waiting for CPUs {:#x} to come online \
-                             (online {:#x}, active {:#x})",
-                            to_hotplug,
-                            mp::get_online_mask(),
-                            peek_active_mask(),
-                        );
-                        let _ = sleep_relative(DurationMono::from_micros(200));
-                    }
-                }
-            });
-
-            let secondaries = online_before & !cpu_num_to_mask(BOOT_CPU_ID);
-            if secondaries != 0 {
-                assert_ok!(mp::unplug_cpu_mask(secondaries, ZX_TIME_INFINITE));
-            }
-            assert_eq!(cpu_num_to_mask(BOOT_CPU_ID), mp::get_online_mask());
-
-            let suspend = || {
-                let _apd = AutoPreemptDisabler::new();
-                let curr_cpu = curr_cpu_num();
-                if curr_cpu != BOOT_CPU_ID {
-                    return (curr_cpu, Err(Status::BAD_STATE));
-                }
-                let _irqd = InterruptDisableGuard::new();
-                if pend_ipi {
-                    // Pend an interrupt to ourselves to ensure that `platform_suspend_system`
-                    // returns quickly.
-                    mp::interrupt(MpIpiTarget::Mask, cpu_num_to_mask(curr_cpu));
-                }
-                // SAFETY: Runs on a freshly spawned kernel-only worker thread on `BOOT_CPU_ID`
-                // while all secondaries are unplugged, with preemption and interrupts disabled.
-                let status = unsafe { platform_suspend_system() };
-                (curr_cpu, status)
-            };
-            // SAFETY: Context preconditions are forwarded from `run_system_suspend_test`.
-            let (curr_cpu, status) = unwrap_ok!(
-                unsafe { run_on_kernel_thread(name, suspend) },
-                "failed to create worker thread"
-            );
-            assert_eq!(BOOT_CPU_ID, curr_cpu);
-            match expected {
-                Ok(()) => {
-                    assert_ok!(status);
-                }
-                Err(err) => {
-                    assert_err!(status, err);
+                    let _ = sleep_relative(DurationMono::from_micros(200));
                 }
             }
-        }))()
+        });
+
+        let secondaries = online_before & !cpu_num_to_mask(BOOT_CPU_ID);
+        if secondaries != 0 {
+            assert_ok!(mp::unplug_cpu_mask(secondaries, ZX_TIME_INFINITE));
+        }
+        assert_eq!(cpu_num_to_mask(BOOT_CPU_ID), mp::get_online_mask());
+
+        let suspend = || {
+            let _apd = AutoPreemptDisabler::new();
+            let curr_cpu = curr_cpu_num();
+            if curr_cpu != BOOT_CPU_ID {
+                return (curr_cpu, Err(Status::BAD_STATE));
+            }
+            let _irqd = InterruptDisableGuard::new();
+            if pend_ipi {
+                // Pend an interrupt to ourselves to ensure that `platform_suspend_system`
+                // returns quickly.
+                mp::interrupt(MpIpiTarget::Mask, cpu_num_to_mask(curr_cpu));
+            }
+            // SAFETY: Runs on a freshly spawned kernel-only worker thread on `BOOT_CPU_ID`
+            // while all secondaries are unplugged, with preemption and interrupts disabled.
+            let status = unsafe { platform_suspend_system() };
+            (curr_cpu, status)
+        };
+        // SAFETY: Context preconditions are forwarded from `run_system_suspend_test`.
+        let (curr_cpu, status) = unwrap_ok!(
+            unsafe { run_on_kernel_thread(name, suspend) },
+            "failed to create worker thread"
+        );
+        assert_eq!(BOOT_CPU_ID, curr_cpu);
+        match expected {
+            Ok(()) => {
+                assert_ok!(status);
+            }
+            Err(err) => {
+                assert_err!(status, err);
+            }
+        }
     }
 
     /// Verifies that `platform_suspend_system` fails with `Status::NOT_SUPPORTED` when unsupported.
@@ -1077,7 +1076,7 @@ mod tests {
         let active_before = peek_active_mask();
 
         // No firmware we test on refuses CPU_OFF, so have the platform act as if it had.
-        platform_suspend_off_cpu_refuse_for_testing(Some(|| {}));
+        platform_suspend_off_cpu_refuse_for_testing(Some(|| true));
         let _stop_refusing = zr::defer(|| platform_suspend_off_cpu_refuse_for_testing(None));
 
         // Do it twice, to check that the first refusal left the CPU able to try again.
@@ -1315,8 +1314,8 @@ mod tests {
             return true;
         }
 
-        /// Runs on the target at the point where it would power off.
-        fn hold_at_cpu_off() {
+        /// Runs on the target at the point where it would power off, and then refuses it.
+        fn hold_at_cpu_off() -> bool {
             HOLD_AT_CPU_OFF_REACHED.store(true, Ordering::Release);
             while !HOLD_AT_CPU_OFF_RELEASE.load(Ordering::Acquire) {
                 libarch::r#yield();
@@ -1326,6 +1325,7 @@ mod tests {
             while current_mono_time() < deadline {
                 libarch::r#yield();
             }
+            true
         }
 
         /// Suspends the CPU it runs on until told to stop.

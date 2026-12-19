@@ -10,6 +10,7 @@ use crate::object::{
 use crate::user_copy::{UserInPtr, UserOutPtr};
 use debug::ltracef;
 use kalloc::Box;
+use kalloc::prelude::*;
 use syscalls_macro::syscall;
 use zx_status::Status;
 use zx_types::{

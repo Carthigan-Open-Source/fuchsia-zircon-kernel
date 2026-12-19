@@ -11,7 +11,7 @@
 
 use crate::arch_rs::arm64::dap::arm64_dap_is_configured;
 use crate::arch_rs::arm64::{
-    MPIDR_EL1_RAW, arch_curr_cpu_num, arch_max_num_cpus, arch_mp_cpu_unplug,
+    MPIDR_EL1_RAW, amu, arch_curr_cpu_num, arch_max_num_cpus, arch_mp_cpu_unplug,
     arch_mp_prep_cpu_unplug, arch_mp_send_ipi, arch_register_mpid, arch_set_num_cpus,
     arm64_create_secondary_stack, arm64_free_secondary_stack, arm64_mmu_early_init,
     arm64_secondary_resume_start_paddr, arm64_secondary_start_paddr, clean_dcache_range,
@@ -657,6 +657,7 @@ pub unsafe fn platform_suspend_cpu(
         // `lockup_init`, the platform timer, and the global PRNG were initialized before
         // `platform_init` set `CPU_SUSPEND_SUPPORTED` (checked above).
         unsafe { lockup_percpu_init() };
+        amu::log_pending_resume_curr_cpu();
     } else {
         // If the requested power state isn't a "power down" power state, then make
         // sure we did not in fact power down.
@@ -1853,6 +1854,9 @@ pub unsafe fn platform_enter_psci_idle(
     // SAFETY: Restores GIC and local timer/`CNTKCTL_EL1`; `PreparedPsciIdle` guarantees
     // `CPU_SUSPEND_SUPPORTED == true`.
     unsafe { hw_state.restore(powered_down) };
+    if powered_down == CpuPoweredDown::Yes {
+        amu::log_pending_resume_curr_cpu();
+    }
 
     if newly_disabled_count != 0 {
         core::hint::cold_path();
@@ -2027,6 +2031,7 @@ pub unsafe fn platform_suspend_system() -> Result<(), Status> {
     // the platform timer, and the global PRNG were initialized before `platform_init` set
     // `SYSTEM_SUSPEND_SUPPORTED` (checked above).
     unsafe { lockup_percpu_init() };
+    amu::log_pending_resume_curr_cpu();
 
     ltracef!(
         "platform_suspend_system for cpu-{} current_boot_time={}, done\n",
@@ -2043,24 +2048,29 @@ pub fn platform_supports_suspend_off_cpu() -> bool {
     SUSPEND_OFF_CPU_SUPPORTED.load()
 }
 
-/// If not null, the `fn()` that [`refuse_cpu_off_for_test`] calls before it refuses.
+/// If not null, the `fn() -> bool` that [`refuse_cpu_off_for_test`] calls to decide whether to
+/// refuse.
 ///
-/// Safety invariant: only ever holds null or a pointer cast from a `fn()`.
+/// Safety invariant: only ever holds null or a pointer cast from a `fn() -> bool`.
 #[cfg(ktest)]
 static BEFORE_REFUSING_CPU_OFF_FOR_TEST: AtomicPtr<()> = AtomicPtr::new(core::ptr::null_mut());
 
 /// Stands in for the firmware's CPU_OFF while tests make it refuse: runs the function the test
-/// gave, then returns PSCI_DENIED.
+/// gave, and returns PSCI_DENIED if that returns true. If it returns false, returns `None`, so
+/// that the firmware powers the CPU off after all.
 #[cfg(ktest)]
-fn refuse_cpu_off_for_test() -> u64 {
+fn refuse_cpu_off_for_test() -> Option<u64> {
     let before_refusing = BEFORE_REFUSING_CPU_OFF_FOR_TEST.load(Ordering::SeqCst);
     if !before_refusing.is_null() {
         // SAFETY: By `BEFORE_REFUSING_CPU_OFF_FOR_TEST`'s safety invariant, a non-null value was
-        // cast from a `fn()`.
-        let before_refusing = unsafe { core::mem::transmute::<*mut (), fn()>(before_refusing) };
-        before_refusing();
+        // cast from a `fn() -> bool`.
+        let before_refusing =
+            unsafe { core::mem::transmute::<*mut (), fn() -> bool>(before_refusing) };
+        if !before_refusing() {
+            return None;
+        }
     }
-    PSCI_DENIED_IN_W0
+    Some(PSCI_DENIED_IN_W0)
 }
 
 /// Makes the firmware appear to refuse the CPU_OFF of later [`platform_suspend_off_cpu`] calls,
@@ -2068,9 +2078,10 @@ fn refuse_cpu_off_for_test() -> u64 {
 ///
 /// The refusal is faked at the PSCI call itself (see [`psci_fake_cpu_off_for_test`]), so
 /// everything else runs as it would for a real one. `before_refusing` runs at that point, on the
-/// CPU that is being refused, with interrupts disabled.
+/// CPU that would power off, with interrupts disabled, and returns whether to refuse: if it
+/// returns false, the firmware powers that CPU off after all.
 #[cfg(ktest)]
-pub fn platform_suspend_off_cpu_refuse_for_testing(before_refusing: Option<fn()>) {
+pub fn platform_suspend_off_cpu_refuse_for_testing(before_refusing: Option<fn() -> bool>) {
     if let Some(before_refusing) = before_refusing {
         BEFORE_REFUSING_CPU_OFF_FOR_TEST.store(before_refusing as *mut (), Ordering::SeqCst);
         psci_fake_cpu_off_for_test(Some(refuse_cpu_off_for_test));
@@ -2780,6 +2791,18 @@ pub fn platform_mp_cpu_unplug(cpu_id: cpu_num_t) -> Result<(), Status> {
     arch_mp_cpu_unplug(cpu_id)
 }
 
+/// Disables local interrupts, halts any remaining online peer CPUs, drains the serial TX FIFO,
+/// quiesces any live SMMUv3 instances, and invokes `power_reboot`.
+fn reboot_with_quiesce(flags: PowerRebootFlags) {
+    disable_ints();
+    if (get_online_mask() & !cpu_num_to_mask(arch_curr_cpu_num())) != 0 {
+        halt_other_cpus();
+    }
+    platform_serial_drain_tx();
+    crate::arm_smmu::quiesce_for_reboot();
+    power_reboot(flags);
+}
+
 /// The platform specific actions to be taken in a halt situation: reboots or shuts down as
 /// `suggested_action` asks, drops into the panic shell after a panic unless it reboots, and
 /// otherwise spins forever.
@@ -2789,20 +2812,17 @@ pub fn platform_specific_halt(
     halt_on_panic: bool,
 ) -> ! {
     if suggested_action == PlatformHaltAction::Reboot {
-        platform_serial_drain_tx();
-        power_reboot(if reason == ZirconCrashReason::NoCrash {
+        reboot_with_quiesce(if reason == ZirconCrashReason::NoCrash {
             PowerRebootFlags::Normal
         } else {
             PowerRebootFlags::Panic
         });
         kprint!("reboot failed\n");
     } else if suggested_action == PlatformHaltAction::RebootBootloader {
-        platform_serial_drain_tx();
-        power_reboot(PowerRebootFlags::Bootloader);
+        reboot_with_quiesce(PowerRebootFlags::Bootloader);
         kprint!("reboot-bootloader failed\n");
     } else if suggested_action == PlatformHaltAction::RebootRecovery {
-        platform_serial_drain_tx();
-        power_reboot(PowerRebootFlags::Recovery);
+        reboot_with_quiesce(PowerRebootFlags::Recovery);
         kprint!("reboot-recovery failed\n");
     } else if suggested_action == PlatformHaltAction::Shutdown {
         platform_serial_drain_tx();
@@ -2814,8 +2834,7 @@ pub fn platform_specific_halt(
         thread::current_get_backtrace(&mut bt);
         bt.print();
         if !halt_on_panic {
-            platform_serial_drain_tx();
-            power_reboot(PowerRebootFlags::Panic);
+            reboot_with_quiesce(PowerRebootFlags::Panic);
             kprint!("reboot failed\n");
         }
         dprintf!(ALWAYS, "CRASH: starting debug shell... (reason = {})\n", reason as u32);

@@ -11,6 +11,7 @@ use core::pin::Pin;
 use core::sync::atomic::{AtomicPtr, AtomicU64, AtomicUsize, Ordering, compiler_fence};
 
 use debug::dprintf;
+use kalloc::prelude::*;
 use percpu_bindings as bindings;
 use pin_init::{PinInit, pin_data, pin_init};
 
@@ -195,9 +196,9 @@ pub struct PerCpu {
     pub vm_page_counts: VmPageCounts,
     /// lockup_detector state.
     ///
-    /// Every active CPU wakes up periodically (even during periods of suspend-to-idle) to record a
-    /// heartbeat, as well as to check to see if any of its peers are showing signs of problems.
-    /// The lockup detector timer is the timer used for this.
+    /// Every active CPU periodically records a heartbeat and checks its peers for lockups using
+    /// this timer. Initialized as a deferrable boot-clock timer so waking timers never coalesce
+    /// onto it.
     ///
     /// This field is not a member of LockupDetectorState because Timer depends on
     /// SpinLock, which depends on lockup_detector.  By pulling it out of
@@ -358,7 +359,7 @@ impl PerCpu {
             counters: CounterArena::new().cpu_data(cpu_num as usize),
             dpc_runner <- DpcRunner::new(),
             vm_page_counts: VmPageCounts::default(),
-            lockup_detector_timer <- Timer::init(ZX_CLOCK_BOOT),
+            lockup_detector_timer <- Timer::init_deferrable(ZX_CLOCK_BOOT),
             sampling_timer <- Timer::init(ZX_CLOCK_MONOTONIC),
             memory_stall_accumulator <- StallAccumulator::init(),
             #[cfg(target_arch = "aarch64")]
@@ -516,7 +517,7 @@ impl PerCpu {
         // Compute the processing rate of each CPU.
         {
             if let Ok(mut performance_class) =
-                kalloc::Box::<[u8]>::try_new_zeroed_slice(processor_count)
+                kalloc::Box::<[u8]>::try_new_zeroed_init_slice(processor_count)
             {
                 let mut max_performance_class: u8 = 0;
                 for i in 0..(processor_count as cpu_num_t) {

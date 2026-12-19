@@ -13,6 +13,7 @@ use core::ffi::{c_int, c_void};
 use core::mem::{align_of, size_of};
 use core::ptr::NonNull;
 use core::sync::atomic::{Ordering, compiler_fence};
+use kalloc::prelude::*;
 
 use affine::Round;
 use debug::tracef;
@@ -356,7 +357,7 @@ fn bench_cset_wide() {
 
 #[inline(never)]
 fn bench_memcpy() {
-    let Ok(mut buf) = kalloc::Box::<[u8]>::try_new_zeroed_slice(BUFSIZE) else {
+    let Ok(mut buf) = kalloc::Box::<[u8]>::try_new_zeroed_init_slice(BUFSIZE) else {
         tracef!("error: calloc failed\n");
         return;
     };

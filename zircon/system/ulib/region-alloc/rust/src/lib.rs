@@ -126,6 +126,7 @@ use fbl::{
     Recyclable, RefPtr, TrackingSize, UniquePtr, WavlTree, WavlTreeContainable, WavlTreeKeyable,
     WavlTreeNode,
 };
+use kalloc::prelude::*;
 use kalloc::{AllocError, Box};
 use ksync::{ExclusiveLockPolicy, KMutex, RawLock, guarded, kcell_init, lock};
 use zr::static_assert;

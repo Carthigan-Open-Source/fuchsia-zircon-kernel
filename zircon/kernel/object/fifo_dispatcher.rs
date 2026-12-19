@@ -19,6 +19,7 @@ use core::convert::Infallible;
 use core::pin::Pin;
 use fbl::{Canary, RefPtr};
 use kalloc::Box;
+use kalloc::prelude::*;
 use ksync::{KMutex, PhantomMutex, guarded};
 use pin_init::{PinInit, pin_data, pin_init, pinned_drop};
 use zx_status::Status;
@@ -111,8 +112,10 @@ impl FifoDispatcher {
         let holder0 = PeerHolder::<Self>::create().map_err(|_| Status::NO_MEMORY)?;
         let holder1 = holder0.clone();
 
-        let data0 = Box::<[u8]>::try_new_zeroed_slice(total_size).map_err(|_| Status::NO_MEMORY)?;
-        let data1 = Box::<[u8]>::try_new_zeroed_slice(total_size).map_err(|_| Status::NO_MEMORY)?;
+        let data0 =
+            Box::<[u8]>::try_new_zeroed_init_slice(total_size).map_err(|_| Status::NO_MEMORY)?;
+        let data1 =
+            Box::<[u8]>::try_new_zeroed_init_slice(total_size).map_err(|_| Status::NO_MEMORY)?;
 
         let create_single = |holder: RefPtr<PeerHolder<Self>>,
                              data: Box<[u8]>|

@@ -8,6 +8,7 @@ use core::convert::Infallible;
 use core::pin::Pin;
 
 use bitmap::{FreeList, RleBitmap, RleBitmapElement};
+use kalloc::prelude::*;
 use ksync::{KMutex, guarded};
 use pin_init::{PinInit, pin_init};
 use zx_status::Status;

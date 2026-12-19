@@ -12,6 +12,10 @@
 
 extern crate self as fbl;
 
+#[allow(unused_imports)]
+#[macro_use(assert, assert_eq, assert_ne, debug_assert, debug_assert_eq, debug_assert_ne)]
+extern crate zr;
+
 mod bits;
 mod bounded_vec;
 mod canary;

@@ -243,6 +243,7 @@ const _: () = {
 mod tests {
     use core::ffi::c_void;
     use core::sync::atomic::{AtomicBool, Ordering};
+    use kalloc::prelude::*;
 
     use pin_init::stack_pin_init;
     use unittest::{assert_eq, assert_ok, expect_err, expect_ok, expect_true, unwrap_ok};

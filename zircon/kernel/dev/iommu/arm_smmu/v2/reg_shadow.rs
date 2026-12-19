@@ -65,6 +65,7 @@
 
 use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering};
 
+use kalloc::prelude::*;
 use regio::{Offset, RwUnsafe};
 use zx_status::Status;
 

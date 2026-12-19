@@ -487,6 +487,7 @@ mod console {
     use core::slice;
 
     use fbl::RefPtr;
+    use kalloc::prelude::*;
     use kprint::{kprint, kprintln};
     use zx_status::Status;
 

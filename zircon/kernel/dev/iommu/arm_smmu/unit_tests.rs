@@ -2440,6 +2440,7 @@ mod dpc_worker_test {
     use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
     use debug::dprintf;
+    use kalloc::prelude::*;
     use pin_init::stack_pin_init;
     use zx_types::{ZX_OK, ZX_TIME_INFINITE};
 

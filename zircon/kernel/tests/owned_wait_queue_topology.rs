@@ -11,6 +11,7 @@ mod owq_topology_tests {
     use core::ffi::c_void;
     use core::pin::Pin;
     use core::sync::atomic::{AtomicBool, AtomicI64, AtomicPtr, AtomicUsize, Ordering};
+    use kalloc::prelude::*;
     use kprint::kprintln;
     use lazy_init::LazyInit;
     use pin_init::stack_pin_init;

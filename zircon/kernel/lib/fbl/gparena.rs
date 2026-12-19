@@ -783,9 +783,10 @@ mod tests {
     use core::ffi::c_void;
     use core::ptr::{self, NonNull};
     use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use kalloc::prelude::*;
     use pin_init::{pin_data, pin_init, stack_pin_init, stack_try_pin_init};
     use unittest::{
-        assert_ok, assert_true, expect_eq, expect_false, expect_true, subtest, unwrap_ok,
+        assert_ok, assert_true, expect_eq, expect_false, expect_true, test_helper, unwrap_ok,
         unwrap_some,
     };
     use zx_status::Status;
@@ -972,7 +973,7 @@ mod tests {
 
     /// Allocates a heap-backed slice of `len` `Option<NonNull<u8>>` slots initialized to `None`.
     fn alloc_ptr_slice(len: usize) -> Result<kalloc::Box<[Option<NonNull<u8>>]>, Status> {
-        let slice = kalloc::Box::<[Option<NonNull<u8>>]>::try_new_zeroed_uninit_slice(len)
+        let slice = kalloc::Box::<[Option<NonNull<u8>>]>::try_new_zeroed_slice(len)
             .map_err(|_| Status::NO_MEMORY)?;
         // SAFETY: `Option<NonNull<u8>>` is guaranteed by the null-pointer layout optimization to
         // represent `None` as all-zero bytes.
@@ -1027,6 +1028,7 @@ mod tests {
     /// Allocates every object in an arena, then frees them all and allocates them all again. This
     /// checks that the free list can refer to every object in the arena, including for object
     /// sizes that are not a power of two.
+    #[test_helper]
     fn alloc_all<const P: usize, const O: usize>() -> bool {
         // Use enough objects that the arena has to grow several times, and that fill a whole
         // number of pages, so that the arena holds exactly this many objects.
@@ -1036,50 +1038,47 @@ mod tests {
         }
         let count = 16 * page::SIZE / O;
 
-        let case = subtest!(|| {
-            stack_pin_init!(let arena = GPArena::<P, O>::new());
-            assert_ok!(arena.as_mut().init(b"test", count));
+        stack_pin_init!(let arena = GPArena::<P, O>::new());
+        assert_ok!(arena.as_mut().init(b"test", count));
 
-            let mut allocs = unwrap_ok!(alloc_ptr_slice(count));
+        let mut allocs = unwrap_ok!(alloc_ptr_slice(count));
 
-            // Objects are initially allocated in address order.
-            for (i, slot) in allocs.iter_mut().enumerate() {
-                let p = unwrap_some!(arena.alloc());
-                expect_true!(p.as_ptr().cast_const() == base_offset(&arena, i * O));
-                *slot = Some(p);
+        // Objects are initially allocated in address order.
+        for (i, slot) in allocs.iter_mut().enumerate() {
+            let p = unwrap_some!(arena.alloc());
+            expect_true!(p.as_ptr().cast_const() == base_offset(&arena, i * O));
+            *slot = Some(p);
+        }
+        expect_true!(arena.alloc().is_none());
+
+        // Free the objects in an order other than address order: first the objects with an
+        // even index, then those with an odd index.
+        let evens = count.div_ceil(2);
+        let free_order = |n: usize| if n < evens { 2 * n } else { 2 * (n - evens) + 1 };
+        for n in 0..count {
+            let p = unwrap_some!(allocs[free_order(n)]);
+            // SAFETY: Every slot in `allocs` is currently allocated from `arena`.
+            unsafe {
+                arena.free(p);
             }
-            expect_true!(arena.alloc().is_none());
+        }
 
-            // Free the objects in an order other than address order: first the objects with an
-            // even index, then those with an odd index.
-            let evens = count.div_ceil(2);
-            let free_order = |n: usize| if n < evens { 2 * n } else { 2 * (n - evens) + 1 };
-            for n in 0..count {
-                let p = unwrap_some!(allocs[free_order(n)]);
-                // SAFETY: Every slot in `allocs` is currently allocated from `arena`.
-                unsafe {
-                    arena.free(p);
-                }
-            }
+        // As the free list is LIFO, the objects should be reallocated in the reverse of that
+        // order.
+        for n in (0..count).rev() {
+            let expected = allocs[free_order(n)];
+            expect_true!(arena.alloc() == expected);
+        }
+        expect_true!(arena.alloc().is_none());
 
-            // As the free list is LIFO, the objects should be reallocated in the reverse of that
-            // order.
-            for n in (0..count).rev() {
-                let expected = allocs[free_order(n)];
-                expect_true!(arena.alloc() == expected);
+        // Cleanup.
+        for slot in &*allocs {
+            let p = unwrap_some!(*slot);
+            // SAFETY: Every slot in `allocs` is currently allocated from `arena`.
+            unsafe {
+                arena.free(p);
             }
-            expect_true!(arena.alloc().is_none());
-
-            // Cleanup.
-            for slot in &*allocs {
-                let p = unwrap_some!(*slot);
-                // SAFETY: Every slot in `allocs` is currently allocated from `arena`.
-                unsafe {
-                    arena.free(p);
-                }
-            }
-        });
-        case()
+        }
     }
 
     /// Verifies full allocation, non-sequential free, and LIFO reallocation for 8-byte slots.

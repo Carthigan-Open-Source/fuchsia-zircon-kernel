@@ -436,6 +436,48 @@ is on without reading or writing MMIO (matching `init`). Likewise, if `init` rej
 or misconfigured powered instance before touching hardware registers, the hardware is left as the
 bootloader configured it (matching SMMUv2).
 
+### Warm reboot (`quiesce_for_reboot`)
+
+On firmware whose PSCI `SYSTEM_RESET` resets only the application-processor domain and does not
+reset the SMMU, an SMMUv3 left enabled by this driver would remain enabled across a warm reboot,
+still pointing at Zircon's stream table with `SMMU_GBPA.ABORT == 1`, causing the next boot stage's
+DMA to abort.
+
+`prepare_power_off` is not suitable for the reboot path: it acquires mutexes and spinlocks, runs in
+thread context, may sleep in `poll_until`, and intentionally leaves `SMMU_GBPA.ABORT == 1`.
+Instead, `platform_specific_halt` calls `arm_smmu::quiesce_for_reboot()` (which calls
+`SmmuV3::quiesce_for_reboot()`) immediately before each `power_reboot()` call (including panic
+reboot):
+
+- **Lock-free registry and power-state safety**: Active non-`Disabled` instances register their
+  immutable Page 0 MMIO base and a packed atomic state word (`claimed`, `mmio_live`, and reboot
+  `SMMU_GBPA`) in an unbounded lock-free prepend-only singly-linked list (`REBOOT_HEAD`) of
+  immortal heap-allocated `RebootNode`s (marked unclaimed on `teardown()` for same-base reuse
+  without freeing memory or tearing fields across instances). `mmio_live` is set `true` (followed
+  by a full-system `device_memory_barrier`) inside `cmdq_lock` right before `quiesce()` in `init()`
+  and `reinit_after_power_on()` (so even a panic during `assert_ids_unchanged()` or `bring_up()`
+  still cleans up `SMMU_GBPA.ABORT == 1`), and cleared to `false` before `prepare_power_off()`
+  returns, on `Err` return from `reinit_after_power_on()`, and on `teardown()`. An owner-aware
+  atomic `REBOOT_STATE` gate prevents `init()`, `prepare_power_off()`, and
+  `reinit_after_power_on()` from racing reboot quiesce and stops a second CPU from entering
+  `power_reboot()` early. Instances that are `Disabled`, `OFF_AT_BOOT` and not yet powered, or
+  already prepared for power-off are skipped without touching MMIO.
+- **Bounded pure-spin, non-panicking**: Before calling `quiesce_for_reboot()`,
+  `platform_specific_halt` disables interrupts and halts any remaining online peer CPUs. For each
+  live instance, `quiesce_for_reboot()` atomically consumes `mmio_live` (preventing synchronous
+  abort fault loops), waits for any in-flight `SMMU_GBPA`/`SMMU_CR0`/`SMMU_IRQ_CTRL` updates to
+  settle, writes `SMMU_GBPA`, `SMMU_CR0 = 0` (clearing `SMMUEN` before `ATSCHK` when restoring
+  `ABORT == 1` with `ATSCHK` set), and `SMMU_IRQ_CTRL = 0` using boot-clock bounded pure-spin
+  waits, and finishes with a trailing `device_memory_barrier` before `power_reboot()`. It never
+  acquires locks, never sleeps, and never panics on timeout.
+- **`SMMU_GBPA` policy**: When `SMMU_CR0.SMMUEN == 0` at boot, `SmmuV3::init()` captures the
+  boot-time `SMMU_GBPA` starting from bypass-with-incoming (`ABORT = 0`, `SHCFG = 0b01`, reserved
+  bits zeroed): if `ABORT != 0` it preserves `ABORT = 1` with incoming attributes; otherwise it
+  copies type/shareability/allocation fields when `SMMU_IDR1.ATTR_TYPES_OVR != 0` and permission
+  fields (`INSTCFG`, `PRIVCFG`) when `SMMU_IDR1.ATTR_PERMS_OVR != 0`. When an instance was
+  `OFF_AT_BOOT` or already had `SMMUEN == 1` at boot, it falls back to bypass with incoming
+  transaction attributes (`ABORT = 0`, `SHCFG = 0b01`).
+
 ### An instance which is off at boot
 
 The ZBI item says so (`ZBI_ARM_SMMU_V3_FLAGS_OFF_AT_BOOT`); nothing can be read to find out. Such
@@ -528,3 +570,6 @@ exercised in the kernel suite.
   privileged read, so such a mapping would be readable by a device which presents its
   transactions as privileged.
 - Hardware that forces the stall fault model is not supported.
+- The host tests catch a page being allocated or freed with a spinlock held, but not the heap
+  being used with one held. The kernel asserts on both; booting the kernel with an SMMUv3
+  present (QEMU's `virt` machine has one) is what covers the second.

@@ -628,7 +628,7 @@ impl VmObjectInterface for VmObjectPhysical {
     }
 
     fn child_type(&self) -> ChildType {
-        if self.is_slice { ChildType::kSlice } else { ChildType::kNotChild }
+        if self.is_slice { ChildType::Slice } else { ChildType::NotChild }
     }
 
     unsafe fn get_page(

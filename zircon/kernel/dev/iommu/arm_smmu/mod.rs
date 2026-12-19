@@ -70,3 +70,14 @@ pub unsafe fn init(
         }
     }
 }
+
+/// Lock-free quiesce of every currently powered, enabled SMMUv3 instance before a warm reboot.
+///
+/// Called from `platform_specific_halt` immediately before `power_reboot()` so firmware whose PSCI
+/// `SYSTEM_RESET` does not reset the SMMU does not inherit an enabled SMMU with `SMMU_GBPA.ABORT`
+/// set. Safe to call in halt/panic context (takes no locks, never sleeps, never panics, and skips
+/// unpowered or disabled instances).
+#[cfg(all(is_kernel, target_arch = "aarch64"))]
+pub fn quiesce_for_reboot() {
+    v3::SmmuV3::quiesce_for_reboot();
+}

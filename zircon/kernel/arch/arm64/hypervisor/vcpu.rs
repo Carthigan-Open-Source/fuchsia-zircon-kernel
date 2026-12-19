@@ -15,6 +15,7 @@ use core::ptr::{self, NonNull};
 use core::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 use debug::dprintf;
 use fbl::{Recyclable, UniquePtr};
+use kalloc::prelude::*;
 use ksync::KCell;
 use libarch::arm64::HypervisorConfigurationRegister;
 use pin_init::{PinInit, Zeroable, pin_data, pin_init};

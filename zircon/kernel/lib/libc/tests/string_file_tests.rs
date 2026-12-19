@@ -12,55 +12,50 @@ mod string_file_tests {
     use core::fmt::Write as _;
 
     use libc::stdio::StringFile;
-    use unittest::{assert_eq, assert_true, expect_eq, expect_true, subtest};
+    use unittest::{assert_eq, assert_true, expect_eq, expect_true, test_helper};
 
     const FILL_BYTE: u8 = 0xff;
 
     /// Checks the used and available regions of `file`, whose buffer starts at address `base` and
     /// holds `capacity` bytes, after `written` bytes have been written to it.
+    #[test_helper]
     fn validate_regions(
         file: &mut StringFile<'_>,
         base: usize,
         capacity: usize,
         written: usize,
     ) -> bool {
-        let check =
-            subtest!(|file: &mut StringFile<'_>, base: usize, capacity: usize, written: usize| {
-                let effective_capacity = capacity.saturating_sub(1);
-                let expected_used = written.min(effective_capacity);
-                let expected_avail = effective_capacity - expected_used;
+        let effective_capacity = capacity.saturating_sub(1);
+        let expected_used = written.min(effective_capacity);
+        let expected_avail = effective_capacity - expected_used;
 
-                let used_region = file.used_region();
-                assert_eq!(expected_used, used_region.len());
-                // Unlike C++ spans, empty Rust slices have no meaningful (null) base address, so
-                // the base is only checked for non-empty regions.
-                if expected_used > 0 {
-                    assert_eq!(base, used_region.as_ptr() as usize);
-                }
+        let used_region = file.used_region();
+        assert_eq!(expected_used, used_region.len());
+        // Unlike C++ spans, empty Rust slices have no meaningful (null) base address, so
+        // the base is only checked for non-empty regions.
+        if expected_used > 0 {
+            assert_eq!(base, used_region.as_ptr() as usize);
+        }
 
-                let available_region = file.available_region();
-                assert_eq!(expected_avail, available_region.len());
-                if expected_avail > 0 {
-                    assert_eq!(base + expected_used, available_region.as_ptr() as usize);
-                }
-            });
-        check(file, base, capacity, written)
+        let available_region = file.available_region();
+        assert_eq!(expected_avail, available_region.len());
+        if expected_avail > 0 {
+            assert_eq!(base + expected_used, available_region.as_ptr() as usize);
+        }
     }
 
     /// Checks that the contents of `file` match `expected`.
+    #[test_helper]
     fn validate_contents(file: &StringFile<'_>, expected: &[u8]) -> bool {
-        let check = subtest!(|file: &StringFile<'_>, expected: &[u8]| {
-            // Test the `as_bytes` method.
-            let contents = file.as_bytes();
-            assert_eq!(expected.len(), contents.len());
-            assert_true!(contents == expected);
+        // Test the `as_bytes` method.
+        let contents = file.as_bytes();
+        assert_eq!(expected.len(), contents.len());
+        assert_true!(contents == expected);
 
-            // Same test, but using the AsRef conversion instead.
-            let contents: &[u8] = file.as_ref();
-            assert_eq!(expected.len(), contents.len());
-            assert_true!(contents == expected);
-        });
-        check(file, expected)
+        // Same test, but using the AsRef conversion instead.
+        let contents: &[u8] = file.as_ref();
+        assert_eq!(expected.len(), contents.len());
+        assert_true!(contents == expected);
     }
 
     /// StringFile::Write - With Empty Buffer

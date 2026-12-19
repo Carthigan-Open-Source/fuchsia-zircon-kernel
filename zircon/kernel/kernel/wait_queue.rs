@@ -496,8 +496,14 @@ impl ThreadState {
     /// - The thread is not running and is in no run queue or wait queue.
     /// - `thread` is not dereferenced after this call unless the caller otherwise keeps the thread
     ///   alive.
-    /// - Interrupts are disabled, and either local preemption is disabled (`!preempt_is_enabled()`)
-    ///   or `thread`'s lock is the sole `ChainLock` held by the active transaction.
+    /// - `PerCpu::initialize_boot` has completed and the current CPU has a valid, live current
+    ///   [`Thread`] with an initialized preemption state.
+    /// - Interrupts are disabled, and no scheduler's `queue_lock_` is held
+    ///   (`TA_EXCL(queue_lock_)`).
+    /// - Either local preemption is disabled via a disable count
+    ///   (`preempt_disable_count() > 0 || eager_resched_disable_count() > 0`) or `thread`'s lock
+    ///   is the sole `ChainLock` held by the active transaction (with [`scheduler::unblock`]'s
+    ///   local-preemption preconditions satisfied).
     #[inline]
     pub unsafe fn unsleep(
         thread: ThreadPtr,
@@ -517,8 +523,10 @@ impl ThreadState {
         }
         // SAFETY: Forwarded from the caller: `thread` is a live, non-idle thread not in any run
         // queue or wait queue, its lock is held by the active, finalized transaction with no
-        // conflicting reference, guard, or proof live (`t_ref` and `t_proof` ended above), and
-        // interrupts are disabled.
+        // conflicting reference, guard, or proof live (`t_ref` and `t_proof` ended above),
+        // `PerCpu::initialize_boot` has completed with a live current thread, interrupts are
+        // disabled, no `queue_lock_` is held, and either a preemption disable count is non-zero
+        // or `scheduler::unblock`'s local-preemption preconditions hold.
         unsafe { scheduler::unblock(thread, clt_token) };
     }
 

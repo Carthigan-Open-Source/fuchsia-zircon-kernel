@@ -637,6 +637,7 @@ mod tests {
     use core::marker::PhantomData;
     use core::mem::DropGuard;
     use kalloc::Box;
+    use kalloc::prelude::*;
     use libc::stdio::StringFile;
     use pin_init::stack_pin_init;
     use unittest::{
@@ -716,7 +717,7 @@ mod tests {
         // inflated `measured_len` by `TEST_PAYLOAD.len()`, plus one byte reserved by `StringFile`
         // for a trailing NUL terminator.
         let mut output_buffer = unwrap_some!(
-            Box::<[u8]>::try_new_zeroed_slice(measured_len + TEST_PAYLOAD.len() + 1).ok()
+            Box::<[u8]>::try_new_zeroed_init_slice(measured_len + TEST_PAYLOAD.len() + 1).ok()
         );
         let mut string_file = StringFile::new(&mut output_buffer);
         let written_len = string_file.with_file(|scoped_file| {
@@ -753,7 +754,8 @@ mod tests {
     /// wrapping `usize` and remains mapped for `'static`.
     fn alloc_leaked_crashlog_range() -> Option<&'static mut [u8]> {
         let storage =
-            Box::<[u64]>::try_new_zeroed_slice(CRASHLOG_BUFFER_SIZE / size_of::<u64>()).ok()?;
+            Box::<[u64]>::try_new_zeroed_init_slice(CRASHLOG_BUFFER_SIZE / size_of::<u64>())
+                .ok()?;
         let raw_words = Box::into_raw(storage);
         // SAFETY: `raw_words` comes from `Box::into_raw` on a non-empty, zero-initialized `[u64]`
         // heap allocation, so it is non-null, aligned for `u64`, points to a single live

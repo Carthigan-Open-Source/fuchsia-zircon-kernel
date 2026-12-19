@@ -266,6 +266,7 @@ pub fn moonflower_power_init() {
         ActivePowerLevelConfig {
             options: 0,
             processing_rate: 360,
+            frequency_khz: 614_400,
             active_power_nw: 20_000_000,
             static_power_nw: 0,
             control_interface: ControlInterface::CpuDriver,
@@ -275,6 +276,7 @@ pub fn moonflower_power_init() {
         ActivePowerLevelConfig {
             options: 0,
             processing_rate: 506,
+            frequency_khz: 864_000,
             active_power_nw: 31_000_000,
             static_power_nw: 0,
             control_interface: ControlInterface::CpuDriver,
@@ -284,6 +286,7 @@ pub fn moonflower_power_init() {
         ActivePowerLevelConfig {
             options: 0,
             processing_rate: 798,
+            frequency_khz: 1_363_200,
             active_power_nw: 66_000_000,
             static_power_nw: 0,
             control_interface: ControlInterface::CpuDriver,
@@ -293,6 +296,7 @@ pub fn moonflower_power_init() {
         ActivePowerLevelConfig {
             options: 0,
             processing_rate: 1000,
+            frequency_khz: 1_708_800,
             active_power_nw: 102_000_000,
             static_power_nw: 0,
             control_interface: ControlInterface::CpuDriver,

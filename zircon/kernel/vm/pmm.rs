@@ -633,6 +633,7 @@ mod pmm_rust {
     use crate::kernel::types::PAddr;
     use crate::vm::physmap::paddr_to_physmap;
     use crate::vm::pmm_arena::PmmArenaInfo;
+    use kalloc::prelude::*;
     use pin_init::stack_pin_init;
     use unittest::{
         assert_eq, assert_err, assert_ge, assert_gt, assert_ne, assert_true, expect_eq, unwrap_ok,

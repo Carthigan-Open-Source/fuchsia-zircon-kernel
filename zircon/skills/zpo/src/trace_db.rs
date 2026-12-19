@@ -13,11 +13,13 @@ use crate::model::{Irq, Trace};
 use crate::tp::client::Client;
 use crate::tp::queries;
 use crate::tp::session::Sessions;
+use indexmap::IndexMap;
 use std::path::Path;
 use std::time::Instant;
 
-/// The kernel traces `Rate:CPU` as the processing rate times 1000
-/// (`round_1000` in the scheduler), so 1000 is the reference core's rate.
+/// The kernel traces `CpuMask:Rate` (and legacy `Rate:CPU`) as the processing
+/// rate times 1000 (`round_1000` in the scheduler), so 1000 is the reference
+/// core's rate.
 const RATE_COUNTER_SCALE: f64 = 1000.0;
 
 /// Loads `path`, reusing its warm session if one is running.
@@ -63,15 +65,30 @@ pub fn load_with(client: Client, path: &Path, log: &dyn Fn(&str)) -> anyhow::Res
         });
         n += 1;
     }
+    let mut legacy_rates: IndexMap<i64, Vec<(i64, f64)>> = IndexMap::new();
     for r in rates.iter() {
         let name = r.get::<String>(0);
-        let Some(cpu) = name.rsplit_once(':').and_then(|(_, c)| c.parse::<i64>().ok()) else {
-            continue;
-        };
-        tr.rates
-            .entry(cpu)
-            .or_default()
-            .push((r.get::<i64>(1), r.get::<f64>(2) / RATE_COUNTER_SCALE));
+        let ts = r.get::<i64>(1);
+        let rate = r.get::<f64>(2) / RATE_COUNTER_SCALE;
+        if let Some(mut mask) =
+            name.strip_prefix("CpuMask:Rate:").and_then(|m| m.parse::<u64>().ok())
+        {
+            while mask != 0 {
+                let cpu = mask.trailing_zeros() as i64;
+                mask &= mask - 1;
+                tr.rates.entry(cpu).or_default().push((ts, rate));
+            }
+        } else if let Some(cpu) =
+            name.strip_prefix("Rate:CPU:").and_then(|c| c.parse::<u32>().ok()).map(i64::from)
+        {
+            legacy_rates.entry(cpu).or_default().push((ts, rate));
+        }
+    }
+    // Prefer per-domain CpuMask:Rate counters whenever available for a CPU, and
+    // fall back to legacy Rate:CPU counters only for CPUs not covered by any
+    // CpuMask:Rate stream.
+    for (cpu, samples) in legacy_rates {
+        tr.rates.entry(cpu).or_insert(samples);
     }
     if let Some(b) = bounds.first() {
         tr.start_ts = b.get::<i64>(0);

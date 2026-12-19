@@ -8,7 +8,11 @@ found in the LICENSE file.
 -- platform tool.
 -- Definitions only (zero theorems, zero tactics) -- safe for `role = "trusted"`.
 
+module
+
 namespace Sdk.Vx.Tcb.Zircon.Types
+
+@[expose] public section
 
 def libraryName : String := "zx"
 
@@ -16,13 +20,13 @@ def libraryName : String := "zx"
 inductive RegWidth where
   | w32
   | x64
-  deriving DecidableEq, Repr, BEq
+  deriving DecidableEq, BEq
 
 /-- AAPCS64 argument passing location (`x0..x7` for `0..7`, caller stack `[sp + off]` for `>= 8`). -/
 inductive ParamLoc where
   | reg (index : Nat)
   | stack (byteOffset : Nat)
-  deriving DecidableEq, Repr, BEq
+  deriving DecidableEq, BEq
 
 /-- Declarative C-ABI parameter descriptor for one Zircon syscall argument. -/
 structure ParamAbi where
@@ -30,7 +34,7 @@ structure ParamAbi where
   rustType : String
   width : RegWidth
   loc : ParamLoc
-  deriving DecidableEq, Repr, BEq
+  deriving DecidableEq, BEq
 
 /-- Declarative C-ABI field descriptor for a representable Zircon struct. -/
 structure StructFieldAbi where
@@ -38,7 +42,7 @@ structure StructFieldAbi where
   rustType : String
   offset : Nat
   size : Nat
-  deriving DecidableEq, Repr, BEq
+  deriving DecidableEq, BEq
 
 /-- Declarative C-ABI layout descriptor for a representable Zircon struct. -/
 structure StructAbi where
@@ -48,7 +52,7 @@ structure StructAbi where
   size : Nat
   alignment : Nat
   fields : List StructFieldAbi
-  deriving DecidableEq, Repr, BEq
+  deriving DecidableEq, BEq
 
 /-- Syscall ABI category matching `zither`'s `SyscallCategory`. -/
 inductive SyscallCategory where
@@ -57,7 +61,7 @@ inductive SyscallCategory where
   | next
   | testCategory1
   | testCategory2
-  deriving DecidableEq, Repr, BEq
+  deriving DecidableEq, BEq
 
 /-- Declarative Zircon vDSO syscall ABI descriptor generated from `zx.fidl.json`. -/
 structure SyscallAbi where
@@ -73,7 +77,7 @@ structure SyscallAbi where
   isTestonly : Bool
   noreturn : Bool
   blocking : Bool
-  deriving DecidableEq, Repr, BEq
+  deriving DecidableEq, BEq
 
 /-- Convert a signed Zircon status integer to two's-complement `BitVec 32`. -/
 def zxErrOfInt (n : Int) : BitVec 32 :=
@@ -198,5 +202,7 @@ def syscallNames : List String := [
   "zx_syscall_test2",
   "zx_system_get_page_size"
 ]
+
+end
 
 end Sdk.Vx.Tcb.Zircon.Types

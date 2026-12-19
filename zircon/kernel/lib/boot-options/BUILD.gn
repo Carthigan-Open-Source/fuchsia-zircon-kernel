@@ -86,7 +86,7 @@ kernel_bindgen_crate("boot-options-bindings") {
 
   cpp = true
   headers = [ "include/lib/boot-options/boot-options.h" ]
-  non_rust_deps = [ ":boot-options" ]
+  non_rust_deps = [ ":headers" ]
   deps = [ "//src/lib/stdbind:stdbind-rs" ]
 
   # The layout of BootOptions is compilation-dependent and very load-bearing,
@@ -166,6 +166,7 @@ rustc_library("boot-options-rs") {
   ]
   deps = [
     ":boot-options-bindings",
+    "//src/lib/kprint",
     "//src/lib/stdbind:stdbind-rs",
     "//src/lib/zr",
     "//zircon/system/ulib/uart:uart-rs",

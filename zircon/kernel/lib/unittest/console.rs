@@ -12,6 +12,7 @@ use core::slice;
 use debug::kernel_oops;
 use fbl::NameArray;
 use kalloc::Box;
+use kalloc::prelude::*;
 use kprint::{kprint, kprintln};
 use ksync::KMutex;
 use lazy_init::{LazyInit, NoCheck};
@@ -57,7 +58,7 @@ fn get_testcases() -> Option<Box<[TestSuiteRegistration]>> {
     // Safety: the section holds `count` contiguous registrations.
     let registrations = unsafe { slice::from_raw_parts(start, count as usize) };
 
-    let mut sorted = Box::try_from(registrations).ok()?;
+    let mut sorted = Box::try_clone_from_slice(registrations).ok()?;
     sorted.sort_unstable_by(|a, b| a.name().cmp(b.name()));
     Some(sorted)
 }
@@ -273,7 +274,7 @@ unsafe extern "C" fn run_unittests(argc: c_int, argv: *const CmdArgs, _flags: u3
         return -1;
     };
     let num_tests = if run_all { testcases.len() } else { 1 };
-    let mut failed: Box<[usize]> = match Box::try_new_zeroed_slice(num_tests) {
+    let mut failed: Box<[usize]> = match Box::try_new_zeroed_init_slice(num_tests) {
         Ok(b) => b,
         Err(_) => {
             kprintln!("failed to allocate memory for test results");

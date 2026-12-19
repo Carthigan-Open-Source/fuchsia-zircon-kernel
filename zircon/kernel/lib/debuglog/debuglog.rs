@@ -1810,6 +1810,7 @@ mod tests {
     use crate::kernel::mp::{cpu_num_to_mask, get_online_mask};
     use crate::kernel::thread::DEFAULT_PRIORITY;
     use crate::kernel::types::cpu_num_t;
+    use kalloc::prelude::*;
     use zx_types::ZX_KOID_INVALID;
 
     struct DLogOutputTestBuffer {
@@ -2222,16 +2223,16 @@ mod tests {
         // limiting the length of a span wrapped around the large buffer) should
         // help ASAN in detecting any buffer overflows.
         const LARGE_RENDER_BUFFER_SIZE: usize = 1024;
-        let large_storage = kalloc::Box::<[u8]>::try_new_zeroed_slice(LARGE_RENDER_BUFFER_SIZE);
-        unittest::assert_true!(large_storage.is_ok());
-        let mut large_storage = large_storage.unwrap();
+        let mut large_storage = unittest::unwrap_ok!(
+            kalloc::Box::<[u8]>::try_new_zeroed_init_slice(LARGE_RENDER_BUFFER_SIZE)
+        );
         let large_target: &mut [u8] = &mut large_storage;
         unittest::assert_le!(min_rendered_size, LARGE_RENDER_BUFFER_SIZE);
 
         const SMALL_RENDER_BUFFER_SIZE: usize = 1;
-        let small_storage = kalloc::Box::<[u8]>::try_new_zeroed_slice(SMALL_RENDER_BUFFER_SIZE);
-        unittest::assert_true!(small_storage.is_ok());
-        let mut small_storage = small_storage.unwrap();
+        let mut small_storage = unittest::unwrap_ok!(
+            kalloc::Box::<[u8]>::try_new_zeroed_init_slice(SMALL_RENDER_BUFFER_SIZE)
+        );
         let small_target: &mut [u8] = &mut small_storage;
 
         // A small helper which will count the number of occurrences of `msg` in

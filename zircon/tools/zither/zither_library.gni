@@ -816,6 +816,7 @@ template("_zither_zxgen_curry_files") {
       "$output_dir/vx_sys_gen.rs",
       "$output_dir/vx_vdso_gen.rs",
       "$output_dir/zx.lean",
+      "$output_dir/zx_syscalls.lean",
     ]
   }
 

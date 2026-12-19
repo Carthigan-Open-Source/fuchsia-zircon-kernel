@@ -197,6 +197,21 @@ impl Writer {
         self.event(COUNTER, ts, pid, tid, cat, name, &[Arg::U64(arg, value)], &[id]);
     }
 
+    /// A multi-argument counter sample: each `(arg, value)` gets track `<name>:<arg>:<id>`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn counter_multi(
+        &mut self,
+        ts: u64,
+        pid: u64,
+        tid: u64,
+        cat: &str,
+        name: &str,
+        id: u64,
+        args: &[Arg<'_>],
+    ) {
+        self.event(COUNTER, ts, pid, tid, cat, name, args, &[id]);
+    }
+
     pub fn bytes(&self) -> Vec<u8> {
         self.words.iter().flat_map(|w| w.to_le_bytes()).collect()
     }

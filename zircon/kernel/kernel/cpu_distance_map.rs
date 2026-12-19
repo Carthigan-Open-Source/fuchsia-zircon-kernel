@@ -6,6 +6,7 @@
 
 use crate::kernel::types::cpu_num_t;
 use debug::dprintf;
+use kalloc::prelude::*;
 use lazy_init::LazyInit;
 use zerocopy::FromZeros;
 
@@ -230,7 +231,7 @@ impl CpuDistanceMap {
     }
 
     fn allocate_entries(entry_count: usize) -> Option<kalloc::Box<[Entry]>> {
-        kalloc::Box::<[Entry]>::try_new_zeroed_slice(entry_count).ok()
+        kalloc::Box::<[Entry]>::try_new_zeroed_init_slice(entry_count).ok()
     }
 }
 

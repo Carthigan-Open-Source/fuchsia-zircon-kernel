@@ -13,6 +13,7 @@ use core::ptr;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use debug::dprintf;
 use kalloc::Box;
+use kalloc::prelude::*;
 use ksync::{KCell, KMutex};
 use lazy_init::{LazyInit, NoCheck};
 use pin_init::pin_init;

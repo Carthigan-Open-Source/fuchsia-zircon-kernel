@@ -653,6 +653,14 @@ fn alloc_checker_matches_fallible_allocation() {
     let issues = only_issues(cpp_test, rust_test);
     assert!(issues.is_empty(), "{issues:?}");
 
+    // `unwrap_ok!` and `unittest::unwrap_ok!` are assertions too.
+    let ok_test = rust_test.replace("unwrap_some!", "unwrap_ok!").replace(".ok());", ");");
+    let issues = only_issues(cpp_test, &ok_test);
+    assert!(issues.is_empty(), "{issues:?}");
+    let path_test = ok_test.replace("unwrap_ok!", "unittest::unwrap_ok!");
+    let issues = only_issues(cpp_test, &path_test);
+    assert!(issues.is_empty(), "{issues:?}");
+
     let cpp_load = concat!(
         "zx_status_t lamp_load(Lamp* lamp, size_t size) {\n",
         "  fbl::AllocChecker ac;\n",
@@ -698,6 +706,11 @@ fn alloc_checker_matches_fallible_allocation() {
     );
     let issues = only_issues(cpp_load, panics);
     assert!(issues.iter().any(|m| m.contains("unique_ptr")), "{issues:?}");
+
+    // `try_new_zeroed_init_slice` is an allocation too.
+    let init_load = rust_load.replace("try_new_zeroed_slice", "try_new_zeroed_init_slice");
+    let issues = only_issues(cpp_load, &init_load);
+    assert!(issues.is_empty(), "{issues:?}");
 
     // The C++ never checks the allocation.
     let unchecked = cpp_test.replace("  ASSERT_TRUE(ac.check());\n", "");

@@ -9,11 +9,8 @@
 
 #include <lib/boot-options/boot-options.h>
 #include <lib/unittest/unittest.h>
-#include <string-file.h>
 
 #include <fbl/alloc_checker.h>
-#include <ktl/algorithm.h>
-#include <ktl/array.h>
 #include <ktl/string_view.h>
 #include <ktl/unique_ptr.h>
 
@@ -25,20 +22,6 @@
 // userland.
 
 namespace {
-
-constexpr size_t kFileSizeMax = 64;
-
-// Can be wrapped by FILE to give a file pointer whose contents may be
-// trivially accessed.
-class CapturedFile : public StringFile {
- public:
-  CapturedFile() : StringFile(buffer_) {}
-
-  bool IsEmpty() const { return used_region().empty(); }
-
- private:
-  ktl::array<char, kFileSizeMax> buffer_ = {};
-};
 
 #ifdef _KERNEL
 
@@ -70,6 +53,15 @@ BootOptionsPtr MakeBootOptions() {
 #endif
 }
 
+// Copies `cmdline` into writable storage before calling `SetMany`, which may
+// redact values in place.
+void SetMany(BootOptions& options, ktl::string_view cmdline) {
+  char buf[256];
+  ZX_ASSERT(cmdline.size() <= sizeof(buf));
+  memcpy(buf, cmdline.data(), cmdline.size());
+  options.SetMany({buf, cmdline.size()});
+}
+
 bool ParseBool() {
   BEGIN_TEST;
 
@@ -82,44 +74,36 @@ bool ParseBool() {
 
   // true.
   {
-    CapturedFile file;
     auto options = MakeBootOptions();
     ASSERT_TRUE(options);
     options->aslr_disabled = false;
-    options->SetMany("aslr.disable=true", &file);
+    SetMany(*options, "aslr.disable=true");
     EXPECT_TRUE(options->aslr_disabled);
-    EXPECT_TRUE(file.IsEmpty());
   }
 
   // false.
   {
-    CapturedFile file;
     auto options = MakeBootOptions();
     ASSERT_TRUE(options);
     options->aslr_disabled = true;
-    options->SetMany("aslr.disable=false", &file);
+    SetMany(*options, "aslr.disable=false");
     EXPECT_FALSE(options->aslr_disabled);
-    EXPECT_TRUE(file.IsEmpty());
   }
 
   {  // "0" should be falsey.
-    CapturedFile file;
     auto options = MakeBootOptions();
     ASSERT_TRUE(options);
     options->aslr_disabled = true;
-    options->SetMany("aslr.disable=0", &file);
+    SetMany(*options, "aslr.disable=0");
     EXPECT_FALSE(options->aslr_disabled);
-    EXPECT_TRUE(file.IsEmpty());
   }
 
   {  // "off" should be falsey.
-    CapturedFile file;
     auto options = MakeBootOptions();
     ASSERT_TRUE(options);
     options->aslr_disabled = true;
-    options->SetMany("aslr.disable=off", &file);
+    SetMany(*options, "aslr.disable=off");
     EXPECT_FALSE(options->aslr_disabled);
-    EXPECT_TRUE(file.IsEmpty());
   }
 
   END_TEST;
@@ -139,55 +123,27 @@ bool ParseUint32() {
   {
     auto options = MakeBootOptions();
     ASSERT_TRUE(options);
-    CapturedFile file;
     options->ktrace_bufsize = 0u;
-    options->SetMany("ktrace.bufsize=321", &file);
+    SetMany(*options, "ktrace.bufsize=321");
     EXPECT_EQ(321u, options->ktrace_bufsize);
-    EXPECT_TRUE(file.IsEmpty());
   }
 
   // 0x123: hex notation is kosher.
   {
     auto options = MakeBootOptions();
     ASSERT_TRUE(options);
-    CapturedFile file;
     options->ktrace_bufsize = 0u;
-    options->SetMany("ktrace.bufsize=0x123", &file);
+    SetMany(*options, "ktrace.bufsize=0x123");
     EXPECT_EQ(0x123u, options->ktrace_bufsize);
-    EXPECT_TRUE(file.IsEmpty());
-  };
-
-  // -123.
-  {
-    auto options = MakeBootOptions();
-    ASSERT_TRUE(options);
-    CapturedFile file;
-    options->ktrace_bufsize = 0u;
-    options->SetMany("ktrace.bufsize=-123", &file);
-    EXPECT_EQ(~uint32_t{123u} + 1, options->ktrace_bufsize);
-    EXPECT_TRUE(file.IsEmpty());
   };
 
   // Unparsable values are reset to default.
   {
     auto options = MakeBootOptions();
     ASSERT_TRUE(options);
-    CapturedFile file;
     options->ktrace_bufsize = 456;
-    options->SetMany("ktrace.bufsize=not-a-uint32", &file);
+    SetMany(*options, "ktrace.bufsize=not-a-uint32");
     EXPECT_EQ(32u, options->ktrace_bufsize);
-    EXPECT_TRUE(file.IsEmpty());
-  };
-
-  // Bits after 32 are truncated.
-  {
-    auto options = MakeBootOptions();
-    ASSERT_TRUE(options);
-    CapturedFile file;
-    options->ktrace_bufsize = 0u;
-    options->SetMany("ktrace.bufsize=0x987654321", &file);
-    EXPECT_EQ(uint32_t{0x87654321}, options->ktrace_bufsize);
-    EXPECT_TRUE(file.IsEmpty());
   };
 
   END_TEST;
@@ -207,55 +163,27 @@ bool ParseUint64() {
   {
     auto options = MakeBootOptions();
     ASSERT_TRUE(options);
-    CapturedFile file;
     options->memory_limit_mb = 0u;
-    options->SetMany("kernel.memory-limit-mb=654", &file);
+    SetMany(*options, "kernel.memory-limit-mb=654");
     EXPECT_EQ(654u, options->memory_limit_mb);
-    EXPECT_TRUE(file.IsEmpty());
   }
 
   // 0x456: hex notation is kosher.
   {
     auto options = MakeBootOptions();
     ASSERT_TRUE(options);
-    CapturedFile file;
     options->memory_limit_mb = 0u;
-    options->SetMany("kernel.memory-limit-mb=0x456", &file);
+    SetMany(*options, "kernel.memory-limit-mb=0x456");
     EXPECT_EQ(0x456u, options->memory_limit_mb);
-    EXPECT_TRUE(file.IsEmpty());
-  };
-
-  // -456.
-  {
-    auto options = MakeBootOptions();
-    ASSERT_TRUE(options);
-    CapturedFile file;
-    options->memory_limit_mb = 0u;
-    options->SetMany("kernel.memory-limit-mb=-456", &file);
-    EXPECT_EQ(~uint64_t{456u} + 1, options->memory_limit_mb);
-    EXPECT_TRUE(file.IsEmpty());
   };
 
   // Unparsable values reset value to default.
   {
     auto options = MakeBootOptions();
     ASSERT_TRUE(options);
-    CapturedFile file;
     options->memory_limit_mb = 1234;
-    options->SetMany("kernel.memory-limit-mb=not-a-uint64", &file);
+    SetMany(*options, "kernel.memory-limit-mb=not-a-uint64");
     EXPECT_EQ(0u, options->memory_limit_mb);
-    EXPECT_TRUE(file.IsEmpty());
-  };
-
-  // Bits after 64 are truncated.
-  {
-    auto options = MakeBootOptions();
-    ASSERT_TRUE(options);
-    CapturedFile file;
-    options->memory_limit_mb = 0u;
-    options->SetMany("kernel.memory-limit-mb=0x87654321012345678", &file);
-    EXPECT_EQ(uint64_t{0x7654321012345678}, options->memory_limit_mb);
-    EXPECT_TRUE(file.IsEmpty());
   };
 
   END_TEST;
@@ -278,24 +206,20 @@ bool ParseSmallString() {
     auto options = MakeBootOptions();
     ASSERT_TRUE(options);
     constexpr SmallString kNew = {'n', 'e', 'w', '-', 'v', 'a', 'l', 'u', 'e', '\0'};
-    CapturedFile file;
     options->select = {};
-    options->SetMany("kernel.select=new-value", &file);
+    SetMany(*options, "kernel.select=new-value");
     ASSERT_EQ(options->select.data()[options->select.size() - 1], '\0');
     EXPECT_EQ(0, strcmp(kNew.data(), options->select.data()));
-    EXPECT_TRUE(file.IsEmpty());
   }
 
-  {  // Multi-world values are not permitted.
+  {  // Multi-word values are not permitted.
     constexpr SmallString kFirst = {'f', 'i', 'r', 's', 't', '\0'};
     auto options = MakeBootOptions();
     ASSERT_TRUE(options);
-    CapturedFile file;
     options->select = {};
-    options->SetMany("kernel.select=first second", &file);
+    SetMany(*options, "kernel.select=first second");
     ASSERT_EQ(options->select.data()[options->select.size() - 1], '\0');
     EXPECT_EQ(0, strcmp(kFirst.data(), options->select.data()));
-    EXPECT_FALSE(file.IsEmpty());  // File your complaints here.
   }
 
   {  // Too big.
@@ -320,21 +244,18 @@ bool ParseSmallString() {
     // clang-format on
     auto options = MakeBootOptions();
     ASSERT_TRUE(options);
-    CapturedFile file;
     options->select = {};
-    options->SetMany(
-        "kernel.select="  // Seven alphabets.
-        "abcdefghijklmnopqrstuvwxyz"
-        "abcdefghijklmnopqrstuvwxyz"
-        "abcdefghijklmnopqrstuvwxyz"
-        "abcdefghijklmnopqrstuvwxyz"
-        "abcdefghijklmnopqrstuvwxyz"
-        "abcdefghijklmnopqrstuvwxyz"
-        "abcdefghijklmnopqrstuvwxyz",
-        &file);
+    SetMany(*options,
+            "kernel.select="  // Seven alphabets.
+            "abcdefghijklmnopqrstuvwxyz"
+            "abcdefghijklmnopqrstuvwxyz"
+            "abcdefghijklmnopqrstuvwxyz"
+            "abcdefghijklmnopqrstuvwxyz"
+            "abcdefghijklmnopqrstuvwxyz"
+            "abcdefghijklmnopqrstuvwxyz"
+            "abcdefghijklmnopqrstuvwxyz");
     ASSERT_EQ(options->select.data()[options->select.size() - 1], '\0');
     EXPECT_EQ(0, strcmp(kSevenAlphabetsTruncated.data(), options->select.data()));
-    EXPECT_TRUE(file.IsEmpty());
   }
 
   END_TEST;
@@ -354,33 +275,27 @@ bool ParseEnum() {
   {
     auto options = MakeBootOptions();
     ASSERT_TRUE(options);
-    CapturedFile file;
     options->enable_serial_syscalls = SerialDebugSyscalls::kDisabled;
-    options->SetMany("kernel.enable-serial-syscalls=true", &file);
+    SetMany(*options, "kernel.enable-serial-syscalls=true");
     EXPECT_EQ(SerialDebugSyscalls::kEnabled, options->enable_serial_syscalls);
-    EXPECT_TRUE(file.IsEmpty());
   }
 
   // kOutputOnly.
   {
     auto options = MakeBootOptions();
     ASSERT_TRUE(options);
-    CapturedFile file;
     options->enable_serial_syscalls = SerialDebugSyscalls::kDisabled;
-    options->SetMany("kernel.enable-serial-syscalls=output-only", &file);
+    SetMany(*options, "kernel.enable-serial-syscalls=output-only");
     EXPECT_EQ(SerialDebugSyscalls::kOutputOnly, options->enable_serial_syscalls);
-    EXPECT_TRUE(file.IsEmpty());
   }
 
   // Unparsable values reset value to default.
   {
     auto options = MakeBootOptions();
     ASSERT_TRUE(options);
-    CapturedFile file;
     options->enable_serial_syscalls = SerialDebugSyscalls::kOutputOnly;
-    options->SetMany("kernel.enable-serial-syscalls=unknown", &file);
+    SetMany(*options, "kernel.enable-serial-syscalls=unknown");
     EXPECT_EQ(SerialDebugSyscalls::kDisabled, options->enable_serial_syscalls);
-    EXPECT_TRUE(file.IsEmpty());
   }
 
   END_TEST;

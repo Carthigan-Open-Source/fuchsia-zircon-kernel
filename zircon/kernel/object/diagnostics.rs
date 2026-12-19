@@ -46,8 +46,6 @@ use zx_types::{
 #[cfg(console_enabled)]
 use super::channel_dispatcher::ChannelDispatcher;
 #[cfg(console_enabled)]
-use super::diagnostics_ffi::{dump_orphaned_mapped_vmos, dump_vm_object_cow_tree};
-#[cfg(console_enabled)]
 use super::dispatcher::Dispatcher;
 #[cfg(console_enabled)]
 use super::handle::HandleTableArena;
@@ -67,6 +65,8 @@ use crate::kernel::thread;
 use crate::platform_rs::timer::DurationMono;
 #[cfg(console_enabled)]
 use crate::vm::vm_object::ChildType;
+#[cfg(console_enabled)]
+use crate::vm::vm_object_paged::VmObjectPaged;
 #[cfg(console_enabled)]
 use core::ffi::{c_int, c_void};
 #[cfg(console_enabled)]
@@ -1062,7 +1062,7 @@ fn dump_vm_object(
     }
 
     let mut child_buf = [0u8; 21];
-    let child_str: &[u8] = if vmo.child_type() != ChildType::kNotChild {
+    let child_str: &[u8] = if vmo.child_type() != ChildType::NotChild {
         kformat!(&mut child_buf, "{:u}", vmo.parent_user_id())
     } else {
         b"-"
@@ -1202,6 +1202,276 @@ fn dump_orphaned_slices(format_unit: u8) {
         pager,
         anon
     );
+}
+
+/// Prints a single-line summary of an orphaned mapped VMO.
+///
+/// Outlined so its `NameArray`, `FormattedBytes` buffers, and `kprintln!` argument spills do not
+/// inflate the stack frame of [`dump_orphaned_mapped_vmos`]'s `VmObject::for_each` closure.
+#[cfg(console_enabled)]
+#[inline(never)]
+fn dump_orphaned_mapped_vmo(
+    type_str: &str,
+    vmo: &VmObject,
+    range: (u64, u64),
+    lower_private_bytes: usize,
+    upper_private_bytes: usize,
+    total_bytes: usize,
+    format_unit: u8,
+) {
+    let name = vmo.get_name();
+    let private_bytes = lower_private_bytes.wrapping_add(upper_private_bytes);
+    let private_str = FormattedBytes::with_raw_unit(private_bytes, format_unit);
+    let total_str = FormattedBytes::with_raw_unit(total_bytes, format_unit);
+    let lower_str = FormattedBytes::with_raw_unit(lower_private_bytes, format_unit);
+    let upper_str = FormattedBytes::with_raw_unit(upper_private_bytes, format_unit);
+    kprintln!(
+        concat!(
+            "orphaned {:s}: {:s} in {:u} mapping(s) [range: {:u}, {:u}],",
+            " unmapped private {:s} (total {:s}) l:{:s} u:{:s}"
+        ),
+        type_str,
+        &name,
+        vmo.num_mappings(),
+        range.0,
+        range.1,
+        &private_str,
+        &total_str,
+        &lower_str,
+        &upper_str
+    );
+}
+
+/// Unmapped private and total byte counts below and above a VMO's maximal mapped range.
+#[cfg(console_enabled)]
+struct OrphanedMappedVmoBytes {
+    lower_private: usize,
+    lower_total: usize,
+    upper_private: usize,
+    upper_total: usize,
+}
+
+/// Returns private and total bytes attributed outside `mapped_range` (`[0, mapped_range.0)` and
+/// `[mapped_range.1, paged.size())`) in `paged`'s own VMO offset space.
+///
+/// For references and slices, queries the backing `VmCowPages` through `paged`'s window so that
+/// slice offsets are translated and trimmed to `paged`'s current size under the VMO lock.
+#[cfg(console_enabled)]
+fn orphaned_mapped_vmo_bytes(
+    paged: &VmObjectPaged,
+    mapped_range: (u64, u64),
+) -> OrphanedMappedVmoBytes {
+    let is_reference = paged.is_reference();
+    // How much memory is orphaned below the lower bound of the maximal mapped range.
+    let (lower_private, lower_total) = {
+        let lower = if is_reference {
+            paged.get_attributed_memory_in_range_through_reference(0, mapped_range.0)
+        } else {
+            paged.get_attributed_memory_in_range(0, mapped_range.0)
+        };
+        (lower.total_private_bytes(), lower.total_bytes())
+    };
+    // How much memory is orphaned above the upper bound of the maximal mapped range. Pass the
+    // maximum non-overflowing length from `mapped_range.1`; the query reads the VMO's size and
+    // trims under its lock.
+    let upper_len = u64::MAX - mapped_range.1;
+    let (upper_private, upper_total) = {
+        let upper = if is_reference {
+            paged.get_attributed_memory_in_range_through_reference(mapped_range.1, upper_len)
+        } else {
+            paged.get_attributed_memory_in_range(mapped_range.1, upper_len)
+        };
+        (upper.total_private_bytes(), upper.total_bytes())
+    };
+    OrphanedMappedVmoBytes { lower_private, lower_total, upper_private, upper_total }
+}
+
+/// Dump memory held on by VMOs that are only referenced by mappings but no VMO handles. Try to find
+/// pages that lie outside of any mappings, and ideally should have been reclaimed.
+#[cfg(console_enabled)]
+fn dump_orphaned_mapped_vmos(format_unit: u8) {
+    const ROOT: usize = 0;
+    const COW_CLONE: usize = 1;
+    const SLICE: usize = 2;
+    const REFERENCE: usize = 3;
+    const NUM_TYPES: usize = 4;
+    const TYPE_STR: [&str; NUM_TYPES] = ["root", "cow", "slice", "ref"];
+
+    // Track orphaned memory vs total memory held by the VMO.
+    let mut orphaned = [0usize; NUM_TYPES];
+    let mut orphaned_total: usize = 0;
+    let mut orphaned_private_bytes = [0usize; NUM_TYPES];
+    let mut orphaned_total_bytes = [0usize; NUM_TYPES];
+
+    // Track some additional info about the distribution of VMO types, mapping ranges, etc., that
+    // can help inform any heuristics we might use to reclaim the unmapped memory.
+    let mut childless = [0usize; NUM_TYPES];
+    let mut pager = [0usize; NUM_TYPES];
+    let mut non_zero_lower_bound: usize = 0;
+
+    // SAFETY: Called from the interactive console in a blockable thread context after
+    // `LK_INIT_LEVEL_EARLIEST` with no spinlocks, `ChainLockTransaction`, or `ALL_VMOS.lock` held.
+    // The closure does not re-enter `ALL_VMOS.lock` and neither acquires nor drops any
+    // `RefPtr<VmObject>`. The only locks it takes are the VMO's own lock (`is_mapped_by_user`,
+    // `children_cannot_access_pages`, `get_maximal_mapped_range`, the attribution queries,
+    // `get_name`, and `num_mappings`), the ancestor `VmCowPages` locks taken by the attribution
+    // queries' hierarchy walk, `VmObject::ChildObserverLock` (`is_child_observer_valid`), and
+    // `VmObject::ChildListLock` (`parent_user_id`, `child_type`, and `num_children`), all of which
+    // are ordered after `ALL_VMOS.lock`.
+    let _ = unsafe {
+        VmObject::for_each(|vmo| {
+            let Some(paged) = vmo.as_paged() else {
+                return Ok(());
+            };
+            // If the VMO has handles, it will have a dispatcher, which is also the child observer.
+            // So check for a null child observer.
+            if !vmo.is_mapped_by_user() || vmo.is_child_observer_valid() {
+                return Ok(());
+            }
+            // - If this is a reference or slice, then check if the parent is alive, because only
+            // then could the reference be the only one keeping the parent's VmCowPages alive.
+            // (Note that we do not account for sibling references of the same parent, so there is
+            // some duplication here. At the time of writing this, there was no orphaned memory
+            // found in references so this was not relevant.)
+            // - If not a reference, then we need to make sure no child can see into us. See
+            // children_cannot_access_pages() for details on how this is determined.
+            let is_reference = paged.is_reference();
+            let maybe_has_orphaned_memory = if is_reference {
+                paged.parent_user_id() == 0
+            } else {
+                paged.children_cannot_access_pages()
+            };
+            if !maybe_has_orphaned_memory {
+                return Ok(());
+            }
+
+            orphaned_total = orphaned_total.wrapping_add(1);
+            // Find the maximal range in the VMO that is mapped. There can be races and the
+            // mapping(s) could go away by the time we query this range. This is fine since we're
+            // not aiming to take a snapshot of the system, just an estimate.
+            let Some(range) = vmo.get_maximal_mapped_range() else {
+                return Ok(());
+            };
+            if range.0 > 0 {
+                non_zero_lower_bound = non_zero_lower_bound.wrapping_add(1);
+            }
+
+            let ty = match paged.child_type() {
+                ChildType::NotChild => ROOT,
+                ChildType::CowClone => COW_CLONE,
+                ChildType::Slice => SLICE,
+                ChildType::Reference => REFERENCE,
+            };
+
+            orphaned[ty] = orphaned[ty].wrapping_add(1);
+            if vmo.num_children() == 0 {
+                childless[ty] = childless[ty].wrapping_add(1);
+            }
+            if paged.is_user_pager_backed() {
+                pager[ty] = pager[ty].wrapping_add(1);
+            }
+
+            let orphaned_bytes = orphaned_mapped_vmo_bytes(paged, range);
+
+            // Note: `ty == ROOT` can still have `total_bytes > private_bytes` for rehomed CoW
+            // clones (whose `parent` was cleared on parent destruction while still sharing a hidden
+            // `VmCowPages` parent with siblings) or due to concurrent cloning across separate lock
+            // acquisitions.
+            let private_bytes =
+                orphaned_bytes.lower_private.wrapping_add(orphaned_bytes.upper_private);
+            let total_bytes = orphaned_bytes.lower_total.wrapping_add(orphaned_bytes.upper_total);
+            orphaned_private_bytes[ty] = orphaned_private_bytes[ty].wrapping_add(private_bytes);
+            orphaned_total_bytes[ty] = orphaned_total_bytes[ty].wrapping_add(total_bytes);
+            if private_bytes == 0 {
+                return Ok(());
+            }
+
+            // Dump some info about the VMO since we found orphaned memory.
+            dump_orphaned_mapped_vmo(
+                TYPE_STR[ty],
+                vmo,
+                range,
+                orphaned_bytes.lower_private,
+                orphaned_bytes.upper_private,
+                total_bytes,
+                format_unit,
+            );
+            Ok(())
+        })
+    };
+
+    let mut private_bytes: usize = 0;
+    for bytes in orphaned_private_bytes {
+        private_bytes = private_bytes.wrapping_add(bytes);
+    }
+    let private_str = FormattedBytes::with_raw_unit(private_bytes, format_unit);
+    let mut total_bytes: usize = 0;
+    for bytes in orphaned_total_bytes {
+        total_bytes = total_bytes.wrapping_add(bytes);
+    }
+    let total_str = FormattedBytes::with_raw_unit(total_bytes, format_unit);
+    kprintln!(
+        concat!(
+            "{:u} vmos with mappings only. unmapped private {:s} (total {:s}). ",
+            "non-zero lower bound: {:u}"
+        ),
+        orphaned_total,
+        &private_str,
+        &total_str,
+        non_zero_lower_bound
+    );
+    kprintln!("DISTRIBUTION");
+    for ty in 0..NUM_TYPES {
+        let private_str = FormattedBytes::with_raw_unit(orphaned_private_bytes[ty], format_unit);
+        let total_str = FormattedBytes::with_raw_unit(orphaned_total_bytes[ty], format_unit);
+        kprintln!(
+            "{:s} vmos: {:u} (pager {:u}, childless {:u}). private {:s}, total {:s}",
+            TYPE_STR[ty],
+            orphaned[ty],
+            pager[ty],
+            childless[ty],
+            &private_str,
+            &total_str
+        );
+    }
+}
+
+#[cfg(console_enabled)]
+fn dump_vm_object_cow_tree(id: zx_koid_t) {
+    let mut cow_pages = None;
+    // SAFETY: Called from the interactive console in a blockable thread context after
+    // `LK_INIT_LEVEL_EARLIEST` with no spinlocks, `ChainLockTransaction`, or `ALL_VMOS.lock` held;
+    // the closure does not re-enter `ALL_VMOS.lock` or acquire/drop `RefPtr<VmObject>`. It only
+    // takes a `RefPtr<VmCowPages>` via `debug_get_cow_pages`, which takes no locks and does not
+    // touch the VMO's refcount: `VmObjectPaged::destroy` removes the VMO from the global list
+    // before its fields are dropped, so a VMO found in the list still owns its `cow_pages`, even
+    // with a zero refcount. That reference is only dropped after `for_each` returns.
+    let status = unsafe {
+        VmObject::for_each(|vmo| {
+            if vmo.user_id() == id {
+                let Some(paged_vmo) = vmo.as_paged() else {
+                    kprintln!("vmo {:u} is not paged", id);
+                    return Err(Status::STOP);
+                };
+                cow_pages = paged_vmo.debug_get_cow_pages();
+                return Err(Status::STOP);
+            }
+            Ok(())
+        })
+    };
+    if status.is_ok() {
+        kprintln!("vmo {:u} not found", id);
+        return;
+    }
+    let Some(mut cow) = cow_pages else {
+        return;
+    };
+    // Walks up to the root of the tree from the `VmCowPages` returned by `debug_get_cow_pages` and
+    // dumps it; the reference is released when `cow` is dropped.
+    while let Some(parent) = cow.debug_get_parent() {
+        cow = parent;
+    }
+    cow.debug_dump_tree();
 }
 
 /// Dumps VMOs under a `VmAspace`.
@@ -1674,9 +1944,21 @@ static_command!(
 #[cfg(all(ktest, console_enabled))]
 #[unittest::suite(name = "diagnostics")]
 mod tests {
-    use super::socket_type_str;
+    use super::{dump_orphaned_mapped_vmos, orphaned_mapped_vmo_bytes, socket_type_str};
     use crate::object::socket_dispatcher::SocketDispatcher;
-    use unittest::{expect_true, unwrap_ok};
+    use crate::vm::arch_vm_aspace::{ARCH_MMU_FLAG_PERM_READ, ARCH_MMU_FLAG_PERM_USER};
+    use crate::vm::pmm::ALLOC_FLAG_ANY;
+    use crate::vm::scanner::AutoVmScannerDisable;
+    use crate::vm::vm_aspace::{Type, VmAspace};
+    use crate::vm::vm_object::{ChildType, Resizability, SnapshotType, VmObjectInterface};
+    use crate::vm::vm_object_paged::VmObjectPaged;
+    use core::cell::Cell;
+    use core::mem::DropGuard;
+    use fbl::NameArray;
+    use unittest::{
+        assert_ok, expect_eq, expect_false, expect_gt, expect_lt, expect_true, unwrap_ok,
+        unwrap_some,
+    };
     use zx_types::{ZX_SOCKET_DATAGRAM, ZX_SOCKET_STREAM};
 
     /// Verifies stream vs. datagram socket type formatting.
@@ -1688,5 +1970,169 @@ mod tests {
 
         expect_true!(socket_type_str(stream_ep0.dispatcher().get_info().options) == "stream");
         expect_true!(socket_type_str(datagram_ep0.dispatcher().get_info().options) == "datagram");
+    }
+
+    /// Verifies `dump_orphaned_mapped_vmos` handles rehomed CoW clones with shared pages.
+    #[test]
+    fn test_dump_orphaned_mapped_vmos_rehomed_cow_clone() {
+        let _scanner_disable = AutoVmScannerDisable::new();
+        let page_size = page::SIZE as u64;
+
+        let parent = unwrap_ok!(VmObjectPaged::create(ALLOC_FLAG_ANY, 0, 3 * page_size));
+        assert_ok!(parent.commit_range(0, 3 * page_size));
+
+        let clone1_vmo = unwrap_ok!(parent.create_clone(
+            Resizability::NonResizable,
+            SnapshotType::Full,
+            0,
+            3 * page_size,
+            false,
+        ));
+        let _clone2_vmo = unwrap_ok!(parent.create_clone(
+            Resizability::NonResizable,
+            SnapshotType::Full,
+            0,
+            3 * page_size,
+            false,
+        ));
+        // Dropping `parent` rehomes `clone1` and `clone2` so `child_type()` becomes `NotChild`
+        // (`ROOT`) while page 0 remains shared through their hidden `VmCowPages` parent.
+        drop(parent);
+
+        let clone1 = unwrap_some!(clone1_vmo.as_paged());
+        // Fork page 2 in `clone1` so it also has private unmapped bytes above the mapped page,
+        // exercising the per-VMO print helper in `dump_orphaned_mapped_vmos`.
+        assert_ok!(clone1.write(2 * page_size, &[1u8]));
+
+        let aspace = unwrap_some!(VmAspace::create(
+            Type::User,
+            &const { NameArray::from_bytes(b"diag-test-aspace") }
+        ));
+        let destroy_ok = Cell::new(false);
+        {
+            let aspace = DropGuard::new(aspace, |aspace| {
+                destroy_ok.set(aspace.destroy().is_ok());
+            });
+            let root_vmar = unwrap_some!(aspace.root_vmar());
+            // Map only the middle page so page 0 is unmapped below and page 2 is unmapped above.
+            let _mapping = unwrap_ok!(root_vmar.create_vm_mapping_no_overwrite(
+                0,
+                page::SIZE,
+                0,
+                0,
+                clone1_vmo.clone(),
+                page_size,
+                ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_USER,
+            ));
+
+            expect_true!(clone1_vmo.is_mapped_by_user());
+            expect_false!(clone1_vmo.is_child_observer_valid());
+            expect_true!(clone1.children_cannot_access_pages());
+            expect_eq!(clone1.child_type(), ChildType::NotChild);
+            let range = unwrap_some!(clone1_vmo.get_maximal_mapped_range());
+            expect_eq!(range.0, page_size);
+            expect_eq!(range.1, 2 * page_size);
+
+            let lower = clone1.get_attributed_memory_in_range(0, page_size);
+            expect_lt!(lower.total_private_bytes(), lower.total_bytes());
+            let upper = clone1.get_attributed_memory_in_range(2 * page_size, 3 * page_size);
+            expect_gt!(upper.total_private_bytes(), 0);
+
+            dump_orphaned_mapped_vmos(0);
+        }
+        expect_true!(destroy_ok.get());
+    }
+
+    /// Verifies orphaned lower/upper byte attribution for roots, references, and slices.
+    #[test]
+    fn test_orphaned_mapped_vmo_bytes() {
+        const PAGE_SIZE: u64 = ::page::SIZE as u64;
+        const PAGE_SIZE_USIZE: usize = ::page::SIZE;
+
+        let _scanner_disable = AutoVmScannerDisable::new();
+
+        // Non-resizable 4-page root with pages 0, 2, and 3 committed (page 1 uncommitted).
+        let root = unwrap_ok!(VmObjectPaged::create(ALLOC_FLAG_ANY, 0, 4 * PAGE_SIZE));
+        root.vmo().set_user_id(0x100);
+        assert_ok!(root.commit_range(0, PAGE_SIZE));
+        assert_ok!(root.commit_range(2 * PAGE_SIZE, 2 * PAGE_SIZE));
+
+        let bytes = orphaned_mapped_vmo_bytes(&root, (0, PAGE_SIZE));
+        expect_eq!(bytes.lower_total, 0);
+        expect_eq!(bytes.upper_total, 2 * PAGE_SIZE_USIZE);
+
+        let bytes = orphaned_mapped_vmo_bytes(&root, (PAGE_SIZE, 2 * PAGE_SIZE));
+        expect_eq!(bytes.lower_total, PAGE_SIZE_USIZE);
+        expect_eq!(bytes.upper_total, 2 * PAGE_SIZE_USIZE);
+
+        // Mapping extending past VMO end saturates upper length to zero.
+        let bytes = orphaned_mapped_vmo_bytes(&root, (2 * PAGE_SIZE, 5 * PAGE_SIZE));
+        expect_eq!(bytes.lower_total, PAGE_SIZE_USIZE);
+        expect_eq!(bytes.upper_total, 0);
+
+        // Mapping starting past VMO end counts all VMO pages in lower and zero in upper.
+        let bytes = orphaned_mapped_vmo_bytes(&root, (5 * PAGE_SIZE, 6 * PAGE_SIZE));
+        expect_eq!(bytes.lower_total, 3 * PAGE_SIZE_USIZE);
+        expect_eq!(bytes.upper_total, 0);
+
+        // Slice at offset `PAGE_SIZE` covering `[PAGE_SIZE, 3 * PAGE_SIZE)` of `root`:
+        // slice page 0 (owner page 1) is uncommitted, slice page 1 (owner page 2) is committed,
+        // and owner pages 0 and 3 lie outside the slice window.
+        let slice = unwrap_ok!(root.create_child_slice(PAGE_SIZE, 2 * PAGE_SIZE, true));
+        let slice_paged = unwrap_some!(slice.as_paged());
+
+        // Mapped at `[0, PAGE_SIZE)`: upper unmapped range is slice `[PAGE_SIZE, 2 * PAGE_SIZE)`
+        // (owner `[2 * PAGE_SIZE, 3 * PAGE_SIZE)`), which holds 1 committed page.
+        let bytes = orphaned_mapped_vmo_bytes(slice_paged, (0, PAGE_SIZE));
+        expect_eq!(bytes.lower_total, 0);
+        expect_eq!(bytes.upper_total, PAGE_SIZE_USIZE);
+
+        // Mapped at `[PAGE_SIZE, 2 * PAGE_SIZE)`: lower unmapped range is slice `[0, PAGE_SIZE)`
+        // (owner `[PAGE_SIZE, 2 * PAGE_SIZE)`), which is uncommitted (must not count owner page 0).
+        let bytes = orphaned_mapped_vmo_bytes(slice_paged, (PAGE_SIZE, 2 * PAGE_SIZE));
+        expect_eq!(bytes.lower_total, 0);
+        expect_eq!(bytes.upper_total, 0);
+
+        // Commit owner page 1 (slice page 0) and drop `root` so `slice` is orphaned.
+        assert_ok!(root.commit_range(PAGE_SIZE, PAGE_SIZE));
+        drop(root);
+        expect_eq!(slice.parent_user_id(), 0);
+
+        let bytes = orphaned_mapped_vmo_bytes(slice_paged, (0, PAGE_SIZE));
+        expect_eq!(bytes.lower_total, 0);
+        expect_eq!(bytes.upper_total, PAGE_SIZE_USIZE);
+
+        let bytes = orphaned_mapped_vmo_bytes(slice_paged, (PAGE_SIZE, 2 * PAGE_SIZE));
+        expect_eq!(bytes.lower_total, PAGE_SIZE_USIZE);
+        expect_eq!(bytes.upper_total, 0);
+
+        // Mapping past the slice end must trim to the slice window (2 pages, not 3 or 4).
+        let bytes = orphaned_mapped_vmo_bytes(slice_paged, (3 * PAGE_SIZE, 4 * PAGE_SIZE));
+        expect_eq!(bytes.lower_total, 2 * PAGE_SIZE_USIZE);
+        expect_eq!(bytes.upper_total, 0);
+
+        // Resizable plain reference tracks resizes under the VMO lock.
+        let resizable = unwrap_ok!(VmObjectPaged::create(
+            ALLOC_FLAG_ANY,
+            VmObjectPaged::RESIZABLE,
+            4 * PAGE_SIZE,
+        ));
+        assert_ok!(resizable.commit_range(0, 4 * PAGE_SIZE));
+        let (reference, _) =
+            unwrap_ok!(resizable.create_child_reference(Resizability::Resizable, 0, 0, true));
+        let reference_paged = unwrap_some!(reference.as_paged());
+
+        let bytes = orphaned_mapped_vmo_bytes(reference_paged, (0, PAGE_SIZE));
+        expect_eq!(bytes.lower_total, 0);
+        expect_eq!(bytes.upper_total, 3 * PAGE_SIZE_USIZE);
+
+        assert_ok!(resizable.resize(2 * PAGE_SIZE));
+        let bytes = orphaned_mapped_vmo_bytes(reference_paged, (0, PAGE_SIZE));
+        expect_eq!(bytes.lower_total, 0);
+        expect_eq!(bytes.upper_total, PAGE_SIZE_USIZE);
+
+        let bytes = orphaned_mapped_vmo_bytes(reference_paged, (3 * PAGE_SIZE, 4 * PAGE_SIZE));
+        expect_eq!(bytes.lower_total, 2 * PAGE_SIZE_USIZE);
+        expect_eq!(bytes.upper_total, 0);
     }
 }

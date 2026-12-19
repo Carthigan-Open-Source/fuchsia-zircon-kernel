@@ -14,6 +14,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 use crate::ksync_kernel::IrqSavePolicy;
 use crate::vm::heap::HEAP_MAX_ALLOC_SIZE;
+use kalloc::prelude::*;
 #[cfg(console_enabled)]
 use kprint::kprint;
 use kprint::kprintln;
@@ -995,7 +996,8 @@ mod tests {
             if new_capacity == 0 {
                 return None;
             }
-            let storage = kalloc::Box::<[u8]>::try_new_zeroed_slice(new_capacity as usize).ok()?;
+            let storage =
+                kalloc::Box::<[u8]>::try_new_zeroed_init_slice(new_capacity as usize).ok()?;
             Some(Self { storage: kalloc::Box::into_non_null(storage), capacity: new_capacity })
         }
 
@@ -1052,26 +1054,24 @@ mod tests {
         }
     }
 
+    #[unittest::test_helper]
     fn check_recovered_log_is_empty(log: &PersistentDebugLog) -> bool {
-        (unittest::subtest!(|log: &PersistentDebugLog| {
-            assert_true!(log.recovered_log().is_none());
-        }))(log)
+        assert_true!(log.recovered_log().is_none());
     }
 
+    #[unittest::test_helper]
     fn check_recovered_log_matches(log: &PersistentDebugLog, test_vectors: &[&[u8]]) -> bool {
-        (unittest::subtest!(|log: &PersistentDebugLog, test_vectors: &[&[u8]]| {
-            // Check that our string view representation of the recovered log matches the
-            // test vectors.
-            let recovered = unwrap_some!(log.recovered_log());
-            let mut offset = 0usize;
-            for test_vector in test_vectors {
-                let log_amt = recovered.len() - offset;
-                assert_ge!(log_amt, test_vector.len());
-                assert_true!(&recovered[offset..offset + test_vector.len()] == *test_vector);
-                offset += test_vector.len();
-            }
-            assert_eq!(recovered.len(), offset);
-        }))(log, test_vectors)
+        // Check that our string view representation of the recovered log matches the
+        // test vectors.
+        let recovered = unwrap_some!(log.recovered_log());
+        let mut offset = 0usize;
+        for test_vector in test_vectors {
+            let log_amt = recovered.len() - offset;
+            assert_ge!(log_amt, test_vector.len());
+            assert_true!(&recovered[offset..offset + test_vector.len()] == *test_vector);
+            offset += test_vector.len();
+        }
+        assert_eq!(recovered.len(), offset);
     }
 
     /// Tests basic persistent debuglog initialization, writes, and crashlog recovery.

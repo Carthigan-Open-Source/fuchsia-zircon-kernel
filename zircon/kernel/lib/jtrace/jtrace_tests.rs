@@ -12,6 +12,7 @@ use core::sync::atomic::Ordering;
 
 use fbl::{make_ref_counted, ref_counted};
 use kalloc::Box;
+use kalloc::prelude::*;
 use unittest::{
     assert_eq, assert_gt, assert_le, assert_null, assert_true, expect_eq, expect_false, expect_ge,
     expect_lt, expect_nonnull, expect_null, expect_true, unwrap_some,

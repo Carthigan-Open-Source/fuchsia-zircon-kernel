@@ -182,6 +182,7 @@ impl<T, const N: usize> Default for RingBuffer<T, N> {
 mod tests {
     use super::*;
     use core::sync::atomic::{AtomicU32, Ordering};
+    use kalloc::prelude::*;
 
     #[test]
     fn pod_push() {

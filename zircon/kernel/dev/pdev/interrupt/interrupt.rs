@@ -93,8 +93,8 @@ pub trait InterruptControllerOps: Sync + 'static {
     /// Deactivates the interrupt specified by `vector`.
     fn deactivate(&self, vector: InterruptVector) -> Result<(), Status>;
 
-    /// Configures the specified interrupt vector. If it is invoked, it must be invoked prior to
-    /// interrupt registration.
+    /// Configures the specified interrupt vector. If it is invoked, it must be invoked either
+    /// prior to interrupt registration or after registration while the vector is masked.
     fn configure(
         &self,
         vector: InterruptVector,

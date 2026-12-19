@@ -34,7 +34,7 @@ use super::structures::{
     SteDw0, SteDw1, cfg_struct_in_page, clean_dwords, page_dwords, store_dw, zero_and_clean_page,
 };
 use super::utils::MAX_STREAM_ID_BITS;
-use crate::arm_smmu::common::env::SmmuEnv;
+use crate::arm_smmu::common::env::{HwStructKind, SmmuEnv};
 use crate::arm_smmu::common::vmsav8_64::assert_table_page_addressable;
 use crate::arm_smmu::common::{PAGE_SHIFT, PAGE_SIZE, PAGE_SIZE_USIZE};
 
@@ -130,7 +130,7 @@ impl StreamTable {
                 // elements via `&AtomicU64` with the SMMU hardware disabled.
                 let dwords = unsafe { page_dwords(SmmuEnv::paddr_to_physmap(l1.leaf_paddr())) };
                 for ste in dwords.as_chunks::<CFG_STRUCT_DWORDS>().0 {
-                    store_dw(&ste[1], ste_dw1.reg_value());
+                    store_dw(&ste[1], HwStructKind::StreamEntry, ste_dw1.reg_value());
                 }
                 // Not relied on for its `dsb sy`: the hardware is disabled, and is only enabled
                 // again by a register write which has a barrier of its own before it.
@@ -268,8 +268,8 @@ impl StreamTable {
         // SAFETY: Guaranteed by the caller; the page stays allocated until `self` is dropped.
         let dwords = unsafe { page_dwords(vaddr) };
         for ste in dwords.as_chunks::<CFG_STRUCT_DWORDS>().0 {
-            store_dw(&ste[1], self.ste_dw1.reg_value());
-            store_dw(&ste[0], SteDw0::quiet_abort().reg_value());
+            store_dw(&ste[1], HwStructKind::StreamEntry, self.ste_dw1.reg_value());
+            store_dw(&ste[0], HwStructKind::StreamEntry, SteDw0::quiet_abort().reg_value());
         }
         // The `dsb sy` which ends this clean is relied on. `ensure_leaf` next stores the level 1
         // descriptor which makes this page reachable, and the hardware may read any entry here
@@ -337,7 +337,7 @@ impl StreamTable {
             self.init_leaf(leaf_pa);
         }
         let slot = self.l1_slot(stream_id);
-        store_dw(slot, L1Std::for_leaf(leaf_pa).reg_value());
+        store_dw(slot, HwStructKind::L1StreamDesc, L1Std::for_leaf(leaf_pa).reg_value());
         // Not relied on for its `dsb sy`: the caller invalidates the old descriptor next (or,
         // with the SMMU still disabled, empties every cache before enabling it), and
         // `CommandQueue::publish` has a barrier of its own.

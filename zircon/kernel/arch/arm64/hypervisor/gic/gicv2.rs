@@ -308,6 +308,7 @@ pub unsafe fn gicv2_hw_interface_register() {
 mod tests {
     use core::mem::size_of_val;
     use kalloc::Box;
+    use kalloc::prelude::*;
     use regio::{MmioPtr, RwSafe};
     use unittest::{expect_eq, unwrap_ok};
 
@@ -380,7 +381,7 @@ mod tests {
         const WORDS: usize = GICH_SIZE / size_of::<u32>();
         const LR_WORD_BASE: usize = 0x100 / size_of::<u32>();
 
-        let mut buf = unwrap_ok!(Box::<[u32]>::try_new_zeroed_slice(WORDS));
+        let mut buf = unwrap_ok!(Box::<[u32]>::try_new_zeroed_init_slice(WORDS));
         let uninit_state = unwrap_ok!(Box::<IchState>::try_new_zeroed());
         // SAFETY: `IchState: Zeroable`, so all-zeroes is valid.
         let mut state = unsafe { uninit_state.assume_init() };

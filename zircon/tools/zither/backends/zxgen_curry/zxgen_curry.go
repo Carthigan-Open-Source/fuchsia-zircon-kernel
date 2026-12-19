@@ -3,8 +3,8 @@
 // found in the LICENSE file.
 
 // Package zxgen_curry provides a zither backend generating `#![no_std]` Rust
-// bindings for direct vDSO dispatch and a definitions-only Lean 4 ABI summary
-// (`zx.lean`), for the verified components under //sdk/vx.
+// bindings for direct vDSO dispatch and definitions-only Lean 4 ABI modules
+// (`zx.lean` and `zx_syscalls.lean`), for the verified components under //sdk/vx.
 package zxgen_curry
 
 import (
@@ -38,30 +38,61 @@ const (
 
 // Output file names, relative to the output directory.
 const (
-	typesFile = "vx_types_gen.rs"
-	sysFile   = "vx_sys_gen.rs"
-	vdsoFile  = "vx_vdso_gen.rs"
-	leanFile  = "zx.lean"
+	typesFile        = "vx_types_gen.rs"
+	sysFile          = "vx_sys_gen.rs"
+	vdsoFile         = "vx_vdso_gen.rs"
+	leanFile         = "zx.lean"
+	leanSyscallsFile = "zx_syscalls.lean"
 )
+
+// Options configures optional zxgen_curry code-generation settings.
+type Options struct {
+	// Syscalls is the ordered list of the C names of the syscalls to generate
+	// bindings for. If nil, all non-internal syscalls are generated in
+	// lexicographic order.
+	Syscalls []string
+
+	// LeanNamespace overrides the Lean 4 namespace emitted in zx.lean
+	// (default: "Sdk.Vx.Tcb.Zircon.Types").
+	LeanNamespace string
+
+	// LeanSyscallsNamespace overrides the Lean 4 namespace emitted in
+	// zx_syscalls.lean (default: "Sdk.Vx.Tcb.Zircon.SyscallNumbers").
+	LeanSyscallsNamespace string
+
+	// AllowInternalSyscalls permits `@internal` syscalls (not exported by the
+	// vDSO) to be selected, for generating Lean TCB ABI descriptors of kernel
+	// trap entry points.
+	AllowInternalSyscalls bool
+}
 
 // Generator provides direct vDSO dispatch bindings for verified components.
 type Generator struct {
 	fidlgen.Generator
 
-	// syscalls is the ordered list of the C names of the syscalls to
-	// generate bindings for. If nil, all non-internal syscalls are generated
-	// in lexicographic order.
-	syscalls []string
+	opts Options
 }
 
 // NewGenerator returns a new zxgen_curry generator. The formatter is applied
-// to the generated Rust sources. See Generator.syscalls for the meaning of
+// to the generated Rust sources. See Options.Syscalls for the meaning of
 // `syscalls`.
 func NewGenerator(formatter fidlgen.Formatter, syscalls []string) *Generator {
+	return NewGeneratorWithOptions(formatter, Options{Syscalls: syscalls})
+}
+
+// NewGeneratorWithOptions returns a new zxgen_curry generator with explicit
+// options. Unset string fields fall back to their canonical defaults.
+func NewGeneratorWithOptions(formatter fidlgen.Formatter, opts Options) *Generator {
+	if opts.LeanNamespace == "" {
+		opts.LeanNamespace = leanNamespace
+	}
+	if opts.LeanSyscallsNamespace == "" {
+		opts.LeanSyscallsNamespace = leanSyscallsNamespace
+	}
 	gen := fidlgen.NewGenerator("ZxgenCurryTemplates", templates, formatter, template.FuncMap{
 		"PcRelAddr": func(fn, typ, sym string) pcRelAddr { return pcRelAddr{Fn: fn, Type: typ, Sym: sym} },
 	})
-	return &Generator{Generator: *gen, syscalls: syscalls}
+	return &Generator{Generator: *gen, opts: opts}
 }
 
 // pcRelAddr parametrizes the generation of a function computing the
@@ -80,7 +111,7 @@ func (gen Generator) DeclOrder() zither.DeclOrder { return zither.SourceDeclOrde
 func (gen Generator) DeclCallback(zither.Decl) {}
 
 func (gen *Generator) Generate(summary zither.LibrarySummary, outputDir string) ([]string, error) {
-	abi, err := lower(summary, gen.syscalls)
+	abi, err := lowerWithOptions(summary, gen.opts.Syscalls, gen.opts.AllowInternalSyscalls)
 	if err != nil {
 		return nil, err
 	}
@@ -101,14 +132,21 @@ func (gen *Generator) Generate(summary zither.LibrarySummary, outputDir string) 
 	}
 
 	leanOutput := filepath.Join(outputDir, leanFile)
-	leanBytes, err := renderLeanSchema(abi)
+	leanBytes, err := renderLeanSchema(abi, gen.opts.LeanNamespace)
 	if err != nil {
 		return nil, err
 	}
 	if err := fidlgen.WriteFileIfChanged(leanOutput, leanBytes); err != nil {
 		return nil, err
 	}
-	return append(outputs, leanOutput), nil
+	outputs = append(outputs, leanOutput)
+
+	leanSyscallsOutput := filepath.Join(outputDir, leanSyscallsFile)
+	leanSyscallsBytes := renderLeanSyscallNumbers(abi, gen.opts.LeanSyscallsNamespace)
+	if err := fidlgen.WriteFileIfChanged(leanSyscallsOutput, leanSyscallsBytes); err != nil {
+		return nil, err
+	}
+	return append(outputs, leanSyscallsOutput), nil
 }
 
 //
@@ -124,9 +162,19 @@ type loweredABI struct {
 	Structs []loweredStruct
 	// Syscalls is given in dispatch-slot order.
 	Syscalls []loweredSyscall
+	// SyscallNumbers lists every non-`@vdsocall` kernel syscall in
+	// `zx-syscall-numbers.h` order.
+	SyscallNumbers []loweredSyscallNumber
 
 	// See Imports().
 	imports []string
+}
+
+// loweredSyscallNumber pairs a kernel syscall's snake_case name (matching
+// `ZX_SYS_<name>` in `zx-syscall-numbers.h`) with its zero-based trap number.
+type loweredSyscallNumber struct {
+	Name   string
+	Number int
 }
 
 type loweredConst struct {
@@ -278,6 +326,10 @@ type layout struct {
 }
 
 func lower(summary zither.LibrarySummary, allowlist []string) (*loweredABI, error) {
+	return lowerWithOptions(summary, allowlist, false)
+}
+
+func lowerWithOptions(summary zither.LibrarySummary, allowlist []string, allowInternal bool) (*loweredABI, error) {
 	lib := strings.Join(summary.Library.Parts(), "_")
 	l := lowerer{
 		typePrefix:  fidlgen.ToUpperCamelCase(lib),
@@ -286,13 +338,14 @@ func lower(summary zither.LibrarySummary, allowlist []string) (*loweredABI, erro
 		layouts:     make(map[string]layout),
 	}
 	abi := &loweredABI{
-		Library:  summary.Library.String(),
-		Consts:   []loweredConst{},
-		Bits:     []loweredScalar{},
-		Enums:    []loweredScalar{},
-		Aliases:  []loweredScalar{},
-		Structs:  []loweredStruct{},
-		Syscalls: []loweredSyscall{},
+		Library:        summary.Library.String(),
+		Consts:         []loweredConst{},
+		Bits:           []loweredScalar{},
+		Enums:          []loweredScalar{},
+		Aliases:        []loweredScalar{},
+		Structs:        []loweredStruct{},
+		Syscalls:       []loweredSyscall{},
+		SyscallNumbers: []loweredSyscallNumber{},
 	}
 
 	// Summarize() does not order files; sort them for determinism.
@@ -334,7 +387,9 @@ func lower(summary zither.LibrarySummary, allowlist []string) (*loweredABI, erro
 		}
 	}
 
-	selected, err := selectSyscalls(syscalls, allowlist)
+	abi.SyscallNumbers = lowerSyscallNumbers(syscalls)
+
+	selected, err := selectSyscalls(syscalls, allowlist, allowInternal)
 	if err != nil {
 		return nil, err
 	}
@@ -349,10 +404,31 @@ func lower(summary zither.LibrarySummary, allowlist []string) (*loweredABI, erro
 	return abi, nil
 }
 
+// lowerSyscallNumbers assigns sequential kernel syscall trap numbers
+// (`ZX_SYS_<name>`) to every non-`@vdsocall` syscall, sorted by `Syscall.Name`
+// identically to the `kernel` backend's `zx-syscall-numbers.h`.
+func lowerSyscallNumbers(syscalls []zither.Syscall) []loweredSyscallNumber {
+	sorted := append([]zither.Syscall(nil), syscalls...)
+	sort.Slice(sorted, func(i, j int) bool {
+		return strings.Compare(sorted[i].Name, sorted[j].Name) < 0
+	})
+	nums := make([]loweredSyscallNumber, 0, len(sorted))
+	for _, sc := range sorted {
+		if sc.VdsoCall {
+			continue
+		}
+		nums = append(nums, loweredSyscallNumber{
+			Name:   zither.LowerCaseWithUnderscores(sc),
+			Number: len(nums),
+		})
+	}
+	return nums
+}
+
 // selectSyscalls returns the syscalls named in the allowlist, in that order,
 // or all non-internal syscalls in lexicographic order if the allowlist is
 // nil.
-func selectSyscalls(syscalls []zither.Syscall, allowlist []string) ([]zither.Syscall, error) {
+func selectSyscalls(syscalls []zither.Syscall, allowlist []string, allowInternal bool) ([]zither.Syscall, error) {
 	byName := make(map[string]zither.Syscall)
 	for _, syscall := range syscalls {
 		byName[cName(syscall)] = syscall
@@ -361,7 +437,7 @@ func selectSyscalls(syscalls []zither.Syscall, allowlist []string) ([]zither.Sys
 	var selected []zither.Syscall
 	if allowlist == nil {
 		for _, syscall := range syscalls {
-			if !syscall.IsInternal() {
+			if allowInternal || !syscall.IsInternal() {
 				selected = append(selected, syscall)
 			}
 		}
@@ -378,7 +454,7 @@ func selectSyscalls(syscalls []zither.Syscall, allowlist []string) ([]zither.Sys
 				return nil, fmt.Errorf("unknown syscall %q", name)
 			}
 			// Internal syscalls are not exported by the vDSO.
-			if syscall.IsInternal() {
+			if syscall.IsInternal() && !allowInternal {
 				return nil, fmt.Errorf("syscall %q is internal", name)
 			}
 			selected = append(selected, syscall)

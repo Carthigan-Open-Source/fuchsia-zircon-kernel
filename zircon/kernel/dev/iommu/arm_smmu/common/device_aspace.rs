@@ -10,6 +10,7 @@ use core::pin::Pin;
 use core::sync::atomic::Ordering;
 
 use fbl::UniquePtr;
+use kalloc::prelude::*;
 use region_alloc::{AllowIncomplete, AllowOverlap, RegionSpan};
 use zx_status::Status;
 

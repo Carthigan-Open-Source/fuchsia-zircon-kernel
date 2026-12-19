@@ -25,6 +25,7 @@ use debug::ltrace::KernelConsoleWriter;
 use debug::ltracef;
 use fbl::NameArray;
 use kalloc::Box;
+use kalloc::prelude::*;
 use ksync::{KMutex, guarded, lock};
 use lazy_init::LazyInit;
 use zx_status::Status;

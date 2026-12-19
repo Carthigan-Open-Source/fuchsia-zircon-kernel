@@ -493,41 +493,40 @@ mod tests {
         expect_eq!(init_ptr.b, 456);
     }
 
+    #[unittest::test_helper]
     fn verify_contiguous_pages<const N: usize>(fill: u8) -> bool {
-        unittest::subtest!(|| {
-            let pages = unwrap_ok!(ContiguousPages::<N>::alloc(fill));
+        let pages = unwrap_ok!(ContiguousPages::<N>::alloc(fill));
 
-            let base_pa = pages.physical_address();
-            expect_ne!(0, base_pa.0);
-            expect_eq!(0, base_pa.0 % page::SIZE);
+        let base_pa = pages.physical_address();
+        expect_ne!(0, base_pa.0);
+        expect_eq!(0, base_pa.0 % page::SIZE);
 
-            let va = pages.virtual_address::<u8>();
-            expect_eq!(0, va.addr() % page::SIZE);
-            expect_eq!(physmap::physmap_to_paddr(VAddr(va.addr())).0, base_pa.0);
+        let va = pages.virtual_address::<u8>();
+        expect_eq!(0, va.addr() % page::SIZE);
+        expect_eq!(physmap::physmap_to_paddr(VAddr(va.addr())).0, base_pa.0);
 
-            // Verify every page in the run is physically contiguous and in the `WIRED` state.
-            for i in 0..N {
-                let expected_pa = PAddr(base_pa.0 + i * page::SIZE);
-                let vm_page = unwrap_some!(pmm::paddr_to_vm_page(expected_pa));
-                // SAFETY: `pages` exclusively owns the `N` wired pages in
-                // `[base_pa, base_pa + ContiguousPages::<N>::SIZE)`, so `vm_page` is a valid, live
-                // PMM `VmPage` owned by `pages` and inspecting its physical address is safe.
-                let actual_pa = unsafe { vm_page.paddr() };
-                expect_eq!(actual_pa.0, expected_pa.0);
-                expect_true!(vm_page.state() == VmPageState::WIRED);
-            }
+        // Verify every page in the run is physically contiguous and in the `WIRED` state.
+        for i in 0..N {
+            let expected_pa = PAddr(base_pa.0 + i * page::SIZE);
+            let vm_page = unwrap_some!(pmm::paddr_to_vm_page(expected_pa));
+            // SAFETY: `pages` exclusively owns the `N` wired pages in
+            // `[base_pa, base_pa + ContiguousPages::<N>::SIZE)`, so `vm_page` is a valid, live
+            // PMM `VmPage` owned by `pages` and inspecting its physical address is safe.
+            let actual_pa = unsafe { vm_page.paddr() };
+            expect_eq!(actual_pa.0, expected_pa.0);
+            expect_true!(vm_page.state() == VmPageState::WIRED);
+        }
 
-            // Verify the entire `N * page::SIZE` range was initialized with `fill`.
-            // SAFETY: By `ContiguousPages::alloc` and `ContiguousPages::virtual_address`'s
-            // safety-usable invariants, `va` is non-null and aligned for `u8` (align 1), points to
-            // a single non-wrapping contiguous allocation of `ContiguousPages::<N>::SIZE <=
-            // isize::MAX as usize` bytes initialized to `fill` and valid for reads, nothing else
-            // mutates this memory, and `bytes` is dropped before `drop(pages)`.
-            let bytes = unsafe { core::slice::from_raw_parts(va, ContiguousPages::<N>::SIZE) };
-            expect_true!(bytes.iter().all(|&b| b == fill));
+        // Verify the entire `N * page::SIZE` range was initialized with `fill`.
+        // SAFETY: By `ContiguousPages::alloc` and `ContiguousPages::virtual_address`'s
+        // safety-usable invariants, `va` is non-null and aligned for `u8` (align 1), points to
+        // a single non-wrapping contiguous allocation of `ContiguousPages::<N>::SIZE <=
+        // isize::MAX as usize` bytes initialized to `fill` and valid for reads, nothing else
+        // mutates this memory, and `bytes` is dropped before `drop(pages)`.
+        let bytes = unsafe { core::slice::from_raw_parts(va, ContiguousPages::<N>::SIZE) };
+        expect_true!(bytes.iter().all(|&b| b == fill));
 
-            drop(pages);
-        })()
+        drop(pages);
     }
 
     /// Verifies `ContiguousPages<2>` allocation, fill, contiguity, alignment, and drop cleanup.

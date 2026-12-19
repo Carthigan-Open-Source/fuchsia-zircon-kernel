@@ -14,6 +14,7 @@ use core::hint::cold_path;
 use core::mem::MaybeUninit;
 use core::pin::Pin;
 use kalloc::Box;
+use kalloc::prelude::*;
 use ksync::{KMutex, guarded, kcell_init};
 use pin_init::{PinInit, pin_data, pin_init};
 

@@ -15,6 +15,7 @@ import (
 	"go.fuchsia.dev/fuchsia/tools/fidl/lib/fidlgen"
 	"go.fuchsia.dev/fuchsia/tools/fidl/lib/fidlgentest"
 	"go.fuchsia.dev/fuchsia/zircon/tools/zither"
+	"go.fuchsia.dev/fuchsia/zircon/tools/zither/backends/kernel"
 )
 
 // The common preamble of the test libraries.
@@ -535,7 +536,7 @@ type HandleInfo = resource struct {
 		if err != nil {
 			t.Fatal(err)
 		}
-		expected := []string{typesFile, sysFile, vdsoFile, leanFile}
+		expected := []string{typesFile, sysFile, vdsoFile, leanFile, leanSyscallsFile}
 		var actual []string
 		contents := make(map[string][]byte)
 		for _, output := range outputs {
@@ -597,7 +598,10 @@ type HandleInfo = resource struct {
 		}
 	}
 	for _, expected := range []string{
+		"module",
 		"namespace Sdk.Vx.Tcb.Zircon.Types",
+		"@[expose] public section",
+		"deriving DecidableEq, BEq",
 		`def libraryName : String := "zx"`,
 		"abbrev ZxStatus := BitVec 32",
 		"abbrev ZxHandle := BitVec 32",
@@ -615,10 +619,29 @@ type HandleInfo = resource struct {
 		`def abi_zx_handle_close : SyscallAbi :=`,
 		`{ cName := "zx_handle_close", shortSuffix := "handle_close", upperName := "ZX_HANDLE_CLOSE", slot := 1, params := [{ name := "handle", rustType := "ZxHandle", width := .w32, loc := .reg 0 }], rustRet := "ZxStatus", category := .basic, isVdsocall := false, isConst := false, isTestonly := false, noreturn := false, blocking := false }`,
 		"def syscallCount : Nat := 3",
-		"end Sdk.Vx.Tcb.Zircon.Types",
+		"\nend\n\nend Sdk.Vx.Tcb.Zircon.Types",
 	} {
 		if !strings.Contains(string(first[leanFile]), expected) {
 			t.Errorf("%s does not contain %q:\n%s", leanFile, expected, first[leanFile])
+		}
+	}
+	if strings.Contains(string(first[leanFile]), "Repr") {
+		t.Errorf("%s unexpectedly derives Repr:\n%s", leanFile, first[leanFile])
+	}
+	for _, expected := range []string{
+		"module",
+		"namespace Sdk.Vx.Tcb.Zircon.SyscallNumbers",
+		"@[expose] public section",
+		"def ZX_SYS_channel_write : Nat := 0",
+		"def ZX_SYS_channel_write_internal : Nat := 1",
+		"def ZX_SYS_handle_close : Nat := 2",
+		"def ZX_SYS_nanosleep : Nat := 3",
+		"def ZX_SYS_COUNT : Nat := 4",
+		`("channel_write", ZX_SYS_channel_write)`,
+		"\nend\n\nend Sdk.Vx.Tcb.Zircon.SyscallNumbers",
+	} {
+		if !strings.Contains(string(first[leanSyscallsFile]), expected) {
+			t.Errorf("%s does not contain %q:\n%s", leanSyscallsFile, expected, first[leanSyscallsFile])
 		}
 	}
 }
@@ -700,7 +723,7 @@ const ENABLED bool = true;
 const NAME string = "zx";
 `, []string{})
 
-	schemaBytes, err := renderLeanSchema(abi)
+	schemaBytes, err := renderLeanSchema(abi, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -752,7 +775,7 @@ const NAME string = "zx";
 			{Name: "ZX_OVERFLOW_U32", RustType: "u32", Value: "4294967296"},
 		},
 	}
-	if _, err := renderLeanSchema(overflowABI); err == nil {
+	if _, err := renderLeanSchema(overflowABI, ""); err == nil {
 		t.Error("expected out-of-range u32 constant to fail")
 	}
 
@@ -767,7 +790,7 @@ const NAME string = "zx";
 				{Name: "ZX_BAD_I32", RustType: "i32", AliasType: "ZxStatus", Value: badVal},
 			},
 		}
-		if _, err := renderLeanSchema(signedOverflowABI); err == nil {
+		if _, err := renderLeanSchema(signedOverflowABI, ""); err == nil {
 			t.Errorf("expected out-of-range signed i32 constant %s to fail", badVal)
 		}
 	}
@@ -778,7 +801,145 @@ const NAME string = "zx";
 			{Name: "ZX_MAX_I32", RustType: "i32", AliasType: "ZxStatus", Value: "2147483647"},
 		},
 	}
-	if _, err := renderLeanSchema(maxI32ABI); err != nil {
+	if _, err := renderLeanSchema(maxI32ABI, ""); err != nil {
 		t.Errorf("expected max signed i32 constant to succeed, got: %v", err)
+	}
+}
+
+func TestLeanNamespacesAndSyscallNumbers(t *testing.T) {
+	summary := summarize(t, `
+@transport("Syscall")
+closed protocol Clock {
+    @vdsocall
+    strict GetMonotonic();
+};
+@transport("Syscall")
+closed protocol Misc {
+    strict Beta();
+    @internal
+    strict AlphaInternal();
+};
+`)
+	outputDir := t.TempDir()
+	gen := NewGeneratorWithOptions(fidlgen.NewFormatter(""), Options{
+		Syscalls:              []string{"zx_misc_beta"},
+		LeanNamespace:         "Custom.Abi",
+		LeanSyscallsNamespace: "Custom.Numbers",
+	})
+	if _, err := gen.Generate(summary, outputDir); err != nil {
+		t.Fatal(err)
+	}
+	schema, err := os.ReadFile(filepath.Join(outputDir, leanFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(schema), "namespace Custom.Abi") || !strings.Contains(string(schema), "end Custom.Abi") {
+		t.Errorf("unexpected schema namespace:\n%s", schema)
+	}
+	nums, err := os.ReadFile(filepath.Join(outputDir, leanSyscallsFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	numsStr := string(nums)
+	for _, expected := range []string{
+		"namespace Custom.Numbers",
+		"def ZX_SYS_misc_alpha_internal : Nat := 0",
+		"def ZX_SYS_misc_beta : Nat := 1",
+		"def ZX_SYS_COUNT : Nat := 2",
+		"end Custom.Numbers",
+	} {
+		if !strings.Contains(numsStr, expected) {
+			t.Errorf("%s missing %q:\n%s", leanSyscallsFile, expected, numsStr)
+		}
+	}
+	if strings.Contains(numsStr, "clock_get_monotonic") {
+		t.Errorf("%s unexpectedly includes @vdsocall entry:\n%s", leanSyscallsFile, numsStr)
+	}
+
+	internalDir := t.TempDir()
+	internalGen := NewGeneratorWithOptions(fidlgen.NewFormatter(""), Options{
+		Syscalls:              []string{"zx_misc_beta", "zx_misc_alpha_internal"},
+		AllowInternalSyscalls: true,
+	})
+	if _, err := internalGen.Generate(summary, internalDir); err != nil {
+		t.Fatal(err)
+	}
+	internalSchema, err := os.ReadFile(filepath.Join(internalDir, leanFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(internalSchema), `cName := "zx_misc_alpha_internal"`) ||
+		!strings.Contains(string(internalSchema), "category := .internal") {
+		t.Errorf("expected internal syscall descriptor in schema:\n%s", internalSchema)
+	}
+}
+
+func TestSyscallNumbersMatchKernelBackend(t *testing.T) {
+	summary := summarize(t, `
+@transport("Syscall")
+closed protocol Clock {
+    @vdsocall
+    strict GetMonotonic();
+    @internal
+    strict GetMonotonicViaKernel();
+};
+@transport("Syscall")
+closed protocol Channel {
+    strict Write();
+    strict Create();
+    @blocking
+    strict Call();
+};
+@transport("Syscall")
+closed protocol Syscall {
+    @next
+    strict Next();
+    @testonly
+    @test_category1
+    strict Test1();
+    @testonly
+    @test_category2
+    strict Test2();
+};
+`)
+	noFmt := fidlgen.NewFormatter("")
+	kernelDir := t.TempDir()
+	if _, err := kernel.NewGenerator(noFmt, noFmt).Generate(summary, kernelDir); err != nil {
+		t.Fatalf("kernel backend generate failed: %v", err)
+	}
+	headerBytes, err := os.ReadFile(filepath.Join(kernelDir, "lib", "syscalls", "zx-syscall-numbers.h"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var kernelEntries []string
+	for _, line := range strings.Split(string(headerBytes), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) == 3 && fields[0] == "#define" && strings.HasPrefix(fields[1], "ZX_SYS_") {
+			kernelEntries = append(kernelEntries, fields[1]+"="+fields[2])
+		}
+	}
+
+	curryDir := t.TempDir()
+	if _, err := NewGenerator(noFmt, nil).Generate(summary, curryDir); err != nil {
+		t.Fatalf("zxgen_curry backend generate failed: %v", err)
+	}
+	leanBytes, err := os.ReadFile(filepath.Join(curryDir, leanSyscallsFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var curryEntries []string
+	for _, line := range strings.Split(string(leanBytes), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) == 6 && fields[0] == "def" && strings.HasPrefix(fields[1], "ZX_SYS_") &&
+			fields[2] == ":" && fields[3] == "Nat" && fields[4] == ":=" {
+			curryEntries = append(curryEntries, fields[1]+"="+fields[5])
+		}
+	}
+
+	if diff := cmp.Diff(kernelEntries, curryEntries); diff != "" {
+		t.Errorf("ZX_SYS_* numbers diverged from kernel backend (-kernel +zxgen_curry):\n%s", diff)
+	}
+	if len(kernelEntries) == 0 {
+		t.Fatalf("expected non-empty ZX_SYS_* output from kernel backend:\n%s", headerBytes)
 	}
 }

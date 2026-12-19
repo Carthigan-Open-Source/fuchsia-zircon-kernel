@@ -5,6 +5,7 @@
 // https://opensource.org/licenses/MIT
 
 use debug::dprintf;
+use kalloc::prelude::*;
 use zx_status::Status;
 
 const LOCAL_TRACE: u32 = 0;

@@ -23,6 +23,7 @@ mod tests {
     use crate::pdev_power::pdev_swap_power_for_test;
     use crate::power_management::EnergyModel;
     use core::cell::UnsafeCell;
+    use kalloc::prelude::*;
     use unittest::{
         assert_eq, assert_err, assert_false, assert_ok, assert_true, unwrap_ok, unwrap_some,
     };
@@ -734,6 +735,7 @@ mod tests {
         for (asc, desc) in asc_levels.iter().zip(desc_levels.iter()) {
             assert_eq!(asc.options, desc.options);
             assert_eq!(asc.processing_rate, desc.processing_rate);
+            assert_eq!(asc.frequency_khz, desc.frequency_khz);
             assert_eq!(asc.active_power_nw, desc.active_power_nw);
             assert_eq!(asc.static_power_nw, desc.static_power_nw);
             assert_eq!(asc.control_interface, desc.control_interface);
@@ -745,17 +747,20 @@ mod tests {
         // Verify 0-based active level ordering: Level 0 = 50 (ctrl arg 2), Level 1 = 100 (ctrl arg
         // 1), Level 2 = 150 (ctrl arg 0).
         assert_eq!(asc_levels[0].processing_rate, 50);
+        assert_eq!(asc_levels[0].frequency_khz, 500_000);
         assert_eq!(asc_levels[0].active_power_nw, 100_000);
         assert_eq!(asc_levels[0].static_power_nw, 1_800_000);
         assert_eq!(asc_levels[0].control_interface, ControlInterface::CpuDriver);
         assert_eq!(asc_levels[0].control_argument, 2);
 
         assert_eq!(asc_levels[1].processing_rate, 100);
+        assert_eq!(asc_levels[1].frequency_khz, 1_000_000);
         assert_eq!(asc_levels[1].active_power_nw, 200_000);
         assert_eq!(asc_levels[1].static_power_nw, 1_500_000);
         assert_eq!(asc_levels[1].control_argument, 1);
 
         assert_eq!(asc_levels[2].processing_rate, 150);
+        assert_eq!(asc_levels[2].frequency_khz, 2_000_000);
         assert_eq!(asc_levels[2].active_power_nw, 300_000);
         assert_eq!(asc_levels[2].static_power_nw, 3_200_000);
         assert_eq!(asc_levels[2].control_argument, 0);

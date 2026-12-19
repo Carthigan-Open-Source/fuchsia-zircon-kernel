@@ -163,6 +163,10 @@ const CPU_STARTUP_WAIT_LOG_INTERVAL: DurationMono = DurationMono::from_seconds(5
 // after `hotplug_cpu_mask` has started it.
 const CPU_STARTUP_TIMEOUT: DurationMono = DurationMono::from_seconds(30);
 
+// Bounded grace period past `deadline` for joining an already-exiting DPC worker thread when
+// restoring DPC threads after `DpcRunner::shutdown` times out.
+const DPC_RESTORE_EXIT_GRACE: DurationMono = DurationMono::from_millis(500);
+
 // Global mp state to track what the cpus are up to.
 #[repr(C)]
 struct MpState {
@@ -183,9 +187,8 @@ struct MpState {
     ipi_task_pending: [AtomicBool; SMP_MAX_CPUS],
 
     // Tracks the CPUs that are currently "ready".  A CPU's bit is set when it signals that it is
-    // ready (see signal_curr_cpu_ready) and cleared when it goes offline, or when an unplug fails
-    // to shut down its DPC threads (see clear_cpu_ready).  Used below in signal_curr_cpu_ready and
-    // is_cpu_ready.
+    // ready (see signal_curr_cpu_ready) and cleared when it goes offline (see clear_cpu_ready).
+    // Used below in signal_curr_cpu_ready and is_cpu_ready.
     ready_cpu_mask: AtomicU32,
 
     // Signaled once all CPUs have been ready (see wait_for_all_cpus_ready).  It is never
@@ -919,24 +922,27 @@ fn mp_unplug_cpu_mask_single_locked(
     // Later, once nothing is running on it, we'll migrate its queued DPCs to another CPU.
     if let Err(err) = percpu_to_unplug.dpc_runner.shutdown(InstantMono(deadline)) {
         core::hint::cold_path();
-        // TODO(https://fxbug.dev/593579306): The queues are left with `stop` set and no thread, so
-        // shutting the DPC threads down again panics in `DpcRunner::shutdown`.
+        // A DPC thread that did not stop in time is still running, and its queue kept the handle
+        // needed to wait for it.  Restore the DPC threads: any queue whose worker has not observed
+        // the stop request yet is returned to `Running` in place without blocking, and any queue
+        // that already finished shutting down is restarted.
         //
-        // A DPC thread that did not stop in time may still be running, and the handle needed to
-        // wait for it is gone, so the DPC threads cannot be restored: that could leave two threads
-        // serving one queue.  The CPU stays online, but the DPCs queued on it may never run.
-        //
-        // So mark the CPU not ready, and `unplug_cpu_mask` refuses it from now on rather than
-        // shutting down its DPC threads a second time, which would panic.  It keeps running its
-        // threads and timers.  A system suspend that takes it offline and starts it again marks it
-        // ready again without restarting its DPC threads (its `DpcRunner` is still initialized),
-        // so this does not cover an unplug after that.  See https://fxbug.dev/593579306.
-        clear_cpu_ready(cpu_id);
-        debug::kernel_oops!(
-            "Failed to stop the DPC threads of CPU {}: {}.  Its DPCs may not run.\n",
-            cpu_id,
-            err.into_raw(),
-        );
+        // The only path in `restore_threads` that blocks is a worker that observed the stop
+        // request right around `deadline` and entered `Exiting` before `restore_threads` ran; it
+        // is no longer running any DPC and is only finishing thread exit.  Give that join a small
+        // bounded grace period past `deadline` so the boundary race does not strand the queue
+        // while still bounding a wedged CPU.  If it still does not finish in time, that queue
+        // stays stopped (keeping its exiting worker handle) until a later unplug or restore joins
+        // it.
+        let restore_deadline =
+            InstantMono(deadline).max(current_mono_time() + DPC_RESTORE_EXIT_GRACE);
+        if let Err(restore_err) = percpu_to_unplug.dpc_runner.restore_threads(restore_deadline) {
+            debug::kernel_oops!(
+                "Failed to restore the DPC threads of CPU {}: {}.  A DPC queue remains stopped.\n",
+                cpu_id,
+                restore_err.into_raw(),
+            );
+        }
         return Err(err);
     }
 
@@ -968,7 +974,15 @@ fn mp_unplug_cpu_mask_single_locked(
     if status.is_err() && !offline {
         // The target stays online, so restore its DPC threads.  The DPCs queued on it since they
         // were shut down run late, but they run.
-        percpu_to_unplug.dpc_runner.restore_threads();
+        if let Err(restore_err) = percpu_to_unplug.dpc_runner.restore_threads(InstantMono(deadline))
+        {
+            // The shutdown above succeeded, so no DPC thread was left running to wait for.
+            debug::kernel_oops!(
+                "Failed to restore the DPC threads of CPU {}: {}.  A DPC queue remains stopped.\n",
+                cpu_id,
+                restore_err.into_raw(),
+            );
+        }
         return status;
     }
 
@@ -1014,12 +1028,12 @@ pub fn unplug_cpu_mask(
 
     // Make sure all of the requested CPUs are ready.  A ready CPU has its DPC threads, which must
     // exist to be shut down below: a CPU signals that it is ready only once it has created them,
-    // and an unplug that fails after shutting them down restores the DPC threads.  An unplug that
-    // cannot shut them down cannot restore them either, so it marks the CPU not ready instead (see
-    // `mp_unplug_cpu_mask_single_locked`, also for the one way such a CPU becomes ready again).
-    // `hotplug_cpu_mask` waits for a CPU to be ready, so this only refuses a CPU that is still
-    // starting up (one started at boot, or left over from a hotplug or resume that timed out), or
-    // one whose DPC threads could not be shut down.
+    // and an unplug that fails after shutting them down restores the DPC threads.  Even if a prior
+    // unplug timed out shutting down a DPC thread and left an exiting worker behind, this unplug
+    // finishes joining that same thread rather than panicking (see
+    // `mp_unplug_cpu_mask_single_locked`).  `hotplug_cpu_mask` waits for a CPU to be ready, so
+    // this only refuses a CPU that is still starting up (one started at boot, or left over from a
+    // hotplug or resume that timed out).
     //
     // This deliberately does not check the CPU's idle/power thread.  A suspend in
     // `SuspendMode::Cpu` moves it to `Suspend` and back while holding `TransitionLock` but not
@@ -1169,15 +1183,13 @@ pub fn signal_curr_cpu_ready() {
     }
 }
 
-/// Clears `cpu`'s ready bit (see [`is_cpu_ready`]): as `cpu` goes offline, and when an unplug
-/// fails to shut down `cpu`'s DPC threads.
+/// Clears `cpu`'s ready bit (see [`is_cpu_ready`]) as `cpu` goes offline.
 fn clear_cpu_ready(cpu: cpu_num_t) {
     MP.ready_cpu_mask.fetch_and(!cpu_num_to_mask(cpu), Ordering::SeqCst);
 }
 
 /// Returns true if `cpu` is ready, i.e. it has called [`signal_curr_cpu_ready`] since it was last
-/// started, and since then has neither gone offline nor had an unplug fail to shut down its DPC
-/// threads.
+/// started, and has not gone offline since.
 pub fn is_cpu_ready(cpu: cpu_num_t) -> bool {
     (MP.ready_cpu_mask.load(Ordering::SeqCst) & cpu_num_to_mask(cpu)) != 0
 }
@@ -1464,7 +1476,7 @@ mod tests {
     use crate::platform_rs::timer::{InstantUnknown, current_mono_time};
     use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
     use kprint::kprintln;
-    use unittest::{assert_eq, assert_false, assert_true, subtest};
+    use unittest::{assert_eq, assert_false, assert_true, test_helper};
 
     /// Verifies querying online CPU mask and per-CPU online status.
     #[test]
@@ -1555,7 +1567,8 @@ mod tests {
     /// mp_sync_exec_preempt_disabled
     #[test]
     fn mp_sync_exec_preempt_disabled() {
-        let test_with_target_mask = subtest!(|target: MpIpiTarget, mask: cpu_mask_t| {
+        #[test_helper]
+        fn test_with_target_mask(target: MpIpiTarget, mask: cpu_mask_t) -> bool {
             assert_true!(preempt_is_enabled());
             debug_assert!(target != MpIpiTarget::AllButLocal || ints_disabled());
 
@@ -1572,7 +1585,7 @@ mod tests {
             assert_false!(preempt_enabled.load(Ordering::Relaxed));
 
             assert_true!(preempt_is_enabled());
-        });
+        }
 
         // 1. ALL
         assert_true!(test_with_target_mask(MpIpiTarget::All, /* ignored */ 0));

@@ -10,7 +10,6 @@ mod channel_dispatcher;
 mod clock_dispatcher;
 mod counter_dispatcher;
 pub mod diagnostics;
-mod diagnostics_ffi;
 mod dispatcher;
 mod event_dispatcher;
 mod event_pair_dispatcher;

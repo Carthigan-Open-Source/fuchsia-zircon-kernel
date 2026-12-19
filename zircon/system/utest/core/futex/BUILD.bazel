@@ -15,6 +15,7 @@ fx_cc_library(
         "//zircon/system/ulib/fbl",
         "//zircon/system/ulib/zx",
         "//zircon/system/ulib/zxtest",
+        "//zircon/system/utest/core:needs-next",
     ],
     visibility = ["//zircon/system/utest/core:__pkg__"],
     alwayslink = True,

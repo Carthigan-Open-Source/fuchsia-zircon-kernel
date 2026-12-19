@@ -3295,7 +3295,7 @@ mod tests {
     use pin_init::stack_pin_init;
     use unittest::{
         assert_eq, assert_ok, assert_true, expect_eq, expect_err, expect_false, expect_ge,
-        expect_ok, expect_true, subtest, unwrap_ok, unwrap_some,
+        expect_ok, expect_true, subtest, test_helper, unwrap_ok, unwrap_some,
     };
 
     use super::super::{MMU_GUEST_SIZE_SHIFT, USER_ASPACE_BASE};
@@ -4212,49 +4212,52 @@ mod tests {
         const HIGH_GPA_VADDR: VAddr = VAddr((1usize << (MMU_GUEST_SIZE_SHIFT - 1)) - page::SIZE);
         const TEST_SIZE: usize = 1usize << MMU_GUEST_SIZE_SHIFT;
 
-        let expect_npt_walk =
-            subtest!(|entries: &[u64],
-                      expected_pa: PAddr,
-                      expect_rw: bool,
-                      expect_nx: bool,
-                      expected_pat: u64,
-                      expect_unaccessed: bool| {
-                assert_true!((2..=4).contains(&entries.len()));
-                let leaf_idx = entries.len() - 1;
-                for &entry in &entries[..leaf_idx] {
-                    assert_true!((entry & X86_MMU_PG_P) != 0);
-                    expect_true!((entry & X86_MMU_PG_U) != 0);
-                    expect_true!((entry & X86_MMU_PG_RW) != 0);
-                    assert_eq!(0u64, entry & X86_MMU_PG_PS);
-                    expect_eq!(0u64, entry & X86_MMU_PG_G);
-                    if expect_unaccessed {
-                        expect_eq!(0u64, entry & X86_MMU_PG_A);
-                    }
-                }
-                let leaf = entries[leaf_idx];
-                let (is_large, frame_mask, pat_mask) = match entries.len() {
-                    2 => (true, X86_HUGE_PAGE_FRAME, X86_MMU_LARGE_PAT_MASK),
-                    3 => (true, X86_LARGE_PAGE_FRAME, X86_MMU_LARGE_PAT_MASK),
-                    _ => (false, X86_PG_FRAME, X86_MMU_PTE_PAT_MASK),
-                };
-                expect_true!((leaf & X86_MMU_PG_P) != 0);
-                expect_true!((leaf & X86_MMU_PG_U) != 0);
-                expect_eq!(0u64, leaf & X86_MMU_PG_G);
-                if is_large {
-                    expect_true!((leaf & X86_MMU_PG_PS) != 0);
-                }
-                expect_eq!(expect_rw, (leaf & X86_MMU_PG_RW) != 0);
-                expect_eq!(expect_nx, (leaf & X86_MMU_PG_NX) != 0);
+        #[test_helper]
+        fn expect_npt_walk(
+            entries: &[u64],
+            expected_pa: PAddr,
+            expect_rw: bool,
+            expect_nx: bool,
+            expected_pat: u64,
+            expect_unaccessed: bool,
+        ) -> bool {
+            assert_true!((2..=4).contains(&entries.len()));
+            let leaf_idx = entries.len() - 1;
+            for &entry in &entries[..leaf_idx] {
+                assert_true!((entry & X86_MMU_PG_P) != 0);
+                expect_true!((entry & X86_MMU_PG_U) != 0);
+                expect_true!((entry & X86_MMU_PG_RW) != 0);
+                assert_eq!(0u64, entry & X86_MMU_PG_PS);
+                expect_eq!(0u64, entry & X86_MMU_PG_G);
                 if expect_unaccessed {
-                    expect_eq!(0u64, leaf & X86_MMU_PG_A);
+                    expect_eq!(0u64, entry & X86_MMU_PG_A);
                 }
-                expect_eq!(expected_pa.0 as u64, leaf & frame_mask);
-                expect_eq!(expected_pat, leaf & pat_mask);
-            });
+            }
+            let leaf = entries[leaf_idx];
+            let (is_large, frame_mask, pat_mask) = match entries.len() {
+                2 => (true, X86_HUGE_PAGE_FRAME, X86_MMU_LARGE_PAT_MASK),
+                3 => (true, X86_LARGE_PAGE_FRAME, X86_MMU_LARGE_PAT_MASK),
+                _ => (false, X86_PG_FRAME, X86_MMU_PTE_PAT_MASK),
+            };
+            expect_true!((leaf & X86_MMU_PG_P) != 0);
+            expect_true!((leaf & X86_MMU_PG_U) != 0);
+            expect_eq!(0u64, leaf & X86_MMU_PG_G);
+            if is_large {
+                expect_true!((leaf & X86_MMU_PG_PS) != 0);
+            }
+            expect_eq!(expect_rw, (leaf & X86_MMU_PG_RW) != 0);
+            expect_eq!(expect_nx, (leaf & X86_MMU_PG_NX) != 0);
+            if expect_unaccessed {
+                expect_eq!(0u64, leaf & X86_MMU_PG_A);
+            }
+            expect_eq!(expected_pa.0 as u64, leaf & frame_mask);
+            expect_eq!(expected_pat, leaf & pat_mask);
+        }
 
         // Verifies non-canonical unsigned 48-bit GPAs straddling 128 TiB work end-to-end on both
         // `NptPolicy` and `EptPolicy`.
-        let verify_high_gpa = subtest!(|kind: PageTableKind, pa_a: PAddr, pa_b: PAddr| {
+        #[test_helper]
+        fn verify_high_gpa(kind: PageTableKind, pa_a: PAddr, pa_b: PAddr) -> bool {
             // SAFETY: `test_paf` is `None` (uses default PMM page allocator).
             stack_pin_init!(let guest_pt = unsafe { PageTable::init(kind, false, None) });
             match (kind, PageTable::as_ref(&guest_pt)) {
@@ -4322,7 +4325,7 @@ mod tests {
             // SAFETY: Local inactive non-shared non-unified guest `PageTable` with all mappings
             // unmapped above; destroyed once before `PinnedDrop::drop`.
             unsafe { guest_pt.destroy(VAddr(0), TEST_SIZE) };
-        });
+        }
 
         // Back `SINGLE_VADDR` with a pinned `VmObjectPaged` page (owned by a VMO in
         // `VmPageState::OBJECT` state) so `harvest_accessed` on `PtL` upholds its safety contract.

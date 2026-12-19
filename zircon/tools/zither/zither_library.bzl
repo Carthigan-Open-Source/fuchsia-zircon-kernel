@@ -518,6 +518,7 @@ def _zither_zxgen_curry_files_impl(
             paths.join(output_dir, "vx_sys_gen.rs"),
             paths.join(output_dir, "vx_vdso_gen.rs"),
             paths.join(output_dir, "zx.lean"),
+            paths.join(output_dir, "zx_syscalls.lean"),
         ],
         formatter = formatter,
         testonly = testonly,

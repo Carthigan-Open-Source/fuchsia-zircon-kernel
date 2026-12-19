@@ -87,6 +87,7 @@ use core::fmt::Write;
 use core::sync::atomic::{AtomicBool, AtomicI64, AtomicPtr, AtomicUsize, Ordering};
 use fbl::StringBuffer;
 use kalloc::Box;
+use kalloc::prelude::*;
 use kprint::{kprint, kprintln};
 use libarch::x86::device_memory_barrier;
 use zx_status::Status;

@@ -545,8 +545,9 @@ impl CpuSearchSet {
 #[unittest::suite(name = "cpu_search_set_tests")]
 mod tests {
     use core::pin::Pin;
+    use kalloc::prelude::*;
     use unittest::{
-        assert_eq, assert_false, assert_gt, expect_eq, expect_true, subtest, unwrap_some,
+        assert_eq, assert_false, assert_gt, expect_eq, expect_true, test_helper, unwrap_some,
     };
 
     use super::{CpuSearchSet, SMP_MAX_CPUS, cpu_num_t};
@@ -568,29 +569,25 @@ mod tests {
 
     /// Verifies that `search_set` contains `cpu_count` entries covering every CPU in
     /// `0..cpu_count`.
-    #[must_use]
+    #[test_helper]
     fn check_all_cpus_present(search_set: &CpuSearchSet, cpu_count: usize) -> bool {
-        (subtest!(|search_set: &CpuSearchSet, cpu_count: usize| {
-            expect_eq!(cpu_count, search_set.cpu_count());
-            let mut cpu_set: cpu_mask_t = 0;
-            for entry in search_set.const_iterator() {
-                assert_gt!(cpu_count, entry.cpu as usize);
-                cpu_set |= cpu_num_to_mask(entry.cpu);
-            }
-            expect_true!(cpu_set_check(cpu_set, cpu_count));
-        }))(search_set, cpu_count)
+        expect_eq!(cpu_count, search_set.cpu_count());
+        let mut cpu_set: cpu_mask_t = 0;
+        for entry in search_set.const_iterator() {
+            assert_gt!(cpu_count, entry.cpu as usize);
+            cpu_set |= cpu_num_to_mask(entry.cpu);
+        }
+        expect_true!(cpu_set_check(cpu_set, cpu_count));
     }
 
     /// Verifies that `search_set` visits CPUs in the exact `expected` order.
-    #[must_use]
+    #[test_helper]
     fn check_search_order(search_set: &CpuSearchSet, expected: &[cpu_num_t]) -> bool {
-        (subtest!(|search_set: &CpuSearchSet, expected: &[cpu_num_t]| {
-            let iter = search_set.const_iterator();
-            assert_eq!(expected.len(), iter.len());
-            for (entry, &expected_cpu) in iter.iter().zip(expected) {
-                expect_eq!(expected_cpu, entry.cpu);
-            }
-        }))(search_set, expected)
+        let iter = search_set.const_iterator();
+        assert_eq!(expected.len(), iter.len());
+        for (entry, &expected_cpu) in iter.iter().zip(expected) {
+            expect_eq!(expected_cpu, entry.cpu);
+        }
     }
 
     /// Allocates a search set on the heap to avoid overflowing the kernel stack.

@@ -123,6 +123,7 @@ mod ktrace_tests {
         }
     }
 
+    #[unittest::test_helper]
     fn assert_control_state(
         ktrace: &KTrace,
         buf_size: u32,
@@ -130,14 +131,11 @@ mod ktrace_tests {
         writes_enabled: bool,
         mask: u32,
     ) -> bool {
-        (unittest::subtest!(|| {
-            assert_eq!(buf_size, ktrace.buffer_size());
-            let expected_bufs =
-                if buf_size != 0 && allocated { max_num_cpus() as usize } else { 0 };
-            assert_eq!(expected_bufs, ktrace.buffers().map_or(0, <[Buffer]>::len));
-            assert_eq!(writes_enabled, ktrace.writes_enabled());
-            assert_eq!(mask, ktrace.categories_bitmask());
-        }))()
+        assert_eq!(buf_size, ktrace.buffer_size());
+        let expected_bufs = if buf_size != 0 && allocated { max_num_cpus() as usize } else { 0 };
+        assert_eq!(expected_bufs, ktrace.buffers().map_or(0, <[Buffer]>::len));
+        assert_eq!(writes_enabled, ktrace.writes_enabled());
+        assert_eq!(mask, ktrace.categories_bitmask());
     }
 
     fn on_all_cpus(f: impl Fn(usize) -> bool + Sync) -> bool {
@@ -203,20 +201,20 @@ mod ktrace_tests {
         Exact(u64),
     }
 
+    #[unittest::test_helper]
     fn check_u32_args(words: &[u64], expected: &[u32]) -> bool {
-        (unittest::subtest!(|| {
-            let mut args = FxtArgIter(words);
-            for &val in expected {
-                let (arg, payload) = unwrap_some!(args.next());
-                assert_eq!(ArgumentType::Uint32, arg.arg_type());
-                assert_eq!(val, arg.value_bits());
-                assert_true!(payload.is_empty());
-            }
-            assert_true!(args.next().is_none());
-            assert_true!(args.is_empty());
-        }))()
+        let mut args = FxtArgIter(words);
+        for &val in expected {
+            let (arg, payload) = unwrap_some!(args.next());
+            assert_eq!(ArgumentType::Uint32, arg.arg_type());
+            assert_eq!(val, arg.value_bits());
+            assert_true!(payload.is_empty());
+        }
+        assert_true!(args.next().is_none());
+        assert_true!(args.is_empty());
     }
 
+    #[unittest::test_helper]
     fn check_u32_event(
         iter: &mut FxtRecordIter<'_>,
         spec: (EventType, Option<u64>, Option<u64>, u32, Trailing),
@@ -224,34 +222,32 @@ mod ktrace_tests {
         ts_upper: u64,
     ) -> bool {
         let (expected_type, expected_ts, expected_cpu_koid, expected_arg_val, trailing) = spec;
-        (unittest::subtest!(|| {
-            let (raw_hdr, payload) = unwrap_some!(iter.next());
-            let expected_words = if matches!(trailing, Trailing::None) { 5u16 } else { 6u16 };
-            let hdr = EventRecordHeader::from(raw_hdr.bits());
-            assert_eq!(RecordType::Event, hdr.record_type());
-            assert_eq!(expected_words, hdr.record_size());
-            assert_eq!(expected_type, hdr.event_type());
-            assert_eq!(1, hdr.arg_count());
-            if let Some(ts) = expected_ts {
-                assert_eq!(ts, payload[0]);
-            } else {
-                assert_ge!(payload[0], *last_auto_ts);
-                assert_le!(payload[0], ts_upper);
-                *last_auto_ts = payload[0];
-            }
-            if let Some(cpu_tid) = expected_cpu_koid {
-                assert_eq!(NO_PROCESS_KOID, payload[1]);
-                assert_eq!(cpu_tid, payload[2]);
-            }
-            assert_true!(check_u32_args(&payload[3..4], &[expected_arg_val]));
-            if let Trailing::AutoTs = trailing {
-                assert_ge!(payload[4], *last_auto_ts);
-                assert_le!(payload[4], ts_upper);
-                *last_auto_ts = payload[4];
-            } else if let Trailing::Exact(val) = trailing {
-                assert_eq!(val, payload[4]);
-            }
-        }))()
+        let (raw_hdr, payload) = unwrap_some!(iter.next());
+        let expected_words = if matches!(trailing, Trailing::None) { 5u16 } else { 6u16 };
+        let hdr = EventRecordHeader::from(raw_hdr.bits());
+        assert_eq!(RecordType::Event, hdr.record_type());
+        assert_eq!(expected_words, hdr.record_size());
+        assert_eq!(expected_type, hdr.event_type());
+        assert_eq!(1, hdr.arg_count());
+        if let Some(ts) = expected_ts {
+            assert_eq!(ts, payload[0]);
+        } else {
+            assert_ge!(payload[0], *last_auto_ts);
+            assert_le!(payload[0], ts_upper);
+            *last_auto_ts = payload[0];
+        }
+        if let Some(cpu_tid) = expected_cpu_koid {
+            assert_eq!(NO_PROCESS_KOID, payload[1]);
+            assert_eq!(cpu_tid, payload[2]);
+        }
+        assert_true!(check_u32_args(&payload[3..4], &[expected_arg_val]));
+        if let Trailing::AutoTs = trailing {
+            assert_ge!(payload[4], *last_auto_ts);
+            assert_le!(payload[4], ts_upper);
+            *last_auto_ts = payload[4];
+        } else if let Trailing::Exact(val) = trailing {
+            assert_eq!(val, payload[4]);
+        }
     }
 
     fn emit_all_test_macros(complete_start_ts: InstantBootTicks) {
@@ -446,7 +442,7 @@ mod ktrace_tests {
         assert_ok!(ktrace.control_impl(KTRACE_ACTION_REWIND, 0));
         assert_true!(assert_control_state(&ktrace, page_u32, false, false, 0));
 
-        let mut page_buf = unwrap_some!(Box::<[u8]>::try_new_zeroed_slice(page::SIZE).ok());
+        let mut page_buf = unwrap_some!(Box::<[u8]>::try_new_zeroed_init_slice(page::SIZE).ok());
         page_buf.fill(0xff);
 
         assert_ok!(ktrace.control_impl(KTRACE_ACTION_START, KTRACE_GRP_META));
@@ -499,7 +495,7 @@ mod ktrace_tests {
             Status::INVALID_ARGS
         );
 
-        let mut src = unwrap_some!(Box::<[u8]>::try_new_zeroed_slice(total_bufsize).ok());
+        let mut src = unwrap_some!(Box::<[u8]>::try_new_zeroed_init_slice(total_bufsize).ok());
         let full_header = make_record_header(RecordType::Metadata, (page::SIZE / 8) as u16);
         for cpu in 0..num_cpus {
             let base = cpu * page::SIZE;
@@ -537,7 +533,7 @@ mod ktrace_tests {
         assert_eq!(0, unwrap_ok!(call_read_user(user_mem.user_out::<u8>(), total_bufsize)));
 
         let mut dst_uninit =
-            unwrap_some!(Box::<[u8]>::try_new_zeroed_uninit_slice(expected_read_bytes).ok());
+            unwrap_some!(Box::<[u8]>::try_new_zeroed_slice(expected_read_bytes).ok());
         let dst = unwrap_ok!(user_mem.vmo_read(&mut dst_uninit, 0));
         let (pages, rem) = dst.as_chunks::<{ page::SIZE }>();
         assert_true!(rem.is_empty());
@@ -611,11 +607,11 @@ mod ktrace_tests {
             })
         };
 
-        let mut src = unwrap_some!(Box::<[u8]>::try_new_zeroed_slice(page::SIZE).ok());
+        let mut src = unwrap_some!(Box::<[u8]>::try_new_zeroed_init_slice(page::SIZE).ok());
         for (i, b) in src.iter_mut().enumerate() {
             *b = (i.wrapping_mul(17) ^ 0xa5) as u8;
         }
-        let mut dst = unwrap_some!(Box::<[u8]>::try_new_zeroed_slice(page::SIZE).ok());
+        let mut dst = unwrap_some!(Box::<[u8]>::try_new_zeroed_init_slice(page::SIZE).ok());
 
         for (action, drain) in [
             (Action::Write, false),
@@ -873,7 +869,7 @@ mod ktrace_tests {
         let t_after = KTrace::timestamp().0 as u64;
 
         let mut words_buf =
-            unwrap_some!(Box::<[u64]>::try_new_zeroed_slice((percpu_size as usize) / 8).ok());
+            unwrap_some!(Box::<[u64]>::try_new_zeroed_init_slice((percpu_size as usize) / 8).ok());
         let buffers = unwrap_some!(ktrace.buffers());
         // SAFETY: Test-local `ktrace` has no concurrent consumers.
         let words = unwrap_ok!(unsafe { read_test_words(&buffers[target_cpu], &mut words_buf) });

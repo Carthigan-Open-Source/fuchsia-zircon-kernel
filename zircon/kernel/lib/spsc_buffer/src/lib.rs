@@ -10,6 +10,7 @@ use core::cell::UnsafeCell;
 use core::mem::ManuallyDrop;
 use core::sync::atomic::{AtomicU64, Ordering};
 use core::{cmp, fmt, slice};
+use kalloc::prelude::*;
 use kalloc::{Allocator, Box, DefaultAllocator};
 use zx_status::Status;
 
@@ -184,8 +185,9 @@ impl<A: Allocator> Buffer<A> {
             return Err(Status::INVALID_ARGS);
         }
 
-        let storage = Box::<[UnsafeCell<u8>], A>::try_new_zeroed_slice_in(size as usize, allocator)
-            .map_err(|_| Status::NO_MEMORY)?;
+        let storage =
+            Box::<[UnsafeCell<u8>], A>::try_new_zeroed_init_slice_in(size as usize, allocator)
+                .map_err(|_| Status::NO_MEMORY)?;
 
         Ok(Self { combined_pointers: AtomicU64::new(0), storage })
     }

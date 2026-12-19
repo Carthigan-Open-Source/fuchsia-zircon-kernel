@@ -45,6 +45,7 @@ use core::pin::Pin;
 use core::ptr::{self, NonNull};
 use debug::{ltracef, ltracef_level};
 use fbl::{Canary, HasRefCount, NameArray, Recyclable, RefCounted, RefPtr, UninitRecyclable};
+use kalloc::prelude::*;
 use kalloc::{AllocError, Allocator, DefaultAllocator};
 use kprint::kprint;
 use ksync::{KCell, KMutexGuard, LockToken};

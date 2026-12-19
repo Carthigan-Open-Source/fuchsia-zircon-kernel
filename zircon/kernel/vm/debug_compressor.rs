@@ -15,6 +15,7 @@ use crate::vm::vm_cow_pages::{self, VmCowPages};
 use core::ffi::c_void;
 use core::marker::{PhantomData, PhantomPinned};
 use core::pin::Pin;
+use kalloc::prelude::*;
 use ksync::guarded;
 use pin_init::{PinInit, pin_data, pin_init, stack_pin_init};
 use rand::rngs::SmallRng;

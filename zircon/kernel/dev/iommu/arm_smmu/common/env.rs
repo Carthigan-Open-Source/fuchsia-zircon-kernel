@@ -38,14 +38,14 @@ use super::smmu_mode::get_smmu_mode_bytes;
 #[cfg(is_kernel)]
 use crate::vm::vm_object::VmObjectInterface;
 
-/// Raw spinlock type alias: uses the kernel's `TrackedSpinlock` in the kernel and
-/// `ksync::RawMutex` in host tests.
+/// Raw spinlock type alias: the kernel's `TrackedSpinlock` in the kernel, and in host tests
+/// (where `TrackedSpinlock` does not exist) a mutex which counts how many are held.
 #[cfg(is_kernel)]
 pub type SmmuRawSpinLock = crate::ksync_kernel::TrackedSpinlock;
 
-/// Raw spinlock type alias for host tests (`ksync::RawMutex`).
+/// Raw spinlock type alias for host tests. See [`host_env::HostSpinLock`].
 #[cfg(not(is_kernel))]
-pub type SmmuRawSpinLock = ksync::RawMutex;
+pub type SmmuRawSpinLock = host_env::HostSpinLock;
 
 /// Raw mutex type alias: uses the kernel's `TrackedMutex` in the kernel and `ksync::RawMutex` in
 /// host tests. Generic code (such as `region_alloc`) is parameterized over this type.
@@ -257,14 +257,56 @@ impl SmmuPage {
     }
 }
 
+/// The kind of SMMUv3 in-memory structure a [`HwVisibleWrite::Structure`] store belongs to.
+#[repr(u32)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HwStructKind {
+    /// A level 1 stream table descriptor.
+    L1StreamDesc = 0,
+    /// A doubleword of a stream table entry.
+    StreamEntry = 1,
+    /// A doubleword of a context descriptor.
+    ContextDesc = 2,
+    /// A doubleword of a command queue entry.
+    Command = 3,
+}
+
+impl HwStructKind {
+    /// Base of the `level` codes used to carry a [`HwStructKind`] through the host PTE write
+    /// observer, which is shared with translation table descriptor writes (levels `0..=3`).
+    pub const LEVEL_CODE_BASE: u32 = 0x100;
+
+    /// Returns the observer `level` code for this kind.
+    #[inline]
+    pub const fn level_code(self) -> u32 {
+        Self::LEVEL_CODE_BASE + (self as u32)
+    }
+
+    /// Decodes an observer `level` code, or `None` if it denotes a translation table level.
+    #[inline]
+    pub const fn from_level_code(code: u32) -> Option<Self> {
+        match code.wrapping_sub(Self::LEVEL_CODE_BASE) {
+            0 => Some(Self::L1StreamDesc),
+            1 => Some(Self::StreamEntry),
+            2 => Some(Self::ContextDesc),
+            3 => Some(Self::Command),
+            _ => None,
+        }
+    }
+}
+
 /// A store into memory which the SMMU hardware reads, as reported to
 /// [`SmmuEnv::observe_hw_visible_write`].
 ///
+/// That memory is the stage 1 translation tables and, for SMMUv3, the in-memory configuration
+/// structures and command queue entries.
 #[cfg_attr(is_kernel, allow(dead_code))]
 #[derive(Clone, Copy, Debug)]
 pub enum HwVisibleWrite {
     /// One 64-bit translation table descriptor, in a table the writer believes is at `level`.
     Descriptor { level: u32, old_val: u64, new_val: u64 },
+    /// One 64-bit doubleword of an SMMUv3 in-memory structure of the given kind.
+    Structure { kind: HwStructKind, old_val: u64, new_val: u64 },
     /// `len` bytes of a translation table being zero-filled, which clears every descriptor in
     /// the range.
     TableZeroFill { len: usize },
@@ -934,6 +976,7 @@ impl SmmuWaitEvent {
     /// Signals the event.
     #[inline]
     pub(crate) fn signal(&self) {
+        host_env::assert_thread_context("SmmuWaitEvent::signal");
         // `Release` pairs with `wait`'s `Acquire` load so state written before `signal()` is
         // visible once `wait()` observes `true`.
         self.signaled.store(true, core::sync::atomic::Ordering::Release);
@@ -942,6 +985,7 @@ impl SmmuWaitEvent {
     /// Resets the event to the unsignaled state.
     #[inline]
     pub(crate) fn unsignal(&self) {
+        host_env::assert_thread_context("SmmuWaitEvent::unsignal");
         // `Relaxed` is sufficient: `wait()` does not synchronize-with `false`, and callers order
         // `unsignal()` before the matching `signal()` externally.
         self.signaled.store(false, core::sync::atomic::Ordering::Relaxed);
@@ -1239,13 +1283,14 @@ impl SmmuEnv {
     /// kernel builds.
     ///
     /// This is the single observation point for such memory. Every store into a translation
-    /// table goes through it (see `vmsav8_64::write_pte` and `vmsav8_64::zero_table_page`), so
+    /// table (`vmsav8_64::write_pte` and `vmsav8_64::zero_table_page`) or an SMMUv3 STE, CD,
+    /// L1 descriptor, or command-queue slot (`v3::structures::store_dw`) goes through it, so
     /// the model sees each one. `vaddr` is the physmap address the store is about to write.
     ///
     /// # Safety
-    /// - For [`HwVisibleWrite::Descriptor`], `vaddr` is not dereferenced, but on the host it must
-    ///   be an 8-byte-aligned address within an allocated `host_env` page (panicking via `assert!`
-    ///   otherwise).
+    /// - For [`HwVisibleWrite::Descriptor`] and [`HwVisibleWrite::Structure`], `vaddr` is not
+    ///   dereferenced, but on the host it must be an 8-byte-aligned address within an allocated
+    ///   `host_env` page (panicking via `assert!` otherwise).
     /// - For [`HwVisibleWrite::TableZeroFill`], `[vaddr, vaddr + len)` must be an 8-byte-aligned
     ///   run of initialized 64-bit slots within a single live allocated 4 KiB page owned by the
     ///   calling thread's `host_env`, with no concurrent conflicting writes.
@@ -1260,6 +1305,9 @@ impl SmmuEnv {
             match write {
                 HwVisibleWrite::Descriptor { level, old_val, new_val } => {
                     host_env::on_pte_write(vaddr, old_val, new_val, level);
+                }
+                HwVisibleWrite::Structure { kind, old_val, new_val } => {
+                    host_env::on_pte_write(vaddr, old_val, new_val, kind.level_code());
                 }
                 HwVisibleWrite::TableZeroFill { len } => {
                     // SAFETY: Caller guarantees `[vaddr, vaddr + len)` is an 8-byte-aligned run of
@@ -1296,6 +1344,10 @@ impl SmmuEnv {
             }
             max_end
         }
+        #[cfg(not(is_kernel))]
+        {
+            host_env::max_ram_paddr_exclusive()
+        }
     }
 
     /// Returns the physical address of the platform interrupt controller's 32-bit SPI set-pending
@@ -1305,6 +1357,10 @@ impl SmmuEnv {
         #[cfg(is_kernel)]
         {
             crate::pdev_interrupt::interrupt_get_msi_setspi_doorbell_paddr().map(|pa| pa.0 as u64)
+        }
+        #[cfg(not(is_kernel))]
+        {
+            host_env::msi_setspi_doorbell_paddr()
         }
     }
 
@@ -1357,13 +1413,28 @@ impl SmmuEnv {
         }
     }
 
-    /// Executes a full-system Device Memory Barrier (`dsb sy` on arm64).
+    /// Executes a full-system Device Memory Barrier (`dsb sy` on arm64). On the host it is
+    /// recorded, so that a hardware model can require one; see
+    /// [`SmmuEnv::host_unbarriered_hw_store`].
     #[inline]
     pub fn device_memory_barrier() {
         #[cfg(is_kernel)]
         {
             crate::arch_rs::device_memory_barrier();
         }
+        #[cfg(not(is_kernel))]
+        {
+            host_env::device_memory_barrier();
+        }
+    }
+
+    /// Returns `true` if a store into hardware-visible memory, or a cache clean, has been made
+    /// since the last [`SmmuEnv::device_memory_barrier`]. The barrier which ends a clean on arm64
+    /// is not counted: see `host_env::device_memory_barrier`.
+    #[cfg(not(is_kernel))]
+    #[inline]
+    pub fn host_unbarriered_hw_store() -> bool {
+        host_env::unbarriered_hw_store()
     }
 
     /// Hints to the processor that the caller is in a busy-wait spin loop.
@@ -1472,6 +1543,14 @@ impl SmmuEnv {
     #[inline]
     pub fn host_pmm_read_poc_dram64(pa: u64) -> Option<u64> {
         host_env::pmm_read_poc_dram64(pa)
+    }
+
+    /// Writes a 64-bit word into the `host_env` PoC DRAM view at `pa`, as a device would.
+    /// Returns `false` if `pa` is not 8-byte aligned or not in an allocated page.
+    #[cfg(not(is_kernel))]
+    #[inline]
+    pub fn host_pmm_write_poc_dram64(pa: u64, val: u64) -> bool {
+        host_env::pmm_write_poc_dram64(pa, val)
     }
 
     /// Reads a 64-bit word from `host_env` CPU L1/L2 cache view at physical address `pa`.
@@ -1667,16 +1746,22 @@ impl SmmuEnv {
         }
     }
 
-    /// Asserts that the caller is in a context that may block (debug-checked in the kernel; wired
-    /// on host in the next change).
+    /// Asserts that the caller may block: in host tests, it holds no spinlock and is not an
+    /// interrupt handler; in kernel debug builds, interrupts are enabled and blocking is allowed.
     #[inline]
     pub(crate) fn assert_may_block(what: &str) {
-        let _ = what;
         #[cfg(is_kernel)]
-        debug_assert!(
-            !crate::arch_rs::ints_disabled() && !crate::arch_rs::blocking_disallowed(),
-            "blocking operation ({what}) called with interrupts disabled or blocking disallowed"
-        );
+        {
+            let _ = what;
+            debug_assert!(
+                !crate::arch_rs::ints_disabled() && !crate::arch_rs::blocking_disallowed(),
+                "blocking operation ({what}) called with interrupts disabled or blocking disallowed"
+            );
+        }
+        #[cfg(not(is_kernel))]
+        {
+            host_env::assert_may_block(what);
+        }
     }
 
     /// Returns the monotonic time in nanoseconds.
@@ -1694,6 +1779,35 @@ impl SmmuEnv {
         #[cfg(not(is_kernel))]
         {
             host_env::monotonic_ns()
+        }
+    }
+
+    /// Returns the boot time in nanoseconds.
+    ///
+    /// Unlike [`Self::monotonic_ns`], boot time never pauses during suspend and never spins on a
+    /// `ZX_TIME_INFINITE_PAST` monotonic-modifier transition, so it is safe in halt/panic contexts.
+    #[inline]
+    pub(crate) fn boot_ns() -> i64 {
+        #[cfg(is_kernel)]
+        {
+            crate::platform_rs::timer::current_boot_time().0
+        }
+        #[cfg(not(is_kernel))]
+        {
+            host_env::monotonic_ns()
+        }
+    }
+
+    /// Returns the current CPU number (or a stable per-thread ID in host tests).
+    #[inline]
+    pub(crate) fn curr_cpu_num() -> u32 {
+        #[cfg(is_kernel)]
+        {
+            crate::arch_rs::arch_curr_cpu_num()
+        }
+        #[cfg(not(is_kernel))]
+        {
+            host_env::curr_cpu_num()
         }
     }
 

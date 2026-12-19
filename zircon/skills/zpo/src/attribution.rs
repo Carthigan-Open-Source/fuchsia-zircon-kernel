@@ -107,7 +107,7 @@ fn irq_on_any_cpu(tr: &Trace, ts: i64) -> Option<&Irq> {
 
 /// The rate-scaled work of running on `cpu` over [a, b), which is what the
 /// kernel charges. The CPU's rate can change in the middle of a sched slice,
-/// so each `Rate:CPU` step is weighted by how long it lasted. Without
+/// so each processing rate step is weighted by how long it lasted. Without
 /// counters for the CPU, it runs at `fallback`.
 pub fn rate_scaled_work(tr: &Trace, cpu: i64, a: i64, b: i64, fallback: f64) -> f64 {
     if b <= a {

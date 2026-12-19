@@ -12,6 +12,7 @@ use crate::user_copy::UserOutPtr;
 use core::mem::size_of;
 use core::pin::Pin;
 use kalloc::Box;
+use kalloc::prelude::*;
 use ksync::{KCell, LockToken};
 use pin_init::{PinInit, pin_data, pin_init, pinned_drop};
 use zx_status::Status;
@@ -1014,7 +1015,7 @@ impl WakeEvent {
                     pending_guard.as_mut().call_unlocked(|| {
                         if entry_side_buffer_len > 0 {
                             if let Ok(buf) =
-                                Box::<[zx_wake_source_report_entry_t]>::try_new_zeroed_slice(
+                                Box::<[zx_wake_source_report_entry_t]>::try_new_zeroed_init_slice(
                                     entry_side_buffer_len,
                                 )
                             {

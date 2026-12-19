@@ -13,6 +13,7 @@ use crate::kernel::types::cpu_num_t;
 use core::ptr::NonNull;
 use debug::{dprintf, ltracef};
 use kalloc::Box;
+use kalloc::prelude::*;
 use zerocopy::TryFromBytes;
 use zx_status::Status;
 

@@ -11,9 +11,12 @@ import (
 	"strings"
 )
 
-// leanNamespace is the Lean 4 namespace emitted in zx.lean for the VX Zircon
-// Types TCB (`//sdk/vx/tcb/zircon/types`).
-const leanNamespace = "Sdk.Vx.Tcb.Zircon.Types"
+// Default Lean 4 namespaces emitted in zx.lean and zx_syscalls.lean for the VX
+// Zircon TCB (`//sdk/vx/tcb/zircon/types`).
+const (
+	leanNamespace         = "Sdk.Vx.Tcb.Zircon.Types"
+	leanSyscallsNamespace = "Sdk.Vx.Tcb.Zircon.SyscallNumbers"
+)
 
 type scalarPrimInfo struct {
 	bitWidth  int
@@ -147,7 +150,10 @@ func structFieldConstStem(s loweredStruct, f loweredField) string {
 	return structConstPrefix(s) + "_" + strings.ToUpper(fieldName)
 }
 
-func renderLeanSchema(abi *loweredABI) ([]byte, error) {
+func renderLeanSchema(abi *loweredABI, ns string) ([]byte, error) {
+	if ns == "" {
+		ns = leanNamespace
+	}
 	bitsByRust := make(map[string]loweredScalar, len(abi.Bits))
 	for _, b := range abi.Bits {
 		bitsByRust[b.RustName] = b
@@ -291,7 +297,11 @@ func renderLeanSchema(abi *loweredABI) ([]byte, error) {
 		"-- platform tool.",
 		"-- Definitions only (zero theorems, zero tactics) -- safe for `role = \"trusted\"`.",
 		"",
-		fmt.Sprintf("namespace %s", leanNamespace),
+		"module",
+		"",
+		fmt.Sprintf("namespace %s", ns),
+		"",
+		"@[expose] public section",
 		"",
 		fmt.Sprintf("def libraryName : String := %s", strconv.Quote(abi.Library)),
 		"",
@@ -299,13 +309,13 @@ func renderLeanSchema(abi *loweredABI) ([]byte, error) {
 		"inductive RegWidth where",
 		"  | w32",
 		"  | x64",
-		"  deriving DecidableEq, Repr, BEq",
+		"  deriving DecidableEq, BEq",
 		"",
 		"/-- AAPCS64 argument passing location (`x0..x7` for `0..7`, caller stack `[sp + off]` for `>= 8`). -/",
 		"inductive ParamLoc where",
 		"  | reg (index : Nat)",
 		"  | stack (byteOffset : Nat)",
-		"  deriving DecidableEq, Repr, BEq",
+		"  deriving DecidableEq, BEq",
 		"",
 		"/-- Declarative C-ABI parameter descriptor for one Zircon syscall argument. -/",
 		"structure ParamAbi where",
@@ -313,7 +323,7 @@ func renderLeanSchema(abi *loweredABI) ([]byte, error) {
 		"  rustType : String",
 		"  width : RegWidth",
 		"  loc : ParamLoc",
-		"  deriving DecidableEq, Repr, BEq",
+		"  deriving DecidableEq, BEq",
 		"",
 		"/-- Declarative C-ABI field descriptor for a representable Zircon struct. -/",
 		"structure StructFieldAbi where",
@@ -321,7 +331,7 @@ func renderLeanSchema(abi *loweredABI) ([]byte, error) {
 		"  rustType : String",
 		"  offset : Nat",
 		"  size : Nat",
-		"  deriving DecidableEq, Repr, BEq",
+		"  deriving DecidableEq, BEq",
 		"",
 		"/-- Declarative C-ABI layout descriptor for a representable Zircon struct. -/",
 		"structure StructAbi where",
@@ -331,7 +341,7 @@ func renderLeanSchema(abi *loweredABI) ([]byte, error) {
 		"  size : Nat",
 		"  alignment : Nat",
 		"  fields : List StructFieldAbi",
-		"  deriving DecidableEq, Repr, BEq",
+		"  deriving DecidableEq, BEq",
 		"",
 		"/-- Syscall ABI category matching `zither`'s `SyscallCategory`. -/",
 		"inductive SyscallCategory where",
@@ -340,7 +350,7 @@ func renderLeanSchema(abi *loweredABI) ([]byte, error) {
 		"  | next",
 		"  | testCategory1",
 		"  | testCategory2",
-		"  deriving DecidableEq, Repr, BEq",
+		"  deriving DecidableEq, BEq",
 		"",
 		"/-- Declarative Zircon vDSO syscall ABI descriptor generated from `zx.fidl.json`. -/",
 		"structure SyscallAbi where",
@@ -356,7 +366,7 @@ func renderLeanSchema(abi *loweredABI) ([]byte, error) {
 		"  isTestonly : Bool",
 		"  noreturn : Bool",
 		"  blocking : Bool",
-		"  deriving DecidableEq, Repr, BEq",
+		"  deriving DecidableEq, BEq",
 		"",
 		"/-- Convert a signed Zircon status integer to two's-complement `BitVec 32`. -/",
 		"def zxErrOfInt (n : Int) : BitVec 32 :=",
@@ -594,8 +604,65 @@ func renderLeanSchema(abi *loweredABI) ([]byte, error) {
 			"]",
 		)
 	}
-	lines = append(lines, "", fmt.Sprintf("end %s", leanNamespace), "")
+	lines = append(lines, "", "end", "", fmt.Sprintf("end %s", ns), "")
 
 	out.WriteString(strings.Join(lines, "\n"))
 	return []byte(out.String()), nil
+}
+
+// renderLeanSyscallNumbers emits a standalone definitions-only Lean 4 module
+// (`zx_syscalls.lean`) containing every kernel trap syscall number
+// (`ZX_SYS_<name>`) and `ZX_SYS_COUNT`, matching `zx-syscall-numbers.h`.
+func renderLeanSyscallNumbers(abi *loweredABI, ns string) []byte {
+	if ns == "" {
+		ns = leanSyscallsNamespace
+	}
+	lines := []string{
+		"/-",
+		"Copyright 2026 The Fuchsia Authors. All rights reserved.",
+		"Use of this source code is governed by a BSD-style license that can be",
+		"found in the LICENSE file.",
+		"-/",
+		"",
+		fmt.Sprintf("-- DO NOT EDIT. Generated from FIDL library %s by zither, a Fuchsia", abi.Library),
+		"-- platform tool.",
+		"-- Definitions only (zero theorems, zero tactics) -- safe for `role = \"trusted\"`.",
+		"",
+		"module",
+		"",
+		fmt.Sprintf("namespace %s", ns),
+		"",
+		"@[expose] public section",
+		"",
+		"/-! ## Kernel Syscall Trap Numbers (`zx-syscall-numbers.h`) -/",
+		"",
+	}
+
+	for _, sc := range abi.SyscallNumbers {
+		lines = append(lines, fmt.Sprintf("def ZX_SYS_%s : Nat := %d", sc.Name, sc.Number))
+	}
+	lines = append(lines,
+		"",
+		"/-- Total number of kernel syscall trap numbers (`0..ZX_SYS_COUNT - 1`). -/",
+		fmt.Sprintf("def ZX_SYS_COUNT : Nat := %d", len(abi.SyscallNumbers)),
+		"",
+	)
+
+	if len(abi.SyscallNumbers) == 0 {
+		lines = append(lines, "def syscallNumbers : List (String × Nat) := []")
+	} else {
+		entries := make([]string, 0, len(abi.SyscallNumbers))
+		for _, sc := range abi.SyscallNumbers {
+			entries = append(entries, fmt.Sprintf("  (%s, ZX_SYS_%s)", strconv.Quote(sc.Name), sc.Name))
+		}
+		lines = append(lines,
+			"/-- Ordered `(name, number)` table matching `zx-syscall-numbers.h`. -/",
+			"def syscallNumbers : List (String × Nat) := [",
+			strings.Join(entries, ",\n"),
+			"]",
+		)
+	}
+
+	lines = append(lines, "", "end", "", fmt.Sprintf("end %s", ns), "")
+	return []byte(strings.Join(lines, "\n"))
 }

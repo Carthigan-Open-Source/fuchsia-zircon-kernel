@@ -16,6 +16,7 @@ use crate::wavl_tree::WavlTreeNode;
 use core::ffi::c_void;
 use core::ptr::NonNull;
 use kalloc::Box;
+use kalloc::prelude::*;
 use zr::Opaque;
 
 /// Compile-time check that `$t` does NOT implement the given trait. If `$t` implemented it, the

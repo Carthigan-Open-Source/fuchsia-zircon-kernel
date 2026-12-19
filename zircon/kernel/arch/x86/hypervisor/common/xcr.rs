@@ -311,6 +311,7 @@ pub(in super::super) fn emulate_xsetbv(
 #[unittest::suite(name = "x86_hypervisor_xcr")]
 mod tests {
     use core::pin::Pin;
+    use kalloc::prelude::*;
     use pin_init::stack_pin_init;
     use unittest::{
         assert_true, expect_eq, expect_err, expect_false, expect_true, unwrap_ok, unwrap_some,

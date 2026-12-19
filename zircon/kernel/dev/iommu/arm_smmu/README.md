@@ -23,6 +23,7 @@ Rust ones.
 | Stage 1 translation tables, the device address space, the page cache | `common/` |
 | The seam between the driver and the kernel (or, in host tests, a stand-in for it) | `common/env.rs`, `common/host_env.rs` |
 | The `Iommu`, `Bti` and `Pmt` types which dispatch to this driver or the stub IOMMU | `../mod.rs`, `../stub.rs` |
+| Host tests (`fx test arm_smmu_tests`) | `tests/host_tests.rs` |
 | In-kernel tests (`k ut arm_smmu`, `k ut arm_smmu_v2`) | `unit_tests.rs`, `v2/unit_tests.rs` |
 | The SMMUv3 driver, which this document does not describe | `v3/`, and [`v3/README.md`](v3/README.md) |
 

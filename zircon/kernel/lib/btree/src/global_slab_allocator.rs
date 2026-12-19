@@ -395,6 +395,7 @@ mod tests {
     };
     use core::cell::Cell;
     use core::ptr::NonNull;
+    use kalloc::prelude::*;
     use unittest::{assert_eq, assert_true, expect_true, unwrap_some};
 
     /// The global slab allocator, wrapped to count outstanding node blocks for a single test.

@@ -128,39 +128,40 @@ pub(super) fn asid_free(asid: u16) -> Result<(), Status> {
 /// Tests for asid allocator
 #[unittest::suite(name = "asid")]
 mod tests {
-    use unittest::{assert_eq, assert_ge, assert_le, assert_ok, assert_true, subtest, unwrap_ok};
+    use kalloc::prelude::*;
+    use unittest::{
+        assert_eq, assert_ge, assert_le, assert_ok, assert_true, test_helper, unwrap_ok,
+    };
 
+    #[test_helper]
     fn asid_allocator_test_inner(asid_width: Arm64AsidWidth) -> bool {
-        let case = subtest!(|width: Arm64AsidWidth| {
-            let aa = unwrap_ok!(kalloc::Box::try_pin_init(AsidAllocator::new(width)));
+        let aa = unwrap_ok!(kalloc::Box::try_pin_init(AsidAllocator::new(asid_width)));
 
-            // Test that it computed the correct ASID width.
-            let max_asid = if width == Arm64AsidWidth::Asid8 {
-                MMU_ARM64_MAX_USER_ASID_8
-            } else {
-                MMU_ARM64_MAX_USER_ASID_16
-            };
-            assert_eq!(aa.max_user_asid(), max_asid);
+        // Test that it computed the correct ASID width.
+        let max_asid = if asid_width == Arm64AsidWidth::Asid8 {
+            MMU_ARM64_MAX_USER_ASID_8
+        } else {
+            MMU_ARM64_MAX_USER_ASID_16
+        };
+        assert_eq!(aa.max_user_asid(), max_asid);
 
-            // Run the test twice to make sure it clears back to a default state.
-            for _ in 0..2 {
-                // Use up all the ASIDs.
-                for _ in MMU_ARM64_FIRST_USER_ASID..=max_asid {
-                    let asid = unwrap_ok!(aa.alloc());
-                    assert_ge!(asid, MMU_ARM64_FIRST_USER_ASID);
-                    assert_le!(asid, max_asid);
-                }
-
-                // Expect the next one to fail.
-                assert_true!(aa.alloc() == Err(Status::NO_MEMORY));
-
-                // Free them all.
-                for i in MMU_ARM64_FIRST_USER_ASID..=max_asid {
-                    assert_ok!(aa.free(i));
-                }
+        // Run the test twice to make sure it clears back to a default state.
+        for _ in 0..2 {
+            // Use up all the ASIDs.
+            for _ in MMU_ARM64_FIRST_USER_ASID..=max_asid {
+                let asid = unwrap_ok!(aa.alloc());
+                assert_ge!(asid, MMU_ARM64_FIRST_USER_ASID);
+                assert_le!(asid, max_asid);
             }
-        });
-        case(asid_width)
+
+            // Expect the next one to fail.
+            assert_true!(aa.alloc() == Err(Status::NO_MEMORY));
+
+            // Free them all.
+            for i in MMU_ARM64_FIRST_USER_ASID..=max_asid {
+                assert_ok!(aa.free(i));
+            }
+        }
     }
 
     #[doc = "8 bit asid allocator test"]
