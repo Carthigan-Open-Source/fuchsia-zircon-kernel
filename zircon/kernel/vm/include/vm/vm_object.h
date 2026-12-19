@@ -79,11 +79,6 @@ class VmObject : public fbl::ContainableBaseClasses<
   // public API
   Lock<CriticalMutex>* lock() const;
 
-  // Extend this enum when new child types are supported with zx_vmo_create_child().
-  // All SNAPSHOT* types are reported as kCowClone, because they all implement CoW semantics, albeit
-  // in different ways to provide different guarantees.
-  enum ChildType : uint8_t { kNotChild, kCowClone, kSlice, kReference };
-
   uint32_t num_children() const;
 
   // Different operations that RangeChangeUpdate* can perform against any VmMappings that are found.

@@ -1062,7 +1062,7 @@ fn dump_vm_object(
     }
 
     let mut child_buf = [0u8; 21];
-    let child_str: &[u8] = if vmo.child_type() != ChildType::kNotChild {
+    let child_str: &[u8] = if vmo.child_type() != ChildType::NotChild {
         kformat!(&mut child_buf, "{:u}", vmo.parent_user_id())
     } else {
         b"-"
@@ -1357,10 +1357,10 @@ fn dump_orphaned_mapped_vmos(format_unit: u8) {
             }
 
             let ty = match paged.child_type() {
-                ChildType::kNotChild => ROOT,
-                ChildType::kCowClone => COW_CLONE,
-                ChildType::kSlice => SLICE,
-                ChildType::kReference => REFERENCE,
+                ChildType::NotChild => ROOT,
+                ChildType::CowClone => COW_CLONE,
+                ChildType::Slice => SLICE,
+                ChildType::Reference => REFERENCE,
             };
 
             orphaned[ty] = orphaned[ty].wrapping_add(1);
@@ -1995,7 +1995,7 @@ mod tests {
             3 * page_size,
             false,
         ));
-        // Dropping `parent` rehomes `clone1` and `clone2` so `child_type()` becomes `kNotChild`
+        // Dropping `parent` rehomes `clone1` and `clone2` so `child_type()` becomes `NotChild`
         // (`ROOT`) while page 0 remains shared through their hidden `VmCowPages` parent.
         drop(parent);
 
@@ -2028,7 +2028,7 @@ mod tests {
             expect_true!(clone1_vmo.is_mapped_by_user());
             expect_false!(clone1_vmo.is_child_observer_valid());
             expect_true!(clone1.children_cannot_access_pages());
-            expect_eq!(clone1.child_type(), ChildType::kNotChild);
+            expect_eq!(clone1.child_type(), ChildType::NotChild);
             let range = unwrap_some!(clone1_vmo.get_maximal_mapped_range());
             expect_eq!(range.0, page_size);
             expect_eq!(range.1, 2 * page_size);

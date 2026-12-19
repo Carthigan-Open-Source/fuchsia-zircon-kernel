@@ -46,10 +46,7 @@ pub use zx_types::{zx_pager_vmo_stats_t, zx_vmo_lock_state_t};
 
 const LOCAL_TRACE: u32 = 0;
 
-pub use bindings::{
-    Resizability, SnapshotType, VmObject_ChildType as ChildType,
-    VmObject_RangeChangeOp as RangeChangeOp,
-};
+pub use bindings::{Resizability, SnapshotType, VmObject_RangeChangeOp as RangeChangeOp};
 
 /// Observer embedded in a dispatcher and notified when a [`VmObject`]'s child count drops to zero.
 ///
@@ -78,6 +75,19 @@ const _: () = {
     const fn assert_send_sync<T: Send + Sync>() {}
     let _ = assert_send_sync::<VmObjectChildObserver>;
 };
+
+/// The kind of child a [`VmObject`] is, as reported by [`VmObjectInterface::child_type`].
+///
+/// Extend this enum when new child types are supported with `zx_vmo_create_child()`.
+/// All `SNAPSHOT*` types are reported as `CowClone`, because they all implement CoW semantics,
+/// albeit in different ways to provide different guarantees.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChildType {
+    NotChild,
+    CowClone,
+    Slice,
+    Reference,
+}
 
 /// Hint type for [`VmObjectInterface::hint_range`].
 #[repr(u8)]
@@ -3560,7 +3570,7 @@ mod tests {
         }
         expect_eq!(vmo.size(), PAGE_SIZE);
         expect_true!(vmo.is_contiguous());
-        expect_eq!(vmo.child_type(), ChildType::kNotChild);
+        expect_eq!(vmo.child_type(), ChildType::NotChild);
         expect_true!(unwrap_ok!(vmo.lookup_contiguous(0, PAGE_SIZE)) == pa);
         expect_true!(
             vmo.lookup_contiguous(PAGE_SIZE, PAGE_SIZE).err() == Some(Status::OUT_OF_RANGE)
@@ -3586,7 +3596,7 @@ mod tests {
         let base = PAddr(4 * PAGE_SIZE_USIZE);
         let parent = unwrap_ok!(VmObjectPhysical::create(base, 2 * PAGE_SIZE_USIZE));
         expect_eq!(parent.vmo().get_mapping_cache_policy(), ARCH_MMU_FLAG_UNCACHED);
-        expect_eq!(parent.child_type(), ChildType::kNotChild);
+        expect_eq!(parent.child_type(), ChildType::NotChild);
         expect_eq!(parent.parent_user_id(), 0);
         parent.vmo().set_user_id(0x4242);
         expect_ok!(parent.vmo().set_name(&NameArray::from_bytes(b"phys-parent")));
@@ -3623,7 +3633,7 @@ mod tests {
         let slice = unwrap_ok!(parent.create_child_slice(PAGE_SIZE, PAGE_SIZE, true));
         expect_false!(slice.is_paged());
         expect_eq!(slice.size(), PAGE_SIZE);
-        expect_eq!(slice.child_type(), ChildType::kSlice);
+        expect_eq!(slice.child_type(), ChildType::Slice);
         expect_eq!(slice.parent_user_id(), 0x4242);
         expect_eq!(slice.get_mapping_cache_policy(), ARCH_MMU_FLAG_UNCACHED_DEVICE);
         expect_eq!(parent.vmo().num_children(), 1);
@@ -3649,7 +3659,7 @@ mod tests {
         // Zero-length slice with `copy_name = false` leaves name empty.
         let empty_slice = unwrap_ok!(parent.create_child_slice(2 * PAGE_SIZE, 0, false));
         expect_eq!(empty_slice.size(), 0);
-        expect_eq!(empty_slice.child_type(), ChildType::kSlice);
+        expect_eq!(empty_slice.child_type(), ChildType::Slice);
         expect_eq!(parent.vmo().num_children(), 2);
         expect_true!(empty_slice.get_name() == NameArray::EMPTY);
 
@@ -3669,7 +3679,7 @@ mod tests {
         ));
         let top_empty_slice = unwrap_ok!(top.create_child_slice(PAGE_SIZE, 0, false));
         expect_eq!(top_empty_slice.size(), 0);
-        expect_eq!(top_empty_slice.child_type(), ChildType::kSlice);
+        expect_eq!(top_empty_slice.child_type(), ChildType::Slice);
         expect_err!(top_empty_slice.lookup_contiguous(0, PAGE_SIZE), Status::OUT_OF_RANGE);
         drop(top_empty_slice);
         drop(top);

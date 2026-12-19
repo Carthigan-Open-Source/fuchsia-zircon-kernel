@@ -3363,9 +3363,9 @@ impl VmObjectPaged {
         // SAFETY: `guard` holds the singleton `VmObject::ChildListLock`, which guards
         // `self.parent`.
         if unsafe { self.parent.get(guard.token()) }.is_some() {
-            ChildType::kCowClone
+            ChildType::CowClone
         } else {
-            ChildType::kNotChild
+            ChildType::NotChild
         }
     }
 
@@ -4717,10 +4717,10 @@ impl VmObjectInterface for VmObjectPaged {
         // expected type back to the user the slice check must be done before the plain reference
         // check.
         if self.is_slice() {
-            return ChildType::kSlice;
+            return ChildType::Slice;
         }
         if self.is_reference() {
-            return ChildType::kReference;
+            return ChildType::Reference;
         }
         self.cow_clone_or_not_child()
     }
@@ -4999,7 +4999,7 @@ mod tests {
         parent.vmo().set_user_id(0x1111_2222);
         expect_false!(parent.is_slice());
         expect_false!(parent.is_reference());
-        expect_eq!(parent.child_type(), ChildType::kNotChild);
+        expect_eq!(parent.child_type(), ChildType::NotChild);
         expect_eq!(parent.parent_user_id(), 0);
         expect_true!(parent.children_cannot_access_pages());
         expect_true!(parent.cow_range == VmCowRange::new(0, u64::MAX));
@@ -5039,7 +5039,7 @@ mod tests {
         clone.vmo().set_user_id(0x3333_4444);
         expect_false!(clone.is_slice());
         expect_false!(clone.is_reference());
-        expect_eq!(clone.child_type(), ChildType::kCowClone);
+        expect_eq!(clone.child_type(), ChildType::CowClone);
         expect_eq!(clone.parent_user_id(), 0x1111_2222);
         // `SnapshotType::Full` inserts a hidden parent above `parent` and `clone`, so `parent`
         // remains a leaf in the `VmCowPages` tree and `clone` cannot access `parent`'s own pages.
@@ -5059,7 +5059,7 @@ mod tests {
         slice.vmo().set_user_id(0x5555_6666);
         expect_true!(slice.is_slice());
         expect_true!(slice.is_reference());
-        expect_eq!(slice.child_type(), ChildType::kSlice);
+        expect_eq!(slice.child_type(), ChildType::Slice);
         expect_eq!(slice.parent_user_id(), 0x1111_2222);
         expect_false!(parent.children_cannot_access_pages());
         expect_true!(slice.cow_range == VmCowRange::new(PAGE_SIZE, 2 * PAGE_SIZE));
@@ -5087,7 +5087,7 @@ mod tests {
             expect_eq!(count, 1);
         }
 
-        // Plain reference child: verify `child_type` reports `kReference` (not `kSlice`) and that
+        // Plain reference child: verify `child_type` reports `Reference` (not `Slice`) and that
         // both slice and reference appear in `parent.reference_list`.
         let (ref_base, first_child) =
             unwrap_ok!(parent.create_child_reference(Resizability::NonResizable, 0, 0, false));
@@ -5096,7 +5096,7 @@ mod tests {
         reference.vmo().set_user_id(0x7777_8888);
         expect_false!(reference.is_slice());
         expect_true!(reference.is_reference());
-        expect_eq!(reference.child_type(), ChildType::kReference);
+        expect_eq!(reference.child_type(), ChildType::Reference);
         expect_eq!(reference.parent_user_id(), 0x1111_2222);
         {
             ksync::lock!(let guard = parent.lock());
@@ -5141,7 +5141,7 @@ mod tests {
             expect_true!(pager_vmo.children_cannot_access_pages());
         }
 
-        // Verify parent teardown updates `clone.parent` to `None` (`kNotChild`, `parent_user_id ==
+        // Verify parent teardown updates `clone.parent` to `None` (`NotChild`, `parent_user_id ==
         // 0`), and verify `StreamSizeManager` refcount round-trip across `set_user_stream_size` and
         // the drop of the `VmObjectPaged`.
         expect_true!(parent.user_stream_size().is_none());
@@ -5198,7 +5198,7 @@ mod tests {
 
         // Dropping `parent` released `ssm` and cleared `clone.parent`.
         expect_eq!(ssm.ref_count().ref_count_debug(), 1);
-        expect_eq!(clone.child_type(), ChildType::kNotChild);
+        expect_eq!(clone.child_type(), ChildType::NotChild);
         expect_eq!(clone.parent_user_id(), 0);
         expect_true!(clone.children_cannot_access_pages());
         drop(clone);

@@ -277,7 +277,7 @@ pub fn verify_continuous_attribution_bytes(vmo: &VmObject, expected_bytes: u64) 
         "only paged VMOs have a continuously tracked populated bytes count"
     );
     unittest::expect_ne!(
-        ChildType::kSlice,
+        ChildType::Slice,
         paged.child_type(),
         "slice VMOs do not have a continuously tracked populated bytes count"
     );

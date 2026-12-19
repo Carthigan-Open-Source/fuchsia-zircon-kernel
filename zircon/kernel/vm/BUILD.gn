@@ -326,7 +326,6 @@ kernel_bindgen_crate("vm-object-bindings") {
     "Resizability",
     "SnapshotType",
     "VmObject",
-    "VmObject_ChildType",
     "VmObject_RangeChangeOp",
     "arch_mmu_flags_t",
   ]
@@ -334,7 +333,6 @@ kernel_bindgen_crate("vm-object-bindings") {
   rustified_enum = [
     "Resizability",
     "SnapshotType",
-    "VmObject_ChildType",
     "VmObject_RangeChangeOp",
   ]
   function_blocklist = [ "VmObject_.*" ]

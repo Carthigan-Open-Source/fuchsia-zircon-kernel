@@ -212,7 +212,7 @@ pub fn vmo_to_info_entry(
             entry.populated_scaled_bytes = total_scaled_bytes.integral as u64;
             entry.committed_fractional_scaled_bytes = counts.scaled_uncompressed_bytes.fractional;
             entry.populated_fractional_scaled_bytes = total_scaled_bytes.fractional;
-            if paged.child_type() == ChildType::kCowClone {
+            if paged.child_type() == ChildType::CowClone {
                 entry.flags |= ZX_INFO_VMO_IS_COW_CLONE;
             }
             entry.metadata_bytes = paged.heap_allocation_bytes() as u64;
