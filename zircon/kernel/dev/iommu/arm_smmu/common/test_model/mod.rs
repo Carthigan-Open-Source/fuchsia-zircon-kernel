@@ -569,6 +569,8 @@ struct PendingInval {
     scope: u32,
     asid: u16,
     va: u64,
+    /// Number of 4 KiB pages covered starting at `va` (`1` for single-page invalidations).
+    pages: u64,
 }
 
 /// Selects which posted invalidations a sync operation covers.
@@ -791,13 +793,21 @@ impl SimStage1TlbAndPwc {
             scope,
             asid: 0,
             va: 0,
+            pages: 0,
         });
     }
 
     /// Posts an ASID-wide invalidation to the invalidation resource `scope`. It has no effect
     /// until a sync covering `scope` is begun and then completes.
     pub fn queue_inval_asid(&mut self, scope: u32, asid: u16) {
-        self.post_inval(PendingInval { kind: InvalKind::Asid, syncing: false, scope, asid, va: 0 });
+        self.post_inval(PendingInval {
+            kind: InvalKind::Asid,
+            syncing: false,
+            scope,
+            asid,
+            va: 0,
+            pages: 0,
+        });
     }
 
     /// Posts an invalidation by address (leaf and walk-cache entries) to the invalidation
@@ -805,7 +815,14 @@ impl SimStage1TlbAndPwc {
     /// completes.
     pub fn queue_inval_va(&mut self, scope: u32, asid: u16, iova_page: u64) {
         let va = iova_page & !PAGE_MASK;
-        self.post_inval(PendingInval { kind: InvalKind::Va, syncing: false, scope, asid, va });
+        self.post_inval(PendingInval {
+            kind: InvalKind::Va,
+            syncing: false,
+            scope,
+            asid,
+            va,
+            pages: 1,
+        });
     }
 
     /// Posts a "last level only" invalidation by address to the invalidation resource `scope`:
@@ -813,7 +830,33 @@ impl SimStage1TlbAndPwc {
     /// a sync covering `scope` is begun and then completes.
     pub fn queue_inval_va_leaf(&mut self, scope: u32, asid: u16, iova_page: u64) {
         let va = iova_page & !PAGE_MASK;
-        self.post_inval(PendingInval { kind: InvalKind::VaLeaf, syncing: false, scope, asid, va });
+        self.post_inval(PendingInval {
+            kind: InvalKind::VaLeaf,
+            syncing: false,
+            scope,
+            asid,
+            va,
+            pages: 1,
+        });
+    }
+
+    /// Posts a range invalidation covering `pages` 4 KiB pages starting at `iova_page` (`leaf`
+    /// selects leaf-only vs. walk-cache + leaf). Handled as one [`PendingInval`] so large SMMUv3
+    /// RIL ranges do not overflow [`MAX_PENDING_INVALS`] or iterate page-by-page.
+    pub fn queue_inval_va_range(
+        &mut self,
+        scope: u32,
+        asid: u16,
+        iova_page: u64,
+        pages: u64,
+        leaf: bool,
+    ) {
+        if pages == 0 {
+            return;
+        }
+        let va = iova_page & !PAGE_MASK;
+        let kind = if leaf { InvalKind::VaLeaf } else { InvalKind::Va };
+        self.post_inval(PendingInval { kind, syncing: false, scope, asid, va, pages });
     }
 
     fn post_inval(&mut self, op: PendingInval) {
@@ -864,12 +907,37 @@ impl SimStage1TlbAndPwc {
                 InvalKind::Asid => self.remove_cache_entries_where(|e| e.asid == op.asid),
                 InvalKind::Va => {
                     // An invalidation by VA that is not "last level only" discards the leaf entry
-                    // and every cached walk-cache descriptor that covers the address.
-                    for level in 0..4u32 {
-                        self.remove_cache_key(op.asid, level, level_prefix(op.va, level));
+                    // and every cached walk-cache descriptor that covers the address or range.
+                    if op.pages <= 1 {
+                        for level in 0..4u32 {
+                            self.remove_cache_key(op.asid, level, level_prefix(op.va, level));
+                        }
+                    } else {
+                        let start = op.va;
+                        let end = start.saturating_add(op.pages.saturating_mul(PAGE_SIZE));
+                        self.remove_cache_entries_where(|e| {
+                            if e.asid != op.asid {
+                                return false;
+                            }
+                            let span = 1u64 << level_shift(e.level as u32);
+                            e.iova_prefix < end && e.iova_prefix.saturating_add(span) > start
+                        });
                     }
                 }
-                InvalKind::VaLeaf => self.remove_cache_key(op.asid, 3, level_prefix(op.va, 3)),
+                InvalKind::VaLeaf => {
+                    if op.pages <= 1 {
+                        self.remove_cache_key(op.asid, 3, level_prefix(op.va, 3));
+                    } else {
+                        let start = op.va;
+                        let end = start.saturating_add(op.pages.saturating_mul(PAGE_SIZE));
+                        self.remove_cache_entries_where(|e| {
+                            e.asid == op.asid
+                                && e.level == 3
+                                && e.iova_prefix >= start
+                                && e.iova_prefix < end
+                        });
+                    }
+                }
             }
         }
         self.pending_count = kept;

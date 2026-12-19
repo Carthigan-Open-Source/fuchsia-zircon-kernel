@@ -38,6 +38,8 @@ use arm_smmu::common::{ArmSmmuMode, host_env};
 use arm_smmu::unit_tests;
 use arm_smmu::v2::test_model::{MODEL_DETECTOR_SELF_TESTS, RustSmmuV2Harness};
 use arm_smmu::v2::test_sequences;
+use arm_smmu::v3::test_model::RustSmmuV3Harness;
+use arm_smmu::v3::test_sequences as v3_sequences;
 
 /// Asserts that `test` passes and that it gave back every page and spinlock it took.
 fn run(test: impl FnOnce() -> bool) {
@@ -520,4 +522,151 @@ table_tests! {
     host_env_no_page_allocation_under_spinlock => "no_page_allocation_under_spinlock",
     host_env_device_writes_and_cache_invalidate => "device_writes_and_cache_invalidate",
     host_env_contiguous_runs => "contiguous_runs",
+}
+
+// ------------------------------------------------------------------
+// SMMUv3 model-based sequences
+// ------------------------------------------------------------------
+
+/// Runs a model-based sequence against a fresh SMMUv3 driver and hardware model.
+fn run_v3_sequence(sequence: impl FnOnce(&mut RustSmmuV3Harness) -> bool) {
+    with_driver(|| {
+        let mut sut =
+            RustSmmuV3Harness::new_default().expect("RustSmmuV3Harness::new_default failed");
+        sequence(&mut sut)
+    });
+}
+
+macro_rules! v3_sequences {
+    ($($name:ident => $sequence:path),* $(,)?) => {
+        $(
+            #[test]
+            fn $name() {
+                run_v3_sequence($sequence);
+            }
+        )*
+    };
+}
+
+// The sequences written for SMMUv2 which only use what the two drivers have in common.
+v3_sequences! {
+    v3_designed_boundary_straddling_and_reclamation =>
+        sequences::run_designed_boundary_straddling_and_reclamation,
+    v3_designed_permissions_enforcement => sequences::run_designed_permissions_enforcement,
+    v3_designed_large_unmap_reclaims_tables => sequences::run_designed_large_unmap_reclaims_tables,
+    v3_designed_oom_rollback_mid_map => sequences::run_designed_oom_rollback_mid_map,
+    v3_designed_oom_in_create_bti => sequences::run_designed_oom_in_create_bti,
+    v3_designed_bti_lifecycle_and_quarantine =>
+        sequences::run_designed_bti_lifecycle_and_quarantine,
+    v3_designed_split_pmt_lifecycle => sequences::run_designed_split_pmt_lifecycle,
+    v3_designed_orphan_and_quarantine_end_of_life =>
+        sequences::run_designed_orphan_and_quarantine_end_of_life,
+    v3_designed_query_address_bounds => sequences::run_designed_query_address_bounds,
+    v3_hardware_model_detects_ordering_and_coherency_hazards =>
+        sequences::run_hardware_model_detects_ordering_and_coherency_hazards,
+}
+
+// The sequences only SMMUv3 needs.
+v3_sequences! {
+    v3_designed_init_and_global_config => v3_sequences::run_v3_designed_init_and_global_config,
+    v3_designed_unsupported_hardware => v3_sequences::run_v3_designed_unsupported_hardware,
+    v3_designed_hardware_variants => v3_sequences::run_v3_designed_hardware_variants,
+    v3_designed_bootloader_handoff => v3_sequences::run_v3_designed_bootloader_handoff,
+    v3_designed_fault_handling => v3_sequences::run_v3_designed_fault_handling,
+    v3_designed_stream_ids_and_limits => v3_sequences::run_v3_designed_stream_ids_and_limits,
+    v3_designed_privilege_override => v3_sequences::run_v3_designed_privilege_override,
+    v3_designed_event_burst => v3_sequences::run_v3_designed_event_burst,
+    v3_designed_forbidden_transactions => v3_sequences::run_v3_designed_forbidden_transactions,
+    v3_designed_power_off_and_reinit => v3_sequences::run_v3_designed_power_off_and_reinit,
+    v3_designed_off_at_boot => v3_sequences::run_v3_designed_off_at_boot,
+    v3_designed_power_cycling_under_load =>
+        v3_sequences::run_v3_designed_power_cycling_under_load,
+    v3_designed_bti_calls_after_end_of_life =>
+        v3_sequences::run_v3_designed_bti_calls_after_end_of_life,
+}
+
+#[test]
+fn v3_randomized_mini_stress_enforced() {
+    run_v3_sequence(|sut| {
+        sequences::run_randomized_mini_stress(
+            sut,
+            ArmSmmuMode::Enforced,
+            0x534d_4d55_7633_0001,
+            200,
+        )
+    });
+}
+
+#[test]
+fn v3_randomized_mini_stress_passthru() {
+    run_v3_sequence(|sut| {
+        sequences::run_randomized_mini_stress(
+            sut,
+            ArmSmmuMode::Passthru,
+            0x534d_4d55_7633_0002,
+            200,
+        )
+    });
+}
+
+/// As `randomized_mini_stress_fresh_seed`, for SMMUv3.
+#[test]
+#[ignore = "nondeterministic: run with --ignored or set ARM_SMMU_MODEL_SEED"]
+fn v3_randomized_mini_stress_fresh_seed() {
+    let seed = fresh_model_seed();
+    println!("v3_randomized_mini_stress_fresh_seed: ARM_SMMU_MODEL_SEED={seed:#x}");
+    host_env::flush_host_stdio();
+    run_v3_sequence(|sut| {
+        sequences::run_randomized_mini_stress(sut, ArmSmmuMode::Enforced, seed, 300)
+    });
+    run_v3_sequence(|sut| {
+        sequences::run_randomized_mini_stress(sut, ArmSmmuMode::Passthru, seed.wrapping_add(1), 300)
+    });
+}
+
+// ------------------------------------------------------------------
+// Detector self-tests of the SMMUv3 hardware model
+// ------------------------------------------------------------------
+
+table_tests! {
+    v3_sequences::V3_DETECTOR_SELF_TESTS, run,
+    every_v3_detector_self_test_is_a_test:
+    v3_detector_correct_setup_is_clean => "CorrectSetupIsClean",
+    v3_detector_two_doublewords_of_reachable_ste => "TwoDoublewordsOfReachableSte",
+    v3_detector_transient_ste_value => "TransientSteValue",
+    v3_detector_ste_stored_before_cd => "SteStoredBeforeCd",
+    v3_detector_store_never_cleaned => "StoreNeverCleaned",
+    v3_detector_bypass_in_enforced_mode => "BypassInEnforcedMode",
+    v3_detector_disabled_with_bypass => "DisabledWithBypass",
+    v3_detector_ste_change_not_invalidated => "SteChangeNotInvalidated",
+    v3_detector_cfgi_without_sync => "CfgiWithoutSync",
+    v3_detector_ste_store_not_cleaned => "SteStoreNotCleaned",
+    v3_detector_ste_points_at_invalid_cd => "StePointsAtInvalidCd",
+    v3_detector_cd_torn_down_while_reachable => "CdTornDownWhileReachable",
+    v3_detector_cd_change_not_invalidated => "CdChangeNotInvalidated",
+    v3_detector_asid_not_flushed_after_retirement => "AsidNotFlushedAfterRetirement",
+    v3_detector_new_leaf_not_invalidated => "NewLeafNotInvalidated",
+    v3_detector_leaf_freed_while_reachable => "LeafFreedWhileReachable",
+    v3_detector_global_leaf_descriptor => "GlobalLeafDescriptor",
+    v3_detector_pinned_page_released_while_mapped => "PinnedPageReleasedWhileMapped",
+    v3_detector_table_cache_ordering => "TableCacheOrdering",
+    v3_poll_until_spins_yields_and_times_out => "PollUntilSpinsYieldsAndTimesOut",
+    v3_log_limiter_allows_a_burst_then_one_a_second => "LogLimiterAllowsABurstThenOneASecond",
+    v3_detector_uninitialized_ste => "UninitializedSte",
+    v3_detector_ats_without_atschk => "AtsWithoutAtschk",
+    v3_detector_enabled_with_unknown_caches => "EnabledWithUnknownCaches",
+    v3_detector_msi_address_left_set => "MsiAddressLeftSet",
+    v3_detector_invalidation_issued_before_store => "InvalidationIssuedBeforeStore",
+    v3_detector_register_access_without_power => "RegisterAccessWithoutPower",
+    v3_detector_bypass_after_power_cycle => "BypassAfterPowerCycle",
+    v3_detector_stale_caches_after_disable => "StaleCachesAfterDisable",
+    v3_expected_capability_comparisons => "ExpectedCapabilityComparisons",
+    v3_detector_command_not_cleaned => "CommandNotCleaned",
+    v3_detector_published_without_barrier => "PublishedWithoutBarrier",
+    v3_detector_guarded_register_written_while_enabled => "GuardedRegisterWrittenWhileEnabled",
+    v3_detector_enable_used_before_acknowledged => "EnableUsedBeforeAcknowledged",
+    v3_detector_illegal_command => "IllegalCommand",
+    v3_detector_command_queue_wrap_and_full => "CommandQueueWrapAndFull",
+    v3_detector_event_queue_coherent => "EventQueueCoherent",
+    v3_detector_event_queue_non_coherent => "EventQueueNonCoherent",
 }
