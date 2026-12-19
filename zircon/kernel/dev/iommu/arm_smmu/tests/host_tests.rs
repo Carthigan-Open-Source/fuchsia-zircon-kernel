@@ -145,10 +145,12 @@ unit_tests! {
     device_aspace_map_failure_injection => test_device_aspace_map_failure_injection,
     device_aspace_shared_table_levels => test_device_aspace_shared_table_levels,
     device_aspace_map_at_location_edge_cases => test_device_aspace_map_at_location_edge_cases,
+    device_aspace_three_level => test_device_aspace_three_level,
     non_mmio_bitfields => test_non_mmio_bitfields,
     smmu_mmio_bounds => test_smmu_mmio_bounds,
     escaped_name => test_escaped_name,
     poll_until => test_poll_until,
+    irq_def_valid => test_irq_def_valid,
 }
 
 #[test]
@@ -243,6 +245,11 @@ unit_tests! {
     reg_shadow => test_reg_shadow,
     promised_id_registers => test_promised_id_registers,
     console_order_args => test_console_order_args,
+}
+
+#[test]
+fn smr_readback_mismatch_clears_hardware_smr_then_panics() {
+    run(arm_smmu::v2::unit_tests::smr_readback_mismatch_clears_hardware_smr_then_panics);
 }
 
 // SMMUv3 (`v3/unit_tests.rs`), which the kernel runs as `k ut arm_smmu_v3`.
@@ -418,6 +425,11 @@ fn designed_console_number_arguments() {
 }
 
 #[test]
+fn designed_mmu500_cpre_errata() {
+    run_sequence(test_sequences::run_designed_mmu500_cpre_errata);
+}
+
+#[test]
 fn designed_fetch_follows_instance_mode() {
     run_sequence(test_sequences::run_designed_fetch_follows_instance_mode);
 }
@@ -440,6 +452,11 @@ fn designed_orphan_and_quarantine_end_of_life() {
 #[test]
 fn designed_query_address_bounds() {
     run_sequence(sequences::run_designed_query_address_bounds);
+}
+
+#[test]
+fn designed_ubs_address_space() {
+    run_sequence(test_sequences::run_designed_ubs_address_space);
 }
 
 #[test]
@@ -692,6 +709,7 @@ v3_sequences! {
         v3_sequences::run_v3_designed_power_cycling_under_load,
     v3_designed_bti_calls_after_end_of_life =>
         v3_sequences::run_v3_designed_bti_calls_after_end_of_life,
+    v3_designed_msi_interrupts => v3_sequences::run_v3_designed_msi_interrupts,
 }
 
 #[test]
@@ -1030,9 +1048,12 @@ table_tests! {
     v3_poll_until_spins_yields_and_times_out => "PollUntilSpinsYieldsAndTimesOut",
     v3_log_limiter_allows_a_burst_then_one_a_second => "LogLimiterAllowsABurstThenOneASecond",
     v3_detector_uninitialized_ste => "UninitializedSte",
+    v3_detector_ste_attr_types_without_ovr => "SteAttrTypesWithoutOvr",
     v3_detector_ats_without_atschk => "AtsWithoutAtschk",
     v3_detector_enabled_with_unknown_caches => "EnabledWithUnknownCaches",
     v3_detector_msi_address_left_set => "MsiAddressLeftSet",
+    v3_detector_msi_cfg_guarded_and_validated => "MsiCfgGuardedAndValidated",
+    v3_detector_msi_delivery_and_abort_error => "MsiDeliveryAndAbortError",
     v3_detector_invalidation_issued_before_store => "InvalidationIssuedBeforeStore",
     v3_detector_register_access_without_power => "RegisterAccessWithoutPower",
     v3_detector_bypass_after_power_cycle => "BypassAfterPowerCycle",

@@ -102,6 +102,9 @@ pub struct SimHardwareConfig {
     pub num_smrg: u32,
     /// Number of context banks (`IDR1.NUMCB`, default `8`).
     pub num_cb: u32,
+    /// Number of stage-2-only context banks (`IDR1.NUMS2CB`, default `0`). Only shows the driver
+    /// the ID field; stage 2 banks are not modelled.
+    pub nums2cb: u32,
     /// Number of implemented stream ID bits (`IDR0.NUMSIDB`, default `15`). Stream match
     /// registers implement, and match on, only this many ID and mask bits.
     pub num_sid_bits: u32,
@@ -126,6 +129,12 @@ pub struct SimHardwareConfig {
     /// `SMMU_IDR2.PTFSv8_4kB`: the AArch64 translation format with 4KB pages is implemented
     /// (default `true`).
     pub aarch64_4kb: bool,
+    /// `SMMU_IDR2.UBS`: encoded upstream bus size (`0..=5` = 32, 36, 40, 42, 44, 49 bits,
+    /// `0xf` = 64 bits; default `5` = 49 bits).
+    pub ubs: u32,
+    /// `SMMU_IDR2.OAS`: encoded downstream output address size (`0..=5` = 32, 36, 40, 42, 44,
+    /// 48 bits; default `5` = 48 bits).
+    pub oas: u32,
     /// Whether the model has power when it is reset (default `true`). If not, it is as the
     /// kernel finds an SMMU which is off at boot, and the boot data says so and what it is.
     pub powered_at_boot: bool,
@@ -142,6 +151,21 @@ pub struct SimHardwareConfig {
     /// How many of the hardware's context banks the boot data gives the OS
     /// (`num_context_banks_override`), if not all of them (default `None`).
     pub os_num_cb: Option<u32>,
+    /// Override for the peripheral-map size registered with `host_env` (`None` uses the full
+    /// `2 * page_size * num_pages` hardware aperture).
+    pub mapped_mmio_size_override: Option<u64>,
+    /// Whether this instance is an Arm CoreLink MMU-500-family SMMUv2 (`MMU_500` in `params`,
+    /// resetting OS banks' `ACTLR` with `CMTLB | CPRE` and `r2p0+` `sACR` with `CACHE_LOCK`).
+    pub mmu500: bool,
+    /// Simulates Secure `SMMU_SACR.CACHE_LOCK == 1` keeping Non-secure `SMMU_sACR.CACHE_LOCK`
+    /// (bit 26) read-only stuck at `1` so Non-secure `ACTLR` writes are ignored.
+    pub acr_cache_lock_ro: bool,
+    /// Optional mask of implemented `SMMU_SMRn.MASK` bits (`None` implements all `num_sid_bits`
+    /// bits; unimplemented bits are RAZ/WI per IHI 0062D.c section 9.6.25).
+    pub smr_implemented_mask: Option<u16>,
+    /// Optional mask of implemented `SMMU_SMRn.ID` bits (`None` implements all `num_sid_bits`
+    /// bits; unimplemented bits are RAZ/WI per IHI 0062D.c section 9.6.25).
+    pub smr_implemented_id: Option<u16>,
 }
 
 impl SimHardwareConfig {
@@ -181,6 +205,7 @@ impl Default for SimHardwareConfig {
             numirpt: 1,
             num_smrg: DEFAULT_SIM_NUM_SMRG,
             num_cb: DEFAULT_SIM_NUM_CB,
+            nums2cb: 0,
             num_sid_bits: 15,
             s1p: true,
             s2p: true,
@@ -189,9 +214,16 @@ impl Default for SimHardwareConfig {
             enforce_tcr2_fields: true,
             powered_at_boot: true,
             aarch64_4kb: true,
+            ubs: 5,
+            oas: 5,
             promise_less: false,
             os_num_smrg: None,
             os_num_cb: None,
+            mapped_mmio_size_override: None,
+            mmu500: false,
+            acr_cache_lock_ro: false,
+            smr_implemented_mask: None,
+            smr_implemented_id: None,
         }
     }
 }
@@ -279,6 +311,10 @@ struct ContextBankRegs {
     /// Whether a `TLBSYNC` has been written whose completion has not yet been read back.
     sync_active: bool,
     tlb_poll_remaining: u32,
+    /// Set when `TCR.EPD0` transitions `0 -> 1` while `SCTLR.M == 1`; cleared when a `TLBSYNC`
+    /// (or global `sTLBGSYNC`) completes. Writing `TTBR0` while set violates IHI 0062D.c
+    /// section 5.1 (an in-flight walk under the old `TCR` could observe the new `TTBR0`).
+    epd_sync_pending: bool,
 }
 
 /// Mutable internal state of [`SimSmmuV2`], protected by a non-reentrant host [`std::sync::Mutex`]
@@ -330,6 +366,8 @@ struct SimSmmuV2State {
     cb_ttbr0_pre_enable: [bool; MAX_SIM_CONTEXT_BANKS],
     /// Whether the model has lost and regained power since it was reset.
     power_cycled: bool,
+    /// Number of writes made to `SMMU_sACR` (`GR0 + 0x010`).
+    acr_writes: usize,
     /// See [`SimSmmuV2::inherit_only_reads`].
     inherit_only_reads: usize,
     /// Set while a harness, not the driver, is reading registers.
@@ -523,6 +561,16 @@ impl SimSmmuV2 {
     /// Reads a 32-bit register of context bank `cb` as the hardware holds it.
     pub fn peek_cb(&self, cb: u32, offset: u64) -> u32 {
         self.with_state_mut(|s| s.read_cb_32(cb, offset))
+    }
+
+    /// Reads `SMMU_sACR` as the hardware holds it.
+    pub fn peek_gr0_acr(&self) -> u32 {
+        self.with_state(|s| s.gr0.acr)
+    }
+
+    /// Returns the number of writes made to `SMMU_sACR` since the model was reset.
+    pub fn acr_write_count(&self) -> usize {
+        self.with_state(|s| s.acr_writes)
     }
 
     /// Sets `TCR2` of context bank `cb` to what a bootloader or a reset left in it, without
@@ -731,7 +779,9 @@ impl SimSmmuV2 {
         SmmuEnv::host_interrupt_mock_select_slot(self.irq_slot);
         let mmio_size = self.with_state(|s| {
             s.phys_mem.activate_allocation_limit();
-            s.cfg.page_size() * s.cfg.num_pages() * 2
+            s.cfg
+                .mapped_mmio_size_override
+                .unwrap_or_else(|| s.cfg.page_size() * s.cfg.num_pages() * 2)
         });
         let ctx = core::ptr::from_ref(self).cast_mut().cast::<c_void>();
         // SAFETY: `self` is heap-pinned inside `Pin<kalloc::Box<SimSmmuV2>>`, mutates interior
@@ -1125,6 +1175,10 @@ impl SimSmmuV2 {
         self.with_state_mut(|s| s.read_cb_32(cb_ndx, offset))
     }
 
+    fn read_cb_64(&self, cb_ndx: u32, offset: u64) -> u64 {
+        self.with_state_mut(|s| s.read_cb_64(cb_ndx, offset))
+    }
+
     fn write_cb_32(&self, cb_ndx: u32, offset: u64, val: u32) {
         self.with_state_mut(|s| s.write_cb_32(cb_ndx, offset, val));
     }
@@ -1193,6 +1247,7 @@ impl SimSmmuV2State {
         self.smr_written.fill(true);
         self.cb_ttbr0_pre_enable.fill(false);
         self.power_cycled = false;
+        self.acr_writes = 0;
         self.inherit_only_reads = 0;
         self.harness_reading = false;
         self.taken_context_irqs = 0;
@@ -1218,21 +1273,38 @@ impl SimSmmuV2State {
         idr0 |= cfg.num_smrg & 0xff; // NUMSMRG
         self.gr0.idr0 = idr0;
 
-        // IDR1: PAGESIZE (bit 31), NUMPAGENDXB (bits [30:28]), NUMCB = cfg.num_cb.
-        let mut idr1 = (cfg.numpagendxb() << 28) | (cfg.num_cb & 0xff);
+        // IDR1: PAGESIZE (bit 31), NUMPAGENDXB (bits [30:28]), NUMS2CB (bits [23:16]),
+        // NUMCB = cfg.num_cb.
+        let mut idr1 =
+            (cfg.numpagendxb() << 28) | ((cfg.nums2cb & 0xff) << 16) | (cfg.num_cb & 0xff);
         if cfg.pgshift_is_64k {
             idr1 |= 1u32 << 31;
         }
         self.gr0.idr1 = idr1;
 
-        // IDR2: PTFSv8_4kb (bit 12), UBS = 5, OAS = 5, IAS = 5.
-        self.gr0.idr2 = (u32::from(cfg.aarch64_4kb) << 12) | (5u32 << 8) | (5u32 << 4) | 5u32;
+        // IDR2: PTFSv8_4kb (bit 12), UBS = cfg.ubs, OAS = cfg.oas, IAS = 5.
+        self.gr0.idr2 = (u32::from(cfg.aarch64_4kb) << 12)
+            | ((cfg.ubs & 0xf) << 8)
+            | ((cfg.oas & 0xf) << 4)
+            | 5u32;
 
         // IDR7: MAJOR = cfg.major_version, MINOR = 1.
         self.gr0.idr7 = ((cfg.major_version & 0xf) << 4) | 1u32;
 
         let sid_mask = (1u32 << cfg.num_sid_bits.min(15)) - 1;
-        self.smr_implemented_mask = (sid_mask << 16) | sid_mask;
+        let impl_mask =
+            cfg.smr_implemented_mask.map(|m| u32::from(m) & sid_mask).unwrap_or(sid_mask);
+        let impl_id = cfg.smr_implemented_id.map(|id| u32::from(id) & sid_mask).unwrap_or(sid_mask);
+        self.smr_implemented_mask = (impl_mask << 16) | impl_id;
+        if cfg.mmu500 {
+            // `0x700` models firmware bypass-TLB bits `[10:8]`
+            // (`S2CRB_TLBEN | MMUDISB_TLBEN | SMTNMB_TLBEN`).
+            self.gr0.acr =
+                (if cfg.major_version >= 2 || cfg.acr_cache_lock_ro { 1 << 26 } else { 0 }) | 0x700;
+            for cb in self.cbs.iter_mut().take((cfg.num_cb as usize).min(MAX_SIM_CONTEXT_BANKS)) {
+                cb.actlr = 0x0000_0003;
+            }
+        }
         self.restore_firmware_registers();
     }
 
@@ -1319,7 +1391,12 @@ impl SimSmmuV2State {
         // CLIENTPD, and attribute overrides nobody chose (MTCFG, MemAttr, SHCFG).
         self.gr0.cr0 = SCR0_CLIENTPD | SCR0_MTCFG | (0xa << 16) | (0x2 << 22);
         self.gr0.cr2 = 0x1;
-        self.gr0.acr = 0xdead_0000;
+        self.gr0.acr = if self.cfg.mmu500 {
+            (if self.cfg.major_version >= 2 || self.cfg.acr_cache_lock_ro { 1 << 26 } else { 0 })
+                | (0xdead_001c & !(1 << 26))
+        } else {
+            0xdead_0000
+        };
         self.gr0.gfsr = 0x8000_0002;
         self.gr0.gfar = 0xdead_beef_0000;
         self.gr0.gfsynr0 = 0x3;
@@ -1339,7 +1416,11 @@ impl SimSmmuV2State {
             self.cbs[i] = ContextBankRegs {
                 // MMU and fault interrupt enabled.
                 sctlr: 0x41,
-                actlr: 0x5a5a_0000 | i as u32,
+                actlr: if self.cfg.mmu500 {
+                    0x5a5a_0003 | ((i as u32) << 2)
+                } else {
+                    0x5a5a_0000 | i as u32
+                },
                 tcr2: 0x3,
                 ttbr0: 0x0000_00de_ad00_0000 + ((i as u64) << 16),
                 ttbr1: 0x0000_00be_ef00_0000,
@@ -1386,7 +1467,7 @@ impl SimSmmuV2State {
             {
                 foreign = Some(("stream match register group", i));
             }
-            if offset == 0x010 && !write {
+            if offset == 0x010 && !write && !self.cfg.mmu500 {
                 self.inherit_only_reads += 1;
             }
         } else if offset < 2 * page_size {
@@ -1403,7 +1484,10 @@ impl SimSmmuV2State {
             if i >= os_cbs && i < u64::from(self.cfg.num_cb) {
                 foreign = Some(("context bank", i));
             }
-            if !write && matches!((offset - cb0_offset) % page_size, 0x004 | 0x034 | 0x038 | 0x03c)
+            let cb_reg = (offset - cb0_offset) % page_size;
+            if !write
+                && (matches!(cb_reg, 0x034 | 0x038 | 0x03c)
+                    || (cb_reg == 0x004 && !self.cfg.mmu500))
             {
                 self.inherit_only_reads += 1;
             }
@@ -1456,12 +1540,15 @@ impl SimSmmuV2State {
         if let Some(n) = self.cfg.os_num_cb {
             self.zbi_config.num_context_banks_override = n;
         }
+        if self.cfg.mmu500 {
+            self.zbi_config.params.flags |= ArmSmmuV2Flags::MMU_500;
+        }
         if !self.cfg.powered_at_boot {
             // What the driver would have read from the ID registers.
             let less = |n: u32, by: u32| if self.cfg.promise_less { n - by } else { n };
             self.zbi_config.num_smr_override = less(self.cfg.num_smrg, 4);
             self.zbi_config.num_context_banks_override = less(self.cfg.num_cb, 2);
-            let mut flags = ArmSmmuV2Flags::OFF_AT_BOOT;
+            let mut flags = self.zbi_config.params.flags | ArmSmmuV2Flags::OFF_AT_BOOT;
             if self.cfg.s1p {
                 flags |= ArmSmmuV2Flags::S1_TS;
             }
@@ -1472,8 +1559,7 @@ impl SimSmmuV2State {
                 flags,
                 numpagendxb: self.cfg.numpagendxb() as u8,
                 numsidb: less(self.cfg.num_sid_bits, 1) as u8,
-                // IDR2.OAS is 5 (48 bits) in this model.
-                oas: 5,
+                oas: (self.cfg.oas & 0x7) as u8,
                 reserved: 0,
             };
         }
@@ -1514,9 +1600,8 @@ impl SimSmmuV2State {
         // enabled (`SMMU_sCR0.CLIENTPD == 0`).
         self.gr0.cr0 &= !0x1;
         self.bootloader_smrg[idx] = true;
-        self.gr0.smr[idx] = (1u32 << 31)
-            | (((mask as u32) & self.sid_mask()) << 16)
-            | ((sid as u32) & self.sid_mask());
+        self.gr0.smr[idx] =
+            (1u32 << 31) | ((((mask as u32) << 16) | (sid as u32)) & self.smr_implemented_mask);
         let mut s2cr = (s2cr_type & 0x3) << 16;
         if configure_cb {
             let cb = cb_ndx as usize;
@@ -1691,6 +1776,12 @@ impl SimSmmuV2State {
             // happens here with anything.
             return DmaTranslationResult::fault(DmaFaultType::UnmappedStream);
         }
+        if let Some(bus_bits) = crate::arm_smmu::v2::registers::ubs_bits(self.cfg.ubs)
+            && bus_bits < 64
+            && (iova >> bus_bits) != 0
+        {
+            return DmaTranslationResult::fault(DmaFaultType::TranslationFault);
+        }
         // 1. Check CR0.CLIENTPD (bit 0): when set, client transactions bypass SMMU translation.
         if (self.gr0.cr0 & SCR0_CLIENTPD) != 0 {
             return DmaTranslationResult::ok(iova);
@@ -1762,6 +1853,12 @@ impl SimSmmuV2State {
                 return DmaTranslationResult::fault(DmaFaultType::TranslationFault);
             }
         }
+        if self.cfg.mmu500 && !self.cfg.acr_cache_lock_ro && (cb.actlr & (1 << 1)) != 0 {
+            self.stage1_tlb.record_hazard_fmt(format_args!(
+                "MMU-500 context bank {cb_ndx} translating with ACTLR.CPRE != 0 (ACTLR={:#x})",
+                cb.actlr
+            ));
+        }
 
         // 6. `S2CR.PRIVCFG` (bits [25:24]) and `S2CR.INSTCFG` (bits [27:26]) may override the
         // privilege and instruction/data attributes the device presents.
@@ -1787,7 +1884,8 @@ impl SimSmmuV2State {
     /// Returns the mask of implemented stream ID bits (`IDR0.NUMSIDB` of them).
     #[inline]
     const fn sid_mask(&self) -> u32 {
-        self.smr_implemented_mask & 0xffff
+        let bits = if self.cfg.num_sid_bits < 15 { self.cfg.num_sid_bits } else { 15 };
+        (1u32 << bits) - 1
     }
 
     /// Returns `true` if context bank `idx` uses 16-bit ASIDs: `TCR2.AS` (bit 4) selects the
@@ -1877,9 +1975,8 @@ impl SimSmmuV2State {
         if (self.gr0.cr0 & 0x1) != 0 {
             return;
         }
-        let enforced = self.cfg.s1p
-            && SmmuEnv::boot_option_smmu_mode(Some(self.zbi_config.mmio_phys))
-                == ArmSmmuMode::Enforced;
+        let enforced = SmmuEnv::boot_option_smmu_mode(Some(self.zbi_config.mmio_phys))
+            == ArmSmmuMode::Enforced;
         let num_smrg = self.effective_num_smrg();
 
         if enforced && (self.gr0.cr0 & (1u32 << 10)) == 0 {
@@ -2149,6 +2246,9 @@ impl SimSmmuV2State {
                 }
                 self.global_sync_active = false;
                 self.stage1_tlb.complete_sync(&self.phys_mem, SyncScope::All);
+                for cb in &mut self.cbs {
+                    cb.epd_sync_pending = false;
+                }
                 if self.tlbi_all_syncing {
                     self.enable_awaits_flush = false;
                 }
@@ -2238,7 +2338,8 @@ impl SimSmmuV2State {
                 return;
             }
             0x010 => {
-                self.gr0.acr = val;
+                self.acr_writes += 1;
+                self.gr0.acr = if self.cfg.acr_cache_lock_ro { val | (1 << 26) } else { val };
                 return;
             }
             0x048 => {
@@ -2472,6 +2573,7 @@ impl SimSmmuV2State {
                     return 1;
                 }
                 cb.sync_active = false;
+                cb.epd_sync_pending = false;
                 self.stage1_tlb.complete_sync(&self.phys_mem, SyncScope::Only(cb_ndx));
                 0
             }
@@ -2506,9 +2608,12 @@ impl SimSmmuV2State {
                 self.check_routing("a write to SCTLR");
             }
             0x004 => {
-                // As on an Arm MMU-500: while `SMMU_sACR.CACHE_LOCK` (bit 26) is set, writes
-                // to `ACTLR` are ignored.
-                if (self.gr0.acr & (1 << 26)) == 0 {
+                // As on an Arm MMU-500 `r2p0+`: while `SMMU_sACR.CACHE_LOCK` (bit 26) is set,
+                // writes to `ACTLR` are ignored.
+                let cache_locked =
+                    (!self.cfg.mmu500 || self.cfg.major_version >= 2 || self.cfg.acr_cache_lock_ro)
+                        && (self.gr0.acr & (1 << 26)) != 0;
+                if !cache_locked {
                     self.cbs[idx].actlr = val;
                 }
             }
@@ -2533,6 +2638,13 @@ impl SimSmmuV2State {
                     self.stage1_tlb.record_hazard_fmt(format_args!(
                         "Context bank {idx} enabled table walks (TCR {val:#x}) while SCTLR.M=1 before the TLB was emptied on the way back from power-off: whoever owns its tables has been changing them with the invalidations dropped"
                     ));
+                }
+                let prev_tcr = self.cbs[idx].tcr;
+                if (prev_tcr & TCR_EPD0) == 0
+                    && (val & TCR_EPD0) != 0
+                    && (self.cbs[idx].sctlr & SCTLR_M) != 0
+                {
+                    self.cbs[idx].epd_sync_pending = true;
                 }
                 self.cbs[idx].tcr = val;
                 self.sync_cb_to_stage1_tlb(cb_ndx);
@@ -2621,6 +2733,12 @@ impl SimSmmuV2State {
         match offset {
             0x020 => {
                 self.check_live_reconfiguration(idx, "TTBR0");
+                if self.cbs[idx].epd_sync_pending {
+                    self.stage1_tlb.record_hazard_fmt(format_args!(
+                        "Context bank {idx} wrote TTBR0 ({val:#x}) after TCR.EPD0 0->1 while \
+                         SCTLR.M=1 without an intervening TLBSYNC (IHI 0062D.c section 5.1)"
+                    ));
+                }
                 self.cbs[idx].ttbr0 = val;
                 self.cb_ttbr0_pre_enable[idx] = (val & VALID_ADDR_MASK) != 0;
                 self.sync_cb_to_stage1_tlb(cb_ndx);
@@ -3392,9 +3510,11 @@ impl RustSmmuV2Harness {
         if res.is_ok() {
             if self.awaiting_first_power_on {
                 self.most_boot_off_ops = self.most_boot_off_ops.max(self.boot_off_ops);
-                self.spec.borrow_mut().set_enforced_aspace_size(
-                    crate::arm_smmu::common::constants::DEFAULT_TTBR0_ADDR_SPACE_SZ,
-                );
+                if let Some(bits) =
+                    crate::arm_smmu::v2::registers::ubs_bits(self.hw.hardware_config().ubs)
+                {
+                    self.spec.borrow_mut().set_enforced_aspace_size(1u64 << bits.min(48));
+                }
             }
             self.awaiting_first_power_on = false;
             self.hw_use =
@@ -4344,7 +4464,11 @@ impl SmmuV2UnderTest for RustSmmuV2Harness {
         {
             let mut spec = self.spec.borrow_mut();
             spec.reset(mode);
-            if !cfg.powered_at_boot {
+            if cfg.powered_at_boot {
+                if let Some(bits) = crate::arm_smmu::v2::registers::ubs_bits(cfg.ubs) {
+                    spec.set_enforced_aspace_size(1u64 << bits.min(48));
+                }
+            } else {
                 // An off-at-boot SMMUv2 starts provisionally capped at the architectural 32-bit
                 // minimum until first power-on probes `IDR2.UBS`.
                 spec.set_enforced_aspace_size(1u64 << 32);
@@ -5250,6 +5374,19 @@ fn detector_unsupported_context_config() -> bool {
         for stopped in [false, true] {
             if stopped {
                 f.hw.write_cb_32(FIXTURE_CB, 0x030, (1 << 23) | (1 << 7) | 16);
+                if !in_gr1 {
+                    // Writing TTBR0 after `TCR.EPD0` 0->1 without an intervening `TLBSYNC` must
+                    // trip the section 5.1 `epd_sync_pending` hazard.
+                    let val = f.hw.read_cb_ttbr0(FIXTURE_CB);
+                    f.hw.write_cb_64(FIXTURE_CB, offset, val);
+                    detector_check!(f.expect_hazard(
+                        "TTBR0 after EPD0=1 without TLBSYNC",
+                        "without an intervening TLBSYNC",
+                    ));
+                    f.hw.clear_hazard();
+                    f.tlbi_asid();
+                    f.sync();
+                }
             }
             f.hw.clear_hazard();
             if in_gr1 {
@@ -5408,6 +5545,17 @@ fn detector_unmodelled_register_access() -> bool {
     );
     f.hw.write_cb_32(FIXTURE_CB, 0x020, t[0] as u32); // low half of TTBR0
     detector_check!(f.expect_hazard("half of TTBR0", "32-bit write to 64-bit"));
+    let _ = f.hw.read_cb_32(FIXTURE_CB, 0x020); // 32-bit read of 64-bit VA64 TTBR0
+    detector_check!(f.expect_hazard("32-bit read of 64-bit TTBR0", "unmodelled context bank"));
+    // Short-descriptor bank (`CBA2R.VA64 == 0 && TCR.EAE == 0`): 32-bit TTBR0 read is valid,
+    // 64-bit TTBR0 read is unmodelled.
+    f.hw.write_gr1_32(0x000 + 4 * 3, 1 << 16); // CBAR3: S1TS2Bypass
+    f.hw.write_gr1_32(0x800 + 4 * 3, 0); // CBA2R3: VA64 == 0
+    f.hw.write_cb_32(3, 0x030, 0); // TCR3: EAE == 0
+    let _ = f.hw.read_cb_32(3, 0x020);
+    detector_check!(f.expect_no_hazard("32-bit read of short-descriptor TTBR0"));
+    let _ = f.hw.read_cb_64(3, 0x020);
+    detector_check!(f.expect_hazard("64-bit read of 32-bit TTBR0", "unmodelled context bank"));
     f.hw.write_gr0_32(0x064, 0); // TLBIVMID: not modelled
     detector_check!(f.expect_hazard("unmodelled GR0 write", "unmodelled GR0 register"));
     f.hw.write_gr0_32(0x800 + 4 * 100, 1 << 31); // SMR100, beyond NUMSMRG
@@ -5479,8 +5627,8 @@ fn detector_stream_enabled_with_unsynced_tlbi() -> bool {
 }
 
 /// Descriptors the driver must never write: a hardware-writable leaf (`DBM`), a global leaf
-/// (`nG == 0`), a non-zero invalid descriptor, a block at an intermediate level, and a level 3
-/// descriptor without the page bit.
+/// (`nG == 0`), a non-Inner-Shareable leaf (`SH != 0b11`), a non-zero invalid descriptor, a block
+/// at an intermediate level, and a level 3 descriptor without the page bit.
 fn detector_malformed_descriptors() -> bool {
     let Some((mut f, t)) = fixture_with_one_mapping() else {
         return false;
@@ -5492,6 +5640,16 @@ fn detector_malformed_descriptors() -> bool {
 
     f.write(t[3], 1, make_page_entry(0x9000_0000, IOMMU_FLAG_PERM_READ) & !(1 << 11), 3);
     detector_check!(f.expect_hazard("global leaf", "nG=0"));
+    f.write(t[3], 1, 0, 3);
+    f.hw.clear_hazard();
+
+    f.write(t[3], 1, make_page_entry(0x9000_0000, IOMMU_FLAG_PERM_READ) & !(0b11 << 8), 3);
+    detector_check!(f.expect_hazard("non-shareable leaf", "SH != 0b11"));
+    f.write(t[3], 1, 0, 3);
+    f.hw.clear_hazard();
+
+    f.write(t[3], 1, make_page_entry(0x9000_0000, IOMMU_FLAG_PERM_READ) & !(1 << 8), 3);
+    detector_check!(f.expect_hazard("outer-shareable leaf", "SH != 0b11"));
     f.write(t[3], 1, 0, 3);
     f.hw.clear_hazard();
 
@@ -5512,6 +5670,23 @@ fn detector_malformed_descriptors() -> bool {
     f.tlbi_asid();
     f.sync();
     f.hw.clear_hazard();
+
+    // MMU-500 Stage-1 translating bank with `ACTLR.CPRE != 0` reports a hazard.
+    f.hw.with_state_mut(|s| {
+        s.cfg.mmu500 = true;
+        s.cbs[FIXTURE_CB as usize].actlr = 0x3;
+    });
+    let _ = f.translate(0x40, IOMMU_FLAG_PERM_READ);
+    detector_check!(f.expect_hazard("MMU-500 CPRE left set", "ACTLR.CPRE != 0"));
+    f.hw.with_state_mut(|s| {
+        s.cbs[FIXTURE_CB as usize].actlr = 0x1;
+    });
+    let _ = f.translate(0x40, IOMMU_FLAG_PERM_READ);
+    detector_check!(f.expect_no_hazard("MMU-500 CPRE cleared"));
+    f.hw.with_state_mut(|s| {
+        s.cfg.mmu500 = false;
+        s.cbs[FIXTURE_CB as usize].actlr = 0;
+    });
     true
 }
 

@@ -1624,6 +1624,16 @@ impl SmmuEnv {
         host_env::pmm_read_poc_dram64(pa)
     }
 
+    /// Reads an entire 4 KiB page from `host_env` PoC DRAM view at page-aligned physical address
+    /// `page_pa`.
+    #[cfg(not(is_kernel))]
+    #[inline]
+    pub(crate) fn host_pmm_read_poc_dram_page(
+        page_pa: u64,
+    ) -> Option<[u64; super::constants::PAGE_SIZE_USIZE / 8]> {
+        host_env::pmm_read_poc_dram_page(page_pa)
+    }
+
     /// Writes a 64-bit word into the `host_env` PoC DRAM view at `pa`, as a device would.
     /// Returns `false` if `pa` is not 8-byte aligned or not in an allocated page.
     #[cfg(not(is_kernel))]
@@ -1822,6 +1832,22 @@ impl SmmuEnv {
     #[inline]
     pub(crate) fn host_interrupt_mock_is_masked(vector: u32) -> bool {
         host_env::interrupt_mock_is_masked(vector)
+    }
+
+    /// Sets or clears the simulated exclusive upper physical address bound of system PMM RAM in
+    /// `host_env` (cleared automatically by `host_env::reset`).
+    #[cfg(not(is_kernel))]
+    #[inline]
+    pub(crate) fn host_set_max_ram_paddr_exclusive(limit: Option<u64>) {
+        host_env::set_max_ram_paddr_exclusive(limit);
+    }
+
+    /// Sets or clears the simulated 32-bit SPI set-pending MSI doorbell physical address in
+    /// `host_env` (cleared automatically by `host_env::reset`).
+    #[cfg(not(is_kernel))]
+    #[inline]
+    pub(crate) fn host_set_msi_setspi_doorbell_paddr(paddr: Option<u64>) {
+        host_env::set_msi_setspi_doorbell_paddr(paddr);
     }
 
     /// Makes `host_env` refuse to configure an interrupt with a polarity other than high, as

@@ -1530,7 +1530,7 @@ pub fn run_hardware_model_detects_ordering_and_coherency_hazards<S: SmmuUnderTes
     let table = unsafe { table_slice(vaddr) };
 
     // 1. Writing a valid L3 PTE with AF == 0 must trigger a hardware-writable PTE hazard.
-    write_pte(&table[0], 0xe000_0803 /* valid L3, nG=1, AF=0 */, 3);
+    write_pte(&table[0], 0xe000_0b03 /* valid L3, nG=1, SH=0b11, AF=0 */, 3);
     seq_check!(sut.has_hazard());
     sut.clear_hazards();
 
@@ -1538,21 +1538,21 @@ pub fn run_hardware_model_detects_ordering_and_coherency_hazards<S: SmmuUnderTes
     // trigger a Break-Before-Make hazard.
     write_pte(&table[0], 0, 3);
     sut.clear_hazards();
-    write_pte(&table[0], 0xe000_0c03 /* valid L3, nG=1, AF=1, DBM=0 */, 3);
+    write_pte(&table[0], 0xe000_0f03 /* valid L3, nG=1, AF=1, SH=0b11, DBM=0 */, 3);
     seq_check!(!sut.has_hazard());
-    write_pte(&table[0], 0xe000_1c03 /* different valid L3, nG=1, AF=1, DBM=0 */, 3);
+    write_pte(&table[0], 0xe000_1f03 /* different valid L3, nG=1, AF=1, SH=0b11, DBM=0 */, 3);
     seq_check!(sut.has_hazard());
     sut.clear_hazards();
 
     // 3. Before `clean_dcache_range`, `poc_dram_view` still holds 0 while `cpu_cache_view` holds
     // the dirty PTE.
     seq_check_eq!(SmmuEnv::host_pmm_read_poc_dram64(pa), Some(0));
-    seq_check_eq!(SmmuEnv::host_pmm_read_cpu_cache64(pa), Some(0xe000_1c03));
+    seq_check_eq!(SmmuEnv::host_pmm_read_cpu_cache64(pa), Some(0xe000_1f03));
     // SAFETY: `vaddr` is the physmap address of `page`, which is exclusively owned here.
     unsafe {
         SmmuEnv::clean_dcache_range(vaddr, PAGE_SIZE_USIZE);
     }
-    seq_check_eq!(SmmuEnv::host_pmm_read_poc_dram64(pa), Some(0xe000_1c03));
+    seq_check_eq!(SmmuEnv::host_pmm_read_poc_dram64(pa), Some(0xe000_1f03));
 
     // Zero and clean the page before freeing it.
     // SAFETY: `vaddr` is the physmap address of `page`, which is exclusively owned here.

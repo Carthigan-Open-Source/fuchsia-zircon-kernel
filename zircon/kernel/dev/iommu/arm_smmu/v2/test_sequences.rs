@@ -25,7 +25,7 @@ use crate::arm_smmu::common::constants::{
 };
 use crate::arm_smmu::common::test_model::sequences::{seq_check, seq_check_eq, seq_try};
 use crate::arm_smmu::common::test_model::{DmaFaultType, DmaTranslationResult, SmmuUnderTest};
-use crate::arm_smmu::common::zx_iommu_desc_arm_smmu_t;
+use crate::arm_smmu::common::{SmmuEnv, zx_iommu_desc_arm_smmu_t};
 
 /// `S2CR.TYPE` architectural encoding for `Translation` (`0`).
 const S2CR_TYPE_TRANSLATION: u32 = 0;
@@ -40,7 +40,7 @@ const CBAR_TYPE_S1T_S2BYPASS: u32 = 1;
 
 /// Exercises SMMU mode string parsing, IDR0/IDR7 architectural capability validation, global
 /// initialization, duplicate `Create`/`Fetch` rejection, and unidentified-stream faulting.
-pub fn run_designed_init_and_global_config<S: SmmuV2UnderTest>(sut: &mut S) -> bool {
+pub fn run_designed_init_and_global_config(sut: &mut RustSmmuV2Harness) -> bool {
     dprintf!(INFO, "[Backend: {}] DesignedInitAndGlobalConfig\n", sut.backend_name());
     sut.reset_default("enforced");
 
@@ -75,14 +75,14 @@ pub fn run_designed_init_and_global_config<S: SmmuV2UnderTest>(sut: &mut S) -> b
         seq_check_eq!(sut.create_smmu(), Err(Status::NOT_SUPPORTED));
     }
 
-    // 1d. Reject SMMU without dedicated interrupt per context bank (IDR0.NUMIRPT != 1).
+    // 1d.1. Reject SMMU without dedicated interrupt per context bank (IDR0.NUMIRPT != 1).
     {
         let bad_irpt = SimHardwareConfig { numirpt: 2, ..SimHardwareConfig::default() };
         sut.reset_with_config("enforced", bad_irpt);
         seq_check_eq!(sut.create_smmu(), Err(Status::NOT_SUPPORTED));
     }
 
-    // 1d'. Reject SMMU which only has the AArch32 translation formats (IDR2.PTFSv8_4kB == 0),
+    // 1d.2. Reject SMMU which only has the AArch32 translation formats (IDR2.PTFSv8_4kB == 0),
     // in the modes which set up context banks, without having written anything to it. In
     // disabled mode nothing is set up, and it does not matter.
     {
@@ -100,7 +100,7 @@ pub fn run_designed_init_and_global_config<S: SmmuV2UnderTest>(sut: &mut S) -> b
         sut.destroy_smmu();
     }
 
-    // 1d''. Reject SMMU reporting architectural-reserved SMRG or context bank counts (> 128).
+    // 1d.3. Reject SMMU reporting architectural-reserved SMRG or context bank counts (> 128).
     {
         for bad_counts in [
             SimHardwareConfig { num_smrg: 129, ..SimHardwareConfig::default() },
@@ -110,6 +110,210 @@ pub fn run_designed_init_and_global_config<S: SmmuV2UnderTest>(sut: &mut S) -> b
             seq_check_eq!(sut.create_smmu(), Err(Status::NOT_SUPPORTED));
             seq_check!(!sut.has_hazard());
         }
+    }
+
+    // 1d.4. Peripheral map covers GR0 page 0, but stops short of `2 * reg_size`: refused with
+    // `NO_RESOURCES` in active modes (nothing written); in `disabled` mode `init` performs no
+    // MMIO reads at boot (so no boot warning) and the short frame is noticed lazily by `dumpregs`.
+    {
+        let short_frame = SimHardwareConfig {
+            mapped_mmio_size_override: Some(0x4000),
+            ..SimHardwareConfig::default()
+        };
+        for mode in ["enforced", "passthru"] {
+            sut.reset_with_config(mode, short_frame);
+            let cr0 = sut.read_gr0_cr0();
+            seq_check_eq!(sut.create_smmu(), Err(Status::NO_RESOURCES));
+            seq_check_eq!(sut.read_gr0_cr0(), cr0);
+            seq_check!(!sut.has_hazard());
+            seq_check_eq!(sut.pmm_allocated_page_count(), 0);
+        }
+        sut.reset_with_config("disabled", short_frame);
+        seq_check_eq!(sut.create_smmu(), Ok(()));
+        seq_check_eq!(sut.hw().register_access_count(), 0);
+        sut.console_dump_regs();
+        seq_check!(sut.hw().register_access_count() > 0);
+        seq_check!(!sut.has_hazard());
+        sut.destroy_smmu();
+    }
+
+    // 1d.5. In `disabled` mode, `SmmuV2::init` performs zero MMIO reads or writes at boot, and
+    // `smmuv2 dumpregs` discovers the register page layout lazily while powered (both before and
+    // after a power cycle, for both 4 KiB and 64 KiB register pages).
+    for is_64k in [false, true] {
+        use crate::arm_smmu::v2::console::ConsoleArg;
+        let cfg = SimHardwareConfig { pgshift_is_64k: is_64k, ..SimHardwareConfig::default() };
+        sut.reset_with_config("disabled", cfg);
+        sut.preconfigure_bootloader_smrg(
+            1,
+            0x0050,
+            0x0000,
+            S2CR_TYPE_TRANSLATION,
+            2,
+            CBAR_TYPE_S1T_S2BYPASS,
+            false,
+            true,
+            true,
+        );
+        let before = sut.hw().register_access_count();
+        seq_check_eq!(sut.create_smmu(), Ok(()));
+        seq_check_eq!(sut.hw().register_access_count(), before);
+        let show_args = [
+            ConsoleArg { str_val: "smmuv2", u: 0 },
+            ConsoleArg { str_val: "show", u: 0 },
+            ConsoleArg { str_val: "all", u: 0 },
+        ];
+        seq_check_eq!(SmmuV2::console_cmd(&show_args, 0), 0);
+        seq_check_eq!(sut.hw().register_access_count(), before);
+
+        sut.console_dump_regs();
+        seq_check!(sut.hw().register_access_count() > before);
+        seq_check!(!sut.has_hazard());
+
+        seq_check_eq!(sut.prepare_power_off(), Ok(()));
+        sut.hw_power_off();
+        sut.console_dump_regs();
+        seq_check_eq!(sut.hw().off_access_count(), 0);
+        sut.hw_power_on();
+        seq_check_eq!(sut.reinit_after_power_on(), Ok(()));
+        seq_check_eq!(SmmuV2::console_cmd(&show_args, 0), 0);
+        let before_after_reinit = sut.hw().register_access_count();
+        sut.console_dump_regs();
+        seq_check!(sut.hw().register_access_count() > before_after_reinit);
+        seq_check!(!sut.has_hazard());
+        sut.destroy_smmu();
+    }
+
+    // 1d.6. Stage-2-only context banks (`IDR0.S2TS != 0 && IDR1.NUMS2CB != 0`) are refused in
+    // active modes without writing to hardware and accepted in `disabled` mode; `NUMS2CB != 0`
+    // without `IDR0.S2TS` is ignored by the architecture and succeeds.
+    {
+        let has_s2_cbs = SimHardwareConfig { nums2cb: 2, ..SimHardwareConfig::default() };
+        for mode in ["enforced", "passthru"] {
+            sut.reset_with_config(mode, has_s2_cbs);
+            let cr0 = sut.read_gr0_cr0();
+            seq_check_eq!(sut.create_smmu(), Err(Status::NOT_SUPPORTED));
+            seq_check_eq!(sut.read_gr0_cr0(), cr0);
+            seq_check!(!sut.has_hazard());
+            seq_check_eq!(sut.pmm_allocated_page_count(), 0);
+        }
+        sut.reset_with_config("disabled", has_s2_cbs);
+        seq_check_eq!(sut.create_smmu(), Ok(()));
+        seq_check!(!sut.has_hazard());
+        sut.destroy_smmu();
+
+        let nums2cb_without_s2ts =
+            SimHardwareConfig { nums2cb: 2, s2p: false, ..SimHardwareConfig::default() };
+        sut.reset_with_config("enforced", nums2cb_without_s2ts);
+        seq_check_eq!(sut.create_smmu(), Ok(()));
+        seq_check!(sut.verify_invariants());
+        seq_check!(!sut.has_hazard());
+        sut.destroy_smmu();
+    }
+
+    // 1d'''''. Hardware implementing fewer SMR ID/MASK bits than `IDR0.NUMSIDB` still accepts
+    // BTIs whose ID and mask fit in the implemented bits, including across a power-off/power-on
+    // replay (`SmmuV2Bti::power_replay`'s `check_smr_honored`).
+    {
+        let narrow_smr = SimHardwareConfig {
+            smr_implemented_mask: Some(0x00ff),
+            smr_implemented_id: Some(0x0fff),
+            ..SimHardwareConfig::default()
+        };
+        sut.reset_with_config("enforced", narrow_smr);
+        seq_check_eq!(sut.create_smmu(), Ok(()));
+        let Ok(bti) = sut.create_bti((0x0003 << 16) | 0x0440) else {
+            return false;
+        };
+        seq_check!(sut.verify_invariants());
+        seq_check_eq!(sut.prepare_power_off(), Ok(()));
+        sut.hw_power_off();
+        sut.hw_power_on();
+        seq_check_eq!(sut.reinit_after_power_on(), Ok(()));
+        seq_check!(sut.verify_invariants());
+        sut.drop_bti(bti);
+        sut.destroy_smmu();
+        seq_check!(!sut.has_hazard());
+
+        // `IDR2.OAS` too narrow to address all system PMM RAM (or reserved `OAS > 5`): refused in
+        // `enforced` and `passthru` modes without writing to hardware, accepted in `disabled`
+        // mode, and accepted when PMM RAM fits within `1 << oas_bits` (`64 GiB` for `oas == 1`).
+        for powered_at_boot in [true, false] {
+            let oas36 =
+                SimHardwareConfig { oas: 1, powered_at_boot, ..SimHardwareConfig::default() };
+            for mode in ["enforced", "passthru"] {
+                sut.reset_with_config(mode, oas36);
+                let cr0 = if powered_at_boot { Some(sut.read_gr0_cr0()) } else { None };
+                SmmuEnv::host_set_max_ram_paddr_exclusive(Some(1u64 << 37));
+                let res = sut.create_smmu();
+                SmmuEnv::host_set_max_ram_paddr_exclusive(None);
+                seq_check_eq!(res, Err(Status::NOT_SUPPORTED));
+                if let Some(cr0) = cr0 {
+                    seq_check_eq!(sut.read_gr0_cr0(), cr0);
+                } else {
+                    seq_check_eq!(sut.hw().off_access_count(), 0);
+                }
+                seq_check!(!sut.has_hazard());
+                seq_check_eq!(sut.pmm_allocated_page_count(), 0);
+            }
+            sut.reset_with_config("disabled", oas36);
+            SmmuEnv::host_set_max_ram_paddr_exclusive(Some(1u64 << 37));
+            let res_disabled = sut.create_smmu();
+            SmmuEnv::host_set_max_ram_paddr_exclusive(None);
+            seq_check_eq!(res_disabled, Ok(()));
+            sut.destroy_smmu();
+            seq_check!(!sut.has_hazard());
+
+            sut.reset_with_config("enforced", oas36);
+            SmmuEnv::host_set_max_ram_paddr_exclusive(Some(1u64 << 36));
+            let res_fit = sut.create_smmu();
+            SmmuEnv::host_set_max_ram_paddr_exclusive(None);
+            seq_check_eq!(res_fit, Ok(()));
+            sut.destroy_smmu();
+            seq_check!(!sut.has_hazard());
+        }
+
+        for powered_at_boot in [true, false] {
+            let reserved_oas =
+                SimHardwareConfig { oas: 6, powered_at_boot, ..SimHardwareConfig::default() };
+            for mode in ["enforced", "passthru"] {
+                sut.reset_with_config(mode, reserved_oas);
+                let cr0 = if powered_at_boot { Some(sut.read_gr0_cr0()) } else { None };
+                seq_check_eq!(sut.create_smmu(), Err(Status::NOT_SUPPORTED));
+                if let Some(cr0) = cr0 {
+                    seq_check_eq!(sut.read_gr0_cr0(), cr0);
+                } else {
+                    seq_check_eq!(sut.hw().off_access_count(), 0);
+                }
+                seq_check!(!sut.has_hazard());
+                seq_check_eq!(sut.pmm_allocated_page_count(), 0);
+            }
+            sut.reset_with_config("disabled", reserved_oas);
+            seq_check_eq!(sut.create_smmu(), Ok(()));
+            sut.destroy_smmu();
+            seq_check!(!sut.has_hazard());
+        }
+
+        // Also cover a higher 4-bit reserved `IDR2.OAS` encoding (`8`) and the 48-bit limit
+        // (`oas: 5`) when PMM RAM extends past `1 << 48`.
+        let reserved_oas8 = SimHardwareConfig { oas: 8, ..SimHardwareConfig::default() };
+        sut.reset_with_config("enforced", reserved_oas8);
+        let cr0 = sut.read_gr0_cr0();
+        seq_check_eq!(sut.create_smmu(), Err(Status::NOT_SUPPORTED));
+        seq_check_eq!(sut.read_gr0_cr0(), cr0);
+        seq_check!(!sut.has_hazard());
+        seq_check_eq!(sut.pmm_allocated_page_count(), 0);
+
+        let oas48 = SimHardwareConfig { oas: 5, ..SimHardwareConfig::default() };
+        sut.reset_with_config("enforced", oas48);
+        let cr0 = sut.read_gr0_cr0();
+        SmmuEnv::host_set_max_ram_paddr_exclusive(Some((1u64 << 48) + PAGE_SIZE));
+        let res48 = sut.create_smmu();
+        SmmuEnv::host_set_max_ram_paddr_exclusive(None);
+        seq_check_eq!(res48, Err(Status::NOT_SUPPORTED));
+        seq_check_eq!(sut.read_gr0_cr0(), cr0);
+        seq_check!(!sut.has_hazard());
+        seq_check_eq!(sut.pmm_allocated_page_count(), 0);
     }
 
     // 1e. Successful Init in Enforced mode: verify global TLBGSYNC, CR0, Fetch, and duplicate
@@ -264,6 +468,41 @@ pub fn run_designed_bootloader_adoption<S: SmmuV2UnderTest>(sut: &mut S) -> bool
 
         sut.destroy_smmu();
         seq_check!(sut.verify_invariants());
+        seq_check_eq!(sut.pmm_allocated_page_count(), 0);
+    }
+
+    // When `sCR0.CLIENTPD == 0` on entry and a handoff entry (`0x0077`) matches no valid stream
+    // match register group, `init` logs a warning and succeeds without adopting that stream.
+    for &mode_str in &["passthru", "enforced"] {
+        sut.reset_default(mode_str);
+        sut.preconfigure_bootloader_smrg(
+            0,
+            0x0042,
+            0x0000,
+            S2CR_TYPE_BYPASS,
+            0,
+            CBAR_TYPE_S1T_S2BYPASS,
+            false,
+            true,
+            false,
+        );
+
+        seq_check_eq!(sut.create_smmu_with_handoff(&[0x0042, 0x0077]), Ok(()));
+        seq_check!(sut.verify_invariants());
+        seq_check_eq!(
+            sut.translate_dma(0x0042, 0x1234_0000, IOMMU_FLAG_PERM_READ),
+            DmaTranslationResult::ok(0x1234_0000)
+        );
+        seq_check_eq!(
+            sut.translate_dma(0x0077, 0x1234_0000, IOMMU_FLAG_PERM_READ),
+            DmaTranslationResult::fault(DmaFaultType::UnmappedStream)
+        );
+        seq_check_eq!(sut.create_bti(0x0042), Err(Status::ALREADY_EXISTS));
+        let bti_77 = seq_try!(sut.create_bti(0x0077));
+        sut.drop_bti(bti_77);
+
+        sut.destroy_smmu();
+        seq_check!(!sut.has_hazard());
         seq_check_eq!(sut.pmm_allocated_page_count(), 0);
     }
 
@@ -677,6 +916,8 @@ pub fn run_designed_fetch_follows_instance_mode(sut: &mut RustSmmuV2Harness) -> 
     // behind an SMMU which is faulting every unmatched stream.
     sut.reset_default("disabled,0xa000000=enforced");
     seq_check_eq!(sut.create_smmu(), Ok(()));
+    // Descriptor length is validated unconditionally, even when SMMUs are disabled by default.
+    seq_check!(matches!(SmmuV2::fetch(&[0u8; 7]), Err(Status::INVALID_ARGS)));
     // `SmmuV2::fetch` masks the low 3 bits (`& !7u64`) for legacy `base_address | 1` descriptors,
     // while non-masked offsets (`| 8`) miss the instance and fall back to `Ok(None)` (`StubIommu`)
     // when disabled by default.
@@ -1473,7 +1714,12 @@ fn run_off_at_boot_scenario(
     );
     seq_check!(sut.translate_dma(u32::from(SID_A), iova, rw).is_ok());
     seq_check_eq!(sut.context_for_stream(u32::from(SID_A)).is_some(), true);
-    seq_check_eq!(sut.bti_aspace_size(bti_a), sut.spec_expected_bti_aspace_size());
+    let expected_aspace_size = if enforced {
+        1u64 << crate::arm_smmu::v2::registers::ubs_bits(cfg.ubs).unwrap().min(48)
+    } else {
+        u64::MAX
+    };
+    seq_check_eq!(sut.bti_aspace_size(bti_a), expected_aspace_size);
 
     // From here on it is an SMMU like any other.
     sut.bti_release_quarantine(bti_b);
@@ -1516,6 +1762,8 @@ pub fn run_designed_off_at_boot(sut: &mut RustSmmuV2Harness) -> bool {
         ("64KB register pages", SimHardwareConfig { pgshift_is_64k: true, ..base }),
         ("fewer stream ID bits", SimHardwareConfig { num_sid_bits: 10, ..base }),
         ("promised less than it has", SimHardwareConfig { promise_less: true, ..base }),
+        ("32-bit UBS", SimHardwareConfig { ubs: 0, ..base }),
+        ("36-bit UBS", SimHardwareConfig { ubs: 1, ..base }),
     ] {
         dprintf!(INFO, "[Backend: {}] off at boot: {}\n", sut.backend_name(), what);
         let ok = run_off_at_boot_scenario(sut, "enforced", cfg)
@@ -1661,16 +1909,23 @@ pub fn run_designed_off_at_boot(sut: &mut RustSmmuV2Harness) -> bool {
     true
 }
 
-/// Checks that an SMMU whose interrupt the interrupt controller will not configure is not
-/// created, and that nothing of the attempt is left behind.
+/// Checks that an SMMU whose interrupt configuration is unsupported or incomplete is refused
+/// cleanly without leaving state behind, and that valid edge configurations are accepted:
 ///
-/// An interrupt controller which takes active-high and rising-edge only (a GIC) refuses an SMMU
-/// interrupt described as active-low or falling-edge. The same boot data with a controller
-/// which takes it is fine.
+/// - An interrupt controller which takes active-high and rising-edge only (a GIC) refuses an SMMU
+///   interrupt described as active-low or falling-edge. The same boot data with a controller
+///   which takes it is fine.
+/// - Boot data with no context-bank interrupts (`irq_cnt == global_irq_cnt`) is refused in active
+///   modes before any register write, and accepted in `disabled` mode.
+/// - Boot data with zero global interrupts (`#global-interrupts = <0>`) and context interrupts
+///   present warns and succeeds, leaves `SMMU_sCR0.GFIE`/`GCFGFIE` cleared, and allows BTI use.
+/// - Boot data naming the same interrupt line more than once fails with `ALREADY_BOUND`, writes
+///   nothing to hardware, and rolls back all handlers registered before the duplicate line.
 pub fn run_designed_refused_interrupt_configuration(sut: &mut RustSmmuV2Harness) -> bool {
     use zbi::{ArmSmmuIrqFlags, DcfgArmSmmuV2Driver};
 
     use crate::arm_smmu::common::SmmuEnv;
+    use crate::arm_smmu::v2::registers::gr0::Cr0;
     dprintf!(INFO, "[Backend: {}] DesignedRefusedInterruptConfiguration\n", sut.backend_name());
     for flags in [ArmSmmuIrqFlags::ACTIVE_LOW, ArmSmmuIrqFlags::FALLING_EDGE] {
         // The first global interrupt, then the last context interrupt: the failure comes
@@ -1697,6 +1952,87 @@ pub fn run_designed_refused_interrupt_configuration(sut: &mut RustSmmuV2Harness)
             sut.destroy_smmu();
         }
     }
+
+    // Boot data with no context interrupt (`irq_cnt == global_irq_cnt`, including `0 == 0`) is
+    // refused in active modes before any register write, and accepted in `disabled` mode.
+    for zero_all in [false, true] {
+        for mode in ["enforced", "passthru"] {
+            sut.reset_default(mode);
+            let cr0 = sut.read_gr0_cr0();
+            let refused = sut.create_smmu_with_boot_data(|c| {
+                if zero_all {
+                    c.global_irq_cnt = 0;
+                }
+                c.irq_cnt = c.global_irq_cnt;
+            });
+            seq_check_eq!(refused, Err(Status::INVALID_ARGS));
+            seq_check_eq!(sut.read_gr0_cr0(), cr0);
+            seq_check!(!sut.has_hazard());
+            seq_check_eq!(sut.pmm_allocated_page_count(), 0);
+        }
+        sut.reset_default("disabled");
+        seq_check_eq!(
+            sut.create_smmu_with_boot_data(|c| {
+                if zero_all {
+                    c.global_irq_cnt = 0;
+                }
+                c.irq_cnt = c.global_irq_cnt;
+            }),
+            Ok(())
+        );
+        sut.destroy_smmu();
+    }
+
+    // `#global-interrupts = <0>` with context interrupts present warns and succeeds, and BTIs can
+    // still be created and used.
+    for mode in ["enforced", "passthru"] {
+        sut.reset_default(mode);
+        seq_check_eq!(
+            sut.create_smmu_with_boot_data(|c| {
+                let g = c.global_irq_cnt as usize;
+                c.irqs.copy_within(g..c.irq_cnt as usize, 0);
+                c.irq_cnt -= c.global_irq_cnt;
+                c.global_irq_cnt = 0;
+            }),
+            Ok(())
+        );
+        let cr0 = Cr0::from_value(sut.read_gr0_cr0());
+        seq_check_eq!(cr0.gfie(), 0);
+        seq_check_eq!(cr0.gcfgfie(), 0);
+        let bti = seq_try!(sut.create_bti(0x0042));
+        sut.drop_bti(bti);
+        seq_check!(sut.verify_invariants());
+        seq_check!(!sut.has_hazard());
+        sut.destroy_smmu();
+    }
+
+    // Boot data naming the same interrupt line more than once (last context interrupt sharing the
+    // first global interrupt's vector) fails with `ALREADY_BOUND`, writes nothing to hardware, and
+    // unregisters every handler registered before the failure so a subsequent `create` succeeds.
+    {
+        sut.reset_default("enforced");
+        let cr0 = sut.read_gr0_cr0();
+        let mut ctx_irq_cnt = 0u32;
+        let refused = sut.create_smmu_with_boot_data(|c| {
+            ctx_irq_cnt = c.irq_cnt - c.global_irq_cnt;
+            let last = c.irq_cnt as usize - 1;
+            c.irqs[last].num = c.irqs[0].num;
+        });
+        seq_check_eq!(refused, Err(Status::ALREADY_BOUND));
+        seq_check_eq!(sut.read_gr0_cr0(), cr0);
+        seq_check!(!sut.has_hazard());
+        seq_check_eq!(sut.pmm_allocated_page_count(), 0);
+        let global_irq = sut.global_irq_num();
+        seq_check!(!SmmuEnv::host_interrupt_mock_has_handler(global_irq));
+        for i in 0..ctx_irq_cnt {
+            seq_check!(!SmmuEnv::host_interrupt_mock_has_handler(sut.base_context_irq_num() + i));
+        }
+        seq_check_eq!(sut.create_smmu(), Ok(()));
+        seq_check!(sut.verify_invariants());
+        sut.destroy_smmu();
+        seq_check!(!sut.has_hazard());
+    }
+
     true
 }
 
@@ -2040,18 +2376,59 @@ pub fn run_promised_id_register_checks(_sut: &mut RustSmmuV2Harness) -> bool {
     seq_check!(with1(&|r| {
         r.set_numpagendxb(4);
     }));
+    // Stage-2-only context banks (`IDR0.S2TS != 0 && IDR1.NUMS2CB != 0`) fail the promised-ID
+    // check, whereas `NUMS2CB != 0` with `S2TS == 0` is architecturally ignored and succeeds.
+    {
+        let mut s2_i0 = i0;
+        s2_i0.set_s2ts(1);
+        let mut s2_i1 = i1;
+        s2_i1.set_nums2cb(2);
+        seq_check_eq!(
+            check_promised_id_registers(
+                promised,
+                [s2_i0.reg_value(), s2_i1.reg_value(), idr2, idr7]
+            ),
+            Err("it has stage-2-only context banks")
+        );
+        seq_check_eq!(
+            check_promised_id_registers(promised, [idr0, s2_i1.reg_value(), idr2, idr7]),
+            Ok(())
+        );
+    }
     // Whatever revision the implementation says it is, in `SMMU_IDR7`, makes no difference.
     for revision in [0x00, 0x10, 0x21, 0xff] {
         seq_check_eq!(check_promised_id_registers(promised, [idr0, idr1, idr2, revision]), Ok(()));
     }
     // A smaller output address size than promised (keeping `PTFSv8_4kB` set so we reach the OAS
-    // check rather than failing the 4KB format check).
+    // check rather than failing the 4KB format check), or a reserved `OAS > 5` encoding.
     let mut smaller_oas = Idr2::from_value(idr2);
     smaller_oas.set_oas(4);
     seq_check_eq!(
         check_promised_id_registers(promised, [idr0, idr1, smaller_oas.reg_value(), idr7]),
         Err("its output address size is smaller than promised")
     );
+    let mut reserved_oas = Idr2::from_value(idr2);
+    reserved_oas.set_oas(6);
+    seq_check_eq!(
+        check_promised_id_registers(promised, [idr0, idr1, reserved_oas.reg_value(), idr7]),
+        Err("its output address size encoding is reserved")
+    );
+    // Reserved `IDR2.UBS` encodings (`6..=14`) are rejected; valid encodings (`1` = 36 bits,
+    // `0xf` = 64 bits) are accepted.
+    let mut bad_ubs = Idr2::from_value(idr2);
+    bad_ubs.set_ubs(6);
+    seq_check_eq!(
+        check_promised_id_registers(promised, [idr0, idr1, bad_ubs.reg_value(), idr7]),
+        Err("its upstream bus size encoding is reserved")
+    );
+    for ok_ubs in [1u32, 0xf] {
+        let mut valid_ubs = Idr2::from_value(idr2);
+        valid_ubs.set_ubs(ok_ubs);
+        seq_check_eq!(
+            check_promised_id_registers(promised, [idr0, idr1, valid_ubs.reg_value(), idr7]),
+            Ok(())
+        );
+    }
     // Registers which read as nothing at all: not yet powered, or not yet out of reset.
     seq_check!(check_promised_id_registers(promised, [0, 0, 0, 0]).is_err());
     seq_check!(check_promised_id_registers(promised, [u32::MAX; 4]).is_err());
@@ -2149,5 +2526,397 @@ pub fn run_designed_privilege_forced(sut: &mut RustSmmuV2Harness) -> bool {
     sut.destroy_smmu();
     seq_check!(sut.verify_invariants());
     seq_check_eq!(sut.pmm_allocated_page_count(), 0);
+    true
+}
+
+/// Designed sequence: sizing stage-1 device address spaces and `TCR.T0SZ` from `IDR2.UBS` across
+/// 3-level (`ubs = 0, 1`) and 4-level (`ubs = 2, 5, 0xf`) walks, reserved `UBS` rejection, and
+/// off-at-boot provisional 32-bit (`4 GiB`) cap / non-panic exhaustion / expansion on first
+/// power-on.
+pub fn run_designed_ubs_address_space(sut: &mut RustSmmuV2Harness) -> bool {
+    dprintf!(INFO, "[Backend: {}] DesignedUbsAddressSpace\n", sut.backend_name());
+    let rw = IOMMU_FLAG_PERM_READ | IOMMU_FLAG_PERM_WRITE;
+    const SID: u16 = 0x33;
+
+    // 1. Reserved `IDR2.UBS` (`6..=14`) is refused in active modes without writing to hardware,
+    // and accepted in `disabled` mode.
+    for ubs in [6u32, 14] {
+        let cfg = SimHardwareConfig { ubs, ..SimHardwareConfig::default() };
+        for mode in ["enforced", "passthru"] {
+            sut.reset_with_config(mode, cfg);
+            let cr0 = sut.read_gr0_cr0();
+            seq_check_eq!(sut.create_smmu(), Err(Status::NOT_SUPPORTED));
+            seq_check_eq!(sut.read_gr0_cr0(), cr0);
+            seq_check!(!sut.has_hazard());
+            seq_check_eq!(sut.pmm_allocated_page_count(), 0);
+        }
+        sut.reset_with_config("disabled", cfg);
+        seq_check_eq!(sut.create_smmu(), Ok(()));
+        sut.destroy_smmu();
+    }
+
+    // 2. Powered-at-boot instances across `UBS` = 0 (32-bit, 3-level), 1 (36-bit, 3-level),
+    // 2 (40-bit, 4-level), 5 (48-bit, 4-level), and 0xf (64-bit bus capped at 48-bit, 4-level).
+    for (ubs, expected_bits) in [(0u32, 32u32), (1, 36), (2, 40), (5, 48), (0xf, 48)] {
+        let expected_t0sz = 64 - expected_bits;
+        let expected_size = 1u64 << expected_bits;
+        let expected_tables_for_1_page = if expected_bits <= 39 { 3usize } else { 4usize };
+
+        sut.reset_with_config(
+            "enforced",
+            SimHardwareConfig { ubs, ..SimHardwareConfig::default() },
+        );
+        seq_check_eq!(sut.create_smmu(), Ok(()));
+        let pages_after_init = sut.pmm_allocated_page_count();
+        let Ok(bti) = sut.create_bti(SID as u64) else {
+            return false;
+        };
+        let Some(cb_ndx) = sut.context_for_stream(u32::from(SID)) else {
+            return false;
+        };
+        seq_check_eq!(sut.read_cb_tcr(cb_ndx) & 0x3f, expected_t0sz);
+        seq_check_eq!(sut.bti_aspace_size(bti), expected_size);
+
+        let Ok(pmt) = sut.bti_map_contiguous(bti, 0x8000_0000, 1, 0, PAGE_SIZE, rw, true) else {
+            return false;
+        };
+        // Verify 3-level walk allocates 3 table pages (`L1`, `L2`, `L3`) rather than 4.
+        seq_check_eq!(
+            sut.pmm_allocated_page_count(),
+            pages_after_init + expected_tables_for_1_page
+        );
+        let Ok(addr) = sut.pmt_query_address(pmt, 0, PAGE_SIZE_USIZE) else {
+            return false;
+        };
+        seq_check_eq!(
+            sut.translate_dma(u32::from(SID), addr.device_vaddr + 0x40, rw),
+            DmaTranslationResult::ok(0x8000_0040)
+        );
+        // Any DMA address at or above `expected_size` faults without hazard, and
+        // `SmmuV2Bti::create_aspace(expected_bits)` bounds IOVAs strictly below `expected_size`.
+        seq_check_eq!(
+            sut.translate_dma(u32::from(SID), expected_size, rw).fault,
+            DmaFaultType::TranslationFault
+        );
+        {
+            use crate::arm_smmu::common::{DeviceAspace, NoOpTlbInvalidator};
+            struct ProbeAspaceGuard(kalloc::Box<DeviceAspace>);
+            impl Drop for ProbeAspaceGuard {
+                fn drop(&mut self) {
+                    self.0.free_translation_tables(&mut NoOpTlbInvalidator);
+                }
+            }
+            let Ok(probe_aspace) =
+                crate::arm_smmu::v2::smmu_bti::SmmuV2Bti::create_aspace(expected_bits)
+            else {
+                return false;
+            };
+            let mut probe_aspace = ProbeAspaceGuard(probe_aspace);
+            seq_check_eq!(probe_aspace.0.last_valid_address(), expected_size - 1);
+            let one_page_vmo = crate::arm_smmu::common::SmmuPinnedVmo::new_contiguous_with_offset(
+                0x9000_0000,
+                1,
+                0,
+                PAGE_SIZE,
+            );
+            seq_check_eq!(
+                probe_aspace
+                    .0
+                    .map(&one_page_vmo, rw, &mut NoOpTlbInvalidator, Some(expected_size))
+                    .err(),
+                Some(Status::INVALID_ARGS)
+            );
+        }
+        seq_check!(sut.verify_invariants());
+        sut.pmt_unpin_and_drop(pmt);
+        sut.drop_bti(bti);
+        sut.destroy_smmu();
+        seq_check!(!sut.has_hazard());
+        seq_check_eq!(sut.pmm_allocated_page_count(), 0);
+    }
+
+    // 3. Off-at-boot provisional 32-bit (`4 GiB`) cap: pins exceeding 4 GiB fail cleanly with
+    // `NOT_FOUND` (no panic on first power-on), BTIs dropped while still unprobed clean up
+    // without leaking, and first `reinit_after_power_on` finalizes `TCR.T0SZ`, `aspace_size`, and
+    // root table level (`L0 -> L1` for 32/36-bit, `L0` kept for 48-bit).
+    for (ubs, expected_bits) in [(0u32, 32u32), (1, 36), (5, 48)] {
+        let expected_t0sz = 64 - expected_bits;
+        let expected_size = 1u64 << expected_bits;
+        let expected_tables_for_1_page = if expected_bits <= 39 { 3usize } else { 4usize };
+        let cfg = SimHardwareConfig { powered_at_boot: false, ubs, ..SimHardwareConfig::default() };
+        sut.reset_with_config("enforced", cfg);
+        seq_check_eq!(sut.create_smmu(), Ok(()));
+        let pages_after_init = sut.pmm_allocated_page_count();
+
+        // A BTI created and dropped before first power-on releases its provisional cap cleanly.
+        let Ok(ephemeral) = sut.create_bti((SID + 1) as u64) else {
+            return false;
+        };
+        seq_check_eq!(sut.bti_aspace_size(ephemeral), 1u64 << 32);
+        sut.drop_bti(ephemeral);
+        seq_check_eq!(sut.pmm_allocated_page_count(), pages_after_init);
+
+        let Ok(bti) = sut.create_bti(SID as u64) else {
+            return false;
+        };
+        seq_check_eq!(sut.bti_aspace_size(bti), 1u64 << 32);
+        // Pinning >= 4 GiB while unprobed fails cleanly with `NOT_FOUND` instead of allocating
+        // above 4 GiB and panicking on first power-on.
+        seq_check_eq!(
+            sut.bti_map_contiguous(bti, 0x8000_0000, 1 << 20, 0, 1u64 << 32, rw, true),
+            Err(Status::NOT_FOUND)
+        );
+        let Ok(pmt) = sut.bti_map_contiguous(bti, 0x8000_0000, 1, 0, PAGE_SIZE, rw, true) else {
+            return false;
+        };
+        // Provisional space uses a 4-level (`L0`) root before first probe.
+        seq_check_eq!(sut.pmm_allocated_page_count(), pages_after_init + 4);
+        seq_check_eq!(sut.hw().off_access_count(), 0);
+
+        sut.hw_power_on();
+        seq_check_eq!(sut.reinit_after_power_on(), Ok(()));
+        let Some(cb_ndx) = sut.context_for_stream(u32::from(SID)) else {
+            return false;
+        };
+        seq_check_eq!(sut.read_cb_tcr(cb_ndx) & 0x3f, expected_t0sz);
+        seq_check_eq!(sut.bti_aspace_size(bti), expected_size);
+        // On `expected_bits <= 39`, `old_root` was returned to `bti`'s `PageCache` (which retains
+        // up to `DEFAULT_MAX_PAGE_CACHE_ENTRIES = 4` pages), so total PMM pages stay at `+4`.
+        seq_check_eq!(sut.pmm_allocated_page_count(), pages_after_init + 4);
+        // A new BTI created after first power-on uses `actual_bits` directly (3 table pages for
+        // `<= 39`-bit, 4 for `48`-bit).
+        let pages_before_bti2 = sut.pmm_allocated_page_count();
+        let Ok(bti2) = sut.create_bti((SID + 2) as u64) else {
+            return false;
+        };
+        let Ok(pmt2) = sut.bti_map_contiguous(bti2, 0x8100_0000, 1, 0, PAGE_SIZE, rw, true) else {
+            return false;
+        };
+        seq_check_eq!(sut.bti_aspace_size(bti2), expected_size);
+        seq_check_eq!(
+            sut.pmm_allocated_page_count(),
+            pages_before_bti2 + expected_tables_for_1_page
+        );
+        sut.pmt_unpin_and_drop(pmt2);
+        sut.drop_bti(bti2);
+        let Ok(addr) = sut.pmt_query_address(pmt, 0, PAGE_SIZE_USIZE) else {
+            return false;
+        };
+        seq_check_eq!(
+            sut.translate_dma(u32::from(SID), addr.device_vaddr + 0x20, rw),
+            DmaTranslationResult::ok(0x8000_0020)
+        );
+        seq_check!(sut.verify_invariants());
+        sut.pmt_unpin_and_drop(pmt);
+        sut.drop_bti(bti);
+        sut.destroy_smmu();
+        seq_check!(!sut.has_hazard());
+        seq_check_eq!(sut.pmm_allocated_page_count(), 0);
+    }
+    true
+}
+
+/// Exercises Arm CoreLink MMU-500 `SMMU_sACR.CACHE_LOCK` (bit 26) and `SMMU_CBn_ACTLR.CPRE`
+/// (bit 1) read-modify-write handling across powered-at-boot, `r1p1`, off-at-boot, read-only
+/// `CACHE_LOCK`, and non-MMU-500 configurations.
+pub fn run_designed_mmu500_cpre_errata(sut: &mut RustSmmuV2Harness) -> bool {
+    dprintf!(INFO, "[Backend: {}] DesignedMmu500CpreErrata\n", sut.backend_name());
+    let rw = IOMMU_FLAG_PERM_READ | IOMMU_FLAG_PERM_WRITE;
+
+    // 1. `mmu500: true, major_version: 2` powered at boot with an adopted handoff bank (`CB2`),
+    // firmware-owned banks (`CB6..CB7`), and a translating BTI.
+    {
+        const SID_ADOPTED: u16 = 0x0050;
+        const SID_BTI: u16 = 0x0101;
+        let cfg = SimHardwareConfig {
+            mmu500: true,
+            major_version: 2,
+            os_num_cb: Some(6),
+            ..SimHardwareConfig::default()
+        };
+        sut.reset_with_config("enforced", cfg);
+        sut.preconfigure_bootloader_smrg(
+            1,
+            SID_ADOPTED,
+            0x0000,
+            S2CR_TYPE_TRANSLATION,
+            2,
+            CBAR_TYPE_S1T_S2BYPASS,
+            false,
+            true,
+            true,
+        );
+        seq_check_eq!(sut.create_smmu_with_handoff(&[u32::from(SID_ADOPTED)]), Ok(()));
+
+        let Ok(bti) = sut.create_bti(u64::from(SID_BTI)) else {
+            return false;
+        };
+        let Ok(pmt) = sut.bti_map_contiguous(bti, 0x8000_0000, 1, 0, PAGE_SIZE, rw, true) else {
+            return false;
+        };
+        let Ok(addr) = sut.pmt_query_address(pmt, 0, PAGE_SIZE_USIZE) else {
+            return false;
+        };
+
+        for cycle in 0..2 {
+            if cycle == 1 {
+                seq_check_eq!(sut.prepare_power_off(), Ok(()));
+                sut.hw_power_off();
+                sut.hw_power_on();
+                seq_check_eq!(sut.reinit_after_power_on(), Ok(()));
+            }
+            // `sACR`: `CACHE_LOCK` (bit 26) cleared, firmware bypass-TLB bits (`0x700`) preserved.
+            seq_check_eq!(sut.hw().peek_gr0_acr(), 0x0000_0700);
+            // Non-adopted OS banks (`0, 1, 3, 4, 5`): `CPRE` cleared, `CMTLB` preserved (`0x1`).
+            for cb in [0u32, 1, 3, 4, 5] {
+                seq_check_eq!(sut.hw().peek_cb(cb, 0x004), 0x0000_0001);
+            }
+            // Adopted handoff bank (`CB2`): untouched (`0x3`).
+            seq_check_eq!(sut.hw().peek_cb(2, 0x004), 0x0000_0003);
+            // Firmware-owned banks (`CB6..CB7`): untouched (`FIRMWARE_ACTLR`).
+            seq_check!(sut.hw().firmware_registers_untouched());
+            seq_check_eq!(
+                sut.translate_dma(u32::from(SID_BTI), addr.device_vaddr + 0x20, rw),
+                DmaTranslationResult::ok(0x8000_0020)
+            );
+            seq_check_eq!(
+                sut.translate_dma(u32::from(SID_ADOPTED), 0x4000_0000, rw),
+                DmaTranslationResult::ok(0x4000_0000)
+            );
+            seq_check!(sut.verify_invariants());
+        }
+
+        sut.pmt_unpin_and_drop(pmt);
+        sut.drop_bti(bti);
+        sut.destroy_smmu();
+        seq_check!(!sut.has_hazard());
+        seq_check_eq!(sut.pmm_allocated_page_count(), 0);
+    }
+
+    // 2. `mmu500: true, major_version: 1` (`r1p1`): `sACR` is not written (`CACHE_LOCK` was added
+    // in `r2p0`), while `ACTLR.CPRE` is cleared on OS banks.
+    {
+        let cfg =
+            SimHardwareConfig { mmu500: true, major_version: 1, ..SimHardwareConfig::default() };
+        sut.reset_with_config("enforced", cfg);
+        seq_check_eq!(sut.create_smmu(), Ok(()));
+        seq_check_eq!(sut.hw().acr_write_count(), 0);
+        for cb in 0..8u32 {
+            seq_check_eq!(sut.hw().peek_cb(cb, 0x004), 0x0000_0001);
+        }
+        let Ok(bti) = sut.create_bti(0x102) else {
+            return false;
+        };
+        let Ok(pmt) = sut.bti_map_contiguous(bti, 0x8001_0000, 1, 0, PAGE_SIZE, rw, true) else {
+            return false;
+        };
+        let Ok(addr) = sut.pmt_query_address(pmt, 0, PAGE_SIZE_USIZE) else {
+            return false;
+        };
+        seq_check_eq!(
+            sut.translate_dma(0x102, addr.device_vaddr, rw),
+            DmaTranslationResult::ok(0x8001_0000)
+        );
+        seq_check!(sut.verify_invariants());
+        sut.pmt_unpin_and_drop(pmt);
+        sut.drop_bti(bti);
+        sut.destroy_smmu();
+        seq_check!(!sut.has_hazard());
+    }
+
+    // 3. `mmu500: true, powered_at_boot: false` with a BTI created and mapped before first
+    // power-on: zero hardware accesses while off, then seeded from post-reset hardware on first
+    // `reinit_after_power_on` and preserved across a second power cycle.
+    {
+        let cfg = SimHardwareConfig {
+            mmu500: true,
+            powered_at_boot: false,
+            ..SimHardwareConfig::default()
+        };
+        sut.reset_with_config("enforced", cfg);
+        seq_check_eq!(sut.create_smmu(), Ok(()));
+        let Ok(bti) = sut.create_bti(0x103) else {
+            return false;
+        };
+        let Ok(pmt) = sut.bti_map_contiguous(bti, 0x8002_0000, 1, 0, PAGE_SIZE, rw, true) else {
+            return false;
+        };
+        let Ok(addr) = sut.pmt_query_address(pmt, 0, PAGE_SIZE_USIZE) else {
+            return false;
+        };
+        seq_check_eq!(sut.hw().off_access_count(), 0);
+
+        for cycle in 0..2 {
+            if cycle == 1 {
+                seq_check_eq!(sut.prepare_power_off(), Ok(()));
+                sut.hw_power_off();
+            }
+            sut.hw_power_on();
+            seq_check_eq!(sut.reinit_after_power_on(), Ok(()));
+            seq_check_eq!(sut.hw().peek_gr0_acr(), 0xdead_001c & !(1 << 26));
+            for cb in 0..8u32 {
+                seq_check_eq!(sut.hw().peek_cb(cb, 0x004), (0x5a5a_0003 | (cb << 2)) & !(1 << 1));
+            }
+            seq_check_eq!(
+                sut.translate_dma(0x103, addr.device_vaddr, rw),
+                DmaTranslationResult::ok(0x8002_0000)
+            );
+            seq_check!(sut.verify_invariants());
+        }
+
+        sut.pmt_unpin_and_drop(pmt);
+        sut.drop_bti(bti);
+        sut.destroy_smmu();
+        seq_check!(!sut.has_hazard());
+    }
+
+    // 4. `mmu500: true, acr_cache_lock_ro: true`: Secure firmware kept `SMMU_SACR.CACHE_LOCK` set;
+    // `init` logs the difference without failing, records no hazard, and translates DMA.
+    {
+        let cfg = SimHardwareConfig {
+            mmu500: true,
+            acr_cache_lock_ro: true,
+            ..SimHardwareConfig::default()
+        };
+        sut.reset_with_config("enforced", cfg);
+        seq_check_eq!(sut.create_smmu(), Ok(()));
+        seq_check_eq!(sut.hw().peek_gr0_acr() & (1 << 26), 1 << 26);
+        seq_check_eq!(sut.hw().peek_cb(0, 0x004), 0x0000_0003);
+        let Ok(bti) = sut.create_bti(0x104) else {
+            return false;
+        };
+        let Ok(pmt) = sut.bti_map_contiguous(bti, 0x8003_0000, 1, 0, PAGE_SIZE, rw, true) else {
+            return false;
+        };
+        let Ok(addr) = sut.pmt_query_address(pmt, 0, PAGE_SIZE_USIZE) else {
+            return false;
+        };
+        seq_check_eq!(
+            sut.translate_dma(0x104, addr.device_vaddr, rw),
+            DmaTranslationResult::ok(0x8003_0000)
+        );
+        seq_check!(!sut.has_hazard());
+        sut.pmt_unpin_and_drop(pmt);
+        sut.drop_bti(bti);
+        sut.destroy_smmu();
+        seq_check!(!sut.has_hazard());
+    }
+
+    // 5. `mmu500: false`: neither `sACR` nor `ACTLR` is read or written before `prepare_power_off`.
+    {
+        sut.reset_with_config("enforced", SimHardwareConfig::default());
+        seq_check_eq!(sut.create_smmu(), Ok(()));
+        let Ok(bti) = sut.create_bti(0x105) else {
+            return false;
+        };
+        seq_check_eq!(sut.hw().acr_write_count(), 0);
+        seq_check_eq!(sut.hw().inherit_only_reads(), 0);
+        seq_check!(sut.verify_invariants());
+        sut.drop_bti(bti);
+        sut.destroy_smmu();
+        seq_check!(!sut.has_hazard());
+        seq_check_eq!(sut.pmm_allocated_page_count(), 0);
+    }
+
     true
 }

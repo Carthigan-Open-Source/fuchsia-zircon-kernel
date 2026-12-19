@@ -46,6 +46,8 @@ const TABLE_HIER_ATTR_MASK: u64 = 0x1f << 59;
 const PAGE_ENTRY_BIT: u64 = 1 << 1;
 /// Leaf descriptor bits [7:6]: `AP[2:1]`.
 const LEAF_AP_SHIFT: u32 = 6;
+/// Leaf descriptor bits [9:8]: shareability (`SH`), Inner Shareable (`0b11`).
+const LEAF_SH_MASK: u64 = 0b11 << 8;
 /// Leaf descriptor bit 10: Access Flag.
 const PAGE_ENTRY_ACCESS_FLAG_BIT: u64 = 1 << 10;
 /// Leaf descriptor bit 51: Dirty Bit Modifier.
@@ -421,6 +423,15 @@ impl SimPhysMem {
         SmmuEnv::host_pmm_read_poc_dram64(pa)
     }
 
+    /// Reads an entire 4 KiB page (512 64-bit words) from PoC DRAM at page-aligned `page_pa`.
+    #[inline]
+    pub fn read_poc_dram_page(
+        &self,
+        page_pa: u64,
+    ) -> Option<[u64; crate::arm_smmu::common::PAGE_SIZE_USIZE / 8]> {
+        SmmuEnv::host_pmm_read_poc_dram_page(page_pa)
+    }
+
     /// Reads a 64-bit word from the CPU L1/L2 cache view at physical address `pa`.
     #[inline]
     pub fn read_cpu_cache64(&self, pa: u64) -> Option<u64> {
@@ -716,6 +727,19 @@ impl fmt::Debug for SimStage1TlbAndPwc {
     }
 }
 
+/// Returns the architectural VMSAv8-64 4 KiB granule start level (`0` for `16..=24`, `1` for
+/// `25..=33`), or `None` for `T0SZ` values outside `16..=33`.
+#[inline]
+const fn t0sz_start_level(t0sz: u32) -> Option<u32> {
+    if t0sz >= 16 && t0sz <= 24 {
+        Some(0)
+    } else if t0sz >= 25 && t0sz <= 33 {
+        Some(1)
+    } else {
+        None
+    }
+}
+
 impl SimStage1TlbAndPwc {
     /// Initializes a zeroed [`SimStage1TlbAndPwc`] in place at `ptr`.
     ///
@@ -848,12 +872,13 @@ impl SimStage1TlbAndPwc {
         }
         self.cbs[idx] = cfg;
         if cfg.va64 && cfg.ttbr0_paddr != 0 {
+            let root_level = t0sz_start_level(cfg.t0sz).unwrap_or(0);
             if cfg.enabled && !cfg.epd0 {
                 self.walk_gen = self.walk_gen.wrapping_add(1);
-                self.track_table(cfg.ttbr0_paddr, cfg.vmid, cfg.asid, cb_idx, 0, 0);
+                self.track_table(cfg.ttbr0_paddr, cfg.vmid, cfg.asid, cb_idx, root_level, 0);
                 self.speculative_walk_cb(phys_mem, cb_idx);
             } else if cfg.track_disabled_root && phys_mem.is_page_allocated(cfg.ttbr0_paddr) {
-                self.track_table(cfg.ttbr0_paddr, cfg.vmid, cfg.asid, cb_idx, 0, 0);
+                self.track_table(cfg.ttbr0_paddr, cfg.vmid, cfg.asid, cb_idx, root_level, 0);
             }
         }
     }
@@ -1275,6 +1300,13 @@ impl SimStage1TlbAndPwc {
                     page_pa, entry_idx, new_val
                 ));
             }
+            if (new_val & LEAF_SH_MASK) != LEAF_SH_MASK {
+                self.record_hazard_fmt(format_args!(
+                    "Valid leaf PTE written with SH != 0b11 (translated DMA would not be Inner \
+                     Shareable) [table {:#x} index {}: new {:#x}]",
+                    page_pa, entry_idx, new_val
+                ));
+            }
         }
 
         let pa = page_pa + (entry_idx as u64) * 8;
@@ -1525,19 +1557,17 @@ impl SimStage1TlbAndPwc {
         if cfg.ttbr0_paddr == 0 {
             return DmaTranslationResult::fault(DmaFaultType::TranslationFault);
         }
-        // Check `TCR.T0SZ`: this 4-level Level-0 walker models VMSAv8-64 4KB input spaces with
-        // `16 <= T0SZ <= 24` (`2^(64 - T0SZ)` bytes). Outside `16..=24`, hardware either starts
-        // walking at Level 1/2 (`25..=39`) or faults `T0SZ` (`< 16` or `> 39` without LPA2) as a
-        // Level-0 Translation Fault before any descriptor walk begins, so report a model hazard if
-        // a translating context uses an unsupported `T0SZ`.
-        if !(16..=24).contains(&cfg.t0sz) {
+        // Check `TCR.T0SZ`: this 3/4-level walker models VMSAv8-64 4KB input spaces with
+        // `16 <= T0SZ <= 33` (`2^(64 - T0SZ)` bytes: Level 0 start for `16..=24`, Level 1 start
+        // for `25..=33`). Report a model hazard if a translating context uses an unsupported `T0SZ`.
+        let Some(start_level) = t0sz_start_level(cfg.t0sz) else {
             self.record_hazard_fmt(format_args!(
-                "Translating context configured with unsupported T0SZ {} (4-level 4KB walker \
-                 requires 16..=24) [cb {} iova {:#x}]",
+                "Translating context configured with unsupported T0SZ {} (3/4-level 4KB walker \
+                 requires 16..=33) [cb {} iova {:#x}]",
                 cfg.t0sz, cb_idx, iova
             ));
             return DmaTranslationResult::fault(DmaFaultType::TranslationFault);
-        }
+        };
         if (iova >> (64 - cfg.t0sz)) != 0 {
             // Outside the lower region. Addresses in the upper region are resolved through a
             // second root unless that is disabled, and the model has no second root.
@@ -1565,7 +1595,7 @@ impl SimStage1TlbAndPwc {
         let asid = cfg.asid;
 
         let mut table_pa = cfg.ttbr0_paddr;
-        for level in 0..4u32 {
+        for level in start_level..4u32 {
             self.last_walk_level = level;
             let prefix = level_prefix(iova_page, level);
             let slot_idx = (iova_page >> level_shift(level)) & 0x1ff;
@@ -1729,10 +1759,10 @@ impl SimStage1TlbAndPwc {
                     cb_idx, cb.tg0
                 ));
             }
-            if !(16..=24).contains(&cb.t0sz) {
+            if t0sz_start_level(cb.t0sz).is_none() {
                 self.record_hazard_fmt(format_args!(
-                    "Context {cb_idx} is translating with unsupported T0SZ={} (4-level 4KB walker \
-                     requires 16..=24)",
+                    "Context {cb_idx} is translating with unsupported T0SZ={} (3/4-level 4KB \
+                     walker requires 16..=33)",
                     cb.t0sz
                 ));
             }
@@ -1788,15 +1818,16 @@ impl SimStage1TlbAndPwc {
                 && cb.va64
                 && !cb.epd0
                 && cb.ttbr0_paddr != 0
-                && (16..=24).contains(&cb.t0sz)
+                && t0sz_start_level(cb.t0sz).is_some()
                 && cb.vmid == vmid
                 && cb.asid == asid
         })?;
-        if iova >= (1u64 << (64 - cb.t0sz)) {
+        let start_level = t0sz_start_level(cb.t0sz)?;
+        if level < start_level || iova >= (1u64 << (64 - cb.t0sz)) {
             return None;
         }
         let mut table_pa = cb.ttbr0_paddr;
-        for l in 0..=level {
+        for l in start_level..=level {
             let idx = (iova >> level_shift(l)) & 0x1ff;
             let pte = phys_mem.read_poc_dram64(table_pa + idx * 8)?;
             if l == level {
@@ -1824,15 +1855,25 @@ impl SimStage1TlbAndPwc {
         if !cfg.enabled || !cfg.va64 || cfg.epd0 || cfg.ttbr0_paddr == 0 {
             return;
         }
-        if !(16..=24).contains(&cfg.t0sz) {
+        let Some(start_level) = t0sz_start_level(cfg.t0sz) else {
             self.record_hazard_fmt(format_args!(
-                "Translating context configured with unsupported T0SZ {} (4-level 4KB walker \
-                 requires 16..=24) [cb {}]",
+                "Translating context configured with unsupported T0SZ {} (3/4-level 4KB walker \
+                 requires 16..=33) [cb {}]",
                 cfg.t0sz, cb_idx
             ));
             return;
-        }
-        self.speculative_walk_table(phys_mem, cfg.vmid, cfg.asid, cb_idx, cfg.ttbr0_paddr, 0, 0);
+        };
+        let max_iova_excl = 1u64 << (64 - cfg.t0sz);
+        self.speculative_walk_table(
+            phys_mem,
+            cfg.vmid,
+            cfg.asid,
+            cb_idx,
+            cfg.ttbr0_paddr,
+            start_level,
+            0,
+            max_iova_excl,
+        );
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1845,25 +1886,35 @@ impl SimStage1TlbAndPwc {
         table_pa: u64,
         level: u32,
         base_iova: u64,
+        max_iova_excl: u64,
     ) {
         // A table descriptor that is valid in PoC DRAM but points at memory which is not an
         // allocated page means hardware can walk freed (or never-owned) memory.
-        if phys_mem.read_poc_dram64(table_pa).is_none() {
+        let Some(entries) = phys_mem.read_poc_dram_page(table_pa) else {
             self.record_hazard_fmt(format_args!(
                 "Speculative walk reached unallocated table page {:#x} [asid {:#x} level {} base \
                  iova {:#x}]",
                 table_pa, asid, level, base_iova
             ));
             return;
-        }
+        };
 
         self.track_table(table_pa, vmid, asid, cb_idx, level, base_iova);
         let shift = level_shift(level);
 
-        for idx in 0..512u64 {
-            let Some(pte) = phys_mem.read_poc_dram64(table_pa + idx * 8) else {
-                return;
-            };
+        for (idx_usize, &pte) in entries.iter().enumerate() {
+            let idx = idx_usize as u64;
+            let entry_iova = base_iova + (idx << shift);
+            if entry_iova >= max_iova_excl {
+                if pte != 0 {
+                    self.record_hazard_fmt(format_args!(
+                        "Speculative walk found non-zero PTE outside T0SZ input range [asid {:#x} \
+                         table {:#x} level {} index {} iova {:#x} >= {:#x}: pte {:#x}]",
+                        asid, table_pa, level, idx, entry_iova, max_iova_excl, pte
+                    ));
+                }
+                continue;
+            }
             if (pte & VALID_ENTRY_BIT) == 0 {
                 if pte != 0 {
                     self.record_hazard_fmt(format_args!(
@@ -1874,7 +1925,6 @@ impl SimStage1TlbAndPwc {
                 }
                 continue;
             }
-            let entry_iova = base_iova + (idx << shift);
 
             // Hardware may load any valid descriptor it can reach. A second, different version
             // for the same `(vmid, asid, level, iova)` means an earlier one was never invalidated.
@@ -1915,6 +1965,7 @@ impl SimStage1TlbAndPwc {
                     get_table_entry_paddr(pte),
                     level + 1,
                     entry_iova,
+                    max_iova_excl,
                 );
             } else if (pte & PAGE_ENTRY_BIT) == 0 {
                 self.record_hazard_fmt(format_args!(
@@ -1934,6 +1985,13 @@ impl SimStage1TlbAndPwc {
                     self.record_hazard_fmt(format_args!(
                         "Speculative walk found valid leaf PTE with DBM=1 [asid {:#x} table {:#x} \
                          index {}: pte {:#x}]",
+                        asid, table_pa, idx, pte
+                    ));
+                }
+                if (pte & LEAF_SH_MASK) != LEAF_SH_MASK {
+                    self.record_hazard_fmt(format_args!(
+                        "Speculative walk found valid leaf PTE with SH != 0b11 [asid {:#x} table \
+                         {:#x} index {}: pte {:#x}]",
                         asid, table_pa, idx, pte
                     ));
                 }

@@ -30,8 +30,9 @@ use super::context_table::{ContextTable, MAX_CONTEXTS};
 use super::event_queue::EventQueue;
 use super::registers::page1::EventqProd;
 use super::registers::{
-    CMDQ_ERR_ILL, CmdqProd, Cr0, Cr0Ack, EventqIrqCfg0, Gbpa, GerrorIrqCfg0, IrqCtrl, IrqCtrlAck,
-    SMMU_V3_PAGE1_OFFSET, SMMU_V3_REG_PAGE_SIZE, SmmuMmio, StrtabBase,
+    CMDQ_ERR_ILL, CmdqProd, Cr0, Cr0Ack, EventqIrqCfg0, EventqIrqCfg1, EventqIrqCfg2, Gbpa,
+    GerrorIrqCfg0, GerrorIrqCfg1, GerrorIrqCfg2, IRQ_CFG2_MEMATTR_DEVICE_NGNRNE, IrqCtrl,
+    IrqCtrlAck, SMMU_V3_PAGE1_OFFSET, SMMU_V3_REG_PAGE_SIZE, SmmuMmio, StrtabBase,
 };
 use super::smmu::{EVENT_RING_SIZE, SmmuV3};
 use super::smmu_bti::SmmuV3Bti;
@@ -54,7 +55,7 @@ use crate::arm_smmu::common::env::{HwStructKind, SmmuEnv, SmmuPinnedVmo, TableCa
 use crate::arm_smmu::common::test_model::sequences::{self, seq_check, seq_check_eq};
 use crate::arm_smmu::common::test_model::{DmaFaultType, DmaTranslationResult, SmmuUnderTest};
 use crate::arm_smmu::common::vmsav8_64::{
-    PAGE_ENTRY_NOT_GLOBAL_BIT, make_page_entry, make_table_entry, write_pte,
+    PAGE_ENTRY_NOT_GLOBAL_BIT, PAGE_ENTRY_SH_INNER, make_page_entry, make_table_entry, write_pte,
 };
 
 // ============================================================================
@@ -144,6 +145,15 @@ impl RawFixture {
         while Cr0Ack::read_from(&self.page0).reg_value() != cr0.reg_value() {
             spins += 1;
             assert!(spins < 10_000, "SMMU_CR0ACK did not match SMMU_CR0");
+        }
+    }
+
+    fn write_irq_ctrl(&self, mut irq_ctrl: IrqCtrl) {
+        irq_ctrl.write_to(&self.page0);
+        let mut spins = 0u32;
+        while IrqCtrlAck::read_from(&self.page0).reg_value() != irq_ctrl.reg_value() {
+            spins += 1;
+            assert!(spins < 10_000, "SMMU_IRQ_CTRLACK did not match SMMU_IRQ_CTRL");
         }
     }
 
@@ -703,7 +713,7 @@ fn detector_global_leaf_descriptor() -> bool {
     let cd_pa = f.write_cd(FIXTURE_CTX, FIXTURE_ASID, root);
     seq_check!(f.set_ste(FIXTURE_SID, SteDw0::stage1(cd_pa)));
 
-    // Map two pages at 2 MiB, top down, the way the driver's address space code does.
+    // Map pages at 2 MiB, top down, the way the driver's address space code does.
     let put = |table: u64, index: usize, val: u64, level: u32| {
         // SAFETY: `table` is a live page owned by the fixture.
         let slot = &unsafe { page_dwords(SmmuEnv::paddr_to_physmap(table)) }[index];
@@ -722,6 +732,16 @@ fn detector_global_leaf_descriptor() -> bool {
     put(l3, 1, leaf & !PAGE_ENTRY_NOT_GLOBAL_BIT, 3);
     let _ = f.hw.translate_dma(FIXTURE_SID, 0x20_1000, IOMMU_FLAG_PERM_READ);
     seq_check!(f.expect_hazard("global leaf", "nG=0"));
+
+    // Without Inner Shareable (`SH = 0b11`), translated DMA does not leave the SMMU Inner Shareable.
+    put(l3, 2, leaf & !PAGE_ENTRY_SH_INNER, 3);
+    let _ = f.hw.translate_dma(FIXTURE_SID, 0x20_2000, IOMMU_FLAG_PERM_READ);
+    seq_check!(f.expect_hazard("non-shareable leaf", "SH != 0b11"));
+
+    // Partial `SH` encoding (`SH = 0b10`, Outer Shareable) must also be rejected.
+    put(l3, 3, leaf & !(1 << 8), 3);
+    let _ = f.hw.translate_dma(FIXTURE_SID, 0x20_3000, IOMMU_FLAG_PERM_READ);
+    seq_check!(f.expect_hazard("outer-shareable leaf", "SH != 0b11"));
     true
 }
 
@@ -941,7 +961,6 @@ fn detector_uninitialized_ste() -> bool {
     seq_check!(f.set_ste(FIXTURE_SID, SteDw0::from_value(0xa5a5_a5a5_a5a5_a5a5)));
     seq_check_eq!(f.translate(FIXTURE_SID).fault, DmaFaultType::UnmappedStream);
     seq_check!(f.expect_hazard("uninitialized STE", "reserved Config"));
-
     // With SMMU_IDR1.ATTR_PERMS_OVR == 0, non-zero INSTCFG/PRIVCFG bits [51:48] in dw[1] are
     // reserved.
     drop(f);
@@ -963,6 +982,40 @@ fn detector_uninitialized_ste() -> bool {
     true
 }
 
+fn detector_ste_attr_types_without_ovr() -> bool {
+    let cases: &[(&str, fn(&mut SteDw1))] = &[
+        ("ALLOCCFG[3] without ATTR_TYPES_OVR", |dw1| {
+            dw1.set_alloccfg(0b1000);
+        }),
+        ("MemAttr[2:0] without ATTR_TYPES_OVR", |dw1| {
+            dw1.set_memattr(0b0001);
+        }),
+    ];
+    for &(label, mutate) in cases {
+        let Some(mut f) =
+            RawFixture::new(SimV3Config { attr_types_ovr: false, ..SimV3Config::default() })
+        else {
+            return false;
+        };
+        let mut cr0 = Cr0::from_value(0);
+        cr0.set_cmdqen(1).set_eventqen(1);
+        f.write_cr0(cr0);
+        seq_check!(f.add_leaf(FIXTURE_SID));
+        let mut bad_dw1 = SteDw1::driver_constant(false, true, false);
+        mutate(&mut bad_dw1);
+        let ste = f.ste(FIXTURE_SID);
+        store_dw(&ste[1], HwStructKind::StreamEntry, bad_dw1.reg_value());
+        clean_dwords(&ste[1..2]);
+        seq_check!(f.sync(&[Cmd::cfgi_all(), Cmd::tlbi_nsnh_all()]));
+        cr0.set_smmuen(1);
+        f.write_cr0(cr0);
+        let _ = f.translate(FIXTURE_SID);
+        seq_check_eq!(f.hw.hazard_count(), 1);
+        seq_check!(f.expect_hazard(label, "which are reserved without SMMU_IDR1.ATTR_TYPES_OVR",));
+    }
+    true
+}
+
 fn detector_ats_without_atschk() -> bool {
     // The fixture enables the SMMU with only CMDQEN, EVENTQEN and SMMUEN set.
     let Some(mut f) = RawFixture::new(SimV3Config { ats: true, ..SimV3Config::default() }) else {
@@ -972,17 +1025,35 @@ fn detector_ats_without_atschk() -> bool {
     true
 }
 
+/// RAII guard that clears the host-mock `GICD_SETSPI_NSR` doorbell override on every exit path.
+struct DoorbellGuard;
+
+impl DoorbellGuard {
+    fn set(addr: Option<u64>) -> Self {
+        SmmuEnv::host_set_msi_setspi_doorbell_paddr(addr);
+        Self
+    }
+}
+
+impl Drop for DoorbellGuard {
+    fn drop(&mut self) {
+        SmmuEnv::host_set_msi_setspi_doorbell_paddr(None);
+    }
+}
+
+/// RAII guard that unregisters a host-mock interrupt handler on every exit path (normal return,
+/// early `seq_check!` return, or panic unwind), ensuring stack cookies outlive registrations.
+struct IrqRegistrationGuard(u32);
+
+impl Drop for IrqRegistrationGuard {
+    fn drop(&mut self) {
+        let _ = SmmuEnv::unregister_int_handler(self.0);
+    }
+}
+
 fn detector_msi_address_left_set() -> bool {
     let Some(mut f) = RawFixture::new(SimV3Config { msi: true, ..SimV3Config::default() }) else {
         return false;
-    };
-    let write_irq_ctrl = |f: &RawFixture, mut irq_ctrl: IrqCtrl| {
-        irq_ctrl.write_to(&f.page0);
-        let mut spins = 0u32;
-        while IrqCtrlAck::read_from(&f.page0).reg_value() != irq_ctrl.reg_value() {
-            spins += 1;
-            assert!(spins < 10_000, "SMMU_IRQ_CTRLACK did not match SMMU_IRQ_CTRL");
-        }
     };
     let mut both = IrqCtrl::from_value(0);
     both.set_eventq_irqen(1).set_gerror_irqen(1);
@@ -990,7 +1061,7 @@ fn detector_msi_address_left_set() -> bool {
     // Cleared first: nothing to report.
     GerrorIrqCfg0::from_value(0).write_to(&f.page0);
     EventqIrqCfg0::from_value(0).write_to(&f.page0);
-    write_irq_ctrl(&f, both);
+    f.write_irq_ctrl(both);
     seq_check!(f.expect_no_hazard("MSI addresses cleared"));
     // They may not be changed while their interrupt is enabled.
     EventqIrqCfg0::from_value(0).write_to(&f.page0);
@@ -1003,9 +1074,187 @@ fn detector_msi_address_left_set() -> bool {
     let Some(mut f) = RawFixture::new(SimV3Config { msi: true, ..SimV3Config::default() }) else {
         return false;
     };
-    write_irq_ctrl(&f, both);
+    f.write_irq_ctrl(both);
     seq_check!(f.hw.hazards_contain("global error interrupt was enabled"));
     seq_check!(f.expect_hazard("MSI address left set", "event queue interrupt was enabled"));
+    true
+}
+
+fn detector_msi_cfg_guarded_and_validated() -> bool {
+    const DOORBELL: u64 = 0x0588_0040;
+    let mut both = IrqCtrl::from_value(0);
+    both.set_eventq_irqen(1).set_gerror_irqen(1);
+
+    // Properly programmed CFG0..2 targeting the platform doorbell with Device-nGnRnE is clean,
+    // while writing CFG1 or CFG2 after enabling IRQ_CTRL is flagged.
+    let _doorbell_guard = DoorbellGuard::set(Some(DOORBELL));
+    let Some(mut f) = RawFixture::new(SimV3Config {
+        msi: true,
+        wired_irqs: false,
+        oas: 2,
+        ..SimV3Config::default()
+    }) else {
+        return false;
+    };
+    GerrorIrqCfg0::from_value(0).set_addr(DOORBELL >> 2).write_to(&f.page0);
+    GerrorIrqCfg1::from_value(0).set_data(DEFAULT_V3_MODEL_GERROR_IRQ).write_to(&f.page0);
+    GerrorIrqCfg2::from_value(0).set_memattr(IRQ_CFG2_MEMATTR_DEVICE_NGNRNE).write_to(&f.page0);
+    EventqIrqCfg0::from_value(0).set_addr(DOORBELL >> 2).write_to(&f.page0);
+    EventqIrqCfg1::from_value(0).set_data(DEFAULT_V3_MODEL_EVENTQ_IRQ).write_to(&f.page0);
+    EventqIrqCfg2::from_value(0).set_memattr(IRQ_CFG2_MEMATTR_DEVICE_NGNRNE).write_to(&f.page0);
+    f.write_irq_ctrl(both);
+    seq_check!(f.expect_no_hazard("valid MSI CFG0..2 setup"));
+
+    EventqIrqCfg1::from_value(0).set_data(832).write_to(&f.page0);
+    seq_check!(f.expect_hazard("EVENTQ_IRQ_CFG1 while enabled", "SMMU_EVENTQ_IRQ_CFG1 written"));
+    EventqIrqCfg2::from_value(0).write_to(&f.page0);
+    seq_check!(f.expect_hazard("EVENTQ_IRQ_CFG2 while enabled", "SMMU_EVENTQ_IRQ_CFG2 written"));
+    GerrorIrqCfg1::from_value(0).set_data(833).write_to(&f.page0);
+    seq_check!(f.expect_hazard("GERROR_IRQ_CFG1 while enabled", "SMMU_GERROR_IRQ_CFG1 written"));
+    GerrorIrqCfg2::from_value(0).write_to(&f.page0);
+    seq_check!(f.expect_hazard("GERROR_IRQ_CFG2 while enabled", "SMMU_GERROR_IRQ_CFG2 written"));
+
+    // Disable IRQs, then verify RES0, OAS overflow, and non-Device MemAttr hazards.
+    f.write_irq_ctrl(IrqCtrl::from_value(0));
+    EventqIrqCfg0::from_value(DOORBELL | 1).write_to(&f.page0);
+    seq_check!(f.expect_hazard("CFG0 RES0 bits", "non-zero RES0 bits"));
+    // `oas = 2` is 40 bits: address bit 40 exceeds OAS.
+    EventqIrqCfg0::from_value(1u64 << 40).write_to(&f.page0);
+    seq_check!(f.expect_hazard("CFG0 exceeds OAS", "above SMMU_IDR5.OAS"));
+    EventqIrqCfg2::from_value(1 << 8).write_to(&f.page0);
+    seq_check!(f.expect_hazard("CFG2 RES0 bits", "non-zero RES0 bits"));
+
+    EventqIrqCfg0::from_value(0).set_addr(DOORBELL >> 2).write_to(&f.page0);
+    EventqIrqCfg2::from_value(0).set_memattr(0xf).write_to(&f.page0);
+    f.write_irq_ctrl(both);
+    seq_check!(f.expect_hazard("CFG2 non-Device MemAttr", "does not specify a Device memory type"));
+    drop(f);
+
+    // Enabling `IRQ_CTRL` with `CFG0 == DOORBELL` before both `CFG1` and `CFG2` are programmed
+    // is flagged (exercises both missing `CFG1` and missing `CFG2`).
+    let Some(mut f) = RawFixture::new(SimV3Config {
+        msi: true,
+        wired_irqs: false,
+        oas: 2,
+        ..SimV3Config::default()
+    }) else {
+        return false;
+    };
+    GerrorIrqCfg0::from_value(0).set_addr(DOORBELL >> 2).write_to(&f.page0);
+    GerrorIrqCfg2::from_value(0).set_memattr(IRQ_CFG2_MEMATTR_DEVICE_NGNRNE).write_to(&f.page0);
+    EventqIrqCfg0::from_value(0).set_addr(DOORBELL >> 2).write_to(&f.page0);
+    EventqIrqCfg1::from_value(0).set_data(DEFAULT_V3_MODEL_EVENTQ_IRQ).write_to(&f.page0);
+    f.write_irq_ctrl(both);
+    seq_check!(f.hw.hazards_contain("global error interrupt was enabled with MSI address"));
+    seq_check!(f.hw.hazards_contain("event queue interrupt was enabled with MSI address"));
+    seq_check!(f.expect_hazard("CFG0 without CFG1/CFG2", "before CFG1 and CFG2 were programmed"));
+    true
+}
+
+fn detector_msi_delivery_and_abort_error() -> bool {
+    const DOORBELL: u64 = 0x0588_0040;
+    const CUSTOM_EVENTQ_VEC: u32 = 832;
+    const CUSTOM_GERROR_VEC: u32 = 833;
+    const GERROR_MSI_EVENTQ_ABT_BIT: u32 = 1 << 5;
+    const GERROR_MSI_GERROR_ABT_BIT: u32 = 1 << 7;
+
+    extern "C" fn bump_counter(cookie: *mut core::ffi::c_void) {
+        // SAFETY: `cookie` points to the live `AtomicU64` on this test's stack while registered.
+        unsafe { &*cookie.cast::<AtomicU64>() }.fetch_add(1, Ordering::Relaxed);
+    }
+
+    let mut both = IrqCtrl::from_value(0);
+    both.set_eventq_irqen(1).set_gerror_irqen(1);
+
+    let eventq_hits = AtomicU64::new(0);
+    let gerror_hits = AtomicU64::new(0);
+
+    let _doorbell_guard = DoorbellGuard::set(Some(DOORBELL));
+    let Some(mut f) =
+        RawFixture::new(SimV3Config { msi: true, wired_irqs: false, ..SimV3Config::default() })
+    else {
+        return false;
+    };
+    let mut _irq_guards: [Option<IrqRegistrationGuard>; 2] = [None, None];
+    // SAFETY: `eventq_hits` is a live, non-null, aligned, initialized `AtomicU64` with no `&mut`
+    // aliasing; `bump_counter` is a non-unwinding `extern "C"` callback; and `_irq_guards` is
+    // declared after `eventq_hits` and never forgotten, so `IrqRegistrationGuard::drop`
+    // unregisters `CUSTOM_EVENTQ_VEC` infallibly in `host_env` before `eventq_hits` drops on every
+    // exit path.
+    let reg_eventq = unsafe {
+        SmmuEnv::register_int_handler(
+            CUSTOM_EVENTQ_VEC,
+            (&raw const eventq_hits).cast_mut().cast(),
+            bump_counter,
+        )
+    };
+    seq_check_eq!(reg_eventq, Ok(()));
+    _irq_guards[0] = Some(IrqRegistrationGuard(CUSTOM_EVENTQ_VEC));
+    // SAFETY: Same preconditions for `gerror_hits` and `CUSTOM_GERROR_VEC`: live, non-null,
+    // aligned, initialized `AtomicU64` with no `&mut` aliasing, non-unwinding `bump_counter`, and
+    // unforgotten `_irq_guards[1]` unregistering infallibly in `host_env` before `gerror_hits`
+    // drops.
+    let reg_gerror = unsafe {
+        SmmuEnv::register_int_handler(
+            CUSTOM_GERROR_VEC,
+            (&raw const gerror_hits).cast_mut().cast(),
+            bump_counter,
+        )
+    };
+    seq_check_eq!(reg_gerror, Ok(()));
+    _irq_guards[1] = Some(IrqRegistrationGuard(CUSTOM_GERROR_VEC));
+    seq_check_eq!(SmmuEnv::unmask_interrupt(CUSTOM_EVENTQ_VEC), Ok(()));
+    seq_check_eq!(SmmuEnv::unmask_interrupt(CUSTOM_GERROR_VEC), Ok(()));
+
+    // With `wired_irqs == false` and `CFG0 == 0`, an event raises no interrupt at all.
+    GerrorIrqCfg0::from_value(0).write_to(&f.page0);
+    EventqIrqCfg0::from_value(0).write_to(&f.page0);
+    f.write_irq_ctrl(both);
+    f.hw.inject_event(FIXTURE_SID, EVT_F_TRANSLATION as u64);
+    let serviced = f.hw.service_pending_interrupts();
+    seq_check!(!serviced.eventq);
+    seq_check_eq!(eventq_hits.load(Ordering::Relaxed), 0);
+    // Drain the event queue so it becomes empty again.
+    let mut drained = [super::structures::EventRecord::default(); 4];
+    seq_check_eq!(f.evtq.pop_batch(&mut drained), 1);
+    f.evtq.commit();
+
+    // Now program CFG0..2 targeting `DOORBELL` with custom SPI vectors: MSI delivers directly to
+    // `CUSTOM_EVENTQ_VEC` and `CUSTOM_GERROR_VEC`.
+    f.write_irq_ctrl(IrqCtrl::from_value(0));
+    GerrorIrqCfg0::from_value(0).set_addr(DOORBELL >> 2).write_to(&f.page0);
+    GerrorIrqCfg1::from_value(0).set_data(CUSTOM_GERROR_VEC).write_to(&f.page0);
+    GerrorIrqCfg2::from_value(0).set_memattr(IRQ_CFG2_MEMATTR_DEVICE_NGNRNE).write_to(&f.page0);
+    EventqIrqCfg0::from_value(0).set_addr(DOORBELL >> 2).write_to(&f.page0);
+    EventqIrqCfg1::from_value(0).set_data(CUSTOM_EVENTQ_VEC).write_to(&f.page0);
+    EventqIrqCfg2::from_value(0).set_memattr(IRQ_CFG2_MEMATTR_DEVICE_NGNRNE).write_to(&f.page0);
+    f.write_irq_ctrl(both);
+    seq_check!(f.expect_no_hazard("valid MSI programming"));
+
+    f.hw.inject_event(FIXTURE_SID, EVT_F_TRANSLATION as u64);
+    let serviced = f.hw.service_pending_interrupts();
+    // `bump_counter` does not pop `EVENTQ`, so the model records the expected non-empty hazard.
+    seq_check!(serviced.eventq);
+    seq_check_eq!(eventq_hits.load(Ordering::Relaxed), 1);
+    seq_check!(f.expect_hazard("stub handler left EVENTQ non-empty", "queue not empty"));
+    seq_check_eq!(f.evtq.pop_batch(&mut drained), 1);
+    f.evtq.commit();
+
+    f.hw.inject_global_error(2);
+    let serviced = f.hw.service_pending_interrupts();
+    seq_check!(serviced.gerror);
+    seq_check_eq!(gerror_hits.load(Ordering::Relaxed), 1);
+
+    // If the target address no longer matches the platform doorbell, MSI writes abort and toggle
+    // `GERROR.MSI_EVENTQ_ABT_ERR` (bit 5) and `GERROR.MSI_GERROR_ABT_ERR` (bit 7).
+    SmmuEnv::host_set_msi_setspi_doorbell_paddr(Some(0x0588_0080));
+    f.hw.inject_event(FIXTURE_SID, EVT_F_TRANSLATION as u64);
+    seq_check_eq!(f.hw.active_gerrors() & GERROR_MSI_EVENTQ_ABT_BIT, GERROR_MSI_EVENTQ_ABT_BIT);
+    seq_check_eq!(f.hw.active_gerrors() & GERROR_MSI_GERROR_ABT_BIT, GERROR_MSI_GERROR_ABT_BIT);
+    let serviced = f.hw.service_pending_interrupts();
+    seq_check!(!serviced.eventq);
+    seq_check!(!serviced.gerror);
+
     true
 }
 
@@ -1448,9 +1697,12 @@ pub const V3_DETECTOR_SELF_TESTS: &[(&str, fn() -> bool)] = &[
     ("PollUntilSpinsYieldsAndTimesOut", poll_until_spins_yields_and_times_out),
     ("LogLimiterAllowsABurstThenOneASecond", log_limiter_allows_a_burst_then_one_a_second),
     ("UninitializedSte", detector_uninitialized_ste),
+    ("SteAttrTypesWithoutOvr", detector_ste_attr_types_without_ovr),
     ("AtsWithoutAtschk", detector_ats_without_atschk),
     ("EnabledWithUnknownCaches", detector_enabled_with_unknown_caches),
     ("MsiAddressLeftSet", detector_msi_address_left_set),
+    ("MsiCfgGuardedAndValidated", detector_msi_cfg_guarded_and_validated),
+    ("MsiDeliveryAndAbortError", detector_msi_delivery_and_abort_error),
     ("InvalidationIssuedBeforeStore", detector_invalidation_issued_before_store),
     ("CommandNotCleaned", detector_command_not_cleaned),
     ("PublishedWithoutBarrier", detector_published_without_barrier),
@@ -1506,7 +1758,7 @@ pub fn run_v3_designed_init_and_global_config(sut: &mut RustSmmuV3Harness) -> bo
         // Every stream is aborted until a BTI is created for it.
         for sid in [0u32, 0x17, 0xfff] {
             seq_check_eq!(
-                sut.translate_dma(sid, 0x1000, IOMMU_FLAG_PERM_READ).fault,
+                sut.translate_dma(u32::from(sid), 0x1000, IOMMU_FLAG_PERM_READ).fault,
                 DmaFaultType::UnmappedStream
             );
         }
@@ -1568,6 +1820,26 @@ pub fn run_v3_designed_init_and_global_config(sut: &mut RustSmmuV3Harness) -> bo
         seq_check_eq!(sut.pmm_allocated_page_count(), 0);
     }
 
+    // Peripheral map covers Page 0, but stops short of the 128 KiB Page 0 + Page 1 aperture:
+    // refused with `NO_RESOURCES` in active modes (touching no register), accepted with a warning
+    // in `disabled` mode.
+    {
+        let short_frame =
+            SimV3Config { mapped_mmio_size_override: Some(0x10000), ..SimV3Config::default() };
+        for mode in ["enforced", "passthru"] {
+            sut.reset_with_config(mode, short_frame);
+            seq_check_eq!(sut.create_smmu(), Err(Status::NO_RESOURCES));
+            seq_check_eq!(sut.hw().read_cr0(), 0);
+            seq_check_eq!(sut.hw().cmd_count(), 0);
+            seq_check!(!sut.has_hazard());
+            seq_check_eq!(sut.pmm_allocated_page_count(), 0);
+        }
+        sut.reset_with_config("disabled", short_frame);
+        seq_check_eq!(sut.create_smmu(), Ok(()));
+        seq_check!(!sut.has_hazard());
+        sut.destroy_smmu();
+    }
+
     // An interrupt controller which takes active-high and rising-edge only (a GIC) refuses an
     // SMMU interrupt described as active-low or falling-edge. The SMMU is then not created, and
     // nothing of the attempt is left behind. The same boot data with a controller which takes
@@ -1625,7 +1897,13 @@ pub fn run_v3_designed_init_and_global_config(sut: &mut RustSmmuV3Harness) -> bo
     sut.destroy_smmu();
     seq_check!(!sut.has_hazard());
 
-    // Disabled: the hardware is left exactly as it was found, and user mode gets a stub.
+    // Disabled: the hardware is left exactly as it was found, and user mode gets a stub;
+    // descriptor length is still validated unconditionally even when disabled by default.
+    sut.reset_default("disabled,0xb000000=enforced");
+    seq_check_eq!(sut.create_smmu(), Ok(()));
+    seq_check!(matches!(SmmuV3::fetch(&[0u8; 7]), Err(Status::INVALID_ARGS)));
+    sut.destroy_smmu();
+
     sut.reset_default("disabled");
     seq_check_eq!(sut.create_smmu(), Ok(()));
     seq_check_eq!(sut.hw().read_cr0(), 0);
@@ -1670,6 +1948,49 @@ pub fn run_v3_designed_unsupported_hardware(sut: &mut RustSmmuV3Harness) -> bool
         seq_check!(!sut.has_hazard());
         seq_check_eq!(sut.pmm_allocated_page_count(), 0);
     }
+
+    // `IDR5.OAS` too narrow to address all system PMM RAM (or RAM above the driver's 48-bit
+    // descriptor limit even when `IDR5.OAS` is 52 bits): refused in `enforced` and `passthru`
+    // modes without touching hardware, accepted in `disabled` mode, and accepted when PMM RAM fits
+    // within `1 << min(oas_bits, 48)`.
+    let oas36 = SimV3Config { oas: 1, ..base };
+    for mode in ["enforced", "passthru"] {
+        sut.reset_with_config(mode, oas36);
+        SmmuEnv::host_set_max_ram_paddr_exclusive(Some(1u64 << 37));
+        let res = sut.create_smmu();
+        SmmuEnv::host_set_max_ram_paddr_exclusive(None);
+        seq_check_eq!(res, Err(Status::NOT_SUPPORTED));
+        seq_check_eq!(sut.hw().read_cr0(), 0);
+        seq_check_eq!(sut.hw().cmd_count(), 0);
+        seq_check!(!sut.has_hazard());
+        seq_check_eq!(sut.pmm_allocated_page_count(), 0);
+    }
+    sut.reset_with_config("disabled", oas36);
+    SmmuEnv::host_set_max_ram_paddr_exclusive(Some(1u64 << 37));
+    let res_disabled = sut.create_smmu();
+    SmmuEnv::host_set_max_ram_paddr_exclusive(None);
+    seq_check_eq!(res_disabled, Ok(()));
+    sut.destroy_smmu();
+    seq_check!(!sut.has_hazard());
+
+    sut.reset_with_config("enforced", oas36);
+    SmmuEnv::host_set_max_ram_paddr_exclusive(Some(1u64 << 36));
+    let res_fit = sut.create_smmu();
+    SmmuEnv::host_set_max_ram_paddr_exclusive(None);
+    seq_check_eq!(res_fit, Ok(()));
+    sut.destroy_smmu();
+    seq_check!(!sut.has_hazard());
+
+    // `oas == 6` (52 bits) is still capped at 48 bits by 48-bit VMSAv8-64 descriptors.
+    sut.reset_with_config("enforced", SimV3Config { oas: 6, ..base });
+    SmmuEnv::host_set_max_ram_paddr_exclusive(Some((1u64 << 48) + PAGE_SIZE));
+    let res52 = sut.create_smmu();
+    SmmuEnv::host_set_max_ram_paddr_exclusive(None);
+    seq_check_eq!(res52, Err(Status::NOT_SUPPORTED));
+    seq_check_eq!(sut.hw().read_cr0(), 0);
+    seq_check_eq!(sut.hw().cmd_count(), 0);
+    seq_check!(!sut.has_hazard());
+    seq_check_eq!(sut.pmm_allocated_page_count(), 0);
     true
 }
 
@@ -1715,13 +2036,18 @@ fn run_small_scenario(sut: &mut RustSmmuV3Harness, mode: &str) -> bool {
         return false;
     };
     let iova = addr_a.device_vaddr + 0x1234;
-    seq_check_eq!(sut.device_access(SID_A, iova, rw), sut.spec_translate_dma(SID_A, iova, rw));
+    seq_check_eq!(
+        sut.device_access(u32::from(SID_A), iova, rw),
+        sut.spec_translate_dma(u32::from(SID_A), iova, rw)
+    );
     if enforced {
         // Each BTI has its own address space.
-        seq_check!(sut.context_for_stream(SID_A) != sut.context_for_stream(SID_B));
-        seq_check!(sut.context_for_stream(SID_A).is_some());
+        seq_check!(
+            sut.context_for_stream(u32::from(SID_A)) != sut.context_for_stream(u32::from(SID_B))
+        );
+        seq_check!(sut.context_for_stream(u32::from(SID_A)).is_some());
     } else {
-        seq_check!(sut.context_for_stream(SID_A).is_none());
+        seq_check!(sut.context_for_stream(u32::from(SID_A)).is_none());
     }
 
     sut.pmt_unpin_and_drop(pmt_b2);
@@ -1739,7 +2065,7 @@ fn run_small_scenario(sut: &mut RustSmmuV3Harness, mode: &str) -> bool {
     seq_check!(sut.verify_invariants());
 
     // A device fault, where the stream can fault at all.
-    seq_check_eq!(sut.inject_stream_fault(SID_B), enforced);
+    seq_check_eq!(sut.inject_stream_fault(u32::from(SID_B)), enforced);
     seq_check_eq!(sut.bti_in_fault_state(bti_b), enforced);
     seq_check!(sut.verify_invariants());
 
@@ -1909,8 +2235,11 @@ pub fn run_v3_designed_power_off_and_reinit(sut: &mut RustSmmuV3Harness) -> bool
         };
         let iova_a = addr_a.device_vaddr;
         seq_check!(sut.verify_invariants());
-        seq_check!(sut.translate_dma(SID_A, iova_a, rw).is_ok());
-        seq_check_eq!(sut.translate_dma(SID_HANDOFF, 0x5000, rw), DmaTranslationResult::ok(0x5000));
+        seq_check!(sut.translate_dma(u32::from(SID_A), iova_a, rw).is_ok());
+        seq_check_eq!(
+            sut.translate_dma(u32::from(SID_HANDOFF), 0x5000, rw),
+            DmaTranslationResult::ok(0x5000)
+        );
 
         // Re-initializing hardware which was never prepared is refused, and changes nothing.
         seq_check_eq!(sut.reinit_after_power_on(), Err(Status::BAD_STATE));
@@ -1931,7 +2260,10 @@ pub fn run_v3_designed_power_off_and_reinit(sut: &mut RustSmmuV3Harness) -> bool
         seq_check_eq!(sut.hw().read_gbpa(), EXPECT_GBPA);
         seq_check!(sut.verify_invariants());
         for sid in [SID_A, SID_B, SID_C, SID_HANDOFF] {
-            seq_check_eq!(sut.translate_dma(sid, iova_a, rw).fault, DmaFaultType::UnmappedStream);
+            seq_check_eq!(
+                sut.translate_dma(u32::from(sid), iova_a, rw).fault,
+                DmaFaultType::UnmappedStream
+            );
         }
         if power_removed {
             sut.hw_power_off();
@@ -2009,22 +2341,25 @@ pub fn run_v3_designed_power_off_and_reinit(sut: &mut RustSmmuV3Harness) -> bool
 
         // The hardware does what the BTIs now hold: A's old and new pins translate, B's are
         // gone, C is gone, and the handoff stream bypasses again.
-        seq_check!(sut.translate_dma(SID_A, iova_a, rw).is_ok());
+        seq_check!(sut.translate_dma(u32::from(SID_A), iova_a, rw).is_ok());
         let Ok(addr_a2) = sut.pmt_query_address(pmt_a2, 0, PAGE_SIZE_USIZE) else {
             return false;
         };
         seq_check_eq!(
-            sut.device_access(SID_A, addr_a2.device_vaddr + 0x123, rw),
-            sut.spec_translate_dma(SID_A, addr_a2.device_vaddr + 0x123, rw)
+            sut.device_access(u32::from(SID_A), addr_a2.device_vaddr + 0x123, rw),
+            sut.spec_translate_dma(u32::from(SID_A), addr_a2.device_vaddr + 0x123, rw)
         );
-        seq_check!(sut.translate_dma(SID_A, addr_a2.device_vaddr, rw).is_ok());
-        seq_check!(!sut.translate_dma(SID_C, 0x20_0000, rw).is_ok());
-        seq_check_eq!(sut.translate_dma(SID_HANDOFF, 0x5000, rw), DmaTranslationResult::ok(0x5000));
+        seq_check!(sut.translate_dma(u32::from(SID_A), addr_a2.device_vaddr, rw).is_ok());
+        seq_check!(!sut.translate_dma(u32::from(SID_C), 0x20_0000, rw).is_ok());
+        seq_check_eq!(
+            sut.translate_dma(u32::from(SID_HANDOFF), 0x5000, rw),
+            DmaTranslationResult::ok(0x5000)
+        );
         seq_check_eq!(sut.reinit_after_power_on(), Err(Status::BAD_STATE));
 
         // Events are delivered again: a fault is recorded, and its BTI enters fault mode.
         if enforced {
-            seq_check!(sut.inject_stream_fault(SID_A));
+            seq_check!(sut.inject_stream_fault(u32::from(SID_A)));
             seq_check!(sut.bti_in_fault_state(bti_a));
             sut.bti_release_quarantine(bti_a);
             seq_check!(sut.verify_invariants());
@@ -2045,7 +2380,7 @@ pub fn run_v3_designed_power_off_and_reinit(sut: &mut RustSmmuV3Harness) -> bool
         // The event queue starts from nothing again, in the hardware and in what the driver
         // keeps of it, although records were taken out of it before the power went.
         if enforced {
-            seq_check!(sut.inject_stream_fault(SID_A));
+            seq_check!(sut.inject_stream_fault(u32::from(SID_A)));
             seq_check!(sut.hw().event_queue_empty());
             seq_check!(sut.bti_in_fault_state(bti_a));
             sut.bti_release_quarantine(bti_a);
@@ -2071,7 +2406,10 @@ pub fn run_v3_designed_power_off_and_reinit(sut: &mut RustSmmuV3Harness) -> bool
     let Ok(bti) = sut.create_bti(SID_A as u64) else {
         return false;
     };
-    seq_check_eq!(sut.translate_dma(SID_A, 0x9000, rw), DmaTranslationResult::ok(0x9000));
+    seq_check_eq!(
+        sut.translate_dma(u32::from(SID_A), 0x9000, rw),
+        DmaTranslationResult::ok(0x9000)
+    );
     // A transaction no correctly working device sends (C_BAD_SUBSTREAMID), not yet handled.
     sut.hw().inject_event(SID_A as u32, 0x08);
     seq_check_eq!(sut.prepare_power_off(), Ok(()));
@@ -2081,10 +2419,13 @@ pub fn run_v3_designed_power_off_and_reinit(sut: &mut RustSmmuV3Harness) -> bool
     sut.hw_power_on();
     seq_check_eq!(sut.reinit_after_power_on(), Ok(()));
     seq_check!(sut.bti_in_fault_state(bti));
-    seq_check!(!sut.translate_dma(SID_A, 0x9000, rw).is_ok());
+    seq_check!(!sut.translate_dma(u32::from(SID_A), 0x9000, rw).is_ok());
     seq_check!(sut.verify_invariants());
     sut.bti_release_quarantine(bti);
-    seq_check_eq!(sut.translate_dma(SID_A, 0x9000, rw), DmaTranslationResult::ok(0x9000));
+    seq_check_eq!(
+        sut.translate_dma(u32::from(SID_A), 0x9000, rw),
+        DmaTranslationResult::ok(0x9000)
+    );
     seq_check!(sut.verify_invariants());
     sut.drop_bti(bti);
     sut.destroy_smmu();
@@ -2111,7 +2452,7 @@ pub fn run_v3_designed_power_off_and_reinit(sut: &mut RustSmmuV3Harness) -> bool
         }
         seq_check_eq!(sut.reinit_after_power_on(), Ok(()));
         seq_check!(sut.bti_in_fault_state(bti));
-        seq_check!(!sut.translate_dma(SID_A, 0x9000, rw).is_ok());
+        seq_check!(!sut.translate_dma(u32::from(SID_A), 0x9000, rw).is_ok());
         seq_check!(sut.verify_invariants());
         sut.drop_bti(bti);
         sut.destroy_smmu();
@@ -2177,7 +2518,7 @@ pub fn run_v3_designed_power_off_and_reinit(sut: &mut RustSmmuV3Harness) -> bool
         sut.bti_release_quarantine(bti);
         seq_check!(sut.verify_invariants());
         // The next record raises its interrupt.
-        seq_check!(sut.inject_stream_fault(SID_A));
+        seq_check!(sut.inject_stream_fault(u32::from(SID_A)));
         seq_check!(sut.bti_in_fault_state(bti));
         sut.drop_bti(bti);
         sut.destroy_smmu();
@@ -2342,10 +2683,13 @@ fn run_off_at_boot_scenario(sut: &mut RustSmmuV3Harness, mode: &str, cfg: SimV3C
         return false;
     };
     let iova = addr_a.device_vaddr + 0x1234;
-    seq_check_eq!(sut.device_access(SID_A, iova, rw), sut.spec_translate_dma(SID_A, iova, rw));
-    seq_check!(sut.translate_dma(SID_A, iova, rw).is_ok());
-    seq_check_eq!(sut.context_for_stream(SID_A).is_some(), enforced);
-    if let Some(ctx) = sut.context_for_stream(SID_A) {
+    seq_check_eq!(
+        sut.device_access(u32::from(SID_A), iova, rw),
+        sut.spec_translate_dma(u32::from(SID_A), iova, rw)
+    );
+    seq_check!(sut.translate_dma(u32::from(SID_A), iova, rw).is_ok());
+    seq_check_eq!(sut.context_for_stream(u32::from(SID_A)).is_some(), enforced);
+    if let Some(ctx) = sut.context_for_stream(u32::from(SID_A)) {
         // Its context descriptor was made for 8-bit ASIDs and 48-bit output, and now holds
         // what a BTI created on this hardware would have been given: ASID is CD[63:48], with
         // the driver's marker in the upper byte where there is one; IPS is CD[34:32].
@@ -2365,7 +2709,7 @@ fn run_off_at_boot_scenario(sut: &mut RustSmmuV3Harness, mode: &str, cfg: SimV3C
     };
     seq_check!(sut.verify_invariants());
     if enforced {
-        seq_check!(sut.inject_stream_fault(SID_B));
+        seq_check!(sut.inject_stream_fault(u32::from(SID_B)));
         sut.bti_release_quarantine(bti_b);
         seq_check!(sut.verify_invariants());
     }
@@ -2554,6 +2898,51 @@ pub fn run_v3_designed_off_at_boot(sut: &mut RustSmmuV3Harness) -> bool {
     };
     sut.pmt_unpin_and_drop(pmt);
     sut.drop_bti(bti);
+    sut.destroy_smmu();
+    seq_check!(!sut.has_hazard());
+    seq_check_eq!(sut.pmm_allocated_page_count(), 0);
+
+    // Off-at-boot SMMU on a system whose PMM RAM extends past the driver's 48-bit descriptor
+    // limit is rejected immediately at `init` in active modes without touching hardware or
+    // allocating tables, and accepted in `disabled` mode.
+    for mode in ["enforced", "passthru"] {
+        sut.reset_with_config(mode, off);
+        SmmuEnv::host_set_max_ram_paddr_exclusive(Some((1u64 << 48) + PAGE_SIZE));
+        let res = sut.create_smmu();
+        SmmuEnv::host_set_max_ram_paddr_exclusive(None);
+        seq_check_eq!(res, Err(Status::NOT_SUPPORTED));
+        seq_check_eq!(sut.hw().off_access_count(), 0);
+        seq_check!(!sut.has_hazard());
+        seq_check_eq!(sut.pmm_allocated_page_count(), 0);
+    }
+    sut.reset_with_config("disabled", off);
+    SmmuEnv::host_set_max_ram_paddr_exclusive(Some((1u64 << 48) + PAGE_SIZE));
+    let res_disabled = sut.create_smmu();
+    SmmuEnv::host_set_max_ram_paddr_exclusive(None);
+    seq_check_eq!(res_disabled, Ok(()));
+    sut.destroy_smmu();
+    seq_check_eq!(sut.hw().off_access_count(), 0);
+    seq_check!(!sut.has_hazard());
+
+    // Likewise when first power-on reveals `IDR5.OAS` (`1` = 36 bits = 64 GiB) cannot address all
+    // system PMM RAM (`128 GiB`): `probe_first` fails cleanly with `NOT_SUPPORTED`, leaving the
+    // SMMU disabled and aborting.
+    sut.reset_with_config("enforced", SimV3Config { oas: 1, ..off });
+    SmmuEnv::host_set_max_ram_paddr_exclusive(Some(1u64 << 37));
+    let oas_create = sut.create_smmu();
+    let oas_reinit = if oas_create.is_ok() {
+        sut.hw_power_on();
+        sut.reinit_after_power_on()
+    } else {
+        Ok(())
+    };
+    SmmuEnv::host_set_max_ram_paddr_exclusive(None);
+    seq_check_eq!(oas_create, Ok(()));
+    seq_check_eq!(oas_reinit, Err(Status::NOT_SUPPORTED));
+    seq_check_eq!(sut.hw().read_gbpa(), EXPECT_GBPA);
+    seq_check_eq!(sut.hw().read_cr0(), 0);
+    seq_check_eq!(sut.hw().read_irq_ctrl(), 0);
+    seq_check_eq!(sut.hw().cmd_count(), 0);
     sut.destroy_smmu();
     seq_check!(!sut.has_hazard());
     seq_check_eq!(sut.pmm_allocated_page_count(), 0);
@@ -2785,6 +3174,52 @@ pub fn run_v3_designed_bootloader_handoff(sut: &mut RustSmmuV3Harness) -> bool {
         seq_check!(!sut.has_hazard());
         seq_check_eq!(sut.pmm_allocated_page_count(), 0);
     }
+
+    // Explicit `SMMU_GBPA` `SHCFG` / `ALLOCCFG` overrides with `MTCFG == 0` (`SMMUEN == 0`,
+    // `ABORT == 0`, `ATTR_TYPES_OVR == 1`) are preserved on adopted and passthru STEs, while
+    // default `GBPA == 0` keeps `STE_SHCFG_INCOMING` (`0b01`) rather than copying `0b00`
+    // (Non-shareable).
+    const GBPA_SH_ALLOC_ONLY: u32 = (0b11 << 12) | (0b1111 << 8);
+    sut.reset_with_config(
+        "passthru",
+        SimV3Config { boot_smmuen: false, boot_gbpa: GBPA_SH_ALLOC_ONLY, ..SimV3Config::default() },
+    );
+    seq_check_eq!(sut.create_smmu_with_handoff(&[0x20]), Ok(()));
+    let Ok(bti) = sut.create_bti(0x21) else {
+        return false;
+    };
+    let rw = IOMMU_FLAG_PERM_READ | IOMMU_FLAG_PERM_WRITE;
+    seq_check_eq!(sut.hw().translate_dma(0x20, 0x1000, rw), DmaTranslationResult::ok(0x1000));
+    seq_check_eq!(sut.translate_dma(0x21, 0x2000, rw), DmaTranslationResult::ok(0x2000));
+    for sid in [0x20u32, 0x21] {
+        let Some(raw_dw1) = sut.hw().cached_ste_dw(sid, 1) else {
+            return false;
+        };
+        let dw1 = SteDw1::from_value(raw_dw1);
+        seq_check_eq!(dw1.mtcfg(), 0);
+        seq_check_eq!(dw1.shcfg(), 0b11);
+        seq_check_eq!(dw1.alloccfg(), 0b1111);
+    }
+    seq_check!(sut.verify_invariants());
+    sut.drop_bti(bti);
+    sut.destroy_smmu();
+    seq_check!(!sut.has_hazard());
+
+    sut.reset_with_config(
+        "passthru",
+        SimV3Config { boot_smmuen: false, boot_gbpa: 0, ..SimV3Config::default() },
+    );
+    seq_check_eq!(sut.create_smmu_with_handoff(&[0x20]), Ok(()));
+    seq_check_eq!(sut.hw().translate_dma(0x20, 0x1000, rw), DmaTranslationResult::ok(0x1000));
+    let Some(default_dw1) = sut.hw().cached_ste_dw(0x20, 1).map(SteDw1::from_value) else {
+        return false;
+    };
+    seq_check_eq!(default_dw1.mtcfg(), 0);
+    seq_check_eq!(default_dw1.shcfg(), 0b01);
+    seq_check_eq!(default_dw1.alloccfg(), 0);
+    seq_check!(sut.verify_invariants());
+    sut.destroy_smmu();
+    seq_check!(!sut.has_hazard());
     true
 }
 
@@ -2810,7 +3245,7 @@ pub fn run_v3_designed_fault_handling(sut: &mut RustSmmuV3Harness) -> bool {
             return false;
         };
         let iova = addr.device_vaddr;
-        let Some(ctx) = sut.context_for_stream(SID) else {
+        let Some(ctx) = sut.context_for_stream(u32::from(SID)) else {
             return false;
         };
         // R (bit 45) is set: faults are recorded.
@@ -2818,7 +3253,7 @@ pub fn run_v3_designed_fault_handling(sut: &mut RustSmmuV3Harness) -> bool {
 
         // A permitted access is not a fault.
         seq_check_eq!(
-            sut.device_access(SID, iova, IOMMU_FLAG_PERM_READ),
+            sut.device_access(u32::from(SID), iova, IOMMU_FLAG_PERM_READ),
             DmaTranslationResult::ok(0xe000_0000)
         );
         seq_check_eq!(sut.hw().events_recorded(), 0);
@@ -2826,7 +3261,7 @@ pub fn run_v3_designed_fault_handling(sut: &mut RustSmmuV3Harness) -> bool {
 
         // A write to a read-only page is: one event, and the BTI is quarantined.
         seq_check_eq!(
-            sut.device_access(SID, iova, IOMMU_FLAG_PERM_WRITE).fault,
+            sut.device_access(u32::from(SID), iova, IOMMU_FLAG_PERM_WRITE).fault,
             DmaFaultType::PermissionFault
         );
         seq_check_eq!(sut.hw().events_recorded(), 1);
@@ -2838,13 +3273,18 @@ pub fn run_v3_designed_fault_handling(sut: &mut RustSmmuV3Harness) -> bool {
         // ...so a device which keeps faulting produces no further events...
         for i in 0..20u64 {
             seq_check!(
-                !sut.device_access(SID, 0x4000_0000 + i * PAGE_SIZE, IOMMU_FLAG_PERM_READ).is_ok()
+                !sut.device_access(
+                    u32::from(SID),
+                    0x4000_0000 + i * PAGE_SIZE,
+                    IOMMU_FLAG_PERM_READ
+                )
+                .is_ok()
             );
         }
         seq_check_eq!(sut.hw().events_recorded(), 1);
         // ...while translation is unchanged: what was pinned can still be read.
         seq_check_eq!(
-            sut.device_access(SID, iova, IOMMU_FLAG_PERM_READ),
+            sut.device_access(u32::from(SID), iova, IOMMU_FLAG_PERM_READ),
             DmaTranslationResult::ok(0xe000_0000)
         );
         // A faulted BTI refuses new pins.
@@ -2859,15 +3299,15 @@ pub fn run_v3_designed_fault_handling(sut: &mut RustSmmuV3Harness) -> bool {
         seq_check!(!sut.bti_in_fault_state(bti));
         seq_check_eq!(sut.hw().cached_cd_dw(ctx, 0).map(|dw| (dw >> 45) & 1), Some(1));
         seq_check!(sut.verify_invariants());
-        seq_check!(sut.inject_stream_fault(SID));
+        seq_check!(sut.inject_stream_fault(u32::from(SID)));
         seq_check_eq!(sut.hw().events_recorded(), 2);
         seq_check!(sut.bti_in_fault_state(bti));
         // Injecting again finds the context quiet.
-        seq_check!(!sut.inject_stream_fault(SID));
+        seq_check!(!sut.inject_stream_fault(u32::from(SID)));
 
         // The other BTI was never involved, and faults on its own account.
         seq_check!(!sut.bti_in_fault_state(other));
-        seq_check!(sut.inject_stream_fault(OTHER_SID));
+        seq_check!(sut.inject_stream_fault(u32::from(OTHER_SID)));
         seq_check!(sut.bti_in_fault_state(other));
         seq_check_eq!(sut.hw().events_recorded(), 3);
 
@@ -2890,7 +3330,7 @@ pub fn run_v3_designed_fault_handling(sut: &mut RustSmmuV3Harness) -> bool {
         sut.drop_bti(other);
         // A dropped BTI's stream is aborted silently again.
         seq_check_eq!(
-            sut.device_access(SID, iova, IOMMU_FLAG_PERM_READ).fault,
+            sut.device_access(u32::from(SID), iova, IOMMU_FLAG_PERM_READ).fault,
             DmaFaultType::UnmappedStream
         );
         seq_check_eq!(sut.hw().events_recorded(), 3);
@@ -2937,10 +3377,12 @@ pub fn run_v3_designed_privilege_override(sut: &mut RustSmmuV3Harness) -> bool {
                     return false;
                 };
                 let iova = addr.device_vaddr + 0x80;
-                seq_check!(sut.translate_dma(SID, iova, IOMMU_FLAG_PERM_EXECUTE).is_ok());
+                seq_check!(
+                    sut.translate_dma(u32::from(SID), iova, IOMMU_FLAG_PERM_EXECUTE).is_ok()
+                );
                 for perm in [IOMMU_FLAG_PERM_READ, IOMMU_FLAG_PERM_WRITE] {
                     seq_check_eq!(
-                        sut.translate_dma(SID, iova, perm).fault,
+                        sut.translate_dma(u32::from(SID), iova, perm).fault,
                         DmaFaultType::PermissionFault
                     );
                 }
@@ -2990,10 +3432,52 @@ pub fn run_v3_designed_event_burst(sut: &mut RustSmmuV3Harness) -> bool {
             seq_check!(!SmmuEnv::host_interrupt_mock_is_masked(irq));
             seq_check!(sut.verify_invariants());
         }
-        // The BTI was not disturbed, and its own faults still reach it.
+        // The BTI was not disturbed, and its own faults still reach it. If several translation
+        // faults for one BTI were already queued before the event worker ran, the BTI enters fault
+        // mode once, logs exactly one translation fault for the quarantine epoch, and resets the
+        // deduplication flag on `release_quarantine`.
         seq_check!(!sut.bti_in_fault_state(bti));
-        seq_check!(sut.inject_stream_fault(SID));
+        let _ = crate::arm_smmu::common::host_env::take_v3_translation_fault_logs();
+        let before = sut.hw().events_recorded();
+        for _ in 0..3 {
+            sut.hw().inject_event(SID as u32, EVT_F_TRANSLATION as u64);
+        }
+        seq_check_eq!(sut.hw().events_recorded(), before + 3);
+        seq_check!(sut.hw().service_pending_interrupts().eventq);
+        sut.spec_mut().set_bti_fault_by_stream_id(u32::from(SID), true);
+        seq_check!(sut.hw().event_queue_empty());
         seq_check!(sut.bti_in_fault_state(bti));
+        seq_check_eq!(crate::arm_smmu::common::host_env::take_v3_translation_fault_logs(), 1);
+        seq_check!(!sut.has_hazard());
+        seq_check!(sut.verify_invariants());
+        sut.bti_release_quarantine(bti);
+        seq_check!(!sut.bti_in_fault_state(bti));
+
+        // If the BTI is already in `BtiMode::Fault` (e.g. from a leaked PMT) when queued hardware
+        // translation faults arrive, the first is still logged once (without re-entering
+        // `handle_fault_locked`) and subsequent queued faults in the same epoch are dropped.
+        let rw = IOMMU_FLAG_PERM_READ | IOMMU_FLAG_PERM_WRITE;
+        let Ok(leaked) = sut.bti_map_contiguous(bti, 0x7000_0000, 1, 0, PAGE_SIZE, rw, true) else {
+            return false;
+        };
+        sut.pmt_leak_and_drop(leaked);
+        let _ = crate::arm_smmu::common::host_env::take_quarantine_warnings();
+        seq_check!(sut.bti_in_fault_state(bti));
+        for _ in 0..2 {
+            sut.hw().inject_event(SID as u32, EVT_F_TRANSLATION as u64);
+        }
+        seq_check!(sut.hw().service_pending_interrupts().eventq);
+        seq_check!(sut.hw().event_queue_empty());
+        seq_check!(sut.bti_in_fault_state(bti));
+        seq_check_eq!(crate::arm_smmu::common::host_env::take_v3_translation_fault_logs(), 1);
+        seq_check!(!sut.has_hazard());
+        seq_check!(sut.verify_invariants());
+        sut.bti_release_quarantine(bti);
+        seq_check!(!sut.bti_in_fault_state(bti));
+
+        seq_check!(sut.inject_stream_fault(u32::from(SID)));
+        seq_check!(sut.bti_in_fault_state(bti));
+        seq_check_eq!(crate::arm_smmu::common::host_env::take_v3_translation_fault_logs(), 1);
         sut.bti_release_quarantine(bti);
         sut.drop_bti(bti);
         sut.destroy_smmu();
@@ -3042,7 +3526,7 @@ pub fn run_v3_designed_forbidden_transactions(sut: &mut RustSmmuV3Harness) -> bo
                 return false;
             };
             let iova = addr.device_vaddr + 0x40;
-            seq_check!(sut.translate_dma(SID, iova, rw).is_ok());
+            seq_check!(sut.translate_dma(u32::from(SID), iova, rw).is_ok());
             seq_check!(sut.verify_invariants());
 
             // One event is enough. Every stream of the BTI is aborted, and it is in fault mode.
@@ -3082,10 +3566,13 @@ pub fn run_v3_designed_forbidden_transactions(sut: &mut RustSmmuV3Harness) -> bo
             seq_check!(!sut.bti_in_fault_state(bti));
             seq_check!(!sut.bti_in_fault_state(group));
             // The mapping made before the event translates again, as it did.
-            seq_check_eq!(sut.translate_dma(SID, iova, rw), sut.spec_translate_dma(SID, iova, rw));
-            seq_check!(sut.translate_dma(SID, iova, rw).is_ok());
+            seq_check_eq!(
+                sut.translate_dma(u32::from(SID), iova, rw),
+                sut.spec_translate_dma(u32::from(SID), iova, rw)
+            );
+            seq_check!(sut.translate_dma(u32::from(SID), iova, rw).is_ok());
             if enforced {
-                seq_check!(sut.context_for_stream(SID).is_some());
+                seq_check!(sut.context_for_stream(u32::from(SID)).is_some());
             }
             let Ok(again) = map(sut, group, 0x7400_0000) else {
                 return false;
@@ -3264,10 +3751,301 @@ pub fn run_v3_designed_bti_calls_after_end_of_life(sut: &mut RustSmmuV3Harness) 
     seq_check_eq!(racing.quarantine_count(), 1);
     drop(racing);
     seq_check!(
-        sut.translate_dma(STREAM_ID, 0x6800_0000, IOMMU_FLAG_PERM_READ).fault != DmaFaultType::None
+        sut.translate_dma(u32::from(STREAM_ID), 0x6800_0000, IOMMU_FLAG_PERM_READ).fault
+            != DmaFaultType::None
     );
     seq_check!(sut.verify_invariants());
     sut.destroy_smmu();
     let _ = crate::arm_smmu::common::host_env::take_quarantine_warnings();
+    true
+}
+
+/// Checks SMMUv3 `GICD_SETSPI_NSR` MSI interrupt delivery (`ArmSmmuV3Flags::MSI_IRQ`) across
+/// separate and combined vectors, power cycles, `OFF_AT_BOOT` instances, and negative refusals.
+pub fn run_v3_designed_msi_interrupts(sut: &mut RustSmmuV3Harness) -> bool {
+    dprintf!(INFO, "[Backend: {}] V3DesignedMsiInterrupts\n", sut.backend_name());
+    use zbi::ArmSmmuIrqFlags;
+
+    const DOORBELL: u64 = 0x0588_0040;
+    const SID: u16 = 0x42;
+    const QUIET_SID: u32 = 0x300;
+    const EVT_C_BAD_SUBSTREAMID: u64 = 0x08;
+    let rw = IOMMU_FLAG_PERM_READ | IOMMU_FLAG_PERM_WRITE;
+    let base = SimV3Config::default();
+
+    // 1. Separate-vector MSI delivery with wired lines disconnected (`wired_irqs: false`),
+    //    covering Stage-1 fault quarantine/release, GError acknowledgement, and full power-off
+    //    reset + re-initialization restoring `CFG0..2`.
+    {
+        sut.reset_with_config("enforced", SimV3Config { msi: true, wired_irqs: false, ..base });
+        let _doorbell_guard = DoorbellGuard::set(Some(DOORBELL));
+        sut.set_msi_irq(true);
+        seq_check_eq!(sut.create_smmu(), Ok(()));
+        seq_check_eq!(sut.hw().read_eventq_irq_cfg(), (DOORBELL, DEFAULT_V3_MODEL_EVENTQ_IRQ, 0));
+        seq_check_eq!(sut.hw().read_gerror_irq_cfg(), (DOORBELL, DEFAULT_V3_MODEL_GERROR_IRQ, 0));
+        if let Some(smmu) = sut.smmu_ref().cloned() {
+            sut.hw().activate();
+            smmu.cmd_dump_regs();
+            sut.hw().deactivate();
+        }
+        seq_check!(sut.verify_invariants());
+
+        let Ok(bti) = sut.create_bti(SID as u64) else {
+            return false;
+        };
+        let Ok(pmt) = sut.bti_map_contiguous(bti, 0x6200_0000, 2, 0, 2 * PAGE_SIZE, rw, true)
+        else {
+            return false;
+        };
+        // Stage-1 fault -> EventQ MSI -> BTI enters fault mode -> release_quarantine recovers.
+        seq_check!(sut.inject_stream_fault(u32::from(SID)));
+        seq_check!(sut.bti_in_fault_state(bti));
+        seq_check!(sut.hw().event_queue_empty());
+        sut.bti_release_quarantine(bti);
+        seq_check!(!sut.bti_in_fault_state(bti));
+
+        // Global error -> GError MSI -> acknowledged.
+        sut.hw().inject_global_error(2);
+        seq_check!(!sut.hw().global_errors_acknowledged());
+        seq_check!(sut.hw().service_pending_interrupts().gerror);
+        seq_check!(sut.hw().global_errors_acknowledged());
+
+        // Power cycle: `power_on` resets `CFG0..2` to garbage, and `reinit_after_power_on`
+        // must reprogram them before enabling `SMMU_IRQ_CTRL`.
+        seq_check_eq!(sut.prepare_power_off(), Ok(()));
+        sut.hw_power_off();
+        sut.hw_power_on();
+        seq_check!(sut.hw().read_eventq_irq_cfg().0 != DOORBELL);
+        seq_check!(sut.hw().read_gerror_irq_cfg().0 != DOORBELL);
+        seq_check_eq!(sut.reinit_after_power_on(), Ok(()));
+        seq_check_eq!(sut.hw().read_eventq_irq_cfg(), (DOORBELL, DEFAULT_V3_MODEL_EVENTQ_IRQ, 0));
+        seq_check_eq!(sut.hw().read_gerror_irq_cfg(), (DOORBELL, DEFAULT_V3_MODEL_GERROR_IRQ, 0));
+        seq_check!(sut.verify_invariants());
+
+        // Both MSIs work again after power-on.
+        seq_check!(sut.inject_stream_fault(u32::from(SID)));
+        seq_check!(sut.bti_in_fault_state(bti));
+        sut.bti_release_quarantine(bti);
+        sut.hw().inject_global_error(2);
+        seq_check!(sut.hw().service_pending_interrupts().gerror);
+        seq_check!(sut.hw().global_errors_acknowledged());
+
+        sut.pmt_unpin_and_drop(pmt);
+        sut.drop_bti(bti);
+        sut.destroy_smmu();
+        seq_check!(!sut.has_hazard());
+        seq_check_eq!(sut.pmm_allocated_page_count(), 0);
+    }
+
+    // 2. Combined-vector `MSI_IRQ | COMBINED_IRQ` with `wired_irqs: false`: both `EVENTQ_IRQ_CFG1`
+    //    and `GERROR_IRQ_CFG1` carry `eventq_irq`, and a GError raised while an event burst has
+    //    masked the shared vector is still acknowledged via `poll_combined_gerror` on unmask.
+    {
+        sut.reset_with_config(
+            "enforced",
+            SimV3Config { msi: true, wired_irqs: false, combined_irq: true, ..base },
+        );
+        let _doorbell_guard = DoorbellGuard::set(Some(DOORBELL));
+        sut.set_msi_irq(true);
+        seq_check_eq!(sut.create_smmu(), Ok(()));
+        seq_check_eq!(sut.hw().read_eventq_irq_cfg(), (DOORBELL, DEFAULT_V3_MODEL_EVENTQ_IRQ, 0));
+        seq_check_eq!(sut.hw().read_gerror_irq_cfg(), (DOORBELL, DEFAULT_V3_MODEL_EVENTQ_IRQ, 0));
+
+        let Ok(bti) = sut.create_bti(SID as u64) else {
+            return false;
+        };
+        seq_check!(sut.inject_stream_fault(u32::from(SID)));
+        seq_check!(sut.bti_in_fault_state(bti));
+        sut.bti_release_quarantine(bti);
+
+        // Fill more than `EVENT_RING_SIZE` records and run only the hard-IRQ handler so the shared
+        // vector is masked, then raise a global error while masked and let the worker drain.
+        for _ in 0..(EVENT_RING_SIZE + 8) {
+            sut.hw().inject_event(QUIET_SID, EVT_C_BAD_SUBSTREAMID);
+        }
+        sut.hw().activate();
+        seq_check!(SmmuEnv::host_interrupt_mock_trigger_handler(DEFAULT_V3_MODEL_EVENTQ_IRQ));
+        seq_check!(SmmuEnv::host_interrupt_mock_is_masked(DEFAULT_V3_MODEL_EVENTQ_IRQ));
+        sut.hw().inject_global_error(2);
+        seq_check!(!sut.hw().global_errors_acknowledged());
+        SmmuEnv::host_run_deferred_work();
+        sut.hw().deactivate();
+        seq_check!(!SmmuEnv::host_interrupt_mock_is_masked(DEFAULT_V3_MODEL_EVENTQ_IRQ));
+        seq_check!(sut.hw().event_queue_empty());
+        seq_check!(sut.hw().global_errors_acknowledged());
+        seq_check!(sut.verify_invariants());
+
+        sut.drop_bti(bti);
+        sut.destroy_smmu();
+        seq_check!(!sut.has_hazard());
+        seq_check_eq!(sut.pmm_allocated_page_count(), 0);
+    }
+
+    // 3. `OFF_AT_BOOT | MSI_IRQ` with `wired_irqs: false`: creates BTIs while powered off, then
+    //    validates `IDR0.MSI` + `OAS` and programs `CFG0..2` on first `reinit_after_power_on`.
+    {
+        sut.reset_with_config(
+            "enforced",
+            SimV3Config { msi: true, wired_irqs: false, powered_at_boot: false, ..base },
+        );
+        let _doorbell_guard = DoorbellGuard::set(Some(DOORBELL));
+        sut.set_msi_irq(true);
+        seq_check_eq!(sut.create_smmu(), Ok(()));
+        seq_check_eq!(sut.hw().off_access_count(), 0);
+        let Ok(bti) = sut.create_bti(SID as u64) else {
+            return false;
+        };
+        sut.hw_power_on();
+        seq_check_eq!(sut.reinit_after_power_on(), Ok(()));
+        seq_check_eq!(sut.hw().read_eventq_irq_cfg(), (DOORBELL, DEFAULT_V3_MODEL_EVENTQ_IRQ, 0));
+        seq_check_eq!(sut.hw().read_gerror_irq_cfg(), (DOORBELL, DEFAULT_V3_MODEL_GERROR_IRQ, 0));
+        seq_check!(sut.inject_stream_fault(u32::from(SID)));
+        seq_check!(sut.bti_in_fault_state(bti));
+        sut.bti_release_quarantine(bti);
+        sut.hw().inject_global_error(2);
+        seq_check!(sut.hw().service_pending_interrupts().gerror);
+        seq_check!(sut.hw().global_errors_acknowledged());
+
+        sut.drop_bti(bti);
+        sut.destroy_smmu();
+        seq_check!(!sut.has_hazard());
+        seq_check_eq!(sut.pmm_allocated_page_count(), 0);
+    }
+
+    // 4. Negative refusals (hardware untouched and zero leaked pages) and >48-bit OAS doorbell.
+    // 4a. Non-EDGE_RISING IRQ flags with `MSI_IRQ` -> `INVALID_ARGS`.
+    for bad_flags in
+        [ArmSmmuIrqFlags::ACTIVE_HIGH, ArmSmmuIrqFlags::ACTIVE_LOW, ArmSmmuIrqFlags::FALLING_EDGE]
+    {
+        sut.reset_with_config("enforced", SimV3Config { msi: true, ..base });
+        let _doorbell_guard = DoorbellGuard::set(Some(DOORBELL));
+        sut.set_msi_irq(true);
+        sut.set_irq_flags(Some(bad_flags));
+        seq_check_eq!(sut.create_smmu(), Err(Status::INVALID_ARGS));
+        seq_check_eq!(sut.hw().read_cr0(), 0);
+        seq_check_eq!(sut.hw().cmd_count(), 0);
+        seq_check!(!sut.has_hazard());
+        seq_check_eq!(sut.pmm_allocated_page_count(), 0);
+    }
+
+    // 4b. Missing or malformed platform `SETSPI_NSR` doorbell -> `NOT_SUPPORTED`.
+    for bad_doorbell in [None, Some(0), Some(0x0588_0042), Some(1u64 << 56)] {
+        sut.reset_with_config("enforced", SimV3Config { msi: true, ..base });
+        let _doorbell_guard = DoorbellGuard::set(bad_doorbell);
+        sut.set_msi_irq(true);
+        seq_check_eq!(sut.create_smmu(), Err(Status::NOT_SUPPORTED));
+        seq_check_eq!(sut.hw().read_cr0(), 0);
+        seq_check_eq!(sut.hw().cmd_count(), 0);
+        seq_check!(!sut.has_hazard());
+        seq_check_eq!(sut.pmm_allocated_page_count(), 0);
+    }
+
+    // 4c. `IDR0.MSI == 0` at boot -> `NOT_SUPPORTED`.
+    {
+        sut.reset_with_config("enforced", SimV3Config { msi: false, ..base });
+        let _doorbell_guard = DoorbellGuard::set(Some(DOORBELL));
+        sut.set_msi_irq(true);
+        seq_check_eq!(sut.create_smmu(), Err(Status::NOT_SUPPORTED));
+        seq_check_eq!(sut.hw().read_cr0(), 0);
+        seq_check_eq!(sut.hw().cmd_count(), 0);
+        seq_check!(!sut.has_hazard());
+        seq_check_eq!(sut.pmm_allocated_page_count(), 0);
+    }
+
+    // 4d. `IDR0.MSI == 0` on `OFF_AT_BOOT` first resume -> `NOT_SUPPORTED`, leaving hardware
+    //     safed (aborting) and clean on teardown.
+    {
+        sut.reset_with_config(
+            "enforced",
+            SimV3Config { msi: false, powered_at_boot: false, ..base },
+        );
+        let _doorbell_guard = DoorbellGuard::set(Some(DOORBELL));
+        sut.set_msi_irq(true);
+        seq_check_eq!(sut.create_smmu(), Ok(()));
+        sut.hw_power_on();
+        seq_check_eq!(sut.reinit_after_power_on(), Err(Status::NOT_SUPPORTED));
+        seq_check_eq!(sut.hw().read_cr0(), 0);
+        seq_check_eq!(sut.hw().read_gbpa() & (1 << 20), 1 << 20);
+        sut.destroy_smmu();
+        seq_check!(!sut.has_hazard());
+        seq_check_eq!(sut.pmm_allocated_page_count(), 0);
+    }
+
+    // 4e. Doorbell physical address `>= 2^OAS` at boot and on `OFF_AT_BOOT` first resume ->
+    //     `NOT_SUPPORTED`. (`oas = 1` is 36 bits.)
+    {
+        const DOORBELL_ABOVE_36B: u64 = 1u64 << 36;
+        sut.reset_with_config("enforced", SimV3Config { msi: true, oas: 1, ..base });
+        let _doorbell_guard = DoorbellGuard::set(Some(DOORBELL_ABOVE_36B));
+        sut.set_msi_irq(true);
+        seq_check_eq!(sut.create_smmu(), Err(Status::NOT_SUPPORTED));
+        seq_check_eq!(sut.hw().read_cr0(), 0);
+        seq_check_eq!(sut.hw().cmd_count(), 0);
+        seq_check!(!sut.has_hazard());
+        seq_check_eq!(sut.pmm_allocated_page_count(), 0);
+
+        sut.reset_with_config(
+            "enforced",
+            SimV3Config { msi: true, oas: 1, powered_at_boot: false, ..base },
+        );
+        sut.set_msi_irq(true);
+        seq_check_eq!(sut.create_smmu(), Ok(()));
+        sut.hw_power_on();
+        seq_check_eq!(sut.reinit_after_power_on(), Err(Status::NOT_SUPPORTED));
+        seq_check_eq!(sut.hw().read_cr0(), 0);
+        sut.destroy_smmu();
+        seq_check!(!sut.has_hazard());
+        seq_check_eq!(sut.pmm_allocated_page_count(), 0);
+    }
+
+    // 4f. Doorbell above 48 bits (`50`-bit address) succeeds on 52-bit `SMMU_IDR5.OAS` (`oas = 6`)
+    //     because `*_IRQ_CFG0.ADDR[55:2]` supports the full hardware `OAS` (unlike 48-bit stage-1
+    //     PTEs), and is rejected with `NOT_SUPPORTED` on 48-bit `OAS` (`oas = 5`).
+    {
+        const DOORBELL_50B: u64 = (1u64 << 50) + 0x40;
+        let _doorbell_guard = DoorbellGuard::set(Some(DOORBELL_50B));
+
+        sut.reset_with_config(
+            "enforced",
+            SimV3Config { msi: true, wired_irqs: false, oas: 6, ..base },
+        );
+        sut.set_msi_irq(true);
+        seq_check_eq!(sut.create_smmu(), Ok(()));
+        seq_check_eq!(
+            sut.hw().read_eventq_irq_cfg(),
+            (DOORBELL_50B, DEFAULT_V3_MODEL_EVENTQ_IRQ, 0)
+        );
+        seq_check_eq!(
+            sut.hw().read_gerror_irq_cfg(),
+            (DOORBELL_50B, DEFAULT_V3_MODEL_GERROR_IRQ, 0)
+        );
+        sut.hw().inject_global_error(2);
+        seq_check!(sut.hw().service_pending_interrupts().gerror);
+        seq_check!(sut.hw().global_errors_acknowledged());
+        sut.destroy_smmu();
+        seq_check!(!sut.has_hazard());
+        seq_check_eq!(sut.pmm_allocated_page_count(), 0);
+
+        sut.reset_with_config("enforced", SimV3Config { msi: true, oas: 5, ..base });
+        sut.set_msi_irq(true);
+        seq_check_eq!(sut.create_smmu(), Err(Status::NOT_SUPPORTED));
+        seq_check_eq!(sut.hw().read_cr0(), 0);
+        seq_check_eq!(sut.hw().cmd_count(), 0);
+        seq_check!(!sut.has_hazard());
+        seq_check_eq!(sut.pmm_allocated_page_count(), 0);
+    }
+
+    // 4g. `Disabled` mode ignores `MSI_IRQ` and missing platform doorbell without touching HW.
+    {
+        sut.reset_with_config("disabled", SimV3Config { msi: false, ..base });
+        let _doorbell_guard = DoorbellGuard::set(None);
+        sut.set_msi_irq(true);
+        sut.set_irq_flags(Some(ArmSmmuIrqFlags::ACTIVE_HIGH));
+        seq_check_eq!(sut.create_smmu(), Ok(()));
+        seq_check_eq!(sut.hw().read_cr0(), 0);
+        seq_check_eq!(sut.pmm_allocated_page_count(), 0);
+        sut.destroy_smmu();
+        seq_check!(!sut.has_hazard());
+    }
     true
 }

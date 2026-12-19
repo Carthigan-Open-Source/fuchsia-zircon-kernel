@@ -1106,6 +1106,31 @@ pub fn pmm_read_poc_dram64(pa: u64) -> Option<u64> {
     read_view(pa, true)
 }
 
+/// Reads an entire 4 KiB page (512 64-bit words) as it is in memory (what SMMU hardware would
+/// read), or `None` if `page_pa` is not page-aligned or is not an allocated page.
+pub fn pmm_read_poc_dram_page(page_pa: u64) -> Option<[u64; PAGE_SIZE_USIZE / 8]> {
+    if (page_pa & PAGE_MASK) != 0 {
+        return None;
+    }
+    with_env(|env| {
+        let rec = *env.pages.get(&page_pa)?;
+        let mut buf = [0u64; PAGE_SIZE_USIZE / 8];
+        // SAFETY: `rec` is a live `PageRec`, `poc` points to a live, page-aligned
+        // `PAGE_SIZE_USIZE`-byte allocation in `env` whose entire `PAGE_SIZE_USIZE` bytes were
+        // initialized at allocation (so every aligned 8-byte slot is a valid `u64`), `env`'s lock
+        // is held for the entire copy (serializing all `poc` writes), and `buf` is a disjoint
+        // `[u64; 512]` of equal byte length.
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                page_rec_poc(rec).cast::<u64>(),
+                buf.as_mut_ptr(),
+                PAGE_SIZE_USIZE / 8,
+            );
+        }
+        Some(buf)
+    })
+}
+
 /// Compares the CPU's view of the allocated page at `page_pa` with memory, and returns the offset
 /// and the two values (CPU's, memory's) of the first 64-bit word which differs: a store which was
 /// never cleaned, or one a device made which the CPU has not picked up. `None` if the views
@@ -1694,6 +1719,10 @@ pub fn interrupt_mock_fail_unmasks(count: u32) {
 /// Installs `handler(cookie)` for `vector` in the active IRQ slot, or removes the handler if
 /// `handler` is `None`.
 ///
+/// If a handler is already installed for `vector` and `handler` is `Some(_)`, returns
+/// `Status::ALREADY_BOUND` and leaves the existing handler and cookie untouched (matching
+/// `register_int_handler_common` in the kernel). The mock does not model permanent handlers.
+///
 /// # Safety
 ///
 /// - If `handler` is `Some(f)`, `f(cookie)` must be sound to invoke whenever `vector` is
@@ -1706,10 +1735,13 @@ pub unsafe fn register_int_handler(
     handler: Option<unsafe extern "C" fn(*mut c_void)>,
 ) -> i32 {
     with_irq(vector, |irq| {
+        if handler.is_some() && irq.handler.is_some() {
+            return Status::ALREADY_BOUND.into_raw();
+        }
         irq.cookie = if handler.is_some() { cookie } else { core::ptr::null_mut() };
         irq.handler = handler;
-    });
-    ZX_OK
+        ZX_OK
+    })
 }
 
 /// Removes the handler of `vector`.
@@ -3407,6 +3439,12 @@ fn test_interrupts() -> bool {
         interrupt_mock_select_slot(0);
         let _ = unregister_int_handler(40);
     });
+    // Registering a second handler without unregistering first returns `ALREADY_BOUND`.
+    // SAFETY: `count` outlives the registration (and this duplicate registration is rejected).
+    check!(
+        unsafe { register_int_handler(40, cookie, Some(count_irq)) }
+            == Status::ALREADY_BOUND.into_raw()
+    );
     check!(interrupt_mock_has_handler(40));
     check!(interrupt_mock_is_masked(40));
     check!(!interrupt_mock_trigger(40));

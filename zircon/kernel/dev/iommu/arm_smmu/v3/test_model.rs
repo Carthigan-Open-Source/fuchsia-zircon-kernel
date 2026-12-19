@@ -88,9 +88,11 @@
 //! - **CPU-side `core::sync::atomic::fence` calls around `EVENTQ_PROD`/`EVENTQ_CONS` are not
 //!   intercepted by `SmmuEnv`**, so omitting them is not caught by the barrier checker.
 //! - **Reserved command fields are not checked** beyond those of `CMD_TLBI_NH_VA`.
-//! - **No stalls, substreams, ATS traffic, PRI or MSIs.** The driver uses none of them; the
-//!   model reports their being switched on, apart from ATS, where it only checks `ATSCHK`. For
-//!   MSIs it reports an interrupt source enabled with a non-zero MSI address; it sends none.
+//! - **No stalls, substreams, ATS traffic, or PRI.** The driver uses none of them; the model
+//!   reports their being switched on, apart from ATS, where it only checks `ATSCHK`. For MSIs,
+//!   `SMMU_{GERROR,EVENTQ}_IRQ_CFG0..2` are modelled for `GICD_SETSPI_NSR`-style doorbell writes
+//!   (reporting unprogrammed/misconfigured addresses or non-Device attributes, routing MSIs to
+//!   the vector in `CFG1`, and raising `GERROR.MSI_*_ABT_ERR` on an invalid target address).
 
 use core::ffi::{c_char, c_void};
 
@@ -176,6 +178,8 @@ const REG_IRQ_CTRLACK: u64 = 0x54;
 const REG_GERROR: u64 = 0x60;
 const REG_GERRORN: u64 = 0x64;
 const REG_GERROR_IRQ_CFG0: u64 = 0x68;
+const REG_GERROR_IRQ_CFG1: u64 = 0x70;
+const REG_GERROR_IRQ_CFG2: u64 = 0x74;
 const REG_STRTAB_BASE: u64 = 0x80;
 const REG_STRTAB_BASE_CFG: u64 = 0x88;
 const REG_CMDQ_BASE: u64 = 0x90;
@@ -183,6 +187,8 @@ const REG_CMDQ_PROD: u64 = 0x98;
 const REG_CMDQ_CONS: u64 = 0x9c;
 const REG_EVENTQ_BASE: u64 = 0xa0;
 const REG_EVENTQ_IRQ_CFG0: u64 = 0xb0;
+const REG_EVENTQ_IRQ_CFG1: u64 = 0xb8;
+const REG_EVENTQ_IRQ_CFG2: u64 = 0xbc;
 // In Page 1.
 const REG_EVENTQ_PROD: u64 = 0xa8;
 const REG_EVENTQ_CONS: u64 = 0xac;
@@ -200,8 +206,44 @@ const GBPA_ATTR_MASK: u32 = !(GBPA_UPDATE | GBPA_ABORT);
 const IRQ_CTRL_GERROR: u32 = 1 << 0;
 const IRQ_CTRL_EVENTQ: u32 = 1 << 2;
 const GERROR_CMDQ_ERR: u32 = 1 << 0;
+const GERROR_MSI_EVENTQ_ABT_ERR: u32 = 1 << 5;
+const GERROR_MSI_GERROR_ABT_ERR: u32 = 1 << 7;
 /// `ADDR` field of an MSI configuration register 0, bits `[55:2]`.
 const MSI_ADDR_MASK: u64 = ((1u64 << 56) - 1) & !0x3;
+/// Implemented bits of an MSI configuration register 2: `SH[5:4]` and `MemAttr[3:0]`.
+const MSI_CFG2_MASK: u32 = 0x3f;
+/// `MemAttr` field of an MSI configuration register 2, bits `[3:0]`. Values `0..=3` are Device.
+const MSI_CFG2_MEMATTR_MASK: u32 = 0xf;
+
+/// Which MSI interrupt source (`GERROR` or `EVENTQ`) a `*_IRQ_CFG0..2` register belongs to.
+#[derive(Clone, Copy)]
+enum MsiSource {
+    Gerror,
+    Eventq,
+}
+
+impl MsiSource {
+    const fn irq_ctrl_bit(self) -> u32 {
+        match self {
+            Self::Gerror => IRQ_CTRL_GERROR,
+            Self::Eventq => IRQ_CTRL_EVENTQ,
+        }
+    }
+
+    const fn reg_prefix(self) -> &'static str {
+        match self {
+            Self::Gerror => "SMMU_GERROR_IRQ",
+            Self::Eventq => "SMMU_EVENTQ_IRQ",
+        }
+    }
+
+    const fn interrupt_name(self) -> &'static str {
+        match self {
+            Self::Gerror => "global error",
+            Self::Eventq => "event queue",
+        }
+    }
+}
 
 /// Address field of the queue and stream table base registers, bits `[55:5]` (the stream table
 /// base uses `[55:6]`; bit 5 is zero in every base this model accepts).
@@ -296,14 +338,18 @@ pub struct SimV3Config {
     /// `SMMU_IDR1.ATTR_PERMS_OVR`. When clear, `STE.PRIVCFG` and `STE.INSTCFG` are reserved and
     /// a transaction keeps the privilege its device presents.
     pub attr_perms_ovr: bool,
-    /// `SMMU_IDR1.ATTR_TYPES_OVR`. When clear, `STE.MTCFG`, `STE.ALLOCCFG`, and `STE.SHCFG` are
-    /// `RES0` and incoming memory type/shareability attributes are used automatically.
+    /// `SMMU_IDR1.ATTR_TYPES_OVR`. When clear, `STE.MemAttr`, `STE.MTCFG`, `STE.ALLOCCFG`, and
+    /// `STE.SHCFG` are `RES0` and incoming memory type/shareability attributes are used
+    /// automatically.
     pub attr_types_ovr: bool,
     /// `SMMU_IDR0.BTM`. When clear, `SMMU_CR2.PTM` is `RES0`.
     pub btm: bool,
-    /// `SMMU_IDR0.MSI`. When set, the MSI address registers exist and hold non-zero values at
-    /// reset, as hardware (whose reset value is unknown) or a bootloader may leave them.
+    /// `SMMU_IDR0.MSI`. When set, the MSI configuration registers (`CFG0..2`) exist and hold
+    /// unknown non-zero values at reset, as hardware or a bootloader may leave them.
     pub msi: bool,
+    /// Whether wired interrupt outputs are connected to the interrupt controller. When `false`,
+    /// interrupts only reach the interrupt controller via MSIs (`CFG0 != 0`).
+    pub wired_irqs: bool,
     /// The reset value of `SMMU_GBPA.ABORT`, which is IMPLEMENTATION DEFINED: what the hardware
     /// does with transactions from the moment it is powered until software says otherwise.
     /// Applies to [`SimSmmuV3::power_on`]; the state the "bootloader" leaves is `boot_gbpa`.
@@ -311,6 +357,9 @@ pub struct SimV3Config {
     /// Whether the model has power when it is reset. If not, it is as the kernel finds an SMMU
     /// which is off at boot.
     pub powered_at_boot: bool,
+    /// Override for the peripheral-map size registered with `host_env` (`None` uses the full
+    /// 128 KiB `REG_FRAME_SIZE`).
+    pub mapped_mmio_size_override: Option<u64>,
 }
 
 impl Default for SimV3Config {
@@ -346,8 +395,10 @@ impl Default for SimV3Config {
             attr_types_ovr: true,
             btm: true,
             msi: false,
+            wired_irqs: true,
             reset_gbpa_abort: false,
             powered_at_boot: true,
+            mapped_mmio_size_override: None,
         }
     }
 }
@@ -401,7 +452,20 @@ struct Regs {
     eventq_prod: u32,
     eventq_cons: u32,
     gerror_irq_cfg0: u64,
+    gerror_irq_cfg1: u32,
+    gerror_irq_cfg2: u32,
     eventq_irq_cfg0: u64,
+    eventq_irq_cfg1: u32,
+    eventq_irq_cfg2: u32,
+}
+
+/// How an interrupt pending in the simulated SMMUv3 is being delivered.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PendingIrq {
+    /// Delivered on the model's wired `eventq_irq` / `gerror_irq` line.
+    Wired,
+    /// Delivered via MSI (`GICD_SETSPI_NSR`) targeting the SPI vector in `CFG1`.
+    Msi(u32),
 }
 
 #[derive(Clone, Copy, Default)]
@@ -494,8 +558,11 @@ struct SimSmmuV3State {
     cons_idle_left: u32,
     // Whether the driver has observed the last `CR0` write take effect.
     cr0_ack_seen: bool,
-    eventq_irq_pending: bool,
-    gerror_irq_pending: bool,
+    eventq_irq_pending: Option<PendingIrq>,
+    gerror_irq_pending: Option<PendingIrq>,
+    // Whether `CFG0`, `CFG1`, `CFG2` have been written since the last reset or power-on.
+    gerror_cfg_written: [bool; 3],
+    eventq_cfg_written: [bool; 3],
     l1_cache: [L1Cache; MAX_SIM_L1_DESCS],
     ste_cache: [SteCache; MAX_SIM_STES],
     cd_cache: [CdCache; MAX_SIM_CONTEXT_BANKS],
@@ -626,6 +693,8 @@ impl SimSmmuV3 {
             );
             (&raw mut (*state_ptr).cfg).write(SimV3Config::default());
             (&raw mut (*state_ptr).last_bypass_gbpa).write(None);
+            (&raw mut (*state_ptr).eventq_irq_pending).write(None);
+            (&raw mut (*state_ptr).gerror_irq_pending).write(None);
             (&raw mut (*state_ptr).policy).write(None);
             (&raw mut (*state_ptr).leaked_pin_streams).write(None);
             (&raw mut (*state_ptr).first_write_since_power_on).write(None);
@@ -690,7 +759,10 @@ impl SimSmmuV3 {
     /// PMM allocation limit.
     pub fn activate(&self) {
         SmmuEnv::host_interrupt_mock_select_slot(self.irq_slot);
-        self.with_state_mut(|s| s.phys_mem.activate_allocation_limit());
+        let mmio_size = self.with_state_mut(|s| {
+            s.phys_mem.activate_allocation_limit();
+            s.cfg.mapped_mmio_size_override.unwrap_or(REG_FRAME_SIZE)
+        });
         let ctx = core::ptr::from_ref(self).cast_mut().cast::<c_void>();
         // SAFETY: `self` is heap-pinned inside `Pin<kalloc::Box<SimSmmuV3>>`, mutates interior
         // state strictly through `UnsafeCell<SimSmmuV3State>`, and unregisters its MMIO and PMM
@@ -698,7 +770,7 @@ impl SimSmmuV3 {
         unsafe {
             SmmuEnv::host_register_mmio_handler(
                 self.mmio_phys_base,
-                REG_FRAME_SIZE,
+                mmio_size,
                 ctx,
                 Self::mmio_read32_cb,
                 Self::mmio_write32_cb,
@@ -926,23 +998,43 @@ impl SimSmmuV3 {
     pub fn service_pending_interrupts(&self) -> ServicedV3Interrupts {
         let mut serviced = ServicedV3Interrupts::default();
         self.activate();
-        let eventq_irq = self.eventq_irq;
-        let (combined_irq, gerror_irq, fire_eventq) = self.with_state_mut(|s| {
-            let combined_irq = s.cfg.combined_irq;
-            let gerror_irq = if combined_irq { self.eventq_irq } else { self.gerror_irq };
-            let fire = s.eventq_irq_pending && !SmmuEnv::host_interrupt_mock_is_masked(eventq_irq);
-            if fire {
-                s.eventq_irq_pending = false;
+        let (fire_eventq, coalesced_gerror) = self.with_state_mut(|s| {
+            let vec = match s.eventq_irq_pending {
+                Some(PendingIrq::Wired) => Some(self.eventq_irq),
+                Some(PendingIrq::Msi(v)) => Some(v),
+                None => None,
+            };
+            let fire = vec.filter(|&v| !SmmuEnv::host_interrupt_mock_is_masked(v));
+            let mut coalesced_gerror = false;
+            if let Some(v) = fire {
+                s.eventq_irq_pending = None;
+                if s.cfg.combined_irq {
+                    // One vector serves both sources, so the same call handles any global error
+                    // already pending on `v`. Clear it pre-trigger so a global error injected
+                    // mid-handler is not swallowed after the handler returns.
+                    let gerror_vec = match s.gerror_irq_pending {
+                        Some(PendingIrq::Wired) => Some(self.eventq_irq),
+                        Some(PendingIrq::Msi(gv)) => Some(gv),
+                        None => None,
+                    };
+                    if gerror_vec == Some(v) {
+                        s.gerror_irq_pending = None;
+                        coalesced_gerror = true;
+                    }
+                }
             }
-            (combined_irq, gerror_irq, fire)
+            (fire, coalesced_gerror)
         });
-        if fire_eventq {
-            serviced.eventq = SmmuEnv::host_interrupt_mock_trigger(eventq_irq);
+        if let Some(vec) = fire_eventq {
+            serviced.eventq = SmmuEnv::host_interrupt_mock_trigger(vec);
             if serviced.eventq {
+                if coalesced_gerror {
+                    serviced.gerror = true;
+                }
                 self.with_state_mut(|s| {
                     if s.powered
                         && s.eventqen()
-                        && !SmmuEnv::host_interrupt_mock_is_masked(eventq_irq)
+                        && !SmmuEnv::host_interrupt_mock_is_masked(vec)
                         && !s.eventq_empty()
                     {
                         // The interrupt is only raised again when the queue next goes from empty
@@ -954,26 +1046,27 @@ impl SimSmmuV3 {
                              raised for the remaining records"
                         ));
                     }
-                    if combined_irq {
-                        // One vector serves both sources, so the same call handled global errors
-                        // too.
-                        serviced.gerror = s.gerror_irq_pending;
-                        s.gerror_irq_pending = false;
-                    }
                 });
             }
         }
         let fire_gerror = self.with_state_mut(|s| {
-            let fire = s.powered
-                && s.gerror_irq_pending
-                && !SmmuEnv::host_interrupt_mock_is_masked(gerror_irq);
-            if fire {
-                s.gerror_irq_pending = false;
+            if !s.powered {
+                return None;
+            }
+            let gerror_wired = if s.cfg.combined_irq { self.eventq_irq } else { self.gerror_irq };
+            let vec = match s.gerror_irq_pending {
+                Some(PendingIrq::Wired) => Some(gerror_wired),
+                Some(PendingIrq::Msi(v)) => Some(v),
+                None => None,
+            };
+            let fire = vec.filter(|&v| !SmmuEnv::host_interrupt_mock_is_masked(v));
+            if fire.is_some() {
+                s.gerror_irq_pending = None;
             }
             fire
         });
-        if fire_gerror {
-            serviced.gerror = SmmuEnv::host_interrupt_mock_trigger(gerror_irq);
+        if let Some(vec) = fire_gerror {
+            serviced.gerror |= SmmuEnv::host_interrupt_mock_trigger(vec);
         }
         // The driver's worker thread gets to run, whether or not an interrupt asked it to.
         SmmuEnv::host_run_deferred_work();
@@ -1115,6 +1208,28 @@ impl SimSmmuV3 {
         self.with_state(|s| s.regs.irq_ctrl)
     }
 
+    /// Returns `(SMMU_GERROR_IRQ_CFG0, SMMU_GERROR_IRQ_CFG1, SMMU_GERROR_IRQ_CFG2)`.
+    #[inline]
+    pub fn read_gerror_irq_cfg(&self) -> (u64, u32, u32) {
+        self.with_state(|s| {
+            (s.regs.gerror_irq_cfg0, s.regs.gerror_irq_cfg1, s.regs.gerror_irq_cfg2)
+        })
+    }
+
+    /// Returns `(SMMU_EVENTQ_IRQ_CFG0, SMMU_EVENTQ_IRQ_CFG1, SMMU_EVENTQ_IRQ_CFG2)`.
+    #[inline]
+    pub fn read_eventq_irq_cfg(&self) -> (u64, u32, u32) {
+        self.with_state(|s| {
+            (s.regs.eventq_irq_cfg0, s.regs.eventq_irq_cfg1, s.regs.eventq_irq_cfg2)
+        })
+    }
+
+    /// Returns `SMMU_GERROR ^ SMMU_GERRORN` (currently active unacknowledged global error bits).
+    #[inline]
+    pub fn active_gerrors(&self) -> u32 {
+        self.with_state(|s| s.regs.gerror ^ s.regs.gerrorn)
+    }
+
     /// Returns `SMMU_STRTAB_BASE_CFG`.
     #[inline]
     pub fn read_strtab_base_cfg(&self) -> u32 {
@@ -1149,8 +1264,10 @@ impl SimSmmuV3State {
         self.last_bypass_gbpa = None;
         self.cons_idle_left = 0;
         self.cr0_ack_seen = true;
-        self.eventq_irq_pending = false;
-        self.gerror_irq_pending = false;
+        self.eventq_irq_pending = None;
+        self.gerror_irq_pending = None;
+        self.gerror_cfg_written = [false; 3];
+        self.eventq_cfg_written = [false; 3];
         self.l1_cache.fill(L1Cache::default());
         self.ste_cache.fill(SteCache::default());
         self.cd_cache.fill(CdCache::default());
@@ -1252,9 +1369,13 @@ impl SimSmmuV3State {
             }
         }
         if cfg.msi {
-            // The MSI addresses reset to unknown values.
+            // The MSI configuration registers reset to unknown values.
             self.regs.gerror_irq_cfg0 = 0x0000_00de_ad00_0040;
+            self.regs.gerror_irq_cfg1 = 0xdead_0001;
+            self.regs.gerror_irq_cfg2 = 0x3f;
             self.regs.eventq_irq_cfg0 = 0x0000_00de_ad00_0080;
+            self.regs.eventq_irq_cfg1 = 0xdead_0002;
+            self.regs.eventq_irq_cfg2 = 0x3f;
         }
         // The queue indices reset to unknown values.
         self.regs.cmdq_prod = 0x5;
@@ -1390,8 +1511,8 @@ impl SimSmmuV3State {
         self.stop_translating(false);
         self.draining = false;
         self.held_event_count = 0;
-        self.eventq_irq_pending = false;
-        self.gerror_irq_pending = false;
+        self.eventq_irq_pending = None;
+        self.gerror_irq_pending = None;
     }
 
     fn power_on(&mut self) {
@@ -1429,8 +1550,14 @@ impl SimSmmuV3State {
             eventq_prod: 0x09,
             eventq_cons: 0x13,
             gerror_irq_cfg0: if cfg.msi { 0x0000_00de_ad00_0040 } else { 0 },
+            gerror_irq_cfg1: if cfg.msi { 0xdead_0001 } else { 0 },
+            gerror_irq_cfg2: if cfg.msi { 0x3f } else { 0 },
             eventq_irq_cfg0: if cfg.msi { 0x0000_00de_ad00_0080 } else { 0 },
+            eventq_irq_cfg1: if cfg.msi { 0xdead_0002 } else { 0 },
+            eventq_irq_cfg2: if cfg.msi { 0x3f } else { 0 },
         };
+        self.gerror_cfg_written = [false; 3];
+        self.eventq_cfg_written = [false; 3];
         self.cr0_ack_polls = 0;
         self.irq_ack_polls = 0;
         self.gbpa_polls = 0;
@@ -1767,12 +1894,14 @@ impl SimSmmuV3State {
                 (dw[1] >> 48) & 0xf
             ));
         }
-        // MTCFG[99], ALLOCCFG[103:100], and SHCFG[109:108] (dw[1] bits [35], [39:36], [45:44]) are
-        // RES0 without SMMU_IDR1.ATTR_TYPES_OVR (IHI 0070H.a section 5.2).
-        const STE_DW1_ATTR_TYPES_MASK: u64 = (0x1f << 35) | (0x3 << 44);
+        // MemAttr[99:96], MTCFG[100], ALLOCCFG[104:101], and SHCFG[109:108]
+        // (dw[1] bits [35:32], [36], [40:37], [45:44]) are RES0 without
+        // SMMU_IDR1.ATTR_TYPES_OVR (IHI 0070H.a section 5.2).
+        const STE_DW1_ATTR_TYPES_MASK: u64 = (0x1ff << 32) | (0x3 << 44);
         if !self.cfg.attr_types_ovr && (dw[1] & STE_DW1_ATTR_TYPES_MASK) != 0 {
             self.hazard(format_args!(
-                "Stream table entry of StreamID {sid:#x} sets MTCFG/ALLOCCFG/SHCFG (doubleword 1 {:#x}), which are reserved without SMMU_IDR1.ATTR_TYPES_OVR",
+                "Stream table entry of StreamID {sid:#x} sets MemAttr/MTCFG/ALLOCCFG/SHCFG \
+                 (doubleword 1 {:#x}), which are reserved without SMMU_IDR1.ATTR_TYPES_OVR",
                 dw[1]
             ));
         }
@@ -2179,7 +2308,7 @@ impl SimSmmuV3State {
         self.regs.cmdq_cons = (self.regs.cmdq_cons & 0x000f_ffff) | (code << 24);
         self.regs.gerror ^= GERROR_CMDQ_ERR;
         if (self.regs.irq_ctrl & IRQ_CTRL_GERROR) != 0 {
-            self.gerror_irq_pending = true;
+            self.raise_gerror_irq();
         }
     }
 
@@ -2407,7 +2536,39 @@ impl SimSmmuV3State {
             (self.regs.eventq_prod & (1 << 31)) | ((prod + 1) & ((entries << 1) - 1));
         // The interrupt is raised when the queue goes from empty to non-empty.
         if prod == cons && (self.regs.irq_ctrl & IRQ_CTRL_EVENTQ) != 0 {
-            self.eventq_irq_pending = true;
+            self.raise_eventq_irq();
+        }
+    }
+
+    fn raise_eventq_irq(&mut self) {
+        if self.cfg.msi && (self.regs.eventq_irq_cfg0 & MSI_ADDR_MASK) != 0 {
+            let addr = self.regs.eventq_irq_cfg0 & MSI_ADDR_MASK;
+            if Some(addr) == SmmuEnv::msi_setspi_doorbell_paddr() {
+                self.eventq_irq_pending = Some(PendingIrq::Msi(self.regs.eventq_irq_cfg1));
+            } else if ((self.regs.gerror ^ self.regs.gerrorn) & GERROR_MSI_EVENTQ_ABT_ERR) == 0 {
+                // IHI 0070H.a section 3.18.1: aborted MSI write toggles GERROR.MSI_EVENTQ_ABT_ERR.
+                self.regs.gerror ^= GERROR_MSI_EVENTQ_ABT_ERR;
+                if (self.regs.irq_ctrl & IRQ_CTRL_GERROR) != 0 {
+                    self.raise_gerror_irq();
+                }
+            }
+        } else if self.cfg.wired_irqs {
+            self.eventq_irq_pending = Some(PendingIrq::Wired);
+        }
+    }
+
+    fn raise_gerror_irq(&mut self) {
+        if self.cfg.msi && (self.regs.gerror_irq_cfg0 & MSI_ADDR_MASK) != 0 {
+            let addr = self.regs.gerror_irq_cfg0 & MSI_ADDR_MASK;
+            if Some(addr) == SmmuEnv::msi_setspi_doorbell_paddr() {
+                self.gerror_irq_pending = Some(PendingIrq::Msi(self.regs.gerror_irq_cfg1));
+            } else if ((self.regs.gerror ^ self.regs.gerrorn) & GERROR_MSI_GERROR_ABT_ERR) == 0 {
+                // IHI 0070H.a section 3.18.1: aborted GERROR MSI write toggles
+                // GERROR.MSI_GERROR_ABT_ERR without recursing.
+                self.regs.gerror ^= GERROR_MSI_GERROR_ABT_ERR;
+            }
+        } else if self.cfg.wired_irqs {
+            self.gerror_irq_pending = Some(PendingIrq::Wired);
         }
     }
 
@@ -2422,7 +2583,7 @@ impl SimSmmuV3State {
     fn inject_global_error(&mut self, bit: u32) {
         self.regs.gerror ^= 1 << bit;
         if (self.regs.irq_ctrl & IRQ_CTRL_GERROR) != 0 {
-            self.gerror_irq_pending = true;
+            self.raise_gerror_irq();
         }
     }
 
@@ -2751,6 +2912,10 @@ impl SimSmmuV3State {
             }
             REG_GERROR => self.regs.gerror,
             REG_GERRORN => self.regs.gerrorn,
+            REG_GERROR_IRQ_CFG1 if self.cfg.msi => self.regs.gerror_irq_cfg1,
+            REG_GERROR_IRQ_CFG2 if self.cfg.msi => self.regs.gerror_irq_cfg2,
+            REG_EVENTQ_IRQ_CFG1 if self.cfg.msi => self.regs.eventq_irq_cfg1,
+            REG_EVENTQ_IRQ_CFG2 if self.cfg.msi => self.regs.eventq_irq_cfg2,
             REG_STRTAB_BASE_CFG => self.regs.strtab_base_cfg,
             REG_CMDQ_PROD => self.regs.cmdq_prod,
             REG_CMDQ_CONS => {
@@ -2963,18 +3128,49 @@ impl SimSmmuV3State {
             }
             REG_IRQ_CTRL => {
                 // An enabled interrupt source with a non-zero MSI address makes the SMMU write
-                // to that address each time the interrupt is raised.
+                // to that address each time the interrupt is raised. Allow it only when the
+                // driver explicitly programmed `CFG0..2` with the platform `SETSPI_NSR` doorbell
+                // and a Device memory attribute.
                 let rising = val & !self.regs.irq_ctrl;
-                for (bit, what, addr) in [
-                    (IRQ_CTRL_GERROR, "global error", self.regs.gerror_irq_cfg0),
-                    (IRQ_CTRL_EVENTQ, "event queue", self.regs.eventq_irq_cfg0),
+                let doorbell = SmmuEnv::msi_setspi_doorbell_paddr();
+                for (bit, what, cfg0, cfg2, written) in [
+                    (
+                        IRQ_CTRL_GERROR,
+                        "global error",
+                        self.regs.gerror_irq_cfg0,
+                        self.regs.gerror_irq_cfg2,
+                        self.gerror_cfg_written,
+                    ),
+                    (
+                        IRQ_CTRL_EVENTQ,
+                        "event queue",
+                        self.regs.eventq_irq_cfg0,
+                        self.regs.eventq_irq_cfg2,
+                        self.eventq_cfg_written,
+                    ),
                 ] {
-                    if self.cfg.msi && (rising & bit) != 0 && (addr & MSI_ADDR_MASK) != 0 {
-                        self.hazard(format_args!(
-                            "The {what} interrupt was enabled with a non-zero MSI address \
-                             ({addr:#x}): the SMMU would write its MSIs to memory the driver did \
-                             not choose"
-                        ));
+                    if self.cfg.msi && (rising & bit) != 0 && (cfg0 & MSI_ADDR_MASK) != 0 {
+                        let addr = cfg0 & MSI_ADDR_MASK;
+                        if !written[0] || Some(addr) != doorbell {
+                            self.hazard(format_args!(
+                                "The {what} interrupt was enabled with a non-zero MSI address \
+                                 ({cfg0:#x}): the SMMU would write its MSIs to memory the driver \
+                                 did not choose"
+                            ));
+                        } else {
+                            if !written[1] || !written[2] {
+                                self.hazard(format_args!(
+                                    "The {what} interrupt was enabled with MSI address {addr:#x} \
+                                     before CFG1 and CFG2 were programmed"
+                                ));
+                            }
+                            if (cfg2 & MSI_CFG2_MEMATTR_MASK) > 0x3 {
+                                self.hazard(format_args!(
+                                    "The {what} interrupt MSI CFG2 ({cfg2:#x}) does not specify a \
+                                     Device memory type for the SETSPI_NSR doorbell"
+                                ));
+                            }
+                        }
                     }
                 }
                 self.regs.irq_ctrl = val;
@@ -2988,6 +3184,10 @@ impl SimSmmuV3State {
                     self.regs.cmdq_cons &= 0x000f_ffff;
                 }
             }
+            REG_GERROR_IRQ_CFG1 if self.cfg.msi => self.write_msi_cfg1(MsiSource::Gerror, val),
+            REG_GERROR_IRQ_CFG2 if self.cfg.msi => self.write_msi_cfg2(MsiSource::Gerror, val),
+            REG_EVENTQ_IRQ_CFG1 if self.cfg.msi => self.write_msi_cfg1(MsiSource::Eventq, val),
+            REG_EVENTQ_IRQ_CFG2 if self.cfg.msi => self.write_msi_cfg2(MsiSource::Eventq, val),
             REG_STRTAB_BASE_CFG => {
                 if self.smmuen() {
                     self.hazard(format_args!(
@@ -3109,25 +3309,81 @@ impl SimSmmuV3State {
                 }
                 self.regs.eventq_base = val;
             }
-            REG_GERROR_IRQ_CFG0 if self.cfg.msi => {
-                if (self.regs.irq_ctrl & IRQ_CTRL_GERROR) != 0 {
-                    self.hazard(format_args!(
-                        "SMMU_GERROR_IRQ_CFG0 written ({val:#x}) while the global error interrupt \
-                         is enabled"
-                    ));
-                }
-                self.regs.gerror_irq_cfg0 = val;
-            }
-            REG_EVENTQ_IRQ_CFG0 if self.cfg.msi => {
-                if (self.regs.irq_ctrl & IRQ_CTRL_EVENTQ) != 0 {
-                    self.hazard(format_args!(
-                        "SMMU_EVENTQ_IRQ_CFG0 written ({val:#x}) while the event queue interrupt \
-                         is enabled"
-                    ));
-                }
-                self.regs.eventq_irq_cfg0 = val;
-            }
+            REG_GERROR_IRQ_CFG0 if self.cfg.msi => self.write_msi_cfg0(MsiSource::Gerror, val),
+            REG_EVENTQ_IRQ_CFG0 if self.cfg.msi => self.write_msi_cfg0(MsiSource::Eventq, val),
             other => self.unmodelled("64-bit write to", other, val),
+        }
+    }
+
+    fn write_msi_cfg0(&mut self, src: MsiSource, val: u64) {
+        let reg = src.reg_prefix();
+        let what = src.interrupt_name();
+        if (self.regs.irq_ctrl & src.irq_ctrl_bit()) != 0 {
+            self.hazard(format_args!(
+                "{reg}_CFG0 written ({val:#x}) while the {what} interrupt is enabled"
+            ));
+        }
+        if (val & !MSI_ADDR_MASK) != 0 {
+            self.hazard(format_args!("{reg}_CFG0 written ({val:#x}) with non-zero RES0 bits"));
+        }
+        let oas = super::registers::oas_bits(self.cfg.oas & 0x7).unwrap_or(48);
+        if val != 0 && (val >> oas) != 0 {
+            self.hazard(format_args!(
+                "{reg}_CFG0 written ({val:#x}) with address bits above SMMU_IDR5.OAS ({oas} bits)"
+            ));
+        }
+        match src {
+            MsiSource::Gerror => {
+                self.regs.gerror_irq_cfg0 = val & MSI_ADDR_MASK;
+                self.gerror_cfg_written[0] = true;
+            }
+            MsiSource::Eventq => {
+                self.regs.eventq_irq_cfg0 = val & MSI_ADDR_MASK;
+                self.eventq_cfg_written[0] = true;
+            }
+        }
+    }
+
+    fn write_msi_cfg1(&mut self, src: MsiSource, val: u32) {
+        let reg = src.reg_prefix();
+        let what = src.interrupt_name();
+        if (self.regs.irq_ctrl & src.irq_ctrl_bit()) != 0 {
+            self.hazard(format_args!(
+                "{reg}_CFG1 written ({val:#x}) while the {what} interrupt is enabled"
+            ));
+        }
+        match src {
+            MsiSource::Gerror => {
+                self.regs.gerror_irq_cfg1 = val;
+                self.gerror_cfg_written[1] = true;
+            }
+            MsiSource::Eventq => {
+                self.regs.eventq_irq_cfg1 = val;
+                self.eventq_cfg_written[1] = true;
+            }
+        }
+    }
+
+    fn write_msi_cfg2(&mut self, src: MsiSource, val: u32) {
+        let reg = src.reg_prefix();
+        let what = src.interrupt_name();
+        if (self.regs.irq_ctrl & src.irq_ctrl_bit()) != 0 {
+            self.hazard(format_args!(
+                "{reg}_CFG2 written ({val:#x}) while the {what} interrupt is enabled"
+            ));
+        }
+        if (val & !MSI_CFG2_MASK) != 0 {
+            self.hazard(format_args!("{reg}_CFG2 written ({val:#x}) with non-zero RES0 bits"));
+        }
+        match src {
+            MsiSource::Gerror => {
+                self.regs.gerror_irq_cfg2 = val & MSI_CFG2_MASK;
+                self.gerror_cfg_written[2] = true;
+            }
+            MsiSource::Eventq => {
+                self.regs.eventq_irq_cfg2 = val & MSI_CFG2_MASK;
+                self.eventq_cfg_written[2] = true;
+            }
         }
     }
 
@@ -3657,6 +3913,8 @@ pub struct RustSmmuV3Harness {
     expected_sid_bits: Option<u8>,
     // The flags the boot data gives each interrupt, if not rising-edge.
     irq_flags: Option<ArmSmmuIrqFlags>,
+    // Whether the boot data sets `ArmSmmuV3Flags::MSI_IRQ`.
+    msi_irq: bool,
     expected_attr_perms_ovr: Option<bool>,
     // What the driver has been told of the hardware's power.
     hw_use: HwUse,
@@ -3743,6 +4001,7 @@ impl RustSmmuV3Harness {
             pmts: [const { None }; MAX_MODEL_PMTS],
             expected_sid_bits: None,
             irq_flags: None,
+            msi_irq: false,
             expected_attr_perms_ovr: None,
             hw_use: HwUse::NotOurs,
             power_cycle_period: 0,
@@ -3802,6 +4061,7 @@ impl RustSmmuV3Harness {
         self.hw.reset_with_config(cfg);
         self.expected_sid_bits = None;
         self.irq_flags = None;
+        self.msi_irq = false;
         self.expected_attr_perms_ovr = None;
         self.hw_use = HwUse::NotOurs;
         self.power_cycle_ops = 0;
@@ -3835,6 +4095,11 @@ impl RustSmmuV3Harness {
     /// interrupts (rising-edge unless told). Cleared by a reset.
     pub fn set_irq_flags(&mut self, flags: Option<ArmSmmuIrqFlags>) {
         self.irq_flags = flags;
+    }
+
+    /// Sets whether the boot data sets `ArmSmmuV3Flags::MSI_IRQ`. Cleared by a reset.
+    pub fn set_msi_irq(&mut self, msi_irq: bool) {
+        self.msi_irq = msi_irq;
     }
 
     /// Returns what the driver has been told of the hardware's power.
@@ -3999,6 +4264,9 @@ impl RustSmmuV3Harness {
         }
         if !cfg.powered_at_boot {
             self.zbi_config.flags |= ArmSmmuV3Flags::OFF_AT_BOOT;
+        }
+        if self.msi_irq {
+            self.zbi_config.flags |= ArmSmmuV3Flags::MSI_IRQ;
         }
         if let Some(sid_bits) = self.expected_sid_bits {
             self.zbi_config.flags |= ArmSmmuV3Flags::EXPECTED_STREAM_ID_BITS_VALID;
