@@ -7,6 +7,18 @@
 //! Arm Activity Monitors Unit (FEAT_AMUv1 / FEAT_AMUv1p1) support and the
 //! read-only `k amu` diagnostic command.
 //!
+//! Each CPU records what it detects about its AMU when it is initialized, at
+//! boot and each time it is turned on. The record is per CPU because the cores
+//! of one system can differ. `ID_AA64PFR0_EL1.AMU` is always read and recorded.
+//! The kernel does nothing else unless it was booted with
+//! `kernel.arm64.enable-amu`. With the option, a CPU that has an AMU also
+//! records its counter configuration, clears `AMUSERENR_EL0`, and checks that
+//! the four architected group 0 counters are 64 bits wide and enabled. A CPU
+//! that fails the check is logged and left out, and the other CPUs are still
+//! used. A PSCI suspend that powers the core down comes back without the CPU
+//! initialization, so `AMUSERENR_EL0` is cleared and the counter enables are
+//! checked again there.
+//!
 //! `k amu` reads the AMU configuration registers, the four architected group 0
 //! counters, and any implemented group 1 (auxiliary) event-type and counter
 //! registers on each online CPU (or one specified CPU), sampling counter deltas
@@ -23,14 +35,389 @@
 //! and the last `reading` line in the kernel log names the CPU and register.
 //! Neither mode moves the console thread, and nothing prints in a callback.
 //!
-//! The command reads nothing unless the kernel was booted with
-//! `kernel.arm64.enable-amu=true`. With the option set, it only checks
+//! The command reads no register unless the kernel was booted with
+//! `kernel.arm64.enable-amu=true`. Without the option it only prints what each
+//! CPU recorded about `ID_AA64PFR0_EL1.AMU`. With the option set, it only checks
 //! `ID_AA64PFR0_EL1.AMU` before it reads AMU registers. If a higher exception
 //! level has not enabled access (EL3 firmware leaves `CPTR_EL3.TAM` set, or
 //! EL2 leaves `CPTR_EL2.TAM` set under a kernel at EL1), the first read traps
 //! and can hang the CPU. The `-v` lines go through the debuglog, which reaches
 //! the serial console asynchronously, so the last line may be lost in such a
 //! hang unless the kernel was booted with `kernel.bypass-debuglog`.
+
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+use bitrs::layout;
+use boot_options::BootOptions;
+use debug::dprintf;
+use libarch::arm64::{
+    AMCFGR_EL0, AMCGCR_EL0, ActivityMonitorsConfigurationRegister,
+    ActivityMonitorsCounterGroupConfigurationRegister, ID_AA64PFR0_EL1, IdAa64Pfr0Amu,
+    ProcessorFeatureRegister0, isb,
+};
+use regio::arm64::{SysReg, spec};
+
+use super::mp::arch_curr_cpu_num;
+use crate::kernel::mp::SMP_MAX_CPUS;
+use crate::kernel::thread::AutoPreemptDisabler;
+
+const MAX_GROUP0_COUNTERS: usize = 4;
+/// The counter width, in bits, that the kernel requires.
+const REQUIRED_COUNTER_BITS: u8 = 64;
+const GROUP0_ALL_MASK: u64 = (1 << MAX_GROUP0_COUNTERS) - 1;
+
+const AMUSERENR_EL0: SysReg<spec::AMUSERENR_EL0, u64> = SysReg::new();
+const AMCNTENSET0_EL0: SysReg<spec::AMCNTENSET0_EL0, u64> = SysReg::new();
+const AMCNTENSET1_EL0: SysReg<spec::AMCNTENSET1_EL0, u64> = SysReg::new();
+
+layout!({
+    /// What a CPU detected about its AMU in [`init_percpu`]. It is one word so
+    /// that it can be kept in an atomic. A zero word means that the CPU has not
+    /// been initialized.
+    struct Features(u64);
+    {
+        /// The low bits of `AMCNTENSET1_EL0`: the enabled group 1 counters.
+        let enabled1 @ 63..48;
+        /// The low bits of `AMCNTENSET0_EL0`: the enabled group 0 counters.
+        let enabled0 @ 47..32;
+        /// `AMCGCR_EL0.CG1NC`: the number of group 1 (auxiliary) counters.
+        let group1_counters @ 31..24;
+        /// `AMCGCR_EL0.CG0NC`: the number of group 0 (architected) counters.
+        let group0_counters @ 23..16;
+        /// The counter size in bits, from `AMCFGR_EL0`.
+        let counter_bits @ 15..8;
+        let __ @ 7..6;
+        /// Set if the configuration fields above were read. That needs an AMU
+        /// and `kernel.arm64.enable-amu`.
+        let has_config @ 5;
+        /// Set once the CPU has stored its `amu` field.
+        let detected @ 4;
+        /// `ID_AA64PFR0_EL1.AMU`. Use `try_amu` to read it, because a new CPU
+        /// can report a value that `IdAa64Pfr0Amu` does not name.
+        let amu @ 3..0: IdAa64Pfr0Amu;
+    }
+});
+
+impl Features {
+    /// Starts the record of a CPU from its `ID_AA64PFR0_EL1`.
+    fn from_id_register(pfr0: ProcessorFeatureRegister0) -> Self {
+        // This copies the raw field, whatever its value is.
+        let amu = (pfr0.bits() & ProcessorFeatureRegister0::AMU_MASK)
+            >> ProcessorFeatureRegister0::AMU_SHIFT;
+        let mut features = Self::from(amu << Self::AMU_SHIFT);
+        features.set_detected(true);
+        features
+    }
+
+    /// The raw value of `ID_AA64PFR0_EL1.AMU`.
+    fn amu_id(&self) -> u64 {
+        (self.bits() & Self::AMU_MASK) >> Self::AMU_SHIFT
+    }
+
+    /// Whether the CPU reported an AMU. A value that this code does not know
+    /// counts as one: ID fields only grow, so it is a later version.
+    fn has_amu(&self) -> bool {
+        !matches!(self.try_amu(), Ok(IdAa64Pfr0Amu::None))
+    }
+
+    /// Records what the AMU configuration registers of the CPU said.
+    /// `enabled0` and `enabled1` are `AMCNTENSET0_EL0` and `AMCNTENSET1_EL0`.
+    fn set_config(
+        &mut self,
+        amcfgr: ActivityMonitorsConfigurationRegister,
+        amcgcr: ActivityMonitorsCounterGroupConfigurationRegister,
+        enabled0: u64,
+        enabled1: u64,
+    ) {
+        self.set_has_config(true);
+        // The size is at most 64. The enable registers have one bit per
+        // counter, and a group has at most 16 counters.
+        self.set_counter_bits(amcfgr.counter_bits() as u8);
+        self.set_group0_counters(amcgcr.cg0nc());
+        self.set_group1_counters(amcgcr.cg1nc());
+        self.set_enabled0(enabled0 as u16);
+        self.set_enabled1(enabled1 as u16);
+    }
+
+    /// Whether the kernel can use the four architected group 0 counters of the
+    /// CPU: it must have an AMU, and the counters must all exist, be
+    /// [`REQUIRED_COUNTER_BITS`] bits wide, and be enabled.
+    fn is_usable(&self) -> bool {
+        self.has_amu()
+            && self.has_config()
+            && self.counter_bits() == REQUIRED_COUNTER_BITS
+            && usize::from(self.group0_counters()) >= MAX_GROUP0_COUNTERS
+            && (u64::from(self.enabled0()) & GROUP0_ALL_MASK) == GROUP0_ALL_MASK
+    }
+}
+
+/// Whether a CPU has logged that its AMU is present but unused because the
+/// boot option is off. Only the first CPU with an AMU that is initialized logs
+/// it, about itself.
+static LOGGED_AMU_PRESENT_BUT_DISABLED: AtomicBool = AtomicBool::new(false);
+
+/// Per-CPU AMU state.
+///
+/// Aligned to `MAX_CACHE_LINE` to avoid false sharing between CPUs. Each slot
+/// is only mutated on its owning CPU with migration prevented (or interrupts
+/// disabled), so `Relaxed` atomic accesses compile to plain loads and stores
+/// while keeping diagnostic reads free of data races.
+#[repr(align(64))]
+struct PerCpuAmu {
+    /// Whether the kernel uses the group 0 counters of this CPU.
+    enabled: AtomicBool,
+    /// The [`Features`] word of this CPU.
+    features: AtomicU64,
+    /// Whether this CPU has logged that it is about to access AMU registers.
+    /// Logged once, for the same reason as `logged_unusable`.
+    logged_access: AtomicBool,
+    /// Whether this CPU has logged that its counters are unusable. A CPU is
+    /// initialized again each time it is turned on, which can be often, so
+    /// this is logged once.
+    logged_unusable: AtomicBool,
+    /// Set by [`resume_curr_cpu`] when counters were found disabled after a
+    /// suspend, and cleared when [`log_pending_resume_curr_cpu`] logs it.
+    pending_log_disabled_after_resume: AtomicBool,
+}
+
+zr::static_assert!(core::mem::align_of::<PerCpuAmu>() == super::MAX_CACHE_LINE);
+
+impl PerCpuAmu {
+    const fn new() -> Self {
+        Self {
+            enabled: AtomicBool::new(false),
+            features: AtomicU64::new(0),
+            logged_access: AtomicBool::new(false),
+            logged_unusable: AtomicBool::new(false),
+            pending_log_disabled_after_resume: AtomicBool::new(false),
+        }
+    }
+
+    #[inline]
+    fn is_enabled(&self) -> bool {
+        self.enabled.load(Ordering::Relaxed)
+    }
+
+    fn features(&self) -> Features {
+        Features::from(self.features.load(Ordering::Relaxed))
+    }
+
+    fn set_features(&self, features: Features) {
+        self.features.store(features.bits(), Ordering::Relaxed);
+    }
+
+    /// Stops using the counters of this CPU after a suspend left them no
+    /// longer all enabled. `enabled0` is `AMCNTENSET0_EL0` as read after the
+    /// suspend. The record takes it, so that it reports the current state and
+    /// no longer says that the counters are usable, and arms the deferred
+    /// resume log.
+    fn disable_after_suspend(&self, enabled0: u64) {
+        let mut features = self.features();
+        features.set_enabled0(enabled0 as u16);
+        self.set_features(features);
+        self.enabled.store(false, Ordering::Relaxed);
+        self.pending_log_disabled_after_resume.store(true, Ordering::Relaxed);
+    }
+
+    fn take_pending_disabled_after_resume(&self) -> bool {
+        if self.pending_log_disabled_after_resume.load(Ordering::Relaxed) {
+            self.pending_log_disabled_after_resume.store(false, Ordering::Relaxed);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+static PERCPU_AMU: [PerCpuAmu; SMP_MAX_CPUS] = [const { PerCpuAmu::new() }; SMP_MAX_CPUS];
+
+/// Detects the AMU of the calling CPU during boot and hotplug (`CPU_ON`), and
+/// with `kernel.arm64.enable-amu` sets it up for use by the kernel.
+///
+/// The kernel does not enable counters. `AMCNTENSET0_EL0` and
+/// `AMCNTENSET1_EL0` can only be written at the highest implemented exception
+/// level, so a kernel that runs below EL3 firmware cannot enable the counters
+/// and takes them as firmware left them. A CPU whose group 0 counters are not
+/// all enabled is left out.
+///
+/// Disables preemption while reading and storing this CPU's state, so it can
+/// run both on secondary CPUs (interrupts disabled) and on the boot CPU during
+/// `arch_late_init_percpu`.
+pub(super) fn init_percpu() {
+    let _preempt = AutoPreemptDisabler::new();
+    let cpu = arch_curr_cpu_num();
+    let slot = &PERCPU_AMU[cpu as usize];
+    let option = BootOptions::get().arm64_enable_amu;
+
+    // Firmware cannot trap the ID register, so this is done without the option
+    // as well. Every other AMU register is only accessed with the option.
+    let mut features = Features::from_id_register(ID_AA64PFR0_EL1.read());
+    if !option
+        && features.has_amu()
+        && !LOGGED_AMU_PRESENT_BUT_DISABLED.swap(true, Ordering::Relaxed)
+    {
+        dprintf!(
+            INFO,
+            "ARM cpu {}: AMU present (ID_AA64PFR0_EL1.AMU = {:#x}), unused with \
+             kernel.arm64.enable-amu set to false; other CPUs not logged\n",
+            cpu,
+            features.amu_id(),
+        );
+    }
+    if !option || !features.has_amu() {
+        // Without the option `AMUSERENR_EL0` is not cleared either. Firmware
+        // can trap writes to AMU registers as well as reads, so the kernel
+        // touches none of them and EL0 access stays as firmware configured it.
+        slot.set_features(features);
+        return;
+    }
+
+    // Logged before the first AMU register access, so that a CPU that hangs
+    // in a firmware trap here can be told from the log.
+    if !slot.logged_access.swap(true, Ordering::Relaxed) {
+        dprintf!(INFO, "ARM cpu {}: AMU: accessing registers (kernel.arm64.enable-amu)\n", cpu);
+    }
+
+    // Disallow EL0 reads uniformly across CPUs; firmware may leave AMUSERENR_EL0
+    // set inconsistently across cores on cold boot and CPU_ON.
+    AMUSERENR_EL0.write(0);
+    isb();
+
+    let cfg = AMCFGR_EL0.read();
+    let amcgcr = AMCGCR_EL0.read();
+    let enabled0 = AMCNTENSET0_EL0.read();
+    // Accessing `AMCNTENSET1_EL0` is UNDEFINED if no group 1 counters are
+    // implemented, which is when `AMCFGR_EL0.NCG` is zero: one counter group.
+    let enabled1 = if cfg.counter_groups() > 1 { AMCNTENSET1_EL0.read() } else { 0 };
+    features.set_config(cfg, amcgcr, enabled0, enabled1);
+    slot.set_features(features);
+
+    if !features.is_usable() {
+        slot.enabled.store(false, Ordering::Relaxed);
+        if !slot.logged_unusable.swap(true, Ordering::Relaxed) {
+            dprintf!(
+                CRITICAL,
+                "ARM cpu {}: AMU unusable (bits={}, cg0nc={}, enabled0={:#x})\n",
+                cpu,
+                cfg.counter_bits(),
+                amcgcr.cg0nc(),
+                enabled0,
+            );
+        }
+        return;
+    }
+
+    let was_enabled = slot.enabled.swap(true, Ordering::Relaxed);
+    if !was_enabled {
+        dprintf!(
+            INFO,
+            "ARM cpu {}: AMU enabled (ID_AA64PFR0_EL1.AMU = {:#x})\n",
+            cpu,
+            features.amu_id(),
+        );
+    }
+}
+
+/// What [`resume_curr_cpu`] needs to know about the calling CPU from before
+/// the suspend. [`suspend_curr_cpu`] returns it.
+///
+/// It is kept as a value passed across the suspend, so that state read from
+/// the CPU before the call, which a power-down can destroy, can be added
+/// without changing callers.
+#[derive(Debug)]
+#[must_use]
+pub struct SuspendState {
+    /// Whether the kernel was using the counters of this CPU.
+    enabled: bool,
+}
+
+/// Notes the calling CPU's AMU state before a PSCI suspend call that may power
+/// down the core.
+///
+/// Pair with [`resume_curr_cpu`] if the PSCI call actually powered the CPU
+/// down.
+///
+/// # Safety
+///
+/// Interrupts must be disabled, and must stay disabled until the PSCI call.
+pub unsafe fn suspend_curr_cpu() -> SuspendState {
+    debug_assert!(crate::arch_rs::ints_disabled());
+    SuspendState { enabled: PERCPU_AMU[arch_curr_cpu_num() as usize].is_enabled() }
+}
+
+/// Restores AMU control state after returning from a PSCI power-down suspend,
+/// and stops using the counters of the calling CPU if they are no longer all
+/// enabled.
+///
+/// A CPU that powered down comes back through `psci_do_resume`, which bypasses
+/// `arch_late_init_percpu`, so this redoes the part of [`init_percpu`] that the
+/// power-down undid.
+///
+/// This runs before the interrupt controller, timer, and platform power state
+/// have been restored, so it never logs directly; call
+/// [`log_pending_resume_curr_cpu`] on the same CPU once those have resumed.
+///
+/// # Safety
+///
+/// Interrupts must be disabled. The calling CPU must have just returned from
+/// a PSCI suspend that actually powered it down. `state` must be what
+/// [`suspend_curr_cpu`] returned on this CPU before that suspend.
+pub unsafe fn resume_curr_cpu(state: SuspendState) {
+    debug_assert!(crate::arch_rs::ints_disabled());
+    let cpu = arch_curr_cpu_num();
+    let slot = &PERCPU_AMU[cpu as usize];
+    if !BootOptions::get().arm64_enable_amu || !slot.features().has_amu() {
+        return;
+    }
+
+    AMUSERENR_EL0.write(0);
+    isb();
+
+    // A CPU whose counters were unused before the suspend is not checked
+    // again, which means its counters stay unused until its next `CPU_ON`. A
+    // re-enable check is feasible, but costly for the logic that persists
+    // counts, so we do not implement one. Note that the boot CPU never gets a
+    // `CPU_ON` except at boot. In theory, it could get stuck with its counters
+    // disabled, but we do not expect firmware to change the state of the
+    // counters across suspends.
+    if !state.enabled {
+        return;
+    }
+
+    let enabled0 = AMCNTENSET0_EL0.read();
+    if (enabled0 & GROUP0_ALL_MASK) != GROUP0_ALL_MASK {
+        slot.disable_after_suspend(enabled0);
+    }
+}
+
+/// Emits any log messages recorded by [`resume_curr_cpu`] on the calling CPU.
+///
+/// Call on the resumed CPU once the interrupt controller, timer, and platform
+/// resume hooks have finished, with interrupts or preemption disabled so the
+/// calling thread cannot migrate across CPUs.
+pub fn log_pending_resume_curr_cpu() {
+    debug_assert!(crate::arch_rs::ints_disabled() || !crate::kernel::thread::preempt_is_enabled());
+    let cpu = arch_curr_cpu_num();
+    let slot = &PERCPU_AMU[cpu as usize];
+    if slot.take_pending_disabled_after_resume() {
+        dprintf!(
+            CRITICAL,
+            "ARM cpu {}: AMU counters disabled after resume (enabled0={:#x})\n",
+            cpu,
+            slot.features().enabled0(),
+        );
+    }
+}
+
+/// Returns whether kernel AMU counter tracking is enabled on the calling CPU.
+///
+/// Call with interrupts or preemption disabled so the calling thread cannot
+/// migrate across CPUs.
+#[inline]
+pub fn is_enabled_on_curr_cpu() -> bool {
+    debug_assert!(crate::arch_rs::ints_disabled() || !crate::kernel::thread::preempt_is_enabled());
+    PERCPU_AMU[arch_curr_cpu_num() as usize].is_enabled()
+}
 
 /// Fractional bits of the `delta_cycles / delta_cnt` ratio in [`implied_clock_mhz`].
 #[cfg(any(console_enabled, ktest))]
@@ -106,7 +493,9 @@ mod console {
     use zx_status::Status;
     use zx_types::ZX_OK;
 
-    use super::implied_clock_mhz;
+    use super::{
+        Features, MAX_GROUP0_COUNTERS, PERCPU_AMU, implied_clock_mhz, is_enabled_on_curr_cpu,
+    };
     use crate::arch_rs::arm64::arch::arm64_get_boot_el;
     use crate::console::{CMD_AVAIL_NORMAL, CmdArgs, static_command};
     use crate::kernel::mp::{MpIpiTarget, get_online_mask, is_cpu_online, sync_exec};
@@ -117,7 +506,6 @@ mod console {
 
     /// How long each CPU spins between the two counter samples.
     const SPIN_MS: u32 = 1;
-    const MAX_GROUP0_COUNTERS: usize = 4;
     const MAX_GROUP1_COUNTERS: usize = 16;
 
     fn read_sysreg<Spec>() -> u64
@@ -138,18 +526,19 @@ mod console {
     // before the read and the raw value after it.
     const ID_AA64PFR0_EL1_REG: Register =
         Register { name: "ID_AA64PFR0_EL1", read: || ID_AA64PFR0_EL1.read().bits() };
-    const AMCR_EL0: Register = Register { name: "AMCR_EL0", read: read_sysreg::<spec::AMCR_EL0> };
-    const AMCFGR_EL0: Register =
+    const AMCR_EL0_REG: Register =
+        Register { name: "AMCR_EL0", read: read_sysreg::<spec::AMCR_EL0> };
+    const AMCFGR_EL0_REG: Register =
         Register { name: "AMCFGR_EL0", read: || libarch::arm64::AMCFGR_EL0.read().bits() };
-    const AMCGCR_EL0: Register =
+    const AMCGCR_EL0_REG: Register =
         Register { name: "AMCGCR_EL0", read: || libarch::arm64::AMCGCR_EL0.read().bits() };
-    const AMCG1IDR_EL0: Register =
+    const AMCG1IDR_EL0_REG: Register =
         Register { name: "AMCG1IDR_EL0", read: || libarch::arm64::AMCG1IDR_EL0.read().bits() };
-    const AMUSERENR_EL0: Register =
+    const AMUSERENR_EL0_REG: Register =
         Register { name: "AMUSERENR_EL0", read: read_sysreg::<spec::AMUSERENR_EL0> };
-    const AMCNTENSET0_EL0: Register =
+    const AMCNTENSET0_EL0_REG: Register =
         Register { name: "AMCNTENSET0_EL0", read: read_sysreg::<spec::AMCNTENSET0_EL0> };
-    const AMCNTENSET1_EL0: Register =
+    const AMCNTENSET1_EL0_REG: Register =
         Register { name: "AMCNTENSET1_EL0", read: read_sysreg::<spec::AMCNTENSET1_EL0> };
 
     /// The four architected group 0 counters, `AMEVCNTR0<n>_EL0`.
@@ -225,6 +614,8 @@ mod console {
         amuserenr: AtomicU64,
         /// `AMCNTENSET0_EL0`.
         enabled0: AtomicU64,
+        /// Whether the kernel uses the counters of this CPU.
+        kernel_enabled: AtomicBool,
         /// Bit n is set if group 1 counter n is implemented.
         g1_mask: AtomicU64,
         /// `AMCNTENSET1_EL0`, read only if there are group 1 counters.
@@ -248,6 +639,7 @@ mod console {
                 amcgcr: AtomicU64::new(0),
                 amuserenr: AtomicU64::new(0),
                 enabled0: AtomicU64::new(0),
+                kernel_enabled: AtomicBool::new(false),
                 g1_mask: AtomicU64::new(0),
                 enabled1: AtomicU64::new(0),
                 event_types: [const { AtomicU64::new(0) }; MAX_GROUP1_COUNTERS],
@@ -305,12 +697,12 @@ mod console {
             Ok(IdAa64Pfr0Amu::Amuv1p1) | Err(_) => false,
         };
 
-        store(|s| &s.amcr, read(&AMCR_EL0)?);
-        store(|s| &s.amcfgr, read(&AMCFGR_EL0)?);
-        let amcgcr_raw = read(&AMCGCR_EL0)?;
+        store(|s| &s.amcr, read(&AMCR_EL0_REG)?);
+        store(|s| &s.amcfgr, read(&AMCFGR_EL0_REG)?);
+        let amcgcr_raw = read(&AMCGCR_EL0_REG)?;
         store(|s| &s.amcgcr, amcgcr_raw);
-        store(|s| &s.amuserenr, read(&AMUSERENR_EL0)?);
-        store(|s| &s.enabled0, read(&AMCNTENSET0_EL0)?);
+        store(|s| &s.amuserenr, read(&AMUSERENR_EL0_REG)?);
+        store(|s| &s.enabled0, read(&AMCNTENSET0_EL0_REG)?);
 
         let amcgcr = ActivityMonitorsCounterGroupConfigurationRegister::from(amcgcr_raw);
         let cg1nc = usize::from(amcgcr.cg1nc());
@@ -328,10 +720,10 @@ mod console {
                 let n = cg1nc.min(MAX_GROUP1_COUNTERS);
                 if n == MAX_GROUP1_COUNTERS { u16::MAX } else { (1u16 << n) - 1 }
             } else {
-                ActivityMonitorsCounterGroup1IdRegister::from(read(&AMCG1IDR_EL0)?).amevcntr1()
+                ActivityMonitorsCounterGroup1IdRegister::from(read(&AMCG1IDR_EL0_REG)?).amevcntr1()
             };
             store(|s| &s.g1_mask, counters.g1_mask.into());
-            store(|s| &s.enabled1, read(&AMCNTENSET1_EL0)?);
+            store(|s| &s.enabled1, read(&AMCNTENSET1_EL0_REG)?);
             for (i, typer) in GROUP1_EVENT_TYPES.iter().enumerate() {
                 if counters.has_g1(i) {
                     let event_type = read(typer)?;
@@ -349,6 +741,9 @@ mod console {
     /// counters twice, `SPIN_MS` apart. The caller must keep the thread on this
     /// CPU. This prints nothing, so it can run in an IPI callback.
     fn collect(slot: &SampleSlot) {
+        // The flag is read here, on the CPU that owns it, so that it belongs with
+        // the registers in the same sample.
+        slot.kernel_enabled.store(is_enabled_on_curr_cpu(), Ordering::Relaxed);
         let Ok(counters) = read_config(Some(slot), |reg| Some((reg.read)())) else {
             return;
         };
@@ -440,24 +835,59 @@ mod console {
         true
     }
 
+    /// The name of the `ID_AA64PFR0_EL1.AMU` value in `features`. This is the
+    /// one place that names the AMU versions.
+    fn amu_version_name(features: &Features) -> &'static str {
+        match features.try_amu() {
+            Ok(IdAa64Pfr0Amu::None) => "no AMU",
+            Ok(IdAa64Pfr0Amu::Amuv1) => "AMUv1",
+            Ok(IdAa64Pfr0Amu::Amuv1p1) => "AMUv1p1",
+            Err(_) => "unknown AMU version",
+        }
+    }
+
+    /// Prints what is recorded in memory about `cpu`'s AMU. This only reads
+    /// memory, so it is also used when the AMU must not be touched.
+    fn print_detected(cpu: cpu_num_t) {
+        let features = PERCPU_AMU[cpu as usize].features();
+        if !features.detected() {
+            kprintln!("amu: cpu {}: init has not run on this CPU", cpu);
+            return;
+        }
+        kprintln!(
+            "amu: cpu {}: recorded ID_AA64PFR0_EL1.AMU = {:#x} ({:s})",
+            cpu,
+            features.amu_id(),
+            amu_version_name(&features),
+        );
+        if features.has_config() {
+            kprintln!(
+                "amu: cpu {}: recorded {}-bit counters, group 0: {} (enabled={:#x}), \
+                 group 1: {} (enabled={:#x})",
+                cpu,
+                features.counter_bits(),
+                features.group0_counters(),
+                features.enabled0(),
+                features.group1_counters(),
+                features.enabled1(),
+            );
+        }
+    }
+
     /// Prints what [`collect`] read on `cpu`.
     fn print(cpu: cpu_num_t, sample: &SampleSlot) {
         let load = |a: &AtomicU64| a.load(Ordering::Relaxed);
 
-        match ProcessorFeatureRegister0::from(load(&sample.id_aa64pfr0)).try_amu() {
-            Ok(IdAa64Pfr0Amu::None) => {
-                kprintln!("amu: cpu {}: no AMU (ID_AA64PFR0_EL1.AMU = 0)", cpu);
-                return;
-            }
-            Ok(IdAa64Pfr0Amu::Amuv1) => {
-                kprintln!("amu: cpu {}: AMUv1 (ID_AA64PFR0_EL1.AMU = 1)", cpu);
-            }
-            Ok(IdAa64Pfr0Amu::Amuv1p1) => {
-                kprintln!("amu: cpu {}: AMUv1p1 (ID_AA64PFR0_EL1.AMU = 2)", cpu);
-            }
-            Err(raw) => {
-                kprintln!("amu: cpu {}: AMU (ID_AA64PFR0_EL1.AMU = {:#x})", cpu, raw.0);
-            }
+        let id =
+            Features::from_id_register(ProcessorFeatureRegister0::from(load(&sample.id_aa64pfr0)));
+        kprintln!(
+            "amu: cpu {}: {:s} (ID_AA64PFR0_EL1.AMU = {:#x})",
+            cpu,
+            amu_version_name(&id),
+            id.amu_id(),
+        );
+        if !id.has_amu() {
+            return;
         }
 
         let amcfgr = ActivityMonitorsConfigurationRegister::from(load(&sample.amcfgr));
@@ -569,7 +999,9 @@ mod console {
             SPIN_MS
         );
         kprintln!("read in an IPI of its own, and its name is logged before that IPI is sent.");
-        kprintln!("Reads nothing unless the kernel was booted with kernel.arm64.enable-amu=true.");
+        kprintln!("Reads no register unless the kernel was booted with");
+        kprintln!("kernel.arm64.enable-amu=true. Without it, only prints the AMU version that");
+        kprintln!("each CPU reported when it was initialized.");
         kprintln!("If EL3 or EL2 traps AMU register access (CPTR_EL3.TAM, CPTR_EL2.TAM), the");
         kprintln!("first read can hang the CPU. Boot with kernel.bypass-debuglog to see the");
         kprintln!("last -v line.");
@@ -617,13 +1049,7 @@ mod console {
             }
         }
 
-        // The kernel does not access the AMU registers unless the boot option allows it,
-        // because firmware can trap them.
-        if !BootOptions::get().arm64_enable_amu {
-            kprintln!("amu: disabled, boot with kernel.arm64.enable-amu=true to use this command");
-            return Status::BAD_STATE.into_raw();
-        }
-
+        // The CPU argument is checked the same way whether or not the option is set.
         let online = get_online_mask();
         let targets = match target_cpu {
             Some(cpu) => {
@@ -638,6 +1064,18 @@ mod console {
             None => online,
         };
 
+        // The kernel does not access the AMU registers unless the boot option allows it,
+        // because firmware can trap them. What each CPU found in its ID register is in memory.
+        if !BootOptions::get().arm64_enable_amu {
+            for cpu in 0..PerCpu::processor_count() as cpu_num_t {
+                if (targets & cpu_num_to_mask(cpu)) != 0 {
+                    print_detected(cpu);
+                }
+            }
+            kprintln!("amu: disabled, boot with kernel.arm64.enable-amu=true to use this command");
+            return Status::BAD_STATE.into_raw();
+        }
+
         kprintln!("amu: running at EL{}", arm64_get_boot_el());
 
         for cpu in 0..PerCpu::processor_count() as cpu_num_t {
@@ -648,6 +1086,7 @@ mod console {
                 kprintln!("amu: cpu {}: went offline, skipping", cpu);
                 continue;
             }
+            print_detected(cpu);
             // Printed before the first register read, so that a hang in firmware can be
             // attributed to a CPU.
             kprintln!("amu: cpu {}: probing", cpu);
@@ -660,6 +1099,11 @@ mod console {
                 kprintln!("amu: cpu {}: went offline, skipping", cpu);
                 continue;
             }
+            kprintln!(
+                "amu: cpu {}: kernel state: {:s}",
+                cpu,
+                if sample.kernel_enabled.load(Ordering::Relaxed) { "enabled" } else { "disabled" },
+            );
             print(cpu, &sample);
         }
 
@@ -676,12 +1120,25 @@ mod console {
 }
 
 #[cfg(ktest)]
-/// Unit tests for the arm64 AMU frequency helper.
+/// Unit tests for arm64 AMU per-CPU detection and frequency helpers.
 #[unittest::suite(name = "arm64_amu")]
 mod tests {
-    use unittest::assert_true;
+    use core::sync::atomic::Ordering;
 
-    use super::{MAX_DELTA_CYCLES, implied_clock_mhz};
+    use unittest::{assert_eq, assert_false, assert_true, expect_eq, expect_false, expect_true};
+
+    use boot_options::BootOptions;
+    use libarch::arm64::{
+        ActivityMonitorsConfigurationRegister, ActivityMonitorsCounterGroupConfigurationRegister,
+        ID_AA64PFR0_EL1, IdAa64Pfr0Amu, ProcessorFeatureRegister0,
+    };
+
+    use super::{
+        AMUSERENR_EL0, Features, MAX_DELTA_CYCLES, PERCPU_AMU, PerCpuAmu, implied_clock_mhz,
+        is_enabled_on_curr_cpu,
+    };
+    use crate::arch_rs::InterruptDisableGuard;
+    use crate::arch_rs::arm64::mp::arch_curr_cpu_num;
 
     /// Tests `implied_clock_mhz` for zero inputs, typical values, rounding, and range limits.
     #[test]
@@ -725,5 +1182,171 @@ mod tests {
         assert_true!(implied_clock_mhz(u64::MAX, 1, 38_400_000).is_none());
         assert_true!(implied_clock_mhz(u64::MAX, u64::MAX, u64::MAX).is_none());
         assert_true!(implied_clock_mhz(1, u64::MAX, u64::MAX) == Some(0));
+    }
+
+    /// Builds a feature record from an `ID_AA64PFR0_EL1.AMU` field value.
+    fn features_with_amu(amu: u64) -> Features {
+        // The other ID register fields are set, to check that they are ignored.
+        let other = !ProcessorFeatureRegister0::AMU_MASK;
+        Features::from_id_register(ProcessorFeatureRegister0::from(
+            (amu << ProcessorFeatureRegister0::AMU_SHIFT) | other,
+        ))
+    }
+
+    /// Tests the feature record that is built from the ID register alone.
+    #[test]
+    fn test_features_from_id_register() {
+        // A CPU that was never initialized has a zero record.
+        let never = Features::from(0);
+        assert_false!(never.detected());
+        assert_false!(never.has_amu());
+        assert_false!(never.is_usable());
+
+        let none = features_with_amu(0);
+        assert_true!(none.detected());
+        assert_false!(none.has_amu());
+        assert_true!(matches!(none.try_amu(), Ok(IdAa64Pfr0Amu::None)));
+        assert_eq!(none.amu_id(), 0);
+
+        let v1 = features_with_amu(1);
+        assert_true!(v1.detected());
+        assert_true!(v1.has_amu());
+        assert_true!(matches!(v1.try_amu(), Ok(IdAa64Pfr0Amu::Amuv1)));
+        assert_eq!(v1.amu_id(), 1);
+
+        let v1p1 = features_with_amu(2);
+        assert_true!(v1p1.has_amu());
+        assert_true!(matches!(v1p1.try_amu(), Ok(IdAa64Pfr0Amu::Amuv1p1)));
+
+        // A value from a newer CPU is kept as it is, and counts as an AMU.
+        let newer = features_with_amu(0xf);
+        assert_true!(newer.detected());
+        assert_true!(newer.has_amu());
+        assert_true!(newer.try_amu().is_err());
+        assert_eq!(newer.amu_id(), 0xf);
+
+        // Without the configuration registers nothing else is known, and the
+        // counters are not usable.
+        for features in [none, v1, v1p1, newer] {
+            assert_false!(features.has_config());
+            assert_false!(features.is_usable());
+            assert_true!(features.detected());
+            assert_eq!(features.counter_bits(), 0);
+            assert_eq!(features.group0_counters(), 0);
+            assert_eq!(features.group1_counters(), 0);
+            assert_eq!(features.enabled0(), 0);
+            assert_eq!(features.enabled1(), 0);
+        }
+    }
+
+    /// Tests the configuration in a feature record and which configurations the kernel accepts.
+    #[test]
+    fn test_features_config() {
+        let config_with_amu = |amu: u64, amcfgr: u64, amcgcr: u64, enabled0: u64, enabled1: u64| {
+            let mut features = features_with_amu(amu);
+            features.set_config(
+                ActivityMonitorsConfigurationRegister::from(amcfgr),
+                ActivityMonitorsCounterGroupConfigurationRegister::from(amcgcr),
+                enabled0,
+                enabled1,
+            );
+            features
+        };
+        let config = |amcfgr: u64, amcgcr: u64, enabled0: u64, enabled1: u64| {
+            config_with_amu(1, amcfgr, amcgcr, enabled0, enabled1)
+        };
+
+        // Seven 64-bit counters: four in group 0 and three in group 1.
+        let typical = config(0x1100_3f06, 0x0304, 0xf, 0x7);
+        assert_true!(typical.has_config());
+        assert_eq!(typical.counter_bits(), 64);
+        assert_eq!(typical.group0_counters(), 4);
+        assert_eq!(typical.group1_counters(), 3);
+        assert_eq!(typical.enabled0(), 0xf);
+        assert_eq!(typical.enabled1(), 0x7);
+        assert_true!(typical.is_usable());
+        // The ID register part is kept.
+        assert_true!(typical.detected());
+        assert_eq!(typical.amu_id(), 1);
+        // The record survives being stored as a word.
+        assert_true!(Features::from(typical.bits()) == typical);
+
+        // Group 1 does not matter to the kernel.
+        assert_true!(config(0x0000_3f03, 0x0004, 0xf, 0).is_usable());
+        assert_true!(config(0x1000_3f13, 0x1004, 0xf, 0xffff).is_usable());
+        assert_eq!(config(0x1000_3f13, 0x1004, 0xf, 0xffff).enabled1(), 0xffff);
+        // More group 0 counters than the architected four are fine.
+        assert_true!(config(0x0000_3f04, 0x0005, 0x1f, 0).is_usable());
+
+        // Counters that are not 64 bits wide.
+        assert_false!(config(0x0000_1f03, 0x0004, 0xf, 0).is_usable());
+        assert_eq!(config(0x0000_1f03, 0x0004, 0xf, 0).counter_bits(), 32);
+        // Fewer than four group 0 counters.
+        assert_false!(config(0x0000_3f02, 0x0003, 0x7, 0).is_usable());
+        assert_false!(config(0x0000_3f02, 0x0300, 0xf, 0x7).is_usable());
+        // A group 0 counter that is not enabled.
+        assert_false!(config(0x0000_3f03, 0x0004, 0x7, 0).is_usable());
+        assert_false!(config(0x0000_3f03, 0x0004, 0xe, 0).is_usable());
+        assert_false!(config(0x0000_3f03, 0x0004, 0, 0).is_usable());
+
+        // The same configuration is usable with any AMU version, and not
+        // without an AMU.
+        assert_true!(config_with_amu(2, 0x1100_3f06, 0x0304, 0xf, 0x7).is_usable());
+        assert_true!(config_with_amu(0xf, 0x1100_3f06, 0x0304, 0xf, 0x7).is_usable());
+        assert_false!(config_with_amu(0, 0x1100_3f06, 0x0304, 0xf, 0x7).is_usable());
+    }
+
+    /// Tests that a suspend that disabled counters updates the record and stops their use.
+    #[test]
+    fn test_disable_after_suspend() {
+        let mut features = features_with_amu(1);
+        features.set_config(
+            ActivityMonitorsConfigurationRegister::from(0x1100_3f06),
+            ActivityMonitorsCounterGroupConfigurationRegister::from(0x0304),
+            0xf,
+            0x7,
+        );
+        assert_true!(features.is_usable());
+
+        let slot = PerCpuAmu::new();
+        slot.set_features(features);
+        slot.enabled.store(true, Ordering::Relaxed);
+        assert_false!(slot.take_pending_disabled_after_resume());
+
+        slot.disable_after_suspend(0x3);
+        assert_false!(slot.is_enabled());
+        assert_true!(slot.take_pending_disabled_after_resume());
+        assert_false!(slot.take_pending_disabled_after_resume());
+        let after = slot.features();
+        assert_eq!(after.enabled0(), 0x3);
+        assert_false!(after.is_usable());
+        // Nothing else in the record changes.
+        features.set_enabled0(0x3);
+        assert_true!(after == features);
+    }
+
+    /// Tests what this CPU recorded at init against the CPU itself.
+    #[test]
+    fn test_live_amu_state() {
+        let _irqd = InterruptDisableGuard::new();
+        let features = PERCPU_AMU[arch_curr_cpu_num() as usize].features();
+        expect_true!(features.detected());
+        // The ID register can be read whether or not the AMU may be used.
+        let id = Features::from_id_register(ID_AA64PFR0_EL1.read());
+        expect_eq!(features.amu_id(), id.amu_id());
+        // The kernel uses the counters of exactly the CPUs whose record says
+        // that they are usable.
+        expect_eq!(is_enabled_on_curr_cpu(), features.is_usable());
+        if !BootOptions::get().arm64_enable_amu {
+            // Nothing but the ID register was read.
+            expect_false!(features.has_config());
+            expect_false!(is_enabled_on_curr_cpu());
+        }
+        if BootOptions::get().arm64_enable_amu && features.has_amu() {
+            expect_eq!(AMUSERENR_EL0.read(), 0);
+        }
+        if is_enabled_on_curr_cpu() {
+            expect_true!(features.is_usable());
+        }
     }
 }

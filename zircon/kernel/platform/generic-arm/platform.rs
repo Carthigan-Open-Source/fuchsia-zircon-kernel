@@ -11,7 +11,7 @@
 
 use crate::arch_rs::arm64::dap::arm64_dap_is_configured;
 use crate::arch_rs::arm64::{
-    MPIDR_EL1_RAW, arch_curr_cpu_num, arch_max_num_cpus, arch_mp_cpu_unplug,
+    MPIDR_EL1_RAW, amu, arch_curr_cpu_num, arch_max_num_cpus, arch_mp_cpu_unplug,
     arch_mp_prep_cpu_unplug, arch_mp_send_ipi, arch_register_mpid, arch_set_num_cpus,
     arm64_create_secondary_stack, arm64_free_secondary_stack, arm64_mmu_early_init,
     arm64_secondary_resume_start_paddr, arm64_secondary_start_paddr, clean_dcache_range,
@@ -657,6 +657,7 @@ pub unsafe fn platform_suspend_cpu(
         // `lockup_init`, the platform timer, and the global PRNG were initialized before
         // `platform_init` set `CPU_SUSPEND_SUPPORTED` (checked above).
         unsafe { lockup_percpu_init() };
+        amu::log_pending_resume_curr_cpu();
     } else {
         // If the requested power state isn't a "power down" power state, then make
         // sure we did not in fact power down.
@@ -1853,6 +1854,9 @@ pub unsafe fn platform_enter_psci_idle(
     // SAFETY: Restores GIC and local timer/`CNTKCTL_EL1`; `PreparedPsciIdle` guarantees
     // `CPU_SUSPEND_SUPPORTED == true`.
     unsafe { hw_state.restore(powered_down) };
+    if powered_down == CpuPoweredDown::Yes {
+        amu::log_pending_resume_curr_cpu();
+    }
 
     if newly_disabled_count != 0 {
         core::hint::cold_path();
@@ -2027,6 +2031,7 @@ pub unsafe fn platform_suspend_system() -> Result<(), Status> {
     // the platform timer, and the global PRNG were initialized before `platform_init` set
     // `SYSTEM_SUSPEND_SUPPORTED` (checked above).
     unsafe { lockup_percpu_init() };
+    amu::log_pending_resume_curr_cpu();
 
     ltracef!(
         "platform_suspend_system for cpu-{} current_boot_time={}, done\n",

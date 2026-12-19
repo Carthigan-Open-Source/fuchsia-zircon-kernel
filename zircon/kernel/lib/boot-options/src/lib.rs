@@ -1356,12 +1356,21 @@ pub struct BootOptions {
     pub arm64_disable_spec_mitigations: bool,
 
     /// This enables kernel use of the Arm Activity Monitors Unit (FEAT_AMUv1) when
-    /// supported by hardware. When disabled, the kernel does not access the AMU
-    /// system registers, and the `k amu` console command reads nothing.
+    /// supported by hardware. When enabled, each CPU that has an AMU clears
+    /// `AMUSERENR_EL0` and checks that its four architected group 0 counters are
+    /// present, 64 bits wide and enabled. A CPU that fails the check is left out.
+    ///
+    /// When disabled, the kernel only reads the ID register that says whether a CPU
+    /// has an AMU. It does not access the AMU system registers: it leaves the EL0 AMU
+    /// access control (`AMUSERENR_EL0`) as firmware configured it, and the `k amu`
+    /// console command reads nothing.
     ///
     /// Disabled by default because a higher exception level can trap accesses to the
     /// AMU system registers: EL3 firmware with `CPTR_EL3.TAM`, or EL2 with `CPTR_EL2.TAM`
-    /// when the kernel runs at EL1.
+    /// when the kernel runs at EL1. With the option set, every CPU accesses AMU
+    /// registers during boot, each time it is turned on, and after a suspend that
+    /// powered it down. On firmware that traps the access a CPU can hang at any of
+    /// those points, not only when `k amu` is run.
     #[cfg(target_arch = "aarch64")]
     #[option("kernel.arm64.enable-amu")]
     pub arm64_enable_amu: bool,

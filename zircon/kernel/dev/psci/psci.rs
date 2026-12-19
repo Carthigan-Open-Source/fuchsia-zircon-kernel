@@ -13,7 +13,7 @@
 
 use crate::arch_rs::arm64::smccc::{arm_smccc_hvc, arm_smccc_smc};
 use crate::arch_rs::arm64::{
-    arch_curr_cpu_num, arch_max_num_cpus, arm64_get_boot_el, arm64_pmu_init,
+    amu, arch_curr_cpu_num, arch_max_num_cpus, arm64_get_boot_el, arm64_pmu_init,
     arm64_secondary_resume_start_paddr,
 };
 use crate::arch_rs::ints_disabled;
@@ -851,6 +851,8 @@ pub unsafe fn psci_cpu_suspend(power_state: u32) -> Result<CpuPoweredDown, Statu
         entry_pa,
         &context
     );
+    // SAFETY: The caller disabled interrupts, and they stay disabled until the PSCI call.
+    let amu_saved = unsafe { amu::suspend_curr_cpu() };
     // SAFETY: The caller meets `psci_cpu_suspend`'s requirements. `psci_call` is the conduit
     // `psci_init` selected, `entry_pa` relies on the safety-usable invariant of
     // `arm64_secondary_resume_start_paddr`, and `context` is a local of this frame, live until
@@ -861,6 +863,9 @@ pub unsafe fn psci_cpu_suspend(power_state: u32) -> Result<CpuPoweredDown, Statu
         // We took the "long way" and restored CPU context from a powerdown state. The context does
         // not hold the PMU setup, which the powerdown lost, so set it up again.
         arm64_pmu_init();
+        // SAFETY: Interrupts are still disabled: the resume restored `DAIF`. `result > 0` means
+        // that this CPU powered down, and `amu_saved` is from this CPU, just before that.
+        unsafe { amu::resume_curr_cpu(amu_saved) };
         COUNTER_PSCI_CPU_SUSPEND_POWERED_DOWN.add(1);
         return Ok(CpuPoweredDown::Yes);
     }
@@ -952,6 +957,8 @@ pub unsafe fn psci_system_suspend() -> Result<(), Status> {
         entry_pa,
         &context
     );
+    // SAFETY: The caller disabled interrupts, and they stay disabled until the PSCI call.
+    let amu_saved = unsafe { amu::suspend_curr_cpu() };
     // SAFETY: The caller meets `psci_system_suspend`'s requirements. `psci_call` is the conduit
     // `psci_init` selected, `entry_pa` relies on the safety-usable invariant of
     // `arm64_secondary_resume_start_paddr`, and `context` is a local of this frame, live until
@@ -962,6 +969,9 @@ pub unsafe fn psci_system_suspend() -> Result<(), Status> {
         // We took the "long way" and restored CPU context from a powerdown state. The context does
         // not hold the PMU setup, which the powerdown lost, so set it up again.
         arm64_pmu_init();
+        // SAFETY: Interrupts are still disabled: the resume restored `DAIF`. `result > 0` means
+        // that this CPU powered down, and `amu_saved` is from this CPU, just before that.
+        unsafe { amu::resume_curr_cpu(amu_saved) };
         COUNTER_PSCI_SYSTEM_SUSPEND_POWERED_DOWN.add(1);
         return Ok(());
     }

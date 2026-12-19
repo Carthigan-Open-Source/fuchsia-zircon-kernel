@@ -579,6 +579,8 @@ pub unsafe fn arch_late_init_percpu() {
     if vector_table != 0 {
         arm64_install_vbar(vector_table);
     }
+
+    super::amu::init_percpu();
 }
 
 /// Puts the calling CPU in a low-power state until an interrupt arrives. Backs
