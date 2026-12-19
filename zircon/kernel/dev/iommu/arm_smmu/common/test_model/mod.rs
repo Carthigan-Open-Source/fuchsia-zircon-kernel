@@ -26,6 +26,7 @@ use super::constants::{
     IOMMU_FLAG_PERM_WRITE, PAGE_MASK, PAGE_SHIFT, PAGE_SIZE, QueryAddressResult, ZX_MAX_NAME_LEN,
 };
 use super::env::SmmuEnv;
+use super::host_env;
 
 // The model decodes VMSAv8-64 descriptors with the definitions below, written from the Arm ARM
 // (DDI 0487, "VMSAv8-64 translation table format descriptors" and "Data access permissions for
@@ -563,6 +564,9 @@ struct PendingInval {
     kind: InvalKind,
     /// Set once a sync covering this invalidation has begun.
     syncing: bool,
+    /// Bitmask of threads (`1u16 << host_env::concurrent_thread_id()`) that began a sync covering
+    /// this invalidation.
+    syncers: u16,
     /// Opaque tag naming the invalidation resource the operation was posted to. Its meaning
     /// belongs to the architecture-version adapter (for SMMUv2: a context bank index, or a
     /// value meaning "the global register space").
@@ -572,6 +576,8 @@ struct PendingInval {
     /// Number of 4 KiB pages covered starting at `va` (`1` for single-page invalidations).
     pages: u64,
 }
+
+const _: () = assert!(host_env::MAX_CONCURRENT_THREADS < u16::BITS as usize);
 
 /// Selects which posted invalidations a sync operation covers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -658,6 +664,8 @@ pub struct SimStage1TlbAndPwc {
     /// Monotonic generation incremented at the start of each speculative walk pass to detect
     /// a single table page being reached at two different `(asid, level, base_iova)` positions.
     walk_gen: u64,
+    /// See [`Self::set_mid_operation`].
+    mid_operation: bool,
     hazards: HazardLog,
 }
 
@@ -697,6 +705,8 @@ impl SimStage1TlbAndPwc {
         self.tlb_sync_count = 0;
         self.descriptor_write_count = 0;
         self.walk_gen = 0;
+        self.mid_operation = false;
+        self.last_walk_level = 0;
         self.hazards.clear();
     }
 
@@ -797,6 +807,7 @@ impl SimStage1TlbAndPwc {
         self.post_inval(PendingInval {
             kind: InvalKind::All,
             syncing: false,
+            syncers: 0,
             scope,
             asid: 0,
             va: 0,
@@ -810,6 +821,7 @@ impl SimStage1TlbAndPwc {
         self.post_inval(PendingInval {
             kind: InvalKind::Asid,
             syncing: false,
+            syncers: 0,
             scope,
             asid,
             va: 0,
@@ -825,6 +837,7 @@ impl SimStage1TlbAndPwc {
         self.post_inval(PendingInval {
             kind: InvalKind::Va,
             syncing: false,
+            syncers: 0,
             scope,
             asid,
             va,
@@ -840,6 +853,7 @@ impl SimStage1TlbAndPwc {
         self.post_inval(PendingInval {
             kind: InvalKind::VaLeaf,
             syncing: false,
+            syncers: 0,
             scope,
             asid,
             va,
@@ -863,7 +877,7 @@ impl SimStage1TlbAndPwc {
         }
         let va = iova_page & !PAGE_MASK;
         let kind = if leaf { InvalKind::VaLeaf } else { InvalKind::Va };
-        self.post_inval(PendingInval { kind, syncing: false, scope, asid, va, pages });
+        self.post_inval(PendingInval { kind, syncing: false, syncers: 0, scope, asid, va, pages });
     }
 
     fn post_inval(&mut self, op: PendingInval) {
@@ -882,9 +896,11 @@ impl SimStage1TlbAndPwc {
     /// Begins a sync covering every invalidation already posted within `scope`. Invalidations
     /// posted afterwards are not covered. Nothing is invalidated until [`Self::complete_sync`].
     pub fn begin_sync(&mut self, scope: SyncScope) {
+        let syncer = host_env::concurrent_thread_id();
         for op in self.pending.iter_mut().take(self.pending_count) {
             if scope.covers(op.scope) {
                 op.syncing = true;
+                op.syncers |= 1u16 << syncer;
             }
         }
     }
@@ -1050,6 +1066,17 @@ impl SimStage1TlbAndPwc {
         self.pending.iter().take(self.pending_count).any(|op| scope.covers(op.scope))
     }
 
+    /// Says whether devices may be making accesses in the middle of the driver's operations,
+    /// as they do when a test has other threads running them, or only between operations.
+    ///
+    /// Between operations, an access which finds the caches holding something memory no longer
+    /// does is the driver's mistake: it returned without invalidating. In the middle of one it
+    /// is what an unmap looks like between its store and its invalidation, and is reported to
+    /// the caller ([`DmaFaultType::StaleTlbHit`]) but not as a hazard.
+    pub fn set_mid_operation(&mut self, mid_operation: bool) {
+        self.mid_operation = mid_operation;
+    }
+
     /// Returns `true` if a sync within `scope` has begun and has not yet completed.
     pub fn sync_in_progress(&self, scope: SyncScope) -> bool {
         self.pending.iter().take(self.pending_count).any(|op| op.syncing && scope.covers(op.scope))
@@ -1205,8 +1232,15 @@ impl SimStage1TlbAndPwc {
         }
 
         // Freeing translation table memory while a sync is still in progress means the driver
-        // requested the sync but did not wait for it to complete.
-        if self.sync_in_progress(SyncScope::All) {
+        // requested the sync but did not wait for it to complete. (A sync another thread began
+        // is that thread's to wait for: it is in the middle of an operation of its own.)
+        let me = host_env::concurrent_thread_id();
+        if self
+            .pending
+            .iter()
+            .take(self.pending_count)
+            .any(|op| op.syncing && (op.syncers & (1u16 << me)) != 0)
+        {
             self.record_hazard_fmt(format_args!(
                 "Page {page_pa:#x} freed while a TLB sync is still in progress (completion was not awaited)"
             ));
@@ -1362,10 +1396,12 @@ impl SimStage1TlbAndPwc {
                 // PoC DRAM says "no translation". If a valid version is still cached, hardware
                 // can still translate through it.
                 if let Some(stale) = self.find_other_version(asid, level, prefix, pte) {
-                    self.record_hazard_fmt(format_args!(
-                        "Stale PWC/IOTLB hit on a descriptor that is invalid in PoC DRAM (missing TLBI/TLBSYNC) [cb {} asid {:#x} level {} iova {:#x}: cached {:#x}]",
-                        cb_idx, asid, level, iova, stale
-                    ));
+                    if !self.mid_operation {
+                        self.record_hazard_fmt(format_args!(
+                            "Stale PWC/IOTLB hit on a descriptor that is invalid in PoC DRAM (missing TLBI/TLBSYNC) [cb {} asid {:#x} level {} iova {:#x}: cached {:#x}]",
+                            cb_idx, asid, level, iova, stale
+                        ));
+                    }
                     return DmaTranslationResult::fault(DmaFaultType::StaleTlbHit);
                 }
                 return DmaTranslationResult::fault(DmaFaultType::TranslationFault);

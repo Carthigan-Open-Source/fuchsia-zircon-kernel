@@ -51,9 +51,13 @@
 //! - **Its caches start out unknown.** Enabling the SMMU before a completed `CMD_CFGI_ALL` and
 //!   all-entries TLB invalidation is reported.
 //! - **And become unknown again whenever translation stops.** With `SMMU_CR0.SMMUEN` clear the
-//!   hardware reads no structure and uses no cache entry, and the driver may stop invalidating;
-//!   what the caches held is still there, stale, when translation is enabled again. The model
-//!   forgets the contents and requires the same two invalidations before the next enable.
+//!   hardware reads no structure and uses no cache entry for a new transaction, and the driver
+//!   may stop invalidating; what the caches held is still there, stale, when translation is
+//!   enabled again. The model requires the same two invalidations before the next enable. It
+//!   forgets its configuration caches at once, but **keeps what its TLB held until those
+//!   invalidations and a `CMD_SYNC` have completed**: a transaction which was under way may
+//!   still be using an entry, so a pinned page such an entry translates to must not be
+//!   released before its invalidation has completed, as at any other time.
 //! - **It can lose power** (`power_off`, `power_on`). Any register access while it has none is
 //!   reported. It comes back in reset state: the registers whose reset value is UNKNOWN hold
 //!   values chosen to hurt, `SMMU_GBPA.ABORT` is whatever `SimV3Config::reset_gbpa_abort` says,
@@ -818,7 +822,13 @@ impl SimSmmuV3 {
     // both. Whatever the caches held is not gone, though (a change to `SMMUEN` invalidates
     // nothing, and what a reset leaves is IMPLEMENTATION SPECIFIC), and nobody keeps it up to
     // date any more: they are unknown again, and must be emptied before the next enable.
-    fn stop_translating(&mut self) {
+    // With `transactions_under_way` (translation was switched off, and the hardware still has
+    // power), what the TLB and walk caches held is kept, though nothing new is translated:
+    // transactions which had begun may still be using it. A page one of those entries
+    // translates to may only be released once the entry has been invalidated and a
+    // `CMD_SYNC` has completed, like any other; and the driver, which is about to stop
+    // issuing commands, must empty every cache and synchronize first (`draining`).
+    fn stop_translating(&mut self, transactions_under_way: bool) {
         for slot in 0..MAX_SIM_CONTEXT_BANKS {
             if self.cd_cache[slot].live {
                 self.stage1_tlb.update_cb_config(
@@ -841,14 +851,13 @@ impl SimSmmuV3 {
         for page in self.tracked.iter_mut() {
             page.kind = TRACK_NONE;
         }
-        self.stage1_tlb.discard_all_cached();
+        if !transactions_under_way {
+            self.stage1_tlb.discard_all_cached();
+        }
         self.cfg_cache_unknown = true;
         self.tlb_unknown = true;
         self.syncs_since_stopped = 0;
     }
-
-    // What a hazard says of something done while `draining`.
-    const DRAINING: &'static str = "transactions which began before SMMU_CR0.SMMUEN was cleared may still be using what the caches held: no CMD_CFGI_ALL and CMD_TLBI_NSNH_ALL followed by a CMD_SYNC has completed since";
 
     /// Has the hardware hold back an event numbered `code` for `stream_id`: the record of a
     /// transaction which is still under way. It is written to the event queue when a
@@ -942,7 +951,7 @@ impl SimSmmuV3 {
             return;
         }
         self.powered = false;
-        self.stop_translating();
+        self.stop_translating(false);
         self.draining = false;
         self.held_event_count = 0;
         self.eventq_irq_pending = false;
@@ -1006,7 +1015,7 @@ impl SimSmmuV3 {
         self.first_write_since_power_on = None;
         self.accesses_before_safe = 0;
         self.safed_since_power_on = false;
-        self.stop_translating();
+        self.stop_translating(false);
     }
 
     /// Returns `true` if the model has power.
@@ -2555,7 +2564,7 @@ impl SimSmmuV3 {
                             "SMMU_CR0.SMMUEN cleared while SMMU_GBPA.Update was still 1: the previous GBPA update was not polled to completion"
                         ));
                     }
-                    self.stop_translating();
+                    self.stop_translating(true);
                     self.draining = true;
                 }
                 if (old & !val & CR0_SMMUEN) != 0 && (old & !val & CR0_ATSCHK) != 0 {
@@ -3109,9 +3118,10 @@ impl SimSmmuV3 {
 
     // The last pin of a page was released: nothing may still let a device reach it.
     fn on_page_unpinned(&mut self, page_pa: u64) {
-        if self.draining && self.powered {
-            self.hazard(format_args!("Pinned page {page_pa:#x} released while {}", Self::DRAINING));
-        }
+        // (While `draining`, what transactions under way may still be using is what the TLB
+        // model still holds, so this is also the check that nothing is released too early
+        // then. It is no mistake to release, meanwhile, a page whose own invalidation and
+        // `CMD_SYNC` have completed: another thread's unpin may be at exactly that point.)
         self.stage1_tlb.on_page_unpinned(page_pa);
         // A passthru BTI's streams reach all of memory until they are aborted. That is what
         // quarantine is for: a leaked pin's memory is only released once they have been, and
@@ -3119,6 +3129,11 @@ impl SimSmmuV3 {
         if let Some(set) = self.leaked_pin_streams
             && self.policy.is_some_and(|policy| !policy.enforced)
         {
+            if self.draining && self.powered && self.cfg_cache_unknown {
+                self.hazard(format_args!(
+                    "Pinned page {page_pa:#x} of a leaked pin released while passthru streams are still draining (CMD_CFGI_ALL + CMD_SYNC incomplete)"
+                ));
+            }
             let (id, mask) = (set as u32, (set >> 32) as u32);
             let limit = 1u64 << self.strtab_log2size().min(32);
             let bypassing = (0..limit as u32)
