@@ -3356,7 +3356,7 @@ impl VmCowPages {
     }
 
     /// Returns the parent of this cow pages, may be null. Generally the parent should never be
-    /// directly accessed externally, but this is exposed specifically for tests.
+    /// directly accessed externally, but this is exposed for tests and kernel console diagnostics.
     pub fn debug_get_parent(&self) -> Option<RefPtr<VmCowPages>> {
         self.assert_canary();
         ksync::lock!(let guard = self.lock());
@@ -7994,32 +7994,6 @@ unsafe fn unlink_discardable_tracker(cow: &VmCowPages, tracker: Pin<&Discardable
     // SAFETY: Per `# Safety`, `tracker` is the discardable tracker of `cow`, and `guard` holds
     // `cow.lock()`.
     unsafe { tracker.remove_from_discardable_list_locked(guard.as_mut().token_mut()) };
-}
-
-/// Consumes an owned `VmCowPages` reference (as returned by
-/// `rust_vm_object_paged_debug_get_cow_pages`), walks up to the root of its COW tree, dumps the
-/// tree, and releases the reference.
-///
-/// This acquires the lock of every node in `cow`'s tree in turn: of `cow` and its ancestors on the
-/// walk up, and of the root and all of its descendants for the dump. The caller must hold none of
-/// them and must be in a blockable thread context with no spinlocks held and no active
-/// `ChainLockTransaction`.
-///
-/// # Safety
-///
-/// * `cow` must be a non-null owned pointer produced by `RefPtr::into_raw` (e.g. from
-///   `rust_vm_object_paged_debug_get_cow_pages`) and must not be used after this call.
-// SAFETY: Symbol name is globally unique and matches the `extern "C"` declaration in
-// `zircon/kernel/object/diagnostics.cc`.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn rust_vm_cow_pages_debug_dump_tree_from(cow: NonNull<VmCowPages>) {
-    // SAFETY: Per `# Safety`, `cow` is a valid owned pointer produced by `RefPtr::into_raw` that
-    // is not used afterwards.
-    let mut cow = unsafe { RefPtr::from_raw(cow.as_ptr()) };
-    while let Some(parent) = cow.debug_get_parent() {
-        cow = parent;
-    }
-    cow.debug_dump_tree();
 }
 
 /// Borrows `cow`'s VMO name. Used for `vm_ktrace_instant!` trace events.

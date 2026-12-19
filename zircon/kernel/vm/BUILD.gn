@@ -330,7 +330,6 @@ kernel_bindgen_crate("vm-object-bindings") {
     "VmObject_RangeChangeOp",
     "arch_mmu_flags_t",
   ]
-  type_blocklist = [ "VmObject_AttributionCounts" ]
   opaque_types = [ "VmObject" ]
   rustified_enum = [
     "Resizability",

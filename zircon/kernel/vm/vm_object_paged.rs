@@ -1279,7 +1279,11 @@ impl VmObjectPaged {
         Ok(vmo)
     }
 
-    /// Exposed for testing.
+    /// Returns a new reference to this VMO's `VmCowPages`, for tests and kernel console
+    /// diagnostics.
+    ///
+    /// Takes no locks and does not touch this VMO's refcount, so it may be called on a VMO yielded
+    /// by `VmObject::for_each`, even one whose refcount has already reached zero.
     pub fn debug_get_cow_pages(&self) -> Option<RefPtr<VmCowPages>> {
         Some(self.cow_pages.clone())
     }
@@ -4886,151 +4890,6 @@ unsafe impl Recyclable for VmObjectPaged {
     }
 }
 
-/// Writes `vmo`'s attributed memory counts for `[offset_bytes, offset_bytes + len_bytes)` into
-/// `*out` (`VmObjectPaged::get_attributed_memory_in_range`).
-///
-/// `vmo` may have a zero refcount (C++ callers iterate the global VMO list under its lock), so this
-/// never calls `RefPtr::from_ref` or `RefPtr::add_ref`. `*out` is only written, never read.
-// SAFETY: Symbol name is globally unique and matches the `extern "C"` declaration in
-// `zircon/kernel/object/diagnostics.cc`.
-#[unsafe(no_mangle)]
-#[expect(unused_attributes, reason = "emit LLVM inlinehint for cross-language ThinLTO")]
-#[inline]
-extern "C" fn rust_vm_object_paged_get_attributed_memory_in_range(
-    vmo: &VmObjectPaged,
-    offset_bytes: u64,
-    len_bytes: u64,
-    out: &mut MaybeUninit<AttributionCounts>,
-) {
-    out.write(vmo.get_attributed_memory_in_range(offset_bytes, len_bytes));
-}
-
-/// Writes the attributed memory counts in `vmo`'s reference owner for `[offset, offset + len)` into
-/// `*out` (`VmObjectPaged::get_attributed_memory_range_in_reference_owner`).
-///
-/// `vmo` may have a zero refcount (C++ callers iterate the global VMO list under its lock), so this
-/// never calls `RefPtr::from_ref` or `RefPtr::add_ref`. `*out` is only written, never read.
-// SAFETY: Symbol name is globally unique and matches the `extern "C"` declaration in
-// `zircon/kernel/object/diagnostics.cc`.
-#[unsafe(no_mangle)]
-#[expect(unused_attributes, reason = "emit LLVM inlinehint for cross-language ThinLTO")]
-#[inline]
-extern "C" fn rust_vm_object_paged_get_attributed_memory_range_in_reference_owner(
-    vmo: &VmObjectPaged,
-    offset: u64,
-    len: u64,
-    out: &mut MaybeUninit<AttributionCounts>,
-) {
-    out.write(vmo.get_attributed_memory_range_in_reference_owner(offset, len));
-}
-
-// `rust_vm_object_paged_child_type` returns `ChildType` (bindgen `VmObject_ChildType`, backed by
-// C++ `enum ChildType : uint8_t`) directly across FFI.
-zr::static_assert!(core::mem::size_of::<ChildType>() == core::mem::size_of::<u8>());
-
-// TODO(https://github.com/rust-lang/rust/issues/163911): The three predicate exports below return
-// `u8` rather than `bool`: rustc currently omits `zeroext` on `extern "C"` bool returns on x86-64,
-// so a bit-0 flag test can reach C++ with bits 1..7 of %al set and read as true. Return `bool` once
-// that is fixed.
-
-/// Returns `1` if `vmo` is a reference child, `0` otherwise (`VmObjectPaged::is_reference`).
-///
-/// Returns `u8` rather than `bool`; see the TODO above.
-/// `vmo` may have a zero refcount, so this never calls `RefPtr::from_ref` or `RefPtr::add_ref`.
-// SAFETY: Symbol name is globally unique and matches the `extern "C"` declaration in
-// `zircon/kernel/object/diagnostics.cc`.
-#[unsafe(no_mangle)]
-#[expect(unused_attributes, reason = "emit LLVM inlinehint for cross-language ThinLTO")]
-#[inline]
-extern "C" fn rust_vm_object_paged_is_reference(vmo: &VmObjectPaged) -> u8 {
-    u8::from(vmo.is_reference())
-}
-
-/// Returns `vmo`'s parent user ID, or `0` if it has no parent (`VmObjectPaged::parent_user_id`).
-/// Takes `VmObject::ChildListLock`.
-///
-/// `vmo` may have a zero refcount, so this never calls `RefPtr::from_ref` or `RefPtr::add_ref`.
-// SAFETY: Symbol name is globally unique and matches the `extern "C"` declaration in
-// `zircon/kernel/object/diagnostics.cc`.
-#[unsafe(no_mangle)]
-#[expect(unused_attributes, reason = "emit LLVM inlinehint for cross-language ThinLTO")]
-#[inline]
-extern "C" fn rust_vm_object_paged_parent_user_id(vmo: &VmObjectPaged) -> u64 {
-    vmo.parent_user_id()
-}
-
-/// Returns `1` if no children can access `vmo`'s pages, `0` otherwise
-/// (`VmObjectPaged::children_cannot_access_pages`). Takes `vmo`'s lock.
-///
-/// Returns `u8` rather than `bool`; see the TODO above `rust_vm_object_paged_is_reference`.
-/// `vmo` may have a zero refcount, so this never calls `RefPtr::from_ref` or `RefPtr::add_ref`.
-// SAFETY: Symbol name is globally unique and matches the `extern "C"` declaration in
-// `zircon/kernel/object/diagnostics.cc`.
-#[unsafe(no_mangle)]
-#[expect(unused_attributes, reason = "emit LLVM inlinehint for cross-language ThinLTO")]
-#[inline]
-extern "C" fn rust_vm_object_paged_children_cannot_access_pages(vmo: &VmObjectPaged) -> u8 {
-    u8::from(vmo.children_cannot_access_pages())
-}
-
-/// Returns `vmo`'s `ChildType` (`VmObjectPaged::child_type`). Takes `VmObject::ChildListLock`
-/// unless `vmo` is a slice or a reference.
-///
-/// `vmo` may have a zero refcount, so this never calls `RefPtr::from_ref` or `RefPtr::add_ref`.
-// SAFETY: Symbol name is globally unique and matches the `extern "C"` declaration in
-// `zircon/kernel/object/diagnostics.cc`.
-#[unsafe(no_mangle)]
-#[expect(unused_attributes, reason = "emit LLVM inlinehint for cross-language ThinLTO")]
-#[inline]
-extern "C" fn rust_vm_object_paged_child_type(vmo: &VmObjectPaged) -> ChildType {
-    vmo.child_type()
-}
-
-/// Returns `1` if `vmo` is backed by a user pager, `0` otherwise
-/// (`VmObjectPaged::is_user_pager_backed`).
-///
-/// Returns `u8` rather than `bool`; see the TODO above `rust_vm_object_paged_is_reference`.
-/// `vmo` may have a zero refcount, so this never calls `RefPtr::from_ref` or `RefPtr::add_ref`.
-// SAFETY: Symbol name is globally unique and matches the `extern "C"` declaration in
-// `zircon/kernel/object/diagnostics.cc`.
-#[unsafe(no_mangle)]
-#[expect(unused_attributes, reason = "emit LLVM inlinehint for cross-language ThinLTO")]
-#[inline]
-extern "C" fn rust_vm_object_paged_is_user_pager_backed(vmo: &VmObjectPaged) -> u8 {
-    u8::from(vmo.is_user_pager_backed())
-}
-
-/// Returns `vmo`'s size in bytes (`VmObjectPaged::size`). Takes `vmo`'s lock.
-///
-/// `vmo` may have a zero refcount, so this never calls `RefPtr::from_ref` or `RefPtr::add_ref`.
-// SAFETY: Symbol name is globally unique and matches the `extern "C"` declaration in
-// `zircon/kernel/object/diagnostics.cc`.
-#[unsafe(no_mangle)]
-#[expect(unused_attributes, reason = "emit LLVM inlinehint for cross-language ThinLTO")]
-#[inline]
-extern "C" fn rust_vm_object_paged_size(vmo: &VmObjectPaged) -> u64 {
-    vmo.size()
-}
-
-/// Returns an owned raw pointer to `vmo`'s backing `VmCowPages`, transferring one `RefPtr`
-/// reference to the caller. The pointer is never null today: `debug_get_cow_pages` always returns
-/// `Some`, and null stands for `None`.
-///
-/// Ownership contract: the caller must eventually pass a non-null returned pointer to
-/// `rust_vm_cow_pages_debug_dump_tree_from` (which consumes and releases the reference). Does not
-/// acquire `vmo`'s lock or `cow_pages`'s lock, and does not touch `vmo`'s refcount, so it may be
-/// called while iterating the global VMO list under its lock: `VmObjectPaged::destroy` removes
-/// the VMO from that list before its fields are dropped, so a VMO found in the list still owns
-/// its `cow_pages`, even with a zero refcount.
-// SAFETY: Symbol name is globally unique and matches the `extern "C"` declaration in
-// `zircon/kernel/object/diagnostics.cc`.
-#[unsafe(no_mangle)]
-#[expect(unused_attributes, reason = "emit LLVM inlinehint for cross-language ThinLTO")]
-#[inline]
-extern "C" fn rust_vm_object_paged_debug_get_cow_pages(vmo: &VmObjectPaged) -> *const VmCowPages {
-    vmo.debug_get_cow_pages().map_or(core::ptr::null(), RefPtr::into_raw)
-}
-
 /// Creates an anonymous VMO of `size` bytes for `vm_object_deferred_delete_tests.cc`.
 ///
 /// Returns a pointer that owns one reference, for the caller to adopt with
@@ -5070,10 +4929,8 @@ extern "C" fn rust_vm_object_paged_test_create_clone(
 #[unittest::suite(name = "vm_object_paged_tests")]
 mod tests {
     use super::{
-        AttributionCounts, ChildType, PageSource, Resizability, SnapshotType, StreamSizeManager,
-        VmCowRange, VmObject, VmObjectInterface, VmObjectInterfaceExt, VmObjectPaged,
-        rust_vm_object_paged_get_attributed_memory_in_range,
-        rust_vm_object_paged_get_attributed_memory_range_in_reference_owner,
+        ChildType, PageSource, Resizability, SnapshotType, StreamSizeManager, VmCowRange, VmObject,
+        VmObjectInterface, VmObjectInterfaceExt, VmObjectPaged,
     };
     use crate::vm::arch_vm_aspace::ARCH_MMU_FLAG_UNCACHED_DEVICE;
     use crate::vm::pmm::ALLOC_FLAG_ANY;
@@ -5305,7 +5162,7 @@ mod tests {
         drop(parent_cow);
     }
 
-    /// Tests ported `VmObjectPaged` helpers and FFI trampolines.
+    /// Tests ported `VmObjectPaged` helpers.
     #[test]
     fn vm_object_paged_ported_methods_test() {
         let _scanner_disable = AutoVmScannerDisable::new();
@@ -5321,49 +5178,38 @@ mod tests {
         let mut out_buf = [MaybeUninit::<u8>::uninit(); 16];
         expect_true!(unwrap_ok!(rw_vmo.read(PAGE_SIZE + 8, &mut out_buf)) == payload.as_slice());
 
-        // Verify attribution queries and their FFI trampolines on owner vs reference child.
-        let mut counts = MaybeUninit::<AttributionCounts>::uninit();
-        rust_vm_object_paged_get_attributed_memory_in_range(&rw_vmo, 0, 3 * PAGE_SIZE, &mut counts);
-        // SAFETY: The trampoline unconditionally initializes `counts`.
-        expect_eq!(unsafe { counts.assume_init() }.uncompressed_bytes, PAGE_SIZE as usize);
+        // Verify attribution queries on owner vs reference child.
+        expect_eq!(
+            rw_vmo.get_attributed_memory_in_range(0, 3 * PAGE_SIZE).uncompressed_bytes,
+            PAGE_SIZE as usize
+        );
         expect_eq!(rw_vmo.get_attributed_memory_in_range(u64::MAX, 1).uncompressed_bytes, 0);
 
         let (ref_base, _) =
             unwrap_ok!(rw_vmo.create_child_reference(Resizability::NonResizable, 0, 0, false));
         let reference = unwrap_some!(VmObject::downcast_paged(ref_base));
-        let mut counts = MaybeUninit::<AttributionCounts>::uninit();
-        rust_vm_object_paged_get_attributed_memory_in_range(
-            &reference,
-            0,
-            3 * PAGE_SIZE,
-            &mut counts,
+        expect_eq!(
+            reference.get_attributed_memory_in_range(0, 3 * PAGE_SIZE).uncompressed_bytes,
+            0
         );
-        // SAFETY: The trampoline unconditionally initializes `counts`.
-        expect_eq!(unsafe { counts.assume_init() }.uncompressed_bytes, 0);
 
         expect_eq!(
             reference.get_attributed_memory_in_reference_owner().uncompressed_bytes,
             PAGE_SIZE as usize
         );
 
-        let mut counts = MaybeUninit::<AttributionCounts>::uninit();
-        rust_vm_object_paged_get_attributed_memory_range_in_reference_owner(
-            &reference,
-            PAGE_SIZE,
-            PAGE_SIZE,
-            &mut counts,
+        expect_eq!(
+            reference
+                .get_attributed_memory_range_in_reference_owner(PAGE_SIZE, PAGE_SIZE)
+                .uncompressed_bytes,
+            PAGE_SIZE as usize
         );
-        // SAFETY: The trampoline unconditionally initializes `counts`.
-        expect_eq!(unsafe { counts.assume_init() }.uncompressed_bytes, PAGE_SIZE as usize);
-        let mut counts = MaybeUninit::<AttributionCounts>::uninit();
-        rust_vm_object_paged_get_attributed_memory_range_in_reference_owner(
-            &reference,
-            0,
-            PAGE_SIZE,
-            &mut counts,
+        expect_eq!(
+            reference
+                .get_attributed_memory_range_in_reference_owner(0, PAGE_SIZE)
+                .uncompressed_bytes,
+            0
         );
-        // SAFETY: The trampoline unconditionally initializes `counts`.
-        expect_eq!(unsafe { counts.assume_init() }.uncompressed_bytes, 0);
 
         // Verify sub-page `zero_range` zeroes the previously written bytes.
         expect_ok!(rw_vmo.zero_range(PAGE_SIZE + 8, 16));

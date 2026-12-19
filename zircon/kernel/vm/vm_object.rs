@@ -1483,68 +1483,6 @@ const _: () = {
     };
 };
 
-/// Callback signature invoked by [`rust_vm_object_for_each`] for each VMO in the global list.
-type VmObjectForEachCallback =
-    unsafe extern "C" fn(vmo: *mut bindings::VmObject, ctx: *mut c_void) -> zx_types::zx_status_t;
-
-/// Calls `cb(vmo, ctx)` on every VMO in the global list, from oldest to newest, while holding
-/// `ALL_VMOS.lock` (`VmObjectAllVmosLockClass`). Stops if `cb` returns a non-`ZX_OK` status,
-/// returning that status.
-///
-/// # Safety
-///
-/// The caller must ensure that:
-///
-/// - `ALL_VMOS` has been initialized (i.e. this call runs after `LK_INIT_LEVEL_EARLIEST`
-///   completes).
-/// - This call runs in blockable thread context with no spinlocks held, no active
-///   `ChainLockTransaction` on the current CPU, and without holding `ALL_VMOS.lock`
-///   (`VmObjectAllVmosLockClass`) or any lock ordered after it.
-/// - `cb` is a valid, non-null `extern "C"` function pointer safe to invoke zero or more times
-///   with `(vmo, ctx)` while `ALL_VMOS.lock` is held, where `vmo` is a non-null, aligned pointer
-///   derived from `&VmObject` (carrying provenance for `VmObject` only; Rust downcasts such as
-///   `rust_vm_object_as_paged` re-derive enclosing subtype provenance from its exposed address)
-///   and valid for the duration of the `cb` call.
-/// - `cb` does not acquire a strong `RefPtr` (`AddRef`) on any yielded VMO (a dying VMO waiting on
-///   `ALL_VMOS.lock` may have a zero reference count, where release-build `AddRef` causes
-///   double-free or use-after-free), and does not drop any upgraded `RefPtr<VmObject>` before
-///   returning (which would deadlock on `ALL_VMOS.lock`).
-/// - `cb` does not re-enter any operation that acquires `ALL_VMOS.lock` or mutates `AllVmosList`
-///   or any VMO's `global_list_node`.
-/// - `cb` does not write to `canary_`, `options_`, or `VmObject` struct padding bytes (even with
-///   synchronization, as `&VmObject` is live across `cb`), does not perform any unsynchronized
-///   mutation of `vmo` or its enclosing concrete subtype (`VmObjectPaged` / `VmObjectPhysical`),
-///   does not retain `vmo` past the return of `cb`, does not destroy `vmo`, and does not unwind
-///   across FFI.
-// SAFETY: Symbol name is globally unique and matches the `extern "C"` declaration in
-// `zircon/kernel/vm/include/vm/vm_object.h`.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn rust_vm_object_for_each(
-    cb: VmObjectForEachCallback,
-    ctx: *mut c_void,
-) -> zx_types::zx_status_t {
-    let invoke = |vmo: &VmObject| {
-        // SAFETY: Per `# Safety`, `cb` is a valid callback safe to call with a `&VmObject`-derived
-        // pointer and `ctx` while `ALL_VMOS.lock` is held, does not call `AddRef` or drop an
-        // upgraded `RefPtr<VmObject>`, does not re-enter `ALL_VMOS.lock` or mutate `AllVmosList`
-        // or any VMO's `global_list_node`, does not write `canary_`/`options_`/padding or perform
-        // unsynchronized mutations on `vmo` or its enclosing subtype, does not retain or destroy
-        // `vmo`, and does not unwind across FFI. `vmo` remains live and pinned with all fields
-        // intact for the entire callback invocation because `ALL_VMOS.lock` prevents removal or
-        // teardown, and `VmObject` has the same layout and alignment as `bindings::VmObject`.
-        let status = unsafe { cb(core::ptr::from_ref(vmo).cast_mut().cast(), ctx) };
-        Status::ok(status)
-    };
-    // SAFETY: Per `# Safety`, `ALL_VMOS` has been initialized (after `LK_INIT_LEVEL_EARLIEST`);
-    // this call runs in blockable thread context with no spinlocks held, no active
-    // `ChainLockTransaction`, and without holding `ALL_VMOS.lock` or any lock ordered after it;
-    // and `invoke` delegates solely to `cb`, which does not re-enter `ALL_VMOS.lock`, mutate
-    // `AllVmosList` or any `global_list_node`, acquire a strong `RefPtr` (`AddRef`) on a yielded
-    // VMO, or drop an upgraded `RefPtr<VmObject>` before returning.
-    let res = unsafe { VmObject::for_each(invoke) };
-    Status::result_into_raw(res)
-}
-
 /// Typed view of a [`VmObject`] after a single [`VmObject::is_paged`] check.
 #[derive(Clone, Copy)]
 pub enum VmObjectRef<'a> {
@@ -1807,8 +1745,7 @@ impl VmObject {
     /// Writes a null-terminated name into `out_name` and returns it as initialized.
     ///
     /// Unlike `get_name`, this writes the name once, directly into the caller's slot, which the
-    /// C++ FFI getters and the dispatchers' `get_name_into` use to avoid a 32-byte stack
-    /// temporary and an extra copy.
+    /// dispatchers' `get_name_into` use to avoid a 32-byte stack temporary and an extra copy.
     #[inline(never)]
     pub fn get_name_into<'a>(
         &self,
@@ -2027,8 +1964,7 @@ impl VmObject {
     ///   [`Self::remove_from_global_list`] during destruction.
     /// - All fields of `self` and its enclosing concrete subtype are fully initialized prior to
     ///   this call, with no subsequent unsynchronized mutations, because concurrent
-    ///   [`Self::for_each`] / C++ `ForEach` / `ForEachRef` readers may inspect `self` as soon as
-    ///   `ALL_VMOS.lock` is released.
+    ///   [`Self::for_each`] readers may inspect `self` as soon as `ALL_VMOS.lock` is released.
     #[inline]
     pub(super) unsafe fn add_to_global_list(&self) {
         // Recover full enclosing allocation provenance exposed at `VmObjectPaged` /
@@ -3460,76 +3396,6 @@ unsafe extern "C" fn rust_vm_object_recycle(vmo: NonNull<VmObject>) {
     unsafe { VmObject::recycle(vmo) };
 }
 
-/// Returns true if `vmo` has a registered child observer (`VmObject::is_child_observer_valid`).
-// SAFETY: Symbol name is globally unique and matches the `extern "C"` declaration in
-// `zircon/kernel/vm/vm_object.cc`.
-#[unsafe(no_mangle)]
-#[expect(unused_attributes, reason = "emit LLVM inlinehint for cross-language ThinLTO")]
-#[inline]
-extern "C" fn rust_vm_object_is_child_observer_valid(vmo: &VmObject) -> bool {
-    vmo.is_child_observer_valid()
-}
-
-/// Downcasts `vmo` to a `VmObjectPaged`, returning null if `vmo` is not paged.
-///
-/// `vmo` may have a zero refcount (C++ callers iterate the global VMO list under its lock), so this
-/// never calls `RefPtr::from_ref` or `RefPtr::add_ref`.
-// SAFETY: Symbol name is globally unique and matches the `extern "C"` declaration in
-// `zircon/kernel/object/diagnostics.cc`.
-#[unsafe(no_mangle)]
-#[expect(unused_attributes, reason = "emit LLVM inlinehint for cross-language ThinLTO")]
-#[inline]
-extern "C" fn rust_vm_object_as_paged(vmo: &VmObject) -> *const VmObjectPaged {
-    vmo.as_paged().map_or(core::ptr::null(), core::ptr::from_ref)
-}
-
-/// Copies `vmo`'s null-terminated name into `out_name` (`VmObject::get_name_into`).
-///
-/// # Safety-usable invariant
-///
-/// Upon return, `out_name` is initialized.
-// SAFETY: Symbol name is globally unique and matches the `extern "C"` declaration in
-// `zircon/kernel/vm/vm_object.cc`.
-#[unsafe(no_mangle)]
-#[expect(unused_attributes, reason = "emit LLVM inlinehint for cross-language ThinLTO")]
-#[inline]
-extern "C" fn rust_vm_object_get_name(
-    vmo: &VmObject,
-    out_name: &mut MaybeUninit<NameArray<ZX_MAX_NAME_LEN>>,
-) {
-    let _ = vmo.get_name_into(out_name);
-}
-
-/// Returns `vmo`'s user ID (`VmObject::user_id`).
-// SAFETY: Symbol name is globally unique and matches the `extern "C"` declaration in
-// `zircon/kernel/vm/vm_object.cc`.
-#[unsafe(no_mangle)]
-#[expect(unused_attributes, reason = "emit LLVM inlinehint for cross-language ThinLTO")]
-#[inline]
-extern "C" fn rust_vm_object_user_id(vmo: &VmObject) -> u64 {
-    vmo.user_id()
-}
-
-/// Returns the number of mappings of `vmo` (`VmObject::num_mappings`).
-// SAFETY: Symbol name is globally unique and matches the `extern "C"` declaration in
-// `zircon/kernel/vm/vm_object.cc`.
-#[unsafe(no_mangle)]
-#[expect(unused_attributes, reason = "emit LLVM inlinehint for cross-language ThinLTO")]
-#[inline]
-extern "C" fn rust_vm_object_num_mappings(vmo: &VmObject) -> u32 {
-    vmo.num_mappings()
-}
-
-/// Returns true if `vmo` is mapped into any user `VmAspace` (`VmObject::IsMappedByUser`).
-// SAFETY: Symbol name is globally unique and matches the `extern "C"` declaration in
-// `zircon/kernel/vm/vm_object.cc`.
-#[unsafe(no_mangle)]
-#[expect(unused_attributes, reason = "emit LLVM inlinehint for cross-language ThinLTO")]
-#[inline]
-extern "C" fn rust_vm_object_is_mapped_by_user(vmo: &VmObject) -> bool {
-    vmo.is_mapped_by_user()
-}
-
 /// Returns the number of children of `vmo` (`VmObject::num_children`).
 // SAFETY: Symbol name is globally unique and matches the `extern "C"` declaration in
 // `zircon/kernel/vm/vm_object.cc`.
@@ -3540,30 +3406,6 @@ extern "C" fn rust_vm_object_num_children(vmo: &VmObject) -> u32 {
     vmo.num_children()
 }
 
-/// Queries the maximal mapped range of `vmo` (`VmObject::GetMaximalMappedRange`).
-///
-/// Returns `true` and writes `(min, max)` into `(*out_min, *out_max)` if `vmo` has any mappings;
-/// otherwise returns `false`.
-// SAFETY: Symbol name is globally unique and matches the `extern "C"` declaration in
-// `zircon/kernel/vm/vm_object.cc`.
-#[unsafe(no_mangle)]
-#[expect(unused_attributes, reason = "emit LLVM inlinehint for cross-language ThinLTO")]
-#[inline]
-extern "C" fn rust_vm_object_get_maximal_mapped_range(
-    vmo: &VmObject,
-    out_min: &mut u64,
-    out_max: &mut u64,
-) -> bool {
-    if let Some((min_mapped, max_mapped)) = vmo.get_maximal_mapped_range() {
-        *out_min = min_mapped;
-        *out_max = max_mapped;
-        true
-    } else {
-        core::hint::cold_path();
-        false
-    }
-}
-
 /// Kernel unit tests for `VmObject`.
 #[cfg(ktest)]
 #[unittest::suite(name = "vm_object_tests")]
@@ -3571,8 +3413,7 @@ mod tests {
     use super::{
         ArchVmICacheConsistencyManager, CacheOpType, ChildType, RangeChangeOp, Resizability,
         SnapshotType, VmObject, VmObjectInterface, VmObjectInterfaceExt, VmObjectPaged,
-        VmObjectPhysical, VmObjectReadWriteOptions, bindings, rust_vm_object_for_each,
-        rust_vm_object_get_name,
+        VmObjectPhysical, VmObjectReadWriteOptions,
     };
     use crate::kernel::types::PAddr;
     use crate::ksync_kernel::CriticalMutexOrderedPolicy;
@@ -4147,92 +3988,6 @@ mod tests {
         expect_true!(saw2);
         expect_false!(saw3);
 
-        // Exercise the C FFI `rust_vm_object_for_each` trampoline directly for both `ZX_OK` full
-        // traversal and non-`ZX_OK` early exit.
-        struct FfiForEachState {
-            target1: *const bindings::VmObject,
-            target2: *const bindings::VmObject,
-            target3: *const bindings::VmObject,
-            stop_on_target2: bool,
-            step: usize,
-            idx1: Option<usize>,
-            idx2: Option<usize>,
-            idx3: Option<usize>,
-        }
-        /// Test callback for [`rust_vm_object_for_each`].
-        ///
-        /// # Safety
-        ///
-        /// `ctx` must be a non-null, properly aligned pointer to a live, initialized
-        /// `FfiForEachState` exclusively accessible for writes for the duration of this call.
-        unsafe extern "C" fn ffi_cb(
-            vmo: *mut bindings::VmObject,
-            ctx: *mut core::ffi::c_void,
-        ) -> zx_types::zx_status_t {
-            // SAFETY: Per `# Safety`, `ctx` points to a live, aligned, exclusively accessible
-            // `FfiForEachState` valid for the duration of this synchronous callback.
-            let state = unsafe { &mut *ctx.cast::<FfiForEachState>() };
-            let cur = state.step;
-            state.step += 1;
-            if core::ptr::eq(vmo, state.target1) {
-                state.idx1 = Some(cur);
-            } else if core::ptr::eq(vmo, state.target2) {
-                state.idx2 = Some(cur);
-                if state.stop_on_target2 {
-                    return Status::STOP.into_raw();
-                }
-            } else if core::ptr::eq(vmo, state.target3) {
-                state.idx3 = Some(cur);
-            }
-            zx_types::ZX_OK
-        }
-        let mut ffi_full_state = FfiForEachState {
-            target1: core::ptr::from_ref(vmo1.vmo()).cast(),
-            target2: core::ptr::from_ref(vmo2.vmo()).cast(),
-            target3: core::ptr::from_ref(vmo3.vmo()).cast(),
-            stop_on_target2: false,
-            step: 0,
-            idx1: None,
-            idx2: None,
-            idx3: None,
-        };
-        // SAFETY: Kernel unit tests run well after `LK_INIT_LEVEL_EARLIEST` (so `ALL_VMOS` is
-        // initialized) in blockable thread context with no locks or `ChainLockTransaction` held;
-        // `ffi_cb` is a valid `extern "C"` callback; `ctx` points to the live, aligned,
-        // exclusively owned local `ffi_full_state` for the synchronous duration of
-        // `rust_vm_object_for_each`; `ffi_cb` only compares `vmo` addresses without retaining,
-        // dereferencing, or mutating `vmo` (or its enclosing subtype / `global_list_node`), never
-        // re-enters `ALL_VMOS.lock`, and cannot unwind across FFI (Zircon builds with
-        // `panic = "abort"`).
-        let raw_status = unsafe {
-            rust_vm_object_for_each(ffi_cb, core::ptr::from_mut(&mut ffi_full_state).cast())
-        };
-        expect_eq!(raw_status, zx_types::ZX_OK);
-        let fi1 = unwrap_some!(ffi_full_state.idx1);
-        let fi2 = unwrap_some!(ffi_full_state.idx2);
-        let fi3 = unwrap_some!(ffi_full_state.idx3);
-        expect_lt!(fi1, fi2);
-        expect_lt!(fi2, fi3);
-
-        let mut ffi_stop_state = FfiForEachState {
-            target1: core::ptr::from_ref(vmo1.vmo()).cast(),
-            target2: core::ptr::from_ref(vmo2.vmo()).cast(),
-            target3: core::ptr::from_ref(vmo3.vmo()).cast(),
-            stop_on_target2: true,
-            step: 0,
-            idx1: None,
-            idx2: None,
-            idx3: None,
-        };
-        // SAFETY: Same preconditions as the full-traversal `rust_vm_object_for_each` call above,
-        // with `ctx` pointing to the live, aligned, exclusively owned local `ffi_stop_state`.
-        let raw_status = unsafe {
-            rust_vm_object_for_each(ffi_cb, core::ptr::from_mut(&mut ffi_stop_state).cast())
-        };
-        expect_eq!(raw_status, Status::STOP.into_raw());
-        expect_lt!(unwrap_some!(ffi_stop_state.idx1), unwrap_some!(ffi_stop_state.idx2));
-        expect_true!(ffi_stop_state.idx3.is_none());
-
         // Dropping `vmo2` (`VmObjectPhysical`) removes it from the global list while keeping
         // `vmo1` and `vmo3` ordered.
         let vmo2_addr = core::ptr::from_ref(vmo2.vmo()).addr();
@@ -4355,7 +4110,7 @@ mod tests {
         expect_true!(saw1);
     }
 
-    /// Tests native VMO name storage, truncation, embedded NUL, FFI uninit buffers, and copying.
+    /// Tests native VMO name storage, truncation, embedded NUL, uninit buffers, and copying.
     #[test]
     fn vmo_name_test() {
         let _scanner_disable = AutoVmScannerDisable::new();
@@ -4381,13 +4136,11 @@ mod tests {
         expect_ok!(vmo.set_name_from_bytes(&long_name));
         expect_true!(vmo.get_name() == NameArray::from_bytes(&long_name));
 
-        // Exercise C++ FFI name getters with uninitialized output buffers.
+        // Exercise the name getter with an uninitialized output buffer.
         expect_ok!(vmo.set_name_from_bytes(b"ffi"));
 
         let mut raw_out = MaybeUninit::<NameArray<ZX_MAX_NAME_LEN>>::uninit();
-        rust_vm_object_get_name(&vmo, &mut raw_out);
-        // SAFETY: `rust_vm_object_get_name` initialized `raw_out`.
-        expect_true!(unsafe { raw_out.assume_init_ref() }.as_bytes() == b"ffi");
+        expect_true!(vmo.get_name_into(&mut raw_out).as_bytes() == b"ffi");
 
         {
             ksync::lock!(let guard = vmo.lock());
