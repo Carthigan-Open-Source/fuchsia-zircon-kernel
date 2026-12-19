@@ -1720,6 +1720,7 @@ impl SpecPmt {
 /// (pa, perms)` mappings to check against [`SimStage1TlbAndPwc`] after every transition.
 pub struct AbstractIommuSpec {
     mode: ArmSmmuMode,
+    enforced_aspace_size: u64,
     smmu_created: bool,
     /// Set when the driver reported something the reference specification cannot be true of any
     /// correct driver (see [`Self::check_new_mapping`]).
@@ -1744,18 +1745,26 @@ impl AbstractIommuSpec {
         unsafe {
             core::ptr::write_bytes(ptr.cast::<u8>(), 0, core::mem::size_of::<Self>());
             (&raw mut (*ptr).mode).write(ArmSmmuMode::Disabled);
+            (&raw mut (*ptr).enforced_aspace_size).write(DEFAULT_TTBR0_ADDR_SPACE_SZ);
         }
     }
 
     /// Resets the reference specification to an uncreated state with `mode`.
     pub fn reset(&mut self, mode: ArmSmmuMode) {
         self.mode = mode;
+        self.enforced_aspace_size = DEFAULT_TTBR0_ADDR_SPACE_SZ;
         self.smmu_created = false;
         self.violated = false;
         self.btis.fill(SpecBti::default());
         for pmt in &mut self.pmts {
             pmt.clear();
         }
+    }
+
+    /// Overrides the expected BTI address-space size in `Enforced` mode (`1 << max_iova_bits`).
+    #[inline]
+    pub fn set_enforced_aspace_size(&mut self, size: u64) {
+        self.enforced_aspace_size = size;
     }
 
     /// Updates the expected operating mode.
@@ -2046,7 +2055,7 @@ impl AbstractIommuSpec {
     /// Returns the expected `aspace_size` for any BTI under the current `mode`.
     pub const fn expected_bti_aspace_size(&self) -> u64 {
         match self.mode {
-            ArmSmmuMode::Enforced => DEFAULT_TTBR0_ADDR_SPACE_SZ,
+            ArmSmmuMode::Enforced => self.enforced_aspace_size,
             ArmSmmuMode::Passthru | ArmSmmuMode::Disabled => u64::MAX,
         }
     }
@@ -2487,6 +2496,12 @@ pub trait SmmuUnderTest {
     /// Computes the reference specification's expected DMA translation for `(stream_id, iova,
     /// perms)`.
     fn spec_translate_dma(&self, stream_id: u32, iova: u64, perms: u32) -> DmaTranslationResult;
+
+    /// Returns the reference specification's expected `aspace_size` for a BTI in the current
+    /// operating mode and power state.
+    fn spec_expected_bti_aspace_size(&self) -> u64 {
+        DEFAULT_TTBR0_ADDR_SPACE_SZ
+    }
 
     /// Reads a 64-bit word from PoC DRAM at `pa`.
     fn read_poc_dram64(&self, pa: u64) -> Option<u64>;

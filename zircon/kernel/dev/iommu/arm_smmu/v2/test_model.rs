@@ -1962,13 +1962,20 @@ impl SimSmmuV2 {
 
     fn read_cb_32(&mut self, cb_ndx: u32, offset: u64) -> u32 {
         let idx = cb_ndx as usize;
-        let s1_va64 = ((self.gr1.cbar[idx] >> CBAR_TYPE_SHIFT) & CBAR_TYPE_MASK) != 0
-            && (self.gr1.cba2r[idx] & CBA2R_VA64) != 0;
+        let is_s1 = ((self.gr1.cbar[idx] >> CBAR_TYPE_SHIFT) & CBAR_TYPE_MASK) != 0;
+        let va64 = (self.gr1.cba2r[idx] & CBA2R_VA64) != 0;
+        let s1_va64 = is_s1 && va64;
         let cb = &mut self.cbs[idx];
+        let s1_short_desc = is_s1 && !va64 && (cb.tcr & (1 << 31)) == 0;
         match offset {
             0x000 => cb.sctlr,
             0x004 => cb.actlr,
             0x010 => cb.tcr2,
+            // In Stage-1 AArch32 Short-descriptor format (`CBA2R.VA64 == 0 && TCR.EAE == 0`),
+            // `SMMU_CBn_TTBR0` and `SMMU_CBn_TTBR1` are 32-bit registers (ARM IHI 0062D.c
+            // section 16.2.1 Table 16-2), read by `smmuv2 dumpregs`.
+            0x020 if s1_short_desc => cb.ttbr0 as u32,
+            0x028 if s1_short_desc => cb.ttbr1 as u32,
             0x030 => cb.tcr,
             0x038 => cb.prrr_mair0,
             0x03c => cb.nmrr_mair1,
@@ -2122,10 +2129,13 @@ impl SimSmmuV2 {
 
     fn read_cb_64(&mut self, cb_ndx: u32, offset: u64) -> u64 {
         let idx = cb_ndx as usize;
+        let is_s1 = (self.gr1.cbar[idx] & (0b11 << 16)) != 0;
+        let va64 = (self.gr1.cba2r[idx] & 1) != 0;
         let cb = &self.cbs[idx];
+        let s1_short_desc = is_s1 && !va64 && (cb.tcr & (1 << 31)) == 0;
         match offset {
-            0x020 => cb.ttbr0,
-            0x028 => cb.ttbr1,
+            0x020 if !s1_short_desc => cb.ttbr0,
+            0x028 if !s1_short_desc => cb.ttbr1,
             0x060 => cb.far,
             // Stage-2 `SMMU_CBn_IPAFAR` (`CBAR.TYPE == S2Translation == 0`).
             0x070 if ((self.gr1.cbar[idx] >> 16) & 0x3) == 0 => cb.ipafar,
@@ -2633,6 +2643,9 @@ impl RustSmmuV2Harness {
         if res.is_ok() {
             if self.awaiting_first_power_on {
                 self.most_boot_off_ops = self.most_boot_off_ops.max(self.boot_off_ops);
+                self.spec.set_enforced_aspace_size(
+                    crate::arm_smmu::common::constants::DEFAULT_TTBR0_ADDR_SPACE_SZ,
+                );
             }
             self.awaiting_first_power_on = false;
             self.hw_use =
@@ -3228,6 +3241,10 @@ impl SmmuUnderTest for RustSmmuV2Harness {
         self.spec.translate_dma(stream_id, iova, perms)
     }
 
+    fn spec_expected_bti_aspace_size(&self) -> u64 {
+        self.spec.expected_bti_aspace_size()
+    }
+
     fn read_poc_dram64(&self, pa: u64) -> Option<u64> {
         self.hw.phys_mem.read_poc_dram64(pa)
     }
@@ -3398,6 +3415,11 @@ impl SmmuV2UnderTest for RustSmmuV2Harness {
         SmmuEnv::host_set_boot_option_mode(mode_str);
         let mode = Self::parse_mode_from_str(mode_str, self.hw.mmio_phys_base);
         self.spec.reset(mode);
+        if !cfg.powered_at_boot {
+            // An off-at-boot SMMUv2 starts provisionally capped at the architectural 32-bit
+            // minimum until first power-on probes `IDR2.UBS`.
+            self.spec.set_enforced_aspace_size(1u64 << 32);
+        }
         self.hw.reset_with_config(cfg);
         self.hw_use = HwUse::NotOurs;
         self.power_cycle_ops = 0;

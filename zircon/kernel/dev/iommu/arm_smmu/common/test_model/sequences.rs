@@ -17,8 +17,8 @@ use super::{
     SmmuUnderTest,
 };
 use crate::arm_smmu::common::constants::{
-    ArmSmmuMode, BtiPageLeakReason, DEFAULT_TTBR0_ADDR_SPACE_SZ, IOMMU_FLAG_PERM_EXECUTE,
-    IOMMU_FLAG_PERM_READ, IOMMU_FLAG_PERM_WRITE, PAGE_SIZE, PAGE_SIZE_USIZE, ZX_MAX_NAME_LEN,
+    ArmSmmuMode, BtiPageLeakReason, IOMMU_FLAG_PERM_EXECUTE, IOMMU_FLAG_PERM_READ,
+    IOMMU_FLAG_PERM_WRITE, PAGE_SIZE, PAGE_SIZE_USIZE, ZX_MAX_NAME_LEN,
 };
 use crate::arm_smmu::common::env::SmmuEnv;
 use crate::arm_smmu::common::host_env::{self, QuarantineWarning};
@@ -124,7 +124,7 @@ pub fn run_designed_boundary_straddling_and_reclamation<S: SmmuUnderTest>(sut: &
     const STREAM_ID: u32 = 0x0017;
     let bti = seq_try!(sut.create_bti(STREAM_ID as u64));
     seq_check_eq!(sut.bti_minimum_contiguity(bti), u64::MAX);
-    seq_check_eq!(sut.bti_aspace_size(bti), DEFAULT_TTBR0_ADDR_SPACE_SZ);
+    seq_check_eq!(sut.bti_aspace_size(bti), sut.spec_expected_bti_aspace_size());
     seq_check_eq!(sut.bti_id(bti), STREAM_ID as u64);
 
     // Verify BTI debug name getter/setter (initially empty matching `fbl::Name`).

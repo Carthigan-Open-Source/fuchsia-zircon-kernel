@@ -10,23 +10,34 @@
 //! `common/host_env.rs` instead of the kernel, and runs its tests under the standard test
 //! harness:
 //!
-//! - **Unit tests** (`unit_tests.rs`, `v2/unit_tests.rs`, `v3/unit_tests.rs`), which the kernel
-//!   also runs (`k ut arm_smmu`, `k ut arm_smmu_v2`, `k ut arm_smmu_v3`).
-//! - **Self-tests of the host environment** (`common/host_env.rs`).
+//! - **Unit tests** (`unit_tests.rs`, `v2/unit_tests.rs`), which the kernel also runs
+//!   (`k ut arm_smmu`, `k ut arm_smmu_v2`).
+//! - **Model-based sequences** (`common/test_model/sequences.rs`, `v2/test_sequences.rs`): the
+//!   driver is driven through whole scenarios against a model of the hardware
+//!   (`v2/test_model.rs`) which reports anything the hardware could have observed going wrong.
+//! - **Detector self-tests**: the model (or test harness) is driven directly, with one deliberate
+//!   mistake each, to show that it reports the mistake. A check with no self-test is not known to
+//!   work.
+//! - **Self-tests of the host environment** the above all stand on.
 //!
 //! The test functions themselves return `bool` and log what failed, because the same functions
 //! run in the kernel, where a test must not panic. Each `#[test]` here asserts one of them.
 //!
 //! Every test runs on its own thread, and the host environment is per-thread, so tests do not
-//! share an environment.
+//! share an environment. They do share the driver's own process-wide state (its list of
+//! instances, its fault report buffer), as SMMUs in one kernel would, so the tests which create
+//! a driver instance take turns: see [`with_driver`].
 
 // The driver crate has kernel-only entry points and helpers which nothing uses in this build.
 #[allow(dead_code)]
 #[path = "../mod.rs"]
 mod arm_smmu;
 
-use arm_smmu::common::host_env;
+use arm_smmu::common::test_model::sequences;
+use arm_smmu::common::{ArmSmmuMode, host_env};
 use arm_smmu::unit_tests;
+use arm_smmu::v2::test_model::{MODEL_DETECTOR_SELF_TESTS, RustSmmuV2Harness};
+use arm_smmu::v2::test_sequences;
 
 /// Asserts that `test` passes and that it gave back every page and spinlock it took.
 fn run(test: impl FnOnce() -> bool) {
@@ -42,6 +53,27 @@ fn run(test: impl FnOnce() -> bool) {
     assert!(test(), "test reported failure; see the log above");
     assert_eq!(host_env::spinlocks_held(), 0, "test leaked spinlock");
     assert_eq!(host_env::pmm_allocated_page_count(), 0, "test leaked pages");
+}
+
+/// Runs `test` while no other test has a driver instance.
+///
+/// The driver keeps process-wide state: every instance is on one list, looked up by the address
+/// of its registers, and tests use the same addresses. A test which creates an instance must
+/// therefore not overlap with another which does.
+fn with_driver(test: impl FnOnce() -> bool) {
+    static DRIVER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    // A test which failed while holding the lock has already been reported; carry on.
+    let _guard = DRIVER.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    run(test);
+}
+
+/// Runs a model-based sequence against a fresh driver and hardware model.
+fn run_sequence(sequence: impl FnOnce(&mut RustSmmuV2Harness) -> bool) {
+    with_driver(|| {
+        let mut sut =
+            RustSmmuV2Harness::new_default().expect("RustSmmuV2Harness::new_default failed");
+        sequence(&mut sut)
+    });
 }
 
 fn find_in_table(table: &[(&str, fn() -> bool)], name: &str) -> fn() -> bool {
@@ -207,6 +239,256 @@ unit_tests! {
     v3_commands => test_v3_commands,
     v3_event_records => test_v3_event_records,
     v3_stream_id_set => test_v3_stream_id_set,
+}
+
+// ------------------------------------------------------------------
+// Model-based sequences
+// ------------------------------------------------------------------
+
+#[test]
+fn designed_init_and_global_config() {
+    run_sequence(test_sequences::run_designed_init_and_global_config);
+}
+
+#[test]
+fn designed_boundary_straddling_and_reclamation() {
+    run_sequence(sequences::run_designed_boundary_straddling_and_reclamation);
+}
+
+#[test]
+fn designed_permissions_enforcement() {
+    run_sequence(sequences::run_designed_permissions_enforcement);
+}
+
+#[test]
+fn designed_oom_rollback_mid_map() {
+    run_sequence(sequences::run_designed_oom_rollback_mid_map);
+}
+
+#[test]
+fn designed_oom_in_create_bti() {
+    run_sequence(sequences::run_designed_oom_in_create_bti);
+}
+
+#[test]
+fn designed_bti_lifecycle_and_quarantine() {
+    run_sequence(sequences::run_designed_bti_lifecycle_and_quarantine);
+}
+
+#[test]
+fn designed_bootloader_adoption() {
+    run_sequence(test_sequences::run_designed_bootloader_adoption);
+}
+
+#[test]
+fn designed_fault_irq_handling() {
+    run_sequence(test_sequences::run_designed_fault_irq_handling);
+}
+
+#[test]
+fn designed_fault_irq_after_quarantine() {
+    run_sequence(test_sequences::run_designed_fault_irq_after_quarantine);
+}
+
+#[test]
+fn designed_context_interrupt_without_fault() {
+    run_sequence(test_sequences::run_designed_context_interrupt_without_fault);
+}
+
+#[test]
+fn designed_adopted_context_interrupt_without_fault() {
+    run_sequence(test_sequences::run_designed_adopted_context_interrupt_without_fault);
+}
+
+#[test]
+fn designed_unowned_pending_irq_cleared_on_reuse() {
+    run_sequence(test_sequences::run_designed_unowned_pending_irq_cleared_on_reuse);
+}
+
+#[test]
+fn designed_fault_worker_bounded_fairness() {
+    run_sequence(test_sequences::run_designed_fault_worker_bounded_fairness);
+}
+
+#[test]
+fn designed_power_off_and_reinit() {
+    run_sequence(test_sequences::run_designed_power_off_and_reinit);
+}
+
+#[test]
+fn designed_off_at_boot() {
+    run_sequence(test_sequences::run_designed_off_at_boot);
+}
+
+#[test]
+fn designed_refused_interrupt_configuration() {
+    run_sequence(test_sequences::run_designed_refused_interrupt_configuration);
+}
+
+#[test]
+fn designed_bank_reuse_after_fault() {
+    run_sequence(test_sequences::run_designed_bank_reuse_after_fault);
+}
+
+#[test]
+fn designed_downstream_memory_type() {
+    run_sequence(test_sequences::run_designed_downstream_memory_type);
+}
+
+#[test]
+fn designed_console_lock() {
+    run_sequence(test_sequences::run_designed_console_lock);
+}
+
+#[test]
+fn promised_id_register_checks() {
+    run_sequence(test_sequences::run_promised_id_register_checks);
+}
+
+#[test]
+fn designed_power_cycling_under_load() {
+    run_sequence(test_sequences::run_designed_power_cycling_under_load);
+}
+
+#[test]
+fn designed_bti_calls_after_end_of_life() {
+    run_sequence(test_sequences::run_designed_bti_calls_after_end_of_life);
+}
+
+#[test]
+fn designed_console_invalidated_sids() {
+    run_sequence(test_sequences::run_designed_console_invalidated_sids);
+}
+
+#[test]
+fn designed_console_number_arguments() {
+    run_sequence(test_sequences::run_designed_console_number_arguments);
+}
+
+#[test]
+fn designed_fetch_follows_instance_mode() {
+    run_sequence(test_sequences::run_designed_fetch_follows_instance_mode);
+}
+
+#[test]
+fn designed_split_pmt_lifecycle() {
+    run_sequence(sequences::run_designed_split_pmt_lifecycle);
+}
+
+#[test]
+fn designed_orphan_and_quarantine_end_of_life() {
+    run_sequence(sequences::run_designed_orphan_and_quarantine_end_of_life);
+}
+
+#[test]
+fn designed_query_address_bounds() {
+    run_sequence(sequences::run_designed_query_address_bounds);
+}
+
+#[test]
+fn hardware_model_detects_ordering_and_coherency_hazards() {
+    run_sequence(sequences::run_hardware_model_detects_ordering_and_coherency_hazards);
+}
+
+#[test]
+fn randomized_mini_stress_enforced() {
+    run_sequence(|sut| {
+        sequences::run_randomized_mini_stress(
+            sut,
+            ArmSmmuMode::Enforced,
+            0x534d_4d55_7632_0001,
+            200,
+        )
+    });
+}
+
+#[test]
+fn randomized_mini_stress_passthru() {
+    run_sequence(|sut| {
+        sequences::run_randomized_mini_stress(
+            sut,
+            ArmSmmuMode::Passthru,
+            0x534d_4d55_7632_0002,
+            200,
+        )
+    });
+}
+
+/// Returns a seed which differs from run to run: the value of the `ARM_SMMU_MODEL_SEED`
+/// environment variable if it is set (to replay a run), otherwise a fresh value.
+fn fresh_model_seed() -> u64 {
+    if let Ok(text) = std::env::var("ARM_SMMU_MODEL_SEED") {
+        let text = text.trim();
+        if !text.is_empty() {
+            let parsed = match text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
+                Some(hex) => u64::from_str_radix(hex, 16),
+                None => text.parse(),
+            };
+            return parsed.expect("ARM_SMMU_MODEL_SEED is a decimal or 0x-prefixed number");
+        }
+    }
+    // `RandomState` is seeded from the operating system's entropy source.
+    use std::hash::{BuildHasher, Hasher};
+    let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+    hasher.write_u128(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |since_epoch| since_epoch.as_nanos()),
+    );
+    hasher.finish()
+}
+
+/// Runs the randomized sequences with a seed which changes on every run, so that repeated runs
+/// explore different sequences. The seed is printed; set `ARM_SMMU_MODEL_SEED` to replay a run.
+#[test]
+#[ignore = "nondeterministic: run with --ignored or set ARM_SMMU_MODEL_SEED"]
+fn randomized_mini_stress_fresh_seed() {
+    let seed = fresh_model_seed();
+    println!("randomized_mini_stress_fresh_seed: ARM_SMMU_MODEL_SEED={seed:#x}");
+    host_env::flush_host_stdio();
+    run_sequence(|sut| {
+        sequences::run_randomized_mini_stress(sut, ArmSmmuMode::Enforced, seed, 300)
+    });
+    run_sequence(|sut| {
+        sequences::run_randomized_mini_stress(sut, ArmSmmuMode::Passthru, seed.wrapping_add(1), 300)
+    });
+}
+
+// ------------------------------------------------------------------
+// Detector self-tests of the hardware model
+// ------------------------------------------------------------------
+
+table_tests! {
+    // Some of these drive a driver instance as well as the model.
+    MODEL_DETECTOR_SELF_TESTS, with_driver, every_model_detector_self_test_is_a_test:
+    detector_bulk_zero_is_observed => "BulkZeroIsObserved",
+    detector_tlbiallh_and_stlbiall_do_not_flush_nsnh => "TlbiallhAndStlbiallDoNotFlushNsnh",
+    detector_free_of_active_root => "FreeOfActiveRoot",
+    detector_stream_enabled_with_unsynced_tlbi => "StreamEnabledWithUnsyncedTlbi",
+    detector_malformed_descriptors => "MalformedDescriptors",
+    detector_out_of_range_mmio => "OutOfRangeMmio",
+    detector_power_and_reset_state => "PowerAndResetState",
+    detector_interrupt_delivery => "InterruptDelivery",
+    harness_detects_spec_mismatch => "HarnessDetectsSpecMismatch",
+    detector_unmodelled_register_access => "UnmodelledRegisterAccess",
+    detector_leaf_only_invalidation_keeps_walk_cache => "LeafOnlyInvalidationKeepsWalkCache",
+    detector_transient_misrouting => "TransientMisrouting",
+    detector_asid_selected_from_ttbr1 => "AsidSelectedFromTtbr1",
+    detector_asid_width => "AsidWidth",
+    detector_privilege_override_is_modelled => "PrivilegeOverrideIsModelled",
+    detector_context_not_stage1 => "ContextNotStage1",
+    detector_unsupported_context_config => "UnsupportedContextConfig",
+    detector_output_address_size => "OutputAddressSize",
+    detector_wrong_level_claimed => "WrongLevelClaimed",
+    detector_sync_on_wrong_context_bank => "SyncOnWrongContextBank",
+    detector_sync_not_awaited => "SyncNotAwaited",
+    detector_stale_entry_at_quiescence => "StaleEntryAtQuiescence",
+    detector_written_then_cleared_without_tlbi => "WrittenThenClearedWithoutTlbi",
+    detector_table_freed_while_in_walk_cache => "TableFreedWhileInWalkCache",
+    detector_walk_reaches_unallocated_table => "WalkReachesUnallocatedTable",
+    detector_table_replaced_without_tlbi => "TableReplacedWithoutTlbi",
+    detector_stale_leaf_hit => "StaleLeafHit",
+    detector_missing_clean_before_sync => "MissingCleanBeforeSync",
 }
 
 // ------------------------------------------------------------------

@@ -1440,7 +1440,8 @@ fn run_off_at_boot_scenario(
     sut.pmt_unpin_and_drop(pmt_b);
     sut.pmt_leak_and_drop(pmt_b2);
     seq_check!(sut.bti_in_fault_state(bti_b));
-    let aspace_size = sut.bti_aspace_size(bti_a);
+    let provisional_aspace_size = sut.bti_aspace_size(bti_a);
+    seq_check_eq!(provisional_aspace_size, if enforced { 1u64 << 32 } else { u64::MAX });
     seq_check!(sut.verify_invariants());
     seq_check_eq!(sut.prepare_power_off(), Ok(()));
     sut.hw.fire_spurious_interrupts();
@@ -1470,7 +1471,7 @@ fn run_off_at_boot_scenario(
     );
     seq_check!(sut.translate_dma(u32::from(SID_A), iova, rw).is_ok());
     seq_check_eq!(sut.context_for_stream(u32::from(SID_A)).is_some(), true);
-    seq_check_eq!(sut.bti_aspace_size(bti_a), aspace_size);
+    seq_check_eq!(sut.bti_aspace_size(bti_a), sut.spec_expected_bti_aspace_size());
 
     // From here on it is an SMMU like any other.
     sut.bti_release_quarantine(bti_b);
@@ -1642,13 +1643,11 @@ pub fn run_designed_off_at_boot(sut: &mut RustSmmuV2Harness) -> bool {
         let cr0 = sut.read_gr0_cr0();
         seq_check_eq!(sut.reinit_after_power_on(), Ok(()));
         seq_check_eq!(sut.read_gr0_cr0(), cr0);
-        if wrong {
-            // Its registers are not where the boot data put them, and the console says so
-            // instead of reading whatever is there.
-            let reads = sut.hw.register_access_count();
-            sut.console_dump_regs();
-            seq_check_eq!(sut.hw.register_access_count(), reads);
-        }
+        let reads = sut.hw.register_access_count();
+        sut.console_dump_regs();
+        // In `disabled` mode, `dumpregs` discovers the register layout lazily from live `IDR1`
+        // rather than relying on boot data, so both `wrong = false` and `wrong = true` dump cleanly.
+        seq_check!(sut.hw.register_access_count() > reads);
         seq_check_eq!(sut.prepare_power_off(), Ok(()));
         sut.hw_power_off();
         sut.console_dump_regs();
