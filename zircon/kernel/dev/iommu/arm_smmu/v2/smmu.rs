@@ -3873,6 +3873,14 @@ impl SmmuV2 {
         }
     }
 
+    /// Returns whether a fault interrupt of context bank `cb_ndx` has been taken and not yet
+    /// dealt with, which is what a BTI being shut down waits out. For the host tests.
+    #[cfg(not(is_kernel))]
+    pub(crate) fn host_context_irq_in_flight(&self, cb_ndx: u32) -> bool {
+        ksync::lock!(let irq_guard = self.lock_irq_lock());
+        irq_guard.context_irqs().get(cb_ndx as usize).is_some_and(|irq| irq.in_flight)
+    }
+
     /// Re-enables the context bank fault interrupt of `bti` under `bti`'s lock according to
     /// `reason`.
     pub(super) fn reenable_context_bank_irq_locked(

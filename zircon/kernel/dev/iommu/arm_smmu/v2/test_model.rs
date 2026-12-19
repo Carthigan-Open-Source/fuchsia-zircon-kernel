@@ -25,6 +25,7 @@ use crate::arm_smmu::common::constants::{
     IOMMU_FLAG_PERM_EXECUTE, IOMMU_FLAG_PERM_READ, IOMMU_FLAG_PERM_WRITE, PAGE_SIZE_USIZE,
 };
 use crate::arm_smmu::common::env::{SmmuPage, TableCacheEvent};
+pub use crate::arm_smmu::common::host_env::TestPoint;
 use crate::arm_smmu::common::test_model::{
     AbstractIommuSpec, AccessPrivilege, BtiHandle, DmaFaultType, DmaTranslationResult, HwUse,
     MAX_MODEL_BTIS, MAX_MODEL_PMTS, MAX_SIM_CONTEXT_BANKS, PmtHandle, SimPhysMem,
@@ -300,6 +301,9 @@ pub struct SimSmmuV2 {
     inherit_only_reads: usize,
     /// Set while a harness, not the driver, is reading registers.
     harness_reading: bool,
+    /// Context banks whose fault interrupt handler has run and whose fault worker has not
+    /// (`take_pending_context_interrupts`, `run_fault_worker`).
+    taken_context_irqs: u128,
     pub phys_mem: SimPhysMem,
     pub stage1_tlb: SimStage1TlbAndPwc,
 }
@@ -404,6 +408,7 @@ impl SimSmmuV2 {
             );
         }
         self.cfg = cfg;
+        SmmuEnv::host_clear_test_hooks();
         self.global_sync_active = false;
         self.tlbg_poll_remaining = 0;
         self.gr0.reset();
@@ -421,6 +426,7 @@ impl SimSmmuV2 {
         self.power_cycled = false;
         self.inherit_only_reads = 0;
         self.harness_reading = false;
+        self.taken_context_irqs = 0;
         self.phys_mem.reset();
         self.stage1_tlb.reset();
 
@@ -709,6 +715,93 @@ impl SimSmmuV2 {
         (self.os_cbs()..self.cfg.num_cb)
             .map(|cb| self.base_context_irq_num + cb)
             .find(|line| SmmuEnv::host_interrupt_mock_has_handler(*line))
+    }
+
+    /// Delivers the fault interrupt of context bank `cb` with nothing recorded in the bank, if
+    /// its line is unmasked: an interrupt which is not a fault. Returns `true` if a handler
+    /// ran.
+    pub fn fire_context_interrupt_without_fault(&mut self, cb: u32) -> bool {
+        assert_eq!(self.cbs[cb as usize].fsr, 0);
+        let line = self.base_context_irq_num + cb;
+        SmmuEnv::host_interrupt_mock_select_slot(self.irq_slot);
+        if SmmuEnv::host_interrupt_mock_is_masked(line) {
+            return false;
+        }
+        self.activate();
+        let ran = SmmuEnv::host_interrupt_mock_trigger(line);
+        self.deactivate();
+        ran
+    }
+
+    /// Runs the driver's handler, and only the handler, for every context fault interrupt which
+    /// is asserted, enabled and unmasked: the interrupts have been taken, and the thread which
+    /// deals with them has not run yet (`run_fault_worker`). Returns the banks. The caller has
+    /// made this model the active one.
+    pub fn take_pending_context_interrupts(&mut self) -> u128 {
+        let mut taken = 0u128;
+        for cb in 0..(self.cfg.num_cb as usize).min(MAX_SIM_CONTEXT_BANKS) {
+            if self.context_irq_deliverable(cb)
+                && SmmuEnv::host_interrupt_mock_trigger_handler(
+                    self.base_context_irq_num + (cb as u32),
+                )
+            {
+                taken |= 1u128 << cb;
+            }
+        }
+        self.taken_context_irqs |= taken;
+        taken
+    }
+
+    /// Runs the driver's fault worker, as its thread would once it was scheduled. Returns the
+    /// banks, of those whose interrupt had been taken, whose `FSR` transitioned from non-zero
+    /// before the worker ran to zero afterwards: the ones it actually consumed and delivered a
+    /// fault for. The caller has made this model the active one.
+    pub fn run_fault_worker(&mut self) -> u128 {
+        let num_cb = (self.cfg.num_cb as usize).min(MAX_SIM_CONTEXT_BANKS);
+        let mut before_fsr = 0u128;
+        for cb in 0..num_cb {
+            if (self.taken_context_irqs & (1u128 << cb)) != 0 && self.cbs[cb].fsr != 0 {
+                before_fsr |= 1u128 << cb;
+            }
+        }
+        self.taken_context_irqs = 0;
+        SmmuEnv::host_run_deferred_work();
+        let mut with_fault = 0u128;
+        for cb in 0..num_cb {
+            if (before_fsr & (1u128 << cb)) != 0 && self.cbs[cb].fsr == 0 {
+                with_fault |= 1u128 << cb;
+            }
+        }
+        with_fault
+    }
+
+    /// Clears any `taken_context_irqs` bits for banks whose `FSR` has already been cleared (for
+    /// example when deferred work drained indirectly).
+    pub fn reconcile_taken_context_irqs(&mut self) {
+        let num_cb = (self.cfg.num_cb as usize).min(MAX_SIM_CONTEXT_BANKS);
+        for cb in 0..num_cb {
+            if self.cbs[cb].fsr == 0 {
+                self.taken_context_irqs &= !(1u128 << cb);
+            }
+        }
+    }
+
+    /// Returns the physical address of the register at `offset` in context bank `cb`'s page,
+    /// for a test hook at an access to it.
+    pub fn cb_reg_paddr(&self, cb: u32, offset: u64) -> u64 {
+        let page_size = if self.cfg.pgshift_is_64k { 65536u64 } else { 4096u64 };
+        self.mmio_phys_base + page_size * (16 + u64::from(cb)) + offset
+    }
+
+    /// Returns the physical address of the register at `offset` in global register space 0.
+    pub fn gr0_reg_paddr(&self, offset: u64) -> u64 {
+        self.mmio_phys_base + offset
+    }
+
+    /// Returns whether the fault interrupt line of context bank `cb` is masked.
+    pub fn context_line_masked(&self, cb: u32) -> bool {
+        SmmuEnv::host_interrupt_mock_select_slot(self.irq_slot);
+        SmmuEnv::host_interrupt_mock_is_masked(self.base_context_irq_num + cb)
     }
 
     /// Returns the first of the OS's interrupt lines which is not masked, if any.
@@ -1062,6 +1155,10 @@ impl SimSmmuV2 {
                 }
             }
         }
+        self.taken_context_irqs &= !serviced.contexts;
+        if serviced.global || serviced.contexts != 0 {
+            self.reconcile_taken_context_irqs();
+        }
         self.deactivate();
         serviced
     }
@@ -1100,28 +1197,6 @@ impl SimSmmuV2 {
         self.gr0.gfar == 0 && self.gr0.gfsynr0 == 0 && self.gr0.gfsynr1 == 0
     }
 
-    /// Delivers the fault interrupt of context bank `cb` with nothing recorded in the bank, if
-    /// its line is unmasked: an interrupt which is not a fault. Returns `true` if a handler
-    /// ran.
-    pub fn fire_context_interrupt_without_fault(&mut self, cb: u32) -> bool {
-        assert_eq!(self.cbs[cb as usize].fsr, 0);
-        let line = self.base_context_irq_num + cb;
-        SmmuEnv::host_interrupt_mock_select_slot(self.irq_slot);
-        if SmmuEnv::host_interrupt_mock_is_masked(line) {
-            return false;
-        }
-        self.activate();
-        let ran = SmmuEnv::host_interrupt_mock_trigger(line);
-        self.deactivate();
-        ran
-    }
-
-    /// Returns whether the fault interrupt line of context bank `cb` is masked.
-    pub fn context_line_masked(&self, cb: u32) -> bool {
-        SmmuEnv::host_interrupt_mock_select_slot(self.irq_slot);
-        SmmuEnv::host_interrupt_mock_is_masked(self.base_context_irq_num + cb)
-    }
-
     /// Invokes the registered context fault interrupt handler of `cb` directly (even if the line
     /// was masked, modelling an in-flight GIC delivery) without draining deferred `fault_worker`
     /// items yet.
@@ -1146,9 +1221,9 @@ impl SimSmmuV2 {
     pub fn run_deferred_work(&mut self) {
         self.activate();
         SmmuEnv::host_run_deferred_work();
+        self.reconcile_taken_context_irqs();
         self.deactivate();
     }
-
     /// Records a global fault. A fault which arrives while one is already recorded sets `MULTI`
     /// (bit 31) and does not overwrite the first fault's syndrome.
     fn latch_global_fault(&mut self, gfsr: u32, gfar: u64, gfsynr0: u32, gfsynr1: u32) {
@@ -2413,8 +2488,35 @@ impl SimSmmuV2 {
 
 impl Drop for SimSmmuV2 {
     fn drop(&mut self) {
+        SmmuEnv::host_clear_test_hooks();
         SmmuEnv::host_unregister_mmio_handler(self.mmio_phys_base);
         SmmuEnv::host_unregister_pmm_observers();
+    }
+}
+
+/// RAII guard marking that the harness is currently executing a call into the driver.
+struct DriverCallGuard {
+    in_driver_call: std::rc::Rc<core::cell::Cell<bool>>,
+    prev: bool,
+}
+
+impl Drop for DriverCallGuard {
+    fn drop(&mut self) {
+        self.in_driver_call.set(self.prev);
+    }
+}
+
+/// Drop guard for a PMT moved into [`Injected::UnpinAndClose`] so an unfired hook still unpins
+/// and closes the PMT cleanly when test hooks are cleared during teardown.
+struct PendingUnpinPmt(Option<RefPtr<SmmuV2Pmt>>);
+
+impl Drop for PendingUnpinPmt {
+    fn drop(&mut self) {
+        if let Some(pmt) = self.0.take() {
+            pmt.release_pinned_memory();
+            pmt.on_dispatcher_zero_handles();
+            drop(pmt);
+        }
     }
 }
 
@@ -2423,6 +2525,7 @@ impl Drop for SimSmmuV2 {
 pub struct RustSmmuV2Harness {
     pub hw: kalloc::Box<SimSmmuV2>,
     pub spec: kalloc::Box<AbstractIommuSpec>,
+    in_driver_call: std::rc::Rc<core::cell::Cell<bool>>,
     smmu: Option<RefPtr<SmmuV2>>,
     fetched_smmu: Option<RefPtr<SmmuV2>>,
     btis: [Option<(RefPtr<SmmuV2Bti>, bool)>; MAX_MODEL_BTIS],
@@ -2443,7 +2546,232 @@ pub struct RustSmmuV2Harness {
     power_cycle_failed: bool,
 }
 
+/// Something a test has done inside a driver operation, at a point of its choosing, as another
+/// thread or another CPU would have ([`RustSmmuV2Harness::inject`]).
+#[derive(Clone, Copy, Debug)]
+pub enum Injected {
+    /// A device on this stream faults, and its context bank's fault interrupt is taken if it
+    /// is enabled: the handler runs, the worker does not.
+    ContextFault(u16),
+    /// The fault worker runs.
+    RunFaultWorker,
+    /// `zx_bti_release_quarantine`.
+    ReleaseQuarantine(BtiHandle),
+    /// `zx_pmt_unpin`, and the PMT's handle closed. The handle is the injected operation's
+    /// from the moment it is given to `inject`.
+    UnpinAndClose(PmtHandle),
+    /// Not an operation: a look at the driver. A fault interrupt of this context bank must be
+    /// in flight (taken, and not yet dealt with), so that a BTI being shut down at this moment
+    /// would wait. Reported as a hazard if it is not. (The shutdown itself cannot be injected
+    /// to find out: where it would wait, it would wait forever, on the only thread.)
+    ExpectInterruptInFlight(u32),
+}
+
+/// The parts of a harness which an injected operation uses. Both are heap allocations of their
+/// own, which is what lets something running inside one of the harness's operations use them:
+/// the operation itself is in the middle of a call into the driver, and is not using either.
+#[derive(Clone, Copy)]
+struct InjectionParts {
+    // Safety invariant: valid for the lifetime of the owning `RustSmmuV2Harness` and only
+    // dereferenced while `in_driver_call` is true (so no harness borrow of `hw` is live).
+    hw: *mut SimSmmuV2,
+    // Safety invariant: valid for the lifetime of the owning `RustSmmuV2Harness` and only
+    // dereferenced while `in_driver_call` is true (so no harness borrow of `spec` is live).
+    spec: *mut AbstractIommuSpec,
+}
+
+zr::static_assert!(MAX_SIM_CONTEXT_BANKS <= u128::BITS as usize);
+
+impl InjectionParts {
+    /// Latches a context fault on `stream_id`'s bank and takes its interrupt handler.
+    ///
+    /// # Safety
+    ///
+    /// The harness `self` came from must be alive, its model must be active, and nothing else may
+    /// hold a reference to `self.hw` while this call runs.
+    unsafe fn context_fault(self, stream_id: u16) -> bool {
+        // SAFETY: Caller guarantees `self.hw` is valid and unaliased.
+        let hw = unsafe { &mut *self.hw };
+        let Some(cb) = hw.find_context_bank_for_stream_id(stream_id) else {
+            return false;
+        };
+        if (cb as usize) >= (hw.cfg.num_cb as usize).min(MAX_SIM_CONTEXT_BANKS) {
+            return false;
+        }
+        // FSR.TF (bit 1), a recognizable fault address, and an arbitrary non-zero FSYNR0.
+        hw.latch_context_fault(cb as usize, 0x2, 0xbad0_0000, 0x1, stream_id);
+        (hw.take_pending_context_interrupts() & (1u128 << cb)) != 0
+    }
+
+    /// Runs the driver's fault worker and updates `self.spec` for any banks whose fault was consumed.
+    ///
+    /// # Safety
+    ///
+    /// The harness `self` came from must be alive, its model must be active, and nothing else may
+    /// hold a reference to `self.hw` or `self.spec` while this call runs.
+    unsafe fn run_fault_worker(self) {
+        // SAFETY: Caller guarantees `self.hw` and `self.spec` are valid and unaliased.
+        let (hw, spec) = unsafe { (&mut *self.hw, &mut *self.spec) };
+        let mut with_fault = hw.run_fault_worker();
+        // The worker puts the BTI which holds a bank into its fault state if the bank had a
+        // fault to deliver, and only then.
+        while with_fault != 0 {
+            let cb = with_fault.trailing_zeros();
+            with_fault &= with_fault - 1;
+            spec.set_bti_fault_by_context(cb, |sid| {
+                u16::try_from(sid).ok().and_then(|s| hw.find_context_bank_for_stream_id(s))
+            });
+        }
+    }
+}
+
 impl RustSmmuV2Harness {
+    fn enter_driver_call(&self) -> DriverCallGuard {
+        let prev = self.in_driver_call.replace(true);
+        DriverCallGuard { in_driver_call: self.in_driver_call.clone(), prev }
+    }
+
+    fn injection_parts(&mut self) -> InjectionParts {
+        InjectionParts { hw: &raw mut *self.hw, spec: &raw mut *self.spec }
+    }
+
+    /// A device on `stream_id` faults and its context bank's fault interrupt is taken, if it is
+    /// enabled: the handler runs and the fault worker does not, until `run_fault_worker`.
+    /// Returns whether the handler ran.
+    pub fn take_context_fault(&mut self, stream_id: u16) -> bool {
+        let parts = self.injection_parts();
+        self.hw.activate();
+        let _driver_call = self.enter_driver_call();
+        // SAFETY: Our own parts, `self.hw` is active, and neither `self.hw` nor `self.spec` is
+        // borrowed here.
+        let taken = unsafe { parts.context_fault(stream_id) };
+        drop(_driver_call);
+        self.hw.deactivate();
+        taken
+    }
+
+    /// Runs the driver's fault worker, as its thread would.
+    pub fn run_fault_worker(&mut self) {
+        let parts = self.injection_parts();
+        self.hw.activate();
+        let _driver_call = self.enter_driver_call();
+        // SAFETY: Our own parts, `self.hw` is active, and neither `self.hw` nor `self.spec` is
+        // borrowed here.
+        unsafe { parts.run_fault_worker() };
+        drop(_driver_call);
+        self.hw.deactivate();
+    }
+
+    /// Has `op` done when the driver next reaches `point`, having passed it `skip` times
+    /// before: inside whichever of this harness's operations gets there, on this thread, as
+    /// another thread or CPU could have done it at that moment.
+    ///
+    /// The reference specification is told of `op` when it is done, which is before it is told
+    /// of the operation it was done inside. A test for which that order is wrong has to state
+    /// what it expects by hand.
+    ///
+    /// `op` must not need a lock the driver holds at `point`, nor wait for the operation it
+    /// runs inside: there is one thread, and either would never return. The host environment
+    /// ends the test run if it does not.
+    pub fn inject(&mut self, point: TestPoint, skip: u32, op: Injected) {
+        let parts = self.injection_parts();
+        let in_driver_call = self.in_driver_call.clone();
+        let (what, action): (&'static str, std::boxed::Box<dyn FnOnce()>) = match op {
+            Injected::ContextFault(stream_id) => (
+                "a context fault and its interrupt",
+                std::boxed::Box::new(move || {
+                    assert!(
+                        in_driver_call.get(),
+                        "injected hook ran outside an active driver call on its harness"
+                    );
+                    // SAFETY: `in_driver_call` is true, so the harness is alive and in a driver
+                    // call with its model active and no harness borrow of `hw`.
+                    unsafe {
+                        parts.context_fault(stream_id);
+                    }
+                }),
+            ),
+            Injected::RunFaultWorker => (
+                "the fault worker",
+                std::boxed::Box::new(move || {
+                    assert!(
+                        in_driver_call.get(),
+                        "injected hook ran outside an active driver call on its harness"
+                    );
+                    // SAFETY: `in_driver_call` is true, so the harness is alive and in a driver
+                    // call with its model active and no harness borrow of `hw` or `spec`.
+                    unsafe { parts.run_fault_worker() };
+                }),
+            ),
+            Injected::ReleaseQuarantine(bti) => {
+                let bti_ref = self.btis[bti.0].as_ref().expect("a BTI to release").0.clone();
+                (
+                    "zx_bti_release_quarantine",
+                    std::boxed::Box::new(move || {
+                        assert!(
+                            in_driver_call.get(),
+                            "injected hook ran outside an active driver call on its harness"
+                        );
+                        bti_ref.release_quarantine();
+                        // SAFETY: `in_driver_call` is true, so the harness is alive with no
+                        // overlapping borrow of `spec`.
+                        unsafe { (*parts.spec).on_bti_release_quarantine(bti.0) };
+                    }),
+                )
+            }
+            Injected::UnpinAndClose(pmt) => {
+                let mut pending =
+                    PendingUnpinPmt(Some(self.pmts[pmt.0].take().expect("a PMT to unpin")));
+                (
+                    "zx_pmt_unpin and the close of its handle",
+                    std::boxed::Box::new(move || {
+                        assert!(
+                            in_driver_call.get(),
+                            "injected hook ran outside an active driver call on its harness"
+                        );
+                        let pmt_ref = pending.0.take().expect("PMT still held");
+                        pmt_ref.release_pinned_memory();
+                        // SAFETY: `in_driver_call` is true and no driver call is running here, so
+                        // `spec` is valid and unaliased for this call.
+                        unsafe { (*parts.spec).on_pmt_unpinned(pmt.0) };
+                        pmt_ref.on_dispatcher_zero_handles();
+                        // SAFETY: Same as above.
+                        unsafe { (*parts.spec).on_pmt_zero_handles(pmt.0) };
+                        drop(pmt_ref);
+                        // SAFETY: Same as above.
+                        unsafe { (*parts.spec).on_pmt_dropped(pmt.0) };
+                    }),
+                )
+            }
+            Injected::ExpectInterruptInFlight(cb) => {
+                let smmu = self.smmu.clone().expect("an SMMU to look at");
+                (
+                    "a look at whether an interrupt is in flight",
+                    std::boxed::Box::new(move || {
+                        assert!(
+                            in_driver_call.get(),
+                            "injected hook ran outside an active driver call on its harness"
+                        );
+                        if !smmu.host_context_irq_in_flight(cb) {
+                            // SAFETY: `in_driver_call` is true and no driver call is running here,
+                            // so `hw` is valid and unaliased for this call.
+                            unsafe { &mut *parts.hw }.stage1_tlb.record_hazard_fmt(format_args!(
+                                "No fault interrupt of context bank {cb} is in flight at {point:?}: a BTI could be shut down under one which has been taken"
+                            ));
+                        }
+                    }),
+                )
+            }
+        };
+        SmmuEnv::host_add_test_hook(point, skip, what, action);
+    }
+
+    /// Returns whether everything given to `inject` has been done. If not, the operation meant
+    /// to reach the point did not, and the test has not tested what it set out to.
+    pub fn injected_all_done(&self) -> bool {
+        SmmuEnv::host_pending_test_hooks() == 0
+    }
+
     /// Tells the reference specification about fault interrupts the hardware model delivered:
     /// the driver's context fault handler puts the owning BTI into its fault state.
     fn note_serviced_interrupts(&mut self, serviced: ServicedInterrupts) {
@@ -2488,6 +2816,7 @@ impl RustSmmuV2Harness {
         Ok(Self {
             hw,
             spec,
+            in_driver_call: std::rc::Rc::new(core::cell::Cell::new(false)),
             smmu: None,
             fetched_smmu: None,
             btis: [const { None }; MAX_MODEL_BTIS],
@@ -2531,7 +2860,13 @@ impl RustSmmuV2Harness {
     }
 
     fn cleanup_handles(&mut self) {
+        // A sequence which gave up halfway may have left something to be done at a point which
+        // was never reached (the closures hold BTIs and PMTs), or an interrupt taken and its
+        // worker not run, which closing its BTI would wait for forever.
         self.hw.activate();
+        SmmuEnv::host_clear_test_hooks();
+        self.in_driver_call.set(false);
+        let _ = self.hw.run_fault_worker();
         for slot in &mut self.pmts {
             if let Some(pmt) = slot.take() {
                 pmt.release_pinned_memory();
@@ -2574,7 +2909,9 @@ impl RustSmmuV2Harness {
     fn create_from_boot_data(&mut self) -> Result<(), Status> {
         let zbi_cfg = *self.hw.zbi_config();
         self.hw.activate();
+        let _driver_call = self.enter_driver_call();
         let res = SmmuV2::create(&zbi_cfg);
+        drop(_driver_call);
         self.hw.deactivate();
         let smmu = res?;
         self.smmu = Some(smmu);
@@ -2627,7 +2964,10 @@ impl RustSmmuV2Harness {
             return Err(Status::BAD_STATE);
         };
         self.hw.activate();
+        let _driver_call = self.enter_driver_call();
         let res = smmu.prepare_power_off();
+        drop(_driver_call);
+        self.hw.reconcile_taken_context_irqs();
         self.hw.deactivate();
         if res.is_ok() && self.hw_use == HwUse::On {
             // The model is told nothing: it goes on following the context banks and its TLB
@@ -2650,7 +2990,9 @@ impl RustSmmuV2Harness {
     pub fn console_dump_regs(&mut self) {
         if let Some(smmu) = self.smmu.as_ref() {
             self.hw.activate();
+            let _driver_call = self.enter_driver_call();
             smmu.cmd_dump_regs();
+            drop(_driver_call);
             self.hw.deactivate();
         }
     }
@@ -2667,7 +3009,9 @@ impl RustSmmuV2Harness {
             return Err(Status::BAD_STATE);
         };
         self.hw.activate();
+        let _driver_call = self.enter_driver_call();
         let res = smmu.reinit_after_power_on();
+        drop(_driver_call);
         self.hw.deactivate();
         if res.is_ok() {
             if self.awaiting_first_power_on {
@@ -2783,9 +3127,11 @@ impl RustSmmuV2Harness {
     /// reference and undoes the binding.
     pub fn abandon_fetched_smmu(&mut self) {
         self.hw.activate();
+        let _driver_call = self.enter_driver_call();
         if let Some(smmu) = self.fetched_smmu.take() {
             smmu.unbind_user_mode();
         }
+        drop(_driver_call);
         self.hw.deactivate();
     }
 
@@ -2940,7 +3286,9 @@ impl SmmuUnderTest for RustSmmuV2Harness {
         zr::static_assert!(core::mem::size_of::<zx_iommu_desc_arm_smmu_t>() == 8);
         let desc_bytes = self.hw.mmio_phys_base.to_ne_bytes();
         self.hw.activate();
+        let _driver_call = self.enter_driver_call();
         let res = SmmuV2::fetch(&desc_bytes);
+        drop(_driver_call);
         self.hw.deactivate();
         match res {
             Ok(Some(smmu)) => {
@@ -2954,11 +3302,13 @@ impl SmmuUnderTest for RustSmmuV2Harness {
 
     fn release_fetched_smmu(&mut self) {
         self.hw.activate();
+        let _driver_call = self.enter_driver_call();
         // As the IOMMU dispatcher does when its last handle is closed: the binding ends with
         // the reference.
         if let Some(smmu) = self.fetched_smmu.take() {
             smmu.unbind_user_mode();
         }
+        drop(_driver_call);
         self.hw.deactivate();
     }
 
@@ -2976,7 +3326,9 @@ impl SmmuUnderTest for RustSmmuV2Harness {
 
         let cycling = self.begin_power_cycle();
         self.hw.activate();
+        let _driver_call = self.enter_driver_call();
         let res = self.smmu.as_ref().expect("checked above").create_bti(bti_id);
+        drop(_driver_call);
         self.hw.deactivate();
         self.end_power_cycle(cycling);
         match res {
@@ -2995,6 +3347,7 @@ impl SmmuUnderTest for RustSmmuV2Harness {
     fn drop_bti(&mut self, bti: BtiHandle) {
         let cycling = self.begin_power_cycle();
         self.hw.activate();
+        let _driver_call = self.enter_driver_call();
         if let Some((bti_ref, closed)) = self.btis[bti.0].take() {
             if !closed {
                 bti_ref.on_dispatcher_zero_handles();
@@ -3003,6 +3356,7 @@ impl SmmuUnderTest for RustSmmuV2Harness {
             drop(bti_ref);
             self.spec.on_bti_dropped(bti.0);
         }
+        drop(_driver_call);
         self.hw.deactivate();
         self.end_power_cycle(cycling);
     }
@@ -3010,10 +3364,12 @@ impl SmmuUnderTest for RustSmmuV2Harness {
     fn bti_release_quarantine(&mut self, bti: BtiHandle) {
         let cycling = self.begin_power_cycle();
         self.hw.activate();
+        let _driver_call = self.enter_driver_call();
         if let Some((bti_ref, _)) = self.btis[bti.0].as_ref() {
             bti_ref.release_quarantine();
             self.spec.on_bti_release_quarantine(bti.0);
         }
+        drop(_driver_call);
         self.hw.deactivate();
         self.end_power_cycle(cycling);
     }
@@ -3028,7 +3384,9 @@ impl SmmuUnderTest for RustSmmuV2Harness {
 
     fn bti_aspace_size(&mut self, bti: BtiHandle) -> u64 {
         self.hw.activate();
+        let _driver_call = self.enter_driver_call();
         let size = self.btis[bti.0].as_ref().map(|(b, _)| b.aspace_size()).unwrap_or(0);
+        drop(_driver_call);
         self.hw.deactivate();
         size
     }
@@ -3084,7 +3442,9 @@ impl SmmuUnderTest for RustSmmuV2Harness {
 
         let cycling = self.begin_power_cycle();
         self.hw.activate();
+        let _driver_call = self.enter_driver_call();
         let res = self.btis[bti.0].as_ref().expect("checked above").0.map(vmo, perms, req);
+        drop(_driver_call);
         self.hw.deactivate();
         self.end_power_cycle(cycling);
         match res {
@@ -3138,7 +3498,9 @@ impl SmmuUnderTest for RustSmmuV2Harness {
 
         let cycling = self.begin_power_cycle();
         self.hw.activate();
+        let _driver_call = self.enter_driver_call();
         let res = self.btis[bti.0].as_ref().expect("checked above").0.map(vmo, perms, req);
+        drop(_driver_call);
         self.hw.deactivate();
         self.end_power_cycle(cycling);
         match res {
@@ -3185,10 +3547,12 @@ impl SmmuUnderTest for RustSmmuV2Harness {
     fn pmt_unpin(&mut self, pmt: PmtHandle) {
         let cycling = self.begin_power_cycle();
         self.hw.activate();
+        let _driver_call = self.enter_driver_call();
         if let Some(pmt_ref) = self.pmts[pmt.0].as_ref() {
             pmt_ref.release_pinned_memory();
             self.spec.on_pmt_unpinned(pmt.0);
         }
+        drop(_driver_call);
         self.hw.deactivate();
         self.end_power_cycle(cycling);
     }
@@ -3196,12 +3560,14 @@ impl SmmuUnderTest for RustSmmuV2Harness {
     fn pmt_close(&mut self, pmt: PmtHandle) {
         let cycling = self.begin_power_cycle();
         self.hw.activate();
+        let _driver_call = self.enter_driver_call();
         if let Some(pmt_ref) = self.pmts[pmt.0].take() {
             pmt_ref.on_dispatcher_zero_handles();
             self.spec.on_pmt_zero_handles(pmt.0);
             drop(pmt_ref);
             self.spec.on_pmt_dropped(pmt.0);
         }
+        drop(_driver_call);
         self.hw.deactivate();
         self.end_power_cycle(cycling);
     }
@@ -3281,6 +3647,7 @@ impl SmmuUnderTest for RustSmmuV2Harness {
     fn verify_invariants(&mut self) -> bool {
         // A fault interrupt which became deliverable during the last operation (for example
         // one recorded while the interrupt was disabled, and since re-enabled) fires now.
+        let _driver_call = self.enter_driver_call();
         let serviced = self.hw.service_pending_interrupts();
         self.note_serviced_interrupts(serviced);
         if !self.hw.verify_quiescent() {
@@ -3329,9 +3696,11 @@ impl SmmuUnderTest for RustSmmuV2Harness {
         // behind the driver's back.
         if let Some(smmu) = self.smmu.as_ref() {
             self.hw.activate();
+            let _driver_call = self.enter_driver_call();
             self.hw.set_harness_reading(true);
             let matches = smmu.shadow_matches_hardware_for_test();
             self.hw.set_harness_reading(false);
+            drop(_driver_call);
             self.hw.deactivate();
             if !matches {
                 debug::dprintf!(INFO, "The register shadow differs from the hardware\n");
@@ -3506,14 +3875,17 @@ impl SmmuV2UnderTest for RustSmmuV2Harness {
         self.hw.prepare_zbi_config(handoff_smrs);
         let zbi_cfg = *self.hw.zbi_config();
         self.hw.activate();
+        let _driver_call = self.enter_driver_call();
         let res = SmmuV2::create(&zbi_cfg);
         match res {
             Ok(dup) => {
                 SmmuV2::destroy_for_test(dup);
+                drop(_driver_call);
                 self.hw.deactivate();
                 Ok(())
             }
             Err(status) => {
+                drop(_driver_call);
                 self.hw.deactivate();
                 Err(status)
             }
@@ -3528,6 +3900,7 @@ impl SmmuV2UnderTest for RustSmmuV2Harness {
         gfsynr1: u32,
     ) -> bool {
         self.power_on_to_observe();
+        let _driver_call = self.enter_driver_call();
         self.hw.inject_global_fault_irq(gfsr, gfar, gfsynr0, gfsynr1)
     }
 
@@ -3553,6 +3926,7 @@ impl SmmuV2UnderTest for RustSmmuV2Harness {
         cbfrsynra_sid: u16,
     ) -> bool {
         self.power_on_to_observe();
+        let _driver_call = self.enter_driver_call();
         let serviced = self.hw.inject_context_fault_irq(cb_idx, fsr, far, fsynr0, cbfrsynra_sid);
         self.note_serviced_interrupts(serviced);
         (serviced.contexts & (1u128 << cb_idx)) != 0

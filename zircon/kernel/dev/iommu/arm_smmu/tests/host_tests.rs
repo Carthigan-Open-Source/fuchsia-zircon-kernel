@@ -37,7 +37,7 @@ use arm_smmu::common::test_model::sequences;
 use arm_smmu::common::{ArmSmmuMode, host_env};
 use arm_smmu::unit_tests;
 use arm_smmu::v2::test_model::{MODEL_DETECTOR_SELF_TESTS, RustSmmuV2Harness, SimHardwareConfig};
-use arm_smmu::v2::test_sequences;
+use arm_smmu::v2::{test_interleavings, test_sequences};
 use arm_smmu::v3::test_model::{RustSmmuV3Harness, SimV3Config};
 use arm_smmu::v3::test_sequences as v3_sequences;
 
@@ -255,6 +255,7 @@ fn every_sequence_is_a_test() {
     let this_file = include_str!("host_tests.rs");
     let sequence_files = [
         include_str!("../common/test_model/sequences.rs"),
+        include_str!("../v2/test_interleavings.rs"),
         include_str!("../v2/test_sequences.rs"),
         include_str!("../v3/test_sequences.rs"),
     ];
@@ -558,6 +559,34 @@ table_tests! {
     host_env_no_page_allocation_under_spinlock => "no_page_allocation_under_spinlock",
     host_env_device_writes_and_cache_invalidate => "device_writes_and_cache_invalidate",
     host_env_contiguous_runs => "contiguous_runs",
+    host_env_test_hooks => "test_hooks",
+}
+
+// ------------------------------------------------------------------
+// Chosen interleavings (SMMUv2)
+// ------------------------------------------------------------------
+
+macro_rules! v2_interleavings {
+    ($($name:ident => $sequence:path),* $(,)?) => {
+        $(
+            #[test]
+            fn $name() {
+                run_sequence($sequence);
+            }
+        )*
+    };
+}
+
+v2_interleavings! {
+    interleaved_close_before_fault_worker =>
+        test_interleavings::run_interleaved_close_before_fault_worker,
+    interleaved_release_before_fault_worker =>
+        test_interleavings::run_interleaved_release_before_fault_worker,
+    interleaved_leak_before_fault_worker =>
+        test_interleavings::run_interleaved_leak_before_fault_worker,
+    interleaved_release_during_prepare_power_off =>
+        test_interleavings::run_interleaved_release_during_prepare_power_off,
+    interleaved_unpin_during_reinit => test_interleavings::run_interleaved_unpin_during_reinit,
 }
 
 // ------------------------------------------------------------------

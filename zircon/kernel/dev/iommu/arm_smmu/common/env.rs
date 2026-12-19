@@ -991,11 +991,15 @@ impl SmmuWaitEvent {
         self.signaled.store(false, core::sync::atomic::Ordering::Relaxed);
     }
 
-    /// Waits for the event to be signaled, driving pending single-threaded deferred work if needed.
+    /// Waits for the event to be signaled, firing [`host_env::TestPoint::Sleep`] and driving
+    /// pending single-threaded deferred work if needed.
     #[inline]
     pub(crate) fn wait(&self) {
         SmmuEnv::assert_may_block("SmmuWaitEvent::wait");
         // `Acquire` pairs with `signal`'s `Release` store.
+        if !self.signaled.load(core::sync::atomic::Ordering::Acquire) {
+            host_env::at_test_point(host_env::TestPoint::Sleep);
+        }
         while !self.signaled.load(core::sync::atomic::Ordering::Acquire) {
             assert!(
                 host_env::run_one_deferred_work(),
@@ -1778,11 +1782,11 @@ impl SmmuEnv {
         host_env::interrupt_mock_trigger(vector)
     }
 
-    /// Triggers only the interrupt handler of `vector` in `host_env` when unmasked, without
-    /// draining deferred work, returning `true` if a handler ran.
+    /// As [`SmmuEnv::host_interrupt_mock_trigger`], when `vector` is unmasked, leaving what the
+    /// handler handed to a thread for [`SmmuEnv::host_run_deferred_work`].
     #[cfg(not(is_kernel))]
     #[inline]
-    pub(crate) fn host_interrupt_mock_trigger_handler(vector: u32) -> bool {
+    pub fn host_interrupt_mock_trigger_handler(vector: u32) -> bool {
         host_env::interrupt_mock_trigger_handler(vector)
     }
 
@@ -1807,6 +1811,44 @@ impl SmmuEnv {
     #[inline]
     pub fn host_flush_stdio() {
         host_env::flush_host_stdio();
+    }
+
+    /// Has `action` run when the driver next reaches `point` (after passing it `skip` times):
+    /// see `host_env`, "Test hooks".
+    #[cfg(not(is_kernel))]
+    pub fn host_add_test_hook(
+        point: host_env::TestPoint,
+        skip: u32,
+        what: &'static str,
+        action: std::boxed::Box<dyn FnOnce()>,
+    ) {
+        host_env::add_test_hook(point, skip, what, action);
+    }
+
+    /// Returns how many test hooks have not run.
+    #[cfg(not(is_kernel))]
+    pub fn host_pending_test_hooks() -> usize {
+        host_env::pending_test_hooks()
+    }
+
+    /// Forgets every test hook which has not run.
+    #[cfg(not(is_kernel))]
+    pub fn host_clear_test_hooks() {
+        host_env::clear_test_hooks();
+    }
+
+    /// A named point in the driver at which a host test can have something run, as another
+    /// thread might at that moment (`host_env::add_test_hook`). Nothing at all in the kernel.
+    ///
+    /// These exist where a test needs to act between two steps of the driver which have no
+    /// register access, allocation or sleep between them for it to act at instead. Each name is
+    /// used by the tests: do not move or remove one without looking for it there.
+    #[inline(always)]
+    pub fn test_point(name: &'static str) {
+        #[cfg(is_kernel)]
+        let _ = name;
+        #[cfg(not(is_kernel))]
+        host_env::at_test_point(host_env::TestPoint::Named(name));
     }
 
     /// Sets the `arm_smmu_mode` boot option string in host test builds.

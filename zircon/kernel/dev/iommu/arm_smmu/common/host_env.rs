@@ -385,6 +385,7 @@ impl Drop for HostPinnedVmo {
             }
             (released, env.observers)
         });
+        let _guard = UnbarrieredStoreGuard::save();
         for pa in released {
             let Some(on_page_unpinned) = observers.on_page_unpinned else {
                 break;
@@ -466,6 +467,8 @@ struct HostEnv {
     deny_regions: Vec<(u64, usize, u32)>,
     quarantine_warnings: Vec<QuarantineWarning>,
     v3_translation_fault_logs: u32,
+    // What tests have asked to have run inside a driver operation, and has not run yet.
+    test_hooks: Vec<TestHook>,
 }
 
 impl HostEnv {
@@ -492,6 +495,7 @@ impl HostEnv {
             deny_regions: Vec::new(),
             quarantine_warnings: Vec::new(),
             v3_translation_fault_logs: 0,
+            test_hooks: Vec::new(),
         }
     }
 
@@ -875,17 +879,20 @@ pub fn set_msi_setspi_doorbell_paddr(paddr: Option<u64>) {
 /// state cannot use-after-free them and the next `run()` still catches the non-empty PMM.
 pub fn reset() {
     SPINLOCKS_HELD.with(|held| held.set(0));
-    with_env(|env| {
+    let hooks = with_env(|env| {
         let pages = core::mem::take(&mut env.pages);
         let runs = core::mem::take(&mut env.runs);
         let pin_counts = core::mem::take(&mut env.pin_counts);
+        let hooks = core::mem::take(&mut env.test_hooks);
         *env = HostEnv::new();
         if !pages.is_empty() {
             env.pages = pages;
             env.runs = runs;
             env.pin_counts = pin_counts;
         }
+        hooks
     });
+    drop(hooks);
 }
 
 fn read_view(pa: u64, poc: bool) -> Option<u64> {
@@ -1177,6 +1184,7 @@ pub unsafe fn set_table_cache_observer(on_table_cache: Option<TableCacheObserver
 pub fn on_table_cache_event(code: u32, page_pa: u64) {
     let observers = with_env(|env| env.observers);
     if let Some(on_table_cache) = observers.on_table_cache {
+        let _guard = UnbarrieredStoreGuard::save();
         // SAFETY: Registered together with `ctx` by `register_pmm_observers`.
         unsafe { on_table_cache(observers.ctx, code, page_pa) };
     }
@@ -1289,6 +1297,7 @@ pub fn periph_vaddr_to_paddr(vaddr: usize) -> u64 {
 /// initialized, non-aliasing, and valid for a volatile `u32` read with exposed provenance.
 pub unsafe fn mmio_read32(base: usize, offset: u32) -> u32 {
     let vaddr = (base as u64).checked_add(offset as u64).expect("MMIO address overflow");
+    let was_registered = at_mmio_test_point(vaddr, false);
     match with_env(|env| env.region_for(vaddr, 4)) {
         Some((r, off)) => r.read32.map_or(0, |f| {
             let _guard = UnbarrieredStoreGuard::save();
@@ -1296,12 +1305,16 @@ pub unsafe fn mmio_read32(base: usize, offset: u32) -> u32 {
             // `f(ctx, off)` is sound and does not unwind foreign exceptions.
             unsafe { f(r.ctx, off) }
         }),
-        // SAFETY: No registered frame covers `vaddr`; the caller guarantees `vaddr` is a
-        // 4-byte-aligned, initialized address valid for a volatile `u32` read with exposed
-        // provenance.
-        None => unsafe {
-            core::ptr::with_exposed_provenance::<u32>(vaddr as usize).read_volatile()
-        },
+        None => {
+            assert!(
+                !was_registered,
+                "MMIO handler for {vaddr:#x} was unregistered by a test hook during mmio_read32"
+            );
+            // SAFETY: No registered frame covers `vaddr`; the caller guarantees `vaddr` is a
+            // 4-byte-aligned, initialized address valid for a volatile `u32` read with exposed
+            // provenance.
+            unsafe { core::ptr::with_exposed_provenance::<u32>(vaddr as usize).read_volatile() }
+        }
     }
 }
 
@@ -1313,6 +1326,7 @@ pub unsafe fn mmio_read32(base: usize, offset: u32) -> u32 {
 /// non-aliasing, and valid for a volatile `u32` write with exposed provenance.
 pub unsafe fn mmio_write32(base: usize, offset: u32, val: u32) {
     let vaddr = (base as u64).checked_add(offset as u64).expect("MMIO address overflow");
+    let was_registered = at_mmio_test_point(vaddr, true);
     match with_env(|env| env.region_for(vaddr, 4)) {
         Some((r, off)) => {
             if let Some(f) = r.write32 {
@@ -1322,11 +1336,17 @@ pub unsafe fn mmio_write32(base: usize, offset: u32, val: u32) {
                 unsafe { f(r.ctx, off, val) };
             }
         }
-        // SAFETY: No registered frame covers `vaddr`; the caller guarantees `vaddr` is a
-        // 4-byte-aligned address valid for a volatile `u32` write with exposed provenance.
-        None => unsafe {
-            core::ptr::with_exposed_provenance_mut::<u32>(vaddr as usize).write_volatile(val);
-        },
+        None => {
+            assert!(
+                !was_registered,
+                "MMIO handler for {vaddr:#x} was unregistered by a test hook during mmio_write32"
+            );
+            // SAFETY: No registered frame covers `vaddr`; the caller guarantees `vaddr` is a
+            // 4-byte-aligned address valid for a volatile `u32` write with exposed provenance.
+            unsafe {
+                core::ptr::with_exposed_provenance_mut::<u32>(vaddr as usize).write_volatile(val);
+            }
+        }
     }
 }
 
@@ -1338,6 +1358,7 @@ pub unsafe fn mmio_write32(base: usize, offset: u32, val: u32) {
 /// initialized, non-aliasing, and valid for a volatile `u64` read with exposed provenance.
 pub unsafe fn mmio_read64(base: usize, offset: u32) -> u64 {
     let vaddr = (base as u64).checked_add(offset as u64).expect("MMIO address overflow");
+    let was_registered = at_mmio_test_point(vaddr, false);
     match with_env(|env| env.region_for(vaddr, 8)) {
         Some((r, off)) => r.read64.map_or(0, |f| {
             let _guard = UnbarrieredStoreGuard::save();
@@ -1345,12 +1366,16 @@ pub unsafe fn mmio_read64(base: usize, offset: u32) -> u64 {
             // `f(ctx, off)` is sound and does not unwind foreign exceptions.
             unsafe { f(r.ctx, off) }
         }),
-        // SAFETY: No registered frame covers `vaddr`; the caller guarantees `vaddr` is an
-        // 8-byte-aligned, initialized address valid for a volatile `u64` read with exposed
-        // provenance.
-        None => unsafe {
-            core::ptr::with_exposed_provenance::<u64>(vaddr as usize).read_volatile()
-        },
+        None => {
+            assert!(
+                !was_registered,
+                "MMIO handler for {vaddr:#x} was unregistered by a test hook during mmio_read64"
+            );
+            // SAFETY: No registered frame covers `vaddr`; the caller guarantees `vaddr` is an
+            // 8-byte-aligned, initialized address valid for a volatile `u64` read with exposed
+            // provenance.
+            unsafe { core::ptr::with_exposed_provenance::<u64>(vaddr as usize).read_volatile() }
+        }
     }
 }
 
@@ -1362,6 +1387,7 @@ pub unsafe fn mmio_read64(base: usize, offset: u32) -> u64 {
 /// non-aliasing, and valid for a volatile `u64` write with exposed provenance.
 pub unsafe fn mmio_write64(base: usize, offset: u32, val: u64) {
     let vaddr = (base as u64).checked_add(offset as u64).expect("MMIO address overflow");
+    let was_registered = at_mmio_test_point(vaddr, true);
     match with_env(|env| env.region_for(vaddr, 8)) {
         Some((r, off)) => {
             if let Some(f) = r.write64 {
@@ -1371,11 +1397,17 @@ pub unsafe fn mmio_write64(base: usize, offset: u32, val: u64) {
                 unsafe { f(r.ctx, off, val) };
             }
         }
-        // SAFETY: No registered frame covers `vaddr`; the caller guarantees `vaddr` is an
-        // 8-byte-aligned address valid for a volatile `u64` write with exposed provenance.
-        None => unsafe {
-            core::ptr::with_exposed_provenance_mut::<u64>(vaddr as usize).write_volatile(val);
-        },
+        None => {
+            assert!(
+                !was_registered,
+                "MMIO handler for {vaddr:#x} was unregistered by a test hook during mmio_write64"
+            );
+            // SAFETY: No registered frame covers `vaddr`; the caller guarantees `vaddr` is an
+            // 8-byte-aligned address valid for a volatile `u64` write with exposed provenance.
+            unsafe {
+                core::ptr::with_exposed_provenance_mut::<u64>(vaddr as usize).write_volatile(val);
+            }
+        }
     }
 }
 
@@ -1527,35 +1559,11 @@ impl Drop for AtInterruptTime {
     }
 }
 
-/// Calls the interrupt handler of `vector` regardless of whether `vector` is masked, without
-/// draining deferred work, returning whether a handler was registered.
-pub(crate) fn interrupt_mock_force_trigger_handler(vector: u32) -> bool {
+fn dispatch_irq_handler(vector: u32, ignore_mask: bool) -> bool {
     let handler = with_env(|env| {
         env.irq_slots[env.active_irq_slot]
             .get(&vector)
-            .and_then(|irq| irq.handler.map(|h| (h, irq.cookie)))
-    });
-    match handler {
-        Some((handler, cookie)) => {
-            IRQ_DEPTH.set(IRQ_DEPTH.get() + 1);
-            let _depth = zr::defer(|| IRQ_DEPTH.set(IRQ_DEPTH.get().saturating_sub(1)));
-            let _irq_guard = AtInterruptTime::new();
-            // SAFETY: Registered together with `cookie` by `register_int_handler`, which
-            // guarantees `handler(cookie)` is sound and does not unwind foreign exceptions.
-            unsafe { handler(cookie) };
-            true
-        }
-        None => false,
-    }
-}
-
-/// Calls only the interrupt handler of `vector` when `vector` is unmasked, without draining
-/// deferred work, returning whether a handler ran.
-pub(crate) fn interrupt_mock_trigger_handler(vector: u32) -> bool {
-    let handler = with_env(|env| {
-        env.irq_slots[env.active_irq_slot]
-            .get(&vector)
-            .filter(|irq| !irq.masked)
+            .filter(|irq| ignore_mask || !irq.masked)
             .and_then(|irq| irq.handler.map(|h| (h, irq.cookie)))
     });
     match handler {
@@ -1563,8 +1571,10 @@ pub(crate) fn interrupt_mock_trigger_handler(vector: u32) -> bool {
             IRQ_DEPTH.set(IRQ_DEPTH.get() + 1);
             let _depth = zr::defer(|| IRQ_DEPTH.set(IRQ_DEPTH.get().saturating_sub(1)));
             // A handler runs at interrupt time, where the page allocator may no more be called
-            // than under a spinlock. Count it as one for as long as the handler runs.
+            // than under a spinlock. Count it as one for as long as the handler runs, and isolate
+            // its barrier tracking from the interrupted context.
             let _irq_guard = AtInterruptTime::new();
+            let _unbarriered_guard = UnbarrieredStoreGuard::save();
             // SAFETY: Registered together with `cookie` by `register_int_handler`, which
             // guarantees `handler(cookie)` is sound and does not unwind foreign exceptions.
             unsafe { handler(cookie) };
@@ -1574,19 +1584,30 @@ pub(crate) fn interrupt_mock_trigger_handler(vector: u32) -> bool {
     }
 }
 
-/// Calls the handler of `vector` and runs any deferred work it scheduled, returning whether there
-/// was a handler.
+/// Calls the interrupt handler of `vector` regardless of whether `vector` is masked, without
+/// draining deferred work, returning whether a handler was registered.
+pub(crate) fn interrupt_mock_force_trigger_handler(vector: u32) -> bool {
+    dispatch_irq_handler(vector, true)
+}
+
+/// Calls the handler of `vector` when `vector` is unmasked, returning whether a handler ran.
 pub fn interrupt_mock_trigger(vector: u32) -> bool {
-    if interrupt_mock_trigger_handler(vector) {
+    let ran = interrupt_mock_trigger_handler(vector);
+    if ran {
         // What the handler handed to a thread runs once the outermost IRQ handler (and any
         // currently running deferred worker turn) has returned.
         if IRQ_DEPTH.get() == 0 && DEFERRED_WORK_DEPTH.get() == 0 {
             run_deferred_work();
         }
-        true
-    } else {
-        false
     }
+    ran
+}
+
+/// As [`interrupt_mock_trigger`], but what the handler hands to a thread is left queued, for
+/// [`run_deferred_work`]: the interrupt has been taken, and the thread which deals with it has
+/// not run yet.
+pub fn interrupt_mock_trigger_handler(vector: u32) -> bool {
+    dispatch_irq_handler(vector, false)
 }
 
 // ------------------------------------------------------------------
@@ -1954,6 +1975,7 @@ pub(crate) fn run_one_deferred_work() -> bool {
         let _depth = zr::defer(|| {
             DEFERRED_WORK_DEPTH.set(DEFERRED_WORK_DEPTH.get().saturating_sub(1));
         });
+        let _guard = UnbarrieredStoreGuard::save();
         // SAFETY: Registered together with `arg` by `defer_work`, which guarantees `func(arg)`
         // is sound and does not unwind foreign exceptions, and not cancelled beforehand.
         unsafe { func(arg) };
@@ -2008,6 +2030,164 @@ pub(crate) fn poll_backoff(delay_ns: i64) {
 }
 
 // ------------------------------------------------------------------
+// Test hooks
+// ------------------------------------------------------------------
+//
+// The tests have one thread. What another thread, or another CPU's interrupt handler, would do
+// in the middle of a driver operation is tested by having it done at a chosen point inside the
+// operation, on the same thread: a test names a point and gives a closure, and the closure runs
+// when the driver next reaches the point.
+//
+// Two things such a closure cannot do, both because there is only one thread. It cannot take a
+// lock which the operation it interrupts holds at that point, and it cannot wait for something
+// which only that operation will do. Either would never return, so a watchdog ends the test
+// run with a message instead (`TEST_HOOK_TIMEOUT`). The first of the two is also a fact
+// about the driver: that interleaving cannot happen.
+
+/// A place inside a driver operation at which a test can have something run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TestPoint {
+    /// A call to `SmmuEnv::test_point` with this name.
+    Named(&'static str),
+    /// Just before the register at this physical address is read (`write: false`) or written.
+    Mmio { paddr: u64, write: bool },
+    /// The driver putting its thread to sleep, which is how it waits for another thread.
+    Sleep,
+}
+
+struct TestHook {
+    point: TestPoint,
+    /// How many times the point is to be passed before the hook runs.
+    skip: u32,
+    /// For the watchdog's message.
+    what: &'static str,
+    action: std::boxed::Box<dyn FnOnce()>,
+}
+
+/// How long a test hook may run before it is taken to be stuck.
+const TEST_HOOK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// Has `action` run the next time the driver reaches `point`, or the time after `skip` such
+/// times. It runs once. Several given for the same time run in the order they were given.
+/// `what` describes it, for the message if it never returns.
+pub fn add_test_hook(
+    point: TestPoint,
+    skip: u32,
+    what: &'static str,
+    action: std::boxed::Box<dyn FnOnce()>,
+) {
+    with_env(|env| env.test_hooks.push(TestHook { point, skip, what, action }));
+}
+
+/// Returns how many test hooks have not run. A test which set one and whose operation never
+/// reached the point has not tested what it meant to.
+pub fn pending_test_hooks() -> usize {
+    with_env(|env| env.test_hooks.len())
+}
+
+/// Forgets every test hook which has not run.
+pub fn clear_test_hooks() {
+    let hooks = with_env(|env| core::mem::take(&mut env.test_hooks));
+    drop(hooks);
+}
+
+/// The driver has reached `point`: runs the hooks waiting for it whose turn has come, in the
+/// order they were added.
+pub fn at_test_point(point: TestPoint) {
+    let due = with_env(|env| {
+        let mut due = Vec::new();
+        let mut at = 0;
+        while at < env.test_hooks.len() {
+            if env.test_hooks[at].point != point {
+                at += 1;
+            } else if env.test_hooks[at].skip > 0 {
+                env.test_hooks[at].skip -= 1;
+                at += 1;
+            } else {
+                due.push(env.test_hooks.remove(at));
+            }
+        }
+        due
+    });
+    for hook in due {
+        run_test_hook(point, hook);
+    }
+}
+
+fn run_test_hook(point: TestPoint, hook: TestHook) {
+    // What runs here stands for another thread or another CPU, which holds none of the
+    // spinlocks this one does and has its own barrier tracking. Save both before spawning the
+    // watchdog, and restore them + wake the watchdog in a `Drop` guard so a panicking hook
+    // unwinds cleanly without triggering a delayed watchdog `abort()`.
+    struct HookExitGuard {
+        state: std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+        watchdog: Option<std::thread::JoinHandle<()>>,
+        saved_spinlocks: u32,
+        saved_unbarriered: bool,
+    }
+    impl Drop for HookExitGuard {
+        fn drop(&mut self) {
+            {
+                let (lock, cvar) = &*self.state;
+                let mut done = lock.lock().unwrap_or_else(|e| e.into_inner());
+                *done = true;
+                cvar.notify_all();
+            }
+            if let Some(watchdog) = self.watchdog.take() {
+                let _ = watchdog.join();
+            }
+            set_unbarriered_hw_store(self.saved_unbarriered);
+            let leaked = SPINLOCKS_HELD.with(|count| count.replace(self.saved_spinlocks));
+            if !std::thread::panicking() {
+                assert_eq!(leaked, 0, "test hook leaked {leaked} spinlock(s)");
+            }
+        }
+    }
+
+    let saved_spinlocks = SPINLOCKS_HELD.with(|held| held.replace(0));
+    let saved_unbarriered = unbarriered_hw_store();
+    set_unbarriered_hw_store(false);
+
+    let state = std::sync::Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+    let watchdog_state = state.clone();
+    let what = hook.what;
+    let watchdog = std::thread::spawn(move || {
+        let (lock, cvar) = &*watchdog_state;
+        let done = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let (done, _) = cvar
+            .wait_timeout_while(done, TEST_HOOK_TIMEOUT, |done| !*done)
+            .unwrap_or_else(|e| e.into_inner());
+        if *done {
+            return;
+        }
+        std::eprintln!(
+            "host_env: the test hook \"{what}\" at {point:?} has not returned. It needs a lock \
+             which the operation it runs inside holds there, or waits for something only that \
+             operation does. Ending the test run."
+        );
+        flush_host_stdio();
+        std::process::abort();
+    });
+
+    let _exit =
+        HookExitGuard { state, watchdog: Some(watchdog), saved_spinlocks, saved_unbarriered };
+    (hook.action)();
+}
+
+fn at_mmio_test_point(vaddr: u64, write: bool) -> bool {
+    // Nearly always: no hooks, and nothing to look up.
+    if with_env(|env| env.test_hooks.is_empty()) {
+        return false;
+    }
+    let paddr = periph_vaddr_to_paddr(vaddr as usize);
+    if paddr != 0 {
+        at_test_point(TestPoint::Mmio { paddr, write });
+        return true;
+    }
+    false
+}
+
+// ------------------------------------------------------------------
 // Self-tests
 // ------------------------------------------------------------------
 //
@@ -2031,6 +2211,7 @@ pub const SELF_TESTS: &[(&str, fn() -> bool)] = &[
     ("no_page_allocation_under_spinlock", test_no_page_allocation_under_spinlock),
     ("device_writes_and_cache_invalidate", test_device_writes_and_cache_invalidate),
     ("contiguous_runs", test_contiguous_runs),
+    ("test_hooks", test_test_hooks),
 ];
 
 macro_rules! check {
@@ -2582,6 +2763,142 @@ impl Drop for TestPinnedVmo {
         // SAFETY: `self.0` is initialized provenance-preserving pinned-VMO storage.
         unsafe { pinned_vmo_reset(self.as_mut_ptr()) };
     }
+}
+
+fn test_test_hooks() -> bool {
+    use std::rc::Rc;
+    let _cleanup = zr::defer(|| {
+        clear_test_hooks();
+        cancel_deferred_work(1);
+        cancel_deferred_work(2);
+        interrupt_mock_reset();
+    });
+    let log = Rc::new(RefCell::new(Vec::<&'static str>::new()));
+    let note = |what: &'static str| -> Box<dyn FnOnce()> {
+        let log = log.clone();
+        Box::new(move || log.borrow_mut().push(what))
+    };
+
+    // A named point: nothing without a hook, then once, the time after `skip` passes.
+    at_test_point(TestPoint::Named("here"));
+    add_test_hook(TestPoint::Named("here"), 2, "named", note("named"));
+    add_test_hook(TestPoint::Named("here"), 2, "second", note("second"));
+    add_test_hook(TestPoint::Named("here"), 3, "third", note("third"));
+    at_test_point(TestPoint::Named("elsewhere"));
+    at_test_point(TestPoint::Named("here"));
+    at_test_point(TestPoint::Named("here"));
+    check!(log.borrow().is_empty());
+    check!(pending_test_hooks() == 3);
+    at_test_point(TestPoint::Named("here"));
+    check!(*log.borrow() == ["named", "second"]);
+    at_test_point(TestPoint::Named("here"));
+    at_test_point(TestPoint::Named("here"));
+    check!(*log.borrow() == ["named", "second", "third"]);
+    check!(pending_test_hooks() == 0);
+    log.borrow_mut().truncate(1);
+
+    // A register: before the access, for the right direction only, by physical address.
+    const BASE: u64 = 0x0900_0000;
+    let mut frame = FakeFrame::default();
+    // SAFETY: `frame` outlives the registration, which is removed by the `zr::defer!` below.
+    unsafe {
+        register_mmio_handler(
+            BASE,
+            0x1000,
+            (&raw mut frame).cast(),
+            Some(frame_read32),
+            Some(frame_write32),
+            Some(frame_read64),
+            Some(frame_write64),
+        );
+    }
+    let _unregister = zr::defer(|| unregister_mmio_handler(BASE));
+    let base = periph_paddr_to_vaddr(BASE);
+    add_test_hook(TestPoint::Mmio { paddr: BASE + 0x24, write: true }, 0, "write", note("write"));
+    // SAFETY: These addresses are in the registered frame, so no memory is touched.
+    unsafe {
+        mmio_read32(base, 0x24);
+        mmio_write32(base, 0x20, 1);
+        check!(log.borrow().len() == 1);
+        mmio_write32(base, 0x24, 7);
+    }
+    check!(*log.borrow() == ["named", "write"]);
+
+    // A sleep, the driver's interrupt handler and its worker apart, and a hook from a hook.
+    /// # Safety
+    /// `arg` must be non-null, aligned, and point to a valid, exclusively accessible `u32`.
+    unsafe extern "C" fn work(arg: *const c_void) {
+        // SAFETY: By the caller's `# Safety` contract, `arg` points to a valid `u32` owned by
+        // `test_test_hooks` on this thread with no overlapping references.
+        unsafe { *arg.cast_mut().cast::<u32>() += 1 };
+    }
+    /// # Safety
+    /// `arg` must be non-null, aligned, and point to a valid `SmmuWaitEvent`.
+    unsafe extern "C" fn signal_work(arg: *const c_void) {
+        // SAFETY: By the caller's `# Safety` contract, `arg` points to a live `SmmuWaitEvent`.
+        unsafe { &*arg.cast::<super::env::SmmuWaitEvent>() }.signal();
+    }
+    extern "C" fn handler(arg: *mut c_void) {
+        // SAFETY: `handler` is only registered with `worked`'s pointer, which outlives the
+        // deferred work queue (cancelled by `zr::defer!` above).
+        unsafe { defer_work(1, work, arg.cast_const()) };
+    }
+    let mut worked = 0u32;
+    let cookie = (&raw mut worked).cast::<c_void>();
+    check!(configure_interrupt(41, 1, 0) == 0);
+    // SAFETY: `worked` outlives the registration and deferred work (cleaned up by `zr::defer!`).
+    check!(unsafe { register_int_handler(41, cookie, Some(handler)) } == 0);
+    check!(!interrupt_mock_trigger_handler(41));
+    check!(unmask_interrupt(41) == 0);
+    check!(interrupt_mock_trigger_handler(41));
+    check!(worked == 0);
+    pin_init::stack_pin_init!(let wait_event = super::env::SmmuWaitEvent::init());
+    let wait_event_ptr = core::ptr::from_ref(&*wait_event);
+    let inner = note("inner");
+    add_test_hook(
+        TestPoint::Sleep,
+        0,
+        "worker",
+        Box::new(move || {
+            add_test_hook(TestPoint::Named("later"), 0, "inner", inner);
+            run_deferred_work();
+            // SAFETY: `wait_event` lives on `test_test_hooks`'s stack frame across `wait()`.
+            unsafe { &*wait_event_ptr }.signal();
+        }),
+    );
+    wait_event.wait();
+    check!(worked == 1);
+    wait_event.unsignal();
+    // SAFETY: `wait_event` outlives `wait()` below and `cancel_deferred_work(2)` runs on exit.
+    unsafe { defer_work(2, signal_work, (&raw const *wait_event).cast()) };
+    wait_event.wait();
+    check!(worked == 1);
+    check!(pending_test_hooks() == 1);
+    // One which is never reached is still there to be counted, and can be dropped.
+    clear_test_hooks();
+    check!(pending_test_hooks() == 0);
+    at_test_point(TestPoint::Named("later"));
+    check!(*log.borrow() == ["named", "write"]);
+
+    // Hooks isolate `unbarriered_hw_store` and cancel their watchdog cleanly even on panic.
+    set_unbarriered_hw_store(true);
+    add_test_hook(
+        TestPoint::Named("panic_point"),
+        0,
+        "panicking hook",
+        Box::new(|| {
+            assert!(!unbarriered_hw_store());
+            panic!("expected test hook panic");
+        }),
+    );
+    let caught = std::panic::catch_unwind(|| {
+        at_test_point(TestPoint::Named("panic_point"));
+    });
+    check!(caught.is_err());
+    check!(unbarriered_hw_store());
+    device_memory_barrier();
+
+    true
 }
 
 fn test_pinned_vmos() -> bool {
