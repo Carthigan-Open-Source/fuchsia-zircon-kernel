@@ -4,10 +4,8 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-use attribution_bindings as bindings;
-
 /// Structure to store fractional counts of bytes in fixed point with 63 bits of precision. The max
-/// fractional value is thus `2-Fraction::Epsilon()`. Counts are strictly unsigned.
+/// fractional value is thus `2 - 2^-63`. Counts are strictly unsigned.
 ///
 /// This structure supports accumulation with other fractional counts and the code will handle the
 /// internal bookkeeping around moving whole bytes from the fractional sum to the integral sum.
@@ -17,22 +15,13 @@ use attribution_bindings as bindings;
 ///
 /// We always check and guarantee that any fractional sums >=1 have the excess byte stripped off
 /// and rolled over to the integral value. Thus, since accumulation always operates on fractions
-/// `<=1-Fraction::Epsilon()`, it always generates results `<= 2-Fraction::Epsilon()` and there is
-/// never overflow in the fractional fields.
-#[repr(C)]
+/// `<= 1 - 2^-63`, it always generates results `<= 2 - 2^-63` and there is never overflow in the
+/// fractional fields.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct FractionalBytes {
     pub integral: usize,
     pub fractional: u64,
 }
-
-zr::static_assert!(
-    core::mem::size_of::<FractionalBytes>() == core::mem::size_of::<bindings::vm_FractionalBytes>()
-);
-zr::static_assert!(
-    core::mem::align_of::<FractionalBytes>()
-        == core::mem::align_of::<bindings::vm_FractionalBytes>()
-);
 
 impl core::ops::AddAssign<u64> for FractionalBytes {
     fn add_assign(&mut self, other: u64) {
@@ -94,7 +83,9 @@ impl core::ops::Div<u64> for FractionalBytes {
 }
 
 impl FractionalBytes {
-    pub const ONE_BYTE: u64 = bindings::vm_FractionalBytes_kOneByteValue;
+    /// Raw value of one whole byte in `fractional`, which is a fixed-point fraction with 63
+    /// fractional bits.
+    pub const ONE_BYTE: u64 = 1 << 63;
 
     pub const fn from_whole(whole_bytes: u64) -> Self {
         Self { integral: whole_bytes as usize, fractional: 0 }
@@ -154,7 +145,6 @@ impl core::ops::AddAssign<FractionalBytes> for FractionalBytes {
 ///
 /// The `scaled_bytes` fields may contain a fractional number of bytes, and the structure stores the
 /// fractional counts in fixed point with 63 bits of precision.
-#[repr(C)]
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct AttributionCounts {
     pub uncompressed_bytes: usize,
@@ -164,15 +154,6 @@ pub struct AttributionCounts {
     pub scaled_uncompressed_bytes: FractionalBytes,
     pub scaled_compressed_bytes: FractionalBytes,
 }
-
-zr::static_assert!(
-    core::mem::size_of::<AttributionCounts>()
-        == core::mem::size_of::<bindings::vm_AttributionCounts>()
-);
-zr::static_assert!(
-    core::mem::align_of::<AttributionCounts>()
-        == core::mem::align_of::<bindings::vm_AttributionCounts>()
-);
 
 impl AttributionCounts {
     pub const fn zero() -> Self {
