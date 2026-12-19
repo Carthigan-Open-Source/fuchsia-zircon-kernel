@@ -4038,6 +4038,85 @@ fn detector_missing_clean_before_sync() -> bool {
     true
 }
 
+/// A store into an allocated page which nothing points at is caught by the end-of-operation sweep,
+/// unless the page is the named device-written page; freeing that page clears the exemption so a
+/// subsequent reuse of the same physical address is checked again.
+fn detector_uncleaned_store_sweep() -> bool {
+    {
+        let Some(mut f) = DetectorFixture::new() else {
+            return false;
+        };
+        let page = f.alloc_table();
+        f.write(page, 5, make_page_entry(0x9000_0000, IOMMU_FLAG_PERM_READ), 3);
+        detector_check!(f.expect_no_hazard("valid store into unlinked page"));
+        detector_check!(!f.hw.verify_quiescent());
+        detector_check!(
+            f.expect_hazard("store never cleaned", "holds a store which was not cleaned")
+        );
+        f.clean(page);
+        detector_check!(f.hw.verify_quiescent());
+        detector_check!(f.expect_no_hazard("store cleaned"));
+    }
+
+    let Ok(mut uninit) = kalloc::Box::<SimPhysMem>::try_new_uninit() else {
+        return false;
+    };
+    // SAFETY: `init_in_place` initializes every field of `SimPhysMem`.
+    let mut phys_mem = unsafe {
+        SimPhysMem::init_in_place(uninit.as_mut_ptr());
+        uninit.assume_init()
+    };
+    let Ok(page) = SmmuEnv::alloc_page(0) else {
+        return false;
+    };
+    let pa = page.paddr();
+    let vaddr = SmmuEnv::paddr_to_physmap(pa);
+    // SAFETY: `vaddr` is the physmap address of `page`, exclusively owned here.
+    unsafe {
+        core::ptr::write_bytes(
+            core::ptr::with_exposed_provenance_mut::<u8>(vaddr),
+            0,
+            PAGE_SIZE_USIZE,
+        );
+        SmmuEnv::clean_dcache_range(vaddr, PAGE_SIZE_USIZE);
+    }
+    phys_mem.on_page_alloc(pa);
+    detector_check!(phys_mem.first_uncleaned_store().is_none());
+
+    // Dirty word 3 without cleaning: caught when ordinary, skipped while named as device-written.
+    // SAFETY: `vaddr` is the physmap address of `page`.
+    unsafe {
+        table_slice(vaddr)[3].store(0x1234, core::sync::atomic::Ordering::Relaxed);
+    }
+    detector_check!(phys_mem.first_uncleaned_store() == Some((pa, 24, 0x1234, 0)));
+    phys_mem.set_device_written_page(pa);
+    detector_check!(phys_mem.first_uncleaned_store().is_none());
+
+    // Freeing `pa` in `SimPhysMem` must clear `device_written_page` so that if a later allocation
+    // reuses the same physical address, an uncleaned store to it is caught again.
+    // SAFETY: `vaddr` is the physmap address of `page`.
+    unsafe {
+        table_slice(vaddr)[3].store(0, core::sync::atomic::Ordering::Relaxed);
+        SmmuEnv::clean_dcache_range(vaddr, PAGE_SIZE_USIZE);
+    }
+    detector_check!(phys_mem.on_page_free(pa));
+    phys_mem.on_page_alloc(pa);
+    // SAFETY: `vaddr` is the physmap address of `page`.
+    unsafe {
+        table_slice(vaddr)[3].store(0x5678, core::sync::atomic::Ordering::Relaxed);
+    }
+    detector_check!(phys_mem.first_uncleaned_store() == Some((pa, 24, 0x5678, 0)));
+
+    // SAFETY: `vaddr` is the physmap address of `page`; `page` is zero in both views and no
+    // longer referenced after `free_page`.
+    unsafe {
+        table_slice(vaddr)[3].store(0, core::sync::atomic::Ordering::Relaxed);
+        SmmuEnv::clean_dcache_range(vaddr, PAGE_SIZE_USIZE);
+        SmmuEnv::free_page(page);
+    }
+    true
+}
+
 /// A leaf is written and then cleared again before it was ever cleaned to the PoC, and the clear
 /// is not invalidated. The CPU cache may have written the valid value back in between, so
 /// hardware may have cached it.
@@ -4852,4 +4931,5 @@ pub const MODEL_DETECTOR_SELF_TESTS: &[(&str, fn() -> bool)] = &[
     ("TableReplacedWithoutTlbi", detector_table_replaced_without_tlbi),
     ("StaleLeafHit", detector_stale_leaf_hit),
     ("MissingCleanBeforeSync", detector_missing_clean_before_sync),
+    ("UncleanedStoreSweep", detector_uncleaned_store_sweep),
 ];

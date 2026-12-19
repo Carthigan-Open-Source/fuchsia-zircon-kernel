@@ -496,6 +496,7 @@ table_tests! {
     detector_table_replaced_without_tlbi => "TableReplacedWithoutTlbi",
     detector_stale_leaf_hit => "StaleLeafHit",
     detector_missing_clean_before_sync => "MissingCleanBeforeSync",
+    detector_uncleaned_store_sweep => "UncleanedStoreSweep",
 }
 
 // ------------------------------------------------------------------

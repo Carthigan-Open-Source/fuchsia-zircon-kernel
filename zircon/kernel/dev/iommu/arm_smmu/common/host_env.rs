@@ -909,6 +909,29 @@ pub fn pmm_read_poc_dram64(pa: u64) -> Option<u64> {
     read_view(pa, true)
 }
 
+/// Compares the CPU's view of the allocated page at `page_pa` with memory, and returns the offset
+/// and the two values (CPU's, memory's) of the first 64-bit word which differs: a store which was
+/// never cleaned, or one a device made which the CPU has not picked up. `None` if the views
+/// agree or the page is not allocated.
+pub fn pmm_first_view_mismatch(page_pa: u64) -> Option<(usize, u64, u64)> {
+    with_env(|env| {
+        let rec = *env.pages.get(&page_pa)?;
+        // SAFETY: `rec` is a live `PageRec`, and both views of an allocated page are
+        // `PAGE_SIZE_USIZE` bytes, page aligned.
+        let (cpu, poc) = unsafe {
+            (
+                core::slice::from_raw_parts(page_rec_cpu(rec).cast::<u64>(), PAGE_SIZE_USIZE / 8),
+                core::slice::from_raw_parts(page_rec_poc(rec).cast::<u64>(), PAGE_SIZE_USIZE / 8),
+            )
+        };
+        if cpu == poc {
+            return None;
+        }
+        let word = cpu.iter().zip(poc).position(|(c, p)| c != p)?;
+        Some((word * 8, cpu[word], poc[word]))
+    })
+}
+
 /// Reads a 64-bit word as the CPU sees it, or `None` if `pa` is not in an allocated page.
 pub fn pmm_read_cpu_cache64(pa: u64) -> Option<u64> {
     read_view(pa, false)

@@ -284,6 +284,10 @@ pub struct SimPhysMem {
     /// Set if more pages were allocated than this tracker has room for. The hardware model
     /// reports it as a hazard, so that the test fails cleanly rather than aborting.
     tracking_overflowed: bool,
+    /// A page the hardware writes and the CPU only reads (an SMMUv3 event queue), or zero. Its
+    /// two views differ by design until the CPU reads a record, so it is left out of
+    /// [`SimPhysMem::first_uncleaned_store`].
+    device_written_page: u64,
 }
 
 impl SimPhysMem {
@@ -305,8 +309,30 @@ impl SimPhysMem {
         }
     }
 
+    /// Names the one page which the hardware writes and the CPU only reads, or zero for none.
+    pub fn set_device_written_page(&mut self, page_pa: u64) {
+        self.device_written_page = page_pa;
+    }
+
+    /// Looks for a store the driver made and never cleaned: a page it allocated whose contents as
+    /// the CPU has them differ from memory. Returns the page, the offset of the first differing
+    /// 64-bit word, and the two values (CPU's, memory's).
+    ///
+    /// Every page the driver allocates is one the hardware reads, so between operations each
+    /// must be the same in both views. Without this, an uncleaned store is only noticed if the
+    /// hardware model happens to read that word, or when the page is eventually freed.
+    pub fn first_uncleaned_store(&self) -> Option<(u64, usize, u64, u64)> {
+        self.allocated_pages.iter().take(self.allocated_count).find_map(|&pa| {
+            if pa == self.device_written_page {
+                return None;
+            }
+            SmmuEnv::host_pmm_first_view_mismatch(pa).map(|(off, cpu, poc)| (pa, off, cpu, poc))
+        })
+    }
+
     /// Resets all tracked page allocations, counters, and allocation limits.
     pub fn reset(&mut self) {
+        self.device_written_page = 0;
         self.allocated_count = 0;
         self.cache_clean_count = 0;
         self.pmm_alloc_limit = None;
@@ -342,6 +368,9 @@ impl SimPhysMem {
             if self.allocated_pages[i] == page_pa {
                 self.allocated_count -= 1;
                 self.allocated_pages[i] = self.allocated_pages[self.allocated_count];
+                if self.device_written_page == page_pa {
+                    self.device_written_page = 0;
+                }
                 return true;
             }
         }
@@ -595,6 +624,8 @@ const fn level_prefix(iova: u64, level: u32) -> u64 {
 ///    them.
 /// 7. A page cache trimmed, or a page taken back out of one, while a table retired to it still
 ///    awaits its invalidation (the driver reports what its page caches do).
+/// 8. A store into any page the driver allocated which has not been cleaned by the end of the
+///    operation which made it.
 ///
 pub struct SimStage1TlbAndPwc {
     cbs: [Stage1CbConfig; MAX_SIM_CONTEXT_BANKS],
@@ -1337,6 +1368,12 @@ impl SimStage1TlbAndPwc {
             self.record_hazard_fmt(format_args!(
                 "{n} table page(s) retired to a page cache were never invalidated by the end of \
                  the operation (first {first:#x})"
+            ));
+        }
+
+        if let Some((page_pa, offset, cpu, poc)) = phys_mem.first_uncleaned_store() {
+            self.record_hazard_fmt(format_args!(
+                "Page {page_pa:#x} holds a store which was not cleaned to PoC by the end of the operation [offset {offset:#x}: cpu {cpu:#x} vs poc {poc:#x}]"
             ));
         }
 

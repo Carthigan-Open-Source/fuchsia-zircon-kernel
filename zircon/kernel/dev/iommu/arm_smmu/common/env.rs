@@ -1587,6 +1587,13 @@ impl SmmuEnv {
         host_env::pmm_write_poc_dram64(pa, val)
     }
 
+    /// Compares the two views of the page at `page_pa`. See `host_env::pmm_first_view_mismatch`.
+    #[cfg(not(is_kernel))]
+    #[inline]
+    pub fn host_pmm_first_view_mismatch(page_pa: u64) -> Option<(usize, u64, u64)> {
+        host_env::pmm_first_view_mismatch(page_pa)
+    }
+
     /// Reads a 64-bit word from `host_env` CPU L1/L2 cache view at physical address `pa`.
     #[cfg(not(is_kernel))]
     #[inline]
