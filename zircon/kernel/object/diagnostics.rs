@@ -1454,9 +1454,6 @@ fn dump_vm_object_cow_tree(id: zx_koid_t) {
                     return Err(Status::STOP);
                 };
                 cow_pages = paged_vmo.debug_get_cow_pages();
-                if cow_pages.is_none() {
-                    kprintln!("vmo {:u} is not fully initialized", id);
-                }
                 return Err(Status::STOP);
             }
             Ok(())
