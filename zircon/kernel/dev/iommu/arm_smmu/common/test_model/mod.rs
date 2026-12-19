@@ -629,6 +629,12 @@ const fn level_prefix(iova: u64, level: u32) -> u64 {
 /// 8. A store into any page the driver allocated which has not been cleaned by the end of the
 ///    operation which made it.
 ///
+#[derive(Clone, Copy)]
+struct RetiredTable {
+    page_pa: u64,
+    cache: usize,
+}
+
 pub struct SimStage1TlbAndPwc {
     cbs: [Stage1CbConfig; MAX_SIM_CONTEXT_BANKS],
     cache: [CacheEntry; MAX_CACHE_SLOTS],
@@ -640,8 +646,9 @@ pub struct SimStage1TlbAndPwc {
     pending_count: usize,
     pending_overflowed: bool,
     /// Table pages the driver has unlinked and put in a page cache, which the PWC/IOTLB still
-    /// referred to when it did and whose invalidation has not completed since.
-    retired: [u64; MAX_RETIRED_TABLES],
+    /// referred to when it did and whose invalidation has not completed since; and which cache
+    /// each was put in.
+    retired: [RetiredTable; MAX_RETIRED_TABLES],
     retired_count: usize,
     tlb_inval_count: usize,
     tlb_sync_count: usize,
@@ -949,9 +956,9 @@ impl SimStage1TlbAndPwc {
         // A retired table nothing refers to any more has had its invalidation.
         let mut kept = 0;
         for i in 0..self.retired_count {
-            let pa = self.retired[i];
-            if self.cache_reference_to(pa).is_some() {
-                self.retired[kept] = pa;
+            let entry = self.retired[i];
+            if self.cache_reference_to(entry.page_pa).is_some() {
+                self.retired[kept] = entry;
                 kept += 1;
             }
         }
@@ -976,12 +983,12 @@ impl SimStage1TlbAndPwc {
     /// That is safe before the invalidation which covers it, because the page stays allocated
     /// and unchanged. What is not safe is anything leaving the cache before that invalidation
     /// has completed; see [`Self::on_table_reused`] and [`Self::on_table_cache_trim`].
-    pub fn on_table_retired(&mut self, page_pa: u64) {
+    pub fn on_table_retired(&mut self, page_pa: u64, cache: usize) {
         if self.cache_reference_to(page_pa).is_none() {
             // Nothing can walk into it: its context was torn down and invalidated first.
             return;
         }
-        if self.retired[..self.retired_count].contains(&page_pa) {
+        if self.retired[..self.retired_count].iter().any(|r| r.page_pa == page_pa) {
             return;
         }
         if self.retired_count >= MAX_RETIRED_TABLES {
@@ -991,14 +998,14 @@ impl SimStage1TlbAndPwc {
             ));
             return;
         }
-        self.retired[self.retired_count] = page_pa;
+        self.retired[self.retired_count] = RetiredTable { page_pa, cache };
         self.retired_count += 1;
     }
 
     /// Observes the driver taking the page at `page_pa` out of a page cache to use as a table
     /// again. Its contents are about to change, so nothing may still be able to walk into it,
-    /// and no other retired table may still await its invalidation.
-    pub fn on_table_reused(&mut self, page_pa: u64) {
+    /// and no other table retired to the same cache may still await its invalidation.
+    pub fn on_table_reused(&mut self, page_pa: u64, cache: usize) {
         if let Some(e) = self.cache_reference_to(page_pa) {
             self.record_hazard_fmt(format_args!(
                 "Table page {:#x} taken out of the page cache for reuse before TLBI/TLBSYNC: still \
@@ -1006,8 +1013,7 @@ impl SimStage1TlbAndPwc {
                  from table {:#x}]",
                 page_pa, e.asid, e.level, e.iova_prefix, e.pte, e.table_pa
             ));
-        } else if self.retired_count != 0 {
-            let (n, first) = (self.retired_count, self.retired[0]);
+        } else if let Some((n, first)) = self.retired_to_cache(cache) {
             self.record_hazard_fmt(format_args!(
                 "Table page {page_pa:#x} taken out of the page cache while {n} retired table \
                  page(s) still await their invalidation (first {first:#x})"
@@ -1016,13 +1022,21 @@ impl SimStage1TlbAndPwc {
         self.untrack_table(page_pa);
     }
 
+    /// How many tables retired to `cache` still await their invalidation, and the first of them.
+    /// (Tables retired to another cache are another operation's, on another address space,
+    /// which may be halfway through on another thread.)
+    fn retired_to_cache(&self, cache: usize) -> Option<(usize, u64)> {
+        let mut mine = self.retired[..self.retired_count].iter().filter(|r| r.cache == cache);
+        let first = mine.next()?;
+        Some((1 + mine.count(), first.page_pa))
+    }
+
     /// Observes the driver starting to trim a page cache, whether or not the trim frees anything.
     /// Every table retired since the last invalidation must have had its own by now: the pages a
     /// trim frees are whichever happen to be oldest, and the driver cannot rely on those not
     /// being the ones just retired.
-    pub fn on_table_cache_trim(&mut self) {
-        if self.retired_count != 0 {
-            let (n, first) = (self.retired_count, self.retired[0]);
+    pub fn on_table_cache_trim(&mut self, cache: usize) {
+        if let Some((n, first)) = self.retired_to_cache(cache) {
             self.record_hazard_fmt(format_args!(
                 "Page cache trimmed while {n} retired table page(s) still await their invalidation \
                  (first {first:#x}): the trim must come after TLBI/TLBSYNC"
@@ -1240,7 +1254,9 @@ impl SimStage1TlbAndPwc {
         }
 
         self.untrack_table(page_pa);
-        if let Some(i) = self.retired[..self.retired_count].iter().position(|&pa| pa == page_pa) {
+        if let Some(i) =
+            self.retired[..self.retired_count].iter().position(|r| r.page_pa == page_pa)
+        {
             self.retired_count -= 1;
             self.retired[i] = self.retired[self.retired_count];
         }
@@ -1432,7 +1448,7 @@ impl SimStage1TlbAndPwc {
         }
 
         if self.retired_count != 0 {
-            let (n, first) = (self.retired_count, self.retired[0]);
+            let (n, first) = (self.retired_count, self.retired[0].page_pa);
             self.record_hazard_fmt(format_args!(
                 "{n} table page(s) retired to a page cache were never invalidated by the end of \
                  the operation (first {first:#x})"

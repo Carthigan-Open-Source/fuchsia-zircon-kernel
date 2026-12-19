@@ -3222,14 +3222,17 @@ impl SimSmmuV3 {
     /// Observer of the driver's translation table page caches, registered with `host_env`.
     ///
     /// # Safety
-    /// `ctx` must be a valid, non-null pointer to an active `SimSmmuV3`.
-    unsafe extern "C" fn table_cache_cb(ctx: *mut c_void, event: u32, page_pa: u64) {
-        // SAFETY: `ctx` was registered by `SimSmmuV3::activate` and points to a valid model.
+    /// `ctx` must be non-null, properly aligned, point to an initialized and active `SimSmmuV3`,
+    /// and no other reference to `*ctx` may be live for the duration of this call (non-reentrant).
+    unsafe extern "C" fn table_cache_cb(ctx: *mut c_void, event: u32, page_pa: u64, cache: usize) {
+        // SAFETY: By the `# Safety` contract above, `ctx` points to a valid, exclusively
+        // accessible `SimSmmuV3` for the duration of this callback.
         let tlb = unsafe { &mut (*ctx.cast::<Self>()).stage1_tlb };
         match event {
-            e if e == TableCacheEvent::Retired as u32 => tlb.on_table_retired(page_pa),
-            e if e == TableCacheEvent::Reused as u32 => tlb.on_table_reused(page_pa),
-            _ => tlb.on_table_cache_trim(),
+            e if e == TableCacheEvent::Retired as u32 => tlb.on_table_retired(page_pa, cache),
+            e if e == TableCacheEvent::Reused as u32 => tlb.on_table_reused(page_pa, cache),
+            e if e == TableCacheEvent::Trim as u32 => tlb.on_table_cache_trim(cache),
+            _ => unreachable!("unexpected TableCacheEvent: {event}"),
         }
     }
 

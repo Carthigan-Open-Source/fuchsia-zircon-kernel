@@ -786,7 +786,8 @@ fn detector_table_cache_ordering() -> bool {
     let Some(mut f) = RawFixture::new(SimV3Config::default()) else {
         return false;
     };
-    let (Some(root), Some(l1), Some(l2), Some(l3)) = (
+    let (Some(root), Some(l1), Some(l2), Some(l3), Some(other)) = (
+        f.alloc_zeroed_page(),
         f.alloc_zeroed_page(),
         f.alloc_zeroed_page(),
         f.alloc_zeroed_page(),
@@ -815,7 +816,7 @@ fn detector_table_cache_ordering() -> bool {
     let unmap_and_retire = || {
         put(l3, 0, 0, 3);
         put(l2, 1, 0, 2);
-        SmmuEnv::observe_table_cache(TableCacheEvent::Retired, l3_page);
+        SmmuEnv::observe_table_cache(TableCacheEvent::Retired, l3_page, 1);
     };
     let invalidate = |f: &mut RawFixture| f.sync(&[Cmd::tlbi_nh_va(FIXTURE_ASID, IOVA, false)]);
 
@@ -823,18 +824,23 @@ fn detector_table_cache_ordering() -> bool {
     seq_check!(map(&mut f));
     unmap_and_retire();
     seq_check!(invalidate(&mut f));
-    SmmuEnv::observe_table_cache(TableCacheEvent::Trim, None);
-    SmmuEnv::observe_table_cache(TableCacheEvent::Reused, l3_page);
+    SmmuEnv::observe_table_cache(TableCacheEvent::Trim, None, 1);
+    SmmuEnv::observe_table_cache(TableCacheEvent::Reused, l3_page, 1);
     seq_check!(f.expect_no_hazard("retire, invalidate, trim, reuse"));
 
-    // Trimmed before the invalidation, though nothing was freed.
+    // Trimmed before the invalidation, though nothing was freed. Another cache may be trimmed or
+    // reuse an unrelated page meanwhile: that is another address space's, which another thread
+    // may be in the middle of unmapping from.
     seq_check!(map(&mut f));
     unmap_and_retire();
-    SmmuEnv::observe_table_cache(TableCacheEvent::Trim, None);
+    SmmuEnv::observe_table_cache(TableCacheEvent::Trim, None, 2);
+    SmmuEnv::observe_table_cache(TableCacheEvent::Reused, SmmuEnv::paddr_to_page(other), 2);
+    seq_check!(!f.hw.stage1_tlb.has_hazard());
+    SmmuEnv::observe_table_cache(TableCacheEvent::Trim, None, 1);
     seq_check!(f.hw.stage1_tlb.hazards().contains("Page cache trimmed while 1 retired"));
     f.hw.stage1_tlb.clear_hazard();
     // Taken back out before the invalidation.
-    SmmuEnv::observe_table_cache(TableCacheEvent::Reused, l3_page);
+    SmmuEnv::observe_table_cache(TableCacheEvent::Reused, l3_page, 1);
     seq_check!(f.hw.stage1_tlb.hazards().contains("taken out of the page cache for reuse"));
     f.hw.stage1_tlb.clear_hazard();
     // Never invalidated at all.

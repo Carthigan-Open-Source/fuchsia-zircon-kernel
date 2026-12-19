@@ -85,12 +85,18 @@ impl PageCache {
         self.in_flight_pages
     }
 
+    /// Which cache this is, for `SmmuEnv::observe_table_cache`.
+    #[inline]
+    fn id(&self) -> usize {
+        core::ptr::from_ref(self).addr()
+    }
+
     /// Obtains a zeroed, cache-cleaned 4 KiB page from the cache (popping in LIFO order from the
     /// front of the list) or allocates, zeroes, and cache-cleans a fresh page from the PMM if the
     /// cache is empty.
     pub fn get_page(&mut self) -> Result<SmmuPage, Status> {
         if let Some(page) = self.head {
-            SmmuEnv::observe_table_cache(TableCacheEvent::Reused, Some(page));
+            SmmuEnv::observe_table_cache(TableCacheEvent::Reused, Some(page), self.id());
             // SAFETY: `page` is owned by `self`'s intrusive doubly-linked list, and `&mut self`
             // guarantees exclusive access to the list pointers.
             unsafe {
@@ -157,7 +163,7 @@ impl PageCache {
     /// - All 4 KiB of `page` must already be zeroed and cleaned to the Point of Coherency.
     pub unsafe fn return_page(&mut self, page: SmmuPage) {
         debug_assert!(self.in_flight_pages > 0);
-        SmmuEnv::observe_table_cache(TableCacheEvent::Retired, Some(page));
+        SmmuEnv::observe_table_cache(TableCacheEvent::Retired, Some(page), self.id());
         // SAFETY: Caller guarantees `page` is a live page checked out from this `PageCache` and is
         // not currently linked into any list.
         unsafe {
@@ -181,7 +187,7 @@ impl PageCache {
         // Reported whether or not anything is freed: a trim is only safe once every page
         // retired since the last one has had its invalidation completed, and the caller cannot
         // know how full the cache is.
-        SmmuEnv::observe_table_cache(TableCacheEvent::Trim, None);
+        SmmuEnv::observe_table_cache(TableCacheEvent::Trim, None, self.id());
         if max_pages < self.cache_entries {
             // Retain the `max_pages` most recently returned pages at the front of the list. Split
             // the excess pages off of the back of the list, and return them to the PMM all at

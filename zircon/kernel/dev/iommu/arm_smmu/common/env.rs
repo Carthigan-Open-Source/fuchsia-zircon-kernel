@@ -1346,16 +1346,18 @@ impl SmmuEnv {
     /// A page kept in the cache is not freed, so the model would otherwise see nothing between a
     /// table being unlinked and, some unrelated unmap later, its page reaching the PMM. With
     /// this it can hold the driver to the order which makes the cache safe: nothing leaves the
-    /// cache, to the PMM or for reuse, while a retired table still awaits its invalidation.
+    /// cache, to the PMM or for reuse, while a table retired to it still awaits its
+    /// invalidation. `cache` says which cache, as any number which is the same each time: the
+    /// rule is each cache's own, and two of them may be at work at once.
     #[inline]
-    pub fn observe_table_cache(event: TableCacheEvent, page: Option<SmmuPage>) {
+    pub fn observe_table_cache(event: TableCacheEvent, page: Option<SmmuPage>, cache: usize) {
         #[cfg(is_kernel)]
         {
-            let _ = (event, page);
+            let _ = (event, page, cache);
         }
         #[cfg(not(is_kernel))]
         {
-            host_env::on_table_cache_event(event as u32, page.map_or(0, |p| p.paddr()));
+            host_env::on_table_cache_event(event as u32, page.map_or(0, |p| p.paddr()), cache);
         }
     }
 
@@ -1692,15 +1694,15 @@ impl SmmuEnv {
         }
     }
 
-    /// Adds an observer of [`SmmuEnv::observe_table_cache`], called with the event's code and
-    /// the page's physical address (zero for a trim).
+    /// Adds an observer of [`SmmuEnv::observe_table_cache`], called with the event's code, the
+    /// page's physical address (zero for a trim) and the cache.
     ///
     /// # Safety
     /// As for [`SmmuEnv::host_register_pmm_observers`], which must have been called first.
     #[cfg(not(is_kernel))]
     #[inline]
     pub unsafe fn host_set_table_cache_observer(
-        on_table_cache: unsafe extern "C" fn(*mut c_void, u32, u64),
+        on_table_cache: unsafe extern "C" fn(*mut c_void, u32, u64, usize),
     ) {
         // SAFETY: Guaranteed by the caller.
         unsafe {

@@ -2383,13 +2383,13 @@ impl SimSmmuV2 {
     ///
     /// # Safety
     /// `ctx` must be a valid, non-null pointer to an active `SimSmmuV2`.
-    unsafe extern "C" fn table_cache_cb(ctx: *mut c_void, event: u32, page_pa: u64) {
+    unsafe extern "C" fn table_cache_cb(ctx: *mut c_void, event: u32, page_pa: u64, cache: usize) {
         // SAFETY: `ctx` was registered by `SimSmmuV2::activate` and points to a valid model.
         let tlb = unsafe { &mut (*ctx.cast::<Self>()).stage1_tlb };
         match event {
-            e if e == TableCacheEvent::Retired as u32 => tlb.on_table_retired(page_pa),
-            e if e == TableCacheEvent::Reused as u32 => tlb.on_table_reused(page_pa),
-            e if e == TableCacheEvent::Trim as u32 => tlb.on_table_cache_trim(),
+            e if e == TableCacheEvent::Retired as u32 => tlb.on_table_retired(page_pa, cache),
+            e if e == TableCacheEvent::Reused as u32 => tlb.on_table_reused(page_pa, cache),
+            e if e == TableCacheEvent::Trim as u32 => tlb.on_table_cache_trim(cache),
             _ => unreachable!("unexpected TableCacheEvent: {event}"),
         }
     }
@@ -4256,11 +4256,11 @@ fn detector_table_cache_ordering() -> bool {
     // Valid order: retire, invalidate + sync, then trim and reuse.
     f.write(root, 0, 0, 0);
     f.clean(root);
-    SmmuEnv::observe_table_cache(TableCacheEvent::Retired, SmmuEnv::paddr_to_page(l1));
+    SmmuEnv::observe_table_cache(TableCacheEvent::Retired, SmmuEnv::paddr_to_page(l1), 1);
     f.tlbi_asid();
     f.sync();
-    SmmuEnv::observe_table_cache(TableCacheEvent::Trim, None);
-    SmmuEnv::observe_table_cache(TableCacheEvent::Reused, SmmuEnv::paddr_to_page(l1));
+    SmmuEnv::observe_table_cache(TableCacheEvent::Trim, None, 1);
+    SmmuEnv::observe_table_cache(TableCacheEvent::Reused, SmmuEnv::paddr_to_page(l1), 1);
     detector_check!(f.expect_no_hazard("retire, TLBI + sync, trim, reuse"));
 
     // Re-link and retire without invalidating.
@@ -4268,20 +4268,26 @@ fn detector_table_cache_ordering() -> bool {
     f.clean(root);
     f.write(root, 0, 0, 0);
     f.clean(root);
-    SmmuEnv::observe_table_cache(TableCacheEvent::Retired, SmmuEnv::paddr_to_page(l1));
+    SmmuEnv::observe_table_cache(TableCacheEvent::Retired, SmmuEnv::paddr_to_page(l1), 1);
+
+    // Another cache's trim or reuse of an unrelated page is independent and must not report a
+    // hazard while `l1` is retired to cache 1.
+    SmmuEnv::observe_table_cache(TableCacheEvent::Trim, None, 2);
+    SmmuEnv::observe_table_cache(TableCacheEvent::Reused, SmmuEnv::paddr_to_page(other), 2);
+    detector_check!(!f.hw.stage1_tlb.has_hazard());
 
     // Trim before invalidation.
-    SmmuEnv::observe_table_cache(TableCacheEvent::Trim, None);
+    SmmuEnv::observe_table_cache(TableCacheEvent::Trim, None, 1);
     detector_check!(f.expect_hazard("trim before TLBI", "Page cache trimmed while 1 retired"));
 
     // Reuse of the still-referenced retired table before invalidation.
-    SmmuEnv::observe_table_cache(TableCacheEvent::Reused, SmmuEnv::paddr_to_page(l1));
+    SmmuEnv::observe_table_cache(TableCacheEvent::Reused, SmmuEnv::paddr_to_page(l1), 1);
     detector_check!(
         f.expect_hazard("reuse retired table before TLBI", "taken out of the page cache for reuse")
     );
 
     // Reuse of an unrelated cached page while a retired table still awaits invalidation.
-    SmmuEnv::observe_table_cache(TableCacheEvent::Reused, SmmuEnv::paddr_to_page(other));
+    SmmuEnv::observe_table_cache(TableCacheEvent::Reused, SmmuEnv::paddr_to_page(other), 1);
     detector_check!(f.expect_hazard(
         "reuse other cached page before TLBI",
         "while 1 retired table page(s) still await"

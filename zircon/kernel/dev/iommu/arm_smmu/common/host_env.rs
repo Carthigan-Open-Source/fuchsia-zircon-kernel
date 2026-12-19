@@ -111,8 +111,8 @@ pub type WriteObserver = unsafe extern "C" fn(*mut c_void, u64, u32, u64, u64, u
 pub type CacheCleanObserver = unsafe extern "C" fn(*mut c_void, u64, usize, usize);
 /// Observer of a page being allocated or freed: `(ctx, page_pa)`.
 pub type PageObserver = unsafe extern "C" fn(*mut c_void, u64);
-/// Observer of a translation table page cache: `(ctx, event code, page paddr)`.
-pub type TableCacheObserver = unsafe extern "C" fn(*mut c_void, u32, u64);
+/// Observer of a translation table page cache: `(ctx, event code, page paddr, which cache)`.
+pub type TableCacheObserver = unsafe extern "C" fn(*mut c_void, u32, u64, usize);
 
 /// Register frame handler entry points: `(ctx, offset[, val])`.
 pub type MmioRead32 = unsafe extern "C" fn(*mut c_void, u64) -> u32;
@@ -1175,18 +1175,24 @@ pub unsafe fn set_unpin_observer(on_page_unpinned: Option<PageObserver>) {
 ///
 /// # Safety
 ///
-/// As for [`register_pmm_observers`], with whose `ctx` the callback is called.
+/// [`register_pmm_observers`] must already be active, and `on_table_cache` must be sound to invoke
+/// with its registered `ctx` pointer whenever a table cache event occurs until
+/// [`unregister_pmm_observers`] or a subsequent `set_table_cache_observer(None)` clears it.
 pub unsafe fn set_table_cache_observer(on_table_cache: Option<TableCacheObserver>) {
     with_env(|env| env.observers.on_table_cache = on_table_cache);
 }
 
 /// Reports a translation table page cache event to the observer, if there is one.
-pub fn on_table_cache_event(code: u32, page_pa: u64) {
+pub fn on_table_cache_event(code: u32, page_pa: u64, cache: usize) {
     let observers = with_env(|env| env.observers);
     if let Some(on_table_cache) = observers.on_table_cache {
         let _guard = UnbarrieredStoreGuard::save();
-        // SAFETY: Registered together with `ctx` by `register_pmm_observers`.
-        unsafe { on_table_cache(observers.ctx, code, page_pa) };
+        // SAFETY: `on_table_cache` was registered via `set_table_cache_observer` while
+        // `register_pmm_observers` was active, `observers.ctx` was registered with it, and
+        // `with_env`'s lock has been released.
+        unsafe {
+            on_table_cache(observers.ctx, code, page_pa, cache);
+        }
     }
 }
 
