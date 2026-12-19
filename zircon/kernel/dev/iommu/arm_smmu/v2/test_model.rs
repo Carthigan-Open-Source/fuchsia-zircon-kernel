@@ -22,12 +22,17 @@ use zbi::{
 use zx_status::Status;
 
 use crate::arm_smmu::common::constants::{
-    IOMMU_FLAG_PERM_EXECUTE, IOMMU_FLAG_PERM_READ, IOMMU_FLAG_PERM_WRITE,
+    IOMMU_FLAG_PERM_EXECUTE, IOMMU_FLAG_PERM_READ, IOMMU_FLAG_PERM_WRITE, PAGE_SIZE_USIZE,
 };
+use crate::arm_smmu::common::env::SmmuPage;
 use crate::arm_smmu::common::test_model::{
     AbstractIommuSpec, AccessPrivilege, BtiHandle, DmaFaultType, DmaTranslationResult, HwUse,
     MAX_MODEL_BTIS, MAX_MODEL_PMTS, MAX_SIM_CONTEXT_BANKS, PmtHandle, SimPhysMem,
     SimStage1TlbAndPwc, SmmuUnderTest, Stage1CbConfig, Stage1Root, SyncScope, VALID_ADDR_MASK,
+};
+use crate::arm_smmu::common::translation_table::table_slice;
+use crate::arm_smmu::common::vmsav8_64::{
+    make_page_entry, make_table_entry, write_pte, zero_table_page,
 };
 use crate::arm_smmu::common::{
     ArmSmmuMode, PAGE_SIZE, QueryAddressResult, RequireContiguousMapping, SmmuEnv, SmmuPinnedVmo,
@@ -3524,3 +3529,1175 @@ impl SmmuV2UnderTest for RustSmmuV2Harness {
         self.hw.hardware_config()
     }
 }
+
+/// Maximum number of translation table pages a [`DetectorFixture`] can own.
+const MAX_FIXTURE_PAGES: usize = 8;
+
+/// Context bank used by the detector self-tests.
+const FIXTURE_CB: u32 = 0;
+/// `CBAR` as the fixture programs it: `TYPE` stage 1 with stage 2 bypass, `MemAttr` 0b1111,
+/// `BPSHCFG` 0b11.
+const FIXTURE_CBAR: u32 = (1 << 16) | (0b1111 << 12) | (0b11 << 8);
+/// `TCR2` as the fixture programs it: `SEP` upstream, 16-bit ASIDs, 48-bit output.
+const FIXTURE_TCR2: u32 = (0b111 << 15) | (1 << 4) | 5;
+/// Stream ID used by the detector self-tests.
+const FIXTURE_SID: u16 = 0x0010;
+/// ASID used by the detector self-tests.
+const FIXTURE_ASID: u16 = 0x5a00;
+
+/// Hand-built translation tables driven straight into a [`SimSmmuV2`], with no driver
+/// in between.
+///
+/// The model exists to catch driver mistakes, so each of its detectors needs a test that makes
+/// the mistake on purpose and checks that the detector fires. Those tests cannot go through the
+/// driver (which does not make the mistakes), so they program the simulated registers and write
+/// descriptors directly.
+struct DetectorFixture {
+    hw: kalloc::Box<SimSmmuV2>,
+    pages: [Option<SmmuPage>; MAX_FIXTURE_PAGES],
+}
+
+impl DetectorFixture {
+    fn new() -> Option<Self> {
+        let hw = match SimSmmuV2::new_boxed(
+            DEFAULT_RUST_MODEL_MMIO_PHYS,
+            DEFAULT_RUST_MODEL_GLOBAL_IRQ,
+            DEFAULT_RUST_MODEL_BASE_CB_IRQ,
+            DEFAULT_RUST_MODEL_IRQ_SLOT,
+        ) {
+            Ok(hw) => hw,
+            Err(status) => {
+                debug::dprintf!(
+                    INFO,
+                    "DETECTOR SELF-TEST FAILURE: SimSmmuV2::new_boxed failed: {:?}\n",
+                    status
+                );
+                return None;
+            }
+        };
+        // The routing checks depend on the operating mode the driver was asked for.
+        SmmuEnv::host_set_boot_option_mode("enforced");
+        Some(Self { hw, pages: [None; MAX_FIXTURE_PAGES] })
+    }
+
+    fn assert_owned(&self, table_pa: u64) {
+        assert!(
+            self.pages.iter().any(|p| p.is_some_and(|page| page.paddr() == table_pa)),
+            "DetectorFixture: table page {table_pa:#x} is not owned by this fixture"
+        );
+    }
+
+    /// Allocates a translation table page which is zero in both the CPU and PoC views.
+    fn alloc_table(&mut self) -> u64 {
+        let page = SmmuEnv::alloc_page(0).expect("fixture page allocation");
+        let slot = self.pages.iter_mut().find(|p| p.is_none()).expect("fixture page slot");
+        *slot = Some(page);
+        let pa = page.paddr();
+        self.zero_and_clean(pa);
+        pa
+    }
+
+    /// Zeroes and cleans `table_pa` directly, deliberately bypassing `zero_table_page` so that
+    /// preparing a freshly allocated or about-to-be-freed page does not trigger the PTE write
+    /// observer.
+    fn zero_and_clean(&mut self, table_pa: u64) {
+        self.assert_owned(table_pa);
+        let vaddr = SmmuEnv::paddr_to_physmap(table_pa);
+        // SAFETY: `vaddr` is the physmap address of a page owned by this fixture.
+        unsafe {
+            core::ptr::write_bytes(
+                core::ptr::with_exposed_provenance_mut::<u8>(vaddr),
+                0,
+                PAGE_SIZE_USIZE,
+            );
+        }
+        // SAFETY: This is the physmap address of a page owned by this fixture.
+        unsafe {
+            SmmuEnv::clean_dcache_range(vaddr, PAGE_SIZE_USIZE);
+        }
+    }
+
+    /// Writes descriptor `val` into the CPU view of `table_pa[idx]`, as the driver would.
+    fn write(&mut self, table_pa: u64, idx: usize, val: u64, level: u32) {
+        self.assert_owned(table_pa);
+        // SAFETY: `table_pa` is a page owned by this fixture.
+        let table = unsafe { table_slice(SmmuEnv::paddr_to_physmap(table_pa)) };
+        write_pte(&table[idx], val, level);
+    }
+
+    /// Cleans the whole of `table_pa` to the PoC.
+    fn clean(&mut self, table_pa: u64) {
+        self.assert_owned(table_pa);
+        // SAFETY: This is the physmap address of a page owned by this fixture.
+        unsafe {
+            SmmuEnv::clean_dcache_range(SmmuEnv::paddr_to_physmap(table_pa), PAGE_SIZE_USIZE);
+        }
+    }
+
+    /// Returns `table_pa` to the PMM. The page must already be zero in both views.
+    fn free(&mut self, table_pa: u64) {
+        let slot = self
+            .pages
+            .iter_mut()
+            .find(|p| p.is_some_and(|page| page.paddr() == table_pa))
+            .expect("fixture page to free");
+        let page = slot.take().unwrap();
+        // SAFETY: `page` was allocated by `alloc_table` and is no longer referenced here.
+        unsafe {
+            SmmuEnv::free_page(page);
+        }
+    }
+
+    /// Programs `FIXTURE_CB` for stage 1 AArch64 translation through `root_pa`.
+    fn enable_context(&mut self, root_pa: u64) {
+        // CBAR: stage 1 with stage 2 bypass, and a stage 2 attribute step which changes nothing.
+        self.hw.write_gr1_32(4 * u64::from(FIXTURE_CB), FIXTURE_CBAR);
+        self.hw.write_gr1_32(0x800 + 4 * u64::from(FIXTURE_CB), 1); // CBA2R.VA64
+        self.hw.write_cb_32(FIXTURE_CB, 0x010, FIXTURE_TCR2); // TCR2: SEP upstream, 16-bit ASIDs, 48-bit output
+        self.hw.write_cb_32(FIXTURE_CB, 0x038, 0xff); // MAIR0: attribute 0 is normal memory
+        self.hw.write_cb_64(FIXTURE_CB, 0x020, (u64::from(FIXTURE_ASID) << 48) | root_pa); // TTBR0
+        self.hw.write_cb_32(FIXTURE_CB, 0x030, (1 << 23) | 16); // TCR: EPD1, T0SZ = 16
+        self.hw.write_cb_32(FIXTURE_CB, 0x000, 1); // SCTLR.M
+        // Route `FIXTURE_SID` to the context, forced to unprivileged as the driver does.
+        self.hw.write_gr0_32(0x000, 1 << 10); // sCR0: CLIENTPD = 0, USFCFG = 1
+        self.route_stream(2);
+        self.hw.write_gr0_32(0x800, (1 << 31) | u32::from(FIXTURE_SID)); // SMR0: valid
+    }
+
+    /// Points `S2CR0` at the fixture's context with the given `PRIVCFG` encoding.
+    fn route_stream(&mut self, privcfg: u32) {
+        self.hw.write_gr0_32(0xc00, (privcfg << 24) | FIXTURE_CB); // TYPE = translation
+    }
+
+    /// Simulates a device access by `FIXTURE_SID`.
+    fn translate(&mut self, iova: u64, perms: u32) -> DmaTranslationResult {
+        self.hw.translate_dma(FIXTURE_SID, iova, perms)
+    }
+
+    fn tlbi_va(&mut self, iova: u64) {
+        self.hw.write_cb_64(FIXTURE_CB, 0x600, (u64::from(FIXTURE_ASID) << 48) | (iova >> 12));
+    }
+
+    /// Posts a "last level only" invalidation by address (`TLBIVAL`).
+    fn tlbi_va_leaf(&mut self, iova: u64) {
+        self.hw.write_cb_64(FIXTURE_CB, 0x620, ((FIXTURE_ASID as u64) << 48) | (iova >> 12));
+    }
+
+    fn tlbi_asid(&mut self) {
+        self.hw.write_cb_32(FIXTURE_CB, 0x610, FIXTURE_ASID as u32);
+    }
+
+    /// Issues `TLBSYNC` and polls `TLBSTATUS` until the sync is complete.
+    fn sync(&mut self) {
+        self.sync_on(FIXTURE_CB);
+    }
+
+    /// Issues `TLBSYNC` on context bank `cb` and polls that bank's `TLBSTATUS` to completion.
+    fn sync_on(&mut self, cb: u32) {
+        self.hw.write_cb_32(cb, 0x7f0, 0);
+        while self.hw.read_cb_32(cb, 0x7f4) != 0 {}
+    }
+
+    /// Writes `TLBSYNC` without waiting for it to complete.
+    fn sync_without_waiting(&mut self) {
+        self.hw.write_cb_32(FIXTURE_CB, 0x7f0, 0);
+    }
+
+    /// Issues `sTLBGSYNC` and polls `sTLBGSTATUS` until the sync is complete.
+    fn global_sync(&mut self) {
+        self.hw.write_gr0_32(0x070, 0);
+        while self.hw.read_gr0_32(0x074) != 0 {}
+    }
+
+    /// Checks that no hazard has been recorded so far.
+    fn expect_no_hazard(&mut self, what: &str) -> bool {
+        if self.hw.stage1_tlb.has_hazard() {
+            debug::dprintf!(
+                INFO,
+                "DETECTOR SELF-TEST FAILURE: {}: unexpected hazard: {}\n",
+                what,
+                self.hw.stage1_tlb.hazard_reason()
+            );
+            return false;
+        }
+        true
+    }
+
+    /// Checks that a hazard whose text contains `needle` was recorded, then clears all hazards.
+    fn expect_hazard(&mut self, what: &str, needle: &str) -> bool {
+        let found = self.hw.stage1_tlb.hazards().contains(needle);
+        if !found {
+            debug::dprintf!(
+                INFO,
+                "DETECTOR SELF-TEST FAILURE: {}: expected a hazard containing \"{}\" ({} recorded, first: \"{}\")\n",
+                what,
+                needle,
+                self.hw.stage1_tlb.hazards().count(),
+                self.hw.stage1_tlb.hazard_reason()
+            );
+        }
+        self.hw.stage1_tlb.clear_hazard();
+        found
+    }
+}
+
+impl Drop for DetectorFixture {
+    fn drop(&mut self) {
+        // Stop routing and translation first so that tearing the tables down is not itself
+        // reported.
+        self.hw.write_gr0_32(0x000, 1); // sCR0.CLIENTPD
+        self.hw.write_cb_32(FIXTURE_CB, 0x000, 0);
+        self.tlbi_asid();
+        self.sync();
+        for i in 0..MAX_FIXTURE_PAGES {
+            if let Some(page) = self.pages[i] {
+                let pa = page.paddr();
+                self.zero_and_clean(pa);
+                self.free(pa);
+            }
+        }
+    }
+}
+
+/// Builds a fixture whose context is enabled with `root -> l1 -> l2 -> l3` linked for IOVA 0 and
+/// one valid leaf at IOVA 0, all visible in PoC DRAM. Returns `(fixture, [root, l1, l2, l3])`.
+fn fixture_with_one_mapping() -> Option<(DetectorFixture, [u64; 4])> {
+    let mut f = DetectorFixture::new()?;
+    let t = [f.alloc_table(), f.alloc_table(), f.alloc_table(), f.alloc_table()];
+    f.write(t[3], 0, make_page_entry(0x8000_0000, IOMMU_FLAG_PERM_READ), 3);
+    f.clean(t[3]);
+    for level in (0..3usize).rev() {
+        f.write(t[level], 0, make_table_entry(t[level + 1]), level as u32);
+        f.clean(t[level]);
+    }
+    f.enable_context(t[0]);
+    Some((f, t))
+}
+
+macro_rules! detector_check {
+    ($cond:expr) => {
+        if !($cond) {
+            debug::dprintf!(INFO, "DETECTOR SELF-TEST FAILURE at {}:{}\n", file!(), line!());
+            return false;
+        }
+    };
+}
+
+/// A table is unlinked and freed with no TLB invalidation while no leaf was ever cached under
+/// it. Only a walk cache (not a leaf-only TLB) can notice.
+fn detector_table_freed_while_in_walk_cache() -> bool {
+    let Some(mut f) = DetectorFixture::new() else {
+        return false;
+    };
+    let root = f.alloc_table();
+    let l1 = f.alloc_table();
+    f.write(root, 0, make_table_entry(l1), 0);
+    f.clean(root);
+    f.enable_context(root);
+    detector_check!(f.expect_no_hazard("empty table linked"));
+
+    f.write(root, 0, 0, 0);
+    f.clean(root);
+    f.free(l1);
+    detector_check!(f.expect_hazard("table freed without TLBI", "Premature page-table free"));
+
+    // The correct sequence is accepted.
+    let l1b = f.alloc_table();
+    f.write(root, 1, make_table_entry(l1b), 0);
+    f.clean(root);
+    f.write(root, 1, 0, 0);
+    f.clean(root);
+    f.tlbi_asid();
+    f.sync();
+    f.free(l1b);
+    detector_check!(f.expect_no_hazard("table freed after TLBI + sync"));
+    true
+}
+
+/// A table descriptor that is valid in PoC DRAM points at memory which is not an allocated page.
+fn detector_walk_reaches_unallocated_table() -> bool {
+    let Some(mut f) = DetectorFixture::new() else {
+        return false;
+    };
+    let root = f.alloc_table();
+    f.enable_context(root);
+    f.write(root, 0, make_table_entry(0x0000_7000_dead_0000), 0);
+    f.clean(root);
+    detector_check!(f.expect_hazard("dangling table descriptor", "unallocated table page"));
+    true
+}
+
+/// A table descriptor is replaced through an invalid state, but with no TLB invalidation in
+/// between, so the old table is still in the walk cache when the new one becomes loadable.
+fn detector_table_replaced_without_tlbi() -> bool {
+    let Some(mut f) = DetectorFixture::new() else {
+        return false;
+    };
+    let root = f.alloc_table();
+    let l1a = f.alloc_table();
+    let l1b = f.alloc_table();
+    f.write(root, 0, make_table_entry(l1a), 0);
+    f.clean(root);
+    f.enable_context(root);
+    f.write(root, 0, 0, 0);
+    f.clean(root);
+    detector_check!(f.expect_no_hazard("table descriptor broken"));
+    f.write(root, 0, make_table_entry(l1b), 0);
+    detector_check!(f.expect_hazard("table remade without TLBI", "un-invalidated version"));
+    true
+}
+
+/// A leaf is unmapped and cleaned but never invalidated; a DMA access still hits the cached leaf.
+fn detector_stale_leaf_hit() -> bool {
+    let Some((mut f, t)) = fixture_with_one_mapping() else {
+        return false;
+    };
+    detector_check!(f.expect_no_hazard("one mapping"));
+    f.write(t[3], 0, 0, 3);
+    f.clean(t[3]);
+    let res = f.translate(0x40, IOMMU_FLAG_PERM_READ);
+    detector_check!(res.fault == DmaFaultType::StaleTlbHit);
+    detector_check!(f.expect_hazard("unmapped without TLBI", "Stale PWC/IOTLB hit"));
+
+    // After invalidate + sync the same access is an ordinary translation fault.
+    f.tlbi_va(0);
+    f.sync();
+    let res = f.translate(0x40, IOMMU_FLAG_PERM_READ);
+    detector_check!(res.fault == DmaFaultType::TranslationFault);
+    detector_check!(f.expect_no_hazard("unmapped with TLBI + sync"));
+    true
+}
+
+/// A leaf is cleared in the CPU view and invalidated, but the clear is never cleaned to the PoC,
+/// so the sync reloads the old descriptor and remapping the slot triggers a Break-Before-Make
+/// hazard.
+fn detector_missing_clean_before_sync() -> bool {
+    let Some((mut f, t)) = fixture_with_one_mapping() else {
+        return false;
+    };
+    f.write(t[3], 0, 0, 3);
+    // No clean of t[3] here.
+    f.tlbi_va(0);
+    f.sync();
+    let res = f.translate(0x40, IOMMU_FLAG_PERM_READ);
+    detector_check!(res.is_ok());
+    // The driver believes the page is unmapped; hardware still translates it. Remapping the slot
+    // exposes the conflict.
+    f.write(t[3], 0, make_page_entry(0x9000_0000, IOMMU_FLAG_PERM_READ), 3);
+    detector_check!(f.expect_hazard("missing clean before sync", "Break-Before-Make"));
+    true
+}
+
+/// A leaf is written and then cleared again before it was ever cleaned to the PoC, and the clear
+/// is not invalidated. The CPU cache may have written the valid value back in between, so
+/// hardware may have cached it.
+fn detector_written_then_cleared_without_tlbi() -> bool {
+    let Some((mut f, t)) = fixture_with_one_mapping() else {
+        return false;
+    };
+    f.write(t[3], 1, make_page_entry(0x9000_0000, IOMMU_FLAG_PERM_READ), 3);
+    f.write(t[3], 1, 0, 3);
+    f.clean(t[3]);
+    detector_check!(f.expect_no_hazard("transient leaf"));
+    let res = f.translate(0x1040, IOMMU_FLAG_PERM_READ);
+    detector_check!(res.fault == DmaFaultType::StaleTlbHit);
+    detector_check!(f.expect_hazard("transient leaf not invalidated", "Stale PWC/IOTLB hit"));
+
+    f.tlbi_va(0x1000);
+    f.sync();
+    let res = f.translate(0x1040, IOMMU_FLAG_PERM_READ);
+    detector_check!(res.fault == DmaFaultType::TranslationFault);
+    detector_check!(f.expect_no_hazard("transient leaf invalidated"));
+    true
+}
+
+/// A leaf is unmapped and cleaned, and the operation "returns" with the invalidation missing, or
+/// posted but not synced. Nothing ever touches that address again.
+fn detector_stale_entry_at_quiescence() -> bool {
+    let Some((mut f, t)) = fixture_with_one_mapping() else {
+        return false;
+    };
+    detector_check!(f.hw.verify_quiescent());
+    f.write(t[3], 0, 0, 3);
+    f.clean(t[3]);
+    detector_check!(!f.hw.verify_quiescent());
+    detector_check!(f.expect_hazard("no TLBI at quiescence", "Stale cached descriptor"));
+
+    f.tlbi_va(0);
+    detector_check!(!f.hw.verify_quiescent());
+    detector_check!(f.expect_hazard("TLBI without sync at quiescence", "not synced to completion"));
+
+    f.sync();
+    detector_check!(f.hw.verify_quiescent());
+    true
+}
+
+/// An invalidation is posted in one context bank and synced in a different one. A context bank
+/// sync covers only its own bank (IHI 0062D.c section 5.4.2), so the entry must survive. A global
+/// sync covers every bank.
+fn detector_sync_on_wrong_context_bank() -> bool {
+    let Some((mut f, t)) = fixture_with_one_mapping() else {
+        return false;
+    };
+    f.write(t[3], 0, 0, 3);
+    f.clean(t[3]);
+    f.tlbi_va(0);
+    f.sync_on(FIXTURE_CB + 1);
+    let res = f.translate(0x40, IOMMU_FLAG_PERM_READ);
+    detector_check!(res.fault == DmaFaultType::StaleTlbHit);
+    detector_check!(f.expect_hazard("sync on the wrong context bank", "Stale PWC/IOTLB hit"));
+
+    f.global_sync();
+    let res = f.translate(0x40, IOMMU_FLAG_PERM_READ);
+    detector_check!(res.fault == DmaFaultType::TranslationFault);
+    detector_check!(f.hw.verify_quiescent());
+    true
+}
+
+/// A sync is requested but its completion is never awaited before the operation continues.
+fn detector_sync_not_awaited() -> bool {
+    let Some((mut f, t)) = fixture_with_one_mapping() else {
+        return false;
+    };
+    let spare = f.alloc_table();
+    f.write(t[3], 0, 0, 3);
+    f.clean(t[3]);
+    f.tlbi_va(0);
+    f.sync_without_waiting();
+
+    // The entry is still cached, a free is reported, and the operation is not quiescent.
+    let res = f.translate(0x40, IOMMU_FLAG_PERM_READ);
+    detector_check!(res.fault == DmaFaultType::StaleTlbHit);
+    detector_check!(f.expect_hazard("sync not awaited: translate", "Stale PWC/IOTLB hit"));
+    f.free(spare);
+    detector_check!(f.expect_hazard("sync not awaited: free", "sync is still in progress"));
+    detector_check!(!f.hw.verify_quiescent());
+    detector_check!(f.expect_hazard("sync not awaited: quiescence", "not synced to completion"));
+
+    // Polling the status register to idle completes it.
+    while f.hw.read_cb_32(FIXTURE_CB, 0x7f4) != 0 {}
+    detector_check!(f.hw.verify_quiescent());
+    true
+}
+
+/// The driver passes the wrong level for the table it is writing. The model derives the level
+/// from how the table is linked and reports the disagreement.
+fn detector_wrong_level_claimed() -> bool {
+    let Some((mut f, t)) = fixture_with_one_mapping() else {
+        return false;
+    };
+    f.write(t[3], 5, make_page_entry(0x9000_0000, IOMMU_FLAG_PERM_READ), 2);
+    detector_check!(f.expect_hazard("wrong level", "claims level 2"));
+    f.write(t[3], 5, 0, 3);
+    f.clean(t[3]);
+    f.tlbi_va(0x5000);
+    f.sync();
+    detector_check!(f.hw.verify_quiescent());
+    true
+}
+
+/// The stream's privilege override decides which permission rules apply. An execute-only mapping
+/// (`AP[2:1] = 0b10`) is unreadable by an unprivileged access but readable by a privileged one.
+fn detector_privilege_override_is_modelled() -> bool {
+    let Some(mut f) = DetectorFixture::new() else {
+        return false;
+    };
+    let t = [f.alloc_table(), f.alloc_table(), f.alloc_table(), f.alloc_table()];
+    f.write(t[3], 0, make_page_entry(0x8000_0000, IOMMU_FLAG_PERM_EXECUTE), 3);
+    f.clean(t[3]);
+    for level in (0..3usize).rev() {
+        f.write(t[level], 0, make_table_entry(t[level + 1]), level as u32);
+        f.clean(t[level]);
+    }
+    f.enable_context(t[0]);
+
+    // Forced unprivileged (what the driver programs): read is denied, execute is allowed.
+    detector_check!(f.translate(0x40, IOMMU_FLAG_PERM_READ).fault == DmaFaultType::PermissionFault);
+    detector_check!(f.translate(0x40, IOMMU_FLAG_PERM_EXECUTE).is_ok());
+    // Left "as presented": the device may be privileged, so the read is not reliably denied.
+    f.route_stream(0);
+    detector_check!(f.translate(0x40, IOMMU_FLAG_PERM_READ).is_ok());
+    // Forced privileged: read is allowed.
+    f.route_stream(3);
+    detector_check!(f.translate(0x40, IOMMU_FLAG_PERM_READ).is_ok());
+    detector_check!(f.expect_no_hazard("privilege override"));
+    true
+}
+
+/// A stream is routed to a context bank whose `CBAR.TYPE` is not a stage 1 type.
+fn detector_context_not_stage1() -> bool {
+    let Some((mut f, _t)) = fixture_with_one_mapping() else {
+        return false;
+    };
+    detector_check!(f.translate(0x40, IOMMU_FLAG_PERM_READ).is_ok());
+    f.hw.write_gr1_32(4 * (FIXTURE_CB as u64), 0); // CBAR.TYPE = stage 2 context
+    detector_check!(!f.translate(0x40, IOMMU_FLAG_PERM_READ).is_ok());
+    detector_check!(f.expect_hazard("stage 2 context", "not a stage 1 context"));
+    true
+}
+
+/// A context is translating with `EPD1 == 0`, with hardware table updates enabled, or with table
+/// descriptors that carry hierarchical attributes.
+fn detector_unsupported_context_config() -> bool {
+    let Some((mut f, t)) = fixture_with_one_mapping() else {
+        return false;
+    };
+    detector_check!(f.hw.verify_quiescent());
+
+    f.hw.write_cb_32(FIXTURE_CB, 0x030, 16); // TCR: T0SZ = 16, EPD1 = 0
+    detector_check!(!f.hw.verify_quiescent());
+    detector_check!(f.expect_hazard("EPD1 clear", "EPD1 == 0"));
+    f.hw.write_cb_32(FIXTURE_CB, 0x030, (1 << 23) | 16);
+
+    f.hw.write_cb_32(FIXTURE_CB, 0x010, (1 << 10) | FIXTURE_TCR2); // TCR2.HA
+    f.hw.stage1_tlb.clear_hazard();
+    detector_check!(!f.hw.verify_quiescent());
+    detector_check!(f.expect_hazard("HA set", "hardware translation table updates enabled"));
+    f.hw.write_cb_32(FIXTURE_CB, 0x010, FIXTURE_TCR2);
+    f.hw.stage1_tlb.clear_hazard();
+
+    // A sign extension position other than "as the upstream bus has it": bit 31, then bit 47.
+    for sep in [0b000u32, 0b101] {
+        f.hw.write_cb_32(FIXTURE_CB, 0x010, (FIXTURE_TCR2 & !(0b111 << 15)) | (sep << 15));
+        detector_check!(f.expect_hazard("SEP names a bit", "TCR2.SEP is not 0b111"));
+        f.hw.write_cb_32(FIXTURE_CB, 0x010, FIXTURE_TCR2);
+        f.hw.stage1_tlb.clear_hazard();
+    }
+
+    // A `CBAR` whose stage 2 attributes are not the weakest: the memory type (zero, as an
+    // unwritten field is, makes everything Device memory), then the shareability.
+    for (what, cbar) in [
+        ("CBAR.MemAttr left at zero", FIXTURE_CBAR & !(0b1111 << 12)),
+        ("CBAR.MemAttr write-through", (FIXTURE_CBAR & !(0b1111 << 12)) | (0b1010 << 12)),
+        ("CBAR.BPSHCFG outer shareable", (FIXTURE_CBAR & !(0b11 << 8)) | (0b01 << 8)),
+    ] {
+        f.hw.write_cb_32(FIXTURE_CB, 0x030, (1 << 23) | (1 << 7) | 16);
+        f.hw.write_gr1_32(4 * u64::from(FIXTURE_CB), cbar);
+        detector_check!(f.expect_hazard(what, "strengthens the memory type or shareability"));
+        f.hw.write_gr1_32(4 * u64::from(FIXTURE_CB), FIXTURE_CBAR);
+        f.hw.write_cb_32(FIXTURE_CB, 0x030, (1 << 23) | 16);
+        f.hw.stage1_tlb.clear_hazard();
+    }
+    // What leaves the SMMU, by section 2.4: through a translating bank the table's type, here
+    // write-back, whatever the device presented; made Device by a `CBAR.MemAttr` of zero.
+    detector_check!(f.hw.downstream_memattr(FIXTURE_SID, 0b0001) == Some(0b1111));
+    f.hw.write_cb_32(FIXTURE_CB, 0x030, (1 << 23) | (1 << 7) | 16);
+    f.hw.write_gr1_32(4 * u64::from(FIXTURE_CB), FIXTURE_CBAR & !(0b1111 << 12));
+    f.hw.write_cb_32(FIXTURE_CB, 0x030, (1 << 23) | 16);
+    detector_check!(f.hw.downstream_memattr(FIXTURE_SID, 0b1111) == Some(0b0000));
+    f.hw.write_cb_32(FIXTURE_CB, 0x030, (1 << 23) | (1 << 7) | 16);
+    f.hw.write_gr1_32(4 * u64::from(FIXTURE_CB), FIXTURE_CBAR);
+    f.hw.write_cb_32(FIXTURE_CB, 0x030, (1 << 23) | 16);
+    f.hw.stage1_tlb.clear_hazard();
+
+    // A bank which a stream is being translated through has its configuration rewritten: the
+    // registers which say what kind of bank it is, and its table base. Once its walk has been
+    // stopped by one write to `TCR`, the same writes are in order.
+    for (what, in_gr1, offset) in
+        [("CBA2R", true, 0x800u64), ("CBAR", true, 0x000), ("TTBR0", false, 0x020)]
+    {
+        for stopped in [false, true] {
+            if stopped {
+                f.hw.write_cb_32(FIXTURE_CB, 0x030, (1 << 23) | (1 << 7) | 16);
+            }
+            f.hw.stage1_tlb.clear_hazard();
+            if in_gr1 {
+                let at = offset + 4 * u64::from(FIXTURE_CB);
+                let val = f.hw.read_gr1_32(at);
+                f.hw.write_gr1_32(at, val);
+            } else {
+                let val = f.hw.read_cb_ttbr0(FIXTURE_CB);
+                f.hw.write_cb_64(FIXTURE_CB, offset, val);
+            }
+            if stopped {
+                detector_check!(f.expect_no_hazard(what));
+                f.hw.write_cb_32(FIXTURE_CB, 0x030, (1 << 23) | 16);
+            } else {
+                detector_check!(f.expect_hazard(what, "written while the bank is translating"));
+            }
+            f.hw.stage1_tlb.clear_hazard();
+        }
+    }
+
+    let l1 = f.alloc_table();
+    f.write(t[0], 1, make_table_entry(l1) | (1 << 61), 0);
+    detector_check!(f.expect_hazard("APTable set", "hierarchical attribute"));
+    f.write(t[0], 1, 0, 0);
+    f.clean(t[0]);
+    f.tlbi_asid();
+    f.sync();
+    f.hw.stage1_tlb.clear_hazard();
+    true
+}
+
+/// With output address size enforcement switched on, a page whose output address does not fit
+/// the configured size is an address size fault.
+fn detector_output_address_size() -> bool {
+    let Some(mut f) = DetectorFixture::new() else {
+        return false;
+    };
+    f.hw.reset_with_config(SimHardwareConfig {
+        enforce_tcr2_fields: true,
+        ..SimHardwareConfig::default()
+    });
+    let t = [f.alloc_table(), f.alloc_table(), f.alloc_table(), f.alloc_table()];
+    f.write(t[3], 0, make_page_entry(0x1_0000_0000, IOMMU_FLAG_PERM_READ), 3);
+    f.clean(t[3]);
+    for level in (0..3usize).rev() {
+        f.write(t[level], 0, make_table_entry(t[level + 1]), level as u32);
+        f.clean(t[level]);
+    }
+    f.enable_context(t[0]);
+    f.hw.write_cb_32(FIXTURE_CB, 0x010, FIXTURE_TCR2 & !0x7); // TCR2.PASize = 32 bits
+    detector_check!(
+        f.translate(0x40, IOMMU_FLAG_PERM_READ).fault == DmaFaultType::AddressSizeFault
+    );
+    f.hw.write_cb_32(FIXTURE_CB, 0x010, FIXTURE_TCR2); // TCR2.PASize = 48 bits
+    detector_check!(f.translate(0x40, IOMMU_FLAG_PERM_READ).is_ok());
+    true
+}
+
+/// `TCR.A1` selects the ASID from `TTBR1`. A driver which leaves it set while giving every
+/// context the same `TTBR1` ASID makes all contexts share one ASID, and its invalidations (which
+/// name the `TTBR0` ASID) remove nothing.
+fn detector_asid_selected_from_ttbr1() -> bool {
+    let Some((mut f, t)) = fixture_with_one_mapping() else {
+        return false;
+    };
+    // Move the context onto the TTBR1 ASID. Nothing was invalidated, so the entries loaded
+    // under the old ASID are now stale.
+    f.hw.write_cb_64(FIXTURE_CB, 0x028, 0xffffu64 << 48); // TTBR1: ASID 0xffff
+    f.hw.write_cb_32(FIXTURE_CB, 0x030, (1 << 23) | (1 << 22) | 16); // TCR: EPD1, A1, T0SZ
+    detector_check!(!f.hw.verify_quiescent());
+    detector_check!(f.expect_hazard("ASID changed under live entries", "Stale cached descriptor"));
+
+    // An unmap which invalidates by the TTBR0 ASID does not reach the entry tagged 0xffff.
+    f.write(t[3], 0, 0, 3);
+    f.clean(t[3]);
+    f.tlbi_va(0);
+    f.sync();
+    detector_check!(f.translate(0x40, IOMMU_FLAG_PERM_READ).fault == DmaFaultType::StaleTlbHit);
+    detector_check!(f.expect_hazard("TLBI names the wrong ASID", "Stale PWC/IOTLB hit"));
+    true
+}
+
+/// With `TCR2` enforcement on and `TCR2.AS == 0`, ASIDs are 8 bits wide: an invalidation which
+/// names a 16-bit ASID is malformed.
+fn detector_asid_width() -> bool {
+    let Some(mut f) = DetectorFixture::new() else {
+        return false;
+    };
+    f.hw.reset_with_config(SimHardwareConfig {
+        enforce_tcr2_fields: true,
+        ..SimHardwareConfig::default()
+    });
+    let root = f.alloc_table();
+    f.enable_context(root);
+    f.hw.write_cb_32(FIXTURE_CB, 0x010, FIXTURE_TCR2 & !(1 << 4)); // TCR2.AS = 0
+    f.tlbi_asid();
+    f.sync();
+    detector_check!(
+        f.expect_hazard("16-bit ASID with AS == 0", "upper 8 bits must be written as 0")
+    );
+    f.hw.write_cb_32(FIXTURE_CB, 0x010, FIXTURE_TCR2); // TCR2.AS = 1
+    // (This fixture pokes `TCR2` of a bank which is in use, which is reported in its own
+    // right. That is not what is being looked at here.)
+    f.hw.stage1_tlb.clear_hazard();
+    f.tlbi_asid();
+    f.sync();
+    detector_check!(f.expect_no_hazard("16-bit ASID with AS == 1"));
+    true
+}
+
+/// Routing states which exist only between two register writes, or which let a stream bypass
+/// translation in enforced mode.
+fn detector_transient_misrouting() -> bool {
+    let Some((mut f, _t)) = fixture_with_one_mapping() else {
+        return false;
+    };
+    detector_check!(f.expect_no_hazard("correct routing"));
+
+    // A second match register is made valid while its S2CR still holds a bypass type.
+    f.hw.write_gr0_32(0xc04, 1 << 16); // S2CR1: TYPE = bypass (stale)
+    f.hw.write_gr0_32(0x804, (1 << 31) | 0x20); // SMR1: valid, stream 0x20
+    detector_check!(f.expect_hazard("SMR valid before S2CR", "bypass-type S2CR"));
+    f.hw.write_gr0_32(0x804, 0);
+    f.hw.stage1_tlb.clear_hazard();
+
+    // Two valid match registers match the same stream.
+    f.hw.write_gr0_32(0xc04, (2 << 24) | FIXTURE_CB);
+    f.hw.write_gr0_32(0x804, (1 << 31) | (FIXTURE_SID as u32));
+    detector_check!(f.expect_hazard("overlapping SMRs", "match a common stream ID"));
+    f.hw.write_gr0_32(0x804, 0);
+    f.hw.stage1_tlb.clear_hazard();
+
+    // The context's MMU is switched off while a stream is still routed to it.
+    f.hw.write_cb_32(FIXTURE_CB, 0x000, 0);
+    detector_check!(f.expect_hazard("SCTLR.M cleared under a live stream", "SCTLR.M is 0"));
+    f.hw.write_cb_32(FIXTURE_CB, 0x000, 1);
+    f.hw.stage1_tlb.clear_hazard();
+
+    // Unmatched streams are allowed to bypass.
+    f.hw.write_gr0_32(0x000, 0);
+    detector_check!(f.expect_hazard("USFCFG clear", "USFCFG == 0"));
+    f.hw.write_gr0_32(0x000, 1 << 10);
+    f.hw.stage1_tlb.clear_hazard();
+    true
+}
+
+/// The driver writes a register the model does not implement, or writes half of a 64-bit
+/// register.
+fn detector_unmodelled_register_access() -> bool {
+    let Some((mut f, t)) = fixture_with_one_mapping() else {
+        return false;
+    };
+    f.hw.write_cb_32(FIXTURE_CB, 0x008, 1); // RESUME: not modelled
+    detector_check!(
+        f.expect_hazard("unmodelled context bank write", "unmodelled context bank register")
+    );
+    f.hw.write_cb_32(FIXTURE_CB, 0x020, t[0] as u32); // low half of TTBR0
+    detector_check!(f.expect_hazard("half of TTBR0", "32-bit write to 64-bit"));
+    f.hw.write_gr0_32(0x064, 0); // TLBIVMID: not modelled
+    detector_check!(f.expect_hazard("unmodelled GR0 write", "unmodelled GR0 register"));
+    f.hw.write_gr0_32(0x800 + 4 * 100, 1 << 31); // SMR100, beyond NUMSMRG
+    detector_check!(f.expect_hazard("SMR beyond NUMSMRG", "beyond NUMSMRG"));
+    true
+}
+
+/// A table is unlinked after a "last level only" invalidation. That discards the leaf entry but
+/// not the walk-cache entry which points at the table, so freeing the table is premature.
+fn detector_leaf_only_invalidation_keeps_walk_cache() -> bool {
+    let Some((mut f, t)) = fixture_with_one_mapping() else {
+        return false;
+    };
+    f.write(t[3], 0, 0, 3);
+    f.clean(t[3]);
+    f.write(t[2], 0, 0, 2);
+    f.clean(t[2]);
+    f.tlbi_va_leaf(0);
+    f.sync();
+    // The walk still goes through the cached level 2 descriptor.
+    detector_check!(f.translate(0x40, IOMMU_FLAG_PERM_READ).fault == DmaFaultType::StaleTlbHit);
+    detector_check!(f.expect_hazard("leaf-only invalidation: translate", "Stale PWC/IOTLB hit"));
+    f.free(t[3]);
+    detector_check!(
+        f.expect_hazard("leaf-only invalidation then table free", "Premature page-table free")
+    );
+    true
+}
+
+/// The root table of a translating context is returned to the PMM.
+fn detector_free_of_active_root() -> bool {
+    let Some(mut f) = DetectorFixture::new() else {
+        return false;
+    };
+    let root = f.alloc_table();
+    f.enable_context(root);
+    f.free(root);
+    detector_check!(f.expect_hazard("active root freed", "installed as TTBR0"));
+    true
+}
+
+/// A stream is routed to a context bank which still has a posted, unsynced invalidation.
+fn detector_stream_enabled_with_unsynced_tlbi() -> bool {
+    let Some((mut f, _t)) = fixture_with_one_mapping() else {
+        return false;
+    };
+    f.tlbi_asid();
+    f.hw.write_gr0_32(0xc04, (2 << 24) | FIXTURE_CB); // S2CR1: translation, same context
+    f.hw.write_gr0_32(0x804, (1 << 31) | 0x20); // SMR1: valid, stream 0x20
+    detector_check!(f.expect_hazard("SMR valid with unsynced TLBI", "unsynchronized TLBI"));
+    f.hw.write_gr0_32(0x804, 0);
+    f.sync();
+    true
+}
+
+/// Descriptors the driver must never write: a hardware-writable leaf (`DBM`), a global leaf
+/// (`nG == 0`), a non-zero invalid descriptor, a block at an intermediate level, and a level 3
+/// descriptor without the page bit.
+fn detector_malformed_descriptors() -> bool {
+    let Some((mut f, t)) = fixture_with_one_mapping() else {
+        return false;
+    };
+    f.write(t[3], 1, make_page_entry(0x9000_0000, IOMMU_FLAG_PERM_READ) | (1 << 51), 3);
+    detector_check!(f.expect_hazard("DBM set", "DBM=1"));
+    f.write(t[3], 1, 0, 3);
+    f.hw.stage1_tlb.clear_hazard();
+
+    f.write(t[3], 1, make_page_entry(0x9000_0000, IOMMU_FLAG_PERM_READ) & !(1 << 11), 3);
+    detector_check!(f.expect_hazard("global leaf", "nG=0"));
+    f.write(t[3], 1, 0, 3);
+    f.hw.stage1_tlb.clear_hazard();
+
+    f.write(t[3], 2, 0x9000_0000, 3);
+    detector_check!(f.expect_hazard("non-zero invalid", "non-zero invalid descriptor"));
+    f.write(t[3], 2, 0, 3);
+
+    f.write(t[1], 1, 0x4000_0000 | (1 << 10) | 1, 1); // valid, bit 1 clear: a block
+    detector_check!(f.expect_hazard("block descriptor", "non-table descriptor"));
+    f.write(t[1], 1, 0, 1);
+    f.hw.stage1_tlb.clear_hazard();
+
+    f.write(t[3], 3, 0x9000_0000 | (1 << 10) | 1, 3); // valid, bit 1 clear at level 3
+    detector_check!(f.expect_hazard("level 3 without page bit", "missing PAGE_ENTRY_BIT"));
+    f.write(t[3], 3, 0, 3);
+    f.clean(t[1]);
+    f.clean(t[3]);
+    f.tlbi_asid();
+    f.sync();
+    f.hw.stage1_tlb.clear_hazard();
+    true
+}
+
+/// A register access to the first unimplemented context bank inside the aperture and past
+/// `mmio_size()`.
+fn detector_out_of_range_mmio() -> bool {
+    let Some(mut f) = DetectorFixture::new() else {
+        return false;
+    };
+    let unimpl_cb = 4096 * (16 + u64::from(DEFAULT_SIM_NUM_CB));
+    f.hw.write32(unimpl_cb, 1);
+    detector_check!(
+        f.expect_hazard("write to first unimplemented context bank", "out-of-range MMIO")
+    );
+    let _ = f.hw.read32(unimpl_cb);
+    detector_check!(
+        f.expect_hazard("read from first unimplemented context bank", "out-of-range MMIO")
+    );
+
+    let past_aperture = f.hw.mmio_size();
+    f.hw.write32(past_aperture, 1);
+    detector_check!(f.expect_hazard("write past mmio_size()", "out-of-range MMIO"));
+    let _ = f.hw.read32(past_aperture);
+    detector_check!(f.expect_hazard("read past mmio_size()", "out-of-range MMIO"));
+    true
+}
+
+/// A register access while the model has no power, and the two things which must be done
+/// before client transactions are enabled after a reset: every stream match register written,
+/// and every TLB entry invalidated.
+fn detector_power_and_reset_state() -> bool {
+    let Some(mut f) = DetectorFixture::new() else {
+        return false;
+    };
+    detector_check!(f.expect_no_hazard("powered"));
+    f.hw.power_off();
+    detector_check!(!f.hw.note_access(0x0, false));
+    detector_check!(f.expect_hazard("read without power", "was read while the SMMU had no power"));
+    detector_check!(!f.hw.note_access(0x0, true));
+    detector_check!(
+        f.expect_hazard("write without power", "was written while the SMMU had no power")
+    );
+    detector_check!(f.hw.off_access_count() == 2);
+
+    // Reset state: everything bypasses, and what is not reset is not zero.
+    f.hw.power_on();
+    detector_check!(f.hw.note_access(0x0, false));
+    detector_check!((f.hw.read_gr0_32(0x000) & 0x1) != 0);
+    detector_check!(f.hw.translate_dma(FIXTURE_SID, 0x1000, IOMMU_FLAG_PERM_READ).is_ok());
+    detector_check!((f.hw.read_gr0_32(0x800) & (1 << 31)) != 0);
+    detector_check!(f.hw.read_cb_32(FIXTURE_CB, 0x000) != 0);
+    detector_check!(f.expect_no_hazard("reset state, before anything is done to it"));
+
+    // Client transactions enabled straight away.
+    f.hw.write_gr0_32(0x000, 1 << 10);
+    detector_check!(f.hw.stage1_tlb.hazards().contains("before every TLB entry was invalidated"));
+    detector_check!(
+        f.expect_hazard("CLIENTPD cleared first", "still holds its UNKNOWN reset value")
+    );
+
+    // The stream match registers made harmless, but not the TLB.
+    f.hw.power_off();
+    f.hw.power_on();
+    for i in 0..DEFAULT_SIM_NUM_SMRG as u64 {
+        f.hw.write_gr0_32(0x800 + 4 * i, 0);
+        f.hw.write_gr0_32(0xc00 + 4 * i, 2 << 16);
+    }
+    f.hw.write_gr0_32(0x000, 1 << 10);
+    detector_check!(!f.hw.stage1_tlb.hazards().contains("UNKNOWN reset value"));
+    detector_check!(
+        f.expect_hazard("TLB not invalidated", "before every TLB entry was invalidated")
+    );
+
+    // Both, in the right order: clean, and nothing gets through.
+    f.hw.power_off();
+    f.hw.power_on();
+    for i in 0..DEFAULT_SIM_NUM_SMRG as u64 {
+        f.hw.write_gr0_32(0x800 + 4 * i, 0);
+        f.hw.write_gr0_32(0xc00 + 4 * i, 2 << 16);
+    }
+    // The context banks came up enabled, with translation table bases which point nowhere.
+    for cb in 0..DEFAULT_SIM_NUM_CB {
+        f.hw.write_cb_32(cb, 0x000, 0);
+    }
+    f.hw.write_gr0_32(0x068, 0);
+    f.global_sync();
+    f.hw.write_gr0_32(0x000, 1 << 10);
+    detector_check!(f.expect_no_hazard("made safe in the right order"));
+    detector_check!(!f.hw.translate_dma(FIXTURE_SID, 0x1000, IOMMU_FLAG_PERM_READ).is_ok());
+
+    // A stream matched again after translation stopped, with the TLB left as it was.
+    f.hw.stop_translating();
+    f.hw.write_gr0_32(0x800, (1 << 31) | u32::from(FIXTURE_SID));
+    detector_check!(
+        f.expect_hazard("SMR valid with a stale TLB", "while the TLB holds unknown contents")
+    );
+    f.hw.write_gr0_32(0x800, 0);
+
+    // `TLBGSYNC` before `TLBIALLNSNH`: polling that sync to completion must NOT satisfy the
+    // required flush for `TLBIALLNSNH` posted after `TLBGSYNC`.
+    f.hw.write_gr0_32(0x070, 0); // TLBGSYNC (no TLBIALLNSNH posted yet)
+    f.hw.write_gr0_32(0x068, 0); // TLBIALLNSNH posted after TLBGSYNC
+    while f.hw.read_gr0_32(0x074) != 0 {} // poll first TLBGSYNC to completion
+    f.hw.write_gr0_32(0x800, (1 << 31) | u32::from(FIXTURE_SID));
+    detector_check!(f.expect_hazard(
+        "TLBGSYNC before TLBIALLNSNH does not clear tlb_unknown",
+        "while the TLB holds unknown contents"
+    ));
+    f.hw.write_gr0_32(0x800, 0);
+
+    // Now sync the posted `TLBIALLNSNH`: clears `tlb_unknown`.
+    f.global_sync();
+    f.hw.stage1_tlb.clear_hazard();
+    true
+}
+
+/// A fault handler which increments the `AtomicU32` pointed to by `cookie` and does nothing about
+/// the fault.
+extern "C" fn counting_irq_handler(cookie: *mut c_void) {
+    // SAFETY: `detector_interrupt_delivery` registers a live local `AtomicU32` and unregisters
+    // the handler via an RAII guard before returning.
+    unsafe { &*cookie.cast::<core::sync::atomic::AtomicU32>() }
+        .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+}
+
+/// A context fault is delivered only when `SCTLR.CFIE` is set and the vector is unmasked, it is
+/// delivered later if it was recorded while disabled, and a handler which leaves it asserted is
+/// reported.
+fn detector_interrupt_delivery() -> bool {
+    use core::sync::atomic::{AtomicU32, Ordering};
+    struct IrqGuard(u32);
+    impl Drop for IrqGuard {
+        fn drop(&mut self) {
+            let _ = SmmuEnv::mask_interrupt(self.0);
+            let _ = SmmuEnv::unregister_int_handler(self.0);
+        }
+    }
+
+    let Some((mut f, _t)) = fixture_with_one_mapping() else {
+        return false;
+    };
+    let vector = f.hw.base_context_irq_num() + FIXTURE_CB;
+    let irq_count = AtomicU32::new(0);
+    f.hw.activate();
+    // SAFETY: `irq_count` outlives `_irq_guard`, which masks and unregisters `vector` on drop.
+    detector_check!(
+        unsafe {
+            SmmuEnv::register_int_handler(
+                vector,
+                (&raw const irq_count).cast_mut().cast::<c_void>(),
+                counting_irq_handler,
+            )
+        }
+        .is_ok()
+    );
+    let _irq_guard = IrqGuard(vector);
+
+    // A translation fault with the interrupt disabled and masked: recorded, not delivered.
+    let (res, serviced) = f.hw.device_access(FIXTURE_SID, 0x10_0000, IOMMU_FLAG_PERM_READ);
+    detector_check!(res.fault == DmaFaultType::TranslationFault);
+    detector_check!(serviced.contexts == 0);
+    detector_check!(f.hw.read_cb_fsr(FIXTURE_CB) == (1 << 1));
+    detector_check!(irq_count.load(Ordering::Relaxed) == 0);
+
+    // Enabled but still masked: not delivered.
+    f.hw.write_cb_32(FIXTURE_CB, 0x000, (1 << 6) | 1);
+    detector_check!(f.hw.service_pending_interrupts().contexts == 0);
+
+    // Unmasked: the fault recorded earlier is delivered now. The handler does not clear it, so
+    // it would fire again at once.
+    detector_check!(SmmuEnv::unmask_interrupt(vector).is_ok());
+    detector_check!(f.hw.service_pending_interrupts().contexts == (1 << FIXTURE_CB));
+    detector_check!(irq_count.load(Ordering::Relaxed) == 1);
+    detector_check!(f.expect_hazard("handler left the fault asserted", "still asserted"));
+
+    // A second fault while one is recorded sets MULTI and keeps the first syndrome.
+    let _ = f.hw.device_access(FIXTURE_SID, 0x20_0000, IOMMU_FLAG_PERM_READ);
+    detector_check!(f.hw.read_cb_fsr(FIXTURE_CB) == ((1 << 31) | (1 << 1)));
+    f.hw.stage1_tlb.clear_hazard();
+
+    // Clearing the status (write one to clear) deasserts it.
+    f.hw.write_cb_32(FIXTURE_CB, 0x058, u32::MAX);
+    detector_check!(f.hw.service_pending_interrupts().contexts == 0);
+    detector_check!(SmmuEnv::mask_interrupt(vector).is_ok());
+    detector_check!(f.expect_no_hazard("status cleared"));
+    true
+}
+
+/// The abstract specification and the hardware model disagree about a mapping, and the
+/// specification is told about a mapping which overlaps a live one.
+fn harness_detects_spec_mismatch() -> bool {
+    let mut h = match RustSmmuV2Harness::new_default() {
+        Ok(h) => h,
+        Err(status) => {
+            debug::dprintf!(INFO, "DETECTOR SELF-TEST FAILURE: new_default failed: {:?}\n", status);
+            return false;
+        }
+    };
+    h.reset_default("enforced");
+    detector_check!(h.create_smmu().is_ok());
+    let bti = match h.create_bti(0x0031) {
+        Ok(bti) => bti,
+        Err(status) => {
+            debug::dprintf!(INFO, "DETECTOR SELF-TEST FAILURE: create_bti failed: {:?}\n", status);
+            return false;
+        }
+    };
+    let pmt = match h.bti_map_contiguous(
+        bti,
+        0xa000_0000,
+        4,
+        0,
+        4 * PAGE_SIZE,
+        IOMMU_FLAG_PERM_READ,
+        true,
+    ) {
+        Ok(pmt) => pmt,
+        Err(status) => {
+            debug::dprintf!(
+                INFO,
+                "DETECTOR SELF-TEST FAILURE: bti_map_contiguous failed: {:?}\n",
+                status
+            );
+            return false;
+        }
+    };
+    detector_check!(h.verify_invariants());
+    let iova = h.spec.pmt(pmt.0).iova_base;
+
+    // Tell the specification the mapping targets different memory than the driver mapped.
+    h.spec.on_pmt_mapped_contiguous(
+        pmt.0,
+        bti.0,
+        iova,
+        0xb000_0000,
+        4 * PAGE_SIZE,
+        IOMMU_FLAG_PERM_READ,
+    );
+    detector_check!(!h.verify_invariants());
+    h.spec.on_pmt_mapped_contiguous(
+        pmt.0,
+        bti.0,
+        iova,
+        0xa000_0000,
+        4 * PAGE_SIZE,
+        IOMMU_FLAG_PERM_READ,
+    );
+    detector_check!(h.verify_invariants());
+
+    // Tell the specification the driver handed out a range overlapping the live mapping.
+    h.spec.on_pmt_mapped_contiguous(
+        pmt.0 + 1,
+        bti.0,
+        iova + PAGE_SIZE,
+        0xc000_0000,
+        PAGE_SIZE,
+        IOMMU_FLAG_PERM_READ,
+    );
+    detector_check!(h.spec.violated());
+    detector_check!(!h.verify_invariants());
+
+    h.pmt_unpin_and_drop(pmt);
+    h.drop_bti(bti);
+    h.destroy_smmu();
+    true
+}
+
+/// A table is zero-filled in bulk rather than descriptor by descriptor. The model sees one clear
+/// for each descriptor which was not already zero.
+fn detector_bulk_zero_is_observed() -> bool {
+    let Some((mut f, t)) = fixture_with_one_mapping() else {
+        return false;
+    };
+    f.write(t[3], 7, make_page_entry(0x9000_0000, IOMMU_FLAG_PERM_READ), 3);
+    f.write(t[3], 9, make_page_entry(0xa000_0000, IOMMU_FLAG_PERM_READ), 3);
+    let before = f.hw.stage1_tlb.descriptor_write_count();
+    // SAFETY: `t[3]` is a table page owned by the fixture.
+    unsafe {
+        zero_table_page(SmmuEnv::paddr_to_physmap(t[3]));
+    }
+    // Three descriptors were valid: index 0 (from the fixture), 7 and 9.
+    detector_check!(f.hw.stage1_tlb.descriptor_write_count() == before + 3);
+    detector_check!(f.expect_no_hazard("bulk zero"));
+    f.clean(t[3]);
+    f.tlbi_asid();
+    f.sync();
+    detector_check!(f.hw.verify_quiescent());
+    true
+}
+
+/// `TLBIALLH` (`0x06c`) flushes Hyp entries only and leaves Non-secure non-Hyp stage-1 entries
+/// cached, `STLBIALL` (`0x060`) is rejected as Secure-only, and `TLBIALLNSNH` (`0x068`) flushes
+/// the Non-secure non-Hyp TLB cleanly.
+fn detector_tlbiallh_and_stlbiall_do_not_flush_nsnh() -> bool {
+    let Some((mut f, t)) = fixture_with_one_mapping() else {
+        return false;
+    };
+    detector_check!(f.translate(0x40, IOMMU_FLAG_PERM_READ).is_ok());
+
+    // Clear the leaf in PoC DRAM, then write `TLBIALLH` + `sTLBGSYNC`: the NSNH leaf stays cached.
+    f.write(t[3], 0, 0, 3);
+    f.clean(t[3]);
+    f.hw.write_gr0_32(0x06c, 0);
+    f.global_sync();
+    let res = f.translate(0x40, IOMMU_FLAG_PERM_READ);
+    detector_check!(res.fault == DmaFaultType::StaleTlbHit);
+    detector_check!(f.expect_hazard("TLBIALLH leaves NSNH leaf cached", "Stale PWC/IOTLB hit"));
+
+    // Writing `STLBIALL` from Non-secure software is unmodelled/Secure-only.
+    f.hw.write_gr0_32(0x060, 0);
+    detector_check!(f.expect_hazard("STLBIALL is Secure-only", "STLBIALL"));
+
+    // `TLBIALLNSNH` + `sTLBGSYNC` flushes the stale NSNH leaf cleanly.
+    f.hw.write_gr0_32(0x068, 0);
+    f.global_sync();
+    detector_check!(!f.translate(0x40, IOMMU_FLAG_PERM_READ).is_ok());
+    detector_check!(f.hw.verify_quiescent());
+    detector_check!(f.expect_no_hazard("TLBIALLNSNH flushed NSNH leaf"));
+    true
+}
+
+/// The hardware model's detector and harness self-tests, as `(name, test)` pairs. Detector
+/// entries drive the model directly (no driver), make one deliberate mistake, and check that it
+/// is reported; `harness_*` entries also instantiate a driver and touch process-wide driver
+/// state.
+pub const MODEL_DETECTOR_SELF_TESTS: &[(&str, fn() -> bool)] = &[
+    ("BulkZeroIsObserved", detector_bulk_zero_is_observed),
+    ("TlbiallhAndStlbiallDoNotFlushNsnh", detector_tlbiallh_and_stlbiall_do_not_flush_nsnh),
+    ("FreeOfActiveRoot", detector_free_of_active_root),
+    ("StreamEnabledWithUnsyncedTlbi", detector_stream_enabled_with_unsynced_tlbi),
+    ("MalformedDescriptors", detector_malformed_descriptors),
+    ("OutOfRangeMmio", detector_out_of_range_mmio),
+    ("PowerAndResetState", detector_power_and_reset_state),
+    ("InterruptDelivery", detector_interrupt_delivery),
+    ("HarnessDetectsSpecMismatch", harness_detects_spec_mismatch),
+    ("UnmodelledRegisterAccess", detector_unmodelled_register_access),
+    ("LeafOnlyInvalidationKeepsWalkCache", detector_leaf_only_invalidation_keeps_walk_cache),
+    ("TransientMisrouting", detector_transient_misrouting),
+    ("AsidSelectedFromTtbr1", detector_asid_selected_from_ttbr1),
+    ("AsidWidth", detector_asid_width),
+    ("PrivilegeOverrideIsModelled", detector_privilege_override_is_modelled),
+    ("ContextNotStage1", detector_context_not_stage1),
+    ("UnsupportedContextConfig", detector_unsupported_context_config),
+    ("OutputAddressSize", detector_output_address_size),
+    ("WrongLevelClaimed", detector_wrong_level_claimed),
+    ("SyncOnWrongContextBank", detector_sync_on_wrong_context_bank),
+    ("SyncNotAwaited", detector_sync_not_awaited),
+    ("StaleEntryAtQuiescence", detector_stale_entry_at_quiescence),
+    ("WrittenThenClearedWithoutTlbi", detector_written_then_cleared_without_tlbi),
+    ("TableFreedWhileInWalkCache", detector_table_freed_while_in_walk_cache),
+    ("WalkReachesUnallocatedTable", detector_walk_reaches_unallocated_table),
+    ("TableReplacedWithoutTlbi", detector_table_replaced_without_tlbi),
+    ("StaleLeafHit", detector_stale_leaf_hit),
+    ("MissingCleanBeforeSync", detector_missing_clean_before_sync),
+];
