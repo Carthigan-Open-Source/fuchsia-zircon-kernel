@@ -1006,9 +1006,10 @@ pub unsafe fn psci_system_suspend() -> Result<(), Status> {
     }
 }
 
-/// If not null, the `fn() -> u64` that [`psci_cpu_off_resumable`] calls instead of the firmware.
+/// If not null, the `fn() -> Option<u64>` that [`psci_cpu_off_resumable`] calls where it would
+/// call the firmware.
 ///
-/// Safety invariant: only ever holds null or a pointer cast from a `fn() -> u64`.
+/// Safety invariant: only ever holds null or a pointer cast from a `fn() -> Option<u64>`.
 #[cfg(ktest)]
 static FAKE_CPU_OFF_FOR_TEST: AtomicPtr<()> = AtomicPtr::new(core::ptr::null_mut());
 
@@ -1017,25 +1018,31 @@ static FAKE_CPU_OFF_FOR_TEST: AtomicPtr<()> = AtomicPtr::new(core::ptr::null_mut
 pub const PSCI_DENIED_IN_W0: u64 = PSCI_DENIED as u32 as u64;
 
 /// Makes later [`psci_cpu_off_resumable`] calls call `fake` where they would issue PSCI CPU_OFF,
-/// and take what it returns as the value the firmware returned in X0, or stops doing so if `fake`
-/// is `None`. The firmware is not called, so the CPU stays on. `fake` runs on the CPU that would
-/// have powered off, with interrupts disabled.
+/// or stops doing so if `fake` is `None`. `fake` runs on the CPU that would have powered off, with
+/// interrupts disabled. If it returns `Some`, the value is taken as the one the firmware returned
+/// in X0, and the firmware is not called, so the CPU stays on. If it returns `None`, the CPU_OFF
+/// goes to the firmware after all.
 ///
 /// No firmware we test on fails CPU_OFF, so this is how tests reach the code that handles a
 /// CPU_OFF that returns.
 #[cfg(ktest)]
-pub fn psci_fake_cpu_off_for_test(fake: Option<fn() -> u64>) {
+pub fn psci_fake_cpu_off_for_test(fake: Option<fn() -> Option<u64>>) {
     let fake = fake.map_or(core::ptr::null_mut(), |fake| fake as *mut ());
     FAKE_CPU_OFF_FOR_TEST.store(fake, Ordering::SeqCst);
 }
 
 /// Stands in for the PSCI conduit while a fake CPU_OFF is set.
+///
+/// # Safety
+///
+/// Must only be called as the conduit of the CPU_OFF that [`psci_cpu_off_resumable`] issues, with
+/// its requirements met.
 #[cfg(ktest)]
 unsafe extern "C" fn fake_cpu_off_call_for_test(
     function: u32,
-    _arg0: u64,
-    _arg1: u64,
-    _arg2: u64,
+    arg0: u64,
+    arg1: u64,
+    arg2: u64,
 ) -> u64 {
     debug_assert!(function == PSCI64_CPU_OFF);
     let fake = FAKE_CPU_OFF_FOR_TEST.load(Ordering::SeqCst);
@@ -1044,9 +1051,16 @@ unsafe extern "C" fn fake_cpu_off_call_for_test(
         return PSCI_DENIED_IN_W0;
     }
     // SAFETY: By `FAKE_CPU_OFF_FOR_TEST`'s safety invariant, a non-null value was cast from a
-    // `fn() -> u64`.
-    let fake = unsafe { core::mem::transmute::<*mut (), fn() -> u64>(fake) };
-    fake()
+    // `fn() -> Option<u64>`.
+    let fake = unsafe { core::mem::transmute::<*mut (), fn() -> Option<u64>>(fake) };
+    match fake() {
+        Some(x0) => x0,
+        // SAFETY: The caller guarantees that this is the CPU_OFF of `psci_cpu_off_resumable`
+        // with its requirements met, which make it safe for the firmware to execute. If this CPU
+        // powers off, it later resumes from the context that `psci_do_cpu_off` saved, without
+        // returning here.
+        None => unsafe { do_psci_call(function, arg0, arg1, arg2) },
+    }
 }
 
 /// Saves the calling CPU's register state in `context`, then powers the calling CPU off with
@@ -1108,7 +1122,8 @@ pub unsafe fn psci_cpu_off_resumable(context: *mut PsciCpuResumeContext) -> Resu
     );
     // SAFETY: The caller meets `psci_cpu_off_resumable`'s requirements, which include those on
     // `context` and on any CPU_ON for this CPU. `psci_call` is the conduit `psci_init` selected
-    // (the caller guarantees that it ran), or in tests a function that just returns.
+    // (the caller guarantees that it ran), or in tests a function that either returns or passes
+    // the call on to that conduit.
     let result = unsafe { psci_do_cpu_off(psci_call, context) };
 
     if result > 0 {
@@ -1537,8 +1552,8 @@ mod tests {
         ];
 
         static RAW_RESULT: AtomicU64 = AtomicU64::new(0);
-        fn fake_cpu_off() -> u64 {
-            RAW_RESULT.load(Ordering::SeqCst)
+        fn fake_cpu_off() -> Option<u64> {
+            Some(RAW_RESULT.load(Ordering::SeqCst))
         }
 
         psci_fake_cpu_off_for_test(Some(fake_cpu_off));

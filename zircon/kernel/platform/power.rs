@@ -694,13 +694,13 @@ pub unsafe fn platform_resume_off_cpu(cpu_id: cpu_num_t) -> Result<(), Status> {
 
 /// Makes later calls to [`platform_suspend_off_cpu`] fail with `Status::ACCESS_DENIED` where they
 /// would power the CPU off, as if the platform had refused, or stops doing so if `before_refusing`
-/// is `None`. `before_refusing` runs at the point where the CPU would have powered off, on that
-/// CPU, with interrupts disabled. Has no effect on platforms that do not support
-/// [`platform_suspend_off_cpu`].
+/// is `None`. `before_refusing` runs at the point where the CPU would power off, on that CPU, with
+/// interrupts disabled, and returns whether to refuse: if it returns false, the CPU powers off
+/// after all. Has no effect on platforms that do not support [`platform_suspend_off_cpu`].
 ///
 /// For tests only: no firmware we test on refuses to power a CPU off.
 #[cfg(ktest)]
-pub fn platform_suspend_off_cpu_refuse_for_testing(before_refusing: Option<fn()>) {
+pub fn platform_suspend_off_cpu_refuse_for_testing(before_refusing: Option<fn() -> bool>) {
     #[cfg(target_arch = "aarch64")]
     {
         crate::generic_arm::platform_suspend_off_cpu_refuse_for_testing(before_refusing);

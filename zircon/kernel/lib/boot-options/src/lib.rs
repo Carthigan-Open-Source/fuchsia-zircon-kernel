@@ -910,6 +910,23 @@ pub struct BootOptions {
     #[option("kernel.power.cpu-idle")]
     pub power_cpu_idle: bool,
 
+    /// Controls whether a deep system suspend (`zx_system_suspend_enter` with
+    /// `ZX_SYSTEM_SUSPEND_OPTION_DEEP`) powers the secondary CPUs off in place with
+    /// their state kept.
+    ///
+    /// When false (the default), deep suspend takes each secondary CPU offline before
+    /// the system suspends, and boots it from scratch on resume.
+    ///
+    /// When true, deep suspend instead powers each secondary CPU off in place, with its
+    /// state kept, and resumes it from where it left off. This only applies when the
+    /// platform supports powering a CPU off this way. Otherwise the option has no
+    /// effect.
+    ///
+    /// This option is temporary. It will be removed, together with the path that
+    /// takes CPUs offline, once powering CPUs off in place has proven itself.
+    #[option("kernel.power.deep-suspend-keep-cpu-state")]
+    pub power_deep_suspend_keep_cpu_state: bool,
+
     /// Minimum duration, in microseconds, that a power domain's clamped demand must remain
     /// below the preceding OPP before RPPM scales the domain down. Upward OPP transitions and
     /// explicit rate limit changes still take effect immediately. Set to 0 to disable down-scale

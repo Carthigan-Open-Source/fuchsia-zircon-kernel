@@ -1076,7 +1076,7 @@ mod tests {
         let active_before = peek_active_mask();
 
         // No firmware we test on refuses CPU_OFF, so have the platform act as if it had.
-        platform_suspend_off_cpu_refuse_for_testing(Some(|| {}));
+        platform_suspend_off_cpu_refuse_for_testing(Some(|| true));
         let _stop_refusing = zr::defer(|| platform_suspend_off_cpu_refuse_for_testing(None));
 
         // Do it twice, to check that the first refusal left the CPU able to try again.
@@ -1314,8 +1314,8 @@ mod tests {
             return true;
         }
 
-        /// Runs on the target at the point where it would power off.
-        fn hold_at_cpu_off() {
+        /// Runs on the target at the point where it would power off, and then refuses it.
+        fn hold_at_cpu_off() -> bool {
             HOLD_AT_CPU_OFF_REACHED.store(true, Ordering::Release);
             while !HOLD_AT_CPU_OFF_RELEASE.load(Ordering::Acquire) {
                 libarch::r#yield();
@@ -1325,6 +1325,7 @@ mod tests {
             while current_mono_time() < deadline {
                 libarch::r#yield();
             }
+            true
         }
 
         /// Suspends the CPU it runs on until told to stop.

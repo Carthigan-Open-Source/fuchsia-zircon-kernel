@@ -49,8 +49,8 @@ use crate::kernel::thread::{
 };
 use crate::kernel::timer::NextTimerDeadline;
 use crate::kernel::types::{
-    BOOT_CPU_ID, INVALID_CPU, cpu_mask_t, cpu_num_t, cpu_num_to_mask, highest_cpu_set,
-    is_valid_cpu_num,
+    AtomicCpuMask, BOOT_CPU_ID, INVALID_CPU, cpu_mask_t, cpu_num_t, cpu_num_to_mask,
+    highest_cpu_set, is_valid_cpu_num,
 };
 use crate::kernel::wait_queue::Interruptible;
 use crate::ksync_kernel::{KSpinlock, NoIrqSavePolicy, TrackedSpinlock};
@@ -59,8 +59,10 @@ use crate::platform_rs::power::{
     CpuIdleError, CpuIdleOutcome, PlatformAllowDomainPowerDown, PreparedCpuIdle,
     platform_arm_idle_wakeup_timer, platform_disarm_idle_wakeup_timer, platform_enter_cpu_idle,
     platform_get_cpu_state, platform_init_idle_wakeup_timer, platform_is_idle_state_supported,
-    platform_prepare_cpu_idle, platform_supports_cpu_idle, platform_supports_suspend_cpu,
-    platform_supports_suspend_system, platform_suspend_cpu, platform_suspend_system,
+    platform_prepare_cpu_idle, platform_resume_off_cpu, platform_supports_cpu_idle,
+    platform_supports_suspend_cpu, platform_supports_suspend_off_cpu,
+    platform_supports_suspend_system, platform_suspend_cpu, platform_suspend_off_cpu,
+    platform_suspend_system,
 };
 #[cfg(console_enabled)]
 use crate::platform_rs::timer::zx_nsec;
@@ -1105,13 +1107,28 @@ enum SuspendMode<'a> {
     ///
     /// Carries proof that [`mp::HotplugLock`] is held across the entire operation.
     System(&'a LockToken<'a, mp::HotplugLock>),
+    /// Like [`Self::System`], but power the active non-boot CPUs off with their state kept (see
+    /// `platform_suspend_off_cpu`) instead of taking them offline, and resume them from where
+    /// they left off instead of booting them from scratch. Selected by the
+    /// `kernel.power.deep-suspend-keep-cpu-state` boot option.
+    ///
+    /// Carries proof that [`mp::HotplugLock`] is held across the entire operation, so that no CPU
+    /// is hotplugged or unplugged meanwhile.
+    SystemKeepCpuState(&'a LockToken<'a, mp::HotplugLock>),
 }
 
 impl SuspendMode<'_> {
-    /// Returns `true` if `self` is [`Self::System`].
+    /// Returns `true` if `self` suspends the whole system, i.e. is [`Self::System`] or
+    /// [`Self::SystemKeepCpuState`].
     #[inline]
     const fn is_system(self) -> bool {
-        matches!(self, Self::System(_))
+        matches!(self, Self::System(_) | Self::SystemKeepCpuState(_))
+    }
+
+    /// Returns `true` if `self` is [`Self::SystemKeepCpuState`].
+    #[inline]
+    const fn keeps_cpu_state(self) -> bool {
+        matches!(self, Self::SystemKeepCpuState(_))
     }
 }
 
@@ -1142,6 +1159,8 @@ impl StateMachine {
     const SUSPEND: Self = Self { current: State::Suspend, target: State::Suspend };
     /// Shorthand expression for `(Suspend, Wakeup)`.
     const SUSPEND_TO_WAKEUP: Self = Self { current: State::Suspend, target: State::Wakeup };
+    /// Shorthand expression for `(Suspend, Active)`.
+    const SUSPEND_TO_ACTIVE: Self = Self { current: State::Suspend, target: State::Active };
 
     /// Encodes `(current, target)` into a native-endian `u16` matching `struct StateMachine`.
     #[inline]
@@ -1275,6 +1294,32 @@ static SYSTEM_SUSPEND_STATE: AtomicU64 = AtomicU64::new(SYSTEM_SUSPEND_STATE_ACT
 /// failure does not prevent it from suspending. Accesses are ordered with respect to the boot
 /// CPU's transitions by `state`.
 static SYSTEM_SUSPEND_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+/// The non-boot CPUs whose idle/power threads should power the CPU off with its state kept (see
+/// `platform_suspend_off_cpu`), rather than suspend it, when they are in the `Suspend` state.
+///
+/// Set by `suspend_all_active` in [`SuspendMode::SystemKeepCpuState`] (while holding
+/// `TransitionLock`) before it transitions those CPUs to `Suspend`, and cleared by it before it
+/// resumes them. A CPU clears its own bit if the platform refuses to power it off, so that it
+/// suspends normally instead of asking again.
+static SUSPEND_OFF_REQUESTED: AtomicCpuMask = AtomicCpuMask::new(0);
+
+/// The CPUs that were asked to power off (see [`SUSPEND_OFF_REQUESTED`]) and were refused by the
+/// platform. Lets `suspend_all_active` stop waiting for a CPU that will never be reported as off,
+/// and abort.
+static SUSPEND_OFF_REFUSED: AtomicCpuMask = AtomicCpuMask::new(0);
+
+// The number of times a CPU powered off with its state kept and was resumed. Each CPU counts its
+// own in its slot.
+define_kcounter!(
+    COUNTER_SUSPEND_KEEP_CPU_STATE_CPU_RESUMED,
+    "suspend.keep_cpu_state.cpu_resumed",
+    Sum
+);
+
+// The number of `SuspendMode::SystemKeepCpuState` suspend attempts that were aborted because a CPU
+// could not be confirmed off.
+define_kcounter!(COUNTER_SUSPEND_KEEP_CPU_STATE_ABORTED, "suspend.keep_cpu_state.aborted", Sum);
 
 /// A timer on the boot timeline used to resume the system at the given boot time if no other wake
 /// events occur by then.
@@ -1815,7 +1860,8 @@ impl IdlePowerThread {
                     // `Relaxed` load suffices because `SYSTEM_SUSPEND_REQUESTED` writes are
                     // ordered before the boot CPU's `state` transition to `Suspend` (`AcqRel`).
                     if cpu_num == BOOT_CPU_ID && SYSTEM_SUSPEND_REQUESTED.load(Ordering::Relaxed) {
-                        // `suspend_system` has taken all other CPUs offline. Suspend the whole
+                        // `suspend_system` has powered off all other active CPUs (either by taking
+                        // them offline or by powering them off in place). Suspend the whole
                         // system.
                         // SAFETY: Called on the kernel-only boot CPU idle/power thread (no user
                         // `VmAspace` attached) with interrupts and preemption disabled.
@@ -1832,6 +1878,52 @@ impl IdlePowerThread {
                             // `Relaxed` store suffices because only the boot CPU idle thread reads
                             // this flag during the current suspend cycle.
                             SYSTEM_SUSPEND_REQUESTED.store(false, Ordering::Relaxed);
+                        }
+                    } else if cpu_num != BOOT_CPU_ID
+                        && (SUSPEND_OFF_REQUESTED.load(Ordering::Acquire)
+                            & cpu_num_to_mask(cpu_num))
+                            != 0
+                    {
+                        // `suspend_all_active` asked this CPU to power off with its state kept.
+                        // If that works, this does not return until the boot CPU powers this CPU
+                        // back on, by which time it has also asked for `Active`, so the next
+                        // iteration of the loop makes the transition and reschedules. That
+                        // reschedule matters: a reschedule IPI sent while this CPU was off was
+                        // dropped.
+                        //
+                        // `platform_suspend_off_cpu` publishes this CPU's idle state itself, and
+                        // leaves the thread sampling session for as long as the CPU is off.
+                        // SAFETY: Called on a kernel-only idle/power thread pinned to this
+                        // non-boot CPU (no user `VmAspace` attached) with interrupts and
+                        // preemption disabled, outside of any `mp::sync_exec` task. Nothing unplugs
+                        // or starts this CPU until this returns: `suspend_all_active` holds
+                        // `HotplugLock` while it asks for this, and if it gives up waiting and
+                        // drops the lock while this CPU is still off, unplug refuses this CPU
+                        // because it is not online, and hotplug because it is still active.
+                        match unsafe { platform_suspend_off_cpu() } {
+                            Ok(()) => {
+                                COUNTER_SUSPEND_KEEP_CPU_STATE_CPU_RESUMED.add(1);
+                            }
+                            Err(err) => {
+                                core::hint::cold_path();
+                                // The platform refused, and the CPU is running as before. A
+                                // refusal is likely permanent, so do not ask again: clear the
+                                // request, so that this CPU suspends normally for the rest of this
+                                // suspend operation, and tell `suspend_all_active`, which aborts.
+                                //
+                                // Logging may pend a preemption (see the warning above), but that
+                                // is fine here since we will not power off during this iteration
+                                // of the loop.
+                                let cpu_mask = cpu_num_to_mask(cpu_num);
+                                SUSPEND_OFF_REQUESTED.fetch_and(!cpu_mask, Ordering::AcqRel);
+                                SUSPEND_OFF_REFUSED.fetch_or(cpu_mask, Ordering::Release);
+                                dprintf!(
+                                    INFO,
+                                    "CPU {}: platform_suspend_off_cpu failed: {}\n",
+                                    cpu_num,
+                                    err.into_raw(),
+                                );
+                            }
                         }
                     } else if platform_supports_suspend_cpu() {
                         // `platform_suspend_cpu` may power down the CPU and its enclosing domain;
@@ -2475,16 +2567,20 @@ impl IdlePowerThread {
     /// resume time.
     ///
     /// Similar to [`Self::transition_all_active_to_suspend`], except that rather than
-    /// transitioning the active non-boot CPUs to `Suspend`, transitions them to `Offline`
-    /// (powering them off). Once the platform has confirmed that every one of them has powered
-    /// off, the boot CPU is transitioned to `Suspend` and its idle/power thread suspends the
-    /// system with `platform_suspend_system`. If power off cannot be confirmed for every CPU, the
-    /// suspend operation is aborted. Upon resume, the non-boot CPUs which were taken offline are
-    /// brought back online. (If bringing a CPU back online fails, a `kernel_oops!` is logged and
-    /// that CPU remains `Offline` until explicitly transitioned to `Active`. Its timers are
-    /// migrated to the boot CPU, but its queued DPCs and pinned threads remain with it until it is
-    /// brought back online.) CPUs that are `Offline` before suspend will remain `Offline` after
-    /// resume until explicitly transitioned to `Active`.
+    /// transitioning the active non-boot CPUs to `Suspend`, powers them off: either by
+    /// transitioning them to `Offline`, or (when `kernel.power.deep-suspend-keep-cpu-state` is
+    /// enabled and the platform supports `platform_suspend_off_cpu`) by powering them off in place
+    /// with their state kept via [`Self::power_off_cpus_in_place`]. Once the platform has
+    /// confirmed that every one of them has powered off, the boot CPU is transitioned to `Suspend`
+    /// and its idle/power thread suspends the system with `platform_suspend_system`. If power off
+    /// cannot be confirmed for every CPU, the suspend operation is aborted. Upon resume, the
+    /// non-boot CPUs which were powered off are brought back online or resumed in place. (If
+    /// bringing an offline CPU back online fails, a `kernel_oops!` is logged and that CPU remains
+    /// `Offline` until explicitly transitioned to `Active`; its timers are migrated to the boot
+    /// CPU, while its queued DPCs and pinned threads remain with it until it is brought back
+    /// online. If resuming a CPU powered off in place fails, a `kernel_oops!` is logged and it
+    /// remains powered off while still active in the scheduler.) CPUs that are `Offline` before
+    /// suspend will remain `Offline` after resume until explicitly transitioned to `Active`.
     ///
     /// If the platform does not support system suspend, or cannot report CPU power state (see
     /// `platform_get_cpu_state`), this behaves like [`Self::transition_all_active_to_suspend`].
@@ -2513,12 +2609,345 @@ impl IdlePowerThread {
             Self::suspend_all_active(
                 resume_at,
                 if supports_system && can_confirm_power_off {
-                    SuspendMode::System(hotplug_guard.token())
+                    Self::system_suspend_mode(hotplug_guard.token())
                 } else {
                     SuspendMode::Cpu
                 },
             )
         }
+    }
+
+    /// Returns the mode in which to suspend the whole system: [`SuspendMode::SystemKeepCpuState`]
+    /// if the `kernel.power.deep-suspend-keep-cpu-state` boot option asks for it and the platform
+    /// can power a CPU off with its state kept, otherwise [`SuspendMode::System`].
+    fn system_suspend_mode<'a>(
+        hotplug_token: &'a LockToken<'a, mp::HotplugLock>,
+    ) -> SuspendMode<'a> {
+        if BootOptions::get().power_deep_suspend_keep_cpu_state
+            && platform_supports_suspend_off_cpu()
+        {
+            SuspendMode::SystemKeepCpuState(hotplug_token)
+        } else {
+            SuspendMode::System(hotplug_token)
+        }
+    }
+
+    /// Powers the non-boot CPUs in `cpus` off with their state kept, for
+    /// [`SuspendMode::SystemKeepCpuState`], and waits until `timeout_at` for the platform to
+    /// report each of them as off.
+    ///
+    /// Returns the CPUs that were moved towards `Suspend`, all of which the caller must pass to
+    /// [`Self::resume_cpus_in_place`] whatever the result, and `Ok(())` if every CPU in `cpus` was
+    /// confirmed off. The error is `Status::CANCELED` if a wake event was triggered before every
+    /// CPU had been asked to power off (in which case the rest are not asked) and none of the
+    /// already-asked CPUs failed to power off; any refusal, confirmation error, or timeout takes
+    /// precedence over `Status::CANCELED` so that the caller still counts it as an abort.
+    ///
+    /// Whatever the result, each returned CPU has been reported off or was refused by the time
+    /// this returns, so that none is powered on again while another may still be powering off.
+    /// Only if that wait times out, or the platform cannot report a CPU's power state, may some of
+    /// them still be on their way off.
+    ///
+    /// # Safety
+    ///
+    /// `cpus` must be a subset of `peek_active_mask()` without the boot CPU, `TransitionLock` and
+    /// [`mp::HotplugLock`] must be held, the caller must run on the boot CPU in a normal thread
+    /// context where blocking is permitted, and no spinlocks or active `ChainLockTransaction` may
+    /// be held.
+    unsafe fn power_off_cpus_in_place(
+        cpus: cpu_mask_t,
+        timeout_at: zx_instant_mono_t,
+    ) -> (cpu_mask_t, Result<(), Status>) {
+        // `Release` pairs with the `Acquire` load in `run`. The transitions below order these
+        // stores before each CPU's first look at its bit.
+        SUSPEND_OFF_REFUSED.store(0, Ordering::Release);
+        SUSPEND_OFF_REQUESTED.store(cpus, Ordering::Release);
+
+        // Ask every CPU first, and then wait for all of them, so that they power off in parallel.
+        let mut suspended: cpu_mask_t = 0;
+        let mut canceled = false;
+        let mut result: Result<(), Status> = Ok(());
+        let mut remaining = cpus;
+        while remaining != 0 {
+            // Stop asking if a wake event has already been triggered, as `suspend_all_active` does
+            // when it suspends the non-boot CPUs or takes them offline. The suspend is going to be
+            // aborted, and the CPUs asked so far resumed, so asking the rest only delays that.
+            if !Self::system_suspended() {
+                core::hint::cold_path();
+                dprintf!(INFO, "Wake event triggered while suspending non-boot CPUs.\n");
+                canceled = true;
+                break;
+            }
+
+            let cpu_id = highest_cpu_set(remaining);
+            remaining &= !cpu_num_to_mask(cpu_id);
+            // SAFETY: The caller guarantees `cpus` is a subset of `peek_active_mask()`, whose set
+            // bits only ever name CPUs `< PerCpu::processor_count()`.
+            let idle_power_thread = &unsafe { PerCpu::get(cpu_id) }.idle_power_thread;
+            // SAFETY: `idle_power_thread` is an initialized `'static` per-CPU `IdlePowerThread`,
+            // and the caller guarantees normal thread context with blocking permitted and no
+            // spinlocks or active `ChainLockTransaction` held.
+            let transition = unsafe {
+                idle_power_thread.transition_from_to(State::Active, State::Suspend, timeout_at)
+            };
+            if let Err(err) = transition.status {
+                core::hint::cold_path();
+                // If the request timed out it is still pending, and the CPU may yet act on it, so
+                // it has to be resumed too.
+                // `Acquire` synchronizes with state updates on `cpu_id`.
+                let state = idle_power_thread.state.load(Ordering::Acquire);
+                if state.current == State::Suspend || state.target == State::Suspend {
+                    suspended |= cpu_num_to_mask(cpu_id);
+                }
+                kernel_oops!(
+                    "Failed to transition CPU {} to suspend: {}\n",
+                    cpu_id,
+                    err.into_raw()
+                );
+                result = Err(err);
+                break;
+            }
+            suspended |= cpu_num_to_mask(cpu_id);
+        }
+
+        // Wait for every CPU that was asked to be reported off, even if the suspend is going to be
+        // aborted. It is critical that each CPU has finished powering off (i.e. completed PSCI
+        // CPU_OFF) before the boot CPU calls `platform_suspend_system`, so require confirmation
+        // from the platform for every one of them. And no CPU may be powered on again while another
+        // may still be powering off. On Iris, powering CPUs on while another CPU of their power
+        // domain was still powering off has left every CPU of that domain reported on its way on
+        // (PSCI ON_PENDING) a minute later, with none of them running any code, although every
+        // CPU_ON returned success.
+        //
+        // `SUSPEND_OFF_REQUESTED` stays set until `resume_cpus_in_place` clears it, so each CPU
+        // that acted on its request either powers off or is refused, and the wait ends.
+        let timeout_at = InstantMono(timeout_at);
+        let start = current_mono_time();
+        let mut log_at = start + DurationMono(CPU_POWER_OFF_WAIT_LOG_INTERVAL);
+        let mut waiting = suspended;
+        loop {
+            // A refused CPU stays on, so stop waiting for it. The suspend is aborted.
+            let refused = SUSPEND_OFF_REFUSED.load(Ordering::Acquire) & waiting;
+            if refused != 0 {
+                core::hint::cold_path();
+                dprintf!(INFO, "CPUs {:#x} were not allowed to power off\n", refused);
+                waiting &= !refused;
+                result = result.and(Err(Status::ACCESS_DENIED));
+            }
+
+            let mut remaining = waiting;
+            while remaining != 0 {
+                let cpu_id = highest_cpu_set(remaining);
+                remaining &= !cpu_num_to_mask(cpu_id);
+                match platform_get_cpu_state(cpu_id) {
+                    Ok(PowerCpuState::Off) | Ok(PowerCpuState::Stopped) => {
+                        waiting &= !cpu_num_to_mask(cpu_id);
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        core::hint::cold_path();
+                        // Nothing can confirm this CPU off, so stop waiting for it.
+                        kernel_oops!(
+                            "Failed to get the power state of CPU {}: {}\n",
+                            cpu_id,
+                            err.into_raw(),
+                        );
+                        waiting &= !cpu_num_to_mask(cpu_id);
+                        result = result.and(Err(err));
+                    }
+                }
+            }
+            if waiting == 0 {
+                return (
+                    suspended,
+                    result.and(if canceled { Err(Status::CANCELED) } else { Ok(()) }),
+                );
+            }
+
+            let now = current_mono_time();
+            if now >= timeout_at {
+                core::hint::cold_path();
+                kernel_oops!("Timed out waiting for CPUs {:#x} to power off\n", waiting);
+                return (suspended, result.and(Err(Status::TIMED_OUT)));
+            }
+            if now >= log_at {
+                core::hint::cold_path();
+                dprintf!(
+                    INFO,
+                    "Still waiting for CPUs {:#x} to power off after {} ms\n",
+                    waiting,
+                    (now - start).0 / zx_msec(1),
+                );
+                log_at = now + DurationMono(CPU_POWER_OFF_WAIT_LOG_INTERVAL);
+            }
+            let _ = sleep((now + DurationMono(CPU_STATE_POLL_INTERVAL)).min(timeout_at));
+        }
+    }
+
+    /// Brings back the CPUs that [`Self::power_off_cpus_in_place`] returned, whatever state each
+    /// one reached: off, still on its way off, or running because the platform refused. Waits
+    /// until `timeout_at` for all of them to be `Active`.
+    ///
+    /// Every CPU is first asked to become `Active`, then every CPU that is off is powered on, and
+    /// only then are they waited for, so that they come up in parallel. Asking first also means
+    /// that a CPU makes the transition as soon as it is back, instead of suspending again until an
+    /// IPI arrives.
+    ///
+    /// A CPU that has not yet acted on its request to suspend (because that request timed out) is
+    /// only asked once it has. Withdrawing the request instead would race with the CPU making the
+    /// transition, and `run` only expects the boot CPU's transition to change under it.
+    ///
+    /// Returns the CPUs that are not back: those that the platform failed to power on, and those
+    /// that were not `Active` by `timeout_at`. Returns zero if every CPU came back.
+    ///
+    /// # Safety
+    ///
+    /// As for [`Self::power_off_cpus_in_place`], with `cpus` being the CPUs it returned.
+    unsafe fn resume_cpus_in_place(cpus: cpu_mask_t, timeout_at: zx_instant_mono_t) -> cpu_mask_t {
+        // Nothing may power off from here on. A CPU that wakes up, or that has not yet acted on
+        // the request, must suspend normally instead.
+        SUSPEND_OFF_REQUESTED.store(0, Ordering::Release);
+
+        let timeout_at = InstantMono(timeout_at);
+        let mut to_ask = cpus;
+        let mut pending: cpu_mask_t = 0;
+        let mut powered_on: cpu_mask_t = 0;
+        let mut failed: cpu_mask_t = 0;
+        loop {
+            // Ask each CPU to become `Active`.
+            let mut remaining = to_ask;
+            while remaining != 0 {
+                let cpu_id = highest_cpu_set(remaining);
+                let cpu_mask = cpu_num_to_mask(cpu_id);
+                remaining &= !cpu_mask;
+                // SAFETY: The caller guarantees `cpus` is a subset of `peek_active_mask()`, whose
+                // set bits only ever name CPUs `< PerCpu::processor_count()`.
+                let idle_power_thread = &unsafe { PerCpu::get(cpu_id) }.idle_power_thread;
+                let mut expected = StateMachine::SUSPEND;
+                if idle_power_thread
+                    .compare_exchange_state(&mut expected, StateMachine::SUSPEND_TO_ACTIVE)
+                {
+                    pending |= cpu_mask;
+                } else if expected == StateMachine::ACTIVE_TO_SUSPEND {
+                    // The CPU has not yet acted on the request to suspend. Ask it on a later pass.
+                    continue;
+                } else if expected == StateMachine::SUSPEND_TO_ACTIVE {
+                    // A previous suspend failed to resume this CPU and left it powered off in
+                    // `SUSPEND_TO_ACTIVE`. Retry resuming it here, and keep it in `not_back` if it
+                    // still does not come back.
+                    pending |= cpu_mask;
+                } else {
+                    if expected != StateMachine::ACTIVE {
+                        failed |= cpu_mask;
+                    }
+                    kernel_oops!(
+                        "CPU {} is in an unexpected state: current={:s} target={:s}\n",
+                        cpu_id,
+                        expected.current.as_str(),
+                        expected.target.as_str(),
+                    );
+                }
+                to_ask &= !cpu_mask;
+            }
+
+            // Power on the CPUs that are off and wait for all of them. A CPU that is not off is
+            // either running, in which case a reschedule IPI wakes it from its suspend, or still
+            // on its way off. Such a CPU stops being online before it powers off, and
+            // `mp::reschedule` skips CPUs that are not online, so it usually gets no IPI (one sent
+            // just before stays pending). Either way, a later pass sees it off and powers it on.
+            let mut remaining = pending;
+            while remaining != 0 {
+                let cpu_id = highest_cpu_set(remaining);
+                let cpu_mask = cpu_num_to_mask(cpu_id);
+                remaining &= !cpu_mask;
+                // SAFETY: As above.
+                let idle_power_thread = &unsafe { PerCpu::get(cpu_id) }.idle_power_thread;
+                // `Acquire` synchronizes with `cpu_id` completing its transition to `ACTIVE`.
+                if idle_power_thread.state.load(Ordering::Acquire) == StateMachine::ACTIVE {
+                    pending &= !cpu_mask;
+                    continue;
+                }
+                if (powered_on & cpu_mask) != 0 {
+                    continue;
+                }
+                // SAFETY: `TransitionLock` serializes every caller that resumes a CPU this way,
+                // and `HotplugLock` keeps `cpu_id` from being unplugged or started meanwhile.
+                match unsafe { platform_resume_off_cpu(cpu_id) } {
+                    Ok(()) => powered_on |= cpu_mask,
+                    Err(Status::BAD_STATE) => {
+                        // Not off, at least not yet.
+                        let _interrupt_disable = InterruptDisableGuard::new();
+                        mp::reschedule(cpu_mask, 0);
+                    }
+                    Err(err) => {
+                        // This includes `Status::INVALID_ARGS`, which cannot happen here: `cpu_id`
+                        // is an active non-boot CPU.
+                        core::hint::cold_path();
+                        // Nothing more is tried for this CPU, so stop waiting for it.
+                        failed |= cpu_mask;
+                        pending &= !cpu_mask;
+                        kernel_oops!("Failed to resume CPU {}: {}\n", cpu_id, err.into_raw());
+                    }
+                }
+            }
+            if (to_ask | pending) == 0 {
+                break;
+            }
+
+            let now = current_mono_time();
+            if now >= timeout_at {
+                core::hint::cold_path();
+                // TODO(https://fxbug.dev/593578190): Decide what to do about a CPU that does not
+                // come back. For now it is left as it is, powered off but active in the scheduler:
+                // placement avoids it, and the threads and timers it owns wait until something
+                // powers it on. The alternatives are to retry, to deactivate it and migrate its
+                // work the way an unplug does, or to panic. A CPU that never acted on the request
+                // to suspend keeps that request, and stays in `Suspend` once it does.
+                kernel_oops!(
+                    "Timed out waiting for CPUs {:#x} to resume (never suspended {:#x}, powered \
+                     on {:#x}, failed {:#x})\n",
+                    to_ask | pending,
+                    to_ask,
+                    powered_on,
+                    failed,
+                );
+                // Say what the platform reports for each CPU that is not back, which tells a CPU
+                // that never started from one that started and stopped on its way back, or one
+                // that is off again.
+                let mut not_back = to_ask | pending | failed;
+                while not_back != 0 {
+                    let cpu_id = highest_cpu_set(not_back);
+                    not_back &= !cpu_num_to_mask(cpu_id);
+                    // SAFETY: As above.
+                    let idle_power_thread = &unsafe { PerCpu::get(cpu_id) }.idle_power_thread;
+                    // `Acquire` synchronizes with state updates on `cpu_id`.
+                    let state = idle_power_thread.state.load(Ordering::Acquire);
+                    match platform_get_cpu_state(cpu_id) {
+                        Ok(power_state) => dprintf!(
+                            INFO,
+                            "CPU {}: current={} target={}, platform reports {:?}\n",
+                            cpu_id,
+                            state.current.as_str(),
+                            state.target.as_str(),
+                            power_state,
+                        ),
+                        Err(err) => dprintf!(
+                            INFO,
+                            "CPU {}: current={} target={}, platform_get_cpu_state failed: {}\n",
+                            cpu_id,
+                            state.current.as_str(),
+                            state.target.as_str(),
+                            err.into_raw(),
+                        ),
+                    }
+                }
+                break;
+            }
+            let _ = sleep((now + DurationMono(CPU_STATE_POLL_INTERVAL)).min(timeout_at));
+        }
+
+        SUSPEND_OFF_REFUSED.store(0, Ordering::Release);
+        to_ask | pending | failed
     }
 
     /// Implements [`Self::transition_all_active_to_suspend`] and [`Self::suspend_system`].
@@ -2529,8 +2958,8 @@ impl IdlePowerThread {
     ///   `RESUME_TIMER_WAKE_EVENT` initialized).
     /// - Must be called from a normal thread context where blocking and CPU affinity changes are
     ///   permitted, with no spinlocks, `TransitionLock`, or active `ChainLockTransaction` held
-    ///   (when `mode` is [`SuspendMode::System`], [`mp::HotplugLock`] is held as proven by its
-    ///   token).
+    ///   (when `mode` is [`SuspendMode::System`] or [`SuspendMode::SystemKeepCpuState`],
+    ///   [`mp::HotplugLock`] is held as proven by its token).
     unsafe fn suspend_all_active(
         resume_at: zx_instant_boot_t,
         mode: SuspendMode<'_>,
@@ -2649,11 +3078,18 @@ impl IdlePowerThread {
         dprintf!(INFO, "Active non-boot CPUs before suspend: {:#x}\n", cpus_active_before_suspend);
 
         // Suspend all of the active CPUs besides the boot CPU. For a system suspend, take them
-        // offline instead, since `platform_suspend_system` requires that they be powered off.
+        // offline instead, since `platform_suspend_system` requires that they be powered off, or
+        // power them off in place.
         dprintf!(
             INFO,
             "{} non-boot CPUs...\n",
-            if mode.is_system() { "Taking offline" } else { "Suspending" },
+            if mode.keeps_cpu_state() {
+                "Powering off"
+            } else if mode.is_system() {
+                "Taking offline"
+            } else {
+                "Suspending"
+            },
         );
 
         // TODO(https://fxbug.dev/592002834): If the boot CPU's transition to `Suspend` times out,
@@ -2664,7 +3100,30 @@ impl IdlePowerThread {
         let suspend_timeout_at = Deadline::after_mono(DurationMono(zx_min(1)), TimerSlack::none());
         let mut cpus_to_suspend = cpus_active_before_suspend;
         let mut cpus_to_resume: cpu_mask_t = 0;
-        while cpus_to_suspend != 0 {
+        if mode.keeps_cpu_state() {
+            // SAFETY: `cpus_active_before_suspend` is a subset of `peek_active_mask()` without the
+            // boot CPU, `TransitionLock` is held (`guard`), `mode` proves `HotplugLock` is held,
+            // this thread was moved to the boot CPU above, and the caller guarantees normal thread
+            // context with blocking permitted and no spinlocks or active `ChainLockTransaction`
+            // held.
+            let (suspended, result) = unsafe {
+                Self::power_off_cpus_in_place(
+                    cpus_active_before_suspend,
+                    suspend_timeout_at.when().0,
+                )
+            };
+            cpus_to_resume = suspended;
+            // Leave `cpus_to_suspend` non-zero on failure, which aborts the suspend below.
+            match result {
+                Ok(()) => cpus_to_suspend = 0,
+                // A wake event was triggered, which is not a failure to power off.
+                Err(Status::CANCELED) => {}
+                Err(_) => {
+                    COUNTER_SUSPEND_KEEP_CPU_STATE_ABORTED.add(1);
+                }
+            }
+        }
+        while !mode.keeps_cpu_state() && cpus_to_suspend != 0 {
             // Stop suspending non-boot CPUs if a wake event has already been triggered. The wake
             // event is moving the boot CPU towards the `Wakeup` state, so attempting to suspend it
             // below would fail anyway.
@@ -2734,19 +3193,34 @@ impl IdlePowerThread {
             cpus_to_resume |= cpu_num_to_mask(cpu_id);
         }
 
+        // While the non-boot CPUs are powered off with their state kept, they are still active in
+        // the scheduler and still own threads, some of which may hold locks. A thread woken in
+        // that time can also still end up on one of them (see `CpuIdleState::DeepSuspend`). So
+        // from here until those CPUs have been resumed, this thread must not block on anything
+        // that a thread on another CPU could hold, such as a mutex. Waiting for this CPU's own
+        // idle/power thread and sleeping are fine.
         if cpus_to_suspend != 0 {
             dprintf!(INFO, "Aborting suspend and resuming non-boot CPUs...\n");
 
             // The boot CPU suspend path below, which dumps the wake events, is skipped, so dump
             // them here to help triage the aborted suspend (e.g. when a wake event triggered while
-            // suspending the non-boot CPUs).
-            dprintf!(INFO, "Wake events triggered during suspend:\n");
-            WakeEvent::dump(&mut debug::dprintf::KernelConsoleWriter, suspend_start_time);
+            // suspending the non-boot CPUs). Dumping them takes a mutex, so with the non-boot CPUs
+            // powered off in place, that has to wait until they have been resumed (see below).
+            if !mode.keeps_cpu_state() {
+                dprintf!(INFO, "Wake events triggered during suspend:\n");
+                WakeEvent::dump(&mut debug::dprintf::KernelConsoleWriter, suspend_start_time);
+            }
         } else {
             dprintf!(
                 INFO,
                 "Done {} non-boot CPUs.\n",
-                if mode.is_system() { "taking offline" } else { "suspending" },
+                if mode.keeps_cpu_state() {
+                    "powering off"
+                } else if mode.is_system() {
+                    "taking offline"
+                } else {
+                    "suspending"
+                },
             );
 
             // Set the resume timer before suspending the boot CPU.
@@ -2828,8 +3302,12 @@ impl IdlePowerThread {
                 }
             }
 
-            dprintf!(INFO, "Wake events triggered after/during suspend:\n");
-            WakeEvent::dump(&mut debug::dprintf::KernelConsoleWriter, suspend_start_time);
+            // Dumping the wake events takes a mutex. With the non-boot CPUs powered off in place,
+            // that has to wait until they have been resumed (see below).
+            if !mode.keeps_cpu_state() {
+                dprintf!(INFO, "Wake events triggered after/during suspend:\n");
+                WakeEvent::dump(&mut debug::dprintf::KernelConsoleWriter, suspend_start_time);
+            }
         }
 
         // Clear the global suspended flag, unless a wake event already claimed it, and return the
@@ -2906,7 +3384,32 @@ impl IdlePowerThread {
         dprintf!(INFO, "Resuming non-boot CPUs...\n");
 
         let resume_timeout_at = Deadline::after_mono(DurationMono(zx_min(1)), TimerSlack::none());
-        if let SuspendMode::System(hotplug_token) = mode {
+        if mode.keeps_cpu_state() {
+            // SAFETY: As for `power_off_cpus_in_place` above, which returned `cpus_to_resume`.
+            let not_back =
+                unsafe { Self::resume_cpus_in_place(cpus_to_resume, resume_timeout_at.when().0) };
+
+            if not_back == 0 {
+                // Now that the non-boot CPUs are back, dump the wake events (see above).
+                dprintf!(
+                    INFO,
+                    "Wake events triggered {}:\n",
+                    if cpus_to_suspend != 0 { "during suspend" } else { "after/during suspend" },
+                );
+                WakeEvent::dump(&mut debug::dprintf::KernelConsoleWriter, suspend_start_time);
+            } else {
+                core::hint::cold_path();
+                // `WakeEvent::dump` takes `GlobalListLock`, which a thread on a CPU that is not
+                // back could hold, and this thread would then block holding `TransitionLock` and
+                // `HotplugLock` (see above).
+                dprintf!(
+                    INFO,
+                    "Not dumping the wake events: CPUs {:#x} are not back, and a thread on one of \
+                     them could hold the lock that the dump takes.\n",
+                    not_back,
+                );
+            }
+        } else if let SuspendMode::System(hotplug_token) = mode {
             // The CPUs were taken offline via their idle/power threads rather than unplugged (see
             // `suspend_system`), so their `TimerQueue`s, `DpcRunner`s, and pinned threads stayed
             // with them. If a CPU cannot be brought back online, migrate its timers to this CPU
@@ -3372,7 +3875,11 @@ crate::console::static_command!(
 #[unittest::suite(name = "idle_power_thread_rust")]
 mod tests {
     use crate::arch_rs::set_blocking_disallowed;
+    use crate::kconcurrent::{IRQ_SAVE_OPTION, clt_tag, single_chain_lock_guard_owned};
+    use crate::kernel::scheduler_state::ThreadStateKind;
     use crate::kernel::thread::{DEFAULT_PRIORITY, create_with_priority, sleep_relative};
+    use crate::kernel::types::lowest_cpu_set;
+    use crate::platform_rs::power::platform_suspend_off_cpu_refuse_for_testing;
     use crate::power_management::{
         ActivePowerLevelConfig, EnergyModel, IdlePowerModel, IdlePowerStateConfig, IdleStateFlags,
         MAX_IDLE_SELECTION_CANDIDATES, PowerDomain, PowerDomainConfig, PowerDomainSet,
@@ -3382,12 +3889,12 @@ mod tests {
     use phys_handoff::Handoff;
     use pin_init::stack_pin_init;
     use stdbind::Optional;
-    #[cfg(target_arch = "aarch64")]
-    use unittest::expect_ne;
     use unittest::{
         assert_eq, assert_true, expect_eq, expect_false, expect_ge, expect_le, expect_ok,
         expect_true, unwrap_ok, unwrap_some,
     };
+    #[cfg(target_arch = "aarch64")]
+    use unittest::{expect_ne, subtest};
 
     /// Whether physboot identified the board as Iris via `ZBI_TYPE_PLATFORM_ID`.
     ///
@@ -3494,16 +4001,786 @@ mod tests {
         expect_le!(suspend_start, current_boot_time().0);
     }
 
-    /// Verifies that `SuspendMode::System` restores all active CPUs after system suspend/resume.
+    /// What the worker thread of `suspend_all_active_keep_cpu_state_restores_cpus` reports. It is a
+    /// `static` so that the worker can still write it if the test stops waiting for the worker.
+    struct PinnedWorker {
+        /// The worker's CPU's slot of `COUNTER_SUSPEND_KEEP_CPU_STATE_CPU_RESUMED` before the
+        /// worker's sleep.
+        resumes_before: AtomicI64,
+        /// The same slot after the worker's sleep.
+        resumes_after: AtomicI64,
+        /// The CPU that the worker woke up on.
+        ran_on: AtomicU32,
+    }
+
+    static PINNED_WORKER: PinnedWorker = PinnedWorker {
+        resumes_before: AtomicI64::new(0),
+        resumes_after: AtomicI64::new(0),
+        ran_on: AtomicU32::new(INVALID_CPU),
+    };
+
+    /// Sleeps, which arms a timer on the CPU this thread is pinned to, then reports the CPU it
+    /// woke up on, and how many times that CPU powered off with its state kept and resumed before
+    /// and after the sleep.
+    extern "C" fn pinned_worker_entry(_arg: *mut c_void) -> c_int {
+        // This thread is pinned, so these are the counts of the CPU it is pinned to.
+        let resumes = || COUNTER_SUSPEND_KEEP_CPU_STATE_CPU_RESUMED.value_curr_cpu();
+        PINNED_WORKER.resumes_before.store(resumes(), Ordering::Relaxed);
+        let _ = sleep_relative(DurationMono(zx_msec(500)));
+        PINNED_WORKER.resumes_after.store(resumes(), Ordering::Relaxed);
+        // `Release` publishes the counts to the `Acquire` load of `ran_on`.
+        PINNED_WORKER.ran_on.store(curr_cpu_num(), Ordering::Release);
+        0
+    }
+
+    /// Returns whether `thread` is sleeping.
+    ///
+    /// # Safety
+    ///
+    /// `thread` must point to a live `Thread` that is not joined or destroyed while this runs, and
+    /// the caller must not hold any locks or an active `ChainLockTransaction`.
+    unsafe fn is_sleeping(thread: ThreadPtr) -> bool {
+        // SAFETY: The caller guarantees that `thread` stays live while this runs, and
+        // `thread_ref` does not outlive this function.
+        let thread_ref = unsafe { thread.as_ref() };
+        single_chain_lock_guard_owned!(
+            guard,
+            thread_ref,
+            IRQ_SAVE_OPTION,
+            clt_tag!("idle_power_thread_test_is_sleeping")
+        );
+        guard.proof().state() == ThreadStateKind::Sleeping
+    }
+
+    /// Returns true if the platform can power a CPU off with its state kept, which
+    /// [`SuspendMode::SystemKeepCpuState`] needs. That also means it can report CPU power state.
+    fn keep_cpu_state_supported() -> bool {
+        if !platform_supports_suspend_off_cpu() {
+            kprintln!("platform_suspend_off_cpu is not supported, skipping test");
+            return false;
+        }
+        true
+    }
+
+    /// Returns true if every CPU in `cpus` is online, active in the scheduler, ready, and has an
+    /// idle/power thread in the `Active` state.
+    fn all_running(cpus: cpu_mask_t) -> bool {
+        let mut remaining = cpus;
+        while remaining != 0 {
+            let cpu = highest_cpu_set(remaining);
+            remaining &= !cpu_num_to_mask(cpu);
+            // SAFETY: `cpu` comes from the active mask, so it is `< PerCpu::processor_count()`.
+            let idle_power_thread = &unsafe { PerCpu::get(cpu) }.idle_power_thread;
+            if !mp::is_cpu_online(cpu)
+                || !mp::is_cpu_ready(cpu)
+                || (peek_active_mask() & cpu_num_to_mask(cpu)) == 0
+                || idle_power_thread.state.load(Ordering::Acquire) != StateMachine::ACTIVE
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Checks on each CPU in `cpus` the state that the kernel sets up at boot and that a CPU loses
+    /// when it powers down, so that the resume path has to restore it:
+    /// - PSTATE.PAN is set (when FEAT_PAN is implemented). It is not saved and restored
+    ///   per-thread, so if a CPU had resumed with PAN clear, the threads it switches to would
+    ///   observe it clear as well.
+    /// - The OS lock is clear. A cold reset sets it, and while set it disables breakpoint,
+    ///   watchpoint and software step exceptions.
+    /// - The PMU is set up as at boot (when FEAT_PMUv3 is implemented), so that the cycle counter
+    ///   counts and EL0 may read it.
+    ///
+    /// Returns false, after printing what is wrong on which CPU, if any of that is not restored.
+    #[cfg(target_arch = "aarch64")]
+    fn cpu_state_restored(cpus: cpu_mask_t) -> bool {
+        (subtest!(|| {
+            // SAFETY: Called from normal thread context with no spinlocks held.
+            let previous_affinity = unsafe { ThreadPtr::current().get_cpu_affinity() };
+            let _restore = zr::defer(move || {
+                // SAFETY: Restores the original CPU affinity on unwind.
+                let _ = unsafe { ThreadPtr::current().set_cpu_affinity(previous_affinity) };
+            });
+            for cpu in 0..(PerCpu::processor_count() as cpu_num_t) {
+                if (cpus & cpu_num_to_mask(cpu)) == 0 {
+                    continue;
+                }
+                // SAFETY: Pins the test thread to `cpu` with no spinlocks held.
+                let _ = unsafe { ThreadPtr::current().set_cpu_affinity(cpu_num_to_mask(cpu)) };
+                if crate::arch_rs::arm64::arm64_mmu_features_pan() {
+                    // SAFETY: `arm64_mmu_features_pan()` confirmed `FEAT_PAN` is supported on
+                    // every online CPU, and kernel code executes at EL1 or higher
+                    // (`CurrentEL.EL >= 1`).
+                    let pan = unsafe { crate::arch_rs::arm64::arm64_read_pan() };
+                    if pan == 0 {
+                        kprintln!("PSTATE.PAN is clear on CPU {}", cpu);
+                    }
+                    expect_ne!(0u64, pan);
+                }
+                let os_lock = libarch::arm64::OSLSR_EL1.read().oslk();
+                if os_lock {
+                    kprintln!("The OS lock is set on CPU {}", cpu);
+                }
+                expect_false!(os_lock);
+                let (boot, now) = (
+                    crate::arch_rs::arm64::Arm64PmuSetup::expected(),
+                    crate::arch_rs::arm64::Arm64PmuSetup::current(),
+                );
+                if now != boot {
+                    dprintf!(ALWAYS, "PMU on CPU {}: {:?}, at boot {:?}\n", cpu, now, boot);
+                }
+                expect_true!(now == boot);
+            }
+        }))()
+    }
+
+    /// Verifies that `SystemKeepCpuState` powers the non-boot CPUs off and resumes them in place.
+    #[test]
+    fn suspend_all_active_keep_cpu_state_restores_cpus() {
+        // Exercises `SystemKeepCpuState` whatever the `kernel.power.deep-suspend-keep-cpu-state`
+        // boot option says, and whether or not the platform supports `platform_suspend_system` (if
+        // it does not, the boot CPU falls back to suspending just itself).
+        if !keep_cpu_state_supported() {
+            return true;
+        }
+        if IS_IRIS_PLATFORM.load(Ordering::Relaxed) {
+            // As for `suspend_all_active_system_mode_restores_cpus`.
+            kprintln!(
+                "skipping test on Iris without userspace suspend coordination \
+                 (https://fxbug.dev/585556915)"
+            );
+            return true;
+        }
+
+        let online_before = mp::get_online_mask();
+        let active_before = peek_active_mask();
+        let secondaries = active_before & !cpu_num_to_mask(BOOT_CPU_ID);
+        if secondaries == 0 {
+            kprintln!("no non-boot CPU, skipping test");
+            return true;
+        }
+
+        // A thread pinned to a non-boot CPU, asleep on a timer on that CPU while it is powered
+        // off. Both have to still be there when the CPU comes back.
+        let target = highest_cpu_set(secondaries);
+        PINNED_WORKER.resumes_before.store(0, Ordering::Relaxed);
+        PINNED_WORKER.resumes_after.store(0, Ordering::Relaxed);
+        PINNED_WORKER.ran_on.store(INVALID_CPU, Ordering::Relaxed);
+        // SAFETY: `pinned_worker_entry` ignores its argument and only writes `PINNED_WORKER`, a
+        // `static`, and this thread may block with no active `ChainLockTransaction`.
+        let worker = unwrap_ok!(unsafe {
+            create_with_priority(
+                c"suspend_keep_state".as_ptr(),
+                pinned_worker_entry,
+                core::ptr::null_mut(),
+                DEFAULT_PRIORITY,
+            )
+        });
+        // SAFETY: `worker` was just created and has not been resumed or joined yet.
+        unsafe {
+            let _ = worker.set_cpu_affinity(cpu_num_to_mask(target));
+            worker.resume();
+        }
+        // Only suspend once the worker is asleep.
+        let deadline = Deadline::after_mono(DurationMono(zx_sec(10)), TimerSlack::none());
+        // SAFETY: `worker` stays live until it is joined below, and no locks or
+        // `ChainLockTransaction` are held.
+        let asleep = || unsafe { is_sleeping(worker) };
+        while !asleep() && current_mono_time().0 < deadline.when().0 {
+            let _ = sleep_relative(DurationMono(zx_usec(200)));
+        }
+        expect_true!(asleep());
+
+        // Suspend until two suspends have powered every non-boot CPU off and resumed it. The
+        // second can only work if the first left every CPU able to suspend again. A wake event
+        // that the test does not control can end an attempt before every CPU has powered off, so
+        // allow a few more attempts, but not so many that a CPU that no longer powers off passes.
+        const FULL_SUSPENDS: u32 = 2;
+        const MAX_ATTEMPTS: u32 = 5;
+        let mut full_suspends = 0;
+        for attempt in 1..=MAX_ATTEMPTS {
+            if full_suspends == FULL_SUSPENDS {
+                break;
+            }
+            let resumed_before = COUNTER_SUSPEND_KEEP_CPU_STATE_CPU_RESUMED.sum_across_all_cpus();
+            let aborted_before = COUNTER_SUSPEND_KEEP_CPU_STATE_ABORTED.sum_across_all_cpus();
+            {
+                ksync::lock!(let hotplug_guard = mp::HotplugLock::get().lock());
+                // SAFETY: Kernel unit tests run in normal thread context after
+                // `LK_INIT_LEVEL_PLATFORM` with no other locks held.
+                unsafe {
+                    IdlePowerThread::suspend_all_active(
+                        current_boot_time().0.saturating_add(zx_msec(100)),
+                        SuspendMode::SystemKeepCpuState(hotplug_guard.token()),
+                    );
+                }
+            }
+
+            // The CPUs resume in place, so everything is back as soon as the suspend returns.
+            expect_eq!(online_before, mp::get_online_mask());
+            expect_eq!(active_before, peek_active_mask());
+            let all_back = all_running(active_before);
+            expect_true!(all_back);
+            if !all_back {
+                // `cpu_state_restored` runs on each CPU in turn, and would wait forever on one
+                // that is not back. Break rather than returning so `worker` is still joined or
+                // detached below.
+                break;
+            }
+            #[cfg(target_arch = "aarch64")]
+            {
+                expect_true!(cpu_state_restored(active_before));
+            }
+
+            // No CPU was refused or failed to power off. A wake event does not count as that.
+            expect_eq!(
+                aborted_before,
+                COUNTER_SUSPEND_KEEP_CPU_STATE_ABORTED.sum_across_all_cpus()
+            );
+            let resumed =
+                COUNTER_SUSPEND_KEEP_CPU_STATE_CPU_RESUMED.sum_across_all_cpus() - resumed_before;
+            if resumed == i64::from(secondaries.count_ones()) {
+                full_suspends += 1;
+            } else {
+                kprintln!(
+                    "Suspend attempt {} powered off and resumed {} of {} non-boot CPUs",
+                    attempt,
+                    resumed,
+                    secondaries.count_ones()
+                );
+            }
+        }
+        expect_eq!(FULL_SUSPENDS, full_suspends);
+
+        // The pinned thread's timer fired and the thread ran, on the CPU it was pinned to, and
+        // that CPU powered off and resumed while the thread was asleep.
+        // SAFETY: `worker` was created above and has not been joined yet.
+        let joined =
+            unsafe { worker.join(InstantMono(current_mono_time().0.saturating_add(zx_sec(10)))) };
+        if joined.is_err() {
+            // What the worker writes is a `static`, so let it finish and free itself on its own.
+            // SAFETY: The failed `join` left `worker` neither joined nor detached, it is not used
+            // afterwards, and no lock or `ChainLockTransaction` is held.
+            let _ = unsafe { worker.detach() };
+        }
+        let ret = unwrap_ok!(joined);
+        expect_eq!(ret, 0);
+        expect_eq!(target, PINNED_WORKER.ran_on.load(Ordering::Acquire));
+        expect_true!(
+            PINNED_WORKER.resumes_after.load(Ordering::Relaxed)
+                > PINNED_WORKER.resumes_before.load(Ordering::Relaxed),
+            "the worker's CPU did not power off and resume while the worker was asleep"
+        );
+    }
+
+    /// Verifies that `SystemKeepCpuState` aborts cleanly when CPUs are not allowed to power off.
+    #[test]
+    fn suspend_all_active_keep_cpu_state_aborts_when_refused() {
+        if !keep_cpu_state_supported() {
+            return true;
+        }
+
+        let online_before = mp::get_online_mask();
+        let active_before = peek_active_mask();
+        let secondaries = active_before & !cpu_num_to_mask(BOOT_CPU_ID);
+        if secondaries == 0 {
+            kprintln!("no non-boot CPU, skipping test");
+            return true;
+        }
+
+        // No firmware we test on refuses to power a CPU off, so have the platform act as if it
+        // had. This refuses every CPU, so none of them powers off, and the boot CPU never
+        // suspends.
+        platform_suspend_off_cpu_refuse_for_testing(Some(|| true));
+        let _stop_refusing = zr::defer(|| platform_suspend_off_cpu_refuse_for_testing(None));
+
+        let resumed_before = COUNTER_SUSPEND_KEEP_CPU_STATE_CPU_RESUMED.sum_across_all_cpus();
+
+        // Do it twice, to check that an aborted suspend leaves every CPU able to try again. A wake
+        // event that the test does not control can end an attempt before any refusal is counted, so
+        // allow a few more attempts.
+        const SUSPENDS: u32 = 2;
+        const MAX_ATTEMPTS: u32 = 5;
+        let mut refusal_aborts = 0;
+        for attempt in 1..=MAX_ATTEMPTS {
+            if refusal_aborts == SUSPENDS {
+                break;
+            }
+            let aborted_before = COUNTER_SUSPEND_KEEP_CPU_STATE_ABORTED.sum_across_all_cpus();
+            let start = current_mono_time();
+            {
+                ksync::lock!(let hotplug_guard = mp::HotplugLock::get().lock());
+                // SAFETY: Kernel unit tests run in normal thread context after
+                // `LK_INIT_LEVEL_PLATFORM` with no other locks held.
+                unsafe {
+                    IdlePowerThread::suspend_all_active(
+                        current_boot_time().0.saturating_add(zx_sec(30)),
+                        SuspendMode::SystemKeepCpuState(hotplug_guard.token()),
+                    );
+                }
+            }
+            // The boot CPU never suspended, so this returned long before the resume time. It also
+            // did not wait out the power-off timeout for the CPUs that were refused.
+            expect_le!((current_mono_time() - start).0, zx_sec(10));
+
+            expect_eq!(online_before, mp::get_online_mask());
+            expect_eq!(active_before, peek_active_mask());
+            expect_true!(all_running(active_before));
+
+            let aborted =
+                COUNTER_SUSPEND_KEEP_CPU_STATE_ABORTED.sum_across_all_cpus() - aborted_before;
+            if aborted == 0 {
+                kprintln!("Suspend attempt {} ended before the refusal", attempt);
+                continue;
+            }
+            expect_eq!(1, aborted);
+            refusal_aborts += 1;
+        }
+
+        // Two attempts were aborted by refusal, and no CPU powered off across any attempt.
+        expect_eq!(SUSPENDS, refusal_aborts);
+        expect_eq!(
+            resumed_before,
+            COUNTER_SUSPEND_KEEP_CPU_STATE_CPU_RESUMED.sum_across_all_cpus()
+        );
+    }
+
+    /// The CPU that `suspend_all_active_keep_cpu_state_mixed_refusal` has the platform refuse.
+    static MIXED_REFUSAL_REFUSED_CPU: AtomicU32 = AtomicU32::new(INVALID_CPU);
+
+    /// The CPUs that `suspend_all_active_keep_cpu_state_mixed_refusal` lets power off.
+    static MIXED_REFUSAL_OFF_CPUS: AtomicCpuMask = AtomicCpuMask::new(0);
+
+    /// Verifies that `SystemKeepCpuState` brings every CPU back when only some could power off.
+    #[test]
+    fn suspend_all_active_keep_cpu_state_mixed_refusal() {
+        if !keep_cpu_state_supported() {
+            return true;
+        }
+
+        let online_before = mp::get_online_mask();
+        let active_before = peek_active_mask();
+        let secondaries = active_before & !cpu_num_to_mask(BOOT_CPU_ID);
+        if secondaries.count_ones() < 2 {
+            kprintln!("fewer than two non-boot CPUs, skipping test");
+            return true;
+        }
+
+        /// Runs where a CPU would power off. Refuses `MIXED_REFUSAL_REFUSED_CPU`, but only once
+        /// every CPU in `MIXED_REFUSAL_OFF_CPUS` is off (or 10 seconds have passed), so that the
+        /// abort finds those CPUs off and this one running. Lets every other CPU power off.
+        fn refuse_one_cpu() -> bool {
+            // `Relaxed` suffices: installing this function published both values.
+            if curr_cpu_num() != MIXED_REFUSAL_REFUSED_CPU.load(Ordering::Relaxed) {
+                return false;
+            }
+            let mut waiting = MIXED_REFUSAL_OFF_CPUS.load(Ordering::Relaxed);
+            let deadline = Deadline::after_mono(DurationMono(zx_sec(10)), TimerSlack::none());
+            while waiting != 0 && current_mono_time().0 < deadline.when().0 {
+                let cpu = highest_cpu_set(waiting);
+                if matches!(
+                    platform_get_cpu_state(cpu),
+                    Ok(PowerCpuState::Off) | Ok(PowerCpuState::Stopped)
+                ) {
+                    waiting &= !cpu_num_to_mask(cpu);
+                } else {
+                    libarch::r#yield();
+                }
+            }
+            true
+        }
+
+        // `suspend_all_active` asks the lowest non-boot CPU last, so by the time it is refused,
+        // the others are on their way off.
+        let refused = lowest_cpu_set(secondaries);
+        let off_cpus = secondaries & !cpu_num_to_mask(refused);
+        MIXED_REFUSAL_REFUSED_CPU.store(refused, Ordering::Relaxed);
+        MIXED_REFUSAL_OFF_CPUS.store(off_cpus, Ordering::Relaxed);
+        platform_suspend_off_cpu_refuse_for_testing(Some(refuse_one_cpu));
+        let _stop_refusing = zr::defer(|| platform_suspend_off_cpu_refuse_for_testing(None));
+
+        // A wake event that the test does not control can end an attempt before the refused CPU
+        // is asked, which does not count as an abort. Try again then, a few times.
+        const MAX_ATTEMPTS: u32 = 5;
+        let mut refusal_aborted = false;
+        for attempt in 1..=MAX_ATTEMPTS {
+            let resumed_before = COUNTER_SUSPEND_KEEP_CPU_STATE_CPU_RESUMED.sum_across_all_cpus();
+            let aborted_before = COUNTER_SUSPEND_KEEP_CPU_STATE_ABORTED.sum_across_all_cpus();
+            {
+                ksync::lock!(let hotplug_guard = mp::HotplugLock::get().lock());
+                // SAFETY: Kernel unit tests run in normal thread context after
+                // `LK_INIT_LEVEL_PLATFORM` with no other locks held.
+                unsafe {
+                    IdlePowerThread::suspend_all_active(
+                        current_boot_time().0.saturating_add(zx_sec(30)),
+                        SuspendMode::SystemKeepCpuState(hotplug_guard.token()),
+                    );
+                }
+            }
+
+            // Every CPU is back: those that powered off, and the one that was refused.
+            expect_eq!(online_before, mp::get_online_mask());
+            expect_eq!(active_before, peek_active_mask());
+            expect_true!(all_running(active_before));
+
+            let aborted =
+                COUNTER_SUSPEND_KEEP_CPU_STATE_ABORTED.sum_across_all_cpus() - aborted_before;
+            if aborted == 0 {
+                kprintln!("Suspend attempt {} ended before the refusal", attempt);
+                continue;
+            }
+            // The refusal aborted the suspend, after every other CPU had powered off. Those were
+            // resumed.
+            expect_eq!(1, aborted);
+            expect_eq!(
+                i64::from(off_cpus.count_ones()),
+                COUNTER_SUSPEND_KEEP_CPU_STATE_CPU_RESUMED.sum_across_all_cpus() - resumed_before
+            );
+            refusal_aborted = true;
+            break;
+        }
+        expect_true!(refusal_aborted);
+    }
+
+    /// What the helper threads of `suspend_all_active_keep_cpu_state_aborts_on_wake` share with
+    /// the test. It is a `static` so that the helpers can still write it if the test stops waiting
+    /// for them.
+    struct AbortOnWake {
+        /// The CPUs that the boot CPU asks to power off before the waker's CPU.
+        asked_first: AtomicCpuMask,
+        /// How many of the two helpers hold their CPU.
+        holding: AtomicU32,
+        /// Set by the test once the suspend has returned (or was not attempted), so that the
+        /// helpers stop waiting.
+        give_up: AtomicBool,
+        /// Whether the boot CPU asked the waker's CPU to suspend.
+        waker_cpu_asked: AtomicBool,
+        /// Whether every CPU in `asked_first` was off when the waker triggered the wake event.
+        asked_first_off: AtomicBool,
+        /// Whether the wake event aborted the suspend (`WakeResult::SuspendAborted`).
+        suspend_aborted: AtomicBool,
+        /// Whether the wake event left the boot CPU in `Wakeup`.
+        boot_cpu_woke: AtomicBool,
+        /// Set by the waker once it has triggered the wake event.
+        woke: AtomicBool,
+        /// Whether the watcher's CPU was still `Active` once the boot CPU had stopped asking, so
+        /// was never asked to suspend.
+        watched_cpu_not_asked: AtomicBool,
+    }
+
+    static ABORT_ON_WAKE: AbortOnWake = AbortOnWake {
+        asked_first: AtomicCpuMask::new(0),
+        holding: AtomicU32::new(0),
+        give_up: AtomicBool::new(false),
+        waker_cpu_asked: AtomicBool::new(false),
+        asked_first_off: AtomicBool::new(false),
+        suspend_aborted: AtomicBool::new(false),
+        boot_cpu_woke: AtomicBool::new(false),
+        woke: AtomicBool::new(false),
+        watched_cpu_not_asked: AtomicBool::new(false),
+    };
+
+    /// Runs on the second-lowest non-boot CPU for
+    /// `suspend_all_active_keep_cpu_state_aborts_on_wake`. Keeps that CPU from acting on its
+    /// request to suspend until the CPUs asked before it are off and this thread has triggered a
+    /// wake event. The boot CPU waits for this CPU to act on the request before it asks the next
+    /// one, so that is when it sees the wake event.
+    extern "C" fn abort_on_wake_waker_entry(_arg: *mut c_void) -> c_int {
+        let state = &ABORT_ON_WAKE;
+        // SAFETY: `curr_cpu_num()` is the calling CPU, so it is `< PerCpu::processor_count()`.
+        let idle_power_thread = &unsafe { PerCpu::get(curr_cpu_num()) }.idle_power_thread;
+
+        // With preemption disabled, the reschedule that comes with the request to suspend only
+        // pends, so this CPU's idle/power thread cannot act on the request until this thread
+        // returns.
+        let _preempt_disabled = AutoPreemptDisabler::new();
+        // `Release` pairs with the `Acquire` load on the test thread.
+        state.holding.fetch_add(1, Ordering::Release);
+
+        // `Acquire` synchronizes with the request to suspend.
+        let asked = loop {
+            if idle_power_thread.state.load(Ordering::Acquire) == StateMachine::ACTIVE_TO_SUSPEND {
+                break true;
+            }
+            if state.give_up.load(Ordering::Acquire) {
+                break false;
+            }
+            libarch::r#yield();
+        };
+        state.waker_cpu_asked.store(asked, Ordering::Relaxed);
+        if !asked {
+            return 0;
+        }
+
+        // The boot CPU has asked the CPUs above this one, and now waits for this one. Wait for
+        // those to be off, so that each of them is known to have powered off.
+        let mut waiting = state.asked_first.load(Ordering::Relaxed);
+        let deadline = current_mono_time().0.saturating_add(zx_sec(10));
+        while waiting != 0 && current_mono_time().0 < deadline {
+            let cpu = highest_cpu_set(waiting);
+            if matches!(
+                platform_get_cpu_state(cpu),
+                Ok(PowerCpuState::Off) | Ok(PowerCpuState::Stopped)
+            ) {
+                waiting &= !cpu_num_to_mask(cpu);
+            } else {
+                libarch::r#yield();
+            }
+        }
+        state.asked_first_off.store(waiting == 0, Ordering::Relaxed);
+
+        // Trigger a wake event the way a wake vector does, and acknowledge it right away, as
+        // `WakeEvent::strobe` does, so that it does not hold off later suspends.
+        let wake_result = {
+            let _interrupt_disable = InterruptDisableGuard::new();
+            let was_blocking_disallowed = blocking_disallowed();
+            set_blocking_disallowed(true);
+            // SAFETY: The current `Thread` is initialized, and interrupts, preemption, and blocking
+            // are disabled on the calling CPU.
+            let wake_result = unsafe { IdlePowerThread::trigger_system_wake_event() };
+            set_blocking_disallowed(was_blocking_disallowed);
+            wake_result
+        };
+        IdlePowerThread::acknowledge_system_wake_event();
+        state.suspend_aborted.store(wake_result == WakeResult::SuspendAborted, Ordering::Relaxed);
+        // SAFETY: `BOOT_CPU_ID` is `0`, and `PerCpu::processor_count()` is non-zero.
+        let boot_idle_power_thread = &unsafe { PerCpu::get(BOOT_CPU_ID) }.idle_power_thread;
+        // `Acquire` synchronizes with state updates on the boot CPU.
+        let boot_state = boot_idle_power_thread.state.load(Ordering::Acquire);
+        state.boot_cpu_woke.store(boot_state == StateMachine::WAKEUP, Ordering::Relaxed);
+        // `Release` publishes the results above to the `Acquire` loads of `woke`.
+        state.woke.store(true, Ordering::Release);
+        0
+    }
+
+    /// Runs on the lowest non-boot CPU for `suspend_all_active_keep_cpu_state_aborts_on_wake`,
+    /// which the boot CPU should never ask. Keeps that CPU from acting on a request to suspend, so
+    /// that one would stay visible, until the boot CPU has stopped asking. Then records whether
+    /// there was one.
+    extern "C" fn abort_on_wake_watcher_entry(_arg: *mut c_void) -> c_int {
+        let state = &ABORT_ON_WAKE;
+        // SAFETY: `curr_cpu_num()` is the calling CPU, so it is `< PerCpu::processor_count()`.
+        let idle_power_thread = &unsafe { PerCpu::get(curr_cpu_num()) }.idle_power_thread;
+
+        // As in `abort_on_wake_waker_entry`.
+        let _preempt_disabled = AutoPreemptDisabler::new();
+        // `Release` pairs with the `Acquire` load on the test thread.
+        state.holding.fetch_add(1, Ordering::Release);
+
+        // `power_off_cpus_in_place` sets `SUSPEND_OFF_REQUESTED` before it asks any CPU, and
+        // `resume_cpus_in_place` clears it once the boot CPU has stopped asking. The waker
+        // triggers the wake event while the boot CPU waits for the waker's CPU, with the mask set,
+        // so a clear mask after that means that no more CPUs are asked.
+        // `Acquire` pairs with the `Release` stores of `woke` and of the mask.
+        while !(state.woke.load(Ordering::Acquire)
+            && SUSPEND_OFF_REQUESTED.load(Ordering::Acquire) == 0)
+            && !state.give_up.load(Ordering::Acquire)
+        {
+            libarch::r#yield();
+        }
+        // `Acquire` synchronizes with a request to suspend.
+        let not_asked = idle_power_thread.state.load(Ordering::Acquire) == StateMachine::ACTIVE;
+        state.watched_cpu_not_asked.store(not_asked, Ordering::Relaxed);
+        0
+    }
+
+    /// Returns the total count of resumes in place of the CPUs in `cpus`, each read on its own
+    /// CPU, and leaves the calling thread on the boot CPU.
+    fn resumes_in_place(cpus: cpu_mask_t) -> i64 {
+        let mut resumes = 0;
+        let mut remaining = cpus;
+        while remaining != 0 {
+            let cpu = highest_cpu_set(remaining);
+            remaining &= !cpu_num_to_mask(cpu);
+            // SAFETY: Pins the test thread to `cpu` with no spinlocks held.
+            let _ = unsafe { ThreadPtr::current().set_cpu_affinity(cpu_num_to_mask(cpu)) };
+            resumes += COUNTER_SUSPEND_KEEP_CPU_STATE_CPU_RESUMED.value_curr_cpu();
+        }
+        // SAFETY: Pins the test thread to the boot CPU with no spinlocks held.
+        let _ = unsafe { ThreadPtr::current().set_cpu_affinity(cpu_num_to_mask(BOOT_CPU_ID)) };
+        resumes
+    }
+
+    /// Verifies that `SystemKeepCpuState` aborts cleanly on a wake event while it asks the CPUs.
+    #[test]
+    fn suspend_all_active_keep_cpu_state_aborts_on_wake() {
+        // A wake event that arrives while the boot CPU asks the non-boot CPUs to power off aborts
+        // the suspend: the CPUs asked so far are resumed once all of them are off, the rest are
+        // never asked, and the boot CPU is returned to `Active`.
+        if !keep_cpu_state_supported() {
+            return true;
+        }
+
+        let online_before = mp::get_online_mask();
+        let active_before = peek_active_mask();
+        let secondaries = active_before & !cpu_num_to_mask(BOOT_CPU_ID);
+        if secondaries.count_ones() < 2 {
+            kprintln!("fewer than two non-boot CPUs, skipping test");
+            return true;
+        }
+
+        // `power_off_cpus_in_place` asks the non-boot CPUs from the highest down, and checks for a
+        // wake event before each one. The waker keeps the second-lowest from acting on its request
+        // until the CPUs above it are off and it has triggered a wake event, so the boot CPU sees
+        // the wake event right after that CPU acts on the request, and never asks the lowest. The
+        // watcher holds the lowest the same way, so that a request to it would stay visible.
+        let watched_cpu = lowest_cpu_set(secondaries);
+        let waker_cpu = lowest_cpu_set(secondaries & !cpu_num_to_mask(watched_cpu));
+        let asked_first = secondaries & !cpu_num_to_mask(watched_cpu) & !cpu_num_to_mask(waker_cpu);
+        let groups = [asked_first, cpu_num_to_mask(waker_cpu), cpu_num_to_mask(watched_cpu)];
+
+        // Run on the boot CPU, which the helpers leave free.
+        // SAFETY: Called from normal thread context with no spinlocks held.
+        let previous_affinity =
+            unsafe { ThreadPtr::current().set_cpu_affinity(cpu_num_to_mask(BOOT_CPU_ID)) };
+        let _restore_affinity = zr::defer(move || {
+            // SAFETY: Runs when `_restore_affinity` is dropped, in normal thread context with no
+            // spinlocks held.
+            let _ = unsafe { ThreadPtr::current().set_cpu_affinity(previous_affinity) };
+        });
+        let resumed_before = groups.map(resumes_in_place);
+        let aborted_before = COUNTER_SUSPEND_KEEP_CPU_STATE_ABORTED.sum_across_all_cpus();
+
+        let state = &ABORT_ON_WAKE;
+        state.asked_first.store(asked_first, Ordering::Relaxed);
+        state.holding.store(0, Ordering::Relaxed);
+        state.give_up.store(false, Ordering::Relaxed);
+        state.waker_cpu_asked.store(false, Ordering::Relaxed);
+        state.asked_first_off.store(false, Ordering::Relaxed);
+        state.suspend_aborted.store(false, Ordering::Relaxed);
+        state.boot_cpu_woke.store(false, Ordering::Relaxed);
+        state.woke.store(false, Ordering::Relaxed);
+        state.watched_cpu_not_asked.store(false, Ordering::Relaxed);
+        // However the test ends, let the helpers go.
+        let _release_helpers = zr::defer(|| ABORT_ON_WAKE.give_up.store(true, Ordering::Release));
+
+        // SAFETY: Both entry functions ignore their argument and only touch `ABORT_ON_WAKE`, a
+        // `static`, and this thread may block with no active `ChainLockTransaction`.
+        let (waker, watcher) = unsafe {
+            (
+                unwrap_ok!(create_with_priority(
+                    c"suspend_wake_waker".as_ptr(),
+                    abort_on_wake_waker_entry,
+                    core::ptr::null_mut(),
+                    DEFAULT_PRIORITY,
+                )),
+                unwrap_ok!(create_with_priority(
+                    c"suspend_wake_watcher".as_ptr(),
+                    abort_on_wake_watcher_entry,
+                    core::ptr::null_mut(),
+                    DEFAULT_PRIORITY,
+                )),
+            )
+        };
+        // SAFETY: Both threads were just created and have not been resumed or joined yet.
+        unsafe {
+            let _ = waker.set_cpu_affinity(cpu_num_to_mask(waker_cpu));
+            let _ = watcher.set_cpu_affinity(cpu_num_to_mask(watched_cpu));
+            waker.resume();
+            watcher.resume();
+        }
+
+        // Only suspend once both helpers hold their CPU. Without the waker, nothing would abort
+        // the suspend.
+        let deadline = Deadline::after_mono(DurationMono(zx_sec(10)), TimerSlack::none());
+        while state.holding.load(Ordering::Acquire) < 2 && current_mono_time().0 < deadline.when().0
+        {
+            let _ = sleep_relative(DurationMono(zx_usec(200)));
+        }
+        let holding = state.holding.load(Ordering::Acquire) == 2;
+        expect_true!(holding);
+        let start = current_mono_time();
+        if holding {
+            ksync::lock!(let hotplug_guard = mp::HotplugLock::get().lock());
+            // SAFETY: Kernel unit tests run in normal thread context after
+            // `LK_INIT_LEVEL_PLATFORM` with no other locks held.
+            unsafe {
+                IdlePowerThread::suspend_all_active(
+                    current_boot_time().0.saturating_add(zx_sec(30)),
+                    SuspendMode::SystemKeepCpuState(hotplug_guard.token()),
+                );
+            }
+        }
+        // The boot CPU never suspended, so this returned long before the resume time.
+        expect_le!((current_mono_time() - start).0, zx_sec(10));
+        state.give_up.store(true, Ordering::Release);
+
+        let mut helpers_joined = true;
+        for helper in [waker, watcher] {
+            // SAFETY: `helper` was created above and has not been joined or detached yet.
+            match unsafe {
+                helper.join(InstantMono(current_mono_time().0.saturating_add(zx_sec(10))))
+            } {
+                Ok(ret) => {
+                    expect_eq!(0, ret);
+                }
+                Err(_) => {
+                    helpers_joined = false;
+                    // What the helper writes is a `static`, so let it finish and free itself.
+                    // SAFETY: The failed `join` left `helper` neither joined nor detached, it is
+                    // not used afterwards, and no lock or `ChainLockTransaction` is held.
+                    let _ = unsafe { helper.detach() };
+                }
+            }
+        }
+        expect_true!(helpers_joined);
+
+        // The joins published what the helpers wrote. The boot CPU asked the waker's CPU after
+        // the CPUs above it, which were off by the time of the wake event.
+        expect_true!(state.waker_cpu_asked.load(Ordering::Relaxed));
+        expect_true!(state.asked_first_off.load(Ordering::Relaxed));
+        // The wake event arrived during the suspend and moved the boot CPU to `Wakeup`. Only the
+        // branch of `suspend_all_active` for a wake event returns it to `Active`.
+        expect_true!(state.suspend_aborted.load(Ordering::Relaxed));
+        expect_true!(state.boot_cpu_woke.load(Ordering::Relaxed));
+        // SAFETY: `BOOT_CPU_ID` is `0`, and `PerCpu::processor_count()` is non-zero.
+        let boot_idle_power_thread = &unsafe { PerCpu::get(BOOT_CPU_ID) }.idle_power_thread;
+        // `Acquire` synchronizes with state updates on the boot CPU.
+        let boot_state = boot_idle_power_thread.state.load(Ordering::Acquire);
+        expect_true!(boot_state == StateMachine::ACTIVE);
+        // The suspended flag is clear, and no wake event is pending.
+        expect_eq!(SYSTEM_SUSPEND_STATE_ACTIVE, SYSTEM_SUSPEND_STATE.load(Ordering::Acquire));
+        // The boot CPU stopped at the wake event, so it never asked the lowest CPU.
+        expect_true!(state.watched_cpu_not_asked.load(Ordering::Relaxed));
+        // A wake event is not a failure to power off.
+        expect_eq!(aborted_before, COUNTER_SUSPEND_KEEP_CPU_STATE_ABORTED.sum_across_all_cpus());
+
+        // Every CPU is back, with the state it had at boot.
+        expect_eq!(online_before, mp::get_online_mask());
+        expect_eq!(active_before, peek_active_mask());
+        let all_back = all_running(active_before);
+        expect_true!(all_back);
+        if !all_back {
+            // The checks below run on each CPU in turn, and would wait forever on one that is not
+            // back.
+            return false;
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            expect_true!(cpu_state_restored(active_before));
+        }
+
+        // Each CPU asked before the waker's CPU powered off and was resumed, and so did the waker's
+        // CPU: the boot CPU waited for it to power off before it resumed any CPU. The lowest never
+        // powered off.
+        let resumed_after = groups.map(resumes_in_place);
+        expect_eq!(i64::from(asked_first.count_ones()), resumed_after[0] - resumed_before[0]);
+        expect_eq!(1, resumed_after[1] - resumed_before[1]);
+        expect_eq!(resumed_before[2], resumed_after[2]);
+    }
+
+    /// Verifies that the system suspend mode the boot options select restores all active CPUs.
     #[test]
     fn suspend_all_active_system_mode_restores_cpus() {
-        // Exercises the `System` mode of `suspend_all_active` (used by `suspend_system`)
-        // regardless of whether the platform supports `platform_suspend_system`. The non-boot CPUs
-        // are taken offline (waiting for the platform to confirm that they have powered off), the
-        // boot CPU suspends the system (or, if system suspend is not supported, falls back to
+        // Exercises the system mode of `suspend_all_active` (used by `suspend_system`) that the
+        // `kernel.power.deep-suspend-keep-cpu-state` boot option selects, regardless of whether the
+        // platform supports `platform_suspend_system`. The non-boot CPUs are taken offline or
+        // powered off in place (waiting for the platform to confirm that they have powered off),
+        // the boot CPU suspends the system (or, if system suspend is not supported, falls back to
         // suspending just itself) until the resume timer fires, and then the non-boot CPUs are
-        // brought back online. Verifies that every CPU which was online and active beforehand is
-        // online and active again afterwards.
+        // brought back. Verifies that every CPU which was online and active beforehand is online
+        // and active again afterwards.
         #[cfg(target_arch = "riscv64")]
         {
             // TODO(https://fxbug.dev/42086046): Re-enable when RISC-V supports CPU hotplug.
@@ -3540,7 +4817,7 @@ mod tests {
                 unsafe {
                     IdlePowerThread::suspend_all_active(
                         current_boot_time().0.saturating_add(zx_msec(100)),
-                        SuspendMode::System(hotplug_guard.token()),
+                        IdlePowerThread::system_suspend_mode(hotplug_guard.token()),
                     );
                 }
             }
@@ -3559,55 +4836,19 @@ mod tests {
             // masks are back as well.
             expect_eq!(online_before, mp::get_online_mask());
             expect_eq!(active_before, peek_active_mask());
+            let all_back = all_running(active_before);
+            expect_true!(all_back);
+            if !all_back {
+                // `cpu_state_restored` runs on each CPU in turn, and would wait forever on one
+                // that is not back.
+                return false;
+            }
 
+            // Some state the kernel sets at boot is lost when a CPU powers down, so make sure the
+            // resume path restored it on every CPU that may have powered down.
             #[cfg(target_arch = "aarch64")]
             {
-                // Some state the kernel sets at boot is lost when a CPU powers down, so make sure
-                // the resume path restored it on every CPU that may have powered down. Run on each
-                // CPU and check:
-                // - PSTATE.PAN is set (when FEAT_PAN is implemented). It is not saved and restored
-                //   per-thread, so if a CPU had resumed with PAN clear, the threads it switches to
-                //   would observe it clear as well.
-                // - The OS lock is clear. A cold reset sets it, and while set it disables
-                //   breakpoint, watchpoint and software step exceptions.
-                // - The PMU is set up as at boot (when FEAT_PMUv3 is implemented), so that the
-                //   cycle counter counts and EL0 may read it.
-                // SAFETY: Called from normal thread context with no spinlocks held.
-                let previous_affinity = unsafe { ThreadPtr::current().get_cpu_affinity() };
-                let _restore = zr::defer(move || {
-                    // SAFETY: Restores the original CPU affinity on unwind.
-                    let _ = unsafe { ThreadPtr::current().set_cpu_affinity(previous_affinity) };
-                });
-                for cpu in 0..(PerCpu::processor_count() as cpu_num_t) {
-                    if (active_before & cpu_num_to_mask(cpu)) == 0 {
-                        continue;
-                    }
-                    // SAFETY: Pins the test thread to `cpu` with no spinlocks held.
-                    let _ = unsafe { ThreadPtr::current().set_cpu_affinity(cpu_num_to_mask(cpu)) };
-                    if crate::arch_rs::arm64::arm64_mmu_features_pan() {
-                        // SAFETY: `arm64_mmu_features_pan()` confirmed `FEAT_PAN` is supported on
-                        // every online CPU, and kernel code executes at EL1 or higher
-                        // (`CurrentEL.EL >= 1`).
-                        let pan = unsafe { crate::arch_rs::arm64::arm64_read_pan() };
-                        if pan == 0 {
-                            kprintln!("PSTATE.PAN is clear on CPU {}", cpu);
-                        }
-                        expect_ne!(0u64, pan);
-                    }
-                    let os_lock = libarch::arm64::OSLSR_EL1.read().oslk();
-                    if os_lock {
-                        kprintln!("The OS lock is set on CPU {}", cpu);
-                    }
-                    expect_false!(os_lock);
-                    let (boot, now) = (
-                        crate::arch_rs::arm64::Arm64PmuSetup::expected(),
-                        crate::arch_rs::arm64::Arm64PmuSetup::current(),
-                    );
-                    if now != boot {
-                        dprintf!(ALWAYS, "PMU on CPU {}: {:?}, at boot {:?}\n", cpu, now, boot);
-                    }
-                    expect_true!(now == boot);
-                }
+                expect_true!(cpu_state_restored(active_before));
             }
         }
     }

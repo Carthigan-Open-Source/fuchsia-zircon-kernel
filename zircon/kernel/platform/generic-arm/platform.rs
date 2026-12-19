@@ -2048,24 +2048,29 @@ pub fn platform_supports_suspend_off_cpu() -> bool {
     SUSPEND_OFF_CPU_SUPPORTED.load()
 }
 
-/// If not null, the `fn()` that [`refuse_cpu_off_for_test`] calls before it refuses.
+/// If not null, the `fn() -> bool` that [`refuse_cpu_off_for_test`] calls to decide whether to
+/// refuse.
 ///
-/// Safety invariant: only ever holds null or a pointer cast from a `fn()`.
+/// Safety invariant: only ever holds null or a pointer cast from a `fn() -> bool`.
 #[cfg(ktest)]
 static BEFORE_REFUSING_CPU_OFF_FOR_TEST: AtomicPtr<()> = AtomicPtr::new(core::ptr::null_mut());
 
 /// Stands in for the firmware's CPU_OFF while tests make it refuse: runs the function the test
-/// gave, then returns PSCI_DENIED.
+/// gave, and returns PSCI_DENIED if that returns true. If it returns false, returns `None`, so
+/// that the firmware powers the CPU off after all.
 #[cfg(ktest)]
-fn refuse_cpu_off_for_test() -> u64 {
+fn refuse_cpu_off_for_test() -> Option<u64> {
     let before_refusing = BEFORE_REFUSING_CPU_OFF_FOR_TEST.load(Ordering::SeqCst);
     if !before_refusing.is_null() {
         // SAFETY: By `BEFORE_REFUSING_CPU_OFF_FOR_TEST`'s safety invariant, a non-null value was
-        // cast from a `fn()`.
-        let before_refusing = unsafe { core::mem::transmute::<*mut (), fn()>(before_refusing) };
-        before_refusing();
+        // cast from a `fn() -> bool`.
+        let before_refusing =
+            unsafe { core::mem::transmute::<*mut (), fn() -> bool>(before_refusing) };
+        if !before_refusing() {
+            return None;
+        }
     }
-    PSCI_DENIED_IN_W0
+    Some(PSCI_DENIED_IN_W0)
 }
 
 /// Makes the firmware appear to refuse the CPU_OFF of later [`platform_suspend_off_cpu`] calls,
@@ -2073,9 +2078,10 @@ fn refuse_cpu_off_for_test() -> u64 {
 ///
 /// The refusal is faked at the PSCI call itself (see [`psci_fake_cpu_off_for_test`]), so
 /// everything else runs as it would for a real one. `before_refusing` runs at that point, on the
-/// CPU that is being refused, with interrupts disabled.
+/// CPU that would power off, with interrupts disabled, and returns whether to refuse: if it
+/// returns false, the firmware powers that CPU off after all.
 #[cfg(ktest)]
-pub fn platform_suspend_off_cpu_refuse_for_testing(before_refusing: Option<fn()>) {
+pub fn platform_suspend_off_cpu_refuse_for_testing(before_refusing: Option<fn() -> bool>) {
     if let Some(before_refusing) = before_refusing {
         BEFORE_REFUSING_CPU_OFF_FOR_TEST.store(before_refusing as *mut (), Ordering::SeqCst);
         psci_fake_cpu_off_for_test(Some(refuse_cpu_off_for_test));
