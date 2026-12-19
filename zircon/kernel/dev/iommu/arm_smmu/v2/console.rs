@@ -1465,7 +1465,7 @@ impl SmmuV2Bti {
     }
 
     /// Locks down this BTI for the debug console `smmuv2 lock` command.
-    fn cmd_lock(&self, smmu: &SmmuV2, ndx: u32) {
+    pub(super) fn cmd_lock(&self, smmu: &SmmuV2, ndx: u32) {
         let name = self.get_name();
         let bti_name = Self::name_display(&name);
 

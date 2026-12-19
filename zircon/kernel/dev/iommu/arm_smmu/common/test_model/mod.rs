@@ -13,6 +13,8 @@
 //! accesses and translation contexts. Operations in terms of stream match registers, context
 //! banks and SMMUv2 fault registers live in `v2::test_model::SmmuV2UnderTest`.
 
+pub mod sequences;
+
 use core::ffi::c_char;
 use core::fmt;
 
@@ -114,7 +116,10 @@ pub const VERIFY_EXHAUSTIVE_MAX_PAGES: u64 = 2048;
 pub const MAX_MODEL_BTIS: usize = 16;
 
 /// Maximum number of PMT instances tracked by [`AbstractIommuSpec`] and harnesses.
-pub const MAX_MODEL_PMTS: usize = 64;
+///
+/// Must exceed the maximum simultaneous open PMTs across all active BTIs in
+/// `sequences::run_randomized_mini_stress` (`6` BTIs * (`12` pinned + `1` unpinned-open) = `78`).
+pub const MAX_MODEL_PMTS: usize = 96;
 
 /// Maximum number of discontiguous pages per PMT in [`AbstractIommuSpec`].
 pub const MAX_DISCONTIG_PAGES: usize = 64;
