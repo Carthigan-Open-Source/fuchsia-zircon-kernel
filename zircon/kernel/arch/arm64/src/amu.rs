@@ -19,6 +19,21 @@
 //! initialization, so `AMUSERENR_EL0` is cleared and the counter enables are
 //! checked again there.
 //!
+//! On a CPU that is used, the kernel accumulates per-CPU offsets across CPU
+//! power-down so [`read_curr_cpu`] stays monotonic across offline and suspend
+//! cycles.
+//!
+//! Whether a power-down resets the counters is up to firmware and hardware, and
+//! nothing describes it to the kernel. The kernel expects what Trusted
+//! Firmware-A does: the counters are saved and restored across a PSCI suspend
+//! that powers the core down, and they restart from zero after `CPU_OFF`. So
+//! it adds a counter's last value to its offset when the CPU is turned off,
+//! and adds nothing after a suspend. It checks that expectation each time the
+//! core is back. A counter that reads lower after a suspend was reset, and its
+//! last value is added then. A counter that does not read lower after
+//! `CPU_OFF` may have been kept, which the kernel cannot tell from a counter
+//! that restarted and already passed its last value, so it only logs that.
+//!
 //! `k amu` reads the AMU configuration registers, the four architected group 0
 //! counters, and any implemented group 1 (auxiliary) event-type and counter
 //! registers on each online CPU (or one specified CPU), sampling counter deltas
@@ -69,6 +84,52 @@ const GROUP0_ALL_MASK: u64 = (1 << MAX_GROUP0_COUNTERS) - 1;
 const AMUSERENR_EL0: SysReg<spec::AMUSERENR_EL0, u64> = SysReg::new();
 const AMCNTENSET0_EL0: SysReg<spec::AMCNTENSET0_EL0, u64> = SysReg::new();
 const AMCNTENSET1_EL0: SysReg<spec::AMCNTENSET1_EL0, u64> = SysReg::new();
+const AMEVCNTR00_EL0: SysReg<spec::AMEVCNTR00_EL0, u64> = SysReg::new();
+const AMEVCNTR01_EL0: SysReg<spec::AMEVCNTR01_EL0, u64> = SysReg::new();
+const AMEVCNTR02_EL0: SysReg<spec::AMEVCNTR02_EL0, u64> = SysReg::new();
+const AMEVCNTR03_EL0: SysReg<spec::AMEVCNTR03_EL0, u64> = SysReg::new();
+
+/// The four architected group 0 Activity Monitors Unit counters.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Counters {
+    /// Processor cycles (`AMEVCNTR00_EL0`, `CPU_CYCLES`).
+    pub cpu_cycles: u64,
+    /// Constant-frequency reference cycles (`AMEVCNTR01_EL0`, `CNT_CYCLES`).
+    pub cnt_cycles: u64,
+    /// Instructions retired (`AMEVCNTR02_EL0`, `INST_RETIRED`).
+    pub inst_retired: u64,
+    /// Memory-stall backend cycles (`AMEVCNTR03_EL0`, `STALL_BACKEND_MEM`).
+    pub stall_backend_mem: u64,
+}
+
+impl Counters {
+    /// Returns the component-wise wrapping sum of two counter snapshots.
+    #[inline]
+    pub const fn wrapping_add(self, rhs: Self) -> Self {
+        Self {
+            cpu_cycles: self.cpu_cycles.wrapping_add(rhs.cpu_cycles),
+            cnt_cycles: self.cnt_cycles.wrapping_add(rhs.cnt_cycles),
+            inst_retired: self.inst_retired.wrapping_add(rhs.inst_retired),
+            stall_backend_mem: self.stall_backend_mem.wrapping_add(rhs.stall_backend_mem),
+        }
+    }
+
+    #[inline]
+    const fn to_array(self) -> [u64; MAX_GROUP0_COUNTERS] {
+        [self.cpu_cycles, self.cnt_cycles, self.inst_retired, self.stall_backend_mem]
+    }
+
+    /// Returns the component-wise wrapping difference `self - rhs`.
+    #[inline]
+    pub const fn wrapping_sub(self, rhs: Self) -> Self {
+        Self {
+            cpu_cycles: self.cpu_cycles.wrapping_sub(rhs.cpu_cycles),
+            cnt_cycles: self.cnt_cycles.wrapping_sub(rhs.cnt_cycles),
+            inst_retired: self.inst_retired.wrapping_sub(rhs.inst_retired),
+            stall_backend_mem: self.stall_backend_mem.wrapping_sub(rhs.stall_backend_mem),
+        }
+    }
+}
 
 layout!({
     /// What a CPU detected about its AMU in [`init_percpu`]. It is one word so
@@ -156,18 +217,21 @@ impl Features {
 /// it, about itself.
 static LOGGED_AMU_PRESENT_BUT_DISABLED: AtomicBool = AtomicBool::new(false);
 
-/// Per-CPU AMU state.
+/// Per-CPU AMU state: what was detected, whether the counters are used, and
+/// the offsets accumulated across CPU power-down.
 ///
-/// Aligned to `MAX_CACHE_LINE` to avoid false sharing between CPUs. Each slot
-/// is only mutated on its owning CPU with migration prevented (or interrupts
-/// disabled), so `Relaxed` atomic accesses compile to plain loads and stores
-/// while keeping diagnostic reads free of data races.
-#[repr(align(64))]
+/// Aligned to `MAX_CACHE_LINE` to avoid false sharing between CPUs, with
+/// `#[repr(C)]` keeping the hot-path fields (`offsets` and `enabled`, read by
+/// [`read_curr_cpu`]) in the first cache line. Each slot is only mutated on
+/// its owning CPU with migration prevented (or interrupts disabled), so
+/// `Relaxed` atomic accesses compile to plain loads and stores while keeping
+/// diagnostic reads free of data races.
+#[repr(C, align(64))]
 struct PerCpuAmu {
+    /// Offsets accumulated across CPU power-down and suspend resets.
+    offsets: [AtomicU64; MAX_GROUP0_COUNTERS],
     /// Whether the kernel uses the group 0 counters of this CPU.
     enabled: AtomicBool,
-    /// The [`Features`] word of this CPU.
-    features: AtomicU64,
     /// Whether this CPU has logged that it is about to access AMU registers.
     /// Logged once, for the same reason as `logged_unusable`.
     logged_access: AtomicBool,
@@ -175,21 +239,49 @@ struct PerCpuAmu {
     /// initialized again each time it is turned on, which can be often, so
     /// this is logged once.
     logged_unusable: AtomicBool,
+    /// Set by `note_cpu_off`, until `check_after_cpu_on` has looked at `last_off`.
+    off_pending: AtomicBool,
+    /// Each unexpected case is logged once per CPU.
+    logged_reset_by_suspend: AtomicBool,
+    logged_kept_by_cpu_off: AtomicBool,
     /// Set by [`resume_curr_cpu`] when counters were found disabled after a
     /// suspend, and cleared when [`log_pending_resume_curr_cpu`] logs it.
     pending_log_disabled_after_resume: AtomicBool,
+    /// Set by [`resume_curr_cpu`] on the first suspend that reset a counter,
+    /// and cleared when [`log_pending_resume_curr_cpu`] logs it.
+    pending_log_reset_by_suspend: AtomicBool,
+    /// The [`Features`] word of this CPU.
+    features: AtomicU64,
+    /// The counters as they were read just before the last `CPU_OFF`.
+    last_off: [AtomicU64; MAX_GROUP0_COUNTERS],
 }
 
 zr::static_assert!(core::mem::align_of::<PerCpuAmu>() == super::MAX_CACHE_LINE);
+zr::static_assert!(core::mem::size_of::<PerCpuAmu>() == 2 * super::MAX_CACHE_LINE);
+zr::static_assert!(
+    core::mem::offset_of!(PerCpuAmu, offsets)
+        + core::mem::size_of::<[AtomicU64; MAX_GROUP0_COUNTERS]>()
+        <= super::MAX_CACHE_LINE
+);
+zr::static_assert!(
+    core::mem::offset_of!(PerCpuAmu, enabled) + core::mem::size_of::<AtomicBool>()
+        <= super::MAX_CACHE_LINE
+);
 
 impl PerCpuAmu {
     const fn new() -> Self {
         Self {
+            offsets: [const { AtomicU64::new(0) }; MAX_GROUP0_COUNTERS],
             enabled: AtomicBool::new(false),
-            features: AtomicU64::new(0),
             logged_access: AtomicBool::new(false),
             logged_unusable: AtomicBool::new(false),
+            off_pending: AtomicBool::new(false),
+            logged_reset_by_suspend: AtomicBool::new(false),
+            logged_kept_by_cpu_off: AtomicBool::new(false),
             pending_log_disabled_after_resume: AtomicBool::new(false),
+            pending_log_reset_by_suspend: AtomicBool::new(false),
+            features: AtomicU64::new(0),
+            last_off: [const { AtomicU64::new(0) }; MAX_GROUP0_COUNTERS],
         }
     }
 
@@ -206,12 +298,90 @@ impl PerCpuAmu {
         self.features.store(features.bits(), Ordering::Relaxed);
     }
 
+    #[inline]
+    fn offsets(&self) -> Counters {
+        Counters {
+            cpu_cycles: self.offsets[0].load(Ordering::Relaxed),
+            cnt_cycles: self.offsets[1].load(Ordering::Relaxed),
+            inst_retired: self.offsets[2].load(Ordering::Relaxed),
+            stall_backend_mem: self.offsets[3].load(Ordering::Relaxed),
+        }
+    }
+
+    #[inline]
+    fn accumulate(&self, raw: Counters) {
+        let next = self.offsets().wrapping_add(raw);
+        self.offsets[0].store(next.cpu_cycles, Ordering::Relaxed);
+        self.offsets[1].store(next.cnt_cycles, Ordering::Relaxed);
+        self.offsets[2].store(next.inst_retired, Ordering::Relaxed);
+        self.offsets[3].store(next.stall_backend_mem, Ordering::Relaxed);
+    }
+
+    #[inline]
+    fn read_with_offset(&self, raw: Counters) -> Counters {
+        self.offsets().wrapping_add(raw)
+    }
+
+    /// Accounts for a `CPU_OFF` that is about to happen, where the counters are
+    /// expected to restart from zero: adds their last values, `raw`, to the
+    /// offsets, and keeps them for [`Self::check_after_cpu_on`].
+    fn note_cpu_off(&self, raw: Counters) {
+        self.accumulate(raw);
+        for (last, value) in self.last_off.iter().zip(raw.to_array()) {
+            last.store(value, Ordering::Relaxed);
+        }
+        self.off_pending.store(true, Ordering::Relaxed);
+    }
+
+    /// Checks the counters, read as `now`, after the CPU came back from the
+    /// `CPU_OFF` that [`Self::note_cpu_off`] accounted for. Returns `None` if
+    /// there was none, and otherwise whether some counter did not read lower
+    /// than before. Such a counter was either kept across the power-off, in
+    /// which case its last value is now counted twice, or it restarted and
+    /// has already passed a small last value. The two look the same from here,
+    /// so nothing is changed.
+    fn check_after_cpu_on(&self, now: Counters) -> Option<bool> {
+        if !self.off_pending.swap(false, Ordering::Relaxed) {
+            return None;
+        }
+        let mut not_lower = false;
+        for (last, value) in self.last_off.iter().zip(now.to_array()) {
+            let last = last.load(Ordering::Relaxed);
+            not_lower |= last != 0 && value >= last;
+        }
+        Some(not_lower)
+    }
+
+    /// Accounts for a suspend that powered the core down, where the counters
+    /// are expected to be kept: adds nothing for a counter that reads, in
+    /// `now`, at least what it read before the suspend, in `saved`. A counter
+    /// that reads lower was reset, so its saved value is added to its offset,
+    /// and the first reset on this CPU arms the deferred resume log. Returns
+    /// whether any counter was reset.
+    fn fold_after_suspend(&self, saved: Counters, now: Counters) -> bool {
+        let mut reset = false;
+        for (i, (saved, now)) in saved.to_array().into_iter().zip(now.to_array()).enumerate() {
+            if now < saved {
+                let offset = self.offsets[i].load(Ordering::Relaxed);
+                self.offsets[i].store(offset.wrapping_add(saved), Ordering::Relaxed);
+                reset = true;
+            }
+        }
+        if reset && !self.logged_reset_by_suspend.swap(true, Ordering::Relaxed) {
+            self.pending_log_reset_by_suspend.store(true, Ordering::Relaxed);
+        }
+        reset
+    }
+
     /// Stops using the counters of this CPU after a suspend left them no
     /// longer all enabled. `enabled0` is `AMCNTENSET0_EL0` as read after the
     /// suspend. The record takes it, so that it reports the current state and
     /// no longer says that the counters are usable, and arms the deferred
-    /// resume log.
-    fn disable_after_suspend(&self, enabled0: u64) {
+    /// resume log. The values from before the suspend, `saved`, are added to
+    /// the offsets first, so that the totals do not go backwards if a later
+    /// `CPU_ON` enables the counters again.
+    fn disable_after_suspend(&self, enabled0: u64, saved: Counters) {
+        self.accumulate(saved);
         let mut features = self.features();
         features.set_enabled0(enabled0 as u16);
         self.set_features(features);
@@ -227,9 +397,28 @@ impl PerCpuAmu {
             false
         }
     }
+
+    fn take_pending_reset_by_suspend(&self) -> bool {
+        if self.pending_log_reset_by_suspend.load(Ordering::Relaxed) {
+            self.pending_log_reset_by_suspend.store(false, Ordering::Relaxed);
+            true
+        } else {
+            false
+        }
+    }
 }
 
 static PERCPU_AMU: [PerCpuAmu; SMP_MAX_CPUS] = [const { PerCpuAmu::new() }; SMP_MAX_CPUS];
+
+#[inline]
+fn read_raw_group0() -> Counters {
+    Counters {
+        cpu_cycles: AMEVCNTR00_EL0.read(),
+        cnt_cycles: AMEVCNTR01_EL0.read(),
+        inst_retired: AMEVCNTR02_EL0.read(),
+        stall_backend_mem: AMEVCNTR03_EL0.read(),
+    }
+}
 
 /// Detects the AMU of the calling CPU during boot and hotplug (`CPU_ON`), and
 /// with `kernel.arm64.enable-amu` sets it up for use by the kernel.
@@ -294,6 +483,9 @@ pub(super) fn init_percpu() {
 
     if !features.is_usable() {
         slot.enabled.store(false, Ordering::Relaxed);
+        // The counters are not looked at this time, so drop the `CPU_OFF` snapshot. A later
+        // `CPU_ON` must not compare against it.
+        slot.off_pending.store(false, Ordering::Relaxed);
         if !slot.logged_unusable.swap(true, Ordering::Relaxed) {
             dprintf!(
                 CRITICAL,
@@ -316,6 +508,33 @@ pub(super) fn init_percpu() {
             features.amu_id(),
         );
     }
+
+    isb();
+    if slot.check_after_cpu_on(read_raw_group0()) == Some(true)
+        && !slot.logged_kept_by_cpu_off.swap(true, Ordering::Relaxed)
+    {
+        dprintf!(
+            INFO,
+            "ARM cpu {}: an AMU counter did not restart after CPU_OFF; its total may count \
+             the time before the power-off twice\n",
+            cpu,
+        );
+    }
+}
+
+/// Saves the calling CPU's group 0 counter values into its per-CPU offset before
+/// the CPU powers off via `PSCI_CPU_OFF`.
+///
+/// Must be called on the unplugging CPU with interrupts disabled, before
+/// signaling unplug completion.
+pub(super) fn save_for_power_down() {
+    debug_assert!(crate::arch_rs::ints_disabled());
+    let slot = &PERCPU_AMU[arch_curr_cpu_num() as usize];
+    if !slot.is_enabled() {
+        return;
+    }
+    isb();
+    slot.note_cpu_off(read_raw_group0());
 }
 
 /// What [`resume_curr_cpu`] needs to know about the calling CPU from before
@@ -327,12 +546,13 @@ pub(super) fn init_percpu() {
 #[derive(Debug)]
 #[must_use]
 pub struct SuspendState {
-    /// Whether the kernel was using the counters of this CPU.
-    enabled: bool,
+    /// The raw group 0 counters. `None` if the kernel was not using the
+    /// counters of this CPU.
+    counters: Option<Counters>,
 }
 
-/// Notes the calling CPU's AMU state before a PSCI suspend call that may power
-/// down the core.
+/// Snapshots the calling CPU's raw group 0 counters before a PSCI suspend call
+/// that may power down the core.
 ///
 /// Pair with [`resume_curr_cpu`] if the PSCI call actually powered the CPU
 /// down.
@@ -342,12 +562,18 @@ pub struct SuspendState {
 /// Interrupts must be disabled, and must stay disabled until the PSCI call.
 pub unsafe fn suspend_curr_cpu() -> SuspendState {
     debug_assert!(crate::arch_rs::ints_disabled());
-    SuspendState { enabled: PERCPU_AMU[arch_curr_cpu_num() as usize].is_enabled() }
+    let slot = &PERCPU_AMU[arch_curr_cpu_num() as usize];
+    if !slot.is_enabled() {
+        return SuspendState { counters: None };
+    }
+    isb();
+    SuspendState { counters: Some(read_raw_group0()) }
 }
 
 /// Restores AMU control state after returning from a PSCI power-down suspend,
-/// and stops using the counters of the calling CPU if they are no longer all
-/// enabled.
+/// and adds to the calling CPU's offsets the pre-suspend value of any counter
+/// that the suspend reset (see the module documentation). Stops using the
+/// counters of the calling CPU if they are no longer all enabled.
 ///
 /// A CPU that powered down comes back through `psci_do_resume`, which bypasses
 /// `arch_late_init_percpu`, so this redoes the part of [`init_percpu`] that the
@@ -380,14 +606,18 @@ pub unsafe fn resume_curr_cpu(state: SuspendState) {
     // `CPU_ON` except at boot. In theory, it could get stuck with its counters
     // disabled, but we do not expect firmware to change the state of the
     // counters across suspends.
-    if !state.enabled {
+    let Some(saved_counters) = state.counters else {
         return;
-    }
+    };
 
     let enabled0 = AMCNTENSET0_EL0.read();
     if (enabled0 & GROUP0_ALL_MASK) != GROUP0_ALL_MASK {
-        slot.disable_after_suspend(enabled0);
+        slot.disable_after_suspend(enabled0, saved_counters);
+        return;
     }
+
+    isb();
+    slot.fold_after_suspend(saved_counters, read_raw_group0());
 }
 
 /// Emits any log messages recorded by [`resume_curr_cpu`] on the calling CPU.
@@ -407,6 +637,9 @@ pub fn log_pending_resume_curr_cpu() {
             slot.features().enabled0(),
         );
     }
+    if slot.take_pending_reset_by_suspend() {
+        dprintf!(INFO, "ARM cpu {}: a suspend reset an AMU counter; kept its total\n", cpu);
+    }
 }
 
 /// Returns whether kernel AMU counter tracking is enabled on the calling CPU.
@@ -417,6 +650,22 @@ pub fn log_pending_resume_curr_cpu() {
 pub fn is_enabled_on_curr_cpu() -> bool {
     debug_assert!(crate::arch_rs::ints_disabled() || !crate::kernel::thread::preempt_is_enabled());
     PERCPU_AMU[arch_curr_cpu_num() as usize].is_enabled()
+}
+
+/// Reads the calling CPU's monotonic group 0 AMU counters (hardware values plus
+/// offsets accumulated across CPU power-down and suspend).
+///
+/// Returns `None` if AMU is not enabled on the calling CPU. Call with interrupts
+/// or preemption disabled so the calling thread cannot migrate between reading
+/// the per-CPU offset and the counter registers.
+#[inline]
+pub fn read_curr_cpu() -> Option<Counters> {
+    debug_assert!(crate::arch_rs::ints_disabled() || !crate::kernel::thread::preempt_is_enabled());
+    let slot = &PERCPU_AMU[arch_curr_cpu_num() as usize];
+    if !slot.is_enabled() {
+        return None;
+    }
+    Some(slot.read_with_offset(read_raw_group0()))
 }
 
 /// Fractional bits of the `delta_cycles / delta_cnt` ratio in [`implied_clock_mhz`].
@@ -494,7 +743,8 @@ mod console {
     use zx_types::ZX_OK;
 
     use super::{
-        Features, MAX_GROUP0_COUNTERS, PERCPU_AMU, implied_clock_mhz, is_enabled_on_curr_cpu,
+        Features, MAX_GROUP0_COUNTERS, PERCPU_AMU, arch_curr_cpu_num, implied_clock_mhz,
+        is_enabled_on_curr_cpu, read_curr_cpu,
     };
     use crate::arch_rs::arm64::arch::arm64_get_boot_el;
     use crate::console::{CMD_AVAIL_NORMAL, CmdArgs, static_command};
@@ -614,8 +864,13 @@ mod console {
         amuserenr: AtomicU64,
         /// `AMCNTENSET0_EL0`.
         enabled0: AtomicU64,
-        /// Whether the kernel uses the counters of this CPU.
+        /// Whether the kernel uses the counters of this CPU. Only then are
+        /// `kernel_offsets` and `kernel_totals` filled in.
         kernel_enabled: AtomicBool,
+        /// The offsets that the kernel accumulated across power-down.
+        kernel_offsets: [AtomicU64; MAX_GROUP0_COUNTERS],
+        /// What [`read_curr_cpu`] returned: the counters plus the offsets.
+        kernel_totals: [AtomicU64; MAX_GROUP0_COUNTERS],
         /// Bit n is set if group 1 counter n is implemented.
         g1_mask: AtomicU64,
         /// `AMCNTENSET1_EL0`, read only if there are group 1 counters.
@@ -640,6 +895,8 @@ mod console {
                 amuserenr: AtomicU64::new(0),
                 enabled0: AtomicU64::new(0),
                 kernel_enabled: AtomicBool::new(false),
+                kernel_offsets: [const { AtomicU64::new(0) }; MAX_GROUP0_COUNTERS],
+                kernel_totals: [const { AtomicU64::new(0) }; MAX_GROUP0_COUNTERS],
                 g1_mask: AtomicU64::new(0),
                 enabled1: AtomicU64::new(0),
                 event_types: [const { AtomicU64::new(0) }; MAX_GROUP1_COUNTERS],
@@ -747,6 +1004,18 @@ mod console {
         let Ok(counters) = read_config(Some(slot), |reg| Some((reg.read)())) else {
             return;
         };
+
+        // This runs in an IPI callback with interrupts disabled, so the offsets and the
+        // totals belong together: this CPU cannot be suspended or turned off between the two.
+        if let Some(totals) = read_curr_cpu() {
+            let offsets = PERCPU_AMU[arch_curr_cpu_num() as usize].offsets().to_array();
+            for (dst, val) in slot.kernel_offsets.iter().zip(offsets) {
+                dst.store(val, Ordering::Relaxed);
+            }
+            for (dst, val) in slot.kernel_totals.iter().zip(totals.to_array()) {
+                dst.store(val, Ordering::Relaxed);
+            }
+        }
 
         isb();
         for i in 0..counters.g0_count {
@@ -916,6 +1185,28 @@ mod console {
             load(&sample.enabled0),
             cg1nc,
         );
+        if sample.kernel_enabled.load(Ordering::Relaxed) {
+            let [cycles, cnt, inst, stall_mem] =
+                core::array::from_fn(|i| load(&sample.kernel_offsets[i]));
+            kprintln!(
+                "amu: cpu {}: kernel offsets: cycles={:#x} cnt={:#x} inst={:#x} stall_mem={:#x}",
+                cpu,
+                cycles,
+                cnt,
+                inst,
+                stall_mem,
+            );
+            let [cycles, cnt, inst, stall_mem] =
+                core::array::from_fn(|i| load(&sample.kernel_totals[i]));
+            kprintln!(
+                "amu: cpu {}: kernel totals:  cycles={:#x} cnt={:#x} inst={:#x} stall_mem={:#x}",
+                cpu,
+                cycles,
+                cnt,
+                inst,
+                stall_mem,
+            );
+        }
 
         if cg1nc > 0 {
             kprintln!(
@@ -1120,22 +1411,24 @@ mod console {
 }
 
 #[cfg(ktest)]
-/// Unit tests for arm64 AMU per-CPU detection and frequency helpers.
+/// Unit tests for arm64 AMU detection, offset persistence, and live reads.
 #[unittest::suite(name = "arm64_amu")]
 mod tests {
     use core::sync::atomic::Ordering;
 
-    use unittest::{assert_eq, assert_false, assert_true, expect_eq, expect_false, expect_true};
+    use unittest::{
+        assert_eq, assert_false, assert_true, expect_eq, expect_false, expect_gt, expect_true,
+    };
 
     use boot_options::BootOptions;
     use libarch::arm64::{
         ActivityMonitorsConfigurationRegister, ActivityMonitorsCounterGroupConfigurationRegister,
-        ID_AA64PFR0_EL1, IdAa64Pfr0Amu, ProcessorFeatureRegister0,
+        ID_AA64PFR0_EL1, IdAa64Pfr0Amu, ProcessorFeatureRegister0, isb,
     };
 
     use super::{
-        AMUSERENR_EL0, Features, MAX_DELTA_CYCLES, PERCPU_AMU, PerCpuAmu, implied_clock_mhz,
-        is_enabled_on_curr_cpu,
+        AMUSERENR_EL0, Counters, Features, MAX_DELTA_CYCLES, PERCPU_AMU, PerCpuAmu,
+        implied_clock_mhz, is_enabled_on_curr_cpu, read_curr_cpu,
     };
     use crate::arch_rs::InterruptDisableGuard;
     use crate::arch_rs::arm64::mp::arch_curr_cpu_num;
@@ -1313,7 +1606,7 @@ mod tests {
         slot.enabled.store(true, Ordering::Relaxed);
         assert_false!(slot.take_pending_disabled_after_resume());
 
-        slot.disable_after_suspend(0x3);
+        slot.disable_after_suspend(0x3, Counters::default());
         assert_false!(slot.is_enabled());
         assert_true!(slot.take_pending_disabled_after_resume());
         assert_false!(slot.take_pending_disabled_after_resume());
@@ -1325,7 +1618,141 @@ mod tests {
         assert_true!(after == features);
     }
 
-    /// Tests what this CPU recorded at init against the CPU itself.
+    /// Tests per-CPU offset accumulation across multiple power-down cycles and u64 wrap.
+    #[test]
+    fn test_percpu_offset_accumulation() {
+        let slot = PerCpuAmu::new();
+        assert_false!(slot.is_enabled());
+        assert_true!(slot.offsets() == Counters::default());
+
+        let before_first_off = Counters {
+            cpu_cycles: 1_000,
+            cnt_cycles: 100,
+            inst_retired: 800,
+            stall_backend_mem: 50,
+        };
+        assert_true!(slot.read_with_offset(before_first_off) == before_first_off);
+
+        // First power-down saves hardware counts into offsets.
+        slot.accumulate(before_first_off);
+        let after_first_on =
+            Counters { cpu_cycles: 250, cnt_cycles: 25, inst_retired: 200, stall_backend_mem: 10 };
+        let total_after_first = slot.read_with_offset(after_first_on);
+        assert_eq!(total_after_first.cpu_cycles, 1_250);
+        assert_eq!(total_after_first.cnt_cycles, 125);
+        assert_eq!(total_after_first.inst_retired, 1_000);
+        assert_eq!(total_after_first.stall_backend_mem, 60);
+
+        // Second power-down folds the post-resume hardware counts on top.
+        slot.accumulate(after_first_on);
+        let after_second_on =
+            Counters { cpu_cycles: 500, cnt_cycles: 50, inst_retired: 400, stall_backend_mem: 20 };
+        let total_after_second = slot.read_with_offset(after_second_on);
+        assert_eq!(total_after_second.cpu_cycles, 1_750);
+        assert_eq!(total_after_second.cnt_cycles, 175);
+        assert_eq!(total_after_second.inst_retired, 1_400);
+        assert_eq!(total_after_second.stall_backend_mem, 80);
+
+        // Wrapping across u64::MAX preserves exact deltas via `wrapping_sub`.
+        let wrap_slot = PerCpuAmu::new();
+        let near_max = Counters {
+            cpu_cycles: u64::MAX - 10,
+            cnt_cycles: u64::MAX - 5,
+            inst_retired: u64::MAX - 1,
+            stall_backend_mem: u64::MAX,
+        };
+        wrap_slot.accumulate(near_max);
+        let post_wrap =
+            Counters { cpu_cycles: 25, cnt_cycles: 10, inst_retired: 2, stall_backend_mem: 1 };
+        let wrapped = wrap_slot.read_with_offset(post_wrap);
+        let delta = wrapped.wrapping_sub(near_max);
+        assert_eq!(delta.cpu_cycles, 25);
+        assert_eq!(delta.cnt_cycles, 10);
+        assert_eq!(delta.inst_retired, 2);
+        assert_eq!(delta.stall_backend_mem, 1);
+    }
+
+    /// Tests the offsets for each way a power-down can treat the counters.
+    #[test]
+    fn test_power_down_cases() {
+        let before = Counters {
+            cpu_cycles: 1_000,
+            cnt_cycles: 100,
+            inst_retired: 800,
+            stall_backend_mem: 50,
+        };
+        let more =
+            Counters { cpu_cycles: 30, cnt_cycles: 3, inst_retired: 20, stall_backend_mem: 1 };
+        let kept = before.wrapping_add(more);
+
+        // A suspend that keeps the counters, as expected: nothing is added.
+        let slot = PerCpuAmu::new();
+        assert_false!(slot.fold_after_suspend(before, kept));
+        assert_false!(slot.take_pending_reset_by_suspend());
+        assert_true!(slot.offsets() == Counters::default());
+        assert_true!(slot.read_with_offset(kept) == kept);
+        // The same when the counters did not move at all.
+        assert_false!(slot.fold_after_suspend(before, before));
+        assert_false!(slot.take_pending_reset_by_suspend());
+        assert_true!(slot.offsets() == Counters::default());
+
+        // A suspend that resets the counters: their saved values are added,
+        // and the deferred reset log is armed once per CPU.
+        let slot = PerCpuAmu::new();
+        assert_true!(slot.fold_after_suspend(before, more));
+        assert_true!(slot.take_pending_reset_by_suspend());
+        assert_false!(slot.take_pending_reset_by_suspend());
+        assert_true!(slot.offsets() == before);
+        assert_true!(slot.read_with_offset(more) == kept);
+        // A second reset still folds offsets, without re-arming the log.
+        assert_true!(slot.fold_after_suspend(before, more));
+        assert_false!(slot.take_pending_reset_by_suspend());
+
+        // A suspend that resets only some counters: only those are added.
+        let slot = PerCpuAmu::new();
+        let mixed = Counters { inst_retired: 20, stall_backend_mem: 1, ..kept };
+        assert_true!(slot.fold_after_suspend(before, mixed));
+        let offsets = slot.offsets();
+        assert_eq!(offsets.cpu_cycles, 0);
+        assert_eq!(offsets.cnt_cycles, 0);
+        assert_eq!(offsets.inst_retired, 800);
+        assert_eq!(offsets.stall_backend_mem, 50);
+        assert_true!(slot.read_with_offset(mixed) == kept);
+
+        // CPU_OFF that restarts the counters, as expected: the last values are
+        // added at power-off, and the check afterwards finds nothing.
+        let slot = PerCpuAmu::new();
+        assert_true!(slot.check_after_cpu_on(more).is_none());
+        slot.note_cpu_off(before);
+        assert_true!(slot.offsets() == before);
+        assert_true!(slot.check_after_cpu_on(more) == Some(false));
+        assert_true!(slot.read_with_offset(more) == kept);
+        // The check is for one power-off only.
+        assert_true!(slot.check_after_cpu_on(more).is_none());
+
+        // CPU_OFF that keeps the counters: the check reports it. The offsets
+        // are not changed, so the last values are counted twice.
+        let slot = PerCpuAmu::new();
+        slot.note_cpu_off(before);
+        assert_true!(slot.check_after_cpu_on(kept) == Some(true));
+        assert_true!(slot.offsets() == before);
+        assert_true!(slot.read_with_offset(kept) == before.wrapping_add(kept));
+
+        // A counter that was still zero at power-off says nothing either way.
+        let slot = PerCpuAmu::new();
+        slot.note_cpu_off(Counters { stall_backend_mem: 0, ..before });
+        assert_true!(slot.check_after_cpu_on(more) == Some(false));
+
+        // A suspend that leaves the counters unusable stops tracking, and the totals do not go
+        // backwards when the counters are enabled again and have restarted.
+        let slot = PerCpuAmu::new();
+        slot.enabled.store(true, Ordering::Relaxed);
+        slot.disable_after_suspend(0x3, before);
+        assert_false!(slot.is_enabled());
+        assert_true!(slot.read_with_offset(Counters::default()) == before);
+    }
+
+    /// Tests this CPU's init record and, if the kernel uses its AMU, its live counters.
     #[test]
     fn test_live_amu_state() {
         let _irqd = InterruptDisableGuard::new();
@@ -1345,8 +1772,28 @@ mod tests {
         if BootOptions::get().arm64_enable_amu && features.has_amu() {
             expect_eq!(AMUSERENR_EL0.read(), 0);
         }
-        if is_enabled_on_curr_cpu() {
+        if !is_enabled_on_curr_cpu() {
+            expect_true!(read_curr_cpu().is_none());
+        } else {
             expect_true!(features.is_usable());
+            let first = read_curr_cpu();
+            expect_true!(first.is_some());
+            let mut acc = 0u64;
+            for i in 0..64u64 {
+                acc = acc.wrapping_add(core::hint::black_box(i));
+            }
+            core::hint::black_box(acc);
+            // `read_curr_cpu()` omits `isb()` for hot-path performance, so
+            // synchronize before the second read to prevent speculative
+            // reordering ahead of the loop.
+            isb();
+            let second = read_curr_cpu();
+            expect_true!(second.is_some());
+            if let (Some(first), Some(second)) = (first, second) {
+                let delta = second.wrapping_sub(first);
+                expect_gt!(delta.cpu_cycles, 0);
+                expect_gt!(delta.inst_retired, 0);
+            }
         }
     }
 }

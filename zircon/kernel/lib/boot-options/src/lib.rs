@@ -1376,6 +1376,8 @@ pub struct BootOptions {
     /// supported by hardware. When enabled, each CPU that has an AMU clears
     /// `AMUSERENR_EL0` and checks that its four architected group 0 counters are
     /// present, 64 bits wide and enabled. A CPU that fails the check is left out.
+    /// The kernel keeps the counter totals of a CPU across CPU power-down and
+    /// suspend.
     ///
     /// When disabled, the kernel only reads the ID register that says whether a CPU
     /// has an AMU. It does not access the AMU system registers: it leaves the EL0 AMU
