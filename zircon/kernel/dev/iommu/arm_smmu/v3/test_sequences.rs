@@ -1769,7 +1769,7 @@ fn run_small_scenario(sut: &mut RustSmmuV3Harness, mode: &str) -> bool {
 /// Calls `each` with the name and configuration of every simulated hardware variant, and with
 /// whether the sequences shared with SMMUv2 fit it (they use stream IDs up to 0x11f). Stops and
 /// returns `false` as soon as `each` does.
-fn for_each_hardware_variant(mut each: impl FnMut(&str, SimV3Config, bool) -> bool) -> bool {
+pub fn for_each_hardware_variant(mut each: impl FnMut(&str, SimV3Config, bool) -> bool) -> bool {
     let base = SimV3Config::default();
     let variants: &[(&str, SimV3Config, bool)] = &[
         ("default", base, true),

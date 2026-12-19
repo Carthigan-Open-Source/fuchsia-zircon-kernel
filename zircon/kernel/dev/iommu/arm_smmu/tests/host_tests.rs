@@ -36,9 +36,9 @@ mod arm_smmu;
 use arm_smmu::common::test_model::sequences;
 use arm_smmu::common::{ArmSmmuMode, host_env};
 use arm_smmu::unit_tests;
-use arm_smmu::v2::test_model::{MODEL_DETECTOR_SELF_TESTS, RustSmmuV2Harness};
+use arm_smmu::v2::test_model::{MODEL_DETECTOR_SELF_TESTS, RustSmmuV2Harness, SimHardwareConfig};
 use arm_smmu::v2::test_sequences;
-use arm_smmu::v3::test_model::RustSmmuV3Harness;
+use arm_smmu::v3::test_model::{RustSmmuV3Harness, SimV3Config};
 use arm_smmu::v3::test_sequences as v3_sequences;
 
 /// Asserts that `test` passes and that it gave back every page and spinlock it took.
@@ -622,6 +622,113 @@ fn v3_randomized_mini_stress_fresh_seed() {
     run_v3_sequence(|sut| {
         sequences::run_randomized_mini_stress(sut, ArmSmmuMode::Passthru, seed.wrapping_add(1), 300)
     });
+}
+
+/// A long run of the randomized stress sequence: SMMUv2, and SMMUv3 on every simulated hardware
+/// variant the shared sequences fit, in both modes, with a new seed each round, until a time
+/// budget is spent.
+///
+/// The ordinary tests give the default hardware 200 and 300 steps and each variant 60. This is
+/// for the occasions which deserve more, such as before and after rewriting history. It is not
+/// run by default:
+///
+/// ```text
+/// ARM_SMMU_STRESS_SECONDS=600 arm_smmu_tests --ignored --nocapture long_randomized_stress
+/// ```
+///
+/// `ARM_SMMU_STRESS_SECONDS` defaults to 600. A failure prints the seed and the variant; replay
+/// it by setting `ARM_SMMU_MODEL_SEED` to that seed and the budget to a few seconds.
+#[test]
+#[ignore = "long: run it by name, with --ignored"]
+fn long_randomized_stress_all_hardware_variants() {
+    const STEPS: usize = 300;
+    let seed_from_env =
+        std::env::var("ARM_SMMU_MODEL_SEED").ok().is_some_and(|s| !s.trim().is_empty());
+    let budget = std::time::Duration::from_secs(
+        std::env::var("ARM_SMMU_STRESS_SECONDS")
+            .ok()
+            .map(|text| text.trim().parse().expect("ARM_SMMU_STRESS_SECONDS is a number"))
+            .unwrap_or(if seed_from_env { 0 } else { 600 }),
+    );
+    let first_seed = fresh_model_seed();
+    let start = std::time::Instant::now();
+    let mut rounds = 0u64;
+    let mut runs = 0u64;
+    while (rounds == 0 && seed_from_env) || start.elapsed() < budget {
+        let seed = if rounds == 0 {
+            first_seed
+        } else {
+            let mut z = first_seed.wrapping_add(rounds.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        };
+        let period = 1 + (seed % 4) as u32;
+        println!("long_randomized_stress: round {rounds}, ARM_SMMU_MODEL_SEED={seed:#x}");
+        host_env::flush_host_stdio();
+        run_sequence(|sut| {
+            let mut ok = true;
+            'v2: for (power, period, powered_at_boot) in
+                [("", 0, true), (", power cycling", period, true), (", off at boot", period, false)]
+            {
+                sut.set_default_config(SimHardwareConfig {
+                    powered_at_boot,
+                    ..SimHardwareConfig::default()
+                });
+                sut.set_power_cycling(period);
+                for mode in [ArmSmmuMode::Enforced, ArmSmmuMode::Passthru] {
+                    if !sequences::run_randomized_mini_stress(sut, mode, seed, STEPS) {
+                        println!(
+                            "long_randomized_stress: FAILED on SMMUv2{power} (period {period}), {mode:?}, ARM_SMMU_MODEL_SEED={seed:#x}"
+                        );
+                        ok = false;
+                        break 'v2;
+                    }
+                    runs += 1;
+                }
+            }
+            sut.set_power_cycling(0);
+            sut.set_default_config(Default::default());
+            ok
+        });
+        run_v3_sequence(|sut| {
+            let ok = v3_sequences::for_each_hardware_variant(|what, cfg, shared| {
+                if !shared || (!(rounds == 0 && seed_from_env) && start.elapsed() >= budget) {
+                    return true;
+                }
+                // Each variant as it is; then with the SMMU prepared for power-off (and, every
+                // other time, without power) around every `period`th operation; then the same
+                // starting from an SMMU which is off at boot.
+                for (power, period, powered_at_boot) in [
+                    ("", 0, true),
+                    (", power cycling", period, true),
+                    (", off at boot", period, false),
+                ] {
+                    sut.set_default_config(SimV3Config { powered_at_boot, ..cfg });
+                    sut.set_power_cycling(period);
+                    for mode in [ArmSmmuMode::Enforced, ArmSmmuMode::Passthru] {
+                        if !sequences::run_randomized_mini_stress(sut, mode, seed, STEPS) {
+                            println!(
+                                "long_randomized_stress: FAILED on SMMUv3 variant \"{what}\"{power} (period {period}), {mode:?}, ARM_SMMU_MODEL_SEED={seed:#x}"
+                            );
+                            sut.set_power_cycling(0);
+                            return false;
+                        }
+                        runs += 1;
+                    }
+                }
+                true
+            });
+            sut.set_power_cycling(0);
+            sut.set_default_config(Default::default());
+            ok
+        });
+        rounds += 1;
+    }
+    println!(
+        "long_randomized_stress: {runs} runs of {STEPS} steps in {rounds} round(s), {:?}",
+        start.elapsed()
+    );
 }
 
 // ------------------------------------------------------------------
