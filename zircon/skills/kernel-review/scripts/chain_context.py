@@ -4,11 +4,12 @@
 # found in the LICENSE file.
 """Discovers later commits/CLs in a chain and fetches targeted diffs.
 
-Supports local Git/jj descendant stacks and Gerrit relation chains (via
-`gob-curl` when available or `curl` fallback, plus optional `--related-json`).
-Read-only on both the repository and Gerrit. Fails open on external/Gerrit
-lookup errors by recording warnings so callers stay conservative and keep
-findings when evidence is incomplete.
+Supports local Git/jj descendant stacks and Gerrit relation chains (for GoB
+hosts via `rpcget` -> `gob-curl` -> `curl` fallback, for non-GoB hosts via
+`curl`, plus optional `--related-json`). Read-only on both the repository and
+Gerrit. Fails open on external/Gerrit auth, SSO, network, or lookup errors by
+recording sanitized warnings so callers never halt the review and stay
+conservative (failing closed to KEEP) when evidence is incomplete.
 
 Usage:
   chain_context.py discover --repo-root=DIR --rev=SHA --out=FILE [...]
@@ -57,6 +58,18 @@ _UNTRUSTED_CLOSE_RE = re.compile(
     r"</\s*untrusted_chain_data\s*>", re.IGNORECASE
 )
 _UNTRUSTED_CLOSE_ESCAPED = "</untrusted_chain_data_escaped>"
+_GOB_HOST_SUFFIXES = (".googlesource.com", ".git.corp.google.com")
+_GOB_TRANSPORTS = ("rpcget", "gob-curl", "curl")
+_NON_GOB_TRANSPORTS = ("curl",)
+_MAX_ERROR_DETAIL_CHARS = 300
+_RPCGET_HTTP_404_RE = re.compile(
+    r"server returned response code:\s*404\b", re.IGNORECASE
+)
+_CURL_HTTP_404_RE = re.compile(r"returned error:\s*404\b", re.IGNORECASE)
+_AGENT_HALT_SUFFIX_RE = re.compile(
+    r"(?:[.;:]\s*|\s+)?AI agents? cannot run [`'\"]?gcert[`'\"]?\b.*",
+    re.IGNORECASE | re.DOTALL,
+)
 
 
 class _CommandError(RuntimeError):
@@ -766,32 +779,148 @@ def _strip_xssi(text: str) -> str:
     return text
 
 
+def _is_gob_host(host: str) -> bool:
+    cleaned = host.strip()
+    if not cleaned:
+        return False
+    parsed = urllib.parse.urlparse(
+        cleaned if "://" in cleaned else f"https://{cleaned}"
+    )
+    hostname = (parsed.hostname or "").rstrip(".").lower()
+    return any(
+        hostname.endswith(suffix) and len(hostname) > len(suffix)
+        for suffix in _GOB_HOST_SUFFIXES
+    )
+
+
+def _sanitize_transport_error(text: str) -> str:
+    return _AGENT_HALT_SUFFIX_RE.sub("", text).strip()
+
+
+def _truncate_error_detail(text: str) -> str:
+    if len(text) <= _MAX_ERROR_DETAIL_CHARS:
+        return text
+    head_len = _MAX_ERROR_DETAIL_CHARS // 2
+    tail_len = _MAX_ERROR_DETAIL_CHARS - head_len - 3
+    return f"{text[:head_len]}...{text[-tail_len:]}"
+
+
+def _command_error_raw_detail(err: _CommandError) -> str:
+    cause = err.__cause__
+    if isinstance(cause, subprocess.CalledProcessError):
+        raw = cause.stderr or cause.stdout or ""
+        if isinstance(raw, bytes):
+            return raw.decode("utf-8", errors="replace").strip()
+        return str(raw).strip()
+    return str(err)
+
+
+def _is_authenticated_http_404(transport: str, err: _CommandError) -> bool:
+    detail = _command_error_raw_detail(err)
+    if transport == "rpcget":
+        return _RPCGET_HTTP_404_RE.search(detail) is not None
+    if transport == "gob-curl":
+        return _CURL_HTTP_404_RE.search(detail) is not None
+    return False
+
+
+def _format_transport_error(transport: str, err: _CommandError) -> str:
+    cause = err.__cause__
+    if isinstance(cause, subprocess.CalledProcessError):
+        detail = _truncate_error_detail(
+            _sanitize_transport_error(_command_error_raw_detail(err))
+        )
+        if detail:
+            return f"{transport} (exit {cause.returncode}): {detail}"
+        return f"{transport} (exit {cause.returncode})"
+    return f"{transport}: {_sanitize_transport_error(str(err))}"
+
+
+def _build_gerrit_transport_cmd(
+    transport: str, binary: str, base: str, path: str, timeout: float
+) -> Sequence[str]:
+    match transport:
+        case "rpcget":
+            return (
+                binary,
+                "--blade_service=gerrit",
+                "--add_x_gfe_ssl",
+                f"--deadline={timeout:g}",
+                f"{base}/a{path}",
+            )
+        case "gob-curl":
+            return (
+                binary,
+                "--silent",
+                "--show-error",
+                "--fail",
+                f"{base}/a{path}",
+            )
+        case "curl":
+            return (
+                binary,
+                "--silent",
+                "--show-error",
+                "--fail",
+                f"{base}{path}",
+            )
+        case _:
+            raise AssertionError(f"unsupported Gerrit transport: {transport}")
+
+
 def _gerrit_get_json(
-    host: str, path: str, cwd: pathlib.Path, timeout: float
+    host: str,
+    path: str,
+    cwd: pathlib.Path,
+    timeout: float,
+    skip_transports: set[str] | None = None,
 ) -> Any:
     base = host.rstrip("/")
-    gob_curl = shutil.which("gob-curl")
-    if gob_curl is not None:
-        cmd = (
-            gob_curl,
-            "--silent",
-            "--show-error",
-            "--fail",
-            f"{base}/a{path}",
+    candidates = _GOB_TRANSPORTS if _is_gob_host(base) else _NON_GOB_TRANSPORTS
+    errors: list[str] = []
+    failed_transports: list[str] = []
+
+    for transport in candidates:
+        if skip_transports is not None and transport in skip_transports:
+            continue
+        binary = shutil.which(transport)
+        if binary is None:
+            continue
+        cmd = _build_gerrit_transport_cmd(
+            transport, binary, base, path, timeout
         )
-    else:
-        curl = shutil.which("curl")
-        if curl is None:
-            raise _GerritError("neither gob-curl nor curl is available on PATH")
-        cmd = (curl, "--silent", "--show-error", "--fail", f"{base}{path}")
-    try:
-        raw = _run_command(cmd, cwd, timeout)
-    except _CommandError as err:
-        raise _GerritError(str(err)) from err
-    try:
-        return json.loads(_strip_xssi(raw))
-    except json.JSONDecodeError as err:
-        raise _GerritError(f"invalid JSON from Gerrit {path}: {err}") from err
+        try:
+            raw = _run_command(cmd, cwd, timeout)
+        except _CommandError as err:
+            errors.append(_format_transport_error(transport, err))
+            if _is_authenticated_http_404(transport, err):
+                raise _GerritError("; ".join(errors)) from err
+            failed_transports.append(transport)
+            continue
+        try:
+            parsed = json.loads(_strip_xssi(raw))
+        except json.JSONDecodeError as err:
+            if not raw.strip():
+                errors.append(
+                    f"{transport}: invalid JSON from Gerrit {path} "
+                    f"(empty response, possible auth redirect): {err}"
+                )
+            else:
+                errors.append(
+                    f"{transport}: invalid JSON from Gerrit {path}: {err}"
+                )
+            failed_transports.append(transport)
+            continue
+        if skip_transports is not None and failed_transports:
+            skip_transports.update(failed_transports)
+        return parsed
+
+    if not errors:
+        expected = ", ".join(candidates)
+        raise _GerritError(
+            f"no Gerrit transport available on PATH (checked: {expected})"
+        )
+    raise _GerritError("; ".join(errors))
 
 
 def _commit_sha(entry: Mapping[str, Any]) -> str | None:
@@ -986,6 +1115,7 @@ def _discover_gerrit_descendants(
     cwd: pathlib.Path,
     timeout: float,
 ) -> _DiscoveryOutcome:
+    skip_transports: set[str] = set()
     target_change_int = (
         int(target_change)
         if target_change is not None and target_change.isdigit()
@@ -1010,6 +1140,7 @@ def _discover_gerrit_descendants(
             f"/changes/{change_key}/revisions/{urllib.parse.quote(rev_key, safe='')}/related",
             cwd,
             timeout,
+            skip_transports,
         )
 
     if not isinstance(related_payload, Mapping):
@@ -1042,6 +1173,7 @@ def _discover_gerrit_descendants(
             "&o=CURRENT_COMMIT",
             cwd,
             timeout,
+            skip_transports,
         )
         if isinstance(batch, list):
             for info in batch:
@@ -1306,6 +1438,7 @@ def _fetch_single_diff(
     repo_root: pathlib.Path,
     host: str | None,
     timeout: float,
+    skip_transports: set[str],
 ) -> str:
     if entry["source"] == "local":
         sha = str(entry["sha"])
@@ -1347,6 +1480,7 @@ def _fetch_single_diff(
         "?context=3",
         repo_root,
         timeout,
+        skip_transports,
     )
     if not isinstance(diff_info, Mapping):
         raise _GerritError(f"unexpected diff payload for {change_num}:{path}")
@@ -1525,6 +1659,7 @@ def _run_fetch_diffs(args: argparse.Namespace):
     truncated_files = []
     skipped_entries = []
     errors = []
+    skip_transports: set[str] = set()
 
     for entry in entries:
         entry_id = entry["id"]
@@ -1569,7 +1704,14 @@ def _run_fetch_diffs(args: argparse.Namespace):
                 continue
             try:
                 raw_diff = _fetch_single_diff(
-                    entry, fpath, old_path, vcs, repo_root, host, args.timeout
+                    entry,
+                    fpath,
+                    old_path,
+                    vcs,
+                    repo_root,
+                    host,
+                    args.timeout,
+                    skip_transports,
                 )
             except (_CommandError, _GerritError) as err:
                 errors.append(
