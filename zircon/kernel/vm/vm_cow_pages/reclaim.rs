@@ -270,9 +270,10 @@ impl VmCowPages {
         // SAFETY: `token` is from `guard`, which holds `self`'s own lock. Per `# Safety`, `offset`
         // and `length` are page aligned and `length` is not zero, and `offset + length` does not
         // overflow (`checked_add` above). By the pinning invariants on `VmCowPages`, any page
-        // mapped in the kernel address space without `VMAR_FLAG_DEBUG_DYNAMIC_KERNEL_MAPPING` is
-        // pinned (`pin_count != 0`) through the node it is mapped from and remains in that node's
-        // page list while pinned, so no unpinned subrange of `self` or any descendant contains such
+        // mapped in the kernel address space without
+        // `vm_address_region::flag::DEBUG_DYNAMIC_KERNEL_MAPPING` is pinned (`pin_count != 0`)
+        // through the node it is mapped from and remains in that node's page list while pinned, so
+        // no unpinned subrange of `self` or any descendant contains such
         // a page; thus every unpinned subrange satisfies
         // `VmObjectPaged::range_change_update_locked`'s safety preconditions. `deferred` was
         // constructed for `self`.

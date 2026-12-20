@@ -962,8 +962,9 @@ pub struct DeferredOps<'a> {
     // `add_range` for `cow`. It is the cover of the ranges given to `add_range`, which satisfies
     // that clause as they do: the cover of ranges without overflow has no overflow, and by the
     // pinning invariants on `VmCowPages` a page mapped in the kernel address space without
-    // `VMAR_FLAG_DEBUG_DYNAMIC_KERNEL_MAPPING` is pinned through the node it is mapped from, so
-    // the unpinned subranges that the cover adds between the ranges include no such page.
+    // `vm_address_region::flag::DEBUG_DYNAMIC_KERNEL_MAPPING` is pinned through the node it is
+    // mapped from, so the unpinned subranges that the cover adds between the ranges include no
+    // such page.
     range_op: Option<DeferredRangeOp>,
     /// Track any resources that need to be freed after the range change update.
     // Safety invariant: every page linked into `freed_list.list` is an allocated `OBJECT`-state
@@ -1039,7 +1040,7 @@ impl<'a> DeferredOps<'a> {
     ///   overflow and every unpinned subrange of it in any descendant of `self_cow` must satisfy
     ///   `VmObjectPaged::range_change_update_locked`'s safety preconditions (in particular, it
     ///   may not include pages mapped in the kernel address space without
-    ///   `VMAR_FLAG_DEBUG_DYNAMIC_KERNEL_MAPPING`).
+    ///   `vm_address_region::flag::DEBUG_DYNAMIC_KERNEL_MAPPING`).
     unsafe fn add_range(
         self: Pin<&mut Self>,
         self_cow: &VmCowPages,
@@ -1996,9 +1997,9 @@ impl<'a> PriorityChanger<'a> {
             // `current`. Per `# Safety`, `token` is for the lock of `current`. `unmap_range` is a
             // page-aligned range within the size of `current`, so it has no overflow. By the
             // pinning invariants on `VmCowPages`, pages mapped in the kernel address space without
-            // `VMAR_FLAG_DEBUG_DYNAMIC_KERNEL_MAPPING` are pinned through the node they are mapped
-            // from, so every unpinned subrange of `current` and its descendants satisfies
-            // `VmObjectPaged::range_change_update_locked`'s safety preconditions when
+            // `vm_address_region::flag::DEBUG_DYNAMIC_KERNEL_MAPPING` are pinned through the node
+            // they are mapped from, so every unpinned subrange of `current` and its descendants
+            // satisfies `VmObjectPaged::range_change_update_locked`'s safety preconditions when
             // `DeferredOps` runs the child range update on drop.
             unsafe { root_deferred.add_range(current, token, unmap_range, RangeChangeOp::Unmap) };
         }
@@ -2124,8 +2125,9 @@ unsafe impl fbl::PtrTraits for UnmanagedCowPtr {
 ///
 /// # Pinning invariants
 ///
-/// * Any page mapped in the kernel address space without `VMAR_FLAG_DEBUG_DYNAMIC_KERNEL_MAPPING`
-///   is pinned (`pin_count != 0`) through the `VmCowPages` node it is mapped from.
+/// * Any page mapped in the kernel address space without
+///   `vm_address_region::flag::DEBUG_DYNAMIC_KERNEL_MAPPING` is pinned (`pin_count != 0`) through
+///   the `VmCowPages` node it is mapped from.
 /// * A pinned page does not move to another `VmCowPages` node's page list while pinned, so the
 ///   node holding it has `pinned_page_count_locked != 0`.
 #[derive(DoublyLinkedListContainable)]
@@ -5245,7 +5247,7 @@ impl VmCowPages {
     ///   overflow and every unpinned subrange of it in `self` (and in any descendant of `self` when
     ///   `deferred` is `Some`) must satisfy `VmObjectPaged::range_change_update_locked`'s safety
     ///   preconditions (in particular, it may not include pages mapped in the kernel address space
-    ///   without `VMAR_FLAG_DEBUG_DYNAMIC_KERNEL_MAPPING`).
+    ///   without `vm_address_region::flag::DEBUG_DYNAMIC_KERNEL_MAPPING`).
     ///
     /// # Safety-usable invariant
     ///
@@ -5315,7 +5317,7 @@ impl VmCowPages {
     ///   of `range` (every page-aligned subrange holding no page in `self`'s page list with
     ///   `pin_count != 0`) must satisfy `VmObjectPaged::range_change_update_locked`'s safety
     ///   preconditions (in particular, it may not include pages mapped in the kernel address space
-    ///   without `VMAR_FLAG_DEBUG_DYNAMIC_KERNEL_MAPPING`).
+    ///   without `vm_address_region::flag::DEBUG_DYNAMIC_KERNEL_MAPPING`).
     ///
     /// # Safety-usable invariant
     ///
@@ -5354,9 +5356,9 @@ impl VmCowPages {
         } else {
             core::hint::cold_path();
             // The operation is permitted for any page unless it is mapped within the kernel address
-            // space without the VMAR_FLAG_DEBUG_DYNAMIC_KERNEL_MAPPING flag. Since being mapped in
-            // the kernel requires a page to be pinned, we can avoid illegal operations by simply
-            // skipping all pinned pages.
+            // space without the `vm_address_region::flag::DEBUG_DYNAMIC_KERNEL_MAPPING` flag.
+            // Since being mapped in the kernel requires a page to be pinned, we can avoid illegal
+            // operations by simply skipping all pinned pages.
             let mut maybe_unpinned_start = range.offset;
             let status = self.page_list_locked(token).for_every_page_in_range(
                 range.offset,
@@ -5421,7 +5423,7 @@ impl VmCowPages {
     /// overflow and every unpinned subrange of it in any descendant of `self` must satisfy
     /// `VmObjectPaged::range_change_update_locked`'s safety preconditions (in particular, it may
     /// not include pages mapped in the kernel address space without
-    /// `VMAR_FLAG_DEBUG_DYNAMIC_KERNEL_MAPPING`).
+    /// `vm_address_region::flag::DEBUG_DYNAMIC_KERNEL_MAPPING`).
     #[inline(never)]
     unsafe fn range_change_update_cow_children(&self, range: VmCowRange, op: RangeChangeOp) {
         self.assert_canary();

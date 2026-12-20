@@ -3247,7 +3247,8 @@ impl VmObjectPaged {
     /// - `range` must be page-aligned and satisfy `VmObject::range_change_update_mappings_locked`'s
     ///   safety preconditions for `self` and for every reference child in `self.reference_list`
     ///   (applied recursively with the same `range`; in particular, it may not include pages
-    ///   mapped in the kernel address space without `VMAR_FLAG_DEBUG_DYNAMIC_KERNEL_MAPPING`).
+    ///   mapped in the kernel address space without
+    ///   `vm_address_region::flag::DEBUG_DYNAMIC_KERNEL_MAPPING`).
     ///
     /// # Safety-usable invariant
     ///

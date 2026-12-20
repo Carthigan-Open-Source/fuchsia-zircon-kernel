@@ -4535,13 +4535,3 @@ impl<const N: usize> Drop for VmMappingCoalescer<'_, N> {
         debug_assert!(self.phys.is_empty());
     }
 }
-
-#[unsafe(no_mangle)]
-extern "C" fn rust_vm_mapping_size(this: &VmMapping) -> usize {
-    this.size()
-}
-
-#[unsafe(no_mangle)]
-extern "C" fn rust_vm_mapping_object_offset(this: &VmMapping) -> u64 {
-    this.object_offset()
-}

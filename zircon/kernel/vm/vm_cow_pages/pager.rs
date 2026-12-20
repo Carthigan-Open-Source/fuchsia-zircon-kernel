@@ -1402,9 +1402,9 @@ impl VmCowPages {
         ///   be a page-aligned subrange of `range` that satisfies the range clause of
         ///   `VmCowPages::range_change_update_locked` for `cow` with a `deferred`: no unpinned
         ///   subrange of it in `cow` or in a descendant of `cow` may include a page mapped in the
-        ///   kernel address space without `VMAR_FLAG_DEBUG_DYNAMIC_KERNEL_MAPPING`. Its slots need
-        ///   not have been empty before they were supplied: `SupplyOptions::TransferData` can
-        ///   overwrite a page or a reference.
+        ///   kernel address space without `vm_address_region::flag::DEBUG_DYNAMIC_KERNEL_MAPPING`.
+        ///   Its slots need not have been empty before they were supplied:
+        ///   `SupplyOptions::TransferData` can overwrite a page or a reference.
         #[inline(always)]
         unsafe fn handle_add_page_error(
             cow: &VmCowPages,
@@ -1560,9 +1560,9 @@ impl VmCowPages {
                             // page in `range` at the top of this function. What this call put in
                             // them is not pinned either, and by the pinning invariants on
                             // `VmCowPages` a page mapped in the kernel address space without
-                            // `VMAR_FLAG_DEBUG_DYNAMIC_KERNEL_MAPPING` is pinned through the node
-                            // it is mapped from, so no unpinned subrange of the run in `self` or
-                            // in a descendant includes such a page.
+                            // `vm_address_region::flag::DEBUG_DYNAMIC_KERNEL_MAPPING` is pinned
+                            // through the node it is mapped from, so no unpinned subrange of the
+                            // run in `self` or in a descendant includes such a page.
                             let add_status = unsafe {
                                 handle_add_page_error(
                                     self,
@@ -1744,8 +1744,8 @@ impl VmCowPages {
                                 // or a reference and which found no pinned page in `range`. No
                                 // unpinned subrange of the run in `self` or in a descendant
                                 // includes a page mapped in the kernel address space without
-                                // `VMAR_FLAG_DEBUG_DYNAMIC_KERNEL_MAPPING`, as such a page is
-                                // pinned through the node it is mapped from.
+                                // `vm_address_region::flag::DEBUG_DYNAMIC_KERNEL_MAPPING`, as
+                                // such a page is pinned through the node it is mapped from.
                                 return unsafe {
                                     handle_add_page_error(
                                         self,

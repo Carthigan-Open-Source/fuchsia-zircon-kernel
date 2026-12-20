@@ -12,7 +12,7 @@
 #include <zircon/types.h>
 
 // Whether fbl::RefCounted starts at its pre-adopt sentinel and validates adoption. The Rust
-// fbl::RefCounted in RegionOrMappingCommon, VmAspace, and VmObject must make the same choice.
+// fbl::RefCounted in VmAspace and VmObject must make the same choice.
 constexpr bool kRefCountedAdoptionValidator = ZX_DEBUG_ASSERT_IMPLEMENTED;
 
 // VM Page List Constants
