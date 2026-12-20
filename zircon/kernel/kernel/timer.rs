@@ -504,10 +504,11 @@ impl Timer {
     ///   - not unwind across the `extern "C"` boundary;
     ///   - not create an `&mut Timer` reference from `timer`, mutate non-`UnsafeCell` bytes of
     ///     `timer`, or drop or move `timer`.
-    /// - Neither [`Self::set_deadline`], [`Self::set_oneshot`], nor [`Self::cancel`] is called
-    ///   concurrently on `self` (except from within `callback` itself; in particular, an
-    ///   in-callback [`Self::set_deadline`] or [`Self::set_oneshot`] may run concurrently with an
-    ///   external [`Self::cancel`]).
+    /// - Neither [`Self::set_deadline`], [`Self::set_oneshot`], [`Self::set_oneshot_or_rearm`],
+    ///   nor [`Self::cancel`] is called concurrently on `self` (except from within `callback`
+    ///   itself; in particular, an in-callback [`Self::set_deadline`] or [`Self::set_oneshot`]
+    ///   may run concurrently with an external [`Self::cancel`], in which case re-arming is
+    ///   suppressed if cancellation has already started).
     ///
     /// If these preconditions hold, when the timer fires `callback` is invoked once for `self` in
     /// interrupt context with interrupts and preemption disabled, [`TimerLock`] not held on the
@@ -518,7 +519,9 @@ impl Timer {
     /// entered with interrupts disabled, this call keeps interrupts disabled throughout and leaves
     /// [`TimerLock`] unlocked upon return. If every callback invocation on `self` also keeps
     /// interrupts disabled throughout, no two callback invocations execute concurrently for the
-    /// same `Timer` (including when re-armed from within a callback).
+    /// same `Timer` (including when re-armed from within a callback). If called from within
+    /// `self`'s own executing callback after an external [`Self::cancel`] has started, this call
+    /// suppresses the re-arm and returns without re-queuing `self`.
     pub unsafe fn set_deadline(
         self: Pin<&Self>,
         deadline: &Deadline,
@@ -678,10 +681,14 @@ impl Timer {
         unsafe { this.enqueue_locked(token, when, when, when, callback, arg) };
     }
 
-    /// Cancel a pending timer
+    /// Cancels a pending or active timer.
     ///
-    /// Returns true if the timer was canceled before it was scheduled in a cpu and false otherwise
-    /// or if the timer was not scheduled at all.
+    /// Returns `true` if the timer was removed from a timer queue before firing, and `false`
+    /// otherwise (if the timer was not queued, had already fired, or was canceled from within its
+    /// own callback).
+    ///
+    /// If called from within `self`'s own executing callback on the current CPU, this returns
+    /// `false` immediately without waiting for the callback to finish.
     ///
     /// # Safety-usable invariant
     ///
