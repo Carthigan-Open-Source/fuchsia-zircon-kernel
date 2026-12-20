@@ -2597,11 +2597,7 @@ impl RescheduleTargets {
 /// - Interrupts are disabled, no scheduler's `queue_lock_` is held
 ///   (`TA_EXCL(queue_lock_)`), and the current CPU has a valid current
 ///   `Thread` and initialized per-CPU `Scheduler`s.
-pub unsafe fn unblock_common(
-    thread: *mut Thread,
-    now: SchedTime,
-    unblock_type: UnblockType,
-) -> RescheduleTargets {
+unsafe fn unblock_common(thread: *mut Thread, unblock_type: UnblockType) -> RescheduleTargets {
     // Dominating alignment check folds subsequent raw-pointer dereference UB checks in debug
     // builds (including `assert_canary_ptr` and `has_migrate_fn_ptr`).
     debug_assert!(!thread.is_null() && thread.is_aligned());
@@ -2702,6 +2698,9 @@ pub unsafe fn unblock_common(
                 } else {
                     (*state_ptr).curr_cpu = target_cpu;
                     (*target).assert_in_scheduler(thread);
+                    // Sample under `target`'s `queue_lock_` so `insert` cannot move
+                    // `fair_affine_transform` backward.
+                    let now = SchedTime::from_raw(crate::platform_rs::timer::current_mono_time().0);
                     (*target).insert(now, thread, Placement::Insertion);
 
                     if is_active {
@@ -3135,12 +3134,14 @@ pub enum PreemptType {
 ///
 /// # Safety
 /// The caller must ensure that:
-/// - `PerCpu::initialize_boot` has completed and the current CPU has a valid, live current
-///   [`Thread`] with an initialized preemption state.
-/// - `thread` points to a valid, initialized, non-idle `Thread` that is not in any scheduler
-///   `RunQueue` or `SaveStateList`, whose lock is held by an active, finalized
-///   `ChainLockTransaction` (`TA_REQ(chainlock_transaction_token)`, `TA_REL(thread->get_lock())`),
-///   with no `ChainLockProof` or guard for it live, since this call releases that lock.
+/// - `PerCpu::initialize_boot` has completed, per-CPU `Scheduler`s are initialized, and the
+///   current CPU has a valid, live current [`Thread`] with an initialized preemption state.
+/// - `thread` satisfies all preconditions of [`unblock_common`] (points to a valid, initialized,
+///   non-idle `Thread` not in any scheduler `RunQueue` or `SaveStateList`; no live Rust references
+///   to `thread`, its `SchedulerState`, or its `SchedulerQueueState`), with its lock held by an
+///   active, finalized `ChainLockTransaction` (`TA_REQ(chainlock_transaction_token)`,
+///   `TA_REL(thread->get_lock())`) and no `ChainLockProof` or guard for it live. On return, this
+///   function has released `thread`'s lock.
 /// - Interrupts are disabled, and no scheduler's `queue_lock_` is held (`TA_EXCL(queue_lock_)`).
 /// - Either local preemption is suppressed by a disable count
 ///   (`preempt_disable_count() > 0 || eager_resched_disable_count() > 0`), or `thread`'s lock is
@@ -3155,10 +3156,11 @@ unsafe fn unblock_raw(thread: *mut Thread) {
     // SAFETY: The caller guarantees an active `ChainLockTransaction` on the current CPU.
     let token = unsafe { ChainLockTransaction::assert_active() };
     ChainLockTransaction::active_ref(&token).assert_finalized();
-    let now = SchedTime::from_raw(crate::platform_rs::timer::current_mono_time().0);
-    // SAFETY: `thread` is a valid `Thread` pointer and its lock is held by the caller, with no
-    // proof or guard for it live (caller's contract).
-    let targets = unsafe { unblock_common(thread, now, UnblockType::Normal) };
+    // SAFETY: All `unblock_common` preconditions (`thread` validity, non-idle, unqueued, no live
+    // Rust references to `thread`/`SchedulerState`/`SchedulerQueueState`, exclusive lock with no
+    // proof or guard live, interrupts disabled, `TA_EXCL(queue_lock_)`, valid current `Thread`,
+    // and initialized per-CPU `Scheduler`s) are required by this function's `# Safety` contract.
+    let targets = unsafe { unblock_common(thread, UnblockType::Normal) };
     // SAFETY: `thread` is a valid pointer to `Thread`.
     let lock = unsafe { thread_get_lock(thread) };
     // SAFETY: `lock` is a valid pointer to `ChainLock` and was held by the caller.
@@ -3178,10 +3180,15 @@ unsafe fn unblock_raw(thread: *mut Thread) {
 ///
 /// # Safety
 /// The caller must ensure that:
-/// - `PerCpu::initialize_boot` has completed and the current CPU has a valid, live current
-///   [`Thread`] with an initialized preemption state.
-/// - Every thread in `list` is a valid, non-idle `Thread` whose lock is held by an active,
-///   finalized `ChainLockTransaction` (`TA_REQ(chainlock_transaction_token)`).
+/// - `PerCpu::initialize_boot` has completed, per-CPU `Scheduler`s are initialized, and the
+///   current CPU has a valid, live current [`Thread`] with an initialized preemption state.
+/// - Every thread in `list` satisfies all preconditions of [`unblock_common`] (valid, initialized,
+///   non-idle `Thread` not in any `RunQueue` or `SaveStateList`; no live Rust references to the
+///   thread, its `SchedulerState`, or its `SchedulerQueueState`), with its lock held by an active,
+///   finalized `ChainLockTransaction` (`TA_REQ(chainlock_transaction_token)`) and no
+///   `ChainLockProof` or guard for it live. On return, `list` is drained empty solely via
+///   `pop_back` (without calling mutable element accessors) and every listed thread's lock has
+///   been released.
 /// - Interrupts are disabled, and no scheduler's `queue_lock_` is held (`TA_EXCL(queue_lock_)`).
 /// - Either local preemption is suppressed by a disable count
 ///   (`preempt_disable_count() > 0 || eager_resched_disable_count() > 0`), or after releasing all
@@ -3192,7 +3199,6 @@ unsafe fn unblock_list_raw(mut list: Pin<&mut UnblockList>) {
     // SAFETY: The caller guarantees an active `ChainLockTransaction` on the current CPU.
     let token = unsafe { ChainLockTransaction::assert_active() };
     ChainLockTransaction::active_ref(&token).assert_finalized();
-    let now = SchedTime::from_raw(crate::platform_rs::timer::current_mono_time().0);
     let mut reschedule_mask = 0;
     while let Some(thread) = list.as_mut().pop_back() {
         let thread = thread.as_ptr();
@@ -3201,9 +3207,11 @@ unsafe fn unblock_list_raw(mut list: Pin<&mut UnblockList>) {
         // SAFETY: `thread` is valid and its lock is held in `token`.
         let lock = unsafe { thread_get_lock(thread) };
         unsafe { (*lock).assert_acquired(&token) };
-        // SAFETY: `thread` is valid and its lock is held, with no proof or guard for it live
-        // (caller's contract).
-        let targets = unsafe { unblock_common(thread, now, UnblockType::Normal) };
+        // SAFETY: `thread` was popped from `list`, and this function's `# Safety` contract
+        // forwards every `unblock_common` precondition (valid, initialized, non-idle, unqueued, no
+        // live Rust references, exclusive lock with no live proof/guard, interrupts disabled,
+        // `TA_EXCL(queue_lock_)`, valid current `Thread`, and initialized per-CPU `Scheduler`s).
+        let targets = unsafe { unblock_common(thread, UnblockType::Normal) };
         reschedule_mask |= targets.mask();
         // SAFETY: `lock` is valid and held in `token`.
         unsafe { (*lock).release(&token) };
@@ -3250,12 +3258,14 @@ unsafe fn unblock_list_raw(mut list: Pin<&mut UnblockList>) {
 ///
 /// # Safety
 /// The caller must ensure that:
-/// - `PerCpu::initialize_boot` has completed and the current CPU has a valid, live current
-///   [`Thread`] with an initialized preemption state.
-/// - `thread` points to a valid, initialized, non-idle `Thread` that is not in any scheduler
-///   `RunQueue` or `SaveStateList`, whose lock is held by an active, finalized
-///   `ChainLockTransaction` (`TA_REQ(chainlock_transaction_token)`, `TA_REL(thread->get_lock())`),
-///   with no `ChainLockProof` or guard for it live, since this call releases that lock.
+/// - `PerCpu::initialize_boot` has completed, per-CPU `Scheduler`s are initialized, and the
+///   current CPU has a valid, live current [`Thread`] with an initialized preemption state.
+/// - `thread` satisfies all preconditions of [`unblock_common`] (points to a valid, initialized,
+///   non-idle `Thread` not in any scheduler `RunQueue` or `SaveStateList`; no live Rust references
+///   to `thread`, its `SchedulerState`, or its `SchedulerQueueState`), with its lock held by an
+///   active, finalized `ChainLockTransaction` (`TA_REQ(chainlock_transaction_token)`,
+///   `TA_REL(thread->get_lock())`) and no `ChainLockProof` or guard for it live. On return, this
+///   function has released `thread`'s lock.
 /// - Interrupts are disabled, and no scheduler's `queue_lock_` is held (`TA_EXCL(queue_lock_)`).
 /// - Either local preemption is suppressed by a disable count
 ///   (`preempt_disable_count() > 0 || eager_resched_disable_count() > 0`), or after releasing
@@ -3266,10 +3276,9 @@ unsafe fn unblock_synchronous_raw(thread: *mut Thread) {
     // SAFETY: The caller guarantees an active `ChainLockTransaction` on the current CPU.
     let token = unsafe { ChainLockTransaction::assert_active() };
     ChainLockTransaction::active_ref(&token).assert_finalized();
-    let now = SchedTime::from_raw(crate::platform_rs::timer::current_mono_time().0);
-    // SAFETY: `thread` is valid and locked by the caller, with no proof or guard for it live
-    // (caller's contract).
-    let targets = unsafe { unblock_common(thread, now, UnblockType::Synchronous) };
+    // SAFETY: All `unblock_common` preconditions (same as `unblock_raw`) are required by this
+    // function's `# Safety` contract.
+    let targets = unsafe { unblock_common(thread, UnblockType::Synchronous) };
     // SAFETY: `thread` is valid.
     let lock = unsafe { thread_get_lock(thread) };
     // SAFETY: `lock` is valid and held by the caller.

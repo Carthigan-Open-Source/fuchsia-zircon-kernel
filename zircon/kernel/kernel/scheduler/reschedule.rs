@@ -1648,7 +1648,9 @@ impl Scheduler {
                             // hard affinity, and a demand-driven migration can find the larger
                             // CPU it was aiming for filled up. The thread is then simply
                             // re-inserted here and runs after the next reschedule.
-                            target.insert(now, thread, Placement::Migration);
+                            // Sample under `target`'s `queue_lock_` so `insert` cannot move
+                            // `fair_affine_transform` backward.
+                            target.insert(sample_mono_time(), thread, Placement::Migration);
                         });
                     if target_cpu == current_cpu {
                         // The thread stayed on `current_cpu`: skip `MigrateStage::Save`, and
