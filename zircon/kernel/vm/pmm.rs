@@ -143,11 +143,10 @@ pub fn paddr_to_vm_page(paddr: PAddr) -> Option<VmPagePtr> {
 
 /// Allocate count pages of physical memory, adding to the tail of the passed list.
 /// The list must be initialized.
-/// Note that if PMM_ALLOC_FLAG_CAN_WAIT is passed in then this could always return
-/// ZX_ERR_SHOULD_WAIT. Since there is no way to wait until an arbitrary number of pages can be
-/// allocated (see comment on |pmm_wait_till_should_retry_single_alloc|) passing
-/// PMM_ALLOC_FLAG_CAN_WAIT here should be used as an optimistic fast path, and the caller should
-/// have a fallback of allocating single pages.
+/// Note that if `ALLOC_FLAG_CAN_WAIT` is passed in then this could always return
+/// `Status::SHOULD_WAIT`. Since there is no way to wait until an arbitrary number of pages can be
+/// allocated, passing `ALLOC_FLAG_CAN_WAIT` here should be used as an optimistic fast path, and
+/// the caller should have a fallback of allocating single pages.
 pub fn alloc_pages(
     count: usize,
     flags: u32,
@@ -372,17 +371,6 @@ pub fn pmm_checker_check_all_free_pages() {
 #[inline]
 pub fn get_page_compression() -> Option<&'static crate::vm::compression::VmCompression> {
     node().get_page_compression()
-}
-
-// C++ entry point, declared in <vm/pmm.h>.
-
-/// Returns the global `PmmNode`; see `Pmm::Node()`.
-///
-/// The pointee is uninitialized until `pmm_node_init` has run, and must not be dereferenced before
-/// then.
-#[unsafe(no_mangle)]
-extern "C" fn rust_pmm_node() -> *mut PmmNode {
-    PMM_NODE.as_ptr()
 }
 
 /// Kernel console `pmm` command implementation.
@@ -640,7 +628,7 @@ mod pmm_rust {
     };
     use zx_status::Status;
 
-    /// Allocates a single page, translates it to a vm_page_t and frees it.
+    /// Allocates a single page, translates it to a `VmPagePtr`, and frees it.
     #[test]
     fn smoke() {
         let (page, pa) = unwrap_ok!(alloc_page(0), "pmm_alloc single page");

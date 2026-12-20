@@ -16,7 +16,6 @@
 constexpr bool kRefCountedAdoptionValidator = ZX_DEBUG_ASSERT_IMPLEMENTED;
 
 // VM Page List Constants
-constexpr uint32_t kPmmNodeIndexZeroBits = 3;
 constexpr uint32_t kVmPageListTypeBits = 3;
 constexpr uint32_t kVmPageListPageType = 0b000;
 constexpr uint32_t kVmPageListReferenceType = 0b010;

@@ -5,6 +5,7 @@
 // https://opensource.org/licenses/MIT
 
 use super::pmm::{self, node as pmm_node};
+use super::pmm_node::PmmNode;
 use crate::btree::{BTree, CursorMut, GlobalSlabAllocator, InsertError, RawCursor};
 use crate::kernel::types::PAddr;
 use crate::vm::page::{VmPageDoublyLinkedList, VmPagePtr};
@@ -14,10 +15,10 @@ use core::ptr::{self, NonNull};
 use debug::{ltracef, ltracef_level};
 use pin_init::pin_data;
 use vm_constants_rs::{
-    kPmmNodeIndexZeroBits, kVmPageListFanOut, kVmPageListIntervalBits,
-    kVmPageListIntervalSentinelBits, kVmPageListIntervalType, kVmPageListIntervalTypeBits,
-    kVmPageListPageType, kVmPageListParentContentType, kVmPageListReferenceType,
-    kVmPageListTypeBits, kVmPageListZeroMarkerType,
+    kVmPageListFanOut, kVmPageListIntervalBits, kVmPageListIntervalSentinelBits,
+    kVmPageListIntervalType, kVmPageListIntervalTypeBits, kVmPageListPageType,
+    kVmPageListParentContentType, kVmPageListReferenceType, kVmPageListTypeBits,
+    kVmPageListZeroMarkerType,
 };
 use zx_status::Status;
 
@@ -133,7 +134,6 @@ impl ZeroRange {
     // defined.
     const ALIGN_BITS: u32 = kVmPageListIntervalBits;
     const ALIGN_MASK: u32 = (1 << Self::ALIGN_BITS) - 1;
-    // Bound to VM_PAGE_OBJECT_DIRTY_STATE_BITS in C++.
     // For zero range tracking, we also need to track dirty state information, and if the interval
     // is AwaitingClean, the length that is AwaitingClean.
     const DIRTY_STATE_BITS: u32 = crate::vm::page::object::DIRTY_STATE_BITS;
@@ -278,7 +278,7 @@ impl VmPageOrMarker {
     pub fn from_page(p: VmPagePtr) -> Self {
         // Ensure the pmm page-to-index has enough zero bits.
         const _PMM_NODE_INDEX_CHECK: () =
-            assert!(VmPageOrMarker::TYPE_BITS <= kPmmNodeIndexZeroBits);
+            assert!(VmPageOrMarker::TYPE_BITS <= PmmNode::INDEX_ZERO_BITS);
         // A null page is incorrect for two reasons
         // 1. It's a violation of the API of this method
         // 2. A null page cannot be represented internally as this is used to represent Empty

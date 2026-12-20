@@ -37,7 +37,6 @@ mod compression_rs {
     ///
     /// `page` must be a valid, exclusively owned page, and `len` must be `<= PAGE_SIZE_USIZE`.
     unsafe fn write_zeros(page: VmPagePtr, len: usize) {
-        debug_assert!(!page.as_ffi().is_null());
         debug_assert!(len <= PAGE_SIZE_USIZE);
         // SAFETY: By caller precondition, `page` is a valid, exclusively owned page.
         let paddr = unsafe { page.paddr() };
@@ -56,7 +55,6 @@ mod compression_rs {
     ///
     /// `page` must be a valid, exclusively owned page, and `len` must be `<= PAGE_SIZE_USIZE`.
     unsafe fn write_pattern(page: VmPagePtr, len: usize, offset: u64) {
-        debug_assert!(!page.as_ffi().is_null());
         debug_assert!(len <= PAGE_SIZE_USIZE);
         // SAFETY: By caller precondition, `page` is a valid, exclusively owned page.
         let paddr = unsafe { page.paddr() };

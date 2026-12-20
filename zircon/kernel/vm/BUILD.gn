@@ -33,9 +33,6 @@ library_headers("headers") {
   headers = []
 
   public_deps = [
-    # <vm/vm_object.h> has #include <lib/fit/function.h>
-    "//sdk/lib/fit:headers",
-
     # <vm/vm.h> has #include <arch/kernel_aspace.h> and #include <arch/vm.h>.
     "//zircon/kernel/arch:headers",
 
@@ -50,11 +47,6 @@ library_headers("headers") {
 
     # <vm/vm_object.h> has #include <lib/zircon-internal/thread_annotations.h>
     "//zircon/system/ulib/zircon-internal:headers",
-
-    # "pmm_arena.h" has #include <lib/zx/result.h>.
-    "//zircon/kernel/lib/btree:headers",
-    "//zircon/kernel/lib/object-constants:headers",
-    "//zircon/system/ulib/zx:headers",
   ]
 }
 
@@ -68,7 +60,6 @@ kernel_bindgen_crate("vm-constants-rs") {
   var_allowlist = [
     "kRefCountedAdoptionValidator",
     "kVmPageList.*",
-    "kPmmNodeIndexZeroBits",
   ]
 
   expect_lints = [ "non_upper_case_globals" ]
@@ -76,100 +67,14 @@ kernel_bindgen_crate("vm-constants-rs") {
   raw_lines = [ "#![no_std]" ]
 }
 
-kernel_bindgen_crate("pmm-node-bindings") {
-  visibility = [ ":*" ]
-  headers = [ "include/vm/pmm_node.h" ]
-  non_rust_deps = [ ":vm" ]
-  cpp = true
-
-  notice_year = 2026
-  type_allowlist = [
-    "PmmOptDelayReuse",
-
-    # Only needed for `PmmNode::kIndexZeroBits`, which Rust asserts matches its
-    # own constant.
-    "PmmNode",
-    "FreeLoanedPagesHolder",
-    "FreeLoanedPagesHolder::Waiter",
-  ]
-  type_blocklist = [
-    "Event",
-    "VmPageDoublyLinkedList",
-  ]
-  opaque_types = [ "FreeLoanedPagesHolder::Waiter" ]
-  function_blocklist = [
-    "PmmNode_.*",
-    "FreeLoanedPagesHolder_.*",
-  ]
-  additional_bindgen_flags = [ "--no-recursive-allowlist" ]
-  rustified_enum = [ "PmmOptDelayReuse" ]
-  deps = [ "//zircon/kernel/kernel:event-bindings" ]
-  var_allowlist = [ "PMM_ALLOC_FLAG_.*" ]
-  raw_lines = [
-    "#![no_std]",
-    "pub use event_bindings::Event;",
-    "pub type VmPageDoublyLinkedList = usize;",
-  ]
-  expect_lints = [ "non_upper_case_globals" ]
-}
-
-kernel_bindgen_crate("pmm-arena-bindings") {
-  visibility = [ ":*" ]
-  headers = [ "include/vm/pmm_arena.h" ]
-  non_rust_deps = [ ":vm" ]
-  output_name = "pmm_arena_bindings.rs"
-  cpp = true
-
-  notice_year = 2026
-  var_allowlist = [ "PMM_ARENA_FLAG_.*" ]
-  type_allowlist = [
-    "PmmArena",
-    "pmm_arena_info",
-    "pmm_arena_info_t",
-    "uint",
-  ]
-  type_blocklist = [
-    "paddr_t",
-    "zx_paddr_t",
-  ]
-  opaque_types = [ "PmmArena" ]
-  function_blocklist = [ "PmmArena_.*" ]
-  additional_bindgen_flags = [
-    "--with-derive-custom-struct=pmm_arena_info=Copy",
-    "--with-derive-custom-struct=pmm_arena_info=Clone",
-    "--with-derive-custom-struct=pmm_arena_info=Debug",
-    "--no-recursive-allowlist",
-  ]
-  deps = [ "//sdk/rust/zx-types" ]
-  edition = "2024"
-  raw_lines = [
-    "#![no_std]",
-    "pub use zx_types::{zx_paddr_t, zx_paddr_t as paddr_t};",
-  ]
-  expect_lints = [ "non_camel_case_types" ]
-}
-
 kernel_bindgen_crate("page-bindings") {
   visibility = [ ":*" ]
-  headers = [ "include/vm/page.h" ]
+  headers = [ "include/vm/page_state.h" ]
   non_rust_deps = [ ":vm" ]
-  output_name = "page_bindings.rs"
   cpp = true
 
-  edition = "2024"
   notice_year = 2026
-  var_allowlist = [
-    "VM_PAGE_OBJECT_DIRTY_STATES_MASK",
-    "VM_PAGE_OBJECT_DIRTY_STATE_BITS",
-    "VM_PAGE_OBJECT_MAX_DIRTY_STATES",
-    "VM_PAGE_OBJECT_MAX_PIN_COUNT",
-    "VM_PAGE_OBJECT_PIN_COUNT_BITS",
-  ]
-  type_allowlist = [
-    "vm_page_t",
-    "vm_page_state",
-  ]
-  opaque_types = [ "vm_page_t" ]
+  type_allowlist = [ "vm_page_state" ]
   rustified_enum = [ "vm_page_state" ]
   function_blocklist = [ ".*" ]
   additional_bindgen_flags = [
@@ -177,12 +82,8 @@ kernel_bindgen_crate("page-bindings") {
     "--with-derive-custom-enum=vm_page_state=PartialOrd",
     "--no-recursive-allowlist",
   ]
-  raw_lines = [
-    "#![no_std]",
-    "pub use zx_types::zx_paddr_t as paddr_t;",
-  ]
+  raw_lines = [ "#![no_std]" ]
   expect_lints = [ "non_camel_case_types" ]
-  deps = [ "//sdk/rust/zx-types" ]
 }
 
 kernel_bindgen_crate("vm-fault-bindings") {
@@ -369,8 +270,6 @@ kernel_rust_mod("vm-rs") {
     ":arch-vm-aspace-bindings",
     ":page-bindings",
     ":page-source-bindings",
-    ":pmm-arena-bindings",
-    ":pmm-node-bindings",
     ":vm-aspace-bindings",
     ":vm-constants-rs",
     ":vm-fault-bindings",

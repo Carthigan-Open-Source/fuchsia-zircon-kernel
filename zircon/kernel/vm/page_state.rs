@@ -7,7 +7,7 @@
 use crate::kernel::relaxed_atomic::RelaxedAtomicI64;
 pub use page_bindings as bindings;
 
-/// Defines the state of a VM page (`vm_page_t`).
+/// Defines the state of a VM page (`VmPage`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(transparent)]
 pub struct VmPageState(pub bindings::vm_page_state);

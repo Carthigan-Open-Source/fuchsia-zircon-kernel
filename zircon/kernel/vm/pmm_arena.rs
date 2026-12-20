@@ -16,7 +16,6 @@ use debug::{dprintf, ltracef};
 use fbl::NameArray;
 use kprint::kprintln;
 use page_bindings::{self, vm_page_state};
-use pmm_arena_bindings as bindings;
 use zx_status::Status;
 
 use ::page as kernel_page;
@@ -27,65 +26,27 @@ const LOCAL_TRACE: u32 = 0;
 // contiguous allocation.  See the comment where this counter is updated.
 define_kcounter!(COUNTER_MAX_RUNS_EXAMINED, "vm.pmm.max_runs_examined", Max);
 
-#[repr(C)]
 #[derive(Debug, Clone)]
 pub struct PmmArenaInfo {
     pub name: NameArray<16>,
-    pub flags: u32,
     pub base: PAddr,
     pub size: usize,
 }
 
-// Compile-time layout assertions against the C++ pmm_arena_info_t type via bindgen.
-zr::static_assert!(
-    core::mem::size_of::<PmmArenaInfo>() == core::mem::size_of::<bindings::pmm_arena_info_t>()
-);
-zr::static_assert!(
-    core::mem::align_of::<PmmArenaInfo>() == core::mem::align_of::<bindings::pmm_arena_info_t>()
-);
-zr::static_assert!(
-    core::mem::offset_of!(PmmArenaInfo, name)
-        == core::mem::offset_of!(bindings::pmm_arena_info, name)
-);
-zr::static_assert!(
-    core::mem::offset_of!(PmmArenaInfo, flags)
-        == core::mem::offset_of!(bindings::pmm_arena_info, flags)
-);
-zr::static_assert!(
-    core::mem::offset_of!(PmmArenaInfo, base)
-        == core::mem::offset_of!(bindings::pmm_arena_info, base)
-);
-zr::static_assert!(
-    core::mem::offset_of!(PmmArenaInfo, size)
-        == core::mem::offset_of!(bindings::pmm_arena_info, size)
-);
-
 impl PmmArenaInfo {
     pub const DEFAULT: PmmArenaInfo =
-        PmmArenaInfo { name: NameArray::EMPTY, flags: 0, base: PAddr(0), size: 0 };
+        PmmArenaInfo { name: NameArray::EMPTY, base: PAddr(0), size: 0 };
 }
 
-pub type PmmStateCount = [usize; VmPageState::COUNT];
-
-pub const PMM_ARENA_FLAG_LO_MEM: u32 = bindings::PMM_ARENA_FLAG_LO_MEM;
+pub(super) type PmmStateCount = [usize; VmPageState::COUNT];
 
 /// A contiguous physical memory arena managed by the PMM.
-#[repr(C)]
 #[derive(Debug)]
-pub struct PmmArena {
+pub(super) struct PmmArena {
     info: PmmArenaInfo,
     page_array: *mut VmPage,
     search_hint: AtomicU64,
 }
-
-// Compile-time layout assertions against the C++ PmmArena type via bindgen.
-zr::static_assert!(core::mem::size_of::<PmmArena>() == core::mem::size_of::<bindings::PmmArena>());
-zr::static_assert!(
-    core::mem::align_of::<PmmArena>() == core::mem::align_of::<bindings::PmmArena>()
-);
-zr::static_assert!(core::mem::offset_of!(PmmArena, info) == 0);
-zr::static_assert!(core::mem::offset_of!(PmmArena, page_array) == 40);
-zr::static_assert!(core::mem::offset_of!(PmmArena, search_hint) == 48);
 
 /// Computes and returns the offset from |page_array| of the first element at or
 /// after |offset| whose physical address alignment satisfies |alignment_log2|.
@@ -104,7 +65,7 @@ fn align(offset: u64, alignment_log2: u8, first_aligned_offset: u64) -> u64 {
 
 impl PmmArena {
     /// Creates an empty `PmmArena`.
-    pub const fn new() -> Self {
+    pub(super) const fn new() -> Self {
         Self {
             info: PmmArenaInfo::DEFAULT,
             page_array: core::ptr::null_mut(),
@@ -113,7 +74,7 @@ impl PmmArena {
     }
 
     /// Initializes the arena and allocates memory for internal data structures.
-    pub fn init(
+    pub(super) fn init(
         &mut self,
         selected_arena_base: u64,
         selected_arena_size: u64,
@@ -150,7 +111,6 @@ impl PmmArena {
 
         self.info = PmmArenaInfo {
             name: const { NameArray::from_bytes(b"ram") },
-            flags: 0,
             base: PAddr(selected_arena_base as usize),
             size: selected_arena_size as usize,
         };
@@ -222,46 +182,41 @@ impl PmmArena {
     /// `page_array` must point to a valid array of `VmPage` structs of at least
     /// `info.size / PAGE_SIZE` elements, or be null if size is 0.
     #[cfg(ktest)]
-    pub unsafe fn init_for_test(&mut self, info: &PmmArenaInfo, page_array: *mut VmPage) {
+    unsafe fn init_for_test(&mut self, info: &PmmArenaInfo, page_array: *mut VmPage) {
         self.info = info.clone();
         self.page_array = page_array;
         self.search_hint.store(0, Ordering::Relaxed);
     }
 
     /// Returns a reference to the arena's info structure.
-    pub const fn info(&self) -> &PmmArenaInfo {
+    pub(super) const fn info(&self) -> &PmmArenaInfo {
         &self.info
     }
 
     /// Returns the name of the arena.
-    pub const fn name(&self) -> &NameArray<16> {
+    const fn name(&self) -> &NameArray<16> {
         &self.info.name
     }
 
     /// Returns the base physical address of the arena.
-    pub const fn base(&self) -> PAddr {
+    pub(super) const fn base(&self) -> PAddr {
         self.info.base
     }
 
     /// Returns the size in bytes of the arena.
-    pub const fn size(&self) -> usize {
+    const fn size(&self) -> usize {
         self.info.size
     }
 
     /// Returns the end physical address of the arena.
-    pub const fn end(&self) -> PAddr {
+    pub(super) const fn end(&self) -> PAddr {
         PAddr(self.info.base.0 + self.info.size)
-    }
-
-    /// Returns the arena flags.
-    pub const fn flags(&self) -> u32 {
-        self.info.flags
     }
 
     /// Counts the number of pages in every state. For each page in the arena,
     /// increments the corresponding vm_page_state::*-indexed entry of
     /// |state_count|. Does not zero out the entries first.
-    pub fn count_states(&self, state_count: &mut PmmStateCount) {
+    fn count_states(&self, state_count: &mut PmmStateCount) {
         for page in self.as_slice() {
             let state = page.state();
             state_count[state.index()] += 1;
@@ -273,7 +228,7 @@ impl PmmArena {
     /// # Safety
     ///
     /// `index` must be within bounds (`index < size() / PAGE_SIZE`).
-    pub unsafe fn get_page(&self, index: usize) -> NonNull<VmPage> {
+    pub(super) unsafe fn get_page(&self, index: usize) -> NonNull<VmPage> {
         // SAFETY: The caller ensures index is within bounds of page_array.
         unsafe { NonNull::new_unchecked(self.page_array.add(index)) }
     }
@@ -283,13 +238,13 @@ impl PmmArena {
     /// # Safety
     ///
     /// `page` must belong to this arena's `page_array`.
-    pub unsafe fn get_index(&self, page: *const VmPage) -> usize {
+    pub(super) unsafe fn get_index(&self, page: *const VmPage) -> usize {
         // SAFETY: Caller guarantees `page` points into `page_array`.
         unsafe { page.offset_from(self.page_array) as usize }
     }
 
     /// Finds a free run of contiguous pages.
-    pub fn find_free_contiguous(
+    pub(super) fn find_free_contiguous(
         &self,
         count: usize,
         mut alignment_log2: u8,
@@ -363,7 +318,7 @@ impl PmmArena {
     }
 
     /// Returns a pointer to a specific page by physical address, or `None` if not in arena.
-    pub fn find_specific(&self, pa: PAddr) -> Option<NonNull<VmPage>> {
+    pub(super) fn find_specific(&self, pa: PAddr) -> Option<NonNull<VmPage>> {
         if !self.address_in_arena(pa) {
             return None;
         }
@@ -378,20 +333,20 @@ impl PmmArena {
     /// # Safety
     ///
     /// Caller must ensure `page` is a valid pointer.
-    pub unsafe fn page_belongs_to_arena(&self, page: *const VmPage) -> bool {
+    pub(super) unsafe fn page_belongs_to_arena(&self, page: *const VmPage) -> bool {
         // SAFETY: Caller guarantees `page` is a valid pointer.
         let pa = unsafe { (*page).paddr() };
         self.address_in_arena(pa)
     }
 
     /// Returns whether `address` falls within this arena.
-    pub const fn address_in_arena(&self, address: PAddr) -> bool {
+    pub(super) const fn address_in_arena(&self, address: PAddr) -> bool {
         let base = self.info.base.0;
         address.0 >= base && address.0 < base + self.info.size
     }
 
     /// Dumps arena status, page states, and free ranges to the kernel log.
-    pub fn dump(
+    pub(super) fn dump(
         &self,
         dump_pages: bool,
         dump_free_ranges: bool,
@@ -400,19 +355,11 @@ impl PmmArena {
         let name = self.name();
         let base = self.base().0;
         let size = self.size();
-        let flags = self.flags();
         let this_ptr = self as *const Self;
         let page_array_ptr = self.page_array;
         let search_hint = self.search_hint.load(Ordering::Relaxed);
 
-        kprintln!(
-            "  arena {:p}: name '{:s}' base {:#x} size ({:#x}) flags {:#x}",
-            this_ptr,
-            name,
-            base,
-            size,
-            flags
-        );
+        kprintln!("  arena {:p}: name '{:s}' base {:#x} size ({:#x})", this_ptr, name, base, size);
         kprintln!("\tpage_array {:p} search_hint {:u}", page_array_ptr, search_hint);
 
         if dump_pages {
@@ -468,7 +415,7 @@ impl PmmArena {
     ///
     /// A loaned page is considered non-free for purposes of contiguous memory
     /// allocation.
-    pub fn find_last_non_free(&self, offset: u64, count: usize) -> Result<u64, Status> {
+    fn find_last_non_free(&self, offset: u64, count: usize) -> Result<u64, Status> {
         let pages = self.as_slice();
         let mut i = offset + (count as u64) - 1;
         loop {
@@ -485,15 +432,25 @@ impl PmmArena {
     }
 
     /// Returns a slice over all pages in the arena.
-    pub fn as_slice(&self) -> &[VmPage] {
-        // SAFETY: `page_array` points to `size() / PAGE_SIZE` valid VmPage elements.
-        unsafe { core::slice::from_raw_parts(self.page_array, self.size() / kernel_page::SIZE) }
+    fn as_slice(&self) -> &[VmPage] {
+        let len = self.size() / kernel_page::SIZE;
+        if len == 0 {
+            return &[];
+        }
+        // SAFETY: Whenever `size > 0`, `init` (or `init_for_test`) guarantees `page_array`
+        // points to `len` initialized `VmPage` elements.
+        unsafe { core::slice::from_raw_parts(self.page_array, len) }
     }
 
     /// Returns a mutable slice over all pages in the arena.
-    pub fn as_slice_mut(&mut self) -> &mut [VmPage] {
-        // SAFETY: `page_array` points to `size() / PAGE_SIZE` valid VmPage elements.
-        unsafe { core::slice::from_raw_parts_mut(self.page_array, self.size() / kernel_page::SIZE) }
+    fn as_slice_mut(&mut self) -> &mut [VmPage] {
+        let len = self.size() / kernel_page::SIZE;
+        if len == 0 {
+            return &mut [];
+        }
+        // SAFETY: Whenever `size > 0`, `init` (or `init_for_test`) guarantees `page_array`
+        // points to `len` initialized `VmPage` elements, and `&mut self` grants exclusive access.
+        unsafe { core::slice::from_raw_parts_mut(self.page_array, len) }
     }
 }
 
@@ -504,7 +461,7 @@ impl Default for PmmArena {
 }
 
 /// Prints page state counts to the kernel log.
-pub fn print_page_state_counts(state_count: &PmmStateCount) {
+pub(super) fn print_page_state_counts(state_count: &PmmStateCount) {
     kprintln!("\tpage states:");
     for (i, count) in state_count.iter().enumerate().take(VmPageState::COUNT) {
         let state = VmPageState(unsafe {
@@ -595,7 +552,6 @@ mod pmm_arena_rust {
         let base = 0x1001000;
         let info = PmmArenaInfo {
             name: NameArray::from_bytes(b"test arena"),
-            flags: 0,
             base: PAddr(base),
             size: K_NUM_PAGES * kernel_page::SIZE,
         };
@@ -686,7 +642,6 @@ mod pmm_arena_rust {
 
         let info = PmmArenaInfo {
             name: NameArray::from_bytes(b"frag test"),
-            flags: 0,
             base: PAddr(BASE),
             size: ARENA_PAGES * kernel_page::SIZE,
         };

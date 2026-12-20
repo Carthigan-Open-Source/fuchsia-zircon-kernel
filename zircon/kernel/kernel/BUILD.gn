@@ -54,17 +54,14 @@ library_headers("headers") {
 }
 
 kernel_bindgen_crate("event-bindings") {
-  visibility = [ "//zircon/kernel/*" ]
+  visibility = [ ":*" ]
   headers = [ "//zircon/kernel/include/kernel/event_layout.h" ]
   non_rust_deps = [ ":kernel" ]
-  output_name = "event_bindings.rs"
   cpp = true
 
-  edition = "2024"
   notice_year = 2026
 
-  # Layout contract only: the opaque `Event`/`AutounsignalEvent` types
-  # (re-exported by other bindgen crates for pointer signatures) and the
+  # Layout contract only: the opaque `Event`/`AutounsignalEvent` types and the
   # `EventLayout` constants the Rust `Event` asserts its layout against.
   function_blocklist = [ ".*" ]
   var_allowlist = [ "EventLayout_k.*" ]

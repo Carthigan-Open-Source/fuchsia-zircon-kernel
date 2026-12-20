@@ -10,9 +10,9 @@
 #include <stddef.h>
 #include <stdint.h>
 
-// Defines the state of a VM page (|vm_page_t|).
+// Defines the state of a VM page (`VmPage` in //zircon/kernel/vm/page.rs).
 //
-// Be sure to keep this enum in sync with the definition of |vm_page_t|.
+// Be sure to keep this enum in sync with `VmPageState` in //zircon/kernel/vm/page_state.rs.
 enum class vm_page_state : uint8_t {
   FREE = 0,
   ALLOC,

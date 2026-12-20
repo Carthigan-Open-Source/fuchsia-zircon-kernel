@@ -8,6 +8,7 @@
 #define ZIRCON_KERNEL_VM_INCLUDE_VM_VM_OBJECT_H_
 
 #include <lib/page/size.h>
+#include <lib/relaxed_atomic.h>
 #include <lib/zircon-internal/thread_annotations.h>
 #include <stdint.h>
 #include <zircon/types.h>
@@ -25,7 +26,6 @@
 #include <kernel/mutex.h>
 #include <ktl/type_traits.h>
 #include <vm/arch_vm_aspace.h>
-#include <vm/page.h>
 #include <vm/vm.h>
 #include <vm/vm_page_list.h>
 
