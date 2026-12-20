@@ -48,11 +48,11 @@ mod vmo_rs {
     use crate::vm::vm_page_list::VmPageSpliceList;
     use crate::vm::{fault, vm_address_region as vmar, vmm};
     use crate::vm_unittests::test_helper::{
-        ARCH_RW_FLAGS, ARCH_RW_USER_FLAGS, StubPageProvider, TestRand,
-        change_vmo_high_priority_count, fill_and_test, fill_and_test_user, fill_region,
-        fill_region_user, make_committed_pager_vmo, make_partially_committed_pager_vmo,
-        make_private_attribution_counts, make_uncommitted_pager_vmo, supply_pager_vmo_pages,
-        test_region, test_region_user, verify_continuous_attribution_bytes,
+        ARCH_RW_FLAGS, ARCH_RW_USER_FLAGS, StubPageProvider, change_vmo_high_priority_count,
+        fill_and_test, fill_and_test_user, fill_region, fill_region_user, make_committed_pager_vmo,
+        make_partially_committed_pager_vmo, make_private_attribution_counts,
+        make_uncommitted_pager_vmo, supply_pager_vmo_pages, test_region, test_region_user,
+        verify_continuous_attribution_bytes,
     };
     use core::cell::Cell;
     use core::ffi::c_void;
@@ -65,7 +65,8 @@ mod vmo_rs {
     use kprint::kprintln;
     use page::SIZE as PAGE_SIZE_USIZE;
     use pin_init::stack_pin_init;
-    use rand::RngExt as _;
+    use rand::rngs::SmallRng;
+    use rand::{RngExt as _, SeedableRng as _};
     use unittest::{
         assert_eq, assert_err, assert_false, assert_ge, assert_le, assert_lt, assert_ok,
         assert_true, expect_eq, expect_err, expect_false, expect_gt, expect_le, expect_ne,
@@ -2061,10 +2062,14 @@ mod vmo_rs {
         let mut threads: [Option<ThreadPtr>; K_NUM_THREADS] = [None; K_NUM_THREADS];
         struct ThreadState {
             vmo: *const VmObjectPaged,
+            rand: SmallRng,
             did_unlock: bool,
         }
-        let mut state =
-            [const { ThreadState { vmo: core::ptr::null(), did_unlock: false } }; K_NUM_THREADS];
+        let mut state: [ThreadState; K_NUM_THREADS] = core::array::from_fn(|i| ThreadState {
+            vmo: &*vmo,
+            rand: SmallRng::seed_from_u64(i as u64),
+            did_unlock: false,
+        });
 
         extern "C" fn worker(arg: *mut c_void) -> i32 {
             let state: *mut ThreadState = arg.cast();
@@ -2073,10 +2078,10 @@ mod vmo_rs {
             let state = unsafe { state.as_mut_unchecked() };
             // SAFETY: `state.vmo` points to a live `VmObjectPaged` that outlives this thread.
             let vmo = unsafe { state.vmo.as_ref_unchecked() };
-            let mut rand = TestRand::new(state.vmo.addr() as u32);
+            let rand = &mut state.rand;
 
             // Randomly decide between try-lock and lock.
-            if rand.random() {
+            if rand.random::<bool>() {
                 if let Err(status) = vmo.try_lock_range(0, K_SIZE) {
                     return status.into_raw();
                 }
@@ -2087,7 +2092,7 @@ mod vmo_rs {
             }
 
             // Randomly decide whether to unlock, or leave the vmo locked.
-            if rand.random() {
+            if rand.random::<bool>() {
                 if let Err(status) = vmo.unlock_range(0, K_SIZE) {
                     return status.into_raw();
                 }
@@ -2098,9 +2103,6 @@ mod vmo_rs {
         }
 
         for i in 0..K_NUM_THREADS {
-            state[i].vmo = &*vmo;
-            state[i].did_unlock = false;
-
             let state_ptr: *mut ThreadState = &mut state[i];
             let arg: *mut c_void = state_ptr.cast();
             // SAFETY: `worker` is a valid entry point and `arg` points to a live `ThreadState`.
@@ -2302,20 +2304,20 @@ mod vmo_rs {
             )));
         }
 
-        let mut rand = TestRand::new(ptr::from_ref(vmos[0].as_ref().unwrap()).addr() as u32);
         let mut expected = DiscardablePageCounts { locked: 0, unlocked: 0 };
 
-        // Lock all vmos. Unlock a few. And discard a few unlocked ones.
-        // Compute the expected page counts as a result of these operations.
+        // Lock all vmos. Unlock those with `i % 3 != 0`, and discard those with `i % 3 == 2`, so
+        // that all three states occur. Compute the expected page counts as a result of these
+        // operations.
         for (i, vmo) in vmos.iter().enumerate() {
             let vmo = vmo.as_ref().unwrap();
             expect_ok!(vmo.try_lock_range(0, (i as u64 + 1) * PAGE_SIZE));
             expect_ok!(vmo.commit_range(0, (i as u64 + 1) * PAGE_SIZE));
 
-            if rand.random() {
+            if i % 3 != 0 {
                 expect_ok!(vmo.unlock_range(0, (i as u64 + 1) * PAGE_SIZE));
 
-                if rand.random() {
+                if i % 3 == 2 {
                     // Discarded pages won't show up under locked or unlocked counts.
                     let (page, _) = unwrap_ok!(vmo.get_page_blocking(0, 0));
                     let cow = vmo.debug_get_cow_pages().expect("vmo has cow pages");

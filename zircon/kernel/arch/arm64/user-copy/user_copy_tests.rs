@@ -4,9 +4,11 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-use core::ffi::{c_int, c_uint, c_void};
+use core::ffi::{c_uint, c_void};
 use core::mem::{align_of, offset_of, size_of};
 use core::ptr::NonNull;
+use rand::rngs::SmallRng;
+use rand::{RngExt as _, SeedableRng as _};
 use std::alloc::{Layout, alloc_zeroed, dealloc, handle_alloc_error};
 
 use zx_types::{zx_status_t, zx_vaddr_t};
@@ -35,11 +37,6 @@ zr::static_assert!(offset_of!(Arm64UserCopyRet, pf_va) == 8);
 compile_error!("One of _arm64_user_copy* features must be enabled");
 
 unsafe extern "C" {
-    /// # Safety
-    ///
-    /// `seed` must be a valid, aligned pointer to a mutable `c_uint`.
-    fn rand_r(seed: *mut c_uint) -> c_int;
-
     /// This is the same as memcpy, except that it takes the additional argument of
     /// `&current_thread()->arch.data_fault_resume`, where it temporarily stores the fault recovery
     /// PC for bad page faults to user addresses during the call, and a `fault_return_mask`. If
@@ -146,7 +143,7 @@ fn do_and_verify_copy(copy_size: usize, src_offset: usize, dst_offset: usize) {
     let src = src_buffer.as_mut_slice();
     let dst = dst_buffer.as_mut_slice();
     // Randomize the contents of src and destination.
-    let mut seed: c_uint = 0;
+    let mut rng = SmallRng::seed_from_u64(0);
     let mut fill_random = |buffer: &mut [u8], copy_size: usize, offset: usize| {
         for i in 0..buffer.len() {
             // Front canary.
@@ -157,9 +154,7 @@ fn do_and_verify_copy(copy_size: usize, src_offset: usize, dst_offset: usize) {
                 buffer[i] = ALIGNMENT_FILL;
             } else if i < CANARY.len() + offset + copy_size {
                 // Actual region to copy.
-                // SAFETY: `seed` is a valid aligned mutable `c_uint`.
-                let r = unsafe { rand_r(&mut seed) };
-                buffer[i] = (r % c_int::from(u8::MAX)) as u8;
+                buffer[i] = rng.random();
             } else {
                 // Back Canary.
                 buffer[i] = CANARY[i - (CANARY.len() + copy_size + offset)];

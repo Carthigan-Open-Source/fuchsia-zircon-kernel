@@ -68,7 +68,7 @@ pub struct DebugCompressor {
     #[guarded_by(lock)]
     state: State,
 
-    // Private rng state to avoid further synchronization overhead with the global rand().
+    // Private rng state, so drawing from it needs no synchronization beyond `lock`.
     #[guarded_by(lock)]
     rng: SmallRng,
 

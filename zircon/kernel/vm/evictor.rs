@@ -1063,14 +1063,14 @@ mod tests {
     };
     use crate::vm::scanner::AutoVmScannerDisable;
     use crate::vm::vm_cow_pages::{VmCowReclaimFailure, VmCowReclaimSuccess, VmCowReclaimType};
-    use crate::vm_unittests::test_helper::TestRand;
     use core::ffi::c_void;
     use core::mem::DropGuard;
     use core::sync::atomic::{AtomicU64, Ordering};
     use fbl::{Recyclable, RefPtr, make_ref_counted, pin_make_ref_counted, ref_counted};
     use kalloc::AllocError;
     use pin_init::{pin_data, pin_init, stack_pin_init};
-    use rand::Rng;
+    use rand::rngs::SmallRng;
+    use rand::{RngExt as _, SeedableRng as _};
     use unittest::{assert_eq, expect_eq, expect_ge, expect_true, unwrap_ok};
     use zx_status::Status;
 
@@ -1203,13 +1203,13 @@ mod tests {
     fn evictor_set_target_test() {
         let _scanner_disable = AutoVmScannerDisable::new();
         let node = unwrap_ok!(TestPmmNode::new(false));
-        let mut rng = TestRand::new(12345);
+        let mut rng = SmallRng::seed_from_u64(12345);
 
         let expected = EvictionTarget {
-            pending: !rng.next_u32().is_multiple_of(2),
-            free_pages_target: rng.next_u32() as u64,
-            min_pages_to_free: rng.next_u32() as u64,
-            level: if !rng.next_u32().is_multiple_of(2) {
+            pending: rng.random::<bool>(),
+            free_pages_target: rng.random::<u32>().into(),
+            min_pages_to_free: rng.random::<u32>().into(),
+            level: if rng.random::<bool>() {
                 EvictionLevel::IncludeNewest
             } else {
                 EvictionLevel::OnlyOldest
@@ -1233,7 +1233,7 @@ mod tests {
     fn evictor_combine_targets_test() {
         let _scanner_disable = AutoVmScannerDisable::new();
         let node = unwrap_ok!(TestPmmNode::new(false));
-        let mut rng = TestRand::new(67890);
+        let mut rng = SmallRng::seed_from_u64(67890);
 
         const NUM_TARGETS: usize = 5;
         let mut targets = [EvictionTarget::default(); NUM_TARGETS];
@@ -1241,8 +1241,8 @@ mod tests {
         for target in &mut targets {
             *target = EvictionTarget {
                 pending: true,
-                free_pages_target: (rng.next_u32() % 1000) as u64,
-                min_pages_to_free: (rng.next_u32() % 1000) as u64,
+                free_pages_target: rng.random_range(0..1000),
+                min_pages_to_free: rng.random_range(0..1000),
                 level: EvictionLevel::IncludeNewest,
                 print_counts: false,
                 oom_trigger: false,
@@ -1476,13 +1476,13 @@ mod tests {
     fn evictor_external_target_test() {
         let _scanner_disable = AutoVmScannerDisable::new();
         let node = unwrap_ok!(TestPmmNode::new(false));
-        let mut rng = TestRand::new(54321);
+        let mut rng = SmallRng::seed_from_u64(54321);
 
         let expected = EvictionTarget {
-            pending: !rng.next_u32().is_multiple_of(2),
+            pending: rng.random::<bool>(),
             free_pages_target: 111,
             min_pages_to_free: 33,
-            level: if !rng.next_u32().is_multiple_of(2) {
+            level: if rng.random::<bool>() {
                 EvictionLevel::IncludeNewest
             } else {
                 EvictionLevel::OnlyOldest

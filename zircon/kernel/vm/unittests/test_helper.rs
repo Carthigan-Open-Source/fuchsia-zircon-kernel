@@ -21,7 +21,6 @@ use crate::vm::vm_aspace::VmAspace;
 use crate::vm::vm_object::{ChildType, SupplyOptions, VmObject, VmObjectInterface};
 use crate::vm::vm_object_paged::VmObjectPaged;
 use crate::vm::vm_page_list::VmPageSpliceList;
-use core::convert::Infallible;
 use core::ffi::c_void;
 use core::mem::MaybeUninit;
 use core::num::NonZeroI64;
@@ -29,8 +28,8 @@ use core::ptr;
 use fbl::{NameArray, Recyclable, RefPtr, ref_counted};
 use kprint::kprintln;
 use pin_init::stack_pin_init;
-use rand::TryRng;
-use rand::rand_core::utils;
+use rand::rngs::SmallRng;
+use rand::{RngExt as _, SeedableRng as _};
 use zx_status::Status;
 use zx_types::ZX_MAX_NAME_LEN;
 
@@ -329,63 +328,44 @@ pub fn change_vmo_high_priority_count(vmo: &VmObjectPaged, delta: NonZeroI64) {
     unsafe { pc.as_mut().change_high_priority_count_locked(cow_token) };
 }
 
-/// Simple linear congruential generator used by VM unit tests.
-const fn test_rand(seed: u32) -> u32 {
-    seed.wrapping_mul(1664525).wrapping_add(1013904223)
+/// Number of bytes the user-memory helpers copy at a time.
+const USER_CHUNK: usize = 256;
+
+/// Writes the next `buf.len()` bytes of the pattern from `rng` into `buf`.
+fn fill_from<'a>(rng: &mut SmallRng, buf: &'a mut [MaybeUninit<u8>]) -> &'a mut [u8] {
+    for slot in buf.iter_mut() {
+        slot.write(rng.random());
+    }
+    // SAFETY: Every element of `buf` was initialized by the loop above.
+    unsafe { buf.assume_init_mut() }
+}
+
+/// Compares `buf` with the next `buf.len()` bytes of the pattern from `rng`, returning the index of
+/// the first mismatch with the actual and expected values.
+fn find_mismatch(rng: &mut SmallRng, buf: &[u8]) -> Option<(usize, u8, u8)> {
+    // `zip` stops at the end of `buf` without taking another byte from `rng`.
+    let pattern = core::iter::repeat_with(|| rng.random::<u8>());
+    buf.iter().zip(pattern).enumerate().find(|&(_, (&a, e))| a != e).map(|(i, (&a, e))| (i, a, e))
 }
 
 /// Fills a region of memory with a pattern based on the address of the region.
 pub fn fill_region(seed: usize, buf: &mut [MaybeUninit<u8>]) -> &mut [u8] {
-    let mut val = seed as u32;
-    val ^= (seed >> 32) as u32;
-    let (chunks, remainder) = buf.as_chunks_mut::<4>();
-    for chunk in chunks {
-        chunk.write_copy_of_slice(&val.to_ne_bytes());
-        val = test_rand(val);
-    }
-    remainder.write_copy_of_slice(&val.to_ne_bytes()[..remainder.len()]);
-
-    // SAFETY: `buf.as_chunks_mut::<4>()` partitions the entire `buf` slice into `chunks` (each of
-    // length 4) and `remainder` (with `remainder.len() < 4`). Every chunk is initialized via
-    // `write_copy_of_slice(&val.to_ne_bytes())` and `remainder` is initialized via
-    // `write_copy_of_slice(&val.to_ne_bytes()[..remainder.len()])`, so every `MaybeUninit<u8>`
-    // element of `buf` is initialized.
-    unsafe { buf.assume_init_mut() }
+    fill_from(&mut SmallRng::seed_from_u64(seed as u64), buf)
 }
 
 /// Tests a region of memory against a known pattern.
 pub fn test_region(seed: usize, buf: &[u8]) -> bool {
-    let mut val = seed as u32;
-    val ^= (seed >> 32) as u32;
-    let (chunks, remainder) = buf.as_chunks::<4>();
-    for (i, chunk) in chunks.iter().enumerate() {
-        let actual = u32::from_ne_bytes(*chunk);
-        if actual != val {
-            kprintln!(
-                "value at {:p} ({}) is incorrect: {:#x} vs {:#x}",
-                chunk.as_ptr(),
-                i,
-                actual,
-                val
-            );
-            return false;
-        }
-
-        val = test_rand(val);
+    let mismatch = find_mismatch(&mut SmallRng::seed_from_u64(seed as u64), buf);
+    if let Some((i, actual, expected)) = mismatch {
+        kprintln!(
+            "byte at {:p} (byte {}) is incorrect: {:#x} vs {:#x}",
+            ptr::from_ref(&buf[i]),
+            i,
+            actual,
+            expected
+        );
+        return false;
     }
-    for (j, (actual, expected)) in remainder.iter().zip(val.to_ne_bytes()).enumerate() {
-        if *actual != expected {
-            kprintln!(
-                "byte at {:p} (byte {}) is incorrect: {:#x} vs {:#x}",
-                ptr::from_ref(actual),
-                chunks.len() * 4 + j,
-                *actual,
-                expected
-            );
-            return false;
-        }
-    }
-
     true
 }
 
@@ -398,52 +378,40 @@ pub fn fill_and_test(buf: &mut [MaybeUninit<u8>]) -> (&mut [u8], bool) {
 }
 
 /// Just like [`fill_region`], but for user memory.
-///
-/// Unlike [`fill_region`], `ptr` must be 4-byte aligned (asserted) and any trailing `len % 4`
-/// bytes are not filled.
 pub fn fill_region_user(seed: usize, ptr: UserInOutPtr<c_void>, len: usize) {
-    let ptr = ptr.reinterpret::<u32>();
-    assert!(ptr.as_ptr().addr().is_multiple_of(4));
-    let mut val = seed as u32;
-    val ^= (seed >> 32) as u32;
-    for i in 0..(len / 4) {
-        let status = ptr.element_offset(i).copy_to_user(&val);
-        assert!(status.is_ok());
-        val = test_rand(val);
+    let mut rng = SmallRng::seed_from_u64(seed as u64);
+    let mut chunk = [MaybeUninit::<u8>::uninit(); USER_CHUNK];
+    for offset in (0..len).step_by(USER_CHUNK) {
+        let bytes = fill_from(&mut rng, &mut chunk[..USER_CHUNK.min(len - offset)]);
+        let dst = ptr.byte_offset(offset as isize).reinterpret::<u8>();
+        assert!(dst.copy_slice_to_user(bytes).is_ok());
     }
 }
 
 /// Just like [`test_region`], but for user memory.
-///
-/// Unlike [`test_region`], `ptr` must be 4-byte aligned (asserted) and any trailing `len % 4`
-/// bytes are not checked.
 pub fn test_region_user(seed: usize, ptr: UserInOutPtr<c_void>, len: usize) -> bool {
-    let ptr = ptr.reinterpret::<u32>();
-    assert!(ptr.as_ptr().addr().is_multiple_of(4));
-    let mut val = seed as u32;
-    val ^= (seed >> 32) as u32;
-    for i in 0..(len / 4) {
-        let p = ptr.element_offset(i);
-        let actual = p.read().expect("read must succeed");
-        if actual != val {
+    let mut rng = SmallRng::seed_from_u64(seed as u64);
+    let mut chunk = [MaybeUninit::<u8>::uninit(); USER_CHUNK];
+    for offset in (0..len).step_by(USER_CHUNK) {
+        let src = ptr.byte_offset(offset as isize).reinterpret::<u8>();
+        let actual = src
+            .copy_slice_from_user(&mut chunk[..USER_CHUNK.min(len - offset)])
+            .expect("copy must succeed");
+        if let Some((i, actual, expected)) = find_mismatch(&mut rng, actual) {
             kprintln!(
-                "value at {:p} ({}) is incorrect: {:#x} vs {:#x}",
-                p.as_ptr(),
-                i,
+                "user byte at {:p} (byte {}) is incorrect: {:#x} vs {:#x}",
+                src.as_ptr().wrapping_add(i),
+                offset + i,
                 actual,
-                val
+                expected
             );
             return false;
         }
-        val = test_rand(val);
     }
     true
 }
 
 /// Just like [`fill_and_test`], but for user memory.
-///
-/// Unlike [`fill_and_test`], `ptr` must be 4-byte aligned (asserted) and any trailing `len % 4`
-/// bytes are neither filled nor checked.
 pub fn fill_and_test_user(ptr: UserInOutPtr<c_void>, len: usize) -> bool {
     let seed = ptr.as_ptr().addr();
 
@@ -499,34 +467,4 @@ pub fn reserve_kernel_aspace_top(size: usize) -> Option<(RefPtr<VmAddressRegion>
         )
         .ok()?;
     Some((sub_vmar, base))
-}
-
-/// Deterministic pseudo-random number generator implementing [`TryRng`] for VM unit tests.
-#[derive(Debug)]
-pub struct TestRand {
-    state: u32,
-}
-
-impl TestRand {
-    /// Creates a new [`TestRand`] initialized with `init`.
-    pub const fn new(init: u32) -> Self {
-        Self { state: init }
-    }
-}
-
-impl TryRng for TestRand {
-    type Error = Infallible;
-
-    fn try_next_u32(&mut self) -> Result<u32, Infallible> {
-        self.state = test_rand(self.state);
-        Ok(self.state)
-    }
-
-    fn try_next_u64(&mut self) -> Result<u64, Infallible> {
-        utils::next_u64_via_u32(self)
-    }
-
-    fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), Infallible> {
-        utils::fill_bytes_via_next_word(dest, || self.try_next_u64())
-    }
 }

@@ -51,16 +51,6 @@ mod intensive_thread_tests {
     const ZX_ERR_INTERNAL_INTR_KILLED: Status =
         Status::err_from_raw(zx_types::ZX_ERR_INTERNAL_INTR_KILLED);
 
-    /// Returns a private PRNG seeded from the kernel's global PRNG.
-    ///
-    /// Each worker thread owns its own `SmallRng` so the threads do not synchronize with each
-    /// other through shared PRNG state.
-    fn new_rng() -> SmallRng {
-        let mut seed = [0u8; 32];
-        global_prng::draw(&mut seed);
-        SmallRng::from_seed(seed)
-    }
-
     extern "C" fn mutex_thread(arg: *mut c_void) -> i32 {
         const ITERATIONS: i32 = 100000;
 
@@ -72,7 +62,9 @@ mod intensive_thread_tests {
 
         // SAFETY: `arg` points to `m` on `mutex_test`'s stack, which outlives all worker threads.
         let m = unsafe { &*arg.cast::<Mutex>() };
-        let mut rng = new_rng();
+        let mut seed = [0u8; 32];
+        global_prng::draw(&mut seed);
+        let mut rng = SmallRng::from_seed(seed);
 
         for _i in 0..ITERATIONS {
             // SAFETY: `m` is initialized, we are in a blockable thread context and do not already
@@ -157,7 +149,9 @@ mod intensive_thread_tests {
                 // SAFETY: `arg` points to `args` on `mutex_inherit_test`'s stack, which outlives
                 // all worker threads.
                 let args = unsafe { &*arg.cast::<Args>() };
-                let mut rng = new_rng();
+                let mut seed = [0u8; 32];
+                global_prng::draw(&mut seed);
+                let mut rng = SmallRng::from_seed(seed);
 
                 for _count in 0..10000 {
                     let r = rng.random_range(1..=INHERIT_TEST_MUTEX_COUNT);
@@ -962,7 +956,7 @@ mod intensive_thread_tests {
     }
 
     /// Returns a random non-zero value less than `active`.
-    fn random_mask(rng: &mut SmallRng, active: cpu_mask_t) -> cpu_mask_t {
+    fn random_mask(rng: &mut impl RngExt, active: cpu_mask_t) -> cpu_mask_t {
         debug_assert!(active > 1);
         rng.random_range(1..active)
     }
@@ -972,7 +966,9 @@ mod intensive_thread_tests {
         // before any worker thread is resumed and outlives all worker threads.
         let state = unsafe { &*arg.cast::<AffinityTestState>() };
         let active: cpu_mask_t = peek_active_mask();
-        let mut rng = new_rng();
+        let mut seed = [0u8; 32];
+        global_prng::draw(&mut seed);
+        let mut rng = SmallRng::from_seed(seed);
 
         while !state.shutdown.load(Ordering::Relaxed) {
             let which = rng.random_range(0..state.threads.len());

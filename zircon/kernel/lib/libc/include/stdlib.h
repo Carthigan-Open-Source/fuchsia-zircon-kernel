@@ -23,11 +23,6 @@ unsigned long int strtoul(const char *nptr, char **endptr, int base);
 
 void abort(void) __attribute__((noreturn));
 
-#define RAND_MAX (0x7fffffff)
-
-int rand(void);
-void srand(unsigned int seed);
-
 // Note: POSIX.1 specifies unsigned int, but we use uintptr_t instead.
 int rand_r(uintptr_t *seed);
 
