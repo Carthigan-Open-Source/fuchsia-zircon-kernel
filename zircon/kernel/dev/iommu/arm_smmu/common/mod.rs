@@ -20,6 +20,8 @@ pub(crate) mod page_cache;
 #[path = "../../escaped_name.rs"]
 mod escaped_name;
 pub(crate) mod smmu_mode;
+#[cfg(not(is_kernel))]
+pub(crate) mod test_model;
 pub(crate) mod translation_table;
 pub(crate) mod utils;
 pub(crate) mod vmsav8_64;

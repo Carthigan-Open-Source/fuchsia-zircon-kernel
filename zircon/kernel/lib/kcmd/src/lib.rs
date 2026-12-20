@@ -11,24 +11,15 @@
 
 #![no_std]
 
-use core::fmt;
 use core::iter::Iterator;
 use core::str::CharIndices;
 
+mod error;
+
+pub use error::ParseError;
+
 /// Characters that are banned outside of quoted strings.
 const BANNED_CHARS: &[char] = &[';'];
-
-/// Error returned when tokenizing or parsing `k` command arguments.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ParseError<'a>(pub &'a str);
-
-impl fmt::Display for ParseError<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.0)
-    }
-}
-
-impl core::error::Error for ParseError<'_> {}
 
 /// Tokenized arguments for a single `k` command.
 ///
@@ -50,7 +41,7 @@ pub struct Args<'a> {
 }
 
 impl<'a> Args<'a> {
-    fn parse<T: ArgParse<'a>>(&mut self) -> Result<T, ParseError<'a>> {
+    fn parse<T: ArgParse<'a>>(&mut self) -> Result<T, ParseError> {
         <T as ArgParse>::parse(self)
     }
 }
@@ -62,7 +53,7 @@ impl<'a> From<&'a str> for Args<'a> {
 }
 
 impl<'a> Iterator for Args<'a> {
-    type Item = Result<&'a str, ParseError<'a>>;
+    type Item = Result<&'a str, ParseError>;
 
     fn next(&mut self) -> Option<Self::Item> {
         let (start, ch) = self.chars.find(|(_, ch)| !ch.is_whitespace())?;
@@ -78,12 +69,12 @@ impl<'a> Iterator for Args<'a> {
                         match self.chars.next() {
                             Some((_, next)) if !next.is_whitespace() => {
                                 let _ = self.chars.find(|(_, ch)| ch.is_whitespace());
-                                Some(Err(ParseError("expected whitespace after closing quote")))
+                                Some(Err(ParseError::BadQuote))
                             }
                             _ => Some(Ok(&self.s[start + 1..end])),
                         }
                     }
-                    None => Some(Err(ParseError("unterminated quote"))),
+                    None => Some(Err(ParseError::BadQuote)),
                 }
             },
             // Any other character will be treated as the start of a regular token (whitespace has
@@ -97,7 +88,7 @@ impl<'a> Iterator for Args<'a> {
                 let slice = &self.s[start..end];
 
                 if slice.contains(BANNED_CHARS) || slice.contains('"') {
-                    Some(Err(ParseError("banned character")))
+                    Some(Err(ParseError::BannedCharacter))
                 } else {
                     Some(Ok(slice))
                 }
@@ -118,7 +109,7 @@ pub trait ArgParse<'a>: Sized {
     /// # Errors
     ///
     /// Returns [`ParseError`] if `args` yields a tokenization error or cannot be parsed as `Self`.
-    fn parse(args: &mut Args<'a>) -> Result<Self, ParseError<'a>>;
+    fn parse(args: &mut Args<'a>) -> Result<Self, ParseError>;
 }
 
 /// Parses a single token as a [`str`].
@@ -129,8 +120,8 @@ pub trait ArgParse<'a>: Sized {
 ///
 /// Returns [`ParseError`] if no argument remains or if tokenization fails.
 impl<'a> ArgParse<'a> for &'a str {
-    fn parse(args: &mut Args<'a>) -> Result<Self, ParseError<'a>> {
-        args.next().ok_or(ParseError("missing required argument"))?
+    fn parse(args: &mut Args<'a>) -> Result<Self, ParseError> {
+        args.next().ok_or(ParseError::UnexpectedEof)?
     }
 }
 
@@ -143,12 +134,12 @@ impl<'a> ArgParse<'a> for &'a str {
 /// Returns [`ParseError`] if no argument remains, tokenization fails, or the token is not one of
 /// the four accepted literals.
 impl<'a> ArgParse<'a> for bool {
-    fn parse(args: &mut Args<'a>) -> Result<Self, ParseError<'a>> {
+    fn parse(args: &mut Args<'a>) -> Result<Self, ParseError> {
         let val: &str = args.parse()?;
         match val {
             "true" | "on" => Ok(true),
             "false" | "off" => Ok(false),
-            _ => Err(ParseError("expected bool")),
+            _ => Err(ParseError::InvalidValue),
         }
     }
 }
@@ -167,16 +158,10 @@ mod tests {
         assert_eq!(bool::parse(&mut Args::from("off")), Ok(false));
 
         for invalid in ["bad", "0", "1", "TRUE", "OFF"] {
-            assert_eq!(bool::parse(&mut Args::from(invalid)), Err(ParseError("expected bool")));
+            assert_eq!(bool::parse(&mut Args::from(invalid)), Err(ParseError::InvalidValue));
         }
-        assert_eq!(
-            bool::parse(&mut Args::from("   ")),
-            Err(ParseError("missing required argument"))
-        );
-        assert_eq!(
-            bool::parse(&mut Args::from("\"unterminated")),
-            Err(ParseError("unterminated quote"))
-        );
+        assert_eq!(bool::parse(&mut Args::from("   ")), Err(ParseError::UnexpectedEof));
+        assert_eq!(bool::parse(&mut Args::from("\"unterminated")), Err(ParseError::BadQuote));
 
         let mut args = Args::from("true rest");
         assert_eq!(bool::parse(&mut args), Ok(true));
@@ -213,14 +198,14 @@ mod tests {
     fn test_banned_characters() {
         let mut args = Args::from("foo bar; baz");
         assert_eq!(args.next(), Some(Ok("foo")));
-        assert_eq!(args.next(), Some(Err(ParseError("banned character"))));
+        assert_eq!(args.next(), Some(Err(ParseError::BannedCharacter)));
 
         let mut args = Args::from("foo b\"ar baz");
         assert_eq!(args.next(), Some(Ok("foo")));
-        assert_eq!(args.next(), Some(Err(ParseError("banned character"))));
+        assert_eq!(args.next(), Some(Err(ParseError::BannedCharacter)));
 
         let mut args = Args::from(";foo");
-        assert_eq!(args.next(), Some(Err(ParseError("banned character"))));
+        assert_eq!(args.next(), Some(Err(ParseError::BannedCharacter)));
         assert_eq!(args.next(), None);
     }
 
@@ -229,10 +214,10 @@ mod tests {
         let mut args = Args::from("foo bar \"baz");
         assert_eq!(args.next(), Some(Ok("foo")));
         assert_eq!(args.next(), Some(Ok("bar")));
-        assert_eq!(args.next(), Some(Err(ParseError("unterminated quote"))));
+        assert_eq!(args.next(), Some(Err(ParseError::BadQuote)));
 
         let mut args = Args::from("\"foo\"bar baz");
-        assert_eq!(args.next(), Some(Err(ParseError("expected whitespace after closing quote"))));
+        assert_eq!(args.next(), Some(Err(ParseError::BadQuote)));
         assert_eq!(args.next(), Some(Ok("baz")));
     }
 

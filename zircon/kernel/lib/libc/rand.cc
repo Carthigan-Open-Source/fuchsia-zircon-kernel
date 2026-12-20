@@ -7,8 +7,6 @@
 
 #include <stdlib.h>
 
-#include <ktl/atomic.h>
-
 #include <ktl/enforce.h>
 
 namespace {
@@ -36,22 +34,9 @@ uintptr_t TrivialPrng(uintptr_t old_seed) {
 
 int TrivialRand(uintptr_t prng) { return static_cast<int>(prng >> Prng<>::kRandShift); }
 
-ktl::atomic<uintptr_t> gPrng;
-
 }  // namespace
 
-void srand(unsigned int seed) { gPrng.store(seed - 1, ktl::memory_order_relaxed); }
-
-// rand_r doesn't need to access the state atomically.
 int rand_r(uintptr_t* seed) {
   *seed = TrivialPrng(*seed);
   return TrivialRand(*seed);
-}
-
-int rand() {
-  uintptr_t new_seed, old_seed = gPrng.load(ktl::memory_order_relaxed);
-  do {
-    new_seed = TrivialPrng(old_seed);
-  } while (!gPrng.compare_exchange_weak(old_seed, new_seed, ktl::memory_order_relaxed));
-  return TrivialRand(new_seed);
 }

@@ -14,7 +14,6 @@ mod slab_rs {
         IdSlabProvider, PageSlabAllocator, SlabAllocationError, SlabProvider,
         TwoLevelIdSlabAllocator,
     };
-    use crate::vm_unittests::test_helper::TestRand;
     use core::convert::Infallible;
     use core::ffi::c_void;
     use core::mem::size_of;
@@ -23,8 +22,9 @@ mod slab_rs {
     use kalloc::Box;
     use kalloc::prelude::*;
     use pin_init::{PinInit, pin_data, pin_init, stack_pin_init};
-    use rand::RngExt as _;
+    use rand::rngs::SmallRng;
     use rand::seq::SliceRandom;
+    use rand::{RngExt as _, SeedableRng as _};
     use unittest::{expect_eq, expect_le, expect_lt, expect_true, unwrap_ok, unwrap_some};
 
     struct TestObject {
@@ -184,7 +184,7 @@ mod slab_rs {
         let mut allocated = 0;
         let mut objects: [NonNull<TestObject>; NUM_OBJECTS] = [NonNull::dangling(); NUM_OBJECTS];
 
-        let mut r = TestRand::new(42);
+        let mut r = SmallRng::seed_from_u64(42);
 
         for _ in 0..10000 {
             // Allocate some number of objects.

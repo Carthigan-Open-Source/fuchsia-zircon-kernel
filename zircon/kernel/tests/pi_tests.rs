@@ -32,7 +32,7 @@ use crate::platform_rs::timer::{
 };
 use core::cell::{Cell, RefCell, UnsafeCell};
 use core::convert::Infallible;
-use core::ffi::{c_int, c_void};
+use core::ffi::c_void;
 use core::fmt::Write;
 use core::mem::{MaybeUninit, align_of, size_of};
 use core::ops::Deref;
@@ -45,21 +45,15 @@ use lazy_init::LazyInit;
 use pin_init::{
     InPlaceWrite as _, PinInit, pin_data, pin_init, pin_init_array_from_fn, stack_pin_init,
 };
+use rand::rngs::SmallRng;
+use rand::seq::SliceRandom as _;
+use rand::{RngExt as _, SeedableRng as _};
 use unittest::{
     assert_eq, assert_false, assert_le, assert_lt, assert_true, expect_eq, expect_false, expect_ge,
     expect_gt, expect_le, expect_lt, expect_ne, expect_true, subtest, test_helper,
 };
 use zx_status::Status;
 use zx_types::{zx_duration_mono_t, zx_instant_mono_t};
-
-unsafe extern "C" {
-    /// Returns a pseudo-random integer using the state pointed to by `seed`.
-    ///
-    /// # Safety
-    ///
-    /// `seed` must be a valid, aligned, mutable pointer to a `usize`.
-    fn rand_r(seed: *mut usize) -> c_int;
-}
 
 const TEST_LOWEST_WEIGHT: SchedWeight =
     SchedulerState::convert_priority_to_weight(LOWEST_PRIORITY + 1);
@@ -138,7 +132,7 @@ impl DistroSpec {
     }
 
     fn apply<T: Clone, const N: usize>(&self, input: &[T; N], out: &mut [T; N]) {
-        let mut prng = self.seed as usize;
+        let mut prng = SmallRng::seed_from_u64(self.seed);
         match self.kind {
             DistroSpecType::Ascending => {
                 out.clone_from_slice(input);
@@ -149,35 +143,11 @@ impl DistroSpec {
                 }
             }
             DistroSpecType::Random => {
-                for item in out.iter_mut() {
-                    // SAFETY: `prng` is a valid local seed variable.
-                    let idx = (unsafe { rand_r(&raw mut prng) } as usize) % N;
-                    *item = input[idx].clone();
-                }
+                out.fill_with(|| input[prng.random_range(0..N)].clone());
             }
-            // Create a range of values from [0, N) + offset, but shuffle the order of
-            // those values in the set.
             DistroSpecType::Shuffle => {
-                // Start by filling our shuffle order array with an illegal sentinel
-                // value (N will do the job just fine), then foreach i in the range [0,
-                // N) pick a random position in the output to put i, and linearly probe
-                // until we find the first unused position in order to shuffle.
-                let mut order = [N; N];
-
-                for (i, _) in input.iter().enumerate() {
-                    // SAFETY: `prng` is a valid local seed variable.
-                    let mut pos = (unsafe { rand_r(&raw mut prng) } as usize) % N;
-                    while order[pos] != N {
-                        pos = (pos + 1) % N;
-                    }
-                    order[pos] = i;
-                }
-
-                // Finally, produce our output from our input, permuting using the
-                // shuffle order.
-                for i in 0..N {
-                    out[i] = input[order[i]].clone();
-                }
+                out.clone_from_slice(input);
+                out.shuffle(&mut prng);
             }
         }
     }

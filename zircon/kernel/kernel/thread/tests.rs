@@ -49,8 +49,8 @@ mod tests {
         ResourceOwnership,
     };
     use crate::platform_rs::timer::{DurationMono, InstantMono, current_mono_time};
-    use core::cell::Cell;
-    use core::ffi::{CStr, c_int, c_void};
+    use core::cell::{Cell, RefCell};
+    use core::ffi::{CStr, c_void};
     use core::marker::{PhantomData, PhantomPinned};
     use core::pin::Pin;
     use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, Ordering};
@@ -58,6 +58,8 @@ mod tests {
     use kalloc::prelude::*;
     use kprint::kprintln;
     use pin_init::{PinInit, pin_data, pinned_drop};
+    use rand::rngs::SmallRng;
+    use rand::{RngExt as _, SeedableRng as _};
     use thread_layout_bindings as layout;
     use unittest::{
         assert_eq, assert_false, assert_gt, assert_ne, assert_true, expect_eq, expect_err,
@@ -1161,10 +1163,6 @@ mod tests {
         drop(storage);
     }
 
-    unsafe extern "C" {
-        fn rand() -> c_int;
-    }
-
     /// Wait for condition `cond` to become true, polling with slow exponential backoff
     /// to avoid pegging the CPU.
     fn wait_for_cond(mut cond: impl FnMut() -> bool) {
@@ -2080,6 +2078,7 @@ mod tests {
         struct Worker {
             thread: Cell<Option<ThreadPtr>>,
             should_stop: AtomicBool,
+            rng: RefCell<SmallRng>,
         }
 
         impl Worker {
@@ -2089,14 +2088,15 @@ mod tests {
                 // SAFETY: `arg` points to a valid `Worker` element in `threads`, which outlives
                 // all worker threads (joined below).
                 let state = unsafe { &*(arg as *const Worker) };
+                // Only this worker thread borrows its `rng`.
+                let mut rng = state.rng.borrow_mut();
 
                 // Justification: Relaxed ordering is sufficient because this is a best-effort stop
                 // flag polled in a loop.
                 while !state.should_stop.load(Ordering::Relaxed) {
                     // Spin or sleep for 100us.
                     let delay = DurationMono::from_micros(100);
-                    // SAFETY: `rand` is a thread-safe C library PRNG function in the kernel.
-                    if (unsafe { rand() } & 1) != 0 {
+                    if rng.random::<bool>() {
                         let spin_end = InstantMono(current_mono_time().0.saturating_add(delay.0));
                         while current_mono_time() < spin_end {
                             libarch::r#yield();
@@ -2114,8 +2114,12 @@ mod tests {
         let num_threads: usize = active_cpus * 2;
         let mut uninit_threads = kalloc::Box::<[Worker]>::try_new_uninit_slice(num_threads)
             .expect("Worker slice allocation failed");
-        for slot in uninit_threads.iter_mut() {
-            slot.write(Worker { thread: Cell::new(None), should_stop: AtomicBool::new(false) });
+        for (i, slot) in uninit_threads.iter_mut().enumerate() {
+            slot.write(Worker {
+                thread: Cell::new(None),
+                should_stop: AtomicBool::new(false),
+                rng: RefCell::new(SmallRng::seed_from_u64(i as u64)),
+            });
         }
         // SAFETY: Every element of `uninit_threads` was initialized above.
         let threads = unsafe { uninit_threads.assume_init() };

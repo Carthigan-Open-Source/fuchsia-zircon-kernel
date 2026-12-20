@@ -30,7 +30,7 @@ mod brwlock_tests {
     use crate::platform_rs::timer::{DurationMono, InstantMono, current_mono_time};
 
     /// Use a delay spinner to create fine grained delays between 0 and 1msec
-    fn rand_delay(rng: &mut SmallRng) {
+    fn rand_delay(rng: &mut impl RngExt) {
         let end = current_mono_time()
             + DurationMono::from_nanos(
                 rng.random_range(0..DurationMono::from_millis(1).into_nanos()),

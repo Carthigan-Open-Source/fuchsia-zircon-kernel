@@ -403,20 +403,8 @@ unsafe extern "C" fn timer_stress_cb(_t: *mut Timer, _now: i64, void_arg: *mut c
 }
 
 /// Returns a random duration between 0 and `max` (inclusive).
-fn rand_duration(rng: &mut SmallRng, max: DurationMono) -> DurationMono {
+fn rand_duration(rng: &mut impl RngExt, max: DurationMono) -> DurationMono {
     DurationMono(rng.random_range(0..=max.0))
-}
-
-/// Draws a 64-bit RNG seed from the kernel global PRNG.
-///
-/// Outlined with `#[inline(never)]` so the seed buffer does not remain in
-/// `timer_stress_worker`'s stack frame and so returning `u64` avoids a 32-byte `SmallRng` `sret`
-/// slot on `timer_stress_worker`'s SafeStack.
-#[inline(never)]
-fn make_worker_seed() -> u64 {
-    let mut seed = [0u8; 8];
-    global_prng::draw(&mut seed);
-    u64::from_ne_bytes(seed)
 }
 
 /// Worker thread entry point that repeatedly schedules and cancels random monotonic/boot timers
@@ -435,12 +423,14 @@ unsafe extern "C" fn timer_stress_worker(void_arg: *mut c_void) -> c_int {
     // and points to a live, initialized `TimerStressArgs` with no active mutable references until
     // this thread exits.
     let args = unsafe { &*void_arg.cast::<TimerStressArgs>() };
-    let mut rng = SmallRng::seed_from_u64(make_worker_seed());
+    let mut seed = [0u8; 32];
+    global_prng::draw(&mut seed);
+    let mut rng = SmallRng::from_seed(seed);
     while !args.timer_stress_done.load(Ordering::SeqCst) {
         // Create a timer on either the monotonic or boot timeline.
         // The timeline will be chosen randomly.
         let timer_duration = rand_duration(&mut rng, DurationMono::from_millis(5));
-        let (timeline, deadline) = if rng.random_ratio(1, 2) {
+        let (timeline, deadline) = if rng.random::<bool>() {
             (ZX_CLOCK_MONOTONIC, Deadline::after_mono(timer_duration, TimerSlack::none()))
         } else {
             (

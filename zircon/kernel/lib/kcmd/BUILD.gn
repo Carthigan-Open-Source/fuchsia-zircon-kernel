@@ -9,7 +9,11 @@ import("//build/rust/rustc_library.gni")
 rustc_library("kcmd") {
   edition = "2024"
   with_unit_tests = "host"
-  sources = [ "src/lib.rs" ]
+  sources = [
+    "src/error.rs",
+    "src/lib.rs",
+  ]
+  deps = [ "//sdk/rust/zx-status" ]
 }
 
 group("tests") {

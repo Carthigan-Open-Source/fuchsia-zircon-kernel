@@ -18,6 +18,12 @@ pub(crate) mod smmu;
 pub(crate) mod smmu_bti;
 pub(crate) mod smmu_pmt;
 pub(crate) mod stream_match_reg;
+#[cfg(not(is_kernel))]
+pub(crate) mod test_interleavings;
+#[cfg(not(is_kernel))]
+pub(crate) mod test_model;
+#[cfg(not(is_kernel))]
+pub(crate) mod test_sequences;
 #[cfg(any(ktest, not(is_kernel)))]
 pub(crate) mod unit_tests;
 pub(crate) mod utils;
@@ -26,11 +32,8 @@ pub(crate) mod utils;
 pub(crate) use crate::arm_smmu::common::utils::{Bitmask128, BtiMode, bti_mode_to_string};
 #[cfg(any(ktest, not(is_kernel)))]
 pub(crate) use context_bank::ContextBank;
-#[cfg(is_kernel)]
 pub(crate) use smmu::SmmuV2;
-#[cfg(is_kernel)]
 pub(crate) use smmu_bti::SmmuV2Bti;
-#[cfg(is_kernel)]
 pub(crate) use smmu_pmt::SmmuV2Pmt;
 #[cfg(any(ktest, not(is_kernel)))]
 pub(crate) use stream_match_reg::StreamMatchRegGroup;

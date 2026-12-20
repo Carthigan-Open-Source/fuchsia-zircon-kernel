@@ -119,8 +119,9 @@ described to the kernel at all.
 
 ## Rules for hardware-visible memory
 
-`structures.rs` has the one function (`store_dw`) through which every store to a structure is made;
-only the zeroing of a whole page which the hardware cannot reach bypasses it.
+These are the invariants the host hardware model checks. `structures.rs` has the one function
+(`store_dw`) through which every store to a structure is made; only the zeroing of a whole page
+which the hardware cannot reach bypasses it.
 
 1. A structure the hardware cannot reach may be written freely, then cleaned. This covers a new
    stream table leaf before its level 1 descriptor is stored, and a context descriptor before any
@@ -144,10 +145,11 @@ only the zeroing of a whole page which the hardware cannot reach bypasses it.
    in the same batch would be too early. Shutting a BTI down therefore takes two `CMD_SYNC`s.
 7. A register write which lets the hardware read memory (`SMMU_CMDQ_PROD`, an enable in
    `SMMU_CR0`) is preceded by an explicit `dsb sy`, after the last store or clean. On arm64 each
-   clean already ends with one, so this is redundant today; it is kept so that the order does not
-   rest on how the clean is implemented. Where one *store* makes memory reachable (a stream table
-   entry pointing at a new context descriptor, say) there is no register write to put a barrier
-   before, and the driver relies on the clean's own. Those call sites say so.
+   clean already ends with one, so this is redundant today; it is kept, and the model requires
+   it, so that the order does not rest on how the clean is implemented. Where one *store* makes
+   memory reachable (a stream table entry pointing at a new context descriptor, say) there is no
+   register write to put a barrier before, and the driver relies on the clean's own. Those call
+   sites say so.
 
 For memory written by the SMMU and read by the CPU (the event queue):
 
@@ -533,13 +535,91 @@ They are separate from the SMMUv2 driver's `k smmuv2` command.
 
 ## Testing
 
-In-kernel unit tests (`k ut arm_smmu_v3` in `unit_tests.rs`) verify structure encoding,
-stream/context table management, queue mechanics, power-state comparison helpers, and
-(via the `hardware` test) BTI and pin lifecycles on the machine's SMMUv3 when present.
-Under QEMU (`-machine virt,iommu=smmuv3`), QEMU decodes and validates every command the
-driver issues; an illegal command is fatal. Because no DMA-capable endpoint is driven in
-that test, end-to-end DMA translation, fault events, and true power removal are not
-exercised in the kernel suite.
+Host tests (`fx test arm_smmu_tests`; the tests named `v3_*` in `../tests/host_tests.rs`) run the
+driver against a model of the hardware, `SimSmmuV3` in `test_model.rs`, which is written from the
+specification independently of the driver's own structure definitions and for the most part
+takes the least convenient reading of what an SMMU may cache and when.
+
+- The model-based sequences shared with SMMUv2 (`../common/test_model/sequences.rs`) run unchanged
+  against this driver.
+- `test_sequences.rs` adds sequences only SMMUv3 needs (hardware variants, handoff, the event
+  queue, limits, power), and detector self-tests: most of them break one of the rules above on
+  purpose and check that the model reports it (the same table holds a few tests of the driver's
+  helpers). A rule with no detector self-test is not being checked.
+- `test_interleavings.rs` has sequences in which a second thing happens in the middle of a first:
+  a fault during a pin, a BTI's holder acting during a power transition. Most run on one thread,
+  doing the second thing at a chosen point inside the first (`../common/host_env.rs`, "Test
+  hooks"), while sequences that require lock contention or blocking waits (such as
+  `interleaved_concurrent_fault_lock_and_in_flight` and
+  `v3_interleaved_release_drains_pending_event`) run multiple cooperatively scheduled threads via
+  `host_env::run_concurrently`. Where the driver offers nothing to act at (no register access,
+  allocation or sleep between two steps) it has a named point, `SmmuEnv::test_point`, which is
+  nothing in the kernel build. These test the interleavings somebody thought of.
+- `../common/test_model/concurrent.rs` runs both drivers on several threads at once
+  (`concurrent_mini_stress`, `v3_concurrent_mini_stress`, and `long_concurrent_stress`, which is
+  run by name). A few threads each make a few requests of a few BTIs, so that most requests are
+  on a BTI another thread is using; a thread beside them is the hardware (a device which faults,
+  and the interrupt handlers) and another is the driver's worker. The threads are real, but one
+  runs at a time, and a seed chooses which at every point where the driver touches the hardware,
+  takes or releases a lock, or sleeps (`../common/host_env.rs`, "Threads"). The model watches
+  throughout; when the threads are done, the results must be those of the requests made in some
+  order which keeps what was seen to happen first, and the usual comparisons are made. **A seed
+  gives the same run again only on the same build**: change the driver, a model or a test and it
+  is a different run. These find interleavings nobody thought of, at the grain of those points and
+  no finer, and with the host's locks, not the kernel's. They are not a substitute for running the
+  driver on more than one CPU.
+
+  What shows that they would notice a lock which did not do its work is trying it: each of the
+  mutexes `event_lock`, `cmdq_lock`, `SmmuV3::lock`, `SmmuV3Bti::lock` and `pmt_lock` (and their
+  SMMUv2 counterparts), plus the `irq_lock` spinlock (tried for both drivers together), when made
+  to keep nobody out, fails `interleaved_concurrent_fault_lock_and_in_flight`,
+  `v3_interleaved_release_drains_pending_event`, or `long_concurrent_stress`: most of them at
+  once, SMMUv2's BTI `lock` within a minute, and `irq_lock` within a minute and a half. Locks the
+  sequences do not contend for are not shown to matter by them: the instance locks, `power_lock`,
+  and SMMUv2's fault report lock.
+
+Power: the model can lose power (any register access is then reported) and comes back in reset
+state, with every register whose reset value is UNKNOWN holding something unhelpful, its caches
+unknown, and `SMMU_GBPA.ABORT` at a configurable reset value. Besides the designed sequences, the
+sequences shared with SMMUv2 are run with the SMMU prepared for power-off (and, every other time,
+without power) around every operation, or every third, and re-initialized straight after; and
+again starting from an SMMU which is off at boot, which is first powered after a few operations,
+or sooner if the sequence looks at what the hardware does.
+
+What the model does to make the power paths' mistakes show: it does not take the caches to be
+out of use the moment `SMMUEN` is cleared (a pinned page released before they have been emptied
+and synchronized is reported); it can hold an event record back until a `CMD_SYNC` completes or
+the event queue is disabled, write one the moment the queue is enabled, and put a device behind
+the SMMU which never stops causing events; `SMMU_GBPA`'s attribute fields can read as nothing
+which was written to them; and the host environment can make unmasking an interrupt fail. The
+interleavings of a BTI's holder with a power transition are tested in two ways: the chosen ones
+in `test_interleavings.rs`, and in the tests which run several threads, where in one round in
+eight a thread prepares the SMMU for power-off and re-initializes it, with or without the power
+going in between, while the others make their requests. (That found a page which the SMMUv2
+driver could release too early, and a check of this model's which was right only with one thread:
+it reported any pinned page released between `SMMUEN` being cleared and the caches being emptied,
+where it is only wrong to release one the caches still translate to.) The two panics (changed ID
+registers, hardware worse than the boot data promised) are not run, like the driver's other panics; the comparisons
+which decide them are functions of their own and are tested. **Re-initialization of hardware which
+really lost its state is tested on the host only**: the in-kernel `hardware` test prepares and
+re-initializes the machine's SMMUv3, but nothing there can remove its power, so what it shows is
+that the hardware accepts being programmed again from the state the driver left it in. (It leaves
+that part out on an instance which has handoff streams: preparing it would abort a device the
+bootloader left running.)
+
+**Nothing in the kernel delivers an event.** The event queue interrupt handler, the event
+worker, fault mode and the abort of a BTI's streams are tested on the host only. The in-kernel
+`hardware` test has no device which does DMA, so no event is ever recorded there; what it shows
+is that the worker starts and that the locks hold up in a real kernel. Closing this needs
+hardware with a separate device or core behind an SMMUv3 which can be made to do DMA.
+
+There is no second SMMUv3 driver to compare against, as there was a C++ driver for SMMUv2 while
+it was being ported, so the model is the only oracle on the host. What the model does not check is listed at the top of
+`test_model.rs`. The in-kernel `arm_smmu_v3` test suite adds a second one: its
+`hardware` test drives BTI and pin lifecycles on the machine's own SMMUv3 if it has one. Under
+QEMU (`-machine virt,iommu=smmuv3`) that has QEMU decode and validate every command the driver
+issues; an illegal command is fatal. It does not show that translation works, because no device
+performs DMA in that test.
 
 ## Differences from SMMUv2 behavior
 
@@ -570,6 +650,9 @@ exercised in the kernel suite.
   privileged read, so such a mapping would be readable by a device which presents its
   transactions as privileged.
 - Hardware that forces the stall fault model is not supported.
-- The host tests catch a page being allocated or freed with a spinlock held, but not the heap
-  being used with one held. The kernel asserts on both; booting the kernel with an SMMUv3
-  present (QEMU's `virt` machine has one) is what covers the second.
+- Host tests cover at most 15 StreamID bits: the hardware model follows one page of level 1
+  stream table descriptors.
+- The host tests catch a page being allocated or freed, or a mutex taken, with a spinlock
+  held, but not the heap being used with one held. The kernel asserts on all of these;
+  booting the kernel with an SMMUv3 present (QEMU's `virt` machine has one) is what covers
+  the last.

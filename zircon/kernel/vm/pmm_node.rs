@@ -35,13 +35,11 @@ use fbl::{DoublyLinkedList, SinglyLinkedListNode};
 use ksync::{KMutex, LockToken, guarded, kcell_init};
 use pin_init::{PinInit, Wrapper, pin_data, pin_init};
 use pmm_node_bindings as bindings;
+use rand::rngs::SmallRng;
+use rand::{RngExt as _, SeedableRng as _};
 use zx_status::Status;
 
 const LOCAL_TRACE: u32 = 0;
-
-// TODO(https://fxbug.dev/549318457): Replace the C library `rand_r` with an RNG from the standard
-// `rand` crate and remove this definition.
-const RAND_MAX: core::ffi::c_int = 0x7fff_ffff;
 
 define_kcounter!(PMM_ALLOC_FAILED, "vm.pmm.alloc.failed", Sum);
 define_kcounter!(PMM_ALLOC_DELAYED, "vm.pmm.alloc.delayed", Sum);
@@ -268,10 +266,6 @@ impl PinnedDrop for FreeLoanedPagesHolder {
     }
 }
 
-unsafe extern "C" {
-    fn rand_r(seed: *mut usize) -> core::ffi::c_int;
-}
-
 /// Poisons the KASAN shadow memory covering `page` with `value`.
 ///
 /// # Safety
@@ -472,10 +466,10 @@ pub struct PmmNode {
     #[pin]
     checker: UnsafeCell<PmmChecker>,
 
-    /// The rng state for random waiting on allocations. This allows us to use rand_r, which
-    /// requires no further thread synchronization, unlike rand().
+    /// The rng for random waiting on allocations, guarded by `lock` so drawing from it needs no
+    /// further synchronization.
     #[guarded_by(lock)]
-    random_should_wait_seed: usize,
+    random_should_wait_rng: SmallRng,
 
     // Initialized once during single-threaded early boot (`init_arena`) and read-only thereafter,
     // allowing lockless shared references after boot (`PmmArena` interior state mutated at runtime
@@ -550,7 +544,7 @@ impl PmmNode {
             free_fill_enabled: AtomicBool::new(false).into(),
             all_free_pages_filled: false.into(),
             checker <- UnsafeCell::pin_init(PmmChecker::init()),
-            random_should_wait_seed: 0.into(),
+            random_should_wait_rng: SmallRng::seed_from_u64(0).into(),
             used_arena_count: UnsafeCell::new(0),
             arenas: UnsafeCell::new([const { PmmArena::new() }; PmmNode::ARENA_COUNT]),
         })
@@ -2422,12 +2416,12 @@ impl PmmNode {
     /// it does nothing.
     pub fn seed_random_should_wait(&self) {
         if cfg!(debug_assertions) {
-            ksync::lock!(let mut guard = self.lock.lock());
-            let token = guard.as_mut().token_mut();
-            let mut seed = [0u8; core::mem::size_of::<usize>()];
+            // Draw before locking: `global_prng::draw` takes the prng's lock and runs ChaCha20.
+            let mut seed = [0u8; 32];
             global_prng::draw(&mut seed);
-            // SAFETY: `token` belongs to `self.lock`, which guards `random_should_wait_seed`.
-            *unsafe { self.random_should_wait_seed.get_mut(token) } = usize::from_ne_bytes(seed);
+            let rng = SmallRng::from_seed(seed);
+            ksync::lock!(let mut guard = self.lock_lock());
+            *guard.as_mut().random_should_wait_rng_mut() = rng;
         }
     }
 
@@ -2549,11 +2543,11 @@ impl PmmNode {
         // See pmm_check_alloc_random_should_wait in pmm.rs for an assertion that random should wait
         // is only enabled if debug_assertions.
         if cfg!(debug_assertions) && BootOptions::get().pmm_alloc_random_should_wait {
+            // Keep the `SmallRng` step and rejection loop out of the hot allocation paths.
+            core::hint::cold_path();
             // SAFETY: token proves lock is held.
-            let seed = unsafe { self.random_should_wait_seed.get_mut(token) };
-            // SAFETY: rand_r takes a valid pointer.
-            let val = unsafe { rand_r((seed as *mut usize).cast()) };
-            if val < (RAND_MAX / 10) {
+            let rng = unsafe { self.random_should_wait_rng.get_mut(token) };
+            if rng.random_ratio(1, 10) {
                 return true;
             }
         }
