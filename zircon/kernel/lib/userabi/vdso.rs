@@ -783,11 +783,17 @@ impl VDso {
 
         // Map and pin the time values VMO for each variant. We do this after having created all of
         // the variants to avoid any issues with pinning pages in a VMO prior to snapshotting it.
-        let mut variant_time_mappings = [const { KernelMappedVmo::new() }; Self::NUM_VDSO_VARIANTS];
-        let time_values = Variant::ALL.map(|v| {
+        let variant_time_mappings = Variant::ALL.map(|v| {
             let idx = Self::variant_index(v);
-            Self::map_time_values_vmo(&mut variant_time_mappings[idx], variant_vmo[idx].vmo())
+            Self::map_time_values_vmo(variant_vmo[idx].vmo())
                 .expect("vDSO time values mapping failed")
+        });
+        // Store the pointer to the actual TimeValues structure to avoid having to call
+        // base_locking every time. We can do this because the mappings are not changed once
+        // created.
+        let time_values = variant_time_mappings.each_ref().map(|mapping| {
+            NonNull::new(core::ptr::with_exposed_provenance_mut(mapping.base_locking().0))
+                .expect("vDSO time values mapping at address 0")
         });
 
         let vdso = Box::try_new(Self { vmo, variant_vmo, variant_time_mappings, time_values })
@@ -893,23 +899,13 @@ impl VDso {
         time_values_handle
     }
 
-    /// Initializes `time_mapping` with a pinned kernel mapping of the `TimeValues` in `vdso_vmo`
-    /// and returns a pointer to the mapped `TimeValues`.
-    fn map_time_values_vmo(
-        time_mapping: &mut KernelMappedVmo,
-        vdso_vmo: &RefPtr<VmObject>,
-    ) -> Result<NonNull<TimeValues>, Status> {
-        time_mapping.init(
+    /// Creates a pinned kernel mapping of the `TimeValues` in `vdso_vmo`.
+    fn map_time_values_vmo(vdso_vmo: &RefPtr<VmObject>) -> Result<KernelMappedVmo, Status> {
+        KernelMappedVmo::create(
             vdso_vmo.clone(),
             vdso_code::VDSO_DATA_TIME_VALUES,
             vdso_code::VDSO_DATA_TIME_VALUES_SIZE,
-        )?;
-
-        // Store the pointer to the actual TimeValues structure to avoid having to call
-        // base_locking every time. We can do this because the mappings are not changed once
-        // created.
-        Ok(NonNull::new(core::ptr::with_exposed_provenance_mut(time_mapping.base_locking().0))
-            .expect("vDSO time values mapping at address 0"))
+        )
     }
 
     /// Each vDSO variant VMO is made via a COW clone of the next vDSO

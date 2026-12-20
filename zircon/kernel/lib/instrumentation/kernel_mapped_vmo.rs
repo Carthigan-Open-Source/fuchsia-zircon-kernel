@@ -18,62 +18,40 @@ use zx_types::ZX_RIGHT_WRITE;
 
 /// This maintains a kernel mapping from a VMO; mapped pages must stay pinned to
 /// prevent kernel-mode page faults.  Destroying this object unmaps and unpins.
-///
-/// C++ holds this inside an `OpaqueStorage<32, 8>` and constructs/destroys it via
-/// `rust_kernel_mapped_vmo_new` / `rust_kernel_mapped_vmo_drop_in_place`, so only the size and
-/// alignment (not the field layout) are part of the FFI contract.
-#[repr(align(8))]
 pub struct KernelMappedVmo {
+    mapping: RefPtr<VmMapping>,
     pinned_vmo: PinnedVmObject,
-    mapping: Option<RefPtr<VmMapping>>,
 }
 
-zr::static_assert_size_and_align!(KernelMappedVmo, 32, 8);
-
-// SAFETY: `KernelMappedVmo` owns a `PinnedVmObject` and a `RefPtr<VmMapping>`, both of which
+// SAFETY: `KernelMappedVmo` owns a `RefPtr<VmMapping>` and a `PinnedVmObject`, both of which
 // refer to internally synchronized C++ objects, and is not tied to the thread that created it.
 unsafe impl Send for KernelMappedVmo {}
-// SAFETY: `KernelMappedVmo` has no interior mutability of its own; its fields are only written
-// through `&mut self` (`init`) and `&self` methods only call methods on the internally
-// synchronized C++ `VmObject` and `VmMapping`.
+// SAFETY: `KernelMappedVmo` has no interior mutability of its own; its fields are immutable after
+// construction, and `&self` methods only call methods on the internally synchronized C++
+// `VmObject` and `VmMapping`.
 unsafe impl Sync for KernelMappedVmo {}
 
-impl Default for KernelMappedVmo {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl KernelMappedVmo {
-    /// Creates an uninitialized `KernelMappedVmo` with no pinned VMO or mapping.
-    pub const fn new() -> Self {
-        Self { pinned_vmo: PinnedVmObject::new(), mapping: None }
-    }
-
-    /// Initialize with a kernel mapping from the VMO.
-    pub fn init(
-        &mut self,
-        vmo: RefPtr<VmObject>,
-        offset: usize,
-        size: usize,
-    ) -> Result<(), Status> {
+    /// Creates a pinned kernel mapping for `[offset, offset + page::round_up(size))` of `vmo`.
+    pub fn create(vmo: RefPtr<VmObject>, offset: usize, size: usize) -> Result<Self, Status> {
         assert!(offset.is_multiple_of(page::SIZE));
         let size = page::round_up(size);
-        self.pinned_vmo =
+        let pinned_vmo =
             PinnedVmObject::create(vmo, offset as u64, size as u64, /*write=*/ true)?;
         let root_vmar = VmAspace::kernel_aspace().root_vmar().expect("kernel root vmar");
-        let pinned_vmo = self.pinned_vmo.vmo().expect("pinned vmo").clone();
+        let vmo = pinned_vmo.vmo().expect("pinned vmo").clone();
         let map_result = root_vmar.create_vm_mapping_no_overwrite(
             0,
             size,
             0,
             vmar_flag::CAN_MAP_READ | vmar_flag::CAN_MAP_WRITE,
-            pinned_vmo,
+            vmo,
             offset as u64,
             ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE,
         )?;
-        self.mapping = Some(map_result.mapping);
-        self.mapping.as_ref().unwrap().map_range(0, size, true, false)
+        let mapped = Self { mapping: map_result.mapping, pinned_vmo };
+        mapped.mapping.map_range(0, size, true, false)?;
+        Ok(mapped)
     }
 
     /// Publish this VMO to userland as a read-only handle using the given name
@@ -90,21 +68,19 @@ impl KernelMappedVmo {
 
     /// Return the bounds of the mapping in the kernel address space.
     pub fn base_locking(&self) -> VAddr {
-        self.mapping.as_ref().expect("mapping").base()
+        self.mapping.base()
     }
 
     /// Return the size of the mapping in the kernel address space.
     pub fn size_locking(&self) -> usize {
-        self.mapping.as_ref().expect("mapping").size()
+        self.mapping.size()
     }
 }
 
 impl Drop for KernelMappedVmo {
     fn drop(&mut self) {
-        if let Some(mapping) = self.mapping.take() {
-            let _ = mapping.destroy();
-            // pinned_vmo's destructor will un-pin the pages just unmapped.
-        }
+        let _ = self.mapping.destroy();
+        // `pinned_vmo`'s destructor will un-pin the pages just unmapped.
     }
 }
 
@@ -122,17 +98,16 @@ mod tests {
     };
     use zx_types::{ZX_RIGHT_READ, ZX_RIGHT_WRITE};
 
-    /// Tests initializing, writing, publishing, and dropping a `KernelMappedVmo`.
+    /// Tests creating, writing, publishing, and dropping a `KernelMappedVmo`.
     #[test]
-    fn test_kernel_mapped_vmo_init_publish_and_drop() {
+    fn test_kernel_mapped_vmo_create_publish_and_drop() {
         let _scanner_disable = AutoVmScannerDisable::new();
 
         let paged = unwrap_ok!(VmObjectPaged::create(ALLOC_FLAG_ANY, 0, (2 * page::SIZE) as u64));
         let vmo = VmObjectPaged::into_vm_object(paged);
 
-        let mut mapped = KernelMappedVmo::new();
         let stream_size = 128;
-        unwrap_ok!(mapped.init(vmo.clone(), page::SIZE, stream_size));
+        let mapped = unwrap_ok!(KernelMappedVmo::create(vmo.clone(), page::SIZE, stream_size));
 
         let base = mapped.base_locking().0;
         expect_ne!(base, 0usize);
@@ -141,7 +116,7 @@ mod tests {
 
         let pattern = [0x5au8; 16];
         // SAFETY: `base` points to `page::SIZE` bytes of pinned, writable kernel memory mapped by
-        // `mapped.init`.
+        // `KernelMappedVmo::create`.
         unsafe {
             let dst = core::ptr::with_exposed_provenance_mut::<u8>(base);
             core::ptr::copy_nonoverlapping(pattern.as_ptr(), dst, pattern.len());
@@ -166,25 +141,17 @@ mod tests {
         drop(handle);
     }
 
-    /// Tests that a failed `init` leaves the `KernelMappedVmo` empty and droppable.
+    /// Tests that `KernelMappedVmo::create` returns `Status::OUT_OF_RANGE` for out-of-range offsets.
     #[test]
-    fn test_kernel_mapped_vmo_init_out_of_range() {
+    fn test_kernel_mapped_vmo_create_out_of_range() {
         let _scanner_disable = AutoVmScannerDisable::new();
 
         let paged = unwrap_ok!(VmObjectPaged::create(ALLOC_FLAG_ANY, 0, page::SIZE as u64));
         let vmo = VmObjectPaged::into_vm_object(paged);
 
-        let mut mapped = KernelMappedVmo::new();
-        expect_err!(mapped.init(vmo.clone(), page::SIZE, page::SIZE), Status::OUT_OF_RANGE);
-        expect_true!(mapped.mapping.is_none());
-        expect_true!(mapped.pinned_vmo.vmo().is_none());
-        drop(mapped);
-    }
-
-    /// Tests that a never-initialized `KernelMappedVmo` can be dropped, as C++ owners may do.
-    #[test]
-    fn test_kernel_mapped_vmo_drop_uninitialized() {
-        let mapped = KernelMappedVmo::new();
-        drop(mapped);
+        expect_err!(
+            KernelMappedVmo::create(vmo.clone(), page::SIZE, page::SIZE),
+            Status::OUT_OF_RANGE
+        );
     }
 }

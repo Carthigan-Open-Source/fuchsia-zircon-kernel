@@ -289,6 +289,10 @@ variant("kernel_config") {
   if (is_ubsan) {
     rustflags += [ "--cfg=ubsan" ]
   }
+  if (toolchain_variant.tags + [ "sancov" ] - [ "sancov" ] !=
+      toolchain_variant.tags) {
+    rustflags += [ "--cfg=sancov" ]
+  }
 
   if (kernel_extra_defines + [
         "ENABLE_ENTROPY_COLLECTOR_TEST=1",

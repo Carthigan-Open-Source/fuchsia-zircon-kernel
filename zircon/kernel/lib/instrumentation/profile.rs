@@ -188,11 +188,10 @@ pub(super) unsafe fn llvm_profdata_vmo() -> InstrumentationDataVmo {
     // kernel address space.  Then let the mapping and pinning be cleaned up,
     // since we don't need the whole thing mapped into the kernel at runtime.
     {
-        let mut mapped_vmo = KernelMappedVmo::new();
-        let status = mapped_vmo.init(vmo.clone(), 0, profdata.size_bytes());
-        assert!(status.is_ok());
-        // SAFETY: `mapped_vmo.init` succeeded, mapping `mapped_vmo.size_locking()` writable bytes
-        // at `mapped_vmo.base_locking()`, which has no other aliases in this scope.
+        let mapped_vmo = KernelMappedVmo::create(vmo.clone(), 0, profdata.size_bytes())
+            .expect("KernelMappedVmo::create");
+        // SAFETY: `KernelMappedVmo::create` succeeded, mapping `mapped_vmo.size_locking()`
+        // writable bytes at `mapped_vmo.base_locking()`, which has no other aliases in this scope.
         let mapped_data = unsafe {
             slice::from_raw_parts_mut(
                 ptr::with_exposed_provenance_mut::<u8>(mapped_vmo.base_locking().0),
@@ -208,9 +207,8 @@ pub(super) unsafe fn llvm_profdata_vmo() -> InstrumentationDataVmo {
     let map_offset = page::round_down(bounds.offset);
     let map_size = page::round_up(bounds.offset + bounds.size) - map_offset;
 
-    let mut live_vmo = KernelMappedVmo::new();
-    let status = live_vmo.init(vmo, map_offset, map_size);
-    assert!(status.is_ok());
+    let live_vmo =
+        KernelMappedVmo::create(vmo, map_offset, map_size).expect("KernelMappedVmo::create");
     // SAFETY: `PROFDATA_LIVE_DATA` is private to this module and only initialized here, and the
     // caller guarantees `llvm_profdata_vmo` is called at most once.
     unsafe {
