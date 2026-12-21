@@ -1161,6 +1161,58 @@ TEST(RegisterTestCase, ForEachField) {
   EXPECT_EQ(std::size(expected_calls), call_idx);
 }
 
+class IterableTestReg8
+    : public hwreg::RegisterBase<IterableTestReg8, uint8_t, hwreg::EnablePrinter> {
+ public:
+  DEF_FIELD(7, 4, field1);
+  DEF_RSVDZ_FIELD(3, 1);
+  DEF_BIT(0, field2);
+};
+
+class IterableTestReg16
+    : public hwreg::RegisterBase<IterableTestReg16, uint16_t, hwreg::EnablePrinter> {
+ public:
+  DEF_FIELD(15, 4, field1);
+  DEF_RSVDZ_FIELD(3, 1);
+  DEF_BIT(0, field2);
+};
+
+// |RegType| has |field1| in bits |field1_high_bit|..4, reserved bits 3..1 and |field2| in bit 0.
+template <typename RegType>
+void CheckForEachFieldNarrowValueType(uint32_t field1_high_bit) {
+  using ValueType = RegType::ValueType;
+  auto reg = RegType{}.set_field1(0b1010).set_field2(1);
+  const struct {
+    const char* name;
+    ValueType value;
+    uint32_t high_bit;
+    uint32_t low_bit;
+  } expected_calls[] = {
+      {"field1", 0b1010, field1_high_bit, 4},
+      {nullptr, 0, 3, 1},
+      {"field2", 1, 0, 0},
+  };
+
+  size_t call_idx = 0;
+  auto cb = [&call_idx, &expected_calls](const char* name, ValueType value, uint32_t high_bit,
+                                         uint32_t low_bit) {
+    ASSERT_LT(call_idx, std::size(expected_calls));
+    auto& expected = expected_calls[call_idx++];
+    EXPECT_STREQ(name, expected.name);
+    EXPECT_EQ(value, expected.value);
+    EXPECT_EQ(high_bit, expected.high_bit);
+    EXPECT_EQ(low_bit, expected.low_bit);
+  };
+  reg.ForEachField(cb);
+  EXPECT_EQ(std::size(expected_calls), call_idx);
+}
+
+// Field masks of a value type narrower than int are computed as int.
+TEST(RegisterTestCase, ForEachFieldNarrowValueType) {
+  CheckForEachFieldNarrowValueType<IterableTestReg8>(7);
+  CheckForEachFieldNarrowValueType<IterableTestReg16>(15);
+}
+
 class ChainingTestReg : public hwreg::RegisterBase<ChainingTestReg, uint32_t> {
  public:
   static hwreg::RegisterAddr<ChainingTestReg> Get() { return {0}; }
