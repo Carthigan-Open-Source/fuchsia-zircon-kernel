@@ -13,7 +13,7 @@ use crate::ksync_kernel::TrackedCriticalMutex;
 use crate::platform_rs::timer::{DurationMono, InstantMono, current_mono_time};
 use crate::vm::compressor::VmCompressor;
 use crate::vm::page::{VmPage, VmPageDoublyLinkedList, VmPagePtr};
-use crate::vm::page_state::page_state_to_string;
+use crate::vm::page_state::{VmPageState, page_state_to_string};
 use crate::vm::physical_page_borrowing_config::PhysicalPageBorrowingConfig;
 use crate::vm::vm::vm_ktrace_duration;
 use crate::vm::vm_cow_pages::{EvictionAction, VmCowPages, VmCowReclaimType};
@@ -32,7 +32,6 @@ use fbl::{BoundedVec, DoublyLinkedListContainable, RefPtr};
 use kalloc::prelude::*;
 use kprint::{kformat, kprintln};
 use ksync::{KMutex, LockToken, guarded, kcell_init};
-use page_bindings::vm_page_state;
 use pin_init::{PinInit, pin_data, pin_init_array_from_fn};
 use zx_types::ZX_TIME_INFINITE_PAST;
 
@@ -1245,7 +1244,7 @@ impl PageQueues {
         // container, `fields.page_queues` is pinned in memory, and `list_lock` is held.
         unsafe {
             let raw = page.as_ref();
-            debug_assert_eq!(raw.state().0, vm_page_state::OBJECT);
+            debug_assert_eq!(raw.state(), VmPageState::OBJECT);
             debug_assert!(!raw.is_free());
             debug_assert!(!raw.get_node().in_container());
             debug_assert!(raw.get_object().is_null());
@@ -1305,7 +1304,7 @@ impl PageQueues {
         // `self`, `fields.page_queues` is pinned in memory, and `list_lock` is held.
         unsafe {
             let raw = page.as_ref();
-            debug_assert_eq!(raw.state().0, vm_page_state::OBJECT);
+            debug_assert_eq!(raw.state(), VmPageState::OBJECT);
             debug_assert!(!raw.is_free());
             debug_assert!(raw.get_node().in_container());
             debug_assert!(!raw.get_object().is_null());
@@ -1341,7 +1340,7 @@ impl PageQueues {
         // `self`, `fields.isolate_queues` is pinned in memory, and `list_lock` is held.
         unsafe {
             let raw = page.as_ref();
-            debug_assert_eq!(raw.state().0, vm_page_state::OBJECT);
+            debug_assert_eq!(raw.state(), VmPageState::OBJECT);
             debug_assert!(!raw.is_free());
             debug_assert!(raw.get_node().in_container());
             debug_assert!(!raw.get_object().is_null());
@@ -2305,7 +2304,7 @@ impl PageQueues {
         // page queue, and both the VMO lock and `list_lock` are held.
         unsafe {
             let raw = page.as_ref();
-            debug_assert_eq!(raw.state().0, vm_page_state::OBJECT);
+            debug_assert_eq!(raw.state(), VmPageState::OBJECT);
             debug_assert!(!raw.is_free());
             debug_assert!(raw.get_node().in_container());
             debug_assert!(!raw.get_object().is_null());
@@ -2587,12 +2586,12 @@ impl PageQueues {
         let raw = unsafe { page.as_ref() };
         debug_assert!(raw.is_loaned());
         let state = raw.state();
-        match state.0 {
-            vm_page_state::FREE_LOANED => {
+        match state {
+            VmPageState::FREE_LOANED => {
                 // Page is not owned by the page queues, so no cow pages to lookup.
                 None
             }
-            vm_page_state::OBJECT => {
+            VmPageState::OBJECT => {
                 // Delaying the lock acquisition and then reading the object field here is safe
                 // since the caller has guaranteed that the page state is not changing, and then
                 // the object field is only modified under `list_lock`, which we will be holding.
@@ -2617,7 +2616,7 @@ impl PageQueues {
                 debug_assert!(cow.is_some());
                 Some(VmoBacklink { cow, page, offset })
             }
-            vm_page_state::ALLOC => {
+            VmPageState::ALLOC => {
                 // Page is moving between the PMM and a VMO in some direction, but is not in the
                 // page queues.
                 None

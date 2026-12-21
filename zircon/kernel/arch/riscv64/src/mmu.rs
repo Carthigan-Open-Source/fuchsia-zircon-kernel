@@ -14,7 +14,7 @@ use super::vm::is_kernel_address;
 use super::{KERNEL_ASPACE_BASE, KERNEL_ASPACE_SIZE};
 use crate::counters;
 use crate::kernel::types::{PAddr, VAddr};
-use crate::top::handoff::{KernelPhysicalAddressOf, physmap_base, physmap_size};
+use crate::top::handoff::{kernel_physical_address_of, physmap_base, physmap_size};
 use crate::vm::arch_vm_aspace::*;
 use crate::vm::mapping_cursor::MappingCursor;
 use crate::vm::page::{VmPage, VmPageDoublyLinkedList, VmPagePtr};
@@ -96,8 +96,6 @@ const RISCV64_PTE_PBMT_PMA: u64 = 0 << 61; // Normal memory (Power-on default / 
 const RISCV64_PTE_PBMT_NC: u64 = 1 << 61; // Non-cacheable, idempotent, weakly-ordered (main memory)
 const RISCV64_PTE_PBMT_IO: u64 = 2 << 61; // Non-cacheable, non-idempotent, strongly-ordered (I/O)
 const RISCV64_PTE_PBMT_MASK: u64 = 3 << 61;
-
-// Architectural MMU flags defined in vm/arch_vm_aspace.h.
 
 /// Validates whether `vaddr` is within `[base, base + size - 1]`.
 #[inline(always)]
@@ -194,7 +192,7 @@ impl Satp {
 struct PageTable([Pte; NUM_PAGE_TABLE_ENTRIES]);
 
 /// The main translation table for the kernel.  Used by the one kernel address space
-/// when kernel only threads are active.  **NOTE:** `KernelPhysicalAddressOf` requires
+/// when kernel only threads are active.  **NOTE:** `kernel_physical_address_of` requires
 /// that this be annotated into `.data` so it is sure to be contiguous in the image.
 #[unsafe(link_section = ".data")]
 static mut KERNEL_TRANSLATION_TABLE: PageTable = PageTable([0; NUM_PAGE_TABLE_ENTRIES]);
@@ -207,7 +205,7 @@ static mut KERNEL_TRANSLATION_TABLE: PageTable = PageTable([0; NUM_PAGE_TABLE_EN
 static KERNEL_TRANSLATION_TABLE_PHYS: LazyInit<u64> = LazyInit::uninit();
 
 /// A copy of the bootstrap translation table with user space identity mapped, used
-/// when booting secondary cores.  **NOTE:** `KernelPhysicalAddressOf` requires that
+/// when booting secondary cores.  **NOTE:** `kernel_physical_address_of` requires that
 /// this be annotated into `.data` so it is sure to be contiguous in the image.
 #[unsafe(link_section = ".data")]
 static mut BOOTSTRAP_TRANSLATION_TABLE: PageTable = PageTable([0; NUM_PAGE_TABLE_ENTRIES]);
@@ -504,7 +502,7 @@ fn free_page_table_page(paddr: u64) {
     }
 }
 
-// `gPhysmapBase` and `gPhysmapSize` are set once during handoff, before any of this code runs.
+// `physmap_base()` and `physmap_size()` are set once during handoff, before any of this code runs.
 #[inline(always)]
 fn paddr_to_physmap(pa: u64) -> *mut u8 {
     debug_assert!((pa as usize) < physmap_size());
@@ -886,10 +884,7 @@ impl<'a> ConsistencyManager<'a> {
         let Some(page) = page else {
             return;
         };
-        debug_assert_eq!(
-            page.state(),
-            crate::vm::page_state::VmPageState(crate::vm::page_state::bindings::vm_page_state::MMU)
-        );
+        debug_assert_eq!(page.state(), VmPageState::MMU);
         let this = self.project();
         // SAFETY: `paddr` names a page table page from `alloc_page_table()` that has
         // just been unlinked from its parent table, so it is in no other container.
@@ -1047,8 +1042,9 @@ pub(crate) fn riscv64_mmu_early_init() {
             MMU_PT_KERNEL_ENTRIES,
         );
 
-        KERNEL_TRANSLATION_TABLE_PHYS
-            .init(KernelPhysicalAddressOf((&raw const KERNEL_TRANSLATION_TABLE).addr()) as u64);
+        KERNEL_TRANSLATION_TABLE_PHYS.init(
+            kernel_physical_address_of((&raw const KERNEL_TRANSLATION_TABLE).addr()).0 as u64,
+        );
     }
 
     // Make sure it's visible to the cpu.
@@ -1084,9 +1080,7 @@ pub(crate) fn riscv64_mmu_prevm_init() {
             // SAFETY: `page` is the `vm_page_t` just returned by `pmm::alloc_page`, so this code
             // owns it and is the only thing that can be setting its state.
             unsafe {
-                page.set_state(crate::vm::page_state::VmPageState(
-                    crate::vm::page_state::bindings::vm_page_state::MMU,
-                ));
+                page.set_state(VmPageState::MMU);
                 let out_paddr = paddr.0 as u64;
                 arch_zero_page(paddr_to_physmap(out_paddr) as *mut core::ffi::c_void);
                 let non_leaf = mmu_non_leaf_pte(out_paddr, true);
@@ -1114,7 +1108,7 @@ pub(crate) fn riscv64_mmu_init() {
 /// Returns the physical address of the bootstrap translation table for secondary CPU boot.
 fn riscv64_get_bootstrap_translation_table() -> u64 {
     let va = (&raw const BOOTSTRAP_TRANSLATION_TABLE).addr();
-    KernelPhysicalAddressOf(va) as u64
+    kernel_physical_address_of(va).0 as u64
 }
 
 /// Returns the `satp` CSR value for the bootstrap translation table used during secondary CPU boot.
@@ -2879,9 +2873,7 @@ impl Riscv64ArchVmAspace {
         // Track page state and count so teardown can verify every page table was returned.
         // SAFETY: `page` was just allocated and is not owned by anything else yet.
         unsafe {
-            page.set_state(crate::vm::page_state::VmPageState(
-                crate::vm::page_state::bindings::vm_page_state::MMU,
-            ));
+            page.set_state(VmPageState::MMU);
         }
         self.pt_pages.fetch_add(1, Ordering::Relaxed);
         ltracef!("allocated {paddr:#x}\n");

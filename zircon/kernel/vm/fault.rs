@@ -4,22 +4,20 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-/// page fault flags
+/// Page fault flags.
 pub mod flag {
-    use vm_fault_bindings as bindings;
-
-    pub const WRITE: u32 = bindings::VMM_PF_FLAG_WRITE;
+    pub const WRITE: u32 = 1 << 0;
     /// Indicates the fault occurred while the CPU was executing in user mode.
-    pub const USER: u32 = bindings::VMM_PF_FLAG_USER;
-    pub const GUEST: u32 = bindings::VMM_PF_FLAG_GUEST;
-    pub const INSTRUCTION: u32 = bindings::VMM_PF_FLAG_INSTRUCTION;
-    pub const NOT_PRESENT: u32 = bindings::VMM_PF_FLAG_NOT_PRESENT;
-    /// hardware is requesting a fault
-    pub const HW_FAULT: u32 = bindings::VMM_PF_FLAG_HW_FAULT;
-    /// software fault
-    pub const SW_FAULT: u32 = bindings::VMM_PF_FLAG_SW_FAULT;
-    pub const ACCESS: u32 = bindings::VMM_PF_FLAG_ACCESS;
-    pub const FAULT_MASK: u32 = bindings::VMM_PF_FLAG_FAULT_MASK;
+    pub const USER: u32 = 1 << 1;
+    pub const GUEST: u32 = 1 << 2;
+    pub const INSTRUCTION: u32 = 1 << 3;
+    pub const NOT_PRESENT: u32 = 1 << 4;
+    /// Hardware is requesting a fault.
+    pub const HW_FAULT: u32 = 1 << 5;
+    /// Software fault.
+    pub const SW_FAULT: u32 = 1 << 6;
+    pub const ACCESS: u32 = 1 << 7;
+    pub const FAULT_MASK: u32 = HW_FAULT | SW_FAULT;
 }
 
 /// Convenience routine for converting page fault flags to a 4-character string.

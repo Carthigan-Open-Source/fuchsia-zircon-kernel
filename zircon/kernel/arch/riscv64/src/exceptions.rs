@@ -51,8 +51,6 @@ const RISCV64_EXCEPTION_INS_PAGE_FAULT: i64 = 12;
 const RISCV64_EXCEPTION_LOAD_PAGE_FAULT: i64 = 13;
 const RISCV64_EXCEPTION_STORE_PAGE_FAULT: i64 = 15;
 
-pub const VMM_PF_FLAG_NOT_PRESENT: u32 = 1 << 4;
-
 /// Architectural exception context saved during exception handling.
 pub type ArchExceptionContext = riscv64_types_bindings::arch_exception_context;
 
@@ -319,7 +317,7 @@ unsafe fn try_dispatch_user_exception(
 /// `ChainLockTransaction` held, and no aliasing Rust references to any already-installed
 /// `DeferredDeleteScope`.
 unsafe fn riscv64_page_fault_handler(cause: i64, tval: u64, frame: *mut Iframe, user: bool) {
-    let mut pf_flags = VMM_PF_FLAG_NOT_PRESENT;
+    let mut pf_flags = crate::vm::fault::flag::NOT_PRESENT;
     if cause == RISCV64_EXCEPTION_STORE_PAGE_FAULT {
         pf_flags |= crate::vm::fault::flag::WRITE;
     }

@@ -255,7 +255,7 @@ pub fn pv_clock_init() -> Result<(), Status> {
     let va = physmap::paddr_to_physmap(pa);
 
     // SAFETY: The page was just allocated from PMM and is being wired for kernel PV clock use.
-    unsafe { page.set_state(page_state::VmPageState(page_state::bindings::vm_page_state::WIRED)) };
+    unsafe { page.set_state(page_state::VmPageState::WIRED) };
 
     // SAFETY: Page has just been allocated and has no references.
     unsafe {
@@ -275,7 +275,7 @@ pub fn pv_clock_init() -> Result<(), Status> {
     let va = physmap::paddr_to_physmap(pa);
 
     // SAFETY: The page was just allocated from PMM and is being wired for kernel PV clock use.
-    unsafe { page.set_state(page_state::VmPageState(page_state::bindings::vm_page_state::WIRED)) };
+    unsafe { page.set_state(page_state::VmPageState::WIRED) };
 
     // SAFETY: Page has just been allocated and has no references.
     unsafe {

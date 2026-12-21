@@ -5,7 +5,6 @@
 # https://opensource.org/licenses/MIT
 
 import("//build/cpp/library_headers.gni")
-import("//zircon/kernel/kernel_bindgen_crate.gni")
 import("//zircon/kernel/kernel_rust_mod.gni")
 
 group("vm") {
@@ -14,93 +13,6 @@ group("vm") {
 
 library_headers("headers") {
   headers = []
-
-  public_deps = [
-    # <vm/vm.h> has #include <arch/kernel_aspace.h> and #include <arch/vm.h>.
-    "//zircon/kernel/arch:headers",
-
-    # <vm/arch_vm_aspace.h> has #include <fbl/macros.h>, and
-    # <vm/stream_size_manager.h> has #include <fbl/ref_counted.h>.
-    "//zircon/system/ulib/fbl:headers",
-
-    # <vm/handoff-end.h> has #include <ktl/type_traits.h>, and
-    # <vm/vm.h> has #include <ktl/span.h>.
-    "//zircon/kernel/lib/ktl:headers",
-
-    # <vm/handoff-end.h> has #include <phys/handoff/handoff.h>.
-    "//zircon/kernel/phys/handoff:headers",
-  ]
-}
-
-kernel_bindgen_crate("page-bindings") {
-  visibility = [ ":*" ]
-  headers = [ "include/vm/page_state.h" ]
-  non_rust_deps = [ ":vm" ]
-  cpp = true
-
-  notice_year = 2026
-  type_allowlist = [ "vm_page_state" ]
-  rustified_enum = [ "vm_page_state" ]
-  function_blocklist = [ ".*" ]
-  additional_bindgen_flags = [
-    "--with-derive-custom-enum=vm_page_state=Ord",
-    "--with-derive-custom-enum=vm_page_state=PartialOrd",
-    "--no-recursive-allowlist",
-  ]
-  raw_lines = [ "#![no_std]" ]
-  expect_lints = [ "non_camel_case_types" ]
-}
-
-kernel_bindgen_crate("vm-fault-bindings") {
-  visibility = [ ":*" ]
-  headers = [ "include/vm/fault.h" ]
-  non_rust_deps = [ ":vm" ]
-  output_name = "vm_fault_bindings.rs"
-  cpp = true
-
-  notice_year = 2026
-  var_allowlist = [ "VMM_PF_FLAG_.*" ]
-
-  edition = "2024"
-  raw_lines = [ "#![no_std]" ]
-  expect_lints = [ "non_camel_case_types" ]
-}
-
-kernel_bindgen_crate("arch-vm-aspace-bindings") {
-  visibility = [ ":*" ]
-  headers = [ "include/vm/arch_vm_aspace.h" ]
-  non_rust_deps = [ ":headers" ]
-  cpp = true
-
-  notice_year = 2026
-  var_allowlist = [
-    "ARCH_ASPACE_FLAG_.*",
-    "ARCH_MMU_FLAG_.*",
-  ]
-  type_allowlist = [ "arch_mmu_flags_t" ]
-  explicit_padding = false
-  additional_bindgen_flags = [ "--no-recursive-allowlist" ]
-  raw_lines = [ "#![no_std]" ]
-  expect_lints = [ "non_camel_case_types" ]
-}
-
-kernel_bindgen_crate("page-source-bindings") {
-  visibility = [ ":*" ]
-  headers = [ "include/vm/page_source.h" ]
-  non_rust_deps = [ ":vm" ]
-  output_name = "page_source_bindings.rs"
-  cpp = true
-
-  edition = "2024"
-  notice_year = 2026
-  type_allowlist = [
-    "PageSourceProperties",
-    "page_request_type",
-  ]
-  rustified_enum = [ "page_request_type" ]
-  additional_bindgen_flags = [ "--no-recursive-allowlist" ]
-  raw_lines = [ "#![no_std]" ]
-  expect_lints = [ "non_camel_case_types" ]
 }
 
 kernel_rust_mod("vm-rs") {
@@ -163,10 +75,6 @@ kernel_rust_mod("vm-rs") {
   ]
 
   deps = [
-    ":arch-vm-aspace-bindings",
-    ":page-bindings",
-    ":page-source-bindings",
-    ":vm-fault-bindings",
     "//sdk/rust/zx-status",
     "//sdk/rust/zx-types",
     "//src/lib/kalloc",

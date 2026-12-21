@@ -7,7 +7,6 @@
 use crate::kernel::event::AutounsignalEvent;
 use crate::ksync_kernel::TrackedMutex;
 use core::pin::Pin;
-use core::ptr::NonNull;
 use core::sync::atomic::{AtomicU64, Ordering};
 use fbl::{
     DoublyLinkedList, DoublyLinkedListContainable, DoublyLinkedListNode, Recyclable, RefPtr,
@@ -45,7 +44,6 @@ pub enum OperationType {
 ///  * The type must either be committed or cancelled before destruction. Otherwise, the destructor
 ///    will panic.
 #[guarded]
-#[repr(C)]
 #[derive(DoublyLinkedListContainable)]
 #[pin_data(PinnedDrop)]
 pub struct Operation {
@@ -813,25 +811,6 @@ impl StreamSizeManager {
         if is_head && let Some(next_op) = list.front() {
             next_op.ready_event.signal();
         }
-    }
-}
-
-// C FFI exports for C++ callers
-
-/// Recycles a `StreamSizeManager` raw pointer when its reference count drops to zero.
-///
-/// # Safety
-///
-/// `stream_size_manager` must be a non-null, valid pointer to a `StreamSizeManager` previously
-/// created by Rust.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_stream_size_manager_recycle(
-    stream_size_manager: *mut StreamSizeManager,
-) {
-    // SAFETY: Caller guarantees `stream_size_manager` is a valid pointer whose refcount reached
-    // zero.
-    unsafe {
-        StreamSizeManager::recycle(NonNull::new_unchecked(stream_size_manager));
     }
 }
 

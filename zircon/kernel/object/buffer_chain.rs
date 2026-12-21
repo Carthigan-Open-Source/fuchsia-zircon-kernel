@@ -7,7 +7,7 @@
 //! BufferChain is a list of buffers allocated from the PMM.
 //!
 //! It's designed for use with channel messages. Pages backing a BufferChain are marked as
-//! vm_page_state::IPC.
+//! VmPageState::IPC.
 //!
 //! The BufferChain object itself lives *inside* its first buffer. Here's what it looks like:
 //!

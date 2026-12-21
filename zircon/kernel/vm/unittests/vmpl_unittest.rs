@@ -9,7 +9,7 @@
 #[unittest::suite]
 mod vmpl_rs {
     use crate::vm::page::VmPagePtr;
-    use crate::vm::page_state::{VmPageState, bindings as page_bindings};
+    use crate::vm::page_state::VmPageState;
     use crate::vm::pmm;
     use crate::vm::vm_page_list::{
         BatchInserter, IntervalHandling, ReferenceValue, VmPageList, VmPageListNode,
@@ -3838,7 +3838,7 @@ mod vmpl_rs {
 
         // SAFETY: The page was just allocated and is exclusively owned by this test.
         unsafe {
-            page.set_state(VmPageState(page_bindings::vm_page_state::OBJECT));
+            page.set_state(VmPageState::OBJECT);
             page.set_pin_count(0);
         }
 

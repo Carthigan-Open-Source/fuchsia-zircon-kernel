@@ -30,7 +30,6 @@ use crate::vm::{physmap, pmm};
 use crate::ksync_kernel::TrackedMutex;
 use fbl::{DoublyLinkedList, DoublyLinkedListContainable, Recyclable, RefPtr, ref_counted};
 use ksync::{KMutex, LockToken, guarded, kcell_init};
-use page_bindings::vm_page_state;
 use pin_init::{pin_data, pinned_drop, stack_pin_init};
 use zx_status::Status;
 
@@ -436,7 +435,7 @@ impl PhysicalPageProvider {
             unsafe {
                 pmm::node().end_loan(page_ptr);
             }
-            debug_assert_eq!(page_ptr.state(), VmPageState(vm_page_state::ALLOC));
+            debug_assert_eq!(page_ptr.state(), VmPageState::ALLOC);
             // SAFETY: `page_ptr` is a valid allocated page pointer that we now own, and the page
             // outlives its membership in `pages`.
             unsafe { pages.as_mut().push_back_raw(page_ptr.as_non_null()) };

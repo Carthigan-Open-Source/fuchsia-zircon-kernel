@@ -16,6 +16,7 @@ use super::pmm;
 use super::vm_address_region::{RegionOwner, VmAddressRegion, flag as vmar_flag};
 use super::vm_aspace::VmAspace;
 use crate::arch_rs::vm::is_kernel_address;
+use crate::arch_rs::{KERNEL_ASPACE_BASE, KERNEL_ASPACE_SIZE, USER_ASPACE_BASE, USER_ASPACE_SIZE};
 use crate::kernel::types::{PAddr, VAddr};
 use boot_options::BootOptions;
 use core::cell::UnsafeCell;
@@ -29,6 +30,12 @@ use lazy_init::{LazyInit, NoCheck};
 use phys_handoff::Handoff;
 
 const LOCAL_TRACE: u32 = 0;
+
+// Kernel address space does not wrap around.
+zr::static_assert!(KERNEL_ASPACE_BASE + (KERNEL_ASPACE_SIZE - 1) > KERNEL_ASPACE_BASE);
+
+// User address space does not wrap around.
+zr::static_assert!(USER_ASPACE_BASE + (USER_ASPACE_SIZE - 1) > USER_ASPACE_BASE);
 
 // SAFETY: All symbols below are linker-defined boundary addresses provided by `kernel.ld` and
 // typed as 1-byte-aligned zero-sized `[c_char; 0]` statics so taking their addresses cannot
@@ -236,16 +243,6 @@ unsafe fn register_vmar(phys_vmar: &phys_handoff::Vmar) -> RefPtr<VmAddressRegio
     unsafe { register_mappings(phys_vmar.mappings(), &vmar) };
 
     vmar
-}
-
-/// Returns the physical address of `va`, a virtual address in the kernel image.
-///
-/// # Safety
-///
-/// `va` must be in `[__executable_start, __data_end)`, the physically contiguous part of the image.
-/// The bss pages are not necessarily contiguous with it.
-pub unsafe fn kernel_physical_address_of(va: usize) -> PAddr {
-    PAddr(crate::top::handoff::KernelPhysicalAddressOf(va))
 }
 
 /// Whether the virtual heap is enabled.

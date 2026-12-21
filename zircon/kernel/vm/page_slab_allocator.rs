@@ -16,7 +16,6 @@ use core::pin::Pin;
 use core::ptr::{self, NonNull};
 use core::{fmt, mem};
 use fbl::DoublyLinkedListContainable;
-use page_bindings::vm_page_state;
 use pin_init::{PinInit, pin_data, pin_init};
 use zx_status::Status;
 
@@ -44,7 +43,7 @@ impl From<SlabAllocationError> for Status {
 /// Implementors must ensure that:
 ///
 /// - Each `Ok(slab)` returned by `alloc_slab` points to a valid, exclusively owned, unlinked
-///   `VmPage` in the [`vm_page_state::SLAB`] state.
+///   `VmPage` in the [`VmPageState::SLAB`] state.
 /// - Until `slab` is passed back to `free_slab`, the `VmPage` remains valid, and its `queue_node`,
 ///   the allocator's `state_union.slab` fields (`free_slot`, `peak_allocated` and `allocated`) and
 ///   its entire `page::SIZE`-byte physmap backing page at `physmap::paddr_to_physmap(slab.paddr())`
@@ -58,7 +57,7 @@ pub unsafe trait SlabProvider {
     ///
     /// The argument `slab` must have been previously returned by `alloc_slab` on `self`, must not
     /// have been freed already, and must not be linked into any intrusive list. Its state must
-    /// still be `vm_page_state::SLAB`, and the caller must have written only the `state_union.slab`
+    /// still be `VmPageState::SLAB`, and the caller must have written only the `state_union.slab`
     /// fields that `self` makes usable by the caller.
     unsafe fn free_slab(self: Pin<&mut Self>, slab: NonNull<VmPage>);
 }
@@ -78,7 +77,7 @@ unsafe impl SlabProvider for BaseSlabProvider {
         let page = page.as_non_null();
         // SAFETY: We own this freshly allocated page.
         unsafe {
-            page.as_ref().set_state(VmPageState(vm_page_state::SLAB));
+            page.as_ref().set_state(VmPageState::SLAB);
             let slab = &mut *slab_state_mut(page);
 
             // There is enough space to store a cookie per allocation in the slab, so
@@ -92,7 +91,7 @@ unsafe impl SlabProvider for BaseSlabProvider {
     unsafe fn free_slab(self: Pin<&mut Self>, slab: NonNull<VmPage>) {
         // SAFETY: Caller is giving us ownership of this page.
         unsafe {
-            debug_assert_eq!(slab.as_ref().state(), VmPageState(vm_page_state::SLAB));
+            debug_assert_eq!(slab.as_ref().state(), VmPageState::SLAB);
 
             let page = &*slab_state_mut(slab);
             heap::profile_track_free(page.profile_cookie, page::SIZE);
@@ -277,10 +276,7 @@ impl<const ALLOC_SIZE: usize, A> PageSlabAllocator<ALLOC_SIZE, A> {
         let page_ref = unsafe { page.as_ref() };
         // Use `assert!` rather than `assert_eq!`, which takes the address of its operands and
         // forces a stack spill on this hot path.
-        assert!(
-            page_ref.state() == VmPageState(vm_page_state::SLAB),
-            "allocation is not in a SLAB state page"
-        );
+        assert!(page_ref.state() == VmPageState::SLAB, "allocation is not in a SLAB state page");
         debug_assert!(page_ref.get_node().in_container());
         debug_assert!(offset.is_multiple_of(ALLOC_SIZE));
         (page, (offset / ALLOC_SIZE) as u32)
@@ -295,10 +291,7 @@ impl<const ALLOC_SIZE: usize, A> PageSlabAllocator<ALLOC_SIZE, A> {
         let page = unsafe { slab.as_ref() };
         // Use `assert!` rather than `assert_eq!`, which takes the address of its operands and
         // forces a stack spill on this hot path.
-        assert!(
-            page.state() == VmPageState(vm_page_state::SLAB),
-            "slab page is not in the SLAB state"
-        );
+        assert!(page.state() == VmPageState::SLAB, "slab page is not in the SLAB state");
         debug_assert!((index as usize) < Self::ALLOCS_PER_SLAB);
         let ptr = physmap::paddr_to_physmap(page.paddr());
         let ptr = ptr::with_exposed_provenance_mut::<Entry<ALLOC_SIZE>>(ptr.0);
@@ -632,7 +625,7 @@ unsafe impl<const MAX_SLABS: usize> SlabProvider for FixedIdSlabProvider<MAX_SLA
     unsafe fn free_slab(self: Pin<&mut Self>, slab: NonNull<VmPage>) {
         // SAFETY: Caller promises we own slab now.
         let page = unsafe { slab.as_ref() };
-        debug_assert_eq!(page.state(), VmPageState(vm_page_state::SLAB));
+        debug_assert_eq!(page.state(), VmPageState::SLAB);
 
         // SAFETY: `slab` is valid for reads.
         let page = unsafe { &*slab_state_mut(slab) };

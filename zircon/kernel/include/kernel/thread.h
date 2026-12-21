@@ -277,7 +277,7 @@ struct Thread : public ChainLockable {
     // `ChainLockTransaction` held. Calling this for a non-kernel `va` on a pure kernel thread
     // (one without an associated user `VmAspace`) is undefined behavior.
     //
-    // Unless `flags` contains `VMM_PF_FLAG_ACCESS`, may block on page requests and drain any
+    // Unless `flags` contains `vm::fault::flag::ACCESS`, may block on page requests and drain any
     // installed `DeferredDeleteScope`: must not be called with locks held other than an untracked
     // outer mutex disjoint from VM fault, page-request, and queued deferred-deletion object
     // destructor locks, and any installed `DeferredDeleteScope` must remain unaliased.

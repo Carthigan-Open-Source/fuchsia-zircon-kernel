@@ -11,7 +11,6 @@ use bitflags::bitflags;
 use core::cell::UnsafeCell;
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicU8, Ordering};
-use page_bindings as bindings;
 
 #[cfg(console_enabled)]
 use crate::console::{CMD_AVAIL_NORMAL, CmdArgs, static_command};
@@ -295,8 +294,11 @@ pub struct VmPage {
     /// granting exclusive Rust ownership of the `VmPage` struct.
     pub state_union: UnsafeCell<VmPageUnion>,
 
-    /// logically private; use |state()| and |set_state()|
-    pub state_priv: AtomicU8,
+    /// Logically private; use `state()` and `set_state()`.
+    ///
+    /// Safety invariant: always stores a valid `VmPageState` discriminant
+    /// (`< VmPageState::COUNT as u8`); zero-initialization corresponds to `VmPageState::FREE` (0).
+    state_priv: AtomicU8,
 
     /// logically private, use loaned getters and setters below.
     /// The loaned state is packed into a single byte here to reduce memory usage, but due to the
@@ -327,7 +329,7 @@ impl VmPage {
     /// must be assumed to be racy.
     #[inline]
     pub fn is_free(&self) -> bool {
-        self.state() == VmPageState(bindings::vm_page_state::FREE)
+        self.state() == VmPageState::FREE
     }
 
     /// Returns whether this page is in the FREE_LOANED state. Similar to the FREE state the page is
@@ -335,7 +337,7 @@ impl VmPage {
     /// page is part of the general purpose free list, versus the more narrowly usable set of loaned pages.
     #[inline]
     pub fn is_free_loaned(&self) -> bool {
-        self.state() == VmPageState(bindings::vm_page_state::FREE_LOANED)
+        self.state() == VmPageState::FREE_LOANED
     }
 
     /// If true, this page is "loaned" in the sense of being loaned from a contiguous VMO (via
@@ -408,7 +410,7 @@ impl VmPage {
             self.paddr().0,
             super::page_state::page_state_to_string(page_state)
         );
-        if page_state == VmPageState(bindings::vm_page_state::OBJECT) {
+        if page_state == VmPageState::OBJECT {
             // SAFETY: `object` is the active union variant and the caller guarantees that reading
             // these subfields does not race with concurrent writes.
             let (pin_count, share_count) =
@@ -429,12 +431,9 @@ impl VmPage {
     /// Return the current VmPageState of this page.
     #[inline]
     pub fn state(&self) -> VmPageState {
-        // SAFETY: state_priv is only set to valid vm_page_state values.
-        VmPageState(unsafe {
-            core::mem::transmute::<u8, page_bindings::vm_page_state>(
-                self.state_priv.load(Ordering::Relaxed),
-            )
-        })
+        // SAFETY: By `state_priv`'s safety invariant, it only ever holds a valid `VmPageState`
+        // discriminant (`< VmPageState::COUNT as u8`).
+        unsafe { VmPageState::from_raw_unchecked(self.state_priv.load(Ordering::Relaxed)) }
     }
 
     /// Sets the `VmPageState` of this page. Although the implementation of this method is just
@@ -859,7 +858,7 @@ impl Default for VmPage {
             queue_node: UnsafeCell::new(fbl::DoublyLinkedListNode::new()),
             paddr_priv: 0,
             state_union: UnsafeCell::new(VmPageUnion::default()),
-            state_priv: AtomicU8::new(bindings::vm_page_state::FREE as u8),
+            state_priv: AtomicU8::new(VmPageState::FREE.as_raw()),
             loaned_state_priv: AtomicU8::new(0),
         }
     }
@@ -1415,7 +1414,7 @@ pub fn get_count(state: VmPageState) -> u64 {
     PerCpu::for_each_preempt_disable(|_cpu, p| {
         // Because `get_count` could be called concurrently with `set_state` we're not guaranteed to
         // get a consistent snapshot of the page counts. It's OK if the values are a little off. See
-        // comment at the definition of `vm_page_state`.
+        // comment at `PerCpu::vm_page_counts`.
         result += p.vm_page_counts.by_state[state.index()].load();
     });
     if result >= 0 { result as u64 } else { 0 }

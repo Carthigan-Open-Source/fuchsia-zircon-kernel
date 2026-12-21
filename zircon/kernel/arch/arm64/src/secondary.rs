@@ -23,10 +23,10 @@ use super::thread::thread_arch;
 use crate::kernel::mp::SMP_MAX_CPUS;
 use crate::kernel::thread::{Thread, current_get, secondary_cpu_init_early};
 use crate::kernel::types::{PAddr, cpu_num_t};
+use crate::top::handoff::kernel_physical_address_of;
 use crate::top::init::lk_init_level;
 use crate::top::main::lk_secondary_cpu_entry;
 use crate::vm::kstack::KernelStack;
-use crate::vm::vm::kernel_physical_address_of;
 
 unsafe extern "C" {
     /// The cold start-up routine for secondary CPUs when starting from an OFF state (defined in
@@ -44,10 +44,9 @@ unsafe extern "C" {
 ///
 /// The returned physical address is the entry point of `arm64_secondary_start` in the kernel image.
 pub fn arm64_secondary_start_paddr() -> PAddr {
-    // SAFETY: `arm64_secondary_start` is code in the kernel image, inside the physically
-    // contiguous `[__executable_start, __data_end)` range that `kernel_physical_address_of`
-    // requires.
-    unsafe { kernel_physical_address_of((arm64_secondary_start as *const ()).addr()) }
+    // `arm64_secondary_start` is code in the kernel image, inside the physically contiguous
+    // `[__executable_start, __data_end)` range that `kernel_physical_address_of` requires.
+    kernel_physical_address_of((arm64_secondary_start as *const ()).addr())
 }
 
 /// Returns the physical address of `arm64_secondary_resume_start` (`secondary.S`).
@@ -57,10 +56,9 @@ pub fn arm64_secondary_start_paddr() -> PAddr {
 /// The returned physical address is the entry point of `arm64_secondary_resume_start` in the
 /// kernel image.
 pub fn arm64_secondary_resume_start_paddr() -> PAddr {
-    // SAFETY: `arm64_secondary_resume_start` is code in the kernel image, inside the physically
-    // contiguous `[__executable_start, __data_end)` range that `kernel_physical_address_of`
-    // requires.
-    unsafe { kernel_physical_address_of((arm64_secondary_resume_start as *const ()).addr()) }
+    // `arm64_secondary_resume_start` is code in the kernel image, inside the physically contiguous
+    // `[__executable_start, __data_end)` range that `kernel_physical_address_of` requires.
+    kernel_physical_address_of((arm64_secondary_resume_start as *const ()).addr())
 }
 
 /// one for each secondary CPU, indexed by (cpu_num - 1).

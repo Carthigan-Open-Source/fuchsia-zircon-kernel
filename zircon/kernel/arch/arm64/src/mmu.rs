@@ -37,7 +37,6 @@ use crate::vm::arch_vm_aspace::{
 use crate::vm::mapping_cursor::{MappingCursor, VirtualAddressCursor};
 use crate::vm::page::{VmPage, VmPageDoublyLinkedList, VmPagePtr};
 use crate::vm::page_state::VmPageState;
-use crate::vm::page_state::bindings::vm_page_state;
 use crate::vm::physmap::{is_physmap_phys_addr, paddr_to_physmap, physmap_to_paddr};
 use crate::vm::pmm;
 use arch_arm64_aspace_bindings as bindings;
@@ -712,7 +711,7 @@ const fn arm_aspace_type_name(aspace_type: ArmAspaceType) -> &'static str {
 
 /// Returns `Some(physmap_va)` if the given physical page address is mapped in the kernel
 /// physmap. Non-RAM physical pages (such as reserved firmware runtime regions)
-/// are excluded from the physmap even when they fall below `gPhysmapSize`.
+/// are excluded from the physmap even when they fall below `physmap_size()`.
 ///
 /// # Safety-usable invariant
 ///
@@ -1403,7 +1402,7 @@ impl<'a, 'g> LockedAspace<'a, 'g> {
 
         local_ktrace!("page table free");
 
-        debug_assert_eq!(page.state(), VmPageState(vm_page_state::MMU));
+        debug_assert_eq!(page.state(), VmPageState::MMU);
         // SAFETY: `self.aspace.lock` protects `page`'s MMU mapping count.
         debug_assert_eq!(unsafe { page.get_num_mappings() }, 0);
         cm.free_page(page);
@@ -3614,7 +3613,7 @@ impl ArmArchVmAspace {
             self.tt_phys.store(root_pa, Ordering::Relaxed);
             let page = pmm::paddr_to_vm_page(PAddr(root_pa as usize))
                 .expect("kernel root page table must have VmPage");
-            debug_assert_eq!(page.state(), VmPageState(vm_page_state::MMU));
+            debug_assert_eq!(page.state(), VmPageState::MMU);
             self.tt_page.store(page.as_non_null().as_ptr(), Ordering::Relaxed);
             self.asid.store(MMU_ARM64_GLOBAL_ASID, Ordering::Relaxed);
         } else {
@@ -4006,7 +4005,7 @@ impl ArmArchVmAspace {
                 let paddr = pte & MMU_PTE_OUTPUT_ADDR_MASK;
                 let page = pmm::paddr_to_vm_page(PAddr(paddr as usize))
                     .expect("shared top-level PTE must reference a valid VmPage");
-                debug_assert_eq!(page.state(), VmPageState(vm_page_state::MMU));
+                debug_assert_eq!(page.state(), VmPageState::MMU);
                 // SAFETY: Every valid top-level entry in `start..=end` was populated by
                 // `init_shared()` with a non-loaned, unlinked `MMU` page-table page (verified
                 // above; invalid entries left by a partial `init_shared()` OOM are skipped above),
@@ -4407,7 +4406,7 @@ pub unsafe fn handoff_page_tables_from_physboot(mut mmu_pages: Pin<&mut VmPageDo
         // SAFETY: Single-threaded physboot handoff owns all boot MMU pages in `mmu_pages`;
         // live `TTBR1_EL1` entries are accessed atomically through `&[Pte]`.
         unsafe {
-            page.set_state(VmPageState(vm_page_state::MMU));
+            page.set_state(VmPageState::MMU);
 
             let pt_ptr: *const Pte =
                 core::ptr::with_exposed_provenance(paddr_to_physmap(page.paddr()).0);

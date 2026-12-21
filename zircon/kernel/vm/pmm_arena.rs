@@ -15,7 +15,6 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use debug::{dprintf, ltracef};
 use fbl::NameArray;
 use kprint::kprintln;
-use page_bindings::{self, vm_page_state};
 use zx_status::Status;
 
 use ::page as kernel_page;
@@ -136,11 +135,8 @@ impl PmmArena {
             core::ptr::write_bytes(self.page_array, 0, page_count);
         }
 
-        // We've just constructed `page_count` pages in the state vm_page_state::FREE.
-        crate::vm::page::add_to_initial_count(
-            VmPageState(page_bindings::vm_page_state::FREE),
-            page_count as u64,
-        );
+        // We've just constructed `page_count` pages in the state `VmPageState::FREE`.
+        crate::vm::page::add_to_initial_count(VmPageState::FREE, page_count as u64);
 
         // compute the range of the array that backs the array itself.
         let array_start_index =
@@ -162,7 +158,7 @@ impl PmmArena {
             p.paddr_priv = base + index * kernel_page::SIZE;
             if index >= array_start_index && index < array_end_index {
                 // SAFETY: We have conceptual ownership of the freshly constructed arena page.
-                unsafe { p.set_state(VmPageState(vm_page_state::WIRED)) };
+                unsafe { p.set_state(VmPageState::WIRED) };
             } else {
                 // SAFETY: The freshly constructed arena page is valid and not in any list.
                 unsafe { list.as_mut().push_back_raw(NonNull::from(p)) };
@@ -214,8 +210,8 @@ impl PmmArena {
     }
 
     /// Counts the number of pages in every state. For each page in the arena,
-    /// increments the corresponding vm_page_state::*-indexed entry of
-    /// |state_count|. Does not zero out the entries first.
+    /// increments the corresponding `VmPageState`-indexed entry of
+    /// `state_count`. Does not zero out the entries first.
     fn count_states(&self, state_count: &mut PmmStateCount) {
         for page in self.as_slice() {
             let state = page.state();
@@ -463,10 +459,7 @@ impl Default for PmmArena {
 /// Prints page state counts to the kernel log.
 pub(super) fn print_page_state_counts(state_count: &PmmStateCount) {
     kprintln!("\tpage states:");
-    for (i, count) in state_count.iter().enumerate().take(VmPageState::COUNT) {
-        let state = VmPageState(unsafe {
-            core::mem::transmute::<u8, page_bindings::vm_page_state>(i as u8)
-        });
+    for (&state, &count) in VmPageState::ALL.iter().zip(state_count.iter()) {
         let name = page_state_to_string(state);
         let bytes = count * kernel_page::SIZE;
         kprintln!("\t\t{:<12s} {:<16u} ({:u} bytes)", name, count, bytes);
@@ -486,7 +479,6 @@ mod pmm_arena_rust {
     use ::page as kernel_page;
     use core::ptr::NonNull;
     use fbl::{NameArray, Vector};
-    use page_bindings::vm_page_state;
     use unittest::{assert_true, expect_true, unwrap_ok};
     use zx_status::Status;
 
@@ -505,7 +497,7 @@ mod pmm_arena_rust {
     ///   the call.
     /// - The caller must ensure each page's `state_union` is consistent with `state` before any
     ///   access that relies on `VmPage::state()` to identify the active union variant.
-    unsafe fn set_page_state_range(state: vm_page_state, start: NonNull<VmPage>, count: usize) {
+    unsafe fn set_page_state_range(state: VmPageState, start: NonNull<VmPage>, count: usize) {
         for i in 0..count {
             // SAFETY: Caller guarantees `start` points to at least `count` contiguous,
             // initialized, properly aligned `VmPage` elements valid for reads and writes with no
@@ -514,7 +506,7 @@ mod pmm_arena_rust {
             // SAFETY: Caller guarantees each page's `state_union` is consistent with `state`
             // before any access that relies on `page.state()` to identify the active union
             // variant.
-            unsafe { page.set_state_uncounted(VmPageState(state)) };
+            unsafe { page.set_state_uncounted(state) };
         }
     }
 
@@ -534,7 +526,7 @@ mod pmm_arena_rust {
             let before = snapshot();
             // SAFETY: `start` has provenance over all `COUNT` uncounted, initialized elements of
             // `pages` with no aliasing live references; `state_union` is never accessed.
-            unsafe { set_page_state_range(vm_page_state::ALLOC, start, COUNT) };
+            unsafe { set_page_state_range(VmPageState::ALLOC, start, COUNT) };
             let after = snapshot();
             (before, after)
         };
@@ -584,7 +576,7 @@ mod pmm_arena_rust {
         let result = unwrap_ok!(result.ok_or(Status::NO_MEMORY));
         // SAFETY: `result` points to 4 uncounted, initialized elements of `page_array` starting at
         // index 1 with no aliasing live references; `state_union` is never accessed.
-        unsafe { set_page_state_range(vm_page_state::ALLOC, result, 4) };
+        unsafe { set_page_state_range(VmPageState::ALLOC, result, 4) };
 
         // [01111000]
         //
@@ -604,7 +596,7 @@ mod pmm_arena_rust {
         assert_true!(result.as_ptr() == core::ptr::addr_of_mut!(page_array[5]));
         // SAFETY: `result` points to 3 uncounted, initialized elements of `page_array` starting at
         // index 5 with no aliasing live references; `state_union` is never accessed.
-        unsafe { set_page_state_range(vm_page_state::ALLOC, result, 3) };
+        unsafe { set_page_state_range(VmPageState::ALLOC, result, 3) };
 
         // [01111111]
         //
@@ -621,7 +613,7 @@ mod pmm_arena_rust {
         let result = unwrap_ok!(result.ok_or(Status::NO_MEMORY));
         // SAFETY: `result` points to 1 uncounted, initialized element of `page_array` at index 0
         // with no aliasing live references; `state_union` is never accessed.
-        unsafe { set_page_state_range(vm_page_state::ALLOC, result, 1) };
+        unsafe { set_page_state_range(VmPageState::ALLOC, result, 1) };
 
         // [11111111]
         //
@@ -661,7 +653,7 @@ mod pmm_arena_rust {
             // SAFETY: `i < ARENA_PAGES` is within bounds of `arena`'s uncounted, initialized
             // `page_array`, exclusively owned by this test with no aliasing live references;
             // `state_union` is never accessed.
-            unsafe { set_page_state_range(vm_page_state::ALLOC, arena.get_page(i), 1) };
+            unsafe { set_page_state_range(VmPageState::ALLOC, arena.get_page(i), 1) };
         }
 
         // Any multi-page contiguous search (including 64-page MMU page-table imports) must fail,
@@ -675,7 +667,7 @@ mod pmm_arena_rust {
             // SAFETY: `page` points to a valid uncounted, initialized element within `page_array`
             // returned by `find_free_contiguous` with no aliasing live references; `state_union` is
             // never accessed.
-            unsafe { set_page_state_range(vm_page_state::ALLOC, page, 1) };
+            unsafe { set_page_state_range(VmPageState::ALLOC, page, 1) };
         }
         expect_true!(arena.find_free_contiguous(1, page_shift).is_none());
     }

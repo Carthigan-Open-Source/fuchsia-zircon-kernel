@@ -20,7 +20,6 @@ use kalloc::Box;
 use kalloc::prelude::*;
 use kprint::kprintln;
 use ksync::{KMutex, guarded, kcell_init};
-use page_bindings::vm_page_state;
 use pin_init::{PinInit, pin_data, pin_init, pin_init_array_from_fn, pinned_drop};
 
 // We want to use a single word to store the bitmap for slot usage, so the number of available
@@ -417,7 +416,7 @@ unsafe impl VmCompressedStorage for VmSlotPageStorage {
             debug_assert!(!unsafe { page.as_ref() }.get_node().in_container());
             // SAFETY: By this method's `# Safety` precondition, `page` is uniquely owned by the
             // caller, which has transferred ownership of it to this storage.
-            unsafe { page.set_state(VmPageState(vm_page_state::ZRAM)) };
+            unsafe { page.set_state(VmPageState::ZRAM) };
             // `page` had the data starting at offset 0, so the bottom slots are initially
             // allocated, meaning the remainder are free.
             let contig_free = NUM_SLOTS as u8 - slots;

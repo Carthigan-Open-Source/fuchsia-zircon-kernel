@@ -28,7 +28,6 @@ use crate::kernel::thread::current_memory_allocation_state_is_enabled;
 use crate::kernel::types::VAddr;
 use crate::ksync_kernel::{NoIrqSavePolicy, TrackedMutex, TrackedSpinlock};
 use crate::vm::page_state::VmPageState;
-use crate::vm::page_state::bindings::vm_page_state;
 use crate::vm::{physmap, pmm};
 use core::convert::Infallible;
 use core::mem::{ManuallyDrop, MaybeUninit, align_of, offset_of, size_of};
@@ -141,7 +140,7 @@ fn allocate_slab_page() -> Result<NonNull<u8>, Status> {
     // SAFETY: `vm_page` was just allocated from the PMM, granting conceptual ownership of the page
     // (not in any page list or page queue).
     unsafe {
-        vm_page.set_state(VmPageState(vm_page_state::SLAB));
+        vm_page.set_state(VmPageState::SLAB);
     }
     let ptr = physmap::paddr_to_physmap_mut::<u8>(paddr);
     Ok(NonNull::new(ptr).expect("physmap slab address is non-null"))
@@ -161,7 +160,7 @@ fn allocate_slab_page() -> Result<NonNull<u8>, Status> {
 unsafe fn release_slab_page(slab: NonNull<u8>) {
     let paddr = physmap::physmap_to_paddr(VAddr(slab.addr().get()));
     let page = pmm::paddr_to_vm_page(paddr).expect("slab maps to valid vm_page");
-    debug_assert_eq!(page.state(), VmPageState(vm_page_state::SLAB));
+    debug_assert_eq!(page.state(), VmPageState::SLAB);
     // SAFETY: By the `# Safety` contract and `allocate_slab_page`'s safety-usable invariant,
     // `page` is the valid, allocated, non-loaned, unqueued, not-yet-freed PMM page backing `slab`,
     // and this call transfers exclusive ownership with no remaining or subsequent accesses.

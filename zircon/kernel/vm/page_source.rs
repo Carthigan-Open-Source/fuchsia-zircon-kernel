@@ -67,7 +67,6 @@ use fbl::{
     WavlTreeNode, ref_counted,
 };
 use ksync::{KMutex, LockToken, guarded};
-use page_source_bindings as bindings;
 use pin_init::{PinInit, pin_data, pin_init, pinned_drop};
 use zx_status::Status;
 use zx_types::{ZX_MAX_NAME_LEN, ZX_OK, zx_koid_t, zx_status_t};
@@ -101,20 +100,11 @@ pub enum PageRequestType {
     Writeback = 2,
 }
 
-zr::static_assert!(size_of::<PageRequestType>() == size_of::<bindings::page_request_type>());
-zr::static_assert!(align_of::<PageRequestType>() == align_of::<bindings::page_request_type>());
-zr::static_assert!(PageRequestType::Read as u32 == bindings::page_request_type::READ as u32);
-zr::static_assert!(PageRequestType::Dirty as u32 == bindings::page_request_type::DIRTY as u32);
-zr::static_assert!(
-    PageRequestType::Writeback as u32 == bindings::page_request_type::WRITEBACK as u32
-);
-zr::static_assert!(PageRequestType::COUNT == bindings::page_request_type::COUNT as usize);
-
 impl PageRequestType {
     /// Number of page request types.
     pub const COUNT: usize = 3;
 
-    /// Converts the raw `page_request_type` value `value` without bounds checking.
+    /// Converts the raw [`PageRequestType`] discriminant `value` without bounds checking.
     ///
     /// # Safety
     ///
@@ -141,20 +131,6 @@ impl PageRequestType {
 const PAGE_REQUEST_TYPES: [PageRequestType; PageRequestType::COUNT] =
     [PageRequestType::Read, PageRequestType::Dirty, PageRequestType::Writeback];
 
-impl TryFrom<u32> for PageRequestType {
-    type Error = u32;
-
-    /// Converts the raw `page_request_type` value `value`, failing for out-of-range values.
-    fn try_from(value: u32) -> Result<Self, u32> {
-        match value {
-            x if x == Self::Read as u32 => Ok(Self::Read),
-            x if x == Self::Dirty as u32 => Ok(Self::Dirty),
-            x if x == Self::Writeback as u32 => Ok(Self::Writeback),
-            other => Err(other),
-        }
-    }
-}
-
 impl fmt::Display for PageRequestType {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
@@ -167,7 +143,23 @@ impl fmt::Display for PageRequestType {
 ///
 /// TODO(dustingreen): (or rashaeqbal) Migrate more const per-PageProvider-type properties to
 /// PageSourceProperties, after the initial round of merging is done.
-pub type PageSourceProperties = bindings::PageSourceProperties;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PageSourceProperties {
+    /// We use `PageSource` for both user pager and contiguous page reclaim. This is how we tell
+    /// whether the `PageSource` is really a user pager when reporting to user mode that a given
+    /// VMO is/isn't user pager backed.
+    ///
+    /// If this is true, the `VmCowPages` may include both immutable page content and page content
+    /// that was potentially modified and written back previously.
+    ///
+    /// If this is false, the `PageSource` (and `PageProvider`) must be used to allocate all pages.
+    /// Pre-allocating generic pages from the pmm won't work. These pages must be specifically
+    /// returned via `PageSource::free_pages` instead of `pmm::free_page`.
+    pub is_user_pager: bool,
+
+    /// For every entry, if true the `PageSource` supports the given [`PageRequestType`].
+    pub supports_request_type: [bool; PageRequestType::COUNT],
+}
 
 /// The `PageRequest` provides the ability to be in two difference linked list. One owned by the
 /// page source (for overlapping requests), and one owned by the page provider (for tracking

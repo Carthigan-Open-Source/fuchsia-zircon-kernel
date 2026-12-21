@@ -362,7 +362,6 @@ mod pmm_checker_rust {
     use crate::vm::physmap::paddr_to_physmap;
     use crate::vm::pmm;
     use page::SIZE as PAGE_SIZE;
-    use page_bindings::vm_page_state;
     use unittest::{expect_eq, expect_false, expect_ne, expect_true, unwrap_ok};
 
     macro_rules! pmm_checker_test_with_fill_size {
@@ -379,7 +378,7 @@ mod pmm_checker_rust {
             // has no pattern.
             let (page, pa) = unwrap_ok!(pmm::alloc_page(0));
             // SAFETY: This test owns the freshly allocated page.
-            unsafe { page.set_state(VmPageState(vm_page_state::FREE)) };
+            unsafe { page.set_state(VmPageState::FREE) };
             let p: *mut u8 = core::ptr::with_exposed_provenance_mut(paddr_to_physmap(pa).0);
             // SAFETY: `p` is the physmap address of a page owned by this test, the write stays
             // within the page, and no reference to the page's contents is live.
@@ -449,7 +448,7 @@ mod pmm_checker_rust {
             expect_false!(unsafe { checker.validate_pattern(page) });
 
             // SAFETY: This test owns the page.
-            unsafe { page.set_state(VmPageState(vm_page_state::ALLOC)) };
+            unsafe { page.set_state(VmPageState::ALLOC) };
             // SAFETY: The page was allocated by `pmm::alloc_page` and is in the ALLOC state.
             unsafe { pmm::free_page(page) };
         }};
