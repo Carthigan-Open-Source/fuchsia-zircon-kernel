@@ -15,10 +15,10 @@
 #include <arch/interrupt.h>
 #include <arch/ops.h>
 #include <kernel/cpu.h>
-#include <kernel/lockdep.h>
 #include <kernel/spin_tracing_config.h>
 #include <kernel/spin_tracing_storage.h>
 #include <ktl/atomic.h>
+#include <lockdep/lockdep.h>
 
 enum class SpinLockOptions : uint8_t {
   None = 0,
@@ -36,15 +36,16 @@ using SpinLock = SpinLockBase<SpinLockOptions::None>;
 
 // MonitoredSpinLock is a SpinLock variant that's integrated with the lockup_detector.
 //
-// When used with |Guard|, the last argument passed to Guard's constructor should be a const char*
-// C-string with static lifetime that describes the critical section protected by the guard.
+// When used with |lockdep::Guard|, the last argument passed to Guard's constructor should be a
+// const char* C-string with static lifetime that describes the critical section protected by the
+// guard.
 //
 // Example usage:
 //
 // DECLARE_SPINLOCK_WITH_TYPE(MyType, MonitoredSpinLock) lock;
 // ...
 // {
-//   Guard<MonitoredSpinLock, IrqSave> guard{&lock, SOURCE_TAG};
+//   lockdep::Guard<MonitoredSpinLock, IrqSave> guard{&lock, SOURCE_TAG};
 //   ...
 // }
 //
@@ -204,7 +205,7 @@ struct NoIrqSaveMonitoredPolicy {
   static void AssertHeld(const MonitoredSpinLock& lock) TA_ASSERT(lock) { lock.AssertHeld(); }
 };
 
-// Configure Guard<MonitoredSpinLock, NoIrqSave> to use the above policy to
+// Configure lockdep::Guard<MonitoredSpinLock, NoIrqSave> to use the above policy to
 // acquire and release a MonitoredSpinLock.
 LOCK_DEP_POLICY_OPTION(MonitoredSpinLock, NoIrqSave, NoIrqSaveMonitoredPolicy);
 
@@ -236,7 +237,7 @@ struct IrqSavePolicy {
   static void AssertHeld(const LockType& lock) TA_ASSERT(lock) { lock.AssertHeld(); }
 };
 
-// Configure Guard<SpinLock, IrqSave> to use the above policy to acquire and
+// Configure lockdep::Guard<SpinLock, IrqSave> to use the above policy to acquire and
 // release a SpinLock.
 LOCK_DEP_POLICY_OPTION(SpinLock, IrqSave, IrqSavePolicy<SpinLock>);
 
@@ -270,7 +271,7 @@ struct IrqSaveMonitoredPolicy {
   static void AssertHeld(const MonitoredSpinLock& lock) TA_ASSERT(lock) { lock.AssertHeld(); }
 };
 
-// Configure Guard<MonitoredSpinLock, IrqSave> to use the above policy to
+// Configure lockdep::Guard<MonitoredSpinLock, IrqSave> to use the above policy to
 // acquire and release a MonitoredSpinLock.
 LOCK_DEP_POLICY_OPTION(MonitoredSpinLock, IrqSave, IrqSaveMonitoredPolicy);
 

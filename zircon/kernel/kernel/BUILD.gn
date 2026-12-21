@@ -5,16 +5,13 @@
 # https://opensource.org/licenses/MIT
 
 import("//build/cpp/library_headers.gni")
-import("//build/zircon/zircon_cpu.gni")
 import("//zircon/kernel/kernel_bindgen_crate.gni")
 import("//zircon/kernel/kernel_rust_mod.gni")
-import("//zircon/kernel/params.gni")
 
 source_set("kernel") {
   public_deps = [ ":headers" ]
 
   sources = [
-    "mp_ffi.cc",
     "thread_ffi.cc",
     "wait.cc",
     "wait_ffi.cc",
@@ -91,14 +88,12 @@ kernel_bindgen_crate("thread-layout-bindings") {
   function_blocklist = [ ".*" ]
   var_allowlist = [
     "ThreadLayout_k.*",
-    "PreemptionStateLayout_k.*",
     "TaskStateLayout_k.*",
     "MemoryAllocationStateLayout_k.*",
     "ThreadLinebufferLayout_k.*",
   ]
   type_allowlist = [
     "Thread.*Storage",
-    "PreemptionStateStorage",
     "TaskStateStorage",
     "MemoryAllocationStateStorage",
   ]

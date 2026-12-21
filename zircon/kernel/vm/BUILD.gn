@@ -20,7 +20,7 @@ library_headers("headers") {
     "//zircon/kernel/arch:headers",
 
     # <vm/vm_aspace.h> has #include <fbl/ref_ptr.h>.
-    "//zircon/kernel/lib/fbl:headers",
+    "//zircon/system/ulib/fbl:headers",
 
     # <vm/vm_aspace.h> has #include <ktl/type_traits.h>.
     "//zircon/kernel/lib/ktl:headers",

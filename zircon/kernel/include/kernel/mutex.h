@@ -18,8 +18,8 @@
 #include <kernel/ffi.h>
 #include <kernel/lock_trace_config.h>
 #include <kernel/lock_validation_guard.h>
-#include <kernel/lockdep.h>
 #include <kernel/spin_tracing_config.h>
+#include <lockdep/lockdep.h>
 
 class CriticalMutex;
 class Mutex;

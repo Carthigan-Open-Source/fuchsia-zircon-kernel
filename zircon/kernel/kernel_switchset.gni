@@ -158,9 +158,6 @@ template("kernel_switchset") {
         # <kernel/thread.h> has #include <fbl/macros.h>
         "//zircon/system/ulib/fbl:headers.config",
 
-        # <dev/iommu.h> has #include <fbl/name.h>
-        "//zircon/kernel/lib/fbl:headers.config",
-
         # <reg.h> has #include <lib/mmio-ptr/mmio-ptr.h>.
         "//zircon/system/ulib/mmio-ptr:headers.config",
 

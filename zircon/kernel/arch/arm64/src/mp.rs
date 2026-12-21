@@ -724,8 +724,8 @@ pub unsafe fn arch_mp_cpu_hotplug(cpu_id: cpu_num_t) -> Result<(), Status> {
 /// # Safety
 ///
 /// Do not call this function until all of the cores have been started and had a
-/// chance to identify themselves.  Use mp_wait_for_all_cpus_ready
-/// (kernel/mp.h) to establish this if needed. No CPU may be running
+/// chance to identify themselves. Use [`crate::kernel::mp::wait_for_all_cpus_ready`]
+/// to establish this if needed. No CPU may be running
 /// `arm64_init_percpu_early` meanwhile, as one does when it comes back up.
 pub unsafe fn arch_quirks_needs_arm_erratum_858921_mitigation() -> bool {
     // If there are any A73 cores in this system, then we need the clock read

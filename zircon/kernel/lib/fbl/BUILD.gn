@@ -4,27 +4,15 @@
 # license that can be found in the LICENSE file or at
 # https://opensource.org/licenses/MIT
 
-import("//build/cpp/library_headers.gni")
 import("//zircon/kernel/kernel_rust_mod.gni")
 
 static_library("fbl") {
-  public_deps = [ ":headers" ]
+  public_deps = [ "//zircon/system/ulib/fbl:headers" ]
 
   sources = [ "alloc-checker-new.cc" ]
   deps = [
     "//zircon/kernel/lib/heap",
     "//zircon/system/ulib/fbl",
-  ]
-}
-
-library_headers("headers") {
-  headers = []
-
-  public_deps = [
-    "//zircon/system/ulib/fbl:headers",
-
-    # <fbl/name.h> has #include <ktl/algorithm.h>.
-    "//zircon/kernel/lib/ktl:headers",
   ]
 }
 

@@ -9,8 +9,8 @@
 
 #include <lib/fxt/interned_string.h>
 
-#include <kernel/lockdep.h>
 #include <kernel/spin_tracing_config.h>
+#include <lockdep/lockdep.h>
 
 extern "C" uint64_t rust_spin_tracing_create_lock_id();
 

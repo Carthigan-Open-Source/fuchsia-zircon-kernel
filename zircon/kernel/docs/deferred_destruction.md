@@ -350,7 +350,7 @@ queued until the syscall returns.
 * **Thread context required**: Enqueuing, scope installation/exit, and draining
   all require an initialized `Thread` in blockable thread context
   (`!blocking_disallowed()`). Interrupt handlers and other non-blockable
-  contexts (`mp_sync_exec`, `SeqLock` write guards, VCPU execution) must never
+  contexts (`mp::sync_exec`, `SeqLock` write guards, VCPU execution) must never
   drop the final reference to a deferred-delete object or manipulate a scope.
   Enqueuing asserts this in all build configurations: entry points keep a scope
   installed for their whole duration, so an enqueue from interrupt context would

@@ -2104,8 +2104,8 @@ impl ThreadDispatcher {
 /// being operated on.
 pub type ThreadDispatcherLockClass = ThreadDispatcherStateLockClass;
 
-/// Optional RAII guard for a [`ThreadDispatcher`]'s critical mutex, mirroring C++
-/// `NullLockPolicy` / `Guard<CriticalMutex>::NullLock`.
+/// Optional RAII guard for a [`ThreadDispatcher`]'s critical mutex, which may hold no lock when
+/// constructed with `None`.
 pub struct NullableThreadDispatcherGuard<'a> {
     thread: Option<&'a ThreadDispatcher>,
     should_clear: bool,

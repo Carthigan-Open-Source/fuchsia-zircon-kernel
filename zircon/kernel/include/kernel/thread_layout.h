@@ -42,6 +42,10 @@ struct ThreadLinebufferStorage {
   alignas(Thread::Linebuffer) unsigned char bytes[sizeof(Thread::Linebuffer)];
 };
 
+struct ThreadPreemptionStateStorage {
+  alignas(Thread::kPreemptionStateAlign) unsigned char bytes[Thread::kPreemptionStateSize];
+};
+
 struct ThreadCallbackStorage {
   alignas(Thread::kCallbackAlign) unsigned char bytes[Thread::kCallbackSize];
 };
@@ -55,10 +59,6 @@ struct ThreadStorage {
   alignas(Thread) unsigned char bytes[sizeof(Thread)];
 };
 
-struct PreemptionStateStorage {
-  alignas(PreemptionState) unsigned char bytes[sizeof(PreemptionState)];
-};
-
 struct TaskStateStorage {
   alignas(TaskState) unsigned char bytes[sizeof(TaskState)];
 };
@@ -69,28 +69,6 @@ struct MemoryAllocationStateStorage {
 
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Winvalid-offsetof"
-
-struct PreemptionStateLayout {
-  static constexpr uint32_t kMaxCountValue = PreemptionState::kMaxCountValue;
-  static constexpr uint32_t kPreemptDisableMask = PreemptionState::kPreemptDisableMask;
-  static constexpr uint32_t kEagerReschedDisableShift = PreemptionState::kEagerReschedDisableShift;
-  static constexpr uint32_t kEagerReschedDisableMask = PreemptionState::kEagerReschedDisableMask;
-  static constexpr uint32_t kTimesliceExtensionFlagsShift =
-      PreemptionState::kTimesliceExtensionFlagsShift;
-  static constexpr uint32_t kTimesliceExtensionFlagsMask =
-      PreemptionState::kTimesliceExtensionFlagsMask;
-  static constexpr uint32_t kTimesliceExtensionPresent =
-      PreemptionState::TimesliceExtensionFlags::Present;
-  static constexpr uint32_t kTimesliceExtensionActive =
-      PreemptionState::TimesliceExtensionFlags::Active;
-
-  static constexpr size_t kStateOffset = offsetof(PreemptionState, state_);
-  static constexpr size_t kPreemptsPendingOffset = offsetof(PreemptionState, preempts_pending_);
-  static constexpr size_t kTimesliceExtensionOffset =
-      offsetof(PreemptionState, timeslice_extension_);
-  static constexpr size_t kTimesliceExtensionDeadlineOffset =
-      offsetof(PreemptionState, timeslice_extension_deadline_);
-};
 
 struct TaskStateLayout {
   static constexpr size_t kEntryOffset = offsetof(TaskState, entry_);
@@ -124,6 +102,10 @@ struct ThreadLayout {
                 sizeof(ThreadSchedulerQueueStateStorage));
   static_assert(alignof(decltype(Thread::scheduler_queue_state_)) ==
                 alignof(ThreadSchedulerQueueStateStorage));
+  static_assert(sizeof(decltype(Thread::preemption_state_)) ==
+                sizeof(ThreadPreemptionStateStorage));
+  static_assert(alignof(decltype(Thread::preemption_state_)) ==
+                alignof(ThreadPreemptionStateStorage));
   static_assert(sizeof(Thread::Canary) == sizeof(uint32_t));
   static_assert(sizeof(RelaxedAtomic<VmAspace*>) == sizeof(void*));
   static_assert(sizeof(decltype(Thread::migrate_fn_)) == sizeof(ThreadCallbackStorage));

@@ -8,7 +8,6 @@
 #ifndef ZIRCON_KERNEL_INCLUDE_KERNEL_THREAD_H_
 #define ZIRCON_KERNEL_INCLUDE_KERNEL_THREAD_H_
 
-#include <lib/concurrent/capability_token.h>
 #include <lib/kconcurrent/chainlock.h>
 #include <lib/relaxed_atomic.h>
 #include <lib/zircon-internal/thread_annotations.h>
@@ -24,8 +23,6 @@
 #include <fbl/ref_ptr.h>
 #include <kernel/cpu.h>
 #include <kernel/ffi.h>
-#include <kernel/koid.h>
-#include <kernel/preempt_disabled_token.h>
 #include <kernel/spinlock.h>
 #include <kernel/wait.h>
 #include <ktl/array.h>
@@ -68,202 +65,6 @@ typedef int (*thread_start_routine)(void* arg) [[clang::cfi_unchecked_callee]];
 //   //zircon/kernel/kernel/thread/mod.rs:thread_flags_and_signals,
 //   //zircon/kernel/kernel/thread_ffi.cc:thread_flags_and_signals,
 // )
-
-class PreemptionState;
-
-// Rust implementations of PreemptionState's slow paths (see kernel/thread/preempt.rs).
-// The Rust mirror holds only relaxed atomics, so every entry point takes a shared reference.
-extern "C" {
-[[gnu::cold]] void rust_preemption_state_preempt_reenable_slow(
-    const PreemptionState& preemption_state, uint32_t old_state);
-[[gnu::cold]] void rust_preemption_state_eager_resched_reenable_slow(
-    const PreemptionState& preemption_state, uint32_t old_state);
-}  // extern "C"
-
-class PreemptionState {
- public:
-  // Counters contained in state_ are limited to 15 bits.
-  static constexpr uint32_t kMaxCountValue = 0x7fff;
-  // The preempt disable count is in the lowest 15 bits.
-  static constexpr uint32_t kPreemptDisableMask = kMaxCountValue;
-  // The eager resched disable count is in the next highest 15 bits.
-  static constexpr uint32_t kEagerReschedDisableShift = 15;
-  static constexpr uint32_t kEagerReschedDisableMask = kMaxCountValue << kEagerReschedDisableShift;
-  // Finally, the timeslice extension flags are the highest 2 bits.
-  static constexpr uint32_t kTimesliceExtensionFlagsShift = 30;
-  static constexpr uint32_t kTimesliceExtensionFlagsMask =
-      ~(kPreemptDisableMask | kEagerReschedDisableMask);
-  enum TimesliceExtensionFlags : uint32_t {
-    // Thread has a timeslice extension that may or may not be Active.
-    Present = 0b01u << kTimesliceExtensionFlagsShift,
-    // Thread has an Active (in use) timeslice extension.
-    Active = 0b10u << kTimesliceExtensionFlagsShift,
-  };
-
-  bool PreemptIsEnabled() const {
-    // Preemption is enabled iff both counts are zero and there's no runtime
-    // extension.
-    return state_.load() == 0;
-  }
-
-  // TODO(https://fxbug.dev/537458631): PreemptDisable, PreemptReenable,
-  // EagerReschedDisable, and EagerReschedReenable duplicate the Rust fast path
-  // on purpose because release kernels do not use cross-language LTO; they can
-  // be removed once kernel LTO is on by default or the C++ callers are gone.
-  // LINT.IfChange(PreemptionStateFastPaths)
-
-  // PreemptDisable() increments the preempt disable counter for the current
-  // thread. While preempt disable is non-zero, preemption of the thread is
-  // disabled, including preemption from interrupt handlers. During this time,
-  // any call to Reschedule() will only record that a reschedule is pending, and
-  // won't do a context switch.
-  //
-  // Note that this does not disallow blocking operations (e.g.
-  // mutex.Acquire()). Disabling preemption does not prevent switching away from
-  // the current thread if it blocks.
-  //
-  // A call to PreemptDisable() must be matched by a later call to
-  // PreemptReenable() to decrement the preempt disable counter.
-  void PreemptDisable() {
-    const uint32_t old_state = state_.fetch_add(1);
-    ASSERT(PreemptDisableCount(old_state) < kMaxCountValue);
-  }
-
-  // PreemptReenable() decrements the preempt disable counter and flushes any
-  // pending local preemption operation.  Callers must ensure that they are
-  // calling from a context where blocking is allowed, as the call may result in
-  // the immediate preemption of the calling thread.
-  void PreemptReenable() {
-    const uint32_t old_state = state_.fetch_sub(1);
-    // Fast path: count drops to zero, no eager resched count, no extension, nothing pending.
-    if (likely(old_state == 1)) {
-      // Order the state_ RMW before the preempts_pending_ load for same-CPU interrupts.
-      ktl::atomic_signal_fence(ktl::memory_order_seq_cst);
-      if (unlikely(preempts_pending_.load() != 0)) {
-        rust_preemption_state_preempt_reenable_slow(*this, old_state);
-      }
-      return;
-    }
-    // Return early when preemption remains disabled: either one of the counters stays non-zero,
-    // or (since old_state != 1 above) an inactive timeslice extension (for example, while holding
-    // a CriticalMutex) is present without Active set. Only take the early return when the preempt
-    // disable count was at least one so the underflow case falls through to the slow path, which
-    // asserts on it.
-    if (PreemptDisableCount(old_state) != 0 &&
-        ((old_state & TimesliceExtensionFlags::Active) == 0 ||
-         (old_state & (kPreemptDisableMask | kEagerReschedDisableMask)) > 1)) {
-      return;
-    }
-    rust_preemption_state_preempt_reenable_slow(*this, old_state);
-  }
-
-  // EagerReschedDisable() increments the eager resched disable counter for the
-  // current thread. When early resched disable is non-zero, issuing local and
-  // remote preemptions is disabled, including from interrupt handlers. During
-  // this time, any call to Reschedule() or other scheduler entry points that
-  // imply a reschedule will only record the pending reschedule for the affected
-  // CPU, but will not perform reschedule IPIs or a local context switch.
-  //
-  // As with PreemptDisable, blocking operations are still allowed while
-  // eager resched disable is non-zero.
-  //
-  // A call to EagerReschedDisable() must be matched by a later call to
-  // EagerReschedReenable() to decrement the eager resched disable counter.
-  void EagerReschedDisable() {
-    const uint32_t old_state = state_.fetch_add(1u << kEagerReschedDisableShift);
-    ASSERT_MSG(EagerReschedDisableCount(old_state) < kMaxCountValue, "old_state: %#" PRIx32,
-               old_state);
-  }
-
-  // EagerReschedReenable() decrements the eager resched disable counter and
-  // flushes pending local and/or remote preemptions if enabled, respectively.
-  void EagerReschedReenable() {
-    const uint32_t old_state = state_.fetch_sub(1u << kEagerReschedDisableShift);
-    // Fast path: count drops to zero, no preempt disable count, no extension, nothing pending.
-    if (likely(old_state == (1u << kEagerReschedDisableShift))) {
-      // Order the state_ RMW before the preempts_pending_ load for same-CPU interrupts.
-      ktl::atomic_signal_fence(ktl::memory_order_seq_cst);
-      if (unlikely(preempts_pending_.load() != 0)) {
-        rust_preemption_state_eager_resched_reenable_slow(*this, old_state);
-      }
-      return;
-    }
-    if (EagerReschedDisableCount(old_state) > 1) {
-      // Nothing to do since eager resched disable implies preempt disable.
-      return;
-    }
-    rust_preemption_state_eager_resched_reenable_slow(*this, old_state);
-  }
-  // LINT.ThenChange(//zircon/kernel/kernel/thread/preempt.rs:PreemptionStateFastPaths)
-
- private:
-  friend concurrent::CapabilityToken<PreemptionState>;
-
-  // <kernel/thread_layout.h> exposes member offsets to the Rust mirror of this class.
-  friend struct PreemptionStateLayout;
-
-  // Implements the runtime assertion for concurrent::CapabilityToken<PreemptionState>::AssertHeld.
-  static void AssertCapabilityHeld(concurrent::CapabilityToken<PreemptionState>::TagType);
-
-  static inline uint32_t EagerReschedDisableCount(uint32_t state) {
-    return (state & kEagerReschedDisableMask) >> kEagerReschedDisableShift;
-  }
-
-  static inline uint32_t PreemptDisableCount(uint32_t state) { return state & kPreemptDisableMask; }
-
-  // state_ contains three fields:
-  //
-  //  * a 15-bit preempt disable counter (bits 0-14)
-  //  * a 15-bit eager resched disable counter (bits 15-29)
-  //  * a 2-bit for TimesliceExtensionFlags (bits 30-31)
-  //
-  // This is a single field so that both counters and the flags can be compared
-  // against zero with a single memory access and comparison.
-  //
-  // state_'s counts are modified by interrupt handlers, but the counts are
-  // always restored to their original value before the interrupt handler
-  // returns, so modifications are not visible to the interrupted thread.
-  RelaxedAtomic<uint32_t> state_{};
-
-  // preempts_pending_ tracks pending reschedules to both local and remote CPUs
-  // due to activity in the context of the current thread.
-  //
-  // This value can be changed asynchronously by an interrupt handler.
-  //
-  // preempts_pending_ should only be non-zero:
-  //  * if PreemptDisableCount() or EagerReschedDisable() are non-zero, or
-  //  * after PreemptDisableCount() or EagerReschedDisable() have been
-  //    decremented, while preempts_pending_ is being checked.
-  RelaxedAtomic<cpu_mask_t> preempts_pending_{};
-
-  // The maximum duration of the thread's timeslice extension.
-  //
-  // This field is only valid when |state_|'s Present timeslice extension flag
-  // is set.
-  //
-  // This field may only be accessed by its owning thread or in an interrupt
-  // context of the owning thread.  When reading this field, be sure to issue an
-  // atomic_signal_fence (compiler barrier) with acquire semantics after
-  // observing the Present flag.  Likewise, when writing this field, use an
-  // atomic_signal_fence with release semantics prior to setting the Present
-  // flag.  By using these fences, we ensure the flag and field value remain in
-  // sync.
-  RelaxedAtomic<zx_duration_mono_t> timeslice_extension_{};
-
-  // The deadline at which the thread timeslice extension expires.
-  //
-  // This field is only valid when |state_|'s Active timeslice extension flag
-  // is set.
-  //
-  // This field may only be accessed by its owning thread or in an interrupt
-  // context of the owning thread.  When reading this field, be sure to issue an
-  // atomic_signal_fence (compiler barrier) with acquire semantics after
-  // observing the Active flag.  Likewise, when writing this field, use an
-  // atomic_signal_fence with release semantics prior to setting the Active
-  // flag.  By using these fences, we ensure the flag and field value remain in
-  // sync.
-  RelaxedAtomic<zx_instant_mono_t> timeslice_extension_deadline_{};
-};
 
 // TaskState is responsible for running the task defined by
 // |entry(arg)|, and reporting its value to any joining threads.
@@ -418,6 +219,12 @@ struct Thread : public ChainLockable {
   static constexpr size_t kSchedulerQueueStateSize = 40;
   static constexpr size_t kSchedulerQueueStateAlign = 8;
 
+  // Inline storage size and alignment reserved for the pure-Rust `PreemptionState` (initialized in
+  // Rust and trivially destructible), defined in `//zircon/kernel/kernel/thread/preempt.rs`, which
+  // statically asserts that it matches `ThreadPreemptionStateStorage` in size and alignment.
+  static constexpr size_t kPreemptionStateSize = 24;
+  static constexpr size_t kPreemptionStateAlign = 8;
+
   // Inline storage size and alignment for Rust-owned `Option<MigrateFn>` /
   // `Option<ContextSwitchFn>` (`zr::SendInlineFnMut` with 2-word inline capacity + 1-word static
   // vtable pointer).
@@ -458,10 +265,6 @@ struct Thread : public ChainLockable {
       return rust_thread_current_sleep_relative(delay);
     }
 
-    static PreemptionState& preemption_state() {
-      return Thread::Current::Get()->preemption_state();
-    }
-
     static MemoryAllocationState& memory_allocation_state() {
       return Thread::Current::Get()->memory_allocation_state_;
     }
@@ -493,8 +296,6 @@ struct Thread : public ChainLockable {
   // Accessors for specific flags_ bits.
   bool vcpu() const { return rust_thread_vcpu(this); }
   void set_vcpu(bool value) { rust_thread_set_vcpu(this, value); }
-
-  PreemptionState& preemption_state() { return preemption_state_; }
 
   WaitQueueCollection::ThreadState& wait_queue_state() TA_REQ(get_lock()) {
     return wait_queue_state_;
@@ -599,7 +400,8 @@ struct Thread : public ChainLockable {
   [[maybe_unused]] OpaqueStorage<sizeof(void*), alignof(void*)> owned_wait_queues_
       TA_GUARDED(get_lock());
   TaskState task_state_;
-  PreemptionState preemption_state_;
+  // Rust-owned `PreemptionState` (initialized in Rust and trivially destructible).
+  [[maybe_unused]] OpaqueStorage<kPreemptionStateSize, kPreemptionStateAlign> preemption_state_;
   MemoryAllocationState memory_allocation_state_;
 
   // Must only be accessed by "this" thread; allocated and dropped in Rust.
@@ -634,7 +436,7 @@ struct Thread : public ChainLockable {
 
   // When user_thread_ is set, these values are copied from ThreadDispatcher and
   // its parent ProcessDispatcher. Kernel threads maintain an independent tid.
-  ktl::atomic<zx_koid_t> tid_{KernelObjectId::Generate()};
+  ktl::atomic<zx_koid_t> tid_{ZX_KOID_INVALID};
   ktl::atomic<zx_koid_t> pid_{ZX_KOID_INVALID};
 
   // Architecture-specific stuff (owned by Rust; only accessed from C++ via offsetof in
@@ -716,8 +518,7 @@ struct Thread : public ChainLockable {
   //
   // It can only be accessed by the thread's current CPU. Hence, preemption must
   // be disabled while accessing it.
-  [[maybe_unused]] ThreadStallState memory_stall_state_ TA_GUARDED(preempt_disabled_token) =
-      ThreadStallState::IgnoredKernelOnly;
+  [[maybe_unused]] ThreadStallState memory_stall_state_ = ThreadStallState::IgnoredKernelOnly;
   // LINT.ThenChange(
   //   //zircon/kernel/kernel/thread/mod.rs:ThreadLayout,
   //   //zircon/kernel/include/kernel/thread_layout.h:ThreadLayout,
@@ -761,11 +562,6 @@ inline WaitQueueCollection::Key WaitQueueCollection::BlockedThreadTreeTraits::Ge
 inline fbl::WAVLTreeNodeState<Thread*>& WaitQueueCollection::BlockedThreadTreeTraits::node_state(
     Thread& thread) TA_NO_THREAD_SAFETY_ANALYSIS {
   return thread.wait_queue_state().blocked_threads_tree_node_;
-}
-
-inline void PreemptionState::AssertCapabilityHeld(
-    concurrent::CapabilityToken<PreemptionState>::TagType) {
-  DEBUG_ASSERT(Thread::Current::preemption_state().PreemptIsEnabled() == false);
 }
 
 #endif  // ZIRCON_KERNEL_INCLUDE_KERNEL_THREAD_H_
