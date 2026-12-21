@@ -581,8 +581,8 @@ pub struct ThreadLockTarget {
     tag: CltTag,
 }
 
-/// A thread's lock, held with interrupts disabled until the guard is dropped: the
-/// `SingleChainLockGuard{IrqSaveOption, thread->get_lock(), tag}` that a C++ scope would hold.
+/// A thread's lock, held with interrupts disabled until the guard is dropped, backed by a
+/// `SingleChainLockGuard` using [`IrqSave`].
 ///
 /// Acquire via [`thread_lock_guard!`], which declares the hidden stack slot and guard together in
 /// the caller's lexical scope so the slot cannot be overwritten or outlived and the guard cannot

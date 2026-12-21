@@ -852,7 +852,11 @@ mod tests {
             })
         }
 
-        fn on_finalized(contention_start_ticks: i64, callsite_info: Self::CallsiteInfo) {
+        fn on_finalized(
+            _transaction: &ChainLockTransaction,
+            contention_start_ticks: i64,
+            callsite_info: Self::CallsiteInfo,
+        ) {
             LAST_CONTENTION_START_TICKS.with(|cell| cell.set(contention_start_ticks));
             LAST_CALLSITE_INFO.with(|cell| cell.set(callsite_info));
         }
@@ -929,13 +933,18 @@ mod tests {
         }
     }
 
-    impl StateSaver<ChainLockTransaction> for TestStateSaver {
+    // SAFETY: `TestHooks` backs `active()` with `std::thread_local!`, which has no extra
+    // execution-context isolation preconditions on the current thread, and `relax` neither
+    // unregisters `transaction` nor moves execution off the current thread.
+    unsafe impl StateSaver<ChainLockTransaction> for TestStateSaver {
         fn relax(&mut self, _transaction: &ChainLockTransaction) {
             thread::yield_now();
         }
     }
 
-    impl StateOption<ChainLockTransaction> for Options {
+    // SAFETY: `TestHooks` backs `active()` with `std::thread_local!` and requires no additional
+    // execution-context isolation preconditions; `save_state` only updates `ACTIVE_OPTION`.
+    unsafe impl StateOption<ChainLockTransaction> for Options {
         type Saver = TestStateSaver;
 
         fn save_state(&self) -> Self::Saver {

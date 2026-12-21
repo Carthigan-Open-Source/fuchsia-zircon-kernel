@@ -19,19 +19,9 @@
 #include <kernel/spinlock.h>
 #include <kernel/stats.h>
 #include <kernel/thread.h>
-#include <ktl/atomic.h>
 #include <ktl/type_traits.h>
 #include <ktl/utility.h>
 #include <vm/page_state.h>
-
-struct percpu;
-
-// TODO(https://fxbug.dev/575987745): Remove these transitional FFI declarations once all C++
-// callers of `struct percpu` are migrated to Rust.
-extern "C" {
-extern size_t rust_percpu_processor_count;
-extern percpu** rust_percpu_processor_index;
-}
 
 struct percpu {
  private:
@@ -111,21 +101,16 @@ struct percpu {
 #endif
 
   // The state of the currently active chain-lock transaction if any, nullptr
-  // otherwise. Owned and typed as `AtomicPtr<ChainLockTransaction>` by Rust
-  // `PerCpu`; C++ `ChainLockTransaction` accesses this slot via
-  // `ktl::atomic_ref<void*>` and only ever stores a `ChainLockTransaction*` or
-  // nullptr.
+  // otherwise (owned by Rust `PerCpu`).
   //
   // This field and chain_lock_conflict_id are written by this CPU on every
   // chain-lock transaction, while other CPUs take scheduler.queue_lock_ and
   // touch the rest of |scheduler| under it.  Start a new cache line here so
   // that none of |scheduler| shares a line with them.  See AssertLayout.
-  __CPU_ALIGN void* active_cl_transaction{nullptr};
+  [[maybe_unused]] __CPU_ALIGN OpaqueStorage<sizeof(void*), alignof(void*)> active_cl_transaction;
 
-  // The chainlock conflict ID generator for this CPU.  This field is used by
-  // threads to know when to retry a ChainLockTransaction when a conflict is
-  // encountered.  See lib/kconcurrent for more details.
-  ktl::atomic<uint64_t> chain_lock_conflict_id{1};
+  // The chainlock conflict ID generator for this CPU (owned by Rust `PerCpu`).
+  [[maybe_unused]] OpaqueStorage<sizeof(uint64_t), alignof(uint64_t)> chain_lock_conflict_id;
 
   // guest entry/exit statistics
   guest_stats gstats = {};
@@ -180,20 +165,8 @@ struct percpu {
   // Per-CPU line and flush staging buffers for kernel stdout (owned by Rust `PerCpu`).
   [[maybe_unused]] OpaqueStorage<kStdoutStateSize, kStdoutStateAlign> stdout_state;
 
-  // Returns a reference to the percpu instance for given CPU number.
-  static percpu& Get(cpu_num_t cpu_num) {
-    DEBUG_ASSERT(cpu_num < processor_count());
-    return *ktl::atomic_ref<percpu**>(rust_percpu_processor_index)
-                .load(ktl::memory_order_relaxed)[cpu_num];
-  }
-
   // Returns a reference to the percpu instance for the calling CPU.
   static percpu& GetCurrent() { return *arch_get_curr_percpu(); }
-
-  // Returns the number of percpu instances.
-  static size_t processor_count() {
-    return ktl::atomic_ref<size_t>(rust_percpu_processor_count).load(ktl::memory_order_relaxed);
-  }
 
  private:
   // Other CPUs take scheduler.queue_lock_ to wake threads onto this CPU and to

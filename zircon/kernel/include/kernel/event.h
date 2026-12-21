@@ -8,6 +8,7 @@
 #ifndef ZIRCON_KERNEL_INCLUDE_KERNEL_EVENT_H_
 #define ZIRCON_KERNEL_INCLUDE_KERNEL_EVENT_H_
 
+#include <lib/zircon-internal/thread_annotations.h>
 #include <limits.h>
 #include <stdint.h>
 #include <zircon/types.h>

@@ -461,8 +461,8 @@ mod preempt_disable_tests {
         unsafe { t.resume() };
         loop {
             r#yield();
-            // SAFETY: `t` has not been joined yet.  (`is_blocked` checks the scheduler state
-            // under `t`'s lock, as the C++ `SingleChainLockGuard` scope does.)
+            // SAFETY: `t` has not been joined yet. (`is_blocked` checks the scheduler state under
+            // `t`'s lock via `SingleChainLockGuard`.)
             if args.started.load(Ordering::SeqCst) && unsafe { t.is_blocked() } {
                 break;
             }

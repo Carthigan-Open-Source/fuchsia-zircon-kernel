@@ -1035,7 +1035,7 @@ unsafe fn scheduler_get(cpu: CpuNum) -> *mut Scheduler {
     core::ptr::from_ref(&unsafe { PerCpu::get(cpu) }.scheduler).cast_mut()
 }
 
-/// Returns the statistics of `cpu` (`&percpu::Get(cpu).stats`).
+/// Returns the statistics of `cpu` (`PerCpu::get(cpu).stats`).
 ///
 /// # Safety
 /// `(cpu as usize) < PerCpu::processor_count()`.

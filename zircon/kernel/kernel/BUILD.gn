@@ -34,7 +34,7 @@ source_set("kernel") {
     "//zircon/kernel/lib/heap",
     "//zircon/kernel/lib/init",
     "//zircon/kernel/lib/jtrace",
-    "//zircon/kernel/lib/kconcurrent",
+    "//zircon/kernel/lib/kconcurrent:headers",
     "//zircon/kernel/lib/ktl",
     "//zircon/kernel/lib/libc",
     "//zircon/kernel/lib/page",
@@ -93,8 +93,6 @@ kernel_bindgen_crate("percpu-bindings") {
   type_allowlist = [
     "percpu",
     "OpaqueStorage",
-    "ktl::atomic",
-    "std::atomic",
     "guest_stats",
     "Scheduler",
     "vm_page_counts",
@@ -104,8 +102,6 @@ kernel_bindgen_crate("percpu-bindings") {
   opaque_types = [
     "OpaqueStorage",
     "Scheduler",
-    "ktl::atomic",
-    "std::atomic",
     "vm_page_counts",
   ]
   additional_bindgen_flags = [ "--no-recursive-allowlist" ]

@@ -149,8 +149,9 @@ pub struct PerCpu {
     _cl_align: crate::arch_rs::CpuAlignMarker,
     /// The state of the currently active chain-lock transaction if any, null
     /// otherwise.
-    // Safety invariant: Either null or points to a live, stack-pinned `ChainLockTransaction`
-    // registered on this CPU with interrupts disabled and no mutable aliases.
+    // Safety invariant: Either null or properly aligned, dereferenceable, and points to a live,
+    // initialized, stack-pinned `ChainLockTransaction` registered on this CPU with interrupts
+    // disabled and no mutable aliases.
     active_cl_transaction: AtomicPtr<ChainLockTransaction>,
     /// The chainlock conflict ID generator for this CPU.  This field is used by
     /// threads to know when to retry a ChainLockTransaction when a conflict is
@@ -258,24 +259,12 @@ static BOOT_INDEX: BootIndexStorage = BootIndexStorage(UnsafeCell::new(BOOT_PROC
 ///
 /// `Ordering::Relaxed` suffices for reads and writes because `PROCESSOR_INDEX` is updated once on
 /// CPU 0 before secondary CPUs are started, so SMP bring-up establishes cross-CPU happens-before.
-// TODO(https://fxbug.dev/575987745): Remove `export_name` once all C++ callers of `percpu::Get`
-// are migrated to Rust.
-// SAFETY: `rust_percpu_processor_index` is uniquely defined here with pointer layout and alignment
-// matching `extern "C" percpu** rust_percpu_processor_index` accessed via `ktl::atomic_ref` in
-// `<kernel/percpu.h>`.
-#[unsafe(export_name = "rust_percpu_processor_index")]
 static PROCESSOR_INDEX: AtomicPtr<*mut PerCpu> = AtomicPtr::new(BOOT_INDEX.0.get());
 
 /// Number of percpu entries.
 ///
 /// `Ordering::Relaxed` suffices for reads and writes because `PROCESSOR_COUNT` is updated once on
 /// CPU 0 before secondary CPUs are started, so SMP bring-up establishes cross-CPU happens-before.
-// TODO(https://fxbug.dev/575987745): Remove `export_name` once all C++ callers of
-// `percpu::processor_count` are migrated to Rust.
-// SAFETY: `rust_percpu_processor_count` is uniquely defined here with `usize` layout and alignment
-// matching `extern "C" size_t rust_percpu_processor_count` accessed via `ktl::atomic_ref` in
-// `<kernel/percpu.h>`.
-#[unsafe(export_name = "rust_percpu_processor_count")]
 static PROCESSOR_COUNT: AtomicUsize = AtomicUsize::new(1);
 
 zr::static_assert!(
@@ -620,10 +609,10 @@ impl PerCpu {
     /// # Safety-usable invariant
     ///
     /// When `self` is the current CPU's [`PerCpu`] instance and interrupts are disabled on the
-    /// current CPU, a non-null return value points to a valid, initialized, stack-pinned
-    /// [`ChainLockTransaction`] owned by the current execution context that remains live and free
-    /// of mutable aliases while interrupts remain disabled and until unregistered (via
-    /// [`Self::set_active_cl_transaction`] or C++ `ChainLockTransaction::SetActive`).
+    /// current CPU, a non-null return value is properly aligned, dereferenceable, and points to a
+    /// valid, initialized, stack-pinned [`ChainLockTransaction`] owned by the current execution
+    /// context that remains live and free of mutable aliases while interrupts remain disabled and
+    /// until unregistered via [`Self::set_active_cl_transaction`].
     // TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can
     // control atomic coverage counter updates.
     #[coverage(off)]
@@ -642,10 +631,10 @@ impl PerCpu {
     ///
     /// - `self` is the current CPU's [`PerCpu`] instance and interrupts are disabled on the
     ///   current CPU.
-    /// - `ptr` is either null or points to a valid, initialized, stack-pinned
-    ///   [`ChainLockTransaction`] owned by the current execution context that remains valid,
-    ///   pinned, and not mutably aliased (with interrupts disabled) until cleared or replaced by a
-    ///   subsequent call to `set_active_cl_transaction`.
+    /// - `ptr` is either null or properly aligned, dereferenceable, and points to a valid,
+    ///   initialized, stack-pinned [`ChainLockTransaction`] owned by the current execution context
+    ///   that remains valid, pinned, and not mutably aliased (with interrupts disabled) until
+    ///   cleared or replaced by a subsequent call to `set_active_cl_transaction`.
     // TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can
     // control atomic coverage counter updates.
     #[coverage(off)]
