@@ -26,7 +26,6 @@ struct tm {};
 char* asctime(tm*) noexcept;
 clock_t clock() noexcept;
 char* ctime(const time_t*) noexcept;
-double difftime(time_t, time_t) noexcept;
 tm* gmtime(const time_t*) noexcept;
 tm* localtime(const time_t*) noexcept;
 time_t mktime(tm*) noexcept;
