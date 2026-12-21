@@ -22,7 +22,6 @@ source_set("platform") {
     "//zircon/kernel/dev/pdev/hw_watchdog",
     "//zircon/kernel/lib/code-patching:headers",
     "//zircon/kernel/lib/console",
-    "//zircon/kernel/lib/counters",
     "//zircon/kernel/lib/crashlog",
     "//zircon/kernel/lib/debuglog",
     "//zircon/kernel/lib/ktl",

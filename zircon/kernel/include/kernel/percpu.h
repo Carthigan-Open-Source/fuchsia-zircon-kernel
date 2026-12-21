@@ -20,7 +20,6 @@
 #include <kernel/stats.h>
 #include <kernel/thread.h>
 #include <ktl/atomic.h>
-#include <ktl/forward.h>
 #include <ktl/type_traits.h>
 #include <ktl/utility.h>
 #include <vm/page_state.h>
@@ -136,8 +135,8 @@ struct percpu {
   // per cpu idle/power thread (owned by Rust `PerCpu`).
   [[maybe_unused]] OpaqueStorage<kIdlePowerThreadSize, kIdlePowerThreadAlign> idle_power_thread;
 
-  // kernel counters arena
-  int64_t* counters = nullptr;
+  // kernel counters arena (owned by Rust `PerCpu`).
+  [[maybe_unused]] OpaqueStorage<sizeof(int64_t*), alignof(int64_t*)> counters;
 
   // Each cpu maintains a DpcRunner (owned by Rust `PerCpu`).
   [[maybe_unused]] OpaqueStorage<kDpcRunnerSize, kDpcRunnerAlign> dpc_runner;
@@ -194,16 +193,6 @@ struct percpu {
   // Returns the number of percpu instances.
   static size_t processor_count() {
     return ktl::atomic_ref<size_t>(rust_percpu_processor_count).load(ktl::memory_order_relaxed);
-  }
-
-  // Call |Func| once per CPU with each CPU's percpu struct.
-  //
-  // |Func| should accept |cpu_num| and |percpu*|.
-  template <typename Func>
-  static void ForEach(Func&& func) {
-    for (cpu_num_t cpu_num = 0; cpu_num < processor_count(); ++cpu_num) {
-      ktl::forward<Func>(func)(cpu_num, &Get(cpu_num));
-    }
   }
 
  private:

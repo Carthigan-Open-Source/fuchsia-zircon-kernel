@@ -19,7 +19,7 @@ if (is_kernel) {
       "//src/lib/zr",
       "//third_party/rust_crates:bitflags",
       "//third_party/rust_crates:rand",
-      "//zircon/kernel/lib/counters",
+      "//zircon/kernel/lib/counters:counters-rs",
       "//zircon/kernel/lib/debug",
       "//zircon/kernel/lib/instrumentation/asan:asan-rs",
       "//zircon/kernel/lib/ktrace:ktrace-rs",

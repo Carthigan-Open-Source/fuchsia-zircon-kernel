@@ -74,19 +74,19 @@ SECTIONS {
 
   /*
    * The named sections starting with kcountdesc are sorted by name so that
-   * tools can provide binary search lookup for counters::Descriptor::name[]
-   * variables.  This is page-aligned and padded out to page size so it can be
+   * tools can provide binary search lookup for counters::Descriptor::name
+   * entries.  This is page-aligned and padded out to page size so it can be
    * exported as a VMO without exposing any other .rodata contents.
    */
   .kcounter.desc : ALIGN(CONSTANT(MAXPAGESIZE)) {
     PROVIDE_HIDDEN(k_counter_desc_vmo_begin = .);
     *(.kcounter.desc.header)
     ASSERT(. - k_counter_desc_vmo_begin == 16,
-           "lib/counters/counters.cc and kernel.ld mismatch");
+           "lib/counters/src/lib.rs and kernel.ld mismatch");
     QUAD(kcountdesc_end - kcountdesc_begin);
     PROVIDE_HIDDEN(kcountdesc_begin = .);
     ASSERT(kcountdesc_begin - k_counter_desc_vmo_begin == 24,
-           "lib/counters/counters.cc and kernel.ld mismatch");
+           "lib/counters/src/lib.rs and kernel.ld mismatch");
     *(SORT_BY_NAME(kcountdesc.*))
     PROVIDE_HIDDEN(kcountdesc_end = .);
     . = ALIGN(CONSTANT(MAXPAGESIZE));
@@ -249,8 +249,8 @@ SECTIONS {
     PROVIDE_HIDDEN(__bss_start = .);
 
     /*
-     * See kernel/include/lib/counters.h; the KCOUNTER macro defines a
-     * kcounter.NAME array in the .bss.kcounter.NAME section that allocates
+     * See lib/counters/src/lib.rs; the define_kcounter! macro defines a
+     * static array in the .bss.kcounter.NAME section that allocates
      * SMP_MAX_CPUS counter slots.  Here we collect all those together to
      * make up the kcounters_arena contiguous array.  There is no particular
      * reason to sort these, but doing so makes them line up in parallel

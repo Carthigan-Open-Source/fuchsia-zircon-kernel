@@ -21,7 +21,6 @@ static_library("userabi") {
     deps = [
       ":userabi-rs",
       "//zircon/kernel/lib/console",
-      "//zircon/kernel/lib/counters",
       "//zircon/kernel/lib/crashlog",
       "//zircon/kernel/lib/fasttime:headers",
       "//zircon/kernel/lib/init",
@@ -51,6 +50,7 @@ kernel_rust_mod("userabi-rs") {
     "//third_party/rust_crates:zerocopy",
     "//zircon/kernel/bin/rustenv_path",
     "//zircon/kernel/lib/boot-options:boot-options-rs",
+    "//zircon/kernel/lib/counters:counters-rs",
     "//zircon/kernel/lib/debug",
     "//zircon/kernel/lib/libc:rust",
     "//zircon/kernel/lib/page:page-rs",
