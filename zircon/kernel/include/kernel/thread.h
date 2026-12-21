@@ -27,6 +27,7 @@
 #include <kernel/wait.h>
 #include <ktl/array.h>
 #include <ktl/atomic.h>
+#include <ktl/utility.h>
 #include <lockdep/thread_lock_state.h>
 
 class ThreadDispatcher;
@@ -71,7 +72,9 @@ typedef int (*thread_start_routine)(void* arg) [[clang::cfi_unchecked_callee]];
 // TODO: the detached state in Thread::flags_ probably belongs here.
 class TaskState {
  public:
-  TaskState() = default;
+  // `TaskState` is constructed and destroyed exclusively in Rust (`TaskState::init_default`).
+  TaskState() = delete;
+  ~TaskState() = delete;
 
  private:
   // <kernel/thread_layout.h> exposes member offsets to the Rust mirror of this class.
@@ -315,13 +318,6 @@ struct Thread : public ChainLockable {
   bool vcpu() const { return rust_thread_vcpu(this); }
   void set_vcpu(bool value) { rust_thread_set_vcpu(this, value); }
 
-  WaitQueueCollection::ThreadState& wait_queue_state() TA_REQ(get_lock()) {
-    return wait_queue_state_;
-  }
-  const WaitQueueCollection::ThreadState& wait_queue_state() const TA_REQ_SHARED(get_lock()) {
-    return wait_queue_state_;
-  }
-
   // Rules for the aspace_ member.
   //
   // 1) Raw VmAspace pointers held by Thread object are guaranteed to always be
@@ -410,7 +406,7 @@ struct Thread : public ChainLockable {
       TA_GUARDED(get_lock());
   [[maybe_unused]] OpaqueStorage<kSchedulerQueueStateSize, kSchedulerQueueStateAlign>
       scheduler_queue_state_ TA_GUARDED(scheduler_variable_lock_);
-  WaitQueueCollection::ThreadState wait_queue_state_ TA_GUARDED(get_lock());
+  [[maybe_unused]] WaitQueueCollection::ThreadState wait_queue_state_ TA_GUARDED(get_lock());
   // Rust-owned `OwnedWaitQueueList` (`fbl::DoublyLinkedList<NonNull<OwnedWaitQueue>>`),
   // initialized and dropped in Rust.
   [[maybe_unused]] OpaqueStorage<sizeof(void*), alignof(void*)> owned_wait_queues_
@@ -553,32 +549,5 @@ struct iframe_t;
 // Call the arch-specific signal handler. No DeferredDeleteScope may be active on the calling
 // thread: signal handling installs its own and can leave the kernel stack without unwinding.
 extern "C" void arch_iframe_process_pending_signals(iframe_t* iframe);
-
-////////////////////////////////////////////////////////////////////////////////
-//
-// Here and below, we need to deal with static analysis.  Right now, we need to
-// disable static analysis while we figure it out.
-//
-////////////////////////////////////////////////////////////////////////////////
-
-// WaitQueue collection trait implementations.  While typically these would be
-// implemented in-band in the trait class itself, these definitions must come
-// last, after the definition Thread.  This is because the traits (defined in
-// WaitQueueCollection) need to understand the layout of Thread in order to be
-// able to access both scheduler state and wait queue state variables.
-inline WaitQueueCollection::Key WaitQueueCollection::BlockedThreadTreeTraits::GetKey(
-    const Thread& thread) TA_NO_THREAD_SAFETY_ANALYSIS {
-  // TODO(johngro): consider extending FBL to support a "MultiWAVLTree"
-  // implementation which would allow for nodes with identical keys, breaking
-  // ties (under the hood) using pointer value.  This way, we would not need to
-  // manifest our own pointer in GetKey or in our key type.
-  return {thread.wait_queue_state().blocked_threads_tree_sort_key_,
-          reinterpret_cast<uintptr_t>(&thread)};
-}
-
-inline fbl::WAVLTreeNodeState<Thread*>& WaitQueueCollection::BlockedThreadTreeTraits::node_state(
-    Thread& thread) TA_NO_THREAD_SAFETY_ANALYSIS {
-  return thread.wait_queue_state().blocked_threads_tree_node_;
-}
 
 #endif  // ZIRCON_KERNEL_INCLUDE_KERNEL_THREAD_H_

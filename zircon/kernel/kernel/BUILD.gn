@@ -11,11 +11,7 @@ import("//zircon/kernel/kernel_rust_mod.gni")
 source_set("kernel") {
   public_deps = [ ":headers" ]
 
-  sources = [
-    "thread_ffi.cc",
-    "wait.cc",
-    "wait_ffi.cc",
-  ]
+  sources = [ "thread_ffi.cc" ]
 
   deps = [
     "//sdk/lib/fit",
@@ -74,51 +70,31 @@ kernel_bindgen_crate("thread-layout-bindings") {
 }
 
 kernel_bindgen_crate("wait-queue-bindings") {
-  visibility = [ "//zircon/kernel/*" ]
+  visibility = [ ":*" ]
   headers = [ "//zircon/kernel/include/kernel/wait.h" ]
   non_rust_deps = [ ":kernel" ]
   cpp = true
 
   notice_year = 2026
   type_allowlist = [
-    "Interruptible",
     "OpaqueStorage",
     "WaitQueueCollection",
     "WaitQueueCollection::ThreadState",
-    "WaitQueueCollection_ThreadState",
     "WaitQueueBase",
     "WaitQueue",
   ]
-  var_allowlist = [ "WaitQueue_kMagic" ]
   opaque_types = [ "OpaqueStorage" ]
-  rustified_enum = [ "Interruptible" ]
   type_blocklist = [
-    "Thread",
-    "WaitQueueCollection_BlockedThreadTreeTraits",
-    "WaitQueueCollection_PrimaryKey",
-    "WaitQueueCollection_Key",
-    "WaitQueueBase_.*",
-    "WaitQueue_.*",
     "zx_duration_mono_t",
     "zx_instant_mono_t",
     "zx_status_t",
   ]
-  function_blocklist = [
-    "WaitQueueCollection_.*",
-    "WaitQueueBase_.*",
-    "WaitQueue_.*",
-  ]
+  function_blocklist = [ ".*" ]
   additional_bindgen_flags = [ "--no-recursive-allowlist" ]
   deps = [ "//sdk/rust/zx-types" ]
-  expect_lints = [
-    "non_camel_case_types",
-    "non_upper_case_globals",
-  ]
   raw_lines = [
     "#![no_std]",
     "pub use zx_types::{zx_duration_mono_t, zx_instant_mono_t, zx_status_t};",
-    "pub use zx_types::zx_instant_mono_t as WaitQueueCollection_PrimaryKey;",
-    "pub type Thread = core::ffi::c_void;",
   ]
 }
 
