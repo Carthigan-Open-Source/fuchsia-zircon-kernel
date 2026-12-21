@@ -326,7 +326,7 @@ impl Drop for RootJobObserver {
 #[cfg(ktest)]
 #[unittest::suite(name = "root_job_observer")]
 mod tests {
-    use core::sync::atomic::{AtomicU32, Ordering};
+    use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
     use fbl::RefPtr;
     use unittest::expect_true;
     use zx_status::Status;
@@ -398,14 +398,18 @@ mod tests {
     #[test]
     fn test_create_destroy() {
         pin_init::stack_pin_init!(let event = Event::init_unsignaled());
+        let event = event.into_ref();
         let root_job = JobDispatcher::create_root_job();
-        let event_ptr = SendPtr(event.as_raw());
+        let event_ptr = SendPtr(core::ptr::from_ref(&*event));
 
         // Create and destroy the root job observer.
         let observer = RootJobObserver::new_with_callback(root_job, None, move || {
             let event_ptr = event_ptr;
-            // SAFETY: `event_ptr` points to the pinned `event` on the caller's stack frame.
-            let evt = unsafe { Event::from_raw_ref(event_ptr.get()) };
+            // SAFETY: `event_ptr` is non-null, aligned, and points to the pinned `event` on the
+            // caller's stack frame. `observer` is declared after `event`, so
+            // `RootJobObserver::drop` unregisters this callback under `root_job`'s lock before
+            // `event` drops, and no `&mut Event` is created while `observer` is live.
+            let evt = unsafe { &*event_ptr.get() };
             evt.signal();
         });
         expect_true!(observer.is_ok());
@@ -418,15 +422,19 @@ mod tests {
     #[test]
     fn test_callback_fires_on_root_job_death() {
         pin_init::stack_pin_init!(let event = Event::init_unsignaled());
+        let event = event.into_ref();
         // Create the root job with a child process, and start watching it.
         let root_job = JobDispatcher::create_root_job();
         let _child_process = create_process(root_job.clone());
-        let event_ptr = SendPtr(event.as_raw());
+        let event_ptr = SendPtr(core::ptr::from_ref(&*event));
 
         let observer = RootJobObserver::new_with_callback(root_job.clone(), None, move || {
             let event_ptr = event_ptr;
-            // SAFETY: `event_ptr` points to the pinned `event` on the caller's stack frame.
-            let evt = unsafe { Event::from_raw_ref(event_ptr.get()) };
+            // SAFETY: `event_ptr` is non-null, aligned, and points to the pinned `event` on the
+            // caller's stack frame. `observer` is declared after `event`, so
+            // `RootJobObserver::drop` unregisters this callback under `root_job`'s lock before
+            // `event` drops, and no `&mut Event` is created while `observer` is live.
+            let evt = unsafe { &*event_ptr.get() };
             evt.signal();
         });
         expect_true!(observer.is_ok());
@@ -446,25 +454,46 @@ mod tests {
     #[test]
     fn test_children_already_dead_when_callback_fires() {
         pin_init::stack_pin_init!(let event = Event::init_unsignaled());
+        let event = event.into_ref();
         // Create a new root job, containing a process and a thread.
         let root_job = JobDispatcher::create_root_job();
         let child_process = create_process(root_job.clone());
         let child_thread = create_thread(child_process.dispatcher().clone());
 
-        let event_ptr = SendPtr(event.as_raw());
+        // The callback runs under the job lock, so it records its checks here instead of
+        // panicking; they are verified after the callback fires.
+        let proc_dead = AtomicBool::new(false);
+        let thread_dead = AtomicBool::new(false);
+
+        let event_ptr = SendPtr(core::ptr::from_ref(&*event));
         let proc_ptr = SendPtr(RefPtr::as_ptr(child_process.dispatcher()));
         let thread_ptr = SendPtr(RefPtr::as_ptr(child_thread.dispatcher()));
+        let proc_dead_ptr = SendPtr(core::ptr::from_ref(&proc_dead));
+        let thread_dead_ptr = SendPtr(core::ptr::from_ref(&thread_dead));
 
         // Create a root job observer. The callback ensures that the child process and thread are
         // both dead when it fires.
         let observer = RootJobObserver::new_with_callback(root_job.clone(), None, move || {
-            // SAFETY: pointers are valid for the test duration.
-            unsafe {
-                assert!((*proc_ptr.get()).process_state() == ProcessState::Dead);
-                assert!((*thread_ptr.get()).is_dying_or_dead());
-                let evt = Event::from_raw_ref(event_ptr.get());
-                evt.signal();
-            }
+            // SAFETY: `proc_ptr`, `thread_ptr`, `event_ptr`, `proc_dead_ptr`, and
+            // `thread_dead_ptr` are non-null, aligned pointers to the live `child_process`,
+            // `child_thread`, pinned `event`, `proc_dead`, and `thread_dead` owned by the test
+            // frame. `observer` is declared after all of them, so `RootJobObserver::drop`
+            // unregisters this callback under `root_job`'s lock before any of them drop, and no
+            // `&mut` references to them exist while `observer` is live.
+            let (proc, thread, evt, proc_dead, thread_dead) = unsafe {
+                (
+                    &*proc_ptr.get(),
+                    &*thread_ptr.get(),
+                    &*event_ptr.get(),
+                    &*proc_dead_ptr.get(),
+                    &*thread_dead_ptr.get(),
+                )
+            };
+            // Relaxed suffices: `evt.signal()` and the test's wait synchronize through the
+            // event's wait queue lock.
+            proc_dead.store(proc.process_state() == ProcessState::Dead, Ordering::Relaxed);
+            thread_dead.store(thread.is_dying_or_dead(), Ordering::Relaxed);
+            evt.signal();
         });
         expect_true!(observer.is_ok());
 
@@ -477,32 +506,56 @@ mod tests {
 
         // Wait for the callback to fire.
         expect_true!(event.wait_infinite().is_ok());
+        expect_true!(proc_dead.load(Ordering::Relaxed));
+        expect_true!(thread_dead.load(Ordering::Relaxed));
     }
 
     /// Ensure the callback fires when the root job has no children, even if not killed.
     #[test]
     fn test_callback_fires_when_no_children() {
         pin_init::stack_pin_init!(let event = Event::init_unsignaled());
+        let event = event.into_ref();
         // Create a new root job, containing a process and a thread.
         let root_job = JobDispatcher::create_root_job();
         let child_process = create_process(root_job.clone());
         let child_thread = create_thread(child_process.dispatcher().clone());
 
-        let event_ptr = SendPtr(event.as_raw());
+        // The callback runs under the job lock, so it records its checks here instead of
+        // panicking; they are verified after the callback fires.
+        let proc_dead = AtomicBool::new(false);
+        let thread_dead = AtomicBool::new(false);
+
+        let event_ptr = SendPtr(core::ptr::from_ref(&*event));
         let proc_ptr = SendPtr(RefPtr::as_ptr(child_process.dispatcher()));
         let thread_ptr = SendPtr(RefPtr::as_ptr(child_thread.dispatcher()));
+        let proc_dead_ptr = SendPtr(core::ptr::from_ref(&proc_dead));
+        let thread_dead_ptr = SendPtr(core::ptr::from_ref(&thread_dead));
 
         // Create a root job observer. The callback ensures that the child process and thread are
         // both dead when it fires.
         let observer = RootJobObserver::new_with_callback(root_job, None, move || {
             let (event_ptr, proc_ptr, thread_ptr) = (event_ptr, proc_ptr, thread_ptr);
-            // SAFETY: `event_ptr` points to the pinned `event` on the caller's stack frame.
-            unsafe {
-                assert!((*proc_ptr.get()).process_state() == ProcessState::Dead);
-                assert!((*thread_ptr.get()).is_dying_or_dead());
-                let evt = Event::from_raw_ref(event_ptr.get());
-                evt.signal();
-            }
+            let (proc_dead_ptr, thread_dead_ptr) = (proc_dead_ptr, thread_dead_ptr);
+            // SAFETY: `proc_ptr`, `thread_ptr`, `event_ptr`, `proc_dead_ptr`, and
+            // `thread_dead_ptr` are non-null, aligned pointers to the live `child_process`,
+            // `child_thread`, pinned `event`, `proc_dead`, and `thread_dead` owned by the test
+            // frame. `observer` is declared after all of them, so `RootJobObserver::drop`
+            // unregisters this callback under `root_job`'s lock before any of them drop, and no
+            // `&mut` references to them exist while `observer` is live.
+            let (proc, thread, evt, proc_dead, thread_dead) = unsafe {
+                (
+                    &*proc_ptr.get(),
+                    &*thread_ptr.get(),
+                    &*event_ptr.get(),
+                    &*proc_dead_ptr.get(),
+                    &*thread_dead_ptr.get(),
+                )
+            };
+            // Relaxed suffices: `evt.signal()` and the test's wait synchronize through the
+            // event's wait queue lock.
+            proc_dead.store(proc.process_state() == ProcessState::Dead, Ordering::Relaxed);
+            thread_dead.store(thread.is_dying_or_dead(), Ordering::Relaxed);
+            evt.signal();
         });
         expect_true!(observer.is_ok());
 
@@ -515,6 +568,8 @@ mod tests {
 
         // Ensure the callback fires.
         expect_true!(event.wait_infinite().is_ok());
+        expect_true!(proc_dead.load(Ordering::Relaxed));
+        expect_true!(thread_dead.load(Ordering::Relaxed));
     }
 
     /// Ensure that it's safe for multiple observers to observe termination of a root job.

@@ -27,7 +27,6 @@ pub enum SlackMode {
 }
 
 /// TimerSlack specifies how much a timer or event is allowed to deviate from its deadline.
-#[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TimerSlack {
     amount: DurationUnknown,
@@ -68,7 +67,6 @@ impl TimerSlack {
 /// TODO(https://fxbug.dev/319935985): The fact that this class does not encapsulate the timeline
 /// the deadline is on is a footgun. Callers should be careful when passing deadlines around to
 /// ensure that the proper timeline is always used.
-#[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Deadline {
     when: InstantUnknown,
@@ -134,17 +132,6 @@ impl Deadline {
         }
     }
 }
-
-zr::static_assert!(core::mem::size_of::<SlackMode>() == 4);
-zr::static_assert!(core::mem::align_of::<SlackMode>() == 4);
-zr::static_assert!(core::mem::size_of::<TimerSlack>() == 16);
-zr::static_assert!(core::mem::align_of::<TimerSlack>() == 8);
-zr::static_assert!(core::mem::offset_of!(TimerSlack, amount) == 0);
-zr::static_assert!(core::mem::offset_of!(TimerSlack, mode) == 8);
-zr::static_assert!(core::mem::size_of::<Deadline>() == 24);
-zr::static_assert!(core::mem::align_of::<Deadline>() == 8);
-zr::static_assert!(core::mem::offset_of!(Deadline, when) == 0);
-zr::static_assert!(core::mem::offset_of!(Deadline, slack) == 8);
 
 /// Unit tests for [`Deadline`].
 #[cfg(ktest)]

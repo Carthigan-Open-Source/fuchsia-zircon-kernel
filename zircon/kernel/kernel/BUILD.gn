@@ -48,34 +48,6 @@ library_headers("headers") {
   headers = []
 }
 
-kernel_bindgen_crate("event-bindings") {
-  visibility = [ ":*" ]
-  headers = [ "//zircon/kernel/include/kernel/event_layout.h" ]
-  non_rust_deps = [ ":kernel" ]
-  cpp = true
-
-  notice_year = 2026
-
-  # Layout contract only: the opaque `Event`/`AutounsignalEvent` types and the
-  # `EventLayout` constants the Rust `Event` asserts its layout against.
-  function_blocklist = [ ".*" ]
-  var_allowlist = [ "EventLayout_k.*" ]
-  type_allowlist = [
-    "Event",
-    "AutounsignalEvent",
-  ]
-  opaque_types = [
-    "Event",
-    "AutounsignalEvent",
-  ]
-  additional_bindgen_flags = [ "--no-recursive-allowlist" ]
-  expect_lints = [
-    "non_camel_case_types",
-    "non_upper_case_globals",
-  ]
-  raw_lines = [ "#![no_std]" ]
-}
-
 kernel_bindgen_crate("thread-layout-bindings") {
   visibility = [ "//zircon/kernel/*" ]
   headers = [ "//zircon/kernel/include/kernel/thread_layout.h" ]
@@ -262,7 +234,6 @@ kernel_rust_mod("kernel-rs") {
     "wait_queue.rs",
   ]
   deps = [
-    ":event-bindings",
     ":mutex-bindings",
     ":thread-layout-bindings",
     ":wait-queue-bindings",
