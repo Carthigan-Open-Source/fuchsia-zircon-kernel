@@ -158,8 +158,9 @@ mod acpi_lite_zircon_tests {
         expect_true!(reader.phys_to_slice(1, 0).is_err());
 
         static TEST_TOKEN: u64 = 0xabcd_1234_dead_beef;
-        let paddr =
-            crate::vm::vm::vaddr_to_paddr(&TEST_TOKEN as *const u64 as *const core::ffi::c_void);
+        let paddr = crate::vm::vm::vaddr_to_paddr(crate::kernel::types::VAddr(
+            core::ptr::from_ref(&TEST_TOKEN).addr(),
+        ));
         if paddr.0 != 0 {
             let res = reader.phys_to_slice(paddr.0, core::mem::size_of::<u64>());
             assert_true!(res.is_ok());

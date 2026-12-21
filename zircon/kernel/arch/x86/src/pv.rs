@@ -13,6 +13,7 @@ use super::feature::{
 use super::platform_access::MsrAccess;
 use super::registers::{X86_MSR_KVM_PV_EOI_EN, X86_MSR_KVM_PV_EOI_EN_ENABLE};
 use crate::arch_rs as arch;
+use crate::kernel::types::VAddr;
 use crate::vm::{page_state, physmap, pmm, vm};
 use core::ptr;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -161,7 +162,7 @@ impl PvEoi {
         debug_assert!(!self.enabled.load(Ordering::Relaxed));
         debug_assert!(self.state_paddr.load(Ordering::Relaxed) == 0);
 
-        let va = (&self.state as *const AtomicU64).cast::<core::ffi::c_void>();
+        let va = VAddr(ptr::from_ref(&self.state).addr());
         let paddr = vm::vaddr_to_paddr(va).0;
         debug_assert!(paddr != 0);
         debug_assert!(paddr.is_multiple_of(core::mem::align_of::<AtomicU64>()));

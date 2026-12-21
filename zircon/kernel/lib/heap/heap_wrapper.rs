@@ -15,6 +15,7 @@ use crate::arch_rs::blocking_disallowed as arch_blocking_disallowed;
 #[cfg(kernel_memory_profiler)]
 use crate::kernel::thread::current_get_backtrace;
 use crate::kernel::thread::current_memory_allocation_state_is_enabled;
+use crate::kernel::types::VAddr;
 use crate::top::debug::return_address;
 use crate::virtual_alloc::VirtualAlloc;
 use crate::vm::page::VmPageDoublyLinkedList;
@@ -692,7 +693,7 @@ pub unsafe fn heap_page_free(ptr: *mut c_void, mut pages: usize) {
         stack_pin_init!(let list = VmPageDoublyLinkedList::new());
 
         while pages > 0 {
-            if let Some(p) = pmm::paddr_to_vm_page(vaddr_to_paddr(cur.cast())) {
+            if let Some(p) = pmm::paddr_to_vm_page(vaddr_to_paddr(VAddr(cur.addr()))) {
                 debug_assert!(p.state() == VmPageState::HEAP);
                 // SAFETY: `p` is a valid `vm_page_t` in the PMM arena.
                 debug_assert!(!unsafe { p.as_non_null().as_ref() }.get_node().in_container());

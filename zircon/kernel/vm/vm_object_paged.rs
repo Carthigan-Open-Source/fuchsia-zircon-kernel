@@ -1156,7 +1156,7 @@ impl VmObjectPaged {
             // If the setup of the kernel's address space changes so that the
             // pages are attached to a kernel VMO, this will need to change.
 
-            let start_paddr = vaddr_to_paddr(data.as_ptr().cast());
+            let start_paddr = vaddr_to_paddr(VAddr(data.addr().get()));
             assert!(start_paddr.0 != 0);
             let end_paddr = start_paddr.0.wrapping_add(size);
 

@@ -19,7 +19,7 @@ use crate::arch_rs::vm::is_kernel_address;
 use crate::kernel::types::{PAddr, VAddr};
 use boot_options::BootOptions;
 use core::cell::UnsafeCell;
-use core::ffi::{c_char, c_void};
+use core::ffi::c_char;
 use core::hint;
 use core::mem::ManuallyDrop;
 use core::pin::Pin;
@@ -435,20 +435,20 @@ pub(crate) unsafe fn vm_end_handoff() {
 }
 
 /// Virtual to physical for kernel addresses.
-pub fn vaddr_to_paddr(va: *const c_void) -> PAddr {
-    if is_physmap_addr(VAddr(va.addr())) {
-        return physmap_to_paddr(VAddr(va.addr()));
+pub fn vaddr_to_paddr(va: VAddr) -> PAddr {
+    if is_physmap_addr(va) {
+        return physmap_to_paddr(va);
     }
 
     // It doesn't make sense to be calling this on a non-kernel address, since we would otherwise
     // be querying some 'random' active user address space, which is unlikely to be what the caller
     // wants.
-    if !is_kernel_address(va.addr()) {
+    if !is_kernel_address(va.0) {
         hint::cold_path();
         return PAddr(0);
     }
 
-    let Ok((pa, _)) = VmAspace::kernel_aspace().arch_aspace().query(va.addr()) else {
+    let Ok((pa, _)) = VmAspace::kernel_aspace().arch_aspace().query(va.0) else {
         hint::cold_path();
         return PAddr(0);
     };
