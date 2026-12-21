@@ -36,7 +36,6 @@ source_set("kernel") {
     "//zircon/kernel/lib/page",
     "//zircon/kernel/lib/userabi",
     "//zircon/kernel/object",
-    "//zircon/kernel/vm",
     "//zircon/system/ulib/affine",
     "//zircon/system/ulib/explicit-memory",
     "//zircon/system/ulib/zircon-internal",

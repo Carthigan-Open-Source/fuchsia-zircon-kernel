@@ -223,13 +223,14 @@ fn unmap(stack: &Stack, map: &mut Mapping) -> Result<(), Status> {
 }
 
 /// Holds the relevant metadata and pointers for an individual mapping.
-#[repr(C)]
+#[repr(transparent)]
 #[derive(Default)]
 struct Mapping {
     vmar: Option<RefPtr<VmAddressRegion>>,
 }
 
-// Must match `KernelStack::Mapping` in <vm/kstack.h>.
+// Each mapping slot occupies one pointer word, matching `Thread::kKernelStackSize` in
+// `<kernel/thread.h>`.
 zr::static_assert!(size_of::<Mapping>() == size_of::<*const c_void>());
 zr::static_assert!(align_of::<Mapping>() == align_of::<*const c_void>());
 
@@ -274,7 +275,7 @@ impl Mapping {
 /// A kernel stack object is not valid until init() has been successfully
 /// called.
 ///
-/// Its layout is shared with `KernelStack` in <vm/kstack.h>.
+/// Its size and alignment match `Thread::stack_` in `<kernel/thread.h>`.
 #[repr(C)]
 #[derive(Default)]
 pub struct KernelStack {

@@ -28,7 +28,6 @@
 #include <ktl/array.h>
 #include <ktl/atomic.h>
 #include <lockdep/thread_lock_state.h>
-#include <vm/kstack.h>
 
 class ThreadDispatcher;
 class VmAspace;
@@ -231,6 +230,25 @@ struct Thread : public ChainLockable {
   static constexpr size_t kCallbackSize = 3 * sizeof(void*);
   static constexpr size_t kCallbackAlign = alignof(void*);
 
+  // Inline storage size and alignment for Rust-owned `KernelStack` (`vm/kstack.rs`), which holds
+  // one `Option<RefPtr<VmAddressRegion>>` per enabled stack (main, plus unsafe under SafeStack or
+  // shadow call under ShadowCallStack).
+#if __has_feature(safe_stack)
+#ifndef __x86_64__
+#error "SafeStack in kernel supported only for x86; use ShadowCallStack"
+#endif
+#endif
+  static constexpr size_t kKernelStackSize = (1
+#if __has_feature(safe_stack)
+                                              + 1
+#endif
+#if __has_feature(shadow_call_stack)
+                                              + 1
+#endif
+                                              ) *
+                                             sizeof(void*);
+  static constexpr size_t kKernelStackAlign = alignof(void*);
+
   // The migrate function will be invoked twice when a thread is migrated
   // between CPUs. Firstly when the thread is removed from the old CPU's
   // scheduler, secondly when the thread is rescheduled on the new CPU. When the
@@ -303,8 +321,6 @@ struct Thread : public ChainLockable {
   const WaitQueueCollection::ThreadState& wait_queue_state() const TA_REQ_SHARED(get_lock()) {
     return wait_queue_state_;
   }
-
-  KernelStack& stack() { return stack_; }
 
   // Rules for the aspace_ member.
   //
@@ -443,7 +459,8 @@ struct Thread : public ChainLockable {
   // current_thread.h on arm64/riscv64).
   [[maybe_unused]] arch_thread arch_{};
 
-  KernelStack stack_;
+  // Rust-owned `KernelStack` (`vm/kstack.rs`), initialized and dropped in Rust.
+  [[maybe_unused]] OpaqueStorage<kKernelStackSize, kKernelStackAlign> stack_;
 
   // Active DeferredDeleteScope for unified deferred object destruction: either a stack-allocated
   // scope or syscall_deferred_delete_scope_ below.

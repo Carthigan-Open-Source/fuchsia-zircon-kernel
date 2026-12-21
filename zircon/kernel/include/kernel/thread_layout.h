@@ -26,10 +26,6 @@ struct ThreadArchStorage {
   alignas(arch_thread) unsigned char bytes[sizeof(arch_thread)];
 };
 
-struct ThreadStackStorage {
-  alignas(KernelStack) unsigned char bytes[sizeof(KernelStack)];
-};
-
 struct ThreadSchedulerStateStorage {
   alignas(Thread::kSchedulerStateAlign) unsigned char bytes[Thread::kSchedulerStateSize];
 };
@@ -147,6 +143,8 @@ struct ThreadLayout {
   static constexpr size_t kPidOffset = offsetof(Thread, pid_);
   static constexpr size_t kArchOffset = offsetof(Thread, arch_);
   static constexpr size_t kStackOffset = offsetof(Thread, stack_);
+  static constexpr size_t kStackSize = sizeof(decltype(Thread::stack_));
+  static constexpr size_t kStackAlign = alignof(decltype(Thread::stack_));
   static constexpr size_t kRecursiveObjectDeletionListOffset =
       offsetof(Thread, recursive_object_deletion_list_);
   static constexpr size_t kSyscallDeferredDeleteScopeOffset =

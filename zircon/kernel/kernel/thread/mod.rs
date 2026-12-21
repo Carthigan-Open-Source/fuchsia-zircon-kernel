@@ -1086,8 +1086,8 @@ static_assert!(offset_of!(Thread, arch) == layout::ThreadLayout_kArchOffset);
 static_assert!(size_of::<ArchThread>() == size_of::<layout::ThreadArchStorage>());
 static_assert!(align_of::<ArchThread>() == align_of::<layout::ThreadArchStorage>());
 static_assert!(offset_of!(Thread, stack) == layout::ThreadLayout_kStackOffset);
-static_assert!(size_of::<KernelStack>() == size_of::<layout::ThreadStackStorage>());
-static_assert!(align_of::<KernelStack>() == align_of::<layout::ThreadStackStorage>());
+static_assert!(size_of::<KernelStack>() == layout::ThreadLayout_kStackSize);
+static_assert!(align_of::<KernelStack>() == layout::ThreadLayout_kStackAlign);
 static_assert!(
     offset_of!(Thread, recursive_object_deletion_list)
         == layout::ThreadLayout_kRecursiveObjectDeletionListOffset
@@ -3492,7 +3492,7 @@ pub unsafe fn get_stack_top(thread: *const Thread) -> usize {
     unsafe { Thread::stack(thread) }.top()
 }
 
-/// Returns the base of the stack for `thread` (`Thread::stack().base()`).
+/// Returns the base of the stack for `thread`.
 ///
 /// # Safety
 ///
@@ -3562,8 +3562,7 @@ pub unsafe fn get_unsafe_stack_top(thread: *const Thread) -> usize {
     }
 }
 
-/// Returns the unsafe stack base for `thread`, or 0 if safe-stack is disabled
-/// (`Thread::stack().unsafe_base()`).
+/// Returns the unsafe stack base for `thread`, or 0 if safe-stack is disabled.
 ///
 /// # Safety
 ///
