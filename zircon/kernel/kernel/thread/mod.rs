@@ -58,6 +58,7 @@ use crate::kconcurrent::{
 
 mod current;
 mod dump;
+mod handle;
 mod init;
 mod lifecycle;
 mod locked;
@@ -75,6 +76,7 @@ pub use dump::{
     current_dump_during_panic, current_get_backtrace, current_get_backtrace_with_fp,
     dump_current_stack,
 };
+pub use handle::{NewThreadHandle, ThreadBuilder, ThreadHandle, TimedOut};
 pub use init::{
     create_idle_thread, current_become_idle, init_early, secondary_cpu_entry,
     secondary_cpu_init_early,

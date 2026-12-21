@@ -172,7 +172,7 @@ mod base_profile {
     impl Copy for BaseProfile {}
 
     impl BaseProfile {
-        pub fn new_fair(priority: i32) -> Self {
+        pub const fn new_fair(priority: i32) -> Self {
             Self::new_fair_with_weight(SchedulerState::convert_priority_to_weight(priority), true)
         }
 
