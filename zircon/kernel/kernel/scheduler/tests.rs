@@ -24,7 +24,7 @@ mod tests {
     use super::super::power::PowerLevelControlState;
     use super::super::profile::{
         BaseProfile, EffectiveProfile, InheritedProfileValues, K_MAX_DEADLINE_WEIGHT,
-        NO_RESERVATION_CPU, SchedDeadlineParams, SchedulerState,
+        NO_RESERVATION_CPU, RunQueueKind, SchedDeadlineParams, SchedulerState,
     };
     use super::super::{
         Affine, CpuIdleState, DEEP_IDLE_ACCOUNTING, K_DEFAULT_FAIR_PERIOD, K_MINIMUM_FAIR_CAPACITY,
@@ -255,6 +255,112 @@ mod tests {
             unittest::expect_eq!(pack(&ep), -2_000_500);
             unittest::expect_eq!(ep.weight.raw_value(), K_MAX_DEADLINE_WEIGHT.raw_value());
         }
+    }
+
+    /// Verifies `ThreadProfile` atomic updates and `RunQueueKind` mapping.
+    #[test]
+    fn test_thread_profile_atomic_updates_and_run_queue_kind() {
+        let mut state = SchedulerState::new(BaseProfile::new_fair(16));
+        let base_weight = state.base_profile().fair_weight();
+        unittest::expect_true!(state.effective_profile().is_fair());
+        unittest::expect_false!(state.effective_profile().critical);
+        unittest::expect_eq!(state.effective_profile().weight.raw_value(), base_weight.raw_value());
+        unittest::expect_eq!(state.effective_profile().run_queue_kind(), RunQueueKind::Fair);
+
+        // Inheriting a critical deadline promotes effective_profile to CriticalDeadline atomically.
+        let dl = SchedDeadlineParams::new(sched_ms(2), sched_ms(10));
+        let critical_ipv = InheritedProfileValues {
+            total_weight: SchedWeight::from_raw(0),
+            uncapped_utilization: dl.utilization,
+            min_deadline: dl.deadline_ns,
+            critical_count: 1,
+        };
+        let (old_ep, new_ep) = state.set_inherited_profile_values_for_test(critical_ipv);
+        unittest::expect_true!(old_ep.is_fair());
+        unittest::expect_true!(new_ep.is_deadline());
+        unittest::expect_true!(new_ep.critical);
+        unittest::expect_eq!(new_ep.run_queue_kind(), RunQueueKind::CriticalDeadline);
+        unittest::expect_true!(
+            *state.effective_profile()
+                == EffectiveProfile::compute(
+                    state.base_profile(),
+                    state.inherited_profile_values()
+                )
+        );
+
+        // Losing criticality while keeping deadline pressure moves to normal Deadline.
+        let non_critical_ipv = InheritedProfileValues { critical_count: 0, ..critical_ipv };
+        let (old_ep, new_ep) = state.set_inherited_profile_values_for_test(non_critical_ipv);
+        unittest::expect_true!(old_ep.critical);
+        unittest::expect_true!(new_ep.is_deadline());
+        unittest::expect_false!(new_ep.critical);
+        unittest::expect_eq!(new_ep.run_queue_kind(), RunQueueKind::Deadline);
+
+        // Clearing inherited deadline pressure reverts to canonical Fair with `critical == false`
+        // and zeroed deadline fields.
+        let (_, fair_ep) =
+            state.set_inherited_profile_values_for_test(InheritedProfileValues::default());
+        unittest::expect_true!(fair_ep.is_fair());
+        unittest::expect_false!(fair_ep.critical);
+        unittest::expect_eq!(fair_ep.capacity_ns.raw_value(), 0);
+        unittest::expect_eq!(fair_ep.deadline_ns.raw_value(), 0);
+        unittest::expect_eq!(fair_ep.utilization.raw_value(), 0);
+        unittest::expect_eq!(fair_ep.weight.raw_value(), base_weight.raw_value());
+        unittest::expect_eq!(fair_ep.run_queue_kind(), RunQueueKind::Fair);
+
+        // Replacing base_profile with a critical deadline updates effective_profile immediately.
+        let (_, base_dl_ep) = state.set_base_profile_for_test(BaseProfile::new_deadline(dl, true));
+        unittest::expect_true!(base_dl_ep.is_deadline());
+        unittest::expect_true!(base_dl_ep.critical);
+        unittest::expect_eq!(base_dl_ep.run_queue_kind(), RunQueueKind::CriticalDeadline);
+        unittest::expect_true!(
+            *state.effective_profile()
+                == EffectiveProfile::compute(
+                    state.base_profile(),
+                    state.inherited_profile_values()
+                )
+        );
+
+        // Calling `EffectiveProfile::set_fair` directly on a critical deadline profile clears its
+        // deadline fields and `critical` in place.
+        let mut ep = base_dl_ep;
+        unittest::expect_true!(ep.capacity_ns.raw_value() > 0);
+        unittest::expect_true!(ep.deadline_ns.raw_value() > 0);
+        unittest::expect_true!(ep.utilization.raw_value() > 0);
+        ep.set_fair(base_weight);
+        unittest::expect_true!(ep.is_fair());
+        unittest::expect_false!(ep.critical);
+        unittest::expect_eq!(ep.capacity_ns.raw_value(), 0);
+        unittest::expect_eq!(ep.deadline_ns.raw_value(), 0);
+        unittest::expect_eq!(ep.utilization.raw_value(), 0);
+        unittest::expect_eq!(ep.weight.raw_value(), base_weight.raw_value());
+        unittest::expect_eq!(ep.run_queue_kind(), RunQueueKind::Fair);
+
+        // Verify `InheritedProfileValues::is_consistent` accepts valid values and rejects
+        // inconsistent `critical_count` or `min_deadline` / `uncapped_utilization` pairs.
+        unittest::expect_true!(InheritedProfileValues::default().is_consistent());
+        unittest::expect_true!(critical_ipv.is_consistent());
+        unittest::expect_false!(
+            InheritedProfileValues { critical_count: -1, ..critical_ipv }.is_consistent()
+        );
+        unittest::expect_false!(
+            InheritedProfileValues { critical_count: 1, ..InheritedProfileValues::default() }
+                .is_consistent()
+        );
+        unittest::expect_false!(
+            InheritedProfileValues {
+                min_deadline: SchedDuration::from_raw(i64::MAX),
+                ..critical_ipv
+            }
+            .is_consistent()
+        );
+        unittest::expect_false!(
+            InheritedProfileValues {
+                min_deadline: dl.deadline_ns,
+                ..InheritedProfileValues::default()
+            }
+            .is_consistent()
+        );
     }
 
     /// Verifies `BandwidthReservationCache::add` insertion, eviction, and update behavior.

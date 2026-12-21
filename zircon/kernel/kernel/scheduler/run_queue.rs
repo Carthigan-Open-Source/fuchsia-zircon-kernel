@@ -7,7 +7,8 @@
 use super::fair_starvation::COUNTER_FAIR_STARVATION_RELIEF_PICKS;
 use super::placement::ThreadDemand;
 use super::profile::{
-    NO_RESERVATION_CPU, QueueDisposition, SchedDiscipline, SchedulerState, SubtreeInvariants,
+    NO_RESERVATION_CPU, QueueDisposition, RunQueueKind, SchedDiscipline, SchedulerState,
+    SubtreeInvariants,
 };
 use super::{
     Affine, COUNTER_FAIR_TIMELINE_SNAP_COUNT, COUNTER_FAIR_TIMELINE_SNAP_TIME,
@@ -1068,8 +1069,9 @@ impl Scheduler {
     pub(super) unsafe fn is_critical_deadline_thread(&self, thread: *const Thread) -> bool {
         // SAFETY: The caller holds `queue_lock_` or `thread`'s lock, excluding profile writers.
         unsafe {
-            let state = Thread::scheduler_state_raw(thread);
-            SchedulerState::profile_ref(state).effective_profile().critical
+            let ep = SchedulerState::profile_ref(Thread::scheduler_state_raw(thread))
+                .effective_profile();
+            ep.is_deadline() && ep.critical
         }
     }
 
@@ -1361,6 +1363,22 @@ impl Scheduler {
         }
     }
 
+    /// Selects the mutable run queue corresponding to `kind`.
+    ///
+    /// # Safety
+    /// The caller must hold `queue_lock_`.
+    #[inline]
+    unsafe fn run_queue_for(&self, kind: RunQueueKind) -> *mut RunQueue {
+        // SAFETY: Forwarded from the caller.
+        unsafe {
+            match kind {
+                RunQueueKind::Fair => self.fair_run_queue_mut(),
+                RunQueueKind::CriticalDeadline => self.critical_deadline_queue_mut(),
+                RunQueueKind::Deadline => self.deadline_queue_mut(),
+            }
+        }
+    }
+
     /// Adds a thread to the run queue tree. The thread must be active on this
     /// CPU.
     ///
@@ -1426,27 +1444,18 @@ impl Scheduler {
                 }
             }
 
-            let ep = SchedulerState::profile_ref(state_ptr).effective_profile();
-            let is_fair = ep.is_fair();
-            let is_critical = ep.critical;
+            let queue_kind =
+                SchedulerState::profile_ref(state_ptr).effective_profile().run_queue_kind();
 
             // Insert the thread into the appropriate run queue.
-            if is_fair {
+            if queue_kind == RunQueueKind::Fair {
                 // Convert start and finish times to variable time before inserting.
                 // TODO(eieio): Convert from standard period to local period.
                 self.monotonic_to_variable_in_place(&mut (*state_ptr).start_time);
                 self.monotonic_to_variable_in_place(&mut (*state_ptr).finish_time);
-
-                let fair_queue = self.fair_run_queue_mut();
-                pin_run_queue(fair_queue).insert_raw(thread);
-            } else {
-                let queue = if is_critical {
-                    self.critical_deadline_queue_mut()
-                } else {
-                    self.deadline_queue_mut()
-                };
-                pin_run_queue(queue).insert_raw(thread);
             }
+            let queue = self.run_queue_for(queue_kind);
+            pin_run_queue(queue).insert_raw(thread);
 
             if !matches!(placement, Placement::Adjustment) {
                 self.trace_thread_queue_event(ktrace::intern_string!("tqe_enque"), thread);
@@ -1473,21 +1482,13 @@ impl Scheduler {
         unsafe {
             debug_assert!((*Thread::scheduler_queue_state_raw(thread)).in_queue());
             let state_ptr = Thread::scheduler_state_raw(thread);
-            let ep = SchedulerState::profile_ref(state_ptr).effective_profile();
-            let is_fair = ep.is_fair();
-            let is_critical = ep.critical;
+            let queue_kind =
+                SchedulerState::profile_ref(state_ptr).effective_profile().run_queue_kind();
 
-            let queue = if is_fair {
-                self.fair_run_queue_mut()
-            } else if is_critical {
-                self.critical_deadline_queue_mut()
-            } else {
-                self.deadline_queue_mut()
-            };
-
+            let queue = self.run_queue_for(queue_kind);
             pin_run_queue(queue).erase_raw(thread);
 
-            if is_fair {
+            if queue_kind == RunQueueKind::Fair {
                 self.variable_to_monotonic_in_place(&mut (*state_ptr).start_time);
                 self.variable_to_monotonic_in_place(&mut (*state_ptr).finish_time);
             }

@@ -291,7 +291,11 @@ unsafe fn pi_common_thread<F>(
         // `queue_lock_` is not already held.
         let scheduler = unsafe { scheduler_get(curr_cpu) };
         let queue_guard = unsafe { QueueLockGuard::acquire(scheduler) };
-        // SAFETY: `scheduler`'s `queue_lock_` and `thread`'s lock are held.
+        // SAFETY: `scheduler` is non-null, aligned, live, and initialized (from
+        // `scheduler_get(curr_cpu)`), `queue_guard` holds its `queue_lock_` on the current CPU,
+        // `thread` is valid and its lock is held by the caller, and no live `&mut` aliases
+        // `scheduler`'s state/run queues or any queued or active thread's `Thread`,
+        // `ThreadProfile`, `SchedulerState`, or `SchedulerQueueState`.
         unsafe {
             (*scheduler).validate_invariants();
             (*scheduler).assert_in_scheduler(thread);
@@ -549,9 +553,12 @@ unsafe fn pi_common_thread<F>(
         // Validate invariants while holding `queue_lock_`, then release the
         // leaf lock before rescheduling.
         // SAFETY: `scheduler` is non-null, aligned, live, and initialized (from
-        // `scheduler_get(curr_cpu)`), `queue_guard` holds its `queue_lock_`
-        // (preserved by `update_dynamic_params`), and a `ChainLockTransaction`
-        // is active on the current CPU.
+        // `scheduler_get(curr_cpu)`), `queue_guard` holds its `queue_lock_` on
+        // the current CPU (preserved by `update_dynamic_params`), and no live
+        // `&mut` aliases `scheduler`'s state/run queues or any queued or active
+        // thread's `Thread`, `ThreadProfile`, `SchedulerState`, or
+        // `SchedulerQueueState` (the `&mut *state_ptr` passed to
+        // `update_dynamic_params` has ended).
         unsafe { (*scheduler).validate_invariants() };
         drop(queue_guard);
 
