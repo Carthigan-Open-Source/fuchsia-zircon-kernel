@@ -51,7 +51,7 @@ void HandoffPrep::ArchDoHandoff(ZirconAbi abi, const ArchPatchInfo& patch_info) 
   ZX_DEBUG_ASSERT(handoff_);
   ArchPhysHandoff& arch_handoff = handoff_->arch_handoff;
 
-  arch_handoff.boot_hart_id = gArchPhysInfo.boot_hart_id;
+  arch_handoff.boot_hart_id = rust_riscv_boot_hart_id();
   arch_handoff.cpu_features = gArchPhysInfo.cpu_features;
 
   __asm__ volatile(

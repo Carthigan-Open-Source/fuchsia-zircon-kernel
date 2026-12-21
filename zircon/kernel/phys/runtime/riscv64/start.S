@@ -10,8 +10,6 @@
 
 #include <phys/runtime/stack.h>
 
-#include "arch-phys-info-asm.h"
-
 // This is the entry point from the boot loader or thereabouts.
 // It receives two arguments, in a0, a1 (x10, x11): a0 is the HART ID and
 // a1 is usually a pointer (physical address).  The MMU is disabled.
@@ -62,8 +60,8 @@
 
   // Now that bss has been cleared, store the hart ID in a bss variable.
   // And set up the arguments for phys_entry.
-  lla a3, gArchPhysInfo
-  sd a0, ARCH_PHYS_INFO_BOOT_HART_ID(a3)
+  lla a3, BOOT_HART_ID
+  sd a0, (a3)
   mv a0, a1 // ZBI / DTB pointer
   mv a1, a2 // arch::EarlyTicks
 
@@ -116,4 +114,9 @@
   .error "TLS ABI layout??"
 #endif
 .label boot_thread_pointer, global
+.end_object
+
+// Read by `phys_runtime::riscv64::boot_hart_id()` (src/riscv64.rs).
+.object BOOT_HART_ID, bss, global, align=8
+  .skip 8
 .end_object

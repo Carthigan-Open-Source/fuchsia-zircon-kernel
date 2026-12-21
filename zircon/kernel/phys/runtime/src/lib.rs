@@ -19,6 +19,9 @@
 #[cfg(not(debug_assertions))]
 compile_error!("kernel.phys must always enable debug_assertions");
 
+#[cfg(target_arch = "riscv64")]
+pub mod riscv64;
+
 mod boot_options;
 mod panic;
 

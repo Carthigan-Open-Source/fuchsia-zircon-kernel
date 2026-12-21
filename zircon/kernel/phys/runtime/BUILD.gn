@@ -27,6 +27,10 @@ rustc_library("runtime-rs") {
   ]
   non_rust_deps = [ ":runtime" ]
 
+  if (current_cpu == "riscv64") {
+    sources += [ "src/riscv64.rs" ]
+  }
+
   # In a toolchain that enables ubsan, which will be via ubsan-custom since
   # phys environments are standalone, this crate defines the runtime.
   if (is_ubsan) {
@@ -137,7 +141,6 @@ if (toolchain_environment == "kernel.phys") {
         "riscv64/setup.cc",
       ]
       deps += [
-        ":riscv64-info-asm",
         "//sdk/lib/zbi-format",
         "//src/lib/zbitl",
       ]
@@ -148,16 +151,10 @@ if (toolchain_environment == "kernel.phys") {
   }
 }
 
-foreach(cpu,
-        [
-          "arm64",
-          "riscv64",
-        ]) {
-  # Provides "arch-phys-info-asm.h" for assembly.
-  hwreg_asm_header("$cpu-info-asm") {
-    visibility = [ ":*" ]
-    output_name = "arch-phys-info-asm.h"
-    sources = [ "$cpu/gen-arch-phys-info-asm.cc" ]
-    deps = [ ":headers" ]
-  }
+# Provides "arch-phys-info-asm.h" for assembly.
+hwreg_asm_header("arm64-info-asm") {
+  visibility = [ ":*" ]
+  output_name = "arch-phys-info-asm.h"
+  sources = [ "arm64/gen-arch-phys-info-asm.cc" ]
+  deps = [ ":headers" ]
 }
