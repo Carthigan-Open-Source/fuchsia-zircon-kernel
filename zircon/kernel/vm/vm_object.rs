@@ -1633,6 +1633,21 @@ impl VmObject {
         token: &'a LockToken<'_, VmObjectLockClass>,
     ) -> &'a NameArray<ZX_MAX_NAME_LEN> {
         self.assert_canary();
+        // SAFETY: Per `# Safety`, `token` witnesses ownership of `self`'s own object lock.
+        unsafe { self.get_name_locked_unchecked(token) }
+    }
+
+    /// Like [`VmObject::get_name_locked`], but does not assert the canary of `self`: the caller is
+    /// expected to have asserted it.
+    ///
+    /// # Safety
+    ///
+    /// `token` must witness ownership of `self`'s own object lock (not another VMO's).
+    #[inline]
+    pub(super) unsafe fn get_name_locked_unchecked<'a>(
+        &'a self,
+        token: &'a LockToken<'_, VmObjectLockClass>,
+    ) -> &'a NameArray<ZX_MAX_NAME_LEN> {
         // SAFETY: Per `# Safety`, `token` witnesses ownership of `self`'s own object lock guarding
         // `self.name`.
         unsafe { self.name.get(token) }
@@ -2202,6 +2217,14 @@ impl VmObject {
     #[inline]
     pub fn user_id(&self) -> u64 {
         self.assert_canary();
+        self.user_id_unchecked()
+    }
+
+    /// Like [`VmObject::user_id`], but does not assert the canary of `self`: the caller is
+    /// expected to have asserted it. This is not `unsafe`: the canary is a diagnostic, and no
+    /// safety condition depends on it.
+    #[inline]
+    pub(super) fn user_id_unchecked(&self) -> u64 {
         self.user_id.load()
     }
 
