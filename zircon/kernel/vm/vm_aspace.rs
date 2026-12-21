@@ -40,7 +40,7 @@ use boot_options::BootOptions;
 use core::cell::Cell;
 use core::ffi::c_void;
 use core::hint;
-use core::mem::{ManuallyDrop, MaybeUninit, align_of, offset_of, size_of};
+use core::mem::{ManuallyDrop, MaybeUninit};
 use core::pin::Pin;
 use core::ptr::{self, NonNull};
 use core::sync::atomic::{AtomicI64, Ordering};
@@ -54,7 +54,6 @@ use kprint::kprintln;
 use ksync::{KCell, KMutex, LockClass, LockToken};
 use lazy_init::{LazyInit, NoCheck};
 use pin_init::{PinInit, pin_data, pin_init, pinned_drop, stack_pin_init};
-use vm_aspace_bindings as bindings;
 use zx_status::Status;
 use zx_types::ZX_MAX_NAME_LEN;
 
@@ -81,43 +80,28 @@ pub enum Commit {
     No,
 }
 
-#[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Type {
-    User = 0,
-    Kernel = 1,
+    User,
+    Kernel,
     /// You probably do not want to use `LowKernel`. It is primarily used for SMP bootstrap
     /// to allow mappings of very low memory using the standard VMM subsystem.
-    LowKernel = 2,
+    LowKernel,
     /// Used to construct an address space representing hypervisor guest memory.
-    GuestPhysical = 3,
+    GuestPhysical,
 }
 
-zr::static_assert!(size_of::<Type>() == size_of::<bindings::VmAspace_Type>());
-zr::static_assert!(align_of::<Type>() == align_of::<bindings::VmAspace_Type>());
-zr::static_assert!(Type::User as u32 == bindings::VmAspace_Type::User.0 as u32);
-zr::static_assert!(Type::Kernel as u32 == bindings::VmAspace_Type::Kernel.0 as u32);
-zr::static_assert!(Type::LowKernel as u32 == bindings::VmAspace_Type::LowKernel.0 as u32);
-zr::static_assert!(Type::GuestPhysical as u32 == bindings::VmAspace_Type::GuestPhysical.0 as u32);
-
-#[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShareOpt {
     /// A normal independent address space initialized using [`ArchVmAspace::init`].
-    None = 0,
+    None,
     /// A restricted address space whose underlying [`ArchVmAspace`] will be initialized using
     /// `init_restricted`.
-    Restricted = 1,
+    Restricted,
     /// A shared address space whose underlying [`ArchVmAspace`] will be initialized using
     /// `init_shared`.
-    Shared = 2,
+    Shared,
 }
-
-zr::static_assert!(size_of::<ShareOpt>() == size_of::<bindings::VmAspace_ShareOpt>());
-zr::static_assert!(align_of::<ShareOpt>() == align_of::<bindings::VmAspace_ShareOpt>());
-zr::static_assert!(ShareOpt::None as u32 == bindings::VmAspace_ShareOpt::None.0 as u32);
-zr::static_assert!(ShareOpt::Restricted as u32 == bindings::VmAspace_ShareOpt::Restricted.0 as u32);
-zr::static_assert!(ShareOpt::Shared as u32 == bindings::VmAspace_ShareOpt::Shared.0 as u32);
 
 #[derive(Debug, Copy, Clone)]
 pub struct VmAspaceLockClass;
@@ -195,7 +179,6 @@ pub struct VmUsage {
 
 /// Represents the ASLR configuration for a [`VmAspace`]. This is grouped in a struct so it can be
 /// conveniently grouped together as it is const over the lifetime of a [`VmAspace`].
-#[repr(C)]
 struct AslrConfig {
     enabled: bool,
     entropy_bits: u8,
@@ -206,12 +189,9 @@ struct AslrConfig {
 
 /// A virtual address space. Its regions and mappings descend from its root VMAR, and its arch
 /// aspace holds the translations for them.
-///
-/// `repr(C)` because C++ accesses the reference count at offset 0.
 #[ksync::guarded]
 #[derive(DoublyLinkedListContainable)]
 #[pin_data(PinnedDrop)]
-#[repr(C)]
 pub struct VmAspace {
     ref_count: RefCounted,
     canary: Canary<{ fbl::magic(b"VMAS") }>,
@@ -318,11 +298,6 @@ pub struct VmAspace {
     #[pin]
     arch_aspace: ArchVmAspace,
 }
-
-zr::static_assert!(offset_of!(VmAspace, ref_count) == 0);
-zr::static_assert!(size_of::<RefCounted>() == bindings::kVmAspaceRefCountedSize);
-zr::static_assert!(align_of::<RefCounted>() == bindings::kVmAspaceRefCountedAlign);
-zr::static_assert!(cfg!(debug_assertions) == bindings::kVmAspaceRefCountedAdoptionValidator);
 
 impl HasRefCount for VmAspace {
     #[inline]
@@ -2076,43 +2051,4 @@ impl VmEnumerator for VmCounter {
         });
         Status::NEXT
     }
-}
-
-/// # Safety
-///
-/// `name` is non-null, properly aligned, and valid for reads of `ZX_MAX_NAME_LEN` initialized bytes
-/// with no concurrent writes during this call, and has `0` in its last byte and in every byte
-/// after its first NUL.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn rust_vm_aspace_create_with_opts(
-    base: usize,
-    size: usize,
-    type_: Type,
-    name: &NameArray<ZX_MAX_NAME_LEN>,
-    share_opt: ShareOpt,
-) -> Option<RefPtr<VmAspace>> {
-    VmAspace::create_with_opts(base, size, type_, name, share_opt)
-}
-
-/// # Safety
-///
-/// `this` points to a `VmAspace` other than the kernel aspace whose last reference was released:
-/// it is in storage returned by `allocate_exposed`, has no references left and is not used
-/// afterwards. As `VmAspace::new` requires, its arch aspace has no mappings left unless it is
-/// unified, and by the invariant on its `arch_aspace` field, it is not active on any CPU and no
-/// unified address space built from it is live.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn rust_vm_aspace_recycle(this: NonNull<VmAspace>) {
-    // SAFETY: The caller upholds the requirements of `recycle`.
-    unsafe { VmAspace::recycle(this) }
-}
-
-#[unsafe(no_mangle)]
-extern "C" fn rust_vm_aspace_destroy(this: &VmAspace) -> Result<(), Status> {
-    this.destroy()
-}
-
-#[unsafe(no_mangle)]
-extern "C" fn rust_vm_aspace_is_destroyed(this: &VmAspace) -> bool {
-    this.is_destroyed()
 }

@@ -21,27 +21,6 @@ constexpr size_t kLockClassIdSize = 8;
 constexpr size_t kLockClassIdSize = 0;
 #endif
 
-// Size and alignment for FutexContext (Rust state).
-constexpr size_t kFutexContextStorageSize = 56;
-constexpr size_t kFutexContextStorageAlign = 8;
-
-// Size and alignment for HandleTableStorage (HandleTable).
-#if defined(__riscv)
-#if defined(WITH_LOCK_DEP)
-constexpr size_t kHandleTableStorageSize = 120;
-#else
-constexpr size_t kHandleTableStorageSize = 112;
-#endif
-constexpr size_t kHandleTableStorageAlign = 8;
-#else  // __x86_64__ or __aarch64__
-#if defined(WITH_LOCK_DEP)
-constexpr size_t kHandleTableStorageSize = 192;
-#else
-constexpr size_t kHandleTableStorageSize = 176;
-#endif
-constexpr size_t kHandleTableStorageAlign = 16;
-#endif
-
 // Sizes and alignments for thread architectural register state topics.
 constexpr size_t kThreadStateGeneralRegsSize = sizeof(zx_thread_state_general_regs_t);
 constexpr size_t kThreadStateGeneralRegsAlign = alignof(zx_thread_state_general_regs_t);
