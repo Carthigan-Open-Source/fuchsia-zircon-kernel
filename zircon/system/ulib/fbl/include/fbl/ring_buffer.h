@@ -20,8 +20,15 @@ namespace fbl {
 template <typename T, uint32_t N>
 class __OWNER(T) RingBuffer {
  public:
+  static_assert(N > 0, "RingBuffer capacity must be greater than zero");
+
   constexpr RingBuffer() = default;
   ~RingBuffer() { clear(); }
+
+  RingBuffer(const RingBuffer&) = delete;
+  RingBuffer& operator=(const RingBuffer&) = delete;
+  RingBuffer(RingBuffer&&) = delete;
+  RingBuffer& operator=(RingBuffer&&) = delete;
 
   uint32_t size() const { return size_; }
   static constexpr uint32_t capacity() { return N; }
