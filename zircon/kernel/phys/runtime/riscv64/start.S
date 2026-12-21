@@ -62,7 +62,7 @@
 
   // Now that bss has been cleared, store the hart ID in a bss variable.
   // And set up the arguments for phys_entry.
-  lla a3, gArchPhysInfoStorage
+  lla a3, gArchPhysInfo
   sd a0, ARCH_PHYS_INFO_BOOT_HART_ID(a3)
   mv a0, a1 // ZBI / DTB pointer
   mv a1, a2 // arch::EarlyTicks

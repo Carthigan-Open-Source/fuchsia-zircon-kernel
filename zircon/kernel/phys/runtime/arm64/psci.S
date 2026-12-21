@@ -10,7 +10,7 @@
 
 // Do the magic instruction.
 .macro do_smccc_call
-  ldr_global x16, gArchPhysInfo
+  adr_global x16, gArchPhysInfo
   ldrb w16, [x16, #ARCH_PHYS_INFO_SMCCC_USE_HVC]
   cbnz w16, 0f
   smc #0
@@ -42,7 +42,7 @@
 
 .function ArmPsciReset, global
 
-  ldr_global x16, gArchPhysInfo
+  adr_global x16, gArchPhysInfo
   ldrb w17, [x16, #ARCH_PHYS_INFO_SMCCC_DISABLED]
   cbnz w17, .Lfail
 

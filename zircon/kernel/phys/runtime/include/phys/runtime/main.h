@@ -12,11 +12,6 @@
 
 #include "early-boot.h"
 
-// This is private to each arch/$cpu/phys directory.  The pointer is
-// initialized in ArchSetUp, so it can be used anywhere after earliest startup.
-struct ArchPhysInfo;
-extern ArchPhysInfo* gArchPhysInfo;
-
 // There's never any such object but the static analysis API requires some
 // C++ object to refer to.  The PHYS_SINGLETHREAD marker on any function
 // asserts that it is only run in the single thread rooted at PhysMain.
@@ -46,8 +41,7 @@ extern "C" [[noreturn]] void CppPhysMain(void*, arch::EarlyTicks) PHYS_SINGLETHR
 
 // Performs initial set-up dependent solely on CPU state. This routine should
 // be called as early as possible and before UART configuration and
-// ArchSetUpZbi() (if called), and is responsible for setting gArchPhysInfo (if
-// used).
+// ArchSetUpZbi() (if called).
 void ArchSetUpCpu();
 
 // Performs the rest of basic architecture-specific set-up based on ZBI

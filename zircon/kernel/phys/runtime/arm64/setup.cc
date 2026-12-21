@@ -10,7 +10,6 @@
 #include <zircon/assert.h>
 
 #include <ktl/span.h>
-#include <phys/runtime/arm64/info.h>
 #include <phys/runtime/exception.h>
 #include <phys/runtime/main.h>
 
@@ -95,15 +94,9 @@ const zbi_dcfg_arm_psci_driver_t* FindPsciConfig(EarlyBootZbi zbi) {
   return cfg;
 }
 
-ArchPhysInfo gArchPhysInfoStorage;
-
 }  // namespace
 
-ArchPhysInfo* gArchPhysInfo;
-
 void ArchSetUpCpu() {
-  gArchPhysInfo = &gArchPhysInfoStorage;
-
   // Hereafter any machine exceptions should be handled.
   ArmSetVbar(phys_exception);
 }

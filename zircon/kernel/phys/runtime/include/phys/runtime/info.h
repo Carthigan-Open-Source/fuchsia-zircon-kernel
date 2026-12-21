@@ -7,6 +7,8 @@
 #ifndef ZIRCON_KERNEL_PHYS_RUNTIME_INCLUDE_PHYS_RUNTIME_INFO_H_
 #define ZIRCON_KERNEL_PHYS_RUNTIME_INCLUDE_PHYS_RUNTIME_INFO_H_
 
+#include <ktl/type_traits.h>
+
 // Defines ArchPhysInfo for the current machine.
 // Note: Use `#if defined(...)` / `#elif defined(...)` rather than C++23
 // `#elifdef`, which reclient's C++ include scanner fails to evaluate (see
@@ -21,8 +23,11 @@
 #error "unsupported machine"
 #endif
 
-// The pointer is initialized in ArchSetUp(), so it can be used anywhere after
-// earliest start-up.
-extern ArchPhysInfo* gArchPhysInfo;
+static_assert(ktl::is_default_constructible_v<ArchPhysInfo>);
+static_assert(ktl::is_trivially_destructible_v<ArchPhysInfo>);
+
+// The global ArchPhysInfo instance, statically initialized with defaults and
+// populated during early start-up as needed.
+extern ArchPhysInfo gArchPhysInfo;
 
 #endif  // ZIRCON_KERNEL_PHYS_RUNTIME_INCLUDE_PHYS_RUNTIME_INFO_H_

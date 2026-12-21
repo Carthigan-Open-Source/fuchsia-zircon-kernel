@@ -93,6 +93,7 @@ if (toolchain_environment == "kernel.phys") {
       "$zircon_cpu/reset.cc",
       "$zircon_cpu/start.S",
       "exception.cc",
+      "info.cc",
       "panic.cc",
       "self-relocation.cc",
       "self.cc",

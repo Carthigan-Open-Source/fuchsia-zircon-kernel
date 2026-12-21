@@ -24,8 +24,8 @@
 #include <ktl/string_view.h>
 #include <phys/handoff-prep/handoff-prep.h>
 #include <phys/handoff/handoff.h>
-#include <phys/runtime/arm64/info.h>
 #include <phys/runtime/arm64/smccc.h>
+#include <phys/runtime/info.h>
 #include <phys/runtime/main.h>
 
 #include <ktl/enforce.h>
@@ -68,11 +68,11 @@ bool SmcccAvailable(arch::ArmSmcccFunction function) {
 }
 
 Arm64AlternateVbar AutoAlternateVbar() {
-  if (gArchPhysInfo->smccc_disabled) {
+  if (gArchPhysInfo.smccc_disabled) {
     printf("%s: SMCCC disabled, cannot query for SMCCC_ARCH_WORKAROUND functions\n", ProgramName());
     return kNoSmccc;
   }
-  if (!gArchPhysInfo->have_psci_features) {
+  if (!gArchPhysInfo.have_psci_features) {
     printf(
         "%s: SMCCC 1.1 not available,"
         " cannot query for SMCCC_ARCH_WORKAROUND functions\n",

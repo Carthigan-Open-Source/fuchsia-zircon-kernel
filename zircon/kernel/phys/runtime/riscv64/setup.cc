@@ -13,25 +13,16 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
-#include <zircon/compiler.h>
 
 #include <ktl/optional.h>
 #include <ktl/span.h>
 #include <ktl/string_view.h>
+#include <phys/runtime/info.h>
 #include <phys/runtime/main.h>
-#include <phys/runtime/riscv64/info.h>
 
 #include "riscv64.h"
 
-// All globals in phys code must be constinit.
-// The boot_hart_id field is initialized by start.S.
-__CONSTINIT ArchPhysInfo gArchPhysInfoStorage;
-
-ArchPhysInfo* gArchPhysInfo;
-
 void ArchSetUpCpu() {
-  gArchPhysInfo = &gArchPhysInfoStorage;
-
   arch::RiscvStvec::Get()
       .FromValue(0)
       .set_base(reinterpret_cast<uintptr_t>(ArchPhysExceptionEntry))
@@ -100,6 +91,6 @@ void ArchSetUpZbi(EarlyBootZbi zbi) {
     }
   }
   if (features) {
-    gArchPhysInfo->cpu_features = *features;
+    gArchPhysInfo.cpu_features = *features;
   }
 }
