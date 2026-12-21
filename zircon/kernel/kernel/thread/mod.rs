@@ -1085,6 +1085,14 @@ static_assert!(
     offset_of!(Thread, syscall_deferred_delete_scope)
         == layout::ThreadLayout_kSyscallDeferredDeleteScopeOffset
 );
+static_assert!(
+    size_of::<MaybeUninit<DeferredDeleteScope>>()
+        == layout::ThreadLayout_kSyscallDeferredDeleteScopeSize
+);
+static_assert!(
+    align_of::<MaybeUninit<DeferredDeleteScope>>()
+        == layout::ThreadLayout_kSyscallDeferredDeleteScopeAlign
+);
 static_assert!(offset_of!(Thread, name) == layout::ThreadLayout_kNameOffset);
 static_assert!(size_of::<[AtomicU8; ZX_MAX_NAME_LEN]>() == size_of::<[c_char; ZX_MAX_NAME_LEN]>());
 static_assert!(

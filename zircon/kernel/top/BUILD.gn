@@ -46,7 +46,6 @@ group("main") {
     "//zircon/kernel/lib/userabi",
     "//zircon/kernel/platform",
     "//zircon/kernel/platform:platform-rs",
-    "//zircon/kernel/vm",
     "//zircon/kernel/vm:vm-rs",
   ]
 }

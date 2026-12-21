@@ -1363,7 +1363,7 @@ impl JobDispatcher {
         );
         // SAFETY: The release-build assertion above verified that a `DeferredDeleteScope` is
         // active on the current thread for the entire recursive walk, and the `# Safety` contracts
-        // of `DeferredDeleteGuard::enter`, `leave_raw`, `detach_empty_on`, and
+        // of `DeferredDeleteGuard::enter`, `try_leave_empty_syscall_root`, `detach_empty_on`, and
         // `drain_and_detach_current` forbid dropping or detaching an active outermost scope (even
         // when empty) while an inner operation relies on it, so no `je` callback can detach the
         // enclosing scope during the recursive walk.

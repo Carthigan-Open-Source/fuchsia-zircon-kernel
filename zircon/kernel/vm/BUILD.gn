@@ -8,25 +8,8 @@ import("//build/cpp/library_headers.gni")
 import("//zircon/kernel/kernel_bindgen_crate.gni")
 import("//zircon/kernel/kernel_rust_mod.gni")
 
-source_set("vm") {
+group("vm") {
   public_deps = [ ":headers" ]
-
-  sources = [ "vm_object.cc" ]
-  deps = [
-    "//src/lib/lazy_init",
-    "//src/lib/zbitl",
-    "//zircon/kernel/lib/arch",
-    "//zircon/kernel/lib/btree",
-    "//zircon/kernel/lib/console",
-    "//zircon/kernel/lib/dump",
-    "//zircon/kernel/lib/fbl",
-    "//zircon/kernel/lib/init",
-    "//zircon/kernel/lib/ktl",
-    "//zircon/kernel/lib/page",
-    "//zircon/kernel/lib/page_cache",
-    "//zircon/kernel/phys/handoff",
-    "//zircon/system/ulib/pretty",
-  ]
 }
 
 library_headers("headers") {
@@ -36,35 +19,15 @@ library_headers("headers") {
     # <vm/vm.h> has #include <arch/kernel_aspace.h> and #include <arch/vm.h>.
     "//zircon/kernel/arch:headers",
 
-    # <vm/vm_object.h> has #include <ktl/type_traits.h>.
-    "//zircon/kernel/lib/ktl:headers",
-
-    # <vm/vm_object.h> has #include <fbl/ref_ptr.h>.
+    # <vm/vm_aspace.h> has #include <fbl/ref_ptr.h>.
     "//zircon/kernel/lib/fbl:headers",
 
-    # Many headers naturally have #include <lib/page/size.h>
-    "//zircon/kernel/lib/page:headers",
+    # <vm/vm_aspace.h> has #include <ktl/type_traits.h>.
+    "//zircon/kernel/lib/ktl:headers",
 
-    # <vm/vm_object.h> has #include <lib/zircon-internal/thread_annotations.h>
-    "//zircon/system/ulib/zircon-internal:headers",
+    # <vm/handoff-end.h> has #include <phys/handoff/handoff.h>.
+    "//zircon/kernel/phys/handoff:headers",
   ]
-}
-
-kernel_bindgen_crate("vm-constants-rs") {
-  headers = [ "include/vm/vm_constants.h" ]
-  cpp = true
-
-  non_rust_deps = [ ":vm" ]
-
-  notice_year = 2026
-  var_allowlist = [
-    "kRefCountedAdoptionValidator",
-    "kVmPageList.*",
-  ]
-
-  expect_lints = [ "non_upper_case_globals" ]
-
-  raw_lines = [ "#![no_std]" ]
 }
 
 kernel_bindgen_crate("page-bindings") {
@@ -167,46 +130,6 @@ kernel_bindgen_crate("page-source-bindings") {
   expect_lints = [ "non_camel_case_types" ]
 }
 
-kernel_bindgen_crate("vm-object-bindings") {
-  visibility = [ ":*" ]
-  headers = [
-    "include/vm/vm_object.h",
-    "include/vm/vm_object_layout.h",
-  ]
-  non_rust_deps = [ ":vm" ]
-  cpp = true
-
-  notice_year = 2026
-  type_allowlist = [
-    "Resizability",
-    "SnapshotType",
-    "VmObject",
-    "VmObject_RangeChangeOp",
-    "arch_mmu_flags_t",
-  ]
-  opaque_types = [ "VmObject" ]
-  rustified_enum = [
-    "Resizability",
-    "SnapshotType",
-    "VmObject_RangeChangeOp",
-  ]
-  function_blocklist = [ "VmObject_.*" ]
-  additional_bindgen_flags = [ "--no-recursive-allowlist" ]
-
-  # vm_object.rs asserts that its VmObject matches the layout of these
-  # bindings, so check the bindings against the C++ layout.
-  layout_tests = true
-  var_allowlist = [
-    "VmObjectLayout_k.*",
-    "VmObject_MAX_SIZE",
-  ]
-  raw_lines = [ "#![no_std]" ]
-  expect_lints = [
-    "non_camel_case_types",
-    "non_upper_case_globals",
-  ]
-}
-
 kernel_rust_mod("vm-rs") {
   output_name = "vm"
   source_root = "mod.rs"
@@ -271,9 +194,7 @@ kernel_rust_mod("vm-rs") {
     ":page-bindings",
     ":page-source-bindings",
     ":vm-aspace-bindings",
-    ":vm-constants-rs",
     ":vm-fault-bindings",
-    ":vm-object-bindings",
     "//sdk/rust/zx-status",
     "//sdk/rust/zx-types",
     "//src/lib/kalloc",
@@ -340,20 +261,7 @@ kernel_rust_mod("vm-rs-unittests") {
   test_deps = [ "//zircon/kernel/lib/unittest:unittest-rs" ]
 }
 
-source_set("tests") {
-  testonly = true
-  sources = [ "vm_object_deferred_delete_tests.cc" ]
-  deps = [
-    ":vm",
-    ":vm-rs-unittests",
-    "//zircon/kernel/lib/fbl",
-    "//zircon/kernel/lib/ktl",
-    "//zircon/kernel/lib/page",
-    "//zircon/kernel/lib/unittest",
-  ]
-}
-
 group("kernel-tests") {
   testonly = true
-  deps = [ ":tests" ]
+  deps = [ ":vm-rs-unittests" ]
 }

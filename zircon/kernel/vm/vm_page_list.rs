@@ -14,12 +14,6 @@ use core::pin::Pin;
 use core::ptr::{self, NonNull};
 use debug::{ltracef, ltracef_level};
 use pin_init::pin_data;
-use vm_constants_rs::{
-    kVmPageListFanOut, kVmPageListIntervalBits, kVmPageListIntervalSentinelBits,
-    kVmPageListIntervalType, kVmPageListIntervalTypeBits, kVmPageListPageType,
-    kVmPageListParentContentType, kVmPageListReferenceType, kVmPageListTypeBits,
-    kVmPageListZeroMarkerType,
-};
 use zx_status::Status;
 
 const LOCAL_TRACE: u32 = 0;
@@ -130,9 +124,8 @@ zr::static_assert!(
 zr::static_assert!(ZeroRange::AWAITING_CLEAN_LENGTH_SHIFT <= ZeroRange::PAGE_SHIFT);
 
 impl ZeroRange {
-    // This is the same as `VmPageOrMarker::INTERVAL_BITS`. Equality is asserted where that is
-    // defined.
-    const ALIGN_BITS: u32 = kVmPageListIntervalBits;
+    /// Number of low bits reserved by [`VmPageOrMarker`] for interval metadata.
+    const ALIGN_BITS: u32 = VmPageOrMarker::INTERVAL_BITS;
     const ALIGN_MASK: u32 = (1 << Self::ALIGN_BITS) - 1;
     // For zero range tracking, we also need to track dirty state information, and if the interval
     // is AwaitingClean, the length that is AwaitingClean.
@@ -208,10 +201,8 @@ pub struct ReferenceValue {
 }
 
 impl ReferenceValue {
-    // ALIGN_BITS represents the number of low bits in a reference that must be zero so they can be
-    // used for internal metadata. This is declared here for convenience, and is asserted to be in
-    // sync with the private VmPageOrMarker::TYPE_BITS.
-    pub const ALIGN_BITS: u32 = 3;
+    /// Number of low bits in a reference that must be zero for internal metadata.
+    pub const ALIGN_BITS: u32 = VmPageOrMarker::TYPE_BITS;
     pub const ALIGN_MASK: u32 = (1 << Self::ALIGN_BITS) - 1;
 
     /// Creates a new `ReferenceValue`.
@@ -230,13 +221,13 @@ impl VmPageOrMarker {
     // The low 3 bits of raw are reserved to represent the type, any other data has to fit into
     // the remaining high bits. Note that there is no explicit Empty type, rather a PAGE_TYPE with a
     // zero pointer is used to represent Empty.
-    const TYPE_BITS: u32 = kVmPageListTypeBits;
+    const TYPE_BITS: u32 = 3;
     const TYPE_MASK: u32 = (1 << Self::TYPE_BITS) - 1;
-    const PAGE_TYPE: u32 = kVmPageListPageType;
-    const ZERO_MARKER_TYPE: u32 = kVmPageListZeroMarkerType;
-    const REFERENCE_TYPE: u32 = kVmPageListReferenceType;
-    const INTERVAL_TYPE: u32 = kVmPageListIntervalType;
-    const PARENT_CONTENT_TYPE: u32 = kVmPageListParentContentType;
+    const PAGE_TYPE: u32 = 0b000;
+    const ZERO_MARKER_TYPE: u32 = 0b001;
+    const REFERENCE_TYPE: u32 = 0b010;
+    const INTERVAL_TYPE: u32 = 0b011;
+    const PARENT_CONTENT_TYPE: u32 = 0b100;
 
     /// Maximum share count representable in a zero marker's upper bits.
     pub const MAX_MARKER_SHARE_COUNT: u32 = u32::MAX >> Self::TYPE_BITS;
@@ -244,23 +235,20 @@ impl VmPageOrMarker {
 
     // In addition to storing the type for an interval, we also need to track the type of interval
     // sentinel: the start, the end, or a single slot marker.
-    const INTERVAL_SENTINEL_BITS: u32 = kVmPageListIntervalSentinelBits;
+    const INTERVAL_SENTINEL_BITS: u32 = 2;
     const INTERVAL_SENTINEL_SHIFT: u32 = Self::TYPE_BITS;
     const INTERVAL_SENTINEL_MASK: u32 = (1 << Self::INTERVAL_SENTINEL_BITS) - 1;
 
     // Next we also need to store the type of interval being represented; reserve a couple of bits
     // for this. Currently we only support one type of interval: a range of zero pages, but
     // reserving 2 bits allows for more types in the future.
-    const INTERVAL_TYPE_BITS: u32 = kVmPageListIntervalTypeBits;
+    const INTERVAL_TYPE_BITS: u32 = 2;
     const INTERVAL_TYPE_SHIFT: u32 = Self::INTERVAL_SENTINEL_SHIFT + Self::INTERVAL_SENTINEL_BITS;
     const INTERVAL_TYPE_MASK: u32 = (1 << Self::INTERVAL_TYPE_BITS) - 1;
 
     const INTERVAL_BITS: u32 =
         Self::TYPE_BITS + Self::INTERVAL_SENTINEL_BITS + Self::INTERVAL_TYPE_BITS;
     const INTERVAL_MASK: u32 = (1 << Self::INTERVAL_BITS) - 1;
-
-    const _ZERO_RANGE_ALIGN_CHECK: () =
-        assert!(ZeroRange::ALIGN_BITS == VmPageOrMarker::INTERVAL_BITS);
 
     fn get_type(&self) -> u32 {
         self.raw & Self::TYPE_MASK
@@ -296,11 +284,8 @@ impl VmPageOrMarker {
 
     /// Creates a `VmPageOrMarker` from a reference.
     pub fn from_reference(ref_val: ReferenceValue) -> Self {
-        // Ensure the reference values have alignment such the type bits can be set without
-        // overlapping actual ref being stored. Unlike the page type, which does not allow the 0
-        // value to be stored, a ref value of 0 is valid and may be stored.
-        const _REF_ALIGN_CHECK: () =
-            assert!(ReferenceValue::ALIGN_BITS == VmPageOrMarker::TYPE_BITS);
+        // Unlike the page type, which does not allow the 0 value to be stored, a ref value of 0 is
+        // valid and may be stored.
         Self { raw: ref_val.value() | Self::REFERENCE_TYPE }
     }
 
@@ -688,14 +673,13 @@ impl<'a> Deref for VmPageOrMarkerRef<'a> {
 
 /// Node in a `VmPageList` representing a contiguous 64 KiB span (16 pages) of a VMO.
 #[derive(Debug)]
-#[repr(C)]
 pub struct VmPageListNode {
-    pages: [VmPageOrMarker; kVmPageListFanOut],
+    pages: [VmPageOrMarker; Self::PAGE_FAN_OUT],
 }
 
 impl VmPageListNode {
     /// Number of page slots in a node.
-    pub const PAGE_FAN_OUT: usize = kVmPageListFanOut;
+    pub const PAGE_FAN_OUT: usize = 16;
 
     /// Total size in bytes of the address range covered by a single `VmPageListNode` (64 KiB).
     pub(crate) const NODE_SPAN_BYTES: u64 = (Self::PAGE_FAN_OUT as u64) * (page::SIZE as u64);

@@ -178,9 +178,9 @@ Evaluate changed and interacting code against Rust provenance rules:
     `canary.assert()` in `drop` only when the body does nothing that depends on
     the state being valid (`Canary::drop` runs only after the `PinnedDrop::drop`
     body returns, when fields are dropped); keep it when mirroring a C++
-    destructor that calls `canary_.Assert()` first (e.g.,
-    `zircon/kernel/vm/vm_object.cc`) or before teardown or FFI calls that touch
-    state.
+    destructor that calls `canary_.Assert()` first (as in `VmObject`'s
+    `PinnedDrop::drop` in `zircon/kernel/vm/vm_object.rs`) or before teardown or
+    FFI calls that touch state.
 *   **Borrow lifetimes and function-entry protectors across blocking, unlock,
     deallocation, and rescheduling**:
     *   Apply the zero-`Freeze`-bytes and `&Self` lifetime rules in
