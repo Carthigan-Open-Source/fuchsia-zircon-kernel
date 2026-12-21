@@ -483,14 +483,6 @@ struct Thread : public ChainLockable {
     }
   };  // struct Current;
 
-  // Traits for the save state list, used to run the Save stage of migration functions.
-  struct SaveStateListTrait {
-    static fbl::SinglyLinkedListNodeState<Thread*>& node_state(Thread& thread) {
-      return thread.save_state_list_node_;
-    }
-  };
-  using SaveStateList = fbl::SinglyLinkedListCustomTraits<Thread*, SaveStateListTrait>;
-
   struct Linebuffer {
     static constexpr size_t kBufferSize = 128;
 

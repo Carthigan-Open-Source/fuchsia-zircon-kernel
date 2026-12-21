@@ -6,9 +6,8 @@
 
 use super::{SchedTime, SchedUtilization, Scheduler};
 
-#[repr(C)]
 #[derive(Clone, Copy, Debug)]
-pub struct BandwidthReservationEntry {
+pub(super) struct BandwidthReservationEntry {
     pub finish_time: SchedTime,
     pub utilization: SchedUtilization,
     pub tid: zx_types::zx_koid_t,
@@ -174,9 +173,8 @@ impl Default for BandwidthReservationEntry {
 /// reservations follows a similar process to BR when tasks block and unblock,
 /// but avoids changing deferred bandwidth reservations for remote processors in
 /// most cases.
-#[repr(C)]
 #[derive(Clone, Copy, Debug)]
-pub struct BandwidthReservationCache<const N: usize> {
+pub(super) struct BandwidthReservationCache<const N: usize> {
     pub entries: [BandwidthReservationEntry; N],
     /// The total utilization of the deferred reservations tracked by the cache.
     pub total_deferred_utilization: SchedUtilization,

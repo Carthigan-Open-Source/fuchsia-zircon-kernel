@@ -1396,7 +1396,6 @@ fn wait_for_cpu_power_off(cpu: cpu_num_t, timeout_at: zx_instant_mono_t) -> Resu
 /// handling these functions and delegates to the platform-specific subsystems for the relevant
 /// operations.
 #[pin_data]
-#[repr(C)]
 pub struct IdlePowerThread {
     /// Current and target power state of this CPU (see `TransitionLock`).
     state: StateMachineAtomic,

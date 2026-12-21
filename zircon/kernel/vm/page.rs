@@ -516,7 +516,7 @@ impl VmPage {
         }
         self.state_priv.store(new_state.as_raw(), Ordering::Relaxed);
 
-        // See comment at `percpu::vm_page_counts`.
+        // See comment at `PerCpu::vm_page_counts`.
         counts.by_state[old_state.index()].fetch_sub(1);
         counts.by_state[new_state.index()].fetch_add(1);
     }
@@ -1394,7 +1394,7 @@ impl VmPageStateBatch {
         debug_assert!(count != 0 && old_state != new_state);
         assert!(old_state.index() < VmPageState::COUNT);
         assert!(new_state.index() < VmPageState::COUNT);
-        // See comment at `percpu::vm_page_counts`.
+        // See comment at `PerCpu::vm_page_counts`.
         counts.by_state[old_state.index()].fetch_sub(count);
         counts.by_state[new_state.index()].fetch_add(count);
     }

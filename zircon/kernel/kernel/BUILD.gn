@@ -15,7 +15,6 @@ source_set("kernel") {
 
   sources = [
     "mp_ffi.cc",
-    "scheduler_ffi.cc",
     "thread_ffi.cc",
     "wait.cc",
     "wait_ffi.cc",
@@ -78,41 +77,6 @@ kernel_bindgen_crate("event-bindings") {
     "non_upper_case_globals",
   ]
   raw_lines = [ "#![no_std]" ]
-}
-
-kernel_bindgen_crate("percpu-bindings") {
-  visibility = [ "//zircon/kernel/*" ]
-  headers = [ "//zircon/kernel/include/kernel/percpu.h" ]
-  non_rust_deps = [ ":kernel" ]
-  cpp = true
-
-  notice_year = 2026
-
-  function_blocklist = [ ".*" ]
-
-  type_allowlist = [
-    "percpu",
-    "OpaqueStorage",
-    "guest_stats",
-    "Scheduler",
-    "vm_page_counts",
-    "vm_page_counts_t",
-  ]
-  type_blocklist = [ "Scheduler_.*" ]
-  opaque_types = [
-    "OpaqueStorage",
-    "Scheduler",
-    "vm_page_counts",
-  ]
-  additional_bindgen_flags = [ "--no-recursive-allowlist" ]
-  expect_lints = [
-    "non_camel_case_types",
-    "non_upper_case_globals",
-  ]
-  raw_lines = [
-    "#![no_std]",
-    "pub type ulong = ::core::ffi::c_ulong;",
-  ]
 }
 
 kernel_bindgen_crate("thread-layout-bindings") {
@@ -305,7 +269,6 @@ kernel_rust_mod("kernel-rs") {
   deps = [
     ":event-bindings",
     ":mutex-bindings",
-    ":percpu-bindings",
     ":thread-layout-bindings",
     ":wait-queue-bindings",
     "//sdk/rust/zx-status",

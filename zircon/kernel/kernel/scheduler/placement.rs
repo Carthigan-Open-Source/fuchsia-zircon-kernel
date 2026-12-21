@@ -2013,7 +2013,7 @@ impl Scheduler {
     /// Guarantees that the returned `CpuNum` is an initialized CPU index in
     /// `0..PerCpu::processor_count()` (never `INVALID_CPU`, panicking if no valid
     /// target CPU exists).
-    pub unsafe fn find_target_cpu(thread: *mut Thread, unblock_type: UnblockType) -> CpuNum {
+    pub(super) unsafe fn find_target_cpu(thread: *mut Thread, unblock_type: UnblockType) -> CpuNum {
         let trace = local_ktrace_begin_scope!(COMMON, "find_target");
 
         // Determine the set of CPUs the thread is allowed to run on.
@@ -2159,7 +2159,7 @@ impl Scheduler {
     /// # Safety
     /// The caller must ensure `self` is the current CPU's `Scheduler`, that
     /// interrupts are disabled, and that `self`'s `queue_lock_` is NOT held.
-    pub unsafe fn steal_work(
+    pub(super) unsafe fn steal_work(
         &self,
         now: SchedTime,
         processing_rate: SchedProcessingRate,
@@ -2570,14 +2570,13 @@ impl Scheduler {
         // Move the `save_state_list` to a local, stack allocated list. This allows us to relinquish
         // the `queue_lock` for the rest of the method.
         //
-        // This runs on every reschedule. `cpp_scheduler_lock_queue` and
-        // `cpp_scheduler_unlock_queue` are inlined across the language boundary, so the common
-        // empty case is one call to `rust_monitored_spinlock_acquire`, a load and test of the list
-        // head, and one call to `rust_monitored_spinlock_release`. Like every `QueueLockGuard`
-        // acquisition, it takes the raw `MonitoredSpinLock`, which lockdep does not validate.
-        // TODO(https://fxbug.dev/537458631)
-        // SAFETY: `self` is valid, interrupts are disabled, and `queue_lock_` is not
-        // held. `_guard` holds `queue_lock_` while checking and moving `save_state_list`.
+        // This runs on every reschedule. `QueueLockGuard` acquires and releases the underlying
+        // `MonitoredSpinLock` inline (without lockdep validation), so the common empty case is
+        // acquire, a load and test of the list head, and release.
+        // TODO(https://fxbug.dev/537458631): Route through lockdep-tracked `KMutexGuard` once
+        // hot-path overhead is acceptable.
+        // SAFETY: `self` is valid, interrupts are disabled, and `queue_lock` is not
+        // held. `_guard` holds `queue_lock` while checking and moving `save_state_list`.
         let local_save_state_list = unsafe {
             let sched_ptr = core::ptr::from_ref(self).cast_mut();
             let _guard = QueueLockGuard::acquire(sched_ptr);

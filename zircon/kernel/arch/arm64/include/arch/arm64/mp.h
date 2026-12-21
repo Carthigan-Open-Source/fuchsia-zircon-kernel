@@ -22,8 +22,6 @@
 
 #include <kernel/cpu.h>
 
-struct percpu;
-
 // Use the x20 register to always point at the local cpu structure for fast access.
 // Mark as volatile so the compiler always emits a read rather than caching across a reschedule.
 template <typename T, size_t Offset>
@@ -39,11 +37,6 @@ template <typename T, size_t Offset>
     __asm__ volatile("ldr %[val], [x20, %[offset]]" : [val] "=r"(value) : [offset] "Ir"(Offset));
     return value;
   }
-}
-
-// Return a pointer to the high-level percpu struct for the calling CPU.
-inline struct percpu* arch_get_curr_percpu() {
-  return arm64_read_percpu_field<percpu*, PERCPU_HIGH_LEVEL_PERCPU_OFFSET>();
 }
 
 inline cpu_num_t arch_curr_cpu_num() {

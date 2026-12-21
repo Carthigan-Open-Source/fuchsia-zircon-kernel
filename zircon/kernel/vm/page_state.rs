@@ -56,10 +56,9 @@ impl VmPageState {
 }
 
 /// Counts of VM pages by state.
-#[repr(C)]
 #[derive(Debug, Default)]
 pub struct VmPageCounts {
-    /// See comment in `percpu::vm_page_counts` for why we used a `RelaxedAtomic`.
+    /// See comment in `PerCpu::vm_page_counts` for why we used a `RelaxedAtomic`.
     pub by_state: [RelaxedAtomicI64; VmPageState::COUNT],
 }
 
@@ -91,9 +90,6 @@ impl core::fmt::Display for VmPageState {
 
 zr::static_assert!(core::mem::size_of::<VmPageState>() == 1);
 zr::static_assert!(core::mem::align_of::<VmPageState>() == 1);
-zr::static_assert!(core::mem::size_of::<VmPageCounts>() == 12 * 8);
-zr::static_assert!(core::mem::align_of::<VmPageCounts>() == 8);
-zr::static_assert!(core::mem::offset_of!(VmPageCounts, by_state) == 0);
 zr::static_assert!({
     let mut i = 0;
     while i < VmPageState::COUNT {

@@ -22,8 +22,6 @@
 
 #include <kernel/cpu.h>
 
-struct percpu;
-
 // Mark as volatile to force a read of the field to make sure the compiler
 // always emits a read when asked and does not cache a copy between, since a
 // reschedule could move execution to another CPU.
@@ -40,11 +38,6 @@ template <typename T, size_t Offset>
     __asm__ volatile("ld %0, %1(s11)" : "=r"(value) : "I"(Offset));
     return value;
   }
-}
-
-// Return a pointer to the high-level percpu struct for the calling CPU.
-inline struct percpu* arch_get_curr_percpu() {
-  return riscv64_read_percpu_field<percpu*, PERCPU_HIGH_LEVEL_PERCPU_OFFSET>();
 }
 
 inline cpu_num_t arch_curr_cpu_num() {

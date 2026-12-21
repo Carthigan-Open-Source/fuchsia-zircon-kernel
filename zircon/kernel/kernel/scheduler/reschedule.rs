@@ -11,10 +11,9 @@ use super::{
     K_DEFAULT_FAIR_PERIOD, K_EXPECTED_RUNTIME_ALPHA, K_EXPECTED_RUNTIME_BETA,
     K_RECIPROCAL_DEFAULT_FAIR_PERIOD, LOCAL_KTRACE_LEVEL, Placement,
     SCHEDULER_QUEUE_TRACING_ENABLED, SchedDuration, SchedProcessingRate, SchedTime,
-    SchedUtilization, SchedWeight, Scheduler, cpp_scheduler_lock_queue, cpp_scheduler_unlock_queue,
-    cpu_stats_get, fair_demand_weighted_decay_enabled, sample_mono_time,
-    sample_mono_time_and_boot_ticks, sched_ns, sched_trace_context_switch, scheduler_get,
-    thread_get_lock,
+    SchedUtilization, SchedWeight, Scheduler, cpu_stats_get, fair_demand_weighted_decay_enabled,
+    sample_mono_time, sample_mono_time_and_boot_ticks, sched_ns, sched_trace_context_switch,
+    scheduler_get, thread_get_lock,
 };
 use crate::counters::define_kcounter;
 use crate::kconcurrent::{
@@ -41,11 +40,10 @@ const K_EXPECTED_RUNTIME_MIN_DECAY_WEIGHT_SHIFT: u32 = 4;
 
 /// Indicates whether the CPU stats being updated is for a busy or idle time
 /// segment.
-#[repr(i32)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CpuStatsSegmentType {
-    Busy = 0,
-    Idle = 1,
+enum CpuStatsSegmentType {
+    Busy,
+    Idle,
 }
 
 /// Whether `Scheduler::reschedule_common` should expire the current thread's remaining time slice
@@ -67,32 +65,47 @@ pub(super) enum RescheduleTimeslice {
 /// loads of `Thread::flags_` (which cannot be CSE'd across the intervening
 /// calls) for values that are invariant for the duration of the operation.
 #[derive(Debug, Clone, Copy)]
-pub struct RustRescheduleResult {
-    pub need_context_switch: bool,
-    pub timeslice_expired: bool,
-    pub current_is_migrating: bool,
-    pub next_thread: *mut Thread,
+struct RustRescheduleResult {
+    need_context_switch: bool,
+    timeslice_expired: bool,
+    current_is_migrating: bool,
+    next_thread: *mut Thread,
     /// Whether `current_thread` is the idle thread.
-    pub curr_is_idle: bool,
+    curr_is_idle: bool,
     /// Whether `next_thread` is the idle thread.
-    pub next_is_idle: bool,
+    next_is_idle: bool,
 }
 
 impl Scheduler {
+    /// Acquires this scheduler's `queue_lock` untracked.
+    ///
     /// # Safety
-    /// The caller must ensure that interrupts are disabled, `queue_lock_` is not
-    /// already held by the current CPU, and lock ordering invariants are respected.
+    ///
+    /// - Interrupts must already be disabled on the calling CPU, `queue_lock` must not already be
+    ///   held by the calling CPU, and lock ordering invariants must be respected.
+    /// - This acquisition must be paired with a matching [`Self::unlock_queue`] on the same CPU
+    ///   before interrupts are re-enabled or the thread blocks or migrates.
+    #[inline]
     pub(super) unsafe fn lock_queue(&self) {
-        // SAFETY: `self` points to a valid `Scheduler` instance, interrupts are
-        // disabled, and `queue_lock_` is not already held.
-        unsafe { cpp_scheduler_lock_queue(self) }
+        // SAFETY: Interrupts are disabled, `queue_lock` is not already held, and the caller
+        // upholds the matching same-CPU `unlock_queue` obligation per this method's `# Safety`
+        // contract.
+        unsafe { self.queue_lock.raw_mutex().acquire(ksync::source_tag!()) }
     }
 
+    /// Releases this scheduler's `queue_lock` untracked.
+    ///
     /// # Safety
-    /// The caller must ensure that `queue_lock_` is currently held by the current CPU.
+    ///
+    /// - Interrupts must be disabled on the calling CPU, and `queue_lock` must currently be held
+    ///   untracked by the calling CPU (acquired via [`Self::lock_queue`]).
+    /// - No references guarded by `queue_lock` may remain live.
+    #[inline]
     pub(super) unsafe fn unlock_queue(&self) {
-        // SAFETY: `self` points to a valid `Scheduler` instance with `queue_lock_` held.
-        unsafe { cpp_scheduler_unlock_queue(self) }
+        // SAFETY: Interrupts are disabled, `queue_lock` is held untracked by the calling CPU with
+        // no live guarded borrows per caller contract, and `&self` keeps `self.queue_lock` live
+        // until `release` returns.
+        unsafe { self.queue_lock.raw_mutex().release() }
     }
 
     /// Updates a segment of the CPU stats idle or busy timelines.
@@ -961,11 +974,11 @@ impl Scheduler {
     ///
     /// # Safety
     ///
-    /// - `self` must be the current CPU's `Scheduler` with interrupts disabled and `queue_lock_`
-    ///   held **untracked** (via `cpp_scheduler_lock_queue` / `lock_queue` / `QueueLockGuard`, not
-    ///   via lockdep-tracked `ksync::lock!`) (`TA_REQ(queue_lock_)`).
-    /// - No other scheduler `queue_lock_` or power-controller lock may be held on the current CPU.
-    /// - Caller invariants must tolerate `queue_lock_` being temporarily released and re-acquired.
+    /// - `self` must be the current CPU's `Scheduler` with interrupts disabled and `queue_lock`
+    ///   held **untracked** (via `lock_queue` / `QueueLockGuard`, not via lockdep-tracked
+    ///   `ksync::lock!`) (`TA_REQ(queue_lock)`).
+    /// - No other scheduler `queue_lock` or power-controller lock may be held on the current CPU.
+    /// - Caller invariants must tolerate `queue_lock` being temporarily released and re-acquired.
     unsafe fn reschedule_power_control(
         &self,
         now: SchedTime,
@@ -1517,11 +1530,10 @@ impl Scheduler {
             self.process_save_state_list();
         }
 
-        let sched_ptr = self as *const Scheduler as *mut Scheduler;
-        // SAFETY: `sched_ptr` is valid, interrupts are disabled, and `queue_lock_` is
+        // SAFETY: `self` is valid, interrupts are disabled, and `queue_lock` is
         // not currently held.
         unsafe {
-            cpp_scheduler_lock_queue(sched_ptr);
+            self.lock_queue();
         }
 
         if timeslice == RescheduleTimeslice::Expire {
@@ -1553,10 +1565,10 @@ impl Scheduler {
 
         let next_thread = result.next_thread;
         let (curr_is_idle, next_is_idle) = (result.curr_is_idle, result.next_is_idle);
-        // SAFETY: `self` is the current CPU's `Scheduler` with interrupts disabled, `queue_lock_`
-        // is held untracked (acquired via `cpp_scheduler_lock_queue` above), no other `queue_lock_`
+        // SAFETY: `self` is the current CPU's `Scheduler` with interrupts disabled, `queue_lock`
+        // is held untracked (acquired via `self.lock_queue()` above), no other `queue_lock`
         // or power-controller lock is held on the current CPU (`num_spinlocks_held() == 0` on
-        // entry), and `reschedule_common` tolerates `queue_lock_` being temporarily released and
+        // entry), and `reschedule_common` tolerates `queue_lock` being temporarily released and
         // re-acquired before updating the processing rate and CPU stats below.
         let down_hold_deadline = unsafe { self.reschedule_power_control(now, next_is_idle) };
 
@@ -1627,7 +1639,7 @@ impl Scheduler {
         // Almost done, we need to handle the actual context switch (if any).
         if result.need_context_switch {
             // SAFETY: Both `current_thread` and `next_thread` are locked, and
-            // `queue_lock_` is held prior to `cpp_scheduler_unlock_queue`.
+            // `queue_lock` is held prior to `self.unlock_queue()`.
             unsafe {
                 local_ktrace_instant!(
                     DETAILED,
@@ -1641,7 +1653,7 @@ impl Scheduler {
                 );
                 self.trace_thread_queue_event(ktrace::intern_string!("tqe_astart"), next_thread);
                 // Release queue lock before context switching.
-                cpp_scheduler_unlock_queue(sched_ptr);
+                self.unlock_queue();
 
                 // Finish the migration of the current thread, if pending.
                 if result.current_is_migrating {
@@ -1693,12 +1705,12 @@ impl Scheduler {
             // token before restoring the saved token and syncing it back.
             ChainLockTransaction::active_ref(&token).assert_num_locks_held(1);
             // SAFETY: `saved_state` is valid, `curr_lock` is valid and held by the
-            // active transaction, and `queue_lock_` is held on `sched_ptr`.
+            // active transaction, and `queue_lock` is held on `self`.
             unsafe {
                 (*curr_lock).assert_held(&token);
                 ChainLockTransaction::restore_state(saved_state);
                 (*curr_lock).sync_token(&token);
-                cpp_scheduler_unlock_queue(sched_ptr);
+                self.unlock_queue();
             }
         }
     }

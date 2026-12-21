@@ -110,29 +110,27 @@ define_kcounter!(
     Sum
 );
 
-#[repr(i32)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum EvaluateStatus {
-    Selected = 0,
-    Idle = 1,
-    StealWork = 2,
+pub(super) enum EvaluateStatus {
+    Selected,
+    Idle,
+    StealWork,
 }
 
 /// A utility result type to help avoid missing updates to a thread's
 /// start/finish times when dequeuing from a run queue with a variable
 /// timeline.
-#[repr(C)]
 #[derive(Debug)]
-pub struct EvaluateResult {
-    pub status: EvaluateStatus,
-    pub thread: *mut Thread,
-    pub mono_start_time_ns: SchedTime,
-    pub mono_finish_time_ns: SchedTime,
+pub(super) struct EvaluateResult {
+    pub(super) status: EvaluateStatus,
+    pub(super) thread: *mut Thread,
+    pub(super) mono_start_time_ns: SchedTime,
+    pub(super) mono_finish_time_ns: SchedTime,
 }
 
 impl EvaluateResult {
     /// Constructs an empty result.
-    pub fn empty() -> Self {
+    pub(super) fn empty() -> Self {
         Self {
             status: EvaluateStatus::Idle,
             thread: core::ptr::null_mut(),
@@ -143,7 +141,7 @@ impl EvaluateResult {
 
     /// Constructs a selected result from a `DequeueResult`, preserving any
     /// pending update to start/finish times.
-    pub fn selected(mut res: DequeueResult) -> Self {
+    pub(super) fn selected(mut res: DequeueResult) -> Self {
         let out = Self {
             status: EvaluateStatus::Selected,
             thread: res.thread,
@@ -229,12 +227,11 @@ impl Drop for EvaluateResult {
 /// A utility result type to help avoid missing updates to a thread's
 /// start/finish times when dequeuing from a run queue with a variable
 /// timeline.
-#[repr(C)]
 #[derive(Debug)]
-pub struct DequeueResult {
-    pub thread: *mut Thread,
-    pub mono_start_time_ns: SchedTime,
-    pub mono_finish_time_ns: SchedTime,
+pub(super) struct DequeueResult {
+    pub(super) thread: *mut Thread,
+    pub(super) mono_start_time_ns: SchedTime,
+    pub(super) mono_finish_time_ns: SchedTime,
 }
 
 impl DequeueResult {
@@ -329,13 +326,6 @@ impl Drop for DequeueResult {
         );
     }
 }
-
-// DequeueResult layout parity
-zr::static_assert!(core::mem::size_of::<DequeueResult>() == 24);
-zr::static_assert!(core::mem::align_of::<DequeueResult>() == 8);
-zr::static_assert!(core::mem::offset_of!(DequeueResult, thread) == 0);
-zr::static_assert!(core::mem::offset_of!(DequeueResult, mono_start_time_ns) == 8);
-zr::static_assert!(core::mem::offset_of!(DequeueResult, mono_finish_time_ns) == 16);
 
 impl Scheduler {
     /// Emits queue event traces for trace-based scheduler performance analysis.

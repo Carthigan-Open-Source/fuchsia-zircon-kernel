@@ -19,9 +19,10 @@ use crate::kconcurrent::{
     ChainLockTransaction, ChainLocked, IRQ_SAVE_OPTION, clt_tag, single_chain_lock_guard_owned,
 };
 use crate::kernel::mp::{SMP_MAX_CPUS, cpu_num_to_mask};
-use crate::kernel::percpu::{CpuStats, PerCpu};
+use crate::kernel::percpu::PerCpu;
 use crate::kernel::recurring_callback::StaticRecurringCallback;
 use crate::kernel::scheduler;
+use crate::kernel::stats::CpuStats;
 use crate::kernel::thread::{
     Backtrace, DEFAULT_PRIORITY, Thread, create_with_priority, reschedule, thread_id_to_thread_slow,
 };

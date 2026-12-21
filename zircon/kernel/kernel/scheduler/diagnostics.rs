@@ -6,9 +6,8 @@
 
 use super::profile::{EffectiveProfile, RunQueueKind, SchedDiscipline, SchedulerState};
 use super::{
-    QueueLockBusy, QueueLockGuard, QueueLockIrqSaveGuard, RawFileWriter, SchedDuration, SchedTime,
-    SchedUtilization, SchedWeight, Scheduler, cpu_stats_get, peek_is_idle, scheduler_get,
-    thread_name,
+    QueueLockBusy, QueueLockGuard, RawFileWriter, SchedDuration, SchedTime, SchedUtilization,
+    SchedWeight, Scheduler, peek_is_idle, thread_name,
 };
 use crate::kconcurrent::{
     ChainLockTransaction, DONE, NO_IRQ_SAVE_OPTION, TransactionResult, clt_tag,
@@ -19,22 +18,13 @@ use crate::kernel::thread::Thread;
 use crate::kernel::types::cpu_num_t as CpuNum;
 use crate::platform_rs::timer::DurationBoot;
 use core::fmt::Write;
-use core::mem::MaybeUninit;
 use fbl::NameArray;
 use zx_types::ZX_MAX_NAME_LEN;
 
 /// Returns the CPU stats for the given CPU number, forward projected to account for idle or
 /// normalized busy time elapsed since the last relevant state change.
 pub fn get_projected_cpu_stats(cpu_num: CpuNum) -> CpuStats {
-    assert!((cpu_num as usize) < PerCpu::processor_count());
-    let mut stats = MaybeUninit::uninit();
-    // SAFETY: `cpu_num` is bounds-checked to be in `0..PerCpu::processor_count()`, `queue_lock_`
-    // is not held by this (safe, public) entry point, and `stats.as_mut_ptr()` is a valid stack
-    // pointer to uninitialized storage that `project_cpu_stats` fully initializes.
-    unsafe {
-        Scheduler::project_cpu_stats(cpu_num, stats.as_mut_ptr());
-        stats.assume_init()
-    }
+    Scheduler::project_cpu_stats(cpu_num)
 }
 
 impl Scheduler {
@@ -191,71 +181,42 @@ impl Scheduler {
 }
 
 impl Scheduler {
-    /// Writes the CPU stats for the given CPU number to `out_stats`, forward
-    /// projected to account for idle or normalized busy time elapsed since the
-    /// last relevant state change.
-    ///
-    /// # Safety
-    ///
-    /// The caller must ensure that `cpu_num` is a valid CPU number, that `out_stats`
-    /// points to valid memory for a `CpuStats` structure, and that the target CPU's
-    /// `queue_lock_` is not already held.
-    unsafe fn project_cpu_stats(cpu_num: CpuNum, out_stats: *mut CpuStats) {
-        debug_assert!((cpu_num as usize) < PerCpu::processor_count());
+    /// Returns the CPU stats for the given CPU number, forward projected to account for idle or
+    /// normalized busy time elapsed since the last relevant state change.
+    fn project_cpu_stats(cpu_num: CpuNum) -> CpuStats {
+        assert!((cpu_num as usize) < PerCpu::processor_count());
 
-        // SAFETY: `cpu_num` is a valid CPU number, so `scheduler_get` and
-        // `cpu_stats_get` return valid pointers.
-        let (scheduler, percpu_stats_ptr) =
-            unsafe { (scheduler_get(cpu_num), cpu_stats_get(cpu_num)) };
-
-        // SAFETY: `scheduler` is valid and `queue_lock_` is not already held.
-        let _guard = unsafe { QueueLockIrqSaveGuard::acquire(scheduler) };
+        // SAFETY: `cpu_num` was bounds-checked above to be in `0..PerCpu::processor_count()`.
+        let percpu = unsafe { PerCpu::get(cpu_num) };
+        ksync::lock!(let _guard = percpu.scheduler.queue_lock().lock_with(ksync::source_tag!()));
 
         // Some CPU stats values are synchronized by the queue lock, while others are
-        // updated via unsynchronized relaxed atomic writes. Copy word-by-word with
-        // relaxed atomic loads to avoid formal data races on the unsynchronized
-        // members, matching `concurrent::WellDefinedCopyFrom`.
-        const WORD_COUNT: usize = {
-            assert!(core::mem::size_of::<CpuStats>().is_multiple_of(core::mem::size_of::<u64>()));
-            core::mem::size_of::<CpuStats>() / core::mem::size_of::<u64>()
-        };
-        let src_words = percpu_stats_ptr.cast::<core::sync::atomic::AtomicU64>();
-        let dst_words = out_stats.cast::<u64>();
-        for i in 0..WORD_COUNT {
-            // SAFETY: Both `percpu_stats_ptr` and `out_stats` point to valid,
-            // 8-byte-aligned `CpuStats` structs (`17 * 8 == 136` bytes).
-            unsafe {
-                let val = (*src_words.add(i)).load(core::sync::atomic::Ordering::Relaxed);
-                dst_words.add(i).write(val);
-            }
-        }
+        // updated via unsynchronized relaxed atomic writes. Copy field-by-field using
+        // relaxed atomic loads for the atomic counters and plain reads for the
+        // queue-lock-guarded energy fields.
+        // SAFETY: `percpu.stats.get()` points to the initialized `CpuStats` in `PerCpu`, and
+        // `_guard` holds `percpu.scheduler`'s `queue_lock`.
+        let mut stats = unsafe { CpuStats::copy_from_relaxed(percpu.stats.get()) };
 
         let now = SchedTime::from_raw(crate::platform_rs::timer::current_mono_time().0);
-        // SAFETY: `out_stats` was initialized above and is exclusively owned by this call.
-        let last_updated_instant = unsafe { (*out_stats).last_updated_instant };
-        let duration_since_last_update_ns = now - SchedTime::from_raw(last_updated_instant);
+        let duration_since_last_update_ns = now - SchedTime::from_raw(stats.last_updated_instant);
         debug_assert!(
             duration_since_last_update_ns.raw_value() >= 0,
             "now={} last_updated_instant={} duration_since_last_update_ns={}",
             now.raw_value(),
-            last_updated_instant,
+            stats.last_updated_instant,
             duration_since_last_update_ns.raw_value()
         );
 
         if peek_is_idle(cpu_num) {
-            // SAFETY: `out_stats` is valid and exclusively owned by this call.
-            unsafe {
-                (*out_stats).idle_time += duration_since_last_update_ns.raw_value();
-            }
+            stats.idle_time += duration_since_last_update_ns.raw_value();
         } else {
-            // SAFETY: `scheduler` is valid and its `queue_lock_` is held by `_guard`.
-            let rate = unsafe { (*scheduler).processing_rate() };
+            // SAFETY: `_guard` holds `percpu.scheduler`'s `queue_lock`.
+            let rate = unsafe { percpu.scheduler.processing_rate() };
             let scaled = SchedDuration::from(duration_since_last_update_ns * rate).raw_value();
-            // SAFETY: `out_stats` is valid and exclusively owned by this call.
-            unsafe {
-                (*out_stats).normalized_busy_time += scaled;
-            }
+            stats.normalized_busy_time += scaled;
         }
+        stats
     }
 }
 

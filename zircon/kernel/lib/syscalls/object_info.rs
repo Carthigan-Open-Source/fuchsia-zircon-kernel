@@ -188,8 +188,8 @@ fn get_cpu_stats(cpu_num: u32) -> zx_info_cpu_stats_t {
 
 fn get_guest_cpu_stats(cpu_num: u32, cpu: &PerCpu) -> zx_info_guest_stats_t {
     // `Ordering::Relaxed` is sufficient because guest telemetry counters are independent
-    // monotonically increasing counters updated via `GUEST_STATS_INC` (`__ATOMIC_RELAXED`) and do
-    // not synchronize access to any other memory.
+    // monotonically increasing counters updated via `guest_stats_inc!` (`Ordering::Relaxed`) and
+    // do not synchronize access to any other memory.
     #[cfg_attr(target_arch = "riscv64", allow(unused_mut))]
     let mut stats = zx_info_guest_stats_t {
         cpu_number: cpu_num,

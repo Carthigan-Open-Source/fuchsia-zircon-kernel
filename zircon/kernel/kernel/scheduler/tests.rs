@@ -30,11 +30,12 @@ mod tests {
         Affine, CpuIdleState, DEEP_IDLE_ACCOUNTING, K_DEFAULT_FAIR_PERIOD, K_MINIMUM_FAIR_CAPACITY,
         K_RECIPROCAL_DEFAULT_FAIR_PERIOD, K_THREAD_UTILIZATION_MAX, MAX_BANDWIDTH_RESERVATIONS,
         MAX_OPP_DOWN_HYSTERESIS_US, PerCpu, QueueLockGuard, QueueLockIrqSaveGuard,
-        RustSchedulerState, SchedDuration, SchedProcessingRate, SchedTime, SchedUtilization,
-        SchedWeight, Scheduler, ScopedCpuDeepSuspend, ScopedCpuIdleState, Slope, UnblockType,
-        ZX_TIME_INFINITE, clamp_opp_down_hysteresis_us, cpu_stats_get, peek_active_mask,
-        peek_cpu_idle_state, peek_deep_suspend_mask, pi_target_eligibility_enabled, sched_ms,
-        sched_ns, sched_us, set_cpu_idle_state, shallow_idle_energy_nj, snapshot_cpu_idle_states,
+        RustSchedulerState, SCHEDULER_QUEUE_LOCK_STRING_REG, SchedDuration, SchedProcessingRate,
+        SchedTime, SchedUtilization, SchedWeight, Scheduler, SchedulerQueueLockClass,
+        ScopedCpuDeepSuspend, ScopedCpuIdleState, Slope, UnblockType, ZX_TIME_INFINITE,
+        clamp_opp_down_hysteresis_us, cpu_stats_get, peek_active_mask, peek_cpu_idle_state,
+        peek_deep_suspend_mask, pi_target_eligibility_enabled, sched_ms, sched_ns, sched_us,
+        set_cpu_idle_state, shallow_idle_energy_nj, snapshot_cpu_idle_states,
         thread_blocking_wait_queue, thread_get_lock, unblock_list_raw, unblock_raw,
         unblock_synchronous_raw,
     };
@@ -50,6 +51,9 @@ mod tests {
     use crate::kernel::mp;
     use crate::kernel::scheduler_state::{
         HIGHEST_PRIORITY, LOWEST_PRIORITY, SchedulerStateBaseProfile, ThreadStateKind,
+    };
+    use crate::kernel::spin_tracing::{
+        IdStringRef, LOCK_TYPE_SPINLOCK, LockNameStorage, LockNameStorageOps,
     };
     use crate::kernel::thread::{
         AutoPreemptDisabler, DEFAULT_PRIORITY, Thread, ThreadPtr, UnblockList, create_etc,
@@ -5602,7 +5606,8 @@ mod tests {
                 let preempt = AutoPreemptDisabler::new();
                 unittest::assert_eq!(curr_cpu_num(), this_cpu);
 
-                // Every field of `Scheduler` is wrapped in `UnsafeCell`, matching `scheduler_get`.
+                // Callers only mutate interior-mutable fields of `Scheduler`, matching
+                // `scheduler_get`.
                 let sched_ptr = core::ptr::from_ref(&PerCpu::get_current().scheduler).cast_mut();
                 let ready_start = current_boot_time();
                 let mut sample: Option<ContendedSample> = None;
@@ -6475,5 +6480,54 @@ mod tests {
         unittest::expect_true!(run_set_cpu_affinity_blocked_read_lock::<enable_pi::No>());
         #[cfg(target_has_atomic = "128")]
         unittest::expect_true!(run_set_cpu_affinity_blocked_read_lock::<enable_pi::Yes>());
+    }
+
+    /// Verifies CPU 0's `Scheduler::queue_lock` spin-tracing class name.
+    #[test]
+    fn test_boot_cpu_queue_lock_spin_tracing_name() {
+        // SAFETY: `BOOT_CPU_ID` is the boot CPU (`< PerCpu::processor_count()`).
+        let boot_lock = unsafe { PerCpu::get(BOOT_CPU_ID) }.scheduler.queue_lock().raw_mutex();
+        if cfg!(scheduler_lock_spin_tracing_enabled) {
+            unittest::expect_eq!(
+                boot_lock.class_name_ref().id(),
+                SCHEDULER_QUEUE_LOCK_STRING_REG.id()
+            );
+        } else {
+            unittest::expect_eq!(boot_lock.class_name_ref().id(), IdStringRef::disabled().id());
+        }
+    }
+
+    /// Verifies unregistered `LockClassRegistration` pre-populates offset-0 name storage.
+    #[test]
+    fn test_unregistered_lock_class_registration_name() {
+        // Intentionally not placed in `rust_lock_classes`, so `RustLockClassRegistrar` never
+        // placement-constructs a C++ `LockClassState` in `state_storage`.
+        static UNREGISTERED_NEW: ksync::LockClassRegistration =
+            ksync::LockClassRegistration::new(SCHEDULER_QUEUE_LOCK_STRING_REG);
+        static UNREGISTERED_WITH_FLAGS: ksync::LockClassRegistration =
+            ksync::LockClassRegistration::with_flags(
+                SCHEDULER_QUEUE_LOCK_STRING_REG,
+                <SchedulerQueueLockClass as ksync::LockClass>::FLAGS,
+            );
+
+        for reg in [&UNREGISTERED_NEW, &UNREGISTERED_WITH_FLAGS] {
+            let mut storage = LockNameStorage::<LOCK_TYPE_SPINLOCK, true>::new();
+            // SAFETY: When `cfg!(with_lock_dep)` is enabled, `reg.get()` returns a properly
+            // aligned pointer to `reg`'s `'static` `LockClassStateStorage` whose offset 0 is
+            // pre-populated with `SCHEDULER_QUEUE_LOCK_STRING_REG` (a `'static InternedString`
+            // in `__fxt_interned_string_table`) and never mutated; otherwise `reg.get()` is null,
+            // which `set_lock_class_id` treats as a no-op.
+            unsafe { storage.set_lock_class_id(reg.get()) };
+            if cfg!(with_lock_dep) {
+                unittest::expect_false!(reg.get().is_null());
+                unittest::expect_eq!(
+                    storage.class_name_ref().id(),
+                    SCHEDULER_QUEUE_LOCK_STRING_REG.id()
+                );
+            } else {
+                unittest::expect_true!(reg.get().is_null());
+                unittest::expect_eq!(storage.class_name_ref().id(), IdStringRef::invalid().id());
+            }
+        }
     }
 }

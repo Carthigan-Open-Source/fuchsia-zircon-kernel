@@ -28,7 +28,6 @@
 use core::cell::{Cell, UnsafeCell};
 use core::ffi::c_void;
 use core::fmt::Write;
-use core::mem::{align_of, size_of};
 use core::pin::Pin;
 use core::ptr::{self, NonNull};
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
@@ -316,11 +315,6 @@ pub struct Timer {
     /// Whether this timer wakes a deeply idle CPU or may be deferred across runtime deep idle.
     wakeup: TimerWakeup,
 }
-
-// `struct percpu` reserves `OpaqueStorage<72, 8>` for its `Timer` fields; `percpu.rs` also checks
-// this size and alignment against the bindgen view of `struct percpu`.
-static_assert!(size_of::<Timer>() == 72);
-static_assert!(align_of::<Timer>() == 8);
 
 // SAFETY: All interior mutability in `Timer` is synchronized across CPUs by `TimerLock`
 // (`node`, `scheduled_time`, `slack`, `rearm`) or atomic operations (`callback`, `arg`,
@@ -883,7 +877,6 @@ type TimerList = DoublyLinkedList<NonNull<Timer>, TimerQueueTag>;
 /// `TimerQueue`s are constructed in place in [`PerCpu`] and live there for the lifetime of the
 /// system, so they are never moved.
 #[pin_data]
-#[repr(C)]
 pub struct TimerQueue {
     /// Waking timers on the monotonic timeline are placed in this list.
     #[pin]
@@ -939,11 +932,6 @@ enum PlatformTimerWrite {
     /// Skip writing hardware when `next_timer_deadline` is unchanged (used on local head cancel).
     IfChanged,
 }
-
-// `struct percpu` reserves `OpaqueStorage<56, 8>` for `timer_queue`; `percpu.rs` also checks this
-// size and alignment against the bindgen view of `struct percpu`.
-static_assert!(size_of::<TimerQueue>() == 56);
-static_assert!(align_of::<TimerQueue>() == 8);
 
 /// Snapshot of the calling CPU's armed hardware timer comparator deadline produced by
 /// [`TimerQueue::peek_next_deadline`].

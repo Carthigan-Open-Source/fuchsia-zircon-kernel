@@ -12,38 +12,28 @@ use core::sync::atomic::{AtomicPtr, AtomicU64, AtomicUsize, Ordering, compiler_f
 
 use debug::dprintf;
 use kalloc::prelude::*;
-use percpu_bindings as bindings;
 use pin_init::{PinInit, pin_data, pin_init};
 
 use crate::arch_rs::MAX_CACHE_LINE;
 use crate::counters::CounterArena;
-pub use crate::kconcurrent::ChainLockTransaction;
+use crate::kconcurrent::ChainLockTransaction;
 use crate::kernel::cpu_distance_map::CpuDistanceMap;
-pub use crate::kernel::cpu_search_set::CpuSearchSet;
-pub use crate::kernel::dpc::DpcRunner;
+use crate::kernel::cpu_search_set::CpuSearchSet;
+use crate::kernel::dpc::DpcRunner;
 use crate::kernel::idle_power_thread::IdlePowerThread;
-pub use crate::kernel::scheduler::Scheduler;
-use crate::kernel::scheduler::{CpuIdleStateSlot, SchedProcessingRate};
-pub use crate::kernel::stats::{CpuStats, GuestStats};
+use crate::kernel::scheduler::{CpuIdleStateSlot, SchedProcessingRate, Scheduler};
+use crate::kernel::stats::{CpuStats, GuestStats};
 use crate::kernel::thread::{AutoPreemptDisabler, Linebuffer};
-pub use crate::kernel::timer::TimerQueue;
-use crate::kernel::timer::{Timer, ZX_CLOCK_BOOT, ZX_CLOCK_MONOTONIC};
+use crate::kernel::timer::{Timer, TimerQueue, ZX_CLOCK_BOOT, ZX_CLOCK_MONOTONIC};
 use crate::kernel::types::{SMP_MAX_CPUS, cpu_num_t};
 #[cfg(with_lock_dep)]
-pub use crate::lockdep_rs::ThreadLockState;
-#[cfg(with_lock_dep)]
-use crate::lockdep_rs::system_init_thread_lock_state;
+use crate::lockdep_rs::{ThreadLockState, system_init_thread_lock_state};
 use crate::stall::StallAccumulator;
 use crate::topology::get_performance_class;
 use crate::vm::page_state::VmPageCounts;
 
-/// C-style type alias for [`GuestStats`].
-#[allow(non_camel_case_types)]
-pub type guest_stats = GuestStats;
-
 /// Holds platform-specific, per-cpu state used to suspend/resume a CPU.
 #[cfg(target_arch = "aarch64")]
-#[repr(C)]
 pub struct PlatformCpuResumeState {
     /// CNTKCTL_EL1 saved by `platform_suspend_timer_curr_cpu` and restored on resume.
     pub cntkctl_el1: AtomicU64,
@@ -57,7 +47,6 @@ impl PlatformCpuResumeState {
 }
 
 /// Per-CPU line and flush staging state for kernel stdout (`lib/io`).
-#[repr(C)]
 pub struct PerCpuStdoutState {
     /// Line buffer for stdout writes when blocking is disallowed (e.g. IRQ context).
     pub irq_linebuffer: UnsafeCell<Linebuffer>,
@@ -120,7 +109,11 @@ impl PerCpuStdoutState {
 
 zr::static_assert!(PerCpuStdoutState::NUM_FLUSH_BUFFERS <= PerCpuStdoutState::MAX_FLUSH_DEPTH);
 
-/// Rust representation of the C++ `struct percpu`.
+/// Per-CPU state.
+///
+/// `#[repr(C)]` preserves field order so `_align` aligns `PerCpu` to `MAX_CACHE_LINE` and
+/// `_cl_align` starts `active_cl_transaction` and `chain_lock_conflict_id` on a fresh cache line
+/// after `scheduler`.
 #[pin_data]
 #[repr(C)]
 pub struct PerCpu {
@@ -139,13 +132,11 @@ pub struct PerCpu {
     /// state for runtime lock validation when in irq context
     #[pin]
     pub lock_state: ThreadLockState,
-    /// ZST that starts a new cache line for the chain-lock fields below, mirroring
-    /// `__CPU_ALIGN` on C++ `percpu::active_cl_transaction`.
+    /// ZST that starts a new cache line for the chain-lock fields below.
     ///
     /// `active_cl_transaction` and `chain_lock_conflict_id` are written by this CPU on every
-    /// chain-lock transaction, while other CPUs take `scheduler.queue_lock_` and touch the rest
-    /// of `scheduler` under it. Keep none of `scheduler` on a line with them.
-    // TODO(https://fxbug.dev/581980797): replace with a padded type once PerCpu is Rust-owned.
+    /// chain-lock transaction, while other CPUs take `scheduler.queue_lock` and touch the rest of
+    /// `scheduler` under it. Keep none of `scheduler` on a line with them.
     _cl_align: crate::arch_rs::CpuAlignMarker,
     /// The state of the currently active chain-lock transaction if any, null
     /// otherwise.
@@ -271,56 +262,20 @@ zr::static_assert!(
     align_of::<lazy_init::LazyInit<PerCpu, lazy_init::BasicCheck>>() == MAX_CACHE_LINE
 );
 
-const fn field_size<T>(_: fn(&bindings::percpu) -> &T) -> usize {
-    size_of::<T>()
-}
-
-const fn field_align<T>(_: fn(&bindings::percpu) -> &T) -> usize {
-    align_of::<T>()
-}
-
-macro_rules! assert_percpu_field {
-    ($field:ident, $ty:ty) => {
-        zr::static_assert!(offset_of!(PerCpu, $field) == offset_of!(bindings::percpu, $field));
-        zr::static_assert!(field_size(|p| &p.$field) == size_of::<$ty>());
-        zr::static_assert!(field_align(|p| &p.$field) == align_of::<$ty>());
-    };
-}
-
-// Compile-time layout assertions against C++ `struct percpu` via bindgen.
-zr::static_assert!(size_of::<PerCpu>() == size_of::<bindings::percpu>());
-zr::static_assert!(align_of::<PerCpu>() == align_of::<bindings::percpu>());
-
-assert_percpu_field!(timer_queue, TimerQueue);
-assert_percpu_field!(search_set, CpuSearchSet);
-assert_percpu_field!(scheduler, Scheduler);
-#[cfg(with_lock_dep)]
-assert_percpu_field!(lock_state, ThreadLockState);
-assert_percpu_field!(active_cl_transaction, AtomicPtr<ChainLockTransaction>);
-assert_percpu_field!(chain_lock_conflict_id, AtomicU64);
-// Other CPUs take `scheduler.queue_lock_` to wake threads onto this CPU and to steal work from it,
-// while this CPU writes `active_cl_transaction` and `chain_lock_conflict_id` on every chain-lock
-// transaction. If they share a cache line, every cross-CPU wake bounces that line away from this
-// CPU. A change that moved `queue_lock_` onto that line cost FutexWakeOne 15% on x64. C++
-// `percpu::AssertLayout` checks the same thing, including the full extent of `queue_lock_`.
-const QUEUE_LOCK_LINE: usize =
-    (offset_of!(PerCpu, scheduler) + Scheduler::QUEUE_LOCK_OFFSET) / MAX_CACHE_LINE;
+/// Other CPUs take `scheduler.queue_lock` to wake threads onto this CPU and to steal work from it,
+/// while this CPU writes `active_cl_transaction` and `chain_lock_conflict_id` on every chain-lock
+/// transaction. If they share a cache line, every cross-CPU wake bounces that line away from this
+/// CPU. A change that moved `queue_lock` onto that line cost FutexWakeOne 15% on x64.
+const QUEUE_LOCK_LAST_LINE: usize =
+    (offset_of!(PerCpu, scheduler) + Scheduler::QUEUE_LOCK_OFFSET + Scheduler::QUEUE_LOCK_SIZE - 1)
+        / MAX_CACHE_LINE;
 zr::static_assert!(offset_of!(PerCpu, active_cl_transaction) % MAX_CACHE_LINE == 0);
-zr::static_assert!(QUEUE_LOCK_LINE < offset_of!(PerCpu, active_cl_transaction) / MAX_CACHE_LINE);
-zr::static_assert!(QUEUE_LOCK_LINE < offset_of!(PerCpu, chain_lock_conflict_id) / MAX_CACHE_LINE);
-assert_percpu_field!(gstats, GuestStats);
-assert_percpu_field!(stats, UnsafeCell<CpuStats>);
-assert_percpu_field!(idle_power_thread, IdlePowerThread);
-assert_percpu_field!(counters, *mut i64);
-assert_percpu_field!(dpc_runner, DpcRunner);
-assert_percpu_field!(vm_page_counts, VmPageCounts);
-assert_percpu_field!(lockup_detector_timer, Timer);
-assert_percpu_field!(sampling_timer, Timer);
-assert_percpu_field!(memory_stall_accumulator, StallAccumulator);
-#[cfg(target_arch = "aarch64")]
-assert_percpu_field!(resume_state, PlatformCpuResumeState);
-assert_percpu_field!(cpu_idle_state, CpuIdleStateSlot);
-assert_percpu_field!(stdout_state, PerCpuStdoutState);
+zr::static_assert!(
+    QUEUE_LOCK_LAST_LINE < offset_of!(PerCpu, active_cl_transaction) / MAX_CACHE_LINE
+);
+zr::static_assert!(
+    QUEUE_LOCK_LAST_LINE < offset_of!(PerCpu, chain_lock_conflict_id) / MAX_CACHE_LINE
+);
 
 impl PerCpu {
     /// Returns an in-place initializer for the [`PerCpu`] instance of `cpu_num`.

@@ -321,9 +321,8 @@ pub fn to_user_performance_scale(
 /// state for energy aware scheduling.
 ///
 /// Instances of `PowerLevelControlState` are protected by the scheduler's `queue_lock`.
-#[repr(C)]
 #[derive(Clone, Copy, Debug)]
-pub struct PowerLevelControlState {
+pub(super) struct PowerLevelControlState {
     /// The normalized processing rate of this processor at its current active power level.
     pub processing_rate: SchedProcessingRate,
     /// The reciprocal of the normalized processing rate.

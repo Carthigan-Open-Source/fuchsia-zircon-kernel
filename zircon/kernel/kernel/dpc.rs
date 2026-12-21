@@ -21,7 +21,7 @@ use crate::kernel::types::{INVALID_CPU, cpu_num_t, cpu_num_to_mask};
 use crate::platform_rs::timer::{DurationMono, InstantMono};
 use core::ffi::c_void;
 use core::fmt::Write as _;
-use core::mem::{MaybeUninit, align_of, offset_of, size_of};
+use core::mem::MaybeUninit;
 use core::ptr::NonNull;
 use fbl::{DoublyLinkedList, DoublyLinkedListContainable, DoublyLinkedListNode, StringBuffer};
 use ksync::{KMutex, LockToken, PhantomMutex};
@@ -135,7 +135,6 @@ enum QueueState {
 /// the queue.
 #[ksync::guarded]
 #[pin_data]
-#[repr(C)]
 struct DpcQueue {
     #[mutex(DpcLock)]
     lock: KMutex<PhantomMutex>,
@@ -160,14 +159,6 @@ struct DpcQueue {
     #[pin]
     event: Event,
 }
-
-zr::static_assert!(size_of::<DpcQueue>() == 96);
-zr::static_assert!(align_of::<DpcQueue>() == 8);
-zr::static_assert!(offset_of!(DpcQueue, state) == 0);
-zr::static_assert!(offset_of!(DpcQueue, joining) == 1);
-zr::static_assert!(offset_of!(DpcQueue, list) == 8);
-zr::static_assert!(offset_of!(DpcQueue, thread) == 16);
-zr::static_assert!(offset_of!(DpcQueue, event) == 24);
 
 impl DpcQueue {
     fn new() -> impl PinInit<Self, core::convert::Infallible> {
@@ -516,7 +507,6 @@ impl DpcQueue {
 /// Each cpu maintains a DpcRunner, in its percpu structure.
 #[ksync::guarded]
 #[pin_data]
-#[repr(C)]
 pub struct DpcRunner {
     #[mutex(DpcLock)]
     lock: KMutex<PhantomMutex>,
@@ -534,13 +524,6 @@ pub struct DpcRunner {
     #[pin]
     queue_low_latency: DpcQueue,
 }
-
-zr::static_assert!(size_of::<DpcRunner>() == 200);
-zr::static_assert!(align_of::<DpcRunner>() == 8);
-zr::static_assert!(offset_of!(DpcRunner, cpu) == 0);
-zr::static_assert!(offset_of!(DpcRunner, initialized) == 4);
-zr::static_assert!(offset_of!(DpcRunner, queue_general) == 8);
-zr::static_assert!(offset_of!(DpcRunner, queue_low_latency) == 104);
 
 impl DpcRunner {
     pub fn new() -> impl PinInit<Self, core::convert::Infallible> {

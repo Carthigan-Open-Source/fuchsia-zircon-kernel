@@ -34,8 +34,6 @@
 #include <arch/x86.h>
 #include <kernel/cpu.h>
 
-struct percpu;
-
 template <typename T, size_t Offset>
 [[gnu::always_inline]] inline T x86_read_percpu_field() {
   static_assert((Offset & (alignof(T) - 1)) == 0, "Bad offset alignment");
@@ -45,11 +43,6 @@ template <typename T, size_t Offset>
     static_assert(sizeof(T) == sizeof(uint64_t));
     return reinterpret_cast<T>(x86_read_gs_offset64(Offset));
   }
-}
-
-// Return a pointer to the high-level percpu struct for the calling CPU.
-inline percpu* arch_get_curr_percpu() {
-  return x86_read_percpu_field<percpu*, PERCPU_HIGH_LEVEL_PERCPU_OFFSET>();
 }
 
 inline cpu_num_t arch_curr_cpu_num() {

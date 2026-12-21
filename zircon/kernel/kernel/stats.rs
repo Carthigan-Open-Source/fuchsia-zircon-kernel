@@ -4,9 +4,7 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-use core::mem::offset_of;
 use core::sync::atomic::{AtomicI64, AtomicU64, Ordering};
-use percpu_bindings as bindings;
 
 /// Increments the per-CPU counter `$field` of the CPU the caller runs on when the counter is looked
 /// up (a caller that can migrate may update the previous CPU's counter) with a relaxed atomic add.
@@ -26,8 +24,7 @@ macro_rules! cpu_stats_inc {
 }
 
 /// Per-CPU kernel level statistics.
-#[repr(C)]
-#[derive(Debug, Default, Copy, Clone)]
+#[derive(Debug, Copy, Clone)]
 pub struct CpuStats {
     pub last_updated_instant: i64,
     pub normalized_busy_time: i64,
@@ -139,9 +136,8 @@ impl CpuStats {
     }
 }
 
-/// Per-CPU guest statistics (`struct guest_stats`).
-#[repr(C)]
-#[derive(Debug, Default)]
+/// Per-CPU guest statistics.
+#[derive(Debug)]
 pub struct GuestStats {
     pub vm_entries: AtomicU64,
     pub vm_exits: AtomicU64,
@@ -161,8 +157,7 @@ impl GuestStats {
 
 /// Architecture-specific per-CPU guest statistics.
 #[cfg(target_arch = "aarch64")]
-#[repr(C)]
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct ArchGuestStats {
     pub wfi_wfe_instructions: AtomicU64,
     pub instruction_aborts: AtomicU64,
@@ -189,8 +184,7 @@ impl ArchGuestStats {
 
 /// Architecture-specific per-CPU guest statistics.
 #[cfg(target_arch = "x86_64")]
-#[repr(C)]
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct ArchGuestStats {
     pub interrupts: AtomicU64,
     pub interrupt_windows: AtomicU64,
@@ -229,7 +223,7 @@ impl ArchGuestStats {
 
 /// Architecture-specific per-CPU guest statistics.
 #[cfg(target_arch = "riscv64")]
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct ArchGuestStats;
 
 #[cfg(target_arch = "riscv64")]
@@ -239,95 +233,6 @@ impl ArchGuestStats {
         Self
     }
 }
-
-zr::static_assert!(
-    core::mem::size_of::<GuestStats>() == core::mem::size_of::<bindings::guest_stats>()
-);
-zr::static_assert!(
-    core::mem::align_of::<GuestStats>() == core::mem::align_of::<bindings::guest_stats>()
-);
-zr::static_assert!(
-    offset_of!(GuestStats, vm_entries) == offset_of!(bindings::guest_stats, vm_entries)
-);
-zr::static_assert!(offset_of!(GuestStats, vm_exits) == offset_of!(bindings::guest_stats, vm_exits));
-#[cfg(target_arch = "aarch64")]
-const _: () = {
-    zr::static_assert!(
-        offset_of!(GuestStats, arch.wfi_wfe_instructions)
-            == offset_of!(bindings::guest_stats, wfi_wfe_instructions)
-    );
-    zr::static_assert!(
-        offset_of!(GuestStats, arch.instruction_aborts)
-            == offset_of!(bindings::guest_stats, instruction_aborts)
-    );
-    zr::static_assert!(
-        offset_of!(GuestStats, arch.data_aborts) == offset_of!(bindings::guest_stats, data_aborts)
-    );
-    zr::static_assert!(
-        offset_of!(GuestStats, arch.system_instructions)
-            == offset_of!(bindings::guest_stats, system_instructions)
-    );
-    zr::static_assert!(
-        offset_of!(GuestStats, arch.smc_instructions)
-            == offset_of!(bindings::guest_stats, smc_instructions)
-    );
-    zr::static_assert!(
-        offset_of!(GuestStats, arch.interrupts) == offset_of!(bindings::guest_stats, interrupts)
-    );
-};
-#[cfg(target_arch = "x86_64")]
-const _: () = {
-    zr::static_assert!(
-        offset_of!(GuestStats, arch.interrupts) == offset_of!(bindings::guest_stats, interrupts)
-    );
-    zr::static_assert!(
-        offset_of!(GuestStats, arch.interrupt_windows)
-            == offset_of!(bindings::guest_stats, interrupt_windows)
-    );
-    zr::static_assert!(
-        offset_of!(GuestStats, arch.cpuid_instructions)
-            == offset_of!(bindings::guest_stats, cpuid_instructions)
-    );
-    zr::static_assert!(
-        offset_of!(GuestStats, arch.hlt_instructions)
-            == offset_of!(bindings::guest_stats, hlt_instructions)
-    );
-    zr::static_assert!(
-        offset_of!(GuestStats, arch.control_register_accesses)
-            == offset_of!(bindings::guest_stats, control_register_accesses)
-    );
-    zr::static_assert!(
-        offset_of!(GuestStats, arch.io_instructions)
-            == offset_of!(bindings::guest_stats, io_instructions)
-    );
-    zr::static_assert!(
-        offset_of!(GuestStats, arch.rdmsr_instructions)
-            == offset_of!(bindings::guest_stats, rdmsr_instructions)
-    );
-    zr::static_assert!(
-        offset_of!(GuestStats, arch.wrmsr_instructions)
-            == offset_of!(bindings::guest_stats, wrmsr_instructions)
-    );
-    zr::static_assert!(
-        offset_of!(GuestStats, arch.ept_violations)
-            == offset_of!(bindings::guest_stats, ept_violations)
-    );
-    zr::static_assert!(
-        offset_of!(GuestStats, arch.xsetbv_instructions)
-            == offset_of!(bindings::guest_stats, xsetbv_instructions)
-    );
-    zr::static_assert!(
-        offset_of!(GuestStats, arch.pause_instructions)
-            == offset_of!(bindings::guest_stats, pause_instructions)
-    );
-    zr::static_assert!(
-        offset_of!(GuestStats, arch.vmcall_instructions)
-            == offset_of!(bindings::guest_stats, vmcall_instructions)
-    );
-};
-
-zr::static_assert!(core::mem::size_of::<CpuStats>() == 136);
-zr::static_assert!(core::mem::align_of::<CpuStats>() == 8);
 
 /// Increment the reschedule counter for the current CPU.
 #[inline(always)]
@@ -401,10 +306,10 @@ pub fn inc_generic_ipis() {
     cpu_stats_inc!(generic_ipis);
 }
 
-/// Increments a per-CPU guest statistic counter (`GUEST_STATS_INC`).
+/// Increments a per-CPU guest statistic counter.
 ///
-/// Uses `Ordering::Relaxed` matching C++ `__ATOMIC_RELAXED`, as these diagnostic telemetry counters
-/// do not synchronize access to any other memory.
+/// Uses `Ordering::Relaxed` because these diagnostic telemetry counters do not synchronize access
+/// to any other memory.
 #[macro_export]
 macro_rules! guest_stats_inc {
     ($($field:ident).+) => {{
