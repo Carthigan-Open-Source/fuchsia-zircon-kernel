@@ -144,8 +144,9 @@ unsafe fn platform_init_apic() {
     // `descriptors` come from ACPI MADT IO-APIC entries, whose containing 4 KiB pages are, and
     // remain for the kernel's lifetime (never repurposed or mapped with a conflicting cache
     // policy), dedicated IO-APIC MMIO pages appropriate for uncached-device read/write mapping.
-    // Their `IO_APIC_REGSEL` (`0x00`) and `IO_APIC_WIN` (`0x10`) registers satisfy the hardware
-    // IO-APIC contract (never trapping and soundly accepting any `u32` write).
+    // Their `IO_APIC_REGSEL` (`0x00`), `IO_APIC_WIN` (`0x10`), and (when `IO_APIC_REG_VER`
+    // (`0x01`) reports version >= `0x20`) `IO_APIC_EOI` (`0x40`) registers satisfy the hardware
+    // IO-APIC contract (never trapping and soundly accepting the documented `u32` writes).
     unsafe {
         apic_io_init(&descriptors, &overrides);
     }
