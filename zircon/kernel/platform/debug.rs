@@ -29,7 +29,8 @@ use zx_status::Status;
 use zx_types::ZX_ERR_INTERNAL;
 use zx_types::{ZX_OK, ZX_RSRC_KIND_IOPORT, ZX_RSRC_KIND_MMIO, zx_instant_mono_t, zx_status_t};
 
-use crate::arch_rs::InterruptDisableGuard;
+use crate::arch_rs::ops::num_spinlocks_held;
+use crate::arch_rs::{InterruptDisableGuard, blocking_disallowed, ints_disabled};
 use crate::cbuf::Cbuf;
 #[cfg(console_enabled)]
 use crate::console::{CMD_AVAIL_NORMAL, CmdArgs, static_command};
@@ -42,7 +43,7 @@ use crate::kernel::deadline::{Deadline, SlackMode, TimerSlack};
 use crate::kernel::event::{AutounsignalEvent, Event};
 use crate::kernel::thread::{self, Interruptible};
 use crate::kernel::timer::{Timer, ZX_CLOCK_MONOTONIC};
-use crate::ksync_kernel::TrackedMutex;
+use crate::ksync_kernel::{NoIrqSavePolicy, TrackedMonitoredSpinlock, TrackedMutex};
 use crate::platform_rs::timer::{
     DurationBoot, DurationMono, DurationUnknown, InstantBoot, InstantUnknown, current_boot_time,
     current_mono_time, zx_msec, zx_usec,
@@ -88,12 +89,11 @@ unsafe extern "C" {
     fn cpp_uart_init_interrupt(uart_irq: u32);
     fn cpp_uart_interrupt();
     fn cpp_uart_enable_rx_interrupt();
-    fn cpp_uart_tx_drained(lockless: bool) -> bool;
+    fn cpp_uart_tx_drained() -> bool;
     fn cpp_uart_prepare_for_suspend();
     fn cpp_uart_wakeup_from_suspend();
     fn cpp_uart_read(out_c: *mut u8) -> bool;
-    fn cpp_uart_write(str: *const c_char, len: usize, blocking: bool);
-    fn cpp_uart_pputc(c: c_char);
+    fn cpp_uart_write(str: *const c_char, len: usize, guard_ctx: *mut c_void, blocking: bool);
 }
 
 static IS_TX_IRQ_ENABLED: AtomicBool = AtomicBool::new(false);
@@ -359,6 +359,135 @@ impl KernelIrqProvider {
     }
 }
 
+/// Synchronization state for the underlying C++ `gUart` hardware driver.
+///
+/// Serializes register access to `gUart` and its IRQ enable/disable transitions via a
+/// `TrackedMonitoredSpinlock`, and parks blocking TX writers on `tx_fifo_not_full` until
+/// `rust_uart_tx_irq` wakes them.
+#[ksync::guarded]
+#[pin_data]
+struct UartSync {
+    #[mutex]
+    lock: KMutex<TrackedMonitoredSpinlock>,
+    /// Signaled by `rust_uart_tx_irq` when TX FIFO space becomes available.
+    #[pin]
+    tx_fifo_not_full: AutounsignalEvent,
+}
+
+/// Concrete guard type held across `cpp_uart_write` and re-wrapped in `rust_uart_tx_wait`.
+type UartSyncWriteGuard = UartSyncLockGuard<'static>;
+
+static UART_SYNC: LazyInit<UartSync> = LazyInit::uninit();
+
+impl UartSync {
+    /// Waits for space in the hardware TX FIFO.
+    ///
+    /// When `guard` is `Some` and both `blocking` and TX IRQs are enabled, invokes
+    /// `enable_tx_irq` under the spinlock and waits on `tx_fifo_not_full` via `call_unlocked`.
+    /// Otherwise drops the spinlock (if held) while yielding.
+    ///
+    /// # Safety
+    ///
+    /// If `guard` is `Some`, `blocking` is `true`, and `IS_TX_IRQ_ENABLED` is `true`, the caller
+    /// must be in a blockable thread context (after threading initialization, where releasing
+    /// `guard` leaves `!ints_disabled()`, `!blocking_disallowed()`, and
+    /// `num_spinlocks_held() == 0`), because `Event::wait_infinite` / `reschedule_common` check
+    /// those preconditions only with `debug_assert!`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `blocking` is `true` while a `ChainLockTransaction` is active, or if `UART_SYNC`
+    /// has not been initialized.
+    unsafe fn wait_tx(
+        guard: Option<Pin<&mut UartSyncWriteGuard>>,
+        enable_tx_irq: impl FnOnce(),
+        blocking: bool,
+    ) {
+        let Some(guard) = guard else {
+            debug_assert!(!blocking);
+            libarch::r#yield();
+            return;
+        };
+        if blocking && IS_TX_IRQ_ENABLED.load(Ordering::Relaxed) {
+            enable_tx_irq();
+            guard.call_unlocked(|| {
+                let _ = UART_SYNC.tx_fifo_not_full.wait_infinite();
+            });
+        } else {
+            // Drop the spinlock while spinning.
+            guard.call_unlocked(libarch::r#yield);
+        }
+    }
+
+    /// Handles a single UART RX interrupt character under `NoIrqSavePolicy`, disabling RX
+    /// interrupts if `RX_QUEUE` is full and writing the read byte outside the spinlock.
+    ///
+    /// # Safety
+    ///
+    /// `read_char` and `disable_rx` must not re-enable interrupts while `UartSync`'s spinlock is
+    /// held.
+    ///
+    /// # Panics
+    ///
+    /// Panics if interrupts are not disabled, if `RX_QUEUE` has not been initialized, or if a
+    /// `ChainLockTransaction` is active (when `RX_QUEUE.write_char` signals an `Event`).
+    unsafe fn handle_rx_irq(&self, read_char: impl FnOnce() -> u8, disable_rx: impl FnOnce()) {
+        // This check needs to be performed under a lock, such that we prevent operation
+        // interleaving that would leave us in a blocked state.
+        //
+        // E.g.
+        // Assume a simple MT scenario with one reader R and one writer W:
+        //
+        // * W: Observes the buffer is full.
+        // * R: Reads a character. The buffer is now empty.
+        // * R: Unmasks RX.
+        // * W: Masks RX.
+        //
+        // At this point, we have an empty buffer and RX interrupts are masked - we're stuck! Thus,
+        // to avoid this, we acquire the spinlock before checking if the buffer is full, and
+        // release after (conditionally) masking RX interrupts. By pairing this with the
+        // acquisition of the same lock around unmasking RX interrupts, we prevent the writer above
+        // from being interrupted by a read-and-unmask.
+        let c = {
+            ksync::lock!(
+                let _guard = self.lock_lock_policy::<NoIrqSavePolicy>(ksync::source_tag!())
+            );
+            if RX_QUEUE.full() {
+                // Disables RX interrupts.
+                disable_rx();
+                return;
+            }
+            read_char()
+        };
+        RX_QUEUE.write_char(c);
+    }
+
+    /// Handles a UART TX interrupt under `NoIrqSavePolicy`, masking TX interrupts under the
+    /// spinlock and signaling `tx_fifo_not_full` outside the lock.
+    ///
+    /// # Safety
+    ///
+    /// `disable_tx` must not re-enable interrupts while `UartSync`'s spinlock is held.
+    ///
+    /// # Panics
+    ///
+    /// Panics if interrupts are not disabled or if a `ChainLockTransaction` is active.
+    unsafe fn handle_tx_irq(&self, disable_tx: impl FnOnce()) {
+        // Mask the TX interrupt before signaling any blocked thread as there may be a race between
+        // masking TX here and unmasking by the blocked thread.
+        {
+            ksync::lock!(
+                let _guard = self.lock_lock_policy::<NoIrqSavePolicy>(ksync::source_tag!())
+            );
+            disable_tx();
+        }
+
+        // Do not signal the event while holding the spinlock, as this could lead to invalid lock
+        // dependencies.
+        self.tx_fifo_not_full.signal();
+    }
+}
+
 // Serializes the gate phase transitions (and associated hardware operations)
 // made by platform_serial_suspend and platform_serial_resume.  This lock is
 // only ever held briefly: it is never held while waiting for in-flight
@@ -416,10 +545,16 @@ static G_UART_RX_ENABLE_PENDING: AtomicBool = AtomicBool::new(false);
 static G_UART_IRQ: LazyInit<Option<u32>> = LazyInit::uninit();
 
 /// Re-enable the RX interrupt if a reader requested it while the UART was
-/// suspended.  The caller must have entered the gate.
-fn maybe_enable_rx_interrupt() {
+/// suspended.
+///
+/// # Safety
+///
+/// The caller must have entered `G_UART_GATE`, ensuring the UART hardware is powered and clocked.
+unsafe fn maybe_enable_rx_interrupt() {
     if G_UART_RX_ENABLE_PENDING.swap(false, Ordering::SeqCst) {
-        // SAFETY: The caller has entered `G_UART_GATE`, so the UART is not suspended.
+        ksync::lock!(let _guard = UART_SYNC.lock_lock(ksync::source_tag!()));
+        // SAFETY: The caller has entered `G_UART_GATE` (so the UART is not suspended) and we hold
+        // `UartSync`'s spinlock.
         unsafe { cpp_uart_enable_rx_interrupt() };
     }
 }
@@ -429,7 +564,8 @@ fn maybe_enable_rx_interrupt() {
 /// which was refused entry while the gate was closed.
 fn enable_rx_interrupt_if_pending_after_reopen() {
     if G_UART_GATE.try_enter() {
-        maybe_enable_rx_interrupt();
+        // SAFETY: We have entered `G_UART_GATE`.
+        unsafe { maybe_enable_rx_interrupt() };
         G_UART_GATE.exit();
     }
 }
@@ -440,8 +576,17 @@ fn enable_rx_interrupt_if_pending_after_reopen() {
 fn uart_tx_drained() -> bool {
     let mut drained = true;
     if G_UART_GATE.try_enter_unless_suspended() {
-        // SAFETY: Entered `G_UART_GATE` (not suspended); `TxDrained` only reads LSR.
-        drained = unsafe { cpp_uart_tx_drained(dlog_panic_started()) };
+        if dlog_panic_started() {
+            // Once a panic has started, the panicking CPU or a halted secondary CPU may already
+            // hold `UartSync`'s spinlock. Bypass it (matching `platform_pputc`), since `TxDrained`
+            // only performs a read-only status register read.
+            // SAFETY: Entered `G_UART_GATE` (not suspended); `TxDrained` only reads LSR.
+            drained = unsafe { cpp_uart_tx_drained() };
+        } else {
+            ksync::lock!(let _guard = UART_SYNC.lock_lock(ksync::source_tag!()));
+            // SAFETY: Entered `G_UART_GATE` (not suspended) and holding `UartSync`'s spinlock.
+            drained = unsafe { cpp_uart_tx_drained() };
+        }
         // May be called from the suspending thread itself (no one to wake) or on
         // halt/panic paths where signaling an event is unsafe.
         G_UART_GATE.exit_without_waking();
@@ -786,8 +931,12 @@ pub fn platform_serial_suspend() -> Result<(), Status> {
             // driver a chance to quiesce the hardware before it loses power and/or
             // clocks.  Driver suspend hooks are required to complete quickly (see
             // uart::DriverBase::PrepareForSuspend).
-            // SAFETY: The gate is in `Suspended` phase and we hold `UartSuspendResumeLock`.
-            unsafe { cpp_uart_prepare_for_suspend() };
+            {
+                ksync::lock!(let _uart_guard = UART_SYNC.lock_lock(ksync::source_tag!()));
+                // SAFETY: The gate is in `Suspended` phase and we hold `UartSuspendResumeLock`
+                // and `UartSync`'s spinlock.
+                unsafe { cpp_uart_prepare_for_suspend() };
+            }
             return Ok(());
         }
         // Something (e.g. the IRQ handler) entered the gate in the meantime.  It
@@ -821,8 +970,12 @@ pub fn platform_serial_resume() -> Result<(), Status> {
     // may attempt to unmask the UART IRQ as part of this.  `KernelIrqProvider`
     // suppresses that while the gate is suspended so that the IRQ cannot fire
     // (on any CPU) while the IRQ handler would still refuse to service it.
-    // SAFETY: The gate is in `Suspended` phase and we hold `UartSuspendResumeLock`.
-    unsafe { cpp_uart_wakeup_from_suspend() };
+    {
+        ksync::lock!(let _uart_guard = UART_SYNC.lock_lock(ksync::source_tag!()));
+        // SAFETY: The gate is in `Suspended` phase and we hold `UartSuspendResumeLock` and
+        // `UartSync`'s spinlock.
+        unsafe { cpp_uart_wakeup_from_suspend() };
+    }
 
     {
         // Reopen the gate and then unmask the IRQ.  Keep interrupts disabled on
@@ -913,9 +1066,13 @@ pub fn platform_serial_suspended_at() -> InstantBoot {
 pub unsafe fn uart_driver_handoff_early(serial: &UartDriver) {
     // SAFETY: Per the caller contract, this runs once during single-threaded early boot with
     // interrupts disabled, serialized against any concurrent access to these statics and `gUart`.
-    // `G_UART_GATE` must be initialized before `cpp_uart_set_driver(serial)` because
-    // `platform_serial_enabled()` guards `G_UART_GATE` on early-boot panic paths.
+    // `UART_SYNC` and `G_UART_GATE` must be initialized before `cpp_uart_set_driver(serial)`
+    // because `platform_serial_enabled()` guards them on early-boot panic paths.
     unsafe {
+        let _ = Pin::static_ref(&UART_SYNC).init_pin(pin_init!(UartSync {
+            lock <- KMutex::init(),
+            tx_fifo_not_full <- AutounsignalEvent::init_signaled(),
+        }));
         let _ = Pin::static_ref(&UART_SUSPEND_RESUME_LOCK)
             .init_pin(pin_init!(UartSuspendResumeLock { lock <- KMutex::init() }));
         let _ = Pin::static_ref(&G_UART_GATE).init_pin(UartGate::init());
@@ -1069,6 +1226,38 @@ pub unsafe fn uart_driver_handoff_late(_serial: &UartDriver) {
     );
 }
 
+/// Writes `s` to `gUart` while holding `UartSync`'s spinlock.
+///
+/// # Safety
+///
+/// - The caller must have entered `G_UART_GATE` (after `uart_driver_handoff_early`).
+/// - If `blocking` is `true` and `IS_TX_IRQ_ENABLED` is `true`, the caller must be in a blockable
+///   thread context (after threading initialization, with `!ints_disabled()`,
+///   `!blocking_disallowed()`, and `num_spinlocks_held() == 0`).
+///
+/// # Panics
+///
+/// Panics if `s` is non-empty and `UART_SYNC` has not been initialized, or if `blocking` is `true`
+/// while a `ChainLockTransaction` is active.
+unsafe fn write_uart_locked(s: &[u8], blocking: bool) {
+    if s.is_empty() {
+        return;
+    }
+    let sync: &'static UartSync = &UART_SYNC;
+    ksync::lock!(let guard = sync.lock_lock(ksync::source_tag!()));
+    // SAFETY: `guard`'s underlying `GuardSlot` stays pinned on this stack frame until after
+    // `cpp_uart_write` returns; `rust_uart_tx_wait` only re-wraps `guard_ptr` via
+    // `Pin::new_unchecked` and never moves out of the `UartSyncWriteGuard`.
+    let guard_ref: &mut UartSyncWriteGuard = unsafe { Pin::into_inner_unchecked(guard) };
+    let guard_ptr: *mut c_void = ptr::from_mut(guard_ref).cast();
+    // SAFETY: `s` is non-empty (checked above), so `s.as_ptr()` points to `s.len()` valid,
+    // initialized bytes in a live allocation; the caller has entered `G_UART_GATE` and upheld the
+    // blocking context contract; and `guard_ptr` points to our pinned, currently held
+    // `UartSyncWriteGuard` which stays live and unaliased for the duration of `cpp_uart_write` and
+    // is not retained afterward.
+    unsafe { cpp_uart_write(s.as_ptr().cast(), s.len(), guard_ptr, blocking) };
+}
+
 /// Writes `s` to the debug serial port, blocking as needed until the output has
 /// been handed off to the UART.  Must be called from a context which is allowed
 /// to block.
@@ -1087,10 +1276,17 @@ pub unsafe fn uart_driver_handoff_late(_serial: &UartDriver) {
 /// suspended is silently discarded and `ZX_OK` is returned.
 ///
 /// Returns `ZX_OK` if the output was written (or discarded).
+///
+/// # Panics
+///
+/// Panics if interrupts are disabled, blocking is disallowed on the calling CPU, any spinlock is
+/// held, or a `ChainLockTransaction` is active (when serial output is enabled).
 pub fn platform_dputs_thread(s: &[u8]) -> zx_status_t {
     if !platform_serial_enabled() {
         return ZX_OK;
     }
+
+    assert!(!ints_disabled() && !blocking_disallowed() && num_spinlocks_held() == 0);
 
     // If the UART has been suspended, tell the caller to wait for it to be
     // resumed (or, if the system is halting, discard the output).
@@ -1102,8 +1298,12 @@ pub fn platform_dputs_thread(s: &[u8]) -> zx_status_t {
         };
     }
 
-    // SAFETY: `s.as_ptr()` is valid for `s.len()` bytes, and we have entered `G_UART_GATE`.
-    unsafe { cpp_uart_write(s.as_ptr().cast(), s.len(), true) };
+    // SAFETY: We have entered `G_UART_GATE`. The assertion above enforces `!ints_disabled()`,
+    // `!blocking_disallowed()`, and `num_spinlocks_held() == 0` (and `!ints_disabled()` rules out
+    // an active `ChainLockTransaction`). `IS_TX_IRQ_ENABLED` stays `false` until
+    // `uart_driver_handoff_late` (which runs after threading initialization), so `wait_tx` cannot
+    // block before threading is initialized.
+    unsafe { write_uart_locked(s, true) };
 
     G_UART_GATE.exit();
     ZX_OK
@@ -1123,8 +1323,8 @@ pub fn platform_dputs_irq(s: &[u8]) {
         return;
     }
 
-    // SAFETY: `s.as_ptr()` is valid for `s.len()` bytes, and we have entered `G_UART_GATE`.
-    unsafe { cpp_uart_write(s.as_ptr().cast(), s.len(), false) };
+    // SAFETY: We have entered `G_UART_GATE`, and `blocking` is `false`.
+    unsafe { write_uart_locked(s, false) };
 
     // We may be called with a ChainLockTransaction active, or while holding
     // spinlocks, so we must not signal.
@@ -1164,7 +1364,8 @@ pub fn platform_dgetc(c: &mut c_char, wait: bool) -> i32 {
             // operation will take care of it for us.  Otherwise, take care of it now.
             G_UART_RX_ENABLE_PENDING.store(true, Ordering::SeqCst);
             if G_UART_GATE.try_enter() {
-                maybe_enable_rx_interrupt();
+                // SAFETY: We have entered `G_UART_GATE`.
+                unsafe { maybe_enable_rx_interrupt() };
                 G_UART_GATE.exit();
             }
         }
@@ -1210,10 +1411,18 @@ pub fn platform_pgetc(c: &mut c_char) -> i32 {
     -1
 }
 
-/// Writes a character to the debug serial port.
+/// Writes a character to the debug serial port without acquiring `UartSync`'s spinlock.
 ///
 /// If the debug serial port is suspended, the character is silently dropped.
-pub fn platform_pputc(c: u8) {
+///
+/// # Safety
+///
+/// Because this bypasses `UartSync`'s spinlock (and stateful C++ `gUart` drivers such as `geni`
+/// mutate non-atomic member state in `Write`), the caller must ensure that either the debug UART
+/// is suspended or no other CPU or interrupt context is concurrently accessing `gUart` (for
+/// example, inside the single-CPU panic shell after halting secondary CPUs and disabling
+/// interrupts).
+pub unsafe fn platform_pputc(c: u8) {
     if !platform_serial_enabled() {
         return;
     }
@@ -1223,8 +1432,10 @@ pub fn platform_pputc(c: u8) {
         return;
     }
 
-    // SAFETY: We have entered `G_UART_GATE`.
-    unsafe { cpp_uart_pputc(c as c_char) };
+    let ch = c as c_char;
+    // SAFETY: `&raw const ch` is valid for 1 byte, we have entered `G_UART_GATE`, and a null
+    // `guard_ctx` with `blocking == false` selects the lockless non-blocking panic path.
+    unsafe { cpp_uart_write(&raw const ch, 1, ptr::null_mut(), false) };
 
     // Only used during a panic, so we must not signal.
     G_UART_GATE.exit_without_waking();
@@ -1320,30 +1531,103 @@ static_command!(
     CMD_AVAIL_NORMAL
 );
 
-// FFI trampolines for C++ callers and `debug_ffi.cc` glue.
-
-/// FFI callback for `UartSyncPolicy::Waiter::Wait` in `debug_ffi.cc`.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_uart_is_tx_irq_enabled() -> bool {
-    IS_TX_IRQ_ENABLED.load(Ordering::Relaxed)
-}
+// FFI trampolines for `debug_ffi.cc` glue.
 
 /// FFI callback for `KernelIrqProvider::SetInterruptsEnabled` in `debug_ffi.cc`.
 #[unsafe(no_mangle)]
-pub extern "C" fn rust_uart_irq_provider_set_interrupts_enabled(irq_num: u32, enabled: bool) {
+extern "C" fn rust_uart_irq_provider_set_interrupts_enabled(irq_num: u32, enabled: bool) {
     KernelIrqProvider::set_interrupts_enabled(irq_num, enabled);
 }
 
-/// FFI callback for `rx_irq_handler` in `debug_ffi.cc`.
+/// FFI callback for `UartSyncPolicy::Waiter::Wait` in `debug_ffi.cc`.
+///
+/// # Safety
+///
+/// - `enable_tx_irq` must unconditionally be a valid, non-null C-ABI function pointer (even when
+///   `guard_ctx` is null or `blocking` is `false`).
+/// - `guard_ctx` must either be null (for lockless panic writes, where `blocking` must be `false`)
+///   or point to a live, initialized, properly aligned, unaliased, pinned `UartSyncWriteGuard`
+///   valid for reads and writes for the duration of this call, currently holding `UartSync`'s
+///   spinlock.
+/// - If `guard_ctx` is non-null and `blocking` is `true`, `enable_tx_irq` must be safe to invoke
+///   with `enable_ctx` while `UartSync`'s spinlock is held, and if `IS_TX_IRQ_ENABLED` is `true`,
+///   the caller must be in a blockable thread context (after threading initialization, where
+///   releasing `guard_ctx` leaves `!ints_disabled()`, `!blocking_disallowed()`, and
+///   `num_spinlocks_held() == 0`).
+///
+/// # Panics
+///
+/// Panics if `guard_ctx` is non-null and `blocking` is `true` while a `ChainLockTransaction` is
+/// active or before `UART_SYNC` is initialized.
 #[unsafe(no_mangle)]
-pub extern "C" fn rust_uart_rx_queue_full() -> bool {
-    RX_QUEUE.full()
+unsafe extern "C" fn rust_uart_tx_wait(
+    guard_ctx: *mut c_void,
+    enable_tx_irq: unsafe extern "C" fn(*mut c_void),
+    enable_ctx: *mut c_void,
+    blocking: bool,
+) {
+    // SAFETY: By caller contract, when `guard_ctx` is non-null it is aligned and points to a live,
+    // initialized, pinned, unaliased `UartSyncWriteGuard` valid for reads and writes for the
+    // duration of this call; we never move out of it.
+    let guard =
+        unsafe { guard_ctx.cast::<UartSyncWriteGuard>().as_mut().map(|g| Pin::new_unchecked(g)) };
+    // SAFETY: By caller contract, `enable_tx_irq(enable_ctx)` is safe to invoke while `UartSync`'s
+    // spinlock is held, and when `guard` is `Some`, `blocking` is `true`, and `IS_TX_IRQ_ENABLED`
+    // is `true`, we are in a blockable thread context after threading initialization where
+    // releasing `guard` leaves `!ints_disabled()`, `!blocking_disallowed()`, and
+    // `num_spinlocks_held() == 0`.
+    unsafe { UartSync::wait_tx(guard, || enable_tx_irq(enable_ctx), blocking) };
 }
 
 /// FFI callback for `rx_irq_handler` in `debug_ffi.cc`.
+///
+/// # Safety
+///
+/// - `read_char` and `disable_rx` must be valid, non-null C-ABI function pointers safe to invoke
+///   with `ctx` while `UartSync`'s spinlock is held, and must not re-enable interrupts while the
+///   spinlock is held.
+///
+/// # Panics
+///
+/// Panics if interrupts are not disabled on the current CPU, if `UART_SYNC` or `RX_QUEUE` has not
+/// been initialized, or if a `ChainLockTransaction` is active (because `RX_QUEUE.write_char`
+/// signals an `Event`).
 #[unsafe(no_mangle)]
-pub extern "C" fn rust_uart_rx_queue_write_char(c: u8) {
-    RX_QUEUE.write_char(c);
+unsafe extern "C" fn rust_uart_rx_irq(
+    ctx: *mut c_void,
+    read_char: unsafe extern "C" fn(*mut c_void) -> u8,
+    disable_rx: unsafe extern "C" fn(*mut c_void),
+) {
+    // SAFETY: By caller contract, `read_char` and `disable_rx` are valid C-ABI function pointers
+    // safe to invoke with `ctx` while `UartSync`'s spinlock is held and do not re-enable
+    // interrupts.
+    unsafe {
+        UART_SYNC.handle_rx_irq(|| read_char(ctx), || disable_rx(ctx));
+    }
+}
+
+/// FFI callback for `tx_irq_handler` in `debug_ffi.cc`.
+///
+/// # Safety
+///
+/// - `disable_tx` must be a valid, non-null C-ABI function pointer safe to invoke with `ctx` while
+///   `UartSync`'s spinlock is held, and must not re-enable interrupts while the spinlock is held.
+///
+/// # Panics
+///
+/// Panics if interrupts are not disabled on the current CPU, if `UART_SYNC` has not been
+/// initialized, or if a `ChainLockTransaction` is active (because signaling `tx_fifo_not_full`
+/// starts a transaction).
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_uart_tx_irq(
+    ctx: *mut c_void,
+    disable_tx: unsafe extern "C" fn(*mut c_void),
+) {
+    // SAFETY: By caller contract, `disable_tx` is a valid C-ABI function pointer safe to invoke
+    // with `ctx` while `UartSync`'s spinlock is held and does not re-enable interrupts.
+    unsafe {
+        UART_SYNC.handle_tx_irq(|| disable_tx(ctx));
+    }
 }
 
 /// platform debug UART tests
@@ -1460,7 +1744,9 @@ mod tests {
 
         // None of these may block or touch the hardware.
         serial_write(b"this non-blocking output should be dropped\n");
-        platform_pputc(b'x');
+        // SAFETY: The debug UART is suspended above, so `platform_pputc` drops output without
+        // touching `gUart`.
+        unsafe { platform_pputc(b'x') };
         let mut c: c_char = 0;
         expect_eq!(-1, platform_pgetc(&mut c));
 
@@ -1706,7 +1992,7 @@ mod tests {
             platform_serial_drain_tx();
             if platform_serial_enabled() && G_UART_GATE.try_enter_unless_suspended() {
                 // SAFETY: Entered `G_UART_GATE` (not suspended); `TxDrained` only reads LSR.
-                let _ = unsafe { cpp_uart_tx_drained(true) };
+                let _ = unsafe { cpp_uart_tx_drained() };
                 G_UART_GATE.exit_without_waking();
             }
         }

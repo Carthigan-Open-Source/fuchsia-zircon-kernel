@@ -12,6 +12,7 @@ source_set("platform") {
 
   sources = [
     "debug_ffi.cc",
+    "debug_ffi.h",
     "power_ffi.cc",
   ]
   deps = [
