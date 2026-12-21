@@ -44,71 +44,85 @@ const IO_APIC_WIN: regio::Offset<u32, regio::RwSafe> = regio::Offset::new(0x10);
 
 // Technically this can be larger, but the spec as of the 100-Series doesn't
 // guarantee where the additional redirections will be.
-pub const IO_APIC_NUM_REDIRECTIONS: usize = 120;
+const IO_APIC_NUM_REDIRECTIONS: usize = 120;
+zr::static_assert!(
+    IO_APIC_NUM_REDIRECTIONS > 0 && 0x10 + 2 * (IO_APIC_NUM_REDIRECTIONS - 1) < u8::MAX as usize
+);
 
 const IO_APIC_RTE_MASKED: u64 = 1 << 16;
 const IO_APIC_RTE_MASK: u64 = 0xff;
 
 #[derive(Debug)]
 /// Struct for tracking all we need to know about each IO APIC
-pub struct IoApic {
-    pub desc: IoApicDescriptor,
-    /// Virtual address of the base of this IOAPIC's MMIO
-    pub vaddr: usize,
-    pub version: u8,
+struct IoApic {
+    desc: IoApicDescriptor,
+    version: u8,
     /// The index of the last redirection entry
-    pub max_redirection_entry: u8,
+    max_redirection_entry: u8,
+    bank: IoApicBank,
 }
 
 /// A bank over an IOAPIC's MMIO window.
 ///
-/// Safety invariant: the bank covers the 4-byte aligned MMIO window of an IOAPIC, of
-/// `IO_APIC_WINDOW_SIZE` bytes, mapped by the kernel address space during initialization and
-/// never unmapped, in which accesses to the IOAPIC's registers never trap and any value written
-/// to them is sound.
+/// Safety invariant:
+///
+/// - `self.0` covers a 4-byte aligned IOAPIC MMIO window of `IO_APIC_WINDOW_SIZE` bytes mapped
+///   with read/write uncached-device permissions that is never unmapped.
+/// - Accesses to `IO_APIC_REGSEL` (`0x00`) and `IO_APIC_WIN` (`0x10`) never trap and writing any
+///   `u32` value to them is sound.
+#[derive(Clone, Copy, Debug)]
 struct IoApicBank(regio::MmioBank<u32>);
 
 impl IoApicBank {
+    /// Creates a bank over an IOAPIC MMIO window at `vaddr`.
+    ///
     /// # Safety
     ///
-    /// `vaddr` must be the base of an MMIO window satisfying the safety invariant of
-    /// [`IoApicBank`].
+    /// The caller must ensure that:
+    ///
+    /// - `[vaddr, vaddr + IO_APIC_WINDOW_SIZE)` is a 4-byte aligned IOAPIC MMIO window mapped
+    ///   with read/write uncached-device permissions that is never unmapped.
+    /// - Accesses to `IO_APIC_REGSEL` (`0x00`) and `IO_APIC_WIN` (`0x10`) never trap and writing
+    ///   any `u32` value to either is sound.
     unsafe fn new(vaddr: usize) -> Self {
-        // SAFETY: The caller guarantees that `vaddr` is the base of a permanently mapped MMIO
-        // window of `IO_APIC_WINDOW_SIZE` bytes.
+        // SAFETY: The caller guarantees that `[vaddr, vaddr + IO_APIC_WINDOW_SIZE)` is permanently
+        // mapped MMIO (satisfying `MmioBank::new`).
         Self(unsafe { regio::MmioBank::new(vaddr, IO_APIC_WINDOW_SIZE) })
+    }
+
+    /// Returns the base virtual address of this IOAPIC's MMIO window.
+    ///
+    /// # Safety-usable invariant
+    ///
+    /// Returns the `vaddr` passed to [`IoApicBank::new`], which lies within the permanently mapped
+    /// read/write uncached-device MMIO page established by [`IoApicBank`]'s safety invariant.
+    fn base(&self) -> usize {
+        self.0.base()
     }
 }
 
 impl IoApic {
-    fn bank(&self) -> IoApicBank {
-        // SAFETY: `vaddr` is the base of this IOAPIC's MMIO window, which was mapped by the
-        // kernel address space during initialization and is never unmapped.
-        unsafe { IoApicBank::new(self.vaddr) }
+    fn bank(&self) -> &IoApicBank {
+        &self.bank
     }
 }
 
 #[guarded]
-pub struct IoApicState {
+struct IoApicState {
     /// Track all IO APICs in the system
-    pub io_apics: Box<[IoApic]>,
+    io_apics: Box<[IoApic]>,
     /// The first 16 global IRQs are identity mapped to the legacy ISA IRQs unless
     /// we are told otherwise.  This tracks the actual mapping.
-    pub isa_overrides: [IoApicIsaOverride; NUM_ISA_IRQS],
+    isa_overrides: [IoApicIsaOverride; NUM_ISA_IRQS],
 
     #[mutex]
     lock: KMutex<TrackedSpinlock>,
 }
 
-// SAFETY: `IoApicState` is safe to send and share across threads because the internal `io_apics`
-// and `isa_overrides` fields are constant after initialization (accessed concurrently without a lock),
-// and MMIO register accesses are protected by the global spinlock `lock`.
-unsafe impl Send for IoApicState {}
-unsafe impl Sync for IoApicState {}
-
 static IO_APIC_STATE: LazyInit<IoApicState> = LazyInit::uninit();
 
-fn io_apic_reg_rte(idx: u8) -> u8 {
+const fn io_apic_reg_rte(idx: u8) -> u8 {
+    assert!((idx as usize) < IO_APIC_NUM_REDIRECTIONS);
     0x10 + 2 * idx
 }
 
@@ -156,44 +170,122 @@ fn io_apic_rte_get_vector(r: u64) -> u8 {
     (r & 0xFF) as u8
 }
 
-fn read_reg(bank: &IoApicBank, reg: u8) -> u32 {
-    // SAFETY: By the safety invariant of `IoApicBank`, accesses to IO_APIC_REGSEL and IO_APIC_WIN
-    // never trap and any written value is sound.
-    unsafe {
-        bank.0.at(IO_APIC_REGSEL).write(reg as u32);
-        bank.0.at(IO_APIC_WIN).read()
+const fn is_vectored_delivery_mode(del_mode: u8) -> bool {
+    del_mode == ApicInterruptDeliveryMode::Fixed as u8
+        || del_mode == ApicInterruptDeliveryMode::LowestPri as u8
+}
+
+fn is_valid_platform_vector(vector: u8) -> bool {
+    (X86_INT_PLATFORM_BASE.0..=X86_INT_PLATFORM_MAX.0).contains(&vector)
+}
+
+trait IoApicRegisters {
+    fn read_reg(&self, reg: u8) -> u32;
+    fn write_reg(&self, reg: u8, val: u32);
+}
+
+impl IoApicRegisters for IoApicBank {
+    fn read_reg(&self, reg: u8) -> u32 {
+        // SAFETY: By the safety invariant of `IoApicBank`, `IO_APIC_REGSEL` lies within the
+        // permanently mapped read/write `IO_APIC_WINDOW_SIZE` MMIO window, accesses never trap,
+        // and writing any `u32` value is sound (satisfying `MmioBank::at`).
+        unsafe { self.0.at(IO_APIC_REGSEL) }.write(reg as u32);
+        // SAFETY: By the safety invariant of `IoApicBank`, `IO_APIC_WIN` lies within the
+        // permanently mapped read/write `IO_APIC_WINDOW_SIZE` MMIO window, accesses never trap,
+        // and writing any `u32` value is sound (satisfying `MmioBank::at`).
+        unsafe { self.0.at(IO_APIC_WIN) }.read()
+    }
+
+    fn write_reg(&self, reg: u8, val: u32) {
+        // SAFETY: By the safety invariant of `IoApicBank`, `IO_APIC_REGSEL` lies within the
+        // permanently mapped read/write `IO_APIC_WINDOW_SIZE` MMIO window, accesses never trap,
+        // and writing any `u32` value is sound (satisfying `MmioBank::at`).
+        unsafe { self.0.at(IO_APIC_REGSEL) }.write(reg as u32);
+        // SAFETY: By the safety invariant of `IoApicBank`, `IO_APIC_WIN` lies within the
+        // permanently mapped read/write `IO_APIC_WINDOW_SIZE` MMIO window, accesses never trap,
+        // and writing any `u32` value is sound (satisfying `MmioBank::at`).
+        unsafe { self.0.at(IO_APIC_WIN) }.write(val);
     }
 }
 
-fn write_reg(bank: &IoApicBank, reg: u8, val: u32) {
-    // SAFETY: By the safety invariant of `IoApicBank`, accesses to IO_APIC_REGSEL and IO_APIC_WIN
-    // never trap and any written value is sound.
-    unsafe {
-        bank.0.at(IO_APIC_REGSEL).write(reg as u32);
-        bank.0.at(IO_APIC_WIN).write(val);
-    }
-}
-
-fn read_redirection_entry(bank: &IoApicBank, io_apic: &IoApic, global_irq: u32) -> u64 {
+fn irq_reg_id(io_apic: &IoApic, global_irq: u32) -> u8 {
     assert!(global_irq >= io_apic.desc.global_irq_base);
     let offset = global_irq - io_apic.desc.global_irq_base;
     assert!(offset <= io_apic.max_redirection_entry as u32);
+    io_apic_reg_rte(offset as u8)
+}
 
-    let reg_id = io_apic_reg_rte(offset as u8);
+fn read_redirection_entry_regs<R: IoApicRegisters>(regs: &R, reg_id: u8) -> u64 {
     let mut result: u64 = 0;
-    result |= read_reg(bank, reg_id) as u64;
-    result |= (read_reg(bank, reg_id + 1) as u64) << 32;
+    result |= regs.read_reg(reg_id) as u64;
+    result |= (regs.read_reg(reg_id + 1) as u64) << 32;
     result
 }
 
-fn write_redirection_entry(bank: &IoApicBank, io_apic: &IoApic, global_irq: u32, value: u64) {
-    assert!(global_irq >= io_apic.desc.global_irq_base);
-    let offset = global_irq - io_apic.desc.global_irq_base;
-    assert!(offset <= io_apic.max_redirection_entry as u32);
+fn read_redirection_entry(io_apic: &IoApic, global_irq: u32) -> u64 {
+    let reg_id = irq_reg_id(io_apic, global_irq);
+    read_redirection_entry_regs(io_apic.bank(), reg_id)
+}
 
-    let reg_id = io_apic_reg_rte(offset as u8);
-    write_reg(bank, reg_id, value as u32);
-    write_reg(bank, reg_id + 1, (value >> 32) as u32);
+fn write_redirection_entry_regs<R: IoApicRegisters>(regs: &R, reg_id: u8, value: u64) {
+    regs.write_reg(reg_id, value as u32);
+    regs.write_reg(reg_id + 1, (value >> 32) as u32);
+}
+
+fn mask_irq_locked<R: IoApicRegisters>(regs: &R, reg_id: u8, mask: bool) {
+    let mut reg = read_redirection_entry_regs(regs, reg_id);
+    if mask {
+        reg |= IO_APIC_RTE_MASKED;
+    } else {
+        // If we are unmasking, we had better have been assigned a valid vector.
+        debug_assert!(is_valid_platform_vector(io_apic_rte_get_vector(reg)));
+        reg &= !IO_APIC_RTE_MASKED;
+    }
+    write_redirection_entry_regs(regs, reg_id, reg);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn configure_irq_locked<R: IoApicRegisters>(
+    regs: &R,
+    reg_id: u8,
+    trig_mode: InterruptTriggerMode,
+    polarity: InterruptPolarity,
+    del_mode: ApicInterruptDeliveryMode,
+    mut mask: bool,
+    dst_mode: ApicInterruptDstMode,
+    dst: u8,
+    vector: u8,
+) {
+    // If we are configuring an invalid vector, force the IRQ to be masked.
+    if is_vectored_delivery_mode(del_mode as u8) && !is_valid_platform_vector(vector) {
+        mask = true;
+    }
+
+    let mut reg: u64 = 0;
+    reg |= io_apic_rte_trigger_mode(trig_mode);
+    reg |= io_apic_rte_polarity(polarity);
+    reg |= io_apic_rte_delivery_mode(del_mode);
+    reg |= io_apic_rte_dst_mode(dst_mode);
+    reg |= io_apic_rte_dst(dst);
+    reg |= io_apic_rte_vector(vector);
+    if mask {
+        reg |= IO_APIC_RTE_MASKED;
+    }
+
+    write_redirection_entry_regs(regs, reg_id, reg);
+}
+
+fn configure_irq_vector_locked<R: IoApicRegisters>(regs: &R, reg_id: u8, vector: u8) {
+    let mut reg = read_redirection_entry_regs(regs, reg_id);
+
+    // If we are configuring an invalid vector, automatically mask the IRQ.
+    if !is_valid_platform_vector(io_apic_rte_get_vector(reg)) {
+        reg |= IO_APIC_RTE_MASKED;
+    }
+
+    reg &= !IO_APIC_RTE_MASK;
+    reg |= io_apic_rte_vector(vector);
+    write_redirection_entry_regs(regs, reg_id, reg);
 }
 
 fn resolve_global_irq_no_panic(irq: u32) -> Option<&'static IoApic> {
@@ -207,16 +299,52 @@ fn resolve_global_irq_no_panic(irq: u32) -> Option<&'static IoApic> {
     None
 }
 
+#[cold]
+#[inline(never)]
+fn panic_unresolved_irq(irq: u32) -> ! {
+    // Treat this as fatal, since dealing with an unmapped IRQ is a bug.
+    panic!("Could not resolve global IRQ: {}", irq);
+}
+
 fn resolve_global_irq(irq: u32) -> &'static IoApic {
     if let Some(io_apic) = resolve_global_irq_no_panic(irq) {
         io_apic
     } else {
-        // Treat this as fatal, since dealing with an unmapped IRQ is a bug.
-        panic!("Could not resolve global IRQ: {}", irq);
+        panic_unresolved_irq(irq);
     }
 }
 
-pub fn apic_io_init_safe(io_apic_descs: &[IoApicDescriptor], overrides: &[IoApicIsaOverride]) {
+/// Resets redirection entries `0..=max_redirection_entry` to masked-zero.
+///
+/// The caller must serialize access to `regs` (for example during single-threaded early boot).
+fn reset_redirection_entries_locked<R: IoApicRegisters>(regs: &R, max_redirection_entry: u8) {
+    for j in 0..=max_redirection_entry {
+        write_redirection_entry_regs(regs, io_apic_reg_rte(j), IO_APIC_RTE_MASKED);
+    }
+}
+
+/// Initializes all system IO-APICs and ISA interrupt source overrides from ACPI MADT descriptors.
+///
+/// # Panics
+///
+/// Panics if allocating the IO-APIC slice or mapping an IO-APIC MMIO page fails, if any
+/// `desc.paddr` is not 4-byte aligned or its `0x44`-byte (`IO_APIC_WINDOW_SIZE`) window crosses
+/// a page boundary, or if any override has `isa_irq >= NUM_ISA_IRQS`.
+///
+/// # Safety
+///
+/// The caller must ensure that:
+///
+/// - This function is called at most once during single-threaded early boot before secondary CPUs
+///   are brought up and before any other code accesses `IO_APIC_STATE` or the IO-APIC hardware
+///   (including `IO_APIC_REGSEL` and `IO_APIC_WIN`).
+/// - For each `desc` in `io_apic_descs`, the entire containing physical page
+///   `[desc.paddr & !page::MASK, (desc.paddr & !page::MASK) + page::SIZE)` is, and remains for
+///   the lifetime of the kernel (without being repurposed or mapped with a conflicting cache
+///   policy), an MMIO region appropriate for uncached-device read/write mapping.
+/// - Each `desc.paddr` is the base of a real IO-APIC whose `IO_APIC_REGSEL` (`0x00`) and
+///   `IO_APIC_WIN` (`0x10`) registers never trap and soundly accept any `u32` write.
+pub unsafe fn apic_io_init(io_apic_descs: &[IoApicDescriptor], overrides: &[IoApicIsaOverride]) {
     let mut box_uninit = Box::<[IoApic]>::try_new_uninit_slice(io_apic_descs.len())
         .expect("Failed to allocate io_apics array");
 
@@ -226,20 +354,20 @@ pub fn apic_io_init_safe(io_apic_descs: &[IoApicDescriptor], overrides: &[IoApic
         let mut vaddr_page_base: usize = 0;
         let paddr_page_base = paddr & !page::MASK;
 
-        // An IO APIC cannot cross a page boundary.
-        assert!(paddr + IO_APIC_WINDOW_SIZE <= paddr_page_base + page::SIZE);
+        // An IO APIC base must be 4-byte aligned and cannot cross a page boundary.
+        assert!(paddr.is_multiple_of(core::mem::align_of::<u32>()));
+        assert!(paddr - paddr_page_base <= page::SIZE - IO_APIC_WINDOW_SIZE);
 
         // Check if a previous IO APIC shared the same page as this one so we can re-use the mapping.
         let mut found_existing = false;
         for j in 0..i {
-            if (unsafe { box_uninit[j].assume_init_ref() }.desc.paddr & !page::MASK)
-                == paddr_page_base
-            {
-                // The vaddr stored in the io_apics is to the MMIO base, round it back down to the
+            // SAFETY: Every prior iteration `0..i` unconditionally initialized `box_uninit[j]`
+            // via `MaybeUninit::write`, and `j < i`.
+            let prev = unsafe { box_uninit[j].assume_init_ref() };
+            if (prev.desc.paddr & !page::MASK) == paddr_page_base {
+                // The vaddr stored in `bank` is to the MMIO base, round it back down to the
                 // page base.
-                let existing_page_base =
-                    unsafe { box_uninit[j].assume_init_ref() }.vaddr & !page::MASK;
-                vaddr_page_base = existing_page_base;
+                vaddr_page_base = prev.bank.base() & !page::MASK;
                 found_existing = true;
                 break;
             }
@@ -257,8 +385,10 @@ pub fn apic_io_init_safe(io_apic_descs: &[IoApicDescriptor], overrides: &[IoApic
 
             let kernel_aspace = VmAspace::kernel_aspace();
 
-            // SAFETY: The cache policy in the flags is appropriate for all mappings of the
-            // physical range, and creating this mapping is sound.
+            // SAFETY: By the caller's `# Safety` contract, the containing physical page
+            // `[paddr_page_base, paddr_page_base + page::SIZE)` is an IO-APIC MMIO page
+            // appropriate for uncached-device read/write mapping (consistent with all other
+            // mappings of that page), so creating this mapping is sound.
             vaddr_page_base = unsafe {
                 kernel_aspace
                     .alloc_physical(
@@ -279,10 +409,15 @@ pub fn apic_io_init_safe(io_apic_descs: &[IoApicDescriptor], overrides: &[IoApic
         // Offset from the base of the mapped in page to the actual IO APIC base.
         let final_vaddr = vaddr_page_base + (paddr - paddr_page_base);
 
-        // SAFETY: `final_vaddr` is the base of this IOAPIC's MMIO window within the page mapped
-        // above (or shared with an earlier IOAPIC), which is never unmapped.
+        // SAFETY: `paddr` is asserted 4-byte aligned and page-contained above, and
+        // `vaddr_page_base` is the page-aligned base of the read/write uncached-device page mapped
+        // above (or reused from a prior IOAPIC on the same physical page via `IoApicBank::base`'s
+        // `# Safety-usable invariant`), which is never unmapped; thus `final_vaddr` is the 4-byte
+        // aligned base of this IOAPIC's `IO_APIC_WINDOW_SIZE` MMIO window. By the caller's
+        // `# Safety` contract, accesses to `IO_APIC_REGSEL`/`IO_APIC_WIN` never trap and writing
+        // any `u32` to either is sound.
         let bank = unsafe { IoApicBank::new(final_vaddr) };
-        let ver = read_reg(&bank, IO_APIC_REG_VER);
+        let ver = bank.read_reg(IO_APIC_REG_VER);
         let version = io_apic_ver_version(ver);
         let mut max_redirection_entry = io_apic_ver_max_redir_entry(ver);
 
@@ -298,18 +433,10 @@ pub fn apic_io_init_safe(io_apic_descs: &[IoApicDescriptor], overrides: &[IoApic
             max_redirection_entry = (IO_APIC_NUM_REDIRECTIONS - 1) as u8;
         }
 
-        let io_apic = box_uninit[i].write(IoApic {
-            desc: desc.clone(),
-            vaddr: final_vaddr,
-            version,
-            max_redirection_entry,
-        });
+        box_uninit[i].write(IoApic { desc: desc.clone(), version, max_redirection_entry, bank });
 
         // Cleanout the redirection entries.
-        for j in 0..=max_redirection_entry {
-            let global_irq = (j as u32) + desc.global_irq_base;
-            write_redirection_entry(&bank, io_apic, global_irq, IO_APIC_RTE_MASKED);
-        }
+        reset_redirection_entries_locked(&bank, max_redirection_entry);
     }
 
     // SAFETY: All elements in `box_uninit` have been initialized.
@@ -332,7 +459,8 @@ pub fn apic_io_init_safe(io_apic_descs: &[IoApicDescriptor], overrides: &[IoApic
         ltracef!("ISA IRQ override for ISA IRQ {}, mapping to {}\n", isa_irq, o.global_irq);
     }
 
-    // SAFETY: Called once during boot, serialized with respect to any other access.
+    // SAFETY: By the caller's `# Safety` contract, this function is called at most once during
+    // single-threaded early boot before any other code accesses `IO_APIC_STATE`.
     let _ = unsafe {
         Pin::static_ref(&IO_APIC_STATE).init_pin(pin_init::pin_init!(IoApicState {
             io_apics: io_apics_slice,
@@ -348,20 +476,9 @@ pub fn apic_io_is_valid_irq(global_irq: u32) -> bool {
 
 pub fn apic_io_mask_irq(global_irq: u32, mask: bool) {
     let io_apic = resolve_global_irq(global_irq);
+    let reg_id = irq_reg_id(io_apic, global_irq);
     lock!(let _guard = IO_APIC_STATE.lock_lock());
-    let bank = io_apic.bank();
-    let mut reg = read_redirection_entry(&bank, io_apic, global_irq);
-    if mask {
-        reg |= IO_APIC_RTE_MASKED;
-    } else {
-        // If we are unmasking, we had better have been assigned a valid vector.
-        debug_assert!(
-            (io_apic_rte_get_vector(reg) >= X86_INT_PLATFORM_BASE.0)
-                && (io_apic_rte_get_vector(reg) <= X86_INT_PLATFORM_MAX.0)
-        );
-        reg &= !IO_APIC_RTE_MASKED;
-    }
-    write_redirection_entry(&bank, io_apic, global_irq, reg);
+    mask_irq_locked(io_apic.bank(), reg_id, mask);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -376,71 +493,46 @@ pub fn apic_io_configure_irq(
     vector: u8,
 ) {
     let io_apic = resolve_global_irq(global_irq);
+    let reg_id = irq_reg_id(io_apic, global_irq);
 
-    lock!(IO_APIC_STATE.lock_lock());
-
-    let mut mask = mask;
-
-    // If we are configuring an invalid vector, for the IRQ to be masked.
-    if (del_mode == ApicInterruptDeliveryMode::Fixed
-        || del_mode == ApicInterruptDeliveryMode::LowestPri)
-        && !(X86_INT_PLATFORM_BASE.0..=X86_INT_PLATFORM_MAX.0).contains(&vector)
-    {
-        mask = true;
-    }
-
-    let mut reg: u64 = 0;
-    reg |= io_apic_rte_trigger_mode(trig_mode);
-    reg |= io_apic_rte_polarity(polarity);
-    reg |= io_apic_rte_delivery_mode(del_mode);
-    reg |= io_apic_rte_dst_mode(dst_mode);
-    reg |= io_apic_rte_dst(dst);
-    reg |= io_apic_rte_vector(vector);
-    if mask {
-        reg |= IO_APIC_RTE_MASKED;
-    }
-
-    let bank = io_apic.bank();
-    write_redirection_entry(&bank, io_apic, global_irq, reg);
+    lock!(let _guard = IO_APIC_STATE.lock_lock());
+    configure_irq_locked(
+        io_apic.bank(),
+        reg_id,
+        trig_mode,
+        polarity,
+        del_mode,
+        mask,
+        dst_mode,
+        dst,
+        vector,
+    );
 }
 
-pub fn apic_io_fetch_irq_config_safe(
+pub fn apic_io_fetch_irq_config(
     global_irq: u32,
 ) -> Result<(InterruptTriggerMode, InterruptPolarity), Status> {
     let io_apic = resolve_global_irq_no_panic(global_irq).ok_or(Status::INVALID_ARGS)?;
 
     lock!(let _guard = IO_APIC_STATE.lock_lock());
-    let bank = io_apic.bank();
-    let reg = read_redirection_entry(&bank, io_apic, global_irq);
+    let reg = read_redirection_entry(io_apic, global_irq);
 
     Ok((io_apic_rte_get_trigger_mode(reg), io_apic_rte_get_polarity(reg)))
 }
 
 pub fn apic_io_configure_irq_vector(global_irq: u32, vector: u8) {
     let io_apic = resolve_global_irq(global_irq);
+    let reg_id = irq_reg_id(io_apic, global_irq);
 
     lock!(let _guard = IO_APIC_STATE.lock_lock());
-    let bank = io_apic.bank();
-    let mut reg = read_redirection_entry(&bank, io_apic, global_irq);
-
-    // If we are configuring an invalid vector, automatically mask the IRQ.
-    if (io_apic_rte_get_vector(reg) < X86_INT_PLATFORM_BASE.0)
-        || (io_apic_rte_get_vector(reg) > X86_INT_PLATFORM_MAX.0)
-    {
-        reg |= IO_APIC_RTE_MASKED;
-    }
-
-    reg &= !IO_APIC_RTE_MASK;
-    reg |= io_apic_rte_vector(vector);
-    write_redirection_entry(&bank, io_apic, global_irq, reg);
+    configure_irq_vector_locked(io_apic.bank(), reg_id, vector);
 }
 
 pub fn apic_io_fetch_irq_vector(global_irq: u32) -> u8 {
     let io_apic = resolve_global_irq(global_irq);
 
     lock!(let _guard = IO_APIC_STATE.lock_lock());
-    let bank = io_apic.bank();
-    let reg = read_redirection_entry(&bank, io_apic, global_irq);
+    let reg = read_redirection_entry(io_apic, global_irq);
     io_apic_rte_get_vector(reg)
 }
 
@@ -511,10 +603,9 @@ fn apic_io_debug_nolock() {
         let _ = writeln!(w, "  version: {:08x}", apic.version);
         let _ = writeln!(w, "  entries: {:08x}", apic.max_redirection_entry as u32 + 1);
 
-        let bank = apic.bank();
         for j in 0..=apic.max_redirection_entry {
             let global_irq = apic.desc.global_irq_base + j as u32;
-            let reg = read_redirection_entry(&bank, apic, global_irq);
+            let reg = read_redirection_entry(apic, global_irq);
 
             let dest_mode_str = if (reg & (1 << 11)) != 0 { "l" } else { "p" };
             let dest = (reg >> 56) as u8;
