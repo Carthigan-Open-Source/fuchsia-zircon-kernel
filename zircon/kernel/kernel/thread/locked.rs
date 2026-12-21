@@ -6,8 +6,8 @@
 
 use super::current::current_get;
 use super::{
-    ContextSwitchFn, MigrateFn, OwnedWaitQueueList, THREAD_SIGNAL_KILL, Thread,
-    ThreadListLockClass, get_arch, migrate_list, scheduler_state,
+    ContextSwitchFn, MigrateFn, OwnedWaitQueueList, THREAD_FLAG_HAS_MIGRATE_FN, THREAD_SIGNAL_KILL,
+    Thread, ThreadListLockClass, get_arch, migrate_list, scheduler_state,
 };
 use crate::kconcurrent::{
     CallsiteInfo as CltTag, ChainLock, ChainLockProof, IrqSave, SingleChainLockGuard,
@@ -45,7 +45,7 @@ impl<'p> ChainLockProof<'p, Thread> {
     /// under the thread's lock.
     #[inline]
     fn scheduler_state_ptr(&self) -> *mut scheduler::SchedulerState {
-        self.owner().scheduler_state.get().cast::<scheduler::SchedulerState>()
+        self.owner().scheduler_state.get()
     }
 
     /// Raw place of the `state` member of this thread's [`scheduler::SchedulerState`].
@@ -462,8 +462,7 @@ impl<'p> ChainLockProof<'p, Thread> {
     /// Returns whether this thread has a migration callback registered (`Thread::has_migrate_fn`).
     #[inline]
     pub fn has_migrate_fn(&self) -> bool {
-        // SAFETY: `self` proves `owner().lock()` is held, and that lock guards `migrate_fn`.
-        unsafe { self.owner().migrate_fn.get(self.token()) }.as_option().is_some()
+        (self.owner().flags.load() & THREAD_FLAG_HAS_MIGRATE_FN) != 0
     }
 
     /// Returns the migration callback registered for this thread mutably.
@@ -531,6 +530,12 @@ impl<'p> ChainLockProof<'p, Thread> {
         }
 
         let old = core::mem::replace(self.migrate_fn_mut(), migrate_fn);
+        debug_assert_eq!(old.is_some(), had_migrate_fn);
+        if has_new_migrate_fn {
+            self.owner().flags.fetch_or(THREAD_FLAG_HAS_MIGRATE_FN);
+        } else {
+            self.owner().flags.fetch_and(!THREAD_FLAG_HAS_MIGRATE_FN);
+        }
 
         // Clear stale state when (un) setting the migrate fn.
         //

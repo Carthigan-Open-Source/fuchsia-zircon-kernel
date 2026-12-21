@@ -1306,9 +1306,9 @@ impl Scheduler {
     ///   per-CPU state initialized.
     /// - `current_thread` and `next_thread` must be distinct (`current_thread !=
     ///   next_thread`) pointers to live, valid `Thread`s whose locks are both held
-    ///   by the active `ChainLockTransaction` on the current CPU using the reserved
-    ///   scheduler token (`saved_state`), with no conflicting `ChainLockProof` or
-    ///   live borrow of `current_thread`'s lock-protected state.
+    ///   exclusively by the active `ChainLockTransaction` on the current CPU using the
+    ///   reserved scheduler token (`saved_state`), with no conflicting `ChainLockProof`
+    ///   or live references (`&` or `&mut`) to either thread's lock-protected state.
     /// - `current_thread` must be the calling CPU's current thread, and `next_thread`
     ///   must be ready to run (not running on any CPU) with a valid initialized
     ///   `ArchThread` (valid saved context-switch stack frame, extended/FPU/vector
@@ -1324,8 +1324,12 @@ impl Scheduler {
         end_inner_trace: Option<ktrace::KTraceScope<'static, 0>>,
         end_outer_trace: Option<&mut dyn ktrace::ErasedScope>,
     ) {
-        // SAFETY: Both `current_thread` and `next_thread` are valid and locked by
-        // the caller, and interrupts are disabled on `self`'s CPU.
+        // SAFETY: Both `current_thread` and `next_thread` are distinct, valid, live `Thread`s
+        // whose locks are held exclusively by the caller with no live `&` or `&mut` references to
+        // either thread's `context_switch_fn` (or lock-protected state), interrupts are disabled
+        // on `self`'s CPU, and registered `context_switch_fn` callbacks cannot obtain a second
+        // `ChainLockProof` for their locked thread without `unsafe` and do not access
+        // `context_switch_fn` re-entrantly.
         let (current_aspace, next_aspace) = unsafe {
             // Trace the activation of the next thread before context switching.
             sched_trace_context_switch(current_thread, next_thread, self.this_cpu());
@@ -1667,13 +1671,13 @@ impl Scheduler {
 
             // SAFETY: `self` is `current_cpu`'s `Scheduler` with interrupts disabled,
             // `queue_lock_` unlocked above, and kernel/per-CPU architectural state
-            // initialized; `current_thread` (`current_get()`, with no conflicting
-            // `ChainLockProof` or live borrow of its lock-protected state) and
-            // `next_thread` (distinct runnable/idle thread selected by
-            // `reschedule_common_helper`, not running on any CPU, with a valid
-            // initialized `ArchThread`, remaining live while installed as current
-            // thread) are both locked under `saved_state` (pinned on `current_thread`'s
-            // stack).
+            // initialized; `current_thread` (`current_get()`) and `next_thread`
+            // (distinct runnable/idle thread selected by `reschedule_common_helper`,
+            // not running on any CPU, with a valid initialized `ArchThread`, remaining
+            // live while installed as current thread) are both locked exclusively under
+            // `saved_state` (pinned on `current_thread`'s stack) with no conflicting
+            // `ChainLockProof` or live `&`/`&mut` borrow of either thread's
+            // lock-protected state.
             unsafe {
                 self.context_switch(
                     current_thread,

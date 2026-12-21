@@ -300,7 +300,7 @@ pub unsafe fn create_idle_thread(cpu_num: cpu_num_t) -> Option<ThreadPtr> {
         // and raw field projections avoid forming a whole-struct `&Thread` across `unblock_idle`.
         unsafe {
             (*t_raw).flags.fetch_or(THREAD_FLAG_IDLE | THREAD_FLAG_DETACHED);
-            let ss = (*t_raw).scheduler_state.get().cast::<scheduler::SchedulerState>();
+            let ss = Thread::scheduler_state_raw(t_raw);
             (*ss).hard_affinity = cpu_num_to_mask(cpu_num);
             // SAFETY: `_guard` holds `t_raw`'s lock with interrupts disabled in an active
             // `ChainLockTransaction`, `THREAD_FLAG_IDLE` and single-CPU `hard_affinity` were just
@@ -492,7 +492,7 @@ pub unsafe fn current_become_idle() -> ! {
         unsafe {
             scheduler::Scheduler::remove_first_thread(t);
             scheduler::unblock_idle(t);
-            let ss = (*t).scheduler_state.get().cast::<scheduler::SchedulerState>();
+            let ss = Thread::scheduler_state_raw(t);
             (*ss).state = ThreadStateKind::Running;
         }
 

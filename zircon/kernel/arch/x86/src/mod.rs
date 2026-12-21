@@ -95,7 +95,7 @@ pub use spinlock::{
     arch_spin_unlock,
 };
 pub use thread::{
-    arch_get_current_compiler_thread_pointer, arch_get_current_thread,
+    ArchThread, arch_get_current_compiler_thread_pointer, arch_get_current_thread,
     context_switch as arch_context_switch, dump_thread as arch_dump_thread,
     thread_get_blocked_fp as arch_thread_get_blocked_fp,
 };

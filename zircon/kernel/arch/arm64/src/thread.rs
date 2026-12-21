@@ -39,14 +39,15 @@ const LOCAL_TRACE: u32 = 0;
 
 /// Architecture-specific thread state (`struct arch_thread` in `<arch/arch_thread.h>`).
 #[repr(C)]
-pub(super) struct ArchThread {
+#[derive(pin_init::Zeroable)]
+pub struct ArchThread {
     // The compiler (when it's Clang with -mtp=el1) knows the position of these two fields
     // relative to TPIDR_EL1, which is what __builtin_thread_pointer() returns. TPIDR_EL1 points
     // at `sp` (the thread pointer location).
-    pub stack_guard: usize,
+    pub(super) stack_guard: usize,
     /// Never used in the kernel, but the ABI needs the space.
-    pub unsafe_sp: usize,
-    pub sp: usize,
+    pub(super) unsafe_sp: usize,
+    pub(super) sp: usize,
 
     /// Debugger access to userspace general regs while suspended or stopped in an exception.
     ///
@@ -54,45 +55,45 @@ pub(super) struct ArchThread {
     /// or not stopped in an exception.
     // TODO(https://fxbug.dev/42105394): Also null for synthetic exceptions that don't provide
     // them yet.
-    pub suspended_general_regs: *mut Iframe,
+    pub(super) suspended_general_regs: *mut Iframe,
 
     /// Points to the current CPU's per-CPU struct when the thread is running, used to restore the
     /// fixed register on exception entry. Swapped on context switch.
-    pub current_percpu_ptr: *mut Arm64Percpu,
+    pub(super) current_percpu_ptr: *mut Arm64Percpu,
 
     /// Saved pointer to the shadow call sp to restore similar to the percpu ptr above.
     ///
     /// Must be placed immediately after `current_percpu_ptr` because code in the exception
     /// save/restore path in `exceptions.S` uses a double load/store to load both in one
     /// instruction.
-    pub shadow_call_sp: *mut usize,
+    pub(super) shadow_call_sp: *mut usize,
 
     /// If non-zero, address to return to on data fault. Additionally
     /// `ARM64_DFR_RUN_FAULT_HANDLER_BIT` (in `exceptions.rs`) controls whether the fault handler
     /// is invoked. If not invoked, resume is called with `Iframe::r[1]` = fault address and
     /// `Iframe::r[2]` = page fault flags.
-    pub data_fault_resume: u64,
+    pub(super) data_fault_resume: u64,
 
     // User mode's TPIDR and TPIDRRO.
     //
     // TODO(https://fxbug.dev/42072547): User mode registers state is stored in two places, on the
     // stack (`Iframe`) and here. Consider consolidating and moving it all here so that it's in
     // one place to reduce code complexity.
-    pub tpidr_el0: u64,
-    pub tpidrro_el0: u64,
+    pub(super) tpidr_el0: u64,
+    pub(super) tpidrro_el0: u64,
 
     /// The value of `mdscr_el1` at the time the thread entered the kernel. Stored here instead of
     /// the iframe to allow access without needing to be suspended or in an exception.
-    pub mdscr_el1: u64,
+    pub(super) mdscr_el1: u64,
 
     /// Saved FPU state.
-    pub fpstate: Fpstate,
+    pub(super) fpstate: Fpstate,
 
     /// Whether the kernel should keep track of the whole debug state for this thread. Normally
     /// set explicitly by a user that wants to make use of HW breakpoints or watchpoints.
     /// Userspace can still read the complete `debug_state` even when false.
-    pub track_debug_state: bool,
-    pub debug_state: Arm64DebugState,
+    pub(super) track_debug_state: bool,
+    pub(super) debug_state: Arm64DebugState,
 }
 
 /// Byte offset of the thread pointer location (`sp`) within [`Thread`].

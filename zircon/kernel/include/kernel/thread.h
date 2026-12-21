@@ -53,6 +53,7 @@ typedef int (*thread_start_routine)(void* arg) [[clang::cfi_unchecked_callee]];
 #define THREAD_FLAG_IDLE                     (1 << 2)
 #define THREAD_FLAG_VCPU                     (1 << 3)
 #define THREAD_FLAG_RESTRICTED_KICK_PENDING  (1 << 4)
+#define THREAD_FLAG_HAS_MIGRATE_FN           (1 << 5)
 
 #define THREAD_SIGNAL_KILL                   (1 << 0)
 #define THREAD_SIGNAL_SUSPEND                (1 << 1)

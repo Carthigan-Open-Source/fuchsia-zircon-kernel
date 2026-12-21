@@ -2300,15 +2300,61 @@ mod tests {
             })
         };
 
-        // Install, replace (must drop first outside locks), and leave second installed for
-        // `Thread::drop` teardown on `join`.
+        // Install, clear, reinstall, replace (must drop old callbacks outside locks), and leave
+        // the final callbacks installed for `Thread::drop` teardown on `join`. Also verify that
+        // `THREAD_FLAG_HAS_MIGRATE_FN` and `has_migrate_fn_ptr` track `migrate_fn` presence.
+        let check_has_migrate_fn = || {
+            // SAFETY: `worker` is valid and has not yet been resumed.
+            let worker_ref = unsafe { worker.as_ref() };
+            single_chain_lock_guard_owned!(
+                guard,
+                worker_ref,
+                IRQ_SAVE_OPTION,
+                clt_tag!("callback_drop_test has_migrate_fn")
+            );
+            // SAFETY: `worker` is valid and `guard` holds its lock.
+            (guard.proof().has_migrate_fn(), unsafe { Thread::has_migrate_fn_ptr(worker.as_ptr()) })
+        };
+        let has_migrate_flag = || {
+            // SAFETY: `worker` is valid and has not yet been resumed.
+            (unsafe { worker.as_ref() }.flags() & super::super::THREAD_FLAG_HAS_MIGRATE_FN) != 0
+        };
+
+        let (via_proof, via_ptr) = check_has_migrate_fn();
+        expect_false!(via_proof);
+        expect_false!(via_ptr);
+        expect_false!(has_migrate_flag());
+
+        // SAFETY: `worker` is valid and not yet resumed.
+        unsafe { worker.set_migrate_fn(Some(make_migrate())) };
+        let (via_proof, via_ptr) = check_has_migrate_fn();
+        expect_true!(via_proof);
+        expect_true!(via_ptr);
+        expect_true!(has_migrate_flag());
+        expect_eq!(migrate_drops.load(Ordering::SeqCst), 0);
+
+        // SAFETY: `worker` is valid and not yet resumed.
+        unsafe { worker.set_migrate_fn(None) };
+        let (via_proof, via_ptr) = check_has_migrate_fn();
+        expect_false!(via_proof);
+        expect_false!(via_ptr);
+        expect_false!(has_migrate_flag());
+        expect_eq!(migrate_drops.load(Ordering::SeqCst), 1);
+
         // SAFETY: `worker` is valid and not yet resumed.
         unsafe {
             worker.set_migrate_fn(Some(make_migrate()));
-            expect_eq!(migrate_drops.load(Ordering::SeqCst), 0);
-            worker.set_migrate_fn(Some(make_migrate()));
             expect_eq!(migrate_drops.load(Ordering::SeqCst), 1);
+            worker.set_migrate_fn(Some(make_migrate()));
+            expect_eq!(migrate_drops.load(Ordering::SeqCst), 2);
+        }
+        let (via_proof, via_ptr) = check_has_migrate_fn();
+        expect_true!(via_proof);
+        expect_true!(via_ptr);
+        expect_true!(has_migrate_flag());
 
+        // SAFETY: `worker` is valid and not yet resumed.
+        unsafe {
             worker.set_context_switch_fn(Some(make_cs()));
             expect_eq!(cs_drops.load(Ordering::SeqCst), 0);
             worker.set_context_switch_fn(Some(make_cs()));
@@ -2321,7 +2367,7 @@ mod tests {
         let retcode =
             unwrap_ok!(unsafe { worker.join(InstantMono::INFINITE) }, "Failed to join thread.");
         expect_eq!(retcode, ZX_OK);
-        expect_eq!(migrate_drops.load(Ordering::SeqCst), 2);
+        expect_eq!(migrate_drops.load(Ordering::SeqCst), 3);
         expect_eq!(cs_drops.load(Ordering::SeqCst), 2);
         expect_true!(migrate_ints_ok.load(Ordering::SeqCst));
         expect_true!(cs_ints_ok.load(Ordering::SeqCst));
