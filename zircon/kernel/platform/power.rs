@@ -284,7 +284,7 @@ pub unsafe fn platform_suspend_cpu(
 
 /// Returns `true` when an idle state identified by `(interface, control_argument)` is currently
 /// supported and usable on this platform (i.e., supported by the active platform idle backend and
-/// not disabled at runtime by firmware rejection or hardware debug state).
+/// not disabled at runtime by firmware rejection).
 #[inline]
 pub fn platform_is_idle_state_supported(
     interface: ControlInterface,
@@ -328,9 +328,8 @@ pub fn platform_on_idle_states_updated(cpu_num: cpu_num_t, idle_states: &[IdlePo
 ///   returned [`PreparedCpuIdle`] token is bound to the calling CPU (`!Send + !Sync`) and upholds
 ///   the platform initialization and CPU-bounds invariants required by [`platform_enter_cpu_idle`].
 /// - `Ok(None)` when `candidates` is empty or contains no currently eligible platform-supported
-///   candidate (for example, all candidates are unsupported by this platform, disabled, debug-gated,
-///   or blocked by active domain peers), allowing the caller to remain in shallow architectural
-///   idle.
+///   candidate (for example, all candidates are unsupported by this platform, disabled, or blocked
+///   by active domain peers), allowing the caller to remain in shallow architectural idle.
 /// - `Err(Status::INVALID_ARGS)` when `candidates.len()` exceeds
 ///   `MAX_IDLE_SELECTION_CANDIDATES`.
 /// - `Err(Status::NOT_SUPPORTED)` when runtime CPU idle is unsupported on this platform or the
@@ -395,12 +394,14 @@ pub unsafe fn platform_prepare_cpu_idle(
 /// re-enabling interrupts or preemption in between), on a kernel-only thread (no attached user
 /// `VmAspace`; see [`platform_suspend_cpu`] for the `arm64` `TTBR0_EL1` requirement), with
 /// `TimerLock`, `DLog` / `DputcSpinLock`, and scheduler / `WaitQueue` chain locks not held,
-/// `idle_state` entered for the calling CPU, a wakeup interrupt source configured, a
-/// `domain_peer_remaining` callback that preserves interrupts/preemption disabled and does not
-/// acquire forbidden locks, and, when `prepared.local_timer_stops()` is `true`, the calling CPU's
-/// armed local comparator deadline (if finite) registered with the always-on idle wakeup timer for
-/// the entire call (this function may suspend the local timer and enter a `LOCAL_TIMER_STOPS`
-/// domain state).
+/// `idle_state` entered for the calling CPU, per-CPU lockup detection paused via
+/// [`crate::lockup_detector::lockup_percpu_idle_enter`] for the entire call (so `aarch64`
+/// power-down states cannot race with peer fatal DAP diagnostics), a wakeup interrupt source
+/// configured, a `domain_peer_remaining` callback that preserves interrupts/preemption disabled
+/// and does not acquire forbidden locks, and, when `prepared.local_timer_stops()` is `true`, the
+/// calling CPU's armed local comparator deadline (if finite) registered with the always-on idle
+/// wakeup timer for the entire call (this function may suspend the local timer and enter a
+/// `LOCAL_TIMER_STOPS` domain state).
 #[inline]
 pub unsafe fn platform_enter_cpu_idle(
     prepared: PreparedCpuIdle,
@@ -412,9 +413,10 @@ pub unsafe fn platform_enter_cpu_idle(
         // SAFETY: Caller guarantees post-`LK_INIT_LEVEL_THREADING` execution on the CPU that
         // created `prepared` with interrupts and preemption kept disabled, kernel-only thread (no
         // attached user `VmAspace`), `TimerLock`/`DLog`/`DputcSpinLock`/scheduler chain locks not
-        // held, `idle_state` entered for the calling CPU, a wakeup interrupt source configured, a
-        // non-blocking `domain_peer_remaining` callback, and always-on wakeup timer registration
-        // whenever `prepared.local_timer_stops()` is `true`, matching
+        // held, `idle_state` entered for the calling CPU, per-CPU lockup detection paused via
+        // `lockup_percpu_idle_enter`, a wakeup interrupt source configured, a non-blocking
+        // `domain_peer_remaining` callback, and always-on wakeup timer registration whenever
+        // `prepared.local_timer_stops()` is `true`, matching
         // `generic_arm::platform::platform_enter_psci_idle`.
         unsafe {
             crate::generic_arm::platform::platform_enter_psci_idle(

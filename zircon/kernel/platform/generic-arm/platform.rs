@@ -9,7 +9,6 @@
 //! CPU and system suspend through PSCI, CPU topology and secondary CPU bring-up, the resource
 //! ranges, and the panic and halt paths.
 
-use crate::arch_rs::arm64::dap::arm64_dap_is_configured;
 use crate::arch_rs::arm64::{
     MPIDR_EL1_RAW, amu, arch_curr_cpu_num, arch_max_num_cpus, arch_mp_cpu_unplug,
     arch_mp_prep_cpu_unplug, arch_mp_send_ipi, arch_register_mpid, arch_set_num_cpus,
@@ -118,16 +117,6 @@ static CPU_SUSPEND_SUPPORTED: RelaxedAtomicBool = RelaxedAtomicBool::new(false);
 /// the secondary CPUs start, and never afterwards.
 static SYSTEM_SUSPEND_SUPPORTED: RelaxedAtomicBool = RelaxedAtomicBool::new(false);
 
-/// Whether ARM64 DAP apertures were configured at `LK_INIT_LEVEL_ARCH`. Written once on the boot
-/// CPU in [`platform_init`] before secondary CPUs start, and never afterwards.
-///
-/// Runtime PSCI idle leaves per-CPU lockup heartbeats active, so power-down PSCI states are
-/// skipped whenever DAP is configured to preserve `arm64_dap_read_processor_state`'s contract
-/// that target CPUs remain powered up during fatal diagnostics.
-/// TODO(https://fxbug.dev/594475776): Lift this restriction once runtime idle coordinates with
-/// lockup heartbeats or DAP power-down guards.
-static DAP_CONFIGURED: RelaxedAtomicBool = RelaxedAtomicBool::new(false);
-
 /// Used for `platform_suspend_cpu` coordination.
 static CONTROL_REGION: LazyInit<ControlRegion, NoCheck> = LazyInit::uninit();
 
@@ -234,28 +223,12 @@ impl DisabledPsciStates {
 static DISABLED_PSCI_STATES: DisabledPsciStates = DisabledPsciStates::new();
 
 #[inline]
-fn is_psci_state_disabled_with(
-    disabled: &DisabledPsciStates,
-    dap_configured: bool,
-    is_powerdown: impl FnOnce(u32) -> bool,
-    power_state: u32,
-) -> bool {
-    disabled.contains(power_state) || (dap_configured && is_powerdown(power_state))
-}
-
-#[inline]
 fn is_psci_state_disabled(power_state: u32) -> bool {
-    is_psci_state_disabled_with(
-        &DISABLED_PSCI_STATES,
-        DAP_CONFIGURED.load(),
-        psci_is_powerdown_power_state,
-        power_state,
-    )
+    DISABLED_PSCI_STATES.contains(power_state)
 }
 
 /// Returns `true` when an idle state identified by `(interface, control_argument)` is supported
-/// by the ARM64 PSCI runtime idle backend and has not been disabled by `DISABLED_PSCI_STATES` or
-/// `DAP_CONFIGURED`.
+/// by the ARM64 PSCI runtime idle backend and has not been disabled by `DISABLED_PSCI_STATES`.
 #[inline]
 pub fn platform_is_idle_state_supported(
     interface: ControlInterface,
@@ -263,9 +236,6 @@ pub fn platform_is_idle_state_supported(
 ) -> bool {
     match interface {
         ControlInterface::ArmPsci => u32::try_from(control_argument).is_ok_and(|power_state| {
-            // `platform_supports_cpu_idle()` must stay first to short-circuit before
-            // `is_psci_state_disabled`, which calls `psci_is_powerdown_power_state` and panics if
-            // PSCI `CPU_SUSPEND` was never initialized.
             platform_supports_cpu_idle() && !is_psci_state_disabled(power_state)
         }),
         _ => false,
@@ -1195,7 +1165,7 @@ impl PreparedPsciIdle {
 ///   [`PreparedPsciIdle`]'s safety invariants (`CPU_SUSPEND_SUPPORTED == true`, valid `cpu_idx` and
 ///   `cpu_bit`, and `!candidates.is_empty()`).
 /// - `Ok(None)` when `candidates` is empty, contains no valid `ControlInterface::ArmPsci` (`u32`)
-///   candidate, or all candidates are currently ineligible, permanently disabled, or DAP-gated.
+///   candidate, or all candidates are currently ineligible or permanently disabled.
 /// - `Err(Status::INVALID_ARGS)` when `candidates.len() > MAX_IDLE_SELECTION_CANDIDATES`.
 /// - `Err(Status::NOT_SUPPORTED)` when PSCI `CPU_SUSPEND` is unsupported or the calling CPU index
 ///   is out of range.
@@ -1588,10 +1558,10 @@ impl Drop for PsciIdleMaskGuard {
 /// other online peer exists in a domain scope, the peer-deadline check short-circuits to allowed
 /// without calling `domain_peer_remaining`.
 ///
-/// Unlike CPU unplug and whole-system suspend, this path leaves per-CPU lockup heartbeats active
-/// (so healthy cores wake every heartbeat period) and skips power-down PSCI states whenever
-/// [`DAP_CONFIGURED`] is `true` so peer fatal diagnostics never issue DAP reads against a
-/// powered-down core.
+/// Unlike CPU unplug and whole-system suspend, this path does not cancel `lockup_detector_timer`
+/// under `TimerLock`; instead, callers hold an active `IdleLockupGuard` from
+/// [`crate::lockup_detector::lockup_percpu_idle_enter`] across this call so peer fatal
+/// diagnostics never issue DAP reads against a powered-down core.
 ///
 /// Return contract:
 /// - `Ok(CpuIdleOutcome)` when `psci_cpu_suspend` succeeded on `candidate_pos`.
@@ -1614,14 +1584,15 @@ impl Drop for PsciIdleMaskGuard {
 ///
 /// Must be called after `LK_INIT_LEVEL_THREADING` on the CPU that created `prepared` with
 /// interrupts and preemption kept disabled, `TimerLock`, `DLog` / `DputcSpinLock`, and scheduler /
-/// `WaitQueue` chain locks not held, `idle_state` entered for the calling CPU, the calling thread
-/// being a kernel-only thread (no attached user `VmAspace`; see [`platform_suspend_cpu`] for the
-/// `arm64` `TTBR0_EL1` requirement), a wakeup interrupt source configured, a
-/// `domain_peer_remaining` callback that preserves interrupts/preemption disabled and does not
-/// acquire forbidden locks, and, when `prepared.local_timer_stops()` is `true`, the calling CPU's
-/// armed local comparator deadline (if finite) registered with the always-on idle wakeup timer for
-/// the entire call (this function suspends the local timer and may enter a `LOCAL_TIMER_STOPS`
-/// domain state).
+/// `WaitQueue` chain locks not held, `idle_state` entered for the calling CPU, per-CPU lockup
+/// detection paused via [`crate::lockup_detector::lockup_percpu_idle_enter`] for the entire call,
+/// the calling thread being a kernel-only thread (no attached user `VmAspace`; see
+/// [`platform_suspend_cpu`] for the `arm64` `TTBR0_EL1` requirement), a wakeup interrupt source
+/// configured, a `domain_peer_remaining` callback that preserves interrupts/preemption disabled
+/// and does not acquire forbidden locks, and, when `prepared.local_timer_stops()` is `true`, the
+/// calling CPU's armed local comparator deadline (if finite) registered with the always-on idle
+/// wakeup timer for the entire call (this function suspends the local timer and may enter a
+/// `LOCAL_TIMER_STOPS` domain state).
 #[inline(never)]
 pub unsafe fn platform_enter_psci_idle(
     prepared: PreparedPsciIdle,
@@ -2751,9 +2722,6 @@ pub unsafe fn platform_init() {
         if system_suspend_supported { "enabled" } else { "disabled" }
     );
 
-    // `arm_dap_init` runs at `LK_INIT_LEVEL_ARCH`, before `platform_init`.
-    DAP_CONFIGURED.store(arm64_dap_is_configured());
-
     // Like `platform_suspend_cpu`, powering a CPU off and resuming it in place relies on PSCI and
     // on the interrupt controller being able to reinitialize the CPU's interrupt state, which
     // platforms that enable CPU suspend are assumed to support. It also needs the platform to
@@ -2997,9 +2965,8 @@ mod tests {
         PsciEntryQueries, PsciIdleCandidates, PsciIdleHwOps, PsciIdleHwState, PsciIdleTarget,
         PsciRetryCursor, SMP_MAX_CPUS, Status, arch_curr_cpu_num,
         compute_osi_domain_timer_stop_types, cpu_num_t, effective_voted_scope,
-        filter_domain_eligible_idle_mask, is_psci_state_disabled_with, plan_denied_retry,
-        platform_is_idle_state_supported, platform_on_idle_states_updated, resolve_psci_entry_plan,
-        should_disable_on_invalid_args,
+        filter_domain_eligible_idle_mask, plan_denied_retry, platform_is_idle_state_supported,
+        platform_on_idle_states_updated, resolve_psci_entry_plan, should_disable_on_invalid_args,
     };
     use crate::arch_rs::InterruptDisableGuard;
     use crate::kernel::align::is_in_cpu_align_exclusive;
@@ -3995,21 +3962,7 @@ mod tests {
             expect_true!(disabled.contains(0x4000_0000 | (i as u32)));
         }
 
-        // DAP gating disables power-down states while leaving standby/retention states enabled,
-        // whereas entries in `DisabledPsciStates` are disabled regardless of DAP state.
-        let dap_set = DisabledPsciStates::new();
-        expect_true!(dap_set.insert(C2_STANDBY.power_state));
         let is_pd = |ps: u32| (ps & (1 << 30)) != 0;
-        expect_false!(is_psci_state_disabled_with(&dap_set, false, is_pd, C2_CPU.power_state));
-        expect_true!(is_psci_state_disabled_with(&dap_set, true, is_pd, C2_CPU.power_state));
-        expect_false!(is_psci_state_disabled_with(
-            &dap_set,
-            true,
-            is_pd,
-            C3_CLUSTER_RETENTION.power_state,
-        ));
-        expect_true!(is_psci_state_disabled_with(&dap_set, false, is_pd, C2_STANDBY.power_state));
-        expect_true!(is_psci_state_disabled_with(&dap_set, true, is_pd, C2_STANDBY.power_state));
 
         // Filtering skips disabled states while preserving original `candidate_pos` indices and
         // never advertising votes for disabled deeper candidates.
@@ -4676,7 +4629,7 @@ mod tests {
         // Set both bit 16 (original PSCI format) and bit 30 (extended format) with synthetic
         // non-colliding IDs so `pd_ps` classifies as power-down under either firmware format while
         // `ret_ps` clears both. Derive expected bits via `platform_is_idle_state_supported` so
-        // boards with `DAP_CONFIGURED == true` (which disable power-down states) stay accurate.
+        // boards without PSCI CPU suspend stay accurate.
         let pd_ps: u64 = (1u64 << 16) | (1u64 << 30) | 0x0000_00ff;
         let ret_ps: u64 = 0x0000_00fe;
         let mk_domain = |index: u8, ps: u64| {

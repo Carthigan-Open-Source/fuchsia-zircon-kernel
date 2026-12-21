@@ -54,6 +54,7 @@ use crate::kernel::types::{
 };
 use crate::kernel::wait_queue::Interruptible;
 use crate::ksync_kernel::{KSpinlock, NoIrqSavePolicy, TrackedSpinlock};
+use crate::lockup_detector::{IdleLockupGuard, lockup_percpu_idle_enter};
 use crate::pdev_power::PowerCpuState;
 use crate::platform_rs::power::{
     CpuIdleError, CpuIdleOutcome, PlatformAllowDomainPowerDown, PreparedCpuIdle,
@@ -842,6 +843,7 @@ impl WakeupBroadcast for PlatformIdleWakeupBroadcast {
 trait CpuIdleBackend {
     type Prepared;
     type Broadcast: WakeupBroadcast + Copy;
+    type LockupGuard;
 
     /// Returns whether `(interface, control_argument)` is supported by this backend; for
     /// [`PlatformCpuIdleBackend`], matches [`platform_is_idle_state_supported`].
@@ -872,10 +874,26 @@ trait CpuIdleBackend {
         candidates: &[IdlePowerState],
     ) -> Result<Option<Self::Prepared>, Status>;
 
+    /// Pauses per-CPU lockup detection on the calling CPU for a runtime deep idle entry; for
+    /// [`PlatformCpuIdleBackend`], matches [`lockup_percpu_idle_enter`].
+    ///
+    /// Returns `None` if a peer checker is currently inspecting this CPU, signaling the caller to
+    /// fall back to shallow architectural idle instead of powering down.
+    ///
+    /// # Safety
+    ///
+    /// Must be called after `lockup_init` and `PerCpu` initialization on the owning CPU with
+    /// interrupts and preemption continuously disabled, outside `do_heartbeat_and_check_peer_cpus`
+    /// and any timed critical section (`begin_ticks` remaining `0` for the guard's lifetime), and
+    /// the returned guard must be dropped (not leaked) on the same CPU before returning or
+    /// re-enabling interrupts.
+    unsafe fn try_enter_idle_lockup(&self) -> Option<Self::LockupGuard>;
+
     /// # Safety
     ///
     /// Must be called on the same CPU that created `prepared` with interrupts and preemption
-    /// disabled, `idle_state` entered for that CPU, and, when
+    /// disabled, `idle_state` entered for that CPU, per-CPU lockup detection paused via
+    /// [`Self::try_enter_idle_lockup`] for the entire call, and, when
     /// [`Self::prepared_local_timer_stops`] is `true`, the calling CPU's armed local comparator
     /// deadline (if finite) registered with the always-on wakeup broadcast timer for the entire
     /// call; for [`PlatformCpuIdleBackend`], matches [`platform_enter_cpu_idle`].
@@ -899,6 +917,7 @@ struct PlatformCpuIdleBackend;
 impl CpuIdleBackend for PlatformCpuIdleBackend {
     type Prepared = PreparedCpuIdle;
     type Broadcast = &'static PlatformIdleWakeupBroadcast;
+    type LockupGuard = IdleLockupGuard;
 
     #[inline(always)]
     fn is_state_supported(&self, interface: ControlInterface, control_argument: u64) -> bool {
@@ -931,14 +950,20 @@ impl CpuIdleBackend for PlatformCpuIdleBackend {
     }
 
     #[inline(always)]
+    unsafe fn try_enter_idle_lockup(&self) -> Option<Self::LockupGuard> {
+        // SAFETY: Forwarded from caller.
+        unsafe { lockup_percpu_idle_enter() }
+    }
+
+    #[inline(always)]
     unsafe fn enter(
         &mut self,
         prepared: Self::Prepared,
         idle_state: &ScopedCpuIdleState,
         domain_peer_remaining: impl FnMut(u64) -> DurationMono,
     ) -> Result<CpuIdleOutcome, CpuIdleError> {
-        // SAFETY: Forwarded from caller (including always-on wakeup broadcast registration when
-        // `prepared.local_timer_stops()` is `true`).
+        // SAFETY: Forwarded from caller (including paused per-CPU lockup detection and always-on
+        // wakeup broadcast registration when `prepared.local_timer_stops()` is `true`).
         unsafe { platform_enter_cpu_idle(prepared, idle_state, domain_peer_remaining) }
     }
 
@@ -2219,8 +2244,34 @@ impl IdlePowerThread {
             None
         };
 
+        // Pause per-CPU lockup detection across the deep idle entry so peer checkers neither
+        // report false heartbeat lockups nor issue ARM64 DAP reads while this CPU may be powered
+        // down.
+        // SAFETY: Running after `LK_INIT_LEVEL_THREADING` (so `lockup_init` and `PerCpu` are
+        // initialized) on `cpu_num`'s idle/power thread (not `do_heartbeat_and_check_peer_cpus`)
+        // with interrupts and preemption continuously disabled, outside any timed critical section
+        // (`begin_ticks` stays `0`), and `_lockup_guard` drops without leaking before returning,
+        // falling back to shallow idle, or re-enabling interrupts.
+        let Some(lockup_guard) = (unsafe { backend.try_enter_idle_lockup() }) else {
+            core::hint::cold_path();
+            if let Some(broadcast) = active_broadcast {
+                broadcast.clear_deadline(cpu_num);
+            }
+            // SAFETY: Preconditions match `enter_shallow_idle_with`.
+            unsafe {
+                Self::enter_shallow_idle_with(
+                    cpu_num,
+                    this_scheduler,
+                    selection_horizon_ns,
+                    backend,
+                );
+            }
+            return;
+        };
+
         let idle_start_time = current_mono_time();
         let idle_result = {
+            let _lockup_guard = lockup_guard;
             let _wakeup_deadline = ScopedIdleWakeupDeadline::enter(cpu_num, planned_wakeup_boot);
             let idle_state = ScopedCpuIdleState::enter(cpu_num, 0);
             let peer_remaining = move |scope_mask| {
@@ -2243,7 +2294,8 @@ impl IdlePowerThread {
             };
             // SAFETY: Running after `LK_INIT_LEVEL_THREADING` on `cpu_num` with interrupts and
             // preemption disabled, no locks held (`TimerLock`, `DLog`/`DputcSpinLock`, or
-            // scheduler/`WaitQueue` chain locks), and `idle_state` entered for `cpu_num` (and on
+            // scheduler/`WaitQueue` chain locks), `idle_state` entered for `cpu_num`, and
+            // `_lockup_guard` pausing per-CPU lockup detection for the entire call (and on
             // `cpu_num`'s kernel-only idle/power thread when `backend` is
             // `PlatformCpuIdleBackend`). Provided the registered platform energy model flags every
             // timer-stopping state with `IdleStateFlags::LOCAL_TIMER_STOPS`, either the local
@@ -5292,6 +5344,41 @@ mod tests {
         }
     }
 
+    struct FakeLockup {
+        contention: core::cell::Cell<bool>,
+        paused: core::cell::Cell<bool>,
+        enter_calls: core::cell::Cell<usize>,
+        drop_calls: core::cell::Cell<usize>,
+    }
+
+    impl FakeLockup {
+        const fn new() -> Self {
+            Self {
+                contention: core::cell::Cell::new(false),
+                paused: core::cell::Cell::new(false),
+                enter_calls: core::cell::Cell::new(0),
+                drop_calls: core::cell::Cell::new(0),
+            }
+        }
+
+        fn reset(&self) {
+            self.paused.set(false);
+            self.enter_calls.set(0);
+            self.drop_calls.set(0);
+        }
+    }
+
+    struct FakeLockupGuard<'f>(Option<&'f FakeLockup>);
+
+    impl Drop for FakeLockupGuard<'_> {
+        fn drop(&mut self) {
+            if let Some(lockup) = self.0 {
+                lockup.paused.set(false);
+                lockup.drop_calls.set(lockup.drop_calls.get() + 1);
+            }
+        }
+    }
+
     struct FakePrepared {
         primary_scope_mask: u64,
         local_timer_stops: bool,
@@ -5301,6 +5388,7 @@ mod tests {
         cpu: cpu_num_t,
         broadcast_enabled: bool,
         fake_broadcast: &'f FakeBroadcast<'b, 'h>,
+        fake_lockup: Option<&'f FakeLockup>,
         fixed_now_boot: Option<zx_instant_boot_t>,
         next_timer_remaining_ns: zx_duration_mono_t,
         force_prepared_local_timer_stops: Option<bool>,
@@ -5319,6 +5407,8 @@ mod tests {
         observed_broadcast_slot: zx_instant_boot_t,
         observed_active_mask_on_shallow: cpu_mask_t,
         observed_armed_hint_on_shallow: zx_instant_boot_t,
+        observed_lockup_paused_on_enter: bool,
+        observed_lockup_paused_on_shallow: bool,
     }
 
     impl<'f, 'b, 'h> FakeBackend<'f, 'b, 'h> {
@@ -5328,6 +5418,7 @@ mod tests {
                 cpu,
                 broadcast_enabled: false,
                 fake_broadcast,
+                fake_lockup: None,
                 fixed_now_boot: None,
                 next_timer_remaining_ns: zx_msec(200),
                 force_prepared_local_timer_stops: None,
@@ -5350,11 +5441,16 @@ mod tests {
                 observed_broadcast_slot: ZX_TIME_INFINITE,
                 observed_active_mask_on_shallow: cpu_mask_t::MAX,
                 observed_armed_hint_on_shallow: IDLE_WAKEUP_ACTIVE_SENTINEL,
+                observed_lockup_paused_on_enter: false,
+                observed_lockup_paused_on_shallow: false,
             }
         }
 
         fn reset_counts(&mut self) {
             self.fake_broadcast.clear_wakeup_calls.set(0);
+            if let Some(lockup) = self.fake_lockup {
+                lockup.reset();
+            }
             self.prepare_calls = 0;
             self.enter_calls = 0;
             self.shallow_idle_calls = 0;
@@ -5364,12 +5460,15 @@ mod tests {
             self.observed_broadcast_slot = ZX_TIME_INFINITE;
             self.observed_active_mask_on_shallow = cpu_mask_t::MAX;
             self.observed_armed_hint_on_shallow = IDLE_WAKEUP_ACTIVE_SENTINEL;
+            self.observed_lockup_paused_on_enter = false;
+            self.observed_lockup_paused_on_shallow = false;
         }
     }
 
     impl<'f, 'b, 'h> CpuIdleBackend for FakeBackend<'f, 'b, 'h> {
         type Prepared = FakePrepared;
         type Broadcast = &'f FakeBroadcast<'b, 'h>;
+        type LockupGuard = FakeLockupGuard<'f>;
 
         fn is_state_supported(&self, interface: ControlInterface, control_argument: u64) -> bool {
             interface == ControlInterface::ArmPsci && u32::try_from(control_argument).is_ok()
@@ -5421,6 +5520,18 @@ mod tests {
             }))
         }
 
+        unsafe fn try_enter_idle_lockup(&self) -> Option<Self::LockupGuard> {
+            let Some(lockup) = self.fake_lockup else {
+                return Some(FakeLockupGuard(None));
+            };
+            lockup.enter_calls.set(lockup.enter_calls.get() + 1);
+            if lockup.contention.get() {
+                return None;
+            }
+            lockup.paused.set(true);
+            Some(FakeLockupGuard(Some(lockup)))
+        }
+
         unsafe fn enter(
             &mut self,
             prepared: Self::Prepared,
@@ -5428,6 +5539,8 @@ mod tests {
             mut domain_peer_remaining: impl FnMut(u64) -> DurationMono,
         ) -> Result<CpuIdleOutcome, CpuIdleError> {
             self.enter_calls += 1;
+            self.observed_lockup_paused_on_enter =
+                self.fake_lockup.is_some_and(|lockup| lockup.paused.get());
             self.observed_wakeup_deadline = load_idle_wakeup_deadline_boot(self.cpu as usize);
             self.observed_peer_remaining =
                 domain_peer_remaining(prepared.primary_scope_mask).into_nanos();
@@ -5446,6 +5559,8 @@ mod tests {
 
         unsafe fn enter_shallow_idle(&mut self) {
             self.shallow_idle_calls += 1;
+            self.observed_lockup_paused_on_shallow =
+                self.fake_lockup.is_some_and(|lockup| lockup.paused.get());
             self.observed_active_mask_on_shallow =
                 self.fake_broadcast.broadcast.active_mask_for_test();
             self.observed_armed_hint_on_shallow =
@@ -6467,6 +6582,139 @@ mod tests {
             expect_eq!(fake_hw.disarm_calls.load(Ordering::Relaxed), disarms_before_inf);
             expect_eq!(COUNTER_WAKEUP_BROADCAST_REGISTRATIONS.value_curr_cpu(), regs_before_inf);
             expect_eq!(COUNTER_WAKEUP_BROADCAST_HW_REARMS.value_curr_cpu(), rearms_before_inf);
+        }
+
+        drop(_irqd);
+        drop(_preempt);
+        // SAFETY: `MpIpiTarget::All` does not require interrupts disabled on the calling CPU.
+        unsafe {
+            mp::sync_exec(mp::MpIpiTarget::All, 0, || {});
+        }
+        drop(retired_end);
+    }
+
+    /// Verifies `IdleLockupGuard` scoping across deep idle entry, error fallback, and contention.
+    #[test]
+    fn enter_governed_idle_lockup_guard_lifecycle() {
+        // SAFETY: Called from normal thread context with no spinlocks held.
+        let previous_affinity = unsafe { ThreadPtr::current().get_cpu_affinity() };
+        let _restore_affinity = zr::defer(move || {
+            // SAFETY: Restores the original CPU affinity on exit.
+            let _ = unsafe { ThreadPtr::current().set_cpu_affinity(previous_affinity) };
+        });
+        let target_cpu = pick_governed_idle_test_cpu();
+        // SAFETY: Pins the test thread to `target_cpu` with no spinlocks held.
+        let _ = unsafe { ThreadPtr::current().set_cpu_affinity(cpu_num_to_mask(target_cpu)) };
+        let local_cpu = curr_cpu_num();
+        assert_eq!(local_cpu, target_cpu);
+
+        let timer_stops_set = unwrap_ok!(make_timer_stops_test_domain_set(local_cpu));
+        let fake_hw = FakeHardwareWakeupTimer::new(true, 0);
+        stack_pin_init!(let fake_broadcast = IdleWakeupBroadcast::<8, _>::pin_init(&fake_hw));
+        let fake_broadcast_handle = FakeBroadcast::new(local_cpu, &fake_broadcast);
+        let fake_lockup = FakeLockup::new();
+
+        let (_preempt, _irqd) = unwrap_some!(
+            acquire_governed_idle_irq_context(local_cpu),
+            "failed to acquire IRQ/preempt-disabled context on target CPU"
+        );
+
+        let sched = &PerCpu::get_current().scheduler;
+        let orig_active_level = sched.get_active_power_level();
+        let orig_domain_set = sched.exchange_power_domain_set(timer_stops_set);
+        let mut orig_domain_slot = Some(orig_domain_set);
+        let mut retired_end: Option<PowerDomainSet> = None;
+
+        {
+            let _restore = zr::defer(|| {
+                if let Some(orig) = orig_domain_slot.take() {
+                    retired_end = Some(sched.exchange_power_domain_set(orig));
+                    if let Some(level) = orig_active_level {
+                        let _ = sched.update_active_power_level(level);
+                    }
+                }
+                // SAFETY: Running on `local_cpu` with interrupts disabled.
+                unsafe {
+                    IDLE_PREDICTORS.with_current_cpu_mut(local_cpu, |predictor| predictor.reset());
+                }
+                sched.reset_processor_idle_time();
+            });
+
+            let mut backend = FakeBackend::new(local_cpu, &fake_broadcast_handle);
+            backend.broadcast_enabled = true;
+            backend.fake_lockup = Some(&fake_lockup);
+            backend.next_result = Ok(CpuIdleOutcome {
+                candidate_pos: 0,
+                domain_last_cpu: false,
+                denied_by_platform: false,
+            });
+            // SAFETY: Running on `local_cpu` with interrupts disabled and `queue_lock_` not held.
+            unsafe {
+                sched.refresh_selectable_deep_idle_flags_with(|interface, arg| {
+                    backend.is_state_supported(interface, arg)
+                });
+            }
+
+            // 1. Successful deep idle pauses lockup detection across `enter` and restores on exit.
+            // SAFETY: Running on `local_cpu` with interrupts disabled.
+            unsafe {
+                IDLE_PREDICTORS.with_current_cpu_mut(local_cpu, |predictor| predictor.reset());
+            }
+            backend.reset_counts();
+            // SAFETY: Running on `local_cpu` with interrupts and preemption disabled, no locks
+            // held, using `FakeBackend`.
+            unsafe { IdlePowerThread::enter_governed_idle_with(local_cpu, sched, &mut backend) };
+            expect_eq!(backend.enter_calls, 1);
+            expect_eq!(backend.shallow_idle_calls, 0);
+            expect_true!(backend.observed_lockup_paused_on_enter);
+            expect_false!(fake_lockup.paused.get());
+            expect_eq!(fake_lockup.enter_calls.get(), 1);
+            expect_eq!(fake_lockup.drop_calls.get(), 1);
+
+            // 2. Denied deep idle drops the lockup guard before falling back to shallow idle.
+            // SAFETY: Running on `local_cpu` with interrupts disabled.
+            unsafe {
+                IDLE_PREDICTORS.with_current_cpu_mut(local_cpu, |predictor| predictor.reset());
+            }
+            backend.reset_counts();
+            backend.next_result = Err(CpuIdleError::Denied);
+            // SAFETY: Same as above.
+            unsafe { IdlePowerThread::enter_governed_idle_with(local_cpu, sched, &mut backend) };
+            expect_eq!(backend.enter_calls, 1);
+            expect_eq!(backend.shallow_idle_calls, 1);
+            expect_true!(backend.observed_lockup_paused_on_enter);
+            expect_false!(backend.observed_lockup_paused_on_shallow);
+            expect_false!(fake_lockup.paused.get());
+            expect_eq!(fake_lockup.enter_calls.get(), 1);
+            expect_eq!(fake_lockup.drop_calls.get(), 1);
+
+            // 3. Peer-checker contention (`try_enter_idle_lockup() == None`) skips `enter`, clears
+            //    the armed broadcast slot, and falls back to shallow idle.
+            // SAFETY: Running on `local_cpu` with interrupts disabled.
+            unsafe {
+                IDLE_PREDICTORS.with_current_cpu_mut(local_cpu, |predictor| predictor.reset());
+            }
+            let disarms_before = fake_hw.disarm_calls.load(Ordering::Relaxed);
+            backend.reset_counts();
+            backend.next_result = Ok(CpuIdleOutcome {
+                candidate_pos: 0,
+                domain_last_cpu: false,
+                denied_by_platform: false,
+            });
+            fake_lockup.contention.set(true);
+            // SAFETY: Same as above.
+            unsafe { IdlePowerThread::enter_governed_idle_with(local_cpu, sched, &mut backend) };
+            fake_lockup.contention.set(false);
+            expect_eq!(backend.prepare_calls, 1);
+            expect_eq!(backend.enter_calls, 0);
+            expect_eq!(backend.shallow_idle_calls, 1);
+            expect_false!(backend.observed_lockup_paused_on_shallow);
+            expect_eq!(backend.observed_active_mask_on_shallow, 0);
+            expect_eq!(backend.observed_armed_hint_on_shallow, ZX_TIME_INFINITE);
+            expect_eq!(fake_broadcast_handle.clear_wakeup_calls.get(), 1);
+            expect_eq!(fake_hw.disarm_calls.load(Ordering::Relaxed), disarms_before + 1);
+            expect_eq!(fake_lockup.enter_calls.get(), 1);
+            expect_eq!(fake_lockup.drop_calls.get(), 0);
         }
 
         drop(_irqd);

@@ -96,9 +96,9 @@ const SELECTABLE_DEEP_IDLE_ALWAYS_ON_BIT: u8 = 1 << 1;
 /// when no deep idle state is selectable. Because a cleared bit skips `select_idle_power_state`
 /// until the next domain-set update, this cache assumes platform support is monotonically
 /// non-increasing between domain-set updates (true today; for example, on arm64
-/// `DISABLED_PSCI_STATES` is append-only and `DAP_CONFIGURED` is write-once); any future platform
-/// whose support predicate can transition back to supported must expose and call a refresh helper
-/// (or update the domain set). `Relaxed` suffices because this is a fast-path hint;
+/// `DISABLED_PSCI_STATES` is append-only); any future platform whose support predicate can
+/// transition back to supported must expose and call a refresh helper (or update the domain set).
+/// `Relaxed` suffices because this is a fast-path hint;
 /// [`Scheduler::select_idle_power_state`] still validates against the authoritative
 /// [`crate::power_management::PowerDomain`] and platform support predicate under `queue_lock_`.
 static SELECTABLE_DEEP_IDLE_FLAGS: [CpuAligned<RelaxedAtomicU8>; SMP_MAX_CPUS] =
