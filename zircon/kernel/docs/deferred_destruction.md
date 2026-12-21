@@ -16,10 +16,10 @@ with a per-thread list that was drained at the first `fbl_recycle()` call, which
 still ran destructors wherever that call happened to be. `VmObject` used to
 defer deletion through a separate lock-guarded global deferred-deleter list.
 
-Unified deferred destruction (`zircon/kernel/kernel/deferred_deleter.rs` and
-`zircon/kernel/include/kernel/deferred_deleter.h`) is a single lock-free,
-per-thread FIFO scope installed at kernel entry points and drained iteratively
-as the stack unwinds. Both `Dispatcher` and `VmObject` use it.
+Unified deferred destruction (`zircon/kernel/kernel/deferred_deleter.rs`) is a
+single lock-free, per-thread FIFO scope installed at kernel entry points and
+drained iteratively as the stack unwinds. Both `Dispatcher` and `VmObject` use
+it.
 
 ## Data Structures
 
@@ -27,9 +27,7 @@ as the stack unwinds. Both `Dispatcher` and `VmObject` use it.
 
 `DeferredDeleteNode` is defined in Rust as an 8-byte, 8-byte-aligned
 singly-linked node embedded in each participating reference-counted base class
-(`Dispatcher` and `VmObject`), with an `OpaqueStorage`-backed C++ wrapper in
-`zircon/kernel/include/kernel/deferred_deleter.h` representing its inline
-allocation in C++ classes. It contains a single `next` word:
+(`Dispatcher` and `VmObject`). It contains a single `next` word:
 
 * `UNQUEUED` (`usize::MAX`, low bits `0b111`) when the object is initialized and,
   in debug builds, after it is unlinked from a scope.
@@ -39,8 +37,8 @@ allocation in C++ classes. It contains a single `next` word:
 In the 40-byte Rust `Dispatcher` (embedded at offset 0 in each concrete Rust
 dispatcher struct) the node occupies the word that the list node of the
 previous per-thread deleter used without adding size overhead, and in `VmObject`
-it replaces the embedded word of the previous deferred deleter, so
-`sizeof(VmObject)` is unchanged. Debug assertions verify that nodes are never
+it replaces the embedded word of the previous deferred deleter without adding
+size overhead to `VmObject`. Debug assertions verify that nodes are never
 double-enqueued or destroyed while still linked; in release builds
 `DeferredDeleteNode::take_next` only reads `next` and skips the dead `UNQUEUED`
 write right before destroying the object.
@@ -57,10 +55,9 @@ destruction without storing a vtable or function pointer in
 
 ### `DeferredDeleteScope` and Thread-Local Discovery
 
-`DeferredDeleteScope` is defined in Rust as a 16-byte stack-allocated queue
-header (installed via `MaybeUninit<DeferredDeleteScope>` paired with
-`DeferredDeleteGuard` or `enter_raw` / `leave_raw` in Rust, and via the
-`OpaqueStorage`-backed `DeferredDeleteScope` wrapper in C++):
+`DeferredDeleteScope` is defined in Rust as a 16-byte queue header (installed
+on the stack via `MaybeUninit<DeferredDeleteScope>` paired with
+`DeferredDeleteGuard`, or embedded in `Thread` for the syscall root scope):
 
 * `head`: pointer to the first tagged object entry, or `null` when empty.
 * `tail`: pointer to `head` when empty, or to the tail node's `next` field when
@@ -68,8 +65,10 @@ header (installed via `MaybeUninit<DeferredDeleteScope>` paired with
   already-active outer scope (or detached), `tail` is `null`.
 
 The syscall path is the one entry point that does not use stack storage. Its
-root scope is embedded in `Thread` (`syscall_deferred_delete_scope`) and is
-installed by `enter_syscall_root` and left by `try_leave_empty_syscall_root` /
+root scope is embedded in `Thread` (`syscall_deferred_delete_scope`, with C++
+`Thread` in `zircon/kernel/include/kernel/thread.h` reserving matching
+`OpaqueStorage` for `syscall_deferred_delete_scope_`) and is installed by
+`enter_syscall_root` and left by `try_leave_empty_syscall_root` /
 `drain_and_leave_syscall_root`. A thread cannot nest syscalls, so one scope per
 thread suffices, and a stack-allocated scope would put an address-escaping local
 in `syscall_dispatch`, costing every syscall a SafeStack unsafe-stack frame on
@@ -146,19 +145,16 @@ released.
 
 When the last reference to a `Dispatcher` or `VmObject` is dropped,
 `<Dispatcher as Recyclable>::recycle` calls
-`deferred_deleter::enqueue_dispatcher`, and `VmObject::fbl_recycle()` forwards
-via `rust_vm_object_recycle` to `<VmObject as Recyclable>::recycle`
-(`deferred_deleter::enqueue_vm_object`). All concrete Rust dispatcher structs
-embed `Dispatcher` at offset 0 (with `MemoryStallEventDispatcher` embedding
-`EventDispatcher` at offset 0) and forward their `Recyclable::recycle`
+`deferred_deleter::enqueue_dispatcher`, and `<VmObject as Recyclable>::recycle`
+calls `deferred_deleter::enqueue_vm_object`. All concrete Rust dispatcher
+structs embed `Dispatcher` at offset 0 (with `MemoryStallEventDispatcher`
+embedding `EventDispatcher` at offset 0) and forward their `Recyclable::recycle`
 implementations to `<Dispatcher as Recyclable>::recycle` so typed `RefPtr<T>`
-drops always route through deferred recycling. For `VmObject`, both Rust
-`VmObjectPaged` and Rust `VmObjectPhysical` embed `VmObject` at offset 0 and
-share its single reference count; the C++ `VmObject` facade deletes its
-constructor and destructor, and both concrete types' Rust `Recyclable`
-implementations forward to
-`<VmObject as Recyclable>::recycle` so typed derived drops enqueue through a
-single cold entry point rather than destroying directly.
+drops always route through deferred recycling. For `VmObject`, both
+`VmObjectPaged` and `VmObjectPhysical` embed `VmObject` at offset 0 and share
+its single reference count, and both concrete types' `Recyclable`
+implementations forward to `<VmObject as Recyclable>::recycle` so typed derived
+drops enqueue through a single cold entry point rather than destroying directly.
 
 Because only the `1 -> 0` reference-count transition enqueues an object, the
 caller holds unique ownership of the object and its `DeferredDeleteNode`.
@@ -194,7 +190,7 @@ while keeping the scope registered on `Thread`:
    concrete destruction by `DispatcherKind`. A `VmObject` is destroyed by
    `VmObject::destroy_deferred`, which dispatches by `is_paged()` to
    `VmObjectPaged::destroy_deferred` or `VmObjectPhysical::destroy_deferred`
-   without re-entering `fbl_recycle()`.
+   without re-entering `<VmObject as Recyclable>::recycle`.
 3. Any child or peer references dropped by that destructor append to `tail` and
    are processed by subsequent iterations of the same flat loop.
 

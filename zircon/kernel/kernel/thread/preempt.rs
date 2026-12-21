@@ -141,6 +141,18 @@ impl PreemptionState {
         Self::eager_resched_disable_count_of(self.state.load())
     }
 
+    /// Returns `true` if local preemption is unconditionally disabled by a non-zero preempt-disable
+    /// or eager-resched-disable count (ignoring expiring timeslice extensions).
+    ///
+    /// # Safety-usable invariant
+    ///
+    /// If this returns `true`, either `self.preempt_disable_count() != 0` or
+    /// `self.eager_resched_disable_count() != 0` (and therefore `!self.preempt_is_enabled()`).
+    #[inline]
+    pub(super) fn preempt_is_hard_disabled(&self) -> bool {
+        (self.state.load() & (Self::PREEMPT_DISABLE_MASK | Self::EAGER_RESCHED_DISABLE_MASK)) != 0
+    }
+
     /// Returns the thread's pending preemptions mask.
     #[inline]
     pub fn preempts_pending(&self) -> cpu_mask_t {
@@ -1000,6 +1012,21 @@ pub fn preempt_disable_count() -> u32 {
 pub fn eager_resched_disable_count() -> u32 {
     // SAFETY: As in `preempt_disable`.
     unsafe { (*current_preemption_state()).eager_resched_disable_count() }
+}
+
+/// Returns `true` if local preemption is unconditionally disabled on the current thread by an
+/// explicit preempt-disable or eager-resched-disable count (ignoring expiring timeslice extensions
+/// that can expire and trigger a local reschedule inside scheduler calls).
+///
+/// # Safety-usable invariant
+///
+/// If this returns `true`, either `preempt_disable_count() != 0` or
+/// `eager_resched_disable_count() != 0` on the current thread (and therefore
+/// `!preempt_is_enabled()`).
+#[inline]
+pub(super) fn preempt_hard_disabled() -> bool {
+    // SAFETY: As in `preempt_disable`.
+    unsafe { (*current_preemption_state()).preempt_is_hard_disabled() }
 }
 
 /// Marks a pending preemption for the current CPU on the current thread's preemption state.

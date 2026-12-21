@@ -219,9 +219,6 @@ variant("kernel_config") {
     "//build/config:no-finite-loops",
     "//build/config:zero-call-used-regs",
 
-    # include/lib/counters.h and kernel.ld depend on -fdata-sections.
-    "//build/config/zircon:data_sections",
-
     # Provides checks for maximum supported kernel sizes.
     ":kernel_image_max_size",
 
@@ -288,6 +285,10 @@ variant("kernel_config") {
   }
   if (is_ubsan) {
     rustflags += [ "--cfg=ubsan" ]
+  }
+  if (toolchain_variant.tags + [ "sancov" ] - [ "sancov" ] !=
+      toolchain_variant.tags) {
+    rustflags += [ "--cfg=sancov" ]
   }
 
   if (kernel_extra_defines + [

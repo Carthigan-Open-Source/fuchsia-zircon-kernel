@@ -72,7 +72,6 @@ source_set("concurrent") {
   deps = [ "//sdk/lib/stdcompat" ]
   visibility = [
     ":*",
-    "//zircon/kernel/lib/kconcurrent:*",
     "//zircon/system/ulib/concurrent/rust:*",
     "//zircon/system/ulib/concurrent/tests:*",
   ]

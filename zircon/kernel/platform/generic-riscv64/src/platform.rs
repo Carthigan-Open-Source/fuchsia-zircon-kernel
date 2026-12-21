@@ -85,11 +85,6 @@ zr::static_assert!(
 );
 zr::static_assert!(TARGET_PERSISTENT_DEBUGLOG_SIZE <= u32::MAX as usize);
 
-/// The console is compiled out, so the panic shell is a no-op like the
-/// `<lib/console.h>` stub.
-#[cfg(not(console_enabled))]
-fn panic_shell_start() {}
-
 static PANIC_STARTED: AtomicBool = AtomicBool::new(false);
 static HALTED: AtomicBool = AtomicBool::new(false);
 
@@ -697,7 +692,14 @@ pub fn platform_specific_halt(
         }
         dprintf!(ALWAYS, "CRASH: starting debug shell... (reason = {})\n", reason as u32);
         arch_disable_ints();
-        panic_shell_start();
+        halt_other_cpus();
+        #[cfg(console_enabled)]
+        {
+            // SAFETY: Terminal panic path with interrupts disabled and secondary CPUs halted
+            // above, so lockless panic-shell UART output has exclusive access (best-effort via
+            // maskable halt IPI, matching `platform_panic_start`).
+            unsafe { panic_shell_start() };
+        }
     }
 
     dprintf!(ALWAYS, "HALT: spinning forever... (reason = {})\n", reason as u32);

@@ -61,21 +61,26 @@ rustc_library("uart-rs") {
     "src/all.rs",
     "src/amlogic.rs",
     "src/config.rs",
+    "src/crlf.rs",
     "src/devicetree.rs",
+    "src/driver.rs",
     "src/dw8250.rs",
     "src/exynos_usi.rs",
     "src/geni.rs",
+    "src/handoff.rs",
     "src/lib.rs",
     "src/ns8250.rs",
     "src/null.rs",
     "src/parse.rs",
     "src/pl011.rs",
+    "src/uart.rs",
   ]
   deps = [
     ":uart-bindings",
     "//sdk/rust/zbi",
     "//src/lib/zr",
     "//zircon/kernel/lib/acpi_lite/rust:acpi_lite",
+    "//zircon/kernel/lib/arch:arch-rs",
   ]
   link_deps = [ ":uart-rs.ffi" ]
 }

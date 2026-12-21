@@ -32,9 +32,15 @@ Discovery semantics handled by `chain_context.py`:
 *   **Gerrit relation chain**: `fx gh pr view --json` does not expose relation
     chains, so the script queries Gerrit's
     `/changes/<id>/revisions/<rev>/related` endpoint (or reads
-    `--related-json`, accepting both `changes` and `relation_chain`) via
-    `gob-curl` when available or `curl` fallback, deriving the host from
-    `remote.origin.url` when `--host` is omitted. It matches the target in
+    `--related-json`, accepting both `changes` and `relation_chain`), deriving
+    the host from `remote.origin.url` when `--host` is omitted. For GoB hosts
+    (`*.googlesource.com`, `*.git.corp.google.com`), it tries available
+    transports in order: `rpcget` (authenticated `/a` over Stubby), `gob-curl`
+    (authenticated `/a`), and `curl` (unauthenticated, no `/a`); non-GoB hosts
+    use `curl` directly. Authenticated HTTP 404 responses short-circuit without
+    falling through, while non-404 transport failures fall back and (once a
+    fallback succeeds) cache the failed transport for the rest of the
+    invocation. It matches the target in
     strict precedence (`_change_number`, `change_id`, commit SHA), reverses
     entries before the target to yield `CL N+1..tip`, drops entries whose first
     parent is disconnected from the kept chain or forks after it, excludes
@@ -45,8 +51,12 @@ Discovery semantics handled by `chain_context.py`:
     one request (capped at 25 descendants). Topic-only siblings outside the
     relation chain are excluded.
 *   **Merge and fail-open**: Deduplicates by `Change-Id` with local commits
-    winning on collision. Network, auth, or 404 failures record `status:
-    "partial"` with warnings and never fail the review.
+    winning on collision. Step 9 auth, SSO, network, and 404 failures are
+    strictly fail-open: the script sanitizes transport error text, records
+    `status: "partial"` with warnings (or per-file `errors` in `manifest.json`),
+    and never fails the review. Never stop the review or ask the user to run
+    `gcert` on Step 9 lookup failures; fail closed to `KEEP` for affected
+    entries and continue.
 
 ## Keep vs. drop decision rules
 

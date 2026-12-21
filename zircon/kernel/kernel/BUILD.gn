@@ -15,7 +15,6 @@ source_set("kernel") {
 
   sources = [
     "mp_ffi.cc",
-    "scheduler_ffi.cc",
     "thread_ffi.cc",
     "wait.cc",
     "wait_ffi.cc",
@@ -29,13 +28,12 @@ source_set("kernel") {
     "//zircon/kernel/lib/arch",
     "//zircon/kernel/lib/console",
     "//zircon/kernel/lib/control-region",
-    "//zircon/kernel/lib/counters",
     "//zircon/kernel/lib/cxxabi-dynamic-init",
     "//zircon/kernel/lib/fbl",
     "//zircon/kernel/lib/heap",
     "//zircon/kernel/lib/init",
     "//zircon/kernel/lib/jtrace",
-    "//zircon/kernel/lib/kconcurrent",
+    "//zircon/kernel/lib/kconcurrent:headers",
     "//zircon/kernel/lib/ktl",
     "//zircon/kernel/lib/libc",
     "//zircon/kernel/lib/page",
@@ -54,17 +52,14 @@ library_headers("headers") {
 }
 
 kernel_bindgen_crate("event-bindings") {
-  visibility = [ "//zircon/kernel/*" ]
+  visibility = [ ":*" ]
   headers = [ "//zircon/kernel/include/kernel/event_layout.h" ]
   non_rust_deps = [ ":kernel" ]
-  output_name = "event_bindings.rs"
   cpp = true
 
-  edition = "2024"
   notice_year = 2026
 
-  # Layout contract only: the opaque `Event`/`AutounsignalEvent` types
-  # (re-exported by other bindgen crates for pointer signatures) and the
+  # Layout contract only: the opaque `Event`/`AutounsignalEvent` types and the
   # `EventLayout` constants the Rust `Event` asserts its layout against.
   function_blocklist = [ ".*" ]
   var_allowlist = [ "EventLayout_k.*" ]
@@ -82,45 +77,6 @@ kernel_bindgen_crate("event-bindings") {
     "non_upper_case_globals",
   ]
   raw_lines = [ "#![no_std]" ]
-}
-
-kernel_bindgen_crate("percpu-bindings") {
-  visibility = [ "//zircon/kernel/*" ]
-  headers = [ "//zircon/kernel/include/kernel/percpu.h" ]
-  non_rust_deps = [ ":kernel" ]
-  cpp = true
-
-  notice_year = 2026
-
-  function_blocklist = [ ".*" ]
-
-  type_allowlist = [
-    "percpu",
-    "OpaqueStorage",
-    "ktl::atomic",
-    "std::atomic",
-    "guest_stats",
-    "Scheduler",
-    "vm_page_counts",
-    "vm_page_counts_t",
-  ]
-  type_blocklist = [ "Scheduler_.*" ]
-  opaque_types = [
-    "OpaqueStorage",
-    "Scheduler",
-    "ktl::atomic",
-    "std::atomic",
-    "vm_page_counts",
-  ]
-  additional_bindgen_flags = [ "--no-recursive-allowlist" ]
-  expect_lints = [
-    "non_camel_case_types",
-    "non_upper_case_globals",
-  ]
-  raw_lines = [
-    "#![no_std]",
-    "pub type ulong = ::core::ffi::c_ulong;",
-  ]
 }
 
 kernel_bindgen_crate("thread-layout-bindings") {
@@ -297,6 +253,7 @@ kernel_rust_mod("kernel-rs") {
     "task_runtime_timers.rs",
     "thread/current.rs",
     "thread/dump.rs",
+    "thread/handle.rs",
     "thread/init.rs",
     "thread/lifecycle.rs",
     "thread/locked.rs",
@@ -312,7 +269,6 @@ kernel_rust_mod("kernel-rs") {
   deps = [
     ":event-bindings",
     ":mutex-bindings",
-    ":percpu-bindings",
     ":thread-layout-bindings",
     ":wait-queue-bindings",
     "//sdk/rust/zx-status",
@@ -332,6 +288,7 @@ kernel_rust_mod("kernel-rs") {
     "//zircon/kernel/lib/arch:arch-rs",
     "//zircon/kernel/lib/backtrace:backtrace-rs",
     "//zircon/kernel/lib/boot-options:boot-options-rs",
+    "//zircon/kernel/lib/counters:counters-rs",
     "//zircon/kernel/lib/debug",
     "//zircon/kernel/lib/flow-id",
     "//zircon/kernel/lib/init:init_rust",

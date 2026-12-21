@@ -27,6 +27,7 @@ const LOCAL_TRACE: u32 = 0;
 ///
 /// Aligned to 16 bytes for optimal vector load/store instructions in `fpu_asm.S`.
 #[repr(C, align(16))]
+#[derive(pin_init::Zeroable)]
 pub(super) struct Fpstate {
     pub regs: [u64; 64],
     pub fpcr: u32,

@@ -7,6 +7,7 @@
 #ifndef ZIRCON_KERNEL_VM_INCLUDE_VM_VM_ASPACE_H_
 #define ZIRCON_KERNEL_VM_INCLUDE_VM_VM_ASPACE_H_
 
+#include <zircon/assert.h>
 #include <zircon/types.h>
 
 #include <fbl/macros.h>
@@ -19,9 +20,11 @@
 class VmAspace;
 
 // Size and alignment of the reference count at the start of the Rust `VmAspace` (vm_aspace.rs),
-// which C++ uses as `fbl::RefCounted<VmAspace>`. Rust asserts both values.
+// which C++ uses as `fbl::RefCounted<VmAspace>`, and whether `fbl::RefCounted` starts at its
+// pre-adopt sentinel and validates adoption. Rust asserts all three values.
 constexpr size_t kVmAspaceRefCountedSize = sizeof(fbl::RefCounted<VmAspace>);
 constexpr size_t kVmAspaceRefCountedAlign = alignof(fbl::RefCounted<VmAspace>);
+constexpr bool kVmAspaceRefCountedAdoptionValidator = ZX_DEBUG_ASSERT_IMPLEMENTED;
 
 class VmAspace : public fbl::RefCounted<VmAspace>, public fbl::Recyclable<VmAspace> {
  public:

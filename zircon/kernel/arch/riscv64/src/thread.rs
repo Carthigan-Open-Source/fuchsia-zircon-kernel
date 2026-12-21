@@ -62,13 +62,13 @@ pub type Riscv64VectorState = riscv64_types_bindings::zx_riscv64_thread_state_ve
 /// `<arch/arch_thread.h>`).
 #[repr(C)]
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub(super) struct ArchThread {
+pub struct ArchThread {
     // The compiler knows the position of these two fields relative to `tp`, which is what
     // `__builtin_thread_pointer()` returns. `tp` points at `sp` (the thread pointer location).
-    pub stack_guard: usize,
+    pub(super) stack_guard: usize,
     /// Never used in the kernel, but the ABI needs the space.
-    pub unsafe_sp: usize,
-    pub sp: usize,
+    pub(super) unsafe_sp: usize,
+    pub(super) sp: usize,
 
     /// Debugger access to userspace general regs while suspended or stopped in an exception.
     ///
@@ -76,21 +76,26 @@ pub(super) struct ArchThread {
     /// or not stopped in an exception.
     // TODO(https://fxbug.dev/42105394): Also null for synthetic exceptions that don't provide
     // them yet.
-    pub suspended_general_regs: *mut Iframe,
+    pub(super) suspended_general_regs: *mut Iframe,
 
     /// If non-zero, address to return to on data fault.
-    pub data_fault_resume: u64,
+    pub(super) data_fault_resume: u64,
 
     /// Whether the floating-point state was ever modified on this thread.
-    pub fpu_dirty: bool,
+    pub(super) fpu_dirty: bool,
     /// Whether the vector state was ever modified on this thread.
-    pub vector_dirty: bool,
+    pub(super) vector_dirty: bool,
 
     /// Full snapshot of the double-precision floating-point state at context switch time.
-    pub fpu_state: Riscv64FpuState,
+    pub(super) fpu_state: Riscv64FpuState,
     /// Full snapshot of the vector state at context switch time.
-    pub vector_state: Riscv64VectorState,
+    pub(super) vector_state: Riscv64VectorState,
 }
+
+// SAFETY: Every field of `ArchThread` is an integer, raw pointer, `bool`, or `#[repr(C)]` struct
+// of integers/arrays (`Riscv64FpuState`, `Riscv64VectorState`), for which all-zero bytes are a
+// valid initialized representation.
+unsafe impl pin_init::Zeroable for ArchThread {}
 
 /// Byte offset of the thread pointer location (`sp`) within [`Thread`].
 const THREAD_POINTER_LOCATION_OFFSET: usize =

@@ -35,10 +35,9 @@ pub(super) unsafe fn memory_profile_vmo() -> InstrumentationDataVmo {
     let vmo = unsafe { VmObjectPaged::create_from_wired_pages_raw(buf_addr, buf_size, false) }
         .expect("VmObjectPaged::create_from_wired_pages_raw");
 
-    let mut mapped_vmo = KernelMappedVmo::new();
-    mapped_vmo
-        .init(VmObjectPaged::into_vm_object(vmo), /*offset=*/ 0, buf_size)
-        .expect("KernelMappedVmo::init");
+    let mapped_vmo =
+        KernelMappedVmo::create(VmObjectPaged::into_vm_object(vmo), /*offset=*/ 0, buf_size)
+            .expect("KernelMappedVmo::create");
     // SAFETY: `MEM_PROF_LIVE_DATA` is private to this module and only initialized here, and the
     // caller guarantees `memory_profile_vmo` is called at most once.
     unsafe {

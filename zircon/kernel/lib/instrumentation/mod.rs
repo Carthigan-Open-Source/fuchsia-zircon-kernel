@@ -12,18 +12,15 @@ pub mod asan;
 #[path = "test/asan_tests.rs"]
 mod asan_tests;
 pub mod debugdata;
-mod instrumentation_ffi;
 pub mod kernel_mapped_vmo;
 mod memory_profile;
 mod profile;
 mod profile_ffi;
 mod sancov;
-mod sancov_ffi;
 #[cfg(ubsan)]
 #[path = "ubsan/runtime.rs"]
 mod ubsan;
 mod vmo;
-mod vmo_ffi;
 
 pub use vmo::InstrumentationData;
 

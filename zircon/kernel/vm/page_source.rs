@@ -561,7 +561,7 @@ impl PageRequest {
             // held (outer untracked mutexes such as `StreamDispatcher::seek_lock` and
             // `KTraceControl::lock` do not conflict with destructors). Interrupts were just
             // checked enabled above, and the storage of an installed `DeferredDeleteScope` is only
-            // reached through raw pointers (the `enter_raw` / `DeferredDeleteGuard::enter` /
+            // reached through raw pointers (per the `DeferredDeleteGuard::enter` and
             // `enter_syscall_root` contracts), so no Rust reference aliases the active scope.
             unsafe { drain_current() };
         }

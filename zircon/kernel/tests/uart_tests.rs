@@ -110,7 +110,7 @@ fn uart_print_lots_of_lines(block: bool) {
         let mut s = len;
         while i > 0 {
             i -= 1;
-            if rng.random_ratio(1, 2) {
+            if rng.random::<bool>() {
                 buf[s] = b'a' + rng.random_range(0u8..26);
             } else {
                 buf[s] = b'A' + rng.random_range(0u8..26);

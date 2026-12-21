@@ -6,7 +6,7 @@
 
 //! Memory pressure stall accounting.
 //!
-//! Every CPU owns a [`StallAccumulator`], stored inside its `struct percpu`, which tracks how much
+//! Every CPU owns a [`StallAccumulator`], stored inside its [`PerCpu`], which tracks how much
 //! time that CPU spent running stalling and progressing threads. `StallAggregator` periodically
 //! flushes them and turns them into the system-wide stats reported by `ZX_INFO_MEMORY_STALL`.
 
@@ -31,7 +31,6 @@ use zx_status::Status;
 pub const STALL_SAMPLE_INTERVAL: DurationMono = DurationMono::from_millis(10);
 
 /// Stall measurements accumulated by a [`StallAccumulator`] since the last flush.
-#[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct AccumulatorStats {
     /// Monotonic time spent with `num_contributors_stalling > 0`.
@@ -57,7 +56,6 @@ pub struct AccumulatorStats {
 ///  - Contributing to an accumulator as a stalling thread.
 #[ksync::guarded]
 #[pin_data]
-#[repr(C)]
 pub struct StallAccumulator {
     #[mutex]
     lock: ksync::KMutex<TrackedSpinlock>,
@@ -402,7 +400,6 @@ impl StallObserver {
 }
 
 /// Aggregated system-wide stall stats.
-#[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct AggregatorStats {
     /// Total monotonic time spent with at least one memory-stalled thread.

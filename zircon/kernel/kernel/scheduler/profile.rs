@@ -172,7 +172,7 @@ mod base_profile {
     impl Copy for BaseProfile {}
 
     impl BaseProfile {
-        pub fn new_fair(priority: i32) -> Self {
+        pub const fn new_fair(priority: i32) -> Self {
             Self::new_fair_with_weight(SchedulerState::convert_priority_to_weight(priority), true)
         }
 
@@ -217,23 +217,11 @@ mod base_profile {
         }
 
         #[inline]
-        pub fn set_fair_weight(&mut self, weight: SchedWeight) {
-            self.discipline = SchedDiscipline::Fair;
-            self.u = BaseProfileUnion { fair: FairProfile { weight } };
-        }
-
-        #[inline]
         pub fn deadline(&self) -> SchedDeadlineParams {
             assert!(self.is_deadline());
             // SAFETY: `self.is_deadline()` is asserted above, so `u.deadline` is the active
             // variant.
             unsafe { self.u.deadline }
-        }
-
-        #[inline]
-        pub fn set_deadline(&mut self, deadline: SchedDeadlineParams) {
-            self.discipline = SchedDiscipline::Deadline;
-            self.u = BaseProfileUnion { deadline };
         }
     }
 }
@@ -262,16 +250,23 @@ impl InheritedProfileValues {
             || self.uncapped_utilization != SchedUtilization::from_raw(0)
     }
 
+    /// Returns `true` if these values satisfy their mutual consistency invariants.
+    #[inline(always)]
+    pub fn is_consistent(&self) -> bool {
+        let zero_util = SchedUtilization::from_raw(0);
+        let max_deadline = SchedDuration::from_raw(i64::MAX);
+        self.total_weight >= SchedWeight::from_raw(0)
+            && self.uncapped_utilization >= zero_util
+            && self.min_deadline > SchedDuration::from_raw(0)
+            && (self.uncapped_utilization == zero_util || self.min_deadline < max_deadline)
+            && (self.uncapped_utilization > zero_util || self.min_deadline == max_deadline)
+            && self.critical_count >= 0
+            && (self.uncapped_utilization > zero_util || self.critical_count == 0)
+    }
+
     #[inline(always)]
     pub fn assert_consistency(&self) {
-        debug_assert!(
-            self.total_weight >= SchedWeight::from_raw(0)
-                && self.uncapped_utilization >= SchedUtilization::from_raw(0)
-                && self.min_deadline > SchedDuration::from_raw(0)
-                && (self.uncapped_utilization == SchedUtilization::from_raw(0)
-                    || self.min_deadline < SchedDuration::from_raw(i64::MAX)),
-            "inconsistent InheritedProfileValues"
-        );
+        debug_assert!(self.is_consistent(), "inconsistent InheritedProfileValues");
     }
 }
 
@@ -287,12 +282,20 @@ impl Default for InheritedProfileValues {
     }
 }
 
+/// Identifies which per-CPU run queue a runnable thread belongs to based on its effective profile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum RunQueueKind {
+    Fair,
+    Deadline,
+    CriticalDeadline,
+}
+
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EffectiveProfile {
     /// Internal weight values greater than or equal to zero indicate a fair
     /// profile with that weight. The internal deadline parameter values are
-    /// arbitrary and reading them is not allowed.
+    /// zeroed and reading them is not allowed.
     ///
     /// Negative weight values indicate a deadline profile; see
     /// `K_MAX_DEADLINE_WEIGHT`.
@@ -335,6 +338,18 @@ impl EffectiveProfile {
             utilization: self.utilization,
         }
     }
+
+    /// Returns the run queue class that corresponds to this effective profile.
+    #[inline]
+    pub(super) fn run_queue_kind(&self) -> RunQueueKind {
+        if self.is_fair() {
+            RunQueueKind::Fair
+        } else if self.critical {
+            RunQueueKind::CriticalDeadline
+        } else {
+            RunQueueKind::Deadline
+        }
+    }
 }
 
 /// Profile input update applied atomically to a thread's [`ThreadProfile`].
@@ -371,7 +386,8 @@ mod thread_profile {
         #[inline]
         pub fn new(base_profile: BaseProfile) -> Self {
             let inherited_profile_values = InheritedProfileValues::default();
-            let effective_profile = EffectiveProfile::new(&base_profile);
+            let effective_profile =
+                EffectiveProfile::compute(&base_profile, &inherited_profile_values);
             Self { base_profile, inherited_profile_values, effective_profile }
         }
 
@@ -663,26 +679,12 @@ impl Default for EffectiveProfile {
 
 impl EffectiveProfile {
     pub fn new(base_profile: &BaseProfile) -> Self {
-        let mut ep = Self::default();
-        if base_profile.is_fair() {
-            let weight = base_profile.fair_weight();
-            debug_assert!(weight >= K_MIN_FAIR_WEIGHT);
-            ep.weight = weight;
-        } else {
-            let deadline = base_profile.deadline();
-            debug_assert!(deadline.capacity_ns.raw_value() <= i32::MAX as i64);
-            debug_assert!(deadline.deadline_ns.raw_value() <= i32::MAX as i64);
-            ep.weight = K_MAX_DEADLINE_WEIGHT;
-            let cap_fixed = ffl::Fixed::<i32, 0>::from_fixed(deadline.capacity_ns.into_fixed());
-            let dead_fixed = ffl::Fixed::<i32, 0>::from_fixed(deadline.deadline_ns.into_fixed());
-            ep.capacity_ns = SchedCompactDuration::from(cap_fixed);
-            ep.deadline_ns = SchedCompactDuration::from(dead_fixed);
-            ep.utilization = deadline.utilization;
-            ep.critical = base_profile.critical;
-        }
-        ep
+        Self::compute(base_profile, &InheritedProfileValues::default())
     }
+
     pub fn set_deadline(&mut self, deadline_params: SchedDeadlineParams, is_critical: bool) {
+        debug_assert!(deadline_params.capacity_ns.raw_value() <= i32::MAX as i64);
+        debug_assert!(deadline_params.deadline_ns.raw_value() <= i32::MAX as i64);
         self.weight = K_MAX_DEADLINE_WEIGHT;
         let cap_i32 = Fixed::<i32, 0>::from_fixed(deadline_params.capacity_ns.into_fixed());
         let dead_i32 = Fixed::<i32, 0>::from_fixed(deadline_params.deadline_ns.into_fixed());
@@ -691,9 +693,14 @@ impl EffectiveProfile {
         self.utilization = deadline_params.utilization;
         self.critical = is_critical;
     }
+
     pub fn set_fair(&mut self, weight: SchedWeight) {
         debug_assert!(weight.raw_value() >= 0);
         self.weight = weight;
+        self.capacity_ns = SchedCompactDuration::from_raw(0);
+        self.deadline_ns = SchedCompactDuration::from_raw(0);
+        self.utilization = SchedUtilization::from_raw(0);
+        self.critical = false;
     }
 
     /// Returns a signed 32-bit diagnostic value representing the effective profile state: either

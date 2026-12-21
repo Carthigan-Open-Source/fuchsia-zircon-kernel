@@ -245,8 +245,18 @@ pub fn platform_specific_halt(
 
     kprint!("Halted\n");
 
+    halt_other_cpus();
+
     #[cfg(console_enabled)]
-    panic_shell_start();
+    if reason == ZirconCrashReason::Panic {
+        // SAFETY: Terminal panic path with interrupts disabled (`disable_ints()` above) and other
+        // CPUs halted via `halt_other_cpus()` above, so lockless panic-shell UART output has
+        // exclusive access (best-effort for the BSP if panicking on an AP, because
+        // `x86_force_halt_all_but_local_and_bsp` cannot send an INIT IPI to the BSP).
+        unsafe {
+            panic_shell_start();
+        }
+    }
 
     loop {
         x86_hlt();

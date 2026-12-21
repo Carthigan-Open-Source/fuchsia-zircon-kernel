@@ -10,6 +10,7 @@
 
 #include <assert.h>
 #include <lib/kconcurrent/chainlock.h>
+#include <lib/zircon-internal/thread_annotations.h>
 #include <zircon/time.h>
 #include <zircon/types.h>
 

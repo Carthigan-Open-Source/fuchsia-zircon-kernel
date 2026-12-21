@@ -29,7 +29,7 @@ const ARM64_MAX_HW_WATCHPOINTS: usize = arm64_types_bindings::ARM64_MAX_HW_WATCH
 
 /// Single hardware breakpoint control/value register pair (`DBGBCR<n>_EL1`, `DBGBVR<n>_EL1`).
 #[repr(C)]
-#[derive(Default, Clone, Copy)]
+#[derive(Default, Clone, Copy, pin_init::Zeroable)]
 pub(super) struct Arm64HwBreakpoint {
     pub dbgbcr: u32,
     pub dbgbvr: u64,
@@ -37,7 +37,7 @@ pub(super) struct Arm64HwBreakpoint {
 
 /// Single hardware watchpoint control/value register pair (`DBGWCR<n>_EL1`, `DBGWVR<n>_EL1`).
 #[repr(C)]
-#[derive(Default, Clone, Copy)]
+#[derive(Default, Clone, Copy, pin_init::Zeroable)]
 pub(super) struct Arm64HwWatchpoint {
     pub dbgwcr: u32,
     pub dbgwvr: u64,
@@ -48,7 +48,7 @@ pub(super) struct Arm64HwWatchpoint {
 /// ARMv8 can have from 2 to 16 HW breakpoints and 2 to 16 HW watchpoints. This struct holds all of
 /// them; entries past the platform's implemented count are ignored.
 #[repr(C)]
-#[derive(Default, Clone, Copy)]
+#[derive(Default, Clone, Copy, pin_init::Zeroable)]
 pub(super) struct Arm64DebugState {
     pub hw_bps: [Arm64HwBreakpoint; ARM64_MAX_HW_BREAKPOINTS],
     pub hw_wps: [Arm64HwWatchpoint; ARM64_MAX_HW_WATCHPOINTS],

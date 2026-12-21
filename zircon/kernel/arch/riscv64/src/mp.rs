@@ -435,9 +435,8 @@ pub(super) fn riscv64_mp_early_init_percpu(hart_id: hart_id_t, cpu_num: cpu_num_
 pub unsafe fn arch_setup_percpu(cpu_num: cpu_num_t, percpu: *mut crate::kernel::percpu::PerCpu) {
     let cpu_idx = cpu_num as usize;
     assert!(cpu_idx < SMP_MAX_CPUS);
-    // SAFETY: `assert!` above guarantees `cpu_idx < SMP_MAX_CPUS`, the caller upholds `percpu`
-    // validity and exclusive access with interrupts disabled on `cpu_num`, and `PerCpu` is
-    // `#[repr(C)]` layout-verified identical to C++ `struct percpu`.
+    // SAFETY: `assert!` above guarantees `cpu_idx < SMP_MAX_CPUS`, and the caller upholds
+    // `percpu` validity and exclusive access with interrupts disabled on `cpu_num`.
     unsafe {
         RISCV64_PERCPU_ARRAY[cpu_idx].high_level_percpu = percpu;
     }

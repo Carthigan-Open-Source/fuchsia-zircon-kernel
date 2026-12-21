@@ -148,7 +148,7 @@ pub use spinlock::{
     arch_spin_unlock,
 };
 pub use thread::{
-    arch_context_switch, arch_dump_thread, arch_enter_uspace,
+    ArchThread, arch_context_switch, arch_dump_thread, arch_enter_uspace,
     arch_get_current_compiler_thread_pointer, arch_get_current_thread, arch_prepare_uspace,
     arch_reset_suspended_general_regs, arch_restore_user_state, arch_save_user_state,
     arch_set_suspended_general_regs, arch_thread_construct_first, arch_thread_get_blocked_fp,

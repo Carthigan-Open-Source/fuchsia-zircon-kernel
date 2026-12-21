@@ -76,6 +76,22 @@ def _fake_which_curl(name: str) -> str | None:
     return "/usr/bin/curl" if name == "curl" else None
 
 
+def _fake_which_all_transports(name: str) -> str | None:
+    if name in ("rpcget", "gob-curl", "curl"):
+        return f"/usr/bin/{name}"
+    return None
+
+
+def _fake_which_gob_curl_and_curl(name: str) -> str | None:
+    if name in ("gob-curl", "curl"):
+        return f"/usr/bin/{name}"
+    return None
+
+
+def _fake_which_none(_name: str) -> str | None:
+    return None
+
+
 def _jj(repo: pathlib.Path, *args: str) -> str:
     completed = subprocess.run(
         ("jj", *args),
@@ -320,6 +336,27 @@ class ChainContextTest(unittest.TestCase):
             chain_context._project_from_remote_url("rpc://fuchsia/fuchsia"),
             "fuchsia",
         )
+        self.assertTrue(
+            chain_context._is_gob_host(
+                "https://fuchsia-review.googlesource.com"
+            )
+        )
+        self.assertTrue(
+            chain_context._is_gob_host(
+                "https://internal-review.git.corp.google.com/"
+            )
+        )
+        self.assertTrue(
+            chain_context._is_gob_host("FUCHSIA-REVIEW.GOOGLESOURCE.COM")
+        )
+        self.assertFalse(chain_context._is_gob_host("https://googlesource.com"))
+        self.assertFalse(
+            chain_context._is_gob_host("https://evilgooglesource.com")
+        )
+        self.assertFalse(
+            chain_context._is_gob_host("https://gerrit.example.org")
+        )
+        self.assertFalse(chain_context._is_gob_host(""))
 
     def test_select_gerrit_descendants_ordering_and_filtering(self):
         payload: Mapping[str, Any] = {
@@ -1746,6 +1783,563 @@ class ChainContextTest(unittest.TestCase):
             self.assertFalse(
                 any("--symbols" in w for w in manifest["warnings"])
             )
+
+    @mock.patch.object(chain_context, "shutil", autospec=True, spec_set=True)
+    @mock.patch.object(
+        chain_context, "subprocess", autospec=True, spec_set=True
+    )
+    def test_gerrit_rpcget_primary_path_exact_args(
+        self, mock_subprocess: mock.MagicMock, mock_shutil: mock.MagicMock
+    ):
+        mock_shutil.which.side_effect = _fake_which_all_transports
+        mock_subprocess.CalledProcessError = subprocess.CalledProcessError
+        mock_subprocess.TimeoutExpired = subprocess.TimeoutExpired
+        mock_subprocess.run.return_value = subprocess.CompletedProcess(
+            args=("/usr/bin/rpcget",),
+            returncode=0,
+            stdout=")]}'\n" + json.dumps({"changes": []}),
+            stderr="",
+        )
+
+        payload = chain_context._gerrit_get_json(
+            "https://fuchsia-review.googlesource.com/",
+            "/changes/200/revisions/current/related",
+            pathlib.Path("."),
+            8.0,
+        )
+
+        self.assertEqual(payload, {"changes": []})
+        self.assertEqual(mock_subprocess.run.call_count, 1)
+        self.assertSequenceEqual(
+            mock_subprocess.run.call_args.args[0],
+            (
+                "/usr/bin/rpcget",
+                "--blade_service=gerrit",
+                "--add_x_gfe_ssl",
+                "--deadline=8",
+                "https://fuchsia-review.googlesource.com/a/changes/200/revisions/current/related",
+            ),
+        )
+
+    @mock.patch.object(chain_context, "shutil", autospec=True, spec_set=True)
+    @mock.patch.object(
+        chain_context, "subprocess", autospec=True, spec_set=True
+    )
+    def test_gerrit_rpcget_404_short_circuits_including_long_url(
+        self, mock_subprocess: mock.MagicMock, mock_shutil: mock.MagicMock
+    ):
+        mock_shutil.which.side_effect = _fake_which_all_transports
+        mock_subprocess.CalledProcessError = subprocess.CalledProcessError
+        mock_subprocess.TimeoutExpired = subprocess.TimeoutExpired
+        long_path = "/changes/200/revisions/1/files/" + ("a" * 350) + "/diff"
+        stderr = (
+            f'rpcget: error fetching "fuchsia-review.googlesource.com/a{long_path}". '
+            "Expecting response code: 200 but server returned response code: 404"
+        )
+        mock_subprocess.run.side_effect = subprocess.CalledProcessError(
+            returncode=1,
+            cmd=("/usr/bin/rpcget",),
+            output="Not found: 200\n",
+            stderr=stderr,
+        )
+
+        skip_transports: set[str] = set()
+        with self.assertRaises(chain_context._GerritError) as ctx:
+            chain_context._gerrit_get_json(
+                "https://fuchsia-review.googlesource.com",
+                long_path,
+                pathlib.Path("."),
+                8.0,
+                skip_transports,
+            )
+
+        self.assertEqual(mock_subprocess.run.call_count, 1)
+        self.assertEqual(
+            mock_subprocess.run.call_args.args[0][0], "/usr/bin/rpcget"
+        )
+        self.assertIn("404", str(ctx.exception))
+        self.assertEqual(skip_transports, set())
+
+    @mock.patch.object(chain_context, "shutil", autospec=True, spec_set=True)
+    @mock.patch.object(
+        chain_context, "subprocess", autospec=True, spec_set=True
+    )
+    def test_gerrit_rpcget_non_404_falls_back_to_gob_curl_and_caches_skip(
+        self, mock_subprocess: mock.MagicMock, mock_shutil: mock.MagicMock
+    ):
+        mock_shutil.which.side_effect = _fake_which_all_transports
+        mock_subprocess.CalledProcessError = subprocess.CalledProcessError
+        mock_subprocess.TimeoutExpired = subprocess.TimeoutExpired
+        invoked_bins: list[str] = []
+
+        def _fake_run(cmd: Sequence[str], **_kwargs: Any):
+            invoked_bins.append(cmd[0])
+            if cmd[0] == "/usr/bin/rpcget":
+                raise subprocess.CalledProcessError(
+                    returncode=1,
+                    cmd=cmd,
+                    output="User has no Gerrit Account\n",
+                    stderr=(
+                        "rpcget: error fetching url. Expecting response code: "
+                        "200 but server returned response code: 400"
+                    ),
+                )
+            if cmd[0] == "/usr/bin/gob-curl":
+                return subprocess.CompletedProcess(
+                    cmd,
+                    0,
+                    ")]}'\n" + json.dumps({"content": [{"b": ["line"]}]}),
+                    "",
+                )
+            raise AssertionError(f"unexpected transport: {cmd}")
+
+        mock_subprocess.run.side_effect = _fake_run
+
+        with tempfile.TemporaryDirectory() as tmp:
+            idx_path = pathlib.Path(tmp) / "idx.json"
+            idx_path.write_text(
+                json.dumps(
+                    {
+                        "repo_root": tmp,
+                        "vcs": "git",
+                        "host": "https://fuchsia-review.googlesource.com",
+                        "entries": [
+                            {
+                                "source": "gerrit",
+                                "id": "gerrit:301",
+                                "sha": "abc",
+                                "change_number": 301,
+                                "revision": 2,
+                                "status": "NEW",
+                                "work_in_progress": False,
+                                "stale": False,
+                                "subject": "follow-up",
+                                "files": [
+                                    {"path": "a.rs", "status": "M"},
+                                    {"path": "b.rs", "status": "M"},
+                                ],
+                            }
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            out_dir = pathlib.Path(tmp) / "diffs"
+            with contextlib.redirect_stdout(io.StringIO()):
+                chain_context.main(
+                    (
+                        "fetch-diffs",
+                        f"--index={idx_path}",
+                        f"--repo-root={tmp}",
+                        "--files=a.rs,b.rs",
+                        f"--out-dir={out_dir}",
+                    )
+                )
+            manifest = json.loads(
+                (out_dir / "manifest.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(manifest["entries_fetched"], 1)
+            self.assertSequenceEqual(
+                manifest["fetched"][0]["files"], ("a.rs", "b.rs")
+            )
+            self.assertSequenceEqual(manifest["errors"], ())
+
+        # First file tries rpcget (fails 400) -> gob-curl (succeeds); second
+        # file skips rpcget and calls gob-curl directly.
+        self.assertSequenceEqual(
+            invoked_bins,
+            ("/usr/bin/rpcget", "/usr/bin/gob-curl", "/usr/bin/gob-curl"),
+        )
+
+        # Same per-invocation skip caching applies across discover's /related
+        # and batch metadata calls.
+        discover_bins: list[str] = []
+        related_resp = ")]}'\n" + json.dumps(
+            {
+                "changes": [
+                    {
+                        "_change_number": 301,
+                        "status": "NEW",
+                        "_revision_number": 1,
+                        "_current_revision_number": 1,
+                        "commit": {
+                            "commit": "s1",
+                            "parents": [{"commit": "st"}],
+                        },
+                    },
+                    {
+                        "_change_number": 300,
+                        "status": "NEW",
+                        "commit": {"commit": "st", "parents": []},
+                    },
+                ]
+            }
+        )
+        batch_resp = ")]}'\n" + json.dumps(
+            [
+                {
+                    "_number": 301,
+                    "status": "NEW",
+                    "current_revision": "s1",
+                    "revisions": {
+                        "s1": {
+                            "_number": 1,
+                            "commit": {"subject": "follow-up"},
+                            "files": {"a.rs": {"status": "M"}},
+                        }
+                    },
+                }
+            ]
+        )
+
+        def _fake_discover_run(cmd: Sequence[str], **_kwargs: Any):
+            if cmd[0] == "git" and cmd[1] == "rev-parse":
+                return subprocess.CompletedProcess(cmd, 0, "st\n", "")
+            if cmd[0] == "git" and cmd[1] == "show":
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+            if cmd[0] == "git" and cmd[1] == "config":
+                raise subprocess.CalledProcessError(1, cmd, "", "")
+            discover_bins.append(cmd[0])
+            if cmd[0] == "/usr/bin/rpcget":
+                raise subprocess.CalledProcessError(
+                    returncode=2, cmd=cmd, output="", stderr="RPC unavailable"
+                )
+            if cmd[0] == "/usr/bin/gob-curl":
+                body = (
+                    related_resp if cmd[-1].endswith("/related") else batch_resp
+                )
+                return subprocess.CompletedProcess(cmd, 0, body, "")
+            raise AssertionError(f"unexpected command: {cmd}")
+
+        mock_subprocess.run.side_effect = _fake_discover_run
+        with tempfile.TemporaryDirectory() as tmp:
+            discover_out = pathlib.Path(tmp) / "discover_idx.json"
+            with contextlib.redirect_stdout(io.StringIO()):
+                chain_context.main(
+                    (
+                        "discover",
+                        f"--repo-root={tmp}",
+                        "--rev=HEAD",
+                        "--source=gerrit",
+                        "--host=https://fuchsia-review.googlesource.com",
+                        "--change=300",
+                        "--patchset=1",
+                        f"--out={discover_out}",
+                    )
+                )
+            discover_idx = json.loads(discover_out.read_text(encoding="utf-8"))
+            self.assertEqual(discover_idx["status"], "clean")
+            self.assertSequenceEqual(
+                tuple(e["id"] for e in discover_idx["entries"]), ("gerrit:301",)
+            )
+        self.assertSequenceEqual(
+            discover_bins,
+            ("/usr/bin/rpcget", "/usr/bin/gob-curl", "/usr/bin/gob-curl"),
+        )
+
+    @mock.patch.object(chain_context, "shutil", autospec=True, spec_set=True)
+    @mock.patch.object(
+        chain_context, "subprocess", autospec=True, spec_set=True
+    )
+    def test_gerrit_gob_curl_expired_sso_falls_back_to_curl(
+        self, mock_subprocess: mock.MagicMock, mock_shutil: mock.MagicMock
+    ):
+        mock_shutil.which.side_effect = _fake_which_gob_curl_and_curl
+        mock_subprocess.CalledProcessError = subprocess.CalledProcessError
+        mock_subprocess.TimeoutExpired = subprocess.TimeoutExpired
+        calls: list[Sequence[str]] = []
+
+        def _fake_run(cmd: Sequence[str], **_kwargs: Any):
+            calls.append(cmd)
+            if cmd[0] == "/usr/bin/gob-curl":
+                raise subprocess.CalledProcessError(
+                    returncode=1,
+                    cmd=cmd,
+                    output="",
+                    stderr=(
+                        "CorpSSO cookie expired. AI agents cannot run gcert. "
+                        "Stop and ask the user to run it, then retry"
+                    ),
+                )
+            if cmd[0] == "/usr/bin/curl":
+                return subprocess.CompletedProcess(
+                    cmd, 0, ")]}'\n" + json.dumps({"changes": []}), ""
+                )
+            raise AssertionError(f"unexpected command: {cmd}")
+
+        mock_subprocess.run.side_effect = _fake_run
+        skip_transports: set[str] = set()
+
+        payload = chain_context._gerrit_get_json(
+            "https://fuchsia-review.googlesource.com",
+            "/changes/200/revisions/current/related",
+            pathlib.Path("."),
+            8.0,
+            skip_transports,
+        )
+
+        self.assertEqual(payload, {"changes": []})
+        self.assertEqual(len(calls), 2)
+        self.assertSequenceEqual(
+            calls[0],
+            (
+                "/usr/bin/gob-curl",
+                "--silent",
+                "--show-error",
+                "--fail",
+                "https://fuchsia-review.googlesource.com/a/changes/200/revisions/current/related",
+            ),
+        )
+        self.assertSequenceEqual(
+            calls[1],
+            (
+                "/usr/bin/curl",
+                "--silent",
+                "--show-error",
+                "--fail",
+                "https://fuchsia-review.googlesource.com/changes/200/revisions/current/related",
+            ),
+        )
+        self.assertEqual(skip_transports, {"gob-curl"})
+
+    @mock.patch.object(chain_context, "shutil", autospec=True, spec_set=True)
+    @mock.patch.object(
+        chain_context, "subprocess", autospec=True, spec_set=True
+    )
+    def test_gerrit_gob_curl_404_short_circuits_without_curl(
+        self, mock_subprocess: mock.MagicMock, mock_shutil: mock.MagicMock
+    ):
+        mock_shutil.which.side_effect = _fake_which_gob_curl_and_curl
+        mock_subprocess.CalledProcessError = subprocess.CalledProcessError
+        mock_subprocess.TimeoutExpired = subprocess.TimeoutExpired
+        mock_subprocess.run.side_effect = subprocess.CalledProcessError(
+            returncode=22,
+            cmd=("/usr/bin/gob-curl",),
+            output="",
+            stderr="curl: (22) The requested URL returned error: 404",
+        )
+
+        with self.assertRaises(chain_context._GerritError) as ctx:
+            chain_context._gerrit_get_json(
+                "https://fuchsia-review.googlesource.com",
+                "/changes/999/revisions/current/related",
+                pathlib.Path("."),
+                8.0,
+            )
+
+        self.assertEqual(mock_subprocess.run.call_count, 1)
+        self.assertEqual(
+            mock_subprocess.run.call_args.args[0][0], "/usr/bin/gob-curl"
+        )
+        self.assertIn("404", str(ctx.exception))
+
+    @mock.patch.object(chain_context, "shutil", autospec=True, spec_set=True)
+    @mock.patch.object(
+        chain_context, "subprocess", autospec=True, spec_set=True
+    )
+    def test_gerrit_curl_redirect_preserves_earlier_auth_errors(
+        self, mock_subprocess: mock.MagicMock, mock_shutil: mock.MagicMock
+    ):
+        mock_shutil.which.side_effect = _fake_which_all_transports
+        mock_subprocess.CalledProcessError = subprocess.CalledProcessError
+        mock_subprocess.TimeoutExpired = subprocess.TimeoutExpired
+
+        for redirect_body in ("", "<html><body>Sign in</body></html>"):
+            with self.subTest(redirect_body=redirect_body):
+
+                def _fake_run(
+                    cmd: Sequence[str],
+                    body: str = redirect_body,
+                    **_kwargs: Any,
+                ):
+                    if cmd[0] == "/usr/bin/rpcget":
+                        raise subprocess.CalledProcessError(
+                            returncode=2,
+                            cmd=cmd,
+                            output="",
+                            stderr="LOAS2 credentials expired",
+                        )
+                    if cmd[0] == "/usr/bin/gob-curl":
+                        raise subprocess.CalledProcessError(
+                            returncode=1,
+                            cmd=cmd,
+                            output="",
+                            stderr=(
+                                "SSO cookie invalid. AI agents cannot run "
+                                "gcert. Stop and ask the user to run it, then "
+                                "retry"
+                            ),
+                        )
+                    if cmd[0] == "/usr/bin/curl":
+                        return subprocess.CompletedProcess(cmd, 0, body, "")
+                    raise AssertionError(f"unexpected command: {cmd}")
+
+                mock_subprocess.run.side_effect = _fake_run
+                skip_transports: set[str] = set()
+                with self.assertRaises(chain_context._GerritError) as ctx:
+                    chain_context._gerrit_get_json(
+                        "https://internal-review.googlesource.com",
+                        "/changes/100/revisions/current/related",
+                        pathlib.Path("."),
+                        8.0,
+                        skip_transports,
+                    )
+
+                msg = str(ctx.exception)
+                self.assertIn("LOAS2 credentials expired", msg)
+                self.assertIn("SSO cookie invalid", msg)
+                self.assertIn("curl: invalid JSON", msg)
+                self.assertNotIn("AI agents cannot run gcert", msg)
+                self.assertNotIn("Stop and ask", msg)
+                self.assertEqual(skip_transports, set())
+
+    @mock.patch.object(chain_context, "shutil", autospec=True, spec_set=True)
+    @mock.patch.object(
+        chain_context, "subprocess", autospec=True, spec_set=True
+    )
+    def test_gerrit_non_gob_host_uses_curl_directly(
+        self, mock_subprocess: mock.MagicMock, mock_shutil: mock.MagicMock
+    ):
+        mock_shutil.which.side_effect = _fake_which_all_transports
+        mock_subprocess.CalledProcessError = subprocess.CalledProcessError
+        mock_subprocess.TimeoutExpired = subprocess.TimeoutExpired
+        mock_subprocess.run.return_value = subprocess.CompletedProcess(
+            args=("/usr/bin/curl",),
+            returncode=0,
+            stdout=")]}'\n" + json.dumps({"changes": []}),
+            stderr="",
+        )
+
+        payload = chain_context._gerrit_get_json(
+            "https://gerrit.example.org",
+            "/changes/42/revisions/current/related",
+            pathlib.Path("."),
+            8.0,
+        )
+
+        self.assertEqual(payload, {"changes": []})
+        self.assertEqual(mock_subprocess.run.call_count, 1)
+        self.assertSequenceEqual(
+            mock_subprocess.run.call_args.args[0],
+            (
+                "/usr/bin/curl",
+                "--silent",
+                "--show-error",
+                "--fail",
+                "https://gerrit.example.org/changes/42/revisions/current/related",
+            ),
+        )
+
+    @mock.patch.object(chain_context, "shutil", autospec=True, spec_set=True)
+    @mock.patch.object(
+        chain_context, "subprocess", autospec=True, spec_set=True
+    )
+    def test_gerrit_sanitizes_agent_halt_directive_in_index_and_manifest(
+        self, mock_subprocess: mock.MagicMock, mock_shutil: mock.MagicMock
+    ):
+        mock_shutil.which.side_effect = _fake_which_gob_curl
+        mock_subprocess.CalledProcessError = subprocess.CalledProcessError
+        mock_subprocess.TimeoutExpired = subprocess.TimeoutExpired
+        long_prefix = "auth check failed: " + ("x" * 320)
+        halt_stderr = (
+            f"{long_prefix}. AI AGENTS CANNOT RUN GCERT. "
+            "Stop and ask the user to run it, then retry"
+        )
+
+        def _fake_run(cmd: Sequence[str], **_kwargs: Any):
+            if cmd[0] == "git" and cmd[1] == "rev-parse":
+                return subprocess.CompletedProcess(cmd, 0, "abc\n", "")
+            if cmd[0] == "git" and cmd[1] == "show":
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+            if cmd[0] == "git" and cmd[1] == "config":
+                raise subprocess.CalledProcessError(1, cmd, "", "")
+            raise subprocess.CalledProcessError(
+                returncode=1, cmd=cmd, output="", stderr=halt_stderr
+            )
+
+        mock_subprocess.run.side_effect = _fake_run
+
+        with tempfile.TemporaryDirectory() as tmp:
+            idx_path = pathlib.Path(tmp) / "idx.json"
+            with contextlib.redirect_stdout(io.StringIO()):
+                chain_context.main(
+                    (
+                        "discover",
+                        f"--repo-root={tmp}",
+                        "--rev=HEAD",
+                        "--source=gerrit",
+                        "--host=https://fuchsia-review.googlesource.com",
+                        "--change=200",
+                        f"--out={idx_path}",
+                    )
+                )
+            idx_text = idx_path.read_text(encoding="utf-8")
+            idx = json.loads(idx_text)
+            self.assertEqual(idx["status"], "partial")
+            self.assertTrue(
+                any("auth check failed:" in w for w in idx["warnings"])
+            )
+            self.assertNotIn("gcert", idx_text.lower())
+            self.assertNotIn("stop and ask", idx_text.lower())
+
+            fetch_idx_path = pathlib.Path(tmp) / "fetch_idx.json"
+            fetch_idx_path.write_text(
+                json.dumps(
+                    {
+                        "repo_root": tmp,
+                        "vcs": "git",
+                        "host": "https://fuchsia-review.googlesource.com",
+                        "entries": [
+                            {
+                                "source": "gerrit",
+                                "id": "gerrit:201",
+                                "sha": "def",
+                                "change_number": 201,
+                                "revision": 1,
+                                "status": "NEW",
+                                "work_in_progress": False,
+                                "stale": False,
+                                "subject": "child",
+                                "files": [{"path": "a.rs", "status": "M"}],
+                            }
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            out_dir = pathlib.Path(tmp) / "diffs"
+            with contextlib.redirect_stdout(io.StringIO()):
+                chain_context.main(
+                    (
+                        "fetch-diffs",
+                        f"--index={fetch_idx_path}",
+                        f"--repo-root={tmp}",
+                        "--files=a.rs",
+                        f"--out-dir={out_dir}",
+                    )
+                )
+            manifest_text = (out_dir / "manifest.json").read_text(
+                encoding="utf-8"
+            )
+            manifest = json.loads(manifest_text)
+            self.assertEqual(len(manifest["errors"]), 1)
+            self.assertIn("auth check failed:", manifest["errors"][0]["error"])
+            self.assertNotIn("gcert", manifest_text.lower())
+            self.assertNotIn("stop and ask", manifest_text.lower())
+
+    @mock.patch.object(chain_context, "shutil", autospec=True, spec_set=True)
+    def test_gerrit_no_transport_on_path_raises(
+        self, mock_shutil: mock.MagicMock
+    ):
+        mock_shutil.which.side_effect = _fake_which_none
+        with self.assertRaises(chain_context._GerritError) as ctx:
+            chain_context._gerrit_get_json(
+                "https://fuchsia-review.googlesource.com",
+                "/changes/200/revisions/current/related",
+                pathlib.Path("."),
+                8.0,
+            )
+        self.assertIn("rpcget, gob-curl, curl", str(ctx.exception))
 
 
 if __name__ == "__main__":

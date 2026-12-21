@@ -6,8 +6,6 @@
 
 //! Kernel [`ChainLock`] declarations, callsite tags, state option tags, and type aliases.
 
-use core::mem::offset_of;
-
 use concurrent::TransactionOption as Option;
 
 use crate::ktrace::InternedString;
@@ -17,13 +15,12 @@ use super::chainlock_transaction::KernelTransactionHooks;
 
 /// Produce trace records documenting the CLT contention overhead if we have lock contention
 /// tracing enabled.
-pub const CLT_TRACING_ENABLED: bool = cfg!(scheduler_lock_spin_tracing_enabled);
+pub(super) const CLT_TRACING_ENABLED: bool = cfg!(scheduler_lock_spin_tracing_enabled);
 
 /// Enable debug lock accounting and state assertions when `LK_DEBUGLEVEL >= 2`.
-pub const CLT_DEBUG_CHECKS_ENABLED: bool = cfg!(any(lk_debuglevel = "2", lk_debuglevel_gt2));
+pub(super) const CLT_DEBUG_CHECKS_ENABLED: bool = cfg!(any(lk_debuglevel = "2", lk_debuglevel_gt2));
 
 /// Stores callsite info for the current transaction used in debugging and tracing.
-#[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub struct CallsiteInfo {
     /// Optional reference to the FXT interned string literal identifying the callsite.
@@ -69,30 +66,9 @@ pub type ChainLock = concurrent::ChainLock<ChainLockTransaction>;
 /// Concrete kernel `ChainLockGuard` type.
 pub type ChainLockGuard<'a> = concurrent::ChainLockGuard<'a, ChainLockTransaction>;
 
-// Layout contract shared with C++ `::ChainLockTransaction` while C++ and Rust both access live
-// transactions through `PerCpu::active_cl_transaction`.
-// LINT.IfChange(ChainLockTransactionLayout)
-zr::static_assert!(
-    size_of::<ChainLockTransaction>()
-        == 32
-            + if CLT_DEBUG_CHECKS_ENABLED { 8 } else { 0 }
-            + if CLT_TRACING_ENABLED { 24 } else { 0 }
-);
-zr::static_assert!(align_of::<ChainLockTransaction>() == 8);
-zr::static_assert!(size_of::<CallsiteInfo>() == 16);
-zr::static_assert!(align_of::<CallsiteInfo>() == 8);
-zr::static_assert!(offset_of!(CallsiteInfo, label) == 0);
-zr::static_assert!(offset_of!(CallsiteInfo, line_number) == 8);
-// LINT.ThenChange(
-//   //zircon/kernel/lib/kconcurrent/chainlock_transaction.cc:ChainLockTransactionLayout
-// )
-
-zr::static_assert!(size_of::<SavedState>() == 16);
-zr::static_assert!(align_of::<SavedState>() == 8);
+// Layout parity with C++ `ChainLock` embedded in `Thread` and `WaitQueueBase` (`thread_ffi.cc`).
 zr::static_assert!(size_of::<ChainLock>() == 16);
 zr::static_assert!(align_of::<ChainLock>() == 8);
-zr::static_assert!(size_of::<ChainLockGuard<'static>>() == 16);
-zr::static_assert!(align_of::<ChainLockGuard<'static>>() == 8);
 
 /// Asserts that `lock` is not currently held by the active transaction on the current CPU.
 ///
@@ -205,11 +181,6 @@ pub struct PreemptDisable;
 /// transaction.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct EagerReschedDisable;
-
-/// Module grouping the transaction state option types.
-pub mod state_options {
-    pub use super::{EagerReschedDisable, IrqSave, NoIrqSave, PreemptDisable};
-}
 
 /// Constant for [`NoIrqSave`] passed to [`ChainLockTransaction::until_done`].
 pub const NO_IRQ_SAVE_OPTION: Option<NoIrqSave> = Option::new(NoIrqSave);

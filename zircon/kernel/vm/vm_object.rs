@@ -14,7 +14,7 @@ use super::vm_mapping::{UnmapOptions, VmMapping};
 use super::vm_mapping_observer::MappingTree;
 use super::vm_object_paged::VmObjectPaged;
 use super::vm_object_physical::VmObjectPhysical;
-use super::vm_page_list::VmPageSpliceList;
+use super::vm_page_list::{VmPageList, VmPageSpliceList};
 use crate::arch_rs::ops as arch_ops;
 use crate::btree::{LeafAction, SubtreeAction};
 use crate::kernel::deferred_deleter::{DeferredDeleteNode, enqueue_vm_object};
@@ -26,7 +26,7 @@ use bitflags::bitflags;
 use core::convert::Infallible;
 use core::ffi::c_void;
 use core::marker::PhantomPinned;
-use core::mem::{MaybeUninit, align_of, offset_of, size_of};
+use core::mem::MaybeUninit;
 use core::pin::Pin;
 use core::ptr::NonNull;
 use debug::ltracef;
@@ -39,14 +39,47 @@ use ksync::{KCell, KMutex, KMutexGuard, LockClass, LockToken};
 use lazy_init::{LazyInit, NoCheck};
 use page;
 use pin_init::{PinInit, pin_data, pin_init, pinned_drop};
-use vm_object_bindings as bindings;
 use zx_status::Status;
 use zx_types::{ZX_CACHE_POLICY_MASK, ZX_MAX_NAME_LEN, zx_koid_t};
 pub use zx_types::{zx_pager_vmo_stats_t, zx_vmo_lock_state_t};
 
 const LOCAL_TRACE: u32 = 0;
 
-pub use bindings::{Resizability, SnapshotType, VmObject_RangeChangeOp as RangeChangeOp};
+/// Typesafe enum for resizability arguments.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Resizability {
+    Resizable,
+    NonResizable,
+}
+
+/// Argument which specifies the required snapshot semantics for the clone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SnapshotType {
+    /// All pages must appear as if a snapshot is performed at the moment of the clone.
+    Full,
+    /// Only pages already modified in the hierarchy need to appear as if a snapshot is performed
+    /// at the moment of the clone.
+    Modified,
+    /// No pages need to be initially snapshot, but they must have a snapshot taken if written.
+    OnWrite,
+}
+
+/// Different operations that `range_change_update*` can perform against any `VmMapping`s that are
+/// found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RangeChangeOp {
+    Unmap,
+    /// Specialized case of `Unmap` where the caller is stating that it knows that any pages that
+    /// might need to be unmapped are all read instances of the shared zero page.
+    UnmapZeroPage,
+    /// Unmap, harvest accessed bit & update the page queues.
+    UnmapAndHarvest,
+    RemoveWrite,
+    /// Unpin is not a 'real' operation in that it does not cause any actions, and is simply used as
+    /// a mechanism to allow the `VmCowPages` to trigger a search for any kernel mappings that are
+    /// still referencing an unpinned page.
+    DebugUnpin,
+}
 
 /// Observer embedded in a dispatcher and notified when a [`VmObject`]'s child count drops to zero.
 ///
@@ -90,7 +123,6 @@ pub enum ChildType {
 }
 
 /// Hint type for [`VmObjectInterface::hint_range`].
-#[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EvictionHint {
     DontNeed,
@@ -98,7 +130,6 @@ pub enum EvictionHint {
 }
 
 /// Cache maintenance operation type for [`VmObjectInterface::cache_op`].
-#[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CacheOpType {
     Invalidate,
@@ -108,7 +139,6 @@ pub enum CacheOpType {
 }
 
 /// Argument that specifies the context in which we are supplying pages.
-#[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SupplyOptions {
     PagerSupply,
@@ -150,10 +180,9 @@ pub(super) mod sealed {
 /// (`VmObjectPaged` and `VmObjectPhysical`).
 ///
 /// [`VmObject`] implements this trait directly via `#[inline]` runtime dispatch on
-/// [`VmObject::is_paged`], matching C++ de-virtualization without indirect calls or fat pointers
-/// in long-lived structures like `VmMapping`. Callers that perform multiple operations on the same
-/// `&VmObject` can downcast once via [`VmObject::as_typed`], [`VmObject::as_paged`], or
-/// [`VmObject::as_physical`].
+/// [`VmObject::is_paged`], avoiding indirect calls or fat pointers in long-lived structures like
+/// `VmMapping`. Callers that perform multiple operations on the same `&VmObject` can downcast once
+/// via [`VmObject::as_typed`], [`VmObject::as_paged`], or [`VmObject::as_physical`].
 ///
 /// The trait is sealed (`unsafe trait Sealed`), so unsafe code may rely on the documented behavior
 /// of its methods: the only implementations are `VmObject`, `VmObjectPaged`, and
@@ -1139,8 +1168,7 @@ const _: () = {
     );
 };
 
-/// Tag for a parent VMO's intrusive child list (`VmObject::children_list`), binary-compatible with
-/// C++ `fbl::TaggedDoublyLinkedList<VmObject*, internal::ChildListTag>`.
+/// Tag for a parent VMO's intrusive child list (`VmObject::children_list`).
 // Safety invariant: Private to this module; each `VmObject::child_list_node` is linked in at most
 // one parent `VmObject`'s `children_list` under `VmObject::ChildListLock`.
 struct ChildListTag;
@@ -1148,18 +1176,18 @@ struct ChildListTag;
 /// The base vm object state embedded at offset 0 by concrete VM object subtypes (`VmObjectPaged`
 /// and `VmObjectPhysical`).
 ///
-/// Can be created without mapping and used as a container of data, or mappable
-/// into an address space via `VmAddressRegion::create_vm_mapping`.
+/// Can be created without mapping and used as a container of data, or mappable into an address
+/// space via `VmAddressRegion::create_vm_mapping`.
 ///
-/// Same layout as the C++ `VmObject` (asserted against `bindings::VmObject` and `VmObjectLayout`
-/// below). `VmObjectPaged` and `VmObjectPhysical` instances are allocated and destroyed in Rust via
-/// [`VmObject::init`] and `PinnedDrop`. Every field mutated while the object is live uses interior
-/// mutability (`KCell`, intrusive list nodes' internal `UnsafeCell`s, `DeferredDeleteNode`'s
-/// `UnsafeCell`, or atomics). `canary`, `options`, and struct padding are immutable while live;
-/// `VmObject::destroy_deferred` and `VmObject::into_raw` recover exposed allocation provenance
-/// after all `&VmObject` borrows end so concrete-subtype teardown
-/// (`VmObjectPaged::destroy_deferred` / `VmObjectPhysical::destroy_deferred`, including `Canary`
-/// zeroing and deallocation) cannot conflict with narrowed `&VmObject`-derived references.
+/// `VmObjectPaged` and `VmObjectPhysical` instances are allocated via `allocate_exposed` and
+/// destroyed via `destroy_deferred` / `free_exposed`, with their embedded `VmObject` initialized
+/// via [`VmObject::init`] and dropped via `PinnedDrop`. Every field mutated while the object is
+/// live uses interior mutability (`KCell`, intrusive list nodes' internal `UnsafeCell`s,
+/// `DeferredDeleteNode`'s `UnsafeCell`, or atomics). `canary`, `options`, and struct padding are
+/// immutable while live; `VmObject::destroy_deferred` recovers exposed allocation provenance after
+/// all `&VmObject` borrows end so concrete-subtype teardown (`VmObjectPaged::destroy_deferred` /
+/// `VmObjectPhysical::destroy_deferred`, including `Canary` zeroing and deallocation) cannot
+/// conflict with narrowed `&VmObject`-derived references.
 ///
 /// None of the locks guarding `VmObject` state are stored in it: the VMO lock is owned by the
 /// enclosing subtype (see `VmObjectInterface::lock_ref`) and the rest are singletons. Each guarded
@@ -1167,15 +1195,14 @@ struct ChildListTag;
 /// `global_list_node`, private intrusive list nodes accessed only under
 /// `VmObjectChildListLockClass` and `VmObjectAllVmosLockClass`, respectively, while `delete_node`
 /// is mutated only under exclusive ownership once `ref_count` reaches zero) so that the Rust type
-/// system records which lock guards each field while keeping `VmObject` FFI-safe.
+/// system records which lock guards each field.
 ///
 /// # Invariants
 ///
 /// Every `VmObject` is the offset-0 `vmo` field of a live, heap-allocated `VmObjectPaged` if
 /// `is_paged()`, and the offset-0 embedded base subobject of a live, heap-allocated
 /// `VmObjectPhysical` otherwise. `options` is immutable, so this holds for the whole lifetime of
-/// the object. The C++ constructor and destructor of `VmObject` are declared `= delete`, and in
-/// Rust [`VmObject::init`] is `pub(super) unsafe` (called only for `VmObjectPaged` and
+/// the object. [`VmObject::init`] is `pub(super) unsafe` (called only for `VmObjectPaged` and
 /// `VmObjectPhysical`) while `<VmObject as Recyclable>::allocate` fails, so every `&VmObject`
 /// points into such an object.
 ///
@@ -1185,34 +1212,31 @@ struct ChildListTag;
 /// while `canary`, `options`, and struct padding bytes are immutable for the lifetime of the
 /// object, so recovering full enclosing allocation provenance via
 /// `core::ptr::with_exposed_provenance` does not conflict with active shared references.
-// LINT.IfChange(VmObjectLayout)
 #[derive(DoublyLinkedListContainable)]
 #[pin_data(PinnedDrop)]
-#[repr(C)]
 pub struct VmObject {
-    /// Node for the parent's `children_list` (`fbl::ContainableBaseClasses<>`), guarded by
-    /// `VmObject::ChildListLock`.
+    /// Node for the parent's `children_list`, guarded by `VmObject::ChildListLock`.
     // Safety invariant: All reads and writes to `child_list_node` (including `in_container()`)
     // must occur while holding `VmObject::ChildListLock`, except initialization
     // (`VmObject::init`) and destruction (`VmObject` drop) when exclusively owned and unlinked.
     #[pin]
     #[dll_node(tag = ChildListTag)]
     child_list_node: DoublyLinkedListNode<VmObject>,
-    /// The `fbl::RefCountedUpgradeable<VmObject>` base.
+    /// Reference count shared by this `VmObject` and its enclosing concrete subtype.
     ref_count: fbl::RefCounted,
     /// Structure guard (`"VMO_"` while live, zeroed on destruction by `Canary`'s destructor).
     canary: fbl::Canary<VMO_MAGIC>,
     /// Immutable after construction. `VmObject` only defines `PAGED`; the embedding subtype
     /// extends it (see `VmObjectPaged::RESIZABLE` etc.).
     options: u32,
-    /// `arch_mmu_flags_t` cache policy to use for mappings.
+    /// Cache policy (`ArchMmuFlags`) to use for mappings.
     // Safety invariant: only ever contains bits within `ZX_CACHE_POLICY_MASK`, and any stored
     // policy is authorized for this VMO's backing memory (either the default unmapped policy set
     // at construction or a policy validated via `set_mapping_cache_policy`).
     cache_policy: KCell<ArchMmuFlags, VmObjectLockClass>,
     /// `btree::BTree` of every mapping.
     mapping_list: KCell<MappingTree, VmObjectLockClass>,
-    /// `fbl::TaggedDoublyLinkedList` of every child.
+    /// Intrusive list of every child.
     // Safety invariant: Every entry points to the offset-0 `VmObject` base subobject of a live,
     // pinned, fully initialized heap-allocated `VmObjectPaged` or `VmObjectPhysical` of the same
     // concrete subtype as `self`, carrying full enclosing allocation provenance (exposed via
@@ -1254,139 +1278,11 @@ pub struct VmObject {
     #[dll_node(tag = GlobalListTag)]
     global_list_node: DoublyLinkedListNode<VmObject>,
 }
-// LINT.ThenChange(
-//   //zircon/kernel/vm/include/vm/vm_object.h:VmObjectLayout,
-//   //zircon/kernel/vm/include/vm/vm_object_layout.h:VmObjectLayout,
-// )
 
-/// Compile-time helper returning the size of a struct field's exact declared type.
-const fn field_size<S, T>(_: fn(&S) -> &T) -> usize {
-    size_of::<T>()
-}
-
-/// Compile-time helper returning the alignment of a struct field's exact declared type.
-const fn field_align<S, T>(_: fn(&S) -> &T) -> usize {
-    align_of::<T>()
-}
-
-// Compile-time layout assertions against the C++ VmObject type via bindgen of
-// <vm/vm_object_layout.h>.
-zr::static_assert!(size_of::<VmObject>() == size_of::<bindings::VmObject>());
-zr::static_assert!(align_of::<VmObject>() == align_of::<bindings::VmObject>());
-zr::static_assert!(size_of::<VmObject>() == bindings::VmObjectLayout_kSize);
-zr::static_assert!(align_of::<VmObject>() == bindings::VmObjectLayout_kAlign);
-zr::static_assert!(offset_of!(VmObject, child_list_node) == 0);
-zr::static_assert!(
-    field_size(|v: &VmObject| &v.child_list_node) == bindings::VmObjectLayout_kChildListNodeSize
-);
-zr::static_assert!(
-    field_align(|v: &VmObject| &v.child_list_node) == bindings::VmObjectLayout_kChildListNodeAlign
-);
-zr::static_assert!(
-    offset_of!(VmObject, ref_count) == bindings::VmObjectLayout_kContainableBasesSize
-);
-zr::static_assert!(
-    field_size(|v: &VmObject| &v.ref_count) == bindings::VmObjectLayout_kRefCountedSize
-);
-zr::static_assert!(
-    field_align(|v: &VmObject| &v.ref_count) == bindings::VmObjectLayout_kRefCountedAlign
-);
-zr::static_assert!(offset_of!(VmObject, canary) == bindings::VmObjectLayout_kCanaryOffset);
-zr::static_assert!(field_size(|v: &VmObject| &v.canary) == bindings::VmObjectLayout_kCanarySize);
-zr::static_assert!(field_align(|v: &VmObject| &v.canary) == bindings::VmObjectLayout_kCanaryAlign);
-zr::static_assert!(offset_of!(VmObject, options) == bindings::VmObjectLayout_kOptionsOffset);
-zr::static_assert!(field_size(|v: &VmObject| &v.options) == bindings::VmObjectLayout_kOptionsSize);
-zr::static_assert!(
-    field_align(|v: &VmObject| &v.options) == bindings::VmObjectLayout_kOptionsAlign
-);
-zr::static_assert!(
-    offset_of!(VmObject, cache_policy) == bindings::VmObjectLayout_kCachePolicyOffset
-);
-zr::static_assert!(
-    field_size(|v: &VmObject| &v.cache_policy) == bindings::VmObjectLayout_kCachePolicySize
-);
-zr::static_assert!(
-    field_align(|v: &VmObject| &v.cache_policy) == bindings::VmObjectLayout_kCachePolicyAlign
-);
-zr::static_assert!(
-    offset_of!(VmObject, mapping_list) == bindings::VmObjectLayout_kMappingListOffset
-);
-zr::static_assert!(
-    field_size(|v: &VmObject| &v.mapping_list) == bindings::VmObjectLayout_kMappingListSize
-);
-zr::static_assert!(
-    field_align(|v: &VmObject| &v.mapping_list) == bindings::VmObjectLayout_kMappingListAlign
-);
-zr::static_assert!(
-    offset_of!(VmObject, children_list) == bindings::VmObjectLayout_kChildrenListOffset
-);
-zr::static_assert!(
-    field_size(|v: &VmObject| &v.children_list) == bindings::VmObjectLayout_kChildrenListSize
-);
-zr::static_assert!(
-    field_align(|v: &VmObject| &v.children_list) == bindings::VmObjectLayout_kChildrenListAlign
-);
-zr::static_assert!(offset_of!(VmObject, user_id) == bindings::VmObjectLayout_kUserIdOffset);
-zr::static_assert!(field_size(|v: &VmObject| &v.user_id) == bindings::VmObjectLayout_kUserIdSize);
-zr::static_assert!(field_align(|v: &VmObject| &v.user_id) == bindings::VmObjectLayout_kUserIdAlign);
-zr::static_assert!(
-    offset_of!(VmObject, mapping_list_len) == bindings::VmObjectLayout_kMappingListLenOffset
-);
-zr::static_assert!(
-    field_size(|v: &VmObject| &v.mapping_list_len) == bindings::VmObjectLayout_kMappingListLenSize
-);
-zr::static_assert!(
-    field_align(|v: &VmObject| &v.mapping_list_len)
-        == bindings::VmObjectLayout_kMappingListLenAlign
-);
-zr::static_assert!(
-    offset_of!(VmObject, children_list_len) == bindings::VmObjectLayout_kChildrenListLenOffset
-);
-zr::static_assert!(
-    field_size(|v: &VmObject| &v.children_list_len)
-        == bindings::VmObjectLayout_kChildrenListLenSize
-);
-zr::static_assert!(
-    field_align(|v: &VmObject| &v.children_list_len)
-        == bindings::VmObjectLayout_kChildrenListLenAlign
-);
-zr::static_assert!(offset_of!(VmObject, name) == bindings::VmObjectLayout_kNameOffset);
-zr::static_assert!(field_size(|v: &VmObject| &v.name) == bindings::VmObjectLayout_kNameSize);
-zr::static_assert!(field_align(|v: &VmObject| &v.name) == bindings::VmObjectLayout_kNameAlign);
-zr::static_assert!(
-    offset_of!(VmObject, child_observer) == bindings::VmObjectLayout_kChildObserverOffset
-);
-zr::static_assert!(
-    field_size(|v: &VmObject| &v.child_observer) == bindings::VmObjectLayout_kChildObserverSize
-);
-zr::static_assert!(
-    field_align(|v: &VmObject| &v.child_observer) == bindings::VmObjectLayout_kChildObserverAlign
-);
-zr::static_assert!(offset_of!(VmObject, delete_node) == bindings::VmObjectLayout_kDeleteNodeOffset);
-zr::static_assert!(
-    field_size(|v: &VmObject| &v.delete_node) == bindings::VmObjectLayout_kDeleteNodeSize
-);
-zr::static_assert!(
-    field_align(|v: &VmObject| &v.delete_node) == bindings::VmObjectLayout_kDeleteNodeAlign
-);
-zr::static_assert!(
-    offset_of!(VmObject, global_list_node) == bindings::VmObjectLayout_kGlobalListNodeOffset
-);
-zr::static_assert!(
-    field_size(|v: &VmObject| &v.global_list_node) == bindings::VmObjectLayout_kGlobalListNodeSize
-);
-zr::static_assert!(
-    field_align(|v: &VmObject| &v.global_list_node)
-        == bindings::VmObjectLayout_kGlobalListNodeAlign
-);
-zr::static_assert!(VMO_MAGIC == bindings::VmObjectLayout_kMagic);
-zr::static_assert!(VmObject::PAGED == bindings::VmObjectLayout_kPaged);
-zr::static_assert!(cfg!(debug_assertions) == vm_constants_rs::kRefCountedAdoptionValidator);
-
-zr::static_assert!(size_of::<VmObject>() <= size_of::<VmObjectPaged>());
-zr::static_assert!(align_of::<VmObject>() <= align_of::<VmObjectPaged>());
-zr::static_assert!(size_of::<VmObject>() <= size_of::<VmObjectPhysical>());
-zr::static_assert!(align_of::<VmObject>() <= align_of::<VmObjectPhysical>());
+// Ensure that `MAX_SIZE + page::SIZE` doesn't overflow so no `VmObject`s need to worry about
+// overflow for loop bounds.
+zr::static_assert!(VmObject::MAX_SIZE <= !(page::MASK as u64) - page::SIZE as u64);
+zr::static_assert!(VmObject::MAX_SIZE.is_multiple_of(page::SIZE as u64));
 
 #[pinned_drop]
 impl PinnedDrop for VmObject {
@@ -1501,7 +1397,8 @@ pub enum VmObjectRef<'a> {
 }
 
 impl VmObject {
-    pub const MAX_SIZE: u64 = bindings::VmObject_MAX_SIZE;
+    /// Maximum size of a `VmObject` in bytes.
+    pub const MAX_SIZE: u64 = VmPageList::MAX_SIZE;
 
     /// The only `options` bit defined by `VmObject` itself: the VMO is a `VmObjectPaged`.
     pub(super) const PAGED: u32 = 1 << 0;
@@ -1560,60 +1457,6 @@ impl VmObject {
         let mask = page::MASK as u64;
         let rounded = size.checked_add(mask).ok_or(Status::OUT_OF_RANGE)? & !mask;
         Ok(rounded)
-    }
-
-    /// Domain-specific conversion: constructs a `RefPtr` from an exported pointer.
-    ///
-    /// Returns `None` if `ptr` is null, or `Some(RefPtr<VmObject>)` adopting the caller's owned
-    /// reference count otherwise.
-    ///
-    /// # Safety
-    ///
-    /// If `ptr` is non-null, the caller must ensure that:
-    ///
-    /// - `ptr` is properly aligned for its concrete enclosing subtype (`VmObjectPaged` when
-    ///   `is_paged()`, `VmObjectPhysical` otherwise) and points to the offset-0 `VmObject` base
-    ///   subobject of a live, fully initialized heap-allocated instance (`VmObjectPaged` or
-    ///   `VmObjectPhysical`) satisfying `VmObject`'s `# Invariants`, whose enclosing allocation
-    ///   provenance was exposed at construction (`allocate_exposed`) and that is recyclable via
-    ///   [`VmObject::recycle`].
-    /// - Ownership of one already-adopted reference count is transferred to the returned `RefPtr`
-    ///   (the caller must not release or reuse that reference after calling `from_raw`).
-    pub unsafe fn from_raw(ptr: *mut bindings::VmObject) -> Option<RefPtr<Self>> {
-        if ptr.is_null() {
-            return None;
-        }
-        // Recover the full enclosing allocation provenance exposed at `VmObjectPaged` /
-        // `VmObjectPhysical` construction.
-        let ptr = core::ptr::with_exposed_provenance_mut::<Self>(ptr.addr());
-        // SAFETY: `VmObject` has the exact layout and alignment of `bindings::VmObject` (checked
-        // by compile-time layout assertions above). Forwarded from caller: `ptr` is non-null,
-        // aligned for its concrete subtype (and therefore for `VmObject`), and points to the
-        // offset-0 `VmObject` base subobject of a live, fully initialized object recyclable via
-        // `VmObject::recycle` with exposed enclosing allocation provenance and one transferred,
-        // already-adopted reference count.
-        Some(unsafe { RefPtr::from_raw(ptr) })
-    }
-
-    /// Consumes a `RefPtr<VmObject>` and returns a raw bindings pointer carrying the full
-    /// enclosing `VmObjectPaged` / `VmObjectPhysical` allocation provenance, transferring
-    /// ownership of one reference count to the caller.
-    #[inline]
-    pub fn into_raw(this: RefPtr<Self>) -> *mut bindings::VmObject {
-        // Recover full enclosing allocation provenance exposed at `VmObjectPaged` /
-        // `VmObjectPhysical` construction in case `this` was created via `RefPtr::from_ref(&vmo)`
-        // with provenance narrowed to `size_of::<VmObject>()`.
-        core::ptr::with_exposed_provenance_mut(RefPtr::into_raw(this).addr())
-    }
-
-    /// Pure pointer type cast from `*mut VmObject` to `*mut bindings::VmObject`.
-    ///
-    /// This does **not** widen provenance. Do not use it to export a `RefPtr<VmObject>` to C++
-    /// (use [`VmObject::into_raw`] instead). Only use it on raw pointers that already carry full
-    /// enclosing allocation provenance or are immediately passed to [`VmObject::from_raw`].
-    #[inline]
-    pub fn cast_raw(ptr: *mut VmObject) -> *mut bindings::VmObject {
-        ptr.cast()
     }
 
     /// Returns true if the object is backed by RAM and can be cast to a `VmObjectPaged`; if false,
@@ -3372,50 +3215,6 @@ unsafe impl Recyclable for VmObject {
     }
 }
 
-/// Recycles a `VmObject` whose last reference has been dropped (`VmObject::fbl_recycle`).
-///
-/// # Safety
-///
-/// The C++ caller must ensure:
-///
-/// - `vmo` points to the offset-0 `VmObject` base subobject of a live, initialized heap-allocated
-///   `VmObjectPaged` or `VmObjectPhysical` (allocated via `allocate_exposed`) whose final strong
-///   reference count has just dropped to zero, whose embedded `delete_node` is unqueued, and that
-///   is not accessed again after this call.
-/// - Any concurrent accesses prior to subtype destructor unlinking (such as `ALL_VMOS`
-///   enumeration, `VmCowPages` backlink queries, or sibling `ChildListLock` updates) use only
-///   shared references and synchronized interior-mutable fields without mutating immutable fields
-///   (`options`, `canary`, `VmObjectPaged` immutable fields/padding, or `VmObjectPhysical`
-///   immutable `size`, `base`, `is_slice`, `parent_user_id`, and padding) or calling `AddRef`.
-/// - The calling CPU's current `Thread` pointer is initialized (after `construct_first_thread` /
-///   `create_idle_thread`) in blockable thread context (`!blocking_disallowed()`), and any
-///   installed `DeferredDeleteScope` has no aliasing Rust references.
-/// - If no `DeferredDeleteScope` is installed on the calling thread, interrupts are enabled (once
-///   the scheduler is active on the calling CPU) and no spinlocks, `ChainLockTransaction`, or
-///   locks conflicting with `vmo`'s destructor are held.
-// SAFETY: Symbol name is globally unique and matches the `extern "C"` declaration in
-// `zircon/kernel/vm/vm_object.cc`.
-#[unsafe(no_mangle)]
-#[expect(unused_attributes, reason = "emit LLVM inlinehint for cross-language ThinLTO")]
-#[inline]
-unsafe extern "C" fn rust_vm_object_recycle(vmo: NonNull<VmObject>) {
-    // SAFETY: Caller guarantees `vmo` is a valid, uniquely owned (`refcount == 0`), initialized
-    // offset-0 `VmObject` base subobject of a live `VmObjectPaged` / `VmObjectPhysical` with
-    // exposed allocation provenance and unqueued `delete_node`, in blockable thread context with
-    // no aliasing scope references and drain-safe no-scope context, and is not used afterwards.
-    unsafe { VmObject::recycle(vmo) };
-}
-
-/// Returns the number of children of `vmo` (`VmObject::num_children`).
-// SAFETY: Symbol name is globally unique and matches the `extern "C"` declaration in
-// `zircon/kernel/vm/vm_object.cc`.
-#[unsafe(no_mangle)]
-#[expect(unused_attributes, reason = "emit LLVM inlinehint for cross-language ThinLTO")]
-#[inline]
-extern "C" fn rust_vm_object_num_children(vmo: &VmObject) -> u32 {
-    vmo.num_children()
-}
-
 /// Kernel unit tests for `VmObject`.
 #[cfg(ktest)]
 #[unittest::suite(name = "vm_object_tests")]
@@ -3530,14 +3329,11 @@ mod tests {
     /// Tests rounding sizes to page boundaries without overflowing.
     #[test]
     fn test_round_size() {
-        unittest::expect_eq!(VmObject::round_size(0).unwrap(), 0);
-        unittest::expect_eq!(VmObject::round_size(1).unwrap(), page::SIZE as u64);
-        unittest::expect_eq!(VmObject::round_size(page::SIZE as u64).unwrap(), page::SIZE as u64);
-        unittest::expect_eq!(
-            VmObject::round_size(page::SIZE as u64 + 1).unwrap(),
-            2 * page::SIZE as u64
-        );
-        unittest::expect_true!(VmObject::round_size(u64::MAX).is_err());
+        expect_eq!(unwrap_ok!(VmObject::round_size(0)), 0);
+        expect_eq!(unwrap_ok!(VmObject::round_size(1)), PAGE_SIZE);
+        expect_eq!(unwrap_ok!(VmObject::round_size(PAGE_SIZE)), PAGE_SIZE);
+        expect_eq!(unwrap_ok!(VmObject::round_size(PAGE_SIZE + 1)), 2 * PAGE_SIZE);
+        expect_true!(VmObject::round_size(u64::MAX).is_err());
     }
 
     /// Tests querying size under the VMO object lock via `VmObjectInterface`.

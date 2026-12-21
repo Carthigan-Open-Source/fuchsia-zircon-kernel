@@ -9,7 +9,7 @@
 
 use core::cell::Cell;
 use core::marker::PhantomData;
-use core::mem::{MaybeUninit, offset_of};
+use core::mem::MaybeUninit;
 use core::ops::Deref;
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicU32, Ordering};
@@ -28,9 +28,9 @@ use crate::kernel::thread::{
     eager_resched_disable, eager_resched_reenable, preempt_disable, preempt_reenable,
 };
 use crate::kernel::types::cpu_num_to_mask;
-use crate::ktrace::{InstantBootTicks, InternedString, complete, intern_string};
+use crate::ktrace::{InstantBootTicks, complete, intern_string};
 use crate::platform_rs::timer::{
-    DurationMonoTicks, InstantMonoTicks, timer_current_mono_ticks, timer_get_ticks_to_time_ratio,
+    DurationMonoTicks, timer_current_mono_ticks, timer_get_ticks_to_time_ratio,
 };
 
 use super::chainlock::{
@@ -53,80 +53,16 @@ fn update_contention_counters(contention_ticks: DurationMonoTicks) {
     CHAINLOCK_CONTENTION_NS_MAX.max(contention_ns);
 }
 
-#[inline]
-fn record_finalized_contention(
-    contention_start_ticks: i64,
-    callsite_info: CallsiteInfo,
-    backoff_count_fn: impl FnOnce() -> u64,
-) {
-    // Note: `get_current_ticks()` returns monotonic ticks (`InstantMonoTicks`), which is
-    // intentionally wrapped here as `InstantBootTicks` to match C++
-    // `ChainLockTransaction::GetCurrentTicks()` / `OnFinalized()`.
-    complete!(
-        "kernel:sched",
-        "lock_spin",
-        InstantBootTicks(contention_start_ticks),
-        "lock_id" => callsite_info.line_number,
-        "lock_class" => callsite_info
-            .label
-            .unwrap_or_else(|| intern_string!("<unnamed>")),
-        "lock_type" => intern_string!("ChainLockTransaction"),
-        "backoff_count" => backoff_count_fn(),
-    );
-    update_contention_counters(DurationMonoTicks(
-        timer_current_mono_ticks().0.saturating_sub(contention_start_ticks),
-    ));
-}
-
-/// FFI entry point called by C++ `ChainLockTransaction::OnFinalized()`.
-///
-/// # Safety
-///
-/// The caller must ensure that `label` is either null or points to a valid, initialized, aligned,
-/// immutable `'static` [`InternedString`] in the `__fxt_interned_string_table` linker section whose
-/// payload is a valid NUL-terminated static string and is never mutated.
-// TODO(https://fxbug.dev/562695392): Remove once remaining C++ `ChainLockTransaction` callers are
-// ported to Rust.
-// SAFETY:
-// - `rust_chainlock_on_finalized` is a globally unique symbol name in the kernel image, declared
-//   only in `zircon/kernel/lib/kconcurrent/chainlock_transaction.cc`.
-// - `InstantMonoTicks` is `#[repr(transparent)]` over `i64` and `InternedString` is
-//   `#[repr(transparent)]` over `*const u8` (matching `fxt::InternedString`'s single `const char*`
-//   field, verified by `static_assert` in `chainlock_transaction.cc`), so the `extern "C"`
-//   signature matches the C++ declaration.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn rust_chainlock_on_finalized(
-    contention_start_ticks: InstantMonoTicks,
-    label: *const InternedString,
-    line_number: u32,
-    backoff_count: u64,
-) {
-    let label = if label.is_null() {
-        None
-    } else {
-        // SAFETY: The null check above guarantees `label` is non-null, and by `# Safety` it
-        // points to a valid, initialized, aligned, immutable `'static` `InternedString` in
-        // `__fxt_interned_string_table`.
-        Some(unsafe { &*label })
-    };
-    record_finalized_contention(
-        contention_start_ticks.0,
-        CallsiteInfo { label, line_number },
-        || backoff_count,
-    );
-}
-
 /// Contention state of a kernel [`ChainLock`]: the mask of CPUs that backed off on the lock and
 /// must be notified when it is released.
 ///
 /// Layout-compatible with C++ `ChainLockTransaction::ContentionState` (`ktl::atomic<cpu_mask_t>`),
-/// which C++ code uses for the same word of the same locks.
+/// which C++ embeds in `Thread` and `WaitQueueBase` for layout compatibility.
 // Safety invariant: every set bit index `b` in `self.0` satisfies
 // `(b as usize) < PerCpu::processor_count()`; bits are set only by
 // `KernelContentionState::add_contender` (`cpu_num_to_mask(curr_cpu_num())`), and cleared to `0`
-// by `take_contenders` or C++ `ChainLockTransaction::ReleaseAndNotify`. The field is private,
-// which is what enforces this: code outside this module can only create an empty state (`INIT` or
-// `Default`) and cannot set bits itself.
+// by `take_contenders`. The field is private, which is what enforces this: code outside this
+// module can only create an empty state (`INIT` or `Default`) and cannot set bits itself.
 #[repr(transparent)]
 #[derive(Debug, Default)]
 pub struct KernelContentionState(AtomicU32);
@@ -188,13 +124,14 @@ pub struct KernelTransactionHooks;
 // - `KernelTransactionHooks::active()` returns the exact pointer most recently passed to
 //   `KernelTransactionHooks::set_active()` on the current CPU via
 //   `PerCpu::get_current().active_cl_transaction()` (or `None` when null).
-// - All kernel transaction state savers ensure interrupts are disabled (`IrqSave`,
-//   `PreemptDisable`, and `EagerReschedDisable` disable interrupts via `arch_interrupt_save()`,
-//   and `NoIrqSave::save_state()` enforces `assert!(ints_disabled())`) and keep interrupts
-//   disabled while a transaction is registered. Because interrupts are disabled on the current CPU
-//   while a transaction is active, neither same-CPU interrupt reentrancy nor cross-CPU thread
-//   migration can occur while registered, ensuring the backing `PerCpu` slot is strictly local to
-//   the current execution context.
+// - Every `StateOption<ChainLockTransaction>` / `StateSaver<ChainLockTransaction>` implementation
+//   (enforced by their `unsafe trait` contracts) ensures interrupts are disabled on the current
+//   CPU while a transaction is registered (`IrqSave`, `PreemptDisable`, and `EagerReschedDisable`
+//   disable interrupts via `arch_interrupt_save()`, and `NoIrqSave::save_state()` enforces
+//   `assert!(ints_disabled())`). Because interrupts are disabled on the current CPU while a
+//   transaction is active, neither same-CPU interrupt reentrancy nor cross-CPU thread migration
+//   can occur while registered, ensuring the backing `PerCpu` slot is strictly local to the
+//   current execution context.
 unsafe impl TransactionHooks for KernelTransactionHooks {
     type ContentionState = KernelContentionState;
     type CallsiteInfo = CallsiteInfo;
@@ -215,18 +152,18 @@ unsafe impl TransactionHooks for KernelTransactionHooks {
     /// The caller must ensure that:
     ///
     /// - Interrupts are disabled on the current CPU (`ints_disabled()`).
-    /// - `transaction` is either `None` or points to a valid, initialized, stack-pinned
-    ///   [`ChainLockTransaction`] owned by the current execution context that remains valid and
-    ///   free of mutable aliases (with interrupts disabled) until cleared or replaced by a
-    ///   subsequent call to `set_active`.
+    /// - `transaction` is either `None` or properly aligned, dereferenceable, and points to a
+    ///   valid, initialized, stack-pinned [`ChainLockTransaction`] owned by the current execution
+    ///   context that remains valid and free of mutable aliases (with interrupts disabled) until
+    ///   cleared or replaced by a subsequent call to `set_active`.
     #[inline(always)]
     unsafe fn set_active(transaction: core::option::Option<NonNull<ChainLockTransaction>>) {
         debug_assert!(ints_disabled(), "ChainLockTransaction accessed with interrupts enabled");
         let ptr = transaction.map_or(core::ptr::null_mut(), NonNull::as_ptr);
         // SAFETY: The caller of `TransactionHooks::set_active` guarantees that interrupts are
-        // disabled on the current CPU and that `transaction` is either `None` or points to a live,
-        // stack-pinned `ChainLockTransaction` without mutable aliases until cleared or replaced by
-        // a subsequent `set_active` call.
+        // disabled on the current CPU and that `transaction` is either `None` or properly aligned,
+        // dereferenceable, and points to a live, initialized, stack-pinned `ChainLockTransaction`
+        // without mutable aliases until cleared or replaced by a subsequent `set_active` call.
         unsafe {
             PerCpu::get_current().set_active_cl_transaction(ptr);
         }
@@ -250,8 +187,9 @@ unsafe impl TransactionHooks for KernelTransactionHooks {
             percpu.active_cl_transaction().is_null(),
             "ChainLockTransaction::register: transaction already active on current CPU"
         );
-        // SAFETY: Interrupts are disabled and the caller guarantees `transaction` points to a live,
-        // stack-pinned `ChainLockTransaction` without mutable aliases while registered.
+        // SAFETY: Interrupts are disabled and the caller guarantees `transaction` is properly
+        // aligned, dereferenceable, and points to a live, initialized, stack-pinned
+        // `ChainLockTransaction` without mutable aliases while registered.
         unsafe {
             percpu.set_active_cl_transaction(transaction.as_ptr());
         }
@@ -289,17 +227,28 @@ unsafe impl TransactionHooks for KernelTransactionHooks {
 
     #[cold]
     #[inline(never)]
-    fn on_finalized(contention_start_ticks: i64, callsite_info: CallsiteInfo) {
-        record_finalized_contention(contention_start_ticks, callsite_info, || {
-            assert!(ints_disabled());
-            let active = ChainLockTransaction::active()
-                .expect("on_finalized called without active transaction");
-            // SAFETY: `ints_disabled()` is asserted above and `active` was obtained from
-            // `ChainLockTransaction::active()`, which by `PerCpu::active_cl_transaction`'s
-            // safety invariant points to a valid, initialized, stack-pinned
-            // `ChainLockTransaction` on the current CPU with no mutable aliases.
-            unsafe { active.as_ref().backoff_count() }
-        });
+    fn on_finalized(
+        transaction: &ChainLockTransaction,
+        contention_start_ticks: i64,
+        callsite_info: CallsiteInfo,
+    ) {
+        // Note: `get_current_ticks()` returns monotonic ticks (`InstantMonoTicks`), which is
+        // intentionally wrapped here as `InstantBootTicks` to match the kernel lock-spin trace
+        // timestamp convention.
+        complete!(
+            "kernel:sched",
+            "lock_spin",
+            InstantBootTicks(contention_start_ticks),
+            "lock_id" => callsite_info.line_number,
+            "lock_class" => callsite_info
+                .label
+                .unwrap_or_else(|| intern_string!("<unnamed>")),
+            "lock_type" => intern_string!("ChainLockTransaction"),
+            "backoff_count" => transaction.backoff_count(),
+        );
+        update_contention_counters(DurationMonoTicks(
+            timer_current_mono_ticks().0.saturating_sub(contention_start_ticks),
+        ));
     }
 
     #[cold]
@@ -406,15 +355,11 @@ fn wait_for_conflict_resolution(transaction: &ChainLockTransaction, percpu: &Per
 }
 
 /// State saver for [`NoIrqSave`].
-#[repr(C)]
-#[derive(Default)]
 pub struct NoIrqSaveStateSaver {
-    // Matches the 1-byte size of the empty C++ struct `StateSaver<StateOptions::NoIrqSave>`.
-    _byte: u8,
     _not_send: PhantomData<*mut ()>,
 }
 
-zr::static_assert!(size_of::<NoIrqSaveStateSaver>() == 1);
+zr::static_assert!(size_of::<NoIrqSaveStateSaver>() == 0);
 zr::static_assert!(align_of::<NoIrqSaveStateSaver>() == 1);
 
 impl NoIrqSaveStateSaver {
@@ -426,25 +371,29 @@ impl NoIrqSaveStateSaver {
     }
 }
 
-impl StateSaver<ChainLockTransaction> for NoIrqSaveStateSaver {
+// SAFETY: `NoIrqSaveStateSaver` is `!Send` and never re-enables interrupts or unregisters
+// `transaction` in `relax` or on drop, so interrupts remain disabled and `transaction` stays
+// registered as active across `relax` and until drop.
+unsafe impl StateSaver<ChainLockTransaction> for NoIrqSaveStateSaver {
     #[inline(always)]
     fn relax(&mut self, transaction: &ChainLockTransaction) {
         Self::relax_cold(transaction);
     }
 }
 
-impl StateOption<ChainLockTransaction> for NoIrqSave {
+// SAFETY: `save_state` asserts `ints_disabled()` in all build configurations before returning
+// `NoIrqSaveStateSaver`, which does not re-enable interrupts while alive.
+unsafe impl StateOption<ChainLockTransaction> for NoIrqSave {
     type Saver = NoIrqSaveStateSaver;
 
     #[inline(always)]
     fn save_state(&self) -> Self::Saver {
         assert!(ints_disabled(), "ChainLockTransaction accessed with interrupts enabled");
-        NoIrqSaveStateSaver { _byte: 0, _not_send: PhantomData }
+        NoIrqSaveStateSaver { _not_send: PhantomData }
     }
 }
 
 /// State saver for [`IrqSave`].
-#[repr(C)]
 pub struct IrqSaveStateSaver {
     // Safety invariant: Holds the interrupt state saved when interrupts were disabled by this
     // saver (or most recently re-saved after `relax`).
@@ -509,14 +458,20 @@ impl Drop for IrqSaveStateSaver {
     }
 }
 
-impl StateSaver<ChainLockTransaction> for IrqSaveStateSaver {
+// SAFETY: `IrqSaveStateSaver` is `!Send` and only restores interrupts on `Drop` or inside
+// `relax_cold`, where it unregisters `transaction` before `arch_interrupt_restore` and disables
+// interrupts via `arch_interrupt_save` before re-registering `transaction`, returning with
+// interrupts disabled and `transaction` active.
+unsafe impl StateSaver<ChainLockTransaction> for IrqSaveStateSaver {
     #[inline(always)]
     fn relax(&mut self, transaction: &ChainLockTransaction) {
         self.interrupt_state = Self::relax_cold(self.interrupt_state, transaction);
     }
 }
 
-impl StateOption<ChainLockTransaction> for IrqSave {
+// SAFETY: `IrqSaveStateSaver::new()` disables interrupts via `arch_interrupt_save()` and keeps
+// them disabled until drop (except while `transaction` is unregistered inside `relax`).
+unsafe impl StateOption<ChainLockTransaction> for IrqSave {
     type Saver = IrqSaveStateSaver;
 
     #[inline(always)]
@@ -526,7 +481,6 @@ impl StateOption<ChainLockTransaction> for IrqSave {
 }
 
 /// State saver for [`PreemptDisable`].
-#[repr(C)]
 pub struct PreemptDisableStateSaver {
     // Safety invariant: `self` is `!Send` (via `_not_send`), owns one still-unmatched
     // `preempt_disable()` on the creating thread (never minting a `PreemptDisabledToken`), and
@@ -616,7 +570,12 @@ impl Drop for PreemptDisableStateSaver {
     }
 }
 
-impl StateSaver<ChainLockTransaction> for PreemptDisableStateSaver {
+// SAFETY: `PreemptDisableStateSaver` is `!Send` and only restores interrupts and preemption on
+// `Drop` or inside `relax_cold`, where it unregisters `transaction` before
+// `arch_interrupt_restore` / `preempt_reenable` and re-disables preemption and interrupts via
+// `preempt_disable` / `arch_interrupt_save` before re-registering `transaction`, returning with
+// interrupts disabled and `transaction` active.
+unsafe impl StateSaver<ChainLockTransaction> for PreemptDisableStateSaver {
     #[inline(always)]
     fn relax(&mut self, transaction: &ChainLockTransaction) {
         // SAFETY: By `PreemptDisableStateSaver`'s safety invariant, `self` is `!Send` on the
@@ -628,7 +587,10 @@ impl StateSaver<ChainLockTransaction> for PreemptDisableStateSaver {
     }
 }
 
-impl StateOption<ChainLockTransaction> for PreemptDisable {
+// SAFETY: `PreemptDisableStateSaver::new()` disables preemption and interrupts via
+// `arch_interrupt_save()` and keeps interrupts disabled until drop (except while `transaction` is
+// unregistered inside `relax`).
+unsafe impl StateOption<ChainLockTransaction> for PreemptDisable {
     type Saver = PreemptDisableStateSaver;
 
     #[inline(always)]
@@ -638,7 +600,6 @@ impl StateOption<ChainLockTransaction> for PreemptDisable {
 }
 
 /// State saver for [`EagerReschedDisable`].
-#[repr(C)]
 pub struct EagerReschedDisableStateSaver {
     // Safety invariant: `self` is `!Send` (via `_not_send`), owns one still-unmatched
     // `eager_resched_disable()` on the creating thread (never minting a `PreemptDisabledToken`),
@@ -732,7 +693,12 @@ impl Drop for EagerReschedDisableStateSaver {
     }
 }
 
-impl StateSaver<ChainLockTransaction> for EagerReschedDisableStateSaver {
+// SAFETY: `EagerReschedDisableStateSaver` is `!Send` and only restores interrupts and eager
+// rescheduling on `Drop` or inside `relax_cold`, where it unregisters `transaction` before
+// `arch_interrupt_restore` / `eager_resched_reenable` and re-disables eager rescheduling and
+// interrupts via `eager_resched_disable` / `arch_interrupt_save` before re-registering
+// `transaction`, returning with interrupts disabled and `transaction` active.
+unsafe impl StateSaver<ChainLockTransaction> for EagerReschedDisableStateSaver {
     #[inline(always)]
     fn relax(&mut self, transaction: &ChainLockTransaction) {
         // SAFETY: By `EagerReschedDisableStateSaver`'s safety invariant, `self` is `!Send` on the
@@ -744,7 +710,10 @@ impl StateSaver<ChainLockTransaction> for EagerReschedDisableStateSaver {
     }
 }
 
-impl StateOption<ChainLockTransaction> for EagerReschedDisable {
+// SAFETY: `EagerReschedDisableStateSaver::new()` disables eager rescheduling and interrupts via
+// `arch_interrupt_save()` and keeps interrupts disabled until drop (except while `transaction` is
+// unregistered inside `relax`).
+unsafe impl StateOption<ChainLockTransaction> for EagerReschedDisable {
     type Saver = EagerReschedDisableStateSaver;
 
     #[inline(always)]
@@ -755,16 +724,15 @@ impl StateOption<ChainLockTransaction> for EagerReschedDisable {
 
 /// Scoped guard that saves state, starts and finalizes a [`ChainLockTransaction`], and acquires a
 /// single [`ChainLock`].
-#[repr(C)]
 pub struct SingleChainLockGuard<'a, O: StateOption<ChainLockTransaction>> {
     // The order of construction/destruction of these members is important. State must be saved
     // before starting the transaction and the transaction must be started before acquiring the
     // lock with the guard. Likewise, the guard needs to be released before completing the
     // transaction and the transaction needs to be completed before restoring state.
     //
-    // We use `ManuallyDrop` so that the struct field layout matches C++ (`state_saver_`,
-    // `transaction_`, `guard_`) while `SingleChainLockScope::drop` explicitly destroys them in
-    // reverse order (`guard`, `transaction`, `state_saver`).
+    // We use `ManuallyDrop` so `SingleChainLockScope::drop` can explicitly destroy them in reverse
+    // order (`guard`, `transaction`, `state_saver`) via raw field projections without forming a
+    // `&mut Self` covering `transaction` while it is registered in `PerCpu::active_cl_transaction`.
     //
     // Safety invariant: Once initialized via `new_in_place`, all fields remain initialized and the
     // struct remains pinned in place until `SingleChainLockScope::drop` drops `guard`,
@@ -774,9 +742,6 @@ pub struct SingleChainLockGuard<'a, O: StateOption<ChainLockTransaction>> {
     guard: core::mem::ManuallyDrop<ChainLockGuard<'a>>,
     token: ChainLockTransactionToken,
 }
-
-zr::static_assert!(offset_of!(SingleChainLockGuard<'static, IrqSave>, state_saver) == 0);
-zr::static_assert!(offset_of!(SingleChainLockGuard<'static, IrqSave>, transaction) == 8);
 
 impl<'a, O: StateOption<ChainLockTransaction>> SingleChainLockGuard<'a, O> {
     /// Initializes a [`SingleChainLockGuard`] in-place in `slot` and returns a
@@ -800,6 +765,9 @@ impl<'a, O: StateOption<ChainLockTransaction>> SingleChainLockGuard<'a, O> {
 
         let base_ptr = slot.as_mut_ptr();
         // SAFETY:
+        // - By `O: StateOption<ChainLockTransaction>`'s `# Safety` contract, `option.save_state()`
+        //   established `ints_disabled()` and `state_saver` keeps interrupts disabled until
+        //   `SingleChainLockScope::drop` drops `state_saver` after `transaction.unregister()`.
         // - `base_ptr` is derived from `slot: &'slot mut MaybeUninit<Self>`, so it is non-null,
         //   properly aligned, and valid for writes to all fields of `Self`.
         // - `state_saver` and `transaction` are written into their pinned locations in `slot`
@@ -856,12 +824,6 @@ impl<'a, O: StateOption<ChainLockTransaction>> SingleChainLockGuard<'a, O> {
     pub fn transaction(&self) -> &ChainLockTransaction {
         &self.transaction
     }
-
-    /// Returns a reference to the underlying [`ChainLockGuard`].
-    #[inline(always)]
-    pub fn guard(&self) -> &ChainLockGuard<'a> {
-        &self.guard
-    }
 }
 
 /// RAII scope handle returned by [`SingleChainLockGuard::new_in_place`].
@@ -895,17 +857,22 @@ impl<'slot, 'a, O: StateOption<ChainLockTransaction>> Drop for SingleChainLockSc
         // SAFETY:
         // - By `SingleChainLockScope` and `SingleChainLockGuard`'s safety invariants, each
         //   `ManuallyDrop` field at `base_ptr` was initialized in `new_in_place` and has not yet
-        //   been dropped.
-        // - We drop the fields in reverse construction order (`guard`, then `transaction`, then
-        //   `state_saver`) by projecting directly from `base_ptr`:
-        //   1. Dropping `(*base_ptr).guard` projects only to the disjoint `guard` field, avoiding
-        //      any `&mut` reference covering `(*base_ptr).transaction` while `ChainLockGuard::drop`
-        //      accesses `transaction` via `PerCpu::active_cl_transaction`.
-        //   2. Dropping `(*base_ptr).transaction` runs after `guard` is dropped while interrupts
-        //      remain disabled via `state_saver`; `ChainLockTransaction::drop` clears
-        //      `PerCpu::active_cl_transaction` without dereferencing the old pointer.
-        //   3. Dropping `(*base_ptr).state_saver` runs after `transaction` has been unregistered
-        //      and dropped, safely restoring interrupt and preemption state.
+        //   been released, unregistered, or dropped.
+        // - We tear down the fields in reverse construction order (`guard`, then `transaction`,
+        //   then `state_saver`) by projecting directly from `base_ptr`:
+        //   1. `(*base_ptr).guard.release()` projects only to the disjoint `guard` field, avoiding
+        //      any `&mut` reference covering `(*base_ptr).transaction` while releasing the lock
+        //      reads `PerCpu::active_cl_transaction`. `ChainLockGuard` has no drop glue beyond
+        //      releasing the held lock.
+        //   2. `(*base_ptr).transaction.unregister()` runs via a shared `&ChainLockTransaction`
+        //      projection (avoiding forming `&mut ChainLockTransaction` while it is registered)
+        //      after `guard` is released and while interrupts remain disabled via `state_saver`.
+        //      `(*base_ptr).transaction` is the active transaction registered in `new_in_place`,
+        //      and because `self` is being dropped, no references to `token` remain and no
+        //      `ChainLockTransactionToken` for it can be used afterward, discharging
+        //      `unregister`'s `# Safety` contract. `ChainLockTransaction` has no other drop glue.
+        //   3. `ManuallyDrop::drop(&mut (*base_ptr).state_saver)` runs after `transaction` has
+        //      been unregistered, safely restoring interrupt and preemption state.
         unsafe {
             (*base_ptr).guard.release();
             (*base_ptr).transaction.unregister();
@@ -1074,7 +1041,7 @@ mod tests {
     use crate::arch_rs::InterruptDisableGuard;
     use crate::kconcurrent::{
         EAGER_RESCHED_DISABLE_AND_IRQ_SAVE_OPTION, IRQ_SAVE_OPTION, NO_IRQ_SAVE_OPTION,
-        PREEMPT_DISABLE_AND_IRQ_SAVE_OPTION, SavedState, acquire_both_or_backoff, clt_tag,
+        PREEMPT_DISABLE_AND_IRQ_SAVE_OPTION, acquire_both_or_backoff, clt_tag,
     };
     use crate::kernel::mp::{MpIpiTarget, get_online_mask, sync_exec};
     use crate::kernel::thread::{eager_resched_disable_count, preempt_disable_count};
@@ -1084,11 +1051,7 @@ mod tests {
     fn layout_and_token_generator() {
         expect_eq!(size_of::<ChainLock>(), 16);
         expect_eq!(align_of::<ChainLock>(), 8);
-        expect_eq!(size_of::<ChainLockGuard<'_>>(), 16);
-        expect_eq!(align_of::<ChainLockGuard<'_>>(), 8);
-        expect_eq!(size_of::<SavedState>(), 16);
-        expect_eq!(align_of::<SavedState>(), 8);
-        expect_eq!(size_of::<NoIrqSaveStateSaver>(), 1);
+        expect_eq!(size_of::<NoIrqSaveStateSaver>(), 0);
         expect_eq!(size_of::<IrqSaveStateSaver>(), size_of::<InterruptSavedState>());
         expect_eq!(size_of::<PreemptDisableStateSaver>(), size_of::<InterruptSavedState>());
         expect_eq!(size_of::<EagerReschedDisableStateSaver>(), size_of::<InterruptSavedState>());
@@ -1440,7 +1403,11 @@ mod tests {
             relaxed: &'a Cell<bool>,
         }
 
-        impl<'a> StateSaver<ChainLockTransaction> for SimulatedOwnerSaver<'a> {
+        // SAFETY: Interrupts remain disabled while temporarily switching to `owner_tx` and back to
+        // `transaction`, and the subsequent `self.inner.relax(transaction)` delegates to
+        // `IrqSaveStateSaver`, which unregisters before restoring interrupts and re-disables
+        // interrupts before re-registering `transaction`.
+        unsafe impl<'a> StateSaver<ChainLockTransaction> for SimulatedOwnerSaver<'a> {
             fn relax(&mut self, transaction: &ChainLockTransaction) {
                 // Verify that `record_backoff_or_retry` latched the current CPU's non-zero
                 // `chain_lock_conflict_id`.
@@ -1478,7 +1445,10 @@ mod tests {
             }
         }
 
-        impl<'a> StateOption<ChainLockTransaction> for SimulatedOwnerOption<'a> {
+        // SAFETY: `save_state` initializes `inner` via `IrqSaveStateSaver::new()`, disabling
+        // interrupts and keeping them disabled until `SimulatedOwnerSaver` drops (except while
+        // `transaction` is unregistered inside `self.inner.relax`).
+        unsafe impl<'a> StateOption<ChainLockTransaction> for SimulatedOwnerOption<'a> {
             type Saver = SimulatedOwnerSaver<'a>;
 
             fn save_state(&self) -> Self::Saver {

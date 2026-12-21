@@ -76,7 +76,7 @@ mod intensive_thread_tests {
             }
 
             SHARED.store(current_get().addr(), Ordering::Relaxed);
-            if rng.random_ratio(1, 5) {
+            if rng.random_range(0u32..5) == 0 {
                 r#yield();
             }
 
@@ -84,7 +84,7 @@ mod intensive_thread_tests {
 
             // SAFETY: The current thread acquired `m` above.
             unsafe { <Mutex as LockPolicy<Mutex>>::release(m, &mut ()) };
-            if rng.random_ratio(1, 5) {
+            if rng.random_range(0u32..5) == 0 {
                 r#yield();
             }
         }

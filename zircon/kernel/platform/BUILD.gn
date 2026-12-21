@@ -12,6 +12,7 @@ source_set("platform") {
 
   sources = [
     "debug_ffi.cc",
+    "debug_ffi.h",
     "power_ffi.cc",
   ]
   deps = [
@@ -22,7 +23,6 @@ source_set("platform") {
     "//zircon/kernel/dev/pdev/hw_watchdog",
     "//zircon/kernel/lib/code-patching:headers",
     "//zircon/kernel/lib/console",
-    "//zircon/kernel/lib/counters",
     "//zircon/kernel/lib/crashlog",
     "//zircon/kernel/lib/debuglog",
     "//zircon/kernel/lib/ktl",

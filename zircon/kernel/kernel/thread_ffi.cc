@@ -32,6 +32,7 @@ static_assert(THREAD_FLAG_FREE_STRUCT == 1 << 1);
 static_assert(THREAD_FLAG_IDLE == 1 << 2);
 static_assert(THREAD_FLAG_VCPU == 1 << 3);
 static_assert(THREAD_FLAG_RESTRICTED_KICK_PENDING == 1 << 4);
+static_assert(THREAD_FLAG_HAS_MIGRATE_FN == 1 << 5);
 
 static_assert(THREAD_SIGNAL_KILL == 1 << 0);
 static_assert(THREAD_SIGNAL_SUSPEND == 1 << 1);

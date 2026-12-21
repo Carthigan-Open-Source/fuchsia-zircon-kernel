@@ -977,8 +977,7 @@ pub unsafe fn current_exit(retcode: i32) -> ! {
             // SAFETY: `guard` holds `current_thread`'s lock in the active, finalized
             // `ChainLockTransaction` (`guard.token()`), and the current scheduler's lock is held.
             unsafe {
-                let ss =
-                    (*current_thread).scheduler_state.get().cast::<scheduler::SchedulerState>();
+                let ss = Thread::scheduler_state_raw(current_thread);
                 (*ss).state = ThreadStateKind::Death;
             }
         });

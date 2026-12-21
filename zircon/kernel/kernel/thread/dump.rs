@@ -430,8 +430,9 @@ unsafe fn dump_thread_raw(t: *const Thread, match_owner: Option<&CStr>, full_dum
     let tname_bytes = tname.as_bytes();
 
     // SAFETY: `t` points to a valid, live, initialized `Thread` per the caller; projecting
-    // `scheduler_state` via raw pointer avoids forming a whole-struct `&SchedulerState`.
-    let ss = unsafe { (*t).scheduler_state.get().cast::<scheduler::SchedulerState>() };
+    // `scheduler_state` via raw pointer avoids forming a whole-struct `&Thread` or
+    // `&SchedulerState`.
+    let ss = unsafe { Thread::scheduler_state_raw(t) };
     debug_assert!(!ss.is_null() && ss.is_aligned());
     // SAFETY: Reading `state` as a raw `u8` avoids enum discriminant UB if `t` is corrupted during
     // a panic dump.

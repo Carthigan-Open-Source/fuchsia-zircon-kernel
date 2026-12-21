@@ -4,134 +4,76 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
+#include "debug_ffi.h"
+
 #include <lib/page/size.h>
 #include <lib/uart/all.h>
 #include <lib/uart/null.h>
+#include <lib/uart/sync.h>
 #include <lib/uart/uart.h>
 #include <lib/zbi-format/driver-config.h>
 #include <lib/zircon-internal/thread_annotations.h>
-#include <stdio.h>
+#include <stddef.h>
+#include <stdint.h>
 #include <string-file.h>
+#include <zircon/assert.h>
 
-#include <cassert>
-#include <type_traits>
-
-#include <arch/arch_interrupt.h>
-#include <kernel/event.h>
 #include <kernel/ffi.h>
-#include <kernel/lockdep.h>
-#include <kernel/spinlock.h>
 #include <ktl/optional.h>
 #include <ktl/type_traits.h>
-#include <lockdep/guard.h>
 #include <platform/uart.h>
-
-extern "C" {
-
-bool rust_uart_is_tx_irq_enabled();
-void rust_uart_irq_provider_set_interrupts_enabled(uint32_t irq_num, bool enabled);
-bool rust_uart_rx_queue_full();
-void rust_uart_rx_queue_write_char(uint8_t c);
-
-enum class UartDriverKind : uint32_t {
-  kNull = 0,
-  kMmio = 1,
-  kPio = 2,
-};
-
-struct UartDriverInfo {
-  UartDriverKind kind;
-  uint32_t irq;
-  bool has_simple_cfg;
-  uint32_t cfg_flags;
-  size_t io_base;
-  size_t io_size;
-};
-
-static_assert(sizeof(UartDriverKind) == 4);
-static_assert(alignof(UartDriverKind) == 4);
-static_assert(sizeof(UartDriverInfo) == 32);
-static_assert(alignof(UartDriverInfo) == 8);
-
-bool cpp_uart_enabled();
-void cpp_uart_set_driver(const void* serial);
-size_t cpp_uart_unparse(char* buf, size_t len);
-void cpp_uart_get_driver_info(UartDriverInfo* out);
-void cpp_uart_init_interrupt(uint32_t uart_irq);
-void cpp_uart_interrupt();
-void cpp_uart_enable_rx_interrupt();
-bool cpp_uart_tx_drained(bool lockless);
-void cpp_uart_prepare_for_suspend();
-void cpp_uart_wakeup_from_suspend();
-bool cpp_uart_read(uint8_t* out_c);
-void cpp_uart_write(const char* str, size_t len, bool blocking);
-void cpp_uart_pputc(char c);
-
-}  // extern "C"
 
 namespace {
 
-// No locks will be acquired.
-struct NullLockPolicy {};
+struct UartVoidCallback {
+  void (*fn)(void*);
+  void* target;
+};
 
-template <typename LockPolicy, typename Guard>
-using GuardSelector =
-    std::conditional_t<std::is_same_v<LockPolicy, NullLockPolicy>, NullGuard, Guard>;
+struct UartRxCallbacks {
+  uint8_t (*read_char)(void*);
+  void (*disable_rx)(void*);
+  void* target;
+};
 
-// Implements SyncPolicy as defined in <lib/uart/sync.h>
-struct UartSyncPolicy {
-  // While tempting, do *not* use a templated `using` statement here.  In some
-  // places in code, we will need to deduce (via argument passing) what
-  // `MemberOf` is.  Attempting to do this when we declare lock as a using alias
-  // is not going to work in this situation.  The deduction is going to execute
-  // against the underlying type, not the `using` statement.  So the final type
-  // (in this case, a LockDep instance) would need to be a template with exactly
-  // one argument which is identical to MemberOf.  In the case of LockDep locks,
-  // this is *not* the case.
-  //
-  // Declaring this as a single-argument templated struct with no members which
-  // inherits from the underlying LockDep type works around this issue.  Guards
-  // and other things will auto-upcast to the proper underlying LockDep type,
-  // and the only constructor needed/supported is the default constructor, so we
-  // don't need to write a forwarding constructor to the underlying type.
-  template <typename MemberOf>
-  struct Lock : public DECLARE_SPINLOCK_WITH_TYPE(MemberOf, MonitoredSpinLock) {};
+extern "C" {
 
-  template <typename LockPolicy>
-  using Guard = GuardSelector<LockPolicy, Guard<MonitoredSpinLock, LockPolicy>>;
+static void InvokeVoidCallback(void* ctx) {
+  auto* cb = static_cast<UartVoidCallback*>(ctx);
+  cb->fn(cb->target);
+}
 
-  class Waiter {
-   public:
-    enum class Blocking {
-      // `Wait` is allowed to block callers, e.g. wait on an event.
-      kYes,
-      // `Wait` is not allowed to block callers, should spin instead.
-      kNo,
-    };
+static uint8_t InvokeRxReadChar(void* ctx) {
+  auto* cbs = static_cast<UartRxCallbacks*>(ctx);
+  return cbs->read_char(cbs->target);
+}
 
+static void InvokeRxDisable(void* ctx) {
+  auto* cbs = static_cast<UartRxCallbacks*>(ctx);
+  cbs->disable_rx(cbs->target);
+}
+
+}  // extern "C"
+
+// Implements SyncPolicy as defined in <lib/uart/sync.h>.
+//
+// The actual MonitoredSpinLock and AutounsignalEvent live in Rust (`UartSync` in debug.rs).
+// Rust acquires and releases the spinlock around each `cpp_uart_*` call (or inside the
+// `rust_uart_{rx,tx}_irq` callbacks), so the C++ lock and guard are no-ops inherited from
+// `uart::UnsynchronizedPolicy`, and `Waiter::Wait` delegates back to Rust so it can temporarily
+// drop its pinned lock guard via `call_unlocked`.
+struct UartSyncPolicy : public uart::UnsynchronizedPolicy {
+  struct Waiter {
     template <typename Guard, typename T>
-    void Wait(Guard& guard, T&& enable_tx_interrupt, Blocking blocking) TA_REQ(guard) {
-      if (blocking == Blocking::kYes && rust_uart_is_tx_irq_enabled()) {
-        enable_tx_interrupt();
-        guard.CallUnlocked([this]() { tx_fifo_not_full_.Wait(); });
-      } else {
-        // Drop the spinlock while spinning.
-        guard.CallUnlocked([]() { arch::Yield(); });
-      }
+    void Wait(Guard& guard, T&& enable_tx_interrupt, void* guard_ctx, bool blocking) TA_REQ(guard) {
+      using Fn = ktl::remove_reference_t<T>;
+      UartVoidCallback cb{
+          .fn = +[](void* ctx) { (*static_cast<Fn*>(ctx))(); },
+          .target = &enable_tx_interrupt,
+      };
+      rust_uart_tx_wait(guard_ctx, InvokeVoidCallback, &cb, blocking);
     }
-
-    void Wake() { tx_fifo_not_full_.Signal(); }
-
-   private:
-    AutounsignalEvent tx_fifo_not_full_{true};
   };
-
-  using DefaultLockPolicy = NullLockPolicy;
-
-  template <typename LockType>
-  static void AssertHeld(LockType& lock) TA_ASSERT(lock) TA_ASSERT(lock.lock()) {
-    lock.lock().AssertHeld();
-  }
 };
 
 class KernelIrqProvider {
@@ -202,95 +144,71 @@ void InitUartInterrupt(uint32_t uart_irq) {
 
 void HandleUartInterrupt() {
   static constexpr auto rx_irq_handler = [](auto& rx_interrupt) {
-    // This check needs to be performed under a lock, such that we prevent operation
-    // interleaving that would leave us in a blocked state.
-    //
-    // E.g.
-    // Assume a simple MT scenario with one reader R and one writer R:
-    //
-    // * W: Observes the buffer is full.
-    // * R: Reads a character. The buffer is now empty.
-    // * R: Unmasks RX.
-    // * W: Masks RX.
-    //
-    //  At this point, we have an empty buffer and RX interrupts are masked -
-    //  we're stuck! Thus, to avoid this, we acquire the spinlock before
-    //  checking if the buffer is full, and release after (conditionally)
-    //  masking RX interrupts. By pairing this with the acquisition of the
-    //  same lock around unmasking RX interrupts, we prevent the writer above
-    //  from being interrupted by a read-and-unmask.
-    uint8_t c;
-    {
-      Guard<MonitoredSpinLock, NoIrqSave> lock(&rx_interrupt.lock(), SOURCE_TAG);
-      if (rust_uart_rx_queue_full()) {
-        // disables RX interrupts.
-        rx_interrupt.DisableInterrupt();
-        return;
-      }
-      c = static_cast<uint8_t>(rx_interrupt.ReadChar());
-    }
-    rust_uart_rx_queue_write_char(c);
+    using RxInt = ktl::remove_reference_t<decltype(rx_interrupt)>;
+    UartRxCallbacks cbs{
+        .read_char = +[](void* ctx) -> uint8_t {
+          auto& rx_int = *static_cast<RxInt*>(ctx);
+          UartSyncPolicy::AssertHeld(rx_int.lock());
+          return static_cast<uint8_t>(rx_int.ReadChar());
+        },
+        .disable_rx = +[](void* ctx) {
+          auto& rx_int = *static_cast<RxInt*>(ctx);
+          UartSyncPolicy::AssertHeld(rx_int.lock());
+          rx_int.DisableInterrupt();
+        },
+        .target = &rx_interrupt,
+    };
+    rust_uart_rx_irq(&cbs, InvokeRxReadChar, InvokeRxDisable);
   };
 
   static constexpr auto tx_irq_handler = [](auto& tx_interrupt) {
-    // Mask the TX interrupt before signalling any blocked thread as there may
-    // be a race between masking TX here below and unmasking by the blocked
-    // thread.
-    {
-      Guard<MonitoredSpinLock, NoIrqSave> lock(&tx_interrupt.lock(), SOURCE_TAG);
-      tx_interrupt.DisableInterrupt();
-    }
-
-    // Do not signal the event while holding the sync capability, this could lead
-    // to invalid lock dependencies.
-    tx_interrupt.Notify();
+    using TxInt = ktl::remove_reference_t<decltype(tx_interrupt)>;
+    UartVoidCallback cb{
+        .fn = +[](void* ctx) {
+          auto& tx_int = *static_cast<TxInt*>(ctx);
+          UartSyncPolicy::AssertHeld(tx_int.lock());
+          tx_int.DisableInterrupt();
+        },
+        .target = &tx_interrupt,
+    };
+    rust_uart_tx_irq(&cb, InvokeVoidCallback);
   };
 
   gUart.Visit([](auto& driver) { driver.Interrupt(tx_irq_handler, rx_irq_handler); });
 }
 
 void EnableUartRxInterrupt() {
-  gUart.Visit([](auto& driver) { driver.template EnableRxInterrupt<IrqSave>(); });
+  gUart.Visit([](auto& driver) { driver.EnableRxInterrupt(); });
 }
 
-bool IsUartTxDrained(bool lockless) {
+bool IsUartTxDrained() {
   bool drained = true;
-  gUart.Visit([&drained, lockless](auto& driver) {
-    // Once a panic has started, the panicking CPU or a halted secondary CPU may
-    // already hold `gUart`'s spinlock. Bypass it via `DefaultLockPolicy`
-    // (`NullLockPolicy`), matching `WriteUartPanicChar`, since `TxDrained` only
-    // performs a read-only status register read.
-    drained = lockless ? driver.TxDrained() : driver.template TxDrained<IrqSave>();
-  });
+  gUart.Visit([&drained](auto& driver) { drained = driver.TxDrained(); });
   return drained;
 }
 
 void PrepareUartForSuspend() {
-  gUart.Visit([](auto& driver) { driver.template PrepareForSuspend<IrqSave>(); });
+  gUart.Visit([](auto& driver) { driver.PrepareForSuspend(); });
 }
 
 void WakeupUartFromSuspend() {
-  gUart.Visit([](auto& driver) { driver.template WakeupFromSuspend<IrqSave>(); });
+  gUart.Visit([](auto& driver) { driver.WakeupFromSuspend(); });
 }
 
 bool ReadUartChar(uint8_t* out_c) {
-  ktl::optional<char> read;
+  ktl::optional<uint8_t> read;
   gUart.Visit([&](auto& driver) { read = driver.Read(); });
   if (read) {
-    *out_c = static_cast<uint8_t>(*read);
+    *out_c = *read;
     return true;
   }
   return false;
 }
 
-void WriteUart(const char* str, size_t len, bool blocking) {
-  const auto mode =
-      blocking ? UartSyncPolicy::Waiter::Blocking::kYes : UartSyncPolicy::Waiter::Blocking::kNo;
-  gUart.Visit([str, len, mode](auto& driver) { driver.template Write<IrqSave>({str, len}, mode); });
-}
-
-void WriteUartPanicChar(char c) {
-  gUart.Visit([c](auto& driver) { driver.Write({&c, 1}, UartSyncPolicy::Waiter::Blocking::kNo); });
+void WriteUart(const char* str, size_t len, void* guard_ctx, bool blocking) {
+  gUart.Visit([str, len, guard_ctx, blocking](auto& driver) {
+    driver.Write({str, len}, guard_ctx, blocking);
+  });
 }
 
 }  // namespace
@@ -314,7 +232,7 @@ FFI_ALWAYS_INLINE void cpp_uart_interrupt() { HandleUartInterrupt(); }
 
 FFI_ALWAYS_INLINE void cpp_uart_enable_rx_interrupt() { EnableUartRxInterrupt(); }
 
-FFI_ALWAYS_INLINE bool cpp_uart_tx_drained(bool lockless) { return IsUartTxDrained(lockless); }
+FFI_ALWAYS_INLINE bool cpp_uart_tx_drained() { return IsUartTxDrained(); }
 
 FFI_ALWAYS_INLINE void cpp_uart_prepare_for_suspend() { PrepareUartForSuspend(); }
 
@@ -322,10 +240,8 @@ FFI_ALWAYS_INLINE void cpp_uart_wakeup_from_suspend() { WakeupUartFromSuspend();
 
 FFI_ALWAYS_INLINE bool cpp_uart_read(uint8_t* out_c) { return ReadUartChar(out_c); }
 
-FFI_ALWAYS_INLINE void cpp_uart_write(const char* str, size_t len, bool blocking) {
-  WriteUart(str, len, blocking);
+FFI_ALWAYS_INLINE void cpp_uart_write(const char* str, size_t len, void* guard_ctx, bool blocking) {
+  WriteUart(str, len, guard_ctx, blocking);
 }
-
-FFI_ALWAYS_INLINE void cpp_uart_pputc(char c) { WriteUartPanicChar(c); }
 
 }  // extern "C"

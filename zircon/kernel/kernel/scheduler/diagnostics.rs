@@ -4,15 +4,13 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-use super::profile::{SchedDiscipline, SchedulerState};
+use super::profile::{EffectiveProfile, RunQueueKind, SchedDiscipline, SchedulerState};
 use super::{
-    QueueLockBusy, QueueLockGuard, QueueLockIrqSaveGuard, RawFileWriter, SchedDuration, SchedTime,
-    SchedUtilization, SchedWeight, Scheduler, cpu_stats_get, peek_is_idle, scheduler_get,
-    thread_get_lock, thread_name,
+    QueueLockBusy, QueueLockGuard, RawFileWriter, SchedDuration, SchedTime, SchedUtilization,
+    SchedWeight, Scheduler, peek_is_idle, thread_name,
 };
 use crate::kconcurrent::{
-    AllowFinalized, ChainLockTransaction, DONE, NO_IRQ_SAVE_OPTION, RecordBackoff,
-    TransactionResult, clt_tag,
+    ChainLockTransaction, DONE, NO_IRQ_SAVE_OPTION, TransactionResult, clt_tag,
 };
 use crate::kernel::percpu::PerCpu;
 use crate::kernel::stats::CpuStats;
@@ -20,22 +18,13 @@ use crate::kernel::thread::Thread;
 use crate::kernel::types::cpu_num_t as CpuNum;
 use crate::platform_rs::timer::DurationBoot;
 use core::fmt::Write;
-use core::mem::MaybeUninit;
 use fbl::NameArray;
 use zx_types::ZX_MAX_NAME_LEN;
 
 /// Returns the CPU stats for the given CPU number, forward projected to account for idle or
 /// normalized busy time elapsed since the last relevant state change.
 pub fn get_projected_cpu_stats(cpu_num: CpuNum) -> CpuStats {
-    assert!((cpu_num as usize) < PerCpu::processor_count());
-    let mut stats = MaybeUninit::uninit();
-    // SAFETY: `cpu_num` is bounds-checked to be in `0..PerCpu::processor_count()`, `queue_lock_`
-    // is not held by this (safe, public) entry point, and `stats.as_mut_ptr()` is a valid stack
-    // pointer to uninitialized storage that `project_cpu_stats` fully initializes.
-    unsafe {
-        Scheduler::project_cpu_stats(cpu_num, stats.as_mut_ptr());
-        stats.assume_init()
-    }
+    Scheduler::project_cpu_stats(cpu_num)
 }
 
 impl Scheduler {
@@ -44,152 +33,98 @@ impl Scheduler {
     /// version (which is gated on a default-off build option) is preferred.
     ///
     /// # Safety
-    /// The caller must ensure that `queue_lock_` is held and that a
-    /// `ChainLockTransaction` is active on the current CPU (the C++ equivalent of
-    /// holding the `chainlock_transaction_token` capability).
+    ///
+    /// The caller must ensure that, for the duration of the call:
+    ///
+    /// - `self`'s `queue_lock_` is held on the current CPU (keeping `self`'s run queues and
+    ///   `active_thread` stable, every queued or active [`Thread`] live and initialized, and all
+    ///   concurrent writers of their `ThreadProfile` and `SchedulerQueueState` excluded).
+    /// - No live `&mut` reference aliases `self.state` (including its run queues and
+    ///   `active_thread`), or any queued or active [`Thread`] (including its `ThreadProfile`,
+    ///   `SchedulerState`, or `SchedulerQueueState` / `run_queue_node`).
     pub unsafe fn validate_invariants_unconditional(&self) {
-        let observe_fair_thread = |t: *const Thread| {
-            // SAFETY: `t` is associated with this scheduler and `queue_lock_` excludes profile
-            // writers; `profile_ref` borrows only `profile` without forming `&SchedulerState`.
-            let discipline = unsafe {
-                SchedulerState::profile_ref(Thread::scheduler_state_raw(t))
-                    .effective_profile()
-                    .discipline()
-            };
+        let validate_thread_profile = |t: *const Thread, expected_queue: Option<RunQueueKind>| {
+            // Holding `queue_lock_` excludes all writers of `profile` for every thread active in
+            // or queued on this scheduler, so exact profile consistency and run-queue placement
+            // can be checked unconditionally without acquiring `t`'s lock.
+            //
+            // SAFETY: `t` is a valid, live, initialized `Thread` associated with `self`, and
+            // `queue_lock_` excludes concurrent writers of `profile`; the caller guarantees no
+            // live `&mut` aliases `t`, `SchedulerState`, or `ThreadProfile`. `profile_ref` borrows
+            // only `profile` without forming `&SchedulerState`.
+            let profile = unsafe { SchedulerState::profile_ref(Thread::scheduler_state_raw(t)) };
+            let ep = profile.effective_profile();
+            let bp = profile.base_profile();
+            let ipv = profile.inherited_profile_values();
+
             assert!(
-                discipline == SchedDiscipline::Fair,
-                "Fair thread {} has non-fair effective profile",
-                // SAFETY: `t` is valid.
-                unsafe { Thread::tid_ptr(t) }
+                ipv.is_consistent(),
+                "Thread {} has inconsistent InheritedProfileValues: {:?}",
+                // SAFETY: `t` is a valid, live `Thread` queued or active under `queue_lock_`.
+                unsafe { Thread::tid_ptr(t) },
+                ipv,
+            );
+            let expected_ep = EffectiveProfile::compute(bp, ipv);
+            assert_eq!(
+                *ep,
+                expected_ep,
+                "Thread {} effective_profile disagrees with (base_profile={:?}, ipv={:?})",
+                // SAFETY: `t` is a valid, live `Thread` queued or active under `queue_lock_`.
+                unsafe { Thread::tid_ptr(t) },
+                bp.discipline(),
+                ipv,
             );
 
-            // Verify that `base_profile` and `inherited_profile_values` agree with the fair
-            // effective profile whenever we can observe them under `t`'s lock.
-            {
-                // Requires `t`'s lock to be held by the current CPU.
-                let extra_checks = |t: *const Thread| {
-                    // SAFETY: `t` is valid and both `queue_lock_` and `t`'s lock are held.
-                    let ss = unsafe { &*Thread::scheduler_state_raw(t) };
-                    let bp = ss.base_profile();
-                    let ipv = ss.inherited_profile_values();
-
-                    assert!(
-                        bp.is_fair(),
-                        "Fair thread {} has non-fair base profile",
-                        // SAFETY: `t` is valid.
-                        unsafe { Thread::tid_ptr(t) }
-                    );
-                    assert!(
-                        ipv.uncapped_utilization == SchedUtilization::from_raw(0),
-                        "Fair thread {} has non-zero inherited utilization ({})",
-                        // SAFETY: `t` is valid.
-                        unsafe { Thread::tid_ptr(t) },
-                        ipv.uncapped_utilization.raw_value()
-                    );
-                };
-
-                // SAFETY: The caller guarantees that a `ChainLockTransaction` is active
-                // on the current CPU.
-                let token = unsafe { ChainLockTransaction::assert_active() };
-                // SAFETY: `t` is valid, and cannot be destroyed while it is active in,
-                // or queued on, this scheduler, whose `queue_lock_` we hold, so its
-                // embedded lock outlives this reference.
-                let lock = unsafe { &*thread_get_lock(t) };
-                if lock.is_held(&token) {
-                    extra_checks(t);
-                } else if lock.try_acquire_with_options(
-                    AllowFinalized::Yes,
-                    RecordBackoff::No,
-                    &token,
-                ) {
-                    extra_checks(t);
-                    lock.release(&token);
-                }
+            if let Some(expected_queue) = expected_queue {
+                let actual_queue = ep.run_queue_kind();
+                assert!(
+                    actual_queue == expected_queue,
+                    "Thread {} in {:?} queue has {:?} effective profile",
+                    // SAFETY: `t` is a valid, live `Thread` queued or active under `queue_lock_`.
+                    unsafe { Thread::tid_ptr(t) },
+                    expected_queue,
+                    actual_queue
+                );
             }
         };
 
-        let observe_deadline_thread = |t: *const Thread| {
-            // SAFETY: See `observe_fair_thread`.
-            let discipline = unsafe {
-                SchedulerState::profile_ref(Thread::scheduler_state_raw(t))
-                    .effective_profile()
-                    .discipline()
-            };
-            assert!(
-                discipline == SchedDiscipline::Deadline,
-                "Deadline thread {} has non-deadline effective profile",
-                // SAFETY: `t` is valid.
-                unsafe { Thread::tid_ptr(t) }
-            );
-
-            {
-                // Requires `t`'s lock to be held by the current CPU.
-                let extra_checks = |t: *const Thread| {
-                    // SAFETY: See `observe_fair_thread`.
-                    let ss = unsafe { &*Thread::scheduler_state_raw(t) };
-                    let bp = ss.base_profile();
-                    let ipv = ss.inherited_profile_values();
-
-                    assert!(
-                        bp.is_deadline()
-                            || (ipv.uncapped_utilization > SchedUtilization::from_raw(0)),
-                        "Deadline thread {} has neither a deadline base profile ({}) nor a \
-                         non-zero inherited utilization ({})",
-                        // SAFETY: `t` is valid.
-                        unsafe { Thread::tid_ptr(t) },
-                        if bp.is_fair() { "Fair" } else { "Deadline" },
-                        ipv.uncapped_utilization.raw_value()
-                    );
-                };
-
-                // SAFETY: See `observe_fair_thread`.
-                let token = unsafe { ChainLockTransaction::assert_active() };
-                // SAFETY: See `observe_fair_thread`.
-                let lock = unsafe { &*thread_get_lock(t) };
-                if lock.is_held(&token) {
-                    extra_checks(t);
-                } else if lock.try_acquire_with_options(
-                    AllowFinalized::Yes,
-                    RecordBackoff::No,
-                    &token,
-                ) {
-                    extra_checks(t);
-                    lock.release(&token);
-                }
-            }
-        };
-
-        // SAFETY: `queue_lock_` is held, so the run queues are stable while we
-        // iterate them and the observers only read thread state.
+        // SAFETY: `queue_lock_` is held on the current CPU, keeping the run queues stable and
+        // queued threads live, and the caller guarantees no live `&mut` aliases `self.state`, its
+        // run queues, or any queued `Thread` (or its `SchedulerQueueState` / `run_queue_node`).
+        // `validate_thread_profile` only reads thread state.
         for t in unsafe { &*self.fair_run_queue() }.iter() {
-            observe_fair_thread(t);
+            validate_thread_profile(t, Some(RunQueueKind::Fair));
         }
 
         // SAFETY: As above.
         for t in unsafe { &*self.critical_deadline_queue() }.iter() {
-            observe_deadline_thread(t);
+            validate_thread_profile(t, Some(RunQueueKind::CriticalDeadline));
         }
 
         // SAFETY: As above.
         for t in unsafe { &*self.deadline_queue() }.iter() {
-            observe_deadline_thread(t);
+            validate_thread_profile(t, Some(RunQueueKind::Deadline));
         }
 
-        // SAFETY: `queue_lock_` is held, synchronizing access to `active_thread`.
+        // SAFETY: `queue_lock_` is held, synchronizing access to `active_thread`, and the caller
+        // guarantees no live `&mut` aliases `self.state` or `active_thread`.
         let active_thread = unsafe { (*self.state.get()).active_thread };
         assert!(!active_thread.is_null());
-        // SAFETY: `active_thread` is active on this scheduler and `queue_lock_` is held.
-        let active_discipline = unsafe {
-            SchedulerState::profile_ref(Thread::scheduler_state_raw(active_thread))
-                .effective_profile()
-                .discipline()
-        };
-        if active_discipline == SchedDiscipline::Fair {
-            observe_fair_thread(active_thread);
-        } else {
-            assert!(active_discipline == SchedDiscipline::Deadline);
-            observe_deadline_thread(active_thread);
-        }
+        assert!(
+            // SAFETY: `active_thread` is a valid, live `Thread` under `queue_lock_` (which guards
+            // `run_queue_node`), and the caller guarantees no live `&mut` aliases `active_thread`
+            // or its `SchedulerQueueState` / `run_queue_node`. Projecting `run_queue_node` via
+            // `&raw const` avoids forming `&SchedulerQueueState`.
+            unsafe {
+                let node =
+                    &raw const (*Thread::scheduler_queue_state_raw(active_thread)).run_queue_node;
+                !(*node).in_container()
+            },
+            "Active thread {} is linked into a run queue",
+            // SAFETY: `active_thread` is a valid, live `Thread` active under `queue_lock_`.
+            unsafe { Thread::tid_ptr(active_thread) },
+        );
+        validate_thread_profile(active_thread, None);
     }
 
     /// Performs an expensive check of scheduler invariants when the
@@ -197,7 +132,9 @@ impl Scheduler {
     /// nothing otherwise.
     ///
     /// # Safety
-    /// See `validate_invariants_unconditional`.
+    ///
+    /// The caller must satisfy all preconditions of [`Self::validate_invariants_unconditional`]
+    /// (including when `scheduler_extra_invariant_validation` is disabled).
     #[inline]
     pub unsafe fn validate_invariants(&self) {
         if cfg!(scheduler_extra_invariant_validation) {
@@ -244,71 +181,42 @@ impl Scheduler {
 }
 
 impl Scheduler {
-    /// Writes the CPU stats for the given CPU number to `out_stats`, forward
-    /// projected to account for idle or normalized busy time elapsed since the
-    /// last relevant state change.
-    ///
-    /// # Safety
-    ///
-    /// The caller must ensure that `cpu_num` is a valid CPU number, that `out_stats`
-    /// points to valid memory for a `CpuStats` structure, and that the target CPU's
-    /// `queue_lock_` is not already held.
-    unsafe fn project_cpu_stats(cpu_num: CpuNum, out_stats: *mut CpuStats) {
-        debug_assert!((cpu_num as usize) < PerCpu::processor_count());
+    /// Returns the CPU stats for the given CPU number, forward projected to account for idle or
+    /// normalized busy time elapsed since the last relevant state change.
+    fn project_cpu_stats(cpu_num: CpuNum) -> CpuStats {
+        assert!((cpu_num as usize) < PerCpu::processor_count());
 
-        // SAFETY: `cpu_num` is a valid CPU number, so `scheduler_get` and
-        // `cpu_stats_get` return valid pointers.
-        let (scheduler, percpu_stats_ptr) =
-            unsafe { (scheduler_get(cpu_num), cpu_stats_get(cpu_num)) };
-
-        // SAFETY: `scheduler` is valid and `queue_lock_` is not already held.
-        let _guard = unsafe { QueueLockIrqSaveGuard::acquire(scheduler) };
+        // SAFETY: `cpu_num` was bounds-checked above to be in `0..PerCpu::processor_count()`.
+        let percpu = unsafe { PerCpu::get(cpu_num) };
+        ksync::lock!(let _guard = percpu.scheduler.queue_lock().lock_with(ksync::source_tag!()));
 
         // Some CPU stats values are synchronized by the queue lock, while others are
-        // updated via unsynchronized relaxed atomic writes. Copy word-by-word with
-        // relaxed atomic loads to avoid formal data races on the unsynchronized
-        // members, matching `concurrent::WellDefinedCopyFrom`.
-        const WORD_COUNT: usize = {
-            assert!(core::mem::size_of::<CpuStats>().is_multiple_of(core::mem::size_of::<u64>()));
-            core::mem::size_of::<CpuStats>() / core::mem::size_of::<u64>()
-        };
-        let src_words = percpu_stats_ptr.cast::<core::sync::atomic::AtomicU64>();
-        let dst_words = out_stats.cast::<u64>();
-        for i in 0..WORD_COUNT {
-            // SAFETY: Both `percpu_stats_ptr` and `out_stats` point to valid,
-            // 8-byte-aligned `CpuStats` structs (`17 * 8 == 136` bytes).
-            unsafe {
-                let val = (*src_words.add(i)).load(core::sync::atomic::Ordering::Relaxed);
-                dst_words.add(i).write(val);
-            }
-        }
+        // updated via unsynchronized relaxed atomic writes. Copy field-by-field using
+        // relaxed atomic loads for the atomic counters and plain reads for the
+        // queue-lock-guarded energy fields.
+        // SAFETY: `percpu.stats.get()` points to the initialized `CpuStats` in `PerCpu`, and
+        // `_guard` holds `percpu.scheduler`'s `queue_lock`.
+        let mut stats = unsafe { CpuStats::copy_from_relaxed(percpu.stats.get()) };
 
         let now = SchedTime::from_raw(crate::platform_rs::timer::current_mono_time().0);
-        // SAFETY: `out_stats` was initialized above and is exclusively owned by this call.
-        let last_updated_instant = unsafe { (*out_stats).last_updated_instant };
-        let duration_since_last_update_ns = now - SchedTime::from_raw(last_updated_instant);
+        let duration_since_last_update_ns = now - SchedTime::from_raw(stats.last_updated_instant);
         debug_assert!(
             duration_since_last_update_ns.raw_value() >= 0,
             "now={} last_updated_instant={} duration_since_last_update_ns={}",
             now.raw_value(),
-            last_updated_instant,
+            stats.last_updated_instant,
             duration_since_last_update_ns.raw_value()
         );
 
         if peek_is_idle(cpu_num) {
-            // SAFETY: `out_stats` is valid and exclusively owned by this call.
-            unsafe {
-                (*out_stats).idle_time += duration_since_last_update_ns.raw_value();
-            }
+            stats.idle_time += duration_since_last_update_ns.raw_value();
         } else {
-            // SAFETY: `scheduler` is valid and its `queue_lock_` is held by `_guard`.
-            let rate = unsafe { (*scheduler).processing_rate() };
+            // SAFETY: `_guard` holds `percpu.scheduler`'s `queue_lock`.
+            let rate = unsafe { percpu.scheduler.processing_rate() };
             let scaled = SchedDuration::from(duration_since_last_update_ns * rate).raw_value();
-            // SAFETY: `out_stats` is valid and exclusively owned by this call.
-            unsafe {
-                (*out_stats).normalized_busy_time += scaled;
-            }
+            stats.normalized_busy_time += scaled;
         }
+        stats
     }
 }
 

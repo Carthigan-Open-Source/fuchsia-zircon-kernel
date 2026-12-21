@@ -6,13 +6,11 @@
 #ifndef ZIRCON_KERNEL_VM_INCLUDE_VM_PAGE_STATE_H_
 #define ZIRCON_KERNEL_VM_INCLUDE_VM_PAGE_STATE_H_
 
-#include <lib/relaxed_atomic.h>
-#include <stddef.h>
 #include <stdint.h>
 
-// Defines the state of a VM page (|vm_page_t|).
+// Defines the state of a VM page (`VmPage` in //zircon/kernel/vm/page.rs).
 //
-// Be sure to keep this enum in sync with the definition of |vm_page_t|.
+// Be sure to keep this enum in sync with `VmPageState` in //zircon/kernel/vm/page_state.rs.
 enum class vm_page_state : uint8_t {
   FREE = 0,
   ALLOC,
@@ -29,14 +27,5 @@ enum class vm_page_state : uint8_t {
 
   COUNT_
 };
-
-static inline constexpr size_t VmPageStateIndex(vm_page_state state) {
-  return static_cast<size_t>(state);
-}
-
-typedef struct vm_page_counts {
-  // See comment in percpu::vm_page_counts for why we used a RelaxedAtomic.
-  RelaxedAtomic<int64_t> by_state[VmPageStateIndex(vm_page_state::COUNT_)];
-} vm_page_counts_t;
 
 #endif  // ZIRCON_KERNEL_VM_INCLUDE_VM_PAGE_STATE_H_

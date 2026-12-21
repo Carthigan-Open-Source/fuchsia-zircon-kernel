@@ -322,6 +322,7 @@ pub struct VmAspace {
 zr::static_assert!(offset_of!(VmAspace, ref_count) == 0);
 zr::static_assert!(size_of::<RefCounted>() == bindings::kVmAspaceRefCountedSize);
 zr::static_assert!(align_of::<RefCounted>() == bindings::kVmAspaceRefCountedAlign);
+zr::static_assert!(cfg!(debug_assertions) == bindings::kVmAspaceRefCountedAdoptionValidator);
 
 impl HasRefCount for VmAspace {
     #[inline]

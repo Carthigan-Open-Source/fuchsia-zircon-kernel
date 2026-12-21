@@ -53,6 +53,7 @@ typedef int (*thread_start_routine)(void* arg) [[clang::cfi_unchecked_callee]];
 #define THREAD_FLAG_IDLE                     (1 << 2)
 #define THREAD_FLAG_VCPU                     (1 << 3)
 #define THREAD_FLAG_RESTRICTED_KICK_PENDING  (1 << 4)
+#define THREAD_FLAG_HAS_MIGRATE_FN           (1 << 5)
 
 #define THREAD_SIGNAL_KILL                   (1 << 0)
 #define THREAD_SIGNAL_SUSPEND                (1 << 1)
@@ -481,14 +482,6 @@ struct Thread : public ChainLockable {
       return rust_thread_current_soft_fault_in_range(va, flags, len);
     }
   };  // struct Current;
-
-  // Traits for the save state list, used to run the Save stage of migration functions.
-  struct SaveStateListTrait {
-    static fbl::SinglyLinkedListNodeState<Thread*>& node_state(Thread& thread) {
-      return thread.save_state_list_node_;
-    }
-  };
-  using SaveStateList = fbl::SinglyLinkedListCustomTraits<Thread*, SaveStateListTrait>;
 
   struct Linebuffer {
     static constexpr size_t kBufferSize = 128;

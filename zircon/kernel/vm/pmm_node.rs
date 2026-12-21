@@ -34,7 +34,6 @@ use debug::{dprintf, ltracef};
 use fbl::{DoublyLinkedList, SinglyLinkedListNode};
 use ksync::{KMutex, LockToken, guarded, kcell_init};
 use pin_init::{PinInit, Wrapper, pin_data, pin_init};
-use pmm_node_bindings as bindings;
 use rand::rngs::SmallRng;
 use rand::{RngExt as _, SeedableRng as _};
 use zx_status::Status;
@@ -55,29 +54,33 @@ pub enum AllocFailureType {
 }
 
 /// This enum is used to specify whether a page, when freed, should have its reuse
-/// (i.e. reallocation) delayed.  This feature exists to both improve the PMM checker's ability
-/// to detect "bad DMAs" and to reduce the impact when they do occur.  When allocating a page,
-/// reusing the most recently freed page often has performance benefits.  However, it can
-/// amplify the impact of use-after-free bugs.  This feature enables part of the kernel to
-/// express a preference on whether a page should be eligible for immediate reuse or not.  It's
-/// a hint.
+/// (i.e. reallocation) delayed. This feature exists to both improve the PMM checker's ability to
+/// detect "bad DMAs" and to reduce the impact when they do occur. When allocating a page, reusing
+/// the most recently freed page often has performance benefits. However, it can amplify the impact
+/// of use-after-free bugs. This feature enables part of the kernel to express a preference on
+/// whether a page should be eligible for immediate reuse or not. It's a hint.
 ///
-/// |Default| means no preference.  When specified, the page may or may not be immediately reused.
+/// `Default` means no preference. When specified, the page may or may not be immediately reused.
 /// In some build/runtime configurations (e.g. kasan) delayed reuse is the default behavior.
 ///
-/// |Yes| indicates that the PMM should delay the reuse of the page by placing it on the "cold" end
-/// up the free list, thereby maximizing the amount of time before which it is reallocated.
-pub use bindings::PmmOptDelayReuse;
+/// `Yes` indicates that the PMM should delay the reuse of the page by placing it on the "cold" end
+/// of the free list, thereby maximizing the amount of time before which it is reallocated.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PmmOptDelayReuse {
+    #[default]
+    Default,
+    Yes,
+}
 
 // Flags for PMM allocation routines.
-/// no restrictions on which arena to allocate from.
-pub const ALLOC_FLAG_ANY: u32 = bindings::PMM_ALLOC_FLAG_ANY;
+/// No restrictions on which arena to allocate from.
+pub const ALLOC_FLAG_ANY: u32 = 0;
 /// The caller is able to wait and retry this allocation and so pmm allocation functions are allowed
-/// to return ZX_ERR_SHOULD_WAIT, as opposed to ZX_ERR_NO_MEMORY, to indicate that the caller should
-/// wait and try again. This is intended for the PMM to tell callers who are able to wait that
-/// memory is low. The caller should not infer anything about memory state if it is told to wait, as
-/// the PMM may tell it to wait for any reason.
-pub const ALLOC_FLAG_CAN_WAIT: u32 = bindings::PMM_ALLOC_FLAG_CAN_WAIT;
+/// to return `Status::SHOULD_WAIT`, as opposed to `Status::NO_MEMORY`, to indicate that the caller
+/// should wait and try again. This is intended for the PMM to tell callers who are able to wait
+/// that memory is low. The caller should not infer anything about memory state if it is told to
+/// wait, as the PMM may tell it to wait for any reason.
+pub const ALLOC_FLAG_CAN_WAIT: u32 = 1 << 0;
 
 /// Tell this PmmNode that we've failed a user-visible allocation.  Calling this method will
 /// (optionally) trigger an asynchronous OOM response. To improve diagnostics some information
@@ -111,11 +114,11 @@ impl AllocFailure {
     }
 }
 
-/// Controls the behavior of requests that have the PMM_ALLOC_FLAG_CAN_WAIT.
+/// Controls the behavior of requests that have `ALLOC_FLAG_CAN_WAIT`.
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
-pub enum ShouldWaitState {
-    /// The PMM_ALLOC_FLAG_CAN_WAIT should never be followed and we will always attempt to perform
-    /// the allocation, or fail with ZX_ERR_NO_MEMORY. This state is permanent and cannot be left.
+enum ShouldWaitState {
+    /// `ALLOC_FLAG_CAN_WAIT` should never be followed and we will always attempt to perform the
+    /// allocation, or fail with `Status::NO_MEMORY`. This state is permanent and cannot be left.
     Never,
     /// Allocations do not need to be delayed, but the should_wait_free_pages_level should be
     /// monitored and once tripped should be delayed.
@@ -128,32 +131,21 @@ pub enum ShouldWaitState {
 /// Waiter node for loaned page freeing synchronization.
 #[derive(fbl::SinglyLinkedListContainable)]
 #[pin_data]
-#[repr(C)]
-pub struct FreeLoanedPagesHolderWaiter {
+struct FreeLoanedPagesHolderWaiter {
     #[sll_node]
-    pub node: fbl::SinglyLinkedListNode<FreeLoanedPagesHolderWaiter>,
+    node: fbl::SinglyLinkedListNode<FreeLoanedPagesHolderWaiter>,
     #[pin]
-    pub event: Event,
+    event: Event,
 }
 
-// Compile-time layout assertions against C++ Waiter
-zr::static_assert!(
-    core::mem::size_of::<FreeLoanedPagesHolderWaiter>()
-        == core::mem::size_of::<bindings::FreeLoanedPagesHolder_Waiter>()
-);
-zr::static_assert!(
-    core::mem::align_of::<FreeLoanedPagesHolderWaiter>()
-        == core::mem::align_of::<bindings::FreeLoanedPagesHolder_Waiter>()
-);
-
 /// Object for managing freeing of loaned pages via a temporary holding object. Can be instantiated
-/// on the stack and then passed into different PmmNode methods, the object itself has no publicly
-/// available methods.
+/// on the stack and then passed into different `PmmNode` methods; the object itself has no
+/// publicly available methods.
 /// This object is not thread safe, and multiple threads must not pass the same instance of this
-/// object into PmmNode methods.
-/// A given FreeLoanedPagesHolder, as described in |FinishFreeLoanedPages|, may only be used for a
-/// single call to |FinishFreeLoanedPages|, after which it is 'dead', and may not be passed to any
-/// other PmmNode methods.
+/// object into `PmmNode` methods.
+/// A given `FreeLoanedPagesHolder`, as described in `finish_free_loaned_pages`, may only be used
+/// for a single call to `finish_free_loaned_pages`, after which it is 'dead', and may not be
+/// passed to any other `PmmNode` methods.
 ///
 /// # Invariants
 ///
@@ -172,52 +164,29 @@ zr::static_assert!(
 ///   `src/lib/zr/src/opaque.rs`; TODO(https://fxbug.dev/531878739): switch to
 ///   `core::pin::UnsafePinned` once allowed).
 #[pin_data(PinnedDrop)]
-#[repr(C)]
 pub struct FreeLoanedPagesHolder {
-    /// A given FreeLoanedPagesHolder interval is only allowed to be used once to return pages to
-    /// the PMM, this tracks whether this has happened or not.
+    /// A given `FreeLoanedPagesHolder` interval is only allowed to be used once to return pages to
+    /// the PMM; this tracks whether this has happened or not.
     /// Only permitting a single instance of freeing simplifies any need to reason about a single
-    /// FreeLoanedPagesHolder repeatedly having pages moved into it and free'd to the PMM
+    /// `FreeLoanedPagesHolder` repeatedly having pages moved into it and freed to the PMM
     /// concurrently with attempts to wait on it.
     /// Although the lock cannot be annotated, this member is guarded by the relevant
     /// `PmmNode::loaned_list_lock`.
     used: Cell<bool>,
     /// List of pages presently owned by this object. Every page in this list is defined to be in
-    /// the ALLOC state with |owner| set to this object.
+    /// the `ALLOC` state with `owner` set to this object.
     /// Although the lock cannot be annotated, this member is guarded by the relevant
     /// `PmmNode::loaned_list_lock`.
     #[pin]
     pages: UnsafeCell<VmPageDoublyLinkedList>,
-    /// Maintain a list of waiters to be notified once pages have been freed. The Waiter object
-    /// itself is stack allocated in the WithLoanedPage method and registered into this list.
-    /// Having this be a list of Events of single waiting thread, instead of a single Event
-    /// with a list of waiting threads, allows the waiters to retain a reference to the FLPH
-    /// object while waiting. This ensures that once FinishFreeLoanedPages performs the signal
-    /// on the waiters, the FLPH object can be safely destroyed.
+    /// Maintain a list of waiters to be notified once `pages` have been freed. The waiter object
+    /// itself is stack allocated in `with_loaned_page` and registered into this list. Having this
+    /// be a list of `Event`s of a single waiting thread, instead of a single `Event` with a list
+    /// of waiting threads, allows the waiters to retain a reference to the `FreeLoanedPagesHolder`
+    /// while waiting. This ensures that once `finish_free_loaned_pages` signals the waiters, the
+    /// `FreeLoanedPagesHolder` can be safely destroyed.
     waiters: UnsafeCell<fbl::SinglyLinkedList<*mut FreeLoanedPagesHolderWaiter>>,
 }
-
-// Compile-time layout assertions against C++ FreeLoanedPagesHolder
-zr::static_assert!(
-    core::mem::size_of::<FreeLoanedPagesHolder>()
-        == core::mem::size_of::<bindings::FreeLoanedPagesHolder>()
-);
-zr::static_assert!(
-    core::mem::align_of::<FreeLoanedPagesHolder>()
-        == core::mem::align_of::<bindings::FreeLoanedPagesHolder>()
-);
-zr::static_assert!(
-    core::mem::offset_of!(FreeLoanedPagesHolder, used)
-        == core::mem::offset_of!(bindings::FreeLoanedPagesHolder, used_)
-);
-zr::static_assert!(
-    core::mem::offset_of!(FreeLoanedPagesHolder, pages)
-        == core::mem::offset_of!(bindings::FreeLoanedPagesHolder, pages_)
-);
-zr::static_assert!(
-    core::mem::offset_of!(FreeLoanedPagesHolder, waiters)
-        == core::mem::offset_of!(bindings::FreeLoanedPagesHolder, waiters_)
-);
 
 impl FreeLoanedPagesHolder {
     /// Creates a new pinned initializer for `FreeLoanedPagesHolder`.
@@ -480,8 +449,6 @@ pub struct PmmNode {
 }
 
 zr::static_assert!(PmmNode::ARENA_COUNT == (1 << PmmNode::ARENA_BITS));
-// Keep in sync with C++ `PmmNode::kIndexZeroBits`.
-zr::static_assert!(PmmNode::INDEX_ZERO_BITS == bindings::PmmNode_kIndexZeroBits);
 // `page_to_index` packs a 1-based page index (`get_index(page) + 1`), so `MAX_PAGES_PER_ARENA`
 // must fit without overflowing the `u32` representation when shifted into place.
 zr::static_assert!(
@@ -501,12 +468,12 @@ impl PmmNode {
     /// Arenas are allocated from the node itself to avoid any boot allocations. Walking linearly
     /// through them at run time should also be fairly efficient.
     const ARENA_COUNT: usize = 16;
-    /// Bit constants to fold a vm_page_t pointer into a uint32 and back. The format from LSB
+    /// Bit constants to fold a `VmPagePtr` into a `u32` and back. The format from LSB
     /// to MSB is : zero-bits | arena-index | page-index |. Where arena-index is 4 bits wide and
     /// zero-bits is 3 bits wide. As page-index is 1-based so that 0 can represent "no page", this
     /// limits the number of pages per arena to 2^25 - 1.
-    const ARENA_BITS: i32 = 4;
-    pub const INDEX_ZERO_BITS: i32 = 3;
+    const ARENA_BITS: u32 = 4;
+    pub const INDEX_ZERO_BITS: u32 = 3;
     const MAX_PAGES_PER_ARENA: usize = (1 << (32 - (Self::ARENA_BITS + Self::INDEX_ZERO_BITS))) - 1;
     const ARENA_MASK: u32 = (1 << Self::ARENA_BITS) - 1;
 
@@ -1438,23 +1405,23 @@ impl PmmNode {
     /// level where allocations should start being delayed.
     ///
     /// The event is signaled once the number of PMM free pages falls outside of the range given by
-    /// |free_lower_bound| and |free_upper_bound|. As the event is one shot, one signaled this must
-    /// be called again to configure a new range. If the number of free pages is already outside the
-    /// requested bound then this method fails (returns false) and no event is setup. In this case
-    /// the caller should recalculate a correct bounds and try again.
+    /// `free_lower_bound` and `free_upper_bound`. As the event is one shot, once signaled this
+    /// must be called again to configure a new range. If the number of free pages is already
+    /// outside the requested bound then this method fails (returns false) and no event is setup.
+    /// In this case the caller should recalculate correct bounds and try again.
     ///
     /// In addition to exiting the provided memory bounds, the event will also get signaled on the
     /// first time an allocation fails (i.e. the first time at which has_alloc_failed_no_mem would
     /// return true).
     ///
-    /// |delay_allocations_pages| is the number of PMM free pages below which the PMM will
-    /// transition to delaying allocations that can wait, i.e. those with PMM_ALLOC_FLAG_CAN_WAIT.
+    /// `delay_allocations_pages` is the number of PMM free pages below which the PMM will
+    /// transition to delaying allocations that can wait, i.e. those with `ALLOC_FLAG_CAN_WAIT`.
     /// This transition is sticky, and even if pages are freed to go back above this line,
     /// allocations will remain delayed until this method is called again to re-set the level. For
-    /// this reason, and since there is only a single common Event, the |delay_allocations_pages|
-    /// must either be <= the |free_lower_bound|, ensuring that the caller will have been notified
-    /// and can respond by freeing memory and/or setting a new level, or |delay_allocations_pages|
-    /// can be UINT64_MAX, indicating allocations should start and remain delayed.
+    /// this reason, and since there is only a single common Event, `delay_allocations_pages` must
+    /// either be <= `free_lower_bound`, ensuring that the caller will have been notified and can
+    /// respond by freeing memory and/or setting a new level, or `delay_allocations_pages` can be
+    /// `u64::MAX`, indicating allocations should start and remain delayed.
     ///
     /// # Safety
     ///
@@ -2547,7 +2514,7 @@ impl PmmNode {
             core::hint::cold_path();
             // SAFETY: token proves lock is held.
             let rng = unsafe { self.random_should_wait_rng.get_mut(token) };
-            if rng.random_ratio(1, 10) {
+            if rng.random_range(0u32..10) == 0 {
                 return true;
             }
         }
@@ -2925,20 +2892,6 @@ mod witness {
 }
 
 use witness::*;
-
-/// FFI wrapper for [`PmmNode::index_to_page`]; see `PmmNode::IndexToPage()`.
-///
-/// # Safety
-///
-/// `index` must be a non-zero value previously returned by [`PmmNode::page_to_index`].
-#[unsafe(no_mangle)]
-unsafe extern "C" fn rust_pmm_node_index_to_page(
-    node: &PmmNode,
-    index: u32,
-) -> *mut page_bindings::vm_page_t {
-    // SAFETY: The caller guarantees `index` is a non-zero value returned by `page_to_index`.
-    unsafe { node.index_to_page(index) }.as_ffi()
-}
 
 /// Unit tests for PmmNode.
 #[cfg(ktest)]

@@ -12,8 +12,8 @@ use crate::arch_rs::x86::apic::{
 use crate::arch_rs::x86::interrupts::{X86_INT_PLATFORM_BASE, X86_INT_PLATFORM_MAX};
 use crate::arch_rs::x86::ioapic::{
     apic_io_configure_irq, apic_io_configure_irq_vector, apic_io_configure_isa_irq,
-    apic_io_fetch_irq_config_safe, apic_io_fetch_irq_vector, apic_io_get_gsi_range,
-    apic_io_init_safe, apic_io_is_valid_irq, apic_io_isa_to_global, apic_io_mask_irq,
+    apic_io_fetch_irq_config, apic_io_fetch_irq_vector, apic_io_get_gsi_range, apic_io_init,
+    apic_io_is_valid_irq, apic_io_isa_to_global, apic_io_mask_irq,
 };
 use crate::arch_rs::x86::lapic::{apic_bsp_id, apic_local_init, apic_vm_init};
 use crate::dev_interrupt::{InterruptHandler, InterruptPolarity, InterruptTriggerMode, MsiBlock};
@@ -55,7 +55,7 @@ impl super::interrupt_manager::IoApic for RealIoApic {
     fn fetch_irq_config(
         global_irq: u32,
     ) -> Result<(InterruptTriggerMode, InterruptPolarity), Status> {
-        apic_io_fetch_irq_config_safe(global_irq)
+        apic_io_fetch_irq_config(global_irq)
     }
 }
 
@@ -99,7 +99,13 @@ fn parse_isa_override(
 }
 
 /// Initializes the APIC platform and registers the interrupt manager.
-fn platform_init_apic(_level: init::LkInitLevel) {
+///
+/// # Safety
+///
+/// The caller must ensure this function is called at most once during single-threaded BSP early
+/// boot (at `LK_INIT_LEVEL_VM + 2`) before secondary CPUs are brought up and before any other code
+/// accesses `IO_APIC_STATE`, `GSI_RANGE`, `INTERRUPT_MANAGER`, or the IO-APIC hardware.
+unsafe fn platform_init_apic() {
     pic_map(0x20, 0x28);
     pic_disable();
 
@@ -132,8 +138,18 @@ fn platform_init_apic(_level: init::LkInitLevel) {
     apic_vm_init();
     apic_local_init();
 
-    // Call ioapic init
-    apic_io_init_safe(&descriptors, &overrides);
+    // SAFETY: By `platform_init_apic`'s `# Safety` contract, this runs once during
+    // single-threaded BSP early boot before secondary CPUs start and before any other code
+    // accesses `IO_APIC_STATE` or IO-APIC hardware (including `IO_APIC_REGSEL`/`IO_APIC_WIN`).
+    // `descriptors` come from ACPI MADT IO-APIC entries, whose containing 4 KiB pages are, and
+    // remain for the kernel's lifetime (never repurposed or mapped with a conflicting cache
+    // policy), dedicated IO-APIC MMIO pages appropriate for uncached-device read/write mapping.
+    // Their `IO_APIC_REGSEL` (`0x00`), `IO_APIC_WIN` (`0x10`), and (when `IO_APIC_REG_VER`
+    // (`0x01`) reports version >= `0x20`) `IO_APIC_EOI` (`0x40`) registers satisfy the hardware
+    // IO-APIC contract (never trapping and soundly accepting the documented `u32` writes).
+    unsafe {
+        apic_io_init(&descriptors, &overrides);
+    }
 
     let range = apic_io_get_gsi_range();
     // SAFETY: Called once during boot, serialized with respect to any other access.
@@ -384,4 +400,18 @@ pub extern "C" fn shutdown_interrupts_curr_cpu() {
     // TODO(maniscalco): Walk interrupt redirection entries and make sure nothing targets this CPU.
 }
 
-init::lk_init_hook!(apic, platform_init_apic, init::LkInitLevel(init::LK_INIT_LEVEL_VM.0 + 2));
+const _: () = {
+    init::lk_init_hook!(
+        apic,
+        |_| {
+            // SAFETY: `lk_init_hook!` registers this unnameable hook at `LK_INIT_LEVEL_VM + 2`
+            // (`PrimaryCpu`), so it runs once during single-threaded BSP early boot before
+            // secondary CPUs start and before any other code accesses `IO_APIC_STATE`,
+            // `GSI_RANGE`, `INTERRUPT_MANAGER`, or IO-APIC hardware.
+            unsafe {
+                platform_init_apic();
+            }
+        },
+        init::LkInitLevel(init::LK_INIT_LEVEL_VM.0 + 2)
+    );
+};

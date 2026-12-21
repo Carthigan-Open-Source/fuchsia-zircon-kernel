@@ -6,11 +6,8 @@
 
 //! Kernel instrumentation VMO publication and symbolizer dumpfile generation.
 
-use core::mem::MaybeUninit;
-
 use fbl::{NameArray, RefPtr};
 use kprint::{kformat, kprint};
-use zr::slice_from_raw_parts;
 use zx_status::Status;
 use zx_types::{ZX_MAX_NAME_LEN, ZX_RIGHT_WRITE, zx_rights_t};
 
@@ -23,60 +20,7 @@ use crate::vm::vm_object_paged::VmObjectPaged;
 use super::InstrumentationDataVmo;
 use super::memory_profile::memory_profile_vmo;
 use super::profile::llvm_profdata_vmo;
-use super::vmo_ffi::{InstrumentationDataVmoFfi, cpp_sancov_get_counts_vmo, cpp_sancov_get_pc_vmo};
-
-impl InstrumentationDataVmo {
-    /// Converts an FFI descriptor returned by a C++ instrumentation VMO getter into a safe Rust
-    /// [`InstrumentationDataVmo`].
-    ///
-    /// # Safety
-    ///
-    /// The caller must ensure that any string pointer with non-zero length in `ffi` is non-null
-    /// and points to `'static` bytes valid for reads of that length.
-    unsafe fn from_ffi(ffi: InstrumentationDataVmoFfi) -> Self {
-        let to_str = |ptr: *const u8, len: usize| -> &'static str {
-            // SAFETY: Caller guarantees non-empty string pointers point to `'static` bytes.
-            let bytes = unsafe { slice_from_raw_parts(ptr, len) };
-            core::str::from_utf8(bytes)
-                .expect("instrumentation VMO metadata strings must be valid UTF-8")
-        };
-        Self {
-            announce: to_str(ffi.announce, ffi.announce_len),
-            sink_name: to_str(ffi.sink_name, ffi.sink_name_len),
-            units: to_str(ffi.units, ffi.units_len),
-            scale: ffi.scale,
-            handle: ffi.handle,
-        }
-    }
-}
-
-/// # Safety
-///
-/// Must only be called after `InitSancov` (`LK_INIT_LEVEL_KERNEL`) has initialized
-/// `gSancovPcVmo`.
-unsafe fn sancov_get_pc_vmo() -> InstrumentationDataVmo {
-    let mut ffi = MaybeUninit::<InstrumentationDataVmoFfi>::uninit();
-    // SAFETY: Caller guarantees `InitSancov` has completed; `cpp_sancov_get_pc_vmo` fully
-    // initializes `ffi` with `'static` string views and an owned `Handle*` (or null).
-    unsafe {
-        cpp_sancov_get_pc_vmo(&mut ffi);
-        InstrumentationDataVmo::from_ffi(ffi.assume_init())
-    }
-}
-
-/// # Safety
-///
-/// Must only be called after `InitSancov` (`LK_INIT_LEVEL_KERNEL`) has initialized
-/// `gSancovCountsVmo`.
-unsafe fn sancov_get_counts_vmo() -> InstrumentationDataVmo {
-    let mut ffi = MaybeUninit::<InstrumentationDataVmoFfi>::uninit();
-    // SAFETY: Caller guarantees `InitSancov` has completed; `cpp_sancov_get_counts_vmo` fully
-    // initializes `ffi` with `'static` string views and an owned `Handle*` (or null).
-    unsafe {
-        cpp_sancov_get_counts_vmo(&mut ffi);
-        InstrumentationDataVmo::from_ffi(ffi.assume_init())
-    }
-}
+use super::sancov::{sancov_get_counts_vmo, sancov_get_pc_vmo};
 
 trait OutputStream {
     fn write(&mut self, str: &[u8]) -> i32;
@@ -229,18 +173,6 @@ impl InstrumentationData {
         let mut symbolizer = SymbolizerFile::new();
         symbolizer.stream().write(kernel_debug_ident());
 
-        // This is just a fixed list of steps but using a loop and a switch gets the
-        // compiler to check that every enum case is handled.
-        let get_getter = |idx: Vmo| -> Option<unsafe fn() -> InstrumentationDataVmo> {
-            match idx {
-                Vmo::LlvmProfdataVmo => Some(llvm_profdata_vmo),
-                Vmo::SancovVmo => Some(sancov_get_pc_vmo),
-                Vmo::SancovCountsVmo => Some(sancov_get_counts_vmo),
-                Vmo::MemoryProfileVmo => Some(memory_profile_vmo),
-                // The symbolizer file is done separately below since it must be last.
-                Vmo::SymbolizerVmo | Vmo::VmoCount => None,
-            }
-        };
         const ALL_VMOS: [Vmo; InstrumentationData::vmo_count()] = [
             Vmo::SymbolizerVmo,
             Vmo::LlvmProfdataVmo,
@@ -249,21 +181,35 @@ impl InstrumentationData {
             Vmo::MemoryProfileVmo,
         ];
         let mut have_data = false;
+        // This is just a fixed list of steps but using a loop and a match gets the
+        // compiler to check that every enum case is handled.
         for (idx, &vmo_kind) in ALL_VMOS.iter().enumerate() {
-            if let Some(getter) = get_getter(vmo_kind) {
-                // SAFETY: The caller guarantees `get_vmos` is invoked at most once during
-                // `userboot` startup after the instrumentation backends have been initialized.
-                let mut data = unsafe { getter() };
-                if data.handle.is_some() {
-                    if !data.sink_name.is_empty() {
-                        let mut stdout = StdoutStream;
-                        print_dumpfile(&data, &mut [&mut stdout, symbolizer.stream()]);
-                        have_data = true;
-                    }
-                    handles[idx] = data.handle.take();
-                } else {
-                    handles[idx] = get_stub_vmo();
+            let mut data = match vmo_kind {
+                Vmo::LlvmProfdataVmo => {
+                    // SAFETY: The caller guarantees `get_vmos` is invoked at most once during
+                    // `userboot` startup after the VM system has been initialized.
+                    unsafe { llvm_profdata_vmo() }
                 }
+                Vmo::SancovVmo => sancov_get_pc_vmo(),
+                Vmo::SancovCountsVmo => sancov_get_counts_vmo(),
+                Vmo::MemoryProfileVmo => {
+                    // SAFETY: The caller guarantees `get_vmos` is invoked at most once during
+                    // `userboot` startup after the VM system and heap profiler have been
+                    // initialized.
+                    unsafe { memory_profile_vmo() }
+                }
+                // The symbolizer file is done separately below since it must be last.
+                Vmo::SymbolizerVmo | Vmo::VmoCount => continue,
+            };
+            if data.handle.is_some() {
+                if !data.sink_name.is_empty() {
+                    let mut stdout = StdoutStream;
+                    print_dumpfile(&data, &mut [&mut stdout, symbolizer.stream()]);
+                    have_data = true;
+                }
+                handles[idx] = data.handle.take();
+            } else {
+                handles[idx] = get_stub_vmo();
             }
         }
 
@@ -278,6 +224,8 @@ impl InstrumentationData {
 #[cfg(ktest)]
 #[unittest::suite(name = "instrumentation_vmo_tests")]
 mod tests {
+    use core::mem::MaybeUninit;
+
     use crate::vm::scanner::AutoVmScannerDisable;
     use unittest::{expect_eq, expect_ok, expect_true, unwrap_ok, unwrap_some};
 

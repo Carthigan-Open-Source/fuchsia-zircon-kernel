@@ -9,7 +9,6 @@
 #ifndef ZIRCON_KERNEL_INCLUDE_KERNEL_MUTEX_H_
 #define ZIRCON_KERNEL_INCLUDE_KERNEL_MUTEX_H_
 
-#include <lib/kconcurrent/chainlock.h>
 #include <lib/zircon-internal/thread_annotations.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -32,9 +31,8 @@ extern "C" {
 void rust_mutex_init(Mutex* mutex);
 void rust_mutex_set_lock_class_id(Mutex* mutex, lockdep::LockClassId lcid);
 void rust_mutex_destroy(Mutex* mutex);
-void rust_mutex_acquire(Mutex* mutex, zx_duration_t spin_max_duration)
-    TA_EXCL(chainlock_transaction_token);
-void rust_mutex_release(Mutex* mutex) TA_EXCL(chainlock_transaction_token);
+void rust_mutex_acquire(Mutex* mutex, zx_duration_t spin_max_duration);
+void rust_mutex_release(Mutex* mutex);
 bool rust_mutex_is_held(const Mutex* mutex);
 void rust_mutex_assert_held(const Mutex* mutex);
 
@@ -42,10 +40,8 @@ void rust_critical_mutex_init(CriticalMutex* mutex);
 void rust_critical_mutex_set_lock_class_id(CriticalMutex* mutex, lockdep::LockClassId lcid);
 void rust_critical_mutex_destroy(CriticalMutex* mutex);
 [[nodiscard]] bool rust_critical_mutex_acquire(CriticalMutex* mutex,
-                                               zx_duration_t spin_max_duration)
-    TA_EXCL(chainlock_transaction_token);
-void rust_critical_mutex_release(CriticalMutex* mutex, bool should_clear)
-    TA_EXCL(chainlock_transaction_token);
+                                               zx_duration_t spin_max_duration);
+void rust_critical_mutex_release(CriticalMutex* mutex, bool should_clear);
 bool rust_critical_mutex_is_held(const CriticalMutex* mutex);
 void rust_critical_mutex_assert_held(const CriticalMutex* mutex);
 bool rust_critical_mutex_is_contested(const CriticalMutex* mutex);

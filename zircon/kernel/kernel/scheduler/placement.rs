@@ -2013,7 +2013,7 @@ impl Scheduler {
     /// Guarantees that the returned `CpuNum` is an initialized CPU index in
     /// `0..PerCpu::processor_count()` (never `INVALID_CPU`, panicking if no valid
     /// target CPU exists).
-    pub unsafe fn find_target_cpu(thread: *mut Thread, unblock_type: UnblockType) -> CpuNum {
+    pub(super) unsafe fn find_target_cpu(thread: *mut Thread, unblock_type: UnblockType) -> CpuNum {
         let trace = local_ktrace_begin_scope!(COMMON, "find_target");
 
         // Determine the set of CPUs the thread is allowed to run on.
@@ -2159,7 +2159,7 @@ impl Scheduler {
     /// # Safety
     /// The caller must ensure `self` is the current CPU's `Scheduler`, that
     /// interrupts are disabled, and that `self`'s `queue_lock_` is NOT held.
-    pub unsafe fn steal_work(
+    pub(super) unsafe fn steal_work(
         &self,
         now: SchedTime,
         processing_rate: SchedProcessingRate,
@@ -2570,14 +2570,13 @@ impl Scheduler {
         // Move the `save_state_list` to a local, stack allocated list. This allows us to relinquish
         // the `queue_lock` for the rest of the method.
         //
-        // This runs on every reschedule. `cpp_scheduler_lock_queue` and
-        // `cpp_scheduler_unlock_queue` are inlined across the language boundary, so the common
-        // empty case is one call to `rust_monitored_spinlock_acquire`, a load and test of the list
-        // head, and one call to `rust_monitored_spinlock_release`. Like every `QueueLockGuard`
-        // acquisition, it takes the raw `MonitoredSpinLock`, which lockdep does not validate.
-        // TODO(https://fxbug.dev/537458631)
-        // SAFETY: `self` is valid, interrupts are disabled, and `queue_lock_` is not
-        // held. `_guard` holds `queue_lock_` while checking and moving `save_state_list`.
+        // This runs on every reschedule. `QueueLockGuard` acquires and releases the underlying
+        // `MonitoredSpinLock` inline (without lockdep validation), so the common empty case is
+        // acquire, a load and test of the list head, and release.
+        // TODO(https://fxbug.dev/537458631): Route through lockdep-tracked `KMutexGuard` once
+        // hot-path overhead is acceptable.
+        // SAFETY: `self` is valid, interrupts are disabled, and `queue_lock` is not
+        // held. `_guard` holds `queue_lock` while checking and moving `save_state_list`.
         let local_save_state_list = unsafe {
             let sched_ptr = core::ptr::from_ref(self).cast_mut();
             let _guard = QueueLockGuard::acquire(sched_ptr);
@@ -2767,71 +2766,73 @@ impl Scheduler {
         // that clears `cpu_deactivating`.
         let current_cpu_mask = cpu_num_to_mask(current_cpu);
 
-        let finish_migrating_thread = |mut dequeue_result: DequeueResult,
-                                       trace_save_state: bool|
-         -> CpuNum {
-            let thread = dequeue_result.thread;
-            debug_assert!(!thread.is_null());
+        let finish_migrating_thread =
+            |mut dequeue_result: DequeueResult, trace_save_state: bool| -> CpuNum {
+                let thread = dequeue_result.thread;
+                debug_assert!(!thread.is_null());
 
-            // SAFETY: `thread` was just dequeued into `QueueDisposition::Stolen` (or
-            // popped from `local_save_state_list`) and cannot be scheduled or exit
-            // before `target.insert` below, so `thread` remains valid.
-            let thread_lock = unsafe { &*thread_get_lock(thread) };
-            single_chain_lock_guard!(
-                _guard,
-                IRQ_SAVE_OPTION,
-                thread_lock,
-                clt_tag!("Scheduler::MigrateUnpinnedThreads")
-            );
+                // SAFETY: `thread` was just dequeued into `QueueDisposition::Stolen` (or
+                // popped from `local_save_state_list`) and cannot be scheduled or exit
+                // before `target.insert` below, so `thread` remains valid.
+                let thread_lock = unsafe { &*thread_get_lock(thread) };
+                single_chain_lock_guard!(
+                    _guard,
+                    IRQ_SAVE_OPTION,
+                    thread_lock,
+                    clt_tag!("Scheduler::MigrateUnpinnedThreads")
+                );
 
-            if trace_save_state && SCHEDULER_QUEUE_TRACING_ENABLED {
-                // SAFETY: `this` is valid, interrupts are disabled, `this`'s
-                // `queue_lock_` is not currently held, and holding both `_guard` and
-                // `_queue_guard` synchronizes `trace_thread_queue_event`.
+                if trace_save_state && SCHEDULER_QUEUE_TRACING_ENABLED {
+                    // SAFETY: `this` is valid, interrupts are disabled, `this`'s
+                    // `queue_lock_` is not currently held, and holding both `_guard` and
+                    // `_queue_guard` synchronizes `trace_thread_queue_event`.
+                    unsafe {
+                        let _queue_guard = QueueLockGuard::acquire(this);
+                        (*this).trace_thread_queue_event(
+                            ktrace::intern_string!("tqe_deque_migrate_unpinned_save_state"),
+                            thread,
+                        );
+                    }
+                }
+
+                // Apply any pending fair variable-to-monotonic timeline conversion now
+                // that `thread`'s lock is held exclusively (skipped automatically if
+                // `thread` transitioned to deadline while `queue_lock_` was dropped).
+                // SAFETY: `thread` is valid, not enqueued in any `RunQueue`, and locked
+                // exclusively by `_guard` with no aliasing references.
+                unsafe { dequeue_result.update_thread_timeline() };
+
+                // Call the Save stage of the thread's migration function if it last ran on
+                // this CPU (`last_cpu` may be `INVALID_CPU` if `thread` has never run or
+                // another CPU if a previous migration is already pending).
+                // SAFETY: `thread` is valid and its lock is held exclusively by `_guard`.
                 unsafe {
-                    let _queue_guard = QueueLockGuard::acquire(this);
-                    (*this).trace_thread_queue_event(
-                        ktrace::intern_string!("tqe_deque_migrate_unpinned_save_state"),
-                        thread,
-                    );
+                    if (*Thread::scheduler_state_raw(thread)).last_cpu == current_cpu {
+                        Thread::call_migrate_fn_locked_ptr(thread, MigrateStage::Save);
+                    }
                 }
-            }
 
-            // Apply any pending fair variable-to-monotonic timeline conversion now
-            // that `thread`'s lock is held exclusively (skipped automatically if
-            // `thread` transitioned to deadline while `queue_lock_` was dropped).
-            // SAFETY: `thread` is valid, not enqueued in any `RunQueue`, and locked
-            // exclusively by `_guard` with no aliasing references.
-            unsafe { dequeue_result.update_thread_timeline() };
-
-            // Call the Save stage of the thread's migration function if it last ran on
-            // this CPU (`last_cpu` may be `INVALID_CPU` if `thread` has never run or
-            // another CPU if a previous migration is already pending).
-            // SAFETY: `thread` is valid and its lock is held exclusively by `_guard`.
-            unsafe {
-                if (*Thread::scheduler_state_raw(thread)).last_cpu == current_cpu {
-                    Thread::call_migrate_fn_locked_ptr(thread, MigrateStage::Save);
+                // SAFETY: `thread` is valid, `ThreadState::Ready`, non-idle, and not
+                // enqueued in any `RunQueue`, with its lock held by `_guard`, no aliasing
+                // references, interrupts disabled, and no `queue_lock_` held. Inside the
+                // callback, `target`'s `queue_lock_` is held.
+                unsafe {
+                    Self::find_active_scheduler_for_thread(thread, |thread, target| {
+                        // Finish the transition and add the thread to the new target queue.
+                        // The Restore stage of the migration function will be called on the
+                        // new CPU the next time the thread becomes scheduled.
+                        debug_assert!(
+                            !core::ptr::eq(core::ptr::from_ref(target), this.cast_const())
+                                || !target.is_scheduler_active_locked()
+                        );
+                        // Sample under `target`'s `queue_lock_` so `insert` cannot move
+                        // `fair_affine_transform` backward.
+                        let insert_now =
+                            SchedTime::from_raw(crate::platform_rs::timer::current_mono_time().0);
+                        target.insert(insert_now, thread, Placement::Migration);
+                    })
                 }
-            }
-
-            let insert_now = SchedTime::from_raw(crate::platform_rs::timer::current_mono_time().0);
-            // SAFETY: `thread` is valid, `ThreadState::Ready`, non-idle, and not
-            // enqueued in any `RunQueue`, with its lock held by `_guard`, no aliasing
-            // references, interrupts disabled, and no `queue_lock_` held. Inside the
-            // callback, `target`'s `queue_lock_` is held.
-            unsafe {
-                Self::find_active_scheduler_for_thread(thread, |thread, target| {
-                    // Finish the transition and add the thread to the new target queue.
-                    // The Restore stage of the migration function will be called on the
-                    // new CPU the next time the thread becomes scheduled.
-                    debug_assert!(
-                        !core::ptr::eq(core::ptr::from_ref(target), this.cast_const())
-                            || !target.is_scheduler_active_locked()
-                    );
-                    target.insert(insert_now, thread, Placement::Migration);
-                })
-            }
-        };
+            };
 
         loop {
             // SAFETY:
@@ -3217,10 +3218,15 @@ impl Scheduler {
                 // The thread container is a wait queue.
                 // TODO(eieio): Why do we need to synchronize the affinity mask with the
                 // wait queue?
-                if thread_state == ThreadState::Blocked {
-                    // SAFETY: `thread` is in `ThreadState::Blocked` and `thread_lock` is held; this
-                    // function holds `thread`'s lock through the raw `thread_lock` only, so no
-                    // proof or guard for it exists.
+                if matches!(thread_state, ThreadState::Blocked | ThreadState::BlockedReadLock) {
+                    // SAFETY: `thread` is in `ThreadState::Blocked` or
+                    // `ThreadState::BlockedReadLock`, and `thread_lock` is held through the raw
+                    // `thread_lock` only, so no proof or guard for it exists.
+                    // `WaitQueueBase::block_etc_preamble_with_ptr` records a non-null
+                    // `blocking_wait_queue` together with the blocked state under both locks, and
+                    // every exit clears it only while holding `thread_lock` and restoring it or
+                    // changing `state` before releasing `thread_lock`. The wait queue remains live
+                    // while `thread` is blocked in it, and no proof or guard for `wq` exists here.
                     let wq_lock = unsafe {
                         let wq = thread_blocking_wait_queue(thread);
                         debug_assert!(!wq.is_null());
@@ -3235,7 +3241,11 @@ impl Scheduler {
                     }
 
                     ChainLockTransaction::finalize(token);
-                    // SAFETY: Both `thread_lock` and `wq_lock` are held exclusively.
+                    // SAFETY: `state_ptr` points to the valid, initialized `SchedulerState` of
+                    // `thread`. Both `thread_lock` and `wq_lock` (its sole container lock, since
+                    // `thread_lock` stays held across blocking until `thread` leaves its
+                    // scheduler) are held exclusively, excluding concurrent accesses to
+                    // `SchedulerState` (including `effective_profile` and `state` under `wq_lock`).
                     let previous_affinity =
                         unsafe { set_affinity(&mut *state_ptr, affinity, affinity_type) };
 
@@ -3247,7 +3257,14 @@ impl Scheduler {
                     return TransactionResult::Value(previous_affinity);
                 }
 
-                // The thread has no container (e.g. SLEEPING, SUSPENDED).
+                // The thread has no container (`Initial`, `Sleeping`, `Suspended`, or `Death`).
+                debug_assert!(matches!(
+                    thread_state,
+                    ThreadState::Initial
+                        | ThreadState::Sleeping
+                        | ThreadState::Suspended
+                        | ThreadState::Death
+                ));
                 ChainLockTransaction::finalize(token);
                 // SAFETY: `thread_lock` is held exclusively and `thread` has no container.
                 let previous_affinity =

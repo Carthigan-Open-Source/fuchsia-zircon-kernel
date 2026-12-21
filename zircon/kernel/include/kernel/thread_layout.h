@@ -7,7 +7,6 @@
 #ifndef ZIRCON_KERNEL_INCLUDE_KERNEL_THREAD_LAYOUT_H_
 #define ZIRCON_KERNEL_INCLUDE_KERNEL_THREAD_LAYOUT_H_
 
-#include <kernel/deferred_deleter.h>
 #include <kernel/thread.h>
 
 // Layout contract between the C++ Thread and its Rust mirror in
@@ -133,10 +132,6 @@ struct ThreadLayout {
   static_assert(alignof(decltype(Thread::context_switch_fn_)) == alignof(ThreadCallbackStorage));
   static_assert(sizeof(decltype(Thread::rseq_accessor_)) == 2 * sizeof(void*));
   static_assert(alignof(decltype(Thread::rseq_accessor_)) == alignof(void*));
-  static_assert(sizeof(decltype(Thread::syscall_deferred_delete_scope_)) ==
-                sizeof(DeferredDeleteScope));
-  static_assert(alignof(decltype(Thread::syscall_deferred_delete_scope_)) ==
-                alignof(DeferredDeleteScope));
 
   // Members that Rust models as RelaxedAtomicU32 / RelaxedAtomicU64 must match in size and align.
   static_assert(sizeof(ktl::atomic<uint32_t>) == sizeof(uint32_t));
@@ -174,6 +169,10 @@ struct ThreadLayout {
       offsetof(Thread, recursive_object_deletion_list_);
   static constexpr size_t kSyscallDeferredDeleteScopeOffset =
       offsetof(Thread, syscall_deferred_delete_scope_);
+  static constexpr size_t kSyscallDeferredDeleteScopeSize =
+      sizeof(decltype(Thread::syscall_deferred_delete_scope_));
+  static constexpr size_t kSyscallDeferredDeleteScopeAlign =
+      alignof(decltype(Thread::syscall_deferred_delete_scope_));
   static constexpr size_t kNameOffset = offsetof(Thread, name_);
   static constexpr size_t kLinebufferOffset = offsetof(Thread, linebuffer_);
   static constexpr size_t kLockFlowIdOffset = offsetof(Thread, lock_flow_id_);

@@ -7,7 +7,8 @@
 use super::fair_starvation::COUNTER_FAIR_STARVATION_RELIEF_PICKS;
 use super::placement::ThreadDemand;
 use super::profile::{
-    NO_RESERVATION_CPU, QueueDisposition, SchedDiscipline, SchedulerState, SubtreeInvariants,
+    NO_RESERVATION_CPU, QueueDisposition, RunQueueKind, SchedDiscipline, SchedulerState,
+    SubtreeInvariants,
 };
 use super::{
     Affine, COUNTER_FAIR_TIMELINE_SNAP_COUNT, COUNTER_FAIR_TIMELINE_SNAP_TIME,
@@ -109,29 +110,27 @@ define_kcounter!(
     Sum
 );
 
-#[repr(i32)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum EvaluateStatus {
-    Selected = 0,
-    Idle = 1,
-    StealWork = 2,
+pub(super) enum EvaluateStatus {
+    Selected,
+    Idle,
+    StealWork,
 }
 
 /// A utility result type to help avoid missing updates to a thread's
 /// start/finish times when dequeuing from a run queue with a variable
 /// timeline.
-#[repr(C)]
 #[derive(Debug)]
-pub struct EvaluateResult {
-    pub status: EvaluateStatus,
-    pub thread: *mut Thread,
-    pub mono_start_time_ns: SchedTime,
-    pub mono_finish_time_ns: SchedTime,
+pub(super) struct EvaluateResult {
+    pub(super) status: EvaluateStatus,
+    pub(super) thread: *mut Thread,
+    pub(super) mono_start_time_ns: SchedTime,
+    pub(super) mono_finish_time_ns: SchedTime,
 }
 
 impl EvaluateResult {
     /// Constructs an empty result.
-    pub fn empty() -> Self {
+    pub(super) fn empty() -> Self {
         Self {
             status: EvaluateStatus::Idle,
             thread: core::ptr::null_mut(),
@@ -142,7 +141,7 @@ impl EvaluateResult {
 
     /// Constructs a selected result from a `DequeueResult`, preserving any
     /// pending update to start/finish times.
-    pub fn selected(mut res: DequeueResult) -> Self {
+    pub(super) fn selected(mut res: DequeueResult) -> Self {
         let out = Self {
             status: EvaluateStatus::Selected,
             thread: res.thread,
@@ -228,12 +227,11 @@ impl Drop for EvaluateResult {
 /// A utility result type to help avoid missing updates to a thread's
 /// start/finish times when dequeuing from a run queue with a variable
 /// timeline.
-#[repr(C)]
 #[derive(Debug)]
-pub struct DequeueResult {
-    pub thread: *mut Thread,
-    pub mono_start_time_ns: SchedTime,
-    pub mono_finish_time_ns: SchedTime,
+pub(super) struct DequeueResult {
+    pub(super) thread: *mut Thread,
+    pub(super) mono_start_time_ns: SchedTime,
+    pub(super) mono_finish_time_ns: SchedTime,
 }
 
 impl DequeueResult {
@@ -328,13 +326,6 @@ impl Drop for DequeueResult {
         );
     }
 }
-
-// DequeueResult layout parity
-zr::static_assert!(core::mem::size_of::<DequeueResult>() == 24);
-zr::static_assert!(core::mem::align_of::<DequeueResult>() == 8);
-zr::static_assert!(core::mem::offset_of!(DequeueResult, thread) == 0);
-zr::static_assert!(core::mem::offset_of!(DequeueResult, mono_start_time_ns) == 8);
-zr::static_assert!(core::mem::offset_of!(DequeueResult, mono_finish_time_ns) == 16);
 
 impl Scheduler {
     /// Emits queue event traces for trace-based scheduler performance analysis.
@@ -1068,8 +1059,9 @@ impl Scheduler {
     pub(super) unsafe fn is_critical_deadline_thread(&self, thread: *const Thread) -> bool {
         // SAFETY: The caller holds `queue_lock_` or `thread`'s lock, excluding profile writers.
         unsafe {
-            let state = Thread::scheduler_state_raw(thread);
-            SchedulerState::profile_ref(state).effective_profile().critical
+            let ep = SchedulerState::profile_ref(Thread::scheduler_state_raw(thread))
+                .effective_profile();
+            ep.is_deadline() && ep.critical
         }
     }
 
@@ -1361,6 +1353,22 @@ impl Scheduler {
         }
     }
 
+    /// Selects the mutable run queue corresponding to `kind`.
+    ///
+    /// # Safety
+    /// The caller must hold `queue_lock_`.
+    #[inline]
+    unsafe fn run_queue_for(&self, kind: RunQueueKind) -> *mut RunQueue {
+        // SAFETY: Forwarded from the caller.
+        unsafe {
+            match kind {
+                RunQueueKind::Fair => self.fair_run_queue_mut(),
+                RunQueueKind::CriticalDeadline => self.critical_deadline_queue_mut(),
+                RunQueueKind::Deadline => self.deadline_queue_mut(),
+            }
+        }
+    }
+
     /// Adds a thread to the run queue tree. The thread must be active on this
     /// CPU.
     ///
@@ -1426,27 +1434,18 @@ impl Scheduler {
                 }
             }
 
-            let ep = SchedulerState::profile_ref(state_ptr).effective_profile();
-            let is_fair = ep.is_fair();
-            let is_critical = ep.critical;
+            let queue_kind =
+                SchedulerState::profile_ref(state_ptr).effective_profile().run_queue_kind();
 
             // Insert the thread into the appropriate run queue.
-            if is_fair {
+            if queue_kind == RunQueueKind::Fair {
                 // Convert start and finish times to variable time before inserting.
                 // TODO(eieio): Convert from standard period to local period.
                 self.monotonic_to_variable_in_place(&mut (*state_ptr).start_time);
                 self.monotonic_to_variable_in_place(&mut (*state_ptr).finish_time);
-
-                let fair_queue = self.fair_run_queue_mut();
-                pin_run_queue(fair_queue).insert_raw(thread);
-            } else {
-                let queue = if is_critical {
-                    self.critical_deadline_queue_mut()
-                } else {
-                    self.deadline_queue_mut()
-                };
-                pin_run_queue(queue).insert_raw(thread);
             }
+            let queue = self.run_queue_for(queue_kind);
+            pin_run_queue(queue).insert_raw(thread);
 
             if !matches!(placement, Placement::Adjustment) {
                 self.trace_thread_queue_event(ktrace::intern_string!("tqe_enque"), thread);
@@ -1473,21 +1472,13 @@ impl Scheduler {
         unsafe {
             debug_assert!((*Thread::scheduler_queue_state_raw(thread)).in_queue());
             let state_ptr = Thread::scheduler_state_raw(thread);
-            let ep = SchedulerState::profile_ref(state_ptr).effective_profile();
-            let is_fair = ep.is_fair();
-            let is_critical = ep.critical;
+            let queue_kind =
+                SchedulerState::profile_ref(state_ptr).effective_profile().run_queue_kind();
 
-            let queue = if is_fair {
-                self.fair_run_queue_mut()
-            } else if is_critical {
-                self.critical_deadline_queue_mut()
-            } else {
-                self.deadline_queue_mut()
-            };
-
+            let queue = self.run_queue_for(queue_kind);
             pin_run_queue(queue).erase_raw(thread);
 
-            if is_fair {
+            if queue_kind == RunQueueKind::Fair {
                 self.variable_to_monotonic_in_place(&mut (*state_ptr).start_time);
                 self.variable_to_monotonic_in_place(&mut (*state_ptr).finish_time);
             }

@@ -36,7 +36,6 @@ group("main") {
     "//zircon/kernel/lib/console",
     "//zircon/kernel/lib/console:console_rs",
     "//zircon/kernel/lib/counters",
-    "//zircon/kernel/lib/counters:counters-rs",
     "//zircon/kernel/lib/heap",
     "//zircon/kernel/lib/io",
     "//zircon/kernel/lib/jtrace",
@@ -47,7 +46,6 @@ group("main") {
     "//zircon/kernel/lib/userabi",
     "//zircon/kernel/platform",
     "//zircon/kernel/platform:platform-rs",
-    "//zircon/kernel/vm",
     "//zircon/kernel/vm:vm-rs",
   ]
 }

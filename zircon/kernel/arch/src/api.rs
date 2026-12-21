@@ -102,6 +102,10 @@ macro_rules! assert_arch_signatures {
             let _: ArchEnterIdleStateFn = $arch::arch_enter_idle_state;
             let _: ArchPrepareUspaceFn<$arch::Iframe> = $arch::arch_prepare_uspace;
             let _: ArchEnterUspaceFn<$arch::Iframe> = $arch::arch_enter_uspace;
+            const fn assert_arch_thread<T: pin_init::Zeroable>() {
+                assert!(!core::mem::needs_drop::<T>());
+            }
+            assert_arch_thread::<$arch::ArchThread>();
             let _: ArchThreadInitializeFn = $arch::arch_thread_initialize;
             let _: ArchThreadConstructFirstFn = $arch::arch_thread_construct_first;
             let _: ArchContextSwitchFn = $arch::arch_context_switch;

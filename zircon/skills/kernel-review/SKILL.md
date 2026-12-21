@@ -211,7 +211,9 @@ to this `SKILL.md`, via `fuchsia-vendored-python`,
 --source=<auto|local|gerrit> --out=<Artifact Directory
 Path>/scratch/chain_index.json` (plus optional `--change`, `--patchset`,
 `--host`, `--project`, `--change-id`, `--chain-tip`, `--related-json`). Do
-**not** pass `scratch/chain_index.json` to Steps 1-8.
+**not** pass `scratch/chain_index.json` to Steps 1-8. Chain discovery is
+strictly fail-open: never stop the review or ask the user to run `gcert` on
+auth, SSO, network, or lookup warnings; fail closed to `KEEP` and continue.
 
 ### 1. Commit message (Tier 1)
 

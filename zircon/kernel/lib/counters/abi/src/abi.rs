@@ -56,9 +56,9 @@ impl TryFrom<u64> for Type {
 
 /// Binary-stable C-compatible representation of a kernel counter descriptor.
 ///
-/// The memory layout of this structure matches Zircon's `counters::Descriptor` exactly,
-/// enabling the linker and userspace diagnostic tools to parse Rust-declared counters
-/// seamlessly from the kernel's binary segments.
+/// The memory layout of this structure matches the `kcountdesc.*` entries placed in
+/// `.kcounter.desc` by `kernel.ld`, enabling the linker and userspace diagnostic
+/// tools to parse counters seamlessly from the kernel's binary segments.
 #[repr(C, align(8))]
 #[derive(Copy, Clone, Debug, Eq, PartialEq, FromBytes, IntoBytes, Immutable, KnownLayout)]
 pub struct Descriptor {
@@ -85,7 +85,7 @@ impl Descriptor {
     }
 }
 
-/// Header layout of the kernel counter descriptor VMO (`counters::DescriptorVmo`).
+/// Header layout of the kernel counter descriptor VMO.
 ///
 /// Followed in the VMO by `num_counters()` entries of [`Descriptor`], sorted by name.
 /// Each index into that table corresponds to an index into a per-CPU array in the arena.
@@ -122,10 +122,10 @@ zr::static_assert!(
     offset_of!(DescriptorVmo, descriptor_table_size) == 16 && size_of::<DescriptorVmo>() == 24
 );
 
-/// Name of the kernel counter descriptor VMO (`counters::DescriptorVmo::kVmoName`).
+/// Name of the kernel counter descriptor VMO.
 pub const DESCRIPTOR_VMO_NAME: &[u8] = DescriptorVmo::VMO_NAME;
 
 /// `PA_VMO_KERNEL_FILE` with this name holds an array of `SMP_MAX_CPUS`
 /// arrays, each of which is `i64[num_counters()]` indexed by the
-/// index into `DescriptorVmo`'s descriptor table (`counters::kArenaVmoName`).
+/// index into `DescriptorVmo`'s descriptor table.
 pub const ARENA_VMO_NAME: &[u8] = b"counters/arena";

@@ -71,17 +71,25 @@ pub(super) union SuspendedGeneralRegs {
     pub iframe: *mut super::Iframe,
 }
 
+/// 64-byte-aligned buffer for saving FPU and extended register (e.g., PT) state.
+///
+/// Uses a non-zero-sized `#[repr(C, align(64))]` wrapper rather than a zero-sized
+/// `CpuAlignMarker` field so [`ArchThread`] (and [`Thread`] embedding it) remains FFI-safe
+/// (`improper_ctypes`-clean).
+#[repr(C, align(64))]
+pub(super) struct ExtendedRegisterBuffer(pub [u8; registers::X86_MAX_EXTENDED_REGISTER_SIZE]);
+
 /// Architecture-specific thread state for x86-64 (`struct arch_thread` in `<arch/arch_thread.h>`).
 #[repr(C)]
-pub(super) struct ArchThread {
-    pub sp: usize,
+pub struct ArchThread {
+    pub(super) sp: usize,
     #[cfg(sanitize = "safestack")]
-    pub unsafe_sp: usize,
-    pub fs_base: usize,
-    pub gs_base: usize,
+    pub(super) unsafe_sp: usize,
+    pub(super) fs_base: usize,
+    pub(super) gs_base: usize,
 
     /// Which entry of `suspended_general_regs` to use.
-    pub general_regs_source: GeneralRegsSource,
+    pub(super) general_regs_source: GeneralRegsSource,
 
     /// Debugger access to userspace general regs while suspended or stopped in an exception.
     ///
@@ -89,18 +97,16 @@ pub(super) struct ArchThread {
     /// or not stopped in an exception.
     // TODO(https://fxbug.dev/42105394): Also null for synthetic exceptions that don't provide
     // them yet.
-    pub suspended_general_regs: SuspendedGeneralRegs,
-
-    _extended_register_align: super::CpuAlignMarker,
+    pub(super) suspended_general_regs: SuspendedGeneralRegs,
 
     /// Buffer to save FPU and extended register (e.g., PT) state.
     /// `xsaves` requires the target buffer to be 64-byte aligned.
-    pub extended_register_buffer: [u8; registers::X86_MAX_EXTENDED_REGISTER_SIZE],
+    pub(super) extended_register_buffer: ExtendedRegisterBuffer,
 
     /// If non-zero, address to return to on page fault. Additionally
     /// [`X86_PFR_RUN_FAULT_HANDLER_BIT`] controls whether the fault handler is invoked. If not
     /// invoked, resume is called with `rdx` = fault address and `rcx` = page fault flags.
-    pub page_fault_resume: u64,
+    pub(super) page_fault_resume: u64,
 
     /// Whether the kernel should keep track of the whole debug state for this thread. Normally
     /// set explicitly by a user that wants to make use of HW breakpoints or watchpoints.
@@ -109,10 +115,21 @@ pub(super) struct ArchThread {
     ///
     /// Userspace can still read the complete `debug_state` even when false. As normally the CPU
     /// only changes `DR6`, `debug_state` is up to date anyway.
-    pub track_debug_state: bool,
-    pub debug_state: registers::X86DebugState,
+    pub(super) track_debug_state: bool,
+    pub(super) debug_state: registers::X86DebugState,
 }
 
+// SAFETY: Every field of `ArchThread` is an integer, `bool`, `#[repr(C)]` struct of integers or
+// bytes (`ExtendedRegisterBuffer`, `X86DebugState`), union of raw pointers
+// (`SuspendedGeneralRegs`), or `GeneralRegsSource` (whose discriminant `0` is
+// `GeneralRegsSource::None`), for which all-zero bytes are a valid initialized representation.
+unsafe impl pin_init::Zeroable for ArchThread {}
+
+zr::static_assert!(
+    size_of::<ExtendedRegisterBuffer>() == registers::X86_MAX_EXTENDED_REGISTER_SIZE
+);
+zr::static_assert!(align_of::<ExtendedRegisterBuffer>() == 64);
+zr::static_assert!(GeneralRegsSource::None as u32 == 0);
 zr::static_assert!(size_of::<ArchThread>() == x86_asm_bindings::ARCH_THREAD_SIZE as usize);
 zr::static_assert!(align_of::<ArchThread>() == x86_asm_bindings::ARCH_THREAD_ALIGN as usize);
 zr::static_assert!(offset_of!(ArchThread, extended_register_buffer) == 64);

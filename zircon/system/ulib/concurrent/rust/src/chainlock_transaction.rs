@@ -522,7 +522,10 @@ pub trait TraceStorage<C: Copy> {
     fn on_contention<E: TransactionHooks<CallsiteInfo = C>>(&self);
 
     /// Emits the contention trace event if contention occurred during this transaction.
-    fn on_finalized<E: TransactionHooks<CallsiteInfo = C>>(&self);
+    fn on_finalized<E: TransactionHooks<CallsiteInfo = C>>(
+        &self,
+        transaction: &ChainLockTransaction<E>,
+    );
 
     /// Updates the callsite info when restarting a transaction.
     fn set_callsite_info(&self, callsite_info: C);
@@ -567,10 +570,13 @@ impl<C: Copy> TraceStorage<C> for TraceStorageEnabled<C> {
     }
 
     #[inline]
-    fn on_finalized<E: TransactionHooks<CallsiteInfo = C>>(&self) {
+    fn on_finalized<E: TransactionHooks<CallsiteInfo = C>>(
+        &self,
+        transaction: &ChainLockTransaction<E>,
+    ) {
         let start_ticks = self.contention_start_ticks.get();
         if start_ticks != Self::INVALID_TICKS {
-            E::on_finalized(start_ticks, self.callsite_info.get());
+            E::on_finalized(transaction, start_ticks, self.callsite_info.get());
             self.contention_start_ticks.set(Self::INVALID_TICKS);
         }
     }
@@ -598,7 +604,11 @@ impl<C: Copy> TraceStorage<C> for TraceStorageDisabled {
     fn on_contention<E: TransactionHooks<CallsiteInfo = C>>(&self) {}
 
     #[inline(always)]
-    fn on_finalized<E: TransactionHooks<CallsiteInfo = C>>(&self) {}
+    fn on_finalized<E: TransactionHooks<CallsiteInfo = C>>(
+        &self,
+        _transaction: &ChainLockTransaction<E>,
+    ) {
+    }
 
     #[inline(always)]
     fn set_callsite_info(&self, _callsite_info: C) {}
@@ -645,7 +655,22 @@ pub type SelectTracing<const ENABLED: bool, C> = <Bool<ENABLED> as TracingSelect
 
 /// Trait implemented by environment-specific state savers (such as IRQ-save and preempt-disable
 /// guards) managed by [`ChainLockTransaction::until_done`].
-pub trait StateSaver<T> {
+///
+/// # Safety
+///
+/// Implementors for a transaction type `T = ChainLockTransaction<E>` must ensure that:
+/// - While a `Self` value returned by [`StateOption::save_state`] is alive on the current execution
+///   context, it does not release the execution-context isolation preconditions required by `E`'s
+///   [`TransactionHooks`] implementation (for example, keeping interrupts disabled on the current
+///   CPU in the Zircon kernel) until `Drop`, except transiently inside [`Self::relax`] while
+///   `transaction` is unregistered.
+/// - If [`Self::relax`] transiently releases those execution-context preconditions, it must
+///   unregister `transaction` first and re-establish those preconditions before re-registering
+///   `transaction`.
+/// - Whenever [`Self::relax`] returns normally, `transaction` is registered as the active
+///   transaction on the current execution context and `E`'s execution-context isolation
+///   preconditions hold.
+pub unsafe trait StateSaver<T> {
     /// Relaxes the saved state (e.g., unregistering the transaction, re-enabling interrupts /
     /// preemption, waiting for conflict resolution, re-disabling interrupts / preemption, and
     /// re-registering the transaction) during a backoff cycle.
@@ -654,7 +679,16 @@ pub trait StateSaver<T> {
 
 /// Trait implemented by compile-time state option tags passed to
 /// [`ChainLockTransaction::until_done`].
-pub trait StateOption<T> {
+///
+/// # Safety
+///
+/// Implementors for a transaction type `T = ChainLockTransaction<E>` must ensure that when
+/// [`Self::save_state`] returns normally, all execution-context isolation preconditions required
+/// by `E`'s [`TransactionHooks`] implementation (for example, interrupts disabled on the current
+/// CPU in the Zircon kernel) are established on the current execution context and remain upheld by
+/// the returned [`Self::Saver`] until it is dropped (except transiently inside
+/// [`StateSaver::relax`] while the transaction is unregistered).
+pub unsafe trait StateOption<T> {
     /// The RAII [`StateSaver`] type instantiated for this option.
     type Saver: StateSaver<T>;
 
@@ -675,7 +709,9 @@ impl<O> Option<O> {
     }
 }
 
-impl<T, O: StateOption<T>> StateOption<T> for Option<O> {
+// SAFETY: `O` satisfies `StateOption<T>`'s `# Safety` contract, and `save_state` forwards directly
+// to `self.0.save_state()`, returning its `O::Saver`.
+unsafe impl<T, O: StateOption<T>> StateOption<T> for Option<O> {
     type Saver = O::Saver;
 
     #[inline(always)]
@@ -750,7 +786,8 @@ fn panic_relax_transaction_mismatch() -> ! {
 ///   most recently called with `None` on the current execution context).
 /// - The storage backing [`Self::active`] and [`Self::set_active`] is strictly local to the
 ///   current execution context (e.g., per-CPU or thread-local storage) and is never shared across
-///   concurrently executing contexts.
+///   concurrently executing contexts while any execution-context isolation preconditions
+///   established by [`StateOption<ChainLockTransaction<Self>>`] hold.
 pub unsafe trait TransactionHooks: Sized + 'static {
     /// State used by `ChainLock` to store contended lock state for backoff mitigation
     /// (e.g., `AtomicU32` for `cpu_mask_t` in the Zircon kernel).
@@ -766,7 +803,7 @@ pub unsafe trait TransactionHooks: Sized + 'static {
     type Tracing: TraceStorage<Self::CallsiteInfo>;
 
     /// Additional environment-specific state stored in each transaction instance
-    /// (e.g., `Cell<u64>` for `conflict_id_` in the Zircon kernel, or `()` when none is needed).
+    /// (e.g., `Cell<u64>` for the conflict ID in the Zircon kernel, or `()` when none is needed).
     type ExtraState: Default;
 
     /// Returns a pointer to the active chain lock transaction for the current execution context
@@ -777,9 +814,13 @@ pub unsafe trait TransactionHooks: Sized + 'static {
     ///
     /// # Safety
     ///
-    /// The caller must ensure that `transaction` is either `None` or points to a valid
-    /// `ChainLockTransaction<Self>` that remains alive and pinned at its memory address for as
-    /// long as it remains registered as the active transaction on the current execution context.
+    /// The caller must ensure that:
+    /// - Any execution-context isolation preconditions required by `Self` (as established by
+    ///   [`StateOption<ChainLockTransaction<Self>>`]) hold on the current execution context.
+    /// - `transaction` is either `None` or points to a valid `ChainLockTransaction<Self>` that
+    ///   remains alive and pinned at its memory address (with those isolation preconditions upheld)
+    ///   for as long as it remains registered as the active transaction on the current execution
+    ///   context.
     unsafe fn set_active(transaction: core::option::Option<NonNull<ChainLockTransaction<Self>>>);
 
     /// Returns a pointer to the active chain lock transaction, asserting in debug builds that a
@@ -788,7 +829,8 @@ pub unsafe trait TransactionHooks: Sized + 'static {
     /// # Safety
     ///
     /// A `ChainLockTransaction<Self>` must currently be registered as active on the current
-    /// execution context.
+    /// execution context, and any execution-context isolation preconditions required by `Self`
+    /// must hold.
     #[inline(always)]
     unsafe fn active_unchecked() -> NonNull<ChainLockTransaction<Self>> {
         let ptr = Self::active();
@@ -816,7 +858,8 @@ pub unsafe trait TransactionHooks: Sized + 'static {
     ///
     /// # Safety
     ///
-    /// `transaction` must currently be the active transaction on the current execution context.
+    /// `transaction` must currently be the active transaction on the current execution context, and
+    /// any execution-context isolation preconditions required by `Self` must hold.
     #[inline(always)]
     unsafe fn unregister_active(transaction: NonNull<ChainLockTransaction<Self>>) {
         if cfg!(debug_assertions) && Self::active() != Some(transaction) {
@@ -843,7 +886,12 @@ pub unsafe trait TransactionHooks: Sized + 'static {
 
     /// Emits a trace event or updates counters when a contended transaction is finalized.
     #[inline]
-    fn on_finalized(_contention_start_ticks: i64, _callsite_info: Self::CallsiteInfo) {}
+    fn on_finalized(
+        _transaction: &ChainLockTransaction<Self>,
+        _contention_start_ticks: i64,
+        _callsite_info: Self::CallsiteInfo,
+    ) {
+    }
 
     /// Updates counters or state when a transaction backs off (invoked after incrementing
     /// `backoff_count`).
@@ -1053,9 +1101,15 @@ impl<E: TransactionHooks> ChainLockTransaction<E> {
         // Instantiate the transaction to store the transaction state and register it as the
         // active transaction once placed in its stack slot.
         let transaction = Self::new_unregistered(callsite_info, 0, false);
-        // SAFETY: `transaction` remains alive and unmoved in its stack slot for the duration of
-        // `until_done`, and `token` does not escape `until_done`. `register` asserts that no other
-        // transaction is currently active on the current execution context.
+        // SAFETY:
+        // - By `O: StateOption<Self>`'s `# Safety` contract, `option.save_state()` established
+        //   `E`'s execution-context isolation preconditions and `state_saver` maintains them until
+        //   after `transaction` is dropped (by reverse declaration order), with any transient
+        //   relaxation inside `state_saver.relax(&transaction)` unregistering and re-registering
+        //   `transaction` per `StateSaver`'s `# Safety` contract.
+        // - `transaction` remains alive and unmoved in its stack slot for the duration of
+        //   `until_done`, and `token` does not escape `until_done`. `register` asserts that no
+        //   other transaction is currently active on the current execution context.
         let token = unsafe { transaction.register() };
 
         // Execute the callable until it returns a terminal value indicating the transaction is
@@ -1103,7 +1157,7 @@ impl<E: TransactionHooks> ChainLockTransaction<E> {
         self.backoff_count.get()
     }
 
-    /// Returns a reference to the environment-specific extra state (e.g., `conflict_id_` in the
+    /// Returns a reference to the environment-specific extra state (e.g., the conflict ID in the
     /// kernel).
     #[inline(always)]
     pub const fn extra(&self) -> &E::ExtraState {
@@ -1331,6 +1385,9 @@ impl<E: TransactionHooks> ChainLockTransaction<E> {
     /// # Safety
     ///
     /// The caller must ensure that:
+    /// - All execution-context isolation preconditions required by `E` (as established by
+    ///   [`StateOption<Self>`]) hold on the current execution context for as long as `self`
+    ///   remains registered.
     /// - `self` remains alive and pinned at its current memory address (i.e. not moved or
     ///   forgotten without unregistering) for as long as it remains registered as the active
     ///   transaction on the current execution context.
@@ -1338,8 +1395,9 @@ impl<E: TransactionHooks> ChainLockTransaction<E> {
     ///   or after `self` is dropped.
     #[inline(always)]
     pub unsafe fn register(&self) -> ChainLockTransactionToken<Self> {
-        // SAFETY: The caller guarantees `self` remains alive and pinned at its memory address
-        // while registered as the active transaction on the current execution context.
+        // SAFETY: The caller guarantees `E`'s execution-context isolation preconditions hold and
+        // `self` remains alive and pinned at its memory address while registered as the active
+        // transaction on the current execution context.
         unsafe { E::register_active(NonNull::from(self)) };
         ChainLockTransactionToken::new()
     }
@@ -1351,13 +1409,15 @@ impl<E: TransactionHooks> ChainLockTransaction<E> {
     /// # Safety
     ///
     /// The caller must ensure that:
+    /// - All execution-context isolation preconditions required by `E` hold on the current
+    ///   execution context.
     /// - `self` is currently the active transaction on the current execution context.
     /// - No [`ChainLockTransactionToken<Self>`] associated with `self` is used to access the
     ///   active transaction while `self` is unregistered.
     #[inline(always)]
     pub unsafe fn unregister(&self) {
-        // SAFETY: The caller guarantees `self` is currently the active transaction on the current
-        // execution context.
+        // SAFETY: The caller guarantees `E`'s execution-context isolation preconditions hold and
+        // `self` is currently the active transaction on the current execution context.
         unsafe { E::unregister_active(NonNull::from(self)) };
     }
 
@@ -1368,7 +1428,7 @@ impl<E: TransactionHooks> ChainLockTransaction<E> {
             self.accounting.set_finalized(finalized);
         }
         if Self::CONTENTION_TRACING_ENABLED && finalized {
-            self.tracing.on_finalized::<E>();
+            self.tracing.on_finalized::<E>(self);
         }
     }
 }
@@ -1462,10 +1522,9 @@ impl<E: TransactionHooks> Transaction for ChainLockTransaction<E> {
     }
 }
 
-// Verify layout parity across all 4 combinations of `(DEBUG_ACCOUNTING_ENABLED,
+// Verify layout across all 4 combinations of `(DEBUG_ACCOUNTING_ENABLED,
 // CONTENTION_TRACING_ENABLED)` for both empty `ExtraState` (`concurrent::ChainLockTransaction`)
-// and 8-byte `ExtraState` (`::ChainLockTransaction` in `kconcurrent` with `uint64_t
-// conflict_id_`).
+// and 8-byte `ExtraState` (e.g. `Cell<u64>` in kernel `kconcurrent`).
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 struct DummyKernelCallsiteInfo {
@@ -1577,7 +1636,7 @@ zr::static_assert!(offset_of!(ChainLockTransaction<BaseTrueTrue>, accounting) ==
 zr::static_assert!(offset_of!(ChainLockTransaction<BaseTrueTrue>, tracing) == 24);
 zr::static_assert!(offset_of!(ChainLockTransaction<BaseTrueTrue>, backoff_count) == 48);
 
-// Kernel `::ChainLockTransaction` (with `uint64_t conflict_id_`) layout assertions:
+// 8-byte `ExtraState` (`Cell<u64>`) `ChainLockTransaction` layout assertions:
 zr::static_assert!(size_of::<ChainLockTransaction<KernelFalseFalse>>() == 32);
 zr::static_assert!(offset_of!(ChainLockTransaction<KernelFalseFalse>, extra) == 24);
 

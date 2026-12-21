@@ -7937,7 +7937,7 @@ mod vmo_rs {
         let _scanner_disable = AutoVmScannerDisable::new();
 
         // `VmMapping::map_range(..., commit=true)` requires a VMO that cannot return
-        // `Status::SHOULD_WAIT` (i.e. not pager-backed / `PMM_ALLOC_FLAG_CAN_WAIT`).
+        // `Status::SHOULD_WAIT` (i.e. not pager-backed / `pmm::ALLOC_FLAG_CAN_WAIT`).
         let fixture = unwrap_ok!(make_anon_hidden_marker());
         assert_true!(fixture.hidden.debug_is_marker(0));
         assert_eq!(1u32, fixture.hidden.debug_get_marker_share_count(0));

@@ -632,41 +632,6 @@ impl VmObjectPaged {
         NonNull::with_exposed_provenance(NonNull::from(self).addr())
     }
 
-    /// Domain-specific conversion: constructs a `RefPtr<VmObjectPaged>` from a raw FFI pointer.
-    ///
-    /// # Safety
-    ///
-    /// If `ptr` is non-null, the caller must ensure that:
-    ///
-    /// - `ptr` is properly aligned for `VmObjectPaged` and points to a live, fully initialized
-    ///   heap-allocated `VmObjectPaged` whose offset-0 allocation provenance was exposed at
-    ///   construction via `allocate_exposed` and that is recyclable via `VmObjectPaged::recycle`.
-    /// - Ownership of one already-adopted reference count is transferred to the returned `RefPtr`
-    ///   (the caller must not release or reuse that reference after calling `from_raw`).
-    pub unsafe fn from_raw(ptr: *mut Self) -> Option<RefPtr<Self>> {
-        if ptr.is_null() {
-            return None;
-        }
-        // Recover full allocation provenance exposed at `VmObjectPaged` construction.
-        let ptr = core::ptr::with_exposed_provenance_mut::<Self>(ptr.addr());
-        // SAFETY: Forwarded from caller: `ptr` is non-null, aligned for `VmObjectPaged`, and
-        // points to a live, fully initialized heap-allocated `VmObjectPaged` recyclable via
-        // `VmObjectPaged::recycle` with exposed allocation provenance and one transferred,
-        // already-adopted reference count.
-        Some(unsafe { RefPtr::from_raw(ptr) })
-    }
-
-    /// Consumes a `RefPtr<VmObjectPaged>` and returns a raw pointer carrying the full enclosing
-    /// allocation provenance exposed at construction, transferring ownership of one reference
-    /// count to the caller.
-    #[inline]
-    pub fn into_raw(this: RefPtr<Self>) -> *mut Self {
-        // Recover full allocation provenance exposed at `VmObjectPaged` construction in case
-        // `this` was created via `RefPtr::from_ref(&*paged)` with read-only provenance over
-        // immutable fields.
-        core::ptr::with_exposed_provenance_mut(RefPtr::into_raw(this).addr())
-    }
-
     /// Domain-specific conversion: constructs a `&VmObjectPaged` from a raw pointer.
     ///
     /// # Safety
@@ -3247,7 +3212,8 @@ impl VmObjectPaged {
     /// - `range` must be page-aligned and satisfy `VmObject::range_change_update_mappings_locked`'s
     ///   safety preconditions for `self` and for every reference child in `self.reference_list`
     ///   (applied recursively with the same `range`; in particular, it may not include pages
-    ///   mapped in the kernel address space without `VMAR_FLAG_DEBUG_DYNAMIC_KERNEL_MAPPING`).
+    ///   mapped in the kernel address space without
+    ///   `vm_address_region::flag::DEBUG_DYNAMIC_KERNEL_MAPPING`).
     ///
     /// # Safety-usable invariant
     ///
@@ -4932,40 +4898,6 @@ unsafe impl Recyclable for VmObjectPaged {
         // discharges `<VmObject as Recyclable>::recycle`.
         unsafe { VmObject::recycle(ptr.cast::<VmObject>()) };
     }
-}
-
-/// Creates an anonymous VMO of `size` bytes for `vm_object_deferred_delete_tests.cc`.
-///
-/// Returns a pointer that owns one reference, for the caller to adopt with
-/// `fbl::ImportFromRawPtr`, or null on failure.
-// SAFETY: Symbol name is globally unique and matches the `extern "C"` declaration in
-// `zircon/kernel/vm/vm_object_deferred_delete_tests.cc`.
-#[cfg(ktest)]
-#[unsafe(no_mangle)]
-extern "C" fn rust_vm_object_paged_test_create(size: u64) -> *mut vm_object_bindings::VmObject {
-    VmObjectPaged::create(0, 0, size)
-        .map_or(core::ptr::null_mut(), |vmo| VmObject::into_raw(VmObjectPaged::into_vm_object(vmo)))
-}
-
-/// Creates a full snapshot clone of the first `size` bytes of `parent` for
-/// `vm_object_deferred_delete_tests.cc`.
-///
-/// Returns a pointer that owns one reference, for the caller to adopt with
-/// `fbl::ImportFromRawPtr`, or null on failure (including if `parent` is not paged).
-// SAFETY: Symbol name is globally unique and matches the `extern "C"` declaration in
-// `zircon/kernel/vm/vm_object_deferred_delete_tests.cc`.
-#[cfg(ktest)]
-#[unsafe(no_mangle)]
-extern "C" fn rust_vm_object_paged_test_create_clone(
-    parent: &VmObject,
-    size: u64,
-) -> *mut vm_object_bindings::VmObject {
-    parent
-        .as_paged()
-        .and_then(|paged| {
-            paged.create_clone(Resizability::NonResizable, SnapshotType::Full, 0, size, false).ok()
-        })
-        .map_or(core::ptr::null_mut(), VmObject::into_raw)
 }
 
 /// Kernel unit tests for native `VmObjectPaged` fields and accessors.

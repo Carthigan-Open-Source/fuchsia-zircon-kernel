@@ -172,9 +172,15 @@ fn cputs(string: &str) {
     crate::debuglog_rs::dlog_serial_write(string.as_bytes());
 }
 
-fn panic_puts(string: &str) {
+/// Writes `string` directly to the debug serial port via lockless `platform_pputc`.
+///
+/// # Safety
+///
+/// Caller must uphold `platform_pputc`'s exclusive-access / panic-context safety contract.
+unsafe fn panic_puts(string: &str) {
     for &byte in string.as_bytes() {
-        crate::platform_rs::debug::platform_pputc(byte);
+        // SAFETY: Caller upholds `platform_pputc`'s panic-context safety contract.
+        unsafe { crate::platform_rs::debug::platform_pputc(byte) };
     }
 }
 
@@ -1201,7 +1207,13 @@ pub fn read_debug_line(buffer: &mut [u8; LINE_LEN]) -> Option<usize> {
     Some(pos)
 }
 
-fn read_line_panic(buffer: &mut [u8]) -> &mut [u8] {
+/// Reads a line from the debug serial port in the panic shell, echoing via lockless
+/// `platform_pputc`.
+///
+/// # Safety
+///
+/// Caller must uphold `platform_pputc`'s exclusive-access / panic-context safety contract.
+unsafe fn read_line_panic(buffer: &mut [u8]) -> &mut [u8] {
     let len = buffer.len();
     let mut pos = 0;
     loop {
@@ -1211,25 +1223,29 @@ fn read_line_panic(buffer: &mut [u8]) -> &mut [u8] {
 
         match character {
             b'\r' | b'\n' => {
-                crate::platform_rs::debug::platform_pputc(b'\n');
+                // SAFETY: Caller upholds `platform_pputc`'s panic-context safety contract.
+                unsafe { crate::platform_rs::debug::platform_pputc(b'\n') };
                 break;
             }
             BACKSPACE_DEL | BACKSPACE_BS => {
                 if pos > 0 {
                     pos -= 1;
-                    panic_puts("\x08 \x08");
+                    // SAFETY: Caller upholds `platform_pputc`'s panic-context safety contract.
+                    unsafe { panic_puts("\x08 \x08") };
                 }
             }
             _ => {
                 buffer[pos] = character;
                 pos += 1;
-                crate::platform_rs::debug::platform_pputc(character);
+                // SAFETY: Caller upholds `platform_pputc`'s panic-context safety contract.
+                unsafe { crate::platform_rs::debug::platform_pputc(character) };
             }
         }
 
         // Buffer holds up to len - 1 characters plus null terminator.
         if pos == len {
-            panic_puts("\nerror: line too long\n");
+            // SAFETY: Caller upholds `platform_pputc`'s panic-context safety contract.
+            unsafe { panic_puts("\nerror: line too long\n") };
             pos = 0;
             break;
         }
@@ -1315,7 +1331,13 @@ pub unsafe fn kernel_shell_init() {
     }
 }
 
-pub fn panic_shell_start() {
+/// Runs the interactive panic shell loop using lockless serial I/O.
+///
+/// # Safety
+///
+/// Must only be called on the terminal panic/halt path with interrupts disabled and no other CPU
+/// concurrently accessing the debug UART (so lockless `platform_pputc` is exclusive).
+pub unsafe fn panic_shell_start() {
     kprintln!("entering panic shell loop\n");
 
     crate::arch_rs::set_blocking_disallowed(false);
@@ -1324,8 +1346,10 @@ pub fn panic_shell_start() {
     let mut args = [CmdArgs::default(); MAX_NUM_ARGS];
 
     loop {
-        panic_puts("! ");
-        let current_slice = read_line_panic(&mut input_buffer);
+        // SAFETY: Caller guarantees exclusive panic-shell access to the debug UART.
+        unsafe { panic_puts("! ") };
+        // SAFETY: Caller guarantees exclusive panic-shell access to the debug UART.
+        let current_slice = unsafe { read_line_panic(&mut input_buffer) };
 
         let mut argc = 0;
         let mut in_token = false;
@@ -1355,7 +1379,8 @@ pub fn panic_shell_start() {
             // SAFETY: `args.as_mut_ptr()` points to `argc` initialized `CmdArgs` elements.
             unsafe { cmd_callback(argc as c_int, args.as_mut_ptr(), CMD_FLAG_PANIC) };
         } else {
-            panic_puts("command not found\n");
+            // SAFETY: Caller guarantees exclusive panic-shell access to the debug UART.
+            unsafe { panic_puts("command not found\n") };
         }
     }
 }

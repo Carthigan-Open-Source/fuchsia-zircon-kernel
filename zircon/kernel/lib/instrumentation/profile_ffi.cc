@@ -4,16 +4,10 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-#include <lib/llvm-profdata/llvm-profdata.h>
-#include <stddef.h>
-#include <stdint.h>
-#include <zircon/compiler.h>
+#include "profile_ffi.h"
 
-#include <kernel/ffi.h>
 #include <ktl/byte.h>
 #include <ktl/type_traits.h>
-
-#include "private.h"
 
 #include <ktl/enforce.h>
 
