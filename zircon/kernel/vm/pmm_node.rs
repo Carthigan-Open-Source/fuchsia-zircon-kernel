@@ -2514,7 +2514,7 @@ impl PmmNode {
             core::hint::cold_path();
             // SAFETY: token proves lock is held.
             let rng = unsafe { self.random_should_wait_rng.get_mut(token) };
-            if rng.random_ratio(1, 10) {
+            if rng.random_range(0u32..10) == 0 {
                 return true;
             }
         }

@@ -152,7 +152,7 @@ impl DebugCompressor {
                 return;
             }
             // Allow 10% of pages to get added.
-            if !fields.rng.random_ratio(1, 10) {
+            if fields.rng.random_range(0u32..10) != 0 {
                 return;
             }
             // If currently empty then the compression thread will need a kick.
