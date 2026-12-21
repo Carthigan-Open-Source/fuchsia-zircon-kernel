@@ -3219,10 +3219,15 @@ impl Scheduler {
                 // The thread container is a wait queue.
                 // TODO(eieio): Why do we need to synchronize the affinity mask with the
                 // wait queue?
-                if thread_state == ThreadState::Blocked {
-                    // SAFETY: `thread` is in `ThreadState::Blocked` and `thread_lock` is held; this
-                    // function holds `thread`'s lock through the raw `thread_lock` only, so no
-                    // proof or guard for it exists.
+                if matches!(thread_state, ThreadState::Blocked | ThreadState::BlockedReadLock) {
+                    // SAFETY: `thread` is in `ThreadState::Blocked` or
+                    // `ThreadState::BlockedReadLock`, and `thread_lock` is held through the raw
+                    // `thread_lock` only, so no proof or guard for it exists.
+                    // `WaitQueueBase::block_etc_preamble_with_ptr` records a non-null
+                    // `blocking_wait_queue` together with the blocked state under both locks, and
+                    // every exit clears it only while holding `thread_lock` and restoring it or
+                    // changing `state` before releasing `thread_lock`. The wait queue remains live
+                    // while `thread` is blocked in it, and no proof or guard for `wq` exists here.
                     let wq_lock = unsafe {
                         let wq = thread_blocking_wait_queue(thread);
                         debug_assert!(!wq.is_null());
@@ -3237,7 +3242,11 @@ impl Scheduler {
                     }
 
                     ChainLockTransaction::finalize(token);
-                    // SAFETY: Both `thread_lock` and `wq_lock` are held exclusively.
+                    // SAFETY: `state_ptr` points to the valid, initialized `SchedulerState` of
+                    // `thread`. Both `thread_lock` and `wq_lock` (its sole container lock, since
+                    // `thread_lock` stays held across blocking until `thread` leaves its
+                    // scheduler) are held exclusively, excluding concurrent accesses to
+                    // `SchedulerState` (including `effective_profile` and `state` under `wq_lock`).
                     let previous_affinity =
                         unsafe { set_affinity(&mut *state_ptr, affinity, affinity_type) };
 
@@ -3249,7 +3258,14 @@ impl Scheduler {
                     return TransactionResult::Value(previous_affinity);
                 }
 
-                // The thread has no container (e.g. SLEEPING, SUSPENDED).
+                // The thread has no container (`Initial`, `Sleeping`, `Suspended`, or `Death`).
+                debug_assert!(matches!(
+                    thread_state,
+                    ThreadState::Initial
+                        | ThreadState::Sleeping
+                        | ThreadState::Suspended
+                        | ThreadState::Death
+                ));
                 ChainLockTransaction::finalize(token);
                 // SAFETY: `thread_lock` is held exclusively and `thread` has no container.
                 let previous_affinity =

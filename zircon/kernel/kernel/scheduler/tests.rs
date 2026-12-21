@@ -23,7 +23,7 @@ mod tests {
     };
     use super::super::power::PowerLevelControlState;
     use super::super::profile::{
-        BaseProfile, EffectiveProfile, InheritedProfileValues, K_MAX_DEADLINE_WEIGHT,
+        AffinityType, BaseProfile, EffectiveProfile, InheritedProfileValues, K_MAX_DEADLINE_WEIGHT,
         NO_RESERVATION_CPU, RunQueueKind, SchedDeadlineParams, SchedulerState,
     };
     use super::super::{
@@ -35,7 +35,8 @@ mod tests {
         ZX_TIME_INFINITE, clamp_opp_down_hysteresis_us, cpu_stats_get, peek_active_mask,
         peek_cpu_idle_state, peek_deep_suspend_mask, pi_target_eligibility_enabled, sched_ms,
         sched_ns, sched_us, set_cpu_idle_state, shallow_idle_energy_nj, snapshot_cpu_idle_states,
-        thread_get_lock, unblock_list_raw, unblock_raw, unblock_synchronous_raw,
+        thread_blocking_wait_queue, thread_get_lock, unblock_list_raw, unblock_raw,
+        unblock_synchronous_raw,
     };
     use crate::arch_rs::ops::num_spinlocks_held;
     use crate::arch_rs::{InterruptDisableGuard, curr_cpu_num};
@@ -43,19 +44,23 @@ mod tests {
         ChainLockGuard, ChainLockTransaction, ChainLockTransactionToken,
         EAGER_RESCHED_DISABLE_AND_IRQ_SAVE_OPTION, IRQ_SAVE_OPTION, NO_IRQ_SAVE_OPTION,
         PREEMPT_DISABLE_AND_IRQ_SAVE_OPTION, TransactionResult, clt_tag, single_chain_lock_guard,
+        single_chain_lock_guard_owned,
     };
+    use crate::kernel::brwlock::{BrwLock, BrwLockEnablePi, enable_pi};
     use crate::kernel::mp;
     use crate::kernel::scheduler_state::{
-        HIGHEST_PRIORITY, LOWEST_PRIORITY, SchedulerStateBaseProfile,
+        HIGHEST_PRIORITY, LOWEST_PRIORITY, SchedulerStateBaseProfile, ThreadStateKind,
     };
     use crate::kernel::thread::{
         AutoPreemptDisabler, DEFAULT_PRIORITY, Thread, ThreadPtr, UnblockList, create_etc,
         eager_resched_disable_count, preempt_disable_count, preempts_pending, sleep_relative,
+        r#yield as thread_yield,
     };
     use crate::kernel::types::{
         BOOT_CPU_ID, CPU_MASK_ALL, INVALID_CPU, SMP_MAX_CPUS, cpu_mask_t as CpuMask,
         cpu_num_t as CpuNum, cpu_num_to_mask,
     };
+    use crate::kernel::wait_queue::WaitQueueBase;
     use crate::platform_rs::power::{platform_is_idle_state_supported, platform_supports_cpu_idle};
     use crate::platform_rs::timer::{
         DurationBoot, DurationMono, InstantMono, current_boot_time, current_mono_time,
@@ -66,6 +71,7 @@ mod tests {
         PowerDomainSet, PowerState, TimerStopSupport,
     };
     use boot_options::FairPlacementAffinity::{Cluster, Headroom, Idle, QueueTime};
+    use core::cell::Cell;
     use core::mem::DropGuard;
     use core::ptr::NonNull;
     use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
@@ -6149,5 +6155,325 @@ mod tests {
             completed,
             "failed to capture an unperturbed contended reschedule migration sample"
         );
+    }
+
+    /// Helper for `test_set_cpu_affinity_blocked_read_lock` covering a single `BrwLock` PI policy.
+    fn run_set_cpu_affinity_blocked_read_lock<P: BrwLockEnablePi>() -> bool {
+        (unittest::subtest!(|| {
+            const WAIT_TIMEOUT: DurationMono = DurationMono::from_millis(5000);
+            const POLL_INTERVAL: DurationMono = DurationMono::from_millis(1);
+            const CONTEND_TIMEOUT: DurationMono = DurationMono::from_millis(100);
+            const MAX_ROUNDS: u32 = 10;
+            const GO_ABORT: u32 = u32::MAX;
+
+            struct ReaderCtx<'a, P: BrwLockEnablePi> {
+                lock: &'a BrwLock<P>,
+                acquired_cpu: AtomicU32,
+            }
+
+            /// # Safety
+            /// `arg` must point to a valid, live `ReaderCtx<'_, P>` until this thread is joined.
+            unsafe extern "C" fn reader_entry<P: BrwLockEnablePi>(
+                arg: *mut core::ffi::c_void,
+            ) -> i32 {
+                // SAFETY: Per caller contract, `arg` points to a live `ReaderCtx<'_, P>`.
+                let ctx = unsafe { &*arg.cast::<ReaderCtx<'_, P>>() };
+                // SAFETY: Running in kernel thread context; released on this same thread below.
+                unsafe { ctx.lock.read_acquire() };
+                ctx.acquired_cpu.store(curr_cpu_num(), Ordering::Release);
+                // SAFETY: This thread holds `ctx.lock` for read, and `ctx.lock` remains live until
+                // this thread is joined.
+                unsafe { ctx.lock.read_release() };
+                0
+            }
+
+            struct SetterCtx {
+                reader: ThreadPtr,
+                affinity_type: AffinityType,
+                target_mask: CpuMask,
+                ready: AtomicBool,
+                go_round: AtomicU32,
+                done_round: AtomicU32,
+                previous: AtomicU32,
+            }
+
+            /// # Safety
+            /// `arg` must point to a valid, live `SetterCtx` whose `reader` stays live until this
+            /// thread is joined.
+            unsafe extern "C" fn setter_entry(arg: *mut core::ffi::c_void) -> i32 {
+                // SAFETY: Per caller contract, `arg` points to a live `SetterCtx`.
+                let ctx = unsafe { &*arg.cast::<SetterCtx>() };
+                ctx.ready.store(true, Ordering::Release);
+                let mut next_round = 1u32;
+                loop {
+                    let command = ctx.go_round.load(Ordering::Acquire);
+                    if command == GO_ABORT {
+                        return 0;
+                    }
+                    if command < next_round {
+                        libarch::r#yield();
+                        continue;
+                    }
+                    // SAFETY: `ctx.reader` is live per caller contract, and no
+                    // `ChainLockTransaction` or lock is held here.
+                    let prev = unsafe {
+                        Scheduler::set_cpu_affinity(
+                            ctx.reader.as_raw(),
+                            ctx.target_mask,
+                            ctx.affinity_type,
+                        )
+                    };
+                    ctx.previous.store(prev, Ordering::Release);
+                    ctx.done_round.store(next_round, Ordering::Release);
+                    next_round += 1;
+                }
+            }
+
+            // Stay on the boot CPU so `other_cpu` is distinct from the wait-queue lock holder.
+            // SAFETY: Kernel unit tests run in normal thread context with no thread lock, scheduler
+            // queue lock, or `ChainLockTransaction` held.
+            let previous_affinity =
+                unsafe { ThreadPtr::current().set_cpu_affinity(cpu_num_to_mask(BOOT_CPU_ID)) };
+            let _restore_affinity = zr::defer(move || {
+                // SAFETY: As above.
+                let _ = unsafe { ThreadPtr::current().set_cpu_affinity(previous_affinity) };
+            });
+            let this_mask = cpu_num_to_mask(BOOT_CPU_ID);
+            unittest::assert_eq!(BOOT_CPU_ID, curr_cpu_num());
+
+            // Declare `lock`, `reader_ctx`, and `join_reader` before `release_write` so early
+            // returns release the write lock first, then join `reader`, then drop `lock`.
+            pin_init::stack_pin_init!(let lock = BrwLock::<P>::init());
+            let lock: &BrwLock<P> = lock.into_ref().get_ref();
+            let reader_ctx = ReaderCtx { lock, acquired_cpu: AtomicU32::new(INVALID_CPU) };
+            let reader_slot: Cell<Option<ThreadPtr>> = Cell::new(None);
+            let mut join_reader = zr::defer(|| {
+                if let Some(reader) = reader_slot.get() {
+                    // SAFETY: `reader` is a non-detached thread resumed below and not yet joined;
+                    // `release_write` already dropped, unblocking it so `join` can return.
+                    let _ = unsafe { reader.join(InstantMono::INFINITE) };
+                }
+            });
+
+            // SAFETY: Kernel unit test runs in normal thread context; released on this same thread
+            // by `release_write` or explicitly below.
+            unsafe { lock.write_acquire() };
+            let mut release_write = zr::defer(|| {
+                // SAFETY: This thread holds `lock` for write until this guard runs or is cancelled.
+                unsafe { lock.write_release() };
+            });
+
+            // SAFETY: A null `t` allocates the `Thread`, `reader_ctx` outlives `reader`, blocking
+            // is permitted, and no `ChainLockTransaction` is active.
+            let reader = unittest::unwrap_ok!(unsafe {
+                create_etc(
+                    core::ptr::null_mut(),
+                    b"affinity-blocked-reader",
+                    Some(reader_entry::<P>),
+                    core::ptr::from_ref(&reader_ctx).cast_mut().cast(),
+                    &BaseProfile::new_fair(DEFAULT_PRIORITY),
+                    None,
+                )
+            });
+            // SAFETY: `reader` was just created and not yet resumed or joined, and no lock or
+            // `ChainLockTransaction` is held.
+            unsafe { reader.resume() };
+            reader_slot.set(Some(reader));
+
+            // Wait for `reader` to block on `lock` and leave its scheduler.
+            let block_deadline = current_mono_time() + WAIT_TIMEOUT;
+            let mut wq_ptr: *mut WaitQueueBase = core::ptr::null_mut();
+            while current_mono_time() < block_deadline {
+                {
+                    // SAFETY: `reader` stays live until joined below.
+                    let reader_lock = unsafe { &*thread_get_lock(reader.as_raw()) };
+                    single_chain_lock_guard!(
+                        _guard,
+                        IRQ_SAVE_OPTION,
+                        reader_lock,
+                        clt_tag!("test_set_cpu_affinity_blocked_read_lock_poll")
+                    );
+                    // SAFETY: `reader` is live and `reader_lock` is held exclusively.
+                    let state_ptr = unsafe { Thread::scheduler_state_raw(reader.as_raw()) };
+                    // SAFETY: `reader_lock` is held exclusively.
+                    let (state, curr_cpu) = unsafe { ((*state_ptr).state, (*state_ptr).curr_cpu) };
+                    if state == ThreadStateKind::BlockedReadLock && curr_cpu == INVALID_CPU {
+                        // SAFETY: `reader` is live, `reader_lock` is held via the raw guard only,
+                        // and no `ChainLockProof` or `OwnerGuard` for `reader` is live.
+                        wq_ptr = unsafe { thread_blocking_wait_queue(reader.as_raw()) };
+                        break;
+                    }
+                }
+                unittest::expect_ok!(sleep_relative(POLL_INTERVAL));
+            }
+            unittest::assert_true!(
+                !wq_ptr.is_null(),
+                "reader did not enter BlockedReadLock in a wait queue"
+            );
+
+            let others = peek_active_mask() & mp::get_online_mask() & !this_mask;
+            let expected_wake_cpu = if others == 0 {
+                kprint::kprintln!("no second CPU, skipping wait-queue lock contention check");
+                // SAFETY: `reader` is live and no lock or `ChainLockTransaction` is held.
+                let (prev_hard, prev_soft, cur_hard, cur_soft) = unsafe {
+                    (
+                        Scheduler::set_cpu_affinity(reader.as_raw(), this_mask, AffinityType::Hard),
+                        Scheduler::set_cpu_affinity(reader.as_raw(), this_mask, AffinityType::Soft),
+                        reader.get_cpu_affinity(),
+                        reader.get_soft_cpu_affinity(),
+                    )
+                };
+                unittest::expect_eq!(prev_hard, CPU_MASK_ALL);
+                unittest::expect_eq!(prev_soft, CPU_MASK_ALL);
+                unittest::expect_eq!(cur_hard, this_mask);
+                unittest::expect_eq!(cur_soft, this_mask);
+                BOOT_CPU_ID
+            } else {
+                let other_cpu = others.trailing_zeros() as CpuNum;
+                let other_mask = cpu_num_to_mask(other_cpu);
+
+                for (affinity_type, final_mask) in
+                    [(AffinityType::Hard, other_mask), (AffinityType::Soft, this_mask)]
+                {
+                    let setter_ctx = SetterCtx {
+                        reader,
+                        affinity_type,
+                        target_mask: final_mask,
+                        ready: AtomicBool::new(false),
+                        go_round: AtomicU32::new(0),
+                        done_round: AtomicU32::new(0),
+                        previous: AtomicU32::new(0),
+                    };
+                    // SAFETY: A null `t` allocates the `Thread`, `setter_ctx` and `reader` outlive
+                    // `setter`, blocking is permitted, and no `ChainLockTransaction` is active.
+                    let setter = unittest::unwrap_ok!(unsafe {
+                        create_etc(
+                            core::ptr::null_mut(),
+                            b"affinity-blocked-setter",
+                            Some(setter_entry),
+                            core::ptr::from_ref(&setter_ctx).cast_mut().cast(),
+                            &BaseProfile::new_fair(DEFAULT_PRIORITY),
+                            None,
+                        )
+                    });
+                    // SAFETY: `setter` is newly created and not yet resumed or joined, `other_cpu`
+                    // is active and online, and no lock or `ChainLockTransaction` is held.
+                    unsafe {
+                        let _ = setter.set_cpu_affinity(other_mask);
+                        setter.resume();
+                    }
+                    let mut join_setter = zr::defer(|| {
+                        setter_ctx.go_round.store(GO_ABORT, Ordering::Release);
+                        // SAFETY: `setter` was resumed above and is joined once before `setter_ctx`
+                        // and `reader` are destroyed.
+                        let _ = unsafe { setter.join(InstantMono::INFINITE) };
+                    });
+
+                    let ready_deadline = current_mono_time() + WAIT_TIMEOUT;
+                    while !setter_ctx.ready.load(Ordering::Acquire) {
+                        unittest::assert_true!(current_mono_time() < ready_deadline);
+                        thread_yield();
+                    }
+
+                    let mut expected_prev = CPU_MASK_ALL;
+                    let mut observed_contender = false;
+                    let mut completed_while_held = false;
+                    for round in 1..=MAX_ROUNDS {
+                        // Acquire `wq_ref`'s lock before releasing `setter` for this round so
+                        // `setter` receives a younger `ChainLockTransaction` token and must record
+                        // `other_cpu` as a backed-off contender if it acquires `wq_ref`'s lock.
+                        let (had_before, contended, done_early) = {
+                            // SAFETY: `wq_ptr` points to `lock`'s wait queue, which stays live
+                            // while `reader` is blocked in it (until `lock.write_release()` below),
+                            // and `WaitQueueBase` contains no `Freeze` bytes.
+                            let wq_ref: &WaitQueueBase = unsafe { &*wq_ptr };
+                            single_chain_lock_guard_owned!(
+                                _wq_guard,
+                                wq_ref,
+                                IRQ_SAVE_OPTION,
+                                clt_tag!("test_set_cpu_affinity_blocked_read_lock_wq")
+                            );
+                            let had_before = wq_ref.get_lock().has_contender(other_cpu);
+                            setter_ctx.go_round.store(round, Ordering::Release);
+                            let spin_deadline = current_mono_time() + CONTEND_TIMEOUT;
+                            while current_mono_time() < spin_deadline {
+                                if wq_ref.get_lock().has_contender(other_cpu)
+                                    || setter_ctx.done_round.load(Ordering::Acquire) == round
+                                {
+                                    break;
+                                }
+                                libarch::r#yield();
+                            }
+                            (
+                                had_before,
+                                wq_ref.get_lock().has_contender(other_cpu),
+                                setter_ctx.done_round.load(Ordering::Acquire) == round,
+                            )
+                        };
+
+                        let done_deadline = current_mono_time() + WAIT_TIMEOUT;
+                        while setter_ctx.done_round.load(Ordering::Acquire) != round {
+                            unittest::assert_true!(current_mono_time() < done_deadline);
+                            unittest::expect_ok!(sleep_relative(POLL_INTERVAL));
+                        }
+                        unittest::expect_false!(had_before);
+                        unittest::expect_eq!(
+                            setter_ctx.previous.load(Ordering::Acquire),
+                            expected_prev
+                        );
+                        expected_prev = final_mask;
+                        completed_while_held = done_early;
+                        observed_contender = !had_before && contended;
+                        if completed_while_held || observed_contender {
+                            break;
+                        }
+                    }
+
+                    setter_ctx.go_round.store(GO_ABORT, Ordering::Release);
+                    join_setter.cancel();
+                    // SAFETY: `setter` was resumed above, `join_setter` was cancelled so this is
+                    // the sole `join`, and no lock or `ChainLockTransaction` is held.
+                    let setter_ret =
+                        unittest::unwrap_ok!(unsafe { setter.join(InstantMono::INFINITE) });
+                    unittest::expect_eq!(setter_ret, 0);
+                    unittest::expect_false!(
+                        completed_while_held,
+                        "set_cpu_affinity completed while blocking wait queue lock was held"
+                    );
+                    unittest::expect_true!(
+                        observed_contender,
+                        "set_cpu_affinity did not contend on blocking wait queue lock"
+                    );
+                }
+
+                // SAFETY: `reader` is live and no lock or `ChainLockTransaction` is held.
+                let (cur_hard, cur_soft) =
+                    unsafe { (reader.get_cpu_affinity(), reader.get_soft_cpu_affinity()) };
+                unittest::expect_eq!(cur_hard, other_mask);
+                unittest::expect_eq!(cur_soft, this_mask);
+                other_cpu
+            };
+
+            release_write.cancel();
+            // SAFETY: This thread holds `lock` for write and `release_write` was just cancelled.
+            unsafe { lock.write_release() };
+            join_reader.cancel();
+            // SAFETY: `reader` was resumed above, `join_reader` was cancelled so this is the sole
+            // `join`, and `lock` was just released so `reader` can wake and exit.
+            let reader_ret = unittest::unwrap_ok!(unsafe { reader.join(InstantMono::INFINITE) });
+            unittest::expect_eq!(reader_ret, 0);
+            unittest::expect_eq!(
+                reader_ctx.acquired_cpu.load(Ordering::Acquire),
+                expected_wake_cpu
+            );
+        }))()
+    }
+
+    /// Verifies `set_cpu_affinity` locks the wait queue when `BlockedReadLock`.
+    #[test]
+    fn test_set_cpu_affinity_blocked_read_lock() {
+        unittest::expect_true!(run_set_cpu_affinity_blocked_read_lock::<enable_pi::No>());
+        #[cfg(target_has_atomic = "128")]
+        unittest::expect_true!(run_set_cpu_affinity_blocked_read_lock::<enable_pi::Yes>());
     }
 }
