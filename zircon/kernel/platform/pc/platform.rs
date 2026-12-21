@@ -19,7 +19,6 @@ use crate::platform_rs::efi_crashlog::EfiCrashlog;
 use crate::platform_rs::mapped_crashlog::MappedCrashlog;
 use crate::topology::{self, Graph};
 use boot_options::BootOptions;
-use core::cell::UnsafeCell;
 use core::ffi::{CStr, c_char};
 use core::pin::Pin;
 use core::ptr::slice_from_raw_parts;
@@ -140,40 +139,30 @@ struct SmpBootData {
 }
 
 impl SmpBootData {
-    const fn new() -> Self {
+    fn new() -> Self {
         Self { apic_ids: fbl::Vector::new(), bsp_apic_id_index: 0 }
     }
 }
 
-/// Wrapper for [`SmpBootData`] accessed only on the bootstrap processor during single-CPU boot
-/// initialization.
-struct BootCell(UnsafeCell<SmpBootData>);
+/// Set once by [`traverse_topology`] and read by [`platform_init_smp`].
+static SMP_BOOT_DATA: LazyInit<SmpBootData> = LazyInit::uninit();
 
-impl BootCell {
-    const fn new() -> Self {
-        Self(UnsafeCell::new(SmpBootData::new()))
-    }
-
-    /// Returns a mutable reference to the inner [`SmpBootData`].
-    ///
-    /// # Safety
-    ///
-    /// Caller must ensure exclusive access on the bootstrap processor prior to bringing up
-    /// secondary CPUs, and that no other reference (`&` or `&mut`) to the inner data exists for
-    /// the lifetime of the returned reference.
-    #[allow(clippy::mut_from_ref)]
-    unsafe fn get_mut(&self) -> &mut SmpBootData {
-        // SAFETY: Caller guarantees exclusive access with no aliasing during boot initialization.
-        unsafe { &mut *self.0.get() }
+/// Disables SMP: initializes `SMP_BOOT_DATA` empty and the CPU distance map for one CPU.
+///
+/// # Safety
+///
+/// Must be called at most once on the BSP during `LK_INIT_LEVEL_TOPOLOGY`, before
+/// `platform_init_smp` or any consumer of `SMP_BOOT_DATA` or `CpuDistanceMap` runs.
+unsafe fn init_single_cpu_smp_fallback() {
+    // SAFETY: Guaranteed by the caller.
+    unsafe { SMP_BOOT_DATA.init(SmpBootData::new()) };
+    if let Some(map) = CpuDistanceMap::create(1, |_, _| 0) {
+        // SAFETY: Guaranteed by the caller.
+        unsafe { CpuDistanceMap::initialize(map) };
+    } else {
+        dprintf!(CRITICAL, "Failed to create distance map!\n");
     }
 }
-
-// SAFETY: `BootCell` is only accessed on the bootstrap processor during single-CPU boot
-// initialization (`traverse_topology` at `LK_INIT_LEVEL_TOPOLOGY` and `platform_init_smp` at
-// `LK_INIT_LEVEL_PLATFORM` prior to bringing up secondary CPUs).
-unsafe impl Sync for BootCell {}
-
-static SMP_BOOT_DATA: BootCell = BootCell::new();
 
 /// Discovers active CPUs from the system topology graph and initializes the CPU distance map.
 fn traverse_topology(_level: init::LkInitLevel) {
@@ -186,9 +175,7 @@ fn traverse_topology(_level: init::LkInitLevel) {
 
     // Maps from contiguous id to logical id in topology.
     let mut logical_ids = fbl::Vector::<cpu_num_t>::new();
-    // SAFETY: `traverse_topology` runs once on the BSP at `LK_INIT_LEVEL_TOPOLOGY`, with no
-    // concurrent or re-entrant access to `SMP_BOOT_DATA`.
-    let smp_data = unsafe { SMP_BOOT_DATA.get_mut() };
+    let mut smp_data = SmpBootData::new();
 
     // Iterate over all the cores, copy apic ids of active cores into list.
     dprintf!(INFO, "cpu list:\n");
@@ -223,26 +210,16 @@ fn traverse_topology(_level: init::LkInitLevel) {
 
                 if smp_data.apic_ids.push_back(apic_id).is_err() {
                     dprintf!(CRITICAL, "Failed to allocate apic_ids table, disabling SMP!\n");
-                    smp_data.apic_ids = fbl::Vector::new();
-                    if let Some(map) = CpuDistanceMap::create(1, |_, _| 0) {
-                        // SAFETY: `traverse_topology` runs once on the BSP at
-                        // `LK_INIT_LEVEL_TOPOLOGY`, before secondary CPUs start or anything uses
-                        // the map, and this path returns right after.
-                        unsafe { CpuDistanceMap::initialize(map) };
-                    } else {
-                        dprintf!(CRITICAL, "Failed to create distance map!\n");
-                    }
+                    // SAFETY: `traverse_topology` runs once on the BSP at
+                    // `LK_INIT_LEVEL_TOPOLOGY`, before `platform_init_smp` or secondary CPUs
+                    // start, and this path returns right after.
+                    unsafe { init_single_cpu_smp_fallback() };
                     return;
                 }
                 if logical_ids.push_back(index as cpu_num_t).is_err() {
                     dprintf!(CRITICAL, "Failed to allocate logical_ids table, disabling SMP!\n");
-                    smp_data.apic_ids = fbl::Vector::new();
-                    if let Some(map) = CpuDistanceMap::create(1, |_, _| 0) {
-                        // SAFETY: As for the `apic_ids` failure above.
-                        unsafe { CpuDistanceMap::initialize(map) };
-                    } else {
-                        dprintf!(CRITICAL, "Failed to create distance map!\n");
-                    }
+                    // SAFETY: As for the `apic_ids` failure above.
+                    unsafe { init_single_cpu_smp_fallback() };
                     return;
                 }
             }
@@ -356,15 +333,17 @@ fn traverse_topology(_level: init::LkInitLevel) {
     } else {
         dprintf!(CRITICAL, "Failed to create distance map!\n");
     }
+
+    // SAFETY: `traverse_topology` runs once on the BSP at `LK_INIT_LEVEL_TOPOLOGY`, before
+    // `platform_init_smp`, and no path above has initialized `SMP_BOOT_DATA`.
+    unsafe { SMP_BOOT_DATA.init(smp_data) };
 }
 
 init::lk_init_hook!(pc_traverse_topology, traverse_topology, init::LK_INIT_LEVEL_TOPOLOGY);
 
 /// Must be called after `traverse_topology` has processed the SMP data.
 fn platform_init_smp() {
-    // SAFETY: `platform_init_smp` runs once on the BSP prior to bringing up secondary CPUs, with
-    // no concurrent or re-entrant access to `SMP_BOOT_DATA`.
-    let smp_data = unsafe { SMP_BOOT_DATA.get_mut() };
+    let smp_data = SMP_BOOT_DATA.get();
     if smp_data.apic_ids.is_empty() {
         return;
     }
@@ -372,16 +351,23 @@ fn platform_init_smp() {
     // SAFETY: `smp_data.apic_ids` contains the valid list of APIC IDs discovered in
     // `traverse_topology`.
     unsafe {
-        x86_init_smp(smp_data.apic_ids.as_mut_ptr(), smp_data.apic_ids.len() as u32);
+        x86_init_smp(smp_data.apic_ids.as_ptr(), smp_data.apic_ids.len() as u32);
     }
 
-    // trim the boot cpu out of the apic id list before passing to the AP booting routine
-    smp_data.apic_ids.erase(smp_data.bsp_apic_id_index);
+    // Trim the boot cpu out of the apic id list before passing to the AP booting routine.
+    // `traverse_topology` clamps the list to `SMP_MAX_CPUS`, so excluding the boot cpu leaves at
+    // most `SMP_MAX_CPUS - 1` entries.
+    let mut ap_apic_ids = fbl::BoundedVec::<u32, { SMP_MAX_CPUS - 1 }>::new();
+    for (index, &apic_id) in smp_data.apic_ids.iter().enumerate() {
+        if index != smp_data.bsp_apic_id_index {
+            ap_apic_ids.push(apic_id);
+        }
+    }
 
-    // SAFETY: `smp_data.apic_ids` contains the remaining APIC IDs to bring up after `x86_init_smp`
-    // on the bootstrap thread (blocking permitted), and none of these APs has been started yet.
+    // SAFETY: `ap_apic_ids` contains the APIC IDs to bring up after `x86_init_smp` on the
+    // bootstrap thread (blocking permitted), and none of these APs has been started yet.
     unsafe {
-        let _ = x86_bringup_aps(smp_data.apic_ids.as_ptr(), smp_data.apic_ids.len() as u32);
+        let _ = x86_bringup_aps(ap_apic_ids.as_ptr(), ap_apic_ids.len() as u32);
     }
 }
 

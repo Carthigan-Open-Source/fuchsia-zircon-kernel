@@ -126,7 +126,7 @@ struct LiveRefsArray<T: HasRefCount + Recyclable> {
 
 impl<T: HasRefCount + Recyclable> LiveRefsArray<T> {
     /// Creates an empty `LiveRefsArray` without allocating.
-    const fn new() -> Self {
+    fn new() -> Self {
         Self { buf: Box::empty_slice(), len: 0 }
     }
 

@@ -164,7 +164,7 @@ pub(super) unsafe fn claim_ap_init_slot(cpu_num: cpu_num_t, staging_idx: usize) 
 /// The caller must ensure that `apic_ids` points to a live (not freed) allocation of `num_cpus`
 /// valid APIC IDs (including the bootstrap processor) and that this function is called once during
 /// single-threaded boot.
-pub unsafe fn x86_init_smp(apic_ids: *mut u32, num_cpus: u32) {
+pub unsafe fn x86_init_smp(apic_ids: *const u32, num_cpus: u32) {
     assert!(num_cpus >= 1 && num_cpus <= u32::from(u8::MAX));
     // SAFETY: Caller guarantees `apic_ids` points to `num_cpus` valid APIC IDs.
     if unsafe { allocate_ap_structures(apic_ids, num_cpus as u8) }.is_err() {

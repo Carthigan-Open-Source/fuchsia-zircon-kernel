@@ -393,7 +393,7 @@ pub type HashTableInsertOrFindResult<'a, K, P, B, H> =
 ///
 /// The bucket count of a `HashTable` is chosen at runtime. A hash table may be created with its
 /// bucket storage in a single step using `try_new`, or created in an "invalid" (uninitialized)
-/// state using the infallible `const fn new` and later initialized exactly once using `try_init`
+/// state using the infallible `new` and later initialized exactly once using `try_init`
 /// (the analog of C++'s `HashTableOption::DelayedInit` followed by `Init`). An uninitialized hash
 /// table is empty and may be cleared, iterated, or dropped, but it must be initialized before any
 /// keyed operation (insert, find, erase, ...) is performed on it.
@@ -516,7 +516,7 @@ where
     /// on it. This is the analog of constructing a C++ `fbl::HashTable` with
     /// `HashTableOption::DelayedInit`.
     #[inline]
-    pub const fn new() -> Self {
+    pub fn new() -> Self {
         Self { count: 0, buckets: Box::into_pin(Box::empty_slice()), _phantom: PhantomData }
     }
 
