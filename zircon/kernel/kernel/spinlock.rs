@@ -5,17 +5,17 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-//! Kernel spinlocks: the `SpinLockBase` family declared in `<kernel/spinlock.h>`, whose C++
-//! methods are thin forwarders to the `rust_*` trampolines below, plus the `ksync` raw locks built
-//! on them ([`TrackedSpinlock`] and [`TrackedMonitoredSpinlock`]) and their lock policies, which
-//! are re-exported from `crate::ksync_kernel`.
+//! Kernel spinlocks: the `SpinLockBase` family (layout-mirrored in `<kernel/spinlock.h>` for
+//! C++ lockdep traits and `ksync` layout assertions), plus the `ksync` raw locks built on them
+//! ([`TrackedSpinlock`] and [`TrackedMonitoredSpinlock`]) and their lock policies, which are
+//! re-exported from `crate::ksync_kernel`.
 
 // TODO(https://fxbug.dev/581987928): Remove `#![coverage(off)]` once compiler options can control
 // atomic coverage counter updates.
 #![coverage(off)]
 
 use core::cell::UnsafeCell;
-use core::ffi::{c_char, c_void};
+use core::ffi::c_void;
 use core::marker::{PhantomData, PhantomPinned};
 use core::mem::{align_of, offset_of, size_of};
 use core::ptr::{self, NonNull};
@@ -37,8 +37,7 @@ use crate::kernel::spin_tracing::{
     SpinLockNameStorage,
 };
 use crate::kernel::types::cpu_num_t;
-use crate::ktrace::InternedString;
-use crate::lockup_detector::{lockup_begin_raw_on_cpu, lockup_end};
+use crate::lockup_detector::{lockup_begin_on_cpu, lockup_end};
 
 /// Returns which CPU holds `lock`, or `INVALID_CPU` if it is not held.
 #[inline(always)]
@@ -116,8 +115,8 @@ impl TryAcquireResult {
 /// Every field is interior-mutable (`UnsafeCell` or `AtomicU32`), so `SpinLockBase` has zero
 /// `Freeze` bytes across all configurations. Callers whose lock guards the destruction of its own
 /// containing allocation (so another CPU may immediately acquire and free it once unlocked) must
-/// release through [`Self::release_raw`] (as C++ `SpinLockBase::Release` does) so no `&Self`
-/// reference remains live across the unlock store.
+/// release through [`Self::release_raw`] so no `&Self` reference remains live across the unlock
+/// store.
 #[repr(C, align(8))]
 #[derive(Debug, Default)]
 pub struct SpinLockBase<const OPTIONS: u32 = { SpinLockOptions::NONE }> {
@@ -160,11 +159,6 @@ pub type SpinLock = SpinLockBase<{ SpinLockOptions::NONE }>;
 ///     ...
 /// }
 /// ```
-///
-/// When used from C++ (`DECLARE_SPINLOCK_WITH_TYPE` and `Guard<MonitoredSpinLock,
-/// IrqSave>`), the last argument passed to `Guard`'s constructor should be a `const char*`
-/// C-string with static lifetime (such as `SOURCE_TAG`) that describes the critical section
-/// protected by the guard.
 pub type MonitoredSpinLock = SpinLockBase<{ SpinLockOptions::MONITORED }>;
 
 impl<const OPTIONS: u32> SpinLockBase<OPTIONS> {
@@ -187,19 +181,6 @@ impl<const OPTIONS: u32> SpinLockBase<OPTIONS> {
         Self {
             lock_name_storage: UnsafeCell::new(<SpinLockNameStorage>::const_init(
                 IdStringRef::INVALID_ID,
-            )),
-            spinlock: AtomicU32::new(0),
-            _pinned: PhantomData,
-        }
-    }
-
-    /// Creates an unheld spinlock whose lock class is named `lock_name_string_ref` in spin
-    /// tracing.
-    #[inline]
-    pub fn with_lock_name(lock_name_string_ref: &'static InternedString) -> Self {
-        Self {
-            lock_name_storage: UnsafeCell::new(<SpinLockNameStorage>::with_class_name(
-                lock_name_string_ref,
             )),
             spinlock: AtomicU32::new(0),
             _pinned: PhantomData,
@@ -254,8 +235,8 @@ impl<const OPTIONS: u32> SpinLockBase<OPTIONS> {
     /// the unlock store or `lockup_end()`.
     ///
     /// Prefer this over [`Self::release`] when another CPU may immediately acquire the lock and
-    /// destroy or free the containing object before this function returns (such as C++
-    /// `SpinLockBase::Release` or [`crate::kernel::mp_unplug_event::MpUnplugEvent`]).
+    /// destroy or free the containing object before this function returns (such as
+    /// [`crate::kernel::mp_unplug_event::MpUnplugEvent`]).
     ///
     /// # Safety
     ///
@@ -268,7 +249,7 @@ impl<const OPTIONS: u32> SpinLockBase<OPTIONS> {
         // unlock store inside `arch_spin_unlock`, with interrupts disabled.
         unsafe { arch_spin_unlock(&raw const (*this).spinlock) };
         if Self::IS_MONITORED {
-            // SAFETY: Balances the `lockup_begin_raw_on_cpu` of the acquisition being released, on
+            // SAFETY: Balances the `lockup_begin_on_cpu` of the acquisition being released, on
             // the same CPU with interrupts disabled.
             unsafe { lockup_end() };
         }
@@ -439,25 +420,11 @@ impl MonitoredSpinLock {
     /// As for [`SpinLock::acquire`].
     #[inline]
     pub unsafe fn acquire(&self, name: SourceTag) {
-        // SAFETY: `name` wraps a static NUL-terminated C string, and the caller upholds the rest
-        // of `acquire_raw`'s contract.
-        unsafe { self.acquire_raw(NonNull::from(name.as_cstr()).cast()) };
-    }
-
-    /// [`Self::acquire`] for the C++ trampoline, which only has a raw pointer to `name`.
-    ///
-    /// # Safety
-    ///
-    /// As for [`SpinLock::acquire`]; additionally, `name` must point to a NUL-terminated C string
-    /// with static lifetime.
-    #[inline]
-    unsafe fn acquire_raw(&self, name: NonNull<c_char>) {
         let cpu = curr_cpu_num();
         self.debug_assert_acquirable_on_cpu(cpu);
-        // SAFETY: `cpu == curr_cpu_num()` (interrupts are disabled), the caller guarantees `name`
-        // is a static NUL-terminated C string, and the matching `release` balances this with
-        // `lockup_end`.
-        unsafe { lockup_begin_raw_on_cpu(cpu, name) };
+        // SAFETY: `cpu == curr_cpu_num()` (interrupts are disabled), and the matching `release`
+        // balances this with `lockup_end`.
+        unsafe { lockup_begin_on_cpu(cpu, name.as_cstr()) };
         // SAFETY: `cpu == curr_cpu_num()`, and the remaining requirements are forwarded from the
         // caller.
         unsafe { self.acquire_internal_on_cpu(cpu) };
@@ -478,10 +445,9 @@ impl MonitoredSpinLock {
         // requirements are forwarded from the caller.
         let result = unsafe { self.try_acquire_internal_on_cpu(cpu) };
         if result.is_acquired() {
-            // SAFETY: `cpu == curr_cpu_num()` (interrupts are disabled), `name` wraps a static
-            // NUL-terminated C string, and the lock was acquired so the matching `release`
-            // balances this with `lockup_end`.
-            unsafe { lockup_begin_raw_on_cpu(cpu, NonNull::from(name.as_cstr()).cast()) };
+            // SAFETY: `cpu == curr_cpu_num()` (interrupts are disabled), and the lock was acquired
+            // so the matching `release` balances this with `lockup_end`.
+            unsafe { lockup_begin_on_cpu(cpu, name.as_cstr()) };
         }
         result
     }
@@ -552,8 +518,7 @@ impl<const OPTIONS: u32> LockNameStorageOps for SpinLockBase<OPTIONS> {
     }
 }
 
-/// Lock policy for acquiring a spinlock while saving and disabling interrupts, matching the C++
-/// `IrqSave` option.
+/// Lock policy for acquiring a spinlock while saving and disabling interrupts.
 pub struct IrqSavePolicy;
 
 // SAFETY: `SpinLock::acquire_irq_save` (or saving interrupt state and `SpinLock::acquire`) and
@@ -631,11 +596,10 @@ unsafe impl LockPolicy<SpinLock> for IrqSavePolicy {
 // SAFETY: `IrqSavePolicy` enforces exclusive mutual exclusion on `SpinLock`.
 unsafe impl ExclusiveLockPolicy<SpinLock> for IrqSavePolicy {}
 
-/// Lock policy for acquiring a spinlock with interrupts already disabled, matching the C++
-/// `NoIrqSave` option.
+/// Lock policy for acquiring a spinlock with interrupts already disabled.
 ///
-/// As with the C++ `NoIrqSave` option, users of this policy must have disabled interrupts before
-/// acquiring the lock, and keep them disabled until it is released.
+/// Users of this policy must have disabled interrupts before acquiring the lock, and keep them
+/// disabled until it is released.
 ///
 /// # Panics
 ///
@@ -984,59 +948,6 @@ zr::static_assert!(size_of::<TrackedSpinlock>() == EXPECTED_TRACKED_SPINLOCK_SIZ
 zr::static_assert!(align_of::<TrackedSpinlock>() == EXPECTED_SPINLOCK_ALIGN);
 zr::static_assert!(size_of::<TrackedMonitoredSpinlock>() == EXPECTED_TRACKED_SPINLOCK_SIZE);
 zr::static_assert!(align_of::<TrackedMonitoredSpinlock>() == EXPECTED_SPINLOCK_ALIGN);
-
-// FFI trampolines for the C++ `SpinLockBase<Options>` methods in <kernel/spinlock.h>, which
-// carry the thread safety annotations and forward to these. Each requires what the corresponding
-// method requires of its callers: in particular, interrupts are disabled on the calling CPU and
-// the lock is held or not held as that method expects.
-
-/// FFI trampoline for [`SpinLock::acquire`].
-///
-/// # Safety
-///
-/// As for [`SpinLock::acquire`].
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_spinlock_acquire(lock: &SpinLock) {
-    // SAFETY: The caller upholds `acquire`'s contract.
-    unsafe { lock.acquire() };
-}
-
-/// FFI trampoline for [`MonitoredSpinLock::acquire`].
-///
-/// # Safety
-///
-/// As for [`MonitoredSpinLock::acquire`]; additionally, `name` must point to a NUL-terminated C
-/// string with static lifetime.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_monitored_spinlock_acquire(
-    lock: &MonitoredSpinLock,
-    name: NonNull<c_char>,
-) {
-    // SAFETY: The caller upholds `acquire_raw`'s contract.
-    unsafe { lock.acquire_raw(name) };
-}
-
-/// FFI trampoline for [`SpinLockBase::release_raw`] on a [`SpinLock`].
-///
-/// # Safety
-///
-/// As for [`SpinLockBase::release_raw`].
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_spinlock_release(lock: *const SpinLock) {
-    // SAFETY: The caller upholds `release_raw`'s contract.
-    unsafe { SpinLock::release_raw(lock) };
-}
-
-/// FFI trampoline for [`SpinLockBase::release_raw`] on a [`MonitoredSpinLock`].
-///
-/// # Safety
-///
-/// As for [`SpinLockBase::release_raw`].
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_monitored_spinlock_release(lock: *const MonitoredSpinLock) {
-    // SAFETY: The caller upholds `release_raw`'s contract.
-    unsafe { MonitoredSpinLock::release_raw(lock) };
-}
 
 /// SpinLock tests.
 #[cfg(ktest)]

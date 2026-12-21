@@ -6,8 +6,8 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-//! x86 overrides of the fast arch routines (`<arch/arch_ops.h>`), and the x86 specific routines
-//! to disable and reenable local interrupts on the current cpu (`<arch/arch_interrupt.h>`).
+//! x86 overrides of the fast arch routines and the x86-specific routines to disable and reenable
+//! local interrupts on the current CPU (matching `<arch/arch_interrupt.h>`).
 
 use core::sync::atomic::{Ordering, compiler_fence};
 
@@ -22,8 +22,8 @@ use super::x86::{x86_cli, x86_restore_flags, x86_save_flags};
 pub fn arch_enable_ints() {
     compiler_fence(Ordering::SeqCst);
     // SAFETY: Kernel code runs at CPL 0, where `sti` sets `RFLAGS.IF`. It leaves the status flags
-    // and the stack alone. The block is not `nomem`, so, like the C++ `__asm__ volatile`, the
-    // compiler treats it as touching memory and does not move memory accesses across it.
+    // and the stack alone. The block is not `nomem`, so the compiler treats it as touching memory
+    // and does not move memory accesses across it.
     unsafe {
         core::arch::asm!("sti", options(nostack, preserves_flags));
     }

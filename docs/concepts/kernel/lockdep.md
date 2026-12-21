@@ -38,8 +38,7 @@ instrumenting each lock in kernel with a wrapper type. The wrapper type provides
 the context the validator needs to properly identify the lock and generate a
 global tracking structure for locks with the same context or role.
 
-The kernel defines utility macros for this purpose in `kernel/spinlock.h` and
-`kernel/mutex.h`.
+The kernel defines utility macros for this purpose in `kernel/mutex.h`.
 
 ### Member Locks
 
@@ -76,9 +75,6 @@ Note that the containing type is passed to the macro
 needs to distinguish locks that are members of `MyType` from locks that are
 members of other types.
 
-The macro `DECLARE_SPINLOCK(containing_type)` provides similar support for
-instrumenting `SpinLock` members.
-
 For those who are curious, the macro in the example above expands to this type
 expression: `::lockdep::LockDep<containing_type, fbl::Mutex, __LINE__>`. This
 expression results in a unique instantiation of the `lockdep::LockDep<>` type,
@@ -88,7 +84,7 @@ there is more than one mutex.
 ### Global Locks
 
 Global locks are instrumented using a singleton-type pattern. The kernel defines
-utility macros for this purpose in `kernel/mutex.h` and `kernel/spinlock.h`.
+utility macros for this purpose in `kernel/mutex.h`.
 
 In Zircon global locks are typically defined either at global/namespace scope or
 within another type as a static member.
@@ -142,9 +138,6 @@ that returns the underlying global lock with all of the necessary
 instrumentation. Note that there is no need to separately define storage for the
 locks, this is handled automatically by the supporting template types.
 
-The macro `DECLARE_SINGLETON_SPINLOCK(name)` provides similar support for
-declaring a global `SpinLock`.
-
 ### Lock Guards
 
 Instrumented locks are acquired and released using the scoped capability types
@@ -175,42 +168,6 @@ public:
 
 private:
 	mutable DECLARE_MUTEX(MyType) lock_;
-	int data_{0} TA_GUARDED(lock_);
-};
-```
-
-`SpinLock` types require an additional template argument to `lockdep::Guard` to
-select one of a few possible options when acquiring the lock: `IrqSave`,
-`NoIrqSave`, and `TryLockNoIrqSave`. Omitting one of these type tags results in
-a compile-time error.
-
-```C++
-#include <kernel/spinlock.h>
-
-class MyType {
-public:
-	// ...
-
-	int GetData() const {
-		lockdep::Guard<SpinLock, IrqSave> guard{&lock_};
-		return data_;
-	}
-
-	void DoSomethingInIrqContext() {
-		lockdep::Guard<SpinLock, NoIrqSave> guard{&lock_};
-		// ...
-	}
-
-	bool TryToDoSomethingInIrqContext() {
-		if (lockdep::Guard<SpinLock, TryLockNoIrqSave> guard{&lock_}) {
-			// ...
-			return true;
-		}
-		return false;
-	}
-
-private:
-	mutable DECLARE_SPINLOCK(MyType) lock_;
 	int data_{0} TA_GUARDED(lock_);
 };
 ```

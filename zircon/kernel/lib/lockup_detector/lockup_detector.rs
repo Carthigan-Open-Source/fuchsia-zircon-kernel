@@ -24,7 +24,7 @@ mod state;
 mod tests;
 
 pub use diagnostics::{can_dump_registers_and_backtrace, dump_registers_and_backtrace};
-pub use inline_impl::{lockup_begin, lockup_begin_raw_on_cpu, lockup_end};
+pub use inline_impl::{lockup_begin, lockup_begin_on_cpu, lockup_end};
 
 #[cfg(any(ktest, console_enabled))]
 use core::ffi::CStr;

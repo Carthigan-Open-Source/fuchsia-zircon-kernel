@@ -133,7 +133,7 @@ template("kernel_switchset") {
         # <kernel/ffi.h> has #include <lib/lazy_init/lazy_init.h>.
         "//src/lib/lazy_init:headers.config",
 
-        # <kernel/spinlock.h> has #include <lockdep/lock_policy.h>.
+        # <kernel/spinlock.h> has #include <lockdep/lockdep.h>.
         "//src/lib/lockdep:headers.config",
 
         # <kernel/thread.h> has #include <lib/kconcurrent/*.h>.

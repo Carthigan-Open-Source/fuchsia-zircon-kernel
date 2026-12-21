@@ -8,6 +8,7 @@
 #ifndef ZIRCON_KERNEL_ARCH_X86_INCLUDE_ARCH_CURRENT_THREAD_H_
 #define ZIRCON_KERNEL_ARCH_X86_INCLUDE_ARCH_CURRENT_THREAD_H_
 
+#include <arch/x86.h>
 #include <arch/x86/mp.h>
 
 // Routines to directly access the current thread pointer out of the current
@@ -19,7 +20,9 @@ static inline Thread* arch_get_current_thread() {
   // so that this is atomic.  Otherwise, we could context switch between the
   // read of percpu from gs and the read of the current_thread pointer, and
   // discover the current thread on a different CPU.
-  return x86_read_percpu_field<Thread*, PERCPU_CURRENT_THREAD_OFFSET>();
+  static_assert((PERCPU_CURRENT_THREAD_OFFSET % alignof(Thread*)) == 0, "Bad offset alignment");
+  return reinterpret_cast<Thread*>(  // NOLINT(performance-no-int-to-ptr)
+      x86_read_gs_offset64(PERCPU_CURRENT_THREAD_OFFSET));
 }
 // LINT.ThenChange(//zircon/kernel/arch/x86/src/thread.rs:x86_current_thread)
 

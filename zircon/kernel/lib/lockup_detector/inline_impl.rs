@@ -6,8 +6,8 @@
 
 //! Inline implementations of the lockup detector critical section entry and exit paths.
 
-use core::ffi::{CStr, c_char};
-use core::ptr::{self, NonNull};
+use core::ffi::CStr;
+use core::ptr;
 use core::sync::atomic::{Ordering, compiler_fence};
 
 use super::LOCKUP_CRITICAL_SECTION_ENABLED;
@@ -106,25 +106,22 @@ pub(super) fn call_if_outer_and_leave<F: FnOnce(&LockupDetectorState)>(
 ///   disabled must balance its own `begin`/`end` calls before returning.
 #[inline]
 pub unsafe fn lockup_begin(name: &'static CStr) {
-    // SAFETY: `curr_cpu_num()` is the calling CPU's valid index below `SMP_MAX_CPUS`, `name` is a
-    // NUL-terminated C string with static lifetime, and the caller upholds the remaining
-    // preconditions.
-    unsafe { lockup_begin_raw_on_cpu(curr_cpu_num(), NonNull::from(name).cast()) };
+    // SAFETY: `curr_cpu_num()` is the calling CPU's valid index below `SMP_MAX_CPUS`, and the
+    // caller upholds the remaining preconditions.
+    unsafe { lockup_begin_on_cpu(curr_cpu_num(), name) };
 }
 
-/// [`lockup_begin`] when the caller has already loaded `curr_cpu_num()` into `cpu` and only has a
-/// thin pointer to `name`.
+/// [`lockup_begin`] when the caller has already loaded `curr_cpu_num()` into `cpu`.
 ///
 /// # Safety
 ///
 /// - `cpu` must equal `curr_cpu_num()` (`< SMP_MAX_CPUS`).
-/// - `name` must point to a NUL-terminated C string with static lifetime.
 /// - Preemption or interrupts must be disabled on the calling CPU and remain disabled until the
 ///   matching [`lockup_end`] call on the same CPU.
 /// - Any interrupt handler on the same CPU that enters a critical section while preemption is
 ///   disabled must balance its own `begin`/`end` calls before returning.
 #[inline]
-pub unsafe fn lockup_begin_raw_on_cpu(cpu: cpu_num_t, name: NonNull<c_char>) {
+pub unsafe fn lockup_begin_on_cpu(cpu: cpu_num_t, name: &'static CStr) {
     if !LOCKUP_CRITICAL_SECTION_ENABLED {
         return;
     }
@@ -138,7 +135,7 @@ pub unsafe fn lockup_begin_raw_on_cpu(cpu: cpu_num_t, name: NonNull<c_char>) {
         // minimize performance impact.  As a result, HeartbeatLockupChecker and
         // CriticalSectionLockupChecker may see stale name values because there is
         // nothing for them to synchronize-with.
-        cs_state.name.store(name.as_ptr(), Ordering::Relaxed);
+        cs_state.name.store(name.as_ptr().cast_mut(), Ordering::Relaxed);
     }
 }
 
@@ -158,7 +155,7 @@ pub unsafe fn lockup_end() {
     let state = unsafe { LockupDetectorState::get_unchecked(curr_cpu_num()) };
     call_if_outer_and_leave(state, |state| {
         let cs_state = &state.critical_section;
-        // See comment in `lockup_begin_raw_on_cpu` at the point where `name` is stored.
+        // See comment in `lockup_begin_on_cpu` at the point where `name` is stored.
         cs_state.name.store(ptr::null_mut(), Ordering::Relaxed);
     });
 }

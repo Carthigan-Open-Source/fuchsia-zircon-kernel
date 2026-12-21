@@ -2572,7 +2572,10 @@ unsafe fn allocate_persistent_ram(range: &'static mut [u8]) {
             pdlog_size
         );
         // SAFETY: The caller runs this at most once, during single-CPU early platform
-        // initialization before `LK_INIT_LEVEL_HEAP`.
+        // initialization after `arm64_feature_init` has completed architectural CPU/cache feature
+        // initialization and before `LK_INIT_LEVEL_HEAP`. `pdlog` is a subslice of the
+        // page-mapped kernel persistent RAM `range`, so its outward data-cache-line-aligned range
+        // does not wrap around `usize` and stays mapped for the life of the kernel.
         unsafe { persistent_debuglog::persistent_dlog_set_location(pdlog) };
     }
 

@@ -103,15 +103,6 @@ unsafe fn cbo_inval(addr: usize) {
     }
 }
 
-/// Execute a `fence.i` instruction to synchronize instruction and data streams.
-#[inline(always)]
-fn fence_i() {
-    // SAFETY: RISC-V instruction-fetch fence instruction.
-    unsafe {
-        core::arch::asm!("fence.i", options(nostack, preserves_flags));
-    }
-}
-
 /// Using Zicbom instructions, clean the data cache over a range of memory.
 ///
 /// # Safety
@@ -121,8 +112,7 @@ fn fence_i() {
 /// - If `len != 0`, the outward range aligned to the architectural data cache line size
 ///   (`feature::cbom_size()`) covering `[start, start + len)` must not wrap around `usize` and
 ///   must remain a valid mapped kernel address range for the duration of the call.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn arch_clean_cache_range(start: usize, len: usize) {
+pub unsafe fn arch_clean_cache_range(start: usize, len: usize) {
     debug_assert!(super::vm::is_kernel_address(start));
     // SAFETY: Caller guarantees feature init completed and the outward `cbom_size()`-aligned range
     // covering `[start, start + len)` does not wrap and remains a valid mapped kernel address

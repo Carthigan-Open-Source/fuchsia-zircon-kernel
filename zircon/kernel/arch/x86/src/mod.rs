@@ -12,7 +12,6 @@ mod arch_ops;
 pub mod bootstrap16;
 mod bootstrap16_ffi;
 pub mod cache;
-mod cache_ffi;
 pub mod cpuid;
 pub mod crashlog;
 pub mod debugger;

@@ -48,12 +48,6 @@
 
 #define __ASM_STR(x) #x
 
-#define riscv64_csr_clear(csr, bits)                                            \
-  ({                                                                            \
-    ulong __val = bits;                                                         \
-    __asm__ volatile("csrc   " __ASM_STR(csr) ", %0" ::"rK"(__val) : "memory"); \
-  })
-
 #define riscv64_csr_read_clear(csr, bits)                 \
   ({                                                      \
     ulong __val = bits;                                   \
@@ -69,13 +63,6 @@
   ({                                                                            \
     ulong __val = bits;                                                         \
     __asm__ volatile("csrs   " __ASM_STR(csr) ", %0" ::"rK"(__val) : "memory"); \
-  })
-
-#define riscv64_csr_read(csr)                                               \
-  ({                                                                        \
-    ulong __val;                                                            \
-    __asm__ volatile("csrr   %0, " __ASM_STR(csr) : "=r"(__val)::"memory"); \
-    __val;                                                                  \
   })
 
 #endif  // __ASSEMBLER__

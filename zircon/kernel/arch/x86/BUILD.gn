@@ -175,8 +175,7 @@ config("kernel") {
     # <arch/x86/mmu.h> has #include <page_tables/x86/constants.h>.
     "//zircon/system/ulib/page_tables/include",
 
-    # <arch/arch_interrupt.h> and <arch/arch_ops.h> have #include
-    # <ktl/atomic.h>.
+    # <arch/arch_interrupt.h> has #include <ktl/atomic.h>.
     "//zircon/kernel/lib/ktl/include",
   ]
 }
@@ -216,8 +215,7 @@ source_set("x86") {
 library_headers("headers") {
   headers = []
   public_deps = [
-    # <arch/arch_interrupt.h> and <arch/arch_ops.h> have #include
-    # <ktl/atomic.h>.
+    # <arch/arch_interrupt.h> has #include <ktl/atomic.h>.
     "//zircon/kernel/lib/ktl:headers",
 
     # <arch/x86/mmu.h> has #include <page_tables/x86/constants.h>.
@@ -346,7 +344,6 @@ kernel_rust_mod("arch-x86-rs") {
     "src/bootstrap16.rs",
     "src/bootstrap16_ffi.rs",
     "src/cache.rs",
-    "src/cache_ffi.rs",
     "src/cpuid.rs",
     "src/crashlog.rs",
     "src/debugger.rs",

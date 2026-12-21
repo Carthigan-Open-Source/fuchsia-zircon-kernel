@@ -139,7 +139,6 @@ if (toolchain_base_environment == "kernel") {
       "include/arch/arch_thread.h",
       "include/arch/regs.h",
       "include/arch/riscv64.h",
-      "include/arch/riscv64/mp.h",
       "include/arch/riscv64/vector.h",
     ]
     cpp = true
@@ -149,7 +148,6 @@ if (toolchain_base_environment == "kernel") {
     var_allowlist = [
       "ARCH_THREAD_.*",
       "CONTEXT_SWITCH_FRAME_OFFSET_.*",
-      "PERCPU_.*",
       "RISCV64_CSR_.*",
       "RISCV64_IFRAME_.*",
       "RISCV64_VECTOR_STATE_.*",
